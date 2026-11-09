@@ -452,6 +452,7 @@ void DecodePlugin(const PluginInfo& info, const std::vector<PluginInfo>& all,
 
     // Each field's element count, for rb_nodes: child rows per occurrence.
     std::vector<size_t> lastElements;
+    std::map<int, int64_t> curChildRows;  // child table -> rows this record added
     auto r_flags = [](uint32_t flags) { return (flags & 0x40000) != 0; };
 
     // A record's fields -> its type table row, child rows, and rows for what
@@ -473,7 +474,10 @@ void DecodePlugin(const PluginInfo& info, const std::vector<PluginInfo>& all,
         }
         seen.clear();
         childIdx.clear();
-        if (rebuild) lastElements.assign(fields.size(), 0);
+        if (rebuild) {
+            lastElements.assign(fields.size(), 0);
+            curChildRows.clear();
+        }
         for (size_t k = 0; k < fields.size(); ++k) {
             const Field& f = fields[k];
             const SubrecordDef* def = schema.Find(rt, f.sig);
@@ -488,7 +492,10 @@ void DecodePlugin(const PluginInfo& info, const std::vector<PluginInfo>& all,
             if (def->child) {
                 const bool list = def->elementRows && f.value.kind() == Value::Kind::List;
                 const size_t n = list ? f.value.Items().size() : 1;
-                if (rebuild) lastElements[k] = n;
+                if (rebuild) {
+                    lastElements[k] = n;
+                    curChildRows[def->table] += static_cast<int64_t>(n);
+                }
                 for (size_t e = 0; e < n; ++e) {
                     TableRow child;
                     child.table = def->table;
@@ -515,7 +522,15 @@ void DecodePlugin(const PluginInfo& info, const std::vector<PluginInfo>& all,
 
     // One node of the file for rb_nodes: every group, and every record with
     // what its fields' values don't say.
-    std::map<int64_t, int64_t> dupCount;  // form_key -> occurrences so far in this plugin
+    // A form occurring more than once in a plugin (rare): which of its type's rows belong to which.
+    std::map<std::pair<int64_t, std::string>, int64_t> dupCount, dupOccur;
+    std::map<std::pair<int64_t, std::string>, std::map<int, int64_t>> dupRows;
+    std::set<std::pair<int64_t, std::string>> dupKeys;
+    if (rebuild) {
+        for (size_t i = 1; i < plugin->records().size(); ++i)
+            if (++dupOccur[{keyOf(plugin->records()[i].formId), plugin->records()[i].type}] == 2)
+                dupKeys.insert({keyOf(plugin->records()[i].formId), plugin->records()[i].type});
+    }
     auto addNode = [&](int64_t seq, const FileNode& n, int64_t key) {
         const uint8_t* h = plugin->bytes() + n.offset;
         TableRow row;
@@ -568,7 +583,7 @@ void DecodePlugin(const PluginInfo& info, const std::vector<PluginInfo>& all,
             fieldBytes += fl.cap.size;
             for (const auto& e : fl.cap.events) {
                 put(f, static_cast<uint8_t>(e.kind), e.ordinal, e.data);
-                const char* names[] = {"", "leaf_raw", "lstring_id", "text_utf8", "text_no_nul", "gap", "opt_null", "window_pad", "negative_zero"};
+                const char* names[] = {"", "leaf_raw", "lstring_id", "text_utf8", "text_no_nul", "gap", "opt_null", "window_pad", "negative_zero", "peek_float"};
                 stat(names[static_cast<int>(e.kind)], static_cast<int64_t>(e.data.size()));
             }
             if (!fl.cap.tail.empty()) {
@@ -609,7 +624,17 @@ void DecodePlugin(const PluginInfo& info, const std::vector<PluginInfo>& all,
         }
         row.cells[9] = Cell::Text(sigs);
         row.cells[10] = Cell::Int(key);
-        row.cells[11] = Cell::Int(dupCount[key]++);
+        row.cells[11] = Cell::Int(dupCount[{key, rt}]++);
+        if (dupKeys.count({key, rt})) {
+            auto& sofar = dupRows[{key, rt}];
+            for (const auto& c : curChildRows) {
+                std::string v;
+                varint(&v, static_cast<uint64_t>(sofar[c.first]));
+                varint(&v, static_cast<uint64_t>(c.second));
+                put(0, 24, static_cast<uint64_t>(c.first), v);
+                sofar[c.first] += c.second;
+            }
+        }
         row.cells[12] = Cell::Int(static_cast<int64_t>(layout.fields.size()));
         if (r_flags(U32(h + 8))) {
             const uint32_t size = U32(h + 4);

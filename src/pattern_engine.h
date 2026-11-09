@@ -80,6 +80,7 @@ enum class FieldEventKind : uint8_t {
     OptNull = 6,    // an optional part that is present though its value reads as null
     WindowPad = 7,  // bytes of a window its contents do not reach
     NegZero = 8,    // a float that is -0.0: SQLite stores it as 0.0
+    PeekFloat = 9,  // a read-ahead union took its float arm for a whole number
 };
 
 struct FieldEvent {

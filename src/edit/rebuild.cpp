@@ -20,6 +20,8 @@
 namespace skqe::edit {
 namespace {
 
+const std::map<int, std::pair<size_t, size_t>> kNoWindows;
+
 void PutLE(uint64_t v, int width, Bytes* out) {
     for (int i = 0; i < width; ++i) out->push_back(static_cast<uint8_t>(v >> (8 * i)));
 }
@@ -140,9 +142,10 @@ struct FieldExtras {
     bool xxxxOdd = false;
     uint16_t xxxxSizeField = 0;
     std::string xxxxData;
+    std::map<int, std::pair<size_t, size_t>> rowWindows;  // duplicated form: table -> first row, row count
 };
 
-constexpr int kKindTail = 20, kKindSize = 21, kKindXxxx = 22, kKindElements = 23;
+constexpr int kKindTail = 20, kKindSize = 21, kKindXxxx = 22, kKindElements = 23, kKindRowWindow = 24;
 
 bool ParseExtras(const std::string& blob, std::vector<FieldExtras>* out) {
     const uint8_t* p = reinterpret_cast<const uint8_t*>(blob.data());
@@ -170,6 +173,12 @@ bool ParseExtras(const std::string& blob, std::vector<FieldExtras>* out) {
             if (data.size() < 2) return false;
             f.xxxxSizeField = static_cast<uint16_t>(static_cast<uint8_t>(data[0]) | static_cast<uint8_t>(data[1]) << 8);
             f.xxxxData = data.substr(2);
+        } else if (kind == kKindRowWindow) {
+            const uint8_t* q = reinterpret_cast<const uint8_t*>(data.data());
+            const uint8_t* qe = q + data.size();
+            uint64_t first, count;
+            if (!ReadVar(q, qe, &first) || !ReadVar(q, qe, &count)) return false;
+            f.rowWindows[static_cast<int>(ordinal)] = {static_cast<size_t>(first), static_cast<size_t>(count)};
         } else if (kind == kKindElements) {
             const uint8_t* q = reinterpret_cast<const uint8_t*>(data.data());
             uint64_t v;
@@ -436,6 +445,9 @@ bool Rebuilder::Build(const PluginRow& plugin, Bytes* out, std::string* error) {
             continue;
         }
 
+        const std::map<int, std::pair<size_t, size_t>>& windows = extras.empty() ? kNoWindows : extras[0].rowWindows;
+        const bool hasWindows = !windows.empty();
+
         // Rows of the tables this record uses, one fetch each.
         std::map<int, std::vector<Row>> rowsOf;
         std::map<int, size_t> consumed;
@@ -446,18 +458,18 @@ bool Rebuilder::Build(const PluginRow& plugin, Bytes* out, std::string* error) {
             std::vector<Row> rows2;
             std::string e2;
             if (!m.FetchRows(t, key, plugin.no, &rows2, &e2)) bad("query: " + e2);
-            if (dup > 0) {  // a duplicated form: skip the earlier copies' rows
-                const TableDef& td = m.schema.tables()[t];
-                std::vector<Row> kept;
-                if (td.fs.empty()) {
+            const TableDef& td = m.schema.tables()[t];
+            if (td.fs.empty()) {
+                if (dup > 0) {  // a duplicated form: its copy's own row
+                    std::vector<Row> kept;
                     if (static_cast<size_t>(dup) < rows2.size()) kept.push_back(rows2[dup]);
-                } else {
-                    int seen = -1;
-                    for (auto& r : rows2) {
-                        if (r[0].t == Cell::T::Int && r[0].i == 0) ++seen;
-                        if (seen == dup) kept.push_back(std::move(r));
-                    }
+                    rows2 = std::move(kept);
                 }
+            } else if (hasWindows) {  // a duplicated form: only this copy's rows
+                std::vector<Row> kept;
+                if (auto w = windows.find(t); w != windows.end())
+                    for (size_t r = w->second.first; r < w->second.first + w->second.second && r < rows2.size(); ++r)
+                        kept.push_back(std::move(rows2[r]));
                 rows2 = std::move(kept);
             }
             return rowsOf.emplace(t, std::move(rows2)).first->second;
@@ -797,6 +809,43 @@ CompareResult ComparePlugins(const std::wstring& rebuiltPath, const std::wstring
                 break;
             }
         }
+    }
+    if (res.cause == "compressed_stream") {
+        // Every compressed record that differs: its zlib header, and which
+        // levels (if any) give the original stream from the same data.
+        int total = 0, differs = 0;
+        std::map<std::string, int> hdrs;
+        std::vector<uint8_t> scratch, z;
+        for (size_t i = 1; i < ra.size(); ++i) {
+            if (!(ra[i].flags & kFlagCompressed)) continue;
+            ++total;
+            uint32_t sa, sb;
+            const uint8_t* ha = original.data() + ra[i].offset;
+            const uint8_t* hb = rebuilt.data() + rb[i].offset;
+            memcpy(&sa, ha + 4, 4);
+            memcpy(&sb, hb + 4, 4);
+            if (sa == sb && memcmp(ha + 24, hb + 24, sa) == 0) continue;
+            ++differs;
+            const uint8_t* body;
+            size_t size;
+            std::string levels;
+            if (a->Body(ra[i], &scratch, &body, &size)) {
+                for (int level = 1; level <= 9 && levels.empty(); ++level) {
+                    for (int mem = 1; mem <= 9 && levels.empty(); ++mem) {
+                        for (int strat = 0; strat <= 1 && levels.empty(); ++strat) {
+                            if (ZlibDeflateWith(body, size, &z, level, mem, strat) && z.size() + 4 == sa &&
+                                memcmp(z.data(), ha + 28, z.size()) == 0)
+                                levels = "L" + std::to_string(level) + "M" + std::to_string(mem) + "S" + std::to_string(strat);
+                        }
+                    }
+                }
+            }
+            char h[8];
+            snprintf(h, sizeof(h), "%02X%02X", sa >= 6 ? ha[28] : 0, sa >= 6 ? ha[29] : 0);
+            hdrs[std::string(h) + " reproduces at " + (levels.empty() ? "none" : levels)]++;
+        }
+        res.detail = std::to_string(differs) + " of " + std::to_string(total) + " compressed records differ;";
+        for (const auto& h : hdrs) res.detail += " " + h.first + " x" + std::to_string(h.second);
     }
     if (res.cause == "size_only" && rebuilt.size() != original.size()) res.cause = "file_trailing";
     if (rebuilt.size() != original.size()) res.detail += " sizes " + std::to_string(rebuilt.size()) + " vs " + std::to_string(original.size());

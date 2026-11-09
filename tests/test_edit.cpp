@@ -806,6 +806,48 @@ void TestSaveGuards() {
     std::filesystem::remove_all(temp, ec);
 }
 
+// A field goes through CaptureSubrecord and comes back from EncodeSubrecord,
+// byte for byte, even where the value alone can't say what the bytes were.
+void TestRebuildEncode() {
+    const FormIdCanon canon = [](uint32_t) { return true; };
+    const std::function<bool(int64_t, uint32_t*)> formKey = [](int64_t k, uint32_t* s) {
+        *s = static_cast<uint32_t>(k);
+        return true;
+    };
+    auto check = [&](const char* rt, const char* fs, Bytes in, bool localized = false) {
+        const Pattern* p = g_catalog.Find(rt, fs);
+        CHECK(p != nullptr);
+        if (!p) return;
+        DecodeContext ctx;
+        ctx.rt = rt;
+        ctx.fsig = fs;
+        ctx.localized = localized;
+        FieldCapture cap;
+        Value v = CaptureSubrecord(*p, in.data(), in.size(), ctx, canon, &cap);
+        Bytes out;
+        std::string err;
+        std::optional<uint32_t> size;
+        if (cap.hasSize) size = cap.size;
+        CHECK(EncodeSubrecord(*p, v, ctx, cap.events, formKey, size, &out, &err));
+        out.insert(out.end(), cap.tail.begin(), cap.tail.end());
+        CHECK(out == in);
+    };
+    // Floats with a negative zero: SQLite would make it 0.0, so it is noted.
+    Bytes data(24, 0);
+    data[23] = 0x80;
+    check("REFR", "DATA", data);
+    // Text with no terminator.
+    check("WEAP", "EDID", {'A', 'b', 'c'});
+    // Text with a terminator.
+    check("WEAP", "EDID", {'A', 'b', 'c', 0});
+    // A field the union decides by its size, and bytes past the end of the pattern.
+    check("CELL", "DATA", {0x12});
+    check("CELL", "DATA", {0x12, 0x34});
+    check("CELL", "DATA", {0x12, 0x34, 0x56, 0x78, 0x9A});
+    // A localized name: only its string ID is in the file.
+    check("WEAP", "FULL", {0x21, 0x43, 0x65, 0x87}, true);
+}
+
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
@@ -840,6 +882,7 @@ int wmain(int argc, wchar_t** argv) {
     TestLocalized();
     TestDependency();
     TestEncodeRoundTrip();
+    TestRebuildEncode();
     TestSaveGuards();
     printf("%d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;

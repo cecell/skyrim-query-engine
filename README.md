@@ -391,6 +391,18 @@ in `src/edit/ops.h`, with undo, redo and structured results).
   (by file ID, so a hard link counts), any `Skyrim Special Edition\Data` folder, and an
   existing file without `--overwrite`.
 
+**Rebuilding from a database.** `skqe build-db --with rebuild` also stores what the
+decoded tables can't say about a file (the `rb_` tables: group layout, header words,
+field order, and each field's residuals such as string IDs, non-zero padding or text
+encoding). `skqeedit rebuild` then writes a plugin back from the database alone and
+compares it with the original at three levels: decoded data, field order, bytes.
+
+```
+skqe build-db --out x.db --data "<Skyrim>\Data" --with rebuild
+skqeedit rebuild --db x.db --out-dir out --smallest 500 --csv results.csv
+python -I tools\rebuild_check.py results.csv out "<Skyrim>\Data" out.csv
+```
+
 Checks, all read-only:
 
 ```

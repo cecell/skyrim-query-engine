@@ -20,7 +20,7 @@ def main():
         print(__doc__)
         return 2
     results, rebuilt, data, out = sys.argv[1:5]
-    skqe = sys.argv[5] if len(sys.argv) > 5 else os.path.join(os.path.dirname(__file__), "..", "build", "skqe.exe")
+    skqe = os.path.abspath(sys.argv[5] if len(sys.argv) > 5 else os.path.join(os.path.dirname(__file__), "..", "build", "skqe.exe"))
     with open(results, newline="", encoding="utf-8") as f:
         rows = list(csv.DictReader(f))
     tally = Counter()

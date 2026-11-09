@@ -89,6 +89,21 @@ void EmitBody(const std::vector<SubView>& subs, std::vector<uint8_t>* out) {
     }
 }
 
+bool ZlibDeflateWith(const uint8_t* src, size_t size, std::vector<uint8_t>* out, int level, int memLevel, int strategy) {
+    z_stream s{};
+    if (deflateInit2(&s, level, Z_DEFLATED, 15, memLevel, strategy) != Z_OK) return false;
+    out->resize(deflateBound(&s, static_cast<uLong>(size)) + 16);
+    s.next_in = const_cast<Bytef*>(src);
+    s.avail_in = static_cast<uInt>(size);
+    s.next_out = out->data();
+    s.avail_out = static_cast<uInt>(out->size());
+    int rc = deflate(&s, Z_FINISH);
+    bool ok = rc == Z_STREAM_END;
+    if (ok) out->resize(s.total_out);
+    deflateEnd(&s);
+    return ok;
+}
+
 bool ZlibDeflate(const uint8_t* src, size_t size, std::vector<uint8_t>* out, int level) {
     uLongf cap = compressBound(static_cast<uLong>(size));
     out->resize(cap);

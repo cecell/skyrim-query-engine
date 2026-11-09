@@ -552,6 +552,7 @@ struct RecMark {
 };
 RecMark RecordMark(Scope& scope);
 void RecordRollback(Scope& scope, RecMark m);
+void RecordPeekFloat(uint32_t site, Scope& scope);
 
 // nullopt = a skip, which an enclosing seq drops.
 std::optional<Value> Exec(const Pattern& p, Cursor& cur, Scope& scope) {
@@ -657,6 +658,8 @@ std::optional<Value> Exec(const Pattern& p, Cursor& cur, Scope& scope) {
         }
 
         case PType::Union: {
+            const bool peekUnion = p.on.rfind("$_peek", 0) == 0;
+            const uint32_t peekSite = (scope.rec && peekUnion) ? RecSite(scope) : 0;
             Value on = scope.Resolve(Value::Str(p.on), cur);
             if (p.mask) {
                 int64_t i;
@@ -667,6 +670,14 @@ std::optional<Value> Exec(const Pattern& p, Cursor& cur, Scope& scope) {
             auto it = p.cases.find(key);
             const Pattern* c = it != p.cases.end() ? it->second.get() : p.deflt.get();
             if (!c) BadShape("union: no case for key " + key);
+            if (scope.rec && peekUnion && c->type == PType::Prim && c->prim == Prim::F32 &&
+                cur.Remaining() >= 4) {
+                // A whole number read as a float: in a column it's the same as
+                // an integer, and a rebuild would pick the integer arm.
+                float f;
+                memcpy(&f, cur.data + cur.pos, 4);
+                if (std::isfinite(f) && std::trunc(f) == f) RecordPeekFloat(peekSite, scope);
+            }
             return Exec(*c, cur, scope);
         }
 
@@ -699,7 +710,6 @@ std::optional<Value> Exec(const Pattern& p, Cursor& cur, Scope& scope) {
         }
 
         case PType::Window: {
-            const uint32_t site = scope.rec ? RecSite(scope) : 0;
             size_t len;
             if (p.nPfx) len = cur.ReadUint(p.nPfx);
             else if (p.n) len = static_cast<size_t>(ResolveCount(*p.n, scope, cur, "window"));
@@ -716,7 +726,10 @@ std::optional<Value> Exec(const Pattern& p, Cursor& cur, Scope& scope) {
                 cur.pos = subEnd;
                 throw;
             }
-            if (scope.rec && cur.pos < subEnd) RecordPad(site, cur.data + cur.pos, subEnd - cur.pos, scope);
+            if (scope.rec) {
+                const uint32_t site = RecSite(scope);  // after the body: events stay in ordinal order
+                if (cur.pos < subEnd) RecordPad(site, cur.data + cur.pos, subEnd - cur.pos, scope);
+            }
             cur.end = savedEnd;
             cur.pos = subEnd;  // always skip the whole window
             return r ? std::move(*r) : Value();
@@ -1088,6 +1101,8 @@ void RecordRollback(Scope& scope, RecMark m) {
     scope.rec->next = m.site;
 }
 
+void RecordPeekFloat(uint32_t site, Scope& scope) { AddEvent(scope.rec, site, FieldEventKind::PeekFloat); }
+
 void RecordOpt(uint32_t site, const Value& v, Scope& scope) {
     if (ReadsAsNull(v)) AddEvent(scope.rec, site, FieldEventKind::OptNull);
 }
@@ -1179,6 +1194,8 @@ Value CaptureSubrecord(const Pattern& pattern, const uint8_t* data, size_t size,
     scope.rec = &rec;
     std::optional<Value> v = Exec(pattern, cur, scope);
     if (cur.pos < size) capture->tail = Slice(data + cur.pos, size - cur.pos);
+    std::stable_sort(capture->events.begin(), capture->events.end(),
+                     [](const FieldEvent& a, const FieldEvent& b) { return a.ordinal < b.ordinal; });
     capture->hasSize = pattern.usesRemaining;
     capture->size = static_cast<uint32_t>(size);
     return v ? std::move(*v) : Value();
@@ -1358,6 +1375,9 @@ bool Encode(const Pattern& p, const Value& v, Encoder& e, Scope& scope) {
             }
             // The decoder read ahead to pick an arm: try each one and keep the
             // one whose bytes pick it.
+            const uint32_t peekSite = e.site++;
+            const bool floatArm = e.Find(peekSite, FieldEventKind::PeekFloat) != nullptr;
+            e.Advance(peekSite);
             const int width = p.on == "$_peek_u8" ? 1 : p.on == "$_peek_u16" ? 2 : 4;
             std::vector<const Pattern*> arms;
             std::vector<const std::string*> keys;
@@ -1376,6 +1396,7 @@ bool Encode(const Pattern& p, const Value& v, Encoder& e, Scope& scope) {
             const auto mark = scope.Mark();
             for (size_t a = 0; a < arms.size(); ++a) {
                 bool produced = false, ok = true;
+                if (floatArm && !(arms[a]->type == PType::Prim && arms[a]->prim == Prim::F32)) continue;
                 try {
                     produced = Encode(*arms[a], v, e, scope);
                 } catch (const PatternError& err) {
@@ -1433,7 +1454,6 @@ bool Encode(const Pattern& p, const Value& v, Encoder& e, Scope& scope) {
         }
 
         case PType::Window: {
-            const uint32_t site = e.site++;
             size_t prefixAt = out.size();
             if (p.nPfx) out.resize(out.size() + p.nPfx, 0);
             const size_t bodyStart = out.size();
@@ -1451,6 +1471,7 @@ bool Encode(const Pattern& p, const Value& v, Encoder& e, Scope& scope) {
                 e.hasEnd = false;
             }
             Encode(*p.body, v, e, scope);
+            const uint32_t site = e.site++;
             e.hasEnd = savedHas;
             e.end = savedEnd;
             if (const FieldEvent* pad = e.Find(site, FieldEventKind::WindowPad)) e.Append(pad->data);
