@@ -31,7 +31,7 @@
 namespace skqe {
 namespace {
 
-constexpr int kSchemaVersion = 11;  // 11: NPC_ tables keep the 4th character (npc_, npc__snam); skqe_version; st_record_types
+constexpr int kSchemaVersion = 12;  // 12: rebuild tables (rb_); 11: NPC_ tables keep the 4th character (npc_, npc__snam); skqe_version; st_record_types
 constexpr int kDmlVersion = 1;
 #ifndef SKQE_VERSION
 #define SKQE_VERSION "dev"
@@ -297,6 +297,8 @@ struct StringRow {
 
 // Table ids besides the schema's (which are >= 0).
 constexpr int kOverflowTable = -1, kRawTable = -2, kRefsTable = -3;
+// Rows for rebuilding a plugin from the database (--with rebuild).
+constexpr int kRbNodeTable = -4, kRbFileTable = -5, kRbStatTable = -6;
 
 struct TableRow {
     int table;
@@ -362,10 +364,11 @@ void FillColumns(const Value& value, const std::vector<ColumnDef>& cols, size_t 
 // its strings tables -> string rows.
 // `modules`: the optional modules to decode too. `core` false = only those
 // modules (skqe db add): no forms rows, type table rows, header or strings.
+// `rebuild`: also write what the plugin file can't be rebuilt without.
 void DecodePlugin(const PluginInfo& info, const std::vector<PluginInfo>& all,
                   const std::unordered_map<std::string, int>& noByName, const std::string& language,
                   const PatternCatalog& catalog, const Schema& schema, const std::set<std::string>& modules,
-                  bool core, BatchQueue* queue) {
+                  bool core, bool rebuild, BatchQueue* queue) {
     Batch batch;
     batch.pluginNo = info.no;
     std::string err;
@@ -391,6 +394,23 @@ void DecodePlugin(const PluginInfo& info, const std::vector<PluginInfo>& all,
         size_t i = std::min<size_t>(stored >> 24, self);
         return ownerBase[i] + (stored & objMask[i]);
     };
+    // A form key back to the number stored in this plugin, as a rebuild does it.
+    const FormIdCanon canon = [&](uint32_t stored) {
+        const int64_t key = keyOf(stored);
+        const int64_t owner = key >> 24;
+        for (size_t i = 0; i < self; ++i) {
+            if (ownerBase[i] != owner * kKeyShift) continue;
+            return ((static_cast<uint32_t>(i) << 24) | static_cast<uint32_t>(key & 0xFFFFFF)) == stored;
+        }
+        return owner == info.no && ((static_cast<uint32_t>(self) << 24) | static_cast<uint32_t>(key & 0xFFFFFF)) == stored;
+    };
+    // Per plugin: how many of each kind of residual, and bytes (rb_stats).
+    std::map<std::string, std::pair<int64_t, int64_t>> rbStats;
+    auto stat = [&](const char* kind, int64_t bytes) {
+        auto& e = rbStats[kind];
+        ++e.first;
+        e.second += bytes;
+    };
 
     std::string rt;      // the record being decoded
     int64_t curKey = 0;  // and its form_key
@@ -405,6 +425,7 @@ void DecodePlugin(const PluginInfo& info, const std::vector<PluginInfo>& all,
         return Value::Int(ref);
     };
     const Plugin::SigFilter wanted = [&](const std::string& fs) {
+        if (rebuild) return true;
         const SubrecordDef* d = schema.Find(rt, fs);
         if (!d || d->module.empty()) return core;
         return modules.count(d->module) != 0;
@@ -417,18 +438,31 @@ void DecodePlugin(const PluginInfo& info, const std::vector<PluginInfo>& all,
         queue->Push(std::move(next));
     };
 
+    std::vector<int64_t> recNodeSeq;  // record index -> node sequence
+    if (rebuild) {
+        recNodeSeq.resize(plugin->records().size());
+        for (size_t n = 0; n < plugin->nodes().size(); ++n)
+            if (!plugin->nodes()[n].isGroup) recNodeSeq[plugin->nodes()[n].recordIndex] = static_cast<int64_t>(n);
+    }
     std::vector<uint8_t> scratch;
     std::vector<const SubrecordDef*> seen;
     std::unordered_map<int, int64_t> childIdx;
     const auto& tables = schema.tables();
     const auto& recs = plugin->records();
 
+    // Each field's element count, for rb_nodes: child rows per occurrence.
+    std::vector<size_t> lastElements;
+    auto r_flags = [](uint32_t flags) { return (flags & 0x40000) != 0; };
+
     // A record's fields -> its type table row, child rows, and rows for what
     // does not fit (overflow, raw).
+    RecordLayout layout;
     auto decodeFields = [&](const Record& r, int64_t key) {
         rt = r.type;
         curKey = key;
-        std::vector<Field> fields = plugin->Fields(r, &formIds, &wanted);
+        if (rebuild) layout = RecordLayout{};
+        std::vector<Field> fields =
+            plugin->Fields(r, &formIds, &wanted, rebuild ? &layout : nullptr, rebuild ? &canon : nullptr);
         int tt = core ? schema.TypeTable(rt) : -1;
         TableRow main;
         if (tt >= 0) {
@@ -439,6 +473,7 @@ void DecodePlugin(const PluginInfo& info, const std::vector<PluginInfo>& all,
         }
         seen.clear();
         childIdx.clear();
+        if (rebuild) lastElements.assign(fields.size(), 0);
         for (size_t k = 0; k < fields.size(); ++k) {
             const Field& f = fields[k];
             const SubrecordDef* def = schema.Find(rt, f.sig);
@@ -453,6 +488,7 @@ void DecodePlugin(const PluginInfo& info, const std::vector<PluginInfo>& all,
             if (def->child) {
                 const bool list = def->elementRows && f.value.kind() == Value::Kind::List;
                 const size_t n = list ? f.value.Items().size() : 1;
+                if (rebuild) lastElements[k] = n;
                 for (size_t e = 0; e < n; ++e) {
                     TableRow child;
                     child.table = def->table;
@@ -477,6 +513,124 @@ void DecodePlugin(const PluginInfo& info, const std::vector<PluginInfo>& all,
         if (tt >= 0) batch.rows.push_back(std::move(main));
     };
 
+    // One node of the file for rb_nodes: every group, and every record with
+    // what its fields' values don't say.
+    std::map<int64_t, int64_t> dupCount;  // form_key -> occurrences so far in this plugin
+    auto addNode = [&](int64_t seq, const FileNode& n, int64_t key) {
+        const uint8_t* h = plugin->bytes() + n.offset;
+        TableRow row;
+        row.table = kRbNodeTable;
+        row.cells.resize(17);
+        row.cells[0] = Cell::Int(info.no);
+        row.cells[1] = Cell::Int(seq);
+        row.cells[2] = Cell::Int(n.depth);
+        row.cells[3] = Cell::Int(n.isGroup ? 0 : 1);
+        row.cells[4] = Cell::Text(std::string(reinterpret_cast<const char*>(h), 4));
+        // group: label, type. record: flags, form id.
+        row.cells[5] = Cell::Int(U32(h + 8));
+        row.cells[6] = Cell::Int(U32(h + 12));
+        row.cells[7] = Cell::Int(U32(h + 16));
+        row.cells[8] = Cell::Int(U32(h + 20));
+        if (n.isGroup) {
+            batch.rows.push_back(std::move(row));
+            stat("group", 24);
+            return;
+        }
+        std::string sigs;
+        std::string extras;
+        auto varint = [](std::string* out, uint64_t v) {
+            while (v >= 0x80) {
+                out->push_back(static_cast<char>(0x80 | (v & 0x7F)));
+                v >>= 7;
+            }
+            out->push_back(static_cast<char>(v));
+        };
+        auto put = [&](uint64_t fieldIdx, uint8_t kind, uint64_t ordinal, const std::string& data) {
+            varint(&extras, fieldIdx);
+            varint(&extras, ordinal);
+            extras.push_back(static_cast<char>(kind));
+            varint(&extras, data.size());
+            extras += data;
+        };
+        int64_t fieldBytes = 0;
+        for (size_t f = 0; f < layout.fields.size(); ++f) {
+            const FieldLayout& fl = layout.fields[f];
+            if (!sigs.empty()) sigs += ' ';
+            for (unsigned char c : fl.sig) {
+                char buf[8];
+                if (c <= 0x20 || c >= 0x7F || c == '\\') {
+                    snprintf(buf, sizeof(buf), "\\x%02X", c);
+                    sigs += buf;
+                } else {
+                    sigs += static_cast<char>(c);
+                }
+            }
+            fieldBytes += fl.cap.size;
+            for (const auto& e : fl.cap.events) {
+                put(f, static_cast<uint8_t>(e.kind), e.ordinal, e.data);
+                const char* names[] = {"", "leaf_raw", "lstring_id", "text_utf8", "text_no_nul", "gap", "opt_null", "window_pad", "negative_zero"};
+                stat(names[static_cast<int>(e.kind)], static_cast<int64_t>(e.data.size()));
+            }
+            if (!fl.cap.tail.empty()) {
+                put(f, 20, 0, fl.cap.tail);
+                stat("field_tail", static_cast<int64_t>(fl.cap.tail.size()));
+            }
+            if (fl.cap.hasSize) {
+                std::string v;
+                varint(&v, fl.cap.size);
+                put(f, 21, 0, v);
+                stat("field_size", 0);
+            }
+            const bool canonicalXxxx = fl.viaXxxx && fl.cap.size > 0xFFFF && fl.sizeField == 0 && fl.xxxxData.empty();
+            if (fl.viaXxxx && !canonicalXxxx) {
+                std::string v(1, static_cast<char>(fl.sizeField & 0xFF));
+                v.push_back(static_cast<char>(fl.sizeField >> 8));
+                v += fl.xxxxData;
+                put(f, 22, 0, v);
+                stat("xxxx_odd", 0);
+            }
+        }
+        // How many list rows each occurrence holds, where a field that
+        // repeats also holds a list per occurrence.
+        {
+            const std::vector<FieldLayout>& fl = layout.fields;
+            for (size_t f = 0; f < fl.size(); ++f) {
+                const SubrecordDef* def = schema.Find(rt, fl[f].sig);
+                if (!def || !def->elementRows) continue;
+                bool repeated = false;
+                for (size_t g = 0; g < fl.size(); ++g)
+                    if (g != f && fl[g].sig == fl[f].sig) repeated = true;
+                if (!repeated) continue;
+                // The decoded list length is in the Field; kept in lastElementCounts.
+                std::string v;
+                varint(&v, static_cast<uint64_t>(lastElements[f]));
+                put(f, 23, 0, v);
+            }
+        }
+        row.cells[9] = Cell::Text(sigs);
+        row.cells[10] = Cell::Int(key);
+        row.cells[11] = Cell::Int(dupCount[key]++);
+        row.cells[12] = Cell::Int(static_cast<int64_t>(layout.fields.size()));
+        if (r_flags(U32(h + 8))) {
+            const uint32_t size = U32(h + 4);
+            if (size >= 6) row.cells[13] = Cell::Int(h[24 + 4] | (h[24 + 5] << 8));
+        }
+        if (!extras.empty()) {
+            stat("records_with_residuals", static_cast<int64_t>(extras.size()));
+            row.cells[14] = Cell::Bytes(std::move(extras));
+        }
+        if (!layout.tail.empty()) {
+            stat("record_tail", static_cast<int64_t>(layout.tail.size()));
+            row.cells[15] = Cell::Bytes(layout.tail);
+        }
+        if (layout.inflateFailed) {
+            stat("record_inflate_failed", U32(h + 4));
+            row.cells[16] = Cell::Bytes(std::string(reinterpret_cast<const char*>(h + 24), U32(h + 4)));
+        }
+        stat("record", fieldBytes);
+        batch.rows.push_back(std::move(row));
+    };
+
     // The TES4 header: one tes4 row per plugin (form_key 0), with its masters
     // and overridden-forms list (ONAM) in tes4_mast / tes4_onam. It is not a
     // form, so no forms row and no xref rows.
@@ -484,6 +638,7 @@ void DecodePlugin(const PluginInfo& info, const std::vector<PluginInfo>& all,
         refsOn = false;
         decodeFields(recs.front(), 0);
         refsOn = true;
+        if (rebuild) addNode(0, plugin->nodes().front(), 0);
     }
 
     for (size_t i = 1; i < recs.size(); ++i) {
@@ -513,7 +668,25 @@ void DecodePlugin(const PluginInfo& info, const std::vector<PluginInfo>& all,
         const int64_t key = row.key;
         batch.forms.push_back(std::move(row));
         decodeFields(r, key);
+        if (rebuild) addNode(recNodeSeq[i], plugin->nodes()[recNodeSeq[i]], key);
         flush();
+    }
+    if (core && rebuild) {
+        const auto& nodes = plugin->nodes();
+        for (size_t n = 0; n < nodes.size(); ++n)
+            if (nodes[n].isGroup) addNode(static_cast<int64_t>(n), nodes[n], 0);
+        const size_t off = plugin->trailingOffset();
+        const std::string trailing(reinterpret_cast<const char*>(plugin->bytes() + off), plugin->size() - off);
+        TableRow f;
+        f.table = kRbFileTable;
+        f.cells = {Cell::Int(info.no), trailing.empty() ? Cell() : Cell::Bytes(trailing)};
+        batch.rows.push_back(std::move(f));
+        for (const auto& s : rbStats) {
+            TableRow t;
+            t.table = kRbStatTable;
+            t.cells = {Cell::Int(info.no), Cell::Text(s.first), Cell::Int(s.second.first), Cell::Int(s.second.second)};
+            batch.rows.push_back(std::move(t));
+        }
     }
     for (int c = 0; core && c < 3; ++c) {
         for (const auto& s : plugin->strings().table(c)) {
@@ -611,6 +784,49 @@ CREATE TABLE subrecord_overflow(
 );
 
 -- Subrecords with no pattern, or whose bytes did not fit it: the raw bytes.
+-- Extra rebuild (--with rebuild): what the other tables can't rebuild a plugin
+-- file from, one row per group or record in file order. depth: groups around it.
+-- kind 1 = record (a = flags, b = FormID as stored); kind 0 = group (a = label, b = type).
+-- c, d: the header's two words at +16 and +20, as stored.
+CREATE TABLE rb_nodes(
+  plugin_no   INTEGER NOT NULL REFERENCES plugins,
+  seq         INTEGER NOT NULL,
+  depth       INTEGER NOT NULL,
+  kind        INTEGER NOT NULL,
+  sig         TEXT NOT NULL,
+  a           INTEGER NOT NULL,
+  b           INTEGER NOT NULL,
+  c           INTEGER NOT NULL,
+  d           INTEGER NOT NULL,
+  layout_id   INTEGER,          -- rb_layouts: the record's field signatures in file order
+  form_key    INTEGER,          -- 0 for TES4
+  dup_no      INTEGER,          -- nth record of this form in the plugin (0 for nearly all)
+  field_count INTEGER,
+  deflate_hdr INTEGER,          -- compressed records: the zlib stream's first two bytes
+  extras      BLOB,             -- each field's residuals: what its decoded values can't say
+  tail        BLOB,             -- bytes after the last whole field (rare)
+  raw_body    BLOB              -- a compressed record whose stream will not inflate, as stored
+);
+
+CREATE TABLE rb_layouts(
+  layout_id INTEGER PRIMARY KEY,
+  type      TEXT NOT NULL,
+  sigs      TEXT NOT NULL,      -- field signatures in file order, one space between
+  UNIQUE(type, sigs)
+);
+
+CREATE TABLE rb_files(
+  plugin_no INTEGER PRIMARY KEY,
+  trailing  BLOB                -- bytes after the last group or record
+);
+
+CREATE TABLE rb_stats(
+  plugin_no INTEGER NOT NULL,
+  kind      TEXT NOT NULL,      -- each kind of thing rb_nodes keeps
+  count     INTEGER NOT NULL,
+  bytes     INTEGER NOT NULL
+);
+
 CREATE TABLE subrecord_raw(
   form_key  INTEGER NOT NULL,
   plugin_no INTEGER NOT NULL,
@@ -1207,6 +1423,10 @@ const char* kCoreTables[][2] = {
     {"strings", "Every localized string of every plugin."},
     {"subrecord_overflow", "Extra occurrences of subrecords the catalog says occur once per record."},
     {"subrecord_raw", "Subrecords with no pattern, or whose bytes did not fit it."},
+    {"rb_nodes", "Rebuild data (--with rebuild): every group and record of each plugin in file order, the header words, and residuals the decoded columns can't hold."},
+    {"rb_layouts", "Rebuild data: each distinct record type and field signature sequence."},
+    {"rb_files", "Rebuild data: bytes after a plugin's last group or record."},
+    {"rb_stats", "Rebuild data: per plugin, counts of each kind of residual."},
     {"form_refs", "The xref: one row per FormID inside a record (this occurrence of form_key references ref_key). Index on ref_key: what references a form."},
     {"ref_paths", "The field a form_refs row comes from: record type and path in the subrecord (\"SNAM.Faction\", \"KWDA\")."},
     {"skqe_meta", "Build settings and versions."},
@@ -1359,7 +1579,9 @@ FROM plugin_facts f JOIN plugins p USING (plugin_no);
 // build-db and db add.
 struct RowSink {
     std::vector<Stmt> insTable;
-    Stmt insOverflow, insRaw, insRef, insPath;
+    Stmt insOverflow, insRaw, insRef, insPath, insRbNode, insRbLayout, insRbFile, insRbStat;
+    std::unordered_map<std::string, int64_t> rbLayoutIds;  // "TYPE|sigs" -> layout_id
+    int64_t nextLayoutId = 1;
     std::unordered_map<std::string, int64_t> pathIds;  // "TYPE PATH" -> path_id
     int64_t nextPathId = 1;
     int64_t rows = 0, refs = 0;
@@ -1375,7 +1597,12 @@ struct RowSink {
         insRaw.st = db.Prepare("INSERT INTO subrecord_raw VALUES(?,?,?,?,?,?,?)", error);
         insRef.st = db.Prepare("INSERT INTO form_refs VALUES(?,?,?,?)", error);
         insPath.st = db.Prepare("INSERT INTO ref_paths VALUES(?,?,?)", error);
-        return insOverflow.st && insRaw.st && insRef.st && insPath.st;
+        insRbNode.st = db.Prepare("INSERT INTO rb_nodes VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", error);
+        insRbLayout.st = db.Prepare("INSERT INTO rb_layouts VALUES(?,?,?)", error);
+        insRbFile.st = db.Prepare("INSERT OR REPLACE INTO rb_files VALUES(?,?)", error);
+        insRbStat.st = db.Prepare("INSERT INTO rb_stats VALUES(?,?,?,?)", error);
+        return insOverflow.st && insRaw.st && insRef.st && insPath.st && insRbNode.st && insRbLayout.st && insRbFile.st &&
+               insRbStat.st;
     }
 
     // Continues the path ids of an existing database (db add).
@@ -1410,6 +1637,27 @@ struct RowSink {
                     .Int(4, PathId(r.cells[3].s, r.cells[4].s));
                 if (!insRef.Run() && firstError->empty()) *firstError = db.Message();
                 ++refs;
+                continue;
+            }
+            if (r.table == kRbNodeTable) {
+                std::vector<Cell> cells = r.cells;
+                if (cells[3].i == 1) {  // a record: its signature sequence as an id
+                    const std::string key = cells[4].s + "|" + cells[9].s;
+                    auto it = rbLayoutIds.find(key);
+                    if (it == rbLayoutIds.end()) {
+                        int64_t id = nextLayoutId++;
+                        it = rbLayoutIds.emplace(key, id).first;
+                        insRbLayout.Int(1, id).Text(2, cells[4].s).Text(3, cells[9].s).Run();
+                    }
+                    cells[9] = Cell::Int(it->second);
+                }
+                if (!BindRun(insRbNode.st, cells) && firstError->empty()) *firstError = db.Message();
+                ++rows;
+                continue;
+            }
+            if (r.table == kRbFileTable || r.table == kRbStatTable) {
+                if (!BindRun(r.table == kRbFileTable ? insRbFile.st : insRbStat.st, r.cells) && firstError->empty())
+                    *firstError = db.Message();
                 continue;
             }
             sqlite3_stmt* st = r.table == kOverflowTable ? insOverflow.st
@@ -1540,7 +1788,13 @@ int BuildDb(const BuildOptions& opt, std::string* error) {
     std::set<std::string> extras;   // extras built (default ones unless --skip)
     for (const auto& e : kExtras)
         if (e.byDefault) extras.insert(e.name);
+    bool rebuild = false;
     for (const auto& m : opt.modules) {
+        if (m == "rebuild") {  // needs every module: a rebuild writes every field
+            rebuild = true;
+            for (const auto& km : Schema::Modules()) modules.insert(km.first);
+            continue;
+        }
         bool known = IsExtra(m);
         for (const auto& km : Schema::Modules()) known = known || km.first == m;
         if (!known) {
@@ -1723,7 +1977,7 @@ int BuildDb(const BuildOptions& opt, std::string* error) {
                     std::string failure;
                     try {
                         DecodePlugin(all[work[w]], all, noByName, opt.language, catalog, schema, modules, true,
-                                     &queue);
+                                     rebuild, &queue);
                     } catch (const std::exception& e) {
                         failure = e.what();
                     } catch (...) {
@@ -1786,7 +2040,10 @@ int BuildDb(const BuildOptions& opt, std::string* error) {
                               "DELETE FROM strings WHERE plugin_no=" + std::to_string(no) + ";" +
                               "DELETE FROM form_refs WHERE plugin_no=" + std::to_string(no) + ";" +
                               "DELETE FROM subrecord_overflow WHERE plugin_no=" + std::to_string(no) + ";" +
-                              "DELETE FROM subrecord_raw WHERE plugin_no=" + std::to_string(no) + ";";
+                              "DELETE FROM subrecord_raw WHERE plugin_no=" + std::to_string(no) + ";" +
+                              "DELETE FROM rb_nodes WHERE plugin_no=" + std::to_string(no) + ";" +
+                              "DELETE FROM rb_files WHERE plugin_no=" + std::to_string(no) + ";" +
+                              "DELETE FROM rb_stats WHERE plugin_no=" + std::to_string(no) + ";";
             for (const auto& t : schema.tables())
                 del += "DELETE FROM " + Quote(t.name) + " WHERE plugin_no=" + std::to_string(no) + ";";
             if (!db.Exec(del, error)) return 1;
@@ -1797,6 +2054,10 @@ int BuildDb(const BuildOptions& opt, std::string* error) {
 
         if (!db.Exec(kWinners, error)) return 1;
         say("winners");
+        if (rebuild) {
+            if (!db.Exec("CREATE INDEX rb_nodes_order ON rb_nodes(plugin_no, seq);", error)) return 1;
+            say("rebuild data");
+        }
         ExtraContext ctx{db, schema, catalog, opt.threads};
         if (!BuildExtras(ctx, extras, [&](const char* name) { say("%s", name); }, error)) return 1;
         std::string sql = kViews;
@@ -1924,6 +2185,7 @@ int BuildDb(const BuildOptions& opt, std::string* error) {
         mod.Text(1, "core").Text(2, NowIso()).Run();
         for (const auto& m : modules) mod.Text(1, m).Text(2, NowIso()).Run();
         for (const auto& e : extras) mod.Text(1, e).Text(2, NowIso()).Run();
+        if (rebuild) mod.Text(1, "rebuild").Text(2, NowIso()).Run();
         if (!db.Exec("COMMIT; ANALYZE;", error)) return 1;
         say("committed");
     }
@@ -1936,6 +2198,8 @@ int BuildDb(const BuildOptions& opt, std::string* error) {
 }
 
 std::vector<std::pair<std::string, std::string>> AvailableModules() { return Schema::Modules(); }
+
+void BuildSchemaForRebuild(const PatternCatalog& catalog, Schema* schema) { schema->Build(catalog, UsableName); }
 
 std::vector<std::string> LoadOrder(const BuildOptions& opt, const std::vector<std::pair<std::string, std::wstring>>* present,
                                    std::string* error) {
@@ -2176,7 +2440,7 @@ int AddModules(const AddOptions& opt, std::string* error) {
                 for (size_t w; (w = nextWork++) < work.size();) {
                     std::string failure;
                     try {
-                        DecodePlugin(all[work[w]], all, noByName, language, catalog, schema, modules, false, &queue);
+                        DecodePlugin(all[work[w]], all, noByName, language, catalog, schema, modules, false, false, &queue);
                     } catch (const std::exception& e) {
                         failure = e.what();
                     } catch (...) {

@@ -6,6 +6,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -65,6 +66,50 @@ struct TraceLeaf {
 // end of the pattern belong to no leaf.
 Value TraceSubrecord(const Pattern& pattern, const uint8_t* data, size_t size, const DecodeContext& ctx,
                      std::vector<TraceLeaf>* leaves);
+
+// What a decoded value cannot say, recorded per field when a database is built
+// for rebuilding (build-db --with rebuild) and used by EncodeSubrecord. `ordinal`
+// numbers the pattern's steps in decode order, so a rebuild applies each event at
+// the step it came from.
+enum class FieldEventKind : uint8_t {
+    LeafRaw = 1,    // the value does not give these exact bytes back (rounded, unnamed flag bits, NaN, odd FormID...)
+    LString = 2,    // the string ID (u32) behind a localized text
+    TextUtf8 = 3,   // text stored as UTF-8 rather than the default Windows-1252
+    TextNoNul = 4,  // a zero-terminated text with no terminator
+    Gap = 5,        // non-zero bytes of a skip
+    OptNull = 6,    // an optional part that is present though its value reads as null
+    WindowPad = 7,  // bytes of a window its contents do not reach
+    NegZero = 8,    // a float that is -0.0: SQLite stores it as 0.0
+};
+
+struct FieldEvent {
+    uint32_t ordinal = 0;
+    FieldEventKind kind = FieldEventKind::LeafRaw;
+    std::string data;
+};
+
+struct FieldCapture {
+    std::vector<FieldEvent> events;  // in ordinal order
+    std::string tail;                // bytes past the end of the pattern
+    bool hasSize = false;            // the pattern reads $_remaining: the field's size is needed to pick arms
+    uint32_t size = 0;
+};
+
+// Whether a stored FormID comes back exactly from its database key.
+using FormIdCanon = std::function<bool(uint32_t stored)>;
+
+// DecodeSubrecord that also fills `capture`.
+Value CaptureSubrecord(const Pattern& pattern, const uint8_t* data, size_t size, const DecodeContext& ctx,
+                       const FormIdCanon& canon, FieldCapture* capture);
+
+// The bytes of a whole field from its value and its events: the inverse of
+// CaptureSubrecord. `value` is as build-db stores it (FormIDs as form keys,
+// localized strings as text). `formKey` turns a key back into the stored
+// number; `size` is the field's size when known. False with *err when the value
+// doesn't fit the pattern.
+bool EncodeSubrecord(const Pattern& pattern, const Value& value, const DecodeContext& ctx,
+                     const std::vector<FieldEvent>& events, const std::function<bool(int64_t, uint32_t*)>& formKey,
+                     std::optional<uint32_t> size, std::vector<uint8_t>* out, std::string* err);
 
 // The bytes for a new value of one leaf. `cur` is what the leaf holds now
 // (flags keep the bits nobody named). Inputs, by type: numbers (also in a

@@ -10,7 +10,13 @@
 #include <string>
 #include <vector>
 
+#include "db_schema.h"
+#include "pattern_engine.h"
+
 namespace skqe {
+
+// The schema build-db uses, for the code that reads it back.
+void BuildSchemaForRebuild(const PatternCatalog& catalog, Schema* schema);
 
 struct BuildOptions {
     std::wstring out;                  // the .db to write (replaced when the build succeeds)

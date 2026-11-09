@@ -162,6 +162,7 @@ bool Plugin::Parse(std::string* error) {
     p->keyOwners_ = p->mastersUtf8();
     p->keyOwners_.push_back(ToUtf8(p->name_));
     p->records_.push_back({"TES4", 0, U32(d + 8), U16(d + 20), 0, 0});
+    p->nodes_.push_back({false, 0, 0, 0});
 
     // Every record, with the WRLD / CELL / DIAL it sits in.
     struct Group {
@@ -169,7 +170,8 @@ bool Plugin::Parse(std::string* error) {
         uint32_t type, label;
     };
     std::vector<Group> groups;
-    for (size_t q = 24 + hdrSize; q + 24 <= p->size_;) {
+    size_t q = 24 + hdrSize;
+    while (q + 24 <= p->size_) {
         while (!groups.empty() && q >= groups.back().end) groups.pop_back();
         const uint8_t* r = d + q;
         if (memcmp(r, "GRUP", 4) == 0) {
@@ -182,6 +184,7 @@ bool Plugin::Parse(std::string* error) {
                 *error = "damaged plugin: a group at offset " + std::to_string(q) + " has an impossible size";
                 return false;
             }
+            p->nodes_.push_back({true, static_cast<int>(groups.size()), q, -1});
             groups.push_back({q + gsize, U32(r + 12), U32(r + 8)});
             q += 24;
             continue;
@@ -199,10 +202,12 @@ bool Plugin::Parse(std::string* error) {
                 break;
             }
         }
+        p->nodes_.push_back({false, static_cast<int>(groups.size()), q, static_cast<int>(p->records_.size())});
         p->records_.push_back(
             {std::string(reinterpret_cast<const char*>(r), 4), U32(r + 12), U32(r + 8), U16(r + 20), parent, q});
         q += 24 + len;
     }
+    p->trailing_ = q;
     for (size_t i = 1; i < p->records_.size(); ++i) p->byFormId_.emplace_back(p->records_[i].formId, i);
     std::stable_sort(p->byFormId_.begin(), p->byFormId_.end(),
                      [](const auto& a, const auto& b) { return a.first < b.first; });
@@ -313,12 +318,16 @@ bool Plugin::RawSubrecords(const Record& r, std::vector<RawSub>* out) const {
     return true;
 }
 
-std::vector<Field> Plugin::Fields(const Record& r, const FormIdMap* formIds, const SigFilter* wanted) const {
+std::vector<Field> Plugin::Fields(const Record& r, const FormIdMap* formIds, const SigFilter* wanted,
+                                  RecordLayout* layout, const FormIdCanon* canon) const {
     std::vector<Field> out;
     std::vector<uint8_t> inflated;
     const uint8_t* body;
     size_t size;
-    if (!Body(r, &inflated, &body, &size)) return out;
+    if (!Body(r, &inflated, &body, &size)) {
+        if (layout) layout->inflateFailed = true;
+        return out;
+    }
     DecodeContext ctx;
     ctx.rt = r.type;
     ctx.formVersion = r.formVersion;
@@ -326,20 +335,31 @@ std::vector<Field> Plugin::Fields(const Record& r, const FormIdMap* formIds, con
     int64_t lastEpft = 0;
     uint32_t big = 0;
     bool haveBig = false;
-    for (size_t q = 0; q + 6 <= size;) {
+    std::string xxxxData;
+    size_t tailStart = 0;
+    size_t q = 0;
+    for (; q + 6 <= size;) {
+        const size_t fieldStart = q;
         std::string fs(reinterpret_cast<const char*>(body + q), 4);
         size_t len = U16(body + q + 4);
+        uint16_t sizeField = U16(body + q + 4);
         q += 6;
+        bool xxxx = haveBig;
         if (haveBig) {
             len = big;
             haveBig = false;
         }
-        if (q + len > size) break;
+        if (q + len > size) {
+            q = fieldStart;
+            break;
+        }
         const uint8_t* data = body + q;
         q += len;
         if (fs == "XXXX" && len >= 4) {  // the next subrecord is longer than 65535 bytes
             big = U32(data);
             haveBig = true;
+            xxxxData.assign(reinterpret_cast<const char*>(data), len);
+            tailStart = fieldStart;
             continue;
         }
         if (r.type == "PERK") {
@@ -352,10 +372,18 @@ std::vector<Field> Plugin::Fields(const Record& r, const FormIdMap* formIds, con
         if (wanted && !(*wanted)(fs)) continue;
         Field f;
         f.sig = fs;
+        FieldLayout flay;
+        if (layout) {
+            flay.sig = fs;
+            flay.viaXxxx = xxxx;
+            flay.sizeField = sizeField;
+            if (xxxx && xxxxData.size() != 4) flay.xxxxData = xxxxData;
+        }
         if (const Pattern* pat = catalog_->Find(r.type, fs)) {
             ctx.fsig = fs;
             try {
-                f.value = DecodeSubrecord(*pat, data, len, ctx);
+                f.value = layout ? CaptureSubrecord(*pat, data, len, ctx, *canon, &flay.cap)
+                                 : DecodeSubrecord(*pat, data, len, ctx);
                 std::string path = fs;
                 Resolve(r.type, fs, formIds, &f.value, &path);
                 f.decoded = true;
@@ -371,8 +399,15 @@ std::vector<Field> Plugin::Fields(const Record& r, const FormIdMap* formIds, con
             }
             f.value = Value::Str(hex);
         }
+        if (layout) {
+            if (!f.decoded) flay.cap = FieldCapture{};
+            flay.cap.size = static_cast<uint32_t>(len);
+            layout->fields.push_back(std::move(flay));
+        }
         out.push_back(std::move(f));
     }
+    if (layout && q < size) layout->tail.assign(reinterpret_cast<const char*>(body + q), size - q);
+    if (layout && haveBig) layout->tail.insert(0, reinterpret_cast<const char*>(body + tailStart), q - tailStart);
     return out;
 }
 

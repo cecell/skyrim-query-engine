@@ -726,7 +726,10 @@ OPTIONS
                            masters, Skyrim.ccc order, then by name).
                            Either way masters (ESM flag) load first.
   --language <name>        strings language (default english).
-  --with m1,m2             build optional modules too (see MODULES).
+  --with m1,m2             build optional modules too (see MODULES). rebuild adds
+                           what skqeedit rebuild needs to write each plugin back
+                           from the database alone (rb_* tables) and builds every
+                           module with it.
   --skip e1,e2             leave out extras built by default (see EXTRAS).
   --threads <n>            decode threads (default: logical cores - 1).
   --quiet                  no progress output.

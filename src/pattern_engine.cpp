@@ -57,6 +57,8 @@ struct Pattern {
     // Bitfield
     int size = 4;
     std::map<int, std::string> bits;
+
+    bool usesRemaining = false;  // this node or one below it reads $_remaining
 };
 
 namespace {
@@ -115,7 +117,21 @@ const Value& Required(const Value& obj, const char* key, const char* node) {
     return *v;
 }
 
+bool ReadsRemaining(const std::optional<Value>& n) { return n && n->IsString() && n->AsString() == "$_remaining"; }
+
+std::shared_ptr<const Pattern> CompileNode(const Value& j);
+
 std::shared_ptr<const Pattern> Compile(const Value& j) {
+    std::shared_ptr<const Pattern> c = CompileNode(j);
+    auto* p = const_cast<Pattern*>(c.get());
+    p->usesRemaining = (p->type == PType::Union && p->on == "$_remaining") || ReadsRemaining(p->n) ||
+                       (p->body && p->body->usesRemaining) || (p->deflt && p->deflt->usesRemaining);
+    for (const auto& item : p->items) p->usesRemaining = p->usesRemaining || item.first->usesRemaining;
+    for (const auto& kv : p->cases) p->usesRemaining = p->usesRemaining || kv.second->usesRemaining;
+    return c;
+}
+
+std::shared_ptr<const Pattern> CompileNode(const Value& j) {
     auto p = std::make_shared<Pattern>();
     switch (j.kind()) {
         case Value::Kind::String: {
@@ -258,6 +274,8 @@ struct Cursor {
     uint32_t ReadUint(int width) { return width == 1 ? U8() : width == 2 ? U16() : U32(); }
 };
 
+struct Recorder;
+
 class Scope {
 public:
     explicit Scope(const DecodeContext& ctx) {
@@ -289,7 +307,14 @@ public:
     void Pop() {
         if (frames_.size() > 1) frames_.pop_back();
     }
+    // Encoder trials: back to an earlier state.
+    std::pair<size_t, size_t> Mark() const { return {frames_.size(), frames_.back().size()}; }
+    void Restore(std::pair<size_t, size_t> m) {
+        frames_.resize(m.first);
+        frames_.back().resize(m.second, {"", Value()});
+    }
     std::vector<TraceLeaf>* trace = nullptr;  // set by TraceSubrecord: also report where each leaf's bytes are
+    Recorder* rec = nullptr;                  // set by CaptureSubrecord: note what the value cannot say
 
     // A literal, a "$name" / "$@KEY" lookup, or one of the meta-refs.
     Value Resolve(const Value& raw, const Cursor& cur) const {
@@ -515,13 +540,28 @@ void PrefixLeaves(std::vector<TraceLeaf>* leaves, size_t from, size_t to, const 
     }
 }
 
+// Notes what a leaf's value can't give back. Defined below, next to the encoder.
+void RecordLeaf(const Pattern& p, uint32_t site, const uint8_t* start, size_t n, const Value& v, Scope& scope);
+void RecordGap(const Pattern& p, uint32_t site, const uint8_t* start, size_t n, Scope& scope);
+void RecordOpt(uint32_t site, const Value& v, Scope& scope);
+void RecordPad(uint32_t site, const uint8_t* start, size_t n, Scope& scope);
+uint32_t RecSite(Scope& scope);
+struct RecMark {
+    size_t events = 0;
+    uint32_t site = 0;
+};
+RecMark RecordMark(Scope& scope);
+void RecordRollback(Scope& scope, RecMark m);
+
 // nullopt = a skip, which an enclosing seq drops.
 std::optional<Value> Exec(const Pattern& p, Cursor& cur, Scope& scope) {
     switch (p.type) {
         case PType::Prim: {
             size_t start = cur.pos;
+            const uint32_t site = scope.rec ? RecSite(scope) : 0;
             Value v = ExecPrim(p, cur, scope);
             if (scope.trace) scope.trace->push_back({"", start, cur.pos - start, &p, v, p.bindAs.has_value()});
+            if (scope.rec) RecordLeaf(p, site, cur.data + start, cur.pos - start, v, scope);
             return v;
         }
 
@@ -594,6 +634,7 @@ std::optional<Value> Exec(const Pattern& p, Cursor& cur, Scope& scope) {
                     scope.Push();
                     std::optional<Value> v;
                     size_t mark = scope.trace ? scope.trace->size() : 0;
+                    const RecMark recMark = scope.rec ? RecordMark(scope) : RecMark{};
                     try {
                         v = Exec(*p.body, cur, scope);
                     } catch (const PatternError& e) {
@@ -601,6 +642,7 @@ std::optional<Value> Exec(const Pattern& p, Cursor& cur, Scope& scope) {
                         if (!e.overread()) throw;
                         cur.pos = start;
                         if (scope.trace) scope.trace->resize(mark);  // rolled back
+                        if (scope.rec) RecordRollback(scope, recMark);
                         break;
                     }
                     scope.Pop();
@@ -628,17 +670,26 @@ std::optional<Value> Exec(const Pattern& p, Cursor& cur, Scope& scope) {
             return Exec(*c, cur, scope);
         }
 
-        case PType::Opt:
+        case PType::Opt: {
+            const uint32_t site = scope.rec ? RecSite(scope) : 0;
             if (cur.AtEnd()) return Value();
-            return Exec(*p.body, cur, scope);
+            std::optional<Value> r = Exec(*p.body, cur, scope);
+            if (scope.rec) RecordOpt(site, r ? *r : Value(), scope);
+            return r;
+        }
 
         case PType::Skip: {
+            const uint32_t site = scope.rec ? RecSite(scope) : 0;
             int64_t n = ResolveCount(*p.n, scope, cur, "skip");
-            if (n > 0) cur.Read(static_cast<size_t>(n));
+            if (n > 0) {
+                const uint8_t* b = cur.Read(static_cast<size_t>(n));
+                if (scope.rec) RecordGap(p, site, b, static_cast<size_t>(n), scope);
+            }
             return std::nullopt;
         }
 
         case PType::Bytes: {
+            if (scope.rec) RecSite(scope);
             size_t n = p.n ? static_cast<size_t>(ResolveCount(*p.n, scope, cur, "bytes")) : cur.Remaining();
             size_t start = cur.pos;
             const uint8_t* b = cur.Read(n);
@@ -648,6 +699,7 @@ std::optional<Value> Exec(const Pattern& p, Cursor& cur, Scope& scope) {
         }
 
         case PType::Window: {
+            const uint32_t site = scope.rec ? RecSite(scope) : 0;
             size_t len;
             if (p.nPfx) len = cur.ReadUint(p.nPfx);
             else if (p.n) len = static_cast<size_t>(ResolveCount(*p.n, scope, cur, "window"));
@@ -664,6 +716,7 @@ std::optional<Value> Exec(const Pattern& p, Cursor& cur, Scope& scope) {
                 cur.pos = subEnd;
                 throw;
             }
+            if (scope.rec && cur.pos < subEnd) RecordPad(site, cur.data + cur.pos, subEnd - cur.pos, scope);
             cur.end = savedEnd;
             cur.pos = subEnd;  // always skip the whole window
             return r ? std::move(*r) : Value();
@@ -671,6 +724,7 @@ std::optional<Value> Exec(const Pattern& p, Cursor& cur, Scope& scope) {
 
         case PType::Bitfield: {
             size_t start = cur.pos;
+            const uint32_t site = scope.rec ? RecSite(scope) : 0;
             uint32_t raw = cur.ReadUint(p.size);
             std::vector<Value> flags;
             for (const auto& [bit, name] : p.bits) {
@@ -679,6 +733,7 @@ std::optional<Value> Exec(const Pattern& p, Cursor& cur, Scope& scope) {
             if (p.bindAs) scope.Bind(*p.bindAs, Value::Int(raw));
             Value v = Value::List(std::move(flags));
             if (scope.trace) scope.trace->push_back({"", start, cur.pos - start, &p, v, p.bindAs.has_value()});
+            if (scope.rec) RecordLeaf(p, site, cur.data + start, cur.pos - start, v, scope);
             return v;
         }
     }
@@ -986,6 +1041,470 @@ bool EncodeLeaf(const Pattern& p, const Value& in, const uint8_t* cur, size_t cu
         case Prim::ValueRef: return Fail(err, "a computed value has no bytes of its own");
     }
     return Fail(err, "unknown type");
+}
+
+// ---- what a value can't say, and writing a whole field back -------------------
+
+namespace {
+
+struct Recorder {
+    const FormIdCanon* canon = nullptr;
+    FieldCapture* out = nullptr;
+    uint32_t next = 0;
+};
+
+void AddEvent(Recorder* r, uint32_t site, FieldEventKind k, std::string data = {}) {
+    r->out->events.push_back({site, k, std::move(data)});
+}
+
+std::string Slice(const uint8_t* p, size_t n) { return std::string(reinterpret_cast<const char*>(p), n); }
+
+// After Resolve this reads as nothing, so no column would hold it.
+bool ReadsAsNull(const Value& v) {
+    switch (v.kind()) {
+        case Value::Kind::Null: return true;
+        case Value::Kind::String: return v.AsString() == "[00000000]";
+        case Value::Kind::Float: return !std::isfinite(v.AsFloat());
+        case Value::Kind::List:
+            if (v.Items().empty()) return false;
+            for (const auto& x : v.Items())
+                if (!ReadsAsNull(x)) return false;
+            return true;
+        case Value::Kind::Map:
+            if (v.Members().empty()) return false;
+            for (const auto& m : v.Members())
+                if (!ReadsAsNull(m.second)) return false;
+            return true;
+        default: return false;
+    }
+}
+
+uint32_t RecSite(Scope& scope) { return scope.rec->next++; }
+
+RecMark RecordMark(Scope& scope) { return {scope.rec->out->events.size(), scope.rec->next}; }
+
+void RecordRollback(Scope& scope, RecMark m) {
+    scope.rec->out->events.resize(m.events);
+    scope.rec->next = m.site;
+}
+
+void RecordOpt(uint32_t site, const Value& v, Scope& scope) {
+    if (ReadsAsNull(v)) AddEvent(scope.rec, site, FieldEventKind::OptNull);
+}
+
+void RecordGap(const Pattern&, uint32_t site, const uint8_t* start, size_t n, Scope& scope) {
+    if (std::any_of(start, start + n, [](uint8_t b) { return b != 0; }))
+        AddEvent(scope.rec, site, FieldEventKind::Gap, Slice(start, n));
+}
+
+void RecordPad(uint32_t site, const uint8_t* start, size_t n, Scope& scope) {
+    AddEvent(scope.rec, site, FieldEventKind::WindowPad, Slice(start, n));
+}
+
+void RecordLeaf(const Pattern& p, uint32_t site, const uint8_t* start, size_t n, const Value& v, Scope& scope) {
+    Recorder* rec = scope.rec;
+    if (v.kind() == Value::Kind::Float && !std::isfinite(v.AsFloat())) {
+        AddEvent(rec, site, FieldEventKind::LeafRaw, Slice(start, n));
+        return;
+    }
+    if (v.kind() == Value::Kind::Float && v.AsFloat() == 0.0 && std::signbit(v.AsFloat())) {
+        if (p.type == PType::Prim && p.prim == Prim::F32) AddEvent(rec, site, FieldEventKind::NegZero);
+        else AddEvent(rec, site, FieldEventKind::LeafRaw, Slice(start, n));
+        return;
+    }
+    const Value* loc = scope.Lookup("@Localized");
+    const bool localized = loc && loc->kind() == Value::Kind::Bool ? loc->AsBool() : true;
+    std::string err;
+    std::vector<uint8_t> tmp;
+    auto rawMatches = [&] { return tmp.size() == n && (n == 0 || memcmp(tmp.data(), start, n) == 0); };
+    if (p.type == PType::Bitfield) {
+        if (!EncodeLeaf(p, v, nullptr, 0, localized, &tmp, &err) || !rawMatches())
+            AddEvent(rec, site, FieldEventKind::LeafRaw, Slice(start, n));
+        return;
+    }
+    switch (p.prim) {
+        case Prim::U8: case Prim::U16: case Prim::U32: case Prim::I8: case Prim::I16: case Prim::I32:
+        case Prim::F32: case Prim::EmptyMarker: case Prim::ValueRef: case Prim::ColorRgb: case Prim::ColorRgba:
+            return;
+        case Prim::Formid: {
+            uint32_t stored = 0;
+            memcpy(&stored, start, 4);
+            if (stored != 0 && !(*rec->canon)(stored)) AddEvent(rec, site, FieldEventKind::LeafRaw, Slice(start, n));
+            return;
+        }
+        case Prim::Lstring:
+            if (localized) {
+                uint32_t id = 0;
+                memcpy(&id, start, 4);
+                if (id != 0) AddEvent(rec, site, FieldEventKind::LString, Slice(start, 4));
+                return;
+            }
+            [[fallthrough]];
+        case Prim::Zstring:
+        case Prim::Str8:
+        case Prim::Str16:
+        case Prim::Str32: {
+            const bool z = p.prim == Prim::Lstring || p.prim == Prim::Zstring;
+            size_t prefix = z ? 0 : p.prim == Prim::Str8 ? 1 : p.prim == Prim::Str16 ? 2 : 4;
+            const bool hadNul = z && n > 0 && start[n - 1] == 0;
+            size_t textLen = n - prefix - (hadNul ? 1 : 0);
+            const uint8_t* text = start + prefix;
+            std::string canonical = TextToFile(v.AsString(), nullptr, 0);
+            const bool sameCanonical = canonical.size() == textLen && memcmp(canonical.data(), text, textLen) == 0;
+            const bool sameUtf8 = v.AsString().size() == textLen && memcmp(v.AsString().data(), text, textLen) == 0;
+            if (!sameCanonical && !sameUtf8) {
+                AddEvent(rec, site, FieldEventKind::LeafRaw, Slice(start, n));
+                return;
+            }
+            if (!sameCanonical) AddEvent(rec, site, FieldEventKind::TextUtf8);
+            if (z && !hadNul) AddEvent(rec, site, FieldEventKind::TextNoNul);
+            return;
+        }
+        default:
+            break;
+    }
+    if (!EncodeLeaf(p, v, nullptr, 0, localized, &tmp, &err) || !rawMatches())
+        AddEvent(rec, site, FieldEventKind::LeafRaw, Slice(start, n));
+}
+
+}  // namespace
+
+Value CaptureSubrecord(const Pattern& pattern, const uint8_t* data, size_t size, const DecodeContext& ctx,
+                       const FormIdCanon& canon, FieldCapture* capture) {
+    Recorder rec;
+    rec.canon = &canon;
+    rec.out = capture;
+    Cursor cur{data, 0, size};
+    Scope scope(ctx);
+    scope.rec = &rec;
+    std::optional<Value> v = Exec(pattern, cur, scope);
+    if (cur.pos < size) capture->tail = Slice(data + cur.pos, size - cur.pos);
+    capture->hasSize = pattern.usesRemaining;
+    capture->size = static_cast<uint32_t>(size);
+    return v ? std::move(*v) : Value();
+}
+
+namespace {
+
+struct Encoder {
+    const std::vector<FieldEvent>* events;
+    size_t next = 0;
+    uint32_t site = 0;
+    const std::function<bool(int64_t, uint32_t*)>* formKey;
+    std::vector<uint8_t>* out;
+    bool hasEnd = false;
+    size_t end = 0;  // the field's size, or a window's end
+
+    const FieldEvent* Find(uint32_t s, FieldEventKind k) const {
+        for (size_t i = next; i < events->size() && (*events)[i].ordinal <= s; ++i)
+            if ((*events)[i].ordinal == s && (*events)[i].kind == k) return &(*events)[i];
+        return nullptr;
+    }
+    void Advance(uint32_t s) {
+        while (next < events->size() && (*events)[next].ordinal <= s) ++next;
+    }
+    Cursor CursorNow() const { return Cursor{out->data(), out->size(), hasEnd ? end : out->size()}; }
+    void Append(const std::string& b) { out->insert(out->end(), b.begin(), b.end()); }
+};
+
+[[noreturn]] void EncFail(const std::string& why) { throw PatternError(false, "encode: " + why); }
+
+bool Encode(const Pattern& p, const Value& v, Encoder& e, Scope& scope);
+
+void EncodePrim(const Pattern& p, const Value& v, Encoder& e, Scope& scope) {
+    const uint32_t site = e.site++;
+    std::vector<uint8_t>& out = *e.out;
+    const size_t start = out.size();
+    const Value* loc = scope.Lookup("@Localized");
+    const bool localized = loc && loc->kind() == Value::Kind::Bool ? loc->AsBool() : true;
+    std::string err;
+    std::vector<uint8_t> tmp;
+    auto putLeaf = [&](const Value& value) {
+        if (!EncodeLeaf(p, value, nullptr, 0, localized, &tmp, &err)) EncFail(err);
+        out.insert(out.end(), tmp.begin(), tmp.end());
+    };
+    auto putText = [&] {
+        if (!v.IsString()) EncFail("expected text");
+        const bool z = p.prim == Prim::Lstring || p.prim == Prim::Zstring;
+        if (e.Find(site, FieldEventKind::TextUtf8)) {
+            const std::string& t = v.AsString();
+            if (!z) PutLE(t.size(), p.prim == Prim::Str8 ? 1 : p.prim == Prim::Str16 ? 2 : 4, &out);
+            out.insert(out.end(), t.begin(), t.end());
+            if (z) out.push_back(0);
+        } else {
+            putLeaf(v);
+        }
+        if (z && e.Find(site, FieldEventKind::TextNoNul)) out.pop_back();
+    };
+
+    if (const FieldEvent* raw = e.Find(site, FieldEventKind::LeafRaw)) {
+        e.Append(raw->data);
+    } else if (e.Find(site, FieldEventKind::NegZero)) {
+        PutLE(0x80000000u, 4, &out);
+    } else {
+        switch (p.prim) {
+            case Prim::EmptyMarker:
+            case Prim::ValueRef:
+                break;
+            case Prim::Lstring:
+                if (localized) {
+                    if (const FieldEvent* id = e.Find(site, FieldEventKind::LString)) {
+                        e.Append(id->data);
+                    } else if (v.IsNull() || (v.IsString() && v.AsString().empty())) {
+                        PutLE(0, 4, &out);
+                    } else {
+                        putLeaf(v);  // "[LSTRING:0x...]": no strings file had it
+                    }
+                } else {
+                    putText();
+                }
+                break;
+            case Prim::Zstring:
+            case Prim::Str8:
+            case Prim::Str16:
+            case Prim::Str32:
+                putText();
+                break;
+            case Prim::Formid: {
+                uint32_t stored = 0;
+                if (v.kind() == Value::Kind::Int) {
+                    if (!(*e.formKey)(v.AsInt(), &stored)) EncFail("no such master for a FormID");
+                } else if (!v.IsNull()) {
+                    EncFail("expected a FormID");
+                }
+                PutLE(stored, 4, &out);
+                break;
+            }
+            default:
+                if (v.IsNull()) EncFail("a value is missing");
+                putLeaf(v);
+                break;
+        }
+    }
+    e.Advance(site);
+    if (p.bindAs) {
+        Cursor c{out.data(), start, out.size()};
+        ExecPrim(p, c, scope);
+    }
+}
+
+bool Encode(const Pattern& p, const Value& v, Encoder& e, Scope& scope) {
+    std::vector<uint8_t>& out = *e.out;
+    switch (p.type) {
+        case PType::Prim:
+            EncodePrim(p, v, e, scope);
+            return true;
+
+        case PType::Seq: {
+            bool labeled = false;
+            int yielding = 0;
+            for (const auto& item : p.items) {
+                if (item.second) labeled = true;
+                if (item.first->type != PType::Skip) ++yielding;
+            }
+            const bool single = !labeled && p.unwrap && yielding == 1;
+            if (!labeled && !single && !v.IsNull() && v.kind() != Value::Kind::List) EncFail("a list was expected");
+            if (labeled && !v.IsNull() && v.kind() != Value::Kind::Map) EncFail("an object was expected");
+            size_t i = 0;
+            static const Value kNull;
+            for (const auto& item : p.items) {
+                const Value* child = &kNull;
+                if (single) {
+                    child = &v;
+                } else if (labeled && v.kind() == Value::Kind::Map) {
+                    std::string key = item.second ? *item.second : "_" + std::to_string(i);
+                    if (const Value* m = v.Find(key)) child = m;
+                } else if (!labeled && v.kind() == Value::Kind::List && i < v.Items().size()) {
+                    child = &v.Items()[i];
+                }
+                if (Encode(*item.first, *child, e, scope)) ++i;
+            }
+            return true;
+        }
+
+        case PType::Repeat: {
+            static const std::vector<Value> kEmpty;
+            if (v.kind() != Value::Kind::List && !v.IsNull()) EncFail("a list was expected");
+            const std::vector<Value>& items = v.IsNull() ? kEmpty : v.Items();
+            if (p.nPfx) PutLE(items.size(), p.nPfx, &out);
+            for (const auto& it : items) {
+                scope.Push();
+                try {
+                    Encode(*p.body, it, e, scope);
+                } catch (...) {
+                    scope.Pop();
+                    throw;
+                }
+                scope.Pop();
+            }
+            return true;
+        }
+
+        case PType::Union: {
+            const bool peek = p.on.rfind("$_peek", 0) == 0;
+            if (!peek) {
+                Cursor c = e.CursorNow();
+                if (p.on == "$_remaining" && !e.hasEnd) EncFail("the field's size is not known");
+                Value on = scope.Resolve(Value::Str(p.on), c);
+                if (p.mask) {
+                    int64_t i;
+                    if (!on.ToInt(&i)) EncFail("union mask on a value that is not an integer");
+                    on = Value::Int(i & *p.mask);
+                }
+                auto it = p.cases.find(on.LookupKey());
+                const Pattern* arm = it != p.cases.end() ? it->second.get() : p.deflt.get();
+                if (!arm) EncFail("union has no arm for " + on.LookupKey());
+                return Encode(*arm, v, e, scope);
+            }
+            // The decoder read ahead to pick an arm: try each one and keep the
+            // one whose bytes pick it.
+            const int width = p.on == "$_peek_u8" ? 1 : p.on == "$_peek_u16" ? 2 : 4;
+            std::vector<const Pattern*> arms;
+            std::vector<const std::string*> keys;
+            for (const auto& c : p.cases) {
+                arms.push_back(c.second.get());
+                keys.push_back(&c.first);
+            }
+            if (p.deflt) {
+                arms.push_back(p.deflt.get());
+                keys.push_back(nullptr);
+            }
+            std::string firstFailure;
+            const size_t startSize = out.size();
+            const size_t startNext = e.next;
+            const uint32_t startSite = e.site;
+            const auto mark = scope.Mark();
+            for (size_t a = 0; a < arms.size(); ++a) {
+                bool produced = false, ok = true;
+                try {
+                    produced = Encode(*arms[a], v, e, scope);
+                } catch (const PatternError& err) {
+                    if (firstFailure.empty()) firstFailure = err.what();
+                    ok = false;
+                }
+                if (ok && out.size() >= startSize + width) {
+                    Cursor c{out.data(), startSize, out.size()};
+                    int64_t got = c.ReadUint(width);
+                    if (p.mask) got &= *p.mask;
+                    const std::string key = std::to_string(got);
+                    ok = keys[a] ? *keys[a] == key : p.cases.find(key) == p.cases.end();
+                }
+                if (ok) return produced;
+                out.resize(startSize);
+                e.next = startNext;
+                e.site = startSite;
+                scope.Restore(mark);
+            }
+            EncFail("no arm of a read-ahead union fits: " + firstFailure);
+        }
+
+        case PType::Opt: {
+            const uint32_t site = e.site++;
+            const bool present = e.Find(site, FieldEventKind::OptNull) != nullptr;
+            e.Advance(site);
+            if (v.IsNull() && !present) return true;
+            return Encode(*p.body, v, e, scope);
+        }
+
+        case PType::Skip: {
+            const uint32_t site = e.site++;
+            if (const FieldEvent* gap = e.Find(site, FieldEventKind::Gap)) {
+                e.Append(gap->data);
+            } else {
+                Cursor c = e.CursorNow();
+                if (p.n->IsString() && p.n->AsString() == "$_remaining" && !e.hasEnd)
+                    EncFail("the field's size is not known");
+                int64_t n = ResolveCount(*p.n, scope, c, "skip");
+                out.resize(out.size() + static_cast<size_t>(n), 0);
+            }
+            e.Advance(site);
+            return false;
+        }
+
+        case PType::Bytes: {
+            ++e.site;
+            if (v.IsNull()) return true;
+            if (!v.IsString()) EncFail("bytes expected");
+            std::string err;
+            std::vector<uint8_t> tmp;
+            if (!EncodeLeaf(p, v, nullptr, 0, true, &tmp, &err)) EncFail(err);
+            out.insert(out.end(), tmp.begin(), tmp.end());
+            return true;
+        }
+
+        case PType::Window: {
+            const uint32_t site = e.site++;
+            size_t prefixAt = out.size();
+            if (p.nPfx) out.resize(out.size() + p.nPfx, 0);
+            const size_t bodyStart = out.size();
+            size_t target = 0;
+            bool fixed = false;
+            const bool savedHas = e.hasEnd;
+            const size_t savedEnd = e.end;
+            if (p.n && !p.nPfx) {
+                Cursor c = e.CursorNow();
+                target = static_cast<size_t>(ResolveCount(*p.n, scope, c, "window"));
+                fixed = true;
+                e.hasEnd = true;
+                e.end = bodyStart + target;
+            } else if (p.nPfx) {
+                e.hasEnd = false;
+            }
+            Encode(*p.body, v, e, scope);
+            e.hasEnd = savedHas;
+            e.end = savedEnd;
+            if (const FieldEvent* pad = e.Find(site, FieldEventKind::WindowPad)) e.Append(pad->data);
+            e.Advance(site);
+            if (fixed) {
+                if (out.size() - bodyStart > target) EncFail("a window's contents outgrew it");
+                out.resize(bodyStart + target, 0);
+            }
+            if (p.nPfx) {
+                std::vector<uint8_t> len;
+                PutLE(out.size() - bodyStart, p.nPfx, &len);
+                memcpy(out.data() + prefixAt, len.data(), len.size());
+            }
+            return true;
+        }
+
+        case PType::Bitfield: {
+            const uint32_t site = e.site++;
+            size_t start = out.size();
+            if (const FieldEvent* raw = e.Find(site, FieldEventKind::LeafRaw)) {
+                e.Append(raw->data);
+            } else {
+                static const Value kNoFlags = Value::List();
+                std::string err;
+                std::vector<uint8_t> tmp;
+                if (!EncodeLeaf(p, v.IsNull() ? kNoFlags : v, nullptr, 0, true, &tmp, &err)) EncFail(err);
+                out.insert(out.end(), tmp.begin(), tmp.end());
+            }
+            e.Advance(site);
+            if (p.bindAs) {
+                Cursor c{out.data(), start, out.size()};
+                scope.Bind(*p.bindAs, Value::Int(c.ReadUint(p.size)));
+            }
+            return true;
+        }
+    }
+    return true;
+}
+
+}  // namespace
+
+bool EncodeSubrecord(const Pattern& pattern, const Value& value, const DecodeContext& ctx,
+                     const std::vector<FieldEvent>& events, const std::function<bool(int64_t, uint32_t*)>& formKey,
+                     std::optional<uint32_t> size, std::vector<uint8_t>* out, std::string* err) {
+    out->clear();
+    Encoder e{&events, 0, 0, &formKey, out, size.has_value(), size.value_or(0)};
+    Scope scope(ctx);
+    try {
+        Encode(pattern, value, e, scope);
+    } catch (const std::exception& ex) {
+        *err = ex.what();
+        return false;
+    }
+    return true;
 }
 
 bool LeafIsFormId(const Pattern& p) { return p.type == PType::Prim && p.prim == Prim::Formid; }

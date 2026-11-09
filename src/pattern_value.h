@@ -39,6 +39,7 @@ public:
     // position and takes the new value.
     void Set(std::string key, Value v);
     const Value* Find(std::string_view key) const;
+    Value* FindMutable(std::string_view key) { return const_cast<Value*>(const_cast<const Value*>(this)->Find(key)); }
 
     // Integer view used for counts and lengths: Int, Bool, or a Float with
     // no fractional part. Returns false otherwise.

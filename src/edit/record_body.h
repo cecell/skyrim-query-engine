@@ -50,6 +50,6 @@ ParsedBody ParseBody(const uint8_t* data, size_t size);
 void EmitBody(const std::vector<SubView>& subs, std::vector<uint8_t>* out);
 
 // zlib stream at level 9, the Creation Kit's level.
-bool ZlibDeflate(const uint8_t* src, size_t size, std::vector<uint8_t>* out);
+bool ZlibDeflate(const uint8_t* src, size_t size, std::vector<uint8_t>* out, int level = 9);
 
 }  // namespace skqe::edit

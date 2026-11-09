@@ -137,6 +137,7 @@ if(SKQE_EDIT)
         src/edit/record_body.cpp
         src/edit/document.cpp
         src/edit/roundtrip.cpp
+        src/edit/rebuild.cpp
         src/edit/ops.cpp)
     target_link_libraries(skqe_edit PUBLIC skqe PRIVATE skqe_zlib)
 

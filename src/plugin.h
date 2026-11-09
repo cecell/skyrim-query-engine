@@ -49,6 +49,29 @@ struct PluginHeader {
     std::optional<uint32_t> incc;       // INCC, when present
 };
 
+// One group or record in file order, for rebuilding a plugin.
+struct FileNode {
+    bool isGroup = false;
+    int depth = 0;           // groups around it
+    size_t offset = 0;
+    int recordIndex = -1;    // into records(), -1 for a group
+};
+
+// How a field sits in its record, for rebuilding: what the values don't say.
+struct FieldLayout {
+    std::string sig;
+    bool viaXxxx = false;
+    uint16_t sizeField = 0;   // the u16 after an XXXX
+    std::string xxxxData;     // XXXX's payload, when not exactly 4 bytes
+    FieldCapture cap;
+};
+
+struct RecordLayout {
+    std::vector<FieldLayout> fields;  // every field, in file order, one for each Field returned
+    std::string tail;                 // bytes after the last whole field
+    bool inflateFailed = false;
+};
+
 struct Field {
     std::string sig;   // subrecord signature, e.g. "DATA"
     Value value;       // decoded; raw hex string ("#...") when no pattern fits
@@ -73,6 +96,8 @@ public:
     bool localized() const { return localized_; }
     const Record& header() const { return records_.front(); }  // TES4
     const std::vector<Record>& records() const { return records_; }
+    const std::vector<FileNode>& nodes() const { return nodes_; }  // every group and record in file order
+    size_t trailingOffset() const { return trailing_; }            // bytes after the last node start here
 
     const Record* Find(uint32_t formId) const;
     std::vector<const Record*> OfType(const std::string& type) const;
@@ -86,8 +111,10 @@ public:
     // `wanted`, when given, picks the subrecords to return (by signature).
     using FormIdMap = std::function<Value(uint32_t, const std::string&)>;
     using SigFilter = std::function<bool(const std::string&)>;
-    std::vector<Field> Fields(const Record& r, const FormIdMap* formIds = nullptr,
-                              const SigFilter* wanted = nullptr) const;
+    // `layout`, when given, also receives what rebuilding the record needs;
+    // `canon` says whether a stored FormID comes back from its key.
+    std::vector<Field> Fields(const Record& r, const FormIdMap* formIds = nullptr, const SigFilter* wanted = nullptr,
+                              RecordLayout* layout = nullptr, const FormIdCanon* canon = nullptr) const;
 
     // "Skyrim.esm:012EB7" for a FormID stored in this plugin.
     std::string FormKey(uint32_t formId) const;
@@ -121,6 +148,8 @@ private:
     bool localized_ = false;
     PluginHeader info_;
     std::vector<Record> records_;
+    std::vector<FileNode> nodes_;
+    size_t trailing_ = 0;
     std::vector<std::pair<uint32_t, size_t>> byFormId_;  // sorted, into records_
     StringTables strings_;
     // The mapped file.

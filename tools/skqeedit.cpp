@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "edit/ops.h"
+#include "edit/rebuild.h"
 #include "edit/roundtrip.h"
 #include "plugin.h"
 
@@ -576,6 +577,110 @@ was not asked to change as it was.
 Exit codes: 0 done, 1 an op or check failed, 2 bad usage or unreadable input.)");
 }
 
+std::wstring ExeDir() {
+    wchar_t buf[MAX_PATH * 4];
+    GetModuleFileNameW(nullptr, buf, static_cast<DWORD>(std::size(buf)));
+    return fs::path(buf).parent_path().wstring();
+}
+
+// skqeedit rebuild: plugins from a database, smallest first, each compared with its original.
+int CmdRebuild(const std::vector<std::wstring>& args) {
+    std::wstring db, patterns, outDir, csvPath;
+    std::string only;
+    int limit = 0, offset = 0;
+    bool keepAll = false, noCompare = false;
+    for (size_t i = 0; i < args.size(); ++i) {
+        const std::wstring& a = args[i];
+        auto next = [&]() -> std::wstring { return i + 1 < args.size() ? args[++i] : std::wstring(); };
+        if (a == L"--db") db = next();
+        else if (a == L"--patterns") patterns = next();
+        else if (a == L"--out-dir") outDir = next();
+        else if (a == L"--csv") csvPath = next();
+        else if (a == L"--name") only = Narrow(next());
+        else if (a == L"--smallest") limit = _wtoi(next().c_str());
+        else if (a == L"--offset") offset = _wtoi(next().c_str());
+        else if (a == L"--keep-all") keepAll = true;
+        else if (a == L"--no-compare") noCompare = true;
+        else {
+            fprintf(stderr, "rebuild: unknown option %ls\n", a.c_str());
+            return 2;
+        }
+    }
+    if (db.empty() || outDir.empty()) {
+        fprintf(stderr, "usage: skqeedit rebuild --db x.db --out-dir <folder> [--name P] [--smallest N] [--offset N] [--csv out.csv] [--keep-all] [--no-compare]\n");
+        return 2;
+    }
+    if (patterns.empty()) patterns = ExeDir() + L"\\patterns.json";
+    std::wstring lowerOut = outDir;
+    std::transform(lowerOut.begin(), lowerOut.end(), lowerOut.begin(), towlower);
+    if (lowerOut.find(L"skyrim special edition\\data") != std::wstring::npos) {
+        fprintf(stderr, "rebuild: refusing to write into a game Data folder\n");
+        return 2;
+    }
+    std::error_code ec;
+    fs::create_directories(outDir, ec);
+    Rebuilder rb;
+    std::string err;
+    if (!rb.Open(db, patterns, &err)) {
+        fprintf(stderr, "rebuild: %s\n", err.c_str());
+        return 2;
+    }
+    auto list = rb.ListPlugins(limit, offset, only, &err);
+    if (!err.empty()) {
+        fprintf(stderr, "rebuild: %s\n", err.c_str());
+        return 2;
+    }
+    FILE* csv = nullptr;
+    if (!csvPath.empty()) {
+        _wfopen_s(&csv, csvPath.c_str(), L"wb");
+        if (csv) fputs("plugin,size,rebuilt_size,step,cause,detail\n", csv);
+    }
+    const char* kSteps[] = {"none", "a_decoded", "b_field_order", "c_bytes"};
+    int counts[5] = {0};
+    size_t total = 0;
+    for (const auto& p : list) {
+        ++total;
+        Bytes out;
+        std::string why;
+        int step = -1;
+        std::string cause, detail;
+        const bool built = rb.Build(p, &out, &why);
+        std::wstring target = outDir + L"\\" + fs::path(std::wstring(p.path)).filename().wstring();
+        int64_t rebuiltSize = -1;
+        if (!built) {
+            cause = "rebuild_failed";
+            detail = why;
+        } else {
+            rebuiltSize = static_cast<int64_t>(out.size());
+            FILE* f = nullptr;
+            if (_wfopen_s(&f, target.c_str(), L"wb") == 0 && f) {
+                if (!out.empty()) fwrite(out.data(), 1, out.size(), f);
+                fclose(f);
+            } else {
+                cause = "cannot_write_output";
+            }
+            if (cause.empty() && !noCompare) {
+                CompareResult r = ComparePlugins(target, p.path, rb.catalog());
+                step = r.step;
+                cause = r.cause;
+                detail = r.detail;
+            }
+        }
+        ++counts[step + 1];
+        if (!keepAll && step == 3) fs::remove(target, ec);
+        if (csv) {
+            fprintf(csv, "%s,%lld,%lld,%s,%s,%s\n", CsvField(p.name).c_str(), static_cast<long long>(p.size),
+                    static_cast<long long>(rebuiltSize), step < 0 ? "build_failed" : kSteps[step], CsvField(cause).c_str(),
+                    CsvField(detail).c_str());
+            fflush(csv);
+        }
+    }
+    if (csv) fclose(csv);
+    printf("plugins: %zu   bytes: %d   field order: %d   decoded: %d   neither: %d   build failed: %d\n", total, counts[4],
+           counts[3], counts[2], counts[1], counts[0]);
+    return 0;
+}
+
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
@@ -588,6 +693,7 @@ int wmain(int argc, wchar_t** argv) {
     if (cmd == L"roundtrip") return CmdRoundTrip(args);
     if (cmd == L"selfcheck") return CmdSelfCheck(args);
     if (cmd == L"mastercheck") return CmdMasterCheck(args);
+    if (cmd == L"rebuild") return CmdRebuild(args);
     if (cmd == L"apply") return CmdApply(args);
     if (cmd == L"show") return CmdShow(args);
     if (cmd == L"ops") {
