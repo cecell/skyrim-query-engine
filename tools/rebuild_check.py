@@ -39,9 +39,9 @@ def main():
                 try:
                     doc = json.loads(p.stdout.decode("utf-8", "replace"))
                     s = doc.get("summary", {})
-                    verdict = "identical" if s.get("identical") else "differs"
-                    if doc.get("header"):
-                        verdict = "header_differs" if verdict == "identical" else verdict
+                    # `identical` only says the files have the same bytes.
+                    no_fields = not s.get("forms_with_different_fields") and not s.get("forms_not_in_every_copy")
+                    verdict = ("same_decoded_data" if no_fields else "fields_differ") if not doc.get("header") else "header_differs"
                     fields = " ".join(sorted(s.get("by_field", {}).keys()))[:300]
                 except ValueError:
                     verdict = "diff_failed"
