@@ -641,6 +641,49 @@ void TestMasterOrder() {
     std::filesystem::remove_all(temp, ec);
 }
 
+// Sort Masters: rules first, then the load order; FormIDs follow their masters.
+void TestSortMasters() {
+    auto temp = std::filesystem::temp_directory_path() / L"skqeedit_sort";
+    std::filesystem::create_directories(temp);
+    WriteStub(temp / L"Skyrim.esm", 1, {});
+    WriteStub(temp / L"Update.esm", 1, {"Skyrim.esm"});
+    WriteStub(temp / L"Patch.esp", 1, {"Skyrim.esm", "Update.esm"});
+    WriteStub(temp / L"Child.esp", 0x200, {"Skyrim.esm"});
+    std::string dir = JsonPath(temp);
+    // Out of order: Skyrim, Child.esp, Patch.esp, Update.esm; a weapon of its own pointing at Child (01) and Update (03).
+    Bytes weap = Join({Sub("EDID", Str("W")), Sub("KSIZ", Bytes{2, 0, 0, 0}),
+                       Sub("KWDA", Bytes{0x22, 0x08, 0x00, 0x01, 0x33, 0x08, 0x00, 0x03})});
+    Bytes tes4 = Join({Sub("HEDR", Hedr(1.71f, 1, 0x801)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0)),
+                       Sub("MAST", Str("Child.esp")), Sub("DATA", Bytes(8, 0)), Sub("MAST", Str("Patch.esp")), Sub("DATA", Bytes(8, 0)),
+                       Sub("MAST", Str("Update.esm")), Sub("DATA", Bytes(8, 0)), Sub("INTV", Bytes{1, 0, 0, 0})});
+    Fixture f(Join({Rec("TES4", 0x200, 0, tes4), Group(Label("WEAP"), 0, Rec("WEAP", 0, 0x04000800, weap))}));
+    std::string op = R"({"op":"sort-masters","data":")" + dir + R"("})";
+    OpResult r = f.ed->Apply(Op(op.c_str()));
+    CHECK(r.ok);
+    std::vector<std::string> want{"Skyrim.esm", "Update.esm", "Patch.esp", "Child.esp"};
+    CHECK(f.ed->masters() == want);
+    Bytes out = f.Out();
+    std::string err;
+    auto p = Plugin::FromMemory(out.data(), out.size(), "Test.esp", g_catalog, &err);
+    CHECK(p != nullptr);
+    if (p) {
+        const Record* rec = p->Find(0x04000800);
+        CHECK(rec != nullptr);
+        if (rec)
+            for (const auto& fd : p->Fields(*rec))
+                if (fd.sig == "KWDA") {
+                    std::string list = ListJson(fd.value);
+                    CHECK(list.find("Child.esp:000822") != std::string::npos);
+                    CHECK(list.find("Update.esm:000833") != std::string::npos);
+                }
+    }
+    // Sorted already: nothing to do.
+    r = f.ed->Apply(Op(op.c_str()));
+    CHECK(r.ok && f.ed->masters() == want);
+    std::error_code ec;
+    std::filesystem::remove_all(temp, ec);
+}
+
 void TestCopyAsOverride() {
     // Source: Skyrim-like, no masters, with a REFR in a cell (compressed record included).
     Bytes cell = Join({Sub("EDID", Str("SrcCell")), Sub("DATA", Bytes{1, 0})});
@@ -1027,6 +1070,7 @@ int wmain(int argc, wchar_t** argv) {
     TestAddMaster();
     TestMasterOrder();
     TestCleanMasters();
+    TestSortMasters();
     TestCopyAsOverride();
     TestCopyConvertsText();
     TestDelete();

@@ -1793,6 +1793,103 @@ struct Editor::Impl {
         return true;
     }
 
+    // Sort masters under the load order rules: the masters group before the rest, every master before the
+    // plugins in the list that depend on it, and otherwise the load order (--load-order) or, without one, the order
+    // they are in now. Every FormID pointing at a master that moves is rewritten.
+    bool OpSortMasters(const Value& op) {
+        std::wstring dir = DataDir(op);
+        if (dir.empty()) return Fail("no_data", "sort-masters needs the folder that holds the masters (data, or --data)");
+        size_t n = e.masters_.size();
+        std::vector<MasterFacts> facts(n);
+        std::vector<std::string> missing;
+        std::string why;
+        for (size_t i = 0; i < n; ++i)
+            if (!FactsOf(e.masters_[i], dir, &facts[i], &why)) missing.push_back(e.masters_[i]);
+        if (!missing.empty()) {
+            std::string list;
+            for (const auto& m : missing) list += (list.empty() ? "" : ", ") + m;
+            return Fail("master_not_found", "sorting needs every master's file; not in the data folder: " + list);
+        }
+        auto rank = [&](size_t i) {
+            auto it = e.loadRank_.find(Lower(e.masters_[i]));
+            return it == e.loadRank_.end() ? 1000000 + static_cast<int>(i) : it->second;
+        };
+        // Kahn's order: among the masters whose masters (in this list) are placed, the masters group first, then
+        // the lowest load-order rank.
+        std::vector<size_t> order;
+        std::vector<bool> placed(n, false);
+        while (order.size() < n) {
+            size_t best = SIZE_MAX;
+            for (size_t i = 0; i < n; ++i) {
+                if (placed[i]) continue;
+                bool ready = true;
+                for (const auto& dep : facts[i].masters)
+                    for (size_t j = 0; j < n; ++j)
+                        if (!placed[j] && j != i && Lower(e.masters_[j]) == Lower(dep)) ready = false;
+                if (!ready) continue;
+                if (best == SIZE_MAX || (facts[i].masterGroup && !facts[best].masterGroup) ||
+                    (facts[i].masterGroup == facts[best].masterGroup && rank(i) < rank(best)))
+                    best = i;
+            }
+            if (best == SIZE_MAX) return Fail("master_order", "the masters depend on one another in a circle");
+            placed[best] = true;
+            order.push_back(best);
+        }
+        // A non-master before a master-group plugin can't be avoided only if a master-group plugin depends on it.
+        bool changed = false;
+        std::vector<uint32_t> newIndex(n);
+        for (size_t k = 0; k < n; ++k) {
+            newIndex[order[k]] = static_cast<uint32_t>(k);
+            if (order[k] != k) changed = true;
+        }
+        if (!changed) {
+            Changed(doc.name(), "unchanged", "masters", "", "");
+            return true;
+        }
+        uint32_t self = SelfIndex();
+        ByteMap map = [newIndex, self](uint32_t v) {
+            uint32_t h = v >> 24;
+            if (h >= self) return v;
+            return newIndex[h] << 24 | (v & 0xFFFFFF);
+        };
+        RemapStats stats;
+        NodePtr root = RemapTree(map, SelfObjectIds(), self, &stats);
+        doc.SetRoot(root);
+        std::vector<std::string> before = e.masters_;
+        e.LoadHeaderFacts();
+        if (!EditTes4([&](OwnedBody& b) {
+                // the MAST/DATA pairs, in their new order, into the slots the old ones held
+                std::vector<std::pair<Bytes, Bytes>> pairs;
+                std::vector<size_t> slots;
+                for (size_t k = 0; k < b.subs.size(); ++k) {
+                    if (!SigIs(b.subs[k].sig, "MAST")) continue;
+                    Bytes m(b.subs[k].data, b.subs[k].data + b.subs[k].size);
+                    Bytes d;
+                    if (k + 1 < b.subs.size() && SigIs(b.subs[k + 1].sig, "DATA"))
+                        d.assign(b.subs[k + 1].data, b.subs[k + 1].data + b.subs[k + 1].size);
+                    else
+                        d = Bytes(8, 0);
+                    pairs.emplace_back(m, d);
+                    slots.push_back(k);
+                }
+                if (pairs.size() != n) return Fail("bad_header", "MAST count differs from the master list");
+                for (size_t k = 0; k < n; ++k) {
+                    b.Replace(slots[k], pairs[order[k]].first);
+                    if (slots[k] + 1 < b.subs.size() && SigIs(b.subs[slots[k] + 1].sig, "DATA"))
+                        b.Replace(slots[k] + 1, pairs[order[k]].second);
+                }
+                return true;
+            })) {
+            return false;
+        }
+        std::string from, to;
+        for (const auto& m : before) from += (from.empty() ? "" : "|") + m;
+        for (const auto& m : e.masters_) to += (to.empty() ? "" : "|") + m;
+        Changed(doc.name(), "sort-masters", "masters", from, to);
+        if (!stats.possible.empty()) Warn(std::to_string(stats.possible.size()) + " values that may be FormIDs the catalog does not mark were left as they were");
+        return true;
+    }
+
     bool OpAddMaster(const Value& op) {
         const std::string& at = StrOr(op, "at", "");
         if (!at.empty() && at != "end") return Fail("bad_op", "at is \"end\" or left out");
@@ -2325,6 +2422,7 @@ struct Editor::Impl {
         if (name == "delete-record") return OpDelete(op);
         if (name == "add-master") return OpAddMaster(op);
         if (name == "clean-masters") return OpCleanMasters(op);
+        if (name == "sort-masters") return OpSortMasters(op);
         if (name == "set-flags") return OpSetFlags(op);
         if (name == "set-header") return OpSetHeader(op);
         return Fail("unknown_op", "no op named " + name);
@@ -2825,6 +2923,10 @@ const char* OpHelp() {
       its position up move, so every FormID pointing at them is rewritten; values
       that look like FormIDs of this plugin the catalog doesn't mark are listed in
       possibleMisses and refuse the op unless force.
+  {"op":"sort-masters"[,"data":"<folder>"]}
+      Sorts the masters under the load order rules: the masters group first,
+      every master before the plugins that depend on it, then --load-order (or
+      the current order). FormIDs pointing at moved masters are rewritten.
   {"op":"clean-masters"[,"force":true]}
       Every master nothing points at is removed and the
       indexes above it move down. Values that look like FormIDs of this plugin
