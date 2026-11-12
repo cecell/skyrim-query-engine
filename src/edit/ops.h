@@ -102,6 +102,9 @@ public:
     // Every value of a record, with byte ranges. For inspection.
     OpResult Describe(const std::string& form, std::string* json);
 
+    // The folder with the masters' files, for placing a new master by the load order rules (ops may name their own).
+    void SetDataFolder(const std::wstring& dir) { dataDir_ = dir; }
+
     const std::vector<std::string>& masters() const { return masters_; }
     float version() const { return version_; }
     bool localized() const { return localized_; }
@@ -116,6 +119,7 @@ private:
     std::vector<std::string> masters_;
     float version_ = 0;
     bool localized_ = false;
+    std::wstring dataDir_;
     std::map<std::wstring, std::unique_ptr<Document>> sources_;  // plugins copied from
     std::map<std::string, std::unique_ptr<StringTables>> sourceStrings_;  // their text, by plugin name + language
     void LoadHeaderFacts();

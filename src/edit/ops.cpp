@@ -1546,7 +1546,94 @@ struct Editor::Impl {
         return ids;
     }
 
-    bool AddMaster(const std::string& name, bool force) {
+    // What the load order rules need to know about a master: its sort group and its own masters.
+    struct MasterFacts {
+        bool masterGroup = false;  // .esm or .esl, or the ESM flag. The ESL flag alone does not count.
+        std::vector<std::string> masters;
+    };
+
+    static bool EndsWith(const std::string& lowName, const char* ext) {
+        size_t n = std::strlen(ext);
+        return lowName.size() >= n && lowName.compare(lowName.size() - n, n, ext) == 0;
+    }
+
+    // Reads a master's header from `dir`. False when the file can't be read.
+    bool FactsOf(const std::string& name, const std::wstring& dir, MasterFacts* out, std::string* why) {
+        std::wstring path = dir;
+        if (!path.empty() && path.back() != L'\\' && path.back() != L'/') path += L'\\';
+        int n = MultiByteToWideChar(CP_UTF8, 0, name.c_str(), -1, nullptr, 0);
+        std::wstring w(static_cast<size_t>(std::max(n - 1, 0)), L'\0');
+        MultiByteToWideChar(CP_UTF8, 0, name.c_str(), -1, w.data(), n);
+        path += w;
+        auto it = e.sources_.find(path);
+        Document* d = nullptr;
+        if (it != e.sources_.end()) {
+            d = it->second.get();
+        } else {
+            auto opened = Document::Open(path, why);
+            if (!opened) return false;
+            d = opened.get();
+            e.sources_[path] = std::move(opened);
+        }
+        std::string low = Lower(name);
+        out->masterGroup = EndsWith(low, ".esm") || EndsWith(low, ".esl") || (d->tes4()->flags() & 0x1) != 0;
+        out->masters = MastersOf(*d);
+        return true;
+    }
+
+    // Where a new master goes under the load order rules: every plugin of the masters group (.esm, .esl or the
+    // ESM flag) before every .esp without the ESM flag, and every master before the plugins that depend on it.
+    // The latest position that keeps both; false, with a reason, when there is none.
+    bool PlaceMaster(const std::string& name, const std::wstring& dir, size_t* at) {
+        std::vector<std::string> missing;
+        std::string why;
+        MasterFacts mine;
+        if (!FactsOf(name, dir, &mine, &why)) missing.push_back(name);
+        std::vector<MasterFacts> facts(e.masters_.size());
+        for (size_t i = 0; i < e.masters_.size(); ++i)
+            if (!FactsOf(e.masters_[i], dir, &facts[i], &why)) missing.push_back(e.masters_[i]);
+        if (!missing.empty()) {
+            std::string list;
+            for (const auto& m : missing) list += (list.empty() ? "" : ", ") + m;
+            return Fail("master_not_found", "to place " + name + " by the load order rules every master's file is needed, and these aren't in the data folder: " + list);
+        }
+        auto lists = [](const std::vector<std::string>& v, const std::string& n) {
+            for (const auto& m : v)
+                if (Lower(m) == Lower(n)) return true;
+            return false;
+        };
+        size_t lo = 0, hi = e.masters_.size();
+        std::string loWhy, hiWhy;
+        for (size_t i = 0; i < e.masters_.size(); ++i) {
+            const std::string& m = e.masters_[i];
+            if (mine.masterGroup && !facts[i].masterGroup && i < hi) {
+                hi = i;
+                hiWhy = m + " is not in the masters group";
+            }
+            if (!mine.masterGroup && facts[i].masterGroup && i + 1 > lo) {
+                lo = i + 1;
+                loWhy = m + " is in the masters group";
+            }
+            if (lists(mine.masters, m) && i + 1 > lo) {
+                lo = i + 1;
+                loWhy = name + " depends on " + m;
+            }
+            if (lists(facts[i].masters, name) && i < hi) {
+                hi = i;
+                hiWhy = m + " depends on " + name;
+            }
+        }
+        if (lo > hi) {
+            return Fail("master_order", name + " has no valid place among the masters: it must come after position " + std::to_string(lo) + " (" + loWhy +
+                                            ") and no later than position " + std::to_string(hi) + " (" + hiWhy + ")");
+        }
+        *at = hi;
+        return true;
+    }
+
+    // `dir`: the folder with the masters' files, for placing it by the load order rules. atEnd appends without
+    // reading anything (checks and tests only: it can break those rules).
+    bool AddMaster(const std::string& name, bool force, const std::wstring& dir, bool atEnd) {
         if (name.empty()) return Fail("bad_op", "add-master needs name");
         for (const auto& m : e.masters_) {
             if (Lower(m) == Lower(name)) {
@@ -1557,16 +1644,28 @@ struct Editor::Impl {
         if (Lower(name) == Lower(doc.name())) return Fail("bad_op", "a plugin cannot be its own master");
         uint32_t oldSelf = SelfIndex();
         if (oldSelf >= 0xFD) return Fail("too_many_masters", "no room for another master");
-        uint32_t newSelf = oldSelf + 1;
-        // Everything this plugin says about itself moves up one. A value with a
-        // higher byte still means self. In a plugin with no masters, IDs below
-        // 0x800 under byte 00 are the engine's own forms and stay.
+        size_t at = oldSelf;
+        if (!atEnd) {
+            if (dir.empty()) {
+                return Fail("no_data", "add-master needs the folder that holds the masters (data, or --data) to place " + name +
+                                           " by the load order rules; at:\"end\" appends without checking");
+            }
+            if (!PlaceMaster(name, dir, &at)) return false;
+        }
+        uint32_t pos = static_cast<uint32_t>(at);
+        // Every index from the new master's position up moves up one: the masters after it and the plugin itself.
+        // A value with a higher byte still means self. In a plugin with no masters, IDs below 0x800 under byte 00
+        // are the engine's own forms and stay.
         ByteMap map = [=](uint32_t v) {
-            if (v >> 24 != oldSelf) return v;
+            uint32_t h = v >> 24;
             uint32_t id = v & 0xFFFFFF;
-            if (oldSelf == 0 && id < 0x800) return v;
-            return newSelf << 24 | id;
+            if (h < pos || h > oldSelf) return v;
+            if (oldSelf == 0 && h == 0 && id < 0x800) return v;
+            return (h + 1) << 24 | id;
         };
+        if (pos < oldSelf && doc.Index().size() > 0) {
+            Warn(std::to_string(oldSelf - pos) + " master(s) after " + name + " moved up one index; values the catalog doesn't mark as FormIDs are only checked against this plugin's own forms");
+        }
         std::vector<uint32_t> selfIds = SelfObjectIds();
         RemapStats stats;
         NodePtr root = RemapTree(map, selfIds, oldSelf, &stats);
@@ -1588,6 +1687,15 @@ struct Editor::Impl {
                         at = k + 1;
                     }
                 }
+                // Before the master now at the new one's position, if there is one.
+                size_t seen = 0;
+                for (size_t k = 0; k < b.subs.size() && pos < oldSelf; ++k) {
+                    if (!SigIs(b.subs[k].sig, "MAST")) continue;
+                    if (seen++ == pos) {
+                        at = k;
+                        break;
+                    }
+                }
                 Bytes nameBytes(name.begin(), name.end());
                 nameBytes.push_back(0);
                 b.Insert(at, MakeSig("MAST"), std::move(nameBytes));
@@ -1596,8 +1704,24 @@ struct Editor::Impl {
             })) {
             return false;
         }
-        Changed(doc.name(), "add-master", name, "", std::to_string(oldSelf));
+        Changed(doc.name(), "add-master", name, "", std::to_string(pos));
         return true;
+    }
+
+    // The folder an op names for the masters' files, else the editor's default.
+    std::wstring DataDir(const Value& op) {
+        const std::string& d = StrOr(op, "data", "");
+        if (d.empty()) return e.dataDir_;
+        int n = MultiByteToWideChar(CP_UTF8, 0, d.c_str(), -1, nullptr, 0);
+        std::wstring w(static_cast<size_t>(std::max(n - 1, 0)), L'\0');
+        MultiByteToWideChar(CP_UTF8, 0, d.c_str(), -1, w.data(), n);
+        return w;
+    }
+
+    bool OpAddMaster(const Value& op) {
+        const std::string& at = StrOr(op, "at", "");
+        if (!at.empty() && at != "end") return Fail("bad_op", "at is \"end\" or left out");
+        return AddMaster(StrOr(op, "name", ""), BoolOr(op, "force", false), DataDir(op), at == "end");
     }
 
     // --- copy-as-override --------------------------------------------------
@@ -1682,7 +1806,7 @@ struct Editor::Impl {
             }
         }
         for (const std::string& m : needed) {
-            if (!AddMaster(m, force)) return false;
+            if (!AddMaster(m, force, copyMasterDir, false)) return false;
         }
 
         uint32_t targetId;
@@ -1781,6 +1905,7 @@ struct Editor::Impl {
     // becomes its text, read from the source's strings. Without this the field
     // would read as garbage, which is the damage this avoids.
     const StringTables* inlineFrom = nullptr;
+    std::wstring copyMasterDir;  // where copy-as-override finds the masters it adds: data, --data, else the source's folder
     bool forceMissingText = false;
 
     bool InlineStrings(Node* c, const std::string& rt) {
@@ -1853,6 +1978,11 @@ struct Editor::Impl {
         if (fromPath.empty()) return Fail("bad_op", "copy-as-override needs from, a plugin path");
         Document* src = Source(fromPath);
         if (!src) return false;
+        copyMasterDir = DataDir(op);
+        if (copyMasterDir.empty()) {
+            size_t slash = src->path().find_last_of(L"\\/");
+            copyMasterDir = slash == std::wstring::npos ? std::wstring(L".") : src->path().substr(0, slash);
+        }
         std::vector<std::string> srcMasters = MastersOf(*src);
         bool localizedSrc = (src->tes4()->flags() & 0x80) != 0;
         if (localizedSrc && !e.localized_) {
@@ -2112,7 +2242,7 @@ struct Editor::Impl {
         if (name == "add-record") return OpAddRecord(op);
         if (name == "copy-as-override") return OpCopy(op);
         if (name == "delete-record") return OpDelete(op);
-        if (name == "add-master") return AddMaster(StrOr(op, "name", ""), BoolOr(op, "force", false));
+        if (name == "add-master") return OpAddMaster(op);
         if (name == "set-flags") return OpSetFlags(op);
         if (name == "set-header") return OpSetHeader(op);
         return Fail("unknown_op", "no op named " + name);
@@ -2562,14 +2692,21 @@ const char* OpHelp() {
       A record from another plugin, with its group chain and parent records
       (a REFR brings its CELL, a CELL its WRLD). Unchanged bytes where the two
       plugins' master lists agree; FormIDs remapped where they don't; masters
-      added as needed.
+      added as needed, placed as add-master places them, from the files in
+      data (or --data), else in the source's folder.
   {"op":"delete-record","form":F[,"withChildren":true]}
       A form this plugin owns goes away. An override stays, marked deleted, in
       the shape the Creation Kit writes.
-  {"op":"add-master","name":"Other.esm"}
-      Appends it. The plugin's own index moves, so every FormID of its own is
-      rewritten; values that look like FormIDs the catalog doesn't mark are listed
-      in possibleMisses and refuse the op unless force.
+  {"op":"add-master","name":"Other.esm"[,"data":"<folder>"][,"at":"end"]}
+      Placed by the load order rules, from the masters' own files in data (or
+      --data): every .esm, .esl or ESM-flagged plugin before every .esp without
+      the ESM flag (the ESL flag alone doesn't count), and every master before the
+      plugins that depend on it. The latest position that keeps both; refused when
+      there is none or a master's file is missing. at:"end" appends without
+      reading anything (for checks; it can break those rules). The indexes from
+      its position up move, so every FormID pointing at them is rewritten; values
+      that look like FormIDs of this plugin the catalog doesn't mark are listed in
+      possibleMisses and refuse the op unless force.
   {"op":"set-flags","form":F,"set":"0x400","clear":"0x0"}
   {"op":"set-header","author":"..","description":"..","version":1.71,"esm":true,"esl":true}
 

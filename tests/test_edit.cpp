@@ -458,6 +458,8 @@ void TestAddMaster() {
     Bytes in = SamplePlugin();
     Fixture f(in);
     OpResult r = f.ed->Apply(Op(R"({"op":"add-master","name":"Dawnguard.esm"})"));
+    CHECK(!r.ok && r.code == "no_data");  // placing it needs the masters' files
+    r = f.ed->Apply(Op(R"({"op":"add-master","name":"Dawnguard.esm","at":"end"})"));
     CHECK(r.ok);
     Bytes out = f.Out();
     std::string err;
@@ -493,6 +495,95 @@ void TestAddMaster() {
     CHECK(r.ok && r.changes[0].what == "unchanged");
 }
 
+// A plugin file with only a header: record flags (1 = ESM, 0x200 = ESL) and masters.
+void WriteStub(const std::filesystem::path& path, uint32_t flags, std::initializer_list<const char*> masters) {
+    Bytes tes4 = Sub("HEDR", Hedr(1.71f, 0, 0x800));
+    for (const char* m : masters) tes4 = Join({tes4, Sub("MAST", Str(m)), Sub("DATA", Bytes(8, 0))});
+    Bytes file = Rec("TES4", flags, 0, tes4);
+    std::ofstream o(path, std::ios::binary);
+    o.write(reinterpret_cast<const char*>(file.data()), static_cast<std::streamsize>(file.size()));
+}
+
+std::string JsonPath(const std::filesystem::path& p) {
+    std::string out;
+    for (char c : p.u8string()) out += c == '\\' ? '/' : c;
+    return out;
+}
+
+// The load order rules for masters: the masters group (.esm, .esl, or the ESM flag) before every .esp
+// without the ESM flag, and every master before the plugins that depend on it.
+void TestMasterOrder() {
+    auto temp = std::filesystem::temp_directory_path() / L"skqeedit_order";
+    std::filesystem::create_directories(temp);
+    WriteStub(temp / L"Skyrim.esm", 1, {});
+    WriteStub(temp / L"Update.esm", 1, {"Skyrim.esm"});
+    WriteStub(temp / L"Patch.esp", 1, {"Skyrim.esm", "Update.esm"});         // ESM-flagged .esp: masters group
+    WriteStub(temp / L"Assets.esl", 0, {"Skyrim.esm"});                      // .esl: masters group, no flag needed
+    WriteStub(temp / L"Child.esp", 0x200, {"Skyrim.esm"});                   // ESL flag only: not a master
+    WriteStub(temp / L"Town.esp", 0, {"Skyrim.esm", "Update.esm", "Patch.esp", "Assets.esl"});
+    WriteStub(temp / L"NeedsTown.esm", 1, {"Skyrim.esm", "Town.esp"});      // can't go anywhere below
+    std::string dir = JsonPath(temp);
+
+    // The target: Skyrim, Update, Child, Town; a weapon of its own with keywords from Skyrim and Town.
+    Bytes weap = Join({Sub("EDID", Str("W")), Sub("KSIZ", Bytes{2, 0, 0, 0}),
+                       Sub("KWDA", Bytes{0x18, 0xE7, 0x01, 0x00, 0x22, 0x08, 0x00, 0x03})});
+    Bytes tes4 = Join({Sub("HEDR", Hedr(1.71f, 1, 0x801)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0)),
+                       Sub("MAST", Str("Update.esm")), Sub("DATA", Bytes(8, 0)), Sub("MAST", Str("Child.esp")), Sub("DATA", Bytes(8, 0)),
+                       Sub("MAST", Str("Town.esp")), Sub("DATA", Bytes(8, 0)), Sub("INTV", Bytes{1, 0, 0, 0})});
+    Bytes in = Join({Rec("TES4", 0x200, 0, tes4), Group(Label("WEAP"), 0, Rec("WEAP", 0, 0x04000800, weap))});
+    Fixture f(in);
+
+    std::string op = R"({"op":"add-master","name":"Patch.esp","data":")" + dir + R"("})";
+    OpResult r = f.ed->Apply(Op(op.c_str()));
+    CHECK(r.ok);
+    op = R"({"op":"add-master","name":"Assets.esl","data":")" + dir + R"("})";
+    r = f.ed->Apply(Op(op.c_str()));
+    CHECK(r.ok);
+    Bytes out = f.Out();
+    std::string err;
+    auto p = Plugin::FromMemory(out.data(), out.size(), "Test.esp", g_catalog, &err);
+    CHECK(p != nullptr);
+    if (p) {
+        std::vector<std::string> want{"Skyrim.esm", "Update.esm", "Patch.esp", "Assets.esl", "Child.esp", "Town.esp"};
+        CHECK(p->masters() == want);
+        // Its own weapon moved from index 04 to 06, Town's keyword from 03 to 05, Skyrim's stayed.
+        const Record* rec = p->Find(0x06000800);
+        CHECK(rec != nullptr);
+        if (rec) {
+            bool saw = false;
+            for (const auto& fd : p->Fields(*rec)) {
+                if (fd.sig == "KWDA") {
+                    saw = true;
+                    std::string list = ListJson(fd.value);
+                    CHECK(list.find("Skyrim.esm:01E718") != std::string::npos);
+                    CHECK(list.find("Town.esp:000822") != std::string::npos);
+                }
+            }
+            CHECK(saw);
+        }
+    }
+
+    // No valid place: it's in the masters group but depends on a plugin that isn't.
+    op = R"({"op":"add-master","name":"NeedsTown.esm","data":")" + dir + R"("})";
+    r = f.ed->Apply(Op(op.c_str()));
+    CHECK(!r.ok && r.code == "master_order");
+    // A master whose file isn't there, and no folder at all.
+    op = R"({"op":"add-master","name":"Nowhere.esp","data":")" + dir + R"("})";
+    r = f.ed->Apply(Op(op.c_str()));
+    CHECK(!r.ok && r.code == "master_not_found");
+    r = f.ed->Apply(Op(R"({"op":"add-master","name":"Nowhere.esp"})"));
+    CHECK(!r.ok && r.code == "no_data");
+    // A non-master with no dependents goes last.
+    WriteStub(temp / L"Last.esp", 0, {"Skyrim.esm"});
+    op = R"({"op":"add-master","name":"Last.esp","data":")" + dir + R"("})";
+    r = f.ed->Apply(Op(op.c_str()));
+    CHECK(r.ok);
+    CHECK(f.ed->masters().size() == 7 && f.ed->masters()[6] == "Last.esp");
+
+    std::error_code ec;
+    std::filesystem::remove_all(temp, ec);
+}
+
 void TestCopyAsOverride() {
     // Source: Skyrim-like, no masters, with a REFR in a cell (compressed record included).
     Bytes cell = Join({Sub("EDID", Str("SrcCell")), Sub("DATA", Bytes{1, 0})});
@@ -515,6 +606,7 @@ void TestCopyAsOverride() {
         std::ofstream o(srcPath, std::ios::binary);
         o.write(reinterpret_cast<const char*>(srcBytes.data()), static_cast<std::streamsize>(srcBytes.size()));
     }
+    WriteStub(temp / L"Update.esm", 1, {"Skyrim.esm"});
     std::string pathText;
     {
         std::string u = srcPath.u8string();
@@ -549,7 +641,8 @@ void TestCopyAsOverride() {
     r = f.ed->Apply(Op(op.c_str()));
     CHECK(!r.ok && r.code == "already_here");
 
-    // A target that lists the master second: the FormIDs move, the source master is added.
+    // A target that lists only Update.esm: Skyrim.esm is added before it (Update.esm depends on it), and the
+    // FormIDs pointing at Update.esm move up one.
     Bytes t2 = Join({Sub("HEDR", Hedr(1.71f, 0, 0x800)), Sub("MAST", Str("Update.esm")), Sub("DATA", Bytes(8, 0))});
     Fixture g(Rec("TES4", 0, 0, t2));
     op = R"({"op":"copy-as-override","from":")" + pathText + R"(","form":"Skyrim.esm:002002"})";
@@ -559,8 +652,8 @@ void TestCopyAsOverride() {
     p = Plugin::FromMemory(out.data(), out.size(), "Test.esp", g_catalog, &err);
     CHECK(p != nullptr);
     if (p) {
-        CHECK(p->masters().size() == 2 && p->masters()[1] == "Skyrim.esm");
-        const Record* rec = p->Find(0x01002002);
+        CHECK(p->masters().size() == 2 && p->masters()[0] == "Skyrim.esm" && p->masters()[1] == "Update.esm");
+        const Record* rec = p->Find(0x00002002);
         CHECK(rec != nullptr);
         if (rec) {
             bool saw = false;
@@ -875,6 +968,7 @@ int wmain(int argc, wchar_t** argv) {
     TestAddRecord();
     TestHedrRules();
     TestAddMaster();
+    TestMasterOrder();
     TestCopyAsOverride();
     TestCopyConvertsText();
     TestDelete();
