@@ -363,7 +363,7 @@ skqeedit ops                                           the ops and their argumen
 ```
 
 Ops: `set`, `add-sub`, `remove-sub`, `add-item`, `remove-item`, `add-record`,
-`copy-as-override`, `delete-record`, `add-master`, `set-flags`, `set-header`. They
+`copy-as-override`, `delete-record`, `add-master`, `clean-masters`, `sort-masters`, `set-flags`, `set-header`. They
 are JSON objects, so a script, the CLI and a later UI share one path (`Editor::Apply`
 in `src/edit/ops.h`, with undo, redo and structured results).
 
@@ -381,6 +381,11 @@ in `src/edit/ops.h`, with undo, redo and structured results).
   bytes where the two plugins' master lists agree, remaps FormIDs where they don't, adds
   masters as needed, and turns a localized source's text into inline text for a plugin
   that isn't localized (from its strings, loose or in a BSA).
+- **Masters follow the load order rules:** every `.esm`, `.esl` or ESM-flagged plugin before every `.esp` without the
+  ESM flag (the ESL flag alone doesn't count), and every master before the plugins that depend on it. `add-master`,
+  `copy-as-override` and `sort-masters` read the masters' own files from `--data` to place them, and refuse when
+  no position keeps the rules; `--load-order <plugins.txt>` orders the masters that don't depend on one another.
+  `clean-masters` drops masters nothing points at.
 - **`add-master`** rewrites every FormID the plugin holds of its own. Values that look
   like FormIDs the catalog doesn't mark are listed in `possibleMisses` and refuse the
   op unless forced.
