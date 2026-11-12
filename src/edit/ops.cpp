@@ -1628,6 +1628,24 @@ struct Editor::Impl {
                                             ") and no later than position " + std::to_string(hi) + " (" + hiWhy + ")");
         }
         *at = hi;
+        // With a load order, masters that don't depend on one another follow it: before the first listed master
+        // that loads after the new one, kept within what the rules allow.
+        auto rank = [&](const std::string& n) {
+            auto it = e.loadRank_.find(Lower(n));
+            return it == e.loadRank_.end() ? -1 : it->second;
+        };
+        int mine_rank = rank(name);
+        if (mine_rank >= 0) {
+            size_t p = e.masters_.size();
+            for (size_t i = 0; i < e.masters_.size(); ++i) {
+                int r = rank(e.masters_[i]);
+                if (r > mine_rank) {
+                    p = i;
+                    break;
+                }
+            }
+            *at = std::min(std::max(p, lo), hi);
+        }
         return true;
     }
 
@@ -2251,6 +2269,40 @@ struct Editor::Impl {
 
 Editor::Editor(Document* doc, const EditData* data) : doc_(doc), data_(data), original_(doc->rootPtr()) { LoadHeaderFacts(); }
 
+void Editor::SetLoadOrder(const std::vector<std::string>& names) {
+    loadRank_.clear();
+    if (names.empty()) return;
+    // The base masters always load first, in this order, whether the list names them or not.
+    static const char* const kBase[] = {"skyrim.esm", "update.esm", "dawnguard.esm", "hearthfires.esm", "dragonborn.esm"};
+    int next = 0;
+    for (const char* b : kBase) loadRank_[b] = next++;
+    for (const auto& n : names) {
+        std::string low = Lower(n);
+        if (loadRank_.find(low) == loadRank_.end()) loadRank_[low] = next++;
+    }
+}
+
+bool ReadLoadOrder(const std::wstring& path, std::vector<std::string>* names, std::string* error) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+        if (error) *error = "cannot read the load order file";
+        return false;
+    }
+    std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    if (text.size() >= 3 && static_cast<uint8_t>(text[0]) == 0xEF && static_cast<uint8_t>(text[1]) == 0xBB && static_cast<uint8_t>(text[2]) == 0xBF) text.erase(0, 3);
+    std::istringstream lines(text);
+    std::string line;
+    while (std::getline(lines, line)) {
+        while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t')) line.pop_back();
+        size_t s = line.find_first_not_of(" \t");
+        if (s == std::string::npos || line[s] == '#') continue;
+        line.erase(0, s);
+        if (line[0] == '*') line.erase(0, 1);
+        if (!line.empty()) names->push_back(line);
+    }
+    return true;
+}
+
 void Editor::LoadHeaderFacts() {
     masters_ = Impl::MastersOf(*doc_);
     localized_ = (doc_->tes4()->flags() & 0x80) != 0;
@@ -2701,8 +2753,10 @@ const char* OpHelp() {
       Placed by the load order rules, from the masters' own files in data (or
       --data): every .esm, .esl or ESM-flagged plugin before every .esp without
       the ESM flag (the ESL flag alone doesn't count), and every master before the
-      plugins that depend on it. The latest position that keeps both; refused when
-      there is none or a master's file is missing. at:"end" appends without
+      plugins that depend on it. With --load-order, masters that don't depend
+      on one another follow that load order; without it, the latest position
+      that keeps both rules. Refused when there is none or a master's file is
+      missing. at:"end" appends without
       reading anything (for checks; it can break those rules). The indexes from
       its position up move, so every FormID pointing at them is rewritten; values
       that look like FormIDs of this plugin the catalog doesn't mark are listed in

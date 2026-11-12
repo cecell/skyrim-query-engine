@@ -409,6 +409,7 @@ bool OpenSession(const std::wstring& plugin, Session* s) {
 struct OutputArgs {
     std::wstring out;
     std::wstring data;  // the masters' folder, for placing a new master by the load order rules
+    std::wstring loadOrder;  // a plugins.txt: masters that don't depend on one another follow it
     bool overwrite = false;
     bool dryRun = false;
 };
@@ -425,6 +426,15 @@ int RunOps(const std::wstring& plugin, const std::vector<skqe::Value>& ops, cons
     Session s;
     if (!OpenSession(plugin, &s)) return 2;
     if (!o.data.empty()) s.editor->SetDataFolder(o.data);
+    if (!o.loadOrder.empty()) {
+        std::vector<std::string> names;
+        std::string why;
+        if (!skqe::edit::ReadLoadOrder(o.loadOrder, &names, &why)) {
+            fprintf(stderr, "%ls: %s\n", o.loadOrder.c_str(), why.c_str());
+            return 2;
+        }
+        s.editor->SetLoadOrder(names);
+    }
     std::string json = "{\"results\":[";
     bool ok = true;
     for (size_t i = 0; i < ops.size(); ++i) {
@@ -468,13 +478,14 @@ int CmdApply(const std::vector<std::wstring>& args) {
         if (args[i] == L"--ops" && i + 1 < args.size()) opsPath = args[++i];
         else if (args[i] == L"--out" && i + 1 < args.size()) o.out = args[++i];
         else if (args[i] == L"--data" && i + 1 < args.size()) o.data = args[++i];
+        else if (args[i] == L"--load-order" && i + 1 < args.size()) o.loadOrder = args[++i];
         else if (args[i] == L"--overwrite") o.overwrite = true;
         else if (args[i] == L"--dry-run") o.dryRun = true;
         else plugin = args[i];
     }
     std::string text, err;
     if (plugin.empty() || opsPath.empty() || !ReadFileText(opsPath, &text)) {
-        fprintf(stderr, "usage: skqeedit apply <plugin> --ops ops.json [--data <masters folder>] (--out <file> | --dry-run) [--overwrite]\n");
+        fprintf(stderr, "usage: skqeedit apply <plugin> --ops ops.json [--data <masters folder>] [--load-order <plugins.txt>] (--out <file> | --dry-run) [--overwrite]\n");
         return 2;
     }
     skqe::Value list;
@@ -500,6 +511,8 @@ int CmdOneOp(const std::wstring& opName, const std::vector<std::wstring>& args) 
             o.out = args[++i];
         } else if (a == L"--data" && i + 1 < args.size()) {
             o.data = args[++i];
+        } else if (a == L"--load-order" && i + 1 < args.size()) {
+            o.loadOrder = args[++i];
         } else if (a == L"--overwrite") {
             o.overwrite = true;
         } else if (a == L"--dry-run") {
@@ -560,9 +573,9 @@ void Help() {
 Special Edition\Data folder, never replaces its input, and leaves every byte it
 was not asked to change as it was.
 
-  skqeedit apply <plugin> --ops ops.json [--data <folder>] (--out <file> | --dry-run) [--overwrite]
+  skqeedit apply <plugin> --ops ops.json [--data <folder>] [--load-order <plugins.txt>] (--out <file> | --dry-run) [--overwrite]
       Run a list of ops. The first failure stops it and nothing is saved.
-  skqeedit <op> <plugin> --key value ... [--data <folder>] (--out <file> | --dry-run) [--overwrite]
+  skqeedit <op> <plugin> --key value ... [--data <folder>] [--load-order <plugins.txt>] (--out <file> | --dry-run) [--overwrite]
       One op from flags: skqeedit set X.esp --form X.esp:000800 --field DATA.damage
       --value 9 --out Y.esp. --text gives a value that is text even if it looks
       like a number. Numbers and JSON parse as JSON.

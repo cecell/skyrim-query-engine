@@ -57,6 +57,9 @@ struct EditData {
     CatalogOpen open;
 };
 
+// A plugins.txt (or any list of plugin names, one per line; a leading * and # comments are allowed).
+bool ReadLoadOrder(const std::wstring& path, std::vector<std::string>* names, std::string* error);
+
 // Loads field_order.csv and catalog_open.csv from a folder. The order file is
 // required, the ledger optional (an edit then has no catalog warnings).
 bool LoadEditData(const std::wstring& folder, const PatternCatalog* catalog, EditData* out, std::string* error);
@@ -104,6 +107,9 @@ public:
 
     // The folder with the masters' files, for placing a new master by the load order rules (ops may name their own).
     void SetDataFolder(const std::wstring& dir) { dataDir_ = dir; }
+    // A load order (plugin names, first loads first; the five base masters count as first even if absent). New
+    // masters that don't depend on one another are then placed in this order. Empty: in the order added.
+    void SetLoadOrder(const std::vector<std::string>& names);
 
     const std::vector<std::string>& masters() const { return masters_; }
     float version() const { return version_; }
@@ -120,6 +126,7 @@ private:
     float version_ = 0;
     bool localized_ = false;
     std::wstring dataDir_;
+    std::map<std::string, int> loadRank_;  // lower-case name -> position in the load order
     std::map<std::wstring, std::unique_ptr<Document>> sources_;  // plugins copied from
     std::map<std::string, std::unique_ptr<StringTables>> sourceStrings_;  // their text, by plugin name + language
     void LoadHeaderFacts();

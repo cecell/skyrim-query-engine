@@ -580,6 +580,31 @@ void TestMasterOrder() {
     CHECK(r.ok);
     CHECK(f.ed->masters().size() == 7 && f.ed->masters()[6] == "Last.esp");
 
+    // With a load order, masters that don't depend on one another follow it, whatever order they're added in;
+    // the rules still come first.
+    {
+        Bytes t = Join({Sub("HEDR", Hedr(1.71f, 0, 0x800)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0))});
+        Fixture g(Rec("TES4", 0x200, 0, t));
+        g.ed->SetLoadOrder({"Assets.esl", "Patch.esp", "Child.esp", "Last.esp"});
+        for (const char* m : {"Last.esp", "Patch.esp", "Child.esp", "Assets.esl"}) {
+            std::string o = std::string(R"({"op":"add-master","name":")") + m + R"(","data":")" + dir + R"("})";
+            r = g.ed->Apply(Op(o.c_str()));
+            CHECK(r.ok);
+        }
+        std::vector<std::string> want{"Skyrim.esm", "Assets.esl", "Patch.esp", "Child.esp", "Last.esp"};
+        CHECK(g.ed->masters() == want);
+        // A load order that contradicts the rules loses: Last.esp listed first still goes after the masters group.
+        Fixture h(Rec("TES4", 0x200, 0, t));
+        h.ed->SetLoadOrder({"Last.esp", "Assets.esl"});
+        for (const char* m : {"Assets.esl", "Last.esp"}) {
+            std::string o = std::string(R"({"op":"add-master","name":")") + m + R"(","data":")" + dir + R"("})";
+            r = h.ed->Apply(Op(o.c_str()));
+            CHECK(r.ok);
+        }
+        std::vector<std::string> want2{"Skyrim.esm", "Assets.esl", "Last.esp"};
+        CHECK(h.ed->masters() == want2);
+    }
+
     std::error_code ec;
     std::filesystem::remove_all(temp, ec);
 }
