@@ -582,7 +582,20 @@ was not asked to change as it was.
   skqeedit show <plugin> [--form F]
       A record (default TES4): every value, its path, byte offset and size.
   skqeedit ops
-      The ops and their arguments.
+      The ops and their arguments: set, add-sub, remove-sub, add-item,
+      remove-item, add-record, copy-as-override, delete-record, add-master,
+      clean-masters, sort-masters, set-flags, set-header.
+      --data names the folder with the masters' files: add-master, sort-masters
+      and copy-as-override place masters by the load order rules (the masters
+      group first, every master before its dependents). --load-order orders the
+      masters that don't depend on one another as in that plugins.txt.
+  skqeedit rebuild --db x.db --out-dir <folder> [--name P] [--smallest N] [--offset N]
+                   [--csv out.csv] [--keep-all] [--no-compare] [--patterns patterns.json]
+      Plugins written back from a skqe build-db --with rebuild database, smallest
+      first (--smallest N of them, skipping --offset N; --name for one), each
+      compared with its original at three levels. A rebuild identical in bytes is
+      deleted unless --keep-all; --no-compare only writes. Refuses a game Data
+      folder.
   skqeedit mastercheck <plugin|folder>... [--csv out.csv]
       Read-only. add-master on each plugin in memory, then every record compared
       with the original by decoded values and what its FormIDs point at.
