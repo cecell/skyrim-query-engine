@@ -1810,6 +1810,12 @@ struct Editor::Impl {
             needed.insert(h < srcMasters.size() ? srcMasters[h] : src.name());
         };
         needOwner(rec->formId());
+        // The groups it sits in name their parent records (a cell's worldspace, a reference's cell): those
+        // records' plugins are needed too, or the group labels can't be written.
+        for (size_t depth = 1; depth + 1 < chain.size(); ++depth) {
+            const Node& g = *chain[depth];
+            if (GroupLabelIsForm(g.groupType())) needOwner(g.groupLabel());
+        }
         {
             Bytes scratch;
             const uint8_t* body;
