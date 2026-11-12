@@ -512,6 +512,38 @@ std::string JsonPath(const std::filesystem::path& p) {
 
 // The load order rules for masters: the masters group (.esm, .esl, or the ESM flag) before every .esp
 // without the ESM flag, and every master before the plugins that depend on it.
+// Clean Masters: unused masters leave, indexes above them move down, a null FormID points at nothing.
+void TestCleanMasters() {
+    Bytes weap = Join({Sub("EDID", Str("W")), Sub("KSIZ", Bytes{3, 0, 0, 0}),
+                       Sub("KWDA", Bytes{0x18, 0xE7, 0x01, 0x00, 0x22, 0x08, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00})});
+    Bytes tes4 = Join({Sub("HEDR", Hedr(1.71f, 1, 0x801)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0)),
+                       Sub("MAST", Str("Update.esm")), Sub("DATA", Bytes(8, 0)), Sub("MAST", Str("Dawnguard.esm")), Sub("DATA", Bytes(8, 0)),
+                       Sub("MAST", Str("Other.esp")), Sub("DATA", Bytes(8, 0)), Sub("INTV", Bytes{1, 0, 0, 0})});
+    Fixture f(Join({Rec("TES4", 0x200, 0, tes4), Group(Label("WEAP"), 0, Rec("WEAP", 0, 0x04000800, weap))}));
+    OpResult r = f.ed->Apply(Op(R"({"op":"clean-masters"})"));
+    CHECK(r.ok);
+    std::vector<std::string> want{"Skyrim.esm", "Other.esp"};
+    CHECK(f.ed->masters() == want);
+    Bytes out = f.Out();
+    std::string err;
+    auto p = Plugin::FromMemory(out.data(), out.size(), "Test.esp", g_catalog, &err);
+    CHECK(p != nullptr);
+    if (p) {
+        const Record* rec = p->Find(0x02000800);
+        CHECK(rec != nullptr);
+        if (rec)
+            for (const auto& fd : p->Fields(*rec))
+                if (fd.sig == "KWDA") {
+                    std::string list = ListJson(fd.value);
+                    CHECK(list.find("Skyrim.esm:01E718") != std::string::npos);
+                    CHECK(list.find("Other.esp:000822") != std::string::npos);
+                }
+    }
+    // Nothing left to clean: unchanged.
+    r = f.ed->Apply(Op(R"({"op":"clean-masters"})"));
+    CHECK(r.ok && f.ed->masters() == want);
+}
+
 void TestMasterOrder() {
     auto temp = std::filesystem::temp_directory_path() / L"skqeedit_order";
     std::filesystem::create_directories(temp);
@@ -994,6 +1026,7 @@ int wmain(int argc, wchar_t** argv) {
     TestHedrRules();
     TestAddMaster();
     TestMasterOrder();
+    TestCleanMasters();
     TestCopyAsOverride();
     TestCopyConvertsText();
     TestDelete();

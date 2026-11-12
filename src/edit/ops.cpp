@@ -1736,6 +1736,63 @@ struct Editor::Impl {
         return w;
     }
 
+    // Clean masters: every master nothing in the plugin points at leaves the list, the last first, and the
+    // indexes above it move down. "Points at" = a FormID the catalog marks (record and group-label FormIDs
+    // included); a null FormID points at nothing.
+    bool OpCleanMasters(const Value& op) {
+        bool force = BoolOr(op, "force", false);
+        std::vector<std::string> removed;
+        for (int m = static_cast<int>(e.masters_.size()) - 1; m >= 0; --m) {
+            uint32_t mm = static_cast<uint32_t>(m);
+            std::atomic<bool> used{false};
+            ByteMap probe = [&used, mm](uint32_t v) {
+                if (v != 0 && (v >> 24) == mm) used = true;
+                return v;
+            };
+            RemapStats probeStats;
+            RemapTree(probe, {}, SelfIndex(), &probeStats);
+            if (used) continue;
+            uint32_t oldSelf = SelfIndex();
+            ByteMap down = [mm, oldSelf](uint32_t v) {
+                uint32_t h = v >> 24;
+                if (h <= mm || h > oldSelf) return v;
+                return (h - 1) << 24 | (v & 0xFFFFFF);
+            };
+            std::vector<uint32_t> selfIds = SelfObjectIds();
+            RemapStats stats;
+            NodePtr root = RemapTree(down, selfIds, oldSelf, &stats);
+            if (!stats.possible.empty()) {
+                res.possibleMisses = stats.possible;
+                if (!force) {
+                    return Fail("possible_formids", std::to_string(stats.possible.size()) +
+                                                        " values may be FormIDs the catalog does not mark: removing " + e.masters_[m] +
+                                                        " would leave them pointing at the old index. See possibleMisses; force to accept.");
+                }
+                Warn(std::to_string(stats.possible.size()) + " possible FormIDs left as they were");
+            }
+            std::string name = e.masters_[m];
+            doc.SetRoot(root);
+            e.LoadHeaderFacts();
+            if (!EditTes4([&](OwnedBody& b) {
+                    size_t seen = 0;
+                    for (size_t k = 0; k < b.subs.size(); ++k) {
+                        if (!SigIs(b.subs[k].sig, "MAST")) continue;
+                        if (seen++ != mm) continue;
+                        size_t n = (k + 1 < b.subs.size() && SigIs(b.subs[k + 1].sig, "DATA")) ? 2 : 1;
+                        b.subs.erase(b.subs.begin() + k, b.subs.begin() + k + n);
+                        return true;
+                    }
+                    return Fail("bad_header", "master " + std::to_string(mm) + " not in the header");
+                })) {
+                return false;
+            }
+            removed.push_back(name);
+            Changed(doc.name(), "clean-masters", name, std::to_string(mm), "");
+        }
+        if (removed.empty()) Changed(doc.name(), "unchanged", "masters", "", "");
+        return true;
+    }
+
     bool OpAddMaster(const Value& op) {
         const std::string& at = StrOr(op, "at", "");
         if (!at.empty() && at != "end") return Fail("bad_op", "at is \"end\" or left out");
@@ -2267,6 +2324,7 @@ struct Editor::Impl {
         if (name == "copy-as-override") return OpCopy(op);
         if (name == "delete-record") return OpDelete(op);
         if (name == "add-master") return OpAddMaster(op);
+        if (name == "clean-masters") return OpCleanMasters(op);
         if (name == "set-flags") return OpSetFlags(op);
         if (name == "set-header") return OpSetHeader(op);
         return Fail("unknown_op", "no op named " + name);
@@ -2767,6 +2825,10 @@ const char* OpHelp() {
       its position up move, so every FormID pointing at them is rewritten; values
       that look like FormIDs of this plugin the catalog doesn't mark are listed in
       possibleMisses and refuse the op unless force.
+  {"op":"clean-masters"[,"force":true]}
+      Every master nothing points at is removed and the
+      indexes above it move down. Values that look like FormIDs of this plugin
+      the catalog doesn't mark refuse it unless force.
   {"op":"set-flags","form":F,"set":"0x400","clear":"0x0"}
   {"op":"set-header","author":"..","description":"..","version":1.71,"esm":true,"esl":true}
 
