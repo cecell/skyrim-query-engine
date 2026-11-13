@@ -315,6 +315,49 @@ void TestSetIsMinimal() {
     CHECK(CountDiffs(in, out) == 1);
 }
 
+void TestSetSeveralValues() {
+    Bytes in = SamplePlugin();
+    // One op with an object gives the same file as one set per value.
+    Fixture a(in), b(in);
+    CHECK(a.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"DATA","value":{"value":26,"damage":9}})")).ok);
+    CHECK(b.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"DATA.value","value":26})")).ok);
+    CHECK(b.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"DATA.damage","value":9})")).ok);
+    CHECK(Same(a.Out(), b.Out()));
+    CHECK(CountDiffs(in, a.Out()) == 2);
+    // ... and is one undo step.
+    CHECK(a.ed->Undo());
+    CHECK(Same(a.Out(), in));
+    // One unknown name refuses the whole op, though an earlier name was fine: nothing changes.
+    Fixture c(in);
+    OpResult r = c.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"DATA","value":{"value":26,"nope":1}})"));
+    CHECK(!r.ok && r.code == "not_found");
+    CHECK(Same(c.Out(), in));
+    CHECK(!c.ed->Dirty());
+    // A list sets by position.
+    Fixture l(in);
+    CHECK(l.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"KWDA","value":["Skyrim.esm:012345"]})")).ok);
+    // add-sub builds a structure from named values; what was not named stays zero and is named in a warning.
+    Fixture d(in);
+    CHECK(d.ed->Apply(Op(R"({"op":"remove-sub","form":"Test.esp:000800","sig":"DATA"})")).ok);
+    r = d.ed->Apply(Op(R"({"op":"add-sub","form":"Test.esp:000800","sig":"DATA","value":{"value":26,"damage":9}})"));
+    CHECK(r.ok);
+    bool warned = false;
+    for (const auto& w : r.warnings) warned = warned || (w.find("left at zero") != std::string::npos && w.find("weight") != std::string::npos);
+    CHECK(warned);
+    bool sawData = false;
+    for (const auto& fd : d.FieldsOf(d.Out(), 0x01000800)) {
+        if (fd.sig != "DATA") continue;
+        sawData = true;
+        const Value* v = fd.value.Find("value");
+        const Value* dm = fd.value.Find("damage");
+        CHECK(v && v->AsInt() == 26 && dm && dm->AsInt() == 9);
+    }
+    CHECK(sawData);
+    // An empty object is refused.
+    r = d.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"DATA","value":{}})"));
+    CHECK(!r.ok && r.code == "bad_value");
+}
+
 void TestNoOpAndRefusals() {
     Bytes in = SamplePlugin();
     Fixture f(in);
@@ -1063,6 +1106,7 @@ int wmain(int argc, wchar_t** argv) {
     TestBodyParser();
     TestSetValue();
     TestSetIsMinimal();
+    TestSetSeveralValues();
     TestNoOpAndRefusals();
     TestAddRemoveSub();
     TestAddRecord();

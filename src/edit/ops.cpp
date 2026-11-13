@@ -770,6 +770,36 @@ struct Editor::Impl {
         return true;
     }
 
+    // "QNAM" + "Red" -> "QNAM.Red"; "KWDA" + "[2]" -> "KWDA[2]".
+    static std::string JoinField(const std::string& base, const std::string& key) {
+        if (!key.empty() && key[0] == '[') return base + key;
+        return base + "." + key;
+    }
+
+    // Several values of one subrecord in one op: {"Red":198,"Green":176,"Blue":168} or a list by position. Each member
+    // is an ordinary set, with every check a single set has; a member that is itself an object (a deeper structure)
+    // is expanded the same way, unless it names one value (flags take {"add":[..],"remove":[..]}).
+    bool SetEach(const Value& op, const std::string& fieldText, const Value& val) {
+        std::vector<std::pair<std::string, const Value*>> parts;
+        if (val.kind() == Value::Kind::Map) {
+            for (const auto& m : val.Members()) parts.emplace_back(JoinField(fieldText, m.first), &m.second);
+        } else {
+            for (size_t i = 0; i < val.Items().size(); ++i)
+                parts.emplace_back(JoinField(fieldText, "[" + std::to_string(i) + "]"), &val.Items()[i]);
+        }
+        if (parts.empty()) return Fail("bad_value", fieldText + ": an empty object sets nothing");
+        for (const auto& part : parts) {
+            Value sub = Value::Map();
+            for (const auto& m : op.Members()) {
+                if (m.first != "field" && m.first != "value") sub.Set(m.first, m.second);
+            }
+            sub.Set("field", Value::Str(part.first));
+            sub.Set("value", *part.second);
+            if (!OpSet(sub)) return false;
+        }
+        return true;
+    }
+
     bool OpSet(const Value& op) {
         const std::string& formText = StrOr(op, "form", "");
         const std::string& fieldText = StrOr(op, "field", "");
@@ -838,6 +868,9 @@ struct Editor::Impl {
                 if (leaf) return Fail("ambiguous_field", fieldText + " matches several values");
                 leaf = &l;
             }
+        }
+        if (!leaf && (val->kind() == Value::Kind::Map || val->kind() == Value::Kind::List)) {
+            return SetEach(op, fieldText, *val);
         }
         if (!leaf) {
             std::string names;
@@ -968,6 +1001,11 @@ struct Editor::Impl {
         std::string rt = TypeOf(node);
         OwnedBody b;
         if (!LoadBody(node, &b)) return false;
+        if (const Value* val = op.Find("value"); val && !op.Find("raw") &&
+            (val->kind() == Value::Kind::Map || val->kind() == Value::Kind::List)) {
+            const Pattern* pat = cat.Find(rt, SigText(sig));
+            if (pat && !PatternIsLeaf(*pat)) return AddSubStructured(op, formText, sig, rt, node, b);
+        }
         Bytes bytes;
         if (!SubBytesFrom(rt, sig, op, &bytes)) return false;
         size_t at = 0;
@@ -979,6 +1017,80 @@ struct Editor::Impl {
         if (!SyncCounts(rt, b, sig)) return false;
         PutRecord(path, WithBody(node, b));
         Changed(formText, "add-sub", SigText(sig), "", after);
+        return true;
+    }
+
+    // add-sub of a structure from named values: the smallest zero-filled subrecord in which every named value exists
+    // (so a layout that depends on size, like BODT's 8 or 12 bytes, takes the one the values need), then one set per
+    // value. Values not named stay zero and are listed in a warning.
+    bool AddSubStructured(const Value& op, const std::string& formText, const Sig& sig, const std::string& rt, const Node& node,
+                          const OwnedBody& b) {
+        const Value& val = *op.Find("value");
+        std::vector<std::string> keys;
+        if (val.kind() == Value::Kind::Map) {
+            for (const auto& m : val.Members()) keys.push_back(m.first);
+        } else {
+            for (size_t i = 0; i < val.Items().size(); ++i) keys.push_back("[" + std::to_string(i) + "]");
+        }
+        if (keys.empty()) return Fail("bad_value", SigText(sig) + ": an empty object sets nothing");
+        auto covers = [](const std::string& leafPath, const std::string& key) {
+            return leafPath == key || leafPath.rfind(key + ".", 0) == 0 || leafPath.rfind(key + "[", 0) == 0;
+        };
+        size_t at = 0;
+        if (!PlaceNew(rt, b, sig, op, &at)) return false;
+        size_t found = SIZE_MAX;
+        std::vector<std::string> leftZero;
+        for (size_t n = 0; n <= 4096 && found == SIZE_MAX; ++n) {
+            OwnedBody trial = b;
+            trial.Insert(at, sig, Bytes(n, 0));
+            auto tr = TraceSubs(rt, node.formVersion(), e.localized_, trial.subs, cat);
+            if (!tr[at].decoded) continue;
+            bool all = true;
+            for (const auto& k : keys) {
+                bool any = false;
+                for (const TraceLeaf& l : tr[at].leaves)
+                    if (l.pattern && covers(l.path, k)) any = true;
+                all = all && any;
+            }
+            if (!all) continue;
+            found = n;
+            for (const TraceLeaf& l : tr[at].leaves) {
+                if (!l.pattern || l.path.empty()) continue;
+                bool named = false;
+                for (const auto& k : keys) named = named || covers(l.path, k);
+                if (!named) leftZero.push_back(l.path);
+            }
+        }
+        if (found == SIZE_MAX) {
+            return Fail("not_found", rt + "." + SigText(sig) + ": no layout of the catalog has all of these values; give raw bytes");
+        }
+        size_t before = 0, total = 1;
+        for (size_t i = 0; i < b.subs.size(); ++i) {
+            if (b.subs[i].sig != sig) continue;
+            ++total;
+            if (i < at) ++before;
+        }
+        Value zeros = Value::Map();
+        for (const auto& m : op.Members()) {
+            if (m.first != "value") zeros.Set(m.first, m.second);
+        }
+        zeros.Set("raw", Value::Str(std::string(found * 2, '0')));
+        if (!OpAddSub(zeros)) return false;
+        std::string field = SigText(sig);
+        if (total > 1 || cat.IsMulti(rt, field)) field += "[" + std::to_string(before) + "]";
+        Value set = Value::Map();
+        set.Set("op", Value::Str("set"));
+        set.Set("form", Value::Str(formText));
+        if (const Value* nth = op.Find("nth")) set.Set("nth", *nth);
+        if (const Value* f = op.Find("force")) set.Set("force", *f);
+        set.Set("field", Value::Str(field));
+        set.Set("value", val);
+        if (!OpSet(set)) return false;
+        if (!leftZero.empty()) {
+            std::string names;
+            for (const auto& z : leftZero) names += (names.empty() ? "" : ", ") + z;
+            Warn(formText + " " + SigText(sig) + ": not given, left at zero: " + names);
+        }
         return true;
     }
 
@@ -2569,6 +2681,16 @@ OpResult Editor::Describe(const std::string& form, std::string* json) {
         Value s = Value::Map();
         s.Set("sig", Value::Str(SigText(b.subs[i].sig)));
         s.Set("size", Value::Int(static_cast<int64_t>(b.subs[i].size)));
+        {
+            static const char kHex[] = "0123456789ABCDEF";
+            std::string hex;
+            hex.reserve(b.subs[i].size * 2);
+            for (size_t k = 0; k < b.subs[i].size; ++k) {
+                hex.push_back(kHex[b.subs[i].data[k] >> 4]);
+                hex.push_back(kHex[b.subs[i].data[k] & 15]);
+            }
+            s.Set("hex", Value::Str(hex));  // the exact bytes, for "raw" in add-sub
+        }
         if (!traces[i].hasPattern) s.Set("pattern", Value::Bool(false));
         else if (!traces[i].decoded) s.Set("error", Value::Str(traces[i].failure));
         Value leaves = Value::List();
@@ -2909,6 +3031,10 @@ const char* OpHelp() {
     return R"(Ops (JSON objects; `skqeedit apply` takes a list of them):
 
   {"op":"set","form":F,"field":"DATA.damage","value":9}
+  {"op":"set","form":F,"field":"QNAM","value":{"Red":198,"Green":176,"Blue":168}}
+      Several values of one subrecord at once: an object by name, or a list by
+      position. Each is set with all the checks of a single set; one failure
+      stops the whole op.
       One value. Field paths are skqe's: DATA.damage, CTDA[2].func_idx, EDID, KWDA[0]
       ("skqeedit show" lists every path of a record with its bytes). A FormID value
       is Owner.esm:XXXXXX. Flags: a list of names, or {"add":[..],"remove":[..]}.
@@ -2918,6 +3044,9 @@ const char* OpHelp() {
   {"op":"set","form":F,"field":"DATA","raw":"0A0B..."}
       A whole subrecord's bytes; the catalog is not involved.
   {"op":"add-sub","form":F,"sig":"FULL","value":"Name"}   or "raw":"hex"
+  {"op":"add-sub","form":F,"sig":"QNAM","value":{"Red":198,"Green":176,"Blue":168}}
+      A structure from named values: the smallest layout that has them all,
+      values not given left at zero (listed in a warning).
       At its place in the Creation Kit's order, or "after"/"before":"SIG". Nothing
       else moves. A list's count (KSIZ, COCT, SPCT, LLCT, CITC) follows.
   {"op":"remove-sub","form":F,"sig":"KWDA"[,"occurrence":n]}

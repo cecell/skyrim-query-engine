@@ -369,6 +369,11 @@ in `src/edit/ops.h`, with undo, redo and structured results).
 
 - **Every `set` checks itself:** bytes outside the value unchanged, every other
   subrecord decodes as before, the value reads back. A failure refuses the edit.
+- **Several values at once:** `{"op":"set","field":"QNAM","value":{"Red":198,"Green":176,"Blue":168}}`
+  (or a list by position, `"field":"OBND","value":[-1,-2,-3,1,2,3]`) is one set per value, each with every check; one
+  failure refuses the whole op, and it is one undo step. `add-sub` takes the same object for a structured subrecord:
+  the smallest layout that has every named value (BODT is 8 bytes without `armor_type`, 12 with it), the rest left
+  at zero and named in a warning.
 - **Refused rather than guessed:** a value later data depends on (a union's key, a
   count), a field whose catalog layout is an open question (`data/catalog_open.csv`),
   text on a localized plugin, object IDs a light plugin or a `HEDR` below 1.71 can't
