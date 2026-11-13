@@ -584,7 +584,7 @@ was not asked to change as it was.
   skqeedit ops
       The ops and their arguments: set, add-sub, remove-sub, add-item,
       remove-item, add-record, copy-as-override, delete-record, add-master,
-      clean-masters, sort-masters, set-flags, set-header.
+      clean-masters, sort-masters, set-flags, set-form-version, set-header.
       --data names the folder with the masters' files: add-master, sort-masters
       and copy-as-override place masters by the load order rules (the masters
       group first, every master before its dependents). --load-order orders the

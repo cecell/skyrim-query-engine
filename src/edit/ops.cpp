@@ -2341,6 +2341,32 @@ struct Editor::Impl {
         return true;
     }
 
+    // A record's form version (record header bytes 20-21), for tests with older versions; the body is left as it
+    // is, so the catalog may read it differently afterwards.
+    bool OpSetFormVersion(const Value& op) {
+        const std::string& formText = StrOr(op, "form", "");
+        Path path;
+        uint32_t stored;
+        if (!FindUnique(formText, op, &path, &stored)) return false;
+        const Node& node = *doc.At(path);
+        int64_t v = -1;
+        const Value* vv = op.Find("version");
+        if (!vv || !vv->ToInt(&v) || v < 0 || v > 0xFFFF) return Fail("bad_op", "version must be a number from 0 to 65535");
+        uint16_t before = node.formVersion();
+        if (before == v) {
+            Changed(formText, "unchanged", "form_version");
+            return true;
+        }
+        auto c = std::make_shared<Node>(node);
+        c->span = nullptr;
+        c->spanSize = 0;
+        c->header[20] = static_cast<uint8_t>(v & 0xFF);
+        c->header[21] = static_cast<uint8_t>(v >> 8);
+        PutRecord(path, c);
+        Changed(formText, "set-form-version", "form_version", std::to_string(before), std::to_string(v));
+        return true;
+    }
+
     bool OpSetHeader(const Value& op) {
         std::string self = doc.name();
         auto setText = [&](const char* key, const char* sig) {
@@ -2424,6 +2450,7 @@ struct Editor::Impl {
         if (name == "clean-masters") return OpCleanMasters(op);
         if (name == "sort-masters") return OpSortMasters(op);
         if (name == "set-flags") return OpSetFlags(op);
+        if (name == "set-form-version") return OpSetFormVersion(op);
         if (name == "set-header") return OpSetHeader(op);
         return Fail("unknown_op", "no op named " + name);
     }
@@ -2932,6 +2959,8 @@ const char* OpHelp() {
       indexes above it move down. Values that look like FormIDs of this plugin
       the catalog doesn't mark refuse it unless force.
   {"op":"set-flags","form":F,"set":"0x400","clear":"0x0"}
+  {"op":"set-form-version","form":F,"version":43}
+      The record header's form version only, for tests; the body is not converted.
   {"op":"set-header","author":"..","description":"..","version":1.71,"esm":true,"esl":true}
 
 F is Owner.esm:XXXXXX, or a stored FormID as eight hex digits. "nth" picks among
