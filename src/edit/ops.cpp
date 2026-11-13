@@ -2541,6 +2541,11 @@ struct Editor::Impl {
             if (!ids.empty() && ids.back() > 0xFFF) {
                 return Fail("light_full", "object ID " + Hex6(ids.back()) + " is past 0xFFF: compact the IDs before flagging it light");
             }
+            // HEDR 1.70: a light plugin's object IDs start at 0x800 (1.71 allows 0x000-0x7FF too).
+            if (!ids.empty() && ids.front() < 0x800 && e.version_ < 1.705f) {
+                return Fail("low_id_needs_171", "object ID " + Hex6(ids.front()) +
+                                                    " is below 0x800, which a light plugin with HEDR 1.70 can't hold: set version 1.71 first (same op is fine)");
+            }
         }
         if (op.Find("localized")) return Fail("bad_op", "changing the localized flag changes how every text field reads; not supported");
         if (!setFlag("esm", 0x1) || !setFlag("esl", 0x200)) return false;
@@ -3091,6 +3096,9 @@ const char* OpHelp() {
   {"op":"set-form-version","form":F,"version":43}
       The record header's form version only, for tests; the body is not converted.
   {"op":"set-header","author":"..","description":"..","version":1.71,"esm":true,"esl":true}
+      esm/esl: true sets the flag, false clears it. esl:true is refused while an
+      object ID is past 0xFFF (compact first), or below 0x800 with HEDR 1.70
+      (give version 1.71 in the same op). The localized flag is not changed here.
 
 F is Owner.esm:XXXXXX, or a stored FormID as eight hex digits. "nth" picks among
 duplicates of one FormID in a file. HEDR's count and next object ID, ONAM and

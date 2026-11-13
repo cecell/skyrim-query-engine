@@ -495,6 +495,26 @@ void TestHedrRules() {
     Fixture g(inb);
     r = g.ed->Apply(Op(R"({"op":"add-item","form":"Test.esp:000800","sig":"KWDA","item":"Other.esl:001000"})"));
     CHECK(!r.ok && r.code == "light_master_range");
+
+    auto FlagsOf = [](const Bytes& x) { return uint32_t(x[8]) | uint32_t(x[9]) << 8 | uint32_t(x[10]) << 16 | uint32_t(x[11]) << 24; };
+    // The light flag: HEDR 1.70 can't hold object IDs below 0x800; 1.71 in the same op can. Clearing always works.
+    Bytes tes4c = Join({Sub("HEDR", Hedr(1.7f, 1, 0x800)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0))});
+    Bytes inc = Join({Rec("TES4", 0, 0, tes4c), Group(Label("WEAP"), 0, Rec("WEAP", 0, 0x01000100, weap))});
+    Fixture h(inc);
+    r = h.ed->Apply(Op(R"({"op":"set-header","esl":true})"));
+    CHECK(!r.ok && r.code == "low_id_needs_171");
+    CHECK(Same(h.Out(), inc));
+    r = h.ed->Apply(Op(R"({"op":"set-header","version":1.71,"esl":true})"));
+    CHECK(r.ok);
+    CHECK((FlagsOf(h.Out()) & 0x200) != 0);
+    r = h.ed->Apply(Op(R"({"op":"set-header","esl":false,"esm":true})"));
+    CHECK(r.ok);
+    CHECK((FlagsOf(h.Out()) & 0x201) == 0x001);
+    // Past 0xFFF: compact first.
+    Bytes ind = Join({Rec("TES4", 0, 0, tes4b), Group(Label("WEAP"), 0, Rec("WEAP", 0, 0x01001000, weap))});
+    Fixture k(ind);
+    r = k.ed->Apply(Op(R"({"op":"set-header","esl":true})"));
+    CHECK(!r.ok && r.code == "light_full");
 }
 
 void TestAddMaster() {
