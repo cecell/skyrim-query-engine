@@ -397,14 +397,16 @@ in `src/edit/ops.h`, with undo, redo and structured results).
   (at least 0x800, past any ID a record already holds); applied to a plugin that has it as a master, it points every
   reference and override at the new IDs. With `--dependents --load-order <plugins.txt> --data <folder>` it does both
   in one go: the plugin, then every plugin of the load order that has it as a master (all checked first; if any is
-  refused, nothing is written). Refused, always: a dependent holding records injected into the plugin (its index,
-  not its records), which the map gives no new ID. Refused unless forced: values holding a renumbered record's ID
+  refused, nothing is written). A plugin that injects records into the one being renumbered (records with its index
+  that are not its records) is an anomalous patch, almost always out of date: its injected IDs are never kept
+  against the new map. It is left as it was and reported, in the result and in the map document, as a patch to
+  replace; with `--dependents` the other plugins are still updated. Refused unless forced: values holding a renumbered record's ID
   where the catalog marks no FormID (a field that doesn't belong in that record, or a gap in the catalog: report it),
   and a copy of the plugin the map wasn't made from. A copy the map says is already done (by CRC32) is left alone.
 - **The map document is always written** (`--no-map-doc` skips it): `skqe-ESLification\<plugin>.json` and `.csv`
   beside the output plugin (`--map-doc <file>` puts it elsewhere), and the result says where. It holds the map with
   the size, time and CRC32 of the file before and after, and for each dependent updated its own before and after and
-  the part of the map it uses. Keep it and publish it with the plugin: it is what updates plugins made against the
+  the part of the map it uses, and the anomalous patches with the records they inject. Keep it and publish it with the plugin: it is what updates plugins made against the
   old IDs later.
 - **`add-master`** rewrites every FormID the plugin holds of its own. Values that look
   like FormIDs the catalog doesn't mark are listed in `possibleMisses` and refuse the

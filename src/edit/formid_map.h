@@ -42,12 +42,21 @@ struct DependentSection {
     std::vector<MiniRow> map;  // the renumbered ones among them
 };
 
+// A plugin that injects records into the map's plugin (records with its index that are not its records): an
+// anomalous patch, almost always out of date. It is left as it was and listed, so that it gets replaced.
+struct AnomalousPatch {
+    std::string plugin;
+    FileIdentity identity;
+    std::vector<std::string> records;  // "TYPE Owner:XXXXXX EditorID" of the injected records
+};
+
 struct MapDocument {
     std::string plugin;
     FileIdentity original, compacted;
     std::string mapSource;
     std::vector<MapRow> rows;
     std::vector<DependentSection> dependents;
+    std::vector<AnomalousPatch> anomalous;
 };
 
 // A map document from its JSON or CSV form (by extension; anything not .csv is read as JSON).

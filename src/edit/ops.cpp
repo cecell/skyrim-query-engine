@@ -2693,16 +2693,19 @@ struct Editor::Impl {
             for (const Node* r : records) {
                 if (SigIs(r->sig(), "TES4") || r->formId() >> 24 != t) continue;
                 if (known.count(r->formId() & 0xFFFFFF)) continue;
-                if (injected.size() < 50) injected.push_back(SigText(r->sig()) + " " + target + ":" + Hex6(r->formId()) + " " + EditorIdOf(*r));
+                if (injected.size() < 50) {
+                    std::string edid = EditorIdOf(*r);
+                    injected.push_back(SigText(r->sig()) + " " + target + ":" + Hex6(r->formId()) + (edid.empty() ? "" : " " + edid));
+                }
                 else if (injected.size() == 50) injected.push_back("...");
             }
             if (!injected.empty()) {
                 res.possibleMisses = injected;
-                return Fail("injected_records", std::to_string(injected.size() > 50 ? 51 : injected.size()) + (injected.size() > 50 ? "+" : "") +
-                                                    " record(s) of " + doc.name() + " are injected into " + target +
-                                                    " (they carry its index but are not its records) and the map gives them no new ID. "
-                                                    "Keeping their IDs could put them outside the light range or on an ID another record "
-                                                    "now holds, so nothing is changed: the compaction must renumber them too. Listed in possibleMisses.");
+                return Fail("injected_records", doc.name() + " injects " + std::to_string(injected.size() > 50 ? 51 : injected.size()) +
+                                                    (injected.size() > 50 ? "+" : "") + " record(s) into " + target +
+                                                    " (records with its index that are not its records): an anomalous patch, most likely out of "
+                                                    "date for this version of " + target + ", and it should be replaced. It is left as it was; "
+                                                    "its injected IDs are never kept against the new map. Listed in possibleMisses.");
             }
         }
 
@@ -3360,8 +3363,9 @@ const char* OpHelp() {
       reference to a renumbered record (fields, overrides, group labels) is
       rewritten. The copy the map says was renumbered or updated (by CRC32) is
       left unchanged; a copy the map wasn't made from is refused unless force.
-      A dependent holding records injected into the map's plugin (its index, not
-      its records) is always refused. Values holding a renumbered record's ID
+      A dependent that injects records into the map's plugin (its index, not its
+      records) is an anomalous patch: refused alone, left as it was and reported
+      with --dependents (the rest are updated). Values holding a renumbered record's ID
       where the catalog marks no FormID (a stray field or a catalog gap: report
       it) refuse it unless force. The map document is written after the save to
       skqe-ESLification\<plugin>.json/.csv beside the output (--map-doc <file>

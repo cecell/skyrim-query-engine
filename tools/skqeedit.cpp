@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -461,6 +462,7 @@ bool WriteMapDocs(const std::vector<OpResult>& results, const std::wstring& inpu
             docOut.rows = a.source.rows;
             // A new compacted file: dependent sections made against another one no longer describe it.
             docOut.dependents.clear();
+            docOut.anomalous.clear();
             docOut.original = before;
             docOut.compacted = after;
             if (docOut.mapSource.empty()) docOut.mapSource = a.source.mapSource.empty() ? "skqeedit apply-map" : a.source.mapSource;
@@ -638,9 +640,12 @@ int RunOps(const std::wstring& plugin, const std::vector<skqe::Value>& ops, cons
         return 2;
     }
     const std::filesystem::path outDir = std::filesystem::path(o.out).parent_path();
-    // Pass 1, in memory: the target and every dependent.
+    // Pass 1, in memory: the target and every dependent. A dependent that injects records into the target is an
+    // anomalous patch: left as it was and reported, the rest go ahead. Any other refusal stops everything.
     std::string body = "{\"dependents_found\":" + std::to_string(deps.size()) + ",\"check\":[";
     bool allOk = true;
+    std::vector<AnomalousPatch> anomalous;
+    std::set<std::wstring> skip;
     {
         OutputArgs dry = o;
         dry.dryRun = true;
@@ -649,11 +654,19 @@ int RunOps(const std::wstring& plugin, const std::vector<skqe::Value>& ops, cons
         for (size_t i = 0; i < all.size(); ++i) {
             RunResult r;
             RunOne(all[i], ops, dry, &r);
-            if (!r.ok) {
-                allOk = false;
-                if (body.back() != '[') body += ",";
-                body += r.json.empty() ? "{\"ok\":false}" : r.json;
+            if (r.ok) continue;
+            if (i > 0 && !r.results.empty() && r.results.back().code == "injected_records") {
+                AnomalousPatch a;
+                a.plugin = Narrow(std::filesystem::path(all[i]).filename().wstring());
+                IdentityOf(all[i], &a.identity);
+                a.records = r.results.back().possibleMisses;
+                anomalous.push_back(std::move(a));
+                skip.insert(all[i]);
+                continue;
             }
+            allOk = false;
+            if (body.back() != '[') body += ",";
+            body += r.json.empty() ? "{\"ok\":false}" : r.json;
         }
     }
     body += "]";
@@ -670,22 +683,53 @@ int RunOps(const std::wstring& plugin, const std::vector<skqe::Value>& ops, cons
         skqe::Value depOp = skqe::Value::Map();
         depOp.Set("op", skqe::Value::Str("apply-map"));
         depOp.Set("map", skqe::Value::Str(Narrow(t.mapDoc.empty() ? mapPath : t.mapDoc)));
+        bool first = true;
         for (size_t i = 0; i < deps.size(); ++i) {
+            if (skip.count(deps[i])) continue;
             OutputArgs d = o;
             d.out = (outDir / std::filesystem::path(deps[i]).filename()).wstring();
             d.mapDoc = t.mapDoc;
             RunResult r;
             RunOne(deps[i], {depOp}, d, &r);
-            if (i) body += ",";
+            if (!first) body += ",";
+            first = false;
             body += r.json.empty() ? "{\"ok\":false}" : r.json;
             ok = ok && r.ok;
         }
     }
-    body += "],\"ok\":" + std::string(ok ? "true" : "false");
+    body += "]";
+    // The anomalous patches: in the result and in the map document.
+    if (!anomalous.empty()) {
+        skqe::Value list = skqe::Value::List();
+        for (const auto& a : anomalous) {
+            skqe::Value av = skqe::Value::Map();
+            av.Set("plugin", skqe::Value::Str(a.plugin));
+            av.Set("injected_records", skqe::Value::Int(static_cast<int64_t>(a.records.size())));
+            av.Set("status", skqe::Value::Str("not updated: injects records into " + m.plugin + "; most likely an out-of-date patch, replace it"));
+            list.Items().push_back(std::move(av));
+        }
+        std::string q;
+        skqe::WriteJson(list, &q);
+        body += ",\"anomalous_patches\":" + q;
+        if (ok && !t.mapDoc.empty()) {
+            MapDocument written;
+            std::string why;
+            if (ReadMapDocument(t.mapDoc, &written, &why)) {
+                written.anomalous = anomalous;
+                if (!WriteMapDocument(t.mapDoc, written, &why)) ok = false;
+            } else {
+                ok = false;
+            }
+        }
+    }
+    body += ",\"ok\":" + std::string(ok ? "true" : "false");
     if (!t.mapDoc.empty()) {
         std::string q;
         skqe::WriteJson(skqe::Value::Str("FormID map written to " + Narrow(t.mapDoc) + " (and .csv), with a section for each of the " +
-                                         std::to_string(deps.size()) + " dependents updated. Keep it and publish it with the plugin: it is what updates plugins made against the old IDs."),
+                                         std::to_string(deps.size() - anomalous.size()) + " dependents updated" +
+                                         (anomalous.empty() ? std::string() : " and the " + std::to_string(anomalous.size()) +
+                                          " anomalous patch(es) left as they were (they inject records into " + m.plugin + ": replace them)") +
+                                         ". Keep it and publish it with the plugin: it is what updates plugins made against the old IDs."),
                         &q);
         body += ",\"note\":" + q;
     }

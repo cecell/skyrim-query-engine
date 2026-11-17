@@ -123,6 +123,7 @@ bool ReadCsv(const std::string& text, MapDocument* out, std::string* error) {
     std::istringstream in(text);
     std::string line;
     DependentSection* dep = nullptr;
+    AnomalousPatch* anomalous = nullptr;
     bool header = false;
     while (std::getline(in, line)) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
@@ -146,6 +147,15 @@ bool ReadCsv(const std::string& text, MapDocument* out, std::string* error) {
             } else if (const char* r6 = after("map source:")) out->mapSource = std::string(r6 + (*r6 == ' '));
             else if (const char* r7 = after("uses ")) {
                 if (dep) dep->usesRecords = strtoul(r7, nullptr, 10);
+            } else if (const char* r8 = after("anomalous patch:")) {
+                out->anomalous.push_back({});
+                out->anomalous.back().plugin = std::string(r8 + (*r8 == ' '));
+                anomalous = &out->anomalous.back();
+                dep = nullptr;
+            } else if (const char* r9 = after("identity:")) {
+                if (anomalous) ParseIdentityLine(r9, &anomalous->identity);
+            } else if (const char* r10 = after("injected record:")) {
+                if (anomalous) anomalous->records.push_back(std::string(r10 + (*r10 == ' ')));
             }
             continue;
         }
@@ -223,6 +233,17 @@ bool ReadJson(const std::string& text, MapDocument* out, std::string* error) {
                 }
             }
             out->dependents.push_back(std::move(s));
+        }
+    }
+    if (const Value* an = v.Find("anomalous_patches"); an && an->kind() == Value::Kind::List) {
+        for (const Value& a : an->Items()) {
+            AnomalousPatch ap;
+            ap.plugin = Str(a, "plugin");
+            ReadIdentity(a.Find("identity"), &ap.identity);
+            if (const Value* rs = a.Find("injected_records"); rs && rs->kind() == Value::Kind::List)
+                for (const Value& r : rs->Items())
+                    if (r.kind() == Value::Kind::String) ap.records.push_back(r.AsString());
+            out->anomalous.push_back(std::move(ap));
         }
     }
     return true;
@@ -339,6 +360,20 @@ bool WriteMapDocument(const std::wstring& path, const MapDocument& doc, std::str
         deps.Items().push_back(std::move(dv));
     }
     v.Set("dependents", std::move(deps));
+    if (!doc.anomalous.empty()) {
+        Value an = Value::List();
+        for (const auto& a : doc.anomalous) {
+            Value av = Value::Map();
+            av.Set("plugin", Value::Str(a.plugin));
+            av.Set("identity", IdentityValue(a.identity));
+            av.Set("status", Value::Str("not updated: injects records into " + doc.plugin + "; most likely an out-of-date patch, replace it"));
+            Value rs = Value::List();
+            for (const auto& r : a.records) rs.Items().push_back(Value::Str(r));
+            av.Set("injected_records", std::move(rs));
+            an.Items().push_back(std::move(av));
+        }
+        v.Set("anomalous_patches", std::move(an));
+    }
     Value rows = Value::List();
     for (const auto& r : doc.rows) {
         Value rv = Value::Map();
@@ -370,6 +405,13 @@ bool WriteMapDocument(const std::wstring& path, const MapDocument& doc, std::str
                " of them renumbered\n";
         csv += "old_id,new_id\n";
         for (const auto& r : d.map) csv += Hex6Id(r.oldId) + "," + Hex6Id(r.newId) + "\n";
+    }
+    for (const auto& a : doc.anomalous) {
+        csv += "\n# anomalous patch: " + a.plugin + "\n";
+        csv += IdentityLine("identity", a.identity);
+        csv += "# not updated: injects " + std::to_string(a.records.size()) + " record(s) into " + doc.plugin +
+               "; most likely an out-of-date patch, replace it\n";
+        for (const auto& r : a.records) csv += "# injected record: " + r + "\n";
     }
     for (const auto& [p, text] : {std::pair{jsonPath, &json}, std::pair{csvPath, &csv}}) {
         std::ofstream o(p, std::ios::binary | std::ios::trunc);

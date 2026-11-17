@@ -739,6 +739,11 @@ void TestApplyMap() {
     ds.usesRecords = 3;
     ds.map = {{0x900, 0x800}};
     d.dependents = {ds};
+    AnomalousPatch ap;
+    ap.plugin = "Old Patch.esp";
+    ap.identity = d.original;
+    ap.records = {"REFR Test.esp:009999 ", "WEAP Test.esp:000ABC Stray"};
+    d.anomalous = {ap};
     std::string err;
     CHECK(WriteMapDocument((temp / L"doc").wstring(), d, &err));
     for (const wchar_t* ext : {L"doc.json", L"doc.csv"}) {
@@ -748,6 +753,8 @@ void TestApplyMap() {
         CHECK(back.rows.size() == 2 && back.rows[0].editorId == "Sword, \"big\"" && !back.rows[1].placed);
         CHECK(back.dependents.size() == 1 && back.dependents[0].usesRecords == 3 && back.dependents[0].map.size() == 1 &&
               back.dependents[0].map[0].newId == 0x800 && back.dependents[0].updated.crc32 == "1234ABCD");
+        CHECK(back.anomalous.size() == 1 && back.anomalous[0].plugin == "Old Patch.esp" && back.anomalous[0].records.size() == 2 &&
+              back.anomalous[0].records[1] == "WEAP Test.esp:000ABC Stray" && back.anomalous[0].identity.crc32 == "0000ABCD");
     }
 }
 
