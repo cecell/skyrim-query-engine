@@ -31,7 +31,8 @@
 namespace skqe {
 namespace {
 
-constexpr int kSchemaVersion = 12;  // 12: rebuild tables (rb_); 11: NPC_ tables keep the 4th character (npc_, npc__snam); skqe_version; st_record_types
+constexpr int kSchemaVersion = 11;  // 11: NPC_ tables keep the 4th character (npc_, npc__snam); skqe_version; st_record_types
+                                    // (the rb_* tables of --with rebuild are optional and need no new number)
 constexpr int kDmlVersion = 1;
 #ifndef SKQE_VERSION
 #define SKQE_VERSION "dev"
