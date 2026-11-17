@@ -400,7 +400,11 @@ in `src/edit/ops.h`, with undo, redo and structured results).
   refused, nothing is written). A plugin that injects records into the one being renumbered (records with its index
   that are not its records) is an anomalous patch, almost always out of date: its injected IDs are never kept
   against the new map. It is left as it was and reported, in the result and in the map document, as a patch to
-  replace; with `--dependents` the other plugins are still updated. Refused unless forced: values holding a renumbered record's ID
+  replace; with `--dependents` the other plugins are still updated. If you review them and decide the injections
+  are valid, `--accept-injections <patch>` (once per patch) gives the injected records IDs counting down from 0xFFF,
+  lowest old ID first, provided every one of those IDs is free in the renumbered plugin (else nothing is written).
+  They join the map as rows marked `injected by <patch>; accepted by the user`, so the patch and everything that
+  points at those records follow the same map; they don't count for the plugin's next object ID. Refused unless forced: values holding a renumbered record's ID
   where the catalog marks no FormID (a field that doesn't belong in that record, or a gap in the catalog: report it),
   and a copy of the plugin the map wasn't made from. A copy the map says is already done (by CRC32) is left alone.
 - **The map document is always written** (`--no-map-doc` skips it): `skqe-ESLification\<plugin>.json` and `.csv`

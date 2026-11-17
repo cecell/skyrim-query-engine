@@ -2652,8 +2652,14 @@ struct Editor::Impl {
                 if (!fresh) return Fail("map_collision", "records " + Hex6(pos->second) + " and " + Hex6(old) + " would both become " + Hex6(nw));
             }
             size_t absent = 0;
-            for (const auto& [o, n] : renum)
-                if (!own.count(o)) ++absent;
+            for (const auto& r : m.rows) {
+                if (!IsInjectedRow(r) || !r.placed) continue;
+                if (finalOf.count(r.newId))
+                    return Fail("map_collision", "the injected record " + Hex6(r.oldId) + " would become " + Hex6(r.newId) + ", which record " +
+                                                     Hex6(finalOf[r.newId]) + " holds");
+            }
+            for (const auto& r : m.rows)
+                if (!IsInjectedRow(r) && renum.count(r.oldId) && !own.count(r.oldId)) ++absent;
             if (absent) Warn(std::to_string(absent) + " renumbered ID(s) in the map are not records of this plugin");
             // Complete the rows: type and editor ID from the plugin; records the map leaves out keep their IDs.
             std::map<uint32_t, std::pair<std::string, std::string>> facts;
@@ -2790,7 +2796,8 @@ struct Editor::Impl {
         // compaction tools set it); here it also steps past an ID a record already holds.
         if (isTarget) {
             uint32_t top = 0;
-            for (const auto& [o, nw] : renum) top = std::max(top, nw);
+            for (const auto& r : m.rows)
+                if (r.placed && r.newId != r.oldId && !IsInjectedRow(r)) top = std::max(top, r.newId);
             uint32_t next = std::max<uint32_t>(top + 1, 0x800);
             std::vector<uint32_t> own = SelfObjectIds();
             while (std::binary_search(own.begin(), own.end(), next)) ++next;
@@ -2865,6 +2872,35 @@ bool ReadLoadOrder(const std::wstring& path, std::vector<std::string>* names, st
 }
 
 std::vector<std::string> MastersOfDocument(const Document& d) { return Editor::Impl::MastersOf(d); }
+
+std::vector<InjectedRecord> InjectedRecordsOf(const Document& d, const std::string& target, const MapDocument& m) {
+    std::vector<InjectedRecord> out;
+    auto masters = Editor::Impl::MastersOf(d);
+    uint32_t t = UINT32_MAX;
+    for (size_t i = 0; i < masters.size(); ++i)
+        if (Lower(masters[i]) == Lower(target)) t = static_cast<uint32_t>(i);
+    if (t == UINT32_MAX) return out;
+    std::set<uint32_t> known;
+    for (const auto& r : m.rows) {
+        known.insert(r.oldId);
+        if (r.placed) known.insert(r.newId);
+    }
+    std::set<uint32_t> seen;
+    std::function<void(const Node&)> walk = [&](const Node& n) {
+        for (const auto& c : n.children) {
+            if (c->isGroup) {
+                walk(*c);
+                continue;
+            }
+            uint32_t id = c->formId();
+            if (SigIs(c->sig(), "TES4") || id >> 24 != t || known.count(id & 0xFFFFFF) || !seen.insert(id & 0xFFFFFF).second) continue;
+            out.push_back({id & 0xFFFFFF, SigText(c->sig()), Editor::Impl::EditorIdOf(*c)});
+        }
+    };
+    walk(d.root());
+    std::sort(out.begin(), out.end(), [](const InjectedRecord& a, const InjectedRecord& b) { return a.objectId < b.objectId; });
+    return out;
+}
 
 void Editor::LoadHeaderFacts() {
     masters_ = Impl::MastersOf(*doc_);
@@ -3365,7 +3401,10 @@ const char* OpHelp() {
       left unchanged; a copy the map wasn't made from is refused unless force.
       A dependent that injects records into the map's plugin (its index, not its
       records) is an anomalous patch: refused alone, left as it was and reported
-      with --dependents (the rest are updated). Values holding a renumbered record's ID
+      with --dependents (the rest are updated). After review, --accept-injections
+      <patch> (repeatable) renumbers its injected records down from 0xFFF if all
+      those IDs are free (else nothing is written); they join the map as rows
+      "injected by <patch>; accepted by the user". Values holding a renumbered record's ID
       where the catalog marks no FormID (a stray field or a catalog gap: report
       it) refuse it unless force. The map document is written after the save to
       skqe-ESLification\<plugin>.json/.csv beside the output (--map-doc <file>

@@ -93,6 +93,12 @@ struct OpResult {
     std::shared_ptr<MapApplied> mapApplied;   // apply-map
 };
 
+// A record injected into a plugin by another one (see InjectedRecordsOf).
+struct InjectedRecord {
+    uint32_t objectId = 0;
+    std::string type, editorId;
+};
+
 struct SaveOptions {
     bool overwrite = false;  // replace an existing output file (never the input)
 };
@@ -131,6 +137,7 @@ private:
     struct Impl;
     friend struct Impl;
     friend std::vector<std::string> MastersOfDocument(const Document& d);
+    friend std::vector<InjectedRecord> InjectedRecordsOf(const Document& d, const std::string& target, const MapDocument& m);
     Document* doc_;
     const EditData* data_;
     NodePtr original_;
@@ -147,6 +154,10 @@ private:
 
 // The master names in a plugin's header (UTF-8), in order.
 std::vector<std::string> MastersOfDocument(const Document& d);
+
+// Records of `d` injected into `target` (one of its masters): they carry target's index but the map lists none of
+// them, as old or new ID. Object ID, type, editor ID. Empty when target is not a master of d.
+std::vector<InjectedRecord> InjectedRecordsOf(const Document& d, const std::string& target, const MapDocument& m);
 
 // Corpus self-check of one plugin, read-only.
 struct SelfCheck {

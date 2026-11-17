@@ -416,6 +416,7 @@ struct OutputArgs {
     std::wstring mapDoc;  // apply-map: write the FormID map document here instead of the default place
     bool noMapDoc = false;    // apply-map: don't write it (the default writes it)
     bool dependents = false;  // apply-map on the target: also update every plugin of --load-order that has it as a master
+    std::vector<std::string> acceptInjections;  // --dependents: patches whose injected records the user accepts
 };
 
 // Where the map document goes by default: skqe-ESLification beside the output plugin, named after the map's plugin.
@@ -629,7 +630,7 @@ int RunOps(const std::wstring& plugin, const std::vector<skqe::Value>& ops, cons
     }
     MapDocument m;
     std::string err;
-    std::wstring mapPath = std::filesystem::u8path(StrOf(ops[0], "map")).wstring();
+    std::wstring mapPath = std::filesystem::u8path(StrOf(ops[0], "map")).wstring();  // replaced below when injections are accepted
     if (!ReadMapDocument(mapPath, &m, &err)) {
         fprintf(stderr, "%s\n", err.c_str());
         return 2;
@@ -640,6 +641,104 @@ int RunOps(const std::wstring& plugin, const std::vector<skqe::Value>& ops, cons
         return 2;
     }
     const std::filesystem::path outDir = std::filesystem::path(o.out).parent_path();
+    std::vector<skqe::Value> runOps = ops;
+    std::string accepted;  // JSON: the injections renumbered
+
+    // --accept-injections: the user reviewed these patches and accepts the records they inject. Those records get IDs
+    // counting down from 0xFFF (lowest old ID first); every one of those IDs must be free in the renumbered plugin,
+    // else nothing happens. They join the map as rows "injected by <patch>; accepted by the user", so the patches
+    // and everything that points at those records follow the same map.
+    if (!o.acceptInjections.empty()) {
+        struct Inj {
+            std::string type, edid;
+            std::vector<std::string> by;
+        };
+        std::map<uint32_t, Inj> inj;
+        for (const auto& want : o.acceptInjections) {
+            std::wstring found;
+            for (const auto& d : deps)
+                if (Lower(Narrow(std::filesystem::path(d).filename().wstring())) == Lower(want)) found = d;
+            if (found.empty()) {
+                fprintf(stderr, "--accept-injections %s: not a plugin of the load order that has %s as a master\n", want.c_str(), m.plugin.c_str());
+                return 2;
+            }
+            auto doc = Document::Open(found, &err);
+            if (!doc) {
+                fprintf(stderr, "%s: %s\n", want.c_str(), err.c_str());
+                return 2;
+            }
+            auto list = InjectedRecordsOf(*doc, m.plugin, m);
+            if (list.empty()) {
+                fprintf(stderr, "--accept-injections %s: it injects no records into %s\n", want.c_str(), m.plugin.c_str());
+                return 2;
+            }
+            for (const auto& r : list) {
+                Inj& e = inj[r.objectId];
+                if (e.type.empty()) {
+                    e.type = r.type;
+                    e.edid = r.editorId;
+                }
+                e.by.push_back(Narrow(std::filesystem::path(found).filename().wstring()));
+            }
+        }
+        // The renumbered plugin's IDs after the map, and the lowest ID it may hold.
+        std::map<uint32_t, uint32_t> holder;  // final ID -> old ID
+        for (const auto& r : m.rows) holder[r.placed ? r.newId : r.oldId] = r.oldId;
+        Session ts;
+        if (!OpenSession(plugin, &ts)) return 2;
+        const uint32_t floor = ts.editor->version() < 1.705f ? 0x800 : 0x001;
+        const uint32_t n = static_cast<uint32_t>(inj.size());
+        std::string why;
+        if (n > 0x1000 - floor) {
+            why = std::to_string(n) + " injected records don't fit between 0xFFF and " + skqe::edit::Hex6Id(floor);
+        } else {
+            uint32_t id = 0xFFF;
+            for (auto& [old, e] : inj) {
+                auto h = holder.find(id);
+                if (h != holder.end()) {
+                    why = "ID " + skqe::edit::Hex6Id(id) + " is not free: record " + skqe::edit::Hex6Id(h->second) + " of " + m.plugin + " holds it";
+                    break;
+                }
+                --id;
+            }
+        }
+        if (!why.empty()) {
+            std::string q;
+            skqe::WriteJson(skqe::Value::Str("refused: the accepted injections can't be renumbered down from 0xFFF (" + why + "). Nothing was written."), &q);
+            return finish("{\"ok\":false,\"message\":" + q + "}", false);
+        }
+        skqe::Value list = skqe::Value::List();
+        uint32_t id = 0xFFF;
+        for (auto& [old, e] : inj) {
+            MapRow r;
+            r.oldId = old;
+            r.newId = id--;
+            r.type = e.type;
+            r.editorId = e.edid;
+            std::string names;
+            for (const auto& b : e.by) names += (names.empty() ? "" : ", ") + b;
+            r.how = std::string(kInjectedHowPrefix) + names + "; accepted by the user";
+            skqe::Value v = skqe::Value::Map();
+            v.Set("old_id", skqe::Value::Str(skqe::edit::Hex6Id(r.oldId)));
+            v.Set("new_id", skqe::Value::Str(skqe::edit::Hex6Id(r.newId)));
+            v.Set("type", skqe::Value::Str(r.type));
+            v.Set("editor_id", skqe::Value::Str(r.editorId));
+            v.Set("injected_by", skqe::Value::Str(names));
+            list.Items().push_back(std::move(v));
+            m.rows.push_back(std::move(r));
+        }
+        std::sort(m.rows.begin(), m.rows.end(), [](const MapRow& a, const MapRow& b) { return a.oldId < b.oldId; });
+        skqe::WriteJson(list, &accepted);
+        // The map with those rows, for this run.
+        std::filesystem::path tmp = std::filesystem::temp_directory_path() / (L"skqeedit_map_" + std::to_wstring(GetCurrentProcessId()) + L".json");
+        if (!WriteMapDocument(tmp.wstring(), m, &err)) {
+            fprintf(stderr, "%s\n", err.c_str());
+            return 2;
+        }
+        mapPath = tmp.wstring();
+        runOps[0].Set("map", skqe::Value::Str(Narrow(mapPath)));
+    }
+
     // Pass 1, in memory: the target and every dependent. A dependent that injects records into the target is an
     // anomalous patch: left as it was and reported, the rest go ahead. Any other refusal stops everything.
     std::string body = "{\"dependents_found\":" + std::to_string(deps.size()) + ",\"check\":[";
@@ -653,7 +752,7 @@ int RunOps(const std::wstring& plugin, const std::vector<skqe::Value>& ops, cons
         all.insert(all.end(), deps.begin(), deps.end());
         for (size_t i = 0; i < all.size(); ++i) {
             RunResult r;
-            RunOne(all[i], ops, dry, &r);
+            RunOne(all[i], runOps, dry, &r);
             if (r.ok) continue;
             if (i > 0 && !r.results.empty() && r.results.back().code == "injected_records") {
                 AnomalousPatch a;
@@ -676,7 +775,7 @@ int RunOps(const std::wstring& plugin, const std::vector<skqe::Value>& ops, cons
     }
     // Pass 2: the target, its map document, then each dependent with that document.
     RunResult t;
-    RunOne(plugin, ops, o, &t);
+    RunOne(plugin, runOps, o, &t);
     body = "{\"target\":" + t.json + ",\"dependents\":[";
     bool ok = t.ok;
     if (ok) {
@@ -698,6 +797,7 @@ int RunOps(const std::wstring& plugin, const std::vector<skqe::Value>& ops, cons
         }
     }
     body += "]";
+    if (!accepted.empty()) body += ",\"accepted_injections\":" + accepted;
     // The anomalous patches: in the result and in the map document.
     if (!anomalous.empty()) {
         skqe::Value list = skqe::Value::List();
@@ -750,6 +850,7 @@ int CmdApply(const std::vector<std::wstring>& args) {
         else if (args[i] == L"--map-doc" && i + 1 < args.size()) o.mapDoc = args[++i];
         else if (args[i] == L"--no-map-doc") o.noMapDoc = true;
         else if (args[i] == L"--dependents") o.dependents = true;
+        else if (args[i] == L"--accept-injections" && i + 1 < args.size()) o.acceptInjections.push_back(Narrow(args[++i]));
         else plugin = args[i];
     }
     std::string text, err;
@@ -792,6 +893,8 @@ int CmdOneOp(const std::wstring& opName, const std::vector<std::wstring>& args) 
             o.noMapDoc = true;
         } else if (a == L"--dependents") {
             o.dependents = true;
+        } else if (a == L"--accept-injections" && i + 1 < args.size()) {
+            o.acceptInjections.push_back(Narrow(args[++i]));
         } else if (a.rfind(L"--", 0) == 0) {
             std::string key = Narrow(a.substr(2));
             bool nextIsValue = i + 1 < args.size() && args[i + 1].rfind(L"--", 0) != 0;

@@ -67,4 +67,8 @@ bool WriteMapDocument(const std::wstring& path, const MapDocument& doc, std::str
 
 std::string Hex6Id(uint32_t id);
 
+// A map row for a record another plugin injected into the map's plugin, renumbered because the user accepted it.
+constexpr const char* kInjectedHowPrefix = "injected by ";
+inline bool IsInjectedRow(const MapRow& r) { return r.how.rfind(kInjectedHowPrefix, 0) == 0; }
+
 }  // namespace skqe::edit

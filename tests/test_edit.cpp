@@ -696,6 +696,29 @@ void TestApplyMap() {
         r = inj.ed->Apply(Op((R"({"op":"apply-map","map":")" + mapCsv + R"(","force":true})").c_str()));
         CHECK(!r.ok && r.code == "injected_records" && r.possibleMisses.size() == 1);
         CHECK(Same(inj.Out(), injected));
+        // The injected record, listed; and once the user accepts it (a row "injected by ..."), it follows the map.
+        {
+            MapDocument mm;
+            std::string e2;
+            CHECK(ReadMapDocument(std::filesystem::u8path(mapCsv).wstring(), &mm, &e2));
+            auto list = InjectedRecordsOf(*inj.doc, "Test.esp", mm);
+            CHECK(list.size() == 1 && list[0].objectId == 0xABC && list[0].type == "WEAP" && list[0].editorId == "Mine");
+            WriteText(temp / L"accepted.csv", "# plugin: Test.esp\nold_id,new_id,type,editor_id,how\n000900,000800,,,test\n000901,000801,,,test\n"
+                                              "000950,000950,,,unchanged\n000ABC,000FFF,WEAP,Mine,injected by Dep.esp; accepted by the user\n");
+            Fixture acc(injected, "Dep.esp");
+            OpResult ra = acc.ed->Apply(Op((R"({"op":"apply-map","map":")" + JsonPath(temp / L"accepted.csv") + R"("})").c_str()));
+            CHECK(ra.ok);
+            Bytes out = acc.Out();
+            auto p = Plugin::FromMemory(out.data(), out.size(), "Dep.esp", g_catalog, &e2);
+            CHECK(p && p->Find(0x01000FFF) != nullptr && p->Find(0x01000ABC) == nullptr);
+            // the target's next object ID ignores the accepted row (0xFFF is not one of its records)
+            Fixture tgt(target);
+            ra = tgt.ed->Apply(Op((R"({"op":"apply-map","map":")" + JsonPath(temp / L"accepted.csv") + R"("})").c_str()));
+            CHECK(ra.ok);
+            out = tgt.Out();
+            p = Plugin::FromMemory(out.data(), out.size(), "Test.esp", g_catalog, &e2);
+            CHECK(p && p->info().nextObjectId == 0x802);
+        }
         // A plugin that neither is Test.esp nor has it as a master.
         Fixture other(target, "Other.esp");
         r = other.ed->Apply(Op((R"({"op":"apply-map","map":")" + mapCsv + R"("})").c_str()));
