@@ -130,6 +130,7 @@ public:
 private:
     struct Impl;
     friend struct Impl;
+    friend std::vector<std::string> MastersOfDocument(const Document& d);
     Document* doc_;
     const EditData* data_;
     NodePtr original_;
@@ -143,6 +144,9 @@ private:
     std::map<std::string, std::unique_ptr<StringTables>> sourceStrings_;  // their text, by plugin name + language
     void LoadHeaderFacts();
 };
+
+// The master names in a plugin's header (UTF-8), in order.
+std::vector<std::string> MastersOfDocument(const Document& d);
 
 // Corpus self-check of one plugin, read-only.
 struct SelfCheck {

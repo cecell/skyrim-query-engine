@@ -412,8 +412,19 @@ struct OutputArgs {
     std::wstring loadOrder;  // a plugins.txt: masters that don't depend on one another follow it
     bool overwrite = false;
     bool dryRun = false;
-    std::wstring mapDoc;  // apply-map: write the FormID map document here after the save
+    std::wstring mapDoc;  // apply-map: write the FormID map document here instead of the default place
+    bool noMapDoc = false;    // apply-map: don't write it (the default writes it)
+    bool dependents = false;  // apply-map on the target: also update every plugin of --load-order that has it as a master
 };
+
+// Where the map document goes by default: skqe-ESLification beside the output plugin, named after the map's plugin.
+std::wstring DefaultMapDoc(const std::wstring& out, const std::string& target) {
+    std::filesystem::path dir = std::filesystem::path(out).parent_path() / L"skqe-ESLification";
+    int n = MultiByteToWideChar(CP_UTF8, 0, target.c_str(), -1, nullptr, 0);
+    std::wstring w(static_cast<size_t>(n > 0 ? n - 1 : 0), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, target.c_str(), -1, w.data(), n);
+    return (dir / w).wstring();
+}
 
 static std::string Lower(std::string s) {
     for (auto& c : s) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
@@ -423,17 +434,21 @@ static std::string Lower(std::string s) {
 // After apply-map and the save: the map's plugin gets a full document (its map, the file before and after);
 // a dependent gets its section added to the document (replacing an older section for the same plugin). The
 // document is read from mapDoc when that exists, else from the map the op read.
-bool WriteMapDocs(const std::vector<OpResult>& results, const std::wstring& input, const OutputArgs& o, std::string* error) {
+bool WriteMapDocs(const std::vector<OpResult>& results, const std::wstring& input, const OutputArgs& o, std::string* error,
+                  std::wstring* written) {
     for (const auto& r : results) {
         if (!r.mapApplied) continue;
         const MapApplied& a = *r.mapApplied;
+        const std::wstring docPath = o.mapDoc.empty() ? DefaultMapDoc(o.out, a.source.plugin) : o.mapDoc;
+        std::error_code ec;
+        std::filesystem::create_directories(std::filesystem::path(docPath).parent_path(), ec);
         FileIdentity before, after;
         if (!IdentityOf(input, &before) || !IdentityOf(o.out, &after)) {
             *error = "cannot read the plugin files for the map document";
             return false;
         }
         MapDocument docOut;
-        std::filesystem::path existing(o.mapDoc);
+        std::filesystem::path existing(docPath);
         std::wstring ext = existing.extension().wstring();
         for (auto& c : ext) c = static_cast<wchar_t>(towlower(c));
         if (ext != L".json" && ext != L".csv") existing += L".json";
@@ -463,41 +478,63 @@ bool WriteMapDocs(const std::vector<OpResult>& results, const std::wstring& inpu
             deps.push_back(std::move(d));
             std::sort(deps.begin(), deps.end(), [](const DependentSection& x, const DependentSection& y) { return Lower(x.plugin) < Lower(y.plugin); });
         }
-        if (!WriteMapDocument(o.mapDoc, docOut, error)) return false;
+        if (!WriteMapDocument(docPath, docOut, error)) return false;
+        std::filesystem::path shown(docPath);
+        std::wstring shownExt = shown.extension().wstring();
+        for (auto& c : shownExt) c = static_cast<wchar_t>(towlower(c));
+        if (shownExt == L".csv") shown.replace_extension(L".json");
+        else if (shownExt != L".json") shown += L".json";
+        *written = shown.wstring();
     }
     return true;
 }
 
-// Applies ops in order; the first failure stops it and nothing is saved.
-int RunOps(const std::wstring& plugin, const std::vector<skqe::Value>& ops, const OutputArgs& o) {
-    if (o.out.empty() && !o.dryRun) {
-        fprintf(stderr, "give --out <file>, or --dry-run\n");
-        return 2;
-    }
-    LARGE_INTEGER start, stop, freq;
-    QueryPerformanceFrequency(&freq);
-    QueryPerformanceCounter(&start);
+std::string StrOf(const skqe::Value& v, const char* key) {
+    const skqe::Value* x = v.Find(key);
+    return x && x->kind() == skqe::Value::Kind::String ? x->AsString() : std::string();
+}
+
+struct RunResult {
+    std::string json;  // {"results":[...],"ok":..,...} for one plugin
+    bool ok = false;
+    int status = 0;    // exit code
+    std::wstring mapDoc;  // the map document written, if any
+    std::vector<OpResult> results;
+};
+
+// Opens `plugin`, applies the ops in order (the first failure stops it and nothing is saved), saves, writes the map
+// document. JSON for this plugin into r->json.
+bool RunOne(const std::wstring& plugin, const std::vector<skqe::Value>& ops, const OutputArgs& o, RunResult* r) {
     Session s;
-    if (!OpenSession(plugin, &s)) return 2;
+    if (!OpenSession(plugin, &s)) {
+        r->status = 2;
+        return false;
+    }
     if (!o.data.empty()) s.editor->SetDataFolder(o.data);
     if (!o.loadOrder.empty()) {
         std::vector<std::string> names;
         std::string why;
         if (!skqe::edit::ReadLoadOrder(o.loadOrder, &names, &why)) {
             fprintf(stderr, "%ls: %s\n", o.loadOrder.c_str(), why.c_str());
-            return 2;
+            r->status = 2;
+            return false;
         }
         s.editor->SetLoadOrder(names);
     }
-    std::string json = "{\"results\":[";
+    std::string json = "{\"plugin\":";
+    {
+        std::string quoted;
+        skqe::WriteJson(skqe::Value::Str(Narrow(plugin)), &quoted);
+        json += quoted;
+    }
+    json += ",\"results\":[";
     bool ok = true;
-    std::vector<OpResult> results;
     for (size_t i = 0; i < ops.size(); ++i) {
-        OpResult r = s.editor->Apply(ops[i]);
+        OpResult res = s.editor->Apply(ops[i]);
         if (i) json += ",";
-        json += ResultJson(r);
-        results.push_back(r);
-        if (!r.ok) {
+        json += ResultJson(res);
+        r->results.push_back(res);
+        if (!res.ok) {
             ok = false;
             break;
         }
@@ -508,24 +545,152 @@ int RunOps(const std::wstring& plugin, const std::vector<skqe::Value>& ops, cons
         SaveOptions so;
         so.overwrite = o.overwrite;
         if (!s.editor->Save(o.out, so, &saveError)) ok = false;
-        if (ok && !o.mapDoc.empty() && !WriteMapDocs(results, plugin, o, &saveError)) ok = false;
+        if (ok && !o.noMapDoc && !WriteMapDocs(r->results, plugin, o, &saveError, &r->mapDoc)) ok = false;
     }
-    QueryPerformanceCounter(&stop);
     json += ",\"ok\":" + std::string(ok ? "true" : "false");
-    if (!saveError.empty()) {
-        std::string quoted;
-        skqe::WriteJson(skqe::Value::Str(saveError), &quoted);
-        json += ",\"save_error\":" + quoted;
+    auto str = [](const std::string& v) {
+        std::string q;
+        skqe::WriteJson(skqe::Value::Str(v), &q);
+        return q;
+    };
+    if (!saveError.empty()) json += ",\"save_error\":" + str(saveError);
+    if (ok && !o.dryRun) json += ",\"saved\":" + str(Narrow(o.out));
+    if (ok && !r->mapDoc.empty()) {
+        json += ",\"map_document\":" + str(Narrow(r->mapDoc));
+        json += ",\"note\":" + str("FormID map written to " + Narrow(r->mapDoc) +
+                                   " (and .csv). Keep it and publish it with the plugin: it is what updates plugins made against the old IDs.");
     }
-    if (ok && !o.dryRun) {
-        std::string quoted;
-        skqe::WriteJson(skqe::Value::Str(Narrow(o.out)), &quoted);
-        json += ",\"saved\":" + quoted;
-    }
-    json += ",\"ms\":" + std::to_string(static_cast<long long>(1000.0 * (stop.QuadPart - start.QuadPart) / freq.QuadPart));
     json += "}";
-    puts(json.c_str());
-    return ok ? 0 : 1;
+    r->json = json;
+    r->ok = ok;
+    r->status = ok ? 0 : 1;
+    return ok;
+}
+
+// The plugins of --load-order (found in --data) that have `target` as a master, in load order.
+bool FindDependents(const OutputArgs& o, const std::string& target, std::vector<std::wstring>* out, std::string* error) {
+    std::vector<std::string> names;
+    if (!skqe::edit::ReadLoadOrder(o.loadOrder, &names, error)) return false;
+    std::string low = target;
+    for (auto& c : low) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+    for (const auto& n : names) {
+        std::string ln = n;
+        for (auto& c : ln) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+        if (ln == low) continue;
+        int k = MultiByteToWideChar(CP_UTF8, 0, n.c_str(), -1, nullptr, 0);
+        std::wstring w(static_cast<size_t>(k > 0 ? k - 1 : 0), L'\0');
+        MultiByteToWideChar(CP_UTF8, 0, n.c_str(), -1, w.data(), k);
+        std::filesystem::path path = std::filesystem::path(o.data) / w;
+        if (!std::filesystem::exists(path)) continue;
+        std::string err;
+        auto doc = Document::Open(path.wstring(), &err);
+        if (!doc) continue;
+        for (const auto& m : MastersOfDocument(*doc)) {
+            std::string lm = m;
+            for (auto& c : lm) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+            if (lm == low) {
+                out->push_back(path.wstring());
+                break;
+            }
+        }
+    }
+    return true;
+}
+
+int RunOps(const std::wstring& plugin, const std::vector<skqe::Value>& ops, const OutputArgs& o) {
+    if (o.out.empty() && !o.dryRun) {
+        fprintf(stderr, "give --out <file>, or --dry-run\n");
+        return 2;
+    }
+    LARGE_INTEGER start, stop, freq;
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&start);
+    auto finish = [&](const std::string& body, bool ok) {
+        QueryPerformanceCounter(&stop);
+        std::string json = body;
+        json.pop_back();  // the closing brace
+        json += ",\"ms\":" + std::to_string(static_cast<long long>(1000.0 * (stop.QuadPart - start.QuadPart) / freq.QuadPart)) + "}";
+        puts(json.c_str());
+        return ok ? 0 : 1;
+    };
+    if (!o.dependents) {
+        RunResult r;
+        if (!RunOne(plugin, ops, o, &r) && r.json.empty()) return r.status;
+        return finish(r.json, r.ok);
+    }
+
+    // --dependents: one apply-map on the map's own plugin, then the same map on every plugin of the load order that has
+    // it as a master. All are checked in memory first; if any is refused, nothing is written.
+    if (ops.size() != 1 || StrOf(ops[0], "op") != "apply-map" || o.loadOrder.empty() || o.data.empty() || o.dryRun) {
+        fprintf(stderr, "--dependents takes one apply-map op on the map's own plugin, with --load-order, --data and --out\n");
+        return 2;
+    }
+    MapDocument m;
+    std::string err;
+    std::wstring mapPath = std::filesystem::u8path(StrOf(ops[0], "map")).wstring();
+    if (!ReadMapDocument(mapPath, &m, &err)) {
+        fprintf(stderr, "%s\n", err.c_str());
+        return 2;
+    }
+    std::vector<std::wstring> deps;
+    if (!FindDependents(o, m.plugin, &deps, &err)) {
+        fprintf(stderr, "%s\n", err.c_str());
+        return 2;
+    }
+    const std::filesystem::path outDir = std::filesystem::path(o.out).parent_path();
+    // Pass 1, in memory: the target and every dependent.
+    std::string body = "{\"dependents_found\":" + std::to_string(deps.size()) + ",\"check\":[";
+    bool allOk = true;
+    {
+        OutputArgs dry = o;
+        dry.dryRun = true;
+        std::vector<std::wstring> all{plugin};
+        all.insert(all.end(), deps.begin(), deps.end());
+        for (size_t i = 0; i < all.size(); ++i) {
+            RunResult r;
+            RunOne(all[i], ops, dry, &r);
+            if (!r.ok) {
+                allOk = false;
+                if (body.back() != '[') body += ",";
+                body += r.json.empty() ? "{\"ok\":false}" : r.json;
+            }
+        }
+    }
+    body += "]";
+    if (!allOk) {
+        body += ",\"ok\":false,\"message\":\"refused: nothing was written (the refusals are under check)\"}";
+        return finish(body, false);
+    }
+    // Pass 2: the target, its map document, then each dependent with that document.
+    RunResult t;
+    RunOne(plugin, ops, o, &t);
+    body = "{\"target\":" + t.json + ",\"dependents\":[";
+    bool ok = t.ok;
+    if (ok) {
+        skqe::Value depOp = skqe::Value::Map();
+        depOp.Set("op", skqe::Value::Str("apply-map"));
+        depOp.Set("map", skqe::Value::Str(Narrow(t.mapDoc.empty() ? mapPath : t.mapDoc)));
+        for (size_t i = 0; i < deps.size(); ++i) {
+            OutputArgs d = o;
+            d.out = (outDir / std::filesystem::path(deps[i]).filename()).wstring();
+            d.mapDoc = t.mapDoc;
+            RunResult r;
+            RunOne(deps[i], {depOp}, d, &r);
+            if (i) body += ",";
+            body += r.json.empty() ? "{\"ok\":false}" : r.json;
+            ok = ok && r.ok;
+        }
+    }
+    body += "],\"ok\":" + std::string(ok ? "true" : "false");
+    if (!t.mapDoc.empty()) {
+        std::string q;
+        skqe::WriteJson(skqe::Value::Str("FormID map written to " + Narrow(t.mapDoc) + " (and .csv), with a section for each of the " +
+                                         std::to_string(deps.size()) + " dependents updated. Keep it and publish it with the plugin: it is what updates plugins made against the old IDs."),
+                        &q);
+        body += ",\"note\":" + q;
+    }
+    body += "}";
+    return finish(body, ok);
 }
 
 int CmdApply(const std::vector<std::wstring>& args) {
@@ -539,6 +704,8 @@ int CmdApply(const std::vector<std::wstring>& args) {
         else if (args[i] == L"--overwrite") o.overwrite = true;
         else if (args[i] == L"--dry-run") o.dryRun = true;
         else if (args[i] == L"--map-doc" && i + 1 < args.size()) o.mapDoc = args[++i];
+        else if (args[i] == L"--no-map-doc") o.noMapDoc = true;
+        else if (args[i] == L"--dependents") o.dependents = true;
         else plugin = args[i];
     }
     std::string text, err;
@@ -577,6 +744,10 @@ int CmdOneOp(const std::wstring& opName, const std::vector<std::wstring>& args) 
             o.dryRun = true;
         } else if (a == L"--map-doc" && i + 1 < args.size()) {
             o.mapDoc = args[++i];
+        } else if (a == L"--no-map-doc") {
+            o.noMapDoc = true;
+        } else if (a == L"--dependents") {
+            o.dependents = true;
         } else if (a.rfind(L"--", 0) == 0) {
             std::string key = Narrow(a.substr(2));
             bool nextIsValue = i + 1 < args.size() && args[i + 1].rfind(L"--", 0) != 0;
@@ -633,7 +804,7 @@ void Help() {
 Special Edition\Data folder, never replaces its input, and leaves every byte it
 was not asked to change as it was.
 
-  skqeedit apply <plugin> --ops ops.json [--data <folder>] [--load-order <plugins.txt>] (--out <file> | --dry-run) [--overwrite] [--map-doc <file>]
+  skqeedit apply <plugin> --ops ops.json [--data <folder>] [--load-order <plugins.txt>] (--out <file> | --dry-run) [--overwrite]
       Run a list of ops. The first failure stops it and nothing is saved.
   skqeedit <op> <plugin> --key value ... [--data <folder>] [--load-order <plugins.txt>] (--out <file> | --dry-run) [--overwrite] [--map-doc <file>]
       One op from flags: skqeedit set X.esp --form X.esp:000800 --field DATA.damage

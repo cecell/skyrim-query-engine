@@ -690,6 +690,12 @@ void TestApplyMap() {
                         CHECK(list.find("Test.esp:000950") != std::string::npos);
                     }
         }
+        // A record injected into Test.esp (its index, not one of its records): refused, nothing changes.
+        Bytes injected = Join({Rec("TES4", 0, 0, dtes4), Group(Label("WEAP"), 0, Join({Rec("WEAP", 0, 0x01000900, dweap), Rec("WEAP", 0, 0x01000ABC, own)}))});
+        Fixture inj(injected, "Dep.esp");
+        r = inj.ed->Apply(Op((R"({"op":"apply-map","map":")" + mapCsv + R"(","force":true})").c_str()));
+        CHECK(!r.ok && r.code == "injected_records" && r.possibleMisses.size() == 1);
+        CHECK(Same(inj.Out(), injected));
         // A plugin that neither is Test.esp nor has it as a master.
         Fixture other(target, "Other.esp");
         r = other.ed->Apply(Op((R"({"op":"apply-map","map":")" + mapCsv + R"("})").c_str()));

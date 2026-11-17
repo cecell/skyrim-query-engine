@@ -395,11 +395,17 @@ in `src/edit/ops.h`, with undo, redo and structured results).
 - **FormID maps (`apply-map`):** a map document (old ID to new ID for every record of a renumbered plugin, as JSON
   or CSV) applied to the plugin itself renumbers its records and sets `HEDR`'s next object ID after the last new ID
   (at least 0x800, past any ID a record already holds); applied to a plugin that has it as a master, it points every
-  reference and override at the new IDs. A copy the map says is already done (by CRC32) is left alone; a copy the
-  map wasn't made from is refused unless forced. `--map-doc <file>` writes the document after the save
-  (`<file>.json` and `<file>.csv`): the full map with the size, time and CRC32 of the file before and after, and for
-  each dependent updated, its own before and after and the part of the map it uses, so that people can match a
-  published map to their copies and update plugins made later.
+  reference and override at the new IDs. With `--dependents --load-order <plugins.txt> --data <folder>` it does both
+  in one go: the plugin, then every plugin of the load order that has it as a master (all checked first; if any is
+  refused, nothing is written). Refused, always: a dependent holding records injected into the plugin (its index,
+  not its records), which the map gives no new ID. Refused unless forced: values holding a renumbered record's ID
+  where the catalog marks no FormID (a field that doesn't belong in that record, or a gap in the catalog: report it),
+  and a copy of the plugin the map wasn't made from. A copy the map says is already done (by CRC32) is left alone.
+- **The map document is always written** (`--no-map-doc` skips it): `skqe-ESLification\<plugin>.json` and `.csv`
+  beside the output plugin (`--map-doc <file>` puts it elsewhere), and the result says where. It holds the map with
+  the size, time and CRC32 of the file before and after, and for each dependent updated its own before and after and
+  the part of the map it uses. Keep it and publish it with the plugin: it is what updates plugins made against the
+  old IDs later.
 - **`add-master`** rewrites every FormID the plugin holds of its own. Values that look
   like FormIDs the catalog doesn't mark are listed in `possibleMisses` and refuse the
   op unless forced.

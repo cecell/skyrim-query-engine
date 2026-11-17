@@ -2612,27 +2612,20 @@ struct Editor::Impl {
         for (auto it = renum.begin(); it != renum.end();) it = it->first == it->second ? renum.erase(it) : std::next(it);
         if (notPlaced) Warn(std::to_string(notPlaced) + " record(s) the map could not place keep their IDs");
 
-        // The file against the map.
-        FileIdentity id;
-        if (!doc.path().empty() && IdentityOf(doc.path(), &id)) {
-            if (applied->asTarget) {
-                if (m.compacted.known && id.crc32 == m.compacted.crc32) {
+        // The map's plugin against the map: the renumbered copy is left alone, another copy is refused.
+        if (applied->asTarget) {
+            FileIdentity tid;
+            if (!doc.path().empty() && IdentityOf(doc.path(), &tid)) {
+                if (m.compacted.known && tid.crc32 == m.compacted.crc32) {
                     Changed(doc.name(), "unchanged", "apply-map", "", "already renumbered (CRC32 matches the map's compacted copy)");
                     return true;
                 }
-                if (m.original.known && id.crc32 != m.original.crc32) {
+                if (m.original.known && tid.crc32 != m.original.crc32) {
                     if (!force) {
-                        return Fail("map_mismatch", "this file (CRC32 " + id.crc32 + ") is not the copy the map was made from (CRC32 " + m.original.crc32 +
+                        return Fail("map_mismatch", "this file (CRC32 " + tid.crc32 + ") is not the copy the map was made from (CRC32 " + m.original.crc32 +
                                                         "); force to apply anyway");
                     }
-                    Warn("the file is not the copy the map was made from (CRC32 " + id.crc32 + ", the map's " + m.original.crc32 + ")");
-                }
-            } else {
-                for (const auto& d : m.dependents) {
-                    if (Lower(d.plugin) == Lower(doc.name()) && d.updated.known && id.crc32 == d.updated.crc32) {
-                        Changed(doc.name(), "unchanged", "apply-map", "", "already updated (CRC32 matches the map's updated copy)");
-                        return true;
-                    }
+                    Warn("the file is not the copy the map was made from (CRC32 " + tid.crc32 + ", the map's " + m.original.crc32 + ")");
                 }
             }
         }
@@ -2686,6 +2679,44 @@ struct Editor::Impl {
             std::sort(m.rows.begin(), m.rows.end(), [](const MapRow& a, const MapRow& b) { return a.oldId < b.oldId; });
         }
 
+        // Injected records: records of this dependent that carry the target's index but are none of the target's
+        // records (the map lists every record the target owns, renumbered or not). The renumbering gave them no
+        // new ID, so keeping theirs could leave them outside the light range or on an ID another record now has.
+        // Never kept silently: refused, always.
+        if (!applied->asTarget) {
+            std::set<uint32_t> known;
+            for (const auto& r : m.rows) {
+                known.insert(r.oldId);
+                if (r.placed) known.insert(r.newId);
+            }
+            std::vector<std::string> injected;
+            for (const Node* r : records) {
+                if (SigIs(r->sig(), "TES4") || r->formId() >> 24 != t) continue;
+                if (known.count(r->formId() & 0xFFFFFF)) continue;
+                if (injected.size() < 50) injected.push_back(SigText(r->sig()) + " " + target + ":" + Hex6(r->formId()) + " " + EditorIdOf(*r));
+                else if (injected.size() == 50) injected.push_back("...");
+            }
+            if (!injected.empty()) {
+                res.possibleMisses = injected;
+                return Fail("injected_records", std::to_string(injected.size() > 50 ? 51 : injected.size()) + (injected.size() > 50 ? "+" : "") +
+                                                    " record(s) of " + doc.name() + " are injected into " + target +
+                                                    " (they carry its index but are not its records) and the map gives them no new ID. "
+                                                    "Keeping their IDs could put them outside the light range or on an ID another record "
+                                                    "now holds, so nothing is changed: the compaction must renumber them too. Listed in possibleMisses.");
+            }
+        }
+
+        // A dependent against the map (after the injected check: a copy marked "updated" can still hold injected records).
+        FileIdentity id;
+        if (!applied->asTarget && !doc.path().empty() && IdentityOf(doc.path(), &id)) {
+            for (const auto& d : m.dependents) {
+                if (Lower(d.plugin) == Lower(doc.name()) && d.updated.known && id.crc32 == d.updated.crc32) {
+                    Changed(doc.name(), "unchanged", "apply-map", "", "already updated (CRC32 matches the map's updated copy)");
+                    return true;
+                }
+            }
+        }
+
         // What points at the target (dependent): for the document's mini-map.
         if (!applied->asTarget) {
             std::mutex mu;
@@ -2728,7 +2759,9 @@ struct Editor::Impl {
             res.possibleMisses = stats.possible;
             if (!force) {
                 return Fail("possible_formids", std::to_string(stats.possible.size()) +
-                                                    " values may be FormIDs of renumbered records that the catalog does not mark: they would keep the old IDs. See possibleMisses; force to accept.");
+                                                    " value(s) hold the ID of a renumbered record where the catalog does not mark a FormID, so they would keep "
+                                                    "the old ID. Either that field signature does not belong in that record, or the catalog is missing a "
+                                                    "FormID there: both need looking into (report it). Listed in possibleMisses; force keeps them as they are.");
             }
             Warn(std::to_string(stats.possible.size()) + " possible FormIDs left as they were");
         }
@@ -2827,6 +2860,8 @@ bool ReadLoadOrder(const std::wstring& path, std::vector<std::string>* names, st
     }
     return true;
 }
+
+std::vector<std::string> MastersOfDocument(const Document& d) { return Editor::Impl::MastersOf(d); }
 
 void Editor::LoadHeaderFacts() {
     masters_ = Impl::MastersOf(*doc_);
@@ -3325,11 +3360,15 @@ const char* OpHelp() {
       reference to a renumbered record (fields, overrides, group labels) is
       rewritten. The copy the map says was renumbered or updated (by CRC32) is
       left unchanged; a copy the map wasn't made from is refused unless force.
-      Values that look like FormIDs of renumbered records the catalog doesn't
-      mark refuse it unless force. With --map-doc <file> the map document is
-      written after the save: the full map with both files' identities for the
-      map's plugin, or this plugin's section (identity before and after, the
-      part of the map it uses) for a dependent.
+      A dependent holding records injected into the map's plugin (its index, not
+      its records) is always refused. Values holding a renumbered record's ID
+      where the catalog marks no FormID (a stray field or a catalog gap: report
+      it) refuse it unless force. The map document is written after the save to
+      skqe-ESLification\<plugin>.json/.csv beside the output (--map-doc <file>
+      elsewhere, --no-map-doc skips it). --dependents --load-order <plugins.txt>
+      --data <folder>: the map's plugin, then every plugin of the load order that
+      has it as a master, written beside --out; all checked first, nothing
+      written if any is refused.
 
 F is Owner.esm:XXXXXX, or a stored FormID as eight hex digits. "nth" picks among
 duplicates of one FormID in a file. HEDR's count and next object ID, ONAM and
