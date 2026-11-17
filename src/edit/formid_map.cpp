@@ -1,0 +1,385 @@
+#include "edit/formid_map.h"
+
+#include <windows.h>
+
+#include <cstdio>
+#include <ctime>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+
+#include "pattern_value.h"
+
+namespace skqe::edit {
+namespace {
+
+uint32_t Crc32Update(uint32_t c, const uint8_t* p, size_t n) {
+    static uint32_t table[256];
+    static bool ready = false;
+    if (!ready) {
+        for (uint32_t i = 0; i < 256; ++i) {
+            uint32_t v = i;
+            for (int k = 0; k < 8; ++k) v = v & 1 ? 0xEDB88320u ^ (v >> 1) : v >> 1;
+            table[i] = v;
+        }
+        ready = true;
+    }
+    c = ~c;
+    for (size_t i = 0; i < n; ++i) c = table[(c ^ p[i]) & 0xFF] ^ (c >> 8);
+    return ~c;
+}
+
+std::string Narrow(const std::wstring& w) {
+    int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, nullptr, 0, nullptr, nullptr);
+    std::string s(static_cast<size_t>(n > 0 ? n - 1 : 0), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, s.data(), n, nullptr, nullptr);
+    return s;
+}
+
+bool ParseHexId(const std::string& s, uint32_t* out) {
+    if (s.empty() || s.size() > 8) return false;
+    char* end = nullptr;
+    unsigned long v = strtoul(s.c_str(), &end, 16);
+    if (*end) return false;
+    *out = static_cast<uint32_t>(v) & 0xFFFFFF;
+    return true;
+}
+
+Value IdentityValue(const FileIdentity& id) {
+    Value v = Value::Map();
+    v.Set("size", Value::Int(static_cast<int64_t>(id.size)));
+    v.Set("mtime", Value::Str(id.mtime));
+    v.Set("mtime_epoch", Value::Int(id.mtimeEpoch));
+    v.Set("crc32", Value::Str(id.crc32));
+    return v;
+}
+
+void ReadIdentity(const Value* v, FileIdentity* out) {
+    if (!v || v->kind() != Value::Kind::Map) return;
+    out->known = true;
+    if (const Value* x = v->Find("size")) out->size = static_cast<uint64_t>(x->AsInt());
+    if (const Value* x = v->Find("mtime")) out->mtime = x->AsString();
+    if (const Value* x = v->Find("mtime_epoch")) out->mtimeEpoch = x->AsInt();
+    if (const Value* x = v->Find("crc32")) out->crc32 = x->AsString();
+}
+
+std::string Str(const Value& v, const char* key) {
+    const Value* x = v.Find(key);
+    return x && x->kind() == Value::Kind::String ? x->AsString() : std::string();
+}
+
+// "# original: size 1888, mtime 2020-11-12T21:07:54Z, crc32 4F5D9A1F"
+void ParseIdentityLine(const std::string& rest, FileIdentity* out) {
+    unsigned long long size = 0;
+    char mtime[64] = {0}, crc[16] = {0};
+    if (sscanf_s(rest.c_str(), " size %llu, mtime %63[^,], crc32 %15s", &size, mtime, static_cast<unsigned>(sizeof(mtime)), crc,
+                 static_cast<unsigned>(sizeof(crc))) == 3) {
+        out->known = true;
+        out->size = size;
+        out->mtime = mtime;
+        out->crc32 = crc;
+    }
+}
+
+std::vector<std::string> SplitCsv(const std::string& line) {
+    std::vector<std::string> out;
+    std::string cur;
+    bool quoted = false;
+    for (size_t i = 0; i < line.size(); ++i) {
+        char c = line[i];
+        if (quoted) {
+            if (c == '"' && i + 1 < line.size() && line[i + 1] == '"') {
+                cur.push_back('"');
+                ++i;
+            } else if (c == '"') {
+                quoted = false;
+            } else {
+                cur.push_back(c);
+            }
+        } else if (c == '"') {
+            quoted = true;
+        } else if (c == ',') {
+            out.push_back(cur);
+            cur.clear();
+        } else {
+            cur.push_back(c);
+        }
+    }
+    out.push_back(cur);
+    return out;
+}
+
+std::string CsvField(const std::string& s) {
+    if (s.find_first_of(",\"\r\n") == std::string::npos) return s;
+    std::string q = "\"";
+    for (char c : s) {
+        if (c == '"') q += "\"\"";
+        else q.push_back(c);
+    }
+    return q + "\"";
+}
+
+bool ReadCsv(const std::string& text, MapDocument* out, std::string* error) {
+    std::istringstream in(text);
+    std::string line;
+    DependentSection* dep = nullptr;
+    bool header = false;
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty()) continue;
+        if (line[0] == '#') {
+            std::string body = line.substr(1);
+            while (!body.empty() && body[0] == ' ') body.erase(0, 1);
+            auto after = [&](const char* key) -> const char* {
+                size_t n = strlen(key);
+                return body.compare(0, n, key) == 0 ? body.c_str() + n : nullptr;
+            };
+            if (const char* r = after("plugin:")) out->plugin = std::string(r + (*r == ' '));
+            else if (const char* r2 = after("dependent:")) {
+                out->dependents.push_back({});
+                dep = &out->dependents.back();
+                dep->plugin = std::string(r2 + (*r2 == ' '));
+            } else if (const char* r3 = after("original:")) ParseIdentityLine(r3, dep ? &dep->original : &out->original);
+            else if (const char* r4 = after("compacted:")) ParseIdentityLine(r4, &out->compacted);
+            else if (const char* r5 = after("updated:")) {
+                if (dep) ParseIdentityLine(r5, &dep->updated);
+            } else if (const char* r6 = after("map source:")) out->mapSource = std::string(r6 + (*r6 == ' '));
+            else if (const char* r7 = after("uses ")) {
+                if (dep) dep->usesRecords = strtoul(r7, nullptr, 10);
+            }
+            continue;
+        }
+        auto f = SplitCsv(line);
+        if (f.size() >= 2 && f[0] == "old_id") {
+            header = true;
+            continue;
+        }
+        if (!header || f.size() < 2) {
+            *error = "not a map: expected old_id,new_id rows after a header line";
+            return false;
+        }
+        if (dep) {
+            MiniRow r;
+            if (!ParseHexId(f[0], &r.oldId) || !ParseHexId(f[1], &r.newId)) {
+                *error = "bad row: " + line;
+                return false;
+            }
+            dep->map.push_back(r);
+            continue;
+        }
+        MapRow r;
+        if (!ParseHexId(f[0], &r.oldId)) {
+            *error = "bad row: " + line;
+            return false;
+        }
+        r.placed = !f[1].empty() && ParseHexId(f[1], &r.newId);
+        if (f.size() > 2) r.type = f[2];
+        if (f.size() > 3) r.editorId = f[3];
+        if (f.size() > 4) r.how = f[4];
+        out->rows.push_back(std::move(r));
+    }
+    return true;
+}
+
+bool ReadJson(const std::string& text, MapDocument* out, std::string* error) {
+    Value v;
+    if (!ParseJson(text, &v, error) || v.kind() != Value::Kind::Map) {
+        if (error->empty()) *error = "not a JSON object";
+        return false;
+    }
+    out->plugin = Str(v, "plugin");
+    ReadIdentity(v.Find("original"), &out->original);
+    ReadIdentity(v.Find("compacted"), &out->compacted);
+    out->mapSource = Str(v, "map_source");
+    const Value* map = v.Find("map");
+    if (!map || map->kind() != Value::Kind::List) {
+        *error = "no \"map\" list";
+        return false;
+    }
+    for (const Value& item : map->Items()) {
+        MapRow r;
+        if (!ParseHexId(Str(item, "old_id"), &r.oldId)) {
+            *error = "a map row without a valid old_id";
+            return false;
+        }
+        std::string nid = Str(item, "new_id");
+        r.placed = !nid.empty() && ParseHexId(nid, &r.newId);
+        r.type = Str(item, "type");
+        r.editorId = Str(item, "editor_id");
+        r.how = Str(item, "how");
+        out->rows.push_back(std::move(r));
+    }
+    if (const Value* deps = v.Find("dependents"); deps && deps->kind() == Value::Kind::List) {
+        for (const Value& d : deps->Items()) {
+            DependentSection s;
+            s.plugin = Str(d, "plugin");
+            ReadIdentity(d.Find("original"), &s.original);
+            ReadIdentity(d.Find("updated"), &s.updated);
+            if (const Value* u = d.Find("uses_records")) s.usesRecords = static_cast<size_t>(u->AsInt());
+            if (const Value* m = d.Find("map"); m && m->kind() == Value::Kind::List) {
+                for (const Value& item : m->Items()) {
+                    MiniRow r;
+                    if (ParseHexId(Str(item, "old_id"), &r.oldId) && ParseHexId(Str(item, "new_id"), &r.newId)) s.map.push_back(r);
+                }
+            }
+            out->dependents.push_back(std::move(s));
+        }
+    }
+    return true;
+}
+
+std::string IdentityLine(const char* label, const FileIdentity& id) {
+    char buf[256];
+    snprintf(buf, sizeof(buf), "# %s: size %llu, mtime %s, crc32 %s\n", label, static_cast<unsigned long long>(id.size), id.mtime.c_str(),
+             id.crc32.c_str());
+    return buf;
+}
+
+}  // namespace
+
+std::string Hex6Id(uint32_t id) {
+    char buf[8];
+    snprintf(buf, sizeof(buf), "%06X", id & 0xFFFFFF);
+    return buf;
+}
+
+bool IdentityOf(const std::wstring& path, FileIdentity* out) {
+    std::ifstream in(std::filesystem::path(path), std::ios::binary);
+    if (!in) return false;
+    uint32_t crc = 0;
+    uint64_t size = 0;
+    std::vector<char> buf(1 << 20);
+    while (in) {
+        in.read(buf.data(), static_cast<std::streamsize>(buf.size()));
+        std::streamsize got = in.gcount();
+        if (got <= 0) break;
+        crc = Crc32Update(crc, reinterpret_cast<const uint8_t*>(buf.data()), static_cast<size_t>(got));
+        size += static_cast<uint64_t>(got);
+    }
+    WIN32_FILE_ATTRIBUTE_DATA fa;
+    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fa)) return false;
+    ULARGE_INTEGER t;
+    t.LowPart = fa.ftLastWriteTime.dwLowDateTime;
+    t.HighPart = fa.ftLastWriteTime.dwHighDateTime;
+    int64_t epoch = static_cast<int64_t>(t.QuadPart / 10000000ULL) - 11644473600LL;
+    time_t tt = static_cast<time_t>(epoch);
+    tm utc;
+    gmtime_s(&utc, &tt);
+    char when[32];
+    strftime(when, sizeof(when), "%Y-%m-%dT%H:%M:%SZ", &utc);
+    char crcText[16];
+    snprintf(crcText, sizeof(crcText), "%08X", crc);
+    out->known = true;
+    out->size = size;
+    out->mtime = when;
+    out->mtimeEpoch = epoch;
+    out->crc32 = crcText;
+    return true;
+}
+
+bool ReadMapDocument(const std::wstring& path, MapDocument* out, std::string* error) {
+    std::ifstream in(std::filesystem::path(path), std::ios::binary);
+    if (!in) {
+        *error = "cannot read " + Narrow(path);
+        return false;
+    }
+    std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    if (text.size() >= 3 && text.compare(0, 3, "\xEF\xBB\xBF") == 0) text.erase(0, 3);
+    std::wstring ext = std::filesystem::path(path).extension().wstring();
+    for (auto& c : ext) c = static_cast<wchar_t>(towlower(c));
+    *out = MapDocument{};
+    bool ok = ext == L".csv" ? ReadCsv(text, out, error) : ReadJson(text, out, error);
+    if (ok && out->plugin.empty()) {
+        *error = "the map does not name its plugin";
+        return false;
+    }
+    if (!ok && !error->empty()) *error = Narrow(path) + ": " + *error;
+    return ok;
+}
+
+bool WriteMapDocument(const std::wstring& path, const MapDocument& doc, std::string* error) {
+    std::filesystem::path base(path);
+    std::wstring ext = base.extension().wstring();
+    for (auto& c : ext) c = static_cast<wchar_t>(towlower(c));
+    if (ext == L".json" || ext == L".csv") base.replace_extension();
+    std::filesystem::path jsonPath = base, csvPath = base;
+    jsonPath += L".json";
+    csvPath += L".csv";
+
+    size_t renumbered = 0, notPlaced = 0;
+    for (const auto& r : doc.rows) {
+        if (!r.placed) ++notPlaced;
+        else if (r.newId != r.oldId) ++renumbered;
+    }
+    // Key order: plugin, identities, counts, dependents, then the map (the published format).
+    Value v = Value::Map();
+    v.Set("plugin", Value::Str(doc.plugin));
+    v.Set("original", IdentityValue(doc.original));
+    v.Set("compacted", IdentityValue(doc.compacted));
+    v.Set("map_source", Value::Str(doc.mapSource));
+    v.Set("records", Value::Int(static_cast<int64_t>(doc.rows.size())));
+    v.Set("renumbered", Value::Int(static_cast<int64_t>(renumbered)));
+    v.Set("not_placed", Value::Int(static_cast<int64_t>(notPlaced)));
+    Value deps = Value::List();
+    for (const auto& d : doc.dependents) {
+        Value dv = Value::Map();
+        dv.Set("plugin", Value::Str(d.plugin));
+        dv.Set("original", IdentityValue(d.original));
+        dv.Set("updated", IdentityValue(d.updated));
+        dv.Set("uses_records", Value::Int(static_cast<int64_t>(d.usesRecords)));
+        dv.Set("renumbered_records_used", Value::Int(static_cast<int64_t>(d.map.size())));
+        Value m = Value::List();
+        for (const auto& r : d.map) {
+            Value rv = Value::Map();
+            rv.Set("old_id", Value::Str(Hex6Id(r.oldId)));
+            rv.Set("new_id", Value::Str(Hex6Id(r.newId)));
+            m.Items().push_back(std::move(rv));
+        }
+        dv.Set("map", std::move(m));
+        deps.Items().push_back(std::move(dv));
+    }
+    v.Set("dependents", std::move(deps));
+    Value rows = Value::List();
+    for (const auto& r : doc.rows) {
+        Value rv = Value::Map();
+        rv.Set("old_id", Value::Str(Hex6Id(r.oldId)));
+        rv.Set("new_id", Value::Str(r.placed ? Hex6Id(r.newId) : std::string()));
+        rv.Set("type", Value::Str(r.type));
+        rv.Set("editor_id", Value::Str(r.editorId));
+        rv.Set("how", Value::Str(r.how));
+        rows.Items().push_back(std::move(rv));
+    }
+    v.Set("map", std::move(rows));
+    std::string json;
+    WriteJson(v, &json);
+    json += "\n";
+
+    std::string csv = "# plugin: " + doc.plugin + "\n";
+    csv += IdentityLine("original", doc.original);
+    csv += IdentityLine("compacted", doc.compacted);
+    csv += "# map source: " + doc.mapSource + "\n";
+    csv += "old_id,new_id,type,editor_id,how\n";
+    for (const auto& r : doc.rows)
+        csv += Hex6Id(r.oldId) + "," + (r.placed ? Hex6Id(r.newId) : std::string()) + "," + CsvField(r.type) + "," + CsvField(r.editorId) + "," +
+               CsvField(r.how) + "\n";
+    for (const auto& d : doc.dependents) {
+        csv += "\n# dependent: " + d.plugin + "\n";
+        csv += IdentityLine("original", d.original);
+        csv += IdentityLine("updated", d.updated);
+        csv += "# uses " + std::to_string(d.usesRecords) + " of this plugin's records, " + std::to_string(d.map.size()) +
+               " of them renumbered\n";
+        csv += "old_id,new_id\n";
+        for (const auto& r : d.map) csv += Hex6Id(r.oldId) + "," + Hex6Id(r.newId) + "\n";
+    }
+    for (const auto& [p, text] : {std::pair{jsonPath, &json}, std::pair{csvPath, &csv}}) {
+        std::ofstream o(p, std::ios::binary | std::ios::trunc);
+        o << *text;
+        if (!o) {
+            *error = "cannot write " + Narrow(p.wstring());
+            return false;
+        }
+    }
+    return true;
+}
+
+}  // namespace skqe::edit

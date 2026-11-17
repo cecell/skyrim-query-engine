@@ -8,6 +8,8 @@
 // the op list.
 #pragma once
 
+#include "edit/formid_map.h"
+
 #include <map>
 #include <memory>
 #include <string>
@@ -71,6 +73,15 @@ struct Change {
     std::string before, after;  // JSON values, when they mean something
 };
 
+// apply-map: what the op did, for writing the map document after the save.
+struct MapApplied {
+    std::wstring mapPath;    // the map it read
+    MapDocument source;      // as read; for the target, rows completed with type and editor ID from the plugin
+    bool asTarget = false;   // the plugin is the map's plugin (its own records renumbered), else a dependent
+    size_t usesRecords = 0;  // dependent: the target's records it points at
+    std::vector<MiniRow> used;  // dependent: the renumbered ones among them
+};
+
 struct OpResult {
     bool ok = false;
     std::string code;     // on failure: a stable name, e.g. "not_found", "layout_dependency"
@@ -79,6 +90,7 @@ struct OpResult {
     std::vector<Change> changes;
     std::string newForm;  // add-record: the form it made
     std::vector<std::string> possibleMisses;  // add-master, copy: values that look like FormIDs the catalog does not mark
+    std::shared_ptr<MapApplied> mapApplied;   // apply-map
 };
 
 struct SaveOptions {

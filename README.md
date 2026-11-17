@@ -363,7 +363,8 @@ skqeedit ops                                           the ops and their argumen
 ```
 
 Ops: `set`, `add-sub`, `remove-sub`, `add-item`, `remove-item`, `add-record`,
-`copy-as-override`, `delete-record`, `add-master`, `clean-masters`, `sort-masters`, `set-flags`, `set-header`. They
+`copy-as-override`, `delete-record`, `add-master`, `clean-masters`, `sort-masters`, `set-flags`, `set-header`,
+`apply-map`. They
 are JSON objects, so a script, the CLI and a later UI share one path (`Editor::Apply`
 in `src/edit/ops.h`, with undo, redo and structured results).
 
@@ -391,6 +392,14 @@ in `src/edit/ops.h`, with undo, redo and structured results).
   `copy-as-override` and `sort-masters` read the masters' own files from `--data` to place them, and refuse when
   no position keeps the rules; `--load-order <plugins.txt>` orders the masters that don't depend on one another.
   `clean-masters` drops masters nothing points at.
+- **FormID maps (`apply-map`):** a map document (old ID to new ID for every record of a renumbered plugin, as JSON
+  or CSV) applied to the plugin itself renumbers its records and sets `HEDR`'s next object ID after the last new ID
+  (at least 0x800, past any ID a record already holds); applied to a plugin that has it as a master, it points every
+  reference and override at the new IDs. A copy the map says is already done (by CRC32) is left alone; a copy the
+  map wasn't made from is refused unless forced. `--map-doc <file>` writes the document after the save
+  (`<file>.json` and `<file>.csv`): the full map with the size, time and CRC32 of the file before and after, and for
+  each dependent updated, its own before and after and the part of the map it uses, so that people can match a
+  published map to their copies and update plugins made later.
 - **`add-master`** rewrites every FormID the plugin holds of its own. Values that look
   like FormIDs the catalog doesn't mark are listed in `possibleMisses` and refuse the
   op unless forced.

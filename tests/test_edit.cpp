@@ -607,6 +607,144 @@ void TestCleanMasters() {
     CHECK(r.ok && f.ed->masters() == want);
 }
 
+// apply-map: a FormID map document applied to its plugin (records renumbered, HEDR's next object ID follows) and to
+// a dependent (references and overrides follow); the document read and written as JSON and CSV.
+void WriteText(const std::filesystem::path& p, const std::string& text) {
+    std::ofstream o(p, std::ios::binary);
+    o << text;
+}
+
+void TestApplyMap() {
+    auto temp = std::filesystem::temp_directory_path() / L"skqeedit_applymap";
+    std::filesystem::create_directories(temp);
+    WriteText(temp / L"map.csv",
+              "# plugin: Test.esp\n# map source: test\nold_id,new_id,type,editor_id,how\n"
+              "000900,000800,,,test\n000901,000801,,,test\n000950,000950,,,unchanged\n");
+    const std::string mapCsv = JsonPath(temp / L"map.csv");
+
+    // The target: a weapon whose keywords name its own keyword and one of Skyrim's.
+    Bytes weap = Join({Sub("EDID", Str("W")), Sub("KSIZ", Bytes{2, 0, 0, 0}),
+                       Sub("KWDA", Bytes{0x01, 0x09, 0x00, 0x01, 0x18, 0xE7, 0x01, 0x00})});
+    Bytes kywd = Join({Sub("EDID", Str("K"))});
+    Bytes keep = Join({Sub("EDID", Str("Keep"))});
+    Bytes tes4 = Join({Sub("HEDR", Hedr(1.71f, 4, 0x951)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0)),
+                       Sub("INTV", Bytes{1, 0, 0, 0})});
+    Bytes target = Join({Rec("TES4", 0, 0, tes4), Group(Label("KYWD"), 0, Join({Rec("KYWD", 0, 0x01000901, kywd), Rec("KYWD", 0, 0x01000950, keep)})),
+                         Group(Label("WEAP"), 0, Rec("WEAP", 0, 0x01000900, weap))});
+    {
+        Fixture f(target);
+        OpResult r = f.ed->Apply(Op((R"({"op":"apply-map","map":")" + mapCsv + R"("})").c_str()));
+        CHECK(r.ok);
+        CHECK(r.mapApplied && r.mapApplied->asTarget);
+        if (r.mapApplied) {
+            // rows completed from the plugin, sorted by old ID
+            const auto& rows = r.mapApplied->source.rows;
+            CHECK(rows.size() == 3 && rows[0].type == "WEAP" && rows[0].editorId == "W" && rows[1].editorId == "K");
+        }
+        Bytes out = f.Out();
+        std::string err;
+        auto p = Plugin::FromMemory(out.data(), out.size(), "Test.esp", g_catalog, &err);
+        CHECK(p != nullptr);
+        if (p) {
+            CHECK(p->Find(0x01000800) != nullptr && p->Find(0x01000801) != nullptr && p->Find(0x01000950) != nullptr);
+            CHECK(p->Find(0x01000900) == nullptr && p->Find(0x01000901) == nullptr);
+            // the next object ID follows the last new ID (0x801), stepping past nothing; at least 0x800
+            CHECK(p->info().nextObjectId == 0x802);
+            if (const Record* w = p->Find(0x01000800))
+                for (const auto& fd : p->Fields(*w))
+                    if (fd.sig == "KWDA") {
+                        std::string list = ListJson(fd.value);
+                        CHECK(list.find("Test.esp:000801") != std::string::npos);
+                        CHECK(list.find("Skyrim.esm:01E718") != std::string::npos);
+                    }
+        }
+    }
+    // The dependent: overrides the weapon, and a record of its own names the keyword.
+    Bytes dweap = Join({Sub("EDID", Str("W")), Sub("KSIZ", Bytes{1, 0, 0, 0}), Sub("KWDA", Bytes{0x01, 0x09, 0x00, 0x01})});
+    Bytes own = Join({Sub("EDID", Str("Mine")), Sub("KSIZ", Bytes{2, 0, 0, 0}),
+                      Sub("KWDA", Bytes{0x01, 0x09, 0x00, 0x01, 0x50, 0x09, 0x00, 0x01})});
+    Bytes dtes4 = Join({Sub("HEDR", Hedr(1.71f, 3, 0x801)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0)),
+                        Sub("MAST", Str("Test.esp")), Sub("DATA", Bytes(8, 0)), Sub("INTV", Bytes{1, 0, 0, 0})});
+    Bytes dep = Join({Rec("TES4", 0, 0, dtes4), Group(Label("WEAP"), 0, Join({Rec("WEAP", 0, 0x01000900, dweap), Rec("WEAP", 0, 0x02000800, own)}))});
+    {
+        Fixture f(dep, "Dep.esp");
+        OpResult r = f.ed->Apply(Op((R"({"op":"apply-map","map":")" + mapCsv + R"("})").c_str()));
+        CHECK(r.ok);
+        CHECK(r.mapApplied && !r.mapApplied->asTarget);
+        if (r.mapApplied) {
+            CHECK(r.mapApplied->usesRecords == 3);  // 000900 (override), 000901, 000950
+            CHECK(r.mapApplied->used.size() == 2);  // the renumbered ones
+        }
+        Bytes out = f.Out();
+        std::string err;
+        auto p = Plugin::FromMemory(out.data(), out.size(), "Dep.esp", g_catalog, &err);
+        CHECK(p != nullptr);
+        if (p) {
+            CHECK(p->Find(0x01000800) != nullptr && p->Find(0x01000900) == nullptr);
+            CHECK(p->info().nextObjectId == 0x801);  // a dependent's own counter is not touched
+            if (const Record* w = p->Find(0x02000800))
+                for (const auto& fd : p->Fields(*w))
+                    if (fd.sig == "KWDA") {
+                        std::string list = ListJson(fd.value);
+                        CHECK(list.find("Test.esp:000801") != std::string::npos);
+                        CHECK(list.find("Test.esp:000950") != std::string::npos);
+                    }
+        }
+        // A plugin that neither is Test.esp nor has it as a master.
+        Fixture other(target, "Other.esp");
+        r = other.ed->Apply(Op((R"({"op":"apply-map","map":")" + mapCsv + R"("})").c_str()));
+        CHECK(!r.ok && r.code == "not_a_dependent");
+    }
+    // Refusals: a new ID another record keeps; an old ID twice.
+    WriteText(temp / L"collide.csv", "# plugin: Test.esp\nold_id,new_id\n000900,000950\n");
+    WriteText(temp / L"twice.csv", "# plugin: Test.esp\nold_id,new_id\n000900,000800\n000900,000801\n");
+    {
+        Fixture f(target);
+        OpResult r = f.ed->Apply(Op((R"({"op":"apply-map","map":")" + JsonPath(temp / L"collide.csv") + R"("})").c_str()));
+        CHECK(!r.ok && r.code == "map_collision");
+        r = f.ed->Apply(Op((R"({"op":"apply-map","map":")" + JsonPath(temp / L"twice.csv") + R"("})").c_str()));
+        CHECK(!r.ok && r.code == "bad_map");
+        CHECK(Same(f.Out(), target));  // nothing happened
+    }
+    // HEDR's next object ID steps past an ID a kept record holds.
+    WriteText(temp / L"low.csv", "# plugin: Test.esp\nold_id,new_id\n000900,000001\n000901,000002\n");
+    {
+        Bytes t2 = target;
+        Fixture f(Join({Rec("TES4", 0, 0, tes4), Group(Label("KYWD"), 0, Join({Rec("KYWD", 0, 0x01000901, kywd), Rec("KYWD", 0, 0x01000800, keep)})),
+                        Group(Label("WEAP"), 0, Rec("WEAP", 0, 0x01000900, weap))}));
+        OpResult r = f.ed->Apply(Op((R"({"op":"apply-map","map":")" + JsonPath(temp / L"low.csv") + R"("})").c_str()));
+        CHECK(r.ok);
+        Bytes out = f.Out();
+        std::string err;
+        auto p = Plugin::FromMemory(out.data(), out.size(), "Test.esp", g_catalog, &err);
+        CHECK(p && p->info().nextObjectId == 0x801);  // 0x800 is held by the kept keyword
+    }
+    // The document: written as JSON and CSV, read back the same from either.
+    MapDocument d;
+    d.plugin = "Test.esp";
+    d.mapSource = "test";
+    d.original = {true, 10, "2020-01-01T00:00:00Z", 1577836800, "0000ABCD"};
+    d.compacted = {true, 12, "2026-11-17T00:00:00Z", 1794873600, "1234ABCD"};
+    d.rows = {{0x900, 0x800, true, "WEAP", "Sword, \"big\"", "test"}, {0x950, 0, false, "KYWD", "K", "not placed"}};
+    DependentSection ds;
+    ds.plugin = "Dep.esp";
+    ds.original = d.original;
+    ds.updated = d.compacted;
+    ds.usesRecords = 3;
+    ds.map = {{0x900, 0x800}};
+    d.dependents = {ds};
+    std::string err;
+    CHECK(WriteMapDocument((temp / L"doc").wstring(), d, &err));
+    for (const wchar_t* ext : {L"doc.json", L"doc.csv"}) {
+        MapDocument back;
+        CHECK(ReadMapDocument((temp / ext).wstring(), &back, &err));
+        CHECK(back.plugin == "Test.esp" && back.mapSource == "test" && back.original.crc32 == "0000ABCD" && back.compacted.size == 12);
+        CHECK(back.rows.size() == 2 && back.rows[0].editorId == "Sword, \"big\"" && !back.rows[1].placed);
+        CHECK(back.dependents.size() == 1 && back.dependents[0].usesRecords == 3 && back.dependents[0].map.size() == 1 &&
+              back.dependents[0].map[0].newId == 0x800 && back.dependents[0].updated.crc32 == "1234ABCD");
+    }
+}
+
 void TestMasterOrder() {
     auto temp = std::filesystem::temp_directory_path() / L"skqeedit_order";
     std::filesystem::create_directories(temp);
@@ -1134,6 +1272,7 @@ int wmain(int argc, wchar_t** argv) {
     TestAddMaster();
     TestMasterOrder();
     TestCleanMasters();
+    TestApplyMap();
     TestSortMasters();
     TestCopyAsOverride();
     TestCopyConvertsText();

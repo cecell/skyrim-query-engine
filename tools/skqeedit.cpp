@@ -412,7 +412,61 @@ struct OutputArgs {
     std::wstring loadOrder;  // a plugins.txt: masters that don't depend on one another follow it
     bool overwrite = false;
     bool dryRun = false;
+    std::wstring mapDoc;  // apply-map: write the FormID map document here after the save
 };
+
+static std::string Lower(std::string s) {
+    for (auto& c : s) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
+// After apply-map and the save: the map's plugin gets a full document (its map, the file before and after);
+// a dependent gets its section added to the document (replacing an older section for the same plugin). The
+// document is read from mapDoc when that exists, else from the map the op read.
+bool WriteMapDocs(const std::vector<OpResult>& results, const std::wstring& input, const OutputArgs& o, std::string* error) {
+    for (const auto& r : results) {
+        if (!r.mapApplied) continue;
+        const MapApplied& a = *r.mapApplied;
+        FileIdentity before, after;
+        if (!IdentityOf(input, &before) || !IdentityOf(o.out, &after)) {
+            *error = "cannot read the plugin files for the map document";
+            return false;
+        }
+        MapDocument docOut;
+        std::filesystem::path existing(o.mapDoc);
+        std::wstring ext = existing.extension().wstring();
+        for (auto& c : ext) c = static_cast<wchar_t>(towlower(c));
+        if (ext != L".json" && ext != L".csv") existing += L".json";
+        else if (ext == L".csv") existing.replace_extension(L".json");
+        std::string why;
+        if (!std::filesystem::exists(existing) || !ReadMapDocument(existing.wstring(), &docOut, &why) || Lower(docOut.plugin) != Lower(a.source.plugin))
+            docOut = a.source;
+        if (a.asTarget) {
+            docOut.plugin = a.source.plugin;
+            docOut.rows = a.source.rows;
+            // A new compacted file: dependent sections made against another one no longer describe it.
+            docOut.dependents.clear();
+            docOut.original = before;
+            docOut.compacted = after;
+            if (docOut.mapSource.empty()) docOut.mapSource = a.source.mapSource.empty() ? "skqeedit apply-map" : a.source.mapSource;
+        } else {
+            std::string name = Narrow(std::filesystem::path(o.out).filename().wstring());
+            std::string inName = Narrow(std::filesystem::path(input).filename().wstring());
+            auto& deps = docOut.dependents;
+            deps.erase(std::remove_if(deps.begin(), deps.end(), [&](const DependentSection& d) { return Lower(d.plugin) == Lower(inName); }), deps.end());
+            DependentSection d;
+            d.plugin = inName.empty() ? name : inName;
+            d.original = before;
+            d.updated = after;
+            d.usesRecords = a.usesRecords;
+            d.map = a.used;
+            deps.push_back(std::move(d));
+            std::sort(deps.begin(), deps.end(), [](const DependentSection& x, const DependentSection& y) { return Lower(x.plugin) < Lower(y.plugin); });
+        }
+        if (!WriteMapDocument(o.mapDoc, docOut, error)) return false;
+    }
+    return true;
+}
 
 // Applies ops in order; the first failure stops it and nothing is saved.
 int RunOps(const std::wstring& plugin, const std::vector<skqe::Value>& ops, const OutputArgs& o) {
@@ -437,10 +491,12 @@ int RunOps(const std::wstring& plugin, const std::vector<skqe::Value>& ops, cons
     }
     std::string json = "{\"results\":[";
     bool ok = true;
+    std::vector<OpResult> results;
     for (size_t i = 0; i < ops.size(); ++i) {
         OpResult r = s.editor->Apply(ops[i]);
         if (i) json += ",";
         json += ResultJson(r);
+        results.push_back(r);
         if (!r.ok) {
             ok = false;
             break;
@@ -452,6 +508,7 @@ int RunOps(const std::wstring& plugin, const std::vector<skqe::Value>& ops, cons
         SaveOptions so;
         so.overwrite = o.overwrite;
         if (!s.editor->Save(o.out, so, &saveError)) ok = false;
+        if (ok && !o.mapDoc.empty() && !WriteMapDocs(results, plugin, o, &saveError)) ok = false;
     }
     QueryPerformanceCounter(&stop);
     json += ",\"ok\":" + std::string(ok ? "true" : "false");
@@ -481,6 +538,7 @@ int CmdApply(const std::vector<std::wstring>& args) {
         else if (args[i] == L"--load-order" && i + 1 < args.size()) o.loadOrder = args[++i];
         else if (args[i] == L"--overwrite") o.overwrite = true;
         else if (args[i] == L"--dry-run") o.dryRun = true;
+        else if (args[i] == L"--map-doc" && i + 1 < args.size()) o.mapDoc = args[++i];
         else plugin = args[i];
     }
     std::string text, err;
@@ -503,7 +561,7 @@ int CmdOneOp(const std::wstring& opName, const std::vector<std::wstring>& args) 
     skqe::Value op = skqe::Value::Map();
     op.Set("op", skqe::Value::Str(Narrow(opName)));
     // These are never numbers, whatever they look like.
-    static const char* const kText[] = {"form", "field", "sig", "from", "name", "item", "raw", "edid", "parent", "type",
+    static const char* const kText[] = {"form", "field", "sig", "from", "name", "item", "raw", "edid", "parent", "type", "map", "target",
                                         "after", "before", "author", "description", "objectId"};
     for (size_t i = 0; i < args.size(); ++i) {
         const std::wstring& a = args[i];
@@ -517,6 +575,8 @@ int CmdOneOp(const std::wstring& opName, const std::vector<std::wstring>& args) 
             o.overwrite = true;
         } else if (a == L"--dry-run") {
             o.dryRun = true;
+        } else if (a == L"--map-doc" && i + 1 < args.size()) {
+            o.mapDoc = args[++i];
         } else if (a.rfind(L"--", 0) == 0) {
             std::string key = Narrow(a.substr(2));
             bool nextIsValue = i + 1 < args.size() && args[i + 1].rfind(L"--", 0) != 0;
@@ -573,9 +633,9 @@ void Help() {
 Special Edition\Data folder, never replaces its input, and leaves every byte it
 was not asked to change as it was.
 
-  skqeedit apply <plugin> --ops ops.json [--data <folder>] [--load-order <plugins.txt>] (--out <file> | --dry-run) [--overwrite]
+  skqeedit apply <plugin> --ops ops.json [--data <folder>] [--load-order <plugins.txt>] (--out <file> | --dry-run) [--overwrite] [--map-doc <file>]
       Run a list of ops. The first failure stops it and nothing is saved.
-  skqeedit <op> <plugin> --key value ... [--data <folder>] [--load-order <plugins.txt>] (--out <file> | --dry-run) [--overwrite]
+  skqeedit <op> <plugin> --key value ... [--data <folder>] [--load-order <plugins.txt>] (--out <file> | --dry-run) [--overwrite] [--map-doc <file>]
       One op from flags: skqeedit set X.esp --form X.esp:000800 --field DATA.damage
       --value 9 --out Y.esp. --text gives a value that is text even if it looks
       like a number. Numbers and JSON parse as JSON.
@@ -584,7 +644,8 @@ was not asked to change as it was.
   skqeedit ops
       The ops and their arguments: set, add-sub, remove-sub, add-item,
       remove-item, add-record, copy-as-override, delete-record, add-master,
-      clean-masters, sort-masters, set-flags, set-form-version, set-header.
+      clean-masters, sort-masters, set-flags, set-form-version, set-header,
+      apply-map.
       --data names the folder with the masters' files: add-master, sort-masters
       and copy-as-override place masters by the load order rules (the masters
       group first, every master before its dependents). --load-order orders the
@@ -733,7 +794,8 @@ int wmain(int argc, wchar_t** argv) {
         return 0;
     }
     for (const wchar_t* op : {L"set", L"add-sub", L"remove-sub", L"add-item", L"remove-item", L"add-record",
-                              L"copy-as-override", L"delete-record", L"add-master", L"set-flags", L"set-header"}) {
+                              L"copy-as-override", L"delete-record", L"add-master", L"clean-masters", L"sort-masters",
+                              L"set-flags", L"set-form-version", L"set-header", L"apply-map"}) {
         if (cmd == op) return CmdOneOp(cmd, args);
     }
     fprintf(stderr, "unknown command: %ls (try: skqeedit help)\n", cmd.c_str());
