@@ -394,7 +394,8 @@ in `src/edit/ops.h`, with undo, redo and structured results).
   second `DATA`, `CNAM` / `SNAM` without NUL). `check` reports it (`HEADER_DAMAGED`).
 - **New subrecords** go where the Creation Kit writes them (`data/field_order.csv`, from
   the CK's machine code), a new list item after the last one of its run; nothing already there moves. A list's
-  count and followers come along (`KSIZ`, `COCT`, `SPCT`, `LLCT`, `PRKZ`, `IDLC`, `CNTO`+`COED`, `CTDA`+`CIS1`,
+  count and followers come along (`KSIZ`, `COCT`, `SPCT`, `LLCT`, `PRKZ`, `IDLC`, an MGEF's `ESCE` in
+  `DATA.counter_effect_count`, `CNTO`+`COED`, `CTDA`+`CIS1`,
   an effect's `EFIT` and conditions, a furniture marker's parts...); a count that would overflow is refused.
 - **Cells, worlds and references stay where the game looks for them.** A world has one cell per grid and one
   persistent cell, written before its blocks; `add-record` refuses a second (`cell_exists`, `persistent_cell_exists`),

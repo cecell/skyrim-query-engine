@@ -148,6 +148,18 @@ const CountedList kCounted[] = {{nullptr, "KWDA", "KSIZ", 4, true, true, false},
 
 bool AppliesTo(const char* rt, const std::string& type) { return !rt || type == rt; }
 
+// A list whose length sits in a value of another subrecord, not in a subrecord of its own. Every MGEF of the 80
+// Bethesda plugins and of the corpus holds as many ESCE as DATA.counter_effect_count says.
+struct CountInField {
+    const char* rt;
+    const char* list;    // counted by occurrences
+    const char* holder;  // the subrecord holding the count
+    size_t offset;
+    int width;
+    const char* field;   // the count's name in the catalog
+};
+const CountInField kCountedInField[] = {{"MGEF", "ESCE", "DATA", 0x14, 2, "counter_effect_count"}};
+
 struct OwnedBody {
     Bytes storage;  // backing for views parsed from the old body
     std::deque<Bytes> added;
@@ -849,11 +861,51 @@ struct Editor::Impl {
         return j;
     }
 
+    // set on the subrecord holding a list's length (kCountedInField): a count that no longer matches the list is
+    // refused unless force, as set of KSIZ is.
+    bool KeepsCountInField(const std::string& rt, const std::vector<SubView>& oldSubs, const OwnedBody& b, size_t target, bool force) {
+        for (const CountInField& c : kCountedInField) {
+            if (!AppliesTo(c.rt, rt) || !SigIs(b.subs[target].sig, c.holder)) continue;
+            const SubView& now = b.subs[target];
+            const SubView& was = oldSubs[target];
+            size_t end = c.offset + static_cast<size_t>(c.width);
+            if (now.size < end) continue;
+            uint64_t v = 0, n = 0;
+            for (int i = 0; i < c.width; ++i) v |= static_cast<uint64_t>(now.data[c.offset + static_cast<size_t>(i)]) << (8 * i);
+            for (const SubView& s : b.subs) n += SigIs(s.sig, c.list);
+            bool changed = was.size < end || std::memcmp(was.data + c.offset, now.data + c.offset, static_cast<size_t>(c.width)) != 0;
+            if (!changed || v == n) continue;
+            std::string name = std::string(c.holder) + "." + c.field;
+            if (!force) return Fail("linked_subrecord", name + " holds the length of " + c.list + " (" + std::to_string(n) + "): edit the list, or force");
+            Warn(name + " now disagrees with the length of " + c.list + " (" + std::to_string(n) + ")");
+        }
+        return true;
+    }
+
     // Keep list lengths true after a list changed. A count that would not fit its width is refused.
     bool SyncCounts(const std::string& rt, OwnedBody& b, const Sig& changed) {
         if (SigIs(changed, "CTDA")) {
             SyncConditionCounts(rt, b);
             return true;
+        }
+        for (const CountInField& c : kCountedInField) {
+            if (!AppliesTo(c.rt, rt) || !SigIs(changed, c.list)) continue;
+            uint64_t n = 0;
+            for (const SubView& s : b.subs) n += SigIs(s.sig, c.list);
+            std::string name = std::string(c.holder) + "." + c.field;
+            size_t at = FindSub(b, c.holder);
+            int holders = 0;
+            for (const SubView& s : b.subs) holders += SigIs(s.sig, c.holder);
+            if (at == SIZE_MAX || holders > 1 || b.subs[at].size < c.offset + static_cast<size_t>(c.width)) {
+                Warn(rt + " " + name + " has no place to hold the length of " + c.list + " here: not updated");
+                continue;
+            }
+            if (n >> (8 * c.width)) {
+                return Fail("count_overflow", rt + " " + c.list + ": " + std::to_string(n) + " items do not fit " + name);
+            }
+            Bytes raw(b.subs[at].data, b.subs[at].data + b.subs[at].size);
+            for (int i = 0; i < c.width; ++i) raw[c.offset + static_cast<size_t>(i)] = static_cast<uint8_t>(n >> (8 * i));
+            if (std::memcmp(raw.data(), b.subs[at].data, raw.size()) != 0) b.Replace(at, std::move(raw));
         }
         for (const CountedList& c : kCounted) {
             if (!AppliesTo(c.rt, rt) || !SigIs(changed, c.list)) continue;
@@ -1881,6 +1933,7 @@ struct Editor::Impl {
                     Warn(fieldText + ": " + std::to_string(b.subs[target].size) + " byte(s) where a 4-byte string ID belongs (forced)");
                 }
             }
+            if (!KeepsCountInField(rt, oldSubs, b, target, force)) return false;
             PutRecord(path, WithBody(node, b));
             Changed(formText, "set", fieldText, before, after);
             return true;
@@ -2018,6 +2071,7 @@ struct Editor::Impl {
                 return Fail("readback", fieldText + ": wrote " + JsonOf(*asked) + " but it reads back as " + afterJson);
             }
         }
+        if (!KeepsCountInField(rt, oldSubs, b, target, force)) return false;
         if (!KeepsCellPlace(path, oldSubs, b.subs, force, formText)) return false;
         PutRecord(path, WithBody(node, b));
         Changed(formText, "set", fieldText, beforeJson, afterJson);
@@ -7879,7 +7933,8 @@ const char* OpHelp() {
       At its place in the Creation Kit's order (after the last one of its run,
       and after that item's followers), or "after"/"before":"SIG" ("after" an
       item: past its followers). Nothing else moves. A list's count follows
-      (KSIZ, COCT, SPCT, LLCT, CITC, PRKZ, IDLC, SMQN QNAM); one that would not
+      (KSIZ, COCT, SPCT, LLCT, CITC, PRKZ, IDLC, SMQN QNAM, MGEF ESCE in
+      DATA.counter_effect_count); one that would not
       fit (LLCT, IDLC: 255) is refused (count_overflow).
   {"op":"remove-sub","form":F,"sig":"KWDA"[,"occurrence":n]}
       Takes its followers along (CNTO+COED, CTDA+CIS1/2, MODL+MODT/MODS, an

@@ -3024,6 +3024,80 @@ void TestSetCountRefused() {
     CHECK(NumOf(f.Out(), 0x01000800, "KSIZ") == 9);
 }
 
+// MGEF: DATA.counter_effect_count (uint16 at 0x14) counts the ESCE subrecords.
+Bytes MgefData(uint16_t count) {
+    Bytes d(152, 0);
+    d[0x14] = static_cast<uint8_t>(count);
+    d[0x15] = static_cast<uint8_t>(count >> 8);
+    d[0x16] = 0xAB;  // the unused bytes after the count stay as they are
+    d[0x17] = 0xCD;
+    return d;
+}
+
+std::string HexText(const Bytes& b) {
+    static const char* d = "0123456789ABCDEF";
+    std::string s;
+    for (uint8_t c : b) {
+        s += d[c >> 4];
+        s += d[c & 15];
+    }
+    return s;
+}
+
+int MgefCount(const Bytes& file) {
+    Bytes d = BytesOf(file, 0x01000800, "DATA");
+    if (d.size() < 0x18 || d[0x16] != 0xAB || d[0x17] != 0xCD) return -1;
+    return d[0x14] | (d[0x15] << 8);
+}
+
+void TestMgefCounterEffects() {
+    const uint32_t id = 0x01000800;
+    Bytes body = Join({Sub("EDID", Str("Effect")), Sub("DATA", MgefData(2)), Sub("ESCE", U32Bytes(0x00012345)), Sub("ESCE", U32Bytes(0x00012346)),
+                       Sub("SNDD", Bytes{}), Sub("DNAM", Str(""))});
+    Bytes in = OneRecord("MGEF", body);
+    Fixture f(in);
+    OpResult r = f.ed->Apply(Op(R"({"op":"add-sub","form":"Test.esp:000800","sig":"ESCE","raw":"47230100","after":"ESCE"})"));
+    CHECK(r.ok);
+    CHECK(SigsOf(f.Out(), id) == "EDID DATA ESCE ESCE ESCE SNDD DNAM");
+    CHECK(MgefCount(f.Out()) == 3);
+    r = f.ed->Apply(Op(R"({"op":"remove-sub","form":"Test.esp:000800","sig":"ESCE","occurrence":0})"));
+    CHECK(r.ok);
+    CHECK(MgefCount(f.Out()) == 2);
+    r = f.ed->Apply(Op(R"({"op":"remove-sub","form":"Test.esp:000800","sig":"ESCE","occurrence":1})"));
+    CHECK(r.ok);
+    r = f.ed->Apply(Op(R"({"op":"remove-sub","form":"Test.esp:000800","sig":"ESCE"})"));
+    CHECK(r.ok);
+    CHECK(SigsOf(f.Out(), id) == "EDID DATA SNDD DNAM");
+    CHECK(MgefCount(f.Out()) == 0);
+    // The first counter effect of an effect that had none.
+    r = f.ed->Apply(Op(R"({"op":"add-sub","form":"Test.esp:000800","sig":"ESCE","raw":"47230100"})"));
+    CHECK(r.ok);
+    CHECK(SigsOf(f.Out(), id) == "EDID DATA ESCE SNDD DNAM");
+    CHECK(MgefCount(f.Out()) == 1);
+
+    // The count alone follows the list: set needs force, as for KSIZ.
+    Fixture g(in);
+    r = g.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"DATA.counter_effect_count","value":9})"));
+    CHECK(!r.ok && r.code == "linked_subrecord");
+    CHECK(Same(g.Out(), in));
+    // A whole DATA that changes the count: the same; one that keeps it: fine.
+    Bytes other = MgefData(5);
+    r = g.ed->Apply(Op(("{\"op\":\"set\",\"form\":\"Test.esp:000800\",\"field\":\"DATA\",\"raw\":\"" + HexText(other) + "\"}").c_str()));
+    CHECK(!r.ok && r.code == "linked_subrecord");
+    CHECK(Same(g.Out(), in));
+    Bytes same = MgefData(2);
+    same[0] = 1;
+    r = g.ed->Apply(Op(("{\"op\":\"set\",\"form\":\"Test.esp:000800\",\"field\":\"DATA\",\"raw\":\"" + HexText(same) + "\"}").c_str()));
+    CHECK(r.ok);
+    r = g.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"DATA.counter_effect_count","value":9,"force":true})"));
+    CHECK(r.ok && !r.warnings.empty());
+    CHECK(MgefCount(g.Out()) == 9);
+    // A DATA too short to hold the count: the list changes, the count is said not to.
+    Fixture h(OneRecord("MGEF", Join({Sub("EDID", Str("Effect")), Sub("DATA", Bytes(8, 0)), Sub("ESCE", U32Bytes(0x00012345))})));
+    r = h.ed->Apply(Op(R"({"op":"remove-sub","form":"Test.esp:000800","sig":"ESCE"})"));
+    CHECK(r.ok && HasWarning(r, "counter_effect_count"));
+}
+
 void TestAddSubAtEndOfRun() {
     const uint32_t id = 0x01000800;
     // A new item goes after the last one of its run (and after that item's COED), not before the first.
@@ -6730,6 +6804,7 @@ int wmain(int argc, wchar_t** argv) {
     TestSaveGuards();
     TestBoolIsNoNumber();
     TestPerkCount();
+    TestMgefCounterEffects();
     TestCountOverflow();
     TestStoryNodeCount();
     TestEffectTakesItsConditions();
