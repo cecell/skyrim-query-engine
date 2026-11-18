@@ -90,7 +90,33 @@ void TestContextFields() {
     CHECK(n.find(R"("has_island_data":true,"island_data":{"island_min_x")") != std::string::npos);
 }
 
+// MATO.DATA's 4-byte bools and TES4.DATA's master size (uint64).
+void TestBool32Uint64Fields() {
+    Bytes mato = Join({Bytes(28, 0), F32Bytes(0.5f), F32Bytes(1), F32Bytes(1), F32Bytes(1), U32Bytes(1), U32Bytes(2)});
+    std::string m = FieldJson(OneOf("MATO", {{"EDID", Str("M")}, {"DATA", mato}}), "DATA");
+    CHECK(m.find(R"("single_pass":true,"_4":true)") != std::string::npos);
+    {
+        Fixture f(OneOf("MATO", {{"EDID", Str("M")}, {"DATA", mato}}));
+        CHECK(Same(f.Out(), OneOf("MATO", {{"EDID", Str("M")}, {"DATA", mato}})));  // 2 stays 2
+        OpResult r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"DATA.directional_data._1._4","value":false})"));
+        CHECK(r.ok);
+        Bytes out = BytesOf(f.Out(), 0x01000800, "DATA");
+        CHECK(out.size() == 52 && out[48] == 0 && out[44] == 1);
+    }
+    // The header's MAST / DATA: 0x0000000100001000 as a number.
+    std::string err;
+    Bytes h = Rec("TES4", 0, 0, Join({Sub("HEDR", Hedr(1.71f, 0, 0x800)), Sub("MAST", Str("Skyrim.esm")),
+                                      Sub("DATA", Bytes{0x00, 0x10, 0, 0, 1, 0, 0, 0})}));
+    auto p = Plugin::FromMemory(h.data(), h.size(), "Test.esp", g_catalog, &err);
+    std::string got;
+    if (p)
+        for (const auto& f : p->Fields(p->header()))
+            if (f.sig == "DATA") got = ListJson(f.value);
+    CHECK(got == "4294971392");
+}
+
 void RunCatalogEngineDataTests() {
     TestPackedFields();
     TestContextFields();
+    TestBool32Uint64Fields();
 }
