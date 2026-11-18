@@ -2327,7 +2327,12 @@ struct Editor::Impl {
         for (const TraceLeaf& l : afterTrace[target].leaves) {
             if (l.path != leafPath) continue;
             afterJson = JsonOf(l.value);
-            if (!ReadsBackAs(l.value, input, *asked)) {
+            // An input the value shows another way (an enum's alias, an earlier name) reads back when its bytes do.
+            Bytes again;
+            std::string ignored;
+            const bool sameBytes = l.pattern && EncodeLeaf(*l.pattern, l.value, b.subs[target].data + l.offset, l.size,
+                                                           e.localized_, &again, &ignored) && again == encoded;
+            if (!sameBytes && !ReadsBackAs(l.value, input, *asked)) {
                 return Fail("readback", fieldText + ": wrote " + JsonOf(*asked) + " but it reads back as " + afterJson);
             }
         }
