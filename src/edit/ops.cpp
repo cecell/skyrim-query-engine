@@ -1462,6 +1462,16 @@ struct Editor::Impl {
             }
         }
         size_t at = insertAt ? *insertAt : p.children.size();
+        if (!insertAt && (type == 2 || type == 3)) {
+            // Interior blocks and sub-blocks are written in label order, 0 to 9, whatever order the cells came in.
+            for (size_t i = 0; i < p.children.size(); ++i) {
+                const Node& c = *p.children[i];
+                if (c.isGroup && c.groupType() == type && c.groupLabel() > label) {
+                    at = i;
+                    break;
+                }
+            }
+        }
         if (!insertAt && type == 8) {
             // Persistent children go before temporary ones.
             for (size_t i = 0; i < p.children.size(); ++i) {

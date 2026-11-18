@@ -1586,6 +1586,68 @@ void TestAddItemRefusals() {
     CHECK(SigsOf(q.Out(), id) == "EDID ALST ALED ALST KSIZ KWDA ALED");
 }
 
+// ---- records: groups, flags, new records ------------------------------------------
+
+// The groups a record sits in, innermost first: (type, label).
+std::vector<std::pair<uint32_t, uint32_t>> GroupsOf(const Bytes& file, uint32_t id) {
+    std::vector<std::pair<uint32_t, uint32_t>> out;
+    std::string err;
+    auto d = Document::FromMemory(file.data(), file.size(), "Test.esp", &err);
+    if (!d) return out;
+    const auto* found = d->Find(id);
+    if (!found || found->empty()) return out;
+    std::vector<const Node*> chain;
+    d->At((*found)[0], &chain);
+    for (size_t i = chain.size() - 1; i-- > 1;) out.emplace_back(chain[i]->groupType(), chain[i]->groupLabel());
+    return out;
+}
+
+std::string Tes4SigsOf(const Bytes& file) {
+    std::string err, s;
+    auto d = Document::FromMemory(file.data(), file.size(), "Test.esp", &err);
+    if (!d) return s;
+    Bytes scratch;
+    const uint8_t* body;
+    size_t size;
+    if (!Document::PlainBody(*d->tes4(), &scratch, &body, &size)) return s;
+    for (const SubView& sv : ParseBody(body, size).subs) s += (s.empty() ? "" : " ") + SigText(sv.sig);
+    return s;
+}
+
+uint32_t FlagsOf(const Bytes& file, uint32_t id) {
+    std::string err;
+    auto p = Plugin::FromMemory(file.data(), file.size(), "Test.esp", g_catalog, &err);
+    const Record* r = p ? p->Find(id) : nullptr;
+    return r ? r->flags : 0xFFFFFFFF;
+}
+
+void TestBlockOrder() {
+    // Interior cells' blocks and sub-blocks come out 0 to 9, whatever order the cells were added in.
+    Bytes tes4 = Rec("TES4", 0, 0, Join({Sub("HEDR", Hedr(1.71f, 0, 0x5900)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0))}));
+    Fixture f(tes4);
+    for (int i = 0; i < 7; ++i) CHECK(f.ed->Apply(Op(R"({"op":"add-record","type":"CELL"})")).ok);
+    Bytes out = f.Out();
+    std::string err;
+    auto d = Document::FromMemory(out.data(), out.size(), "Test.esp", &err);
+    CHECK(d != nullptr);
+    if (!d) return;
+    const Node* cells = nullptr;
+    for (const auto& c : d->root().children)
+        if (c->isGroup && c->groupType() == 0 && c->groupLabel() == Label("CELL")) cells = c.get();
+    CHECK(cells != nullptr);
+    if (!cells) return;
+    std::vector<uint32_t> blocks;
+    for (const auto& b : cells->children) {
+        blocks.push_back(b->groupLabel());
+        uint32_t last = 0;
+        for (const auto& s : b->children) {
+            CHECK(s->groupLabel() >= last);
+            last = s->groupLabel();
+        }
+    }
+    CHECK((blocks == std::vector<uint32_t>{0, 4, 5, 6, 7, 8, 9}));
+}
+
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
@@ -1637,6 +1699,7 @@ int wmain(int argc, wchar_t** argv) {
     TestAddSubAtEndOfRun();
     TestIdleCount();
     TestAddItemRefusals();
+    TestBlockOrder();
     printf("%d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;
 }
