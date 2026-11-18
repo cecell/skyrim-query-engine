@@ -4153,7 +4153,6 @@ INSERT INTO ut_enum_values (fk_kind, position, label) VALUES ((SELECT id FROM ut
 INSERT INTO ut_enum_values (fk_kind, position, label) VALUES ((SELECT id FROM ut_enum_kinds WHERE kind_name = 'smen_enam_type'), 1381258065, 'Quest Start') ON CONFLICT (fk_kind, position) DO UPDATE SET label = excluded.label;
 INSERT INTO ut_enum_values (fk_kind, position, label) VALUES ((SELECT id FROM ut_enum_kinds WHERE kind_name = 'nvnm_edge_link_type'), 3, 'Enable/Disable Portal') ON CONFLICT (fk_kind, position) DO UPDATE SET label = excluded.label;
 INSERT INTO ut_flag_values (fk_kind, bit, label) VALUES ((SELECT id FROM ut_flag_kinds WHERE kind_name = 'achr_record_flags'), 30, 'No Respawn (inverse of Respawns)') ON CONFLICT (fk_kind, bit) DO UPDATE SET label = excluded.label;
-INSERT INTO ut_flag_values (fk_kind, bit, label) VALUES ((SELECT id FROM ut_flag_kinds WHERE kind_name = 'imad_dof_flags'), 2, 'No Sky') ON CONFLICT (fk_kind, bit) DO UPDATE SET label = excluded.label;
 INSERT INTO ut_enum_values (fk_kind, position, label) VALUES ((SELECT id FROM ut_enum_kinds WHERE kind_name = 'imgs_dnam_skyblur'), 2, 'No Sky') ON CONFLICT (fk_kind, position) DO UPDATE SET label = excluded.label;
 INSERT INTO ut_flag_values (fk_kind, bit, label) VALUES ((SELECT id FROM ut_flag_kinds WHERE kind_name = 'ligh_data_flags'), 5, 'Off By Default') ON CONFLICT (fk_kind, bit) DO UPDATE SET label = excluded.label;
 INSERT INTO ut_flag_values (fk_kind, bit, label) VALUES ((SELECT id FROM ut_flag_kinds WHERE kind_name = 'npc_acbs_flags'), 13, 'No Rumors (condition GetNoRumors)') ON CONFLICT (fk_kind, bit) DO UPDATE SET label = excluded.label;
@@ -4194,13 +4193,13 @@ INSERT INTO ut_flag_values (fk_kind, bit, label) VALUES ((SELECT id FROM ut_flag
 INSERT INTO ut_flag_kinds (kind_name, description) VALUES ('avif_fnam_flags', NULL);
 INSERT INTO ut_flag_values (fk_kind, bit, label) VALUES ((SELECT id FROM ut_flag_kinds WHERE kind_name = 'avif_fnam_flags'), 0, 'Parents Required') ON CONFLICT (fk_kind, bit) DO UPDATE SET label = excluded.label;
 INSERT INTO ut_enum_kinds (kind_name, description) VALUES ('furn_bench_type', NULL);
-INSERT INTO ut_enum_values (fk_kind, position, label) VALUES ((SELECT id FROM ut_enum_kinds WHERE kind_name = 'furn_bench_type'), 0, 'None') ON CONFLICT (fk_kind, position) DO UPDATE SET label = excluded.label;
+INSERT INTO ut_enum_values (fk_kind, position, label) VALUES ((SELECT id FROM ut_enum_kinds WHERE kind_name = 'furn_bench_type'), 0, 'NONE') ON CONFLICT (fk_kind, position) DO UPDATE SET label = excluded.label;
 INSERT INTO ut_enum_values (fk_kind, position, label) VALUES ((SELECT id FROM ut_enum_kinds WHERE kind_name = 'furn_bench_type'), 1, 'Create Object') ON CONFLICT (fk_kind, position) DO UPDATE SET label = excluded.label;
 INSERT INTO ut_enum_values (fk_kind, position, label) VALUES ((SELECT id FROM ut_enum_kinds WHERE kind_name = 'furn_bench_type'), 2, 'Smithing Weapon') ON CONFLICT (fk_kind, position) DO UPDATE SET label = excluded.label;
 INSERT INTO ut_enum_values (fk_kind, position, label) VALUES ((SELECT id FROM ut_enum_kinds WHERE kind_name = 'furn_bench_type'), 3, 'Enchanting') ON CONFLICT (fk_kind, position) DO UPDATE SET label = excluded.label;
-INSERT INTO ut_enum_values (fk_kind, position, label) VALUES ((SELECT id FROM ut_enum_kinds WHERE kind_name = 'furn_bench_type'), 4, 'Enchanting Experiment') ON CONFLICT (fk_kind, position) DO UPDATE SET label = excluded.label;
+INSERT INTO ut_enum_values (fk_kind, position, label) VALUES ((SELECT id FROM ut_enum_kinds WHERE kind_name = 'furn_bench_type'), 4, 'EnchantingExperiment') ON CONFLICT (fk_kind, position) DO UPDATE SET label = excluded.label;
 INSERT INTO ut_enum_values (fk_kind, position, label) VALUES ((SELECT id FROM ut_enum_kinds WHERE kind_name = 'furn_bench_type'), 5, 'Alchemy') ON CONFLICT (fk_kind, position) DO UPDATE SET label = excluded.label;
-INSERT INTO ut_enum_values (fk_kind, position, label) VALUES ((SELECT id FROM ut_enum_kinds WHERE kind_name = 'furn_bench_type'), 6, 'Alchemy Experiment') ON CONFLICT (fk_kind, position) DO UPDATE SET label = excluded.label;
+INSERT INTO ut_enum_values (fk_kind, position, label) VALUES ((SELECT id FROM ut_enum_kinds WHERE kind_name = 'furn_bench_type'), 6, 'AlchemyExperiment') ON CONFLICT (fk_kind, position) DO UPDATE SET label = excluded.label;
 INSERT INTO ut_enum_values (fk_kind, position, label) VALUES ((SELECT id FROM ut_enum_kinds WHERE kind_name = 'furn_bench_type'), 7, 'Smithing Armor') ON CONFLICT (fk_kind, position) DO UPDATE SET label = excluded.label;
 INSERT INTO ut_enum_kinds (kind_name, description) VALUES ('npc_csdt_sound_type', NULL);
 INSERT INTO ut_enum_values (fk_kind, position, label) VALUES ((SELECT id FROM ut_enum_kinds WHERE kind_name = 'npc_csdt_sound_type'), 0, 'Idle') ON CONFLICT (fk_kind, position) DO UPDATE SET label = excluded.label;
@@ -4276,6 +4275,22 @@ INSERT INTO ut_enum_values (fk_kind, position, label) VALUES ((SELECT id FROM ut
 INSERT INTO ut_enum_values (fk_kind, position, label) VALUES ((SELECT id FROM ut_enum_kinds WHERE kind_name = 'vmad_property_type'), 13, 'Int[]') ON CONFLICT (fk_kind, position) DO UPDATE SET label = excluded.label;
 INSERT INTO ut_enum_values (fk_kind, position, label) VALUES ((SELECT id FROM ut_enum_kinds WHERE kind_name = 'vmad_property_type'), 14, 'Float[]') ON CONFLICT (fk_kind, position) DO UPDATE SET label = excluded.label;
 INSERT INTO ut_enum_values (fk_kind, position, label) VALUES ((SELECT id FROM ut_enum_kinds WHERE kind_name = 'vmad_property_type'), 15, 'Bool[]') ON CONFLICT (fk_kind, position) DO UPDATE SET label = excluded.label;
+INSERT INTO ut_enum_kinds (kind_name, description) VALUES ('weap_embedded_av', NULL);
+INSERT INTO ut_enum_values (fk_kind, position, label) VALUES ((SELECT id FROM ut_enum_kinds WHERE kind_name = 'weap_embedded_av'), 0, 'PerceptionCondition') ON CONFLICT (fk_kind, position) DO UPDATE SET label = excluded.label;
+INSERT INTO ut_enum_values (fk_kind, position, label) VALUES ((SELECT id FROM ut_enum_kinds WHERE kind_name = 'weap_embedded_av'), 1, 'EnduranceCondition') ON CONFLICT (fk_kind, position) DO UPDATE SET label = excluded.label;
+INSERT INTO ut_enum_values (fk_kind, position, label) VALUES ((SELECT id FROM ut_enum_kinds WHERE kind_name = 'weap_embedded_av'), 2, 'LeftAttackCondition') ON CONFLICT (fk_kind, position) DO UPDATE SET label = excluded.label;
+INSERT INTO ut_enum_values (fk_kind, position, label) VALUES ((SELECT id FROM ut_enum_kinds WHERE kind_name = 'weap_embedded_av'), 3, 'RightAttackCondition') ON CONFLICT (fk_kind, position) DO UPDATE SET label = excluded.label;
+INSERT INTO ut_enum_values (fk_kind, position, label) VALUES ((SELECT id FROM ut_enum_kinds WHERE kind_name = 'weap_embedded_av'), 4, 'LeftMobilityCondition') ON CONFLICT (fk_kind, position) DO UPDATE SET label = excluded.label;
+INSERT INTO ut_enum_values (fk_kind, position, label) VALUES ((SELECT id FROM ut_enum_kinds WHERE kind_name = 'weap_embedded_av'), 5, 'RightMobilityCondition') ON CONFLICT (fk_kind, position) DO UPDATE SET label = excluded.label;
+INSERT INTO ut_enum_values (fk_kind, position, label) VALUES ((SELECT id FROM ut_enum_kinds WHERE kind_name = 'weap_embedded_av'), 6, 'BrainCondition') ON CONFLICT (fk_kind, position) DO UPDATE SET label = excluded.label;
+DELETE FROM ut_enum_values WHERE fk_kind = (SELECT id FROM ut_enum_kinds WHERE kind_name = 'addn_dnam_flags');
+DELETE FROM ut_enum_kinds WHERE kind_name = 'addn_dnam_flags';
+DELETE FROM ut_flag_values WHERE fk_kind = (SELECT id FROM ut_flag_kinds WHERE kind_name = 'imad_dof_flags');
+DELETE FROM ut_flag_kinds WHERE kind_name = 'imad_dof_flags';
+DELETE FROM ut_flag_values WHERE fk_kind = (SELECT id FROM ut_flag_kinds WHERE kind_name = 'rela_data_flags');
+DELETE FROM ut_flag_kinds WHERE kind_name = 'rela_data_flags';
+DELETE FROM ut_flag_values WHERE fk_kind = (SELECT id FROM ut_flag_kinds WHERE kind_name = 'navm_cover_flags');
+DELETE FROM ut_flag_kinds WHERE kind_name = 'navm_cover_flags';
 
 -- kind names: data/ut_kind_names.csv
 UPDATE ut_enum_kinds SET kind_name = 'bptd_bpnd_actor_value' WHERE kind_name = 'actor_value';
@@ -4412,6 +4427,7 @@ INSERT INTO ut_enum_values (fk_kind, position, label) SELECT (SELECT id FROM ut_
 UPDATE ut_enum_kinds SET kind_name = 'spel_spit_spell_type' WHERE kind_name = 'spell_type';
 UPDATE ut_enum_kinds SET kind_name = 'spgd_data_type' WHERE kind_name = 'spgd_type';
 UPDATE ut_enum_kinds SET kind_name = 'weap_dnam_attack_animation' WHERE kind_name = 'weap_attack_anim';
+UPDATE ut_enum_kinds SET kind_name = 'weap_dnam_embedded_weapon_av' WHERE kind_name = 'weap_embedded_av';
 UPDATE ut_enum_kinds SET kind_name = 'weap_dnam_on_hit' WHERE kind_name = 'weap_on_hit';
 UPDATE ut_enum_kinds SET kind_name = 'weap_dnam_skill' WHERE kind_name = 'weap_skill';
 INSERT INTO ut_enum_kinds (kind_name, description) SELECT 'furn_wbdt_uses_skill', description FROM ut_enum_kinds WHERE kind_name = 'weap_dnam_skill';
@@ -4564,7 +4580,6 @@ UPDATE ut_flag_kinds SET kind_name = 'hdpt_head' WHERE kind_name = 'hdpt_record_
 UPDATE ut_flag_kinds SET kind_name = 'idle_data' WHERE kind_name = 'idle_data_flags';
 UPDATE ut_flag_kinds SET kind_name = 'idlm_idlf' WHERE kind_name = 'idlm_idlf_flags';
 UPDATE ut_flag_kinds SET kind_name = 'idlm_head' WHERE kind_name = 'idlm_record_flags';
-UPDATE ut_flag_kinds SET kind_name = 'imad_dnam' WHERE kind_name = 'imad_dof_flags';
 UPDATE ut_flag_kinds SET kind_name = 'info_data' WHERE kind_name = 'info_data_response_flags';
 UPDATE ut_flag_kinds SET kind_name = 'info_enam' WHERE kind_name = 'info_enam_response_flags';
 UPDATE ut_flag_kinds SET kind_name = 'info_head' WHERE kind_name = 'info_record_flags';
@@ -4592,7 +4607,6 @@ UPDATE ut_flag_kinds SET kind_name = 'mstt_data' WHERE kind_name = 'mstt_data_fl
 UPDATE ut_flag_kinds SET kind_name = 'mstt_head' WHERE kind_name = 'mstt_record_flags';
 UPDATE ut_flag_kinds SET kind_name = 'musc_fnam' WHERE kind_name = 'musc_fnam_flags';
 UPDATE ut_flag_kinds SET kind_name = 'navi_nvmi' WHERE kind_name = 'navi_nvmi_flags';
-UPDATE ut_flag_kinds SET kind_name = 'navm_nvnm_cover' WHERE kind_name = 'navm_cover_flags';
 UPDATE ut_flag_kinds SET kind_name = 'navm_head' WHERE kind_name = 'navm_record_flags';
 UPDATE ut_flag_kinds SET kind_name = 'navm_nvnm_tri' WHERE kind_name = 'navm_tri_flags';
 UPDATE ut_flag_kinds SET kind_name = 'npc__acbs' WHERE kind_name = 'npc_acbs_flags';
@@ -4643,7 +4657,6 @@ UPDATE ut_flag_kinds SET kind_name = 'refr_xtel' WHERE kind_name = 'refr_xtel_fl
 UPDATE ut_flag_kinds SET kind_name = 'regn_rdot' WHERE kind_name = 'regn_rdot_flags';
 UPDATE ut_flag_kinds SET kind_name = 'regn_rdsa' WHERE kind_name = 'regn_rdsa_flags';
 UPDATE ut_flag_kinds SET kind_name = 'regn_head' WHERE kind_name = 'regn_record_flags';
-UPDATE ut_flag_kinds SET kind_name = 'rela_data' WHERE kind_name = 'rela_data_flags';
 UPDATE ut_flag_kinds SET kind_name = 'rela_head' WHERE kind_name = 'rela_record_flags';
 UPDATE ut_flag_kinds SET kind_name = 'rfct_data' WHERE kind_name = 'rfct_data_flags';
 UPDATE ut_flag_kinds SET kind_name = 'scen_fnam_action' WHERE kind_name = 'scen_action_fnam_flags';
@@ -4981,6 +4994,7 @@ INSERT INTO ut_field_links VALUES('WATR','FNAM','flags',NULL,'watr_fnam');
 INSERT INTO ut_field_links VALUES('WEAP','CRDT','flags',NULL,'weap_crdt');
 INSERT INTO ut_field_links VALUES('WEAP','DEST','vats_targetable',NULL,'weap_dest');
 INSERT INTO ut_field_links VALUES('WEAP','DNAM','attack_animation','weap_dnam_attack_animation',NULL);
+INSERT INTO ut_field_links VALUES('WEAP','DNAM','embedded_weapon_av','weap_dnam_embedded_weapon_av',NULL);
 INSERT INTO ut_field_links VALUES('WEAP','DNAM','flags',NULL,'weap_dnam');
 INSERT INTO ut_field_links VALUES('WEAP','DNAM','flags2',NULL,'weap_dnam_2');
 INSERT INTO ut_field_links VALUES('WEAP','DNAM','on_hit','weap_dnam_on_hit',NULL);

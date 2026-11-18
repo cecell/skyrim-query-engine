@@ -40,7 +40,7 @@ void TestPackedFields() {
         CHECK(!r.ok);  // 6 bits
     }
     CHECK(FieldJson(OneOf("QUST", {{"EDID", Str("Q")}, {"ALCA", Bytes{5, 0, 0, 0x80}}}), "ALCA") == R"({"alias":5,"create":1})");
-    CHECK(FieldJson(OneOf("QUST", {{"EDID", Str("Q")}, {"ALCA", Bytes{0xFF, 0xFF, 0xFF, 0xFF}}}), "ALCA") == R"({"alias":2147483647,"create":1})");
+    CHECK(FieldJson(OneOf("QUST", {{"EDID", Str("Q")}, {"ALCA", Bytes{0xFF, 0xFF, 0xFF, 0xFF}}}), "ALCA") == R"({"alias":"none"})");
     Bytes rela = Join({U32Bytes(0), U32Bytes(0), Bytes{3, 0, 0, 0x80}, U32Bytes(0)});
     CHECK(FieldJson(OneOf("RELA", {{"DATA", rela}}), "DATA") == R"({"parent":null,"child":null,"rank":3,"secret":true,"association_type":null})");
     CHECK(FieldJson(OneOf("REFR", {{"NAME", U32Bytes(0)}, {"XRMR", Bytes{2, 0x40, 1, 0}}}), "XRMR") ==
@@ -285,7 +285,40 @@ void TestReview313cFields() {
     CHECK(Refused(R"({"t":"packed","size":"uint8","do":[{"id":"_UNNAMED_BITS","bits":"0-3"}]})"));
 }
 
+// Audit 314: signed enums, STAT.DNAM by form version, an empty TES4.INCC, QUST.ALCA none, PROJ type bits,
+// WRLD.MHDT display.
+void TestAudit314Fields() {
+    CHECK(FieldJson(OneOf("NPC_", {{"EDID", Str("N")}, {"CSDT", U32Bytes(0xFFFFFFFF)}}), "CSDT") == R"({"sound_type":-1})");
+    Bytes stat = Join({F32Bytes(30), U32Bytes(0), Bytes{1, 0, 0, 0}});
+    CHECK(FieldJson(OneOf("STAT", {{"EDID", Str("S")}, {"DNAM", stat}}, 43), "DNAM") == R"({"max_angle":30.0,"material":null})");
+    CHECK(FieldJson(OneOf("STAT", {{"EDID", Str("S")}, {"DNAM", stat}}, 44), "DNAM").find(R"("considered_snow":1)") != std::string::npos);
+    {
+        Fixture f(OneOf("STAT", {{"EDID", Str("S")}, {"DNAM", stat}}, 43));
+        CHECK(Same(f.Out(), OneOf("STAT", {{"EDID", Str("S")}, {"DNAM", stat}}, 43)));  // the unread bytes stay
+    }
+    std::string err;
+    Bytes h = Rec("TES4", 0, 0, Join({Sub("HEDR", Hedr(1.71f, 0, 0x800)), Sub("INCC", {})}));
+    auto p = Plugin::FromMemory(h.data(), h.size(), "Test.esp", g_catalog, &err);
+    bool incc = false;
+    if (p)
+        for (const auto& fl : p->Fields(p->header()))
+            if (fl.sig == "INCC") incc = fl.decoded && fl.value.IsNull();
+    CHECK(incc);
+    CHECK(FieldJson(OneOf("QUST", {{"EDID", Str("Q")}, {"ALCA", U32Bytes(0xFFFFFFFF)}}), "ALCA") == R"({"alias":"none"})");
+    CHECK(FieldJson(OneOf("QUST", {{"EDID", Str("Q")}, {"ALCA", Bytes{5, 0, 0, 0x80}}}), "ALCA") == R"({"alias":5,"create":1})");
+    std::string proj = FieldJson(OneOf("PROJ", {{"EDID", Str("P")}, {"DATA", Join({Bytes{0, 0, 1, 0x80}, Bytes(84, 0)})}}), "DATA");
+    CHECK(proj.find(R"("flags":0,"type":1,"_unnamed_bits":2147483648)") != std::string::npos);
+    const Pattern* mhdt = g_catalog.Find("WRLD", "MHDT");
+    if (mhdt) {
+        DecodeContext shown;
+        shown.display = true;
+        Bytes in = Join({Bytes(8, 0), Bytes{64, 65}});
+        CHECK(DecodeJson(*mhdt, in, shown).find(R"("cell_heights":[0.0,256.0])") != std::string::npos);
+    }
+}
+
 void RunCatalogEngineDataTests() {
+    TestAudit314Fields();
     TestReview313cFields();
     TestReview313bFields();
     TestReview313Fields();

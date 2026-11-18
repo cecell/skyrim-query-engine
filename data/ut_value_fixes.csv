@@ -314,7 +314,6 @@ enum,smen_enam_type,1397051988,set,Trespass Actor Event
 enum,smen_enam_type,1381258065,set,Quest Start
 enum,nvnm_edge_link_type,3,set,Enable/Disable Portal
 flag,achr_record_flags,30,set,No Respawn (inverse of Respawns)
-flag,imad_dof_flags,2,set,No Sky
 enum,imgs_dnam_skyblur,2,set,No Sky
 flag,ligh_data_flags,5,set,Off By Default
 flag,npc_acbs_flags,13,set,No Rumors (condition GetNoRumors)
@@ -355,13 +354,13 @@ flag,dest_flags,0,set,VATS Targetable
 flag,avif_fnam_flags,,kind,
 flag,avif_fnam_flags,0,set,Parents Required
 enum,furn_bench_type,,kind,
-enum,furn_bench_type,0,set,None
+enum,furn_bench_type,0,set,NONE
 enum,furn_bench_type,1,set,Create Object
 enum,furn_bench_type,2,set,Smithing Weapon
 enum,furn_bench_type,3,set,Enchanting
-enum,furn_bench_type,4,set,Enchanting Experiment
+enum,furn_bench_type,4,set,EnchantingExperiment
 enum,furn_bench_type,5,set,Alchemy
-enum,furn_bench_type,6,set,Alchemy Experiment
+enum,furn_bench_type,6,set,AlchemyExperiment
 enum,furn_bench_type,7,set,Smithing Armor
 enum,npc_csdt_sound_type,,kind,
 enum,npc_csdt_sound_type,0,set,Idle
@@ -441,3 +440,17 @@ enum,vmad_property_type,12,set,String[]
 enum,vmad_property_type,13,set,Int[]
 enum,vmad_property_type,14,set,Float[]
 enum,vmad_property_type,15,set,Bool[]
+# catalog-engine, audit 314: WEAP.DNAM embedded actor value, raw 0..6 (+46 = the actor value)
+enum,weap_embedded_av,,kind,
+enum,weap_embedded_av,0,set,PerceptionCondition
+enum,weap_embedded_av,1,set,EnduranceCondition
+enum,weap_embedded_av,2,set,LeftAttackCondition
+enum,weap_embedded_av,3,set,RightAttackCondition
+enum,weap_embedded_av,4,set,LeftMobilityCondition
+enum,weap_embedded_av,5,set,RightMobilityCondition
+enum,weap_embedded_av,6,set,BrainCondition
+# catalog-engine, audit 314: lists no field uses any more (their fields are packed members or another list)
+enum,addn_dnam_flags,,delete,
+flag,imad_dof_flags,,delete,
+flag,rela_data_flags,,delete,
+flag,navm_cover_flags,,delete,
