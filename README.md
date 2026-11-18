@@ -44,7 +44,7 @@ English text uses. Text in another code page, such as a Russian mod's, reads as 
 
 The decoder was checked value for value against an xEdit dump of the 80 Bethesda plugins: 1,251,209
 records and 5,763,688 values, with 0 mismatches. That shows it agrees with xEdit, not that it's right.
-Evidence from a decompiled Creation Kit has since found errors in both, and those corrections are being
+Further research has since found errors in both, and those corrections are being
 applied to the catalog in batches, so some fields called `unknown` or `unused` have a known meaning and
 a few layouts are incomplete.
 
