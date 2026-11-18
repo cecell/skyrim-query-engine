@@ -469,7 +469,7 @@ void TestNewPlugin() {
                 const bool esm = flags & 1, esl = flags & 2, loc = flags & 4;
                 std::wstring name = L"N" + std::to_wstring(n++) + (esm ? L".esm" : L".esp");
                 std::wstring args = L"new-plugin " + Q(temp / name) + (version ? L" --version 1.70" : L"") + (esm ? L" --esm" : L"") + (esl ? L" --esl" : L"") +
-                                    (loc ? L" --localized" : L"") + (masters ? L" --master Skyrim.esm" : L"") + L" --author \"Café\" --description D";
+                                    (loc ? L" --localized" : L"") + (masters ? L" --master Skyrim.esm" : L"") + L" --author \"Caf\u00e9\" --description D";
                 Value v = RunJson(args);
                 CHECK(OkOf(v));
                 Bytes out = ReadBytes(temp / name);
@@ -523,10 +523,10 @@ Bytes PlainTextPlugin(const std::string& a, const std::string& b) {
 void TestNewTextIsUtf8() {
     Bytes in = PlainTextPlugin("caf\xE9", "Ring");
     Fixture f(in);
-    OpResult r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"FULL","value":"café"})"));
+    OpResult r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"FULL","value":"caf\u00e9"})"));
     CHECK(r.ok && r.changes.size() == 1 && r.changes[0].what == "unchanged");  // the same text: bytes kept (Windows-1252)
     CHECK(Same(f.Out(), in));
-    r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000801","field":"FULL","value":"naïve ’"})"));
+    r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000801","field":"FULL","value":"na\u00efve \u2019"})"));
     CHECK(r.ok);
     CHECK(BytesOf(f.Out(), 0x01000801, "FULL") == Bytes({'n', 'a', 0xC3, 0xAF, 'v', 'e', ' ', 0xE2, 0x80, 0x99, 0}));  // was Windows-1252
     CHECK(BytesOf(f.Out(), 0x01000800, "FULL") == Bytes({'c', 'a', 'f', 0xE9, 0}));
@@ -577,7 +577,7 @@ void TestConvertTextUtf8() {
         CHECK(d.OutHas("L_english.ILSTRINGS"));
         CHECK(Same(ReadBytes(d.out / L"L.esp"), ReadBytes(d.in / L"L.esp")));  // the plugin's IDs are untouched
         FileFixture back(d.out / L"L.esp");
-        r = back.ed->Apply(Op(R"({"op":"set","form":"L.esp:000800","field":"FULL","value":"café"})"));
+        r = back.ed->Apply(Op(R"({"op":"set","form":"L.esp:000800","field":"FULL","value":"caf\u00e9"})"));
         CHECK(r.ok && r.changes.size() == 1 && r.changes[0].what == "unchanged");
     }
     {
