@@ -875,7 +875,7 @@ int CmdOneOp(const std::wstring& opName, const std::vector<std::wstring>& args) 
     op.Set("op", skqe::Value::Str(Narrow(opName)));
     // These are never numbers, whatever they look like.
     static const char* const kText[] = {"form", "field", "sig", "from", "name", "item", "raw", "edid", "parent", "type", "map", "target",
-                                        "after", "before", "author", "description", "objectId"};
+                                        "after", "before", "author", "description", "objectId", "nextObjectId", "redirect"};
     for (size_t i = 0; i < args.size(); ++i) {
         const std::wstring& a = args[i];
         if (a == L"--out" && i + 1 < args.size()) {
@@ -1013,8 +1013,8 @@ was not asked to change as it was.
   skqeedit ops
       The ops and their arguments: set, add-sub, remove-sub, add-item,
       remove-item, add-record, copy-as-override, delete-record, add-master,
-      clean-masters, sort-masters, set-flags, set-form-version, set-header,
-      apply-map.
+      remove-master, clean-masters, sort-masters, set-flags, set-form-version,
+      set-header, rebuild-onam, apply-map.
       --data names the folder with the masters' files: add-master, sort-masters
       and copy-as-override place masters by the load order rules (the masters
       group first, every master before its dependents). --load-order orders the
@@ -1164,7 +1164,8 @@ int wmain(int argc, wchar_t** argv) {
         return 0;
     }
     for (const wchar_t* op : {L"set", L"add-sub", L"remove-sub", L"add-item", L"remove-item", L"add-record",
-                              L"copy-as-override", L"delete-record", L"add-master", L"clean-masters", L"sort-masters",
+                              L"copy-as-override", L"delete-record", L"add-master", L"remove-master", L"clean-masters", L"sort-masters",
+                              L"rebuild-onam",
                               L"set-flags", L"set-form-version", L"set-header", L"apply-map"}) {
         if (cmd == op) return CmdOneOp(cmd, args);
     }

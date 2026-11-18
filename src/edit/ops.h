@@ -90,6 +90,7 @@ struct OpResult {
     std::vector<Change> changes;
     std::string newForm;  // add-record: the form it made
     std::vector<std::string> possibleMisses;  // add-master, copy: values that look like FormIDs the catalog does not mark
+    std::vector<std::string> uses;            // remove-master refused: where the master is still pointed at (the first 50)
     std::shared_ptr<MapApplied> mapApplied;   // apply-map
 };
 

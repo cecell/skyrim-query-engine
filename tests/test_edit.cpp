@@ -2025,6 +2025,334 @@ void TestColourComponent() {
     CHECK(BytesOf(g.Out(), 0x01000800, "DATA") == want);
 }
 
+// ---- masters and header --------------------------------------------------------------
+
+// A TES4 subrecord's bytes in a written file (empty when absent).
+Bytes Tes4Sub(const Bytes& file, const char* sig) {
+    std::string err;
+    auto d = Document::FromMemory(file.data(), file.size(), "Test.esp", &err);
+    if (!d) return {};
+    Bytes scratch;
+    const uint8_t* body;
+    size_t size;
+    if (!Document::PlainBody(*d->tes4(), &scratch, &body, &size)) return {};
+    for (const SubView& sv : ParseBody(body, size).subs)
+        if (SigText(sv.sig) == sig) return Bytes(sv.data, sv.data + sv.size);
+    return {};
+}
+
+uint32_t U32At(const Bytes& b, size_t off) {
+    if (b.size() < off + 4) return 0xFFFFFFFF;
+    return uint32_t(b[off]) | uint32_t(b[off + 1]) << 8 | uint32_t(b[off + 2]) << 16 | uint32_t(b[off + 3]) << 24;
+}
+
+Bytes Ids(std::initializer_list<uint32_t> ids) {
+    Bytes b;
+    for (uint32_t v : ids) U32(&b, v);
+    return b;
+}
+
+void WriteFileBytes(const std::filesystem::path& p, const Bytes& b) {
+    std::ofstream o(p, std::ios::binary);
+    o.write(reinterpret_cast<const char*>(b.data()), static_cast<std::streamsize>(b.size()));
+}
+
+// An ESM-flagged Test.esm overriding Skyrim.esm's interior cell 000900, with the given references in its
+// persistent (8) and temporary (9) groups, and its header subrecords after HEDR and the master.
+Bytes EsmWithCell(const Bytes& persistent, const Bytes& temporary, const Bytes& headerExtra = {}) {
+    Bytes tes4 = Rec("TES4", 1, 0, Join({Sub("HEDR", Hedr(1.71f, 9, 0x800)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0)), headerExtra,
+                                         Sub("INTV", U32Bytes(1))}));
+    Bytes cell = Join({Sub("EDID", Str("Cell")), Sub("DATA", Bytes{1, 0})});
+    Bytes kids;
+    if (!persistent.empty()) kids = Join({kids, Group(0x00000900, 8, persistent)});
+    if (!temporary.empty()) kids = Join({kids, Group(0x00000900, 9, temporary)});
+    return Join({tes4, Group(Label("CELL"), 0, Group(0, 2, Group(0, 3, Join({Rec("CELL", 0, 0x00000900, cell), Group(0x00000900, 6, kids)}))))});
+}
+
+Bytes PlacedBody() { return Join({Sub("NAME", U32Bytes(0x00000F00)), Sub("DATA", Bytes(24, 0))}); }
+
+void TestOnamAchr() {
+    // A temporary ACHR override belongs in ONAM like a REFR (every Bethesda master lists them): set-flags
+    // Persistent takes its entry out, clearing it puts the entry back.
+    Bytes in = EsmWithCell(Rec("ACHR", 0x400, 0x00012345, PlacedBody()), {});
+    Fixture f(in, "Test.esm");
+    OpResult r = f.ed->Apply(Op(R"({"op":"set-flags","form":"Skyrim.esm:012345","clear":"0x400"})"));
+    CHECK(r.ok);
+    CHECK(Tes4SigsOf(f.Out()) == "HEDR MAST DATA ONAM INTV");
+    CHECK(Tes4Sub(f.Out(), "ONAM") == Ids({0x00012345}));
+    r = f.ed->Apply(Op(R"({"op":"set-flags","form":"Skyrim.esm:012345","set":"0x400"})"));
+    CHECK(r.ok);
+    CHECK(Tes4SigsOf(f.Out()) == "HEDR MAST DATA INTV");
+    // Next to a REFR entry: kept sorted.
+    Bytes in2 = EsmWithCell({}, Join({Rec("REFR", 0, 0x00012300, PlacedBody()), Rec("ACHR", 0, 0x00012345, PlacedBody())}), Sub("ONAM", Ids({0x00012300})));
+    Fixture g(in2, "Test.esm");
+    r = g.ed->Apply(Op(R"({"op":"set-flags","form":"Skyrim.esm:012345","set":"0x400"})"));
+    CHECK(r.ok && Tes4Sub(g.Out(), "ONAM") == Ids({0x00012300}));
+    r = g.ed->Apply(Op(R"({"op":"set-flags","form":"Skyrim.esm:012345","clear":"0x400"})"));
+    CHECK(r.ok && Tes4Sub(g.Out(), "ONAM") == Ids({0x00012300, 0x00012345}));
+    // A deleted temporary ACHR override is rebuilt into ONAM too (see TestRebuildOnam).
+}
+
+void TestRebuildOnam() {
+    // Overrides: temporary REFR, temporary ACHR, persistent REFR (out), deleted temporary REFR (in), LAND (in);
+    // an own REFR (out). The old ONAM: unsorted, a persistent one and a form the file doesn't hold.
+    Bytes pers = Rec("REFR", 0x400, 0x00012347, PlacedBody());
+    Bytes temp = Join({Rec("REFR", 0, 0x00012345, PlacedBody()), Rec("ACHR", 0, 0x00012346, PlacedBody()), Rec("REFR", 0x20, 0x00012348, Bytes{}),
+                       Rec("LAND", 0, 0x00012349, Sub("DATA", Bytes(4, 0))), Rec("REFR", 0, 0x01000800, PlacedBody())});
+    Bytes in = EsmWithCell(pers, temp, Sub("ONAM", Ids({0x00012347, 0x00099999, 0x00012345})));
+    Fixture f(in, "Test.esm");
+    OpResult r = f.ed->Apply(Op(R"({"op":"rebuild-onam"})"));
+    CHECK(r.ok);
+    CHECK(Tes4Sub(f.Out(), "ONAM") == Ids({0x00012345, 0x00012346, 0x00012348, 0x00012349}));
+    CHECK(Tes4SigsOf(f.Out()) == "HEDR MAST DATA ONAM INTV");
+    CHECK(HasWarning(r, "dropped"));
+    r = f.ed->Apply(Op(R"({"op":"rebuild-onam"})"));
+    CHECK(r.ok && !r.changes.empty() && r.changes[0].what == "unchanged");
+    // ESM-flagged without ONAM: it is written after the masters.
+    Fixture g(EsmWithCell({}, Rec("REFR", 0, 0x00012345, PlacedBody())), "Test.esm");
+    r = g.ed->Apply(Op(R"({"op":"rebuild-onam"})"));
+    CHECK(r.ok && Tes4Sub(g.Out(), "ONAM") == Ids({0x00012345}) && Tes4SigsOf(g.Out()) == "HEDR MAST DATA ONAM INTV");
+    // Nothing belongs: an ONAM goes (not left empty).
+    Fixture h(EsmWithCell(pers, {}, Sub("ONAM", Ids({0x00012347}))), "Test.esm");
+    r = h.ed->Apply(Op(R"({"op":"rebuild-onam"})"));
+    CHECK(r.ok && Tes4SigsOf(h.Out()) == "HEDR MAST DATA INTV");
+    // A plugin that neither keeps ONAM nor is ESM-flagged: refused, nothing written.
+    Bytes plain = SamplePlugin();
+    Fixture k(plain);
+    r = k.ed->Apply(Op(R"({"op":"rebuild-onam"})"));
+    CHECK(!r.ok && r.code == "bad_op");
+    CHECK(Same(k.Out(), plain));
+}
+
+// A plugin at the given HEDR version with masters and one WEAP of its own whose keywords are `kwda`.
+Bytes VersionPlugin(float version, std::initializer_list<const char*> masters, uint32_t weapId, std::initializer_list<uint32_t> kwda) {
+    Bytes tes4 = Sub("HEDR", Hedr(version, 2, (weapId & 0xFFFFFF) + 1));
+    for (const char* m : masters) tes4 = Join({tes4, Sub("MAST", Str(m)), Sub("DATA", Bytes(8, 0))});
+    Bytes weap = Join({Sub("EDID", Str("W")), Sub("KSIZ", U32Bytes(static_cast<uint32_t>(kwda.size()))), Sub("KWDA", Ids(kwda))});
+    return Join({Rec("TES4", 0, 0, tes4), Group(Label("WEAP"), 0, Rec("WEAP", 0, weapId, weap))});
+}
+
+void TestSetHeaderVersion() {
+    const float v170 = 1.7f, v171 = 1.71f;
+    uint32_t b170, b171;
+    std::memcpy(&b170, &v170, 4);
+    std::memcpy(&b171, &v171, 4);
+    Bytes in = VersionPlugin(1.71f, {"Skyrim.esm"}, 0x01000800, {0x0001E718});
+    Fixture f(in);
+    // Only 1.71, 1.70 and 0.94 are versions; anything else is refused and nothing is written.
+    for (const char* bad : {R"(1.72)", R"(2.0)", R"(1.705)", R"(1.7000001)", R"(1.0)", R"(0)", R"(-1)", R"(99)", R"("1.71")"}) {
+        std::string op = std::string(R"({"op":"set-header","version":)") + bad + "}";
+        OpResult r = f.ed->Apply(Op(op.c_str()));
+        CHECK(!r.ok && r.code == "bad_op");
+    }
+    CHECK(Same(f.Out(), in));
+    // 0.94 is the older format: no conversion by a header edit.
+    OpResult r = f.ed->Apply(Op(R"({"op":"set-header","version":0.94})"));
+    CHECK(!r.ok && r.code == "le_format");
+    // The same version: unchanged, the same bytes.
+    r = f.ed->Apply(Op(R"({"op":"set-header","version":1.71})"));
+    CHECK(r.ok && !r.changes.empty() && r.changes[0].what == "unchanged");
+    CHECK(Same(f.Out(), in));
+    // 1.71 -> 1.70 -> 1.71: only the version bytes.
+    r = f.ed->Apply(Op(R"({"op":"set-header","version":1.70})"));
+    CHECK(r.ok);
+    CHECK(U32At(Tes4Sub(f.Out(), "HEDR"), 0) == b170);
+    CHECK(f.ed->Apply(Op(R"({"op":"set-header","version":1.71})")).ok);
+    CHECK(Same(f.Out(), in));
+    // 1.70 can't hold an own object ID below 0x800 ...
+    Fixture g(VersionPlugin(1.71f, {"Skyrim.esm"}, 0x01000100, {}));
+    r = g.ed->Apply(Op(R"({"op":"set-header","version":1.7})"));
+    CHECK(!r.ok && r.code == "low_id_needs_171");
+    // ... nor a reference below 0x800 into a master other than Skyrim.esm; Skyrim.esm's low IDs are fine.
+    Fixture h(VersionPlugin(1.71f, {"Skyrim.esm", "Update.esm"}, 0x02000800, {0x01000500}));
+    r = h.ed->Apply(Op(R"({"op":"set-header","version":1.7})"));
+    CHECK(!r.ok && r.code == "low_id_needs_171");
+    Fixture k(VersionPlugin(1.71f, {"Skyrim.esm", "Update.esm"}, 0x02000800, {0x00000500, 0x01000900}));
+    r = k.ed->Apply(Op(R"({"op":"set-header","version":1.7})"));
+    CHECK(r.ok && U32At(Tes4Sub(k.Out(), "HEDR"), 0) == b170);
+    // A 0.94 plugin: refused either way.
+    Bytes le = VersionPlugin(0.94f, {"Skyrim.esm"}, 0x01000800, {});
+    Fixture m(le);
+    r = m.ed->Apply(Op(R"({"op":"set-header","version":1.71})"));
+    CHECK(!r.ok && r.code == "le_format");
+    CHECK(Same(m.Out(), le));
+    (void)b171;
+}
+
+void TestSetHeaderKeys() {
+    Bytes in = SamplePlugin();  // own IDs 000800-000802, next 000803
+    Fixture f(in);
+    // Keys set-header doesn't have are refused, not ignored; derived values can't be set.
+    for (const char* bad : {R"({"op":"set-header","intv":2})", R"({"op":"set-header","incc":3})", R"({"op":"set-header","medium":true})",
+                            R"({"op":"set-header","recordCount":5})", R"({"op":"set-header","nextobjectid":"0x900"})",
+                            R"({"op":"set-header","author":"x","colour":1})"}) {
+        OpResult r = f.ed->Apply(Op(bad));
+        CHECK(!r.ok && r.code == "bad_op");
+    }
+    CHECK(Same(f.Out(), in));
+    // A NUL inside the text would end it there.
+    OpResult r = f.ed->Apply(Op(R"({"op":"set-header","description":"a\u0000b"})"));
+    CHECK(!r.ok && r.code == "bad_value");
+    r = f.ed->Apply(Op(R"({"op":"set-header","author":"\u0000"})"));
+    CHECK(!r.ok && r.code == "bad_value");
+    CHECK(Same(f.Out(), in));
+    // nextObjectId: not at or below an object ID in use, unless force; hex text or a number.
+    r = f.ed->Apply(Op(R"({"op":"set-header","nextObjectId":"0x000802"})"));
+    CHECK(!r.ok && r.code == "id_in_use");
+    r = f.ed->Apply(Op(R"({"op":"set-header","nextObjectId":"zz"})"));
+    CHECK(!r.ok && r.code == "bad_op");
+    CHECK(Same(f.Out(), in));
+    r = f.ed->Apply(Op(R"({"op":"set-header","nextObjectId":"0x000900"})"));
+    CHECK(r.ok);
+    CHECK(U32At(Tes4Sub(f.Out(), "HEDR"), 8) == 0x900);
+    CHECK(CountDiffs(f.Out(), in) == 2);  // 03 08 -> 00 09: only those two bytes
+    r = f.ed->Apply(Op(R"({"op":"set-header","nextObjectId":4096})"));
+    CHECK(r.ok && U32At(Tes4Sub(f.Out(), "HEDR"), 8) == 0x1000);
+    r = f.ed->Apply(Op(R"({"op":"set-header","nextObjectId":"000800","force":true})"));
+    CHECK(r.ok && !r.warnings.empty() && U32At(Tes4Sub(f.Out(), "HEDR"), 8) == 0x800);
+    r = f.ed->Apply(Op(R"({"op":"set-header","nextObjectId":"000800"})"));
+    CHECK(r.ok && !r.changes.empty() && r.changes[0].what == "unchanged");
+}
+
+void TestAddMasterRefusals() {
+    auto temp = std::filesystem::temp_directory_path() / L"skqeedit_d_masters";
+    std::filesystem::create_directories(temp);
+    WriteStub(temp / L"Skyrim.esm", 1, {});
+    WriteStub(temp / L"Plain.esp", 0, {"Skyrim.esm"});
+    WriteStub(temp / L"Light.esp", 0x200, {"Skyrim.esm"});
+    WriteStub(temp / L"Flagged.esp", 1, {"Skyrim.esm"});
+    std::string dir = JsonPath(temp);
+    auto add = [&](Fixture& f, const char* name) {
+        std::string op = std::string(R"({"op":"add-master","name":")") + name + R"(","data":")" + dir + R"("})";
+        return f.ed->Apply(Op(op.c_str()));
+    };
+    // A plugin of the masters group can't take an .esp without the ESM flag as a master (the ESL flag alone
+    // doesn't make one): it would load after its dependent.
+    Bytes esm = Rec("TES4", 1, 0, Join({Sub("HEDR", Hedr(1.71f, 0, 0x800)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0))}));
+    for (const char* name : {"Test.esm", "Test.esl", "Test.esp"}) {
+        Fixture f(esm, name);
+        OpResult r = add(f, "Plain.esp");
+        CHECK(!r.ok && r.code == "not_a_master");
+        r = add(f, "Light.esp");
+        CHECK(!r.ok && r.code == "not_a_master");
+        CHECK(Same(f.Out(), esm));
+        CHECK(add(f, "Flagged.esp").ok);
+    }
+    Bytes esp = Tes4WithSkyrim();
+    Fixture g(esp);
+    CHECK(add(g, "Plain.esp").ok);
+    // A HEDR 0.94 target: the older format, refused.
+    Bytes le = VersionPlugin(0.94f, {"Skyrim.esm"}, 0x01000800, {});
+    Fixture h(le);
+    OpResult r = add(h, "Flagged.esp");
+    CHECK(!r.ok && r.code == "le_format");
+    r = h.ed->Apply(Op(R"({"op":"add-master","name":"Other.esm","at":"end"})"));
+    CHECK(!r.ok && r.code == "le_format");
+    CHECK(Same(h.Out(), le));
+}
+
+std::vector<std::string> MastersIn(const Bytes& file) {
+    std::string err;
+    auto d = Document::FromMemory(file.data(), file.size(), "Test.esp", &err);
+    return d ? MastersOfDocument(*d) : std::vector<std::string>{};
+}
+
+void TestRemoveMaster() {
+    // Skyrim (keyword), Update (unused), Dawnguard (an override of its KYWD 000900), Other.esp (keyword).
+    Bytes weap = Join({Sub("EDID", Str("W")), Sub("KSIZ", U32Bytes(2)), Sub("KWDA", Ids({0x0001E718, 0x03000822}))});
+    Bytes tes4 = Join({Sub("HEDR", Hedr(1.71f, 4, 0x801)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0)),
+                       Sub("MAST", Str("Update.esm")), Sub("DATA", Bytes(8, 0)), Sub("MAST", Str("Dawnguard.esm")), Sub("DATA", Bytes(8, 0)),
+                       Sub("MAST", Str("Other.esp")), Sub("DATA", Bytes(8, 0)), Sub("INTV", U32Bytes(1))});
+    Bytes kywd = Join({Sub("EDID", Str("K"))});
+    Bytes in = Join({Rec("TES4", 0, 0, tes4), Group(Label("KYWD"), 0, Rec("KYWD", 0, 0x02000900, kywd)),
+                     Group(Label("WEAP"), 0, Rec("WEAP", 0, 0x04000800, weap))});
+    Fixture f(in);
+    OpResult r = f.ed->Apply(Op(R"({"op":"remove-master","name":"Nope.esm"})"));
+    CHECK(!r.ok && r.code == "not_found");
+    // In use: refused, nothing written.
+    r = f.ed->Apply(Op(R"({"op":"remove-master","name":"Dawnguard.esm"})"));
+    CHECK(!r.ok && r.code == "master_in_use" && r.message.find("1 record") != std::string::npos);
+    r = f.ed->Apply(Op(R"({"op":"remove-master","name":"Skyrim.esm","force":true})"));
+    CHECK(!r.ok && r.code == "master_in_use");
+    CHECK(Same(f.Out(), in));
+    // Unused, any case: it goes and the indexes above move down.
+    r = f.ed->Apply(Op(R"({"op":"remove-master","name":"update.ESM"})"));
+    CHECK(r.ok);
+    CHECK((MastersIn(f.Out()) == std::vector<std::string>{"Skyrim.esm", "Dawnguard.esm", "Other.esp"}));
+    CHECK(NumOf(f.Out(), 0x01000900, "EDID") >= 0);  // Dawnguard's override, now index 01
+    CHECK(BytesOf(f.Out(), 0x03000800, "KWDA") == Ids({0x0001E718, 0x02000822}));
+    // redirect: Dawnguard's override becomes Skyrim's (no data folder: not checked, a warning).
+    r = f.ed->Apply(Op(R"({"op":"remove-master","name":"Dawnguard.esm","redirect":"Skyrim.esm"})"));
+    CHECK(r.ok && HasWarning(r, "not checked"));
+    CHECK((MastersIn(f.Out()) == std::vector<std::string>{"Skyrim.esm", "Other.esp"}));
+    CHECK(NumOf(f.Out(), 0x00000900, "EDID") >= 0);
+    CHECK(BytesOf(f.Out(), 0x02000800, "KWDA") == Ids({0x0001E718, 0x01000822}));
+
+    // An override of the same object ID in both: refused.
+    Bytes tes4b = Join({Sub("HEDR", Hedr(1.71f, 4, 0x800)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0)),
+                        Sub("MAST", Str("Dawnguard.esm")), Sub("DATA", Bytes(8, 0))});
+    Bytes both = Join({Rec("TES4", 0, 0, tes4b), Group(Label("KYWD"), 0, Join({Rec("KYWD", 0, 0x00000900, kywd), Rec("KYWD", 0, 0x01000900, kywd)}))});
+    Fixture g(both);
+    r = g.ed->Apply(Op(R"({"op":"remove-master","name":"Dawnguard.esm","redirect":"Skyrim.esm"})"));
+    CHECK(!r.ok && r.code == "duplicate_form");
+    r = g.ed->Apply(Op(R"({"op":"remove-master","name":"Dawnguard.esm","redirect":"Dawnguard.esm"})"));
+    CHECK(!r.ok && r.code == "bad_op");
+    CHECK(Same(g.Out(), both));
+
+    // With the masters' files: each form must be in the new master, as the same type.
+    auto temp = std::filesystem::temp_directory_path() / L"skqeedit_d_redirect";
+    std::filesystem::create_directories(temp);
+    WriteStub(temp / L"Skyrim.esm", 1, {});
+    auto master = [&](const wchar_t* name, const char* type802) {
+        Bytes t = Rec("TES4", 1, 0, Join({Sub("HEDR", Hedr(1.71f, 4, 0x803)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0))}));
+        Bytes recs = Join({Group(Label("KYWD"), 0, Rec("KYWD", 0, 0x01000801, kywd)), Group(Label(type802), 0, Rec(type802, 0, 0x01000802, kywd))});
+        WriteFileBytes(temp / name, Join({t, recs}));
+    };
+    master(L"A.esm", "WEAP");
+    master(L"B.esm", "ARMO");
+    std::string dir = JsonPath(temp);
+    auto plugin = [&](std::initializer_list<uint32_t> kw, bool overrideWeap) {
+        Bytes t = Rec("TES4", 0, 0, Join({Sub("HEDR", Hedr(1.71f, 4, 0x801)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0)),
+                                          Sub("MAST", Str("A.esm")), Sub("DATA", Bytes(8, 0)), Sub("MAST", Str("B.esm")), Sub("DATA", Bytes(8, 0))}));
+        Bytes w = Join({Sub("EDID", Str("W")), Sub("KSIZ", U32Bytes(static_cast<uint32_t>(kw.size()))), Sub("KWDA", Ids(kw))});
+        Bytes recs = Group(Label("WEAP"), 0, Join({overrideWeap ? Rec("WEAP", 0, 0x01000802, kywd) : Bytes{}, Rec("WEAP", 0, 0x03000800, w)}));
+        return Join({t, recs});
+    };
+    std::string op = R"({"op":"remove-master","name":"A.esm","redirect":"B.esm","data":")" + dir + R"("})";
+    std::string opForce = R"({"op":"remove-master","name":"A.esm","redirect":"B.esm","force":true,"data":")" + dir + R"("})";
+    Fixture ok(plugin({0x01000801}, false));
+    r = ok.ed->Apply(Op(op.c_str()));
+    CHECK(r.ok);
+    CHECK((MastersIn(ok.Out()) == std::vector<std::string>{"Skyrim.esm", "B.esm"}));
+    CHECK(BytesOf(ok.Out(), 0x02000800, "KWDA") == Ids({0x01000801}));
+    Fixture missing(plugin({0x01000801, 0x01000803}, false));
+    r = missing.ed->Apply(Op(op.c_str()));
+    CHECK(!r.ok && r.code == "form_missing");
+    r = missing.ed->Apply(Op(opForce.c_str()));
+    CHECK(r.ok && !r.warnings.empty());
+    Fixture wrong(plugin({0x01000801}, true));
+    r = wrong.ed->Apply(Op(op.c_str()));
+    CHECK(!r.ok && r.code == "wrong_type");
+    // A master not listed yet is added first (load order rules, from the data folder).
+    Bytes onlyA = Rec("TES4", 0, 0, Join({Sub("HEDR", Hedr(1.71f, 2, 0x801)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0)),
+                                          Sub("MAST", Str("A.esm")), Sub("DATA", Bytes(8, 0))}));
+    Bytes w1 = Join({Sub("EDID", Str("W")), Sub("KSIZ", U32Bytes(1)), Sub("KWDA", Ids({0x01000801}))});
+    Fixture add(Join({onlyA, Group(Label("WEAP"), 0, Rec("WEAP", 0, 0x02000800, w1))}));
+    r = add.ed->Apply(Op(op.c_str()));
+    CHECK(r.ok);
+    CHECK((MastersIn(add.Out()) == std::vector<std::string>{"Skyrim.esm", "B.esm"}));
+    CHECK(BytesOf(add.Out(), 0x02000800, "KWDA") == Ids({0x01000801}));
+
+    // The last master can't go while an own object ID is below 0x800 (it would read as an engine form).
+    Fixture low(VersionPlugin(1.71f, {"Skyrim.esm"}, 0x01000100, {}));
+    r = low.ed->Apply(Op(R"({"op":"remove-master","name":"Skyrim.esm"})"));
+    CHECK(!r.ok && r.code == "low_id_needs_master");
+    // A 0.94 plugin: refused.
+    Fixture le(VersionPlugin(0.94f, {"Skyrim.esm", "Update.esm"}, 0x02000800, {}));
+    r = le.ed->Apply(Op(R"({"op":"remove-master","name":"Update.esm"})"));
+    CHECK(!r.ok && r.code == "le_format");
+}
+
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
@@ -2089,6 +2417,12 @@ int wmain(int argc, wchar_t** argv) {
     TestSetFormIdChecks();
     TestEnumNames();
     TestColourComponent();
+    TestOnamAchr();
+    TestRebuildOnam();
+    TestSetHeaderVersion();
+    TestSetHeaderKeys();
+    TestAddMasterRefusals();
+    TestRemoveMaster();
     printf("%d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;
 }

@@ -612,14 +612,20 @@ struct Editor::Impl {
         return LoadBody(*doc.tes4(), &b) && FindSub(b, "ONAM") != SIZE_MAX;
     }
 
+    // What the Creation Kit lists in ONAM, measured on the Bethesda masters and the ESM-flagged plugins it saved:
+    // overrides of temporary placed references (REFR and ACHR alike), LAND and NAVM. Persistent references are
+    // left out.
+    static bool OnamBelongs(const std::string& type, uint32_t recordFlags) {
+        bool persistent = (recordFlags & 0x400) != 0;
+        return type == "LAND" || type == "NAVM" || (IsPlacedType(type) && !persistent);
+    }
+
     // Keeps ONAM true for an override that came or went: only where the plugin
     // already keeps one or is ESM-flagged; the Creation Kit's rule for what
-    // belongs in it (temporary placed references, LAND, NAVM); sorted.
+    // belongs in it (OnamBelongs); sorted.
     bool SyncOnam(const std::string& type, uint32_t recordFlags, uint32_t stored, bool add) {
         if (stored >> 24 >= SelfIndex()) return true;  // not an override
-        bool persistent = (recordFlags & 0x400) != 0;
-        bool belongs = type == "LAND" || type == "NAVM" || (IsPlacedType(type) && type != "ACHR" && !persistent);
-        if (!belongs) return true;
+        if (!OnamBelongs(type, recordFlags)) return true;
         if (!HasOnam() && !(doc.tes4()->flags() & 1)) return true;
         return EditTes4([&](OwnedBody& b) {
             size_t i = FindSub(b, "ONAM");
@@ -635,24 +641,81 @@ struct Editor::Impl {
                 if (it == ids.end() || *it != stored) return true;
                 ids.erase(it);
             }
-            Bytes raw(ids.size() * 4);
-            for (size_t k = 0; k < ids.size(); ++k) PutU32(raw.data() + k * 4, ids[k]);
-            if (i != SIZE_MAX) {
-                if (raw.empty()) b.subs.erase(b.subs.begin() + i);
-                else b.Replace(i, std::move(raw));
-            } else {
-                // After the masters, before INTV: the Creation Kit's order.
-                size_t at = 0;
-                for (size_t k = 0; k < b.subs.size(); ++k) {
-                    if (SigIs(b.subs[k].sig, "HEDR") || SigIs(b.subs[k].sig, "CNAM") || SigIs(b.subs[k].sig, "SNAM") ||
-                        SigIs(b.subs[k].sig, "MAST") || SigIs(b.subs[k].sig, "DATA")) {
-                        at = k + 1;
-                    }
-                }
-                b.Insert(at, MakeSig("ONAM"), std::move(raw));
-            }
+            WriteOnam(b, i, ids);
             return true;
         });
+    }
+
+    // ONAM in the header body: replaced, removed when empty, or inserted where the Creation Kit writes it.
+    void WriteOnam(OwnedBody& b, size_t i, const std::vector<uint32_t>& ids) {
+        Bytes raw(ids.size() * 4);
+        for (size_t k = 0; k < ids.size(); ++k) PutU32(raw.data() + k * 4, ids[k]);
+        if (i != SIZE_MAX) {
+            if (raw.empty()) b.subs.erase(b.subs.begin() + i);
+            else b.Replace(i, std::move(raw));
+        } else if (!raw.empty()) {
+            // After the masters, before INTV: the Creation Kit's order.
+            size_t at = 0;
+            for (size_t k = 0; k < b.subs.size(); ++k) {
+                if (SigIs(b.subs[k].sig, "HEDR") || SigIs(b.subs[k].sig, "CNAM") || SigIs(b.subs[k].sig, "SNAM") ||
+                    SigIs(b.subs[k].sig, "MAST") || SigIs(b.subs[k].sig, "DATA")) {
+                    at = k + 1;
+                }
+            }
+            b.Insert(at, MakeSig("ONAM"), std::move(raw));
+        }
+    }
+
+    // rebuild-onam: ONAM made again from the records, by the Creation Kit's rule (OnamBelongs), sorted. A deleted
+    // override counts like any other: the Bethesda masters list their deleted temporary references and navmeshes.
+    // Only where the game reads ONAM: a plugin that keeps one or is ESM-flagged.
+    bool OpRebuildOnam(const Value&) {
+        if (!HasOnam() && !(doc.tes4()->flags() & 1)) {
+            return Fail("bad_op", doc.name() + " has no ONAM and is not ESM-flagged: the game reads ONAM only from master files, so there is nothing to rebuild");
+        }
+        uint32_t self = SelfIndex();
+        std::vector<uint32_t> want;
+        std::function<void(const Node&)> walk = [&](const Node& n) {
+            for (const auto& c : n.children) {
+                if (c->isGroup) {
+                    walk(*c);
+                    continue;
+                }
+                if (SigIs(c->sig(), "TES4") || c->formId() >> 24 >= self) continue;
+                if (OnamBelongs(SigText(c->sig()), c->flags())) want.push_back(c->formId());
+            }
+        };
+        walk(doc.root());
+        std::sort(want.begin(), want.end());
+        want.erase(std::unique(want.begin(), want.end()), want.end());
+        std::vector<uint32_t> had;
+        {
+            OwnedBody b;
+            if (!LoadBody(*doc.tes4(), &b)) return false;
+            size_t i = FindSub(b, "ONAM");
+            if (i != SIZE_MAX)
+                for (size_t k = 0; k + 4 <= b.subs[i].size; k += 4) had.push_back(U32(b.subs[i].data + k));
+        }
+        if (had == want) {
+            Changed(doc.name(), "unchanged", "ONAM");
+            return true;
+        }
+        std::vector<uint32_t> hadSorted = had;
+        std::sort(hadSorted.begin(), hadSorted.end());
+        size_t added = 0, dropped = 0;
+        for (uint32_t v : want) added += !std::binary_search(hadSorted.begin(), hadSorted.end(), v);
+        for (uint32_t v : hadSorted) dropped += !std::binary_search(want.begin(), want.end(), v);
+        if (!EditTes4([&](OwnedBody& b) {
+                WriteOnam(b, FindSub(b, "ONAM"), want);
+                return true;
+            })) {
+            return false;
+        }
+        if (dropped) Warn(std::to_string(dropped) + " ONAM entries named no override that belongs there and were dropped");
+        Changed(doc.name(), "rebuild-onam", "ONAM", std::to_string(had.size()) + " entries",
+                std::to_string(want.size()) + " entries (" + std::to_string(added) + " added, " + std::to_string(dropped) + " dropped" +
+                    (added == 0 && dropped == 0 ? ", sorted" : "") + ")");
+        return true;
     }
 
     // --- subrecord placement ------------------------------------------------
@@ -2175,6 +2238,12 @@ struct Editor::Impl {
         return true;
     }
 
+    // This plugin loads in the masters group: .esm or .esl, or the ESM flag.
+    bool InMastersGroup() const {
+        std::string low = Lower(doc.name());
+        return EndsWith(low, ".esm") || EndsWith(low, ".esl") || (doc.tes4()->flags() & 0x1) != 0;
+    }
+
     // Where a new master goes under the load order rules: every plugin of the masters group (.esm, .esl or the
     // ESM flag) before every .esp without the ESM flag, and every master before the plugins that depend on it.
     // The latest position that keeps both; false, with a reason, when there is none.
@@ -2190,6 +2259,10 @@ struct Editor::Impl {
             std::string list;
             for (const auto& m : missing) list += (list.empty() ? "" : ", ") + m;
             return Fail("master_not_found", "to place " + name + " by the load order rules every master's file is needed, and these aren't in the data folder: " + list);
+        }
+        if (InMastersGroup() && !mine.masterGroup) {
+            return Fail("not_a_master", name + " is an .esp without the ESM flag, so it loads after every plugin of the masters group; " + doc.name() +
+                                            " is in that group and would load before its own master");
         }
         auto lists = [](const std::vector<std::string>& v, const std::string& n) {
             for (const auto& m : v)
@@ -2254,6 +2327,7 @@ struct Editor::Impl {
             }
         }
         if (Lower(name) == Lower(doc.name())) return Fail("bad_op", "a plugin cannot be its own master");
+        if (IsLeFormat()) return Fail("le_format", doc.name() + " has HEDR 0.94, the older (Legendary Edition) format: convert it before adding masters");
         uint32_t oldSelf = SelfIndex();
         if (oldSelf >= 0xFD) return Fail("too_many_masters", "no room for another master");
         size_t at = oldSelf;
@@ -2338,53 +2412,293 @@ struct Editor::Impl {
         std::vector<std::string> removed;
         for (int m = static_cast<int>(e.masters_.size()) - 1; m >= 0; --m) {
             uint32_t mm = static_cast<uint32_t>(m);
-            std::atomic<bool> used{false};
-            ByteMap probe = [&used, mm](uint32_t v) {
-                if (v != 0 && (v >> 24) == mm) used = true;
-                return v;
-            };
-            RemapStats probeStats;
-            RemapTree(probe, {}, SelfIndex(), &probeStats);
-            if (used) continue;
-            uint32_t oldSelf = SelfIndex();
-            ByteMap down = [mm, oldSelf](uint32_t v) {
-                uint32_t h = v >> 24;
-                if (h <= mm || h > oldSelf) return v;
-                return (h - 1) << 24 | (v & 0xFFFFFF);
-            };
-            std::vector<uint32_t> selfIds = SelfObjectIds();
-            RemapStats stats;
-            NodePtr root = RemapTree(down, selfIds, oldSelf, &stats);
-            if (!stats.possible.empty()) {
-                res.possibleMisses = stats.possible;
-                if (!force) {
-                    return Fail("possible_formids", std::to_string(stats.possible.size()) +
-                                                        " values may be FormIDs the catalog does not mark: removing " + e.masters_[m] +
-                                                        " would leave them pointing at the old index. See possibleMisses; force to accept.");
-                }
-                Warn(std::to_string(stats.possible.size()) + " possible FormIDs left as they were");
-            }
+            if (MasterUsed(mm)) continue;
             std::string name = e.masters_[m];
-            doc.SetRoot(root);
-            e.LoadHeaderFacts();
-            if (!EditTes4([&](OwnedBody& b) {
-                    size_t seen = 0;
-                    for (size_t k = 0; k < b.subs.size(); ++k) {
-                        if (!SigIs(b.subs[k].sig, "MAST")) continue;
-                        if (seen++ != mm) continue;
-                        size_t n = (k + 1 < b.subs.size() && SigIs(b.subs[k + 1].sig, "DATA")) ? 2 : 1;
-                        b.subs.erase(b.subs.begin() + k, b.subs.begin() + k + n);
-                        return true;
-                    }
-                    return Fail("bad_header", "master " + std::to_string(mm) + " not in the header");
-                })) {
-                return false;
-            }
+            if (!RemoveMasterAt(mm, force)) return false;
             removed.push_back(name);
             Changed(doc.name(), "clean-masters", name, std::to_string(mm), "");
         }
         if (removed.empty()) Changed(doc.name(), "unchanged", "masters", "", "");
         return true;
+    }
+
+    // Anything in the plugin points at master `mm`: a FormID the catalog marks (record and group-label FormIDs
+    // included); a null FormID points at nothing.
+    bool MasterUsed(uint32_t mm) {
+        std::atomic<bool> used{false};
+        ByteMap probe = [&used, mm](uint32_t v) {
+            if (v != 0 && (v >> 24) == mm) used = true;
+            return v;
+        };
+        RemapStats probeStats;
+        RemapTree(probe, {}, SelfIndex(), &probeStats);
+        return used;
+    }
+
+    // Master `mm` leaves the list (nothing may point at it any more) and the indexes above it move down.
+    bool RemoveMasterAt(uint32_t mm, bool force) {
+        uint32_t oldSelf = SelfIndex();
+        ByteMap down = [mm, oldSelf](uint32_t v) {
+            uint32_t h = v >> 24;
+            if (h <= mm || h > oldSelf) return v;
+            return (h - 1) << 24 | (v & 0xFFFFFF);
+        };
+        std::vector<uint32_t> selfIds = SelfObjectIds();
+        RemapStats stats;
+        NodePtr root = RemapTree(down, selfIds, oldSelf, &stats);
+        if (!stats.possible.empty()) {
+            res.possibleMisses = stats.possible;
+            if (!force) {
+                return Fail("possible_formids", std::to_string(stats.possible.size()) +
+                                                    " values may be FormIDs the catalog does not mark: removing " + e.masters_[mm] +
+                                                    " would leave them pointing at the old index. See possibleMisses; force to accept.");
+            }
+            Warn(std::to_string(stats.possible.size()) + " possible FormIDs left as they were");
+        }
+        doc.SetRoot(root);
+        e.LoadHeaderFacts();
+        return EditTes4([&](OwnedBody& b) {
+            size_t seen = 0;
+            for (size_t k = 0; k < b.subs.size(); ++k) {
+                if (!SigIs(b.subs[k].sig, "MAST")) continue;
+                if (seen++ != mm) continue;
+                size_t n = (k + 1 < b.subs.size() && SigIs(b.subs[k + 1].sig, "DATA")) ? 2 : 1;
+                b.subs.erase(b.subs.begin() + k, b.subs.begin() + k + n);
+                return true;
+            }
+            return Fail("bad_header", "master " + std::to_string(mm) + " not in the header");
+        });
+    }
+
+    // Where master `mm` is pointed at, one line per record (an override of its form, or the subrecords holding
+    // FormIDs of it) and per group label not right after its own record. The count, and the first `limit` lines.
+    size_t UsesOf(uint32_t mm, std::vector<std::string>* first, size_t limit) {
+        size_t count = 0;
+        auto note = [&](std::string s) {
+            ++count;
+            if (first->size() < limit) first->push_back(std::move(s));
+        };
+        std::function<void(const Node&)> walk = [&](const Node& n) {
+            uint32_t lastRecord = 0;
+            for (const auto& c : n.children) {
+                if (c->isGroup) {
+                    uint32_t label = c->groupLabel();
+                    if (GroupLabelIsForm(c->groupType()) && label != 0 && label >> 24 == mm && label != lastRecord) {
+                        note("group (type " + std::to_string(c->groupType()) + ") labelled " + FormKey(label));
+                    }
+                    walk(*c);
+                    continue;
+                }
+                bool tes4 = SigIs(c->sig(), "TES4");
+                std::string rt = SigText(c->sig());
+                bool overrides = !tes4 && c->formId() >> 24 == mm;
+                if (!tes4) lastRecord = c->formId();
+                std::set<std::string> sigs;
+                Bytes scratch;
+                const uint8_t* body;
+                size_t size;
+                if (Document::PlainBody(*c, &scratch, &body, &size)) {
+                    ParsedBody parsed = ParseBody(body, size);
+                    if (parsed.issue == BodyIssue::None) {
+                        auto traces = TraceSubs(rt, c->formVersion(), e.localized_, parsed.subs, cat);
+                        for (size_t i = 0; i < parsed.subs.size(); ++i) {
+                            for (const TraceLeaf& l : traces[i].leaves) {
+                                if (!l.pattern || !LeafIsFormId(*l.pattern) || l.size != 4) continue;
+                                uint32_t v = U32(parsed.subs[i].data + l.offset);
+                                if (v != 0 && v >> 24 == mm) sigs.insert(SigText(parsed.subs[i].sig));
+                            }
+                        }
+                    }
+                }
+                if (!overrides && sigs.empty()) continue;
+                std::string line = rt + " " + (tes4 ? std::string("header") : FormKey(c->formId())) + ":";
+                if (overrides) line += " overrides it";
+                if (!sigs.empty()) {
+                    line += overrides ? "; FormIDs in" : " FormIDs in";
+                    for (const auto& sg : sigs) line += " " + sg;
+                }
+                note(line);
+            }
+        };
+        walk(doc.root());
+        return count;
+    }
+
+    // remove-master: one master leaves the list. Refused while anything points at it; with redirect, every FormID
+    // of it first points at the same object ID in another master (listed, or added here by the load order rules).
+    bool OpRemoveMaster(const Value& op) {
+        const std::string& name = StrOr(op, "name", "");
+        if (name.empty()) return Fail("bad_op", "remove-master needs name");
+        if (IsLeFormat()) return Fail("le_format", doc.name() + " has HEDR 0.94, the older (Legendary Edition) format: convert it before editing its masters");
+        bool force = BoolOr(op, "force", false);
+        auto indexOf = [&](const std::string& n) {
+            for (size_t i = 0; i < e.masters_.size(); ++i)
+                if (Lower(e.masters_[i]) == Lower(n)) return static_cast<uint32_t>(i);
+            return UINT32_MAX;
+        };
+        uint32_t mm = indexOf(name);
+        if (mm == UINT32_MAX) return Fail("not_found", name + " is not a master of " + doc.name());
+        std::string stored = e.masters_[mm];
+        const std::string& redirect = StrOr(op, "redirect", "");
+        if (!redirect.empty()) {
+            if (!RedirectMaster(mm, redirect, op)) return false;
+            mm = indexOf(stored);  // adding the new master can move it
+            if (MasterUsed(mm)) return Fail("master_in_use", stored + " is still pointed at after the redirect");
+        } else {
+            std::vector<std::string> uses;
+            size_t n = UsesOf(mm, &uses, 50);
+            if (n) {
+                res.uses = uses;
+                return Fail("master_in_use", std::to_string(n) + " record(s) or group(s) of " + doc.name() + " point at " + stored +
+                                                 " (see uses, the first 50); remove those uses, or give redirect to point them at another master");
+            }
+        }
+        std::vector<uint32_t> own = SelfObjectIds();
+        if (e.masters_.size() == 1 && !own.empty() && own.front() < 0x800) {
+            return Fail("low_id_needs_master", "own object ID " + Hex6(own.front()) +
+                                                   " is below 0x800: with no masters left it would read as one of the engine's own forms");
+        }
+        if (!RemoveMasterAt(mm, force)) return false;
+        Changed(doc.name(), "remove-master", stored, std::to_string(mm), "");
+        return true;
+    }
+
+    // Every FormID of master `mm` points at the same object ID in `target` instead. With the masters' files
+    // (data, or --data), each such form must exist in the target's file with the same record type (force: a
+    // warning). Overrides of mm's forms become overrides of the target's.
+    bool RedirectMaster(uint32_t mm, const std::string& target, const Value& op) {
+        bool force = BoolOr(op, "force", false);
+        std::string from = e.masters_[mm];
+        if (Lower(target) == Lower(from)) return Fail("bad_op", "redirect names the master being removed");
+        if (Lower(target) == Lower(doc.name())) return Fail("bad_op", "a plugin cannot be its own master");
+        std::wstring dir = DataDir(op);
+        bool listed = false;
+        for (const auto& m : e.masters_) listed = listed || Lower(m) == Lower(target);
+        if (!listed) {
+            if (!AddMaster(target, force, dir, false)) return false;
+            for (uint32_t i = 0; i < e.masters_.size(); ++i)
+                if (Lower(e.masters_[i]) == Lower(from)) mm = i;
+        }
+        uint32_t tb = UINT32_MAX;
+        for (uint32_t i = 0; i < e.masters_.size(); ++i)
+            if (Lower(e.masters_[i]) == Lower(target)) tb = i;
+        // The object IDs of mm in use, and the ones this plugin overrides.
+        std::mutex mu;
+        std::set<uint32_t> ids;
+        uint32_t a = mm;
+        ByteMap probe = [&mu, &ids, a](uint32_t v) {
+            if (v != 0 && v >> 24 == a) {
+                std::lock_guard<std::mutex> lock(mu);
+                ids.insert(v & 0xFFFFFF);
+            }
+            return v;
+        };
+        RemapStats probeStats;
+        RemapTree(probe, {}, SelfIndex(), &probeStats);
+        std::map<uint32_t, std::string> overridden;  // object ID -> record type
+        for (const auto& en : doc.Index()) {
+            if (en.first >> 24 != mm || en.second.empty()) continue;
+            overridden[en.first & 0xFFFFFF] = TypeOf(*doc.At(en.second[0]));
+            if (doc.Find(tb << 24 | (en.first & 0xFFFFFF))) {
+                return Fail("duplicate_form", doc.name() + " overrides both " + FormKey(en.first) + " and " + FormKey(tb << 24 | (en.first & 0xFFFFFF)) +
+                                                  ": redirected, they would be two records with one FormID");
+            }
+        }
+        for (uint32_t id : ids)
+            if (!CheckReference(tb << 24 | id)) return false;
+        // Each form must be in the target, as the same type.
+        Document* fromDoc = dir.empty() ? nullptr : OpenIn(dir, from);
+        Document* toDoc = dir.empty() ? nullptr : OpenIn(dir, target);
+        if (!toDoc) {
+            Warn("the forms were not checked against " + target + " (its file is not in the data folder; give data or --data)");
+        } else {
+            uint32_t toSelf = static_cast<uint32_t>(MastersOf(*toDoc).size());
+            uint32_t fromSelf = fromDoc ? static_cast<uint32_t>(MastersOf(*fromDoc).size()) : 0;
+            std::vector<std::string> missing, wrong;
+            for (uint32_t id : ids) {
+                const auto* there = toDoc->Find(toSelf << 24 | id);
+                if (!there || there->empty()) {
+                    missing.push_back(Hex6(id));
+                    continue;
+                }
+                std::string toType = TypeOf(*toDoc->At((*there)[0])), fromType;
+                if (auto it = overridden.find(id); it != overridden.end()) {
+                    fromType = it->second;
+                } else if (fromDoc) {
+                    const auto* f = fromDoc->Find(fromSelf << 24 | id);
+                    if (f && !f->empty()) fromType = TypeOf(*fromDoc->At((*f)[0]));
+                }
+                if (!fromType.empty() && fromType != toType) wrong.push_back(Hex6(id) + " (" + fromType + " in " + from + ", " + toType + " in " + target + ")");
+            }
+            auto listOf = [](const std::vector<std::string>& v) {
+                std::string s;
+                for (size_t i = 0; i < v.size() && i < 20; ++i) s += (i ? ", " : "") + v[i];
+                if (v.size() > 20) s += ", ...";
+                return s;
+            };
+            if (!missing.empty()) {
+                if (!force) {
+                    return Fail("form_missing", std::to_string(missing.size()) + " object ID(s) of " + from + " in use here are not in " + target + ": " +
+                                                    listOf(missing) + "; force to redirect anyway");
+                }
+                Warn(std::to_string(missing.size()) + " redirected object ID(s) are not in " + target + ": " + listOf(missing));
+            }
+            if (!wrong.empty()) {
+                if (!force) {
+                    return Fail("wrong_type", std::to_string(wrong.size()) + " object ID(s) are another record type in " + target + ": " + listOf(wrong) +
+                                                  "; force to redirect anyway");
+                }
+                Warn(std::to_string(wrong.size()) + " redirected object ID(s) are another record type in " + target + ": " + listOf(wrong));
+            }
+        }
+        ByteMap map = [a, tb](uint32_t v) { return v != 0 && v >> 24 == a ? (tb << 24 | (v & 0xFFFFFF)) : v; };
+        std::vector<uint32_t> idList(ids.begin(), ids.end());
+        RemapStats stats;
+        NodePtr root = RemapTree(map, idList, mm, &stats);
+        if (!stats.possible.empty()) {
+            res.possibleMisses = stats.possible;
+            if (!force) {
+                return Fail("possible_formids", std::to_string(stats.possible.size()) + " values may be FormIDs of " + from +
+                                                    " the catalog does not mark: they would keep pointing at it. See possibleMisses; force to accept.");
+            }
+            Warn(std::to_string(stats.possible.size()) + " possible FormIDs left as they were");
+        }
+        doc.SetRoot(root);
+        e.LoadHeaderFacts();
+        if (!SortOnam()) return false;
+        Changed(doc.name(), "redirect-master", from, "", target + " (" + std::to_string(ids.size()) + " object IDs)");
+        return true;
+    }
+
+    // ONAM in ascending order (a remap can change the order of its entries).
+    bool SortOnam() {
+        if (!HasOnam()) return true;
+        return EditTes4([&](OwnedBody& b) {
+            size_t i = FindSub(b, "ONAM");
+            std::vector<uint32_t> ids;
+            for (size_t k = 0; k + 4 <= b.subs[i].size; k += 4) ids.push_back(U32(b.subs[i].data + k));
+            if (std::is_sorted(ids.begin(), ids.end())) return true;
+            std::sort(ids.begin(), ids.end());
+            WriteOnam(b, i, ids);
+            return true;
+        });
+    }
+
+    // A plugin file in `dir`, opened once and kept; null when it can't be read.
+    Document* OpenIn(const std::wstring& dir, const std::string& name) {
+        std::wstring path = dir;
+        if (!path.empty() && path.back() != L'\\' && path.back() != L'/') path += L'\\';
+        int n = MultiByteToWideChar(CP_UTF8, 0, name.c_str(), -1, nullptr, 0);
+        std::wstring w(static_cast<size_t>(std::max(n - 1, 0)), L'\0');
+        MultiByteToWideChar(CP_UTF8, 0, name.c_str(), -1, w.data(), n);
+        path += w;
+        if (auto it = e.sources_.find(path); it != e.sources_.end()) return it->second.get();
+        std::string why;
+        auto opened = Document::Open(path, &why);
+        if (!opened) return nullptr;
+        Document* d = opened.get();
+        e.sources_[path] = std::move(opened);
+        return d;
     }
 
     // Sort masters under the load order rules: the masters group before the rest, every master before the
@@ -3011,8 +3325,78 @@ struct Editor::Impl {
         return true;
     }
 
+    // HEDR's version as stored (0 when there is no usable HEDR).
+    float HedrVersion() {
+        OwnedBody b;
+        if (!LoadBody(*doc.tes4(), &b)) return 0;
+        size_t i = FindSub(b, "HEDR");
+        if (i == SIZE_MAX || b.subs[i].size < 12) return 0;
+        float f;
+        std::memcpy(&f, b.subs[i].data, 4);
+        return f;
+    }
+
+    // An older format (HEDR 0.94): converting it is no header edit.
+    bool IsLeFormat() const { return e.version_ > 0 && e.version_ < 1.695f; }
+
+    // The first value that HEDR 1.70 can't hold: an own object ID below 0x800, or a reference below 0x800 into a
+    // master other than Skyrim.esm (both read as Skyrim.esm's forms below 1.71). Empty when there is none.
+    std::string NeedsVersion171() {
+        std::vector<uint32_t> own = SelfObjectIds();
+        uint32_t self = SelfIndex();
+        if (!own.empty() && own.front() < 0x800) return "own object ID " + Hex6(own.front());
+        if (self == 0) return {};  // no masters: low IDs under index 00 are the engine's own forms
+        std::mutex mu;
+        uint32_t first = 0;
+        std::vector<std::string> masters = e.masters_;
+        ByteMap probe = [&](uint32_t v) {
+            uint32_t h = v >> 24, id = v & 0xFFFFFF;
+            if (v == 0 || id >= 0x800 || h >= masters.size() || Lower(masters[h]) == "skyrim.esm") return v;
+            std::lock_guard<std::mutex> lock(mu);
+            if (first == 0 || v < first) first = v;
+            return v;
+        };
+        RemapStats stats;
+        RemapTree(probe, {}, self, &stats);
+        if (first == 0) return {};
+        return "a reference to " + FormKey(first);
+    }
+
+    // set-header nextObjectId: a hex text ("0x000900", "000900") or a number.
+    static bool ParseObjectId(const Value& v, uint32_t* out) {
+        if (v.IsString()) {
+            std::string s = v.AsString();
+            if (s.size() > 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) s = s.substr(2);
+            if (s.empty() || s.size() > 8 || s.find_first_not_of("0123456789abcdefABCDEF") != std::string::npos) return false;
+            *out = static_cast<uint32_t>(strtoul(s.c_str(), nullptr, 16));
+            return true;
+        }
+        int64_t i = 0;
+        if (v.kind() != Value::Kind::Int || !v.ToInt(&i) || i < 0 || i > 0xFFFFFFFFLL) return false;
+        *out = static_cast<uint32_t>(i);
+        return true;
+    }
+
     bool OpSetHeader(const Value& op) {
         std::string self = doc.name();
+        // Every key is checked before anything changes: a key this op doesn't know is refused, not ignored.
+        static const char* const kKeys[] = {"op", "author", "description", "version", "esm", "esl", "nextObjectId", "force"};
+        for (const auto& kv : op.Members()) {
+            const std::string& k = kv.first;
+            if (std::any_of(std::begin(kKeys), std::end(kKeys), [&](const char* x) { return k == x; })) continue;
+            if (k == "localized") return Fail("bad_op", "changing the localized flag changes how every text field reads; not supported");
+            if (k == "intv" || k == "incc" || k == "recordCount" || k == "count" || k == "onam") {
+                return Fail("bad_op", k + " is derived from the records and kept by the editor; it can't be set by hand");
+            }
+            if (k == "medium") return Fail("bad_op", "Skyrim Special Edition has no medium plugins");
+            return Fail("bad_op", "set-header has no key " + k + "; the keys are author, description, version, esm, esl, nextObjectId (and force)");
+        }
+        for (const char* key : {"author", "description"}) {
+            const Value* v = op.Find(key);
+            if (v && v->IsString() && v->AsString().find('\0') != std::string::npos) {
+                return Fail("bad_value", std::string(key) + " holds a NUL character, which would end the text there");
+            }
+        }
         auto setText = [&](const char* key, const char* sig) {
             const Value* v = op.Find(key);
             if (!v) return true;
@@ -3041,8 +3425,24 @@ struct Editor::Impl {
             if (v->kind() == Value::Kind::Float) d = v->AsFloat();
             else if (v->kind() == Value::Kind::Int) d = static_cast<double>(v->AsInt());
             else return Fail("bad_op", "version must be a number");
+            // Only the versions Skyrim plugins are written in: 1.71, 1.70 (Skyrim Special Edition) and 0.94 (the older
+            // format). The game refuses files newer than 1.71.
+            if (d != 1.71 && d != 1.7 && d != 0.94) {
+                return Fail("bad_op", "version " + JsonOf(*v) + " is not one Skyrim plugins are written in: give 1.71, 1.70 or 0.94");
+            }
             float f = static_cast<float>(d);
-            if (!EditTes4([&](OwnedBody& b) {
+            float now = HedrVersion();
+            if (now == f) {
+                Changed(self, "unchanged", "version");
+            } else if (IsLeFormat() || d == 0.94) {
+                return Fail("le_format", "HEDR 0.94 is the older (Legendary Edition) format; converting a plugin to or from it is not a header edit");
+            } else if (d == 1.7) {
+                std::string low = NeedsVersion171();
+                if (!low.empty()) {
+                    return Fail("low_id_needs_171", low + " is below 0x800: with HEDR 1.70 it would read as a Skyrim.esm form, so the plugin needs 1.71");
+                }
+            }
+            if (now != f && !EditTes4([&](OwnedBody& b) {
                     size_t i = FindSub(b, "HEDR");
                     if (i == SIZE_MAX || b.subs[i].size < 12) return Fail("bad_header", "no usable HEDR");
                     Bytes h(b.subs[i].data, b.subs[i].data + b.subs[i].size);
@@ -3052,7 +3452,45 @@ struct Editor::Impl {
                 })) {
                 return false;
             }
-            Changed(self, "set-header", "version", "", std::to_string(d));
+            if (now != f) {
+                char was[32];
+                snprintf(was, sizeof(was), "%.2f", now);
+                Changed(self, "set-header", "version", was, JsonOf(*v));
+            }
+        }
+        if (const Value* v = op.Find("nextObjectId")) {
+            uint32_t next = 0;
+            if (!ParseObjectId(*v, &next)) return Fail("bad_op", "nextObjectId must be an object ID: hex text such as \"0x000900\", or a number");
+            uint32_t now = NextObjectId();
+            std::vector<uint32_t> ids = SelfObjectIds();
+            if (next == now) {
+                Changed(self, "unchanged", "nextObjectId");
+            } else {
+                if (!ids.empty() && (next & 0xFFFFFF) <= ids.back()) {
+                    if (!BoolOr(op, "force", false)) {
+                        return Fail("id_in_use", "next object ID " + Hex6(next) + " is at or below " + Hex6(ids.back()) +
+                                                     ", an object ID this plugin already uses: new forms would collide with it; force to set it anyway");
+                    }
+                    Warn("next object ID " + Hex6(next) + " is at or below the highest own object ID " + Hex6(ids.back()));
+                }
+                if ((doc.tes4()->flags() & 0x200) && (next & 0xFFFFFF) > 0xFFF) {
+                    Warn("next object ID " + Hex6(next) + " is past 0xFFF in a light plugin (common in real plugins; new forms still take free light IDs)");
+                }
+                if (!EditTes4([&](OwnedBody& b) {
+                        size_t i = FindSub(b, "HEDR");
+                        if (i == SIZE_MAX || b.subs[i].size < 12) return Fail("bad_header", "no usable HEDR");
+                        Bytes h(b.subs[i].data, b.subs[i].data + b.subs[i].size);
+                        PutU32(h.data() + 8, next);
+                        b.Replace(i, std::move(h));
+                        return true;
+                    })) {
+                    return false;
+                }
+                char a[16], c[16];
+                snprintf(a, sizeof(a), "%08X", now);
+                snprintf(c, sizeof(c), "%08X", next);
+                Changed(self, "set-header", "nextObjectId", a, c);
+            }
         }
         auto setFlag = [&](const char* key, uint32_t bit) {
             const Value* v = op.Find(key);
@@ -3079,7 +3517,6 @@ struct Editor::Impl {
                                                     " is below 0x800, which a light plugin with HEDR 1.70 can't hold: set version 1.71 first (same op is fine)");
             }
         }
-        if (op.Find("localized")) return Fail("bad_op", "changing the localized flag changes how every text field reads; not supported");
         if (!setFlag("esm", 0x1) || !setFlag("esl", 0x200)) return false;
         return true;
     }
@@ -3355,6 +3792,8 @@ struct Editor::Impl {
         if (name == "delete-record") return OpDelete(op);
         if (name == "add-master") return OpAddMaster(op);
         if (name == "clean-masters") return OpCleanMasters(op);
+        if (name == "remove-master") return OpRemoveMaster(op);
+        if (name == "rebuild-onam") return OpRebuildOnam(op);
         if (name == "sort-masters") return OpSortMasters(op);
         if (name == "set-flags") return OpSetFlags(op);
         if (name == "set-form-version") return OpSetFormVersion(op);
@@ -3930,6 +4369,19 @@ const char* OpHelp() {
       its position up move, so every FormID pointing at them is rewritten; values
       that look like FormIDs of this plugin the catalog doesn't mark are listed in
       possibleMisses and refuse the op unless force.
+      Refused: a plugin of the masters group (.esm, .esl or ESM-flagged) taking
+      an .esp without the ESM flag as a master (not_a_master); a HEDR 0.94
+      target (le_format).
+  {"op":"remove-master","name":"Other.esm"[,"redirect":"Another.esm"][,"data":"<folder>"][,"force":true]}
+      One master leaves the list and the indexes above it move down. Refused
+      while anything points at it (master_in_use; uses lists the records and
+      groups, the first 50). redirect first points every FormID of it at the
+      same object ID in another master (listed, or added as add-master adds
+      it); overrides of its forms become overrides of the other's. With the
+      masters' files in data (or --data) each such form must exist there as
+      the same record type (form_missing, wrong_type; force accepts them with
+      a warning); without them it is not checked. Removing the last master
+      while an own object ID is below 0x800 is refused (low_id_needs_master).
   {"op":"sort-masters"[,"data":"<folder>"]}
       Sorts the masters under the load order rules: the masters group first,
       every master before the plugins that depend on it, then --load-order (or
@@ -3944,10 +4396,21 @@ const char* OpHelp() {
       exterior cell it is refused (force: the flag only).
   {"op":"set-form-version","form":F,"version":43}
       The record header's form version only, for tests; the body is not converted.
-  {"op":"set-header","author":"..","description":"..","version":1.71,"esm":true,"esl":true}
+  {"op":"set-header","author":"..","description":"..","version":1.71,"esm":true,"esl":true,"nextObjectId":"0x000900"}
       esm/esl: true sets the flag, false clears it. esl:true is refused while an
       object ID is past 0xFFF (compact first), or below 0x800 with HEDR 1.70
-      (give version 1.71 in the same op). The localized flag is not changed here.
+      (give version 1.71 in the same op). version: 1.71, 1.70 or 0.94 only;
+      1.70 is refused while an own object ID, or a reference into a master
+      other than Skyrim.esm, is below 0x800 (low_id_needs_171); to or from
+      0.94 is a conversion, refused (le_format). nextObjectId at or below the
+      highest own object ID is refused unless force. A NUL in author or
+      description is refused. Any other key is refused: INTV, INCC, the record
+      count and ONAM follow the records; the localized flag is not changed here.
+  {"op":"rebuild-onam"}
+      ONAM made again from the records: every override of a temporary placed
+      reference (REFR, ACHR and the other placed types), LAND and NAVM,
+      deleted ones included, sorted. Only for a plugin that keeps ONAM or is
+      ESM-flagged (the game reads it only from masters).
   {"op":"apply-map","map":"X.esp.json"[,"target":"X.esp"][,"force":true]}
       A FormID map document (.json or .csv: old_id,new_id per record, from a
       compaction) applied to this plugin. If it is the map's plugin, its records
@@ -4003,6 +4466,7 @@ std::string ResultJson(const OpResult& r) {
     };
     strings("warnings", r.warnings);
     strings("possibleMisses", r.possibleMisses);
+    strings("uses", r.uses);
     return JsonOf(v);
 }
 
