@@ -93,30 +93,56 @@ int TopRank(const Sig& s) {
     return i;  // unknown types go last
 }
 
-// Followers: subrecords that belong right after another one.
+// Followers: subrecords that belong right after another one. An item of a
+// repeated list that is several subrecords (an effect and its conditions, a
+// furniture marker) is its leader and the followers after it, followers of
+// followers included. rt null: in every record type.
 struct Follower {
+    const char* rt;
     const char* leader;
     const char* follower;
 };
 const Follower kFollowers[] = {
-    {"CNTO", "COED"}, {"LVLO", "COED"}, {"CTDA", "CIS1"}, {"CTDA", "CIS2"}, {"MODL", "MODT"}, {"MODL", "MODS"},
-    {"MOD2", "MO2T"}, {"MOD2", "MO2S"}, {"MOD3", "MO3T"}, {"MOD3", "MO3S"}, {"MOD4", "MO4T"}, {"MOD4", "MO4S"},
-    {"MOD5", "MO5T"}, {"MOD5", "MO5S"}, {"DMDL", "DMDT"}, {"DMDL", "DMDS"}, {"XAMT", "XAMC"}, {"XPSN", "XPSC"},
-    {"XRGD", "XRGB"}, {"XAPD", "XAPR"}, {"XWCN", "XWCU"}, {"EFID", "EFIT"}, {"ATKD", "ATKE"}};
+    {nullptr, "CNTO", "COED"}, {nullptr, "LVLO", "COED"}, {nullptr, "CTDA", "CIS1"}, {nullptr, "CTDA", "CIS2"},
+    {nullptr, "MODL", "MODT"}, {nullptr, "MODL", "MODS"}, {nullptr, "MOD2", "MO2T"}, {nullptr, "MOD2", "MO2S"},
+    {nullptr, "MOD3", "MO3T"}, {nullptr, "MOD3", "MO3S"}, {nullptr, "MOD4", "MO4T"}, {nullptr, "MOD4", "MO4S"},
+    {nullptr, "MOD5", "MO5T"}, {nullptr, "MOD5", "MO5S"}, {nullptr, "DMDL", "DMDT"}, {nullptr, "DMDL", "DMDS"},
+    {nullptr, "XAMT", "XAMC"}, {nullptr, "XPSN", "XPSC"}, {nullptr, "XRGD", "XRGB"}, {nullptr, "XAPD", "XAPR"},
+    {nullptr, "XWCN", "XWCU"}, {nullptr, "EFID", "EFIT"}, {nullptr, "EFID", "CTDA"}, {nullptr, "ATKD", "ATKE"},
+    // debris model: percentage and path, then its texture hashes
+    {"DEBR", "DATA", "MODT"},
+    // furniture marker: index, disabled entry points, keyword
+    {"FURN", "ENAM", "NAM0"}, {"FURN", "ENAM", "FNMK"},
+    // head part extra parts: type, then the file
+    {"HDPT", "NAM0", "NAM1"},
+    // region area: edge falloff, then its points
+    {"REGN", "RPLI", "RPLD"},
+    // message box button: text, then its conditions
+    {"MESG", "ITXT", "CTDA"},
+    // perk tree node
+    {"AVIF", "PNAM", "FNAM"}, {"AVIF", "PNAM", "XNAM"}, {"AVIF", "PNAM", "YNAM"}, {"AVIF", "PNAM", "HNAM"},
+    {"AVIF", "PNAM", "VNAM"}, {"AVIF", "PNAM", "SNAM"}, {"AVIF", "PNAM", "CNAM"}, {"AVIF", "PNAM", "INAM"}};
 
-// A list and the subrecord holding its length.
+// A list and the subrecord holding its length. rt null: in every record type.
 struct CountedList {
+    const char* rt;
     const char* list;
     const char* count;
     int width;
     bool bytes4;      // count = size / 4 of one subrecord, not occurrences
     bool required;    // the count must exist while the list does
+    bool keepZero;    // an empty list keeps its count at 0 (the Creation Kit always writes it)
 };
-const CountedList kCounted[] = {{"KWDA", "KSIZ", 4, true, true},
-                                {"CNTO", "COCT", 4, false, true},
-                                {"SPLO", "SPCT", 4, false, true},
-                                {"LVLO", "LLCT", 1, false, true},
-                                {"CTDA", "CITC", 4, false, false}};
+const CountedList kCounted[] = {{nullptr, "KWDA", "KSIZ", 4, true, true, false},
+                                {nullptr, "CNTO", "COCT", 4, false, true, false},
+                                {nullptr, "SPLO", "SPCT", 4, false, true, false},
+                                {nullptr, "LVLO", "LLCT", 1, false, true, false},
+                                {nullptr, "CTDA", "CITC", 4, false, false, false},
+                                {"NPC_", "PRKR", "PRKZ", 4, false, true, false},
+                                {nullptr, "IDLA", "IDLC", 1, true, true, false},
+                                {"SMQN", "NNAM", "QNAM", 4, false, true, true}};
+
+bool AppliesTo(const char* rt, const std::string& type) { return !rt || type == rt; }
 
 struct OwnedBody {
     Bytes storage;  // backing for views parsed from the old body
@@ -611,7 +637,8 @@ struct Editor::Impl {
         if (SigFrom(op.Find("after"), &anchor)) {
             for (size_t i = b.subs.size(); i-- > 0;) {
                 if (b.subs[i].sig == anchor) {
-                    *at = i + 1;
+                    // After that item: past its followers, unless the new one is one of them.
+                    *at = IsFollowerOf(rt, sig, anchor) ? i + 1 : BlockEnd(rt, b.subs, i);
                     return true;
                 }
             }
@@ -627,18 +654,30 @@ struct Editor::Impl {
             return Fail("not_found", "no " + SigText(anchor) + " to place it before");
         }
         for (const Follower& f : kFollowers) {
-            if (std::memcmp(f.follower, sig.data(), 4) != 0) continue;
+            if (!AppliesTo(f.rt, rt) || std::memcmp(f.follower, sig.data(), 4) != 0) continue;
             for (size_t i = b.subs.size(); i-- > 0;) {
                 if (SigIs(b.subs[i].sig, f.leader)) {
-                    size_t j = i + 1;
-                    while (j < b.subs.size() && IsFollowerOf(b.subs[j].sig, f.leader)) ++j;
-                    *at = j;
+                    *at = BlockEnd(rt, b.subs, i);
                     return true;
                 }
             }
         }
+        std::string why;
+        if (!SlotByOrder(rt, b, sig, at, &why)) {
+            return Fail(why.rfind("ambiguous", 0) == 0 ? "ambiguous_position" : "no_order", why.substr(why.find(':') + 2));
+        }
+        return true;
+    }
+
+    // Where the Creation Kit's written order puts a new subrecord: after the
+    // last one already there that comes at or before it (so after a run of its
+    // own kind, and after that item's followers). False with "kind: why".
+    bool SlotByOrder(const std::string& rt, const OwnedBody& b, const Sig& sig, size_t* at, std::string* why) const {
         const auto* order = e.data_->order.Of(rt);
-        if (!order) return Fail("no_order", rt + " has no known subrecord order; give after or before");
+        if (!order) {
+            *why = "no_order: " + rt + " has no known subrecord order; give after or before";
+            return false;
+        }
         std::vector<int> mine;
         bool extra = false;
         for (const auto& en : *order) {
@@ -647,7 +686,19 @@ struct Editor::Impl {
                 extra = extra || en.extraList;
             }
         }
-        if (mine.empty()) return Fail("no_order", SigText(sig) + " has no known position in " + rt + "; give after or before");
+        if (mine.empty()) {
+            *why = "no_order: " + SigText(sig) + " has no known position in " + rt + "; give after or before";
+            return false;
+        }
+        // Several positions next to each other with nothing else between them are one run (NPC_ spells,
+        // shouts and leveled spells are all SPLO).
+        std::sort(mine.begin(), mine.end());
+        bool contiguous = true;
+        for (const auto& en : *order) {
+            if (en.position > mine.front() && en.position < mine.back() && en.sig != sig) contiguous = false;
+        }
+        for (size_t k = 1; k < mine.size(); ++k) contiguous = contiguous && mine[k] - mine[k - 1] <= 1;
+        if (contiguous) mine.resize(1);
         if (extra) {
             // The extra-data block keeps input order: new ones go at its end,
             // before the fixed tail of a reference.
@@ -663,7 +714,8 @@ struct Editor::Impl {
             return true;
         }
         if (mine.size() > 1) {
-            return Fail("ambiguous_position", SigText(sig) + " appears at several positions in " + rt + "; give after or before");
+            *why = "ambiguous: " + SigText(sig) + " appears at several positions in " + rt + "; give after or before";
+            return false;
         }
         int rank = mine[0];
         auto minRank = [&](const Sig& s) {
@@ -673,8 +725,8 @@ struct Editor::Impl {
             return best;
         };
         for (size_t i = b.subs.size(); i-- > 0;) {
-            if (minRank(b.subs[i].sig) < rank) {
-                *at = i + 1;
+            if (minRank(b.subs[i].sig) <= rank) {
+                *at = BlockEnd(rt, b.subs, i);
                 return true;
             }
         }
@@ -682,16 +734,38 @@ struct Editor::Impl {
         return true;
     }
 
-    bool IsFollowerOf(const Sig& s, const char* leader) const {
+    static bool IsFollowerOf(const std::string& rt, const Sig& s, const Sig& leader) {
         for (const Follower& f : kFollowers)
-            if (std::memcmp(f.leader, leader, 4) == 0 && SigIs(s, f.follower)) return true;
+            if (AppliesTo(f.rt, rt) && SigIs(leader, f.leader) && SigIs(s, f.follower)) return true;
         return false;
     }
 
-    // Keep list lengths true after a list changed.
+    static bool IsLeader(const std::string& rt, const Sig& s, std::string* followers = nullptr) {
+        bool any = false;
+        for (const Follower& f : kFollowers) {
+            if (!AppliesTo(f.rt, rt) || !SigIs(s, f.leader)) continue;
+            if (followers) *followers += (followers->empty() ? "" : " ") + std::string(f.follower, 4);
+            any = true;
+        }
+        return any;
+    }
+
+    // One past the last subrecord of the item that starts at `i`: its followers, and theirs.
+    static size_t BlockEnd(const std::string& rt, const std::vector<SubView>& subs, size_t i) {
+        size_t j = i + 1;
+        while (j < subs.size()) {
+            bool follows = false;
+            for (size_t k = i; k < j && !follows; ++k) follows = IsFollowerOf(rt, subs[j].sig, subs[k].sig);
+            if (!follows) break;
+            ++j;
+        }
+        return j;
+    }
+
+    // Keep list lengths true after a list changed. A count that would not fit its width is refused.
     bool SyncCounts(const std::string& rt, OwnedBody& b, const Sig& changed) {
         for (const CountedList& c : kCounted) {
-            if (!SigIs(changed, c.list)) continue;
+            if (!AppliesTo(c.rt, rt) || !SigIs(changed, c.list)) continue;
             uint64_t n = 0;
             size_t first = SIZE_MAX;
             for (size_t i = 0; i < b.subs.size(); ++i) {
@@ -707,16 +781,29 @@ struct Editor::Impl {
                 Warn(SigText(MakeSig(c.count)) + " occurs several times in this " + rt + ": not updated");
                 return true;
             }
-            if (n == 0) {
+            if (c.width < 8 && n >> (8 * c.width)) {
+                return Fail("count_overflow", rt + " " + c.list + ": " + std::to_string(n) + " items do not fit " + c.count + " (" +
+                                                  std::to_string(c.width) + " byte" + (c.width > 1 ? "s" : "") + ", at most " +
+                                                  std::to_string((uint64_t{1} << (8 * c.width)) - 1) + ")");
+            }
+            if (n == 0 && !c.keepZero) {
                 if (countAt != SIZE_MAX) b.subs.erase(b.subs.begin() + countAt);
                 return true;
             }
+            if (n == 0 && countAt == SIZE_MAX) return true;
+            // The count's own bytes past its width (if any) stay as they were.
             Bytes raw(static_cast<size_t>(c.width));
+            if (countAt != SIZE_MAX && b.subs[countAt].size > raw.size())
+                raw.assign(b.subs[countAt].data, b.subs[countAt].data + b.subs[countAt].size);
             for (int i = 0; i < c.width; ++i) raw[i] = static_cast<uint8_t>(n >> (8 * i));
             if (countAt != SIZE_MAX) {
                 b.Replace(countAt, std::move(raw));
             } else if (c.required) {
-                b.Insert(first, MakeSig(c.count), std::move(raw));
+                // Where the Creation Kit writes it (PACK: IDLF, IDLC, IDLT, IDLA), never after the list.
+                size_t at = first;
+                std::string why;
+                if (!SlotByOrder(rt, b, MakeSig(c.count), &at, &why) || at > first) at = first;
+                b.Insert(at, MakeSig(c.count), std::move(raw));
             }
         }
         return true;
@@ -835,6 +922,13 @@ struct Editor::Impl {
             target = occ[0];
         }
 
+        // A list's length is the list's: it follows add-item / remove-item / add-sub / remove-sub on its own.
+        for (const CountedList& c : kCounted) {
+            if (AppliesTo(c.rt, rt) && SigIs(fp.sig, c.count) && FindSub(b, c.list) != SIZE_MAX) {
+                if (!force) return Fail("linked_subrecord", sigText + " holds the length of " + c.list + ", which other data depends on: edit the list, or force");
+                Warn(sigText + " now disagrees with the length of " + c.list);
+            }
+        }
         const Value* val = op.Find("value");
         if (const Value* raw = op.Find("raw"); raw && inner.empty()) {
             // Whole subrecord, exact bytes: no catalog involved.
@@ -1020,6 +1114,13 @@ struct Editor::Impl {
         if (!SyncCounts(rt, b, sig)) return false;
         PutRecord(path, WithBody(node, b));
         Changed(formText, "add-sub", SigText(sig), "", after);
+        // An item made of several subrecords needs all of them, or the parallel runs no longer line up.
+        std::string parts;
+        for (const Follower& f : kFollowers)
+            if (f.rt && AppliesTo(f.rt, rt) && SigIs(sig, f.leader)) parts += (parts.empty() ? "" : " ") + std::string(f.follower, 4);
+        if (!parts.empty() && BlockEnd(rt, b.subs, at) == at + 1) {
+            Warn(rt + " " + SigText(sig) + " starts an item that also has " + parts + ": add those right after it (after: \"" + SigText(sig) + "\")");
+        }
         return true;
     }
 
@@ -1145,20 +1246,23 @@ struct Editor::Impl {
             return Fail("ambiguous_field", SigText(sig) + " occurs " + std::to_string(occ.size()) + " times: give occurrence");
         }
         for (const CountedList& c : kCounted) {
-            if (SigIs(sig, c.count) && FindSub(b, c.list) != SIZE_MAX && !force) {
+            if (AppliesTo(c.rt, rt) && SigIs(sig, c.count) && FindSub(b, c.list) != SIZE_MAX && !force) {
                 return Fail("linked_subrecord", SigText(sig) + " holds the length of " + c.list + ": remove the list");
             }
         }
-        std::vector<SubView> oldSubs = b.subs;
-        size_t first = occ[which], last = first + 1;
-        // A leader takes its followers along.
-        const std::string sigT = SigText(sig);
-        while (last < b.subs.size() && IsFollowerOf(b.subs[last].sig, sigT.c_str())) ++last;
+        size_t first = occ[which];
+        // A leader takes its followers along (an effect its conditions, a marker its parts).
+        size_t last = BlockEnd(rt, b.subs, first);
         std::string removed;
-        for (size_t i = first; i < last; ++i) removed += (removed.empty() ? "" : " ") + SigText(b.subs[i].sig);
+        std::vector<Sig> removedSigs;
+        for (size_t i = first; i < last; ++i) {
+            removed += (removed.empty() ? "" : " ") + SigText(b.subs[i].sig);
+            if (std::find(removedSigs.begin(), removedSigs.end(), b.subs[i].sig) == removedSigs.end()) removedSigs.push_back(b.subs[i].sig);
+        }
         std::string before = JsonText(HexOf(b.subs[first].data, b.subs[first].size));
         b.subs.erase(b.subs.begin() + first, b.subs.begin() + last);
-        if (!SyncCounts(rt, b, sig)) return false;
+        for (const Sig& s : removedSigs)
+            if (!SyncCounts(rt, b, s)) return false;
         PutRecord(path, WithBody(node, b));
         Changed(formText, "remove-sub", removed, before, "");
         return true;

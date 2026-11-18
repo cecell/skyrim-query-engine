@@ -1353,6 +1353,154 @@ void TestBoolIsNoNumber() {
     CHECK(Same(f.Out(), in));
 }
 
+void TestPerkCount() {
+    const uint32_t id = 0x01000800;
+    Bytes perk1 = Join({U32Bytes(0x00012345), Bytes{1, 0, 0, 0}});
+    Bytes perk2 = Join({U32Bytes(0x00012346), Bytes{1, 0, 0, 0}});
+    Bytes body = Join({Sub("EDID", Str("Npc")), Sub("PRKZ", U32Bytes(2)), Sub("PRKR", perk1), Sub("PRKR", perk2), Sub("AIDT", Bytes(20, 0))});
+    Fixture f(OneRecord("NPC_", body));
+    OpResult r = f.ed->Apply(Op(R"({"op":"add-sub","form":"Test.esp:000800","sig":"PRKR","raw":"4723010001000000"})"));
+    CHECK(r.ok);
+    CHECK(NumOf(f.Out(), id, "PRKZ") == 3);
+    CHECK(SigsOf(f.Out(), id) == "EDID PRKZ PRKR PRKR PRKR AIDT");
+    r = f.ed->Apply(Op(R"({"op":"remove-sub","form":"Test.esp:000800","sig":"PRKR","occurrence":0})"));
+    CHECK(r.ok);
+    CHECK(NumOf(f.Out(), id, "PRKZ") == 2);
+    r = f.ed->Apply(Op(R"({"op":"remove-sub","form":"Test.esp:000800","sig":"PRKZ"})"));
+    CHECK(!r.ok && r.code == "linked_subrecord");
+    // The first perk brings its count, where the Creation Kit writes it.
+    Fixture g(OneRecord("NPC_", Join({Sub("EDID", Str("Npc")), Sub("AIDT", Bytes(20, 0))})));
+    r = g.ed->Apply(Op(R"({"op":"add-sub","form":"Test.esp:000800","sig":"PRKR","raw":"4723010001000000"})"));
+    CHECK(r.ok);
+    CHECK(SigsOf(g.Out(), id) == "EDID PRKZ PRKR AIDT");
+    CHECK(NumOf(g.Out(), id, "PRKZ") == 1);
+}
+
+void TestCountOverflow() {
+    // A one-byte count holds 255: the 256th item is refused, nothing changes.
+    Bytes ids;
+    for (uint32_t i = 0; i < 255; ++i) U32(&ids, 0x00012000 + i);
+    Bytes idlm = Join({Sub("EDID", Str("Marker")), Sub("IDLF", Bytes{0}), Sub("IDLC", Bytes{255}), Sub("IDLT", Bytes(4, 0)), Sub("IDLA", ids)});
+    Bytes in = OneRecord("IDLM", idlm);
+    Fixture f(in);
+    OpResult r = f.ed->Apply(Op(R"({"op":"add-item","form":"Test.esp:000800","sig":"IDLA","item":"Skyrim.esm:013000"})"));
+    CHECK(!r.ok && r.code == "count_overflow");
+    CHECK(Same(f.Out(), in));
+    Bytes lvli = Join({Sub("EDID", Str("List")), Sub("LVLD", Bytes{0}), Sub("LVLF", Bytes{1}), Sub("LLCT", Bytes{255})});
+    for (uint32_t i = 0; i < 255; ++i) lvli = Join({lvli, Sub("LVLO", Join({Bytes{1, 0, 0, 0}, U32Bytes(0x00012000 + i), Bytes{1, 0, 0, 0}}))});
+    Bytes in2 = OneRecord("LVLI", lvli);
+    Fixture g(in2);
+    r = g.ed->Apply(Op(R"({"op":"add-sub","form":"Test.esp:000800","sig":"LVLO","raw":"010000000030010001000000"})"));
+    CHECK(!r.ok && r.code == "count_overflow");
+    CHECK(Same(g.Out(), in2));
+}
+
+void TestStoryNodeCount() {
+    // SMQN: QNAM counts the NNAM quests, and the Creation Kit always writes it.
+    const uint32_t id = 0x01000800;
+    Bytes body = Join({Sub("EDID", Str("Node")), Sub("QNAM", U32Bytes(2)), Sub("NNAM", U32Bytes(0x00012345)), Sub("NNAM", U32Bytes(0x00012346))});
+    Fixture f(OneRecord("SMQN", body));
+    OpResult r = f.ed->Apply(Op(R"({"op":"remove-sub","form":"Test.esp:000800","sig":"NNAM","occurrence":1})"));
+    CHECK(r.ok);
+    CHECK(NumOf(f.Out(), id, "QNAM") == 1);
+    r = f.ed->Apply(Op(R"({"op":"remove-sub","form":"Test.esp:000800","sig":"NNAM"})"));
+    CHECK(r.ok);
+    CHECK(SigsOf(f.Out(), id) == "EDID QNAM");
+    CHECK(NumOf(f.Out(), id, "QNAM") == 0);
+}
+
+void TestEffectTakesItsConditions() {
+    const uint32_t id = 0x01000800;
+    Bytes body = Join({Sub("EDID", Str("Ench")), Sub("ENIT", Bytes(36, 0)), Sub("EFID", U32Bytes(0x00012345)), Sub("EFIT", Bytes(12, 0)),
+                       Sub("CTDA", Bytes(32, 1)), Sub("CIS1", Str("x")), Sub("EFID", U32Bytes(0x00012346)), Sub("EFIT", Bytes(12, 0)),
+                       Sub("CTDA", Bytes(32, 2))});
+    Fixture f(OneRecord("ENCH", body));
+    OpResult r = f.ed->Apply(Op(R"({"op":"remove-sub","form":"Test.esp:000800","sig":"EFID","occurrence":0})"));
+    CHECK(r.ok);
+    CHECK(SigsOf(f.Out(), id) == "EDID ENIT EFID EFIT CTDA");
+    CHECK(NumOf(f.Out(), id, "EFID") == 0x00012346);
+    CHECK(BytesOf(f.Out(), id, "CTDA") == Bytes(32, 2));
+    Fixture g(OneRecord("ENCH", body));
+    r = g.ed->Apply(Op(R"({"op":"remove-sub","form":"Test.esp:000800","sig":"EFID","occurrence":1})"));
+    CHECK(r.ok);
+    CHECK(SigsOf(g.Out(), id) == "EDID ENIT EFID EFIT CTDA CIS1");
+}
+
+void TestItemsOfSeveralSubrecords() {
+    const uint32_t id = 0x01000800;
+    // A furniture marker is ENAM + NAM0: removing one removes both.
+    Bytes furn = Join({Sub("EDID", Str("Chair")), Sub("ENAM", U32Bytes(0)), Sub("NAM0", U32Bytes(0x00020000)), Sub("ENAM", U32Bytes(1)),
+                       Sub("NAM0", U32Bytes(0x00080000)), Sub("ENAM", U32Bytes(2)), Sub("NAM0", U32Bytes(0x00060000))});
+    Fixture f(OneRecord("FURN", furn));
+    OpResult r = f.ed->Apply(Op(R"({"op":"remove-sub","form":"Test.esp:000800","sig":"ENAM","occurrence":1})"));
+    CHECK(r.ok);
+    CHECK(SigsOf(f.Out(), id) == "EDID ENAM NAM0 ENAM NAM0");
+    CHECK(NumOf(f.Out(), id, "NAM0", 1) == 0x00060000);
+    // A new marker goes after the last one's parts; without its NAM0 that is said.
+    r = f.ed->Apply(Op(R"({"op":"add-sub","form":"Test.esp:000800","sig":"ENAM","raw":"03000000","after":"ENAM"})"));
+    CHECK(r.ok);
+    CHECK(SigsOf(f.Out(), id) == "EDID ENAM NAM0 ENAM NAM0 ENAM");
+    CHECK(HasWarning(r, "NAM0"));
+    // Debris: DATA + MODT per model.
+    Bytes debr = Join({Sub("EDID", Str("Debris")), Sub("DATA", Bytes{10, 'a', 0, 0}), Sub("MODT", Bytes(12, 1)), Sub("DATA", Bytes{20, 'b', 0, 0}),
+                       Sub("MODT", Bytes(12, 2))});
+    Fixture g(OneRecord("DEBR", debr));
+    r = g.ed->Apply(Op(R"({"op":"remove-sub","form":"Test.esp:000800","sig":"DATA","occurrence":0})"));
+    CHECK(r.ok);
+    CHECK(SigsOf(g.Out(), id) == "EDID DATA MODT");
+    CHECK(BytesOf(g.Out(), id, "MODT") == Bytes(12, 2));
+    // A head part's extra part: NAM0 + NAM1.
+    Bytes hdpt = Join({Sub("EDID", Str("Brows")), Sub("NAM0", U32Bytes(0)), Sub("NAM1", Str("a.tri")), Sub("NAM0", U32Bytes(1)), Sub("NAM1", Str("b.tri"))});
+    Fixture h(OneRecord("HDPT", hdpt));
+    r = h.ed->Apply(Op(R"({"op":"remove-sub","form":"Test.esp:000800","sig":"NAM0","occurrence":0})"));
+    CHECK(r.ok);
+    CHECK(SigsOf(h.Out(), id) == "EDID NAM0 NAM1");
+    CHECK(BytesOf(h.Out(), id, "NAM1") == Str("b.tri"));
+}
+
+void TestSetCountRefused() {
+    // A list's length follows the list; setting it alone needs force.
+    Bytes in = SamplePlugin();
+    Fixture f(in);
+    OpResult r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"KSIZ","value":9})"));
+    CHECK(!r.ok && r.code == "linked_subrecord");
+    CHECK(Same(f.Out(), in));
+    r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"KSIZ","value":9,"force":true})"));
+    CHECK(r.ok);
+    CHECK(NumOf(f.Out(), 0x01000800, "KSIZ") == 9);
+}
+
+void TestAddSubAtEndOfRun() {
+    const uint32_t id = 0x01000800;
+    // A new item goes after the last one of its run (and after that item's COED), not before the first.
+    Bytes npc = Join({Sub("EDID", Str("Npc")), Sub("COCT", U32Bytes(2)), Sub("CNTO", Join({U32Bytes(0x00012345), U32Bytes(1)})),
+                      Sub("CNTO", Join({U32Bytes(0x00012346), U32Bytes(1)})), Sub("COED", Bytes(12, 0)), Sub("AIDT", Bytes(20, 0))});
+    Fixture f(OneRecord("NPC_", npc));
+    OpResult r = f.ed->Apply(Op(R"({"op":"add-sub","form":"Test.esp:000800","sig":"CNTO","raw":"4723010001000000"})"));
+    CHECK(r.ok);
+    CHECK(SigsOf(f.Out(), id) == "EDID COCT CNTO CNTO COED CNTO AIDT");
+    CHECK(NumOf(f.Out(), id, "CNTO", 2) == 0x00012347);
+    CHECK(NumOf(f.Out(), id, "COCT") == 3);
+    // after: an item, so past its followers.
+    Fixture g(OneRecord("NPC_", npc));
+    r = g.ed->Apply(Op(R"({"op":"add-sub","form":"Test.esp:000800","sig":"CNTO","raw":"4723010001000000","after":"CNTO"})"));
+    CHECK(r.ok);
+    CHECK(SigsOf(g.Out(), id) == "EDID COCT CNTO CNTO COED CNTO AIDT");
+    // NPC_ spells, shouts and leveled spells are one SPLO run: no position to choose.
+    Bytes spells = Join({Sub("EDID", Str("Npc")), Sub("SPCT", U32Bytes(2)), Sub("SPLO", U32Bytes(0x00012345)), Sub("SPLO", U32Bytes(0x00012346)),
+                         Sub("AIDT", Bytes(20, 0))});
+    Fixture h(OneRecord("NPC_", spells));
+    r = h.ed->Apply(Op(R"({"op":"add-sub","form":"Test.esp:000800","sig":"SPLO","raw":"47230100"})"));
+    CHECK(r.ok);
+    CHECK(SigsOf(h.Out(), id) == "EDID SPCT SPLO SPLO SPLO AIDT");
+    CHECK(NumOf(h.Out(), id, "SPLO", 2) == 0x00012347);
+    CHECK(NumOf(h.Out(), id, "SPCT") == 3);
+    Fixture k(OneRecord("NPC_", Join({Sub("EDID", Str("Npc")), Sub("AIDT", Bytes(20, 0))})));
+    r = k.ed->Apply(Op(R"({"op":"add-sub","form":"Test.esp:000800","sig":"SPLO","raw":"47230100"})"));
+    CHECK(r.ok);
+    CHECK(SigsOf(k.Out(), id) == "EDID SPCT SPLO AIDT");
+}
+
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
@@ -1395,6 +1543,13 @@ int wmain(int argc, wchar_t** argv) {
     TestRebuildEncode();
     TestSaveGuards();
     TestBoolIsNoNumber();
+    TestPerkCount();
+    TestCountOverflow();
+    TestStoryNodeCount();
+    TestEffectTakesItsConditions();
+    TestItemsOfSeveralSubrecords();
+    TestSetCountRefused();
+    TestAddSubAtEndOfRun();
     printf("%d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;
 }
