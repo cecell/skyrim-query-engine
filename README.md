@@ -364,8 +364,8 @@ skqeedit ops                                           the ops and their argumen
 ```
 
 Ops: `set`, `add-sub`, `remove-sub`, `add-item`, `remove-item`, `add-record`,
-`copy-as-override`, `delete-record`, `add-master`, `clean-masters`, `sort-masters`, `set-flags`, `set-header`,
-`apply-map`. They
+`copy-as-override`, `delete-record`, `add-master`, `remove-master`, `clean-masters`, `sort-masters`, `set-flags`,
+`set-header`, `rebuild-onam`, `apply-map`. They
 are JSON objects, so a script, the CLI and a later UI share one path (`Editor::Apply`
 in `src/edit/ops.h`, with undo, redo and structured results).
 
@@ -398,7 +398,12 @@ in `src/edit/ops.h`, with undo, redo and structured results).
   ESM flag (the ESL flag alone doesn't count), and every master before the plugins that depend on it. `add-master`,
   `copy-as-override` and `sort-masters` read the masters' own files from `--data` to place them, and refuse when
   no position keeps the rules; `--load-order <plugins.txt>` orders the masters that don't depend on one another.
-  `clean-masters` drops masters nothing points at.
+  `clean-masters` drops masters nothing points at. A plugin of the masters group can't take an `.esp` without the
+  ESM flag as a master (`not_a_master`), and a HEDR 0.94 plugin takes no masters (`le_format`).
+- **`remove-master`** removes one master and moves the indexes above it down; it is refused while anything points
+  at it (`master_in_use`, with the records and groups in `uses`). With `"redirect":"Other.esm"` every FormID of
+  it first points at the same object ID in that master (already listed, or added by the rules above); with
+  `--data` each form must exist there as the same record type, unless forced.
 - **FormID maps (`apply-map`):** a map document (old ID to new ID for every record of a renumbered plugin, as JSON
   or CSV) applied to the plugin itself renumbers its records and sets `HEDR`'s next object ID after the last new ID
   (at least 0x800, past any ID a record already holds); applied to a plugin that has it as a master, it points every
@@ -424,7 +429,11 @@ in `src/edit/ops.h`, with undo, redo and structured results).
   op unless forced.
 - **The header stays as it was** except what the op is about: `HEDR` version is never
   raised unasked, the count and next object ID change only on structural ops, `ONAM` and
-  `INCC` follow only where the plugin keeps them.
+  `INCC` follow only where the plugin keeps them. `ONAM` lists the overrides of temporary placed references (`REFR`
+  and `ACHR` alike), `LAND` and `NAVM`, sorted; `rebuild-onam` makes it again from the records. `set-header`
+  takes `author`, `description` (no NUL inside), `version` (1.71, 1.70 or 0.94; 1.70 refused while an own object ID
+  or a reference into a master other than Skyrim.esm is below 0x800, and no conversion to or from 0.94), `esm`,
+  `esl` and `nextObjectId` (not at or below an object ID in use unless forced); any other key is refused.
 - **Saving** goes to a temp file, re-reads it, then renames. It refuses the input itself
   (by file ID, so a hard link counts), any `Skyrim Special Edition\Data` folder, and an
   existing file without `--overwrite`.
