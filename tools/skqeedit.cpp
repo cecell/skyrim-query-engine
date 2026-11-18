@@ -970,6 +970,41 @@ int CmdOneOp(const std::wstring& opName, const std::vector<std::wstring>& args) 
     return RunOps(plugin, {op}, o);
 }
 
+// skqeedit tree: the group and record skeleton, one line each, from the editor's own reading of the file.
+void PrintTree(const Node& n, int depth) {
+    for (const auto& c : n.children) {
+        std::string pad(static_cast<size_t>(depth) * 2, ' ');
+        if (c->isGroup) {
+            uint32_t t = c->groupType(), l = c->groupLabel();
+            char label[32];
+            if (t == 0) snprintf(label, sizeof(label), "%.4s", reinterpret_cast<const char*>(c->header.data() + 8));
+            else if (t == 2 || t == 3) snprintf(label, sizeof(label), "%d", static_cast<int32_t>(l));
+            else if (t == 4 || t == 5) snprintf(label, sizeof(label), "%d,%d", static_cast<int16_t>(l >> 16), static_cast<int16_t>(l & 0xFFFF));
+            else snprintf(label, sizeof(label), "%08X", l);
+            printf("%sGRUP %u %s\n", pad.c_str(), t, label);
+            PrintTree(*c, depth + 1);
+        } else {
+            printf("%s%.4s %08X flags=%08X v%u vc=%08X/%04X\n", pad.c_str(), reinterpret_cast<const char*>(c->header.data()), c->formId(), c->flags(),
+                   c->formVersion(), c->U32At(16), c->U16At(22));
+        }
+    }
+}
+
+int CmdTree(const std::vector<std::wstring>& args) {
+    if (args.size() != 1) {
+        fprintf(stderr, "usage: skqeedit tree <plugin>\n");
+        return 2;
+    }
+    std::string err;
+    auto doc = Document::Open(args[0], &err);
+    if (!doc) {
+        fprintf(stderr, "%s: %s\n", Narrow(args[0]).c_str(), err.c_str());
+        return 2;
+    }
+    PrintTree(doc->root(), 0);
+    return 0;
+}
+
 int CmdShow(const std::vector<std::wstring>& args) {
     std::wstring plugin;
     std::string form = "TES4";
@@ -1006,6 +1041,9 @@ was not asked to change as it was.
       like a number. Numbers and JSON parse as JSON.
   skqeedit show <plugin> [--form F]
       A record (default TES4): every value, its path, byte offset and size.
+  skqeedit tree <plugin>
+      Groups and records, one line each: group type and label; record type,
+      stored FormID, flags, form version and the header's version-control bytes.
   skqeedit ops
       The ops and their arguments: set, add-sub, remove-sub, add-item,
       remove-item, add-record, copy-as-override, copy-as-new, duplicate,
@@ -1154,6 +1192,7 @@ int wmain(int argc, wchar_t** argv) {
     if (cmd == L"rebuild") return CmdRebuild(args);
     if (cmd == L"apply") return CmdApply(args);
     if (cmd == L"show") return CmdShow(args);
+    if (cmd == L"tree") return CmdTree(args);
     if (cmd == L"ops") {
         puts(OpHelp());
         return 0;
