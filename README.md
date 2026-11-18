@@ -366,7 +366,8 @@ skqeedit tree X.esp                                    groups and record headers
 Ops: `set`, `add-sub`, `remove-sub`, `add-item`, `remove-item`, `add-record`,
 `copy-as-override`, `copy-as-new`, `duplicate`, `change-formid`, `delete-record`, `remove-override`, `add-master`,
 `remove-master`, `clean-masters`, `sort-masters`, `set-flags`, `move-ref`, `set-header`, `refresh-header`, `rebuild-onam`,
-`apply-map`, `compact-light`, `renumber`, `upgrade-le`. They
+`apply-map`, `compact-light`, `renumber`, `upgrade-le`, `localize`,
+`delocalize`. They
 are JSON objects, so a script, the CLI and a later UI share one path (`Editor::Apply`
 in `src/edit/ops.h`, with undo, redo and structured results).
 
@@ -382,8 +383,7 @@ in `src/edit/ops.h`, with undo, redo and structured results).
   read from `--data`; without it, a warning), of the kind the field holds where that is known (`ETYP`: `EQUP`).
 - **Refused rather than guessed:** a change of a value later data depends on (a union's key, a
   count) that gives that data another layout, a field whose catalog layout is an open question (`data/catalog_open.csv`),
-  text on a localized plugin, object IDs a light plugin or a `HEDR` below 1.71 can't
-  hold. `force` accepts the ones that can be accepted. `"raw":"<hex>"` replaces a whole
+  object IDs a light plugin or a `HEDR` below 1.71 can't hold. `force` accepts the ones that can be accepted. `"raw":"<hex>"` replaces a whole
   subrecord with no catalog involved.
 - **New subrecords** go where the Creation Kit writes them (`data/field_order.csv`, from
   the CK's machine code), a new list item after the last one of its run; nothing already there moves. A list's
@@ -407,14 +407,16 @@ in `src/edit/ops.h`, with undo, redo and structured results).
 - **`copy-as-override`** brings the group chain and parent records, keeps the stored
   bytes where the two plugins' master lists agree, remaps FormIDs where they don't, adds
   masters as needed, and turns a localized source's text into inline text for a plugin
-  that isn't localized (from its strings, loose or in a BSA).
+  that isn't localized (from its strings, loose or in a BSA). Into a localized plugin, each
+  text field gets a new string ID in that plugin's own tables, holding the source's text.
 - **New forms from existing records:** `copy-as-new` copies a record from another plugin as a new form of the target,
   at its next free object ID (the light and `HEDR` rules of `add-record`), remapped and with masters added as
   `copy-as-override` does; a placed reference or an INFO goes into an override of its cell or topic, an interior cell
   into the block of its new ID. `duplicate` does the same inside one plugin, into the record's own group. The bytes,
   flags, form version and record header are the source's. The editor ID is kept unless `edid` gives one, and refused
   when a record of the plugin already has it (so a duplicate of a named record always needs one). Not for LAND, NAVM,
-  NAVI, exterior cells or deleted records.
+  NAVI, exterior cells or deleted records. Into a localized plugin, both give each text field a new string ID holding
+  the source's text, as `copy-as-override` does.
 - **`change-formid`** gives one of the plugin's own records a new object ID: every FormID and group label pointing at
   it follows, an interior cell moves to the block of its new ID, `HEDR`'s next object ID stays past it. Like
   `apply-map` it writes a FormID map document (below), so plugins that depend on it can follow with `apply-map`;
@@ -425,6 +427,22 @@ in `src/edit/ops.h`, with undo, redo and structured results).
   the plugin points at it; otherwise it is refused with the list of records that do. With `withChildren`, the same
   holds for every own record in the child group: references from inside the removed group don't count, any other
   refuses it, listed as `referencer -> target`.
+- **Localized text** (TES4 flag 0x80): `set` and `add-sub` take text for a text field and
+  write it to the plugin's string tables, in the table the catalog names for the field
+  (`STRINGS`, `DLSTRINGS` or `ILSTRINGS`). An entry no other field shares is changed in
+  place; otherwise the field gets a new ID, one above the highest ID in the language's
+  three tables. Save writes that language's three tables beside the output, in its
+  `Strings` folder and named after it, every other entry kept byte for byte; other
+  languages, the input's tables and archives are never written. A number (or
+  `[LSTRING:0x..]`) sets the ID itself, and must have text in the field's own table.
+  Refused rather than guessed: empty text, no tables while the plugin holds string IDs,
+  a damaged table, an ID listed twice with different text. `localize` and `delocalize`
+  turn a plain plugin's inline text into tables and back, all or nothing.
+- **Damaged localized plugins:** text written inline under the localized flag (a text
+  subrecord that is not a 4-byte ID, or four bytes of text that are no ID of its table)
+  is what a Creation Kit save of a localized plugin leaves. `skqeedit selfcheck` reports
+  it, and the editor refuses ops on such a plugin (`force` lets ops that touch no text
+  through).
 - **Masters follow the load order rules:** every `.esm`, `.esl` or ESM-flagged plugin before every `.esp` without the
   ESM flag (the ESL flag alone doesn't count), and every master before the plugins that depend on it. `add-master`,
   `copy-as-override` and `sort-masters` read the masters' own files from `--data` to place them, and refuse when

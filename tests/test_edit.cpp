@@ -10,6 +10,7 @@
 #include <fstream>
 #include <functional>
 #include <iterator>
+#include <map>
 #include <set>
 #include <string>
 #include <vector>
@@ -2653,14 +2654,27 @@ void TestCompressedEdit() {
 }
 
 void TestLocalized() {
+    // A localized plugin read from memory has no string tables: text and IDs can't be checked, so both are refused.
     Bytes weap = Join({Sub("EDID", Str("A")), Sub("FULL", Bytes{5, 0, 0, 0})});
     Bytes in = Join({Rec("TES4", 0x80, 0, Join({Sub("HEDR", Hedr(1.71f, 2, 0x900))})),
                      Group(Label("WEAP"), 0, Rec("WEAP", 0, 0x00000800, weap))});
     Fixture f(in);
     OpResult r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"FULL","value":"Text"})"));
-    CHECK(!r.ok && r.code == "bad_value");
+    CHECK(!r.ok && r.code == "strings_missing");
     r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"FULL","value":7})"));
+    CHECK(!r.ok && r.code == "string_dangling");
+    r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"FULL","value":7,"force":true})"));
     CHECK(r.ok);
+    CHECK(Same(f.Out(), in) == false);
+    // A plugin that isn't localized holds text: a string ID is refused (it would be written as the text "[LSTRING:..]").
+    Fixture p(SamplePlugin());
+    r = p.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"FULL","value":5})"));
+    CHECK(!r.ok && r.code == "bad_value" && r.message.find("not localized") != std::string::npos);
+    r = p.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"FULL","value":"[LSTRING:0x00000005]"})"));
+    CHECK(!r.ok && r.code == "bad_value");
+    r = p.ed->Apply(Op(R"({"op":"add-sub","form":"Test.esp:000800","sig":"DESC","value":5})"));
+    CHECK(!r.ok && r.code == "bad_value");
+    CHECK(p.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"FULL","value":"5"})")).ok);
 }
 
 void TestDependency() {
@@ -5537,6 +5551,779 @@ void TestEditorIdOneRule() {
     CHECK(!r.ok && r.code == "gmst_edid");
 }
 
+// ---- localized text ------------------------------------------------------------
+
+// A strings file built here, independently of the editor's writer: the directory
+// and the texts in the order given.
+Bytes Table(int c, std::initializer_list<std::pair<uint32_t, std::string>> entries) {
+    Bytes dir, blob;
+    for (const auto& [id, text] : entries) {
+        U32(&dir, id);
+        U32(&dir, static_cast<uint32_t>(blob.size()));
+        if (c) U32(&blob, static_cast<uint32_t>(text.size() + 1));
+        blob.insert(blob.end(), text.begin(), text.end());
+        blob.push_back(0);
+    }
+    Bytes out;
+    U32(&out, static_cast<uint32_t>(entries.size()));
+    U32(&out, static_cast<uint32_t>(blob.size()));
+    out.insert(out.end(), dir.begin(), dir.end());
+    out.insert(out.end(), blob.begin(), blob.end());
+    return out;
+}
+
+Bytes Id(uint32_t id) {
+    Bytes b;
+    U32(&b, id);
+    return b;
+}
+
+// L.esp: BOOK 801 "B" (FULL 2, DESC 3), MISC 800 "Ring" (FULL 1), MISC 802 "C" (no FULL).
+Bytes LocPlugin(uint32_t flags = 0x80, const Bytes& ringFull = Id(1)) {
+    Bytes book = Join({Sub("EDID", Str("B")), Sub("FULL", Id(2)), Sub("DESC", Id(3))});
+    Bytes ring = Join({Sub("EDID", Str("Ring")), Sub("FULL", ringFull), Sub("DATA", Bytes{1, 0, 0, 0, 0, 0, 0, 0x3F})});
+    Bytes c = Join({Sub("EDID", Str("C")), Sub("DATA", Bytes{1, 0, 0, 0, 0, 0, 0, 0x3F})});
+    Bytes tes4 = Join({Sub("HEDR", Hedr(1.71f, 5, 0x803)), Sub("CNAM", Str("me")), Sub("INTV", Bytes{1, 0, 0, 0})});
+    return Join({Rec("TES4", flags, 0, tes4), Group(Label("BOOK"), 0, Rec("BOOK", 0, 0x00000801, book)),
+                 Group(Label("MISC"), 0, Join({Rec("MISC", 0, 0x00000800, ring), Rec("MISC", 0, 0x00000802, c)}))});
+}
+
+struct LocDir {
+    std::filesystem::path root, in, out;
+    explicit LocDir(const wchar_t* name) {
+        root = std::filesystem::temp_directory_path() / name;
+        std::error_code ec;
+        std::filesystem::remove_all(root, ec);
+        in = root / L"in";
+        out = root / L"out";
+        std::filesystem::create_directories(in / L"Strings");
+        std::filesystem::create_directories(out);
+    }
+    ~LocDir() {
+        std::error_code ec;
+        std::filesystem::remove_all(root, ec);
+    }
+    void Tables(const char* base, const char* lang, const Bytes& s, const Bytes& dl, const Bytes& il, bool writeIl = true) {
+        std::string b = std::string(base) + "_" + lang;
+        WriteBytes(in / L"Strings" / std::filesystem::u8path(b + ".STRINGS"), s);
+        WriteBytes(in / L"Strings" / std::filesystem::u8path(b + ".DLSTRINGS"), dl);
+        if (writeIl) WriteBytes(in / L"Strings" / std::filesystem::u8path(b + ".ILSTRINGS"), il);
+    }
+    Bytes OutTable(const char* file) { return ReadBytes(out / L"Strings" / std::filesystem::u8path(file)); }
+    bool OutHas(const char* file) { return std::filesystem::exists(out / L"Strings" / std::filesystem::u8path(file)); }
+};
+
+uint32_t SubId(const Bytes& plugin, uint32_t form, const char* sig) {
+    std::string err;
+    auto doc = Document::FromMemory(plugin.data(), plugin.size(), "L.esp", &err);
+    if (!doc) return 0xDEADBEEF;
+    const auto* paths = doc->Find(form);
+    if (!paths || paths->empty()) return 0xDEADBEEF;
+    const Node* n = doc->At((*paths)[0]);
+    Bytes scratch;
+    const uint8_t* body;
+    size_t size;
+    if (!Document::PlainBody(*n, &scratch, &body, &size)) return 0xDEADBEEF;
+    ParsedBody pb = ParseBody(body, size);
+    for (const SubView& s : pb.subs)
+        if (std::memcmp(s.sig.data(), sig, 4) == 0) return s.size == 4 ? (s.data[0] | s.data[1] << 8 | s.data[2] << 16 | static_cast<uint32_t>(s.data[3]) << 24) : 0xDEADBEEF;
+    return 0xFFFFFFFE;  // none
+}
+
+Bytes SubBytes(const Bytes& plugin, uint32_t form, const char* sig) {
+    std::string err;
+    auto doc = Document::FromMemory(plugin.data(), plugin.size(), "L.esp", &err);
+    if (!doc) return {};
+    const auto* paths = doc->Find(form);
+    if (!paths || paths->empty()) return {};
+    Bytes scratch;
+    const uint8_t* body;
+    size_t size;
+    if (!Document::PlainBody(*doc->At((*paths)[0]), &scratch, &body, &size)) return {};
+    ParsedBody pb = ParseBody(body, size);
+    for (const SubView& s : pb.subs)
+        if (std::memcmp(s.sig.data(), sig, 4) == 0) return Bytes(s.data, s.data + s.size);
+    return {};
+}
+
+void TestStringFiles() {
+    // The writer: directory sorted by ID, one text per entry, lengths with the NUL.
+    std::map<uint32_t, std::string> m{{5, "x5"}, {1, "Alpha"}};
+    Bytes w = WriteStringFile(0, m);
+    // count 2, data 9; (1,0) (5,6); "Alpha\0x5\0"
+    Bytes want{2, 0, 0, 0, 9, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0, 6, 0, 0, 0, 'A', 'l', 'p', 'h', 'a', 0, 'x', '5', 0};
+    CHECK(w == want);
+    CHECK(WriteStringFile(1, {{3, "dl3"}}) == (Bytes{1, 0, 0, 0, 8, 0, 0, 0, 3, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 'd', 'l', '3', 0}));
+    CHECK(WriteStringFile(2, {}) == (Bytes{0, 0, 0, 0, 0, 0, 0, 0}));
+    // Read back, raw bytes kept (cp1252 E9, UTF-8 C3 A9).
+    StringFile f;
+    Bytes t = Table(0, {{1, "caf\xE9"}, {2, "caf\xC3\xA9"}});
+    CHECK(ParseStringFile(0, t.data(), t.size(), &f));
+    CHECK(f.raw.size() == 2 && f.raw[1] == "caf\xE9" && f.raw[2] == "caf\xC3\xA9" && f.damage.empty());
+    CHECK(WriteStringFile(0, f.raw) == t);
+    // Duplicate IDs: the same text is harmless; different text is a conflict nobody reads.
+    StringFile d;
+    Bytes dup = Table(0, {{1, "Dup first"}, {1, "Dup second"}, {2, "Same"}, {2, "Same"}});
+    CHECK(ParseStringFile(0, dup.data(), dup.size(), &d));
+    CHECK(d.duplicates == 2 && d.conflicts.size() == 1 && d.conflicts.count(1));
+    StringTables st;
+    CHECK(st.Parse(0, dup.data(), dup.size()));
+    CHECK(st.Find(1, "strings") == nullptr);
+    CHECK(st.Find(2, "strings") && *st.Find(2, "strings") == "Same");
+    // Each field reads its own table only: an ID only in the DLSTRINGS is no text for a FULL.
+    StringTables own;
+    Bytes dl = Table(1, {{1, "Only in DL"}});
+    CHECK(own.Parse(1, dl.data(), dl.size()));
+    CHECK(own.Find(1, "strings") == nullptr);
+    CHECK(own.Find(1, "dlstrings") && *own.Find(1, "dlstrings") == "Only in DL");
+    // Damage is named: an offset past the data, sizes past the file.
+    StringFile bad;
+    Bytes past;
+    U32(&past, 1);
+    U32(&past, 2);
+    U32(&past, 1);
+    U32(&past, 50);
+    past.push_back('x');
+    past.push_back(0);
+    CHECK(ParseStringFile(0, past.data(), past.size(), &bad));
+    CHECK(bad.raw.empty() && bad.damage.find("past the data") != std::string::npos);
+    StringFile cut;
+    CHECK(!ParseStringFile(0, past.data(), past.size() - 1, &cut));
+    CHECK(cut.damage.find("past the end") != std::string::npos);
+    // A STRINGS entry without its NUL reads to the end of the data (tolerated).
+    Bytes nonul;
+    U32(&nonul, 1);
+    U32(&nonul, 2);
+    U32(&nonul, 7);
+    U32(&nonul, 0);
+    nonul.push_back('h');
+    nonul.push_back('i');
+    StringFile nn;
+    CHECK(ParseStringFile(0, nonul.data(), nonul.size(), &nn) && nn.raw[7] == "hi" && nn.damage.empty());
+}
+
+void TestLocalizedEdit() {
+    LocDir d(L"skqeedit_tests_loc_edit");
+    Bytes in = LocPlugin();
+    WriteBytes(d.in / L"L.esp", in);
+    Bytes strings = Table(0, {{1, "Ring"}, {2, "Book"}});
+    Bytes dl = Table(1, {{3, "Desc"}});
+    Bytes il = Table(2, {});
+    d.Tables("L", "english", strings, dl, il);
+    {
+        FileFixture f(d.in / L"L.esp");
+        // In place: the record keeps its ID, the entry changes.
+        OpResult r = f.ed->Apply(Op(R"({"op":"set","form":"L.esp:000800","field":"FULL","value":"New Ring"})"));
+        CHECK(r.ok);
+        CHECK(r.changes.size() == 1 && r.changes[0].before == "\"Ring\"" && r.changes[0].after == "\"New Ring\"");
+        // The same text again changes nothing.
+        r = f.ed->Apply(Op(R"({"op":"set","form":"L.esp:000800","field":"FULL","value":"New Ring"})"));
+        CHECK(r.ok && r.changes.size() == 1 && r.changes[0].what == "unchanged");
+        // A field with no subrecord: a new ID above the highest in all three tables (3).
+        r = f.ed->Apply(Op(R"({"op":"add-sub","form":"L.esp:000802","sig":"FULL","value":"Bee"})"));
+        CHECK(r.ok);
+        // A description: DLSTRINGS, with CR LF kept.
+        r = f.ed->Apply(Op(R"({"op":"set","form":"L.esp:000801","field":"DESC","value":"Line one\r\nLine two"})"));
+        CHECK(r.ok);
+        // Empty text under the flag is not settled: refused, ID 0 is the way.
+        r = f.ed->Apply(Op(R"({"op":"set","form":"L.esp:000801","field":"FULL","value":""})"));
+        CHECK(!r.ok && r.code == "empty_text");
+        r = f.ed->Apply(Op(R"({"op":"add-sub","form":"L.esp:000801","sig":"FULL","value":"","after":"DESC"})"));
+        CHECK(!r.ok && r.code == "empty_text");
+        // A language the game doesn't have.
+        r = f.ed->Apply(Op(R"({"op":"set","form":"L.esp:000800","field":"FULL","value":"x","language":"klingon"})"));
+        CHECK(!r.ok && r.code == "bad_language");
+        CHECK(f.ed->TableOutputs((d.out / L"L.esp").wstring()).size() == 3);
+        SaveOptions so;
+        std::string why;
+        CHECK(f.ed->Save((d.out / L"L.esp").wstring(), so, &why));
+        // Plugin: only MISC 802 gained FULL = 4.
+        Bytes out = ReadBytes(d.out / L"L.esp");
+        CHECK(SubId(out, 0x800, "FULL") == 1);
+        CHECK(SubId(out, 0x802, "FULL") == 4);
+        CHECK(SubId(out, 0x801, "DESC") == 3);
+        // Every table byte for byte.
+        CHECK(d.OutTable("L_english.STRINGS") == Table(0, {{1, "New Ring"}, {2, "Book"}, {4, "Bee"}}));
+        CHECK(d.OutTable("L_english.DLSTRINGS") == Table(1, {{3, "Line one\r\nLine two"}}));
+        CHECK(d.OutTable("L_english.ILSTRINGS") == il);
+        // The output's tables exist now: a second save is refused without overwrite.
+        CHECK(!f.ed->Save((d.out / L"L.esp").wstring(), so, &why));
+        // Nothing was written into the input's tables.
+        CHECK(ReadBytes(d.in / L"Strings" / L"L_english.STRINGS") == strings);
+    }
+    {
+        // Undo restores the tables with the record; redo brings them back.
+        FileFixture f(d.in / L"L.esp");
+        CHECK(f.ed->Apply(Op(R"({"op":"set","form":"L.esp:000800","field":"FULL","value":"Undone"})")).ok);
+        CHECK(f.ed->Dirty());
+        CHECK(f.ed->Undo());
+        CHECK(!f.ed->Dirty());
+        CHECK(f.ed->TableOutputs((d.out / L"U.esp").wstring()).empty());
+        CHECK(f.ed->Redo());
+        CHECK(f.ed->Dirty());
+        SaveOptions so;
+        std::string why;
+        // Saved under another name: the tables follow the output's name, holding every entry.
+        CHECK(f.ed->Save((d.out / L"Renamed.esp").wstring(), so, &why));
+        CHECK(d.OutTable("Renamed_english.STRINGS") == Table(0, {{1, "Undone"}, {2, "Book"}}));
+        CHECK(d.OutTable("Renamed_english.DLSTRINGS") == dl);
+        CHECK(!f.ed->Dirty());
+    }
+    {
+        // Raw IDs: one in the field's own table, else refused (S3).
+        FileFixture f(d.in / L"L.esp");
+        CHECK(f.ed->Apply(Op(R"({"op":"set","form":"L.esp:000800","field":"FULL","value":2})")).ok);
+        OpResult r = f.ed->Apply(Op(R"({"op":"set","form":"L.esp:000800","field":"FULL","value":999})"));
+        CHECK(!r.ok && r.code == "string_dangling" && r.message.find("in no english table") != std::string::npos);
+        r = f.ed->Apply(Op(R"({"op":"set","form":"L.esp:000800","field":"FULL","value":"[LSTRING:0x00000003]"})"));
+        CHECK(!r.ok && r.code == "string_dangling" && r.message.find("only in the DLSTRINGS") != std::string::npos);
+        r = f.ed->Apply(Op(R"({"op":"set","form":"L.esp:000801","field":"DESC","value":1})"));
+        CHECK(!r.ok && r.code == "string_dangling");
+        r = f.ed->Apply(Op(R"({"op":"add-sub","form":"L.esp:000802","sig":"FULL","value":3})"));
+        CHECK(!r.ok && r.code == "string_dangling");
+        r = f.ed->Apply(Op(R"({"op":"set","form":"L.esp:000800","field":"FULL","value":999,"force":true})"));
+        CHECK(r.ok && !r.warnings.empty());
+        CHECK(f.ed->Apply(Op(R"({"op":"set","form":"L.esp:000800","field":"FULL","value":0})")).ok);
+        // A whole-subrecord raw of another size is refused under the flag.
+        r = f.ed->Apply(Op(R"({"op":"set","form":"L.esp:000800","field":"FULL","raw":"52696E6700"})"));
+        CHECK(!r.ok && r.code == "localized_damage");
+        // No table was changed by any of this.
+        CHECK(f.ed->TableOutputs((d.out / L"R.esp").wstring()).empty());
+        // The ID index follows the ops: MISC now holds 2 like BOOK, so its text edit takes a new ID (4)...
+        CHECK(f.ed->Apply(Op(R"({"op":"set","form":"L.esp:000800","field":"FULL","value":2})")).ok);
+        r = f.ed->Apply(Op(R"({"op":"set","form":"L.esp:000800","field":"FULL","value":"Mine"})"));
+        CHECK(r.ok && HasText(r.warnings, "shared"));
+        // ...and BOOK, alone on 2 again, is edited in place; a new field after that takes 5.
+        r = f.ed->Apply(Op(R"({"op":"set","form":"L.esp:000801","field":"FULL","value":"Book 2"})"));
+        CHECK(r.ok && r.changes.size() == 1);
+        CHECK(f.ed->Apply(Op(R"({"op":"add-sub","form":"L.esp:000802","sig":"FULL","value":"Five"})")).ok);
+        SaveOptions so;
+        std::string why;
+        CHECK(f.ed->Save((d.out / L"Ix.esp").wstring(), so, &why));
+        Bytes out = ReadBytes(d.out / L"Ix.esp");
+        CHECK(SubId(out, 0x800, "FULL") == 4 && SubId(out, 0x801, "FULL") == 2 && SubId(out, 0x802, "FULL") == 5);
+        CHECK(d.OutTable("Ix_english.STRINGS") == Table(0, {{1, "Ring"}, {2, "Book 2"}, {4, "Mine"}, {5, "Five"}}));
+    }
+    {
+        // A shared ID: the edited field gets a new ID, the other keeps the old text.
+        LocDir s(L"skqeedit_tests_loc_shared");
+        WriteBytes(s.in / L"L.esp", LocPlugin(0x80, Id(2)));
+        s.Tables("L", "english", strings, dl, il);
+        FileFixture f(s.in / L"L.esp");
+        OpResult r = f.ed->Apply(Op(R"({"op":"set","form":"L.esp:000800","field":"FULL","value":"Only Ring"})"));
+        CHECK(r.ok && HasText(r.warnings, "shared"));
+        // string_id keep: in place for every holder; new: a new ID though nobody shares it.
+        r = f.ed->Apply(Op(R"({"op":"set","form":"L.esp:000801","field":"DESC","value":"D2","string_id":"new"})"));
+        CHECK(r.ok);
+        SaveOptions so;
+        std::string why;
+        CHECK(f.ed->Save((s.out / L"L.esp").wstring(), so, &why));
+        Bytes out = ReadBytes(s.out / L"L.esp");
+        CHECK(SubId(out, 0x800, "FULL") == 4);
+        CHECK(SubId(out, 0x801, "FULL") == 2);
+        CHECK(SubId(out, 0x801, "DESC") == 5);
+        // The old DESC entry 3 stays (orphan entries are kept).
+        CHECK(s.OutTable("L_english.STRINGS") == Table(0, {{1, "Ring"}, {2, "Book"}, {4, "Only Ring"}}));
+        CHECK(s.OutTable("L_english.DLSTRINGS") == Table(1, {{3, "Desc"}, {5, "D2"}}));
+    }
+    {
+        // Other languages are never written; the edit warns that they go stale.
+        LocDir s(L"skqeedit_tests_loc_lang");
+        WriteBytes(s.in / L"L.esp", LocPlugin());
+        s.Tables("L", "english", strings, dl, il);
+        Bytes fr = Table(0, {{1, "Anneau"}, {2, "Livre"}});
+        WriteBytes(s.in / L"Strings" / L"L_french.STRINGS", fr);
+        FileFixture f(s.in / L"L.esp");
+        OpResult r = f.ed->Apply(Op(R"({"op":"set","form":"L.esp:000800","field":"FULL","value":"Ring 2"})"));
+        CHECK(r.ok && HasText(r.warnings, "french"));
+        // French by name: its own tables, read and written.
+        r = f.ed->Apply(Op(R"({"op":"set","form":"L.esp:000801","field":"FULL","value":"Le Livre","language":"French"})"));
+        CHECK(r.ok);
+        SaveOptions so;
+        std::string why;
+        CHECK(f.ed->Save((s.out / L"L.esp").wstring(), so, &why));
+        CHECK(s.OutTable("L_english.STRINGS") == Table(0, {{1, "Ring 2"}, {2, "Book"}}));
+        CHECK(s.OutTable("L_french.STRINGS") == Table(0, {{1, "Anneau"}, {2, "Le Livre"}}));
+        // French had no DLSTRINGS / ILSTRINGS: written empty beside it.
+        CHECK(s.OutTable("L_french.DLSTRINGS") == Table(1, {}));
+        CHECK(ReadBytes(s.in / L"Strings" / L"L_french.STRINGS") == fr);
+    }
+    {
+        // A requested language with no tables, while the plugin has IDs: refused, naming what exists.
+        FileFixture f(d.in / L"L.esp");
+        OpResult r = f.ed->Apply(Op(R"({"op":"set","form":"L.esp:000800","field":"FULL","value":"x","language":"german"})"));
+        CHECK(!r.ok && r.code == "strings_missing" && r.message.find("english") != std::string::npos);
+    }
+    {
+        // No tables at all and IDs in the plugin: new tables would lose every other text.
+        LocDir s(L"skqeedit_tests_loc_none");
+        WriteBytes(s.in / L"L.esp", LocPlugin());
+        FileFixture f(s.in / L"L.esp");
+        OpResult r = f.ed->Apply(Op(R"({"op":"set","form":"L.esp:000800","field":"FULL","value":"x"})"));
+        CHECK(!r.ok && r.code == "strings_missing");
+        r = f.ed->Apply(Op(R"({"op":"set","form":"L.esp:000800","field":"FULL","value":2})"));
+        CHECK(!r.ok && r.code == "string_dangling" && r.message.find("not checkable") != std::string::npos);
+    }
+    {
+        // A plugin with no string ID and no tables: its first text makes the tables.
+        LocDir s(L"skqeedit_tests_loc_fresh");
+        Bytes c = Join({Sub("EDID", Str("C")), Sub("DATA", Bytes{1, 0, 0, 0, 0, 0, 0, 0x3F})});
+        Bytes plugin = Join({Rec("TES4", 0x80, 0, Sub("HEDR", Hedr(1.71f, 2, 0x801))), Group(Label("MISC"), 0, Rec("MISC", 0, 0x00000800, c))});
+        WriteBytes(s.in / L"N.esp", plugin);
+        FileFixture f(s.in / L"N.esp");
+        CHECK(f.ed->Apply(Op(R"({"op":"add-sub","form":"N.esp:000800","sig":"FULL","value":"First"})")).ok);
+        CHECK(f.ed->Apply(Op(R"({"op":"set","form":"N.esp:000800","field":"FULL","value":"First!"})")).ok);
+        SaveOptions so;
+        std::string why;
+        CHECK(f.ed->Save((s.out / L"N.esp").wstring(), so, &why));
+        CHECK(s.OutTable("N_english.STRINGS") == Table(0, {{1, "First!"}}));
+        CHECK(s.OutTable("N_english.DLSTRINGS") == Table(1, {}));
+        CHECK(s.OutTable("N_english.ILSTRINGS") == Table(2, {}));
+    }
+    {
+        // Numbering: 0xFFFFFFFF in a table doesn't count; past 0xFFFFFFFE there is no ID.
+        LocDir s(L"skqeedit_tests_loc_wrap");
+        WriteBytes(s.in / L"L.esp", LocPlugin());
+        s.Tables("L", "english", Table(0, {{1, "Ring"}, {2, "Book"}, {0xFFFFFFFF, "z"}}), dl, il);
+        FileFixture f(s.in / L"L.esp");
+        CHECK(f.ed->Apply(Op(R"({"op":"add-sub","form":"L.esp:000802","sig":"FULL","value":"Bee"})")).ok);
+        SaveOptions so;
+        std::string why;
+        CHECK(f.ed->Save((s.out / L"L.esp").wstring(), so, &why));
+        CHECK(SubId(ReadBytes(s.out / L"L.esp"), 0x802, "FULL") == 4);
+        CHECK(s.OutTable("L_english.STRINGS") == Table(0, {{1, "Ring"}, {2, "Book"}, {4, "Bee"}, {0xFFFFFFFF, "z"}}));
+        LocDir t(L"skqeedit_tests_loc_full");
+        WriteBytes(t.in / L"L.esp", LocPlugin());
+        t.Tables("L", "english", Table(0, {{1, "Ring"}, {2, "Book"}, {0xFFFFFFFE, "y"}}), dl, il);
+        FileFixture g(t.in / L"L.esp");
+        OpResult r = g.ed->Apply(Op(R"({"op":"add-sub","form":"L.esp:000802","sig":"FULL","value":"Bee"})"));
+        CHECK(!r.ok && r.code == "ids_exhausted");
+    }
+    {
+        // A damaged table is never rewritten; a raw ID can still be checked against what reads.
+        LocDir s(L"skqeedit_tests_loc_damaged");
+        WriteBytes(s.in / L"L.esp", LocPlugin());
+        Bytes past = Table(0, {{1, "Ring"}, {2, "Book"}});
+        past[20] = 0x50;  // entry 2's offset past the data
+        s.Tables("L", "english", past, dl, il);
+        FileFixture f(s.in / L"L.esp");
+        OpResult r = f.ed->Apply(Op(R"({"op":"set","form":"L.esp:000800","field":"FULL","value":"x"})"));
+        CHECK(!r.ok && r.code == "strings_damaged" && r.message.find("L_english.STRINGS") != std::string::npos);
+        CHECK(f.ed->Apply(Op(R"({"op":"set","form":"L.esp:000801","field":"FULL","value":1})")).ok);
+    }
+    {
+        // Two entries of one ID with different text (S6): not read, not rewritten.
+        LocDir s(L"skqeedit_tests_loc_dup");
+        WriteBytes(s.in / L"L.esp", LocPlugin());
+        s.Tables("L", "english", Table(0, {{1, "Dup first"}, {1, "Dup second"}, {2, "Book"}}), dl, il);
+        FileFixture f(s.in / L"L.esp");
+        OpResult r = f.ed->Apply(Op(R"({"op":"set","form":"L.esp:000801","field":"FULL","value":"x"})"));
+        CHECK(!r.ok && r.code == "strings_damaged" && r.message.find("twice") != std::string::npos);
+        r = f.ed->Apply(Op(R"({"op":"set","form":"L.esp:000801","field":"FULL","value":1})"));
+        CHECK(!r.ok && r.code == "string_dangling" && r.message.find("twice") != std::string::npos);
+        // Copying it into a plain plugin is refused too.
+        Bytes t = Join({Sub("HEDR", Hedr(1.71f, 0, 0x800)), Sub("MAST", Str("L.esp")), Sub("DATA", Bytes(8, 0))});
+        Fixture p(Rec("TES4", 0, 0, t), "P.esp");
+        std::string op = R"({"op":"copy-as-override","from":")" + JsonPath(s.in / L"L.esp") + R"(","form":"L.esp:000800"})";
+        r = p.ed->Apply(Op(op.c_str()));
+        CHECK(!r.ok && r.code == "strings_damaged");
+        // The selfcheck names it.
+        SelfCheck sc = RunSelfCheck((s.in / L"L.esp").wstring(), g_catalog);
+        CHECK(sc.localized && sc.tableProblem.find("twice") != std::string::npos);
+        CHECK(sc.lstringDangling == 1);  // ID 1 reads nothing
+    }
+    {
+        // Save refuses a folder where another plugin of the same base name would read the tables.
+        FileFixture f(d.in / L"L.esp");
+        CHECK(f.ed->Apply(Op(R"({"op":"set","form":"L.esp:000800","field":"FULL","value":"Sib"})")).ok);
+        auto sib = d.root / L"sib";
+        std::filesystem::create_directories(sib);
+        WriteBytes(sib / L"L.esm", in);
+        SaveOptions so;
+        std::string why;
+        CHECK(!f.ed->Save((sib / L"L.esp").wstring(), so, &why));
+        CHECK(why.find("same name") != std::string::npos);
+        CHECK(!std::filesystem::exists(sib / L"L.esp"));
+    }
+}
+
+void TestLocalizedDamage() {
+    // A Creation Kit save of a localized plugin: text inline under the flag (S4, S5).
+    LocDir d(L"skqeedit_tests_loc_ck");
+    d.Tables("L", "english", Table(0, {{1, "Ring"}, {2, "Book"}}), Table(1, {{3, "Desc"}}), Table(2, {}));
+    Bytes inlineText = LocPlugin(0x80, Str("Ring"));      // 5 bytes
+    Bytes six = LocPlugin(0x80, Bytes{1, 0, 0, 0, 0, 0});  // 6 bytes
+    Bytes heel = LocPlugin(0x80, Bytes{'H', 'e', 'e', 'l'});  // 4 bytes of text
+    struct Case {
+        const wchar_t* name;
+        const Bytes* bytes;
+    } cases[] = {{L"Inline.esp", &inlineText}, {L"Six.esp", &six}, {L"Heel.esp", &heel}};
+    for (const auto& c : cases) {
+        std::wstring base(c.name);
+        base = base.substr(0, base.find(L'.'));
+        WriteBytes(d.in / c.name, *c.bytes);
+        for (const wchar_t* ext : {L".STRINGS", L".DLSTRINGS", L".ILSTRINGS"}) {
+            std::filesystem::copy_file(d.in / L"Strings" / (std::wstring(L"L_english") + ext), d.in / L"Strings" / (base + L"_english" + ext),
+                                       std::filesystem::copy_options::overwrite_existing);
+        }
+        SelfCheck sc = RunSelfCheck((d.in / c.name).wstring(), g_catalog);
+        CHECK(sc.localized);
+        CHECK(sc.lstringWrongSize + sc.lstringLooksText == 1);
+        CHECK(!sc.firstLstring.empty());
+        FileFixture f(d.in / c.name);
+        std::string form;
+        for (wchar_t ch : base) form.push_back(static_cast<char>(ch));
+        form += ".esp:000800";
+        OpResult r = f.ed->Apply(Op((R"({"op":"set","form":")" + form + R"(","field":"FULL","value":1})").c_str()));
+        CHECK(!r.ok && r.code == "localized_damage");
+        r = f.ed->Apply(Op((R"({"op":"set","form":")" + form + R"(","field":"DATA.value","value":5})").c_str()));
+        CHECK(!r.ok && r.code == "localized_damage");
+        // force lets an edit that touches no text through; text never.
+        r = f.ed->Apply(Op((R"({"op":"set","form":")" + form + R"(","field":"DATA.value","value":5,"force":true})").c_str()));
+        CHECK(r.ok && !r.warnings.empty());
+        r = f.ed->Apply(Op((R"({"op":"set","form":")" + form + R"(","field":"FULL","value":"x","force":true})").c_str()));
+        CHECK(!r.ok && r.code == "localized_damage");
+        r = f.ed->Apply(Op(R"({"op":"delocalize"})"));
+        CHECK(!r.ok && r.code == "localized_damage");
+    }
+    // The sound plugin: nothing reported.
+    WriteBytes(d.in / L"L.esp", LocPlugin());
+    SelfCheck sc = RunSelfCheck((d.in / L"L.esp").wstring(), g_catalog);
+    CHECK(sc.localized && sc.lstrings == 3 && sc.lstringWrongSize == 0 && sc.lstringDangling == 0 && sc.tableProblem.empty());
+}
+
+void TestCopyIntoLocalized() {
+    LocDir d(L"skqeedit_tests_loc_copy");
+    // Source S.esp (localized): MISC 800 FULL 1 "Ring", BOOK 801 FULL 2 "Book", DESC 0.
+    Bytes book = Join({Sub("EDID", Str("SB")), Sub("FULL", Id(2)), Sub("DESC", Id(0))});
+    Bytes ring = Join({Sub("EDID", Str("SR")), Sub("FULL", Id(1))});
+    Bytes src = Join({Rec("TES4", 0x80, 0, Sub("HEDR", Hedr(1.71f, 4, 0x802))), Group(Label("BOOK"), 0, Rec("BOOK", 0, 0x00000801, book)),
+                      Group(Label("MISC"), 0, Rec("MISC", 0, 0x00000800, ring))});
+    WriteBytes(d.in / L"S.esp", src);
+    d.Tables("S", "english", Table(0, {{1, "Ring"}, {2, "Book"}}), Table(1, {}), Table(2, {}));
+    // Target T.esp (localized, master S.esp) with its own table: 1 "Other".
+    Bytes own = Join({Sub("EDID", Str("TO")), Sub("FULL", Id(1))});
+    Bytes tes4 = Join({Sub("HEDR", Hedr(1.71f, 2, 0x801)), Sub("MAST", Str("S.esp")), Sub("DATA", Bytes(8, 0))});
+    Bytes target = Join({Rec("TES4", 0x80, 0, tes4), Group(Label("MISC"), 0, Rec("MISC", 0, 0x01000800, own))});
+    WriteBytes(d.in / L"T.esp", target);
+    d.Tables("T", "english", Table(0, {{1, "Other"}}), Table(1, {}), Table(2, {}));
+    std::string from = JsonPath(d.in / L"S.esp");
+    {
+        FileFixture f(d.in / L"T.esp");
+        OpResult r = f.ed->Apply(Op((R"({"op":"copy-as-override","from":")" + from + R"(","form":"S.esp:000800"})").c_str()));
+        CHECK(r.ok);
+        r = f.ed->Apply(Op((R"({"op":"copy-as-override","from":")" + from + R"(","form":"S.esp:000801"})").c_str()));
+        CHECK(r.ok);
+        SaveOptions so;
+        std::string why;
+        CHECK(f.ed->Save((d.out / L"T.esp").wstring(), so, &why));
+        Bytes out = ReadBytes(d.out / L"T.esp");
+        // New IDs in the target's tables carry the source's text (S1); ID 0 stays 0.
+        CHECK(SubId(out, 0x00000800, "FULL") == 2);
+        CHECK(SubId(out, 0x00000801, "FULL") == 3);
+        CHECK(SubId(out, 0x00000801, "DESC") == 0);
+        CHECK(SubId(out, 0x01000800, "FULL") == 1);
+        CHECK(d.OutTable("T_english.STRINGS") == Table(0, {{1, "Other"}, {2, "Ring"}, {3, "Book"}}));
+        CHECK(d.OutTable("T_english.DLSTRINGS") == Table(1, {}));
+    }
+    {
+        // A plain source: its inline text, cp1252 read as such, into the table as UTF-8.
+        Bytes pring = Join({Sub("EDID", Str("PR")), Sub("FULL", Str("Caf\xE9"))});
+        Bytes p = Join({Rec("TES4", 0, 0, Sub("HEDR", Hedr(1.71f, 2, 0x801))), Group(Label("MISC"), 0, Rec("MISC", 0, 0x00000800, pring))});
+        WriteBytes(d.in / L"P.esp", p);
+        Bytes t2 = Join({Rec("TES4", 0x80, 0, Join({Sub("HEDR", Hedr(1.71f, 1, 0x800)), Sub("MAST", Str("P.esp")), Sub("DATA", Bytes(8, 0))}))});
+        WriteBytes(d.in / L"T2.esp", t2);
+        FileFixture f(d.in / L"T2.esp");
+        OpResult r = f.ed->Apply(Op((R"({"op":"copy-as-override","from":")" + JsonPath(d.in / L"P.esp") + R"(","form":"P.esp:000800"})").c_str()));
+        CHECK(r.ok);
+        SaveOptions so;
+        std::string why;
+        CHECK(f.ed->Save((d.out / L"T2.esp").wstring(), so, &why));
+        CHECK(SubId(ReadBytes(d.out / L"T2.esp"), 0x00000800, "FULL") == 1);
+        CHECK(d.OutTable("T2_english.STRINGS") == Table(0, {{1, "Caf\xC3\xA9"}}));
+    }
+    {
+        // A source ID with no text in its own table: refused; force writes ID 0 with a warning.
+        Bytes bad = Join({Sub("EDID", Str("SX")), Sub("FULL", Id(9))});
+        Bytes s2 = Join({Rec("TES4", 0x80, 0, Sub("HEDR", Hedr(1.71f, 2, 0x801))), Group(Label("MISC"), 0, Rec("MISC", 0, 0x00000800, bad))});
+        WriteBytes(d.in / L"S2.esp", s2);
+        d.Tables("S2", "english", Table(0, {{1, "Ring"}}), Table(1, {{9, "Only in DL"}}), Table(2, {}));
+        Bytes t3 = Join({Rec("TES4", 0x80, 0, Join({Sub("HEDR", Hedr(1.71f, 1, 0x800)), Sub("MAST", Str("S2.esp")), Sub("DATA", Bytes(8, 0))}))});
+        WriteBytes(d.in / L"T3.esp", t3);
+        std::string op = R"({"op":"copy-as-override","from":")" + JsonPath(d.in / L"S2.esp") + R"(","form":"S2.esp:000800"})";
+        FileFixture f(d.in / L"T3.esp");
+        OpResult r = f.ed->Apply(Op(op.c_str()));
+        CHECK(!r.ok && r.code == "string_missing" && r.message.find("DLSTRINGS table, which this field does not read") != std::string::npos);
+        // S2 in the L -> P path too: the text only in the DLSTRINGS is not the FULL's.
+        Bytes pt = Join({Sub("HEDR", Hedr(1.71f, 0, 0x800)), Sub("MAST", Str("S2.esp")), Sub("DATA", Bytes(8, 0))});
+        Fixture pf(Rec("TES4", 0, 0, pt), "P2.esp");
+        r = pf.ed->Apply(Op(op.c_str()));
+        CHECK(!r.ok && r.code == "string_missing");
+        std::string forced = op.substr(0, op.size() - 1) + R"(,"force":true})";
+        r = f.ed->Apply(Op(forced.c_str()));
+        CHECK(r.ok && !r.warnings.empty());
+    }
+}
+
+void TestLocalizeDelocalize() {
+    LocDir d(L"skqeedit_tests_localize");
+    // A plain plugin: BOOK (FULL, empty DESC as one 00 byte), MISC with cp1252 text, GMST s and i, a MISC with no FULL.
+    Bytes book = Join({Sub("EDID", Str("B")), Sub("FULL", Str("Book")), Sub("DESC", Str("")), Sub("CNAM", Str("Read me"))});
+    Bytes ring = Join({Sub("EDID", Str("Ring")), Sub("FULL", Str("Ring")), Sub("DATA", Bytes{1, 0, 0, 0, 0, 0, 0, 0x3F})});
+    Bytes sName = Join({Sub("EDID", Str("sName")), Sub("DATA", Str("Hi"))});
+    Bytes iVal = Join({Sub("EDID", Str("iVal")), Sub("DATA", Bytes{7, 0, 0, 0})});
+    Bytes tes4 = Join({Sub("HEDR", Hedr(1.71f, 6, 0x805)), Sub("CNAM", Str("me")), Sub("SNAM", Str("about")), Sub("INTV", Bytes{1, 0, 0, 0})});
+    Bytes plain = Join({Rec("TES4", 0x200, 0, tes4),
+                        Group(Label("GMST"), 0, Join({Rec("GMST", 0, 0x00000803, sName), Rec("GMST", 0, 0x00000804, iVal)})),
+                        Group(Label("BOOK"), 0, Rec("BOOK", 0, 0x00000801, book)),
+                        Group(Label("MISC"), 0, Rec("MISC", 0, 0x00000800, ring))});
+    WriteBytes(d.in / L"P.esp", plain);
+    Bytes localized;
+    {
+        FileFixture f(d.in / L"P.esp");
+        OpResult r = f.ed->Apply(Op(R"({"op":"localize"})"));
+        CHECK(r.ok);
+        CHECK(f.ed->localized());
+        r = f.ed->Apply(Op(R"({"op":"localize"})"));
+        CHECK(!r.ok && r.code == "already_localized");
+        SaveOptions so;
+        std::string why;
+        CHECK(f.ed->Save((d.out / L"P.esp").wstring(), so, &why));
+        localized = ReadBytes(d.out / L"P.esp");
+        // File order, one ID per field, each in its catalog table; empty text is ID 0.
+        CHECK(SubId(localized, 0x803, "DATA") == 1);  // GMST sName -> STRINGS
+        CHECK(SubBytes(localized, 0x804, "DATA") == (Bytes{7, 0, 0, 0}));  // iVal: no text
+        CHECK(SubId(localized, 0x801, "FULL") == 2);
+        CHECK(SubId(localized, 0x801, "DESC") == 0);
+        CHECK(SubId(localized, 0x801, "CNAM") == 3);
+        CHECK(SubId(localized, 0x800, "FULL") == 4);
+        CHECK(SubBytes(localized, 0x800, "EDID") == Str("Ring"));
+        CHECK(d.OutTable("P_english.STRINGS") == Table(0, {{1, "Hi"}, {2, "Book"}, {4, "Ring"}}));
+        CHECK(d.OutTable("P_english.DLSTRINGS") == Table(1, {{3, "Read me"}}));
+        CHECK(d.OutTable("P_english.ILSTRINGS") == Table(2, {}));
+        // Only the flag changed in the header: 0x200 kept, INTV kept, author and description kept.
+        Bytes want = plain;
+        std::string err;
+        auto a = Document::FromMemory(localized.data(), localized.size(), "P.esp", &err);
+        auto b = Document::FromMemory(plain.data(), plain.size(), "P.esp", &err);
+        CHECK(a && b && a->tes4()->flags() == 0x280);
+        Bytes ah, bh;
+        if (a && b) {
+            const Node& ta = *a->tes4();
+            const Node& tb = *b->tes4();
+            Bytes sa, sb;
+            const uint8_t *pa, *pb;
+            size_t na, nb;
+            CHECK(Document::PlainBody(ta, &sa, &pa, &na) && Document::PlainBody(tb, &sb, &pb, &nb) && na == nb && std::memcmp(pa, pb, na) == 0);
+        }
+    }
+    {
+        // Delocalize the result: every byte as it was, the flag cleared (empty DESC was one 00 byte and is again).
+        LocDir r2(L"skqeedit_tests_delocalize");
+        WriteBytes(r2.in / L"P.esp", localized);
+        for (const char* ext : {"STRINGS", "DLSTRINGS", "ILSTRINGS"}) {
+            std::string n = std::string("P_english.") + ext;
+            WriteBytes(r2.in / L"Strings" / std::filesystem::u8path(n), d.OutTable(n.c_str()));
+        }
+        FileFixture f(r2.in / L"P.esp");
+        OpResult r = f.ed->Apply(Op(R"({"op":"delocalize"})"));
+        CHECK(r.ok);
+        CHECK(!f.ed->localized());
+        CHECK(f.ed->TableOutputs((r2.out / L"P.esp").wstring()).empty());
+        SaveOptions so;
+        std::string why;
+        CHECK(f.ed->Save((r2.out / L"P.esp").wstring(), so, &why));
+        CHECK(ReadBytes(r2.out / L"P.esp") == plain);
+        CHECK(!r2.OutHas("P_english.STRINGS"));
+    }
+    {
+        // All or nothing: one ID with no text refuses and changes nothing; force writes it empty.
+        LocDir r3(L"skqeedit_tests_delocalize_missing");
+        WriteBytes(r3.in / L"L.esp", LocPlugin());
+        r3.Tables("L", "english", Table(0, {{1, "Ring"}}), Table(1, {{3, "Desc"}}), Table(2, {}));
+        FileFixture f(r3.in / L"L.esp");
+        OpResult r = f.ed->Apply(Op(R"({"op":"delocalize"})"));
+        CHECK(!r.ok && r.code == "string_missing" && r.message.find("BOOK.FULL ID 2") != std::string::npos);
+        CHECK(f.ed->localized() && !f.ed->Dirty());
+        r = f.ed->Apply(Op(R"({"op":"delocalize","force":true})"));
+        CHECK(r.ok && !r.warnings.empty());
+        SaveOptions so;
+        std::string why;
+        CHECK(f.ed->Save((r3.out / L"L.esp").wstring(), so, &why));
+        Bytes out = ReadBytes(r3.out / L"L.esp");
+        CHECK(SubBytes(out, 0x800, "FULL") == Str("Ring"));
+        CHECK(SubBytes(out, 0x801, "FULL") == Str(""));
+        CHECK(SubBytes(out, 0x801, "DESC") == Str("Desc"));
+        // No tables at all: refused.
+        LocDir r4(L"skqeedit_tests_delocalize_none");
+        WriteBytes(r4.in / L"L.esp", LocPlugin());
+        FileFixture g(r4.in / L"L.esp");
+        r = g.ed->Apply(Op(R"({"op":"delocalize"})"));
+        CHECK(!r.ok && r.code == "strings_missing");
+        r = g.ed->Apply(Op(R"({"op":"localize"})"));
+        CHECK(!r.ok && r.code == "already_localized");
+    }
+    {
+        // Localize refuses: loose tables already there, a CK <ID=> tag, a byte no code page has.
+        LocDir r5(L"skqeedit_tests_localize_refuse");
+        WriteBytes(r5.in / L"P.esp", plain);
+        WriteBytes(r5.in / L"Strings" / L"P_english.STRINGS", Table(0, {{1, "old"}}));
+        FileFixture f(r5.in / L"P.esp");
+        OpResult r = f.ed->Apply(Op(R"({"op":"localize"})"));
+        CHECK(!r.ok && r.code == "strings_exist");
+        Bytes tag = Join({Rec("TES4", 0, 0, Sub("HEDR", Hedr(1.71f, 2, 0x801))),
+                          Group(Label("MISC"), 0, Rec("MISC", 0, 0x00000800, Join({Sub("EDID", Str("T")), Sub("FULL", Str("<ID=00000018>Heels"))})))});
+        WriteBytes(r5.in / L"Tag.esp", tag);
+        FileFixture g(r5.in / L"Tag.esp");
+        r = g.ed->Apply(Op(R"({"op":"localize"})"));
+        CHECK(!r.ok && r.code == "bad_text");
+        Bytes undefinedByte = Join({Rec("TES4", 0, 0, Sub("HEDR", Hedr(1.71f, 2, 0x801))),
+                                    Group(Label("MISC"), 0, Rec("MISC", 0, 0x00000800, Join({Sub("EDID", Str("U")), Sub("FULL", Str("a\x81z"))})))});
+        WriteBytes(r5.in / L"Und.esp", undefinedByte);
+        FileFixture h(r5.in / L"Und.esp");
+        r = h.ed->Apply(Op(R"({"op":"localize"})"));
+        CHECK(!r.ok && r.code == "bad_text");
+        CHECK(!h.ed->Dirty());
+    }
+}
+
+
+// ---- copies into a localized plugin: one way for copy-as-override, copy-as-new and duplicate ----------------
+
+void TestCopiesIntoLocalizedOneWay() {
+    LocDir d(L"skqeedit_tests_loc_copies");
+    // P.esp (plain): MISC 800 "PlainRing", BOOK 801 "PlainBook" / "PlainDesc".
+    Bytes pring = Join({Sub("EDID", Str("PR")), Sub("FULL", Str("PlainRing"))});
+    Bytes pbook = Join({Sub("EDID", Str("PB")), Sub("FULL", Str("PlainBook")), Sub("DESC", Str("PlainDesc"))});
+    WriteBytes(d.in / L"P.esp", Join({Rec("TES4", 0, 0, Sub("HEDR", Hedr(1.71f, 2, 0x802))), Group(Label("BOOK"), 0, Rec("BOOK", 0, 0x00000801, pbook)),
+                                      Group(Label("MISC"), 0, Rec("MISC", 0, 0x00000800, pring))}));
+    // SL.esp (localized): MISC 800 FULL 1 "SLRing".
+    WriteBytes(d.in / L"SL.esp", Join({Rec("TES4", 0x80, 0, Sub("HEDR", Hedr(1.71f, 1, 0x801))),
+                                       Group(Label("MISC"), 0, Rec("MISC", 0, 0x00000800, Join({Sub("EDID", Str("SLR")), Sub("FULL", Id(1))})))}));
+    d.Tables("SL", "english", Table(0, {{1, "SLRing"}}), Table(1, {}), Table(2, {}));
+    // T.esp (localized, master P.esp): MISC 800 FULL 1 "Other", BOOK 801 FULL 6 "OwnBook" DESC 5 "Long".
+    Bytes tes4 = Join({Sub("HEDR", Hedr(1.71f, 2, 0x802)), Sub("MAST", Str("P.esp")), Sub("DATA", Bytes(8, 0))});
+    Bytes tring = Join({Sub("EDID", Str("TR")), Sub("FULL", Id(1))});
+    Bytes tbook = Join({Sub("EDID", Str("TB")), Sub("FULL", Id(6)), Sub("DESC", Id(5))});
+    WriteBytes(d.in / L"T.esp", Join({Rec("TES4", 0x80, 0, tes4), Group(Label("BOOK"), 0, Rec("BOOK", 0, 0x01000801, tbook)),
+                                      Group(Label("MISC"), 0, Rec("MISC", 0, 0x01000800, tring))}));
+    d.Tables("T", "english", Table(0, {{1, "Other"}, {6, "OwnBook"}}), Table(1, {{5, "Long"}}), Table(2, {}));
+    std::string fromP = JsonPath(d.in / L"P.esp"), fromSL = JsonPath(d.in / L"SL.esp");
+    auto stringIdChange = [](const OpResult& r, const std::string& form) {
+        size_t n = 0;
+        for (const Change& c : r.changes) n += c.what == "string-id" && c.form == form;
+        return n;
+    };
+    {
+        FileFixture f(d.in / L"T.esp");
+        // Each copy: every text field a new ID (highest in the three tables and the records + 1) holding the text.
+        OpResult r = f.ed->Apply(Op((R"({"op":"copy-as-override","from":")" + fromP + R"(","form":"P.esp:000800"})").c_str()));
+        CHECK(r.ok);
+        r = f.ed->Apply(Op((R"({"op":"copy-as-new","from":")" + fromP + R"(","form":"P.esp:000801","edid":"NewBook"})").c_str()));
+        CHECK(r.ok && r.newForm == "T.esp:000802");
+        CHECK(stringIdChange(r, "T.esp:000802") == 2);  // listed under the new form, not the source's
+        r = f.ed->Apply(Op(R"({"op":"duplicate","form":"T.esp:000801","edid":"DupBook"})"));
+        CHECK(r.ok && r.newForm == "T.esp:000803");
+        CHECK(stringIdChange(r, "T.esp:000803") == 2);
+        for (const std::string& w : r.warnings) CHECK(w.find("same string IDs") == std::string::npos);
+        r = f.ed->Apply(Op((R"({"op":"copy-as-new","from":")" + fromSL + R"(","form":"SL.esp:000800","edid":"NewSL"})").c_str()));
+        CHECK(r.ok && r.newForm == "T.esp:000804");
+        // The duplicate's own entry: editing it leaves the original's text alone.
+        r = f.ed->Apply(Op(R"({"op":"set","form":"T.esp:000803","field":"FULL","value":"Changed"})"));
+        CHECK(r.ok);
+        SaveOptions so;
+        std::string why;
+        CHECK(f.ed->Save((d.out / L"T.esp").wstring(), so, &why));
+        Bytes out = ReadBytes(d.out / L"T.esp");
+        CHECK(SubId(out, 0x00000800, "FULL") == 7);
+        CHECK(SubId(out, 0x01000802, "FULL") == 8);
+        CHECK(SubId(out, 0x01000802, "DESC") == 9);
+        CHECK(SubId(out, 0x01000803, "FULL") == 10);
+        CHECK(SubId(out, 0x01000803, "DESC") == 11);
+        CHECK(SubId(out, 0x01000804, "FULL") == 12);
+        CHECK(SubId(out, 0x01000801, "FULL") == 6 && SubId(out, 0x01000801, "DESC") == 5);
+        CHECK(d.OutTable("T_english.STRINGS") ==
+              Table(0, {{1, "Other"}, {6, "OwnBook"}, {7, "PlainRing"}, {8, "PlainBook"}, {10, "Changed"}, {12, "SLRing"}}));
+        CHECK(d.OutTable("T_english.DLSTRINGS") == Table(1, {{5, "Long"}, {9, "PlainDesc"}, {11, "Long"}}));
+        CHECK(d.OutTable("T_english.ILSTRINGS") == Table(2, {}));
+    }
+    {
+        // Undo of a duplicate takes its entries back with it.
+        FileFixture f(d.in / L"T.esp");
+        OpResult r = f.ed->Apply(Op(R"({"op":"duplicate","form":"T.esp:000800","edid":"Dup2"})"));
+        CHECK(r.ok);
+        CHECK(f.ed->Undo());
+        r = f.ed->Apply(Op(R"({"op":"duplicate","form":"T.esp:000801","edid":"Dup3"})"));
+        CHECK(r.ok && r.newForm == "T.esp:000802");
+        SaveOptions so;
+        so.overwrite = true;
+        std::string why;
+        CHECK(f.ed->Save((d.out / L"T.esp").wstring(), so, &why));
+        Bytes out = ReadBytes(d.out / L"T.esp");
+        CHECK(SubId(out, 0x01000802, "FULL") == 7 && SubId(out, 0x01000802, "DESC") == 8);
+        CHECK(d.OutTable("T_english.STRINGS") == Table(0, {{1, "Other"}, {6, "OwnBook"}, {7, "OwnBook"}}));
+    }
+    {
+        // A localized plugin with no tables (read from memory): a copy with no text needs none, one with text is
+        // refused as the other copies are (strings_missing).
+        Bytes stat = Join({Sub("EDID", Str("S")), Sub("OBND", Bytes(12, 0))});
+        Bytes weap = Join({Sub("EDID", Str("W")), Sub("FULL", Id(5))});
+        Bytes mem = Join({Rec("TES4", 0x80, 0, Sub("HEDR", Hedr(1.71f, 2, 0x802))), Group(Label("STAT"), 0, Rec("STAT", 0, 0x00000800, stat)),
+                          Group(Label("WEAP"), 0, Rec("WEAP", 0, 0x00000801, weap))});
+        Fixture f(mem, "M.esp");
+        OpResult r = f.ed->Apply(Op(R"({"op":"duplicate","form":"M.esp:000800","edid":"S2"})"));
+        CHECK(r.ok);
+        r = f.ed->Apply(Op(R"({"op":"duplicate","form":"M.esp:000801","edid":"W2"})"));
+        CHECK(!r.ok && r.code == "strings_missing");
+        r = f.ed->Apply(Op((R"({"op":"copy-as-new","from":")" + fromP + R"(","form":"P.esp:000801","edid":"B2"})").c_str()));
+        CHECK(!r.ok && r.code == "strings_missing");
+        r = f.ed->Apply(Op((R"({"op":"copy-as-override","from":")" + fromP + R"(","form":"P.esp:000800"})").c_str()));
+        CHECK(!r.ok && r.code == "strings_missing");
+    }
+    {
+        // A damaged localized plugin (text inline under the flag): no copy into it, force or not.
+        WriteBytes(d.in / L"L.esp", LocPlugin(0x80, Str("Ring")));
+        d.Tables("L", "english", Table(0, {{1, "Ring"}, {2, "Book"}}), Table(1, {{3, "Desc"}}), Table(2, {}));
+        FileFixture f(d.in / L"L.esp");
+        OpResult r = f.ed->Apply(Op(R"({"op":"duplicate","form":"L.esp:000802","edid":"C2","force":true})"));
+        CHECK(!r.ok && r.code == "localized_damage");
+        r = f.ed->Apply(Op((R"({"op":"copy-as-new","from":")" + fromP + R"(","form":"P.esp:000800","edid":"X","force":true})").c_str()));
+        CHECK(!r.ok && r.code == "localized_damage");
+    }
+}
+
+// A save that writes a FormID map and string tables: the map first, then the tables, then the plugin; a failed map
+// leaves neither tables nor plugin behind.
+void TestMapAndTablesStaged() {
+    LocDir d(L"skqeedit_tests_loc_staged");
+    WriteBytes(d.in / L"L.esp", LocPlugin());
+    d.Tables("L", "english", Table(0, {{1, "Ring"}, {2, "Book"}}), Table(1, {{3, "Desc"}}), Table(2, {}));
+    {
+        std::ofstream ops(d.in / L"ops.json", std::ios::binary);
+        ops << R"([{"op":"change-formid","form":"L.esp:000802","objectId":"000900"},)"
+            << R"({"op":"set","form":"L.esp:000800","field":"FULL","value":"New ring"}])";
+        std::ofstream blocker(d.root / L"blocker", std::ios::binary);
+        blocker << "a file, so no folder can be made under it";
+    }
+    auto q = [](const std::filesystem::path& p) { return L"\"" + p.wstring() + L"\""; };
+    std::wstring base = L"apply " + q(d.in / L"L.esp") + L" --ops " + q(d.in / L"ops.json") + L" --out " + q(d.out / L"L.esp");
+    int code = RunTool(base + L" --map-doc " + q(d.root / L"blocker" / L"map"));
+    CHECK(code == 1);
+    CHECK(!std::filesystem::exists(d.out / L"L.esp"));
+    CHECK(!d.OutHas("L_english.STRINGS") && !d.OutHas("L_english.DLSTRINGS") && !d.OutHas("L_english.ILSTRINGS"));
+    size_t leftovers = 0;
+    std::error_code ec;
+    for (const auto& e : std::filesystem::recursive_directory_iterator(d.out, ec))
+        if (e.path().filename().wstring().find(L".skqeedit.tmp") != std::wstring::npos) ++leftovers;
+    CHECK(leftovers == 0);
+    code = RunTool(base + L" --map-doc " + q(d.root / L"map"));
+    CHECK(code == 0);
+    CHECK(std::filesystem::exists(d.out / L"L.esp") && std::filesystem::exists(d.root / L"map.json"));
+    CHECK(d.OutTable("L_english.STRINGS") == Table(0, {{1, "New ring"}, {2, "Book"}}));
+    CHECK(d.OutTable("L_english.DLSTRINGS") == Table(1, {{3, "Desc"}}));
+    CHECK(d.OutTable("L_english.ILSTRINGS") == Table(2, {}));
+}
+
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
@@ -5590,6 +6377,13 @@ int wmain(int argc, wchar_t** argv) {
     TestMapBeforePlugin();
     TestCompressedEdit();
     TestLocalized();
+    TestStringFiles();
+    TestLocalizedEdit();
+    TestLocalizedDamage();
+    TestCopyIntoLocalized();
+    TestLocalizeDelocalize();
+    TestCopiesIntoLocalizedOneWay();
+    TestMapAndTablesStaged();
     TestDependency();
     TestEncodeRoundTrip();
     TestRebuildEncode();

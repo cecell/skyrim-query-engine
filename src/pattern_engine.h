@@ -166,6 +166,8 @@ public:
     // "strings", "dlstrings" or "ilstrings" for a localized field (from the
     // optional "_lstrings" object), or empty.
     std::string LstringClass(const std::string& rt, const std::string& fs) const;
+    // Whether any field of the record type is localized text.
+    bool HasLstrings(const std::string& rt) const { return lstringTypes_.count(rt) != 0; }
     // Every "<RT>.<SUBRECORD>" key, sorted.
     std::vector<std::string> Keys() const;
     // From the optional "_multi" list: the subrecord can occur more than once
@@ -181,6 +183,7 @@ public:
 private:
     std::unordered_map<std::string, std::shared_ptr<const Pattern>> byKey_;
     std::unordered_map<std::string, std::string> lstringClass_;
+    std::set<std::string> lstringTypes_;
     std::unordered_map<std::string, std::string> display_;
     std::unordered_map<std::string, std::unordered_map<std::string, std::vector<std::string>>> names_;
     std::set<std::string> multi_;

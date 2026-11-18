@@ -243,7 +243,9 @@ READING THE OUTPUT
             that is absent gives null.
   Localized names / descriptions are their text, read from the plugin's
   Strings\ folder, its .bsa, or Skyrim - Interface.bsa (English). If the
-  strings cannot be found the value stays "[LSTRING:0xXXXXXXXX]".
+  strings cannot be found the value stays "[LSTRING:0xXXXXXXXX]". Each field
+  reads only its own table (STRINGS, DLSTRINGS or ILSTRINGS), as the game does;
+  an ID a table lists twice with different text is not read.
   "#0A1B2C..." (hex) means the subrecord had no pattern, or its bytes did not
   fit it; the raw bytes are given instead.
   Field and sub-field names come from the pattern catalog; names like

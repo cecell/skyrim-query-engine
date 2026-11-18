@@ -108,6 +108,26 @@ struct SaveOptions {
     // Set: every check is made against the output path and the bytes are written and read back, but they are left at
     // the temp file named here for the caller to move into place (after writing what must exist first) or delete.
     std::wstring* staged = nullptr;
+    // With staged: the string tables' temp files and where each goes, for the caller to move into place before the
+    // plugin (or delete). Needed when the save writes tables.
+    std::vector<std::pair<std::wstring, std::wstring>>* stagedTables = nullptr;
+};
+
+// The edited plugin's string tables of one language, as the ops left them.
+struct LanguageTables {
+    std::string language;                    // lower case
+    StringFile found[3];                     // as read: place, bytes, damage
+    std::map<uint32_t, std::string> raw[3];  // the entries now: ID -> text bytes without the terminator
+    bool changed = false;                    // written beside the output on save
+    bool AnyFound() const { return found[0].found || found[1].found || found[2].found; }
+};
+using StringsState = std::map<std::string, std::shared_ptr<const LanguageTables>>;
+
+// The string IDs a localized plugin's records hold.
+struct LstringIndex {
+    std::map<std::pair<int, uint32_t>, uint32_t> uses;  // (table 0..2, ID) -> how many fields hold it
+    uint32_t maxId = 0;  // the highest held (0xFFFFFFFF not counted)
+    bool any = false;    // any ID other than 0
 };
 
 class Editor {
@@ -120,12 +140,16 @@ public:
     bool CanRedo() const { return !redo_.empty(); }
     bool Undo();
     bool Redo();
-    bool Dirty() const { return doc_->rootPtr() != original_; }
+    bool Dirty() const;
 
     // Writes to a temp file beside `path`, re-reads it, then renames it into
     // place. Refuses: the input itself (by file ID, so hard links count), any
     // Skyrim Special Edition\Data folder, an existing file unless overwrite.
+    // String tables an op changed are written beside it, in <folder>\Strings    // as <plugin>_<language>.STRINGS / .DLSTRINGS / .ILSTRINGS (all three of
+    // the language), under the same rules.
     bool Save(const std::wstring& path, const SaveOptions& opt, std::string* error);
+    // The string table files Save would write for `path` (empty: none).
+    std::vector<std::wstring> TableOutputs(const std::wstring& path) const;
 
     // Every value of a record, with byte ranges. For inspection.
     OpResult Describe(const std::string& form, std::string* json);
@@ -178,10 +202,22 @@ private:
     friend struct Impl;
     friend std::vector<std::string> MastersOfDocument(const Document& d);
     friend std::vector<InjectedRecord> InjectedRecordsOf(const Document& d, const std::string& target, const MapDocument& m);
+    struct Snapshot {
+        NodePtr root;
+        StringsState strings;
+    };
     Document* doc_;
     const EditData* data_;
     NodePtr original_;
-    std::vector<NodePtr> undo_, redo_;
+    std::vector<Snapshot> undo_, redo_;
+    StringsState strings_, savedStrings_;  // the edited plugin's tables, by language (loaded when an op needs them)
+    // Read once: lstring subrecords of the input that are not a 4-byte ID under the flag (text written inline).
+    bool damageScanned_ = false;
+    std::vector<std::string> inlineDamage_;
+    NodePtr indexedRoot_;  // the tree index_ was made from
+    LstringIndex index_;
+    bool languagesScanned_ = false;
+    std::vector<std::string> languagesFound_;  // languages with any table of this plugin
     std::vector<std::string> masters_;
     float version_ = 0;
     bool localized_ = false;
@@ -223,6 +259,13 @@ struct SelfCheck {
     // Group placement, against the rules the writer uses for new records.
     uint64_t topOutOfOrder = 0, cellsChecked = 0, cellGroupWrong = 0, childGroupWrong = 0, orphanGroups = 0;
     std::string firstPlacement;
+    // A localized plugin's text, against its english tables: lstring subrecords
+    // that are not a 4-byte ID (text written inline, a wrong size), IDs missing
+    // from their own table, and of those the ones whose bytes read as text.
+    bool localized = false;
+    uint64_t lstrings = 0, lstringWrongSize = 0, lstringDangling = 0, lstringLooksText = 0;
+    std::string firstLstring;
+    std::string tableProblem;  // missing tables, damaged tables, IDs listed twice with different text
 };
 SelfCheck RunSelfCheck(const std::wstring& path, const PatternCatalog& catalog);
 

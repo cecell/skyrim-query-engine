@@ -185,7 +185,8 @@ int CmdSelfCheck(const std::vector<std::wstring>& args) {
     for (auto& t : pool) t.join();
     QueryPerformanceCounter(&stop);
     SelfCheck sum;
-    uint64_t refused = 0;
+    uint64_t refused = 0, localizedPlugins = 0;
+    std::vector<std::string> tableProblems;
     for (size_t i = 0; i < results.size(); ++i) {
         const SelfCheck& r = results[i];
         if (!r.refused.empty()) {
@@ -204,6 +205,15 @@ int CmdSelfCheck(const std::vector<std::wstring>& args) {
         sum.cellGroupWrong += r.cellGroupWrong;
         sum.childGroupWrong += r.childGroupWrong;
         sum.orphanGroups += r.orphanGroups;
+        if (r.localized) {
+            ++localizedPlugins;
+            sum.lstrings += r.lstrings;
+            sum.lstringWrongSize += r.lstringWrongSize;
+            sum.lstringDangling += r.lstringDangling;
+            sum.lstringLooksText += r.lstringLooksText;
+            if (!r.firstLstring.empty() && sum.firstLstring.empty()) sum.firstLstring = Narrow(files[i]) + ": " + r.firstLstring;
+            if (!r.tableProblem.empty()) tableProblems.push_back(Narrow(files[i]) + ": " + r.tableProblem);
+        }
         if (sum.firstProblem.empty() && !r.firstProblem.empty()) sum.firstProblem = Narrow(files[i]) + ": " + r.firstProblem;
         if (sum.firstPlacement.empty() && !r.firstPlacement.empty()) sum.firstPlacement = Narrow(files[i]) + ": " + r.firstPlacement;
         for (const auto& e : r.encode) {
@@ -223,13 +233,22 @@ int CmdSelfCheck(const std::vector<std::wstring>& args) {
     printf("top groups out of order %llu, cells checked %llu, cell group wrong %llu, child group wrong %llu, owned group misplaced %llu\n",
            sum.topOutOfOrder, sum.cellsChecked, sum.cellGroupWrong, sum.childGroupWrong, sum.orphanGroups);
     if (!sum.firstPlacement.empty()) printf("  first: %s\n", sum.firstPlacement.c_str());
+    if (localizedPlugins) {
+        printf("localized plugins %llu, text fields %llu, not a 4-byte ID %llu, ID not in its english table %llu (of those, bytes that are text %llu)\n",
+               localizedPlugins, sum.lstrings, sum.lstringWrongSize, sum.lstringDangling, sum.lstringLooksText);
+        if (!sum.firstLstring.empty()) printf("  first: %s\n", sum.firstLstring.c_str());
+        if (sum.lstringWrongSize || sum.lstringLooksText) {
+            printf("  DAMAGED: text written inline under the localized flag (what a Creation Kit save of a localized plugin does); edits refuse\n");
+        }
+        for (const auto& t : tableProblems) printf("  tables: %s\n", t.c_str());
+    }
     printf("%-22s %12s %12s %10s %10s %8s\n", "leaf type", "values", "identical", "same show", "differs", "refused");
     for (const auto& e : sum.encode) {
         printf("%-22s %12llu %12llu %10llu %10llu %8llu  %s\n", e.first.c_str(), e.second.total, e.second.identical, e.second.sameDisplay,
                e.second.differs, e.second.refused, e.second.differs || e.second.refused ? e.second.example.c_str() : "");
     }
     printf("%.2f s on %u threads\n", double(stop.QuadPart - start.QuadPart) / freq.QuadPart, threads);
-    return sum.traceDiffers || sum.leafOutOfRange || sum.leafPathWrong ? 1 : 0;
+    return sum.traceDiffers || sum.leafOutOfRange || sum.leafPathWrong || sum.lstringWrongSize || sum.lstringLooksText ? 1 : 0;
 }
 
 // add-master on every plugin, in memory: afterwards every record must decode to
@@ -631,7 +650,15 @@ bool RunOne(const std::wstring& plugin, const std::vector<skqe::Value>& ops, con
         // With a map document, the map is written first and the plugin moved into place after it: a renumbered
         // plugin without its map can't be followed by its dependents, and a failed run leaves no output behind.
         std::wstring staged;
-        if (maps) so.staged = &staged;
+        std::vector<std::pair<std::wstring, std::wstring>> stagedTables;
+        if (maps) {
+            so.staged = &staged;
+            so.stagedTables = &stagedTables;
+        }
+        auto dropStaged = [&] {
+            for (const auto& t : stagedTables) DeleteFileW(t.first.c_str());
+            DeleteFileW(staged.c_str());
+        };
         if (maps && MapDocConflict(r->results, o, &saveError)) {
             ok = false;
         } else {
@@ -645,14 +672,27 @@ bool RunOne(const std::wstring& plugin, const std::vector<skqe::Value>& ops, con
             } else if (maps) {
                 if (!WriteMapDocs(r->results, plugin, staged, o, &saveError, &r->mapDoc)) {
                     ok = false;
-                    DeleteFileW(staged.c_str());
-                } else if (!MoveFileExW(staged.c_str(), o.out.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-                    DWORD why2 = GetLastError();
-                    saveError = "the FormID map was written to " + Narrow(r->mapDoc) + ", but the output could not be renamed into place (error " +
-                                std::to_string(why2) + "): the plugin was not saved";
-                    DeleteFileW(staged.c_str());
-                    r->mapDoc.clear();
-                    ok = false;
+                    dropStaged();
+                } else {
+                    // The string tables, then the plugin.
+                    for (const auto& t : stagedTables) {
+                        if (ok && !MoveFileExW(t.first.c_str(), t.second.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+                            DWORD why2 = GetLastError();
+                            saveError = "the FormID map was written to " + Narrow(r->mapDoc) + ", but a string table could not be renamed into place (error " +
+                                        std::to_string(why2) + "): the plugin was not saved";
+                            ok = false;
+                        }
+                    }
+                    if (ok && !MoveFileExW(staged.c_str(), o.out.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+                        DWORD why2 = GetLastError();
+                        saveError = "the FormID map was written to " + Narrow(r->mapDoc) + ", but the output could not be renamed into place (error " +
+                                    std::to_string(why2) + "): the plugin was not saved";
+                        ok = false;
+                    }
+                    if (!ok) {
+                        dropStaged();
+                        r->mapDoc.clear();
+                    }
                 }
             }
         }
@@ -665,6 +705,16 @@ bool RunOne(const std::wstring& plugin, const std::vector<skqe::Value>& ops, con
     };
     if (!saveError.empty()) json += ",\"save_error\":" + str(saveError);
     if (ok && !o.dryRun) json += ",\"saved\":" + str(Narrow(o.out));
+    if (ok && !o.dryRun && s.editor->localized()) {
+        // A localized plugin reads its text from tables named after it, beside it: say so when there are none.
+        std::error_code ec;
+        fs::path out = fs::absolute(o.out, ec);
+        fs::path table = out.parent_path() / L"Strings" / (out.stem().wstring() + L"_english.STRINGS");
+        if (!fs::exists(table, ec)) {
+            json += ",\"strings_note\":" + str("the plugin is localized and no string tables were written (no text changed): it reads its text from " +
+                                               Narrow(table.wstring()) + " and the .DLSTRINGS / .ILSTRINGS beside it; copy its tables there");
+        }
+    }
     if (ok && !r->mapDoc.empty()) {
         json += ",\"map_document\":" + str(Narrow(r->mapDoc));
         json += ",\"note\":" + str("FormID map written to " + Narrow(r->mapDoc) +
@@ -1641,7 +1691,10 @@ was not asked to change as it was.
       with the original by decoded values and what its FormIDs point at.
   skqeedit selfcheck <plugin|folder>... [--threads n]
       Read-only. The tracer against the decoder on every subrecord, every value
-      encoded back and compared, group placement against the writer's rules.
+      encoded back and compared, group placement against the writer's rules. A
+      localized plugin's text fields are checked against its english tables:
+      a subrecord that is no 4-byte ID or an ID that is text bytes is damage
+      (text written inline under the flag), and fails the check.
   skqeedit roundtrip <plugin|folder>... [--csv out.csv] [--recompress] [--threads n]
       Read each plugin, write it back in memory at three levels, compare with the
       input. Writes nothing except --csv.
@@ -1780,7 +1833,7 @@ int wmain(int argc, wchar_t** argv) {
                               L"rebuild-onam",
                               L"set-flags", L"move-ref", L"set-form-version", L"set-header", L"apply-map", L"compact-light",
                               L"renumber", L"copy-as-new", L"duplicate", L"change-formid", L"remove-override",
-                              L"upgrade-le", L"refresh-header"}) {
+                              L"upgrade-le", L"refresh-header", L"localize", L"delocalize"}) {
         if (cmd == op) return CmdOneOp(cmd, args);
     }
     fprintf(stderr, "unknown command: %ls (try: skqeedit help)\n", cmd.c_str());
