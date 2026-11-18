@@ -697,7 +697,9 @@ void TestCompactLight() {
         if (p) {
             CHECK(p->Find(0x01000001) && p->Find(0x01000002) && p->Find(0x01000900) && !p->Find(0x01001000));
             CHECK(!p->info().light);  // the ESL flag is set-header's job
-            CHECK(p->info().nextObjectId == 0x800);
+            // Past every own record: 0x901 is kept (integration-7: this used to expect 0x800, below the kept 0x900
+            // and 0x901, which check reports as NEXT_OBJECT_ID).
+            CHECK(p->info().nextObjectId == 0x902);
             bool saw = false;
             if (const Record* w = p->Find(0x01000900))
                 for (const auto& fd : p->Fields(*w))
@@ -719,7 +721,7 @@ void TestCompactLight() {
         Bytes out = f.Out();
         std::string err;
         auto p = Plugin::FromMemory(out.data(), out.size(), "Test.esp", g_catalog, &err);
-        CHECK(p && p->info().nextObjectId == 0x803);
+        CHECK(p && p->info().nextObjectId == 0x902);  // past the kept 0x901 (integration-7: was 0x803)
         // reserved IDs are skipped
         Fixture g(plugin(1.70f, true, 0x1001));
         r = g.ed->Apply(Op(R"({"op":"compact-light","reserve":["000800","000802"]})"));
@@ -875,8 +877,9 @@ void TestApplyMap() {
         if (p) {
             CHECK(p->Find(0x01000800) != nullptr && p->Find(0x01000801) != nullptr && p->Find(0x01000950) != nullptr);
             CHECK(p->Find(0x01000900) == nullptr && p->Find(0x01000901) == nullptr);
-            // the next object ID follows the last new ID (0x801), stepping past nothing; at least 0x800
-            CHECK(p->info().nextObjectId == 0x802);
+            // the next object ID is past every own record: the kept 0x950 (integration-7: was 0x802, after the last
+            // new ID only)
+            CHECK(p->info().nextObjectId == 0x951);
             if (const Record* w = p->Find(0x01000800))
                 for (const auto& fd : p->Fields(*w))
                     if (fd.sig == "KWDA") {
@@ -938,13 +941,13 @@ void TestApplyMap() {
             Bytes out = acc.Out();
             auto p = Plugin::FromMemory(out.data(), out.size(), "Dep.esp", g_catalog, &e2);
             CHECK(p && p->Find(0x01000FFF) != nullptr && p->Find(0x01000ABC) == nullptr);
-            // the target's next object ID ignores the accepted row (0xFFF is not one of its records)
+            // the target's next object ID ignores the accepted row (0xFFF is not one of its records); past the kept 0x950
             Fixture tgt(target);
             ra = tgt.ed->Apply(Op((R"({"op":"apply-map","map":")" + JsonPath(temp / L"accepted.csv") + R"("})").c_str()));
             CHECK(ra.ok);
             out = tgt.Out();
             p = Plugin::FromMemory(out.data(), out.size(), "Test.esp", g_catalog, &e2);
-            CHECK(p && p->info().nextObjectId == 0x802);
+            CHECK(p && p->info().nextObjectId == 0x951);
         }
         // A plugin that neither is Test.esp nor has it as a master.
         Fixture other(target, "Other.esp");
@@ -1260,17 +1263,18 @@ void TestApplyMapRules() {
                                           "000950,000950,,,unchanged\n000ABC,000FFF,WEAP,Mine,injected by Dep.esp; accepted by the user\n");
         Fixture f(MapTarget());
         OpResult r = f.ed->Apply(Op(MapOp(temp / L"accepted.csv").c_str()));
-        CHECK(r.ok && HasText(r.warnings, "2045 object ID(s) remain between the next object ID 000802 and the accepted injections at 000FFF"));
-        CHECK(r.mapApplied && r.mapApplied->source.nextObjectId == 0x802);
+        // The next object ID is past the kept 0x950 (integration-7: was 0x802, 2045 IDs left).
+        CHECK(r.ok && HasText(r.warnings, "1710 object ID(s) remain between the next object ID 000951 and the accepted injections at 000FFF"));
+        CHECK(r.mapApplied && r.mapApplied->source.nextObjectId == 0x951);
         if (r.mapApplied) {
             CHECK(WriteMapDocument((temp / L"accepted_doc").wstring(), r.mapApplied->source, &err));
             for (const wchar_t* ext : {L"accepted_doc.json", L"accepted_doc.csv"}) {
                 MapDocument back;
-                CHECK(ReadMapDocument((temp / ext).wstring(), &back, &err) && back.nextObjectId == 0x802);
+                CHECK(ReadMapDocument((temp / ext).wstring(), &back, &err) && back.nextObjectId == 0x951);
             }
             std::ifstream a(temp / L"accepted_doc.json", std::ios::binary);
             std::string json((std::istreambuf_iterator<char>(a)), std::istreambuf_iterator<char>());
-            CHECK(json.find("\"ids_before_accepted_injections\":2045") != std::string::npos);
+            CHECK(json.find("\"ids_before_accepted_injections\":1710") != std::string::npos);
         }
     }
     // M8: a dependent checks the user's copy of the target (target_file, else the data folder's).
@@ -1431,7 +1435,7 @@ void TestApplyMapCli() {
         std::string err;
         CHECK(ReadMapDocument((out / L"skqe-ESLification" / L"Test.esp.json").wstring(), &doc, &err));
         CHECK(doc.dependents.size() == 1 && doc.anomalous.size() == 1 && doc.anomalous[0].status.find("made for a compacted copy") != std::string::npos);
-        CHECK(doc.compacted.known && doc.nextObjectId == 0x802);
+        CHECK(doc.compacted.known && doc.nextObjectId == 0x951);  // past the kept 0x950 (integration-7: was 0x802)
         // The updated Dep.esp now fits the compacted Test.esp: checked with --target-file, and with --data.
         v = RunJson(L"apply-map " + Q(data / L"Dep.esp") + L" --map " + Q(out / L"skqe-ESLification" / L"Test.esp.json") + L" --target-file " +
                     Q(out / L"Test.esp") + L" --out " + Q(temp / L"out_tf" / L"Dep.esp") + L" --no-map-doc");

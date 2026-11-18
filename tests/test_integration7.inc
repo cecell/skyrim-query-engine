@@ -168,12 +168,12 @@ void TestTableTextEncoding() {
         WriteBytes(d.in / L"L.esp", LocPlugin());
         d.Tables("L", "english", Table(0, {{1, "caf\xE9"}, {2, "Book"}}), Table(1, {{3, "Desc"}}), Table(2, {}));
         FileFixture f(d.in / L"L.esp");
-        OpResult r = f.ed->Apply(Op(R"({"op":"set","form":"L.esp:000800","field":"FULL","value":"café"})"));
+        OpResult r = f.ed->Apply(Op(R"({"op":"set","form":"L.esp:000800","field":"FULL","value":"caf\u00e9"})"));
         CHECK(r.ok && r.changes.size() == 1 && r.changes[0].what == "unchanged");
         CHECK(f.ed->TableOutputs((d.out / L"L.esp").wstring()).empty());
-        r = f.ed->Apply(Op(R"({"op":"add-sub","form":"L.esp:000802","sig":"FULL","value":"naïve ’"})"));
+        r = f.ed->Apply(Op(R"({"op":"add-sub","form":"L.esp:000802","sig":"FULL","value":"na\u00efve \u2019"})"));
         CHECK(r.ok);
-        r = f.ed->Apply(Op(R"({"op":"set","form":"L.esp:000801","field":"FULL","value":"Ж"})"));
+        r = f.ed->Apply(Op(R"({"op":"set","form":"L.esp:000801","field":"FULL","value":"\u0416"})"));
         CHECK(!r.ok && r.code == "text_encoding");
         SaveOptions so;
         std::string why;
@@ -186,9 +186,9 @@ void TestTableTextEncoding() {
         WriteBytes(d.in / L"L.esp", LocPlugin());
         d.Tables("L", "english", Table(0, {{1, "caf\xC3\xA9"}, {2, "Book"}}), Table(1, {{3, "Desc"}}), Table(2, {}));
         FileFixture f(d.in / L"L.esp");
-        OpResult r = f.ed->Apply(Op(R"({"op":"set","form":"L.esp:000800","field":"FULL","value":"café"})"));
+        OpResult r = f.ed->Apply(Op(R"({"op":"set","form":"L.esp:000800","field":"FULL","value":"caf\u00e9"})"));
         CHECK(r.ok && r.changes[0].what == "unchanged");
-        r = f.ed->Apply(Op(R"({"op":"add-sub","form":"L.esp:000802","sig":"FULL","value":"Ж"})"));
+        r = f.ed->Apply(Op(R"({"op":"add-sub","form":"L.esp:000802","sig":"FULL","value":"\u0416"})"));
         CHECK(r.ok);
         SaveOptions so;
         std::string why;
@@ -202,13 +202,13 @@ void TestTableTextEncoding() {
         WriteBytes(d.in / L"L.esp", LocPlugin());
         d.Tables("L", "english", Table(0, {{1, "Ring"}, {2, "Book"}}), Table(1, {{3, "D\xE9sc"}}), Table(2, {}));
         FileFixture f(d.in / L"L.esp");
-        OpResult r = f.ed->Apply(Op(R"({"op":"set","form":"L.esp:000800","field":"FULL","value":"Rïng"})"));
+        OpResult r = f.ed->Apply(Op(R"({"op":"set","form":"L.esp:000800","field":"FULL","value":"R\u00efng"})"));
         CHECK(r.ok);
         LocDir m(L"skqeedit_tests_i7_mixed");
         WriteBytes(m.in / L"L.esp", LocPlugin());
         m.Tables("L", "english", Table(0, {{1, "caf\xE9"}, {2, "caf\xC3\xA9"}}), Table(1, {{3, "Desc"}}), Table(2, {}));
         FileFixture g(m.in / L"L.esp");
-        r = g.ed->Apply(Op(R"({"op":"set","form":"L.esp:000800","field":"FULL","value":"Rïng"})"));
+        r = g.ed->Apply(Op(R"({"op":"set","form":"L.esp:000800","field":"FULL","value":"R\u00efng"})"));
         CHECK(!r.ok && r.code == "text_encoding");
         r = g.ed->Apply(Op(R"({"op":"set","form":"L.esp:000800","field":"FULL","value":"Ring"})"));
         CHECK(r.ok);
@@ -353,6 +353,83 @@ void TestDeleteOverrideCellChildren() {
     CHECK(p && p->Find(0x00012300) == nullptr && p->Find(0x00000900) != nullptr);
 }
 
+// A 1.71 plugin with a master: a WEAP at 005000 and an FLST at 005001 holding Test.esp:`dangling` (no record).
+Bytes DanglingRefPlugin(uint32_t dangling) {
+    Bytes tes4 = Join({Sub("HEDR", Hedr(1.71f, 2, 0x5002)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0)), Sub("INTV", Bytes{1, 0, 0, 0})});
+    Bytes weap = Join({Sub("EDID", Str("W")), Sub("DATA", Bytes{25, 0, 0, 0, 0, 0, 0x40, 0x40, 7, 0})});
+    Bytes flst = Join({Sub("EDID", Str("L")), Sub("LNAM", U32Bytes(0x01000000 | dangling))});
+    return Join({Rec("TES4", 0, 0, tes4), Group(Label("FLST"), 0, Rec("FLST", 0, 0x01005001, flst)), Group(Label("WEAP"), 0, Rec("WEAP", 0, 0x01005000, weap))});
+}
+
+// H1: renumbering never hands out an own ID that a reference here points at without a record (it would name the
+// record that takes it); apply-map on the plugin itself refuses a map that gives such an ID to a record, as
+// change-formid refuses moving a record there.
+void TestRenumberKeepsDanglingIds() {
+    {
+        Fixture f(DanglingRefPlugin(0x001));
+        OpResult r = f.ed->Apply(Op(R"({"op":"compact-light"})"));
+        CHECK(r.ok && HasWarning(r, "not given out"));
+        Bytes out = f.Out();
+        std::string err;
+        auto p = Plugin::FromMemory(out.data(), out.size(), "Test.esp", g_catalog, &err);
+        CHECK(p && p->Find(0x01000001) == nullptr && p->Find(0x01000002) != nullptr && p->Find(0x01000003) != nullptr);
+        CHECK(NumOf(out, 0x01000003, "LNAM") == 0x01000001);
+    }
+    {
+        Fixture f(DanglingRefPlugin(0x800));
+        OpResult r = f.ed->Apply(Op(R"({"op":"renumber","start":"000800"})"));
+        CHECK(r.ok && HasWarning(r, "not given out"));
+        Bytes out = f.Out();
+        std::string err;
+        auto p = Plugin::FromMemory(out.data(), out.size(), "Test.esp", g_catalog, &err);
+        CHECK(p && p->Find(0x01000800) == nullptr && p->Find(0x01000801) != nullptr);
+    }
+    {
+        auto temp = TestTemp() / L"skqeedit_i7_dangling";
+        std::filesystem::create_directories(temp);
+        WriteText(temp / L"map.csv", "# plugin: Test.esp\n# map source: test\nold_id,new_id,type,editor_id,how\n005000,000800,,,test\n005001,000801,,,test\n");
+        Bytes in = DanglingRefPlugin(0x800);
+        Fixture f(in);
+        OpResult r = f.ed->Apply(Op((R"({"op":"apply-map","map":")" + JsonPath(temp / L"map.csv") + R"("})").c_str()));
+        CHECK(!r.ok && r.code == "dangling_references" && r.possibleMisses.size() == 1);
+        CHECK(Same(f.Out(), in));
+        r = f.ed->Apply(Op(R"({"op":"change-formid","form":"Test.esp:005000","objectId":"000800"})"));
+        CHECK(!r.ok && r.code == "dangling_references");
+        CHECK(Same(f.Out(), in));
+    }
+}
+
+// M5: renumbering sets HEDR's next object ID past every own record, kept ones above the new IDs included.
+void TestRenumberNextPastKept() {
+    Bytes tes4 = Join({Sub("HEDR", Hedr(1.71f, 2, 0x5001)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0)), Sub("INTV", Bytes{1, 0, 0, 0})});
+    Bytes in = Join({Rec("TES4", 0, 0, tes4), Group(Label("KYWD"), 0, Join({Rec("KYWD", 0, 0x01000FF0, Join({Sub("EDID", Str("Kept"))})),
+                                                                             Rec("KYWD", 0, 0x01005000, Join({Sub("EDID", Str("Moved"))}))}))});
+    Fixture f(in);
+    OpResult r = f.ed->Apply(Op(R"({"op":"compact-light"})"));
+    CHECK(r.ok);
+    Bytes out = f.Out();
+    std::string err;
+    auto p = Plugin::FromMemory(out.data(), out.size(), "Test.esp", g_catalog, &err);
+    CHECK(p && p->info().nextObjectId == 0xFF1);
+    CheckReport c = CheckOf(out);
+    CHECK(CountCode(c, "NEXT_OBJECT_ID") == 0);
+}
+
+// L9: renumbering the plugin's own records leaves an unsorted ONAM as found (none of its entries changed).
+void TestRenumberKeepsOnamOrder() {
+    Bytes onam = Ids({0x00012345, 0x00012300});
+    Bytes tes4 = Rec("TES4", 1, 0, Join({Sub("HEDR", Hedr(1.71f, 7, 0x5001)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0)), Sub("ONAM", onam),
+                                         Sub("INTV", U32Bytes(1))}));
+    Bytes cell = Join({Sub("EDID", Str("Cell")), Sub("DATA", Bytes{1, 0})});
+    Bytes kids = Group(0x00000900, 6, Group(0x00000900, 9, Join({Rec("REFR", 0, 0x00012300, PlacedBody()), Rec("REFR", 0, 0x00012345, PlacedBody())})));
+    Bytes in = Join({tes4, Group(Label("KYWD"), 0, Rec("KYWD", 0, 0x01005000, Sub("EDID", Str("K")))),
+                     Group(Label("CELL"), 0, Group(0, 2, Group(0, 3, Join({Rec("CELL", 0, 0x00000900, cell), kids}))))});
+    Fixture f(in, "Test.esm");
+    OpResult r = f.ed->Apply(Op(R"({"op":"compact-light"})"));
+    CHECK(r.ok);
+    CHECK(Tes4Sub(f.Out(), "ONAM") == onam);
+}
+
 void RunIntegration7Tests() {
     TestRunOnIndexInParam3();
     TestPackageInputNamedByCondition();
@@ -369,4 +446,7 @@ void RunIntegration7Tests() {
     TestRedirectNeedsData();
     TestDeleteOwnCellChildren();
     TestDeleteOverrideCellChildren();
+    TestRenumberKeepsDanglingIds();
+    TestRenumberNextPastKept();
+    TestRenumberKeepsOnamOrder();
 }

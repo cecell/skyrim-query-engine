@@ -5817,6 +5817,14 @@ struct Editor::Impl {
         }
         std::vector<uint32_t> own = SelfObjectIds();
         if (std::binary_search(own.begin(), own.end(), id)) return Fail("id_in_use", "object ID " + Hex6(id) + " is already used here");
+        // A reference here to the new ID, which no record holds yet, would name this record once it moves there.
+        if (DanglingOwnRefs().count(id)) {
+            if (!BoolOr(op, "force", false)) {
+                return Fail("dangling_references", "references here point at " + doc.name() + ":" + Hex6(id) +
+                                                       ", which no record holds: moved there, " + formText + " would be what they name. Force to move it anyway");
+            }
+            Warn("references here to " + Hex6(id) + ", which no record held, now name " + formText + " (forced)");
+        }
         if (!CheckOwnId(id)) return false;
         const uint32_t newForm = self << 24 | id;
         ByteMap map = [=](uint32_t v) {
@@ -6757,6 +6765,21 @@ struct Editor::Impl {
                 m.rows.push_back(std::move(r));
             }
             std::sort(m.rows.begin(), m.rows.end(), [](const MapRow& a, const MapRow& b) { return a.oldId < b.oldId; });
+            // The plugin's own references to IDs no record of it holds stay as stored; one the map gives to a record
+            // would then name that record. Refused, as for a dependent (force-identity: written, with a warning).
+            std::vector<std::string> retargeted;
+            for (uint32_t u : DanglingOwnRefs())
+                if (!renum.count(u) && newIds.count(u)) retargeted.push_back(doc.name() + ":" + Hex6(u));
+            if (!retargeted.empty()) {
+                res.possibleMisses = retargeted;
+                if (!forceIdentity) {
+                    return Fail("dangling_references", doc.name() + " points at " + std::to_string(retargeted.size()) +
+                                                           " of its own ID(s) that no record holds, and the map gives them to records (first: " + retargeted[0] +
+                                                           "): renumbered, those references would name those records. Listed in possibleMisses; force-identity "
+                                                           "applies the map anyway.");
+                }
+                Warn(std::to_string(retargeted.size()) + " broken own reference(s) now name the records the map put at their IDs (forced; see possibleMisses)");
+            }
         }
 
         // A dependent: its records with the target's index (see ClassifyTargetRecords). Injected records are never
@@ -6932,13 +6955,21 @@ struct Editor::Impl {
             if (MoveRenumberedInteriorCells(t, movedTo) && !RefreshHedr()) return false;
         }
         e.LoadHeaderFacts();
-        // ONAM is kept sorted: renumbered IDs of one master can change places.
+        // ONAM is kept sorted where a renumbered entry is in it (renumbered IDs of one master can change places);
+        // an ONAM no entry of which was renumbered keeps its order, as SyncOnam does.
         if (HasOnam()) {
+            std::set<uint32_t> movedTo;
+            for (const auto& [o, n] : renum) movedTo.insert(t << 24 | n);
             if (!EditTes4([&](OwnedBody& b) {
                     size_t i = FindSub(b, "ONAM");
                     std::vector<uint32_t> ids;
-                    for (size_t k = 0; k + 4 <= b.subs[i].size; k += 4) ids.push_back(U32(b.subs[i].data + k));
-                    if (std::is_sorted(ids.begin(), ids.end())) return true;
+                    bool renumbered = false;
+                    for (size_t k = 0; k + 4 <= b.subs[i].size; k += 4) {
+                        ids.push_back(U32(b.subs[i].data + k));
+                        renumbered = renumbered || movedTo.count(ids.back());
+                    }
+                    if (!renumbered || std::is_sorted(ids.begin(), ids.end())) return true;
+                    Changed(doc.name(), "apply-map", "ONAM", "", "re-sorted (renumbered entries)");
                     std::sort(ids.begin(), ids.end());
                     Bytes raw(ids.size() * 4);
                     for (size_t k = 0; k < ids.size(); ++k) PutU32(raw.data() + k * 4, ids[k]);
@@ -6956,9 +6987,11 @@ struct Editor::Impl {
             uint32_t top = 0;
             for (const auto& r : m.rows)
                 if (r.placed && r.newId != r.oldId && !IsInjectedRow(r)) top = std::max(top, r.newId);
-            uint32_t next = std::min<uint32_t>(std::max<uint32_t>(top + 1, 0x800), 0xFFFFFF);
+            // ... and past every own record (one the map kept above the IDs it gave out included), as check and
+            // set-header require.
             std::vector<uint32_t> own = SelfObjectIds();
-            while (next < 0xFFFFFF && std::binary_search(own.begin(), own.end(), next)) ++next;
+            uint64_t past = own.empty() ? 0 : static_cast<uint64_t>(own.back()) + 1;
+            uint32_t next = static_cast<uint32_t>(std::min<uint64_t>(std::max<uint64_t>({static_cast<uint64_t>(top) + 1, 0x800, past}), 0xFFFFFF));
             uint32_t before = NextObjectId();
             uint32_t stored = (before & 0xFF000000u) | next;
             if (stored != before) {
@@ -7106,6 +7139,41 @@ struct Editor::Impl {
     // IDs; the rest, in old-ID order, take the lowest free IDs from the bottom of the range upward. "reserve" names
     // IDs not to give out (with --dependents: IDs that patches inject into this plugin, which the patches still use).
     // The ESL flag is not set here (set-header does that).
+    // The plugin's own references to its own object IDs that no record of it holds: FormIDs stored under its own
+    // index (or past the master list, which the game reads as its own) naming nothing. Renumbering must not hand
+    // those IDs out, or the references would name whatever record takes them.
+    std::set<uint32_t> DanglingOwnRefs() {
+        const uint32_t self = SelfIndex();
+        std::vector<uint32_t> own = SelfObjectIds();
+        std::mutex mu;
+        std::set<uint32_t> out;
+        ByteMap probe = [&](uint32_t v) {
+            uint32_t id = v & 0xFFFFFF;
+            if (v != 0 && v >> 24 >= self && id != 0 && !std::binary_search(own.begin(), own.end(), id)) {
+                std::lock_guard<std::mutex> lock(mu);
+                out.insert(id);
+            }
+            return v;
+        };
+        RemapStats probeStats;
+        RemapTree(probe, {}, self, &probeStats);
+        return out;
+    }
+    void WarnDanglingKept(const std::set<uint32_t>& dangling) {
+        if (dangling.empty()) return;
+        std::string some;
+        size_t k = 0;
+        for (uint32_t id : dangling) {
+            if (k++ == 20) {
+                some += ", ...";
+                break;
+            }
+            some += (some.empty() ? "" : ", ") + Hex6(id);
+        }
+        Warn(std::to_string(dangling.size()) + " own object ID(s) that references here point at but no record holds were not given out (the "
+                                                "references stay broken, never repointed): " + some);
+    }
+
     // An op's "reserve": object IDs (hex text or numbers) not to give out.
     bool ReserveOf(const Value& op, std::set<uint32_t>* reserved) {
         const Value* rv = op.Find("reserve");
@@ -7175,6 +7243,8 @@ struct Editor::Impl {
         std::set<uint32_t> taken = reserved;
         for (const auto& [id, f] : own)
             if (id >= floor && inWindow(id)) taken.insert(id);
+        const std::set<uint32_t> dangling = DanglingOwnRefs();
+        taken.insert(dangling.begin(), dangling.end());
         for (uint32_t id : reserved)
             if (own.count(id) && own.find(id)->first >= floor)
                 return Fail("reserved_id", "record " + Hex6(id) + " (" + own.find(id)->second.first + ") holds an ID that is reserved: another plugin injects a record with it");
@@ -7201,6 +7271,7 @@ struct Editor::Impl {
             m.rows.push_back(std::move(r));
         }
         if (!ApplyMapDocument(op, applied, doc.name(), forceIdentity, forcePossible)) return false;
+        WarnDanglingKept(dangling);
         Changed(doc.name(), "renumber", "window", "", Hex6(start) + "-" + Hex6(static_cast<uint32_t>(last)) + ", " + std::to_string(moved) + " of " +
                                                           std::to_string(own.size()) + " record(s) renumbered");
         return true;
@@ -7246,6 +7317,8 @@ struct Editor::Impl {
         std::set<uint32_t> taken = reserved;
         for (const auto& [id, f] : own)
             if (id >= lo && id <= 0xFFF) taken.insert(id);
+        const std::set<uint32_t> dangling = DanglingOwnRefs();
+        taken.insert(dangling.begin(), dangling.end());
         auto applied = std::make_shared<MapApplied>();
         MapDocument& m = applied->source;
         m.plugin = doc.name();
@@ -7292,6 +7365,7 @@ struct Editor::Impl {
             }
         }
         if (!ApplyMapDocument(op, applied, doc.name(), forceIdentity, forcePossible)) return false;
+        WarnDanglingKept(dangling);
         Changed(doc.name(), "compact-light", "range", "", Hex6(lo) + "-000FFF, " + std::to_string(moved) + " of " + std::to_string(own.size()) + " record(s) renumbered");
         return true;
     }
