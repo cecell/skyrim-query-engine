@@ -39,7 +39,8 @@ constexpr int kSchemaVersion = 15;  // 15: _unnamed_bits columns of packed integ
                                     // 12: tables / columns of the catalogue's new FormID fields (scol_onam, scpt_scro, flor.knam ...)
                                     // 11: NPC_ tables keep the 4th character (npc_, npc__snam); skqe_version; st_record_types
                                     // (the rb_* tables of --with rebuild are optional and need no new number)
-constexpr int kDmlVersion = 5;  // 5: packed bits no member names and bool32 values other than 0 / 1 shown; uint64 as text
+constexpr int kDmlVersion = 6;  // 6: a 1-byte bool other than 0 / 1 as its number
+                                // 5: 5: packed bits no member names and bool32 values other than 0 / 1 shown; uint64 as text
                                 // 4: 4: packed members, fields chosen by their place, bool32 / uint64, texture hashes by form
                                 // version, VMAD names
                                 // 3: field types and signedness corrected; value and flag list names
