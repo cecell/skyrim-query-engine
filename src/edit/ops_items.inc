@@ -15,8 +15,9 @@
     //   PACK: data input k is the k-th ANAM before XNAM, its ID the k-th UNAM there, PKCU.data_input_count counts
     //         them (7,988 of 7,988); procedures name inputs by ID (PKC2); the procedure tree after XNAM is in
     //         pre-order, a branch's PRCB counting its children (246 of 246). Removing an input takes its ID, its name
-    //         entry (UNAM BNAM PNAM) and one off the count; refused while a procedure names it or the package fills a
-    //         template's inputs. Removing a branch takes its subtree and one off its parent's count; the root is
+    //         entry (UNAM BNAM PNAM) and one off the count; refused while a procedure (PKC2) or a condition names it
+    //         or the package fills a template's inputs. A quest alias is refused while an objective target (QSTA),
+    //         another alias (ALCA / ALFA / ALNA) or a condition of the quest names it. Removing a branch takes its subtree and one off its parent's count; the root is
     //         refused.
     // Refused with force: the edit is made as asked, the rest left as it is, with a warning.
 
@@ -101,10 +102,70 @@
         return true;
     }
 
-    // QUST: an alias (ALST / ALLS): its VMAD alias entry goes; properties that name it are listed.
-    bool QuestAliasLinks(ItemEdit& x, OwnedBody& b, size_t first) {
+    // Functions with a second parameter (the reference database's function table, plus every function whose second
+    // parameter is a FormID or text): a parameter 2 of 0 names nothing for the others.
+    static bool TakesSecondParam(uint16_t func) {
+        static const std::set<uint16_t> kSecond = {59, 79, 180, 181, 258, 407, 448, 550, 576, 584, 592, 596, 601, 604, 605, 606, 610, 629, 630, 639, 650};
+        if (kSecond.count(func)) return true;
+        const ConditionParamRow* row = ConditionRow(func);
+        return row && (row->text2 || (row->p2 && row->p2[0]));
+    }
+
+    // Where the conditions of a record name a quest alias (`alias`) or a package data input (otherwise) by its ID:
+    // run on quest alias (5) / package data (6) holds it in parameter 3; type flag 0x02 (parameters are aliases) /
+    // 0x08 (parameters are package data) makes parameters 1 and 2 IDs; and the functions whose first parameter is an
+    // alias (GetIsAliasRef, HasSameEditorLocAsRefAlias, GetLocAliasRefTypeAliveCount, IsInSameCurrentLocAsRefAlias,
+    // LocAliasIsLocation, LocAliasHasKeyword). Checked on the 80 Bethesda plugins: run on 5 / 6 with parameter 3 an
+    // ID in every case (QUST 283, PACK 246); Skyrim.esm 01C338 names inputs 28 and 30 with 0x08 and input 4 with run
+    // on 6. Subrecords in [skipFirst, skipLast) are not looked at (they go with the item).
+    std::string ConditionsNaming(const OwnedBody& b, int64_t id, bool alias, size_t skipFirst, size_t skipLast) {
+        static const std::set<uint16_t> kAliasFirst = {566, 181, 601, 604, 605, 610};
+        std::string out;
+        size_t n = 0;
+        for (size_t i = 0; i < b.subs.size(); ++i) {
+            if (!SigIs(b.subs[i].sig, "CTDA")) continue;
+            size_t me = n++;
+            if (i >= skipFirst && i < skipLast) continue;
+            const SubView& c = b.subs[i];
+            if (c.size < 32) continue;
+            uint8_t flags = c.data[0];
+            uint16_t func = static_cast<uint16_t>(c.data[8] | c.data[9] << 8);
+            int32_t p1 = static_cast<int32_t>(U32(c.data + 12)), p2 = static_cast<int32_t>(U32(c.data + 16)), p3 = static_cast<int32_t>(U32(c.data + 28));
+            uint32_t runOn = U32(c.data + 20);
+            bool params = (flags & (alias ? 0x02 : 0x08)) != 0 || (alias && kAliasFirst.count(func));
+            bool named = (runOn == (alias ? 5u : 6u) && p3 == id) || (params && p1 == id) ||
+                         ((flags & (alias ? 0x02 : 0x08)) && p2 == id && (id != 0 || TakesSecondParam(func)));
+            if (named) out += (out.empty() ? "CTDA[" : ", CTDA[") + std::to_string(me) + "]";
+        }
+        return out;
+    }
+
+    // QUST: an alias (ALST / ALLS): refused while the quest names it elsewhere (an objective target's QSTA, another
+    // alias's ALCA / ALFA / ALNA, a condition: see ConditionsNaming); its VMAD alias entry goes; properties that name
+    // it are listed.
+    bool QuestAliasLinks(ItemEdit& x, OwnedBody& b, size_t first, size_t last) {
         if (b.subs[first].size < 4) return true;
         uint32_t id = U32(b.subs[first].data);
+        std::string namers;
+        size_t qsta = 0;
+        for (size_t i = 0; i < b.subs.size(); ++i) {
+            if (i >= first && i < last) continue;
+            const SubView& s = b.subs[i];
+            bool hit = false;
+            if ((SigIs(s.sig, "QSTA") || SigIs(s.sig, "ALFA") || SigIs(s.sig, "ALNA")) && s.size >= 4) hit = U32(s.data) == id;
+            if (SigIs(s.sig, "ALCA") && s.size >= 2) hit = static_cast<uint32_t>(s.data[0] | s.data[1] << 8) == (id & 0xFFFF);
+            if (hit) {
+                std::string what = SigIs(s.sig, "QSTA") ? "QSTA[" + std::to_string(qsta) + "] (an objective target)" : SigText(s.sig) + " (another alias)";
+                namers += (namers.empty() ? "" : ", ") + what;
+            }
+            if (SigIs(s.sig, "QSTA")) ++qsta;
+        }
+        std::string conds = ConditionsNaming(b, static_cast<int32_t>(id), true, first, last);
+        if (!conds.empty()) namers += (namers.empty() ? "" : ", ") + conds;
+        if (!namers.empty()) {
+            bool forced = false;
+            if (!LinkRefused(x, namers + " name(s) alias " + std::to_string(id), &forced)) return false;
+        }
         size_t at;
         vmad::Vmad v;
         if (!ItemVmad(x, b, &at, &v)) return false;
@@ -309,6 +370,10 @@
                     }
                 }
             }
+            std::string conds = ConditionsNaming(b, id, false, first, last);
+            if (!conds.empty() && !forced) {
+                if (!LinkRefused(x, conds + " name(s) data input " + std::to_string(id) + " (package data)", &forced)) return false;
+            }
             x.alsoRemove.push_back(ids[k]);
             for (size_t i = xnam + 1; i < b.subs.size(); ++i) {
                 if (SigIs(b.subs[i].sig, "UNAM") && b.subs[i].size == 1 && static_cast<int8_t>(b.subs[i].data[0]) == id) {
@@ -386,7 +451,7 @@
                 }
                 return stage == SIZE_MAX ? true : QuestStageLinks(x, b, stage, log);
             }
-            if (SigIs(s, "ALST") || SigIs(s, "ALLS")) return QuestAliasLinks(x, b, first);
+            if (SigIs(s, "ALST") || SigIs(s, "ALLS")) return QuestAliasLinks(x, b, first, last);
         }
         if (rt == "PERK" && SigIs(s, "PRKE")) return PerkEntryLinks(x, b, first, last);
         if (rt == "SCEN") {
@@ -412,15 +477,15 @@
     // --- move-sub ------------------------------------------------------------------------
     // The n-th item of a run of repeated subrecords (with its followers / its whole item) to another place in the
     // same run. Free where the order means nothing: the repeated lists the game reads as a set (inventory, spells,
-    // factions, perks, head parts, leveled entries, linked references, race models, grass, topics). Elsewhere the
+    // factions, perks, head parts, leveled entries (within one level), linked references, race models). Elsewhere the
     // catalog can't tell what the order means: refused (order_semantic) unless force. Items other data names by
     // their place (quest log entries, scene phases, package data inputs and their IDs) are refused even with force;
     // conditions have move-condition.
 
     static bool OrderIsFree(const std::string& rt, const Sig& sig) {
         static const char* const kSets[][2] = {{nullptr, "XLKR"}, {nullptr, "SPLO"}, {nullptr, "CNTO"}, {"NPC_", "SNAM"}, {"NPC_", "PRKR"},
-                                               {"NPC_", "PNAM"}, {"RACE", "PNAM"}, {"LVLI", "LVLO"}, {"LVLN", "LVLO"}, {"LVSP", "LVLO"},
-                                               {"ARMA", "MODL"}, {"LTEX", "GNAM"}, {"DIAL", "TNAM"}};
+                                               {"NPC_", "PNAM"}, {"LVLI", "LVLO"}, {"LVLN", "LVLO"}, {"LVSP", "LVLO"},
+                                               {"ARMA", "MODL"}, {"LTEX", "GNAM"}};
         for (const auto& s : kSets)
             if (AppliesTo(s[0], rt) && SigIs(sig, s[1])) return true;
         return false;
@@ -503,6 +568,18 @@
         std::vector<SubView> moved = items[a];
         items.erase(items.begin() + static_cast<std::ptrdiff_t>(a));
         items.insert(items.begin() + static_cast<std::ptrdiff_t>(z), moved);
+        // Leveled lists are sorted by level (every LVLI, LVLN and LVSP of the 80 Bethesda plugins: 0 of 4,169 LVLI and
+        // 0 of 735 LVLN unsorted): an entry moves freely among entries of its own level only.
+        if (SigIs(sig, "LVLO") && (rt == "LVLI" || rt == "LVLN" || rt == "LVSP")) {
+            auto level = [](const std::vector<SubView>& it) { return it[0].size >= 2 ? static_cast<int16_t>(it[0].data[0] | it[0].data[1] << 8) : 0; };
+            bool sorted = true;
+            for (size_t k = 1; k < items.size(); ++k) sorted = sorted && level(items[k - 1]) <= level(items[k]);
+            if (!sorted) {
+                std::string why = rt + " LVLO: the list would no longer be sorted by level (entry level " + std::to_string(level(moved)) + ")";
+                if (!force) return Fail("order_semantic", why + "; leveled lists are sorted by level, entries move within their level; force moves it");
+                Warn(why + " (forced)");
+            }
+        }
         size_t w = start;
         for (const auto& it : items)
             for (const SubView& s : it) b.subs[w++] = s;

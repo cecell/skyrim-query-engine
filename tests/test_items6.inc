@@ -382,15 +382,26 @@ void TestMoveSub() {
     r = h.ed->Apply(Op(R"({"op":"move-sub","form":"Test.esp:000800","sig":"CTDA","occurrence":0,"to":0,"force":true})"));
     CHECK(!r.ok && r.code == "bad_op");
     CHECK(Same(h.Out(), q));
-    // A leveled list's entries are a set: moved freely, with their COED; the count stays.
-    Bytes lvli = OneRecord("LVLI", Join({Sub("EDID", Str("LL")), Sub("LVLD", Bytes{0}), Sub("LVLF", Bytes{1}), Sub("LLCT", Bytes{2}),
+    // A leveled list's entries move freely within their level, with their COED; the count stays. (integration-7:
+    // this test used to move a level 2 entry before a level 1 one with no warning; every Bethesda leveled list is
+    // sorted by level, so that move is now refused.)
+    Bytes lvli = OneRecord("LVLI", Join({Sub("EDID", Str("LL")), Sub("LVLD", Bytes{0}), Sub("LVLF", Bytes{1}), Sub("LLCT", Bytes{3}),
                                          Sub("LVLO", Join({U32Bytes(1), U32Bytes(0x00012001), U32Bytes(1)})), Sub("COED", Bytes(12, 0)),
+                                         Sub("LVLO", Join({U32Bytes(1), U32Bytes(0x00012003), U32Bytes(1)})),
                                          Sub("LVLO", Join({U32Bytes(2), U32Bytes(0x00012002), U32Bytes(1)}))}));
     Fixture l(lvli);
     r = l.ed->Apply(Op(R"({"op":"move-sub","form":"Test.esp:000800","sig":"LVLO","occurrence":1,"to":0})"));
     CHECK(r.ok && r.warnings.empty());
-    CHECK(SigsOf(l.Out(), kItemId) == "EDID LVLD LVLF LLCT LVLO LVLO COED");
-    CHECK(NumOf(l.Out(), kItemId, "LLCT") == 2);
+    CHECK(SigsOf(l.Out(), kItemId) == "EDID LVLD LVLF LLCT LVLO LVLO COED LVLO");
+    CHECK(NumOf(l.Out(), kItemId, "LLCT") == 3);
+    // Across a level boundary: refused, nothing changed; force moves it with a warning.
+    Bytes sorted = l.Out();
+    r = l.ed->Apply(Op(R"({"op":"move-sub","form":"Test.esp:000800","sig":"LVLO","occurrence":2,"to":0})"));
+    CHECK(!r.ok && r.code == "order_semantic");
+    CHECK(Same(l.Out(), sorted));
+    r = l.ed->Apply(Op(R"({"op":"move-sub","form":"Test.esp:000800","sig":"LVLO","occurrence":2,"to":0,"force":true})"));
+    CHECK(r.ok && HasWarning(r, "sorted by level"));
+    CHECK(NumOf(l.Out(), kItemId, "LVLO", 0) == 2);
 }
 
 void TestRoundThreeFindings() {

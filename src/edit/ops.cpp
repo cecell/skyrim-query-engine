@@ -156,6 +156,8 @@ const GroupItem kGroupItems[] = {
     {"INFO", "TRDT", nullptr, {"NAM1", "NAM2", "NAM3"}},
     // perk entry: to its PRKF
     {"PERK", "PRKE", "PRKF", {}},
+    // perk entry condition tab (inside an entry): run index, then that tab's conditions
+    {"PERK", "PRKC", nullptr, {"CTDA", "CIS1", "CIS2"}},
     // quest log entry (inside a stage): flags, conditions, log text, next quest, old script data
     {"QUST", "QSDT", nullptr, {"CTDA", "CIS1", "CIS2", "CNAM", "NAM0", "SCHR", "SCDA", "SCTX", "QNAM", "SCRO"}},
     // scene phase and action: a marker pair (the first opens, the next one closes); actor: index, flags, behaviour
@@ -954,6 +956,24 @@ struct Editor::Impl {
         for (const Follower& f : kFollowers)
             if (AppliesTo(f.rt, rt) && SigIs(leader, f.leader) && SigIs(s, f.follower)) return true;
         return false;
+    }
+
+    // `s`'s place among the members of the item `leader` opens (the item table's member list, else the leader's
+    // followers in table order); -1: no member.
+    static int MemberRank(const std::string& rt, const Sig& leader, const Sig& s) {
+        for (const GroupItem& g : kGroupItems) {
+            if (!AppliesTo(g.rt, rt) || !SigIs(leader, g.leader)) continue;
+            for (int k = 0; k < 16 && g.members[k]; ++k)
+                if (SigIs(s, g.members[k])) return k;
+            return -1;
+        }
+        int k = 0;
+        for (const Follower& f : kFollowers) {
+            if (!AppliesTo(f.rt, rt) || !SigIs(leader, f.leader)) continue;
+            if (SigIs(s, f.follower)) return k;
+            ++k;
+        }
+        return -1;
     }
 
     static bool IsLeader(const std::string& rt, const Sig& s, std::string* followers = nullptr) {
@@ -8378,9 +8398,9 @@ const char* OpHelp() {
   {"op":"move-sub","form":F,"sig":"SPLO","occurrence":n,"to":m[,"force":true]}
       The n-th SIG (from 0), with its followers or its whole item, becomes the
       m-th: both in one run of items that follow one another (else bad_op).
-      Free for the lists the game reads as a set (CNTO, SPLO, XLKR, LVLO, NPC_
-      SNAM / PRKR / PNAM, RACE PNAM, ARMA MODL, LTEX GNAM, DIAL TNAM); any
-      other list: order_semantic unless force (a warning). Never: QUST log
+      Free for the lists the game reads as a set (CNTO, SPLO, XLKR, NPC_ SNAM
+      / PRKR / PNAM, ARMA MODL, LTEX GNAM; LVLO within one level, as leveled
+      lists are sorted by level: across levels order_semantic); any other list: order_semantic unless force (a warning). Never: QUST log
       entries, SCEN phases, PACK data inputs and their IDs (other data names
       them by place: order_semantic), conditions (move-condition: bad_op).
       Counts stay; the same place is "unchanged".
@@ -8415,9 +8435,10 @@ const char* OpHelp() {
   {"op":"vmad-add-fragment"|"vmad-remove-fragment","form":F,...[,"fragment":"Fragment_0"][,"file":"TIF__..."][,"script":..]}
       INFO, PACK, SCEN: "event":"OnBegin" / "OnEnd" (PACK also "OnChange"):
       flag and entry together, entries in flag order. SCEN phase: "phase":n,
-      "event":"OnStart" / "OnCompletion" (or "Action"). PERK: "index" (a PRKE
-      entry). QUST: "stage", "log" (default 0). The stage, phase or entry must
-      exist (force); one of each only. A new section needs "file"; an entry
+      "event":"OnStart" / "OnCompletion" (or "Action"). PERK: "index" (the
+      fragment index an entry's EPF3 names). QUST: "stage", "log" (default
+      0). The stage and log entry, phase or EPF3 index must exist (force); one
+      of each only. A new section needs "file"; an entry
       names that file unless "script" says otherwise. The section emptied by
       a remove stays unless "dropEmpty":true.
   {"op":"vmad-set-fragment-file","form":F,"file":"TIF__..."}

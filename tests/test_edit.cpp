@@ -6998,6 +6998,7 @@ void TestCheckDamageFindings() {
 #include "test_vmad_ctda.inc"
 #include "test_clean.inc"
 #include "test_items6.inc"
+#include "test_integration7.inc"
 
 }  // namespace
 
@@ -7153,6 +7154,7 @@ int wmain(int argc, wchar_t** argv) {
     TestCheckDamageFindings();
     RunCleanTests();
     RunItems6Tests();
+    RunIntegration7Tests();
     RemoveTestTemp();
     printf("%d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;

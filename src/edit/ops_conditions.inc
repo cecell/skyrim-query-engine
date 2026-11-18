@@ -79,9 +79,10 @@
 
     // set CTDA[n].type_flags / CTDA[n].run_on: values later bytes depend on. A change of the Use Global bit changes what
     // the comparison value holds (a float or a GLOB): the new one comes with it ("comp_value" in the op), a zero one
-    // stays zero, any other is refused (force: zeroed). A run on away from Reference (or an alias, package data or event
-    // data index) clears the reference; to one of those it needs "reference" in the op. Other type bits that change how
-    // the parameters read (0x02, 0x08) need force, as before.
+    // stays zero, any other is refused (force: zeroed). A run on away from Reference clears the reference; to it, it
+    // needs "reference" in the op. To quest alias / package data / event data it needs the index as "param3"; away
+    // from those, parameter 3 goes back to -1. Other type bits that change how the parameters read (0x02, 0x08) need
+    // force, as before.
     bool SetConditionKey(const Value& op, const std::string& formText, const std::string& fieldText, const Path& path, const Node& node,
                          const std::string& rt, OwnedBody& b, size_t target, const std::string& key, const Value& val, bool force) {
         if (b.subs[target].size < 32) return Fail("not_decodable", fieldText + ": the condition is shorter than 32 bytes; use raw");
@@ -135,30 +136,47 @@
                 if (!force) return Fail("bad_value", fieldText + ": run on " + std::to_string(now) + " is none of the eight (0 to 7); force to write it");
                 Warn(fieldText + ": run on " + std::to_string(now) + " is none of the eight (force)");
             }
+            // Run on Reference (2) names the reference at offset 24. Quest alias (5), package data (6) and event data
+            // (7) name their alias ID / data input / event member in parameter 3 (offset 28), with the reference 0:
+            // every such condition of the 80 Bethesda plugins has it that way (QUST 283 + 279, PACK 93 + 246, INFO,
+            // SCEN, SMBN, SMQN). Any other run on has no reference and parameter 3 back at -1.
             const Value* rv = op.Find("reference");
-            auto usesRef = [](uint32_t r) { return r == 2 || r == 5 || r == 6 || r == 7; };
-            uint32_t ref = U32At(c.data(), 24);
+            const Value* pv = op.Find("param3");
+            auto indexed = [](uint32_t r) { return r == 5 || r == 6 || r == 7; };
+            uint32_t ref = U32At(c.data(), 24), p3 = U32At(c.data(), 28);
             if (now != old) {
                 if (now == 2) {
+                    if (pv) return Fail("bad_op", fieldText + ": run on Reference takes \"reference\", not param3");
                     if (!rv) return Fail("needs_value", fieldText + ": run on Reference needs the reference in the same op (\"reference\")");
                     if (!ConditionForm(*rv, &PlacedTypes(), base + ".reference", force, &ref)) return false;
-                } else if (usesRef(now)) {
-                    int64_t idx;
-                    if (!rv || !rv->ToInt(&idx) || rv->kind() == Value::Kind::Float || idx < 0 || idx > 0xFFFFFFFFLL) {
-                        return Fail("needs_value", fieldText + ": run on " + std::to_string(now) +
-                                                       " needs its index (alias ID, package data or event data) as \"reference\" in the same op");
+                } else if (indexed(now)) {
+                    if (rv) {
+                        return Fail("bad_op", fieldText + ": run on " + std::to_string(now) +
+                                                  " holds its index in parameter 3: give it as \"param3\" (the reference stays 0)");
                     }
-                    ref = static_cast<uint32_t>(idx);
+                    int64_t idx;
+                    if (!pv || !pv->ToInt(&idx) || pv->kind() == Value::Kind::Float || idx < INT32_MIN || idx > 0xFFFFFFFFLL) {
+                        return Fail("needs_value", fieldText + ": run on " + std::to_string(now) +
+                                                       " needs its index (alias ID, package data input or event member) as \"param3\" in the same op");
+                    }
+                    if (ref) Warn(base + ".reference: cleared (it belonged to run on " + std::to_string(old) + ")");
+                    ref = 0;
+                    p3 = static_cast<uint32_t>(idx);
                 } else if (now <= 7) {
-                    if (rv) return Fail("bad_op", fieldText + ": run on " + std::to_string(now) + " has no reference");
+                    if (rv || pv) return Fail("bad_op", fieldText + ": run on " + std::to_string(now) + " has no reference and no index");
                     if (ref) Warn(base + ".reference: cleared (it belonged to run on " + std::to_string(old) + ")");
                     ref = 0;
                 }
-            } else if (rv) {
-                return Fail("bad_op", "reference goes with a change of run on; set " + base + ".reference on its own");
+                if (indexed(old) && !indexed(now)) {
+                    if (p3 != 0xFFFFFFFF) Warn(base + ".param3: back to -1 (it held index " + std::to_string(static_cast<int32_t>(p3)) + " of run on " + std::to_string(old) + ")");
+                    p3 = 0xFFFFFFFF;
+                }
+            } else if (rv || pv) {
+                return Fail("bad_op", std::string(rv ? "reference" : "param3") + " goes with a change of run on; set " + base + (rv ? ".reference" : ".param3") + " on its own");
             }
             PutU32(c.data() + 20, now);
             PutU32(c.data() + 24, ref);
+            PutU32(c.data() + 28, p3);
         }
         if (c == before) {
             Changed(formText, "unchanged", fieldText, JsonOf(val), JsonOf(val));
@@ -222,7 +240,7 @@
             uint32_t got;
             if (!ConditionForm(Value::Int(v), allowed, name + "." + l.path, force, &got)) return false;
         }
-        if (runOn != 2 && runOn <= 7 && U32At(c.data(), 24) && !(runOn >= 5)) {
+        if (runOn != 2 && runOn <= 7 && U32At(c.data(), 24)) {
             if (!force) return Fail("bad_value", name + ": a reference with run on " + std::to_string(runOn) + " (only Reference, 2, holds one); force");
             Warn(name + ": a reference with run on " + std::to_string(runOn) + " (force)");
         }
@@ -277,6 +295,13 @@
             !put("param3", 28, false)) {
             return false;
         }
+        // Quest alias / package data / event data: the index is parameter 3, the reference 0 (as in every Bethesda
+        // condition with those run-on values).
+        uint32_t runOn = U32(c.data() + 20);
+        if (runOn >= 5 && runOn <= 7) {
+            if (v.Find("reference")) return Fail("bad_op", "condition: run on " + std::to_string(runOn) + " holds its index in param3, not reference");
+            if (!v.Find("param3")) return Fail("needs_value", "condition: run on " + std::to_string(runOn) + " needs its index (alias ID, package data input or event member) as param3");
+        }
         *out = std::move(c);
         return true;
     }
@@ -327,7 +352,21 @@
             for (size_t i = 0; i < b.subs.size(); ++i) {
                 if (b.subs[i].sig != anchor || seen++ != static_cast<size_t>(occ)) continue;
                 if (after) {
-                    *run = RunAround(b.subs, i + 1);
+                    // X's own followers that come before its conditions (SPEL EFID: EFIT) stay with X: the list
+                    // starts after them, never between X and them. Past an objective target (QSTA) the conditions
+                    // are the target's: refused, name the QSTA.
+                    size_t j = i + 1;
+                    const int ctdaRank = MemberRank(rt, anchor, MakeSig("CTDA"));
+                    while (j < b.subs.size() && !IsConditionSig(b.subs[j].sig) && ctdaRank >= 0) {
+                        int r = MemberRank(rt, anchor, b.subs[j].sig);
+                        if (r < 0 || r > ctdaRank) break;
+                        if (SigIs(b.subs[j].sig, "QSTA")) {
+                            return Fail("ambiguous_position", "the conditions after " + SigText(anchor) + "[" + std::to_string(occ) +
+                                                                  "] are its targets' (QSTA): give list {\"after\":\"QSTA\"} with its occurrence");
+                        }
+                        ++j;
+                    }
+                    *run = RunAround(b.subs, j);
                 } else {
                     size_t first = i;
                     while (first > 0 && IsConditionSig(b.subs[first - 1].sig)) --first;

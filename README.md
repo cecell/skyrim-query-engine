@@ -404,8 +404,9 @@ in `src/edit/ops.h`, with undo, redo and structured results).
   overflow is refused. A scene's phases and actions are marker pairs (`HNAM` .. `HNAM`, `ANAM` .. `ANAM`): the closing
   marker is no item of its own.
 - **`move-sub`** moves the n-th item of a run of repeated subrecords (with its followers, or its whole item) to
-  another place in the same run. Lists the game reads as a set (inventory `CNTO`, `SPLO`, `XLKR`, leveled `LVLO`, an
-  NPC's factions, perks and head parts, a race's head parts, `ARMA` models, `LTEX` grass, `DIAL` topics) move freely;
+  another place in the same run. Lists the game reads as a set (inventory `CNTO`, `SPLO`, `XLKR`, an NPC's factions, perks
+  and head parts, `ARMA` models, `LTEX` grass) move freely; leveled `LVLO` entries move within their level (every
+  Bethesda leveled list is sorted by level; across levels needs `force`);
   for any other list the order may mean something the catalog can't tell, so it needs `force` (`order_semantic`).
   Quest log entries, scene phases and package data inputs are never moved (other data names them by their place),
   and conditions move with `move-condition`.

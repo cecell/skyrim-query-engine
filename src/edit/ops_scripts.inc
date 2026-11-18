@@ -477,19 +477,30 @@
         }
         if (rt == "PERK") {
             int64_t index;
-            if (!op.Find("index") || !op.Find("index")->ToInt(&index) || index < 0 || index > 0xFFFFFFFFLL) return Fail("bad_op", "index: the perk entry's index");
+            // A perk fragment is named by an entry's EPF3.fragment_index, not by the entry's place (25 of 25
+            // fragments of the Bethesda perks; only 13 of them at the entry's place).
+            if (!op.Find("index") || !op.Find("index")->ToInt(&index) || index < 0 || index > 0xFFFF) {
+                return Fail("bad_op", "index: the fragment index an entry's EPF3 names (0 to 65535)");
+            }
             auto it = std::find_if(f.perk.begin(), f.perk.end(), [&](const vmad::PerkEntry& p) { return p.index == static_cast<uint32_t>(index); });
-            *field = "perk entry " + std::to_string(index);
+            *field = "perk fragment " + std::to_string(index);
+            std::vector<uint32_t> epf3;
+            for (const SubView& s : x.b.subs)
+                if (SigIs(s.sig, "EPF3") && s.size >= 4) epf3.push_back(static_cast<uint32_t>(s.data[2] | s.data[3] << 8));
+            bool named = std::find(epf3.begin(), epf3.end(), static_cast<uint32_t>(index)) != epf3.end();
             if (!add) {
-                if (it == f.perk.end()) return Fail("not_found", "no fragment for " + *field);
+                if (it == f.perk.end()) return Fail("not_found", "no " + *field);
                 f.perk.erase(it);
+                if (named) Warn(*field + ": an entry's EPF3 still names it (left as it is)");
                 return true;
             }
-            if (it != f.perk.end()) return Fail("duplicate", "a fragment for " + *field + " is there already");
-            size_t entries = CountSig(x.b, "PRKE");
-            if (static_cast<size_t>(index) >= entries) {
-                if (!force) return Fail("not_found", *field + ": the perk has " + std::to_string(entries) + " entries; force");
-                Warn(*field + ": the perk has " + std::to_string(entries) + " entries (force)");
+            if (it != f.perk.end()) return Fail("duplicate", "a " + *field + " is there already");
+            if (!named) {
+                std::string have;
+                for (uint32_t k : epf3) have += (have.empty() ? "" : " ") + std::to_string(k);
+                std::string why = *field + ": no entry's EPF3 names fragment " + std::to_string(index) + " (EPF3 indexes: " + (have.empty() ? "none" : have) + ")";
+                if (!force) return Fail("not_found", why + "; force");
+                Warn(why + " (force)");
             }
             if (f.perk.size() >= 0xFFFF) return Fail("count_overflow", "65,535 perk fragments");
             vmad::PerkEntry p;
@@ -515,7 +526,7 @@
         if (it != f.quest.end()) return Fail("duplicate", "a fragment for " + *field + " is there already");
         auto stages = StagesOf(x.b);
         auto st = stages.find(static_cast<uint32_t>(stage));
-        if (st == stages.end() || static_cast<uint32_t>(log) >= std::max<uint32_t>(st->second, 1)) {
+        if (st == stages.end() || static_cast<uint32_t>(log) >= st->second) {
             std::string why = st == stages.end() ? "the quest has no stage " + std::to_string(stage)
                                                  : "stage " + std::to_string(stage) + " has " + std::to_string(st->second) + " log entries";
             if (!force) return Fail("not_found", why + "; force");

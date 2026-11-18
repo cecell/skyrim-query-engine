@@ -223,10 +223,11 @@ void TestConditionRunOn() {
     r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000804","field":"CTDA[0].run_on","value":2,"reference":"Skyrim.esm:000014"})"));
     CHECK(r.ok);
     CHECK(BytesOf(f.Out(), id, "CTDA") == Ctda(0, kOne, 72, 0x01000803, 0, 2, 0x14));
-    // Quest alias: its alias ID as the reference.
-    r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000804","field":"CTDA[0].run_on","value":5,"reference":3})"));
-    CHECK(r.ok);
-    CHECK(BytesOf(f.Out(), id, "CTDA") == Ctda(0, kOne, 72, 0x01000803, 0, 5, 3));
+    // Quest alias: its alias ID goes in parameter 3, the reference is cleared (integration-7: this test used to pin
+    // the ID at the reference's offset, which no Bethesda condition has).
+    r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000804","field":"CTDA[0].run_on","value":5,"param3":3})"));
+    CHECK(r.ok && HasWarning(r, "cleared"));
+    CHECK(BytesOf(f.Out(), id, "CTDA") == Ctda(0, kOne, 72, 0x01000803, 0, 5, 0, 3));
     // Run on 8 is none of the eight.
     r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000804","field":"CTDA[0].run_on","value":8})"));
     CHECK(!r.ok && r.code == "bad_value");
@@ -589,10 +590,12 @@ void TestVmadFragments() {
     CHECK(r.ok);
     CHECK(BytesOf(p.Out(), id, "VMAD") == Join({VmadHead(0), Bytes{2, 6}, W16("TIF__0800"), Bytes{1}, W16("TIF__0800"), W16("Fragment_0"), Bytes{1},
                                                  W16("TIF__0800"), W16("Fragment_2")}));
-    // PERK: by entry index, checked against PRKE.
+    // PERK: by the fragment index an entry's EPF3 names (integration-7: this test used to add fragment 1 to a perk
+    // whose entries had no EPF3, checked against the entry count; the index is EPF3's, not the entry's place).
     Bytes perkSec = Join({Bytes{2}, W16("PRKF_X"), Bytes{1, 0}, U32Bytes(0), Bytes{1}, W16("PRKF_X"), W16("Fragment_0")});
     Fixture k(OneRecord("PERK", Join({Sub("EDID", Str("P")), Sub("VMAD", Join({VmadHead(0), perkSec})), Sub("PRKE", Bytes{2, 0, 0}),
-                                      Sub("PRKF", Bytes{}), Sub("PRKE", Bytes{2, 0, 0}), Sub("PRKF", Bytes{})})));
+                                      Sub("EPF3", Bytes{0, 0, 0, 0}), Sub("PRKF", Bytes{}), Sub("PRKE", Bytes{2, 0, 0}),
+                                      Sub("EPF3", Bytes{0, 0, 1, 0}), Sub("PRKF", Bytes{})})));
     r = k.ed->Apply(Op(R"({"op":"vmad-add-fragment","form":"Test.esp:000800","index":5,"fragment":"Fragment_5"})"));
     CHECK(!r.ok && r.code == "not_found");
     r = k.ed->Apply(Op(R"({"op":"vmad-add-fragment","form":"Test.esp:000800","index":0,"fragment":"Fragment_5"})"));
@@ -602,7 +605,7 @@ void TestVmadFragments() {
     CHECK(BytesOf(k.Out(), id, "VMAD") == Join({VmadHead(0), Bytes{2}, W16("PRKF_X"), Bytes{2, 0}, U32Bytes(0), Bytes{1}, W16("PRKF_X"), W16("Fragment_0"),
                                                  U32Bytes(1), Bytes{1}, W16("PRKF_X"), W16("Fragment_1")}));
     r = k.ed->Apply(Op(R"({"op":"vmad-remove-fragment","form":"Test.esp:000800","index":0})"));
-    CHECK(r.ok);
+    CHECK(r.ok && HasWarning(r, "EPF3 still names"));
     // The file name alone: entries keep theirs.
     r = k.ed->Apply(Op(R"({"op":"vmad-set-fragment-file","form":"Test.esp:000800","file":"PRKF_Other"})"));
     CHECK(r.ok);
