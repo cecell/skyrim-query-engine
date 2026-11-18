@@ -150,7 +150,39 @@ void TestDisplayFields() {
     CHECK(s.fields.size() == 4 && s.fields[0].second.disp.empty() && s.fields[1].second.disp == "x255");
 }
 
+// Selectors of check 2: texture hashes by form version, SPGD.DATA's extra slots, PERK quest entries by form
+// version, WEAP.CRDT flags (the byte only).
+void TestSelectorFields() {
+    Bytes tri = Join({U32Bytes(0x11111111), Bytes{'d', 'd', 's', 0}, U32Bytes(0x22222222)});
+    auto modt = [&](uint16_t fv, const Bytes& b) { return FieldJson(OneOf("STAT", {{"EDID", Str("S")}, {"MODT", b}}, fv), "MODT"); };
+    CHECK(modt(44, U32Bytes(0)) == R"({"counter_count":0})");  // n = 0: no textures (was a 4-byte tail)
+    CHECK(modt(44, Join({U32Bytes(2), U32Bytes(1), U32Bytes(0), tri})) ==
+          R"({"counter_count":2,"texture_count":1,"addon_count":0,"_3":[{"file_hash":286331153,"extension":"64647300","folder_hash":572662306}],"_4":[]})");
+    CHECK(modt(39, Join({U32Bytes(2), U32Bytes(1), U32Bytes(0)})) == R"([{"file_hash":2,"extension":"01000000","folder_hash":0}])");
+    CHECK(modt(30, U32Bytes(2)) == R"("02000000")");  // not read before form version 38
+    // BPTD.NAM5 uses the same rule after its size test.
+    CHECK(FieldJson(OneOf("BPTD", {{"EDID", Str("B")}, {"NAM5", U32Bytes(0)}}), "NAM5") == R"({"counter_count":0})");
+    Bytes spgd;
+    for (int i = 0; i < 24; ++i) spgd = Join({spgd, U32Bytes(i < 12 ? 0 : i)});
+    std::string s = FieldJson(OneOf("SPGD", {{"DATA", spgd}}), "DATA");
+    CHECK(s.find(R"("extra_slots":[12,13,14,15,16,17,18,19,20,21,22,23])") != std::string::npos && s.find("undecoded") == std::string::npos);
+    CHECK(FieldJson(OneOf("SPGD", {{"DATA", Bytes(48, 0)}}), "DATA").find(R"("extra_slots":null)") != std::string::npos);
+    // PERK quest entries: a u16 stage from form version 43, a sign-extended byte before.
+    Bytes quest = Join({U32Bytes(0), Bytes{200, 0, 0, 0}});
+    auto perk = [&](uint16_t fv) {
+        auto v = FieldsJson(OneOf("PERK", {{"EDID", Str("P")}, {"DATA", Bytes{0, 0, 1, 1, 0}}, {"PRKE", Bytes{0, 0, 0}}, {"DATA", quest},
+                                           {"PRKF", {}}}, fv), "DATA");
+        return v.size() == 2 ? v[1] : std::string();
+    };
+    CHECK(perk(44) == R"({"quest":null,"stage":200,"unused":"0000"})");
+    CHECK(perk(42) == R"({"quest":null,"stage":-56,"unused":"000000"})");
+    // WEAP.CRDT: the flags byte, never the padding after it.
+    Bytes crdt = Join({Bytes{10, 0, 0, 0}, F32Bytes(1), Bytes{1, 0xFF, 0xFF, 0xFF}, Bytes(4, 0), U32Bytes(0), Bytes(4, 0)});
+    CHECK(FieldJson(OneOf("WEAP", {{"EDID", Str("W")}, {"CRDT", crdt}}), "CRDT").find(R"("flags":1,)") != std::string::npos);
+}
+
 void RunCatalogEngineDataTests() {
+    TestSelectorFields();
     TestDisplayFields();
     TestPackedFields();
     TestContextFields();
