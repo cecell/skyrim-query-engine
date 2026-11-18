@@ -392,7 +392,7 @@ in `src/edit/ops.h`, with undo, redo and structured results).
 - **A new plugin from nothing (`new-plugin`):** `skqeedit new-plugin X.esp [--version 1.70] [--master Skyrim.esm]..
   [--esm] [--esl] [--localized] [--author T] [--description T] [--data <folder>] [--load-order plugins.txt]` writes
   the header the Creation Kit writes for an empty plugin: `TES4` at form version 44, `HEDR` 1.71 (or 1.70) with record
-  count 0 and next object ID 0x800 (0x001 for a light plugin with `HEDR` 1.71 and a master), `CNAM` / `SNAM` when
+  count 0 and next object ID 0x800 (0x001 for a light plugin with `HEDR` 1.71 and a master), `CNAM` (the author, else `DEFAULT` as the CK writes) / `SNAM` when
   given (UTF-8), the masters, `INTV` 1. Masters go through `add-master`: with `--data` placed by the load order rules
   and each `DATA` holding the master's file size, else in the order given with `DATA` 0. An existing file is kept
   unless `--overwrite` (or `--force`).
@@ -527,10 +527,13 @@ in `src/edit/ops.h`, with undo, redo and structured results).
   (a table entry, an inline name). A table that holds entries that are not UTF-8 (the Creation Kit's and other
   editors' saves hold Windows-1252) takes new UTF-8 text with a warning that counts them. `convert-text-utf8`
   converts what is there: a plain plugin's inline text fields, or a localized plugin's string tables (every language
-  found, or `language`), read as Windows-1252 unless `codepage` (or `codepages` per language, e.g.
+  found, or `language`), each language read in its own code page (1252 western, 1250 polish / czech / hungarian, 1251 russian, 1253
+  greek, 1254 turkish, 932 japanese; a language with none known, chinese, refused unless named), inline text as
+  Windows-1252, unless `codepage` (or `codepages` per language, e.g.
   `{"polish":1250}`) names another; ASCII and UTF-8 are left alone, IDs stay, each converted text is listed with its
   bytes before and after, and a byte the code page leaves undefined refuses it. Script names, property names and
-  condition strings (`VMAD`, `CIS1`, `CIS2`) are not display text and stay Windows-1252.
+  condition strings (`VMAD`, `CIS1`, `CIS2`) are not display text and stay Windows-1252, and so do file paths
+  (`MODL`, `ICON`, texture sets: the game finds files by them) and other text that is no text field.
 - **Damaged localized plugins:** text written inline under the localized flag (a text
   subrecord that is not a 4-byte ID, or four bytes of text that are no ID of its table)
   is what a Creation Kit save of a localized plugin leaves. `skqeedit selfcheck` reports

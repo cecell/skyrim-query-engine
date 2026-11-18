@@ -605,6 +605,29 @@
     }
     int lvloInternal_ = 0;  // add-sub's own steps (a zero entry, then its values): judged once, at the end
 
+    // A new leveled list's entries (add-record's subs) put in level order, each with its COED, entries of one level
+    // in the order given. False when the entries are not one run (left as they are). *moved: the order changed.
+    static bool SortLvloItems(const std::string& rt, OwnedBody& b, bool* moved) {
+        *moved = false;
+        if (!IsLeveledList(rt) || LvloSorted(b.subs)) return true;
+        std::vector<std::pair<size_t, size_t>> items;
+        for (size_t i = 0; i < b.subs.size(); ++i) {
+            if (!SigIs(b.subs[i].sig, "LVLO")) continue;
+            size_t end = BlockEnd(rt, b.subs, i);
+            if (!items.empty() && items.back().second != i) return false;
+            items.emplace_back(i, end);
+            i = end - 1;
+        }
+        std::vector<std::vector<SubView>> parts;
+        for (const auto& [s, e2] : items) parts.emplace_back(b.subs.begin() + static_cast<std::ptrdiff_t>(s), b.subs.begin() + static_cast<std::ptrdiff_t>(e2));
+        std::stable_sort(parts.begin(), parts.end(), [](const std::vector<SubView>& x, const std::vector<SubView>& y) { return LvloLevel(x[0]) < LvloLevel(y[0]); });
+        size_t w = items.front().first;
+        for (const auto& p : parts)
+            for (const SubView& s : p) b.subs[w++] = s;
+        *moved = true;
+        return true;
+    }
+
     // set of an LVLO (its level, or the whole entry): a list that was sorted by level must stay so. Refused
     // (order_semantic) unless force, which writes it with a warning.
     bool LvloStaysSorted(const std::string& rt, const Sig& sig, const std::vector<SubView>& before, const std::vector<SubView>& after, bool force) {
@@ -650,6 +673,7 @@
         for (size_t j = 0; j < parts.size(); ++j)
             if (LvloLevel(parts[j][0]) <= level) to = j + 1;
         parts.insert(parts.begin() + static_cast<std::ptrdiff_t>(to), moved);
+        if (e.nextAdded_.set && SigIs(e.nextAdded_.sig, "LVLO")) e.nextAdded_.occurrence = to;  // its COED follows it there
         size_t w = items.front().first;
         for (const auto& p : parts)
             for (const SubView& s : p) b.subs[w++] = s;

@@ -1505,7 +1505,7 @@ int CmdOneOp(const std::wstring& opName, const std::vector<std::wstring>& args) 
 
 // skqeedit new-plugin <file>: a new, empty plugin with a header as the Creation Kit writes one: TES4 at form version
 // 44, HEDR (1.71, or 1.70 with --version 1.70; record count 0; next object ID 0x800, or 0x001 for a light plugin with
-// HEDR 1.71 and a master), CNAM / SNAM when given (UTF-8), the masters with their DATA, INTV 1. Flags: --esm, --esl,
+// HEDR 1.71 and a master), CNAM (the author, else "DEFAULT" as the CK writes) / SNAM when given (UTF-8), the masters with their DATA, INTV 1. Flags: --esm, --esl,
 // --localized. Masters (--master, repeatable) are added by add-master: placed by the load order rules from their files
 // with --data (DATA then holds each file's size), else in the order given. An existing file is kept unless --overwrite
 // (or --force).
@@ -1596,7 +1596,8 @@ int CmdNewPlugin(const std::vector<std::wstring>& args) {
     }
     skqe::Value header = skqe::Value::Map();
     header.Set("op", skqe::Value::Str("set-header"));
-    if (haveAuthor) header.Set("author", skqe::Value::Str(author));
+    // No author given: "DEFAULT", what the Creation Kit writes then.
+    header.Set("author", skqe::Value::Str(haveAuthor ? author : std::string("DEFAULT")));
     if (haveDescription) header.Set("description", skqe::Value::Str(description));
     // A light plugin with HEDR 1.71 and a master counts its own object IDs from 0x001.
     if (esl && version > 1.705f && !masters.empty()) header.Set("nextObjectId", skqe::Value::Str("000001"));

@@ -928,14 +928,45 @@ struct Editor::Impl {
         // A follower goes into the last item of its leader, at its place among the leader's followers (MODT before
         // MODS, an effect's EFIT before its conditions). Which item: the last one; "after" with "occurrence" names
         // another.
+        // Of several leaders the table gives a follower (a reference's INAM: patrol XPRD or room marker XRMR), the one
+        // nearest the end of the record. The item the previous op of this editor added (an LVLO that went to its
+        // level's place) takes it when that item's leader is one of them.
+        size_t leaderAt = SIZE_MAX;
         for (const Follower& f : kFollowers) {
             if (!AppliesTo(f.rt, rt) || std::memcmp(f.follower, sig.data(), 4) != 0) continue;
             for (size_t i = b.subs.size(); i-- > 0;) {
                 if (SigIs(b.subs[i].sig, f.leader)) {
-                    *at = MemberSlot(rt, b.subs, i, sig);
-                    return true;
+                    if (leaderAt == SIZE_MAX || i > leaderAt) leaderAt = i;
+                    break;
                 }
             }
+            if (e.lastAdded_.set && e.lastAdded_.form == placingForm_ && SigIs(e.lastAdded_.sig, f.leader)) {
+                size_t seen = 0;
+                for (size_t i = 0; i < b.subs.size(); ++i) {
+                    if (b.subs[i].sig != e.lastAdded_.sig) continue;
+                    if (seen++ == e.lastAdded_.occurrence) {
+                        leaderAt = i;
+                        break;
+                    }
+                }
+                break;
+            }
+        }
+        if (leaderAt != SIZE_MAX) {
+            // A member the item holds once (the game and the Creation Kit read it by place): never a second copy.
+            static const char* const kOnce[] = {"INAM", "PDTO", "XPPA", "FNAM", "FULL", "TNAM", "EAMT", "ALCA", "ALCL", "EPF2", "EPF3", "EPFD",
+                                                "TINC", "TINV", "TIAS", "COED", "EFIT", "MODT", "MODS", "MO2T", "MO2S", "MO3T", "MO3S",
+                                                "MO4T", "MO4S", "MO5T", "MO5S", "DMDT", "DMDS", "XAMC", "XPSC", "XRGB", "XAPR", "XWCU", "ATKE"};
+            const bool once = std::any_of(std::begin(kOnce), std::end(kOnce), [&](const char* s) { return SigIs(sig, s); });
+            const size_t end = BlockEnd(rt, b.subs, leaderAt);
+            for (size_t j = leaderAt + 1; once && j < end; ++j) {
+                if (b.subs[j].sig == sig && MemberRank(rt, b.subs[leaderAt].sig, sig) >= 0) {
+                    return Fail("duplicate_member", SigText(b.subs[leaderAt].sig) + "'s item already holds a " + SigText(sig) +
+                                                        ", which it holds once (read by place): set it instead, or name another item with after and occurrence");
+                }
+            }
+            *at = MemberSlot(rt, b.subs, leaderAt, sig);
+            return true;
         }
         std::string why;
         if (!SlotByOrder(rt, b, sig, at, &why)) {
@@ -1010,6 +1041,15 @@ struct Editor::Impl {
         for (size_t i = 0; i < b.subs.size(); ++i) {
             auto it = positions.find(b.subs[i].sig);
             if (it == positions.end()) continue;
+            // The first subrecord of an item that runs to an end marker (a quest alias ALST / ALLS .. ALED, a perk
+            // entry PRKE .. PRKF) starts the ranking afresh at its own position, also below the previous field's: a
+            // reference alias right after a location alias ranks its fields as a reference alias's.
+            if (EndMarkedGroup(rt, b.subs[i].sig)) {
+                placedAt[i] = it->second.front();
+                prev = placedAt[i];
+                lastAt[b.subs[i].sig] = i;
+                continue;
+            }
             auto last = lastAt.find(b.subs[i].sig);
             if (last != lastAt.end() && placedAt[last->second] != INT_MAX && BlockEnd(rt, b.subs, last->second) == i) {
                 placedAt[i] = placedAt[last->second];
@@ -1026,16 +1066,85 @@ struct Editor::Impl {
             placedAt[i] = *p;
             prev = *p;
         }
+        *at = 0;
         for (size_t i = b.subs.size(); i-- > 0;) {
             if (placedAt[i] <= rank) {
+                if (const GroupItem* g = EndMarkedGroup(rt, b.subs[i].sig)) {
+                    // The first subrecord of an end-marked item, and the new field's place lies before that item's
+                    // end marker: right after the first subrecord (every field of the item there ranks after it).
+                    bool inside = false;
+                    for (const auto& en : *order)
+                        if (SigIs(en.sig, g->end) && en.position > rank && en.position > placedAt[i]) inside = true;
+                    if (inside) {
+                        *at = i + 1;
+                        break;
+                    }
+                }
                 // After that item; a member of it (an INFO response's NAM1 after its TRDT) at its place among the
                 // item's members.
                 *at = MemberRank(rt, b.subs[i].sig, sig) >= 0 ? MemberSlot(rt, b.subs, i, sig) : BlockEnd(rt, b.subs, i);
-                return true;
+                break;
             }
         }
-        *at = 0;
+        // A field written only inside end-marked items (a quest alias's fields, a perk entry point's) never goes
+        // outside one: when the place found is in no such item (the last alias is of the other kind, or there is none)
+        // the editor can't tell which item is meant.
+        if (OnlyInsideEndMarkedItems(rt, *order, sig) && !InsideEndMarkedItem(rt, b.subs, *at)) {
+            *why = "ambiguous: " + SigText(sig) + " belongs inside an item (" + EndMarkedLeaders(rt) +
+                   " .. its end marker) and the place found is in none; give after with occurrence to name the item";
+            return false;
+        }
         return true;
+    }
+
+    // The item table's row for `sig` when it opens an item that runs to an end marker other than itself (quest aliases,
+    // perk entries); null otherwise.
+    static const GroupItem* EndMarkedGroup(const std::string& rt, const Sig& sig) {
+        for (const GroupItem& g : kGroupItems)
+            if (AppliesTo(g.rt, rt) && g.end && std::strcmp(g.end, g.leader) != 0 && SigIs(sig, g.leader)) return &g;
+        return nullptr;
+    }
+    static std::string EndMarkedLeaders(const std::string& rt) {
+        std::string s;
+        for (const GroupItem& g : kGroupItems)
+            if (AppliesTo(g.rt, rt) && g.end && std::strcmp(g.end, g.leader) != 0) s += (s.empty() ? "" : " / ") + std::string(g.leader, 4);
+        return s;
+    }
+    // Every position of `sig` in the order table lies within the span of an end-marked item (its first subrecord's
+    // first position to its end marker's last), and `sig` is neither such a first subrecord nor an end marker.
+    static bool OnlyInsideEndMarkedItems(const std::string& rt, const std::vector<FieldOrder::Entry>& order, const Sig& sig) {
+        std::vector<std::pair<int, int>> spans;
+        for (const GroupItem& g : kGroupItems) {
+            if (!AppliesTo(g.rt, rt) || !g.end || std::strcmp(g.end, g.leader) == 0) continue;
+            if (SigIs(sig, g.leader) || SigIs(sig, g.end)) return false;
+            int lo = INT_MAX, hi = INT_MIN;
+            for (const auto& en : order) {
+                if (SigIs(en.sig, g.leader)) lo = std::min(lo, en.position);
+                if (SigIs(en.sig, g.end)) hi = std::max(hi, en.position);
+            }
+            if (lo < hi) spans.emplace_back(lo, hi);
+        }
+        if (spans.empty()) return false;
+        bool any = false;
+        for (const auto& en : order) {
+            if (en.sig != sig) continue;
+            any = true;
+            bool in = false;
+            for (const auto& s : spans) in = in || (en.position > s.first && en.position < s.second);
+            if (!in) return false;
+        }
+        return any;
+    }
+    // `at` lies inside an end-marked item: after its first subrecord and not past its end marker.
+    static bool InsideEndMarkedItem(const std::string& rt, const std::vector<SubView>& subs, size_t at) {
+        for (size_t j = 0; j < subs.size() && j < at; ++j) {
+            const GroupItem* g = EndMarkedGroup(rt, subs[j].sig);
+            if (!g) continue;
+            size_t end = BlockEnd(rt, subs, j);
+            size_t last = end > 0 && end - 1 > j && SigIs(subs[end - 1].sig, g->end) ? end - 1 : end;
+            if (at > j && at <= last) return true;
+        }
+        return false;
     }
 
     static bool IsFollowerOf(const std::string& rt, const Sig& s, const Sig& leader) {
@@ -1796,6 +1905,7 @@ struct Editor::Impl {
         return true;
     }
 
+    uint32_t placingForm_ = 0;  // the stored FormID of the record add-sub places into (0: a new record)
     uint32_t rewriting_ = 0;  // the stored FormID of the record RewriteAllRecords is at
 
     // Every record of the document with text, rewritten in file order; the tree
@@ -1958,11 +2068,24 @@ struct Editor::Impl {
     // convert-text-utf8: existing text that is not UTF-8 rewritten as UTF-8, which is what the game reads (string tables
     // and inline text alike, in every language). A plain plugin: its text fields inline. A localized plugin: its string
     // tables (every language found, or "language"), entries keeping their IDs; the three tables of a language are saved
-    // together. ASCII and valid UTF-8 are left as they are. The source code page is Windows-1252 unless "codepage" (all)
+    // together. ASCII and valid UTF-8 are left as they are. The source code page is the language's own (LanguageCodePage; inline text: Windows-1252) unless "codepage" (all)
     // or "codepages" ({"polish":1250}, per language) says another. Every converted entry is reported with its bytes
     // before and after. Bytes the code page leaves undefined refuse the op (bad_text): nothing changes.
+    // The code page a language's old tables are in (the languages of the game and of the translations in the wild);
+    // 0: not known (chinese: 936 or 950).
+    static int64_t LanguageCodePage(const std::string& lang) {
+        static const std::map<std::string, int64_t> kPages = {
+            {"english", 1252}, {"french", 1252}, {"german", 1252},   {"italian", 1252},   {"spanish", 1252},
+            {"portuguese", 1252}, {"danish", 1252}, {"finnish", 1252}, {"norwegian", 1252}, {"swedish", 1252},
+            {"polish", 1250},  {"czech", 1250},  {"hungarian", 1250}, {"russian", 1251},  {"greek", 1253},
+            {"turkish", 1254}, {"japanese", 932}};
+        auto it = kPages.find(Lower(lang));
+        return it == kPages.end() ? 0 : it->second;
+    }
+
     bool OpConvertTextUtf8(const Value& op) {
         int64_t defaultCp = 1252;
+        const bool cpGiven = op.Find("codepage") != nullptr;
         if (const Value* v = op.Find("codepage")) {
             if (!v->ToInt(&defaultCp) || defaultCp <= 0 || defaultCp > 65535 || defaultCp == 65001) return Fail("bad_op", "codepage is a Windows code page number such as 1252");
         }
@@ -2013,7 +2136,6 @@ struct Editor::Impl {
                 if (!leaf) return true;  // does not decode: left as it is
                 const uint8_t* p = s.data + leaf->offset;
                 size_t n = leaf->size;
-                const bool nul = n > 0 && p[n - 1] == 0;
                 size_t len = strnlen(reinterpret_cast<const char*>(p), n);
                 std::string utf8;
                 bool changed = false;
@@ -2022,8 +2144,9 @@ struct Editor::Impl {
                     out->assign(p, p + n);
                     return true;
                 }
+                // The text up to its first NUL converted; the NUL and any bytes after it kept as they were.
                 out->assign(utf8.begin(), utf8.end());
-                if (nul) out->push_back(0);
+                out->insert(out->end(), p + len, p + n);
                 ++converted;
                 Changed(FormKey(rewriting_), "convert-text-utf8", rt + "." + SigText(s.sig), JsonText(HexOf(p, n)),
                         JsonText(HexOf(out->data(), out->size())));
@@ -2031,6 +2154,8 @@ struct Editor::Impl {
             };
             if (!RewriteAllRecords(false, fn, &records)) return false;
             if (!converted) Changed(doc.name(), "unchanged", "text", "", "all ASCII or UTF-8");
+            else Warn(std::to_string(converted) + " inline text(s) read as code page " + std::to_string(defaultCp) +
+                      (cpGiven ? "" : " (Windows-1252, the default: give codepage when the plugin's text is in another language)"));
             return true;
         }
         std::vector<std::string> langs;
@@ -2046,18 +2171,31 @@ struct Editor::Impl {
         };
         std::vector<Conv> all;
         for (const auto& lang : langs) {
+            // The language's own code page (codepages names one, else codepage for all, else the language's known
+            // page); a language with none known is refused once it holds text that is not UTF-8.
             auto pl = perLanguage.find(Lower(lang));
-            const int64_t cp = pl == perLanguage.end() ? defaultCp : pl->second;
+            const int64_t cp = pl != perLanguage.end() ? pl->second : cpGiven ? defaultCp : LanguageCodePage(lang);
             const LanguageTables& t = Tables(lang);
+            size_t n = 0;
             for (int c = 0; c < 3; ++c) {
                 for (const auto& [id, raw] : t.raw[c]) {
+                    const auto* p = reinterpret_cast<const uint8_t*>(raw.data());
+                    if (std::all_of(p, p + raw.size(), [](uint8_t b) { return b < 0x80; }) || IsValidUtf8(p, raw.size())) continue;  // left as it is
+                    const std::string where = lang + " " + StringsExt(c) + " ID " + std::to_string(id);
+                    if (cp == 0) {
+                        return Fail("bad_op", where + " is not UTF-8 and no code page is known for " + lang +
+                                                  ": give codepages, e.g. {\"" + lang + "\":936}; nothing was changed");
+                    }
                     std::string utf8;
                     bool changed = false;
-                    const std::string where = lang + " " + StringsExt(c) + " ID " + std::to_string(id);
-                    if (!toUtf8(reinterpret_cast<const uint8_t*>(raw.data()), raw.size(), cp, where, &utf8, &changed)) return false;
-                    if (changed) all.push_back({lang, c, id, raw, utf8});
+                    if (!toUtf8(p, raw.size(), cp, where, &utf8, &changed)) return false;
+                    if (changed) {
+                        all.push_back({lang, c, id, raw, utf8});
+                        ++n;
+                    }
                 }
             }
+            if (n) Warn(lang + ": " + std::to_string(n) + " entr" + (n == 1 ? "y" : "ies") + " read as code page " + std::to_string(cp));
         }
         for (const Conv& v : all) {
             PutEntry(v.lang, v.c, v.id, v.after);
@@ -2641,6 +2779,7 @@ struct Editor::Impl {
             text = pat && PatternIsLeaf(*pat) && LeafTypeName(*pat) == "lstring";
         }
         size_t at = 0;
+        placingForm_ = stored;
         if (!PlaceNew(rt, b, sig, op, &at, true)) return false;
         std::vector<SubView> oldSubs = b.subs;
         std::string after = JsonText(HexOf(bytes.data(), bytes.size()));
@@ -2661,6 +2800,12 @@ struct Editor::Impl {
             if (f.rt && AppliesTo(f.rt, rt) && SigIs(sig, f.leader)) parts += (parts.empty() ? "" : " ") + std::string(f.follower, 4);
         if (!parts.empty() && BlockEnd(rt, b.subs, at) == at + 1) {
             Warn(rt + " " + SigText(sig) + " starts an item that also has " + parts + ": add those right after it (after: \"" + SigText(sig) + "\")");
+        }
+        {
+            // This op's new item, for a follower the next op adds (LvloPlaceNew moves it with the entry).
+            size_t occ = 0;
+            for (size_t i = 0; i < at; ++i) occ += b.subs[i].sig == sig;
+            e.nextAdded_ = {true, stored, sig, occ};
         }
         if (SigIs(sig, "LVLO")) {
             size_t k = 0;
@@ -3973,7 +4118,9 @@ struct Editor::Impl {
             // From 0x800 up; a light plugin with HEDR 1.71 and a master from 0x001 up (its next object ID may sit below
             // 0x800, and the Creation Kit gives that ID out).
             id = std::max<uint32_t>(next, Light171() ? 0x001 : 0x800);
-            while (id <= 0xFFFFFF && used.count(id)) ++id;
+            // Past IDs records hold and IDs broken references here name (a new record there would be what they name).
+            const std::set<uint32_t>& named = DanglingCached();
+            while (id <= 0xFFFFFF && (used.count(id) || named.count(id))) ++id;
             if (id > 0xFFFFFF) return Fail("id_exhausted", "no object IDs left: every ID from HEDR's next object ID to FFFFFF is used");
             *newNext = nextAfter(id);
         }
@@ -4053,6 +4200,7 @@ struct Editor::Impl {
             Bytes bytes;
             if (!NewSubBytes(t, sig, spec, newText, &bytes)) return false;
             size_t at = b.subs.size();
+            placingForm_ = 0;  // a new record: no item of an earlier op
             if (e.data_->order.Of(t) && !PlaceNew(t, b, sig, spec, &at)) return false;
             b.Insert(at, sig, std::move(bytes));
             return SyncCounts(t, b, sig);
@@ -4089,6 +4237,12 @@ struct Editor::Impl {
             }
         }
 
+        // A leveled list is written sorted by level, as add-sub keeps it (each entry with its COED).
+        {
+            bool moved = false;
+            if (!SortLvloItems(t, b, &moved)) return Fail("order_semantic", t + " LVLO: the entries are not one run; give them one after another");
+            if (moved) Changed(doc.name() + ":" + Hex6(formId), "add-record", "LVLO", "", "entries sorted by level");
+        }
         auto rec = std::make_shared<Node>();
         std::memcpy(rec->header.data(), type.data(), 4);
         SetU32(rec.get(), 8, flags);
@@ -5826,6 +5980,21 @@ struct Editor::Impl {
             PruneEmpty(up);
             if (interior) BumpIncc(-1);
             if (!RefreshHedr()) return false;
+            // A freed ID at or above the next object ID that references here still name: the counter goes past it
+            // (a light 1.71 plugin: to its lowest free ID past every such ID), so no new record takes it.
+            {
+                const uint32_t now = NextObjectId(), freed = stored & 0xFFFFFF;
+                if (freed >= (now & 0xFFFFFF)) {
+                    std::set<uint32_t> named = DanglingOwnRefs();
+                    if (named.count(freed)) {
+                        uint32_t want = Light171() ? LightNextId(named, SelfObjectIds()) : std::min<uint32_t>(freed + 1, 0xFFFFFF);
+                        if (want > (now & 0xFFFFFF)) {
+                            if (!RefreshHedr((now & 0xFF000000u) | want)) return false;
+                            Changed(doc.name(), "delete-record", "HEDR next object ID", Hex6(now & 0xFFFFFF), Hex6(want));
+                        }
+                    }
+                }
+            }
             for (const auto& [t, f, id] : kidsGone)
                 if (!SyncOnam(t, f, id, false)) return false;
             Changed(formText, "remove-record", rt);
@@ -7504,6 +7673,14 @@ struct Editor::Impl {
         RemapTree(probe, {}, self, &probeStats);
         return out;
     }
+    // DanglingOwnRefs of the current tree, kept while the tree is the same.
+    const std::set<uint32_t>& DanglingCached() {
+        if (e.danglingRoot_ != doc.rootPtr()) {
+            e.dangling_ = DanglingOwnRefs();
+            e.danglingRoot_ = doc.rootPtr();
+        }
+        return e.dangling_;
+    }
     void WarnDanglingKept(const std::set<uint32_t>& dangling) {
         if (dangling.empty()) return;
         std::string some;
@@ -8054,6 +8231,7 @@ std::vector<std::string> HeaderDamageOf(const Document& doc, bool leRepairs) {
 OpResult Editor::Apply(const Value& op) {
     NodePtr before = doc_->rootPtr();
     StringsState stringsBefore = strings_;
+    nextAdded_ = AddedItem();
     Impl impl(*this);
     bool ok = false;
     try {
@@ -8062,6 +8240,7 @@ OpResult Editor::Apply(const Value& op) {
         impl.Fail("internal", ex.what());
     }
     impl.res.ok = ok;
+    lastAdded_ = ok ? nextAdded_ : AddedItem();
     if (!ok) {
         doc_->SetRoot(before);  // nothing happened
         strings_ = stringsBefore;
@@ -9067,8 +9246,11 @@ const char* OpHelp() {
       as UTF-8 in every language): a plain plugin's text fields inline, a
       localized plugin's string tables (every language found, or language),
       entries keeping their IDs; the three tables of a language are saved
-      together. ASCII and valid UTF-8 stay as they are. Read as Windows-1252
-      unless codepage (all) or codepages (per language) says another. Every
+      together. ASCII and valid UTF-8 stay as they are. Each language is read
+      in its own code page (1252 western, 1250 polish / czech / hungarian,
+      1251 russian, 1253 greek, 1254 turkish, 932 japanese); one with none
+      known (chinese) is refused unless codepages names it; codepage sets one
+      for all, and is the inline text's (default 1252). Every
       converted text is listed with its bytes before and after. A byte the
       code page leaves undefined refuses it (bad_text): nothing changes.
   New text is always written as UTF-8, in tables and inline; text not

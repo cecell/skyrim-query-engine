@@ -7011,6 +7011,7 @@ void TestCheckDamageFindings() {
 #include "test_items6.inc"
 #include "test_integration7.inc"
 #include "test_integration8.inc"
+#include "test_integration8b.inc"
 
 }  // namespace
 
@@ -7168,6 +7169,7 @@ int wmain(int argc, wchar_t** argv) {
     RunItems6Tests();
     RunIntegration7Tests();
     RunIntegration8Tests();
+    RunIntegration8bTests();
     RemoveTestTemp();
     printf("%d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;

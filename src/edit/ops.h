@@ -11,6 +11,7 @@
 #include "edit/formid_map.h"
 
 #include <map>
+#include <set>
 #include <memory>
 #include <string>
 #include <vector>
@@ -258,6 +259,18 @@ private:
     std::map<std::string, int> loadRank_;  // lower-case name -> position in the load order
     std::map<std::wstring, std::unique_ptr<Document>> sources_;  // plugins copied from
     std::map<std::string, std::unique_ptr<StringTables>> sourceStrings_;  // their text, by plugin name + language
+    // The item the previous op added with add-sub (record, signature, its occurrence after any move): a follower
+    // added by the next op goes into that item (an LVLO's COED). nextAdded_ collects this op's.
+    struct AddedItem {
+        bool set = false;
+        uint32_t form = 0;
+        Sig sig{};
+        size_t occurrence = 0;
+    };
+    AddedItem lastAdded_, nextAdded_;
+    // The plugin's own IDs that broken references name, for the tree they were found in (add-record skips them).
+    NodePtr danglingRoot_;
+    std::set<uint32_t> dangling_;
     void LoadHeaderFacts();
 };
 
