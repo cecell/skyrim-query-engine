@@ -584,7 +584,7 @@ bool WriteMapDocs(const std::vector<OpResult>& results, const std::wstring& inpu
             for (auto& c : bext) c = static_cast<wchar_t>(towlower(c));
             if (bext == L".json" || bext == L".csv") base.replace_extension();
             std::filesystem::path temp = base;
-            temp += L".skqeedit-tmp";
+            temp += L".skqeedit-tmp" + std::to_wstring(GetCurrentProcessId());  // per process: runs may share a map document
             if (!WriteMapDocument(temp.wstring(), docOut, error)) return false;
             for (const wchar_t* e : {L".json", L".csv"}) {
                 std::filesystem::path t = temp, f = base;

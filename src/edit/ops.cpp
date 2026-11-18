@@ -7921,6 +7921,21 @@ bool CanWriteOutput(const std::wstring& path, bool overwrite, const std::vector<
     return true;
 }
 
+// A file another process holds open for a moment (another run reading a shared map document) is retried for up to
+// two seconds before a sharing violation counts as a failure.
+static bool Transient(DWORD e) { return e == ERROR_SHARING_VIOLATION || e == ERROR_LOCK_VIOLATION || e == ERROR_ACCESS_DENIED; }
+static bool MoveRetrying(const std::wstring& from, const std::wstring& to, DWORD flags) {
+    for (int i = 0;; ++i) {
+        if (MoveFileExW(from.c_str(), to.c_str(), flags)) return true;
+        DWORD e = GetLastError();
+        if (i >= 40 || !Transient(e)) {
+            SetLastError(e);
+            return false;
+        }
+        Sleep(50);
+    }
+}
+
 bool CommitFiles(const std::vector<std::pair<std::wstring, std::wstring>>& moves, std::string* error) {
     auto narrow = [](const std::wstring& w) {
         int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
@@ -7939,8 +7954,13 @@ bool CommitFiles(const std::vector<std::pair<std::wstring, std::wstring>>& moves
         if (attr & FILE_ATTRIBUTE_DIRECTORY) why = "is a folder";
         else if (attr & FILE_ATTRIBUTE_READONLY) why = "is read-only";
         else {
-            HANDLE h = CreateFileW(final_.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
-                                   FILE_ATTRIBUTE_NORMAL, nullptr);
+            HANDLE h = INVALID_HANDLE_VALUE;
+            for (int i = 0; i <= 40; ++i) {
+                h = CreateFileW(final_.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                                FILE_ATTRIBUTE_NORMAL, nullptr);
+                if (h != INVALID_HANDLE_VALUE || GetLastError() != ERROR_SHARING_VIOLATION) break;
+                Sleep(50);
+            }
             if (h == INVALID_HANDLE_VALUE) why = "can't be written (error " + std::to_string(GetLastError()) + ")";
             else CloseHandle(h);
         }
@@ -7959,9 +7979,11 @@ bool CommitFiles(const std::vector<std::pair<std::wstring, std::wstring>>& moves
     };
     for (const auto& [temp, final_] : moves) {
         if (GetFileAttributesW(final_.c_str()) == INVALID_FILE_ATTRIBUTES) continue;
-        std::wstring bak = final_ + L".skqeedit.bak";
+        // Per process: two runs saving beside one another (a shared map document) never take the same backup name.
+        std::wstring bak = final_ + L".skqeedit.bak" + std::to_wstring(GetCurrentProcessId());
         DeleteFileW(bak.c_str());
-        if (!MoveFileExW(final_.c_str(), bak.c_str(), MOVEFILE_WRITE_THROUGH)) {
+        if (!MoveRetrying(final_, bak, MOVEFILE_WRITE_THROUGH)) {
+            if (GetLastError() == ERROR_FILE_NOT_FOUND) continue;  // gone since (another run moved it): nothing to keep
             *error = narrow(final_) + " could not be moved aside (error " + std::to_string(GetLastError()) + "): nothing was replaced";
             rollback();
             return false;
@@ -7969,7 +7991,8 @@ bool CommitFiles(const std::vector<std::pair<std::wstring, std::wstring>>& moves
         backups.emplace_back(final_, bak);
     }
     for (const auto& [temp, final_] : moves) {
-        if (!MoveFileExW(temp.c_str(), final_.c_str(), MOVEFILE_WRITE_THROUGH)) {
+        // REPLACE_EXISTING: another run may have put a file there since (last writer wins, as before).
+        if (!MoveRetrying(temp, final_, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
             *error = "cannot rename " + narrow(final_) + " into place (error " + std::to_string(GetLastError()) + "): every file was put back as it was";
             rollback();
             return false;
