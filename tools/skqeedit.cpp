@@ -418,6 +418,8 @@ struct OutputArgs {
     bool noMapDoc = false;    // apply-map: don't write it (the default writes it)
     bool dependents = false;  // apply-map on the target: also update every plugin of --load-order that has it as a master
     std::vector<std::string> acceptInjections;  // --dependents: patches whose injected records the user accepts
+    bool allowMissing = false;  // --dependents: go ahead when plugins of the load order are missing from --data or don't read
+    std::wstring targetFile;    // apply-map on a dependent: the user's copy of the map's plugin, checked against the map
 };
 
 // Where the map document goes by default: skqe-ESLification beside the output plugin, named after the map's plugin.
@@ -434,15 +436,57 @@ static std::string Lower(std::string s) {
     return s;
 }
 
+// The JSON file of a map document path (given with either extension, or none).
+std::filesystem::path MapDocJson(const std::wstring& docPath) {
+    std::filesystem::path p(docPath);
+    std::wstring ext = p.extension().wstring();
+    for (auto& c : ext) c = static_cast<wchar_t>(towlower(c));
+    if (ext == L".csv") p.replace_extension(L".json");
+    else if (ext != L".json") p += L".json";
+    return p;
+}
+
+std::wstring MapDocPathOf(const OutputArgs& o, const MapApplied& a) { return o.mapDoc.empty() ? DefaultMapDoc(o.out, a.source.plugin) : o.mapDoc; }
+
+// An existing map document is reused (a dependent's section added, or the plugin's own part replaced) only when it
+// names the same plugin and renumbers the same records to the same IDs; else the published document would
+// contradict itself (its rows from one map, a dependent's section from another). True, with why, when one is in
+// the way. An unreadable one is replaced.
+bool MapDocConflict(const std::vector<OpResult>& results, const OutputArgs& o, std::string* why) {
+    for (const auto& r : results) {
+        if (!r.mapApplied) continue;
+        const MapApplied& a = *r.mapApplied;
+        std::filesystem::path existing = MapDocJson(MapDocPathOf(o, a));
+        std::error_code ec;
+        if (!std::filesystem::exists(existing, ec)) continue;
+        MapDocument old;
+        std::string e;
+        if (!ReadMapDocument(existing.wstring(), &old, &e)) continue;
+        if (Lower(old.plugin) != Lower(a.source.plugin)) {
+            *why = "refused: " + Narrow(existing.wstring()) + " is the map document of " + old.plugin + ", not " + a.source.plugin +
+                   ": move it away or give --map-doc <file>. Nothing was written.";
+            return true;
+        }
+        if (!SameRenumbering(old, a.source)) {
+            *why = "refused: " + Narrow(existing.wstring()) + " is the map document of another map of " + a.source.plugin +
+                   " (it renumbers other records, or to other IDs, than this map): adding to it would make it contradict itself. Move it away or "
+                   "give --map-doc <file>. Nothing was written.";
+            return true;
+        }
+    }
+    return false;
+}
+
 // After apply-map and the save: the map's plugin gets a full document (its map, the file before and after);
 // a dependent gets its section added to the document (replacing an older section for the same plugin). The
-// document is read from mapDoc when that exists, else from the map the op read.
+// document is read from mapDoc when that exists (and is of the same map: MapDocConflict), else from the map the op
+// read.
 bool WriteMapDocs(const std::vector<OpResult>& results, const std::wstring& input, const OutputArgs& o, std::string* error,
                   std::wstring* written) {
     for (const auto& r : results) {
         if (!r.mapApplied) continue;
         const MapApplied& a = *r.mapApplied;
-        const std::wstring docPath = o.mapDoc.empty() ? DefaultMapDoc(o.out, a.source.plugin) : o.mapDoc;
+        const std::wstring docPath = MapDocPathOf(o, a);
         std::error_code ec;
         std::filesystem::create_directories(std::filesystem::path(docPath).parent_path(), ec);
         FileIdentity before, after;
@@ -457,7 +501,8 @@ bool WriteMapDocs(const std::vector<OpResult>& results, const std::wstring& inpu
         if (ext != L".json" && ext != L".csv") existing += L".json";
         else if (ext == L".csv") existing.replace_extension(L".json");
         std::string why;
-        if (!std::filesystem::exists(existing) || !ReadMapDocument(existing.wstring(), &docOut, &why) || Lower(docOut.plugin) != Lower(a.source.plugin))
+        if (!std::filesystem::exists(existing) || !ReadMapDocument(existing.wstring(), &docOut, &why) || Lower(docOut.plugin) != Lower(a.source.plugin) ||
+            !SameRenumbering(docOut, a.source))
             docOut = a.source;
         if (a.asTarget) {
             docOut.plugin = a.source.plugin;
@@ -467,7 +512,8 @@ bool WriteMapDocs(const std::vector<OpResult>& results, const std::wstring& inpu
             docOut.anomalous.clear();
             docOut.original = before;
             docOut.compacted = after;
-            if (docOut.mapSource.empty()) docOut.mapSource = a.source.mapSource.empty() ? "skqeedit apply-map" : a.source.mapSource;
+            docOut.nextObjectId = a.source.nextObjectId;
+            docOut.mapSource = a.source.mapSource.empty() ? "skqeedit apply-map" : a.source.mapSource;
         } else {
             std::string name = Narrow(std::filesystem::path(o.out).filename().wstring());
             std::string inName = Narrow(std::filesystem::path(input).filename().wstring());
@@ -534,7 +580,9 @@ bool RunOne(const std::wstring& plugin, const std::vector<skqe::Value>& ops, con
     json += ",\"results\":[";
     bool ok = true;
     for (size_t i = 0; i < ops.size(); ++i) {
-        OpResult res = s.editor->Apply(ops[i]);
+        skqe::Value op = ops[i];
+        if (!o.targetFile.empty() && StrOf(op, "op") == "apply-map" && !op.Find("target_file")) op.Set("target_file", skqe::Value::Str(Narrow(o.targetFile)));
+        OpResult res = s.editor->Apply(op);
         if (i) json += ",";
         json += ResultJson(res);
         r->results.push_back(res);
@@ -548,7 +596,16 @@ bool RunOne(const std::wstring& plugin, const std::vector<skqe::Value>& ops, con
     if (ok && !o.dryRun) {
         SaveOptions so;
         so.overwrite = o.overwrite;
-        if (!s.editor->Save(o.out, so, &saveError)) ok = false;
+        if (!o.noMapDoc && MapDocConflict(r->results, o, &saveError)) {
+            ok = false;
+        } else {
+            // The output's folder is made (Save refuses a game Data folder, made or not).
+            std::error_code ec;
+            std::filesystem::path parent = std::filesystem::absolute(o.out, ec).parent_path();
+            std::string why;
+            if (!parent.empty() && CanWriteOutput(o.out, true, {}, &why)) std::filesystem::create_directories(parent, ec);
+            if (!s.editor->Save(o.out, so, &saveError)) ok = false;
+        }
         if (ok && !o.noMapDoc && !WriteMapDocs(r->results, plugin, o, &saveError, &r->mapDoc)) ok = false;
     }
     json += ",\"ok\":" + std::string(ok ? "true" : "false");
@@ -571,8 +628,10 @@ bool RunOne(const std::wstring& plugin, const std::vector<skqe::Value>& ops, con
     return ok;
 }
 
-// The plugins of --load-order (found in --data) that have `target` as a master, in load order.
-bool FindDependents(const OutputArgs& o, const std::string& target, std::vector<std::wstring>* out, std::string* error) {
+// The plugins of --load-order (found in --data) that have `target` as a master, in load order. Plugins the load
+// order lists that are not in --data go to missing, ones that don't open to unreadable (with why).
+bool FindDependents(const OutputArgs& o, const std::string& target, std::vector<std::wstring>* out, std::vector<std::string>* missing,
+                    std::vector<std::string>* unreadable, std::string* error) {
     std::vector<std::string> names;
     if (!skqe::edit::ReadLoadOrder(o.loadOrder, &names, error)) return false;
     std::string low = target;
@@ -585,10 +644,17 @@ bool FindDependents(const OutputArgs& o, const std::string& target, std::vector<
         std::wstring w(static_cast<size_t>(k > 0 ? k - 1 : 0), L'\0');
         MultiByteToWideChar(CP_UTF8, 0, n.c_str(), -1, w.data(), k);
         std::filesystem::path path = std::filesystem::path(o.data) / w;
-        if (!std::filesystem::exists(path)) continue;
+        std::error_code ec;
+        if (!std::filesystem::exists(path, ec)) {
+            missing->push_back(n);
+            continue;
+        }
         std::string err;
         auto doc = Document::Open(path.wstring(), &err);
-        if (!doc) continue;
+        if (!doc) {
+            unreadable->push_back(n + ": " + err);
+            continue;
+        }
         for (const auto& m : MastersOfDocument(*doc)) {
             std::string lm = m;
             for (auto& c : lm) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
@@ -598,6 +664,173 @@ bool FindDependents(const OutputArgs& o, const std::string& target, std::vector<
             }
         }
     }
+    return true;
+}
+
+static bool IsTes4(const Node& n) { return !n.isGroup && n.sig() == Sig{'T', 'E', 'S', '4'}; }
+
+// The plugins of the load order (--load-order, files in --data) that have `target` as a master, as a JSON list in
+// load order: for each, how many of its records carry the target's index and are the target's records (overrides)
+// or not (injected; counted against the target in --data, when it is there). Plugins missing from --data or
+// unreadable go to *missing / *unreadable.
+bool DependentsJson(const OutputArgs& o, const std::string& target, std::string* listJson, std::string* error,
+                    std::vector<std::string>* missingOut = nullptr, std::vector<std::string>* unreadableOut = nullptr) {
+    std::vector<std::wstring> deps;
+    std::vector<std::string> missing, unreadable;
+    if (!FindDependents(o, target, &deps, &missing, &unreadable, error)) return false;
+    if (missingOut) *missingOut = missing;
+    if (unreadableOut) *unreadableOut = unreadable;
+    // The target's own object IDs, from its copy in --data.
+    std::set<uint32_t> own;
+    bool haveTarget = false;
+    {
+        std::string why;
+        auto td = Document::Open((std::filesystem::path(o.data) / std::filesystem::u8path(target)).wstring(), &why);
+        if (td) {
+            haveTarget = true;
+            const uint32_t self = static_cast<uint32_t>(MastersOfDocument(*td).size());
+            std::function<void(const Node&)> walk = [&](const Node& n) {
+                for (const auto& c : n.children) {
+                    if (c->isGroup) walk(*c);
+                    else if (!IsTes4(*c) && c->formId() >> 24 >= self)
+                        own.insert(c->formId() & 0xFFFFFF);
+                }
+            };
+            walk(td->root());
+        }
+    }
+    skqe::Value list = skqe::Value::List();
+    for (const auto& d : deps) {
+        std::string why;
+        auto doc = Document::Open(d, &why);
+        if (!doc) continue;
+        const auto masters = MastersOfDocument(*doc);
+        uint32_t t = UINT32_MAX;
+        for (size_t i = 0; i < masters.size(); ++i)
+            if (Lower(masters[i]) == Lower(target)) t = static_cast<uint32_t>(i);
+        int64_t overrides = 0, injected = 0;
+        std::function<void(const Node&)> walk = [&](const Node& n) {
+            for (const auto& c : n.children) {
+                if (c->isGroup) {
+                    walk(*c);
+                } else if (c->formId() >> 24 == t && !IsTes4(*c)) {
+                    if (!haveTarget || own.count(c->formId() & 0xFFFFFF)) ++overrides;
+                    else ++injected;
+                }
+            }
+        };
+        walk(doc->root());
+        skqe::Value v = skqe::Value::Map();
+        v.Set("plugin", skqe::Value::Str(Narrow(std::filesystem::path(d).filename().wstring())));
+        v.Set("records_with_its_index", skqe::Value::Int(overrides + injected));
+        if (haveTarget) {
+            v.Set("overrides", skqe::Value::Int(overrides));
+            v.Set("injected", skqe::Value::Int(injected));
+        }
+        list.Items().push_back(std::move(v));
+    }
+    listJson->clear();
+    skqe::WriteJson(list, listJson);
+    return true;
+}
+
+// skqeedit list-dependents <plugin> --load-order <plugins.txt> [--data <folder>]: the plugins that have it as a master.
+int CmdListDependents(const std::vector<std::wstring>& args) {
+    std::wstring plugin;
+    OutputArgs o;
+    for (size_t i = 0; i < args.size(); ++i) {
+        if (args[i] == L"--load-order" && i + 1 < args.size()) o.loadOrder = args[++i];
+        else if (args[i] == L"--data" && i + 1 < args.size()) o.data = args[++i];
+        else if (args[i].rfind(L"--", 0) == 0) {
+            fprintf(stderr, "unknown option %ls\n", args[i].c_str());
+            return 2;
+        } else plugin = args[i];
+    }
+    if (plugin.empty() || o.loadOrder.empty()) {
+        fprintf(stderr, "usage: skqeedit list-dependents <plugin> --load-order <plugins.txt> [--data <folder>]\n");
+        return 2;
+    }
+    if (o.data.empty()) o.data = std::filesystem::path(plugin).parent_path().wstring();
+    const std::string name = Narrow(std::filesystem::path(plugin).filename().wstring());
+    std::string list, err;
+    std::vector<std::string> missing, unreadable;
+    if (!DependentsJson(o, name, &list, &err, &missing, &unreadable)) {
+        fprintf(stderr, "%s\n", err.c_str());
+        return 2;
+    }
+    skqe::Value mv = skqe::Value::List(), uv = skqe::Value::List();
+    for (const auto& x : missing) mv.Items().push_back(skqe::Value::Str(x));
+    for (const auto& x : unreadable) uv.Items().push_back(skqe::Value::Str(x));
+    std::string q, ms, us;
+    skqe::WriteJson(skqe::Value::Str(name), &q);
+    skqe::WriteJson(mv, &ms);
+    skqe::WriteJson(uv, &us);
+    printf("{\"plugin\":%s,\"dependents\":%s,\"missing_plugins\":%s,\"unreadable_plugins\":%s,\"ok\":true}\n", q.c_str(), list.c_str(), ms.c_str(), us.c_str());
+    return 0;
+}
+
+// compact-light or renumber with --dependents: the plugin's map made in memory, keeping free the IDs that the load order's
+// patches inject into it (unless the user accepts a patch's injections: those get IDs of their own), written to a
+// temporary map document for the apply-map run that follows. *result is the op's JSON result (changes, warnings, the
+// IDs kept free). False with *error empty: the op was refused, and *result says why.
+bool CompactLightMap(const std::wstring& plugin, const skqe::Value& op, const OutputArgs& o, std::wstring* mapPath, std::string* result,
+                     std::string* error) {
+    OutputArgs dry = o;
+    dry.dryRun = true;
+    RunResult r;
+    RunOne(plugin, {op}, dry, &r);
+    if (!r.ok || r.results.empty() || !r.results.back().mapApplied) {
+        *result = r.json.empty() ? "{\"ok\":false}" : r.json;
+        return false;
+    }
+    MapDocument m = r.results.back().mapApplied->source;
+    // What the patches inject: against the plugin's own IDs as they are now.
+    MapDocument now = m;
+    for (auto& row : now.rows) row.newId = row.oldId;
+    std::vector<std::wstring> deps;
+    std::vector<std::string> missing, unreadable;  // RunOps reports these
+    if (!FindDependents(o, m.plugin, &deps, &missing, &unreadable, error)) return false;
+    std::set<uint32_t> reserve;
+    for (const auto& d : deps) {
+        std::string name = Narrow(std::filesystem::path(d).filename().wstring());
+        bool accepted = false;
+        for (const auto& a : o.acceptInjections) accepted = accepted || Lower(a) == Lower(name);
+        if (accepted) continue;
+        std::string why;
+        auto doc = Document::Open(d, &why);
+        if (!doc) continue;
+        const bool light = StrOf(op, "op") == "compact-light";  // only IDs in the light range can collide there
+        for (const auto& inj : InjectedRecordsOf(*doc, m.plugin, now))
+            if (!light || inj.objectId <= 0xFFF) reserve.insert(inj.objectId);
+    }
+    if (!reserve.empty()) {
+        skqe::Value again = op;
+        skqe::Value list = skqe::Value::List();
+        for (uint32_t id : reserve) list.Items().push_back(skqe::Value::Str(skqe::edit::Hex6Id(id)));
+        again.Set("reserve", std::move(list));
+        RunResult r2;
+        RunOne(plugin, {again}, dry, &r2);
+        if (!r2.ok || r2.results.empty() || !r2.results.back().mapApplied) {
+            *result = r2.json.empty() ? "{\"ok\":false}" : r2.json;
+            return false;
+        }
+        r = std::move(r2);
+        m = r.results.back().mapApplied->source;
+    }
+    *result = ResultJson(r.results.back());
+    if (!reserve.empty()) {
+        std::string ids;
+        for (uint32_t id : reserve) ids += (ids.empty() ? "\"" : ",\"") + skqe::edit::Hex6Id(id) + "\"";
+        result->pop_back();
+        *result += ",\"kept_free\":[" + ids + "],\"kept_free_why\":\"IDs that patches of the load order inject into " + m.plugin +
+                   ": not given to its records, so an out-of-date patch can't land on one of them\"}";
+    }
+    m.original = {};  // the file the map was made from: this one
+    IdentityOf(plugin, &m.original);
+    m.compacted = {};
+    std::filesystem::path tmp = std::filesystem::temp_directory_path() / (L"skqeedit_compact_" + std::to_wstring(GetCurrentProcessId()) + L".json");
+    if (!WriteMapDocument(tmp.wstring(), m, error)) return false;
+    *mapPath = tmp.wstring();
     return true;
 }
 
@@ -620,35 +853,122 @@ int RunOps(const std::wstring& plugin, const std::vector<skqe::Value>& ops, cons
     if (!o.dependents) {
         RunResult r;
         if (!RunOne(plugin, ops, o, &r) && r.json.empty()) return r.status;
+        // A plugin renumbered without --dependents, with --load-order and --data: the plugins of the load order
+        // that have it as a master are listed, not updated (they still point at the old IDs).
+        if (r.ok && !o.loadOrder.empty() && !o.data.empty() && !r.results.empty() && r.results.back().mapApplied &&
+            r.results.back().mapApplied->asTarget && !r.json.empty() && r.json.back() == '}') {
+            const std::string name = Narrow(std::filesystem::path(plugin).filename().wstring());
+            std::string list, err;
+            if (DependentsJson(o, name, &list, &err)) {
+                r.json.pop_back();
+                std::string note;
+                skqe::WriteJson(skqe::Value::Str("these plugins of the load order have " + name +
+                                                 " as a master and were not updated: they still point at the old IDs. Apply the map document to "
+                                                 "each (apply-map <plugin> --map <document>), or run again with --dependents."),
+                                &note);
+                r.json += ",\"dependents_not_updated\":" + list + ",\"dependents_note\":" + note + "}";
+            }
+        }
         return finish(r.json, r.ok);
     }
 
     // --dependents: one apply-map on the map's own plugin, then the same map on every plugin of the load order that has
     // it as a master. All are checked in memory first; if any is refused, nothing is written.
-    if (ops.size() != 1 || StrOf(ops[0], "op") != "apply-map" || o.loadOrder.empty() || o.data.empty() || o.dryRun) {
-        fprintf(stderr, "--dependents takes one apply-map op on the map's own plugin, with --load-order, --data and --out\n");
+    const std::string firstOp = ops.size() == 1 ? StrOf(ops[0], "op") : std::string();
+    const bool makesMap = firstOp == "compact-light" || firstOp == "renumber";  // the op makes its map itself
+    if ((firstOp != "apply-map" && !makesMap) || o.loadOrder.empty() || o.data.empty() || o.dryRun) {
+        fprintf(stderr, "--dependents takes one apply-map, compact-light or renumber op on the map's own plugin, with --load-order, --data and --out\n");
         return 2;
     }
-    MapDocument m;
     std::string err;
-    std::wstring mapPath = std::filesystem::u8path(StrOf(ops[0], "map")).wstring();  // replaced below when injections are accepted
+    std::string compacted;  // compact-light / renumber: its result (JSON), with the IDs it kept free
+    std::wstring mapPath;   // replaced below when injections are accepted
+    struct TempFile {       // a temporary map document (.json and .csv), deleted when the run ends
+        std::wstring path;
+        ~TempFile() {
+            if (path.empty()) return;
+            DeleteFileW(path.c_str());
+            DeleteFileW(std::filesystem::path(path).replace_extension(L".csv").c_str());
+        }
+    } tempCompact;
+    if (makesMap) {
+        if (!CompactLightMap(plugin, ops[0], o, &mapPath, &compacted, &err)) {
+            if (err.empty()) return finish(compacted, false);
+            fprintf(stderr, "%s\n", err.c_str());
+            return 2;
+        }
+        tempCompact.path = mapPath;
+    } else {
+        mapPath = std::filesystem::u8path(StrOf(ops[0], "map")).wstring();
+    }
+    MapDocument m;
     if (!ReadMapDocument(mapPath, &m, &err)) {
         fprintf(stderr, "%s\n", err.c_str());
         return 2;
     }
+    auto quoted = [](const std::string& v) {
+        std::string q;
+        skqe::WriteJson(skqe::Value::Str(v), &q);
+        return q;
+    };
+    auto quotedList = [](const std::vector<std::string>& v) {
+        skqe::Value l = skqe::Value::List();
+        for (const auto& x : v) l.Items().push_back(skqe::Value::Str(x));
+        std::string q;
+        skqe::WriteJson(l, &q);
+        return q;
+    };
+    // The plugin given must be the map's own: run on a dependent, the dependents found would include it again and
+    // the map's plugin would never be renumbered.
+    const std::string targetName = StrOf(ops[0], "target").empty() ? m.plugin : StrOf(ops[0], "target");
+    if (Lower(Narrow(std::filesystem::path(plugin).filename().wstring())) != Lower(targetName)) {
+        return finish("{\"ok\":false,\"code\":\"not_the_map_plugin\",\"message\":" +
+                          quoted("refused: --dependents runs on the map's own plugin, " + targetName + "; " +
+                                 Narrow(std::filesystem::path(plugin).filename().wstring()) +
+                                 " is not it (to update one dependent, leave out --dependents). Nothing was written.") +
+                          "}",
+                      false);
+    }
     std::vector<std::wstring> deps;
-    if (!FindDependents(o, m.plugin, &deps, &err)) {
+    std::vector<std::string> missing, unreadable;
+    if (!FindDependents(o, targetName, &deps, &missing, &unreadable, &err)) {
         fprintf(stderr, "%s\n", err.c_str());
         return 2;
     }
+    std::string missingJson;
+    if (!missing.empty()) missingJson += ",\"missing_plugins\":" + quotedList(missing);
+    if (!unreadable.empty()) missingJson += ",\"unreadable_plugins\":" + quotedList(unreadable);
+    if ((!missing.empty() || !unreadable.empty()) && !o.allowMissing) {
+        return finish("{\"ok\":false,\"code\":\"plugins_missing\"" + missingJson + ",\"message\":" +
+                          quoted("refused: " + std::to_string(missing.size()) + " plugin(s) of the load order are not in --data and " +
+                                 std::to_string(unreadable.size()) + " don't read, so dependents of " + targetName +
+                                 " among them would be left on the old IDs. Point --data at the folder that holds every plugin, or give "
+                                 "--allow-missing to go ahead without them. Nothing was written.") +
+                          "}",
+                      false);
+    }
     const std::filesystem::path outDir = std::filesystem::path(o.out).parent_path();
     std::vector<skqe::Value> runOps = ops;
+    if (makesMap) {
+        // From here on the map compact-light or renumber made is applied like any other map document.
+        skqe::Value a = skqe::Value::Map();
+        a.Set("op", skqe::Value::Str("apply-map"));
+        a.Set("map", skqe::Value::Str(Narrow(mapPath)));
+        for (const char* k : {"force", "force-identity", "force-possible"})
+            if (const skqe::Value* f = ops[0].Find(k)) a.Set(k, *f);
+        runOps = {a};
+    }
     std::string accepted;  // JSON: the injections renumbered
+    TempFile tempMap;
 
     // --accept-injections: the user reviewed these patches and accepts the records they inject. Those records get IDs
     // counting down from 0xFFF (lowest old ID first); every one of those IDs must be free in the renumbered plugin,
     // else nothing happens. They join the map as rows "injected by <patch>; accepted by the user", so the patches
     // and everything that points at those records follow the same map.
+    if (!o.acceptInjections.empty() && firstOp == "renumber") {
+        fprintf(stderr, "--accept-injections works with apply-map and compact-light; renumber keeps injected IDs free (reserve)\n");
+        return 2;
+    }
     if (!o.acceptInjections.empty()) {
         struct Inj {
             std::string type, edid;
@@ -668,7 +988,13 @@ int RunOps(const std::wstring& plugin, const std::vector<skqe::Value>& ops, cons
                 fprintf(stderr, "%s: %s\n", want.c_str(), err.c_str());
                 return 2;
             }
-            auto list = InjectedRecordsOf(*doc, m.plugin, m);
+            // compact-light: what the patch injects into the plugin as it is now (as the run without the flag finds
+            // it), not against the map just made, where an injected record that happens to match the record the map
+            // puts on its ID would read as made for a compacted copy.
+            MapDocument against = m;
+            if (makesMap)
+                for (auto& row : against.rows) row.newId = row.oldId;
+            auto list = InjectedRecordsOf(*doc, m.plugin, against);
             if (list.empty()) {
                 fprintf(stderr, "--accept-injections %s: it injects no records into %s\n", want.c_str(), m.plugin.c_str());
                 return 2;
@@ -737,15 +1063,24 @@ int RunOps(const std::wstring& plugin, const std::vector<skqe::Value>& ops, cons
             return 2;
         }
         mapPath = tmp.wstring();
+        tempMap.path = mapPath;
+        std::filesystem::path tmpCsv = tmp;
+        tmpCsv.replace_extension(L".csv");
+        DeleteFileW(tmpCsv.c_str());
         runOps[0].Set("map", skqe::Value::Str(Narrow(mapPath)));
     }
 
-    // Pass 1, in memory: the target and every dependent. A dependent that injects records into the target is an
-    // anomalous patch: left as it was and reported, the rest go ahead. Any other refusal stops everything.
-    std::string body = "{\"dependents_found\":" + std::to_string(deps.size()) + ",\"check\":[";
+    // Pass 1, in memory: the target and every dependent. A dependent that injects records into the target, was made
+    // for a compacted copy of it, or points at IDs of it the map doesn't explain is an anomalous patch: left as it
+    // was and reported, the rest go ahead. Any other refusal stops everything. The user's target is not checked
+    // here (it is the one being renumbered); pass 2 checks each dependent against the target just written.
+    for (auto& op : runOps) op.Set("check_target", skqe::Value::Bool(false));
+    std::string body = "{\"dependents_found\":" + std::to_string(deps.size()) + missingJson + ",\"check\":[";
     bool allOk = true;
     std::vector<AnomalousPatch> anomalous;
+    std::vector<std::string> anomalousCodes;
     std::set<std::wstring> skip;
+    std::vector<OpResult> targetCheck;
     {
         OutputArgs dry = o;
         dry.dryRun = true;
@@ -754,13 +1089,25 @@ int RunOps(const std::wstring& plugin, const std::vector<skqe::Value>& ops, cons
         for (size_t i = 0; i < all.size(); ++i) {
             RunResult r;
             RunOne(all[i], runOps, dry, &r);
+            if (i == 0) targetCheck = r.results;
             if (r.ok) continue;
-            if (i > 0 && !r.results.empty() && r.results.back().code == "injected_records") {
+            const std::string code = r.results.empty() ? std::string() : r.results.back().code;
+            if (i > 0 && (code == "injected_records" || code == "made_for_compacted_copy" || code == "new_id_references" || code == "dangling_references")) {
                 AnomalousPatch a;
                 a.plugin = Narrow(std::filesystem::path(all[i]).filename().wstring());
                 IdentityOf(all[i], &a.identity);
                 a.records = r.results.back().possibleMisses;
+                if (code == "made_for_compacted_copy")
+                    a.status = "not updated: made for a compacted copy of " + targetName +
+                               " (its records sit at the map's new IDs with the type and editor ID of the records there); it goes with a compacted " +
+                               targetName + " numbered like this map";
+                else if (code == "new_id_references")
+                    a.status = "not updated: points at new IDs of " + targetName + " that the copy the map was made from doesn't have; made for a compacted copy or "
+                               "another version of " + targetName;
+                else if (code == "dangling_references")
+                    a.status = "not updated: points at IDs of " + targetName + " the map doesn't list, inside its new IDs; made for another version of " + targetName;
                 anomalous.push_back(std::move(a));
+                anomalousCodes.push_back(code);
                 skip.insert(all[i]);
                 continue;
             }
@@ -774,15 +1121,59 @@ int RunOps(const std::wstring& plugin, const std::vector<skqe::Value>& ops, cons
         body += ",\"ok\":false,\"message\":\"refused: nothing was written (the refusals are under check)\"}";
         return finish(body, false);
     }
-    // Pass 2: the target, its map document, then each dependent with that document.
+    // Still pass 1: every file pass 2 would write must be writable (not into a game Data folder, not over an existing
+    // file without --overwrite, not over an input, its folder there or makeable), and an existing map document must
+    // be of this map. Else nothing is written: a half-written set would leave some plugins on old IDs and some on new.
+    {
+        std::vector<std::wstring> inputs{plugin};
+        inputs.insert(inputs.end(), deps.begin(), deps.end());
+        std::vector<std::string> problems;
+        std::set<std::wstring> seen;
+        auto check = [&](const std::wstring& out, bool overwrite) {
+            std::wstring key = std::filesystem::absolute(out).wstring();
+            for (auto& c : key) c = static_cast<wchar_t>(towlower(c));
+            if (!seen.insert(key).second) {
+                problems.push_back(Narrow(out) + ": written twice");
+                return;
+            }
+            std::string why;
+            if (!CanWriteOutput(out, overwrite, inputs, &why)) problems.push_back(Narrow(out) + ": " + why);
+        };
+        check(o.out, o.overwrite);
+        for (const auto& d : deps)
+            if (!skip.count(d)) check((outDir / std::filesystem::path(d).filename()).wstring(), o.overwrite);
+        if (!o.noMapDoc) {
+            for (const auto& r : targetCheck) {
+                if (!r.mapApplied) continue;
+                std::filesystem::path json = MapDocJson(MapDocPathOf(o, *r.mapApplied)), csv = json;
+                csv.replace_extension(L".csv");
+                check(json.wstring(), true);
+                check(csv.wstring(), true);
+            }
+            std::string why;
+            if (MapDocConflict(targetCheck, o, &why)) problems.push_back(why);
+        }
+        if (!problems.empty()) {
+            body += ",\"ok\":false,\"code\":\"cannot_write\",\"output_problems\":" + quotedList(problems) +
+                    ",\"message\":\"refused: some outputs can't be written, so nothing was written\"}";
+            return finish(body, false);
+        }
+    }
+    // Pass 2: the target, its map document, then each dependent with that document, each checked against the
+    // target just written.
     RunResult t;
     RunOne(plugin, runOps, o, &t);
-    body = "{\"target\":" + t.json + ",\"dependents\":[";
+    body = "{" + (compacted.empty() ? std::string() : (firstOp == "renumber" ? "\"renumber\":" : "\"compact_light\":") + compacted + ",") + "\"target\":" + t.json + missingJson + ",\"dependents\":[";
     bool ok = t.ok;
     if (ok) {
         skqe::Value depOp = skqe::Value::Map();
         depOp.Set("op", skqe::Value::Str("apply-map"));
         depOp.Set("map", skqe::Value::Str(Narrow(t.mapDoc.empty() ? mapPath : t.mapDoc)));
+        depOp.Set("target_file", skqe::Value::Str(Narrow(o.out)));
+        // The force flags pass 1 checked the dependents with: pass 2 must apply the same op, or a dependent pass 1
+        // accepted would be refused after the target is written.
+        for (const char* k : {"force", "force-identity", "force-possible"})
+            if (const skqe::Value* f = runOps[0].Find(k)) depOp.Set(k, *f);
         bool first = true;
         for (size_t i = 0; i < deps.size(); ++i) {
             if (skip.count(deps[i])) continue;
@@ -805,8 +1196,9 @@ int RunOps(const std::wstring& plugin, const std::vector<skqe::Value>& ops, cons
         for (const auto& a : anomalous) {
             skqe::Value av = skqe::Value::Map();
             av.Set("plugin", skqe::Value::Str(a.plugin));
-            av.Set("injected_records", skqe::Value::Int(static_cast<int64_t>(a.records.size())));
-            av.Set("status", skqe::Value::Str("not updated: injects records into " + m.plugin + "; most likely an out-of-date patch, replace it"));
+            av.Set("code", skqe::Value::Str(anomalousCodes[&a - anomalous.data()]));
+            av.Set("records", skqe::Value::Int(static_cast<int64_t>(a.records.size())));
+            av.Set("status", skqe::Value::Str(a.status.empty() ? "not updated: injects records into " + m.plugin + "; most likely an out-of-date patch, replace it" : a.status));
             list.Items().push_back(std::move(av));
         }
         std::string q;
@@ -829,7 +1221,7 @@ int RunOps(const std::wstring& plugin, const std::vector<skqe::Value>& ops, cons
         skqe::WriteJson(skqe::Value::Str("FormID map written to " + Narrow(t.mapDoc) + " (and .csv), with a section for each of the " +
                                          std::to_string(deps.size() - anomalous.size()) + " dependents updated" +
                                          (anomalous.empty() ? std::string() : " and the " + std::to_string(anomalous.size()) +
-                                          " anomalous patch(es) left as they were (they inject records into " + m.plugin + ": replace them)") +
+                                          " anomalous patch(es) left as they were (see anomalous_patches)") +
                                          ". Keep it and publish it with the plugin: it is what updates plugins made against the old IDs."),
                         &q);
         body += ",\"note\":" + q;
@@ -852,6 +1244,8 @@ int CmdApply(const std::vector<std::wstring>& args) {
         else if (args[i] == L"--no-map-doc") o.noMapDoc = true;
         else if (args[i] == L"--dependents") o.dependents = true;
         else if (args[i] == L"--accept-injections" && i + 1 < args.size()) o.acceptInjections.push_back(Narrow(args[++i]));
+        else if (args[i] == L"--allow-missing") o.allowMissing = true;
+        else if (args[i] == L"--target-file" && i + 1 < args.size()) o.targetFile = args[++i];
         else plugin = args[i];
     }
     std::string text, err;
@@ -875,7 +1269,8 @@ int CmdOneOp(const std::wstring& opName, const std::vector<std::wstring>& args) 
     op.Set("op", skqe::Value::Str(Narrow(opName)));
     // These are never numbers, whatever they look like.
     static const char* const kText[] = {"form", "field", "sig", "from", "name", "item", "raw", "edid", "parent", "type", "map", "target",
-                                        "after", "before", "author", "description", "objectId", "nextObjectId", "redirect"};
+                                        "after", "before", "author", "description", "objectId", "nextObjectId", "redirect",
+                                        "start"};
     for (size_t i = 0; i < args.size(); ++i) {
         const std::wstring& a = args[i];
         if (a == L"--out" && i + 1 < args.size()) {
@@ -896,6 +1291,10 @@ int CmdOneOp(const std::wstring& opName, const std::vector<std::wstring>& args) 
             o.dependents = true;
         } else if (a == L"--accept-injections" && i + 1 < args.size()) {
             o.acceptInjections.push_back(Narrow(args[++i]));
+        } else if (a == L"--allow-missing") {
+            o.allowMissing = true;
+        } else if (a == L"--target-file" && i + 1 < args.size()) {
+            o.targetFile = args[++i];
         } else if (a.rfind(L"--", 0) == 0) {
             std::string key = Narrow(a.substr(2));
             bool nextIsValue = i + 1 < args.size() && args[i + 1].rfind(L"--", 0) != 0;
@@ -1005,6 +1404,19 @@ was not asked to change as it was.
       One op from flags: skqeedit set X.esp --form X.esp:000800 --field DATA.damage
       --value 9 --out Y.esp. --text gives a value that is text even if it looks
       like a number. Numbers and JSON parse as JSON.
+      apply-map also takes --dependents (with --load-order, --data, --out;
+      --allow-missing, --accept-injections <patch>), --target-file <the
+      compacted plugin> (checked before a dependent is updated; --data serves
+      too), --force-identity, --force-possible, --map-doc, --no-map-doc
+      (skqeedit ops: apply-map). compact-light and renumber (--start <hex>)
+      take the same options but --target-file; renumber takes no
+      --accept-injections. With --load-order and --data but no --dependents,
+      the result lists the plugins that have the renumbered one as a master
+      (dependents_not_updated): they still point at the old IDs.
+  skqeedit list-dependents <plugin> --load-order <plugins.txt> [--data <folder>]
+      Read-only. The plugins of the load order that have <plugin> as a master
+      (--data defaults to the plugin's folder), with how many of their records
+      carry its index: overrides of its records, and injected ones.
   skqeedit show <plugin> [--form F]
       A record (default TES4): every value, its path, byte offset and size.
   skqeedit tree <plugin>
@@ -1014,7 +1426,7 @@ was not asked to change as it was.
       The ops and their arguments: set, add-sub, remove-sub, add-item,
       remove-item, add-record, copy-as-override, delete-record, add-master,
       remove-master, clean-masters, sort-masters, set-flags, move-ref, set-form-version,
-      set-header, rebuild-onam, apply-map.
+      set-header, rebuild-onam, apply-map, compact-light, renumber.
       --data names the folder with the masters' files: add-master, sort-masters
       and copy-as-override place masters by the load order rules (the masters
       group first, every master before its dependents). --load-order orders the
@@ -1159,6 +1571,7 @@ int wmain(int argc, wchar_t** argv) {
     if (cmd == L"apply") return CmdApply(args);
     if (cmd == L"show") return CmdShow(args);
     if (cmd == L"tree") return CmdTree(args);
+    if (cmd == L"list-dependents") return CmdListDependents(args);
     if (cmd == L"ops") {
         puts(OpHelp());
         return 0;
@@ -1166,7 +1579,8 @@ int wmain(int argc, wchar_t** argv) {
     for (const wchar_t* op : {L"set", L"add-sub", L"remove-sub", L"add-item", L"remove-item", L"add-record",
                               L"copy-as-override", L"delete-record", L"add-master", L"remove-master", L"clean-masters", L"sort-masters",
                               L"rebuild-onam",
-                              L"set-flags", L"move-ref", L"set-form-version", L"set-header", L"apply-map"}) {
+                              L"set-flags", L"move-ref", L"set-form-version", L"set-header", L"apply-map", L"compact-light",
+                              L"renumber"}) {
         if (cmd == op) return CmdOneOp(cmd, args);
     }
     fprintf(stderr, "unknown command: %ls (try: skqeedit help)\n", cmd.c_str());

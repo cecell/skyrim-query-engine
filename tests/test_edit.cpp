@@ -614,6 +614,196 @@ void WriteText(const std::filesystem::path& p, const std::string& text) {
     o << text;
 }
 
+// compact-light: the plugin's own records renumbered into the light range by skqeedit itself. Records in range keep
+// their IDs; the rest, lowest old ID first, take the lowest free IDs from 0x001 (HEDR 1.71 with a master) or 0x800
+// (1.70, or no master); references follow; the ESL flag is left alone.
+void TestCompactLight() {
+    Bytes kywd = Join({Sub("EDID", Str("K"))});
+    auto weapNaming = [](uint32_t kw) {
+        Bytes id{static_cast<uint8_t>(kw), static_cast<uint8_t>(kw >> 8), static_cast<uint8_t>(kw >> 16), static_cast<uint8_t>(kw >> 24)};
+        return Join({Sub("EDID", Str("W")), Sub("KSIZ", Bytes{1, 0, 0, 0}), Sub("KWDA", id)});
+    };
+    auto plugin = [&](float version, bool master, uint32_t nextId) {
+        uint32_t self = master ? 0x01000000 : 0;
+        Bytes tes4 = Sub("HEDR", Hedr(version, 5, nextId));
+        if (master) tes4 = Join({tes4, Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0))});
+        tes4 = Join({tes4, Sub("INTV", Bytes{1, 0, 0, 0})});
+        return Join({Rec("TES4", 0, 0, tes4),
+                     Group(Label("KYWD"), 0, Join({Rec("KYWD", 0, self | 0x002, kywd), Rec("KYWD", 0, self | 0x005, kywd), Rec("KYWD", 0, self | 0x901, kywd),
+                                                   Rec("KYWD", 0, self | 0x1000, kywd)})),
+                     Group(Label("WEAP"), 0, Rec("WEAP", 0, self | 0x900, weapNaming(self | 0x1000)))});
+    };
+    auto newOf = [](const OpResult& r, uint32_t old) -> int64_t {
+        if (!r.mapApplied) return -1;
+        for (const auto& row : r.mapApplied->source.rows)
+            if (row.oldId == old) return row.newId;
+        return -1;
+    };
+    // HEDR 1.71 with a master: 0x002, 0x005, 0x900, 0x901 are in range and stay; 0x1000 takes 0x001.
+    {
+        Bytes in = plugin(1.71f, true, 0x1001);
+        Fixture f(in);
+        OpResult r = f.ed->Apply(Op(R"({"op":"compact-light"})"));
+        CHECK(r.ok);
+        CHECK(r.mapApplied && r.mapApplied->asTarget && r.mapApplied->source.mapSource == "skqeedit compact-light");
+        CHECK(newOf(r, 0x002) == 0x002 && newOf(r, 0x005) == 0x005);
+        CHECK(newOf(r, 0x900) == 0x900 && newOf(r, 0x901) == 0x901 && newOf(r, 0x1000) == 0x001);
+        if (r.mapApplied) {
+            CHECK(r.mapApplied->source.rows.size() == 5);
+            for (const auto& row : r.mapApplied->source.rows)
+                CHECK(row.how == (row.oldId == row.newId ? "unchanged" : "skqeedit compact-light"));
+        }
+        Bytes out = f.Out();
+        std::string err;
+        auto p = Plugin::FromMemory(out.data(), out.size(), "Test.esp", g_catalog, &err);
+        CHECK(p != nullptr);
+        if (p) {
+            CHECK(p->Find(0x01000001) && p->Find(0x01000002) && p->Find(0x01000900) && !p->Find(0x01001000));
+            CHECK(!p->info().light);  // the ESL flag is set-header's job
+            CHECK(p->info().nextObjectId == 0x800);
+            bool saw = false;
+            if (const Record* w = p->Find(0x01000900))
+                for (const auto& fd : p->Fields(*w))
+                    if (fd.sig == "KWDA") saw = ListJson(fd.value).find("Test.esp:000001") != std::string::npos;
+            CHECK(saw);  // the reference followed
+        }
+        // Again: everything in range, nothing to renumber.
+        r = f.ed->Apply(Op(R"({"op":"compact-light"})"));
+        CHECK(r.ok && newOf(r, 0x001) == 0x001);
+        CHECK(Same(f.Out(), out));
+    }
+    // HEDR 1.70: the range starts at 0x800, so 0x002 and 0x005 move too (old-ID order: 0x002, 0x005, 0x1000).
+    {
+        Fixture f(plugin(1.70f, true, 0x1001));
+        OpResult r = f.ed->Apply(Op(R"({"op":"compact-light"})"));
+        CHECK(r.ok);
+        CHECK(newOf(r, 0x900) == 0x900 && newOf(r, 0x901) == 0x901);
+        CHECK(newOf(r, 0x002) == 0x800 && newOf(r, 0x005) == 0x801 && newOf(r, 0x1000) == 0x802);
+        Bytes out = f.Out();
+        std::string err;
+        auto p = Plugin::FromMemory(out.data(), out.size(), "Test.esp", g_catalog, &err);
+        CHECK(p && p->info().nextObjectId == 0x803);
+        // reserved IDs are skipped
+        Fixture g(plugin(1.70f, true, 0x1001));
+        r = g.ed->Apply(Op(R"({"op":"compact-light","reserve":["000800","000802"]})"));
+        CHECK(r.ok && newOf(r, 0x002) == 0x801 && newOf(r, 0x005) == 0x803 && newOf(r, 0x1000) == 0x804);
+        // a reserved ID one of its own records holds: refused, nothing changes
+        Bytes in = plugin(1.70f, true, 0x1001);
+        Fixture h(in);
+        r = h.ed->Apply(Op(R"({"op":"compact-light","reserve":["000900"]})"));
+        CHECK(!r.ok && r.code == "reserved_id");
+        CHECK(Same(h.Out(), in));
+        r = h.ed->Apply(Op(R"({"op":"compact-light","reserve":"000900"})"));
+        CHECK(!r.ok && r.code == "bad_op");
+    }
+    // HEDR 1.71 without masters: stored IDs below 0x800 would read as hard-coded forms, so the range starts at 0x800.
+    {
+        Fixture f(plugin(1.71f, false, 0x1001));
+        OpResult r = f.ed->Apply(Op(R"({"op":"compact-light"})"));
+        CHECK(r.ok);
+        CHECK(newOf(r, 0x002) == 0x800 && newOf(r, 0x005) == 0x801 && newOf(r, 0x1000) == 0x802 && newOf(r, 0x900) == 0x900);
+    }
+    // Too many records for the range: refused, nothing changes.
+    {
+        Bytes recs;
+        for (uint32_t i = 0; i < 0x801; ++i) recs = Join({recs, Rec("KYWD", 0, 0x01001000 + i, kywd)});
+        Bytes tes4 = Join({Sub("HEDR", Hedr(1.70f, 0x801, 0x2000)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0))});
+        Bytes in = Join({Rec("TES4", 0, 0, tes4), Group(Label("KYWD"), 0, recs)});
+        Fixture f(in);
+        OpResult r = f.ed->Apply(Op(R"({"op":"compact-light"})"));
+        CHECK(!r.ok && r.code == "too_many_records");
+        CHECK(Same(f.Out(), in));
+        // with HEDR 1.71 they fit (0x001-0x801)
+        Bytes tes71 = Join({Sub("HEDR", Hedr(1.71f, 0x801, 0x2000)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0))});
+        Fixture g(Join({Rec("TES4", 0, 0, tes71), Group(Label("KYWD"), 0, recs)}));
+        r = g.ed->Apply(Op(R"({"op":"compact-light"})"));
+        CHECK(r.ok && newOf(r, 0x1000) == 0x001 && newOf(r, 0x1800) == 0x801 && newOf(r, 0x17FF) == 0x800);
+    }
+}
+
+// Where each interior CELL of a file sits: "<FormID> <block>/<sub-block>[+kids]", in file order, and whether every
+// block and sub-block is non-empty.
+std::string CellPlaces(const Document& d, bool* noEmpty = nullptr) {
+    std::string out;
+    if (noEmpty) *noEmpty = true;
+    for (const auto& top : d.root().children) {
+        if (!top->isGroup || top->groupType() != 0 || top->groupLabel() != Label("CELL")) continue;
+        for (const auto& b : top->children) {
+            if (noEmpty && b->children.empty()) *noEmpty = false;
+            for (const auto& s : b->children) {
+                if (noEmpty && s->children.empty()) *noEmpty = false;
+                for (size_t i = 0; i < s->children.size(); ++i) {
+                    const Node& c = *s->children[i];
+                    if (c.isGroup) continue;
+                    char buf[64];
+                    snprintf(buf, sizeof buf, "%s%08X %u/%u", out.empty() ? "" : " ", c.formId(), b->groupLabel(), s->groupLabel());
+                    out += buf;
+                    if (i + 1 < s->children.size() && s->children[i + 1]->isGroup && s->children[i + 1]->groupLabel() == c.formId()) out += "+kids";
+                }
+            }
+        }
+    }
+    return out;
+}
+
+// Interior cells renumbered by compact-light or apply-map move to the block (ID mod 10) and sub-block ((ID / 10) mod
+// 10) of their new ID, their child group with them, in the renumbered plugin and in a dependent's overrides of them.
+void TestCellBlocks() {
+    Bytes cell = Join({Sub("EDID", Str("C")), Sub("DATA", Bytes{1, 0})});
+    Bytes refrBody(28, 0);
+    auto refr = [&](uint32_t base) {
+        Bytes name{static_cast<uint8_t>(base), static_cast<uint8_t>(base >> 8), static_cast<uint8_t>(base >> 16), static_cast<uint8_t>(base >> 24)};
+        return Join({Sub("NAME", name), Sub("DATA", refrBody)});
+    };
+    // Cells 0x5000 (block 0, sub-block 8), 0x5001 (1/8) and 0x812 (2066: 6/6, in range: stays), a KYWD 0x4FFF.
+    auto withKids = [&](uint32_t id, uint32_t ref) {
+        return Join({Rec("CELL", 0, id, cell), Group(id, 6, Group(id, 9, Rec("REFR", 0, ref, refr(0x0001E718))))});
+    };
+    Bytes cells = Group(Label("CELL"), 0,
+                        Join({Group(0, 2, Group(8, 3, withKids(0x01005000, 0x01005002))), Group(1, 2, Group(8, 3, Rec("CELL", 0, 0x01005001, cell))),
+                              Group(6, 2, Group(6, 3, Rec("CELL", 0, 0x01000812, cell)))}));
+    Bytes tes4 = Join({Sub("HEDR", Hedr(1.70f, 12, 0x5003)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0)), Sub("INTV", Bytes{1, 0, 0, 0})});
+    Bytes target = Join({Rec("TES4", 0, 0, tes4), Group(Label("KYWD"), 0, Rec("KYWD", 0, 0x01004FFF, Join({Sub("EDID", Str("K"))}))), cells});
+    {
+        Fixture f(target);
+        bool noEmpty = false;
+        CHECK(CellPlaces(*f.doc) == "01005000 0/8+kids 01005001 1/8 01000812 6/6");
+        OpResult r = f.ed->Apply(Op(R"({"op":"compact-light"})"));
+        CHECK(r.ok);
+        // 0x4FFF -> 0x800, 0x5000 -> 0x801 (2049: block 9, sub-block 4), 0x5001 -> 0x802 (2050: 0/5), 0x5002 (REFR) -> 0x803
+        CHECK(CellPlaces(*f.doc, &noEmpty) == "01000802 0/5 01000812 6/6 01000801 9/4+kids");
+        CHECK(noEmpty);
+        Bytes out = f.Out();
+        std::string err;
+        auto p = Plugin::FromMemory(out.data(), out.size(), "Test.esp", g_catalog, &err);
+        CHECK(p && p->Find(0x01000801) && p->Find(0x01000803) && p->Find(0x01000812));
+        // the HEDR count follows the groups: 1 KYWD group + 1 record, CELL top + 3 blocks + 3 sub-blocks + 3 cells,
+        // the child group pair + 1 REFR
+        if (p) CHECK(p->info().numRecords == 2 + 10 + 3);
+    }
+    // A dependent: its overrides of the cells (in their old blocks) move the same way.
+    auto temp = std::filesystem::temp_directory_path() / L"skqeedit_cellblocks";
+    std::filesystem::create_directories(temp);
+    WriteText(temp / L"map.csv",
+              "# plugin: Test.esp\n# map source: test\nold_id,new_id,type,editor_id,how\n"
+              "004FFF,000800,KYWD,K,test\n005000,000801,CELL,C,test\n005001,000802,CELL,C,test\n005002,000803,REFR,,test\n000812,000812,CELL,C,unchanged\n");
+    Bytes dtes4 = Join({Sub("HEDR", Hedr(1.70f, 8, 0x800)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0)), Sub("MAST", Str("Test.esp")),
+                        Sub("DATA", Bytes(8, 0)), Sub("INTV", Bytes{1, 0, 0, 0})});
+    Bytes dcells = Group(Label("CELL"), 0,
+                         Join({Group(0, 2, Group(8, 3, Join({Rec("CELL", 0, 0x01005000, cell), Group(0x01005000, 6, Group(0x01005000, 9, Rec("REFR", 0, 0x02000800, refr(0x0001E718))))}))),
+                               Group(1, 2, Group(8, 3, Rec("CELL", 0, 0x01005001, cell)))}));
+    Bytes dep = Join({Rec("TES4", 0, 0, dtes4), dcells});
+    {
+        Fixture f(dep, "Dep.esp");
+        OpResult r = f.ed->Apply(Op((R"({"op":"apply-map","map":")" + JsonPath(temp / L"map.csv") + R"("})").c_str()));
+        CHECK(r.ok);
+        bool noEmpty = false;
+        CHECK(CellPlaces(*f.doc, &noEmpty) == "01000802 0/5 01000801 9/4+kids");
+        CHECK(noEmpty);
+    }
+    std::filesystem::remove_all(temp);
+}
+
 void TestApplyMap() {
     auto temp = std::filesystem::temp_directory_path() / L"skqeedit_applymap";
     std::filesystem::create_directories(temp);
@@ -779,6 +969,757 @@ void TestApplyMap() {
         CHECK(back.anomalous.size() == 1 && back.anomalous[0].plugin == "Old Patch.esp" && back.anomalous[0].records.size() == 2 &&
               back.anomalous[0].records[1] == "WEAP Test.esp:000ABC Stray" && back.anomalous[0].identity.crc32 == "0000ABCD");
     }
+}
+
+// --- apply-map: the rules from the review of the ESLification code ---------------------------------------
+
+void WriteBytes(const std::filesystem::path& p, const Bytes& b) {
+    std::ofstream o(p, std::ios::binary | std::ios::trunc);
+    o.write(reinterpret_cast<const char*>(b.data()), static_cast<std::streamsize>(b.size()));
+}
+
+Bytes ReadBytes(const std::filesystem::path& p) {
+    std::ifstream f(p, std::ios::binary);
+    return Bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+}
+
+// Test.esp: WEAP 900 "W" (keywords 901 and Skyrim's), KYWD 901 "K", KYWD 950 "Keep".
+Bytes MapTarget(float version = 1.71f) {
+    Bytes weap = Join({Sub("EDID", Str("W")), Sub("KSIZ", Bytes{2, 0, 0, 0}), Sub("KWDA", Bytes{0x01, 0x09, 0x00, 0x01, 0x18, 0xE7, 0x01, 0x00})});
+    Bytes tes4 = Join({Sub("HEDR", Hedr(version, 4, 0x951)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0)), Sub("INTV", Bytes{1, 0, 0, 0})});
+    return Join({Rec("TES4", 0, 0, tes4),
+                 Group(Label("KYWD"), 0, Join({Rec("KYWD", 0, 0x01000901, Sub("EDID", Str("K"))), Rec("KYWD", 0, 0x01000950, Sub("EDID", Str("Keep")))})),
+                 Group(Label("WEAP"), 0, Rec("WEAP", 0, 0x01000900, weap))});
+}
+
+// A dependent of Test.esp (masters Skyrim.esm, Test.esp: Test.esp's index is 01, its own 02) with these WEAPs.
+Bytes MapDependent(const Bytes& weaps) {
+    Bytes tes4 = Join({Sub("HEDR", Hedr(1.71f, 3, 0x801)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0)), Sub("MAST", Str("Test.esp")),
+                       Sub("DATA", Bytes(8, 0)), Sub("INTV", Bytes{1, 0, 0, 0})});
+    return Join({Rec("TES4", 0, 0, tes4), Group(Label("WEAP"), 0, weaps)});
+}
+
+Bytes Weap(const char* edid, std::initializer_list<uint32_t> keywords, const Bytes& extra = {}) {
+    Bytes kw;
+    for (uint32_t k : keywords) U32(&kw, k);
+    Bytes body = Join({Sub("EDID", Str(edid))});
+    if (keywords.size()) body = Join({body, Sub("KSIZ", Bytes{static_cast<uint8_t>(keywords.size()), 0, 0, 0}), Sub("KWDA", kw)});
+    return Join({body, extra});
+}
+
+std::string MapOp(const std::filesystem::path& map, const char* more = "") {
+    return R"({"op":"apply-map","map":")" + JsonPath(map) + "\"" + more + "}";
+}
+
+bool HasText(const std::vector<std::string>& v, const char* text) {
+    for (const auto& s : v)
+        if (s.find(text) != std::string::npos) return true;
+    return false;
+}
+
+struct FileFixture {
+    std::unique_ptr<Document> doc;
+    std::unique_ptr<Editor> ed;
+    explicit FileFixture(const std::filesystem::path& p) {
+        std::string err;
+        doc = Document::Open(p.wstring(), &err);
+        if (doc) ed = std::make_unique<Editor>(doc.get(), &g_data);
+    }
+};
+
+void TestApplyMapRules() {
+    auto temp = std::filesystem::temp_directory_path() / L"skqeedit_applymap_rules";
+    std::error_code ec;
+    std::filesystem::remove_all(temp, ec);
+    std::filesystem::create_directories(temp);
+    const auto typed = temp / L"typed.csv";
+    WriteText(typed, "# plugin: Test.esp\nold_id,new_id,type,editor_id,how\n000900,000800,WEAP,W,test\n000901,000801,KYWD,K,test\n000950,000950,KYWD,Keep,unchanged\n");
+    MapDocument typedDoc;
+    std::string err;
+    CHECK(ReadMapDocument(typed.wstring(), &typedDoc, &err));
+
+    // H1: a record with Test.esp's index at 0x800, which is only a new ID of the map (WEAP 900 goes there), and is
+    // not that record: injected, also for --accept-injections.
+    {
+        Bytes dep = MapDependent(Join({Rec("WEAP", 0, 0x01000900, Weap("W", {0x01000901})), Rec("WEAP", 0, 0x01000800, Weap("Other", {}))}));
+        Fixture f(dep, "Dep.esp");
+        OpResult r = f.ed->Apply(Op(MapOp(typed).c_str()));
+        CHECK(!r.ok && r.code == "injected_records");
+        CHECK(r.possibleMisses.size() == 1 && HasText(r.possibleMisses, "Test.esp:000800 Other"));
+        CHECK(r.message.find("1 of them on IDs the map gives other records") != std::string::npos);
+        CHECK(Same(f.Out(), dep));
+        auto list = InjectedRecordsOf(*f.doc, "Test.esp", typedDoc);
+        CHECK(list.size() == 1 && list[0].objectId == 0x800 && list[0].editorId == "Other");
+    }
+    // H4: the record at 0x800 has the type and editor ID of the map's record there: made for a compacted copy.
+    {
+        Bytes dep = MapDependent(Rec("WEAP", 0, 0x01000800, Weap("W", {0x01000801})));
+        Fixture f(dep, "Compacted.esp");
+        OpResult r = f.ed->Apply(Op(MapOp(typed).c_str()));
+        CHECK(!r.ok && r.code == "made_for_compacted_copy");
+        CHECK(r.message.find("made for a compacted copy of Test.esp") != std::string::npos);
+        CHECK(Same(f.Out(), dep));
+        CHECK(InjectedRecordsOf(*f.doc, "Test.esp", typedDoc).empty());  // not an injection
+        // A map without types can't tell: injected.
+        WriteText(temp / L"untyped.csv", "# plugin: Test.esp\nold_id,new_id\n000900,000800\n000901,000801\n000950,000950\n");
+        r = f.ed->Apply(Op(MapOp(temp / L"untyped.csv").c_str()));
+        CHECK(!r.ok && r.code == "injected_records");
+        // The copy the map lists as updated (by CRC32) keeps its records at new IDs: unchanged.
+        WriteBytes(temp / L"Compacted.esp", dep);
+        FileIdentity id;
+        CHECK(IdentityOf((temp / L"Compacted.esp").wstring(), &id));
+        MapDocument withDep = typedDoc;
+        DependentSection ds;
+        ds.plugin = "Compacted.esp";
+        ds.updated = id;
+        withDep.dependents = {ds};
+        CHECK(WriteMapDocument((temp / L"withdep.json").wstring(), withDep, &err));
+        FileFixture ff(temp / L"Compacted.esp");
+        r = ff.ed->Apply(Op(MapOp(temp / L"withdep.json").c_str()));
+        CHECK(r.ok && !r.changes.empty() && r.changes[0].what == "unchanged" && r.changes[0].after.find("already updated") != std::string::npos);
+        CHECK(InjectedRecordsOf(*ff.doc, "Test.esp", withDep).empty());
+    }
+    // M1: references (not records). To an ID that is only a new ID: refused. To an ID inside the new IDs the map
+    // doesn't give out: refused. Outside them: a warning, and the op goes ahead.
+    {
+        Fixture f(MapDependent(Rec("WEAP", 0, 0x02000800, Weap("Mine", {0x01000901, 0x01000800}))), "Dep.esp");
+        OpResult r = f.ed->Apply(Op(MapOp(typed).c_str()));
+        CHECK(!r.ok && r.code == "new_id_references" && HasText(r.possibleMisses, "Test.esp:000800"));
+        Fixture g(MapDependent(Rec("WEAP", 0, 0x02000800, Weap("Mine", {0x01000901, 0x01001234}))), "Dep.esp");
+        r = g.ed->Apply(Op(MapOp(typed).c_str()));
+        CHECK(r.ok && HasText(r.warnings, "Test.esp:001234"));
+        WriteText(temp / L"gap.csv", "# plugin: Test.esp\nold_id,new_id,type,editor_id,how\n000900,000800,WEAP,W,\n000901,000802,KYWD,K,\n000950,000950,KYWD,Keep,unchanged\n");
+        Fixture h(MapDependent(Rec("WEAP", 0, 0x02000800, Weap("Mine", {0x01000901, 0x01000801}))), "Dep.esp");
+        r = h.ed->Apply(Op(MapOp(temp / L"gap.csv").c_str()));
+        CHECK(!r.ok && r.code == "dangling_references" && HasText(r.possibleMisses, "Test.esp:000801"));
+    }
+    // M2: map rows. ParseHexId, then new IDs against the light range.
+    {
+        uint32_t v = 0;
+        CHECK(ParseHexId("000800", &v) && v == 0x800);
+        CHECK(ParseHexId("00000800", &v) && v == 0x800);
+        CHECK(ParseHexId("0000800", &v) && v == 0x800);
+        CHECK(ParseHexId("abc", &v) && v == 0xABC);
+        CHECK(!ParseHexId("01000800", &v));
+        CHECK(!ParseHexId("-1", &v));
+        CHECK(!ParseHexId(" 801", &v));
+        CHECK(!ParseHexId("801 ", &v));
+        CHECK(!ParseHexId("+801", &v));
+        CHECK(!ParseHexId("0x801", &v));
+        CHECK(!ParseHexId("80G", &v));
+        CHECK(!ParseHexId("", &v));
+        struct Case {
+            const char* newId;
+            float version;
+            const char* why;  // in the message
+        } cases[] = {{"000000", 1.71f, "null FormID"}, {"000005", 1.70f, "HEDR 1.70"}, {"001000", 1.71f, "past 0xFFF"},
+                     {"-1", 1.71f, "bad new_id"}, {" 801", 1.71f, "bad new_id"}, {"01000800", 1.71f, "bad new_id"}};
+        int k = 0;
+        for (const auto& c : cases) {
+            auto path = temp / (L"row" + std::to_wstring(k++) + L".csv");
+            WriteText(path, std::string("# plugin: Test.esp\nold_id,new_id\n000900,") + c.newId + "\n");
+            Fixture f(MapTarget(c.version));
+            OpResult r = f.ed->Apply(Op(MapOp(path).c_str()));
+            CHECK(!r.ok && r.code == "bad_map" && r.message.find(c.why) != std::string::npos);
+            if (r.message.find(c.why) == std::string::npos) printf("  case %s: %s\n", c.newId, r.message.c_str());
+            CHECK(Same(f.Out(), MapTarget(c.version)));
+        }
+        // JSON too.
+        WriteText(temp / L"badjson.json", R"({"plugin":"Test.esp","map":[{"old_id":"000900","new_id":"-1"}]})");
+        Fixture f(MapTarget());
+        OpResult r = f.ed->Apply(Op(MapOp(temp / L"badjson.json").c_str()));
+        CHECK(!r.ok && r.code == "bad_map");
+        // 0x005 with HEDR 1.71 is fine.
+        WriteText(temp / L"low171.csv", "# plugin: Test.esp\nold_id,new_id\n000900,000005\n");
+        Fixture g(MapTarget(1.71f));
+        CHECK(g.ed->Apply(Op(MapOp(temp / L"low171.csv").c_str())).ok);
+        // A renumbering (map source or row how says "renumber") may go past 0xFFF; a compaction may not, and a
+        // light plugin can't take one.
+        WriteText(temp / L"ren.csv", "# plugin: Test.esp\n# map source: another tool\nold_id,new_id,type,editor_id,how\n000900,200000,,,another tool: renumber\n");
+        Fixture h(MapTarget(1.71f));
+        OpResult rh = h.ed->Apply(Op(MapOp(temp / L"ren.csv").c_str()));
+        CHECK(rh.ok);
+        if (!rh.ok) printf("  renumber map: %s\n", rh.message.c_str());
+        WriteText(temp / L"ren2.csv", "# plugin: Test.esp\n# map source: skqeedit renumber\nold_id,new_id\n000900,001000\n");
+        Fixture h2(MapTarget(1.71f));
+        CHECK(h2.ed->Apply(Op(MapOp(temp / L"ren2.csv").c_str())).ok);
+        WriteText(temp / L"cl.csv", "# plugin: Test.esp\n# map source: skqeedit compact-light\nold_id,new_id,type,editor_id,how\n000900,001000,,,skqeedit compact-light\n");
+        Fixture h3(MapTarget(1.71f));
+        OpResult r3 = h3.ed->Apply(Op(MapOp(temp / L"cl.csv").c_str()));
+        CHECK(!r3.ok && r3.code == "bad_map" && r3.message.find("past 0xFFF") != std::string::npos);
+        Bytes lightT = MapTarget(1.71f);
+        lightT[9] |= 0x02;  // TES4 flags: ESL
+        Fixture h4(lightT);
+        OpResult r4 = h4.ed->Apply(Op(MapOp(temp / L"ren.csv").c_str()));
+        CHECK(!r4.ok && r4.code == "bad_map" && r4.message.find("is light") != std::string::npos);
+    }
+    // M5: force-identity and force-possible. A value no catalog pattern covers holds a renumbered ID.
+    {
+        Bytes stray = Sub("ZZZZ", Bytes{0x00, 0x09, 0x00, 0x01});
+        Bytes dep = MapDependent(Rec("WEAP", 0, 0x02000800, Weap("Mine", {0x01000901}, stray)));
+        for (const char* more : {"", R"(,"force":true)", R"(,"force-identity":true)"}) {
+            Fixture f(dep, "Dep.esp");
+            OpResult r = f.ed->Apply(Op(MapOp(typed, more).c_str()));
+            CHECK(!r.ok && r.code == "possible_formids" && !r.possibleMisses.empty());
+        }
+        Fixture f(dep, "Dep.esp");
+        OpResult r = f.ed->Apply(Op(MapOp(typed, R"(,"force-possible":true)").c_str()));
+        CHECK(r.ok && HasText(r.warnings, "possible FormIDs left as they were"));
+        // The identity check: a target file the map wasn't made from.
+        WriteBytes(temp / L"Test.esp", MapTarget());
+        MapDocument other = typedDoc;
+        other.original = {true, 1, "2020-01-01T00:00:00Z", 0, "DEADBEEF"};
+        CHECK(WriteMapDocument((temp / L"other.json").wstring(), other, &err));
+        for (const char* more : {"", R"(,"force-possible":true)"}) {
+            FileFixture t(temp / L"Test.esp");
+            r = t.ed->Apply(Op(MapOp(temp / L"other.json", more).c_str()));
+            CHECK(!r.ok && r.code == "map_mismatch");
+        }
+        for (const char* more : {R"(,"force-identity":true)", R"(,"force":true)"}) {
+            FileFixture t(temp / L"Test.esp");
+            r = t.ed->Apply(Op(MapOp(temp / L"other.json", more).c_str()));
+            CHECK(r.ok);
+        }
+    }
+    // M6: renumbered NPC_, INFO and QUST name files: listed, for the target and in the map document; a dependent
+    // overriding a renumbered NPC_ is told too.
+    {
+        Bytes tes4 = Join({Sub("HEDR", Hedr(1.71f, 5, 0x905)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0)), Sub("INTV", Bytes{1, 0, 0, 0})});
+        Bytes plugin = Join({Rec("TES4", 0, 0, tes4), Group(Label("NPC_"), 0, Rec("NPC_", 0, 0x01000900, Sub("EDID", Str("Npc")))),
+                             Group(Label("QUST"), 0, Rec("QUST", 0, 0x01000904, Sub("EDID", Str("Quest")))),
+                             Group(Label("DIAL"), 0, Join({Rec("DIAL", 0, 0x01000902, Sub("EDID", Str("Topic"))),
+                                                           Group(0x01000902, 7, Rec("INFO", 0, 0x01000903, Bytes{}))}))});
+        WriteText(temp / L"actors.csv", "# plugin: Test.esp\nold_id,new_id\n000900,000800\n000902,000802\n000903,000801\n000904,000803\n");
+        Fixture f(plugin);
+        OpResult r = f.ed->Apply(Op(MapOp(temp / L"actors.csv").c_str()));
+        CHECK(r.ok);
+        CHECK(HasText(r.filesToRename, "meshes\\actors\\character\\facegendata\\facegeom\\Test.esp\\00000900.nif -> meshes\\actors\\character\\facegendata\\facegeom\\Test.esp\\00000800.nif"));
+        CHECK(HasText(r.filesToRename, "textures\\actors\\character\\facegendata\\facetint\\Test.esp\\00000900.dds -> "));
+        CHECK(HasText(r.filesToRename, "sound\\voice\\Test.esp\\*\\*_00000903_* -> sound\\voice\\Test.esp\\*\\*_00000801_*"));
+        CHECK(HasText(r.filesToRename, "seq\\Test.seq -> (regenerate"));
+        CHECK(HasText(r.warnings, "1 NPC_ (FaceGen), 1 INFO (voice files) and QUST (the seq file) renumbered"));
+        CHECK(r.filesToRename.size() == 4);
+        CHECK(r.mapApplied && WriteMapDocument((temp / L"actors_doc").wstring(), r.mapApplied->source, &err));
+        std::string json, csv;
+        {
+            std::ifstream a(temp / L"actors_doc.json", std::ios::binary), b(temp / L"actors_doc.csv", std::ios::binary);
+            json.assign(std::istreambuf_iterator<char>(a), std::istreambuf_iterator<char>());
+            csv.assign(std::istreambuf_iterator<char>(b), std::istreambuf_iterator<char>());
+        }
+        CHECK(json.find("\"files_named_by_ids\"") != std::string::npos && json.find("00000800.nif") != std::string::npos);
+        CHECK(csv.find("# file named by an ID: INFO sound\\voice\\Test.esp\\*\\*_00000903_* -> ") != std::string::npos);
+        MapDocument back;
+        CHECK(ReadMapDocument((temp / L"actors_doc.csv").wstring(), &back, &err) && back.rows.size() == 4);
+        // A dependent overriding the NPC_.
+        Bytes dtes4 = Join({Sub("HEDR", Hedr(1.71f, 1, 0x800)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0)), Sub("MAST", Str("Test.esp")),
+                            Sub("DATA", Bytes(8, 0)), Sub("INTV", Bytes{1, 0, 0, 0})});
+        Fixture d(Join({Rec("TES4", 0, 0, dtes4), Group(Label("NPC_"), 0, Rec("NPC_", 0, 0x01000900, Sub("EDID", Str("Npc"))))}), "Dep.esp");
+        r = d.ed->Apply(Op(MapOp(temp / L"actors.csv").c_str()));
+        CHECK(r.ok && r.filesToRename.size() == 2 && HasText(r.warnings, "FaceGen or voice files"));
+    }
+    // L1: accepted injections at 0xFFF down; the result and the document say how many IDs the next object ID has left.
+    {
+        WriteText(temp / L"accepted.csv", "# plugin: Test.esp\nold_id,new_id,type,editor_id,how\n000900,000800,,,test\n000901,000801,,,test\n"
+                                          "000950,000950,,,unchanged\n000ABC,000FFF,WEAP,Mine,injected by Dep.esp; accepted by the user\n");
+        Fixture f(MapTarget());
+        OpResult r = f.ed->Apply(Op(MapOp(temp / L"accepted.csv").c_str()));
+        CHECK(r.ok && HasText(r.warnings, "2045 object ID(s) remain between the next object ID 000802 and the accepted injections at 000FFF"));
+        CHECK(r.mapApplied && r.mapApplied->source.nextObjectId == 0x802);
+        if (r.mapApplied) {
+            CHECK(WriteMapDocument((temp / L"accepted_doc").wstring(), r.mapApplied->source, &err));
+            for (const wchar_t* ext : {L"accepted_doc.json", L"accepted_doc.csv"}) {
+                MapDocument back;
+                CHECK(ReadMapDocument((temp / ext).wstring(), &back, &err) && back.nextObjectId == 0x802);
+            }
+            std::ifstream a(temp / L"accepted_doc.json", std::ios::binary);
+            std::string json((std::istreambuf_iterator<char>(a)), std::istreambuf_iterator<char>());
+            CHECK(json.find("\"ids_before_accepted_injections\":2045") != std::string::npos);
+        }
+    }
+    // M8: a dependent checks the user's copy of the target (target_file, else the data folder's).
+    {
+        Bytes dep = MapDependent(Rec("WEAP", 0, 0x02000800, Weap("Mine", {0x01000901})));
+        WriteBytes(temp / L"Test.esp", MapTarget());  // the uncompacted copy
+        // The compacted copy: the map applied to it.
+        Fixture c(MapTarget());
+        CHECK(c.ed->Apply(Op(MapOp(typed).c_str())).ok);
+        std::filesystem::create_directories(temp / L"compacted");
+        WriteBytes(temp / L"compacted" / L"Test.esp", c.Out());
+        auto withTarget = [&](const std::filesystem::path& file, const char* more = "") {
+            return MapOp(typed, (R"(,"target_file":")" + JsonPath(file) + "\"" + more).c_str());
+        };
+        Fixture a(dep, "Dep.esp");
+        OpResult r = a.ed->Apply(Op(withTarget(temp / L"Test.esp").c_str()));
+        CHECK(!r.ok && r.code == "target_mismatch" && r.message.find("000800 should be WEAP W, nothing is there") != std::string::npos);
+        r = a.ed->Apply(Op(withTarget(temp / L"Test.esp", R"(,"force-identity":true)").c_str()));
+        CHECK(r.ok && HasText(r.warnings, "is not the compacted copy"));
+        Fixture b(dep, "Dep.esp");
+        CHECK(b.ed->Apply(Op(withTarget(temp / L"compacted" / L"Test.esp").c_str())).ok);
+        // By CRC32: the map's original copy is named as such.
+        FileIdentity orig, comp;
+        CHECK(IdentityOf((temp / L"Test.esp").wstring(), &orig) && IdentityOf((temp / L"compacted" / L"Test.esp").wstring(), &comp));
+        MapDocument ids = typedDoc;
+        ids.original = orig;
+        ids.compacted = comp;
+        CHECK(WriteMapDocument((temp / L"ids.json").wstring(), ids, &err));
+        Fixture d(dep, "Dep.esp");
+        r = d.ed->Apply(Op((R"({"op":"apply-map","map":")" + JsonPath(temp / L"ids.json") + R"(","target_file":")" + JsonPath(temp / L"Test.esp") + "\"}").c_str()));
+        CHECK(!r.ok && r.code == "target_mismatch" && r.message.find("not renumbered yet") != std::string::npos);
+        // The data folder serves when no target_file is given.
+        Fixture e(dep, "Dep.esp");
+        e.ed->SetDataFolder(temp.wstring());
+        r = e.ed->Apply(Op(MapOp(typed).c_str()));
+        CHECK(!r.ok && r.code == "target_mismatch");
+        Fixture g(dep, "Dep.esp");
+        g.ed->SetDataFolder((temp / L"compacted").wstring());
+        CHECK(g.ed->Apply(Op(MapOp(typed).c_str())).ok);
+        // A data folder without it: a warning.
+        Fixture h(dep, "Dep.esp");
+        h.ed->SetDataFolder((temp / L"nowhere").wstring());
+        r = h.ed->Apply(Op(MapOp(typed).c_str()));
+        CHECK(r.ok && HasText(r.warnings, "not in the data folder"));
+    }
+    // SameRenumbering: unchanged rows and types don't count; another new ID does.
+    {
+        MapDocument a = typedDoc, b = typedDoc;
+        b.rows.push_back({0x960, 0x960, true, "KYWD", "", "unchanged"});
+        b.rows[0].type.clear();
+        CHECK(SameRenumbering(a, b));
+        b.rows[0].newId = 0x810;
+        CHECK(!SameRenumbering(a, b));
+    }
+    std::filesystem::remove_all(temp, ec);
+}
+
+// The skqeedit command: --dependents and the map document, on scratch files.
+std::string RunSkqeedit(const std::wstring& args) {
+    wchar_t exe[MAX_PATH];
+    GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    std::filesystem::path p = std::filesystem::path(exe).parent_path() / L"skqeedit.exe";
+    if (!std::filesystem::exists(p)) return {};
+    std::wstring cmd = L"\"\"" + p.wstring() + L"\" " + args + L" 2>nul\"";
+    FILE* f = _wpopen(cmd.c_str(), L"rb");
+    if (!f) return {};
+    std::string out;
+    char buf[4096];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) out.append(buf, n);
+    _pclose(f);
+    return out;
+}
+
+Value RunJson(const std::wstring& args) {
+    Value v;
+    std::string err;
+    std::string out = RunSkqeedit(args);
+    if (!ParseJson(out, &v, &err)) {
+        printf("  skqeedit %ls: not JSON: %s\n", args.c_str(), out.substr(0, 300).c_str());
+        return Value::Map();
+    }
+    return v;
+}
+
+bool OkOf(const Value& v) {
+    const Value* ok = v.Find("ok");
+    return ok && ok->kind() == Value::Kind::Bool && ok->AsBool();
+}
+
+std::string StrAt(const Value& v, const char* key) {
+    const Value* x = v.Find(key);
+    return x && x->IsString() ? x->AsString() : std::string();
+}
+
+std::wstring Q(const std::filesystem::path& p) { return L"\"" + p.wstring() + L"\""; }
+
+size_t FilesIn(const std::filesystem::path& dir) {
+    std::error_code ec;
+    if (!std::filesystem::exists(dir, ec)) return 0;
+    size_t n = 0;
+    for (auto it = std::filesystem::recursive_directory_iterator(dir, ec); it != std::filesystem::recursive_directory_iterator(); it.increment(ec))
+        n += it->is_regular_file(ec);
+    return n;
+}
+
+void TestApplyMapCli() {
+    auto temp = std::filesystem::temp_directory_path() / L"skqeedit_applymap_cli";
+    std::error_code ec;
+    std::filesystem::remove_all(temp, ec);
+    auto data = temp / L"Data";
+    std::filesystem::create_directories(data);
+    const auto map = temp / L"map.csv";
+    WriteText(map, "# plugin: Test.esp\nold_id,new_id,type,editor_id,how\n000900,000800,WEAP,W,test\n000901,000801,KYWD,K,test\n000950,000950,KYWD,Keep,unchanged\n");
+    WriteBytes(data / L"Test.esp", MapTarget());
+    WriteBytes(data / L"Dep.esp", MapDependent(Join({Rec("WEAP", 0, 0x01000900, Weap("W", {0x01000901})), Rec("WEAP", 0, 0x02000800, Weap("Mine", {0x01000901, 0x01000950}))})));
+    WriteBytes(data / L"Compacted.esp", MapDependent(Rec("WEAP", 0, 0x01000800, Weap("W", {0x01000801}))));
+    WriteText(temp / L"plugins.txt", "*Test.esp\n*Dep.esp\n*Compacted.esp\n");
+    WriteText(temp / L"plugins_missing.txt", "*Test.esp\n*Dep.esp\n*Compacted.esp\n*Missing.esp\n");
+    if (RunSkqeedit(L"help").empty()) {
+        printf("FAILED: skqeedit.exe not found next to the tests\n");
+        ++g_failed;
+        return;
+    }
+    auto deps = [&](const std::filesystem::path& plugin, const std::filesystem::path& out, const wchar_t* lo, const wchar_t* more) {
+        return L"apply-map " + Q(plugin) + L" --map " + Q(map) + L" --dependents --load-order " + Q(temp / lo) + L" --data " + Q(data) + L" --out " + Q(out) + L" " + more;
+    };
+    // H2: --dependents on a dependent is refused; nothing written.
+    {
+        auto out = temp / L"out_h2";
+        Value v = RunJson(deps(data / L"Dep.esp", out / L"Dep.esp", L"plugins.txt", L""));
+        CHECK(!OkOf(v) && StrAt(v, "code") == "not_the_map_plugin");
+        CHECK(FilesIn(out) == 0);
+    }
+    // M4: a plugin of the load order missing from --data refuses it unless --allow-missing.
+    {
+        auto out = temp / L"out_m4";
+        Value v = RunJson(deps(data / L"Test.esp", out / L"Test.esp", L"plugins_missing.txt", L""));
+        CHECK(!OkOf(v) && StrAt(v, "code") == "plugins_missing");
+        const Value* m = v.Find("missing_plugins");
+        CHECK(m && m->kind() == Value::Kind::List && m->Items().size() == 1 && m->Items()[0].AsString() == "Missing.esp");
+        CHECK(FilesIn(out) == 0);
+        v = RunJson(deps(data / L"Test.esp", out / L"Test.esp", L"plugins_missing.txt", L"--allow-missing"));
+        CHECK(OkOf(v) && v.Find("missing_plugins") != nullptr);
+        CHECK(std::filesystem::exists(out / L"Test.esp") && std::filesystem::exists(out / L"Dep.esp"));
+    }
+    // The full run: Dep.esp updated (against the target just written), Compacted.esp reported as made for a compacted
+    // copy and left alone, in the result and the map document.
+    {
+        auto out = temp / L"out_full";
+        Value v = RunJson(deps(data / L"Test.esp", out / L"Test.esp", L"plugins.txt", L""));
+        CHECK(OkOf(v));
+        const Value* an = v.Find("anomalous_patches");
+        CHECK(an && an->kind() == Value::Kind::List && an->Items().size() == 1 && StrAt(an->Items()[0], "plugin") == "Compacted.esp" &&
+              StrAt(an->Items()[0], "code") == "made_for_compacted_copy");
+        CHECK(std::filesystem::exists(out / L"Dep.esp") && !std::filesystem::exists(out / L"Compacted.esp"));
+        MapDocument doc;
+        std::string err;
+        CHECK(ReadMapDocument((out / L"skqe-ESLification" / L"Test.esp.json").wstring(), &doc, &err));
+        CHECK(doc.dependents.size() == 1 && doc.anomalous.size() == 1 && doc.anomalous[0].status.find("made for a compacted copy") != std::string::npos);
+        CHECK(doc.compacted.known && doc.nextObjectId == 0x802);
+        // The updated Dep.esp now fits the compacted Test.esp: checked with --target-file, and with --data.
+        v = RunJson(L"apply-map " + Q(data / L"Dep.esp") + L" --map " + Q(out / L"skqe-ESLification" / L"Test.esp.json") + L" --target-file " +
+                    Q(out / L"Test.esp") + L" --out " + Q(temp / L"out_tf" / L"Dep.esp") + L" --no-map-doc");
+        CHECK(OkOf(v));
+        v = RunJson(L"apply-map " + Q(data / L"Dep.esp") + L" --map " + Q(map) + L" --data " + Q(data) + L" --dry-run");
+        CHECK(!OkOf(v));
+        const Value* res = v.Find("results");
+        CHECK(res && res->kind() == Value::Kind::List && !res->Items().empty() && StrAt(res->Items()[0], "code") == "target_mismatch");
+    }
+    // H3: an output that exists (no --overwrite) is found before anything is written.
+    {
+        auto out = temp / L"out_h3";
+        std::filesystem::create_directories(out);
+        WriteText(out / L"Dep.esp", "older run");
+        Value v = RunJson(deps(data / L"Test.esp", out / L"Test.esp", L"plugins.txt", L""));
+        CHECK(!OkOf(v) && StrAt(v, "code") == "cannot_write");
+        CHECK(FilesIn(out) == 1 && !std::filesystem::exists(out / L"Test.esp") && !std::filesystem::exists(out / L"skqe-ESLification"));
+        // An output over an input (the Data folder as --out, with --overwrite): refused the same way.
+        v = RunJson(deps(data / L"Test.esp", data / L"Test.esp", L"plugins.txt", L"--overwrite"));
+        CHECK(!OkOf(v) && StrAt(v, "code") == "cannot_write");
+        CHECK(FilesIn(data) == 3);
+    }
+    // M3: a dependent's section is never added to the document of another map of the same plugin.
+    {
+        auto out = temp / L"out_m3";
+        Value v = RunJson(L"apply-map " + Q(data / L"Dep.esp") + L" --map " + Q(map) + L" --out " + Q(out / L"Dep.esp"));
+        CHECK(OkOf(v));
+        auto docPath = out / L"skqe-ESLification" / L"Test.esp.json";
+        Bytes before = ReadBytes(docPath);
+        CHECK(!before.empty());
+        WriteText(temp / L"mapB.csv", "# plugin: Test.esp\nold_id,new_id,type,editor_id,how\n000900,000900,WEAP,W,unchanged\n000901,000A01,KYWD,K,test\n000950,000950,KYWD,Keep,unchanged\n");
+        v = RunJson(L"apply-map " + Q(data / L"Dep.esp") + L" --map " + Q(temp / L"mapB.csv") + L" --out " + Q(out / L"Dep.esp") + L" --overwrite");
+        CHECK(!OkOf(v) && StrAt(v, "save_error").find("another map of Test.esp") != std::string::npos);
+        CHECK(Same(ReadBytes(docPath), before));
+        // The same map again: reused.
+        v = RunJson(L"apply-map " + Q(data / L"Dep.esp") + L" --map " + Q(map) + L" --out " + Q(out / L"Dep.esp") + L" --overwrite");
+        CHECK(OkOf(v));
+    }
+    std::filesystem::remove_all(temp, ec);
+}
+
+// A plugin Test.esp, HEDR 1.70, master Skyrim.esm, with these records in one KYWD group.
+Bytes KywdTarget(std::initializer_list<std::pair<uint32_t, const char*>> recs) {
+    Bytes body;
+    for (const auto& [id, edid] : recs) body = Join({body, Rec("KYWD", 0, id, Join({Sub("EDID", Str(edid)), Sub("CNAM", Bytes{0, 0, 0, 0})}))});
+    Bytes tes4 = Join({Sub("HEDR", Hedr(1.70f, static_cast<uint32_t>(recs.size() + 1), 0x6000)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0)),
+                       Sub("INTV", Bytes{1, 0, 0, 0})});
+    return Join({Rec("TES4", 0, 0, tes4), Group(Label("KYWD"), 0, body)});
+}
+
+// Area E follow-ups: editor IDs in map documents (UTF-8), duplicate FormIDs, injected records named with the record
+// the map puts on their ID, and an edited compacted copy of the target.
+void TestEslFixes2() {
+    auto temp = std::filesystem::temp_directory_path() / L"skqeedit_eslfixes2";
+    std::error_code ec;
+    std::filesystem::remove_all(temp, ec);
+    std::filesystem::create_directories(temp);
+    std::string err;
+    // B2: an editor ID with a Windows-1252 byte (0xE9) is UTF-8 in the map and in its documents (JSON and CSV), and an
+    // older document holding the raw byte reads as UTF-8 too.
+    {
+        Fixture f(KywdTarget({{0x01005000, "Caf\xE9"}, {0x01005001, "Plain"}}));
+        OpResult r = f.ed->Apply(Op(R"({"op":"compact-light"})"));
+        CHECK(r.ok && r.mapApplied);
+        if (r.mapApplied) {
+            const auto& rows = r.mapApplied->source.rows;
+            CHECK(rows.size() == 2 && rows[0].editorId == "Caf\xC3\xA9");
+            CHECK(WriteMapDocument((temp / L"utf8").wstring(), r.mapApplied->source, &err));
+            for (const wchar_t* ext : {L"utf8.json", L"utf8.csv"}) {
+                Bytes b = ReadBytes(temp / ext);
+                CHECK(!b.empty() && IsValidUtf8(b.data(), b.size()));
+                std::string s(b.begin(), b.end());
+                CHECK(s.find("Caf\xC3\xA9") != std::string::npos);
+                MapDocument back;
+                CHECK(ReadMapDocument((temp / ext).wstring(), &back, &err) && back.rows.size() == 2 && back.rows[0].editorId == "Caf\xC3\xA9");
+            }
+        }
+        WriteText(temp / L"raw.csv", "# plugin: Test.esp\nold_id,new_id,type,editor_id,how\n005000,000800,KYWD,Caf\xE9,test\n");
+        MapDocument raw;
+        CHECK(ReadMapDocument((temp / L"raw.csv").wstring(), &raw, &err) && raw.rows.size() == 1 && raw.rows[0].editorId == "Caf\xC3\xA9");
+    }
+    // B7: two records with one FormID: compact-light and apply-map refuse the plugin, nothing changes.
+    {
+        Bytes in = KywdTarget({{0x01005000, "A"}, {0x01005000, "B"}, {0x01005001, "C"}});
+        Fixture f(in);
+        OpResult r = f.ed->Apply(Op(R"({"op":"compact-light"})"));
+        CHECK(!r.ok && r.code == "duplicate_formids" && r.message.find("005000") != std::string::npos);
+        CHECK(Same(f.Out(), in));
+        WriteText(temp / L"dup.csv", "# plugin: Test.esp\nold_id,new_id\n005000,000800\n005001,000801\n");
+        Fixture g(in);
+        r = g.ed->Apply(Op(MapOp(temp / L"dup.csv").c_str()));
+        CHECK(!r.ok && r.code == "duplicate_formids");
+        CHECK(Same(g.Out(), in));
+    }
+    // B5: an injected record on an ID the map gives another record is named with that record.
+    {
+        WriteText(temp / L"inj.csv", "# plugin: Test.esp\nold_id,new_id,type,editor_id,how\n005000,000800,KYWD,R5000,test\n");
+        Bytes tes4 = Join({Sub("HEDR", Hedr(1.71f, 2, 0x801)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0)), Sub("MAST", Str("Test.esp")),
+                           Sub("DATA", Bytes(8, 0)), Sub("INTV", Bytes{1, 0, 0, 0})});
+        Bytes dep = Join({Rec("TES4", 0, 0, tes4), Group(Label("KYWD"), 0, Rec("KYWD", 0, 0x01000800, Join({Sub("EDID", Str("Inj800")), Sub("CNAM", Bytes{0, 0, 0, 0})})))});
+        Fixture f(dep, "Dep.esp");
+        OpResult r = f.ed->Apply(Op(MapOp(temp / L"inj.csv").c_str()));
+        CHECK(!r.ok && r.code == "injected_records");
+        CHECK(r.possibleMisses.size() == 1 && r.possibleMisses[0].find("Inj800") != std::string::npos &&
+              r.possibleMisses[0].find("KYWD R5000") != std::string::npos && r.possibleMisses[0].find("005000") != std::string::npos);
+        CHECK(r.message.find("000800") != std::string::npos && r.message.find("R5000") != std::string::npos);
+    }
+    // B6: the user's target is not the compacted copy by CRC32 but holds every renumbered record at its new ID (an
+    // edited compacted copy: a record added): applied, with a warning that names the difference.
+    {
+        WriteText(temp / L"tm.json",
+                  R"({"plugin":"Test.esp","original":{"crc32":"11111111"},"compacted":{"crc32":"22222222"},"map":[)"
+                  R"({"old_id":"005000","new_id":"000800","type":"KYWD","editor_id":"A"},{"old_id":"005001","new_id":"000801","type":"KYWD","editor_id":"B"}]})");
+        WriteBytes(temp / L"Test.esp", KywdTarget({{0x01000800, "A"}, {0x01000801, "B"}, {0x01000900, "Extra"}}));
+        Bytes tes4 = Join({Sub("HEDR", Hedr(1.71f, 2, 0x801)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0)), Sub("MAST", Str("Test.esp")),
+                           Sub("DATA", Bytes(8, 0)), Sub("INTV", Bytes{1, 0, 0, 0})});
+        Bytes dep = Join({Rec("TES4", 0, 0, tes4), Group(Label("WEAP"), 0, Rec("WEAP", 0, 0x02000800, Weap("Mine", {0x01005000})))});
+        Fixture f(dep, "Dep.esp");
+        OpResult r = f.ed->Apply(Op(MapOp(temp / L"tm.json", (R"(,"target_file":")" + JsonPath(temp / L"Test.esp") + "\"").c_str()).c_str()));
+        CHECK(r.ok);
+        CHECK(HasText(r.warnings, "not the compacted copy") && HasText(r.warnings, "000900"));
+    }
+    std::filesystem::remove_all(temp, ec);
+}
+
+// Area E follow-ups through skqeedit.exe: compact-light --dependents with --force-possible reaches the dependents (no
+// torn pair), --force alone writes nothing; --accept-injections finds the injections the same run reports.
+void TestEslFixes2Cli() {
+    auto temp = std::filesystem::temp_directory_path() / L"skqeedit_eslfixes2_cli";
+    std::error_code ec;
+    std::filesystem::remove_all(temp, ec);
+    auto data = temp / L"Data";
+    std::filesystem::create_directories(data);
+    WriteBytes(data / L"Test.esp", KywdTarget({{0x01005000, "K"}}));
+    // B3: Dep.esp points at 005000 from a keyword and from a value the catalog marks no FormID (a stray ZZZZ).
+    WriteBytes(data / L"Dep.esp", MapDependent(Rec("WEAP", 0, 0x02000800, Weap("Mine", {0x01005000}, Sub("ZZZZ", Bytes{0x00, 0x50, 0x00, 0x01})))));
+    WriteText(temp / L"lo_b3.txt", "*Test.esp\n*Dep.esp\n");
+    auto run = [&](const wchar_t* lo, const std::filesystem::path& out, const wchar_t* more) {
+        return RunJson(L"compact-light " + Q(data / L"Test.esp") + L" --dependents --load-order " + Q(temp / lo) + L" --data " + Q(data) + L" --out " +
+                       Q(out / L"Test.esp") + L" " + more);
+    };
+    {
+        Value v = run(L"lo_b3.txt", temp / L"out_b3_force", L"--force");
+        CHECK(!OkOf(v));
+        CHECK(FilesIn(temp / L"out_b3_force") == 0);
+        v = run(L"lo_b3.txt", temp / L"out_b3_possible", L"--force-possible");
+        CHECK(OkOf(v));
+        CHECK(std::filesystem::exists(temp / L"out_b3_possible" / L"Test.esp") && std::filesystem::exists(temp / L"out_b3_possible" / L"Dep.esp"));
+    }
+    // B4: Inj.esp injects Test.esp:000800 with the type and editor ID of the record compact-light puts there.
+    std::filesystem::remove(data / L"Dep.esp");
+    {
+        Bytes tes4 = Join({Sub("HEDR", Hedr(1.71f, 2, 0x801)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0)), Sub("MAST", Str("Test.esp")),
+                           Sub("DATA", Bytes(8, 0)), Sub("INTV", Bytes{1, 0, 0, 0})});
+        WriteBytes(data / L"Inj.esp",
+                   Join({Rec("TES4", 0, 0, tes4), Group(Label("KYWD"), 0, Rec("KYWD", 0, 0x01000800, Join({Sub("EDID", Str("K")), Sub("CNAM", Bytes{0, 0, 0, 0})})))}));
+        WriteText(temp / L"lo_b4.txt", "*Test.esp\n*Inj.esp\n");
+        Value v = run(L"lo_b4.txt", temp / L"out_b4_plain", L"");
+        CHECK(OkOf(v));
+        const Value* an = v.Find("anomalous_patches");
+        CHECK(an && an->kind() == Value::Kind::List && an->Items().size() == 1 && StrAt(an->Items()[0], "plugin") == "Inj.esp");
+        v = run(L"lo_b4.txt", temp / L"out_b4_accept", L"--accept-injections Inj.esp");
+        CHECK(OkOf(v));
+        const Value* acc = v.Find("accepted_injections");
+        CHECK(acc && acc->kind() == Value::Kind::List && acc->Items().size() == 1 && StrAt(acc->Items()[0], "old_id") == "000800" &&
+              StrAt(acc->Items()[0], "new_id") == "000FFF");
+        CHECK(std::filesystem::exists(temp / L"out_b4_accept" / L"Inj.esp"));
+    }
+    std::filesystem::remove_all(temp, ec);
+}
+
+// renumber: own records into the window [start, start + N - 1]; in-window records keep their IDs, the rest take the
+// free IDs from start upward, lowest old ID first. HEDR 1.70 (or no masters): records below 0x800 are left alone.
+void TestRenumber() {
+    auto plugin = [](float version, uint32_t tes4Flags = 0, uint32_t next = 0x5002) {
+        Bytes body;
+        for (uint32_t id : {0x01000002u, 0x01005000u, 0x01005001u, 0x01000900u})
+            body = Join({body, Rec("KYWD", 0, id, Join({Sub("EDID", Str("K")), Sub("CNAM", Bytes{0, 0, 0, 0})}))});
+        Bytes w = Weap("W", {0x01005001});
+        Bytes tes4 = Join({Sub("HEDR", Hedr(version, 6, next)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0)), Sub("INTV", Bytes{1, 0, 0, 0})});
+        return Join({Rec("TES4", tes4Flags, 0, tes4), Group(Label("KYWD"), 0, body), Group(Label("WEAP"), 0, Rec("WEAP", 0, 0x01005002, w))});
+    };
+    auto newOf = [](const OpResult& r, uint32_t old) -> int64_t {
+        if (!r.mapApplied) return -1;
+        for (const auto& row : r.mapApplied->source.rows)
+            if (row.oldId == old) return row.newId;
+        return -1;
+    };
+    auto nextId = [](Fixture& f) {
+        Bytes out = f.Out();
+        std::string err;
+        auto p = Plugin::FromMemory(out.data(), out.size(), "Test.esp", g_catalog, &err);
+        return p ? static_cast<int64_t>(p->info().nextObjectId) : -1;
+    };
+    // HEDR 1.71 with a master: every record counts (N = 5), window 0x900-0x904; 0x900 stays.
+    {
+        Fixture f(plugin(1.71f));
+        OpResult r = f.ed->Apply(Op(R"({"op":"renumber","start":"000900"})"));
+        CHECK(r.ok);
+        CHECK(newOf(r, 0x900) == 0x900 && newOf(r, 0x002) == 0x901 && newOf(r, 0x5000) == 0x902 && newOf(r, 0x5001) == 0x903 && newOf(r, 0x5002) == 0x904);
+        CHECK(r.mapApplied && r.mapApplied->source.mapSource == "skqeedit renumber");
+        CHECK(nextId(f) == 0x905);
+        bool saw = false;
+        std::string err;
+        Bytes out = f.Out();
+        auto p = Plugin::FromMemory(out.data(), out.size(), "Test.esp", g_catalog, &err);
+        if (p)
+            if (const Record* w = p->Find(0x01000904))
+                for (const auto& fd : p->Fields(*w))
+                    if (fd.sig == "KWDA") saw = ListJson(fd.value).find("Test.esp:000903") != std::string::npos;
+        CHECK(saw);  // references follow
+    }
+    // HEDR 1.70: 0x002 is below the floor, left alone and not counted (N = 4, window 0x900-0x903).
+    {
+        Fixture f(plugin(1.70f));
+        OpResult r = f.ed->Apply(Op(R"({"op":"renumber","start":"000900"})"));
+        CHECK(r.ok && newOf(r, 0x002) == 0x002 && newOf(r, 0x900) == 0x900 && newOf(r, 0x5000) == 0x901 && newOf(r, 0x5002) == 0x903);
+        // a start below the floor is refused
+        Fixture g(plugin(1.70f));
+        r = g.ed->Apply(Op(R"({"op":"renumber","start":"000005"})"));
+        CHECK(!r.ok && r.code == "bad_op");
+    }
+    // Past 0xFFF, up to the last object ID exactly; one more is refused. The next object ID stays at FFFFFF (the
+    // add-record rule: no wrapping back to 0x800), so the next add-record is refused id_exhausted.
+    {
+        Fixture f(plugin(1.71f));
+        OpResult r = f.ed->Apply(Op(R"({"op":"renumber","start":"010000"})"));
+        CHECK(r.ok && newOf(r, 0x002) == 0x10000 && newOf(r, 0x900) == 0x10001 && newOf(r, 0x5002) == 0x10004);
+        Fixture g(plugin(1.71f));
+        r = g.ed->Apply(Op(R"({"op":"renumber","start":"FFFFFB"})"));
+        CHECK(r.ok && newOf(r, 0x002) == 0xFFFFFB && newOf(r, 0x5002) == 0xFFFFFF);
+        CHECK(nextId(g) == 0xFFFFFF);
+        r = g.ed->Apply(Op(R"({"op":"add-record","type":"KYWD","edid":"After"})"));
+        CHECK(!r.ok && r.code == "id_exhausted");
+        // The high byte of the next object ID is kept as found (the Bethesda masters store FF there).
+        Fixture hi(plugin(1.71f, 0, 0xFF005002));
+        r = hi.ed->Apply(Op(R"({"op":"renumber","start":"000900"})"));
+        CHECK(r.ok && nextId(hi) == 0xFF000905);
+        Fixture h(plugin(1.71f));
+        r = h.ed->Apply(Op(R"({"op":"renumber","start":"FFFFFC"})"));
+        CHECK(!r.ok && r.code == "too_many_records");
+        // a light plugin holds 0x000-0xFFF only
+        Fixture l(plugin(1.71f, 0x200));
+        r = l.ed->Apply(Op(R"({"op":"renumber","start":"000FFD"})"));
+        CHECK(!r.ok && r.code == "too_many_records" && r.message.find("light") != std::string::npos);
+        Fixture l2(plugin(1.71f, 0x200));
+        CHECK(l2.ed->Apply(Op(R"({"op":"renumber","start":"000A00"})")).ok);
+    }
+    // A record at start + N stays: 0x900, 0x905, 0x4000, 0x5000, 0x6000 from 0x900 (N = 5): 0x905 kept.
+    {
+        Bytes body;
+        for (uint32_t id : {0x01006000u, 0x01005000u, 0x01004000u, 0x01000905u, 0x01000900u})
+            body = Join({body, Rec("KYWD", 0, id, Join({Sub("EDID", Str("K")), Sub("CNAM", Bytes{0, 0, 0, 0})}))});
+        Bytes tes4 = Join({Sub("HEDR", Hedr(1.70f, 6, 0x6001)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0))});
+        Fixture f(Join({Rec("TES4", 0, 0, tes4), Group(Label("KYWD"), 0, body)}));
+        OpResult r = f.ed->Apply(Op(R"({"op":"renumber","start":"000900"})"));
+        CHECK(r.ok && newOf(r, 0x900) == 0x900 && newOf(r, 0x905) == 0x905 && newOf(r, 0x4000) == 0x901 && newOf(r, 0x5000) == 0x902 &&
+              newOf(r, 0x6000) == 0x903);
+    }
+    // Reserved IDs widen the window and are not given out.
+    {
+        Fixture f(plugin(1.71f));
+        OpResult r = f.ed->Apply(Op(R"({"op":"renumber","start":"000900","reserve":["000901"]})"));
+        CHECK(r.ok && newOf(r, 0x900) == 0x900 && newOf(r, 0x002) == 0x902 && newOf(r, 0x5002) == 0x905);
+        Fixture g(plugin(1.71f));
+        r = g.ed->Apply(Op(R"({"op":"renumber","start":"000900","reserve":["000900"]})"));
+        CHECK(!r.ok && r.code == "reserved_id");
+        Fixture h(plugin(1.71f));
+        r = h.ed->Apply(Op(R"({"op":"renumber"})"));
+        CHECK(!r.ok && r.code == "bad_op");
+    }
+}
+
+// skqeedit list-dependents, the dependents listed by a renumbering without --dependents, renumber --dependents.
+void TestDependentsCli() {
+    auto temp = std::filesystem::temp_directory_path() / L"skqeedit_dependents_cli";
+    std::error_code ec;
+    std::filesystem::remove_all(temp, ec);
+    auto data = temp / L"Data";
+    std::filesystem::create_directories(data);
+    WriteBytes(data / L"Test.esp", KywdTarget({{0x01005000, "K"}, {0x01005001, "L"}}));
+    // Dep.esp: an override of 005000, a weapon pointing at 005001, an injected 000900. Other.esp: no master Test.esp.
+    Bytes dtes4 = Join({Sub("HEDR", Hedr(1.71f, 4, 0x801)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0)), Sub("MAST", Str("Test.esp")),
+                        Sub("DATA", Bytes(8, 0)), Sub("INTV", Bytes{1, 0, 0, 0})});
+    Bytes kw = Join({Sub("EDID", Str("K")), Sub("CNAM", Bytes{1, 0, 0, 0})});
+    WriteBytes(data / L"Dep.esp", Join({Rec("TES4", 0, 0, dtes4), Group(Label("KYWD"), 0, Rec("KYWD", 0, 0x01005000, kw)),
+                                        Group(Label("WEAP"), 0, Rec("WEAP", 0, 0x02000800, Weap("Mine", {0x01005001})))}));
+    WriteBytes(data / L"Clean.esp", Join({Rec("TES4", 0, 0, dtes4), Group(Label("KYWD"), 0, Rec("KYWD", 0, 0x01005001, kw))}));
+    WriteBytes(data / L"Other.esp", KywdTarget({{0x01000800, "O"}}));
+    WriteText(temp / L"plugins.txt", "*Test.esp\n*Other.esp\n*Dep.esp\n*Clean.esp\n");
+    {
+        Value v = RunJson(L"list-dependents " + Q(data / L"Test.esp") + L" --load-order " + Q(temp / L"plugins.txt"));
+        CHECK(OkOf(v));
+        const Value* d = v.Find("dependents");
+        CHECK(d && d->kind() == Value::Kind::List && d->Items().size() == 2);
+        if (d && d->Items().size() == 2) {
+            CHECK(StrAt(d->Items()[0], "plugin") == "Dep.esp" && StrAt(d->Items()[1], "plugin") == "Clean.esp");
+            const Value* o = d->Items()[0].Find("overrides");
+            CHECK(o && o->AsInt() == 1);
+        }
+    }
+    // compact-light with --load-order and --data but no --dependents: the dependents are listed as not updated.
+    {
+        Value v = RunJson(L"compact-light " + Q(data / L"Test.esp") + L" --load-order " + Q(temp / L"plugins.txt") + L" --data " + Q(data) + L" --out " +
+                          Q(temp / L"out_g1" / L"Test.esp"));
+        CHECK(OkOf(v));
+        const Value* d = v.Find("dependents_not_updated");
+        CHECK(d && d->kind() == Value::Kind::List && d->Items().size() == 2 && StrAt(v, "dependents_note").find("not updated") != std::string::npos);
+    }
+    // renumber --dependents: Clean.esp follows the new IDs (Dep.esp is no dependent here: remove it first).
+    std::filesystem::remove(data / L"Dep.esp");
+    WriteText(temp / L"plugins2.txt", "*Test.esp\n*Other.esp\n*Clean.esp\n");
+    {
+        auto out = temp / L"out_ren";
+        Value v = RunJson(L"renumber " + Q(data / L"Test.esp") + L" --start 010000 --dependents --load-order " + Q(temp / L"plugins2.txt") + L" --data " +
+                          Q(data) + L" --out " + Q(out / L"Test.esp"));
+        CHECK(OkOf(v) && v.Find("renumber") != nullptr);
+        std::string err;
+        Bytes b = ReadBytes(out / L"Clean.esp");
+        auto p = Plugin::FromMemory(b.data(), b.size(), "Clean.esp", g_catalog, &err);
+        CHECK(p && p->Find(0x01010001) != nullptr && p->Find(0x01005001) == nullptr);
+        MapDocument doc;
+        CHECK(ReadMapDocument((out / L"skqe-ESLification" / L"Test.esp.json").wstring(), &doc, &err) && doc.mapSource == "skqeedit renumber");
+    }
+    std::filesystem::remove_all(temp, ec);
 }
 
 void TestMasterOrder() {
@@ -2912,6 +3853,14 @@ int wmain(int argc, wchar_t** argv) {
     TestMasterOrder();
     TestCleanMasters();
     TestApplyMap();
+    TestApplyMapRules();
+    TestApplyMapCli();
+    TestEslFixes2();
+    TestEslFixes2Cli();
+    TestRenumber();
+    TestDependentsCli();
+    TestCompactLight();
+    TestCellBlocks();
     TestSortMasters();
     TestCopyAsOverride();
     TestCopyConvertsText();

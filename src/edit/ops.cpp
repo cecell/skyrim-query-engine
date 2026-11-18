@@ -3,6 +3,7 @@
 #include <windows.h>
 
 #include "plugin.h"
+#include "pattern_value.h"
 
 #include <algorithm>
 #include <atomic>
@@ -4287,7 +4288,8 @@ struct Editor::Impl {
         return true;
     }
 
-    // The editor ID of a record node ("" when it has none or the body can't be read).
+    // The editor ID of a record node as UTF-8 (the plugin's Windows-1252 converted; "" when it has none or the body
+    // can't be read). Map rows and documents hold editor IDs this way.
     static std::string EditorIdOf(const Node& n) {
         Bytes scratch;
         const uint8_t* body;
@@ -4295,38 +4297,239 @@ struct Editor::Impl {
         if (!Document::PlainBody(n, &scratch, &body, &size)) return {};
         ParsedBody parsed = ParseBody(body, size);
         for (const auto& sub : parsed.subs)
-            if (SigIs(sub.sig, "EDID")) return std::string(reinterpret_cast<const char*>(sub.data), strnlen(reinterpret_cast<const char*>(sub.data), sub.size));
+            if (SigIs(sub.sig, "EDID")) return TextToUtf8(sub.data, strnlen(reinterpret_cast<const char*>(sub.data), sub.size));
         return {};
+    }
+
+    // A dependent's records with the target's index, against the map. An old ID of the map is one of the target's
+    // records: an override. Any other ID was no record of the copy the map was made from:
+    //  - in a copy the map lists as already updated (by CRC32), a new ID of the map is that record's new place;
+    //  - otherwise an ID that is only a new ID of the map (not an old ID) is checked against the map's row at that
+    //    ID: when the record has that row's type and editor ID, the dependent was made for a compacted copy of the
+    //    target (an override of the record that now sits there), and it is reported as such, not as an injection;
+    //    when they differ it is injected, like every ID the map doesn't explain.
+    struct TargetRecordUse {
+        std::vector<InjectedRecord> injected, compactedCopy;
+        size_t injectedAtNewIds = 0;  // injected records on an ID the map gives another record
+    };
+    static TargetRecordUse ClassifyTargetRecords(const Node& root, uint32_t t, const MapDocument& m, bool updatedCopy) {
+        std::set<uint32_t> oldIds, newIds;
+        std::map<uint32_t, const MapRow*> rowAtNew;
+        for (const auto& r : m.rows) {
+            oldIds.insert(r.oldId);
+            if (!r.placed) continue;
+            newIds.insert(r.newId);
+            if (r.newId != r.oldId) rowAtNew[r.newId] = &r;
+        }
+        TargetRecordUse out;
+        std::set<uint32_t> seen;
+        std::function<void(const Node&)> walk = [&](const Node& n) {
+            for (const auto& c : n.children) {
+                if (c->isGroup) {
+                    walk(*c);
+                    continue;
+                }
+                uint32_t id = c->formId();
+                if (SigIs(c->sig(), "TES4") || id >> 24 != t) continue;
+                uint32_t o = id & 0xFFFFFF;
+                if (oldIds.count(o) || !seen.insert(o).second) continue;
+                if (updatedCopy && newIds.count(o)) continue;
+                InjectedRecord rec{o, SigText(c->sig()), EditorIdOf(*c)};
+                auto it = rowAtNew.find(o);
+                if (it != rowAtNew.end() && !it->second->type.empty() && it->second->type == rec.type && it->second->editorId == rec.editorId) {
+                    out.compactedCopy.push_back(std::move(rec));
+                } else {
+                    out.injectedAtNewIds += newIds.count(o);
+                    out.injected.push_back(std::move(rec));
+                }
+            }
+        };
+        walk(root);
+        auto byId = [](const InjectedRecord& a, const InjectedRecord& b) { return a.objectId < b.objectId; };
+        std::sort(out.injected.begin(), out.injected.end(), byId);
+        std::sort(out.compactedCopy.begin(), out.compactedCopy.end(), byId);
+        return out;
+    }
+
+    // True when the file at `path` is a copy of `name` the map lists as already updated (CRC32 of its updated copy).
+    static bool IsUpdatedCopy(const std::wstring& path, const std::string& name, const MapDocument& m) {
+        FileIdentity id;
+        if (path.empty() || !IdentityOf(path, &id)) return false;
+        for (const auto& d : m.dependents)
+            if (Lower(d.plugin) == Lower(name) && d.updated.known && id.crc32 == d.updated.crc32) return true;
+        return false;
+    }
+
+    static std::wstring WidenUtf8(const std::string& s) {
+        int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, nullptr, 0);
+        std::wstring w(static_cast<size_t>(std::max(n - 1, 0)), L'\0');
+        MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, w.data(), n);
+        return w;
+    }
+
+    // Dependent mode: the user's copy of the target (op target_file, else the one in the data folder) must be the
+    // compacted copy the map describes: its CRC32 is the map's compacted one, or every renumbered record of the map
+    // sits at its new ID with the map's type and editor ID. Compactions of one plugin differ (which dependents were
+    // loaded changes which IDs are free), so a map only fits the compacted file it was made with. Not checked when
+    // neither file is given; force-identity applies anyway.
+    bool CheckUsersTarget(const Value& op, const MapDocument& m, const std::string& target, bool forceIdentity) {
+        if (!BoolOr(op, "check_target", true)) return true;
+        const std::string& tf = StrOr(op, "target_file", "");
+        std::wstring path;
+        if (!tf.empty()) path = WidenUtf8(tf);
+        else if (!e.dataDir_.empty()) path = e.dataDir_ + (e.dataDir_.back() == L'\\' || e.dataDir_.back() == L'/' ? L"" : L"\\") + WidenUtf8(target);
+        if (path.empty()) return true;
+        FileIdentity id;
+        if (!IdentityOf(path, &id)) {
+            if (!tf.empty()) return Fail("bad_op", "cannot read target_file " + tf);
+            Warn(target + " is not in the data folder: which copy of it you have was not checked");
+            return true;
+        }
+        if (m.compacted.known && id.crc32 == m.compacted.crc32) return true;
+        std::string why;
+        if (m.original.known && id.crc32 == m.original.crc32) {
+            why = "it is the copy the map was made from, not renumbered yet: apply the map to it first";
+        } else {
+            std::string err;
+            auto td = Document::Open(path, &err);
+            if (!td) {
+                why = "it does not read: " + err;
+            } else {
+                const uint32_t ts = static_cast<uint32_t>(MastersOf(*td).size());
+                std::map<uint32_t, std::pair<std::string, std::string>> facts;
+                std::function<void(const Node&)> walk = [&](const Node& n) {
+                    for (const auto& c : n.children) {
+                        if (c->isGroup) walk(*c);
+                        else if (!SigIs(c->sig(), "TES4") && c->formId() >> 24 >= ts)
+                            facts.emplace(c->formId() & 0xFFFFFF, std::make_pair(SigText(c->sig()), EditorIdOf(*c)));
+                    }
+                };
+                walk(td->root());
+                size_t checked = 0, bad = 0;
+                std::string first;
+                for (const auto& r : m.rows) {
+                    if (!r.placed || r.newId == r.oldId || IsInjectedRow(r) || r.type.empty()) continue;
+                    ++checked;
+                    auto f = facts.find(r.newId);
+                    if (f != facts.end() && f->second.first == r.type && (r.editorId.empty() || f->second.second == r.editorId)) continue;
+                    if (!bad++) {
+                        first = Hex6(r.newId) + " should be " + r.type + (r.editorId.empty() ? "" : " " + r.editorId) +
+                                (f == facts.end() ? ", nothing is there" : ", it is " + f->second.first + (f->second.second.empty() ? "" : " " + f->second.second));
+                    }
+                }
+                if (!checked) {
+                    Warn("the map gives no record types and " + target + " (CRC32 " + id.crc32 + ") is not its compacted copy: which copy you have was not checked");
+                    return true;
+                }
+                if (!bad && !m.compacted.known) return true;  // numbered as the map says; the map names no file to compare
+                if (!bad) {
+                    // A compacted copy numbered as the map says, edited since (the ESL flag set, records added): fine for
+                    // this plugin, but said, with the records the map doesn't know.
+                    std::set<uint32_t> listed;
+                    for (const auto& r : m.rows) listed.insert(r.placed ? r.newId : r.oldId);
+                    std::vector<std::string> extra;
+                    for (const auto& [fid, f] : facts)
+                        if (!listed.count(fid)) extra.push_back(f.first + " " + Hex6(fid) + (f.second.empty() ? "" : " " + f.second));
+                    std::string list;
+                    for (size_t i = 0; i < extra.size() && i < 10; ++i) list += (i ? ", " : "") + extra[i];
+                    if (extra.size() > 10) list += ", ...";
+                    Warn("your " + target + " (CRC32 " + id.crc32 + ") is not the compacted copy the map names (CRC32 " + m.compacted.crc32 +
+                         "), but holds all " + std::to_string(checked) +
+                         " renumbered records at their new IDs with the map's type and editor ID: taken as that copy, edited since" +
+                         (extra.empty() ? std::string(" (the header, or record contents)")
+                                        : " (" + std::to_string(extra.size()) + " record(s) the map doesn't list: " + list + ")") +
+                         ". If it is another compaction of " + target + ", use the map made with it.");
+                    return true;
+                }
+                why = std::to_string(bad) + " of the map's " + std::to_string(checked) +
+                      " renumbered records are not at their new IDs with the map's type and editor ID (first: " + first + ")";
+            }
+        }
+        std::string msg = "your " + target + " (CRC32 " + id.crc32 + ") is not the compacted copy this map describes" +
+                          (m.compacted.known ? " (CRC32 " + m.compacted.crc32 + ")" : std::string()) + ": " + why;
+        if (!forceIdentity) return Fail("target_mismatch", msg + ". Updated against it, this plugin would point at the wrong records; force-identity applies it anyway");
+        Warn(msg);
+        return true;
     }
 
     // apply-map: a FormID map document (see formid_map.h) applied to this plugin. When the plugin is the map's
     // plugin, its own records take their new IDs; when the map's plugin is one of its masters, every FormID that
     // points at a renumbered record of it is rewritten (fields, overrides of its records, group labels). Same
     // remap and audit as add-master. The file is matched to the map by CRC32: the renumbered or updated copy is
-    // "unchanged", a copy the map was not made from is refused (force to apply anyway).
+    // "unchanged", a copy the map was not made from is refused (force-identity to apply anyway). Possible FormIDs
+    // the catalog doesn't mark refuse it unless force-possible ("force" alone is force-identity only).
     bool OpApplyMap(const Value& op) {
         const std::string& mapArg = StrOr(op, "map", "");
         if (mapArg.empty()) return Fail("bad_op", "apply-map needs map (a map document, .json or .csv)");
-        bool force = BoolOr(op, "force", false);
-        int wn = MultiByteToWideChar(CP_UTF8, 0, mapArg.c_str(), -1, nullptr, 0);
-        std::wstring mapPath(static_cast<size_t>(std::max(wn - 1, 0)), L'\0');
-        MultiByteToWideChar(CP_UTF8, 0, mapArg.c_str(), -1, mapPath.data(), wn);
+        const bool forceIdentity = BoolOr(op, "force-identity", false) || BoolOr(op, "force", false);
+        const bool forcePossible = BoolOr(op, "force-possible", false);
+        std::wstring mapPath = WidenUtf8(mapArg);
         auto applied = std::make_shared<MapApplied>();
         applied->mapPath = mapPath;
         std::string err;
         if (!ReadMapDocument(mapPath, &applied->source, &err)) return Fail("bad_map", err);
+        return ApplyMapDocument(op, applied, StrOr(op, "target", applied->source.plugin), forceIdentity, forcePossible);
+    }
+
+    // apply-map's work, on a map already in memory (read from a document, or made by compact-light).
+    bool ApplyMapDocument(const Value& op, const std::shared_ptr<MapApplied>& applied, const std::string& target, bool forceIdentity,
+                          bool forcePossible) {
         MapDocument& m = applied->source;
-        const std::string target = StrOr(op, "target", m.plugin);
 
         const uint32_t self = SelfIndex();
         uint32_t t = UINT32_MAX;
         applied->asTarget = Lower(target) == Lower(doc.name());
         if (applied->asTarget) {
             t = self;
+            // Two records with one FormID (a broken plugin): renumbered, both would take one new ID, and nothing that
+            // points at them can tell them apart. Refused.
+            std::unordered_map<uint32_t, std::vector<const Node*>> seenOwn;  // object ID -> its records
+            std::function<void(const Node&)> dupWalk = [&](const Node& n) {
+                for (const auto& c : n.children) {
+                    if (c->isGroup) dupWalk(*c);
+                    else if (!SigIs(c->sig(), "TES4") && c->formId() >> 24 >= self) seenOwn[c->formId() & 0xFFFFFF].push_back(c.get());
+                }
+            };
+            dupWalk(doc.root());
+            std::map<uint32_t, std::string> dupOf;
+            for (const auto& [id, nodes] : seenOwn) {
+                if (nodes.size() < 2) continue;
+                std::string w;
+                for (const Node* x : nodes) {
+                    std::string edid = EditorIdOf(*x);
+                    w += (w.empty() ? "" : ", ") + SigText(x->sig()) + (edid.empty() ? "" : " " + edid);
+                }
+                dupOf[id] = FormKey(self << 24 | id) + " (" + std::to_string(nodes.size()) + " records: " + w + ")";
+            }
+            std::vector<std::string> dups;
+            for (auto& [id, d] : dupOf) dups.push_back(std::move(d));
+            if (!dups.empty()) {
+                res.possibleMisses = dups;
+                return Fail("duplicate_formids", doc.name() + " holds " + std::to_string(dups.size()) + " FormID(s) used by more than one record (first: " + dups[0] +
+                                                     "). Renumbered, they would share one new ID. Remove or renumber the duplicates first; listed in possibleMisses.");
+            }
         } else {
             for (size_t i = 0; i < e.masters_.size(); ++i)
                 if (Lower(e.masters_[i]) == Lower(target)) t = static_cast<uint32_t>(i);
             if (t == UINT32_MAX) return Fail("not_a_dependent", doc.name() + " is not " + target + " and does not have it as a master");
+        }
+
+        // The rows: a renumbered record's new ID is an object ID a light plugin can hold. Never 0 (a null FormID);
+        // at most 0xFFF; from 0x800 when the plugin's HEDR is 1.70 (1.71 allows 0x001 up). The HEDR is known for
+        // the plugin itself; for a dependent 0x001 is the floor.
+        // A renumbering (the map source or the row says "renumber") may give IDs past 0xFFF, unless the plugin is light.
+        const uint32_t floor = applied->asTarget && e.version_ < 1.705f ? 0x800 : 0x001;
+        auto saysRenumber = [](const std::string& s) { return Lower(s).find("renumber") != std::string::npos; };
+        const bool renumberMap = saysRenumber(m.mapSource);
+        for (const auto& r : m.rows) {
+            if (!r.placed || r.newId == r.oldId) continue;
+            std::string row = "row " + Hex6(r.oldId) + " -> " + Hex6(r.newId);
+            if (r.newId == 0) return Fail("bad_map", row + ": object ID 0 is no record (a null FormID)");
+            if (r.newId > 0xFFF && !(renumberMap || saysRenumber(r.how)))
+                return Fail("bad_map", row + ": past 0xFFF, outside what a light plugin can hold (a map that renumbers past it says so: \"renumber\" in its map source or the row's how)");
+            if (r.newId > 0xFFF && applied->asTarget && IsLightSelf())
+                return Fail("bad_map", row + ": past 0xFFF, and " + doc.name() + " is light (ESL flag or .esl), which holds 0x000-0xFFF only");
+            if (r.newId < floor) return Fail("bad_map", row + ": below 0x800, which a light plugin with HEDR 1.70 can't hold (1.71 allows 0x001 up)");
         }
 
         // The map: unique old IDs; unique new IDs among the placed rows.
@@ -4353,9 +4556,9 @@ struct Editor::Impl {
                     return true;
                 }
                 if (m.original.known && tid.crc32 != m.original.crc32) {
-                    if (!force) {
+                    if (!forceIdentity) {
                         return Fail("map_mismatch", "this file (CRC32 " + tid.crc32 + ") is not the copy the map was made from (CRC32 " + m.original.crc32 +
-                                                        "); force to apply anyway");
+                                                        "); force-identity to apply anyway");
                     }
                     Warn("the file is not the copy the map was made from (CRC32 " + tid.crc32 + ", the map's " + m.original.crc32 + ")");
                 }
@@ -4417,48 +4620,59 @@ struct Editor::Impl {
             std::sort(m.rows.begin(), m.rows.end(), [](const MapRow& a, const MapRow& b) { return a.oldId < b.oldId; });
         }
 
-        // Injected records: records of this dependent that carry the target's index but are none of the target's
-        // records (the map lists every record the target owns, renumbered or not). The renumbering gave them no
-        // new ID, so keeping theirs could leave them outside the light range or on an ID another record now has.
-        // Never kept silently: refused, always.
+        // A dependent: its records with the target's index (see ClassifyTargetRecords). Injected records are never
+        // kept silently, and a plugin made for a compacted copy of the target is never "updated" a second time:
+        // both are refused, always (left as they were; --dependents reports them and updates the rest).
+        bool updatedCopy = false;
         if (!applied->asTarget) {
-            std::set<uint32_t> known;
-            for (const auto& r : m.rows) {
-                known.insert(r.oldId);
-                if (r.placed) known.insert(r.newId);
-            }
-            std::vector<std::string> injected;
-            for (const Node* r : records) {
-                if (SigIs(r->sig(), "TES4") || r->formId() >> 24 != t) continue;
-                if (known.count(r->formId() & 0xFFFFFF)) continue;
-                if (injected.size() < 50) {
-                    std::string edid = EditorIdOf(*r);
-                    injected.push_back(SigText(r->sig()) + " " + target + ":" + Hex6(r->formId()) + (edid.empty() ? "" : " " + edid));
+            updatedCopy = IsUpdatedCopy(doc.path(), doc.name(), m);
+            TargetRecordUse use = ClassifyTargetRecords(doc.root(), t, m, updatedCopy);
+            auto describe = [&](const std::vector<InjectedRecord>& list) {
+                std::vector<std::string> out;
+                for (const auto& r : list) out.push_back(r.type + " " + target + ":" + Hex6(r.objectId) + (r.editorId.empty() ? "" : " " + r.editorId));
+                return out;
+            };
+            if (!use.injected.empty()) {
+                res.possibleMisses = describe(use.injected);
+                // An injected record on an ID the map gives one of the target's records: both are named.
+                std::map<uint32_t, const MapRow*> rowAtNew;
+                for (const auto& r : m.rows)
+                    if (r.placed && r.newId != r.oldId) rowAtNew[r.newId] = &r;
+                std::string firstClash;
+                for (size_t i = 0; i < use.injected.size(); ++i) {
+                    auto it = rowAtNew.find(use.injected[i].objectId);
+                    if (it == rowAtNew.end()) continue;
+                    const MapRow& row = *it->second;
+                    std::string other = (row.type.empty() ? std::string("record") : row.type) + (row.editorId.empty() ? "" : " " + row.editorId) + " " +
+                                        Hex6(row.oldId) + " -> " + Hex6(row.newId);
+                    res.possibleMisses[i] += " (the map gives this ID to " + target + "'s " + other + ")";
+                    if (firstClash.empty()) firstClash = "; first: " + res.possibleMisses[i];
                 }
-                else if (injected.size() == 50) injected.push_back("...");
+                return Fail("injected_records",
+                            doc.name() + " injects " + std::to_string(use.injected.size()) + " record(s) into " + target +
+                                " (records with its index that are none of its records in the map" +
+                                (use.injectedAtNewIds ? ", " + std::to_string(use.injectedAtNewIds) + " of them on IDs the map gives other records" + firstClash
+                                                      : std::string()) +
+                                "): an anomalous patch, most likely out of date for this version of " + target +
+                                ", and it should be replaced. It is left as it was; its injected IDs are never kept against the new map. Listed in possibleMisses.");
             }
-            if (!injected.empty()) {
-                res.possibleMisses = injected;
-                return Fail("injected_records", doc.name() + " injects " + std::to_string(injected.size() > 50 ? 51 : injected.size()) +
-                                                    (injected.size() > 50 ? "+" : "") + " record(s) into " + target +
-                                                    " (records with its index that are not its records): an anomalous patch, most likely out of "
-                                                    "date for this version of " + target + ", and it should be replaced. It is left as it was; "
-                                                    "its injected IDs are never kept against the new map. Listed in possibleMisses.");
+            if (!use.compactedCopy.empty()) {
+                res.possibleMisses = describe(use.compactedCopy);
+                return Fail("made_for_compacted_copy",
+                            doc.name() + " was made for a compacted copy of " + target + ": its " + std::to_string(use.compactedCopy.size()) + " record(s) with " +
+                                target + "'s index sit at IDs that are only new IDs of the map, each with the type and editor ID of the map's record there "
+                                "(overrides of the compacted records, not injections). It goes with a compacted " + target +
+                                " numbered like this map and needs no update; the copy the map was made from does not fit it. Left as it was; listed in possibleMisses.");
             }
         }
 
-        // A dependent against the map (after the injected check: a copy marked "updated" can still hold injected records).
-        FileIdentity id;
-        if (!applied->asTarget && !doc.path().empty() && IdentityOf(doc.path(), &id)) {
-            for (const auto& d : m.dependents) {
-                if (Lower(d.plugin) == Lower(doc.name()) && d.updated.known && id.crc32 == d.updated.crc32) {
-                    Changed(doc.name(), "unchanged", "apply-map", "", "already updated (CRC32 matches the map's updated copy)");
-                    return true;
-                }
-            }
+        // A dependent against the map: the copy the map lists as updated is left alone.
+        if (updatedCopy) {
+            Changed(doc.name(), "unchanged", "apply-map", "", "already updated (CRC32 matches the map's updated copy)");
+            return true;
         }
 
-        // What points at the target (dependent): for the document's mini-map.
+        // What points at the target (dependent): for the document's mini-map, and every ID checked against the map.
         if (!applied->asTarget) {
             std::mutex mu;
             std::set<uint32_t> used;
@@ -4476,6 +4690,70 @@ struct Editor::Impl {
                 auto it = renum.find(u);
                 if (it != renum.end()) applied->used.push_back({u, it->second});
             }
+            // References to IDs that are no old ID of the map (records are checked above): a new ID of the map is a
+            // record of the compacted copy only, so the plugin was made for that copy (or another version); an ID
+            // inside the range of new IDs will be some other record's (or nothing) once renumbered. Both refused.
+            // Outside that range: a record this version of the target doesn't have; a warning.
+            std::set<uint32_t> oldIds;
+            uint32_t lo = UINT32_MAX, hi = 0;
+            for (const auto& r : m.rows) {
+                oldIds.insert(r.oldId);
+                if (r.placed && r.newId != r.oldId) {
+                    lo = std::min(lo, r.newId);
+                    hi = std::max(hi, r.newId);
+                }
+            }
+            std::vector<std::string> atNew, inRange, outside;
+            for (uint32_t u : used) {
+                if (oldIds.count(u)) continue;
+                std::string ref = target + ":" + Hex6(u);
+                if (newIds.count(u)) atNew.push_back(ref);
+                else if (u >= lo && u <= hi) inRange.push_back(ref);
+                else outside.push_back(ref);
+            }
+            auto some = [](const std::vector<std::string>& v) {
+                std::string s;
+                for (size_t i = 0; i < v.size() && i < 20; ++i) s += (i ? ", " : "") + v[i];
+                return v.size() > 20 ? s + ", ..." : s;
+            };
+            if (!atNew.empty()) {
+                res.possibleMisses = atNew;
+                return Fail("new_id_references", doc.name() + " points at " + std::to_string(atNew.size()) + " ID(s) of " + target +
+                                                     " that are no records of the copy the map was made from but new IDs the map gives other records: it "
+                                                     "was made for a compacted copy of " + target + " or another version of it. Left as it was; listed in possibleMisses.");
+            }
+            if (!inRange.empty()) {
+                res.possibleMisses = inRange;
+                return Fail("dangling_references", doc.name() + " points at " + std::to_string(inRange.size()) + " ID(s) of " + target +
+                                                       " that are none of its records in the map, inside the range of new IDs (" + Hex6(lo) + "-" + Hex6(hi) +
+                                                       "): renumbered, they would name whatever record the map puts there. A plugin for another version of " +
+                                                       target + "; left as it was; listed in possibleMisses.");
+            }
+            if (!outside.empty()) {
+                Warn(std::to_string(outside.size()) + " reference(s) to IDs of " + target + " that are none of its records in the map (a record this version of " +
+                     target + " doesn't have): left as they are: " + some(outside));
+            }
+            // Overrides of renumbered NPC_ and INFO records: FaceGen and voice files this plugin's mod may ship for them
+            // are named by the old IDs.
+            std::vector<MapRow> overridden;
+            std::set<uint32_t> seenOverride;
+            for (const Node* r : records) {
+                if (SigIs(r->sig(), "TES4") || r->formId() >> 24 != t) continue;
+                auto it = renum.find(r->formId() & 0xFFFFFF);
+                std::string type = SigText(r->sig());
+                if (it == renum.end() || (type != "NPC_" && type != "INFO") || !seenOverride.insert(it->first).second) continue;
+                MapRow row;
+                row.oldId = it->first;
+                row.newId = it->second;
+                row.type = type;
+                overridden.push_back(std::move(row));
+            }
+            auto files = FilesNamedByIds(target, overridden);
+            if (!files.empty()) {
+                for (const auto& f : files) res.filesToRename.push_back(f.oldPath + " -> " + f.newPath);
+                Warn(std::to_string(overridden.size()) + " override(s) of renumbered NPC_/INFO records of " + target +
+                     ": FaceGen or voice files this plugin's mod ships for them are named by the old IDs; rename them (skqeedit does not). Listed in files_to_rename.");
+            }
         }
 
         if (renum.empty() || (!applied->asTarget && applied->used.empty())) {
@@ -4483,6 +4761,7 @@ struct Editor::Impl {
             res.mapApplied = applied;
             return true;
         }
+        if (!applied->asTarget && !CheckUsersTarget(op, m, target, forceIdentity)) return false;
         const bool isTarget = applied->asTarget;
         ByteMap map = [&renum, t, self, isTarget](uint32_t v) {
             uint32_t h = v >> 24;
@@ -4498,15 +4777,21 @@ struct Editor::Impl {
         NodePtr root = RemapTree(map, oldIds, t, &stats);
         if (!stats.possible.empty()) {
             res.possibleMisses = stats.possible;
-            if (!force) {
+            if (!forcePossible) {
                 return Fail("possible_formids", std::to_string(stats.possible.size()) +
                                                     " value(s) hold the ID of a renumbered record where the catalog does not mark a FormID, so they would keep "
                                                     "the old ID. Either that field signature does not belong in that record, or the catalog is missing a "
-                                                    "FormID there: both need looking into (report it). Listed in possibleMisses; force keeps them as they are.");
+                                                    "FormID there: both need looking into (report it). Listed in possibleMisses; force-possible keeps them as they are.");
             }
             Warn(std::to_string(stats.possible.size()) + " possible FormIDs left as they were");
         }
         doc.SetRoot(root);
+        {
+            // Interior cells that took new IDs move to the block and sub-block of those IDs (the group count changes).
+            std::set<uint32_t> movedTo;
+            for (const auto& [o, n] : renum) movedTo.insert(n);
+            if (MoveRenumberedInteriorCells(t, movedTo) && !RefreshHedr()) return false;
+        }
         e.LoadHeaderFacts();
         // ONAM is kept sorted: renumbered IDs of one master can change places.
         if (HasOnam()) {
@@ -4525,23 +4810,350 @@ struct Editor::Impl {
             }
         }
         // The target: HEDR's next object ID follows the last ID the map gave out, and is never below 0x800 (as
-        // compaction tools set it); here it also steps past an ID a record already holds.
+        // compaction tools set it); here it also steps past an ID a record already holds. The counter is the low
+        // 24 bits and the high byte is kept as found (the add-record rule). Past FFFFFF nothing is left: the
+        // counter stays at FFFFFF, so the next add is refused rather than wrapped back to 0x800.
         if (isTarget) {
             uint32_t top = 0;
             for (const auto& r : m.rows)
                 if (r.placed && r.newId != r.oldId && !IsInjectedRow(r)) top = std::max(top, r.newId);
-            uint32_t next = std::max<uint32_t>(top + 1, 0x800);
+            uint32_t next = std::min<uint32_t>(std::max<uint32_t>(top + 1, 0x800), 0xFFFFFF);
             std::vector<uint32_t> own = SelfObjectIds();
-            while (std::binary_search(own.begin(), own.end(), next)) ++next;
+            while (next < 0xFFFFFF && std::binary_search(own.begin(), own.end(), next)) ++next;
             uint32_t before = NextObjectId();
-            if (next != before) {
-                if (!RefreshHedr(next)) return false;
-                Changed(doc.name(), "apply-map", "HEDR next object ID", Hex6(before), Hex6(next));
+            uint32_t stored = (before & 0xFF000000u) | next;
+            if (stored != before) {
+                if (!RefreshHedr(stored)) return false;
+                Changed(doc.name(), "apply-map", "HEDR next object ID", Hex6(before & 0xFFFFFF), Hex6(next));
+            }
+            m.nextObjectId = next;
+            // Accepted injections hold IDs counting down from 0xFFF; the plugin's own new records count up toward them.
+            if (uint32_t lowest = LowestInjectedId(m.rows)) {
+                uint32_t room = lowest > next ? lowest - next : 0;
+                Warn(std::to_string(room) + " object ID(s) remain between the next object ID " + Hex6(next) + " and the accepted injections at " + Hex6(lowest) +
+                     ": after that many new records, the plugin's own new records take IDs the injected records hold");
+            }
+            // Files named by the old IDs (FaceGen, voice) or holding them (seq): listed, never renamed here.
+            auto files = FilesNamedByIds(doc.name(), m.rows);
+            if (!files.empty()) {
+                size_t npc = 0, info = 0;
+                bool seq = false;
+                for (const auto& f : files) {
+                    npc += f.type == "NPC_";
+                    info += f.type == "INFO";
+                    seq = seq || f.type == "QUST";
+                    res.filesToRename.push_back(f.oldPath + " -> " + (f.newPath.empty() ? "(regenerate: it lists quests by FormID)" : f.newPath));
+                }
+                Warn(std::to_string(npc / 2) + " NPC_ (FaceGen), " + std::to_string(info) + " INFO (voice files)" + (seq ? " and QUST (the seq file)" : "") +
+                     " renumbered: files named by the old IDs must be renamed" + (seq ? " and the seq file regenerated" : "") +
+                     "; skqeedit does not. Listed in files_to_rename and the map document.");
             }
         }
         size_t n = isTarget ? renum.size() : applied->used.size();
         Changed(doc.name(), "apply-map", target, "", std::to_string(n) + (isTarget ? " record(s) renumbered" : " renumbered record(s) of " + target + " now pointed at by their new IDs"));
         res.mapApplied = applied;
+        return true;
+    }
+
+    // A child group of `parent` by type and label; a missing one is made where ascending label order puts it among
+    // its siblings of that type.
+    Path SortedChildGroup(const Path& parent, uint32_t type, uint32_t label) {
+        const Node& p = *doc.At(parent);
+        size_t at = p.children.size();
+        for (uint32_t i = 0; i < p.children.size(); ++i) {
+            const Node& c = *p.children[i];
+            if (!c.isGroup || c.groupType() != type) continue;
+            if (c.groupLabel() == label) {
+                Path out = parent;
+                out.push_back(i);
+                return out;
+            }
+            if (c.groupLabel() > label && at == p.children.size()) at = i;
+        }
+        return ChildGroup(parent, type, label, at);
+    }
+
+    // An interior cell lives in the block (object ID mod 10) and sub-block ((object ID / 10) mod 10) of its own
+    // object ID. After a renumbering, every interior CELL of file index `t` whose object ID is one of `newIds` and
+    // that sits in another block or sub-block moves to its own, its child group (references, navmeshes) with it.
+    // Blocks and sub-blocks are made in ascending order; ones left empty are removed. This covers the renumbered
+    // plugin's own cells and a dependent's overrides of them. The number of cells moved.
+    size_t MoveRenumberedInteriorCells(uint32_t t, const std::set<uint32_t>& newIds) {
+        const Node& root = doc.root();
+        uint32_t top = UINT32_MAX;
+        for (uint32_t i = 1; i < root.children.size(); ++i) {
+            const Node& c = *root.children[i];
+            if (c.isGroup && c.groupType() == 0 && c.groupLabel() == SigLabel(Sig{'C', 'E', 'L', 'L'})) top = i;
+        }
+        if (top == UINT32_MAX) return 0;
+        struct Moving {
+            Path cell;  // where it is now
+            bool kids = false;
+            NodePtr cellPtr, kidsPtr;
+        };
+        std::vector<Moving> moving;
+        const Node& cellTop = *root.children[top];
+        for (uint32_t b = 0; b < cellTop.children.size(); ++b) {
+            const Node& block = *cellTop.children[b];
+            if (!block.isGroup || block.groupType() != 2) continue;
+            for (uint32_t s = 0; s < block.children.size(); ++s) {
+                const Node& sub = *block.children[s];
+                if (!sub.isGroup || sub.groupType() != 3) continue;
+                for (uint32_t i = 0; i < sub.children.size(); ++i) {
+                    const Node& c = *sub.children[i];
+                    if (c.isGroup || !SigIs(c.sig(), "CELL") || c.formId() >> 24 != t) continue;
+                    const uint32_t id = c.formId() & 0xFFFFFF;
+                    if (!newIds.count(id) || (block.groupLabel() == id % 10 && sub.groupLabel() == (id / 10) % 10)) continue;
+                    Moving m;
+                    m.cell = Path{top, b, s, i};
+                    m.cellPtr = sub.children[i];
+                    if (i + 1 < sub.children.size() && sub.children[i + 1]->isGroup && sub.children[i + 1]->groupType() == 6 &&
+                        sub.children[i + 1]->groupLabel() == c.formId()) {
+                        m.kids = true;
+                        m.kidsPtr = sub.children[i + 1];
+                    }
+                    moving.push_back(std::move(m));
+                }
+            }
+        }
+        if (moving.empty()) return 0;
+        // Out, last first so the paths of the others stay valid; then the groups left empty.
+        for (auto it = moving.rbegin(); it != moving.rend(); ++it) {
+            if (it->kids) {
+                Path k = it->cell;
+                ++k.back();
+                doc.SetRoot(doc.Replaced(k, nullptr));
+            }
+            doc.SetRoot(doc.Replaced(it->cell, nullptr));
+        }
+        {
+            const NodePtr ct = doc.root().children[top];  // held: SetRoot below drops the tree it belongs to
+            for (uint32_t b = static_cast<uint32_t>(ct->children.size()); b-- > 0;) {
+                const NodePtr block = ct->children[b];
+                if (!block->isGroup || block->groupType() != 2) continue;
+                for (uint32_t s = static_cast<uint32_t>(block->children.size()); s-- > 0;)
+                    if (block->children[s]->isGroup && block->children[s]->children.empty()) doc.SetRoot(doc.Replaced(Path{top, b, s}, nullptr));
+                if (doc.root().children[top]->children[b]->children.empty()) doc.SetRoot(doc.Replaced(Path{top, b}, nullptr));
+            }
+        }
+        // In, lowest FormID first: each before the first cell of its sub-block with a higher FormID.
+        std::sort(moving.begin(), moving.end(), [](const Moving& a, const Moving& b) { return a.cellPtr->formId() < b.cellPtr->formId(); });
+        for (const auto& m : moving) {
+            const uint32_t form = m.cellPtr->formId();
+            const uint32_t id = form & 0xFFFFFF;
+            Path block = SortedChildGroup(Path{top}, 2, id % 10);
+            Path sub = SortedChildGroup(block, 3, (id / 10) % 10);
+            const Node& g = *doc.At(sub);
+            size_t at = g.children.size();
+            for (size_t i = 0; i < g.children.size(); ++i) {
+                const Node& c = *g.children[i];
+                if (!c.isGroup && c.formId() > form) {
+                    at = i;
+                    break;
+                }
+            }
+            doc.SetRoot(doc.Inserted(sub, at, m.cellPtr));
+            if (m.kids) doc.SetRoot(doc.Inserted(sub, at + 1, m.kidsPtr));
+            Changed(FormKey(form), "apply-map", "cell block", "",
+                    "block " + std::to_string(id % 10) + ", sub-block " + std::to_string((id / 10) % 10));
+        }
+        return moving.size();
+    }
+
+    // compact-light: this plugin's own records renumbered into the light range, as a FormID map that apply-map's
+    // work then applies (and that the tool writes as the map document). The range is 0x001-0xFFF with HEDR 1.71
+    // and at least one master, else 0x800-0xFFF (1.70 and older; and a plugin without masters, whose stored IDs
+    // below 0x800 would read as the engine's hard-coded forms of index 00). Records already in the range keep their
+    // IDs; the rest, in old-ID order, take the lowest free IDs from the bottom of the range upward. "reserve" names
+    // IDs not to give out (with --dependents: IDs that patches inject into this plugin, which the patches still use).
+    // The ESL flag is not set here (set-header does that).
+    // An op's "reserve": object IDs (hex text or numbers) not to give out.
+    bool ReserveOf(const Value& op, std::set<uint32_t>* reserved) {
+        const Value* rv = op.Find("reserve");
+        if (!rv) return true;
+        if (rv->kind() != Value::Kind::List) return Fail("bad_op", "reserve is a list of object IDs");
+        for (const Value& x : rv->Items()) {
+            uint32_t id = 0;
+            if (x.IsString()) {
+                if (!ParseHexId(x.AsString(), &id)) return Fail("bad_op", "reserve: not a hex object ID: " + x.AsString());
+            } else if (x.kind() == Value::Kind::Int) {
+                id = static_cast<uint32_t>(x.AsInt());
+            } else {
+                return Fail("bad_op", "reserve is a list of object IDs");
+            }
+            reserved->insert(id & 0xFFFFFF);
+        }
+        return true;
+    }
+
+    // renumber: this plugin's own records renumbered to IDs from start up. N = the records it renumbers plus the
+    // reserved IDs (IDs other plugins inject into it). With HEDR 1.70 or no masters, records below 0x800 are left
+    // alone and not counted, and start is at least 0x800; with HEDR 1.71 and a master every record counts. Records
+    // already at start through start + N keep their IDs; the rest, lowest old ID first, take the free IDs (neither
+    // kept nor reserved) from start upward. start + N - 1 must not pass 0xFFFFFF, or 0xFFF in a light plugin. Applied
+    // as apply-map does; the map's rows say "skqeedit renumber" (a map that may go past 0xFFF).
+    bool OpRenumber(const Value& op) {
+        const bool forceIdentity = BoolOr(op, "force-identity", false) || BoolOr(op, "force", false);
+        const bool forcePossible = BoolOr(op, "force-possible", false);
+        const uint32_t self = SelfIndex();
+        const uint32_t floor = (e.version_ >= 1.705f && self > 0) ? 0x000 : 0x800;
+        uint32_t start = 0;
+        const Value* sv = op.Find("start");
+        if (!sv || !sv->IsString() || !ParseHexId(sv->AsString(), &start)) return Fail("bad_op", "renumber needs start, the first new object ID (hex, e.g. \"000800\")");
+        if (start == 0) return Fail("bad_op", "start 000000: object ID 0 is no record (a null FormID)");
+        if (start < floor)
+            return Fail("bad_op", "start " + Hex6(start) + " is below 0x800, which this plugin can't hold (HEDR 1.70" + std::string(self ? "" : ", or no masters") +
+                                      "; HEDR 1.71 with a master allows 0x001 up)");
+        std::set<uint32_t> reserved;
+        if (!ReserveOf(op, &reserved)) return false;
+        std::map<uint32_t, std::pair<std::string, std::string>> own;  // object ID -> type, editor ID
+        std::function<void(const Node&)> walk = [&](const Node& n) {
+            for (const auto& c : n.children) {
+                if (c->isGroup) {
+                    walk(*c);
+                    continue;
+                }
+                if (SigIs(c->sig(), "TES4") || c->formId() >> 24 < self) continue;
+                own.emplace(c->formId() & 0xFFFFFF, std::make_pair(SigText(c->sig()), EditorIdOf(*c)));
+            }
+        };
+        walk(doc.root());
+        size_t considered = 0;
+        for (const auto& [id, f] : own)
+            if (id >= floor) ++considered;
+        const uint64_t n = considered + reserved.size();
+        if (n == 0) return Fail("nothing_to_renumber", doc.name() + " has no records of its own to renumber" + (floor ? " at 0x800 or above" : ""));
+        const uint64_t last = start + n - 1;
+        const uint32_t ceiling = IsLightSelf() ? 0xFFF : 0xFFFFFF;
+        if (last > ceiling) {
+            return Fail("too_many_records", std::to_string(considered) + " record(s)" + (reserved.empty() ? "" : " and " + std::to_string(reserved.size()) + " reserved ID(s)") +
+                                                " don't fit between " + Hex6(start) + " and " + Hex6(ceiling) + (ceiling == 0xFFF ? " (a light plugin)" : ""));
+        }
+        // A record already at an ID from start through start + N stays (N + 1 IDs: one more than the records need, so a
+        // record just past them is not moved for nothing); the moved ones take the free IDs from start up.
+        const uint64_t keepEnd = start + n;
+        auto inWindow = [&](uint32_t id) { return id >= start && id <= keepEnd; };
+        std::set<uint32_t> taken = reserved;
+        for (const auto& [id, f] : own)
+            if (id >= floor && inWindow(id)) taken.insert(id);
+        for (uint32_t id : reserved)
+            if (own.count(id) && own.find(id)->first >= floor)
+                return Fail("reserved_id", "record " + Hex6(id) + " (" + own.find(id)->second.first + ") holds an ID that is reserved: another plugin injects a record with it");
+        auto applied = std::make_shared<MapApplied>();
+        MapDocument& m = applied->source;
+        m.plugin = doc.name();
+        m.mapSource = "skqeedit renumber";
+        uint32_t next = start;
+        size_t moved = 0;
+        for (const auto& [id, f] : own) {
+            MapRow r;
+            r.oldId = r.newId = id;
+            r.type = f.first;
+            r.editorId = f.second;
+            if (id < floor || inWindow(id)) {
+                r.how = "unchanged";
+            } else {
+                while (next <= ceiling && taken.count(next)) ++next;
+                if (next > ceiling) return Fail("too_many_records", "no free ID left for record " + Hex6(id) + " up to " + Hex6(ceiling));
+                r.newId = next++;
+                r.how = "skqeedit renumber";
+                ++moved;
+            }
+            m.rows.push_back(std::move(r));
+        }
+        if (!ApplyMapDocument(op, applied, doc.name(), forceIdentity, forcePossible)) return false;
+        Changed(doc.name(), "renumber", "window", "", Hex6(start) + "-" + Hex6(static_cast<uint32_t>(last)) + ", " + std::to_string(moved) + " of " +
+                                                          std::to_string(own.size()) + " record(s) renumbered");
+        return true;
+    }
+
+    bool OpCompactLight(const Value& op) {
+        const bool forceIdentity = BoolOr(op, "force-identity", false) || BoolOr(op, "force", false);
+        const bool forcePossible = BoolOr(op, "force-possible", false);
+        const uint32_t self = SelfIndex();
+        const uint32_t lo = (e.version_ >= 1.705f && self > 0) ? 0x001 : 0x800;
+        std::set<uint32_t> reserved;
+        if (const Value* rv = op.Find("reserve")) {
+            if (rv->kind() != Value::Kind::List) return Fail("bad_op", "reserve is a list of object IDs");
+            for (const Value& x : rv->Items()) {
+                uint32_t id = 0;
+                if (x.IsString()) {
+                    const std::string& t = x.AsString();
+                    char* end = nullptr;
+                    unsigned long v = strtoul(t.c_str(), &end, 16);
+                    if (t.empty() || *end) return Fail("bad_op", "reserve: not a hex object ID: " + t);
+                    id = static_cast<uint32_t>(v);
+                } else if (x.kind() == Value::Kind::Int) {
+                    id = static_cast<uint32_t>(x.AsInt());
+                } else {
+                    return Fail("bad_op", "reserve is a list of object IDs");
+                }
+                reserved.insert(id & 0xFFFFFF);
+            }
+        }
+        // The plugin's own records (TES4 aside), one row per object ID.
+        std::map<uint32_t, std::pair<std::string, std::string>> own;  // object ID -> type, editor ID
+        std::function<void(const Node&)> walk = [&](const Node& n) {
+            for (const auto& c : n.children) {
+                if (c->isGroup) {
+                    walk(*c);
+                    continue;
+                }
+                if (SigIs(c->sig(), "TES4") || c->formId() >> 24 < self) continue;
+                own.emplace(c->formId() & 0xFFFFFF, std::make_pair(SigText(c->sig()), EditorIdOf(*c)));
+            }
+        };
+        walk(doc.root());
+        std::set<uint32_t> taken = reserved;
+        for (const auto& [id, f] : own)
+            if (id >= lo && id <= 0xFFF) taken.insert(id);
+        auto applied = std::make_shared<MapApplied>();
+        MapDocument& m = applied->source;
+        m.plugin = doc.name();
+        m.mapSource = "skqeedit compact-light";
+        uint32_t next = lo;
+        size_t moved = 0, navm = 0;
+        for (const auto& [id, f] : own) {
+            MapRow r;
+            r.oldId = r.newId = id;
+            r.type = f.first;
+            r.editorId = f.second;
+            if (id >= lo && id <= 0xFFF) {
+                if (reserved.count(id)) {
+                    return Fail("reserved_id", "record " + Hex6(id) + " (" + f.first + ") holds an ID that is reserved: another plugin injects a record with it");
+                }
+                r.how = "unchanged";
+            } else {
+                while (next <= 0xFFF && taken.count(next)) ++next;
+                if (next > 0xFFF) {
+                    size_t outside = 0;
+                    for (const auto& o : own)
+                        if (o.first < lo || o.first > 0xFFF) ++outside;
+                    return Fail("too_many_records", std::to_string(own.size()) + " records (" + std::to_string(outside) +
+                                                        " outside the range) don't fit in " + Hex6(lo) + "-000FFF" +
+                                                        (reserved.empty() ? "" : " with " + std::to_string(reserved.size()) + " reserved ID(s)") +
+                                                        (lo == 0x800 && self > 0 ? " (HEDR 1.71 would add 0x001-0x7FF)" : ""));
+                }
+                r.newId = next++;
+                r.how = "skqeedit compact-light";
+                ++moved;
+                if (f.first == "NAVM") ++navm;
+            }
+            m.rows.push_back(std::move(r));
+        }
+        if (navm) {
+            std::function<bool(const Node&)> anyNavi = [&](const Node& n) {
+                for (const auto& c : n.children)
+                    if (c->isGroup ? anyNavi(*c) : SigIs(c->sig(), "NAVI")) return true;
+                return false;
+            };
+            if (anyNavi(doc.root())) {
+                Warn(std::to_string(navm) + " navmesh(es) renumbered: NAVI.NVMI entries keep their order (no longer sorted by navmesh FormID); "
+                     "whether the CK or the game needs them sorted is not yet checked");
+            }
+        }
+        if (!ApplyMapDocument(op, applied, doc.name(), forceIdentity, forcePossible)) return false;
+        Changed(doc.name(), "compact-light", "range", "", Hex6(lo) + "-000FFF, " + std::to_string(moved) + " of " + std::to_string(own.size()) + " record(s) renumbered");
         return true;
     }
 
@@ -4566,6 +5178,8 @@ struct Editor::Impl {
         if (name == "set-form-version") return OpSetFormVersion(op);
         if (name == "set-header") return OpSetHeader(op);
         if (name == "apply-map") return OpApplyMap(op);
+        if (name == "compact-light") return OpCompactLight(op);
+        if (name == "renumber") return OpRenumber(op);
         return Fail("unknown_op", "no op named " + name);
     }
 };
@@ -4609,32 +5223,12 @@ bool ReadLoadOrder(const std::wstring& path, std::vector<std::string>* names, st
 std::vector<std::string> MastersOfDocument(const Document& d) { return Editor::Impl::MastersOf(d); }
 
 std::vector<InjectedRecord> InjectedRecordsOf(const Document& d, const std::string& target, const MapDocument& m) {
-    std::vector<InjectedRecord> out;
     auto masters = Editor::Impl::MastersOf(d);
     uint32_t t = UINT32_MAX;
     for (size_t i = 0; i < masters.size(); ++i)
         if (Lower(masters[i]) == Lower(target)) t = static_cast<uint32_t>(i);
-    if (t == UINT32_MAX) return out;
-    std::set<uint32_t> known;
-    for (const auto& r : m.rows) {
-        known.insert(r.oldId);
-        if (r.placed) known.insert(r.newId);
-    }
-    std::set<uint32_t> seen;
-    std::function<void(const Node&)> walk = [&](const Node& n) {
-        for (const auto& c : n.children) {
-            if (c->isGroup) {
-                walk(*c);
-                continue;
-            }
-            uint32_t id = c->formId();
-            if (SigIs(c->sig(), "TES4") || id >> 24 != t || known.count(id & 0xFFFFFF) || !seen.insert(id & 0xFFFFFF).second) continue;
-            out.push_back({id & 0xFFFFFF, SigText(c->sig()), Editor::Impl::EditorIdOf(*c)});
-        }
-    };
-    walk(d.root());
-    std::sort(out.begin(), out.end(), [](const InjectedRecord& a, const InjectedRecord& b) { return a.objectId < b.objectId; });
-    return out;
+    if (t == UINT32_MAX) return {};
+    return Editor::Impl::ClassifyTargetRecords(d.root(), t, m, Editor::Impl::IsUpdatedCopy(d.path(), d.name(), m)).injected;
 }
 
 void Editor::LoadHeaderFacts() {
@@ -4792,6 +5386,48 @@ bool InGameData(std::wstring folder) {
 }
 
 }  // namespace
+
+bool CanWriteOutput(const std::wstring& path, bool overwrite, const std::vector<std::wstring>& inputs, std::string* why) {
+    std::wstring full = FullPath(path);
+    size_t slash = full.find_last_of(L"\\/");
+    std::wstring folder = slash == std::wstring::npos ? L"." : full.substr(0, slash);
+    // The nearest folder that exists: the output's own, or the one its missing folders would be made in.
+    std::wstring existing = folder;
+    while (GetFileAttributesW(existing.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        size_t up = existing.find_last_of(L"\\/");
+        if (up == std::wstring::npos || up < 3) break;
+        existing.resize(up);
+    }
+    if (InGameData(folder) || InGameData(FinalPath(existing))) {
+        *why = "never writes into a Skyrim Special Edition\\Data folder";
+        return false;
+    }
+    DWORD attr = GetFileAttributesW(existing.c_str());
+    if (attr == INVALID_FILE_ATTRIBUTES || !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
+        *why = "the output folder can't be made (no existing folder above it)";
+        return false;
+    }
+    BY_HANDLE_FILE_INFORMATION out{};
+    if (FileIdOf(full, &out)) {
+        if (out.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            *why = "the output is a folder";
+            return false;
+        }
+        for (const auto& src : inputs) {
+            BY_HANDLE_FILE_INFORMATION in{};
+            if (!src.empty() && FileIdOf(src, &in) && in.dwVolumeSerialNumber == out.dwVolumeSerialNumber && in.nFileIndexHigh == out.nFileIndexHigh &&
+                in.nFileIndexLow == out.nFileIndexLow) {
+                *why = "the output is an input file (or a hard link of it)";
+                return false;
+            }
+        }
+        if (!overwrite) {
+            *why = "the output exists (overwrite to replace it)";
+            return false;
+        }
+    }
+    return true;
+}
 
 bool Editor::Save(const std::wstring& path, const SaveOptions& opt, std::string* error) {
     std::wstring full = FullPath(path);
@@ -5208,26 +5844,70 @@ const char* OpHelp() {
       reference (REFR, ACHR and the other placed types), LAND and NAVM,
       deleted ones included, sorted. Only for a plugin that keeps ONAM or is a
       master (ESM flag, .esm or .esl; the game reads it only from masters).
-  {"op":"apply-map","map":"X.esp.json"[,"target":"X.esp"][,"force":true]}
+  {"op":"apply-map","map":"X.esp.json"[,"target":"X.esp"][,"target_file":"<path>"]
+                      [,"force-identity":true][,"force-possible":true]}
       A FormID map document (.json or .csv: old_id,new_id per record, from a
       compaction) applied to this plugin. If it is the map's plugin, its records
       take their new IDs; if the map's plugin is one of its masters, every
       reference to a renumbered record (fields, overrides, group labels) is
       rewritten. The copy the map says was renumbered or updated (by CRC32) is
-      left unchanged; a copy the map wasn't made from is refused unless force.
-      A dependent that injects records into the map's plugin (its index, not its
-      records) is an anomalous patch: refused alone, left as it was and reported
-      with --dependents (the rest are updated). After review, --accept-injections
+      left unchanged; a copy the map wasn't made from is refused unless
+      force-identity ("force" alone means force-identity).
+      New IDs are checked: never 0, at most 0xFFF, from 0x800 with HEDR 1.70;
+      a map whose map source or row how says "renumber" may go past 0xFFF
+      (not on a light plugin). A renumbered interior CELL moves to the block
+      and sub-block of its new ID, its child group with it (own and override).
+      A plugin with two records of one FormID is refused (duplicate_formids).
+      Editor IDs in the map and its documents are UTF-8.
+      A dependent that injects records into the map's plugin (its index at an ID
+      that is no old ID of the map) is an anomalous patch: refused alone, left
+      as it was and reported with --dependents (the rest are updated). A record
+      at an ID that is only a new ID counts as injected too, unless it has the
+      type and editor ID of the map's record there: then the plugin was made
+      for a compacted copy (made_for_compacted_copy, also left as it was).
+      References to an ID that is only a new ID (new_id_references) or to an
+      ID the map doesn't list inside its range of new IDs (dangling_references)
+      are refused; elsewhere they are a warning. A dependent checks the user's
+      copy of the map's plugin (target_file, else --data): it must be the
+      compacted copy (CRC32), or hold the map's records at their new IDs with
+      the map's type and editor ID (target_mismatch unless force-identity).
+      Renumbered NPC_, INFO and QUST records name files (FaceGen, voice, seq):
+      listed in files_to_rename and the map document, never renamed. After review, --accept-injections
       <patch> (repeatable) renumbers its injected records down from 0xFFF if all
       those IDs are free (else nothing is written); they join the map as rows
-      "injected by <patch>; accepted by the user". Values holding a renumbered record's ID
-      where the catalog marks no FormID (a stray field or a catalog gap: report
-      it) refuse it unless force. The map document is written after the save to
+      "injected by <patch>; accepted by the user"; the result and the map
+      document say how many IDs the next object ID has left before them.
+      Values holding a renumbered record's ID where the catalog marks no FormID
+      (a stray field or a catalog gap: report it) refuse it unless
+      force-possible. The map document is written after the save to
       skqe-ESLification\<plugin>.json/.csv beside the output (--map-doc <file>
       elsewhere, --no-map-doc skips it). --dependents --load-order <plugins.txt>
-      --data <folder>: the map's plugin, then every plugin of the load order that
-      has it as a master, written beside --out; all checked first, nothing
-      written if any is refused.
+      --data <folder>: the map's plugin (the plugin given must be it), then
+      every plugin of the load order that has it as a master, written beside
+      --out; all checked first (the ops and every output path), nothing written
+      if any is refused. Plugins of the load order missing from --data or
+      unreadable refuse it unless --allow-missing. An existing map document is
+      reused only when it renumbers the same records the same way.
+  {"op":"compact-light"[,"reserve":["000800",..]][,"force":true]}
+      Renumbers this plugin's own records into the light range: 0x001-0xFFF
+      with HEDR 1.71 and at least one master, else 0x800-0xFFF. Records already
+      in range keep their IDs; the rest, lowest old ID first, take the lowest
+      free IDs upward. The map is applied as apply-map does and written as the
+      map document (same --map-doc / --no-map-doc). reserve: IDs not to give
+      out. With --dependents --load-order --data, the IDs that patches inject
+      into the plugin are reserved (unless --accept-injections names the
+      patch), then every dependent is updated as with apply-map. Refused when
+      the records don't fit. The ESL flag is not set: use set-header. NAVI
+      navmesh info entries keep their order.
+  {"op":"renumber","start":"000800"[,"reserve":["000801",..]][,"force":true]}
+      Renumbers this plugin's own records to IDs from start up. N = the records
+      it renumbers plus the reserved IDs. HEDR 1.70 or no masters: records
+      below 0x800 stay and don't count, start is 0x800 or more. Records already
+      at start through start + N keep their IDs; the rest, lowest old ID first,
+      take the free IDs from start upward. start + N - 1 must not pass
+      0xFFFFFF (0xFFF in a light plugin). Applied and written as apply-map
+      does (map source "skqeedit renumber", so new IDs may pass 0xFFF). With
+      --dependents, IDs patches inject into the plugin are reserved.
 
 F is Owner.esm:XXXXXX, or a stored FormID as eight hex digits. "nth" picks among
 duplicates of one FormID in a file. HEDR's count and next object ID, ONAM and
@@ -5265,6 +5945,7 @@ std::string ResultJson(const OpResult& r) {
     strings("warnings", r.warnings);
     strings("possibleMisses", r.possibleMisses);
     strings("uses", r.uses);
+    strings("files_to_rename", r.filesToRename);
     return JsonOf(v);
 }
 
