@@ -160,6 +160,10 @@ void TestDependentsDataTrailingSeparator() {
         CHECK(d && d->kind() == Value::Kind::List && d->Items().size() == 1);
         if (d && d->Items().size() == 1) CHECK(StrAt(d->Items()[0], "plugin") == "ccDep.esl");
     }
+    // A file option ending in a separator names a folder: refused (exit 2), nothing written.
+    CHECK(RunTool(L"list-dependents " + Q(data / L"Test.esp") + L" --load-order \"" + temp.wstring() + L"\\\\\"") == 2);
+    CHECK(RunTool(L"set " + Q(data / L"Test.esp") + L" --form Test.esp:005000 --field EDID --value K2 --out \"" + (temp / L"o").wstring() + L"/\"") == 2);
+    CHECK(!std::filesystem::exists(temp / L"o"));
     std::filesystem::remove_all(temp, ec);
 }
 
@@ -383,7 +387,72 @@ void TestNoMapDocNote() {
     std::filesystem::remove_all(temp, ec);
 }
 
+// One record of `type` at form version `version` in a plugin with master Skyrim.esm.
+Bytes RecordAtVersion(const char* type, const Bytes& body, uint16_t version) {
+    return Join({Tes4WithSkyrim(), Group(Label(type), 0, Rec(type, 0, 0x01000800, body, version))});
+}
+
+// One field name, two layouts by form version: a write uses the layout of the record's own form version (a new
+// record's is 44), never the other one's bytes; set-form-version alone changes the layout.
+void TestWriteUsesOwnLayout() {
+    // PERK quest-stage entry: stage is one byte below form version 43, two bytes from 43 on.
+    Bytes questData = Join({U32Bytes(0x00012345), Bytes{5, 0xAA, 0xBB, 0xCC}});
+    Bytes perk = Join({Sub("EDID", Str("P")), Sub("DATA", Bytes{0, 1, 1, 1, 0}), Sub("PRKE", Bytes{0, 0, 0}), Sub("DATA", questData), Sub("PRKF", Bytes{})});
+    {
+        Fixture f(RecordAtVersion("PERK", perk, 40));
+        OpResult r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"DATA[1].stage","value":7})"));
+        CHECK(r.ok);
+        CHECK(BytesOf(f.Out(), 0x01000800, "DATA", 1) == Join({U32Bytes(0x00012345), Bytes{7, 0xAA, 0xBB, 0xCC}}));  // one byte, the rest kept
+        r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"DATA[1].stage","value":300})"));
+        CHECK(!r.ok);  // does not fit the old layout's byte; never written as the new layout's two bytes
+    }
+    {
+        Fixture f(RecordAtVersion("PERK", perk, 44));
+        OpResult r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"DATA[1].stage","value":300})"));
+        CHECK(r.ok);
+        CHECK(BytesOf(f.Out(), 0x01000800, "DATA", 1) == Join({U32Bytes(0x00012345), Bytes{0x2C, 0x01, 0xBB, 0xCC}}));
+    }
+    // Effect magnitude (EFIT [0]; the three values are named by place): a whole number below form version 22, a float from 22 on.
+    Bytes spel = Join({Sub("EDID", Str("S")), Sub("EFID", U32Bytes(0x00012346)), Sub("EFIT", Join({U32Bytes(3), U32Bytes(0), U32Bytes(10)}))});
+    {
+        Fixture f(RecordAtVersion("SPEL", spel, 21));
+        OpResult r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"EFIT[0].[0]","value":7})"));
+        CHECK(r.ok);
+        CHECK(BytesOf(f.Out(), 0x01000800, "EFIT") == Join({U32Bytes(7), U32Bytes(0), U32Bytes(10)}));
+        // add-sub of a second effect on the same record: the old layout too.
+        r = f.ed->Apply(Op(R"({"op":"add-sub","form":"Test.esp:000800","sig":"EFIT","value":[9,0,4],"after":"EFID"})"));
+        CHECK(r.ok);
+        CHECK(BytesOf(f.Out(), 0x01000800, "EFIT", 0) == Join({U32Bytes(9), U32Bytes(0), U32Bytes(4)}));  // right after the EFID
+    }
+    {
+        Fixture f(RecordAtVersion("SPEL", spel, 44));
+        OpResult r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"EFIT[0].[0]","value":7})"));
+        CHECK(r.ok);
+        CHECK(BytesOf(f.Out(), 0x01000800, "EFIT") == Join({F32Bytes(7), U32Bytes(0), U32Bytes(10)}));
+    }
+    {
+        // A new record is form version 44: its effect's magnitude is a float.
+        Fixture f(Tes4WithSkyrim());
+        OpResult r = f.ed->Apply(Op(R"({"op":"add-record","type":"SPEL","edid":"N","objectId":"000900"})"));
+        CHECK(r.ok);
+        r = f.ed->Apply(Op(R"({"op":"add-sub","form":"Test.esp:000900","sig":"EFID","value":"Skyrim.esm:012346"})"));
+        CHECK(r.ok);
+        r = f.ed->Apply(Op(R"({"op":"add-sub","form":"Test.esp:000900","sig":"EFIT","value":[7,0,0]})"));
+        CHECK(r.ok);
+        CHECK(BytesOf(f.Out(), 0x01000900, "EFIT") == Join({F32Bytes(7), U32Bytes(0), U32Bytes(0)}));
+    }
+    {
+        // set-form-version changes the version only; the next write then uses the new version's layout.
+        Fixture f(RecordAtVersion("SPEL", spel, 21));
+        CHECK(f.ed->Apply(Op(R"({"op":"set-form-version","form":"Test.esp:000800","version":44})")).ok);
+        CHECK(BytesOf(f.Out(), 0x01000800, "EFIT") == Join({U32Bytes(3), U32Bytes(0), U32Bytes(10)}));
+        CHECK(f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"EFIT[0].[0]","value":7})")).ok);
+        CHECK(BytesOf(f.Out(), 0x01000800, "EFIT") == Join({F32Bytes(7), U32Bytes(0), U32Bytes(10)}));
+    }
+}
+
 void RunIntegration8Tests() {
+    TestWriteUsesOwnLayout();
     TestLightNextObjectId();
     TestCheckNextPastDangling();
     TestNoMapDocNote();

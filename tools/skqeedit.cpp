@@ -1894,6 +1894,31 @@ int CmdRebuild(const std::vector<std::wstring>& args) {
     return 0;
 }
 
+// Path options as typed (shell completion leaves a trailing "\" or "/" on a folder). A folder option loses its
+// trailing separators, so "Data\" and "Data" name the same folder and its parent is the game folder (Skyrim.ccc
+// lives there). A file option that ends in a separator names a folder, not a file: refused with a clear message.
+bool NormalisePathArgs(std::vector<std::wstring>* args) {
+    static const std::set<std::wstring> kFolders = {L"--data", L"--out-dir"};
+    static const std::set<std::wstring> kFiles = {L"--out", L"--map-doc", L"--load-order", L"--target-file", L"--ops", L"--csv", L"--db", L"--patterns"};
+    auto isSep = [](wchar_t c) { return c == L'\\' || c == L'/'; };
+    for (size_t i = 0; i + 1 < args->size(); ++i) {
+        const std::wstring& opt = (*args)[i];
+        std::wstring& v = (*args)[i + 1];
+        if (kFolders.count(opt)) {
+            // Keep a root ("C:\", "\"): its separator is the folder.
+            while (v.size() > 1 && isSep(v.back()) && !(v.size() == 3 && v[1] == L':')) v.pop_back();
+            ++i;
+        } else if (kFiles.count(opt)) {
+            if (!v.empty() && isSep(v.back())) {
+                fprintf(stderr, "%ls %ls: names a folder (it ends in a separator); give a file\n", opt.c_str(), v.c_str());
+                return false;
+            }
+            ++i;
+        }
+    }
+    return true;
+}
+
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
@@ -1903,6 +1928,7 @@ int wmain(int argc, wchar_t** argv) {
     }
     std::wstring cmd = argv[1];
     std::vector<std::wstring> args(argv + 2, argv + argc);
+    if (!NormalisePathArgs(&args)) return 2;
     if (cmd == L"roundtrip") return CmdRoundTrip(args);
     if (cmd == L"selfcheck") return CmdSelfCheck(args);
     if (cmd == L"mastercheck") return CmdMasterCheck(args);

@@ -389,6 +389,12 @@ in `src/edit/ops.h`, with undo, redo and structured results).
   count) that gives that data another layout, a field whose catalog layout is an open question (`data/catalog_open.csv`),
   object IDs a light plugin or a `HEDR` below 1.71 can't hold. `force` accepts the ones that can be accepted. `"raw":"<hex>"` replaces a whole
   subrecord with no catalog involved.
+- **One layout per write:** some fields have two layouts by form version under the same names (a perk's quest stage
+  is one byte below form version 43 and two from 43 on; an effect's magnitude a whole number below 22 and a float from
+  22 on). Reading, either serves. Writing (`set` by name, `add-sub` with values, every op that encodes a named value),
+  an existing record takes the layout its own form version selects, and a new record is form version 44 and takes
+  that layout; a value the layout can't hold is refused, never written in the other layout's bytes. Only
+  `set-form-version` changes the version, and with it the layout later writes use (the bytes stay as they are).
 - **A damaged header refuses every op** (`bad_header`, force or not): `HEDR` missing, twice, not first or not 12
   bytes; a `MAST` empty, without its NUL, listed twice (case does not count), naming the plugin itself, or without an
   8-byte `DATA` after it; a `DATA` not after a `MAST`; two `CNAM` or `SNAM`, or one without its NUL. `upgrade-le`
