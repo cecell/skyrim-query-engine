@@ -702,7 +702,50 @@ void TestCoedCacheAndTargetFile() {
     }
 }
 
+// Round 3 (review 307c).
+// M1: a plugin with no masters and HEDR 1.70 (the shape of Skyrim.esm): its own NPC_ 000007 owns the COED, found in
+// the plugin itself, with or without a data folder whose Skyrim.esm holds 000007 as something else.
+// L2 / L3: a map with CRC32s, the copy matching neither: the reason says so; an explicit target_file is warned about.
+void TestCoedRound3() {
+    auto temp = TestTemp() / L"skqeedit_coed_r3";
+    std::filesystem::create_directories(temp / L"data");
+    auto edid = [](const char* s) { return Join({Sub("EDID", Str(s))}); };
+    WriteBytes(temp / L"data" / L"Skyrim.esm", PluginWith({}, {{"FACT", 0x7, edid("NotThePlayer")}}, 0x800, 1.70f));
+    Bytes solo = PluginWith({}, {{"GLOB", 0x900, edid("G")}, {"MISC", 0x901, edid("M")}, {"NPC_", 0x007, edid("Player")},
+                                 {"CONT", 0x902, ContWith("C", {{0x007, 0x900}}, 0x901)}},
+                            0x903, 1.70f);
+    const char* op = R"({"op":"change-formid","form":"Solo170.esm:000900","objectId":"000A00"})";
+    for (bool data : {false, true}) {
+        Fixture f(solo, "Solo170.esm");
+        if (data) f.ed->SetDataFolder((temp / L"data").wstring());
+        OpResult r = f.ed->Apply(Op(op));
+        CHECK(r.ok);
+        CHECK(U32Of(f.Out(), 0x902, "COED", 4, 0, "Solo170.esm") == 0x00000A00);
+    }
+    // L2 / L3
+    std::filesystem::create_directories(temp / L"new");
+    WriteBytes(temp / L"new" / L"Big.esm", PluginWith({}, {{"GLOB", 0x802, edid("G")}, {"MISC", 0x800, edid("M")}, {"NPC_", 0x801, edid("N")}}, 0x803));
+    WriteText(temp / L"crc.csv", "# plugin: Big.esm\n# map source: test\n# original: size 1, mtime x, crc32 00000001\n# compacted: size 1, mtime x, crc32 00000002\n"
+                                 "old_id,new_id\nD00000,000800\nD01000,000801\nD02000,000802\n");
+    Bytes dep = PluginWith({"Big.esm"}, {{"CONT", 0x01000800, ContWith("DC", {{0x00D01000, 0x00D02000}}, 0x00D00000)}}, 0x801);
+    {
+        Fixture f(dep, "Dep.esp");
+        f.ed->SetDataFolder((temp / L"new").wstring());
+        OpResult r = f.ed->Apply(Op((R"({"op":"apply-map","map":")" + JsonPath(temp / L"crc.csv") + R"(","force-identity":true,"force-possible":true})").c_str()));
+        CHECK(r.ok && WarningHas(r, "matches neither the map's compacted nor its original CRC32"));
+        CHECK(!WarningHas(r, "the map has no CRC32s"));
+    }
+    {
+        Fixture f(dep, "Dep.esp");
+        OpResult r = f.ed->Apply(Op((R"({"op":"apply-map","map":")" + JsonPath(temp / L"crc.csv") + R"(","force-identity":true,"target_file":")" +
+                                     JsonPath(temp / L"new" / L"Big.esm") + "\"}").c_str()));
+        CHECK(r.ok && WarningHas(r, "is neither the map's compacted nor its original copy"));
+        CHECK(U32Of(f.Out(), 0x01000800, "COED", 4, 0, "Dep.esp") == 0x00000802);
+    }
+}
+
 void RunCatalogFormidTests() {
+    TestCoedRound3();
     TestCoedUnidentifiedCopy();
     TestCoedCopyAddsGlobalMaster();
     TestCoedRemoveUnknownOwner();

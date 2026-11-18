@@ -4097,7 +4097,47 @@ struct Editor::Impl {
         if (ct.copy.empty() || !IdentityOf(ct.copy, &fid)) return ct.copyIs = -3;
         if (ct.m->compacted.known && fid.crc32 == ct.m->compacted.crc32) return ct.copyIs = 1;
         if (ct.m->original.known && fid.crc32 == ct.m->original.crc32) return ct.copyIs = 0;
+        if (ct.explicitFile && (ct.m->compacted.known || ct.m->original.known)) {
+            Warn("target_file " + Utf8Of(ct.copy) + " (CRC32 " + fid.crc32 + ") is neither the map's compacted nor its original copy: COED owners the map "
+                 "moves are read in it at their new IDs, as the compacted copy it is given as");
+        }
         return ct.copyIs = ct.explicitFile ? 1 : -1;
+    }
+
+    // A plugin file's master list, from its header record alone (cached for the run with the same key and checks as
+    // FileTypes); null when it does not read.
+    const std::vector<std::string>* MastersOfFile(const std::wstring& path) {
+        struct Entry {
+            uint64_t size = 0;
+            int64_t time = 0;
+            std::vector<std::string> masters;
+        };
+        static std::mutex mu;
+        static std::map<std::wstring, std::unique_ptr<Entry>> cache;
+        WIN32_FILE_ATTRIBUTE_DATA fa;
+        if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fa)) return nullptr;
+        const uint64_t size = static_cast<uint64_t>(fa.nFileSizeHigh) << 32 | fa.nFileSizeLow;
+        const int64_t time = static_cast<int64_t>(static_cast<uint64_t>(fa.ftLastWriteTime.dwHighDateTime) << 32 | fa.ftLastWriteTime.dwLowDateTime);
+        const std::wstring key = FileTypesKey(path);
+        std::lock_guard<std::mutex> lock(mu);
+        auto& slot = cache[key];
+        if (slot && slot->size == size && slot->time == time) return &slot->masters;
+        // The header record: its 24-byte record header, then its data size of bytes.
+        std::ifstream in(path.c_str(), std::ios::binary);
+        Bytes head(24);
+        if (!in.read(reinterpret_cast<char*>(head.data()), 24)) return nullptr;
+        const uint32_t dataSize = U32(head.data() + 4);
+        if (dataSize > (64u << 20)) return nullptr;
+        head.resize(24 + dataSize);
+        if (!in.read(reinterpret_cast<char*>(head.data() + 24), dataSize)) return nullptr;
+        std::string err;
+        auto d = Document::FromMemory(head.data(), head.size(), "header", &err);
+        if (!d) return nullptr;
+        slot = std::make_unique<Entry>();
+        slot->size = size;
+        slot->time = time;
+        slot->masters = MastersOf(*d);
+        return &slot->masters;
     }
 
     // The type of the form `id` of a plugin file, as that file stores its own forms.
@@ -4121,6 +4161,8 @@ struct Editor::Impl {
         };
         if (h < self) {
             if (const auto* f = doc.Find(stored); f && !f->empty()) return found(TypeOf(*doc.At((*f)[0])));
+        } else if (const auto* f = doc.Find(self << 24 | id); f && !f->empty()) {
+            return found(TypeOf(*doc.At((*f)[0])));  // this plugin's own record, before the HEDR rule looks elsewhere
         }
         // The map's plugin first, by the stored index (as the FormID map itself reads the owner).
         if (h == coedTarget_.t && coedTarget_.renum) {
@@ -4137,8 +4179,10 @@ struct Editor::Impl {
                 }
                 if (is == -1) {
                     out.found = -1;
-                    out.why = "the map moves it and gives no type, and the copy of " + name +
-                              " in the data folder can't be told from the original (the map has no CRC32s; give --target-file with the compacted copy)";
+                    const bool crcs = ct.m->compacted.known || ct.m->original.known;
+                    out.why = "the map moves it and gives no type, and the copy of " + name + " in the data folder " +
+                              (crcs ? std::string("matches neither the map's compacted nor its original CRC32 (another version of it)")
+                                    : std::string("can't be told from the original (the map has no CRC32s; give --target-file with the compacted copy)"));
                     return out;
                 }
                 auto ft = TypesOfFile(ct.copy);
@@ -4193,6 +4237,14 @@ struct Editor::Impl {
         std::string missing;
         for (uint32_t m = self; m-- > h;) {
             std::wstring path = InDataFolder(e.masters_[m]);
+            if (m != h && !path.empty()) {
+                // A later master that doesn't have the owner's plugin as a master can't hold it: read by its header alone.
+                const std::vector<std::string>* listed = MastersOfFile(path);
+                bool lists = false;
+                if (listed)
+                    for (const auto& x : *listed) lists = lists || Lower(x) == Lower(e.masters_[h]);
+                if (listed && !lists) continue;
+            }
             auto ft = path.empty() ? nullptr : TypesOfFile(path);
             if (!ft) {
                 if (missing.empty() || m == h) missing = e.masters_[m];
