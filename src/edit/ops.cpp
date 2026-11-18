@@ -3802,21 +3802,31 @@ struct Editor::Impl {
         };
         walk(doc.root());
         std::vector<NodePtr> results(records.size());
+        // Possible FormIDs are kept per record and joined in file order (at most 200 in all), so the list and its
+        // length are the same on every run whatever thread read which record.
+        std::vector<std::vector<std::string>> possible(records.size());
         std::vector<RemapStats> perThread(std::max(1u, std::thread::hardware_concurrency()));
         std::atomic<size_t> next{0};
         bool localized = e.localized_;
         auto work = [&](size_t slot) {
+            RemapStats& s = perThread[slot];
             for (size_t i; (i = next++) < records.size();) {
-                results[i] = RemapRecord(*records[i], SigText(records[i]->sig()), map, localized, &selfIds, selfByte, &perThread[slot]);
+                s.possible.clear();
+                results[i] = RemapRecord(*records[i], SigText(records[i]->sig()), map, localized, &selfIds, selfByte, &s);
+                if (!s.possible.empty()) possible[i] = std::move(s.possible);
             }
+            s.possible.clear();
         };
         std::vector<std::thread> pool;
         for (size_t t = 1; t < perThread.size(); ++t) pool.emplace_back(work, t);
         work(0);
         for (auto& t : pool) t.join();
-        for (const auto& s : perThread) {
-            stats->undecodable = stats->undecodable || s.undecodable;
-            stats->possible.insert(stats->possible.end(), s.possible.begin(), s.possible.end());
+        for (const auto& s : perThread) stats->undecodable = stats->undecodable || s.undecodable;
+        for (auto& p : possible) {
+            for (auto& line : p) {
+                if (stats->possible.size() >= 200) break;
+                stats->possible.push_back(std::move(line));
+            }
         }
         std::unordered_map<const Node*, NodePtr> replaced;
         for (size_t i = 0; i < records.size(); ++i)

@@ -2416,6 +2416,29 @@ void TestChangeFormId() {
         r = f.ed->Apply(Op(R"({"op":"change-formid","form":"Test.esp:000800","objectId":"000900","force":true})"));
         CHECK(r.ok && !r.warnings.empty());
     }
+    {
+        // possibleMisses is the same on every run: in file order, at most 200, whatever thread read which record.
+        Bytes weaps;
+        for (uint32_t i = 0; i < 600; ++i) {
+            Bytes w = Join({Sub("EDID", Str("W")), Sub("DATA", Bytes{0x00, 0x08, 0x00, 0x01, 0, 0, 0x40, 0x40, 7, 0})});
+            weaps = Join({weaps, Rec("WEAP", 0, 0x01000800 + i, w)});
+        }
+        Bytes tes4 = Join({Sub("HEDR", Hedr(1.71f, 600, 0x1000)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0))});
+        Bytes b = Join({Rec("TES4", 0, 0, tes4), Group(Label("WEAP"), 0, weaps)});
+        std::vector<std::string> first;
+        for (int run = 0; run < 3; ++run) {
+            Fixture f(b);
+            OpResult r = f.ed->Apply(Op(R"({"op":"change-formid","form":"Test.esp:000800","objectId":"001000"})"));
+            CHECK(!r.ok && r.code == "possible_formids");
+            CHECK(r.possibleMisses.size() == 200);
+            if (r.possibleMisses.size() == 200) {
+                CHECK(r.possibleMisses[0].find("WEAP 000800 ") == 0);
+                CHECK(r.possibleMisses[199].find("WEAP 0008C7 ") == 0);
+            }
+            if (run == 0) first = r.possibleMisses;
+            else CHECK(r.possibleMisses == first);
+        }
+    }
 }
 
 void TestRemoveOverride() {

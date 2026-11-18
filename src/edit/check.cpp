@@ -378,7 +378,7 @@ struct Checker {
         uint64_t notChecked = 0;
         std::vector<Pending> all;
         for (auto& v : pending) all.insert(all.end(), v.begin(), v.end());
-        std::sort(all.begin(), all.end(), [](const Pending& a, const Pending& b) { return a.rec < b.rec; });
+        std::stable_sort(all.begin(), all.end(), [](const Pending& a, const Pending& b) { return a.rec < b.rec; });
         for (const Pending& p : all) {
             auto it = seen.find(p.ref.value);
             if (it == seen.end()) {

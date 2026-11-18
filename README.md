@@ -399,7 +399,8 @@ in `src/edit/ops.h`, with undo, redo and structured results).
   an effect's `EFIT` and conditions, a furniture marker's parts...); a count that would overflow is refused.
 - **Cells, worlds and references stay where the game looks for them.** A world has one cell per grid and one
   persistent cell (no grid, no `XCLC`), written before its blocks; blocks and sub-blocks are made in the order
-  Bethesda's worlds have them (ascending unsigned label: x in the high word, y in the low word); `add-record` refuses a second (`cell_exists`, `persistent_cell_exists`),
+  Bethesda's worlds have them (ascending unsigned label: x in the high word, y in the low word). `add-record` refuses a second cell at a
+  grid or a second persistent cell (`cell_exists`, `persistent_cell_exists`),
   looking in the masters' files too with `--data`. A persistent reference in a world lives in the world's persistent
   cell, a temporary one in the grid cell its position lies in: `set-flags` Persistent moves it there (the persistent
   cell is this plugin's, the masters' copied, or a new one; a grid cell this plugin's or the masters' copied, else
@@ -587,7 +588,8 @@ in `src/edit/ops.h`, with undo, redo and structured results).
   refreshes from the loaded masters or the whole load order is listed and never done: templated records, `NAVI`,
   navmesh grids, `LCTN` lists. The result lists each rule with its count and examples.
 - **`add-master`** rewrites every FormID the plugin holds of its own. Values that look
-  like FormIDs the catalog doesn't mark are listed in `possibleMisses` and refuse the
+  like FormIDs the catalog doesn't mark are listed in `possibleMisses` (in file order, at most 200: the same list on
+  every run) and refuse the
   op unless forced.
 - **The header stays as it was** except what the op is about: `HEDR` version is never
   raised unasked, the count and next object ID change only on structural ops, `ONAM` and
