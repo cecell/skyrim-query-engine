@@ -1268,6 +1268,54 @@ struct Editor::Impl {
         return true;
     }
 
+    // The record types a FormID list may hold, where the list is known: "RT.SIG" or "*.SIG".
+    static const std::vector<std::string>* ListItemTypes(const std::string& rt, const Sig& sig) {
+        static const std::map<std::string, std::vector<std::string>> kTypes = {
+            {"*.KWDA", {"KYWD"}},            {"*.IDLA", {"IDLE"}},    {"NPC_.PKID", {"PACK"}},
+            {"OTFT.INAM", {"ARMO", "LVLI"}}, {"RACE.HNAM", {"HDPT"}}, {"RACE.ENAM", {"EYES"}},
+            {"CELL.XCLR", {"REGN"}},         {"EQUP.PNAM", {"EQUP"}}, {"DIAL.INOA", {"INFO"}},
+            {"DIAL.INOM", {"INFO"}},         {"FSTS.DATA", {"FSTP"}}, {"MUSC.TNAM", {"MUST"}},
+            {"MUST.SNAM", {"MUST"}},         {"COLL.CNAM", {"COLL"}}};
+        auto it = kTypes.find(rt + "." + SigText(sig));
+        if (it == kTypes.end()) it = kTypes.find("*." + SigText(sig));
+        return it == kTypes.end() ? nullptr : &it->second;
+    }
+
+    // The record type of the form a stored FormID names: this plugin's own, or its master's read from the data
+    // folder. 1 found, 0 not there, -1 can't tell (no data folder, or the master's file can't be read).
+    int FormTypeOf(uint32_t stored, std::string* type) {
+        uint32_t h = stored >> 24;
+        if (h >= SelfIndex()) {
+            const auto* found = doc.Find(SelfIndex() << 24 | (stored & 0xFFFFFF));
+            if (!found || found->empty()) return 0;
+            *type = TypeOf(*doc.At((*found)[0]));
+            return 1;
+        }
+        if (e.dataDir_.empty()) return -1;
+        std::wstring path = e.dataDir_;
+        if (path.back() != L'\\' && path.back() != L'/') path += L'\\';
+        const std::string& name = e.masters_[h];
+        int n = MultiByteToWideChar(CP_UTF8, 0, name.c_str(), -1, nullptr, 0);
+        std::wstring w(static_cast<size_t>(std::max(n - 1, 0)), L'\0');
+        MultiByteToWideChar(CP_UTF8, 0, name.c_str(), -1, w.data(), n);
+        path += w;
+        Document* d = nullptr;
+        if (auto it = e.sources_.find(path); it != e.sources_.end()) {
+            d = it->second.get();
+        } else {
+            std::string why;
+            auto opened = Document::Open(path, &why);
+            if (!opened) return -1;
+            d = opened.get();
+            e.sources_[path] = std::move(opened);
+        }
+        uint32_t own = static_cast<uint32_t>(MastersOf(*d).size()) << 24 | (stored & 0xFFFFFF);
+        const auto* found = d->Find(own);
+        if (!found || found->empty()) return 0;
+        *type = TypeOf(*d->At((*found)[0]));
+        return 1;
+    }
+
     // A FormID into / out of a pure FormID array, like KWDA.
     bool OpFormList(const Value& op, bool add) {
         const std::string& formText = StrOr(op, "form", "");
@@ -1276,16 +1324,61 @@ struct Editor::Impl {
         Path path;
         uint32_t stored;
         if (!FindUnique(formText, op, &path, &stored)) return false;
+        const std::string& itemText = StrOr(op, "item", "");
         uint32_t item;
-        if (!ResolveForm(StrOr(op, "item", ""), &item)) return false;
+        if (!ResolveForm(itemText, &item)) return false;
         if (add && !CheckReference(item)) return false;
         const Node& node = *doc.At(path);
         std::string rt = TypeOf(node);
+        // Only a list of FormIDs as long as its subrecord: not a structure's array, not a fixed-size one.
+        const Pattern* pat = cat.Find(rt, SigText(sig));
+        if (!pat || !PatternIsFormIdList(*pat)) {
+            return Fail("not_a_list", rt + "." + SigText(sig) + " is not a list of FormIDs" +
+                                          std::string(pat && !PatternIsLeaf(*pat) ? " (its items are structures, or its length is fixed): use set or add-sub" : ""));
+        }
+        if (add && item != 0) {
+            // The form must exist, and be of a kind the list holds.
+            std::string type;
+            int there = FormTypeOf(item, &type);
+            std::string owner = FormKey(item).substr(0, FormKey(item).rfind(':'));
+            if (there == 0) return Fail("form_missing", itemText + ": " + owner + " has no record with that ID");
+            const auto* allowed = ListItemTypes(rt, sig);
+            if (there < 0) {
+                Warn(itemText + ": not checked that it exists" + std::string(allowed ? " and is a " + allowed->front() : "") +
+                     " (" + owner + " is not in the data folder; give --data)");
+            } else if (allowed && std::find(allowed->begin(), allowed->end(), type) == allowed->end()) {
+                std::string list;
+                for (const auto& t : *allowed) list += (list.empty() ? "" : " or ") + t;
+                return Fail("wrong_type", itemText + " is a " + type + "; " + rt + "." + SigText(sig) + " holds " + list);
+            }
+        }
         OwnedBody b;
         if (!LoadBody(node, &b)) return false;
-        size_t at = SIZE_MAX;
+        std::vector<size_t> occ;
         for (size_t i = 0; i < b.subs.size(); ++i)
-            if (b.subs[i].sig == sig) at = i;
+            if (b.subs[i].sig == sig) occ.push_back(i);
+        const CountedList* counted = nullptr;
+        for (const CountedList& c : kCounted)
+            if (AppliesTo(c.rt, rt) && SigIs(sig, c.list)) counted = &c;
+        size_t countSubs = 0;
+        if (counted)
+            for (const SubView& s : b.subs) countSubs += SigIs(s.sig, counted->count);
+        // Several lists of this kind (a quest's alias keyword lists): which one must be named.
+        const bool scoped = occ.size() > 1 || countSubs > 1;
+        size_t at = occ.empty() ? SIZE_MAX : occ.back();
+        if (scoped) {
+            const Value* n = op.Find("occurrence");
+            int64_t i = -1;
+            if (!n) {
+                return Fail("ambiguous_field", rt + " " + formText + " has " + std::to_string(std::max<size_t>(occ.size(), countSubs)) + " " +
+                                                   SigText(sig) + " lists (one per alias or group): give occurrence");
+            }
+            if (!n->ToInt(&i) || i < 0 || static_cast<size_t>(i) >= occ.size()) return Fail("not_found", "no such occurrence of " + SigText(sig));
+            at = occ[static_cast<size_t>(i)];
+            if (counted && !(at > 0 && SigIs(b.subs[at - 1].sig, counted->count))) {
+                return Fail("linked_subrecord", "that " + SigText(sig) + " has no " + counted->count + " right before it to keep its length");
+            }
+        }
         Bytes list;
         if (at != SIZE_MAX) {
             if (b.subs[at].size % 4) return Fail("not_a_list", SigText(sig) + " is not a list of FormIDs here");
@@ -1294,9 +1387,10 @@ struct Editor::Impl {
         size_t found = SIZE_MAX;
         for (size_t k = 0; k + 4 <= list.size(); k += 4)
             if (U32(list.data() + k) == item) found = k;
+        bool gone = false;
         if (add) {
             if (found != SIZE_MAX) {
-                Changed(formText, "unchanged", SigText(sig), "", StrOr(op, "item", ""));
+                Changed(formText, "unchanged", SigText(sig), "", itemText);
                 return true;
             }
             list.resize(list.size() + 4);
@@ -1305,27 +1399,40 @@ struct Editor::Impl {
                 b.Replace(at, std::move(list));
             } else {
                 size_t pos = 0;
-                Sig countSig{};
-                bool hasCount = false;
-                for (const CountedList& c : kCounted) {
-                    if (SigIs(sig, c.list)) {
-                        countSig = MakeSig(c.count);
-                        hasCount = true;
-                    }
+                // Its own place in the order map (the count then goes where it belongs, before it); else the count's.
+                std::string why;
+                if (op.Find("after") || op.Find("before") || !SlotByOrder(rt, b, sig, &pos, &why)) {
+                    if (!PlaceNew(rt, b, counted ? MakeSig(counted->count) : sig, op, &pos)) return false;
                 }
-                // The count's position, when it has one in the order map, comes first.
-                if (!PlaceNew(rt, b, hasCount ? countSig : sig, op, &pos)) return false;
                 b.Insert(pos, sig, std::move(list));
             }
         } else {
-            if (found == SIZE_MAX) return Fail("not_found", StrOr(op, "item", "") + " is not in " + SigText(sig));
+            if (found == SIZE_MAX) return Fail("not_found", itemText + " is not in " + SigText(sig));
             list.erase(list.begin() + found, list.begin() + found + 4);
-            if (list.empty()) b.subs.erase(b.subs.begin() + at);
+            gone = list.empty();
+            if (gone) b.subs.erase(b.subs.begin() + at);
             else b.Replace(at, std::move(list));
         }
-        if (!SyncCounts(rt, b, sig)) return false;
+        if (scoped && counted) {
+            // The count right before this list.
+            size_t c = at - 1;
+            uint64_t n = gone ? 0 : b.subs[at].size / 4;
+            if (counted->width < 8 && n >> (8 * counted->width)) {
+                return Fail("count_overflow", std::string(counted->count) + " cannot hold " + std::to_string(n));
+            }
+            if (gone && !counted->keepZero) {
+                b.subs.erase(b.subs.begin() + c);
+            } else {
+                Bytes raw(b.subs[c].data, b.subs[c].data + b.subs[c].size);
+                if (raw.size() < static_cast<size_t>(counted->width)) raw.resize(static_cast<size_t>(counted->width));
+                for (int k = 0; k < counted->width; ++k) raw[k] = static_cast<uint8_t>(n >> (8 * k));
+                b.Replace(c, std::move(raw));
+            }
+        } else if (!SyncCounts(rt, b, sig)) {
+            return false;
+        }
         PutRecord(path, WithBody(node, b));
-        Changed(formText, add ? "add-item" : "remove-item", SigText(sig), add ? "" : StrOr(op, "item", ""), add ? StrOr(op, "item", "") : "");
+        Changed(formText, add ? "add-item" : "remove-item", SigText(sig), add ? "" : itemText, add ? itemText : "");
         return true;
     }
 

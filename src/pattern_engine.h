@@ -126,6 +126,8 @@ bool LeafIsByteRun(const Pattern& leaf);
 std::string LeafTypeName(const Pattern& leaf);
 // The pattern is one value, not a structure: a whole subrecord can be encoded from it.
 bool PatternIsLeaf(const Pattern& pattern);
+// The pattern is a list of FormIDs and nothing else, as long as the subrecord: no fixed count, no count prefix.
+bool PatternIsFormIdList(const Pattern& pattern);
 
 // The shape of what a pattern decodes to, worked out from the pattern alone
 // (the decoder's output rules applied statically). build-db generates its

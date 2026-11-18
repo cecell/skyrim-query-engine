@@ -1544,6 +1544,10 @@ std::string LeafTypeName(const Pattern& p) {
 }
 bool PatternIsLeaf(const Pattern& p) { return p.type == PType::Prim || p.type == PType::Bytes || p.type == PType::Bitfield; }
 
+bool PatternIsFormIdList(const Pattern& p) {
+    return p.type == PType::Repeat && !p.n && p.nPfx == 0 && p.body && p.body->type == PType::Prim && p.body->prim == Prim::Formid;
+}
+
 bool PatternCatalog::Load(const std::string& jsonText, std::string* error) {
     Value root;
     if (!ParseJson(jsonText, &root, error)) return false;

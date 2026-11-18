@@ -1501,6 +1501,91 @@ void TestAddSubAtEndOfRun() {
     CHECK(SigsOf(k.Out(), id) == "EDID SPCT SPLO AIDT");
 }
 
+void TestIdleCount() {
+    const uint32_t id = 0x01000800;
+    Bytes idla = Join({U32Bytes(0x00012345), U32Bytes(0x00012346)});
+    Bytes body = Join({Sub("EDID", Str("Marker")), Sub("IDLF", Bytes{0}), Sub("IDLC", Bytes{2}), Sub("IDLT", Bytes(4, 0)), Sub("IDLA", idla)});
+    Fixture f(OneRecord("IDLM", body));
+    OpResult r = f.ed->Apply(Op(R"({"op":"add-item","form":"Test.esp:000800","sig":"IDLA","item":"Skyrim.esm:012347"})"));
+    CHECK(r.ok);
+    CHECK(NumOf(f.Out(), id, "IDLC") == 3);
+    CHECK(BytesOf(f.Out(), id, "IDLC").size() == 1);
+    r = f.ed->Apply(Op(R"({"op":"remove-item","form":"Test.esp:000800","sig":"IDLA","item":"Skyrim.esm:012345"})"));
+    CHECK(r.ok);
+    CHECK(NumOf(f.Out(), id, "IDLC") == 2);
+    // A package's first idle: the count goes where the Creation Kit writes it (IDLF, IDLC, IDLT, IDLA).
+    Bytes pack = Join({Sub("EDID", Str("Pack")), Sub("PKDT", Bytes(12, 0)), Sub("IDLF", Bytes{0}), Sub("IDLT", Bytes(4, 0))});
+    Fixture g(OneRecord("PACK", pack));
+    r = g.ed->Apply(Op(R"({"op":"add-item","form":"Test.esp:000800","sig":"IDLA","item":"Skyrim.esm:012347"})"));
+    CHECK(r.ok);
+    CHECK(SigsOf(g.Out(), id) == "EDID PKDT IDLF IDLC IDLT IDLA");
+    CHECK(NumOf(g.Out(), id, "IDLC") == 1);
+}
+
+void TestAddItemRefusals() {
+    // Arrays of structures and fixed-size arrays are no FormID lists.
+    Bytes clmt = OneRecord("CLMT", Join({Sub("EDID", Str("Climate")), Sub("WLST", Join({U32Bytes(0x00012345), U32Bytes(100), U32Bytes(0)}))}));
+    Fixture f(clmt);
+    OpResult r = f.ed->Apply(Op(R"({"op":"add-item","form":"Test.esp:000800","sig":"WLST","item":"Skyrim.esm:01E718"})"));
+    CHECK(!r.ok && r.code == "not_a_list");
+    CHECK(Same(f.Out(), clmt));
+    Bytes wthr = OneRecord("WTHR", Join({Sub("EDID", Str("Weather")), Sub("JNAM", Bytes(512, 0))}));
+    Fixture g(wthr);
+    r = g.ed->Apply(Op(R"({"op":"add-item","form":"Test.esp:000800","sig":"JNAM","item":"Skyrim.esm:01E718"})"));
+    CHECK(!r.ok && r.code == "not_a_list");
+    Bytes npc = OneRecord("NPC_", Join({Sub("EDID", Str("Npc")), Sub("SPCT", U32Bytes(1)), Sub("SPLO", U32Bytes(0x00012345))}));
+    Fixture h(npc);
+    r = h.ed->Apply(Op(R"({"op":"add-item","form":"Test.esp:000800","sig":"SPLO","item":"Skyrim.esm:012346"})"));
+    CHECK(!r.ok && r.code == "not_a_list");
+
+    // The item must exist and be of a kind the list holds: own forms always, a master's with the data folder.
+    auto temp = std::filesystem::temp_directory_path() / L"skqeedit_tests_items";
+    std::filesystem::create_directories(temp);
+    {
+        Bytes master = Join({Rec("TES4", 1, 0, Sub("HEDR", Hedr(1.71f, 4, 0x903))),
+                             Group(Label("KYWD"), 0, Rec("KYWD", 0, 0x00000901, Sub("EDID", Str("Kw")))),
+                             Group(Label("WEAP"), 0, Rec("WEAP", 0, 0x00000902, Sub("EDID", Str("Sword"))))});
+        std::ofstream o(temp / L"Skyrim.esm", std::ios::binary);
+        o.write(reinterpret_cast<const char*>(master.data()), static_cast<std::streamsize>(master.size()));
+    }
+    Bytes in = SamplePlugin();
+    Fixture k(in);
+    r = k.ed->Apply(Op(R"({"op":"add-item","form":"Test.esp:000800","sig":"KWDA","item":"Test.esp:000ABC"})"));
+    CHECK(!r.ok && r.code == "form_missing");
+    r = k.ed->Apply(Op(R"({"op":"add-item","form":"Test.esp:000800","sig":"KWDA","item":"Test.esp:000800"})"));
+    CHECK(!r.ok && r.code == "wrong_type");
+    // Without the data folder a master's form can't be checked: written, with a warning.
+    r = k.ed->Apply(Op(R"({"op":"add-item","form":"Test.esp:000800","sig":"KWDA","item":"Skyrim.esm:000903"})"));
+    CHECK(r.ok && HasWarning(r, "not checked"));
+    CHECK(k.ed->Undo());
+    k.ed->SetDataFolder(temp.wstring());
+    r = k.ed->Apply(Op(R"({"op":"add-item","form":"Test.esp:000800","sig":"KWDA","item":"Skyrim.esm:000903"})"));
+    CHECK(!r.ok && r.code == "form_missing");
+    r = k.ed->Apply(Op(R"({"op":"add-item","form":"Test.esp:000800","sig":"KWDA","item":"Skyrim.esm:000902"})"));
+    CHECK(!r.ok && r.code == "wrong_type");
+    CHECK(Same(k.Out(), in));
+    r = k.ed->Apply(Op(R"({"op":"add-item","form":"Test.esp:000800","sig":"KWDA","item":"Skyrim.esm:000901"})"));
+    CHECK(r.ok && r.warnings.empty());
+    std::filesystem::remove_all(temp);
+
+    // A quest's alias keyword lists: which one must be named; its own count follows.
+    const uint32_t id = 0x01000800;
+    Bytes qust = Join({Sub("EDID", Str("Quest")), Sub("ALST", U32Bytes(0)), Sub("KSIZ", U32Bytes(1)), Sub("KWDA", U32Bytes(0x00012345)), Sub("ALED", Bytes{}),
+                       Sub("ALST", U32Bytes(1)), Sub("KSIZ", U32Bytes(1)), Sub("KWDA", U32Bytes(0x00012346)), Sub("ALED", Bytes{})});
+    Bytes qin = OneRecord("QUST", qust);
+    Fixture q(qin);
+    r = q.ed->Apply(Op(R"({"op":"add-item","form":"Test.esp:000800","sig":"KWDA","item":"Skyrim.esm:012347"})"));
+    CHECK(!r.ok && r.code == "ambiguous_field");
+    CHECK(Same(q.Out(), qin));
+    r = q.ed->Apply(Op(R"({"op":"add-item","form":"Test.esp:000800","sig":"KWDA","item":"Skyrim.esm:012347","occurrence":1})"));
+    CHECK(r.ok);
+    CHECK(NumOf(q.Out(), id, "KSIZ", 0) == 1 && NumOf(q.Out(), id, "KSIZ", 1) == 2);
+    CHECK(BytesOf(q.Out(), id, "KWDA", 0).size() == 4 && BytesOf(q.Out(), id, "KWDA", 1).size() == 8);
+    r = q.ed->Apply(Op(R"({"op":"remove-item","form":"Test.esp:000800","sig":"KWDA","item":"Skyrim.esm:012345","occurrence":0})"));
+    CHECK(r.ok);
+    CHECK(SigsOf(q.Out(), id) == "EDID ALST ALED ALST KSIZ KWDA ALED");
+}
+
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
@@ -1550,6 +1635,8 @@ int wmain(int argc, wchar_t** argv) {
     TestItemsOfSeveralSubrecords();
     TestSetCountRefused();
     TestAddSubAtEndOfRun();
+    TestIdleCount();
+    TestAddItemRefusals();
     printf("%d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;
 }
