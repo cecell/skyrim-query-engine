@@ -3056,9 +3056,9 @@ struct Editor::Impl {
         doc.SetRoot(root);
         {
             // Interior cells that took new IDs move to the block and sub-block of those IDs (the group count changes).
-            std::set<uint32_t> newIds;
-            for (const auto& [o, n] : renum) newIds.insert(n);
-            if (MoveRenumberedInteriorCells(t, newIds) && !RefreshHedr()) return false;
+            std::set<uint32_t> movedTo;
+            for (const auto& [o, n] : renum) movedTo.insert(n);
+            if (MoveRenumberedInteriorCells(t, movedTo) && !RefreshHedr()) return false;
         }
         e.LoadHeaderFacts();
         // ONAM is kept sorted: renumbered IDs of one master can change places.
@@ -3084,6 +3084,7 @@ struct Editor::Impl {
             for (const auto& r : m.rows)
                 if (r.placed && r.newId != r.oldId && !IsInjectedRow(r)) top = std::max(top, r.newId);
             uint32_t next = std::max<uint32_t>(top + 1, 0x800);
+            if (next > 0xFFFFFF) next = 0x800;  // past the last object ID (a renumbering up to 0xFFFFFF): from 0x800 again
             std::vector<uint32_t> own = SelfObjectIds();
             while (std::binary_search(own.begin(), own.end(), next)) ++next;
             uint32_t before = NextObjectId();
@@ -3232,6 +3233,106 @@ struct Editor::Impl {
     // IDs; the rest, in old-ID order, take the lowest free IDs from the bottom of the range upward. "reserve" names
     // IDs not to give out (with --dependents: IDs that patches inject into this plugin, which the patches still use).
     // The ESL flag is not set here (set-header does that).
+    // An op's "reserve": object IDs (hex text or numbers) not to give out.
+    bool ReserveOf(const Value& op, std::set<uint32_t>* reserved) {
+        const Value* rv = op.Find("reserve");
+        if (!rv) return true;
+        if (rv->kind() != Value::Kind::List) return Fail("bad_op", "reserve is a list of object IDs");
+        for (const Value& x : rv->Items()) {
+            uint32_t id = 0;
+            if (x.IsString()) {
+                if (!ParseHexId(x.AsString(), &id)) return Fail("bad_op", "reserve: not a hex object ID: " + x.AsString());
+            } else if (x.kind() == Value::Kind::Int) {
+                id = static_cast<uint32_t>(x.AsInt());
+            } else {
+                return Fail("bad_op", "reserve is a list of object IDs");
+            }
+            reserved->insert(id & 0xFFFFFF);
+        }
+        return true;
+    }
+
+    // renumber: this plugin's own records renumbered to IDs from start up. N = the records it renumbers plus the
+    // reserved IDs (IDs other plugins inject into it). With HEDR 1.70 or no masters, records below 0x800 are left
+    // alone and not counted, and start is at least 0x800; with HEDR 1.71 and a master every record counts. Records
+    // already at start through start + N keep their IDs; the rest, lowest old ID first, take the free IDs (neither
+    // kept nor reserved) from start upward. start + N - 1 must not pass 0xFFFFFF, or 0xFFF in a light plugin. Applied
+    // as apply-map does; the map's rows say "skqeedit renumber" (a map that may go past 0xFFF).
+    bool OpRenumber(const Value& op) {
+        const bool forceIdentity = BoolOr(op, "force-identity", false) || BoolOr(op, "force", false);
+        const bool forcePossible = BoolOr(op, "force-possible", false);
+        const uint32_t self = SelfIndex();
+        const uint32_t floor = (e.version_ >= 1.705f && self > 0) ? 0x000 : 0x800;
+        uint32_t start = 0;
+        const Value* sv = op.Find("start");
+        if (!sv || !sv->IsString() || !ParseHexId(sv->AsString(), &start)) return Fail("bad_op", "renumber needs start, the first new object ID (hex, e.g. \"000800\")");
+        if (start == 0) return Fail("bad_op", "start 000000: object ID 0 is no record (a null FormID)");
+        if (start < floor)
+            return Fail("bad_op", "start " + Hex6(start) + " is below 0x800, which this plugin can't hold (HEDR 1.70" + std::string(self ? "" : ", or no masters") +
+                                      "; HEDR 1.71 with a master allows 0x001 up)");
+        std::set<uint32_t> reserved;
+        if (!ReserveOf(op, &reserved)) return false;
+        std::map<uint32_t, std::pair<std::string, std::string>> own;  // object ID -> type, editor ID
+        std::function<void(const Node&)> walk = [&](const Node& n) {
+            for (const auto& c : n.children) {
+                if (c->isGroup) {
+                    walk(*c);
+                    continue;
+                }
+                if (SigIs(c->sig(), "TES4") || c->formId() >> 24 < self) continue;
+                own.emplace(c->formId() & 0xFFFFFF, std::make_pair(SigText(c->sig()), EditorIdOf(*c)));
+            }
+        };
+        walk(doc.root());
+        size_t considered = 0;
+        for (const auto& [id, f] : own)
+            if (id >= floor) ++considered;
+        const uint64_t n = considered + reserved.size();
+        if (n == 0) return Fail("nothing_to_renumber", doc.name() + " has no records of its own to renumber" + (floor ? " at 0x800 or above" : ""));
+        const uint64_t last = start + n - 1;
+        const uint32_t ceiling = IsLightSelf() ? 0xFFF : 0xFFFFFF;
+        if (last > ceiling) {
+            return Fail("too_many_records", std::to_string(considered) + " record(s)" + (reserved.empty() ? "" : " and " + std::to_string(reserved.size()) + " reserved ID(s)") +
+                                                " don't fit between " + Hex6(start) + " and " + Hex6(ceiling) + (ceiling == 0xFFF ? " (a light plugin)" : ""));
+        }
+        // A record already at an ID from start through start + N stays (N + 1 IDs: one more than the records need, so a
+        // record just past them is not moved for nothing); the moved ones take the free IDs from start up.
+        const uint64_t keepEnd = start + n;
+        auto inWindow = [&](uint32_t id) { return id >= start && id <= keepEnd; };
+        std::set<uint32_t> taken = reserved;
+        for (const auto& [id, f] : own)
+            if (id >= floor && inWindow(id)) taken.insert(id);
+        for (uint32_t id : reserved)
+            if (own.count(id) && own.find(id)->first >= floor)
+                return Fail("reserved_id", "record " + Hex6(id) + " (" + own.find(id)->second.first + ") holds an ID that is reserved: another plugin injects a record with it");
+        auto applied = std::make_shared<MapApplied>();
+        MapDocument& m = applied->source;
+        m.plugin = doc.name();
+        m.mapSource = "skqeedit renumber";
+        uint32_t next = start;
+        size_t moved = 0;
+        for (const auto& [id, f] : own) {
+            MapRow r;
+            r.oldId = r.newId = id;
+            r.type = f.first;
+            r.editorId = f.second;
+            if (id < floor || inWindow(id)) {
+                r.how = "unchanged";
+            } else {
+                while (next <= ceiling && taken.count(next)) ++next;
+                if (next > ceiling) return Fail("too_many_records", "no free ID left for record " + Hex6(id) + " up to " + Hex6(ceiling));
+                r.newId = next++;
+                r.how = "skqeedit renumber";
+                ++moved;
+            }
+            m.rows.push_back(std::move(r));
+        }
+        if (!ApplyMapDocument(op, applied, doc.name(), forceIdentity, forcePossible)) return false;
+        Changed(doc.name(), "renumber", "window", "", Hex6(start) + "-" + Hex6(static_cast<uint32_t>(last)) + ", " + std::to_string(moved) + " of " +
+                                                          std::to_string(own.size()) + " record(s) renumbered");
+        return true;
+    }
+
     bool OpCompactLight(const Value& op) {
         const bool forceIdentity = BoolOr(op, "force-identity", false) || BoolOr(op, "force", false);
         const bool forcePossible = BoolOr(op, "force-possible", false);
@@ -3341,6 +3442,7 @@ struct Editor::Impl {
         if (name == "set-header") return OpSetHeader(op);
         if (name == "apply-map") return OpApplyMap(op);
         if (name == "compact-light") return OpCompactLight(op);
+        if (name == "renumber") return OpRenumber(op);
         return Fail("unknown_op", "no op named " + name);
     }
 };
@@ -3979,6 +4081,15 @@ const char* OpHelp() {
       patch), then every dependent is updated as with apply-map. Refused when
       the records don't fit. The ESL flag is not set: use set-header. NAVI
       navmesh info entries keep their order.
+  {"op":"renumber","start":"000800"[,"reserve":["000801",..]][,"force":true]}
+      Renumbers this plugin's own records to IDs from start up. N = the records
+      it renumbers plus the reserved IDs. HEDR 1.70 or no masters: records
+      below 0x800 stay and don't count, start is 0x800 or more. Records already
+      at start through start + N keep their IDs; the rest, lowest old ID first,
+      take the free IDs from start upward. start + N - 1 must not pass
+      0xFFFFFF (0xFFF in a light plugin). Applied and written as apply-map
+      does (map source "skqeedit renumber", so new IDs may pass 0xFFF). With
+      --dependents, IDs patches inject into the plugin are reserved.
 
 F is Owner.esm:XXXXXX, or a stored FormID as eight hex digits. "nth" picks among
 duplicates of one FormID in a file. HEDR's count and next object ID, ONAM and

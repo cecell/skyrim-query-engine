@@ -1135,7 +1135,7 @@ void TestApplyMapRules() {
         CHECK(g.ed->Apply(Op(MapOp(temp / L"low171.csv").c_str())).ok);
         // A renumbering (map source or row how says "renumber") may go past 0xFFF; a compaction may not, and a
         // light plugin can't take one.
-        WriteText(temp / L"ren.csv", "# plugin: Test.esp\n# map source: xEdit log\nold_id,new_id,type,editor_id,how\n000900,200000,,,xEdit renumber\n");
+        WriteText(temp / L"ren.csv", "# plugin: Test.esp\n# map source: another tool\nold_id,new_id,type,editor_id,how\n000900,200000,,,another tool: renumber\n");
         Fixture h(MapTarget(1.71f));
         OpResult rh = h.ed->Apply(Op(MapOp(temp / L"ren.csv").c_str()));
         CHECK(rh.ok);
@@ -1562,6 +1562,155 @@ void TestEslFixes2Cli() {
         CHECK(acc && acc->kind() == Value::Kind::List && acc->Items().size() == 1 && StrAt(acc->Items()[0], "old_id") == "000800" &&
               StrAt(acc->Items()[0], "new_id") == "000FFF");
         CHECK(std::filesystem::exists(temp / L"out_b4_accept" / L"Inj.esp"));
+    }
+    std::filesystem::remove_all(temp, ec);
+}
+
+// renumber: own records into the window [start, start + N - 1]; in-window records keep their IDs, the rest take the
+// free IDs from start upward, lowest old ID first. HEDR 1.70 (or no masters): records below 0x800 are left alone.
+void TestRenumber() {
+    auto plugin = [](float version, uint32_t tes4Flags = 0) {
+        Bytes body;
+        for (uint32_t id : {0x01000002u, 0x01005000u, 0x01005001u, 0x01000900u})
+            body = Join({body, Rec("KYWD", 0, id, Join({Sub("EDID", Str("K")), Sub("CNAM", Bytes{0, 0, 0, 0})}))});
+        Bytes w = Weap("W", {0x01005001});
+        Bytes tes4 = Join({Sub("HEDR", Hedr(version, 6, 0x5002)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0)), Sub("INTV", Bytes{1, 0, 0, 0})});
+        return Join({Rec("TES4", tes4Flags, 0, tes4), Group(Label("KYWD"), 0, body), Group(Label("WEAP"), 0, Rec("WEAP", 0, 0x01005002, w))});
+    };
+    auto newOf = [](const OpResult& r, uint32_t old) -> int64_t {
+        if (!r.mapApplied) return -1;
+        for (const auto& row : r.mapApplied->source.rows)
+            if (row.oldId == old) return row.newId;
+        return -1;
+    };
+    auto nextId = [](Fixture& f) {
+        Bytes out = f.Out();
+        std::string err;
+        auto p = Plugin::FromMemory(out.data(), out.size(), "Test.esp", g_catalog, &err);
+        return p ? static_cast<int64_t>(p->info().nextObjectId) : -1;
+    };
+    // HEDR 1.71 with a master: every record counts (N = 5), window 0x900-0x904; 0x900 stays.
+    {
+        Fixture f(plugin(1.71f));
+        OpResult r = f.ed->Apply(Op(R"({"op":"renumber","start":"000900"})"));
+        CHECK(r.ok);
+        CHECK(newOf(r, 0x900) == 0x900 && newOf(r, 0x002) == 0x901 && newOf(r, 0x5000) == 0x902 && newOf(r, 0x5001) == 0x903 && newOf(r, 0x5002) == 0x904);
+        CHECK(r.mapApplied && r.mapApplied->source.mapSource == "skqeedit renumber");
+        CHECK(nextId(f) == 0x905);
+        bool saw = false;
+        std::string err;
+        Bytes out = f.Out();
+        auto p = Plugin::FromMemory(out.data(), out.size(), "Test.esp", g_catalog, &err);
+        if (p)
+            if (const Record* w = p->Find(0x01000904))
+                for (const auto& fd : p->Fields(*w))
+                    if (fd.sig == "KWDA") saw = ListJson(fd.value).find("Test.esp:000903") != std::string::npos;
+        CHECK(saw);  // references follow
+    }
+    // HEDR 1.70: 0x002 is below the floor, left alone and not counted (N = 4, window 0x900-0x903).
+    {
+        Fixture f(plugin(1.70f));
+        OpResult r = f.ed->Apply(Op(R"({"op":"renumber","start":"000900"})"));
+        CHECK(r.ok && newOf(r, 0x002) == 0x002 && newOf(r, 0x900) == 0x900 && newOf(r, 0x5000) == 0x901 && newOf(r, 0x5002) == 0x903);
+        // a start below the floor is refused
+        Fixture g(plugin(1.70f));
+        r = g.ed->Apply(Op(R"({"op":"renumber","start":"000005"})"));
+        CHECK(!r.ok && r.code == "bad_op");
+    }
+    // Past 0xFFF, up to the last object ID exactly; one more is refused; the next object ID wraps to 0x800.
+    {
+        Fixture f(plugin(1.71f));
+        OpResult r = f.ed->Apply(Op(R"({"op":"renumber","start":"010000"})"));
+        CHECK(r.ok && newOf(r, 0x002) == 0x10000 && newOf(r, 0x900) == 0x10001 && newOf(r, 0x5002) == 0x10004);
+        Fixture g(plugin(1.71f));
+        r = g.ed->Apply(Op(R"({"op":"renumber","start":"FFFFFB"})"));
+        CHECK(r.ok && newOf(r, 0x002) == 0xFFFFFB && newOf(r, 0x5002) == 0xFFFFFF);
+        CHECK(nextId(g) == 0x800);
+        Fixture h(plugin(1.71f));
+        r = h.ed->Apply(Op(R"({"op":"renumber","start":"FFFFFC"})"));
+        CHECK(!r.ok && r.code == "too_many_records");
+        // a light plugin holds 0x000-0xFFF only
+        Fixture l(plugin(1.71f, 0x200));
+        r = l.ed->Apply(Op(R"({"op":"renumber","start":"000FFD"})"));
+        CHECK(!r.ok && r.code == "too_many_records" && r.message.find("light") != std::string::npos);
+        Fixture l2(plugin(1.71f, 0x200));
+        CHECK(l2.ed->Apply(Op(R"({"op":"renumber","start":"000A00"})")).ok);
+    }
+    // A record at start + N stays: 0x900, 0x905, 0x4000, 0x5000, 0x6000 from 0x900 (N = 5): 0x905 kept.
+    {
+        Bytes body;
+        for (uint32_t id : {0x01006000u, 0x01005000u, 0x01004000u, 0x01000905u, 0x01000900u})
+            body = Join({body, Rec("KYWD", 0, id, Join({Sub("EDID", Str("K")), Sub("CNAM", Bytes{0, 0, 0, 0})}))});
+        Bytes tes4 = Join({Sub("HEDR", Hedr(1.70f, 6, 0x6001)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0))});
+        Fixture f(Join({Rec("TES4", 0, 0, tes4), Group(Label("KYWD"), 0, body)}));
+        OpResult r = f.ed->Apply(Op(R"({"op":"renumber","start":"000900"})"));
+        CHECK(r.ok && newOf(r, 0x900) == 0x900 && newOf(r, 0x905) == 0x905 && newOf(r, 0x4000) == 0x901 && newOf(r, 0x5000) == 0x902 &&
+              newOf(r, 0x6000) == 0x903);
+    }
+    // Reserved IDs widen the window and are not given out.
+    {
+        Fixture f(plugin(1.71f));
+        OpResult r = f.ed->Apply(Op(R"({"op":"renumber","start":"000900","reserve":["000901"]})"));
+        CHECK(r.ok && newOf(r, 0x900) == 0x900 && newOf(r, 0x002) == 0x902 && newOf(r, 0x5002) == 0x905);
+        Fixture g(plugin(1.71f));
+        r = g.ed->Apply(Op(R"({"op":"renumber","start":"000900","reserve":["000900"]})"));
+        CHECK(!r.ok && r.code == "reserved_id");
+        Fixture h(plugin(1.71f));
+        r = h.ed->Apply(Op(R"({"op":"renumber"})"));
+        CHECK(!r.ok && r.code == "bad_op");
+    }
+}
+
+// skqeedit list-dependents, the dependents listed by a renumbering without --dependents, renumber --dependents.
+void TestDependentsCli() {
+    auto temp = std::filesystem::temp_directory_path() / L"skqeedit_dependents_cli";
+    std::error_code ec;
+    std::filesystem::remove_all(temp, ec);
+    auto data = temp / L"Data";
+    std::filesystem::create_directories(data);
+    WriteBytes(data / L"Test.esp", KywdTarget({{0x01005000, "K"}, {0x01005001, "L"}}));
+    // Dep.esp: an override of 005000, a weapon pointing at 005001, an injected 000900. Other.esp: no master Test.esp.
+    Bytes dtes4 = Join({Sub("HEDR", Hedr(1.71f, 4, 0x801)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0)), Sub("MAST", Str("Test.esp")),
+                        Sub("DATA", Bytes(8, 0)), Sub("INTV", Bytes{1, 0, 0, 0})});
+    Bytes kw = Join({Sub("EDID", Str("K")), Sub("CNAM", Bytes{1, 0, 0, 0})});
+    WriteBytes(data / L"Dep.esp", Join({Rec("TES4", 0, 0, dtes4), Group(Label("KYWD"), 0, Rec("KYWD", 0, 0x01005000, kw)),
+                                        Group(Label("WEAP"), 0, Rec("WEAP", 0, 0x02000800, Weap("Mine", {0x01005001})))}));
+    WriteBytes(data / L"Clean.esp", Join({Rec("TES4", 0, 0, dtes4), Group(Label("KYWD"), 0, Rec("KYWD", 0, 0x01005001, kw))}));
+    WriteBytes(data / L"Other.esp", KywdTarget({{0x01000800, "O"}}));
+    WriteText(temp / L"plugins.txt", "*Test.esp\n*Other.esp\n*Dep.esp\n*Clean.esp\n");
+    {
+        Value v = RunJson(L"list-dependents " + Q(data / L"Test.esp") + L" --load-order " + Q(temp / L"plugins.txt"));
+        CHECK(OkOf(v));
+        const Value* d = v.Find("dependents");
+        CHECK(d && d->kind() == Value::Kind::List && d->Items().size() == 2);
+        if (d && d->Items().size() == 2) {
+            CHECK(StrAt(d->Items()[0], "plugin") == "Dep.esp" && StrAt(d->Items()[1], "plugin") == "Clean.esp");
+            const Value* o = d->Items()[0].Find("overrides");
+            CHECK(o && o->AsInt() == 1);
+        }
+    }
+    // compact-light with --load-order and --data but no --dependents: the dependents are listed as not updated.
+    {
+        Value v = RunJson(L"compact-light " + Q(data / L"Test.esp") + L" --load-order " + Q(temp / L"plugins.txt") + L" --data " + Q(data) + L" --out " +
+                          Q(temp / L"out_g1" / L"Test.esp"));
+        CHECK(OkOf(v));
+        const Value* d = v.Find("dependents_not_updated");
+        CHECK(d && d->kind() == Value::Kind::List && d->Items().size() == 2 && StrAt(v, "dependents_note").find("not updated") != std::string::npos);
+    }
+    // renumber --dependents: Clean.esp follows the new IDs (Dep.esp is no dependent here: remove it first).
+    std::filesystem::remove(data / L"Dep.esp");
+    WriteText(temp / L"plugins2.txt", "*Test.esp\n*Other.esp\n*Clean.esp\n");
+    {
+        auto out = temp / L"out_ren";
+        Value v = RunJson(L"renumber " + Q(data / L"Test.esp") + L" --start 010000 --dependents --load-order " + Q(temp / L"plugins2.txt") + L" --data " +
+                          Q(data) + L" --out " + Q(out / L"Test.esp"));
+        CHECK(OkOf(v) && v.Find("renumber") != nullptr);
+        std::string err;
+        Bytes b = ReadBytes(out / L"Clean.esp");
+        auto p = Plugin::FromMemory(b.data(), b.size(), "Clean.esp", g_catalog, &err);
+        CHECK(p && p->Find(0x01010001) != nullptr && p->Find(0x01005001) == nullptr);
+        MapDocument doc;
+        CHECK(ReadMapDocument((out / L"skqe-ESLification" / L"Test.esp.json").wstring(), &doc, &err) && doc.mapSource == "skqeedit renumber");
     }
     std::filesystem::remove_all(temp, ec);
 }
@@ -2098,6 +2247,8 @@ int wmain(int argc, wchar_t** argv) {
     TestApplyMapCli();
     TestEslFixes2();
     TestEslFixes2Cli();
+    TestRenumber();
+    TestDependentsCli();
     TestCompactLight();
     TestCellBlocks();
     TestSortMasters();

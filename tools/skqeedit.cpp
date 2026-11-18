@@ -666,7 +666,109 @@ bool FindDependents(const OutputArgs& o, const std::string& target, std::vector<
     return true;
 }
 
-// compact-light with --dependents: the plugin's map made in memory, keeping free the IDs that the load order's
+static bool IsTes4(const Node& n) { return !n.isGroup && n.sig() == Sig{'T', 'E', 'S', '4'}; }
+
+// The plugins of the load order (--load-order, files in --data) that have `target` as a master, as a JSON list in
+// load order: for each, how many of its records carry the target's index and are the target's records (overrides)
+// or not (injected; counted against the target in --data, when it is there). Plugins missing from --data or
+// unreadable go to *missing / *unreadable.
+bool DependentsJson(const OutputArgs& o, const std::string& target, std::string* listJson, std::string* error,
+                    std::vector<std::string>* missingOut = nullptr, std::vector<std::string>* unreadableOut = nullptr) {
+    std::vector<std::wstring> deps;
+    std::vector<std::string> missing, unreadable;
+    if (!FindDependents(o, target, &deps, &missing, &unreadable, error)) return false;
+    if (missingOut) *missingOut = missing;
+    if (unreadableOut) *unreadableOut = unreadable;
+    // The target's own object IDs, from its copy in --data.
+    std::set<uint32_t> own;
+    bool haveTarget = false;
+    {
+        std::string why;
+        auto td = Document::Open((std::filesystem::path(o.data) / std::filesystem::u8path(target)).wstring(), &why);
+        if (td) {
+            haveTarget = true;
+            const uint32_t self = static_cast<uint32_t>(MastersOfDocument(*td).size());
+            std::function<void(const Node&)> walk = [&](const Node& n) {
+                for (const auto& c : n.children) {
+                    if (c->isGroup) walk(*c);
+                    else if (!IsTes4(*c) && c->formId() >> 24 >= self)
+                        own.insert(c->formId() & 0xFFFFFF);
+                }
+            };
+            walk(td->root());
+        }
+    }
+    skqe::Value list = skqe::Value::List();
+    for (const auto& d : deps) {
+        std::string why;
+        auto doc = Document::Open(d, &why);
+        if (!doc) continue;
+        const auto masters = MastersOfDocument(*doc);
+        uint32_t t = UINT32_MAX;
+        for (size_t i = 0; i < masters.size(); ++i)
+            if (Lower(masters[i]) == Lower(target)) t = static_cast<uint32_t>(i);
+        int64_t overrides = 0, injected = 0;
+        std::function<void(const Node&)> walk = [&](const Node& n) {
+            for (const auto& c : n.children) {
+                if (c->isGroup) {
+                    walk(*c);
+                } else if (c->formId() >> 24 == t && !IsTes4(*c)) {
+                    if (!haveTarget || own.count(c->formId() & 0xFFFFFF)) ++overrides;
+                    else ++injected;
+                }
+            }
+        };
+        walk(doc->root());
+        skqe::Value v = skqe::Value::Map();
+        v.Set("plugin", skqe::Value::Str(Narrow(std::filesystem::path(d).filename().wstring())));
+        v.Set("records_with_its_index", skqe::Value::Int(overrides + injected));
+        if (haveTarget) {
+            v.Set("overrides", skqe::Value::Int(overrides));
+            v.Set("injected", skqe::Value::Int(injected));
+        }
+        list.Items().push_back(std::move(v));
+    }
+    listJson->clear();
+    skqe::WriteJson(list, listJson);
+    return true;
+}
+
+// skqeedit list-dependents <plugin> --load-order <plugins.txt> [--data <folder>]: the plugins that have it as a master.
+int CmdListDependents(const std::vector<std::wstring>& args) {
+    std::wstring plugin;
+    OutputArgs o;
+    for (size_t i = 0; i < args.size(); ++i) {
+        if (args[i] == L"--load-order" && i + 1 < args.size()) o.loadOrder = args[++i];
+        else if (args[i] == L"--data" && i + 1 < args.size()) o.data = args[++i];
+        else if (args[i].rfind(L"--", 0) == 0) {
+            fprintf(stderr, "unknown option %ls\n", args[i].c_str());
+            return 2;
+        } else plugin = args[i];
+    }
+    if (plugin.empty() || o.loadOrder.empty()) {
+        fprintf(stderr, "usage: skqeedit list-dependents <plugin> --load-order <plugins.txt> [--data <folder>]\n");
+        return 2;
+    }
+    if (o.data.empty()) o.data = std::filesystem::path(plugin).parent_path().wstring();
+    const std::string name = Narrow(std::filesystem::path(plugin).filename().wstring());
+    std::string list, err;
+    std::vector<std::string> missing, unreadable;
+    if (!DependentsJson(o, name, &list, &err, &missing, &unreadable)) {
+        fprintf(stderr, "%s\n", err.c_str());
+        return 2;
+    }
+    skqe::Value mv = skqe::Value::List(), uv = skqe::Value::List();
+    for (const auto& x : missing) mv.Items().push_back(skqe::Value::Str(x));
+    for (const auto& x : unreadable) uv.Items().push_back(skqe::Value::Str(x));
+    std::string q, ms, us;
+    skqe::WriteJson(skqe::Value::Str(name), &q);
+    skqe::WriteJson(mv, &ms);
+    skqe::WriteJson(uv, &us);
+    printf("{\"plugin\":%s,\"dependents\":%s,\"missing_plugins\":%s,\"unreadable_plugins\":%s,\"ok\":true}\n", q.c_str(), list.c_str(), ms.c_str(), us.c_str());
+    return 0;
+}
+
+// compact-light or renumber with --dependents: the plugin's map made in memory, keeping free the IDs that the load order's
 // patches inject into it (unless the user accepts a patch's injections: those get IDs of their own), written to a
 // temporary map document for the apply-map run that follows. *result is the op's JSON result (changes, warnings, the
 // IDs kept free). False with *error empty: the op was refused, and *result says why.
@@ -696,8 +798,9 @@ bool CompactLightMap(const std::wstring& plugin, const skqe::Value& op, const Ou
         std::string why;
         auto doc = Document::Open(d, &why);
         if (!doc) continue;
+        const bool light = StrOf(op, "op") == "compact-light";  // only IDs in the light range can collide there
         for (const auto& inj : InjectedRecordsOf(*doc, m.plugin, now))
-            if (inj.objectId <= 0xFFF) reserve.insert(inj.objectId);
+            if (!light || inj.objectId <= 0xFFF) reserve.insert(inj.objectId);
     }
     if (!reserve.empty()) {
         skqe::Value again = op;
@@ -749,18 +852,35 @@ int RunOps(const std::wstring& plugin, const std::vector<skqe::Value>& ops, cons
     if (!o.dependents) {
         RunResult r;
         if (!RunOne(plugin, ops, o, &r) && r.json.empty()) return r.status;
+        // A plugin renumbered without --dependents, with --load-order and --data: the plugins of the load order
+        // that have it as a master are listed, not updated (they still point at the old IDs).
+        if (r.ok && !o.loadOrder.empty() && !o.data.empty() && !r.results.empty() && r.results.back().mapApplied &&
+            r.results.back().mapApplied->asTarget && !r.json.empty() && r.json.back() == '}') {
+            const std::string name = Narrow(std::filesystem::path(plugin).filename().wstring());
+            std::string list, err;
+            if (DependentsJson(o, name, &list, &err)) {
+                r.json.pop_back();
+                std::string note;
+                skqe::WriteJson(skqe::Value::Str("these plugins of the load order have " + name +
+                                                 " as a master and were not updated: they still point at the old IDs. Apply the map document to "
+                                                 "each (apply-map <plugin> --map <document>), or run again with --dependents."),
+                                &note);
+                r.json += ",\"dependents_not_updated\":" + list + ",\"dependents_note\":" + note + "}";
+            }
+        }
         return finish(r.json, r.ok);
     }
 
     // --dependents: one apply-map on the map's own plugin, then the same map on every plugin of the load order that has
     // it as a master. All are checked in memory first; if any is refused, nothing is written.
     const std::string firstOp = ops.size() == 1 ? StrOf(ops[0], "op") : std::string();
-    if ((firstOp != "apply-map" && firstOp != "compact-light") || o.loadOrder.empty() || o.data.empty() || o.dryRun) {
-        fprintf(stderr, "--dependents takes one apply-map or compact-light op on the map's own plugin, with --load-order, --data and --out\n");
+    const bool makesMap = firstOp == "compact-light" || firstOp == "renumber";  // the op makes its map itself
+    if ((firstOp != "apply-map" && !makesMap) || o.loadOrder.empty() || o.data.empty() || o.dryRun) {
+        fprintf(stderr, "--dependents takes one apply-map, compact-light or renumber op on the map's own plugin, with --load-order, --data and --out\n");
         return 2;
     }
     std::string err;
-    std::string compacted;  // compact-light: its result (JSON), with the IDs it kept free
+    std::string compacted;  // compact-light / renumber: its result (JSON), with the IDs it kept free
     std::wstring mapPath;   // replaced below when injections are accepted
     struct TempFile {       // a temporary map document (.json and .csv), deleted when the run ends
         std::wstring path;
@@ -770,7 +890,7 @@ int RunOps(const std::wstring& plugin, const std::vector<skqe::Value>& ops, cons
             DeleteFileW(std::filesystem::path(path).replace_extension(L".csv").c_str());
         }
     } tempCompact;
-    if (firstOp == "compact-light") {
+    if (makesMap) {
         if (!CompactLightMap(plugin, ops[0], o, &mapPath, &compacted, &err)) {
             if (err.empty()) return finish(compacted, false);
             fprintf(stderr, "%s\n", err.c_str());
@@ -828,8 +948,8 @@ int RunOps(const std::wstring& plugin, const std::vector<skqe::Value>& ops, cons
     }
     const std::filesystem::path outDir = std::filesystem::path(o.out).parent_path();
     std::vector<skqe::Value> runOps = ops;
-    if (firstOp == "compact-light") {
-        // From here on the map compact-light made is applied like any other map document.
+    if (makesMap) {
+        // From here on the map compact-light or renumber made is applied like any other map document.
         skqe::Value a = skqe::Value::Map();
         a.Set("op", skqe::Value::Str("apply-map"));
         a.Set("map", skqe::Value::Str(Narrow(mapPath)));
@@ -844,6 +964,10 @@ int RunOps(const std::wstring& plugin, const std::vector<skqe::Value>& ops, cons
     // counting down from 0xFFF (lowest old ID first); every one of those IDs must be free in the renumbered plugin,
     // else nothing happens. They join the map as rows "injected by <patch>; accepted by the user", so the patches
     // and everything that points at those records follow the same map.
+    if (!o.acceptInjections.empty() && firstOp == "renumber") {
+        fprintf(stderr, "--accept-injections works with apply-map and compact-light; renumber keeps injected IDs free (reserve)\n");
+        return 2;
+    }
     if (!o.acceptInjections.empty()) {
         struct Inj {
             std::string type, edid;
@@ -867,7 +991,7 @@ int RunOps(const std::wstring& plugin, const std::vector<skqe::Value>& ops, cons
             // it), not against the map just made, where an injected record that happens to match the record the map
             // puts on its ID would read as made for a compacted copy.
             MapDocument against = m;
-            if (firstOp == "compact-light")
+            if (makesMap)
                 for (auto& row : against.rows) row.newId = row.oldId;
             auto list = InjectedRecordsOf(*doc, m.plugin, against);
             if (list.empty()) {
@@ -1038,7 +1162,7 @@ int RunOps(const std::wstring& plugin, const std::vector<skqe::Value>& ops, cons
     // target just written.
     RunResult t;
     RunOne(plugin, runOps, o, &t);
-    body = "{" + (compacted.empty() ? std::string() : "\"compact_light\":" + compacted + ",") + "\"target\":" + t.json + missingJson + ",\"dependents\":[";
+    body = "{" + (compacted.empty() ? std::string() : (firstOp == "renumber" ? "\"renumber\":" : "\"compact_light\":") + compacted + ",") + "\"target\":" + t.json + missingJson + ",\"dependents\":[";
     bool ok = t.ok;
     if (ok) {
         skqe::Value depOp = skqe::Value::Map();
@@ -1144,7 +1268,7 @@ int CmdOneOp(const std::wstring& opName, const std::vector<std::wstring>& args) 
     op.Set("op", skqe::Value::Str(Narrow(opName)));
     // These are never numbers, whatever they look like.
     static const char* const kText[] = {"form", "field", "sig", "from", "name", "item", "raw", "edid", "parent", "type", "map", "target",
-                                        "after", "before", "author", "description", "objectId"};
+                                        "after", "before", "author", "description", "objectId", "start"};
     for (size_t i = 0; i < args.size(); ++i) {
         const std::wstring& a = args[i];
         if (a == L"--out" && i + 1 < args.size()) {
@@ -1235,14 +1359,22 @@ was not asked to change as it was.
       --allow-missing, --accept-injections <patch>), --target-file <the
       compacted plugin> (checked before a dependent is updated; --data serves
       too), --force-identity, --force-possible, --map-doc, --no-map-doc
-      (skqeedit ops: apply-map).
+      (skqeedit ops: apply-map). compact-light and renumber (--start <hex>)
+      take the same options but --target-file; renumber takes no
+      --accept-injections. With --load-order and --data but no --dependents,
+      the result lists the plugins that have the renumbered one as a master
+      (dependents_not_updated): they still point at the old IDs.
+  skqeedit list-dependents <plugin> --load-order <plugins.txt> [--data <folder>]
+      Read-only. The plugins of the load order that have <plugin> as a master
+      (--data defaults to the plugin's folder), with how many of their records
+      carry its index: overrides of its records, and injected ones.
   skqeedit show <plugin> [--form F]
       A record (default TES4): every value, its path, byte offset and size.
   skqeedit ops
       The ops and their arguments: set, add-sub, remove-sub, add-item,
       remove-item, add-record, copy-as-override, delete-record, add-master,
       clean-masters, sort-masters, set-flags, set-form-version, set-header,
-      apply-map, compact-light.
+      apply-map, compact-light, renumber.
       --data names the folder with the masters' files: add-master, sort-masters
       and copy-as-override place masters by the load order rules (the masters
       group first, every master before its dependents). --load-order orders the
@@ -1386,13 +1518,14 @@ int wmain(int argc, wchar_t** argv) {
     if (cmd == L"rebuild") return CmdRebuild(args);
     if (cmd == L"apply") return CmdApply(args);
     if (cmd == L"show") return CmdShow(args);
+    if (cmd == L"list-dependents") return CmdListDependents(args);
     if (cmd == L"ops") {
         puts(OpHelp());
         return 0;
     }
     for (const wchar_t* op : {L"set", L"add-sub", L"remove-sub", L"add-item", L"remove-item", L"add-record",
                               L"copy-as-override", L"delete-record", L"add-master", L"clean-masters", L"sort-masters",
-                              L"set-flags", L"set-form-version", L"set-header", L"apply-map", L"compact-light"}) {
+                              L"set-flags", L"set-form-version", L"set-header", L"apply-map", L"compact-light", L"renumber"}) {
         if (cmd == op) return CmdOneOp(cmd, args);
     }
     fprintf(stderr, "unknown command: %ls (try: skqeedit help)\n", cmd.c_str());

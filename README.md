@@ -453,6 +453,18 @@ in `src/edit/ops.h`, with undo, redo and structured results).
   patches of the load order inject into the plugin are not given out (unless that patch's injections are accepted),
   so an out-of-date patch can't land on one of its records. Refused when the records don't fit. The ESL flag is not
   set (use `set-header`). `NAVI` navmesh info entries keep their order.
+- **Renumbering from a start ID (`renumber --start <hex>`):** the plugin's own records take IDs from the start
+  up, for a full (not light) plugin too: N is the number of records it renumbers plus the IDs patches inject into it
+  (with `--dependents`). With `HEDR` 1.70 or no masters, records below 0x800 are left alone and not counted, and
+  the start must be 0x800 or more. Records already at start through start + N keep their IDs; the rest, lowest old
+  ID first, take the free IDs from the start upward. Refused when start + N - 1 would pass 0xFFFFFF (0xFFF for a
+  light plugin). Everything else is as `compact-light`: the same map document (map source `skqeedit renumber`),
+  `--dependents`, cells moved to their new block. The next object ID follows the last new ID (from 0x800 again
+  past 0xFFFFFF).
+- **Who depends on a plugin (`list-dependents`):** `skqeedit list-dependents X.esp --load-order plugins.txt
+  [--data <folder>]` lists the plugins of the load order that have it as a master, with how many of their records
+  carry its index (overrides of its records, and injected ones). A renumbering run with `--load-order` and `--data`
+  but without `--dependents` lists them too, as not updated.
 - **The map document is always written** (`--no-map-doc` skips it): `skqe-ESLification\<plugin>.json` and `.csv`
   beside the output plugin (`--map-doc <file>` puts it elsewhere), and the result says where. It holds the map with
   the size, time and CRC32 of the file before and after, and for each dependent updated its own before and after and
