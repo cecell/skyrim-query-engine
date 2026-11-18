@@ -1648,6 +1648,64 @@ void TestBlockOrder() {
     CHECK((blocks == std::vector<uint32_t>{0, 4, 5, 6, 7, 8, 9}));
 }
 
+void TestPersistentRegroup() {
+    // Interior: the reference moves between its cell's persistent (8) and temporary (9) groups.
+    Bytes in = SamplePlugin();
+    Fixture f(in);
+    OpResult r = f.ed->Apply(Op(R"({"op":"set-flags","form":"Test.esp:000802","set":"0x400"})"));
+    CHECK(r.ok);
+    auto groups = GroupsOf(f.Out(), 0x01000802);
+    CHECK(!groups.empty() && groups[0].first == 8 && groups[0].second == 0x01000801);
+    CHECK(groups.size() > 1 && groups[1].first == 6);
+    CHECK((FlagsOf(f.Out(), 0x01000802) & 0x400) != 0);
+    r = f.ed->Apply(Op(R"({"op":"set-flags","form":"Test.esp:000802","clear":"0x400"})"));
+    CHECK(r.ok);
+    groups = GroupsOf(f.Out(), 0x01000802);
+    CHECK(!groups.empty() && groups[0].first == 9);
+    CHECK(FlagsOf(f.Out(), 0x01000802) == 0);
+    {
+        // The emptied persistent group is gone.
+        Bytes o = f.Out();
+        std::string err;
+        auto d = Document::FromMemory(o.data(), o.size(), "Test.esp", &err);
+        const auto* found = d ? d->Find(0x01000802) : nullptr;
+        std::vector<const Node*> chain;
+        if (found) d->At((*found)[0], &chain);
+        CHECK(chain.size() >= 3 && chain[chain.size() - 3]->children.size() == 1);
+    }
+
+    // An override in an ESM-flagged plugin: its ONAM entry goes when it turns persistent, and comes back.
+    Bytes tes4 = Rec("TES4", 1, 0, Join({Sub("HEDR", Hedr(1.71f, 6, 0x800)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0)),
+                                         Sub("ONAM", U32Bytes(0x00012345)), Sub("INTV", U32Bytes(1))}));
+    Bytes refr = Join({Sub("NAME", U32Bytes(0x00000F00)), Sub("DATA", Bytes(24, 0))});
+    Bytes cell = Join({Sub("EDID", Str("Cell")), Sub("DATA", Bytes{1, 0})});
+    Bytes kids = Group(0x00000900, 6, Group(0x00000900, 9, Rec("REFR", 0, 0x00012345, refr)));
+    Bytes esm = Join({tes4, Group(Label("CELL"), 0, Group(4, 2, Group(0, 3, Join({Rec("CELL", 0, 0x00000900, cell), kids}))))});
+    Fixture g(esm, "Test.esm");
+    r = g.ed->Apply(Op(R"({"op":"set-flags","form":"Skyrim.esm:012345","set":"0x400"})"));
+    CHECK(r.ok);
+    CHECK(Tes4SigsOf(g.Out()) == "HEDR MAST DATA INTV");
+    CHECK(!GroupsOf(g.Out(), 0x00012345).empty() && GroupsOf(g.Out(), 0x00012345)[0].first == 8);
+    r = g.ed->Apply(Op(R"({"op":"set-flags","form":"Skyrim.esm:012345","clear":"0x400"})"));
+    CHECK(r.ok);
+    CHECK(Tes4SigsOf(g.Out()) == "HEDR MAST DATA ONAM INTV");
+    CHECK(!GroupsOf(g.Out(), 0x00012345).empty() && GroupsOf(g.Out(), 0x00012345)[0].first == 9);
+
+    // Exterior: the world's persistent cell is where it would go; refused, force sets the flag only.
+    Bytes wrld = Sub("EDID", Str("World"));
+    Bytes ext = Join({Rec("CELL", 0, 0x01000801, Sub("XCLC", Bytes(12, 0))),
+                      Group(0x01000801, 6, Group(0x01000801, 9, Rec("REFR", 0, 0x01000802, refr)))});
+    Bytes world = Join({Rec("WRLD", 0, 0x01000800, wrld), Group(0x01000800, 1, Group(0, 4, Group(0, 5, ext)))});
+    Bytes extIn = Join({Tes4WithSkyrim(), Group(Label("WRLD"), 0, world)});
+    Fixture h(extIn);
+    r = h.ed->Apply(Op(R"({"op":"set-flags","form":"Test.esp:000802","set":"0x400"})"));
+    CHECK(!r.ok && r.code == "bad_op");
+    CHECK(Same(h.Out(), extIn));
+    r = h.ed->Apply(Op(R"({"op":"set-flags","form":"Test.esp:000802","set":"0x400","force":true})"));
+    CHECK(r.ok && !r.warnings.empty());
+    CHECK(!GroupsOf(h.Out(), 0x01000802).empty() && GroupsOf(h.Out(), 0x01000802)[0].first == 9);
+}
+
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
@@ -1700,6 +1758,7 @@ int wmain(int argc, wchar_t** argv) {
     TestIdleCount();
     TestAddItemRefusals();
     TestBlockOrder();
+    TestPersistentRegroup();
     printf("%d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;
 }

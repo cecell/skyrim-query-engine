@@ -2669,11 +2669,60 @@ struct Editor::Impl {
             c->owned.reset();
         }
         SetU32(c.get(), 8, after);
-        PutRecord(path, c);
+        std::string rt = TypeOf(node);
+        if (IsPlacedType(rt) && ((before ^ after) & 0x400)) {
+            // Persistent placed references sit in their cell's persistent group (8), temporary ones in the
+            // temporary group (9); an override's ONAM entry follows (temporary ones only).
+            if (!MovePlaced(path, c, (after & 0x400) != 0, BoolOr(op, "force", false), formText)) return false;
+            if (!SyncOnam(rt, (after & 0x400) ? before : after, stored, (after & 0x400) == 0)) return false;
+        } else {
+            PutRecord(path, c);
+        }
         char a[16], b[16];
         snprintf(a, sizeof(a), "%08X", before);
         snprintf(b, sizeof(b), "%08X", after);
         Changed(formText, "set-flags", "flags", a, b);
+        return true;
+    }
+
+    // A placed reference whose Persistent flag changed, into the group of its cell that matches: persistent (8)
+    // or temporary (9). Interior cells only: an exterior cell's persistent references live in the world's
+    // persistent cell, which is refused (force: the flag only, the record stays where it is).
+    bool MovePlaced(const Path& path, const NodePtr& rec, bool persistent, bool force, const std::string& formText) {
+        std::vector<const Node*> chain;
+        doc.At(path, &chain);
+        NodePtr keepAlive = doc.rootPtr();
+        const Node* g = chain.size() >= 2 ? chain[chain.size() - 2] : nullptr;
+        const Node* kids = chain.size() >= 3 ? chain[chain.size() - 3] : nullptr;
+        const Node* holder = chain.size() >= 4 ? chain[chain.size() - 4] : nullptr;
+        bool inCell = g && g->isGroup && (g->groupType() == 8 || g->groupType() == 9 || g->groupType() == 10) && kids && kids->isGroup &&
+                      kids->groupType() == 6;
+        if (!inCell) {
+            PutRecord(path, rec);
+            return true;
+        }
+        uint32_t want = persistent ? 8 : 9;
+        if (g->groupType() == want || (!persistent && g->groupType() == 10)) {
+            PutRecord(path, rec);
+            return true;
+        }
+        bool interior = holder && holder->isGroup && holder->groupType() == 3;
+        if (!interior) {
+            if (!force) {
+                return Fail("bad_op", formText + " is in an exterior cell: its persistent references live in the world's persistent cell, "
+                                                 "which set-flags does not move it to; force sets the flag only");
+            }
+            Warn(formText + ": the flag changed, the record stays in its group");
+            PutRecord(path, rec);
+            return true;
+        }
+        uint32_t cell = kids->groupLabel();
+        Path groupPath(path.begin(), path.end() - 1);
+        Path kidsPath(path.begin(), path.end() - 2);
+        doc.SetRoot(doc.Replaced(path, nullptr));
+        if (doc.At(groupPath)->children.empty()) doc.SetRoot(doc.Replaced(groupPath, nullptr));
+        Path target = ChildGroup(kidsPath, want, cell);
+        AppendRecord(target, rec);
         return true;
     }
 
