@@ -636,6 +636,7 @@ void TestVmadCorpus() {
         }
     }
     size_t total = 0, same = 0, parseFail = 0, differ = 0;
+    std::map<std::string, size_t> citcRule;  // per type: CITC agrees / disagrees with the conditions after it
     std::map<std::string, size_t> why;
     for (size_t start = 0; start < list.size();) {
         size_t end = list.find(';', start);
@@ -659,6 +660,28 @@ void TestVmadCorpus() {
                 size_t size;
                 if (!Document::PlainBody(*c, &scratch, &body, &size)) continue;
                 ParsedBody pb = ParseBody(body, size);
+                {
+                    // CITC against the conditions that follow it, and records with conditions but no CITC.
+                    std::string rt = SigText(c->sig());
+                    bool anyCitc = false, anyCtda = false;
+                    for (size_t i = 0; i < pb.subs.size(); ++i) {
+                        std::string sg = SigText(pb.subs[i].sig);
+                        anyCtda = anyCtda || sg == "CTDA";
+                        if (sg != "CITC" || pb.subs[i].size < 4) continue;
+                        anyCitc = true;
+                        const uint8_t* q = pb.subs[i].data;
+                        uint32_t n = 0, v = static_cast<uint32_t>(q[0] | q[1] << 8 | q[2] << 16) | static_cast<uint32_t>(q[3]) << 24;
+                        for (size_t j = i + 1; j < pb.subs.size(); ++j) {
+                            std::string t = SigText(pb.subs[j].sig);
+                            if (t != "CTDA" && t != "CIS1" && t != "CIS2") break;
+                            n += t == "CTDA";
+                        }
+                        ++citcRule[rt + (n == v ? " agrees" : " disagrees") + (v == 0 ? " (0)" : "")];
+                    }
+                    if (anyCtda && !anyCitc && (rt == "FACT" || rt == "MUST" || rt == "SMBN" || rt == "SMEN" || rt == "SMQN")) {
+                        ++citcRule[rt + " conditions without CITC"];
+                    }
+                }
                 for (const SubView& s : pb.subs) {
                     if (SigText(s.sig) != "VMAD") continue;
                     ++total;
@@ -680,6 +703,7 @@ void TestVmadCorpus() {
     }
     printf("VMAD corpus: %zu VMADs, %zu write back the same, %zu not read, %zu differ\n", total, same, parseFail, differ);
     for (const auto& w : why) printf("  %zu %s\n", w.second, w.first.c_str());
+    for (const auto& w : citcRule) printf("  CITC %s: %zu\n", w.first.c_str(), w.second);
     CHECK(differ == 0);
 }
 
