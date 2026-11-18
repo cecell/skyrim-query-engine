@@ -430,6 +430,94 @@ void TestRenumberKeepsOnamOrder() {
     CHECK(Tes4Sub(f.Out(), "ONAM") == onam);
 }
 
+// Files under `dir` (recursively) whose name holds a temp or backup marker of a save.
+size_t SaveLeftovers(const std::filesystem::path& dir) {
+    size_t n = 0;
+    std::error_code ec;
+    for (const auto& e : std::filesystem::recursive_directory_iterator(dir, ec)) {
+        std::wstring f = e.path().filename().wstring();
+        if (f.find(L".skqeedit.tmp") != std::wstring::npos || f.find(L".skqeedit.bak") != std::wstring::npos || f.find(L".skqeedit-tmp") != std::wstring::npos) ++n;
+    }
+    return n;
+}
+
+// H5: a save moves the plugin, its string tables and the map document into place as one. A read-only output with
+// overwrite: nothing replaced, nothing left behind. An output that can't be renamed over (held open) after the
+// tables were moved aside: every file is put back.
+void TestSaveIsAtomic() {
+    LocDir d(L"skqeedit_tests_i7_atomic");
+    WriteBytes(d.in / L"L.esp", LocPlugin());
+    d.Tables("L", "english", Table(0, {{1, "Ring"}, {2, "Book"}}), Table(1, {{3, "Desc"}}), Table(2, {}));
+    auto q = [](const std::filesystem::path& p) { return L"\"" + p.wstring() + L"\""; };
+    auto writeOps = [&](const char* name, const char* text) {
+        std::ofstream ops(d.in / name, std::ios::binary);
+        ops << text;
+    };
+    writeOps("ops1.json", R"([{"op":"change-formid","form":"L.esp:000802","objectId":"000900"},{"op":"set","form":"L.esp:000800","field":"FULL","value":"First"}])");
+    writeOps("ops2.json", R"([{"op":"change-formid","form":"L.esp:000802","objectId":"000900"},{"op":"set","form":"L.esp:000800","field":"FULL","value":"Second"}])");
+    writeOps("ops3.json", R"([{"op":"set","form":"L.esp:000800","field":"FULL","value":"Third"}])");
+    auto run = [&](const char* ops) {
+        return RunTool(L"apply " + q(d.in / L"L.esp") + L" --ops " + q(d.in / ops) + L" --out " + q(d.out / L"L.esp") + L" --overwrite");
+    };
+    CHECK(run("ops1.json") == 0);
+    const std::filesystem::path mapJson = d.out / L"skqe-ESLification" / L"L.esp.json", mapCsv = d.out / L"skqe-ESLification" / L"L.esp.csv";
+    std::vector<std::filesystem::path> files = {d.out / L"L.esp", d.out / L"Strings" / L"L_english.STRINGS", d.out / L"Strings" / L"L_english.DLSTRINGS",
+                                                d.out / L"Strings" / L"L_english.ILSTRINGS", mapJson, mapCsv};
+    std::vector<Bytes> before;
+    for (const auto& f : files) before.push_back(ReadBytes(f));
+    CHECK(!before[0].empty() && !before[4].empty() && !before[5].empty());
+    auto unchanged = [&] {
+        for (size_t i = 0; i < files.size(); ++i)
+            if (ReadBytes(files[i]) != before[i]) return false;
+        return true;
+    };
+    // Read-only plugin: exit 1, every file as it was, no new or leftover file.
+    SetFileAttributesW((d.out / L"L.esp").c_str(), FILE_ATTRIBUTE_READONLY);
+    CHECK(run("ops2.json") == 1);
+    CHECK(unchanged());
+    CHECK(SaveLeftovers(d.out) == 0);
+    SetFileAttributesW((d.out / L"L.esp").c_str(), FILE_ATTRIBUTE_NORMAL);
+    // The plugin held open (no delete sharing): the map document and tables are moved aside first, then the plugin
+    // can't be: all put back.
+    {
+        HANDLE h = CreateFileW((d.out / L"L.esp").c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+        CHECK(h != INVALID_HANDLE_VALUE);
+        CHECK(run("ops2.json") == 1);
+        CHECK(run("ops3.json") == 1);  // the plain save (no map document) too
+        if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+    }
+    CHECK(unchanged());
+    CHECK(SaveLeftovers(d.out) == 0);
+    // Free again: the second edit is saved, the map document keeps its place.
+    CHECK(run("ops2.json") == 0);
+    CHECK(ReadBytes(files[1]) == Table(0, {{1, "Second"}, {2, "Book"}}));
+    CHECK(SaveLeftovers(d.out) == 0);
+}
+
+// M10: list-dependents reads the game's whole load order: a Creation Club plugin listed only in Skyrim.ccc beside
+// the Data folder is found.
+void TestDependentsFromSkyrimCcc() {
+    auto temp = TestTemp() / L"skqeedit_i7_ccc";
+    std::error_code ec;
+    std::filesystem::remove_all(temp, ec);
+    auto data = temp / L"Data";
+    std::filesystem::create_directories(data);
+    WriteBytes(data / L"Test.esp", KywdTarget({{0x01005000, "K"}}));
+    Bytes dtes4 = Join({Sub("HEDR", Hedr(1.71f, 2, 0x801)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0)), Sub("MAST", Str("Test.esp")),
+                        Sub("DATA", Bytes(8, 0)), Sub("INTV", Bytes{1, 0, 0, 0})});
+    Bytes kw = Join({Sub("EDID", Str("K")), Sub("CNAM", Bytes{1, 0, 0, 0})});
+    WriteBytes(data / L"ccDep.esl", Join({Rec("TES4", 0x201, 0, dtes4), Group(Label("KYWD"), 0, Rec("KYWD", 0, 0x01005000, kw))}));
+    WriteBytes(data / L"Dep.esp", Join({Rec("TES4", 0, 0, dtes4), Group(Label("KYWD"), 0, Rec("KYWD", 0, 0x01005000, kw))}));
+    WriteText(temp / L"Skyrim.ccc", "ccDep.esl\r\nccNotInstalled.esm\r\n");
+    WriteText(temp / L"plugins.txt", "*Test.esp\n*Dep.esp\n");
+    Value v = RunJson(L"list-dependents " + Q(data / L"Test.esp") + L" --load-order " + Q(temp / L"plugins.txt"));
+    CHECK(OkOf(v));
+    const Value* d = v.Find("dependents");
+    CHECK(d && d->kind() == Value::Kind::List && d->Items().size() == 2);
+    if (d && d->Items().size() == 2) CHECK(StrAt(d->Items()[0], "plugin") == "ccDep.esl" && StrAt(d->Items()[1], "plugin") == "Dep.esp");
+    std::filesystem::remove_all(temp, ec);
+}
+
 void RunIntegration7Tests() {
     TestRunOnIndexInParam3();
     TestPackageInputNamedByCondition();
@@ -449,4 +537,6 @@ void RunIntegration7Tests() {
     TestRenumberKeepsDanglingIds();
     TestRenumberNextPastKept();
     TestRenumberKeepsOnamOrder();
+    TestSaveIsAtomic();
+    TestDependentsFromSkyrimCcc();
 }

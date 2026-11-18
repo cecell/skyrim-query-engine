@@ -511,8 +511,10 @@ bool MapDocConflict(const std::vector<OpResult>& results, const OutputArgs& o, s
 // a dependent gets its section added to the document (replacing an older section for the same plugin). The
 // document is read from mapDoc when that exists (and is of the same map: MapDocConflict), else from the map the op
 // read. `saved`: the file that holds the output's bytes now (it is moved to o.out after the map is written).
+// With `moves`, every document is written to temp files, listed in *moves (temp, final) for the caller to move into
+// place with the plugin (CommitFiles); without, straight to its place.
 bool WriteMapDocs(const std::vector<OpResult>& results, const std::wstring& input, const std::wstring& saved, const OutputArgs& o,
-                  std::string* error, std::wstring* written) {
+                  std::string* error, std::wstring* written, std::vector<std::pair<std::wstring, std::wstring>>* moves = nullptr) {
     // The map's own plugin: one document for every renumbering of it in this run.
     std::vector<OpResult> merged;
     for (const auto& r : results) {
@@ -576,7 +578,23 @@ bool WriteMapDocs(const std::vector<OpResult>& results, const std::wstring& inpu
             deps.push_back(std::move(d));
             std::sort(deps.begin(), deps.end(), [](const DependentSection& x, const DependentSection& y) { return Lower(x.plugin) < Lower(y.plugin); });
         }
-        if (!WriteMapDocument(docPath, docOut, error)) return false;
+        if (moves) {
+            std::filesystem::path base(docPath);
+            std::wstring bext = base.extension().wstring();
+            for (auto& c : bext) c = static_cast<wchar_t>(towlower(c));
+            if (bext == L".json" || bext == L".csv") base.replace_extension();
+            std::filesystem::path temp = base;
+            temp += L".skqeedit-tmp";
+            if (!WriteMapDocument(temp.wstring(), docOut, error)) return false;
+            for (const wchar_t* e : {L".json", L".csv"}) {
+                std::filesystem::path t = temp, f = base;
+                t += e;
+                f += e;
+                moves->emplace_back(t.wstring(), f.wstring());
+            }
+        } else if (!WriteMapDocument(docPath, docOut, error)) {
+            return false;
+        }
         std::filesystem::path shown(docPath);
         std::wstring shownExt = shown.extension().wstring();
         for (auto& c : shownExt) c = static_cast<wchar_t>(towlower(c));
@@ -657,8 +675,10 @@ bool RunOne(const std::wstring& plugin, const std::vector<skqe::Value>& ops, con
             so.stagedTables = &stagedTables;
             so.stagedNewFolder = &stagedFolder;
         }
+        std::vector<std::pair<std::wstring, std::wstring>> docMoves;
         auto dropStaged = [&] {
             for (const auto& t : stagedTables) DeleteFileW(t.first.c_str());
+            for (const auto& t : docMoves) DeleteFileW(t.first.c_str());
             DeleteFileW(staged.c_str());
             if (!stagedFolder.empty()) RemoveDirectoryW(stagedFolder.c_str());  // only while empty
         };
@@ -673,26 +693,21 @@ bool RunOne(const std::wstring& plugin, const std::vector<skqe::Value>& ops, con
             if (!s.editor->Save(o.out, so, &saveError)) {
                 ok = false;
             } else if (maps) {
-                if (!WriteMapDocs(r->results, plugin, staged, o, &saveError, &r->mapDoc)) {
+                if (!WriteMapDocs(r->results, plugin, staged, o, &saveError, &r->mapDoc, &docMoves)) {
                     ok = false;
                     dropStaged();
+                    r->mapDoc.clear();
                 } else {
-                    // The string tables, then the plugin.
-                    for (const auto& t : stagedTables) {
-                        if (ok && !MoveFileExW(t.first.c_str(), t.second.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-                            DWORD why2 = GetLastError();
-                            saveError = "the FormID map was written to " + Narrow(r->mapDoc) + ", but a string table could not be renamed into place (error " +
-                                        std::to_string(why2) + "): the plugin was not saved";
-                            ok = false;
-                        }
-                    }
-                    if (ok && !MoveFileExW(staged.c_str(), o.out.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-                        DWORD why2 = GetLastError();
-                        saveError = "the FormID map was written to " + Narrow(r->mapDoc) + ", but the output could not be renamed into place (error " +
-                                    std::to_string(why2) + "): the plugin was not saved";
+                    // The map document, the string tables and the plugin move into place as one: all, or none (an
+                    // existing map document, tables and plugin are left as they were).
+                    std::vector<std::pair<std::wstring, std::wstring>> moves = docMoves;
+                    moves.insert(moves.end(), stagedTables.begin(), stagedTables.end());
+                    std::error_code ec2;
+                    moves.emplace_back(staged, std::filesystem::absolute(o.out, ec2).wstring());
+                    std::string why2;
+                    if (!CommitFiles(moves, &why2)) {
+                        saveError = "nothing was saved (plugin, string tables and map document left as they were): " + why2;
                         ok = false;
-                    }
-                    if (!ok) {
                         dropStaged();
                         r->mapDoc.clear();
                     }
@@ -734,21 +749,37 @@ bool RunOne(const std::wstring& plugin, const std::vector<skqe::Value>& ops, con
 // order lists that are not in --data go to missing, ones that don't open to unreadable (with why).
 bool FindDependents(const OutputArgs& o, const std::string& target, std::vector<std::wstring>* out, std::vector<std::string>* missing,
                     std::vector<std::string>* unreadable, std::string* error) {
-    std::vector<std::string> names;
-    if (!skqe::edit::ReadLoadOrder(o.loadOrder, &names, error)) return false;
+    // The full load order, as the game (and skqe build-db) builds it: the five base masters, the Creation Club
+    // plugins in Skyrim.ccc (beside the Data folder) order, then plugins.txt. The base masters and Creation Club
+    // plugins that are not in --data are passed by silently (an install need not have them all); a plugins.txt line
+    // without its file is reported missing.
+    std::vector<std::string> listed;
+    if (!skqe::edit::ReadLoadOrder(o.loadOrder, &listed, error)) return false;
+    std::vector<std::pair<std::string, bool>> names;  // name, listed in plugins.txt
+    for (const char* b : {"Skyrim.esm", "Update.esm", "Dawnguard.esm", "HearthFires.esm", "Dragonborn.esm"}) names.emplace_back(b, false);
+    {
+        std::error_code ec;
+        std::filesystem::path ccc = std::filesystem::absolute(std::filesystem::path(o.data), ec).parent_path() / L"Skyrim.ccc";
+        std::vector<std::string> cc;
+        std::string ignored;
+        if (std::filesystem::exists(ccc, ec) && skqe::edit::ReadLoadOrder(ccc.wstring(), &cc, &ignored))
+            for (const auto& n : cc) names.emplace_back(n, false);
+    }
+    for (const auto& n : listed) names.emplace_back(n, true);
+    std::set<std::string> seen;
     std::string low = target;
     for (auto& c : low) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
-    for (const auto& n : names) {
+    for (const auto& [n, inPluginsTxt] : names) {
         std::string ln = n;
         for (auto& c : ln) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
-        if (ln == low) continue;
+        if (ln == low || !seen.insert(ln).second) continue;
         int k = MultiByteToWideChar(CP_UTF8, 0, n.c_str(), -1, nullptr, 0);
         std::wstring w(static_cast<size_t>(k > 0 ? k - 1 : 0), L'\0');
         MultiByteToWideChar(CP_UTF8, 0, n.c_str(), -1, w.data(), k);
         std::filesystem::path path = std::filesystem::path(o.data) / w;
         std::error_code ec;
         if (!std::filesystem::exists(path, ec)) {
-            missing->push_back(n);
+            if (inPluginsTxt) missing->push_back(n);
             continue;
         }
         std::string err;
@@ -1649,7 +1680,9 @@ was not asked to change as it was.
   skqeedit list-dependents <plugin> --load-order <plugins.txt> [--data <folder>]
       Read-only. The plugins of the load order that have <plugin> as a master
       (--data defaults to the plugin's folder), with how many of their records
-      carry its index: overrides of its records, and injected ones.
+      carry its index: overrides of its records, and injected ones. The load
+      order is the game's: the five base masters, Skyrim.ccc (beside the Data
+      folder), then plugins.txt.
   skqeedit check <plugin|folder>... [--data <masters folder>] [--json] [--csv out.csv] [--summary]
       Scan and advise: reads each plugin, changes nothing, and lists every
       finding with a code, a severity (error: the game or the Creation Kit

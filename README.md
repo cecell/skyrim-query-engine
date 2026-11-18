@@ -589,14 +589,17 @@ in `src/edit/ops.h`, with undo, redo and structured results).
   ID first, take the free IDs from the start upward. Refused when start + N - 1 would pass 0xFFFFFF (0xFFF for a
   light plugin). Everything else is as `compact-light`: the same map document (map source `skqeedit renumber`),
   `--dependents`, cells moved to their new block. The next object ID follows the last new ID (from 0x800 again
-  past 0xFFFFFF).
+  past 0xFFFFFF) and is past every own record the map keeps. An own object ID that references point at but no record
+  holds is never given out (renumbered, they would name the record that takes it).
 - **Who depends on a plugin (`list-dependents`):** `skqeedit list-dependents X.esp --load-order plugins.txt
   [--data <folder>]` lists the plugins of the load order that have it as a master, with how many of their records
-  carry its index (overrides of its records, and injected ones). A renumbering run with `--load-order` and `--data`
+  carry its index (overrides of its records, and injected ones). The load order is the game's: the five base masters,
+  the Creation Club plugins of `Skyrim.ccc` (beside the Data folder), then `plugins.txt`. A renumbering run with `--load-order` and `--data`
   but without `--dependents` lists them too, as not updated.
 - **The map document is always written** (`--no-map-doc` skips it): `skqe-ESLification\<plugin>.json` and `.csv`
-  beside the output plugin (`--map-doc <file>` puts it elsewhere), and the result says where. It is written before
-  the plugin is moved into place: when the map can't be written, no output plugin is left behind. It holds the map with
+  beside the output plugin (`--map-doc <file>` puts it elsewhere), and the result says where. The map document, the
+  string tables and the plugin move into place together: when any of them can't, none is replaced (an earlier map
+  document, tables and plugin stay as they were) and no output is left behind. It holds the map with
   the size, time and CRC32 of the file before and after, and for each dependent updated its own before and after and
   the part of the map it uses, and the anomalous patches with what they hold. Keep it and publish it with the plugin:
   it is what updates plugins made against the old IDs later. An existing document is added to only when it

@@ -7018,7 +7018,7 @@ struct Editor::Impl {
                 }
                 Warn(std::to_string(npc / 2) + " NPC_ (FaceGen), " + std::to_string(info) + " INFO (voice files)" + (seq ? " and QUST (the seq file)" : "") +
                      " renumbered: files named by the old IDs must be renamed" + (seq ? " and the seq file regenerated" : "") +
-                     "; skqeedit does not. Listed in files_to_rename and the map document.");
+                     "; skqeedit does not. Listed in files_to_rename (and in the map document, when one is written).");
             }
         }
         size_t n = isTarget ? renum.size() : applied->used.size();
@@ -7916,6 +7916,65 @@ bool CanWriteOutput(const std::wstring& path, bool overwrite, const std::vector<
     return true;
 }
 
+bool CommitFiles(const std::vector<std::pair<std::wstring, std::wstring>>& moves, std::string* error) {
+    auto narrow = [](const std::wstring& w) {
+        int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+        std::string s(static_cast<size_t>(std::max(n, 0)), '\0');
+        if (n > 0) WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), s.data(), n, nullptr, nullptr);
+        return s;
+    };
+    auto dropTemps = [&] {
+        for (const auto& m : moves) DeleteFileW(m.first.c_str());
+    };
+    // Every existing final must be replaceable before anything moves.
+    for (const auto& [temp, final_] : moves) {
+        DWORD attr = GetFileAttributesW(final_.c_str());
+        if (attr == INVALID_FILE_ATTRIBUTES) continue;
+        std::string why;
+        if (attr & FILE_ATTRIBUTE_DIRECTORY) why = "is a folder";
+        else if (attr & FILE_ATTRIBUTE_READONLY) why = "is read-only";
+        else {
+            HANDLE h = CreateFileW(final_.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                                   FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (h == INVALID_HANDLE_VALUE) why = "can't be written (error " + std::to_string(GetLastError()) + ")";
+            else CloseHandle(h);
+        }
+        if (!why.empty()) {
+            *error = narrow(final_) + " " + why + ": nothing was replaced";
+            dropTemps();
+            return false;
+        }
+    }
+    std::vector<std::pair<std::wstring, std::wstring>> backups;  // final, its backup
+    std::vector<std::wstring> placed;
+    auto rollback = [&] {
+        for (const auto& p : placed) DeleteFileW(p.c_str());
+        for (const auto& [final_, bak] : backups) MoveFileExW(bak.c_str(), final_.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+        dropTemps();
+    };
+    for (const auto& [temp, final_] : moves) {
+        if (GetFileAttributesW(final_.c_str()) == INVALID_FILE_ATTRIBUTES) continue;
+        std::wstring bak = final_ + L".skqeedit.bak";
+        DeleteFileW(bak.c_str());
+        if (!MoveFileExW(final_.c_str(), bak.c_str(), MOVEFILE_WRITE_THROUGH)) {
+            *error = narrow(final_) + " could not be moved aside (error " + std::to_string(GetLastError()) + "): nothing was replaced";
+            rollback();
+            return false;
+        }
+        backups.emplace_back(final_, bak);
+    }
+    for (const auto& [temp, final_] : moves) {
+        if (!MoveFileExW(temp.c_str(), final_.c_str(), MOVEFILE_WRITE_THROUGH)) {
+            *error = "cannot rename " + narrow(final_) + " into place (error " + std::to_string(GetLastError()) + "): every file was put back as it was";
+            rollback();
+            return false;
+        }
+        placed.push_back(final_);
+    }
+    for (const auto& b : backups) DeleteFileW(b.second.c_str());
+    return true;
+}
+
 bool Editor::Save(const std::wstring& path, const SaveOptions& opt, std::string* error) {
     // The Strings folder made here goes again when the save fails (only while it is empty: nothing else is touched).
     struct MadeFolder {
@@ -8069,20 +8128,12 @@ bool Editor::Save(const std::wstring& path, const SaveOptions& opt, std::string*
         return true;
     }
     // Renames, never a write into an old file: a hard link (Vortex) is
-    // replaced here rather than written through into Data. The tables first,
-    // then the plugin.
-    for (size_t i = 0; i < tables.size(); ++i) {
-        if (!MoveFileExW(temps[i].c_str(), tables[i].path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-            *error = "cannot rename a string table into place (error " + std::to_string(GetLastError()) + ")";
-            dropTemps();
-            return false;
-        }
-    }
-    if (!MoveFileExW(temp.c_str(), full.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        *error = "cannot rename the output into place (error " + std::to_string(GetLastError()) + ")";
-        DeleteFileW(temp.c_str());
-        return false;
-    }
+    // replaced here rather than written through into Data. The tables and the
+    // plugin move as one (CommitFiles): all of them, or none.
+    std::vector<std::pair<std::wstring, std::wstring>> moves;
+    for (size_t i = 0; i < tables.size(); ++i) moves.emplace_back(temps[i], tables[i].path);
+    moves.emplace_back(temp, full);
+    if (!CommitFiles(moves, error)) return false;
     madeFolder.keep = true;
     original_ = doc_->rootPtr();
     savedStrings_ = strings_;
