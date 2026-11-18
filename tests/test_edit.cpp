@@ -1847,6 +1847,178 @@ void TestDiffShowsVcBytes() {
     std::filesystem::remove_all(temp);
 }
 
+// ---- values: second pass ----------------------------------------------------
+
+void TestAddSubWithoutValue() {
+    // A structure added with no value gets the catalog's smallest layout, zero-filled, as add-sub with values does.
+    const uint32_t id = 0x01000800;
+    Bytes in = OneRecord("WEAP", Join({Sub("EDID", Str("Sword")), Sub("DATA", Bytes{25, 0, 0, 0, 0, 0, 0x40, 0x40, 7, 0})}));
+    Fixture f(in);
+    OpResult r = f.ed->Apply(Op(R"({"op":"add-sub","form":"Test.esp:000800","sig":"CRDT"})"));
+    CHECK(r.ok);
+    CHECK(BytesOf(f.Out(), id, "CRDT") == Bytes(16, 0));
+    CHECK(HasWarning(r, "left at zero"));
+    CHECK(!HasWarning(r, "do not fit"));
+    // The same size as add-sub with values.
+    Fixture g(in);
+    CHECK(g.ed->Apply(Op(R"({"op":"add-sub","form":"Test.esp:000800","sig":"CRDT","value":{"damage":3}})")).ok);
+    CHECK(BytesOf(g.Out(), id, "CRDT").size() == 16);
+    // A single value: its zero bytes (a FormID: NULL).
+    CHECK(f.ed->Apply(Op(R"({"op":"add-sub","form":"Test.esp:000800","sig":"ETYP"})")).ok);
+    CHECK(BytesOf(f.Out(), id, "ETYP") == Bytes(4, 0));
+    // raw stays exact, even when empty.
+    Fixture h(in);
+    CHECK(h.ed->Apply(Op(R"({"op":"add-sub","form":"Test.esp:000800","sig":"CRDT","raw":""})")).ok);
+    CHECK(BytesOf(h.Out(), id, "CRDT").empty());
+}
+
+void TestBoundValueSameLayout() {
+    // BOOK.DATA.flags bit 4 picks how teaches reads: other bits may change, a change of bit 4 is refused.
+    const uint32_t id = 0x01000800;
+    Bytes data{4, 0, 0, 0, 0x45, 0x23, 0x01, 0x00, 10, 0, 0, 0, 0, 0, 0x80, 0x3F};
+    Bytes in = OneRecord("BOOK", Join({Sub("EDID", Str("Tome")), Sub("DATA", data)}));
+    Fixture f(in);
+    OpResult r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"DATA.flags","value":5})"));
+    CHECK(r.ok);
+    Bytes want = data;
+    want[0] = 5;
+    CHECK(BytesOf(f.Out(), id, "DATA") == want);
+    Bytes mid = f.Out();
+    r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"DATA.flags","value":1})"));
+    CHECK(!r.ok && r.code == "layout_dependency");
+    CHECK(Same(f.Out(), mid));
+    r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"DATA.flags","value":1,"force":true})"));
+    CHECK(r.ok && !r.warnings.empty());
+    want[0] = 1;
+    CHECK(BytesOf(f.Out(), id, "DATA") == want);
+    // PLDT: type 0 and 1 both read a FormID (allowed); 5 reads a number (refused).
+    Bytes pldt{0, 0, 0, 0, 0x00, 0x08, 0x00, 0x00, 5, 0, 0, 0};
+    Bytes pin = Join({Rec("TES4", 0, 0, Join({Sub("HEDR", Hedr(1.71f, 2, 0x900))})),
+                      Group(Label("PACK"), 0, Rec("PACK", 0, 0x00000800, Join({Sub("EDID", Str("P")), Sub("PLDT", pldt)})))});
+    Fixture p(pin);
+    CHECK(p.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"PLDT.type","value":1})")).ok);
+    r = p.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"PLDT.type","value":5})"));
+    CHECK(!r.ok && r.code == "layout_dependency");
+}
+
+void TestSetFormIdChecks() {
+    // set of a FormID: the form must exist and be of a kind the field holds, as add-item checks a list item.
+    auto temp = std::filesystem::temp_directory_path() / L"skqeedit_tests_setfid";
+    std::filesystem::create_directories(temp);
+    {
+        Bytes master = Join({Rec("TES4", 1, 0, Sub("HEDR", Hedr(1.71f, 4, 0x905))),
+                             Group(Label("KYWD"), 0, Rec("KYWD", 0, 0x00000901, Sub("EDID", Str("Kw")))),
+                             Group(Label("EQUP"), 0, Join({Rec("EQUP", 0, 0x00000903, Sub("EDID", Str("Hand"))),
+                                                           Rec("EQUP", 0, 0x00000904, Sub("EDID", Str("Both")))})),
+                             Group(Label("MISC"), 0, Rec("MISC", 0, 0x00000905, Sub("EDID", Str("Gold"))))});
+        std::ofstream o(temp / L"Skyrim.esm", std::ios::binary);
+        o.write(reinterpret_cast<const char*>(master.data()), static_cast<std::streamsize>(master.size()));
+    }
+    const uint32_t id = 0x01000800;
+    Bytes cnto = Join({U32Bytes(0x00000905), U32Bytes(1)});
+    Bytes in = OneRecord("WEAP", Join({Sub("EDID", Str("Sword")), Sub("ETYP", U32Bytes(0x00000903)), Sub("DATA", Bytes{25, 0, 0, 0, 0, 0, 0x40, 0x40, 7, 0})}));
+    Fixture f(in);
+    // Own forms are checked always.
+    OpResult r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"ETYP","value":"Test.esp:000ABC"})"));
+    CHECK(!r.ok && r.code == "form_missing");
+    r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"ETYP","value":"Test.esp:000800"})"));
+    CHECK(!r.ok && r.code == "wrong_type");
+    // Without the data folder a master's form is written with a warning.
+    r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"ETYP","value":"Skyrim.esm:000901"})"));
+    CHECK(r.ok && HasWarning(r, "not checked"));
+    CHECK(f.ed->Undo());
+    f.ed->SetDataFolder(temp.wstring());
+    r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"ETYP","value":"Skyrim.esm:000901"})"));
+    CHECK(!r.ok && r.code == "wrong_type");
+    r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"ETYP","value":"Skyrim.esm:FFFFFE"})"));
+    CHECK(!r.ok && r.code == "form_missing");
+    r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"ETYP","value":"00000ABC"})"));
+    CHECK(!r.ok && r.code == "form_missing");
+    CHECK(Same(f.Out(), in));
+    r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"ETYP","value":"Skyrim.esm:000904"})"));
+    CHECK(r.ok && r.warnings.empty());
+    CHECK(BytesOf(f.Out(), id, "ETYP") == U32Bytes(0x00000904));
+    // NULL and raw bytes are not looked up.
+    CHECK(f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"ETYP","value":"raw:01090000"})")).ok);
+    CHECK(f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"ETYP","value":""})")).ok);
+    // add-sub with a value takes the same checks.
+    Fixture g(OneRecord("WEAP", Join({Sub("EDID", Str("Sword")), Sub("DATA", Bytes{25, 0, 0, 0, 0, 0, 0x40, 0x40, 7, 0})})));
+    g.ed->SetDataFolder(temp.wstring());
+    r = g.ed->Apply(Op(R"({"op":"add-sub","form":"Test.esp:000800","sig":"ETYP","value":"Skyrim.esm:000901"})"));
+    CHECK(!r.ok && r.code == "wrong_type");
+    CHECK(g.ed->Apply(Op(R"({"op":"add-sub","form":"Test.esp:000800","sig":"ETYP","value":"Skyrim.esm:000903"})")).ok);
+    // A container item: an inventory object.
+    Fixture c(OneRecord("CONT", Join({Sub("EDID", Str("Chest")), Sub("COCT", U32Bytes(1)), Sub("CNTO", cnto)})));
+    c.ed->SetDataFolder(temp.wstring());
+    r = c.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"CNTO[0][0]","value":"Skyrim.esm:000901"})"));
+    CHECK(!r.ok && r.code == "wrong_type");
+    r = c.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"CNTO[0][0]","value":"Skyrim.esm:000907"})"));
+    CHECK(!r.ok && r.code == "form_missing");
+    // The player's reference, Skyrim.esm:000014, is in no file: it exists (a reference, not an equip type).
+    r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"ETYP","value":"Skyrim.esm:000014"})"));
+    CHECK(!r.ok && r.code == "wrong_type");
+    // A record a later master adds under an earlier master's ID exists.
+    {
+        Bytes update = Join({Rec("TES4", 1, 0, Join({Sub("HEDR", Hedr(1.71f, 1, 0x800)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0))})),
+                             Group(Label("EQUP"), 0, Rec("EQUP", 0, 0x00000ABD, Sub("EDID", Str("Added"))))});
+        std::ofstream o(temp / L"Update.esm", std::ios::binary);
+        o.write(reinterpret_cast<const char*>(update.data()), static_cast<std::streamsize>(update.size()));
+    }
+    Bytes tes4two = Rec("TES4", 0, 0, Join({Sub("HEDR", Hedr(1.71f, 1, 0x801)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0)),
+                                            Sub("MAST", Str("Update.esm")), Sub("DATA", Bytes(8, 0))}));
+    Fixture u(Join({tes4two, Group(Label("WEAP"), 0, Rec("WEAP", 0, 0x02000800, Join({Sub("EDID", Str("Sword")), Sub("ETYP", U32Bytes(0x00000903))})))}));
+    u.ed->SetDataFolder(temp.wstring());
+    CHECK(u.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"ETYP","value":"Skyrim.esm:000ABD"})")).ok);
+    r = u.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"ETYP","value":"Skyrim.esm:000ABE"})"));
+    CHECK(!r.ok && r.code == "form_missing");
+    std::filesystem::remove_all(temp);
+}
+
+void TestEnumNames() {
+    // Enum names in any case; an unknown name lists the names.
+    const uint32_t id = 0x01000800;
+    Bytes in = OneRecord("APPA", Join({Sub("EDID", Str("Tool")), Sub("QUAL", U32Bytes(1))}));
+    Fixture f(in);
+    OpResult r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"QUAL","value":"expert"})"));
+    CHECK(r.ok);
+    CHECK(BytesOf(f.Out(), id, "QUAL") == U32Bytes(3));
+    CHECK(f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"QUAL","value":"MASTER"})")).ok);
+    CHECK(BytesOf(f.Out(), id, "QUAL") == U32Bytes(4));
+    r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"QUAL","value":"master"})"));
+    CHECK(r.ok && !r.changes.empty() && r.changes[0].what == "unchanged");
+    r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"QUAL","value":"Grandmaster"})"));
+    CHECK(!r.ok && r.code == "bad_value");
+    CHECK(r.message.find("Grandmaster") != std::string::npos && r.message.find("Journeyman") != std::string::npos);
+    CHECK(r.message.find("expected an integer") == std::string::npos);
+    // Numbers still work, named or not.
+    CHECK(f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"QUAL","value":7})")).ok);
+    CHECK(BytesOf(f.Out(), id, "QUAL") == U32Bytes(7));
+    Bytes glob = OneRecord("GLOB", Join({Sub("EDID", Str("G")), Sub("FNAM", Bytes{'f'}), Sub("FLTV", U32Bytes(0))}));
+    Fixture g(glob);
+    CHECK(g.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"FNAM","value":"short"})")).ok);
+    CHECK(BytesOf(g.Out(), id, "FNAM") == Bytes{'s'});
+}
+
+void TestColourComponent() {
+    // One component of a colour by its index, as in a list.
+    const uint32_t id = 0x00000900;
+    Bytes in = SamplePlugin();
+    Fixture f(in);
+    OpResult r = f.ed->Apply(Op(R"({"op":"set","form":"Skyrim.esm:000900","field":"CNAM[2]","value":9})"));
+    CHECK(r.ok);
+    CHECK(BytesOf(f.Out(), id, "CNAM") == (Bytes{1, 2, 9, 4}));
+    CHECK(f.ed->Apply(Op(R"({"op":"set","form":"Skyrim.esm:000900","field":"CNAM.[0]","value":200})")).ok);
+    CHECK(BytesOf(f.Out(), id, "CNAM") == (Bytes{200, 2, 9, 4}));
+    r = f.ed->Apply(Op(R"({"op":"set","form":"Skyrim.esm:000900","field":"CNAM[2]","value":9})"));
+    CHECK(r.ok && !r.changes.empty() && r.changes[0].what == "unchanged");
+    Bytes mid = f.Out();
+    r = f.ed->Apply(Op(R"({"op":"set","form":"Skyrim.esm:000900","field":"CNAM[4]","value":9})"));
+    CHECK(!r.ok && r.code == "not_found");
+    r = f.ed->Apply(Op(R"({"op":"set","form":"Skyrim.esm:000900","field":"CNAM[1]","value":256})"));
+    CHECK(!r.ok && r.code == "bad_value");
+    CHECK(Same(f.Out(), mid));
+}
+
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
@@ -1906,6 +2078,11 @@ int wmain(int argc, wchar_t** argv) {
     TestObjectIdExhaustion();
     TestDeletedCellIsPlain();
     TestDiffShowsVcBytes();
+    TestAddSubWithoutValue();
+    TestBoundValueSameLayout();
+    TestSetFormIdChecks();
+    TestEnumNames();
+    TestColourComponent();
     printf("%d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;
 }

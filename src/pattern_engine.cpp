@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <bitset>
+#include <cctype>
 #include <cmath>
 #include <cstring>
 
@@ -782,6 +783,12 @@ bool Fail(std::string* err, std::string why) {
     return false;
 }
 
+bool EqualsNoCase(const std::string& a, const std::string& b) {
+    return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](char x, char y) {
+               return std::tolower(static_cast<unsigned char>(x)) == std::tolower(static_cast<unsigned char>(y));
+           });
+}
+
 bool ToDouble(const Value& v, double* out) {
     switch (v.kind()) {
         case Value::Kind::Int: *out = static_cast<double>(v.AsInt()); return true;
@@ -1050,8 +1057,26 @@ bool EncodeLeaf(const Pattern& p, const Value& in, const uint8_t* cur, size_t cu
         case Prim::EnumU32: {
             int width = p.prim == Prim::EnumU8 ? 1 : p.prim == Prim::EnumU16 ? 2 : 4;
             if (in.IsString() && p.enumMap) {
+                // A name in its own spelling first, then in any case.
+                const std::string& name = in.AsString();
                 for (const auto& e : *p.enumMap)
-                    if (e.second == in.AsString()) return PutInt(Value::Str(e.first), width, false, out, err);
+                    if (e.second == name) return PutInt(Value::Str(e.first), width, false, out, err);
+                std::string match;
+                for (const auto& e : *p.enumMap) {
+                    if (!EqualsNoCase(e.second, name)) continue;
+                    if (!match.empty() && match != e.first) return Fail(err, name + " matches several names here: give the exact case");
+                    match = e.first;
+                }
+                if (!match.empty()) return PutInt(Value::Str(match), width, false, out, err);
+                int64_t number;
+                if (!ToInteger(in, &number)) {
+                    std::vector<std::pair<int64_t, std::string>> names;
+                    for (const auto& e : *p.enumMap) names.emplace_back(strtoll(e.first.c_str(), nullptr, 0), e.second);
+                    std::sort(names.begin(), names.end());
+                    std::string list;
+                    for (const auto& n : names) list += (list.empty() ? "" : ", ") + n.second;
+                    return Fail(err, "no name " + name + " here; the names are " + list + " (or give a number)");
+                }
             }
             return PutInt(in, width, false, out, err);
         }

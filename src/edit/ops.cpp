@@ -264,6 +264,33 @@ bool OnlyTargetChanged(const std::vector<SubView>& beforeSubs, const std::vector
     return true;
 }
 
+// Two leaves read the same kind of value: both a list's count, or the same leaf type.
+bool SameKind(const Pattern* a, const Pattern* b) {
+    if (!a || !b) return a == b;
+    return a == b || LeafTypeName(*a) == LeafTypeName(*b);
+}
+
+// Every subrecord reads with the same layout as before: the same values, at the same places, of the same
+// kinds (a union that picks another case can read other kinds where names and bytes agree).
+bool LayoutSame(const std::vector<SubTrace>& before, const std::vector<SubTrace>& after, std::string* why) {
+    if (before.size() != after.size()) {
+        *why = "the number of subrecords changed";
+        return false;
+    }
+    for (size_t i = 0; i < before.size(); ++i) {
+        const auto& a = before[i].leaves;
+        const auto& b = after[i].leaves;
+        bool same = before[i].decoded == after[i].decoded && a.size() == b.size();
+        for (size_t k = 0; same && k < a.size(); ++k)
+            same = a[k].path == b[k].path && a[k].offset == b[k].offset && a[k].size == b[k].size && SameKind(a[k].pattern, b[k].pattern);
+        if (!same) {
+            *why = "it picks another layout for the values that follow it";
+            return false;
+        }
+    }
+    return true;
+}
+
 // A field path: "DATA.damage", "CTDA[2].func_idx", "KWDA[0]", "EDID".
 struct FieldPath {
     Sig sig{};
@@ -835,6 +862,7 @@ struct Editor::Impl {
         if (!pat) return Fail("no_pattern", rt + "." + SigText(sig) + " has no pattern: give raw bytes");
         Value input = *val;
         if (!ResolveInput(*pat, &input)) return false;
+        if (!CheckFormTarget(rt, sig, "", *pat, input, *val)) return false;
         std::string err;
         if (!PatternIsLeaf(*pat)) return Fail("not_a_leaf", rt + "." + SigText(sig) + " has a structure: give raw bytes");
         if (!EncodeLeaf(*pat, input, nullptr, 0, e.localized_, out, &err)) return Fail("bad_value", err);
@@ -984,6 +1012,30 @@ struct Editor::Impl {
         if (!leaf && (val->kind() == Value::Kind::Map || val->kind() == Value::Kind::List)) {
             return SetEach(op, fieldText, *val);
         }
+        // One component of a colour, by its index as in a list: "CNAM[2]", "CNAM.[2]", "DATA.color[0]". The colour is
+        // one value, so the set is of the whole colour with that component replaced.
+        const Value* asked = val;
+        Value wholeColour;
+        if (!leaf && !inner.empty() && inner.back() == ']') {
+            size_t open = inner.rfind('[');
+            std::string base = inner.substr(0, open);
+            if (!base.empty() && base.back() == '.') base.pop_back();
+            std::string digits = inner.substr(open + 1, inner.size() - open - 2);
+            bool number = !digits.empty() && std::all_of(digits.begin(), digits.end(), [](char c) { return c >= '0' && c <= '9'; });
+            for (const TraceLeaf& l : st.leaves) {
+                if (!number || l.path != base || !l.pattern || LeafTypeName(*l.pattern).rfind("color_rgb", 0) != 0) continue;
+                if (l.value.kind() != Value::Kind::List) continue;
+                size_t index = static_cast<size_t>(std::strtoull(digits.c_str(), nullptr, 10));
+                if (digits.size() > 3 || index >= l.value.Items().size()) {
+                    return Fail("not_found", fieldText + ": the colour has " + std::to_string(l.value.Items().size()) + " components, [0] to [" +
+                                                 std::to_string(l.value.Items().size() - 1) + "]");
+                }
+                wholeColour = l.value;
+                wholeColour.Items()[index] = *val;
+                asked = &wholeColour;
+                leaf = &l;
+            }
+        }
         if (!leaf) {
             std::string names;
             size_t shown = 0;
@@ -994,9 +1046,9 @@ struct Editor::Impl {
             return Fail("not_found", "no value at " + fieldText + "; values here: " + names);
         }
         if (!leaf->pattern) return Fail("layout_dependency", fieldText + " is a list's length");
-        if (leaf->bound && !force) {
-            return Fail("layout_dependency", fieldText + ": later values in this subrecord depend on it; use raw on the whole subrecord, or force");
-        }
+        // A value later values depend on (a union's selector, a size) may change as long as the layout stays: checked
+        // after the write, below.
+        const bool bound = leaf->bound;
         for (const CatalogOpen::Row& r : e.data_->open.Overlapping(rt, sigText, leaf->offset, leaf->size)) {
             bool layout = r.correction == "SIZE_MISMATCH" || r.correction == "FIELD_SPLIT" ||
                           r.correction == "MISSING_FIELD" || r.correction == "REPEAT_WRONG";
@@ -1005,8 +1057,9 @@ struct Editor::Impl {
             }
             Warn(fieldText + ": open catalog row (" + r.correction + ")");
         }
-        Value input = *val;
+        Value input = *asked;
         if (!ResolveInput(*leaf->pattern, &input)) return false;
+        if (!CheckFormTarget(rt, fp.sig, leaf->path, *leaf->pattern, input, *val)) return false;
         const uint8_t* curBytes = b.subs[target].data + leaf->offset;
 
         // Asking for what it already shows changes nothing, even where the
@@ -1040,6 +1093,10 @@ struct Editor::Impl {
         auto afterTrace = TraceSubs(rt, node.formVersion(), e.localized_, b.subs, cat);
         std::string why;
         if (!afterTrace[target].decoded) return Fail("readback", fieldText + ": the subrecord no longer decodes");
+        if (bound && !LayoutSame(beforeTrace, afterTrace, &why)) {
+            if (!force) return Fail("layout_dependency", fieldText + ": " + why + "; use raw on the whole subrecord, or force");
+            Warn(fieldText + ": " + why);
+        }
         if (!OnlyTargetChanged(oldSubs, beforeTrace, b.subs, afterTrace, target, leafPath, &why)) {
             if (!force) return Fail("layout_dependency", fieldText + ": " + why + "; use raw on the whole subrecord, or force");
             Warn(fieldText + ": " + why);
@@ -1048,8 +1105,8 @@ struct Editor::Impl {
         for (const TraceLeaf& l : afterTrace[target].leaves) {
             if (l.path != leafPath) continue;
             afterJson = JsonOf(l.value);
-            if (!ReadsBackAs(l.value, input, *val)) {
-                return Fail("readback", fieldText + ": wrote " + JsonOf(*val) + " but it reads back as " + afterJson);
+            if (!ReadsBackAs(l.value, input, *asked)) {
+                return Fail("readback", fieldText + ": wrote " + JsonOf(*asked) + " but it reads back as " + afterJson);
             }
         }
         PutRecord(path, WithBody(node, b));
@@ -1090,11 +1147,12 @@ struct Editor::Impl {
             bool ascii = std::all_of(t.begin(), t.end(), [](char c) { return static_cast<unsigned char>(c) < 0x80; });
             if (ascii && shown.AsString().rfind("[", 0) != 0 && asked.AsString().find(':') == std::string::npos &&
                 t.rfind("0x", 0) != 0) {
-                // Text and enum names read back as written, unless a number was given for an enum.
+                // Text and enum names read back as written (an enum name in any case), unless a number was given
+                // for an enum.
                 char* end = nullptr;
                 strtod(t.c_str(), &end);
                 if (!t.empty() && *end == 0) return true;
-                return shown.AsString() == t;
+                return Lower(shown.AsString()) == Lower(t);
             }
         }
         return true;
@@ -1118,6 +1176,28 @@ struct Editor::Impl {
             const Pattern* pat = cat.Find(rt, SigText(sig));
             if (pat && !PatternIsLeaf(*pat)) return AddSubStructured(op, formText, sig, rt, node, b);
         }
+        if (!op.Find("value") && !op.Find("raw") && cat.Find(rt, SigText(sig))) {
+            // No value: the catalog's smallest layout, zero-filled, as add-sub with values makes it (a marker, or a
+            // list that may be empty, stays empty).
+            size_t at = 0;
+            if (!PlaceNew(rt, b, sig, op, &at)) return false;
+            std::vector<std::string> leftZero;
+            size_t n = SmallestLayout(rt, node, b, at, sig, {}, &leftZero);
+            if (n == SIZE_MAX) {
+                return Fail("not_found", rt + "." + SigText(sig) + ": no layout of the catalog reads from zero bytes; give values or raw bytes");
+            }
+            if (n > 0) {
+                Value zeros = op;
+                zeros.Set("raw", Value::Str(std::string(n * 2, '0')));
+                if (!OpAddSub(zeros)) return false;
+                if (!leftZero.empty()) {
+                    std::string names;
+                    for (const auto& z : leftZero) names += (names.empty() ? "" : ", ") + z;
+                    Warn(formText + " " + SigText(sig) + ": no value given, left at zero: " + names);
+                }
+                return true;
+            }
+        }
         Bytes bytes;
         if (!SubBytesFrom(rt, sig, op, &bytes)) return false;
         size_t at = 0;
@@ -1139,6 +1219,37 @@ struct Editor::Impl {
         return true;
     }
 
+    // The size of the smallest zero-filled subrecord, inserted at `at`, that decodes and holds every named value;
+    // the values it holds that are not named go to *leftZero. SIZE_MAX when no size up to 4096 bytes does.
+    size_t SmallestLayout(const std::string& rt, const Node& node, const OwnedBody& b, size_t at, const Sig& sig,
+                          const std::vector<std::string>& keys, std::vector<std::string>* leftZero) {
+        auto covers = [](const std::string& leafPath, const std::string& key) {
+            return leafPath == key || leafPath.rfind(key + ".", 0) == 0 || leafPath.rfind(key + "[", 0) == 0;
+        };
+        for (size_t n = 0; n <= 4096; ++n) {
+            OwnedBody trial = b;
+            trial.Insert(at, sig, Bytes(n, 0));
+            auto tr = TraceSubs(rt, node.formVersion(), e.localized_, trial.subs, cat);
+            if (!tr[at].decoded) continue;
+            bool all = true;
+            for (const auto& k : keys) {
+                bool any = false;
+                for (const TraceLeaf& l : tr[at].leaves)
+                    if (l.pattern && covers(l.path, k)) any = true;
+                all = all && any;
+            }
+            if (!all) continue;
+            for (const TraceLeaf& l : tr[at].leaves) {
+                if (!l.pattern || l.path.empty()) continue;
+                bool named = false;
+                for (const auto& k : keys) named = named || covers(l.path, k);
+                if (!named) leftZero->push_back(l.path);
+            }
+            return n;
+        }
+        return SIZE_MAX;
+    }
+
     // add-sub of a structure from named values: the smallest zero-filled subrecord in which every named value exists
     // (so a layout that depends on size, like BODT's 8 or 12 bytes, takes the one the values need), then one set per
     // value. Values not named stay zero and are listed in a warning.
@@ -1152,34 +1263,10 @@ struct Editor::Impl {
             for (size_t i = 0; i < val.Items().size(); ++i) keys.push_back("[" + std::to_string(i) + "]");
         }
         if (keys.empty()) return Fail("bad_value", SigText(sig) + ": an empty object sets nothing");
-        auto covers = [](const std::string& leafPath, const std::string& key) {
-            return leafPath == key || leafPath.rfind(key + ".", 0) == 0 || leafPath.rfind(key + "[", 0) == 0;
-        };
         size_t at = 0;
         if (!PlaceNew(rt, b, sig, op, &at)) return false;
-        size_t found = SIZE_MAX;
         std::vector<std::string> leftZero;
-        for (size_t n = 0; n <= 4096 && found == SIZE_MAX; ++n) {
-            OwnedBody trial = b;
-            trial.Insert(at, sig, Bytes(n, 0));
-            auto tr = TraceSubs(rt, node.formVersion(), e.localized_, trial.subs, cat);
-            if (!tr[at].decoded) continue;
-            bool all = true;
-            for (const auto& k : keys) {
-                bool any = false;
-                for (const TraceLeaf& l : tr[at].leaves)
-                    if (l.pattern && covers(l.path, k)) any = true;
-                all = all && any;
-            }
-            if (!all) continue;
-            found = n;
-            for (const TraceLeaf& l : tr[at].leaves) {
-                if (!l.pattern || l.path.empty()) continue;
-                bool named = false;
-                for (const auto& k : keys) named = named || covers(l.path, k);
-                if (!named) leftZero.push_back(l.path);
-            }
-        }
+        size_t found = SmallestLayout(rt, node, b, at, sig, keys, &leftZero);
         if (found == SIZE_MAX) {
             return Fail("not_found", rt + "." + SigText(sig) + ": no layout of the catalog has all of these values; give raw bytes");
         }
@@ -1283,30 +1370,87 @@ struct Editor::Impl {
         return true;
     }
 
-    // The record types a FormID list may hold, where the list is known: "RT.SIG" or "*.SIG".
-    static const std::vector<std::string>* ListItemTypes(const std::string& rt, const Sig& sig) {
+    // The record types a FormID field may hold, where the field is known: "RT.SIG" or "*.SIG" for a whole subrecord
+    // or a FormID list's items, "RT.SIG.path" for a value inside one ("[]" for any index). Each set holds at least
+    // every type the Bethesda plugins point at from that field.
+    static const std::vector<std::string>* FieldItemTypes(const std::string& rt, const Sig& sig, const std::string& leafPath) {
+        static const std::vector<std::string> kInventory = {"ALCH", "AMMO", "ARMO", "BOOK", "INGR", "KEYM",
+                                                            "LIGH", "LVLI", "MISC", "SCRL", "SLGM", "WEAP"};
         static const std::map<std::string, std::vector<std::string>> kTypes = {
-            {"*.KWDA", {"KYWD"}},            {"*.IDLA", {"IDLE"}},    {"NPC_.PKID", {"PACK"}},
-            {"OTFT.INAM", {"ARMO", "LVLI"}}, {"RACE.HNAM", {"HDPT"}}, {"RACE.ENAM", {"EYES"}},
-            {"CELL.XCLR", {"REGN"}},         {"EQUP.PNAM", {"EQUP"}}, {"DIAL.INOA", {"INFO"}},
-            {"DIAL.INOM", {"INFO"}},         {"FSTS.DATA", {"FSTP"}}, {"MUSC.TNAM", {"MUST"}},
-            {"MUST.SNAM", {"MUST"}},         {"COLL.CNAM", {"COLL"}}};
-        auto it = kTypes.find(rt + "." + SigText(sig));
-        if (it == kTypes.end()) it = kTypes.find("*." + SigText(sig));
-        return it == kTypes.end() ? nullptr : &it->second;
+            // FormID lists (add-item / remove-item, and set of one item)
+            {"*.KWDA", {"KYWD"}}, {"*.IDLA", {"IDLE"}}, {"NPC_.PKID", {"PACK"}}, {"OTFT.INAM", {"ARMO", "LVLI"}},
+            {"RACE.HNAM", {"HDPT"}}, {"RACE.ENAM", {"EYES"}}, {"CELL.XCLR", {"REGN"}}, {"EQUP.PNAM", {"EQUP"}},
+            {"DIAL.INOA", {"INFO"}}, {"DIAL.INOM", {"INFO"}}, {"FSTS.DATA", {"FSTP"}}, {"MUSC.TNAM", {"MUST"}},
+            {"MUST.SNAM", {"MUST"}}, {"COLL.CNAM", {"COLL"}},
+            // single FormIDs and values inside a subrecord
+            {"*.ETYP", {"EQUP"}}, {"*.EITM", {"ENCH"}}, {"*.BIDS", {"IPDS"}}, {"*.BAMT", {"MATT"}},
+            {"ARMO.RNAM", {"RACE"}}, {"ARMA.RNAM", {"RACE"}}, {"NPC_.RNAM", {"RACE"}},
+            {"ARMO.TNAM", {"ARMO"}}, {"ARMO.MODL", {"ARMA"}}, {"WEAP.CNAM", {"WEAP"}}, {"WEAP.INAM", {"IPDS"}},
+            {"ALCH.YNAM", {"SNDR"}}, {"ALCH.ZNAM", {"SNDR"}}, {"AMMO.YNAM", {"SNDR"}}, {"AMMO.ZNAM", {"SNDR"}},
+            {"ARMO.YNAM", {"SNDR"}}, {"ARMO.ZNAM", {"SNDR"}}, {"BOOK.YNAM", {"SNDR"}}, {"INGR.YNAM", {"SNDR"}},
+            {"INGR.ZNAM", {"SNDR"}}, {"KEYM.YNAM", {"SNDR"}}, {"KEYM.ZNAM", {"SNDR"}}, {"MISC.YNAM", {"SNDR"}},
+            {"MISC.ZNAM", {"SNDR"}}, {"WEAP.YNAM", {"SNDR"}}, {"WEAP.ZNAM", {"SNDR"}},
+            {"NPC_.CNAM", {"CLAS"}}, {"NPC_.VTCK", {"VTYP"}}, {"NPC_.TPLT", {"NPC_", "LVLN"}}, {"NPC_.HCLF", {"CLFM"}},
+            {"NPC_.DOFT", {"OTFT"}}, {"NPC_.SOFT", {"OTFT"}}, {"NPC_.ZNAM", {"CSTY"}}, {"NPC_.INAM", {"LVLI"}},
+            {"NPC_.WNAM", {"ARMO"}}, {"NPC_.ANAM", {"ARMO"}}, {"NPC_.FTST", {"TXST"}}, {"NPC_.CRIF", {"FACT"}},
+            {"NPC_.PNAM", {"HDPT"}},
+            {"BOOK.DATA.teaches", {"SPEL"}},
+            {"*.CNTO.[]", kInventory}, {"LVLI.LVLO.reference", kInventory},
+            {"LVLN.LVLO.reference", {"NPC_", "LVLN"}}, {"LVSP.LVLO.reference", {"SPEL", "LVSP"}}};
+        std::string norm;
+        for (size_t i = 0; i < leafPath.size(); ++i) {
+            norm.push_back(leafPath[i]);
+            if (leafPath[i] == '[') {
+                while (i + 1 < leafPath.size() && leafPath[i + 1] != ']') ++i;
+            }
+        }
+        std::string sigText = SigText(sig);
+        std::vector<std::string> keys;
+        if (!norm.empty()) keys = {rt + "." + sigText + "." + norm, "*." + sigText + "." + norm};
+        if (norm.empty() || norm == "[]") {
+            keys.push_back(rt + "." + sigText);
+            keys.push_back("*." + sigText);
+        }
+        for (const auto& k : keys)
+            if (auto it = kTypes.find(k); it != kTypes.end()) return &it->second;
+        return nullptr;
     }
 
-    // The record type of the form a stored FormID names: this plugin's own, or its master's read from the data
-    // folder. 1 found, 0 not there, -1 can't tell (no data folder, or the master's file can't be read).
-    int FormTypeOf(uint32_t stored, std::string* type) {
-        uint32_t h = stored >> 24;
-        if (h >= SelfIndex()) {
-            const auto* found = doc.Find(SelfIndex() << 24 | (stored & 0xFFFFFF));
-            if (!found || found->empty()) return 0;
-            *type = TypeOf(*doc.At((*found)[0]));
-            return 1;
+    // A form a FormID field is about to point at must exist, and be of a kind the field holds where that is known.
+    // A master's form is looked up in its file in the data folder; without one it is written with a warning.
+    bool CheckFormExists(uint32_t item, const std::vector<std::string>* allowed, const std::string& fieldName,
+                         const std::string& itemText) {
+        std::string type;
+        int there = FormTypeOf(item, &type);
+        std::string owner = FormKey(item).substr(0, FormKey(item).rfind(':'));
+        if (there == 0) return Fail("form_missing", itemText + ": " + owner + " has no record with that ID");
+        if (there < 0) {
+            Warn(itemText + ": not checked that it exists" + std::string(allowed ? " and is a " + allowed->front() : "") +
+                 " (" + owner + " is not in the data folder; give --data)");
+        } else if (allowed && std::find(allowed->begin(), allowed->end(), type) == allowed->end()) {
+            std::string list;
+            for (const auto& t : *allowed) list += (list.empty() ? "" : " or ") + t;
+            return Fail("wrong_type", itemText + " is a " + type + "; " + fieldName + " holds " + list);
         }
-        if (e.dataDir_.empty()) return -1;
+        return true;
+    }
+
+    // set / add-sub of one FormID value. NULL and raw: bytes are not looked up; nor is an index past the master
+    // list, which names no file.
+    bool CheckFormTarget(const std::string& rt, const Sig& sig, const std::string& leafPath, const Pattern& leaf,
+                         const Value& input, const Value& asked) {
+        if (!LeafIsFormId(leaf)) return true;
+        int64_t v;
+        if (!input.ToInt(&v) || v == 0) return true;
+        uint32_t stored = static_cast<uint32_t>(v);
+        if (stored >> 24 > SelfIndex()) return true;
+        std::string fieldName = rt + "." + SigText(sig) + (leafPath.empty() ? "" : leafPath[0] == '[' ? leafPath : "." + leafPath);
+        return CheckFormExists(stored, FieldItemTypes(rt, sig, leafPath), fieldName, asked.IsString() ? asked.AsString() : JsonOf(asked));
+    }
+
+    // A master's file in the data folder, opened once; null when there is no data folder or it can't be read.
+    Document* MasterDocument(uint32_t h) {
+        if (e.dataDir_.empty() || h >= e.masters_.size()) return nullptr;
         std::wstring path = e.dataDir_;
         if (path.back() != L'\\' && path.back() != L'/') path += L'\\';
         const std::string& name = e.masters_[h];
@@ -1314,21 +1458,57 @@ struct Editor::Impl {
         std::wstring w(static_cast<size_t>(std::max(n - 1, 0)), L'\0');
         MultiByteToWideChar(CP_UTF8, 0, name.c_str(), -1, w.data(), n);
         path += w;
-        Document* d = nullptr;
-        if (auto it = e.sources_.find(path); it != e.sources_.end()) {
-            d = it->second.get();
-        } else {
-            std::string why;
-            auto opened = Document::Open(path, &why);
-            if (!opened) return -1;
-            d = opened.get();
-            e.sources_[path] = std::move(opened);
+        if (auto it = e.sources_.find(path); it != e.sources_.end()) return it->second.get();
+        std::string why;
+        auto opened = Document::Open(path, &why);
+        if (!opened) return nullptr;
+        Document* d = opened.get();
+        e.sources_[path] = std::move(opened);
+        return d;
+    }
+
+    // The record type of the form a stored FormID names: this plugin's own, or its master's read from the data
+    // folder. 1 found, 0 not there, -1 can't tell (no data folder, or a master's file can't be read). A master's
+    // form missing from its own file may be a record a later master (or this plugin) adds under the master's ID;
+    // Skyrim.esm:000014 is the player's reference, which the game makes and no file holds.
+    int FormTypeOf(uint32_t stored, std::string* type) {
+        uint32_t h = stored >> 24, id = stored & 0xFFFFFF;
+        if (h >= SelfIndex()) {
+            const auto* found = doc.Find(SelfIndex() << 24 | id);
+            if (!found || found->empty()) return 0;
+            *type = TypeOf(*doc.At((*found)[0]));
+            return 1;
         }
-        uint32_t own = static_cast<uint32_t>(MastersOf(*d).size()) << 24 | (stored & 0xFFFFFF);
-        const auto* found = d->Find(own);
-        if (!found || found->empty()) return 0;
-        *type = TypeOf(*d->At((*found)[0]));
-        return 1;
+        if (id == 0x14 && Lower(e.masters_[h]) == "skyrim.esm") {
+            *type = "ACHR";
+            return 1;
+        }
+        if (const auto* found = doc.Find(stored); found && !found->empty()) {
+            *type = TypeOf(*doc.At((*found)[0]));
+            return 1;
+        }
+        bool unknown = false;
+        for (uint32_t m = h; m < SelfIndex(); ++m) {
+            Document* d = MasterDocument(m);
+            if (!d) {
+                unknown = true;
+                continue;
+            }
+            // The owner's index in that file's own master list (the owner's own file: its own index).
+            std::vector<std::string> masters = MastersOf(*d);
+            uint32_t index = static_cast<uint32_t>(masters.size());
+            if (m != h) {
+                index = UINT32_MAX;
+                for (size_t i = 0; i < masters.size(); ++i)
+                    if (Lower(masters[i]) == Lower(e.masters_[h])) index = static_cast<uint32_t>(i);
+                if (index == UINT32_MAX) continue;
+            }
+            const auto* found = d->Find(index << 24 | id);
+            if (!found || found->empty()) continue;
+            *type = TypeOf(*d->At((*found)[0]));
+            return 1;
+        }
+        return unknown ? -1 : 0;
     }
 
     // A FormID into / out of a pure FormID array, like KWDA.
@@ -1351,22 +1531,8 @@ struct Editor::Impl {
             return Fail("not_a_list", rt + "." + SigText(sig) + " is not a list of FormIDs" +
                                           std::string(pat && !PatternIsLeaf(*pat) ? " (its items are structures, or its length is fixed): use set or add-sub" : ""));
         }
-        if (add && item != 0) {
-            // The form must exist, and be of a kind the list holds.
-            std::string type;
-            int there = FormTypeOf(item, &type);
-            std::string owner = FormKey(item).substr(0, FormKey(item).rfind(':'));
-            if (there == 0) return Fail("form_missing", itemText + ": " + owner + " has no record with that ID");
-            const auto* allowed = ListItemTypes(rt, sig);
-            if (there < 0) {
-                Warn(itemText + ": not checked that it exists" + std::string(allowed ? " and is a " + allowed->front() : "") +
-                     " (" + owner + " is not in the data folder; give --data)");
-            } else if (allowed && std::find(allowed->begin(), allowed->end(), type) == allowed->end()) {
-                std::string list;
-                for (const auto& t : *allowed) list += (list.empty() ? "" : " or ") + t;
-                return Fail("wrong_type", itemText + " is a " + type + "; " + rt + "." + SigText(sig) + " holds " + list);
-            }
-        }
+        // The form must exist, and be of a kind the list holds.
+        if (add && item != 0 && !CheckFormExists(item, FieldItemTypes(rt, sig, ""), rt + "." + SigText(sig), itemText)) return false;
         OwnedBody b;
         if (!LoadBody(node, &b)) return false;
         std::vector<size_t> occ;
@@ -3697,12 +3863,18 @@ const char* OpHelp() {
       position. Each is set with all the checks of a single set; one failure
       stops the whole op.
       One value. Field paths are skqe's: DATA.damage, CTDA[2].func_idx, EDID, KWDA[0]
-      ("skqeedit show" lists every path of a record with its bytes). A FormID value
-      is Owner.esm:XXXXXX. Flags: a list of names, or {"add":[..],"remove":[..]}.
+      ("skqeedit show" lists every path of a record with its bytes); one
+      component of a colour: CNAM[2] (or CNAM.[2]). A FormID value is
+      Owner.esm:XXXXXX: the record must exist, and be of the kind the field
+      holds where that is known (form_missing, wrong_type); a master's form is
+      checked in its file in data (--data), else written with a warning. Enum
+      names in any case. Flags: a list of names, or {"add":[..],"remove":[..]}.
       Any value: "raw:<hex>" for exact bytes. Asking for the value it already
-      shows changes nothing. Refused: a value later data depends on, a catalog
-      row whose layout is in question, a list's count (KSIZ ...) while the list
-      is there; force accepts these. true / false only fit a bool value. EDID:
+      shows changes nothing. Refused: a change of a value later data depends on
+      that gives that data another layout (a union's key, a size; a change that
+      keeps the layout is made), a catalog row whose layout is in question, a
+      list's count (KSIZ ...) while the list is there; force accepts these.
+      true / false only fit a bool value. EDID:
       unique in the plugin (duplicate_edid), "" removes it, a GMST override's
       is refused (force).
   {"op":"set","form":F,"field":"DATA","raw":"0A0B..."}
@@ -3710,7 +3882,8 @@ const char* OpHelp() {
   {"op":"add-sub","form":F,"sig":"FULL","value":"Name"}   or "raw":"hex"
   {"op":"add-sub","form":F,"sig":"QNAM","value":{"Red":198,"Green":176,"Blue":168}}
       A structure from named values: the smallest layout that has them all,
-      values not given left at zero (listed in a warning).
+      values not given left at zero (listed in a warning). With no value nor
+      raw: the smallest layout, all zero (a marker stays empty).
       At its place in the Creation Kit's order (after the last one of its run,
       and after that item's followers), or "after"/"before":"SIG" ("after" an
       item: past its followers). Nothing else moves. A list's count follows
