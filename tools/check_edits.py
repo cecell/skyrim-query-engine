@@ -152,11 +152,12 @@ check("set a REFR position", daw,
       {"op": "set", "form": refr["form"], "field": "DATA.pos_x", "value": 123.5},
       forms=[refr["form"]], fields=["DATA"], extra=only_members(refr["form"], "DATA", {"pos_x"}))
 
-# Text in a localized plugin is a string ID.
+# Text in a localized plugin goes to its string tables; a copy without them beside it refuses text (the tables
+# are needed to write the text and keep every other entry).
 named = [w for w in export(daw, "WEAP", "FULL", 5) if w["fields"].get("FULL")]
 if named:
-    check("localized FULL refuses text", daw,
-          {"op": "set", "form": named[0]["form"], "field": "FULL", "value": "Text"}, expect_fail="bad_value")
+    check("localized FULL without its tables refuses text", daw,
+          {"op": "set", "form": named[0]["form"], "field": "FULL", "value": "Text"}, expect_fail="strings_missing")
 
 check("a master not listed is refused", daw,
       {"op": "set", "form": "Nope.esm:000800", "field": "EDID", "value": "x"}, expect_fail="master_missing")
@@ -239,27 +240,31 @@ def seed_patch(name, flags=0x80):
 
 
 patch = seed_patch("Patch.esp")
+# The corpus keeps no string tables beside its masters: a copy from a localized master is refused (strings_missing,
+# checked below), so the structural copies below are forced (text fields written empty); what they check is the
+# records, groups and FormIDs that come along.
+FORCE = {"force": True}
 sky = corpus("Skyrim.esm")
 w = export(sky, "WEAP", "EDID", 1)[0]
 check("localized source, plain target, no strings found: refused", seed_patch("Plain.esp", 0),
       {"op": "copy-as-override", "from": str(sky), "form": w["form"]}, expect_fail="strings_missing")
 check("copy a WEAP from Skyrim.esm", patch,
-      {"op": "copy-as-override", "from": str(sky), "form": w["form"]},
+      {"op": "copy-as-override", "from": str(sky), "form": w["form"], **FORCE},
       extra=copied(w["form"], "WEAP"))
 n = export(sky, "NPC_", "EDID", 1)[0]
 check("copy a compressed NPC_", patch,
-      {"op": "copy-as-override", "from": str(sky), "form": n["form"]},
+      {"op": "copy-as-override", "from": str(sky), "form": n["form"], **FORCE},
       extra=copied(n["form"], "NPC_"))
 r = export(sky, "REFR", "NAME", 1)[0]
 check("copy a REFR: its CELL and groups come along", patch,
-      {"op": "copy-as-override", "from": str(sky), "form": r["form"]},
+      {"op": "copy-as-override", "from": str(sky), "form": r["form"], **FORCE},
       extra=copied(r["form"], "REFR"))
 ld = export(sky, "ACHR", "NAME", 1)
 if ld:
-    check("copy an ACHR", patch, {"op": "copy-as-override", "from": str(sky), "form": ld[0]["form"]}, extra=copied(ld[0]["form"], "ACHR"))
+    check("copy an ACHR", patch, {"op": "copy-as-override", "from": str(sky), "form": ld[0]["form"], **FORCE}, extra=copied(ld[0]["form"], "ACHR"))
 i = export(sky, "INFO", "EDID", 1)
 if i:
-    check("copy an INFO: its DIAL comes along", patch, {"op": "copy-as-override", "from": str(sky), "form": i[0]["form"]}, extra=copied(i[0]["form"], "INFO"))
+    check("copy an INFO: its DIAL comes along", patch, {"op": "copy-as-override", "from": str(sky), "form": i[0]["form"], **FORCE}, extra=copied(i[0]["form"], "INFO"))
 
 
 # A record copied through differing master lists keeps its meaning: same decoded values as the source.
@@ -269,9 +274,18 @@ def compare_copy(source, form, typ):
         b_rec = export(out, typ, "*", 100000)
         a_map = {x["form"].lower(): x["fields"] for x in a_rec}
         probs = []
+
+        def no_text(fields):
+            # The forced copy writes text fields empty (no tables beside the source): every other value must match.
+            return {k: v for k, v in (fields or {}).items() if not (isinstance(v, str) and v.startswith("[LSTRING"))} if fields else fields
+
         for x in b_rec:
-            if x["form"].lower() == form.lower() and a_map.get(form.lower()) != x["fields"]:
-                probs.append(f"{form} reads differently after the copy")
+            if x["form"].lower() != form.lower():
+                continue
+            src = no_text(a_map.get(form.lower()))
+            got = {k: v for k, v in x["fields"].items() if k in (src or {})}
+            if src != got:
+                probs.append(f"{form} reads differently after the copy: " + ", ".join(sorted(k for k in src if src.get(k) != got.get(k)))[:200])
         if not any(x["form"].lower() == form.lower() for x in b_rec):
             probs.append(f"{form} not in the output")
         return probs
@@ -280,10 +294,11 @@ def compare_copy(source, form, typ):
 
 dg_npc = export(daw, "NPC_", "EDID", 1)[0]
 check("copy through different master lists: same values", patch,
-      [{"op": "copy-as-override", "from": str(daw), "form": dg_npc["form"]}],
+      [{"op": "copy-as-override", "from": str(daw), "form": dg_npc["form"], **FORCE}],
       extra=compare_copy(daw, dg_npc["form"], "NPC_"))
 
 # --- add-master, on real plugins of each size -------------------------------------
+# at "end": the master is not in the corpus, so it is appended without the load order placement (which needs its file).
 for name in ("ccvsvsse002-pets.esl",):
     p = corpus(name)
     before = export(p, "NPC_", "EDID,RNAM", 100000) + export(p, "REFR", "NAME,DATA", 100000)
@@ -294,7 +309,7 @@ for name in ("ccvsvsse002-pets.esl",):
             return ["records read differently after add-master"]
         return []
 
-    check(f"add-master on {name}: every record reads the same", p, {"op": "add-master", "name": "SkqeEditTest.esm", "force": True},
+    check(f"add-master on {name}: every record reads the same", p, {"op": "add-master", "name": "SkqeEditTest.esm", "at": "end", "force": True},
           extra=verify_master)
 
 for mod in a.mod:
