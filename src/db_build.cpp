@@ -1735,7 +1735,8 @@ bool ResolveCoed(Db& db, RowSink& sink, const std::vector<int>& failed, std::str
     }
     std::unordered_map<int64_t, std::string> types;
     {
-        Stmt q{db.Prepare("SELECT f.form_key, f.type FROM forms f JOIN coed_owner o ON o.owner_key = f.form_key ORDER BY f.plugin_no", error)};
+        Stmt q{db.Prepare("SELECT f.form_key, f.type FROM forms f JOIN coed_owner o ON o.owner_key = f.form_key "
+                          "LEFT JOIN plugins p ON p.plugin_no = f.plugin_no ORDER BY p.load_order, f.plugin_no", error)};
         if (!q.st) return false;
         while (sqlite3_step(q.st) == SQLITE_ROW)
             types[sqlite3_column_int64(q.st, 0)] = reinterpret_cast<const char*>(sqlite3_column_text(q.st, 1));

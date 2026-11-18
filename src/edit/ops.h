@@ -159,6 +159,9 @@ public:
     // String tables an op changed are written beside it, in <folder>\Strings    // as <plugin>_<language>.STRINGS / .DLSTRINGS / .ILSTRINGS (all three of
     // the language), under the same rules.
     bool Save(const std::wstring& path, const SaveOptions& opt, std::string* error);
+    // The record types read from masters for COED owners are kept for the run (every editor); a caller that
+    // rewrites a plugin file itself drops them with this (a Save does it on its own).
+    static void ForgetFileTypes();
     // The string table files Save would write for `path` (empty: none).
     std::vector<std::wstring> TableOutputs(const std::wstring& path) const;
 
