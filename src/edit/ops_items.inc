@@ -1,0 +1,410 @@
+    // --- what names a list item, kept true when remove-sub takes the item ----------------------
+    // Included inside Editor::Impl (ops.cpp). Checked on every record of the 80 Bethesda plugins:
+    //   QUST: a stage fragment names its stage by number (INDX) and its log entry by place in the stage (9,171 of
+    //         9,171); an alias entry names its alias by ID (ALST / ALLS; 3,745 of 3,745; IDs are no places in 1,017
+    //         quests). Removing a stage drops its fragments; a log entry drops its fragment and the later log
+    //         entries of the stage move up; an alias drops its alias entry.
+    //   PERK: a fragment is named by the entry's EPF3.fragment_index (25 of 25; 12 of them not the entry's place),
+    //         and those indexes run 0..n-1, one per fragment (18 of 18 perks). Removing an entry drops its fragment
+    //         and the higher indexes move down by one, in the fragments and in the other entries' EPF3.
+    //   SCEN: OnStart / OnCompletion fragments name a phase by place (801 of 801), Action fragments an action by its
+    //         INAM (7 of 7); every action's start and end phase is a place (16,561 of 16,561). Removing a phase that
+    //         an action starts or ends in is refused; otherwise its fragments go and later phases move down, in the
+    //         fragments and in the actions. Removing an action drops its Action fragments; an actor that an action
+    //         names is refused.
+    //   PACK: data input k is the k-th ANAM before XNAM, its ID the k-th UNAM there, PKCU.data_input_count counts
+    //         them (7,988 of 7,988); procedures name inputs by ID (PKC2); the procedure tree after XNAM is in
+    //         pre-order, a branch's PRCB counting its children (246 of 246). Removing an input takes its ID, its name
+    //         entry (UNAM BNAM PNAM) and one off the count; refused while a procedure names it or the package fills a
+    //         template's inputs. Removing a branch takes its subtree and one off its parent's count; the root is
+    //         refused.
+    // Refused with force: the edit is made as asked, the rest left as it is, with a warning.
+
+    struct ItemEdit {
+        std::string rt, formText;
+        uint32_t self = 0;  // the record's FormID as stored
+        bool force = false;
+        std::vector<size_t> alsoRemove;  // more subrecords that go with the item
+    };
+
+    // A refusal that force turns into a warning: false (refused), or true with the warning given and *forced set.
+    bool LinkRefused(const ItemEdit& x, const std::string& why, bool* forced) {
+        if (!x.force) return Fail("linked_subrecord", x.formText + ": " + why + "; force removes it anyway");
+        Warn(x.formText + ": " + why + " (forced; left as it is)");
+        *forced = true;
+        return true;
+    }
+
+    // The record's VMAD for an item removal. *at SIZE_MAX: none, or one that doesn't read and force (warned).
+    bool ItemVmad(const ItemEdit& x, const OwnedBody& b, size_t* at, vmad::Vmad* v) {
+        *at = SIZE_MAX;
+        size_t i = FindSub(b, "VMAD");
+        if (i == SIZE_MAX) return true;
+        const SubView& s = b.subs[i];
+        std::string why;
+        if (!vmad::Parse(x.rt, s.data, s.size, v, &why) || vmad::Write(*v) != Bytes(s.data, s.data + s.size)) {
+            if (why.empty()) why = "does not write back to the same bytes";
+            if (!x.force) return Fail("vmad_opaque", x.formText + " VMAD: " + why + "; its fragments may name what goes: force removes it anyway");
+            Warn(x.formText + " VMAD: " + why + "; its fragments were not looked at (forced)");
+            return true;
+        }
+        *at = i;
+        return true;
+    }
+
+    void PutVmad(OwnedBody& b, size_t at, const vmad::Vmad& v) {
+        Bytes now = vmad::Write(v);
+        const SubView& s = b.subs[at];
+        if (now != Bytes(s.data, s.data + s.size)) b.Replace(at, std::move(now));
+    }
+
+    void Renumber(OwnedBody& b, size_t i, size_t offset, int width, uint32_t value) {
+        Bytes raw(b.subs[i].data, b.subs[i].data + b.subs[i].size);
+        for (int k = 0; k < width; ++k) raw[offset + static_cast<size_t>(k)] = static_cast<uint8_t>(value >> (8 * k));
+        b.Replace(i, std::move(raw));
+    }
+
+    static uint32_t StageOf(const SubView& s) { return s.size == 2 ? s.data[0] : s.size >= 2 ? static_cast<uint32_t>(s.data[0] | s.data[1] << 8) : 0; }
+
+    // QUST: a stage (INDX) or one of its log entries (QSDT, log < 0: the whole stage).
+    bool QuestStageLinks(ItemEdit& x, OwnedBody& b, size_t stageAt, int64_t log) {
+        size_t at;
+        vmad::Vmad v;
+        if (!ItemVmad(x, b, &at, &v)) return false;
+        if (at == SIZE_MAX || !v.frag.present) return true;
+        uint32_t stage = StageOf(b.subs[stageAt]);
+        auto& q = v.frag.quest;
+        bool named = std::any_of(q.begin(), q.end(), [&](const vmad::QuestEntry& e) {
+            return (e.stageWord & 0xFFFF) == stage && (log < 0 || e.log >= static_cast<uint32_t>(log));
+        });
+        if (!named) return true;
+        for (size_t i = 0; i < b.subs.size(); ++i) {
+            if (i != stageAt && SigIs(b.subs[i].sig, "INDX") && StageOf(b.subs[i]) == stage) {
+                bool forced = false;
+                if (!LinkRefused(x, "two stages hold number " + std::to_string(stage) + ", so which one its VMAD fragments mean can't be told", &forced)) return false;
+                return true;
+            }
+        }
+        std::string gone;
+        for (size_t i = q.size(); i-- > 0;) {
+            if ((q[i].stageWord & 0xFFFF) != stage) continue;
+            if (log < 0 || q[i].log == static_cast<uint32_t>(log)) {
+                gone = q[i].fragment + (gone.empty() ? "" : " ") + gone;
+                q.erase(q.begin() + static_cast<std::ptrdiff_t>(i));
+            } else if (q[i].log > static_cast<uint32_t>(log)) {
+                --q[i].log;
+            }
+        }
+        PutVmad(b, at, v);
+        std::string field = "VMAD fragments of stage " + std::to_string(stage) + (log < 0 ? "" : " log " + std::to_string(log));
+        Changed(x.formText, "remove-sub", field, gone, log < 0 ? "" : "later log entries of the stage moved up");
+        return true;
+    }
+
+    // QUST: an alias (ALST / ALLS): its VMAD alias entry goes; properties that name it are listed.
+    bool QuestAliasLinks(ItemEdit& x, OwnedBody& b, size_t first) {
+        if (b.subs[first].size < 4) return true;
+        uint32_t id = U32(b.subs[first].data);
+        size_t at;
+        vmad::Vmad v;
+        if (!ItemVmad(x, b, &at, &v)) return false;
+        if (at == SIZE_MAX) return true;
+        auto names = [&](const Bytes& obj) {
+            uint32_t fid;
+            uint16_t alias, unused;
+            return vmad::ObjectOf(obj, v.format, &fid, &alias, &unused) && fid == x.self && alias == id;
+        };
+        size_t props = 0;
+        auto scan = [&](const std::vector<vmad::Script>& list) {
+            for (const auto& s : list)
+                for (const auto& p : s.props)
+                    if (vmad::ElementType(p.type) == vmad::kObject)
+                        for (const auto& item : p.items) props += names(item);
+        };
+        scan(v.scripts);
+        auto& al = v.frag.aliases;
+        size_t before = al.size();
+        al.erase(std::remove_if(al.begin(), al.end(), [&](const vmad::Alias& a) { return names(a.object); }), al.end());
+        for (const auto& a : al) scan(a.scripts);
+        if (al.size() != before) {
+            PutVmad(b, at, v);
+            Changed(x.formText, "remove-sub", "VMAD alias " + std::to_string(id), "its scripts", "");
+        }
+        if (props) {
+            Warn(x.formText + ": " + std::to_string(props) + (props == 1 ? " script property in its VMAD still names alias " : " script properties in its VMAD still name alias ") +
+                 std::to_string(id));
+        }
+        return true;
+    }
+
+    // PERK: an entry with a fragment (EPF3.fragment_index).
+    bool PerkEntryLinks(ItemEdit& x, OwnedBody& b, size_t first, size_t last) {
+        size_t own = SIZE_MAX;
+        for (size_t i = first; i < last; ++i)
+            if (SigIs(b.subs[i].sig, "EPF3") && b.subs[i].size >= 4) own = i;
+        if (own == SIZE_MAX) return true;
+        size_t at;
+        vmad::Vmad v;
+        if (!ItemVmad(x, b, &at, &v)) return false;
+        if (at == SIZE_MAX || !v.frag.present) return true;
+        uint32_t j = static_cast<uint32_t>(b.subs[own].data[2] | b.subs[own].data[3] << 8);
+        std::vector<size_t> others;
+        for (size_t i = 0; i < b.subs.size(); ++i) {
+            if ((i >= first && i < last) || !SigIs(b.subs[i].sig, "EPF3") || b.subs[i].size < 4) continue;
+            uint32_t k = static_cast<uint32_t>(b.subs[i].data[2] | b.subs[i].data[3] << 8);
+            if (k == j) {
+                bool forced = false;
+                return LinkRefused(x, "another entry names fragment " + std::to_string(j) + " too", &forced);
+            }
+            if (k > j) others.push_back(i);
+        }
+        auto& p = v.frag.perk;
+        std::string gone;
+        for (size_t i = p.size(); i-- > 0;) {
+            if (p[i].index == j) {
+                gone = p[i].fragment;
+                p.erase(p.begin() + static_cast<std::ptrdiff_t>(i));
+            } else if (p[i].index > j) {
+                --p[i].index;
+            }
+        }
+        for (size_t i : others) Renumber(b, i, 2, 2, static_cast<uint32_t>(b.subs[i].data[2] | b.subs[i].data[3] << 8) - 1);
+        PutVmad(b, at, v);
+        Changed(x.formText, "remove-sub", "VMAD perk fragment " + std::to_string(j), gone,
+                others.empty() ? "" : "higher fragment indexes moved down, in the fragments and the entries' EPF3");
+        return true;
+    }
+
+    // SCEN: the runs of a marker pair (HNAM .. HNAM, ANAM .. ANAM), [start, end).
+    static std::vector<std::pair<size_t, size_t>> PairRuns(const std::vector<SubView>& subs, const char* marker) {
+        std::vector<std::pair<size_t, size_t>> out;
+        size_t open = SIZE_MAX;
+        for (size_t i = 0; i < subs.size(); ++i) {
+            if (!SigIs(subs[i].sig, marker)) continue;
+            if (open == SIZE_MAX) {
+                open = i;
+            } else {
+                out.emplace_back(open, i + 1);
+                open = SIZE_MAX;
+            }
+        }
+        return out;
+    }
+    // An action's first subrecord `sig` in its run (SNAM: the start phase; ENAM: the end phase; INAM; ALID).
+    static size_t InAction(const std::vector<SubView>& subs, std::pair<size_t, size_t> run, const char* sig) {
+        for (size_t i = run.first + 1; i + 1 < run.second; ++i)
+            if (SigIs(subs[i].sig, sig) && subs[i].size >= 4) return i;
+        return SIZE_MAX;
+    }
+
+    bool ScenePhaseLinks(ItemEdit& x, OwnedBody& b, size_t first) {
+        uint32_t phase = 0;
+        for (size_t i = 0; i < first; ++i) phase += SigIs(b.subs[i].sig, "HNAM");
+        phase /= 2;
+        bool forced = false;
+        std::vector<size_t> later;
+        for (const auto& run : PairRuns(b.subs, "ANAM")) {
+            for (const char* sig : {"SNAM", "ENAM"}) {
+                size_t i = InAction(b.subs, run, sig);
+                if (i == SIZE_MAX) continue;
+                uint32_t p = U32(b.subs[i].data);
+                if (p == phase && !forced) {
+                    if (!LinkRefused(x, "an action starts or ends in phase " + std::to_string(phase), &forced)) return false;
+                }
+                if (p > phase) later.push_back(i);
+            }
+        }
+        size_t at;
+        vmad::Vmad v;
+        if (!ItemVmad(x, b, &at, &v)) return false;
+        for (size_t i : later) Renumber(b, i, 0, 4, U32(b.subs[i].data) - 1);
+        std::string gone;
+        if (at != SIZE_MAX && v.frag.present) {
+            auto& ph = v.frag.phases;
+            for (size_t i = ph.size(); i-- > 0;) {
+                if (ph[i].kind == 0) continue;  // an action's, by INAM
+                if (ph[i].index == phase) {
+                    gone = ph[i].fragment + (gone.empty() ? "" : " ") + gone;
+                    ph.erase(ph.begin() + static_cast<std::ptrdiff_t>(i));
+                } else if (ph[i].index > phase) {
+                    --ph[i].index;
+                }
+            }
+            PutVmad(b, at, v);
+        }
+        if (!later.empty() || !gone.empty()) {
+            Changed(x.formText, "remove-sub", "phase " + std::to_string(phase) + " links", gone, "later phases moved down in the actions and the VMAD fragments");
+        }
+        return true;
+    }
+
+    bool SceneActionLinks(ItemEdit& x, OwnedBody& b, size_t first, size_t last) {
+        size_t inam = InAction(b.subs, {first, last}, "INAM");
+        if (inam == SIZE_MAX) return true;
+        uint32_t index = U32(b.subs[inam].data);
+        size_t at;
+        vmad::Vmad v;
+        if (!ItemVmad(x, b, &at, &v)) return false;
+        if (at == SIZE_MAX || !v.frag.present) return true;
+        auto& ph = v.frag.phases;
+        std::string gone;
+        for (size_t i = ph.size(); i-- > 0;) {
+            if (ph[i].kind == 0 && ph[i].index == index) {
+                gone = ph[i].fragment + (gone.empty() ? "" : " ") + gone;
+                ph.erase(ph.begin() + static_cast<std::ptrdiff_t>(i));
+            }
+        }
+        if (gone.empty()) return true;
+        PutVmad(b, at, v);
+        Changed(x.formText, "remove-sub", "VMAD fragments of action " + std::to_string(index), gone, "");
+        return true;
+    }
+
+    bool SceneActorLinks(ItemEdit& x, OwnedBody& b, size_t first) {
+        auto runs = PairRuns(b.subs, "ANAM");
+        for (const auto& run : runs)
+            if (first > run.first && first < run.second) return true;  // an action's actor, not the scene's
+        if (b.subs[first].size < 4) return true;
+        uint32_t id = U32(b.subs[first].data);
+        for (const auto& run : runs) {
+            size_t i = InAction(b.subs, run, "ALID");
+            if (i != SIZE_MAX && U32(b.subs[i].data) == id) {
+                bool forced = false;
+                return LinkRefused(x, "an action names actor " + std::to_string(id), &forced);
+            }
+        }
+        return true;
+    }
+
+    // PACK: a data input (ANAM before XNAM), an input's ID alone (UNAM before XNAM), or a branch of the tree.
+    bool PackageLinks(ItemEdit& x, OwnedBody& b, size_t first, size_t last) {
+        size_t xnam = FindSub(b, "XNAM");
+        if (xnam == SIZE_MAX) return true;
+        bool forced = false;
+        if (first < xnam && SigIs(b.subs[first].sig, "UNAM")) {
+            return LinkRefused(x, "a UNAM before XNAM is a data input's ID: remove the input (its ANAM)", &forced);
+        }
+        if (!SigIs(b.subs[first].sig, "ANAM")) return true;
+        if (first < xnam) {
+            std::vector<size_t> inputs, ids;
+            for (size_t i = 0; i < xnam; ++i) {
+                if (SigIs(b.subs[i].sig, "ANAM")) inputs.push_back(i);
+                if (SigIs(b.subs[i].sig, "UNAM")) ids.push_back(i);
+            }
+            size_t k = static_cast<size_t>(std::find(inputs.begin(), inputs.end(), first) - inputs.begin());
+            size_t pkcu = FindSub(b, "PKCU");
+            if (ids.size() != inputs.size() || pkcu == SIZE_MAX || b.subs[pkcu].size != 12 || U32(b.subs[pkcu].data) != inputs.size() ||
+                b.subs[ids[k]].size != 1) {
+                return LinkRefused(x, "the data inputs, their IDs (UNAM) and PKCU's count don't agree here", &forced);
+            }
+            if (U32(b.subs[pkcu].data + 4) != 0) {
+                if (!LinkRefused(x, "the package fills its template's data inputs (PKCU)", &forced)) return false;
+            }
+            int8_t id = static_cast<int8_t>(b.subs[ids[k]].data[0]);
+            for (size_t i = xnam + 1; i < b.subs.size(); ++i) {
+                if (!SigIs(b.subs[i].sig, "PKC2")) continue;
+                for (size_t c = 0; c < b.subs[i].size; ++c) {
+                    if (static_cast<int8_t>(b.subs[i].data[c]) == id && !forced) {
+                        if (!LinkRefused(x, "a procedure uses data input " + std::to_string(id) + " (PKC2)", &forced)) return false;
+                    }
+                }
+            }
+            x.alsoRemove.push_back(ids[k]);
+            for (size_t i = xnam + 1; i < b.subs.size(); ++i) {
+                if (SigIs(b.subs[i].sig, "UNAM") && b.subs[i].size == 1 && static_cast<int8_t>(b.subs[i].data[0]) == id) {
+                    for (size_t j = i, end = BlockEnd(x.rt, b.subs, i); j < end; ++j) x.alsoRemove.push_back(j);
+                    break;
+                }
+            }
+            Renumber(b, pkcu, 0, 4, static_cast<uint32_t>(inputs.size() - 1));
+            Changed(x.formText, "remove-sub", "data input " + std::to_string(id), "", "its UNAM and name entry removed, PKCU count " + std::to_string(inputs.size() - 1));
+            return true;
+        }
+        // The procedure tree: branches in pre-order from XNAM on.
+        struct Branch {
+            size_t start, end, prcb;
+        };
+        std::vector<Branch> tree;
+        for (size_t j = xnam + 1; j < b.subs.size() && SigIs(b.subs[j].sig, "ANAM");) {
+            Branch br{j, BlockEnd(x.rt, b.subs, j), SIZE_MAX};
+            for (size_t i = br.start; i < br.end; ++i)
+                if (SigIs(b.subs[i].sig, "PRCB") && b.subs[i].size >= 4) br.prcb = i;
+            tree.push_back(br);
+            j = br.end;
+        }
+        std::vector<size_t> parent(tree.size(), SIZE_MAX), size(tree.size(), 1);
+        size_t pos = 0;
+        bool ok = true;
+        std::function<void(size_t)> walk = [&](size_t up) {
+            if (!ok || pos >= tree.size()) {
+                ok = false;
+                return;
+            }
+            size_t me = pos++;
+            parent[me] = up;
+            if (tree[me].prcb != SIZE_MAX) {
+                for (uint32_t c = U32(b.subs[tree[me].prcb].data); c-- > 0 && ok;) walk(me);
+            }
+            size[me] = pos - me;
+        };
+        walk(SIZE_MAX);
+        if (!ok || pos != tree.size()) return LinkRefused(x, "its procedure tree does not follow the branch counts (PRCB)", &forced);
+        size_t t = 0;
+        while (t < tree.size() && tree[t].start != first) ++t;
+        if (t == tree.size()) return true;
+        if (parent[t] == SIZE_MAX) {
+            if (!LinkRefused(x, "this is the procedure tree's root: the whole tree would go", &forced)) return false;
+        }
+        for (size_t n = t + 1; n < t + size[t]; ++n)
+            for (size_t i = tree[n].start; i < tree[n].end; ++i) x.alsoRemove.push_back(i);
+        if (parent[t] != SIZE_MAX) {
+            size_t pr = tree[parent[t]].prcb;
+            Renumber(b, pr, 0, 4, U32(b.subs[pr].data) - 1);
+        }
+        Changed(x.formText, "remove-sub", "procedure branch", std::to_string(size[t]) + " branch(es)", parent[t] == SIZE_MAX ? "" : "parent's PRCB count one less");
+        (void)last;
+        return true;
+    }
+
+    // Keeps what names the item at [first, last) of a record true, or refuses. May change other subrecords of b in
+    // place and adds subrecords that go with the item to x.alsoRemove.
+    bool ItemLinks(ItemEdit& x, OwnedBody& b, size_t first, size_t last) {
+        const Sig& s = b.subs[first].sig;
+        const std::string& rt = x.rt;
+        if (rt == "QUST") {
+            if (SigIs(s, "INDX")) return QuestStageLinks(x, b, first, -1);
+            if (SigIs(s, "QSDT")) {
+                size_t stage = SIZE_MAX;
+                int64_t log = 0;
+                for (size_t i = first; i-- > 0;) {
+                    if (SigIs(b.subs[i].sig, "INDX")) {
+                        stage = i;
+                        break;
+                    }
+                    if (SigIs(b.subs[i].sig, "QSDT")) ++log;
+                    if (SigIs(b.subs[i].sig, "QOBJ") || SigIs(b.subs[i].sig, "ANAM") || SigIs(b.subs[i].sig, "ALST") || SigIs(b.subs[i].sig, "ALLS")) break;
+                }
+                return stage == SIZE_MAX ? true : QuestStageLinks(x, b, stage, log);
+            }
+            if (SigIs(s, "ALST") || SigIs(s, "ALLS")) return QuestAliasLinks(x, b, first);
+        }
+        if (rt == "PERK" && SigIs(s, "PRKE")) return PerkEntryLinks(x, b, first, last);
+        if (rt == "SCEN") {
+            if (SigIs(s, "HNAM")) return ScenePhaseLinks(x, b, first);
+            if (SigIs(s, "ANAM")) return SceneActionLinks(x, b, first, last);
+            if (SigIs(s, "ALID")) return SceneActorLinks(x, b, first);
+        }
+        if (rt == "PACK") return PackageLinks(x, b, first, last);
+        return true;
+    }
+
+    // A closing marker of a pair (SCEN HNAM .. HNAM, ANAM .. ANAM): an odd occurrence.
+    static bool IsPairCloser(const std::string& rt, const std::vector<SubView>& subs, size_t i) {
+        for (const GroupItem& g : kGroupItems) {
+            if (!AppliesTo(g.rt, rt) || !SigIs(subs[i].sig, g.leader) || !g.end || std::strcmp(g.end, g.leader) != 0) continue;
+            size_t before = 0;
+            for (size_t k = 0; k < i; ++k) before += subs[k].sig == subs[i].sig;
+            return before % 2 == 1;
+        }
+        return false;
+    }

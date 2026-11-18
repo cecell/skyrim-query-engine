@@ -397,8 +397,21 @@ in `src/edit/ops.h`, with undo, redo and structured results).
   the CK's machine code), a new list item after the last one of its run; nothing already there moves. A list's
   count and followers come along (`KSIZ`, `COCT`, `SPCT`, `LLCT`, `PRKZ`, `IDLC`, an MGEF's `ESCE` in
   `DATA.counter_effect_count`, `CNTO`+`COED`, `CTDA`+`CIS1`,
-  an effect's `EFIT` and conditions, a furniture marker's parts, a faction rank, a quest stage, objective or alias, a
-  dialogue response, a perk entry...); a count that would overflow is refused.
+  an effect's `EFIT` and conditions, a furniture marker's parts, a faction rank, a quest stage, log entry, objective or
+  alias, a dialogue response, a perk entry, a scene's phases, actions and actors, a package's data inputs, procedure
+  branches and event blocks, a race's body and head parts, tints, tint presets and morphs...); a count that would
+  overflow is refused. A scene's phases and actions are marker pairs (`HNAM` .. `HNAM`, `ANAM` .. `ANAM`): the closing
+  marker is no item of its own.
+- **Removing a list item keeps what names it true**, or is refused (`linked_subrecord`; `force` removes the item and
+  leaves the rest): a quest stage's `VMAD` fragments go with it (fragments name a stage by number), a log entry's
+  fragment too and the stage's later log entries move up; an alias's `VMAD` alias entry goes (script properties that
+  still name the alias are a warning). A perk entry's fragment goes and the higher fragment indexes move down, in the
+  fragments and in the other entries' `EPF3`. A scene phase's fragments go and later phases move down, in the actions'
+  start / end phases and in the fragments; a phase an action starts or ends in is refused; an action's `Action`
+  fragments go; an actor an action names is refused. A package data input takes its ID (`UNAM`), its name entry and
+  one off `PKCU`'s count; refused while a procedure uses it (`PKC2`) or when the package fills a template's inputs. A
+  procedure branch takes its subtree and one off its parent's `PRCB` count; the root is refused. A `VMAD` that does
+  not read refuses these removals (`vmad_opaque`).
 - **Cells, worlds and references stay where the game looks for them.** A world has one cell per grid and one
   persistent cell (no grid, no `XCLC`), written before its blocks; blocks and sub-blocks are made in the order
   Bethesda's worlds have them (ascending unsigned label: x in the high word, y in the low word). `add-record` refuses a second cell at a

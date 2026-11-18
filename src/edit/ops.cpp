@@ -137,7 +137,7 @@ struct GroupItem {
     const char* rt;
     const char* leader;
     const char* end;  // null: members decide
-    const char* members[12];
+    const char* members[16];
 };
 const GroupItem kGroupItems[] = {
     // faction rank: number, male and female titles, insignia
@@ -152,7 +152,27 @@ const GroupItem kGroupItems[] = {
     // dialogue response: data, text, script notes, edits
     {"INFO", "TRDT", nullptr, {"NAM1", "NAM2", "NAM3"}},
     // perk entry: to its PRKF
-    {"PERK", "PRKE", "PRKF", {}}};
+    {"PERK", "PRKE", "PRKF", {}},
+    // quest log entry (inside a stage): flags, conditions, log text, next quest, old script data
+    {"QUST", "QSDT", nullptr, {"CTDA", "CIS1", "CIS2", "CNAM", "NAM0", "SCHR", "SCDA", "SCTX", "QNAM", "SCRO"}},
+    // scene phase and action: a marker pair (the first opens, the next one closes); actor: index, flags, behaviour
+    {"SCEN", "HNAM", "HNAM", {}},
+    {"SCEN", "ANAM", "ANAM", {}},
+    {"SCEN", "ALID", nullptr, {"LNAM", "DNAM"}},
+    // package data input (type, then its value) and procedure tree branch (type, conditions, branch count,
+    // procedure, flags, the inputs it uses, flag overrides): one leader, never followed by the other's members
+    {"PACK", "ANAM", nullptr, {"CNAM", "PLDT", "PTDA", "PDTO", "TPIC", "CITC", "CTDA", "CIS1", "CIS2", "PRCB", "PNAM", "FNAM", "PKC2", "PFO2", "PFOR"}},
+    // package data input name entry (ID, name, flags) and the on begin / end / change blocks
+    {"PACK", "UNAM", nullptr, {"BNAM", "PNAM"}},
+    {"PACK", "POBA", nullptr, {"INAM", "PDTO", "SCHR", "SCDA", "SCTX", "QNAM", "SCRO", "TNAM"}},
+    {"PACK", "POEA", nullptr, {"INAM", "PDTO", "SCHR", "SCDA", "SCTX", "QNAM", "SCRO", "TNAM"}},
+    {"PACK", "POCA", nullptr, {"INAM", "PDTO", "SCHR", "SCDA", "SCTX", "QNAM", "SCRO", "TNAM"}},
+    // race body / head part (index, then its model or head part), tint (index, file, preset, default, presets),
+    // tint preset (colour, value, index), morph (index, values)
+    {"RACE", "INDX", nullptr, {"HEAD", "MODL", "MODT", "MODS"}},
+    {"RACE", "TINI", nullptr, {"TINT", "TINP", "TIND", "TINC", "TINV", "TIRS"}},
+    {"RACE", "TINC", nullptr, {"TINV", "TIRS"}},
+    {"RACE", "MPAI", nullptr, {"MPAV"}}};
 
 // A list and the subrecord holding its length. rt null: in every record type.
 struct CountedList {
@@ -900,6 +920,12 @@ struct Editor::Impl {
         for (const GroupItem& g : kGroupItems) {
             if (!AppliesTo(g.rt, rt) || !SigIs(subs[i].sig, g.leader)) continue;
             if (g.end) {
+                if (std::strcmp(g.end, g.leader) == 0) {
+                    // A marker pair: a closing marker is an item's last subrecord, not the start of one.
+                    size_t before = 0;
+                    for (size_t k = 0; k < i; ++k) before += subs[k].sig == subs[i].sig;
+                    if (before % 2 == 1) return i + 1;
+                }
                 // To its end marker; one missing ends the item at the next leader (or the record's end).
                 while (j < subs.size() && !SigIs(subs[j].sig, g.end) && !SigIs(subs[j].sig, g.leader)) ++j;
                 if (j < subs.size() && SigIs(subs[j].sig, g.end)) ++j;
@@ -2421,21 +2447,33 @@ struct Editor::Impl {
             }
         }
         size_t first = occ[which];
+        if (IsPairCloser(rt, b.subs, first)) {
+            return Fail("bad_op", SigText(sig) + " occurrence " + std::to_string(which) + " closes the item that occurrence " + std::to_string(which - 1) +
+                                      " opens: remove that one");
+        }
         // A leader takes its followers along (an effect its conditions, a marker its parts).
         size_t last = BlockEnd(rt, b.subs, first);
-        if (FindSub(b, "VMAD") != SIZE_MAX &&
-            ((rt == "QUST" && (SigIs(sig, "INDX") || SigIs(sig, "ALST") || SigIs(sig, "ALLS"))) || (rt == "PERK" && SigIs(sig, "PRKE")))) {
-            Warn(SigText(sig) + " item removed; the VMAD's fragments and alias scripts are not changed with it (they may name it)");
-        }
+        std::string before = JsonText(HexOf(b.subs[first].data, b.subs[first].size));
+        std::vector<SubView> oldSubs = b.subs;
+        // What names the item (VMAD fragments, indexes, counts) follows it, or the removal is refused.
+        ItemEdit links;
+        links.rt = rt;
+        links.formText = formText;
+        links.self = stored;
+        links.force = force;
+        if (!ItemLinks(links, b, first, last)) return false;
+        std::vector<size_t> gone;
+        for (size_t i = first; i < last; ++i) gone.push_back(i);
+        gone.insert(gone.end(), links.alsoRemove.begin(), links.alsoRemove.end());
+        std::sort(gone.begin(), gone.end());
+        gone.erase(std::unique(gone.begin(), gone.end()), gone.end());
         std::string removed;
         std::vector<Sig> removedSigs;
-        for (size_t i = first; i < last; ++i) {
+        for (size_t i : gone) {
             removed += (removed.empty() ? "" : " ") + SigText(b.subs[i].sig);
             if (std::find(removedSigs.begin(), removedSigs.end(), b.subs[i].sig) == removedSigs.end()) removedSigs.push_back(b.subs[i].sig);
         }
-        std::string before = JsonText(HexOf(b.subs[first].data, b.subs[first].size));
-        std::vector<SubView> oldSubs = b.subs;
-        b.subs.erase(b.subs.begin() + first, b.subs.begin() + last);
+        for (size_t k = gone.size(); k-- > 0;) b.subs.erase(b.subs.begin() + static_cast<std::ptrdiff_t>(gone[k]));
         for (const Sig& s : removedSigs)
             if (!SyncCounts(rt, b, s)) return false;
         if (!KeepsCellPlace(path, oldSubs, b.subs, force, formText)) return false;
@@ -7029,6 +7067,7 @@ struct Editor::Impl {
 #include "edit/ops_conditions.inc"
 #include "edit/ops_scripts.inc"
 #include "edit/ops_clean.inc"
+#include "edit/ops_items.inc"
 
     bool Dispatch(const Value& op) {
         if (op.kind() != Value::Kind::Map) return Fail("bad_op", "an op is a JSON object");
@@ -8048,9 +8087,23 @@ const char* OpHelp() {
       Takes its followers along (CNTO+COED, CTDA+CIS1/2, MODL+MODT/MODS, an
       effect's EFIT and conditions, the parts of a FURN marker, HDPT extra
       part, REGN area, MESG button, AVIF perk node, DEBR model), and a list
-      item's whole run: FACT rank (RNAM), QUST stage (INDX), objective (QOBJ),
-      alias (ALST / ALLS to ALED), INFO response (TRDT), PERK entry (PRKE to
-      PRKF).
+      item's whole run: FACT rank (RNAM), QUST stage (INDX), log entry
+      (QSDT), objective (QOBJ), alias (ALST / ALLS to ALED), INFO response
+      (TRDT), PERK entry (PRKE to PRKF), SCEN phase (HNAM to HNAM), action
+      (ANAM to ANAM), actor (ALID), PACK data input or procedure branch
+      (ANAM), input name (UNAM), on begin / end / change (POBA, POEA, POCA),
+      RACE body or head part (INDX), tint (TINI), tint preset (TINC), morph
+      (MPAI). A closing marker (an odd HNAM / ANAM of a SCEN) is refused.
+      What names the item follows it: a quest stage's, log entry's or alias's
+      VMAD fragments / alias entry; a perk entry's fragment (EPF3 indexes
+      above it move down); a scene phase's fragments (later phases move down
+      in the actions and fragments) and an action's; a package input's ID,
+      name entry and PKCU count; a branch's subtree and its parent's PRCB
+      count. Refused (linked_subrecord; force does it and leaves the rest):
+      two stages with one number, two entries with one fragment, a phase an
+      action starts or ends in, an actor an action names, an input a
+      procedure uses or of a package with a template, the tree's root, a
+      UNAM input ID alone. A VMAD that does not read: vmad_opaque.
   {"op":"add-item","form":F,"sig":"KWDA","item":"Skyrim.esm:01E718"}, {"op":"remove-item",...}
       A FormID in or out of a list held in one subrecord (a FormID list, not
       structures or a fixed length: not_a_list); its count follows. The item

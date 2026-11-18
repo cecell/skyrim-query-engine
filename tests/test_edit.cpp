@@ -3066,11 +3066,11 @@ void TestGroupItemsRemoved() {
     r = p.ed->Apply(Op(R"({"op":"add-sub","form":"Test.esp:000800","sig":"PRKE","raw":"000000","after":"PRKE"})"));
     CHECK(r.ok);
     CHECK(SigsOf(p.Out(), id) == "EDID DATA PRKE DATA PRKF PRKE");
-    // With a VMAD (fragments may name the entry): said.
+    // With a VMAD that has no fragments: nothing names the entry, nothing else changes.
     Fixture pv(OneRecord("PERK", Join({Sub("EDID", Str("Perk")), Sub("VMAD", Bytes{5, 0, 2, 0, 0, 0}), Sub("DATA", Bytes(5, 0)), Sub("PRKE", Bytes{2, 0, 0}),
                                         Sub("DATA", Bytes{1, 2, 3}), Sub("PRKF", Bytes{})})));
     r = pv.ed->Apply(Op(R"({"op":"remove-sub","form":"Test.esp:000800","sig":"PRKE"})"));
-    CHECK(r.ok && HasWarning(r, "fragments"));
+    CHECK(r.ok && r.warnings.empty());
     CHECK(SigsOf(pv.Out(), id) == "EDID VMAD DATA");
 }
 
@@ -6997,6 +6997,7 @@ void TestCheckDamageFindings() {
 
 #include "test_vmad_ctda.inc"
 #include "test_clean.inc"
+#include "test_items6.inc"
 
 }  // namespace
 
@@ -7151,6 +7152,7 @@ int wmain(int argc, wchar_t** argv) {
     TestApplyMapOnCompactedTarget();
     TestCheckDamageFindings();
     RunCleanTests();
+    RunItems6Tests();
     RemoveTestTemp();
     printf("%d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;
