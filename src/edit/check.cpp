@@ -246,6 +246,9 @@ struct Checker {
             Editor::FormRef ref;
         };
         std::vector<std::vector<Finding>> per(recs.size());
+        // COED +4 that is a Global's FormID by the ops' rule (an NPC_ owner): judged with the other references, so
+        // INVALID_REF and the next object ID agree with what the ops (refresh-header, renumber ...) do with it.
+        const std::unordered_map<const Node*, std::vector<Editor::FormRef>> coedGlobals = ed.CoedGlobalRefs();
         unsigned threads = std::max(1u, std::thread::hardware_concurrency());
         std::vector<std::vector<Pending>> pending(threads);
         std::vector<std::vector<char>> usedBy(threads, std::vector<char>(self + 1, 0));
@@ -348,6 +351,7 @@ struct Checker {
                     ++unscanned[slot];
                     continue;
                 }
+                if (auto cg = coedGlobals.find(&n); cg != coedGlobals.end()) ids.insert(ids.end(), cg->second.begin(), cg->second.end());
                 size_t lowRefs = 0;
                 std::string firstLow, firstOwnLow;
                 size_t ownLowRefs = 0;

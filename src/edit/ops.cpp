@@ -2812,8 +2812,9 @@ struct Editor::Impl {
             return Fail("bad_op", "entry names the leveled-list entry a COED belongs to; it means nothing for " + rt + " " + SigText(sig) +
                                         " (give after / before with occurrence to place it)");
         }
-        // (an inner call of this op, for the bytes it settled on, was checked by the outer one)
-        if (!op.Find("_load_only_checked") && !CheckLoadOnly(rt, sig, op, formText)) return false;
+        // (an inner call of this op, for the bytes it settled on, was checked by the outer one: loadOnlyChecked_,
+        // which an op can't set)
+        if (!loadOnlyChecked_ && !CheckLoadOnly(rt, sig, op, formText)) return false;
         OwnedBody b;
         if (!LoadBody(node, &b)) return false;
         if (const Value* val = op.Find("value"); val && !op.Find("raw") &&
@@ -2838,7 +2839,7 @@ struct Editor::Impl {
             if (PatternIsLeaf(*pat) && (LeafTypeName(*pat) == "zstring" || (LeafTypeName(*pat) == "lstring" && !e.localized_))) {
                 Value nul = op;
                 nul.Set("raw", Value::Str("00"));
-                nul.Set("_load_only_checked", Value::Bool(true));
+                InnerStep checked(loadOnlyChecked_);
                 return OpAddSub(nul);
             }
             // No value: the catalog's smallest layout, zero-filled, as add-sub with values makes it (a marker, or a
@@ -2853,8 +2854,10 @@ struct Editor::Impl {
             if (n > 0) {
                 Value zeros = op;
                 zeros.Set("raw", Value::Str(std::string(n * 2, '0')));
-                zeros.Set("_load_only_checked", Value::Bool(true));
-                if (!OpAddSub(zeros)) return false;
+                {
+                    InnerStep checked(loadOnlyChecked_);
+                    if (!OpAddSub(zeros)) return false;
+                }
                 if (!leftZero.empty()) {
                     std::string names;
                     for (const auto& z : leftZero) names += (names.empty() ? "" : ", ") + z;
@@ -2979,7 +2982,7 @@ struct Editor::Impl {
         };
         {
             Inner inner(lvloInternal_);
-            zeros.Set("_load_only_checked", Value::Bool(true));
+            InnerStep checked(loadOnlyChecked_);
             if (!OpAddSub(zeros)) return false;
         }
         std::string field = SigText(sig);
@@ -4354,8 +4357,20 @@ struct Editor::Impl {
         if (t == "CELL" && StrOr(op, "parent", "").empty()) BumpIncc(+1);
         if (!RefreshHedr(newNext ? std::optional<uint32_t>(*newNext) : std::nullopt)) return false;
         // The broken-reference IDs AllocateId skips, kept current without a scan of the whole plugin: the new record
-        // holds its own ID now, and adds the own IDs it names that no record holds.
-        if (danglingCurrent) {
+        // holds its own ID now, and adds the own IDs it names that no record holds. A COED +4 is a Global's FormID
+        // only when its owner is an NPC_ (the ops' rule, through RemapTree), which FormIdsOf does not know: a new
+        // NPC_ (it can make an earlier COED's +4 a Global) or a new record with a COED whose +4 is not none drops
+        // the kept list, so the next AllocateId scans the whole plugin with that rule.
+        bool coedNamesOne = t == "NPC_";
+        for (const SubView& sv : b.subs) {
+            if (coedNamesOne) break;
+            if (SigIs(sv.sig, "COED") && sv.size >= kCoedGlobalOrRankOffset + 4 &&
+                !CoedSecondIsNone(U32(sv.data + kCoedGlobalOrRankOffset)))
+                coedNamesOne = true;
+        }
+        if (coedNamesOne) {
+            e.danglingRoot_.reset();
+        } else if (danglingCurrent) {
             e.dangling_.erase(id);
             std::vector<std::pair<Sig, uint32_t>> refs;
             const uint32_t lowest = (self == 0 || e.version_ < 1.705f) ? 0x800 : 0x001;
@@ -4752,6 +4767,45 @@ struct Editor::Impl {
     }
     // Forget the owner types (the lookup rules changed, e.g. coedTarget_ was set).
     void ResetCoedOwnerTypes() { coedRoot_.reset(); }
+
+    // Editor::CoedGlobalRefs: each record's COED whose +4 CoedSecondKind calls a Global, with the owner types above.
+    std::unordered_map<const Node*, std::vector<FormRef>> CoedGlobalRefs() {
+        const CoedTypes& types = CoedOwnerTypes();
+        std::unordered_map<const Node*, std::vector<FormRef>> out;
+        std::function<void(const Node&)> walk = [&](const Node& n) {
+            for (const auto& c : n.children) {
+                if (c->isGroup) {
+                    walk(*c);
+                    continue;
+                }
+                if (!cat.Find(SigText(c->sig()), "COED")) continue;
+                Bytes scratch;
+                const uint8_t* body;
+                size_t size;
+                if (!Document::PlainBody(*c, &scratch, &body, &size)) continue;
+                ParsedBody parsed = ParseBody(body, size);
+                if (parsed.issue != BodyIssue::None) continue;
+                for (const SubView& sv : parsed.subs) {
+                    if (!SigIs(sv.sig, "COED") || sv.size < kCoedGlobalOrRankOffset + 4) continue;
+                    const uint32_t owner = U32(sv.data + kCoedOwnerOffset);
+                    const uint32_t second = U32(sv.data + kCoedGlobalOrRankOffset);
+                    if (owner == 0 || CoedSecondIsNone(second)) continue;
+                    auto it = types.find(owner);
+                    const std::string type = it != types.end() && it->second.found == 1 ? it->second.type : std::string();
+                    if (CoedSecondKind(owner, type, second) != CoedSecond::Global) continue;
+                    FormRef r;
+                    r.sig = sv.sig;
+                    r.path = "global_variable_or_rank";
+                    r.value = second;
+                    r.typed = true;
+                    r.types = {"GLOB"};
+                    out[c.get()].push_back(std::move(r));
+                }
+            }
+        };
+        walk(doc.root());
+        return out;
+    }
 
     // The same for one record copied from `src` (whose FormIDs `toHere` turns into this plugin's): the source's own
     // record (or its override) first, else the owner as this plugin will store it.
@@ -8668,6 +8722,11 @@ bool RefsOfRecord(const Node& record, bool localized, const PatternCatalog& cat,
 
 bool Editor::FormRefsOf(const Node& record, std::vector<FormRef>* out) const {
     return RefsOfRecord(record, localized_, *data_->catalog, out);
+}
+
+std::unordered_map<const Node*, std::vector<Editor::FormRef>> Editor::CoedGlobalRefs() {
+    Impl im(*this);
+    return im.CoedGlobalRefs();
 }
 
 const std::vector<std::string>* Editor::FieldFormTypes(const std::string& recordType, const Sig& sig, const std::string& path) {

@@ -604,6 +604,16 @@
         return true;
     }
     int lvloInternal_ = 0;  // add-sub's own steps (a zero entry, then its values): judged once, at the end
+    // add-sub's own inner add-sub (the bytes it settled on): the load-only check was made by the outer call. A member,
+    // not an op key, so an op can't skip the check (only force does, with a warning).
+    int loadOnlyChecked_ = 0;
+    struct InnerStep {
+        int& n;
+        explicit InnerStep(int& c) : n(c) { ++n; }
+        ~InnerStep() { --n; }
+        InnerStep(const InnerStep&) = delete;
+        InnerStep& operator=(const InnerStep&) = delete;
+    };
 
     // A new leveled list's entries (add-record's subs) put in level order, each with its COED, entries of one level
     // in the order given. False when the entries are not one run (left as they are). *moved: the order changed.

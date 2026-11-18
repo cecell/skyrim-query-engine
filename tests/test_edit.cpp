@@ -7019,6 +7019,7 @@ void TestCheckDamageFindings() {
 #include "test_catalog_engine_data.inc"
 #include "test_integration8.inc"
 #include "test_integration8b.inc"
+#include "test_review317.inc"
 
 }  // namespace
 
@@ -7182,6 +7183,7 @@ int wmain(int argc, wchar_t** argv) {
     RunCatalogEngineDataTests();
     RunIntegration8Tests();
     RunIntegration8bTests();
+    RunReview317Tests();
     RemoveTestTemp();
     printf("%d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;

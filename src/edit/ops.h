@@ -200,6 +200,10 @@ public:
         std::vector<std::string> types;
     };
     bool FormRefsOf(const Node& record, std::vector<FormRef>* out) const;
+    // COED +4 values that are a Global's FormID by the ops' rule (the owner is an NPC_, found here, in a master or in
+    // the data folder; 0 and -1 are none), per record of this plugin: sig COED, path "global_variable_or_rank",
+    // typed GLOB. What FormRefsOf can't know (the catalog marks +4 as a number). Not thread-safe; call it once.
+    std::unordered_map<const Node*, std::vector<FormRef>> CoedGlobalRefs();
     // The record types a FormID field may hold where that is known (the table set, add-sub and add-item check
     // against); null when any type is taken.
     static const std::vector<std::string>* FieldFormTypes(const std::string& recordType, const Sig& sig, const std::string& path);
