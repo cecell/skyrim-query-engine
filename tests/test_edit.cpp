@@ -1278,6 +1278,81 @@ void TestRebuildEncode() {
     check("WEAP", "FULL", {0x21, 0x43, 0x65, 0x87}, true);
 }
 
+// ---- lists, counts and items of several subrecords ------------------------------
+
+Bytes U32Bytes(uint32_t v) {
+    Bytes b;
+    U32(&b, v);
+    return b;
+}
+
+Bytes Tes4WithSkyrim() {
+    return Rec("TES4", 0, 0, Join({Sub("HEDR", Hedr(1.71f, 2, 0x801)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0))}));
+}
+
+// A plugin with one record of its own, Test.esp:000800.
+Bytes OneRecord(const char* type, const Bytes& body, uint32_t flags = 0) {
+    return Join({Tes4WithSkyrim(), Group(Label(type), 0, Rec(type, flags, 0x01000800, body))});
+}
+
+// A record's subrecords in a written file: signature and bytes.
+std::vector<std::pair<std::string, Bytes>> SubsOf(const Bytes& file, uint32_t id) {
+    std::vector<std::pair<std::string, Bytes>> out;
+    std::string err;
+    auto d = Document::FromMemory(file.data(), file.size(), "Test.esp", &err);
+    if (!d) return out;
+    const auto* found = d->Find(id);
+    if (!found || found->empty()) return out;
+    const Node* n = d->At((*found)[0]);
+    Bytes scratch;
+    const uint8_t* body;
+    size_t size;
+    if (!Document::PlainBody(*n, &scratch, &body, &size)) return out;
+    ParsedBody p = ParseBody(body, size);
+    for (const SubView& s : p.subs) out.emplace_back(SigText(s.sig), Bytes(s.data, s.data + s.size));
+    return out;
+}
+
+std::string SigsOf(const Bytes& file, uint32_t id) {
+    std::string s;
+    for (const auto& sub : SubsOf(file, id)) s += (s.empty() ? "" : " ") + sub.first;
+    return s;
+}
+
+// The n-th occurrence of a subrecord, read as a little-endian number of its first bytes (up to 4).
+int64_t NumOf(const Bytes& file, uint32_t id, const char* sig, int nth = 0) {
+    for (const auto& sub : SubsOf(file, id)) {
+        if (sub.first != sig || nth-- > 0) continue;
+        uint32_t v = 0;
+        for (size_t i = 0; i < sub.second.size() && i < 4; ++i) v |= static_cast<uint32_t>(sub.second[i]) << (8 * i);
+        return v;
+    }
+    return -1;
+}
+
+Bytes BytesOf(const Bytes& file, uint32_t id, const char* sig, int nth = 0) {
+    for (const auto& sub : SubsOf(file, id))
+        if (sub.first == sig && nth-- == 0) return sub.second;
+    return {};
+}
+
+bool HasWarning(const OpResult& r, const char* text) {
+    for (const auto& w : r.warnings)
+        if (w.find(text) != std::string::npos) return true;
+    return false;
+}
+
+void TestBoolIsNoNumber() {
+    // true / false fit a bool value only; a number field refuses them and nothing changes.
+    Bytes in = SamplePlugin();
+    Fixture f(in);
+    OpResult r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"DATA.value","value":true})"));
+    CHECK(!r.ok && r.code == "bad_value");
+    r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"DATA.value","value":false})"));
+    CHECK(!r.ok && r.code == "bad_value");
+    CHECK(Same(f.Out(), in));
+}
+
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
@@ -1319,6 +1394,7 @@ int wmain(int argc, wchar_t** argv) {
     TestEncodeRoundTrip();
     TestRebuildEncode();
     TestSaveGuards();
+    TestBoolIsNoNumber();
     printf("%d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;
 }

@@ -891,6 +891,10 @@ bool EncodeLeaf(const Pattern& p, const Value& in, const uint8_t* cur, size_t cu
         if (!FromHex(in.AsString().substr(4), out)) return Fail(err, "raw: needs hex digits");
         return true;
     }
+    // true / false is a bool's value only: never 1 / 0 for a number, flags or a FormID.
+    if (in.kind() == Value::Kind::Bool && !(p.type == PType::Prim && p.prim == Prim::Bool)) {
+        return Fail(err, "true / false is only for a bool value; give a number");
+    }
     if (p.type == PType::Bytes) {
         if (!in.IsString() || !FromHex(in.AsString(), out)) return Fail(err, "expected hex digits");
         return true;
