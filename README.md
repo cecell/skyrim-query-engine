@@ -339,6 +339,25 @@ to pick a choice, `/sql` to see the SQL, `/csv` and `/json` for the whole
 answer, `/good` and `/bad` to mark an answer). Scripts use
 `skqe dbq "..." --db x.db --json` (no state).
 
+Teach it your own words at the prompt, in plain English or exactly with keys:
+
+```
+teach women = female                          a word for a word or value it knows
+draw a connection between "person", "actor" -> NPC_
+teach greatsword = type:WEAP kywd:WeapTypeGreatsword
+teach shieldmaidens = race:nord sex:female    (race: and sex: alone mean NPC_)
+teach iron gear = type:WEAP,ARMO material:iron
+teach pack = word:archive
+```
+
+Keys: `type:` (record codes or a type word), `kywd:` (`kywd:A,B` = A or B;
+`kywd:A kywd:B` = both), `name:` (name or editor ID contains; quote text with
+spaces), `sex:`, `race:`, `material:`, and `word:` on its own. Taught words are
+saved in `%LOCALAPPDATA%\skqe\dbq\taught.json` (edit or delete entries there
+to forget them). `/what <word>` (or `skqe dbq --what <word>`) shows what a
+word means to it, in the same `key:value` form, and whether it is built in or
+taught.
+
 Every question is saved, with how it was read, in
 `%LOCALAPPDATA%\skqe\dbq\history.jsonl`, so the wording can be tuned from
 real questions. Nothing leaves your PC. `skqe dbq --selftest` runs every

@@ -705,13 +705,14 @@ struct Engine::Impl {
         return false;
     }
 
-    // "WEAP|WeapTypeSword,X;name:cloak;sex:1" -> the noun's parts
-    static void ApplyTypeValue(const std::string& val, Noun* noun) {
-        noun->type = val.substr(0, val.find('|'));
-        if (val.find('|') == std::string::npos) return;
-        std::string rest = val.substr(val.find('|') + 1);
+    // A stored type value: "WEAP,ARMO|kw:A,B;kw:C;name:cloak;sex:1;race:nord;mat:iron".
+    // Before "|": the record types. Each ";" part is one condition (all must
+    // hold); commas inside a part mean any of. A part without "key:" is keywords.
+    static std::vector<std::pair<std::string, std::vector<std::string>>> TypeValueParts(const std::string& val) {
+        std::vector<std::pair<std::string, std::vector<std::string>>> out;
+        if (val.find('|') == std::string::npos) return out;
+        std::string rest = val.substr(val.find('|') + 1), cur;
         std::vector<std::string> segs;
-        std::string cur;
         for (char c : rest + ";") {
             if (c == ';') {
                 if (!Trim(cur).empty()) segs.push_back(Trim(cur));
@@ -734,7 +735,38 @@ struct Engine::Impl {
                     it += c;
                 }
             }
-            if (items.empty()) continue;
+            if (!items.empty()) out.push_back({key, items});
+        }
+        return out;
+    }
+
+    // A type value -> the noun's parts
+    void ApplyTypeValue(const std::string& val, Noun* noun) const {
+        noun->type = val.substr(0, val.find('|'));
+        for (const auto& [key, items] : TypeValueParts(val)) {
+            if (key == "race") {
+                std::vector<int64_t> ids;
+                for (const auto& r : items) {
+                    std::vector<int64_t> one;
+                    std::string label;
+                    if (RaceTerm(r, &one, &label)) ids.insert(ids.end(), one.begin(), one.end());
+                }
+                if (ids.empty()) ids.push_back(-1);  // no such race here: match nothing, not every race
+                noun->raceGroups.push_back(ids);
+                noun->labels.push_back("race " + Join(items, " or "));
+                continue;
+            }
+            if (key == "mat") {
+                std::vector<std::string> kws;
+                for (const auto& m : items) {
+                    auto it = materials.find(Lower(m));
+                    if (it != materials.end()) kws.insert(kws.end(), it->second.begin(), it->second.end());
+                }
+                if (kws.empty()) kws.push_back("<no such material>");
+                noun->kwGroups.push_back(kws);
+                noun->labels.push_back("material " + Join(items, " or "));
+                continue;
+            }
             if (key == "kw") {
                 noun->kwGroups.push_back(items);
                 noun->labels.push_back("keyword " + Join(items, " or "));
@@ -746,6 +778,249 @@ struct Engine::Impl {
                 noun->labels.push_back(items[0] == "1" ? "female" : "male");
             }
         }
+    }
+
+    // ------------------------------------------------------------ operators
+    // teach greatsword = type:WEAP kywd:WeapTypeGreatsword
+    //   type:WEAP,ARMO      record types (codes, or a type word I know)
+    //   kywd:A,B            has keyword A or B; repeat kywd: for "and"
+    //   name:"steel plate"  name or editor ID contains
+    //   sex:female  race:nord  material:iron
+    //   word:archive        another word for a word I know (not with the others)
+    struct Ops {
+        std::vector<std::string> types, names, races, mats;
+        std::vector<std::vector<std::string>> kws;
+        std::string sex, word;
+    };
+    static bool HasOps(const std::string& s) {
+        static const std::regex re(
+            "(^|\\s)(type|types|rt|kywd|keywords?|kw|name|edid|sex|races?|materials?|mat|word|synonym)\\s*:", std::regex::icase);
+        return std::regex_search(s, re);
+    }
+    static bool ParseOps(const std::string& s, Ops* ops, std::string* why) {
+        size_t i = 0;
+        while (i < s.size()) {
+            while (i < s.size() && isspace(static_cast<unsigned char>(s[i]))) ++i;
+            if (i >= s.size()) break;
+            size_t k = i;
+            while (i < s.size() && s[i] != ':' && !isspace(static_cast<unsigned char>(s[i]))) ++i;
+            std::string key = Lower(s.substr(k, i - k));
+            while (i < s.size() && isspace(static_cast<unsigned char>(s[i]))) ++i;
+            if (i >= s.size() || s[i] != ':') {
+                *why = "Expected key:value, got \"" + key + "\". Keys: type, kywd, name, sex, race, material, word.";
+                return false;
+            }
+            ++i;
+            while (i < s.size() && isspace(static_cast<unsigned char>(s[i]))) ++i;
+            std::string value;
+            while (i < s.size() && !isspace(static_cast<unsigned char>(s[i]))) {
+                if (s[i] == '"') {
+                    size_t end = s.find('"', i + 1);
+                    if (end == std::string::npos) end = s.size();
+                    value += s.substr(i + 1, end - i - 1);
+                    i = std::min(end + 1, s.size());
+                } else {
+                    value += s[i++];
+                }
+            }
+            if (value.find('|') != std::string::npos || value.find(';') != std::string::npos) {
+                *why = "A value can't contain | or ; (" + key + ":" + value + ").";
+                return false;
+            }
+            std::vector<std::string> items;
+            std::string cur;
+            for (char c : value + ",") {
+                if (c == ',') {
+                    if (!Trim(cur).empty()) items.push_back(Trim(cur));
+                    cur.clear();
+                } else {
+                    cur += c;
+                }
+            }
+            if (items.empty()) {
+                *why = key + ": has no value.";
+                return false;
+            }
+            if (key == "type" || key == "types" || key == "rt") ops->types.insert(ops->types.end(), items.begin(), items.end());
+            else if (key == "kywd" || key == "keyword" || key == "keywords" || key == "kw") ops->kws.push_back(items);
+            else if (key == "name" || key == "edid") ops->names.insert(ops->names.end(), items.begin(), items.end());
+            else if (key == "sex") ops->sex = items[0];
+            else if (key == "race" || key == "races") ops->races.insert(ops->races.end(), items.begin(), items.end());
+            else if (key == "material" || key == "materials" || key == "mat") ops->mats.insert(ops->mats.end(), items.begin(), items.end());
+            else if (key == "word" || key == "synonym") ops->word = value;
+            else {
+                *why = "Unknown key \"" + key + "\". Keys: type, kywd, name, sex, race, material, word.";
+                return false;
+            }
+        }
+        if (!ops->word.empty() && (!ops->types.empty() || !ops->kws.empty() || !ops->names.empty() || !ops->sex.empty() ||
+                                   !ops->races.empty() || !ops->mats.empty())) {
+            *why = "word: stands alone: it makes a word mean another word. Use type:, kywd:, ... without it.";
+            return false;
+        }
+        return true;
+    }
+
+    // A type value written as operators: "type:WEAP kywd:WeapTypeSword sex:female".
+    static std::string FormatOps(const std::string& val) {
+        auto quoted = [](const std::string& v) { return v.find(' ') != std::string::npos ? "\"" + v + "\"" : v; };
+        std::string out = "type:" + val.substr(0, val.find('|'));
+        for (const auto& [key, items] : TypeValueParts(val)) {
+            std::string k = key == "kw" ? "kywd" : key == "mat" ? "material" : key;
+            std::vector<std::string> shown = items;
+            if (key == "sex")
+                for (auto& s : shown) s = s == "1" ? "female" : s == "0" ? "male" : s;
+            out += " " + k + ":" + quoted(Join(shown, ","));
+        }
+        return out;
+    }
+
+    // Teaches the terms before "=" to mean the operators' record filter.
+    bool TeachOps(const std::string& lhs, const Ops& ops, std::string* message) {
+        std::vector<std::string> codes;
+        for (const auto& t : ops.types) {
+            std::string u = Upper(t);
+            if (recordCodes.count(u)) {
+                codes.push_back(u);
+                continue;
+            }
+            std::string tv = TypeLookup(t);
+            if (tv.empty()) {
+                *message = "No record type \"" + t + "\". Use a 4-letter code (WEAP, NPC_, ARMO...) or a type word I know.";
+                return true;
+            }
+            for (const auto& c : SplitWs(ReplaceAll(tv.substr(0, tv.find('|')), ",", " "))) codes.push_back(c);
+        }
+        if (codes.empty()) {
+            if (ops.sex.empty() && ops.races.empty()) {
+                *message = "Say which record type: type:WEAP (race: and sex: alone mean NPC_).";
+                return true;
+            }
+            codes.push_back("NPC_");
+        }
+        std::vector<std::string> uniq;
+        for (const auto& c : codes)
+            if (std::find(uniq.begin(), uniq.end(), c) == uniq.end()) uniq.push_back(c);
+        std::string sex;
+        if (!ops.sex.empty()) {
+            std::string ls = Lower(ops.sex);
+            if (ls == "1" || ls == "0") sex = ls;
+            else if (valueMaps.count("sex") && valueMaps.at("sex").count(ls)) sex = valueMaps.at("sex").at(ls);
+            else {
+                *message = "sex: is female or male (or a word I know for them), not \"" + ops.sex + "\".";
+                return true;
+            }
+        }
+        std::vector<std::string> warn;
+        if (hasPlugins)
+            for (const auto& g : ops.kws)
+                for (const auto& k : g)
+                    if (Scalar("SELECT 1 FROM forms WHERE type = 'KYWD' AND edid = ?1 LIMIT 1", {k}).empty())
+                        warn.push_back("no keyword " + k + " in this database");
+        for (const auto& r : ops.races) {
+            std::vector<int64_t> ids;
+            std::string label;
+            if (hasPlugins && !RaceTerm(r, &ids, &label)) warn.push_back("no race matches \"" + r + "\" in this database");
+        }
+        for (const auto& m : ops.mats)
+            if (hasPlugins && !materials.count(Lower(m))) warn.push_back("no material \"" + m + "\" in this database");
+        std::vector<std::string> segs;
+        for (const auto& g : ops.kws) segs.push_back("kw:" + Join(g, ","));
+        if (!ops.names.empty()) segs.push_back("name:" + Join(ops.names, ","));
+        if (!sex.empty()) segs.push_back("sex:" + sex);
+        if (!ops.races.empty()) segs.push_back("race:" + Join(ops.races, ","));
+        if (!ops.mats.empty()) segs.push_back("mat:" + Join(ops.mats, ","));
+        std::string val = Join(uniq, ",") + (segs.empty() ? "" : "|" + Join(segs, ";"));
+        std::vector<std::string> terms = SplitTerms(lhs), done;
+        if (terms.empty()) {
+            *message = "Nothing to teach: put the word(s) before the =.";
+            return true;
+        }
+        for (const auto& t : terms) {
+            types[t] = val;
+            TaughtSet("types", t, val);
+            maxTypeWords = std::max(maxTypeWords, SplitWs(t).size());
+            done.push_back("\"" + t + "\" = " + FormatOps(val));
+        }
+        RebuildTypeIndex();
+        resolveCache.clear();
+        SaveTaught();
+        *message = "Learned:\n    " + Join(done, "\n    ");
+        if (!warn.empty()) *message += "\n  Note: " + Join(warn, "; ");
+        *message += "\n  (saved in " + ToUtf8(StateDir()) + "\\taught.json)";
+        return true;
+    }
+
+    // ------------------------------------------------------------ /what
+    bool IsTaught(const char* group, const std::string& key, const std::string& sub = "") {
+        const Value* g = taught.Find(group);
+        if (g && !sub.empty()) g = g->Find(sub);
+        if (!g) return false;
+        for (const auto& [k, v] : g->Members())
+            if (k == key || (std::string(group) == "types" && TypeKey(k) == TypeKey(key))) return true;
+        return false;
+    }
+
+    // Everything a word or phrase means here, written the way it can be taught.
+    std::vector<std::string> What(const std::string& raw) {
+        std::string p = Trim(raw);
+        while (!p.empty() && (p.front() == '"' || p.front() == '\'')) p.erase(0, 1);
+        while (!p.empty() && (p.back() == '"' || p.back() == '\'')) p.pop_back();
+        std::vector<std::string> out;
+        if (p.empty()) {
+            out.push_back("/what <word or phrase>: what it means to me, e.g. /what greatsword");
+            return out;
+        }
+        const std::string lp = Lower(p);
+        if (stop.count(lp)) {  // "the", "of": nothing else to say (a race named "The ..." isn't it)
+            out.push_back("\"" + p + "\" is a filler word: I skip it");
+            return out;
+        }
+        auto tag = [](bool t) { return std::string(t ? "  (you taught it)" : "  (built in)"); };
+        std::string tv = TypeLookup(p);
+        if (!tv.empty()) out.push_back(p + " = " + FormatOps(tv) + tag(IsTaught("types", lp)));
+        if (recordCodes.count(Upper(p))) {
+            const std::string code = Upper(p);
+            std::vector<std::string> words;
+            for (const auto& [k, v] : types)
+                if (v == code || StartsWith(v, code + "|") || StartsWith(v, code + ",") || v.find("," + code) != std::string::npos)
+                    words.push_back(k);
+            std::string line = code + " is a record type";
+            if (!words.empty()) {
+                if (words.size() > 15) words.resize(15), words.push_back("...");
+                line += "; words for it: " + Join(words, ", ");
+            }
+            out.push_back(line);
+        }
+        auto c = canon.find(lp);
+        if (c != canon.end() && c->second != lp) out.push_back(p + " = word:" + c->second + tag(IsTaught("synonyms", lp)));
+        for (const auto& [kind, mp] : valueMaps) {
+            auto v = mp.find(lp);
+            if (v == mp.end()) continue;
+            std::string shown = kind == "sex" ? (v->second == "1" ? "female" : "male") : v->second;
+            out.push_back(p + " = " + kind + ":" + shown + tag(IsTaught("values", lp, kind)));
+        }
+        auto m = materials.find(lp);
+        if (m != materials.end()) out.push_back(p + " = material:" + p + "  (keywords " + Join(m->second, ", ") + "; from this database)");
+        std::vector<int64_t> rids;
+        std::string rlabel;
+        if (hasPlugins && RaceTerm(p, &rids, &rlabel)) out.push_back(p + " = race:" + p + "  (" + rlabel + ")");
+        const std::string cw = CanonWord(lp, false);
+        if (vocab.count(cw)) {
+            int n = 0;
+            for (const auto& f : families)
+                for (const auto& w : f.wordings)
+                    if ((" " + Lower(w) + " ").find(" " + cw + " ") != std::string::npos) {
+                        ++n;
+                        break;
+                    }
+            out.push_back("\"" + cw + "\" is a word my questions use" + (n ? " (" + std::to_string(n) + " of them: /list " + cw + ")" : ""));
+        }
+        if (out.empty()) {
+            out.push_back("I don't know \"" + p + "\" yet. Teach it, e.g.:");
+            out.push_back("  teach " + p + " = type:WEAP kywd:<keyword>      or  teach " + p + " = word:<a word I know>");
+        }
+        return out;
     }
 
     // One edit away from exactly one type word (and not a word we know otherwise).
@@ -844,6 +1119,17 @@ struct Engine::Impl {
         bool verb = std::regex_match(line, m, verbRe);
         if (!verb && !std::regex_match(line, m, bareRe)) return false;
         std::string lhs = m[1].str(), rhs = Trim(m[2].str());
+        if (HasOps(rhs)) {  // teach greatsword = type:WEAP kywd:WeapTypeGreatsword
+            Ops ops;
+            std::string why;
+            if (!ParseOps(rhs, &ops, &why)) {
+                *message = why;
+                return true;
+            }
+            if (ops.word.empty()) return TeachOps(lhs, ops, message);
+            rhs = ops.word;  // word:archive: a word for a word, as "teach bsa = archive"
+            verb = true;
+        }
         // "WEAP. Also associated keywords: A, B, C" / "WEAP + A" / "WEAP with keyword A"
         std::vector<std::string> keywordList;
         static const std::regex kwRe("^(.*?)(?:[.;,]?\\s*(?:also\\s+)?(?:associated\\s+|with\\s+(?:the\\s+)?)?keywords?\\s*:?\\s*|\\s*\\+\\s*)(.+)$",
@@ -923,7 +1209,7 @@ struct Engine::Impl {
                 *message = "Only single words can stand for \"" + target + "\".";
                 return true;
             }
-            *message = "Learned: " + Join(done, ", ") + " mean \"" + target + "\".";
+            *message = "Learned: " + Join(done, ", ") + (done.size() == 1 ? " means \"" : " mean \"") + target + "\".";
             Compile();
         }
         resolveCache.clear();
@@ -1654,6 +1940,27 @@ struct Engine::Impl {
             }
         for (const auto& sv : best.slots)
             if (fileKinds2.count(sv.kind) && Ext(sv.text).empty() && sv.text.find('\\') == std::string::npos) best.score *= 0.9;
+        // A record type phrase of 2+ words in the question ("battle axes", a taught "iron gear")
+        // is one type: a reading that keeps it whole gains a little, one that splits it into a
+        // name and a type ("battle" as a plugin, "axes" as the type) loses.
+        for (size_t i = 0; i < toks.size(); ++i) {
+            if (toks[i].ent != Ent::None) continue;
+            std::string ph = toks[i].raw;
+            for (size_t j = i + 1; j < toks.size() && j - i < maxTypeWords; ++j) {
+                if (toks[j].ent != Ent::None) break;
+                ph += " " + toks[j].raw;
+                if (TypeLookup(ph).empty()) continue;
+                bool whole = false, split = false;
+                for (const auto& sv : best.slots) {
+                    const std::string t = Lower(sv.text);
+                    if (t.empty()) continue;
+                    if ((" " + t + " ").find(" " + ph + " ") != std::string::npos) whole = true;
+                    else if ((" " + ph + " ").find(" " + t + " ") != std::string::npos) split = true;
+                }
+                if (split) best.score *= 0.85;
+                else if (whole) best.score *= 1.05;
+            }
+        }
         // a required slot nobody filled
         for (const auto& sd : f.slots) {
             if (sd.optional) continue;
@@ -2953,6 +3260,8 @@ Answer Engine::Ask(const std::string& q, const Interpretation* last, int64_t off
 }
 Answer Engine::Run(const Interpretation& in, int64_t offset, int64_t page) { return impl_->RunInterp(in, offset, page); }
 bool Engine::Teach(const std::string& line, std::string* message) { return impl_->Teach(line, message); }
+
+std::vector<std::string> Engine::What(const std::string& phrase) { return impl_->What(phrase); }
 
 std::vector<Engine::FamilyInfo> Engine::Families() const {
     std::vector<FamilyInfo> out;

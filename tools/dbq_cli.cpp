@@ -397,6 +397,9 @@ const char kConsoleHelp[] = R"(  Ask in plain English, for example:
   /sql         show the SQL (toggle)  /csv [file], /json     the whole answer as CSV / JSON
   /good, /bad [why], /note text       mark the last answer (saved with your questions)
   Teach it words: draw a connection between "person", "actor" -> NPC_   (or: teach women = female)
+    exactly: teach greatsword = type:WEAP kywd:WeapTypeGreatsword    keys: type kywd name sex race material word
+    (kywd:A,B = A or B; kywd:A kywd:B = both; name:"text with spaces")
+  /what word   what a word means to me, in the same key:value form
   /db [a.db] [b.db]                   show or change the databases
   /history     your recent questions  /clear   /exit
 )";
@@ -742,6 +745,10 @@ int RunConsole(Engine& e, std::vector<std::wstring> dbs, int64_t pageSize) {
             Out(kConsoleHelp);
             Out("\n");
             continue;
+        } else if (cmd == "/what" || cmd.rfind("/what ", 0) == 0) {
+            for (const auto& l : e.What(cmd.size() > 5 ? cmd.substr(5) : "")) Out("  " + l + "\n");
+            Out("\n");
+            continue;
         } else if (cmd.rfind("/list", 0) == 0) {
             PrintFamilies(e, cmd.size() > 6 ? cmd.substr(6) : "");
             continue;
@@ -884,6 +891,7 @@ skqe db use <file.db> [<file.db>]  remember the database(s) dbq asks (plugins an
   skqe dbq "only missing"        narrow the last question (follow-ups work here too)
   skqe dbq 2                     pick choice 2 of the last answer
   skqe dbq --list [word]         every question it knows, with an example of each
+  skqe dbq --what <word>         what a word means to it (type, keywords, synonym, value...)
 
   --db <file.db>                 use this database for this question (repeat for both)
   --limit N                      rows per page (default 10)
@@ -941,7 +949,7 @@ int DbqCommand(int argc, wchar_t** argv) {
     std::vector<std::wstring> dbs;
     std::string question, listFilter;
     bool next = false, prev = false, all = false, json = false, csv = false, sql = false, fresh = false, list = false, selftest = false,
-         explain = false;
+         explain = false, what = false;
     int64_t page = -1, limit = 10;
     for (int i = 2; i < argc; ++i) {
         std::wstring a = argv[i];
@@ -961,6 +969,7 @@ int DbqCommand(int argc, wchar_t** argv) {
             if (i + 1 < argc && argv[i + 1][0] != L'-') listFilter = U8(argv[++i]);
         } else if (a == L"--selftest") selftest = true;
         else if (a == L"--explain") explain = true;
+        else if (a == L"--what") what = true;
         else question += (question.empty() ? "" : " ") + U8(a);
     }
     CliState st;
@@ -979,6 +988,10 @@ int DbqCommand(int argc, wchar_t** argv) {
         for (const auto& l : e.SelfTest(&fails, &run)) Out(l + "\n");
         Out(std::to_string(run - fails) + " of " + std::to_string(run) + " tests passed\n");
         return fails ? 1 : 0;
+    }
+    if (what) {
+        for (const auto& l : e.What(question)) Out(l + "\n");
+        return 0;
     }
     if (explain) {
         for (const auto& l : e.Explain(question)) Out(l + "\n");

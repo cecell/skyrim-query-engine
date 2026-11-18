@@ -87,9 +87,13 @@ public:
     // for follow-ups. pageSize rows from offset.
     Answer Ask(const std::string& question, const Interpretation* last, int64_t offset, int64_t pageSize);
     // A teaching line ("draw a connection between "person", "actor" -> NPC_",
-    // "teach women = female"): learns the words, saves them (taught.json).
+    // "teach women = female", "teach greatsword = type:WEAP kywd:WeapTypeGreatsword"):
+    // learns the words, saves them (taught.json).
     // False when the line isn't one.
     bool Teach(const std::string& line, std::string* message);
+    // What a word or phrase means (type words, synonyms, values, materials,
+    // races, question words), written as teachable operators.
+    std::vector<std::string> What(const std::string& phrase);
     // Runs an interpretation again (paging, picking a choice).
     Answer Run(const Interpretation& in, int64_t offset, int64_t pageSize);
     // Every family: id, group, title, first wording, and whether the open dbs can answer it.
