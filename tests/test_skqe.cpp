@@ -12,6 +12,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <random>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -673,12 +674,23 @@ std::string Copy(sqlite3* db, const std::string& path, const std::string& where)
                          "' AND src = '" + where + "'");
 }
 
-// The fixture lives in %TEMP%\skqe_tests_assets and is rewritten on every
-// run (nothing is deleted).
+// The fixture lives in a folder of this run's own under %TEMP% (process ID and a random part), so runs at the same
+// time never share it; removed at the end of the run.
+std::wstring g_fixtureDir;
+
 std::wstring FixtureDir() {
-    wchar_t tmp[MAX_PATH];
-    GetTempPathW(MAX_PATH, tmp);
-    return std::wstring(tmp) + L"skqe_tests_assets\\";
+    if (g_fixtureDir.empty()) {
+        wchar_t tmp[MAX_PATH];
+        GetTempPathW(MAX_PATH, tmp);
+        std::random_device rd;
+        for (int attempt = 0; attempt < 100 && g_fixtureDir.empty(); ++attempt) {
+            wchar_t name[64];
+            swprintf(name, 64, L"skqe_tests_%lu_%08x", GetCurrentProcessId(), rd());
+            std::wstring dir = std::wstring(tmp) + name;
+            if (CreateDirectoryW(dir.c_str(), nullptr)) g_fixtureDir = dir + L"\\";
+        }
+    }
+    return g_fixtureDir;
 }
 
 sqlite3* BuildFixture(AssetOptions opt, const std::wstring& out) {
@@ -711,8 +723,8 @@ void TestBuildAssetsStaging() {
     WriteFile(staging + L"ModB\\textures\\a.dds", ddsB);
     WriteFile(staging + L"ModB\\textures\\b.dds", ddsB);
     std::filesystem::create_directories(data + L"textures");
-    if (!CreateHardLinkW((data + L"textures\\a.dds").c_str(), (staging + L"ModA\\textures\\a.dds").c_str(), nullptr))
-        CHECK(GetLastError() == ERROR_ALREADY_EXISTS);
+    // The fixture folder is new on every run, so the link is always made here.
+    CHECK(CreateHardLinkW((data + L"textures\\a.dds").c_str(), (staging + L"ModA\\textures\\a.dds").c_str(), nullptr));
     WriteFile(data + L"meshes\\only.nif", "not a mesh");
     WriteFile(data + L"textures\\d.dds", ddsA);  // loose, also in Test.bsa: loose wins
     WriteFile(data + L"abc.txt", "abc");
@@ -1209,6 +1221,7 @@ int wmain(int argc, wchar_t** argv) {
     TestFindStaging();
     TestSearch();
     TestSearchFilters();
+    if (!g_fixtureDir.empty()) RemoveFixture(g_fixtureDir);
     printf("%d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;
 }

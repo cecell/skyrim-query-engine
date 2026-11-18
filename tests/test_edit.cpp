@@ -11,6 +11,7 @@
 #include <functional>
 #include <iterator>
 #include <map>
+#include <random>
 #include <set>
 #include <string>
 #include <vector>
@@ -26,6 +27,37 @@ using namespace skqe::edit;
 namespace {
 
 int g_failed = 0, g_passed = 0;
+
+// Every run keeps its fixtures in a folder of its own under %TEMP% (process ID and a random part), so runs from
+// several build folders or of one build at the same time never share a file. The folder is also this process's
+// TMP / TEMP, so skqeedit.exe started by a test keeps its temporary files there too. Removed at the end of the run.
+std::filesystem::path g_testTemp;
+
+std::filesystem::path TestTemp() { return g_testTemp; }
+
+bool MakeTestTemp() {
+    std::random_device rd;
+    std::filesystem::path base = std::filesystem::temp_directory_path();
+    for (int attempt = 0; attempt < 100; ++attempt) {
+        wchar_t name[64];
+        swprintf(name, 64, L"skqeedit_tests_%lu_%08x", GetCurrentProcessId(), rd());
+        std::filesystem::path p = base / name;
+        std::error_code ec;
+        if (std::filesystem::create_directory(p, ec) && !ec) {
+            g_testTemp = p;
+            std::wstring env = p.wstring();
+            SetEnvironmentVariableW(L"TMP", env.c_str());
+            SetEnvironmentVariableW(L"TEMP", env.c_str());
+            return true;
+        }
+    }
+    return false;
+}
+
+void RemoveTestTemp() {
+    std::error_code ec;
+    if (!g_testTemp.empty()) std::filesystem::remove_all(g_testTemp, ec);
+}
 
 #define CHECK(cond)                                                       \
     do {                                                                  \
@@ -785,7 +817,7 @@ void TestCellBlocks() {
         if (p) CHECK(p->info().numRecords == 2 + 10 + 3);
     }
     // A dependent: its overrides of the cells (in their old blocks) move the same way.
-    auto temp = std::filesystem::temp_directory_path() / L"skqeedit_cellblocks";
+    auto temp = TestTemp() / L"skqeedit_cellblocks";
     std::filesystem::create_directories(temp);
     WriteText(temp / L"map.csv",
               "# plugin: Test.esp\n# map source: test\nold_id,new_id,type,editor_id,how\n"
@@ -808,7 +840,7 @@ void TestCellBlocks() {
 }
 
 void TestApplyMap() {
-    auto temp = std::filesystem::temp_directory_path() / L"skqeedit_applymap";
+    auto temp = TestTemp() / L"skqeedit_applymap";
     std::filesystem::create_directories(temp);
     WriteText(temp / L"map.csv",
               "# plugin: Test.esp\n# map source: test\nold_id,new_id,type,editor_id,how\n"
@@ -1031,7 +1063,7 @@ struct FileFixture {
 };
 
 void TestApplyMapRules() {
-    auto temp = std::filesystem::temp_directory_path() / L"skqeedit_applymap_rules";
+    auto temp = TestTemp() / L"skqeedit_applymap_rules";
     std::error_code ec;
     std::filesystem::remove_all(temp, ec);
     std::filesystem::create_directories(temp);
@@ -1344,7 +1376,7 @@ size_t FilesIn(const std::filesystem::path& dir) {
 }
 
 void TestApplyMapCli() {
-    auto temp = std::filesystem::temp_directory_path() / L"skqeedit_applymap_cli";
+    auto temp = TestTemp() / L"skqeedit_applymap_cli";
     std::error_code ec;
     std::filesystem::remove_all(temp, ec);
     auto data = temp / L"Data";
@@ -1451,7 +1483,7 @@ Bytes KywdTarget(std::initializer_list<std::pair<uint32_t, const char*>> recs) {
 // Area E follow-ups: editor IDs in map documents (UTF-8), duplicate FormIDs, injected records named with the record
 // the map puts on their ID, and an edited compacted copy of the target.
 void TestEslFixes2() {
-    auto temp = std::filesystem::temp_directory_path() / L"skqeedit_eslfixes2";
+    auto temp = TestTemp() / L"skqeedit_eslfixes2";
     std::error_code ec;
     std::filesystem::remove_all(temp, ec);
     std::filesystem::create_directories(temp);
@@ -1526,7 +1558,7 @@ void TestEslFixes2() {
 // Area E follow-ups through skqeedit.exe: compact-light --dependents with --force-possible reaches the dependents (no
 // torn pair), --force alone writes nothing; --accept-injections finds the injections the same run reports.
 void TestEslFixes2Cli() {
-    auto temp = std::filesystem::temp_directory_path() / L"skqeedit_eslfixes2_cli";
+    auto temp = TestTemp() / L"skqeedit_eslfixes2_cli";
     std::error_code ec;
     std::filesystem::remove_all(temp, ec);
     auto data = temp / L"Data";
@@ -1673,7 +1705,7 @@ void TestRenumber() {
 
 // skqeedit list-dependents, the dependents listed by a renumbering without --dependents, renumber --dependents.
 void TestDependentsCli() {
-    auto temp = std::filesystem::temp_directory_path() / L"skqeedit_dependents_cli";
+    auto temp = TestTemp() / L"skqeedit_dependents_cli";
     std::error_code ec;
     std::filesystem::remove_all(temp, ec);
     auto data = temp / L"Data";
@@ -1726,7 +1758,7 @@ void TestDependentsCli() {
 }
 
 void TestMasterOrder() {
-    auto temp = std::filesystem::temp_directory_path() / L"skqeedit_order";
+    auto temp = TestTemp() / L"skqeedit_order";
     std::filesystem::create_directories(temp);
     WriteStub(temp / L"Skyrim.esm", 1, {});
     WriteStub(temp / L"Update.esm", 1, {"Skyrim.esm"});
@@ -1824,7 +1856,7 @@ void TestMasterOrder() {
 
 // Sort Masters: rules first, then the load order; FormIDs follow their masters.
 void TestSortMasters() {
-    auto temp = std::filesystem::temp_directory_path() / L"skqeedit_sort";
+    auto temp = TestTemp() / L"skqeedit_sort";
     std::filesystem::create_directories(temp);
     WriteStub(temp / L"Skyrim.esm", 1, {});
     WriteStub(temp / L"Update.esm", 1, {"Skyrim.esm"});
@@ -1880,7 +1912,7 @@ void TestCopyAsOverride() {
     Bytes srcBytes = Join({Rec("TES4", 1, 0, Join({Sub("HEDR", Hedr(0.94f, 7, 0x3000))})),
                            Group(Label("NPC_"), 0, Rec("NPC_", kFlagCompressed, 0x00002002, npcBody)),
                            Group(Label("CELL"), 0, Group(0, 2, Group(0, 3, Join({Rec("CELL", 0, cellId, cell), kids}))))});
-    auto temp = std::filesystem::temp_directory_path() / L"skqeedit_tests";
+    auto temp = TestTemp() / L"skqeedit_tests";
     std::filesystem::create_directories(temp);
     auto srcPath = temp / L"Skyrim.esm";
     {
@@ -1956,7 +1988,7 @@ void TestCopyConvertsText() {
     Bytes weap = Join({Sub("EDID", Str("S")), Sub("FULL", Bytes{9, 0, 0, 0}), Sub("DESC", Bytes{0, 0, 0, 0})});
     Bytes srcBytes = Join({Rec("TES4", 0x81, 0, Sub("HEDR", Hedr(1.71f, 2, 0x900))),
                            Group(Label("WEAP"), 0, Rec("WEAP", 0, 0x00000800, weap))});
-    auto temp = std::filesystem::temp_directory_path() / L"skqeedit_tests_text";
+    auto temp = TestTemp() / L"skqeedit_tests_text";
     std::filesystem::create_directories(temp / L"Strings");
     auto srcPath = temp / L"Loc.esm";
     {
@@ -2183,7 +2215,7 @@ void TestCopyAsNew() {
                            Group(Label("GLOB"), 0, Rec("GLOB", kFlagDeleted, 0x00002003, Bytes{})),
                            Group(Label("NPC_"), 0, Rec("NPC_", kFlagCompressed | 0x200000, 0x00002002, npcBody, 43)),
                            Group(Label("CELL"), 0, Group(0, 2, Group(0, 3, Join({Rec("CELL", 0, cellId, cell), kids}))))});
-    auto temp = std::filesystem::temp_directory_path() / L"skqeedit_tests_cn";
+    auto temp = TestTemp() / L"skqeedit_tests_cn";
     std::filesystem::create_directories(temp);
     auto srcPath = temp / L"Skyrim.esm";
     {
@@ -2575,7 +2607,7 @@ int RunTool(const std::wstring& args) {
 // change-formid through the CLI: the map document is written before the plugin. When the map can't be written,
 // no output plugin is left behind; when it can, the map describes the output as saved.
 void TestMapBeforePlugin() {
-    auto temp = std::filesystem::temp_directory_path() / L"skqeedit_tests_mapfirst";
+    auto temp = TestTemp() / L"skqeedit_tests_mapfirst";
     std::error_code ec;
     std::filesystem::remove_all(temp, ec);
     std::filesystem::create_directories(temp);
@@ -2707,7 +2739,7 @@ void TestEncodeRoundTrip() {
 }
 
 void TestSaveGuards() {
-    auto temp = std::filesystem::temp_directory_path() / L"skqeedit_tests_save";
+    auto temp = TestTemp() / L"skqeedit_tests_save";
     std::filesystem::create_directories(temp);
     auto input = temp / L"In.esp";
     Bytes in = SamplePlugin();
@@ -3060,7 +3092,7 @@ void TestAddItemRefusals() {
     CHECK(!r.ok && r.code == "not_a_list");
 
     // The item must exist and be of a kind the list holds: own forms always, a master's with the data folder.
-    auto temp = std::filesystem::temp_directory_path() / L"skqeedit_tests_items";
+    auto temp = TestTemp() / L"skqeedit_tests_items";
     std::filesystem::create_directories(temp);
     {
         Bytes master = Join({Rec("TES4", 1, 0, Sub("HEDR", Hedr(1.71f, 4, 0x903))),
@@ -3339,7 +3371,7 @@ void TestDiffShowsVcBytes() {
         printf("skipped: no skqe.exe beside the test\n");
         return;
     }
-    auto temp = std::filesystem::temp_directory_path() / L"skqeedit_tests_vc";
+    auto temp = TestTemp() / L"skqeedit_tests_vc";
     std::filesystem::create_directories(temp / L"a");
     std::filesystem::create_directories(temp / L"b");
     Bytes a = SamplePlugin();
@@ -3426,7 +3458,7 @@ void TestBoundValueSameLayout() {
 
 void TestSetFormIdChecks() {
     // set of a FormID: the form must exist and be of a kind the field holds, as add-item checks a list item.
-    auto temp = std::filesystem::temp_directory_path() / L"skqeedit_tests_setfid";
+    auto temp = TestTemp() / L"skqeedit_tests_setfid";
     std::filesystem::create_directories(temp);
     {
         Bytes master = Join({Rec("TES4", 1, 0, Sub("HEDR", Hedr(1.71f, 4, 0x905))),
@@ -3747,7 +3779,7 @@ void TestSetHeaderKeys() {
 }
 
 void TestAddMasterRefusals() {
-    auto temp = std::filesystem::temp_directory_path() / L"skqeedit_d_masters";
+    auto temp = TestTemp() / L"skqeedit_d_masters";
     std::filesystem::create_directories(temp);
     WriteStub(temp / L"Skyrim.esm", 1, {});
     WriteStub(temp / L"Plain.esp", 0, {"Skyrim.esm"});
@@ -3832,7 +3864,7 @@ void TestRemoveMaster() {
     CHECK(Same(g.Out(), both));
 
     // With the masters' files: each form must be in the new master, as the same type.
-    auto temp = std::filesystem::temp_directory_path() / L"skqeedit_d_redirect";
+    auto temp = TestTemp() / L"skqeedit_d_redirect";
     std::filesystem::create_directories(temp);
     WriteStub(temp / L"Skyrim.esm", 1, {});
     auto master = [&](const wchar_t* name, const char* type802) {
@@ -4030,7 +4062,7 @@ void TestExteriorPersistentRegroup() {
     CHECK(HedrCount(f.Out()) == CountForHedrOf(f.Out()));
 
     // A master's world: its persistent cell is copied from the master's file (needs the data folder).
-    auto temp = std::filesystem::temp_directory_path() / L"skqeedit_f_regroup";
+    auto temp = TestTemp() / L"skqeedit_f_regroup";
     std::filesystem::create_directories(temp);
     WriteCellMaster(temp);
     // The plugin overrides Tamriel, its grid cell 000910 and that cell's reference 000911.
@@ -4088,7 +4120,7 @@ void TestPersistentCellPlacement() {
     CHECK(r.ok);
 
     // A grid or the persistent cell the master's world already has: refused with the data folder, a warning without.
-    auto temp = std::filesystem::temp_directory_path() / L"skqeedit_f_cells";
+    auto temp = TestTemp() / L"skqeedit_f_cells";
     std::filesystem::create_directories(temp);
     WriteCellMaster(temp);
     Bytes ov = WorldPlugin(World(0x00000D3C, "Tamriel", {}));
@@ -4187,7 +4219,7 @@ void TestPersistentFlagRules() {
 
 void TestPlacedFormIdTypes() {
     // NAME of a placed reference, WNAM, XEZN: the kinds each holds.
-    auto temp = std::filesystem::temp_directory_path() / L"skqeedit_f_types";
+    auto temp = TestTemp() / L"skqeedit_f_types";
     std::filesystem::create_directories(temp);
     WriteCellMaster(temp);
     Bytes cellKids = Group(0x01000801, 6, Group(0x01000801, 9, Join({Rec("REFR", 0, 0x01000802, RefAt(0x00000A01, 0, 0)), Rec("ACHR", 0, 0x01000803, RefAt(0x00000A05, 0, 0)),
@@ -4346,7 +4378,7 @@ void TestMoveRef() {
     CHECK(Same(f.Out(), in));
 
     // A master's reference into a master's cell the plugin doesn't hold: the cell is copied first (data folder).
-    auto temp = std::filesystem::temp_directory_path() / L"skqeedit_f_move";
+    auto temp = TestTemp() / L"skqeedit_f_move";
     std::filesystem::create_directories(temp);
     WriteCellMaster(temp);
     Bytes ov = WorldPlugin(World(0x00000D3C, "Tamriel", GridCell(0x00000910, 0, 0, Rec("REFR", 0, 0x00000911, RefAt(0x00000A01, 100, 100)))));
@@ -4779,7 +4811,7 @@ void WriteFile(const std::filesystem::path& p, const Bytes& b) {
 
 void TestUpgradeWithMasters() {
     namespace fs = std::filesystem;
-    fs::path dir = fs::temp_directory_path() / ("skqeedit_upgrade_test_" + std::to_string(GetCurrentProcessId()));
+    fs::path dir = TestTemp() / ("skqeedit_upgrade_test_" + std::to_string(GetCurrentProcessId()));
     fs::create_directories(dir);
     auto masterFile = [](const std::vector<std::string>& masters, const Bytes& groups) {
         Bytes tes4 = Sub("HEDR", Hedr(1.71f, 1, 0x800));
@@ -5167,7 +5199,7 @@ void TestCheckLowRefByName() {
 }
 
 void TestCheckMasters() {
-    auto temp = std::filesystem::temp_directory_path() / L"skqeedit_check";
+    auto temp = TestTemp() / L"skqeedit_check";
     std::filesystem::create_directories(temp);
     // The keywords the WEAP below points at, each in its master's file (references into masters are checked).
     auto kywdAt = [](uint32_t id) { return Group(Label("KYWD"), 0, Rec("KYWD", 0, id, Sub("EDID", Str("K")))); };
@@ -5275,7 +5307,7 @@ void TestCheckFixDefault() {
 // MASTER_ORDER and MASTER_GROUP_ORDER: warnings (no crash is established), one finding per misplaced master, and a
 // missing master is not judged by its name.
 void TestCheckMasterOrderSeverity() {
-    auto temp = std::filesystem::temp_directory_path() / L"skqeedit_check_order";
+    auto temp = TestTemp() / L"skqeedit_check_order";
     std::filesystem::create_directories(temp);
     WriteStub(temp / L"Skyrim.esm", 1, {});
     WriteStub(temp / L"Update.esm", 1, {"Skyrim.esm"});
@@ -5410,7 +5442,7 @@ void TestCheckReferences() {
 // References into masters, read from their files: a missing form, a wrong type, a form a later master injects under
 // the first one's index (found: fine).
 void TestCheckReferencesInMasters() {
-    auto temp = std::filesystem::temp_directory_path() / L"skqeedit_check_refs";
+    auto temp = TestTemp() / L"skqeedit_check_refs";
     std::filesystem::create_directories(temp);
     WriteStub(temp / L"Skyrim.esm", 1, {},
               Join({Group(Label("KYWD"), 0, Rec("KYWD", 0, 0x00000901, Sub("EDID", Str("K")))),
@@ -5477,7 +5509,7 @@ void TestCheckLeveledCycles() {
 // A cycle closed by this plugin's override of a master's list, found with the masters' files; without them the
 // report says the lists through masters were not followed.
 void TestCheckLeveledCyclesThroughMasters() {
-    auto temp = std::filesystem::temp_directory_path() / L"skqeedit_check_cycles";
+    auto temp = TestTemp() / L"skqeedit_check_cycles";
     std::filesystem::create_directories(temp);
     WriteStub(temp / L"Lists.esm", 1, {},
               Group(Label("LVLI"), 0, Join({Rec("LVLI", 0, 0x00000801, ListBody("ListA", {0x00000802})), Rec("LVLI", 0, 0x00000802, ListBody("ListB", {}))})));
@@ -5591,7 +5623,7 @@ Bytes LocPlugin(uint32_t flags = 0x80, const Bytes& ringFull = Id(1)) {
 struct LocDir {
     std::filesystem::path root, in, out;
     explicit LocDir(const wchar_t* name) {
-        root = std::filesystem::temp_directory_path() / name;
+        root = TestTemp() / name;
         std::error_code ec;
         std::filesystem::remove_all(root, ec);
         in = root / L"in";
@@ -6328,6 +6360,10 @@ void TestMapAndTablesStaged() {
 
 int wmain(int argc, wchar_t** argv) {
     std::wstring folder = argc > 1 ? std::wstring(argv[1]) + L"\\" : L".\\";
+    if (!MakeTestTemp()) {
+        printf("cannot make a temporary folder for the tests\n");
+        return 2;
+    }
     std::string text, err;
     {
         std::ifstream f(folder + L"patterns.json", std::ios::binary);
@@ -6459,6 +6495,7 @@ int wmain(int argc, wchar_t** argv) {
     TestCheckLeveledCyclesThroughMasters();
     TestCheckFixCodes();
     TestEditorIdOneRule();
+    RemoveTestTemp();
     printf("%d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;
 }
