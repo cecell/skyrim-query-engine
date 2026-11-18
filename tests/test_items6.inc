@@ -393,7 +393,44 @@ void TestMoveSub() {
     CHECK(NumOf(l.Out(), kItemId, "LLCT") == 2);
 }
 
+void TestRoundThreeFindings() {
+    // R3-B2: remove-sub TRDT of an INFO takes its response (NAM1 NAM2 NAM3), as on the real INFO of the finding.
+    Bytes info = Join({Sub("VMAD", Bytes{5, 0, 2, 0, 0, 0}), Sub("ENAM", Bytes(4, 0)), Sub("PNAM", U32Bytes(0)), Sub("CNAM", Bytes{0}), Sub("TCLT", U32Bytes(0x01000801)),
+                       Sub("TCLT", U32Bytes(0x01000802)), Sub("TRDT", Bytes(24, 0)), Sub("NAM1", Str("Help me, help me!")), Sub("NAM2", Str("")), Sub("NAM3", Str("")),
+                       Sub("CTDA", Bytes(32, 0))});
+    Fixture i(OneRecord("INFO", info));
+    OpResult r = i.ed->Apply(Op(R"({"op":"remove-sub","form":"Test.esp:000800","sig":"TRDT"})"));
+    CHECK(r.ok);
+    CHECK(SigsOf(i.Out(), kItemId) == "VMAD ENAM PNAM CNAM TCLT TCLT CTDA");
+    // R3-B3: add-sub of a text field with no value writes the empty text, one NUL, as the Creation Kit does.
+    Fixture t(OneRecord("TXST", Join({Sub("EDID", Str("Tx")), Sub("OBND", Bytes(12, 0)), Sub("TX00", Str("a.dds")), Sub("DNAM", Bytes{0, 0})})));
+    r = t.ed->Apply(Op(R"({"op":"add-sub","form":"Test.esp:000800","sig":"TX03"})"));
+    CHECK(r.ok);
+    CHECK(BytesOf(t.Out(), kItemId, "TX03") == Bytes{0});
+    Fixture u(OneRecord("TREE", Join({Sub("EDID", Str("Tree")), Sub("OBND", Bytes(12, 0)), Sub("MODL", Str("t.nif"))})));
+    r = u.ed->Apply(Op(R"({"op":"add-sub","form":"Test.esp:000800","sig":"FULL"})"));
+    CHECK(r.ok);
+    CHECK(BytesOf(u.Out(), kItemId, "FULL") == Bytes{0});
+    // R3-RI1: a value the lookup tables call flags or an enumeration (ARMA BOD2's slot flags) is no FormID candidate
+    // for the audit of add-master / change-formid; a plain number still is.
+    Bytes arma = Join({Sub("EDID", Str("Arma")), Sub("BOD2", Join({U32Bytes(0x01000800), U32Bytes(0)}))});
+    Bytes tes4 = Join({Sub("HEDR", Hedr(1.71f, 1, 0x801)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0))});
+    Bytes in = Join({Rec("TES4", 0, 0, tes4), Group(Label("ARMA"), 0, Rec("ARMA", 0, 0x01000800, arma))});
+    Fixture a(in);
+    r = a.ed->Apply(Op(R"({"op":"add-master","name":"Update.esm","at":"end"})"));
+    CHECK(r.ok && r.possibleMisses.empty());
+    CHECK(BytesOf(a.Out(), 0x02000800, "BOD2") == Join({U32Bytes(0x01000800), U32Bytes(0)}));
+    Fixture c(in);
+    r = c.ed->Apply(Op(R"({"op":"change-formid","form":"Test.esp:000800","objectId":"000900"})"));
+    CHECK(r.ok && r.possibleMisses.empty());
+    Bytes weap = Join({Sub("EDID", Str("W")), Sub("DATA", Bytes{0x00, 0x08, 0x00, 0x01, 0, 0, 0x40, 0x40, 7, 0})});
+    Fixture w(Join({Rec("TES4", 0, 0, tes4), Group(Label("WEAP"), 0, Rec("WEAP", 0, 0x01000800, weap))}));
+    r = w.ed->Apply(Op(R"({"op":"add-master","name":"Update.esm","at":"end"})"));
+    CHECK(!r.ok && r.code == "possible_formids");
+}
+
 void RunItems6Tests() {
+    TestRoundThreeFindings();
     TestRemoveQuestItemsKeepsFragments();
     TestRemovePerkEntryKeepsFragments();
     TestSceneItems();

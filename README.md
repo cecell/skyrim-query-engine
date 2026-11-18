@@ -380,7 +380,8 @@ in `src/edit/ops.h`, with undo, redo and structured results).
   (or a list by position, `"field":"OBND","value":[-1,-2,-3,1,2,3]`) is one set per value, each with every check; one
   failure refuses the whole op, and it is one undo step. `add-sub` takes the same object for a structured subrecord:
   the smallest layout that has every named value (BODT is 8 bytes without `armor_type`, 12 with it), the rest left
-  at zero and named in a warning; with no value at all, the smallest layout, all zero. One component of a colour is
+  at zero and named in a warning; with no value at all, the smallest layout, all zero (a text field: the empty
+  text, one NUL, as the Creation Kit writes it). One component of a colour is
   `CNAM[2]`. Enum names are taken in any case; an unknown name lists the names.
 - **FormIDs are checked:** a `set` or `add-sub` FormID must name a record that exists (this plugin's, or a master's
   read from `--data`; without it, a warning), of the kind the field holds where that is known (`ETYP`: `EQUP`).
@@ -626,7 +627,8 @@ in `src/edit/ops.h`, with undo, redo and structured results).
 - **`add-master`** rewrites every FormID the plugin holds of its own. Values that look
   like FormIDs the catalog doesn't mark are listed in `possibleMisses` (in file order, at most 200: the same list on
   every run) and refuse the
-  op unless forced.
+  op unless forced. A value the lookup tables (`ut_reference.sql`) bind to a flag set or an enumeration, such as
+  `ARMA` `BOD2`'s slot flags, is no candidate; raw and unknown bytes still are.
 - **The header stays as it was** except what the op is about: `HEDR` version is never
   raised unasked, the count and next object ID change only on structural ops, `ONAM` and
   `INCC` follow only where the plugin keeps them (`ONAM` also in any `.esm` or `.esl`). `ONAM` lists the overrides of

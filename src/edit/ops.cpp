@@ -5,6 +5,7 @@
 
 #include "edit/upgrade_le.h"
 #include "edit/vmad.h"
+#include "data_files.h"
 #include "itm.h"
 #include "plugin.h"
 #include "pattern_value.h"
@@ -23,6 +24,8 @@
 #include <mutex>
 #include <sstream>
 #include <thread>
+
+#include <sqlite3.h>
 
 namespace skqe::edit {
 namespace {
@@ -194,6 +197,55 @@ const CountedList kCounted[] = {{nullptr, "KWDA", "KSIZ", 4, true, true, false},
                                 {"SMQN", "NNAM", "QNAM", 4, false, true, true}};
 
 bool AppliesTo(const char* rt, const std::string& type) { return !rt || type == rt; }
+
+// Fields the lookup tables (ut_reference.sql: the tables build-db loads) bind to a flag set or an enumeration: coded
+// values, never FormIDs, so the possible-FormID audit passes them by. Bound as build-db binds them: ut_field_links
+// first ("RT|FS|leaf", "*|FS|leaf"), then the naming rule {rt}_{fs}_{leaf} (flags or enumeration), and {rt}_{fs}
+// (flags) for a subrecord that is one value. No tables found: nothing is coded and the audit is as before.
+struct CodedFields {
+    std::set<std::string> links, flagKinds, enumKinds;
+    CodedFields() {
+        std::string sql;
+        if (!ReadDataFile(L"ut_reference.sql", &sql)) return;
+        sqlite3* db = nullptr;
+        if (sqlite3_open(":memory:", &db) != SQLITE_OK) return;
+        if (sqlite3_exec(db, sql.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK) {
+            auto each = [&](const char* q, auto&& row) {
+                sqlite3_stmt* st = nullptr;
+                if (sqlite3_prepare_v2(db, q, -1, &st, nullptr) != SQLITE_OK) return;
+                while (sqlite3_step(st) == SQLITE_ROW) row(st);
+                sqlite3_finalize(st);
+            };
+            auto text = [](sqlite3_stmt* st, int i) {
+                const unsigned char* t = sqlite3_column_text(st, i);
+                return t ? std::string(reinterpret_cast<const char*>(t)) : std::string();
+            };
+            each("SELECT record_type, subrecord, leaf FROM ut_field_links WHERE enum_kind IS NOT NULL OR flag_kind IS NOT NULL",
+                 [&](sqlite3_stmt* st) { links.insert(text(st, 0) + "|" + text(st, 1) + "|" + text(st, 2)); });
+            each("SELECT kind_name FROM ut_flag_kinds", [&](sqlite3_stmt* st) { flagKinds.insert(text(st, 0)); });
+            each("SELECT kind_name FROM ut_enum_kinds", [&](sqlite3_stmt* st) { enumKinds.insert(text(st, 0)); });
+        }
+        sqlite3_close(db);
+    }
+    // `path` is a trace leaf's path ("first_person_flags", "[2].flags", "" for a whole-subrecord value).
+    bool Coded(const std::string& rt, const std::string& fs, const std::string& path) const {
+        std::string leaf = path;
+        size_t cut = leaf.find_last_of(".]");
+        if (cut != std::string::npos) leaf = leaf.substr(cut + 1);
+        if (links.count(rt + "|" + fs + "|" + leaf) || links.count("*|" + fs + "|" + leaf)) return true;
+        auto lower = [](std::string t) {
+            for (char& c : t) c = static_cast<char>(c >= 'A' && c <= 'Z' ? c + 32 : c);
+            return t;
+        };
+        const std::string rf = lower(rt) + "_" + lower(fs);
+        if (leaf.empty()) return flagKinds.count(rf) > 0;
+        return flagKinds.count(rf + "_" + leaf) > 0 || enumKinds.count(rf + "_" + leaf) > 0;
+    }
+};
+const CodedFields& Coded() {
+    static const CodedFields c;  // built once, by the first thread that asks (a function-local static is thread-safe)
+    return c;
+}
 
 // A list whose length sits in a value of another subrecord, not in a subrecord of its own. Every MGEF of the 80
 // Bethesda plugins and of the corpus holds as many ESCE as DATA.counter_effect_count says.
@@ -2251,6 +2303,14 @@ struct Editor::Impl {
             return OpAddSub(empty);
         }
         if (!op.Find("value") && !op.Find("raw") && cat.Find(rt, SigText(sig))) {
+            // No value for a text field: the empty text, one NUL, as the Creation Kit writes it (in a localized plugin
+            // a text field holds a string ID instead: left to the layout below).
+            const Pattern* pat = cat.Find(rt, SigText(sig));
+            if (PatternIsLeaf(*pat) && (LeafTypeName(*pat) == "zstring" || (LeafTypeName(*pat) == "lstring" && !e.localized_))) {
+                Value nul = op;
+                nul.Set("raw", Value::Str("00"));
+                return OpAddSub(nul);
+            }
             // No value: the catalog's smallest layout, zero-filled, as add-sub with values makes it (a marker, or a
             // list that may be empty, stays empty).
             size_t at = 0;
@@ -3879,6 +3939,7 @@ struct Editor::Impl {
                 } else {
                     for (const TraceLeaf& l : st.leaves) {
                         if (!l.pattern || formOffsets.count(l.offset)) continue;
+                        if (Coded().Coded(rt, SigText(s.sig), l.path)) continue;  // flags or an enumeration: no FormID
                         if (l.size == 4 && rt != "TES4" && LeafTypeName(*l.pattern) != "lstring") {  // a string ID is no FormID
                             uint32_t v = U32(s.data + l.offset);
                             if (looksLikeSelf(v)) note(l.offset, v, "not marked as a FormID");
@@ -8074,7 +8135,8 @@ const char* OpHelp() {
   {"op":"add-sub","form":F,"sig":"QNAM","value":{"Red":198,"Green":176,"Blue":168}}
       A structure from named values: the smallest layout that has them all,
       values not given left at zero (listed in a warning). With no value nor
-      raw: the smallest layout, all zero (a marker stays empty); a VMAD: an
+      raw: the smallest layout, all zero (a marker stays empty; a text
+      field: one NUL, the empty text); a VMAD: an
       empty script list (05 00 02 00 00 00), refused for QUST, INFO, PACK,
       PERK, SCEN (fragments follow: use vmad-add-script).
       At its place in the Creation Kit's order (after the last one of its run,
