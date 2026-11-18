@@ -1318,7 +1318,7 @@ bool FromHex(const std::string& s, std::vector<uint8_t>* out) {
 }  // namespace
 
 bool EncodeLeaf(const Pattern& p, const Value& in, const uint8_t* cur, size_t curSize, bool localized,
-                std::vector<uint8_t>* out, std::string* err) {
+                std::vector<uint8_t>* out, std::string* err, bool utf8Text) {
     out->clear();
     if (in.IsString() && in.AsString().rfind("raw:", 0) == 0) {
         if (!FromHex(in.AsString().substr(4), out)) return Fail(err, "raw: needs hex digits");
@@ -1440,7 +1440,7 @@ bool EncodeLeaf(const Pattern& p, const Value& in, const uint8_t* cur, size_t cu
     auto needNumber = [&]() { return ToDouble(in, &d) || Fail(err, "expected a number"); };
     auto putText = [&](bool zero) {
         if (!in.IsString()) return Fail(err, "expected text");
-        std::string t = TextToFile(in.AsString(), cur, curSize);
+        std::string t = utf8Text && p.prim == Prim::Lstring ? in.AsString() : TextToFile(in.AsString(), cur, curSize);
         out->insert(out->end(), t.begin(), t.end());
         if (zero) out->push_back(0);
         return true;

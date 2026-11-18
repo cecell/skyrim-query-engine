@@ -587,3 +587,97 @@
         Changed(formText, "move-sub", what, std::to_string(from), std::to_string(to));
         return true;
     }
+
+    // --- leveled lists stay sorted by level ---------------------------------
+    // Every LVLI, LVLN and LVSP of the 80 Bethesda plugins lists its LVLO by level, lowest first (4,169 LVLI, 735
+    // LVLN, 35 LVSP; 0 unsorted). Within one level there is no order (1,632 runs of one level are not by reference),
+    // so a new entry goes after the entries of its level, where appending and sorting by level puts it.
+    static bool IsLeveledList(const std::string& rt) { return rt == "LVLI" || rt == "LVLN" || rt == "LVSP"; }
+    static int LvloLevel(const SubView& s) { return s.size >= 2 ? static_cast<int16_t>(s.data[0] | s.data[1] << 8) : 0; }
+    static bool LvloSorted(const std::vector<SubView>& subs) {
+        int last = -32769;  // below every level
+        for (const SubView& s : subs) {
+            if (!SigIs(s.sig, "LVLO")) continue;
+            if (LvloLevel(s) < last) return false;
+            last = LvloLevel(s);
+        }
+        return true;
+    }
+    int lvloInternal_ = 0;  // add-sub's own steps (a zero entry, then its values): judged once, at the end
+
+    // A new leveled list's entries (add-record's subs) put in level order, each with its COED, entries of one level
+    // in the order given. False when the entries are not one run (left as they are). *moved: the order changed.
+    static bool SortLvloItems(const std::string& rt, OwnedBody& b, bool* moved) {
+        *moved = false;
+        if (!IsLeveledList(rt) || LvloSorted(b.subs)) return true;
+        std::vector<std::pair<size_t, size_t>> items;
+        for (size_t i = 0; i < b.subs.size(); ++i) {
+            if (!SigIs(b.subs[i].sig, "LVLO")) continue;
+            size_t end = BlockEnd(rt, b.subs, i);
+            if (!items.empty() && items.back().second != i) return false;
+            items.emplace_back(i, end);
+            i = end - 1;
+        }
+        std::vector<std::vector<SubView>> parts;
+        for (const auto& [s, e2] : items) parts.emplace_back(b.subs.begin() + static_cast<std::ptrdiff_t>(s), b.subs.begin() + static_cast<std::ptrdiff_t>(e2));
+        std::stable_sort(parts.begin(), parts.end(), [](const std::vector<SubView>& x, const std::vector<SubView>& y) { return LvloLevel(x[0]) < LvloLevel(y[0]); });
+        size_t w = items.front().first;
+        for (const auto& p : parts)
+            for (const SubView& s : p) b.subs[w++] = s;
+        *moved = true;
+        return true;
+    }
+
+    // set of an LVLO (its level, or the whole entry): a list that was sorted by level must stay so. Refused
+    // (order_semantic) unless force, which writes it with a warning.
+    bool LvloStaysSorted(const std::string& rt, const Sig& sig, const std::vector<SubView>& before, const std::vector<SubView>& after, bool force) {
+        if (lvloInternal_ || !SigIs(sig, "LVLO") || !IsLeveledList(rt) || !LvloSorted(before) || LvloSorted(after)) return true;
+        std::string why = rt + " LVLO: the list would no longer be sorted by level (leveled lists are sorted by level; move the entry with move-sub, or "
+                               "remove it and add it with its new level)";
+        if (!force) return Fail("order_semantic", why + "; force writes it");
+        Warn(why + " (forced)");
+        return true;
+    }
+
+    // add-sub of an LVLO: with no place given, the new entry (occurrence `k`) goes after the last entry of its
+    // level; a place given ("after" / "before") that leaves a sorted list unsorted is refused (order_semantic)
+    // unless force (a warning). `wasSorted`: the list before the add.
+    bool LvloPlaceNew(const Path& path, const std::string& rt, size_t k, bool placeGiven, bool wasSorted, bool force, const std::string& formText) {
+        if (lvloInternal_ || !IsLeveledList(rt) || !wasSorted) return true;
+        const Node& node = *doc.At(path);
+        OwnedBody b;
+        if (!LoadBody(node, &b)) return false;
+        if (LvloSorted(b.subs)) return true;
+        if (placeGiven) {
+            std::string why = rt + " LVLO: placed there, the list would no longer be sorted by level";
+            if (!force) return Fail("order_semantic", why + "; leave out after / before (it goes after the entries of its level), or force");
+            Warn(why + " (forced)");
+            return true;
+        }
+        // The entries as items (an LVLO with its COED), in order; they follow one another.
+        std::vector<std::pair<size_t, size_t>> items;
+        for (size_t i = 0; i < b.subs.size(); ++i) {
+            if (!SigIs(b.subs[i].sig, "LVLO")) continue;
+            size_t end = BlockEnd(rt, b.subs, i);
+            if (!items.empty() && items.back().second != i) return true;  // not one run: left where it is
+            items.emplace_back(i, end);
+            i = end - 1;
+        }
+        if (k >= items.size()) return true;
+        const int level = LvloLevel(b.subs[items[k].first]);
+        std::vector<std::vector<SubView>> parts;
+        for (const auto& [s, e2] : items) parts.emplace_back(b.subs.begin() + static_cast<std::ptrdiff_t>(s), b.subs.begin() + static_cast<std::ptrdiff_t>(e2));
+        std::vector<SubView> moved = parts[k];
+        parts.erase(parts.begin() + static_cast<std::ptrdiff_t>(k));
+        size_t to = 0;
+        for (size_t j = 0; j < parts.size(); ++j)
+            if (LvloLevel(parts[j][0]) <= level) to = j + 1;
+        parts.insert(parts.begin() + static_cast<std::ptrdiff_t>(to), moved);
+        size_t w = items.front().first;
+        for (const auto& p : parts)
+            for (const SubView& s : p) b.subs[w++] = s;
+        PutRecord(path, WithBody(node, b));
+        Changed(formText, "add-sub", "LVLO", "", "placed as entry " + std::to_string(to) + ", after the entries of level " + std::to_string(level) +
+                                                    " and below (the list is sorted by level)");
+        return true;
+    }

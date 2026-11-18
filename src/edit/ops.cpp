@@ -106,10 +106,15 @@ int TopRank(const Sig& s) {
 // furniture marker) is its leader and the followers after it, followers of
 // followers included. rt null: in every record type.
 struct Follower {
-    const char* rt;
+    const char* rt;  // null: every type; "A|B": either
     const char* leader;
     const char* follower;
 };
+// The placed reference types (and with CELL), for the tables' rt.
+#define SKQE_PLACED "REFR|ACHR|PGRE|PHZD|PMIS|PARW|PBEA|PFLA|PCON|PBAR"
+const char* const kPlacedTypes = SKQE_PLACED;
+const char* const kPlacedOrCell = SKQE_PLACED "|CELL";
+#undef SKQE_PLACED
 const Follower kFollowers[] = {
     {nullptr, "CNTO", "COED"}, {nullptr, "LVLO", "COED"}, {nullptr, "CTDA", "CIS1"}, {nullptr, "CTDA", "CIS2"},
     {nullptr, "MODL", "MODT"}, {nullptr, "MODL", "MODS"}, {nullptr, "MOD2", "MO2T"}, {nullptr, "MOD2", "MO2S"},
@@ -129,7 +134,24 @@ const Follower kFollowers[] = {
     {"MESG", "ITXT", "CTDA"},
     // perk tree node
     {"AVIF", "PNAM", "FNAM"}, {"AVIF", "PNAM", "XNAM"}, {"AVIF", "PNAM", "YNAM"}, {"AVIF", "PNAM", "HNAM"},
-    {"AVIF", "PNAM", "VNAM"}, {"AVIF", "PNAM", "SNAM"}, {"AVIF", "PNAM", "CNAM"}, {"AVIF", "PNAM", "INAM"}};
+    {"AVIF", "PNAM", "VNAM"}, {"AVIF", "PNAM", "SNAM"}, {"AVIF", "PNAM", "CNAM"}, {"AVIF", "PNAM", "INAM"},
+    // Extra data of placed references (and cells) made of several subrecords, read by place after their leader: a
+    // map marker (flags, name, type), patrol data (idle time, marker, idle, topic), a room marker (linked rooms, ...),
+    // water currents. Detached from the leader they are lost or misread on load.
+    {kPlacedTypes, "XMRK", "FNAM"}, {kPlacedTypes, "XMRK", "FULL"}, {kPlacedTypes, "XMRK", "TNAM"},
+    {"CELL", "XMRK", "FNAM"}, {"CELL", "XMRK", "TNAM"},  // a cell's FULL is its name (position 3), never the marker's
+    {kPlacedOrCell, "XPRD", "XPPA"}, {kPlacedOrCell, "XPRD", "INAM"}, {kPlacedOrCell, "XPRD", "PDTO"},
+    {kPlacedOrCell, "XRMR", "LNAM"}, {kPlacedOrCell, "XRMR", "INAM"}, {kPlacedOrCell, "XRMR", "XLRM"},
+    {kPlacedOrCell, "XCVL", "XCVR"}, {kPlacedOrCell, "XCVL", "XCZR"}, {kPlacedOrCell, "XCVL", "XCZA"}, {kPlacedOrCell, "XCZC", "XCZA"},
+    // More items read by place after their first subrecord (the Creation Kit's write order): a quest alias's created
+    // object (object, alias, level), a perk entry point's function (type, button label, flags, data), an NPC's tint
+    // layer (index, colour, value, preset), an NPC's sound type (type, then sound / chance pairs), a weapon's
+    // enchantment and its amount.
+    {"QUST", "ALCO", "ALCA"}, {"QUST", "ALCO", "ALCL"},
+    {"PERK", "EPFT", "EPF2"}, {"PERK", "EPFT", "EPF3"}, {"PERK", "EPFT", "EPFD"},
+    {"NPC_", "TINI", "TINC"}, {"NPC_", "TINI", "TINV"}, {"NPC_", "TINI", "TIAS"},
+    {"NPC_", "CSDT", "CSDI"}, {"NPC_", "CSDT", "CSDC"}, {"NPC_", "CSDI", "CSDC"},
+    {"WEAP", "EITM", "EAMT"}};
 
 // Items of a repeating list that are a run of subrecords led by one signature: either up to an end marker
 // (inclusive), or while the next subrecord is one of the members. Checked against every record of the 80 Bethesda
@@ -152,8 +174,8 @@ const GroupItem kGroupItems[] = {
     // quest alias (reference or location): to its ALED
     {"QUST", "ALST", "ALED", {}},
     {"QUST", "ALLS", "ALED", {}},
-    // dialogue response: data, text, script notes, edits
-    {"INFO", "TRDT", nullptr, {"NAM1", "NAM2", "NAM3"}},
+    // dialogue response: data, text, script notes, edits, speaker idle, listener idle
+    {"INFO", "TRDT", nullptr, {"NAM1", "NAM2", "NAM3", "SNAM", "LNAM"}},
     // perk entry: to its PRKF
     {"PERK", "PRKE", "PRKF", {}},
     // perk entry condition tab (inside an entry): run index, then that tab's conditions (1,234 tabs in 417 PERKs, each
@@ -203,7 +225,17 @@ const CountedList kCounted[] = {{nullptr, "KWDA", "KSIZ", 4, true, true, false},
                                 {nullptr, "IDLA", "IDLC", 1, true, true, false},
                                 {"SMQN", "NNAM", "QNAM", 4, false, true, true}};
 
-bool AppliesTo(const char* rt, const std::string& type) { return !rt || type == rt; }
+// rt null: every type; else one type or several separated by '|'.
+bool AppliesTo(const char* rt, const std::string& type) {
+    if (!rt) return true;
+    for (const char* p = rt;;) {
+        const char* bar = std::strchr(p, '|');
+        size_t n = bar ? static_cast<size_t>(bar - p) : std::strlen(p);
+        if (type.size() == n && std::memcmp(p, type.data(), n) == 0) return true;
+        if (!bar) return false;
+        p = bar + 1;
+    }
+}
 
 // Fields the lookup tables (ut_reference.sql: the tables build-db loads) bind to a flag set or an enumeration: coded
 // values, never FormIDs, so the possible-FormID audit passes them by. Bound as build-db binds them: ut_field_links
@@ -601,6 +633,21 @@ struct Editor::Impl {
         return (t.flags() & 0x200) != 0 || (n.size() >= 4 && n.compare(n.size() - 4, 4, ".esl") == 0);
     }
 
+    // A light plugin with HEDR 1.71 and a master: its own object IDs run 0x001-0xFFF. The Creation Kit hands out a
+    // new object ID upward from HEDR's next object ID, stepping past every ID a loaded record already holds, so the
+    // stored value needs only to be free and past the IDs that broken references name (no record holds those).
+    bool Light171() const { return IsLightSelf() && e.version_ >= 1.705f && SelfIndex() > 0; }
+
+    // Such a plugin's next object ID: the lowest ID no own record holds, at or above 0x001 and past every own ID up to
+    // 0xFFF that a broken reference names. Past 0xFFF when every ID there is taken: the plugin is full.
+    static uint32_t LightNextId(const std::set<uint32_t>& dangling, const std::vector<uint32_t>& ownSorted) {
+        uint32_t n = 1;
+        for (uint32_t d : dangling)
+            if (d <= 0xFFF) n = std::max(n, d + 1);
+        while (std::binary_search(ownSorted.begin(), ownSorted.end(), n)) ++n;
+        return n;
+    }
+
     // "Owner.esm:012EB7" or a stored "00012EB7" -> stored FormID in this plugin.
     bool ResolveForm(const std::string& text, uint32_t* out, bool quiet = false) {
         size_t colon = text.rfind(':');
@@ -864,17 +911,30 @@ struct Editor::Impl {
             int64_t seen = 0;
             for (size_t i = 0; i < b.subs.size(); ++i) {
                 if (b.subs[i].sig != anchor || seen++ != k) continue;
-                *at = !after ? i : IsFollowerOf(rt, sig, anchor) ? i + 1 : BlockEnd(rt, b.subs, i);
+                // After an item: past its followers; a follower of it (or a member) at its place among them.
+                if (after && MemberRank(rt, anchor, sig) >= 0) return FollowerInto(rt, b, i, sig, at, BoolOr(op, "force", false));
+                *at = !after ? i : BlockEnd(rt, b.subs, i);
                 return true;
             }
             return Fail("not_found", "no " + SigText(anchor) + " [" + std::to_string(k) + "] to place it " + (after ? "after" : "before") + " (" +
                                          std::to_string(seen) + " there)");
         }
+        if (nth && SigIs(sig, "COED") && IsLeveledList(rt) && (op.Find("after") || op.Find("before"))) {
+            size_t entries = 0;
+            for (const SubView& s : b.subs) entries += SigIs(s.sig, "LVLO");
+            if (entries > 1) {
+                return Fail("ambiguous_position", "COED: the list has " + std::to_string(entries) + " entries and " +
+                                                      (op.Find("after") ? "after" : "before") +
+                                                      " without occurrence names none of them; give occurrence with it, or entry (its item)");
+            }
+        }
         if (SigFrom(op.Find("after"), &anchor)) {
             for (size_t i = b.subs.size(); i-- > 0;) {
                 if (b.subs[i].sig == anchor) {
-                    // After that item: past its followers, unless the new one is one of them.
-                    *at = IsFollowerOf(rt, sig, anchor) ? i + 1 : BlockEnd(rt, b.subs, i);
+                    // After that item: past its followers, unless the new one is one of them (then at its place
+                    // among them).
+                    if (MemberRank(rt, anchor, sig) >= 0) return FollowerInto(rt, b, i, sig, at, BoolOr(op, "force", false));
+                    *at = BlockEnd(rt, b.subs, i);
                     return true;
                 }
             }
@@ -889,19 +949,72 @@ struct Editor::Impl {
             }
             return Fail("not_found", "no " + SigText(anchor) + " to place it before");
         }
+        // A follower goes into the last item of its leader, at its place among the leader's followers (MODT before
+        // MODS, an effect's EFIT before its conditions). Which item: the last one; "after" with "occurrence" names
+        // another.
+        // A leveled list's COED goes with the entry the op names: "entry" (the item's FormID: the LVLO holding it), or
+        // the only entry; with several entries and none named the editor can't tell which, so it asks.
+        if (nth && SigIs(sig, "COED") && IsLeveledList(rt)) {
+            std::vector<size_t> lvlo;
+            for (size_t i = 0; i < b.subs.size(); ++i)
+                if (SigIs(b.subs[i].sig, "LVLO")) lvlo.push_back(i);
+            if (const Value* ev = op.Find("entry")) {
+                uint32_t item = 0;
+                if (!ev->IsString() || !ResolveForm(ev->AsString(), &item)) return Fail("bad_op", "entry is the FormID of the entry's item (Owner.esm:XXXXXX)");
+                std::vector<size_t> match;
+                for (size_t i : lvlo)
+                    if (b.subs[i].size >= 8 && U32(b.subs[i].data + 4) == item) match.push_back(i);
+                if (match.empty()) return Fail("not_found", "no LVLO entry holds " + ev->AsString());
+                if (match.size() > 1) {
+                    return Fail("ambiguous_position", std::to_string(match.size()) + " LVLO entries hold " + ev->AsString() +
+                                                          ": name one with after \"LVLO\" and occurrence");
+                }
+                return FollowerInto(rt, b, match[0], sig, at, BoolOr(op, "force", false));
+            }
+            if (lvlo.size() > 1) {
+                return Fail("ambiguous_position", "COED: the list has " + std::to_string(lvlo.size()) +
+                                                      " entries; name the one it belongs to with entry (its item) or after \"LVLO\" and occurrence");
+            }
+        }
+        // Of several leaders the table gives a follower (a reference's INAM: patrol XPRD or room marker XRMR), the one
+        // nearest the end of the record.
+        size_t leaderAt = SIZE_MAX;
         for (const Follower& f : kFollowers) {
             if (!AppliesTo(f.rt, rt) || std::memcmp(f.follower, sig.data(), 4) != 0) continue;
             for (size_t i = b.subs.size(); i-- > 0;) {
                 if (SigIs(b.subs[i].sig, f.leader)) {
-                    *at = BlockEnd(rt, b.subs, i);
-                    return true;
+                    if (leaderAt == SIZE_MAX || i > leaderAt) leaderAt = i;
+                    break;
                 }
             }
         }
+        if (leaderAt != SIZE_MAX) return FollowerInto(rt, b, leaderAt, sig, at);
         std::string why;
         if (!SlotByOrder(rt, b, sig, at, &why)) {
             return Fail(why.rfind("ambiguous", 0) == 0 ? "ambiguous_position" : "no_order", why.substr(why.find(':') + 2));
         }
+        return true;
+    }
+
+    // A follower placed into the item that starts at `leaderAt`, at its rank there; a member the item holds once (the
+    // game and the Creation Kit read it by place) is never added a second time (duplicate_member; force adds it).
+    bool FollowerInto(const std::string& rt, const OwnedBody& b, size_t leaderAt, const Sig& sig, size_t* at, bool force = false) {
+        static const char* const kOnce[] = {"INAM", "PDTO", "XPPA", "FNAM", "FULL", "TNAM", "EAMT", "ALCA", "ALCL", "EPF2", "EPF3", "EPFD",
+                                            "TINC", "TINV", "TIAS", "COED", "EFIT", "MODT", "MODS", "MO2T", "MO2S", "MO3T", "MO3S",
+                                            "MO4T", "MO4S", "MO5T", "MO5S", "DMDT", "DMDS", "XAMC", "XPSC", "XRGB", "ATKE"};  // not XAPR, XWCU: lists
+        const bool once = std::any_of(std::begin(kOnce), std::end(kOnce), [&](const char* s) { return SigIs(sig, s); });
+        const size_t end = BlockEnd(rt, b.subs, leaderAt);
+        for (size_t j = leaderAt + 1; once && j < end; ++j) {
+            if (b.subs[j].sig == sig && MemberRank(rt, b.subs[leaderAt].sig, sig) >= 0) {
+                if (force) {
+                    Warn(SigText(b.subs[leaderAt].sig) + "'s item already held a " + SigText(sig) + ": a second one added (forced; the first is the one read)");
+                    break;
+                }
+                return Fail("duplicate_member", SigText(b.subs[leaderAt].sig) + "'s item already holds a " + SigText(sig) +
+                                                    ", which it holds once (read by place): set it instead, or name another item with after and occurrence");
+            }
+        }
+        *at = MemberSlot(rt, b.subs, leaderAt, sig);
         return true;
     }
 
@@ -914,14 +1027,14 @@ struct Editor::Impl {
             *why = "no_order: " + rt + " has no known subrecord order; give after or before";
             return false;
         }
-        std::vector<int> mine;
-        bool extra = false;
-        for (const auto& en : *order) {
-            if (en.sig == sig) {
-                mine.push_back(en.position);
-                extra = extra || en.extraList;
-            }
-        }
+        // The signature's positions. A signature written both as a field of its own and as a member of the extra data
+        // (CELL.FULL: the cell's name at 3, a map marker's name in the extra list) takes its own field's positions;
+        // only one that is extra data alone goes with the extra data.
+        std::vector<int> mine, mineExtra;
+        for (const auto& en : *order)
+            if (en.sig == sig) (en.extraList ? mineExtra : mine).push_back(en.position);
+        const bool extra = mine.empty() && !mineExtra.empty();
+        if (extra) mine = mineExtra;
         if (mine.empty()) {
             *why = "no_order: " + SigText(sig) + " has no known position in " + rt + "; give after or before";
             return false;
@@ -953,21 +1066,134 @@ struct Editor::Impl {
             *why = "ambiguous: " + SigText(sig) + " appears at several positions in " + rt + "; give after or before";
             return false;
         }
-        int rank = mine[0];
-        auto minRank = [&](const Sig& s) {
-            int best = INT_MAX;
-            for (const auto& en : *order)
-                if (en.sig == s) best = std::min(best, en.position);
-            return best;
-        };
-        for (size_t i = b.subs.size(); i-- > 0;) {
-            if (minRank(b.subs[i].sig) <= rank) {
-                *at = BlockEnd(rt, b.subs, i);
-                return true;
+        const int rank = mine[0];
+        // Each subrecord already there gets the position its context gives it: in file order, the first of its
+        // signature's positions at or after the previous subrecord's (a signature written at several positions -
+        // PACK's PDTO and CNAM in the package and in its data inputs, QUST's CTDA, WRLD's NAM0 - is ranked by the copy
+        // it is, not by its first position). One with no such position (out of order) keeps its last; one with none
+        // at all never anchors.
+        std::map<Sig, std::vector<int>> positions;
+        for (const auto& en : *order) positions[en.sig].push_back(en.position);
+        for (auto& p : positions) std::sort(p.second.begin(), p.second.end());
+        // An item that starts right where the previous item of its signature ends is the next of a repeated list (a
+        // package's data inputs ANAM CNAM ANAM CNAM, its UNAM entries, quest aliases): it takes that item's position
+        // again rather than a later one.
+        std::vector<int> placedAt(b.subs.size(), INT_MAX);
+        std::map<Sig, size_t> lastAt;
+        int prev = 0;
+        for (size_t i = 0; i < b.subs.size(); ++i) {
+            auto it = positions.find(b.subs[i].sig);
+            if (it == positions.end()) continue;
+            // The first subrecord of an item that runs to an end marker (a quest alias ALST / ALLS .. ALED, a perk
+            // entry PRKE .. PRKF) starts the ranking afresh at its own position, also below the previous field's: a
+            // reference alias right after a location alias ranks its fields as a reference alias's.
+            if (EndMarkedGroup(rt, b.subs[i].sig)) {
+                placedAt[i] = it->second.front();
+                prev = placedAt[i];
+                lastAt[b.subs[i].sig] = i;
+                continue;
             }
+            auto last = lastAt.find(b.subs[i].sig);
+            if (last != lastAt.end() && placedAt[last->second] != INT_MAX && BlockEnd(rt, b.subs, last->second) == i) {
+                placedAt[i] = placedAt[last->second];
+                prev = placedAt[i];
+                last->second = i;
+                continue;
+            }
+            lastAt[b.subs[i].sig] = i;
+            auto p = std::lower_bound(it->second.begin(), it->second.end(), prev);
+            if (p == it->second.end()) {
+                placedAt[i] = it->second.back();
+                continue;
+            }
+            placedAt[i] = *p;
+            prev = *p;
         }
         *at = 0;
+        for (size_t i = b.subs.size(); i-- > 0;) {
+            if (placedAt[i] <= rank) {
+                const GroupItem* g = EndMarkedGroup(rt, b.subs[i].sig);
+                if (g && !EndMarkedGroup(rt, sig) && rank > placedAt[i]) {
+                    // The first subrecord of an end-marked item, the new field one of the item's (it ranks after that
+                    // first subrecord, and is no first subrecord itself: a new alias goes after the last one's end), and
+                    // its place lies before the item's end marker: right after the first subrecord (every field of the
+                    // item there ranks after it).
+                    bool inside = false;
+                    for (const auto& en : *order)
+                        if (SigIs(en.sig, g->end) && en.position > rank && en.position > placedAt[i]) inside = true;
+                    if (inside) {
+                        *at = i + 1;
+                        break;
+                    }
+                }
+                // After that item; a member of it (an INFO response's NAM1 after its TRDT) at its place among the
+                // item's members.
+                *at = MemberRank(rt, b.subs[i].sig, sig) >= 0 ? MemberSlot(rt, b.subs, i, sig) : BlockEnd(rt, b.subs, i);
+                break;
+            }
+        }
+        // A field written only inside end-marked items (a quest alias's fields, a perk entry point's) never goes
+        // outside one: when the place found is in no such item (the last alias is of the other kind, or there is none)
+        // the editor can't tell which item is meant.
+        if (OnlyInsideEndMarkedItems(rt, *order, sig) && !InsideEndMarkedItem(rt, b.subs, *at)) {
+            bool anyItem = false;
+            for (const SubView& s : b.subs) anyItem = anyItem || EndMarkedGroup(rt, s.sig);
+            *why = "ambiguous: " + SigText(sig) + " belongs inside an item (" + EndMarkedLeaders(rt) + " .. its end marker) and " +
+                   (anyItem ? std::string("the place found is in none; give after with occurrence to name the item")
+                            : std::string("there is none: add the item (its first subrecord) first"));
+            return false;
+        }
         return true;
+    }
+
+    // The item table's row for `sig` when it opens an item that runs to an end marker other than itself (quest aliases,
+    // perk entries); null otherwise.
+    static const GroupItem* EndMarkedGroup(const std::string& rt, const Sig& sig) {
+        for (const GroupItem& g : kGroupItems)
+            if (AppliesTo(g.rt, rt) && g.end && std::strcmp(g.end, g.leader) != 0 && SigIs(sig, g.leader)) return &g;
+        return nullptr;
+    }
+    static std::string EndMarkedLeaders(const std::string& rt) {
+        std::string s;
+        for (const GroupItem& g : kGroupItems)
+            if (AppliesTo(g.rt, rt) && g.end && std::strcmp(g.end, g.leader) != 0) s += (s.empty() ? "" : " / ") + std::string(g.leader, 4);
+        return s;
+    }
+    // Every position of `sig` in the order table lies within the span of an end-marked item (its first subrecord's
+    // first position to its end marker's last), and `sig` is neither such a first subrecord nor an end marker.
+    static bool OnlyInsideEndMarkedItems(const std::string& rt, const std::vector<FieldOrder::Entry>& order, const Sig& sig) {
+        std::vector<std::pair<int, int>> spans;
+        for (const GroupItem& g : kGroupItems) {
+            if (!AppliesTo(g.rt, rt) || !g.end || std::strcmp(g.end, g.leader) == 0) continue;
+            if (SigIs(sig, g.leader) || SigIs(sig, g.end)) return false;
+            int lo = INT_MAX, hi = INT_MIN;
+            for (const auto& en : order) {
+                if (SigIs(en.sig, g.leader)) lo = std::min(lo, en.position);
+                if (SigIs(en.sig, g.end)) hi = std::max(hi, en.position);
+            }
+            if (lo < hi) spans.emplace_back(lo, hi);
+        }
+        if (spans.empty()) return false;
+        bool any = false;
+        for (const auto& en : order) {
+            if (en.sig != sig) continue;
+            any = true;
+            bool in = false;
+            for (const auto& s : spans) in = in || (en.position > s.first && en.position < s.second);
+            if (!in) return false;
+        }
+        return any;
+    }
+    // `at` lies inside an end-marked item: after its first subrecord and not past its end marker.
+    static bool InsideEndMarkedItem(const std::string& rt, const std::vector<SubView>& subs, size_t at) {
+        for (size_t j = 0; j < subs.size() && j < at; ++j) {
+            const GroupItem* g = EndMarkedGroup(rt, subs[j].sig);
+            if (!g) continue;
+            size_t end = BlockEnd(rt, subs, j);
+            size_t last = end > 0 && end - 1 > j && SigIs(subs[end - 1].sig, g->end) ? end - 1 : end;
+            if (at > j && at <= last) return true;
+        }
+        return false;
     }
 
     static bool IsFollowerOf(const std::string& rt, const Sig& s, const Sig& leader) {
@@ -1002,6 +1228,17 @@ struct Editor::Impl {
             any = true;
         }
         return any;
+    }
+
+    // Where `sig`, a follower or member of the item that starts at `i`, goes in it: before the first of the item's
+    // own followers / members that comes after it in the item's order, else at the item's end.
+    static size_t MemberSlot(const std::string& rt, const std::vector<SubView>& subs, size_t i, const Sig& sig) {
+        const size_t end = BlockEnd(rt, subs, i);
+        const int mine = MemberRank(rt, subs[i].sig, sig);
+        if (mine < 0) return end;
+        for (size_t j = i + 1; j < end; ++j)
+            if (MemberRank(rt, subs[i].sig, subs[j].sig) > mine) return j;
+        return end;
     }
 
     // One past the last subrecord of the item that starts at `i`: its followers, and theirs.
@@ -1217,60 +1454,29 @@ struct Editor::Impl {
         w.changed = true;
     }
 
-    // How a table holds text that is not ASCII, read from its entries. Tables differ: the english tables of
-    // Skyrim.esm, Update.esm and Dawnguard.esm hold UTF-8 (all 15 non-ASCII entries), tables saved by the Creation
-    // Kit and by other editors hold Windows-1252 (a 0x92 apostrophe; 61 such tables in the test corpus). A table
-    // whose entries are all ASCII says nothing.
-    enum class TableText { Undecided, Utf8, SingleByte, Mixed };
-    static TableText EncodingOf(const std::map<uint32_t, std::string>& raw) {
-        bool utf8 = false, single = false;
-        for (const auto& en : raw) {
-            const auto* p = reinterpret_cast<const uint8_t*>(en.second.data());
-            if (std::all_of(p, p + en.second.size(), [](uint8_t b) { return b < 0x80; })) continue;
-            (IsValidUtf8(p, en.second.size()) ? utf8 : single) = true;
-        }
-        return utf8 && single ? TableText::Mixed : utf8 ? TableText::Utf8 : single ? TableText::SingleByte : TableText::Undecided;
-    }
-
-    // Text (UTF-8) as the bytes of a new entry in table c of `lang`: in the encoding the table's entries use (its
-    // siblings' when its own are all ASCII; UTF-8 when no table of the language tells). Refused: text the table's
-    // encoding can't hold, and a table that holds both encodings.
+    // Text (UTF-8) as the bytes of a new entry in table c of `lang`: UTF-8, always. The game reads every table, in every
+    // language, as UTF-8 and converts nothing, so text in another code page shows wrong whatever the table already
+    // holds. A table holding entries that are not UTF-8 (the Creation Kit's and other editors' saves hold
+    // Windows-1252) gets a warning with their count, once per table and op; those entries keep their bytes until
+    // convert-text-utf8 converts them.
     bool TextForTable(const std::string& lang, int c, const std::string& text, const std::string& fieldText, std::string* out) {
-        if (std::all_of(text.begin(), text.end(), [](char ch) { return static_cast<unsigned char>(ch) < 0x80; })) {
-            *out = text;
-            return true;
+        *out = text;
+        if (std::all_of(text.begin(), text.end(), [](char ch) { return static_cast<unsigned char>(ch) < 0x80; })) return true;
+        const std::string key = lang + "/" + std::to_string(c);
+        if (std::find(warnedTables_.begin(), warnedTables_.end(), key) != warnedTables_.end()) return true;
+        size_t notUtf8 = 0;
+        for (const auto& en : Tables(lang).raw[c]) {
+            const auto* p = reinterpret_cast<const uint8_t*>(en.second.data());
+            if (!IsValidUtf8(p, en.second.size())) ++notUtf8;
         }
-        const LanguageTables& t = Tables(lang);
-        TableText enc = EncodingOf(t.raw[c]);
-        std::string from = std::string("the ") + lang + " " + StringsExt(c) + " table";
-        if (enc == TableText::Undecided) {
-            for (int k = 0; k < 3; ++k) {
-                if (k == c) continue;
-                TableText other = EncodingOf(t.raw[k]);
-                if (other == TableText::Undecided) continue;
-                enc = enc == TableText::Undecided || enc == other ? other : TableText::Mixed;
-                from = "the other " + lang + " tables";
-            }
-        }
-        if (enc == TableText::Mixed) {
-            return Fail("text_encoding", fieldText + ": " + from + " hold(s) both UTF-8 and single-byte entries, so the encoding of new text "
-                                                     "can't be told; give ASCII text, or a string ID");
-        }
-        if (enc != TableText::SingleByte) {  // UTF-8, or no entry tells (new text as UTF-8)
-            *out = text;
-            return true;
-        }
-        static const char* const kWestern[] = {"english", "french", "german", "italian", "spanish"};
-        if (std::find_if(std::begin(kWestern), std::end(kWestern), [&](const char* l) { return lang == l; }) == std::end(kWestern)) {
-            return Fail("text_encoding", fieldText + ": " + from + " hold(s) single-byte text in a code page not known for " + lang +
-                                             "; give ASCII text, or a string ID");
-        }
-        if (!ToCp1252(text, fieldText, out)) {
-            return Fail("text_encoding", fieldText + ": " + from + " hold(s) Windows-1252 text and a character of this text has no code there; "
-                                                      "give text it can hold, or a string ID");
+        if (notUtf8) {
+            warnedTables_.push_back(key);
+            Warn(fieldText + ": written as UTF-8 into the " + lang + " " + StringsExt(c) + " table, which holds " + std::to_string(notUtf8) +
+                 (notUtf8 == 1 ? " entry that is" : " entries that are") + " not UTF-8 (the game reads them as UTF-8: convert-text-utf8 converts them)");
         }
         return true;
     }
+    std::vector<std::string> warnedTables_;  // tables TextForTable has warned about in this op
 
     // Whether an entry's bytes read as `text` (UTF-8): the table may hold it as UTF-8 or as Windows-1252.
     static bool EntryReads(const std::string& raw, const std::string& text) {
@@ -1748,6 +1954,8 @@ struct Editor::Impl {
         return true;
     }
 
+    uint32_t rewriting_ = 0;  // the stored FormID of the record RewriteAllRecords is at
+
     // Every record of the document with text, rewritten in file order; the tree
     // is rebuilt once. *records: how many changed.
     bool RewriteAllRecords(bool localizedNow, const LeafRewrite& fn, size_t* records) {
@@ -1765,6 +1973,7 @@ struct Editor::Impl {
             if (!LoadBody(*r, &b)) return false;
             std::deque<Bytes> store;
             bool any = false;
+            rewriting_ = r->formId();
             if (!RewriteBody(TypeOf(*r), r->formVersion(), localizedNow, b.subs, store, fn, &any)) return false;
             if (!any) continue;
             replaced[r] = WithBody(*r, b);
@@ -1904,6 +2113,148 @@ struct Editor::Impl {
         return true;
     }
 
+    // convert-text-utf8: existing text that is not UTF-8 rewritten as UTF-8, which is what the game reads (string tables
+    // and inline text alike, in every language). A plain plugin: its text fields inline. A localized plugin: its string
+    // tables (every language found, or "language"), entries keeping their IDs; the three tables of a language are saved
+    // together. ASCII and valid UTF-8 are left as they are. The source code page is the language's own (LanguageCodePage; inline text: Windows-1252) unless "codepage" (all)
+    // or "codepages" ({"polish":1250}, per language) says another. Every converted entry is reported with its bytes
+    // before and after. Bytes the code page leaves undefined refuse the op (bad_text): nothing changes.
+    // The code page a language's old tables are in (the languages of the game and of the translations in the wild);
+    // 0: not known (chinese: 936 or 950).
+    static int64_t LanguageCodePage(const std::string& lang) {
+        static const std::map<std::string, int64_t> kPages = {
+            {"english", 1252}, {"french", 1252}, {"german", 1252},   {"italian", 1252},   {"spanish", 1252},
+            {"portuguese", 1252}, {"danish", 1252}, {"finnish", 1252}, {"norwegian", 1252}, {"swedish", 1252},
+            {"polish", 1250},  {"czech", 1250},  {"hungarian", 1250}, {"russian", 1251},  {"greek", 1253},
+            {"turkish", 1254}, {"japanese", 932}};
+        auto it = kPages.find(Lower(lang));
+        return it == kPages.end() ? 0 : it->second;
+    }
+
+    bool OpConvertTextUtf8(const Value& op) {
+        int64_t defaultCp = 1252;
+        const bool cpGiven = op.Find("codepage") != nullptr;
+        if (const Value* v = op.Find("codepage")) {
+            if (!v->ToInt(&defaultCp) || defaultCp <= 0 || defaultCp > 65535 || defaultCp == 65001) return Fail("bad_op", "codepage is a Windows code page number such as 1252");
+        }
+        std::map<std::string, int64_t> perLanguage;
+        if (const Value* v = op.Find("codepages")) {
+            if (v->kind() != Value::Kind::Map) return Fail("bad_op", "codepages is {\"language\":code page, ..}");
+            for (const auto& m : v->Members()) {
+                int64_t cp;
+                if (!m.second.ToInt(&cp) || cp <= 0 || cp > 65535 || cp == 65001) return Fail("bad_op", "codepages: " + m.first + " needs a code page number");
+                perLanguage[Lower(m.first)] = cp;
+            }
+        }
+        std::string only;
+        if (const Value* v = op.Find("language")) {
+            if (!v->IsString() || v->AsString().empty()) return Fail("bad_op", "language names one language (english, french, ...)");
+            only = Lower(v->AsString());
+        }
+        // One text as UTF-8: ok with *changed false when it is ASCII or UTF-8 already.
+        auto toUtf8 = [&](const uint8_t* p, size_t n, int64_t cp, const std::string& where, std::string* out, bool* changed) {
+            *changed = false;
+            if (std::all_of(p, p + n, [](uint8_t b) { return b < 0x80; }) || IsValidUtf8(p, n)) return true;
+            if (cp == 1252) {
+                for (size_t i = 0; i < n; ++i) {
+                    if (p[i] == 0x81 || p[i] == 0x8D || p[i] == 0x8F || p[i] == 0x90 || p[i] == 0x9D) {
+                        char hex[8];
+                        snprintf(hex, sizeof(hex), "%02X", p[i]);
+                        return Fail("bad_text", where + ": byte " + std::string(hex) + " is no character of Windows-1252; nothing was changed");
+                    }
+                }
+            }
+            const char* s = reinterpret_cast<const char*>(p);
+            int wn = MultiByteToWideChar(static_cast<UINT>(cp), MB_ERR_INVALID_CHARS, s, static_cast<int>(n), nullptr, 0);
+            if (wn <= 0) return Fail("bad_text", where + ": not text in code page " + std::to_string(cp) + "; nothing was changed");
+            std::wstring w(static_cast<size_t>(wn), L'\0');
+            MultiByteToWideChar(static_cast<UINT>(cp), MB_ERR_INVALID_CHARS, s, static_cast<int>(n), w.data(), wn);
+            int un = WideCharToMultiByte(CP_UTF8, 0, w.data(), wn, nullptr, 0, nullptr, nullptr);
+            out->assign(static_cast<size_t>(std::max(un, 0)), '\0');
+            if (un > 0) WideCharToMultiByte(CP_UTF8, 0, w.data(), wn, out->data(), un, nullptr, nullptr);
+            *changed = true;
+            return true;
+        };
+        size_t converted = 0;
+        if (!e.localized_) {
+            if (!only.empty() || !perLanguage.empty()) return Fail("bad_op", doc.name() + " is not localized: its text is inline, in no language's table; give codepage");
+            size_t records = 0;
+            auto fn = [&](const std::string& rt, const SubView& s, const TraceLeaf* leaf, Bytes* out) -> bool {
+                const std::string where = FormKey(rewriting_) + " " + rt + "." + SigText(s.sig);
+                if (!leaf) return true;  // does not decode: left as it is
+                const uint8_t* p = s.data + leaf->offset;
+                size_t n = leaf->size;
+                size_t len = strnlen(reinterpret_cast<const char*>(p), n);
+                std::string utf8;
+                bool changed = false;
+                if (!toUtf8(p, len, defaultCp, where, &utf8, &changed)) return false;
+                if (!changed) {
+                    out->assign(p, p + n);
+                    return true;
+                }
+                // The text up to its first NUL converted; the NUL and any bytes after it kept as they were.
+                out->assign(utf8.begin(), utf8.end());
+                out->insert(out->end(), p + len, p + n);
+                ++converted;
+                Changed(FormKey(rewriting_), "convert-text-utf8", rt + "." + SigText(s.sig), JsonText(HexOf(p, n)),
+                        JsonText(HexOf(out->data(), out->size())));
+                return true;
+            };
+            if (!RewriteAllRecords(false, fn, &records)) return false;
+            if (!converted) Changed(doc.name(), "unchanged", "text", "", "all ASCII or UTF-8");
+            else Warn(std::to_string(converted) + " inline text(s) read as code page " + std::to_string(defaultCp) +
+                      (cpGiven ? "" : " (Windows-1252, the default: give codepage when the plugin's text is in another language)"));
+            return true;
+        }
+        std::vector<std::string> langs;
+        for (const auto& l : LanguagesFound())
+            if (only.empty() || Lower(l) == only) langs.push_back(l);
+        if (langs.empty()) return Fail("strings_missing", "no " + (only.empty() ? std::string("") : only + " ") + "string tables of " + doc.name() + " were found");
+        // Every entry first (nothing changes when one can't be converted), then the tables.
+        struct Conv {
+            std::string lang;
+            int c;
+            uint32_t id;
+            std::string before, after;
+        };
+        std::vector<Conv> all;
+        for (const auto& lang : langs) {
+            // The language's own code page (codepages names one, else codepage for all, else the language's known
+            // page); a language with none known is refused once it holds text that is not UTF-8.
+            auto pl = perLanguage.find(Lower(lang));
+            const int64_t cp = pl != perLanguage.end() ? pl->second : cpGiven ? defaultCp : LanguageCodePage(lang);
+            const LanguageTables& t = Tables(lang);
+            size_t n = 0;
+            for (int c = 0; c < 3; ++c) {
+                for (const auto& [id, raw] : t.raw[c]) {
+                    const auto* p = reinterpret_cast<const uint8_t*>(raw.data());
+                    if (std::all_of(p, p + raw.size(), [](uint8_t b) { return b < 0x80; }) || IsValidUtf8(p, raw.size())) continue;  // left as it is
+                    const std::string where = lang + " " + StringsExt(c) + " ID " + std::to_string(id);
+                    if (cp == 0) {
+                        return Fail("bad_op", where + " is not UTF-8 and no code page is known for " + lang +
+                                                  ": give codepages, e.g. {\"" + lang + "\":936}; nothing was changed");
+                    }
+                    std::string utf8;
+                    bool changed = false;
+                    if (!toUtf8(p, raw.size(), cp, where, &utf8, &changed)) return false;
+                    if (changed) {
+                        all.push_back({lang, c, id, raw, utf8});
+                        ++n;
+                    }
+                }
+            }
+            if (n) Warn(lang + ": " + std::to_string(n) + " entr" + (n == 1 ? "y" : "ies") + " read as code page " + std::to_string(cp));
+        }
+        for (const Conv& v : all) {
+            PutEntry(v.lang, v.c, v.id, v.after);
+            Changed(doc.name(), "convert-text-utf8", v.lang + " " + StringsExt(v.c) + " ID " + std::to_string(v.id),
+                    JsonText(HexOf(reinterpret_cast<const uint8_t*>(v.before.data()), v.before.size())),
+                    JsonText(HexOf(reinterpret_cast<const uint8_t*>(v.after.data()), v.after.size())));
+        }
+        if (all.empty()) Changed(doc.name(), "unchanged", "string tables", "", "all ASCII or UTF-8");
+        return true;
+    }
+
     // delocalize: every text field's ID becomes its text, inline. All or nothing.
     bool OpDelocalize(const Value& op) {
         if (!e.localized_) return Fail("not_localized", doc.name() + " is not localized");
@@ -2033,7 +2384,7 @@ struct Editor::Impl {
         if (!CheckFormTarget(rt, sig, "", *pat, input, *val, BoolOr(op, "force", false))) return false;
         std::string err;
         if (!PatternIsLeaf(*pat)) return Fail("not_a_leaf", rt + "." + SigText(sig) + " has a structure: give raw bytes");
-        if (!EncodeLeaf(*pat, input, nullptr, 0, e.localized_, out, &err)) return Fail("bad_value", err);
+        if (!EncodeLeaf(*pat, input, nullptr, 0, e.localized_, out, &err, true)) return Fail("bad_value", err);
         return true;
     }
 
@@ -2219,6 +2570,7 @@ struct Editor::Impl {
                 }
             }
             if (!KeepsCountInField(rt, oldSubs, b, target, force)) return false;
+            if (!LvloStaysSorted(rt, fp.sig, oldSubs, b.subs, force)) return false;
             PutRecord(path, WithBody(node, b));
             Changed(formText, "set", fieldText, before, after);
             return true;
@@ -2329,7 +2681,7 @@ struct Editor::Impl {
         }
         Bytes encoded;
         std::string err;
-        if (!EncodeLeaf(*leaf->pattern, input, curBytes, leaf->size, e.localized_, &encoded, &err)) {
+        if (!EncodeLeaf(*leaf->pattern, input, curBytes, leaf->size, e.localized_, &encoded, &err, true)) {
             return Fail("bad_value", fieldText + ": " + err);
         }
         if (encoded.size() == leaf->size && (encoded.empty() || std::memcmp(encoded.data(), curBytes, encoded.size()) == 0)) {
@@ -2380,6 +2732,18 @@ struct Editor::Impl {
         }
         if (!KeepsCountInField(rt, oldSubs, b, target, force)) return false;
         if (!KeepsCellPlace(path, oldSubs, b.subs, force, formText)) return false;
+        // A condition's reference goes with run on 2 (Reference) only, as add-condition requires; run on 5 / 6 / 7
+        // keep their index in param3.
+        if (SigIs(fp.sig, "CTDA") && leafPath == "reference" && b.subs[target].size >= 28) {
+            uint32_t runOn = U32(b.subs[target].data + 20);
+            if (runOn != 2 && runOn <= 7 && U32(b.subs[target].data + 24)) {
+                std::string why = fieldText + ": a reference with run on " + std::to_string(runOn) + " (only Reference, 2, holds one" +
+                                  (runOn >= 5 ? "; run on " + std::to_string(runOn) + " keeps its index in param3" : std::string()) + ")";
+                if (!force) return Fail("bad_value", why + "; force");
+                Warn(why + " (force)");
+            }
+        }
+        if (!LvloStaysSorted(rt, fp.sig, oldSubs, b.subs, force)) return false;
         PutRecord(path, WithBody(node, b));
         Changed(formText, "set", fieldText, beforeJson, afterJson);
         return true;
@@ -2435,11 +2799,19 @@ struct Editor::Impl {
         const std::string& formText = StrOr(op, "form", "");
         Sig sig;
         if (!SigFrom(op.Find("sig"), &sig)) return Fail("bad_op", "add-sub needs sig, four characters");
+        const bool entryKey = op.Find("entry") != nullptr;
+        if (entryKey && (op.Find("after") || op.Find("before") || op.Find("occurrence"))) {
+            return Fail("bad_op", "entry names the place itself: give entry, or after / before with occurrence, not both");
+        }
         Path path;
         uint32_t stored;
         if (!FindUnique(formText, op, &path, &stored)) return false;
         const Node& node = *doc.At(path);
         std::string rt = TypeOf(node);
+        if (entryKey && !(SigIs(sig, "COED") && IsLeveledList(rt))) {
+            return Fail("bad_op", "entry names the leveled-list entry a COED belongs to; it means nothing for " + rt + " " + SigText(sig) +
+                                        " (give after / before with occurrence to place it)");
+        }
         // (an inner call of this op, for the bytes it settled on, was checked by the outer one)
         if (!op.Find("_load_only_checked") && !CheckLoadOnly(rt, sig, op, formText)) return false;
         OwnedBody b;
@@ -2520,6 +2892,19 @@ struct Editor::Impl {
         if (!parts.empty() && BlockEnd(rt, b.subs, at) == at + 1) {
             Warn(rt + " " + SigText(sig) + " starts an item that also has " + parts + ": add those right after it (after: \"" + SigText(sig) + "\")");
         }
+        if (const GroupItem* g = EndMarkedGroup(rt, sig)) {
+            size_t k = at + 1;
+            while (k < b.subs.size() && !SigIs(b.subs[k].sig, g->end) && !EndMarkedGroup(rt, b.subs[k].sig)) ++k;
+            if (k == b.subs.size() || !SigIs(b.subs[k].sig, g->end)) {
+                Warn(rt + " " + SigText(sig) + " opens an item that ends with " + std::string(g->end, 4) + " and this one has none yet: add its fields, then " +
+                     std::string(g->end, 4) + " with after naming its last field (check reports ITEM_NOT_CLOSED until then)");
+            }
+        }
+        if (SigIs(sig, "LVLO")) {
+            size_t k = 0;
+            for (size_t i = 0; i < at; ++i) k += SigIs(b.subs[i].sig, "LVLO");
+            if (!LvloPlaceNew(path, rt, k, op.Find("after") || op.Find("before"), LvloSorted(oldSubs), BoolOr(op, "force", false), formText)) return false;
+        }
         return true;
     }
 
@@ -2586,8 +2971,17 @@ struct Editor::Impl {
             if (m.first != "value") zeros.Set(m.first, m.second);
         }
         zeros.Set("raw", Value::Str(std::string(found * 2, '0')));
-        zeros.Set("_load_only_checked", Value::Bool(true));
-        if (!OpAddSub(zeros)) return false;
+        // A leveled list's entry is judged by its order once its level is in (LvloPlaceNew below).
+        struct Inner {
+            int& n;
+            explicit Inner(int& c) : n(c) { ++n; }
+            ~Inner() { --n; }
+        };
+        {
+            Inner inner(lvloInternal_);
+            zeros.Set("_load_only_checked", Value::Bool(true));
+            if (!OpAddSub(zeros)) return false;
+        }
         std::string field = SigText(sig);
         if (total > 1 || cat.IsMulti(rt, field)) field += "[" + std::to_string(before) + "]";
         Value set = Value::Map();
@@ -2597,7 +2991,16 @@ struct Editor::Impl {
         if (const Value* f = op.Find("force")) set.Set("force", *f);
         set.Set("field", Value::Str(field));
         set.Set("value", val);
-        if (!OpSet(set)) return false;
+        {
+            Inner inner(lvloInternal_);
+            if (!OpSet(set)) return false;
+        }
+        if (SigIs(sig, "LVLO")) {
+            Path now;
+            uint32_t stored;
+            if (!FindUnique(formText, op, &now, &stored)) return false;
+            if (!LvloPlaceNew(now, rt, before, op.Find("after") || op.Find("before"), LvloSorted(b.subs), BoolOr(op, "force", false), formText)) return false;
+        }
         if (!leftZero.empty()) {
             std::string names;
             for (const auto& z : leftZero) names += (names.empty() ? "" : ", ") + z;
@@ -2759,8 +3162,12 @@ struct Editor::Impl {
         std::string owner = FormKey(item).substr(0, FormKey(item).rfind(':'));
         if (there == 0) return Fail("form_missing", itemText + ": " + owner + " has no record with that ID");
         if (there < 0) {
-            Warn(itemText + ": not checked that it exists" + std::string(allowed ? " and is a " + allowed->front() : "") +
-                 " (" + owner + " is not in the data folder; give --data)");
+            std::string kinds;
+            if (allowed) {
+                for (const auto& t : *allowed) kinds += (kinds.empty() ? "" : ", ") + t;
+                kinds = allowed->size() == 1 ? " and is a " + kinds : " and is one of " + kinds;
+            }
+            Warn(itemText + ": not checked that it exists" + kinds + " (" + owner + " is not in the data folder; give --data)");
         } else if (allowed && std::find(allowed->begin(), allowed->end(), type) == allowed->end()) {
             std::string list;
             for (const auto& t : *allowed) list += (list.empty() ? "" : " or ") + t;
@@ -3780,7 +4187,8 @@ struct Editor::Impl {
         return true;
     }
 
-    // An object ID for a new record: the one asked for (objectId), or the next free one at or above 0x800.
+    // An object ID for a new record: the one asked for (objectId), or the next free one at or above 0x800 (0x001
+    // in a light plugin with HEDR 1.71 and a master).
     // newNext: HEDR's next object ID afterwards, when it moves.
     bool AllocateId(const Value& op, uint32_t* out, std::optional<uint32_t>* newNext) {
         const auto& index = doc.Index();
@@ -3802,8 +4210,12 @@ struct Editor::Impl {
             if (id < 0x800 && e.masters_.empty()) return Fail("low_id_needs_master", "a plugin with no masters reads IDs below 0x800 as the engine's own");
             if (id >= next) *newNext = nextAfter(id);
         } else {
-            id = std::max<uint32_t>(next, 0x800);
-            while (id <= 0xFFFFFF && used.count(id)) ++id;
+            // From 0x800 up; a light plugin with HEDR 1.71 and a master from 0x001 up (its next object ID may sit below
+            // 0x800, and the Creation Kit gives that ID out).
+            id = std::max<uint32_t>(next, Light171() ? 0x001 : 0x800);
+            // Past IDs records hold and IDs broken references here name (a new record there would be what they name).
+            const std::set<uint32_t>& named = DanglingCached();
+            while (id <= 0xFFFFFF && (used.count(id) || named.count(id))) ++id;
             if (id > 0xFFFFFF) return Fail("id_exhausted", "no object IDs left: every ID from HEDR's next object ID to FFFFFF is used");
             *newNext = nextAfter(id);
         }
@@ -3920,6 +4332,12 @@ struct Editor::Impl {
             }
         }
 
+        // A leveled list is written sorted by level, as add-sub keeps it (each entry with its COED).
+        {
+            bool moved = false;
+            if (!SortLvloItems(t, b, &moved)) return Fail("order_semantic", t + " LVLO: the entries are not one run; give them one after another");
+            if (moved) Changed(doc.name() + ":" + Hex6(formId), "add-record", "LVLO", "", "entries sorted by level");
+        }
         auto rec = std::make_shared<Node>();
         std::memcpy(rec->header.data(), type.data(), 4);
         SetU32(rec.get(), 8, flags);
@@ -3931,9 +4349,26 @@ struct Editor::Impl {
 
         Path group;
         if (!GroupForNew(type, formId, flags, placed, &group)) return false;
+        const bool danglingCurrent = e.danglingRoot_ && e.danglingRoot_ == doc.rootPtr();
         InsertInGroup(group, rec);
         if (t == "CELL" && StrOr(op, "parent", "").empty()) BumpIncc(+1);
         if (!RefreshHedr(newNext ? std::optional<uint32_t>(*newNext) : std::nullopt)) return false;
+        // The broken-reference IDs AllocateId skips, kept current without a scan of the whole plugin: the new record
+        // holds its own ID now, and adds the own IDs it names that no record holds.
+        if (danglingCurrent) {
+            e.dangling_.erase(id);
+            std::vector<std::pair<Sig, uint32_t>> refs;
+            const uint32_t lowest = (self == 0 || e.version_ < 1.705f) ? 0x800 : 0x001;
+            if (e.FormIdsOf(*rec, &refs)) {
+                for (const auto& [s, v] : refs) {
+                    const uint32_t oid = v & 0xFFFFFF;
+                    if (v == 0 || v >> 24 < self || oid < lowest) continue;
+                    const std::vector<Path>* held = doc.Find(self << 24 | oid);
+                    if (!held || held->empty()) e.dangling_.insert(oid);
+                }
+            }
+            e.danglingRoot_ = doc.rootPtr();
+        }
         res.newForm = doc.name() + ":" + Hex6(formId);
         Changed(res.newForm, "add-record", t, "", "");
         MissingFieldsWarning(t, b);
@@ -4745,7 +5180,7 @@ struct Editor::Impl {
 
     // `dir`: the folder with the masters' files, for placing it by the load order rules. atEnd appends without
     // reading anything (checks and tests only: it can break those rules).
-    bool AddMaster(const std::string& name, bool force, const std::wstring& dir, bool atEnd) {
+    bool AddMaster(const std::string& name, bool force, const std::wstring& dir, bool atEnd, bool fileSize = false) {
         if (name.empty()) return Fail("bad_op", "add-master needs name");
         for (const auto& m : e.masters_) {
             if (Lower(m) == Lower(name)) {
@@ -4812,7 +5247,22 @@ struct Editor::Impl {
                 Bytes nameBytes(name.begin(), name.end());
                 nameBytes.push_back(0);
                 b.Insert(at, MakeSig("MAST"), std::move(nameBytes));
-                b.Insert(at + 1, MakeSig("DATA"), Bytes(8, 0));  // what shipped files hold
+                // 0: what shipped files hold; with fileSize, the master's file size (as an older Creation Kit wrote it).
+                Bytes size(8, 0);
+                if (fileSize && !dir.empty()) {
+                    int n = MultiByteToWideChar(CP_UTF8, 0, name.c_str(), -1, nullptr, 0);
+                    std::wstring w(static_cast<size_t>(std::max(n - 1, 0)), L'\0');
+                    MultiByteToWideChar(CP_UTF8, 0, name.c_str(), -1, w.data(), n);
+                    std::wstring file = dir;
+                    if (!file.empty() && file.back() != L'\\' && file.back() != L'/') file += L'\\';
+                    file += w;
+                    WIN32_FILE_ATTRIBUTE_DATA fa{};
+                    if (GetFileAttributesExW(file.c_str(), GetFileExInfoStandard, &fa)) {
+                        uint64_t s = (static_cast<uint64_t>(fa.nFileSizeHigh) << 32) | fa.nFileSizeLow;
+                        for (int k = 0; k < 8; ++k) size[k] = static_cast<uint8_t>(s >> (8 * k));
+                    }
+                }
+                b.Insert(at + 1, MakeSig("DATA"), std::move(size));
                 return true;
             })) {
             return false;
@@ -5311,7 +5761,7 @@ struct Editor::Impl {
     bool OpAddMaster(const Value& op) {
         const std::string& at = StrOr(op, "at", "");
         if (!at.empty() && at != "end") return Fail("bad_op", "at is \"end\" or left out");
-        return AddMaster(StrOr(op, "name", ""), BoolOr(op, "force", false), DataDir(op), at == "end");
+        return AddMaster(StrOr(op, "name", ""), BoolOr(op, "force", false), DataDir(op), at == "end", BoolOr(op, "fileSize", false));
     }
 
     // --- copy-as-override --------------------------------------------------
@@ -5631,11 +6081,12 @@ struct Editor::Impl {
             std::string text;
             if (id) {
                 std::string cls = cat.LstringClass(rtype, fs);
-                if (const std::string* found = inlineFrom->Find(id, cls)) text = *found;
+                // The field's own table only: text in another table is not this field's (MissingSourceText names it).
+                if (const std::string* found = inlineFrom->FindOwn(id, cls)) text = *found;
                 else if (!MissingSourceText(*inlineFrom, where, std::max(StringsClassIndex(cls), 0), id)) return false;
             }
             std::string err;
-            if (!EncodeLeaf(*l->pattern, Value::Str(text), nullptr, 0, false, out, &err)) return Fail("bad_value", err);
+            if (!EncodeLeaf(*l->pattern, Value::Str(text), nullptr, 0, false, out, &err, true)) return Fail("bad_value", err);
             return true;
         });
     }
@@ -6070,6 +6521,21 @@ struct Editor::Impl {
             PruneEmpty(up);
             if (interior) BumpIncc(-1);
             if (!RefreshHedr()) return false;
+            // A freed ID at or above the next object ID that references here still name: the counter goes past it
+            // (a light 1.71 plugin: to its lowest free ID past every such ID), so no new record takes it.
+            {
+                const uint32_t now = NextObjectId(), freed = stored & 0xFFFFFF;
+                if (freed >= (now & 0xFFFFFF)) {
+                    std::set<uint32_t> named = DanglingOwnRefs();
+                    if (named.count(freed)) {
+                        uint32_t want = Light171() ? LightNextId(named, SelfObjectIds()) : std::min<uint32_t>(freed + 1, 0xFFFFFF);
+                        if (want > (now & 0xFFFFFF)) {
+                            if (!RefreshHedr((now & 0xFF000000u) | want)) return false;
+                            Changed(doc.name(), "delete-record", "HEDR next object ID", Hex6(now & 0xFFFFFF), Hex6(want));
+                        }
+                    }
+                }
+            }
             for (const auto& [t, f, id] : kidsGone)
                 if (!SyncOnam(t, f, id, false)) return false;
             Changed(formText, "remove-record", rt);
@@ -6642,8 +7108,10 @@ struct Editor::Impl {
     }
 
     // The header's own counts made true again: the HEDR record count (groups and records, TES4 not counted), the
-    // next object ID raised past the highest object ID of the plugin's own records (never lowered; its high byte
-    // kept), and, in a plugin of the masters group, ONAM rebuilt as Bethesda's masters hold it (OnamExpected: the
+    // next object ID raised past the highest object ID of the plugin's own records and past the own IDs broken
+    // references name (never lowered; its high byte kept; a light plugin with HEDR 1.71 and a master instead gets
+    // the lowest free ID past those broken references' IDs, when the stored one is past 0xFFF or below one of
+    // them), and, in a plugin of the masters group, ONAM rebuilt as Bethesda's masters hold it (OnamExpected: the
     // required entries, plus the accepted ones already listed). Each
     // part runs unless the op says "count", "next" or "onam":
     // false. Only what differs is written.
@@ -6652,6 +7120,8 @@ struct Editor::Impl {
         bool doCount = BoolOr(op, "count", true), doNext = BoolOr(op, "next", true), doOnam = BoolOr(op, "onam", true);
         uint32_t count = doc.CountForHedr();
         std::vector<uint32_t> ids = SelfObjectIds();
+        const bool light171 = Light171();
+        const std::set<uint32_t> dangling = doNext ? DanglingOwnRefs() : std::set<uint32_t>{};
         std::vector<uint32_t> required, accepted;
         bool onamApplies = doOnam && InMasterGroup(doc);
         if (onamApplies) OnamExpected(doc, SelfIndex(), &required, &accepted);
@@ -6665,10 +7135,30 @@ struct Editor::Impl {
                     PutU32(h.data() + 4, count);
                     Changed(self, "refresh-header", "HEDR.count", std::to_string(oldCount), std::to_string(count));
                 }
-                if (doNext && !ids.empty() && (oldNext & 0xFFFFFF) <= ids.back()) {
-                    uint32_t next = (oldNext & 0xFF000000) | std::min<uint32_t>(ids.back() + 1, 0xFFFFFF);
-                    PutU32(h.data() + 8, next);
-                    Changed(self, "refresh-header", "HEDR.next", JsonText(Hex6(oldNext)), JsonText(Hex6(next)));
+                if (doNext) {
+                    const uint32_t old = oldNext & 0xFFFFFF;
+                    uint32_t want = old;
+                    if (light171) {
+                        // The lowest free ID past the broken references' IDs; moved there when the stored one is past
+                        // 0xFFF (and a free ID is left) or a broken reference's ID is at or above it.
+                        uint32_t lightNext = LightNextId(dangling, ids);
+                        uint32_t bound = 1;
+                        for (uint32_t d : dangling)
+                            if (d <= 0xFFF) bound = std::max(bound, d + 1);
+                        if ((old > 0xFFF && lightNext <= 0xFFF) || old < bound) want = lightNext;
+                    } else {
+                        // Raised past the highest own record and past every own ID a broken reference names (in a
+                        // light plugin, up to 0xFFF); never lowered.
+                        uint64_t past = ids.empty() ? 0 : static_cast<uint64_t>(ids.back()) + 1;
+                        for (uint32_t d : dangling)
+                            if (!IsLightSelf() || d <= 0xFFF) past = std::max<uint64_t>(past, static_cast<uint64_t>(d) + 1);
+                        if (past > old) want = static_cast<uint32_t>(std::min<uint64_t>(past, 0xFFFFFF));
+                    }
+                    if (want != old) {
+                        uint32_t next = (oldNext & 0xFF000000) | want;
+                        PutU32(h.data() + 8, next);
+                        Changed(self, "refresh-header", "HEDR.next", JsonText(Hex6(oldNext)), JsonText(Hex6(next)));
+                    }
                 }
                 if (!std::equal(h.begin(), h.end(), b.subs[i].data)) {
                     b.Replace(i, std::move(h));
@@ -6812,7 +7302,10 @@ struct Editor::Impl {
                     return Fail("low_id_needs_master", "next object ID " + Hex6(next & 0xFFFFFF) +
                                                            " is below 0x800: a plugin with no masters reads those IDs as the engine's own forms");
                 }
-                if (!ids.empty() && (next & 0xFFFFFF) <= ids.back()) {
+                // A light plugin with HEDR 1.71 and a master may count from a free ID below its highest record (new
+                // forms step past the IDs records hold); only an ID a record holds is refused there.
+                const bool clash = Light171() ? std::binary_search(ids.begin(), ids.end(), next & 0xFFFFFF) : !ids.empty() && (next & 0xFFFFFF) <= ids.back();
+                if (clash) {
                     if (!BoolOr(op, "force", false)) {
                         return Fail("id_in_use", "next object ID " + Hex6(next) + " is at or below " + Hex6(ids.back()) +
                                                      ", an object ID this plugin already uses: new forms would collide with it; force to set it anyway");
@@ -6864,6 +7357,30 @@ struct Editor::Impl {
             }
         }
         if (!setFlag("esm", 0x1) || !setFlag("esl", 0x200)) return false;
+        // Flagged light (HEDR 1.71, a master) without a next object ID given: one past 0xFFF (a renumbering of a plugin
+        // that was not light yet leaves 0x1000 when a kept record holds 0xFFF) goes to the lowest free ID, as
+        // refresh-header does, so new forms stay in the light range.
+        if (const Value* v = op.Find("esl"); v && v->kind() == Value::Kind::Bool && v->AsBool() && !op.Find("nextObjectId") && Light171()) {
+            uint32_t now = NextObjectId();
+            uint32_t lightNext = LightNextId(DanglingOwnRefs(), SelfObjectIds());
+            if ((now & 0xFFFFFF) > 0xFFF && lightNext <= 0xFFF) {
+                uint32_t next = (now & 0xFF000000u) | lightNext;
+                if (!EditTes4([&](OwnedBody& b) {
+                        size_t i = FindSub(b, "HEDR");
+                        if (i == SIZE_MAX || b.subs[i].size < 12) return Fail("bad_header", "no usable HEDR");
+                        Bytes h(b.subs[i].data, b.subs[i].data + b.subs[i].size);
+                        PutU32(h.data() + 8, next);
+                        b.Replace(i, std::move(h));
+                        return true;
+                    })) {
+                    return false;
+                }
+                char a[16], c[16];
+                snprintf(a, sizeof(a), "%08X", now);
+                snprintf(c, sizeof(c), "%08X", next);
+                Changed(self, "set-header", "nextObjectId", a, c);
+            }
+        }
         return true;
     }
 
@@ -7155,9 +7672,11 @@ struct Editor::Impl {
 
         // The rows: a renumbered record's new ID is an object ID a light plugin can hold. Never 0 (a null FormID);
         // at most 0xFFF; from 0x800 when the plugin's HEDR is 1.70 (1.71 allows 0x001 up). The HEDR is known for
-        // the plugin itself; for a dependent 0x001 is the floor.
+        // the plugin itself; for a dependent 0x001 is the floor. A plugin itself with no masters has 0x800 too: its
+        // own IDs below 0x800 read as the engine's hard-coded forms (index 00), as renumber and add-record refuse.
         // A renumbering (the map source or the row says "renumber") may give IDs past 0xFFF, unless the plugin is light.
-        const uint32_t floor = applied->asTarget && e.version_ < 1.705f ? 0x800 : 0x001;
+        const bool lowFloor = applied->asTarget && (e.version_ < 1.705f || self == 0);
+        const uint32_t floor = lowFloor ? 0x800 : 0x001;
         auto saysRenumber = [](const std::string& s) { return Lower(s).find("renumber") != std::string::npos; };
         const bool renumberMap = saysRenumber(m.mapSource);
         for (const auto& r : m.rows) {
@@ -7168,7 +7687,10 @@ struct Editor::Impl {
                 return Fail("bad_map", row + ": past 0xFFF, outside what a light plugin can hold (a map that renumbers past it says so: \"renumber\" in its map source or the row's how)");
             if (r.newId > 0xFFF && applied->asTarget && IsLightSelf())
                 return Fail("bad_map", row + ": past 0xFFF, and " + doc.name() + " is light (ESL flag or .esl), which holds 0x000-0xFFF only");
-            if (r.newId < floor) return Fail("bad_map", row + ": below 0x800, which a light plugin with HEDR 1.70 can't hold (1.71 allows 0x001 up)");
+            if (r.newId < floor) {
+                return Fail("bad_map", row + ": below 0x800, which " + doc.name() + " can't hold (HEDR 1.70" + std::string(self ? "" : ", or no masters") +
+                                           "; HEDR 1.71 with a master allows 0x001 up)");
+            }
         }
 
         // The map: unique old IDs; unique new IDs among the placed rows.
@@ -7240,6 +7762,7 @@ struct Editor::Impl {
             }
         };
         walk(doc.root());
+        std::set<uint32_t> danglingOwn;  // the plugin's own IDs that references here name and no record holds
         if (applied->asTarget) {
             std::map<uint32_t, uint32_t> finalOf;  // new object ID -> old, for the records this plugin owns
             std::set<uint32_t> own;
@@ -7287,7 +7810,8 @@ struct Editor::Impl {
             // The plugin's own references to IDs no record of it holds stay as stored; one the map gives to a record
             // would then name that record. Refused, as for a dependent (force-identity: written, with a warning).
             std::vector<std::string> retargeted;
-            for (uint32_t u : DanglingOwnRefs())
+            danglingOwn = DanglingOwnRefs();
+            for (uint32_t u : danglingOwn)
                 if (!renum.count(u) && newIds.count(u)) retargeted.push_back(doc.name() + ":" + Hex6(u));
             if (!retargeted.empty()) {
                 res.possibleMisses = retargeted;
@@ -7512,7 +8036,49 @@ struct Editor::Impl {
             // set-header require.
             std::vector<uint32_t> own = SelfObjectIds();
             uint64_t past = own.empty() ? 0 : static_cast<uint64_t>(own.back()) + 1;
-            uint32_t next = static_cast<uint32_t>(std::min<uint64_t>(std::max<uint64_t>({static_cast<uint64_t>(top) + 1, 0x800, past}), 0xFFFFFF));
+            // ... and past every own ID that a reference here names with no record holding it (kept free above): new
+            // records count up from this value (add-record here, the Creation Kit too), and the one that took such an
+            // ID would be what the broken reference names. A light map counts the IDs up to 0xFFF only (a light
+            // plugin never gives out more); a renumbering past 0xFFF of a plugin that is not light counts them all.
+            const bool wide = !IsLightSelf() && (renumberMap || top > 0xFFF);
+            uint64_t pastDangling = 0;
+            std::vector<uint32_t> beyond;
+            for (uint32_t u : danglingOwn) {
+                if (renum.count(u)) continue;  // an ID of the map: the references to it follow the map
+                if (u > 0xFFF && !wide) {
+                    beyond.push_back(u);
+                    continue;
+                }
+                pastDangling = std::max<uint64_t>(pastDangling, static_cast<uint64_t>(u) + 1);
+            }
+            const uint64_t without = std::max<uint64_t>({static_cast<uint64_t>(top) + 1, 0x800, past});
+            uint32_t next = static_cast<uint32_t>(std::min<uint64_t>(std::max(without, pastDangling), 0xFFFFFF));
+            size_t above = 0;
+            for (uint32_t u : beyond) above += u >= next;
+            const bool light171 = Light171();
+            bool raisedByDangling = pastDangling > without;
+            if (light171) {
+                // A light plugin with HEDR 1.71 and a master: the lowest free ID past the broken references' IDs, from
+                // 0x001 up (the Creation Kit steps past the IDs records hold), not past the highest record.
+                std::set<uint32_t> named;
+                for (uint32_t u : danglingOwn)
+                    if (!renum.count(u)) named.insert(u);
+                next = LightNextId(named, own);
+                raisedByDangling = next != LightNextId({}, own);
+                above = 0;  // a light plugin never gives out an ID past 0xFFF
+                if (next > 0xFFF) {
+                    Warn("note: " + doc.name() + " is full: every object ID from " + Hex6(pastDangling > 1 ? static_cast<uint32_t>(pastDangling) : 1) +
+                         " to 0xFFF is held by a record; HEDR's next object ID is " + Hex6(next) + ", past the light range");
+                }
+            }
+            if (raisedByDangling) {
+                Warn("HEDR's next object ID " + Hex6(next) + " is past the own ID(s) that broken references here name (highest " +
+                     Hex6(static_cast<uint32_t>(pastDangling - 1)) + "), so no new record takes one of them");
+            }
+            if (above) {
+                Warn(std::to_string(above) + " own ID(s) above 0xFFF that broken references here name stay above the next object ID: a light plugin "
+                                             "never gives them out; kept as a full plugin, new records would reach them in time");
+            }
             uint32_t before = NextObjectId();
             uint32_t stored = (before & 0xFF000000u) | next;
             if (stored != before) {
@@ -7663,14 +8229,17 @@ struct Editor::Impl {
     // The plugin's own references to its own object IDs that no record of it holds: FormIDs stored under its own
     // index (or past the master list, which the game reads as its own) naming nothing. Renumbering must not hand
     // those IDs out, or the references would name whatever record takes them.
+    // Below 0x800 a plugin without masters names the engine's own forms (the player 000014), and the game reads a
+    // HEDR 1.70 plugin's own IDs there as Skyrim.esm's: neither is a broken reference, and neither is counted.
     std::set<uint32_t> DanglingOwnRefs() {
         const uint32_t self = SelfIndex();
+        const uint32_t lowest = (self == 0 || e.version_ < 1.705f) ? 0x800 : 0x001;
         std::vector<uint32_t> own = SelfObjectIds();
         std::mutex mu;
         std::set<uint32_t> out;
         ByteMap probe = [&](uint32_t v) {
             uint32_t id = v & 0xFFFFFF;
-            if (v != 0 && v >> 24 >= self && id != 0 && !std::binary_search(own.begin(), own.end(), id)) {
+            if (v != 0 && v >> 24 >= self && id >= lowest && !std::binary_search(own.begin(), own.end(), id)) {
                 std::lock_guard<std::mutex> lock(mu);
                 out.insert(id);
             }
@@ -7679,6 +8248,14 @@ struct Editor::Impl {
         RemapStats probeStats;
         RemapTree(probe, {}, self, &probeStats);
         return out;
+    }
+    // DanglingOwnRefs of the current tree, kept while the tree is the same.
+    const std::set<uint32_t>& DanglingCached() {
+        if (e.danglingRoot_ != doc.rootPtr()) {
+            e.dangling_ = DanglingOwnRefs();
+            e.danglingRoot_ = doc.rootPtr();
+        }
+        return e.dangling_;
     }
     void WarnDanglingKept(const std::set<uint32_t>& dangling) {
         if (dangling.empty()) return;
@@ -7944,6 +8521,7 @@ struct Editor::Impl {
         if (!DamageGate(op, name)) return false;
         if (name == "localize") return OpLocalize(op);
         if (name == "delocalize") return OpDelocalize(op);
+        if (name == "convert-text-utf8") return OpConvertTextUtf8(op);
         if (name == "set") return OpSet(op);
         if (name == "add-sub") return OpAddSub(op);
         if (name == "remove-sub") return OpRemoveSub(op);
@@ -8251,6 +8829,40 @@ OpResult Editor::Apply(const Value& op) {
     return impl.res;
 }
 
+std::vector<size_t> Editor::MembersOutsideItems(const std::string& rt, const std::vector<SubView>& subs) const {
+    std::vector<size_t> out;
+    const auto* order = data_->order.Of(rt);
+    if (!order) return out;
+    for (size_t i = 0; i < subs.size(); ++i)
+        if (Impl::OnlyInsideEndMarkedItems(rt, *order, subs[i].sig) && !Impl::InsideEndMarkedItem(rt, subs, i)) out.push_back(i);
+    return out;
+}
+
+std::vector<size_t> Editor::UnclosedItems(const std::string& rt, const std::vector<SubView>& subs) const {
+    std::vector<size_t> out;
+    for (size_t i = 0; i < subs.size(); ++i) {
+        const GroupItem* g = Impl::EndMarkedGroup(rt, subs[i].sig);
+        if (!g) continue;
+        size_t k = i + 1;
+        while (k < subs.size() && !SigIs(subs[k].sig, g->end) && !Impl::EndMarkedGroup(rt, subs[k].sig)) ++k;
+        if (k == subs.size() || !SigIs(subs[k].sig, g->end)) out.push_back(i);
+    }
+    return out;
+}
+
+size_t Editor::PlacementOf(const std::string& rt, const std::vector<Sig>& sigs, const Sig& sig, std::string* why) {
+    Impl impl(*this);
+    OwnedBody b;
+    b.subs.reserve(sigs.size());
+    for (const Sig& s : sigs) b.Insert(b.subs.size(), s, Bytes{});
+    size_t at = 0;
+    if (!impl.PlaceNew(rt, b, sig, Value::Map(), &at, true)) {
+        *why = impl.res.code + ": " + impl.res.message;
+        return SIZE_MAX;
+    }
+    return at;
+}
+
 bool Editor::Undo() {
     if (undo_.empty()) return false;
     redo_.push_back({doc_->rootPtr(), strings_});
@@ -8452,7 +9064,8 @@ static bool MoveRetrying(const std::wstring& from, const std::wstring& to, DWORD
     }
 }
 
-bool CommitFiles(const std::vector<std::pair<std::wstring, std::wstring>>& moves, std::string* error) {
+bool CommitFiles(const std::vector<std::pair<std::wstring, std::wstring>>& moves, std::string* error, bool* intact) {
+    if (intact) *intact = true;
     auto narrow = [](const std::wstring& w) {
         int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
         std::string s(static_cast<size_t>(std::max(n, 0)), '\0');
@@ -8488,12 +9101,39 @@ bool CommitFiles(const std::vector<std::pair<std::wstring, std::wstring>>& moves
             return false;
         }
     }
+    // The temps reach the disk before any rename: after a power loss a final is the old file or the whole new one.
+    for (const auto& m : moves) {
+        HANDLE h = CreateFileW(m.first.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                               FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE) continue;  // checked by the rename below
+        FlushFileBuffers(h);
+        CloseHandle(h);
+    }
     std::vector<std::pair<std::wstring, std::wstring>> backups;  // final, its backup
     std::vector<std::wstring> placed;
-    auto rollback = [&] {
-        for (const auto& p : placed) DeleteFileW(p.c_str());
-        for (const auto& [final_, bak] : backups) MoveFileExW(bak.c_str(), final_.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+    // Puts every file back; what it could not is listed (an empty text: everything is as it was).
+    auto rollback = [&]() -> std::string {
+        std::string left;
+        auto note = [&](const std::string& s) { left += (left.empty() ? "" : "; ") + s; };
+        std::set<std::wstring> backedUp;
+        for (const auto& b : backups) backedUp.insert(b.first);
+        for (const auto& p : placed) {
+            // A placed final with a backup is replaced by the backup below; a new one is deleted.
+            if (backedUp.count(p)) continue;
+            if (!DeleteFileW(p.c_str()) && GetLastError() != ERROR_FILE_NOT_FOUND)
+                note(narrow(p) + " (new) could not be deleted (error " + std::to_string(GetLastError()) + ")");
+        }
+        for (const auto& [final_, bak] : backups) {
+            if (!MoveRetrying(bak, final_, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+                note(narrow(final_) + " could not be put back (error " + std::to_string(GetLastError()) + "): the old file is " + narrow(bak));
+        }
         dropTemps();
+        if (!left.empty() && intact) *intact = false;
+        return left;
+    };
+    auto rolledBack = [&](const std::string& what) {
+        std::string left = rollback();
+        return left.empty() ? what + ": every file was put back as it was" : what + "; NOT put back: " + left;
     };
     for (const auto& [temp, final_] : moves) {
         if (GetFileAttributesW(final_.c_str()) == INVALID_FILE_ATTRIBUTES) continue;
@@ -8502,8 +9142,9 @@ bool CommitFiles(const std::vector<std::pair<std::wstring, std::wstring>>& moves
         DeleteFileW(bak.c_str());
         if (!MoveRetrying(final_, bak, MOVEFILE_WRITE_THROUGH)) {
             if (GetLastError() == ERROR_FILE_NOT_FOUND) continue;  // gone since (another run moved it): nothing to keep
-            *error = narrow(final_) + " could not be moved aside (error " + std::to_string(GetLastError()) + "): nothing was replaced";
-            rollback();
+            std::string what = narrow(final_) + " could not be moved aside (error " + std::to_string(GetLastError()) + ")";
+            std::string left = rollback();
+            *error = left.empty() ? what + ": nothing was replaced" : what + "; NOT put back: " + left;
             return false;
         }
         backups.emplace_back(final_, bak);
@@ -8511,8 +9152,7 @@ bool CommitFiles(const std::vector<std::pair<std::wstring, std::wstring>>& moves
     for (const auto& [temp, final_] : moves) {
         // REPLACE_EXISTING: another run may have put a file there since (last writer wins, as before).
         if (!MoveRetrying(temp, final_, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-            *error = "cannot rename " + narrow(final_) + " into place (error " + std::to_string(GetLastError()) + "): every file was put back as it was";
-            rollback();
+            *error = rolledBack("cannot rename " + narrow(final_) + " into place (error " + std::to_string(GetLastError()) + ")");
             return false;
         }
         placed.push_back(final_);
@@ -8856,7 +9496,7 @@ SelfCheck RunSelfCheck(const std::wstring& path, const PatternCatalog& cat) {
                         continue;
                     }
                     uint32_t id = U32(parsed.subs[i].data);
-                    if (!id || tables.Find(id, cls)) continue;
+                    if (!id || tables.FindOwn(id, cls)) continue;
                     ++c.lstringDangling;
                     bool text = true;
                     for (int k = 0; k < 4; ++k) {
@@ -9020,14 +9660,21 @@ const char* OpHelp() {
       (occurrence without after / before: bad_op). Nothing else moves. A list's count follows
       (KSIZ, COCT, SPCT, LLCT, CITC, PRKZ, IDLC, SMQN QNAM, MGEF ESCE in
       DATA.counter_effect_count); one that would not
-      fit (LLCT, IDLC: 255) is refused (count_overflow). A field the Creation
-      Kit reads but never writes (INFO QSTI, NPC_ ENAM / HEAD, RACE INAM /
-      JNAM / XNAM) is refused (load_only; force adds it with a warning), here
-      and in add-record.
+      fit (LLCT, IDLC: 255) is refused (count_overflow). Leveled lists
+      (LVLI, LVLN, LVSP) stay sorted by level: a new LVLO goes after the
+      entries of its level; an "after"/"before" that would unsort the list is
+      refused (order_semantic; force: a warning), as is a set of an LVLO's
+      level that would. A field the Creation Kit reads but never writes
+      (INFO QSTI, NPC_ ENAM / HEAD, RACE INAM / JNAM / XNAM) is refused
+      (load_only; force adds it with a warning), here and in add-record.
   {"op":"remove-sub","form":F,"sig":"KWDA"[,"occurrence":n]}
       Takes its followers along (CNTO+COED, CTDA+CIS1/2, MODL+MODT/MODS, an
       effect's EFIT and conditions, the parts of a FURN marker, HDPT extra
-      part, REGN area, MESG button, AVIF perk node, DEBR model), and a list
+      part, REGN area, MESG button, AVIF perk node, DEBR model, a placed
+      reference's map marker XMRK, patrol XPRD, room marker XRMR and water
+      current XCVL / XCZC, QUST created object ALCO, PERK entry point function
+      EPFT, NPC_ tint layer TINI and sound type CSDT / CSDI, WEAP enchantment
+      EITM; the same table add-sub places followers by), and a list
       item's whole run: FACT rank (RNAM), QUST stage (INDX), log entry
       (QSDT), objective (QOBJ), alias (ALST / ALLS to ALED), INFO response
       (TRDT), PERK entry (PRKE to PRKF), SCEN phase (HNAM to HNAM), action
@@ -9127,7 +9774,7 @@ const char* OpHelp() {
       overrides leave ONAM, and its own records go only while nothing outside
       the group points at them (referenced, with referencedBy; force removes
       them anyway).
-  {"op":"add-master","name":"Other.esm"[,"data":"<folder>"][,"at":"end"]}
+  {"op":"add-master","name":"Other.esm"[,"data":"<folder>"][,"at":"end"][,"fileSize":true]}
       Placed by the load order rules, from the masters' own files in data (or
       --data): every .esm, .esl or ESM-flagged plugin before every .esp without
       the ESM flag (the ESL flag alone doesn't count), and every master before the
@@ -9143,6 +9790,8 @@ const char* OpHelp() {
       an NPC_ (looked up here, in a copy's source, or in --data; through the
       map for apply-map on a dependent), a rank otherwise; 0 and -1 are none.
       An owner whose type can't be found leaves it a number, with a warning.
+      The master's DATA holds 0 (as shipped plugins do); fileSize: its
+      file's size in data.
       Refused: a plugin of the masters group (.esm, .esl or ESM-flagged) taking
       an .esp without the ESM flag as a master (not_a_master); a HEDR 0.94
       target (le_format); a master that has this plugin, or a master of its
@@ -9189,6 +9838,22 @@ const char* OpHelp() {
       nothing: an ID with no text in its own table refuses it and names the
       fields (force writes them empty). The tables on disk are not touched;
       INTV is not changed.
+  {"op":"convert-text-utf8"[,"language":"english"][,"codepage":1252]
+                           [,"codepages":{"polish":1250}]}
+      Existing text that is not UTF-8 rewritten as UTF-8 (the game reads text
+      as UTF-8 in every language): a plain plugin's text fields inline, a
+      localized plugin's string tables (every language found, or language),
+      entries keeping their IDs; the three tables of a language are saved
+      together. ASCII and valid UTF-8 stay as they are. Each language is read
+      in its own code page (1252 western, 1250 polish / czech / hungarian,
+      1251 russian, 1253 greek, 1254 turkish, 932 japanese); one with none
+      known (chinese) is refused unless codepages names it; codepage sets one
+      for all, and is the inline text's (default 1252). Every
+      converted text is listed with its bytes before and after. A byte the
+      code page leaves undefined refuses it (bad_text): nothing changes.
+  New text is always written as UTF-8, in tables and inline; text not
+  touched keeps its bytes. A table that holds entries that are not UTF-8
+  gets a warning with their count (convert-text-utf8 converts them).
   A localized plugin with text where an ID belongs (a subrecord not 4 bytes,
   or 4 bytes of text that are no ID of its table: what a Creation Kit save of a
   localized plugin leaves) refuses every op; force lets an op that touches no
@@ -9277,7 +9942,9 @@ const char* OpHelp() {
       reference when the new run on has none; Reference (2) needs "reference"
       (a placed reference); Quest Alias (5), Package Data (6) and Event Data
       (7) need their index as "param3" (parameter 3; the reference stays 0, as
-      in every Bethesda condition); leaving 5 / 6 / 7 puts param3 back to -1. CITC counts the conditions after it: FACT and MUST
+      in every Bethesda condition); leaving 5 / 6 / 7 puts param3 back to -1.
+      set CTDA[n].reference to a non-zero value with a run on other than 2:
+      bad_value (force: a warning). CITC counts the conditions after it: FACT and MUST
       have one only while they have conditions, SMBN, SMEN and SMQN always
       (0 when empty), a PACK branch's is kept.
   Scripts (VMAD), versions 4 and 5, object formats 1 and 2 (others refused;
@@ -9406,7 +10073,9 @@ const char* OpHelp() {
       force-possible. The map document is written before the plugin is moved
       into place (a map that can't be written leaves no output), to
       skqe-ESLification\<plugin>.json/.csv beside the output (--map-doc <file>
-      elsewhere, --no-map-doc skips it). --dependents --load-order <plugins.txt>
+      elsewhere, --no-map-doc skips it: not recommended, as without the map
+      document later runs (apply-map on dependents, --dependents updates,
+      undo) can't follow the renumbering). --dependents --load-order <plugins.txt>
       --data <folder>: the map's plugin (the plugin given must be it), then
       every plugin of the load order that has it as a master, written beside
       --out; all checked first (the ops and every output path), nothing written

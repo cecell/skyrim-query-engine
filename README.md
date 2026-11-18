@@ -395,6 +395,19 @@ in `src/edit/ops.h`, with undo, redo and structured results).
   count) that gives that data another layout, a field whose catalog layout is an open question (`data/catalog_open.csv`),
   object IDs a light plugin or a `HEDR` below 1.71 can't hold. `force` accepts the ones that can be accepted. `"raw":"<hex>"` replaces a whole
   subrecord with no catalog involved.
+- **A new plugin from nothing (`new-plugin`):** `skqeedit new-plugin X.esp [--version 1.70] [--master Skyrim.esm]..
+  [--esm] [--esl] [--localized] [--author T] [--description T] [--data <folder>] [--load-order plugins.txt]` writes
+  the header the Creation Kit writes for an empty plugin: `TES4` at form version 44, `HEDR` 1.71 (or 1.70) with record
+  count 0 and next object ID 0x800 (0x001 for a light plugin with `HEDR` 1.71 and a master), `CNAM` (the author, else `DEFAULT` as the CK writes) / `SNAM` when
+  given (UTF-8), the masters, `INTV` 1. Masters go through `add-master`: with `--data` placed by the load order rules
+  and each `DATA` holding the master's file size, else in the order given with `DATA` 0. An existing file is kept
+  unless `--overwrite` (or `--force`).
+- **One layout per write:** some fields have two layouts by form version under the same names (a perk's quest stage
+  is one byte below form version 43 and two from 43 on; an effect's magnitude a whole number below 22 and a float from
+  22 on). Reading, either serves. Writing (`set` by name, `add-sub` with values, every op that encodes a named value),
+  an existing record takes the layout its own form version selects, and a new record is form version 44 and takes
+  that layout; a value the layout can't hold is refused, never written in the other layout's bytes. Only
+  `set-form-version` changes the version, and with it the layout later writes use (the bytes stay as they are).
 - **A damaged header refuses every op** (`bad_header`, force or not): `HEDR` missing, twice, not first or not 12
   bytes; a `MAST` empty, without its NUL, listed twice (case does not count), naming the plugin itself, or without an
   8-byte `DATA` after it; a `DATA` not after a `MAST`; two `CNAM` or `SNAM`, or one without its NUL. `upgrade-le`
@@ -408,11 +421,27 @@ in `src/edit/ops.h`, with undo, redo and structured results).
   alias, a dialogue response, a perk entry, a scene's phases, actions and actors, a package's data inputs, procedure
   branches and event blocks, a race's body and head parts, tints, tint presets and morphs...); a count that would
   overflow is refused. A scene's phases and actions are marker pairs (`HNAM` .. `HNAM`, `ANAM` .. `ANAM`): the closing
-  marker is no item of its own.
+  marker is no item of its own. A field written at several places (a package's `PDTO` / `CNAM`, a quest's
+  conditions) is placed by the copy each existing field is, read in file order; a field of a group goes into its group
+  at its rank (`NAM1` of an INFO response before `NAM2`, `MODT` before `MODS`); the members of a placed reference's
+  map marker, patrol data, room marker and water currents stay with their leader (the game reads them by place); a
+  cell's `FULL` is its name, after `EDID`. A follower (`CIS1`, `COED`, an effect's `CTDA`) goes into the last item of
+  its leader; `"after":"<leader>","occurrence":n` names another. A leveled list's `COED` names its entry: with
+  `"entry":"<its item's FormID>"` (the `LVLO` that references it; refused `ambiguous_position` when several do), or
+  with `after` / `occurrence`; without either (or with `after` / `before` but no `occurrence`) it is refused when the
+  list has more than one entry. `entry` anywhere else (another signature, a container's `COED`) or together with
+  `after` / `before` / `occurrence` is refused (`bad_op`). A member an item
+  holds once (an effect's `EFIT`, a tint layer's `TINC`, an `LVLO`'s `COED`, ...) is not added to an item that has it
+  (`duplicate_member`, with or without `after`; `force` writes it, with a warning). A new item's first subrecord (a
+  new alias `ALST` / `ALLS`) goes after the last item's end marker, never inside an item; it is written alone, with a
+  warning that its end marker (`ALED`) is still to come: add the item's fields, then the end marker with `after`
+  naming its last field. `remove-sub` of a group's first subrecord takes the
+  group, by the same table; a follower alone can still be removed.
 - **`move-sub`** moves the n-th item of a run of repeated subrecords (with its followers, or its whole item) to
   another place in the same run. Lists the game reads as a set (inventory `CNTO`, `SPLO`, `XLKR`, an NPC's factions, perks
   and head parts, `ARMA` models, `LTEX` grass) move freely; leveled `LVLO` entries move within their level (every
-  Bethesda leveled list is sorted by level; across levels needs `force`);
+  Bethesda leveled list is sorted by level; across levels needs `force`; `add-sub` puts a new `LVLO` after the entries
+  of its level, and an `after` / `before` or a `set` of a level that would unsort the list is refused the same way);
   for any other list the order may mean something the catalog can't tell, so it needs `force` (`order_semantic`).
   Quest log entries, scene phases and package data inputs are never moved (other data names them by their place),
   and conditions move with `move-condition`.
@@ -448,7 +477,8 @@ in `src/edit/ops.h`, with undo, redo and structured results).
   after or before `NEXT`...), at any place in it; `move-condition` reorders a list. FormID parameters take the record
   types of the function's parameter (`src/edit/ctda_param_types.inc`, from UESP's function data; checked against
   every condition of the five base masters), a run-on reference a placed reference, a global comparison a `GLOB`.
-  A change of the Use Global bit or of run on carries the value it changes with it, or is refused. `CITC` follows as
+  A change of the Use Global bit or of run on carries the value it changes with it, or is refused; a reference goes with
+  run on 2 (Reference) only. `CITC` follows as
   in Bethesda's records: `FACT` and `MUST` have it only while they have conditions, `SMBN`, `SMEN` and `SMQN` always.
 - **Scripts:** the `vmad-*` ops add, remove and move scripts and properties (every type, arrays included), set a
   property's value, type, name or status, edit array elements, add and remove fragments of `INFO`, `PACK`, `PERK`,
@@ -499,17 +529,26 @@ in `src/edit/ops.h`, with undo, redo and structured results).
   write it to the plugin's string tables, in the table the catalog names for the field
   (`STRINGS`, `DLSTRINGS` or `ILSTRINGS`). An entry no other field shares is changed in
   place; otherwise the field gets a new ID, one above the highest ID in the three tables of
-  every language found. The same text again is "unchanged" (compared as text). New text is
-  written in the encoding the table's entries use: UTF-8 (as Skyrim.esm's english tables)
-  or Windows-1252 (as tables saved by the Creation Kit); a table of ASCII only follows the
-  language's other tables, else UTF-8. Text the table can't hold, or a table holding both
-  encodings, is refused (`text_encoding`). Save writes that language's three tables beside the output, in its
+  every language found. The same text again is "unchanged" (compared as text).
+  Save writes that language's three tables beside the output, in its
   `Strings` folder and named after it, every other entry kept byte for byte; other
   languages, the input's tables and archives are never written. A number (or
   `[LSTRING:0x..]`) sets the ID itself, and must have text in the field's own table.
   Refused rather than guessed: empty text, no tables while the plugin holds string IDs,
   a damaged table, an ID listed twice with different text. `localize` and `delocalize`
   turn a plain plugin's inline text into tables and back, all or nothing.
+- **Text is written as UTF-8.** The game reads string tables and inline text as UTF-8 in every language and converts
+  nothing, so every new text skqeedit writes is UTF-8, in tables and inline. Text an op does not touch keeps its bytes
+  (a table entry, an inline name). A table that holds entries that are not UTF-8 (the Creation Kit's and other
+  editors' saves hold Windows-1252) takes new UTF-8 text with a warning that counts them. `convert-text-utf8`
+  converts what is there: a plain plugin's inline text fields, or a localized plugin's string tables (every language
+  found, or `language`), each language read in its own code page (1252 western, 1250 polish / czech / hungarian, 1251 russian, 1253
+  greek, 1254 turkish, 932 japanese; a language with none known, chinese, refused unless named), inline text as
+  Windows-1252, unless `codepage` (or `codepages` per language, e.g.
+  `{"polish":1250}`) names another; ASCII and UTF-8 are left alone, IDs stay, each converted text is listed with its
+  bytes before and after, and a byte the code page leaves undefined refuses it. Script names, property names and
+  condition strings (`VMAD`, `CIS1`, `CIS2`) are not display text and stay Windows-1252, and so do file paths
+  (`MODL`, `ICON`, texture sets: the game finds files by them) and other text that is no text field.
 - **Damaged localized plugins:** text written inline under the localized flag (a text
   subrecord that is not a 4-byte ID, or four bytes of text that are no ID of its table)
   is what a Creation Kit save of a localized plugin leaves. `skqeedit selfcheck` reports
@@ -543,9 +582,10 @@ in `src/edit/ops.h`, with undo, redo and structured results).
   as renumbered and left alone; partly renumbered, a new ID holding another record, or a map without types to
   confirm it: refused (`map_mismatch`), never renumbered a second time.
 - **Map rows are checked:** a renumbered record's new ID is never 0, never past 0xFFF, and not below 0x800 when the
-  plugin's `HEDR` is 1.70 (1.71 allows 0x001 up). A map that renumbers rather than compacts says so (`renumber` in
+  plugin's `HEDR` is 1.70 or it has no masters (1.71 with a master allows 0x001 up). A map that renumbers rather than compacts says so (`renumber` in
   its map source or in the row's `how`): its new IDs may go past 0xFFF, unless the plugin is light (ESL flag or
-  `.esl`). IDs are hex, 1 to 6 digits (7-8 only with the top byte 00), no sign, no spaces.
+  `.esl`). After a renumbering `HEDR`'s next object ID is past every own ID a broken reference names (no record
+  holds it), so no new record takes one. IDs are hex, 1 to 6 digits (7-8 only with the top byte 00), no sign, no spaces.
 - **Interior cells follow their new ID:** an interior `CELL` lives in the block (object ID mod 10) and sub-block
   ((object ID / 10) mod 10) of its object ID. A renumbered cell moves to the block and sub-block of its new ID, its
   child group (references, navmeshes) with it, in the renumbered plugin and in every dependent that overrides it.
@@ -608,7 +648,9 @@ in `src/edit/ops.h`, with undo, redo and structured results).
   carry its index (overrides of its records, and injected ones). The load order is the game's: the five base masters,
   the Creation Club plugins of `Skyrim.ccc` (beside the Data folder), then `plugins.txt`. A renumbering run with `--load-order` and `--data`
   but without `--dependents` lists them too, as not updated.
-- **The map document is always written** (`--no-map-doc` skips it): `skqe-ESLification\<plugin>.json` and `.csv`
+- **The map document is always written** (`--no-map-doc` skips it, which is not recommended: without the map
+  document later runs - apply-map on dependents, `--dependents` updates, undo - can't follow the renumbering; the
+  result carries a note saying so): `skqe-ESLification\<plugin>.json` and `.csv`
   beside the output plugin (`--map-doc <file>` puts it elsewhere), and the result says where. The map document, the
   string tables and the plugin move into place together: when any of them can't, none is replaced (an earlier map
   document, tables and plugin stay as they were) and no output is left behind. It holds the map with
@@ -724,6 +766,8 @@ than what was written; **note**, harmless (or nothing known to read it).
 | `WRONG_TYPE` | warning | a FormID naming a record of a type its field doesn't hold, where that is known (the table `set` and `add-item` check against; a condition's parameters by its function, its run-on reference a placed reference, a global comparison value a GLOB, as `set` and `add-condition` check them) | |
 | `LEVELED_CYCLE` | error | leveled lists (`LVLI`, `LVLN`, `LVSP`) that reach themselves through their entries, within the plugin or, with the masters' files, through the masters' lists; one finding per cycle with the chain | |
 | `CK_CRASH_FIELD` | error | a field signature the Creation Kit crashes on when it loads it there (`XPPA` on cells and placed projectiles, `XAPR` on cells, `PACK` `PKDD`, `PKPT`, `PKE2` with `PKFD`) | |
+| `ITEM_NOT_CLOSED` | warning | an item that runs to an end marker (a quest alias `ALST` / `ALLS` .. `ALED`, a perk entry `PRKE` .. `PRKF`) whose end marker never comes: another such item opens first, or the record ends | |
+| `MEMBER_OUTSIDE_ITEM` | warning | a field written only inside an item that runs to an end marker (a quest alias's `ALRT`, `ALFL`, ...; a perk entry point's `EPFT`, `PRKC`, ...) standing outside every such item | |
 | `PERSISTENT_GROUP_NOT_FLAGGED` | warning | a reference in a cell's persistent group without the Persistent flag | |
 | `FLAGGED_IN_TEMPORARY_GROUP` | note | the Persistent flag on a reference in a temporary group | |
 

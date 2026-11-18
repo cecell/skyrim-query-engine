@@ -73,7 +73,8 @@ const char* const kCodes[] = {"NOT_A_PLUGIN", "DAMAGED_STRUCTURE", "DAMAGED_RECO
                               "LOW_ID_REF_WITHOUT_171", "LOW_ID_NO_MASTER", "CK_CRASH_FIELD", "HEDR_MISSING", "HEDR_170", "HEDR_094", "HEDR_VERSION_UNKNOWN",
                               "HEDR_COUNT", "NEXT_OBJECT_ID", "NEXT_OBJECT_ID_LIGHT", "MASTER_DUPLICATE", "MASTER_UNUSED", "MASTER_MISSING",
                               "MASTER_ORDER", "MASTER_GROUP_ORDER", "ONAM_MISSING", "ONAM_EXTRA", "TOP_GROUP_LABEL", "INVALID_REF",
-                              "WRONG_TYPE", "LEVELED_CYCLE", "HEADER_DAMAGED", "LOCALIZED_DAMAGE"};
+                              "WRONG_TYPE", "LEVELED_CYCLE", "HEADER_DAMAGED", "LOCALIZED_DAMAGE", "MEMBER_OUTSIDE_ITEM",
+                              "ITEM_NOT_CLOSED"};
 
 bool IsPlaced(const std::string& t) {
     return t == "REFR" || t == "ACHR" || t == "PGRE" || t == "PMIS" || t == "PARW" || t == "PBEA" || t == "PFLA" ||
@@ -170,6 +171,7 @@ struct Checker {
     std::vector<std::string> masters;
     uint32_t self = 0;
     std::wstring dir;  // the masters' folder, or empty
+    std::set<uint32_t> danglingOwn;  // own object IDs that references name and no record holds
 
     std::string FormKey(uint32_t stored) const {
         uint32_t h = stored >> 24;
@@ -248,6 +250,7 @@ struct Checker {
         std::vector<std::vector<Pending>> pending(threads);
         std::vector<std::vector<char>> usedBy(threads, std::vector<char>(self + 1, 0));
         std::vector<uint64_t> unscanned(threads, 0);
+        std::vector<std::vector<uint32_t>> danglingBy(threads);
         std::atomic<size_t> nextRec{0};
         auto work = [&](unsigned slot) {
             std::vector<char>& used = usedBy[slot];
@@ -312,6 +315,20 @@ struct Checker {
                                        ""));
                     continue;
                 }
+                // A field written only inside an item that runs to an end marker (a quest alias's, a perk entry point's)
+                // standing outside every such item: the Creation Kit and the game read it as no alias's (or drop it).
+                for (size_t k : ed.MembersOutsideItems(type, parsed.subs)) {
+                    std::string sig(parsed.subs[k].sig.data(), 4);
+                    out.push_back(Make("warning", "MEMBER_OUTSIDE_ITEM", form, type, sig,
+                                       sig + " (subrecord " + std::to_string(k) + ") is a field of an item it stands outside of",
+                                       "the field belongs to an alias or a perk entry and is read by its place there", ""));
+                }
+                for (size_t k : ed.UnclosedItems(type, parsed.subs)) {
+                    std::string sig(parsed.subs[k].sig.data(), 4);
+                    out.push_back(Make("warning", "ITEM_NOT_CLOSED", form, type, sig,
+                                       sig + " (subrecord " + std::to_string(k) + ") opens an item whose end marker never comes (another item opens first, or the record ends)",
+                                       "the fields after it are read as the next item's, or the item runs on", ""));
+                }
                 for (const CrashField& c : kCrashFields) {
                     if (type != c.type) continue;
                     bool has = false, hasWith = c.with == nullptr;
@@ -349,6 +366,10 @@ struct Checker {
                         JudgeRef(form, type, ref, true, SigText(target->sig()), &out);
                     } else if (vh >= self) {
                         JudgeRef(form, type, ref, false, "", &out);
+                        // An own ID no record holds: HEDR's next object ID must stay past it (below 0x800 without
+                        // masters or under 1.70 it is the engine's or Skyrim.esm's form, not this plugin's).
+                        const uint32_t oid = v & 0xFFFFFF;
+                        if (oid != 0 && !((self == 0 || !lowIdsRead171) && oid < 0x800)) danglingBy[slot].push_back(oid);
                     } else {
                         pending[slot].push_back({i, ref});
                     }
@@ -386,6 +407,7 @@ struct Checker {
             if ((l >> 24) < self) used[l >> 24] = 1;
         uint64_t notScanned = 0;
         for (uint64_t u : unscanned) notScanned += u;
+        for (const auto& d : danglingBy) danglingOwn.insert(d.begin(), d.end());
 
         // References into masters: resolved in their files (the last master that holds the form wins, so forms a
         // later master injects under an earlier one's index are found). Without the files: not judged, and said.
@@ -587,27 +609,58 @@ struct Checker {
         }
         uint32_t maxOwn = 0;
         bool any = false;
+        std::vector<uint32_t> ownIds;
         for (const auto& en : doc.Index()) {
             if ((en.first >> 24) < self) continue;
             maxOwn = std::max(maxOwn, en.first & 0xFFFFFF);
+            ownIds.push_back(en.first & 0xFFFFFF);
             any = true;
         }
-        if (any && (hdr.next & 0xFFFFFF) <= maxOwn) {
-            rep.findings.push_back(Make("note", "NEXT_OBJECT_ID", "", "TES4", "HEDR.next",
-                                        "next object ID " + Hex(hdr.next & 0xFFFFFF, 6) + " is not past the highest own object ID " + Hex(maxOwn, 6),
-                                        "the Creation Kit hands out new object IDs upward from the stored value (at least 0x800); the game does not use it",
-                                        "refresh-header"));
-        }
+        std::sort(ownIds.begin(), ownIds.end());
+        const uint32_t next = hdr.next & 0xFFFFFF;
         const std::string low = Lower(doc.name());
         const bool light = (doc.tes4()->flags() & 0x200) != 0 || EndsWith(low, ".esl");
-        if (light && (hdr.next & 0xFFFFFF) > 0xFFF) {
+        // The same rule as the ops that set it (renumber, compact-light, apply-map, refresh-header). The Creation Kit
+        // hands out new object IDs upward from the stored value, stepping past IDs that records hold; an own ID that
+        // only a broken reference names is no record, so a new form would take it and the reference would name that.
+        // A light plugin with HEDR 1.71 and a master counts from 0x001: a free ID below its highest record is fine.
+        const bool light171 = light && hdr.version >= 1.705f && self > 0;
+        uint32_t bound = 0;  // one past the highest own ID a broken reference names (a light plugin: up to 0xFFF)
+        for (uint32_t d : danglingOwn)
+            if (!light || d <= 0xFFF) bound = std::max(bound, d + 1);
+        if (!light171 && any && next <= maxOwn) {
+            rep.findings.push_back(Make("note", "NEXT_OBJECT_ID", "", "TES4", "HEDR.next",
+                                        "next object ID " + Hex(next, 6) + " is not past the highest own object ID " + Hex(maxOwn, 6),
+                                        "the Creation Kit hands out new object IDs upward from the stored value (at least 0x800); the game does not use it",
+                                        "refresh-header"));
+        } else if (next < bound) {
+            rep.findings.push_back(Make("note", "NEXT_OBJECT_ID", "", "TES4", "HEDR.next",
+                                        "next object ID " + Hex(next, 6) + " is not past own object ID " + Hex(bound - 1, 6) +
+                                            ", which references here name with no record holding it",
+                                        "the Creation Kit hands out new object IDs upward from the stored value: a new form would take that ID and "
+                                        "the broken reference would name it",
+                                        "refresh-header"));
+        }
+        if (light && next > 0xFFF) {
             // A note: every Creation Club light plugin has a next object ID past 0xFFF (they were compacted after
             // they were made), so nothing breaks from it on its own.
+            std::string room;
+            std::string fix;
+            if (light171) {
+                uint32_t n = std::max<uint32_t>(bound, 1);
+                while (std::binary_search(ownIds.begin(), ownIds.end(), n)) ++n;
+                if (n <= 0xFFF) {
+                    room = "; " + Hex(n, 6) + " is the lowest free ID (refresh-header sets it there)";
+                    fix = "refresh-header";
+                } else {
+                    room = "; every object ID up to 0xFFF is held: the plugin is full";
+                }
+            }
             rep.findings.push_back(Make("note", "NEXT_OBJECT_ID_LIGHT", "", "TES4", "HEDR.next",
-                                        "next object ID " + Hex(hdr.next & 0xFFFFFF, 6) + " is past 0xFFF, the last object ID a light plugin holds",
+                                        "next object ID " + Hex(next, 6) + " is past 0xFFF, the last object ID a light plugin holds" + room,
                                         "a new form would get an ID a light plugin can't hold (skqeedit's add-record refuses it); the game "
                                         "does not use the value, and Bethesda's light plugins have such values too",
-                                        ""));
+                                        fix));
         }
     }
 

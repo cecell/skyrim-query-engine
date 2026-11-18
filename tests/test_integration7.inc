@@ -159,11 +159,13 @@ void TestRemovePerkConditionTab() {
     CHECK(BytesOf(f.Out(), kItemId, "CTDA", 1) == Ctda(0, kOne, 72, 8));
 }
 
-// H8: table text is compared as text, and new entries follow the encoding of the table's entries.
+// H8: table text is compared as text. integration-8 (the game reads every table as UTF-8): new entries are always
+// UTF-8, whatever the table holds; this test pinned integration-7's follow-the-table rule and was corrected.
 void TestTableTextEncoding() {
     {
         // A Windows-1252 table (E9 = e acute): the same text is "unchanged" and no table is written; new text is
-        // written as Windows-1252; text it can't hold is refused.
+        // written as UTF-8 (was: Windows-1252), with a warning naming the entries that are not UTF-8; Cyrillic is
+        // written too (was: refused). The old entry keeps its bytes.
         LocDir d(L"skqeedit_tests_i7_cp1252");
         WriteBytes(d.in / L"L.esp", LocPlugin());
         d.Tables("L", "english", Table(0, {{1, "caf\xE9"}, {2, "Book"}}), Table(1, {{3, "Desc"}}), Table(2, {}));
@@ -172,13 +174,13 @@ void TestTableTextEncoding() {
         CHECK(r.ok && r.changes.size() == 1 && r.changes[0].what == "unchanged");
         CHECK(f.ed->TableOutputs((d.out / L"L.esp").wstring()).empty());
         r = f.ed->Apply(Op(R"({"op":"add-sub","form":"L.esp:000802","sig":"FULL","value":"na\u00efve \u2019"})"));
-        CHECK(r.ok);
+        CHECK(r.ok && HasWarning(r, "holds 1 entry that is not UTF-8"));
         r = f.ed->Apply(Op(R"({"op":"set","form":"L.esp:000801","field":"FULL","value":"\u0416"})"));
-        CHECK(!r.ok && r.code == "text_encoding");
+        CHECK(r.ok);
         SaveOptions so;
         std::string why;
         CHECK(f.ed->Save((d.out / L"L.esp").wstring(), so, &why));
-        CHECK(d.OutTable("L_english.STRINGS") == Table(0, {{1, "caf\xE9"}, {2, "Book"}, {4, "na\xEFve \x92"}}));
+        CHECK(d.OutTable("L_english.STRINGS") == Table(0, {{1, "caf\xE9"}, {2, "\xD0\x96"}, {4, "na\xC3\xAFve \xE2\x80\x99"}}));
     }
     {
         // A UTF-8 table (as Skyrim.esm's english tables): new text stays UTF-8; the same text is unchanged.
@@ -196,8 +198,8 @@ void TestTableTextEncoding() {
         CHECK(d.OutTable("L_english.STRINGS") == Table(0, {{1, "caf\xC3\xA9"}, {2, "Book"}, {4, "\xD0\x96"}}));
     }
     {
-        // ASCII-only STRINGS, a Windows-1252 DLSTRINGS: the language's other tables decide; a table holding both
-        // encodings refuses text that is not ASCII (ASCII is fine).
+        // ASCII-only STRINGS, a Windows-1252 DLSTRINGS: UTF-8 (was: the other tables decided, Windows-1252); a table
+        // holding both encodings takes UTF-8 text with a warning (was: refused).
         LocDir d(L"skqeedit_tests_i7_sibling");
         WriteBytes(d.in / L"L.esp", LocPlugin());
         d.Tables("L", "english", Table(0, {{1, "Ring"}, {2, "Book"}}), Table(1, {{3, "D\xE9sc"}}), Table(2, {}));
@@ -209,13 +211,13 @@ void TestTableTextEncoding() {
         m.Tables("L", "english", Table(0, {{1, "caf\xE9"}, {2, "caf\xC3\xA9"}}), Table(1, {{3, "Desc"}}), Table(2, {}));
         FileFixture g(m.in / L"L.esp");
         r = g.ed->Apply(Op(R"({"op":"set","form":"L.esp:000800","field":"FULL","value":"R\u00efng"})"));
-        CHECK(!r.ok && r.code == "text_encoding");
+        CHECK(r.ok && HasWarning(r, "holds 1 entry that is not UTF-8"));
         r = g.ed->Apply(Op(R"({"op":"set","form":"L.esp:000800","field":"FULL","value":"Ring"})"));
         CHECK(r.ok);
         SaveOptions so;
         std::string why;
         CHECK(f.ed->Save((d.out / L"L.esp").wstring(), so, &why));
-        CHECK(d.OutTable("L_english.STRINGS") == Table(0, {{1, "R\xEFng"}, {2, "Book"}}));
+        CHECK(d.OutTable("L_english.STRINGS") == Table(0, {{1, "R\xC3\xAFng"}, {2, "Book"}}));
     }
 }
 

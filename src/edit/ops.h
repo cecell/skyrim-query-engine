@@ -11,11 +11,13 @@
 #include "edit/formid_map.h"
 
 #include <map>
+#include <set>
 #include <memory>
 #include <string>
 #include <vector>
 
 #include "edit/document.h"
+#include "edit/record_body.h"
 #include "pattern_engine.h"
 #include "strings.h"
 
@@ -121,8 +123,9 @@ struct SaveOptions {
 // Moves written files (temp, final) into place as one: every final that exists is checked for write access first
 // (nothing is touched when one can't be replaced), then moved to a backup name, then every temp is renamed to its
 // final; a failure on the way deletes what was placed, puts every backup back and deletes the temps. The backups
-// go only after the last rename. *error says what failed.
-bool CommitFiles(const std::vector<std::pair<std::wstring, std::wstring>>& moves, std::string* error);
+// go only after the last rename. Each temp is flushed to disk before it is renamed. *error says what failed, and
+// names every file the rollback could not put back (with its backup's name); *intact (when given) is false then.
+bool CommitFiles(const std::vector<std::pair<std::wstring, std::wstring>>& moves, std::string* error, bool* intact = nullptr);
 
 // The edited plugin's string tables of one language, as the ops left them.
 struct LanguageTables {
@@ -227,6 +230,18 @@ public:
     float version() const { return version_; }
     bool localized() const { return localized_; }
 
+    // Where add-sub with no "after" / "before" would put a new `sig` in a record of type `rt` whose subrecords have
+    // the signatures `sigs` (in order): its index, or SIZE_MAX with *why (the refusal's code: message). For the
+    // placement proof; the document is not touched.
+    size_t PlacementOf(const std::string& rt, const std::vector<Sig>& sigs, const Sig& sig, std::string* why);
+    // Subrecords of a record of type `rt` that are written only inside an item running to an end marker (a quest
+    // alias's fields, a perk entry point's) and stand outside every such item here: their indexes. For check.
+    // Thread safe.
+    std::vector<size_t> MembersOutsideItems(const std::string& rt, const std::vector<SubView>& subs) const;
+    // First subrecords of items that run to an end marker (a quest alias, a perk entry) whose end marker never comes:
+    // another such item opens first, or the record ends. Their indexes. For check. Thread safe.
+    std::vector<size_t> UnclosedItems(const std::string& rt, const std::vector<SubView>& subs) const;
+
 private:
     struct Impl;
     friend struct Impl;
@@ -255,6 +270,9 @@ private:
     std::map<std::string, int> loadRank_;  // lower-case name -> position in the load order
     std::map<std::wstring, std::unique_ptr<Document>> sources_;  // plugins copied from
     std::map<std::string, std::unique_ptr<StringTables>> sourceStrings_;  // their text, by plugin name + language
+    // The plugin's own IDs that broken references name, for the tree they were found in (add-record skips them).
+    NodePtr danglingRoot_;
+    std::set<uint32_t> dangling_;
     void LoadHeaderFacts();
 };
 

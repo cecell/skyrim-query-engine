@@ -220,10 +220,22 @@ void StringTables::Load(const std::wstring& dir, const std::string& pluginBaseNa
     }
 }
 
-const std::string* StringTables::Find(uint32_t id, const std::string& cls) const {
+const std::string* StringTables::FindOwn(uint32_t id, const std::string& cls) const {
     int c = cls == "dlstrings" ? 1 : cls == "ilstrings" ? 2 : 0;
     auto it = tables_[c].find(id);
     return it == tables_[c].end() ? nullptr : &it->second;
+}
+
+const std::string* StringTables::Find(uint32_t id, const std::string& cls) const {
+    if (const std::string* own = FindOwn(id, cls)) return own;
+    // Not in the field's own table: the first of the other two that holds the ID (text a mod put in another table).
+    const int first = cls == "dlstrings" ? 1 : cls == "ilstrings" ? 2 : 0;
+    for (int c = 0; c < 3; ++c) {
+        if (c == first) continue;
+        auto it = tables_[c].find(id);
+        if (it != tables_[c].end()) return &it->second;
+    }
+    return nullptr;
 }
 
 }  // namespace skqe

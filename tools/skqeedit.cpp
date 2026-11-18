@@ -507,6 +507,36 @@ bool MapDocConflict(const std::vector<OpResult>& results, const OutputArgs& o, s
     return false;
 }
 
+// Makes `dir` with its missing parents; the folders it made are added to *made, outermost first.
+void MakeFolders(const std::filesystem::path& dir, std::vector<std::filesystem::path>* made) {
+    std::error_code ec;
+    std::vector<std::filesystem::path> missing;
+    for (std::filesystem::path p = dir; !p.empty() && !std::filesystem::exists(p, ec); p = p.parent_path()) {
+        missing.push_back(p);
+        if (p == p.parent_path()) break;
+    }
+    std::filesystem::create_directories(dir, ec);
+    for (auto it = missing.rbegin(); it != missing.rend(); ++it)
+        if (std::filesystem::is_directory(*it, ec)) made->push_back(*it);
+}
+
+// A failed save leaves no folder it made: each goes again, innermost first, while it is empty.
+void RemoveMadeFolders(const std::vector<std::filesystem::path>& made) {
+    for (auto it = made.rbegin(); it != made.rend(); ++it) RemoveDirectoryW(it->c_str());
+}
+
+// How many map documents a run writes: one per renumbered plugin (its renumberings in one run are joined), one per
+// map this plugin was updated against as a dependent.
+size_t MapDocCount(const std::vector<OpResult>& results) {
+    std::set<std::string> targets;
+    size_t n = 0;
+    for (const auto& r : results) {
+        if (!r.mapApplied) continue;
+        if (!r.mapApplied->asTarget || targets.insert(Lower(r.mapApplied->source.plugin)).second) ++n;
+    }
+    return n;
+}
+
 // After apply-map and the save: the map's plugin gets a full document (its map, the file before and after);
 // a dependent gets its section added to the document (replacing an older section for the same plugin). The
 // document is read from mapDoc when that exists (and is of the same map: MapDocConflict), else from the map the op
@@ -514,7 +544,8 @@ bool MapDocConflict(const std::vector<OpResult>& results, const OutputArgs& o, s
 // With `moves`, every document is written to temp files, listed in *moves (temp, final) for the caller to move into
 // place with the plugin (CommitFiles); without, straight to its place.
 bool WriteMapDocs(const std::vector<OpResult>& results, const std::wstring& input, const std::wstring& saved, const OutputArgs& o,
-                  std::string* error, std::wstring* written, std::vector<std::pair<std::wstring, std::wstring>>* moves = nullptr) {
+                  std::string* error, std::wstring* written, std::vector<std::pair<std::wstring, std::wstring>>* moves = nullptr,
+                  std::vector<std::filesystem::path>* madeFolders = nullptr) {
     // The map's own plugin: one document for every renumbering of it in this run.
     std::vector<OpResult> merged;
     for (const auto& r : results) {
@@ -537,8 +568,8 @@ bool WriteMapDocs(const std::vector<OpResult>& results, const std::wstring& inpu
     for (const auto& r : merged) {
         const MapApplied& a = *r.mapApplied;
         const std::wstring docPath = MapDocPathOf(o, a);
-        std::error_code ec;
-        std::filesystem::create_directories(std::filesystem::path(docPath).parent_path(), ec);
+        std::vector<std::filesystem::path> ignored;
+        MakeFolders(std::filesystem::path(docPath).parent_path(), madeFolders ? madeFolders : &ignored);
         FileIdentity before, after;
         if (!IdentityOf(input, &before) || !IdentityOf(saved, &after)) {
             *error = "cannot read the plugin files for the map document";
@@ -659,6 +690,7 @@ bool RunOne(const std::wstring& plugin, const std::vector<skqe::Value>& ops, con
     }
     json += "]";
     std::string saveError;
+    std::vector<std::wstring> tablesWritten;  // the string tables the save writes
     if (ok && !o.dryRun) {
         SaveOptions so;
         so.overwrite = o.overwrite;
@@ -676,24 +708,32 @@ bool RunOne(const std::wstring& plugin, const std::vector<skqe::Value>& ops, con
             so.stagedNewFolder = &stagedFolder;
         }
         std::vector<std::pair<std::wstring, std::wstring>> docMoves;
+        std::vector<std::filesystem::path> madeFolders;  // folders this save made (the output's, the map document's)
         auto dropStaged = [&] {
             for (const auto& t : stagedTables) DeleteFileW(t.first.c_str());
             for (const auto& t : docMoves) DeleteFileW(t.first.c_str());
             DeleteFileW(staged.c_str());
             if (!stagedFolder.empty()) RemoveDirectoryW(stagedFolder.c_str());  // only while empty
         };
-        if (maps && MapDocConflict(r->results, o, &saveError)) {
+        if (maps && !o.mapDoc.empty() && MapDocCount(r->results) > 1) {
+            // --map-doc names one document; two maps would both be written there.
+            saveError = "refused: this run writes " + std::to_string(MapDocCount(r->results)) +
+                        " map documents (one per map: a dependent's update and a renumbering of the plugin, or two dependents' updates), and "
+                        "--map-doc names one file. Leave --map-doc out (each goes to its default place) or run the ops one by one. Nothing was written.";
+            ok = false;
+        } else if (maps && MapDocConflict(r->results, o, &saveError)) {
             ok = false;
         } else {
             // The output's folder is made (Save refuses a game Data folder, made or not).
             std::error_code ec;
             std::filesystem::path parent = std::filesystem::absolute(o.out, ec).parent_path();
             std::string why;
-            if (!parent.empty() && CanWriteOutput(o.out, true, {}, &why)) std::filesystem::create_directories(parent, ec);
+            if (!parent.empty() && CanWriteOutput(o.out, true, {}, &why)) MakeFolders(parent, &madeFolders);
+            tablesWritten = s.editor->TableOutputs(o.out);
             if (!s.editor->Save(o.out, so, &saveError)) {
                 ok = false;
             } else if (maps) {
-                if (!WriteMapDocs(r->results, plugin, staged, o, &saveError, &r->mapDoc, &docMoves)) {
+                if (!WriteMapDocs(r->results, plugin, staged, o, &saveError, &r->mapDoc, &docMoves, &madeFolders)) {
                     ok = false;
                     dropStaged();
                     r->mapDoc.clear();
@@ -705,8 +745,9 @@ bool RunOne(const std::wstring& plugin, const std::vector<skqe::Value>& ops, con
                     std::error_code ec2;
                     moves.emplace_back(staged, std::filesystem::absolute(o.out, ec2).wstring());
                     std::string why2;
-                    if (!CommitFiles(moves, &why2)) {
-                        saveError = "nothing was saved (plugin, string tables and map document left as they were): " + why2;
+                    bool intact = true;
+                    if (!CommitFiles(moves, &why2, &intact)) {
+                        saveError = (intact ? "nothing was saved (plugin, string tables and map document left as they were): " : "the save failed: ") + why2;
                         ok = false;
                         dropStaged();
                         r->mapDoc.clear();
@@ -714,6 +755,7 @@ bool RunOne(const std::wstring& plugin, const std::vector<skqe::Value>& ops, con
                 }
             }
         }
+        if (!ok) RemoveMadeFolders(madeFolders);
     }
     json += ",\"ok\":" + std::string(ok ? "true" : "false");
     auto str = [](const std::string& v) {
@@ -729,9 +771,21 @@ bool RunOne(const std::wstring& plugin, const std::vector<skqe::Value>& ops, con
         fs::path out = fs::absolute(o.out, ec);
         fs::path table = out.parent_path() / L"Strings" / (out.stem().wstring() + L"_english.STRINGS");
         if (!fs::exists(table, ec)) {
-            json += ",\"strings_note\":" + str("the plugin is localized and no string tables were written (no text changed): it reads its text from " +
-                                               Narrow(table.wstring()) + " and the .DLSTRINGS / .ILSTRINGS beside it; copy its tables there");
+            if (tablesWritten.empty()) {
+                json += ",\"strings_note\":" + str("the plugin is localized and no string tables were written (no text changed): it reads its text from " +
+                                                   Narrow(table.wstring()) + " and the .DLSTRINGS / .ILSTRINGS beside it; copy its tables there");
+            } else {
+                // Some languages' tables were written (the ones an op changed), english not: name both sides.
+                std::string names;
+                for (const auto& w : tablesWritten) names += (names.empty() ? "" : ", ") + Narrow(fs::path(w).filename().wstring());
+                json += ",\"strings_note\":" + str("string tables written: " + names + "; the plugin's other tables (english: " + Narrow(table.wstring()) +
+                                                   " and its .DLSTRINGS / .ILSTRINGS, and any other language's) were not changed and are not beside the output: copy them there");
+            }
         }
+    }
+    if (o.noMapDoc) {
+        json += ",\"note\":" + str("--no-map-doc: no FormID map document was written. Not recommended: without it, later skqeedit runs (apply-map on "
+                                   "dependents, --dependents updates, undo) can't follow a renumbering of this plugin.");
     }
     if (ok && !r->mapDoc.empty()) {
         json += ",\"map_document\":" + str(Narrow(r->mapDoc));
@@ -759,7 +813,10 @@ bool FindDependents(const OutputArgs& o, const std::string& target, std::vector<
     for (const char* b : {"Skyrim.esm", "Update.esm", "Dawnguard.esm", "HearthFires.esm", "Dragonborn.esm"}) names.emplace_back(b, false);
     {
         std::error_code ec;
-        std::filesystem::path ccc = std::filesystem::absolute(std::filesystem::path(o.data), ec).parent_path() / L"Skyrim.ccc";
+        // "Data\" or "Data/" ends in an empty name: drop it, so the folder's parent is the game folder.
+        std::filesystem::path dataFolder = std::filesystem::absolute(std::filesystem::path(o.data), ec);
+        while (!dataFolder.has_filename() && dataFolder.has_relative_path()) dataFolder = dataFolder.parent_path();
+        std::filesystem::path ccc = dataFolder.parent_path() / L"Skyrim.ccc";
         std::vector<std::string> cc;
         std::string ignored;
         if (std::filesystem::exists(ccc, ec) && skqe::edit::ReadLoadOrder(ccc.wstring(), &cc, &ignored))
@@ -1456,6 +1513,184 @@ int CmdOneOp(const std::wstring& opName, const std::vector<std::wstring>& args) 
     return RunOps(plugin, {op}, o);
 }
 
+// skqeedit new-plugin <file>: a new, empty plugin with a header as the Creation Kit writes one: TES4 at form version
+// 44, HEDR (1.71, or 1.70 with --version 1.70; record count 0; next object ID 0x800, or 0x001 for a light plugin with
+// HEDR 1.71 and a master), CNAM (the author, else "DEFAULT" as the CK writes) / SNAM when given (UTF-8), the masters with their DATA, INTV 1. Flags: --esm, --esl,
+// --localized. Masters (--master, repeatable) are added by add-master: placed by the load order rules from their files
+// with --data (DATA then holds each file's size), else in the order given. An existing file is kept unless --overwrite
+// (or --force).
+int CmdNewPlugin(const std::vector<std::wstring>& args) {
+    OutputArgs o;
+    std::vector<std::string> masters;
+    std::string author, description;
+    bool haveAuthor = false, haveDescription = false, esm = false, esl = false, localized = false;
+    float version = 1.71f;
+    for (size_t i = 0; i < args.size(); ++i) {
+        const std::wstring& a = args[i];
+        if (a == L"--master" && i + 1 < args.size()) masters.push_back(Narrow(args[++i]));
+        else if (a == L"--author" && i + 1 < args.size()) author = Narrow(args[++i]), haveAuthor = true;
+        else if (a == L"--description" && i + 1 < args.size()) description = Narrow(args[++i]), haveDescription = true;
+        else if (a == L"--version" && i + 1 < args.size()) {
+            std::wstring v = args[++i];
+            if (v == L"1.70" || v == L"1.7") version = 1.70f;
+            else if (v != L"1.71") {
+                fprintf(stderr, "--version: 1.71 or 1.70\n");
+                return 2;
+            }
+        } else if (a == L"--esm") esm = true;
+        else if (a == L"--esl") esl = true;
+        else if (a == L"--localized") localized = true;
+        else if (a == L"--data" && i + 1 < args.size()) o.data = args[++i];
+        else if (a == L"--load-order" && i + 1 < args.size()) o.loadOrder = args[++i];
+        else if (a == L"--overwrite" || a == L"--force") o.overwrite = true;
+        else if (a.rfind(L"--", 0) == 0) {
+            fprintf(stderr, "new-plugin: unknown option %ls\n", a.c_str());
+            return 2;
+        } else if (o.out.empty()) o.out = a;
+        else {
+            fprintf(stderr, "new-plugin takes one file\n");
+            return 2;
+        }
+    }
+    if (o.out.empty()) {
+        fprintf(stderr, "usage: skqeedit new-plugin <file> [--version 1.70] [--master X.esm].. [--esm] [--esl] [--localized] [--author T] "
+                        "[--description T] [--data <folder>] [--load-order <plugins.txt>] [--overwrite]\n");
+        return 2;
+    }
+    // The header bytes; the ops below add the rest, so every rule of theirs holds.
+    auto put32 = [](std::vector<uint8_t>* b, uint32_t v) {
+        for (int k = 0; k < 4; ++k) b->push_back(static_cast<uint8_t>(v >> (8 * k)));
+    };
+    std::vector<uint8_t> body;
+    for (char c : std::string("HEDR")) body.push_back(static_cast<uint8_t>(c));
+    body.push_back(12), body.push_back(0);
+    uint32_t vbits;
+    std::memcpy(&vbits, &version, 4);
+    put32(&body, vbits);
+    put32(&body, 0);
+    put32(&body, 0x800);
+    for (char c : std::string("INTV")) body.push_back(static_cast<uint8_t>(c));
+    body.push_back(4), body.push_back(0);
+    put32(&body, 1);
+    std::vector<uint8_t> file;
+    for (char c : std::string("TES4")) file.push_back(static_cast<uint8_t>(c));
+    put32(&file, static_cast<uint32_t>(body.size()));
+    put32(&file, (esm ? 0x1u : 0u) | (esl ? 0x200u : 0u));  // localized: by the localize op below (it writes the tables)
+    put32(&file, 0);  // FormID
+    put32(&file, 0);  // version control
+    file.push_back(44), file.push_back(0);  // form version, as the Creation Kit writes
+    file.push_back(0), file.push_back(0);
+    file.insert(file.end(), body.begin(), body.end());
+    // Written under the output's own name in a folder of its own, then edited and saved to --out like any plugin.
+    std::error_code ec;
+    std::filesystem::path out = std::filesystem::absolute(o.out, ec);
+    std::filesystem::path tempDir = std::filesystem::temp_directory_path(ec) / (L"skqeedit-new" + std::to_wstring(GetCurrentProcessId()));
+    std::filesystem::create_directories(tempDir, ec);
+    std::filesystem::path temp = tempDir / out.filename();
+    {
+        std::ofstream f(temp, std::ios::binary);
+        f.write(reinterpret_cast<const char*>(file.data()), static_cast<std::streamsize>(file.size()));
+        if (!f) {
+            fprintf(stderr, "cannot write %ls\n", temp.c_str());
+            return 2;
+        }
+    }
+    std::vector<skqe::Value> ops;
+    for (const auto& m : masters) {
+        skqe::Value op = skqe::Value::Map();
+        op.Set("op", skqe::Value::Str("add-master"));
+        op.Set("name", skqe::Value::Str(m));
+        if (o.data.empty()) op.Set("at", skqe::Value::Str("end"));
+        else op.Set("fileSize", skqe::Value::Bool(true));
+        ops.push_back(op);
+    }
+    skqe::Value header = skqe::Value::Map();
+    header.Set("op", skqe::Value::Str("set-header"));
+    // No author given: "DEFAULT", what the Creation Kit writes then.
+    header.Set("author", skqe::Value::Str(haveAuthor ? author : std::string("DEFAULT")));
+    if (haveDescription) header.Set("description", skqe::Value::Str(description));
+    // A light plugin with HEDR 1.71 and a master counts its own object IDs from 0x001.
+    if (esl && version > 1.705f && !masters.empty()) header.Set("nextObjectId", skqe::Value::Str("000001"));
+    ops.push_back(header);
+    if (localized) {
+        // The flag and its three (empty) english tables beside the plugin, as a localized plugin reads them.
+        skqe::Value loc = skqe::Value::Map();
+        loc.Set("op", skqe::Value::Str("localize"));
+        ops.push_back(loc);
+    }
+    int code = RunOps(temp.wstring(), ops, o);
+    std::filesystem::remove_all(tempDir, ec);
+    return code;
+}
+
+// skqeedit placement-proof <layouts.tsv> <out.tsv>: for each line (records <TAB> type <TAB> signatures <TAB> indexes),
+// each listed signature is taken out and placed again by add-sub's rule (no after / before); one line out per test:
+// records, type, index, signature, the place it got (or -1 and the refusal). Read-only.
+int CmdPlacementProof(const std::vector<std::wstring>& args) {
+    if (args.size() != 2) {
+        fprintf(stderr, "usage: skqeedit placement-proof <layouts.tsv> <out.tsv>\n");
+        return 2;
+    }
+    std::string text, err;
+    skqe::PatternCatalog catalog;
+    EditData data;
+    if (!ReadFileText(ExeFolder() + L"patterns.json", &text) || !catalog.Load(text, &err) || !LoadEditData(ExeFolder(), &catalog, &data, &err)) {
+        fprintf(stderr, "patterns.json / edit data: %s\n", err.c_str());
+        return 2;
+    }
+    // An empty plugin to hold the editor (nothing of it is read by the placement rule).
+    std::vector<uint8_t> tes4 = {'T', 'E', 'S', '4', 18, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 44, 0, 0, 0,
+                                 'H', 'E', 'D', 'R', 12, 0, 0x48, 0xE1, 0xDA, 0x3F, 0, 0, 0, 0, 0, 8, 0, 0};
+    auto doc = Document::FromMemory(tes4.data(), tes4.size(), "Proof.esp", &err);
+    if (!doc) {
+        fprintf(stderr, "%s\n", err.c_str());
+        return 2;
+    }
+    Editor ed(doc.get(), &data);
+    std::ifstream in(std::filesystem::path(args[0]), std::ios::binary);
+    std::ofstream out(std::filesystem::path(args[1]), std::ios::binary);
+    if (!in || !out) {
+        fprintf(stderr, "cannot open the input or the output\n");
+        return 2;
+    }
+    std::string line;
+    uint64_t tests = 0;
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        std::vector<std::string> col;
+        for (size_t p = 0;;) {
+            size_t q = line.find('\t', p);
+            col.push_back(line.substr(p, q == std::string::npos ? std::string::npos : q - p));
+            if (q == std::string::npos) break;
+            p = q + 1;
+        }
+        if (col.size() < 4) continue;
+        std::vector<Sig> sigs;
+        for (size_t p = 0; p < col[2].size(); p += 5) {
+            Sig s{};
+            std::memcpy(s.data(), col[2].data() + p, 4);
+            sigs.push_back(s);
+        }
+        for (size_t p = 0; p < col[3].size();) {
+            size_t q = col[3].find(',', p);
+            size_t i = static_cast<size_t>(std::stoul(col[3].substr(p, q == std::string::npos ? std::string::npos : q - p)));
+            p = q == std::string::npos ? col[3].size() : q + 1;
+            if (i >= sigs.size()) continue;
+            std::vector<Sig> rest = sigs;
+            rest.erase(rest.begin() + static_cast<std::ptrdiff_t>(i));
+            std::string why;
+            size_t at = ed.PlacementOf(col[1], rest, sigs[i], &why);
+            for (auto& c : why)
+                if (c == '\t' || c == '\n' || c == '\r') c = ' ';
+            out << col[0] << '\t' << col[1] << '\t' << i << '\t' << std::string(sigs[i].data(), 4) << '\t'
+                << (at == SIZE_MAX ? std::string("-1") : std::to_string(at)) << '\t' << why << '\n';
+            ++tests;
+        }
+    }
+    printf("{\"tests\":%llu}\n", static_cast<unsigned long long>(tests));
+    return 0;
+}
+
 // skqeedit tree: the group and record skeleton, one line each, from the editor's own reading of the file.
 void PrintTree(const Node& n, int depth) {
     for (const auto& c : n.children) {
@@ -1672,7 +1907,9 @@ was not asked to change as it was.
       --allow-missing, --accept-injections <patch>), --target-file <the
       compacted plugin> (checked before a dependent is updated; --data serves
       too), --force-identity, --force-possible, --map-doc, --no-map-doc
-      (skqeedit ops: apply-map). compact-light and renumber (--start <hex>)
+      (skqeedit ops: apply-map; --no-map-doc is not recommended: without the
+      map document later runs - apply-map on dependents, --dependents
+      updates, undo - can't follow the renumbering). compact-light and renumber (--start <hex>)
       take the same options but --target-file; renumber takes no
       --accept-injections. With --load-order and --data but no --dependents,
       the result lists the plugins that have the renumbered one as a master
@@ -1704,6 +1941,20 @@ was not asked to change as it was.
       Read-only. Groups and records, one line each: group type and label;
       record type, stored FormID, flags, form version and the header's
       version-control bytes, in file order.
+  skqeedit new-plugin <file> [--version 1.70] [--master X.esm].. [--esm]
+      [--esl] [--localized] [--author T] [--description T] [--data <folder>]
+      [--load-order <plugins.txt>] [--overwrite]
+      A new, empty plugin with the header the Creation Kit writes: HEDR 1.71
+      (or 1.70), next object ID 0x800 (0x001 for a light plugin with HEDR 1.71
+      and a master), author and description as UTF-8, the masters (placed by
+      the load order rules from their files with --data, which also gives each
+      master's DATA its file size; else in the order given), INTV 1. An
+      existing file is kept unless --overwrite (or --force).
+  skqeedit placement-proof <layouts.tsv> <out.tsv>
+      Read-only check of where add-sub places new subrecords: each input line
+      (records, type, signatures, indexes) has each listed subrecord taken out
+      and placed again; one line out per test (records, type, index,
+      signature, the place it got or -1 and the refusal).
   skqeedit ops
       The ops and their arguments: set, add-sub, remove-sub, add-item,
       remove-item, add-record, copy-as-override, copy-as-new, duplicate,
@@ -1845,6 +2096,31 @@ int CmdRebuild(const std::vector<std::wstring>& args) {
     return 0;
 }
 
+// Path options as typed (shell completion leaves a trailing "\" or "/" on a folder). A folder option loses its
+// trailing separators, so "Data\" and "Data" name the same folder and its parent is the game folder (Skyrim.ccc
+// lives there). A file option that ends in a separator names a folder, not a file: refused with a clear message.
+bool NormalisePathArgs(std::vector<std::wstring>* args) {
+    static const std::set<std::wstring> kFolders = {L"--data", L"--out-dir"};
+    static const std::set<std::wstring> kFiles = {L"--out", L"--map-doc", L"--load-order", L"--target-file", L"--ops", L"--csv", L"--db", L"--patterns"};
+    auto isSep = [](wchar_t c) { return c == L'\\' || c == L'/'; };
+    for (size_t i = 0; i + 1 < args->size(); ++i) {
+        const std::wstring& opt = (*args)[i];
+        std::wstring& v = (*args)[i + 1];
+        if (kFolders.count(opt)) {
+            // Keep a root ("C:\", "\"): its separator is the folder.
+            while (v.size() > 1 && isSep(v.back()) && !(v.size() == 3 && v[1] == L':')) v.pop_back();
+            ++i;
+        } else if (kFiles.count(opt)) {
+            if (!v.empty() && isSep(v.back())) {
+                fprintf(stderr, "%ls %ls: names a folder (it ends in a separator); give a file\n", opt.c_str(), v.c_str());
+                return false;
+            }
+            ++i;
+        }
+    }
+    return true;
+}
+
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
@@ -1854,6 +2130,7 @@ int wmain(int argc, wchar_t** argv) {
     }
     std::wstring cmd = argv[1];
     std::vector<std::wstring> args(argv + 2, argv + argc);
+    if (!NormalisePathArgs(&args)) return 2;
     if (cmd == L"roundtrip") return CmdRoundTrip(args);
     if (cmd == L"selfcheck") return CmdSelfCheck(args);
     if (cmd == L"mastercheck") return CmdMasterCheck(args);
@@ -1863,6 +2140,8 @@ int wmain(int argc, wchar_t** argv) {
     if (cmd == L"tree") return CmdTree(args);
     if (cmd == L"list-dependents") return CmdListDependents(args);
     if (cmd == L"check") return CmdCheck(args);
+    if (cmd == L"new-plugin") return CmdNewPlugin(args);
+    if (cmd == L"placement-proof") return CmdPlacementProof(args);
     if (cmd == L"ops") {
         puts(OpHelp());
         return 0;
@@ -1872,7 +2151,7 @@ int wmain(int argc, wchar_t** argv) {
                               L"rebuild-onam",
                               L"set-flags", L"move-ref", L"set-form-version", L"set-header", L"apply-map", L"compact-light",
                               L"renumber", L"copy-as-new", L"duplicate", L"change-formid", L"remove-override",
-                              L"upgrade-le", L"refresh-header", L"localize", L"delocalize", L"undelete-refs", L"clean-itm",
+                              L"upgrade-le", L"refresh-header", L"localize", L"delocalize", L"convert-text-utf8", L"undelete-refs", L"clean-itm",
                               L"clean", L"move-sub"}) {
         if (cmd == op) return CmdOneOp(cmd, args);
     }
