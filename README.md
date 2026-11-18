@@ -646,11 +646,13 @@ in `src/edit/ops.h`, with undo, redo and structured results).
   `ARMA` `BOD2`'s slot flags, is no candidate; raw and unknown bytes still are.
 - **`COED` +4** is a Global's FormID when the owner (+0) is an `NPC_`, and a faction rank otherwise; 0 and -1 are
   "none" and never touched. Every op that rewrites FormIDs (the copy ops and `clean` included) looks the owner up
-  (this plugin's record, a copy's source, or a master's read from `--data`) and moves +4 with the Global for an
-  `NPC_` owner. `apply-map` on a dependent finds an owner the map renumbers through the map (the row's type, else
-  the compacted copy at the new ID). When the owner's type can't be found, +4 stays a number and a warning names
-  each such value the op would have changed (for `remove-master`, also each one pointing into the removed master),
-  with the reason.
+  (this plugin's record, a copy's source, or the last master in `--data` that holds it) and moves +4 with the Global
+  for an `NPC_` owner; a copy adds the Global's plugin as a master. `apply-map` on a dependent finds an owner the map
+  renumbers through the map: the row's type, else an identified copy of the target (the map's compacted or original
+  CRC32, or `--target-file`); a map without types or CRC32s and the data folder's copy leave the type unknown. When
+  the owner's type can't be found, +4 stays a number and a warning names each such value the op would have changed
+  (for `remove-master`, also each one pointing into the removed master), with the reason; removing a record counts
+  such a value equal to its ID as a reference.
 - **The header stays as it was** except what the op is about: `HEDR` version is never
   raised unasked, the count and next object ID change only on structural ops, `ONAM` and
   `INCC` follow only where the plugin keeps them (`ONAM` also in any `.esm` or `.esl`). `ONAM` lists the overrides of
