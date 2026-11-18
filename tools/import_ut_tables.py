@@ -18,7 +18,8 @@ these links first, then by name.
 
 Between the two, data/ut_value_fixes.csv corrects the lists themselves (by the kinds' earlier names, so a
 kind copied per usage carries the corrected values): one row per value or bit to name ("set", replacing an
-older name), to remove ("drop": not a value the field can hold), or a new kind ("kind").
+older name), to remove ("drop": not a value the field can hold), a new kind ("kind"), or a whole kind to remove
+("delete": a list no field uses any more).
 
 usage: python -I tools/import_ut_tables.py <ut export dir> data/ut_kind_names.csv data/ut_reference.sql
            [data/ut_value_fixes.csv]
@@ -94,7 +95,7 @@ def read_kind_map(path):
 
 
 def value_fixes_sql(path):
-    """kind_table (enum / flag), kind, value (a position, or a bit for flags), action (kind / set / drop), label."""
+    """kind_table (enum / flag), kind, value (a position, or a bit for flags), action (kind / set / drop / delete), label."""
     out = ["-- value fixes: data/ut_value_fixes.csv"]
     with open(path, encoding="utf-8", newline="") as f:
         rows = list(csv.DictReader(line for line in f if not line.startswith("#")))
@@ -109,6 +110,9 @@ def value_fixes_sql(path):
                        f"ON CONFLICT (fk_kind, {col}) DO UPDATE SET label = excluded.label;")
         elif r["action"] == "drop":
             out.append(f"DELETE FROM {v} WHERE fk_kind = {fk} AND {col} = {int(r['value'])};")
+        elif r["action"] == "delete":  # a whole list no field uses any more, values and all
+            out.append(f"DELETE FROM {v} WHERE fk_kind = {fk};")
+            out.append(f"DELETE FROM {k} WHERE kind_name = {kind};")
         else:
             sys.exit("unknown action in " + path + ": " + r["action"])
     return out
