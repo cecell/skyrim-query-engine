@@ -1409,8 +1409,11 @@ void TestCheckHeader() {
     CHECK(CountCode(r, "NEXT_OBJECT_ID") == 1);
     CHECK(CountCode(r, "MASTER_UNUSED") == 0);
 
-    // The fixes: version 1.71 and the next object ID; afterwards only... nothing.
+    // The fixes: with no codes, the errors only (version 1.71); with their codes named, also the next object ID.
+    // Afterwards nothing is left.
     std::vector<Value> ops = FixOps(r, {}, L"");
+    CHECK(ops.size() == 1 && ops[0].Find("op")->AsString() == "set-header");
+    ops = FixOps(r, {"LOW_ID_WITHOUT_171", "LOW_ID_REF_WITHOUT_171", "HEDR_170", "NEXT_OBJECT_ID"}, L"");
     CHECK(ops.size() == 2);
     Fixture f(file);
     for (const auto& op : ops) CHECK(f.ed->Apply(op).ok);
@@ -1491,7 +1494,7 @@ void TestCheckMasters() {
     CHECK(CountCode(r, "MASTER_MISSING") == 1 && FirstOf(r, "MASTER_MISSING")->field == "Extra.esm");
     CHECK(CountCode(r, "MASTER_UNUSED") == 2);  // Flagged.esp and Extra.esm
     CHECK(CountCode(r, "MASTER_ORDER") == 1);
-    CHECK(CountCode(r, "MASTER_GROUP_ORDER") == 2);  // Extra.esm counts as the masters group by its name
+    CHECK(CountCode(r, "MASTER_GROUP_ORDER") == 1);  // Extra.esm is missing: its place is not judged
     bool dep = false, group = false;
     for (const auto& f : r.findings) {
         if (f.code != "MASTER_ORDER" && f.code != "MASTER_GROUP_ORDER") continue;
@@ -1505,7 +1508,9 @@ void TestCheckMasters() {
                                   Group(Label("WEAP"), 0, Rec("WEAP", 0, 0x04000800, weap))}));
     r = CheckOf(file2, "Test.esp", temp.wstring());
     CHECK(CountCode(r, "MASTER_ORDER") == 1 && CountCode(r, "MASTER_GROUP_ORDER") == 1 && CountCode(r, "MASTER_UNUSED") == 1 && CountCode(r, "MASTER_MISSING") == 0);
-    std::vector<Value> ops = FixOps(r, {}, temp.wstring());
+    // Warnings and notes: fixed only when their codes are named.
+    CHECK(FixOps(r, {}, temp.wstring()).empty());
+    std::vector<Value> ops = FixOps(r, {"MASTER_UNUSED", "MASTER_ORDER", "MASTER_GROUP_ORDER"}, temp.wstring());
     CHECK(ops.size() == 2 && ops[0].Find("op")->AsString() == "clean-masters" && ops[1].Find("op")->AsString() == "sort-masters");
     Fixture f(file2);
     for (const auto& op : ops) CHECK(f.ed->Apply(op).ok);
@@ -1518,6 +1523,80 @@ void TestCheckMasters() {
     Bytes file3 = TrueCount(Join({Rec("TES4", 0, 0, tes4For({"Skyrim.esm", "Skyrim.esm"})), Group(Label("WEAP"), 0, Rec("WEAP", 0, 0x02000800, weap))}));
     r = CheckOf(file3, "Test.esp", temp.wstring());
     CHECK(CountCode(r, "MASTER_DUPLICATE") == 1);
+    std::error_code ec;
+    std::filesystem::remove_all(temp, ec);
+}
+
+bool HasOp(const std::vector<Value>& ops, const char* name) {
+    for (const auto& op : ops)
+        if (op.Find("op") && op.Find("op")->AsString() == name) return true;
+    return false;
+}
+
+// An LE plugin (HEDR 0.94) with an own object ID below 0x800: stamping 1.71 would label unconverted records as SE,
+// so no fix sets the header; asked for by code, it is refused with the reason.
+void TestCheckLeNoHeaderStamp() {
+    Bytes hdpt = Join({Sub("EDID", Str("H"))});
+    Bytes tes4 = Join({Sub("HEDR", Hedr(0.94f, 0, 0x402)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0)), Sub("INTV", Bytes{1, 0, 0, 0})});
+    Bytes file = TrueCount(Join({Rec("TES4", 0, 0, tes4), Group(Label("HDPT"), 0, Rec("HDPT", 0, 0x01000401, hdpt, 43))}));
+    CheckReport r = CheckOf(file);
+    CHECK(CountCode(r, "HEDR_094") == 1);
+    CHECK(CountCode(r, "LOW_ID_WITHOUT_171") == 1);
+    if (const Finding* f = FirstOf(r, "LOW_ID_WITHOUT_171")) CHECK(f->fix.empty() && f->game.find("0.94") != std::string::npos);
+    std::vector<std::string> notFixed;
+    std::vector<Value> ops = FixOps(r, {}, L"", &notFixed);
+    CHECK(!HasOp(ops, "set-header"));
+    ops = FixOps(r, {"LOW_ID_WITHOUT_171"}, L"", &notFixed);
+    CHECK(ops.empty() && !notFixed.empty());
+    if (!notFixed.empty()) CHECK(notFixed[0].find("LOW_ID_WITHOUT_171") != std::string::npos);
+}
+
+// Plain --fix (no codes) fixes errors only; notes and warnings only when their codes are named. Skyrim.esm is never
+// removed as an unused master.
+void TestCheckFixDefault() {
+    Bytes weap = Join({Sub("EDID", Str("W"))});
+    Bytes tes4 = Join({Sub("HEDR", Hedr(1.70f, 7, 0x700)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0)),
+                       Sub("MAST", Str("Update.esm")), Sub("DATA", Bytes(8, 0)), Sub("INTV", Bytes{1, 0, 0, 0})});
+    Bytes file = Join({Rec("TES4", 0, 0, tes4), Group(Label("WEAP"), 0, Rec("WEAP", 0, 0x02000900, weap))});
+    CheckReport r = CheckOf(file);
+    // Notes only: HEDR_170, HEDR_COUNT, NEXT_OBJECT_ID, MASTER_UNUSED (both masters).
+    bool notesOnly = !r.findings.empty();
+    for (const auto& f : r.findings) notesOnly = notesOnly && f.severity == "note";
+    CHECK(notesOnly && CountCode(r, "MASTER_UNUSED") == 2 && CountCode(r, "HEDR_170") == 1);
+    CHECK(FixOps(r, {}, L"").empty());
+    // Named: the masters go, but Skyrim.esm stays (and is listed as not fixed).
+    std::vector<std::string> notFixed;
+    std::vector<Value> ops = FixOps(r, {"MASTER_UNUSED"}, L"", &notFixed);
+    CHECK(ops.size() == 1 && HasOp(ops, "clean-masters"));
+    CHECK(notFixed.size() == 1 && notFixed[0].find("Skyrim.esm") != std::string::npos);
+    Fixture f(file);
+    for (const auto& op : ops) CHECK(f.ed->Apply(op).ok);
+    std::vector<std::string> want{"Skyrim.esm"};
+    CHECK(f.ed->masters() == want);
+}
+
+// MASTER_ORDER and MASTER_GROUP_ORDER: warnings (no crash is established), one finding per misplaced master, and a
+// missing master is not judged by its name.
+void TestCheckMasterOrderSeverity() {
+    auto temp = std::filesystem::temp_directory_path() / L"skqeedit_check_order";
+    std::filesystem::create_directories(temp);
+    WriteStub(temp / L"Skyrim.esm", 1, {});
+    WriteStub(temp / L"Update.esm", 1, {"Skyrim.esm"});
+    WriteStub(temp / L"Dawnguard.esm", 1, {"Skyrim.esm", "Update.esm"});
+    WriteStub(temp / L"Mod.esp", 0, {"Skyrim.esm"});
+    Bytes weap = Join({Sub("EDID", Str("W")), Sub("KSIZ", Bytes{1, 0, 0, 0}), Sub("KWDA", Bytes{0x01, 0x09, 0x00, 0x00})});
+    // Skyrim.esm is listed after both masters that depend on it; Missing.esm (no file) after Mod.esp.
+    Bytes tes4 = Sub("HEDR", Hedr(1.71f, 0, 0x801));
+    for (const char* m : {"Update.esm", "Dawnguard.esm", "Skyrim.esm", "Mod.esp", "Missing.esm"}) tes4 = Join({tes4, Sub("MAST", Str(m)), Sub("DATA", Bytes(8, 0))});
+    tes4 = Join({tes4, Sub("INTV", Bytes{1, 0, 0, 0})});
+    Bytes file = TrueCount(Join({Rec("TES4", 0, 0, tes4), Group(Label("WEAP"), 0, Rec("WEAP", 0, 0x05000800, weap))}));
+    CheckReport r = CheckOf(file, "Test.esp", temp.wstring());
+    CHECK(CountCode(r, "MASTER_ORDER") == 1);
+    CHECK(CountCode(r, "MASTER_GROUP_ORDER") == 0);
+    if (const Finding* f = FirstOf(r, "MASTER_ORDER")) {
+        CHECK(f->severity == "warning" && f->field == "Skyrim.esm");
+        CHECK(f->game.find("crash") == std::string::npos || f->game.find("not established") != std::string::npos);
+    }
     std::error_code ec;
     std::filesystem::remove_all(temp, ec);
 }
@@ -1567,6 +1646,9 @@ int wmain(int argc, wchar_t** argv) {
     TestCheckRecords();
     TestCheckHeader();
     TestCheckOnam();
+    TestCheckLeNoHeaderStamp();
+    TestCheckFixDefault();
+    TestCheckMasterOrderSeverity();
     TestCheckMasters();
     printf("%d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;

@@ -1009,10 +1009,12 @@ int CmdCheck(const std::vector<std::wstring>& args) {
         }
         if (!fix) continue;
         // The fixes, on a fresh copy of the document.
-        std::vector<skqe::Value> ops = FixOps(rep, codes, copt.data);
+        std::vector<std::string> notFixed;
+        std::vector<skqe::Value> ops = FixOps(rep, codes, copt.data, &notFixed);
+        for (const auto& line : notFixed) puts(("fix: not fixed: " + line).c_str());
         if (ops.empty()) {
-            puts("fix: nothing to fix");
-            return anyError ? 1 : 0;
+            puts(notFixed.empty() ? "fix: nothing to fix" : "fix: nothing to fix that can be fixed safely, nothing saved");
+            return anyError || !notFixed.empty() ? 1 : 0;
         }
         std::string why;
         auto doc = Document::Open(file, &why);
@@ -1099,8 +1101,10 @@ was not asked to change as it was.
       plugin's own). --json: one JSON object per plugin. --summary: counts per
       code over all plugins. Exit code 1 when any plugin has an error.
   skqeedit check <plugin> --fix [CODE,..] (--out <file> | --dry-run) [--overwrite]
-      Runs the fixes of the findings (all fixable ones, or those codes), each
-      listed with its before and after, saves to --out and checks the result.
+      Runs the fixes of the findings (the errors, or those codes of any
+      severity), each listed with its before and after, saves to --out and
+      checks the result. What can't be fixed safely is listed as not fixed:
+      Skyrim.esm is never removed, HEDR 0.94 never gets a 1.71 stamp.
   skqeedit show <plugin> [--form F]
       A record (default TES4): every value, its path, byte offset and size.
   skqeedit ops

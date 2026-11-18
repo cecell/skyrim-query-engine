@@ -168,6 +168,12 @@ struct Checker {
         rep.records = recs.size();
 
         const bool lowIdsRead171 = hdr.usable && hdr.version >= 1.705f;
+        // An LE plugin (HEDR 0.94): its low IDs are fixed by converting it, not by stamping 1.71 on unconverted records.
+        const bool le = hdr.usable && hdr.version >= 0.935f && hdr.version < 0.945f;
+        const std::string leNote = le ? "; HEDR 0.94 (a plugin for the 2011 game): its records need converting to the SE layout (form 44) "
+                                        "first, which a 1.71 header stamp does not do, so no fix is offered"
+                                      : "";
+        const std::string lowFix = le ? "" : "set-header-171";
         const bool isSkyrim = Lower(doc.name()) == "skyrim.esm";
         std::string versionText = "?";
         if (hdr.usable) {
@@ -214,8 +220,8 @@ struct Checker {
                 if (h == self && !isSkyrim && !lowIdsRead171 && (id & 0xFFFFFF) < 0x800) {
                     out.push_back(Make("error", "LOW_ID_WITHOUT_171", form, type, "",
                                        "object ID below 0x800 in a plugin with HEDR " + versionText + " (below 1.71)",
-                                       "the game reads it as Skyrim.esm's form with that ID: this record is lost or overrides the wrong form",
-                                       "set-header-171"));
+                                       "the game reads it as Skyrim.esm's form with that ID: this record is lost or overrides the wrong form" + leNote,
+                                       lowFix));
                 }
 
                 Bytes scratch;
@@ -270,7 +276,7 @@ struct Checker {
                 if (lowRefs) {
                     out.push_back(Make("error", "LOW_ID_REF_WITHOUT_171", form, type, firstLow.substr(0, 4),
                                        std::to_string(lowRefs) + " reference(s) to a master's object ID below 0x800 with HEDR below 1.71, first " + firstLow,
-                                       "the game reads them as Skyrim.esm's forms with those IDs", "set-header-171"));
+                                       "the game reads them as Skyrim.esm's forms with those IDs" + leNote, lowFix));
                 }
             }
         };
@@ -390,21 +396,37 @@ struct Checker {
                 if (Lower(d) == Lower(masters[j])) return true;
             return false;
         };
+        // Warnings: no crash from either order is established (plugins that list their masters this way are found
+        // active in real load orders). One finding per misplaced master, naming the masters it should precede; a
+        // missing master is not judged (its group is not known from its name alone).
+        auto names = [](const std::vector<std::string>& v) {
+            std::string out;
+            for (size_t k = 0; k < v.size(); ++k) out += (k ? ", " : "") + v[k];
+            return out;
+        };
+        const char* orderGame = "not the order the Creation Kit writes; a crash from it is not established (plugins with this order "
+                                "are found active in real load orders)";
         for (size_t j = 0; j < n; ++j) {
+            if (!known[j]) continue;
+            std::vector<std::string> dependents, plain;
             for (size_t i = 0; i < j; ++i) {
-                if (known[i] && listed(i, j)) {
-                    rep.findings.push_back(Make("error", "MASTER_ORDER", "", "TES4", masters[j],
-                                                masters[j] + " is listed after " + masters[i] + ", which has it as a master",
-                                                "the game and the Creation Kit crash", "sort-masters"));
-                } else if (group[j] && !group[i] && !(known[j] && listed(j, i))) {
-                    rep.findings.push_back(Make("error", "MASTER_GROUP_ORDER", "", "TES4", masters[j],
-                                                masters[j] + " (masters group) is listed after " + masters[i] + " (not a master)",
-                                                "the game and the Creation Kit crash", "sort-masters"));
-                }
+                if (!known[i]) continue;
+                if (listed(i, j)) dependents.push_back(masters[i]);
+                else if (group[j] && !group[i] && !listed(j, i)) plain.push_back(masters[i]);
+            }
+            if (!dependents.empty()) {
+                rep.findings.push_back(Make("warning", "MASTER_ORDER", "", "TES4", masters[j],
+                                            masters[j] + " is listed after " + names(dependents) + ", which " +
+                                                (dependents.size() == 1 ? "has" : "have") + " it as a master",
+                                            orderGame, "sort-masters"));
+            } else if (!plain.empty()) {
+                rep.findings.push_back(Make("warning", "MASTER_GROUP_ORDER", "", "TES4", masters[j],
+                                            masters[j] + " (masters group) is listed after " + names(plain) + " (not a master)",
+                                            orderGame, "sort-masters"));
             }
         }
         size_t unknown = static_cast<size_t>(std::count(known.begin(), known.end(), false));
-        if (unknown) rep.skipped.push_back("master order: " + std::to_string(unknown) + " master file(s) missing, checked by name only");
+        if (unknown) rep.skipped.push_back("master order: " + std::to_string(unknown) + " master file(s) missing, their place not judged");
     }
 
     void OnamChecks(const Header& hdr) {
@@ -522,11 +544,33 @@ CheckReport CheckFile(const std::wstring& path, const EditData& data, const Chec
     return rep;
 }
 
-std::vector<Value> FixOps(const CheckReport& report, const std::set<std::string>& codes, const std::wstring& dataDir) {
+std::vector<Value> FixOps(const CheckReport& report, const std::set<std::string>& codes, const std::wstring& dataDir,
+                          std::vector<std::string>* notFixed) {
+    // With no codes, only errors are fixed; notes and warnings only when their codes are named.
+    bool le = false;
+    for (const Finding& f : report.findings) le = le || f.code == "HEDR_094";
+    const std::string leRefusal = ": refused: HEDR 0.94 (a plugin for the 2011 game) needs its records converted to the SE layout, not a 1.71 header stamp";
     std::set<std::string> fixes;
+    std::set<std::string> said;
+    auto skip = [&](const std::string& line) {
+        if (notFixed && said.insert(line).second) notFixed->push_back(line);
+    };
     for (const Finding& f : report.findings) {
-        if (f.fix.empty()) continue;
-        if (!codes.empty() && !codes.count(f.code)) continue;
+        if (codes.empty() ? f.severity != "error" : !codes.count(f.code)) continue;
+        const std::string where = f.code + " " + (f.form.empty() ? f.field : f.form);
+        const bool lowId = f.code == "LOW_ID_WITHOUT_171" || f.code == "LOW_ID_REF_WITHOUT_171";
+        if (le && (lowId || f.fix == "set-header-171")) {  // never stamp 1.71 on unconverted records
+            skip(f.code + leRefusal);
+            continue;
+        }
+        if (f.fix.empty()) {
+            if (!codes.empty()) skip(where + ": no automatic fix");
+            continue;
+        }
+        if (f.code == "MASTER_UNUSED" && Lower(f.field) == "skyrim.esm") {
+            skip(where + ": kept: removing Skyrim.esm is never done automatically");
+            continue;
+        }
         fixes.insert(f.fix);
     }
     // Masters first (they renumber), then the version, then the counts that follow everything else.
@@ -536,7 +580,13 @@ std::vector<Value> FixOps(const CheckReport& report, const std::set<std::string>
         v.Set("op", Value::Str(name));
         return v;
     };
-    if (fixes.count("clean-masters")) ops.push_back(op("clean-masters"));
+    if (fixes.count("clean-masters")) {
+        Value v = op("clean-masters");
+        Value keep = Value::List();
+        keep.Items().push_back(Value::Str("Skyrim.esm"));
+        v.Set("keep", std::move(keep));
+        ops.push_back(std::move(v));
+    }
     if (fixes.count("sort-masters")) {
         Value v = op("sort-masters");
         std::wstring dir = dataDir;

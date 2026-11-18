@@ -51,8 +51,11 @@ CheckReport CheckBytes(const uint8_t* bytes, size_t size, const std::string& nam
                        const CheckOptions& opt);
 
 // The ops that fix the findings with a fix, in a safe order, for the codes in
-// `codes` (empty: every fixable finding). One op per fix, never twice.
-std::vector<Value> FixOps(const CheckReport& report, const std::set<std::string>& codes, const std::wstring& dataDir);
+// `codes` (empty: the errors only; warnings and notes only when named). One op
+// per fix, never twice. notFixed: what was asked for and is not done, with the
+// reason (no fix; Skyrim.esm is never removed; HEDR 0.94 never gets 1.71).
+std::vector<Value> FixOps(const CheckReport& report, const std::set<std::string>& codes, const std::wstring& dataDir,
+                          std::vector<std::string>* notFixed = nullptr);
 
 // The report as JSON, and as a console log.
 std::string CheckJson(const CheckReport& report);

@@ -427,13 +427,17 @@ in `src/edit/ops.h`, with undo, redo and structured results).
 ```
 skqeedit check X.esp --data <masters folder>             what is wrong with it, and what the game does with it
 skqeedit check <folder> --data <folder> --summary --csv findings.csv   many plugins: counts per code, every finding in the CSV
-skqeedit check X.esp --fix --out Y.esp                   runs the fixes of the findings that have one, checks the result
-skqeedit check X.esp --fix MASTER_ORDER,HEDR_170 --out Y.esp   only those
+skqeedit check X.esp --fix --out Y.esp                   runs the fixes of the errors that have one, checks the result
+skqeedit check X.esp --fix MASTER_ORDER,HEDR_170 --out Y.esp   only those codes (any severity)
 ```
 
 Checking never changes the file. Every finding has a stable code, a severity, the form and field, one line on what
 was found, what the game or the Creation Kit does with it, and its fix if there is one. `--json` gives one object
 per plugin with the same fields. Fixes run only when asked; each is an ordinary op, listed with its before and after.
+`--fix` without codes fixes errors only; warnings and notes are fixed only when their codes are named. What was asked
+for and not done is listed as `not fixed`, with the reason: Skyrim.esm is never removed as an unused master, and a
+plugin with `HEDR` 0.94 (made for the 2011 game) never gets a 1.71 header stamp, since its records need converting to
+the SE layout first. When nothing can be fixed safely, nothing is saved and the exit code is 1.
 Data a tool other than the Creation Kit wrote is reported, never adopted and never "restored".
 
 Severity: **error**, the game or the Creation Kit crashes, or data is lost; **warning**, it reads something other
@@ -446,12 +450,12 @@ than what was written; **note**, harmless (or nothing known to read it).
 | `DAMAGED_RECORD` | error (warning for trailing bytes) | a record whose fields don't add up to its size | |
 | `COMPRESSED_WONT_INFLATE` | error | a compressed record that will not inflate | |
 | `MASTER_MISSING` | error | a master not in the `--data` folder (default: the plugin's own) | |
-| `MASTER_ORDER` | error | a master listed after a master that depends on it | `sort-masters` |
-| `MASTER_GROUP_ORDER` | error | a plugin of the masters group (`.esm`, `.esl`, the ESM flag) listed after one that isn't | `sort-masters` |
-| `MASTER_UNUSED` | note | no FormID points at it | `clean-masters` |
+| `MASTER_ORDER` | warning | a master listed after masters that depend on it (one finding per misplaced master; not the CK's order, but no crash from it is established: such plugins are found active in real load orders) | `sort-masters` |
+| `MASTER_GROUP_ORDER` | warning | a plugin of the masters group (`.esm`, `.esl`, the ESM flag) listed after ones that aren't (masters whose files are missing are not judged) | `sort-masters` |
+| `MASTER_UNUSED` | note | no FormID points at it | `clean-masters` (never removes Skyrim.esm) |
 | `MASTER_DUPLICATE` | note | the same master listed twice | |
-| `LOW_ID_WITHOUT_171` | error | an own record with an object ID below 0x800 while `HEDR` is below 1.71: read as Skyrim.esm's | `set-header` 1.71 |
-| `LOW_ID_REF_WITHOUT_171` | error | a reference to such an ID of a master other than Skyrim.esm (index 00 below 0x800 is the engine's own) | `set-header` 1.71 |
+| `LOW_ID_WITHOUT_171` | error | an own record with an object ID below 0x800 while `HEDR` is below 1.71: read as Skyrim.esm's | `set-header` 1.71 (none for `HEDR` 0.94) |
+| `LOW_ID_REF_WITHOUT_171` | error | a reference to such an ID of a master other than Skyrim.esm (index 00 below 0x800 is the engine's own) | `set-header` 1.71 (none for `HEDR` 0.94) |
 | `HEDR_170` | note | `HEDR` 1.70: a CK save writes 1.71 and changes nothing else | `set-header` 1.71 |
 | `HEDR_094`, `HEDR_VERSION_UNKNOWN` | note, warning | a 2011-game header; a version the CK never writes | |
 | `HEDR_COUNT` | note | the record count is not the number of records and groups | `refresh-header` |

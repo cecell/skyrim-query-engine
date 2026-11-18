@@ -1857,9 +1857,19 @@ struct Editor::Impl {
     // included); a null FormID points at nothing.
     bool OpCleanMasters(const Value& op) {
         bool force = BoolOr(op, "force", false);
+        // keep: masters that stay even when nothing points at them.
+        std::set<std::string> keep;
+        if (const Value* k = op.Find("keep")) {
+            if (k->kind() != Value::Kind::List) return Fail("bad_op", "keep is a list of master names");
+            for (const Value& name : k->Items()) {
+                if (name.kind() != Value::Kind::String) return Fail("bad_op", "keep is a list of master names");
+                keep.insert(Lower(name.AsString()));
+            }
+        }
         std::vector<std::string> removed;
         for (int m = static_cast<int>(e.masters_.size()) - 1; m >= 0; --m) {
             uint32_t mm = static_cast<uint32_t>(m);
+            if (keep.count(Lower(e.masters_[mm]))) continue;
             std::atomic<bool> used{false};
             ByteMap probe = [&used, mm](uint32_t v) {
                 if (v != 0 && (v >> 24) == mm) used = true;
@@ -3482,10 +3492,10 @@ const char* OpHelp() {
       Sorts the masters under the load order rules: the masters group first,
       every master before the plugins that depend on it, then --load-order (or
       the current order). FormIDs pointing at moved masters are rewritten.
-  {"op":"clean-masters"[,"force":true]}
+  {"op":"clean-masters"[,"keep":["Skyrim.esm"]][,"force":true]}
       Every master nothing points at is removed and the
-      indexes above it move down. Values that look like FormIDs of this plugin
-      the catalog doesn't mark refuse it unless force.
+      indexes above it move down; masters named in keep stay. Values that look
+      like FormIDs of this plugin the catalog doesn't mark refuse it unless force.
   {"op":"set-flags","form":F,"set":"0x400","clear":"0x0"}
   {"op":"set-form-version","form":F,"version":43}
       The record header's form version only, for tests; the body is not converted.
