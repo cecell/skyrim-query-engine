@@ -73,7 +73,8 @@ const char* const kCodes[] = {"NOT_A_PLUGIN", "DAMAGED_STRUCTURE", "DAMAGED_RECO
                               "LOW_ID_REF_WITHOUT_171", "LOW_ID_NO_MASTER", "CK_CRASH_FIELD", "HEDR_MISSING", "HEDR_170", "HEDR_094", "HEDR_VERSION_UNKNOWN",
                               "HEDR_COUNT", "NEXT_OBJECT_ID", "NEXT_OBJECT_ID_LIGHT", "MASTER_DUPLICATE", "MASTER_UNUSED", "MASTER_MISSING",
                               "MASTER_ORDER", "MASTER_GROUP_ORDER", "ONAM_MISSING", "ONAM_EXTRA", "TOP_GROUP_LABEL", "INVALID_REF",
-                              "WRONG_TYPE", "LEVELED_CYCLE", "HEADER_DAMAGED", "LOCALIZED_DAMAGE", "MEMBER_OUTSIDE_ITEM"};
+                              "WRONG_TYPE", "LEVELED_CYCLE", "HEADER_DAMAGED", "LOCALIZED_DAMAGE", "MEMBER_OUTSIDE_ITEM",
+                              "ITEM_NOT_CLOSED"};
 
 bool IsPlaced(const std::string& t) {
     return t == "REFR" || t == "ACHR" || t == "PGRE" || t == "PMIS" || t == "PARW" || t == "PBEA" || t == "PFLA" ||
@@ -321,6 +322,12 @@ struct Checker {
                     out.push_back(Make("warning", "MEMBER_OUTSIDE_ITEM", form, type, sig,
                                        sig + " (subrecord " + std::to_string(k) + ") is a field of an item it stands outside of",
                                        "the field belongs to an alias or a perk entry and is read by its place there", ""));
+                }
+                for (size_t k : ed.UnclosedItems(type, parsed.subs)) {
+                    std::string sig(parsed.subs[k].sig.data(), 4);
+                    out.push_back(Make("warning", "ITEM_NOT_CLOSED", form, type, sig,
+                                       sig + " (subrecord " + std::to_string(k) + ") opens an item whose end marker never comes (another item opens first, or the record ends)",
+                                       "the fields after it are read as the next item's, or the item runs on", ""));
                 }
                 for (const CrashField& c : kCrashFields) {
                     if (type != c.type) continue;

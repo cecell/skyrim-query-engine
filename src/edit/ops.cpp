@@ -8297,6 +8297,18 @@ std::vector<size_t> Editor::MembersOutsideItems(const std::string& rt, const std
     return out;
 }
 
+std::vector<size_t> Editor::UnclosedItems(const std::string& rt, const std::vector<SubView>& subs) const {
+    std::vector<size_t> out;
+    for (size_t i = 0; i < subs.size(); ++i) {
+        const GroupItem* g = Impl::EndMarkedGroup(rt, subs[i].sig);
+        if (!g) continue;
+        size_t k = i + 1;
+        while (k < subs.size() && !SigIs(subs[k].sig, g->end) && !Impl::EndMarkedGroup(rt, subs[k].sig)) ++k;
+        if (k == subs.size() || !SigIs(subs[k].sig, g->end)) out.push_back(i);
+    }
+    return out;
+}
+
 size_t Editor::PlacementOf(const std::string& rt, const std::vector<Sig>& sigs, const Sig& sig, std::string* why) {
     Impl impl(*this);
     OwnedBody b;

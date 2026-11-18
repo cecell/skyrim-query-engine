@@ -235,6 +235,9 @@ public:
     // alias's fields, a perk entry point's) and stand outside every such item here: their indexes. For check.
     // Thread safe.
     std::vector<size_t> MembersOutsideItems(const std::string& rt, const std::vector<SubView>& subs) const;
+    // First subrecords of items that run to an end marker (a quest alias, a perk entry) whose end marker never comes:
+    // another such item opens first, or the record ends. Their indexes. For check. Thread safe.
+    std::vector<size_t> UnclosedItems(const std::string& rt, const std::vector<SubView>& subs) const;
 
 private:
     struct Impl;

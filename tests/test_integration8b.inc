@@ -230,6 +230,24 @@ void TestCheckMemberOutsideItem() {
     CHECK(CountCode(r, "MEMBER_OUTSIDE_ITEM") == 1);
     if (const Finding* x = FirstOf(r, "MEMBER_OUTSIDE_ITEM")) CHECK(x->form == "Test.esp:000801" && x->field == "ALRT" && x->severity == "warning");
     CHECK(UnknownCheckCodes({"MEMBER_OUTSIDE_ITEM"}).empty());
+    CHECK(CountCode(r, "ITEM_NOT_CLOSED") == 0);
+    // ITEM_NOT_CLOSED: review 311b's H1 output (a new ALST inside the alias, which then has no ALED of its own) and an
+    // alias the record ends in.
+    Bytes split = Join({Sub("EDID", Str("Q")), Sub("DNAM", Bytes(12, 0)), sub4("ANAM", 8), sub4("ALST", 0), sub4("ALST", 7), Sub("ALID", Str("R")),
+                        sub4("FNAM", 0), Sub("ALED", Bytes{})});
+    Bytes open = Join({Sub("EDID", Str("Q")), Sub("DNAM", Bytes(12, 0)), sub4("ANAM", 1), sub4("ALST", 0), Sub("ALID", Str("R"))});
+    file = Join({Rec("TES4", 0, 0, tes4), Group(Label("QUST"), 0, Join({Rec("QUST", 0, 0x01000800, good), Rec("QUST", 0, 0x01000801, split),
+                                                                       Rec("QUST", 0, 0x01000802, open)}))});
+    r = CheckOf(TrueCount(file));
+    CHECK(CountCode(r, "ITEM_NOT_CLOSED") == 2 && CountCode(r, "MEMBER_OUTSIDE_ITEM") == 0);
+    bool split3 = false, open3 = false;
+    for (const auto& x : r.findings) {
+        if (x.code != "ITEM_NOT_CLOSED") continue;
+        split3 = split3 || (x.form == "Test.esp:000801" && x.what.find("(subrecord 3)") != std::string::npos);
+        open3 = open3 || (x.form == "Test.esp:000802" && x.what.find("(subrecord 3)") != std::string::npos);
+    }
+    CHECK(split3 && open3);
+    CHECK(UnknownCheckCodes({"ITEM_NOT_CLOSED"}).empty());
 }
 
 // Review 311b L5: when an op writes only some languages' tables, strings_note names them and says the others are not
