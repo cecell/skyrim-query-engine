@@ -179,7 +179,7 @@ void TestBool32AndUint64() {
     CHECK(RoundTrips(*u, Bytes(8, 0xFF)) && RoundTrips(*u, {1, 2, 3, 4, 5, 6, 7, 8}));
     CHECK(EncodeLeaf(*u, Value::Str("18446744073709551615"), nullptr, 0, false, &enc, &err) && enc == Bytes(8, 0xFF));
     CHECK(!EncodeLeaf(*u, Value::Int(-1), nullptr, 0, false, &enc, &err));
-    CHECK(ShapeOf(*u).kind == Shape::Kind::Text);
+    CHECK(ShapeOf(*u).kind == Shape::Kind::Uint64);
 }
 
 // Display transforms: the value as stored unless display is asked for.

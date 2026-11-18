@@ -2269,6 +2269,17 @@ struct Editor::Impl {
         }
         Value input = *asked;
         if (!ResolveInput(*leaf->pattern, &input)) return false;
+        {
+            // A bool takes true / false (or 1 / 0). Another number is what a byte the game reads as true can hold
+            // (and what such a byte shows as), so it is written only with force: a typo is not stored silently.
+            const std::string lt = LeafTypeName(*leaf->pattern);
+            int64_t n;
+            if ((lt == "bool" || lt == "bool32") && input.kind() != Value::Kind::Bool && input.ToInt(&n) && n != 0 && n != 1 &&
+                !force) {
+                return Fail("bad_value", fieldText + ": a bool takes true or false; " + std::to_string(n) +
+                                             " is stored only with force");
+            }
+        }
         std::vector<std::string> conditionTypes;
         const std::vector<std::string>* allowed = nullptr;
         if (SigIs(fp.sig, "CTDA")) allowed = ConditionLeafTypes(b.subs[target].data, b.subs[target].size, leaf->path, &conditionTypes);
@@ -2327,11 +2338,15 @@ struct Editor::Impl {
         for (const TraceLeaf& l : afterTrace[target].leaves) {
             if (l.path != leafPath) continue;
             afterJson = JsonOf(l.value);
-            // An input the value shows another way (an enum's alias, an earlier name) reads back when its bytes do.
+            // An enum alias (an earlier name) is shown by the current name: it reads back when the same leaf that
+            // encoded it reads the bytes back as the value they were written for. Every other input goes through
+            // ReadsBackAs (a write the catalogue reads as something else, another union arm, is refused).
             Bytes again;
             std::string ignored;
-            const bool sameBytes = l.pattern && EncodeLeaf(*l.pattern, l.value, b.subs[target].data + l.offset, l.size,
-                                                           e.localized_, &again, &ignored) && again == encoded;
+            const bool sameBytes = l.pattern && l.pattern == leaf->pattern && IsEnumAlias(*l.pattern, *asked) &&
+                                   EncodeLeaf(*l.pattern, l.value, b.subs[target].data + l.offset, l.size, e.localized_,
+                                              &again, &ignored) &&
+                                   again == encoded;
             if (!sameBytes && !ReadsBackAs(l.value, input, *asked)) {
                 return Fail("readback", fieldText + ": wrote " + JsonOf(*asked) + " but it reads back as " + afterJson);
             }
@@ -8402,7 +8417,9 @@ SelfCheck RunSelfCheck(const std::wstring& path, const PatternCatalog& cat) {
                         auto found = Select(t.value, l.path);
                         bool pathOk = false;
                         for (const Value& f : found) pathOk = pathOk || JsonOf(f) == want;
-                        if (!pathOk) report(&c.leafPathWrong, l.path);
+                        // A packed integer's unnamed bits are in the value only when one is set.
+                        const bool absentRest = found.empty() && LeafTypeName(*l.pattern) == "packed_rest" && want == "0";
+                        if (!pathOk && !absentRest) report(&c.leafPathWrong, l.path);
                     }
                     // Encoding what it shows.
                     auto& e = c.encode[LeafTypeName(*l.pattern)];

@@ -341,7 +341,9 @@ std::string InfoJson(const Plugin& plugin, const std::map<std::string, size_t>& 
         Value m = Value::Map();
         m.Set("index", Value::Int(static_cast<int64_t>(i)));
         m.Set("name", Value::Str(names[i]));
-        m.Set("size", Value::Int(static_cast<int64_t>(h.masterSizes[i])));
+        // A number while it fits int64 (every real size), otherwise its decimal text: never a negative number.
+        const uint64_t size = h.masterSizes[i];
+        m.Set("size", size <= static_cast<uint64_t>(INT64_MAX) ? Value::Int(static_cast<int64_t>(size)) : Value::Str(std::to_string(size)));
         masters.Items().push_back(std::move(m));
     }
     Value byType = Value::Map();
@@ -745,7 +747,7 @@ OPTIONS
   --threads <n>            decode threads (default: logical cores - 1).
   --quiet                  no progress output.
 
-WHAT IS IN IT (schema version 15)
+WHAT IS IN IT (schema version 16)
   plugins         one row per plugin: plugin_no (its number in this DB),
                   load_order, mod_index (light slot for light plugins),
                   is_light, is_master, header facts, size, mtime, crc32.

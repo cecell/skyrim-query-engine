@@ -90,6 +90,11 @@ bool ColumnValue(const ColumnDef& col, const Cell& c, Value* out) {
                     return true;
                 }
             }
+            if (col.kind == "uint64") {  // 20 digits with leading zeros: the value without them
+                size_t z = c.s.find_first_not_of('0');
+                *out = Value::Str(z == std::string::npos ? "0" : c.s.substr(z));
+                return true;
+            }
             *out = Value::Str(c.s);
             return true;
     }

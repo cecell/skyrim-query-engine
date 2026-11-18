@@ -151,6 +151,8 @@ bool EncodeLeaf(const Pattern& leaf, const Value& input, const uint8_t* cur, siz
                 std::vector<uint8_t>* out, std::string* err);
 bool LeafIsFormId(const Pattern& leaf);
 bool LeafIsByteRun(const Pattern& leaf);
+// The input names one of an enum leaf's "aliases" (an earlier name it still takes), not one of its names.
+bool IsEnumAlias(const Pattern& leaf, const Value& input);
 // The leaf's type, as the catalog names it: "uint32", "formid", "flags", "bytes"...
 // A member of a packed integer is "packed_uint", "packed_int" or "packed_bool";
 // its leaf covers the whole integer and EncodeLeaf changes only its bits.
@@ -182,6 +184,7 @@ struct Shape {
         Marker,   // empty_marker: present or not
         Flags,    // bitfield: list of set flag names
         Bytes,    // raw byte run (hex text in exports)
+        Uint64,   // uint64: decimal text in exports
         List,     // repeat: elem[0] is the element shape
         Map,      // labeled seq: fields by name
         Tuple,    // unlabeled seq / colour: a list, fields by position

@@ -30,6 +30,7 @@ enum class Prim : uint8_t {
     Fourcc, U16Div100,
     Bool32, U64,
     PackedUint, PackedInt, PackedBool,  // a member of a packed integer: reads no bytes of its own
+    PackedRest,                         // a packed integer's bits no member names (its _unnamed_bits)
 };
 
 // One step of a display transform.
@@ -84,6 +85,7 @@ struct Pattern {
     std::map<int, std::string> bits;
     // Packed: the members are in `items` (each with its id); `covered` = the bits some member names
     uint32_t covered = 0;
+    std::shared_ptr<const Pattern> rest;  // the leaf of its _unnamed_bits, when some bits are unnamed
 
     bool usesRemaining = false;  // this node or one below it reads $_remaining
 };
@@ -191,7 +193,11 @@ std::shared_ptr<const Pattern> Compile(const Value& j);
 
 std::vector<std::pair<std::shared_ptr<const Pattern>, std::optional<std::string>>> CompileItems(const Value& list) {
     std::vector<std::pair<std::shared_ptr<const Pattern>, std::optional<std::string>>> items;
-    for (const auto& n : list.Items()) items.emplace_back(Compile(n), IdOf(n));
+    for (const auto& n : list.Items()) {
+        std::optional<std::string> id = IdOf(n);
+        if (id && *id == "_unnamed_bits") BadShape("_unnamed_bits is the engine's name for a packed integer's unnamed bits");
+        items.emplace_back(Compile(n), id);
+    }
     return items;
 }
 
@@ -417,6 +423,7 @@ std::shared_ptr<const Pattern> CompileNode(const Value& j) {
             if (m.kind() != Value::Kind::Map) BadShape("packed member must be an object");
             std::optional<std::string> id = IdOf(m);
             if (!id) BadShape("packed member needs an id");
+            if (*id == "_unnamed_bits") BadShape("_unnamed_bits is the engine's name for a packed integer's unnamed bits");
             auto mp = std::make_shared<Pattern>();
             mp->type = PType::Prim;
             mp->size = p->size;
@@ -438,6 +445,15 @@ std::shared_ptr<const Pattern> CompileNode(const Value& j) {
             p->items.emplace_back(mp, id);
         }
         p->covered = static_cast<uint32_t>(used);
+        const uint32_t width = p->size >= 4 ? 0xFFFFFFFFu : (1u << (8 * p->size)) - 1;
+        if (width & ~p->covered) {
+            auto rp = std::make_shared<Pattern>();
+            rp->type = PType::Prim;
+            rp->prim = Prim::PackedRest;
+            rp->size = p->size;
+            rp->covered = p->covered;
+            p->rest = rp;
+        }
     } else {
         throw PatternError(false, "Unknown structural node type: " + t);
     }
@@ -716,6 +732,7 @@ Value ExecPrim(const Pattern& node, Cursor& cur, Scope& scope) {
         case Prim::PackedUint:
         case Prim::PackedInt:
         case Prim::PackedBool:
+        case Prim::PackedRest:
             BadShape("a packed member outside its packed integer");
         case Prim::HexU8: {
             char buf[8];
@@ -1133,7 +1150,13 @@ std::optional<Value> Exec(const Pattern& p, Cursor& cur, Scope& scope) {
             }
             // Bits no member names are part of the value whenever they are set: a comparison of two values (ITM,
             // conflicts, diff) must see every byte.
-            if (uint32_t rest = Unnamed(p, raw)) m.Set(kUnnamedBits, Value::Int(rest));
+            const uint32_t rest = Unnamed(p, raw);
+            if (rest) m.Set(kUnnamedBits, Value::Int(rest));
+            // A leaf even when they are 0 (and so not in the value): skqeedit can set them, and an edit that clears
+            // or sets them keeps the subrecord's list of leaves.
+            if (scope.trace && p.rest) {
+                scope.trace->push_back({kUnnamedBits, start, cur.pos - start, p.rest.get(), Value::Int(rest), false});
+            }
             if (scope.rec) RecordLeaf(p, site, cur.data + start, cur.pos - start, m, scope);
             if (scope.display() && !deferred) {
                 for (const auto& [member, id] : p.items) {
@@ -1374,6 +1397,18 @@ bool EncodeLeaf(const Pattern& p, const Value& in, const uint8_t* cur, size_t cu
         return true;
     }
     if (p.type != PType::Prim) return Fail(err, "not a single value");
+    if (p.prim == Prim::PackedRest) {  // the bits no member names, as they sit in the integer; the members' bits stay
+        uint32_t raw = 0;
+        for (size_t i = 0; i < curSize && i < 4; ++i) raw |= static_cast<uint32_t>(cur[i]) << (8 * i);
+        const uint32_t width = p.size >= 4 ? 0xFFFFFFFFu : (1u << (8 * p.size)) - 1;
+        const uint32_t free = width & ~p.covered;
+        int64_t i;
+        if (!ToInteger(in, &i) || i < 0 || (static_cast<uint64_t>(i) & ~uint64_t{free})) {
+            return Fail(err, "only bits no member names (mask " + std::to_string(free) + ")");
+        }
+        PutLE((raw & ~free) | static_cast<uint32_t>(i), p.size, out);
+        return true;
+    }
     if (p.prim == Prim::PackedUint || p.prim == Prim::PackedInt || p.prim == Prim::PackedBool) {
         // One member: the integer it sits in, with only its bits replaced.
         uint32_t raw = 0;
@@ -1478,6 +1513,7 @@ bool EncodeLeaf(const Pattern& p, const Value& in, const uint8_t* cur, size_t cu
         case Prim::PackedUint:
         case Prim::PackedInt:
         case Prim::PackedBool:
+        case Prim::PackedRest:
             return Fail(err, "a packed member");  // handled above
         case Prim::HexU8: return PutInt(in, 1, false, out, err);
         case Prim::EmptyMarker: return true;
@@ -2077,6 +2113,15 @@ bool EncodeSubrecord(const Pattern& pattern, const Value& value, const DecodeCon
 
 bool LeafIsFormId(const Pattern& p) { return p.type == PType::Prim && p.prim == Prim::Formid; }
 bool LeafIsByteRun(const Pattern& p) { return p.type == PType::Bytes; }
+bool IsEnumAlias(const Pattern& p, const Value& in) {
+    if (p.type != PType::Prim || p.enumAliases.empty() || !in.IsString()) return false;
+    if (p.enumMap)
+        for (const auto& e : *p.enumMap)
+            if (EqualsNoCase(e.second, in.AsString())) return false;
+    for (const auto& a : p.enumAliases)
+        if (EqualsNoCase(a.first, in.AsString())) return true;
+    return false;
+}
 std::string LeafDisplay(const Pattern& p) { return p.disp; }
 std::string LeafTypeName(const Pattern& p) {
     if (p.type == PType::Bytes) return "bytes";
@@ -2086,6 +2131,7 @@ std::string LeafTypeName(const Pattern& p) {
     if (p.prim == Prim::PackedUint) return "packed_uint";
     if (p.prim == Prim::PackedInt) return "packed_int";
     if (p.prim == Prim::PackedBool) return "packed_bool";
+    if (p.prim == Prim::PackedRest) return "packed_rest";
     for (const auto& e : PrimNames())
         if (e.second == p.prim && e.first != "float32_disp_rad2deg") return e.first;
     return "?";
@@ -2298,8 +2344,8 @@ std::optional<Shape> WalkLeaf(const Pattern& p) {
         case PType::Prim:
             switch (p.prim) {
                 case Prim::Bool32: case Prim::PackedBool: return Leaf(K::Bool);
-                case Prim::U64: return Leaf(K::Text);  // decimal text: all 64 bits in a TEXT column
-                case Prim::PackedUint: case Prim::PackedInt: return Leaf(K::Int);
+                case Prim::U64: return Leaf(K::Uint64);  // decimal text: all 64 bits
+                case Prim::PackedUint: case Prim::PackedInt: case Prim::PackedRest: return Leaf(K::Int);
                 case Prim::U8: case Prim::U16: case Prim::U32: case Prim::I8: case Prim::I16: case Prim::I32:
                 case Prim::FloatColor255:
                     return Leaf(K::Int);

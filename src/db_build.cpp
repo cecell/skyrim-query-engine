@@ -31,7 +31,8 @@
 namespace skqe {
 namespace {
 
-constexpr int kSchemaVersion = 15;  // 15: _unnamed_bits columns of packed integers, uint64 columns as TEXT
+constexpr int kSchemaVersion = 16;  // 16: uint64 columns: kind uint64, 20-digit text with leading zeros (sorts and compares as numbers)
+                                    // 15: 15: _unnamed_bits columns of packed integers, uint64 columns as TEXT
                                     // 14: 14: st_columns.disp_transform; packed members, place-chosen fields (AVIF.CNAM child_node,
                                     // QUST.FNAM flags_objective / flags_loc_alias), SPGD.DATA extra_slots ... as columns
                                     // 13: field types corrected (columns retyped, padding as bytes, repeating fields as
@@ -39,7 +40,8 @@ constexpr int kSchemaVersion = 15;  // 15: _unnamed_bits columns of packed integ
                                     // 12: tables / columns of the catalogue's new FormID fields (scol_onam, scpt_scro, flor.knam ...)
                                     // 11: NPC_ tables keep the 4th character (npc_, npc__snam); skqe_version; st_record_types
                                     // (the rb_* tables of --with rebuild are optional and need no new number)
-constexpr int kDmlVersion = 6;  // 6: a 1-byte bool other than 0 / 1 as its number
+constexpr int kDmlVersion = 7;  // 7: uint64 cells 20 digits with leading zeros
+                                // 6: 6: a 1-byte bool other than 0 / 1 as its number
                                 // 5: 5: packed bits no member names and bool32 values other than 0 / 1 shown; uint64 as text
                                 // 4: 4: packed members, fields chosen by their place, bool32 / uint64, texture hashes by form
                                 // version, VMAD names
@@ -344,7 +346,12 @@ Cell ToCell(const Value& v, const ColumnDef& col) {
         case Value::Kind::Bool: return Cell::Int(v.AsBool());
         case Value::Kind::Int: return Cell::Int(v.AsInt());
         case Value::Kind::Float: return std::isfinite(v.AsFloat()) ? Cell::Real(v.AsFloat()) : Cell();
-        case Value::Kind::String: return col.kind == "bytes" ? Cell::Blob(v.AsString()) : Cell::Text(v.AsString());
+        case Value::Kind::String:
+            if (col.kind == "bytes") return Cell::Blob(v.AsString());
+            if (col.kind == "uint64" && v.AsString().size() < 20) {  // 20 digits: text order is number order
+                return Cell::Text(std::string(20 - v.AsString().size(), '0') + v.AsString());
+            }
+            return Cell::Text(v.AsString());
         default: break;
     }
     std::string json;  // a list or object: JSON text
@@ -1502,6 +1509,12 @@ CREATE VIEW st_record_types AS
 SELECT DISTINCT record_type AS signature FROM st_tables WHERE record_type IS NOT NULL ORDER BY signature;
 )SQL";
 
+// st_columns.notes of every uint64 column.
+const char kUint64Note[] =
+    "uint64 as 20-digit decimal text with leading zeros (SQLite has no unsigned 64-bit integer): ORDER BY, MIN, MAX "
+    "and comparisons with a 20-digit text work as numbers, e.g. data > '00000000000000001000' or data > printf('%020d', 1000); "
+    "ltrim(data, '0') shows it without the zeros (empty for 0).";
+
 // st_columns.notes of every BLOB column.
 const char kBlobNote[] = "raw bytes; SELECT hex(col) for hex text";
 
@@ -2190,6 +2203,7 @@ int BuildDb(const BuildOptions& opt, std::string* error) {
                 if (display.empty()) insC.Null(9);
                 else insC.Text(9, display);
                 if (c.kind == "bytes") insC.Text(10, kBlobNote);
+                else if (c.kind == "uint64") insC.Text(10, kUint64Note);
                 else insC.Null(10);
                 if (c.disp.empty()) insC.Null(11);
                 else insC.Text(11, c.disp);

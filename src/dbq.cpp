@@ -2530,6 +2530,11 @@ struct Engine::Impl {
             int64_t v = sqlite3_column_int64(st, i);
             return v ? FormName(v) : "NULL";
         }
+        if (c.kind == "uint64" && type == SQLITE_TEXT) {  // stored with leading zeros to 20 digits
+            std::string s = reinterpret_cast<const char*>(sqlite3_column_text(st, i));
+            size_t z = s.find_first_not_of('0');
+            return z == std::string::npos ? "0" : s.substr(z);
+        }
         if (c.kind == "flags" && type == SQLITE_INTEGER) {
             char b[32];
             snprintf(b, sizeof b, "0x%llX", static_cast<unsigned long long>(sqlite3_column_int64(st, i)));

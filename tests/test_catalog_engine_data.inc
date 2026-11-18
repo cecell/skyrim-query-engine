@@ -227,7 +227,48 @@ void TestReview313Fields() {
     CHECK(FieldsJson(lens, "DNAM") == (std::vector<std::string>{"1.0", R"("layer_dot_09")"}));
 }
 
+// Review 313b: set's read-back check fires again; a bool takes another number only with force; a packed
+// integer's unnamed bits can be set; the reserved name.
+void TestReview313bFields() {
+    Bytes scen = OneOf("SCEN", {{"EDID", Str("S")}, {"ANAM", Bytes{2, 0}}, {"SNAM", U32Bytes(7)}, {"ENAM", U32Bytes(9)},
+                                {"ANAM", {}}, {"INAM", Bytes{5, 0, 0, 0xC0}}});
+    {
+        // 70000 as a start phase reads back as a float (the arm the bytes pick): refused, nothing written.
+        Fixture f(scen);
+        OpResult r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"SNAM[0]","value":70000})"));
+        CHECK(!r.ok && r.code == "readback");
+        CHECK(Same(f.Out(), scen));
+        r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"SNAM[0]","value":70})"));
+        CHECK(r.ok && BytesOf(f.Out(), 0x01000800, "SNAM") == U32Bytes(70));
+    }
+    {
+        // Unnamed bits: cleared, set again, and only bits no member names.
+        Fixture f(scen);
+        OpResult r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"INAM._unnamed_bits","value":0})"));
+        CHECK(r.ok && BytesOf(f.Out(), 0x01000800, "INAM") == (Bytes{5, 0, 0, 0}));
+        r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"INAM._unnamed_bits","value":1073741824})"));
+        CHECK(r.ok && BytesOf(f.Out(), 0x01000800, "INAM") == (Bytes{5, 0, 0, 0x40}));
+        r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"INAM._unnamed_bits","value":1})"));
+        CHECK(!r.ok);
+        r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"INAM","value":{"action_index":6,"_unnamed_bits":0}})"));
+        CHECK(r.ok && BytesOf(f.Out(), 0x01000800, "INAM") == (Bytes{6, 0, 0, 0}));
+    }
+    {
+        Bytes perk = OneOf("PERK", {{"EDID", Str("P")}, {"DATA", Bytes{0, 0, 1, 1, 0}}});
+        Fixture f(perk);
+        OpResult r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"DATA.playable","value":3})"));
+        CHECK(!r.ok && r.code == "bad_value" && Same(f.Out(), perk));
+        r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"DATA.playable","value":3,"force":true})"));
+        CHECK(r.ok && BytesOf(f.Out(), 0x01000800, "DATA") == (Bytes{0, 0, 1, 3, 0}));
+        r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"DATA.playable","value":false})"));
+        CHECK(r.ok && BytesOf(f.Out(), 0x01000800, "DATA") == (Bytes{0, 0, 1, 0, 0}));
+    }
+    CHECK(Refused(R"([{"t":"uint8","id":"_unnamed_bits"}])"));
+    CHECK(Refused(R"({"t":"packed","size":"uint8","do":[{"id":"_unnamed_bits","bits":"0-3"}]})"));
+}
+
 void RunCatalogEngineDataTests() {
+    TestReview313bFields();
     TestReview313Fields();
     TestVmadNames();
     TestSelectorFields();
