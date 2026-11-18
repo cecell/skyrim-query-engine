@@ -365,8 +365,8 @@ skqeedit tree X.esp                                    groups and record headers
 
 Ops: `set`, `add-sub`, `remove-sub`, `add-item`, `remove-item`, `add-record`,
 `copy-as-override`, `copy-as-new`, `duplicate`, `change-formid`, `delete-record`, `remove-override`, `add-master`,
-`remove-master`, `clean-masters`, `sort-masters`, `set-flags`, `move-ref`, `set-header`, `rebuild-onam`, `apply-map`,
-`compact-light`, `renumber`, `upgrade-le`. They
+`remove-master`, `clean-masters`, `sort-masters`, `set-flags`, `move-ref`, `set-header`, `refresh-header`, `rebuild-onam`,
+`apply-map`, `compact-light`, `renumber`, `upgrade-le`. They
 are JSON objects, so a script, the CLI and a later UI share one path (`Editor::Apply`
 in `src/edit/ops.h`, with undo, redo and structured results).
 
@@ -545,16 +545,63 @@ in `src/edit/ops.h`, with undo, redo and structured results).
 - **The header stays as it was** except what the op is about: `HEDR` version is never
   raised unasked, the count and next object ID change only on structural ops, `ONAM` and
   `INCC` follow only where the plugin keeps them (`ONAM` also in any `.esm` or `.esl`). `ONAM` lists the overrides of
-  temporary placed references (`REFR` and `ACHR` alike), `LAND` and `NAVM`; an entry is found wherever it is and the
+  temporary placed references (`REFR` and `ACHR` alike), `LAND` and `NAVM` that aren't deleted; deleted ones and
+  dialogue overrides (`DIAL`, `INFO`, `SCEN`, `DLBR`) may stay listed but are never added. One rule for every op,
+  `rebuild-onam`, `refresh-header` and `check`. An entry is found wherever it is and the
   list keeps its order (a new one is sorted in when the list is sorted, else appended); `rebuild-onam` makes it again
   from the records, sorted. A new record's object ID comes from the low 24 bits of `HEDR`'s next object ID, whose
-  high byte is kept (the Bethesda masters store FF there). `set-header`
+  high byte is kept (the Bethesda masters store FF there); every op that moves it (add-record, the record ops,
+  apply-map, compact-light, renumber, upgrade-le, refresh-header) keeps that byte and stops at FFFFFF. `set-header`
   takes `author`, `description` (no NUL inside), `version` (1.71, 1.70 or 0.94; 1.70 refused while an own object ID
   or a reference into a master other than Skyrim.esm is below 0x800, and no conversion to or from 0.94), `esm`,
   `esl` and `nextObjectId` (not at or below an object ID in use unless forced); any other key is refused.
 - **Saving** goes to a temp file, re-reads it, then renames. It refuses the input itself
   (by file ID, so a hard link counts), any `Skyrim Special Edition\Data` folder, and an
   existing file without `--overwrite`.
+
+### `skqeedit check`: scan and advise
+
+```
+skqeedit check X.esp --data <masters folder>             what is wrong with it, and what the game does with it
+skqeedit check <folder> --data <folder> --summary --csv findings.csv   many plugins: counts per code, every finding in the CSV
+skqeedit check X.esp --fix --out Y.esp                   runs the fixes of the errors that have one, checks the result
+skqeedit check X.esp --fix MASTER_ORDER,HEDR_170 --out Y.esp   only those codes (any severity)
+```
+
+Checking never changes the file. Every finding has a stable code, a severity, the form and field, one line on what
+was found, what the game or the Creation Kit does with it, and its fix if there is one. `--json` gives one object
+per plugin with the same fields. Fixes run only when asked; each is an ordinary op, listed with its before and after.
+`--fix` without codes fixes errors only; warnings and notes are fixed only when their codes are named. What was asked
+for and not done is listed as `not fixed`, with the reason: Skyrim.esm is never removed as an unused master, and a
+plugin with `HEDR` 0.94 (made for the 2011 game) never gets a 1.71 header stamp, since its records need converting to
+the SE layout first. When nothing can be fixed safely, nothing is saved and the exit code is 1.
+Data a tool other than the Creation Kit wrote is reported, never adopted and never "restored".
+
+Severity: **error**, the game or the Creation Kit crashes, or data is lost; **warning**, it reads something other
+than what was written; **note**, harmless (or nothing known to read it).
+
+| Code | Severity | What | Fix |
+|---|---|---|---|
+| `NOT_A_PLUGIN` | error | no TES4 header: zero-filled, a web page, an archive, ... | |
+| `DAMAGED_STRUCTURE` | error | a group or record size that runs past its group or the file | |
+| `DAMAGED_RECORD` | error (warning for trailing bytes) | a record whose fields don't add up to its size | |
+| `COMPRESSED_WONT_INFLATE` | error | a compressed record that will not inflate | |
+| `MASTER_MISSING` | error | a master not in the `--data` folder (default: the plugin's own) | |
+| `MASTER_ORDER` | warning | a master listed after masters that depend on it (one finding per misplaced master; not the CK's order, but no crash from it is established: such plugins are found active in real load orders) | `sort-masters` |
+| `MASTER_GROUP_ORDER` | warning | a plugin of the masters group (`.esm`, `.esl`, the ESM flag) listed after ones that aren't (masters whose files are missing are not judged) | `sort-masters` |
+| `MASTER_UNUSED` | note | no FormID points at it | `clean-masters` (never removes Skyrim.esm) |
+| `MASTER_DUPLICATE` | note | the same master listed twice | |
+| `LOW_ID_WITHOUT_171` | error | an own record with an object ID below 0x800 while `HEDR` is below 1.71: read as Skyrim.esm's | `set-header` 1.71 (none for `HEDR` 0.94) |
+| `LOW_ID_REF_WITHOUT_171` | error | a reference to such an ID of a master other than Skyrim.esm (index 00 below 0x800 is the engine's own) | `set-header` 1.71 (none for `HEDR` 0.94) |
+| `HEDR_170` | note | `HEDR` 1.70: a CK save writes 1.71 and changes nothing else | `set-header` 1.71 |
+| `HEDR_094`, `HEDR_VERSION_UNKNOWN` | note, warning | a 2011-game header; a version the CK never writes | |
+| `HEDR_COUNT` | note | the record count is not the number of records and groups | `refresh-header` |
+| `NEXT_OBJECT_ID` | note | the next object ID is not past the highest own object ID | `refresh-header` |
+| `ONAM_MISSING`, `ONAM_EXTRA` | warning, note | master-group plugins: `ONAM` lists every override of a non-persistent placed reference (actors included), `LAND` and `NAVM` that isn't deleted, as Bethesda's masters do; deleted ones and `DIAL`/`INFO`/`SCEN`/`DLBR` overrides may be listed too | `refresh-header` |
+| `PARTIAL_FORM` | warning | record flag 0x4000: the CK reads none of the override's fields | |
+| `CK_CRASH_FIELD` | error | a field signature the Creation Kit crashes on when it loads it there (`XPPA` on cells and placed projectiles, `XAPR` on cells, `PACK` `PKDD`, `PKPT`, `PKE2` with `PKFD`) | |
+| `PERSISTENT_GROUP_NOT_FLAGGED` | warning | a reference in a cell's persistent group without the Persistent flag | |
+| `FLAGGED_IN_TEMPORARY_GROUP` | note | the Persistent flag on a reference in a temporary group | |
 
 **Rebuilding from a database.** `skqe build-db --with rebuild` also stores what the
 decoded tables can't say about a file (the `rb_` tables: group layout, header words,

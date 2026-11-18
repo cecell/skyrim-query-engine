@@ -1,0 +1,78 @@
+// check: scan a plugin and advise. Opening never changes the file; every check
+// runs and the report lists what it found. Fixes run only when asked, as ops
+// on an Editor, each one listed with its before and after.
+//
+//   SEVERITY  CODE  FORM  TYPE  FIELD  WHAT  GAME DOES  FIX
+//
+// Severity: "error" (the game or the Creation Kit crashes, or data is lost),
+// "warning" (the game or the Creation Kit reads something other than what was
+// written), "note" (harmless, or foreign data with no effect).
+#pragma once
+
+#include <cstdint>
+#include <set>
+#include <string>
+#include <vector>
+
+#include "edit/document.h"
+#include "edit/ops.h"
+
+namespace skqe::edit {
+
+struct Finding {
+    std::string severity;  // error, warning, note
+    std::string code;      // stable, e.g. MASTER_ORDER
+    std::string form;      // Owner.esm:XXXXXX, or empty for the file or its header
+    std::string type;      // record type, or empty
+    std::string field;     // field signature, master name, header value; or empty
+    std::string what;      // one line: what was found
+    std::string game;      // what the game or the Creation Kit does with it
+    std::string fix;       // the fix that resolves it (see FixOps), or empty: none
+};
+
+struct CheckOptions {
+    // The folder that holds the masters' files. Empty: the plugin's own folder.
+    std::wstring data;
+};
+
+struct CheckReport {
+    std::string plugin;  // file name
+    std::wstring path;
+    std::vector<Finding> findings;
+    std::vector<std::string> skipped;  // checks that could not run, and why
+    uint64_t records = 0;
+    bool opened = false;  // false: the file is not a readable plugin; only file checks ran
+};
+
+// Every check on a file. Never writes.
+CheckReport CheckFile(const std::wstring& path, const EditData& data, const CheckOptions& opt);
+// Every check on bytes (for tests). `dir` is the masters' folder ("" skips the master file checks).
+CheckReport CheckBytes(const uint8_t* bytes, size_t size, const std::string& name, const EditData& data,
+                       const CheckOptions& opt);
+
+// The ops that fix the findings with a fix, in a safe order, for the codes in
+// `codes` (empty: the errors only; warnings and notes only when named). One op
+// per fix, never twice. notFixed: what was asked for and is not done, with the
+// reason (no fix; Skyrim.esm is never removed; HEDR 0.94 never gets 1.71).
+std::vector<Value> FixOps(const CheckReport& report, const std::set<std::string>& codes, const std::wstring& dataDir,
+                          std::vector<std::string>* notFixed = nullptr);
+
+// The report as JSON, and as a console log.
+std::string CheckJson(const CheckReport& report);
+std::string CheckLog(const CheckReport& report);
+
+// What a master-group plugin's ONAM holds, as Bethesda's masters hold it.
+// `required`: every override in this file of a non-persistent placed reference
+// (actors included), LAND and NAVM, unless deleted. `accepted`: also fine when
+// listed: those overrides when deleted, and overrides of DIAL, INFO, SCEN and
+// DLBR (the newer releases of Update.esm and the DLC list them). Both sorted.
+// One rule for every op and the check (SyncOnam, rebuild-onam, refresh-header, check): an override belongs when
+// OnamRequired holds; it may stay listed when OnamAccepted holds, and is never added for it.
+void OnamExpected(const Document& doc, uint32_t selfIndex, std::vector<uint32_t>* required, std::vector<uint32_t>* accepted);
+bool OnamRequired(const std::string& type, uint32_t recordFlags);
+bool OnamAccepted(const std::string& type, uint32_t recordFlags);
+
+// A plugin that loads in the masters group: .esm or .esl, or the ESM flag.
+bool InMasterGroup(const Document& doc);
+
+}  // namespace skqe::edit

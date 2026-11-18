@@ -1,4 +1,5 @@
 #include "edit/ops.h"
+#include "edit/check.h"
 
 #include <windows.h>
 
@@ -614,21 +615,16 @@ struct Editor::Impl {
         return LoadBody(*doc.tes4(), &b) && FindSub(b, "ONAM") != SIZE_MAX;
     }
 
-    // What the Creation Kit lists in ONAM, measured on the Bethesda masters and the ESM-flagged plugins it saved:
-    // overrides of temporary placed references (REFR and ACHR alike), LAND and NAVM. Persistent references are
-    // left out.
-    static bool OnamBelongs(const std::string& type, uint32_t recordFlags) {
-        bool persistent = (recordFlags & 0x400) != 0;
-        return type == "LAND" || type == "NAVM" || (IsPlacedType(type) && !persistent);
-    }
-
     // Keeps ONAM true for an override that came or went: only where the plugin already keeps one or loads as a
-    // master (the ESM flag, or the .esm / .esl extension); the Creation Kit's rule for what belongs in it
-    // (OnamBelongs). The list is searched as it is (the Creation Kit often leaves it unsorted) and keeps its order:
-    // a new entry goes to its sorted place in a sorted list, else at the end.
+    // master (the ESM flag, or the .esm / .esl extension). One rule with rebuild-onam, refresh-header and the check
+    // (OnamRequired / OnamAccepted, check.h): an entry is added only for an override that belongs (a non-deleted
+    // temporary placed reference, ACHR included, LAND or NAVM); one that goes (or stops belonging) loses its entry,
+    // also when the entry was only accepted (a deleted one, dialogue). The list is searched as it is (the Creation
+    // Kit often leaves it unsorted) and keeps its order: a new entry goes to its sorted place in a sorted list, else
+    // at the end.
     bool SyncOnam(const std::string& type, uint32_t recordFlags, uint32_t stored, bool add) {
         if (stored >> 24 >= SelfIndex()) return true;  // not an override
-        if (!OnamBelongs(type, recordFlags)) return true;
+        if (add ? !OnamRequired(type, recordFlags) : !(OnamRequired(type, recordFlags & ~kFlagDeleted) || OnamAccepted(type, recordFlags))) return true;
         if (!HasOnam() && !InMastersGroup()) return true;
         return EditTes4([&](OwnedBody& b) {
             size_t i = FindSub(b, "ONAM");
@@ -674,28 +670,16 @@ struct Editor::Impl {
         }
     }
 
-    // rebuild-onam: ONAM made again from the records, by the Creation Kit's rule (OnamBelongs), sorted. A deleted
-    // override counts like any other: the Bethesda masters list their deleted temporary references and navmeshes.
-    // Only where the game reads ONAM: a plugin that keeps one or is ESM-flagged.
+    // rebuild-onam: ONAM made again from the records by the one ONAM rule (OnamExpected, check.h), sorted: every
+    // override that belongs, plus the entries already listed that are only accepted (deleted overrides, dialogue:
+    // what to do with those is not decided, so they are neither added nor dropped). Only where the game reads
+    // ONAM: a plugin that keeps one or loads as a master.
     bool OpRebuildOnam(const Value&) {
         if (!HasOnam() && !InMastersGroup()) {
             return Fail("bad_op", doc.name() + " has no ONAM and is not a master (no ESM flag, not .esm or .esl): the game reads ONAM only from master files, so there is nothing to rebuild");
         }
-        uint32_t self = SelfIndex();
-        std::vector<uint32_t> want;
-        std::function<void(const Node&)> walk = [&](const Node& n) {
-            for (const auto& c : n.children) {
-                if (c->isGroup) {
-                    walk(*c);
-                    continue;
-                }
-                if (SigIs(c->sig(), "TES4") || c->formId() >> 24 >= self) continue;
-                if (OnamBelongs(SigText(c->sig()), c->flags())) want.push_back(c->formId());
-            }
-        };
-        walk(doc.root());
-        std::sort(want.begin(), want.end());
-        want.erase(std::unique(want.begin(), want.end()), want.end());
+        std::vector<uint32_t> want, accepted;
+        OnamExpected(doc, SelfIndex(), &want, &accepted);
         std::vector<uint32_t> had;
         {
             OwnedBody b;
@@ -704,6 +688,10 @@ struct Editor::Impl {
             if (i != SIZE_MAX)
                 for (size_t k = 0; k + 4 <= b.subs[i].size; k += 4) had.push_back(U32(b.subs[i].data + k));
         }
+        for (uint32_t v : had)
+            if (std::binary_search(accepted.begin(), accepted.end(), v)) want.push_back(v);
+        std::sort(want.begin(), want.end());
+        want.erase(std::unique(want.begin(), want.end()), want.end());
         if (had == want) {
             Changed(doc.name(), "unchanged", "ONAM");
             return true;
@@ -2968,10 +2956,7 @@ struct Editor::Impl {
     }
 
     // This plugin loads in the masters group: .esm or .esl, or the ESM flag.
-    bool InMastersGroup() const {
-        std::string low = Lower(doc.name());
-        return EndsWith(low, ".esm") || EndsWith(low, ".esl") || (doc.tes4()->flags() & 0x1) != 0;
-    }
+    bool InMastersGroup() const { return InMasterGroup(doc); }
 
     // Where a new master goes under the load order rules: every plugin of the masters group (.esm, .esl or the
     // ESM flag) before every .esp without the ESM flag, and every master before the plugins that depend on it.
@@ -3138,9 +3123,19 @@ struct Editor::Impl {
     // included); a null FormID points at nothing.
     bool OpCleanMasters(const Value& op) {
         bool force = BoolOr(op, "force", false);
+        // keep: masters that stay even when nothing points at them.
+        std::set<std::string> keep;
+        if (const Value* k = op.Find("keep")) {
+            if (k->kind() != Value::Kind::List) return Fail("bad_op", "keep is a list of master names");
+            for (const Value& name : k->Items()) {
+                if (name.kind() != Value::Kind::String) return Fail("bad_op", "keep is a list of master names");
+                keep.insert(Lower(name.AsString()));
+            }
+        }
         std::vector<std::string> removed;
         for (int m = static_cast<int>(e.masters_.size()) - 1; m >= 0; --m) {
             uint32_t mm = static_cast<uint32_t>(m);
+            if (keep.count(Lower(e.masters_[mm]))) continue;
             if (MasterUsed(mm)) continue;
             std::string name = e.masters_[m];
             if (!RemoveMasterAt(mm, force)) return false;
@@ -4642,6 +4637,78 @@ struct Editor::Impl {
         return true;
     }
 
+    // The header's own counts made true again: the HEDR record count (groups and records, TES4 not counted), the
+    // next object ID raised past the highest object ID of the plugin's own records (never lowered; its high byte
+    // kept), and, in a plugin of the masters group, ONAM rebuilt as Bethesda's masters hold it (OnamExpected: the
+    // required entries, plus the accepted ones already listed). Each
+    // part runs unless the op says "count", "next" or "onam":
+    // false. Only what differs is written.
+    bool OpRefreshHeader(const Value& op) {
+        const std::string self = doc.name();
+        bool doCount = BoolOr(op, "count", true), doNext = BoolOr(op, "next", true), doOnam = BoolOr(op, "onam", true);
+        uint32_t count = doc.CountForHedr();
+        std::vector<uint32_t> ids = SelfObjectIds();
+        std::vector<uint32_t> required, accepted;
+        bool onamApplies = doOnam && InMasterGroup(doc);
+        if (onamApplies) OnamExpected(doc, SelfIndex(), &required, &accepted);
+        bool any = false;
+        if (!EditTes4([&](OwnedBody& b) {
+                size_t i = FindSub(b, "HEDR");
+                if (i == SIZE_MAX || b.subs[i].size < 12) return Fail("bad_header", "no usable HEDR");
+                Bytes h(b.subs[i].data, b.subs[i].data + b.subs[i].size);
+                uint32_t oldCount = U32(h.data() + 4), oldNext = U32(h.data() + 8);
+                if (doCount && oldCount != count) {
+                    PutU32(h.data() + 4, count);
+                    Changed(self, "refresh-header", "HEDR.count", std::to_string(oldCount), std::to_string(count));
+                }
+                if (doNext && !ids.empty() && (oldNext & 0xFFFFFF) <= ids.back()) {
+                    uint32_t next = (oldNext & 0xFF000000) | std::min<uint32_t>(ids.back() + 1, 0xFFFFFF);
+                    PutU32(h.data() + 8, next);
+                    Changed(self, "refresh-header", "HEDR.next", JsonText(Hex6(oldNext)), JsonText(Hex6(next)));
+                }
+                if (!std::equal(h.begin(), h.end(), b.subs[i].data)) {
+                    b.Replace(i, std::move(h));
+                    any = true;
+                }
+                if (!onamApplies) return true;
+                size_t o = FindSub(b, "ONAM");
+                std::vector<uint32_t> have;
+                if (o != SIZE_MAX)
+                    for (size_t k = 0; k + 4 <= b.subs[o].size; k += 4) have.push_back(U32(b.subs[o].data + k));
+                std::vector<uint32_t> want = required;
+                for (uint32_t v : have)
+                    if (std::binary_search(accepted.begin(), accepted.end(), v)) want.push_back(v);
+                std::sort(want.begin(), want.end());
+                want.erase(std::unique(want.begin(), want.end()), want.end());
+                std::vector<uint32_t> haveSorted = have;
+                std::sort(haveSorted.begin(), haveSorted.end());
+                haveSorted.erase(std::unique(haveSorted.begin(), haveSorted.end()), haveSorted.end());
+                if (want == haveSorted) return true;  // the same set: an old unsorted order is left alone
+                Bytes raw(want.size() * 4);
+                for (size_t k = 0; k < want.size(); ++k) PutU32(raw.data() + k * 4, want[k]);
+                if (o != SIZE_MAX) {
+                    if (raw.empty()) b.subs.erase(b.subs.begin() + o);
+                    else b.Replace(o, std::move(raw));
+                } else {
+                    size_t at = 0;
+                    for (size_t k = 0; k < b.subs.size(); ++k) {
+                        if (SigIs(b.subs[k].sig, "HEDR") || SigIs(b.subs[k].sig, "CNAM") || SigIs(b.subs[k].sig, "SNAM") ||
+                            SigIs(b.subs[k].sig, "MAST") || SigIs(b.subs[k].sig, "DATA")) {
+                            at = k + 1;
+                        }
+                    }
+                    b.Insert(at, MakeSig("ONAM"), std::move(raw));
+                }
+                Changed(self, "refresh-header", "ONAM", std::to_string(have.size()) + " entries", std::to_string(want.size()) + " entries");
+                any = true;
+                return true;
+            })) {
+            return false;
+        }
+        if (!any) Changed(self, "unchanged", "header", "", "");
+        return true;
+    }
+
     bool OpSetHeader(const Value& op) {
         std::string self = doc.name();
         // Every key is checked before anything changes: a key this op doesn't know is refused, not ignored.
@@ -5716,6 +5783,7 @@ struct Editor::Impl {
         if (name == "change-formid") return OpChangeFormId(op);
         if (name == "remove-override") return OpRemoveOverride(op);
         if (name == "upgrade-le") return OpUpgradeLe(op);
+        if (name == "refresh-header") return OpRefreshHeader(op);
         return Fail("unknown_op", "no op named " + name);
     }
 };
@@ -5783,6 +5851,33 @@ void Editor::LoadHeaderFacts() {
             }
         }
     }
+}
+
+bool Editor::FormIdsOf(const Node& record, std::vector<std::pair<Sig, uint32_t>>* out) const {
+    Bytes scratch;
+    const uint8_t* body;
+    size_t size;
+    if (!Document::PlainBody(record, &scratch, &body, &size)) return false;
+    ParsedBody parsed = ParseBody(body, size);
+    if (parsed.issue != BodyIssue::None) return false;
+    auto traces = TraceSubs(SigText(record.sig()), record.formVersion(), localized_, parsed.subs, *data_->catalog);
+    for (size_t i = 0; i < parsed.subs.size(); ++i) {
+        for (const TraceLeaf& l : traces[i].leaves) {
+            if (!l.pattern || !LeafIsFormId(*l.pattern) || l.size != 4) continue;
+            out->emplace_back(parsed.subs[i].sig, U32(parsed.subs[i].data + l.offset));
+        }
+    }
+    return true;
+}
+
+bool Editor::MasterFactsOf(const std::string& name, const std::wstring& dir, bool* masterGroup, std::vector<std::string>* masters,
+                           std::string* why) {
+    Impl im(*this);
+    Impl::MasterFacts f;
+    if (!im.FactsOf(name, dir, &f, why)) return false;
+    *masterGroup = f.masterGroup;
+    *masters = f.masters;
+    return true;
 }
 
 OpResult Editor::Apply(const Value& op) {
@@ -6376,10 +6471,10 @@ const char* OpHelp() {
       Sorts the masters under the load order rules: the masters group first,
       every master before the plugins that depend on it, then --load-order (or
       the current order). FormIDs pointing at moved masters are rewritten.
-  {"op":"clean-masters"[,"force":true]}
+  {"op":"clean-masters"[,"keep":["Skyrim.esm"]][,"force":true]}
       Every master nothing points at is removed and the
-      indexes above it move down. Values that look like FormIDs of this plugin
-      the catalog doesn't mark refuse it unless force.
+      indexes above it move down; masters named in keep stay. Values that look
+      like FormIDs of this plugin the catalog doesn't mark refuse it unless force.
   {"op":"set-flags","form":F,"set":"0x400","clear":"0x0"}
       Persistent on a placed reference moves it, and its ONAM entry follows.
       Interior: to its cell's persistent or temporary group. In a world: a
@@ -6419,8 +6514,10 @@ const char* OpHelp() {
       count and ONAM follow the records; the localized flag is not changed here.
   {"op":"rebuild-onam"}
       ONAM made again from the records: every override of a temporary placed
-      reference (REFR, ACHR and the other placed types), LAND and NAVM,
-      deleted ones included, sorted. Only for a plugin that keeps ONAM or is a
+      reference (REFR, ACHR and the other placed types), LAND and NAVM, unless
+      deleted; deleted ones and dialogue overrides (DIAL, INFO, SCEN, DLBR)
+      already listed are kept, never added; sorted. The same rule as
+      refresh-header and check. Only for a plugin that keeps ONAM or is a
       master (ESM flag, .esm or .esl; the game reads it only from masters).
   {"op":"upgrade-le"[,"ck_drops":true][,"keep_order":true][,"data":"<folder>"]}
       A Skyrim LE plugin (HEDR 0.94, records at form 43 or 40) converted to SE's
@@ -6440,6 +6537,13 @@ const char* OpHelp() {
       layer's alpha, REFR.XPTL) is listed and
       kept unless ck_drops; template refreshes, NAVI and navmesh grids are
       listed, never done. Changes list each rule with its count.
+  {"op":"refresh-header"[,"count":false][,"next":false][,"onam":false]}
+      HEDR's record count recomputed; the next object ID raised past the highest
+      object ID of the plugin's own records (never lowered); in a plugin of the
+      masters group, ONAM rebuilt as Bethesda's masters hold it (overrides of
+      non-persistent placed references, actors included, LAND and NAVM, unless
+      deleted; deleted ones and dialogue overrides already listed are kept;
+      sorted). Only what differs is written.
   {"op":"apply-map","map":"X.esp.json"[,"target":"X.esp"][,"target_file":"<path>"]
                       [,"force-identity":true][,"force-possible":true]}
       A FormID map document (.json or .csv: old_id,new_id per record, from a
