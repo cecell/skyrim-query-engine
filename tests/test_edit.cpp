@@ -20,6 +20,7 @@
 #include "edit/document.h"
 #include "edit/ops.h"
 #include "edit/vmad.h"
+#include "itm.h"
 #include "plugin.h"
 
 using namespace skqe;
@@ -6995,6 +6996,7 @@ void TestCheckDamageFindings() {
 }
 
 #include "test_vmad_ctda.inc"
+#include "test_clean.inc"
 
 }  // namespace
 
@@ -7148,6 +7150,7 @@ int wmain(int argc, wchar_t** argv) {
     TestNextObjectIdFloor();
     TestApplyMapOnCompactedTarget();
     TestCheckDamageFindings();
+    RunCleanTests();
     RemoveTestTemp();
     printf("%d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;

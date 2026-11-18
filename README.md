@@ -366,7 +366,8 @@ skqeedit tree X.esp                                    groups and record headers
 Ops: `set`, `add-sub`, `remove-sub`, `add-item`, `remove-item`, `add-record`,
 `copy-as-override`, `copy-as-new`, `duplicate`, `change-formid`, `delete-record`, `remove-override`, `add-master`,
 `remove-master`, `clean-masters`, `sort-masters`, `set-flags`, `move-ref`, `set-header`, `refresh-header`, `rebuild-onam`,
-`apply-map`, `compact-light`, `renumber`, `upgrade-le`, `localize`, `delocalize`, `add-condition`, `move-condition`, and the script ops
+`apply-map`, `compact-light`, `renumber`, `upgrade-le`, `localize`, `delocalize`, `add-condition`, `move-condition`,
+`undelete-refs`, `clean-itm`, `clean`, and the script ops
 `vmad-add-script`, `vmad-set-script`, `vmad-remove-script`, `vmad-move-script`, `vmad-add-property`, `vmad-remove-property`,
 `vmad-move-property`, `vmad-set-property`, `vmad-array-add`, `vmad-array-remove`, `vmad-array-set`, `vmad-array-move`,
 `vmad-add-fragment`, `vmad-remove-fragment`, `vmad-set-fragment-file`, `vmad-add-alias`, `vmad-remove-alias`. They
@@ -450,6 +451,21 @@ in `src/edit/ops.h`, with undo, redo and structured results).
   the plugin points at it; otherwise it is refused with the list of records that do. With `withChildren`, the same
   holds for every own record in the child group: references from inside the removed group don't count, any other
   refuses it, listed as `referencer -> target`.
+- **Cleaning** (`undelete-refs`, `clean-itm`, `clean`) reads the masters' records, so it needs `--data` (or `data` in
+  the op) and every master of the plugin there; without them it is refused (`needs_data`, `master_missing`).
+  `undelete-refs` brings back every deleted placed reference (REFR, ACHR and the projectile types) that overrides a
+  master's: its body becomes the latest master version that is not deleted (FormIDs as the plugin stores them, the
+  form version of that version), it is flagged initially disabled with the player as its enable parent (opposite),
+  `XTEL` and any other enable parent go, and a reference that is not persistent sinks to z -30000; `ONAM` follows.
+  Injected references, references whose base form does not exist, the plugin's own references and what it does not
+  write (a master version without `DATA`, a text field such as a map marker's name, a FormID of a plugin that is not
+  a master) are left as they are and listed in `skipped`; deleted `NAVM`, `LAND` and other records are counted, never
+  touched. `clean-itm` removes exactly the records `skqe`'s ITM detection lists for the plugin with its masters
+  (overrides identical to the master that no master in between changes; a parent only once no record is left under
+  it): children first, empty groups with them, `HEDR`'s count, `INCC` and `ONAM` following; the master list stays.
+  It runs again on its result until nothing is listed. `clean` is `undelete-refs` then `clean-itm`, in that order, so
+  a cell that holds an undeleted reference stays. With `--dry-run` the result lists every change (`remove-itm`,
+  `undelete-ref`, the header facts), the records left and why (`skipped`), and `counts`.
 - **Localized text** (TES4 flag 0x80): `set` and `add-sub` take text for a text field and
   write it to the plugin's string tables, in the table the catalog names for the field
   (`STRINGS`, `DLSTRINGS` or `ILSTRINGS`). An entry no other field shares is changed in
