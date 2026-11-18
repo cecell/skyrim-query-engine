@@ -673,7 +673,6 @@
         for (size_t j = 0; j < parts.size(); ++j)
             if (LvloLevel(parts[j][0]) <= level) to = j + 1;
         parts.insert(parts.begin() + static_cast<std::ptrdiff_t>(to), moved);
-        if (e.nextAdded_.set && SigIs(e.nextAdded_.sig, "LVLO")) e.nextAdded_.occurrence = to;  // its COED follows it there
         size_t w = items.front().first;
         for (const auto& p : parts)
             for (const SubView& s : p) b.subs[w++] = s;

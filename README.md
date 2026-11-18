@@ -420,7 +420,12 @@ in `src/edit/ops.h`, with undo, redo and structured results).
   at its rank (`NAM1` of an INFO response before `NAM2`, `MODT` before `MODS`); the members of a placed reference's
   map marker, patrol data, room marker and water currents stay with their leader (the game reads them by place); a
   cell's `FULL` is its name, after `EDID`. A follower (`CIS1`, `COED`, an effect's `CTDA`) goes into the last item of
-  its leader; `"after":"<leader>","occurrence":n` names another. `remove-sub` of a group's first subrecord takes the
+  its leader; `"after":"<leader>","occurrence":n` names another. A leveled list's `COED` names its entry: with
+  `"entry":"<its item's FormID>"` (the `LVLO` that references it; refused `ambiguous_position` when several do), or
+  with `after` / `occurrence`; without either it is refused when the list has more than one entry. A member an item
+  holds once (an effect's `EFIT`, a tint layer's `TINC`, an `LVLO`'s `COED`, ...) is not added to an item that has it
+  (`duplicate_member`, with or without `after`; `force` writes it, with a warning). A new item's first subrecord (a
+  new alias `ALST` / `ALLS`) goes after the last item's end marker, never inside an item. `remove-sub` of a group's first subrecord takes the
   group, by the same table; a follower alone can still be removed.
 - **`move-sub`** moves the n-th item of a run of repeated subrecords (with its followers, or its whole item) to
   another place in the same run. Lists the game reads as a set (inventory `CNTO`, `SPLO`, `XLKR`, an NPC's factions, perks
@@ -742,6 +747,7 @@ than what was written; **note**, harmless (or nothing known to read it).
 | `WRONG_TYPE` | warning | a FormID naming a record of a type its field doesn't hold, where that is known (the table `set` and `add-item` check against; a condition's parameters by its function, its run-on reference a placed reference, a global comparison value a GLOB, as `set` and `add-condition` check them) | |
 | `LEVELED_CYCLE` | error | leveled lists (`LVLI`, `LVLN`, `LVSP`) that reach themselves through their entries, within the plugin or, with the masters' files, through the masters' lists; one finding per cycle with the chain | |
 | `CK_CRASH_FIELD` | error | a field signature the Creation Kit crashes on when it loads it there (`XPPA` on cells and placed projectiles, `XAPR` on cells, `PACK` `PKDD`, `PKPT`, `PKE2` with `PKFD`) | |
+| `MEMBER_OUTSIDE_ITEM` | warning | a field written only inside an item that runs to an end marker (a quest alias's `ALRT`, `ALFL`, ...; a perk entry point's `EPFT`, `PRKC`, ...) standing outside every such item | |
 | `PERSISTENT_GROUP_NOT_FLAGGED` | warning | a reference in a cell's persistent group without the Persistent flag | |
 | `FLAGGED_IN_TEMPORARY_GROUP` | note | the Persistent flag on a reference in a temporary group | |
 

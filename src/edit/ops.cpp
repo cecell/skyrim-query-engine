@@ -899,7 +899,8 @@ struct Editor::Impl {
             for (size_t i = 0; i < b.subs.size(); ++i) {
                 if (b.subs[i].sig != anchor || seen++ != k) continue;
                 // After an item: past its followers; a follower of it (or a member) at its place among them.
-                *at = !after ? i : MemberRank(rt, anchor, sig) >= 0 ? MemberSlot(rt, b.subs, i, sig) : BlockEnd(rt, b.subs, i);
+                if (after && MemberRank(rt, anchor, sig) >= 0) return FollowerInto(rt, b, i, sig, at, BoolOr(op, "force", false));
+                *at = !after ? i : BlockEnd(rt, b.subs, i);
                 return true;
             }
             return Fail("not_found", "no " + SigText(anchor) + " [" + std::to_string(k) + "] to place it " + (after ? "after" : "before") + " (" +
@@ -910,7 +911,8 @@ struct Editor::Impl {
                 if (b.subs[i].sig == anchor) {
                     // After that item: past its followers, unless the new one is one of them (then at its place
                     // among them).
-                    *at = MemberRank(rt, anchor, sig) >= 0 ? MemberSlot(rt, b.subs, i, sig) : BlockEnd(rt, b.subs, i);
+                    if (MemberRank(rt, anchor, sig) >= 0) return FollowerInto(rt, b, i, sig, at, BoolOr(op, "force", false));
+                    *at = BlockEnd(rt, b.subs, i);
                     return true;
                 }
             }
@@ -928,9 +930,32 @@ struct Editor::Impl {
         // A follower goes into the last item of its leader, at its place among the leader's followers (MODT before
         // MODS, an effect's EFIT before its conditions). Which item: the last one; "after" with "occurrence" names
         // another.
+        // A leveled list's COED goes with the entry the op names: "entry" (the item's FormID: the LVLO holding it), or
+        // the only entry; with several entries and none named the editor can't tell which, so it asks.
+        if (nth && SigIs(sig, "COED") && IsLeveledList(rt)) {
+            std::vector<size_t> lvlo;
+            for (size_t i = 0; i < b.subs.size(); ++i)
+                if (SigIs(b.subs[i].sig, "LVLO")) lvlo.push_back(i);
+            if (const Value* ev = op.Find("entry")) {
+                uint32_t item = 0;
+                if (!ev->IsString() || !ResolveForm(ev->AsString(), &item)) return Fail("bad_op", "entry is the FormID of the entry's item (Owner.esm:XXXXXX)");
+                std::vector<size_t> match;
+                for (size_t i : lvlo)
+                    if (b.subs[i].size >= 8 && U32(b.subs[i].data + 4) == item) match.push_back(i);
+                if (match.empty()) return Fail("not_found", "no LVLO entry holds " + ev->AsString());
+                if (match.size() > 1) {
+                    return Fail("ambiguous_position", std::to_string(match.size()) + " LVLO entries hold " + ev->AsString() +
+                                                          ": name one with after \"LVLO\" and occurrence");
+                }
+                return FollowerInto(rt, b, match[0], sig, at, BoolOr(op, "force", false));
+            }
+            if (lvlo.size() > 1) {
+                return Fail("ambiguous_position", "COED: the list has " + std::to_string(lvlo.size()) +
+                                                      " entries; name the one it belongs to with entry (its item) or after \"LVLO\" and occurrence");
+            }
+        }
         // Of several leaders the table gives a follower (a reference's INAM: patrol XPRD or room marker XRMR), the one
-        // nearest the end of the record. The item the previous op of this editor added (an LVLO that went to its
-        // level's place) takes it when that item's leader is one of them.
+        // nearest the end of the record.
         size_t leaderAt = SIZE_MAX;
         for (const Follower& f : kFollowers) {
             if (!AppliesTo(f.rt, rt) || std::memcmp(f.follower, sig.data(), 4) != 0) continue;
@@ -940,38 +965,34 @@ struct Editor::Impl {
                     break;
                 }
             }
-            if (e.lastAdded_.set && e.lastAdded_.form == placingForm_ && SigIs(e.lastAdded_.sig, f.leader)) {
-                size_t seen = 0;
-                for (size_t i = 0; i < b.subs.size(); ++i) {
-                    if (b.subs[i].sig != e.lastAdded_.sig) continue;
-                    if (seen++ == e.lastAdded_.occurrence) {
-                        leaderAt = i;
-                        break;
-                    }
-                }
-                break;
-            }
         }
-        if (leaderAt != SIZE_MAX) {
-            // A member the item holds once (the game and the Creation Kit read it by place): never a second copy.
-            static const char* const kOnce[] = {"INAM", "PDTO", "XPPA", "FNAM", "FULL", "TNAM", "EAMT", "ALCA", "ALCL", "EPF2", "EPF3", "EPFD",
-                                                "TINC", "TINV", "TIAS", "COED", "EFIT", "MODT", "MODS", "MO2T", "MO2S", "MO3T", "MO3S",
-                                                "MO4T", "MO4S", "MO5T", "MO5S", "DMDT", "DMDS", "XAMC", "XPSC", "XRGB", "ATKE"};  // not XAPR, XWCU: lists
-            const bool once = std::any_of(std::begin(kOnce), std::end(kOnce), [&](const char* s) { return SigIs(sig, s); });
-            const size_t end = BlockEnd(rt, b.subs, leaderAt);
-            for (size_t j = leaderAt + 1; once && j < end; ++j) {
-                if (b.subs[j].sig == sig && MemberRank(rt, b.subs[leaderAt].sig, sig) >= 0) {
-                    return Fail("duplicate_member", SigText(b.subs[leaderAt].sig) + "'s item already holds a " + SigText(sig) +
-                                                        ", which it holds once (read by place): set it instead, or name another item with after and occurrence");
-                }
-            }
-            *at = MemberSlot(rt, b.subs, leaderAt, sig);
-            return true;
-        }
+        if (leaderAt != SIZE_MAX) return FollowerInto(rt, b, leaderAt, sig, at);
         std::string why;
         if (!SlotByOrder(rt, b, sig, at, &why)) {
             return Fail(why.rfind("ambiguous", 0) == 0 ? "ambiguous_position" : "no_order", why.substr(why.find(':') + 2));
         }
+        return true;
+    }
+
+    // A follower placed into the item that starts at `leaderAt`, at its rank there; a member the item holds once (the
+    // game and the Creation Kit read it by place) is never added a second time (duplicate_member; force adds it).
+    bool FollowerInto(const std::string& rt, const OwnedBody& b, size_t leaderAt, const Sig& sig, size_t* at, bool force = false) {
+        static const char* const kOnce[] = {"INAM", "PDTO", "XPPA", "FNAM", "FULL", "TNAM", "EAMT", "ALCA", "ALCL", "EPF2", "EPF3", "EPFD",
+                                            "TINC", "TINV", "TIAS", "COED", "EFIT", "MODT", "MODS", "MO2T", "MO2S", "MO3T", "MO3S",
+                                            "MO4T", "MO4S", "MO5T", "MO5S", "DMDT", "DMDS", "XAMC", "XPSC", "XRGB", "ATKE"};  // not XAPR, XWCU: lists
+        const bool once = std::any_of(std::begin(kOnce), std::end(kOnce), [&](const char* s) { return SigIs(sig, s); });
+        const size_t end = BlockEnd(rt, b.subs, leaderAt);
+        for (size_t j = leaderAt + 1; once && j < end; ++j) {
+            if (b.subs[j].sig == sig && MemberRank(rt, b.subs[leaderAt].sig, sig) >= 0) {
+                if (force) {
+                    Warn(SigText(b.subs[leaderAt].sig) + "'s item already held a " + SigText(sig) + ": a second one added (forced; the first is the one read)");
+                    break;
+                }
+                return Fail("duplicate_member", SigText(b.subs[leaderAt].sig) + "'s item already holds a " + SigText(sig) +
+                                                    ", which it holds once (read by place): set it instead, or name another item with after and occurrence");
+            }
+        }
+        *at = MemberSlot(rt, b.subs, leaderAt, sig);
         return true;
     }
 
@@ -1069,9 +1090,12 @@ struct Editor::Impl {
         *at = 0;
         for (size_t i = b.subs.size(); i-- > 0;) {
             if (placedAt[i] <= rank) {
-                if (const GroupItem* g = EndMarkedGroup(rt, b.subs[i].sig)) {
-                    // The first subrecord of an end-marked item, and the new field's place lies before that item's
-                    // end marker: right after the first subrecord (every field of the item there ranks after it).
+                const GroupItem* g = EndMarkedGroup(rt, b.subs[i].sig);
+                if (g && !EndMarkedGroup(rt, sig) && rank > placedAt[i]) {
+                    // The first subrecord of an end-marked item, the new field one of the item's (it ranks after that
+                    // first subrecord, and is no first subrecord itself: a new alias goes after the last one's end), and
+                    // its place lies before the item's end marker: right after the first subrecord (every field of the
+                    // item there ranks after it).
                     bool inside = false;
                     for (const auto& en : *order)
                         if (SigIs(en.sig, g->end) && en.position > rank && en.position > placedAt[i]) inside = true;
@@ -1090,8 +1114,11 @@ struct Editor::Impl {
         // outside one: when the place found is in no such item (the last alias is of the other kind, or there is none)
         // the editor can't tell which item is meant.
         if (OnlyInsideEndMarkedItems(rt, *order, sig) && !InsideEndMarkedItem(rt, b.subs, *at)) {
-            *why = "ambiguous: " + SigText(sig) + " belongs inside an item (" + EndMarkedLeaders(rt) +
-                   " .. its end marker) and the place found is in none; give after with occurrence to name the item";
+            bool anyItem = false;
+            for (const SubView& s : b.subs) anyItem = anyItem || EndMarkedGroup(rt, s.sig);
+            *why = "ambiguous: " + SigText(sig) + " belongs inside an item (" + EndMarkedLeaders(rt) + " .. its end marker) and " +
+                   (anyItem ? std::string("the place found is in none; give after with occurrence to name the item")
+                            : std::string("there is none: add the item (its first subrecord) first"));
             return false;
         }
         return true;
@@ -1905,7 +1932,6 @@ struct Editor::Impl {
         return true;
     }
 
-    uint32_t placingForm_ = 0;  // the stored FormID of the record add-sub places into (0: a new record)
     uint32_t rewriting_ = 0;  // the stored FormID of the record RewriteAllRecords is at
 
     // Every record of the document with text, rewritten in file order; the tree
@@ -2779,7 +2805,6 @@ struct Editor::Impl {
             text = pat && PatternIsLeaf(*pat) && LeafTypeName(*pat) == "lstring";
         }
         size_t at = 0;
-        placingForm_ = stored;
         if (!PlaceNew(rt, b, sig, op, &at, true)) return false;
         std::vector<SubView> oldSubs = b.subs;
         std::string after = JsonText(HexOf(bytes.data(), bytes.size()));
@@ -2800,12 +2825,6 @@ struct Editor::Impl {
             if (f.rt && AppliesTo(f.rt, rt) && SigIs(sig, f.leader)) parts += (parts.empty() ? "" : " ") + std::string(f.follower, 4);
         if (!parts.empty() && BlockEnd(rt, b.subs, at) == at + 1) {
             Warn(rt + " " + SigText(sig) + " starts an item that also has " + parts + ": add those right after it (after: \"" + SigText(sig) + "\")");
-        }
-        {
-            // This op's new item, for a follower the next op adds (LvloPlaceNew moves it with the entry).
-            size_t occ = 0;
-            for (size_t i = 0; i < at; ++i) occ += b.subs[i].sig == sig;
-            e.nextAdded_ = {true, stored, sig, occ};
         }
         if (SigIs(sig, "LVLO")) {
             size_t k = 0;
@@ -4200,7 +4219,6 @@ struct Editor::Impl {
             Bytes bytes;
             if (!NewSubBytes(t, sig, spec, newText, &bytes)) return false;
             size_t at = b.subs.size();
-            placingForm_ = 0;  // a new record: no item of an earlier op
             if (e.data_->order.Of(t) && !PlaceNew(t, b, sig, spec, &at)) return false;
             b.Insert(at, sig, std::move(bytes));
             return SyncCounts(t, b, sig);
@@ -4254,9 +4272,26 @@ struct Editor::Impl {
 
         Path group;
         if (!GroupForNew(type, formId, flags, placed, &group)) return false;
+        const bool danglingCurrent = e.danglingRoot_ && e.danglingRoot_ == doc.rootPtr();
         InsertInGroup(group, rec);
         if (t == "CELL" && StrOr(op, "parent", "").empty()) BumpIncc(+1);
         if (!RefreshHedr(newNext ? std::optional<uint32_t>(*newNext) : std::nullopt)) return false;
+        // The broken-reference IDs AllocateId skips, kept current without a scan of the whole plugin: the new record
+        // holds its own ID now, and adds the own IDs it names that no record holds.
+        if (danglingCurrent) {
+            e.dangling_.erase(id);
+            std::vector<std::pair<Sig, uint32_t>> refs;
+            const uint32_t lowest = (self == 0 || e.version_ < 1.705f) ? 0x800 : 0x001;
+            if (e.FormIdsOf(*rec, &refs)) {
+                for (const auto& [s, v] : refs) {
+                    const uint32_t oid = v & 0xFFFFFF;
+                    if (v == 0 || v >> 24 < self || oid < lowest) continue;
+                    const std::vector<Path>* held = doc.Find(self << 24 | oid);
+                    if (!held || held->empty()) e.dangling_.insert(oid);
+                }
+            }
+            e.danglingRoot_ = doc.rootPtr();
+        }
         res.newForm = doc.name() + ":" + Hex6(formId);
         Changed(res.newForm, "add-record", t, "", "");
         MissingFieldsWarning(t, b);
@@ -8231,7 +8266,6 @@ std::vector<std::string> HeaderDamageOf(const Document& doc, bool leRepairs) {
 OpResult Editor::Apply(const Value& op) {
     NodePtr before = doc_->rootPtr();
     StringsState stringsBefore = strings_;
-    nextAdded_ = AddedItem();
     Impl impl(*this);
     bool ok = false;
     try {
@@ -8240,7 +8274,6 @@ OpResult Editor::Apply(const Value& op) {
         impl.Fail("internal", ex.what());
     }
     impl.res.ok = ok;
-    lastAdded_ = ok ? nextAdded_ : AddedItem();
     if (!ok) {
         doc_->SetRoot(before);  // nothing happened
         strings_ = stringsBefore;
@@ -8253,6 +8286,15 @@ OpResult Editor::Apply(const Value& op) {
         redo_.clear();
     }
     return impl.res;
+}
+
+std::vector<size_t> Editor::MembersOutsideItems(const std::string& rt, const std::vector<SubView>& subs) const {
+    std::vector<size_t> out;
+    const auto* order = data_->order.Of(rt);
+    if (!order) return out;
+    for (size_t i = 0; i < subs.size(); ++i)
+        if (Impl::OnlyInsideEndMarkedItems(rt, *order, subs[i].sig) && !Impl::InsideEndMarkedItem(rt, subs, i)) out.push_back(i);
+    return out;
 }
 
 size_t Editor::PlacementOf(const std::string& rt, const std::vector<Sig>& sigs, const Sig& sig, std::string* why) {

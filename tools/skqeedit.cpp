@@ -690,6 +690,7 @@ bool RunOne(const std::wstring& plugin, const std::vector<skqe::Value>& ops, con
     }
     json += "]";
     std::string saveError;
+    std::vector<std::wstring> tablesWritten;  // the string tables the save writes
     if (ok && !o.dryRun) {
         SaveOptions so;
         so.overwrite = o.overwrite;
@@ -728,6 +729,7 @@ bool RunOne(const std::wstring& plugin, const std::vector<skqe::Value>& ops, con
             std::filesystem::path parent = std::filesystem::absolute(o.out, ec).parent_path();
             std::string why;
             if (!parent.empty() && CanWriteOutput(o.out, true, {}, &why)) MakeFolders(parent, &madeFolders);
+            tablesWritten = s.editor->TableOutputs(o.out);
             if (!s.editor->Save(o.out, so, &saveError)) {
                 ok = false;
             } else if (maps) {
@@ -769,8 +771,16 @@ bool RunOne(const std::wstring& plugin, const std::vector<skqe::Value>& ops, con
         fs::path out = fs::absolute(o.out, ec);
         fs::path table = out.parent_path() / L"Strings" / (out.stem().wstring() + L"_english.STRINGS");
         if (!fs::exists(table, ec)) {
-            json += ",\"strings_note\":" + str("the plugin is localized and no string tables were written (no text changed): it reads its text from " +
-                                               Narrow(table.wstring()) + " and the .DLSTRINGS / .ILSTRINGS beside it; copy its tables there");
+            if (tablesWritten.empty()) {
+                json += ",\"strings_note\":" + str("the plugin is localized and no string tables were written (no text changed): it reads its text from " +
+                                                   Narrow(table.wstring()) + " and the .DLSTRINGS / .ILSTRINGS beside it; copy its tables there");
+            } else {
+                // Some languages' tables were written (the ones an op changed), english not: name both sides.
+                std::string names;
+                for (const auto& w : tablesWritten) names += (names.empty() ? "" : ", ") + Narrow(fs::path(w).filename().wstring());
+                json += ",\"strings_note\":" + str("string tables written: " + names + "; the plugin's other tables (english: " + Narrow(table.wstring()) +
+                                                   " and its .DLSTRINGS / .ILSTRINGS, and any other language's) were not changed and are not beside the output: copy them there");
+            }
         }
     }
     if (o.noMapDoc) {

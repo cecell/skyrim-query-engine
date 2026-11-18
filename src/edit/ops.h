@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "edit/document.h"
+#include "edit/record_body.h"
 #include "pattern_engine.h"
 #include "strings.h"
 
@@ -230,6 +231,10 @@ public:
     // the signatures `sigs` (in order): its index, or SIZE_MAX with *why (the refusal's code: message). For the
     // placement proof; the document is not touched.
     size_t PlacementOf(const std::string& rt, const std::vector<Sig>& sigs, const Sig& sig, std::string* why);
+    // Subrecords of a record of type `rt` that are written only inside an item running to an end marker (a quest
+    // alias's fields, a perk entry point's) and stand outside every such item here: their indexes. For check.
+    // Thread safe.
+    std::vector<size_t> MembersOutsideItems(const std::string& rt, const std::vector<SubView>& subs) const;
 
 private:
     struct Impl;
@@ -259,15 +264,6 @@ private:
     std::map<std::string, int> loadRank_;  // lower-case name -> position in the load order
     std::map<std::wstring, std::unique_ptr<Document>> sources_;  // plugins copied from
     std::map<std::string, std::unique_ptr<StringTables>> sourceStrings_;  // their text, by plugin name + language
-    // The item the previous op added with add-sub (record, signature, its occurrence after any move): a follower
-    // added by the next op goes into that item (an LVLO's COED). nextAdded_ collects this op's.
-    struct AddedItem {
-        bool set = false;
-        uint32_t form = 0;
-        Sig sig{};
-        size_t occurrence = 0;
-    };
-    AddedItem lastAdded_, nextAdded_;
     // The plugin's own IDs that broken references name, for the tree they were found in (add-record skips them).
     NodePtr danglingRoot_;
     std::set<uint32_t> dangling_;

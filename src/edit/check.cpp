@@ -73,7 +73,7 @@ const char* const kCodes[] = {"NOT_A_PLUGIN", "DAMAGED_STRUCTURE", "DAMAGED_RECO
                               "LOW_ID_REF_WITHOUT_171", "LOW_ID_NO_MASTER", "CK_CRASH_FIELD", "HEDR_MISSING", "HEDR_170", "HEDR_094", "HEDR_VERSION_UNKNOWN",
                               "HEDR_COUNT", "NEXT_OBJECT_ID", "NEXT_OBJECT_ID_LIGHT", "MASTER_DUPLICATE", "MASTER_UNUSED", "MASTER_MISSING",
                               "MASTER_ORDER", "MASTER_GROUP_ORDER", "ONAM_MISSING", "ONAM_EXTRA", "TOP_GROUP_LABEL", "INVALID_REF",
-                              "WRONG_TYPE", "LEVELED_CYCLE", "HEADER_DAMAGED", "LOCALIZED_DAMAGE"};
+                              "WRONG_TYPE", "LEVELED_CYCLE", "HEADER_DAMAGED", "LOCALIZED_DAMAGE", "MEMBER_OUTSIDE_ITEM"};
 
 bool IsPlaced(const std::string& t) {
     return t == "REFR" || t == "ACHR" || t == "PGRE" || t == "PMIS" || t == "PARW" || t == "PBEA" || t == "PFLA" ||
@@ -313,6 +313,14 @@ struct Checker {
                                        trailing ? "the bytes after the last field are not read" : "fields from that point are read wrong or not at all",
                                        ""));
                     continue;
+                }
+                // A field written only inside an item that runs to an end marker (a quest alias's, a perk entry point's)
+                // standing outside every such item: the Creation Kit and the game read it as no alias's (or drop it).
+                for (size_t k : ed.MembersOutsideItems(type, parsed.subs)) {
+                    std::string sig(parsed.subs[k].sig.data(), 4);
+                    out.push_back(Make("warning", "MEMBER_OUTSIDE_ITEM", form, type, sig,
+                                       sig + " (subrecord " + std::to_string(k) + ") is a field of an item it stands outside of",
+                                       "the field belongs to an alias or a perk entry and is read by its place there", ""));
                 }
                 for (const CrashField& c : kCrashFields) {
                     if (type != c.type) continue;

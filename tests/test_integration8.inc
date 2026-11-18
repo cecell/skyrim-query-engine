@@ -419,10 +419,12 @@ void TestWriteUsesOwnLayout() {
         OpResult r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"EFIT[0].[0]","value":7})"));
         CHECK(r.ok);
         CHECK(BytesOf(f.Out(), 0x01000800, "EFIT") == Join({U32Bytes(7), U32Bytes(0), U32Bytes(10)}));
-        // add-sub of a second effect on the same record: the old layout too.
-        r = f.ed->Apply(Op(R"({"op":"add-sub","form":"Test.esp:000800","sig":"EFIT","value":[9,0,4],"after":"EFID"})"));
+        // add-sub of a second effect on the same record: the old layout too. (integration-8 review 311b: an EFIT
+        // after an EFID that has one is a duplicate, refused; the second effect gets its own EFID first.)
+        CHECK(f.ed->Apply(Op(R"({"op":"add-sub","form":"Test.esp:000800","sig":"EFID","raw":"46230100"})")).ok);
+        r = f.ed->Apply(Op(R"({"op":"add-sub","form":"Test.esp:000800","sig":"EFIT","value":[9,0,4],"after":"EFID","occurrence":1})"));
         CHECK(r.ok);
-        CHECK(BytesOf(f.Out(), 0x01000800, "EFIT", 1) == Join({U32Bytes(9), U32Bytes(0), U32Bytes(4)}));  // after the EFID's EFIT
+        CHECK(BytesOf(f.Out(), 0x01000800, "EFIT", 1) == Join({U32Bytes(9), U32Bytes(0), U32Bytes(4)}));  // the second EFID's EFIT
     }
     {
         Fixture f(RecordAtVersion("SPEL", spel, 44));

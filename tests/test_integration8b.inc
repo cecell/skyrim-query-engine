@@ -65,7 +65,11 @@ void TestLvloWithCoed() {
                        LvloAt(5, 0x00012EB7), LvloAt(10, 0x00012EB7)});
     Fixture f(OneRecord("LVLI", body));
     CHECK(f.ed->Apply(Op(R"({"op":"add-sub","form":"Test.esp:000800","sig":"LVLO","raw":"010000008239010007000000"})")).ok);
-    CHECK(f.ed->Apply(Op(R"({"op":"add-sub","form":"Test.esp:000800","sig":"COED","raw":"AAAAAAAA000000000000803F"})")).ok);
+    // (review 311b: the target is named, not remembered) with no entry named and several entries: refused.
+    OpResult q = f.ed->Apply(Op(R"({"op":"add-sub","form":"Test.esp:000800","sig":"COED","raw":"AAAAAAAA000000000000803F"})"));
+    CHECK(!q.ok && q.code == "ambiguous_position");
+    CHECK(f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"EDID","value":"LL2"})")).ok);  // any op between
+    CHECK(f.ed->Apply(Op(R"({"op":"add-sub","form":"Test.esp:000800","sig":"COED","raw":"AAAAAAAA000000000000803F","entry":"Skyrim.esm:013982"})")).ok);
     Bytes out = f.Out();
     CHECK(SigsOf(out, 0x01000800) == "EDID LVLD LVLF LLCT LVLO LVLO COED LVLO LVLO");
     CHECK(NumOf(out, 0x01000800, "LVLO", 1) == 1 && BytesOf(out, 0x01000800, "LVLO", 1)[4] == 0x82);
@@ -160,6 +164,90 @@ void TestReview311Lows() {
     std::filesystem::remove_all(temp, ec);
 }
 
+// Review 311b. H1: a new alias (ALST / ALLS) goes after the last alias's ALED, never inside it; a quest's aliases built
+// one add-sub at a time stay separate items.
+void TestNewLeaderAfterItems() {
+    CHECK(PlaceIn("QUST", kAliasLayout, "ALST") == 14);
+    CHECK(PlaceIn("QUST", kAliasLayout, "ALLS") == 14);
+    CHECK(PlaceIn("QUST", "EDID DNAM ANAM ALST ALID FNAM ALED ALLS ALID FNAM ALFA ALED", "ALLS") == 12);
+    // A reference alias after the last reference alias's ALED (between two aliases, as before review 311): never inside.
+    CHECK(PlaceIn("QUST", "EDID DNAM ANAM ALST ALID FNAM ALED ALLS ALID FNAM ALFA ALED", "ALST") == 7);
+    // Skyrim.esm 03AC44's shape on a record: the new ALST after the last ALED, the old alias untouched.
+    auto sub4 = [](const char* s, uint32_t v) { return Sub(s, U32Bytes(v)); };
+    Bytes body = Join({Sub("EDID", Str("Q")), Sub("DNAM", Bytes(12, 0)), sub4("ANAM", 8), sub4("ALST", 0), Sub("ALID", Str("DartVictim")), sub4("FNAM", 0),
+                       sub4("ALFA", 1), Sub("ALRT", U32Bytes(0x0001328D)), sub4("VTCK", 0), Sub("ALED", Bytes{})});
+    Fixture f(OneRecord("QUST", body));
+    CHECK(f.ed->Apply(Op(R"({"op":"add-sub","form":"Test.esp:000800","sig":"ALST","raw":"07000000"})")).ok);
+    Bytes out = f.Out();
+    CHECK(SigsOf(out, 0x01000800) == "EDID DNAM ANAM ALST ALID FNAM ALFA ALRT VTCK ALED ALST");
+    CHECK(NumOf(out, 0x01000800, "ALST", 0) == 0 && NumOf(out, 0x01000800, "ALST", 1) == 7);
+    // A new quest, two aliases one add-sub at a time.
+    Fixture g(Tes4WithSkyrim());
+    CHECK(g.ed->Apply(Op(R"({"op":"add-record","type":"QUST","edid":"Q2","objectId":"000900"})")).ok);
+    for (const char* op : {R"({"op":"add-sub","form":"Test.esp:000900","sig":"ALST","raw":"00000000"})",
+                           R"({"op":"add-sub","form":"Test.esp:000900","sig":"ALFR","raw":"14000000"})",
+                           R"({"op":"add-sub","form":"Test.esp:000900","sig":"VTCK","raw":"00000000"})",
+                           R"({"op":"add-sub","form":"Test.esp:000900","sig":"ALED","raw":"","after":"VTCK"})",
+                           R"({"op":"add-sub","form":"Test.esp:000900","sig":"ALST","raw":"01000000"})",
+                           R"({"op":"add-sub","form":"Test.esp:000900","sig":"ALFR","raw":"15000000"})",
+                           R"({"op":"add-sub","form":"Test.esp:000900","sig":"VTCK","raw":"00000000"})"}) {
+        OpResult r = g.ed->Apply(Op(op));
+        CHECK(r.ok);
+        if (!r.ok) std::printf("  %s: %s\n", r.code.c_str(), r.message.c_str());
+    }
+    out = g.Out();
+    std::string sigs = SigsOf(out, 0x01000900);
+    CHECK(sigs.size() > 34 && sigs.compare(sigs.size() - 34, 34, "ALST ALFR VTCK ALED ALST ALFR VTCK") == 0);
+    CHECK(NumOf(out, 0x01000900, "ALFR", 0) == 0x14 && NumOf(out, 0x01000900, "ALFR", 1) == 0x15);
+}
+
+// Review 311b lows. L1: an explicit place does not let a member the item holds once in twice (force writes it, with a
+// warning). L3: a field of an alias on a quest with no alias says to add the alias first.
+void TestReview311bLows() {
+    Bytes body = Join({Sub("EDID", Str("N")), Sub("TINI", Bytes{1, 0}), Sub("TINC", Bytes(4, 0)), Sub("TINV", U32Bytes(50)), Sub("TIAS", Bytes{0, 0}),
+                       Sub("TINI", Bytes{2, 0}), Sub("TINC", Bytes(4, 0)), Sub("TINV", U32Bytes(50)), Sub("TIAS", Bytes{0, 0})});
+    Bytes in = OneRecord("NPC_", body);
+    Fixture f(in);
+    OpResult r = f.ed->Apply(Op(R"({"op":"add-sub","form":"Test.esp:000800","sig":"TINC","raw":"01020304","after":"TINI","occurrence":0})"));
+    CHECK(!r.ok && r.code == "duplicate_member");
+    CHECK(Same(f.Out(), in));
+    r = f.ed->Apply(Op(R"({"op":"add-sub","form":"Test.esp:000800","sig":"TINC","raw":"01020304","after":"TINI","occurrence":0,"force":true})"));
+    CHECK(r.ok && !r.warnings.empty());
+    std::string why;
+    CHECK(PlaceIn("QUST", "EDID DNAM ANAM", "ALFR", &why) == SIZE_MAX && why.find("add the item") != std::string::npos);
+}
+
+// Review 311b L4: check finds an alias's field standing outside every alias (here after the last ALED).
+void TestCheckMemberOutsideItem() {
+    auto sub4 = [](const char* s, uint32_t v) { return Sub(s, U32Bytes(v)); };
+    Bytes good = Join({Sub("EDID", Str("Q")), Sub("DNAM", Bytes(12, 0)), sub4("ANAM", 1), sub4("ALST", 0), Sub("ALID", Str("R")), sub4("FNAM", 0),
+                       sub4("ALRT", 0x0001328D), Sub("ALED", Bytes{})});
+    Bytes bad = Join({Sub("EDID", Str("Q")), Sub("DNAM", Bytes(12, 0)), sub4("ANAM", 1), sub4("ALST", 0), Sub("ALID", Str("R")), sub4("FNAM", 0),
+                      Sub("ALED", Bytes{}), sub4("ALRT", 0x0001328D)});
+    Bytes tes4 = Join({Sub("HEDR", Hedr(1.71f, 2, 0x802)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0))});
+    Bytes file = Join({Rec("TES4", 0, 0, tes4), Group(Label("QUST"), 0, Join({Rec("QUST", 0, 0x01000800, good), Rec("QUST", 0, 0x01000801, bad)}))});
+    CheckReport r = CheckOf(TrueCount(file));
+    CHECK(CountCode(r, "MEMBER_OUTSIDE_ITEM") == 1);
+    if (const Finding* x = FirstOf(r, "MEMBER_OUTSIDE_ITEM")) CHECK(x->form == "Test.esp:000801" && x->field == "ALRT" && x->severity == "warning");
+    CHECK(UnknownCheckCodes({"MEMBER_OUTSIDE_ITEM"}).empty());
+}
+
+// Review 311b L5: when an op writes only some languages' tables, strings_note names them and says the others are not
+// beside the output (not "no string tables were written").
+void TestStringsNoteSomeLanguages() {
+    LocDir d(L"skqeedit_i8c_note");
+    WriteBytes(d.in / L"L.esp", LocPlugin());
+    d.Tables("L", "english", Table(0, {{1, "Ring"}, {2, "Book"}}), Table(1, {{3, "Desc"}}), Table(2, {}));
+    d.Tables("L", "russian", Table(0, {{1, "\xCF\xF0\xE8\xE2\xE5\xF2"}, {2, "Book"}}), Table(1, {{3, "Desc"}}), Table(2, {}));
+    WriteText(d.root / L"ops.json", "[{\"op\":\"convert-text-utf8\"}]");
+    Value v = RunJson(L"apply " + Q(d.in / L"L.esp") + L" --ops " + Q(d.root / L"ops.json") + L" --out " + Q(d.out / L"L.esp"));
+    CHECK(OkOf(v));
+    std::string note = StrAt(v, "strings_note");
+    CHECK(note.find("string tables written: L_russian.") != std::string::npos);
+    CHECK(note.find("no string tables were written") == std::string::npos);
+    CHECK(d.OutHas("L_russian.STRINGS") && !d.OutHas("L_english.STRINGS"));
+}
+
 void RunIntegration8bTests() {
     TestAliasFieldsStayInAlias();
     TestConvertCodePagePerLanguage();
@@ -167,4 +255,8 @@ void RunIntegration8bTests() {
     TestFollowerTwoLeaders();
     TestLightSkipsBrokenReferences();
     TestReview311Lows();
+    TestNewLeaderAfterItems();
+    TestReview311bLows();
+    TestCheckMemberOutsideItem();
+    TestStringsNoteSomeLanguages();
 }
