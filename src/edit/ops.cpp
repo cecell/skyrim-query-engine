@@ -7922,13 +7922,13 @@ bool CanWriteOutput(const std::wstring& path, bool overwrite, const std::vector<
 }
 
 // A file another process holds open for a moment (another run reading a shared map document) is retried for up to
-// two seconds before a sharing violation counts as a failure.
+// ten seconds before a sharing violation counts as a failure.
 static bool Transient(DWORD e) { return e == ERROR_SHARING_VIOLATION || e == ERROR_LOCK_VIOLATION || e == ERROR_ACCESS_DENIED; }
 static bool MoveRetrying(const std::wstring& from, const std::wstring& to, DWORD flags) {
     for (int i = 0;; ++i) {
         if (MoveFileExW(from.c_str(), to.c_str(), flags)) return true;
         DWORD e = GetLastError();
-        if (i >= 40 || !Transient(e)) {
+        if (i >= 200 || !Transient(e)) {
             SetLastError(e);
             return false;
         }
@@ -7955,7 +7955,7 @@ bool CommitFiles(const std::vector<std::pair<std::wstring, std::wstring>>& moves
         else if (attr & FILE_ATTRIBUTE_READONLY) why = "is read-only";
         else {
             HANDLE h = INVALID_HANDLE_VALUE;
-            for (int i = 0; i <= 40; ++i) {
+            for (int i = 0; i <= 200; ++i) {
                 h = CreateFileW(final_.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
                                 FILE_ATTRIBUTE_NORMAL, nullptr);
                 if (h != INVALID_HANDLE_VALUE || GetLastError() != ERROR_SHARING_VIOLATION) break;
