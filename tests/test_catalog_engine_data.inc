@@ -205,7 +205,30 @@ void TestVmadNames() {
           Join({VmadHead(1), ScriptBytes("A", 1, 3, Join({PropBytes("P", 13, arr, 3), PropBytes("Q", 13, one, 3), PropBytes("R", 13, two, 3)}))}));
 }
 
+// Review 313 M2 / M3: the generic set takes the earlier VMAD names; a place-chosen field whose leader is
+// missing falls back to its bytes.
+void TestReview313Fields() {
+    Bytes vm = Join({VmadHead(1), ScriptBytes("A", 1, 1, PropBytes("P", 3, U32Bytes(5), 1))});
+    Fixture f(OneOf("ACTI", {{"EDID", Str("X")}, {"VMAD", vm}}));
+    OpResult r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"VMAD[3][0][1]","value":"Local"})"));
+    CHECK(r.ok);
+    r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"VMAD[3][0][3][0][2]","value":"Removed"})"));
+    CHECK(r.ok);
+    CHECK(BytesOf(f.Out(), 0x01000800, "VMAD") == Join({VmadHead(1), ScriptBytes("A", 0, 1, PropBytes("P", 3, U32Bytes(5), 3))}));
+    // PACK: a procedure branch written without CITC after a data input; SCEN: a timer whose ENAM is missing;
+    // LENS: a sprite name whose LFSP is missing.
+    Bytes pack = OneOf("PACK", {{"EDID", Str("P")}, {"UNAM", Bytes{0}}, {"BNAM", Str("L")}, {"PNAM", U32Bytes(1)},
+                                {"ANAM", Str("Procedure")}, {"PRCB", Bytes(8, 0)}, {"PNAM", Str("Travel")}});
+    CHECK(FieldsJson(pack, "PNAM") == (std::vector<std::string>{"true", R"("Travel")"}));
+    Bytes scen = OneOf("SCEN", {{"EDID", Str("S")}, {"SNAM", F32Bytes(2.5f)}, {"ANAM", Bytes{2, 0}}, {"SNAM", U32Bytes(70)},
+                                {"SNAM", F32Bytes(2.5f)}});
+    CHECK(FieldsJson(scen, "SNAM") == (std::vector<std::string>{"2.5", "70", "2.5"}));
+    Bytes lens = OneOf("LENS", {{"EDID", Str("L")}, {"DNAM", F32Bytes(1.0f)}, {"DNAM", Str("layer_dot_09")}});
+    CHECK(FieldsJson(lens, "DNAM") == (std::vector<std::string>{"1.0", R"("layer_dot_09")"}));
+}
+
 void RunCatalogEngineDataTests() {
+    TestReview313Fields();
     TestVmadNames();
     TestSelectorFields();
     TestDisplayFields();
