@@ -75,7 +75,35 @@ void TestReviewDisplayAndShapes() {
     CHECK(DecodeJson(*e, {0}) == R"("Added locally")");
 }
 
+// The 1-byte bool, like bool32: a byte other than 0 / 1 shows its number, so ITM, conflicts and diff see it.
+// A master PERK with DATA playable = 1 and an override with playable = 2 are not identical.
+void TestReviewBool8() {
+    auto b = PatternOf(R"({"t":"bool"})");
+    CHECK(DecodeJson(*b, {0}) == "false" && DecodeJson(*b, {1}) == "true" && DecodeJson(*b, {2}) == "2");
+    CHECK(RoundTrips(*b, {2}) && RoundTrips(*b, {0xFF}));
+    Bytes enc;
+    std::string err;
+    CHECK(EncodeLeaf(*b, Value::Int(2), nullptr, 0, false, &enc, &err) && enc == Bytes{2});
+    CHECK(EncodeLeaf(*b, Value::Bool(true), nullptr, 0, false, &enc, &err) && enc == Bytes{1});
+    CHECK(!EncodeLeaf(*b, Value::Int(256), nullptr, 0, false, &enc, &err));
+    auto dir = TestTemp() / L"bool8_data";
+    std::filesystem::create_directories(dir);
+    auto perk = [](uint8_t playable) { return Rec("PERK", 0, 0x800, Join({Sub("EDID", Str("P1")), Sub("DATA", Bytes{0, 0, 1, playable, 0})})); };
+    Bytes master = Join({CleanTes4(1, {}), Group(Label("PERK"), 0, perk(1))});
+    WriteFileBytes(dir / L"Skyrim.esm", WithTrueCount(master));
+    Bytes over = Join({CleanTes4(0, {"Skyrim.esm"}), Group(Label("PERK"), 0, perk(2))});
+    CHECK(DetectedItms(over, dir).empty());
+    Bytes same = Join({CleanTes4(0, {"Skyrim.esm"}), Group(Label("PERK"), 0, perk(1))});
+    CHECK(DetectedItms(same, dir) == std::set<uint32_t>({0x800}));  // the identical copy still is one
+    Fixture f(over);
+    OpResult r = f.ed->Apply(Op(CleanOp("clean-itm", dir).c_str()));
+    CHECK(r.ok && r.counts["itm_removed"] == 0 && Same(f.Out(), over));
+    // Two copies' values (what conflicts and diff compare) differ.
+    CHECK(DecodedJson(over, 0x800, "DATA") != DecodedJson(same, 0x800, "DATA"));
+}
+
 void RunReview313Tests() {
+    TestReviewBool8();
     TestReviewHiddenBits();
     TestReviewUint64();
     TestReviewDisplayAndShapes();

@@ -87,7 +87,7 @@ void TestContextFields() {
     Bytes nvmi = Join({U32Bytes(0), U32Bytes(0), Bytes(16, 0), U32Bytes(0), U32Bytes(0), U32Bytes(0), Bytes{2}, Bytes(24, 0),
                        U32Bytes(0), U32Bytes(0), U32Bytes(0), U32Bytes(0), U32Bytes(0)});
     std::string n = FieldJson(OneOf("NAVI", {{"NVMI", nvmi}}), "NVMI");
-    CHECK(n.find(R"("has_island_data":true,"island_data":{"island_min_x")") != std::string::npos);
+    CHECK(n.find(R"("has_island_data":2,"island_data":{"island_min_x")") != std::string::npos);
 }
 
 // MATO.DATA's 4-byte bools and TES4.DATA's master size (uint64).

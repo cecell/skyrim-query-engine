@@ -753,7 +753,7 @@ Structural nodes: `seq`, `repeat` (`n`, `n_pfx`, or to the end), `union` (`on` a
   other. Bits no member names show as `_unnamed_bits` (the integer with only those bits) whenever one
   is set, so two values that differ in any bit never compare equal; `skqeedit set` on a member changes
   only that member's bits.
-- `bool32`: a 4-byte bool: 0 is false, 1 true, any other value shows as the number it is.
+- `bool` (1 byte) and `bool32` (4 bytes): 0 is false, 1 true, any other value shows as the number it is.
   `uint64`: an 8-byte unsigned integer, always as decimal text (`"0"`): one type, all 64 bits (a TEXT
   column). Input: decimal digits or `0x` and hex digits; a JSON number only up to 2^53.
 - An `enum_*` can list `"aliases"` (`{"Local":0}`): earlier names it still takes as input, never shows.

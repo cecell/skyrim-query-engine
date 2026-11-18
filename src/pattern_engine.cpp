@@ -697,7 +697,11 @@ Value ExecPrim(const Pattern& node, Cursor& cur, Scope& scope) {
             v = Value::Int(i);
             break;
         }
-        case Prim::Bool: v = Value::Bool(cur.U8() != 0); break;
+        case Prim::Bool: {  // 0 false, 1 true; any other byte as the number it is, so no byte is hidden
+            uint8_t b = cur.U8();
+            v = b <= 1 ? Value::Bool(b != 0) : Value::Int(b);
+            break;
+        }
         case Prim::Bool32: {  // 0 false, 1 true; any other value as the number it is, so no byte is hidden
             uint32_t b = cur.U32();
             v = b <= 1 ? Value::Bool(b != 0) : Value::Int(b);
@@ -1427,9 +1431,11 @@ bool EncodeLeaf(const Pattern& p, const Value& in, const uint8_t* cur, size_t cu
             PutFloat(d / 255.0, out);
             return true;
         case Prim::Bool:
-            if (!needNumber()) return false;
-            out->push_back(d != 0 ? 1 : 0);
-            return true;
+            if (in.kind() == Value::Kind::Bool) {
+                out->push_back(in.AsBool() ? 1 : 0);
+                return true;
+            }
+            return PutInt(in, 1, false, out, err);  // a number is written as it is (what a byte other than 0 / 1 reads as)
         case Prim::Bool32:
             if (in.kind() == Value::Kind::Bool) {
                 PutLE(in.AsBool() ? 1 : 0, 4, out);
