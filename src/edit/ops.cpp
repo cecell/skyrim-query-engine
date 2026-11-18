@@ -2737,12 +2737,18 @@ struct Editor::Impl {
         // The rows: a renumbered record's new ID is an object ID a light plugin can hold. Never 0 (a null FormID);
         // at most 0xFFF; from 0x800 when the plugin's HEDR is 1.70 (1.71 allows 0x001 up). The HEDR is known for
         // the plugin itself; for a dependent 0x001 is the floor.
+        // A renumbering (the map source or the row says "renumber") may give IDs past 0xFFF, unless the plugin is light.
         const uint32_t floor = applied->asTarget && e.version_ < 1.705f ? 0x800 : 0x001;
+        auto saysRenumber = [](const std::string& s) { return Lower(s).find("renumber") != std::string::npos; };
+        const bool renumberMap = saysRenumber(m.mapSource);
         for (const auto& r : m.rows) {
             if (!r.placed || r.newId == r.oldId) continue;
             std::string row = "row " + Hex6(r.oldId) + " -> " + Hex6(r.newId);
             if (r.newId == 0) return Fail("bad_map", row + ": object ID 0 is no record (a null FormID)");
-            if (r.newId > 0xFFF) return Fail("bad_map", row + ": past 0xFFF, outside what a light plugin can hold");
+            if (r.newId > 0xFFF && !(renumberMap || saysRenumber(r.how)))
+                return Fail("bad_map", row + ": past 0xFFF, outside what a light plugin can hold (a map that renumbers past it says so: \"renumber\" in its map source or the row's how)");
+            if (r.newId > 0xFFF && applied->asTarget && IsLightSelf())
+                return Fail("bad_map", row + ": past 0xFFF, and " + doc.name() + " is light (ESL flag or .esl), which holds 0x000-0xFFF only");
             if (r.newId < floor) return Fail("bad_map", row + ": below 0x800, which a light plugin with HEDR 1.70 can't hold (1.71 allows 0x001 up)");
         }
 
@@ -2985,6 +2991,12 @@ struct Editor::Impl {
             Warn(std::to_string(stats.possible.size()) + " possible FormIDs left as they were");
         }
         doc.SetRoot(root);
+        {
+            // Interior cells that took new IDs move to the block and sub-block of those IDs (the group count changes).
+            std::set<uint32_t> newIds;
+            for (const auto& [o, n] : renum) newIds.insert(n);
+            if (MoveRenumberedInteriorCells(t, newIds) && !RefreshHedr()) return false;
+        }
         e.LoadHeaderFacts();
         // ONAM is kept sorted: renumbered IDs of one master can change places.
         if (HasOnam()) {
@@ -3043,6 +3055,111 @@ struct Editor::Impl {
         Changed(doc.name(), "apply-map", target, "", std::to_string(n) + (isTarget ? " record(s) renumbered" : " renumbered record(s) of " + target + " now pointed at by their new IDs"));
         res.mapApplied = applied;
         return true;
+    }
+
+    // A child group of `parent` by type and label; a missing one is made where ascending label order puts it among
+    // its siblings of that type.
+    Path SortedChildGroup(const Path& parent, uint32_t type, uint32_t label) {
+        const Node& p = *doc.At(parent);
+        size_t at = p.children.size();
+        for (uint32_t i = 0; i < p.children.size(); ++i) {
+            const Node& c = *p.children[i];
+            if (!c.isGroup || c.groupType() != type) continue;
+            if (c.groupLabel() == label) {
+                Path out = parent;
+                out.push_back(i);
+                return out;
+            }
+            if (c.groupLabel() > label && at == p.children.size()) at = i;
+        }
+        return ChildGroup(parent, type, label, at);
+    }
+
+    // An interior cell lives in the block (object ID mod 10) and sub-block ((object ID / 10) mod 10) of its own
+    // object ID. After a renumbering, every interior CELL of file index `t` whose object ID is one of `newIds` and
+    // that sits in another block or sub-block moves to its own, its child group (references, navmeshes) with it.
+    // Blocks and sub-blocks are made in ascending order; ones left empty are removed. This covers the renumbered
+    // plugin's own cells and a dependent's overrides of them. The number of cells moved.
+    size_t MoveRenumberedInteriorCells(uint32_t t, const std::set<uint32_t>& newIds) {
+        const Node& root = doc.root();
+        uint32_t top = UINT32_MAX;
+        for (uint32_t i = 1; i < root.children.size(); ++i) {
+            const Node& c = *root.children[i];
+            if (c.isGroup && c.groupType() == 0 && c.groupLabel() == SigLabel(Sig{'C', 'E', 'L', 'L'})) top = i;
+        }
+        if (top == UINT32_MAX) return 0;
+        struct Moving {
+            Path cell;  // where it is now
+            bool kids = false;
+            NodePtr cellPtr, kidsPtr;
+        };
+        std::vector<Moving> moving;
+        const Node& cellTop = *root.children[top];
+        for (uint32_t b = 0; b < cellTop.children.size(); ++b) {
+            const Node& block = *cellTop.children[b];
+            if (!block.isGroup || block.groupType() != 2) continue;
+            for (uint32_t s = 0; s < block.children.size(); ++s) {
+                const Node& sub = *block.children[s];
+                if (!sub.isGroup || sub.groupType() != 3) continue;
+                for (uint32_t i = 0; i < sub.children.size(); ++i) {
+                    const Node& c = *sub.children[i];
+                    if (c.isGroup || !SigIs(c.sig(), "CELL") || c.formId() >> 24 != t) continue;
+                    const uint32_t id = c.formId() & 0xFFFFFF;
+                    if (!newIds.count(id) || (block.groupLabel() == id % 10 && sub.groupLabel() == (id / 10) % 10)) continue;
+                    Moving m;
+                    m.cell = Path{top, b, s, i};
+                    m.cellPtr = sub.children[i];
+                    if (i + 1 < sub.children.size() && sub.children[i + 1]->isGroup && sub.children[i + 1]->groupType() == 6 &&
+                        sub.children[i + 1]->groupLabel() == c.formId()) {
+                        m.kids = true;
+                        m.kidsPtr = sub.children[i + 1];
+                    }
+                    moving.push_back(std::move(m));
+                }
+            }
+        }
+        if (moving.empty()) return 0;
+        // Out, last first so the paths of the others stay valid; then the groups left empty.
+        for (auto it = moving.rbegin(); it != moving.rend(); ++it) {
+            if (it->kids) {
+                Path k = it->cell;
+                ++k.back();
+                doc.SetRoot(doc.Replaced(k, nullptr));
+            }
+            doc.SetRoot(doc.Replaced(it->cell, nullptr));
+        }
+        {
+            const NodePtr ct = doc.root().children[top];  // held: SetRoot below drops the tree it belongs to
+            for (uint32_t b = static_cast<uint32_t>(ct->children.size()); b-- > 0;) {
+                const NodePtr block = ct->children[b];
+                if (!block->isGroup || block->groupType() != 2) continue;
+                for (uint32_t s = static_cast<uint32_t>(block->children.size()); s-- > 0;)
+                    if (block->children[s]->isGroup && block->children[s]->children.empty()) doc.SetRoot(doc.Replaced(Path{top, b, s}, nullptr));
+                if (doc.root().children[top]->children[b]->children.empty()) doc.SetRoot(doc.Replaced(Path{top, b}, nullptr));
+            }
+        }
+        // In, lowest FormID first: each before the first cell of its sub-block with a higher FormID.
+        std::sort(moving.begin(), moving.end(), [](const Moving& a, const Moving& b) { return a.cellPtr->formId() < b.cellPtr->formId(); });
+        for (const auto& m : moving) {
+            const uint32_t form = m.cellPtr->formId();
+            const uint32_t id = form & 0xFFFFFF;
+            Path block = SortedChildGroup(Path{top}, 2, id % 10);
+            Path sub = SortedChildGroup(block, 3, (id / 10) % 10);
+            const Node& g = *doc.At(sub);
+            size_t at = g.children.size();
+            for (size_t i = 0; i < g.children.size(); ++i) {
+                const Node& c = *g.children[i];
+                if (!c.isGroup && c.formId() > form) {
+                    at = i;
+                    break;
+                }
+            }
+            doc.SetRoot(doc.Inserted(sub, at, m.cellPtr));
+            if (m.kids) doc.SetRoot(doc.Inserted(sub, at + 1, m.kidsPtr));
+            Changed(FormKey(form), "apply-map", "cell block", "",
+                    "block " + std::to_string(id % 10) + ", sub-block " + std::to_string((id / 10) % 10));
+        }
+        return moving.size();
     }
 
     // compact-light: this plugin's own records renumbered into the light range, as a FormID map that apply-map's
@@ -3753,7 +3870,10 @@ const char* OpHelp() {
       rewritten. The copy the map says was renumbered or updated (by CRC32) is
       left unchanged; a copy the map wasn't made from is refused unless
       force-identity ("force" alone means force-identity).
-      New IDs are checked: never 0, at most 0xFFF, from 0x800 with HEDR 1.70.
+      New IDs are checked: never 0, at most 0xFFF, from 0x800 with HEDR 1.70;
+      a map whose map source or row how says "renumber" may go past 0xFFF
+      (not on a light plugin). A renumbered interior CELL moves to the block
+      and sub-block of its new ID, its child group with it (own and override).
       A dependent that injects records into the map's plugin (its index at an ID
       that is no old ID of the map) is an anomalous patch: refused alone, left
       as it was and reported with --dependents (the rest are updated). A record

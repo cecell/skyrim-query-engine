@@ -402,8 +402,13 @@ in `src/edit/ops.h`, with undo, redo and structured results).
   nothing is written. Plugins the load order lists that are missing from `--data` or don't read refuse it too (their
   dependents would stay on the old IDs) unless `--allow-missing`; the result lists them either way.
 - **Map rows are checked:** a renumbered record's new ID is never 0, never past 0xFFF, and not below 0x800 when the
-  plugin's `HEDR` is 1.70 (1.71 allows 0x001 up). IDs are hex, 1 to 6 digits (7-8 only with the top byte 00), no
-  sign, no spaces.
+  plugin's `HEDR` is 1.70 (1.71 allows 0x001 up). A map that renumbers rather than compacts says so (`renumber` in
+  its map source or in the row's `how`): its new IDs may go past 0xFFF, unless the plugin is light (ESL flag or
+  `.esl`). IDs are hex, 1 to 6 digits (7-8 only with the top byte 00), no sign, no spaces.
+- **Interior cells follow their new ID:** an interior `CELL` lives in the block (object ID mod 10) and sub-block
+  ((object ID / 10) mod 10) of its object ID. A renumbered cell moves to the block and sub-block of its new ID, its
+  child group (references, navmeshes) with it, in the renumbered plugin and in every dependent that overrides it.
+  Blocks and sub-blocks are made in ascending order and removed when left empty; `HEDR`'s count follows.
 - **What a dependent may hold of the renumbered plugin** (its index on a record or in a field): an old ID of the map
   (one of the plugin's records) is rewritten. Anything else did not exist in the copy the map was made from:
   - A record at an ID the map doesn't list as an old ID is injected. That includes an ID that is only a *new* ID of

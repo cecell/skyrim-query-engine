@@ -721,6 +721,89 @@ void TestCompactLight() {
     }
 }
 
+// Where each interior CELL of a file sits: "<FormID> <block>/<sub-block>[+kids]", in file order, and whether every
+// block and sub-block is non-empty.
+std::string CellPlaces(const Document& d, bool* noEmpty = nullptr) {
+    std::string out;
+    if (noEmpty) *noEmpty = true;
+    for (const auto& top : d.root().children) {
+        if (!top->isGroup || top->groupType() != 0 || top->groupLabel() != Label("CELL")) continue;
+        for (const auto& b : top->children) {
+            if (noEmpty && b->children.empty()) *noEmpty = false;
+            for (const auto& s : b->children) {
+                if (noEmpty && s->children.empty()) *noEmpty = false;
+                for (size_t i = 0; i < s->children.size(); ++i) {
+                    const Node& c = *s->children[i];
+                    if (c.isGroup) continue;
+                    char buf[64];
+                    snprintf(buf, sizeof buf, "%s%08X %u/%u", out.empty() ? "" : " ", c.formId(), b->groupLabel(), s->groupLabel());
+                    out += buf;
+                    if (i + 1 < s->children.size() && s->children[i + 1]->isGroup && s->children[i + 1]->groupLabel() == c.formId()) out += "+kids";
+                }
+            }
+        }
+    }
+    return out;
+}
+
+// Interior cells renumbered by compact-light or apply-map move to the block (ID mod 10) and sub-block ((ID / 10) mod
+// 10) of their new ID, their child group with them, in the renumbered plugin and in a dependent's overrides of them.
+void TestCellBlocks() {
+    Bytes cell = Join({Sub("EDID", Str("C")), Sub("DATA", Bytes{1, 0})});
+    Bytes refrBody(28, 0);
+    auto refr = [&](uint32_t base) {
+        Bytes name{static_cast<uint8_t>(base), static_cast<uint8_t>(base >> 8), static_cast<uint8_t>(base >> 16), static_cast<uint8_t>(base >> 24)};
+        return Join({Sub("NAME", name), Sub("DATA", refrBody)});
+    };
+    // Cells 0x5000 (block 0, sub-block 8), 0x5001 (1/8) and 0x812 (2066: 6/6, in range: stays), a KYWD 0x4FFF.
+    auto withKids = [&](uint32_t id, uint32_t ref) {
+        return Join({Rec("CELL", 0, id, cell), Group(id, 6, Group(id, 9, Rec("REFR", 0, ref, refr(0x0001E718))))});
+    };
+    Bytes cells = Group(Label("CELL"), 0,
+                        Join({Group(0, 2, Group(8, 3, withKids(0x01005000, 0x01005002))), Group(1, 2, Group(8, 3, Rec("CELL", 0, 0x01005001, cell))),
+                              Group(6, 2, Group(6, 3, Rec("CELL", 0, 0x01000812, cell)))}));
+    Bytes tes4 = Join({Sub("HEDR", Hedr(1.70f, 12, 0x5003)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0)), Sub("INTV", Bytes{1, 0, 0, 0})});
+    Bytes target = Join({Rec("TES4", 0, 0, tes4), Group(Label("KYWD"), 0, Rec("KYWD", 0, 0x01004FFF, Join({Sub("EDID", Str("K"))}))), cells});
+    {
+        Fixture f(target);
+        bool noEmpty = false;
+        CHECK(CellPlaces(*f.doc) == "01005000 0/8+kids 01005001 1/8 01000812 6/6");
+        OpResult r = f.ed->Apply(Op(R"({"op":"compact-light"})"));
+        CHECK(r.ok);
+        // 0x4FFF -> 0x800, 0x5000 -> 0x801 (2049: block 9, sub-block 4), 0x5001 -> 0x802 (2050: 0/5), 0x5002 (REFR) -> 0x803
+        CHECK(CellPlaces(*f.doc, &noEmpty) == "01000802 0/5 01000812 6/6 01000801 9/4+kids");
+        CHECK(noEmpty);
+        Bytes out = f.Out();
+        std::string err;
+        auto p = Plugin::FromMemory(out.data(), out.size(), "Test.esp", g_catalog, &err);
+        CHECK(p && p->Find(0x01000801) && p->Find(0x01000803) && p->Find(0x01000812));
+        // the HEDR count follows the groups: 1 KYWD group + 1 record, CELL top + 3 blocks + 3 sub-blocks + 3 cells,
+        // the child group pair + 1 REFR
+        if (p) CHECK(p->info().numRecords == 2 + 10 + 3);
+    }
+    // A dependent: its overrides of the cells (in their old blocks) move the same way.
+    auto temp = std::filesystem::temp_directory_path() / L"skqeedit_cellblocks";
+    std::filesystem::create_directories(temp);
+    WriteText(temp / L"map.csv",
+              "# plugin: Test.esp\n# map source: test\nold_id,new_id,type,editor_id,how\n"
+              "004FFF,000800,KYWD,K,test\n005000,000801,CELL,C,test\n005001,000802,CELL,C,test\n005002,000803,REFR,,test\n000812,000812,CELL,C,unchanged\n");
+    Bytes dtes4 = Join({Sub("HEDR", Hedr(1.70f, 8, 0x800)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0)), Sub("MAST", Str("Test.esp")),
+                        Sub("DATA", Bytes(8, 0)), Sub("INTV", Bytes{1, 0, 0, 0})});
+    Bytes dcells = Group(Label("CELL"), 0,
+                         Join({Group(0, 2, Group(8, 3, Join({Rec("CELL", 0, 0x01005000, cell), Group(0x01005000, 6, Group(0x01005000, 9, Rec("REFR", 0, 0x02000800, refr(0x0001E718))))}))),
+                               Group(1, 2, Group(8, 3, Rec("CELL", 0, 0x01005001, cell)))}));
+    Bytes dep = Join({Rec("TES4", 0, 0, dtes4), dcells});
+    {
+        Fixture f(dep, "Dep.esp");
+        OpResult r = f.ed->Apply(Op((R"({"op":"apply-map","map":")" + JsonPath(temp / L"map.csv") + R"("})").c_str()));
+        CHECK(r.ok);
+        bool noEmpty = false;
+        CHECK(CellPlaces(*f.doc, &noEmpty) == "01000802 0/5 01000801 9/4+kids");
+        CHECK(noEmpty);
+    }
+    std::filesystem::remove_all(temp);
+}
+
 void TestApplyMap() {
     auto temp = std::filesystem::temp_directory_path() / L"skqeedit_applymap";
     std::filesystem::create_directories(temp);
@@ -1050,6 +1133,25 @@ void TestApplyMapRules() {
         WriteText(temp / L"low171.csv", "# plugin: Test.esp\nold_id,new_id\n000900,000005\n");
         Fixture g(MapTarget(1.71f));
         CHECK(g.ed->Apply(Op(MapOp(temp / L"low171.csv").c_str())).ok);
+        // A renumbering (map source or row how says "renumber") may go past 0xFFF; a compaction may not, and a
+        // light plugin can't take one.
+        WriteText(temp / L"ren.csv", "# plugin: Test.esp\n# map source: xEdit log\nold_id,new_id,type,editor_id,how\n000900,200000,,,xEdit renumber\n");
+        Fixture h(MapTarget(1.71f));
+        OpResult rh = h.ed->Apply(Op(MapOp(temp / L"ren.csv").c_str()));
+        CHECK(rh.ok);
+        if (!rh.ok) printf("  renumber map: %s\n", rh.message.c_str());
+        WriteText(temp / L"ren2.csv", "# plugin: Test.esp\n# map source: skqeedit renumber\nold_id,new_id\n000900,001000\n");
+        Fixture h2(MapTarget(1.71f));
+        CHECK(h2.ed->Apply(Op(MapOp(temp / L"ren2.csv").c_str())).ok);
+        WriteText(temp / L"cl.csv", "# plugin: Test.esp\n# map source: skqeedit compact-light\nold_id,new_id,type,editor_id,how\n000900,001000,,,skqeedit compact-light\n");
+        Fixture h3(MapTarget(1.71f));
+        OpResult r3 = h3.ed->Apply(Op(MapOp(temp / L"cl.csv").c_str()));
+        CHECK(!r3.ok && r3.code == "bad_map" && r3.message.find("past 0xFFF") != std::string::npos);
+        Bytes lightT = MapTarget(1.71f);
+        lightT[9] |= 0x02;  // TES4 flags: ESL
+        Fixture h4(lightT);
+        OpResult r4 = h4.ed->Apply(Op(MapOp(temp / L"ren.csv").c_str()));
+        CHECK(!r4.ok && r4.code == "bad_map" && r4.message.find("is light") != std::string::npos);
     }
     // M5: force-identity and force-possible. A value no catalog pattern covers holds a renumbered ID.
     {
@@ -1865,6 +1967,7 @@ int wmain(int argc, wchar_t** argv) {
     TestApplyMapRules();
     TestApplyMapCli();
     TestCompactLight();
+    TestCellBlocks();
     TestSortMasters();
     TestCopyAsOverride();
     TestCopyConvertsText();
