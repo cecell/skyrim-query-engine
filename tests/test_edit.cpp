@@ -6048,11 +6048,14 @@ void TestStringFiles() {
     CHECK(st.Parse(0, dup.data(), dup.size()));
     CHECK(st.Find(1, "strings") == nullptr);
     CHECK(st.Find(2, "strings") && *st.Find(2, "strings") == "Same");
-    // Each field reads its own table only: an ID only in the DLSTRINGS is no text for a FULL.
+    // An ID only in the DLSTRINGS is no text of a FULL's own table (FindOwn: what the editor's checks and copies
+    // use); reading finds it there (Find: integration-8, as before integration-7, so a mod's text in another table
+    // still shows).
     StringTables own;
     Bytes dl = Table(1, {{1, "Only in DL"}});
     CHECK(own.Parse(1, dl.data(), dl.size()));
-    CHECK(own.Find(1, "strings") == nullptr);
+    CHECK(own.FindOwn(1, "strings") == nullptr);
+    CHECK(own.Find(1, "strings") && *own.Find(1, "strings") == "Only in DL");
     CHECK(own.Find(1, "dlstrings") && *own.Find(1, "dlstrings") == "Only in DL");
     // Damage is named: an offset past the data, sizes past the file.
     StringFile bad;

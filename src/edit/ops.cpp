@@ -5386,7 +5386,8 @@ struct Editor::Impl {
             std::string text;
             if (id) {
                 std::string cls = cat.LstringClass(rtype, fs);
-                if (const std::string* found = inlineFrom->Find(id, cls)) text = *found;
+                // The field's own table only: text in another table is not this field's (MissingSourceText names it).
+                if (const std::string* found = inlineFrom->FindOwn(id, cls)) text = *found;
                 else if (!MissingSourceText(*inlineFrom, where, std::max(StringsClassIndex(cls), 0), id)) return false;
             }
             std::string err;
@@ -8716,7 +8717,7 @@ SelfCheck RunSelfCheck(const std::wstring& path, const PatternCatalog& cat) {
                         continue;
                     }
                     uint32_t id = U32(parsed.subs[i].data);
-                    if (!id || tables.Find(id, cls)) continue;
+                    if (!id || tables.FindOwn(id, cls)) continue;
                     ++c.lstringDangling;
                     bool text = true;
                     for (int k = 0; k < 4; ++k) {

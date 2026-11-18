@@ -20,6 +20,7 @@
 #include "asset_build.h"
 #include "asset_readers.h"
 #include "asset_search.h"
+#include "db_build.h"
 #include "db_schema.h"
 #include "export_request.h"
 #include "inflate.h"
@@ -396,6 +397,63 @@ void TestStrings() {
     StringTables t4;
     CHECK(!t4.Parse(0, s.b.data(), 4));
     CHECK(!t4.Parse(5, s.b.data(), s.size()));
+
+    // A field's text a mod put in another table (FrontierSettlements.esp's ALCH DESC, ID 0x19 in its DLSTRINGS
+    // while the field reads from STRINGS): read from there; FindOwn looks in the field's own table only.
+    Bytes dl2;
+    dl2.u32(1).u32(10).u32(0x19).u32(0).u32(6).raw("Bench", 6);
+    StringTables t5;
+    CHECK(t5.Parse(1, dl2.b.data(), dl2.size()));
+    const std::string* other = t5.Find(0x19, "strings");
+    CHECK(other && *other == "Bench");
+    CHECK(t5.FindOwn(0x19, "strings") == nullptr && t5.FindOwn(0x19, "dlstrings") != nullptr);
+}
+
+// build-db with a plugin whose masters are in the Data folder but not in the load order: reported and kept (the
+// missing masters rule), never a crash (it ended the run with no message when an inactive master's own master was not
+// in the load order either).
+void TestBuildDbInactiveMasters() {
+    auto dir = std::filesystem::temp_directory_path() / ("skqe_tests_bdb_" + std::to_string(GetCurrentProcessId()));
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir / "Data");
+    auto write = [&](const char* name, const Bytes& b) {
+        std::ofstream f(dir / "Data" / name, std::ios::binary);
+        f.write(reinterpret_cast<const char*>(b.b.data()), static_cast<std::streamsize>(b.size()));
+    };
+    Bytes skyrim = Header({});
+    skyrim.b[8] = 1;  // ESM
+    write("Skyrim.esm", skyrim);
+    std::vector<const char*> masters = {"Skyrim.esm"};
+    static const char* kInactive[] = {"A.esp", "B.esp", "C.esp", "D.esp", "E.esp", "F.esp", "G.esp", "H.esp"};
+    for (const char* m : kInactive) {
+        // The inactive masters have an inactive master of their own (Z.esp), as a patch's masters often do.
+        write(m, Header({"Skyrim.esm", "Z.esp"}));
+        masters.push_back(m);
+    }
+    write("Z.esp", Header({"Skyrim.esm"}));
+    // Its own weapon and an override of a weapon of an inactive master (A.esp, index 1).
+    write("X.esp", Header(masters).add(Group("WEAP", 0, Weapon(0x09000801, "XW", 3).add(Weapon(0x01000801, "AW", 4)))));
+    BuildOptions o;
+    o.out = (dir / "x.db").wstring();
+    o.data = (dir / "Data").wstring();
+    o.plugins = {"Skyrim.esm", "X.esp"};
+    o.quiet = true;
+    std::string err;
+    int rc = BuildDb(o, &err);
+    CHECK(rc == 0);
+    sqlite3* db = nullptr;
+    CHECK(sqlite3_open_v2(std::filesystem::path(o.out).string().c_str(), &db, SQLITE_OPEN_READONLY, nullptr) == SQLITE_OK);
+    sqlite3_stmt* st = nullptr;
+    int missing = -1;
+    if (db && sqlite3_prepare_v2(db, "SELECT missing_masters FROM plugin_facts f JOIN plugins p ON p.plugin_no = f.plugin_no WHERE p.name = 'X.esp'", -1, &st,
+                                 nullptr) == SQLITE_OK &&
+        sqlite3_step(st) == SQLITE_ROW)
+        missing = sqlite3_column_int(st, 0);
+    if (st) sqlite3_finalize(st);
+    if (db) sqlite3_close(db);
+    CHECK(missing == 8);
+    std::filesystem::remove_all(dir, ec);
 }
 
 // ---- build-assets: readers, path rules, winners ----
@@ -1211,6 +1269,7 @@ int wmain(int argc, wchar_t** argv) {
     TestDamagedFields(cat);
     TestInflate();
     TestStrings();
+    TestBuildDbInactiveMasters();
     TestSchema(cat);
     TestAssetPaths();
     TestPlanArchives();

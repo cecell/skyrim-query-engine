@@ -1876,9 +1876,19 @@ int BuildDb(const BuildOptions& opt, std::string* error) {
     if (full > 254 || light > 4096)
         say("warning: more plugins than the game loads (%d full, max 254; %d light, max 4096)", full, light);
     const size_t loaded = all.size();
-    for (size_t i = 0; i < loaded; ++i)  // masters the load order lacks still get a number
-        for (const auto& m : all[i].masters)
+    // Masters the load order lacks still get a number, and so do their own masters (a master on disk but not active
+    // can have masters of its own that are not active either; plugin_masters names them all).
+    for (size_t i = 0; i < all.size(); ++i) {
+        // A copy: adding a plugin may move `all`, and with it the master list being read.
+        const std::vector<std::string> masters = all[i].masters;
+        std::string lacking;
+        for (const auto& m : masters) {
+            if (noByName.count(Lower(m)) && all[static_cast<size_t>(noByName[Lower(m)])].inLoadOrder) continue;
+            lacking += (lacking.empty() ? "" : ", ") + m;
             if (!noByName.count(Lower(m))) addPlugin(m, false);
+        }
+        if (!lacking.empty() && i < loaded) say("warning: %s: master(s) not in the load order: %s", all[i].name.c_str(), lacking.c_str());
+    }
     say("load order: %zu plugins (%d full, %d light), %zu missing masters", loaded, full, light, all.size() - loaded);
     // The engine's own forms: a pseudo plugin loaded before Skyrim.esm, so a
     // plugin that does define one of them wins.

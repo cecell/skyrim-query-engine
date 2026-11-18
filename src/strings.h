@@ -64,10 +64,14 @@ public:
     // skipped. Returns false when the file's own sizes do not fit.
     bool Parse(int c, const uint8_t* data, size_t size);
 
-    // The text for an ID in the field's own table ("strings", "dlstrings" or
-    // "ilstrings"; empty = strings), as the game looks it up: never in
-    // another table. An ID whose directory entries disagree has no text.
+    // The text for an ID: in the field's own table ("strings", "dlstrings" or
+    // "ilstrings"; empty = strings), else in the first of the other two that
+    // holds it (text a mod put in another table still reads). An ID whose
+    // directory entries disagree has no text.
     const std::string* Find(uint32_t id, const std::string& cls) const;
+    // The same in the field's own table only (checks that an ID is where the
+    // catalog says its field's text is).
+    const std::string* FindOwn(uint32_t id, const std::string& cls) const;
     // One table: 0 strings, 1 dlstrings, 2 ilstrings.
     const std::unordered_map<uint32_t, std::string>& table(int c) const { return tables_[c]; }
     const StringFile& file(int c) const { return files_[c]; }
