@@ -12,6 +12,7 @@
 #include <thread>
 #include <vector>
 
+#include "edit/check.h"
 #include "edit/ops.h"
 #include "edit/rebuild.h"
 #include "edit/roundtrip.h"
@@ -923,6 +924,138 @@ int CmdOneOp(const std::wstring& opName, const std::vector<std::wstring>& args) 
     return RunOps(plugin, {op}, o);
 }
 
+// skqeedit check: scan and advise; --fix runs the fixes into --out.
+int CmdCheck(const std::vector<std::wstring>& args) {
+    std::vector<std::wstring> files;
+    std::wstring csvPath, out;
+    CheckOptions copt;
+    bool json = false, summary = false, fix = false, overwrite = false, dryRun = false;
+    std::set<std::string> codes;
+    for (size_t i = 0; i < args.size(); ++i) {
+        const std::wstring& a = args[i];
+        if (a == L"--data" && i + 1 < args.size()) copt.data = args[++i];
+        else if (a == L"--csv" && i + 1 < args.size()) csvPath = args[++i];
+        else if (a == L"--out" && i + 1 < args.size()) out = args[++i];
+        else if (a == L"--json") json = true;
+        else if (a == L"--summary") summary = true;
+        else if (a == L"--overwrite") overwrite = true;
+        else if (a == L"--dry-run") dryRun = true;
+        else if (a == L"--fix") {
+            fix = true;
+            if (i + 1 < args.size() && args[i + 1].rfind(L"--", 0) != 0 && !fs::exists(args[i + 1])) {
+                std::string list = Narrow(args[++i]);
+                size_t p = 0;
+                while (p <= list.size()) {
+                    size_t c = list.find(',', p);
+                    if (c == std::string::npos) c = list.size();
+                    if (c > p) codes.insert(list.substr(p, c - p));
+                    p = c + 1;
+                }
+            }
+        } else {
+            Collect(a, &files);
+        }
+    }
+    if (files.empty() || (fix && (files.size() != 1 || (out.empty() && !dryRun)))) {
+        fprintf(stderr,
+                "usage: skqeedit check <plugin|folder>... [--data <folder>] [--json] [--csv out.csv] [--summary]\n"
+                "       skqeedit check <plugin> --fix [CODE,..] (--out <file> | --dry-run) [--overwrite] [--data <folder>]\n");
+        return 2;
+    }
+    skqe::PatternCatalog cat;
+    EditData data;
+    std::string text, err;
+    if (!ReadFileText(ExeFolder() + L"patterns.json", &text) || !cat.Load(text, &err) || !LoadEditData(ExeFolder(), &cat, &data, &err)) {
+        fprintf(stderr, "data files: %s\n", err.c_str());
+        return 2;
+    }
+    FILE* csv = nullptr;
+    if (!csvPath.empty()) {
+        if (_wfopen_s(&csv, csvPath.c_str(), L"wb") != 0 || !csv) {
+            fprintf(stderr, "cannot write %ls\n", csvPath.c_str());
+            return 2;
+        }
+        fputs("plugin,severity,code,form,type,field,what,game,fix\n", csv);
+    }
+    std::map<std::string, std::pair<size_t, size_t>> perCode;  // code -> findings, plugins
+    std::map<std::string, std::string> severityOf;
+    size_t plugins = 0, clean = 0, withErrors = 0;
+    bool anyError = false;
+    for (const auto& file : files) {
+        CheckReport rep = CheckFile(file, data, copt);
+        ++plugins;
+        bool err1 = false;
+        std::set<std::string> seen;
+        for (const auto& f : rep.findings) {
+            if (f.severity == "error") err1 = true;
+            auto& pc = perCode[f.code];
+            ++pc.first;
+            if (seen.insert(f.code).second) ++pc.second;
+            severityOf[f.code] = f.severity;
+            if (csv) {
+                fprintf(csv, "%s,%s,%s,%s,%s,%s,%s,%s,%s\n", CsvField(rep.plugin).c_str(), f.severity.c_str(), f.code.c_str(),
+                        CsvField(f.form).c_str(), CsvField(f.type).c_str(), CsvField(f.field).c_str(), CsvField(f.what).c_str(),
+                        CsvField(f.game).c_str(), CsvField(f.fix).c_str());
+            }
+        }
+        for (const auto& k : rep.skipped)
+            if (csv) fprintf(csv, "%s,skipped,,,,,%s,,\n", CsvField(rep.plugin).c_str(), CsvField(k).c_str());
+        if (rep.findings.empty()) ++clean;
+        if (err1) ++withErrors;
+        anyError = anyError || err1;
+        if (!summary || files.size() == 1) {
+            if (json) puts(CheckJson(rep).c_str());
+            else fputs(CheckLog(rep).c_str(), stdout);
+        }
+        if (!fix) continue;
+        // The fixes, on a fresh copy of the document.
+        std::vector<skqe::Value> ops = FixOps(rep, codes, copt.data);
+        if (ops.empty()) {
+            puts("fix: nothing to fix");
+            return anyError ? 1 : 0;
+        }
+        std::string why;
+        auto doc = Document::Open(file, &why);
+        if (!doc) {
+            fprintf(stderr, "%s\n", why.c_str());
+            return 2;
+        }
+        Editor ed(doc.get(), &data);
+        if (!copt.data.empty()) ed.SetDataFolder(copt.data);
+        bool ok = true;
+        for (const auto& op : ops) {
+            OpResult r = ed.Apply(op);
+            puts(("fix: " + ResultJson(r)).c_str());
+            if (!r.ok) {
+                ok = false;
+                break;
+            }
+        }
+        if (!ok) {
+            puts("fix: refused, nothing saved");
+            return 1;
+        }
+        if (dryRun) return 0;
+        SaveOptions so;
+        so.overwrite = overwrite;
+        if (!ed.Save(out, so, &why)) {
+            fprintf(stderr, "save: %s\n", why.c_str());
+            return 1;
+        }
+        printf("fix: saved %s\n", Narrow(out).c_str());
+        CheckReport after = CheckFile(out, data, copt);
+        fputs(("after: " + CheckLog(after)).c_str(), stdout);
+        return 0;
+    }
+    if (csv) fclose(csv);
+    if (summary) {
+        printf("plugins: %zu   without findings: %zu   with errors: %zu\n", plugins, clean, withErrors);
+        for (const auto& [code, n] : perCode)
+            printf("  %-8s %-30s %8zu findings in %zu plugin(s)\n", severityOf[code].c_str(), code.c_str(), n.first, n.second);
+    }
+    return anyError ? 1 : 0;
+}
+
 int CmdShow(const std::vector<std::wstring>& args) {
     std::wstring plugin;
     std::string form = "TES4";
@@ -957,13 +1090,24 @@ was not asked to change as it was.
       One op from flags: skqeedit set X.esp --form X.esp:000800 --field DATA.damage
       --value 9 --out Y.esp. --text gives a value that is text even if it looks
       like a number. Numbers and JSON parse as JSON.
+  skqeedit check <plugin|folder>... [--data <masters folder>] [--json] [--csv out.csv] [--summary]
+      Scan and advise: reads each plugin, changes nothing, and lists every
+      finding with a code, a severity (error: the game or the Creation Kit
+      crashes or data is lost; warning: it reads something other than what was
+      written; note: harmless), the form and field, what the game does, and the
+      fix if there is one. --data names the masters' folder (default: the
+      plugin's own). --json: one JSON object per plugin. --summary: counts per
+      code over all plugins. Exit code 1 when any plugin has an error.
+  skqeedit check <plugin> --fix [CODE,..] (--out <file> | --dry-run) [--overwrite]
+      Runs the fixes of the findings (all fixable ones, or those codes), each
+      listed with its before and after, saves to --out and checks the result.
   skqeedit show <plugin> [--form F]
       A record (default TES4): every value, its path, byte offset and size.
   skqeedit ops
       The ops and their arguments: set, add-sub, remove-sub, add-item,
       remove-item, add-record, copy-as-override, delete-record, add-master,
       clean-masters, sort-masters, set-flags, set-form-version, set-header,
-      apply-map.
+      refresh-header, apply-map.
       --data names the folder with the masters' files: add-master, sort-masters
       and copy-as-override place masters by the load order rules (the masters
       group first, every master before its dependents). --load-order orders the
@@ -1107,13 +1251,14 @@ int wmain(int argc, wchar_t** argv) {
     if (cmd == L"rebuild") return CmdRebuild(args);
     if (cmd == L"apply") return CmdApply(args);
     if (cmd == L"show") return CmdShow(args);
+    if (cmd == L"check") return CmdCheck(args);
     if (cmd == L"ops") {
         puts(OpHelp());
         return 0;
     }
     for (const wchar_t* op : {L"set", L"add-sub", L"remove-sub", L"add-item", L"remove-item", L"add-record",
                               L"copy-as-override", L"delete-record", L"add-master", L"clean-masters", L"sort-masters",
-                              L"set-flags", L"set-form-version", L"set-header", L"apply-map"}) {
+                              L"set-flags", L"set-form-version", L"set-header", L"apply-map", L"refresh-header"}) {
         if (cmd == op) return CmdOneOp(cmd, args);
     }
     fprintf(stderr, "unknown command: %ls (try: skqeedit help)\n", cmd.c_str());

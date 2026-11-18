@@ -139,6 +139,7 @@ if(SKQE_EDIT)
         src/edit/roundtrip.cpp
         src/edit/rebuild.cpp
         src/edit/formid_map.cpp
+        src/edit/check.cpp
         src/edit/ops.cpp)
     target_link_libraries(skqe_edit PUBLIC skqe PRIVATE skqe_zlib)
 

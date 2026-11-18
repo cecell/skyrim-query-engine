@@ -130,6 +130,14 @@ public:
     void SetLoadOrder(const std::vector<std::string>& names);
 
     const std::vector<std::string>& masters() const { return masters_; }
+
+    // Every FormID the catalog marks in a record's fields, as (field signature, value), in field order. False when
+    // the body will not inflate or cannot be split. Safe to call from several threads at once.
+    bool FormIdsOf(const Node& record, std::vector<std::pair<Sig, uint32_t>>* out) const;
+    // A master's facts, read from its file in `dir`: in the masters group (.esm, .esl or the ESM flag), and its own
+    // masters. False, with a reason, when the file can't be read.
+    bool MasterFactsOf(const std::string& name, const std::wstring& dir, bool* masterGroup, std::vector<std::string>* masters,
+                       std::string* why);
     float version() const { return version_; }
     bool localized() const { return localized_; }
 

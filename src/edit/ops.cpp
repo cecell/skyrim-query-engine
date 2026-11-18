@@ -1,4 +1,5 @@
 #include "edit/ops.h"
+#include "edit/check.h"
 
 #include <windows.h>
 
@@ -2482,6 +2483,78 @@ struct Editor::Impl {
         return true;
     }
 
+    // The header's own counts made true again: the HEDR record count (groups and records, TES4 not counted), the
+    // next object ID raised past the highest object ID of the plugin's own records (never lowered; its high byte
+    // kept), and, in a plugin of the masters group, ONAM rebuilt as Bethesda's masters hold it (OnamExpected: the
+    // required entries, plus the accepted ones already listed). Each
+    // part runs unless the op says "count", "next" or "onam":
+    // false. Only what differs is written.
+    bool OpRefreshHeader(const Value& op) {
+        const std::string self = doc.name();
+        bool doCount = BoolOr(op, "count", true), doNext = BoolOr(op, "next", true), doOnam = BoolOr(op, "onam", true);
+        uint32_t count = doc.CountForHedr();
+        std::vector<uint32_t> ids = SelfObjectIds();
+        std::vector<uint32_t> required, accepted;
+        bool onamApplies = doOnam && InMasterGroup(doc);
+        if (onamApplies) OnamExpected(doc, SelfIndex(), &required, &accepted);
+        bool any = false;
+        if (!EditTes4([&](OwnedBody& b) {
+                size_t i = FindSub(b, "HEDR");
+                if (i == SIZE_MAX || b.subs[i].size < 12) return Fail("bad_header", "no usable HEDR");
+                Bytes h(b.subs[i].data, b.subs[i].data + b.subs[i].size);
+                uint32_t oldCount = U32(h.data() + 4), oldNext = U32(h.data() + 8);
+                if (doCount && oldCount != count) {
+                    PutU32(h.data() + 4, count);
+                    Changed(self, "refresh-header", "HEDR.count", std::to_string(oldCount), std::to_string(count));
+                }
+                if (doNext && !ids.empty() && (oldNext & 0xFFFFFF) <= ids.back()) {
+                    uint32_t next = (oldNext & 0xFF000000) | (ids.back() + 1);
+                    PutU32(h.data() + 8, next);
+                    Changed(self, "refresh-header", "HEDR.next", JsonText(Hex6(oldNext)), JsonText(Hex6(next)));
+                }
+                if (!std::equal(h.begin(), h.end(), b.subs[i].data)) {
+                    b.Replace(i, std::move(h));
+                    any = true;
+                }
+                if (!onamApplies) return true;
+                size_t o = FindSub(b, "ONAM");
+                std::vector<uint32_t> have;
+                if (o != SIZE_MAX)
+                    for (size_t k = 0; k + 4 <= b.subs[o].size; k += 4) have.push_back(U32(b.subs[o].data + k));
+                std::vector<uint32_t> want = required;
+                for (uint32_t v : have)
+                    if (std::binary_search(accepted.begin(), accepted.end(), v)) want.push_back(v);
+                std::sort(want.begin(), want.end());
+                want.erase(std::unique(want.begin(), want.end()), want.end());
+                std::vector<uint32_t> haveSorted = have;
+                std::sort(haveSorted.begin(), haveSorted.end());
+                haveSorted.erase(std::unique(haveSorted.begin(), haveSorted.end()), haveSorted.end());
+                if (want == haveSorted) return true;  // the same set: an old unsorted order is left alone
+                Bytes raw(want.size() * 4);
+                for (size_t k = 0; k < want.size(); ++k) PutU32(raw.data() + k * 4, want[k]);
+                if (o != SIZE_MAX) {
+                    if (raw.empty()) b.subs.erase(b.subs.begin() + o);
+                    else b.Replace(o, std::move(raw));
+                } else {
+                    size_t at = 0;
+                    for (size_t k = 0; k < b.subs.size(); ++k) {
+                        if (SigIs(b.subs[k].sig, "HEDR") || SigIs(b.subs[k].sig, "CNAM") || SigIs(b.subs[k].sig, "SNAM") ||
+                            SigIs(b.subs[k].sig, "MAST") || SigIs(b.subs[k].sig, "DATA")) {
+                            at = k + 1;
+                        }
+                    }
+                    b.Insert(at, MakeSig("ONAM"), std::move(raw));
+                }
+                Changed(self, "refresh-header", "ONAM", std::to_string(have.size()) + " entries", std::to_string(want.size()) + " entries");
+                any = true;
+                return true;
+            })) {
+            return false;
+        }
+        if (!any) Changed(self, "unchanged", "header", "", "");
+        return true;
+    }
+
     bool OpSetHeader(const Value& op) {
         std::string self = doc.name();
         auto setText = [&](const char* key, const char* sig) {
@@ -2831,6 +2904,7 @@ struct Editor::Impl {
         if (name == "set-form-version") return OpSetFormVersion(op);
         if (name == "set-header") return OpSetHeader(op);
         if (name == "apply-map") return OpApplyMap(op);
+        if (name == "refresh-header") return OpRefreshHeader(op);
         return Fail("unknown_op", "no op named " + name);
     }
 };
@@ -2918,6 +2992,33 @@ void Editor::LoadHeaderFacts() {
             }
         }
     }
+}
+
+bool Editor::FormIdsOf(const Node& record, std::vector<std::pair<Sig, uint32_t>>* out) const {
+    Bytes scratch;
+    const uint8_t* body;
+    size_t size;
+    if (!Document::PlainBody(record, &scratch, &body, &size)) return false;
+    ParsedBody parsed = ParseBody(body, size);
+    if (parsed.issue != BodyIssue::None) return false;
+    auto traces = TraceSubs(SigText(record.sig()), record.formVersion(), localized_, parsed.subs, *data_->catalog);
+    for (size_t i = 0; i < parsed.subs.size(); ++i) {
+        for (const TraceLeaf& l : traces[i].leaves) {
+            if (!l.pattern || !LeafIsFormId(*l.pattern) || l.size != 4) continue;
+            out->emplace_back(parsed.subs[i].sig, U32(parsed.subs[i].data + l.offset));
+        }
+    }
+    return true;
+}
+
+bool Editor::MasterFactsOf(const std::string& name, const std::wstring& dir, bool* masterGroup, std::vector<std::string>* masters,
+                           std::string* why) {
+    Impl im(*this);
+    Impl::MasterFacts f;
+    if (!im.FactsOf(name, dir, &f, why)) return false;
+    *masterGroup = f.masterGroup;
+    *masters = f.masters;
+    return true;
 }
 
 OpResult Editor::Apply(const Value& op) {
@@ -3392,6 +3493,13 @@ const char* OpHelp() {
       esm/esl: true sets the flag, false clears it. esl:true is refused while an
       object ID is past 0xFFF (compact first), or below 0x800 with HEDR 1.70
       (give version 1.71 in the same op). The localized flag is not changed here.
+  {"op":"refresh-header"[,"count":false][,"next":false][,"onam":false]}
+      HEDR's record count recomputed; the next object ID raised past the highest
+      object ID of the plugin's own records (never lowered); in a plugin of the
+      masters group, ONAM rebuilt as Bethesda's masters hold it (overrides of
+      non-persistent placed references, actors included, LAND and NAVM, unless
+      deleted; deleted ones and dialogue overrides already listed are kept;
+      sorted). Only what differs is written.
   {"op":"apply-map","map":"X.esp.json"[,"target":"X.esp"][,"force":true]}
       A FormID map document (.json or .csv: old_id,new_id per record, from a
       compaction) applied to this plugin. If it is the map's plugin, its records

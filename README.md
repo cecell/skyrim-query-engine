@@ -363,7 +363,7 @@ skqeedit ops                                           the ops and their argumen
 ```
 
 Ops: `set`, `add-sub`, `remove-sub`, `add-item`, `remove-item`, `add-record`,
-`copy-as-override`, `delete-record`, `add-master`, `clean-masters`, `sort-masters`, `set-flags`, `set-header`,
+`copy-as-override`, `delete-record`, `add-master`, `clean-masters`, `sort-masters`, `set-flags`, `set-header`, `refresh-header`,
 `apply-map`. They
 are JSON objects, so a script, the CLI and a later UI share one path (`Editor::Apply`
 in `src/edit/ops.h`, with undo, redo and structured results).
@@ -421,6 +421,46 @@ in `src/edit/ops.h`, with undo, redo and structured results).
 - **Saving** goes to a temp file, re-reads it, then renames. It refuses the input itself
   (by file ID, so a hard link counts), any `Skyrim Special Edition\Data` folder, and an
   existing file without `--overwrite`.
+
+### `skqeedit check`: scan and advise
+
+```
+skqeedit check X.esp --data <masters folder>             what is wrong with it, and what the game does with it
+skqeedit check <folder> --data <folder> --summary --csv findings.csv   many plugins: counts per code, every finding in the CSV
+skqeedit check X.esp --fix --out Y.esp                   runs the fixes of the findings that have one, checks the result
+skqeedit check X.esp --fix MASTER_ORDER,HEDR_170 --out Y.esp   only those
+```
+
+Checking never changes the file. Every finding has a stable code, a severity, the form and field, one line on what
+was found, what the game or the Creation Kit does with it, and its fix if there is one. `--json` gives one object
+per plugin with the same fields. Fixes run only when asked; each is an ordinary op, listed with its before and after.
+Data a tool other than the Creation Kit wrote is reported, never adopted and never "restored".
+
+Severity: **error**, the game or the Creation Kit crashes, or data is lost; **warning**, it reads something other
+than what was written; **note**, harmless (or nothing known to read it).
+
+| Code | Severity | What | Fix |
+|---|---|---|---|
+| `NOT_A_PLUGIN` | error | no TES4 header: zero-filled, a web page, an archive, ... | |
+| `DAMAGED_STRUCTURE` | error | a group or record size that runs past its group or the file | |
+| `DAMAGED_RECORD` | error (warning for trailing bytes) | a record whose fields don't add up to its size | |
+| `COMPRESSED_WONT_INFLATE` | error | a compressed record that will not inflate | |
+| `MASTER_MISSING` | error | a master not in the `--data` folder (default: the plugin's own) | |
+| `MASTER_ORDER` | error | a master listed after a master that depends on it | `sort-masters` |
+| `MASTER_GROUP_ORDER` | error | a plugin of the masters group (`.esm`, `.esl`, the ESM flag) listed after one that isn't | `sort-masters` |
+| `MASTER_UNUSED` | note | no FormID points at it | `clean-masters` |
+| `MASTER_DUPLICATE` | note | the same master listed twice | |
+| `LOW_ID_WITHOUT_171` | error | an own record with an object ID below 0x800 while `HEDR` is below 1.71: read as Skyrim.esm's | `set-header` 1.71 |
+| `LOW_ID_REF_WITHOUT_171` | error | a reference to such an ID of a master other than Skyrim.esm (index 00 below 0x800 is the engine's own) | `set-header` 1.71 |
+| `HEDR_170` | note | `HEDR` 1.70: a CK save writes 1.71 and changes nothing else | `set-header` 1.71 |
+| `HEDR_094`, `HEDR_VERSION_UNKNOWN` | note, warning | a 2011-game header; a version the CK never writes | |
+| `HEDR_COUNT` | note | the record count is not the number of records and groups | `refresh-header` |
+| `NEXT_OBJECT_ID` | note | the next object ID is not past the highest own object ID | `refresh-header` |
+| `ONAM_MISSING`, `ONAM_EXTRA` | warning, note | master-group plugins: `ONAM` lists every override of a non-persistent placed reference (actors included), `LAND` and `NAVM` that isn't deleted, as Bethesda's masters do; deleted ones and `DIAL`/`INFO`/`SCEN`/`DLBR` overrides may be listed too | `refresh-header` |
+| `PARTIAL_FORM` | warning | record flag 0x4000: the CK reads none of the override's fields | |
+| `CK_CRASH_FIELD` | error | a field signature the Creation Kit crashes on when it loads it there (`XPPA` on cells and placed projectiles, `XAPR` on cells, `PACK` `PKDD`, `PKPT`, `PKE2` with `PKFD`) | |
+| `PERSISTENT_GROUP_NOT_FLAGGED` | warning | a reference in a cell's persistent group without the Persistent flag | |
+| `FLAGGED_IN_TEMPORARY_GROUP` | note | the Persistent flag on a reference in a temporary group | |
 
 **Rebuilding from a database.** `skqe build-db --with rebuild` also stores what the
 decoded tables can't say about a file (the `rb_` tables: group layout, header words,

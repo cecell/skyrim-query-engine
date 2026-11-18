@@ -13,6 +13,7 @@
 #include <string>
 #include <vector>
 
+#include "edit/check.h"
 #include "edit/document.h"
 #include "edit/ops.h"
 #include "plugin.h"
@@ -1278,6 +1279,249 @@ void TestRebuildEncode() {
     check("WEAP", "FULL", {0x21, 0x43, 0x65, 0x87}, true);
 }
 
+// --- check: scan and advise --------------------------------------------------
+
+size_t CountCode(const CheckReport& r, const char* code) {
+    return static_cast<size_t>(std::count_if(r.findings.begin(), r.findings.end(), [&](const Finding& f) { return f.code == code; }));
+}
+const Finding* FirstOf(const CheckReport& r, const char* code) {
+    for (const auto& f : r.findings)
+        if (f.code == code) return &f;
+    return nullptr;
+}
+
+// The HEDR count made true (HEDR is the first field of TES4: count at byte 34).
+Bytes TrueCount(Bytes file) {
+    std::string err;
+    auto d = Document::FromMemory(file.data(), file.size(), "x.esp", &err);
+    if (d) {
+        uint32_t n = d->CountForHedr();
+        for (int i = 0; i < 4; ++i) file[34 + i] = static_cast<uint8_t>(n >> (8 * i));
+    }
+    return file;
+}
+
+CheckReport CheckOf(const Bytes& b, const char* name = "Test.esp", const std::wstring& data = L"") {
+    CheckOptions o;
+    o.data = data;
+    return CheckBytes(b.data(), b.size(), name, g_data, o);
+}
+
+void TestCheckFile() {
+    // Not a plugin: zero-filled, a web page, an archive, too short.
+    Bytes zeros(4096, 0);
+    CheckReport r = CheckOf(zeros);
+    CHECK(r.findings.size() == 1 && r.findings[0].code == "NOT_A_PLUGIN" && r.findings[0].severity == "error");
+    CHECK(r.findings.size() == 1 && r.findings[0].what.find("zero-filled") != std::string::npos);
+    Bytes html(Str("<!DOCTYPE html><html><body>Not found</body></html>"));
+    r = CheckOf(html);
+    CHECK(CountCode(r, "NOT_A_PLUGIN") == 1 && r.findings[0].what.find("HTML") != std::string::npos);
+    Bytes zip{'P', 'K', 3, 4, 20, 0, 0, 0, 8, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+    r = CheckOf(zip);
+    CHECK(CountCode(r, "NOT_A_PLUGIN") == 1 && r.findings[0].what.find("zip") != std::string::npos);
+    CHECK(!r.opened);
+
+    // A group size that runs past the file.
+    Bytes damaged = SamplePlugin();
+    size_t grup = 0;
+    for (size_t i = 24; i + 4 < damaged.size(); ++i)
+        if (std::memcmp(damaged.data() + i, "GRUP", 4) == 0) {
+            grup = i;
+            break;
+        }
+    damaged[grup + 4] = 0xFF;
+    damaged[grup + 5] = 0xFF;
+    damaged[grup + 6] = 0xFF;
+    r = CheckOf(damaged);
+    CHECK(CountCode(r, "DAMAGED_STRUCTURE") == 1 && r.findings[0].what.find("impossible size") != std::string::npos);
+
+    // The sample plugin with its count made true has nothing to report; the master checks are skipped without a folder.
+    r = CheckOf(TrueCount(SamplePlugin()));
+    CHECK(r.opened && r.findings.empty());
+    CHECK(r.skipped.size() == 1);
+    // Its stated count (10) is not what it holds.
+    r = CheckOf(SamplePlugin());
+    CHECK(CountCode(r, "HEDR_COUNT") == 1 && FirstOf(r, "HEDR_COUNT")->fix == "refresh-header" &&
+          FirstOf(r, "HEDR_COUNT")->severity == "note");
+}
+
+void TestCheckRecords() {
+    // A record whose field runs past its end; a compressed body that will not inflate; partial forms (own and
+    // override); persistent group without the flag, and the flag in a temporary group; the fields the CK crashes on.
+    Bytes overrun = Join({Sub("EDID", Str("Bad")), Bytes{'D', 'A', 'T', 'A', 50, 0, 1, 2}});
+    Bytes badZip{0x10, 0, 0, 0, 0xDE, 0xAD, 0xBE, 0xEF, 0, 1, 2};
+    Bytes pkdd = Join({Sub("EDID", Str("Pack1")), Sub("PKDD", Bytes(4, 0))});
+    Bytes pke2 = Join({Sub("EDID", Str("Pack2")), Sub("PKE2", Bytes(4, 0))});
+    Bytes pke2fd = Join({Sub("EDID", Str("Pack3")), Sub("PKE2", Bytes(4, 0)), Sub("PKFD", Bytes(4, 0))});
+    Bytes kywd = Join({Sub("EDID", Str("K"))});
+    Bytes cell = Join({Sub("EDID", Str("C")), Sub("DATA", Bytes{1, 0}), Sub("XAPR", Bytes(8, 0))});
+    Bytes refr = Join({Sub("NAME", Bytes{0x00, 0x08, 0x00, 0x01}), Sub("DATA", Bytes(24, 0))});
+    uint32_t cellId = 0x01000805;
+    Bytes kids = Group(cellId, 6, Join({Group(cellId, 8, Join({Rec("REFR", 0, 0x01000806, refr), Rec("REFR", 0x400, 0x01000807, refr)})),
+                                        Group(cellId, 9, Join({Rec("REFR", 0x400, 0x01000808, refr), Rec("REFR", 0, 0x01000809, refr)}))}));
+    Bytes interior = Group(Label("CELL"), 0, Group(1, 2, Group(0, 3, Join({Rec("CELL", 0, cellId, cell), kids}))));
+    Bytes tes4 = Join({Sub("HEDR", Hedr(1.71f, 0, 0x900)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0)), Sub("INTV", Bytes{1, 0, 0, 0})});
+    Bytes file = Join({Rec("TES4", 0, 0, tes4),
+                       Group(Label("KYWD"), 0, Join({Rec("KYWD", 0x4000, 0x00000900, kywd), Rec("KYWD", 0x4000, 0x01000800, kywd),
+                                                     Rec("KYWD", 0, 0x01000801, overrun), Rec("KYWD", 0x40000, 0x01000802, badZip)})),
+                       Group(Label("PACK"), 0, Join({Rec("PACK", 0, 0x01000810, pkdd), Rec("PACK", 0, 0x01000811, pke2), Rec("PACK", 0, 0x01000812, pke2fd)})),
+                       interior});
+    CheckReport r = CheckOf(TrueCount(file));
+    CHECK(r.opened);
+    CHECK(CountCode(r, "DAMAGED_RECORD") == 1 && FirstOf(r, "DAMAGED_RECORD")->form == "Test.esp:000801");
+    CHECK(CountCode(r, "COMPRESSED_WONT_INFLATE") == 1 && FirstOf(r, "COMPRESSED_WONT_INFLATE")->form == "Test.esp:000802");
+    CHECK(CountCode(r, "PARTIAL_FORM") == 2);
+    if (const Finding* f = FirstOf(r, "PARTIAL_FORM")) CHECK(f->form == "Skyrim.esm:000900" && f->game.find("master's data") != std::string::npos);
+    CHECK(CountCode(r, "PERSISTENT_GROUP_NOT_FLAGGED") == 1 && FirstOf(r, "PERSISTENT_GROUP_NOT_FLAGGED")->form == "Test.esp:000806");
+    CHECK(CountCode(r, "FLAGGED_IN_TEMPORARY_GROUP") == 1 && FirstOf(r, "FLAGGED_IN_TEMPORARY_GROUP")->form == "Test.esp:000808");
+    CHECK(CountCode(r, "CK_CRASH_FIELD") == 3);  // CELL XAPR, PACK PKDD, PACK PKE2 with PKFD; PKE2 alone is fine
+    bool cellXapr = false, pkdd1 = false, pke2Alone = false;
+    for (const auto& f : r.findings) {
+        if (f.code != "CK_CRASH_FIELD") continue;
+        if (f.type == "CELL" && f.field == "XAPR") cellXapr = true;
+        if (f.form == "Test.esp:000810" && f.field == "PKDD") pkdd1 = true;
+        if (f.form == "Test.esp:000811") pke2Alone = true;
+        CHECK(f.severity == "error");
+    }
+    CHECK(cellXapr && pkdd1 && !pke2Alone);
+    // Errors come first.
+    CHECK(!r.findings.empty() && r.findings.front().severity == "error" && r.findings.back().severity != "error");
+    // JSON and log carry every finding.
+    std::string json = CheckJson(r);
+    Value parsed;
+    std::string err;
+    CHECK(ParseJson(json, &parsed, &err) && parsed.Find("findings") && parsed.Find("findings")->Items().size() == r.findings.size());
+    CHECK(CheckLog(r).find("CK_CRASH_FIELD") != std::string::npos);
+}
+
+void TestCheckHeader() {
+    // HEDR 1.70, an own record below 0x800, a reference to a low ID of Update.esm (index 01; index 00 low IDs are
+    // the engine's own and fine), the next object ID behind the highest own ID.
+    Bytes weap = Join({Sub("EDID", Str("W")), Sub("KSIZ", Bytes{2, 0, 0, 0}), Sub("KWDA", Bytes{0x14, 0, 0, 0x00, 0x23, 0x01, 0x00, 0x01})});
+    Bytes tes4 = Join({Sub("HEDR", Hedr(1.70f, 0, 0x700)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0)),
+                       Sub("MAST", Str("Update.esm")), Sub("DATA", Bytes(8, 0)), Sub("INTV", Bytes{1, 0, 0, 0})});
+    Bytes file = TrueCount(Join({Rec("TES4", 0, 0, tes4), Group(Label("WEAP"), 0, Join({Rec("WEAP", 0, 0x02000700, weap), Rec("WEAP", 0, 0x02000900, weap)}))}));
+    CheckReport r = CheckOf(file);
+    CHECK(CountCode(r, "HEDR_170") == 1);
+    CHECK(CountCode(r, "LOW_ID_WITHOUT_171") == 1 && FirstOf(r, "LOW_ID_WITHOUT_171")->form == "Test.esp:000700");
+    CHECK(CountCode(r, "LOW_ID_REF_WITHOUT_171") == 2);  // one per record, each naming its first
+    if (const Finding* f = FirstOf(r, "LOW_ID_REF_WITHOUT_171")) CHECK(f->what.find("Update.esm:000123") != std::string::npos && f->field == "KWDA");
+    CHECK(CountCode(r, "NEXT_OBJECT_ID") == 1);
+    CHECK(CountCode(r, "MASTER_UNUSED") == 0);
+
+    // The fixes: version 1.71 and the next object ID; afterwards only... nothing.
+    std::vector<Value> ops = FixOps(r, {}, L"");
+    CHECK(ops.size() == 2);
+    Fixture f(file);
+    for (const auto& op : ops) CHECK(f.ed->Apply(op).ok);
+    Bytes fixed = f.Out();
+    CheckReport after = CheckOf(fixed);
+    CHECK(after.findings.empty());
+    // Only the codes asked for.
+    ops = FixOps(r, {"NEXT_OBJECT_ID"}, L"");
+    CHECK(ops.size() == 1 && ops[0].Find("op") && ops[0].Find("op")->AsString() == "refresh-header");
+
+    // An unknown version is a warning, 0.94 a note.
+    Bytes tes4b = Join({Sub("HEDR", Hedr(0.94f, 0, 0x800)), Sub("INTV", Bytes{1, 0, 0, 0})});
+    r = CheckOf(TrueCount(Rec("TES4", 0, 0, tes4b)));
+    CHECK(CountCode(r, "HEDR_094") == 1 && r.findings.size() == 1);
+    Bytes tes4c = Join({Sub("HEDR", Hedr(1.2f, 0, 0x800)), Sub("INTV", Bytes{1, 0, 0, 0})});
+    r = CheckOf(TrueCount(Rec("TES4", 0, 0, tes4c)));
+    CHECK(CountCode(r, "HEDR_VERSION_UNKNOWN") == 1);
+}
+
+void TestCheckOnam() {
+    // A master-group plugin overriding Skyrim.esm's temporary references and a persistent REFR: ONAM must list the
+    // temporary ones (actors included), never the persistent one.
+    Bytes refr = Join({Sub("NAME", Bytes{0x00, 0x08, 0x00, 0x00}), Sub("DATA", Bytes(24, 0))});
+    Bytes achr = Join({Sub("NAME", Bytes{0x07, 0x00, 0x00, 0x00}), Sub("DATA", Bytes(24, 0))});
+    Bytes cell = Join({Sub("EDID", Str("C")), Sub("DATA", Bytes{1, 0})});
+    uint32_t cellId = 0x00001000;
+    Bytes kids = Group(cellId, 6, Join({Group(cellId, 8, Rec("REFR", 0x400, 0x00002003, refr)),
+                                        Group(cellId, 9, Join({Rec("REFR", 0, 0x00002001, refr), Rec("ACHR", 0, 0x00002002, achr), Rec("REFR", 0x20, 0x00002004, refr)}))}));
+    Bytes interior = Group(Label("CELL"), 0, Group(1, 2, Group(0, 3, Join({Rec("CELL", 0, cellId, cell), kids}))));
+    auto build = [&](const Bytes& onam, uint32_t flags = 1) {
+        Bytes tes4 = Join({Sub("HEDR", Hedr(1.71f, 0, 0x800)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0))});
+        if (!onam.empty()) tes4 = Join({tes4, Sub("ONAM", onam)});
+        tes4 = Join({tes4, Sub("INTV", Bytes{1, 0, 0, 0})});
+        return TrueCount(Join({Rec("TES4", flags, 0, tes4), interior}));
+    };
+    // ONAM lists the REFR and a form that is nothing here; the ACHR is missing.
+    // (The deleted REFR 002004 need not be listed; Bethesda leaves deleted overrides out.)
+    Bytes file = build(Bytes{0x01, 0x20, 0, 0, 0x99, 0x99, 0, 0});
+    CheckReport r = CheckOf(file, "Test.esm");
+    CHECK(CountCode(r, "ONAM_MISSING") == 1 && FirstOf(r, "ONAM_MISSING")->form == "Skyrim.esm:002002" && FirstOf(r, "ONAM_MISSING")->type == "ACHR");
+    CHECK(CountCode(r, "ONAM_EXTRA") == 1 && FirstOf(r, "ONAM_EXTRA")->form == "Skyrim.esm:009999");
+    // A plain .esp: ONAM is not checked.
+    CHECK(CountCode(CheckOf(build(Bytes{0x01, 0x20, 0, 0}, 0), "Test.esp"), "ONAM_MISSING") == 0);
+    // refresh-header rebuilds it; the check is then clean, and a second refresh changes nothing.
+    Fixture f(file, "Test.esm");
+    OpResult res = f.ed->Apply(Op(R"({"op":"refresh-header"})"));
+    CHECK(res.ok && res.changes.size() == 1 && res.changes[0].field == "ONAM");
+    Bytes fixed = f.Out();
+    CHECK(CheckOf(fixed, "Test.esm").findings.empty());
+    Fixture g(fixed, "Test.esm");
+    res = g.ed->Apply(Op(R"({"op":"refresh-header"})"));
+    CHECK(res.ok && res.changes.size() == 1 && res.changes[0].what == "unchanged");
+    // No ONAM at all (what a plain Creation Kit save leaves): both temporary overrides are missing.
+    r = CheckOf(build({}), "Test.esm");
+    CHECK(CountCode(r, "ONAM_MISSING") == 2 && CountCode(r, "ONAM_EXTRA") == 0);
+}
+
+void TestCheckMasters() {
+    auto temp = std::filesystem::temp_directory_path() / L"skqeedit_check";
+    std::filesystem::create_directories(temp);
+    WriteStub(temp / L"Skyrim.esm", 1, {});
+    WriteStub(temp / L"Update.esm", 1, {"Skyrim.esm"});
+    WriteStub(temp / L"Mod.esp", 0, {"Skyrim.esm"});
+    WriteStub(temp / L"Flagged.esp", 1, {"Skyrim.esm"});
+    // Update.esm before Skyrim.esm (it depends on it), Mod.esp before Flagged.esp (an ESM-flagged .esp), Extra.esm
+    // missing, Flagged.esp unused.
+    auto tes4For = [](std::initializer_list<const char*> names) {
+        Bytes t = Sub("HEDR", Hedr(1.71f, 0, 0x801));
+        for (const char* m : names) t = Join({t, Sub("MAST", Str(m)), Sub("DATA", Bytes(8, 0))});
+        return Join({t, Sub("INTV", Bytes{1, 0, 0, 0})});
+    };
+    // KWDA points at Update (00), Skyrim (01), Mod (02).
+    Bytes weap = Join({Sub("EDID", Str("W")), Sub("KSIZ", Bytes{3, 0, 0, 0}),
+                       Sub("KWDA", Bytes{0x01, 0x09, 0x00, 0x00, 0x02, 0x09, 0x00, 0x01, 0x03, 0x09, 0x00, 0x02})});
+    Bytes file = TrueCount(Join({Rec("TES4", 0, 0, tes4For({"Update.esm", "Skyrim.esm", "Mod.esp", "Flagged.esp", "Extra.esm"})),
+                                 Group(Label("WEAP"), 0, Rec("WEAP", 0, 0x05000800, weap))}));
+    CheckReport r = CheckOf(file, "Test.esp", temp.wstring());
+    CHECK(CountCode(r, "MASTER_MISSING") == 1 && FirstOf(r, "MASTER_MISSING")->field == "Extra.esm");
+    CHECK(CountCode(r, "MASTER_UNUSED") == 2);  // Flagged.esp and Extra.esm
+    CHECK(CountCode(r, "MASTER_ORDER") == 1);
+    CHECK(CountCode(r, "MASTER_GROUP_ORDER") == 2);  // Extra.esm counts as the masters group by its name
+    bool dep = false, group = false;
+    for (const auto& f : r.findings) {
+        if (f.code != "MASTER_ORDER" && f.code != "MASTER_GROUP_ORDER") continue;
+        if (f.field == "Skyrim.esm" && f.what.find("Update.esm") != std::string::npos) dep = true;
+        if (f.field == "Flagged.esp" && f.what.find("Mod.esp") != std::string::npos) group = true;
+    }
+    CHECK(dep && group);
+
+    // Without the missing one: the fixes sort and clean, and the result checks clean.
+    Bytes file2 = TrueCount(Join({Rec("TES4", 0, 0, tes4For({"Update.esm", "Skyrim.esm", "Mod.esp", "Flagged.esp"})),
+                                  Group(Label("WEAP"), 0, Rec("WEAP", 0, 0x04000800, weap))}));
+    r = CheckOf(file2, "Test.esp", temp.wstring());
+    CHECK(CountCode(r, "MASTER_ORDER") == 1 && CountCode(r, "MASTER_GROUP_ORDER") == 1 && CountCode(r, "MASTER_UNUSED") == 1 && CountCode(r, "MASTER_MISSING") == 0);
+    std::vector<Value> ops = FixOps(r, {}, temp.wstring());
+    CHECK(ops.size() == 2 && ops[0].Find("op")->AsString() == "clean-masters" && ops[1].Find("op")->AsString() == "sort-masters");
+    Fixture f(file2);
+    for (const auto& op : ops) CHECK(f.ed->Apply(op).ok);
+    std::vector<std::string> want{"Skyrim.esm", "Update.esm", "Mod.esp"};
+    CHECK(f.ed->masters() == want);
+    CheckReport after = CheckOf(f.Out(), "Test.esp", temp.wstring());
+    CHECK(after.findings.empty());
+
+    // A master listed twice.
+    Bytes file3 = TrueCount(Join({Rec("TES4", 0, 0, tes4For({"Skyrim.esm", "Skyrim.esm"})), Group(Label("WEAP"), 0, Rec("WEAP", 0, 0x02000800, weap))}));
+    r = CheckOf(file3, "Test.esp", temp.wstring());
+    CHECK(CountCode(r, "MASTER_DUPLICATE") == 1);
+    std::error_code ec;
+    std::filesystem::remove_all(temp, ec);
+}
+
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
@@ -1319,6 +1563,11 @@ int wmain(int argc, wchar_t** argv) {
     TestEncodeRoundTrip();
     TestRebuildEncode();
     TestSaveGuards();
+    TestCheckFile();
+    TestCheckRecords();
+    TestCheckHeader();
+    TestCheckOnam();
+    TestCheckMasters();
     printf("%d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;
 }
