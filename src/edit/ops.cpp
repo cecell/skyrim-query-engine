@@ -309,27 +309,14 @@ struct SubTrace {
 std::vector<SubTrace> TraceSubs(const std::string& rt, uint16_t formVersion, bool localized,
                                 const std::vector<SubView>& subs, const PatternCatalog& cat) {
     std::vector<SubTrace> out(subs.size());
-    DecodeContext ctx;
-    ctx.rt = rt;
-    ctx.formVersion = formVersion;
-    ctx.localized = localized;
-    int64_t lastEpft = 0;
+    RecordContext rc(rt, formVersion, localized);
     for (size_t i = 0; i < subs.size(); ++i) {
         const SubView& s = subs[i];
         std::string fs = SigText(s.sig);
-        if (rt == "PERK") {
-            if (fs == "PRKE") lastEpft = 0;
-            else if (fs == "EPFT" && s.size) lastEpft = s.data[0];
-            ctx.epft = lastEpft;
-        }
-        if (rt == "GMST" && fs == "EDID" && s.size) ctx.edidPrefix = std::string(1, static_cast<char>(tolower(s.data[0])));
-        if (rt == "PACK" && fs == "ANAM") {
-            ctx.lastAnam.assign(reinterpret_cast<const char*>(s.data), strnlen(reinterpret_cast<const char*>(s.data), s.size));
-        }
+        const DecodeContext& ctx = rc.Next(fs, s.data, s.size);
         const Pattern* pat = cat.Find(rt, fs);
         if (!pat) continue;
         out[i].hasPattern = true;
-        ctx.fsig = fs;
         try {
             out[i].value = TraceSubrecord(*pat, s.data, s.size, ctx, &out[i].leaves);
             out[i].decoded = true;
@@ -8366,25 +8353,14 @@ SelfCheck RunSelfCheck(const std::wstring& path, const PatternCatalog& cat) {
                     }
                 }
             }
-            DecodeContext ctx;
-            ctx.rt = rt;
-            ctx.formVersion = child->formVersion();
-            ctx.localized = localized;
-            int64_t lastEpft = 0;
+            RecordContext rc(rt, child->formVersion(), localized);
             for (size_t i = 0; i < parsed.subs.size(); ++i) {
                 const SubView& s = parsed.subs[i];
                 const SubTrace& t = traces[i];
                 ++c.subs;
                 std::string fs = SigText(s.sig);
-                if (rt == "PERK") {
-                    if (fs == "PRKE") lastEpft = 0;
-                    else if (fs == "EPFT" && s.size) lastEpft = s.data[0];
-                    ctx.epft = lastEpft;
-                }
-                if (rt == "GMST" && fs == "EDID" && s.size) ctx.edidPrefix = std::string(1, static_cast<char>(tolower(s.data[0])));
-                if (rt == "PACK" && fs == "ANAM") ctx.lastAnam.assign(reinterpret_cast<const char*>(s.data), strnlen(reinterpret_cast<const char*>(s.data), s.size));
+                const DecodeContext& ctx = rc.Next(fs, s.data, s.size);
                 if (!t.hasPattern) continue;
-                ctx.fsig = fs;
                 std::string plain;
                 bool decoded = false;
                 try {

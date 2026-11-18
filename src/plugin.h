@@ -130,6 +130,11 @@ public:
     };
     bool RawSubrecords(const Record& r, std::vector<RawSub>* out) const;
 
+    // Fields() shows each value through its display transform (the catalog's "disp":
+    // "x255", "1/x", ...) instead of as stored. Off by default; never applied when a
+    // layout for rebuilding is asked for.
+    void SetDisplay(bool on) { display_ = on; }
+
     const StringTables& strings() const { return strings_; }
     const uint8_t* bytes() const { return data_; }  // the whole file
     size_t size() const { return size_; }
@@ -146,6 +151,7 @@ private:
     std::vector<std::string> masters_;
     std::vector<std::string> keyOwners_;  // FormKey owners, UTF-8: the masters, then this plugin
     bool localized_ = false;
+    bool display_ = false;
     PluginHeader info_;
     std::vector<Record> records_;
     std::vector<FileNode> nodes_;

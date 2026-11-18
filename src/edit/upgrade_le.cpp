@@ -138,26 +138,13 @@ std::vector<std::vector<TraceLeaf>> TraceAll(const std::string& rt, uint16_t for
                                              std::vector<bool>* decoded) {
     std::vector<std::vector<TraceLeaf>> out(subs.size());
     decoded->assign(subs.size(), false);
-    DecodeContext ctx;
-    ctx.rt = rt;
-    ctx.formVersion = formVersion;
-    ctx.localized = localized;
-    int64_t lastEpft = 0;
+    RecordContext rc(rt, formVersion, localized);
     for (size_t i = 0; i < subs.size(); ++i) {
         const SubView& s = subs[i];
         std::string fs = SigText(s.sig);
-        if (rt == "PERK") {
-            if (fs == "PRKE") lastEpft = 0;
-            else if (fs == "EPFT" && s.size) lastEpft = s.data[0];
-            ctx.epft = lastEpft;
-        }
-        if (rt == "GMST" && fs == "EDID" && s.size) ctx.edidPrefix = std::string(1, static_cast<char>(tolower(s.data[0])));
-        if (rt == "PACK" && fs == "ANAM") {
-            ctx.lastAnam.assign(reinterpret_cast<const char*>(s.data), strnlen(reinterpret_cast<const char*>(s.data), s.size));
-        }
+        const DecodeContext& ctx = rc.Next(fs, s.data, s.size);
         const Pattern* pat = cat.Find(rt, fs);
         if (!pat) continue;
-        ctx.fsig = fs;
         try {
             TraceSubrecord(*pat, s.data, s.size, ctx, &out[i]);
             (*decoded)[i] = true;

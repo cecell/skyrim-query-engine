@@ -3,8 +3,11 @@
 #include <algorithm>
 #include <bitset>
 #include <cctype>
+#include <cerrno>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
+#include <tuple>
 
 namespace skqe {
 namespace {
@@ -17,7 +20,7 @@ float BitsToFloat(uint32_t u) {
 
 }  // namespace
 
-enum class PType : uint8_t { Prim, Seq, Repeat, Union, Opt, Skip, Bytes, Window, Bitfield };
+enum class PType : uint8_t { Prim, Seq, Repeat, Union, Opt, Skip, Bytes, Window, Bitfield, Packed };
 
 enum class Prim : uint8_t {
     U8, U16, U32, I8, I16, I32, F32, Bool, HexU8, EmptyMarker, Lstring, Formid,
@@ -25,10 +28,28 @@ enum class Prim : uint8_t {
     FloatRad2Deg, FloatDefault, FloatDefaultRad2Deg, FloatColor255, Scaled, ValueRef,
     ColorRgb, ColorRgba, Zstring, Str8, Str16, Str32, EnumU8, EnumU16, EnumU32,
     Fourcc, U16Div100,
+    Bool32, U64,
+    PackedUint, PackedInt, PackedBool,  // a member of a packed integer: reads no bytes of its own
+};
+
+// One step of a display transform.
+struct DispStep {
+    char op = 'x';  // 'x' multiply, '/' divide, '+' add, '-' subtract, 'r' reciprocal (1/x, 0 stays 0)
+    double k = 1;
 };
 
 struct Pattern {
     PType type = PType::Prim;
+
+    // Packed member: bits [bitLo, bitLo + bitWidth) of the packed integer (size = its width)
+    int bitLo = 0;
+    int bitWidth = 0;
+
+    // Display transform: the text, its steps, and its condition (a sibling's value is one of `dispIf`)
+    std::string disp;
+    std::vector<DispStep> dispSteps;
+    std::string dispIfField;
+    std::vector<int64_t> dispIf;
 
     // Primitive (and bitfield's "as")
     Prim prim = Prim::U8;
@@ -53,11 +74,14 @@ struct Pattern {
     std::string on;
     std::optional<int64_t> mask;  // cases are looked up on (value & mask)
     std::map<std::string, std::shared_ptr<const Pattern>> cases;
+    // Case keys "lo..hi" (inclusive integer ranges), tried after the exact keys
+    std::vector<std::tuple<int64_t, int64_t, std::shared_ptr<const Pattern>>> ranges;
     std::shared_ptr<const Pattern> deflt;
 
-    // Bitfield
+    // Bitfield, Packed (and a packed member: its integer's width)
     int size = 4;
     std::map<int, std::string> bits;
+    // Packed: the members are in `items` (each with its id)
 
     bool usesRemaining = false;  // this node or one below it reads $_remaining
 };
@@ -83,8 +107,65 @@ const std::map<std::string, Prim>& PrimNames() {
         {"color_rgb", Prim::ColorRgb}, {"color_rgba", Prim::ColorRgba},
         {"zstring", Prim::Zstring}, {"str8", Prim::Str8}, {"str16", Prim::Str16}, {"str32", Prim::Str32},
         {"enum_uint8", Prim::EnumU8}, {"enum_uint16", Prim::EnumU16}, {"enum_uint32", Prim::EnumU32},
+        {"bool32", Prim::Bool32}, {"uint64", Prim::U64},
     };
     return names;
+}
+
+// "x255", "1/x", "x0.999 /255 +0.001", "x2 if:type=1,3": steps applied left to right, then
+// an optional condition on a sibling member's value. False with *why when malformed.
+bool ParseDisplay(const std::string& text, std::vector<DispStep>* steps, std::string* ifField, std::vector<int64_t>* ifValues,
+                  std::string* why) {
+    steps->clear();
+    ifField->clear();
+    ifValues->clear();
+    size_t i = 0;
+    auto fail = [why](const std::string& w) {
+        if (why) *why = w;
+        return false;
+    };
+    while (i < text.size()) {
+        if (text[i] == ' ') {
+            ++i;
+            continue;
+        }
+        size_t end = text.find(' ', i);
+        std::string tok = text.substr(i, end == std::string::npos ? std::string::npos : end - i);
+        i = end == std::string::npos ? text.size() : end;
+        if (tok == "1/x") {
+            steps->push_back({'r', 0});
+            continue;
+        }
+        if (tok.rfind("if:", 0) == 0) {
+            size_t eq = tok.find('=');
+            if (eq == std::string::npos || eq == 3 || eq + 1 >= tok.size()) return fail("disp: 'if:' needs field=v,v..");
+            *ifField = tok.substr(3, eq - 3);
+            std::string list = tok.substr(eq + 1);
+            size_t p = 0;
+            while (p <= list.size()) {
+                size_t c = list.find(',', p);
+                std::string n = list.substr(p, c == std::string::npos ? std::string::npos : c - p);
+                char* e = nullptr;
+                long long v = strtoll(n.c_str(), &e, 0);
+                if (n.empty() || *e) return fail("disp: 'if:' value not an integer: " + n);
+                ifValues->push_back(v);
+                if (c == std::string::npos) break;
+                p = c + 1;
+            }
+            if (i < text.size() && text.find_first_not_of(' ', i) != std::string::npos) return fail("disp: 'if:' must come last");
+            continue;
+        }
+        if (!ifField->empty()) return fail("disp: 'if:' must come last");
+        char op = tok[0];
+        if (op != 'x' && op != '/' && op != '+' && op != '-') return fail("disp: unknown step " + tok);
+        char* e = nullptr;
+        double k = strtod(tok.c_str() + 1, &e);
+        if (tok.size() < 2 || *e || !std::isfinite(k)) return fail("disp: step needs a number: " + tok);
+        if (op == '/' && k == 0) return fail("disp: divide by 0");
+        steps->push_back({op, k});
+    }
+    if (steps->empty()) return fail("disp: no step");
+    return true;
 }
 
 int Width(const Value* v) {
@@ -121,6 +202,41 @@ const Value& Required(const Value& obj, const char* key, const char* node) {
 bool ReadsRemaining(const std::optional<Value>& n) { return n && n->IsString() && n->AsString() == "$_remaining"; }
 
 std::shared_ptr<const Pattern> CompileNode(const Value& j);
+
+// A leaf's optional "disp": a display transform that leaves the decoded value as stored.
+void CompileDisplay(const Value& j, Pattern* p) {
+    const Value* d = j.Find("disp");
+    if (!d) return;
+    if (!d->IsString()) BadShape("'disp' must be text");
+    std::string why;
+    if (!ParseDisplay(d->AsString(), &p->dispSteps, &p->dispIfField, &p->dispIf, &why)) BadShape(why);
+    p->disp = d->AsString();
+}
+
+// "5", "0-5": a packed member's bit range.
+void ParseBits(const Value& b, int* lo, int* width) {
+    int64_t one;
+    if (b.ToInt(&one)) {
+        *lo = static_cast<int>(one);
+        *width = 1;
+        if (one < 0 || one > 63) BadShape("packed: bit out of range");
+        return;
+    }
+    if (!b.IsString()) BadShape("packed: 'bits' must be \"n\" or \"lo-hi\"");
+    const std::string& s = b.AsString();
+    size_t dash = s.find('-');
+    char* e = nullptr;
+    long a = strtol(s.c_str(), &e, 10);
+    if (s.empty() || (dash == std::string::npos ? *e != 0 : e != s.c_str() + dash)) BadShape("packed: bad bits " + s);
+    long z = a;
+    if (dash != std::string::npos) {
+        z = strtol(s.c_str() + dash + 1, &e, 10);
+        if (dash + 1 >= s.size() || *e) BadShape("packed: bad bits " + s);
+    }
+    if (a < 0 || z < a || z > 63) BadShape("packed: bad bits " + s);
+    *lo = static_cast<int>(a);
+    *width = static_cast<int>(z - a + 1);
+}
 
 std::shared_ptr<const Pattern> Compile(const Value& j) {
     std::shared_ptr<const Pattern> c = CompileNode(j);
@@ -182,6 +298,7 @@ std::shared_ptr<const Pattern> CompileNode(const Value& j) {
             if (const Value* r = j.Find("ref")) p->refExpr = *r;
             if (const Value* f = j.Find("as_formid"); f && f->kind() == Value::Kind::Bool) p->refAsFormid = f->AsBool();
         }
+        CompileDisplay(j, p.get());
         return p;
     }
 
@@ -207,7 +324,21 @@ std::shared_ptr<const Pattern> CompileNode(const Value& j) {
             p->mask = m;
         }
         if (const Value* cs = j.Find("cases"); cs && cs->kind() == Value::Kind::Map) {
-            for (const auto& m : cs->Members()) p->cases[m.first] = Compile(m.second);
+            for (const auto& m : cs->Members()) {
+                size_t dots = m.first.find("..");
+                if (dots != std::string::npos) {  // "lo..hi": every integer from lo to hi
+                    char* e1 = nullptr;
+                    char* e2 = nullptr;
+                    long long lo = strtoll(m.first.c_str(), &e1, 10);
+                    long long hi = strtoll(m.first.c_str() + dots + 2, &e2, 10);
+                    if (dots == 0 || e1 != m.first.c_str() + dots || dots + 2 >= m.first.size() || *e2 || hi < lo) {
+                        BadShape("union case range not lo..hi: " + m.first);
+                    }
+                    p->ranges.emplace_back(lo, hi, Compile(m.second));
+                    continue;
+                }
+                p->cases[m.first] = Compile(m.second);
+            }
         }
         if (const Value* d = j.Find("default")) p->deflt = Compile(*d);
     } else if (t == "opt") {
@@ -240,6 +371,41 @@ std::shared_ptr<const Pattern> CompileNode(const Value& j) {
             }
         }
         if (const Value* as = j.Find("as"); as && as->IsString()) p->bindAs = as->AsString();
+    } else if (t == "packed") {
+        // Named bit ranges of one integer: {"t":"packed","size":"uint8","do":[{"id":"n","bits":"0-5"},
+        // {"id":"b","bits":7,"t":"bool"}]}. Members are "uint" (default), "int" (two's complement in its
+        // width) or "bool" (one bit). Without an id of its own, its members join the enclosing structure.
+        p->type = PType::Packed;
+        int w = Width(j.Find("size"));
+        p->size = w ? w : 4;
+        if (const Value* as = j.Find("as"); as && as->IsString()) p->bindAs = as->AsString();
+        const Value& d = Required(j, "do", "packed");
+        if (d.kind() != Value::Kind::List || d.Items().empty()) BadShape("packed 'do' must be a list of members");
+        uint64_t used = 0;
+        for (const Value& m : d.Items()) {
+            if (m.kind() != Value::Kind::Map) BadShape("packed member must be an object");
+            std::optional<std::string> id = IdOf(m);
+            if (!id) BadShape("packed member needs an id");
+            auto mp = std::make_shared<Pattern>();
+            mp->type = PType::Prim;
+            mp->size = p->size;
+            ParseBits(Required(m, "bits", "packed member"), &mp->bitLo, &mp->bitWidth);
+            if (mp->bitLo + mp->bitWidth > p->size * 8) BadShape("packed member " + *id + " outside the integer");
+            const uint64_t mask = ((mp->bitWidth == 64 ? ~uint64_t{0} : (uint64_t{1} << mp->bitWidth) - 1)) << mp->bitLo;
+            if (used & mask) BadShape("packed member " + *id + " overlaps another");
+            used |= mask;
+            std::string mt = "uint";
+            if (const Value* tv2 = m.Find("t"); tv2 && tv2->IsString()) mt = tv2->AsString();
+            if (mt == "uint") mp->prim = Prim::PackedUint;
+            else if (mt == "int") mp->prim = Prim::PackedInt;
+            else if (mt == "bool") mp->prim = Prim::PackedBool;
+            else BadShape("packed member type not uint/int/bool: " + mt);
+            if (mp->prim == Prim::PackedBool && mp->bitWidth != 1) BadShape("packed bool " + *id + " must be one bit");
+            if (mp->prim == Prim::PackedInt && mp->bitWidth < 2) BadShape("packed int " + *id + " needs 2 bits or more");
+            if (const Value* as = m.Find("as"); as && as->IsString()) mp->bindAs = as->AsString();
+            CompileDisplay(m, mp.get());
+            p->items.emplace_back(mp, id);
+        }
     } else {
         throw PatternError(false, "Unknown structural node type: " + t);
     }
@@ -279,7 +445,7 @@ struct Recorder;
 
 class Scope {
 public:
-    explicit Scope(const DecodeContext& ctx) {
+    explicit Scope(const DecodeContext& ctx) : ctx_(&ctx) {
         frames_.emplace_back();
         auto& root = frames_.back();
         root.emplace_back("@RT", Value::Str(ctx.rt));
@@ -338,13 +504,40 @@ public:
                 if (!v.ToInt(&i)) BadShape("$_popcount_: scope variable is not an integer");
                 return Value::Int(static_cast<int64_t>(std::bitset<64>(static_cast<uint64_t>(i)).count()));
             }
+            // Where the subrecord sits in its record: the signature just before it, or which of
+            // several signatures came last before it ("" when none did).
+            if (name == "@PREV") {
+                const std::string& pr = ctx_->prior;
+                return Value::Str(pr.size() >= 4 ? pr.substr(pr.size() - 4) : std::string());
+            }
+            if (name.substr(0, 6) == "@LAST:") return Value::Str(LastOf(name.substr(6)));
             return Require(name);
         }
         if (raw.kind() == Value::Kind::List || raw.kind() == Value::Kind::Map) BadShape("cannot resolve as scalar");
         return raw;
     }
 
+    bool display() const { return ctx_->display; }
+
 private:
+    // "ANAM,ENAM": the one of these that occurs last in ctx.prior.
+    std::string LastOf(std::string_view list) const {
+        const std::string& pr = ctx_->prior;
+        for (size_t at = pr.size() / 4; at-- > 0;) {
+            std::string_view sig(pr.data() + at * 4, 4);
+            for (size_t p = 0; p < list.size();) {
+                size_t c = list.find(',', p);
+                std::string_view one = list.substr(p, c == std::string_view::npos ? std::string_view::npos : c - p);
+                if (one.size() != 4) BadShape("$@LAST: signatures are 4 characters");
+                if (one == sig) return std::string(sig);
+                if (c == std::string_view::npos) break;
+                p = c + 1;
+            }
+        }
+        return std::string();
+    }
+
+    const DecodeContext* ctx_;
     std::vector<std::vector<std::pair<std::string, Value>>> frames_;
 };
 
@@ -380,6 +573,51 @@ std::string ReadZ(Cursor& cur) {
     std::string s = TextToUtf8(cur.data + start, z - start);
     cur.pos = z < cur.end ? z + 1 : z;
     return s;
+}
+
+// A uint64 as an integer, or as its decimal text when it does not fit int64.
+Value U64Value(uint64_t u) {
+    if (u <= static_cast<uint64_t>(INT64_MAX)) return Value::Int(static_cast<int64_t>(u));
+    return Value::Str(std::to_string(u));
+}
+
+// The value of one member of a packed integer.
+Value MemberValue(const Pattern& m, uint32_t raw) {
+    uint32_t mask = m.bitWidth >= 32 ? 0xFFFFFFFFu : (1u << m.bitWidth) - 1;
+    uint32_t bits = (raw >> m.bitLo) & mask;
+    switch (m.prim) {
+        case Prim::PackedBool: return Value::Bool(bits != 0);
+        case Prim::PackedInt: {
+            int64_t i = bits;
+            if (bits & (1u << (m.bitWidth - 1))) i -= int64_t{1} << m.bitWidth;
+            return Value::Int(i);
+        }
+        default: return Value::Int(bits);
+    }
+}
+
+// A display transform's steps applied to a number (rounded to 6 decimals, as the
+// float display of the reference database rounds).
+bool DisplayNumber(const Pattern& p, const Value& raw, Value* out) {
+    double d;
+    if (raw.kind() == Value::Kind::Int) d = static_cast<double>(raw.AsInt());
+    else if (raw.kind() == Value::Kind::Float) d = raw.AsFloat();
+    else return false;
+    if (!std::isfinite(d)) return false;
+    for (const DispStep& s : p.dispSteps) {
+        switch (s.op) {
+            case 'x': d *= s.k; break;
+            case '/': d /= s.k; break;
+            case '+': d += s.k; break;
+            case '-': d -= s.k; break;
+            case 'r': d = d == 0 ? 0 : 1 / d; break;
+        }
+    }
+    if (!std::isfinite(d)) return false;
+    d = std::round(d * 1e6) / 1e6;
+    if (d == 0) d = 0;  // no -0
+    *out = Value::Float(d);
+    return true;
 }
 
 // f32 degrees from f32 radians, as xEdit (and the Rust engine) compute them.
@@ -419,6 +657,17 @@ Value ExecPrim(const Pattern& node, Cursor& cur, Scope& scope) {
             break;
         }
         case Prim::Bool: v = Value::Bool(cur.U8() != 0); break;
+        case Prim::Bool32: v = Value::Bool(cur.U32() != 0); break;  // any value but 0 is true
+        case Prim::U64: {
+            uint64_t lo = cur.U32();
+            uint64_t hi = cur.U32();
+            v = U64Value(lo | (hi << 32));
+            break;
+        }
+        case Prim::PackedUint:
+        case Prim::PackedInt:
+        case Prim::PackedBool:
+            BadShape("a packed member outside its packed integer");
         case Prim::HexU8: {
             char buf[8];
             snprintf(buf, sizeof(buf), "0x%02X", cur.U8());
@@ -555,6 +804,23 @@ RecMark RecordMark(Scope& scope);
 void RecordRollback(Scope& scope, RecMark m);
 void RecordPeekFloat(uint32_t site, Scope& scope);
 
+// The arm a union takes for a selector value: an exact key, else a "lo..hi" range, else the default.
+const Pattern* PickCase(const Pattern& p, const Value& on) {
+    auto it = p.cases.find(on.LookupKey());
+    if (it != p.cases.end()) return it->second.get();
+    int64_t i;
+    if (!p.ranges.empty() && on.kind() != Value::Kind::String && on.ToInt(&i)) {
+        for (const auto& [lo, hi, arm] : p.ranges)
+            if (i >= lo && i <= hi) return arm.get();
+    }
+    return p.deflt.get();
+}
+
+// A packed integer without an id of its own: its members join the enclosing structure.
+bool Spliced(const std::pair<std::shared_ptr<const Pattern>, std::optional<std::string>>& item) {
+    return item.first->type == PType::Packed && !item.second;
+}
+
 // nullopt = a skip, which an enclosing seq drops.
 std::optional<Value> Exec(const Pattern& p, Cursor& cur, Scope& scope) {
     switch (p.type) {
@@ -564,33 +830,68 @@ std::optional<Value> Exec(const Pattern& p, Cursor& cur, Scope& scope) {
             Value v = ExecPrim(p, cur, scope);
             if (scope.trace) scope.trace->push_back({"", start, cur.pos - start, &p, v, p.bindAs.has_value()});
             if (scope.rec) RecordLeaf(p, site, cur.data + start, cur.pos - start, v, scope);
+            if (scope.display() && !p.dispSteps.empty() && p.dispIfField.empty()) {
+                Value shown;
+                if (DisplayNumber(p, v, &shown)) v = std::move(shown);
+            }
             return v;
         }
 
         case PType::Seq: {
             std::vector<Value> results;
-            std::vector<const std::optional<std::string>*> ids;
+            std::vector<std::optional<std::string>> ids;
+            std::vector<const Pattern*> leafOf;  // the pattern behind each result, when it is a leaf with a display
             bool labeled = false;
             std::vector<std::pair<size_t, size_t>> ranges;  // leaves each result reported
             for (const auto& item : p.items) {
                 size_t mark = scope.trace ? scope.trace->size() : 0;
                 std::optional<Value> r = Exec(*item.first, cur, scope);
                 if (!r) continue;
+                if (Spliced(item) && r->kind() == Value::Kind::Map) {
+                    // The members' leaves already have their paths at this level.
+                    for (size_t k = 0; k < r->Members().size(); ++k) {
+                        results.push_back(r->Members()[k].second);
+                        ids.push_back(r->Members()[k].first);
+                        leafOf.push_back(item.first->items[k].first.get());
+                        if (scope.trace) ranges.emplace_back(scope.trace->size(), scope.trace->size());
+                    }
+                    labeled = true;
+                    continue;
+                }
                 results.push_back(std::move(*r));
-                ids.push_back(&item.second);
+                ids.push_back(item.second);
+                leafOf.push_back(item.first.get());
                 if (item.second) labeled = true;
                 if (scope.trace) ranges.emplace_back(mark, scope.trace->size());
             }
             if (scope.trace && (labeled || !p.unwrap || results.size() != 1)) {
                 for (size_t i = 0; i < ranges.size(); ++i) {
-                    std::string seg = labeled ? (*ids[i] ? **ids[i] : "_" + std::to_string(i)) : "[" + std::to_string(i) + "]";
+                    std::string seg = labeled ? (ids[i] ? *ids[i] : "_" + std::to_string(i)) : "[" + std::to_string(i) + "]";
                     PrefixLeaves(scope.trace, ranges[i].first, ranges[i].second, seg);
+                }
+            }
+            if (scope.display()) {
+                // Display transforms with a condition on a sibling ("x2 if:type=1,3"): the
+                // sibling may come after the leaf, so they are applied once the structure is read.
+                for (size_t i = 0; i < results.size(); ++i) {
+                    const Pattern* lp = leafOf[i];
+                    if (!lp || lp->dispIfField.empty() || lp->type != PType::Prim) continue;
+                    const Value* sib = nullptr;
+                    for (size_t k = 0; k < results.size(); ++k)
+                        if (ids[k] && *ids[k] == lp->dispIfField) sib = &results[k];
+                    int64_t sv;
+                    if (!sib || !sib->ToInt(&sv) ||
+                        std::find(lp->dispIf.begin(), lp->dispIf.end(), sv) == lp->dispIf.end()) {
+                        continue;
+                    }
+                    Value shown;
+                    if (DisplayNumber(*lp, results[i], &shown)) results[i] = std::move(shown);
                 }
             }
             if (labeled) {
                 Value m = Value::Map();
                 for (size_t i = 0; i < results.size(); ++i) {
-                    m.Set(*ids[i] ? **ids[i] : "_" + std::to_string(i), std::move(results[i]));
+                    m.Set(ids[i] ? *ids[i] : "_" + std::to_string(i), std::move(results[i]));
                 }
                 return m;
             }
@@ -667,10 +968,8 @@ std::optional<Value> Exec(const Pattern& p, Cursor& cur, Scope& scope) {
                 if (!on.ToInt(&i)) BadShape("union 'mask' on a value that is not an integer");
                 on = Value::Int(i & *p.mask);
             }
-            std::string key = on.LookupKey();
-            auto it = p.cases.find(key);
-            const Pattern* c = it != p.cases.end() ? it->second.get() : p.deflt.get();
-            if (!c) BadShape("union: no case for key " + key);
+            const Pattern* c = PickCase(p, on);
+            if (!c) BadShape("union: no case for key " + on.LookupKey());
             if (scope.rec && peekUnion && c->type == PType::Prim && c->prim == Prim::F32 &&
                 cur.Remaining() >= 4) {
                 // A whole number read as a float: in a column it's the same as
@@ -749,6 +1048,30 @@ std::optional<Value> Exec(const Pattern& p, Cursor& cur, Scope& scope) {
             if (scope.trace) scope.trace->push_back({"", start, cur.pos - start, &p, v, p.bindAs.has_value()});
             if (scope.rec) RecordLeaf(p, site, cur.data + start, cur.pos - start, v, scope);
             return v;
+        }
+
+        case PType::Packed: {
+            size_t start = cur.pos;
+            const uint32_t site = scope.rec ? RecSite(scope) : 0;
+            uint32_t raw = cur.ReadUint(p.size);
+            if (p.bindAs) scope.Bind(*p.bindAs, Value::Int(raw));
+            Value m = Value::Map();
+            for (const auto& [member, id] : p.items) {
+                Value v = MemberValue(*member, raw);
+                if (member->bindAs) scope.Bind(*member->bindAs, v);
+                // Each member's leaf covers the whole integer: an edit rewrites the integer, keeping the other bits.
+                if (scope.trace) {
+                    scope.trace->push_back({*id, start, cur.pos - start, member.get(), v,
+                                            p.bindAs.has_value() || member->bindAs.has_value()});
+                }
+                if (scope.display() && !member->dispSteps.empty() && member->dispIfField.empty()) {
+                    Value shown;
+                    if (DisplayNumber(*member, v, &shown)) v = std::move(shown);
+                }
+                m.Set(*id, std::move(v));
+            }
+            if (scope.rec) RecordLeaf(p, site, cur.data + start, cur.pos - start, m, scope);
+            return m;
         }
     }
     return Value();
@@ -899,7 +1222,8 @@ bool EncodeLeaf(const Pattern& p, const Value& in, const uint8_t* cur, size_t cu
         return true;
     }
     // true / false is a bool's value only: never 1 / 0 for a number, flags or a FormID.
-    if (in.kind() == Value::Kind::Bool && !(p.type == PType::Prim && p.prim == Prim::Bool)) {
+    if (in.kind() == Value::Kind::Bool &&
+        !(p.type == PType::Prim && (p.prim == Prim::Bool || p.prim == Prim::Bool32 || p.prim == Prim::PackedBool))) {
         return Fail(err, "true / false is only for a bool value; give a number");
     }
     if (p.type == PType::Bytes) {
@@ -944,7 +1268,50 @@ bool EncodeLeaf(const Pattern& p, const Value& in, const uint8_t* cur, size_t cu
         PutLE(raw, p.size, out);
         return true;
     }
+    if (p.type == PType::Packed) {  // the whole integer from {"member": value, ...}; members not given keep their bits
+        uint32_t raw = 0;
+        for (size_t i = 0; i < curSize && i < 4; ++i) raw |= static_cast<uint32_t>(cur[i]) << (8 * i);
+        if (in.kind() != Value::Kind::Map) {
+            int64_t i;
+            if (!ToInteger(in, &i)) return Fail(err, "expected the members as an object, or an integer");
+            if (i < 0 || i >= (int64_t{1} << (p.size * 8))) return Fail(err, "value does not fit " + std::to_string(p.size) + " bytes");
+            PutLE(static_cast<uint64_t>(i), p.size, out);
+            return true;
+        }
+        for (const auto& m : in.Members()) {
+            const Pattern* member = nullptr;
+            for (const auto& item : p.items)
+                if (item.second && *item.second == m.first) member = item.first.get();
+            if (!member) return Fail(err, "no member named " + m.first);
+            std::vector<uint8_t> word;
+            uint8_t curWord[4];
+            for (int k = 0; k < 4; ++k) curWord[k] = static_cast<uint8_t>(raw >> (8 * k));
+            if (!EncodeLeaf(*member, m.second, curWord, p.size, localized, &word, err)) return Fail(err, m.first + ": " + *err);
+            raw = 0;
+            for (size_t k = 0; k < word.size(); ++k) raw |= static_cast<uint32_t>(word[k]) << (8 * k);
+        }
+        PutLE(raw, p.size, out);
+        return true;
+    }
     if (p.type != PType::Prim) return Fail(err, "not a single value");
+    if (p.prim == Prim::PackedUint || p.prim == Prim::PackedInt || p.prim == Prim::PackedBool) {
+        // One member: the integer it sits in, with only its bits replaced.
+        uint32_t raw = 0;
+        for (size_t i = 0; i < curSize && i < 4; ++i) raw |= static_cast<uint32_t>(cur[i]) << (8 * i);
+        const uint32_t mask = p.bitWidth >= 32 ? 0xFFFFFFFFu : (1u << p.bitWidth) - 1;
+        int64_t i;
+        if (p.prim == Prim::PackedBool && in.kind() == Value::Kind::Bool) {
+            i = in.AsBool() ? 1 : 0;
+        } else if (!ToInteger(in, &i)) {
+            return Fail(err, p.prim == Prim::PackedBool ? "expected true / false" : "expected an integer");
+        }
+        const int64_t lo = p.prim == Prim::PackedInt ? -(int64_t{1} << (p.bitWidth - 1)) : 0;
+        const int64_t hi = p.prim == Prim::PackedInt ? (int64_t{1} << (p.bitWidth - 1)) - 1 : static_cast<int64_t>(mask);
+        if (i < lo || i > hi) return Fail(err, std::to_string(i) + " does not fit " + std::to_string(p.bitWidth) + " bits");
+        raw = (raw & ~(mask << p.bitLo)) | ((static_cast<uint32_t>(i) & mask) << p.bitLo);
+        PutLE(raw, p.size, out);
+        return true;
+    }
     double d = 0;
     auto needNumber = [&]() { return ToDouble(in, &d) || Fail(err, "expected a number"); };
     auto putText = [&](bool zero) {
@@ -987,6 +1354,32 @@ bool EncodeLeaf(const Pattern& p, const Value& in, const uint8_t* cur, size_t cu
             if (!needNumber()) return false;
             out->push_back(d != 0 ? 1 : 0);
             return true;
+        case Prim::Bool32:
+            if (!needNumber()) return false;
+            PutLE(d != 0 ? 1 : 0, 4, out);
+            return true;
+        case Prim::U64: {
+            uint64_t u;
+            if (in.kind() == Value::Kind::Int) {
+                if (in.AsInt() < 0) return Fail(err, "a uint64 is not negative");
+                u = static_cast<uint64_t>(in.AsInt());
+            } else if (in.IsString()) {
+                const std::string& s = in.AsString();
+                char* end = nullptr;
+                if (s.empty() || s[0] == '-') return Fail(err, "expected an unsigned integer");
+                errno = 0;
+                u = strtoull(s.c_str(), &end, 0);
+                if (*end || errno == ERANGE) return Fail(err, "expected an unsigned integer");
+            } else {
+                return Fail(err, "expected an integer");
+            }
+            PutLE(u, 8, out);
+            return true;
+        }
+        case Prim::PackedUint:
+        case Prim::PackedInt:
+        case Prim::PackedBool:
+            return Fail(err, "a packed member");  // handled above
         case Prim::HexU8: return PutInt(in, 1, false, out, err);
         case Prim::EmptyMarker: return true;
         case Prim::Lstring:
@@ -1161,7 +1554,7 @@ void RecordLeaf(const Pattern& p, uint32_t site, const uint8_t* start, size_t n,
     std::string err;
     std::vector<uint8_t> tmp;
     auto rawMatches = [&] { return tmp.size() == n && (n == 0 || memcmp(tmp.data(), start, n) == 0); };
-    if (p.type == PType::Bitfield) {
+    if (p.type == PType::Bitfield || p.type == PType::Packed) {  // bits no name or member covers
         if (!EncodeLeaf(p, v, nullptr, 0, localized, &tmp, &err) || !rawMatches())
             AddEvent(rec, site, FieldEventKind::LeafRaw, Slice(start, n));
         return;
@@ -1345,7 +1738,7 @@ bool Encode(const Pattern& p, const Value& v, Encoder& e, Scope& scope) {
             bool labeled = false;
             int yielding = 0;
             for (const auto& item : p.items) {
-                if (item.second) labeled = true;
+                if (item.second || Spliced(item)) labeled = true;
                 if (item.first->type != PType::Skip) ++yielding;
             }
             const bool single = !labeled && p.unwrap && yielding == 1;
@@ -1355,6 +1748,16 @@ bool Encode(const Pattern& p, const Value& v, Encoder& e, Scope& scope) {
             static const Value kNull;
             for (const auto& item : p.items) {
                 const Value* child = &kNull;
+                if (Spliced(item)) {  // its members are this structure's: it picks them out by name
+                    Value members = Value::Map();
+                    if (v.kind() == Value::Kind::Map) {
+                        for (const auto& mi : item.first->items)
+                            if (const Value* f = v.Find(*mi.second)) members.Set(*mi.second, *f);
+                    }
+                    Encode(*item.first, members, e, scope);
+                    i += item.first->items.size();
+                    continue;
+                }
                 if (single) {
                     child = &v;
                 } else if (labeled && v.kind() == Value::Kind::Map) {
@@ -1397,8 +1800,7 @@ bool Encode(const Pattern& p, const Value& v, Encoder& e, Scope& scope) {
                     if (!on.ToInt(&i)) EncFail("union mask on a value that is not an integer");
                     on = Value::Int(i & *p.mask);
                 }
-                auto it = p.cases.find(on.LookupKey());
-                const Pattern* arm = it != p.cases.end() ? it->second.get() : p.deflt.get();
+                const Pattern* arm = PickCase(p, on);
                 if (!arm) EncFail("union has no arm for " + on.LookupKey());
                 return Encode(*arm, v, e, scope);
             }
@@ -1409,15 +1811,9 @@ bool Encode(const Pattern& p, const Value& v, Encoder& e, Scope& scope) {
             e.Advance(peekSite);
             const int width = p.on == "$_peek_u8" ? 1 : p.on == "$_peek_u16" ? 2 : 4;
             std::vector<const Pattern*> arms;
-            std::vector<const std::string*> keys;
-            for (const auto& c : p.cases) {
-                arms.push_back(c.second.get());
-                keys.push_back(&c.first);
-            }
-            if (p.deflt) {
-                arms.push_back(p.deflt.get());
-                keys.push_back(nullptr);
-            }
+            for (const auto& c : p.cases) arms.push_back(c.second.get());
+            for (const auto& r : p.ranges) arms.push_back(std::get<2>(r).get());
+            if (p.deflt) arms.push_back(p.deflt.get());
             std::string firstFailure;
             const size_t startSize = out.size();
             const size_t startNext = e.next;
@@ -1436,8 +1832,7 @@ bool Encode(const Pattern& p, const Value& v, Encoder& e, Scope& scope) {
                     Cursor c{out.data(), startSize, out.size()};
                     int64_t got = c.ReadUint(width);
                     if (p.mask) got &= *p.mask;
-                    const std::string key = std::to_string(got);
-                    ok = keys[a] ? *keys[a] == key : p.cases.find(key) == p.cases.end();
+                    ok = PickCase(p, Value::Int(got)) == arms[a];  // its bytes pick this arm
                 }
                 if (ok) return produced;
                 out.resize(startSize);
@@ -1536,6 +1931,27 @@ bool Encode(const Pattern& p, const Value& v, Encoder& e, Scope& scope) {
             }
             return true;
         }
+
+        case PType::Packed: {
+            const uint32_t site = e.site++;
+            size_t start = out.size();
+            if (const FieldEvent* raw = e.Find(site, FieldEventKind::LeafRaw)) {
+                e.Append(raw->data);
+            } else {
+                static const Value kNone = Value::Map();
+                std::string err;
+                std::vector<uint8_t> tmp;
+                if (!EncodeLeaf(p, v.IsNull() ? kNone : v, nullptr, 0, true, &tmp, &err)) EncFail(err);
+                out.insert(out.end(), tmp.begin(), tmp.end());
+            }
+            e.Advance(site);
+            Cursor c{out.data(), start, out.size()};
+            uint32_t raw = c.ReadUint(p.size);
+            if (p.bindAs) scope.Bind(*p.bindAs, Value::Int(raw));
+            for (const auto& item : p.items)
+                if (item.first->bindAs) scope.Bind(*item.first->bindAs, MemberValue(*item.first, raw));
+            return true;
+        }
     }
     return true;
 }
@@ -1559,10 +1975,15 @@ bool EncodeSubrecord(const Pattern& pattern, const Value& value, const DecodeCon
 
 bool LeafIsFormId(const Pattern& p) { return p.type == PType::Prim && p.prim == Prim::Formid; }
 bool LeafIsByteRun(const Pattern& p) { return p.type == PType::Bytes; }
+std::string LeafDisplay(const Pattern& p) { return p.disp; }
 std::string LeafTypeName(const Pattern& p) {
     if (p.type == PType::Bytes) return "bytes";
     if (p.type == PType::Bitfield) return "flags";
+    if (p.type == PType::Packed) return "packed";
     if (p.type != PType::Prim) return "structure";
+    if (p.prim == Prim::PackedUint) return "packed_uint";
+    if (p.prim == Prim::PackedInt) return "packed_int";
+    if (p.prim == Prim::PackedBool) return "packed_bool";
     for (const auto& e : PrimNames())
         if (e.second == p.prim && e.first != "float32_disp_rad2deg") return e.first;
     return "?";
@@ -1571,6 +1992,55 @@ bool PatternIsLeaf(const Pattern& p) { return p.type == PType::Prim || p.type ==
 
 bool PatternIsFormIdList(const Pattern& p) {
     return p.type == PType::Repeat && !p.n && p.nPfx == 0 && p.body && p.body->type == PType::Prim && p.body->prim == Prim::Formid;
+}
+
+bool ValidDisplay(const std::string& disp, std::string* why) {
+    Pattern p;
+    return ParseDisplay(disp, &p.dispSteps, &p.dispIfField, &p.dispIf, why);
+}
+
+bool ApplyDisplay(const std::string& disp, const Value& raw, const std::function<const Value*(const std::string&)>& sibling,
+                  Value* out) {
+    *out = raw;
+    Pattern p;
+    if (!ParseDisplay(disp, &p.dispSteps, &p.dispIfField, &p.dispIf, nullptr)) return false;
+    if (!p.dispIfField.empty()) {
+        const Value* s = sibling ? sibling(p.dispIfField) : nullptr;
+        int64_t sv;
+        if (!s || !s->ToInt(&sv) || std::find(p.dispIf.begin(), p.dispIf.end(), sv) == p.dispIf.end()) return false;
+    }
+    return DisplayNumber(p, raw, out);
+}
+
+// ---- record context -----------------------------------------------------------
+
+RecordContext::RecordContext(const std::string& rt, int64_t formVersion, bool localized) {
+    ctx_.rt = rt;
+    ctx_.formVersion = formVersion;
+    ctx_.localized = localized;
+}
+
+const DecodeContext& RecordContext::Begin(const std::string& fs) {
+    if (!pending_.empty()) ctx_.prior += pending_;
+    pending_ = fs.size() == 4 ? fs : (fs + "    ").substr(0, 4);
+    ctx_.fsig = fs;
+    if (ctx_.rt == "PERK") {
+        if (fs == "PRKE") lastEpft_ = 0;
+        ctx_.epft = lastEpft_;
+    }
+    return ctx_;
+}
+
+void RecordContext::Seen(const uint8_t* data, size_t size) {
+    const std::string& fs = ctx_.fsig;
+    if (ctx_.rt == "PERK" && fs == "EPFT" && size) {
+        lastEpft_ = data[0];
+        ctx_.epft = lastEpft_;
+    }
+    if (ctx_.rt == "GMST" && fs == "EDID" && size) ctx_.edidPrefix = std::string(1, static_cast<char>(tolower(data[0])));
+    if (ctx_.rt == "PACK" && fs == "ANAM") {
+        ctx_.lastAnam.assign(reinterpret_cast<const char*>(data), strnlen(reinterpret_cast<const char*>(data), size));
+    }
 }
 
 bool PatternCatalog::Load(const std::string& jsonText, std::string* error) {
@@ -1690,6 +2160,7 @@ Shape Leaf(K k) {
 Shape Merge(const Shape& a, const Shape& b) {
     if (a.kind == b.kind) {
         Shape m = a;
+        if (a.disp != b.disp) m.disp.clear();
         if (a.kind == K::Map) {
             for (const auto& f : b.fields) {
                 auto it = std::find_if(m.fields.begin(), m.fields.end(),
@@ -1711,11 +2182,21 @@ Shape Merge(const Shape& a, const Shape& b) {
     return Leaf(K::Unknown);
 }
 
+std::optional<Shape> WalkLeaf(const Pattern& p);
+
 // nullopt = a skip, which an enclosing seq drops (as Exec does).
 std::optional<Shape> Walk(const Pattern& p) {
+    std::optional<Shape> s = WalkLeaf(p);
+    if (s && p.type == PType::Prim) s->disp = p.disp;
+    return s;
+}
+
+std::optional<Shape> WalkLeaf(const Pattern& p) {
     switch (p.type) {
         case PType::Prim:
             switch (p.prim) {
+                case Prim::Bool32: case Prim::PackedBool: return Leaf(K::Bool);
+                case Prim::U64: case Prim::PackedUint: case Prim::PackedInt: return Leaf(K::Int);
                 case Prim::U8: case Prim::U16: case Prim::U32: case Prim::I8: case Prim::I16: case Prim::I32:
                 case Prim::FloatColor255:
                     return Leaf(K::Int);
@@ -1745,6 +2226,11 @@ std::optional<Shape> Walk(const Pattern& p) {
             std::vector<std::pair<Shape, const std::optional<std::string>*>> items;
             bool labeled = false;
             for (const auto& item : p.items) {
+                if (Spliced(item)) {  // the members join this structure
+                    for (const auto& mi : item.first->items) items.emplace_back(*Walk(*mi.first), &mi.second);
+                    labeled = true;
+                    continue;
+                }
                 std::optional<Shape> s = Walk(*item.first);
                 if (!s) continue;
                 items.emplace_back(std::move(*s), &item.second);
@@ -1771,6 +2257,7 @@ std::optional<Shape> Walk(const Pattern& p) {
                 else m = m ? Merge(*m, *s) : *s;
             };
             for (const auto& c : p.cases) add(*c.second);
+            for (const auto& r : p.ranges) add(*std::get<2>(r));
             if (p.deflt) add(*p.deflt);
             if (!m && anySkip) return std::nullopt;
             return m ? *m : Leaf(K::Unknown);
@@ -1783,6 +2270,11 @@ std::optional<Shape> Walk(const Pattern& p) {
         case PType::Skip: return std::nullopt;
         case PType::Bytes: return Leaf(K::Bytes);
         case PType::Bitfield: return Leaf(K::Flags);
+        case PType::Packed: {
+            Shape s = Leaf(K::Map);
+            for (const auto& mi : p.items) s.fields.emplace_back(*mi.second, *Walk(*mi.first));
+            return s;
+        }
     }
     return Leaf(K::Unknown);
 }

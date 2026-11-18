@@ -491,22 +491,14 @@ bool Rebuilder::Build(const PluginRow& plugin, Bytes* out, std::string* error) {
 
         std::map<std::string, int> sigOccurrence;
         std::map<std::string, std::vector<Cell>> overflowOf;
-        DecodeContext ctx;
-        ctx.rt = sig;
-        ctx.formVersion = d & 0xFFFF;
-        ctx.localized = plugin.localized;
-        int64_t lastEpft = 0;
+        RecordContext rc(sig, d & 0xFFFF, plugin.localized);
         std::set<const SubrecordDef*> seenDefs;
         const Pattern* pat = nullptr;
         for (size_t f = 0; f < fields.size() && fail.empty(); ++f) {
             const std::string& fs = fields[f];
             const FieldExtras& fx = extras[f];
             int occurrence = sigOccurrence[fs]++;
-            ctx.fsig = fs;
-            if (sig == "PERK") {
-                if (fs == "PRKE") lastEpft = 0;
-                ctx.epft = lastEpft;
-            }
+            const DecodeContext& ctx = rc.Begin(fs);  // its bytes are known once it is encoded: Seen() below
             Bytes data;
             auto rawIt = rawByIdx.find(static_cast<int64_t>(f));
             if (rawIt != rawByIdx.end()) {
@@ -575,15 +567,7 @@ bool Rebuilder::Build(const PluginRow& plugin, Bytes* out, std::string* error) {
                 }
                 data.insert(data.end(), fx.tail.begin(), fx.tail.end());
             }
-            if (sig == "PERK" && fs == "EPFT" && !data.empty()) {
-                lastEpft = data[0];
-                ctx.epft = lastEpft;
-            }
-            if (sig == "GMST" && fs == "EDID" && !data.empty())
-                ctx.edidPrefix = std::string(1, static_cast<char>(tolower(data[0])));
-            if (sig == "PACK" && fs == "ANAM")
-                ctx.lastAnam.assign(reinterpret_cast<const char*>(data.data()),
-                                    strnlen(reinterpret_cast<const char*>(data.data()), data.size()));
+            rc.Seen(data.data(), data.size());
             const bool viaXxxx = data.size() > 0xFFFF || fx.xxxxOdd;
             if (viaXxxx) {
                 body.insert(body.end(), {'X', 'X', 'X', 'X'});

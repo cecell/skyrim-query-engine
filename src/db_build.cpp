@@ -31,7 +31,8 @@
 namespace skqe {
 namespace {
 
-constexpr int kSchemaVersion = 13;  // 13: field types corrected (columns retyped, padding as bytes, repeating fields as
+constexpr int kSchemaVersion = 14;  // 14: st_columns.disp_transform (the catalog's display transforms)
+                                    // 13: field types corrected (columns retyped, padding as bytes, repeating fields as
                                     // child tables, new value and flag lists)
                                     // 12: tables / columns of the catalogue's new FormID fields (scol_onam, scpt_scro, flor.knam ...)
                                     // 11: NPC_ tables keep the 4th character (npc_, npc__snam); skqe_version; st_record_types
@@ -907,6 +908,9 @@ CREATE TABLE st_columns(
   notes       TEXT,
   flag_kind   TEXT,  -- the ut_flag_kinds entry naming this column's bits
   enum_kind   TEXT,  -- the ut_enum_kinds entry naming this column's values
+  disp_transform TEXT,  -- how the Creation Kit shows the stored number: steps left to right ("x255", "/24",
+                        -- "+46", "1/x" = reciprocal), then "if:<field>=v,v" = only when that field of the same
+                        -- structure holds one of those values (skqe export --display applies them)
   PRIMARY KEY(table_name, column_name)
 ) WITHOUT ROWID;
 
@@ -2128,7 +2132,7 @@ int BuildDb(const BuildOptions& opt, std::string* error) {
 
         // The data dictionary.
         Stmt insT{db.Prepare("INSERT INTO st_tables VALUES(?,?,?,?,?,?)", error)};
-        Stmt insC{db.Prepare("INSERT INTO st_columns VALUES(?,?,?,?,?,?,?,?,?,?,NULL,NULL)", error)};
+        Stmt insC{db.Prepare("INSERT INTO st_columns VALUES(?,?,?,?,?,?,?,?,?,?,NULL,NULL,?)", error)};
         if (!insT.st || !insC.st) return 1;
         for (const auto& ct : kCoreTables)
             insT.Text(1, ct[0]).Text(2, "core").Null(3).Null(4).Null(5).Text(6, ct[1]).Run();
@@ -2137,7 +2141,7 @@ int BuildDb(const BuildOptions& opt, std::string* error) {
         for (const auto& rt : kReferenceTables)
             insT.Text(1, rt[0]).Text(2, "reference").Null(3).Null(4).Null(5).Text(6, rt[1]).Run();
         if (!db.Exec("INSERT INTO st_columns SELECT m.table_name, p.name, p.cid, p.type, NULL, NULL, NULL, NULL, NULL, NULL, "
-                     "NULL, NULL "
+                     "NULL, NULL, NULL "
                      "FROM st_tables m, pragma_table_info(m.table_name) p;"
                      "UPDATE st_columns SET notes = '" + std::string(kBlobNote) + "' "
                      "WHERE table_name = 'subrecord_raw' AND column_name = 'bytes'",
@@ -2155,7 +2159,7 @@ int BuildDb(const BuildOptions& opt, std::string* error) {
                 insC.Text(1, t.name).Text(2, name).Int(3, pos++).Text(4, "INTEGER").Text(5, "key").Null(6).Null(7);
                 if (refers) insC.Text(8, refers);
                 else insC.Null(8);
-                insC.Text(9, desc).Null(10).Run();
+                insC.Text(9, desc).Null(10).Null(11).Run();
             };
             key("form_key", "forms.form_key", "the form (owner plugin_no * 16777216 + object ID)");
             key("plugin_no", "plugins.plugin_no", "the plugin this occurrence is recorded in");
@@ -2173,6 +2177,8 @@ int BuildDb(const BuildOptions& opt, std::string* error) {
                 else insC.Text(9, display);
                 if (c.kind == "bytes") insC.Text(10, kBlobNote);
                 else insC.Null(10);
+                if (c.disp.empty()) insC.Null(11);
+                else insC.Text(11, c.disp);
                 insC.Run();
             }
             if (tes4FormVersion && t.name == "tes4") {
@@ -2180,6 +2186,7 @@ int BuildDb(const BuildOptions& opt, std::string* error) {
                     .Text(7, "Record Header.form_version").Null(8)
                     .Text(9, "the plugin's form version, from its TES4 record header: 44 = saved by an SE tool, 43 = LE")
                     .Null(10)
+                    .Null(11)
                     .Run();
             }
         }

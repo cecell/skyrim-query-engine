@@ -328,11 +328,8 @@ std::vector<Field> Plugin::Fields(const Record& r, const FormIdMap* formIds, con
         if (layout) layout->inflateFailed = true;
         return out;
     }
-    DecodeContext ctx;
-    ctx.rt = r.type;
-    ctx.formVersion = r.formVersion;
-    ctx.localized = localized_;
-    int64_t lastEpft = 0;
+    RecordContext rc(r.type, r.formVersion, localized_);
+    rc.ctx().display = display_ && !layout;  // a displayed value need not give its bytes back
     uint32_t big = 0;
     bool haveBig = false;
     std::string xxxxData;
@@ -362,13 +359,7 @@ std::vector<Field> Plugin::Fields(const Record& r, const FormIdMap* formIds, con
             tailStart = fieldStart;
             continue;
         }
-        if (r.type == "PERK") {
-            if (fs == "PRKE") lastEpft = 0;
-            else if (fs == "EPFT" && len) lastEpft = data[0];
-            ctx.epft = lastEpft;
-        }
-        if (r.type == "GMST" && fs == "EDID" && len) ctx.edidPrefix = std::string(1, static_cast<char>(tolower(data[0])));
-        if (r.type == "PACK" && fs == "ANAM") ctx.lastAnam.assign(reinterpret_cast<const char*>(data), strnlen(reinterpret_cast<const char*>(data), len));
+        const DecodeContext& ctx = rc.Next(fs, data, len);
         if (wanted && !(*wanted)(fs)) continue;
         Field f;
         f.sig = fs;
@@ -380,7 +371,6 @@ std::vector<Field> Plugin::Fields(const Record& r, const FormIdMap* formIds, con
             if (xxxx && xxxxData.size() != 4) flay.xxxxData = xxxxData;
         }
         if (const Pattern* pat = catalog_->Find(r.type, fs)) {
-            ctx.fsig = fs;
             try {
                 f.value = layout ? CaptureSubrecord(*pat, data, len, ctx, *canon, &flay.cap)
                                  : DecodeSubrecord(*pat, data, len, ctx);

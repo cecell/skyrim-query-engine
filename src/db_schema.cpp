@@ -98,8 +98,8 @@ struct Columns {
                 }
                 if (s.fields.empty()) Add(name, "", "any", path, steps);
                 break;
-            case K::Int: Add(name, "INTEGER", "int", path, steps); break;
-            case K::Real: Add(name, "REAL", "real", path, steps); break;
+            case K::Int: Add(name, "INTEGER", "int", path, steps); out->back().disp = s.disp; break;
+            case K::Real: Add(name, "REAL", "real", path, steps); out->back().disp = s.disp; break;
             case K::Text: Add(name, "TEXT", "text", path, steps); break;
             case K::Bool: Add(name, "INTEGER", "bool", path, steps); break;
             case K::FormId: Add(name, "INTEGER", "formid", path, steps); break;

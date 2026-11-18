@@ -31,6 +31,7 @@ struct ColumnDef {
     std::string kind;     // int real text bool formid lstring marker flags bytes json any
     std::string path;     // skqe export path: "DATA.damage", "SNAM.Faction"
     std::vector<PathStep> steps;  // from the subrecord's value (or the list element)
+    std::string disp;     // the catalog's display transform for the leaf ("x255", "1/x", ...), or ""
 };
 
 struct TableDef {

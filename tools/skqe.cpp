@@ -625,6 +625,11 @@ is one list, and each row also says "plugin" (a leading plugin column in CSV).
                             "CTDA":{"func_idx":59,"function":"GetStageDone",
                                     "run_on":0,"run_on_label":"Subject",...}
                           The same links build-db stores in st_columns.
+  --display               numbers as the Creation Kit shows them, where the
+                          catalog gives a field a display transform ("disp",
+                          build-db's st_columns.disp_transform): a colour
+                          channel x255, a frequency as its period (1/x), a
+                          time /24, ... Without it every value is as stored.
   --psv                   the same as --csv, separated by | instead of commas.
                           Text with a |, a " or a line break is quoted, the
                           standard way. For long text such as book pages.
@@ -1593,6 +1598,7 @@ struct Labels {
     }
 };
 const Labels* gLabels = nullptr;  // set by export --labels
+bool gDisplay = false;            // set by export --display
 
 // One exported record: form, type, in, deleted, fields.
 void RowJson(const Plugin& plugin, const Record& r, const std::vector<FieldSpec>& specs, Value* obj) {
@@ -1796,6 +1802,7 @@ int ExportLoadOrder(const LoadOrderExport& req, const PatternCatalog& cat, std::
             path += WidenUtf8(names[i]);
             std::string openErr;
             auto plugin = Plugin::Open(path, cat, &openErr);
+            if (plugin) plugin->SetDisplay(gDisplay);
             shownOf[i] = names[i];
             if (!plugin) {
                 std::lock_guard<std::mutex> lock(errMutex);
@@ -1987,6 +1994,7 @@ int ExportCommand(int argc, wchar_t** argv) {
         else if (a == "--request") next(&requestPath);
         else if (a == "--form-file") next(&formFile);
         else if (a == "--labels") labels = true;
+        else if (a == "--display") gDisplay = true;
         else if (a == "--conflicts") conflicts = LoadOrderExport::Conflicts::Values;
         else if (a == "--conflict-summary") conflicts = LoadOrderExport::Conflicts::Summary;
         else if (a == "--limit") next(&limitText);
@@ -2235,6 +2243,7 @@ int ExportCommand(int argc, wchar_t** argv) {
             status = 1;
             continue;
         }
+        plugin->SetDisplay(gDisplay);
         const std::string shown = Utf8(path.substr(path.find_last_of(L"\\/") + 1));
         std::vector<const Record*> recs;
         if (!target.forms.empty()) {

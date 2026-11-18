@@ -41,6 +41,35 @@ struct DecodeContext {
     std::optional<int64_t> epft;  // PERK only: first byte of the last EPFT
     std::string edidPrefix;       // GMST only: first letter of the EDID, lower case
     std::string lastAnam;         // PACK only: text of the ANAM before this subrecord
+    // The signatures of the record's subrecords before this one, in file order,
+    // 4 characters each (XXXX size markers left out): $@PREV and $@LAST:A,B read it.
+    std::string prior;
+    // Apply each leaf's display transform ("disp") to the value. Off for every
+    // reader that writes or compares: a displayed value need not give the bytes back.
+    bool display = false;
+};
+
+// Keeps a DecodeContext while a record's subrecords are walked in file order, so
+// every reader picks union arms the same way. Next() before decoding a subrecord
+// (its bytes known); an encoder, which knows the bytes only afterwards, calls
+// Begin() before and Seen() after.
+class RecordContext {
+public:
+    RecordContext(const std::string& rt, int64_t formVersion, bool localized);
+    const DecodeContext& Next(const std::string& fs, const uint8_t* data, size_t size) {
+        Begin(fs);
+        Seen(data, size);
+        return ctx_;
+    }
+    const DecodeContext& Begin(const std::string& fs);
+    void Seen(const uint8_t* data, size_t size);
+    const DecodeContext& ctx() const { return ctx_; }
+    DecodeContext& ctx() { return ctx_; }
+
+private:
+    DecodeContext ctx_;
+    std::string pending_;  // the subrecord Begin named, added to `prior` at the next Begin
+    int64_t lastEpft_ = 0;
 };
 
 // Compiles a pattern from its JSON form. Throws PatternError on a bad shape.
@@ -123,7 +152,19 @@ bool EncodeLeaf(const Pattern& leaf, const Value& input, const uint8_t* cur, siz
 bool LeafIsFormId(const Pattern& leaf);
 bool LeafIsByteRun(const Pattern& leaf);
 // The leaf's type, as the catalog names it: "uint32", "formid", "flags", "bytes"...
+// A member of a packed integer is "packed_uint", "packed_int" or "packed_bool";
+// its leaf covers the whole integer and EncodeLeaf changes only its bits.
 std::string LeafTypeName(const Pattern& leaf);
+// The leaf's display transform ("x255", "1/x", "/24 if:type=1,3", ...), or "".
+std::string LeafDisplay(const Pattern& leaf);
+// A display transform applied to a raw number. `sibling` looks up another
+// member of the same structure by name (for an "if:" condition); it may be
+// null. False when the transform does not apply (the condition fails, or the
+// value is not a number): *out is then the raw value.
+bool ApplyDisplay(const std::string& disp, const Value& raw, const std::function<const Value*(const std::string&)>& sibling,
+                  Value* out);
+// The transform text is well formed (what the catalog loader checks).
+bool ValidDisplay(const std::string& disp, std::string* why);
 // The pattern is one value, not a structure: a whole subrecord can be encoded from it.
 bool PatternIsLeaf(const Pattern& pattern);
 // The pattern is a list of FormIDs and nothing else, as long as the subrecord: no fixed count, no count prefix.
@@ -148,6 +189,7 @@ struct Shape {
     Kind kind = Kind::Unknown;
     std::vector<std::pair<std::string, Shape>> fields;
     std::vector<Shape> elem;
+    std::string disp;  // a leaf's display transform, or "" (arms of a union that disagree: "")
 };
 Shape ShapeOf(const Pattern& pattern);
 
