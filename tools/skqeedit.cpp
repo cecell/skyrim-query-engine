@@ -1465,7 +1465,7 @@ was not asked to change as it was.
       change-formid, delete-record, remove-override, add-master,
       remove-master, clean-masters, sort-masters, set-flags, move-ref,
       set-form-version, set-header, rebuild-onam, apply-map, compact-light,
-      renumber.
+      renumber, upgrade-le.
       --data names the folder with the masters' files: add-master, sort-masters
       and copy-as-override place masters by the load order rules (the masters
       group first, every master before its dependents). --load-order orders the
@@ -1619,7 +1619,8 @@ int wmain(int argc, wchar_t** argv) {
                               L"copy-as-override", L"delete-record", L"add-master", L"remove-master", L"clean-masters", L"sort-masters",
                               L"rebuild-onam",
                               L"set-flags", L"move-ref", L"set-form-version", L"set-header", L"apply-map", L"compact-light",
-                              L"renumber", L"copy-as-new", L"duplicate", L"change-formid", L"remove-override"}) {
+                              L"renumber", L"copy-as-new", L"duplicate", L"change-formid", L"remove-override",
+                              L"upgrade-le"}) {
         if (cmd == op) return CmdOneOp(cmd, args);
     }
     fprintf(stderr, "unknown command: %ls (try: skqeedit help)\n", cmd.c_str());

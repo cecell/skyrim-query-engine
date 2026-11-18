@@ -2,6 +2,7 @@
 
 #include <windows.h>
 
+#include "edit/upgrade_le.h"
 #include "plugin.h"
 #include "pattern_value.h"
 
@@ -932,7 +933,7 @@ struct Editor::Impl {
         if (!pat) return Fail("no_pattern", rt + "." + SigText(sig) + " has no pattern: give raw bytes");
         Value input = *val;
         if (!ResolveInput(*pat, &input)) return false;
-        if (!CheckFormTarget(rt, sig, "", *pat, input, *val)) return false;
+        if (!CheckFormTarget(rt, sig, "", *pat, input, *val, BoolOr(op, "force", false))) return false;
         std::string err;
         if (!PatternIsLeaf(*pat)) return Fail("not_a_leaf", rt + "." + SigText(sig) + " has a structure: give raw bytes");
         if (!EncodeLeaf(*pat, input, nullptr, 0, e.localized_, out, &err)) return Fail("bad_value", err);
@@ -1134,7 +1135,7 @@ struct Editor::Impl {
         }
         Value input = *asked;
         if (!ResolveInput(*leaf->pattern, &input)) return false;
-        if (!CheckFormTarget(rt, fp.sig, leaf->path, *leaf->pattern, input, *val)) return false;
+        if (!CheckFormTarget(rt, fp.sig, leaf->path, *leaf->pattern, input, *val, force)) return false;
         if (rt == "WRLD" && SigIs(fp.sig, "WNAM") && LeafIsFormId(*leaf->pattern)) {
             int64_t v;
             if (input.ToInt(&v) && v && !CheckWorldParent(stored, static_cast<uint32_t>(v))) return false;
@@ -1531,15 +1532,24 @@ struct Editor::Impl {
         return true;
     }
 
-    // set / add-sub of one FormID value. NULL and raw: bytes are not looked up; nor is an index past the master
-    // list, which names no file.
+    // set / add-sub of one FormID value. NULL and raw: bytes are not looked up. An index past the master list
+    // names no file: what such a FormID means is not decided (the game and the Creation Kit read it as the
+    // plugin's own), so it is refused (index_past_masters, as add-item refuses it), unless force writes it as given.
     bool CheckFormTarget(const std::string& rt, const Sig& sig, const std::string& leafPath, const Pattern& leaf,
-                         const Value& input, const Value& asked) {
+                         const Value& input, const Value& asked, bool force = false) {
         if (!LeafIsFormId(leaf)) return true;
         int64_t v;
         if (!input.ToInt(&v) || v == 0) return true;
         uint32_t stored = static_cast<uint32_t>(v);
-        if (stored >> 24 > SelfIndex()) return true;
+        if (stored >> 24 > SelfIndex()) {
+            std::string text = asked.IsString() ? asked.AsString() : JsonOf(asked);
+            if (!force) {
+                return Fail("index_past_masters", text + ": its index " + Hex6(stored >> 24).substr(4) + " is past the master list (" + std::to_string(SelfIndex()) +
+                                                      " masters); give the owner's name, or force to write it as given");
+            }
+            Warn(text + ": index past the master list, written as given (force)");
+            return true;
+        }
         std::string fieldName = rt + "." + SigText(sig) + (leafPath.empty() ? "" : leafPath[0] == '[' ? leafPath : "." + leafPath);
         return CheckFormExists(stored, FieldItemTypes(rt, sig, leafPath), fieldName, asked.IsString() ? asked.AsString() : JsonOf(asked));
     }
@@ -5645,6 +5655,39 @@ struct Editor::Impl {
         return true;
     }
 
+    // --- upgrade-le ---------------------------------------------------------
+
+    bool OpUpgradeLe(const Value& op) {
+        LeUpgradeOptions o;
+        o.ckDrops = BoolOr(op, "ck_drops", false);
+        o.keepOrder = BoolOr(op, "keep_order", false);
+        o.dataDir = DataDir(op);
+        LeUpgradeResult r;
+        std::string err;
+        if (!UpgradeLe(doc, cat, e.data_->order, o, &r, &err)) return Fail(r.errorCode.empty() ? "upgrade_refused" : r.errorCode.c_str(), err);
+        e.LoadHeaderFacts();
+        // Masters of masters, placed by the load order rules as the Creation Kit inserts them.
+        for (const auto& m : r.addMasters) {
+            if (!AddMaster(m, true, o.dataDir, false)) return false;
+            r.applied["master_of_master_added"].count++;
+            r.applied["master_of_master_added"].examples.push_back(m);
+            for (const auto& p : res.possibleMisses) Warn("after adding " + m + ": " + p);
+            res.possibleMisses.clear();
+        }
+        if (!r.addMasters.empty() && !RefreshHedr()) return false;
+        auto list = [](const LeUpgradeRule& rule) {
+            std::string ex;
+            for (const auto& x : rule.examples) ex += (ex.empty() ? "" : "; ") + x;
+            return ex;
+        };
+        for (const auto& [name, rule] : r.applied) Changed(doc.name(), "upgrade-le", name, list(rule), std::to_string(rule.count));
+        for (const auto& [name, rule] : r.notDone) {
+            Warn("not done: " + name + " (" + std::to_string(rule.count) + "): " + list(rule));
+        }
+        for (const auto& w : r.warnings) Warn(w);
+        return true;
+    }
+
     bool Dispatch(const Value& op) {
         if (op.kind() != Value::Kind::Map) return Fail("bad_op", "an op is a JSON object");
         const std::string& name = StrOr(op, "op", "");
@@ -5672,6 +5715,7 @@ struct Editor::Impl {
         if (name == "duplicate") return OpDuplicate(op);
         if (name == "change-formid") return OpChangeFormId(op);
         if (name == "remove-override") return OpRemoveOverride(op);
+        if (name == "upgrade-le") return OpUpgradeLe(op);
         return Fail("unknown_op", "no op named " + name);
     }
 };
@@ -6378,6 +6422,24 @@ const char* OpHelp() {
       reference (REFR, ACHR and the other placed types), LAND and NAVM,
       deleted ones included, sorted. Only for a plugin that keeps ONAM or is a
       master (ESM flag, .esm or .esl; the game reads it only from masters).
+  {"op":"upgrade-le"[,"ck_drops":true][,"keep_order":true][,"data":"<folder>"]}
+      A Skyrim LE plugin (HEDR 0.94, records at form 43 or 40) converted to SE's
+      form 44 as the Creation Kit converts it on save; anything else is refused
+      (not_le). Every converted record at form 44 (one whose layout is not
+      converted keeps its version and is listed), HEDR 1.71, SE layouts (BODT to BOD2, CRDT, STAT/WRLD/AMMO/WATR sizes), the
+      SE fields the Creation Kit adds, values SE reads otherwise (DIAL subtype,
+      BOOK type, QUST version byte (an override's only with its master loaded),
+      negative Z rotation, LAND opacity steps), unused bytes zeroed, FormIDs
+      whose index is past the master list made the plugin's own everywhere
+      (refused as duplicate_form if two records would get one FormID), lists the Creation Kit reverses reversed (keep_order keeps
+      them). With the masters (data or --data): master names in their file's
+      case, masters of masters added, override checks. Bytes where the Creation
+      Kit writes leftover memory are written as zero. What it would also drop
+      (deleted own records, references to missing or deleted bases, overrides
+      of another type, LAND of worlds using their parent's land, a sixth LAND
+      layer's alpha, REFR.XPTL) is listed and
+      kept unless ck_drops; template refreshes, NAVI and navmesh grids are
+      listed, never done. Changes list each rule with its count.
   {"op":"apply-map","map":"X.esp.json"[,"target":"X.esp"][,"target_file":"<path>"]
                       [,"force-identity":true][,"force-possible":true]}
       A FormID map document (.json or .csv: old_id,new_id per record, from a

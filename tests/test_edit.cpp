@@ -2777,6 +2777,13 @@ void TestRebuildEncode() {
     check("WEAP", "FULL", {0x21, 0x43, 0x65, 0x87}, true);
 }
 
+// --- upgrade-le --------------------------------------------------------------
+
+Bytes F32Bytes(float f) {
+    Bytes b(4);
+    std::memcpy(b.data(), &f, 4);
+    return b;
+}
 // ---- lists, counts and items of several subrecords ------------------------------
 
 Bytes U32Bytes(uint32_t v) {
@@ -3419,8 +3426,16 @@ void TestSetFormIdChecks() {
     Bytes cnto = Join({U32Bytes(0x00000905), U32Bytes(1)});
     Bytes in = OneRecord("WEAP", Join({Sub("EDID", Str("Sword")), Sub("ETYP", U32Bytes(0x00000903)), Sub("DATA", Bytes{25, 0, 0, 0, 0, 0, 0x40, 0x40, 7, 0})}));
     Fixture f(in);
+    // A stored FormID whose index is past the master list (05 with one master) names no file: refused, as add-item
+    // refuses it; force writes it as given.
+    OpResult r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"ETYP","value":83888387})"));
+    CHECK(!r.ok && r.code == "index_past_masters");
+    CHECK(Same(f.Out(), in));
+    r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"ETYP","value":83888387,"force":true})"));
+    CHECK(r.ok && HasWarning(r, "past the master list"));
+    CHECK(f.ed->Undo());
     // Own forms are checked always.
-    OpResult r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"ETYP","value":"Test.esp:000ABC"})"));
+    r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"ETYP","value":"Test.esp:000ABC"})"));
     CHECK(!r.ok && r.code == "form_missing");
     r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"ETYP","value":"Test.esp:000800"})"));
     CHECK(!r.ok && r.code == "wrong_type");
@@ -4417,6 +4432,478 @@ void TestOnamUnsorted() {
     CHECK(HasWarning(r, "not sorted"));
 }
 
+float F32At(const Bytes& b, size_t off) {
+    float f;
+    std::memcpy(&f, b.data() + off, 4);
+    return f;
+}
+// An LE plugin: HEDR 0.94, records at form 43, masters as given.
+Bytes LePlugin(const std::vector<std::string>& masters, const Bytes& groups, const Bytes& extraHeader = {},
+               uint32_t next = 0x900) {
+    Bytes tes4 = Sub("HEDR", Hedr(0.94f, 1, next));
+    for (const auto& m : masters) {
+        tes4 = Join({tes4, Sub("MAST", Str(m.c_str())), Sub("DATA", Bytes{0xFA, 0x5F, 0x13, 0, 0, 0, 0, 0})});
+    }
+    tes4 = Join({tes4, extraHeader});
+    return Join({Rec("TES4", 0, 0, tes4, 43), groups});
+}
+
+struct Upgraded {
+    Bytes out;
+    OpResult res;
+    std::unique_ptr<Plugin> plugin;
+    const Record* Rec(uint32_t id) const { return !plugin ? nullptr : id == 0 ? &plugin->header() : plugin->Find(id); }
+    // The nth occurrence of a subrecord of a record, or empty with *found false.
+    Bytes SubOf(uint32_t id, const char* sig, int nth = 0, bool* found = nullptr) const {
+        if (found) *found = false;
+        const Record* r = Rec(id);
+        std::vector<Plugin::RawSub> subs;
+        if (!r || !plugin->RawSubrecords(*r, &subs)) return {};
+        for (auto& s : subs) {
+            if (s.sig == sig && nth-- == 0) {
+                if (found) *found = true;
+                return s.bytes;
+            }
+        }
+        return {};
+    }
+    bool Has(uint32_t id, const char* sig, int nth = 0) const {
+        bool f;
+        SubOf(id, sig, nth, &f);
+        return f;
+    }
+    std::vector<std::string> Sigs(uint32_t id) const {
+        std::vector<std::string> sigs;
+        const Record* r = Rec(id);
+        std::vector<Plugin::RawSub> subs;
+        if (r && plugin->RawSubrecords(*r, &subs))
+            for (auto& s : subs) sigs.push_back(s.sig);
+        return sigs;
+    }
+    uint64_t Count(const char* rule) const {
+        for (const auto& c : res.changes)
+            if (c.what == "upgrade-le" && c.field == rule) return std::stoull(c.after);
+        return 0;
+    }
+    bool Warned(const char* text) const {
+        for (const auto& w : res.warnings)
+            if (w.find(text) != std::string::npos) return true;
+        return false;
+    }
+};
+
+Upgraded Upgrade(const Bytes& in, const char* op = R"({"op":"upgrade-le"})", const char* name = "Test.esp") {
+    Upgraded u;
+    Fixture f(in, name);
+    if (!f.doc) return u;
+    u.res = f.ed->Apply(Op(op));
+    u.out = f.Out();
+    std::string err;
+    u.plugin = Plugin::FromMemory(u.out.data(), u.out.size(), name, g_catalog, &err);
+    return u;
+}
+
+void TestUpgradeHeader() {
+    Bytes weap = Join({Sub("EDID", Str("A"))});
+    Bytes extra = Join({Sub("DATA", Bytes(8, 7)), Sub("SNAM", Bytes{'d', 'e', 's', 'c'})});
+    Bytes in = LePlugin({"Skyrim.esm"}, Group(Label("WEAP"), 0, Rec("WEAP", 0, 0x01000A00, weap, 43)), extra, 0x900);
+    // The stray DATA sits after the master's own DATA, before SNAM: move SNAM out of the way of the test.
+    Upgraded u = Upgrade(in);
+    CHECK(u.res.ok);
+    CHECK(u.plugin != nullptr);
+    if (!u.plugin) return;
+    CHECK(u.plugin->info().version > 1.705f && u.plugin->info().version < 1.715f);
+    CHECK(u.plugin->header().formVersion == 44);
+    CHECK(u.plugin->info().masterSizes.size() == 1 && u.plugin->info().masterSizes[0] == 0);
+    Bytes snam = u.SubOf(0, "SNAM");
+    CHECK(snam.size() == 5 && snam.back() == 0);
+    CHECK(u.Count("header_stray_data_dropped") == 1);
+    CHECK(!u.Has(0, "DATA", 1));
+    // Next object ID raised past the highest own ID; HEDR's count true.
+    CHECK(u.plugin->info().nextObjectId == 0xA01);
+    CHECK(u.plugin->info().numRecords == 2);
+    CHECK(u.Rec(0x01000A00) && u.Rec(0x01000A00)->formVersion == 44);
+    CHECK(u.Warned("no --data"));
+    // The next object ID's high byte is kept as found and only the low 24 bits are compared (the add-record rule):
+    // FF000900 with an own record at 0xA00 becomes FF000A01.
+    Upgraded hi = Upgrade(LePlugin({"Skyrim.esm"}, Group(Label("WEAP"), 0, Rec("WEAP", 0, 0x01000A00, weap, 43)), {}, 0xFF000900));
+    CHECK(hi.res.ok && hi.plugin && hi.plugin->info().nextObjectId == 0xFF000A01);
+}
+
+void TestUpgradeLayouts() {
+    Bytes bodt = {0x80, 0, 0, 0, 0x10, 0x64, 0x73, 0, 1, 0, 0, 0};
+    Bytes armo = Join({Sub("EDID", Str("Arm")), Sub("BODT", bodt), Sub("ETYP", Bytes(4, 0)), Sub("DESC", Bytes(4, 0))});
+    Bytes crdt = {7, 0, 0x17, 0, 0, 0, 0x80, 0x3F, 1, 0x11, 0x18, 0, 0x34, 0x12, 0, 1};
+    Bytes weap = Join({Sub("EDID", Str("W")), Sub("NNAM", Str("")), Sub("CRDT", crdt)});
+    Bytes stat = Join({Sub("EDID", Str("S")), Sub("DNAM", Bytes(8, 1))});
+    Bytes ammo = Join({Sub("EDID", Str("Am")), Sub("DATA", Bytes(16, 0))});
+    Bytes mgef = Join({Sub("EDID", Str("M")), Sub("KSIZ", Bytes(4, 0)), Sub("DATA", Bytes(152, 0))});
+    Bytes ench = Join({Sub("EDID", Str("E")), Sub("OBND", Bytes(12, 0)), Sub("FULL", Str("En"))});
+    Bytes ltex = Join({Sub("EDID", Str("L")), Sub("HNAM", Bytes{1, 2}), Sub("SNAM", Bytes{3})});
+    Bytes book = Join({Sub("EDID", Str("B")), Sub("DATA", Bytes{0, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0})});
+    Bytes dial = Join({Sub("EDID", Str("D")), Sub("DATA", Bytes{0, 7, 73, 0}), Sub("SNAM", Bytes{'H', 'E', 'L', 'O'})});
+    Bytes dial2 = Join({Sub("EDID", Str("D2")), Sub("DATA", Bytes{0, 2, 14, 0})});
+    Bytes in = LePlugin({"Skyrim.esm"},
+                        Join({Group(Label("MGEF"), 0, Rec("MGEF", 0, 0x01000805, mgef, 43)),
+                              Group(Label("LTEX"), 0, Rec("LTEX", 0, 0x01000807, ltex, 43)),
+                              Group(Label("ENCH"), 0, Rec("ENCH", 0, 0x01000806, ench, 43)),
+                              Group(Label("ARMO"), 0, Rec("ARMO", 0, 0x01000800, armo, 43)),
+                              Group(Label("BOOK"), 0, Rec("BOOK", 0, 0x01000808, book, 43)),
+                              Group(Label("STAT"), 0, Rec("STAT", 0, 0x01000802, stat, 43)),
+                              Group(Label("WEAP"), 0, Rec("WEAP", 0, 0x01000801, weap, 43)),
+                              Group(Label("AMMO"), 0, Rec("AMMO", 0, 0x01000803, ammo, 43)),
+                              Group(Label("DIAL"), 0, Join({Rec("DIAL", 0, 0x01000809, dial, 43), Rec("DIAL", 0, 0x0100080A, dial2, 43)}))}));
+    Upgraded u = Upgrade(in);
+    CHECK(u.res.ok);
+    if (!u.plugin) return;
+    // BODT -> BOD2, the non-playable bit to the record flag; null ETYP dropped; DESC string ID -> empty text.
+    Bytes bod2 = u.SubOf(0x01000800, "BOD2");
+    CHECK((bod2 == Bytes{0x80, 0, 0, 0, 1, 0, 0, 0}));
+    CHECK(!u.Has(0x01000800, "BODT"));
+    CHECK((u.Rec(0x01000800)->flags & 0x4) != 0);
+    CHECK(!u.Has(0x01000800, "ETYP"));
+    CHECK((u.SubOf(0x01000800, "DESC") == Bytes{0}));
+    // CRDT 16 -> 24, the effect at 16; empty NNAM dropped.
+    Bytes c = u.SubOf(0x01000801, "CRDT");
+    CHECK(c.size() == 24 && c[0] == 7 && c[2] == 0 && c[8] == 1 && c[9] == 0 && U32At(c, 16) == 0x01001234 && U32At(c, 12) == 0);
+    CHECK(!u.Has(0x01000801, "NNAM"));
+    // Sizes: STAT.DNAM 12, AMMO.DATA 20 with weight 0.1.
+    CHECK(u.SubOf(0x01000802, "DNAM").size() == 12);
+    Bytes ad = u.SubOf(0x01000803, "DATA");
+    CHECK(ad.size() == 20 && F32At(ad, 16) == 0.1f);
+    // New SE fields at their place.
+    std::vector<std::string> m = u.Sigs(0x01000805);
+    CHECK((m == std::vector<std::string>{"EDID", "DATA", "SNDD"}));  // KSIZ 0 without KWDA dropped
+    std::vector<std::string> l = u.Sigs(0x01000807);
+    CHECK((l == std::vector<std::string>{"EDID", "HNAM", "SNAM", "INAM"}));
+    Bytes enit = u.SubOf(0x01000806, "ENIT");
+    CHECK(enit.size() == 36 && U32At(enit, 0) == 0xFFFFFFFF && U32At(enit, 8) == 3 && U32At(enit, 16) == 5 && U32At(enit, 20) == 6);
+    CHECK((u.Sigs(0x01000806) == std::vector<std::string>{"EDID", "OBND", "FULL", "ENIT"}));
+    // Values by form version: BOOK type 255 -> 0; DIAL subtype 73 -> 79, 14 kept.
+    CHECK(u.SubOf(0x01000808, "DATA")[1] == 0);
+    CHECK(u.SubOf(0x01000809, "DATA")[2] == 79);
+    CHECK(u.SubOf(0x0100080A, "DATA")[2] == 14);
+}
+
+void TestUpgradeWorldAndWater() {
+    Bytes mnam(16, 0);
+    Bytes wrld = Join({Sub("EDID", Str("World")), Sub("MNAM", mnam)});
+    Bytes watr = Join({Sub("EDID", Str("Water")), Sub("DATA", Bytes(2, 0)), Sub("DNAM", Bytes(228, 0))});
+    Bytes wthr = Join({Sub("EDID", Str("Weather")), Sub("IMSP", Bytes(16, 0)), Sub("DALC", Bytes(32, 0))});
+    Bytes in = LePlugin({"Skyrim.esm"}, Join({Group(Label("WTHR"), 0, Rec("WTHR", 0, 0x01000802, wthr, 43)),
+                                              Group(Label("WRLD"), 0, Rec("WRLD", 0, 0x01000800, wrld, 43)),
+                                              Group(Label("WATR"), 0, Rec("WATR", 0, 0x01000801, watr, 43))}));
+    Upgraded u = Upgrade(in);
+    CHECK(u.res.ok);
+    if (!u.plugin) return;
+    Bytes m = u.SubOf(0x01000800, "MNAM");
+    CHECK(m.size() == 28 && F32At(m, 16) == 50000.0f && F32At(m, 20) == 80000.0f && F32At(m, 24) == 50.0f);
+    Bytes d = u.SubOf(0x01000801, "DNAM");
+    CHECK(d.size() == 232 && F32At(d, 228) == 1.0f);
+    CHECK((u.SubOf(0x01000801, "NAM5") == Bytes{0}));
+    CHECK((u.Sigs(0x01000802) == std::vector<std::string>{"EDID", "IMSP", "HNAM", "DALC"}));
+    CHECK(u.SubOf(0x01000802, "HNAM") == Bytes(16, 0));
+}
+
+void TestUpgradeValues() {
+    // REFR: negative Z rotation + 2 pi (float32), X and Y kept; a flat portal box gets depth 1; unused bytes zeroed.
+    Bytes data = Join({Bytes(12, 0), F32Bytes(-0.5f), F32Bytes(-1.0f), F32Bytes(-0.7708f)});
+    Bytes xprm = Join({F32Bytes(32.0f), F32Bytes(0.0f), F32Bytes(37.0f), Bytes(12, 0), F32Bytes(0.15f), U32Bytes(3)});
+    Bytes xprmBox = Join({F32Bytes(32.0f), F32Bytes(0.0f), F32Bytes(37.0f), Bytes(12, 0), F32Bytes(0.15f), U32Bytes(1)});
+    Bytes xloc = {1, 0xAA, 0xBB, 0xCC, 0, 0, 0, 0, 1, 0xDD, 0xEE, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0};
+    Bytes refr = Join({Sub("NAME", U32Bytes(0x00000007)), Sub("XLOC", xloc), Sub("XPRM", xprm), Sub("DATA", data)});
+    Bytes refr2 = Join({Sub("NAME", U32Bytes(0x00000007)), Sub("XPRM", xprmBox), Sub("DATA", Bytes(24, 0))});
+    // LAND: opacity truncated to 1/255 steps, zero steps dropped, a VTXT left empty dropped (its ATXT stays).
+    Bytes vtxt = Join({Bytes{0x11, 0, 0x7F, 0}, F32Bytes(0.278866f), Bytes{0x22, 0, 0, 0}, F32Bytes(0.001f)});
+    Bytes vtxtZero = Join({Bytes{0x05, 0, 0, 0}, F32Bytes(0.002f)});
+    Bytes atxt0 = {1, 2, 3, 0, 0, 0xEB, 0, 0};
+    Bytes atxt1 = {1, 2, 3, 0, 0, 0, 1, 0};
+    Bytes land = Join({Sub("DATA", U32Bytes(0)), Sub("ATXT", atxt0), Sub("VTXT", vtxt), Sub("ATXT", atxt1), Sub("VTXT", vtxtZero)});
+    Bytes cell = Join({Sub("EDID", Str("C")), Sub("DATA", Bytes{1, 0}), Sub("XCLC", Bytes{1, 0, 0, 0, 2, 0, 0, 0, 0x0F, 0xB2, 0x33, 0x12}),
+                       Sub("XCLR", Join({U32Bytes(0x10), U32Bytes(0x20), U32Bytes(0x30)}))});
+    Bytes clfm = Join({Sub("EDID", Str("aa01#000000"))});
+    uint32_t cellId = 0x01000800;
+    Bytes kids = Group(cellId, 6, Group(cellId, 9, Join({Rec("REFR", 0, 0x01000801, refr, 43), Rec("REFR", 0, 0x01000803, refr2, 43),
+                                                          Rec("LAND", 0, 0x01000802, land, 43)})));
+    Bytes cellGroup = Group(Label("CELL"), 0, Group(0, 2, Group(0, 3, Join({Rec("CELL", 0, cellId, cell, 43), kids}))));
+    Bytes in = LePlugin({"Skyrim.esm"}, Join({cellGroup, Group(Label("CLFM"), 0, Rec("CLFM", 0, 0x01000804, clfm, 43))}));
+    Upgraded u = Upgrade(in);
+    CHECK(u.res.ok);
+    if (!u.plugin) return;
+    Bytes d = u.SubOf(0x01000801, "DATA");
+    CHECK(F32At(d, 12) == -0.5f && F32At(d, 16) == -1.0f && F32At(d, 20) == -0.7708f + 6.2831855f);
+    CHECK(F32At(u.SubOf(0x01000801, "XPRM"), 4) == 1.0f);
+    CHECK(F32At(u.SubOf(0x01000803, "XPRM"), 4) == 0.0f);
+    Bytes xl = u.SubOf(0x01000801, "XLOC");
+    CHECK(xl[0] == 1 && xl[1] == 0 && xl[3] == 0 && xl[8] == 1 && xl[9] == 0 && xl[11] == 0);
+    Bytes v = u.SubOf(0x01000802, "VTXT");
+    CHECK(v.size() == 8 && v[0] == 0x11 && v[2] == 0 && F32At(v, 4) == static_cast<float>(71) / 255.0f);
+    CHECK(!u.Has(0x01000802, "VTXT", 1));
+    CHECK(u.Has(0x01000802, "ATXT", 1));
+    CHECK(u.SubOf(0x01000802, "ATXT")[5] == 0);  // leftover byte written as zero
+    Bytes xclc = u.SubOf(cellId, "XCLC");
+    CHECK(xclc[8] == 0x0F && xclc[9] == 0 && xclc[10] == 0 && xclc[11] == 0);
+    Bytes xclr = u.SubOf(cellId, "XCLR");
+    CHECK(U32At(xclr, 0) == 0x30 && U32At(xclr, 8) == 0x10);
+    CHECK((u.SubOf(0x01000804, "EDID") == Str("aa01000000")));
+    // keep_order keeps the list as it was.
+    Upgraded k = Upgrade(in, R"({"op":"upgrade-le","keep_order":true})");
+    CHECK(k.res.ok && k.plugin && U32At(k.SubOf(cellId, "XCLR"), 0) == 0x10);
+}
+
+void TestUpgradeFormIds() {
+    // One master: index 01 is the plugin, 02 and up are past the list and become 01.
+    Bytes cont = Join({Sub("EDID", Str("Box")), Sub("COCT", U32Bytes(1)), Sub("CNTO", Join({U32Bytes(0x02000555), U32Bytes(1)}))});
+    Bytes misc = Join({Sub("EDID", Str("Thing"))});
+    Bytes in = LePlugin({"Skyrim.esm"}, Join({Group(Label("CONT"), 0, Rec("CONT", 0, 0x01000800, cont, 43)),
+                                              Group(Label("MISC"), 0, Rec("MISC", 0, 0x03000555, misc, 43))}));
+    Upgraded u = Upgrade(in);
+    CHECK(u.res.ok);
+    if (!u.plugin) return;
+    CHECK(U32At(u.SubOf(0x01000800, "CNTO"), 0) == 0x01000555);
+    CHECK(u.Rec(0x01000555) != nullptr);
+    CHECK(u.Rec(0x03000555) == nullptr);
+}
+
+void TestUpgradeUnusedBytes() {
+    Bytes ctda = {0x00, 0xAA, 0xBB, 0xCC, 0, 0, 0x80, 0x3F, 0x75, 0x02, 0xDD, 0xEE, 1, 0, 0, 0, 0x50, 0x12, 0xB7, 0x47,
+                  0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF};
+    Bytes dnam(52, 0x0F);
+    Bytes npc = Join({Sub("EDID", Str("N")), Sub("PRKR", Bytes{1, 2, 3, 0, 1, 0x2A, 0x3C, 0x15}), Sub("DNAM", dnam), Sub("SPCT", U32Bytes(0)),
+                      Sub("CTDA", ctda)});
+    Bytes in = LePlugin({"Skyrim.esm"}, Group(Label("NPC_"), 0, Rec("NPC_", 0, 0x01000800, npc, 43)));
+    Upgraded u = Upgrade(in);
+    CHECK(u.res.ok);
+    if (!u.plugin) return;
+    Bytes c = u.SubOf(0x01000800, "CTDA");
+    CHECK(c[1] == 0 && c[2] == 0 && c[3] == 0 && c[10] == 0 && c[11] == 0 && c[8] == 0x75 && c[9] == 0x02);
+    CHECK(U32At(c, 16) == 0);  // GetVMQuestVariable's parameter 2: leftover memory, written as zero
+    Bytes p = u.SubOf(0x01000800, "PRKR");
+    CHECK(p[4] == 1 && p[5] == 0 && p[6] == 0 && p[7] == 0);
+    Bytes d = u.SubOf(0x01000800, "DNAM");
+    CHECK(d[41] == 0x0F && d[42] == 0 && d[43] == 0 && d[48] == 0x0F && d[49] == 0 && d[51] == 0);
+    CHECK(!u.Has(0x01000800, "SPCT"));
+}
+
+// VMAD with one script and one Object property, names written with a trailing NUL.
+Bytes VmadWithNuls() {
+    Bytes out;
+    U16(&out, 5);
+    U16(&out, 2);
+    U16(&out, 1);
+    U16(&out, 9);
+    Text(&out, "MyScript", 8);
+    out.push_back(0);
+    out.push_back(0);  // flags
+    U16(&out, 1);      // properties
+    U16(&out, 5);
+    Text(&out, "Prop", 4);
+    out.push_back(0);
+    out.push_back(1);  // Object
+    out.push_back(1);  // Edited
+    U16(&out, 0);
+    U16(&out, 0xFFFF);
+    U32(&out, 0x00012EB7);
+    return out;
+}
+
+void TestUpgradeVmad() {
+    Bytes acti = Join({Sub("EDID", Str("Act")), Sub("VMAD", VmadWithNuls())});
+    Bytes in = LePlugin({"Skyrim.esm"}, Group(Label("ACTI"), 0, Rec("ACTI", 0, 0x01000800, acti, 43)));
+    Upgraded u = Upgrade(in);
+    CHECK(u.res.ok);
+    if (!u.plugin) return;
+    Bytes v = u.SubOf(0x01000800, "VMAD");
+    CHECK(v.size() + 2 == VmadWithNuls().size());
+    CHECK(v.size() > 20 && v[6] == 8 && v[7] == 0 && std::memcmp(v.data() + 8, "MyScript", 8) == 0 && v[16] == 0);
+    size_t prop = 8 + 8 + 1 + 2;
+    CHECK(v[prop] == 4 && std::memcmp(v.data() + prop + 2, "Prop", 4) == 0 && v[prop + 6] == 1);
+    CHECK(U32At(v, v.size() - 4) == 0x00012EB7);
+    CHECK(u.Count("vmad_name_nul_dropped") == 1);
+}
+
+void TestUpgradeDrops() {
+    // A deleted own record, a reference whose own base doesn't exist, a list entry pointing at nothing.
+    Bytes weap = Join({Sub("EDID", Str("Gone"))});
+    Bytes npc = Join({Sub("EDID", Str("N")), Sub("SNAM", Join({U32Bytes(0x01000999), U32Bytes(0)})),
+                      Sub("SNAM", Join({U32Bytes(0x01000800), U32Bytes(0)}))});
+    Bytes fact = Join({Sub("EDID", Str("F"))});
+    Bytes refr = Join({Sub("NAME", U32Bytes(0x01000AAA)), Sub("DATA", Bytes(24, 0))});
+    Bytes cell = Join({Sub("EDID", Str("C")), Sub("DATA", Bytes{1, 0})});
+    uint32_t cellId = 0x01000900;
+    Bytes portal = Join({Sub("NAME", U32Bytes(0x00000020)), Sub("XPTL", Bytes(36, 0)), Sub("DATA", Bytes(24, 0))});
+    Bytes kids = Group(cellId, 6, Group(cellId, 9, Join({Rec("REFR", 0, 0x01000901, refr, 43), Rec("REFR", 0, 0x01000902, portal, 43)})));
+    Bytes cellGroup = Group(Label("CELL"), 0, Group(0, 2, Group(0, 3, Join({Rec("CELL", 0, cellId, cell, 43), kids}))));
+    Bytes in = LePlugin({"Skyrim.esm"}, Join({Group(Label("FACT"), 0, Rec("FACT", 0, 0x01000800, fact, 43)),
+                                              Group(Label("WEAP"), 0, Join({Rec("WEAP", kFlagDeleted, 0x01000801, weap, 43),
+                                                                            Rec("WEAP", kFlagDeleted, 0x00000802, weap, 43)})),
+                                              Group(Label("NPC_"), 0, Rec("NPC_", 0, 0x01000803, npc, 43)), cellGroup}));
+    // Default: everything kept, the drops listed.
+    Upgraded k = Upgrade(in);
+    CHECK(k.res.ok);
+    if (!k.plugin) return;
+    CHECK(k.Rec(0x01000801) != nullptr && k.Rec(0x01000901) != nullptr && k.Has(0x01000803, "SNAM", 1));
+    CHECK(k.Has(0x01000902, "XPTL") && k.Warned("refr_xptl (1)"));
+    CHECK(k.Warned("deleted_own_record (1)") && k.Warned("reference_base_missing (1)") && k.Warned("list_entry_missing_form (1)"));
+    // ck_drops: as the Creation Kit; a deleted override stays.
+    Upgraded d = Upgrade(in, R"({"op":"upgrade-le","ck_drops":true})");
+    CHECK(d.res.ok);
+    if (!d.plugin) return;
+    CHECK(d.Rec(0x01000801) == nullptr && d.Rec(0x00000802) != nullptr && d.Rec(0x01000901) == nullptr);
+    CHECK(d.Has(0x01000803, "SNAM") && !d.Has(0x01000803, "SNAM", 1) && U32At(d.SubOf(0x01000803, "SNAM"), 0) == 0x01000800);
+    CHECK(d.plugin->info().numRecords == k.plugin->info().numRecords - 2);
+    CHECK(d.Rec(0x01000902) != nullptr && !d.Has(0x01000902, "XPTL"));
+}
+
+// Writes a tiny plugin file for the master tests.
+void WriteFile(const std::filesystem::path& p, const Bytes& b) {
+    std::ofstream f(p, std::ios::binary);
+    f.write(reinterpret_cast<const char*>(b.data()), static_cast<std::streamsize>(b.size()));
+}
+
+void TestUpgradeWithMasters() {
+    namespace fs = std::filesystem;
+    fs::path dir = fs::temp_directory_path() / ("skqeedit_upgrade_test_" + std::to_string(GetCurrentProcessId()));
+    fs::create_directories(dir);
+    auto masterFile = [](const std::vector<std::string>& masters, const Bytes& groups) {
+        Bytes tes4 = Sub("HEDR", Hedr(1.71f, 1, 0x800));
+        for (const auto& m : masters) tes4 = Join({tes4, Sub("MAST", Str(m.c_str())), Sub("DATA", Bytes(8, 0))});
+        return Join({Rec("TES4", 1, 0, tes4), groups});
+    };
+    // Skyrim.esm: a quest and a preset NPC (ACBS flag 0x4). Update.esm, HearthFires.esm (masters Skyrim, Update).
+    Bytes acbs(24, 0);
+    acbs[0] = 0x34;
+    Bytes skyrim = masterFile({}, Join({Group(Label("NPC_"), 0, Rec("NPC_", 0, 0x00000900, Join({Sub("EDID", Str("Preset")), Sub("ACBS", acbs)}))),
+                                        Group(Label("QUST"), 0, Rec("QUST", 0, 0x00000901, Sub("EDID", Str("Q"))))}));
+    WriteFile(dir / "Skyrim.esm", skyrim);
+    WriteFile(dir / "Update.esm", masterFile({"Skyrim.esm"}, {}));
+    WriteFile(dir / "HearthFires.esm", masterFile({"Skyrim.esm", "Update.esm"}, {}));
+    // The plugin: masters skyrim.esm (lower case) and HearthFires.esm; overrides of the NPC and the quest, a new quest,
+    // and a reference to a HearthFires form.
+    Bytes acbsMine(24, 0);
+    acbsMine[0] = 0x30;
+    Bytes dnam = {0, 0, 50, 17, 0, 0, 0, 0, 0, 0, 0, 0};
+    Bytes npc = Join({Sub("EDID", Str("Preset")), Sub("ACBS", acbsMine)});
+    Bytes qOver = Join({Sub("EDID", Str("Q")), Sub("DNAM", dnam)});
+    Bytes qNew = Join({Sub("EDID", Str("Q2")), Sub("DNAM", dnam)});
+    Bytes flst = Join({Sub("EDID", Str("L")), Sub("LNAM", U32Bytes(0x01000123)), Sub("LNAM", U32Bytes(0x02000800))});
+    Bytes in = LePlugin({"skyrim.esm", "HearthFires.esm"},
+                        Join({Group(Label("NPC_"), 0, Rec("NPC_", 0, 0x00000900, npc, 43)),
+                              Group(Label("QUST"), 0, Join({Rec("QUST", 0, 0x00000901, qOver, 43), Rec("QUST", 0, 0x02000800, qNew, 43)})),
+                              Group(Label("FLST"), 0, Rec("FLST", 0, 0x02000801, flst, 43))}));
+    std::string op = R"({"op":"upgrade-le","data":")";
+    for (char ch : dir.string()) op += ch == '\\' ? std::string("\\\\") : std::string(1, ch);
+    op += R"("})";
+    Upgraded u = Upgrade(in, op.c_str());
+    CHECK(u.res.ok);
+    if (u.plugin) {
+        std::vector<std::string> m = u.plugin->mastersUtf8();
+        CHECK((m == std::vector<std::string>{"Skyrim.esm", "Update.esm", "HearthFires.esm"}));
+        // Indexes shifted for the inserted master: own 02 -> 03, HearthFires 01 -> 02.
+        CHECK(u.Rec(0x03000800) != nullptr && u.Rec(0x03000801) != nullptr);
+        CHECK(U32At(u.SubOf(0x03000801, "LNAM", 0), 0) == 0x02000123);
+        CHECK(U32At(u.SubOf(0x03000801, "LNAM", 1), 0) == 0x03000800);
+        // QUST version byte: override of a master's quest 0x41, new quest 0xFF.
+        CHECK(u.SubOf(0x00000901, "DNAM")[3] == 0x41);
+        CHECK(u.SubOf(0x03000800, "DNAM")[3] == 0xFF);
+        // The chargen preset flag from the master.
+        CHECK(u.SubOf(0x00000900, "ACBS")[0] == 0x34);
+    }
+    // Without the masters: the master rules are skipped and listed.
+    Upgraded w = Upgrade(in);
+    CHECK(w.res.ok && w.plugin && w.plugin->mastersUtf8().size() == 2);
+    CHECK(w.Warned("masters_not_loaded"));
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+}
+
+// upgrade-le runs only on an LE plugin: HEDR 0.94 with records below form 44. Anything else is refused untouched.
+void TestUpgradeOnlyLe() {
+    Bytes refr = Join({Sub("NAME", U32Bytes(0x00000007)), Sub("DATA", Join({Bytes(20, 0), F32Bytes(-0.5f)}))});
+    Bytes cell = Join({Sub("EDID", Str("C")), Sub("DATA", Bytes{1, 0})});
+    auto build = [&](float version, uint16_t fv) {
+        uint32_t cellId = 0x01000800;
+        Bytes kids = Group(cellId, 6, Group(cellId, 9, Rec("REFR", 0, 0x01000801, refr, fv)));
+        Bytes groups = Group(Label("CELL"), 0, Group(0, 2, Group(0, 3, Join({Rec("CELL", 0, cellId, cell, 44), kids}))));
+        Bytes tes4 = Join({Sub("HEDR", Hedr(version, 4, 0x29FB)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0))});
+        return Join({Rec("TES4", 0, 0, tes4, version < 1.0f ? 43 : 44), groups});
+    };
+    // An SE plugin (1.71) with a form-43 reference: refused, nothing changed.
+    Bytes se = build(1.71f, 43);
+    Fixture f(se);
+    OpResult r = f.ed->Apply(Op(R"({"op":"upgrade-le"})"));
+    CHECK(!r.ok && r.code == "not_le");
+    CHECK(Same(f.Out(), se));
+    // HEDR 0.94 but every record already at form 44: nothing to convert, refused.
+    Bytes done = build(0.94f, 44);
+    Fixture g(done);
+    r = g.ed->Apply(Op(R"({"op":"upgrade-le"})"));
+    CHECK(!r.ok && r.code == "not_le");
+    CHECK(Same(g.Out(), done));
+    // The LE plugin itself: converted.
+    Upgraded u = Upgrade(build(0.94f, 43));
+    CHECK(u.res.ok);
+}
+
+// Form 44 is written only on records whose layout was converted (or needs none): a body that can't be read, a
+// record below form 40 and a BODT that is not 12 bytes keep their form version and are listed as not done.
+void TestUpgradeKeepsUnconverted() {
+    Bytes overrun = Join({Sub("EDID", Str("Bad")), Bytes{'D', 'A', 'T', 'A', 50, 0, 1, 2}});
+    Bytes old = Join({Sub("EDID", Str("Old")), Sub("DATA", Bytes(8, 0))});
+    Bytes armo = Join({Sub("EDID", Str("Arm")), Sub("BODT", Bytes(8, 0))});
+    Bytes good = Join({Sub("EDID", Str("Good"))});
+    Bytes in = LePlugin({"Skyrim.esm"}, Join({Group(Label("KYWD"), 0, Join({Rec("KYWD", 0, 0x01000800, overrun, 43), Rec("KYWD", 0, 0x01000804, good, 43)})),
+                                              Group(Label("MISC"), 0, Rec("MISC", 0, 0x01000801, old, 20)),
+                                              Group(Label("ARMO"), 0, Rec("ARMO", 0, 0x01000802, armo, 43))}));
+    Upgraded u = Upgrade(in);
+    CHECK(u.res.ok);
+    if (!u.plugin) return;
+    CHECK(u.Rec(0x01000804) && u.Rec(0x01000804)->formVersion == 44);
+    CHECK(u.Rec(0x01000800) && u.Rec(0x01000800)->formVersion == 43);
+    CHECK(u.Rec(0x01000801) && u.Rec(0x01000801)->formVersion == 20);
+    CHECK(u.Rec(0x01000802) && u.Rec(0x01000802)->formVersion == 43 && u.Has(0x01000802, "BODT"));
+    CHECK(u.Count("form_version_44") == 1);
+    CHECK(u.Warned("form_version_kept"));
+}
+
+// The QUST version byte of an override is not guessed when its master isn't loaded: left as it is, with a warning.
+void TestUpgradeQustNoMaster() {
+    Bytes dnam = {0, 0, 50, 17, 0, 0, 0, 0, 0, 0, 0, 0};
+    Bytes qOver = Join({Sub("EDID", Str("Q")), Sub("DNAM", dnam)});
+    Bytes qNew = Join({Sub("EDID", Str("Q2")), Sub("DNAM", dnam)});
+    Bytes in = LePlugin({"Skyrim.esm"}, Group(Label("QUST"), 0, Join({Rec("QUST", 0, 0x00000901, qOver, 43), Rec("QUST", 0, 0x01000800, qNew, 43)})));
+    Upgraded u = Upgrade(in);
+    CHECK(u.res.ok);
+    if (!u.plugin) return;
+    CHECK(u.SubOf(0x00000901, "DNAM")[3] == 17);
+    CHECK(u.Count("qust_version_override_65") == 0);
+    CHECK(u.Warned("qust_override_not_checked_against_masters"));
+    CHECK(u.SubOf(0x01000800, "DNAM")[3] == 0xFF);  // a new quest needs no master
+}
+
+// FormIDs whose index is past the master list: also in records already at form 44 and in ONAM; refused when two
+// records would get one FormID.
+void TestUpgradeIndexFixEverywhere() {
+    Bytes cont = Join({Sub("EDID", Str("Box")), Sub("COCT", U32Bytes(1)), Sub("CNTO", Join({U32Bytes(0x02000555), U32Bytes(1)}))});
+    Bytes misc = Join({Sub("EDID", Str("Thing"))});
+    Bytes onam = Join({U32Bytes(0x00000123), U32Bytes(0x02000900)});
+    Bytes in = LePlugin({"Skyrim.esm"}, Join({Group(Label("CONT"), 0, Rec("CONT", 0, 0x01000800, cont, 44)),
+                                              Group(Label("MISC"), 0, Join({Rec("MISC", 0, 0x01000555, misc, 43), Rec("MISC", 0, 0x01000900, misc, 43)}))}),
+                        Sub("ONAM", onam));
+    Upgraded u = Upgrade(in);
+    CHECK(u.res.ok);
+    if (!u.plugin) return;
+    CHECK(U32At(u.SubOf(0x01000800, "CNTO"), 0) == 0x01000555);
+    Bytes o = u.SubOf(0, "ONAM");
+    CHECK(o.size() == 8 && U32At(o, 0) == 0x00000123 && U32At(o, 4) == 0x01000900);
+    // A stored 03000800 next to an own 01000800: both would be 01000800.
+    Bytes clash = LePlugin({"Skyrim.esm"}, Group(Label("MISC"), 0, Join({Rec("MISC", 0, 0x01000800, misc, 43), Rec("MISC", 0, 0x03000800, misc, 43)})));
+    Fixture f(clash);
+    OpResult r = f.ed->Apply(Op(R"({"op":"upgrade-le"})"));
+    CHECK(!r.ok && r.code == "duplicate_form");
+    CHECK(Same(f.Out(), clash));
+}
+
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
@@ -4513,6 +5000,19 @@ int wmain(int argc, wchar_t** argv) {
     TestNextIdHighByte();
     TestRecordOpsNextIdHighByte();
     TestOnamUnsorted();
+    TestUpgradeHeader();
+    TestUpgradeLayouts();
+    TestUpgradeWorldAndWater();
+    TestUpgradeValues();
+    TestUpgradeFormIds();
+    TestUpgradeUnusedBytes();
+    TestUpgradeVmad();
+    TestUpgradeDrops();
+    TestUpgradeOnlyLe();
+    TestUpgradeKeepsUnconverted();
+    TestUpgradeQustNoMaster();
+    TestUpgradeIndexFixEverywhere();
+    TestUpgradeWithMasters();
     printf("%d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;
 }

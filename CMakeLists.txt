@@ -139,7 +139,8 @@ if(SKQE_EDIT)
         src/edit/roundtrip.cpp
         src/edit/rebuild.cpp
         src/edit/formid_map.cpp
-        src/edit/ops.cpp)
+        src/edit/ops.cpp
+        src/edit/upgrade_le.cpp)
     target_link_libraries(skqe_edit PUBLIC skqe PRIVATE skqe_zlib)
 
     add_executable(skqeedit tools/skqeedit.cpp)
