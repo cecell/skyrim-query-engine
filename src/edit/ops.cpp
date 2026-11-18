@@ -9699,7 +9699,8 @@ const char* OpHelp() {
       (form_missing, wrong_type); a master's form is checked in its file in
       data (--data), else written with a warning. Several lists of the kind in
       one record (alias keywords): give "occurrence".
-  {"op":"add-record","type":"WEAP","edid":"MySword","subs":[{"sig":"FULL","value":"x"},..]
+)"
+           R"(  {"op":"add-record","type":"WEAP","edid":"MySword","subs":[{"sig":"FULL","value":"x"},..]
                      [,"parent":CELL|DIAL|WRLD][,"flags":n][,"objectId":"000900"]
                      [,"grid":[x,y]][,"persistentCell":true]}
       A new form at the next free object ID (HEDR's next object ID: its low 24

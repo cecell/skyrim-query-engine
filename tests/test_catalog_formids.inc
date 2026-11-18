@@ -251,7 +251,8 @@ void TestCoedInDatabase() {
     // Base's GLOB 000800; the faction's rank 3 is no row.
     CHECK(one("SELECT r.plugin_no, r.form_key & 16777215, r.ref_key & 16777215, r.ref_key >> 24 FROM form_refs r JOIN ref_paths p "
               "USING (path_id) WHERE p.path = 'COED.global_variable_or_rank' ORDER BY 1") == "0,2051,2048,0;1,2048,2048,0;");
-    CHECK(one("SELECT dml_version FROM skqe_version") == "3;");
+    CHECK(one("SELECT dml_version FROM skqe_version") == std::to_string(DbDmlVersion()) + ";");
+    CHECK(DbDmlVersion() >= 9);  // 9: the COED rows
     sqlite3_close(db);
 }
 
