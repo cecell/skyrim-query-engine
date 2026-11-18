@@ -360,11 +360,12 @@ skqeedit apply X.esp --ops ops.json --out Y.esp        a list of ops; the first 
 skqeedit apply X.esp --ops ops.json --dry-run
 skqeedit show X.esp --form X.esp:000800                every value: path, byte offset, size
 skqeedit ops                                           the ops and their arguments
+skqeedit tree X.esp                                    groups and record headers, one line each
 ```
 
 Ops: `set`, `add-sub`, `remove-sub`, `add-item`, `remove-item`, `add-record`,
-`copy-as-override`, `delete-record`, `add-master`, `clean-masters`, `sort-masters`, `set-flags`, `set-header`,
-`apply-map`. They
+`copy-as-override`, `copy-as-new`, `duplicate`, `change-formid`, `delete-record`, `remove-override`, `add-master`,
+`clean-masters`, `sort-masters`, `set-flags`, `set-header`, `apply-map`. They
 are JSON objects, so a script, the CLI and a later UI share one path (`Editor::Apply`
 in `src/edit/ops.h`, with undo, redo and structured results).
 
@@ -387,6 +388,21 @@ in `src/edit/ops.h`, with undo, redo and structured results).
   bytes where the two plugins' master lists agree, remaps FormIDs where they don't, adds
   masters as needed, and turns a localized source's text into inline text for a plugin
   that isn't localized (from its strings, loose or in a BSA).
+- **New forms from existing records:** `copy-as-new` copies a record from another plugin as a new form of the target,
+  at its next free object ID (the light and `HEDR` rules of `add-record`), remapped and with masters added as
+  `copy-as-override` does; a placed reference or an INFO goes into an override of its cell or topic, an interior cell
+  into the block of its new ID. `duplicate` does the same inside one plugin, into the record's own group. The bytes,
+  flags, form version and record header are the source's. The editor ID is kept unless `edid` gives one, and refused
+  when a record of the plugin already has it (so a duplicate of a named record always needs one). Not for LAND, NAVM,
+  NAVI, exterior cells or deleted records.
+- **`change-formid`** gives one of the plugin's own records a new object ID: every FormID and group label pointing at
+  it follows, an interior cell moves to the block of its new ID, `HEDR`'s next object ID stays past it. Like
+  `apply-map` it writes a FormID map document (below), so plugins that depend on it can follow with `apply-map`;
+  several renumberings in one run make one map, and an earlier map of the plugin in that folder is kept (the new one
+  is named `<plugin>.change-formid-2`, `-3`...).
+- **`remove-override`** takes a record out of the plugin entirely (no deleted stub: the master's record shows through
+  again), with the groups it leaves empty; ONAM and INCC follow. An own record goes the same way only when nothing in
+  the plugin points at it; otherwise it is refused with the list of records that do.
 - **Masters follow the load order rules:** every `.esm`, `.esl` or ESM-flagged plugin before every `.esp` without the
   ESM flag (the ESL flag alone doesn't count), and every master before the plugins that depend on it. `add-master`,
   `copy-as-override` and `sort-masters` read the masters' own files from `--data` to place them, and refuse when
