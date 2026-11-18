@@ -364,7 +364,7 @@ skqeedit ops                                           the ops and their argumen
 
 Ops: `set`, `add-sub`, `remove-sub`, `add-item`, `remove-item`, `add-record`,
 `copy-as-override`, `delete-record`, `add-master`, `clean-masters`, `sort-masters`, `set-flags`, `set-header`,
-`apply-map`. They
+`apply-map`, `compact-light`. They
 are JSON objects, so a script, the CLI and a later UI share one path (`Editor::Apply`
 in `src/edit/ops.h`, with undo, redo and structured results).
 
@@ -434,6 +434,14 @@ in `src/edit/ops.h`, with undo, redo and structured results).
   files under `sound\voice\<plugin>`) and QUST (`seq\<plugin>.seq`) records leave those files on the old IDs. The
   result (`files_to_rename`, a warning) and the map document list them, old and new path; renaming them, and
   regenerating the seq file, is up to you. A dependent that overrides a renumbered NPC_ or INFO is told the same.
+- **Compacting into the light range (`compact-light`):** skqeedit renumbers the plugin's own records itself and
+  applies the result as `apply-map` does (same map document, same `--dependents`, `--accept-injections`). The range
+  is 0x001-0xFFF with `HEDR` 1.71 and at least one master, else 0x800-0xFFF (`HEDR` 1.70; and a plugin without
+  masters, whose stored IDs below 0x800 would read as the engine's hard-coded forms). Records already in the range
+  keep their IDs; the rest, lowest old ID first, take the lowest free IDs upward. With `--dependents`, the IDs that
+  patches of the load order inject into the plugin are not given out (unless that patch's injections are accepted),
+  so an out-of-date patch can't land on one of its records. Refused when the records don't fit. The ESL flag is not
+  set (use `set-header`). `NAVI` navmesh info entries keep their order.
 - **The map document is always written** (`--no-map-doc` skips it): `skqe-ESLification\<plugin>.json` and `.csv`
   beside the output plugin (`--map-doc <file>` puts it elsewhere), and the result says where. It holds the map with
   the size, time and CRC32 of the file before and after, and for each dependent updated its own before and after and

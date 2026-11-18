@@ -2715,8 +2715,13 @@ struct Editor::Impl {
         applied->mapPath = mapPath;
         std::string err;
         if (!ReadMapDocument(mapPath, &applied->source, &err)) return Fail("bad_map", err);
+        return ApplyMapDocument(op, applied, StrOr(op, "target", applied->source.plugin), forceIdentity, forcePossible);
+    }
+
+    // apply-map's work, on a map already in memory (read from a document, or made by compact-light).
+    bool ApplyMapDocument(const Value& op, const std::shared_ptr<MapApplied>& applied, const std::string& target, bool forceIdentity,
+                          bool forcePossible) {
         MapDocument& m = applied->source;
-        const std::string target = StrOr(op, "target", m.plugin);
 
         const uint32_t self = SelfIndex();
         uint32_t t = UINT32_MAX;
@@ -3040,6 +3045,103 @@ struct Editor::Impl {
         return true;
     }
 
+    // compact-light: this plugin's own records renumbered into the light range, as a FormID map that apply-map's
+    // work then applies (and that the tool writes as the map document). The range is 0x001-0xFFF with HEDR 1.71
+    // and at least one master, else 0x800-0xFFF (1.70 and older; and a plugin without masters, whose stored IDs
+    // below 0x800 would read as the engine's hard-coded forms of index 00). Records already in the range keep their
+    // IDs; the rest, in old-ID order, take the lowest free IDs from the bottom of the range upward. "reserve" names
+    // IDs not to give out (with --dependents: IDs that patches inject into this plugin, which the patches still use).
+    // The ESL flag is not set here (set-header does that).
+    bool OpCompactLight(const Value& op) {
+        const bool forceIdentity = BoolOr(op, "force-identity", false) || BoolOr(op, "force", false);
+        const bool forcePossible = BoolOr(op, "force-possible", false);
+        const uint32_t self = SelfIndex();
+        const uint32_t lo = (e.version_ >= 1.705f && self > 0) ? 0x001 : 0x800;
+        std::set<uint32_t> reserved;
+        if (const Value* rv = op.Find("reserve")) {
+            if (rv->kind() != Value::Kind::List) return Fail("bad_op", "reserve is a list of object IDs");
+            for (const Value& x : rv->Items()) {
+                uint32_t id = 0;
+                if (x.IsString()) {
+                    const std::string& t = x.AsString();
+                    char* end = nullptr;
+                    unsigned long v = strtoul(t.c_str(), &end, 16);
+                    if (t.empty() || *end) return Fail("bad_op", "reserve: not a hex object ID: " + t);
+                    id = static_cast<uint32_t>(v);
+                } else if (x.kind() == Value::Kind::Int) {
+                    id = static_cast<uint32_t>(x.AsInt());
+                } else {
+                    return Fail("bad_op", "reserve is a list of object IDs");
+                }
+                reserved.insert(id & 0xFFFFFF);
+            }
+        }
+        // The plugin's own records (TES4 aside), one row per object ID.
+        std::map<uint32_t, std::pair<std::string, std::string>> own;  // object ID -> type, editor ID
+        std::function<void(const Node&)> walk = [&](const Node& n) {
+            for (const auto& c : n.children) {
+                if (c->isGroup) {
+                    walk(*c);
+                    continue;
+                }
+                if (SigIs(c->sig(), "TES4") || c->formId() >> 24 < self) continue;
+                own.emplace(c->formId() & 0xFFFFFF, std::make_pair(SigText(c->sig()), EditorIdOf(*c)));
+            }
+        };
+        walk(doc.root());
+        std::set<uint32_t> taken = reserved;
+        for (const auto& [id, f] : own)
+            if (id >= lo && id <= 0xFFF) taken.insert(id);
+        auto applied = std::make_shared<MapApplied>();
+        MapDocument& m = applied->source;
+        m.plugin = doc.name();
+        m.mapSource = "skqeedit compact-light";
+        uint32_t next = lo;
+        size_t moved = 0, navm = 0;
+        for (const auto& [id, f] : own) {
+            MapRow r;
+            r.oldId = r.newId = id;
+            r.type = f.first;
+            r.editorId = f.second;
+            if (id >= lo && id <= 0xFFF) {
+                if (reserved.count(id)) {
+                    return Fail("reserved_id", "record " + Hex6(id) + " (" + f.first + ") holds an ID that is reserved: another plugin injects a record with it");
+                }
+                r.how = "unchanged";
+            } else {
+                while (next <= 0xFFF && taken.count(next)) ++next;
+                if (next > 0xFFF) {
+                    size_t outside = 0;
+                    for (const auto& o : own)
+                        if (o.first < lo || o.first > 0xFFF) ++outside;
+                    return Fail("too_many_records", std::to_string(own.size()) + " records (" + std::to_string(outside) +
+                                                        " outside the range) don't fit in " + Hex6(lo) + "-000FFF" +
+                                                        (reserved.empty() ? "" : " with " + std::to_string(reserved.size()) + " reserved ID(s)") +
+                                                        (lo == 0x800 && self > 0 ? " (HEDR 1.71 would add 0x001-0x7FF)" : ""));
+                }
+                r.newId = next++;
+                r.how = "skqeedit compact-light";
+                ++moved;
+                if (f.first == "NAVM") ++navm;
+            }
+            m.rows.push_back(std::move(r));
+        }
+        if (navm) {
+            std::function<bool(const Node&)> anyNavi = [&](const Node& n) {
+                for (const auto& c : n.children)
+                    if (c->isGroup ? anyNavi(*c) : SigIs(c->sig(), "NAVI")) return true;
+                return false;
+            };
+            if (anyNavi(doc.root())) {
+                Warn(std::to_string(navm) + " navmesh(es) renumbered: NAVI.NVMI entries keep their order (no longer sorted by navmesh FormID); "
+                     "whether the CK or the game needs them sorted is not yet checked");
+            }
+        }
+        if (!ApplyMapDocument(op, applied, doc.name(), forceIdentity, forcePossible)) return false;
+        Changed(doc.name(), "compact-light", "range", "", Hex6(lo) + "-000FFF, " + std::to_string(moved) + " of " + std::to_string(own.size()) + " record(s) renumbered");
+        return true;
+    }
+
     bool Dispatch(const Value& op) {
         if (op.kind() != Value::Kind::Map) return Fail("bad_op", "an op is a JSON object");
         const std::string& name = StrOr(op, "op", "");
@@ -3058,6 +3160,7 @@ struct Editor::Impl {
         if (name == "set-form-version") return OpSetFormVersion(op);
         if (name == "set-header") return OpSetHeader(op);
         if (name == "apply-map") return OpApplyMap(op);
+        if (name == "compact-light") return OpCompactLight(op);
         return Fail("unknown_op", "no op named " + name);
     }
 };
@@ -3680,6 +3783,17 @@ const char* OpHelp() {
       if any is refused. Plugins of the load order missing from --data or
       unreadable refuse it unless --allow-missing. An existing map document is
       reused only when it renumbers the same records the same way.
+  {"op":"compact-light"[,"reserve":["000800",..]][,"force":true]}
+      Renumbers this plugin's own records into the light range: 0x001-0xFFF
+      with HEDR 1.71 and at least one master, else 0x800-0xFFF. Records already
+      in range keep their IDs; the rest, lowest old ID first, take the lowest
+      free IDs upward. The map is applied as apply-map does and written as the
+      map document (same --map-doc / --no-map-doc). reserve: IDs not to give
+      out. With --dependents --load-order --data, the IDs that patches inject
+      into the plugin are reserved (unless --accept-injections names the
+      patch), then every dependent is updated as with apply-map. Refused when
+      the records don't fit. The ESL flag is not set: use set-header. NAVI
+      navmesh info entries keep their order.
 
 F is Owner.esm:XXXXXX, or a stored FormID as eight hex digits. "nth" picks among
 duplicates of one FormID in a file. HEDR's count and next object ID, ONAM and

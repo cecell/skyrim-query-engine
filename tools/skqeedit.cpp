@@ -512,7 +512,7 @@ bool WriteMapDocs(const std::vector<OpResult>& results, const std::wstring& inpu
             docOut.original = before;
             docOut.compacted = after;
             docOut.nextObjectId = a.source.nextObjectId;
-            if (docOut.mapSource.empty()) docOut.mapSource = a.source.mapSource.empty() ? "skqeedit apply-map" : a.source.mapSource;
+            docOut.mapSource = a.source.mapSource.empty() ? "skqeedit apply-map" : a.source.mapSource;
         } else {
             std::string name = Narrow(std::filesystem::path(o.out).filename().wstring());
             std::string inName = Narrow(std::filesystem::path(input).filename().wstring());
@@ -666,6 +666,70 @@ bool FindDependents(const OutputArgs& o, const std::string& target, std::vector<
     return true;
 }
 
+// compact-light with --dependents: the plugin's map made in memory, keeping free the IDs that the load order's
+// patches inject into it (unless the user accepts a patch's injections: those get IDs of their own), written to a
+// temporary map document for the apply-map run that follows. *result is the op's JSON result (changes, warnings, the
+// IDs kept free). False with *error empty: the op was refused, and *result says why.
+bool CompactLightMap(const std::wstring& plugin, const skqe::Value& op, const OutputArgs& o, std::wstring* mapPath, std::string* result,
+                     std::string* error) {
+    OutputArgs dry = o;
+    dry.dryRun = true;
+    RunResult r;
+    RunOne(plugin, {op}, dry, &r);
+    if (!r.ok || r.results.empty() || !r.results.back().mapApplied) {
+        *result = r.json.empty() ? "{\"ok\":false}" : r.json;
+        return false;
+    }
+    MapDocument m = r.results.back().mapApplied->source;
+    // What the patches inject: against the plugin's own IDs as they are now.
+    MapDocument now = m;
+    for (auto& row : now.rows) row.newId = row.oldId;
+    std::vector<std::wstring> deps;
+    std::vector<std::string> missing, unreadable;  // RunOps reports these
+    if (!FindDependents(o, m.plugin, &deps, &missing, &unreadable, error)) return false;
+    std::set<uint32_t> reserve;
+    for (const auto& d : deps) {
+        std::string name = Narrow(std::filesystem::path(d).filename().wstring());
+        bool accepted = false;
+        for (const auto& a : o.acceptInjections) accepted = accepted || Lower(a) == Lower(name);
+        if (accepted) continue;
+        std::string why;
+        auto doc = Document::Open(d, &why);
+        if (!doc) continue;
+        for (const auto& inj : InjectedRecordsOf(*doc, m.plugin, now))
+            if (inj.objectId <= 0xFFF) reserve.insert(inj.objectId);
+    }
+    if (!reserve.empty()) {
+        skqe::Value again = op;
+        skqe::Value list = skqe::Value::List();
+        for (uint32_t id : reserve) list.Items().push_back(skqe::Value::Str(skqe::edit::Hex6Id(id)));
+        again.Set("reserve", std::move(list));
+        RunResult r2;
+        RunOne(plugin, {again}, dry, &r2);
+        if (!r2.ok || r2.results.empty() || !r2.results.back().mapApplied) {
+            *result = r2.json.empty() ? "{\"ok\":false}" : r2.json;
+            return false;
+        }
+        r = std::move(r2);
+        m = r.results.back().mapApplied->source;
+    }
+    *result = ResultJson(r.results.back());
+    if (!reserve.empty()) {
+        std::string ids;
+        for (uint32_t id : reserve) ids += (ids.empty() ? "\"" : ",\"") + skqe::edit::Hex6Id(id) + "\"";
+        result->pop_back();
+        *result += ",\"kept_free\":[" + ids + "],\"kept_free_why\":\"IDs that patches of the load order inject into " + m.plugin +
+                   ": not given to its records, so an out-of-date patch can't land on one of them\"}";
+    }
+    m.original = {};  // the file the map was made from: this one
+    IdentityOf(plugin, &m.original);
+    m.compacted = {};
+    std::filesystem::path tmp = std::filesystem::temp_directory_path() / (L"skqeedit_compact_" + std::to_wstring(GetCurrentProcessId()) + L".json");
+    if (!WriteMapDocument(tmp.wstring(), m, error)) return false;
+    *mapPath = tmp.wstring();
+    return true;
+}
+
 int RunOps(const std::wstring& plugin, const std::vector<skqe::Value>& ops, const OutputArgs& o) {
     if (o.out.empty() && !o.dryRun) {
         fprintf(stderr, "give --out <file>, or --dry-run\n");
@@ -690,13 +754,33 @@ int RunOps(const std::wstring& plugin, const std::vector<skqe::Value>& ops, cons
 
     // --dependents: one apply-map on the map's own plugin, then the same map on every plugin of the load order that has
     // it as a master. All are checked in memory first; if any is refused, nothing is written.
-    if (ops.size() != 1 || StrOf(ops[0], "op") != "apply-map" || o.loadOrder.empty() || o.data.empty() || o.dryRun) {
-        fprintf(stderr, "--dependents takes one apply-map op on the map's own plugin, with --load-order, --data and --out\n");
+    const std::string firstOp = ops.size() == 1 ? StrOf(ops[0], "op") : std::string();
+    if ((firstOp != "apply-map" && firstOp != "compact-light") || o.loadOrder.empty() || o.data.empty() || o.dryRun) {
+        fprintf(stderr, "--dependents takes one apply-map or compact-light op on the map's own plugin, with --load-order, --data and --out\n");
         return 2;
     }
-    MapDocument m;
     std::string err;
-    std::wstring mapPath = std::filesystem::u8path(StrOf(ops[0], "map")).wstring();  // replaced below when injections are accepted
+    std::string compacted;  // compact-light: its result (JSON), with the IDs it kept free
+    std::wstring mapPath;   // replaced below when injections are accepted
+    struct TempFile {       // a temporary map document (.json and .csv), deleted when the run ends
+        std::wstring path;
+        ~TempFile() {
+            if (path.empty()) return;
+            DeleteFileW(path.c_str());
+            DeleteFileW(std::filesystem::path(path).replace_extension(L".csv").c_str());
+        }
+    } tempCompact;
+    if (firstOp == "compact-light") {
+        if (!CompactLightMap(plugin, ops[0], o, &mapPath, &compacted, &err)) {
+            if (err.empty()) return finish(compacted, false);
+            fprintf(stderr, "%s\n", err.c_str());
+            return 2;
+        }
+        tempCompact.path = mapPath;
+    } else {
+        mapPath = std::filesystem::u8path(StrOf(ops[0], "map")).wstring();
+    }
+    MapDocument m;
     if (!ReadMapDocument(mapPath, &m, &err)) {
         fprintf(stderr, "%s\n", err.c_str());
         return 2;
@@ -744,13 +828,17 @@ int RunOps(const std::wstring& plugin, const std::vector<skqe::Value>& ops, cons
     }
     const std::filesystem::path outDir = std::filesystem::path(o.out).parent_path();
     std::vector<skqe::Value> runOps = ops;
+    if (firstOp == "compact-light") {
+        // From here on the map compact-light made is applied like any other map document.
+        skqe::Value a = skqe::Value::Map();
+        a.Set("op", skqe::Value::Str("apply-map"));
+        a.Set("map", skqe::Value::Str(Narrow(mapPath)));
+        for (const char* k : {"force", "force-identity", "force-possible"})
+            if (const skqe::Value* f = ops[0].Find(k)) a.Set(k, *f);
+        runOps = {a};
+    }
     std::string accepted;  // JSON: the injections renumbered
-    struct TempFile {
-        std::wstring path;
-        ~TempFile() {
-            if (!path.empty()) DeleteFileW(path.c_str());
-        }
-    } tempMap;
+    TempFile tempMap;
 
     // --accept-injections: the user reviewed these patches and accepts the records they inject. Those records get IDs
     // counting down from 0xFFF (lowest old ID first); every one of those IDs must be free in the renumbered plugin,
@@ -944,7 +1032,7 @@ int RunOps(const std::wstring& plugin, const std::vector<skqe::Value>& ops, cons
     // target just written.
     RunResult t;
     RunOne(plugin, runOps, o, &t);
-    body = "{\"target\":" + t.json + missingJson + ",\"dependents\":[";
+    body = "{" + (compacted.empty() ? std::string() : "\"compact_light\":" + compacted + ",") + "\"target\":" + t.json + missingJson + ",\"dependents\":[";
     bool ok = t.ok;
     if (ok) {
         skqe::Value depOp = skqe::Value::Map();
@@ -1144,7 +1232,7 @@ was not asked to change as it was.
       The ops and their arguments: set, add-sub, remove-sub, add-item,
       remove-item, add-record, copy-as-override, delete-record, add-master,
       clean-masters, sort-masters, set-flags, set-form-version, set-header,
-      apply-map.
+      apply-map, compact-light.
       --data names the folder with the masters' files: add-master, sort-masters
       and copy-as-override place masters by the load order rules (the masters
       group first, every master before its dependents). --load-order orders the
@@ -1294,7 +1382,7 @@ int wmain(int argc, wchar_t** argv) {
     }
     for (const wchar_t* op : {L"set", L"add-sub", L"remove-sub", L"add-item", L"remove-item", L"add-record",
                               L"copy-as-override", L"delete-record", L"add-master", L"clean-masters", L"sort-masters",
-                              L"set-flags", L"set-form-version", L"set-header", L"apply-map"}) {
+                              L"set-flags", L"set-form-version", L"set-header", L"apply-map", L"compact-light"}) {
         if (cmd == op) return CmdOneOp(cmd, args);
     }
     fprintf(stderr, "unknown command: %ls (try: skqeedit help)\n", cmd.c_str());
