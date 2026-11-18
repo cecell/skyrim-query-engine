@@ -159,6 +159,113 @@ void TestRemovePerkConditionTab() {
     CHECK(BytesOf(f.Out(), kItemId, "CTDA", 1) == Ctda(0, kOne, 72, 8));
 }
 
+// H8: table text is compared as text, and new entries follow the encoding of the table's entries.
+void TestTableTextEncoding() {
+    {
+        // A Windows-1252 table (E9 = e acute): the same text is "unchanged" and no table is written; new text is
+        // written as Windows-1252; text it can't hold is refused.
+        LocDir d(L"skqeedit_tests_i7_cp1252");
+        WriteBytes(d.in / L"L.esp", LocPlugin());
+        d.Tables("L", "english", Table(0, {{1, "caf\xE9"}, {2, "Book"}}), Table(1, {{3, "Desc"}}), Table(2, {}));
+        FileFixture f(d.in / L"L.esp");
+        OpResult r = f.ed->Apply(Op(R"({"op":"set","form":"L.esp:000800","field":"FULL","value":"café"})"));
+        CHECK(r.ok && r.changes.size() == 1 && r.changes[0].what == "unchanged");
+        CHECK(f.ed->TableOutputs((d.out / L"L.esp").wstring()).empty());
+        r = f.ed->Apply(Op(R"({"op":"add-sub","form":"L.esp:000802","sig":"FULL","value":"naïve ’"})"));
+        CHECK(r.ok);
+        r = f.ed->Apply(Op(R"({"op":"set","form":"L.esp:000801","field":"FULL","value":"Ж"})"));
+        CHECK(!r.ok && r.code == "text_encoding");
+        SaveOptions so;
+        std::string why;
+        CHECK(f.ed->Save((d.out / L"L.esp").wstring(), so, &why));
+        CHECK(d.OutTable("L_english.STRINGS") == Table(0, {{1, "caf\xE9"}, {2, "Book"}, {4, "na\xEFve \x92"}}));
+    }
+    {
+        // A UTF-8 table (as Skyrim.esm's english tables): new text stays UTF-8; the same text is unchanged.
+        LocDir d(L"skqeedit_tests_i7_utf8");
+        WriteBytes(d.in / L"L.esp", LocPlugin());
+        d.Tables("L", "english", Table(0, {{1, "caf\xC3\xA9"}, {2, "Book"}}), Table(1, {{3, "Desc"}}), Table(2, {}));
+        FileFixture f(d.in / L"L.esp");
+        OpResult r = f.ed->Apply(Op(R"({"op":"set","form":"L.esp:000800","field":"FULL","value":"café"})"));
+        CHECK(r.ok && r.changes[0].what == "unchanged");
+        r = f.ed->Apply(Op(R"({"op":"add-sub","form":"L.esp:000802","sig":"FULL","value":"Ж"})"));
+        CHECK(r.ok);
+        SaveOptions so;
+        std::string why;
+        CHECK(f.ed->Save((d.out / L"L.esp").wstring(), so, &why));
+        CHECK(d.OutTable("L_english.STRINGS") == Table(0, {{1, "caf\xC3\xA9"}, {2, "Book"}, {4, "\xD0\x96"}}));
+    }
+    {
+        // ASCII-only STRINGS, a Windows-1252 DLSTRINGS: the language's other tables decide; a table holding both
+        // encodings refuses text that is not ASCII (ASCII is fine).
+        LocDir d(L"skqeedit_tests_i7_sibling");
+        WriteBytes(d.in / L"L.esp", LocPlugin());
+        d.Tables("L", "english", Table(0, {{1, "Ring"}, {2, "Book"}}), Table(1, {{3, "D\xE9sc"}}), Table(2, {}));
+        FileFixture f(d.in / L"L.esp");
+        OpResult r = f.ed->Apply(Op(R"({"op":"set","form":"L.esp:000800","field":"FULL","value":"Rïng"})"));
+        CHECK(r.ok);
+        LocDir m(L"skqeedit_tests_i7_mixed");
+        WriteBytes(m.in / L"L.esp", LocPlugin());
+        m.Tables("L", "english", Table(0, {{1, "caf\xE9"}, {2, "caf\xC3\xA9"}}), Table(1, {{3, "Desc"}}), Table(2, {}));
+        FileFixture g(m.in / L"L.esp");
+        r = g.ed->Apply(Op(R"({"op":"set","form":"L.esp:000800","field":"FULL","value":"Rïng"})"));
+        CHECK(!r.ok && r.code == "text_encoding");
+        r = g.ed->Apply(Op(R"({"op":"set","form":"L.esp:000800","field":"FULL","value":"Ring"})"));
+        CHECK(r.ok);
+        SaveOptions so;
+        std::string why;
+        CHECK(f.ed->Save((d.out / L"L.esp").wstring(), so, &why));
+        CHECK(d.OutTable("L_english.STRINGS") == Table(0, {{1, "R\xEFng"}, {2, "Book"}}));
+    }
+}
+
+// M1: a new string ID is above every ID of every language's tables, so it never takes another language's entry; the
+// warning about the other languages says so.
+void TestNewStringIdAllLanguages() {
+    LocDir d(L"skqeedit_tests_i7_ids");
+    WriteBytes(d.in / L"L.esp", LocPlugin());
+    d.Tables("L", "english", Table(0, {{1, "Ring"}}), Table(1, {}), Table(2, {}));
+    d.Tables("L", "french", Table(0, {{1, "Anneau"}, {5, "Bouclier FR"}}), Table(1, {}), Table(2, {}));
+    FileFixture f(d.in / L"L.esp");
+    OpResult r = f.ed->Apply(Op(R"({"op":"add-sub","form":"L.esp:000802","sig":"FULL","value":"Bee"})"));
+    CHECK(r.ok && HasWarning(r, "free in every language"));
+    SaveOptions so;
+    std::string why;
+    CHECK(f.ed->Save((d.out / L"L.esp").wstring(), so, &why));
+    CHECK(SubId(ReadBytes(d.out / L"L.esp"), 0x802, "FULL") == 6);
+}
+
+// M2: add-record's subs follow add-sub's rules for text fields: in a localized plugin text gets a new entry and an ID
+// must have text in its table; a plugin that is not localized refuses a string ID.
+void TestAddRecordLocalizedText() {
+    LocDir d(L"skqeedit_tests_i7_addrec");
+    WriteBytes(d.in / L"L.esp", LocPlugin());
+    d.Tables("L", "english", Table(0, {{1, "Ring"}, {2, "Book"}}), Table(1, {{3, "Desc"}}), Table(2, {}));
+    FileFixture f(d.in / L"L.esp");
+    OpResult r = f.ed->Apply(Op(R"({"op":"add-record","type":"MISC","edid":"NewMisc","subs":[{"sig":"FULL","value":99999}]})"));
+    CHECK(!r.ok && r.code == "string_dangling");
+    r = f.ed->Apply(Op(R"({"op":"add-record","type":"MISC","edid":"NewMisc","subs":[{"sig":"FULL","value":"Text name"}]})"));
+    CHECK(r.ok);
+    SaveOptions so;
+    std::string why;
+    CHECK(f.ed->Save((d.out / L"L.esp").wstring(), so, &why));
+    CHECK(d.OutTable("L_english.STRINGS") == Table(0, {{1, "Ring"}, {2, "Book"}, {4, "Text name"}}));
+    Fixture p(OneRecord("MISC", Join({Sub("EDID", Str("M"))})));
+    r = p.ed->Apply(Op(R"({"op":"add-record","type":"MISC","edid":"Plain","subs":[{"sig":"FULL","value":"[LSTRING:0x00000005]"}]})"));
+    CHECK(!r.ok && r.code == "bad_value");
+}
+
+// L12: a text edit followed by delocalize writes no tables beside the plain output.
+void TestDelocalizedWritesNoTables() {
+    LocDir d(L"skqeedit_tests_i7_deloc");
+    WriteBytes(d.in / L"L.esp", LocPlugin());
+    d.Tables("L", "english", Table(0, {{1, "Ring"}, {2, "Book"}}), Table(1, {{3, "Desc"}}), Table(2, {}));
+    FileFixture f(d.in / L"L.esp");
+    CHECK(f.ed->Apply(Op(R"({"op":"set","form":"L.esp:000800","field":"FULL","value":"New Ring"})")).ok);
+    CHECK(f.ed->Apply(Op(R"({"op":"delocalize"})")).ok);
+    CHECK(f.ed->TableOutputs((d.out / L"L.esp").wstring()).empty());
+}
+
 void RunIntegration7Tests() {
     TestRunOnIndexInParam3();
     TestPackageInputNamedByCondition();
@@ -167,4 +274,8 @@ void RunIntegration7Tests() {
     TestPerkFragmentByEpf3();
     TestQuestFragmentNeedsLogEntry();
     TestRemovePerkConditionTab();
+    TestTableTextEncoding();
+    TestNewStringIdAllLanguages();
+    TestAddRecordLocalizedText();
+    TestDelocalizedWritesNoTables();
 }

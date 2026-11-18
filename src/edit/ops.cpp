@@ -1199,6 +1199,66 @@ struct Editor::Impl {
         w.changed = true;
     }
 
+    // How a table holds text that is not ASCII, read from its entries. Tables differ: the english tables of
+    // Skyrim.esm, Update.esm and Dawnguard.esm hold UTF-8 (all 15 non-ASCII entries), tables saved by the Creation
+    // Kit and by other editors hold Windows-1252 (a 0x92 apostrophe; 61 such tables in the test corpus). A table
+    // whose entries are all ASCII says nothing.
+    enum class TableText { Undecided, Utf8, SingleByte, Mixed };
+    static TableText EncodingOf(const std::map<uint32_t, std::string>& raw) {
+        bool utf8 = false, single = false;
+        for (const auto& en : raw) {
+            const auto* p = reinterpret_cast<const uint8_t*>(en.second.data());
+            if (std::all_of(p, p + en.second.size(), [](uint8_t b) { return b < 0x80; })) continue;
+            (IsValidUtf8(p, en.second.size()) ? utf8 : single) = true;
+        }
+        return utf8 && single ? TableText::Mixed : utf8 ? TableText::Utf8 : single ? TableText::SingleByte : TableText::Undecided;
+    }
+
+    // Text (UTF-8) as the bytes of a new entry in table c of `lang`: in the encoding the table's entries use (its
+    // siblings' when its own are all ASCII; UTF-8 when no table of the language tells). Refused: text the table's
+    // encoding can't hold, and a table that holds both encodings.
+    bool TextForTable(const std::string& lang, int c, const std::string& text, const std::string& fieldText, std::string* out) {
+        if (std::all_of(text.begin(), text.end(), [](char ch) { return static_cast<unsigned char>(ch) < 0x80; })) {
+            *out = text;
+            return true;
+        }
+        const LanguageTables& t = Tables(lang);
+        TableText enc = EncodingOf(t.raw[c]);
+        std::string from = std::string("the ") + lang + " " + StringsExt(c) + " table";
+        if (enc == TableText::Undecided) {
+            for (int k = 0; k < 3; ++k) {
+                if (k == c) continue;
+                TableText other = EncodingOf(t.raw[k]);
+                if (other == TableText::Undecided) continue;
+                enc = enc == TableText::Undecided || enc == other ? other : TableText::Mixed;
+                from = "the other " + lang + " tables";
+            }
+        }
+        if (enc == TableText::Mixed) {
+            return Fail("text_encoding", fieldText + ": " + from + " hold(s) both UTF-8 and single-byte entries, so the encoding of new text "
+                                                     "can't be told; give ASCII text, or a string ID");
+        }
+        if (enc != TableText::SingleByte) {  // UTF-8, or no entry tells (new text as UTF-8)
+            *out = text;
+            return true;
+        }
+        static const char* const kWestern[] = {"english", "french", "german", "italian", "spanish"};
+        if (std::find_if(std::begin(kWestern), std::end(kWestern), [&](const char* l) { return lang == l; }) == std::end(kWestern)) {
+            return Fail("text_encoding", fieldText + ": " + from + " hold(s) single-byte text in a code page not known for " + lang +
+                                             "; give ASCII text, or a string ID");
+        }
+        if (!ToCp1252(text, fieldText, out)) {
+            return Fail("text_encoding", fieldText + ": " + from + " hold(s) Windows-1252 text and a character of this text has no code there; "
+                                                      "give text it can hold, or a string ID");
+        }
+        return true;
+    }
+
+    // Whether an entry's bytes read as `text` (UTF-8): the table may hold it as UTF-8 or as Windows-1252.
+    static bool EntryReads(const std::string& raw, const std::string& text) {
+        return raw == text || TextToUtf8(reinterpret_cast<const uint8_t*>(raw.data()), raw.size()) == text;
+    }
+
     // Languages that have any table of this plugin on disk.
     const std::vector<std::string>& LanguagesFound() {
         if (!e.languagesScanned_) {
@@ -1398,18 +1458,23 @@ struct Editor::Impl {
         }
         std::string others = OtherLanguages(lang);
         if (!others.empty()) {
-            Warn("string tables of " + others + " are not changed (" + lang + " only): a new ID has no text there, an edited entry keeps its old text");
+            Warn("string tables of " + others + " are not changed (" + lang +
+                 " only): a new ID is free in every language's tables but has no text in theirs, an edited entry keeps its old text there");
         }
     }
 
-    // A new ID: one above the highest in the language's three tables and in the
-    // records (0xFFFFFFFF not counted). Gaps are not reused.
+    // A new ID: one above the highest in the three tables of every language found (and of `lang`) and in the records
+    // (0xFFFFFFFF not counted), so a new ID never takes one another language holds. Gaps are not reused.
     bool NewStringId(const std::string& lang, uint32_t* out) {
-        const LanguageTables& t = Tables(lang);
         uint64_t max = 0;
-        for (int c = 0; c < 3; ++c) {
-            for (const auto& en : t.raw[c])
-                if (en.first != 0xFFFFFFFF) max = std::max<uint64_t>(max, en.first);
+        std::vector<std::string> langs = LanguagesFound();
+        if (std::find(langs.begin(), langs.end(), lang) == langs.end()) langs.push_back(lang);
+        for (const auto& l : langs) {
+            const LanguageTables& t = Tables(l);
+            for (int c = 0; c < 3; ++c) {
+                for (const auto& en : t.raw[c])
+                    if (en.first != 0xFFFFFFFF) max = std::max<uint64_t>(max, en.first);
+            }
         }
         if (e.localized_) max = std::max<uint64_t>(max, Index().maxId);
         if (max + 1 >= 0xFFFFFFFF) return Fail("ids_exhausted", "no string ID is free above " + std::to_string(max));
@@ -1540,17 +1605,19 @@ struct Editor::Impl {
         if (!mode.empty() && mode != "new" && mode != "keep") return Fail("bad_op", "string_id is \"new\" or \"keep\"");
         const LanguageTables& t = Tables(lang);
         bool curOk = cur != 0 && t.raw[c].count(cur) != 0;
-        if (curOk && t.raw[c].at(cur) == text) {
+        if (curOk && EntryReads(t.raw[c].at(cur), text)) {
             Changed(formText, "unchanged", fieldText, JsonText(text), JsonText(text));
             return true;
         }
+        std::string bytes;
+        if (!TextForTable(lang, c, text, fieldText, &bytes)) return false;
         std::string before = curOk ? JsonText(TextToUtf8(reinterpret_cast<const uint8_t*>(t.raw[c].at(cur).data()), t.raw[c].at(cur).size()))
                                    : JsonText(IdText(cur));
         uint32_t uses = curOk ? UsesOf(c, cur) : 0;
         NoteWrites(lang);
         if (curOk && (mode == "keep" || (mode.empty() && uses <= 1))) {
             if (uses > 1) Warn(fieldText + ": string ID " + std::to_string(cur) + " is held by " + std::to_string(uses) + " fields: all of them now read the new text");
-            PutEntry(lang, c, cur, text);
+            PutEntry(lang, c, cur, bytes);
             Changed(formText, "set", fieldText, before, JsonText(text));
             return true;
         }
@@ -1562,7 +1629,7 @@ struct Editor::Impl {
         }
         uint32_t id;
         if (!NewStringId(lang, &id)) return false;
-        PutEntry(lang, c, id, text);
+        PutEntry(lang, c, id, bytes);
         PutLstringId(path, node, b, target, id, c);
         Changed(formText, "set", fieldText, before, JsonText(text));
         Changed(formText, "string-id", fieldText, JsonText(IdText(cur)), JsonText(IdText(id)));
@@ -1586,9 +1653,11 @@ struct Editor::Impl {
         } else {
             const std::string& text = val.AsString();
             if (!CheckNewText(text, rt, fs, fs, force) || !CheckTablesForWrite(lang)) return false;
+            std::string bytes;
+            if (!TextForTable(lang, c, text, fs, &bytes)) return false;
             NoteWrites(lang);
             if (!NewStringId(lang, &id)) return false;
-            PutEntry(lang, c, id, text);
+            PutEntry(lang, c, id, bytes);
             Changed(formText, "set", fs, "", JsonText(text));
             Changed(formText, "string-id", fs, "", JsonText(IdText(id)));
         }
@@ -1948,6 +2017,22 @@ struct Editor::Impl {
         if (!PatternIsLeaf(*pat)) return Fail("not_a_leaf", rt + "." + SigText(sig) + " has a structure: give raw bytes");
         if (!EncodeLeaf(*pat, input, nullptr, 0, e.localized_, out, &err)) return Fail("bad_value", err);
         return true;
+    }
+
+    // The bytes of a new subrecord from an op or an add-record sub (`spec`): a text field (lstring) of a localized
+    // plugin gets a string ID by NewLocalizedSub's rules (text gets a new entry, an ID must have text in its table);
+    // a plugin that is not localized takes text, never a string ID; anything else as SubBytesFrom.
+    bool NewSubBytes(const std::string& rt, const Sig& sig, const Value& spec, const std::string& formText, Bytes* out) {
+        if (!spec.Find("raw") && spec.Find("value")) {
+            const Pattern* pat = cat.Find(rt, SigText(sig));
+            if (pat && PatternIsLeaf(*pat) && LeafTypeName(*pat) == "lstring") {
+                if (e.localized_) return NewLocalizedSub(spec, formText, rt, SigText(sig), out);
+                if (IsStringId(*spec.Find("value"))) {
+                    return Fail("bad_value", SigText(sig) + ": " + doc.name() + " is not localized: its text fields hold text, not string IDs");
+                }
+            }
+        }
+        return SubBytesFrom(rt, sig, spec, out);
     }
 
     // Owner.esm:XXXXXX -> the stored number, for a FormID leaf.
@@ -2353,21 +2438,12 @@ struct Editor::Impl {
             }
         }
         Bytes bytes;
-        bool text = false;
-        if (!e.localized_ && !op.Find("raw") && op.Find("value")) {
-            const Pattern* pat = cat.Find(rt, SigText(sig));
-            if (pat && PatternIsLeaf(*pat) && LeafTypeName(*pat) == "lstring" && IsStringId(*op.Find("value"))) {
-                return Fail("bad_value", SigText(sig) + ": " + doc.name() + " is not localized: its text fields hold text, not string IDs");
-            }
-        }
+        if (!NewSubBytes(rt, sig, op, formText, &bytes)) return false;
+        bool text = false;  // a string ID of a localized plugin, for the index
         if (e.localized_ && !op.Find("raw") && op.Find("value")) {
             const Pattern* pat = cat.Find(rt, SigText(sig));
-            if (pat && PatternIsLeaf(*pat) && LeafTypeName(*pat) == "lstring") {
-                if (!NewLocalizedSub(op, formText, rt, SigText(sig), &bytes)) return false;
-                text = true;
-            }
+            text = pat && PatternIsLeaf(*pat) && LeafTypeName(*pat) == "lstring";
         }
-        if (!text && !SubBytesFrom(rt, sig, op, &bytes)) return false;
         size_t at = 0;
         if (!PlaceNew(rt, b, sig, op, &at, true)) return false;
         std::vector<SubView> oldSubs = b.subs;
@@ -3740,11 +3816,16 @@ struct Editor::Impl {
 
         // Subrecords in order; add-sub's placing rules apply.
         OwnedBody b;
-        auto addSub = [&](const Value& spec) {
+        const std::string newText = doc.name() + ":" + Hex6(formId);
+        auto addSub = [&](const Value& given) {
             Sig sig;
-            if (!SigFrom(spec.Find("sig"), &sig)) return Fail("bad_op", "each sub needs sig, four characters");
+            if (!SigFrom(given.Find("sig"), &sig)) return Fail("bad_op", "each sub needs sig, four characters");
+            // The op's language and force hold for its subs (a sub may give its own).
+            Value spec = given;
+            for (const char* k : {"language", "force"})
+                if (!spec.Find(k) && op.Find(k)) spec.Set(k, *op.Find(k));
             Bytes bytes;
-            if (!SubBytesFrom(t, sig, spec, &bytes)) return false;
+            if (!NewSubBytes(t, sig, spec, newText, &bytes)) return false;
             size_t at = b.subs.size();
             if (e.data_->order.Of(t) && !PlaceNew(t, b, sig, spec, &at)) return false;
             b.Insert(at, sig, std::move(bytes));
@@ -5044,6 +5125,7 @@ struct Editor::Impl {
             if (cls < 0) return Fail("unknown_table", where + ": the catalog names no string table for it");
             if (!l) return Fail(localizedSrc ? "localized_damage" : "not_decodable", "the source's " + where + " does not decode");
             std::string text;  // table bytes
+            bool id0FromOwn = false;  // text from this plugin's own table: its bytes are already in its encoding
             if (localizedSrc) {
                 if (s.size != 4 || l->offset != 0) {
                     return Fail("localized_damage", "the source's " + where + " is " + std::to_string(s.size) +
@@ -5052,6 +5134,7 @@ struct Editor::Impl {
                 uint32_t id = U32(s.data);
                 if (id && fromOwnTables) {
                     // duplicate: the text the record shows now, from this plugin's tables as the ops left them.
+                    id0FromOwn = true;
                     if (!CopyTablesWritable()) return false;
                     const LanguageTables& t = Tables(copyLanguage);
                     auto it = t.raw[cls].find(id);
@@ -5093,6 +5176,11 @@ struct Editor::Impl {
                 Warn(where + ": written to the catalog's table, which no Bethesda plugin confirms (forced)");
             }
             if (!CopyTablesWritable()) return false;
+            if (!(localizedSrc && id0FromOwn)) {
+                // Text from inline bytes (UTF-8 now) or another plugin's table: in this table's encoding.
+                std::string utf8 = localizedSrc ? TextToUtf8(reinterpret_cast<const uint8_t*>(text.data()), text.size()) : text;
+                if (!TextForTable(copyLanguage, cls, utf8, where, &text)) return false;
+            }
             uint32_t id;
             if (!NewStringId(copyLanguage, &id)) return false;
             PutEntry(copyLanguage, cls, id, text);
@@ -7838,6 +7926,8 @@ std::vector<std::wstring> Editor::TableOutputs(const std::wstring& path) const {
     std::wstring folder = slash == std::wstring::npos ? L"." : full.substr(0, slash);
     std::wstring name = slash == std::wstring::npos ? full : full.substr(slash + 1);
     std::wstring base = name.substr(0, name.find_last_of(L'.'));
+    // A plugin no longer localized (delocalize after a text edit) reads no table: none is written beside it.
+    if (!localized_) return out;
     for (const auto& [lang, t] : strings_) {
         if (!t->changed) continue;
         for (int c = 0; c < 3; ++c) {
