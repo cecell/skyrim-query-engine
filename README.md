@@ -396,7 +396,8 @@ in `src/edit/ops.h`, with undo, redo and structured results).
   the CK's machine code), a new list item after the last one of its run; nothing already there moves. A list's
   count and followers come along (`KSIZ`, `COCT`, `SPCT`, `LLCT`, `PRKZ`, `IDLC`, an MGEF's `ESCE` in
   `DATA.counter_effect_count`, `CNTO`+`COED`, `CTDA`+`CIS1`,
-  an effect's `EFIT` and conditions, a furniture marker's parts...); a count that would overflow is refused.
+  an effect's `EFIT` and conditions, a furniture marker's parts, a faction rank, a quest stage, objective or alias, a
+  dialogue response, a perk entry...); a count that would overflow is refused.
 - **Cells, worlds and references stay where the game looks for them.** A world has one cell per grid and one
   persistent cell (no grid, no `XCLC`), written before its blocks; blocks and sub-blocks are made in the order
   Bethesda's worlds have them (ascending unsigned label: x in the high word, y in the low word). `add-record` refuses a second cell at a

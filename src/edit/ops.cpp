@@ -127,6 +127,32 @@ const Follower kFollowers[] = {
     {"AVIF", "PNAM", "FNAM"}, {"AVIF", "PNAM", "XNAM"}, {"AVIF", "PNAM", "YNAM"}, {"AVIF", "PNAM", "HNAM"},
     {"AVIF", "PNAM", "VNAM"}, {"AVIF", "PNAM", "SNAM"}, {"AVIF", "PNAM", "CNAM"}, {"AVIF", "PNAM", "INAM"}};
 
+// Items of a repeating list that are a run of subrecords led by one signature: either up to an end marker
+// (inclusive), or while the next subrecord is one of the members. Checked against every record of the 80 Bethesda
+// plugins: each item ends at the next leader or at a subrecord that is no member (FACT ranks before VEND / VENV,
+// stages before QOBJ / ANAM, objectives before ANAM, responses before CTDA / ONAM / the record's end), and every
+// alias and perk entry reaches its end marker.
+struct GroupItem {
+    const char* rt;
+    const char* leader;
+    const char* end;  // null: members decide
+    const char* members[12];
+};
+const GroupItem kGroupItems[] = {
+    // faction rank: number, male and female titles, insignia
+    {"FACT", "RNAM", nullptr, {"MNAM", "FNAM", "INAM"}},
+    // quest stage: index, then its log entries (flags, conditions, log text, next quest, old script data)
+    {"QUST", "INDX", nullptr, {"QSDT", "CTDA", "CIS1", "CIS2", "CNAM", "NAM0", "SCHR", "SCDA", "SCTX", "QNAM", "SCRO"}},
+    // quest objective: index, flags, text, then its targets with their conditions
+    {"QUST", "QOBJ", nullptr, {"FNAM", "NNAM", "QSTA", "CTDA", "CIS1", "CIS2"}},
+    // quest alias (reference or location): to its ALED
+    {"QUST", "ALST", "ALED", {}},
+    {"QUST", "ALLS", "ALED", {}},
+    // dialogue response: data, text, script notes, edits
+    {"INFO", "TRDT", nullptr, {"NAM1", "NAM2", "NAM3"}},
+    // perk entry: to its PRKF
+    {"PERK", "PRKE", "PRKF", {}}};
+
 // A list and the subrecord holding its length. rt null: in every record type.
 struct CountedList {
     const char* rt;
@@ -852,6 +878,22 @@ struct Editor::Impl {
     // One past the last subrecord of the item that starts at `i`: its followers, and theirs.
     static size_t BlockEnd(const std::string& rt, const std::vector<SubView>& subs, size_t i) {
         size_t j = i + 1;
+        for (const GroupItem& g : kGroupItems) {
+            if (!AppliesTo(g.rt, rt) || !SigIs(subs[i].sig, g.leader)) continue;
+            if (g.end) {
+                // To its end marker; one missing ends the item at the next leader (or the record's end).
+                while (j < subs.size() && !SigIs(subs[j].sig, g.end) && !SigIs(subs[j].sig, g.leader)) ++j;
+                if (j < subs.size() && SigIs(subs[j].sig, g.end)) ++j;
+                return j;
+            }
+            auto member = [&](const Sig& s) {
+                for (const char* m : g.members)
+                    if (m && SigIs(s, m)) return true;
+                return false;
+            };
+            while (j < subs.size() && member(subs[j].sig)) ++j;
+            return j;
+        }
         while (j < subs.size()) {
             bool follows = false;
             for (size_t k = i; k < j && !follows; ++k) follows = IsFollowerOf(rt, subs[j].sig, subs[k].sig);
@@ -2339,6 +2381,10 @@ struct Editor::Impl {
         size_t first = occ[which];
         // A leader takes its followers along (an effect its conditions, a marker its parts).
         size_t last = BlockEnd(rt, b.subs, first);
+        if (FindSub(b, "VMAD") != SIZE_MAX &&
+            ((rt == "QUST" && (SigIs(sig, "INDX") || SigIs(sig, "ALST") || SigIs(sig, "ALLS"))) || (rt == "PERK" && SigIs(sig, "PRKE")))) {
+            Warn(SigText(sig) + " item removed; the VMAD's fragments and alias scripts are not changed with it (they may name it)");
+        }
         std::string removed;
         std::vector<Sig> removedSigs;
         for (size_t i = first; i < last; ++i) {
@@ -7951,7 +7997,10 @@ const char* OpHelp() {
   {"op":"remove-sub","form":F,"sig":"KWDA"[,"occurrence":n]}
       Takes its followers along (CNTO+COED, CTDA+CIS1/2, MODL+MODT/MODS, an
       effect's EFIT and conditions, the parts of a FURN marker, HDPT extra
-      part, REGN area, MESG button, AVIF perk node, DEBR model).
+      part, REGN area, MESG button, AVIF perk node, DEBR model), and a list
+      item's whole run: FACT rank (RNAM), QUST stage (INDX), objective (QOBJ),
+      alias (ALST / ALLS to ALED), INFO response (TRDT), PERK entry (PRKE to
+      PRKF).
   {"op":"add-item","form":F,"sig":"KWDA","item":"Skyrim.esm:01E718"}, {"op":"remove-item",...}
       A FormID in or out of a list held in one subrecord (a FormID list, not
       structures or a fixed length: not_a_list); its count follows. The item

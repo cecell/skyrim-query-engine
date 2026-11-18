@@ -3003,6 +3003,76 @@ void TestEffectTakesItsConditions() {
     CHECK(SigsOf(g.Out(), id) == "EDID ENIT EFID EFIT CTDA CIS1");
 }
 
+void TestGroupItemsRemoved() {
+    // remove-sub of an item's first subrecord takes the whole item: a faction rank, a quest stage, objective or alias,
+    // a dialogue response, a perk entry (the shapes every Bethesda record has).
+    const uint32_t id = 0x01000800;
+    Bytes fact = Join({Sub("EDID", Str("Fact")), Sub("DATA", U32Bytes(0)), Sub("CRVA", Bytes(20, 0)), Sub("RNAM", U32Bytes(0)), Sub("MNAM", Str("Rank0 male")),
+                       Sub("FNAM", Str("Rank0 female")), Sub("RNAM", U32Bytes(1)), Sub("MNAM", Str("Rank1 male")), Sub("FNAM", Str("Rank1 female")),
+                       Sub("VENV", Bytes(12, 0))});
+    Fixture f(OneRecord("FACT", fact));
+    OpResult r = f.ed->Apply(Op(R"({"op":"remove-sub","form":"Test.esp:000800","sig":"RNAM","occurrence":1})"));
+    CHECK(r.ok);
+    CHECK(SigsOf(f.Out(), id) == "EDID DATA CRVA RNAM MNAM FNAM VENV");
+    CHECK(BytesOf(f.Out(), id, "MNAM") == Str("Rank0 male"));
+    r = f.ed->Apply(Op(R"({"op":"remove-sub","form":"Test.esp:000800","sig":"RNAM"})"));
+    CHECK(r.ok);
+    CHECK(SigsOf(f.Out(), id) == "EDID DATA CRVA VENV");
+
+    Bytes qust = Join({Sub("EDID", Str("Quest")), Sub("DNAM", Bytes(12, 0)), Sub("NEXT", Bytes{}), Sub("CTDA", Bytes(32, 1)), Sub("INDX", Bytes(4, 0)),
+                       Sub("QSDT", Bytes{0}), Sub("CNAM", Str("log 0")), Sub("INDX", Bytes{10, 0, 0, 0}), Sub("QSDT", Bytes{0}), Sub("CTDA", Bytes(32, 2)),
+                       Sub("CNAM", Str("log 10")), Sub("QOBJ", Bytes{10, 0}), Sub("FNAM", U32Bytes(0)), Sub("NNAM", Str("Obj 10")),
+                       Sub("QSTA", Bytes(8, 0)), Sub("CTDA", Bytes(32, 3)), Sub("QOBJ", Bytes{20, 0}), Sub("FNAM", U32Bytes(0)), Sub("NNAM", Str("Obj 20")),
+                       Sub("ANAM", U32Bytes(2)), Sub("ALST", U32Bytes(0)), Sub("ALID", Str("A0")), Sub("FNAM", U32Bytes(0)), Sub("CTDA", Bytes(32, 4)),
+                       Sub("VTCK", U32Bytes(0)), Sub("ALED", Bytes{}), Sub("ALLS", U32Bytes(1)), Sub("ALID", Str("A1")), Sub("FNAM", U32Bytes(0)),
+                       Sub("ALED", Bytes{})});
+    Fixture q(OneRecord("QUST", qust));
+    r = q.ed->Apply(Op(R"({"op":"remove-sub","form":"Test.esp:000800","sig":"INDX","occurrence":1})"));
+    CHECK(r.ok);
+    CHECK(SigsOf(q.Out(), id) == "EDID DNAM NEXT CTDA INDX QSDT CNAM QOBJ FNAM NNAM QSTA CTDA QOBJ FNAM NNAM ANAM ALST ALID FNAM CTDA VTCK ALED ALLS ALID FNAM ALED");
+    r = q.ed->Apply(Op(R"({"op":"remove-sub","form":"Test.esp:000800","sig":"QOBJ","occurrence":0})"));
+    CHECK(r.ok);
+    CHECK(SigsOf(q.Out(), id) == "EDID DNAM NEXT CTDA INDX QSDT CNAM QOBJ FNAM NNAM ANAM ALST ALID FNAM CTDA VTCK ALED ALLS ALID FNAM ALED");
+    CHECK(BytesOf(q.Out(), id, "NNAM") == Str("Obj 20"));
+    r = q.ed->Apply(Op(R"({"op":"remove-sub","form":"Test.esp:000800","sig":"ALST"})"));
+    CHECK(r.ok);
+    CHECK(SigsOf(q.Out(), id) == "EDID DNAM NEXT CTDA INDX QSDT CNAM QOBJ FNAM NNAM ANAM ALLS ALID FNAM ALED");
+    r = q.ed->Apply(Op(R"({"op":"remove-sub","form":"Test.esp:000800","sig":"ALLS"})"));
+    CHECK(r.ok);
+    r = q.ed->Apply(Op(R"({"op":"remove-sub","form":"Test.esp:000800","sig":"QOBJ"})"));
+    CHECK(r.ok);
+    r = q.ed->Apply(Op(R"({"op":"remove-sub","form":"Test.esp:000800","sig":"INDX"})"));
+    CHECK(r.ok);
+    CHECK(SigsOf(q.Out(), id) == "EDID DNAM NEXT CTDA ANAM");
+
+    Bytes info = Join({Sub("ENAM", Bytes(4, 0)), Sub("CNAM", Bytes{0}), Sub("TRDT", Bytes(24, 0)), Sub("NAM1", Str("one")), Sub("NAM2", Str("")),
+                       Sub("NAM3", Str("")), Sub("TRDT", Bytes(24, 1)), Sub("NAM1", Str("two")), Sub("NAM2", Str("")), Sub("NAM3", Str("")),
+                       Sub("CTDA", Bytes(32, 0))});
+    Fixture i(OneRecord("INFO", info));
+    r = i.ed->Apply(Op(R"({"op":"remove-sub","form":"Test.esp:000800","sig":"TRDT","occurrence":0})"));
+    CHECK(r.ok);
+    CHECK(SigsOf(i.Out(), id) == "ENAM CNAM TRDT NAM1 NAM2 NAM3 CTDA");
+    CHECK(BytesOf(i.Out(), id, "NAM1") == Str("two"));
+
+    Bytes perk = Join({Sub("EDID", Str("Perk")), Sub("DATA", Bytes(5, 0)), Sub("PRKE", Bytes{2, 0, 0}), Sub("DATA", Bytes{1, 2, 3}), Sub("PRKC", Bytes{0}),
+                       Sub("CTDA", Bytes(32, 0)), Sub("EPFT", Bytes{1}), Sub("EPFD", U32Bytes(0)), Sub("PRKF", Bytes{}), Sub("PRKE", Bytes{0, 0, 0}),
+                       Sub("DATA", Bytes(8, 0)), Sub("PRKF", Bytes{})});
+    Fixture p(OneRecord("PERK", perk));
+    r = p.ed->Apply(Op(R"({"op":"remove-sub","form":"Test.esp:000800","sig":"PRKE","occurrence":0})"));
+    CHECK(r.ok);
+    CHECK(SigsOf(p.Out(), id) == "EDID DATA PRKE DATA PRKF");
+    // A new entry after an entry goes past its PRKF.
+    r = p.ed->Apply(Op(R"({"op":"add-sub","form":"Test.esp:000800","sig":"PRKE","raw":"000000","after":"PRKE"})"));
+    CHECK(r.ok);
+    CHECK(SigsOf(p.Out(), id) == "EDID DATA PRKE DATA PRKF PRKE");
+    // With a VMAD (fragments may name the entry): said.
+    Fixture pv(OneRecord("PERK", Join({Sub("EDID", Str("Perk")), Sub("VMAD", Bytes{5, 0, 2, 0, 0, 0}), Sub("DATA", Bytes(5, 0)), Sub("PRKE", Bytes{2, 0, 0}),
+                                        Sub("DATA", Bytes{1, 2, 3}), Sub("PRKF", Bytes{})})));
+    r = pv.ed->Apply(Op(R"({"op":"remove-sub","form":"Test.esp:000800","sig":"PRKE"})"));
+    CHECK(r.ok && HasWarning(r, "fragments"));
+    CHECK(SigsOf(pv.Out(), id) == "EDID VMAD DATA");
+}
+
 void TestItemsOfSeveralSubrecords() {
     const uint32_t id = 0x01000800;
     // A furniture marker is ENAM + NAM0: removing one removes both.
@@ -6922,6 +6992,7 @@ int wmain(int argc, wchar_t** argv) {
     TestStoryNodeCount();
     TestEffectTakesItsConditions();
     TestItemsOfSeveralSubrecords();
+    TestGroupItemsRemoved();
     TestSetCountRefused();
     TestAddSubAtEndOfRun();
     TestIdleCount();
