@@ -472,16 +472,16 @@ void TestCoedWarnings() {
         CHECK(r.ok && WarningHas(r, "+4 = 00000038 (no record of Base.esm"));
         CHECK(!WarningHas(r, "give --data"));
     }
+    // remove-master Other.esm: nothing marked points at it, a +4 with an owner of unknown type does
+    Bytes rm = PluginWith({"Base.esm", "Other.esm"}, {{"CONT", 0x02000800, ContWith("DC", {{0x00000999, 0x01000801}}, 0x00000802)}}, 0x801);
     {
-        // remove-master Other.esm: nothing marked points at it, a +4 with an owner of unknown type does
-        Bytes rm = PluginWith({"Base.esm", "Other.esm"}, {{"CONT", 0x02000800, ContWith("DC", {{0x00000999, 0x01000801}}, 0x00000802)}}, 0x801);
         Fixture f(rm, "Rm.esp");
         OpResult r = f.ed->Apply(Op(R"({"op":"remove-master","name":"Other.esm"})"));
         CHECK(r.ok && WarningHas(r, "+4 = 01000801"));
     }
     {
         // a probe-only op (set-header to 1.70 reads every FormID) names nothing
-        Fixture f(dep, "Dep.esp");
+        Fixture f(rm, "Rm.esp");
         OpResult r = f.ed->Apply(Op(R"({"op":"set-header","version":1.70})"));
         CHECK(!WarningHas(r, "COED"));
     }
