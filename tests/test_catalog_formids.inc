@@ -255,7 +255,262 @@ void TestCoedInDatabase() {
     sqlite3_close(db);
 }
 
+// A plugin of records (type, form ID, body) with the given masters (none: an .esm with the ESM flag), one top group
+// per type in the order given.
+Bytes PluginWith(const std::vector<const char*>& masters, const std::vector<std::tuple<const char*, uint32_t, Bytes>>& recs, uint32_t next,
+                 float version = 1.71f) {
+    Bytes tes4 = Sub("HEDR", Hedr(version, static_cast<uint32_t>(recs.size()), next));
+    for (const char* m : masters) tes4 = Join({tes4, Sub("MAST", Str(m)), Sub("DATA", Bytes(8, 0))});
+    Bytes out = Rec("TES4", masters.empty() ? 1 : 0, 0, tes4);
+    for (size_t i = 0; i < recs.size();) {
+        const char* type = std::get<0>(recs[i]);
+        Bytes content;
+        for (; i < recs.size() && std::strcmp(std::get<0>(recs[i]), type) == 0; ++i)
+            content = Join({content, Rec(type, 0, std::get<1>(recs[i]), std::get<2>(recs[i]))});
+        out = Join({out, Group(Label(type), 0, content)});
+    }
+    return out;
+}
+// A CONT body with one CNTO + COED per (owner, +4).
+Bytes ContWith(const char* edid, const std::vector<std::pair<uint32_t, uint32_t>>& coeds, uint32_t item) {
+    Bytes b = Join({Sub("EDID", Str(edid)), Sub("COCT", U32Bytes(static_cast<uint32_t>(coeds.size())))});
+    for (const auto& [o, s] : coeds) b = Join({b, Sub("CNTO", Join({U32Bytes(item), U32Bytes(1)})), Sub("COED", Coed(o, s))});
+    return b;
+}
+bool WarningHas(const OpResult& r, const char* text) { return HasWarning(r, text); }
+
+// COED +4 of -1 (and 0) is "none", never a FormID, whatever the owner: renumber gives no "broken reference" FFFFFF,
+// change-formid may give out FFFFFF, compact-light never turns -1 into the record that held FFFFFF.
+void TestCoedNoneIsNoFormId() {
+    const uint32_t npc = 0x01000800, cont = 0x01000801;
+    Bytes contBody = ContWith("OC", {{npc, 0xFFFFFFFF}, {0x00000007, 0xFFFFFFFF}}, 0x00012EB7);
+    Bytes in = PluginOf({{"NPC_", npc, Join({Sub("EDID", Str("ON"))})}, {"CONT", cont, contBody}}, 0x802);
+    {
+        Fixture f(in);
+        OpResult r = f.ed->Apply(Op(R"({"op":"renumber","start":"000900"})"));
+        CHECK(r.ok);
+        CHECK(!WarningHas(r, "FFFFFF"));
+        CHECK(U32Of(f.Out(), 0x01000901, "COED", 4, 0) == 0xFFFFFFFF);
+    }
+    {
+        Fixture f(in);
+        OpResult r = f.ed->Apply(Op(R"({"op":"change-formid","form":"Test.esp:000801","objectId":"FFFFFF"})"));
+        CHECK(r.ok);
+    }
+    {
+        // an own record at FFFFFF moves into the light range; -1 stays -1
+        Bytes hi = PluginOf({{"MISC", 0x01FFFFFF, Join({Sub("EDID", Str("HI")), Sub("OBND", Bytes(12, 0))})},
+                             {"NPC_", npc, Join({Sub("EDID", Str("ON"))})},
+                             {"CONT", cont, contBody}},
+                            0x802);
+        Fixture f(hi);
+        OpResult r = f.ed->Apply(Op(R"({"op":"compact-light"})"));
+        CHECK(r.ok);
+        Bytes out = f.Out();
+        CHECK(!SubsOf(out, 0x01FFFFFF).size());
+        uint32_t contNow = 0;
+        for (uint32_t id = 0x01000800; id < 0x01000810 && !contNow; ++id)
+            if (U32Of(out, id, "COCT") == 2) contNow = id;
+        CHECK(contNow != 0);
+        CHECK(U32Of(out, contNow, "COED", 4, 0) == 0xFFFFFFFF);
+        CHECK(U32Of(out, contNow, "COED", 4, 1) == 0xFFFFFFFF);
+    }
+}
+
+// apply-map on a dependent of a renumbered master: an owner the map renumbers is found through the map (the row's
+// type, else the compacted copy at the new ID), with the compacted copy in --data as apply-map requires.
+void TestCoedOwnerThroughMap() {
+    auto temp = TestTemp() / L"skqeedit_coed_map";
+    std::filesystem::create_directories(temp / L"orig");
+    std::filesystem::create_directories(temp / L"new");
+    auto edid = [](const char* s) { return Join({Sub("EDID", Str(s))}); };
+    // Big.esm before and after compaction: MISC D00000 -> 800, NPC_ D01000 -> 801, GLOB D02000 -> 802, FACT D03000 -> 803.
+    Bytes bigOld = PluginWith({}, {{"GLOB", 0xD02000, edid("G")}, {"MISC", 0xD00000, edid("M")}, {"NPC_", 0xD01000, edid("N")}, {"FACT", 0xD03000, edid("F")}},
+                              0xD04000);
+    Bytes bigNew = PluginWith({}, {{"GLOB", 0x802, edid("G")}, {"MISC", 0x800, edid("M")}, {"NPC_", 0x801, edid("N")}, {"FACT", 0x803, edid("F")}}, 0x804);
+    WriteBytes(temp / L"orig" / L"Big.esm", bigOld);
+    WriteBytes(temp / L"new" / L"Big.esm", bigNew);
+    WriteText(temp / L"typed.csv", "# plugin: Big.esm\n# map source: test\nold_id,new_id,type,editor_id,how\n"
+                                   "D00000,000800,MISC,M,\nD01000,000801,NPC_,N,\nD02000,000802,GLOB,G,\nD03000,000803,FACT,F,\n");
+    WriteText(temp / L"untyped.csv", "# plugin: Big.esm\n# map source: test\nold_id,new_id\nD00000,000800\nD01000,000801\nD02000,000802\nD03000,000803\n");
+    Bytes dep = PluginWith({"Big.esm"}, {{"CONT", 0x01000800, ContWith("DC", {{0x00D01000, 0x00D02000}, {0x00D03000, 2}}, 0x00D00000)}}, 0x801);
+    auto run = [&](const std::filesystem::path& map, const std::filesystem::path& data, const std::string& extra, Bytes* out) {
+        Fixture f(dep, "Dep.esp");
+        f.ed->SetDataFolder(data.wstring());
+        OpResult r = f.ed->Apply(Op((R"({"op":"apply-map","map":")" + JsonPath(map) + "\"" + extra + "}").c_str()));
+        *out = f.Out();
+        return r;
+    };
+    Bytes out;
+    {
+        // the compacted master in the data folder, a typed map: +4 follows the Global, the rank stays
+        OpResult r = run(temp / L"typed.csv", temp / L"new", "", &out);
+        CHECK(r.ok);
+        CHECK(!WarningHas(r, "COED"));
+        CHECK(U32Of(out, 0x01000800, "COED", 0, 0, "Dep.esp") == 0x00000801);
+        CHECK(U32Of(out, 0x01000800, "COED", 4, 0, "Dep.esp") == 0x00000802);
+        CHECK(U32Of(out, 0x01000800, "COED", 4, 1, "Dep.esp") == 2);
+    }
+    {
+        // an untyped map: the owner's new ID in the compacted copy of the data folder
+        OpResult r = run(temp / L"untyped.csv", temp / L"new", "", &out);
+        CHECK(r.ok);
+        CHECK(U32Of(out, 0x01000800, "COED", 4, 0, "Dep.esp") == 0x00000802);
+    }
+    {
+        // an untyped map, the original in the data folder and the compacted copy as target_file
+        OpResult r = run(temp / L"untyped.csv", temp / L"orig", R"(,"target_file":")" + JsonPath(temp / L"new" / L"Big.esm") + "\"", &out);
+        CHECK(r.ok);
+        CHECK(U32Of(out, 0x01000800, "COED", 4, 0, "Dep.esp") == 0x00000802);
+    }
+    // A map from elsewhere that swaps an NPC_ and a FACT (the data folder holds the renumbered master): the FACT
+    // owner's rank 2 is never taken for a Global, although the old ID names the NPC_ in the renumbered copy.
+    std::filesystem::create_directories(temp / L"perm");
+    WriteBytes(temp / L"perm" / L"Perm.esm",
+               PluginWith({}, {{"GLOB", 0x802, edid("G")}, {"MISC", 0x803, edid("M")}, {"NPC_", 0x800, edid("N")}, {"FACT", 0x801, edid("F")}}, 0x804));
+    WriteText(temp / L"perm.csv", "# plugin: Perm.esm\n# map source: test\nold_id,new_id\n000002,000803\n000800,000801\n000801,000800\n");
+    Bytes dep3 = PluginWith({"Perm.esm"}, {{"CONT", 0x01000800, ContWith("DC", {{0x00000800, 2}}, 0x00000002)}}, 0x801);
+    {
+        Fixture f(dep3, "Dep.esp");
+        f.ed->SetDataFolder((temp / L"perm").wstring());
+        OpResult r = f.ed->Apply(Op((R"({"op":"apply-map","map":")" + JsonPath(temp / L"perm.csv") + "\"}").c_str()));
+        // the rank equals an old ID of the map: the audit asks about it, as for any rank
+        CHECK(!r.ok && r.code == "possible_formids");
+    }
+    {
+        Fixture f(dep3, "Dep.esp");
+        f.ed->SetDataFolder((temp / L"perm").wstring());
+        OpResult r = f.ed->Apply(Op((R"({"op":"apply-map","map":")" + JsonPath(temp / L"perm.csv") + R"(","force-possible":true})").c_str()));
+        CHECK(r.ok);
+        CHECK(U32Of(f.Out(), 0x01000800, "COED", 0, 0, "Dep.esp") == 0x00000801);
+        CHECK(U32Of(f.Out(), 0x01000800, "COED", 4, 0, "Dep.esp") == 2);
+    }
+}
+
+// build-db: -1 and 0 at COED +4 are "none": no xref row and no dangling reference, whatever the owner.
+void TestCoedNoneInDatabase() {
+    auto temp = TestTemp() / L"skqe_coed_none_db";
+    std::filesystem::create_directories(temp / L"Data");
+    auto edid = [](const char* s) { return Join({Sub("EDID", Str(s))}); };
+    Bytes base = PluginWith({}, {{"GLOB", 0x801, edid("G")}, {"MISC", 0x800, edid("M")}, {"NPC_", 0x802, edid("N")}, {"FACT", 0x803, edid("F")},
+                                 {"CONT", 0x804, ContWith("BC", {{0x802, 0xFFFFFFFF}, {0x803, 0xFFFFFFFF}, {0x802, 0x801}, {0x802, 0}}, 0x800)}},
+                            0x805);
+    WriteBytes(temp / L"Data" / L"Base.esm", base);
+    BuildOptions o;
+    o.out = (temp / L"none.db").wstring();
+    o.data = (temp / L"Data").wstring() + L"\\";
+    o.plugins = {"Base.esm"};
+    o.patterns = g_testDataDir + L"patterns.json";
+    o.quiet = true;
+    o.threads = 1;
+    std::string err;
+    int rc = BuildDb(o, &err);
+    CHECK(rc == 0);
+    if (rc != 0) return;
+    sqlite3* db = nullptr;
+    CHECK(sqlite3_open_v2(JsonPath(temp / L"none.db").c_str(), &db, SQLITE_OPEN_READONLY, nullptr) == SQLITE_OK);
+    auto one = [&](const char* sql) {
+        sqlite3_stmt* st = nullptr;
+        std::string out;
+        if (sqlite3_prepare_v2(db, sql, -1, &st, nullptr) == SQLITE_OK) {
+            while (sqlite3_step(st) == SQLITE_ROW) {
+                for (int c = 0; c < sqlite3_column_count(st); ++c)
+                    out += std::string(c ? "," : "") + (sqlite3_column_text(st, c) ? reinterpret_cast<const char*>(sqlite3_column_text(st, c)) : "null");
+                out += ";";
+            }
+        }
+        sqlite3_finalize(st);
+        return out;
+    };
+    CHECK(one("SELECT r.form_key & 16777215, r.ref_key & 16777215 FROM form_refs r JOIN ref_paths p USING (path_id) "
+              "WHERE p.path = 'COED.global_variable_or_rank'") == "2052,2049;");
+    CHECK(one("SELECT count(*) FROM dangling_refs") == "0;");
+    sqlite3_close(db);
+}
+
+// Copy paths: copy-as-override moves COED +4 with its Global for an NPC_ owner, into a plugin whose master list
+// puts the source at another index.
+void TestCoedCopied() {
+    auto temp = TestTemp() / L"skqeedit_coed_copy";
+    std::filesystem::create_directories(temp / L"data");
+    auto edid = [](const char* s) { return Join({Sub("EDID", Str(s))}); };
+    Bytes base = PluginWith({}, {{"GLOB", 0x801, edid("G")}, {"MISC", 0x800, edid("M")}, {"NPC_", 0x802, edid("N")}, {"FACT", 0x803, edid("F")},
+                                 {"CONT", 0x804, ContWith("BC", {{0x802, 0x801}, {0x803, 3}}, 0x800)}},
+                            0x805);
+    WriteBytes(temp / L"data" / L"Base.esm", base);
+    WriteBytes(temp / L"data" / L"Other.esm", PluginWith({}, {{"MISC", 0x800, edid("OM")}}, 0x801));
+    Bytes dep5 = PluginWith({"Other.esm", "Base.esm"}, {{"MISC", 0x02000800, edid("X")}}, 0x801);
+    Fixture f(dep5, "Dep5.esp");
+    f.ed->SetDataFolder((temp / L"data").wstring());
+    OpResult r = f.ed->Apply(Op((R"({"op":"copy-as-override","from":")" + JsonPath(temp / L"data" / L"Base.esm") + R"(","form":"Base.esm:000804"})").c_str()));
+    CHECK(r.ok);
+    CHECK(U32Of(f.Out(), 0x01000804, "COED", 0, 0, "Dep5.esp") == 0x01000802);
+    CHECK(U32Of(f.Out(), 0x01000804, "COED", 4, 0, "Dep5.esp") == 0x01000801);
+    CHECK(U32Of(f.Out(), 0x01000804, "COED", 4, 1, "Dep5.esp") == 3);
+}
+
+// The warning for a +4 kept as a number: a Global below 0x100 is named; the reason is right (no data folder, or the
+// owner is no record); remove-master names a +4 pointing into the removed master; probes name nothing.
+void TestCoedWarnings() {
+    auto temp = TestTemp() / L"skqeedit_coed_warn";
+    std::filesystem::create_directories(temp / L"data");
+    auto edid = [](const char* s) { return Join({Sub("EDID", Str(s))}); };
+    WriteBytes(temp / L"data" / L"Base.esm", PluginWith({}, {{"GLOB", 0x38, edid("G")}, {"NPC_", 0x802, edid("N")}}, 0x803));
+    WriteText(temp / L"low.csv", "# plugin: Base.esm\n# map source: skqeedit renumber\nold_id,new_id\n000038,000900\n");
+    // owner 000999: no record of Base.esm
+    Bytes dep = PluginWith({"Base.esm"}, {{"CONT", 0x01000800, ContWith("DC", {{0x00000999, 0x00000038}}, 0x00000802)}}, 0x801);
+    const std::string op = R"({"op":"apply-map","map":")" + JsonPath(temp / L"low.csv") + R"(","check_target":false})";
+    {
+        Fixture f(dep, "Dep.esp");
+        OpResult r = f.ed->Apply(Op(op.c_str()));
+        CHECK(r.ok && WarningHas(r, "+4 = 00000038 (no data folder to read Base.esm from (give --data))"));
+    }
+    {
+        Fixture f(dep, "Dep.esp");
+        f.ed->SetDataFolder((temp / L"data").wstring());
+        OpResult r = f.ed->Apply(Op(op.c_str()));
+        CHECK(r.ok && WarningHas(r, "+4 = 00000038 (no record of Base.esm"));
+        CHECK(!WarningHas(r, "give --data"));
+    }
+    {
+        // remove-master Other.esm: nothing marked points at it, a +4 with an owner of unknown type does
+        Bytes rm = PluginWith({"Base.esm", "Other.esm"}, {{"CONT", 0x02000800, ContWith("DC", {{0x00000999, 0x01000801}}, 0x00000802)}}, 0x801);
+        Fixture f(rm, "Rm.esp");
+        OpResult r = f.ed->Apply(Op(R"({"op":"remove-master","name":"Other.esm"})"));
+        CHECK(r.ok && WarningHas(r, "+4 = 01000801"));
+    }
+    {
+        // a probe-only op (set-header to 1.70 reads every FormID) names nothing
+        Fixture f(dep, "Dep.esp");
+        OpResult r = f.ed->Apply(Op(R"({"op":"set-header","version":1.70})"));
+        CHECK(!WarningHas(r, "COED"));
+    }
+}
+
+// HEDR below 1.71: an owner below 0x800 is Skyrim.esm's whatever its index, so it is looked up there.
+void TestCoedOwnerOldHedr() {
+    auto temp = TestTemp() / L"skqeedit_coed_hedr";
+    std::filesystem::create_directories(temp / L"data");
+    auto edid = [](const char* s) { return Join({Sub("EDID", Str(s))}); };
+    WriteBytes(temp / L"data" / L"Skyrim.esm", PluginWith({}, {{"NPC_", 0x7, edid("Player")}}, 0x800));
+    WriteBytes(temp / L"data" / L"Base.esm", PluginWith({}, {{"GLOB", 0x801, edid("G")}}, 0x802));
+    WriteText(temp / L"m.csv", "# plugin: Base.esm\n# map source: test\nold_id,new_id\n000801,000900\n");
+    // owner 01000007: index 1 is Base.esm, but HEDR 1.70 reads it as Skyrim.esm:000007 (the NPC_)
+    Bytes dep = PluginWith({"Skyrim.esm", "Base.esm"}, {{"CONT", 0x02000800, ContWith("DC", {{0x01000007, 0x01000801}}, 0x00000007)}}, 0x801, 1.70f);
+    Fixture f(dep, "Dep.esp");
+    f.ed->SetDataFolder((temp / L"data").wstring());
+    OpResult r = f.ed->Apply(Op((R"({"op":"apply-map","map":")" + JsonPath(temp / L"m.csv") + R"(","check_target":false})").c_str()));
+    CHECK(r.ok);
+    CHECK(U32Of(f.Out(), 0x02000800, "COED", 4, 0, "Dep.esp") == 0x01000900);
+}
+
 void RunCatalogFormidTests() {
+    TestCoedNoneIsNoFormId();
+    TestCoedOwnerThroughMap();
+    TestCoedNoneInDatabase();
+    TestCoedCopied();
+    TestCoedWarnings();
+    TestCoedOwnerOldHedr();
     TestPackCombatStyle();
     TestNewFormIdSignatures();
     TestLoadOnlyFieldsRefused();

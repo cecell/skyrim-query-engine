@@ -448,7 +448,8 @@ std::vector<Value> Select(const Value& v, const std::string& path) {
     return cur;
 }
 
-CoedSecond CoedSecondKind(uint32_t owner, const std::string& ownerType) {
+CoedSecond CoedSecondKind(uint32_t owner, const std::string& ownerType, uint32_t second) {
+    if (CoedSecondIsNone(second)) return CoedSecond::None;
     if (owner == 0) return CoedSecond::Rank;
     if (ownerType.empty()) return CoedSecond::Unknown;
     return ownerType == "NPC_" ? CoedSecond::Global : CoedSecond::Rank;

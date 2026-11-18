@@ -190,7 +190,11 @@
             };
             bool srcLocalized = (src->tes4()->flags() & 0x80) != 0;
             RemapStats stats;
-            NodePtr remapped = RemapRecord(ver, rt, map, srcLocalized, nullptr, 0, &stats);
+            // (A placed reference has no COED; the rule is applied all the same, as on every copy path.)
+            const CoedTypes coed = CoedOwnerTypesOfCopy(ver, *src, map);
+            const CoedNameIf nameIf = ChangedBy(map);
+            NodePtr remapped = RemapRecord(ver, rt, map, srcLocalized, nullptr, 0, &stats, &coed, &nameIf);
+            WarnCoedUnknown(std::move(stats.coedUnknown));
             if (stats.undecodable) {
                 UdrSkip(tally, form, rt, srcName + "'s version does not decode");
                 continue;

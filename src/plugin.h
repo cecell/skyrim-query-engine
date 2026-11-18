@@ -174,9 +174,12 @@ std::vector<Value> Select(const Value& v, const std::string& path);
 constexpr size_t kCoedOwnerOffset = 0;
 constexpr size_t kCoedGlobalOrRankOffset = 4;
 constexpr const char* kCoedGlobalOrRankPath = "COED.global_variable_or_rank";
-enum class CoedSecond { Rank, Global, Unknown };
-// What +4 holds, given the owner's FormID and record type (empty: the type
-// could not be found). No owner (0): a number.
-CoedSecond CoedSecondKind(uint32_t owner, const std::string& ownerType);
+enum class CoedSecond { None, Rank, Global, Unknown };
+// +4 of 0 or -1 (0xFFFFFFFF) is "none" (no Global, no rank) whatever the
+// owner: never a FormID.
+constexpr bool CoedSecondIsNone(uint32_t second) { return second == 0 || second == 0xFFFFFFFFu; }
+// What +4 (`second`) holds, given the owner's FormID and record type (empty:
+// the type could not be found). None for 0 and -1; no owner (0): a number.
+CoedSecond CoedSecondKind(uint32_t owner, const std::string& ownerType, uint32_t second);
 
 }  // namespace skqe

@@ -302,8 +302,8 @@ struct StringRow {
 constexpr int kOverflowTable = -1, kRawTable = -2, kRefsTable = -3;
 // Rows for rebuilding a plugin from the database (--with rebuild).
 constexpr int kRbNodeTable = -4, kRbFileTable = -5, kRbStatTable = -6;
-// A COED whose +4 is not 0 (form_key, plugin_no, owner key, +4 read as a key, record type): an xref row once the
-// owner turns out to be an NPC_ (ResolveCoed).
+// A COED whose +4 is not "none" (0 or -1) (form_key, plugin_no, owner key, +4 read as a key, record type, +4 as
+// stored): an xref row once the owner turns out to be an NPC_ (ResolveCoed).
 constexpr int kCoedTable = -7;
 
 struct TableRow {
@@ -525,7 +525,7 @@ void DecodePlugin(const PluginInfo& info, const std::vector<PluginInfo>& all,
         }
         if (tt >= 0) batch.rows.push_back(std::move(main));
         // COED +4 is a Global's FormID when the owner is an NPC_, else a rank: kept for ResolveCoed, which knows
-        // every plugin's forms. The column keeps the number as stored.
+        // every plugin's forms. The column keeps the number as stored. 0 and -1 are "none", never a FormID.
         if (refsOn && core) {
             for (const Field& f : fields) {
                 if (f.sig != "COED" || !f.decoded || f.value.kind() != Value::Kind::Map) continue;
@@ -533,10 +533,11 @@ void DecodePlugin(const PluginInfo& info, const std::vector<PluginInfo>& all,
                 const Value* second = f.value.Find("global_variable_or_rank");
                 int64_t ownerKey, v;
                 if (!owner || !second || !owner->ToInt(&ownerKey) || !second->ToInt(&v)) continue;
-                if (ownerKey % kKeyShift == 0 || v == 0) continue;
+                const uint32_t raw = static_cast<uint32_t>(v);
+                if (ownerKey % kKeyShift == 0 || CoedSecondIsNone(raw)) continue;
                 batch.rows.push_back({kCoedTable,
-                                      {Cell::Int(key), Cell::Int(info.no), Cell::Int(ownerKey),
-                                       Cell::Int(keyOf(static_cast<uint32_t>(v))), Cell::Text(rt)}});
+                                      {Cell::Int(key), Cell::Int(info.no), Cell::Int(ownerKey), Cell::Int(keyOf(raw)), Cell::Text(rt),
+                                       Cell::Int(raw)}});
             }
         }
     };
@@ -1721,8 +1722,9 @@ struct RowSink {
 };
 
 // COED +4 (CoedSecondKind): an xref row, path COED.global_variable_or_rank, for each COED whose owner is an NPC_
-// in the database (any plugin's copy). An owner the database doesn't hold leaves +4 a number. Plugins in `failed`
-// are skipped (their rows are gone).
+// in the database. When copies of the owner differ in type, the last in load order (the winner) decides. An owner the
+// database doesn't hold leaves +4 a number; 0 and -1 never get here (none). Plugins in `failed` are skipped (their
+// rows are gone).
 bool ResolveCoed(Db& db, RowSink& sink, const std::vector<int>& failed, std::string* error) {
     if (sink.coed.empty()) return true;
     if (!db.Exec("CREATE TEMP TABLE coed_owner(owner_key INTEGER PRIMARY KEY);", error)) return false;
@@ -1733,7 +1735,7 @@ bool ResolveCoed(Db& db, RowSink& sink, const std::vector<int>& failed, std::str
     }
     std::unordered_map<int64_t, std::string> types;
     {
-        Stmt q{db.Prepare("SELECT f.form_key, f.type FROM forms f JOIN coed_owner o ON o.owner_key = f.form_key", error)};
+        Stmt q{db.Prepare("SELECT f.form_key, f.type FROM forms f JOIN coed_owner o ON o.owner_key = f.form_key ORDER BY f.plugin_no", error)};
         if (!q.st) return false;
         while (sqlite3_step(q.st) == SQLITE_ROW)
             types[sqlite3_column_int64(q.st, 0)] = reinterpret_cast<const char*>(sqlite3_column_text(q.st, 1));
@@ -1742,7 +1744,8 @@ bool ResolveCoed(Db& db, RowSink& sink, const std::vector<int>& failed, std::str
         if (std::find(failed.begin(), failed.end(), static_cast<int>(c[1].i)) != failed.end()) continue;
         auto it = types.find(c[2].i);
         const uint32_t owner = static_cast<uint32_t>(c[2].i & 0xFFFFFF) | 1;  // non-zero: an owner is there
-        if (CoedSecondKind(owner, it == types.end() ? std::string() : it->second) != CoedSecond::Global) continue;
+        const uint32_t second = static_cast<uint32_t>(c[5].i);
+        if (CoedSecondKind(owner, it == types.end() ? std::string() : it->second, second) != CoedSecond::Global) continue;
         sink.insRef.Int(1, c[0].i).Int(2, c[1].i).Int(3, c[3].i).Int(4, sink.PathId(c[4].s, kCoedGlobalOrRankPath));
         if (!sink.insRef.Run()) {
             *error = db.Message();
