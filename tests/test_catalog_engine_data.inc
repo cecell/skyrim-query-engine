@@ -94,7 +94,7 @@ void TestContextFields() {
 void TestBool32Uint64Fields() {
     Bytes mato = Join({Bytes(28, 0), F32Bytes(0.5f), F32Bytes(1), F32Bytes(1), F32Bytes(1), U32Bytes(1), U32Bytes(2)});
     std::string m = FieldJson(OneOf("MATO", {{"EDID", Str("M")}, {"DATA", mato}}), "DATA");
-    CHECK(m.find(R"("single_pass":true,"_4":true)") != std::string::npos);
+    CHECK(m.find(R"("single_pass":true,"_4":2)") != std::string::npos);
     {
         Fixture f(OneOf("MATO", {{"EDID", Str("M")}, {"DATA", mato}}));
         CHECK(Same(f.Out(), OneOf("MATO", {{"EDID", Str("M")}, {"DATA", mato}})));  // 2 stays 2
@@ -112,7 +112,7 @@ void TestBool32Uint64Fields() {
     if (p)
         for (const auto& f : p->Fields(p->header()))
             if (f.sig == "DATA") got = ListJson(f.value);
-    CHECK(got == "4294971392");
+    CHECK(got == R"("4294971392")");
 }
 
 // Display transforms: values as stored, as the CK shows them only when asked for.

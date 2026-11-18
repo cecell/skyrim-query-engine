@@ -745,7 +745,7 @@ OPTIONS
   --threads <n>            decode threads (default: logical cores - 1).
   --quiet                  no progress output.
 
-WHAT IS IN IT (schema version 10)
+WHAT IS IN IT (schema version 15)
   plugins         one row per plugin: plugin_no (its number in this DB),
                   load_order, mod_index (light slot for light plugins),
                   is_light, is_master, header facts, size, mtime, crc32.
@@ -843,7 +843,9 @@ WHAT IS IN IT (schema version 10)
   st_tables, st_columns  the data dictionary: every table and column, with
                   its subrecord, its skqe export path, what a key column
                   refers to, xEdit's name for the subrecord, and notes
-                  (how to read a BLOB column).
+                  (how to read a BLOB column). disp_transform: how the
+                  Creation Kit shows a stored number ("x255", "1/x", "/24",
+                  ... "if:type=1,3"): skqe export --display applies it.
 
 KEYS
   form_key = owner plugin_no * 16777216 + object ID. It is the same in every
@@ -1787,7 +1789,8 @@ int ExportLoadOrder(const LoadOrderExport& req, const PatternCatalog& cat, std::
     struct Row {
         std::string key;      // the form, lower case; no form list
         size_t wantedNo = 0;  // the form; with a form list
-        Value json = Value::Map();
+        Value json = Value::Map();   // as stored: what copies are compared by
+        Value shown;                 // --display with a conflict mode: the same, displayed, for printing only
         std::string csv;
     };
     std::vector<std::vector<Row>> rowsOf(names.size());
@@ -1802,7 +1805,10 @@ int ExportLoadOrder(const LoadOrderExport& req, const PatternCatalog& cat, std::
             path += WidenUtf8(names[i]);
             std::string openErr;
             auto plugin = Plugin::Open(path, cat, &openErr);
-            if (plugin) plugin->SetDisplay(gDisplay);
+            // Copies are compared by their stored values: a display transform rounds, so two different values can
+            // show the same. With a conflict mode the displayed values are rendered apart, for printing only.
+            const bool compares = req.conflicts != LoadOrderExport::Conflicts::Off;
+            if (plugin) plugin->SetDisplay(gDisplay && !compares);
             shownOf[i] = names[i];
             if (!plugin) {
                 std::lock_guard<std::mutex> lock(errMutex);
@@ -1816,7 +1822,16 @@ int ExportLoadOrder(const LoadOrderExport& req, const PatternCatalog& cat, std::
                 if (req.forms.empty()) row.key = LowerAscii(plugin->FormKey(r.formId));
                 if (req.csv) row.csv = RowCsv(*plugin, r, req.specs);
                 else RowJson(*plugin, r, req.specs, &row.json);
-                if (req.conflicts != LoadOrderExport::Conflicts::Off) ConflictFields(r, req.specs, &row.json);
+                if (compares) {
+                    ConflictFields(r, req.specs, &row.json);
+                    if (gDisplay && !req.csv) {
+                        plugin->SetDisplay(true);
+                        row.shown = Value::Map();
+                        RowJson(*plugin, r, req.specs, &row.shown);
+                        ConflictFields(r, req.specs, &row.shown);
+                        plugin->SetDisplay(false);
+                    }
+                }
                 rowsOf[i].push_back(std::move(row));
             };
             if (!req.forms.empty()) {
@@ -1945,7 +1960,8 @@ int ExportLoadOrder(const LoadOrderExport& req, const PatternCatalog& cat, std::
                 obj.Set("load_order", Value::Int(static_cast<int64_t>(copy.plugin)));
                 obj.Set("winner", Value::Bool(winner));
                 if (req.allPlugins) obj.Set("active", Value::Bool(isActive(copy.plugin)));
-                for (const auto& [k, v] : copy.row->json.Members()) {
+                const Value& printed = copy.row->shown.kind() == Value::Kind::Map ? copy.row->shown : copy.row->json;
+                for (const auto& [k, v] : printed.Members()) {
                     if (conflictMode && k == "fields") {
                         Value only = Value::Map();
                         for (const auto& key : conflicting) {

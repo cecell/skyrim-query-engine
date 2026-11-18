@@ -253,6 +253,26 @@ struct Rebuilder::Impl {
                 return false;
             }
         }
+        {
+            // Values are read back through this build's catalogue: a database another version wrote (other
+            // columns, other names) would not encode back to its bytes.
+            auto one = [&](const char* sql) {
+                std::string ignored2, v;
+                Stmt q{db.Prepare(sql, &ignored2)};
+                if (q.st && sqlite3_step(q.st) == SQLITE_ROW && sqlite3_column_text(q.st, 0))
+                    v = reinterpret_cast<const char*>(sqlite3_column_text(q.st, 0));
+                return v;
+            };
+            const std::string schema = one("SELECT value FROM skqe_meta WHERE key='schema_version'");
+            const std::string dml = one("SELECT dml_version FROM skqe_version");
+            if (schema != std::to_string(DbSchemaVersion()) || dml != std::to_string(DbDmlVersion())) {
+                *error = "the database has schema " + (schema.empty() ? std::string("?") : schema) + " / dml " +
+                         (dml.empty() ? std::string("?") : dml) + "; this skqeedit reads schema " +
+                         std::to_string(DbSchemaVersion()) + " / dml " + std::to_string(DbDmlVersion()) +
+                         ": build the database again with this version's skqe build-db";
+                return false;
+            }
+        }
         nodes.st = db.Prepare(
             "SELECT depth, kind, sig, a, b, c, d, layout_id, form_key, dup_no, field_count, deflate_hdr, extras, tail, raw_body "
             "FROM rb_nodes WHERE plugin_no = ? ORDER BY seq",

@@ -129,7 +129,7 @@ void TestRecordContextSelectors() {
     RecordContext pc("PACK", 44, false);
     pc.Next("EDID", nullptr, 0);
     pc.Next("BNAM", nullptr, 0);
-    CHECK(DecodeJson(*prev, {2, 0, 0, 0}, pc.Next("PNAM", nullptr, 0)) == "true");
+    CHECK(DecodeJson(*prev, {1, 0, 0, 0}, pc.Next("PNAM", nullptr, 0)) == "true");
     CHECK(DecodeJson(*prev, Str("Travel"), pc.Next("PNAM", nullptr, 0)) == R"("Travel")");
     CHECK(RoundTrips(*snam, phase, DecodeContext()));
     // An encoder learns a subrecord's bytes only after encoding it: Begin / Seen give the same context as Next.
@@ -164,22 +164,22 @@ void TestRecordContextSelectors() {
     CHECK(Refused(R"({"t":"union","on":"$x","cases":{"a..b":"uint8"}})"));
 }
 
-// A 4-byte bool (any value but 0 is true) and a uint64.
+// A 4-byte bool (0 false, 1 true, any other value the number it is) and a uint64 (decimal text).
 void TestBool32AndUint64() {
     auto b = PatternOf(R"({"t":"bool32"})");
-    CHECK(DecodeJson(*b, {0, 0, 0, 0}) == "false" && DecodeJson(*b, {1, 0, 0, 0}) == "true" && DecodeJson(*b, {0, 0, 0, 2}) == "true");
+    CHECK(DecodeJson(*b, {0, 0, 0, 0}) == "false" && DecodeJson(*b, {1, 0, 0, 0}) == "true" && DecodeJson(*b, {0, 0, 0, 2}) == "33554432");
     CHECK(RoundTrips(*b, {1, 0, 0, 0}) && RoundTrips(*b, {0, 0, 0, 2}));  // 2: kept as stored
     Bytes enc;
     std::string err;
     CHECK(EncodeLeaf(*b, Value::Bool(true), nullptr, 0, false, &enc, &err) && enc == (Bytes{1, 0, 0, 0}));
     CHECK(ShapeOf(*b).kind == Shape::Kind::Bool && LeafTypeName(*b) == "bool32");
     auto u = PatternOf(R"({"t":"uint64","id":"master_size"})");
-    CHECK(DecodeJson(*u, {0x00, 0x10, 0, 0, 1, 0, 0, 0}) == "4294971392");
+    CHECK(DecodeJson(*u, {0x00, 0x10, 0, 0, 1, 0, 0, 0}) == R"("4294971392")");
     CHECK(DecodeJson(*u, Bytes(8, 0xFF)) == R"("18446744073709551615")");  // beyond int64: decimal text
     CHECK(RoundTrips(*u, Bytes(8, 0xFF)) && RoundTrips(*u, {1, 2, 3, 4, 5, 6, 7, 8}));
     CHECK(EncodeLeaf(*u, Value::Str("18446744073709551615"), nullptr, 0, false, &enc, &err) && enc == Bytes(8, 0xFF));
     CHECK(!EncodeLeaf(*u, Value::Int(-1), nullptr, 0, false, &enc, &err));
-    CHECK(ShapeOf(*u).kind == Shape::Kind::Int);
+    CHECK(ShapeOf(*u).kind == Shape::Kind::Text);
 }
 
 // Display transforms: the value as stored unless display is asked for.

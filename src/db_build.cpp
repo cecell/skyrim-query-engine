@@ -31,17 +31,26 @@
 namespace skqe {
 namespace {
 
-constexpr int kSchemaVersion = 14;  // 14: st_columns.disp_transform; packed members, place-chosen fields (AVIF.CNAM child_node,
+constexpr int kSchemaVersion = 15;  // 15: _unnamed_bits columns of packed integers, uint64 columns as TEXT
+                                    // 14: 14: st_columns.disp_transform; packed members, place-chosen fields (AVIF.CNAM child_node,
                                     // QUST.FNAM flags_objective / flags_loc_alias), SPGD.DATA extra_slots ... as columns
                                     // 13: field types corrected (columns retyped, padding as bytes, repeating fields as
                                     // child tables, new value and flag lists)
                                     // 12: tables / columns of the catalogue's new FormID fields (scol_onam, scpt_scro, flor.knam ...)
                                     // 11: NPC_ tables keep the 4th character (npc_, npc__snam); skqe_version; st_record_types
                                     // (the rb_* tables of --with rebuild are optional and need no new number)
-constexpr int kDmlVersion = 4;  // 4: packed members, fields chosen by their place, bool32 / uint64, texture hashes by form
+constexpr int kDmlVersion = 5;  // 5: packed bits no member names and bool32 values other than 0 / 1 shown; uint64 as text
+                                // 4: 4: packed members, fields chosen by their place, bool32 / uint64, texture hashes by form
                                 // version, VMAD names
                                 // 3: field types and signedness corrected; value and flag list names
                                 // 2: PACK.CNAM with no ANAM before it is a FormID (a form key and an xref row)
+}  // namespace
+
+int DbSchemaVersion() { return kSchemaVersion; }
+int DbDmlVersion() { return kDmlVersion; }
+
+namespace {
+
 #ifndef SKQE_VERSION
 #define SKQE_VERSION "dev"
 #endif

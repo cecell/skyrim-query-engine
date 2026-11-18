@@ -55,6 +55,7 @@ struct Pattern {
     Prim prim = Prim::U8;
     std::optional<std::string> bindAs;
     std::optional<std::map<std::string, std::string>> enumMap;
+    std::map<std::string, int64_t> enumAliases;  // "aliases": earlier names still taken as input (never shown)
     std::string scaledRead = "uint8";
     double scaledOffset = 0.0;
     double scaledDivisor = 1.0;
@@ -81,7 +82,8 @@ struct Pattern {
     // Bitfield, Packed (and a packed member: its integer's width)
     int size = 4;
     std::map<int, std::string> bits;
-    // Packed: the members are in `items` (each with its id)
+    // Packed: the members are in `items` (each with its id); `covered` = the bits some member names
+    uint32_t covered = 0;
 
     bool usesRemaining = false;  // this node or one below it reads $_remaining
 };
@@ -244,6 +246,17 @@ std::shared_ptr<const Pattern> Compile(const Value& j) {
     p->usesRemaining = (p->type == PType::Union && p->on == "$_remaining") || ReadsRemaining(p->n) ||
                        (p->body && p->body->usesRemaining) || (p->deflt && p->deflt->usesRemaining);
     for (const auto& item : p->items) p->usesRemaining = p->usesRemaining || item.first->usesRemaining;
+    if (p->type == PType::Seq) {
+        // Members of a packed integer without an id join this structure; its unnamed bits would too, under one
+        // name, so only one such integer here may leave bits unnamed.
+        int gaps = 0;
+        for (const auto& item : p->items) {
+            const Pattern& c = *item.first;
+            const uint32_t width = c.size >= 4 ? 0xFFFFFFFFu : (1u << (8 * c.size)) - 1;
+            if (c.type == PType::Packed && !item.second && (width & ~c.covered)) ++gaps;
+        }
+        if (gaps > 1) BadShape("two packed integers without an id leave bits unnamed in one structure");
+    }
     for (const auto& kv : p->cases) p->usesRemaining = p->usesRemaining || kv.second->usesRemaining;
     return c;
 }
@@ -276,6 +289,13 @@ std::shared_ptr<const Pattern> CompileNode(const Value& j) {
     if (prim != PrimNames().end()) {
         p->prim = prim->second;
         if (const Value* as = j.Find("as"); as && as->IsString()) p->bindAs = as->AsString();
+        if (const Value* a = j.Find("aliases"); a && a->kind() == Value::Kind::Map) {
+            for (const auto& m : a->Members()) {
+                int64_t n;
+                if (!m.second.ToInt(&n)) BadShape("enum alias not a number: " + m.first);
+                p->enumAliases[m.first] = n;
+            }
+        }
         if (const Value* e = j.Find("enum"); e && e->kind() == Value::Kind::Map) {
             p->enumMap.emplace();
             for (const auto& m : e->Members()) {
@@ -318,6 +338,15 @@ std::shared_ptr<const Pattern> CompileNode(const Value& j) {
         const Value* on = j.Find("on");
         if (!on || !on->IsString()) BadShape("union missing 'on'");
         p->on = on->AsString();
+        if (p->on.rfind("$@LAST:", 0) == 0) {  // checked here, not first when a record has a subrecord before it
+            std::string list = p->on.substr(7);
+            for (size_t q = 0; q <= list.size();) {
+                size_t c = list.find(',', q);
+                if ((c == std::string::npos ? list.size() : c) - q != 4) BadShape("$@LAST: signatures are 4 characters: " + p->on);
+                if (c == std::string::npos) break;
+                q = c + 1;
+            }
+        }
         if (const Value* mask = j.Find("mask")) {
             int64_t m;
             if (!mask->ToInt(&m)) BadShape("union 'mask' must be an integer");
@@ -334,6 +363,8 @@ std::shared_ptr<const Pattern> CompileNode(const Value& j) {
                     if (dots == 0 || e1 != m.first.c_str() + dots || dots + 2 >= m.first.size() || *e2 || hi < lo) {
                         BadShape("union case range not lo..hi: " + m.first);
                     }
+                    for (const auto& [l2, h2, arm] : p->ranges)
+                        if (lo <= h2 && l2 <= hi) BadShape("union case ranges overlap: " + m.first);
                     p->ranges.emplace_back(lo, hi, Compile(m.second));
                     continue;
                 }
@@ -406,6 +437,7 @@ std::shared_ptr<const Pattern> CompileNode(const Value& j) {
             CompileDisplay(m, mp.get());
             p->items.emplace_back(mp, id);
         }
+        p->covered = static_cast<uint32_t>(used);
     } else {
         throw PatternError(false, "Unknown structural node type: " + t);
     }
@@ -480,6 +512,7 @@ public:
         frames_.resize(m.first);
         frames_.back().resize(m.second, {"", Value()});
     }
+    bool deferDisplay = false;                // see Exec
     std::vector<TraceLeaf>* trace = nullptr;  // set by TraceSubrecord: also report where each leaf's bytes are
     Recorder* rec = nullptr;                  // set by CaptureSubrecord: note what the value cannot say
 
@@ -575,11 +608,16 @@ std::string ReadZ(Cursor& cur) {
     return s;
 }
 
-// A uint64 as an integer, or as its decimal text when it does not fit int64.
-Value U64Value(uint64_t u) {
-    if (u <= static_cast<uint64_t>(INT64_MAX)) return Value::Int(static_cast<int64_t>(u));
-    return Value::Str(std::to_string(u));
+// A uint64 as its decimal text, always: one JSON type for every value, and a
+// TEXT column that keeps all 64 bits (SQLite has no unsigned 64-bit integer).
+Value U64Value(uint64_t u) { return Value::Str(std::to_string(u)); }
+
+// Bits of a packed integer no member names, as they sit in it (0 when none).
+uint32_t Unnamed(const Pattern& p, uint32_t raw) {
+    const uint32_t width = p.size >= 4 ? 0xFFFFFFFFu : (1u << (8 * p.size)) - 1;
+    return raw & width & ~p.covered;
 }
+const char kUnnamedBits[] = "_unnamed_bits";
 
 // The value of one member of a packed integer.
 Value MemberValue(const Pattern& m, uint32_t raw) {
@@ -614,7 +652,10 @@ bool DisplayNumber(const Pattern& p, const Value& raw, Value* out) {
         }
     }
     if (!std::isfinite(d)) return false;
-    d = std::round(d * 1e6) / 1e6;
+    // 9 significant digits: what a float32 can say, and no small value rounds to 0.
+    char buf[40];
+    snprintf(buf, sizeof(buf), "%.9g", d);
+    d = strtod(buf, nullptr);
     if (d == 0) d = 0;  // no -0
     *out = Value::Float(d);
     return true;
@@ -657,7 +698,11 @@ Value ExecPrim(const Pattern& node, Cursor& cur, Scope& scope) {
             break;
         }
         case Prim::Bool: v = Value::Bool(cur.U8() != 0); break;
-        case Prim::Bool32: v = Value::Bool(cur.U32() != 0); break;  // any value but 0 is true
+        case Prim::Bool32: {  // 0 false, 1 true; any other value as the number it is, so no byte is hidden
+            uint32_t b = cur.U32();
+            v = b <= 1 ? Value::Bool(b != 0) : Value::Int(b);
+            break;
+        }
         case Prim::U64: {
             uint64_t lo = cur.U32();
             uint64_t hi = cur.U32();
@@ -823,6 +868,10 @@ bool Spliced(const std::pair<std::shared_ptr<const Pattern>, std::optional<std::
 
 // nullopt = a skip, which an enclosing seq drops.
 std::optional<Value> Exec(const Pattern& p, Cursor& cur, Scope& scope) {
+    // A structure that applies its members' display transforms itself (after reading all of them, so a
+    // condition tests a sibling's stored value) sets this for the member it is about to read.
+    const bool deferred = scope.deferDisplay;
+    scope.deferDisplay = false;
     switch (p.type) {
         case PType::Prim: {
             size_t start = cur.pos;
@@ -830,7 +879,7 @@ std::optional<Value> Exec(const Pattern& p, Cursor& cur, Scope& scope) {
             Value v = ExecPrim(p, cur, scope);
             if (scope.trace) scope.trace->push_back({"", start, cur.pos - start, &p, v, p.bindAs.has_value()});
             if (scope.rec) RecordLeaf(p, site, cur.data + start, cur.pos - start, v, scope);
-            if (scope.display() && !p.dispSteps.empty() && p.dispIfField.empty()) {
+            if (scope.display() && !deferred && !p.dispSteps.empty() && p.dispIfField.empty()) {
                 Value shown;
                 if (DisplayNumber(p, v, &shown)) v = std::move(shown);
             }
@@ -840,58 +889,70 @@ std::optional<Value> Exec(const Pattern& p, Cursor& cur, Scope& scope) {
         case PType::Seq: {
             std::vector<Value> results;
             std::vector<std::optional<std::string>> ids;
-            std::vector<const Pattern*> leafOf;  // the pattern behind each result, when it is a leaf with a display
+            std::vector<size_t> pos;              // the "_n" a result without an id is named by
+            std::vector<const Pattern*> leafOf;   // the leaf behind each result (displays), or null
             bool labeled = false;
+            size_t next = 0;
             std::vector<std::pair<size_t, size_t>> ranges;  // leaves each result reported
+            const bool display = scope.display();
             for (const auto& item : p.items) {
                 size_t mark = scope.trace ? scope.trace->size() : 0;
+                const bool direct = item.first->type == PType::Prim || Spliced(item);
+                scope.deferDisplay = display && direct;  // applied below, from stored values
                 std::optional<Value> r = Exec(*item.first, cur, scope);
+                scope.deferDisplay = false;
                 if (!r) continue;
                 if (Spliced(item) && r->kind() == Value::Kind::Map) {
                     // The members' leaves already have their paths at this level.
                     for (size_t k = 0; k < r->Members().size(); ++k) {
                         results.push_back(r->Members()[k].second);
                         ids.push_back(r->Members()[k].first);
-                        leafOf.push_back(item.first->items[k].first.get());
+                        pos.push_back(next);
+                        leafOf.push_back(k < item.first->items.size() ? item.first->items[k].first.get() : nullptr);
                         if (scope.trace) ranges.emplace_back(scope.trace->size(), scope.trace->size());
                     }
+                    next += item.first->items.size();  // the same whether its unnamed bits are set or not
                     labeled = true;
                     continue;
                 }
                 results.push_back(std::move(*r));
                 ids.push_back(item.second);
-                leafOf.push_back(item.first.get());
+                pos.push_back(next++);
+                leafOf.push_back(direct ? item.first.get() : nullptr);
                 if (item.second) labeled = true;
                 if (scope.trace) ranges.emplace_back(mark, scope.trace->size());
             }
             if (scope.trace && (labeled || !p.unwrap || results.size() != 1)) {
                 for (size_t i = 0; i < ranges.size(); ++i) {
-                    std::string seg = labeled ? (ids[i] ? *ids[i] : "_" + std::to_string(i)) : "[" + std::to_string(i) + "]";
+                    std::string seg = labeled ? (ids[i] ? *ids[i] : "_" + std::to_string(pos[i])) : "[" + std::to_string(i) + "]";
                     PrefixLeaves(scope.trace, ranges[i].first, ranges[i].second, seg);
                 }
             }
-            if (scope.display()) {
-                // Display transforms with a condition on a sibling ("x2 if:type=1,3"): the
-                // sibling may come after the leaf, so they are applied once the structure is read.
+            if (display) {
+                // Every direct member's transform, applied once the structure is read: a condition ("x2
+                // if:type=1,3") tests the sibling's stored value, which may come after the leaf.
+                const std::vector<Value> stored = results;
                 for (size_t i = 0; i < results.size(); ++i) {
                     const Pattern* lp = leafOf[i];
-                    if (!lp || lp->dispIfField.empty() || lp->type != PType::Prim) continue;
-                    const Value* sib = nullptr;
-                    for (size_t k = 0; k < results.size(); ++k)
-                        if (ids[k] && *ids[k] == lp->dispIfField) sib = &results[k];
-                    int64_t sv;
-                    if (!sib || !sib->ToInt(&sv) ||
-                        std::find(lp->dispIf.begin(), lp->dispIf.end(), sv) == lp->dispIf.end()) {
-                        continue;
+                    if (!lp || lp->dispSteps.empty()) continue;
+                    if (!lp->dispIfField.empty()) {
+                        const Value* sib = nullptr;
+                        for (size_t k = 0; k < stored.size(); ++k)
+                            if (ids[k] && *ids[k] == lp->dispIfField) sib = &stored[k];
+                        int64_t sv;
+                        if (!sib || sib->kind() == Value::Kind::Float || !sib->ToInt(&sv) ||
+                            std::find(lp->dispIf.begin(), lp->dispIf.end(), sv) == lp->dispIf.end()) {
+                            continue;
+                        }
                     }
                     Value shown;
-                    if (DisplayNumber(*lp, results[i], &shown)) results[i] = std::move(shown);
+                    if (DisplayNumber(*lp, stored[i], &shown)) results[i] = std::move(shown);
                 }
             }
             if (labeled) {
                 Value m = Value::Map();
                 for (size_t i = 0; i < results.size(); ++i) {
-                    m.Set(ids[i] ? *ids[i] : "_" + std::to_string(i), std::move(results[i]));
+                    m.Set(ids[i] ? *ids[i] : "_" + std::to_string(pos[i]), std::move(results[i]));
                 }
                 return m;
             }
@@ -1064,13 +1125,19 @@ std::optional<Value> Exec(const Pattern& p, Cursor& cur, Scope& scope) {
                     scope.trace->push_back({*id, start, cur.pos - start, member.get(), v,
                                             p.bindAs.has_value() || member->bindAs.has_value()});
                 }
-                if (scope.display() && !member->dispSteps.empty() && member->dispIfField.empty()) {
-                    Value shown;
-                    if (DisplayNumber(*member, v, &shown)) v = std::move(shown);
-                }
                 m.Set(*id, std::move(v));
             }
+            // Bits no member names are part of the value whenever they are set: a comparison of two values (ITM,
+            // conflicts, diff) must see every byte.
+            if (uint32_t rest = Unnamed(p, raw)) m.Set(kUnnamedBits, Value::Int(rest));
             if (scope.rec) RecordLeaf(p, site, cur.data + start, cur.pos - start, m, scope);
+            if (scope.display() && !deferred) {
+                for (const auto& [member, id] : p.items) {
+                    if (member->dispSteps.empty() || !member->dispIfField.empty()) continue;
+                    Value shown;
+                    if (Value* v = m.FindMutable(*id); v && DisplayNumber(*member, *v, &shown)) *v = std::move(shown);
+                }
+            }
             return m;
         }
     }
@@ -1279,6 +1346,15 @@ bool EncodeLeaf(const Pattern& p, const Value& in, const uint8_t* cur, size_t cu
             return true;
         }
         for (const auto& m : in.Members()) {
+            if (m.second.IsNull()) continue;  // not given (a database cell that is empty)
+            if (m.first == kUnnamedBits) {    // the bits no member names, as they sit in the integer
+                int64_t rest;
+                if (!ToInteger(m.second, &rest) || rest < 0 || (static_cast<uint64_t>(rest) & ~uint64_t{Unnamed(p, 0xFFFFFFFFu)})) {
+                    return Fail(err, std::string(kUnnamedBits) + ": only bits no member names");
+                }
+                raw = (raw & ~Unnamed(p, 0xFFFFFFFFu)) | static_cast<uint32_t>(rest);
+                continue;
+            }
             const Pattern* member = nullptr;
             for (const auto& item : p.items)
                 if (item.second && *item.second == m.first) member = item.first.get();
@@ -1355,21 +1431,38 @@ bool EncodeLeaf(const Pattern& p, const Value& in, const uint8_t* cur, size_t cu
             out->push_back(d != 0 ? 1 : 0);
             return true;
         case Prim::Bool32:
-            if (!needNumber()) return false;
-            PutLE(d != 0 ? 1 : 0, 4, out);
-            return true;
+            if (in.kind() == Value::Kind::Bool) {
+                PutLE(in.AsBool() ? 1 : 0, 4, out);
+                return true;
+            }
+            return PutInt(in, 4, false, out, err);  // a number is written as it is (what a value other than 0 / 1 reads as)
         case Prim::U64: {
-            uint64_t u;
+            // Decimal digits or 0x and hex digits, as text (what export shows) or a JSON number. A JSON number
+            // above 2^53 is not exact once read, so it must come as text.
+            uint64_t u = 0;
             if (in.kind() == Value::Kind::Int) {
                 if (in.AsInt() < 0) return Fail(err, "a uint64 is not negative");
                 u = static_cast<uint64_t>(in.AsInt());
+            } else if (in.kind() == Value::Kind::Float) {
+                const double f = in.AsFloat();
+                if (!(f >= 0) || f != std::floor(f) || f > 9007199254740992.0) {
+                    return Fail(err, "a uint64 above 2^53 (or with a fraction) must be given as text, e.g. \"18446744073709551615\"");
+                }
+                u = static_cast<uint64_t>(f);
             } else if (in.IsString()) {
                 const std::string& s = in.AsString();
-                char* end = nullptr;
-                if (s.empty() || s[0] == '-') return Fail(err, "expected an unsigned integer");
-                errno = 0;
-                u = strtoull(s.c_str(), &end, 0);
-                if (*end || errno == ERANGE) return Fail(err, "expected an unsigned integer");
+                const bool hex = s.size() > 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X');
+                const size_t from = hex ? 2 : 0;
+                if (s.size() == from || s.size() - from > (hex ? 16u : 20u)) return Fail(err, "expected an unsigned integer");
+                for (size_t k = from; k < s.size(); ++k) {
+                    const char c = s[k];
+                    const int d = c >= '0' && c <= '9' ? c - '0' : hex && c >= 'a' && c <= 'f' ? c - 'a' + 10
+                                : hex && c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+                    if (d < 0) return Fail(err, "expected an unsigned integer: decimal digits, or 0x and hex digits");
+                    const uint64_t base = hex ? 16 : 10;
+                    if (u > (UINT64_MAX - static_cast<uint64_t>(d)) / base) return Fail(err, "does not fit 64 bits");
+                    u = u * base + static_cast<uint64_t>(d);
+                }
             } else {
                 return Fail(err, "expected an integer");
             }
@@ -1461,6 +1554,8 @@ bool EncodeLeaf(const Pattern& p, const Value& in, const uint8_t* cur, size_t cu
                     match = e.first;
                 }
                 if (!match.empty()) return PutInt(Value::Str(match), width, false, out, err);
+                for (const auto& a : p.enumAliases)
+                    if (EqualsNoCase(a.first, name)) return PutInt(Value::Int(a.second), width, false, out, err);
                 int64_t number;
                 if (!ToInteger(in, &number)) {
                     std::vector<std::pair<int64_t, std::string>> names;
@@ -1753,6 +1848,7 @@ bool Encode(const Pattern& p, const Value& v, Encoder& e, Scope& scope) {
                     if (v.kind() == Value::Kind::Map) {
                         for (const auto& mi : item.first->items)
                             if (const Value* f = v.Find(*mi.second)) members.Set(*mi.second, *f);
+                        if (const Value* f = v.Find(kUnnamedBits)) members.Set(kUnnamedBits, *f);
                     }
                     Encode(*item.first, members, e, scope);
                     i += item.first->items.size();
@@ -2196,7 +2292,8 @@ std::optional<Shape> WalkLeaf(const Pattern& p) {
         case PType::Prim:
             switch (p.prim) {
                 case Prim::Bool32: case Prim::PackedBool: return Leaf(K::Bool);
-                case Prim::U64: case Prim::PackedUint: case Prim::PackedInt: return Leaf(K::Int);
+                case Prim::U64: return Leaf(K::Text);  // decimal text: all 64 bits in a TEXT column
+                case Prim::PackedUint: case Prim::PackedInt: return Leaf(K::Int);
                 case Prim::U8: case Prim::U16: case Prim::U32: case Prim::I8: case Prim::I16: case Prim::I32:
                 case Prim::FloatColor255:
                     return Leaf(K::Int);
@@ -2223,23 +2320,32 @@ std::optional<Shape> WalkLeaf(const Pattern& p) {
             }
             return Leaf(K::Unknown);
         case PType::Seq: {
-            std::vector<std::pair<Shape, const std::optional<std::string>*>> items;
+            std::vector<std::pair<Shape, std::string>> items;  // name "" = no id: "_n" by position
+            std::vector<size_t> pos;
+            size_t next = 0;
             bool labeled = false;
             for (const auto& item : p.items) {
-                if (Spliced(item)) {  // the members join this structure
-                    for (const auto& mi : item.first->items) items.emplace_back(*Walk(*mi.first), &mi.second);
+                if (Spliced(item)) {  // the members join this structure (the unnamed bits too: they do not count)
+                    Shape packed = *Walk(*item.first);
+                    for (auto& f : packed.fields) {
+                        const bool counted = f.first != kUnnamedBits;
+                        items.emplace_back(std::move(f.second), f.first);
+                        pos.push_back(next);
+                        if (counted) ++next;
+                    }
                     labeled = true;
                     continue;
                 }
                 std::optional<Shape> s = Walk(*item.first);
                 if (!s) continue;
-                items.emplace_back(std::move(*s), &item.second);
+                items.emplace_back(std::move(*s), item.second ? *item.second : std::string());
+                pos.push_back(next++);
                 if (item.second) labeled = true;
             }
             if (!labeled && p.unwrap && items.size() == 1) return items[0].first;
             Shape s = Leaf(labeled ? K::Map : K::Tuple);
             for (size_t i = 0; i < items.size(); ++i)
-                s.fields.emplace_back(*items[i].second ? **items[i].second : "_" + std::to_string(i), items[i].first);
+                s.fields.emplace_back(!items[i].second.empty() ? items[i].second : "_" + std::to_string(pos[i]), items[i].first);
             return s;
         }
         case PType::Repeat: {
@@ -2273,6 +2379,7 @@ std::optional<Shape> WalkLeaf(const Pattern& p) {
         case PType::Packed: {
             Shape s = Leaf(K::Map);
             for (const auto& mi : p.items) s.fields.emplace_back(*mi.second, *Walk(*mi.first));
+            if (Unnamed(p, 0xFFFFFFFFu)) s.fields.emplace_back(kUnnamedBits, Leaf(K::Int));  // set only when not 0
             return s;
         }
     }

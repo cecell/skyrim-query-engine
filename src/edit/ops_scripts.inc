@@ -690,7 +690,7 @@
             p.hasStatus = version >= 4;
             if (const Value* st = op.Find("status")) {
                 if (!p.hasStatus) return Fail("vmad_version", "version " + std::to_string(version) + " properties have no status");
-                if (!ParseStatus(st, &p.status)) return Fail("bad_value", "status: Edited locally or Inherited and cleared locally (1 or 3)");
+                if (!ParseStatus(st, &p.status)) return Fail("bad_value", "status: Edited locally (1) or Inherited and cleared locally (3); Inherited from parent (2) is the Creation Kit's in-memory state, not a file value");
             }
             const Value* val = op.Find("value");
             if (!val) return Fail("needs_value", "a new property needs its value");
@@ -727,7 +727,7 @@
             }
             if (const Value* st = op.Find("status")) {
                 if (!p.hasStatus) return Fail("vmad_version", "version " + std::to_string(version) + " properties have no status");
-                if (!ParseStatus(st, &p.status)) return Fail("bad_value", "status: Edited locally or Inherited and cleared locally (1 or 3)");
+                if (!ParseStatus(st, &p.status)) return Fail("bad_value", "status: Edited locally (1) or Inherited and cleared locally (3); Inherited from parent (2) is the Creation Kit's in-memory state, not a file value");
                 any = true;
             }
             const Value* t = op.Find("type");

@@ -34,6 +34,10 @@ struct BuildOptions {
 // Returns 0 on success; prints progress to stderr unless quiet.
 int BuildDb(const BuildOptions& opt, std::string* error);
 
+// The schema and dml versions this build writes (skqe_meta.schema_version, skqe_version.dml_version).
+int DbSchemaVersion();
+int DbDmlVersion();
+
 struct AddOptions {
     std::wstring db;                   // a database build-db wrote
     std::vector<std::string> modules;  // to add

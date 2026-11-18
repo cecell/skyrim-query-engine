@@ -750,19 +750,25 @@ Structural nodes: `seq`, `repeat` (`n`, `n_pfx`, or to the end), `union` (`on` a
   `{"t":"packed","size":"uint8","do":[{"id":"phase_length","bits":"0-5"},{"id":"secunda","bits":6,"t":"bool"},{"id":"masser","bits":7,"t":"bool"}]}`.
   Members are `uint` (default), `int` (two's complement in its bits) or `bool` (one bit). Without an
   `id` of its own the members join the enclosing structure, so `CLMT.TNAM.masser` is a field like any
-  other. Bits no member names are kept when a database rebuilds the plugin, and `skqeedit set` on a
-  member changes only that member's bits.
-- `bool32`: a 4-byte bool, any value but 0 is true (the stored value is kept if it is not 0 or 1).
-  `uint64`: an 8-byte unsigned integer (decimal text if it is above 2^63 - 1).
+  other. Bits no member names show as `_unnamed_bits` (the integer with only those bits) whenever one
+  is set, so two values that differ in any bit never compare equal; `skqeedit set` on a member changes
+  only that member's bits.
+- `bool32`: a 4-byte bool: 0 is false, 1 true, any other value shows as the number it is.
+  `uint64`: an 8-byte unsigned integer, always as decimal text (`"0"`): one type, all 64 bits (a TEXT
+  column). Input: decimal digits or `0x` and hex digits; a JSON number only up to 2^53.
+- An `enum_*` can list `"aliases"` (`{"Local":0}`): earlier names it still takes as input, never shows.
 - Union selectors from where the subrecord sits in its record: `$@PREV` is the signature just before
   it, `$@LAST:ANAM,ENAM` the one of those signatures that came last before it (`""` when none did).
   `SCEN.SNAM` is a start phase after an action's `ANAM` and a timer's seconds after its `ENAM`. Also
   `$@FormVersion`, `$@RT`, `$_remaining`, `$_peek_u8/u16/u32`.
 - Case ranges: a `cases` key `"lo..hi"` matches every integer from lo to hi, after the exact keys.
+  Ranges may not overlap; `$@LAST:` lists are checked when the catalog loads.
 - `"disp"` on a number: how the Creation Kit shows it, as steps applied left to right (`x255`, `/24`,
   `+46`, `-1`, `1/x`), optionally ending in `if:<field>=v,v` (only when that member of the same structure
-  holds one of those values). The value stays as stored; `skqe export --display` shows it transformed
-  and `build-db` records it in `st_columns.disp_transform`.
+  holds one of those values: its stored value; conditions are for direct members of a structure). The
+  value stays as stored; `skqe export --display` shows it transformed (rounded to 9 significant
+  digits; copies are still compared by their stored values) and `build-db` records it in
+  `st_columns.disp_transform`.
 
 ## Damaged and hostile files
 
