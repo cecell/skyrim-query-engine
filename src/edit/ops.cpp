@@ -588,6 +588,21 @@ struct Editor::Impl {
         return (t.flags() & 0x200) != 0 || (n.size() >= 4 && n.compare(n.size() - 4, 4, ".esl") == 0);
     }
 
+    // A light plugin with HEDR 1.71 and a master: its own object IDs run 0x001-0xFFF. The Creation Kit hands out a
+    // new object ID upward from HEDR's next object ID, stepping past every ID a loaded record already holds, so the
+    // stored value needs only to be free and past the IDs that broken references name (no record holds those).
+    bool Light171() const { return IsLightSelf() && e.version_ >= 1.705f && SelfIndex() > 0; }
+
+    // Such a plugin's next object ID: the lowest ID no own record holds, at or above 0x001 and past every own ID up to
+    // 0xFFF that a broken reference names. Past 0xFFF when every ID there is taken: the plugin is full.
+    static uint32_t LightNextId(const std::set<uint32_t>& dangling, const std::vector<uint32_t>& ownSorted) {
+        uint32_t n = 1;
+        for (uint32_t d : dangling)
+            if (d <= 0xFFF) n = std::max(n, d + 1);
+        while (std::binary_search(ownSorted.begin(), ownSorted.end(), n)) ++n;
+        return n;
+    }
+
     // "Owner.esm:012EB7" or a stored "00012EB7" -> stored FormID in this plugin.
     bool ResolveForm(const std::string& text, uint32_t* out, bool quiet = false) {
         size_t colon = text.rfind(':');
@@ -3769,7 +3784,8 @@ struct Editor::Impl {
         return true;
     }
 
-    // An object ID for a new record: the one asked for (objectId), or the next free one at or above 0x800.
+    // An object ID for a new record: the one asked for (objectId), or the next free one at or above 0x800 (0x001
+    // in a light plugin with HEDR 1.71 and a master).
     // newNext: HEDR's next object ID afterwards, when it moves.
     bool AllocateId(const Value& op, uint32_t* out, std::optional<uint32_t>* newNext) {
         const auto& index = doc.Index();
@@ -3791,7 +3807,9 @@ struct Editor::Impl {
             if (id < 0x800 && e.masters_.empty()) return Fail("low_id_needs_master", "a plugin with no masters reads IDs below 0x800 as the engine's own");
             if (id >= next) *newNext = nextAfter(id);
         } else {
-            id = std::max<uint32_t>(next, 0x800);
+            // From 0x800 up; a light plugin with HEDR 1.71 and a master from 0x001 up (its next object ID may sit below
+            // 0x800, and the Creation Kit gives that ID out).
+            id = std::max<uint32_t>(next, Light171() ? 0x001 : 0x800);
             while (id <= 0xFFFFFF && used.count(id)) ++id;
             if (id > 0xFFFFFF) return Fail("id_exhausted", "no object IDs left: every ID from HEDR's next object ID to FFFFFF is used");
             *newNext = nextAfter(id);
@@ -6189,8 +6207,10 @@ struct Editor::Impl {
     }
 
     // The header's own counts made true again: the HEDR record count (groups and records, TES4 not counted), the
-    // next object ID raised past the highest object ID of the plugin's own records (never lowered; its high byte
-    // kept), and, in a plugin of the masters group, ONAM rebuilt as Bethesda's masters hold it (OnamExpected: the
+    // next object ID raised past the highest object ID of the plugin's own records and past the own IDs broken
+    // references name (never lowered; its high byte kept; a light plugin with HEDR 1.71 and a master instead gets
+    // the lowest free ID past those broken references' IDs, when the stored one is past 0xFFF or below one of
+    // them), and, in a plugin of the masters group, ONAM rebuilt as Bethesda's masters hold it (OnamExpected: the
     // required entries, plus the accepted ones already listed). Each
     // part runs unless the op says "count", "next" or "onam":
     // false. Only what differs is written.
@@ -6199,6 +6219,8 @@ struct Editor::Impl {
         bool doCount = BoolOr(op, "count", true), doNext = BoolOr(op, "next", true), doOnam = BoolOr(op, "onam", true);
         uint32_t count = doc.CountForHedr();
         std::vector<uint32_t> ids = SelfObjectIds();
+        const bool light171 = Light171();
+        const std::set<uint32_t> dangling = doNext ? DanglingOwnRefs() : std::set<uint32_t>{};
         std::vector<uint32_t> required, accepted;
         bool onamApplies = doOnam && InMasterGroup(doc);
         if (onamApplies) OnamExpected(doc, SelfIndex(), &required, &accepted);
@@ -6212,10 +6234,30 @@ struct Editor::Impl {
                     PutU32(h.data() + 4, count);
                     Changed(self, "refresh-header", "HEDR.count", std::to_string(oldCount), std::to_string(count));
                 }
-                if (doNext && !ids.empty() && (oldNext & 0xFFFFFF) <= ids.back()) {
-                    uint32_t next = (oldNext & 0xFF000000) | std::min<uint32_t>(ids.back() + 1, 0xFFFFFF);
-                    PutU32(h.data() + 8, next);
-                    Changed(self, "refresh-header", "HEDR.next", JsonText(Hex6(oldNext)), JsonText(Hex6(next)));
+                if (doNext) {
+                    const uint32_t old = oldNext & 0xFFFFFF;
+                    uint32_t want = old;
+                    if (light171) {
+                        // The lowest free ID past the broken references' IDs; moved there when the stored one is past
+                        // 0xFFF (and a free ID is left) or a broken reference's ID is at or above it.
+                        uint32_t lightNext = LightNextId(dangling, ids);
+                        uint32_t bound = 1;
+                        for (uint32_t d : dangling)
+                            if (d <= 0xFFF) bound = std::max(bound, d + 1);
+                        if ((old > 0xFFF && lightNext <= 0xFFF) || old < bound) want = lightNext;
+                    } else {
+                        // Raised past the highest own record and past every own ID a broken reference names (in a
+                        // light plugin, up to 0xFFF); never lowered.
+                        uint64_t past = ids.empty() ? 0 : static_cast<uint64_t>(ids.back()) + 1;
+                        for (uint32_t d : dangling)
+                            if (!IsLightSelf() || d <= 0xFFF) past = std::max<uint64_t>(past, static_cast<uint64_t>(d) + 1);
+                        if (past > old) want = static_cast<uint32_t>(std::min<uint64_t>(past, 0xFFFFFF));
+                    }
+                    if (want != old) {
+                        uint32_t next = (oldNext & 0xFF000000) | want;
+                        PutU32(h.data() + 8, next);
+                        Changed(self, "refresh-header", "HEDR.next", JsonText(Hex6(oldNext)), JsonText(Hex6(next)));
+                    }
                 }
                 if (!std::equal(h.begin(), h.end(), b.subs[i].data)) {
                     b.Replace(i, std::move(h));
@@ -6359,7 +6401,10 @@ struct Editor::Impl {
                     return Fail("low_id_needs_master", "next object ID " + Hex6(next & 0xFFFFFF) +
                                                            " is below 0x800: a plugin with no masters reads those IDs as the engine's own forms");
                 }
-                if (!ids.empty() && (next & 0xFFFFFF) <= ids.back()) {
+                // A light plugin with HEDR 1.71 and a master may count from a free ID below its highest record (new
+                // forms step past the IDs records hold); only an ID a record holds is refused there.
+                const bool clash = Light171() ? std::binary_search(ids.begin(), ids.end(), next & 0xFFFFFF) : !ids.empty() && (next & 0xFFFFFF) <= ids.back();
+                if (clash) {
                     if (!BoolOr(op, "force", false)) {
                         return Fail("id_in_use", "next object ID " + Hex6(next) + " is at or below " + Hex6(ids.back()) +
                                                      ", an object ID this plugin already uses: new forms would collide with it; force to set it anyway");
@@ -6411,6 +6456,30 @@ struct Editor::Impl {
             }
         }
         if (!setFlag("esm", 0x1) || !setFlag("esl", 0x200)) return false;
+        // Flagged light (HEDR 1.71, a master) without a next object ID given: one past 0xFFF (a renumbering of a plugin
+        // that was not light yet leaves 0x1000 when a kept record holds 0xFFF) goes to the lowest free ID, as
+        // refresh-header does, so new forms stay in the light range.
+        if (const Value* v = op.Find("esl"); v && v->kind() == Value::Kind::Bool && v->AsBool() && !op.Find("nextObjectId") && Light171()) {
+            uint32_t now = NextObjectId();
+            uint32_t lightNext = LightNextId(DanglingOwnRefs(), SelfObjectIds());
+            if ((now & 0xFFFFFF) > 0xFFF && lightNext <= 0xFFF) {
+                uint32_t next = (now & 0xFF000000u) | lightNext;
+                if (!EditTes4([&](OwnedBody& b) {
+                        size_t i = FindSub(b, "HEDR");
+                        if (i == SIZE_MAX || b.subs[i].size < 12) return Fail("bad_header", "no usable HEDR");
+                        Bytes h(b.subs[i].data, b.subs[i].data + b.subs[i].size);
+                        PutU32(h.data() + 8, next);
+                        b.Replace(i, std::move(h));
+                        return true;
+                    })) {
+                    return false;
+                }
+                char a[16], c[16];
+                snprintf(a, sizeof(a), "%08X", now);
+                snprintf(c, sizeof(c), "%08X", next);
+                Changed(self, "set-header", "nextObjectId", a, c);
+            }
+        }
         return true;
     }
 
@@ -7062,7 +7131,23 @@ struct Editor::Impl {
             uint32_t next = static_cast<uint32_t>(std::min<uint64_t>(std::max(without, pastDangling), 0xFFFFFF));
             size_t above = 0;
             for (uint32_t u : beyond) above += u >= next;
-            if (pastDangling > without) {
+            const bool light171 = Light171();
+            bool raisedByDangling = pastDangling > without;
+            if (light171) {
+                // A light plugin with HEDR 1.71 and a master: the lowest free ID past the broken references' IDs, from
+                // 0x001 up (the Creation Kit steps past the IDs records hold), not past the highest record.
+                std::set<uint32_t> named;
+                for (uint32_t u : danglingOwn)
+                    if (!renum.count(u)) named.insert(u);
+                next = LightNextId(named, own);
+                raisedByDangling = next != LightNextId({}, own);
+                above = 0;  // a light plugin never gives out an ID past 0xFFF
+                if (next > 0xFFF) {
+                    Warn("note: " + doc.name() + " is full: every object ID from " + Hex6(pastDangling > 1 ? static_cast<uint32_t>(pastDangling) : 1) +
+                         " to 0xFFF is held by a record; HEDR's next object ID is " + Hex6(next) + ", past the light range");
+                }
+            }
+            if (raisedByDangling) {
                 Warn("HEDR's next object ID " + Hex6(next) + " is past the own ID(s) that broken references here name (highest " +
                      Hex6(static_cast<uint32_t>(pastDangling - 1)) + "), so no new record takes one of them");
             }
@@ -8993,7 +9078,9 @@ const char* OpHelp() {
       force-possible. The map document is written before the plugin is moved
       into place (a map that can't be written leaves no output), to
       skqe-ESLification\<plugin>.json/.csv beside the output (--map-doc <file>
-      elsewhere, --no-map-doc skips it). --dependents --load-order <plugins.txt>
+      elsewhere, --no-map-doc skips it: not recommended, as without the map
+      document later runs (apply-map on dependents, --dependents updates,
+      undo) can't follow the renumbering). --dependents --load-order <plugins.txt>
       --data <folder>: the map's plugin (the plugin given must be it), then
       every plugin of the load order that has it as a master, written beside
       --out; all checked first (the ops and every output path), nothing written

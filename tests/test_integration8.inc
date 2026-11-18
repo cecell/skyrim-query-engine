@@ -266,7 +266,127 @@ void TestNotCheckedNamesAllTypes() {
     CHECK(r.ok && HasWarning(r, "one of ALCH, AMMO, ARMO"));
 }
 
+// A light plugin (ESL flag) with HEDR 1.71, master Skyrim.esm, next object ID `next`, KYWDs at `ids` and, with
+// `dangling`, an FLST (at the first free ID past them, 0xA00 by default) naming that own ID with no record.
+Bytes LightPlugin(uint32_t next, std::initializer_list<uint32_t> ids, uint32_t dangling = 0, uint32_t flstId = 0xA00) {
+    Bytes tes4 = Join({Sub("HEDR", Hedr(1.71f, 0, next)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0)), Sub("INTV", Bytes{1, 0, 0, 0})});
+    Bytes kws;
+    for (uint32_t id : ids) kws = Join({kws, Rec("KYWD", 0, 0x01000000 | id, Join({Sub("EDID", Str("K")), Sub("CNAM", Bytes{0, 0, 0, 0})}))});
+    Bytes flst = dangling ? Group(Label("FLST"), 0, Rec("FLST", 0, 0x01000000 | flstId, Join({Sub("EDID", Str("L")), Sub("LNAM", U32Bytes(0x01000000 | dangling))})))
+                          : Bytes{};
+    return TrueCount(Join({Rec("TES4", 0x200, 0, tes4), flst, Group(Label("KYWD"), 0, kws)}));
+}
+
+uint32_t NextOf(const Bytes& out, const char* name = "Test.esp") {
+    std::string err;
+    auto p = Plugin::FromMemory(out.data(), out.size(), name, g_catalog, &err);
+    return p ? p->info().nextObjectId & 0xFFFFFF : 0;
+}
+
+// A light plugin with HEDR 1.71 and a master: the next object ID is the lowest free ID from 0x001 up, past the own
+// IDs broken references name (the Creation Kit steps past IDs records hold), not past the highest record; a kept
+// record at 0xFFF no longer pushes it to 0x1000. check, refresh-header, set-header and add-record agree.
+void TestLightNextObjectId() {
+    {
+        // compact-light: 0xFFF kept, 0x5000 moved to 0x001: next 0x002 (integration-7: 0x1000).
+        Fixture f(LightPlugin(0x5001, {0xFFF, 0x5000}));
+        OpResult r = f.ed->Apply(Op(R"({"op":"compact-light"})"));
+        CHECK(r.ok);
+        Bytes out = f.Out();
+        CHECK(NextOf(out) == 0x002);
+        CheckReport c = CheckOf(out);
+        CHECK(CountCode(c, "NEXT_OBJECT_ID") == 0 && CountCode(c, "NEXT_OBJECT_ID_LIGHT") == 0);
+        r = f.ed->Apply(Op(R"({"op":"add-record","type":"KYWD","edid":"New"})"));
+        CHECK(r.ok);
+        std::string err;
+        out = f.Out();
+        auto p = Plugin::FromMemory(out.data(), out.size(), "Test.esp", g_catalog, &err);
+        CHECK(p && p->Find(0x01000002) != nullptr && NextOf(out) == 0x003);
+    }
+    {
+        // A broken reference to 0x950: next past it, at the lowest free ID there.
+        Fixture f(LightPlugin(0x5001, {0x951, 0x5000}, 0x950));
+        OpResult r = f.ed->Apply(Op(R"({"op":"compact-light"})"));
+        CHECK(r.ok && HasWarning(r, "past the own ID"));
+        CHECK(NextOf(f.Out()) == 0x952);
+    }
+    {
+        // check and refresh-header: next past 0xFFF with room below (as Creation Club light plugins store it).
+        Bytes in = LightPlugin(0x1500, {0x800, 0x801});
+        CheckReport c = CheckOf(in);
+        const Finding* l = FirstOf(c, "NEXT_OBJECT_ID_LIGHT");
+        CHECK(l && l->what.find("000001 is the lowest free ID") != std::string::npos && l->fix == "refresh-header");
+        CHECK(CountCode(c, "NEXT_OBJECT_ID") == 0);
+        Fixture f(in);
+        CHECK(f.ed->Apply(Op(R"({"op":"refresh-header"})")).ok);
+        CHECK(NextOf(f.Out()) == 0x001);
+        // A next below the highest record but free is fine in such a plugin; below a broken reference's ID it is not.
+        CHECK(CountCode(CheckOf(LightPlugin(0x005, {0x800})), "NEXT_OBJECT_ID") == 0);
+        Bytes below = LightPlugin(0x005, {0x800}, 0x900);
+        CHECK(CountCode(CheckOf(below), "NEXT_OBJECT_ID") == 1);
+        Fixture g(below);
+        CHECK(g.ed->Apply(Op(R"({"op":"refresh-header"})")).ok);
+        CHECK(NextOf(g.Out()) == 0x901);
+    }
+    {
+        // set-header esl on a 1.71 plugin a renumbering left at 0x1000: back to the lowest free ID.
+        Bytes in = LightPlugin(0x1000, {0x001, 0xFFF});
+        in[9] = 0;  // clear the ESL flag (0x200): TES4 flags at byte 8
+        Fixture f(in);
+        OpResult r = f.ed->Apply(Op(R"({"op":"set-header","esl":true})"));
+        CHECK(r.ok);
+        CHECK(NextOf(f.Out()) == 0x002);
+    }
+    {
+        // Full: every ID 0x001-0xFFF held. A note, not an error.
+        Bytes tes4 = Join({Sub("HEDR", Hedr(1.71f, 0, 0x1000)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0)), Sub("INTV", Bytes{1, 0, 0, 0})});
+        Bytes kws;
+        kws.reserve(4095 * 40);
+        for (uint32_t id = 1; id <= 0xFFF; ++id) {
+            Bytes k = Rec("KYWD", 0, 0x01000000 | id, Sub("CNAM", Bytes{0, 0, 0, 0}));
+            kws.insert(kws.end(), k.begin(), k.end());
+        }
+        Bytes full = TrueCount(Join({Rec("TES4", 0x200, 0, tes4), Group(Label("KYWD"), 0, kws)}));
+        CheckReport c = CheckOf(full);
+        const Finding* l = FirstOf(c, "NEXT_OBJECT_ID_LIGHT");
+        CHECK(l && l->what.find("the plugin is full") != std::string::npos && l->fix.empty() && l->severity == "note");
+        Fixture f(full);
+        CHECK(f.ed->Apply(Op(R"({"op":"refresh-header"})")).ok);
+        CHECK(NextOf(f.Out()) == 0x1000);
+    }
+}
+
+// The not-light rule meets check: a next object ID below a broken reference's own ID is noted, and refresh-header
+// raises it past it (the shape integration-7's compact-light left).
+void TestCheckNextPastDangling() {
+    Bytes tes4 = Join({Sub("HEDR", Hedr(1.71f, 0, 0x802)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0)), Sub("INTV", Bytes{1, 0, 0, 0})});
+    Bytes in = TrueCount(Join({Rec("TES4", 0, 0, tes4), Group(Label("FLST"), 0, Rec("FLST", 0, 0x01000801, Join({Sub("EDID", Str("L")), Sub("LNAM", U32Bytes(0x01000950))})))}));
+    CheckReport c = CheckOf(in);
+    const Finding* n = FirstOf(c, "NEXT_OBJECT_ID");
+    CHECK(n && n->what.find("000950") != std::string::npos);
+    Fixture f(in);
+    CHECK(f.ed->Apply(Op(R"({"op":"refresh-header"})")).ok);
+    CHECK(NextOf(f.Out()) == 0x951);
+}
+
+// --no-map-doc stays, with a note that it is not recommended.
+void TestNoMapDocNote() {
+    auto temp = TestTemp() / L"skqeedit_i8_nomapdoc";
+    std::error_code ec;
+    std::filesystem::remove_all(temp, ec);
+    std::filesystem::create_directories(temp);
+    WriteBytes(temp / L"Test.esp", SamplePlugin());
+    WriteText(temp / L"ops.json", R"([{"op":"change-formid","form":"Test.esp:000800","objectId":"000900"}])");
+    Value v = RunJson(L"apply " + Q(temp / L"Test.esp") + L" --ops " + Q(temp / L"ops.json") + L" --out " + Q(temp / L"out" / L"Test.esp") + L" --no-map-doc");
+    CHECK(OkOf(v) && StrAt(v, "note").find("Not recommended") != std::string::npos);
+    CHECK(!std::filesystem::exists(temp / L"out" / L"skqe-ESLification"));
+    std::filesystem::remove_all(temp, ec);
+}
+
 void RunIntegration8Tests() {
+    TestLightNextObjectId();
+    TestCheckNextPastDangling();
+    TestNoMapDocNote();
     TestNextIdPastDangling();
     TestApplyMapFloorWithoutMasters();
     TestLeveledListStaysSorted();

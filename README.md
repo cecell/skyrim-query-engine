@@ -605,7 +605,9 @@ in `src/edit/ops.h`, with undo, redo and structured results).
   carry its index (overrides of its records, and injected ones). The load order is the game's: the five base masters,
   the Creation Club plugins of `Skyrim.ccc` (beside the Data folder), then `plugins.txt`. A renumbering run with `--load-order` and `--data`
   but without `--dependents` lists them too, as not updated.
-- **The map document is always written** (`--no-map-doc` skips it): `skqe-ESLification\<plugin>.json` and `.csv`
+- **The map document is always written** (`--no-map-doc` skips it, which is not recommended: without the map
+  document later runs - apply-map on dependents, `--dependents` updates, undo - can't follow the renumbering; the
+  result carries a note saying so): `skqe-ESLification\<plugin>.json` and `.csv`
   beside the output plugin (`--map-doc <file>` puts it elsewhere), and the result says where. The map document, the
   string tables and the plugin move into place together: when any of them can't, none is replaced (an earlier map
   document, tables and plugin stay as they were) and no output is left behind. It holds the map with

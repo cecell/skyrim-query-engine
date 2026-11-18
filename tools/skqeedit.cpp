@@ -773,6 +773,10 @@ bool RunOne(const std::wstring& plugin, const std::vector<skqe::Value>& ops, con
                                                Narrow(table.wstring()) + " and the .DLSTRINGS / .ILSTRINGS beside it; copy its tables there");
         }
     }
+    if (o.noMapDoc) {
+        json += ",\"note\":" + str("--no-map-doc: no FormID map document was written. Not recommended: without it, later skqeedit runs (apply-map on "
+                                   "dependents, --dependents updates, undo) can't follow a renumbering of this plugin.");
+    }
     if (ok && !r->mapDoc.empty()) {
         json += ",\"map_document\":" + str(Narrow(r->mapDoc));
         json += ",\"note\":" + str("FormID map written to " + Narrow(r->mapDoc) +
@@ -1715,7 +1719,9 @@ was not asked to change as it was.
       --allow-missing, --accept-injections <patch>), --target-file <the
       compacted plugin> (checked before a dependent is updated; --data serves
       too), --force-identity, --force-possible, --map-doc, --no-map-doc
-      (skqeedit ops: apply-map). compact-light and renumber (--start <hex>)
+      (skqeedit ops: apply-map; --no-map-doc is not recommended: without the
+      map document later runs - apply-map on dependents, --dependents
+      updates, undo - can't follow the renumbering). compact-light and renumber (--start <hex>)
       take the same options but --target-file; renumber takes no
       --accept-injections. With --load-order and --data but no --dependents,
       the result lists the plugins that have the renumbered one as a master
