@@ -370,6 +370,21 @@ void TestVmadScripts() {
     r = f.ed->Apply(Op(R"({"op":"vmad-add-script","form":"Test.esp:000800","script":"Q","flags":7})"));
     CHECK(!r.ok && r.code == "bad_value");
     CHECK(Same(f.Out(), now));
+    // Rename and flags: the same name rules.
+    r = f.ed->Apply(Op(R"({"op":"vmad-set-script","form":"Test.esp:000800","script":"B","name":""})"));
+    CHECK(!r.ok && r.code == "bad_value");
+    r = f.ed->Apply(Op(R"({"op":"vmad-set-script","form":"Test.esp:000800","script":"B","name":"AAA"})"));
+    CHECK(!r.ok && r.code == "duplicate_name");
+    r = f.ed->Apply(Op(R"({"op":"vmad-set-script","form":"Test.esp:000800","script":"B","name":"Blade-Trap"})"));
+    CHECK(!r.ok && r.code == "bad_value");
+    r = f.ed->Apply(Op(R"({"op":"vmad-set-script","form":"Test.esp:000800","script":"B","flags":4})"));
+    CHECK(!r.ok && r.code == "bad_value");
+    CHECK(Same(f.Out(), now));
+    r = f.ed->Apply(Op(R"({"op":"vmad-set-script","form":"Test.esp:000800","script":"B","name":"BB","flags":"Local"})"));
+    CHECK(r.ok);
+    r = f.ed->Apply(Op(R"({"op":"vmad-set-script","form":"Test.esp:000800","script":"BB","name":"B","flags":"Inherited"})"));
+    CHECK(r.ok);
+    CHECK(Same(f.Out(), now));
     // Move, remove: the other scripts' bytes stay.
     r = f.ed->Apply(Op(R"({"op":"vmad-move-script","form":"Test.esp:000800","script":"AAA","to":"down"})"));
     CHECK(r.ok);

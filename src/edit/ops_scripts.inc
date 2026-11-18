@@ -635,6 +635,20 @@
             scripts->erase(scripts->begin() + static_cast<std::ptrdiff_t>(si));
             return SaveVmad(x, "vmad-remove-script", sfield, force);
         }
+        if (name == "vmad-set-script") {
+            bool any = false;
+            if (const Value* nn = op.Find("name")) {
+                if (!VmadName(nn, "name", force, names(*scripts, si), &s.name)) return false;
+                any = true;
+            }
+            if (const Value* fl = op.Find("flags")) {
+                if (!s.hasFlags) return Fail("vmad_version", "version " + std::to_string(version) + " scripts have no flags");
+                if (!ParseScriptFlags(fl, &s.flags)) return Fail("bad_value", "flags: Local, Inherited, Removed or Inherited and Removed (0 to 3)");
+                any = true;
+            }
+            if (!any) return Fail("bad_op", "vmad-set-script: give name or flags");
+            return SaveVmad(x, "vmad-set-script", sfield, force);
+        }
         if (name == "vmad-move-script") {
             size_t to;
             if (!IndexIn(op.Find("to"), scripts->size(), si, true, &to)) return Fail("bad_op", "to: up, down or 0 to " + std::to_string(scripts->size() - 1));

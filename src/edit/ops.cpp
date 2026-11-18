@@ -6599,6 +6599,8 @@ const char* OpHelp() {
       A record without VMAD gets one (version 5, object format 2; scripts
       only, no fragment section). Names: letters, digits and _, unique in
       their list (case does not count); force accepts other text.
+  {"op":"vmad-set-script","form":F,"script":name|i[,"name":"New"][,"flags":"Local"][,"alias":id]}
+      Rename (the name rules above) or change the flags of a script.
   {"op":"vmad-remove-script"|"vmad-move-script","form":F,"script":name|i[,"to":i|"up"|"down"][,"alias":id]}
   {"op":"vmad-add-property","form":F,"script":S,"property":"P","type":"Int32","value":5[,"status":"Removed"][,"at":i]}
       Types: Object ("Owner.esm:XXXXXX", "" NULL, or {"form":..,"alias":n}:
