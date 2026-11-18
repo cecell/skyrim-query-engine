@@ -2510,6 +2510,59 @@ struct Editor::Impl {
 
     // --- add-record --------------------------------------------------------
 
+    // An object ID asked for ("objectId", hex text or a number), as the rules on a plugin's own IDs allow it.
+    bool ParseObjectId(const Value* want, uint32_t* id) {
+        int64_t v = 0;
+        if (want->IsString()) v = strtoll(want->AsString().c_str(), nullptr, 16);
+        else want->ToInt(&v);
+        if (v <= 0 || v > 0xFFFFFF) return Fail("bad_op", "objectId out of range");
+        *id = static_cast<uint32_t>(v);
+        return true;
+    }
+
+    bool CheckOwnId(uint32_t id) {
+        if (id < 0x800 && e.version_ < 1.705f) return Fail("low_id_needs_171", "object IDs below 0x800 need HEDR 1.71");
+        if (id < 0x800 && e.masters_.empty()) return Fail("low_id_needs_master", "a plugin with no masters reads IDs below 0x800 as the engine's own");
+        if (IsLightSelf() && id > 0xFFF) {
+            return Fail("light_full", doc.name() + " is light: object ID " + Hex6(id) + " is past 0xFFF");
+        }
+        return true;
+    }
+
+    // An object ID for a new record: the one asked for (objectId), or the next free one at or above 0x800.
+    // newNext: HEDR's next object ID afterwards, when it moves.
+    bool AllocateId(const Value& op, uint32_t* out, std::optional<uint32_t>* newNext) {
+        const auto& index = doc.Index();
+        std::set<uint32_t> used;
+        uint32_t self = SelfIndex();
+        for (const auto& en : index)
+            if (en.first >> 24 >= self) used.insert(en.first & 0xFFFFFF);
+        uint32_t id;
+        // HEDR's next object ID: the counter is its low 24 bits. The high byte is kept as found (the Bethesda
+        // masters store FF there). Past FFFFFF nothing is left: no wrapping back to 0x800.
+        const uint32_t nextStored = NextObjectId();
+        const uint32_t nextHigh = nextStored & 0xFF000000u;
+        const uint32_t next = nextStored & 0xFFFFFF;
+        auto nextAfter = [&](uint32_t used1) { return nextHigh | std::min<uint32_t>(used1 + 1, 0xFFFFFF); };
+        if (const Value* want = op.Find("objectId")) {
+            if (!ParseObjectId(want, &id)) return false;
+            if (used.count(id)) return Fail("id_in_use", "object ID " + Hex6(id) + " is already used here");
+            if (id < 0x800 && e.version_ < 1.705f) return Fail("low_id_needs_171", "object IDs below 0x800 need HEDR 1.71");
+            if (id < 0x800 && e.masters_.empty()) return Fail("low_id_needs_master", "a plugin with no masters reads IDs below 0x800 as the engine's own");
+            if (id >= next) *newNext = nextAfter(id);
+        } else {
+            id = std::max<uint32_t>(next, 0x800);
+            while (id <= 0xFFFFFF && used.count(id)) ++id;
+            if (id > 0xFFFFFF) return Fail("id_exhausted", "no object IDs left: every ID from HEDR's next object ID to FFFFFF is used");
+            *newNext = nextAfter(id);
+        }
+        if (IsLightSelf() && id > 0xFFF) {
+            return Fail("light_full", doc.name() + " is light: object ID " + Hex6(id) + " is past 0xFFF");
+        }
+        *out = id;
+        return true;
+    }
+
     bool OpAddRecord(const Value& op) {
         Sig type;
         if (!SigFrom(op.Find("type"), &type)) return Fail("bad_op", "add-record needs type, four characters");
@@ -2558,39 +2611,11 @@ struct Editor::Impl {
                 }
             }
         }
-        // An ID: the one asked for, or the next free one at or above 0x800.
-        const auto& index = doc.Index();
-        std::set<uint32_t> used;
-        uint32_t self = SelfIndex();
-        for (const auto& en : index)
-            if (en.first >> 24 >= self) used.insert(en.first & 0xFFFFFF);
+        // An ID: the one asked for, or the next free one at or above 0x800 (AllocateId, shared with the record ops).
         uint32_t id;
-        // HEDR's next object ID: the counter is its low 24 bits. The high byte is kept as found (the Bethesda
-        // masters store FF there). Past FFFFFF nothing is left: no wrapping back to 0x800.
-        const uint32_t nextStored = NextObjectId();
-        const uint32_t nextHigh = nextStored & 0xFF000000u;
-        const uint32_t next = nextStored & 0xFFFFFF;
-        auto nextAfter = [&](uint32_t used1) { return nextHigh | std::min<uint32_t>(used1 + 1, 0xFFFFFF); };
         std::optional<uint32_t> newNext;
-        if (const Value* want = op.Find("objectId")) {
-            int64_t v = 0;
-            if (want->IsString()) v = strtoll(want->AsString().c_str(), nullptr, 16);
-            else want->ToInt(&v);
-            if (v <= 0 || v > 0xFFFFFF) return Fail("bad_op", "objectId out of range");
-            id = static_cast<uint32_t>(v);
-            if (used.count(id)) return Fail("id_in_use", "object ID " + Hex6(id) + " is already used here");
-            if (id < 0x800 && e.version_ < 1.705f) return Fail("low_id_needs_171", "object IDs below 0x800 need HEDR 1.71");
-            if (id < 0x800 && e.masters_.empty()) return Fail("low_id_needs_master", "a plugin with no masters reads IDs below 0x800 as the engine's own");
-            if (id >= next) newNext = nextAfter(id);
-        } else {
-            id = std::max<uint32_t>(next, 0x800);
-            while (id <= 0xFFFFFF && used.count(id)) ++id;
-            if (id > 0xFFFFFF) return Fail("id_exhausted", "no object IDs left: every ID from HEDR's next object ID to FFFFFF is used");
-            newNext = nextAfter(id);
-        }
-        if (IsLightSelf() && id > 0xFFF) {
-            return Fail("light_full", doc.name() + " is light: object ID " + Hex6(id) + " is past 0xFFF");
-        }
+        if (!AllocateId(op, &id, &newNext)) return false;
+        uint32_t self = SelfIndex();
         uint32_t formId = self << 24 | id;
 
         // Subrecords in order; add-sub's placing rules apply.
@@ -3530,10 +3555,17 @@ struct Editor::Impl {
         return out;
     }
 
-    // Copies a source record here, group chain and parents included. `added`
-    // reports what was copied.
+    // copy-as-new: the new record's object ID (the plugin's own index is added once the masters are settled).
+    struct AsNew {
+        uint32_t objectId = 0;
+        std::optional<uint32_t> newNext;
+        uint32_t* formId = nullptr;  // out: the new FormID
+    };
+
+    // Copies a source record here, group chain and parents included. With asNew, the record becomes a new form of
+    // this plugin at asNew->objectId instead of an override; its parents still come as overrides.
     bool CopyOne(const Document& src, const Path& srcPath, const std::vector<std::string>& srcMasters, bool localizedSrc,
-                 const std::string& asked, bool replace, bool force, bool parentOnly) {
+                 const std::string& asked, bool replace, bool force, bool parentOnly, const AsNew* asNew = nullptr) {
         std::vector<const Node*> chain;
         const Node* rec = src.At(srcPath, &chain);
         std::string rt = TypeOf(*rec);
@@ -3565,7 +3597,7 @@ struct Editor::Impl {
             uint32_t h = v >> 24;
             needed.insert(h < srcMasters.size() ? srcMasters[h] : src.name());
         };
-        needOwner(rec->formId());
+        if (!asNew) needOwner(rec->formId());  // a new form is this plugin's own
         // The groups it sits in name their parent records (a cell's worldspace, a reference's cell): those
         // records' plugins are needed too, or the group labels can't be written.
         for (size_t depth = 1; depth + 1 < chain.size(); ++depth) {
@@ -3589,9 +3621,28 @@ struct Editor::Impl {
             if (!AddMaster(m, force, copyMasterDir, false)) return false;
         }
 
-        uint32_t targetId;
-        if (!mapped(rec->formId(), &targetId)) return Fail("master_missing", "cannot map " + asked);
-        if (const auto* there = doc.Find(targetId)) {
+        uint32_t targetId = 0;
+        if (asNew) {
+            targetId = SelfIndex() << 24 | asNew->objectId;
+            *asNew->formId = targetId;
+        } else if (!mapped(rec->formId(), &targetId)) {
+            return Fail("master_missing", "cannot map " + asked);
+        }
+        if (asNew && rt == "CELL") {
+            // An interior cell: the block and sub-block of its new ID, as add-record places one; no children.
+            Path group;
+            if (!GroupForNew(rec->sig(), targetId, rec->flags(), Value::Map(), &group)) return false;
+            NodePtr copy = BuildCopy(*rec, rt, srcMasters, mapped, localizedSrc);
+            if (!copy) return false;
+            auto c = std::make_shared<Node>(*copy);
+            SetU32(c.get(), 12, targetId);
+            AppendRecord(group, c);
+            BumpIncc(+1);
+            if (!RefreshHedr(asNew->newNext)) return false;
+            Changed(doc.name() + ":" + Hex6(targetId), "copy-as-new", rt, asked);
+            return true;
+        }
+        if (const auto* there = asNew ? nullptr : doc.Find(targetId)) {
             if (parentOnly) return true;  // the parent is already here
             if (!replace) return Fail("already_here", asked + " is already in " + doc.name() + "; give replace to overwrite it");
             if (there->size() != 1) return Fail("duplicate_form", asked + " occurs several times here");
@@ -3640,6 +3691,14 @@ struct Editor::Impl {
         }
         NodePtr copy = BuildCopy(*rec, rt, srcMasters, mapped, localizedSrc);
         if (!copy) return false;
+        if (asNew) {
+            auto c = std::make_shared<Node>(*copy);
+            SetU32(c.get(), 12, targetId);
+            InsertInGroup(group, c);
+            if (!RefreshHedr(asNew->newNext)) return false;
+            Changed(doc.name() + ":" + Hex6(targetId), "copy-as-new", rt, asked);
+            return true;
+        }
         InsertInGroup(group, copy);
         if (rt == "CELL" && chain.size() >= 2 && chain[chain.size() - 2]->isGroup && chain[chain.size() - 2]->groupType() == 3) BumpIncc(+1);
         if (!RefreshHedr()) return false;
@@ -3752,10 +3811,18 @@ struct Editor::Impl {
         return false;
     }
 
-    bool OpCopy(const Value& op) {
+    // The source of a copy: the plugin, its masters, and the record asked for.
+    struct CopySource {
+        Document* doc = nullptr;
+        std::vector<std::string> masters;
+        bool localized = false;
+        Path path;
+    };
+
+    bool PrepareSource(const Value& op, const char* opName, CopySource* cs) {
         const std::string& fromPath = StrOr(op, "from", "");
         const std::string& formText = StrOr(op, "form", "");
-        if (fromPath.empty()) return Fail("bad_op", "copy-as-override needs from, a plugin path");
+        if (fromPath.empty()) return Fail("bad_op", std::string(opName) + " needs from, a plugin path");
         Document* src = Source(fromPath);
         if (!src) return false;
         copyMasterDir = DataDir(op);
@@ -3810,8 +3877,180 @@ struct Editor::Impl {
         }
         const auto* paths = src->Find(stored);
         if (!paths || paths->empty()) return Fail("not_found", formText + " is not in " + src->name());
-        return CopyOne(*src, (*paths)[0], srcMasters, localizedSrc, formText, BoolOr(op, "replace", false),
+        cs->doc = src;
+        cs->masters = std::move(srcMasters);
+        cs->localized = localizedSrc;
+        cs->path = (*paths)[0];
+        return true;
+    }
+
+    bool OpCopy(const Value& op) {
+        CopySource cs;
+        if (!PrepareSource(op, "copy-as-override", &cs)) return false;
+        return CopyOne(*cs.doc, cs.path, cs.masters, cs.localized, StrOr(op, "form", ""), BoolOr(op, "replace", false),
                        BoolOr(op, "force", false), false);
+    }
+
+    // --- copy-as-new, duplicate ---------------------------------------------
+
+    // Types a copy as a new form is refused for: the header, one-per-master or engine records, and records whose
+    // copy would be a second one of something there can only be one of (a cell's landscape; a navmesh with no
+    // entry in the navmesh info map).
+    bool RefuseNewCopyOf(const std::string& rt, const char* opName) {
+        if (rt == "TES4" || rt == "NAVI" || rt == "PLYR") return Fail("bad_type", std::string(opName) + ": a " + rt + " can't be copied as a new form");
+        if (rt == "LAND") return Fail("bad_type", std::string(opName) + ": a cell holds one LAND; a new one needs a new cell");
+        if (rt == "NAVM") return Fail("bad_type", std::string(opName) + ": a new navmesh needs its navmesh info map entry, which is not kept here");
+        return true;
+    }
+
+    // The new form's editor ID: "edid" when given ("" drops it), else the source's. Refused when it is the editor ID
+    // of a record already in this plugin. A game setting's editor ID names it and its value type: a copy needs a
+    // new one with the same first letter.
+    bool NewEdid(const Value& op, const std::string& rt, const std::string& srcEdid, std::optional<std::string>* set,
+                 std::string* final) {
+        if (const Value* v = op.Find("edid")) {
+            if (!v->IsString()) return Fail("bad_op", "edid must be text");
+            *set = v->AsString();
+            *final = v->AsString();
+            for (unsigned char ch : *final)
+                if (ch < 0x20 || ch > 0x7E) return Fail("bad_value", "edid: printable ASCII only");
+        } else {
+            *final = srcEdid;
+        }
+        if (rt == "GMST") {
+            if (!set->has_value() || final->empty() || Lower(*final) == Lower(srcEdid)) {
+                return Fail("gmst_edid", "a game setting is named by its editor ID: a copy needs a new one (edid)");
+            }
+            if (!srcEdid.empty() && tolower(static_cast<unsigned char>((*final)[0])) != tolower(static_cast<unsigned char>(srcEdid[0]))) {
+                return Fail("gmst_edid", "a game setting's first letter is its value type (" + srcEdid.substr(0, 1) + "): keep it");
+            }
+        }
+        // One rule for every op that writes an editor ID (add-record, set, the copies): duplicate_edid.
+        if (!final->empty() && !CheckEditorIdFree(*final, 0)) {
+            res.message += "; give edid (a new one, or \"\" for none)";
+            return false;
+        }
+        return true;
+    }
+
+    // `n` with its EDID replaced ("" removes it).
+    NodePtr WithEdid(const Node& n, const std::string& edid) {
+        OwnedBody b;
+        if (!LoadBody(n, &b)) return nullptr;
+        size_t i = FindSub(b, "EDID");
+        if (edid.empty()) {
+            if (i != SIZE_MAX) b.subs.erase(b.subs.begin() + i);
+        } else {
+            Bytes raw(edid.begin(), edid.end());
+            raw.push_back(0);
+            if (i != SIZE_MAX) b.Replace(i, std::move(raw));
+            else b.Insert(0, MakeSig("EDID"), std::move(raw));
+        }
+        return WithBody(n, b);
+    }
+
+    bool ApplyNewEdid(uint32_t formId, const std::optional<std::string>& set) {
+        if (!set) return true;
+        const auto* paths = doc.Find(formId);
+        if (!paths || paths->size() != 1) return Fail("internal", "the new record is not where it was put");
+        NodePtr c = WithEdid(*doc.At((*paths)[0]), *set);
+        if (!c) return false;
+        PutRecord((*paths)[0], c);
+        return true;
+    }
+
+    // The group a record sits in, by the chain from the root ([root, ..., group, record]).
+    static uint32_t ParentGroupType(const std::vector<const Node*>& chain) {
+        return chain.size() >= 2 && chain[chain.size() - 2]->isGroup ? chain[chain.size() - 2]->groupType() : UINT32_MAX;
+    }
+
+    bool OpCopyAsNew(const Value& op) {
+        CopySource cs;
+        if (!PrepareSource(op, "copy-as-new", &cs)) return false;
+        const std::string& formText = StrOr(op, "form", "");
+        if (Lower(cs.doc->name()) == Lower(doc.name())) {
+            // The source is this plugin: a duplicate, from the record as it is now.
+            Value dup = op;
+            dup.Set("op", Value::Str("duplicate"));
+            return OpDuplicate(dup);
+        }
+        std::vector<const Node*> chain;
+        const Node* rec = cs.doc->At(cs.path, &chain);
+        std::string rt = TypeOf(*rec);
+        if (!RefuseNewCopyOf(rt, "copy-as-new")) return false;
+        if (rec->flags() & kFlagDeleted) return Fail("deleted_source", formText + " is deleted in " + cs.doc->name() + ": there is nothing to copy");
+        if (rt == "CELL" && ParentGroupType(chain) != 3) {
+            return Fail("exterior_cell", formText + " is an exterior or persistent world cell: a copy would be a second cell at its place in the world");
+        }
+        std::string srcEdid = EditorIdOf(*rec);
+        std::optional<std::string> set;
+        std::string finalEdid;
+        if (!NewEdid(op, rt, srcEdid, &set, &finalEdid)) return false;
+        AsNew an;
+        if (!AllocateId(op, &an.objectId, &an.newNext)) return false;
+        uint32_t formId = 0;
+        an.formId = &formId;
+        if (!CopyOne(*cs.doc, cs.path, cs.masters, cs.localized, formText, false, BoolOr(op, "force", false), false, &an)) return false;
+        if (!ApplyNewEdid(formId, set)) return false;
+        res.newForm = doc.name() + ":" + Hex6(formId);
+        // The source's own editor ID, kept, while its plugin is a master here: two forms of one name in a load order.
+        if (!set && !finalEdid.empty()) {
+            uint32_t h = rec->formId() >> 24;
+            const std::string& owner = h < cs.masters.size() ? cs.masters[h] : cs.doc->name();
+            for (const auto& m : e.masters_) {
+                if (Lower(m) == Lower(owner)) {
+                    Warn("editor ID \"" + finalEdid + "\" kept: " + formText + " in " + owner + ", a master of this plugin, has it too (two forms with one editor ID in the load order); give edid to choose another");
+                    break;
+                }
+            }
+        }
+        if (rt == "INFO" || rt == "DIAL") Warn(rt + ": the topic's INFO count (TIFC) is left as it was");
+        return true;
+    }
+
+    bool OpDuplicate(const Value& op) {
+        const std::string& formText = StrOr(op, "form", "");
+        Path path;
+        uint32_t stored;
+        if (!FindUnique(formText, op, &path, &stored)) return false;
+        std::vector<const Node*> chain;
+        const Node& node = *doc.At(path, &chain);
+        NodePtr keepAlive = doc.rootPtr();  // chain views the current tree
+        std::string rt = TypeOf(node);
+        if (!RefuseNewCopyOf(rt, "duplicate")) return false;
+        if (node.flags() & kFlagDeleted) return Fail("deleted_record", formText + " is a deleted record: there is nothing to copy");
+        bool cell = rt == "CELL";
+        if (cell && ParentGroupType(chain) != 3) {
+            return Fail("exterior_cell", formText + " is an exterior or persistent world cell: a copy would be a second cell at its place in the world");
+        }
+        std::string srcEdid = EditorIdOf(node);
+        std::optional<std::string> set;
+        std::string finalEdid;
+        if (!NewEdid(op, rt, srcEdid, &set, &finalEdid)) return false;
+        uint32_t id;
+        std::optional<uint32_t> newNext;
+        if (!AllocateId(op, &id, &newNext)) return false;
+        uint32_t formId = SelfIndex() << 24 | id;
+        // The same bytes under a new FormID; nothing in it is remapped (same plugin, same masters).
+        auto c = std::make_shared<Node>(node);
+        c->span = nullptr;
+        c->spanSize = 0;
+        SetU32(c.get(), 12, formId);
+        NodePtr rec = c;
+        if (set) {
+            rec = WithEdid(*c, *set);
+            if (!rec) return false;
+        }
+        Path group(path.begin(), path.end() - 1);
+        if (cell && !GroupForNew(node.sig(), formId, node.flags(), Value::Map(), &group)) return false;
+        AppendRecord(group, rec);
+        if (cell) BumpIncc(+1);
+        if (!RefreshHedr(newNext)) return false;
+        res.newForm = doc.name() + ":" + Hex6(formId);
+        Changed(res.newForm, "duplicate", rt, formText);
+        if (e.localized_) Warn("localized plugin: the copy's text fields hold the same string IDs as " + formText + "'s");
+        if (rt == "INFO" || rt == "DIAL") Warn(rt + ": the topic's INFO count (TIFC) is left as it was");
+        return true;
     }
 
     // --- delete ------------------------------------------------------------
@@ -3895,6 +4134,255 @@ struct Editor::Impl {
         if (!SyncOnam(rt, node.flags(), stored, false)) return false;
         Changed(formText, "delete-override", rt);
         if (IsPlacedType(rt)) Warn(formText + ": deleting a placed reference breaks anything that reaches it at runtime; marking it Initially Disabled is the safe form");
+        return true;
+    }
+
+    // Every record of this plugin outside `skip` with one of the own object IDs `targets` in a field the catalog
+    // marks as a FormID: ("TYPE Owner:XXXXXX EditorID", the targets it points at). unscanned: subrecords nothing could
+    // be read from.
+    std::vector<std::pair<std::string, std::vector<uint32_t>>> ReferencersOf(const std::set<uint32_t>& targets, const std::set<const Node*>& skip,
+                                                                              int* unscanned) {
+        const uint32_t self = SelfIndex();
+        std::vector<const Node*> records;
+        std::function<void(const Node&)> walk = [&](const Node& n) {
+            for (const auto& c : n.children) {
+                if (c->isGroup) walk(*c);
+                else if (!SigIs(c->sig(), "TES4") && !skip.count(c.get())) records.push_back(c.get());
+            }
+        };
+        walk(doc.root());
+        std::vector<std::set<uint32_t>> hit(records.size());
+        std::vector<RemapStats> perThread(std::max(1u, std::thread::hardware_concurrency()));
+        std::atomic<size_t> next{0};
+        bool localized = e.localized_;
+        auto work = [&](size_t slot) {
+            for (size_t i; (i = next++) < records.size();) {
+                std::set<uint32_t> found;
+                ByteMap probe = [&](uint32_t v) {
+                    if (v != 0 && v >> 24 >= self && targets.count(v & 0xFFFFFF)) found.insert(v & 0xFFFFFF);
+                    return v;
+                };
+                RemapRecord(*records[i], SigText(records[i]->sig()), probe, localized, nullptr, 0, &perThread[slot]);
+                hit[i] = std::move(found);
+            }
+        };
+        std::vector<std::thread> pool;
+        for (size_t t = 1; t < perThread.size(); ++t) pool.emplace_back(work, t);
+        work(0);
+        for (auto& t : pool) t.join();
+        *unscanned = 0;
+        for (const auto& s : perThread) *unscanned += s.unscanned + (s.undecodable ? 1 : 0);
+        std::vector<std::pair<std::string, std::vector<uint32_t>>> out;
+        for (size_t i = 0; i < records.size(); ++i) {
+            if (hit[i].empty()) continue;
+            std::string edid = EditorIdOf(*records[i]);
+            out.emplace_back(SigText(records[i]->sig()) + " " + FormKey(records[i]->formId()) + (edid.empty() ? "" : " " + edid),
+                             std::vector<uint32_t>(hit[i].begin(), hit[i].end()));
+        }
+        return out;
+    }
+
+    // remove-override: the record leaves the plugin entirely (no deleted stub), with groups left empty. Meant for
+    // overrides: the master's record shows through again. Own records go the same way (the form itself, or with
+    // withChildren every own record in its child group) only when nothing else in the plugin points at them.
+    bool OpRemoveOverride(const Value& op) {
+        const std::string& formText = StrOr(op, "form", "");
+        Path path;
+        uint32_t stored;
+        if (!FindUnique(formText, op, &path, &stored)) return false;
+        std::vector<const Node*> chain;
+        const Node& node = *doc.At(path, &chain);
+        NodePtr keepAlive = doc.rootPtr();  // chain views the current tree
+        std::string rt = TypeOf(node);
+        const uint32_t self = SelfIndex();
+        bool own = stored >> 24 >= self;
+        const Node& parent = *chain[chain.size() - 2];
+        size_t idx = path.back();
+        bool hasKids = idx + 1 < parent.children.size() && parent.children[idx + 1]->isGroup &&
+                       parent.children[idx + 1]->groupLabel() == stored &&
+                       (parent.children[idx + 1]->groupType() == 1 || parent.children[idx + 1]->groupType() == 6 ||
+                        parent.children[idx + 1]->groupType() == 7);
+        bool interior = rt == "CELL" && ParentGroupType(chain) == 3;
+        bool withChildren = hasKids && BoolOr(op, "withChildren", false);
+        if (hasKids && !withChildren && !own) {
+            return Fail("has_children", formText + " has a child group; give withChildren to remove it too");
+        }
+        // Every record that goes, and the own ones among them: what points at those must not be left dangling.
+        std::set<const Node*> removed{&node};
+        std::vector<std::tuple<std::string, uint32_t, uint32_t>> gone{{rt, node.flags(), stored}};
+        std::set<uint32_t> ownGone;
+        std::map<uint32_t, std::string> ownText;
+        auto noteOwn = [&](const Node& r) {
+            if (r.formId() >> 24 < self) return;
+            ownGone.insert(r.formId() & 0xFFFFFF);
+            ownText[r.formId() & 0xFFFFFF] = TypeOf(r) + " " + FormKey(r.formId());
+        };
+        noteOwn(node);
+        if (withChildren) {
+            std::function<void(const Node&)> walk = [&](const Node& n) {
+                for (const auto& c : n.children) {
+                    if (c->isGroup) {
+                        walk(*c);
+                        continue;
+                    }
+                    removed.insert(c.get());
+                    gone.emplace_back(TypeOf(*c), c->flags(), c->formId());
+                    noteOwn(*c);
+                }
+            };
+            walk(*parent.children[idx + 1]);
+        }
+        if (!ownGone.empty()) {
+            int unscanned = 0;
+            // References from records that go too don't count.
+            auto refs = ReferencersOf(ownGone, removed, &unscanned);
+            if (!refs.empty()) {
+                bool onlySelf = true;
+                for (const auto& [who, targets] : refs)
+                    for (uint32_t t : targets)
+                        if (!own || t != (stored & 0xFFFFFF)) onlySelf = false;
+                res.referencedBy.clear();
+                for (const auto& [who, targets] : refs) {
+                    std::string line = who;
+                    if (!onlySelf) {
+                        line += " ->";
+                        for (uint32_t t : targets) line += " " + ownText[t];
+                    }
+                    res.referencedBy.push_back(line);
+                }
+                if (onlySelf) {
+                    return Fail("referenced", formText + " is this plugin's own record, not an override, and " + std::to_string(refs.size()) +
+                                                  " record(s) here point at it (see referencedBy): removing it would leave them pointing at nothing. "
+                                                  "Repoint or remove them first; delete-record removes an own record regardless.");
+                }
+                return Fail("referenced", std::to_string(refs.size()) + " record(s) here point at own records that would go with " + formText +
+                                              " (see referencedBy, \"referencer -> target\"): removing them would leave those pointing at nothing. "
+                                              "Repoint or remove them first; delete-record removes an own record regardless.");
+            }
+            if (unscanned) Warn(std::to_string(unscanned) + " subrecord(s) here could not be read, so references in them were not looked for");
+            if (own) Warn(formText + " is this plugin's own record: removed (nothing here points at it; other plugins are not checked)");
+            size_t kidsOwn = ownGone.size() - (own ? 1 : 0);
+            if (kidsOwn)
+                Warn(std::to_string(kidsOwn) + " own record(s) of its child group removed with it (nothing else here points at them; other plugins are not checked)");
+        }
+        if (hasKids && !withChildren) {
+            return Fail("has_children", formText + " has a child group; give withChildren to remove it too");
+        }
+        // ONAM loses the overrides that go.
+        Path up(path.begin(), path.end() - 1);
+        if (hasKids) {
+            Path kids = up;
+            kids.push_back(static_cast<uint32_t>(idx + 1));
+            doc.SetRoot(doc.Replaced(kids, nullptr));
+        }
+        doc.SetRoot(doc.Replaced(path, nullptr));
+        PruneEmpty(up);
+        if (interior) BumpIncc(-1);
+        if (!RefreshHedr()) return false;
+        for (const auto& [t, f, id] : gone)
+            if (!SyncOnam(t, f, id, false)) return false;
+        Changed(formText, own ? "remove-record" : "remove-override", rt);
+        if (gone.size() > 1) Changed(formText, "remove-children", rt, "", std::to_string(gone.size() - 1) + " record(s)");
+        return true;
+    }
+
+    // change-formid: an own record takes a new object ID. Every FormID here that points at it follows (fields,
+    // group labels), as apply-map renumbers; an interior cell moves to its new block and sub-block. Writes a FormID
+    // map (see the CLI) so that plugins made against the old ID can follow with apply-map.
+    bool OpChangeFormId(const Value& op) {
+        const std::string& formText = StrOr(op, "form", "");
+        Path path;
+        uint32_t stored;
+        if (!ResolveForm(formText, &stored)) return false;
+        const std::vector<Path>* found = doc.Find(stored);
+        if (!found) return Fail("not_found", formText + " is not in " + doc.name());
+        if (found->size() != 1) return Fail("duplicate_form", formText + " occurs " + std::to_string(found->size()) + " times in this file: references to it can't be told apart");
+        path = (*found)[0];
+        const uint32_t self = SelfIndex();
+        if (stored >> 24 < self) {
+            return Fail("not_own", formText + " is an override: its FormID is " + e.masters_[stored >> 24] + "'s. Only this plugin's own records can change ID");
+        }
+        const Value* want = op.Find("objectId");
+        if (!want) return Fail("bad_op", "change-formid needs objectId, the new object ID (hex)");
+        uint32_t id;
+        if (!ParseObjectId(want, &id)) return false;
+        const uint32_t old = stored & 0xFFFFFF;
+        const Node& node = *doc.At(path);
+        const std::string rt = TypeOf(node);
+        if (id == old) {
+            Changed(formText, "unchanged", "FormID", "", "already " + Hex6(id));
+            return true;
+        }
+        std::vector<uint32_t> own = SelfObjectIds();
+        if (std::binary_search(own.begin(), own.end(), id)) return Fail("id_in_use", "object ID " + Hex6(id) + " is already used here");
+        if (!CheckOwnId(id)) return false;
+        const uint32_t newForm = self << 24 | id;
+        ByteMap map = [=](uint32_t v) {
+            if (v >> 24 < self || (v & 0xFFFFFF) != old) return v;
+            return newForm;
+        };
+        RemapStats stats;
+        NodePtr root = RemapTree(map, {old}, self, &stats);
+        if (!stats.possible.empty()) {
+            res.possibleMisses = stats.possible;
+            if (!BoolOr(op, "force", false)) {
+                return Fail("possible_formids", std::to_string(stats.possible.size()) +
+                                                    " value(s) hold the old ID where the catalog marks no FormID, so they would keep it. Listed in possibleMisses; force keeps them as they are.");
+            }
+            Warn(std::to_string(stats.possible.size()) + " possible FormIDs left as they were");
+        }
+        std::string edid = EditorIdOf(node);
+        doc.SetRoot(root);
+        // An interior cell sits in the block and sub-block of its object ID: it moves, its child group with it
+        // (the same placement apply-map, compact-light and renumber use).
+        if (rt == "CELL" && MoveRenumberedInteriorCells(self, {id}, "change-formid") && !RefreshHedr()) return false;
+        // HEDR's next object ID stays past every ID handed out: the counter is the low 24 bits, the high byte is
+        // kept as found (the add-record rule), and past FFFFFF it stays at FFFFFF (the next add is refused).
+        uint32_t next = NextObjectId();
+        if ((next & 0xFFFFFF) <= id) {
+            if (!RefreshHedr((next & 0xFF000000u) | std::min<uint32_t>(id + 1, 0xFFFFFF))) return false;
+        }
+        e.LoadHeaderFacts();
+
+        // The map: every own record, this one renumbered.
+        auto applied = std::make_shared<MapApplied>();
+        applied->asTarget = true;
+        applied->renumbering = "change-formid";
+        MapDocument& m = applied->source;
+        m.plugin = doc.name();
+        m.mapSource = "skqeedit change-formid";
+        std::vector<const Node*> records;
+        std::function<void(const Node&)> walk = [&](const Node& n) {
+            for (const auto& c : n.children) {
+                if (c->isGroup) walk(*c);
+                else records.push_back(c.get());
+            }
+        };
+        walk(doc.root());
+        std::set<uint32_t> seen;
+        for (const Node* r : records) {
+            if (SigIs(r->sig(), "TES4") || r->formId() >> 24 < self) continue;
+            uint32_t o = r->formId() & 0xFFFFFF;
+            if (!seen.insert(o).second) continue;
+            MapRow row;
+            row.type = SigText(r->sig());
+            row.editorId = EditorIdOf(*r);
+            if (o == id) {
+                row.oldId = old;
+                row.newId = id;
+                row.how = "change-formid";
+            } else {
+                row.oldId = row.newId = o;
+                row.how = "unchanged";
+            }
+            m.rows.push_back(std::move(row));
+        }
+        std::sort(m.rows.begin(), m.rows.end(), [](const MapRow& a, const MapRow& b) { return a.oldId < b.oldId; });
+        res.mapApplied = applied;
+        res.newForm = doc.name() + ":" + Hex6(newForm);
+        Changed(res.newForm, "change-formid", rt, FormKey(stored), res.newForm);
+        Warn("plugins that have " + doc.name() + " as a master and point at " + Hex6(old) + " need apply-map with the FormID map written beside the output" +
+             (edid.empty() ? std::string() : " (" + edid + ")"));
         return true;
     }
 
@@ -4878,7 +5366,7 @@ struct Editor::Impl {
     // that sits in another block or sub-block moves to its own, its child group (references, navmeshes) with it.
     // Blocks and sub-blocks are made in ascending order; ones left empty are removed. This covers the renumbered
     // plugin's own cells and a dependent's overrides of them. The number of cells moved.
-    size_t MoveRenumberedInteriorCells(uint32_t t, const std::set<uint32_t>& newIds) {
+    size_t MoveRenumberedInteriorCells(uint32_t t, const std::set<uint32_t>& newIds, const char* opName = "apply-map") {
         const Node& root = doc.root();
         uint32_t top = UINT32_MAX;
         for (uint32_t i = 1; i < root.children.size(); ++i) {
@@ -4954,7 +5442,7 @@ struct Editor::Impl {
             }
             doc.SetRoot(doc.Inserted(sub, at, m.cellPtr));
             if (m.kids) doc.SetRoot(doc.Inserted(sub, at + 1, m.kidsPtr));
-            Changed(FormKey(form), "apply-map", "cell block", "",
+            Changed(FormKey(form), opName, "cell block", "",
                     "block " + std::to_string(id % 10) + ", sub-block " + std::to_string((id / 10) % 10));
         }
         return moving.size();
@@ -5180,6 +5668,10 @@ struct Editor::Impl {
         if (name == "apply-map") return OpApplyMap(op);
         if (name == "compact-light") return OpCompactLight(op);
         if (name == "renumber") return OpRenumber(op);
+        if (name == "copy-as-new") return OpCopyAsNew(op);
+        if (name == "duplicate") return OpDuplicate(op);
+        if (name == "change-formid") return OpChangeFormId(op);
+        if (name == "remove-override") return OpRemoveOverride(op);
         return Fail("unknown_op", "no op named " + name);
     }
 };
@@ -5480,6 +5972,11 @@ bool Editor::Save(const std::wstring& path, const SaveOptions& opt, std::string*
             return false;
         }
     }
+    if (opt.staged) {
+        *opt.staged = temp;
+        original_ = doc_->rootPtr();
+        return true;
+    }
     // A rename, never a write into the old file: a hard link (Vortex) is
     // replaced here rather than written through into Data.
     if (!MoveFileExW(temp.c_str(), full.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
@@ -5767,6 +6264,42 @@ const char* OpHelp() {
       plugins' master lists agree; FormIDs remapped where they don't; masters
       added as needed, placed as add-master places them, from the files in
       data (or --data), else in the source's folder.
+  {"op":"copy-as-new","from":"path\\Source.esm","form":"Skyrim.esm:012EB7"[,"edid":"New"][,"objectId":"000900"]}
+      A record from another plugin as a NEW form of this one, at the next free
+      object ID (or objectId; the light and HEDR rules of add-record apply).
+      FormIDs remapped and masters added as copy-as-override does; a placed
+      reference or an INFO goes into an override of its cell or topic, brought
+      along. An interior cell gets the block of its new ID, without children.
+      Body, flags, form version and record header bytes are the source's.
+      Editor ID: the source's, unless edid gives one ("" for none); refused when
+      a record of this plugin already has it (a game setting always needs a new
+      one). Refused: a deleted source, LAND, NAVM, NAVI, PLYR, exterior cells.
+      ONAM is not touched. Result: newForm. A source that is this plugin is a
+      duplicate.
+  {"op":"duplicate","form":F[,"edid":"New"][,"objectId":"000900"]}
+      A record of this plugin (own or override) copied as a new form of it,
+      into the same group (same cell, topic, persistent or temporary group); an
+      interior cell into the block of its new ID, without children. Same bytes,
+      editor ID as copy-as-new: keeping it would duplicate the original's, so a
+      record with one needs edid. Result: newForm.
+  {"op":"change-formid","form":F,"objectId":"000900"[,"force":true]}
+      An own record takes a new object ID: every FormID in the plugin that
+      points at it follows (fields and group labels), an interior cell moves to
+      the block and sub-block of its new ID, HEDR's next object ID stays past it.
+      Refused: an override, an ID in use, out of range or past what the plugin
+      may hold (light 0xFFF, below 0x800 without HEDR 1.71 or masters); values
+      holding the old ID where the catalog marks no FormID (possibleMisses)
+      unless force. Writes a FormID map document like apply-map (by default
+      skqe-ESLification\<plugin>.json/.csv beside the output, or the next free
+      <plugin>.change-formid-N name when one is there), for apply-map on the
+      plugins that depend on it. Result: newForm.
+  {"op":"remove-override","form":F[,"withChildren":true]}
+      The record leaves the plugin entirely (no deleted stub: the master's record
+      shows through), with the groups left empty; ONAM and INCC follow. A child
+      group needs withChildren. An own record goes the same way only when
+      nothing in the plugin points at it, else refused with referencedBy;
+      with withChildren that holds for every own record of the child group
+      too (references from inside the removed group don't count).
   {"op":"delete-record","form":F[,"withChildren":true]}
       A form this plugin owns goes away. An override stays, marked deleted, in
       the shape the Creation Kit writes.
@@ -5827,7 +6360,8 @@ const char* OpHelp() {
       types, a temporary reference into the persistent cell, a cell that is no
       CELL. Warnings: a door with XTEL, references here that have it as their
       enable parent. ONAM is not touched.
-  {"op":"set-form-version","form":F,"version":43}
+)"
+           R"(  {"op":"set-form-version","form":F,"version":43}
       The record header's form version only, for tests; the body is not converted.
   {"op":"set-header","author":"..","description":"..","version":1.71,"esm":true,"esl":true,"nextObjectId":"0x000900"}
       esm/esl: true sets the flag, false clears it. esl:true is refused while an
@@ -5879,7 +6413,8 @@ const char* OpHelp() {
       document say how many IDs the next object ID has left before them.
       Values holding a renumbered record's ID where the catalog marks no FormID
       (a stray field or a catalog gap: report it) refuse it unless
-      force-possible. The map document is written after the save to
+      force-possible. The map document is written before the plugin is moved
+      into place (a map that can't be written leaves no output), to
       skqe-ESLification\<plugin>.json/.csv beside the output (--map-doc <file>
       elsewhere, --no-map-doc skips it). --dependents --load-order <plugins.txt>
       --data <folder>: the map's plugin (the plugin given must be it), then
@@ -5946,6 +6481,7 @@ std::string ResultJson(const OpResult& r) {
     strings("possibleMisses", r.possibleMisses);
     strings("uses", r.uses);
     strings("files_to_rename", r.filesToRename);
+    strings("referencedBy", r.referencedBy);
     return JsonOf(v);
 }
 

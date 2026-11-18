@@ -361,11 +361,13 @@ skqeedit apply X.esp --ops ops.json --dry-run
 skqeedit show X.esp --form X.esp:000800                every value: path, byte offset, size
 skqeedit tree X.esp                                    the group tree: where each record sits, its flags
 skqeedit ops                                           the ops and their arguments
+skqeedit tree X.esp                                    groups and record headers, one line each
 ```
 
 Ops: `set`, `add-sub`, `remove-sub`, `add-item`, `remove-item`, `add-record`,
-`copy-as-override`, `delete-record`, `add-master`, `remove-master`, `clean-masters`, `sort-masters`, `set-flags`,
-`move-ref`, `set-header`, `rebuild-onam`, `apply-map`, `compact-light`, `renumber`. They
+`copy-as-override`, `copy-as-new`, `duplicate`, `change-formid`, `delete-record`, `remove-override`, `add-master`,
+`remove-master`, `clean-masters`, `sort-masters`, `set-flags`, `move-ref`, `set-header`, `rebuild-onam`, `apply-map`,
+`compact-light`, `renumber`. They
 are JSON objects, so a script, the CLI and a later UI share one path (`Editor::Apply`
 in `src/edit/ops.h`, with undo, redo and structured results).
 
@@ -407,6 +409,23 @@ in `src/edit/ops.h`, with undo, redo and structured results).
   bytes where the two plugins' master lists agree, remaps FormIDs where they don't, adds
   masters as needed, and turns a localized source's text into inline text for a plugin
   that isn't localized (from its strings, loose or in a BSA).
+- **New forms from existing records:** `copy-as-new` copies a record from another plugin as a new form of the target,
+  at its next free object ID (the light and `HEDR` rules of `add-record`), remapped and with masters added as
+  `copy-as-override` does; a placed reference or an INFO goes into an override of its cell or topic, an interior cell
+  into the block of its new ID. `duplicate` does the same inside one plugin, into the record's own group. The bytes,
+  flags, form version and record header are the source's. The editor ID is kept unless `edid` gives one, and refused
+  when a record of the plugin already has it (so a duplicate of a named record always needs one). Not for LAND, NAVM,
+  NAVI, exterior cells or deleted records.
+- **`change-formid`** gives one of the plugin's own records a new object ID: every FormID and group label pointing at
+  it follows, an interior cell moves to the block of its new ID, `HEDR`'s next object ID stays past it. Like
+  `apply-map` it writes a FormID map document (below), so plugins that depend on it can follow with `apply-map`;
+  several renumberings in one run make one map, and an earlier map of the plugin in that folder is kept (the new one
+  is named `<plugin>.change-formid-2`, `-3`...).
+- **`remove-override`** takes a record out of the plugin entirely (no deleted stub: the master's record shows through
+  again), with the groups it leaves empty; ONAM and INCC follow. An own record goes the same way only when nothing in
+  the plugin points at it; otherwise it is refused with the list of records that do. With `withChildren`, the same
+  holds for every own record in the child group: references from inside the removed group don't count, any other
+  refuses it, listed as `referencer -> target`.
 - **Masters follow the load order rules:** every `.esm`, `.esl` or ESM-flagged plugin before every `.esp` without the
   ESM flag (the ESL flag alone doesn't count), and every master before the plugins that depend on it. `add-master`,
   `copy-as-override` and `sort-masters` read the masters' own files from `--data` to place them, and refuse when
@@ -491,7 +510,8 @@ in `src/edit/ops.h`, with undo, redo and structured results).
   carry its index (overrides of its records, and injected ones). A renumbering run with `--load-order` and `--data`
   but without `--dependents` lists them too, as not updated.
 - **The map document is always written** (`--no-map-doc` skips it): `skqe-ESLification\<plugin>.json` and `.csv`
-  beside the output plugin (`--map-doc <file>` puts it elsewhere), and the result says where. It holds the map with
+  beside the output plugin (`--map-doc <file>` puts it elsewhere), and the result says where. It is written before
+  the plugin is moved into place: when the map can't be written, no output plugin is left behind. It holds the map with
   the size, time and CRC32 of the file before and after, and for each dependent updated its own before and after and
   the part of the map it uses, and the anomalous patches with what they hold. Keep it and publish it with the plugin:
   it is what updates plugins made against the old IDs later. An existing document is added to only when it

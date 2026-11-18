@@ -446,7 +446,17 @@ std::filesystem::path MapDocJson(const std::wstring& docPath) {
     return p;
 }
 
-std::wstring MapDocPathOf(const OutputArgs& o, const MapApplied& a) { return o.mapDoc.empty() ? DefaultMapDoc(o.out, a.source.plugin) : o.mapDoc; }
+// Where a map document goes: --map-doc, else the default. A change-formid map with the default path keeps an
+// earlier map of the plugin (a compaction, an earlier change): it gets the next free name instead.
+std::wstring MapDocPathOf(const OutputArgs& o, const MapApplied& a) {
+    if (!o.mapDoc.empty()) return o.mapDoc;
+    std::wstring docPath = DefaultMapDoc(o.out, a.source.plugin);
+    if (a.renumbering == "change-formid") {
+        for (int n = 2; std::filesystem::exists(docPath + L".json") || std::filesystem::exists(docPath + L".csv"); ++n)
+            docPath = DefaultMapDoc(o.out, a.source.plugin) + L".change-formid-" + std::to_wstring(n);
+    }
+    return docPath;
+}
 
 // An existing map document is reused (a dependent's section added, or the plugin's own part replaced) only when it
 // names the same plugin and renumbers the same records to the same IDs; else the published document would
@@ -480,17 +490,35 @@ bool MapDocConflict(const std::vector<OpResult>& results, const OutputArgs& o, s
 // After apply-map and the save: the map's plugin gets a full document (its map, the file before and after);
 // a dependent gets its section added to the document (replacing an older section for the same plugin). The
 // document is read from mapDoc when that exists (and is of the same map: MapDocConflict), else from the map the op
-// read.
-bool WriteMapDocs(const std::vector<OpResult>& results, const std::wstring& input, const OutputArgs& o, std::string* error,
-                  std::wstring* written) {
+// read. `saved`: the file that holds the output's bytes now (it is moved to o.out after the map is written).
+bool WriteMapDocs(const std::vector<OpResult>& results, const std::wstring& input, const std::wstring& saved, const OutputArgs& o,
+                  std::string* error, std::wstring* written) {
+    // The map's own plugin: one document for every renumbering of it in this run.
+    std::vector<OpResult> merged;
     for (const auto& r : results) {
         if (!r.mapApplied) continue;
+        if (r.mapApplied->asTarget) {
+            bool joined = false;
+            for (auto& m : merged) {
+                if (m.mapApplied->asTarget && Lower(m.mapApplied->source.plugin) == Lower(r.mapApplied->source.plugin)) {
+                    auto copy = std::make_shared<MapApplied>(*m.mapApplied);
+                    ComposeMapRows(&copy->source, r.mapApplied->source);
+                    if (copy->renumbering != r.mapApplied->renumbering) copy->renumbering.clear();
+                    m.mapApplied = copy;
+                    joined = true;
+                }
+            }
+            if (joined) continue;
+        }
+        merged.push_back(r);
+    }
+    for (const auto& r : merged) {
         const MapApplied& a = *r.mapApplied;
         const std::wstring docPath = MapDocPathOf(o, a);
         std::error_code ec;
         std::filesystem::create_directories(std::filesystem::path(docPath).parent_path(), ec);
         FileIdentity before, after;
-        if (!IdentityOf(input, &before) || !IdentityOf(o.out, &after)) {
+        if (!IdentityOf(input, &before) || !IdentityOf(saved, &after)) {
             *error = "cannot read the plugin files for the map document";
             return false;
         }
@@ -596,7 +624,14 @@ bool RunOne(const std::wstring& plugin, const std::vector<skqe::Value>& ops, con
     if (ok && !o.dryRun) {
         SaveOptions so;
         so.overwrite = o.overwrite;
-        if (!o.noMapDoc && MapDocConflict(r->results, o, &saveError)) {
+        bool maps = false;
+        if (!o.noMapDoc)
+            for (const auto& res : r->results) maps = maps || res.mapApplied != nullptr;
+        // With a map document, the map is written first and the plugin moved into place after it: a renumbered
+        // plugin without its map can't be followed by its dependents, and a failed run leaves no output behind.
+        std::wstring staged;
+        if (maps) so.staged = &staged;
+        if (maps && MapDocConflict(r->results, o, &saveError)) {
             ok = false;
         } else {
             // The output's folder is made (Save refuses a game Data folder, made or not).
@@ -604,9 +639,22 @@ bool RunOne(const std::wstring& plugin, const std::vector<skqe::Value>& ops, con
             std::filesystem::path parent = std::filesystem::absolute(o.out, ec).parent_path();
             std::string why;
             if (!parent.empty() && CanWriteOutput(o.out, true, {}, &why)) std::filesystem::create_directories(parent, ec);
-            if (!s.editor->Save(o.out, so, &saveError)) ok = false;
+            if (!s.editor->Save(o.out, so, &saveError)) {
+                ok = false;
+            } else if (maps) {
+                if (!WriteMapDocs(r->results, plugin, staged, o, &saveError, &r->mapDoc)) {
+                    ok = false;
+                    DeleteFileW(staged.c_str());
+                } else if (!MoveFileExW(staged.c_str(), o.out.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+                    DWORD why2 = GetLastError();
+                    saveError = "the FormID map was written to " + Narrow(r->mapDoc) + ", but the output could not be renamed into place (error " +
+                                std::to_string(why2) + "): the plugin was not saved";
+                    DeleteFileW(staged.c_str());
+                    r->mapDoc.clear();
+                    ok = false;
+                }
+            }
         }
-        if (ok && !o.noMapDoc && !WriteMapDocs(r->results, plugin, o, &saveError, &r->mapDoc)) ok = false;
     }
     json += ",\"ok\":" + std::string(ok ? "true" : "false");
     auto str = [](const std::string& v) {
@@ -1323,6 +1371,41 @@ int CmdOneOp(const std::wstring& opName, const std::vector<std::wstring>& args) 
     return RunOps(plugin, {op}, o);
 }
 
+// skqeedit tree: the group and record skeleton, one line each, from the editor's own reading of the file.
+void PrintTree(const Node& n, int depth) {
+    for (const auto& c : n.children) {
+        std::string pad(static_cast<size_t>(depth) * 2, ' ');
+        if (c->isGroup) {
+            uint32_t t = c->groupType(), l = c->groupLabel();
+            char label[32];
+            if (t == 0) snprintf(label, sizeof(label), "%.4s", reinterpret_cast<const char*>(c->header.data() + 8));
+            else if (t == 2 || t == 3) snprintf(label, sizeof(label), "%d", static_cast<int32_t>(l));
+            else if (t == 4 || t == 5) snprintf(label, sizeof(label), "%d,%d", static_cast<int16_t>(l >> 16), static_cast<int16_t>(l & 0xFFFF));
+            else snprintf(label, sizeof(label), "%08X", l);
+            printf("%sGRUP %u %s\n", pad.c_str(), t, label);
+            PrintTree(*c, depth + 1);
+        } else {
+            printf("%s%.4s %08X flags=%08X v%u vc=%08X/%04X\n", pad.c_str(), reinterpret_cast<const char*>(c->header.data()), c->formId(), c->flags(),
+                   c->formVersion(), c->U32At(16), c->U16At(22));
+        }
+    }
+}
+
+int CmdTree(const std::vector<std::wstring>& args) {
+    if (args.size() != 1) {
+        fprintf(stderr, "usage: skqeedit tree <plugin>\n");
+        return 2;
+    }
+    std::string err;
+    auto doc = Document::Open(args[0], &err);
+    if (!doc) {
+        fprintf(stderr, "%s: %s\n", Narrow(args[0]).c_str(), err.c_str());
+        return 2;
+    }
+    PrintTree(doc->root(), 0);
+    return 0;
+}
+
 int CmdShow(const std::vector<std::wstring>& args) {
     std::wstring plugin;
     std::string form = "TES4";
@@ -1343,53 +1426,6 @@ int CmdShow(const std::vector<std::wstring>& args) {
         return 1;
     }
     puts(json.c_str());
-    return 0;
-}
-
-// The group tree, one line per group or record, indented by depth: group type and label, record type, form
-// (Owner:ObjectID), flags, form version and the header's version-control bytes. Read-only.
-int CmdTree(const std::vector<std::wstring>& args) {
-    if (args.size() != 1) {
-        fprintf(stderr, "usage: skqeedit tree <plugin>\n");
-        return 2;
-    }
-    std::string err;
-    auto doc = Document::Open(args[0], &err);
-    if (!doc) {
-        fprintf(stderr, "%s: %s\n", Narrow(args[0]).c_str(), err.c_str());
-        return 2;
-    }
-    std::vector<std::string> masters = MastersOfDocument(*doc);
-    auto key = [&](uint32_t v) {
-        char b[16];
-        snprintf(b, sizeof(b), ":%06X", v & 0xFFFFFF);
-        return ((v >> 24) < masters.size() ? masters[v >> 24] : doc->name()) + b;
-    };
-    std::string out;
-    std::function<void(const Node&, int)> walk = [&](const Node& n, int depth) {
-        for (const auto& c : n.children) {
-            char line[160];
-            std::string indent(static_cast<size_t>(depth) * 2, ' ');
-            if (c->isGroup) {
-                uint32_t t = c->groupType(), l = c->groupLabel();
-                std::string label;
-                if (t == 0) label = std::string(reinterpret_cast<const char*>(c->header.data() + 8), 4);
-                else if (t == 2 || t == 3) label = std::to_string(static_cast<int32_t>(l));
-                else if (t == 4 || t == 5) label = std::to_string(static_cast<int16_t>(l >> 16)) + "," + std::to_string(static_cast<int16_t>(l & 0xFFFF));
-                else label = key(l);
-                snprintf(line, sizeof(line), "G%u %s\n", t, label.c_str());
-                out += indent + line;
-                walk(*c, depth + 1);
-            } else {
-                std::string sig(reinterpret_cast<const char*>(c->header.data()), 4);
-                snprintf(line, sizeof(line), "%s %s flags=%08X version=%u vc=%08X/%04X\n", sig.c_str(),
-                         sig == "TES4" ? "-" : key(c->formId()).c_str(), c->flags(), c->formVersion(), c->U32At(16), c->U16At(22));
-                out += indent + line;
-            }
-        }
-    };
-    walk(doc->root(), 0);
-    fputs(out.c_str(), stdout);
     return 0;
 }
 
@@ -1420,13 +1456,16 @@ was not asked to change as it was.
   skqeedit show <plugin> [--form F]
       A record (default TES4): every value, its path, byte offset and size.
   skqeedit tree <plugin>
-      Read-only. The group tree: each group's type and label, each record's
-      form, flags, form version and version-control bytes, in file order.
+      Read-only. Groups and records, one line each: group type and label;
+      record type, stored FormID, flags, form version and the header's
+      version-control bytes, in file order.
   skqeedit ops
       The ops and their arguments: set, add-sub, remove-sub, add-item,
-      remove-item, add-record, copy-as-override, delete-record, add-master,
-      remove-master, clean-masters, sort-masters, set-flags, move-ref, set-form-version,
-      set-header, rebuild-onam, apply-map, compact-light, renumber.
+      remove-item, add-record, copy-as-override, copy-as-new, duplicate,
+      change-formid, delete-record, remove-override, add-master,
+      remove-master, clean-masters, sort-masters, set-flags, move-ref,
+      set-form-version, set-header, rebuild-onam, apply-map, compact-light,
+      renumber.
       --data names the folder with the masters' files: add-master, sort-masters
       and copy-as-override place masters by the load order rules (the masters
       group first, every master before its dependents). --load-order orders the
@@ -1580,7 +1619,7 @@ int wmain(int argc, wchar_t** argv) {
                               L"copy-as-override", L"delete-record", L"add-master", L"remove-master", L"clean-masters", L"sort-masters",
                               L"rebuild-onam",
                               L"set-flags", L"move-ref", L"set-form-version", L"set-header", L"apply-map", L"compact-light",
-                              L"renumber"}) {
+                              L"renumber", L"copy-as-new", L"duplicate", L"change-formid", L"remove-override"}) {
         if (cmd == op) return CmdOneOp(cmd, args);
     }
     fprintf(stderr, "unknown command: %ls (try: skqeedit help)\n", cmd.c_str());
