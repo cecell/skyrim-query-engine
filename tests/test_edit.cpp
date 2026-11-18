@@ -1791,6 +1791,22 @@ void TestObjectIdExhaustion() {
     CHECK(Same(f.Out(), before));
 }
 
+void TestDeletedCellIsPlain() {
+    // A deleted CELL override keeps its body, written plain: the compressed flag goes.
+    Bytes plain = Join({Sub("EDID", Str("SomeCell")), Sub("DATA", Bytes{1, 0}), Sub("XCLL", Bytes(92, 7))});
+    Bytes z;
+    CHECK(ZlibDeflate(plain.data(), plain.size(), &z));
+    Bytes body = U32Bytes(static_cast<uint32_t>(plain.size()));
+    body.insert(body.end(), z.begin(), z.end());
+    Bytes in = Join({Tes4WithSkyrim(), Group(Label("CELL"), 0, Group(4, 2, Group(0, 3, Rec("CELL", kFlagCompressed, 0x00000900, body))))});
+    Fixture f(in);
+    OpResult r = f.ed->Apply(Op(R"({"op":"delete-record","form":"Skyrim.esm:000900"})"));
+    CHECK(r.ok);
+    uint32_t flags = FlagsOf(f.Out(), 0x00000900);
+    CHECK((flags & kFlagDeleted) != 0 && (flags & kFlagCompressed) == 0);
+    CHECK(SigsOf(f.Out(), 0x00000900) == "EDID DATA XCLL");
+}
+
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
@@ -1848,6 +1864,7 @@ int wmain(int argc, wchar_t** argv) {
     TestAddRecordRefusals();
     TestEmptyEditorId();
     TestObjectIdExhaustion();
+    TestDeletedCellIsPlain();
     printf("%d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;
 }

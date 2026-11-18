@@ -2700,6 +2700,7 @@ struct Editor::Impl {
             auto plain = std::make_shared<Bytes>();
             EmitBody(b.subs, plain.get());
             c->plain = plain;
+            flags &= ~kFlagCompressed;  // a deleted record is written plain
         } else {
             std::vector<SubView> keep;
             if (IsPlacedType(rt)) {
