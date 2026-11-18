@@ -3242,8 +3242,10 @@ struct Editor::Impl {
             }
         }
         size_t at = insertAt ? *insertAt : p.children.size();
-        if (!insertAt && (type == 2 || type == 3)) {
+        if (!insertAt && (type == 2 || type == 3 || type == 4 || type == 5)) {
             // Interior blocks and sub-blocks are written in label order, 0 to 9, whatever order the cells came in.
+            // Exterior ones too, by the unsigned label (x in the high word, y in the low word): the order of every
+            // world of the five base masters (328 of 328 runs of more than one block or sub-block).
             for (size_t i = 0; i < p.children.size(); ++i) {
                 const Node& c = *p.children[i];
                 if (c.isGroup && c.groupType() == type && c.groupLabel() > label) {

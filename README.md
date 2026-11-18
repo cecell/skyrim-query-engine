@@ -398,7 +398,8 @@ in `src/edit/ops.h`, with undo, redo and structured results).
   `DATA.counter_effect_count`, `CNTO`+`COED`, `CTDA`+`CIS1`,
   an effect's `EFIT` and conditions, a furniture marker's parts...); a count that would overflow is refused.
 - **Cells, worlds and references stay where the game looks for them.** A world has one cell per grid and one
-  persistent cell, written before its blocks; `add-record` refuses a second (`cell_exists`, `persistent_cell_exists`),
+  persistent cell (no grid, no `XCLC`), written before its blocks; blocks and sub-blocks are made in the order
+  Bethesda's worlds have them (ascending unsigned label: x in the high word, y in the low word); `add-record` refuses a second (`cell_exists`, `persistent_cell_exists`),
   looking in the masters' files too with `--data`. A persistent reference in a world lives in the world's persistent
   cell, a temporary one in the grid cell its position lies in: `set-flags` Persistent moves it there (the persistent
   cell is this plugin's, the masters' copied, or a new one; a grid cell this plugin's or the masters' copied, else

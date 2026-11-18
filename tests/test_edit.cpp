@@ -4101,6 +4101,86 @@ void WriteCellMaster(const std::filesystem::path& dir) {
                          rec("ECZN", 0x00000A06), rec("SPEL", 0x00000A07), interior, Group(Label("WRLD"), 0, Join({tamriel, child}))}));
 }
 
+// The labels of a world's blocks (block 0: the world's type 1 group's type 4 groups) or of one block's sub-blocks.
+std::vector<uint32_t> BlockLabels(const Bytes& file, uint32_t world, std::optional<uint32_t> block = std::nullopt) {
+    std::string err;
+    std::vector<uint32_t> out;
+    auto d = Document::FromMemory(file.data(), file.size(), "Test.esp", &err);
+    if (!d) return out;
+    const auto* found = d->Find(world);
+    if (!found || found->empty()) return out;
+    Path p = (*found)[0];
+    const Node& parent = *d->At(Path(p.begin(), p.end() - 1));
+    size_t k = p.back() + 1;
+    if (k >= parent.children.size() || !parent.children[k]->isGroup || parent.children[k]->groupType() != 1) return out;
+    for (const auto& c : parent.children[k]->children) {
+        if (!c->isGroup || c->groupType() != 4) continue;
+        if (!block) {
+            out.push_back(c->groupLabel());
+        } else if (c->groupLabel() == *block) {
+            for (const auto& s : c->children)
+                if (s->isGroup && s->groupType() == 5) out.push_back(s->groupLabel());
+        }
+    }
+    return out;
+}
+
+std::vector<uint32_t> Sorted(std::vector<uint32_t> v) {
+    std::sort(v.begin(), v.end());
+    return v;
+}
+
+void TestExteriorBlockOrder() {
+    // Blocks and sub-blocks in ascending order of their unsigned label (x in the high word, y in the low word), as every
+    // world of the five base masters has them, whatever order the cells come in.
+    const uint32_t W = 0x01000800;
+    Fixture f(WorldPlugin(World(W, "World", {})));
+    const int grids[][2] = {{0, 0}, {31, 31}, {32, 32}, {-1, -1}, {-32, -33}, {120, -90}, {8, 0}};
+    for (const auto& g : grids) {
+        std::string op = "{\"op\":\"add-record\",\"type\":\"CELL\",\"parent\":\"Test.esp:000800\",\"grid\":[" + std::to_string(g[0]) + "," +
+                         std::to_string(g[1]) + "]}";
+        OpResult r = f.ed->Apply(Op(op.c_str()));
+        CHECK(r.ok);
+    }
+    Bytes out = f.Out();
+    std::vector<uint32_t> blocks = BlockLabels(out, W);
+    CHECK(blocks.size() == 5);
+    CHECK(blocks == Sorted(blocks));
+    CHECK(!blocks.empty() && blocks.front() == Packed(0, 0, 5) && blocks.back() == Packed(-1, -1, 5));
+    // Block (0,0) holds (0,0), (3,3) and (1,0) by sub-block label: (0,0) (1,0) (3,3).
+    CHECK((BlockLabels(out, W, Packed(0, 0, 5)) == std::vector<uint32_t>{Packed(0, 0, 3), Packed(8, 0, 3), Packed(31, 31, 3)}));
+    CHECK(HedrCount(out) == CountForHedrOf(out));
+
+    // copy-as-override of a master's grid cell into a world that has a later block already.
+    auto temp = TestTemp() / L"skqeedit_blockorder";
+    std::filesystem::create_directories(temp);
+    WriteCellMaster(temp);
+    Fixture g(WorldPlugin(World(0x00000D3C, "Tamriel", GridCell(0x01000801, 40, 0))));
+    std::string op = R"({"op":"copy-as-override","from":")" + JsonPath(temp / L"Skyrim.esm") + R"(","form":"Skyrim.esm:000910"})";
+    OpResult r = g.ed->Apply(Op(op.c_str()));
+    CHECK(r.ok);
+    CHECK((BlockLabels(g.Out(), 0x00000D3C) == std::vector<uint32_t>{Packed(0, 0, 5), Packed(40, 0, 5)}));
+
+    // Regrouping: a persistent reference made temporary goes to the master's grid cell, copied here into its block.
+    Bytes pcell = Join({Rec("CELL", 0x400, 0x00000D74, Sub("DATA", Bytes{2, 0})),
+                        Group(0x00000D74, 6, Group(0x00000D74, 8, Rec("REFR", 0x400, 0x00000D80, RefAt(0x00000A01, 50, 50))))});
+    Fixture h(WorldPlugin(World(0x00000D3C, "Tamriel", Join({pcell, GridCell(0x01000801, 40, 0)}))));
+    h.ed->SetDataFolder(temp.wstring());
+    r = h.ed->Apply(Op(R"({"op":"set-flags","form":"Skyrim.esm:000D80","clear":"0x400"})"));
+    CHECK(r.ok);
+    CHECK(!GroupsOf(h.Out(), 0x00000D80).empty() && GroupsOf(h.Out(), 0x00000D80)[0] == std::make_pair(9u, 0x00000910u));
+    CHECK((BlockLabels(h.Out(), 0x00000D3C) == std::vector<uint32_t>{Packed(0, 0, 5), Packed(40, 0, 5)}));
+
+    // move-ref into a master's grid cell the plugin lacks: the same.
+    Fixture m(WorldPlugin(World(0x00000D3C, "Tamriel", GridCell(0x01000801, 40, 0, Rec("REFR", 0, 0x01000802, RefAt(0x00000A01, 40 * 4096 + 10, 10))))));
+    m.ed->SetDataFolder(temp.wstring());
+    r = m.ed->Apply(Op(R"({"op":"move-ref","form":"Test.esp:000802","position":[100,100,0]})"));
+    CHECK(r.ok);
+    CHECK(!GroupsOf(m.Out(), 0x01000802).empty() && GroupsOf(m.Out(), 0x01000802)[0] == std::make_pair(9u, 0x00000910u));
+    CHECK((BlockLabels(m.Out(), 0x00000D3C) == std::vector<uint32_t>{Packed(0, 0, 5), Packed(40, 0, 5)}));
+    std::filesystem::remove_all(temp);
+}
+
 void TestExteriorPersistentRegroup() {
     // An own world: grid cell 000801 at (0,0) with a temporary REFR 000802 at (100,100) and one more at (5000,100), which lies in (1,0).
     const uint32_t W = 0x01000800, C = 0x01000801, R = 0x01000802, R2 = 0x01000803;
@@ -4191,6 +4271,16 @@ void TestPersistentCellPlacement() {
     char want[64];
     snprintf(want, sizeof(want), "C%08X G4", p);
     CHECK(WorldKids(out, W) == want);
+    CHECK(BytesOf(out, p, "XCLC").empty());  // no grid: no XCLC
+    // A world with no cells yet: the persistent cell is the children group's first and only record, in no block.
+    Fixture fresh(WorldPlugin(World(W, "World", {})));
+    r = fresh.ed->Apply(Op(R"({"op":"add-record","type":"CELL","parent":"Test.esp:000800","persistentCell":true})"));
+    CHECK(r.ok);
+    snprintf(want, sizeof(want), "C%08X", 0x01000000 | static_cast<uint32_t>(strtoul(r.newForm.substr(r.newForm.find(':') + 1).c_str(), nullptr, 16)));
+    CHECK(WorldKids(fresh.Out(), W) == want);
+    r = fresh.ed->Apply(Op(R"({"op":"add-record","type":"CELL","parent":"Test.esp:000800","grid":[3,4]})"));
+    CHECK(r.ok);
+    CHECK(WorldKids(fresh.Out(), W) == std::string(want) + " G4");
     // A second cell at one grid: refused.
     r = f.ed->Apply(Op(R"({"op":"add-record","type":"CELL","parent":"Test.esp:000800","grid":[0,0]})"));
     CHECK(!r.ok && r.code == "cell_exists");
@@ -6833,6 +6923,7 @@ int wmain(int argc, wchar_t** argv) {
     TestAddMasterRefusals();
     TestRemoveMaster();
     TestExteriorPersistentRegroup();
+    TestExteriorBlockOrder();
     TestPersistentCellPlacement();
     TestCellPlacementFields();
     TestPersistentFlagRules();
