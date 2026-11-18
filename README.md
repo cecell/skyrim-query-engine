@@ -406,7 +406,8 @@ in `src/edit/ops.h`, with undo, redo and structured results).
 - **`move-sub`** moves the n-th item of a run of repeated subrecords (with its followers, or its whole item) to
   another place in the same run. Lists the game reads as a set (inventory `CNTO`, `SPLO`, `XLKR`, an NPC's factions, perks
   and head parts, `ARMA` models, `LTEX` grass) move freely; leveled `LVLO` entries move within their level (every
-  Bethesda leveled list is sorted by level; across levels needs `force`);
+  Bethesda leveled list is sorted by level; across levels needs `force`; `add-sub` puts a new `LVLO` after the entries
+  of its level, and an `after` / `before` or a `set` of a level that would unsort the list is refused the same way);
   for any other list the order may mean something the catalog can't tell, so it needs `force` (`order_semantic`).
   Quest log entries, scene phases and package data inputs are never moved (other data names them by their place),
   and conditions move with `move-condition`.
@@ -442,7 +443,8 @@ in `src/edit/ops.h`, with undo, redo and structured results).
   after or before `NEXT`...), at any place in it; `move-condition` reorders a list. FormID parameters take the record
   types of the function's parameter (`src/edit/ctda_param_types.inc`, from UESP's function data; checked against
   every condition of the five base masters), a run-on reference a placed reference, a global comparison a `GLOB`.
-  A change of the Use Global bit or of run on carries the value it changes with it, or is refused. `CITC` follows as
+  A change of the Use Global bit or of run on carries the value it changes with it, or is refused; a reference goes with
+  run on 2 (Reference) only. `CITC` follows as
   in Bethesda's records: `FACT` and `MUST` have it only while they have conditions, `SMBN`, `SMEN` and `SMQN` always.
 - **Scripts:** the `vmad-*` ops add, remove and move scripts and properties (every type, arrays included), set a
   property's value, type, name or status, edit array elements, add and remove fragments of `INFO`, `PACK`, `PERK`,
@@ -537,9 +539,10 @@ in `src/edit/ops.h`, with undo, redo and structured results).
   as renumbered and left alone; partly renumbered, a new ID holding another record, or a map without types to
   confirm it: refused (`map_mismatch`), never renumbered a second time.
 - **Map rows are checked:** a renumbered record's new ID is never 0, never past 0xFFF, and not below 0x800 when the
-  plugin's `HEDR` is 1.70 (1.71 allows 0x001 up). A map that renumbers rather than compacts says so (`renumber` in
+  plugin's `HEDR` is 1.70 or it has no masters (1.71 with a master allows 0x001 up). A map that renumbers rather than compacts says so (`renumber` in
   its map source or in the row's `how`): its new IDs may go past 0xFFF, unless the plugin is light (ESL flag or
-  `.esl`). IDs are hex, 1 to 6 digits (7-8 only with the top byte 00), no sign, no spaces.
+  `.esl`). After a renumbering `HEDR`'s next object ID is past every own ID a broken reference names (no record
+  holds it), so no new record takes one. IDs are hex, 1 to 6 digits (7-8 only with the top byte 00), no sign, no spaces.
 - **Interior cells follow their new ID:** an interior `CELL` lives in the block (object ID mod 10) and sub-block
   ((object ID / 10) mod 10) of its object ID. A renumbered cell moves to the block and sub-block of its new ID, its
   child group (references, navmeshes) with it, in the renumbered plugin and in every dependent that overrides it.

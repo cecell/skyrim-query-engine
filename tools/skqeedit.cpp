@@ -507,6 +507,36 @@ bool MapDocConflict(const std::vector<OpResult>& results, const OutputArgs& o, s
     return false;
 }
 
+// Makes `dir` with its missing parents; the folders it made are added to *made, outermost first.
+void MakeFolders(const std::filesystem::path& dir, std::vector<std::filesystem::path>* made) {
+    std::error_code ec;
+    std::vector<std::filesystem::path> missing;
+    for (std::filesystem::path p = dir; !p.empty() && !std::filesystem::exists(p, ec); p = p.parent_path()) {
+        missing.push_back(p);
+        if (p == p.parent_path()) break;
+    }
+    std::filesystem::create_directories(dir, ec);
+    for (auto it = missing.rbegin(); it != missing.rend(); ++it)
+        if (std::filesystem::is_directory(*it, ec)) made->push_back(*it);
+}
+
+// A failed save leaves no folder it made: each goes again, innermost first, while it is empty.
+void RemoveMadeFolders(const std::vector<std::filesystem::path>& made) {
+    for (auto it = made.rbegin(); it != made.rend(); ++it) RemoveDirectoryW(it->c_str());
+}
+
+// How many map documents a run writes: one per renumbered plugin (its renumberings in one run are joined), one per
+// map this plugin was updated against as a dependent.
+size_t MapDocCount(const std::vector<OpResult>& results) {
+    std::set<std::string> targets;
+    size_t n = 0;
+    for (const auto& r : results) {
+        if (!r.mapApplied) continue;
+        if (!r.mapApplied->asTarget || targets.insert(Lower(r.mapApplied->source.plugin)).second) ++n;
+    }
+    return n;
+}
+
 // After apply-map and the save: the map's plugin gets a full document (its map, the file before and after);
 // a dependent gets its section added to the document (replacing an older section for the same plugin). The
 // document is read from mapDoc when that exists (and is of the same map: MapDocConflict), else from the map the op
@@ -514,7 +544,8 @@ bool MapDocConflict(const std::vector<OpResult>& results, const OutputArgs& o, s
 // With `moves`, every document is written to temp files, listed in *moves (temp, final) for the caller to move into
 // place with the plugin (CommitFiles); without, straight to its place.
 bool WriteMapDocs(const std::vector<OpResult>& results, const std::wstring& input, const std::wstring& saved, const OutputArgs& o,
-                  std::string* error, std::wstring* written, std::vector<std::pair<std::wstring, std::wstring>>* moves = nullptr) {
+                  std::string* error, std::wstring* written, std::vector<std::pair<std::wstring, std::wstring>>* moves = nullptr,
+                  std::vector<std::filesystem::path>* madeFolders = nullptr) {
     // The map's own plugin: one document for every renumbering of it in this run.
     std::vector<OpResult> merged;
     for (const auto& r : results) {
@@ -537,8 +568,8 @@ bool WriteMapDocs(const std::vector<OpResult>& results, const std::wstring& inpu
     for (const auto& r : merged) {
         const MapApplied& a = *r.mapApplied;
         const std::wstring docPath = MapDocPathOf(o, a);
-        std::error_code ec;
-        std::filesystem::create_directories(std::filesystem::path(docPath).parent_path(), ec);
+        std::vector<std::filesystem::path> ignored;
+        MakeFolders(std::filesystem::path(docPath).parent_path(), madeFolders ? madeFolders : &ignored);
         FileIdentity before, after;
         if (!IdentityOf(input, &before) || !IdentityOf(saved, &after)) {
             *error = "cannot read the plugin files for the map document";
@@ -676,24 +707,31 @@ bool RunOne(const std::wstring& plugin, const std::vector<skqe::Value>& ops, con
             so.stagedNewFolder = &stagedFolder;
         }
         std::vector<std::pair<std::wstring, std::wstring>> docMoves;
+        std::vector<std::filesystem::path> madeFolders;  // folders this save made (the output's, the map document's)
         auto dropStaged = [&] {
             for (const auto& t : stagedTables) DeleteFileW(t.first.c_str());
             for (const auto& t : docMoves) DeleteFileW(t.first.c_str());
             DeleteFileW(staged.c_str());
             if (!stagedFolder.empty()) RemoveDirectoryW(stagedFolder.c_str());  // only while empty
         };
-        if (maps && MapDocConflict(r->results, o, &saveError)) {
+        if (maps && !o.mapDoc.empty() && MapDocCount(r->results) > 1) {
+            // --map-doc names one document; two maps would both be written there.
+            saveError = "refused: this run writes " + std::to_string(MapDocCount(r->results)) +
+                        " map documents (one per map: a dependent's update and a renumbering of the plugin, or two dependents' updates), and "
+                        "--map-doc names one file. Leave --map-doc out (each goes to its default place) or run the ops one by one. Nothing was written.";
+            ok = false;
+        } else if (maps && MapDocConflict(r->results, o, &saveError)) {
             ok = false;
         } else {
             // The output's folder is made (Save refuses a game Data folder, made or not).
             std::error_code ec;
             std::filesystem::path parent = std::filesystem::absolute(o.out, ec).parent_path();
             std::string why;
-            if (!parent.empty() && CanWriteOutput(o.out, true, {}, &why)) std::filesystem::create_directories(parent, ec);
+            if (!parent.empty() && CanWriteOutput(o.out, true, {}, &why)) MakeFolders(parent, &madeFolders);
             if (!s.editor->Save(o.out, so, &saveError)) {
                 ok = false;
             } else if (maps) {
-                if (!WriteMapDocs(r->results, plugin, staged, o, &saveError, &r->mapDoc, &docMoves)) {
+                if (!WriteMapDocs(r->results, plugin, staged, o, &saveError, &r->mapDoc, &docMoves, &madeFolders)) {
                     ok = false;
                     dropStaged();
                     r->mapDoc.clear();
@@ -705,8 +743,9 @@ bool RunOne(const std::wstring& plugin, const std::vector<skqe::Value>& ops, con
                     std::error_code ec2;
                     moves.emplace_back(staged, std::filesystem::absolute(o.out, ec2).wstring());
                     std::string why2;
-                    if (!CommitFiles(moves, &why2)) {
-                        saveError = "nothing was saved (plugin, string tables and map document left as they were): " + why2;
+                    bool intact = true;
+                    if (!CommitFiles(moves, &why2, &intact)) {
+                        saveError = (intact ? "nothing was saved (plugin, string tables and map document left as they were): " : "the save failed: ") + why2;
                         ok = false;
                         dropStaged();
                         r->mapDoc.clear();
@@ -714,6 +753,7 @@ bool RunOne(const std::wstring& plugin, const std::vector<skqe::Value>& ops, con
                 }
             }
         }
+        if (!ok) RemoveMadeFolders(madeFolders);
     }
     json += ",\"ok\":" + std::string(ok ? "true" : "false");
     auto str = [](const std::string& v) {
@@ -759,7 +799,10 @@ bool FindDependents(const OutputArgs& o, const std::string& target, std::vector<
     for (const char* b : {"Skyrim.esm", "Update.esm", "Dawnguard.esm", "HearthFires.esm", "Dragonborn.esm"}) names.emplace_back(b, false);
     {
         std::error_code ec;
-        std::filesystem::path ccc = std::filesystem::absolute(std::filesystem::path(o.data), ec).parent_path() / L"Skyrim.ccc";
+        // "Data\" or "Data/" ends in an empty name: drop it, so the folder's parent is the game folder.
+        std::filesystem::path dataFolder = std::filesystem::absolute(std::filesystem::path(o.data), ec);
+        while (!dataFolder.has_filename() && dataFolder.has_relative_path()) dataFolder = dataFolder.parent_path();
+        std::filesystem::path ccc = dataFolder.parent_path() / L"Skyrim.ccc";
         std::vector<std::string> cc;
         std::string ignored;
         if (std::filesystem::exists(ccc, ec) && skqe::edit::ReadLoadOrder(ccc.wstring(), &cc, &ignored))

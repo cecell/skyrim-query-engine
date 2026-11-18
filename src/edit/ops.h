@@ -121,8 +121,9 @@ struct SaveOptions {
 // Moves written files (temp, final) into place as one: every final that exists is checked for write access first
 // (nothing is touched when one can't be replaced), then moved to a backup name, then every temp is renamed to its
 // final; a failure on the way deletes what was placed, puts every backup back and deletes the temps. The backups
-// go only after the last rename. *error says what failed.
-bool CommitFiles(const std::vector<std::pair<std::wstring, std::wstring>>& moves, std::string* error);
+// go only after the last rename. Each temp is flushed to disk before it is renamed. *error says what failed, and
+// names every file the rollback could not put back (with its backup's name); *intact (when given) is false then.
+bool CommitFiles(const std::vector<std::pair<std::wstring, std::wstring>>& moves, std::string* error, bool* intact = nullptr);
 
 // The edited plugin's string tables of one language, as the ops left them.
 struct LanguageTables {

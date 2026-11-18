@@ -2195,6 +2195,7 @@ struct Editor::Impl {
                 }
             }
             if (!KeepsCountInField(rt, oldSubs, b, target, force)) return false;
+            if (!LvloStaysSorted(rt, fp.sig, oldSubs, b.subs, force)) return false;
             PutRecord(path, WithBody(node, b));
             Changed(formText, "set", fieldText, before, after);
             return true;
@@ -2335,6 +2336,18 @@ struct Editor::Impl {
         }
         if (!KeepsCountInField(rt, oldSubs, b, target, force)) return false;
         if (!KeepsCellPlace(path, oldSubs, b.subs, force, formText)) return false;
+        // A condition's reference goes with run on 2 (Reference) only, as add-condition requires; run on 5 / 6 / 7
+        // keep their index in param3.
+        if (SigIs(fp.sig, "CTDA") && leafPath == "reference" && b.subs[target].size >= 28) {
+            uint32_t runOn = U32(b.subs[target].data + 20);
+            if (runOn != 2 && runOn <= 7 && U32(b.subs[target].data + 24)) {
+                std::string why = fieldText + ": a reference with run on " + std::to_string(runOn) + " (only Reference, 2, holds one" +
+                                  (runOn >= 5 ? "; run on " + std::to_string(runOn) + " keeps its index in param3" : std::string()) + ")";
+                if (!force) return Fail("bad_value", why + "; force");
+                Warn(why + " (force)");
+            }
+        }
+        if (!LvloStaysSorted(rt, fp.sig, oldSubs, b.subs, force)) return false;
         PutRecord(path, WithBody(node, b));
         Changed(formText, "set", fieldText, beforeJson, afterJson);
         return true;
@@ -2471,6 +2484,11 @@ struct Editor::Impl {
         if (!parts.empty() && BlockEnd(rt, b.subs, at) == at + 1) {
             Warn(rt + " " + SigText(sig) + " starts an item that also has " + parts + ": add those right after it (after: \"" + SigText(sig) + "\")");
         }
+        if (SigIs(sig, "LVLO")) {
+            size_t k = 0;
+            for (size_t i = 0; i < at; ++i) k += SigIs(b.subs[i].sig, "LVLO");
+            if (!LvloPlaceNew(path, rt, k, op.Find("after") || op.Find("before"), LvloSorted(oldSubs), BoolOr(op, "force", false), formText)) return false;
+        }
         return true;
     }
 
@@ -2536,7 +2554,16 @@ struct Editor::Impl {
             if (m.first != "value") zeros.Set(m.first, m.second);
         }
         zeros.Set("raw", Value::Str(std::string(found * 2, '0')));
-        if (!OpAddSub(zeros)) return false;
+        // A leveled list's entry is judged by its order once its level is in (LvloPlaceNew below).
+        struct Inner {
+            int& n;
+            explicit Inner(int& c) : n(c) { ++n; }
+            ~Inner() { --n; }
+        };
+        {
+            Inner inner(lvloInternal_);
+            if (!OpAddSub(zeros)) return false;
+        }
         std::string field = SigText(sig);
         if (total > 1 || cat.IsMulti(rt, field)) field += "[" + std::to_string(before) + "]";
         Value set = Value::Map();
@@ -2546,7 +2573,16 @@ struct Editor::Impl {
         if (const Value* f = op.Find("force")) set.Set("force", *f);
         set.Set("field", Value::Str(field));
         set.Set("value", val);
-        if (!OpSet(set)) return false;
+        {
+            Inner inner(lvloInternal_);
+            if (!OpSet(set)) return false;
+        }
+        if (SigIs(sig, "LVLO")) {
+            Path now;
+            uint32_t stored;
+            if (!FindUnique(formText, op, &now, &stored)) return false;
+            if (!LvloPlaceNew(now, rt, before, op.Find("after") || op.Find("before"), LvloSorted(b.subs), BoolOr(op, "force", false), formText)) return false;
+        }
         if (!leftZero.empty()) {
             std::string names;
             for (const auto& z : leftZero) names += (names.empty() ? "" : ", ") + z;
@@ -2708,8 +2744,12 @@ struct Editor::Impl {
         std::string owner = FormKey(item).substr(0, FormKey(item).rfind(':'));
         if (there == 0) return Fail("form_missing", itemText + ": " + owner + " has no record with that ID");
         if (there < 0) {
-            Warn(itemText + ": not checked that it exists" + std::string(allowed ? " and is a " + allowed->front() : "") +
-                 " (" + owner + " is not in the data folder; give --data)");
+            std::string kinds;
+            if (allowed) {
+                for (const auto& t : *allowed) kinds += (kinds.empty() ? "" : ", ") + t;
+                kinds = allowed->size() == 1 ? " and is a " + kinds : " and is one of " + kinds;
+            }
+            Warn(itemText + ": not checked that it exists" + kinds + " (" + owner + " is not in the data folder; give --data)");
         } else if (allowed && std::find(allowed->begin(), allowed->end(), type) == allowed->end()) {
             std::string list;
             for (const auto& t : *allowed) list += (list.empty() ? "" : " or ") + t;
@@ -6662,9 +6702,11 @@ struct Editor::Impl {
 
         // The rows: a renumbered record's new ID is an object ID a light plugin can hold. Never 0 (a null FormID);
         // at most 0xFFF; from 0x800 when the plugin's HEDR is 1.70 (1.71 allows 0x001 up). The HEDR is known for
-        // the plugin itself; for a dependent 0x001 is the floor.
+        // the plugin itself; for a dependent 0x001 is the floor. A plugin itself with no masters has 0x800 too: its
+        // own IDs below 0x800 read as the engine's hard-coded forms (index 00), as renumber and add-record refuse.
         // A renumbering (the map source or the row says "renumber") may give IDs past 0xFFF, unless the plugin is light.
-        const uint32_t floor = applied->asTarget && e.version_ < 1.705f ? 0x800 : 0x001;
+        const bool lowFloor = applied->asTarget && (e.version_ < 1.705f || self == 0);
+        const uint32_t floor = lowFloor ? 0x800 : 0x001;
         auto saysRenumber = [](const std::string& s) { return Lower(s).find("renumber") != std::string::npos; };
         const bool renumberMap = saysRenumber(m.mapSource);
         for (const auto& r : m.rows) {
@@ -6675,7 +6717,10 @@ struct Editor::Impl {
                 return Fail("bad_map", row + ": past 0xFFF, outside what a light plugin can hold (a map that renumbers past it says so: \"renumber\" in its map source or the row's how)");
             if (r.newId > 0xFFF && applied->asTarget && IsLightSelf())
                 return Fail("bad_map", row + ": past 0xFFF, and " + doc.name() + " is light (ESL flag or .esl), which holds 0x000-0xFFF only");
-            if (r.newId < floor) return Fail("bad_map", row + ": below 0x800, which a light plugin with HEDR 1.70 can't hold (1.71 allows 0x001 up)");
+            if (r.newId < floor) {
+                return Fail("bad_map", row + ": below 0x800, which " + doc.name() + " can't hold (HEDR 1.70" + std::string(self ? "" : ", or no masters") +
+                                           "; HEDR 1.71 with a master allows 0x001 up)");
+            }
         }
 
         // The map: unique old IDs; unique new IDs among the placed rows.
@@ -6726,6 +6771,7 @@ struct Editor::Impl {
             }
         };
         walk(doc.root());
+        std::set<uint32_t> danglingOwn;  // the plugin's own IDs that references here name and no record holds
         if (applied->asTarget) {
             std::map<uint32_t, uint32_t> finalOf;  // new object ID -> old, for the records this plugin owns
             std::set<uint32_t> own;
@@ -6773,7 +6819,8 @@ struct Editor::Impl {
             // The plugin's own references to IDs no record of it holds stay as stored; one the map gives to a record
             // would then name that record. Refused, as for a dependent (force-identity: written, with a warning).
             std::vector<std::string> retargeted;
-            for (uint32_t u : DanglingOwnRefs())
+            danglingOwn = DanglingOwnRefs();
+            for (uint32_t u : danglingOwn)
                 if (!renum.count(u) && newIds.count(u)) retargeted.push_back(doc.name() + ":" + Hex6(u));
             if (!retargeted.empty()) {
                 res.possibleMisses = retargeted;
@@ -6996,7 +7043,33 @@ struct Editor::Impl {
             // set-header require.
             std::vector<uint32_t> own = SelfObjectIds();
             uint64_t past = own.empty() ? 0 : static_cast<uint64_t>(own.back()) + 1;
-            uint32_t next = static_cast<uint32_t>(std::min<uint64_t>(std::max<uint64_t>({static_cast<uint64_t>(top) + 1, 0x800, past}), 0xFFFFFF));
+            // ... and past every own ID that a reference here names with no record holding it (kept free above): new
+            // records count up from this value (add-record here, the Creation Kit too), and the one that took such an
+            // ID would be what the broken reference names. A light map counts the IDs up to 0xFFF only (a light
+            // plugin never gives out more); a renumbering past 0xFFF of a plugin that is not light counts them all.
+            const bool wide = !IsLightSelf() && (renumberMap || top > 0xFFF);
+            uint64_t pastDangling = 0;
+            std::vector<uint32_t> beyond;
+            for (uint32_t u : danglingOwn) {
+                if (renum.count(u)) continue;  // an ID of the map: the references to it follow the map
+                if (u > 0xFFF && !wide) {
+                    beyond.push_back(u);
+                    continue;
+                }
+                pastDangling = std::max<uint64_t>(pastDangling, static_cast<uint64_t>(u) + 1);
+            }
+            const uint64_t without = std::max<uint64_t>({static_cast<uint64_t>(top) + 1, 0x800, past});
+            uint32_t next = static_cast<uint32_t>(std::min<uint64_t>(std::max(without, pastDangling), 0xFFFFFF));
+            size_t above = 0;
+            for (uint32_t u : beyond) above += u >= next;
+            if (pastDangling > without) {
+                Warn("HEDR's next object ID " + Hex6(next) + " is past the own ID(s) that broken references here name (highest " +
+                     Hex6(static_cast<uint32_t>(pastDangling - 1)) + "), so no new record takes one of them");
+            }
+            if (above) {
+                Warn(std::to_string(above) + " own ID(s) above 0xFFF that broken references here name stay above the next object ID: a light plugin "
+                                             "never gives them out; kept as a full plugin, new records would reach them in time");
+            }
             uint32_t before = NextObjectId();
             uint32_t stored = (before & 0xFF000000u) | next;
             if (stored != before) {
@@ -7147,14 +7220,17 @@ struct Editor::Impl {
     // The plugin's own references to its own object IDs that no record of it holds: FormIDs stored under its own
     // index (or past the master list, which the game reads as its own) naming nothing. Renumbering must not hand
     // those IDs out, or the references would name whatever record takes them.
+    // Below 0x800 a plugin without masters names the engine's own forms (the player 000014), and the game reads a
+    // HEDR 1.70 plugin's own IDs there as Skyrim.esm's: neither is a broken reference, and neither is counted.
     std::set<uint32_t> DanglingOwnRefs() {
         const uint32_t self = SelfIndex();
+        const uint32_t lowest = (self == 0 || e.version_ < 1.705f) ? 0x800 : 0x001;
         std::vector<uint32_t> own = SelfObjectIds();
         std::mutex mu;
         std::set<uint32_t> out;
         ByteMap probe = [&](uint32_t v) {
             uint32_t id = v & 0xFFFFFF;
-            if (v != 0 && v >> 24 >= self && id != 0 && !std::binary_search(own.begin(), own.end(), id)) {
+            if (v != 0 && v >> 24 >= self && id >= lowest && !std::binary_search(own.begin(), own.end(), id)) {
                 std::lock_guard<std::mutex> lock(mu);
                 out.insert(id);
             }
@@ -7936,7 +8012,8 @@ static bool MoveRetrying(const std::wstring& from, const std::wstring& to, DWORD
     }
 }
 
-bool CommitFiles(const std::vector<std::pair<std::wstring, std::wstring>>& moves, std::string* error) {
+bool CommitFiles(const std::vector<std::pair<std::wstring, std::wstring>>& moves, std::string* error, bool* intact) {
+    if (intact) *intact = true;
     auto narrow = [](const std::wstring& w) {
         int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
         std::string s(static_cast<size_t>(std::max(n, 0)), '\0');
@@ -7972,12 +8049,39 @@ bool CommitFiles(const std::vector<std::pair<std::wstring, std::wstring>>& moves
             return false;
         }
     }
+    // The temps reach the disk before any rename: after a power loss a final is the old file or the whole new one.
+    for (const auto& m : moves) {
+        HANDLE h = CreateFileW(m.first.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                               FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE) continue;  // checked by the rename below
+        FlushFileBuffers(h);
+        CloseHandle(h);
+    }
     std::vector<std::pair<std::wstring, std::wstring>> backups;  // final, its backup
     std::vector<std::wstring> placed;
-    auto rollback = [&] {
-        for (const auto& p : placed) DeleteFileW(p.c_str());
-        for (const auto& [final_, bak] : backups) MoveFileExW(bak.c_str(), final_.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+    // Puts every file back; what it could not is listed (an empty text: everything is as it was).
+    auto rollback = [&]() -> std::string {
+        std::string left;
+        auto note = [&](const std::string& s) { left += (left.empty() ? "" : "; ") + s; };
+        std::set<std::wstring> backedUp;
+        for (const auto& b : backups) backedUp.insert(b.first);
+        for (const auto& p : placed) {
+            // A placed final with a backup is replaced by the backup below; a new one is deleted.
+            if (backedUp.count(p)) continue;
+            if (!DeleteFileW(p.c_str()) && GetLastError() != ERROR_FILE_NOT_FOUND)
+                note(narrow(p) + " (new) could not be deleted (error " + std::to_string(GetLastError()) + ")");
+        }
+        for (const auto& [final_, bak] : backups) {
+            if (!MoveRetrying(bak, final_, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+                note(narrow(final_) + " could not be put back (error " + std::to_string(GetLastError()) + "): the old file is " + narrow(bak));
+        }
         dropTemps();
+        if (!left.empty() && intact) *intact = false;
+        return left;
+    };
+    auto rolledBack = [&](const std::string& what) {
+        std::string left = rollback();
+        return left.empty() ? what + ": every file was put back as it was" : what + "; NOT put back: " + left;
     };
     for (const auto& [temp, final_] : moves) {
         if (GetFileAttributesW(final_.c_str()) == INVALID_FILE_ATTRIBUTES) continue;
@@ -7986,8 +8090,9 @@ bool CommitFiles(const std::vector<std::pair<std::wstring, std::wstring>>& moves
         DeleteFileW(bak.c_str());
         if (!MoveRetrying(final_, bak, MOVEFILE_WRITE_THROUGH)) {
             if (GetLastError() == ERROR_FILE_NOT_FOUND) continue;  // gone since (another run moved it): nothing to keep
-            *error = narrow(final_) + " could not be moved aside (error " + std::to_string(GetLastError()) + "): nothing was replaced";
-            rollback();
+            std::string what = narrow(final_) + " could not be moved aside (error " + std::to_string(GetLastError()) + ")";
+            std::string left = rollback();
+            *error = left.empty() ? what + ": nothing was replaced" : what + "; NOT put back: " + left;
             return false;
         }
         backups.emplace_back(final_, bak);
@@ -7995,8 +8100,7 @@ bool CommitFiles(const std::vector<std::pair<std::wstring, std::wstring>>& moves
     for (const auto& [temp, final_] : moves) {
         // REPLACE_EXISTING: another run may have put a file there since (last writer wins, as before).
         if (!MoveRetrying(temp, final_, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-            *error = "cannot rename " + narrow(final_) + " into place (error " + std::to_string(GetLastError()) + "): every file was put back as it was";
-            rollback();
+            *error = rolledBack("cannot rename " + narrow(final_) + " into place (error " + std::to_string(GetLastError()) + ")");
             return false;
         }
         placed.push_back(final_);
@@ -8508,7 +8612,11 @@ const char* OpHelp() {
       (occurrence without after / before: bad_op). Nothing else moves. A list's count follows
       (KSIZ, COCT, SPCT, LLCT, CITC, PRKZ, IDLC, SMQN QNAM, MGEF ESCE in
       DATA.counter_effect_count); one that would not
-      fit (LLCT, IDLC: 255) is refused (count_overflow).
+      fit (LLCT, IDLC: 255) is refused (count_overflow). Leveled lists
+      (LVLI, LVLN, LVSP) stay sorted by level: a new LVLO goes after the
+      entries of its level; an "after"/"before" that would unsort the list is
+      refused (order_semantic; force: a warning), as is a set of an LVLO's
+      level that would.
   {"op":"remove-sub","form":F,"sig":"KWDA"[,"occurrence":n]}
       Takes its followers along (CNTO+COED, CTDA+CIS1/2, MODL+MODT/MODS, an
       effect's EFIT and conditions, the parts of a FURN marker, HDPT extra
@@ -8758,7 +8866,9 @@ const char* OpHelp() {
       reference when the new run on has none; Reference (2) needs "reference"
       (a placed reference); Quest Alias (5), Package Data (6) and Event Data
       (7) need their index as "param3" (parameter 3; the reference stays 0, as
-      in every Bethesda condition); leaving 5 / 6 / 7 puts param3 back to -1. CITC counts the conditions after it: FACT and MUST
+      in every Bethesda condition); leaving 5 / 6 / 7 puts param3 back to -1.
+      set CTDA[n].reference to a non-zero value with a run on other than 2:
+      bad_value (force: a warning). CITC counts the conditions after it: FACT and MUST
       have one only while they have conditions, SMBN, SMEN and SMQN always
       (0 when empty), a PACK branch's is kept.
   Scripts (VMAD), versions 4 and 5, object formats 1 and 2 (others refused;
