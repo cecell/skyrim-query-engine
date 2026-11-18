@@ -335,10 +335,69 @@ void TestRaceItems() {
     CHECK(SigsOf(f.Out(), kItemId) == "EDID DATA ATKD ATKE NAM1 MNAM NAM0 MNAM INDX HEAD TINI TINT TINP TINI NAM8");
 }
 
+void TestMoveSub() {
+    // move-sub: the n-th item of a run of repeated subrecords to another place in that run, with its followers.
+    Bytes npc = Join({Sub("EDID", Str("Npc")), Sub("SPLO", U32Bytes(0x00012001)), Sub("SPLO", U32Bytes(0x00012002)), Sub("SPLO", U32Bytes(0x00012003)),
+                      Sub("AIDT", Bytes(20, 0)), Sub("CNTO", Join({U32Bytes(0x00012010), U32Bytes(1)})), Sub("COED", Bytes(12, 1)),
+                      Sub("CNTO", Join({U32Bytes(0x00012011), U32Bytes(2)})), Sub("SPLO", U32Bytes(0x00012004))});
+    Bytes in = OneRecord("NPC_", npc);
+    Fixture f(in);
+    OpResult r = f.ed->Apply(Op(R"({"op":"move-sub","form":"Test.esp:000800","sig":"SPLO","occurrence":0,"to":2})"));
+    CHECK(r.ok);
+    CHECK(NumOf(f.Out(), kItemId, "SPLO", 0) == 0x00012002 && NumOf(f.Out(), kItemId, "SPLO", 1) == 0x00012003 &&
+          NumOf(f.Out(), kItemId, "SPLO", 2) == 0x00012001);
+    r = f.ed->Apply(Op(R"({"op":"move-sub","form":"Test.esp:000800","sig":"SPLO","occurrence":2,"to":0})"));
+    CHECK(r.ok);
+    CHECK(Same(f.Out(), in));
+    // An item moves with its followers.
+    r = f.ed->Apply(Op(R"({"op":"move-sub","form":"Test.esp:000800","sig":"CNTO","occurrence":0,"to":1})"));
+    CHECK(r.ok);
+    CHECK(SigsOf(f.Out(), kItemId) == "EDID SPLO SPLO SPLO AIDT CNTO CNTO COED SPLO");
+    CHECK(BytesOf(f.Out(), kItemId, "CNTO", 1) == Join({U32Bytes(0x00012010), U32Bytes(1)}));
+    // The same place: unchanged; past the run's end or into another run: refused, nothing changed.
+    Bytes now = f.Out();
+    r = f.ed->Apply(Op(R"({"op":"move-sub","form":"Test.esp:000800","sig":"SPLO","occurrence":1,"to":1})"));
+    CHECK(r.ok && !r.changes.empty() && r.changes[0].what == "unchanged");
+    r = f.ed->Apply(Op(R"({"op":"move-sub","form":"Test.esp:000800","sig":"SPLO","occurrence":0,"to":3})"));
+    CHECK(!r.ok && r.code == "bad_op");
+    r = f.ed->Apply(Op(R"({"op":"move-sub","form":"Test.esp:000800","sig":"SPLO","occurrence":5,"to":0})"));
+    CHECK(!r.ok && r.code == "not_found");
+    r = f.ed->Apply(Op(R"({"op":"move-sub","form":"Test.esp:000800","sig":"SPLO","occurrence":0})"));
+    CHECK(!r.ok && r.code == "bad_op");
+    CHECK(Same(f.Out(), now));
+    // A list whose order means something (a form list's entries are read by index): refused; force moves it.
+    Bytes flst = OneRecord("FLST", Join({Sub("EDID", Str("List")), Sub("LNAM", U32Bytes(0x00012001)), Sub("LNAM", U32Bytes(0x00012002))}));
+    Fixture g(flst);
+    r = g.ed->Apply(Op(R"({"op":"move-sub","form":"Test.esp:000800","sig":"LNAM","occurrence":1,"to":0})"));
+    CHECK(!r.ok && r.code == "order_semantic");
+    CHECK(Same(g.Out(), flst));
+    r = g.ed->Apply(Op(R"({"op":"move-sub","form":"Test.esp:000800","sig":"LNAM","occurrence":1,"to":0,"force":true})"));
+    CHECK(r.ok && !r.warnings.empty());
+    CHECK(NumOf(g.Out(), kItemId, "LNAM", 0) == 0x00012002);
+    // Items other data names by their place: refused even with force. Conditions: move-condition.
+    Bytes q = OneRecord("QUST", QuestBody(QuestVmad()));
+    Fixture h(q);
+    r = h.ed->Apply(Op(R"({"op":"move-sub","form":"Test.esp:000800","sig":"QSDT","occurrence":2,"to":1,"force":true})"));
+    CHECK(!r.ok && r.code == "order_semantic");
+    r = h.ed->Apply(Op(R"({"op":"move-sub","form":"Test.esp:000800","sig":"CTDA","occurrence":0,"to":0,"force":true})"));
+    CHECK(!r.ok && r.code == "bad_op");
+    CHECK(Same(h.Out(), q));
+    // A leveled list's entries are a set: moved freely, with their COED; the count stays.
+    Bytes lvli = OneRecord("LVLI", Join({Sub("EDID", Str("LL")), Sub("LVLD", Bytes{0}), Sub("LVLF", Bytes{1}), Sub("LLCT", Bytes{2}),
+                                         Sub("LVLO", Join({U32Bytes(1), U32Bytes(0x00012001), U32Bytes(1)})), Sub("COED", Bytes(12, 0)),
+                                         Sub("LVLO", Join({U32Bytes(2), U32Bytes(0x00012002), U32Bytes(1)}))}));
+    Fixture l(lvli);
+    r = l.ed->Apply(Op(R"({"op":"move-sub","form":"Test.esp:000800","sig":"LVLO","occurrence":1,"to":0})"));
+    CHECK(r.ok && r.warnings.empty());
+    CHECK(SigsOf(l.Out(), kItemId) == "EDID LVLD LVLF LLCT LVLO LVLO COED");
+    CHECK(NumOf(l.Out(), kItemId, "LLCT") == 2);
+}
+
 void RunItems6Tests() {
     TestRemoveQuestItemsKeepsFragments();
     TestRemovePerkEntryKeepsFragments();
     TestSceneItems();
     TestPackageItems();
     TestRaceItems();
+    TestMoveSub();
 }

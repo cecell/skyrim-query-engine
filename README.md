@@ -366,7 +366,7 @@ skqeedit tree X.esp                                    groups and record headers
 Ops: `set`, `add-sub`, `remove-sub`, `add-item`, `remove-item`, `add-record`,
 `copy-as-override`, `copy-as-new`, `duplicate`, `change-formid`, `delete-record`, `remove-override`, `add-master`,
 `remove-master`, `clean-masters`, `sort-masters`, `set-flags`, `move-ref`, `set-header`, `refresh-header`, `rebuild-onam`,
-`apply-map`, `compact-light`, `renumber`, `upgrade-le`, `localize`, `delocalize`, `add-condition`, `move-condition`,
+`apply-map`, `compact-light`, `renumber`, `upgrade-le`, `localize`, `delocalize`, `add-condition`, `move-condition`, `move-sub`,
 `undelete-refs`, `clean-itm`, `clean`, and the script ops
 `vmad-add-script`, `vmad-set-script`, `vmad-remove-script`, `vmad-move-script`, `vmad-add-property`, `vmad-remove-property`,
 `vmad-move-property`, `vmad-set-property`, `vmad-array-add`, `vmad-array-remove`, `vmad-array-set`, `vmad-array-move`,
@@ -402,6 +402,12 @@ in `src/edit/ops.h`, with undo, redo and structured results).
   branches and event blocks, a race's body and head parts, tints, tint presets and morphs...); a count that would
   overflow is refused. A scene's phases and actions are marker pairs (`HNAM` .. `HNAM`, `ANAM` .. `ANAM`): the closing
   marker is no item of its own.
+- **`move-sub`** moves the n-th item of a run of repeated subrecords (with its followers, or its whole item) to
+  another place in the same run. Lists the game reads as a set (inventory `CNTO`, `SPLO`, `XLKR`, leveled `LVLO`, an
+  NPC's factions, perks and head parts, a race's head parts, `ARMA` models, `LTEX` grass, `DIAL` topics) move freely;
+  for any other list the order may mean something the catalog can't tell, so it needs `force` (`order_semantic`).
+  Quest log entries, scene phases and package data inputs are never moved (other data names them by their place),
+  and conditions move with `move-condition`.
 - **Removing a list item keeps what names it true**, or is refused (`linked_subrecord`; `force` removes the item and
   leaves the rest): a quest stage's `VMAD` fragments go with it (fragments name a stage by number), a log entry's
   fragment too and the stage's later log entries move up; an alias's `VMAD` alias entry goes (script properties that

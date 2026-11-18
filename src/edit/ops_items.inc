@@ -408,3 +408,105 @@
         }
         return false;
     }
+
+    // --- move-sub ------------------------------------------------------------------------
+    // The n-th item of a run of repeated subrecords (with its followers / its whole item) to another place in the
+    // same run. Free where the order means nothing: the repeated lists the game reads as a set (inventory, spells,
+    // factions, perks, head parts, leveled entries, linked references, race models, grass, topics). Elsewhere the
+    // catalog can't tell what the order means: refused (order_semantic) unless force. Items other data names by
+    // their place (quest log entries, scene phases, package data inputs and their IDs) are refused even with force;
+    // conditions have move-condition.
+
+    static bool OrderIsFree(const std::string& rt, const Sig& sig) {
+        static const char* const kSets[][2] = {{nullptr, "XLKR"}, {nullptr, "SPLO"}, {nullptr, "CNTO"}, {"NPC_", "SNAM"}, {"NPC_", "PRKR"},
+                                               {"NPC_", "PNAM"}, {"RACE", "PNAM"}, {"LVLI", "LVLO"}, {"LVLN", "LVLO"}, {"LVSP", "LVLO"},
+                                               {"ARMA", "MODL"}, {"LTEX", "GNAM"}, {"DIAL", "TNAM"}};
+        for (const auto& s : kSets)
+            if (AppliesTo(s[0], rt) && SigIs(sig, s[1])) return true;
+        return false;
+    }
+    static bool OrderIsPlace(const std::string& rt, const Sig& sig) {
+        return (rt == "QUST" && SigIs(sig, "QSDT")) || (rt == "SCEN" && SigIs(sig, "HNAM")) || (rt == "PACK" && (SigIs(sig, "ANAM") || SigIs(sig, "UNAM")));
+    }
+
+    bool OpMoveSub(const Value& op) {
+        const std::string& formText = StrOr(op, "form", "");
+        Sig sig;
+        if (!SigFrom(op.Find("sig"), &sig)) return Fail("bad_op", "move-sub needs sig, four characters");
+        int64_t from, to;
+        if (!op.Find("occurrence") || !op.Find("occurrence")->ToInt(&from) || from < 0) return Fail("bad_op", "move-sub needs occurrence, the item to move (from 0)");
+        if (!op.Find("to") || !op.Find("to")->ToInt(&to) || to < 0) return Fail("bad_op", "move-sub needs to, the occurrence it becomes (from 0)");
+        bool force = BoolOr(op, "force", false);
+        Path path;
+        uint32_t stored;
+        if (!FindUnique(formText, op, &path, &stored)) return false;
+        const Node& node = *doc.At(path);
+        std::string rt = TypeOf(node);
+        OwnedBody b;
+        if (!LoadBody(node, &b)) return false;
+        std::string what = SigText(sig);
+        if (SigIs(sig, "CTDA")) return Fail("bad_op", "conditions move with move-condition (it keeps their OR chains and counts)");
+        // The items: every occurrence that opens one (a closing marker of a pair is part of the item before it).
+        std::vector<size_t> occ;
+        for (size_t i = 0; i < b.subs.size(); ++i)
+            if (b.subs[i].sig == sig) occ.push_back(i);
+        if (static_cast<size_t>(from) >= occ.size()) return Fail("not_found", formText + " has " + std::to_string(occ.size()) + " " + what + ": no occurrence " + std::to_string(from));
+        if (static_cast<size_t>(to) >= occ.size()) return Fail("bad_op", "to: " + formText + " has " + std::to_string(occ.size()) + " " + what);
+        if (IsPairCloser(rt, b.subs, occ[from]) || IsPairCloser(rt, b.subs, occ[to])) {
+            return Fail("bad_op", what + " closes an item here: give the occurrence that opens it");
+        }
+        // The run the item is in: items that follow one another directly.
+        size_t at = occ[static_cast<size_t>(from)];
+        std::vector<std::pair<size_t, size_t>> run;
+        size_t start = at;
+        for (;;) {  // back to the run's first item
+            size_t prev = SIZE_MAX;
+            for (size_t i : occ) {
+                if (i >= start) break;
+                if (!IsPairCloser(rt, b.subs, i) && BlockEnd(rt, b.subs, i) == start) prev = i;
+            }
+            if (prev == SIZE_MAX) break;
+            start = prev;
+        }
+        for (size_t i = start; i < b.subs.size() && b.subs[i].sig == sig;) {
+            size_t end = BlockEnd(rt, b.subs, i);
+            run.emplace_back(i, end);
+            i = end;
+        }
+        // Occurrence numbers of the run's items.
+        size_t base = static_cast<size_t>(std::find(occ.begin(), occ.end(), start) - occ.begin());
+        std::vector<size_t> itemOcc;
+        for (const auto& r : run) itemOcc.push_back(static_cast<size_t>(std::find(occ.begin(), occ.end(), r.first) - occ.begin()));
+        auto local = [&](int64_t o) -> size_t {
+            for (size_t k = 0; k < itemOcc.size(); ++k)
+                if (itemOcc[k] == static_cast<size_t>(o)) return k;
+            return SIZE_MAX;
+        };
+        size_t a = local(from), z = local(to);
+        if (z == SIZE_MAX) {
+            return Fail("bad_op", what + " occurrence " + std::to_string(to) + " is not in the run of occurrence " + std::to_string(from) + " (occurrences " +
+                                      std::to_string(base) + " to " + std::to_string(itemOcc.back()) + " follow one another)");
+        }
+        if (a == z) {
+            Changed(formText, "unchanged", what + " occurrence " + std::to_string(from));
+            return true;
+        }
+        if (OrderIsPlace(rt, sig)) {
+            return Fail("order_semantic", rt + " " + what + ": other data names these by their place (fragments, phases, data input IDs); not moved");
+        }
+        if (!OrderIsFree(rt, sig)) {
+            if (!force) return Fail("order_semantic", rt + " " + what + ": the order of these may mean something the catalog can't tell; force moves it");
+            Warn(rt + " " + what + ": moved although the order may mean something (forced)");
+        }
+        std::vector<std::vector<SubView>> items;
+        for (const auto& r : run) items.emplace_back(b.subs.begin() + static_cast<std::ptrdiff_t>(r.first), b.subs.begin() + static_cast<std::ptrdiff_t>(r.second));
+        std::vector<SubView> moved = items[a];
+        items.erase(items.begin() + static_cast<std::ptrdiff_t>(a));
+        items.insert(items.begin() + static_cast<std::ptrdiff_t>(z), moved);
+        size_t w = start;
+        for (const auto& it : items)
+            for (const SubView& s : it) b.subs[w++] = s;
+        PutRecord(path, WithBody(node, b));
+        Changed(formText, "move-sub", what, std::to_string(from), std::to_string(to));
+        return true;
+    }

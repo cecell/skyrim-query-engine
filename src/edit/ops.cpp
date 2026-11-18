@@ -7112,6 +7112,7 @@ struct Editor::Impl {
         if (name == "refresh-header") return OpRefreshHeader(op);
         if (name == "add-condition") return OpAddCondition(op);
         if (name == "move-condition") return OpMoveCondition(op);
+        if (name == "move-sub") return OpMoveSub(op);
         if (name == "undelete-refs") return OpClean(op, true, false);
         if (name == "clean-itm") return OpClean(op, false, true);
         if (name == "clean") return OpClean(op, true, true);
@@ -8312,6 +8313,15 @@ const char* OpHelp() {
       text (force). CITC follows.
   {"op":"move-condition","form":F,"condition":n,"to":i|"up"|"down"}
       CTDA[n] with its CIS1 / CIS2 to another place in its own list.
+  {"op":"move-sub","form":F,"sig":"SPLO","occurrence":n,"to":m[,"force":true]}
+      The n-th SIG (from 0), with its followers or its whole item, becomes the
+      m-th: both in one run of items that follow one another (else bad_op).
+      Free for the lists the game reads as a set (CNTO, SPLO, XLKR, LVLO, NPC_
+      SNAM / PRKR / PNAM, RACE PNAM, ARMA MODL, LTEX GNAM, DIAL TNAM); any
+      other list: order_semantic unless force (a warning). Never: QUST log
+      entries, SCEN phases, PACK data inputs and their IDs (other data names
+      them by place: order_semantic), conditions (move-condition: bad_op).
+      Counts stay; the same place is "unchanged".
   Conditions: set CTDA[n].type_flags changing the Use Global bit needs the
       new comparison value in the same op ("comp_value": a GLOB, or a number),
       unless it is zero (force zeroes it); set CTDA[n].run_on clears the

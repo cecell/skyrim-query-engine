@@ -1678,7 +1678,7 @@ was not asked to change as it was.
       remove-master, clean-masters, sort-masters, set-flags, move-ref,
       set-form-version, set-header, refresh-header, rebuild-onam, apply-map,
       compact-light, renumber, upgrade-le, localize, delocalize, add-condition,
-      move-condition, the vmad-* script ops, undelete-refs, clean-itm and
+      move-condition, move-sub, the vmad-* script ops, undelete-refs, clean-itm and
       clean. A damaged header (TES4)
       refuses every op (bad_header).
       --data names the folder with the masters' files: add-master, sort-masters
@@ -1840,7 +1840,7 @@ int wmain(int argc, wchar_t** argv) {
                               L"set-flags", L"move-ref", L"set-form-version", L"set-header", L"apply-map", L"compact-light",
                               L"renumber", L"copy-as-new", L"duplicate", L"change-formid", L"remove-override",
                               L"upgrade-le", L"refresh-header", L"localize", L"delocalize", L"undelete-refs", L"clean-itm",
-                              L"clean"}) {
+                              L"clean", L"move-sub"}) {
         if (cmd == op) return CmdOneOp(cmd, args);
     }
     fprintf(stderr, "unknown command: %ls (try: skqeedit help)\n", cmd.c_str());
