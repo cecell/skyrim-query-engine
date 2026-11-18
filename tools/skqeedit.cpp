@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <set>
 #include <string>
@@ -946,6 +947,53 @@ int CmdShow(const std::vector<std::wstring>& args) {
     return 0;
 }
 
+// The group tree, one line per group or record, indented by depth: group type and label, record type, form
+// (Owner:ObjectID), flags, form version and the header's version-control bytes. Read-only.
+int CmdTree(const std::vector<std::wstring>& args) {
+    if (args.size() != 1) {
+        fprintf(stderr, "usage: skqeedit tree <plugin>\n");
+        return 2;
+    }
+    std::string err;
+    auto doc = Document::Open(args[0], &err);
+    if (!doc) {
+        fprintf(stderr, "%s: %s\n", Narrow(args[0]).c_str(), err.c_str());
+        return 2;
+    }
+    std::vector<std::string> masters = MastersOfDocument(*doc);
+    auto key = [&](uint32_t v) {
+        char b[16];
+        snprintf(b, sizeof(b), ":%06X", v & 0xFFFFFF);
+        return ((v >> 24) < masters.size() ? masters[v >> 24] : doc->name()) + b;
+    };
+    std::string out;
+    std::function<void(const Node&, int)> walk = [&](const Node& n, int depth) {
+        for (const auto& c : n.children) {
+            char line[160];
+            std::string indent(static_cast<size_t>(depth) * 2, ' ');
+            if (c->isGroup) {
+                uint32_t t = c->groupType(), l = c->groupLabel();
+                std::string label;
+                if (t == 0) label = std::string(reinterpret_cast<const char*>(c->header.data() + 8), 4);
+                else if (t == 2 || t == 3) label = std::to_string(static_cast<int32_t>(l));
+                else if (t == 4 || t == 5) label = std::to_string(static_cast<int16_t>(l >> 16)) + "," + std::to_string(static_cast<int16_t>(l & 0xFFFF));
+                else label = key(l);
+                snprintf(line, sizeof(line), "G%u %s\n", t, label.c_str());
+                out += indent + line;
+                walk(*c, depth + 1);
+            } else {
+                std::string sig(reinterpret_cast<const char*>(c->header.data()), 4);
+                snprintf(line, sizeof(line), "%s %s flags=%08X version=%u vc=%08X/%04X\n", sig.c_str(),
+                         sig == "TES4" ? "-" : key(c->formId()).c_str(), c->flags(), c->formVersion(), c->U32At(16), c->U16At(22));
+                out += indent + line;
+            }
+        }
+    };
+    walk(doc->root(), 0);
+    fputs(out.c_str(), stdout);
+    return 0;
+}
+
 void Help() {
     puts(R"(skqeedit: writes and edits Skyrim SE plugins. Never writes into a Skyrim
 Special Edition\Data folder, never replaces its input, and leaves every byte it
@@ -959,6 +1007,9 @@ was not asked to change as it was.
       like a number. Numbers and JSON parse as JSON.
   skqeedit show <plugin> [--form F]
       A record (default TES4): every value, its path, byte offset and size.
+  skqeedit tree <plugin>
+      Read-only. The group tree: each group's type and label, each record's
+      form, flags, form version and version-control bytes, in file order.
   skqeedit ops
       The ops and their arguments: set, add-sub, remove-sub, add-item,
       remove-item, add-record, copy-as-override, delete-record, add-master,
@@ -1107,6 +1158,7 @@ int wmain(int argc, wchar_t** argv) {
     if (cmd == L"rebuild") return CmdRebuild(args);
     if (cmd == L"apply") return CmdApply(args);
     if (cmd == L"show") return CmdShow(args);
+    if (cmd == L"tree") return CmdTree(args);
     if (cmd == L"ops") {
         puts(OpHelp());
         return 0;
