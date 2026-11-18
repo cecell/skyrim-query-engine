@@ -906,6 +906,15 @@ struct Editor::Impl {
             return Fail("not_found", "no " + SigText(anchor) + " [" + std::to_string(k) + "] to place it " + (after ? "after" : "before") + " (" +
                                          std::to_string(seen) + " there)");
         }
+        if (nth && SigIs(sig, "COED") && IsLeveledList(rt) && (op.Find("after") || op.Find("before"))) {
+            size_t entries = 0;
+            for (const SubView& s : b.subs) entries += SigIs(s.sig, "LVLO");
+            if (entries > 1) {
+                return Fail("ambiguous_position", "COED: the list has " + std::to_string(entries) + " entries and " +
+                                                      (op.Find("after") ? "after" : "before") +
+                                                      " without occurrence names none of them; give occurrence with it, or entry (its item)");
+            }
+        }
         if (SigFrom(op.Find("after"), &anchor)) {
             for (size_t i = b.subs.size(); i-- > 0;) {
                 if (b.subs[i].sig == anchor) {
@@ -2745,11 +2754,19 @@ struct Editor::Impl {
         const std::string& formText = StrOr(op, "form", "");
         Sig sig;
         if (!SigFrom(op.Find("sig"), &sig)) return Fail("bad_op", "add-sub needs sig, four characters");
+        const bool entryKey = op.Find("entry") != nullptr;
+        if (entryKey && (op.Find("after") || op.Find("before") || op.Find("occurrence"))) {
+            return Fail("bad_op", "entry names the place itself: give entry, or after / before with occurrence, not both");
+        }
         Path path;
         uint32_t stored;
         if (!FindUnique(formText, op, &path, &stored)) return false;
         const Node& node = *doc.At(path);
         std::string rt = TypeOf(node);
+        if (entryKey && !(SigIs(sig, "COED") && IsLeveledList(rt))) {
+            return Fail("bad_op", "entry names the leveled-list entry a COED belongs to; it means nothing for " + rt + " " + SigText(sig) +
+                                        " (give after / before with occurrence to place it)");
+        }
         OwnedBody b;
         if (!LoadBody(node, &b)) return false;
         if (const Value* val = op.Find("value"); val && !op.Find("raw") &&
@@ -2825,6 +2842,14 @@ struct Editor::Impl {
             if (f.rt && AppliesTo(f.rt, rt) && SigIs(sig, f.leader)) parts += (parts.empty() ? "" : " ") + std::string(f.follower, 4);
         if (!parts.empty() && BlockEnd(rt, b.subs, at) == at + 1) {
             Warn(rt + " " + SigText(sig) + " starts an item that also has " + parts + ": add those right after it (after: \"" + SigText(sig) + "\")");
+        }
+        if (const GroupItem* g = EndMarkedGroup(rt, sig)) {
+            size_t k = at + 1;
+            while (k < b.subs.size() && !SigIs(b.subs[k].sig, g->end) && !EndMarkedGroup(rt, b.subs[k].sig)) ++k;
+            if (k == b.subs.size() || !SigIs(b.subs[k].sig, g->end)) {
+                Warn(rt + " " + SigText(sig) + " opens an item that ends with " + std::string(g->end, 4) + " and this one has none yet: add its fields, then " +
+                     std::string(g->end, 4) + " with after naming its last field (check reports ITEM_NOT_CLOSED until then)");
+            }
         }
         if (SigIs(sig, "LVLO")) {
             size_t k = 0;

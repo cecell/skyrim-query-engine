@@ -266,6 +266,50 @@ void TestStringsNoteSomeLanguages() {
     CHECK(d.OutHas("L_russian.STRINGS") && !d.OutHas("L_english.STRINGS"));
 }
 
+// Review 311c. L1: a COED placed after (or before) "LVLO" without occurrence in a list of several entries is refused,
+// as one with no place is; L2: entry is refused wherever it means nothing; L3: a new alias without its ALED says so.
+void TestReview311cLows() {
+    Bytes body = Join({Sub("EDID", Str("LL")), Sub("LVLD", Bytes{0}), Sub("LVLF", Bytes{1}), Sub("LLCT", Bytes{3}), LvloAt(1, 0x00012EB7),
+                       LvloAt(5, 0x00012EB7), LvloAt(10, 0x00012EB7)});
+    Bytes in = OneRecord("LVLI", body);
+    Fixture f(in);
+    OpResult r = f.ed->Apply(Op(R"({"op":"add-sub","form":"Test.esp:000800","sig":"COED","raw":"AAAAAAAA000000000000803F","after":"LVLO"})"));
+    CHECK(!r.ok && r.code == "ambiguous_position" && r.message.find("occurrence") != std::string::npos);
+    r = f.ed->Apply(Op(R"({"op":"add-sub","form":"Test.esp:000800","sig":"COED","raw":"AAAAAAAA000000000000803F","before":"LVLO"})"));
+    CHECK(!r.ok && r.code == "ambiguous_position");
+    CHECK(Same(f.Out(), in));
+    r = f.ed->Apply(Op(R"({"op":"add-sub","form":"Test.esp:000800","sig":"COED","raw":"AAAAAAAA000000000000803F","after":"LVLO","occurrence":1})"));
+    CHECK(r.ok && SigsOf(f.Out(), 0x01000800) == "EDID LVLD LVLF LLCT LVLO LVLO COED LVLO");
+    // One entry: after "LVLO" names it.
+    Fixture g(OneRecord("LVLI", Join({Sub("EDID", Str("L1")), Sub("LVLD", Bytes{0}), Sub("LVLF", Bytes{1}), Sub("LLCT", Bytes{1}), LvloAt(1, 0x00012EB7)})));
+    r = g.ed->Apply(Op(R"({"op":"add-sub","form":"Test.esp:000800","sig":"COED","raw":"AAAAAAAA000000000000803F","after":"LVLO"})"));
+    CHECK(r.ok && SigsOf(g.Out(), 0x01000800) == "EDID LVLD LVLF LLCT LVLO COED");
+    // L2: entry on an LVLO, on a container's COED, and with after: refused.
+    Fixture h(in);
+    r = h.ed->Apply(Op(R"({"op":"add-sub","form":"Test.esp:000800","sig":"LVLO","raw":"010000008239010007000000","entry":"Skyrim.esm:013982"})"));
+    CHECK(!r.ok && r.code == "bad_op" && r.message.find("entry") != std::string::npos);
+    r = h.ed->Apply(Op(R"({"op":"add-sub","form":"Test.esp:000800","sig":"COED","raw":"AAAAAAAA000000000000803F","entry":"Skyrim.esm:012EB7","after":"LVLO","occurrence":0})"));
+    CHECK(!r.ok && r.code == "bad_op");
+    CHECK(Same(h.Out(), in));
+    Bytes cont = Join({Sub("EDID", Str("C")), Sub("COCT", U32Bytes(2)), Sub("CNTO", Join({U32Bytes(0x00012EB7), U32Bytes(1)})),
+                       Sub("CNTO", Join({U32Bytes(0x00013982), U32Bytes(1)})), Sub("DATA", Bytes(5, 0))});
+    Bytes cin = OneRecord("CONT", cont);
+    Fixture c(cin);
+    r = c.ed->Apply(Op(R"({"op":"add-sub","form":"Test.esp:000800","sig":"COED","raw":"AAAAAAAA000000000000803F","entry":"Skyrim.esm:012EB7"})"));
+    CHECK(!r.ok && r.code == "bad_op");
+    CHECK(Same(c.Out(), cin));
+    // L3: a new alias's ALST warns that its ALED is to come; a field added to a closed alias does not.
+    auto sub4 = [](const char* s, uint32_t v) { return Sub(s, U32Bytes(v)); };
+    Bytes q = Join({Sub("EDID", Str("Q")), Sub("DNAM", Bytes(12, 0)), sub4("ANAM", 1), sub4("ALST", 0), Sub("ALID", Str("R")), sub4("FNAM", 0),
+                    Sub("ALED", Bytes{})});
+    Fixture k(OneRecord("QUST", q));
+    r = k.ed->Apply(Op(R"({"op":"add-sub","form":"Test.esp:000800","sig":"ALST","raw":"01000000"})"));
+    CHECK(r.ok && HasWarning(r, "ALST opens an item that ends with ALED"));
+    Fixture m(OneRecord("QUST", q));
+    r = m.ed->Apply(Op(R"({"op":"add-sub","form":"Test.esp:000800","sig":"ALRT","raw":"8D320100"})"));
+    CHECK(r.ok && !HasWarning(r, "ends with ALED"));
+}
+
 void RunIntegration8bTests() {
     TestAliasFieldsStayInAlias();
     TestConvertCodePagePerLanguage();
@@ -277,4 +321,5 @@ void RunIntegration8bTests() {
     TestReview311bLows();
     TestCheckMemberOutsideItem();
     TestStringsNoteSomeLanguages();
+    TestReview311cLows();
 }

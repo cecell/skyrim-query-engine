@@ -422,10 +422,14 @@ in `src/edit/ops.h`, with undo, redo and structured results).
   cell's `FULL` is its name, after `EDID`. A follower (`CIS1`, `COED`, an effect's `CTDA`) goes into the last item of
   its leader; `"after":"<leader>","occurrence":n` names another. A leveled list's `COED` names its entry: with
   `"entry":"<its item's FormID>"` (the `LVLO` that references it; refused `ambiguous_position` when several do), or
-  with `after` / `occurrence`; without either it is refused when the list has more than one entry. A member an item
+  with `after` / `occurrence`; without either (or with `after` / `before` but no `occurrence`) it is refused when the
+  list has more than one entry. `entry` anywhere else (another signature, a container's `COED`) or together with
+  `after` / `before` / `occurrence` is refused (`bad_op`). A member an item
   holds once (an effect's `EFIT`, a tint layer's `TINC`, an `LVLO`'s `COED`, ...) is not added to an item that has it
   (`duplicate_member`, with or without `after`; `force` writes it, with a warning). A new item's first subrecord (a
-  new alias `ALST` / `ALLS`) goes after the last item's end marker, never inside an item. `remove-sub` of a group's first subrecord takes the
+  new alias `ALST` / `ALLS`) goes after the last item's end marker, never inside an item; it is written alone, with a
+  warning that its end marker (`ALED`) is still to come: add the item's fields, then the end marker with `after`
+  naming its last field. `remove-sub` of a group's first subrecord takes the
   group, by the same table; a follower alone can still be removed.
 - **`move-sub`** moves the n-th item of a run of repeated subrecords (with its followers, or its whole item) to
   another place in the same run. Lists the game reads as a set (inventory `CNTO`, `SPLO`, `XLKR`, an NPC's factions, perks
