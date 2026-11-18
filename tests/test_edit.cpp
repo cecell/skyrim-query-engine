@@ -17,6 +17,7 @@
 #include "edit/check.h"
 #include "edit/document.h"
 #include "edit/ops.h"
+#include "edit/vmad.h"
 #include "plugin.h"
 
 using namespace skqe;

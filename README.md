@@ -366,7 +366,10 @@ skqeedit tree X.esp                                    groups and record headers
 Ops: `set`, `add-sub`, `remove-sub`, `add-item`, `remove-item`, `add-record`,
 `copy-as-override`, `copy-as-new`, `duplicate`, `change-formid`, `delete-record`, `remove-override`, `add-master`,
 `remove-master`, `clean-masters`, `sort-masters`, `set-flags`, `move-ref`, `set-header`, `refresh-header`, `rebuild-onam`,
-`apply-map`, `compact-light`, `renumber`, `upgrade-le`. They
+`apply-map`, `compact-light`, `renumber`, `upgrade-le`, `add-condition`, `move-condition`, and the script ops
+`vmad-add-script`, `vmad-remove-script`, `vmad-move-script`, `vmad-add-property`, `vmad-remove-property`,
+`vmad-move-property`, `vmad-set-property`, `vmad-array-add`, `vmad-array-remove`, `vmad-array-set`, `vmad-array-move`,
+`vmad-add-fragment`, `vmad-remove-fragment`, `vmad-add-alias`, `vmad-remove-alias`. They
 are JSON objects, so a script, the CLI and a later UI share one path (`Editor::Apply`
 in `src/edit/ops.h`, with undo, redo and structured results).
 
@@ -402,6 +405,18 @@ in `src/edit/ops.h`, with undo, redo and structured results).
   (`"position":[x,y,z]`, in the reference's world or `"world"`). FormID and fields stay, block and sub-block groups
   are made, emptied ones go; a master's cell is copied first. A persistent reference in a world stays in the
   persistent cell.
+- **Conditions:** `add-condition` builds a condition with its `CIS1` / `CIS2` in one op, in the list it names (the
+  conditions after a stage's `QSDT`, an objective target's `QSTA`, a perk entry's `PRKC`, a package branch's `CITC`,
+  after or before `NEXT`...), at any place in it; `move-condition` reorders a list. FormID parameters take the record
+  types of the function's parameter (`src/edit/ctda_param_types.inc`, from UESP's function data; checked against
+  every condition of the five base masters), a run-on reference a placed reference, a global comparison a `GLOB`.
+  A change of the Use Global bit or of run on carries the value it changes with it, or is refused. `CITC` follows as
+  in Bethesda's records: `FACT` and `MUST` have it only while they have conditions, `SMBN`, `SMEN` and `SMQN` always.
+- **Scripts:** the `vmad-*` ops add, remove and move scripts and properties (every type, arrays included), set a
+  property's value, type, name or status, edit array elements, add and remove fragments of `INFO`, `PACK`, `PERK`,
+  `QUST` and `SCEN` with their flags and counts in step, and a quest's alias entries. The VMAD is read into a
+  structure that writes back to its own bytes (checked on the 233,651 VMADs of 23,000 plugins), so what an op
+  doesn't touch stays byte for byte, unknown bytes included. Nothing is sorted.
 - **`add-item`** takes only real FormID lists, and only a record that exists (this plugin's, or a master's
   read from `--data`) and, where the list's kind is known, of that kind (`KWDA`: `KYWD`).
 - **`copy-as-override`** brings the group chain and parent records, keeps the stored
