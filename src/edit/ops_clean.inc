@@ -391,13 +391,15 @@
                 if (times[i.formId] > 1 || !paths || paths->size() != 1) {
                     if (reported.insert(i.formId).second) {
                         ++kept;
-                        res.skipped.push_back(form + " " + i.type + ": ITM, but the FormID occurs more than once in this file: not removed");
+                        res.skipped.push_back(form + " " + i.type + (paths ? ": ITM, but the FormID occurs more than once in this file: not removed"
+                                                                           : ": ITM, but not found in this file: not removed"));
                     }
                     times[i.formId] = 2;  // once is enough
                     continue;
                 }
                 std::string why;
-                if (!RemoveCleaned((*paths)[0], &why)) return false;
+                Path at = (*paths)[0];  // the index goes with the first edit
+                if (!RemoveCleaned(at, &why)) return false;
                 if (!why.empty()) {
                     if (reported.insert(i.formId).second) {
                         ++kept;
