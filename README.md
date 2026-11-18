@@ -375,9 +375,12 @@ in `src/edit/ops.h`, with undo, redo and structured results).
   (or a list by position, `"field":"OBND","value":[-1,-2,-3,1,2,3]`) is one set per value, each with every check; one
   failure refuses the whole op, and it is one undo step. `add-sub` takes the same object for a structured subrecord:
   the smallest layout that has every named value (BODT is 8 bytes without `armor_type`, 12 with it), the rest left
-  at zero and named in a warning.
-- **Refused rather than guessed:** a value later data depends on (a union's key, a
-  count), a field whose catalog layout is an open question (`data/catalog_open.csv`),
+  at zero and named in a warning; with no value at all, the smallest layout, all zero. One component of a colour is
+  `CNAM[2]`. Enum names are taken in any case; an unknown name lists the names.
+- **FormIDs are checked:** a `set` or `add-sub` FormID must name a record that exists (this plugin's, or a master's
+  read from `--data`; without it, a warning), of the kind the field holds where that is known (`ETYP`: `EQUP`).
+- **Refused rather than guessed:** a change of a value later data depends on (a union's key, a
+  count) that gives that data another layout, a field whose catalog layout is an open question (`data/catalog_open.csv`),
   text on a localized plugin, object IDs a light plugin or a `HEDR` below 1.71 can't
   hold. `force` accepts the ones that can be accepted. `"raw":"<hex>"` replaces a whole
   subrecord with no catalog involved.
