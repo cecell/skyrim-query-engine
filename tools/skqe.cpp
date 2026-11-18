@@ -32,6 +32,7 @@
 #include <fcntl.h>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <io.h>
 #include <map>
 #include <mutex>
@@ -667,11 +668,14 @@ opened, and nothing is written except --out.
                           bytes differ between copies (every subrecord of a form
                           missing from a copy), each copy's occurrences as hex
                           ("raw":{"DATA":[["0A00"],["0B00"]]}), and the record
-                          header flags and form version when they differ. Forms
-                          whose bytes differ but whose compared fields don't are
-                          listed too (summary.forms_with_only_byte_differences).
-                          The TES4 header's differing subrecords (and record
-                          flags / form version) go to "header_raw" the same way.
+                          header facts that differ ("record_header": flags,
+                          form_version, and the version-control bytes as hex:
+                          vc1 the 4 after the FormID, vc2 the 2 after the form
+                          version). Forms whose bytes differ but whose compared
+                          fields don't are listed too
+                          (summary.forms_with_only_byte_differences). The TES4
+                          header's differing subrecords and record header facts
+                          go to "header_raw" the same way.
   --include-unknown       also compare fields named unknown or unused, which are
                           left out by default, as in export --conflicts.
   --out <file>            write to a file instead of the console.
@@ -2462,15 +2466,37 @@ int DiffCommand(int argc, wchar_t** argv) {
             flagsDiffer = flagsDiffer || plugins[i]->header().flags != plugins[0]->header().flags;
             fvDiffer = fvDiffer || plugins[i]->header().formVersion != plugins[0]->header().formVersion;
         }
-        if (flagsDiffer || fvDiffer) {
+        // The version-control bytes of the TES4 record header (after the FormID, after the form version), hex.
+        auto vcOf = [&](size_t i, size_t at, size_t len) {
+            std::string h;
+            const Record& r = plugins[i]->header();
+            if (r.offset + 24 <= plugins[i]->size()) {
+                for (size_t k = 0; k < len; ++k) {
+                    uint8_t b = plugins[i]->bytes()[r.offset + at + k];
+                    h.push_back(kHex[b >> 4]);
+                    h.push_back(kHex[b & 15]);
+                }
+            }
+            return h;
+        };
+        bool vc1Differ = false, vc2Differ = false;
+        for (size_t i = 1; i < n; ++i) {
+            vc1Differ = vc1Differ || vcOf(i, 16, 4) != vcOf(0, 16, 4);
+            vc2Differ = vc2Differ || vcOf(i, 22, 2) != vcOf(0, 22, 2);
+        }
+        if (flagsDiffer || fvDiffer || vc1Differ || vc2Differ) {
             Value rh = Value::Map();
-            Value fl = Value::List(), fv = Value::List();
+            Value fl = Value::List(), fv = Value::List(), v1 = Value::List(), v2 = Value::List();
             for (size_t i = 0; i < n; ++i) {
                 fl.Items().push_back(Value::Int(static_cast<int64_t>(plugins[i]->header().flags)));
                 fv.Items().push_back(Value::Int(static_cast<int64_t>(plugins[i]->header().formVersion)));
+                v1.Items().push_back(Value::Str(vcOf(i, 16, 4)));
+                v2.Items().push_back(Value::Str(vcOf(i, 22, 2)));
             }
             if (flagsDiffer) rh.Set("flags", std::move(fl));
             if (fvDiffer) rh.Set("form_version", std::move(fv));
+            if (vc1Differ) rh.Set("vc1", std::move(v1));
+            if (vc2Differ) rh.Set("vc2", std::move(v2));
             headRaw.Set("record_header", std::move(rh));
         }
     }
@@ -2644,14 +2670,15 @@ int DiffCommand(int argc, wchar_t** argv) {
                     }
                     raw.Set(sig, std::move(perCopy));
                 }
-                auto headFact = [&](const char* name, int64_t (*get)(const Record&)) {
+                auto headFact = [&](const char* name, const std::function<Value(const Plugin&, const Record&)>& get) {
                     bool differs = false, started = false;
-                    int64_t base = 0;
+                    std::string base;
                     for (size_t d = 0; d < distinct.size(); ++d) {
                         if (!entry.copy[d]) continue;
-                        int64_t v = get(*entry.copy[d]);
+                        std::string v;
+                        WriteJson(get(*plugins[distinct[d]], *entry.copy[d]), &v);
                         if (!started) {
-                            base = v;
+                            base = std::move(v);
                             started = true;
                         } else if (v != base) {
                             differs = true;
@@ -2661,13 +2688,28 @@ int DiffCommand(int argc, wchar_t** argv) {
                     Value perCopy = Value::List();
                     for (size_t i = 0; i < n; ++i) {
                         size_t d = distinctOf(i);
-                        perCopy.Items().push_back(entry.copy[d] ? Value::Int(get(*entry.copy[d])) : Value());
+                        perCopy.Items().push_back(entry.copy[d] ? get(*plugins[distinct[d]], *entry.copy[d]) : Value());
                     }
                     head.Set(name, std::move(perCopy));
                 };
+                // The record header's version-control bytes, as stored: the 4 after the FormID and the 2 after the
+                // form version, in hex.
+                auto vcHex = [](const Plugin& p, const Record& r, size_t at, size_t len) {
+                    std::string h;
+                    if (r.offset + 24 <= p.size()) {
+                        for (size_t k = 0; k < len; ++k) {
+                            uint8_t b = p.bytes()[r.offset + at + k];
+                            h.push_back(kHex[b >> 4]);
+                            h.push_back(kHex[b & 15]);
+                        }
+                    }
+                    return Value::Str(h);
+                };
                 // Compressed (0x40000) is only how a record is stored; it stays in the flags shown.
-                headFact("flags", [](const Record& r) { return static_cast<int64_t>(r.flags); });
-                headFact("form_version", [](const Record& r) { return static_cast<int64_t>(r.formVersion); });
+                headFact("flags", [](const Plugin&, const Record& r) { return Value::Int(static_cast<int64_t>(r.flags)); });
+                headFact("form_version", [](const Plugin&, const Record& r) { return Value::Int(static_cast<int64_t>(r.formVersion)); });
+                headFact("vc1", [&](const Plugin& p, const Record& r) { return vcHex(p, r, 16, 4); });
+                headFact("vc2", [&](const Plugin& p, const Record& r) { return vcHex(p, r, 22, 2); });
                 out.rawDiffers = !raw.Members().empty() || !head.Members().empty();
             }
             if (out.fields.empty() && !out.partial && !out.rawDiffers) continue;

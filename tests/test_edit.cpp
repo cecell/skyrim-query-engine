@@ -1807,6 +1807,46 @@ void TestDeletedCellIsPlain() {
     CHECK(SigsOf(f.Out(), 0x00000900) == "EDID DATA XCLL");
 }
 
+void TestDiffShowsVcBytes() {
+    // skqe diff --raw names a record whose header's version-control bytes alone differ (skqe.exe beside this test).
+    wchar_t self[MAX_PATH];
+    GetModuleFileNameW(nullptr, self, MAX_PATH);
+    auto exe = std::filesystem::path(self).parent_path() / L"skqe.exe";
+    if (!std::filesystem::exists(exe)) {
+        printf("skipped: no skqe.exe beside the test\n");
+        return;
+    }
+    auto temp = std::filesystem::temp_directory_path() / L"skqeedit_tests_vc";
+    std::filesystem::create_directories(temp / L"a");
+    std::filesystem::create_directories(temp / L"b");
+    Bytes a = SamplePlugin();
+    Bytes b = a;
+    // The WEAP record: its header starts where "WEAP" is followed by its size, past the WEAP group header.
+    std::string text(b.begin(), b.end());
+    size_t grp = text.find("WEAP");
+    size_t rec = text.find("WEAP", grp + 4);
+    CHECK(rec != std::string::npos);
+    b[rec + 16] ^= 0x55;  // vc1
+    b[rec + 22] ^= 0x01;  // vc2
+    auto write = [](const std::filesystem::path& p, const Bytes& x) {
+        std::ofstream o(p, std::ios::binary);
+        o.write(reinterpret_cast<const char*>(x.data()), static_cast<std::streamsize>(x.size()));
+    };
+    write(temp / L"a" / L"Test.esp", a);
+    write(temp / L"b" / L"Test.esp", b);
+    auto out = temp / L"diff.json";
+    std::wstring cmd = L"\"\"" + exe.wstring() + L"\" diff \"" + (temp / L"a" / L"Test.esp").wstring() + L"\" \"" +
+                       (temp / L"b" / L"Test.esp").wstring() + L"\" --raw --out \"" + out.wstring() + L"\"\"";
+    _wsystem(cmd.c_str());
+    std::ifstream in(out, std::ios::binary);
+    std::string json((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    in.close();
+    CHECK(json.find("\"Test.esp:000800\"") != std::string::npos);
+    CHECK(json.find("\"vc1\"") != std::string::npos && json.find("\"vc2\"") != std::string::npos);
+    CHECK(json.find("forms_with_only_byte_differences") != std::string::npos);
+    std::filesystem::remove_all(temp);
+}
+
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
@@ -1865,6 +1905,7 @@ int wmain(int argc, wchar_t** argv) {
     TestEmptyEditorId();
     TestObjectIdExhaustion();
     TestDeletedCellIsPlain();
+    TestDiffShowsVcBytes();
     printf("%d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;
 }
