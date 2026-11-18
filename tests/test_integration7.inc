@@ -1,4 +1,4 @@
-// Tests of the integration-7 fixes (review of integration-6): included by test_edit.cpp inside its namespace.
+// Tests of the integration-7 fixes: included by test_edit.cpp inside its namespace.
 
 // H2: run on quest alias (5), package data (6) and event data (7) hold their index in parameter 3 (offset 28) and a
 // reference of 0, as every such condition of the Bethesda plugins (Skyrim.esm 10557C: run on 5, reference 0, param3 2).
@@ -518,7 +518,7 @@ void TestDependentsFromSkyrimCcc() {
     std::filesystem::remove_all(temp, ec);
 }
 
-// Round 4: a placed reference's patrol data is one item (XPRD XPPA INAM [SCHR ..] PDTO, as all 4,576 vanilla REFRs
+// A placed reference's patrol data is one item (XPRD XPPA INAM [SCHR ..] PDTO, as all 4,576 vanilla REFRs
 // and 7 ACHRs with it): remove-sub XPRD takes all of it.
 void TestRemovePatrolData() {
     Bytes cell = Join({Sub("EDID", Str("C")), Sub("DATA", Bytes{1, 0})});

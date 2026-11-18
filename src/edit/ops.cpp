@@ -8700,7 +8700,8 @@ const char* OpHelp() {
                          [,"list":{"after":"QSDT","occurrence":0}|{"before":"NEXT"}|{"condition":n}][,"index":i]}
       One condition (CTDA) and its CIS1 / CIS2 in one op. type_flags,
       func_idx and comp_value are needed (comp_value a GLOB with the Use
-      Global bit 0x04); run_on 0, reference 0 and param3 -1 when not given.
+      Global bit 0x04); run_on 0, reference 0 and param3 -1 when not given
+      (run on 5 / 6 / 7: the index in param3, never in reference).
       list names the conditions it joins: those right after the n-th SIG
       (a stage's QSDT, an objective target's QSTA, a perk entry's PRKC, a
       package branch's CITC, NEXT for a quest's story manager conditions or a
@@ -8727,9 +8728,10 @@ const char* OpHelp() {
   Conditions: set CTDA[n].type_flags changing the Use Global bit needs the
       new comparison value in the same op ("comp_value": a GLOB, or a number),
       unless it is zero (force zeroes it); set CTDA[n].run_on clears the
-      reference when the new run on has none, and needs "reference" (a placed
-      reference for Reference, the index for Quest Alias, Package Data, Event
-      Data) when it has one. CITC counts the conditions after it: FACT and MUST
+      reference when the new run on has none; Reference (2) needs "reference"
+      (a placed reference); Quest Alias (5), Package Data (6) and Event Data
+      (7) need their index as "param3" (parameter 3; the reference stays 0, as
+      in every Bethesda condition); leaving 5 / 6 / 7 puts param3 back to -1. CITC counts the conditions after it: FACT and MUST
       have one only while they have conditions, SMBN, SMEN and SMQN always
       (0 when empty), a PACK branch's is kept.
   Scripts (VMAD), versions 4 and 5, object formats 1 and 2 (others refused;

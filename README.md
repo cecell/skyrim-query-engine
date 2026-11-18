@@ -413,11 +413,13 @@ in `src/edit/ops.h`, with undo, redo and structured results).
 - **Removing a list item keeps what names it true**, or is refused (`linked_subrecord`; `force` removes the item and
   leaves the rest): a quest stage's `VMAD` fragments go with it (fragments name a stage by number), a log entry's
   fragment too and the stage's later log entries move up; an alias's `VMAD` alias entry goes (script properties that
-  still name the alias are a warning). A perk entry's fragment goes and the higher fragment indexes move down, in the
+  still name the alias are a warning); an alias an objective target (`QSTA`), another alias (`ALCA`, `ALFA`, `ALNA`)
+  or a condition of the quest names is refused. A perk entry's fragment goes and the higher fragment indexes move down, in the
   fragments and in the other entries' `EPF3`. A scene phase's fragments go and later phases move down, in the actions'
   start / end phases and in the fragments; a phase an action starts or ends in is refused; an action's `Action`
   fragments go; an actor an action names is refused. A package data input takes its ID (`UNAM`), its name entry and
-  one off `PKCU`'s count; refused while a procedure uses it (`PKC2`) or when the package fills a template's inputs. A
+  one off `PKCU`'s count; refused while a procedure (`PKC2`) or a condition (run on package data, or the package data
+  flag 0x08) uses it, or when the package fills a template's inputs. A
   procedure branch takes its subtree and one off its parent's `PRCB` count; the root is refused. A `VMAD` that does
   not read refuses these removals (`vmad_opaque`).
 - **Cells, worlds and references stay where the game looks for them.** A world has one cell per grid and one
@@ -490,8 +492,12 @@ in `src/edit/ops.h`, with undo, redo and structured results).
 - **Localized text** (TES4 flag 0x80): `set` and `add-sub` take text for a text field and
   write it to the plugin's string tables, in the table the catalog names for the field
   (`STRINGS`, `DLSTRINGS` or `ILSTRINGS`). An entry no other field shares is changed in
-  place; otherwise the field gets a new ID, one above the highest ID in the language's
-  three tables. Save writes that language's three tables beside the output, in its
+  place; otherwise the field gets a new ID, one above the highest ID in the three tables of
+  every language found. The same text again is "unchanged" (compared as text). New text is
+  written in the encoding the table's entries use: UTF-8 (as Skyrim.esm's english tables)
+  or Windows-1252 (as tables saved by the Creation Kit); a table of ASCII only follows the
+  language's other tables, else UTF-8. Text the table can't hold, or a table holding both
+  encodings, is refused (`text_encoding`). Save writes that language's three tables beside the output, in its
   `Strings` folder and named after it, every other entry kept byte for byte; other
   languages, the input's tables and archives are never written. A number (or
   `[LSTRING:0x..]`) sets the ID itself, and must have text in the field's own table.
