@@ -510,7 +510,7 @@
         OwnedBody b;
         if (!LoadBody(node, &b)) return false;
         std::string what = SigText(sig);
-        if (SigIs(sig, "CTDA")) return Fail("bad_op", "conditions move with move-condition (it keeps their OR chains and counts)");
+        if (SigIs(sig, "CTDA")) return Fail("bad_op", "conditions move with move-condition (it keeps each condition's CIS1 / CIS2 with it and the list's count)");
         // The items: every occurrence that opens one (a closing marker of a pair is part of the item before it).
         std::vector<size_t> occ;
         for (size_t i = 0; i < b.subs.size(); ++i)

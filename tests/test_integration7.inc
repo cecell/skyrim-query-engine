@@ -518,6 +518,66 @@ void TestDependentsFromSkyrimCcc() {
     std::filesystem::remove_all(temp, ec);
 }
 
+// Round 4: a placed reference's patrol data is one item (XPRD XPPA INAM [SCHR ..] PDTO, as all 4,576 vanilla REFRs
+// and 7 ACHRs with it): remove-sub XPRD takes all of it.
+void TestRemovePatrolData() {
+    Bytes cell = Join({Sub("EDID", Str("C")), Sub("DATA", Bytes{1, 0})});
+    Bytes refr = Join({Sub("NAME", U32Bytes(0x00000F00)), Sub("XPRD", F32Bytes(5)), Sub("XPPA", Bytes{}), Sub("INAM", U32Bytes(0)),
+                       Sub("SCHR", Bytes(20, 0)), Sub("PDTO", Join({U32Bytes(0), U32Bytes(0)})), Sub("XLKR", Join({U32Bytes(0), U32Bytes(0x00000F01)})),
+                       Sub("DATA", Bytes(24, 0))});
+    Bytes tes4 = Join({Sub("HEDR", Hedr(1.71f, 4, 0x803)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0)), Sub("INTV", Bytes{1, 0, 0, 0})});
+    Bytes in = Join({Rec("TES4", 0, 0, tes4), Group(Label("CELL"), 0, Group(0, 2, Group(0, 3, Join({Rec("CELL", 0, 0x01000800, cell),
+                     Group(0x01000800, 6, Group(0x01000800, 9, Rec("REFR", 0, 0x01000801, refr)))}))))});
+    Fixture f(in);
+    OpResult r = f.ed->Apply(Op(R"({"op":"remove-sub","form":"Test.esp:000801","sig":"XPRD"})"));
+    CHECK(r.ok);
+    CHECK(SigsOf(f.Out(), 0x01000801) == "NAME XLKR DATA");
+}
+
+// L4: clean-itm that removes nothing rewrites nothing, a wrong HEDR count included.
+void TestCleanItmNothingKeepsBytes() {
+    auto data = CleanMasters();
+    Bytes kw = Join({Sub("EDID", Str("KwB")), Sub("CNAM", Bytes{9, 9, 9, 9})});
+    Bytes in = Join({CleanTes4(0, {"Skyrim.esm"}, Sub("INTV", U32Bytes(1))), Group(Label("KYWD"), 0, Rec("KYWD", 0, 0xA02, kw))});
+    in[34] = 7;  // a wrong HEDR count
+    Fixture f(in);
+    OpResult r = f.ed->Apply(Op(CleanOp("clean-itm", data).c_str()));
+    CHECK(r.ok && r.counts["itm_removed"] == 0);
+    CHECK(Same(f.Out(), in));
+}
+
+// L7: clean-itm that removes an INFO says the topic's TIFC is left as it was.
+void TestCleanItmWarnsTifc() {
+    auto data = TestTemp() / L"skqeedit_i7_tifc";
+    std::filesystem::create_directories(data);
+    Bytes info = Join({Sub("ENAM", Bytes(4, 0)), Sub("CNAM", Bytes{0})});
+    Bytes dial = Join({Sub("EDID", Str("Topic")), Sub("DATA", Bytes(4, 0)), Sub("TIFC", U32Bytes(2))});
+    auto file = [&](const Bytes& tes4, const Bytes& dialBody) {
+        return WithTrueCount(Join({tes4, Group(Label("DIAL"), 0, Join({Rec("DIAL", 0, 0xA10, dialBody),
+                                                                     Group(0xA10, 7, Join({Rec("INFO", 0, 0xA11, info), Rec("INFO", 0, 0xA12, info)}))}))}));
+    };
+    WriteFileBytes(data / L"Skyrim.esm", file(CleanTes4(1, {}), dial));
+    // The plugin: the topic changed (kept), INFO 000A11 identical (ITM).
+    Bytes changed = Join({Sub("EDID", Str("Topic2")), Sub("DATA", Bytes(4, 0)), Sub("TIFC", U32Bytes(2))});
+    Bytes in = WithTrueCount(Join({CleanTes4(0, {"Skyrim.esm"}, Sub("INTV", U32Bytes(1))),
+                                   Group(Label("DIAL"), 0, Join({Rec("DIAL", 0, 0xA10, changed), Group(0xA10, 7, Rec("INFO", 0, 0xA11, info))}))}));
+    Fixture f(in);
+    OpResult r = f.ed->Apply(Op(CleanOp("clean-itm", data).c_str()));
+    CHECK(r.ok && r.counts["itm_removed"] == 1 && HasWarning(r, "TIFC"));
+}
+
+// L2: move-condition says when an OR flag is involved (which conditions are ORed together changes).
+void TestMoveConditionOrWarning() {
+    Bytes body = Join({Sub("EDID", Str("X")), Sub("CTDA", Ctda(1, kOne, 72, 7)), Sub("CTDA", Ctda(0, kOne, 72, 8)), Sub("CTDA", Ctda(0, kOne, 72, 9))});
+    Fixture f(OneRecord("MESG", body));
+    OpResult r = f.ed->Apply(Op(R"({"op":"move-condition","form":"Test.esp:000800","condition":0,"to":2})"));
+    CHECK(r.ok && HasWarning(r, "OR flag"));
+    Bytes plain = Join({Sub("EDID", Str("X")), Sub("CTDA", Ctda(0, kOne, 72, 7)), Sub("CTDA", Ctda(0, kOne, 72, 8))});
+    Fixture g(OneRecord("MESG", plain));
+    r = g.ed->Apply(Op(R"({"op":"move-condition","form":"Test.esp:000800","condition":0,"to":1})"));
+    CHECK(r.ok && r.warnings.empty());
+}
+
 void RunIntegration7Tests() {
     TestRunOnIndexInParam3();
     TestPackageInputNamedByCondition();
@@ -539,4 +599,8 @@ void RunIntegration7Tests() {
     TestRenumberKeepsOnamOrder();
     TestSaveIsAtomic();
     TestDependentsFromSkyrimCcc();
+    TestRemovePatrolData();
+    TestCleanItmNothingKeepsBytes();
+    TestCleanItmWarnsTifc();
+    TestMoveConditionOrWarning();
 }

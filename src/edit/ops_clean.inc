@@ -33,6 +33,8 @@
         if (i != SIZE_MAX && b.subs[i].size >= 12) out["HEDR.count"] = std::to_string(U32(b.subs[i].data + 4));
         i = FindSub(b, "ONAM");
         out["ONAM"] = i == SIZE_MAX ? std::string("none") : std::to_string(b.subs[i].size / 4) + " entries";
+        // The entries themselves (not reported): one added and one removed leave the count as it was.
+        out[" ONAM list"] = i == SIZE_MAX ? std::string() : HexOf(b.subs[i].data, b.subs[i].size);
         i = FindSub(b, "INCC");
         out["INCC"] = i == SIZE_MAX || b.subs[i].size != 4 ? std::string("none") : std::to_string(U32(b.subs[i].data));
         return out;
@@ -40,10 +42,15 @@
 
     void ReportHeaderFacts(const std::map<std::string, std::string>& before) {
         auto after = CleanHeaderFacts();
+        auto fact = [](const std::map<std::string, std::string>& m, const std::string& k) {
+            auto it = m.find(k);
+            return it == m.end() ? std::string("none") : it->second;
+        };
         for (const auto& [k, v] : after) {
-            auto it = before.find(k);
-            std::string was = it == before.end() ? std::string("none") : it->second;
+            if (k[0] == ' ') continue;
+            std::string was = fact(before, k);
             if (was != v) Changed(doc.name(), "header", k, was, v);
+            else if (k == "ONAM" && fact(before, " ONAM list") != fact(after, " ONAM list")) Changed(doc.name(), "header", k, was, v + " (other entries)");
         }
     }
 
@@ -365,7 +372,7 @@
     }
 
     bool CleanItms(const std::wstring& dataDir) {
-        uint64_t removed = 0, kept = 0, detections = 0;
+        uint64_t removed = 0, kept = 0, detections = 0, infos = 0;
         std::set<uint32_t> reported;  // listed as kept already
         for (int passes = 0; passes < 3; ++passes) {
             ItmResult r;
@@ -401,6 +408,7 @@
                     continue;
                 }
                 ++removed;
+                infos += i.type == "INFO";
                 Changed(form, "remove-itm", i.type);
             }
             if (removed == before) break;  // nothing more can go
@@ -408,7 +416,9 @@
         res.counts["itm_removed"] += removed;
         res.counts["itm_kept"] += kept;
         res.counts["itm_detections"] += detections;
-        if (!RefreshHedr()) return false;
+        if (infos) Warn(std::to_string(infos) + " INFO removed: their topics' INFO count (TIFC) is left as it was");
+        // Nothing removed: nothing else is rewritten either (a wrong HEDR count stays as found).
+        if (removed && !RefreshHedr()) return false;
         return true;
     }
 

@@ -518,9 +518,15 @@
             items.emplace_back(b.subs.begin() + static_cast<std::ptrdiff_t>(run.items[k]), b.subs.begin() + static_cast<std::ptrdiff_t>(end));
         }
         if (run.items.empty() || run.items[0] != run.first) return Fail("bad_op", where + " starts with a CIS1 / CIS2 without its CTDA");
+        // The OR flag (0x01) joins a condition to the next one: a move next to or away from one changes the logic
+        // (as the Creation Kit's up / down buttons do). Said, not prevented.
+        auto orAt = [&](size_t k) { return k < items.size() && items[k][0].size >= 1 && (items[k][0].data[0] & 0x01) != 0; };
+        bool orNear = orAt(from) || (from > 0 && orAt(from - 1));
         auto moved = items[from];
         items.erase(items.begin() + static_cast<std::ptrdiff_t>(from));
         items.insert(items.begin() + static_cast<std::ptrdiff_t>(to), moved);
+        orNear = orNear || orAt(to) || (to > 0 && orAt(to - 1));
+        if (orNear) Warn("CTDA[" + std::to_string(n) + "]: an OR flag is at the moved condition or its old or new neighbour: which conditions are ORed together changes");
         std::vector<SubView> subs(b.subs.begin(), b.subs.begin() + static_cast<std::ptrdiff_t>(run.first));
         for (const auto& it : items) subs.insert(subs.end(), it.begin(), it.end());
         subs.insert(subs.end(), b.subs.begin() + static_cast<std::ptrdiff_t>(run.end), b.subs.end());

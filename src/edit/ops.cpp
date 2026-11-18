@@ -156,8 +156,13 @@ const GroupItem kGroupItems[] = {
     {"INFO", "TRDT", nullptr, {"NAM1", "NAM2", "NAM3"}},
     // perk entry: to its PRKF
     {"PERK", "PRKE", "PRKF", {}},
-    // perk entry condition tab (inside an entry): run index, then that tab's conditions
+    // perk entry condition tab (inside an entry): run index, then that tab's conditions (1,234 tabs in 417 PERKs, each
+    // followed by EPFT, PRKC or PRKF)
     {"PERK", "PRKC", nullptr, {"CTDA", "CIS1", "CIS2"}},
+    // patrol data of a placed reference / actor: idle time, marker, idle, old script data, topic (REFR 4,576 and
+    // ACHR 7: XPRD XPPA INAM [SCHR [SCTX]] PDTO, nothing of it found elsewhere after an XPRD)
+    {"REFR", "XPRD", nullptr, {"XPPA", "INAM", "SCHR", "SCDA", "SCTX", "QNAM", "SCRO", "PDTO"}},
+    {"ACHR", "XPRD", nullptr, {"XPPA", "INAM", "SCHR", "SCDA", "SCTX", "QNAM", "SCRO", "PDTO"}},
     // quest log entry (inside a stage): flags, conditions, log text, next quest, old script data
     {"QUST", "QSDT", nullptr, {"CTDA", "CIS1", "CIS2", "CNAM", "NAM0", "SCHR", "SCDA", "SCTX", "QNAM", "SCRO"}},
     // scene phase and action: a marker pair (the first opens, the next one closes); actor: index, flags, behaviour
@@ -6322,7 +6327,7 @@ struct Editor::Impl {
                     Warn("next object ID " + Hex6(next) + " is at or below the highest own object ID " + Hex6(ids.back()));
                 }
                 if ((doc.tes4()->flags() & 0x200) && (next & 0xFFFFFF) > 0xFFF) {
-                    Warn("next object ID " + Hex6(next) + " is past 0xFFF in a light plugin (common in real plugins; new forms still take free light IDs)");
+                    Warn("next object ID " + Hex6(next) + " is past 0xFFF in a light plugin (common in real plugins; add-record then refuses new forms with light_full until the next object ID is set back into the light range)");
                 }
                 if (!EditTes4([&](OwnedBody& b) {
                         size_t i = FindSub(b, "HEDR");
