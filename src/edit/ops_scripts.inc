@@ -325,9 +325,10 @@
 
     static bool ParseStatus(const Value* v, uint8_t* out) {
         if (!v) return false;
-        if (v->IsString()) {
-            if (Lower(v->AsString()) == "edited") *out = 1;
-            else if (Lower(v->AsString()) == "removed") *out = 3;
+        if (v->IsString()) {  // the earlier names "Edited" and "Removed" are still taken
+            const std::string s = Lower(v->AsString());
+            if (s == "edited locally" || s == "edited") *out = 1;
+            else if (s == "inherited and cleared locally" || s == "removed") *out = 3;
             else return false;
             return true;
         }
@@ -338,10 +339,12 @@
     }
 
     static bool ParseScriptFlags(const Value* v, uint8_t* out) {
-        static const char* const kNames[] = {"local", "inherited", "removed", "inherited and removed"};
+        static const char* const kNames[] = {"added locally", "inherited and edited locally", "inherited from parent",
+                                             "inherited and deleted locally"};
+        static const char* const kOld[] = {"local", "inherited", "removed", "inherited and removed"};  // still taken
         if (v->IsString()) {
             for (uint8_t i = 0; i < 4; ++i)
-                if (Lower(v->AsString()) == kNames[i]) {
+                if (Lower(v->AsString()) == kNames[i] || Lower(v->AsString()) == kOld[i]) {
                     *out = i;
                     return true;
                 }
@@ -630,7 +633,7 @@
             s.hasFlags = version >= 4;
             if (const Value* fl = op.Find("flags")) {
                 if (!s.hasFlags) return Fail("vmad_version", "version " + std::to_string(version) + " scripts have no flags");
-                if (!ParseScriptFlags(fl, &s.flags)) return Fail("bad_value", "flags: Local, Inherited, Removed or Inherited and Removed (0 to 3)");
+                if (!ParseScriptFlags(fl, &s.flags)) return Fail("bad_value", "flags: Added locally, Inherited and edited locally, Inherited from parent or Inherited and deleted locally (0 to 3)");
             }
             if (scripts->size() >= 0xFFFF) return Fail("count_overflow", "65,535 scripts");
             size_t at;
@@ -654,7 +657,7 @@
             }
             if (const Value* fl = op.Find("flags")) {
                 if (!s.hasFlags) return Fail("vmad_version", "version " + std::to_string(version) + " scripts have no flags");
-                if (!ParseScriptFlags(fl, &s.flags)) return Fail("bad_value", "flags: Local, Inherited, Removed or Inherited and Removed (0 to 3)");
+                if (!ParseScriptFlags(fl, &s.flags)) return Fail("bad_value", "flags: Added locally, Inherited and edited locally, Inherited from parent or Inherited and deleted locally (0 to 3)");
                 any = true;
             }
             if (!any) return Fail("bad_op", "vmad-set-script: give name or flags");
@@ -681,13 +684,13 @@
             if (!VmadName(op.Find("property"), "property", force, pnames(s, SIZE_MAX), &p.name)) return false;
             const Value* t = op.Find("type");
             if (!t || !t->IsString() || !vmad::TypeFromName(t->AsString(), &p.type)) {
-                return Fail("bad_value", "type: Object, String, Int32, Float, Bool, or Array of one of them (Skyrim has no struct properties)");
+                return Fail("bad_value", "type: Object, String, Int, Float, Bool, or an array of one of them: Object[] .. Bool[] (Skyrim has no struct properties)");
             }
             if (vmad::IsArray(p.type) && version < 5) return Fail("vmad_version", "version " + std::to_string(version) + " has no array properties");
             p.hasStatus = version >= 4;
             if (const Value* st = op.Find("status")) {
                 if (!p.hasStatus) return Fail("vmad_version", "version " + std::to_string(version) + " properties have no status");
-                if (!ParseStatus(st, &p.status)) return Fail("bad_value", "status: Edited or Removed");
+                if (!ParseStatus(st, &p.status)) return Fail("bad_value", "status: Edited locally or Inherited and cleared locally (1 or 3)");
             }
             const Value* val = op.Find("value");
             if (!val) return Fail("needs_value", "a new property needs its value");
@@ -724,14 +727,14 @@
             }
             if (const Value* st = op.Find("status")) {
                 if (!p.hasStatus) return Fail("vmad_version", "version " + std::to_string(version) + " properties have no status");
-                if (!ParseStatus(st, &p.status)) return Fail("bad_value", "status: Edited or Removed");
+                if (!ParseStatus(st, &p.status)) return Fail("bad_value", "status: Edited locally or Inherited and cleared locally (1 or 3)");
                 any = true;
             }
             const Value* t = op.Find("type");
             const Value* val = op.Find("value");
             if (t) {
                 uint8_t nt;
-                if (!t->IsString() || !vmad::TypeFromName(t->AsString(), &nt)) return Fail("bad_value", "type: Object, String, Int32, Float, Bool, or Array of one");
+                if (!t->IsString() || !vmad::TypeFromName(t->AsString(), &nt)) return Fail("bad_value", "type: Object, String, Int, Float, Bool, or an array of one (Int[] ..)");
                 if (vmad::IsArray(nt) && version < 5) return Fail("vmad_version", "version " + std::to_string(version) + " has no array properties");
                 if (nt != p.type && !val) return Fail("needs_value", "a new type needs its value in the same op (the old one doesn't carry over)");
                 p.type = nt;

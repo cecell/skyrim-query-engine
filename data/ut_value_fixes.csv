@@ -420,3 +420,24 @@ enum,imad_dof_mode,2,set,Back
 # catalog-engine: QUST.FNAM after QOBJ is the objective's flag word
 flag,qust_objective_flags,,kind,
 flag,qust_objective_flags,0,set,ORed With Previous
+# catalog-engine: VMAD names (the catalogue's inline enums, build-db and skqeedit read them)
+enum,vmad_script_status,0,set,Added locally
+enum,vmad_script_status,1,set,Inherited and edited locally
+enum,vmad_script_status,2,set,Inherited from parent
+enum,vmad_script_status,3,set,Inherited and deleted locally
+enum,vmad_script_flags,0,set,Added locally
+enum,vmad_script_flags,1,set,Inherited and edited locally
+enum,vmad_script_flags,2,set,Inherited from parent
+enum,vmad_script_flags,3,set,Inherited and deleted locally
+enum,vmad_property_status,1,set,Edited locally
+enum,vmad_property_status,2,set,Inherited from parent
+enum,vmad_property_status,3,set,Inherited and cleared locally
+enum,vmad_property_flags,1,set,Edited locally
+enum,vmad_property_flags,2,set,Inherited from parent
+enum,vmad_property_flags,3,set,Inherited and cleared locally
+enum,vmad_property_type,3,set,Int
+enum,vmad_property_type,11,set,Object[]
+enum,vmad_property_type,12,set,String[]
+enum,vmad_property_type,13,set,Int[]
+enum,vmad_property_type,14,set,Float[]
+enum,vmad_property_type,15,set,Bool[]

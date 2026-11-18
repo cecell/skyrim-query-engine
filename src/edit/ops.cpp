@@ -8759,19 +8759,23 @@ const char* OpHelp() {
       (0 when empty), a PACK branch's is kept.
   Scripts (VMAD), versions 4 and 5, object formats 1 and 2 (others refused;
   a VMAD that would not write back to its own bytes: vmad_opaque):
-  {"op":"vmad-add-script","form":F,"script":"MyScript"[,"flags":"Inherited"][,"at":i][,"alias":id]}
+  {"op":"vmad-add-script","form":F,"script":"MyScript"[,"flags":"Inherited and edited locally"][,"at":i][,"alias":id]}
       A record without VMAD gets one (version 5, object format 2; scripts
       only, no fragment section). Names: letters, digits and _, unique in
       their list (case does not count); force accepts other text.
-  {"op":"vmad-set-script","form":F,"script":name|i[,"name":"New"][,"flags":"Local"][,"alias":id]}
+  {"op":"vmad-set-script","form":F,"script":name|i[,"name":"New"][,"flags":"Added locally"][,"alias":id]}
       Rename (the name rules above) or change the flags of a script.
   {"op":"vmad-remove-script"|"vmad-move-script","form":F,"script":name|i[,"to":i|"up"|"down"][,"alias":id]}
-  {"op":"vmad-add-property","form":F,"script":S,"property":"P","type":"Int32","value":5[,"status":"Removed"][,"at":i]}
+  {"op":"vmad-add-property","form":F,"script":S,"property":"P","type":"Int","value":5[,"status":"Inherited and cleared locally"][,"at":i]}
       Types: Object ("Owner.esm:XXXXXX", "" NULL, or {"form":..,"alias":n}:
       an alias names a quest that has it), String (Windows-1252 text, up to
-      65,535 bytes), Int32, Float (a number or "raw:XXXXXXXX"), Bool (true /
-      false), and "Array of" each (a list; not in version 4). Skyrim has no
-      struct properties.
+      65,535 bytes), Int, Float (a number or "raw:XXXXXXXX"), Bool (true /
+      false), and an array of each: Object[] .. Bool[] (a list; not in version 4).
+      Script flags: Added locally, Inherited and edited locally, Inherited
+      from parent, Inherited and deleted locally (0-3); property status:
+      Edited locally (1), Inherited and cleared locally (3). The earlier names
+      (Int32, Array of Int32, Local, Inherited, Removed, Edited) still work.
+      Skyrim has no struct properties.
   {"op":"vmad-remove-property"|"vmad-move-property","form":F,"script":S,"property":P[,"to":..]}
   {"op":"vmad-set-property","form":F,"script":S,"property":P[,"value":..][,"type":..][,"name":..][,"status":..]}
       A new type needs its value in the same op.

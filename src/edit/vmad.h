@@ -17,7 +17,7 @@ enum : uint8_t {
 };
 bool IsArray(uint8_t type);
 uint8_t ElementType(uint8_t type);  // an array's element type; a scalar's own
-const char* TypeName(uint8_t type);  // "Object", "Array of Int32", ...; null for an unknown byte
+const char* TypeName(uint8_t type);  // "Object", "Int", "Int[]", ...; null for an unknown byte
 bool TypeFromName(const std::string& name, uint8_t* type);
 
 struct Property {

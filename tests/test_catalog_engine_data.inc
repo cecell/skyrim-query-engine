@@ -181,7 +181,32 @@ void TestSelectorFields() {
     CHECK(FieldJson(OneOf("WEAP", {{"EDID", Str("W")}, {"CRDT", crdt}}), "CRDT").find(R"("flags":1,)") != std::string::npos);
 }
 
+// VMAD's script status, property status and type names (the CK's), in the decoded value and in skqeedit's ops,
+// which still take the earlier names.
+void TestVmadNames() {
+    Bytes arr = Join({U32Bytes(2), U32Bytes(7), U32Bytes(8)});
+    Bytes vm = Join({VmadHead(1), ScriptBytes("A", 1, 1, PropBytes("P", 13, arr, 3))});
+    Bytes in = OneOf("ACTI", {{"EDID", Str("X")}, {"VMAD", vm}});
+    std::string j = FieldJson(in, "VMAD");
+    CHECK(j.find(R"("Inherited and edited locally")") != std::string::npos && j.find(R"("Int[]")") != std::string::npos &&
+          j.find(R"("Inherited and cleared locally")") != std::string::npos);
+    CHECK(j.find("Array of") == std::string::npos && j.find(R"("Removed")") == std::string::npos);
+    Fixture f(in);
+    OpResult r = f.ed->Apply(Op(R"({"op":"vmad-add-property","form":"Test.esp:000800","script":"A","property":"Q","type":"Int[]","value":[1],"status":"Inherited and cleared locally"})"));
+    CHECK(r.ok);
+    r = f.ed->Apply(Op(R"({"op":"vmad-add-property","form":"Test.esp:000800","script":"A","property":"R","type":"Array of Int32","value":[2],"status":"Removed"})"));
+    CHECK(r.ok);
+    r = f.ed->Apply(Op(R"({"op":"vmad-set-script","form":"Test.esp:000800","script":"A","flags":"Inherited from parent"})"));
+    CHECK(r.ok);
+    r = f.ed->Apply(Op(R"({"op":"vmad-set-script","form":"Test.esp:000800","script":"A","flags":"Inherited"})"));
+    CHECK(r.ok);
+    Bytes one = Join({U32Bytes(1), U32Bytes(1)}), two = Join({U32Bytes(1), U32Bytes(2)});
+    CHECK(BytesOf(f.Out(), 0x01000800, "VMAD") ==
+          Join({VmadHead(1), ScriptBytes("A", 1, 3, Join({PropBytes("P", 13, arr, 3), PropBytes("Q", 13, one, 3), PropBytes("R", 13, two, 3)}))}));
+}
+
 void RunCatalogEngineDataTests() {
+    TestVmadNames();
     TestSelectorFields();
     TestDisplayFields();
     TestPackedFields();

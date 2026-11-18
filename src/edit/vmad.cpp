@@ -146,19 +146,32 @@ const char* TypeName(uint8_t type) {
     switch (type) {
         case kObject: return "Object";
         case kString: return "String";
-        case kInt32: return "Int32";
+        case kInt32: return "Int";
         case kFloat: return "Float";
         case kBool: return "Bool";
-        case kArrayObject: return "Array of Object";
-        case kArrayString: return "Array of String";
-        case kArrayInt32: return "Array of Int32";
-        case kArrayFloat: return "Array of Float";
-        case kArrayBool: return "Array of Bool";
+        case kArrayObject: return "Object[]";
+        case kArrayString: return "String[]";
+        case kArrayInt32: return "Int[]";
+        case kArrayFloat: return "Float[]";
+        case kArrayBool: return "Bool[]";
         default: return nullptr;
     }
 }
 
 bool TypeFromName(const std::string& name, uint8_t* type) {
+    // The earlier names ("Int32", "Array of Int32") are still taken.
+    static const char* const kOld[] = {"Int32", "Array of Object", "Array of String", "Array of Int32", "Array of Float", "Array of Bool"};
+    static const uint8_t kOldType[] = {kInt32, kArrayObject, kArrayString, kArrayInt32, kArrayFloat, kArrayBool};
+    for (size_t i = 0; i < 6; ++i) {
+        std::string n = kOld[i];
+        bool same = n.size() == name.size();
+        for (size_t k = 0; same && k < n.size(); ++k)
+            same = std::tolower(static_cast<unsigned char>(n[k])) == std::tolower(static_cast<unsigned char>(name[k]));
+        if (same) {
+            *type = kOldType[i];
+            return true;
+        }
+    }
     for (uint8_t t : {kObject, kString, kInt32, kFloat, kBool, kArrayObject, kArrayString, kArrayInt32, kArrayFloat, kArrayBool}) {
         std::string n = TypeName(t);
         if (n.size() != name.size()) continue;

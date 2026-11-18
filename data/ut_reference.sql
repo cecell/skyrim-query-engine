@@ -4256,6 +4256,26 @@ INSERT INTO ut_enum_values (fk_kind, position, label) VALUES ((SELECT id FROM ut
 INSERT INTO ut_enum_values (fk_kind, position, label) VALUES ((SELECT id FROM ut_enum_kinds WHERE kind_name = 'imad_dof_mode'), 2, 'Back') ON CONFLICT (fk_kind, position) DO UPDATE SET label = excluded.label;
 INSERT INTO ut_flag_kinds (kind_name, description) VALUES ('qust_objective_flags', NULL);
 INSERT INTO ut_flag_values (fk_kind, bit, label) VALUES ((SELECT id FROM ut_flag_kinds WHERE kind_name = 'qust_objective_flags'), 0, 'ORed With Previous') ON CONFLICT (fk_kind, bit) DO UPDATE SET label = excluded.label;
+INSERT INTO ut_enum_values (fk_kind, position, label) VALUES ((SELECT id FROM ut_enum_kinds WHERE kind_name = 'vmad_script_status'), 0, 'Added locally') ON CONFLICT (fk_kind, position) DO UPDATE SET label = excluded.label;
+INSERT INTO ut_enum_values (fk_kind, position, label) VALUES ((SELECT id FROM ut_enum_kinds WHERE kind_name = 'vmad_script_status'), 1, 'Inherited and edited locally') ON CONFLICT (fk_kind, position) DO UPDATE SET label = excluded.label;
+INSERT INTO ut_enum_values (fk_kind, position, label) VALUES ((SELECT id FROM ut_enum_kinds WHERE kind_name = 'vmad_script_status'), 2, 'Inherited from parent') ON CONFLICT (fk_kind, position) DO UPDATE SET label = excluded.label;
+INSERT INTO ut_enum_values (fk_kind, position, label) VALUES ((SELECT id FROM ut_enum_kinds WHERE kind_name = 'vmad_script_status'), 3, 'Inherited and deleted locally') ON CONFLICT (fk_kind, position) DO UPDATE SET label = excluded.label;
+INSERT INTO ut_enum_values (fk_kind, position, label) VALUES ((SELECT id FROM ut_enum_kinds WHERE kind_name = 'vmad_script_flags'), 0, 'Added locally') ON CONFLICT (fk_kind, position) DO UPDATE SET label = excluded.label;
+INSERT INTO ut_enum_values (fk_kind, position, label) VALUES ((SELECT id FROM ut_enum_kinds WHERE kind_name = 'vmad_script_flags'), 1, 'Inherited and edited locally') ON CONFLICT (fk_kind, position) DO UPDATE SET label = excluded.label;
+INSERT INTO ut_enum_values (fk_kind, position, label) VALUES ((SELECT id FROM ut_enum_kinds WHERE kind_name = 'vmad_script_flags'), 2, 'Inherited from parent') ON CONFLICT (fk_kind, position) DO UPDATE SET label = excluded.label;
+INSERT INTO ut_enum_values (fk_kind, position, label) VALUES ((SELECT id FROM ut_enum_kinds WHERE kind_name = 'vmad_script_flags'), 3, 'Inherited and deleted locally') ON CONFLICT (fk_kind, position) DO UPDATE SET label = excluded.label;
+INSERT INTO ut_enum_values (fk_kind, position, label) VALUES ((SELECT id FROM ut_enum_kinds WHERE kind_name = 'vmad_property_status'), 1, 'Edited locally') ON CONFLICT (fk_kind, position) DO UPDATE SET label = excluded.label;
+INSERT INTO ut_enum_values (fk_kind, position, label) VALUES ((SELECT id FROM ut_enum_kinds WHERE kind_name = 'vmad_property_status'), 2, 'Inherited from parent') ON CONFLICT (fk_kind, position) DO UPDATE SET label = excluded.label;
+INSERT INTO ut_enum_values (fk_kind, position, label) VALUES ((SELECT id FROM ut_enum_kinds WHERE kind_name = 'vmad_property_status'), 3, 'Inherited and cleared locally') ON CONFLICT (fk_kind, position) DO UPDATE SET label = excluded.label;
+INSERT INTO ut_enum_values (fk_kind, position, label) VALUES ((SELECT id FROM ut_enum_kinds WHERE kind_name = 'vmad_property_flags'), 1, 'Edited locally') ON CONFLICT (fk_kind, position) DO UPDATE SET label = excluded.label;
+INSERT INTO ut_enum_values (fk_kind, position, label) VALUES ((SELECT id FROM ut_enum_kinds WHERE kind_name = 'vmad_property_flags'), 2, 'Inherited from parent') ON CONFLICT (fk_kind, position) DO UPDATE SET label = excluded.label;
+INSERT INTO ut_enum_values (fk_kind, position, label) VALUES ((SELECT id FROM ut_enum_kinds WHERE kind_name = 'vmad_property_flags'), 3, 'Inherited and cleared locally') ON CONFLICT (fk_kind, position) DO UPDATE SET label = excluded.label;
+INSERT INTO ut_enum_values (fk_kind, position, label) VALUES ((SELECT id FROM ut_enum_kinds WHERE kind_name = 'vmad_property_type'), 3, 'Int') ON CONFLICT (fk_kind, position) DO UPDATE SET label = excluded.label;
+INSERT INTO ut_enum_values (fk_kind, position, label) VALUES ((SELECT id FROM ut_enum_kinds WHERE kind_name = 'vmad_property_type'), 11, 'Object[]') ON CONFLICT (fk_kind, position) DO UPDATE SET label = excluded.label;
+INSERT INTO ut_enum_values (fk_kind, position, label) VALUES ((SELECT id FROM ut_enum_kinds WHERE kind_name = 'vmad_property_type'), 12, 'String[]') ON CONFLICT (fk_kind, position) DO UPDATE SET label = excluded.label;
+INSERT INTO ut_enum_values (fk_kind, position, label) VALUES ((SELECT id FROM ut_enum_kinds WHERE kind_name = 'vmad_property_type'), 13, 'Int[]') ON CONFLICT (fk_kind, position) DO UPDATE SET label = excluded.label;
+INSERT INTO ut_enum_values (fk_kind, position, label) VALUES ((SELECT id FROM ut_enum_kinds WHERE kind_name = 'vmad_property_type'), 14, 'Float[]') ON CONFLICT (fk_kind, position) DO UPDATE SET label = excluded.label;
+INSERT INTO ut_enum_values (fk_kind, position, label) VALUES ((SELECT id FROM ut_enum_kinds WHERE kind_name = 'vmad_property_type'), 15, 'Bool[]') ON CONFLICT (fk_kind, position) DO UPDATE SET label = excluded.label;
 
 -- kind names: data/ut_kind_names.csv
 UPDATE ut_enum_kinds SET kind_name = 'bptd_bpnd_actor_value' WHERE kind_name = 'actor_value';

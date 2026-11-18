@@ -1227,7 +1227,8 @@ const char* AssetRoot(const std::string& rt, const std::string& field) {
 void ScriptNames(const Value& v, bool fragmentsRoot, std::vector<std::string>* out) {
     if (v.kind() != Value::Kind::List) return;
     const auto& it = v.Items();
-    static const std::set<std::string> kStatus = {"Local", "Inherited", "Removed", "Inherited and Removed"};
+    static const std::set<std::string> kStatus = {"Added locally", "Inherited and edited locally", "Inherited from parent",
+                                                 "Inherited and deleted locally"};
     if (it.size() >= 4 && it[0].kind() == Value::Kind::String && it[1].kind() == Value::Kind::String &&
         kStatus.count(it[1].AsString()) && it[3].kind() == Value::Kind::List) {
         out->push_back(it[0].AsString());
