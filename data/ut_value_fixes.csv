@@ -409,3 +409,11 @@ flag,addn_dnam_flags,1,set,Always Loaded
 flag,vmad_object_handle_flags,,kind,
 flag,vmad_object_handle_flags,0,set,Inventory Item Handle
 flag,vmad_object_handle_flags,1,set,Active Effect Handle
+# catalog-engine: QUST.ALCA create is bit 31 of the alias word (a 1-bit member: 0 At, 1 In)
+enum,qust_alca_create,1,set,In
+enum,qust_alca_create,32768,drop,
+# catalog-engine: IMAD.DNAM dof_flags is a packed byte; bits 0-1 are its Mode (0 Front/Back, 1 Front, 2 Back)
+enum,imad_dof_mode,,kind,
+enum,imad_dof_mode,0,set,Front/Back
+enum,imad_dof_mode,1,set,Front
+enum,imad_dof_mode,2,set,Back

@@ -7008,6 +7008,7 @@ void TestCheckDamageFindings() {
 #include "test_integration7.inc"
 #include "test_catalog_formids.inc"
 #include "test_catalog_engine.inc"
+#include "test_catalog_engine_data.inc"
 
 }  // namespace
 
@@ -7166,6 +7167,7 @@ int wmain(int argc, wchar_t** argv) {
     RunIntegration7Tests();
     RunCatalogFormidTests();
     RunCatalogEngineTests();
+    RunCatalogEngineDataTests();
     RemoveTestTemp();
     printf("%d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;

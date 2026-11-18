@@ -4248,6 +4248,12 @@ INSERT INTO ut_flag_values (fk_kind, bit, label) VALUES ((SELECT id FROM ut_flag
 INSERT INTO ut_flag_kinds (kind_name, description) VALUES ('vmad_object_handle_flags', NULL);
 INSERT INTO ut_flag_values (fk_kind, bit, label) VALUES ((SELECT id FROM ut_flag_kinds WHERE kind_name = 'vmad_object_handle_flags'), 0, 'Inventory Item Handle') ON CONFLICT (fk_kind, bit) DO UPDATE SET label = excluded.label;
 INSERT INTO ut_flag_values (fk_kind, bit, label) VALUES ((SELECT id FROM ut_flag_kinds WHERE kind_name = 'vmad_object_handle_flags'), 1, 'Active Effect Handle') ON CONFLICT (fk_kind, bit) DO UPDATE SET label = excluded.label;
+INSERT INTO ut_enum_values (fk_kind, position, label) VALUES ((SELECT id FROM ut_enum_kinds WHERE kind_name = 'qust_alca_create'), 1, 'In') ON CONFLICT (fk_kind, position) DO UPDATE SET label = excluded.label;
+DELETE FROM ut_enum_values WHERE fk_kind = (SELECT id FROM ut_enum_kinds WHERE kind_name = 'qust_alca_create') AND position = 32768;
+INSERT INTO ut_enum_kinds (kind_name, description) VALUES ('imad_dof_mode', NULL);
+INSERT INTO ut_enum_values (fk_kind, position, label) VALUES ((SELECT id FROM ut_enum_kinds WHERE kind_name = 'imad_dof_mode'), 0, 'Front/Back') ON CONFLICT (fk_kind, position) DO UPDATE SET label = excluded.label;
+INSERT INTO ut_enum_values (fk_kind, position, label) VALUES ((SELECT id FROM ut_enum_kinds WHERE kind_name = 'imad_dof_mode'), 1, 'Front') ON CONFLICT (fk_kind, position) DO UPDATE SET label = excluded.label;
+INSERT INTO ut_enum_values (fk_kind, position, label) VALUES ((SELECT id FROM ut_enum_kinds WHERE kind_name = 'imad_dof_mode'), 2, 'Back') ON CONFLICT (fk_kind, position) DO UPDATE SET label = excluded.label;
 
 -- kind names: data/ut_kind_names.csv
 UPDATE ut_enum_kinds SET kind_name = 'bptd_bpnd_actor_value' WHERE kind_name = 'actor_value';
@@ -4326,6 +4332,7 @@ UPDATE ut_enum_kinds SET kind_name = 'furn_wbdt_bench_type' WHERE kind_name = 'f
 UPDATE ut_enum_kinds SET kind_name = 'gras_data_units_from_water_type' WHERE kind_name = 'gras_water_type';
 UPDATE ut_enum_kinds SET kind_name = 'hdpt_nam0' WHERE kind_name = 'hdpt_nam0_part_type';
 UPDATE ut_enum_kinds SET kind_name = 'hdpt_pnam' WHERE kind_name = 'hdpt_pnam_type';
+UPDATE ut_enum_kinds SET kind_name = 'imad_dnam_mode' WHERE kind_name = 'imad_dof_mode';
 UPDATE ut_enum_kinds SET kind_name = 'info_trdt_emotion_type' WHERE kind_name = 'info_emotion_type';
 UPDATE ut_enum_kinds SET kind_name = 'info_cnam_favor_level' WHERE kind_name = 'info_favor_level';
 UPDATE ut_enum_kinds SET kind_name = 'info_data_quest_dialogue_tab' WHERE kind_name = 'info_quest_dialogue_tab';
@@ -4767,7 +4774,7 @@ INSERT INTO ut_field_links VALUES('HDPT','PNAM','','hdpt_pnam',NULL);
 INSERT INTO ut_field_links VALUES('IDLE','CTDA','run_on','idle_ctda_run_on',NULL);
 INSERT INTO ut_field_links VALUES('IDLE','DATA','flags',NULL,'idle_data');
 INSERT INTO ut_field_links VALUES('IDLM','IDLF','',NULL,'idlm_idlf');
-INSERT INTO ut_field_links VALUES('IMAD','DNAM','dof_flags',NULL,'imad_dnam');
+INSERT INTO ut_field_links VALUES('IMAD','DNAM','mode','imad_dnam_mode',NULL);
 INSERT INTO ut_field_links VALUES('INFO','CNAM','favor_level','info_cnam_favor_level',NULL);
 INSERT INTO ut_field_links VALUES('INFO','CTDA','run_on','info_ctda_run_on',NULL);
 INSERT INTO ut_field_links VALUES('INFO','DATA','quest_dialogue_tab','info_data_quest_dialogue_tab',NULL);
@@ -4901,7 +4908,6 @@ INSERT INTO ut_field_links VALUES('REFR','XTEL','flags',NULL,'refr_xtel');
 INSERT INTO ut_field_links VALUES('REGN','RDAT','type','regn_rdat_type',NULL);
 INSERT INTO ut_field_links VALUES('REGN','RDOT','flags',NULL,'regn_rdot');
 INSERT INTO ut_field_links VALUES('REGN','RDSA','flags',NULL,'regn_rdsa');
-INSERT INTO ut_field_links VALUES('RELA','DATA','flags',NULL,'rela_data');
 INSERT INTO ut_field_links VALUES('RELA','DATA','rank','rela_data_rank',NULL);
 INSERT INTO ut_field_links VALUES('RFCT','DATA','flags',NULL,'rfct_data');
 INSERT INTO ut_field_links VALUES('SCEN','CTDA','run_on','scen_ctda_run_on',NULL);

@@ -151,7 +151,7 @@ flag,hdpt_record_flags,hdpt_head,HDPT,,,0
 flag,idle_data_flags,idle_data,IDLE,DATA,flags,1
 flag,idlm_record_flags,idlm_head,IDLM,,,0
 flag,idlm_idlf_flags,idlm_idlf,IDLM,IDLF,,1
-flag,imad_dof_flags,imad_dnam,IMAD,DNAM,dof_flags,1
+flag,imad_dof_flags,imad_dnam,IMAD,DNAM,dof_flags,0
 flag,info_data_response_flags,info_data,INFO,DATA,response_flags,1
 flag,info_enam_response_flags,info_enam,INFO,ENAM,response_flags,1
 flag,info_record_flags,info_head,INFO,,,0
@@ -227,7 +227,7 @@ flag,refr_xloc_flags,refr_xloc,REFR,XLOC,XLOC[3],1
 flag,refr_xpwr_type_flags,refr_xpwr,REFR,XPWR,type_flags,1
 flag,regn_record_flags,regn_head,REGN,,,0
 flag,regn_rdsa_flags,regn_rdsa,REGN,RDSA,flags,1
-flag,rela_data_flags,rela_data,RELA,DATA,flags,1
+flag,rela_data_flags,rela_data,RELA,DATA,flags,0
 flag,rela_record_flags,rela_head,RELA,,,0
 flag,rfct_data_flags,rfct_data,RFCT,DATA,flags,1
 flag,scen_dnam_flags,scen_dnam,SCEN,DNAM,flags,1
@@ -336,3 +336,4 @@ flag,pack_pkdt_interrupt_flags,pack_pfor_clear_interrupt,PACK,PFOR,clear_interru
 flag,bod2_first_person_flags,race_bodt_first_person,RACE,BODT,first_person_flags,1
 flag,bod2_first_person_flags,armo_bodt_first_person,ARMO,BODT,first_person_flags,1
 flag,bod2_first_person_flags,arma_bodt_first_person,ARMA,BODT,first_person_flags,1
+enum,imad_dof_mode,imad_dnam_mode,IMAD,DNAM,mode,1
