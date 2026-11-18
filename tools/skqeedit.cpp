@@ -1939,6 +1939,11 @@ was not asked to change as it was.
       the load order rules from their files with --data, which also gives each
       master's DATA its file size; else in the order given), INTV 1. An
       existing file is kept unless --overwrite (or --force).
+  skqeedit placement-proof <layouts.tsv> <out.tsv>
+      Read-only check of where add-sub places new subrecords: each input line
+      (records, type, signatures, indexes) has each listed subrecord taken out
+      and placed again; one line out per test (records, type, index,
+      signature, the place it got or -1 and the refusal).
   skqeedit ops
       The ops and their arguments: set, add-sub, remove-sub, add-item,
       remove-item, add-record, copy-as-override, copy-as-new, duplicate,
