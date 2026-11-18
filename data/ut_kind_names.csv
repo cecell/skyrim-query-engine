@@ -8,7 +8,7 @@ enum,appa_quality,appa_qual,APPA,QUAL,,1
 enum,armor_type,arma_bod2_armor_type,ARMA,BOD2,armor_type,1
 enum,armor_type,armo_bod2_armor_type,ARMO,BOD2,armor_type,1
 enum,avif_skill_category,avif_cnam_skill_category,AVIF,CNAM,skill_category,1
-enum,book_type,book_data_type,BOOK,DATA,type,1
+enum,book_type,book_data_type,BOOK,DATA,type,0
 enum,actor_value,bptd_bpnd_actor_value,BPTD,BPND,actor_value,1
 enum,bptd_part_type,bptd_bpnd_part_type,BPTD,BPND,part_type,1
 enum,cams_action,cams_data_action,CAMS,DATA,action,1
@@ -306,14 +306,10 @@ enum,sound_level,mgef_data_casting_sound_level,MGEF,DATA,casting_sound_level,1
 enum,npc_csdt_sound_type,npc__csdt_sound_type,NPC_,CSDT,sound_type,1
 enum,pack_speed,pack_pfo2_preferred_speed_override,PACK,PFO2,preferred_speed_override,1
 enum,pack_speed,pack_pkdt_preferred_speed,PACK,PKDT,preferred_speed,1
-enum,perk_entry_point,perk_data_entry_point,PERK,DATA,entry_point,1
-enum,perk_function,perk_data_function,PERK,DATA,function,1
 enum,race_size,race_data_size,RACE,DATA,size,1
-enum,race_morph_preset_group,race_mpai,RACE,MPAI,,1
 enum,refr_tnam_marker_type,refr_tnam_type,REFR,TNAM,type,1
 flag,refr_xtel_flags,refr_xtel,REFR,XTEL,flags,1
 flag,regn_rdot_flags,regn_rdot,REGN,RDOT,flags,1
-enum,scen_anam_type,scen_anam_type,SCEN,ANAM,type,1
 enum,scen_death_behavior,scen_vnam_death,SCEN,VNAM,death,1
 enum,scen_actor_behavior,scen_vnam_combat,SCEN,VNAM,combat,1
 enum,scen_actor_behavior,scen_vnam_dialogue,SCEN,VNAM,dialogue,1
