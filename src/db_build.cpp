@@ -31,7 +31,8 @@
 namespace skqe {
 namespace {
 
-constexpr int kSchemaVersion = 16;  // 16: uint64 columns: kind uint64, 20-digit text with leading zeros (sorts and compares as numbers)
+constexpr int kSchemaVersion = 17;  // 17: audit 314: qust_alca alias any, proj _unnamed_bits, stat direction material by form version
+                                    // 16: 16: uint64 columns: kind uint64, 20-digit text with leading zeros (sorts and compares as numbers)
                                     // 15: 15: _unnamed_bits columns of packed integers, uint64 columns as TEXT
                                     // 14: 14: st_columns.disp_transform; packed members, place-chosen fields (AVIF.CNAM child_node,
                                     // QUST.FNAM flags_objective / flags_loc_alias), SPGD.DATA extra_slots ... as columns
@@ -40,7 +41,8 @@ constexpr int kSchemaVersion = 16;  // 16: uint64 columns: kind uint64, 20-digit
                                     // 12: tables / columns of the catalogue's new FormID fields (scol_onam, scpt_scro, flor.knam ...)
                                     // 11: NPC_ tables keep the 4th character (npc_, npc__snam); skqe_version; st_record_types
                                     // (the rb_* tables of --with rebuild are optional and need no new number)
-constexpr int kDmlVersion = 7;  // 7: uint64 cells 20 digits with leading zeros
+constexpr int kDmlVersion = 8;  // 8: audit 314: signed enums, ALCA none, value lists
+                                // 7: 7: uint64 cells 20 digits with leading zeros
                                 // 6: 6: a 1-byte bool other than 0 / 1 as its number
                                 // 5: 5: packed bits no member names and bool32 values other than 0 / 1 shown; uint64 as text
                                 // 4: 4: packed members, fields chosen by their place, bool32 / uint64, texture hashes by form
