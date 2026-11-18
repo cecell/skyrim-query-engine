@@ -3073,6 +3073,52 @@ void TestGroupItemsRemoved() {
     CHECK(SigsOf(pv.Out(), id) == "EDID VMAD DATA");
 }
 
+std::string HexText(const Bytes& b);
+
+void TestAddSubEmptyVmad() {
+    // add-sub VMAD with no value: an empty script list (version 5, object format 2, no scripts), as the Creation Kit
+    // writes one; a type whose VMAD has a fragment part: refused.
+    const uint32_t id = 0x01000800;
+    Fixture f(OneRecord("ACTI", Join({Sub("EDID", Str("Act")), Sub("MODL", Str("a.nif"))})));
+    OpResult r = f.ed->Apply(Op(R"({"op":"add-sub","form":"Test.esp:000800","sig":"VMAD"})"));
+    CHECK(r.ok);
+    CHECK(BytesOf(f.Out(), id, "VMAD") == (Bytes{5, 0, 2, 0, 0, 0}));
+    CHECK(SigsOf(f.Out(), id) == "EDID VMAD MODL");
+    Bytes q = OneRecord("QUST", Join({Sub("EDID", Str("Quest")), Sub("DNAM", Bytes(12, 0))}));
+    Fixture g(q);
+    r = g.ed->Apply(Op(R"({"op":"add-sub","form":"Test.esp:000800","sig":"VMAD"})"));
+    CHECK(!r.ok && r.code == "bad_value");
+    CHECK(Same(g.Out(), q));
+}
+
+void TestAddSubOccurrence() {
+    // add-sub with after / before and occurrence: placed at that one; occurrence alone, or past the last: refused.
+    const uint32_t id = 0x01000800;
+    Bytes body = Join({Sub("EDID", Str("Recipe")), Sub("CTDA", Bytes(32, 1)), Sub("CTDA", Bytes(32, 2)), Sub("CTDA", Bytes(32, 3)), Sub("CNAM", U32Bytes(0x00012345)),
+                       Sub("NAM1", Bytes{1, 0})});
+    Bytes in = OneRecord("COBJ", body);
+    for (int k = 0; k < 3; ++k) {
+        Fixture f(in);
+        std::string op = "{\"op\":\"add-sub\",\"form\":\"Test.esp:000800\",\"sig\":\"CTDA\",\"raw\":\"" + HexText(Bytes(32, 9)) +
+                         "\",\"after\":\"CTDA\",\"occurrence\":" + std::to_string(k) + "}";
+        OpResult r = f.ed->Apply(Op(op.c_str()));
+        CHECK(r.ok);
+        CHECK(BytesOf(f.Out(), id, "CTDA", k + 1) == Bytes(32, 9));
+        Fixture g(in);
+        op = "{\"op\":\"add-sub\",\"form\":\"Test.esp:000800\",\"sig\":\"CTDA\",\"raw\":\"" + HexText(Bytes(32, 9)) + "\",\"before\":\"CTDA\",\"occurrence\":" +
+             std::to_string(k) + "}";
+        r = g.ed->Apply(Op(op.c_str()));
+        CHECK(r.ok);
+        CHECK(BytesOf(g.Out(), id, "CTDA", k) == Bytes(32, 9));
+    }
+    Fixture h(in);
+    OpResult r = h.ed->Apply(Op(R"({"op":"add-sub","form":"Test.esp:000800","sig":"CTDA","raw":"00","after":"CTDA","occurrence":3})"));
+    CHECK(!r.ok && r.code == "not_found");
+    r = h.ed->Apply(Op(R"({"op":"add-sub","form":"Test.esp:000800","sig":"CTDA","raw":"00","occurrence":1})"));
+    CHECK(!r.ok && r.code == "bad_op");
+    CHECK(Same(h.Out(), in));
+}
+
 void TestItemsOfSeveralSubrecords() {
     const uint32_t id = 0x01000800;
     // A furniture marker is ENAM + NAM0: removing one removes both.
@@ -6993,6 +7039,8 @@ int wmain(int argc, wchar_t** argv) {
     TestEffectTakesItsConditions();
     TestItemsOfSeveralSubrecords();
     TestGroupItemsRemoved();
+    TestAddSubEmptyVmad();
+    TestAddSubOccurrence();
     TestSetCountRefused();
     TestAddSubAtEndOfRun();
     TestIdleCount();

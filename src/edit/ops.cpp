@@ -757,8 +757,26 @@ struct Editor::Impl {
 
     // Where a new subrecord goes: after its leader if it has one; then the
     // Creation Kit's written order; nothing already there moves.
-    bool PlaceNew(const std::string& rt, const OwnedBody& b, const Sig& sig, const Value& op, size_t* at) {
+    // nth (add-sub): "occurrence" n names the n-th (from 0) "after" / "before" subrecord; without one it is refused.
+    bool PlaceNew(const std::string& rt, const OwnedBody& b, const Sig& sig, const Value& op, size_t* at, bool nth = false) {
         Sig anchor;
+        if (const Value* n = nth ? op.Find("occurrence") : nullptr) {
+            int64_t k;
+            if (!n->ToInt(&k) || k < 0) return Fail("bad_op", "occurrence is a number from 0");
+            bool after = SigFrom(op.Find("after"), &anchor);
+            if (!after && !SigFrom(op.Find("before"), &anchor)) {
+                return Fail("bad_op", "occurrence says which \"after\" or \"before\" subrecord: give one of them with it");
+            }
+            if (op.Find("after") && op.Find("before")) return Fail("bad_op", "give after or before, not both");
+            int64_t seen = 0;
+            for (size_t i = 0; i < b.subs.size(); ++i) {
+                if (b.subs[i].sig != anchor || seen++ != k) continue;
+                *at = !after ? i : IsFollowerOf(rt, sig, anchor) ? i + 1 : BlockEnd(rt, b.subs, i);
+                return true;
+            }
+            return Fail("not_found", "no " + SigText(anchor) + " [" + std::to_string(k) + "] to place it " + (after ? "after" : "before") + " (" +
+                                         std::to_string(seen) + " there)");
+        }
         if (SigFrom(op.Find("after"), &anchor)) {
             for (size_t i = b.subs.size(); i-- > 0;) {
                 if (b.subs[i].sig == anchor) {
@@ -2182,11 +2200,21 @@ struct Editor::Impl {
             const Pattern* pat = cat.Find(rt, SigText(sig));
             if (pat && !PatternIsLeaf(*pat)) return AddSubStructured(op, formText, sig, rt, node, b);
         }
+        if (SigIs(sig, "VMAD") && !op.Find("value") && !op.Find("raw")) {
+            // An empty script list as the Creation Kit writes it: version 5, object format 2, no scripts. A type whose
+            // VMAD goes on with a fragment part has no empty form to write here.
+            if (rt == "QUST" || rt == "INFO" || rt == "PACK" || rt == "PERK" || rt == "SCEN") {
+                return Fail("bad_value", rt + " VMAD holds script fragments after its scripts: add it with vmad-add-script, or give raw bytes");
+            }
+            Value empty = op;
+            empty.Set("raw", Value::Str("050002000000"));
+            return OpAddSub(empty);
+        }
         if (!op.Find("value") && !op.Find("raw") && cat.Find(rt, SigText(sig))) {
             // No value: the catalog's smallest layout, zero-filled, as add-sub with values makes it (a marker, or a
             // list that may be empty, stays empty).
             size_t at = 0;
-            if (!PlaceNew(rt, b, sig, op, &at)) return false;
+            if (!PlaceNew(rt, b, sig, op, &at, true)) return false;
             std::vector<std::string> leftZero;
             size_t n = SmallestLayout(rt, node, b, at, sig, {}, &leftZero);
             if (n == SIZE_MAX) {
@@ -2221,7 +2249,7 @@ struct Editor::Impl {
         }
         if (!text && !SubBytesFrom(rt, sig, op, &bytes)) return false;
         size_t at = 0;
-        if (!PlaceNew(rt, b, sig, op, &at)) return false;
+        if (!PlaceNew(rt, b, sig, op, &at, true)) return false;
         std::vector<SubView> oldSubs = b.subs;
         std::string after = JsonText(HexOf(bytes.data(), bytes.size()));
         b.Insert(at, sig, std::move(bytes));
@@ -2290,7 +2318,7 @@ struct Editor::Impl {
         }
         if (keys.empty()) return Fail("bad_value", SigText(sig) + ": an empty object sets nothing");
         size_t at = 0;
-        if (!PlaceNew(rt, b, sig, op, &at)) return false;
+        if (!PlaceNew(rt, b, sig, op, &at, true)) return false;
         std::vector<std::string> leftZero;
         size_t found = SmallestLayout(rt, node, b, at, sig, keys, &leftZero);
         if (found == SIZE_MAX) {
@@ -7987,10 +8015,13 @@ const char* OpHelp() {
   {"op":"add-sub","form":F,"sig":"QNAM","value":{"Red":198,"Green":176,"Blue":168}}
       A structure from named values: the smallest layout that has them all,
       values not given left at zero (listed in a warning). With no value nor
-      raw: the smallest layout, all zero (a marker stays empty).
+      raw: the smallest layout, all zero (a marker stays empty); a VMAD: an
+      empty script list (05 00 02 00 00 00), refused for QUST, INFO, PACK,
+      PERK, SCEN (fragments follow: use vmad-add-script).
       At its place in the Creation Kit's order (after the last one of its run,
       and after that item's followers), or "after"/"before":"SIG" ("after" an
-      item: past its followers). Nothing else moves. A list's count follows
+      item: past its followers); with "occurrence":n, the n-th (from 0) SIG
+      (occurrence without after / before: bad_op). Nothing else moves. A list's count follows
       (KSIZ, COCT, SPCT, LLCT, CITC, PRKZ, IDLC, SMQN QNAM, MGEF ESCE in
       DATA.counter_effect_count); one that would not
       fit (LLCT, IDLC: 255) is refused (count_overflow).
