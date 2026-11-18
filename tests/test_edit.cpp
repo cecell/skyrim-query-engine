@@ -19,6 +19,7 @@
 #include "edit/check.h"
 #include "edit/document.h"
 #include "edit/ops.h"
+#include "edit/vmad.h"
 #include "plugin.h"
 
 using namespace skqe;
@@ -6356,6 +6357,8 @@ void TestMapAndTablesStaged() {
     CHECK(d.OutTable("L_english.ILSTRINGS") == Table(2, {}));
 }
 
+#include "test_vmad_ctda.inc"
+
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
@@ -6495,6 +6498,7 @@ int wmain(int argc, wchar_t** argv) {
     TestCheckLeveledCyclesThroughMasters();
     TestCheckFixCodes();
     TestEditorIdOneRule();
+    RunVmadCtdaTests();
     RemoveTestTemp();
     printf("%d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;

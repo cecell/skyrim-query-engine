@@ -4,6 +4,7 @@
 #include <windows.h>
 
 #include "edit/upgrade_le.h"
+#include "edit/vmad.h"
 #include "plugin.h"
 #include "pattern_value.h"
 
@@ -850,6 +851,10 @@ struct Editor::Impl {
 
     // Keep list lengths true after a list changed. A count that would not fit its width is refused.
     bool SyncCounts(const std::string& rt, OwnedBody& b, const Sig& changed) {
+        if (SigIs(changed, "CTDA")) {
+            SyncConditionCounts(rt, b);
+            return true;
+        }
         for (const CountedList& c : kCounted) {
             if (!AppliesTo(c.rt, rt) || !SigIs(changed, c.list)) continue;
             uint64_t n = 0;
@@ -1659,6 +1664,48 @@ struct Editor::Impl {
         return true;
     }
 
+    // CITC counts the conditions (CTDA, each with its CIS1 / CIS2) that follow it, as Bethesda's records hold it (all
+    // records of the five base masters): FACT and MUST have one exactly while they have conditions; SMBN, SMEN and SMQN
+    // always have one, 0 when empty; PACK's belong to procedure branches (top-level conditions have none): counted,
+    // kept at 0, never made or removed here. Other types have none.
+    static bool CitcKeepsZero(const std::string& rt) { return rt == "SMBN" || rt == "SMEN" || rt == "SMQN" || rt == "PACK"; }
+    static bool CitcMadeHere(const std::string& rt) { return rt == "FACT" || rt == "MUST" || rt == "SMBN" || rt == "SMEN" || rt == "SMQN"; }
+    static bool IsConditionSig(const Sig& s) { return SigIs(s, "CTDA") || SigIs(s, "CIS1") || SigIs(s, "CIS2"); }
+    void SyncConditionCounts(const std::string& rt, OwnedBody& b) {
+        if (!CitcMadeHere(rt) && rt != "PACK") return;
+        auto runAfter = [&](size_t i) {
+            uint32_t n = 0;
+            for (size_t j = i; j < b.subs.size() && IsConditionSig(b.subs[j].sig); ++j) n += SigIs(b.subs[j].sig, "CTDA");
+            return n;
+        };
+        bool anyCitc = false;
+        for (size_t i = 0; i < b.subs.size(); ++i) {
+            if (!SigIs(b.subs[i].sig, "CITC")) continue;
+            anyCitc = true;
+            uint32_t n = runAfter(i + 1);
+            if (n == 0 && !CitcKeepsZero(rt)) {
+                b.subs.erase(b.subs.begin() + static_cast<std::ptrdiff_t>(i));
+                --i;
+                continue;
+            }
+            Bytes raw(4);
+            if (b.subs[i].size > 4) raw.assign(b.subs[i].data, b.subs[i].data + b.subs[i].size);
+            for (int k = 0; k < 4; ++k) raw[k] = static_cast<uint8_t>(n >> (8 * k));
+            if (b.subs[i].size < 4 || std::memcmp(raw.data(), b.subs[i].data, b.subs[i].size) != 0 || b.subs[i].size != raw.size())
+                b.Replace(i, std::move(raw));
+        }
+        if (anyCitc || !CitcMadeHere(rt)) return;
+        // No CITC yet: one before the conditions' run.
+        for (size_t i = 0; i < b.subs.size(); ++i) {
+            if (!SigIs(b.subs[i].sig, "CTDA")) continue;
+            uint32_t n = runAfter(i);
+            Bytes raw(4);
+            for (int k = 0; k < 4; ++k) raw[k] = static_cast<uint8_t>(n >> (8 * k));
+            b.Insert(i, MakeSig("CITC"), std::move(raw));
+            return;
+        }
+    }
+
     // --- set ---------------------------------------------------------------
 
     // Bytes for a whole new subrecord from an op's "raw" (hex) or "value".
@@ -1839,6 +1886,9 @@ struct Editor::Impl {
             return true;
         }
         if (!val) return Fail("bad_op", "set needs value (or raw for a whole subrecord)");
+        if (SigIs(fp.sig, "CTDA") && (inner == "type_flags" || inner == "run_on")) {
+            return SetConditionKey(op, formText, fieldText, path, node, rt, b, target, inner, *val, force);
+        }
 
         auto beforeTrace = TraceSubs(rt, node.formVersion(), e.localized_, b.subs, cat);
         const SubTrace& st = beforeTrace[target];
@@ -1907,7 +1957,14 @@ struct Editor::Impl {
         }
         Value input = *asked;
         if (!ResolveInput(*leaf->pattern, &input)) return false;
-        if (!CheckFormTarget(rt, fp.sig, leaf->path, *leaf->pattern, input, *val, force)) return false;
+        std::vector<std::string> conditionTypes;
+        const std::vector<std::string>* allowed = nullptr;
+        if (SigIs(fp.sig, "CTDA")) allowed = ConditionLeafTypes(b.subs[target].data, b.subs[target].size, leaf->path, &conditionTypes);
+        if (!CheckFormTarget(rt, fp.sig, leaf->path, *leaf->pattern, input, *val, force, allowed)) return false;
+        if (allowed && LeafIsFormId(*leaf->pattern)) {
+            int64_t nullCheck;
+            if (input.ToInt(&nullCheck) && nullCheck == 0) Warn(fieldText + ": NULL, the condition names no form here");
+        }
         if (rt == "WRLD" && SigIs(fp.sig, "WNAM") && LeafIsFormId(*leaf->pattern)) {
             int64_t v;
             if (input.ToInt(&v) && v && !CheckWorldParent(stored, static_cast<uint32_t>(v))) return false;
@@ -2324,7 +2381,8 @@ struct Editor::Impl {
     // names no file: what such a FormID means is not decided (the game and the Creation Kit read it as the
     // plugin's own), so it is refused (index_past_masters, as add-item refuses it), unless force writes it as given.
     bool CheckFormTarget(const std::string& rt, const Sig& sig, const std::string& leafPath, const Pattern& leaf,
-                         const Value& input, const Value& asked, bool force = false) {
+                         const Value& input, const Value& asked, bool force = false,
+                         const std::vector<std::string>* allowed = nullptr) {
         if (!LeafIsFormId(leaf)) return true;
         int64_t v;
         if (!input.ToInt(&v) || v == 0) return true;
@@ -2339,7 +2397,8 @@ struct Editor::Impl {
             return true;
         }
         std::string fieldName = rt + "." + SigText(sig) + (leafPath.empty() ? "" : leafPath[0] == '[' ? leafPath : "." + leafPath);
-        return CheckFormExists(stored, FieldItemTypes(rt, sig, leafPath), fieldName, asked.IsString() ? asked.AsString() : JsonOf(asked));
+        return CheckFormExists(stored, allowed ? allowed : FieldItemTypes(rt, sig, leafPath), fieldName,
+                               asked.IsString() ? asked.AsString() : JsonOf(asked));
     }
 
     // A master's file in the data folder, opened once; null when there is no data folder or it can't be read.
@@ -6669,6 +6728,9 @@ struct Editor::Impl {
         return true;
     }
 
+#include "edit/ops_conditions.inc"
+#include "edit/ops_scripts.inc"
+
     bool Dispatch(const Value& op) {
         if (op.kind() != Value::Kind::Map) return Fail("bad_op", "an op is a JSON object");
         const std::string& name = StrOr(op, "op", "");
@@ -6701,6 +6763,9 @@ struct Editor::Impl {
         if (name == "remove-override") return OpRemoveOverride(op);
         if (name == "upgrade-le") return OpUpgradeLe(op);
         if (name == "refresh-header") return OpRefreshHeader(op);
+        if (name == "add-condition") return OpAddCondition(op);
+        if (name == "move-condition") return OpMoveCondition(op);
+        if (name.rfind("vmad-", 0) == 0) return OpVmad(name, op);
         return Fail("unknown_op", "no op named " + name);
     }
 };
@@ -6800,7 +6865,12 @@ bool RefsOfRecord(const Node& record, bool localized, const PatternCatalog& cat,
     for (size_t i = 0; i < parsed.subs.size(); ++i) {
         for (const TraceLeaf& l : traces[i].leaves) {
             if (!l.pattern || !LeafIsFormId(*l.pattern) || l.size != 4) continue;
-            out->push_back({parsed.subs[i].sig, l.path, U32(parsed.subs[i].data + l.offset)});
+            Editor::FormRef r{parsed.subs[i].sig, l.path, U32(parsed.subs[i].data + l.offset)};
+            std::vector<std::string> storage;
+            const std::vector<std::string>* types = Editor::FieldFormTypesIn(SigText(record.sig()), r.sig, r.path, parsed.subs[i].data,
+                                                                              parsed.subs[i].size, &storage, &r.typed);
+            if (r.typed && types) r.types = *types;
+            out->push_back(std::move(r));
         }
     }
     return true;
@@ -6812,6 +6882,17 @@ bool Editor::FormRefsOf(const Node& record, std::vector<FormRef>* out) const {
 }
 
 const std::vector<std::string>* Editor::FieldFormTypes(const std::string& recordType, const Sig& sig, const std::string& path) {
+    return Impl::FieldItemTypes(recordType, sig, path);
+}
+
+const std::vector<std::string>* Editor::FieldFormTypesIn(const std::string& recordType, const Sig& sig, const std::string& path,
+                                                         const uint8_t* data, size_t size, std::vector<std::string>* storage,
+                                                         bool* typed) {
+    *typed = false;
+    if (SigIs(sig, "CTDA") && size >= 32) {
+        *typed = true;
+        return Impl::ConditionLeafTypes(data, size, path, storage);
+    }
     return Impl::FieldItemTypes(recordType, sig, path);
 }
 
@@ -7727,7 +7808,69 @@ const char* OpHelp() {
       CELL. Warnings: a door with XTEL, references here that have it as their
       enable parent. ONAM is not touched.
 )"
-           R"(  {"op":"set-form-version","form":F,"version":43}
+           R"(  {"op":"add-condition","form":F,"condition":{"type_flags":0,"comp_value":1,"func_idx":72,"param1":"Skyrim.esm:000007"}
+                         [,"raw":"<32 bytes hex>"][,"cis1":"text"][,"cis2":"text"]
+                         [,"list":{"after":"QSDT","occurrence":0}|{"before":"NEXT"}|{"condition":n}][,"index":i]}
+      One condition (CTDA) and its CIS1 / CIS2 in one op. type_flags,
+      func_idx and comp_value are needed (comp_value a GLOB with the Use
+      Global bit 0x04); run_on 0, reference 0 and param3 -1 when not given.
+      list names the conditions it joins: those right after the n-th SIG
+      (a stage's QSDT, an objective target's QSTA, a perk entry's PRKC, a
+      package branch's CITC, NEXT for a quest's story manager conditions or a
+      scene phase's), right before it (before NEXT: a quest's dialogue
+      conditions), or the list holding CTDA[n]; no list: the record's only
+      list, or where the Creation Kit writes the first one (several lists:
+      ambiguous_position). index: its place in that list (default last).
+      Checked as set checks a condition: FormID parameters by the function's
+      parameter types (wrong_type; a master's form without --data: a
+      warning), a run-on reference a placed reference, a global a GLOB, the
+      operator 0 to 5, run on 0 to 7; CIS1 / CIS2 only where the function takes
+      text (force). CITC follows.
+  {"op":"move-condition","form":F,"condition":n,"to":i|"up"|"down"}
+      CTDA[n] with its CIS1 / CIS2 to another place in its own list.
+  Conditions: set CTDA[n].type_flags changing the Use Global bit needs the
+      new comparison value in the same op ("comp_value": a GLOB, or a number),
+      unless it is zero (force zeroes it); set CTDA[n].run_on clears the
+      reference when the new run on has none, and needs "reference" (a placed
+      reference for Reference, the index for Quest Alias, Package Data, Event
+      Data) when it has one. CITC counts the conditions after it: FACT and MUST
+      have one only while they have conditions, SMBN, SMEN and SMQN always
+      (0 when empty), a PACK branch's is kept.
+  Scripts (VMAD), versions 4 and 5, object formats 1 and 2 (others refused;
+  a VMAD that would not write back to its own bytes: vmad_opaque):
+  {"op":"vmad-add-script","form":F,"script":"MyScript"[,"flags":"Inherited"][,"at":i][,"alias":id]}
+      A record without VMAD gets one (version 5, object format 2; scripts
+      only, no fragment section). Names: letters, digits and _, unique in
+      their list (case does not count); force accepts other text.
+  {"op":"vmad-set-script","form":F,"script":name|i[,"name":"New"][,"flags":"Local"][,"alias":id]}
+      Rename (the name rules above) or change the flags of a script.
+  {"op":"vmad-remove-script"|"vmad-move-script","form":F,"script":name|i[,"to":i|"up"|"down"][,"alias":id]}
+  {"op":"vmad-add-property","form":F,"script":S,"property":"P","type":"Int32","value":5[,"status":"Removed"][,"at":i]}
+      Types: Object ("Owner.esm:XXXXXX", "" NULL, or {"form":..,"alias":n}:
+      an alias names a quest that has it), String (Windows-1252 text, up to
+      65,535 bytes), Int32, Float (a number or "raw:XXXXXXXX"), Bool (true /
+      false), and "Array of" each (a list; not in version 4). Skyrim has no
+      struct properties.
+  {"op":"vmad-remove-property"|"vmad-move-property","form":F,"script":S,"property":P[,"to":..]}
+  {"op":"vmad-set-property","form":F,"script":S,"property":P[,"value":..][,"type":..][,"name":..][,"status":..]}
+      A new type needs its value in the same op.
+  {"op":"vmad-array-add","form":F,"script":S,"property":P,"value":v[,"at":i]}
+  {"op":"vmad-array-remove"|"vmad-array-set"|"vmad-array-move","form":F,"script":S,"property":P,"index":i[,"value":v][,"to":..]}
+  {"op":"vmad-add-fragment"|"vmad-remove-fragment","form":F,...[,"fragment":"Fragment_0"][,"file":"TIF__..."][,"script":..]}
+      INFO, PACK, SCEN: "event":"OnBegin" / "OnEnd" (PACK also "OnChange"):
+      flag and entry together, entries in flag order. SCEN phase: "phase":n,
+      "event":"OnStart" / "OnCompletion" (or "Action"). PERK: "index" (a PRKE
+      entry). QUST: "stage", "log" (default 0). The stage, phase or entry must
+      exist (force); one of each only. A new section needs "file"; an entry
+      names that file unless "script" says otherwise. The section emptied by
+      a remove stays unless "dropEmpty":true.
+  {"op":"vmad-set-fragment-file","form":F,"file":"TIF__..."}
+      The fragment section's file name; the entries keep the script names
+      they hold.
+  {"op":"vmad-add-alias"|"vmad-remove-alias","form":QUST,"alias":id}
+      A quest's alias script entry (the alias must exist; version and format
+      the VMAD's). Script and property ops take "alias" to work on its scripts.
+  {"op":"set-form-version","form":F,"version":43}
       The record header's form version only, for tests; the body is not converted.
   {"op":"set-header","author":"..","description":"..","version":1.71,"esm":true,"esl":true,"nextObjectId":"0x000900"}
       esm/esl: true sets the flag, false clears it. esl:true is refused while an

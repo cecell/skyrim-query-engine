@@ -366,8 +366,10 @@ skqeedit tree X.esp                                    groups and record headers
 Ops: `set`, `add-sub`, `remove-sub`, `add-item`, `remove-item`, `add-record`,
 `copy-as-override`, `copy-as-new`, `duplicate`, `change-formid`, `delete-record`, `remove-override`, `add-master`,
 `remove-master`, `clean-masters`, `sort-masters`, `set-flags`, `move-ref`, `set-header`, `refresh-header`, `rebuild-onam`,
-`apply-map`, `compact-light`, `renumber`, `upgrade-le`, `localize`,
-`delocalize`. They
+`apply-map`, `compact-light`, `renumber`, `upgrade-le`, `localize`, `delocalize`, `add-condition`, `move-condition`, and the script ops
+`vmad-add-script`, `vmad-set-script`, `vmad-remove-script`, `vmad-move-script`, `vmad-add-property`, `vmad-remove-property`,
+`vmad-move-property`, `vmad-set-property`, `vmad-array-add`, `vmad-array-remove`, `vmad-array-set`, `vmad-array-move`,
+`vmad-add-fragment`, `vmad-remove-fragment`, `vmad-set-fragment-file`, `vmad-add-alias`, `vmad-remove-alias`. They
 are JSON objects, so a script, the CLI and a later UI share one path (`Editor::Apply`
 in `src/edit/ops.h`, with undo, redo and structured results).
 
@@ -402,6 +404,18 @@ in `src/edit/ops.h`, with undo, redo and structured results).
   (`"position":[x,y,z]`, in the reference's world or `"world"`). FormID and fields stay, block and sub-block groups
   are made, emptied ones go; a master's cell is copied first. A persistent reference in a world stays in the
   persistent cell.
+- **Conditions:** `add-condition` builds a condition with its `CIS1` / `CIS2` in one op, in the list it names (the
+  conditions after a stage's `QSDT`, an objective target's `QSTA`, a perk entry's `PRKC`, a package branch's `CITC`,
+  after or before `NEXT`...), at any place in it; `move-condition` reorders a list. FormID parameters take the record
+  types of the function's parameter (`src/edit/ctda_param_types.inc`, from UESP's function data; checked against
+  every condition of the five base masters), a run-on reference a placed reference, a global comparison a `GLOB`.
+  A change of the Use Global bit or of run on carries the value it changes with it, or is refused. `CITC` follows as
+  in Bethesda's records: `FACT` and `MUST` have it only while they have conditions, `SMBN`, `SMEN` and `SMQN` always.
+- **Scripts:** the `vmad-*` ops add, remove and move scripts and properties (every type, arrays included), set a
+  property's value, type, name or status, edit array elements, add and remove fragments of `INFO`, `PACK`, `PERK`,
+  `QUST` and `SCEN` with their flags and counts in step, and a quest's alias entries. The VMAD is read into a
+  structure that writes back to its own bytes (checked on the 233,651 VMADs of 23,000 plugins), so what an op
+  doesn't touch stays byte for byte, unknown bytes included. Nothing is sorted.
 - **`add-item`** takes only real FormID lists, and only a record that exists (this plugin's, or a master's
   read from `--data`) and, where the list's kind is known, of that kind (`KWDA`: `KYWD`).
 - **`copy-as-override`** brings the group chain and parent records, keeps the stored
@@ -623,7 +637,7 @@ than what was written; **note**, harmless (or nothing known to read it).
 | `PARTIAL_FORM` | warning | record flag 0x4000 on a `CELL`, `WRLD` or `DIAL` (the types it is Partial Form on): the CK reads none of the override's fields | |
 | `UNNAMED_RECORD_FLAG` | note | record flag 0x4000 on any other type, where it has no name | |
 | `INVALID_REF` | warning | a FormID that names no record: in this plugin, or (with the masters' files) in its owner or a later master; Skyrim.esm's object IDs below 0x800 (the engine's own forms) are not looked for | |
-| `WRONG_TYPE` | warning | a FormID naming a record of a type its field doesn't hold, where that is known (the table `set` and `add-item` check against) | |
+| `WRONG_TYPE` | warning | a FormID naming a record of a type its field doesn't hold, where that is known (the table `set` and `add-item` check against; a condition's parameters by its function, its run-on reference a placed reference, a global comparison value a GLOB, as `set` and `add-condition` check them) | |
 | `LEVELED_CYCLE` | error | leveled lists (`LVLI`, `LVLN`, `LVSP`) that reach themselves through their entries, within the plugin or, with the masters' files, through the masters' lists; one finding per cycle with the chain | |
 | `CK_CRASH_FIELD` | error | a field signature the Creation Kit crashes on when it loads it there (`XPPA` on cells and placed projectiles, `XAPR` on cells, `PACK` `PKDD`, `PKPT`, `PKE2` with `PKFD`) | |
 | `PERSISTENT_GROUP_NOT_FLAGGED` | warning | a reference in a cell's persistent group without the Persistent flag | |

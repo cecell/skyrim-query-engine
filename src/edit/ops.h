@@ -171,11 +171,21 @@ public:
         Sig sig{};
         std::string path;
         uint32_t value = 0;
+        // The record types this value may name, read from the field's own bytes (a condition's parameters by its
+        // function): set when `typed`, else FieldFormTypes(record type, sig, path) applies. Empty: any type.
+        bool typed = false;
+        std::vector<std::string> types;
     };
     bool FormRefsOf(const Node& record, std::vector<FormRef>* out) const;
     // The record types a FormID field may hold where that is known (the table set, add-sub and add-item check
     // against); null when any type is taken.
     static const std::vector<std::string>* FieldFormTypes(const std::string& recordType, const Sig& sig, const std::string& path);
+    // The same for a value of one subrecord given its bytes: a condition's (CTDA) parameters take the types its
+    // function names, its run-on reference a placed reference, a global comparison value a GLOB (the table set and
+    // add-condition check against). `typed` is false when the bytes don't decide it (FieldFormTypes applies).
+    static const std::vector<std::string>* FieldFormTypesIn(const std::string& recordType, const Sig& sig, const std::string& path,
+                                                            const uint8_t* data, size_t size, std::vector<std::string>* storage,
+                                                            bool* typed);
     // The record type of the form a stored FormID names: this plugin's own, or a master's read from the data folder
     // (SetDataFolder). 1 found, 0 no such record, -1 can't tell (no data folder, or a master's file can't be read).
     // Not thread safe (masters' files are opened on first use).

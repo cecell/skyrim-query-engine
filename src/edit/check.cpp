@@ -198,7 +198,8 @@ struct Checker {
                                 "the reference names no form: the game and the Creation Kit read it as none", ""));
             return;
         }
-        const std::vector<std::string>* allowed = Editor::FieldFormTypes(rt, r.sig, r.path);
+        const std::vector<std::string>* allowed =
+            r.typed ? (r.types.empty() ? nullptr : &r.types) : Editor::FieldFormTypes(rt, r.sig, r.path);
         if (!allowed || std::find(allowed->begin(), allowed->end(), type) != allowed->end()) return;
         std::string list;
         for (const auto& t : *allowed) list += (list.empty() ? "" : " or ") + t;
