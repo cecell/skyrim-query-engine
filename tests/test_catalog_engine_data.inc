@@ -115,7 +115,43 @@ void TestBool32Uint64Fields() {
     CHECK(got == "4294971392");
 }
 
+// Display transforms: values as stored, as the CK shows them only when asked for.
+void TestDisplayFields() {
+    auto shown = [](const Bytes& file, const char* sig, bool display) {
+        std::string err;
+        auto p = Plugin::FromMemory(file.data(), file.size(), "Test.esp", g_catalog, &err);
+        if (!p) return std::string();
+        p->SetDisplay(display);
+        const Record* r = p->Find(0x01000800);
+        if (r)
+            for (const auto& f : p->Fields(*r))
+                if (f.sig == sig) return ListJson(f.value);
+        return std::string();
+    };
+    Bytes xprm = Join({F32Bytes(1.5f), F32Bytes(2), F32Bytes(3), Bytes(12, 0), F32Bytes(0), U32Bytes(3)});
+    Bytes refr = OneOf("REFR", {{"NAME", U32Bytes(0)}, {"XPRM", xprm}});
+    CHECK(shown(refr, "XPRM", false).find(R"("bounds_x":1.5,"bounds_y":2.0,"bounds_z":3.0)") != std::string::npos);
+    CHECK(shown(refr, "XPRM", true).find(R"("bounds_x":3.0,"bounds_y":2.0,"bounds_z":6.0)") != std::string::npos);  // a plane: x and z
+    Bytes smqn = OneOf("SMQN", {{"RNAM", F32Bytes(48)}});
+    CHECK(shown(smqn, "RNAM", false) == "48.0" && shown(smqn, "RNAM", true) == "2.0");
+    {
+        // A layout for rebuilding never takes the display.
+        std::string err;
+        auto p = Plugin::FromMemory(smqn.data(), smqn.size(), "Test.esp", g_catalog, &err);
+        p->SetDisplay(true);
+        RecordLayout layout;
+        const FormIdCanon canon = [](uint32_t) { return true; };
+        auto fs = p->Fields(*p->Find(0x01000800), nullptr, nullptr, &layout, &canon);
+        CHECK(fs.size() == 1 && ListJson(fs[0].value) == "48.0");
+    }
+    // The transform reaches the schema (build-db's st_columns.disp_transform).
+    const Pattern* tnam = g_catalog.Find("IMGS", "TNAM");
+    Shape s = tnam ? ShapeOf(*tnam) : Shape();
+    CHECK(s.fields.size() == 4 && s.fields[0].second.disp.empty() && s.fields[1].second.disp == "x255");
+}
+
 void RunCatalogEngineDataTests() {
+    TestDisplayFields();
     TestPackedFields();
     TestContextFields();
     TestBool32Uint64Fields();
