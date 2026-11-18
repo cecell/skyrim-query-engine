@@ -365,7 +365,7 @@ skqeedit ops                                           the ops and their argumen
 
 Ops: `set`, `add-sub`, `remove-sub`, `add-item`, `remove-item`, `add-record`,
 `copy-as-override`, `delete-record`, `add-master`, `remove-master`, `clean-masters`, `sort-masters`, `set-flags`,
-`set-header`, `rebuild-onam`, `apply-map`. They
+`move-ref`, `set-header`, `rebuild-onam`, `apply-map`. They
 are JSON objects, so a script, the CLI and a later UI share one path (`Editor::Apply`
 in `src/edit/ops.h`, with undo, redo and structured results).
 
@@ -388,6 +388,19 @@ in `src/edit/ops.h`, with undo, redo and structured results).
   the CK's machine code), a new list item after the last one of its run; nothing already there moves. A list's
   count and followers come along (`KSIZ`, `COCT`, `SPCT`, `LLCT`, `PRKZ`, `IDLC`, `CNTO`+`COED`, `CTDA`+`CIS1`,
   an effect's `EFIT` and conditions, a furniture marker's parts...); a count that would overflow is refused.
+- **Cells, worlds and references stay where the game looks for them.** A world has one cell per grid and one
+  persistent cell, written before its blocks; `add-record` refuses a second (`cell_exists`, `persistent_cell_exists`),
+  looking in the masters' files too with `--data`. A persistent reference in a world lives in the world's persistent
+  cell, a temporary one in the grid cell its position lies in: `set-flags` Persistent moves it there (the persistent
+  cell is this plugin's, the masters' copied, or a new one; a grid cell this plugin's or the masters' copied, else
+  `no_cell`), `add-record` places it there, and a reference added to the persistent cell is persistent. `LAND` and
+  `NAVM` are never persistent. A cell's interior bit and a grid cell's `XCLC` grid say where it sits, so `set`,
+  `add-sub` and `remove-sub` don't change them (`cell_placement`), and `set-flags` doesn't flip a `CELL`'s Persistent
+  bit. A reference's base (`NAME`), a world's parent (`WNAM`, never a loop) and `XEZN` take only their kinds.
+- **`move-ref`** moves a placed reference to another cell: one named (`"cell"`), or the one holding a new position
+  (`"position":[x,y,z]`, in the reference's world or `"world"`). FormID and fields stay, block and sub-block groups
+  are made, emptied ones go; a master's cell is copied first. A persistent reference in a world stays in the
+  persistent cell.
 - **`add-item`** takes only real FormID lists, and only a record that exists (this plugin's, or a master's
   read from `--data`) and, where the list's kind is known, of that kind (`KWDA`: `KYWD`).
 - **`copy-as-override`** brings the group chain and parent records, keeps the stored
@@ -429,8 +442,11 @@ in `src/edit/ops.h`, with undo, redo and structured results).
   op unless forced.
 - **The header stays as it was** except what the op is about: `HEDR` version is never
   raised unasked, the count and next object ID change only on structural ops, `ONAM` and
-  `INCC` follow only where the plugin keeps them. `ONAM` lists the overrides of temporary placed references (`REFR`
-  and `ACHR` alike), `LAND` and `NAVM`, sorted; `rebuild-onam` makes it again from the records. `set-header`
+  `INCC` follow only where the plugin keeps them (`ONAM` also in any `.esm` or `.esl`). `ONAM` lists the overrides of
+  temporary placed references (`REFR` and `ACHR` alike), `LAND` and `NAVM`; an entry is found wherever it is and the
+  list keeps its order (a new one is sorted in when the list is sorted, else appended); `rebuild-onam` makes it again
+  from the records, sorted. A new record's object ID comes from the low 24 bits of `HEDR`'s next object ID, whose
+  high byte is kept (the Bethesda masters store FF there). `set-header`
   takes `author`, `description` (no NUL inside), `version` (1.71, 1.70 or 0.94; 1.70 refused while an own object ID
   or a reference into a master other than Skyrim.esm is below 0x800, and no conversion to or from 0.94), `esm`,
   `esl` and `nextObjectId` (not at or below an object ID in use unless forced); any other key is refused.
