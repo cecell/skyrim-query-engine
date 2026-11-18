@@ -1533,8 +1533,14 @@ struct Editor::Impl {
             if (!FindUnique(parentText, Value::Map(), &wp, &wrld)) return false;
             if (TypeOf(*doc.At(wp)) != "WRLD") return Fail("bad_parent", parentText + " is not a WRLD");
             Path kids = OwnedGroup(wp, 1, wrld);
-            if (flags & 0x400 && BoolOr(op, "persistentCell", false)) {
-                *group = kids;  // a world's persistent cell sits directly under it
+            if (BoolOr(op, "persistentCell", false)) {
+                // A world has one persistent cell, directly under it.
+                for (const auto& c : doc.At(kids)->children) {
+                    if (!c->isGroup && TypeOf(*c) == "CELL") {
+                        return Fail("persistent_cell_exists", parentText + " already has its persistent cell " + FormKey(c->formId()));
+                    }
+                }
+                *group = kids;
                 return true;
             }
             const Value* grid = op.Find("grid");
@@ -1557,6 +1563,23 @@ struct Editor::Impl {
             if (parentText.empty()) return Fail("bad_op", t + " needs parent, its CELL");
             if (!FindUnique(parentText, Value::Map(), &cp, &cell)) return false;
             if (TypeOf(*doc.At(cp)) != "CELL") return Fail("bad_parent", parentText + " is not a CELL");
+            if (t == "LAND") {
+                // Landscape belongs to an exterior cell, one per cell.
+                std::vector<const Node*> chain;
+                doc.At(cp, &chain);
+                if (chain.size() >= 2 && chain[chain.size() - 2]->isGroup && chain[chain.size() - 2]->groupType() == 3) {
+                    return Fail("bad_parent", parentText + " is an interior cell: interior cells have no LAND");
+                }
+                const Node& up = *doc.At(Path(cp.begin(), cp.end() - 1));
+                size_t k = cp.back() + 1;
+                if (k < up.children.size() && up.children[k]->isGroup && up.children[k]->groupType() == 6 && up.children[k]->groupLabel() == cell) {
+                    for (const auto& g : up.children[k]->children) {
+                        if (!g->isGroup) continue;
+                        for (const auto& r : g->children)
+                            if (!r->isGroup && TypeOf(*r) == "LAND") return Fail("already_here", parentText + " already has its LAND " + FormKey(r->formId()));
+                    }
+                }
+            }
             Path kids = OwnedGroup(cp, 6, cell);
             uint32_t kind = (IsPlacedType(t) && (flags & 0x400)) ? 8 : 9;
             *group = ChildGroup(kids, kind, cell);
@@ -1589,6 +1612,8 @@ struct Editor::Impl {
             flags = static_cast<uint32_t>(v);
         }
         if (flags & (kFlagCompressed | kFlagDeleted)) return Fail("bad_op", "a new record is neither compressed nor deleted");
+        const bool persistentCell = t == "CELL" && BoolOr(op, "persistentCell", false);
+        if (persistentCell) flags |= 0x400;  // what makes it the world's persistent cell
         // An ID: the one asked for, or the next free one at or above 0x800.
         const auto& index = doc.Index();
         std::set<uint32_t> used;
@@ -1641,6 +1666,26 @@ struct Editor::Impl {
             if (subs->kind() != Value::Kind::List) return Fail("bad_op", "subs must be a list");
             for (const auto& spec : subs->Items())
                 if (!addSub(spec)) return false;
+        }
+        // An exterior cell's XCLC holds its grid, the same one its block groups are labelled with.
+        if (t == "CELL" && !StrOr(op, "parent", "").empty() && !persistentCell) {
+            const Value* grid = op.Find("grid");
+            int64_t x = 0, y = 0;
+            if (grid && grid->kind() == Value::Kind::List && grid->Items().size() == 2 && grid->Items()[0].ToInt(&x) && grid->Items()[1].ToInt(&y)) {
+                size_t at = FindSub(b, "XCLC");
+                if (at == SIZE_MAX) {
+                    Bytes xclc(12, 0);
+                    PutU32(xclc.data(), static_cast<uint32_t>(x));
+                    PutU32(xclc.data() + 4, static_cast<uint32_t>(y));
+                    Value spec = Value::Map();
+                    spec.Set("sig", Value::Str("XCLC"));
+                    spec.Set("raw", Value::Str(HexOf(xclc.data(), xclc.size())));
+                    if (!addSub(spec)) return false;
+                } else if (b.subs[at].size < 8 || static_cast<int32_t>(U32(b.subs[at].data)) != x ||
+                           static_cast<int32_t>(U32(b.subs[at].data + 4)) != y) {
+                    return Fail("bad_op", "XCLC and grid name different cells");
+                }
+            }
         }
 
         auto rec = std::make_shared<Node>();

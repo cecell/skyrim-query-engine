@@ -1706,6 +1706,33 @@ void TestPersistentRegroup() {
     CHECK(!GroupsOf(h.Out(), 0x01000802).empty() && GroupsOf(h.Out(), 0x01000802)[0].first == 9);
 }
 
+void TestExteriorCells() {
+    Fixture f(Tes4WithSkyrim());
+    CHECK(f.ed->Apply(Op(R"({"op":"add-record","type":"WRLD","edid":"World"})")).ok);  // 000801
+    // An exterior cell's XCLC holds its grid.
+    OpResult r = f.ed->Apply(Op(R"({"op":"add-record","type":"CELL","edid":"Ext","parent":"Test.esp:000801","grid":[3,-2]})"));
+    CHECK(r.ok);  // 000802
+    CHECK(BytesOf(f.Out(), 0x01000802, "XCLC") == Join({U32Bytes(3), U32Bytes(0xFFFFFFFE), U32Bytes(0)}));
+    r = f.ed->Apply(Op(R"({"op":"add-record","type":"CELL","parent":"Test.esp:000801","grid":[1,1],"subs":[{"sig":"XCLC","raw":"020000000100000000000000"}]})"));
+    CHECK(!r.ok && r.code == "bad_op");
+    // One persistent cell per world.
+    r = f.ed->Apply(Op(R"({"op":"add-record","type":"CELL","edid":"P1","parent":"Test.esp:000801","persistentCell":true})"));
+    CHECK(r.ok);  // 000803
+    CHECK((FlagsOf(f.Out(), 0x01000803) & 0x400) != 0);
+    CHECK(BytesOf(f.Out(), 0x01000803, "XCLC").empty());
+    r = f.ed->Apply(Op(R"({"op":"add-record","type":"CELL","edid":"P2","parent":"Test.esp:000801","persistentCell":true})"));
+    CHECK(!r.ok && r.code == "persistent_cell_exists");
+    // One LAND per exterior cell.
+    r = f.ed->Apply(Op(R"({"op":"add-record","type":"LAND","parent":"Test.esp:000802"})"));
+    CHECK(r.ok);
+    r = f.ed->Apply(Op(R"({"op":"add-record","type":"LAND","parent":"Test.esp:000802"})"));
+    CHECK(!r.ok && r.code == "already_here");
+    // None in an interior cell.
+    Fixture g(SamplePlugin());
+    r = g.ed->Apply(Op(R"({"op":"add-record","type":"LAND","parent":"Test.esp:000801"})"));
+    CHECK(!r.ok && r.code == "bad_parent");
+}
+
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
@@ -1759,6 +1786,7 @@ int wmain(int argc, wchar_t** argv) {
     TestAddItemRefusals();
     TestBlockOrder();
     TestPersistentRegroup();
+    TestExteriorCells();
     printf("%d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;
 }
