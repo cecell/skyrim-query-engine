@@ -4364,7 +4364,7 @@ struct Editor::Impl {
 
     // `dir`: the folder with the masters' files, for placing it by the load order rules. atEnd appends without
     // reading anything (checks and tests only: it can break those rules).
-    bool AddMaster(const std::string& name, bool force, const std::wstring& dir, bool atEnd) {
+    bool AddMaster(const std::string& name, bool force, const std::wstring& dir, bool atEnd, bool fileSize = false) {
         if (name.empty()) return Fail("bad_op", "add-master needs name");
         for (const auto& m : e.masters_) {
             if (Lower(m) == Lower(name)) {
@@ -4431,7 +4431,22 @@ struct Editor::Impl {
                 Bytes nameBytes(name.begin(), name.end());
                 nameBytes.push_back(0);
                 b.Insert(at, MakeSig("MAST"), std::move(nameBytes));
-                b.Insert(at + 1, MakeSig("DATA"), Bytes(8, 0));  // what shipped files hold
+                // 0: what shipped files hold; with fileSize, the master's file size (as an older Creation Kit wrote it).
+                Bytes size(8, 0);
+                if (fileSize && !dir.empty()) {
+                    int n = MultiByteToWideChar(CP_UTF8, 0, name.c_str(), -1, nullptr, 0);
+                    std::wstring w(static_cast<size_t>(std::max(n - 1, 0)), L'\0');
+                    MultiByteToWideChar(CP_UTF8, 0, name.c_str(), -1, w.data(), n);
+                    std::wstring file = dir;
+                    if (!file.empty() && file.back() != L'\\' && file.back() != L'/') file += L'\\';
+                    file += w;
+                    WIN32_FILE_ATTRIBUTE_DATA fa{};
+                    if (GetFileAttributesExW(file.c_str(), GetFileExInfoStandard, &fa)) {
+                        uint64_t s = (static_cast<uint64_t>(fa.nFileSizeHigh) << 32) | fa.nFileSizeLow;
+                        for (int k = 0; k < 8; ++k) size[k] = static_cast<uint8_t>(s >> (8 * k));
+                    }
+                }
+                b.Insert(at + 1, MakeSig("DATA"), std::move(size));
                 return true;
             })) {
             return false;
@@ -4927,7 +4942,7 @@ struct Editor::Impl {
     bool OpAddMaster(const Value& op) {
         const std::string& at = StrOr(op, "at", "");
         if (!at.empty() && at != "end") return Fail("bad_op", "at is \"end\" or left out");
-        return AddMaster(StrOr(op, "name", ""), BoolOr(op, "force", false), DataDir(op), at == "end");
+        return AddMaster(StrOr(op, "name", ""), BoolOr(op, "force", false), DataDir(op), at == "end", BoolOr(op, "fileSize", false));
     }
 
     // --- copy-as-override --------------------------------------------------
@@ -8805,7 +8820,7 @@ const char* OpHelp() {
       overrides leave ONAM, and its own records go only while nothing outside
       the group points at them (referenced, with referencedBy; force removes
       them anyway).
-  {"op":"add-master","name":"Other.esm"[,"data":"<folder>"][,"at":"end"]}
+  {"op":"add-master","name":"Other.esm"[,"data":"<folder>"][,"at":"end"][,"fileSize":true]}
       Placed by the load order rules, from the masters' own files in data (or
       --data): every .esm, .esl or ESM-flagged plugin before every .esp without
       the ESM flag (the ESL flag alone doesn't count), and every master before the
@@ -8816,7 +8831,8 @@ const char* OpHelp() {
       reading anything (for checks; it can break those rules). The indexes from
       its position up move, so every FormID pointing at them is rewritten; values
       that look like FormIDs of this plugin the catalog doesn't mark are listed in
-      possibleMisses and refuse the op unless force.
+      possibleMisses and refuse the op unless force. The master's DATA holds 0
+      (as shipped plugins do); fileSize: its file's size in data.
       Refused: a plugin of the masters group (.esm, .esl or ESM-flagged) taking
       an .esp without the ESM flag as a master (not_a_master); a HEDR 0.94
       target (le_format); a master that has this plugin, or a master of its

@@ -389,6 +389,13 @@ in `src/edit/ops.h`, with undo, redo and structured results).
   count) that gives that data another layout, a field whose catalog layout is an open question (`data/catalog_open.csv`),
   object IDs a light plugin or a `HEDR` below 1.71 can't hold. `force` accepts the ones that can be accepted. `"raw":"<hex>"` replaces a whole
   subrecord with no catalog involved.
+- **A new plugin from nothing (`new-plugin`):** `skqeedit new-plugin X.esp [--version 1.70] [--master Skyrim.esm]..
+  [--esm] [--esl] [--localized] [--author T] [--description T] [--data <folder>] [--load-order plugins.txt]` writes
+  the header the Creation Kit writes for an empty plugin: `TES4` at form version 44, `HEDR` 1.71 (or 1.70) with record
+  count 0 and next object ID 0x800 (0x001 for a light plugin with `HEDR` 1.71 and a master), `CNAM` / `SNAM` when
+  given (UTF-8), the masters, `INTV` 1. Masters go through `add-master`: with `--data` placed by the load order rules
+  and each `DATA` holding the master's file size, else in the order given with `DATA` 0. An existing file is kept
+  unless `--overwrite` (or `--force`).
 - **One layout per write:** some fields have two layouts by form version under the same names (a perk's quest stage
   is one byte below form version 43 and two from 43 on; an effect's magnitude a whole number below 22 and a float from
   22 on). Reading, either serves. Writing (`set` by name, `add-sub` with values, every op that encodes a named value),

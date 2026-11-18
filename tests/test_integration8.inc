@@ -451,7 +451,66 @@ void TestWriteUsesOwnLayout() {
     }
 }
 
+// new-plugin: every combination of version, flags and masters gives a plugin that check, selfcheck and roundtrip pass
+// with nothing to say, with the header the Creation Kit writes for an empty plugin.
+void TestNewPlugin() {
+    auto temp = TestTemp() / L"skqeedit_i8_new";
+    std::error_code ec;
+    std::filesystem::remove_all(temp, ec);
+    std::filesystem::create_directories(temp / L"Data");
+    Bytes skyrim = TrueCount(Join({Rec("TES4", 1, 0, Join({Sub("HEDR", Hedr(1.71f, 0, 0x800)), Sub("INTV", U32Bytes(1))}))}));
+    WriteBytes(temp / L"Data" / L"Skyrim.esm", skyrim);
+    WriteBytes(temp / L"Data" / L"Update.esm", TrueCount(Join({Rec("TES4", 1, 0, Join({Sub("HEDR", Hedr(1.71f, 0, 0x800)), Sub("MAST", Str("Skyrim.esm")),
+                                                                                          Sub("DATA", Bytes(8, 0)), Sub("INTV", U32Bytes(1))}))})));
+    int n = 0;
+    for (int version = 0; version < 2; ++version)
+        for (int flags = 0; flags < 8; ++flags)
+            for (int masters = 0; masters < 2; ++masters) {
+                const bool esm = flags & 1, esl = flags & 2, loc = flags & 4;
+                std::wstring name = L"N" + std::to_wstring(n++) + (esm ? L".esm" : L".esp");
+                std::wstring args = L"new-plugin " + Q(temp / name) + (version ? L" --version 1.70" : L"") + (esm ? L" --esm" : L"") + (esl ? L" --esl" : L"") +
+                                    (loc ? L" --localized" : L"") + (masters ? L" --master Skyrim.esm" : L"") + L" --author \"Café\" --description D";
+                Value v = RunJson(args);
+                CHECK(OkOf(v));
+                Bytes out = ReadBytes(temp / name);
+                std::string nm(name.begin(), name.end());
+                // Only what an empty plugin always gets: its master is not used yet, and 1.70 is noted (a CK save
+                // writes 1.71). No error, no warning.
+                CheckReport c = CheckOf(out, nm.c_str(), (temp / L"Data").wstring());
+                size_t other = 0;
+                for (const auto& f : c.findings) {
+                    if ((f.code == "MASTER_UNUSED" && masters) || (f.code == "HEDR_170" && version)) continue;
+                    ++other;
+                    printf("new-plugin %s: %s %s\n", nm.c_str(), f.code.c_str(), f.what.c_str());
+                }
+                CHECK(other == 0);
+                SelfCheck sc = RunSelfCheck((temp / name).wstring(), g_catalog);
+                CHECK(sc.refused.empty() && sc.traceDiffers == 0 && sc.tableProblem.empty());
+                RoundTripResult rt = RoundTrip((temp / name).wstring(), RoundTripOptions{});
+                CHECK(rt.opened && rt.l0 && rt.l1 && rt.l2 && rt.hedrCountMatches);
+                // The Creation Kit's header: TES4 form version 44, HEDR first, INTV 1, the author as UTF-8.
+                CHECK(out.size() > 24 && out[20] == 44 && std::string(out.begin() + 24, out.begin() + 28) == "HEDR");
+                CHECK(Tes4Sub(out, "INTV") == U32Bytes(1) && Tes4Sub(out, "CNAM") == Bytes({'C', 'a', 'f', 0xC3, 0xA9, 0}));
+                std::string err;
+                auto p = Plugin::FromMemory(out.data(), out.size(), nm, g_catalog, &err);
+                CHECK(p && p->info().nextObjectId == (esl && !version && masters ? 0x001u : 0x800u));
+            }
+    // An existing file is kept unless --overwrite; masters with --data are placed by the load order rules and DATA
+    // holds the file's size.
+    CHECK(RunTool(L"new-plugin " + Q(temp / L"N0.esp")) != 0);
+    Value v = RunJson(L"new-plugin " + Q(temp / L"M.esp") + L" --master Update.esm --master Skyrim.esm --data " + Q(temp / L"Data"));
+    CHECK(OkOf(v));
+    Bytes m = ReadBytes(temp / L"M.esp");
+    std::string err;
+    auto p = Plugin::FromMemory(m.data(), m.size(), "M.esp", g_catalog, &err);
+    CHECK(p && p->masters().size() == 2 && p->masters()[0] == "Skyrim.esm" && p->masters()[1] == "Update.esm");
+    CHECK(Tes4Sub(m, "DATA") == Join({U32Bytes(static_cast<uint32_t>(skyrim.size())), U32Bytes(0)}));
+    CHECK(RunTool(L"new-plugin " + Q(temp / L"M.esp") + L" --overwrite") == 0);
+    std::filesystem::remove_all(temp, ec);
+}
+
 void RunIntegration8Tests() {
+    TestNewPlugin();
     TestWriteUsesOwnLayout();
     TestLightNextObjectId();
     TestCheckNextPastDangling();

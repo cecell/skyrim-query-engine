@@ -19,6 +19,7 @@
 #include "edit/check.h"
 #include "edit/document.h"
 #include "edit/ops.h"
+#include "edit/roundtrip.h"
 #include "edit/vmad.h"
 #include "itm.h"
 #include "plugin.h"

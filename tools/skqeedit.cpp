@@ -1503,6 +1503,115 @@ int CmdOneOp(const std::wstring& opName, const std::vector<std::wstring>& args) 
     return RunOps(plugin, {op}, o);
 }
 
+// skqeedit new-plugin <file>: a new, empty plugin with a header as the Creation Kit writes one: TES4 at form version
+// 44, HEDR (1.71, or 1.70 with --version 1.70; record count 0; next object ID 0x800, or 0x001 for a light plugin with
+// HEDR 1.71 and a master), CNAM / SNAM when given (UTF-8), the masters with their DATA, INTV 1. Flags: --esm, --esl,
+// --localized. Masters (--master, repeatable) are added by add-master: placed by the load order rules from their files
+// with --data (DATA then holds each file's size), else in the order given. An existing file is kept unless --overwrite
+// (or --force).
+int CmdNewPlugin(const std::vector<std::wstring>& args) {
+    OutputArgs o;
+    std::vector<std::string> masters;
+    std::string author, description;
+    bool haveAuthor = false, haveDescription = false, esm = false, esl = false, localized = false;
+    float version = 1.71f;
+    for (size_t i = 0; i < args.size(); ++i) {
+        const std::wstring& a = args[i];
+        if (a == L"--master" && i + 1 < args.size()) masters.push_back(Narrow(args[++i]));
+        else if (a == L"--author" && i + 1 < args.size()) author = Narrow(args[++i]), haveAuthor = true;
+        else if (a == L"--description" && i + 1 < args.size()) description = Narrow(args[++i]), haveDescription = true;
+        else if (a == L"--version" && i + 1 < args.size()) {
+            std::wstring v = args[++i];
+            if (v == L"1.70" || v == L"1.7") version = 1.70f;
+            else if (v != L"1.71") {
+                fprintf(stderr, "--version: 1.71 or 1.70\n");
+                return 2;
+            }
+        } else if (a == L"--esm") esm = true;
+        else if (a == L"--esl") esl = true;
+        else if (a == L"--localized") localized = true;
+        else if (a == L"--data" && i + 1 < args.size()) o.data = args[++i];
+        else if (a == L"--load-order" && i + 1 < args.size()) o.loadOrder = args[++i];
+        else if (a == L"--overwrite" || a == L"--force") o.overwrite = true;
+        else if (a.rfind(L"--", 0) == 0) {
+            fprintf(stderr, "new-plugin: unknown option %ls\n", a.c_str());
+            return 2;
+        } else if (o.out.empty()) o.out = a;
+        else {
+            fprintf(stderr, "new-plugin takes one file\n");
+            return 2;
+        }
+    }
+    if (o.out.empty()) {
+        fprintf(stderr, "usage: skqeedit new-plugin <file> [--version 1.70] [--master X.esm].. [--esm] [--esl] [--localized] [--author T] "
+                        "[--description T] [--data <folder>] [--load-order <plugins.txt>] [--overwrite]\n");
+        return 2;
+    }
+    // The header bytes; the ops below add the rest, so every rule of theirs holds.
+    auto put32 = [](std::vector<uint8_t>* b, uint32_t v) {
+        for (int k = 0; k < 4; ++k) b->push_back(static_cast<uint8_t>(v >> (8 * k)));
+    };
+    std::vector<uint8_t> body;
+    for (char c : std::string("HEDR")) body.push_back(static_cast<uint8_t>(c));
+    body.push_back(12), body.push_back(0);
+    uint32_t vbits;
+    std::memcpy(&vbits, &version, 4);
+    put32(&body, vbits);
+    put32(&body, 0);
+    put32(&body, 0x800);
+    for (char c : std::string("INTV")) body.push_back(static_cast<uint8_t>(c));
+    body.push_back(4), body.push_back(0);
+    put32(&body, 1);
+    std::vector<uint8_t> file;
+    for (char c : std::string("TES4")) file.push_back(static_cast<uint8_t>(c));
+    put32(&file, static_cast<uint32_t>(body.size()));
+    put32(&file, (esm ? 0x1u : 0u) | (esl ? 0x200u : 0u));  // localized: by the localize op below (it writes the tables)
+    put32(&file, 0);  // FormID
+    put32(&file, 0);  // version control
+    file.push_back(44), file.push_back(0);  // form version, as the Creation Kit writes
+    file.push_back(0), file.push_back(0);
+    file.insert(file.end(), body.begin(), body.end());
+    // Written under the output's own name in a folder of its own, then edited and saved to --out like any plugin.
+    std::error_code ec;
+    std::filesystem::path out = std::filesystem::absolute(o.out, ec);
+    std::filesystem::path tempDir = std::filesystem::temp_directory_path(ec) / (L"skqeedit-new" + std::to_wstring(GetCurrentProcessId()));
+    std::filesystem::create_directories(tempDir, ec);
+    std::filesystem::path temp = tempDir / out.filename();
+    {
+        std::ofstream f(temp, std::ios::binary);
+        f.write(reinterpret_cast<const char*>(file.data()), static_cast<std::streamsize>(file.size()));
+        if (!f) {
+            fprintf(stderr, "cannot write %ls\n", temp.c_str());
+            return 2;
+        }
+    }
+    std::vector<skqe::Value> ops;
+    for (const auto& m : masters) {
+        skqe::Value op = skqe::Value::Map();
+        op.Set("op", skqe::Value::Str("add-master"));
+        op.Set("name", skqe::Value::Str(m));
+        if (o.data.empty()) op.Set("at", skqe::Value::Str("end"));
+        else op.Set("fileSize", skqe::Value::Bool(true));
+        ops.push_back(op);
+    }
+    skqe::Value header = skqe::Value::Map();
+    header.Set("op", skqe::Value::Str("set-header"));
+    if (haveAuthor) header.Set("author", skqe::Value::Str(author));
+    if (haveDescription) header.Set("description", skqe::Value::Str(description));
+    // A light plugin with HEDR 1.71 and a master counts its own object IDs from 0x001.
+    if (esl && version > 1.705f && !masters.empty()) header.Set("nextObjectId", skqe::Value::Str("000001"));
+    ops.push_back(header);
+    if (localized) {
+        // The flag and its three (empty) english tables beside the plugin, as a localized plugin reads them.
+        skqe::Value loc = skqe::Value::Map();
+        loc.Set("op", skqe::Value::Str("localize"));
+        ops.push_back(loc);
+    }
+    int code = RunOps(temp.wstring(), ops, o);
+    std::filesystem::remove_all(tempDir, ec);
+    return code;
+}
+
 // skqeedit tree: the group and record skeleton, one line each, from the editor's own reading of the file.
 void PrintTree(const Node& n, int depth) {
     for (const auto& c : n.children) {
@@ -1753,6 +1862,15 @@ was not asked to change as it was.
       Read-only. Groups and records, one line each: group type and label;
       record type, stored FormID, flags, form version and the header's
       version-control bytes, in file order.
+  skqeedit new-plugin <file> [--version 1.70] [--master X.esm].. [--esm]
+      [--esl] [--localized] [--author T] [--description T] [--data <folder>]
+      [--load-order <plugins.txt>] [--overwrite]
+      A new, empty plugin with the header the Creation Kit writes: HEDR 1.71
+      (or 1.70), next object ID 0x800 (0x001 for a light plugin with HEDR 1.71
+      and a master), author and description as UTF-8, the masters (placed by
+      the load order rules from their files with --data, which also gives each
+      master's DATA its file size; else in the order given), INTV 1. An
+      existing file is kept unless --overwrite (or --force).
   skqeedit ops
       The ops and their arguments: set, add-sub, remove-sub, add-item,
       remove-item, add-record, copy-as-override, copy-as-new, duplicate,
@@ -1938,6 +2056,7 @@ int wmain(int argc, wchar_t** argv) {
     if (cmd == L"tree") return CmdTree(args);
     if (cmd == L"list-dependents") return CmdListDependents(args);
     if (cmd == L"check") return CmdCheck(args);
+    if (cmd == L"new-plugin") return CmdNewPlugin(args);
     if (cmd == L"ops") {
         puts(OpHelp());
         return 0;
