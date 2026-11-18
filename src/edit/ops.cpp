@@ -5,6 +5,7 @@
 
 #include "edit/upgrade_le.h"
 #include "edit/vmad.h"
+#include "itm.h"
 #include "plugin.h"
 #include "pattern_value.h"
 
@@ -6873,6 +6874,7 @@ struct Editor::Impl {
 
 #include "edit/ops_conditions.inc"
 #include "edit/ops_scripts.inc"
+#include "edit/ops_clean.inc"
 
     bool Dispatch(const Value& op) {
         if (op.kind() != Value::Kind::Map) return Fail("bad_op", "an op is a JSON object");
@@ -6917,6 +6919,9 @@ struct Editor::Impl {
         if (name == "refresh-header") return OpRefreshHeader(op);
         if (name == "add-condition") return OpAddCondition(op);
         if (name == "move-condition") return OpMoveCondition(op);
+        if (name == "undelete-refs") return OpClean(op, true, false);
+        if (name == "clean-itm") return OpClean(op, false, true);
+        if (name == "clean") return OpClean(op, true, true);
         if (name.rfind("vmad-", 0) == 0) return OpVmad(name, op);
         return Fail("unknown_op", "no op named " + name);
     }
@@ -8050,6 +8055,29 @@ const char* OpHelp() {
       CELL. Warnings: a door with XTEL, references here that have it as their
       enable parent. ONAM is not touched.
 )"
+           R"(  {"op":"undelete-refs"[,"data":"<folder>"]}
+      Every deleted placed reference (REFR, ACHR, PGRE, PHZD, PMIS, PARW, PBAR,
+      PBEA, PFLA, PCON) that overrides a master's reference comes back as the
+      latest master version that is not deleted (read from the masters' files
+      in data or --data; refused without them, or while a master is missing),
+      initially disabled, with the player as its enable parent (opposite);
+      XTEL and any other enable parent go; z is set to -30000 unless the
+      reference is persistent. Its form version is the restored body's; ONAM
+      follows. Skipped and listed in "skipped": injected references, a base
+      form that does not exist, the plugin's own references, and what this op
+      does not write (no DATA, a text field, a FormID of a plugin that is not
+      a master here). Deleted NAVM, LAND and other records are counted, never
+      touched. "counts" sums it up.
+  {"op":"clean-itm"[,"data":"<folder>"]}
+      Removes every record skqe's ITM detection lists (the plugin loaded with
+      its masters from data or --data; refused while a master is missing):
+      children first, a parent only once no record is left under it, empty
+      groups with them; HEDR's count, INCC and ONAM follow, masters stay.
+      Runs again on its result until nothing is listed (3 passes at most).
+  {"op":"clean"[,"data":"<folder>"]}
+      undelete-refs, then clean-itm on the result (an undeleted reference keeps
+      its cell). With --dry-run: the report of what it would change.
+)"
            R"(  {"op":"add-condition","form":F,"condition":{"type_flags":0,"comp_value":1,"func_idx":72,"param1":"Skyrim.esm:000007"}
                          [,"raw":"<32 bytes hex>"][,"cis1":"text"][,"cis2":"text"]
                          [,"list":{"after":"QSDT","occurrence":0}|{"before":"NEXT"}|{"condition":n}][,"index":i]}
@@ -8265,6 +8293,12 @@ std::string ResultJson(const OpResult& r) {
     strings("uses", r.uses);
     strings("files_to_rename", r.filesToRename);
     strings("referencedBy", r.referencedBy);
+    strings("skipped", r.skipped);
+    if (!r.counts.empty()) {
+        Value m = Value::Map();
+        for (const auto& [k, n] : r.counts) m.Set(k, Value::Int(static_cast<int64_t>(n)));
+        v.Set("counts", std::move(m));
+    }
     return JsonOf(v);
 }
 

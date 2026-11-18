@@ -95,6 +95,8 @@ struct OpResult {
     std::shared_ptr<MapApplied> mapApplied;   // apply-map, change-formid
     std::vector<std::string> filesToRename;   // apply-map: "old -> new" for files named by a renumbered ID (not renamed)
     std::vector<std::string> referencedBy;    // remove-override refused: the records that point at the form
+    std::vector<std::string> skipped;         // undelete-refs, clean-itm, clean: records left as they are, and why
+    std::map<std::string, uint64_t> counts;   // undelete-refs, clean-itm, clean: what was done, counted
 };
 
 // A record injected into a plugin by another one (see InjectedRecordsOf).
