@@ -3701,24 +3701,41 @@ const char* OpHelp() {
       is Owner.esm:XXXXXX. Flags: a list of names, or {"add":[..],"remove":[..]}.
       Any value: "raw:<hex>" for exact bytes. Asking for the value it already
       shows changes nothing. Refused: a value later data depends on, a catalog
-      row whose layout is in question; force accepts these.
+      row whose layout is in question, a list's count (KSIZ ...) while the list
+      is there; force accepts these. true / false only fit a bool value. EDID:
+      unique in the plugin (duplicate_edid), "" removes it, a GMST override's
+      is refused (force).
   {"op":"set","form":F,"field":"DATA","raw":"0A0B..."}
       A whole subrecord's bytes; the catalog is not involved.
   {"op":"add-sub","form":F,"sig":"FULL","value":"Name"}   or "raw":"hex"
   {"op":"add-sub","form":F,"sig":"QNAM","value":{"Red":198,"Green":176,"Blue":168}}
       A structure from named values: the smallest layout that has them all,
       values not given left at zero (listed in a warning).
-      At its place in the Creation Kit's order, or "after"/"before":"SIG". Nothing
-      else moves. A list's count (KSIZ, COCT, SPCT, LLCT, CITC) follows.
+      At its place in the Creation Kit's order (after the last one of its run,
+      and after that item's followers), or "after"/"before":"SIG" ("after" an
+      item: past its followers). Nothing else moves. A list's count follows
+      (KSIZ, COCT, SPCT, LLCT, CITC, PRKZ, IDLC, SMQN QNAM); one that would not
+      fit (LLCT, IDLC: 255) is refused (count_overflow).
   {"op":"remove-sub","form":F,"sig":"KWDA"[,"occurrence":n]}
-      Takes its followers along (CNTO+COED, CTDA+CIS1/2, MODL+MODT/MODS).
+      Takes its followers along (CNTO+COED, CTDA+CIS1/2, MODL+MODT/MODS, an
+      effect's EFIT and conditions, the parts of a FURN marker, HDPT extra
+      part, REGN area, MESG button, AVIF perk node, DEBR model).
   {"op":"add-item","form":F,"sig":"KWDA","item":"Skyrim.esm:01E718"}, {"op":"remove-item",...}
-      A FormID in or out of a list held in one subrecord; KSIZ follows.
+      A FormID in or out of a list held in one subrecord (a FormID list, not
+      structures or a fixed length: not_a_list); its count follows. The item
+      must be a record, of the kind the list holds where that is known
+      (form_missing, wrong_type); a master's form is checked in its file in
+      data (--data), else written with a warning. Several lists of the kind in
+      one record (alias keywords): give "occurrence".
   {"op":"add-record","type":"WEAP","edid":"MySword","subs":[{"sig":"FULL","value":"x"},..]
                      [,"parent":CELL|DIAL|WRLD][,"flags":n][,"objectId":"000900"]
                      [,"grid":[x,y]][,"persistentCell":true]}
-      A new form at the next free object ID. Records under a CELL, DIAL or WRLD
-      name it in parent. Result: newForm.
+      A new form at the next free object ID (none past FFFFFF: id_exhausted).
+      Records under a CELL, DIAL or WRLD name it in parent; other types take
+      none. An exterior CELL gets XCLC from grid; persistentCell makes the
+      world's one persistent cell. Refused: PLYR, NAVI, a GMST without edid, a
+      second LAND in a cell or one in an interior cell, an editor ID another
+      record has. edid "" writes no EDID. Result: newForm.
   {"op":"copy-as-override","from":"path\\Source.esm","form":"Skyrim.esm:012EB7"[,"replace":true]}
       A record from another plugin, with its group chain and parent records
       (a REFR brings its CELL, a CELL its WRLD). Unchanged bytes where the two
@@ -3749,6 +3766,9 @@ const char* OpHelp() {
       indexes above it move down. Values that look like FormIDs of this plugin
       the catalog doesn't mark refuse it unless force.
   {"op":"set-flags","form":F,"set":"0x400","clear":"0x0"}
+      Persistent on a placed reference of an interior cell moves it to the
+      cell's persistent or temporary group, and its ONAM entry follows; in an
+      exterior cell it is refused (force: the flag only).
   {"op":"set-form-version","form":F,"version":43}
       The record header's form version only, for tests; the body is not converted.
   {"op":"set-header","author":"..","description":"..","version":1.71,"esm":true,"esl":true}

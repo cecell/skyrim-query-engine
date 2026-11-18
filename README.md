@@ -359,6 +359,7 @@ skqeedit set X.esp --form X.esp:000800 --field DATA.damage --value 9 --out Y.esp
 skqeedit apply X.esp --ops ops.json --out Y.esp        a list of ops; the first failure saves nothing
 skqeedit apply X.esp --ops ops.json --dry-run
 skqeedit show X.esp --form X.esp:000800                every value: path, byte offset, size
+skqeedit tree X.esp                                    the group tree: where each record sits, its flags
 skqeedit ops                                           the ops and their arguments
 ```
 
@@ -381,8 +382,11 @@ in `src/edit/ops.h`, with undo, redo and structured results).
   hold. `force` accepts the ones that can be accepted. `"raw":"<hex>"` replaces a whole
   subrecord with no catalog involved.
 - **New subrecords** go where the Creation Kit writes them (`data/field_order.csv`, from
-  the CK's machine code); nothing already there moves. A list's count and followers
-  come along (`KSIZ`, `COCT`, `SPCT`, `LLCT`, `CNTO`+`COED`, `CTDA`+`CIS1`...).
+  the CK's machine code), a new list item after the last one of its run; nothing already there moves. A list's
+  count and followers come along (`KSIZ`, `COCT`, `SPCT`, `LLCT`, `PRKZ`, `IDLC`, `CNTO`+`COED`, `CTDA`+`CIS1`,
+  an effect's `EFIT` and conditions, a furniture marker's parts...); a count that would overflow is refused.
+- **`add-item`** takes only real FormID lists, and only a record that exists (this plugin's, or a master's
+  read from `--data`) and, where the list's kind is known, of that kind (`KWDA`: `KYWD`).
 - **`copy-as-override`** brings the group chain and parent records, keeps the stored
   bytes where the two plugins' master lists agree, remaps FormIDs where they don't, adds
   masters as needed, and turns a localized source's text into inline text for a plugin
