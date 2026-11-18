@@ -5269,6 +5269,8 @@ void TestCheckMasterOrderSeverity() {
     std::filesystem::remove_all(temp, ec);
 }
 
+#include "test_vmad_ctda.inc"
+
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
@@ -5388,6 +5390,7 @@ int wmain(int argc, wchar_t** argv) {
     TestCheckFixDefault();
     TestCheckMasterOrderSeverity();
     TestCheckMasters();
+    RunVmadCtdaTests();
     printf("%d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;
 }

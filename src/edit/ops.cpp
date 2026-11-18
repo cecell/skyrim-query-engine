@@ -850,6 +850,10 @@ struct Editor::Impl {
 
     // Keep list lengths true after a list changed. A count that would not fit its width is refused.
     bool SyncCounts(const std::string& rt, OwnedBody& b, const Sig& changed) {
+        if (SigIs(changed, "CTDA")) {
+            SyncConditionCounts(rt, b);
+            return true;
+        }
         for (const CountedList& c : kCounted) {
             if (!AppliesTo(c.rt, rt) || !SigIs(changed, c.list)) continue;
             uint64_t n = 0;
@@ -893,6 +897,48 @@ struct Editor::Impl {
             }
         }
         return true;
+    }
+
+    // CITC counts the conditions (CTDA, each with its CIS1 / CIS2) that follow it, as Bethesda's records hold it (all
+    // records of the five base masters): FACT and MUST have one exactly while they have conditions; SMBN, SMEN and SMQN
+    // always have one, 0 when empty; PACK's belong to procedure branches (top-level conditions have none): counted,
+    // kept at 0, never made or removed here. Other types have none.
+    static bool CitcKeepsZero(const std::string& rt) { return rt == "SMBN" || rt == "SMEN" || rt == "SMQN" || rt == "PACK"; }
+    static bool CitcMadeHere(const std::string& rt) { return rt == "FACT" || rt == "MUST" || rt == "SMBN" || rt == "SMEN" || rt == "SMQN"; }
+    static bool IsConditionSig(const Sig& s) { return SigIs(s, "CTDA") || SigIs(s, "CIS1") || SigIs(s, "CIS2"); }
+    void SyncConditionCounts(const std::string& rt, OwnedBody& b) {
+        if (!CitcMadeHere(rt) && rt != "PACK") return;
+        auto runAfter = [&](size_t i) {
+            uint32_t n = 0;
+            for (size_t j = i; j < b.subs.size() && IsConditionSig(b.subs[j].sig); ++j) n += SigIs(b.subs[j].sig, "CTDA");
+            return n;
+        };
+        bool anyCitc = false;
+        for (size_t i = 0; i < b.subs.size(); ++i) {
+            if (!SigIs(b.subs[i].sig, "CITC")) continue;
+            anyCitc = true;
+            uint32_t n = runAfter(i + 1);
+            if (n == 0 && !CitcKeepsZero(rt)) {
+                b.subs.erase(b.subs.begin() + static_cast<std::ptrdiff_t>(i));
+                --i;
+                continue;
+            }
+            Bytes raw(4);
+            if (b.subs[i].size > 4) raw.assign(b.subs[i].data, b.subs[i].data + b.subs[i].size);
+            for (int k = 0; k < 4; ++k) raw[k] = static_cast<uint8_t>(n >> (8 * k));
+            if (b.subs[i].size < 4 || std::memcmp(raw.data(), b.subs[i].data, b.subs[i].size) != 0 || b.subs[i].size != raw.size())
+                b.Replace(i, std::move(raw));
+        }
+        if (anyCitc || !CitcMadeHere(rt)) return;
+        // No CITC yet: one before the conditions' run.
+        for (size_t i = 0; i < b.subs.size(); ++i) {
+            if (!SigIs(b.subs[i].sig, "CTDA")) continue;
+            uint32_t n = runAfter(i);
+            Bytes raw(4);
+            for (int k = 0; k < 4; ++k) raw[k] = static_cast<uint8_t>(n >> (8 * k));
+            b.Insert(i, MakeSig("CITC"), std::move(raw));
+            return;
+        }
     }
 
     // --- set ---------------------------------------------------------------
