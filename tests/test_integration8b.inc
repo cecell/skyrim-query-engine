@@ -102,6 +102,12 @@ void TestFollowerTwoLeaders() {
     r = g.ed->Apply(Op(R"({"op":"add-sub","form":"Test.esp:000801","sig":"PDTO","raw":"0000000000000000"})"));
     CHECK(!r.ok && r.code == "duplicate_member");
     CHECK(Same(g.Out(), in));
+    // A follower that is a list (activate parents XAPR after XAPD) takes another entry.
+    Bytes parents = Join({Sub("NAME", U32Bytes(0x00000F00)), Sub("XAPD", Bytes{0}), Sub("XAPR", Join({U32Bytes(0x00012345), F32Bytes(0)})),
+                          Sub("DATA", Bytes(24, 0))});
+    Fixture h(RefrWith(parents));
+    r = h.ed->Apply(Op(R"({"op":"add-sub","form":"Test.esp:000801","sig":"XAPR","raw":"4623010000000000"})"));
+    CHECK(r.ok && SigsOf(h.Out(), 0x01000801) == "NAME XAPD XAPR XAPR DATA");
 }
 
 // M4: under the light rule, add-record never takes an ID a broken reference names, and a forced delete of a record

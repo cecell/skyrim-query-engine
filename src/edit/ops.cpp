@@ -956,7 +956,7 @@ struct Editor::Impl {
             // A member the item holds once (the game and the Creation Kit read it by place): never a second copy.
             static const char* const kOnce[] = {"INAM", "PDTO", "XPPA", "FNAM", "FULL", "TNAM", "EAMT", "ALCA", "ALCL", "EPF2", "EPF3", "EPFD",
                                                 "TINC", "TINV", "TIAS", "COED", "EFIT", "MODT", "MODS", "MO2T", "MO2S", "MO3T", "MO3S",
-                                                "MO4T", "MO4S", "MO5T", "MO5S", "DMDT", "DMDS", "XAMC", "XPSC", "XRGB", "XAPR", "XWCU", "ATKE"};
+                                                "MO4T", "MO4S", "MO5T", "MO5S", "DMDT", "DMDS", "XAMC", "XPSC", "XRGB", "ATKE"};  // not XAPR, XWCU: lists
             const bool once = std::any_of(std::begin(kOnce), std::end(kOnce), [&](const char* s) { return SigIs(sig, s); });
             const size_t end = BlockEnd(rt, b.subs, leaderAt);
             for (size_t j = leaderAt + 1; once && j < end; ++j) {
