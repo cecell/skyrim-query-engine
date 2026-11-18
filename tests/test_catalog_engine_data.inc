@@ -53,6 +53,44 @@ void TestPackedFields() {
           R"({"unknown1":"00","looping":"Loop","unknown2":"00","rumble_send_small":10,"rumble_send_big":5})");
 }
 
+// Fields read by where they sit in the record: SCEN.SNAM, LENS.DNAM, AVIF.CNAM, QUST.FNAM, PACK.PNAM; and
+// selectors inside one field: XWCU actions, NVMI island data.
+void TestContextFields() {
+    Bytes scen = OneOf("SCEN", {{"EDID", Str("S")}, {"ANAM", Bytes{2, 0}}, {"INAM", U32Bytes(1)}, {"SNAM", U32Bytes(70)},
+                                {"ENAM", U32Bytes(70)}, {"SNAM", F32Bytes(0.0f)}, {"ANAM", {}}, {"ANAM", Bytes{0, 0}},
+                                {"INAM", U32Bytes(2)}, {"SNAM", U32Bytes(3)}, {"ENAM", U32Bytes(4)}, {"ANAM", {}}});
+    CHECK(FieldsJson(scen, "SNAM") == (std::vector<std::string>{"70", "0.0", "3"}));
+    {
+        // The rebuild path: read, write back unchanged, same bytes.
+        Fixture f(scen);
+        CHECK(Same(f.Out(), scen));
+    }
+    Bytes lens = OneOf("LENS", {{"EDID", Str("L")}, {"DNAM", F32Bytes(1.0f)}, {"LFSP", U32Bytes(1)}, {"DNAM", Str("layer_dot_09")},
+                                {"FNAM", Str("t.dds")}});
+    CHECK(FieldsJson(lens, "DNAM") == (std::vector<std::string>{"1.0", R"("layer_dot_09")"}));
+    Bytes avif = OneOf("AVIF", {{"EDID", Str("A")}, {"CNAM", U32Bytes(2)}, {"PNAM", U32Bytes(0)}, {"CNAM", U32Bytes(3)}, {"INAM", U32Bytes(0)}});
+    CHECK(FieldsJson(avif, "CNAM") == (std::vector<std::string>{R"({"skill_category":2})", R"({"child_node":3})"}));
+    Bytes qust = OneOf("QUST", {{"EDID", Str("Q")}, {"QOBJ", Bytes{1, 0}}, {"FNAM", U32Bytes(1)}, {"ALST", U32Bytes(0)},
+                                {"FNAM", U32Bytes(0x241)}, {"ALED", {}}, {"ALLS", U32Bytes(1)}, {"FNAM", U32Bytes(0x201)}, {"ALED", {}}});
+    CHECK(FieldsJson(qust, "FNAM") ==
+          (std::vector<std::string>{R"({"flags_objective":1})", R"({"flags_ref_alias":577})", R"({"flags_loc_alias":513})"}));
+    Bytes pack = OneOf("PACK", {{"EDID", Str("P")}, {"UNAM", Bytes{0}}, {"BNAM", Str("Location")}, {"PNAM", U32Bytes(1)},
+                                {"ANAM", Str("Procedure")}, {"CITC", U32Bytes(0)}, {"PNAM", Str("Use")}});
+    CHECK(FieldsJson(pack, "PNAM") == (std::vector<std::string>{"true", R"("Use")"}));
+    // XWCU: three blocks per action, a fourth for action types 2 and 3 (the int32 in block 3's w).
+    Bytes blk = Join({F32Bytes(1), F32Bytes(2), F32Bytes(3), F32Bytes(0)});
+    Bytes typed = Join({F32Bytes(1), F32Bytes(2), F32Bytes(3), U32Bytes(3)});
+    Bytes xwcu = Join({blk, blk, Join({F32Bytes(1), F32Bytes(2), F32Bytes(3), U32Bytes(0)}), blk, blk, typed, blk});
+    std::string x = FieldJson(OneOf("REFR", {{"NAME", U32Bytes(0)}, {"XWCU", xwcu}}), "XWCU");
+    CHECK(x.find(R"("action_type":0}],[)") != std::string::npos && x.find(R"("action_type":3},{)") != std::string::npos);
+    // NVMI: island data whenever the byte is not 0.
+    Bytes nvmi = Join({U32Bytes(0), U32Bytes(0), Bytes(16, 0), U32Bytes(0), U32Bytes(0), U32Bytes(0), Bytes{2}, Bytes(24, 0),
+                       U32Bytes(0), U32Bytes(0), U32Bytes(0), U32Bytes(0), U32Bytes(0)});
+    std::string n = FieldJson(OneOf("NAVI", {{"NVMI", nvmi}}), "NVMI");
+    CHECK(n.find(R"("has_island_data":true,"island_data":{"island_min_x")") != std::string::npos);
+}
+
 void RunCatalogEngineDataTests() {
     TestPackedFields();
+    TestContextFields();
 }

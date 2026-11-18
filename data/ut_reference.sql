@@ -4254,6 +4254,8 @@ INSERT INTO ut_enum_kinds (kind_name, description) VALUES ('imad_dof_mode', NULL
 INSERT INTO ut_enum_values (fk_kind, position, label) VALUES ((SELECT id FROM ut_enum_kinds WHERE kind_name = 'imad_dof_mode'), 0, 'Front/Back') ON CONFLICT (fk_kind, position) DO UPDATE SET label = excluded.label;
 INSERT INTO ut_enum_values (fk_kind, position, label) VALUES ((SELECT id FROM ut_enum_kinds WHERE kind_name = 'imad_dof_mode'), 1, 'Front') ON CONFLICT (fk_kind, position) DO UPDATE SET label = excluded.label;
 INSERT INTO ut_enum_values (fk_kind, position, label) VALUES ((SELECT id FROM ut_enum_kinds WHERE kind_name = 'imad_dof_mode'), 2, 'Back') ON CONFLICT (fk_kind, position) DO UPDATE SET label = excluded.label;
+INSERT INTO ut_flag_kinds (kind_name, description) VALUES ('qust_objective_flags', NULL);
+INSERT INTO ut_flag_values (fk_kind, bit, label) VALUES ((SELECT id FROM ut_flag_kinds WHERE kind_name = 'qust_objective_flags'), 0, 'ORed With Previous') ON CONFLICT (fk_kind, bit) DO UPDATE SET label = excluded.label;
 
 -- kind names: data/ut_kind_names.csv
 UPDATE ut_enum_kinds SET kind_name = 'bptd_bpnd_actor_value' WHERE kind_name = 'actor_value';
@@ -4604,6 +4606,7 @@ UPDATE ut_flag_kinds SET kind_name = 'qust_fnam_ref_alias' WHERE kind_name = 'qu
 UPDATE ut_flag_kinds SET kind_name = 'qust_dnam' WHERE kind_name = 'qust_dnam_flags';
 UPDATE ut_flag_kinds SET kind_name = 'qust_indx' WHERE kind_name = 'qust_indx_flags';
 UPDATE ut_flag_kinds SET kind_name = 'qust_fnam_loc_alias' WHERE kind_name = 'qust_loc_alias_fnam_flags';
+UPDATE ut_flag_kinds SET kind_name = 'qust_fnam_objective' WHERE kind_name = 'qust_objective_flags';
 UPDATE ut_flag_kinds SET kind_name = 'qust_qsdt' WHERE kind_name = 'qust_qsdt_flags';
 UPDATE ut_flag_kinds SET kind_name = 'qust_qsta' WHERE kind_name = 'qust_qsta_flags';
 UPDATE ut_flag_kinds SET kind_name = 'race_data' WHERE kind_name = 'race_data_flags';
@@ -4879,6 +4882,8 @@ INSERT INTO ut_field_links VALUES('QUST','ALCA','create','qust_alca_create',NULL
 INSERT INTO ut_field_links VALUES('QUST','CTDA','run_on','qust_ctda_run_on',NULL);
 INSERT INTO ut_field_links VALUES('QUST','DNAM','flags',NULL,'qust_dnam');
 INSERT INTO ut_field_links VALUES('QUST','DNAM','type','qust_dnam_type',NULL);
+INSERT INTO ut_field_links VALUES('QUST','FNAM','flags_loc_alias',NULL,'qust_fnam_loc_alias');
+INSERT INTO ut_field_links VALUES('QUST','FNAM','flags_objective',NULL,'qust_fnam_objective');
 INSERT INTO ut_field_links VALUES('QUST','FNAM','flags_ref_alias',NULL,'qust_fnam_ref_alias');
 INSERT INTO ut_field_links VALUES('QUST','INDX','flags',NULL,'qust_indx');
 INSERT INTO ut_field_links VALUES('QUST','QSDT','flags',NULL,'qust_qsdt');

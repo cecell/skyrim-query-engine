@@ -208,7 +208,7 @@ flag,xesp_flags,pmis_xesp,PMIS,XESP,flags,1
 flag,proj_data_flags,proj_data,PROJ,DATA,flags,1
 flag,dstd_stage_flags,proj_dstd,PROJ,DSTD,flags,1
 flag,qust_dnam_flags,qust_dnam,QUST,DNAM,flags,1
-flag,qust_loc_alias_fnam_flags,qust_fnam_loc_alias,,,,0
+flag,qust_loc_alias_fnam_flags,qust_fnam_loc_alias,QUST,FNAM,flags_loc_alias,1
 flag,qust_alias_fnam_flags,qust_fnam_ref_alias,QUST,FNAM,flags_ref_alias,1
 flag,qust_indx_flags,qust_indx,QUST,INDX,flags,1
 flag,qust_qsdt_flags,qust_qsdt,QUST,QSDT,flags,1
@@ -337,3 +337,4 @@ flag,bod2_first_person_flags,race_bodt_first_person,RACE,BODT,first_person_flags
 flag,bod2_first_person_flags,armo_bodt_first_person,ARMO,BODT,first_person_flags,1
 flag,bod2_first_person_flags,arma_bodt_first_person,ARMA,BODT,first_person_flags,1
 enum,imad_dof_mode,imad_dnam_mode,IMAD,DNAM,mode,1
+flag,qust_objective_flags,qust_fnam_objective,QUST,FNAM,flags_objective,1

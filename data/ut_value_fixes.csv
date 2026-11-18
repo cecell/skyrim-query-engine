@@ -417,3 +417,6 @@ enum,imad_dof_mode,,kind,
 enum,imad_dof_mode,0,set,Front/Back
 enum,imad_dof_mode,1,set,Front
 enum,imad_dof_mode,2,set,Back
+# catalog-engine: QUST.FNAM after QOBJ is the objective's flag word
+flag,qust_objective_flags,,kind,
+flag,qust_objective_flags,0,set,ORed With Previous
