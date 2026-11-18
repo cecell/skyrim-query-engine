@@ -6739,11 +6739,14 @@ void TestCleanMastersLowIds() {
         CHECK(r.ok && f.ed->masters() == V{"Skyrim.esm"});
         CHECK(NumOf(f.Out(), 0x01000800, "LNAM") == 0x01000007);
     }
-    // HEDR 1.71: the same own low ID is the plugin's own form: nothing keeps Skyrim.esm.
+    // HEDR 1.71: the same own low ID is the plugin's own form. HNT.esm goes; Skyrim.esm, the last master, stays:
+    // with no masters 00000007 would read as the engine's form 000007 (integration-7: this test used to expect no
+    // masters left).
     {
         Fixture f(plugin(1.71f, {"Skyrim.esm", "HNT.esm"}, 0x02000007));
         OpResult r = f.ed->Apply(Op(R"({"op":"clean-masters"})"));
-        CHECK(r.ok && f.ed->masters().empty());
+        CHECK(r.ok && f.ed->masters() == V{"Skyrim.esm"} && HasWarning(r, "below 0x800"));
+        CHECK(NumOf(f.Out(), 0x01000800, "LNAM") == 0x01000007);
     }
     // An index past the master list (stored 14000000) is the plugin's own (the game's reading), no use of a master.
     {

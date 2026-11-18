@@ -266,6 +266,93 @@ void TestDelocalizedWritesNoTables() {
     CHECK(f.ed->TableOutputs((d.out / L"L.esp").wstring()).empty());
 }
 
+// H6: clean-masters keeps the last master while an own object ID below 0x800 is in use (as remove-master refuses),
+// and refuses an LE plugin; check reports a plugin left with no masters and a low own ID.
+void TestCleanMastersLowIdAndLe() {
+    auto plugin = [](float version, uint32_t ownId) {
+        Bytes tes4 = Join({Sub("HEDR", Hedr(version, 1, 0x801)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0)), Sub("INTV", Bytes{1, 0, 0, 0})});
+        return Join({Rec("TES4", 0, 0, tes4), Group(Label("KYWD"), 0, Rec("KYWD", 0, ownId, Join({Sub("EDID", Str("LowKw"))})))});
+    };
+    Bytes in = plugin(1.71f, 0x01000100);
+    Fixture f(in);
+    OpResult r = f.ed->Apply(Op(R"({"op":"remove-master","name":"Skyrim.esm"})"));
+    CHECK(!r.ok && r.code == "low_id_needs_master");
+    r = f.ed->Apply(Op(R"({"op":"clean-masters"})"));
+    CHECK(r.ok && f.ed->masters() == std::vector<std::string>{"Skyrim.esm"} && HasWarning(r, "below 0x800"));
+    CHECK(Same(f.Out(), in));
+    Fixture le(plugin(0.94f, 0x01000900));
+    r = le.ed->Apply(Op(R"({"op":"clean-masters"})"));
+    CHECK(!r.ok && r.code == "le_format");
+    // What clean-masters used to leave: no masters, an own record at 000100 and a FormID 00000007.
+    Bytes stranded = Join({Rec("TES4", 0, 0, Join({Sub("HEDR", Hedr(1.71f, 2, 0x801)), Sub("INTV", Bytes{1, 0, 0, 0})})),
+                           Group(Label("KYWD"), 0, Rec("KYWD", 0, 0x00000100, Join({Sub("EDID", Str("LowKw"))}))),
+                           Group(Label("FLST"), 0, Rec("FLST", 0, 0x00000800, Join({Sub("EDID", Str("L")), Sub("LNAM", U32Bytes(0x00000007))})))});
+    CheckReport c = CheckOf(TrueCount(stranded));
+    CHECK(CountCode(c, "LOW_ID_NO_MASTER") == 2);
+    CHECK(FirstOf(c, "LOW_ID_NO_MASTER") && FirstOf(c, "LOW_ID_NO_MASTER")->severity == "error");
+}
+
+// M3: remove-master --redirect to a listed master without its file is refused (the forms can't be checked); force
+// redirects with a warning.
+void TestRedirectNeedsData() {
+    Bytes tes4 = Join({Sub("HEDR", Hedr(1.71f, 1, 0x801)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0)), Sub("MAST", Str("A.esp")),
+                       Sub("DATA", Bytes(8, 0)), Sub("MAST", Str("B.esp")), Sub("DATA", Bytes(8, 0)), Sub("INTV", Bytes{1, 0, 0, 0})});
+    Bytes in = Join({Rec("TES4", 0, 0, tes4), Group(Label("KYWD"), 0, Rec("KYWD", 0, 0x01005900, Join({Sub("EDID", Str("AKw"))})))});
+    Fixture f(in);
+    OpResult r = f.ed->Apply(Op(R"({"op":"remove-master","name":"A.esp","redirect":"B.esp"})"));
+    CHECK(!r.ok && r.code == "needs_data");
+    CHECK(Same(f.Out(), in));
+    r = f.ed->Apply(Op(R"({"op":"remove-master","name":"A.esp","redirect":"B.esp","force":true})"));
+    CHECK(r.ok && HasWarning(r, "not checked"));
+}
+
+// An ESM with an own interior cell holding a temporary override of Skyrim.esm's REFR 10D179 (listed in ONAM) and
+// an own REFR 000901; with `list`, an FLST pointing at 000901.
+Bytes OwnCellEsm(bool list) {
+    Bytes tes4 = Rec("TES4", 1, 0, Join({Sub("HEDR", Hedr(1.71f, list ? 7 : 6, 0x903)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0)),
+                                         Sub("ONAM", Ids({0x0010D179})), Sub("INTV", U32Bytes(1))}));
+    Bytes cell = Join({Sub("EDID", Str("OwnCell")), Sub("DATA", Bytes{1, 0})});
+    Bytes kids = Group(0x01000900, 6, Group(0x01000900, 9, Join({Rec("REFR", 0, 0x0010D179, PlacedBody()), Rec("REFR", 0, 0x01000901, PlacedBody())})));
+    Bytes lists = list ? Group(Label("FLST"), 0, Rec("FLST", 0, 0x01000902, Join({Sub("EDID", Str("L")), Sub("LNAM", U32Bytes(0x01000901))}))) : Bytes{};
+    return Join({tes4, lists, Group(Label("CELL"), 0, Group(4, 2, Group(0, 3, Join({Rec("CELL", 0, 0x01000900, cell), kids}))))});
+}
+
+// H7: delete-record withChildren on an own cell: an own child something outside points at is refused (referenced,
+// as remove-override); without it the cell goes with its children and ONAM no longer lists the override.
+void TestDeleteOwnCellChildren() {
+    Bytes in = OwnCellEsm(true);
+    Fixture f(in, "Test.esm");
+    OpResult r = f.ed->Apply(Op(R"({"op":"delete-record","form":"Test.esm:000900","withChildren":true})"));
+    CHECK(!r.ok && r.code == "referenced");
+    CHECK(r.referencedBy.size() == 1 && r.referencedBy[0] == "FLST Test.esm:000902 L -> REFR Test.esm:000901");
+    CHECK(Same(f.Out(), in));
+    Fixture g(OwnCellEsm(false), "Test.esm");
+    r = g.ed->Apply(Op(R"({"op":"delete-record","form":"Test.esm:000900","withChildren":true})"));
+    CHECK(r.ok);
+    CHECK(Tes4SigsOf(g.Out()) == "HEDR MAST DATA INTV");
+    bool children = false;
+    for (const auto& c : r.changes) children = children || (c.what == "remove-children" && c.after == "2 record(s)");
+    CHECK(children);
+    CHECK(HedrCountTrue(g.Out()));
+}
+
+// M4: delete-record of an override CELL with a child group needs withChildren; with it the overrides of the
+// children go (ONAM too) and the cell stays as a deleted record, with a warning.
+void TestDeleteOverrideCellChildren() {
+    Bytes in = EsmWithCell({}, Rec("REFR", 0, 0x00012300, PlacedBody()), Sub("ONAM", Ids({0x00012300})));
+    Fixture f(in, "Test.esm");
+    OpResult r = f.ed->Apply(Op(R"({"op":"delete-record","form":"Skyrim.esm:000900"})"));
+    CHECK(!r.ok && r.code == "has_children");
+    CHECK(Same(f.Out(), in));
+    r = f.ed->Apply(Op(R"({"op":"delete-record","form":"Skyrim.esm:000900","withChildren":true})"));
+    CHECK(r.ok && HasWarning(r, "deleted with its children"));
+    CHECK(Tes4SigsOf(f.Out()) == "HEDR MAST DATA INTV");
+    std::string err;
+    Bytes out = f.Out();
+    auto p = Plugin::FromMemory(out.data(), out.size(), "Test.esm", g_catalog, &err);
+    CHECK(p && p->Find(0x00012300) == nullptr && p->Find(0x00000900) != nullptr);
+}
+
 void RunIntegration7Tests() {
     TestRunOnIndexInParam3();
     TestPackageInputNamedByCondition();
@@ -278,4 +365,8 @@ void RunIntegration7Tests() {
     TestNewStringIdAllLanguages();
     TestAddRecordLocalizedText();
     TestDelocalizedWritesNoTables();
+    TestCleanMastersLowIdAndLe();
+    TestRedirectNeedsData();
+    TestDeleteOwnCellChildren();
+    TestDeleteOverrideCellChildren();
 }

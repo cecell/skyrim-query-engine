@@ -685,6 +685,7 @@ than what was written; **note**, harmless (or nothing known to read it).
 | `LOCALIZED_DAMAGE` | error | a localized plugin with text fields that hold no 4-byte string ID (another size, or four bytes of text that are no ID of its table): a Creation Kit save of a localized plugin leaves it so; one finding with the count and the first fields | |
 | `LOW_ID_WITHOUT_171` | error | an own record with an object ID below 0x800 while `HEDR` is below 1.71: read as Skyrim.esm's | `set-header` 1.71 (none for `HEDR` 0.94) |
 | `LOW_ID_REF_WITHOUT_171` | error | a reference to such an ID of a master other than Skyrim.esm (index 00 below 0x800 is the engine's own) | `set-header` 1.71 (none for `HEDR` 0.94) |
+| `LOW_ID_NO_MASTER` | error (a record), warning (a reference) | a plugin with no masters (other than Skyrim.esm) holds a record, or a reference to an object ID, below 0x800: the game reads it as the engine's own form, whatever the version | |
 | `HEDR_170` | note | `HEDR` 1.70: a CK save writes 1.71 and changes nothing else | `set-header` 1.71 |
 | `HEDR_094` | note | a 2011-game header | |
 | `HEDR_VERSION_UNKNOWN` | error | a version other than 0.94, 1.70 and 1.71 (the CK refuses one newer than 1.71) | |

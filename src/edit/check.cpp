@@ -70,7 +70,7 @@ std::string LabelText(uint32_t label) {
 // Every code a check can report (UnknownCheckCodes).
 const char* const kCodes[] = {"NOT_A_PLUGIN", "DAMAGED_STRUCTURE", "DAMAGED_RECORD", "COMPRESSED_WONT_INFLATE", "PARTIAL_FORM",
                               "UNNAMED_RECORD_FLAG", "PERSISTENT_GROUP_NOT_FLAGGED", "FLAGGED_IN_TEMPORARY_GROUP", "LOW_ID_WITHOUT_171",
-                              "LOW_ID_REF_WITHOUT_171", "CK_CRASH_FIELD", "HEDR_MISSING", "HEDR_170", "HEDR_094", "HEDR_VERSION_UNKNOWN",
+                              "LOW_ID_REF_WITHOUT_171", "LOW_ID_NO_MASTER", "CK_CRASH_FIELD", "HEDR_MISSING", "HEDR_170", "HEDR_094", "HEDR_VERSION_UNKNOWN",
                               "HEDR_COUNT", "NEXT_OBJECT_ID", "NEXT_OBJECT_ID_LIGHT", "MASTER_DUPLICATE", "MASTER_UNUSED", "MASTER_MISSING",
                               "MASTER_ORDER", "MASTER_GROUP_ORDER", "ONAM_MISSING", "ONAM_EXTRA", "TOP_GROUP_LABEL", "INVALID_REF",
                               "WRONG_TYPE", "LEVELED_CYCLE", "HEADER_DAMAGED", "LOCALIZED_DAMAGE"};
@@ -282,7 +282,12 @@ struct Checker {
                                        "a Creation Kit save moves it to the persistent group; in a master-group plugin the game creates it only when its cell loads",
                                        ""));
                 }
-                if (h == self && !isSkyrim && !lowIdsRead171 && (id & 0xFFFFFF) < 0x800) {
+                // No masters: every object ID below 0x800 is the engine's own form, whatever the version.
+                if (self == 0 && !isSkyrim && (id & 0xFFFFFF) != 0 && (id & 0xFFFFFF) < 0x800) {
+                    out.push_back(Make("error", "LOW_ID_NO_MASTER", form, type, "",
+                                       "object ID below 0x800 in a plugin with no masters",
+                                       "the game reads it as one of the engine's own forms: this record is lost or overrides the wrong form", ""));
+                } else if (h == self && !isSkyrim && !lowIdsRead171 && (id & 0xFFFFFF) < 0x800) {
                     out.push_back(Make("error", "LOW_ID_WITHOUT_171", form, type, "",
                                        "object ID below 0x800 in a plugin with HEDR " + versionText + " (below 1.71)",
                                        "the game reads it as Skyrim.esm's form with that ID: this record is lost or overrides the wrong form" + leNote,
@@ -327,7 +332,8 @@ struct Checker {
                     continue;
                 }
                 size_t lowRefs = 0;
-                std::string firstLow;
+                std::string firstLow, firstOwnLow;
+                size_t ownLowRefs = 0;
                 for (const Editor::FormRef& ref : ids) {
                     const Sig& sig = ref.sig;
                     const uint32_t v = ref.value;
@@ -351,6 +357,15 @@ struct Checker {
                     if (!lowIdsRead171 && vh < self && (v & 0xFFFFFF) < 0x800 && Lower(masters[vh]) != "skyrim.esm") {
                         if (lowRefs++ == 0) firstLow = SigText(sig) + " -> " + FormKey(v);
                     }
+                    if (self == 0 && !isSkyrim && (v & 0xFFFFFF) < 0x800) {
+                        if (ownLowRefs++ == 0) firstOwnLow = SigText(sig) + " -> " + FormKey(v);
+                    }
+                }
+                if (ownLowRefs) {
+                    // A warning: a plugin with no masters may mean the engine's form (the player, 000014).
+                    out.push_back(Make("warning", "LOW_ID_NO_MASTER", form, type, firstOwnLow.substr(0, 4),
+                                       std::to_string(ownLowRefs) + " reference(s) to an object ID below 0x800 in a plugin with no masters, first " + firstOwnLow,
+                                       "the game reads them as the engine's own forms, never as this plugin's", ""));
                 }
                 if (lowRefs) {
                     out.push_back(Make("error", "LOW_ID_REF_WITHOUT_171", form, type, firstLow.substr(0, 4),

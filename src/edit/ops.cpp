@@ -4391,6 +4391,7 @@ struct Editor::Impl {
     // indexes above it move down. "Points at" = a FormID the catalog marks (record and group-label FormIDs
     // included); a null FormID points at nothing.
     bool OpCleanMasters(const Value& op) {
+        if (IsLeFormat()) return Fail("le_format", doc.name() + " has HEDR 0.94, the older (Legendary Edition) format: convert it before editing its masters");
         bool force = BoolOr(op, "force", false);
         // keep: masters that stay even when nothing points at them.
         std::set<std::string> keep;
@@ -4407,6 +4408,12 @@ struct Editor::Impl {
             if (keep.count(Lower(e.masters_[mm]))) continue;
             if (MasterUsed(mm)) continue;
             std::string name = e.masters_[m];
+            std::string low;
+            if (e.masters_.size() == 1 && !(low = OwnLowIdUse()).empty()) {
+                // The last master stays while an own object ID below 0x800 is in use (as remove-master refuses).
+                Warn(name + " is kept although nothing points at it: " + low + ", and with no masters left it would read as one of the engine's own forms");
+                continue;
+            }
             if (!RemoveMasterAt(mm, force)) return false;
             removed.push_back(name);
             Changed(doc.name(), "clean-masters", name, std::to_string(mm), "");
@@ -4446,8 +4453,37 @@ struct Editor::Impl {
         return used;
     }
 
-    // Master `mm` leaves the list (nothing may point at it any more) and the indexes above it move down.
+    // An own object ID below 0x800 in use: a record of this plugin, or a FormID stored under its own index (or past the
+    // master list, which the game reads as its own). Empty: none. With no masters left the game would read any of them
+    // as one of the engine's own forms.
+    std::string OwnLowIdUse() {
+        std::vector<uint32_t> own = SelfObjectIds();
+        if (!own.empty() && own.front() < 0x800) return "own record " + Hex6(own.front()) + " is below 0x800";
+        const uint32_t self = SelfIndex();
+        std::mutex mu;
+        uint32_t first = 0;
+        ByteMap probe = [&](uint32_t v) {
+            uint32_t id = v & 0xFFFFFF;
+            if (v >> 24 >= self && id != 0 && id < 0x800) {
+                std::lock_guard<std::mutex> lock(mu);
+                if (!first || id < first) first = id;
+            }
+            return v;
+        };
+        RemapStats probeStats;
+        RemapTree(probe, {}, self, &probeStats);
+        return first ? "a FormID names own object ID " + Hex6(first) + ", below 0x800" : "";
+    }
+
+    // Master `mm` leaves the list (nothing may point at it any more) and the indexes above it move down. The last
+    // master never leaves while an own object ID below 0x800 is in use (low_id_needs_master).
     bool RemoveMasterAt(uint32_t mm, bool force) {
+        if (e.masters_.size() == 1) {
+            std::string low = OwnLowIdUse();
+            if (!low.empty()) {
+                return Fail("low_id_needs_master", low + ": with no masters left it would read as one of the engine's own forms");
+            }
+        }
         uint32_t oldSelf = SelfIndex();
         ByteMap down = [mm, oldSelf](uint32_t v) {
             uint32_t h = v >> 24;
@@ -4565,11 +4601,6 @@ struct Editor::Impl {
                                                  " (see uses, the first 50); remove those uses, or give redirect to point them at another master");
             }
         }
-        std::vector<uint32_t> own = SelfObjectIds();
-        if (e.masters_.size() == 1 && !own.empty() && own.front() < 0x800) {
-            return Fail("low_id_needs_master", "own object ID " + Hex6(own.front()) +
-                                                   " is below 0x800: with no masters left it would read as one of the engine's own forms");
-        }
         if (!RemoveMasterAt(mm, force)) return false;
         Changed(doc.name(), "remove-master", stored, std::to_string(mm), "");
         return true;
@@ -4635,7 +4666,12 @@ struct Editor::Impl {
         Document* fromDoc = dir.empty() ? nullptr : OpenIn(dir, from);
         Document* toDoc = dir.empty() ? nullptr : OpenIn(dir, target);
         if (!toDoc) {
-            Warn("the forms were not checked against " + target + " (its file is not in the data folder; give data or --data)");
+            // Without the target's file nothing says the redirected forms exist there, or are of the same type.
+            if (!force) {
+                return Fail("needs_data", "the forms of " + from + " can't be checked against " + target +
+                                              " (its file is not in the data folder): give data or --data, or force to redirect unchecked");
+            }
+            Warn("the forms were not checked against " + target + " (its file is not in the data folder; forced)");
         } else {
             uint32_t toSelf = static_cast<uint32_t>(MastersOf(*toDoc).size());
             uint32_t fromSelf = fromDoc ? static_cast<uint32_t>(MastersOf(*fromDoc).size()) : 0;
@@ -5487,22 +5523,71 @@ struct Editor::Impl {
                        (parent.children[idx + 1]->groupType() == 1 || parent.children[idx + 1]->groupType() == 6 ||
                         parent.children[idx + 1]->groupType() == 7);
         bool interior = rt == "CELL" && chain.size() >= 2 && chain[chain.size() - 2]->groupType() == 3;
+        const bool withChildren = BoolOr(op, "withChildren", false), force = BoolOr(op, "force", false);
+        if (hasKids && !withChildren) {
+            return Fail("has_children", formText + " has a child group; give withChildren to remove it too");
+        }
+        // The child group goes whole (withChildren): overrides in it leave the plugin (their masters' records show
+        // again) and leave ONAM; own records in it go only while nothing outside the group points at them (as
+        // remove-override; force removes them anyway).
+        std::vector<std::tuple<std::string, uint32_t, uint32_t>> kidsGone;
+        if (hasKids) {
+            const uint32_t self = SelfIndex();
+            std::set<const Node*> removed{&node};
+            std::set<uint32_t> ownKids;
+            std::map<uint32_t, std::string> ownText;
+            std::function<void(const Node&)> walk = [&](const Node& n) {
+                for (const auto& c : n.children) {
+                    if (c->isGroup) {
+                        walk(*c);
+                        continue;
+                    }
+                    removed.insert(c.get());
+                    kidsGone.emplace_back(TypeOf(*c), c->flags(), c->formId());
+                    if (c->formId() >> 24 >= self) {
+                        ownKids.insert(c->formId() & 0xFFFFFF);
+                        ownText[c->formId() & 0xFFFFFF] = TypeOf(*c) + " " + FormKey(c->formId());
+                    }
+                }
+            };
+            walk(*parent.children[idx + 1]);
+            if (!ownKids.empty()) {
+                int unscanned = 0;
+                auto refs = ReferencersOf(ownKids, removed, &unscanned);
+                if (!refs.empty()) {
+                    res.referencedBy.clear();
+                    for (const auto& [who, targets] : refs) {
+                        std::string line = who + " ->";
+                        for (uint32_t t : targets) line += " " + ownText[t];
+                        res.referencedBy.push_back(line);
+                    }
+                    if (!force) {
+                        return Fail("referenced", std::to_string(refs.size()) + " record(s) here point at own records of " + formText +
+                                                      "'s child group (see referencedBy, \"referencer -> target\"): removing them would leave those "
+                                                      "pointing at nothing. Repoint or remove them first, or force");
+                    }
+                    Warn(std::to_string(refs.size()) + " record(s) here still point at own records removed with the child group (forced; see referencedBy)");
+                }
+                if (unscanned) Warn(std::to_string(unscanned) + " subrecord(s) here could not be read, so references in them were not looked for");
+            }
+        }
+        auto dropKids = [&](const Path& up) {
+            if (!hasKids) return;
+            Path kids = up;
+            kids.push_back(static_cast<uint32_t>(idx + 1));
+            doc.SetRoot(doc.Replaced(kids, nullptr));
+        };
         if (own) {
-            bool withChildren = BoolOr(op, "withChildren", false);
-            if (hasKids && !withChildren) {
-                return Fail("has_children", formText + " has a child group; give withChildren to remove it too");
-            }
             Path up(path.begin(), path.end() - 1);
-            if (hasKids) {
-                Path kids = up;
-                kids.push_back(static_cast<uint32_t>(idx + 1));
-                doc.SetRoot(doc.Replaced(kids, nullptr));
-            }
+            dropKids(up);
             doc.SetRoot(doc.Replaced(path, nullptr));
             PruneEmpty(up);
             if (interior) BumpIncc(-1);
             if (!RefreshHedr()) return false;
+            for (const auto& [t, f, id] : kidsGone)
+                if (!SyncOnam(t, f, id, false)) return false;
             Changed(formText, "remove-record", rt);
+            if (!kidsGone.empty()) Changed(formText, "remove-children", rt, "", std::to_string(kidsGone.size()) + " record(s)");
             Warn("references to " + formText + " elsewhere are not touched");
             return true;
         }
@@ -5537,6 +5622,17 @@ struct Editor::Impl {
         c->owned.reset();
         SetU32(c.get(), 8, flags);
         PutRecord(path, c);
+        if (hasKids) {
+            // The child group goes; the deleted record keeps its place (children are after it).
+            Path up(path.begin(), path.end() - 1);
+            dropKids(up);
+            if (!RefreshHedr()) return false;
+            for (const auto& [t, f, id] : kidsGone)
+                if (!SyncOnam(t, f, id, false)) return false;
+            Changed(formText, "remove-children", rt, "", std::to_string(kidsGone.size()) + " record(s)");
+            Warn(formText + ": a master's " + rt + " deleted with its children here: the master's own children stay in the master, under a "
+                                                     "deleted parent (unsafe in game; the overrides of them here were removed, their masters' records show again)");
+        }
         if (!SyncOnam(rt, node.flags(), stored, false)) return false;
         Changed(formText, "delete-override", rt);
         if (IsPlacedType(rt)) Warn(formText + ": deleting a placed reference breaks anything that reaches it at runtime; marking it Initially Disabled is the safe form");
@@ -8352,9 +8448,13 @@ const char* OpHelp() {
       nothing in the plugin points at it, else refused with referencedBy;
       with withChildren that holds for every own record of the child group
       too (references from inside the removed group don't count).
-  {"op":"delete-record","form":F[,"withChildren":true]}
+  {"op":"delete-record","form":F[,"withChildren":true][,"force":true]}
       A form this plugin owns goes away. An override stays, marked deleted, in
-      the shape the Creation Kit writes.
+      the shape the Creation Kit writes. A CELL / WRLD / DIAL with a child
+      group needs withChildren (has_children): the group goes whole, its
+      overrides leave ONAM, and its own records go only while nothing outside
+      the group points at them (referenced, with referencedBy; force removes
+      them anyway).
   {"op":"add-master","name":"Other.esm"[,"data":"<folder>"][,"at":"end"]}
       Placed by the load order rules, from the masters' own files in data (or
       --data): every .esm, .esl or ESM-flagged plugin before every .esp without
