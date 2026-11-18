@@ -125,8 +125,16 @@ for rt in types:
             elif elem_rows:
                 items = fields[fs]
                 # A repeating subrecord whose value is a list: its rows are
-                # the elements of every occurrence.
-                if f"{rt}.{fs}" in MULTI and items and all(isinstance(x, list) for x in items):
+                # the elements of every occurrence. Export gives one
+                # occurrence's value as it is and several as a list of them,
+                # so it is several when each item is a list of elements: of
+                # lists themselves when an element is a list (paths "SIG[][n]").
+                elem_is_list = any(c[3].startswith(fs + "[][") for c in cols[t])
+
+                def is_occurrence(x):
+                    return isinstance(x, list) and (not elem_is_list or all(isinstance(e, list) for e in x))
+                if f"{rt}.{fs}" in MULTI and items and all(is_occurrence(x) for x in items) and \
+                        (not elem_is_list or any(x and isinstance(x[0], list) for x in items)):
                     items = [e for occ in items for e in occ]
             else:
                 items = [fields[fs]] if len(rows) == 1 else fields[fs]
