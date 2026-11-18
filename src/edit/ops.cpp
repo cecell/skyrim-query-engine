@@ -2269,17 +2269,6 @@ struct Editor::Impl {
         }
         Value input = *asked;
         if (!ResolveInput(*leaf->pattern, &input)) return false;
-        {
-            // A bool takes true / false (or 1 / 0). Another number is what a byte the game reads as true can hold
-            // (and what such a byte shows as), so it is written only with force: a typo is not stored silently.
-            const std::string lt = LeafTypeName(*leaf->pattern);
-            int64_t n;
-            if ((lt == "bool" || lt == "bool32") && input.kind() != Value::Kind::Bool && input.ToInt(&n) && n != 0 && n != 1 &&
-                !force) {
-                return Fail("bad_value", fieldText + ": a bool takes true or false; " + std::to_string(n) +
-                                             " is stored only with force");
-            }
-        }
         std::vector<std::string> conditionTypes;
         const std::vector<std::string>* allowed = nullptr;
         if (SigIs(fp.sig, "CTDA")) allowed = ConditionLeafTypes(b.subs[target].data, b.subs[target].size, leaf->path, &conditionTypes);
@@ -2299,6 +2288,18 @@ struct Editor::Impl {
         if (ValuesEqual(leaf->value, input)) {
             Changed(formText, "unchanged", fieldText, JsonOf(leaf->value), JsonOf(leaf->value));
             return true;
+        }
+        {
+            // A bool takes true / false (or 1 / 0). Another number is what a byte the game reads as true can hold
+            // (and what such a byte shows as: asking for the value it shows is "unchanged" above), so it is written
+            // only with force: a typo is not stored silently.
+            const std::string lt = LeafTypeName(*leaf->pattern);
+            int64_t n;
+            if ((lt == "bool" || lt == "bool32") && input.kind() != Value::Kind::Bool && input.ToInt(&n) && n != 0 && n != 1 &&
+                !force) {
+                return Fail("bad_value", fieldText + ": a bool takes true or false; " + std::to_string(n) +
+                                             " is stored only with force");
+            }
         }
         Bytes encoded;
         std::string err;
@@ -2520,7 +2521,8 @@ struct Editor::Impl {
                 if (!l.pattern || l.path.empty()) continue;
                 bool named = false;
                 for (const auto& k : keys) named = named || covers(l.path, k);
-                if (!named) leftZero->push_back(l.path);
+                // A packed integer's unnamed bits are not a value to give: 0 is what a new one holds.
+                if (!named && LeafTypeName(*l.pattern) != "packed_rest") leftZero->push_back(l.path);
             }
             return n;
         }

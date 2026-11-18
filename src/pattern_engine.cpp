@@ -191,11 +191,20 @@ std::optional<std::string> IdOf(const Value& node) {
 
 std::shared_ptr<const Pattern> Compile(const Value& j);
 
+// The id the engine gives a packed integer's unnamed bits, in any case (a database column name ignores case).
+bool ReservedId(const std::string& id) {
+    static const char kName[] = "_unnamed_bits";
+    if (id.size() != sizeof(kName) - 1) return false;
+    for (size_t i = 0; i < id.size(); ++i)
+        if (std::tolower(static_cast<unsigned char>(id[i])) != kName[i]) return false;
+    return true;
+}
+
 std::vector<std::pair<std::shared_ptr<const Pattern>, std::optional<std::string>>> CompileItems(const Value& list) {
     std::vector<std::pair<std::shared_ptr<const Pattern>, std::optional<std::string>>> items;
     for (const auto& n : list.Items()) {
         std::optional<std::string> id = IdOf(n);
-        if (id && *id == "_unnamed_bits") BadShape("_unnamed_bits is the engine's name for a packed integer's unnamed bits");
+        if (id && ReservedId(*id)) BadShape("_unnamed_bits (in any case) is the engine's name for a packed integer's unnamed bits");
         items.emplace_back(Compile(n), id);
     }
     return items;
@@ -423,7 +432,7 @@ std::shared_ptr<const Pattern> CompileNode(const Value& j) {
             if (m.kind() != Value::Kind::Map) BadShape("packed member must be an object");
             std::optional<std::string> id = IdOf(m);
             if (!id) BadShape("packed member needs an id");
-            if (*id == "_unnamed_bits") BadShape("_unnamed_bits is the engine's name for a packed integer's unnamed bits");
+            if (ReservedId(*id)) BadShape("_unnamed_bits (in any case) is the engine's name for a packed integer's unnamed bits");
             auto mp = std::make_shared<Pattern>();
             mp->type = PType::Prim;
             mp->size = p->size;

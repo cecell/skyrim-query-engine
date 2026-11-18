@@ -758,7 +758,9 @@ Structural nodes: `seq`, `repeat` (`n`, `n_pfx`, or to the end), `union` (`on` a
   `skqeedit set` writes true / false (or 1 / 0); another number only with force.
   `uint64`: an 8-byte unsigned integer, always as decimal text (`"0"`): one type, all 64 bits. build-db
   stores it as 20-digit text with leading zeros (column kind `uint64`), so ORDER BY, MIN, MAX and
-  comparisons with a 20-digit text (`printf('%020d', n)`) work as numbers. Input: decimal digits or `0x`
+  comparisons with a 20-digit text (`data = printf('%020d', 0)`, `data > printf('%020d', n)`) work as
+  numbers; a bare number (`data = 0`) matches nothing. Inside a JSON column it is plain decimal text. dbq
+  builds no query on a uint64 column. Input: decimal digits or `0x`
   and hex digits; a JSON number only up to 2^53.
 - An `enum_*` can list `"aliases"` (`{"Local":0}`): earlier names it still takes as input, never shows.
 - Union selectors from where the subrecord sits in its record: `$@PREV` is the signature just before

@@ -341,9 +341,8 @@ std::string InfoJson(const Plugin& plugin, const std::map<std::string, size_t>& 
         Value m = Value::Map();
         m.Set("index", Value::Int(static_cast<int64_t>(i)));
         m.Set("name", Value::Str(names[i]));
-        // A number while it fits int64 (every real size), otherwise its decimal text: never a negative number.
-        const uint64_t size = h.masterSizes[i];
-        m.Set("size", size <= static_cast<uint64_t>(INT64_MAX) ? Value::Int(static_cast<int64_t>(size)) : Value::Str(std::to_string(size)));
+        // Decimal text, always: the master size is a uint64 (TES4.DATA), shown as export and build-db show one.
+        m.Set("size", Value::Str(std::to_string(h.masterSizes[i])));
         masters.Items().push_back(std::move(m));
     }
     Value byType = Value::Map();
@@ -386,7 +385,7 @@ a script or an agent should read it:
    "flag_names":["ESM","Localized"],"localized":true,"loads_as_master":true,
    "loads_light":false,"next_object_id":"0xFF003289","header_record_count":20874,
    "overrides_listed":2044,"intv":404,"incc":88,"author":"bnesmith","description":"",
-   "masters":[{"index":0,"name":"Skyrim.esm","size":0}],"records":16065,
+   "masters":[{"index":0,"name":"Skyrim.esm","size":"0"}],"records":16065,
    "records_by_type":{"ACHR":39,...}}
 
 intv and incc are null when the plugin has none; author and description are "".
@@ -845,7 +844,9 @@ WHAT IS IN IT (schema version 16)
   st_tables, st_columns  the data dictionary: every table and column, with
                   its subrecord, its skqe export path, what a key column
                   refers to, xEdit's name for the subrecord, and notes
-                  (how to read a BLOB column). disp_transform: how the
+                  (how to read a BLOB column; a uint64 column holds 20-digit
+                  text: compare it with printf('%020d', n), never a bare
+                  number). disp_transform: how the
                   Creation Kit shows a stored number ("x255", "1/x", "/24",
                   ... "if:type=1,3"): skqe export --display applies it.
 

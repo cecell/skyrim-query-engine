@@ -267,7 +267,26 @@ void TestReview313bFields() {
     CHECK(Refused(R"({"t":"packed","size":"uint8","do":[{"id":"_unnamed_bits","bits":"0-3"}]})"));
 }
 
+// Review 313c: a bool that shows a number takes its own value back; add-sub of a packed integer does not list
+// its unnamed bits as left at zero; the reserved name in any case.
+void TestReview313cFields() {
+    Bytes perk = OneOf("PERK", {{"EDID", Str("P")}, {"DATA", Bytes{0, 0, 1, 2, 0}}});
+    Fixture f(perk);
+    OpResult r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"DATA.playable","value":2})"));
+    CHECK(r.ok && Same(f.Out(), perk));
+    Bytes scen = OneOf("SCEN", {{"EDID", Str("S")}});
+    Fixture g(scen);
+    r = g.ed->Apply(Op(R"({"op":"add-sub","form":"Test.esp:000800","sig":"INAM","value":{"action_index":3},"after":"EDID"})"));
+    CHECK(r.ok && BytesOf(g.Out(), 0x01000800, "INAM") == U32Bytes(3));
+    bool unnamedWarned = false;
+    for (const auto& w : r.warnings) unnamedWarned = unnamedWarned || w.find("_unnamed_bits") != std::string::npos;
+    CHECK(!unnamedWarned);
+    CHECK(Refused(R"([{"t":"uint8","id":"_Unnamed_Bits"}])"));
+    CHECK(Refused(R"({"t":"packed","size":"uint8","do":[{"id":"_UNNAMED_BITS","bits":"0-3"}]})"));
+}
+
 void RunCatalogEngineDataTests() {
+    TestReview313cFields();
     TestReview313bFields();
     TestReview313Fields();
     TestVmadNames();

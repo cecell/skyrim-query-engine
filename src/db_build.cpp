@@ -1512,8 +1512,9 @@ SELECT DISTINCT record_type AS signature FROM st_tables WHERE record_type IS NOT
 // st_columns.notes of every uint64 column.
 const char kUint64Note[] =
     "uint64 as 20-digit decimal text with leading zeros (SQLite has no unsigned 64-bit integer): ORDER BY, MIN, MAX "
-    "and comparisons with a 20-digit text work as numbers, e.g. data > '00000000000000001000' or data > printf('%020d', 1000); "
-    "ltrim(data, '0') shows it without the zeros (empty for 0).";
+    "and comparisons with a 20-digit text work as numbers, e.g. data = printf('%020d', 0), data > printf('%020d', 1000) "
+    "or data > '00000000000000001000'. Never compare it with a bare number (data = 0 matches nothing: text is not a number "
+    "in SQLite). ltrim(data, '0') shows it without the zeros (empty for 0). Inside a JSON column a uint64 is plain decimal text.";
 
 // st_columns.notes of every BLOB column.
 const char kBlobNote[] = "raw bytes; SELECT hex(col) for hex text";
