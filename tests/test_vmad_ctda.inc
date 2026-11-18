@@ -421,7 +421,7 @@ void TestVmadProperties() {
     Bytes strE = Join({Bytes{1, 0}, Bytes{0xE9}});
     std::vector<Case> cases = {
         {R"({"op":"vmad-add-property","form":"Test.esp:000800","script":"A","property":"O","type":"Object","value":"Skyrim.esm:012EB7"})", PropBytes("O", 1, obj)},
-        {R"({"op":"vmad-add-property","form":"Test.esp:000800","script":"A","property":"S","type":"String","value":"é"})", PropBytes("S", 2, strE)},
+        {R"({"op":"vmad-add-property","form":"Test.esp:000800","script":"A","property":"S","type":"String","value":"\u00e9"})", PropBytes("S", 2, strE)},
         {R"({"op":"vmad-add-property","form":"Test.esp:000800","script":"A","property":"I","type":"Int32","value":-2147483648})", PropBytes("I", 3, U32Bytes(0x80000000))},
         {R"({"op":"vmad-add-property","form":"Test.esp:000800","script":"A","property":"F","type":"Float","value":"raw:3DCCCCCD"})", PropBytes("F", 4, floatBits)},
         {R"({"op":"vmad-add-property","form":"Test.esp:000800","script":"A","property":"B","type":"Bool","value":true})", PropBytes("B", 5, Bytes{1})},
@@ -450,7 +450,7 @@ void TestVmadProperties() {
              R"({"op":"vmad-add-property","form":"Test.esp:000800","script":"A","property":"X","type":"Int32","value":2147483648})",
              R"({"op":"vmad-add-property","form":"Test.esp:000800","script":"A","property":"X","type":"Int32","value":1.5})",
              R"({"op":"vmad-add-property","form":"Test.esp:000800","script":"A","property":"X","type":"Bool","value":1})",
-             R"({"op":"vmad-add-property","form":"Test.esp:000800","script":"A","property":"X","type":"String","value":"Ж"})",
+             R"({"op":"vmad-add-property","form":"Test.esp:000800","script":"A","property":"X","type":"String","value":"\u0416"})",
              R"({"op":"vmad-add-property","form":"Test.esp:000800","script":"A","property":"X","type":"Struct","value":1})",
              R"({"op":"vmad-add-property","form":"Test.esp:000800","script":"A","property":"X","type":"Int32"})",
              R"({"op":"vmad-add-property","form":"Test.esp:000800","script":"A","property":"p","type":"Int32","value":1})",
