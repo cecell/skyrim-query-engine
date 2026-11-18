@@ -2,6 +2,7 @@
 
 #include <windows.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <ctime>
 #include <filesystem>
@@ -36,15 +37,6 @@ std::string Narrow(const std::wstring& w) {
     return s;
 }
 
-bool ParseHexId(const std::string& s, uint32_t* out) {
-    if (s.empty() || s.size() > 8) return false;
-    char* end = nullptr;
-    unsigned long v = strtoul(s.c_str(), &end, 16);
-    if (*end) return false;
-    *out = static_cast<uint32_t>(v) & 0xFFFFFF;
-    return true;
-}
-
 Value IdentityValue(const FileIdentity& id) {
     Value v = Value::Map();
     v.Set("size", Value::Int(static_cast<int64_t>(id.size)));
@@ -56,7 +48,8 @@ Value IdentityValue(const FileIdentity& id) {
 
 void ReadIdentity(const Value* v, FileIdentity* out) {
     if (!v || v->kind() != Value::Kind::Map) return;
-    out->known = true;
+    const Value* crc = v->Find("crc32");
+    out->known = crc && crc->kind() == Value::Kind::String && !crc->AsString().empty();  // "original": {} identifies nothing
     if (const Value* x = v->Find("size")) out->size = static_cast<uint64_t>(x->AsInt());
     if (const Value* x = v->Find("mtime")) out->mtime = x->AsString();
     if (const Value* x = v->Find("mtime_epoch")) out->mtimeEpoch = x->AsInt();
@@ -156,6 +149,13 @@ bool ReadCsv(const std::string& text, MapDocument* out, std::string* error) {
                 if (anomalous) ParseIdentityLine(r9, &anomalous->identity);
             } else if (const char* r10 = after("injected record:")) {
                 if (anomalous) anomalous->records.push_back(std::string(r10 + (*r10 == ' ')));
+            } else if (const char* r11 = after("status:")) {
+                if (anomalous) anomalous->status = std::string(r11 + (*r11 == ' '));
+            } else if (const char* r12 = after("next object id:")) {
+                uint32_t id = 0;
+                std::string t(r12 + (*r12 == ' '));
+                t = t.substr(0, t.find(' '));
+                if (ParseHexId(t, &id)) out->nextObjectId = id;
             }
             continue;
         }
@@ -182,7 +182,11 @@ bool ReadCsv(const std::string& text, MapDocument* out, std::string* error) {
             *error = "bad row: " + line;
             return false;
         }
-        r.placed = !f[1].empty() && ParseHexId(f[1], &r.newId);
+        r.placed = !f[1].empty();
+        if (r.placed && !ParseHexId(f[1], &r.newId)) {
+            *error = "bad new_id: " + line;
+            return false;
+        }
         if (f.size() > 2) r.type = f[2];
         if (f.size() > 3) r.editorId = f[3];
         if (f.size() > 4) r.how = f[4];
@@ -201,6 +205,7 @@ bool ReadJson(const std::string& text, MapDocument* out, std::string* error) {
     ReadIdentity(v.Find("original"), &out->original);
     ReadIdentity(v.Find("compacted"), &out->compacted);
     out->mapSource = Str(v, "map_source");
+    if (uint32_t id = 0; ParseHexId(Str(v, "next_object_id"), &id)) out->nextObjectId = id;
     const Value* map = v.Find("map");
     if (!map || map->kind() != Value::Kind::List) {
         *error = "no \"map\" list";
@@ -213,7 +218,11 @@ bool ReadJson(const std::string& text, MapDocument* out, std::string* error) {
             return false;
         }
         std::string nid = Str(item, "new_id");
-        r.placed = !nid.empty() && ParseHexId(nid, &r.newId);
+        r.placed = !nid.empty();
+        if (r.placed && !ParseHexId(nid, &r.newId)) {
+            *error = "a map row with a bad new_id: \"" + nid + "\"";
+            return false;
+        }
         r.type = Str(item, "type");
         r.editorId = Str(item, "editor_id");
         r.how = Str(item, "how");
@@ -240,6 +249,8 @@ bool ReadJson(const std::string& text, MapDocument* out, std::string* error) {
             AnomalousPatch ap;
             ap.plugin = Str(a, "plugin");
             ReadIdentity(a.Find("identity"), &ap.identity);
+            ap.status = Str(a, "status");
+            if (ap.status.rfind("not updated: injects records", 0) == 0) ap.status.clear();  // the default text
             if (const Value* rs = a.Find("injected_records"); rs && rs->kind() == Value::Kind::List)
                 for (const Value& r : rs->Items())
                     if (r.kind() == Value::Kind::String) ap.records.push_back(r.AsString());
@@ -262,6 +273,63 @@ std::string Hex6Id(uint32_t id) {
     char buf[8];
     snprintf(buf, sizeof(buf), "%06X", id & 0xFFFFFF);
     return buf;
+}
+
+bool ParseHexId(const std::string& s, uint32_t* out) {
+    if (s.empty() || s.size() > 8) return false;
+    uint64_t v = 0;
+    for (char c : s) {
+        int d = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+        if (d < 0) return false;  // signs, spaces, "0x", anything not hex
+        v = v << 4 | static_cast<uint64_t>(d);
+    }
+    if (v > 0xFFFFFF) return false;  // 7-8 digits name a load order index: only 00 is an object ID
+    *out = static_cast<uint32_t>(v);
+    return true;
+}
+
+uint32_t LowestInjectedId(const std::vector<MapRow>& rows) {
+    uint32_t lowest = 0;
+    for (const auto& r : rows)
+        if (IsInjectedRow(r) && r.placed && (lowest == 0 || r.newId < lowest)) lowest = r.newId;
+    return lowest;
+}
+
+bool SameRenumbering(const MapDocument& a, const MapDocument& b) {
+    auto key = [](const MapDocument& d) {
+        std::vector<std::pair<uint32_t, int64_t>> k;
+        for (const auto& r : d.rows) {
+            if (!r.placed) k.push_back({r.oldId, -1});
+            else if (r.newId != r.oldId) k.push_back({r.oldId, static_cast<int64_t>(r.newId)});
+        }
+        std::sort(k.begin(), k.end());
+        return k;
+    };
+    return key(a) == key(b);
+}
+
+std::vector<FileNamedById> FilesNamedByIds(const std::string& plugin, const std::vector<MapRow>& rows) {
+    // FaceGen and voice files name the record by its FormID with index 00, eight hex digits. The seq file
+    // (seq\<plugin without extension>.seq) lists the start-game-enabled quests by FormID.
+    std::vector<FileNamedById> out;
+    auto id8 = [](uint32_t id) { return "00" + Hex6Id(id); };
+    const std::string geom = "meshes\\actors\\character\\facegendata\\facegeom\\" + plugin + "\\";
+    const std::string tint = "textures\\actors\\character\\facegendata\\facetint\\" + plugin + "\\";
+    const std::string voice = "sound\\voice\\" + plugin + "\\*\\*_";
+    bool quest = false;
+    for (const auto& r : rows) {
+        if (!r.placed || r.newId == r.oldId) continue;
+        if (r.type == "NPC_") {
+            out.push_back({r.type, geom + id8(r.oldId) + ".nif", geom + id8(r.newId) + ".nif"});
+            out.push_back({r.type, tint + id8(r.oldId) + ".dds", tint + id8(r.newId) + ".dds"});
+        } else if (r.type == "INFO") {
+            out.push_back({r.type, voice + id8(r.oldId) + "_*", voice + id8(r.newId) + "_*"});
+        } else if (r.type == "QUST") {
+            quest = true;
+        }
+    }
+    if (quest) out.push_back({"QUST", "seq\\" + plugin.substr(0, plugin.find_last_of('.')) + ".seq", ""});
+    return out;
 }
 
 bool IdentityOf(const std::wstring& path, FileIdentity* out) {
@@ -341,6 +409,31 @@ bool WriteMapDocument(const std::wstring& path, const MapDocument& doc, std::str
     v.Set("records", Value::Int(static_cast<int64_t>(doc.rows.size())));
     v.Set("renumbered", Value::Int(static_cast<int64_t>(renumbered)));
     v.Set("not_placed", Value::Int(static_cast<int64_t>(notPlaced)));
+    const uint32_t lowestInjected = LowestInjectedId(doc.rows);
+    if (doc.nextObjectId) v.Set("next_object_id", Value::Str(Hex6Id(doc.nextObjectId)));
+    if (doc.nextObjectId && lowestInjected) {
+        int64_t room = lowestInjected > doc.nextObjectId ? static_cast<int64_t>(lowestInjected - doc.nextObjectId) : 0;
+        v.Set("ids_before_accepted_injections", Value::Int(room));
+        v.Set("ids_before_accepted_injections_note",
+              Value::Str("the next object ID " + Hex6Id(doc.nextObjectId) + " counts up toward the accepted injections at " + Hex6Id(lowestInjected) +
+                         ": after " + std::to_string(room) + " new record(s) the plugin's own new records take IDs the injected records hold"));
+    }
+    const auto files = FilesNamedByIds(doc.plugin, doc.rows);
+    if (!files.empty()) {
+        Value fv = Value::Map();
+        fv.Set("note", Value::Str("files named by the old IDs (FaceGen, voice) or holding them (seq): rename or regenerate them; skqeedit "
+                                  "does not. * stands for any voice type folder or text."));
+        Value list = Value::List();
+        for (const auto& f : files) {
+            Value e = Value::Map();
+            e.Set("type", Value::Str(f.type));
+            e.Set("old", Value::Str(f.oldPath));
+            e.Set("new", Value::Str(f.newPath.empty() ? "(regenerate: it lists quests by FormID)" : f.newPath));
+            list.Items().push_back(std::move(e));
+        }
+        fv.Set("files", std::move(list));
+        v.Set("files_named_by_ids", std::move(fv));
+    }
     Value deps = Value::List();
     for (const auto& d : doc.dependents) {
         Value dv = Value::Map();
@@ -366,7 +459,8 @@ bool WriteMapDocument(const std::wstring& path, const MapDocument& doc, std::str
             Value av = Value::Map();
             av.Set("plugin", Value::Str(a.plugin));
             av.Set("identity", IdentityValue(a.identity));
-            av.Set("status", Value::Str("not updated: injects records into " + doc.plugin + "; most likely an out-of-date patch, replace it"));
+            av.Set("status", Value::Str(a.status.empty() ? "not updated: injects records into " + doc.plugin + "; most likely an out-of-date patch, replace it"
+                                                         : a.status));
             Value rs = Value::List();
             for (const auto& r : a.records) rs.Items().push_back(Value::Str(r));
             av.Set("injected_records", std::move(rs));
@@ -393,6 +487,15 @@ bool WriteMapDocument(const std::wstring& path, const MapDocument& doc, std::str
     csv += IdentityLine("original", doc.original);
     csv += IdentityLine("compacted", doc.compacted);
     csv += "# map source: " + doc.mapSource + "\n";
+    if (doc.nextObjectId) {
+        csv += "# next object id: " + Hex6Id(doc.nextObjectId);
+        if (lowestInjected)
+            csv += " (" + std::to_string(lowestInjected > doc.nextObjectId ? lowestInjected - doc.nextObjectId : 0) +
+                   " ID(s) before the accepted injections at " + Hex6Id(lowestInjected) + ")";
+        csv += "\n";
+    }
+    for (const auto& f : files)
+        csv += "# file named by an ID: " + f.type + " " + f.oldPath + " -> " + (f.newPath.empty() ? "(regenerate)" : f.newPath) + "\n";
     csv += "old_id,new_id,type,editor_id,how\n";
     for (const auto& r : doc.rows)
         csv += Hex6Id(r.oldId) + "," + (r.placed ? Hex6Id(r.newId) : std::string()) + "," + CsvField(r.type) + "," + CsvField(r.editorId) + "," +
@@ -409,8 +512,11 @@ bool WriteMapDocument(const std::wstring& path, const MapDocument& doc, std::str
     for (const auto& a : doc.anomalous) {
         csv += "\n# anomalous patch: " + a.plugin + "\n";
         csv += IdentityLine("identity", a.identity);
-        csv += "# not updated: injects " + std::to_string(a.records.size()) + " record(s) into " + doc.plugin +
-               "; most likely an out-of-date patch, replace it\n";
+        if (a.status.empty())
+            csv += "# not updated: injects " + std::to_string(a.records.size()) + " record(s) into " + doc.plugin +
+                   "; most likely an out-of-date patch, replace it\n";
+        else
+            csv += "# status: " + a.status + "\n";
         for (const auto& r : a.records) csv += "# injected record: " + r + "\n";
     }
     for (const auto& [p, text] : {std::pair{jsonPath, &json}, std::pair{csvPath, &csv}}) {

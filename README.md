@@ -396,22 +396,50 @@ in `src/edit/ops.h`, with undo, redo and structured results).
   or CSV) applied to the plugin itself renumbers its records and sets `HEDR`'s next object ID after the last new ID
   (at least 0x800, past any ID a record already holds); applied to a plugin that has it as a master, it points every
   reference and override at the new IDs. With `--dependents --load-order <plugins.txt> --data <folder>` it does both
-  in one go: the plugin, then every plugin of the load order that has it as a master (all checked first; if any is
-  refused, nothing is written). A plugin that injects records into the one being renumbered (records with its index
-  that are not its records) is an anomalous patch, almost always out of date: its injected IDs are never kept
-  against the new map. It is left as it was and reported, in the result and in the map document, as a patch to
-  replace; with `--dependents` the other plugins are still updated. If you review them and decide the injections
-  are valid, `--accept-injections <patch>` (once per patch) gives the injected records IDs counting down from 0xFFF,
-  lowest old ID first, provided every one of those IDs is free in the renumbered plugin (else nothing is written).
-  They join the map as rows marked `injected by <patch>; accepted by the user`, so the patch and everything that
-  points at those records follow the same map; they don't count for the plugin's next object ID. Refused unless forced: values holding a renumbered record's ID
-  where the catalog marks no FormID (a field that doesn't belong in that record, or a gap in the catalog: report it),
-  and a copy of the plugin the map wasn't made from. A copy the map says is already done (by CRC32) is left alone.
+  in one go: the plugin (the one given must be the map's plugin), then every plugin of the load order that has it as
+  a master. All are checked first, the ops and every file that would be written (an existing output without
+  `--overwrite`, an output over an input, a game Data folder, a folder that can't be made); if any is refused,
+  nothing is written. Plugins the load order lists that are missing from `--data` or don't read refuse it too (their
+  dependents would stay on the old IDs) unless `--allow-missing`; the result lists them either way.
+- **Map rows are checked:** a renumbered record's new ID is never 0, never past 0xFFF, and not below 0x800 when the
+  plugin's `HEDR` is 1.70 (1.71 allows 0x001 up). IDs are hex, 1 to 6 digits (7-8 only with the top byte 00), no
+  sign, no spaces.
+- **What a dependent may hold of the renumbered plugin** (its index on a record or in a field): an old ID of the map
+  (one of the plugin's records) is rewritten. Anything else did not exist in the copy the map was made from:
+  - A record at an ID the map doesn't list as an old ID is injected. That includes an ID that is only a *new* ID of
+    the map, with one exception, which is the rule: when the record has the type and editor ID the map gives the
+    record at that new ID, the dependent was made for a compacted copy of the plugin (it overrides that record at its
+    new place) and is reported as `made_for_compacted_copy`, not as an injection. A copy the map lists as already
+    updated (by CRC32) holds new IDs by right and is left alone.
+  - A reference to an ID that is only a new ID (`new_id_references`), or to an ID the map doesn't list inside the
+    range of its new IDs (`dangling_references`), is refused: once renumbered it would name whatever record the map
+    puts there. Outside that range it is a warning (a record this version of the plugin doesn't have).
+  These plugins are anomalous patches, almost always made for another version: left as they were and reported, in
+  the result and in the map document, as patches to replace; with `--dependents` the other plugins are still
+  updated. If you review an injecting patch and decide the injections are valid, `--accept-injections <patch>` (once
+  per patch) gives the injected records IDs counting down from 0xFFF, lowest old ID first, provided every one of those
+  IDs is free in the renumbered plugin (else nothing is written). They join the map as rows marked `injected by
+  <patch>; accepted by the user`, so the patch and everything that points at those records follow the same map; they
+  don't count for the plugin's next object ID, and the result and the map document say how many IDs the next object
+  ID has left before it reaches them.
+- **Which copy:** the plugin itself must be the copy the map was made from (CRC32), else it is refused unless
+  `force-identity`; the renumbered copy is left alone. A dependent is checked against your copy of the renumbered
+  plugin (`--target-file <file>`, or the one in `--data`): it must be the compacted copy the map names (CRC32), or hold
+  every renumbered record at its new ID with the map's type and editor ID. Compactions of one plugin differ (which
+  plugins were loaded changes which IDs are free), so a map fits only the compacted file it was made with; a
+  mismatch (`target_mismatch`) is refused unless `force-identity`. Values holding a renumbered record's ID where the
+  catalog marks no FormID (a field that doesn't belong in that record, or a gap in the catalog: report it) are refused
+  unless `force-possible`. `force` alone means `force-identity` only.
+- **Files named by FormIDs are not renamed:** renumbered NPC_ (FaceGen `.nif`/`.dds` under `facegendata`), INFO (voice
+  files under `sound\voice\<plugin>`) and QUST (`seq\<plugin>.seq`) records leave those files on the old IDs. The
+  result (`files_to_rename`, a warning) and the map document list them, old and new path; renaming them, and
+  regenerating the seq file, is up to you. A dependent that overrides a renumbered NPC_ or INFO is told the same.
 - **The map document is always written** (`--no-map-doc` skips it): `skqe-ESLification\<plugin>.json` and `.csv`
   beside the output plugin (`--map-doc <file>` puts it elsewhere), and the result says where. It holds the map with
   the size, time and CRC32 of the file before and after, and for each dependent updated its own before and after and
-  the part of the map it uses, and the anomalous patches with the records they inject. Keep it and publish it with the plugin: it is what updates plugins made against the
-  old IDs later.
+  the part of the map it uses, and the anomalous patches with what they hold. Keep it and publish it with the plugin:
+  it is what updates plugins made against the old IDs later. An existing document is added to only when it
+  renumbers the same records to the same IDs; one of another map is refused (move it away, or `--map-doc`).
 - **`add-master`** rewrites every FormID the plugin holds of its own. Values that look
   like FormIDs the catalog doesn't mark are listed in `possibleMisses` and refuse the
   op unless forced.

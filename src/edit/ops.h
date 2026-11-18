@@ -91,6 +91,7 @@ struct OpResult {
     std::string newForm;  // add-record: the form it made
     std::vector<std::string> possibleMisses;  // add-master, copy: values that look like FormIDs the catalog does not mark
     std::shared_ptr<MapApplied> mapApplied;   // apply-map
+    std::vector<std::string> filesToRename;   // apply-map: "old -> new" for files named by a renumbered ID (not renamed)
 };
 
 // A record injected into a plugin by another one (see InjectedRecordsOf).
@@ -155,9 +156,17 @@ private:
 // The master names in a plugin's header (UTF-8), in order.
 std::vector<std::string> MastersOfDocument(const Document& d);
 
-// Records of `d` injected into `target` (one of its masters): they carry target's index but the map lists none of
-// them, as old or new ID. Object ID, type, editor ID. Empty when target is not a master of d.
+// Records of `d` injected into `target` (one of its masters): they carry target's index at an ID that is none of
+// the target's records in the map (no old ID). An ID that is only a new ID counts as injected too, unless the record
+// has the type and editor ID of the map's record at that ID (then `d` was made for a compacted copy: not an
+// injection) or `d` is a copy the map lists as already updated (by CRC32). Object ID, type, editor ID. Empty when
+// target is not a master of d.
 std::vector<InjectedRecord> InjectedRecordsOf(const Document& d, const std::string& target, const MapDocument& m);
+
+// Whether Save could write `path`: not into a Skyrim Special Edition\Data folder, not over an existing file unless
+// overwrite, not over any of `inputs` (by file ID, so hard links count), and its folder exists or can be made (the
+// nearest existing ancestor is a folder). Writes nothing.
+bool CanWriteOutput(const std::wstring& path, bool overwrite, const std::vector<std::wstring>& inputs, std::string* why);
 
 // Corpus self-check of one plugin, read-only.
 struct SelfCheck {

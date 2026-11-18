@@ -47,7 +47,8 @@ struct DependentSection {
 struct AnomalousPatch {
     std::string plugin;
     FileIdentity identity;
-    std::vector<std::string> records;  // "TYPE Owner:XXXXXX EditorID" of the injected records
+    std::string status;                // why it was left as it was; "" = injects records (the default text)
+    std::vector<std::string> records;  // "TYPE Owner:XXXXXX EditorID" of the injected records (or what was found)
 };
 
 struct MapDocument {
@@ -57,7 +58,30 @@ struct MapDocument {
     std::vector<MapRow> rows;
     std::vector<DependentSection> dependents;
     std::vector<AnomalousPatch> anomalous;
+    // The renumbered plugin's HEDR next object ID after the map (0 = not known). With accepted injections (rows
+    // counting down from 0xFFF) the document states how many IDs are left between the two.
+    uint32_t nextObjectId = 0;
 };
+
+// A file named by a record's FormID (FaceGen of an NPC_, voice files of an INFO) or holding FormIDs (the seq file
+// of start-game-enabled quests): renumbering the record leaves it behind. skqeedit never renames or rewrites them;
+// the result and the map document list them.
+struct FileNamedById {
+    std::string type;     // NPC_, INFO, QUST
+    std::string oldPath;  // Data-relative; * stands for any folder or text
+    std::string newPath;  // the same file for the new ID ("" for a file to regenerate, not rename)
+};
+std::vector<FileNamedById> FilesNamedByIds(const std::string& plugin, const std::vector<MapRow>& rows);
+
+// The lowest new ID among accepted injection rows (0 when there are none).
+uint32_t LowestInjectedId(const std::vector<MapRow>& rows);
+
+// True when both maps renumber the same records to the same IDs and leave the same ones unplaced (rows that keep
+// their ID, type, editor ID and how don't count).
+bool SameRenumbering(const MapDocument& a, const MapDocument& b);
+
+// An object ID as map documents write it: 1 to 6 hex digits, or 7-8 with the top byte 00. No sign, no spaces.
+bool ParseHexId(const std::string& s, uint32_t* out);
 
 // A map document from its JSON or CSV form (by extension; anything not .csv is read as JSON).
 bool ReadMapDocument(const std::wstring& path, MapDocument* out, std::string* error);
