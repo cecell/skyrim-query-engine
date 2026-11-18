@@ -1675,6 +1675,93 @@ void TestUpgradeWithMasters() {
     fs::remove_all(dir, ec);
 }
 
+// upgrade-le runs only on an LE plugin: HEDR 0.94 with records below form 44. Anything else is refused untouched.
+void TestUpgradeOnlyLe() {
+    Bytes refr = Join({Sub("NAME", U32Bytes(0x00000007)), Sub("DATA", Join({Bytes(20, 0), F32Bytes(-0.5f)}))});
+    Bytes cell = Join({Sub("EDID", Str("C")), Sub("DATA", Bytes{1, 0})});
+    auto build = [&](float version, uint16_t fv) {
+        uint32_t cellId = 0x01000800;
+        Bytes kids = Group(cellId, 6, Group(cellId, 9, Rec("REFR", 0, 0x01000801, refr, fv)));
+        Bytes groups = Group(Label("CELL"), 0, Group(0, 2, Group(0, 3, Join({Rec("CELL", 0, cellId, cell, 44), kids}))));
+        Bytes tes4 = Join({Sub("HEDR", Hedr(version, 4, 0x29FB)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0))});
+        return Join({Rec("TES4", 0, 0, tes4, version < 1.0f ? 43 : 44), groups});
+    };
+    // An SE plugin (1.71) with a form-43 reference: refused, nothing changed.
+    Bytes se = build(1.71f, 43);
+    Fixture f(se);
+    OpResult r = f.ed->Apply(Op(R"({"op":"upgrade-le"})"));
+    CHECK(!r.ok && r.code == "not_le");
+    CHECK(Same(f.Out(), se));
+    // HEDR 0.94 but every record already at form 44: nothing to convert, refused.
+    Bytes done = build(0.94f, 44);
+    Fixture g(done);
+    r = g.ed->Apply(Op(R"({"op":"upgrade-le"})"));
+    CHECK(!r.ok && r.code == "not_le");
+    CHECK(Same(g.Out(), done));
+    // The LE plugin itself: converted.
+    Upgraded u = Upgrade(build(0.94f, 43));
+    CHECK(u.res.ok);
+}
+
+// Form 44 is written only on records whose layout was converted (or needs none): a body that can't be read, a
+// record below form 40 and a BODT that is not 12 bytes keep their form version and are listed as not done.
+void TestUpgradeKeepsUnconverted() {
+    Bytes overrun = Join({Sub("EDID", Str("Bad")), Bytes{'D', 'A', 'T', 'A', 50, 0, 1, 2}});
+    Bytes old = Join({Sub("EDID", Str("Old")), Sub("DATA", Bytes(8, 0))});
+    Bytes armo = Join({Sub("EDID", Str("Arm")), Sub("BODT", Bytes(8, 0))});
+    Bytes good = Join({Sub("EDID", Str("Good"))});
+    Bytes in = LePlugin({"Skyrim.esm"}, Join({Group(Label("KYWD"), 0, Join({Rec("KYWD", 0, 0x01000800, overrun, 43), Rec("KYWD", 0, 0x01000804, good, 43)})),
+                                              Group(Label("MISC"), 0, Rec("MISC", 0, 0x01000801, old, 20)),
+                                              Group(Label("ARMO"), 0, Rec("ARMO", 0, 0x01000802, armo, 43))}));
+    Upgraded u = Upgrade(in);
+    CHECK(u.res.ok);
+    if (!u.plugin) return;
+    CHECK(u.Rec(0x01000804) && u.Rec(0x01000804)->formVersion == 44);
+    CHECK(u.Rec(0x01000800) && u.Rec(0x01000800)->formVersion == 43);
+    CHECK(u.Rec(0x01000801) && u.Rec(0x01000801)->formVersion == 20);
+    CHECK(u.Rec(0x01000802) && u.Rec(0x01000802)->formVersion == 43 && u.Has(0x01000802, "BODT"));
+    CHECK(u.Count("form_version_44") == 1);
+    CHECK(u.Warned("form_version_kept"));
+}
+
+// The QUST version byte of an override is not guessed when its master isn't loaded: left as it is, with a warning.
+void TestUpgradeQustNoMaster() {
+    Bytes dnam = {0, 0, 50, 17, 0, 0, 0, 0, 0, 0, 0, 0};
+    Bytes qOver = Join({Sub("EDID", Str("Q")), Sub("DNAM", dnam)});
+    Bytes qNew = Join({Sub("EDID", Str("Q2")), Sub("DNAM", dnam)});
+    Bytes in = LePlugin({"Skyrim.esm"}, Group(Label("QUST"), 0, Join({Rec("QUST", 0, 0x00000901, qOver, 43), Rec("QUST", 0, 0x01000800, qNew, 43)})));
+    Upgraded u = Upgrade(in);
+    CHECK(u.res.ok);
+    if (!u.plugin) return;
+    CHECK(u.SubOf(0x00000901, "DNAM")[3] == 17);
+    CHECK(u.Count("qust_version_override_65") == 0);
+    CHECK(u.Warned("qust_override_not_checked_against_masters"));
+    CHECK(u.SubOf(0x01000800, "DNAM")[3] == 0xFF);  // a new quest needs no master
+}
+
+// FormIDs whose index is past the master list: also in records already at form 44 and in ONAM; refused when two
+// records would get one FormID.
+void TestUpgradeIndexFixEverywhere() {
+    Bytes cont = Join({Sub("EDID", Str("Box")), Sub("COCT", U32Bytes(1)), Sub("CNTO", Join({U32Bytes(0x02000555), U32Bytes(1)}))});
+    Bytes misc = Join({Sub("EDID", Str("Thing"))});
+    Bytes onam = Join({U32Bytes(0x00000123), U32Bytes(0x02000900)});
+    Bytes in = LePlugin({"Skyrim.esm"}, Join({Group(Label("CONT"), 0, Rec("CONT", 0, 0x01000800, cont, 44)),
+                                              Group(Label("MISC"), 0, Join({Rec("MISC", 0, 0x01000555, misc, 43), Rec("MISC", 0, 0x01000900, misc, 43)}))}),
+                        Sub("ONAM", onam));
+    Upgraded u = Upgrade(in);
+    CHECK(u.res.ok);
+    if (!u.plugin) return;
+    CHECK(U32At(u.SubOf(0x01000800, "CNTO"), 0) == 0x01000555);
+    Bytes o = u.SubOf(0, "ONAM");
+    CHECK(o.size() == 8 && U32At(o, 0) == 0x00000123 && U32At(o, 4) == 0x01000900);
+    // A stored 03000800 next to an own 01000800: both would be 01000800.
+    Bytes clash = LePlugin({"Skyrim.esm"}, Group(Label("MISC"), 0, Join({Rec("MISC", 0, 0x01000800, misc, 43), Rec("MISC", 0, 0x03000800, misc, 43)})));
+    Fixture f(clash);
+    OpResult r = f.ed->Apply(Op(R"({"op":"upgrade-le"})"));
+    CHECK(!r.ok && r.code == "duplicate_form");
+    CHECK(Same(f.Out(), clash));
+}
+
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
@@ -1724,6 +1811,10 @@ int wmain(int argc, wchar_t** argv) {
     TestUpgradeUnusedBytes();
     TestUpgradeVmad();
     TestUpgradeDrops();
+    TestUpgradeOnlyLe();
+    TestUpgradeKeepsUnconverted();
+    TestUpgradeQustNoMaster();
+    TestUpgradeIndexFixEverywhere();
     TestUpgradeWithMasters();
     printf("%d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;

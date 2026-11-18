@@ -2823,7 +2823,7 @@ struct Editor::Impl {
         o.dataDir = DataDir(op);
         LeUpgradeResult r;
         std::string err;
-        if (!UpgradeLe(doc, cat, e.data_->order, o, &r, &err)) return Fail("upgrade_refused", err);
+        if (!UpgradeLe(doc, cat, e.data_->order, o, &r, &err)) return Fail(r.errorCode.empty() ? "upgrade_refused" : r.errorCode.c_str(), err);
         e.LoadHeaderFacts();
         // Masters of masters, placed by the load order rules as the Creation Kit inserts them.
         for (const auto& m : r.addMasters) {
@@ -3429,12 +3429,14 @@ const char* OpHelp() {
       (give version 1.71 in the same op). The localized flag is not changed here.
   {"op":"upgrade-le"[,"ck_drops":true][,"keep_order":true][,"data":"<folder>"]}
       A Skyrim LE plugin (HEDR 0.94, records at form 43 or 40) converted to SE's
-      form 44 as the Creation Kit converts it on save: every record at form 44,
-      HEDR 1.71, SE layouts (BODT to BOD2, CRDT, STAT/WRLD/AMMO/WATR sizes), the
+      form 44 as the Creation Kit converts it on save; anything else is refused
+      (not_le). Every converted record at form 44 (one whose layout is not
+      converted keeps its version and is listed), HEDR 1.71, SE layouts (BODT to BOD2, CRDT, STAT/WRLD/AMMO/WATR sizes), the
       SE fields the Creation Kit adds, values SE reads otherwise (DIAL subtype,
-      BOOK type, QUST version byte, negative Z rotation, LAND opacity steps),
-      unused bytes zeroed, FormIDs whose index is past the master list made the
-      plugin's own, lists the Creation Kit reverses reversed (keep_order keeps
+      BOOK type, QUST version byte (an override's only with its master loaded),
+      negative Z rotation, LAND opacity steps), unused bytes zeroed, FormIDs
+      whose index is past the master list made the plugin's own everywhere
+      (refused as duplicate_form if two records would get one FormID), lists the Creation Kit reverses reversed (keep_order keeps
       them). With the masters (data or --data): master names in their file's
       case, masters of masters added, override checks. Bytes where the Creation
       Kit writes leftover memory are written as zero. What it would also drop

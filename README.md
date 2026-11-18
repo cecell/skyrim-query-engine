@@ -416,13 +416,17 @@ in `src/edit/ops.h`, with undo, redo and structured results).
 - **Skyrim LE plugins to SE (`upgrade-le`):** `skqeedit upgrade-le X.esp --data "<Skyrim>\Data" --out Y.esp`
   converts a plugin saved by the LE Creation Kit (HEDR 0.94, records at form 43 or 40) to form 44 the way the SE
   Creation Kit converts it when it saves, without the Creation Kit. Each record is converted by its own form version.
-  Every record goes to form 44 and `HEDR` to 1.71. Layouts change to SE's: `BODT` becomes `BOD2` (the non-playable
+  Anything else is refused (`not_le`): a plugin whose `HEDR` is not 0.94, or one with no record below form 44.
+  Every converted record goes to form 44 and `HEDR` to 1.71; a record whose layout is not converted keeps its form
+  version and is listed (a body that can't be read, a record below form 40, a `BODT` that is not 12 bytes). Layouts change to SE's: `BODT` becomes `BOD2` (the non-playable
   bit becomes record flag 0x4), and `WEAP.CRDT` goes to 24 bytes. `STAT.DNAM`, `WRLD.MNAM`, `AMMO.DATA` and
   `WATR.DNAM` get their SE sizes and defaults. The fields an SE save always has are added (`MGEF.SNDD`,
   `WTHR.HNAM`, `LTEX.INAM`, `WATR.NAM5`, `ENCH.ENIT`). Values SE reads another way are rewritten: the `DIAL`
-  subtype, `BOOK` type 255, the `QUST` version byte, negative Z rotations, `LAND` opacity (1/255 steps), flat
+  subtype, `BOOK` type 255, the `QUST` version byte (an override's only when its master is loaded; otherwise it is
+  left and listed), negative Z rotations, `LAND` opacity (1/255 steps), flat
   portal boxes. Script and property names lose a trailing NUL. Unused bytes become zero. FormIDs whose index is past
-  the master list become the plugin's own. The lists a Creation Kit save reverses are reversed (`keep_order` keeps
+  the master list become the plugin's own, in every record, group label and `ONAM`; when that would give two records
+  one FormID, the op is refused (`duplicate_form`). The lists a Creation Kit save reverses are reversed (`keep_order` keeps
   them). With `--data`, it also reads the masters: master names get their file's case, masters of masters are
   added (`Update.esm` before `HearthFires.esm`), and overrides are checked against the masters. It never writes
   there. Where a Creation Kit save writes leftover memory or a hash-table order, the op writes zero or keeps the

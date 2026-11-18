@@ -289,7 +289,6 @@ struct Upgrader {
     Masters mastersLoaded;
     bool haveMasters = false;
     std::set<uint32_t> dropped;  // stored FormIDs dropped
-    uint64_t olderRecords = 0;
 
     Upgrader(Document& d, const PatternCatalog& c, const FieldOrder& o, const LeUpgradeOptions& op, LeUpgradeResult& r)
         : doc(d), cat(c), order(o), opt(op), res(r) {}
@@ -793,18 +792,19 @@ struct Upgrader {
         if (rt == "QUST") {
             size_t i = b.Find("DNAM");
             if (i != SIZE_MAX && b.subs[i].size >= 4) {
-                bool inMaster = false;
+                bool inMaster = false, known = true;
                 if (override) {
                     if (Knows(id)) {
                         Masters::Hit h;
                         inMaster = mastersLoaded.Winner(OwnerOf(id), id, &h) && h.record->type == "QUST";
                     } else {
-                        inMaster = true;
+                        // Without its master the byte would be a guess: left as it is.
+                        known = false;
                         NotDone("qust_override_not_checked_against_masters", form);
                     }
                 }
                 uint8_t want = inMaster ? 0x41 : 0xFF;
-                if (b.subs[i].data[3] != want) {
+                if (known && b.subs[i].data[3] != want) {
                     Bytes c = b.Copy(i);
                     c[3] = want;
                     b.Set(i, std::move(c));
@@ -918,23 +918,6 @@ struct Upgrader {
             SetU32(c.get(), 12, id);
             Did("formid_index_past_masters", form + " record");
         }
-        if (fv >= kSeFormVersion) {
-            std::string why = DropReason(n, rt, id, nullptr, world);
-            if (!why.empty()) {
-                if (opt.ckDrops) {
-                    Did(why.c_str(), form);
-                    *drop = true;
-                    return nullptr;
-                }
-                NotDone(why.c_str(), form);
-            }
-            return id == oldId ? np : c;
-        }
-        if (fv < 40) ++olderRecords;
-        c->header[20] = static_cast<uint8_t>(kSeFormVersion);
-        c->header[21] = 0;
-        Did("form_version_44", form);
-
         Body b;
         Bytes scratch;
         const uint8_t* body;
@@ -948,12 +931,8 @@ struct Upgrader {
                 parsed = true;
             }
         }
-        if (!parsed) {
-            res.warnings.push_back(form + " " + rt + ": body can't be read; only the form version changed");
-            return c;
-        }
-
-        std::string why = DropReason(n, rt, id, &b, world);
+        const bool converted = fv < kSeFormVersion;
+        std::string why = DropReason(n, rt, id, converted && parsed ? &b : nullptr, world);
         if (!why.empty()) {
             if (opt.ckDrops) {
                 Did(why.c_str(), form);
@@ -962,6 +941,28 @@ struct Upgrader {
             }
             NotDone(why.c_str(), form);
         }
+        // Form 44 tells the game to read the SE layout: it is written only on records whose layout is converted
+        // here (or needs no change). The rest keep their form version (FormID indexes are still fixed).
+        const char* keep = nullptr;
+        if (converted) {
+            if (!parsed) keep = "form_version_kept_body_unreadable";
+            else if (fv < 40) keep = "form_version_kept_older_than_40";
+            else if (BodtNotConvertible(b, rt)) keep = "form_version_kept_bodt_not_12_bytes";
+        }
+        if (!converted || keep) {
+            if (keep) NotDone(keep, form + " " + rt);
+            if (!parsed) return id == oldId ? np : c;
+            std::vector<bool> decoded;
+            auto traces = TraceAll(rt, fv, localized, b.subs, cat, &decoded);
+            FixIndexes(b, traces, form);
+            if (!b.changed) return id == oldId ? np : c;
+            SetBody(c.get(), b);
+            return c;
+        }
+        c->header[20] = static_cast<uint8_t>(kSeFormVersion);
+        c->header[21] = 0;
+        Did("form_version_44", form);
+
         std::vector<bool> decoded;
         auto traces = TraceAll(rt, fv, localized, b.subs, cat, &decoded);
         FixIndexes(b, traces, form);
@@ -978,15 +979,25 @@ struct Upgrader {
         ReportOnly(b, rt, form);
         PortalData(b, rt, form);
 
-        if (b.changed) {
-            auto plain = std::make_shared<Bytes>();
-            EmitBody(b.subs, plain.get());
-            c->plain = plain;
-            c->stored = nullptr;
-            c->storedSize = 0;
-            c->owned.reset();
-        }
+        if (b.changed) SetBody(c.get(), b);
         return c;
+    }
+
+    static void SetBody(Node* c, const Body& b) {
+        auto plain = std::make_shared<Bytes>();
+        EmitBody(b.subs, plain.get());
+        c->plain = plain;
+        c->stored = nullptr;
+        c->storedSize = 0;
+        c->owned.reset();
+    }
+
+    // A BODT the SE layout can't be made from (it is converted only from its 12-byte form).
+    static bool BodtNotConvertible(const Body& b, const std::string& rt) {
+        if (rt != "ARMO" && rt != "ARMA" && rt != "RACE") return false;
+        for (size_t i = 0; i < b.subs.size(); ++i)
+            if (SigIs(b.subs[i].sig, "BODT") && b.subs[i].size != 12) return true;
+        return false;
     }
 
     // A group's children; null for a group left empty by drops.
@@ -1107,15 +1118,22 @@ struct Upgrader {
                 Did("header_text_nul_added", std::string(doc.name()) + " " + sig);
             }
         }
-        // ONAM: forms dropped leave it.
+        // ONAM: indexes past the master list fixed as everywhere; forms dropped leave it.
         size_t o = b.Find("ONAM");
-        if (o != SIZE_MAX && !dropped.empty()) {
+        if (o != SIZE_MAX) {
             Bytes c;
+            bool fixed = false;
             for (size_t k = 0; k + 4 <= b.subs[o].size; k += 4) {
                 uint32_t v = U32(b.subs[o].data + k);
-                if (!dropped.count(v)) AppendU32(&c, v);
+                uint32_t f = FixIndex(v);
+                fixed = fixed || f != v;
+                if (!dropped.count(f)) AppendU32(&c, f);
             }
-            if (c.size() != b.subs[o].size) b.Set(o, std::move(c));
+            for (size_t k = b.subs[o].size - b.subs[o].size % 4; k < b.subs[o].size; ++k) c.push_back(b.subs[o].data[k]);
+            if (fixed || c.size() != b.subs[o].size) {
+                b.Set(o, std::move(c));
+                if (fixed) Did("formid_index_past_masters", doc.name() + " ONAM");
+            }
         }
         auto c = std::make_shared<Node>(t);
         c->span = nullptr;
@@ -1133,10 +1151,67 @@ struct Upgrader {
     }
     NodePtr tes4;
 
+    // An LE plugin: HEDR 0.94, and at least one record below form 44 (what there is to convert).
+    bool IsLe(std::string* error) {
+        const Node& t = *doc.tes4();
+        Bytes scratch;
+        const uint8_t* body;
+        size_t size;
+        float version = 0;
+        bool haveHedr = false;
+        if (Document::PlainBody(t, &scratch, &body, &size)) {
+            ParsedBody p = ParseBody(body, size);
+            for (const SubView& s : p.subs) {
+                if (SigIs(s.sig, "HEDR") && s.size >= 12) {
+                    version = F32(s.data);
+                    haveHedr = true;
+                    break;
+                }
+            }
+        }
+        if (!haveHedr || !(version >= 0.935f && version < 0.945f)) {
+            char vt[32];
+            snprintf(vt, sizeof(vt), "%.2f", version);
+            *error = haveHedr ? std::string("HEDR version ") + vt + ": upgrade-le converts Skyrim LE plugins (HEDR 0.94) only"
+                              : "no usable HEDR: upgrade-le converts Skyrim LE plugins (HEDR 0.94) only";
+            return false;
+        }
+        bool older = false;
+        std::function<void(const Node&)> walk = [&](const Node& n) {
+            for (const auto& c : n.children) {
+                if (older) return;
+                if (c->isGroup) walk(*c);
+                else if (!SigIs(c->sig(), "TES4") && c->formVersion() < kSeFormVersion) older = true;
+            }
+        };
+        walk(doc.root());
+        if (!older) {
+            *error = "HEDR 0.94, but every record is at form 44 already: nothing to convert";
+            return false;
+        }
+        return true;
+    }
+
     bool Run(std::string* error) {
         masters = MastersOfDocument(doc);
         self = static_cast<uint32_t>(masters.size());
         localized = (doc.tes4()->flags() & 0x80) != 0;
+        if (!IsLe(error)) {
+            res.errorCode = "not_le";
+            return false;
+        }
+        // The index fix must not give two records one FormID.
+        std::map<uint32_t, uint32_t> fixedFrom;
+        for (const auto& [fid, paths] : doc.Index()) {
+            auto [it, fresh] = fixedFrom.emplace(FixIndex(fid), fid);
+            if (!fresh && it->second != fid) {
+                res.errorCode = "duplicate_form";
+                char buf[96];
+                snprintf(buf, sizeof(buf), "records %08X and %08X would both be %08X", it->second, fid, it->first);
+                *error = std::string(buf) + " once FormID indexes past the master list are made the plugin's own";
+                return false;
+            }
+        }
         for (const auto& [fid, paths] : doc.Index()) present.insert(FixIndex(fid));
 
         if (!opt.dataDir.empty()) {
@@ -1180,10 +1255,6 @@ struct Upgrader {
         }
         if (!Header(error)) return false;
         root->children.insert(root->children.begin(), tes4);
-        if (olderRecords) {
-            res.warnings.push_back(std::to_string(olderRecords) +
-                                   " record(s) older than form 40: raised to 44, but their older layouts are not converted");
-        }
         doc.SetRoot(root);
         // HEDR's count, now that the tree is final.
         Body hb;
@@ -1241,7 +1312,9 @@ const char* LeUpgradeRuleHelp() {
   npc_chargen_preset_flag_from_master (masters).
 With ck_drops: deleted_own_record, reference_base_missing, reference_base_deleted (masters),
   override_of_other_type (masters), land_in_world_using_parent_land (masters),
-  list_entry_missing_form_dropped, land_alpha_layer_past_5_dropped, refr_xptl_dropped.)";
+  list_entry_missing_form_dropped, land_alpha_layer_past_5_dropped, refr_xptl_dropped.
+Listed as not done: form_version_kept_body_unreadable, form_version_kept_older_than_40,
+  form_version_kept_bodt_not_12_bytes, qust_override_not_checked_against_masters.)";
 }
 
 }  // namespace skqe::edit
