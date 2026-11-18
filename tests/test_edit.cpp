@@ -2017,6 +2017,12 @@ void TestColourComponent() {
     r = f.ed->Apply(Op(R"({"op":"set","form":"Skyrim.esm:000900","field":"CNAM[1]","value":256})"));
     CHECK(!r.ok && r.code == "bad_value");
     CHECK(Same(f.Out(), mid));
+    // A colour inside a structure.
+    Fixture g(OneRecord("LGTM", Join({Sub("EDID", Str("Light")), Sub("DATA", Bytes(64, 0))})));
+    CHECK(g.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"DATA.directional[1]","value":7})")).ok);
+    Bytes want(64, 0);
+    want[5] = 7;
+    CHECK(BytesOf(g.Out(), 0x01000800, "DATA") == want);
 }
 
 }  // namespace
