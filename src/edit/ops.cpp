@@ -1019,8 +1019,14 @@ struct Editor::Impl {
         const Value* val = op.Find("value");
         if (SigIs(fp.sig, "EDID") && inner.empty() && val && val->IsString()) {
             const std::string& edid = val->AsString();
-            if (rt == "GMST" && (stored >> 24 < SelfIndex() || edid.empty()) && !force) {
-                return Fail("bad_op", "a GMST is identified by its EDID: renaming it makes another setting; force to do it anyway");
+            if (!EditorIdText(edid)) return false;
+            if (rt == "GMST" && !force) {
+                const SubView& now = b.subs[target];
+                std::string before(reinterpret_cast<const char*>(now.data), strnlen(reinterpret_cast<const char*>(now.data), now.size));
+                if (!GmstEditorId(edid, &before, stored >> 24 < SelfIndex())) {
+                    res.message += "; force to do it anyway";
+                    return false;
+                }
             }
             if (edid.empty()) {
                 // The Creation Kit writes no EDID for an empty editor ID.
@@ -2572,7 +2578,8 @@ struct Editor::Impl {
         const Value* edidValue = op.Find("edid");
         // The Creation Kit writes no EDID for an empty editor ID.
         if (edidValue && edidValue->IsString() && edidValue->AsString().empty()) edidValue = nullptr;
-        if (t == "GMST" && !edidValue) return Fail("bad_op", "a GMST is identified by its EDID: give edid");
+        if (edidValue && edidValue->IsString() && !EditorIdText(edidValue->AsString())) return false;
+        if (t == "GMST" && !GmstEditorId(edidValue && edidValue->IsString() ? edidValue->AsString() : "", nullptr, false)) return false;
         if (edidValue && edidValue->IsString() && !CheckEditorIdFree(edidValue->AsString(), 0)) return false;
         uint32_t flags = 0;
         if (const Value* f = op.Find("flags")) {
@@ -2677,6 +2684,28 @@ struct Editor::Impl {
         res.newForm = doc.name() + ":" + Hex6(formId);
         Changed(res.newForm, "add-record", t, "", "");
         MissingFieldsWarning(t, b);
+        return true;
+    }
+
+    // Editor IDs: one rule for every op that writes one (add-record, set, copy-as-new, duplicate). The text is
+    // printable ASCII (bad_value); a game setting's (gmst_edid) is there, names a new setting only where the op makes
+    // one, and keeps its first letter, which is the setting's value type; it is unique in the plugin (duplicate_edid,
+    // CheckEditorIdFree).
+    bool EditorIdText(const std::string& edid) {
+        for (unsigned char ch : edid)
+            if (ch < 0x20 || ch > 0x7E) return Fail("bad_value", "edid: printable ASCII only");
+        return true;
+    }
+    // `before`: the editor ID the setting has now (set) or its source's (a copy); null for a new record. `override_`:
+    // the record overrides a master's setting, which its editor ID names.
+    bool GmstEditorId(const std::string& edid, const std::string* before, bool override_) {
+        if (edid.empty()) return Fail("gmst_edid", "a game setting is named by its editor ID: it needs one (edid)");
+        if (override_ && before && Lower(edid) != Lower(*before)) {
+            return Fail("gmst_edid", "a game setting override is named by its editor ID (" + *before + "): renaming it makes another setting");
+        }
+        if (before && !before->empty() && tolower(static_cast<unsigned char>(edid[0])) != tolower(static_cast<unsigned char>((*before)[0]))) {
+            return Fail("gmst_edid", "a game setting's first letter is its value type (" + before->substr(0, 1) + "): keep it");
+        }
         return true;
     }
 
@@ -3917,8 +3946,7 @@ struct Editor::Impl {
             if (!v->IsString()) return Fail("bad_op", "edid must be text");
             *set = v->AsString();
             *final = v->AsString();
-            for (unsigned char ch : *final)
-                if (ch < 0x20 || ch > 0x7E) return Fail("bad_value", "edid: printable ASCII only");
+            if (!EditorIdText(*final)) return false;
         } else {
             *final = srcEdid;
         }
@@ -3926,9 +3954,7 @@ struct Editor::Impl {
             if (!set->has_value() || final->empty() || Lower(*final) == Lower(srcEdid)) {
                 return Fail("gmst_edid", "a game setting is named by its editor ID: a copy needs a new one (edid)");
             }
-            if (!srcEdid.empty() && tolower(static_cast<unsigned char>((*final)[0])) != tolower(static_cast<unsigned char>(srcEdid[0]))) {
-                return Fail("gmst_edid", "a game setting's first letter is its value type (" + srcEdid.substr(0, 1) + "): keep it");
-            }
+            if (!GmstEditorId(*final, &srcEdid, false)) return false;
         }
         // One rule for every op that writes an editor ID (add-record, set, the copies): duplicate_edid.
         if (!final->empty() && !CheckEditorIdFree(*final, 0)) {
@@ -5870,6 +5896,81 @@ bool Editor::FormIdsOf(const Node& record, std::vector<std::pair<Sig, uint32_t>>
     return true;
 }
 
+namespace {
+// Every FormID leaf of a record, with its path; false when the body won't inflate or split.
+bool RefsOfRecord(const Node& record, bool localized, const PatternCatalog& cat, std::vector<Editor::FormRef>* out) {
+    Bytes scratch;
+    const uint8_t* body;
+    size_t size;
+    if (!Document::PlainBody(record, &scratch, &body, &size)) return false;
+    ParsedBody parsed = ParseBody(body, size);
+    if (parsed.issue != BodyIssue::None) return false;
+    auto traces = TraceSubs(SigText(record.sig()), record.formVersion(), localized, parsed.subs, cat);
+    for (size_t i = 0; i < parsed.subs.size(); ++i) {
+        for (const TraceLeaf& l : traces[i].leaves) {
+            if (!l.pattern || !LeafIsFormId(*l.pattern) || l.size != 4) continue;
+            out->push_back({parsed.subs[i].sig, l.path, U32(parsed.subs[i].data + l.offset)});
+        }
+    }
+    return true;
+}
+}  // namespace
+
+bool Editor::FormRefsOf(const Node& record, std::vector<FormRef>* out) const {
+    return RefsOfRecord(record, localized_, *data_->catalog, out);
+}
+
+const std::vector<std::string>* Editor::FieldFormTypes(const std::string& recordType, const Sig& sig, const std::string& path) {
+    return Impl::FieldItemTypes(recordType, sig, path);
+}
+
+int Editor::FormTypeOf(uint32_t stored, std::string* type) {
+    Impl im(*this);
+    return im.FormTypeOf(stored, type);
+}
+
+int Editor::SeenListOf(uint32_t stored, SeenList* out) {
+    Impl im(*this);
+    *out = SeenList{};
+    auto fill = [&](const Document& d, const Node& n, const std::vector<std::string>& dm, bool own) {
+        out->type = SigText(n.sig());
+        out->editorId = Impl::EditorIdOf(n);
+        out->flags = n.flags();
+        out->own = own;
+        if (out->type != "LVLI" && out->type != "LVLN" && out->type != "LVSP") return;
+        std::vector<FormRef> refs;
+        RefsOfRecord(n, false, *data_->catalog, &refs);
+        for (const FormRef& r : refs) {
+            if (!SigIs(r.sig, "LVLO") || r.path != "reference" || r.value == 0) continue;
+            uint32_t ours = own ? r.value : im.OursFrom(d, dm, r.value);
+            if (ours != UINT32_MAX) out->entries.push_back(ours);
+        }
+    };
+    uint32_t h = stored >> 24;
+    uint32_t key = h >= im.SelfIndex() ? (im.SelfIndex() << 24 | (stored & 0xFFFFFF)) : stored;
+    if (const auto* found = doc_->Find(key); found && !found->empty()) {
+        if (const Node* n = doc_->At((*found)[0])) {
+            fill(*doc_, *n, masters_, true);
+            return 1;
+        }
+    }
+    if (h >= im.SelfIndex()) return 0;
+    bool hit = false;
+    bool all = im.EachMasterFile(h, [&](Document& d, const std::vector<std::string>& dm) {
+        uint32_t theirs = im.TheirsOf(d, dm, stored);
+        if (theirs == UINT32_MAX) return false;
+        const auto* found = d.Find(theirs);
+        if (!found || found->empty()) return false;
+        const Node* n = d.At((*found)[0]);
+        if (!n) return false;
+        fill(d, *n, dm, false);
+        hit = true;
+        return true;
+    });
+    if (hit) return 1;
+    return all ? 0 : -1;
+}
+
 bool Editor::MasterFactsOf(const std::string& name, const std::wstring& dir, bool* masterGroup, std::vector<std::string>* masters,
                            std::string* why) {
     Impl im(*this);
@@ -6353,8 +6454,9 @@ const char* OpHelp() {
       keeps the layout is made), a catalog row whose layout is in question, a
       list's count (KSIZ ...) while the list is there; force accepts these.
       true / false only fit a bool value. EDID:
-      unique in the plugin (duplicate_edid), "" removes it, a GMST override's
-      is refused (force). WRLD WNAM: no world its own parent, no loop
+      printable ASCII (bad_value), unique in the plugin (duplicate_edid), ""
+      removes it; a GMST's is never removed or given another first letter
+      (its value type), a GMST override's is not changed (gmst_edid; force). WRLD WNAM: no world its own parent, no loop
       (circular_parent). CELL: the interior bit of DATA and a grid cell's
       XCLC x / y say where it sits and are not changed (cell_placement, also
       by add-sub / remove-sub; force).
@@ -6394,7 +6496,8 @@ const char* OpHelp() {
       when the plugin or a master has it). A reference added to the persistent
       cell is persistent; a persistent reference given a grid cell goes to the
       world's persistent cell (made, or copied from a master, first).
-      Refused: PLYR, NAVI, a GMST without edid, a second LAND in a cell or one
+      Refused: PLYR, NAVI, a GMST without edid (gmst_edid), an edid that isn't
+      printable ASCII (bad_value), a second LAND in a cell or one
       in an interior or the persistent cell, LAND / NAVM with Persistent, an
       editor ID another record has. edid "" writes no EDID. Result: newForm.
   {"op":"copy-as-override","from":"path\\Source.esm","form":"Skyrim.esm:012EB7"[,"replace":true]}

@@ -574,7 +574,8 @@ per plugin with the same fields. Fixes run only when asked; each is an ordinary 
 `--fix` without codes fixes errors only; warnings and notes are fixed only when their codes are named. What was asked
 for and not done is listed as `not fixed`, with the reason: Skyrim.esm is never removed as an unused master, and a
 plugin with `HEDR` 0.94 (made for the 2011 game) never gets a 1.71 header stamp, since its records need converting to
-the SE layout first. When nothing can be fixed safely, nothing is saved and the exit code is 1.
+the SE layout first. When nothing can be fixed safely, nothing is saved and the exit code is 1; when the saved result
+still has errors, the exit code is 1 too. A code no check has is refused before anything is read (exit code 2).
 Data a tool other than the Creation Kit wrote is reported, never adopted and never "restored".
 
 Severity: **error**, the game or the Creation Kit crashes, or data is lost; **warning**, it reads something other
@@ -594,11 +595,18 @@ than what was written; **note**, harmless (or nothing known to read it).
 | `LOW_ID_WITHOUT_171` | error | an own record with an object ID below 0x800 while `HEDR` is below 1.71: read as Skyrim.esm's | `set-header` 1.71 (none for `HEDR` 0.94) |
 | `LOW_ID_REF_WITHOUT_171` | error | a reference to such an ID of a master other than Skyrim.esm (index 00 below 0x800 is the engine's own) | `set-header` 1.71 (none for `HEDR` 0.94) |
 | `HEDR_170` | note | `HEDR` 1.70: a CK save writes 1.71 and changes nothing else | `set-header` 1.71 |
-| `HEDR_094`, `HEDR_VERSION_UNKNOWN` | note, warning | a 2011-game header; a version the CK never writes | |
+| `HEDR_094` | note | a 2011-game header | |
+| `HEDR_VERSION_UNKNOWN` | error | a version other than 0.94, 1.70 and 1.71 (the CK refuses one newer than 1.71) | |
 | `HEDR_COUNT` | note | the record count is not the number of records and groups | `refresh-header` |
 | `NEXT_OBJECT_ID` | note | the next object ID is not past the highest own object ID | `refresh-header` |
+| `NEXT_OBJECT_ID_LIGHT` | note | a light plugin (ESL flag or `.esl`) whose next object ID (low 24 bits) is past 0xFFF: the next new form would not fit (every Creation Club light plugin has one) | |
+| `TOP_GROUP_LABEL` | error | a top group whose label is not the type of the records directly in it | |
 | `ONAM_MISSING`, `ONAM_EXTRA` | warning, note | master-group plugins: `ONAM` lists every override of a non-persistent placed reference (actors included), `LAND` and `NAVM` that isn't deleted, as Bethesda's masters do; deleted ones and `DIAL`/`INFO`/`SCEN`/`DLBR` overrides may be listed too | `refresh-header` |
-| `PARTIAL_FORM` | warning | record flag 0x4000: the CK reads none of the override's fields | |
+| `PARTIAL_FORM` | warning | record flag 0x4000 on a `CELL`, `WRLD` or `DIAL` (the types it is Partial Form on): the CK reads none of the override's fields | |
+| `UNNAMED_RECORD_FLAG` | note | record flag 0x4000 on any other type, where it has no name | |
+| `INVALID_REF` | warning | a FormID that names no record: in this plugin, or (with the masters' files) in its owner or a later master; Skyrim.esm's object IDs below 0x800 (the engine's own forms) are not looked for | |
+| `WRONG_TYPE` | warning | a FormID naming a record of a type its field doesn't hold, where that is known (the table `set` and `add-item` check against) | |
+| `LEVELED_CYCLE` | error | leveled lists (`LVLI`, `LVLN`, `LVSP`) that reach themselves through their entries, within the plugin or, with the masters' files, through the masters' lists; one finding per cycle with the chain | |
 | `CK_CRASH_FIELD` | error | a field signature the Creation Kit crashes on when it loads it there (`XPPA` on cells and placed projectiles, `XAPR` on cells, `PACK` `PKDD`, `PKPT`, `PKE2` with `PKFD`) | |
 | `PERSISTENT_GROUP_NOT_FLAGGED` | warning | a reference in a cell's persistent group without the Persistent flag | |
 | `FLAGGED_IN_TEMPORARY_GROUP` | note | the Persistent flag on a reference in a temporary group | |

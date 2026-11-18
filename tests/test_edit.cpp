@@ -561,10 +561,10 @@ void TestAddMaster() {
 }
 
 // A plugin file with only a header: record flags (1 = ESM, 0x200 = ESL) and masters.
-void WriteStub(const std::filesystem::path& path, uint32_t flags, std::initializer_list<const char*> masters) {
+void WriteStub(const std::filesystem::path& path, uint32_t flags, std::initializer_list<const char*> masters, const Bytes& groups = {}) {
     Bytes tes4 = Sub("HEDR", Hedr(1.71f, 0, 0x800));
     for (const char* m : masters) tes4 = Join({tes4, Sub("MAST", Str(m)), Sub("DATA", Bytes(8, 0))});
-    Bytes file = Rec("TES4", flags, 0, tes4);
+    Bytes file = Join({Rec("TES4", flags, 0, tes4), groups});
     std::ofstream o(path, std::ios::binary);
     o.write(reinterpret_cast<const char*>(file.data()), static_cast<std::streamsize>(file.size()));
 }
@@ -3250,9 +3250,9 @@ void TestAddRecordRefusals() {
     r = f.ed->Apply(Op(R"({"op":"add-record","type":"NAVI"})"));
     CHECK(!r.ok && r.code == "bad_op");
     r = f.ed->Apply(Op(R"({"op":"add-record","type":"GMST"})"));
-    CHECK(!r.ok && r.code == "bad_op");
+    CHECK(!r.ok && r.code == "gmst_edid");
     r = f.ed->Apply(Op(R"({"op":"add-record","type":"GMST","edid":""})"));
-    CHECK(!r.ok && r.code == "bad_op");
+    CHECK(!r.ok && r.code == "gmst_edid");
     // A top-level type takes no parent.
     r = f.ed->Apply(Op(R"({"op":"add-record","type":"WEAP","edid":"w","parent":"Test.esp:000801"})"));
     CHECK(!r.ok && r.code == "bad_parent");
@@ -3270,7 +3270,7 @@ void TestAddRecordRefusals() {
     Bytes gmst = Join({Tes4WithSkyrim(), Group(Label("GMST"), 0, Rec("GMST", 0, 0x00000E9D, Join({Sub("EDID", Str("fOld")), Sub("DATA", Bytes(4, 0))})))});
     Fixture g(gmst);
     r = g.ed->Apply(Op(R"({"op":"set","form":"Skyrim.esm:000E9D","field":"EDID","value":"fNew"})"));
-    CHECK(!r.ok && r.code == "bad_op");
+    CHECK(!r.ok && r.code == "gmst_edid");
     r = g.ed->Apply(Op(R"({"op":"set","form":"Skyrim.esm:000E9D","field":"EDID","value":"fNew","force":true})"));
     CHECK(r.ok);
 }
@@ -4997,8 +4997,9 @@ void TestCheckRecords() {
     CHECK(r.opened);
     CHECK(CountCode(r, "DAMAGED_RECORD") == 1 && FirstOf(r, "DAMAGED_RECORD")->form == "Test.esp:000801");
     CHECK(CountCode(r, "COMPRESSED_WONT_INFLATE") == 1 && FirstOf(r, "COMPRESSED_WONT_INFLATE")->form == "Test.esp:000802");
-    CHECK(CountCode(r, "PARTIAL_FORM") == 2);
-    if (const Finding* f = FirstOf(r, "PARTIAL_FORM")) CHECK(f->form == "Skyrim.esm:000900" && f->game.find("master's data") != std::string::npos);
+    // 0x4000 is Partial Form on CELL, WRLD and DIAL only (TestCheckPartialFormTypes); on a KYWD it has no name.
+    CHECK(CountCode(r, "PARTIAL_FORM") == 0 && CountCode(r, "UNNAMED_RECORD_FLAG") == 2);
+    if (const Finding* f = FirstOf(r, "UNNAMED_RECORD_FLAG")) CHECK(f->form == "Skyrim.esm:000900" && f->severity == "note");
     CHECK(CountCode(r, "PERSISTENT_GROUP_NOT_FLAGGED") == 1 && FirstOf(r, "PERSISTENT_GROUP_NOT_FLAGGED")->form == "Test.esp:000806");
     CHECK(CountCode(r, "FLAGGED_IN_TEMPORARY_GROUP") == 1 && FirstOf(r, "FLAGGED_IN_TEMPORARY_GROUP")->form == "Test.esp:000808");
     CHECK(CountCode(r, "CK_CRASH_FIELD") == 3);  // CELL XAPR, PACK PKDD, PACK PKE2 with PKFD; PKE2 alone is fine
@@ -5051,13 +5052,25 @@ void TestCheckHeader() {
     ops = FixOps(r, {"NEXT_OBJECT_ID"}, L"");
     CHECK(ops.size() == 1 && ops[0].Find("op") && ops[0].Find("op")->AsString() == "refresh-header");
 
-    // An unknown version is a warning, 0.94 a note.
+    // An unknown version is an error, 0.94 a note.
     Bytes tes4b = Join({Sub("HEDR", Hedr(0.94f, 0, 0x800)), Sub("INTV", Bytes{1, 0, 0, 0})});
     r = CheckOf(TrueCount(Rec("TES4", 0, 0, tes4b)));
     CHECK(CountCode(r, "HEDR_094") == 1 && r.findings.size() == 1);
     Bytes tes4c = Join({Sub("HEDR", Hedr(1.2f, 0, 0x800)), Sub("INTV", Bytes{1, 0, 0, 0})});
     r = CheckOf(TrueCount(Rec("TES4", 0, 0, tes4c)));
     CHECK(CountCode(r, "HEDR_VERSION_UNKNOWN") == 1);
+    if (const Finding* f = FirstOf(r, "HEDR_VERSION_UNKNOWN")) CHECK(f->severity == "error");
+    // 1.72: newer than any the Creation Kit writes.
+    Bytes tes4d = Join({Sub("HEDR", Hedr(1.72f, 0, 0x800)), Sub("INTV", Bytes{1, 0, 0, 0})});
+    r = CheckOf(TrueCount(Rec("TES4", 0, 0, tes4d)));
+    CHECK(CountCode(r, "HEDR_VERSION_UNKNOWN") == 1 && r.findings.size() == 1);
+    if (const Finding* f = FirstOf(r, "HEDR_VERSION_UNKNOWN")) CHECK(f->severity == "error" && f->what.find("1.72") != std::string::npos);
+    // The three known versions have no version finding.
+    for (float v : {0.94f, 1.70f, 1.71f}) {
+        Bytes t = Join({Sub("HEDR", Hedr(v, 0, 0x800)), Sub("INTV", Bytes{1, 0, 0, 0})});
+        r = CheckOf(TrueCount(Rec("TES4", 0, 0, t)));
+        CHECK(CountCode(r, "HEDR_VERSION_UNKNOWN") == 0);
+    }
 }
 
 void TestCheckOnam() {
@@ -5142,9 +5155,11 @@ void TestCheckLowRefByName() {
 void TestCheckMasters() {
     auto temp = std::filesystem::temp_directory_path() / L"skqeedit_check";
     std::filesystem::create_directories(temp);
-    WriteStub(temp / L"Skyrim.esm", 1, {});
-    WriteStub(temp / L"Update.esm", 1, {"Skyrim.esm"});
-    WriteStub(temp / L"Mod.esp", 0, {"Skyrim.esm"});
+    // The keywords the WEAP below points at, each in its master's file (references into masters are checked).
+    auto kywdAt = [](uint32_t id) { return Group(Label("KYWD"), 0, Rec("KYWD", 0, id, Sub("EDID", Str("K")))); };
+    WriteStub(temp / L"Skyrim.esm", 1, {}, kywdAt(0x00000902));
+    WriteStub(temp / L"Update.esm", 1, {"Skyrim.esm"}, kywdAt(0x01000901));
+    WriteStub(temp / L"Mod.esp", 0, {"Skyrim.esm"}, kywdAt(0x01000903));
     WriteStub(temp / L"Flagged.esp", 1, {"Skyrim.esm"});
     // Update.esm before Skyrim.esm (it depends on it), Mod.esp before Flagged.esp (an ESM-flagged .esp), Extra.esm
     // missing, Flagged.esp unused.
@@ -5269,6 +5284,259 @@ void TestCheckMasterOrderSeverity() {
     std::filesystem::remove_all(temp, ec);
 }
 
+// --- check: the gaps of the area G runs ---------------------------------------
+
+Bytes PluginWith(uint32_t tes4Flags, uint32_t next, const Bytes& groups, std::initializer_list<const char*> masters = {"Skyrim.esm"}) {
+    Bytes tes4 = Sub("HEDR", Hedr(1.71f, 0, next));
+    for (const char* m : masters) tes4 = Join({tes4, Sub("MAST", Str(m)), Sub("DATA", Bytes(8, 0))});
+    tes4 = Join({tes4, Sub("INTV", Bytes{1, 0, 0, 0})});
+    return TrueCount(Join({Rec("TES4", tes4Flags, 0, tes4), groups}));
+}
+
+// A light plugin's next object ID past 0xFFF: the next new form would not fit (a note: every Creation Club light
+// plugin has one). Not for a full plugin.
+void TestCheckNextIdLight() {
+    Bytes weap = Group(Label("WEAP"), 0, Rec("WEAP", 0, 0x01000800, Sub("EDID", Str("W"))));
+    CheckReport r = CheckOf(PluginWith(0x200, 0x1000, weap));
+    CHECK(CountCode(r, "NEXT_OBJECT_ID_LIGHT") == 1);
+    if (const Finding* f = FirstOf(r, "NEXT_OBJECT_ID_LIGHT")) CHECK(f->severity == "note" && f->what.find("001000") != std::string::npos);
+    // The high byte is not part of the counter.
+    r = CheckOf(PluginWith(0x200, 0xFF001000, weap));
+    CHECK(CountCode(r, "NEXT_OBJECT_ID_LIGHT") == 1);
+    // Light by its name.
+    r = CheckOf(PluginWith(0, 0x1000, weap), "Test.esl");
+    CHECK(CountCode(r, "NEXT_OBJECT_ID_LIGHT") == 1);
+    // The last light ID is still free: fine. A full plugin: fine.
+    r = CheckOf(PluginWith(0x200, 0xFFF, weap));
+    CHECK(CountCode(r, "NEXT_OBJECT_ID_LIGHT") == 0);
+    r = CheckOf(PluginWith(0, 0x1000, weap));
+    CHECK(CountCode(r, "NEXT_OBJECT_ID_LIGHT") == 0);
+}
+
+// A top group whose label is not the type of the records in it (an error, one per group).
+void TestCheckTopGroupLabel() {
+    Bytes weaps = Join({Rec("WEAP", 0, 0x01000800, Sub("EDID", Str("W1"))), Rec("WEAP", 0, 0x01000801, Sub("EDID", Str("W2")))});
+    CheckReport r = CheckOf(PluginWith(0, 0x802, Group(Label("ARMO"), 0, weaps)));
+    CHECK(CountCode(r, "TOP_GROUP_LABEL") == 1);
+    if (const Finding* f = FirstOf(r, "TOP_GROUP_LABEL")) {
+        CHECK(f->severity == "error" && f->field == "ARMO" && f->what.find("WEAP") != std::string::npos);
+    }
+    r = CheckOf(PluginWith(0, 0x802, Group(Label("WEAP"), 0, weaps)));
+    CHECK(CountCode(r, "TOP_GROUP_LABEL") == 0);
+    // CELL, WRLD and DIAL top groups hold their records' children in sub-groups: only direct records count.
+    r = CheckOf(TrueCount(SamplePlugin()));
+    CHECK(r.findings.empty());
+}
+
+// Record flag 0x4000 is Partial Form on CELL, WRLD and DIAL only; on other types (a REFR here) it has no name.
+void TestCheckPartialFormTypes() {
+    Bytes cell = Join({Sub("EDID", Str("C")), Sub("DATA", Bytes{1, 0})});
+    Bytes refr = Join({Sub("NAME", Bytes{0x00, 0x08, 0x00, 0x01}), Sub("DATA", Bytes(24, 0))});
+    uint32_t cellId = 0x00000D00;
+    Bytes kids = Group(cellId, 6, Group(cellId, 9, Rec("REFR", 0x4000, 0x00000D01, refr)));
+    Bytes interior = Group(Label("CELL"), 0, Group(0, 2, Group(0, 3, Join({Rec("CELL", 0x4000, cellId, cell), kids}))));
+    Bytes groups = Join({Group(Label("WEAP"), 0, Rec("WEAP", 0, 0x01000800, Sub("EDID", Str("W")))),
+                         Group(Label("WRLD"), 0, Rec("WRLD", 0x4000, 0x0000003C, Sub("EDID", Str("Tamriel")))),
+                         Group(Label("DIAL"), 0, Rec("DIAL", 0x4000, 0x00000E00, Sub("EDID", Str("D")))), interior});
+    CheckReport r = CheckOf(PluginWith(0, 0x801, groups));
+    CHECK(CountCode(r, "PARTIAL_FORM") == 3);
+    bool refrPartial = false;
+    for (const auto& f : r.findings)
+        if (f.code == "PARTIAL_FORM" && f.type == "REFR") refrPartial = true;
+    CHECK(!refrPartial);
+    CHECK(CountCode(r, "UNNAMED_RECORD_FLAG") == 1);
+    if (const Finding* f = FirstOf(r, "UNNAMED_RECORD_FLAG")) CHECK(f->type == "REFR" && f->severity == "note" && f->form == "Skyrim.esm:000D01");
+}
+
+Bytes Eitm(const char* edid, uint32_t ench) { return Join({Sub("EDID", Str(edid)), Sub("EITM", Ids({ench}))}); }
+
+Bytes Lvlo(uint32_t ref) {
+    Bytes b;
+    U16(&b, 1);
+    U16(&b, 0);
+    U32(&b, ref);
+    U16(&b, 1);
+    U16(&b, 0);
+    return Sub("LVLO", b);
+}
+
+Bytes ListBody(const char* edid, std::initializer_list<uint32_t> refs) {
+    Bytes b = Join({Sub("EDID", Str(edid)), Sub("LLCT", Bytes{static_cast<uint8_t>(refs.size())})});
+    for (uint32_t ref : refs) b = Join({b, Lvlo(ref)});
+    return b;
+}
+
+// References in this plugin: to nothing (INVALID_REF), to a record of a type the field doesn't hold (WRONG_TYPE, by
+// the table set and add-item use). A master's form without its file is not judged.
+void TestCheckReferences() {
+    Bytes groups = Join({Group(Label("ENCH"), 0, Rec("ENCH", 0, 0x01000800, Sub("EDID", Str("E")))),
+                         Group(Label("WEAP"), 0, Join({Rec("WEAP", 0, 0x01000801, Eitm("Fine", 0x01000800)),
+                                                       Rec("WEAP", 0, 0x01000802, Eitm("Nothing", 0x0100DEAD)),
+                                                       Rec("WEAP", 0, 0x01000803, Eitm("Weapon", 0x01000801)),
+                                                       Rec("WEAP", 0, 0x01000804, Eitm("Master", 0x00012345)),
+                                                       Rec("WEAP", 0, 0x01000807, Eitm("Engine", 0x00000028))})),
+                         Group(Label("LVLI"), 0, Rec("LVLI", 0, 0x01000805, ListBody("Items", {0x01000801, 0x01000806}))),
+                         Group(Label("LVLN"), 0, Rec("LVLN", 0, 0x01000806, ListBody("Actors", {})))});
+    CheckReport r = CheckOf(PluginWith(0, 0x808, groups));
+    CHECK(CountCode(r, "INVALID_REF") == 1);
+    if (const Finding* f = FirstOf(r, "INVALID_REF")) {
+        CHECK(f->severity == "warning" && f->form == "Test.esp:000802" && f->field == "EITM" && f->what.find("Test.esp:00DEAD") != std::string::npos);
+    }
+    CHECK(CountCode(r, "WRONG_TYPE") == 2);
+    bool weap = false, lvln = false;
+    for (const auto& f : r.findings) {
+        if (f.code != "WRONG_TYPE") continue;
+        CHECK(f.severity == "warning");
+        if (f.form == "Test.esp:000803" && f.what.find("WEAP") != std::string::npos && f.what.find("ENCH") != std::string::npos) weap = true;
+        if (f.form == "Test.esp:000805" && f.field == "LVLO" && f.what.find("LVLN") != std::string::npos) lvln = true;
+    }
+    CHECK(weap && lvln);
+}
+
+// References into masters, read from their files: a missing form, a wrong type, a form a later master injects under
+// the first one's index (found: fine).
+void TestCheckReferencesInMasters() {
+    auto temp = std::filesystem::temp_directory_path() / L"skqeedit_check_refs";
+    std::filesystem::create_directories(temp);
+    WriteStub(temp / L"Skyrim.esm", 1, {},
+              Join({Group(Label("KYWD"), 0, Rec("KYWD", 0, 0x00000901, Sub("EDID", Str("K")))),
+                    Group(Label("WEAP"), 0, Rec("WEAP", 0, 0x00000903, Sub("EDID", Str("W"))))}));
+    WriteStub(temp / L"Update.esm", 1, {"Skyrim.esm"}, Group(Label("KYWD"), 0, Rec("KYWD", 0, 0x00000904, Sub("EDID", Str("Injected")))));
+    // 000028: one of Skyrim.esm's object IDs below 0x800, the engine's own forms, not looked for.
+    Bytes weap = Join({Sub("EDID", Str("Mine")), Sub("KSIZ", Bytes{5, 0, 0, 0}),
+                       Sub("KWDA", Ids({0x00000901, 0x00000902, 0x00000903, 0x00000904, 0x00000028}))});
+    Bytes file = PluginWith(0, 0x801, Group(Label("WEAP"), 0, Rec("WEAP", 0, 0x02000800, weap)), {"Skyrim.esm", "Update.esm"});
+    CheckReport r = CheckOf(file, "Test.esp", temp.wstring());
+    CHECK(CountCode(r, "INVALID_REF") == 1);
+    if (const Finding* f = FirstOf(r, "INVALID_REF")) CHECK(f->what.find("Skyrim.esm:000902") != std::string::npos && f->field == "KWDA");
+    CHECK(CountCode(r, "WRONG_TYPE") == 1);
+    if (const Finding* f = FirstOf(r, "WRONG_TYPE")) CHECK(f->what.find("Skyrim.esm:000903") != std::string::npos && f->what.find("KYWD") != std::string::npos);
+    // Without the masters' files nothing is judged, and the report says so.
+    r = CheckOf(file);
+    CHECK(CountCode(r, "INVALID_REF") == 0 && CountCode(r, "WRONG_TYPE") == 0);
+    bool said = false;
+    for (const auto& k : r.skipped) said = said || k.find("references") != std::string::npos;
+    CHECK(said);
+    std::error_code ec;
+    std::filesystem::remove_all(temp, ec);
+}
+
+// Leveled lists that contain themselves, directly or through other lists: one error per cycle, naming the chain
+// from the first list of the cycle reached. A diamond and a list named twice are no cycle; a list that only
+// leads into a cycle is not part of its chain.
+void TestCheckLeveledCycles() {
+    Bytes lvli = Join({Rec("LVLI", 0, 0x01000800, ListBody("SelfI", {0x01000800})),
+                       Rec("LVLI", 0, 0x01000806, ListBody("DiaA", {0x01000807, 0x01000808})),
+                       Rec("LVLI", 0, 0x01000807, ListBody("DiaB", {0x01000809})), Rec("LVLI", 0, 0x01000808, ListBody("DiaC", {0x01000809})),
+                       Rec("LVLI", 0, 0x01000809, ListBody("DiaD", {})), Rec("LVLI", 0, 0x0100080A, ListBody("DupA", {0x0100080B, 0x0100080B})),
+                       Rec("LVLI", 0, 0x0100080B, ListBody("DupB", {})), Rec("LVLI", 0, 0x0100080C, ListBody("Outside", {0x0100080D})),
+                       Rec("LVLI", 0, 0x0100080D, ListBody("InM", {0x0100080E})), Rec("LVLI", 0, 0x0100080E, ListBody("InN", {0x0100080D})),
+                       Rec("LVLI", 0, 0x0100080F, ListBody("P", {0x01000810})), Rec("LVLI", 0, 0x01000810, ListBody("Q", {0x0100080F})),
+                       Rec("LVLI", 0, 0x01000811, ListBody("R", {0x01000812})), Rec("LVLI", 0, 0x01000812, ListBody("S", {0x01000811}))});
+    Bytes lvln = Join({Rec("LVLN", 0, 0x01000801, ListBody("TwoA", {0x01000802})), Rec("LVLN", 0, 0x01000802, ListBody("TwoB", {0x01000801}))});
+    Bytes lvsp = Join({Rec("LVSP", 0, 0x01000803, ListBody("ThreeA", {0x01000804})), Rec("LVSP", 0, 0x01000804, ListBody("ThreeB", {0x01000805})),
+                       Rec("LVSP", 0, 0x01000805, ListBody("ThreeC", {0x01000803}))});
+    Bytes file = PluginWith(0, 0x813, Join({Group(Label("LVLI"), 0, lvli), Group(Label("LVLN"), 0, lvln), Group(Label("LVSP"), 0, lvsp)}));
+    CheckReport r = CheckOf(file);
+    CHECK(CountCode(r, "LEVELED_CYCLE") == 6);  // self, two, three, outside (M, N), P-Q, R-S
+    bool self = false, three = false, outside = false;
+    for (const auto& f : r.findings) {
+        if (f.code != "LEVELED_CYCLE") continue;
+        CHECK(f.severity == "error");
+        if (f.form == "Test.esp:000800" && f.what.find("SelfI [LVLI:Test.esp:000800] -> SelfI [LVLI:Test.esp:000800]") != std::string::npos) self = true;
+        if (f.what.find("ThreeA [LVSP:Test.esp:000803] -> ThreeB [LVSP:Test.esp:000804] -> ThreeC [LVSP:Test.esp:000805] -> ThreeA") != std::string::npos) three = true;
+        if (f.what.find("InM [LVLI:Test.esp:00080D] -> InN [LVLI:Test.esp:00080E] -> InM") != std::string::npos && f.what.find("Outside") == std::string::npos)
+            outside = true;
+        CHECK(f.what.find("Dia") == std::string::npos && f.what.find("Dup") == std::string::npos);
+    }
+    CHECK(self && three && outside);
+    // 50 lists in one ring: one finding with the whole chain.
+    Bytes ring;
+    std::vector<std::string> names;
+    for (uint32_t i = 0; i < 50; ++i) names.push_back("Ring" + std::to_string(i));
+    for (uint32_t i = 0; i < 50; ++i) ring = Join({ring, Rec("LVLI", 0, 0x01000800 + i, ListBody(names[i].c_str(), {0x01000800 + (i + 1) % 50}))});
+    r = CheckOf(PluginWith(0, 0x832, Group(Label("LVLI"), 0, ring)));
+    CHECK(CountCode(r, "LEVELED_CYCLE") == 1);
+    if (const Finding* f = FirstOf(r, "LEVELED_CYCLE")) CHECK(f->what.find("Ring49 [LVLI:Test.esp:000831] -> Ring0 [LVLI:Test.esp:000800]") != std::string::npos);
+}
+
+// A cycle closed by this plugin's override of a master's list, found with the masters' files; without them the
+// report says the lists through masters were not followed.
+void TestCheckLeveledCyclesThroughMasters() {
+    auto temp = std::filesystem::temp_directory_path() / L"skqeedit_check_cycles";
+    std::filesystem::create_directories(temp);
+    WriteStub(temp / L"Lists.esm", 1, {},
+              Group(Label("LVLI"), 0, Join({Rec("LVLI", 0, 0x00000801, ListBody("ListA", {0x00000802})), Rec("LVLI", 0, 0x00000802, ListBody("ListB", {}))})));
+    Bytes file = PluginWith(0, 0x800, Group(Label("LVLI"), 0, Rec("LVLI", 0, 0x00000802, ListBody("ListB", {0x00000801}))), {"Lists.esm"});
+    CheckReport r = CheckOf(file, "Test.esp", temp.wstring());
+    CHECK(CountCode(r, "LEVELED_CYCLE") == 1);
+    if (const Finding* f = FirstOf(r, "LEVELED_CYCLE")) {
+        CHECK(f->what.find("ListB [LVLI:Lists.esm:000802] -> ListA [LVLI:Lists.esm:000801] -> ListB") != std::string::npos);
+    }
+    // The master alone has no cycle.
+    r = CheckFile((temp / L"Lists.esm").wstring(), g_data, CheckOptions{});
+    CHECK(CountCode(r, "LEVELED_CYCLE") == 0);
+    // No masters' files: not followed, and said.
+    r = CheckOf(file);
+    CHECK(CountCode(r, "LEVELED_CYCLE") == 0);
+    bool said = false;
+    for (const auto& k : r.skipped) said = said || k.find("leveled") != std::string::npos;
+    CHECK(said);
+    std::error_code ec;
+    std::filesystem::remove_all(temp, ec);
+}
+
+// --fix CODE,..: codes the check doesn't have are refused, by name.
+void TestCheckFixCodes() {
+    std::vector<std::string> unknown = UnknownCheckCodes({"HEDR_COUNT", "NOT_A_CODE", "MASTER_UNUSED", "hedr_count"});
+    CHECK(unknown.size() == 2 && unknown[0] == "NOT_A_CODE" && unknown[1] == "hedr_count");
+    CHECK(UnknownCheckCodes({}).empty());
+    // Every code the tests above produce is a known one.
+    for (const char* c : {"NOT_A_PLUGIN", "DAMAGED_STRUCTURE", "DAMAGED_RECORD", "COMPRESSED_WONT_INFLATE", "PARTIAL_FORM", "UNNAMED_RECORD_FLAG",
+                          "PERSISTENT_GROUP_NOT_FLAGGED", "FLAGGED_IN_TEMPORARY_GROUP", "LOW_ID_WITHOUT_171", "LOW_ID_REF_WITHOUT_171", "CK_CRASH_FIELD",
+                          "HEDR_MISSING", "HEDR_170", "HEDR_094", "HEDR_VERSION_UNKNOWN", "HEDR_COUNT", "NEXT_OBJECT_ID", "NEXT_OBJECT_ID_LIGHT",
+                          "MASTER_DUPLICATE", "MASTER_UNUSED", "MASTER_MISSING", "MASTER_ORDER", "MASTER_GROUP_ORDER", "ONAM_MISSING", "ONAM_EXTRA",
+                          "TOP_GROUP_LABEL", "INVALID_REF", "WRONG_TYPE", "LEVELED_CYCLE"})
+        CHECK(UnknownCheckCodes({c}).empty());
+}
+
+// Editor IDs: one printable-ASCII rule (bad_value) and one GMST code (gmst_edid) for add-record, set, copy-as-new
+// and duplicate.
+void TestEditorIdOneRule() {
+    Bytes in = SamplePlugin();
+    Fixture f(in);
+    const std::string accented = std::string("Caf") + "\xC3\xA9";
+    OpResult r = f.ed->Apply(Op((R"({"op":"add-record","type":"WEAP","edid":")" + accented + "\"}").c_str()));
+    CHECK(!r.ok && r.code == "bad_value");
+    r = f.ed->Apply(Op(R"({"op":"add-record","type":"WEAP","edid":"Tab\there"})"));
+    CHECK(!r.ok && r.code == "bad_value");
+    r = f.ed->Apply(Op((R"({"op":"set","form":"Test.esp:000800","field":"EDID","value":")" + accented + "\"}").c_str()));
+    CHECK(!r.ok && r.code == "bad_value");
+    r = f.ed->Apply(Op((R"({"op":"set","form":"Test.esp:000800","field":"EDID","value":")" + accented + R"(","force":true})").c_str()));
+    CHECK(!r.ok && r.code == "bad_value");
+    r = f.ed->Apply(Op((R"({"op":"duplicate","form":"Test.esp:000800","edid":")" + accented + "\"}").c_str()));
+    CHECK(!r.ok && r.code == "bad_value");
+    CHECK(Same(f.Out(), in));
+    r = f.ed->Apply(Op(R"({"op":"add-record","type":"WEAP","edid":"Plain_Name-1 ok"})"));
+    CHECK(r.ok);
+
+    // Game settings: an own GMST keeps an editor ID and its first letter (the value type); an override keeps its
+    // editor ID; a new one needs one. All gmst_edid.
+    Bytes gmst = Join({Sub("EDID", Str("fTestSetting")), Sub("DATA", Bytes{0, 0, 0x80, 0x3F})});
+    Bytes tes4 = Join({Sub("HEDR", Hedr(1.71f, 2, 0x801)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0))});
+    Fixture g(Join({Rec("TES4", 0, 0, tes4), Group(Label("GMST"), 0, Rec("GMST", 0, 0x01000800, gmst))}));
+    r = g.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"EDID","value":""})"));
+    CHECK(!r.ok && r.code == "gmst_edid");
+    r = g.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"EDID","value":"iTestSetting"})"));
+    CHECK(!r.ok && r.code == "gmst_edid");
+    r = g.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"EDID","value":"fRenamed"})"));
+    CHECK(r.ok);
+    r = g.ed->Apply(Op(R"({"op":"add-record","type":"GMST"})"));
+    CHECK(!r.ok && r.code == "gmst_edid");
+    r = g.ed->Apply(Op(R"({"op":"duplicate","form":"Test.esp:000800","edid":"iOther"})"));
+    CHECK(!r.ok && r.code == "gmst_edid");
+}
+
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
@@ -5388,6 +5656,15 @@ int wmain(int argc, wchar_t** argv) {
     TestCheckFixDefault();
     TestCheckMasterOrderSeverity();
     TestCheckMasters();
+    TestCheckNextIdLight();
+    TestCheckTopGroupLabel();
+    TestCheckPartialFormTypes();
+    TestCheckReferences();
+    TestCheckReferencesInMasters();
+    TestCheckLeveledCycles();
+    TestCheckLeveledCyclesThroughMasters();
+    TestCheckFixCodes();
+    TestEditorIdOneRule();
     printf("%d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;
 }

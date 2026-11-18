@@ -57,6 +57,9 @@ CheckReport CheckBytes(const uint8_t* bytes, size_t size, const std::string& nam
 std::vector<Value> FixOps(const CheckReport& report, const std::set<std::string>& codes, const std::wstring& dataDir,
                           std::vector<std::string>* notFixed = nullptr);
 
+// The codes in `codes` that no check has (compared as given: codes are upper case), in order.
+std::vector<std::string> UnknownCheckCodes(const std::set<std::string>& codes);
+
 // The report as JSON, and as a console log.
 std::string CheckJson(const CheckReport& report);
 std::string CheckLog(const CheckReport& report);

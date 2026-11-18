@@ -1445,6 +1445,12 @@ int CmdCheck(const std::vector<std::wstring>& args) {
                 "       skqeedit check <plugin> --fix [CODE,..] (--out <file> | --dry-run) [--overwrite] [--data <folder>]\n");
         return 2;
     }
+    if (std::vector<std::string> unknown = UnknownCheckCodes(codes); !unknown.empty()) {
+        std::string list;
+        for (const auto& c : unknown) list += (list.empty() ? "" : ", ") + c;
+        fprintf(stderr, "--fix: no check has the code(s) %s; nothing done\n", list.c_str());
+        return 2;
+    }
     skqe::PatternCatalog cat;
     EditData data;
     std::string text, err;
@@ -1530,6 +1536,9 @@ int CmdCheck(const std::vector<std::wstring>& args) {
         printf("fix: saved %s\n", Narrow(out).c_str());
         CheckReport after = CheckFile(out, data, copt);
         fputs(("after: " + CheckLog(after)).c_str(), stdout);
+        // Saved, but errors are left: the exit code says so (1), as a check with errors does.
+        for (const auto& f : after.findings)
+            if (f.severity == "error") return 1;
         return 0;
     }
     if (csv) fclose(csv);
@@ -1600,7 +1609,9 @@ was not asked to change as it was.
       Runs the fixes of the findings (the errors, or those codes of any
       severity), each listed with its before and after, saves to --out and
       checks the result. What can't be fixed safely is listed as not fixed:
-      Skyrim.esm is never removed, HEDR 0.94 never gets a 1.71 stamp.
+      Skyrim.esm is never removed, HEDR 0.94 never gets a 1.71 stamp. A code
+      no check has is refused (exit code 2, nothing done). Exit code 1 when
+      errors are left in the saved result.
   skqeedit show <plugin> [--form F]
       A record (default TES4): every value, its path, byte offset and size.
   skqeedit tree <plugin>

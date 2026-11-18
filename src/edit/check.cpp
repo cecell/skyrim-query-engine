@@ -11,6 +11,7 @@
 #include <fstream>
 #include <map>
 #include <thread>
+#include <unordered_map>
 
 #include "edit/record_body.h"
 
@@ -50,6 +51,29 @@ std::wstring Widen(const std::string& s) {
     MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, w.data(), n);
     return w;
 }
+
+// The record types whose header flag 0x4000 is Partial Form (the reference flag tables name it on these three only;
+// on every other type the bit has no name).
+bool PartialFormType(const std::string& t) { return t == "CELL" || t == "WRLD" || t == "DIAL"; }
+
+bool IsLeveledList(const std::string& t) { return t == "LVLI" || t == "LVLN" || t == "LVSP"; }
+
+std::string LabelText(uint32_t label) {
+    std::string s;
+    for (int i = 0; i < 4; ++i) {
+        char c = static_cast<char>(label >> (8 * i));
+        s += (c >= 0x20 && c <= 0x7E) ? c : '?';
+    }
+    return s;
+}
+
+// Every code a check can report (UnknownCheckCodes).
+const char* const kCodes[] = {"NOT_A_PLUGIN", "DAMAGED_STRUCTURE", "DAMAGED_RECORD", "COMPRESSED_WONT_INFLATE", "PARTIAL_FORM",
+                              "UNNAMED_RECORD_FLAG", "PERSISTENT_GROUP_NOT_FLAGGED", "FLAGGED_IN_TEMPORARY_GROUP", "LOW_ID_WITHOUT_171",
+                              "LOW_ID_REF_WITHOUT_171", "CK_CRASH_FIELD", "HEDR_MISSING", "HEDR_170", "HEDR_094", "HEDR_VERSION_UNKNOWN",
+                              "HEDR_COUNT", "NEXT_OBJECT_ID", "NEXT_OBJECT_ID_LIGHT", "MASTER_DUPLICATE", "MASTER_UNUSED", "MASTER_MISSING",
+                              "MASTER_ORDER", "MASTER_GROUP_ORDER", "ONAM_MISSING", "ONAM_EXTRA", "TOP_GROUP_LABEL", "INVALID_REF",
+                              "WRONG_TYPE", "LEVELED_CYCLE"};
 
 bool IsPlaced(const std::string& t) {
     return t == "REFR" || t == "ACHR" || t == "PGRE" || t == "PMIS" || t == "PARW" || t == "PBEA" || t == "PFLA" ||
@@ -145,6 +169,7 @@ struct Checker {
     CheckReport& rep;
     std::vector<std::string> masters;
     uint32_t self = 0;
+    std::wstring dir;  // the masters' folder, or empty
 
     std::string FormKey(uint32_t stored) const {
         uint32_t h = stored >> 24;
@@ -157,9 +182,38 @@ struct Checker {
         return Finding{severity, code, std::move(form), std::move(type), std::move(field), std::move(what), std::move(game), std::move(fix)};
     }
 
+    // A reference that resolved to `type` (or to nothing: found false): its finding, if any.
+    void JudgeRef(const std::string& form, const std::string& rt, const Editor::FormRef& r, bool found, const std::string& type,
+                  std::vector<Finding>* out) const {
+        const std::string sig = SigText(r.sig);
+        const std::string field = sig + (r.path.empty() ? "" : r.path[0] == '[' ? r.path : "." + r.path);
+        if (!found) {
+            uint32_t h = r.value >> 24;
+            const std::string& owner = h < masters.size() ? masters[h] : doc.name();
+            // Skyrim.esm's object IDs below 0x800 are the engine's own forms (the player's reference 000014 among
+            // them): the game makes some that no file holds.
+            if (Lower(owner) == "skyrim.esm" && (r.value & 0xFFFFFF) < 0x800) return;
+            out->push_back(Make("warning", "INVALID_REF", form, rt, sig,
+                                field + " -> " + FormKey(r.value) + ": " + owner + " has no record with that ID",
+                                "the reference names no form: the game and the Creation Kit read it as none", ""));
+            return;
+        }
+        const std::vector<std::string>* allowed = Editor::FieldFormTypes(rt, r.sig, r.path);
+        if (!allowed || std::find(allowed->begin(), allowed->end(), type) != allowed->end()) return;
+        std::string list;
+        for (const auto& t : *allowed) list += (list.empty() ? "" : " or ") + t;
+        out->push_back(Make("warning", "WRONG_TYPE", form, rt, sig,
+                            field + " -> " + FormKey(r.value) + " is a " + type + "; " + rt + "." + field + " holds " + list,
+                            "the game expects a " + list + " there: a form of another type is not used as one", ""));
+    }
+
     void Run() {
         masters = MastersOfDocument(doc);
         self = static_cast<uint32_t>(masters.size());
+        dir = opt.data;
+        if (dir.empty() && !rep.path.empty()) dir = std::filesystem::path(rep.path).parent_path().wstring();
+        if (!dir.empty()) ed.SetDataFolder(dir);
+        doc.Index();  // built once, before the threads read it
         Header hdr = ReadHeader(doc);
         std::vector<RecordAt> recs;
         std::vector<uint32_t> labels;
@@ -182,9 +236,15 @@ struct Checker {
             versionText = vt;
         }
 
-        // Per record, on all cores; findings kept in file order.
+        // Per record, on all cores; findings kept in file order. References into masters this file doesn't override
+        // are judged afterwards, on one thread (the masters' files are opened then).
+        struct Pending {
+            size_t rec;
+            Editor::FormRef ref;
+        };
         std::vector<std::vector<Finding>> per(recs.size());
         unsigned threads = std::max(1u, std::thread::hardware_concurrency());
+        std::vector<std::vector<Pending>> pending(threads);
         std::vector<std::vector<char>> usedBy(threads, std::vector<char>(self + 1, 0));
         std::vector<uint64_t> unscanned(threads, 0);
         std::atomic<size_t> nextRec{0};
@@ -200,7 +260,11 @@ struct Checker {
                 if (h < self) used[h] = 1;
                 const bool override_ = h < self;
 
-                if (n.flags() & 0x4000) {
+                if ((n.flags() & 0x4000) && !PartialFormType(type)) {
+                    out.push_back(Make("note", "UNNAMED_RECORD_FLAG", form, type, "flags",
+                                       "record flag 0x4000 is set; on a " + type + " it has no name (Partial Form is a CELL, WRLD and DIAL flag)",
+                                       "no effect of it on this record type is known", ""));
+                } else if (n.flags() & 0x4000) {
                     out.push_back(Make("warning", "PARTIAL_FORM", form, type, "flags",
                                        "record flag 0x4000 (partial form) is set",
                                        override_ ? "the Creation Kit reads none of this record's fields and a CK save writes the master's data in their place"
@@ -256,17 +320,31 @@ struct Checker {
                                            "the Creation Kit crashes loading the plugin", ""));
                     }
                 }
-                std::vector<std::pair<Sig, uint32_t>> ids;
-                if (!ed.FormIdsOf(n, &ids)) {
+                std::vector<Editor::FormRef> ids;
+                if (!ed.FormRefsOf(n, &ids)) {
                     ++unscanned[slot];
                     continue;
                 }
                 size_t lowRefs = 0;
                 std::string firstLow;
-                for (const auto& [sig, v] : ids) {
+                for (const Editor::FormRef& ref : ids) {
+                    const Sig& sig = ref.sig;
+                    const uint32_t v = ref.value;
                     uint32_t vh = v >> 24;
                     if (v == 0) continue;
                     if (vh < self) used[vh] = 1;
+                    // Where it points: this file's records (its own, and its overrides) here; the rest of a master's
+                    // forms after the threads.
+                    const uint32_t key = vh >= self ? (self << 24 | (v & 0xFFFFFF)) : v;
+                    const std::vector<Path>* at = doc.Find(key);
+                    const Node* target = at && !at->empty() ? doc.At((*at)[0]) : nullptr;
+                    if (target) {
+                        JudgeRef(form, type, ref, true, SigText(target->sig()), &out);
+                    } else if (vh >= self) {
+                        JudgeRef(form, type, ref, false, "", &out);
+                    } else {
+                        pending[slot].push_back({i, ref});
+                    }
                     // A low ID of any master other than Skyrim.esm (by name, at any index: set-header's rule) is read
                     // as Skyrim.esm's while the header is below 1.71.
                     if (!lowIdsRead171 && vh < self && (v & 0xFFFFFF) < 0x800 && Lower(masters[vh]) != "skyrim.esm") {
@@ -293,11 +371,141 @@ struct Checker {
         uint64_t notScanned = 0;
         for (uint64_t u : unscanned) notScanned += u;
 
+        // References into masters: resolved in their files (the last master that holds the form wins, so forms a
+        // later master injects under an earlier one's index are found). Without the files: not judged, and said.
+        std::unordered_map<uint32_t, std::pair<int, std::string>> seen;
+        uint64_t notChecked = 0;
+        std::vector<Pending> all;
+        for (auto& v : pending) all.insert(all.end(), v.begin(), v.end());
+        std::sort(all.begin(), all.end(), [](const Pending& a, const Pending& b) { return a.rec < b.rec; });
+        for (const Pending& p : all) {
+            auto it = seen.find(p.ref.value);
+            if (it == seen.end()) {
+                std::string t;
+                int there = -1;
+                if (!dir.empty()) there = ed.FormTypeOf(p.ref.value, &t);
+                it = seen.emplace(p.ref.value, std::make_pair(there, t)).first;
+            }
+            if (it->second.first < 0) {
+                ++notChecked;
+                continue;
+            }
+            const Node& n = *recs[p.rec].node;
+            JudgeRef(FormKey(n.formId()), SigText(n.sig()), p.ref, it->second.first == 1, it->second.second, &per[p.rec]);
+        }
+        if (notChecked && !dir.empty()) {
+            rep.skipped.push_back("references: " + std::to_string(notChecked) +
+                                  " reference(s) into masters whose files can't be read were not checked");
+        }
+
         HeaderChecks(hdr, lowIdsRead171);
+        TopGroupChecks();
         MasterChecks(used, notScanned);
         OnamChecks(hdr);
         for (auto& v : per)
             for (auto& f : v) rep.findings.push_back(std::move(f));
+        CycleChecks(recs);
+    }
+
+    // A top group's label names the type of the records directly in it (CELL, WRLD and DIAL keep their children in
+    // sub-groups).
+    void TopGroupChecks() {
+        for (const auto& c : doc.root().children) {
+            if (!c->isGroup || c->groupType() != 0) continue;
+            const std::string label = LabelText(c->groupLabel());
+            std::map<std::string, size_t> other;
+            for (const auto& k : c->children)
+                if (!k->isGroup && SigText(k->sig()) != label) ++other[SigText(k->sig())];
+            if (other.empty()) continue;
+            std::string list;
+            for (const auto& [t, count] : other) list += (list.empty() ? "" : ", ") + std::to_string(count) + " " + t;
+            rep.findings.push_back(Make("error", "TOP_GROUP_LABEL", "", "GRUP", label,
+                                        "top group labelled " + label + " holds records of another type (" + list + ")",
+                                        "the game and the Creation Kit read a top group by its label: its records are read as the wrong type or not at all",
+                                        ""));
+        }
+    }
+
+    // Leveled lists that reach themselves through their entries (LVLI, LVLN, LVSP, mixed too), as this plugin sees
+    // them: its own records and overrides, and with the masters' files the masters' lists (the last master that holds
+    // one wins). Depth first from this file's lists in file order; each cycle once, named from the first list of it
+    // reached; reported when one of its lists is this file's.
+    void CycleChecks(const std::vector<RecordAt>& recs) {
+        struct Info {
+            int state = 0;  // 0 new, 1 on the path, 2 done
+            int found = 0;
+            Editor::SeenList list;
+        };
+        std::unordered_map<uint32_t, Info> info;
+        uint64_t notFollowed = 0;
+        auto norm = [&](uint32_t id) { return (id >> 24) >= self ? (self << 24 | (id & 0xFFFFFF)) : id; };
+        auto get = [&](uint32_t id) -> Info& {
+            auto [it, fresh] = info.try_emplace(id);
+            if (fresh) {
+                if ((id >> 24) < self && dir.empty() && !doc.Find(id)) it->second.found = -1;
+                else it->second.found = ed.SeenListOf(id, &it->second.list);
+            }
+            return it->second;
+        };
+        auto name = [&](uint32_t id) {
+            const Info& i = info[id];
+            return i.list.editorId + " [" + i.list.type + ":" + FormKey(id) + "]";
+        };
+        std::set<std::vector<uint32_t>> reported;
+        for (const RecordAt& r : recs) {
+            const std::string type = SigText(r.node->sig());
+            if (!IsLeveledList(type)) continue;
+            const uint32_t start = norm(r.node->formId());
+            if (get(start).state != 0) continue;
+            std::vector<std::pair<uint32_t, size_t>> stack{{start, 0}};
+            info[start].state = 1;
+            while (!stack.empty()) {
+                auto& [id, k] = stack.back();
+                Info& cur = info[id];
+                const bool deleted = (cur.list.flags & 0x20) != 0;
+                if (deleted || k >= cur.list.entries.size()) {
+                    cur.state = 2;
+                    stack.pop_back();
+                    continue;
+                }
+                const uint32_t next = norm(cur.list.entries[k++]);
+                Info& to = get(next);
+                if (to.found < 0) {
+                    ++notFollowed;
+                    continue;
+                }
+                if (to.found == 0 || !IsLeveledList(to.list.type)) continue;
+                if (to.state == 0) {
+                    to.state = 1;
+                    stack.push_back({next, 0});
+                    continue;
+                }
+                if (to.state != 1) continue;
+                // A cycle: from `next` on the path to the top, and back to `next`.
+                size_t from = 0;
+                while (stack[from].first != next) ++from;
+                std::vector<uint32_t> chain;
+                bool ours = false;
+                for (size_t q = from; q < stack.size(); ++q) {
+                    chain.push_back(stack[q].first);
+                    ours = ours || info[stack[q].first].list.own;
+                }
+                std::vector<uint32_t> key = chain;
+                std::sort(key.begin(), key.end());
+                if (!ours || !reported.insert(key).second) continue;
+                std::string text;
+                for (uint32_t c : chain) text += name(c) + " -> ";
+                text += name(next);
+                rep.findings.push_back(Make("error", "LEVELED_CYCLE", FormKey(next), info[next].list.type, "LVLO",
+                                            "leveled list cycle: " + text + " (seen from this plugin and its masters)",
+                                            "picking an entry can lead the game back into the same list without end: a hang or a crash is expected (not measured)",
+                                            ""));
+            }
+        }
+        if (notFollowed && !dir.empty()) {
+            rep.skipped.push_back("leveled lists: " + std::to_string(notFollowed) +
+                                  " entr(ies) in masters' lists not followed (their files can't be read)");
+        }
     }
 
     void HeaderChecks(const Header& hdr, bool lowIdsRead171) {
@@ -318,9 +526,13 @@ struct Checker {
             rep.findings.push_back(Make("note", "HEDR_094", "", "TES4", "HEDR.version", "HEDR version 0.94: a plugin made for the 2011 game",
                                         "the game loads it; records with old form versions may read differently (a Creation Kit save converts them)", ""));
         } else if (!(v >= 1.705f && v < 1.715f)) {
-            rep.findings.push_back(Make("warning", "HEDR_VERSION_UNKNOWN", "", "TES4", "HEDR.version",
-                                        std::string("HEDR version ") + vt + " is none the Creation Kit writes (0.94, 1.70, 1.71)",
-                                        "the game reads object IDs below 0x800 as its own forms unless the version is 1.71 or more", ""));
+            const bool newer = v >= 1.715f;
+            rep.findings.push_back(Make("error", "HEDR_VERSION_UNKNOWN", "", "TES4", "HEDR.version",
+                                        std::string("HEDR version ") + vt + (newer ? " is newer than any" : " is none") +
+                                            " the Creation Kit writes (0.94, 1.70, 1.71)",
+                                        std::string(newer ? "the Creation Kit refuses a plugin newer than 1.71; " : "") +
+                                            "the game reads object IDs below 0x800 as its own forms unless the version is 1.71 or more",
+                                        ""));
         }
         uint32_t count = doc.CountForHedr();
         if (hdr.count != count) {
@@ -342,11 +554,20 @@ struct Checker {
                                         "the Creation Kit hands out new object IDs upward from the stored value (at least 0x800); the game does not use it",
                                         "refresh-header"));
         }
+        const std::string low = Lower(doc.name());
+        const bool light = (doc.tes4()->flags() & 0x200) != 0 || EndsWith(low, ".esl");
+        if (light && (hdr.next & 0xFFFFFF) > 0xFFF) {
+            // A note: every Creation Club light plugin has a next object ID past 0xFFF (they were compacted after
+            // they were made), so nothing breaks from it on its own.
+            rep.findings.push_back(Make("note", "NEXT_OBJECT_ID_LIGHT", "", "TES4", "HEDR.next",
+                                        "next object ID " + Hex(hdr.next & 0xFFFFFF, 6) + " is past 0xFFF, the last object ID a light plugin holds",
+                                        "a new form would get an ID a light plugin can't hold (skqeedit's add-record refuses it); the game "
+                                        "does not use the value, and Bethesda's light plugins have such values too",
+                                        ""));
+        }
     }
 
     void MasterChecks(const std::vector<char>& used, uint64_t notScanned) {
-        std::wstring dir = opt.data;
-        if (dir.empty() && !rep.path.empty()) dir = std::filesystem::path(rep.path).parent_path().wstring();
         // Duplicates: one name twice in the list.
         for (size_t i = 0; i < masters.size(); ++i) {
             for (size_t j = 0; j < i; ++j) {
@@ -367,7 +588,8 @@ struct Checker {
         }
         if (masters.empty()) return;
         if (dir.empty()) {
-            rep.skipped.push_back("masters: no folder with the masters' files (give --data)");
+            rep.skipped.push_back("masters: no folder with the masters' files (give --data); references into them and leveled lists "
+                                  "through them were not checked");
             return;
         }
         // Facts from the masters' files.
@@ -611,6 +833,13 @@ std::vector<Value> FixOps(const CheckReport& report, const std::set<std::string>
     }
     if (fixes.count("refresh-header")) ops.push_back(op("refresh-header"));
     return ops;
+}
+
+std::vector<std::string> UnknownCheckCodes(const std::set<std::string>& codes) {
+    std::vector<std::string> out;
+    for (const std::string& c : codes)
+        if (std::find_if(std::begin(kCodes), std::end(kCodes), [&](const char* k) { return c == k; }) == std::end(kCodes)) out.push_back(c);
+    return out;
 }
 
 std::string CheckJson(const CheckReport& r) {

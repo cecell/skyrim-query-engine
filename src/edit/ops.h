@@ -141,6 +141,31 @@ public:
     // Every FormID the catalog marks in a record's fields, as (field signature, value), in field order. False when
     // the body will not inflate or cannot be split. Safe to call from several threads at once.
     bool FormIdsOf(const Node& record, std::vector<std::pair<Sig, uint32_t>>* out) const;
+    // The same FormIDs with the value's path inside its field ("" for a whole-field FormID, "[2]" for a list's
+    // item, "reference" for a named value). Safe to call from several threads at once.
+    struct FormRef {
+        Sig sig{};
+        std::string path;
+        uint32_t value = 0;
+    };
+    bool FormRefsOf(const Node& record, std::vector<FormRef>* out) const;
+    // The record types a FormID field may hold where that is known (the table set, add-sub and add-item check
+    // against); null when any type is taken.
+    static const std::vector<std::string>* FieldFormTypes(const std::string& recordType, const Sig& sig, const std::string& path);
+    // The record type of the form a stored FormID names: this plugin's own, or a master's read from the data folder
+    // (SetDataFolder). 1 found, 0 no such record, -1 can't tell (no data folder, or a master's file can't be read).
+    // Not thread safe (masters' files are opened on first use).
+    int FormTypeOf(uint32_t stored, std::string* type);
+    // A leveled list (or any record) as this plugin sees it: its own record, else the last master's that holds it.
+    // Its type, editor ID, record flags and the FormIDs of its LVLO entries (as this plugin stores them; entries
+    // whose owner this plugin can't name are left out). 1 found, 0 none, -1 can't tell. Not thread safe.
+    struct SeenList {
+        std::string type, editorId;
+        uint32_t flags = 0;
+        bool own = false;  // this plugin's record (its own or its override)
+        std::vector<uint32_t> entries;
+    };
+    int SeenListOf(uint32_t stored, SeenList* out);
     // A master's facts, read from its file in `dir`: in the masters group (.esm, .esl or the ESM flag), and its own
     // masters. False, with a reason, when the file can't be read.
     bool MasterFactsOf(const std::string& name, const std::wstring& dir, bool* masterGroup, std::vector<std::string>* masters,
