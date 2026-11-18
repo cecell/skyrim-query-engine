@@ -946,6 +946,37 @@ int CmdShow(const std::vector<std::wstring>& args) {
     return 0;
 }
 
+// skqeedit tree: every group and record, one per line, indented by depth.
+int CmdTree(const std::vector<std::wstring>& args) {
+    if (args.size() != 1) {
+        fprintf(stderr, "usage: skqeedit tree <plugin>\n");
+        return 2;
+    }
+    std::string err;
+    auto doc = Document::Open(args[0], &err);
+    if (!doc) {
+        fprintf(stderr, "%s\n", err.c_str());
+        return 2;
+    }
+    std::function<void(const Node&, int)> walk = [&](const Node& n, int depth) {
+        for (const auto& c : n.children) {
+            std::string sig = SigText(c->sig());
+            if (c->isGroup) {
+                uint32_t label = c->groupLabel();
+                char lab[16];
+                if (c->groupType() == 0) snprintf(lab, sizeof(lab), "%.4s", reinterpret_cast<const char*>(&label));
+                else snprintf(lab, sizeof(lab), "%08X", label);
+                printf("%*sGRUP type %u label %s (%zu)\n", depth * 2, "", c->groupType(), lab, c->children.size());
+                walk(*c, depth + 1);
+            } else {
+                printf("%*s%s %08X flags %08X v%u\n", depth * 2, "", sig.c_str(), c->formId(), c->flags(), c->formVersion());
+            }
+        }
+    };
+    walk(doc->root(), 0);
+    return 0;
+}
+
 void Help() {
     puts(R"(skqeedit: writes and edits Skyrim SE plugins. Never writes into a Skyrim
 Special Edition\Data folder, never replaces its input, and leaves every byte it
@@ -959,11 +990,14 @@ was not asked to change as it was.
       like a number. Numbers and JSON parse as JSON.
   skqeedit show <plugin> [--form F]
       A record (default TES4): every value, its path, byte offset and size.
+  skqeedit tree <plugin>
+      Every group (type, label, children) and record (FormID, flags, form
+      version), one per line, indented by depth.
   skqeedit ops
       The ops and their arguments: set, add-sub, remove-sub, add-item,
       remove-item, add-record, copy-as-override, delete-record, add-master,
       clean-masters, sort-masters, set-flags, set-form-version, set-header,
-      apply-map.
+      apply-map, upgrade-le.
       --data names the folder with the masters' files: add-master, sort-masters
       and copy-as-override place masters by the load order rules (the masters
       group first, every master before its dependents). --load-order orders the
@@ -1107,13 +1141,14 @@ int wmain(int argc, wchar_t** argv) {
     if (cmd == L"rebuild") return CmdRebuild(args);
     if (cmd == L"apply") return CmdApply(args);
     if (cmd == L"show") return CmdShow(args);
+    if (cmd == L"tree") return CmdTree(args);
     if (cmd == L"ops") {
         puts(OpHelp());
         return 0;
     }
     for (const wchar_t* op : {L"set", L"add-sub", L"remove-sub", L"add-item", L"remove-item", L"add-record",
                               L"copy-as-override", L"delete-record", L"add-master", L"clean-masters", L"sort-masters",
-                              L"set-flags", L"set-form-version", L"set-header", L"apply-map"}) {
+                              L"set-flags", L"set-form-version", L"set-header", L"apply-map", L"upgrade-le"}) {
         if (cmd == op) return CmdOneOp(cmd, args);
     }
     fprintf(stderr, "unknown command: %ls (try: skqeedit help)\n", cmd.c_str());

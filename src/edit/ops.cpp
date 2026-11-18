@@ -2,6 +2,7 @@
 
 #include <windows.h>
 
+#include "edit/upgrade_le.h"
 #include "plugin.h"
 
 #include <algorithm>
@@ -2813,6 +2814,39 @@ struct Editor::Impl {
         return true;
     }
 
+    // --- upgrade-le ---------------------------------------------------------
+
+    bool OpUpgradeLe(const Value& op) {
+        LeUpgradeOptions o;
+        o.ckDrops = BoolOr(op, "ck_drops", false);
+        o.keepOrder = BoolOr(op, "keep_order", false);
+        o.dataDir = DataDir(op);
+        LeUpgradeResult r;
+        std::string err;
+        if (!UpgradeLe(doc, cat, e.data_->order, o, &r, &err)) return Fail("upgrade_refused", err);
+        e.LoadHeaderFacts();
+        // Masters of masters, placed by the load order rules as the Creation Kit inserts them.
+        for (const auto& m : r.addMasters) {
+            if (!AddMaster(m, true, o.dataDir, false)) return false;
+            r.applied["master_of_master_added"].count++;
+            r.applied["master_of_master_added"].examples.push_back(m);
+            for (const auto& p : res.possibleMisses) Warn("after adding " + m + ": " + p);
+            res.possibleMisses.clear();
+        }
+        if (!r.addMasters.empty() && !RefreshHedr()) return false;
+        auto list = [](const LeUpgradeRule& rule) {
+            std::string ex;
+            for (const auto& x : rule.examples) ex += (ex.empty() ? "" : "; ") + x;
+            return ex;
+        };
+        for (const auto& [name, rule] : r.applied) Changed(doc.name(), "upgrade-le", name, list(rule), std::to_string(rule.count));
+        for (const auto& [name, rule] : r.notDone) {
+            Warn("not done: " + name + " (" + std::to_string(rule.count) + "): " + list(rule));
+        }
+        for (const auto& w : r.warnings) Warn(w);
+        return true;
+    }
+
     bool Dispatch(const Value& op) {
         if (op.kind() != Value::Kind::Map) return Fail("bad_op", "an op is a JSON object");
         const std::string& name = StrOr(op, "op", "");
@@ -2831,6 +2865,7 @@ struct Editor::Impl {
         if (name == "set-form-version") return OpSetFormVersion(op);
         if (name == "set-header") return OpSetHeader(op);
         if (name == "apply-map") return OpApplyMap(op);
+        if (name == "upgrade-le") return OpUpgradeLe(op);
         return Fail("unknown_op", "no op named " + name);
     }
 };
@@ -3392,6 +3427,21 @@ const char* OpHelp() {
       esm/esl: true sets the flag, false clears it. esl:true is refused while an
       object ID is past 0xFFF (compact first), or below 0x800 with HEDR 1.70
       (give version 1.71 in the same op). The localized flag is not changed here.
+  {"op":"upgrade-le"[,"ck_drops":true][,"keep_order":true][,"data":"<folder>"]}
+      A Skyrim LE plugin (HEDR 0.94, records at form 43 or 40) converted to SE's
+      form 44 as the Creation Kit converts it on save: every record at form 44,
+      HEDR 1.71, SE layouts (BODT to BOD2, CRDT, STAT/WRLD/AMMO/WATR sizes), the
+      SE fields the Creation Kit adds, values SE reads otherwise (DIAL subtype,
+      BOOK type, QUST version byte, negative Z rotation, LAND opacity steps),
+      unused bytes zeroed, FormIDs whose index is past the master list made the
+      plugin's own, lists the Creation Kit reverses reversed (keep_order keeps
+      them). With the masters (data or --data): master names in their file's
+      case, masters of masters added, override checks. Bytes where the Creation
+      Kit writes leftover memory are written as zero. What it would also drop
+      (deleted own records, references to missing or deleted bases, overrides
+      of another type, LAND of worlds using their parent's land) is listed and
+      kept unless ck_drops; template refreshes, NAVI and navmesh grids are
+      listed, never done. Changes list each rule with its count.
   {"op":"apply-map","map":"X.esp.json"[,"target":"X.esp"][,"force":true]}
       A FormID map document (.json or .csv: old_id,new_id per record, from a
       compaction) applied to this plugin. If it is the map's plugin, its records
