@@ -1777,6 +1777,20 @@ void TestEmptyEditorId() {
     CHECK(SigsOf(f.Out(), 0x01000800) == "FULL KSIZ KWDA DATA");
 }
 
+void TestObjectIdExhaustion() {
+    // The last object ID is FFFFFF: after it, refused, never wrapped back to 000800.
+    Bytes tes4 = Rec("TES4", 0, 0, Join({Sub("HEDR", Hedr(1.71f, 0, 0xFFFFFE)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0))}));
+    Fixture f(tes4);
+    OpResult r = f.ed->Apply(Op(R"({"op":"add-record","type":"GLOB","edid":"A"})"));
+    CHECK(r.ok && r.newForm == "Test.esp:FFFFFE");
+    r = f.ed->Apply(Op(R"({"op":"add-record","type":"GLOB","edid":"B"})"));
+    CHECK(r.ok && r.newForm == "Test.esp:FFFFFF");
+    Bytes before = f.Out();
+    r = f.ed->Apply(Op(R"({"op":"add-record","type":"GLOB","edid":"C"})"));
+    CHECK(!r.ok && r.code == "id_exhausted");
+    CHECK(Same(f.Out(), before));
+}
+
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
@@ -1833,6 +1847,7 @@ int wmain(int argc, wchar_t** argv) {
     TestExteriorCells();
     TestAddRecordRefusals();
     TestEmptyEditorId();
+    TestObjectIdExhaustion();
     printf("%d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;
 }

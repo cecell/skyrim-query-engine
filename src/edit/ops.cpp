@@ -1645,7 +1645,9 @@ struct Editor::Impl {
         for (const auto& en : index)
             if (en.first >> 24 >= self) used.insert(en.first & 0xFFFFFF);
         uint32_t id;
-        uint32_t next = NextObjectId() & 0xFFFFFF;
+        // HEDR's next object ID past 0xFFFFFF means every ID was given out: no wrapping back to 0x800.
+        uint32_t next = NextObjectId();
+        if (next > 0xFFFFFF && !op.Find("objectId")) return Fail("id_exhausted", "no object IDs left: HEDR's next object ID is past FFFFFF");
         std::optional<uint32_t> newNext;
         if (const Value* want = op.Find("objectId")) {
             int64_t v = 0;
