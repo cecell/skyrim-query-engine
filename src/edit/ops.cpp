@@ -7961,7 +7961,9 @@ bool CommitFiles(const std::vector<std::pair<std::wstring, std::wstring>>& moves
                 if (h != INVALID_HANDLE_VALUE || GetLastError() != ERROR_SHARING_VIOLATION) break;
                 Sleep(50);
             }
-            if (h == INVALID_HANDLE_VALUE) why = "can't be written (error " + std::to_string(GetLastError()) + ")";
+            DWORD err = h == INVALID_HANDLE_VALUE ? GetLastError() : 0;
+            if (err == ERROR_FILE_NOT_FOUND) continue;  // moved away since by another run saving beside this one
+            if (h == INVALID_HANDLE_VALUE) why = "can't be written (error " + std::to_string(err) + ")";
             else CloseHandle(h);
         }
         if (!why.empty()) {
@@ -8120,13 +8122,15 @@ bool Editor::Save(const std::wstring& path, const SaveOptions& opt, std::string*
         }
         return true;
     };
-    std::wstring temp = full + L".skqeedit.tmp";
+    // Per process: two runs never share a temp name.
+    const std::wstring tmpTag = L".skqeedit.tmp" + std::to_wstring(GetCurrentProcessId());
+    std::wstring temp = full + tmpTag;
     std::vector<std::wstring> temps;
     auto dropTemps = [&] {
         for (const auto& t : temps) DeleteFileW(t.c_str());
     };
     for (const TableOut& t : tables) {
-        temps.push_back(t.path + L".skqeedit.tmp");
+        temps.push_back(t.path + tmpTag);
         if (!writeTemp(temps.back(), t.bytes)) {
             dropTemps();
             return false;
