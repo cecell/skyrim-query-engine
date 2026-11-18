@@ -3983,12 +3983,54 @@ struct Editor::Impl {
         bool undecodable = false;
         int unscanned = 0;  // subrecords with no decode, so no FormIDs found in them
         std::vector<std::string> possible;
+        // COED +4 values that may be FormIDs, left as numbers because their owner's type could not be found (see
+        // RemapRecord).
+        std::vector<std::string> coedUnknown;
     };
+
+    // COED owners (stored FormIDs) -> record type, "" when it can't be found (see CoedOwnerTypes).
+    using CoedTypes = std::unordered_map<uint32_t, std::string>;
+    std::set<std::string> coedWarned_;  // COED values already named in a warning
+
+    // The record type of every COED owner in this plugin whose +4 is not 0: its own form, or a master's from the
+    // data folder. COED +4 is a Global's FormID when the owner is an NPC_, else a rank (skqe::CoedSecondKind).
+    CoedTypes CoedOwnerTypes() {
+        CoedTypes types;
+        std::function<void(const Node&)> walk = [&](const Node& n) {
+            for (const auto& c : n.children) {
+                if (c->isGroup) {
+                    walk(*c);
+                    continue;
+                }
+                const std::string rt = SigText(c->sig());
+                if (!cat.Find(rt, "COED")) continue;
+                Bytes scratch;
+                const uint8_t* body;
+                size_t size;
+                if (!Document::PlainBody(*c, &scratch, &body, &size)) continue;
+                ParsedBody parsed = ParseBody(body, size);
+                if (parsed.issue != BodyIssue::None) continue;
+                for (const SubView& sv : parsed.subs) {
+                    if (!SigIs(sv.sig, "COED") || sv.size < kCoedGlobalOrRankOffset + 4) continue;
+                    uint32_t owner = U32(sv.data + kCoedOwnerOffset);
+                    if (owner == 0 || U32(sv.data + kCoedGlobalOrRankOffset) == 0 || types.count(owner)) continue;
+                    std::string type;
+                    types[owner] = FormTypeOf(owner, &type) == 1 ? type : "";
+                }
+            }
+        };
+        walk(doc.root());
+        return types;
+    }
 
     // A record's FormIDs rewritten through `map`. Returns null when nothing
     // changed: the node, and its compressed bytes, stay as they are.
+    // `coed`: COED owners' types (CoedOwnerTypes); without it every COED +4 stays a number. `pureMap`: the map
+    // only maps (no probe counting what it is asked), so it may be asked about a COED +4 kept as a number: only the
+    // ones it would change are reported. A probe reports every one that could be a FormID.
     NodePtr RemapRecord(const Node& n, const std::string& rt, const ByteMap& map, bool localized,
-                        const std::vector<uint32_t>* selfIds, uint32_t selfByte, RemapStats* stats) const {
+                        const std::vector<uint32_t>* selfIds, uint32_t selfByte, RemapStats* stats,
+                        const CoedTypes* coed = nullptr, bool pureMap = false) const {
         Bytes scratch;
         const uint8_t* body;
         size_t size;
@@ -4033,6 +4075,32 @@ struct Editor::Impl {
                 if (m == v) continue;
                 if (copy.empty()) copy.assign(s.data, s.data + s.size);
                 PutU32(copy.data() + l.offset, m);
+            }
+            // COED +4: a Global's FormID when the owner is an NPC_ (the catalog can only call it a number).
+            if (SigIs(s.sig, "COED") && st.decoded && s.size >= kCoedGlobalOrRankOffset + 4) {
+                const uint32_t owner = U32(s.data + kCoedOwnerOffset);
+                const uint32_t v = U32(s.data + kCoedGlobalOrRankOffset);
+                std::string ownerType;
+                if (coed) {
+                    auto it = coed->find(owner);
+                    if (it != coed->end()) ownerType = it->second;
+                }
+                CoedSecond kind = v == 0 ? CoedSecond::Rank : CoedSecondKind(owner, ownerType);
+                // A value that can't be a FormID here (a rank such as -1 or 3, or an index past the master list)
+                // needs no word.
+                const bool couldBeForm = v >= 0x100 && v >> 24 <= SelfIndex();
+                if (kind == CoedSecond::Global) {
+                    formOffsets.insert(kCoedGlobalOrRankOffset);
+                    uint32_t m = map(v);
+                    if (m != v) {
+                        if (copy.empty()) copy.assign(s.data, s.data + s.size);
+                        PutU32(copy.data() + kCoedGlobalOrRankOffset, m);
+                    }
+                } else if (kind == CoedSecond::Unknown && couldBeForm && (!pureMap || map(v) != v)) {
+                    char buf[64];
+                    snprintf(buf, sizeof(buf), " COED owner %08X: +4 = %08X", owner, v);
+                    stats->coedUnknown.push_back(rt + " " + Hex6(oldId) + buf);
+                }
             }
             if (!copy.empty()) {
                 changed.push_back(std::move(copy));
@@ -4102,7 +4170,11 @@ struct Editor::Impl {
     static bool GroupLabelIsForm(uint32_t type) { return type == 1 || type == 6 || type == 7 || type == 8 || type == 9 || type == 10; }
 
     // The whole tree through `map`, on all cores. Untouched nodes stay shared.
-    NodePtr RemapTree(const ByteMap& map, const std::vector<uint32_t>& selfIds, uint32_t selfByte, RemapStats* stats) {
+    // `pureMap` as RemapRecord's: true for a real renumbering (not a probe). COED +4 values kept as numbers because
+    // their owner's type is not known are named in a warning, once per editor.
+    NodePtr RemapTree(const ByteMap& map, const std::vector<uint32_t>& selfIds, uint32_t selfByte, RemapStats* stats,
+                      bool pureMap = false) {
+        const CoedTypes coed = CoedOwnerTypes();
         std::vector<const Node*> records;
         std::function<void(const Node&)> walk = [&](const Node& n) {
             for (const auto& c : n.children) {
@@ -4122,7 +4194,8 @@ struct Editor::Impl {
             RemapStats& s = perThread[slot];
             for (size_t i; (i = next++) < records.size();) {
                 s.possible.clear();
-                results[i] = RemapRecord(*records[i], SigText(records[i]->sig()), map, localized, &selfIds, selfByte, &s);
+                results[i] = RemapRecord(*records[i], SigText(records[i]->sig()), map, localized, &selfIds, selfByte, &s, &coed,
+                                         pureMap);
                 if (!s.possible.empty()) possible[i] = std::move(s.possible);
             }
             s.possible.clear();
@@ -4132,6 +4205,18 @@ struct Editor::Impl {
         work(0);
         for (auto& t : pool) t.join();
         for (const auto& s : perThread) stats->undecodable = stats->undecodable || s.undecodable;
+        std::vector<std::string> coedUnknown;
+        for (const auto& s : perThread) coedUnknown.insert(coedUnknown.end(), s.coedUnknown.begin(), s.coedUnknown.end());
+        coedUnknown.erase(std::remove_if(coedUnknown.begin(), coedUnknown.end(),
+                                         [&](const std::string& x) { return !coedWarned_.insert(x).second; }),
+                          coedUnknown.end());
+        if (!coedUnknown.empty()) {
+            std::sort(coedUnknown.begin(), coedUnknown.end());
+            std::string list;
+            for (size_t k = 0; k < coedUnknown.size() && k < 10; ++k) list += (k ? "; " : "") + coedUnknown[k];
+            Warn(std::to_string(coedUnknown.size()) + " COED value(s) at +4 kept as numbers: +4 is a Global's FormID when the "
+                 "owner is an NPC_, and the owner's type is not known (a master not in the data folder; give --data): " + list);
+        }
         for (auto& p : possible) {
             for (auto& line : p) {
                 if (stats->possible.size() >= 200) break;
@@ -4359,7 +4444,7 @@ struct Editor::Impl {
         }
         std::vector<uint32_t> selfIds = SelfObjectIds();
         RemapStats stats;
-        NodePtr root = RemapTree(map, selfIds, oldSelf, &stats);
+        NodePtr root = RemapTree(map, selfIds, oldSelf, &stats, true);
         if (!stats.possible.empty()) {
             res.possibleMisses = stats.possible;
             if (!force) {
@@ -4514,7 +4599,7 @@ struct Editor::Impl {
         };
         std::vector<uint32_t> selfIds = SelfObjectIds();
         RemapStats stats;
-        NodePtr root = RemapTree(down, selfIds, oldSelf, &stats);
+        NodePtr root = RemapTree(down, selfIds, oldSelf, &stats, true);
         if (!stats.possible.empty()) {
             res.possibleMisses = stats.possible;
             if (!force) {
@@ -4737,7 +4822,7 @@ struct Editor::Impl {
         ByteMap map = [a, tb](uint32_t v) { return v != 0 && v >> 24 == a ? (tb << 24 | (v & 0xFFFFFF)) : v; };
         std::vector<uint32_t> idList(ids.begin(), ids.end());
         RemapStats stats;
-        NodePtr root = RemapTree(map, idList, mm, &stats);
+        NodePtr root = RemapTree(map, idList, mm, &stats, true);
         if (!stats.possible.empty()) {
             res.possibleMisses = stats.possible;
             if (!force) {
@@ -4846,7 +4931,7 @@ struct Editor::Impl {
             return newIndex[h] << 24 | (v & 0xFFFFFF);
         };
         RemapStats stats;
-        NodePtr root = RemapTree(map, SelfObjectIds(), self, &stats);
+        NodePtr root = RemapTree(map, SelfObjectIds(), self, &stats, true);
         doc.SetRoot(root);
         std::vector<std::string> before = e.masters_;
         e.LoadHeaderFacts();
@@ -5854,7 +5939,7 @@ struct Editor::Impl {
             return newForm;
         };
         RemapStats stats;
-        NodePtr root = RemapTree(map, {old}, self, &stats);
+        NodePtr root = RemapTree(map, {old}, self, &stats, true);
         if (!stats.possible.empty()) {
             res.possibleMisses = stats.possible;
             if (!BoolOr(op, "force", false)) {
@@ -6958,7 +7043,7 @@ struct Editor::Impl {
         for (const auto& [o, n] : renum) oldIds.push_back(o);
         std::sort(oldIds.begin(), oldIds.end());
         RemapStats stats;
-        NodePtr root = RemapTree(map, oldIds, t, &stats);
+        NodePtr root = RemapTree(map, oldIds, t, &stats, true);
         if (!stats.possible.empty()) {
             res.possibleMisses = stats.possible;
             if (!forcePossible) {
@@ -8643,7 +8728,10 @@ const char* OpHelp() {
       reading anything (for checks; it can break those rules). The indexes from
       its position up move, so every FormID pointing at them is rewritten; values
       that look like FormIDs of this plugin the catalog doesn't mark are listed in
-      possibleMisses and refuse the op unless force.
+      possibleMisses and refuse the op unless force. COED +4 (every op that
+      rewrites FormIDs): a Global's FormID when the owner is an NPC_ (looked
+      up here or in --data), a rank otherwise; an owner whose type can't be
+      found leaves it a number, with a warning.
       Refused: a plugin of the masters group (.esm, .esl or ESM-flagged) taking
       an .esp without the ESM flag as a master (not_a_master); a HEDR 0.94
       target (le_format); a master that has this plugin, or a master of its

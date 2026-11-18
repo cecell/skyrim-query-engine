@@ -19,9 +19,11 @@
 #include "edit/check.h"
 #include "edit/document.h"
 #include "edit/ops.h"
+#include "db_build.h"
 #include "edit/vmad.h"
 #include "itm.h"
 #include "plugin.h"
+#include "sqlite3.h"
 
 using namespace skqe;
 using namespace skqe::edit;
@@ -34,6 +36,7 @@ int g_failed = 0, g_passed = 0;
 // several build folders or of one build at the same time never share a file. The folder is also this process's
 // TMP / TEMP, so skqeedit.exe started by a test keeps its temporary files there too. Removed at the end of the run.
 std::filesystem::path g_testTemp;
+std::wstring g_testDataDir;  // the data folder the tests were given (patterns.json, ...), ending in a backslash
 
 std::filesystem::path TestTemp() { return g_testTemp; }
 
@@ -7012,6 +7015,7 @@ void TestCheckDamageFindings() {
 
 int wmain(int argc, wchar_t** argv) {
     std::wstring folder = argc > 1 ? std::wstring(argv[1]) + L"\\" : L".\\";
+    g_testDataDir = folder;
     if (!MakeTestTemp()) {
         printf("cannot make a temporary folder for the tests\n");
         return 2;

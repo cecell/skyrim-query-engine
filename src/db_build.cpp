@@ -34,7 +34,8 @@ namespace {
 constexpr int kSchemaVersion = 12;  // 12: tables / columns of the catalogue's new FormID fields (scol_onam, scpt_scro, flor.knam ...)
                                     // 11: NPC_ tables keep the 4th character (npc_, npc__snam); skqe_version; st_record_types
                                     // (the rb_* tables of --with rebuild are optional and need no new number)
-constexpr int kDmlVersion = 2;  // 2: PACK.CNAM with no ANAM before it is a FormID (a form key and an xref row)
+constexpr int kDmlVersion = 3;  // 3: COED +4 of an NPC_ owner is an xref (form_refs, COED.global_variable_or_rank)
+                                // 2: PACK.CNAM with no ANAM before it is a FormID (a form key and an xref row)
 #ifndef SKQE_VERSION
 #define SKQE_VERSION "dev"
 #endif
@@ -301,6 +302,9 @@ struct StringRow {
 constexpr int kOverflowTable = -1, kRawTable = -2, kRefsTable = -3;
 // Rows for rebuilding a plugin from the database (--with rebuild).
 constexpr int kRbNodeTable = -4, kRbFileTable = -5, kRbStatTable = -6;
+// A COED whose +4 is not 0 (form_key, plugin_no, owner key, +4 read as a key, record type): an xref row once the
+// owner turns out to be an NPC_ (ResolveCoed).
+constexpr int kCoedTable = -7;
 
 struct TableRow {
     int table;
@@ -520,6 +524,21 @@ void DecodePlugin(const PluginInfo& info, const std::vector<PluginInfo>& all,
             }
         }
         if (tt >= 0) batch.rows.push_back(std::move(main));
+        // COED +4 is a Global's FormID when the owner is an NPC_, else a rank: kept for ResolveCoed, which knows
+        // every plugin's forms. The column keeps the number as stored.
+        if (refsOn && core) {
+            for (const Field& f : fields) {
+                if (f.sig != "COED" || !f.decoded || f.value.kind() != Value::Kind::Map) continue;
+                const Value* owner = f.value.Find("owner");
+                const Value* second = f.value.Find("global_variable_or_rank");
+                int64_t ownerKey, v;
+                if (!owner || !second || !owner->ToInt(&ownerKey) || !second->ToInt(&v)) continue;
+                if (ownerKey % kKeyShift == 0 || v == 0) continue;
+                batch.rows.push_back({kCoedTable,
+                                      {Cell::Int(key), Cell::Int(info.no), Cell::Int(ownerKey),
+                                       Cell::Int(keyOf(static_cast<uint32_t>(v))), Cell::Text(rt)}});
+            }
+        }
     };
 
     // One node of the file for rb_nodes: every group, and every record with
@@ -1612,6 +1631,7 @@ struct RowSink {
     std::unordered_map<std::string, int64_t> pathIds;  // "TYPE PATH" -> path_id
     int64_t nextPathId = 1;
     int64_t rows = 0, refs = 0;
+    std::vector<std::vector<Cell>> coed;  // kCoedTable rows, for ResolveCoed
 
     bool Prepare(Db& db, const Schema& schema, std::string* error) {
         insTable.resize(schema.tables().size());
@@ -1666,6 +1686,10 @@ struct RowSink {
                 ++refs;
                 continue;
             }
+            if (r.table == kCoedTable) {
+                coed.push_back(r.cells);
+                continue;
+            }
             if (r.table == kRbNodeTable) {
                 std::vector<Cell> cells = r.cells;
                 if (cells[3].i == 1) {  // a record: its signature sequence as an id
@@ -1695,6 +1719,40 @@ struct RowSink {
         }
     }
 };
+
+// COED +4 (CoedSecondKind): an xref row, path COED.global_variable_or_rank, for each COED whose owner is an NPC_
+// in the database (any plugin's copy). An owner the database doesn't hold leaves +4 a number. Plugins in `failed`
+// are skipped (their rows are gone).
+bool ResolveCoed(Db& db, RowSink& sink, const std::vector<int>& failed, std::string* error) {
+    if (sink.coed.empty()) return true;
+    if (!db.Exec("CREATE TEMP TABLE coed_owner(owner_key INTEGER PRIMARY KEY);", error)) return false;
+    {
+        Stmt ins{db.Prepare("INSERT OR IGNORE INTO coed_owner VALUES(?)", error)};
+        if (!ins.st) return false;
+        for (const auto& c : sink.coed) ins.Int(1, c[2].i).Run();
+    }
+    std::unordered_map<int64_t, std::string> types;
+    {
+        Stmt q{db.Prepare("SELECT f.form_key, f.type FROM forms f JOIN coed_owner o ON o.owner_key = f.form_key", error)};
+        if (!q.st) return false;
+        while (sqlite3_step(q.st) == SQLITE_ROW)
+            types[sqlite3_column_int64(q.st, 0)] = reinterpret_cast<const char*>(sqlite3_column_text(q.st, 1));
+    }
+    for (const auto& c : sink.coed) {
+        if (std::find(failed.begin(), failed.end(), static_cast<int>(c[1].i)) != failed.end()) continue;
+        auto it = types.find(c[2].i);
+        const uint32_t owner = static_cast<uint32_t>(c[2].i & 0xFFFFFF) | 1;  // non-zero: an owner is there
+        if (CoedSecondKind(owner, it == types.end() ? std::string() : it->second) != CoedSecond::Global) continue;
+        sink.insRef.Int(1, c[0].i).Int(2, c[1].i).Int(3, c[3].i).Int(4, sink.PathId(c[4].s, kCoedGlobalOrRankPath));
+        if (!sink.insRef.Run()) {
+            *error = db.Message();
+            return false;
+        }
+        ++sink.refs;
+    }
+    sink.coed.clear();
+    return db.Exec("DROP TABLE coed_owner;", error);
+}
 
 // The lookup tables carried forward from the old database (ut_*: CTDA
 // functions, enum and flag kinds with their values, data types, stored
@@ -2075,6 +2133,7 @@ int BuildDb(const BuildOptions& opt, std::string* error) {
                 del += "DELETE FROM " + Quote(t.name) + " WHERE plugin_no=" + std::to_string(no) + ";";
             if (!db.Exec(del, error)) return 1;
         }
+        if (!ResolveCoed(db, sink, failed, error)) return 1;
         say("wrote %lld forms, %lld field rows, %lld references, %lld strings from %zu plugins",
             static_cast<long long>(forms), static_cast<long long>(sink.rows), static_cast<long long>(sink.refs),
             static_cast<long long>(strings), done);

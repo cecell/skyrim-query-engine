@@ -1,5 +1,8 @@
 // Tests of the catalog-formids branch: included by test_edit.cpp inside its namespace.
 
+// A COED: owner, +4 (a Global's FormID for an NPC_ owner, else a rank), item condition.
+Bytes Coed(uint32_t owner, uint32_t second) { return Join({U32Bytes(owner), U32Bytes(second), F32Bytes(1.0f)}); }
+
 // The U32 at `off` of a record's nth subrecord `sig` in a written file (0 when it is not there).
 uint32_t U32Of(const Bytes& file, uint32_t id, const char* sig, size_t off = 0, int nth = 0, const char* name = "Test.esp") {
     (void)name;
@@ -146,8 +149,116 @@ void TestLoadOnlyFieldsRefused() {
     }
 }
 
+// COED +4 is a Global's FormID when the owner is an NPC_, a rank otherwise: renumbering the Global moves it for the
+// NPC_ owner only; a dependent whose owner is in a master follows apply-map when the master can be read (data
+// folder), else keeps the number with a warning.
+void TestCoedGlobalOfNpcOwner() {
+    const uint32_t glob = 0x01000800, npc = 0x01000801, fact = 0x01000802, cont = 0x01000803;
+    Bytes contBody = Join({Sub("EDID", Str("C")), Sub("COCT", U32Bytes(2)), Sub("CNTO", Join({U32Bytes(0x00012EB7), U32Bytes(1)})),
+                           Sub("COED", Coed(npc, glob)), Sub("CNTO", Join({U32Bytes(0x00012EB7), U32Bytes(1)})), Sub("COED", Coed(fact, 2))});
+    Bytes in = PluginOf({{"GLOB", glob, Join({Sub("EDID", Str("G"))})}, {"NPC_", npc, Join({Sub("EDID", Str("N"))})},
+                         {"FACT", fact, Join({Sub("EDID", Str("F"))})}, {"CONT", cont, contBody}},
+                        0x804);
+    {
+        Fixture f(in);
+        OpResult r = f.ed->Apply(Op(R"({"op":"change-formid","form":"Test.esp:000800","objectId":"000900"})"));
+        CHECK(r.ok);
+        CHECK(U32Of(f.Out(), cont, "COED", 4, 0) == 0x01000900);
+        CHECK(U32Of(f.Out(), cont, "COED", 4, 1) == 2);  // the faction owner's rank
+    }
+    {
+        // a faction owner's +4 is a rank even when it looks like an own FormID: the audit still asks about it
+        Bytes odd = PluginOf({{"GLOB", glob, Join({Sub("EDID", Str("G"))})}, {"FACT", fact, Join({Sub("EDID", Str("F"))})},
+                              {"CONT", cont, Join({Sub("EDID", Str("C")), Sub("CNTO", Join({U32Bytes(0x00012EB7), U32Bytes(1)})), Sub("COED", Coed(fact, glob))})}},
+                             0x804);
+        Fixture f(odd);
+        OpResult r = f.ed->Apply(Op(R"({"op":"change-formid","form":"Test.esp:000800","objectId":"000900"})"));
+        CHECK(!r.ok && r.code == "possible_formids");
+    }
+    auto temp = TestTemp() / L"skqeedit_coed";
+    std::filesystem::create_directories(temp / L"data");
+    WriteText(temp / L"map.csv", "# plugin: Test.esp\n# map source: test\nold_id,new_id\n000800,000900\n");
+    WriteBytes(temp / L"data" / L"Test.esp", in);
+    Bytes dep = PluginOf({{"CONT", 0x02000800, Join({Sub("EDID", Str("DC")), Sub("CNTO", Join({U32Bytes(0x00012EB7), U32Bytes(1)})), Sub("COED", Coed(npc, glob))})}},
+                         0x801, {"Test.esp"});
+    const std::string apply = R"({"op":"apply-map","map":")" + JsonPath(temp / L"map.csv") + R"(")";
+    {
+        // the owner's type can be read from the master: +4 follows
+        Fixture f(dep, "Dep.esp");
+        f.ed->SetDataFolder((temp / L"data").wstring());
+        OpResult r = f.ed->Apply(Op((apply + "}").c_str()));
+        CHECK(r.ok);
+        CHECK(U32Of(f.Out(), 0x02000800, "COED", 4, 0, "Dep.esp") == 0x01000900);
+    }
+    {
+        // no data folder: +4 stays a number, with a warning naming it
+        Fixture f(dep, "Dep.esp");
+        OpResult r = f.ed->Apply(Op((apply + "}").c_str()));
+        CHECK(r.ok && HasWarning(r, "COED owner 01000801: +4 = 01000800"));
+        CHECK(U32Of(f.Out(), 0x02000800, "COED", 4, 0, "Dep.esp") == 0x01000800);
+    }
+}
+
+// build-db: COED +4 of an NPC_ owner is an xref row (COED.global_variable_or_rank), also when the owner is in a
+// master; a faction owner's rank is none. The column keeps the number as stored.
+void TestCoedInDatabase() {
+    auto temp = TestTemp() / L"skqe_coed_db";
+    std::filesystem::create_directories(temp / L"Data");
+    // Base.esm: no masters; GLOB 000800, NPC_ 000801, FACT 000802, a CONT with both kinds.
+    Bytes base = Join({Rec("TES4", 1, 0, Join({Sub("HEDR", Hedr(1.71f, 4, 0x804))})),
+                       Group(Label("GLOB"), 0, Rec("GLOB", 0, 0x800, Join({Sub("EDID", Str("G"))}))),
+                       Group(Label("NPC_"), 0, Rec("NPC_", 0, 0x801, Join({Sub("EDID", Str("N"))}))),
+                       Group(Label("FACT"), 0, Rec("FACT", 0, 0x802, Join({Sub("EDID", Str("F"))}))),
+                       Group(Label("CONT"), 0, Rec("CONT", 0, 0x803, Join({Sub("EDID", Str("C")), Sub("CNTO", Join({U32Bytes(0x802), U32Bytes(1)})),
+                                                                             Sub("COED", Coed(0x801, 0x800)), Sub("CNTO", Join({U32Bytes(0x802), U32Bytes(1)})),
+                                                                             Sub("COED", Coed(0x802, 3))})))});
+    // Dep.esp: a CONT whose COED names Base's NPC_ and Base's GLOB.
+    Bytes dep = Join({Rec("TES4", 0, 0, Join({Sub("HEDR", Hedr(1.71f, 1, 0x801)), Sub("MAST", Str("Base.esm")), Sub("DATA", Bytes(8, 0))})),
+                      Group(Label("CONT"), 0, Rec("CONT", 0, 0x01000800, Join({Sub("EDID", Str("D")), Sub("CNTO", Join({U32Bytes(0x802), U32Bytes(1)})),
+                                                                                 Sub("COED", Coed(0x801, 0x800))})))});
+    WriteBytes(temp / L"Data" / L"Base.esm", base);
+    WriteBytes(temp / L"Data" / L"Dep.esp", dep);
+    BuildOptions o;
+    o.out = (temp / L"coed.db").wstring();
+    o.data = (temp / L"Data").wstring() + L"\\";
+    o.plugins = {"Base.esm", "Dep.esp"};
+    o.patterns = g_testDataDir + L"patterns.json";
+    o.quiet = true;
+    o.threads = 1;
+    std::string err;
+    int rc = BuildDb(o, &err);
+    CHECK(rc == 0);
+    if (rc != 0) {
+        printf("  build-db: %s\n", err.c_str());
+        return;
+    }
+    sqlite3* db = nullptr;
+    CHECK(sqlite3_open_v2(JsonPath(temp / L"coed.db").c_str(), &db, SQLITE_OPEN_READONLY, nullptr) == SQLITE_OK);
+    auto one = [&](const char* sql) {
+        sqlite3_stmt* st = nullptr;
+        std::string out;
+        if (sqlite3_prepare_v2(db, sql, -1, &st, nullptr) == SQLITE_OK) {
+            while (sqlite3_step(st) == SQLITE_ROW) {
+                for (int c = 0; c < sqlite3_column_count(st); ++c)
+                    out += std::string(c ? "," : "") + (sqlite3_column_text(st, c) ? reinterpret_cast<const char*>(sqlite3_column_text(st, c)) : "null");
+                out += ";";
+            }
+        }
+        sqlite3_finalize(st);
+        return out;
+    };
+    // (referencing plugin, its form's object ID, the referenced form's object ID): Base's CONT and Dep's CONT name
+    // Base's GLOB 000800; the faction's rank 3 is no row.
+    CHECK(one("SELECT r.plugin_no, r.form_key & 16777215, r.ref_key & 16777215, r.ref_key >> 24 FROM form_refs r JOIN ref_paths p "
+              "USING (path_id) WHERE p.path = 'COED.global_variable_or_rank' ORDER BY 1") == "0,2051,2048,0;1,2048,2048,0;");
+    CHECK(one("SELECT dml_version FROM skqe_version") == "3;");
+    sqlite3_close(db);
+}
+
 void RunCatalogFormidTests() {
     TestPackCombatStyle();
     TestNewFormIdSignatures();
     TestLoadOnlyFieldsRefused();
+    TestCoedGlobalOfNpcOwner();
+    TestCoedInDatabase();
 }
