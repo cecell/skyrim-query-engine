@@ -614,6 +614,113 @@ void WriteText(const std::filesystem::path& p, const std::string& text) {
     o << text;
 }
 
+// compact-light: the plugin's own records renumbered into the light range by skqeedit itself. Records in range keep
+// their IDs; the rest, lowest old ID first, take the lowest free IDs from 0x001 (HEDR 1.71 with a master) or 0x800
+// (1.70, or no master); references follow; the ESL flag is left alone.
+void TestCompactLight() {
+    Bytes kywd = Join({Sub("EDID", Str("K"))});
+    auto weapNaming = [](uint32_t kw) {
+        Bytes id{static_cast<uint8_t>(kw), static_cast<uint8_t>(kw >> 8), static_cast<uint8_t>(kw >> 16), static_cast<uint8_t>(kw >> 24)};
+        return Join({Sub("EDID", Str("W")), Sub("KSIZ", Bytes{1, 0, 0, 0}), Sub("KWDA", id)});
+    };
+    auto plugin = [&](float version, bool master, uint32_t nextId) {
+        uint32_t self = master ? 0x01000000 : 0;
+        Bytes tes4 = Sub("HEDR", Hedr(version, 5, nextId));
+        if (master) tes4 = Join({tes4, Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0))});
+        tes4 = Join({tes4, Sub("INTV", Bytes{1, 0, 0, 0})});
+        return Join({Rec("TES4", 0, 0, tes4),
+                     Group(Label("KYWD"), 0, Join({Rec("KYWD", 0, self | 0x002, kywd), Rec("KYWD", 0, self | 0x005, kywd), Rec("KYWD", 0, self | 0x901, kywd),
+                                                   Rec("KYWD", 0, self | 0x1000, kywd)})),
+                     Group(Label("WEAP"), 0, Rec("WEAP", 0, self | 0x900, weapNaming(self | 0x1000)))});
+    };
+    auto newOf = [](const OpResult& r, uint32_t old) -> int64_t {
+        if (!r.mapApplied) return -1;
+        for (const auto& row : r.mapApplied->source.rows)
+            if (row.oldId == old) return row.newId;
+        return -1;
+    };
+    // HEDR 1.71 with a master: 0x002, 0x005, 0x900, 0x901 are in range and stay; 0x1000 takes 0x001.
+    {
+        Bytes in = plugin(1.71f, true, 0x1001);
+        Fixture f(in);
+        OpResult r = f.ed->Apply(Op(R"({"op":"compact-light"})"));
+        CHECK(r.ok);
+        CHECK(r.mapApplied && r.mapApplied->asTarget && r.mapApplied->source.mapSource == "skqeedit compact-light");
+        CHECK(newOf(r, 0x002) == 0x002 && newOf(r, 0x005) == 0x005);
+        CHECK(newOf(r, 0x900) == 0x900 && newOf(r, 0x901) == 0x901 && newOf(r, 0x1000) == 0x001);
+        if (r.mapApplied) {
+            CHECK(r.mapApplied->source.rows.size() == 5);
+            for (const auto& row : r.mapApplied->source.rows)
+                CHECK(row.how == (row.oldId == row.newId ? "unchanged" : "skqeedit compact-light"));
+        }
+        Bytes out = f.Out();
+        std::string err;
+        auto p = Plugin::FromMemory(out.data(), out.size(), "Test.esp", g_catalog, &err);
+        CHECK(p != nullptr);
+        if (p) {
+            CHECK(p->Find(0x01000001) && p->Find(0x01000002) && p->Find(0x01000900) && !p->Find(0x01001000));
+            CHECK(!p->info().light);  // the ESL flag is set-header's job
+            CHECK(p->info().nextObjectId == 0x800);
+            bool saw = false;
+            if (const Record* w = p->Find(0x01000900))
+                for (const auto& fd : p->Fields(*w))
+                    if (fd.sig == "KWDA") saw = ListJson(fd.value).find("Test.esp:000001") != std::string::npos;
+            CHECK(saw);  // the reference followed
+        }
+        // Again: everything in range, nothing to renumber.
+        r = f.ed->Apply(Op(R"({"op":"compact-light"})"));
+        CHECK(r.ok && newOf(r, 0x001) == 0x001);
+        CHECK(Same(f.Out(), out));
+    }
+    // HEDR 1.70: the range starts at 0x800, so 0x002 and 0x005 move too (old-ID order: 0x002, 0x005, 0x1000).
+    {
+        Fixture f(plugin(1.70f, true, 0x1001));
+        OpResult r = f.ed->Apply(Op(R"({"op":"compact-light"})"));
+        CHECK(r.ok);
+        CHECK(newOf(r, 0x900) == 0x900 && newOf(r, 0x901) == 0x901);
+        CHECK(newOf(r, 0x002) == 0x800 && newOf(r, 0x005) == 0x801 && newOf(r, 0x1000) == 0x802);
+        Bytes out = f.Out();
+        std::string err;
+        auto p = Plugin::FromMemory(out.data(), out.size(), "Test.esp", g_catalog, &err);
+        CHECK(p && p->info().nextObjectId == 0x803);
+        // reserved IDs are skipped
+        Fixture g(plugin(1.70f, true, 0x1001));
+        r = g.ed->Apply(Op(R"({"op":"compact-light","reserve":["000800","000802"]})"));
+        CHECK(r.ok && newOf(r, 0x002) == 0x801 && newOf(r, 0x005) == 0x803 && newOf(r, 0x1000) == 0x804);
+        // a reserved ID one of its own records holds: refused, nothing changes
+        Bytes in = plugin(1.70f, true, 0x1001);
+        Fixture h(in);
+        r = h.ed->Apply(Op(R"({"op":"compact-light","reserve":["000900"]})"));
+        CHECK(!r.ok && r.code == "reserved_id");
+        CHECK(Same(h.Out(), in));
+        r = h.ed->Apply(Op(R"({"op":"compact-light","reserve":"000900"})"));
+        CHECK(!r.ok && r.code == "bad_op");
+    }
+    // HEDR 1.71 without masters: stored IDs below 0x800 would read as hard-coded forms, so the range starts at 0x800.
+    {
+        Fixture f(plugin(1.71f, false, 0x1001));
+        OpResult r = f.ed->Apply(Op(R"({"op":"compact-light"})"));
+        CHECK(r.ok);
+        CHECK(newOf(r, 0x002) == 0x800 && newOf(r, 0x005) == 0x801 && newOf(r, 0x1000) == 0x802 && newOf(r, 0x900) == 0x900);
+    }
+    // Too many records for the range: refused, nothing changes.
+    {
+        Bytes recs;
+        for (uint32_t i = 0; i < 0x801; ++i) recs = Join({recs, Rec("KYWD", 0, 0x01001000 + i, kywd)});
+        Bytes tes4 = Join({Sub("HEDR", Hedr(1.70f, 0x801, 0x2000)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0))});
+        Bytes in = Join({Rec("TES4", 0, 0, tes4), Group(Label("KYWD"), 0, recs)});
+        Fixture f(in);
+        OpResult r = f.ed->Apply(Op(R"({"op":"compact-light"})"));
+        CHECK(!r.ok && r.code == "too_many_records");
+        CHECK(Same(f.Out(), in));
+        // with HEDR 1.71 they fit (0x001-0x801)
+        Bytes tes71 = Join({Sub("HEDR", Hedr(1.71f, 0x801, 0x2000)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0))});
+        Fixture g(Join({Rec("TES4", 0, 0, tes71), Group(Label("KYWD"), 0, recs)}));
+        r = g.ed->Apply(Op(R"({"op":"compact-light"})"));
+        CHECK(r.ok && newOf(r, 0x1000) == 0x001 && newOf(r, 0x1800) == 0x801 && newOf(r, 0x17FF) == 0x800);
+    }
+}
+
 void TestApplyMap() {
     auto temp = std::filesystem::temp_directory_path() / L"skqeedit_applymap";
     std::filesystem::create_directories(temp);
@@ -1309,6 +1416,7 @@ int wmain(int argc, wchar_t** argv) {
     TestMasterOrder();
     TestCleanMasters();
     TestApplyMap();
+    TestCompactLight();
     TestSortMasters();
     TestCopyAsOverride();
     TestCopyConvertsText();

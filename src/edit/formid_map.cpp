@@ -61,6 +61,7 @@ void ReadIdentity(const Value* v, FileIdentity* out) {
     if (const Value* x = v->Find("mtime")) out->mtime = x->AsString();
     if (const Value* x = v->Find("mtime_epoch")) out->mtimeEpoch = x->AsInt();
     if (const Value* x = v->Find("crc32")) out->crc32 = x->AsString();
+    out->known = !out->crc32.empty();  // an empty identity (not known when written) matches no file
 }
 
 std::string Str(const Value& v, const char* key) {
