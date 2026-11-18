@@ -1932,13 +1932,18 @@ struct Editor::Impl {
             target = occ[0];
         }
 
-        // A list's length is the list's: it follows add-item / remove-item / add-sub / remove-sub on its own.
+        // A list's length is the list's: it follows add-item / remove-item / add-sub / remove-sub on its own. Judged
+        // where the new bytes are known (linkedCount), so a set to the value it holds stays "unchanged".
+        std::string linkedList;
         for (const CountedList& c : kCounted) {
-            if (AppliesTo(c.rt, rt) && SigIs(fp.sig, c.count) && FindSub(b, c.list) != SIZE_MAX) {
-                if (!force) return Fail("linked_subrecord", sigText + " holds the length of " + c.list + ", which other data depends on: edit the list, or force");
-                Warn(sigText + " now disagrees with the length of " + c.list);
-            }
+            if (AppliesTo(c.rt, rt) && SigIs(fp.sig, c.count) && FindSub(b, c.list) != SIZE_MAX) linkedList = c.list;
         }
+        auto linkedCount = [&]() {
+            if (linkedList.empty()) return true;
+            if (!force) return Fail("linked_subrecord", sigText + " holds the length of " + linkedList + ", which other data depends on: edit the list, or force");
+            Warn(sigText + " now disagrees with the length of " + linkedList);
+            return true;
+        };
         const Value* val = op.Find("value");
         if (SigIs(fp.sig, "EDID") && inner.empty() && val && val->IsString()) {
             const std::string& edid = val->AsString();
@@ -1967,6 +1972,13 @@ struct Editor::Impl {
             if (!SubBytesFrom(rt, fp.sig, op, &bytes)) return false;
             std::string before = JsonText(HexOf(b.subs[target].data, b.subs[target].size));
             std::string after = JsonText(HexOf(bytes.data(), bytes.size()));
+            if (!linkedList.empty()) {
+                if (bytes.size() == b.subs[target].size && (bytes.empty() || std::memcmp(bytes.data(), b.subs[target].data, bytes.size()) == 0)) {
+                    Changed(formText, "unchanged", fieldText, before, before);
+                    return true;
+                }
+                if (!linkedCount()) return false;
+            }
             std::vector<SubView> oldSubs = b.subs;
             b.Replace(target, std::move(bytes));
             auto beforeTrace = TraceSubs(rt, node.formVersion(), e.localized_, oldSubs, cat);
@@ -2099,6 +2111,7 @@ struct Editor::Impl {
             Changed(formText, "unchanged", fieldText, JsonOf(leaf->value), JsonOf(leaf->value));
             return true;
         }
+        if (!linkedCount()) return false;
         std::string beforeJson = JsonOf(leaf->value);
         std::string leafPath = leaf->path;
         size_t leafOffset = leaf->offset, leafSize = leaf->size;
@@ -5736,7 +5749,8 @@ struct Editor::Impl {
         if (doc.At(groupPath)->children.empty()) doc.SetRoot(doc.Replaced(groupPath, nullptr));
         Path target = ChildGroup(kidsPath, want, cell);
         AppendRecord(target, rec);
-        return true;
+        // A group may have come (the other kind was there already) or gone (it held only this record): HEDR counts both.
+        return RefreshHedr();
     }
 
     // A record's form version (record header bytes 20-21), for tests with older versions; the body is left as it

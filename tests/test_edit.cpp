@@ -3158,6 +3158,17 @@ void TestSetCountRefused() {
     OpResult r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"KSIZ","value":9})"));
     CHECK(!r.ok && r.code == "linked_subrecord");
     CHECK(Same(f.Out(), in));
+    // The value it already holds: unchanged, as for any field (value or the same raw bytes).
+    int64_t now = NumOf(in, 0x01000800, "KSIZ");
+    std::string same = "{\"op\":\"set\",\"form\":\"Test.esp:000800\",\"field\":\"KSIZ\",\"value\":" + std::to_string(now) + "}";
+    r = f.ed->Apply(Op(same.c_str()));
+    CHECK(r.ok && !r.changes.empty() && r.changes[0].what == "unchanged");
+    same = "{\"op\":\"set\",\"form\":\"Test.esp:000800\",\"field\":\"KSIZ\",\"raw\":\"" + HexText(BytesOf(in, 0x01000800, "KSIZ")) + "\"}";
+    r = f.ed->Apply(Op(same.c_str()));
+    CHECK(r.ok);
+    CHECK(Same(f.Out(), in));
+    r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"KSIZ","raw":"09000000"})"));
+    CHECK(!r.ok && r.code == "linked_subrecord");
     r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"KSIZ","value":9,"force":true})"));
     CHECK(r.ok);
     CHECK(NumOf(f.Out(), 0x01000800, "KSIZ") == 9);
@@ -4267,6 +4278,28 @@ std::vector<uint32_t> BlockLabels(const Bytes& file, uint32_t world, std::option
 std::vector<uint32_t> Sorted(std::vector<uint32_t> v) {
     std::sort(v.begin(), v.end());
     return v;
+}
+
+void TestRegroupKeepsHeaderCount() {
+    // set-flags Persistent on one of two temporary references: a persistent group joins the temporary one, which
+    // stays; HEDR's count takes the new group (and the reverse removes it again).
+    Fixture f(Tes4WithSkyrim());
+    OpResult r = f.ed->Apply(Op(R"({"op":"add-record","type":"CELL","edid":"Inside"})"));
+    CHECK(r.ok);
+    std::string cell = r.newForm;
+    std::string add = "{\"op\":\"add-record\",\"type\":\"REFR\",\"parent\":\"" + cell + "\"}";
+    r = f.ed->Apply(Op(add.c_str()));
+    CHECK(r.ok);
+    r = f.ed->Apply(Op(add.c_str()));
+    CHECK(r.ok);
+    std::string second = r.newForm;
+    CHECK(HedrCount(f.Out()) == CountForHedrOf(f.Out()));
+    r = f.ed->Apply(Op(("{\"op\":\"set-flags\",\"form\":\"" + second + "\",\"set\":\"0x400\"}").c_str()));
+    CHECK(r.ok);
+    CHECK(HedrCount(f.Out()) == CountForHedrOf(f.Out()));
+    r = f.ed->Apply(Op(("{\"op\":\"set-flags\",\"form\":\"" + second + "\",\"clear\":\"0x400\"}").c_str()));
+    CHECK(r.ok);
+    CHECK(HedrCount(f.Out()) == CountForHedrOf(f.Out()));
 }
 
 void TestExteriorBlockOrder() {
@@ -7066,6 +7099,7 @@ int wmain(int argc, wchar_t** argv) {
     TestRemoveMaster();
     TestExteriorPersistentRegroup();
     TestExteriorBlockOrder();
+    TestRegroupKeepsHeaderCount();
     TestPersistentCellPlacement();
     TestCellPlacementFields();
     TestPersistentFlagRules();
