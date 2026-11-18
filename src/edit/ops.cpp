@@ -1066,6 +1066,11 @@ struct Editor::Impl {
         return true;
     }
 
+    // A string ID given for a text field: a number or "[LSTRING:0x..]".
+    static bool IsStringId(const Value& v) {
+        return v.kind() == Value::Kind::Int || (v.IsString() && v.AsString().rfind("[LSTRING:0x", 0) == 0);
+    }
+
     // The value a localized field is set to: a string ID (a number, "[LSTRING:0x..]") or text.
     static bool IdFromValue(const Value& v, uint32_t* id, bool* isId) {
         *isId = false;
@@ -1651,6 +1656,9 @@ struct Editor::Impl {
             return Fail("not_found", "no value at " + fieldText + "; values here: " + names);
         }
         if (!leaf->pattern) return Fail("layout_dependency", fieldText + " is a list's length");
+        if (!e.localized_ && LeafTypeName(*leaf->pattern) == "lstring" && IsStringId(*val)) {
+            return Fail("bad_value", fieldText + ": " + doc.name() + " is not localized: its text fields hold text, not string IDs");
+        }
         if (e.localized_ && LeafTypeName(*leaf->pattern) == "lstring" && !(val->IsString() && val->AsString().rfind("raw:", 0) == 0)) {
             return SetLocalized(op, formText, fieldText, rt, sigText, path, node, b, target, *leaf, *val, force);
         }
@@ -1780,6 +1788,12 @@ struct Editor::Impl {
         }
         Bytes bytes;
         bool text = false;
+        if (!e.localized_ && !op.Find("raw") && op.Find("value")) {
+            const Pattern* pat = cat.Find(rt, SigText(sig));
+            if (pat && PatternIsLeaf(*pat) && LeafTypeName(*pat) == "lstring" && IsStringId(*op.Find("value"))) {
+                return Fail("bad_value", SigText(sig) + ": " + doc.name() + " is not localized: its text fields hold text, not string IDs");
+            }
+        }
         if (e.localized_ && !op.Find("raw") && op.Find("value")) {
             const Pattern* pat = cat.Find(rt, SigText(sig));
             if (pat && PatternIsLeaf(*pat) && LeafTypeName(*pat) == "lstring") {
@@ -5005,6 +5019,7 @@ const char* OpHelp() {
       (ALCH/APPA/BPTD/CLAS DESC, AMMO ONAM, MSTT/SOPM FULL) unless force.
       A number or "[LSTRING:0x..]" sets the ID itself: refused unless it has
       text in the field's own table (force to write it anyway); 0 is empty.
+      A plugin that isn't localized holds text: a string ID there is refused.
   {"op":"add-sub","form":F,"sig":"FULL","value":"Name"}   or "raw":"hex"
   {"op":"add-sub","form":F,"sig":"QNAM","value":{"Red":198,"Green":176,"Blue":168}}
       A structure from named values: the smallest layout that has them all,

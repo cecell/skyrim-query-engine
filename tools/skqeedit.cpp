@@ -634,6 +634,16 @@ bool RunOne(const std::wstring& plugin, const std::vector<skqe::Value>& ops, con
     };
     if (!saveError.empty()) json += ",\"save_error\":" + str(saveError);
     if (ok && !o.dryRun) json += ",\"saved\":" + str(Narrow(o.out));
+    if (ok && !o.dryRun && s.editor->localized()) {
+        // A localized plugin reads its text from tables named after it, beside it: say so when there are none.
+        std::error_code ec;
+        fs::path out = fs::absolute(o.out, ec);
+        fs::path table = out.parent_path() / L"Strings" / (out.stem().wstring() + L"_english.STRINGS");
+        if (!fs::exists(table, ec)) {
+            json += ",\"strings_note\":" + str("the plugin is localized and no string tables were written (no text changed): it reads its text from " +
+                                               Narrow(table.wstring()) + " and the .DLSTRINGS / .ILSTRINGS beside it; copy its tables there");
+        }
+    }
     if (ok && !r->mapDoc.empty()) {
         json += ",\"map_document\":" + str(Narrow(r->mapDoc));
         json += ",\"note\":" + str("FormID map written to " + Narrow(r->mapDoc) +

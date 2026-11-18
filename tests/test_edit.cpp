@@ -2100,6 +2100,15 @@ void TestLocalized() {
     r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"FULL","value":7,"force":true})"));
     CHECK(r.ok);
     CHECK(Same(f.Out(), in) == false);
+    // A plugin that isn't localized holds text: a string ID is refused (it would be written as the text "[LSTRING:..]").
+    Fixture p(SamplePlugin());
+    r = p.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"FULL","value":5})"));
+    CHECK(!r.ok && r.code == "bad_value" && r.message.find("not localized") != std::string::npos);
+    r = p.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"FULL","value":"[LSTRING:0x00000005]"})"));
+    CHECK(!r.ok && r.code == "bad_value");
+    r = p.ed->Apply(Op(R"({"op":"add-sub","form":"Test.esp:000800","sig":"DESC","value":5})"));
+    CHECK(!r.ok && r.code == "bad_value");
+    CHECK(p.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"FULL","value":"5"})")).ok);
 }
 
 void TestDependency() {
