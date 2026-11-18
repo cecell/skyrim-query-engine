@@ -10,6 +10,7 @@
 #include <fstream>
 #include <functional>
 #include <iterator>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -1516,6 +1517,154 @@ void TestRemoveOverride() {
     }
 }
 
+// remove-override withChildren: the own records of the child group go too, so what else points at them is
+// checked as for the form itself. References from inside the removed group don't count.
+void TestRemoveOverrideOwnChildren() {
+    Bytes cell = Join({Sub("EDID", Str("C")), Sub("DATA", Bytes{1, 0})});
+    Bytes refr = Join({Sub("NAME", Bytes{0x00, 0x10, 0x00, 0x00}), Sub("DATA", Bytes(24, 0))});
+    Bytes refrToOwn = Join({Sub("NAME", Bytes{0x00, 0x08, 0x00, 0x01}), Sub("DATA", Bytes(24, 0))});  // points at 000800
+    Bytes flst = Join({Sub("EDID", Str("cxList")), Sub("LNAM", Bytes{0x00, 0x08, 0x00, 0x01})});
+    auto build = [&](bool withList) {
+        Bytes kids = Group(0x2000, 6, Group(0x2000, 9, Join({Rec("REFR", 0, 0x01000800, refr), Rec("REFR", 0, 0x01000801, refrToOwn)})));
+        Bytes tes4 = Join({Sub("HEDR", Hedr(1.71f, withList ? 4 : 3, 0x803)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0))});
+        Bytes lists = withList ? Group(Label("FLST"), 0, Rec("FLST", 0, 0x01000802, flst)) : Bytes{};
+        return Join({Rec("TES4", 0, 0, tes4), lists, Group(Label("CELL"), 0, Group(0, 2, Group(0, 3, Join({Rec("CELL", 0, 0x2000, cell), kids}))))});
+    };
+    {
+        Bytes in = build(true);
+        Fixture f(in);
+        // Directly: refused.
+        OpResult r = f.ed->Apply(Op(R"({"op":"remove-override","form":"Test.esp:000800"})"));
+        CHECK(!r.ok && r.code == "referenced");
+        // With the cell override: refused the same way, naming the referencer and what it points at.
+        r = f.ed->Apply(Op(R"({"op":"remove-override","form":"Skyrim.esm:002000","withChildren":true})"));
+        CHECK(!r.ok && r.code == "referenced");
+        CHECK(r.referencedBy.size() == 1 && r.referencedBy[0] == "FLST Test.esp:000802 cxList -> REFR Test.esp:000800");
+        CHECK(Same(f.Out(), in));
+    }
+    {
+        // Only the removed group points at it: removed, with a warning.
+        Fixture f(build(false));
+        OpResult r = f.ed->Apply(Op(R"({"op":"remove-override","form":"Skyrim.esm:002000","withChildren":true})"));
+        CHECK(r.ok && !r.warnings.empty());
+        Bytes out = f.Out();
+        std::string err;
+        auto p = Plugin::FromMemory(out.data(), out.size(), "Test.esp", g_catalog, &err);
+        CHECK(p && p->Find(0x01000800) == nullptr && p->Find(0x01000801) == nullptr && p->Find(0x00002000) == nullptr);
+        CHECK(HedrCountTrue(out));
+    }
+}
+
+// The interior CELL top group's blocks (type 2) and each block's sub-blocks (type 3), in label order 0..9,
+// whatever order the cells came in. {type, label} of each group child.
+std::vector<std::pair<uint32_t, uint32_t>> GroupKids(const Node& g) {
+    std::vector<std::pair<uint32_t, uint32_t>> out;
+    for (const auto& c : g.children)
+        if (c->isGroup) out.emplace_back(c->groupType(), c->groupLabel());
+    return out;
+}
+
+void TestNewBlockOrder() {
+    Fixture f(SamplePlugin());  // one interior block, label 1
+    // 0x80A = 2058: block 8, sub-block 5. 0x80C = 2060: block 0, sub-block 6. 0x811 = 2065: block 5, sub-block 6.
+    // 0x807 = 2055: block 5, sub-block 5.
+    CHECK(f.ed->Apply(Op(R"({"op":"duplicate","form":"Test.esp:000801","edid":"C2","objectId":"00080A"})")).ok);
+    CHECK(f.ed->Apply(Op(R"({"op":"duplicate","form":"Test.esp:000801","edid":"C3","objectId":"00080C"})")).ok);
+    CHECK(f.ed->Apply(Op(R"({"op":"change-formid","form":"Test.esp:00080A","objectId":"000811"})")).ok);
+    CHECK(f.ed->Apply(Op(R"({"op":"duplicate","form":"Test.esp:000801","edid":"C4","objectId":"000807"})")).ok);
+    const Node* top = nullptr;
+    for (const auto& c : f.doc->root().children)
+        if (c->isGroup && c->groupType() == 0 && c->groupLabel() == Label("CELL")) top = c.get();
+    CHECK(top != nullptr);
+    if (!top) return;
+    auto blocks = GroupKids(*top);
+    std::vector<std::pair<uint32_t, uint32_t>> want{{2u, 0u}, {2u, 1u}, {2u, 5u}};
+    CHECK(blocks == want);
+    if (blocks == want) {
+        std::vector<std::pair<uint32_t, uint32_t>> subs{{3u, 5u}, {3u, 6u}};
+        CHECK(GroupKids(*top->children[2]) == subs);
+    }
+}
+
+// A map composed from two change-formid runs: a record made between them that took a freed ID is not in the input,
+// so it is not in the map (one old ID, one row).
+void TestComposedMap() {
+    Fixture f(SamplePlugin());
+    OpResult a = f.ed->Apply(Op(R"({"op":"change-formid","form":"Test.esp:000800","objectId":"000900"})"));
+    OpResult b = f.ed->Apply(Op(R"({"op":"duplicate","form":"Test.esp:000802","objectId":"000800"})"));
+    OpResult c = f.ed->Apply(Op(R"({"op":"change-formid","form":"Test.esp:000900","objectId":"000950"})"));
+    CHECK(a.ok && b.ok && c.ok && a.mapApplied && c.mapApplied);
+    if (!a.mapApplied || !c.mapApplied) return;
+    MapDocument m = a.mapApplied->source;
+    ComposeMapRows(&m, c.mapApplied->source);
+    std::set<uint32_t> olds;
+    bool unique = true;
+    for (const auto& row : m.rows) unique = olds.insert(row.oldId).second && unique;
+    CHECK(unique);
+    CHECK(m.rows.size() == 3);
+    for (const auto& row : m.rows)
+        if (row.oldId == 0x800) CHECK(row.newId == 0x950 && row.type == "WEAP");
+}
+
+// Runs skqeedit.exe (next to this test exe) with `args`; its exit code (-1 if it could not start).
+int RunTool(const std::wstring& args) {
+    wchar_t self[MAX_PATH];
+    GetModuleFileNameW(nullptr, self, MAX_PATH);
+    std::wstring cmd = L"\"" + (std::filesystem::path(self).parent_path() / L"skqeedit.exe").wstring() + L"\" " + args;
+    SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
+    HANDLE nul = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, nullptr);
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdOutput = si.hStdError = nul;
+    PROCESS_INFORMATION pi{};
+    DWORD code = static_cast<DWORD>(-1);
+    if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &si, &pi)) {
+        WaitForSingleObject(pi.hProcess, INFINITE);
+        GetExitCodeProcess(pi.hProcess, &code);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+    CloseHandle(nul);
+    return static_cast<int>(code);
+}
+
+// change-formid through the CLI: the map document is written before the plugin. When the map can't be written,
+// no output plugin is left behind; when it can, the map describes the output as saved.
+void TestMapBeforePlugin() {
+    auto temp = std::filesystem::temp_directory_path() / L"skqeedit_tests_mapfirst";
+    std::error_code ec;
+    std::filesystem::remove_all(temp, ec);
+    std::filesystem::create_directories(temp);
+    Bytes in = SamplePlugin();
+    {
+        std::ofstream o(temp / L"Test.esp", std::ios::binary);
+        o.write(reinterpret_cast<const char*>(in.data()), static_cast<std::streamsize>(in.size()));
+        std::ofstream ops(temp / L"ops.json", std::ios::binary);
+        ops << R"([{"op":"change-formid","form":"Test.esp:000800","objectId":"000900"}])";
+        std::ofstream blocker(temp / L"blocker", std::ios::binary);
+        blocker << "a file, so no folder can be made under it";
+    }
+    auto q = [](const std::filesystem::path& p) { return L"\"" + p.wstring() + L"\""; };
+    std::wstring base = L"apply " + q(temp / L"Test.esp") + L" --ops " + q(temp / L"ops.json");
+    int code = RunTool(base + L" --out " + q(temp / L"Out.esp") + L" --map-doc " + q(temp / L"blocker" / L"map"));
+    CHECK(code == 1);
+    CHECK(!std::filesystem::exists(temp / L"Out.esp"));
+    size_t leftovers = 0;
+    for (const auto& e : std::filesystem::directory_iterator(temp))
+        if (e.path().filename().wstring().find(L"Out.esp") != std::wstring::npos) ++leftovers;
+    CHECK(leftovers == 0);
+    code = RunTool(base + L" --out " + q(temp / L"Out.esp") + L" --map-doc " + q(temp / L"map"));
+    CHECK(code == 0);
+    CHECK(std::filesystem::exists(temp / L"Out.esp"));
+    MapDocument m;
+    std::string err;
+    FileIdentity now;
+    CHECK(ReadMapDocument((temp / L"map.json").wstring(), &m, &err) && IdentityOf((temp / L"Out.esp").wstring(), &now));
+    CHECK(m.compacted.crc32 == now.crc32 && m.compacted.size == now.size && m.compacted.mtime == now.mtime);
+    std::filesystem::remove_all(temp, ec);
+}
+
 void TestCompressedEdit() {
     Bytes plain = Join({Sub("EDID", Str("SomeNpcWithALongEnoughNameToCompressWellEnoughForTheTest_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"))});
     Bytes z;
@@ -1726,6 +1875,10 @@ int wmain(int argc, wchar_t** argv) {
     TestCopyAsNew();
     TestChangeFormId();
     TestRemoveOverride();
+    TestRemoveOverrideOwnChildren();
+    TestNewBlockOrder();
+    TestComposedMap();
+    TestMapBeforePlugin();
     TestCompressedEdit();
     TestLocalized();
     TestDependency();

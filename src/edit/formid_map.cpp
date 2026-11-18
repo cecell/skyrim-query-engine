@@ -2,10 +2,13 @@
 
 #include <windows.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <map>
+#include <set>
 #include <sstream>
 
 #include "pattern_value.h"
@@ -422,6 +425,28 @@ bool WriteMapDocument(const std::wstring& path, const MapDocument& doc, std::str
         }
     }
     return true;
+}
+
+// Two renumberings of one plugin in one run (apply-map, change-formid) make one map: the input's IDs to the output's.
+// `later`'s rows hold every own record at its time, keyed by the ID `earlier` gave it. A later row no earlier row
+// reaches is a record made in between: not in the input, so not in the map (its ID may even be an input ID that was
+// renumbered away, which would list that old ID twice).
+void ComposeMapRows(MapDocument* earlier, const MapDocument& later) {
+    std::map<uint32_t, const MapRow*> byOld;
+    for (const auto& r : later.rows) byOld[r.oldId] = &r;
+    for (auto& r : earlier->rows) {
+        if (!r.placed) continue;
+        auto it = byOld.find(r.newId);
+        if (it == byOld.end()) continue;
+        const MapRow& l = *it->second;
+        if (l.placed && l.newId != l.oldId) {
+            r.newId = l.newId;
+            r.how = r.how == "unchanged" || r.how.empty() ? l.how : r.how + "; " + l.how;
+        }
+        if (!l.editorId.empty()) r.editorId = l.editorId;
+    }
+    std::sort(earlier->rows.begin(), earlier->rows.end(), [](const MapRow& a, const MapRow& b) { return a.oldId < b.oldId; });
+    if (earlier->mapSource != later.mapSource) earlier->mapSource += "; then " + later.mapSource;
 }
 
 }  // namespace skqe::edit

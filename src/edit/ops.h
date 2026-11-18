@@ -103,6 +103,9 @@ struct InjectedRecord {
 
 struct SaveOptions {
     bool overwrite = false;  // replace an existing output file (never the input)
+    // Set: every check is made against the output path and the bytes are written and read back, but they are left at
+    // the temp file named here for the caller to move into place (after writing what must exist first) or delete.
+    std::wstring* staged = nullptr;
 };
 
 class Editor {

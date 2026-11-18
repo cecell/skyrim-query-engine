@@ -402,7 +402,9 @@ in `src/edit/ops.h`, with undo, redo and structured results).
   is named `<plugin>.change-formid-2`, `-3`...).
 - **`remove-override`** takes a record out of the plugin entirely (no deleted stub: the master's record shows through
   again), with the groups it leaves empty; ONAM and INCC follow. An own record goes the same way only when nothing in
-  the plugin points at it; otherwise it is refused with the list of records that do.
+  the plugin points at it; otherwise it is refused with the list of records that do. With `withChildren`, the same
+  holds for every own record in the child group: references from inside the removed group don't count, any other
+  refuses it, listed as `referencer -> target`.
 - **Masters follow the load order rules:** every `.esm`, `.esl` or ESM-flagged plugin before every `.esp` without the
   ESM flag (the ESL flag alone doesn't count), and every master before the plugins that depend on it. `add-master`,
   `copy-as-override` and `sort-masters` read the masters' own files from `--data` to place them, and refuse when
@@ -424,7 +426,8 @@ in `src/edit/ops.h`, with undo, redo and structured results).
   where the catalog marks no FormID (a field that doesn't belong in that record, or a gap in the catalog: report it),
   and a copy of the plugin the map wasn't made from. A copy the map says is already done (by CRC32) is left alone.
 - **The map document is always written** (`--no-map-doc` skips it): `skqe-ESLification\<plugin>.json` and `.csv`
-  beside the output plugin (`--map-doc <file>` puts it elsewhere), and the result says where. It holds the map with
+  beside the output plugin (`--map-doc <file>` puts it elsewhere), and the result says where. It is written before
+  the plugin is moved into place: when the map can't be written, no output plugin is left behind. It holds the map with
   the size, time and CRC32 of the file before and after, and for each dependent updated its own before and after and
   the part of the map it uses, and the anomalous patches with the records they inject. Keep it and publish it with the plugin: it is what updates plugins made against the
   old IDs later.

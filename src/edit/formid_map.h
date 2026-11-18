@@ -65,6 +65,10 @@ bool ReadMapDocument(const std::wstring& path, MapDocument* out, std::string* er
 // Writes `<stem>.json` and `<stem>.csv` for `path` (either extension, or none). Replaces both.
 bool WriteMapDocument(const std::wstring& path, const MapDocument& doc, std::string* error);
 
+// Two renumberings of one plugin in one run (apply-map, change-formid) make one map: the input's IDs to the
+// output's. `later`'s rows hold every own record at its time, keyed by the ID `earlier` gave it.
+void ComposeMapRows(MapDocument* earlier, const MapDocument& later);
+
 std::string Hex6Id(uint32_t id);
 
 // A map row for a record another plugin injected into the map's plugin, renumbered because the user accepted it.

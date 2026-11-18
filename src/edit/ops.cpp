@@ -1251,6 +1251,16 @@ struct Editor::Impl {
             }
         }
         size_t at = insertAt ? *insertAt : p.children.size();
+        if (!insertAt && (type == 2 || type == 3)) {
+            // Interior blocks and sub-blocks are written in label order, 0 to 9, whatever order the cells came in.
+            for (size_t i = 0; i < p.children.size(); ++i) {
+                const Node& c = *p.children[i];
+                if (c.isGroup && c.groupType() == type && c.groupLabel() > label) {
+                    at = i;
+                    break;
+                }
+            }
+        }
         if (!insertAt && type == 8) {
             // Persistent children go before temporary ones.
             for (size_t i = 0; i < p.children.size(); ++i) {
@@ -2669,35 +2679,33 @@ struct Editor::Impl {
         return true;
     }
 
-    // Every record of this plugin, other than the form itself, with `stored` in a field the catalog marks as a
-    // FormID ("TYPE Owner:XXXXXX EditorID"). unscanned: subrecords nothing could be read from.
-    std::vector<std::string> ReferencersOf(uint32_t stored, int* unscanned) {
+    // Every record of this plugin outside `skip` with one of the own object IDs `targets` in a field the catalog
+    // marks as a FormID: ("TYPE Owner:XXXXXX EditorID", the targets it points at). unscanned: subrecords nothing could
+    // be read from.
+    std::vector<std::pair<std::string, std::vector<uint32_t>>> ReferencersOf(const std::set<uint32_t>& targets, const std::set<const Node*>& skip,
+                                                                              int* unscanned) {
         const uint32_t self = SelfIndex();
-        auto same = [&](uint32_t v) {
-            if (v == stored) return true;
-            return stored >> 24 >= self && v >> 24 >= self && (v & 0xFFFFFF) == (stored & 0xFFFFFF);
-        };
         std::vector<const Node*> records;
         std::function<void(const Node&)> walk = [&](const Node& n) {
             for (const auto& c : n.children) {
                 if (c->isGroup) walk(*c);
-                else if (!SigIs(c->sig(), "TES4") && !same(c->formId())) records.push_back(c.get());
+                else if (!SigIs(c->sig(), "TES4") && !skip.count(c.get())) records.push_back(c.get());
             }
         };
         walk(doc.root());
-        std::vector<char> hit(records.size(), 0);
+        std::vector<std::set<uint32_t>> hit(records.size());
         std::vector<RemapStats> perThread(std::max(1u, std::thread::hardware_concurrency()));
         std::atomic<size_t> next{0};
         bool localized = e.localized_;
         auto work = [&](size_t slot) {
             for (size_t i; (i = next++) < records.size();) {
-                bool found = false;
+                std::set<uint32_t> found;
                 ByteMap probe = [&](uint32_t v) {
-                    if (v != 0 && same(v)) found = true;
+                    if (v != 0 && v >> 24 >= self && targets.count(v & 0xFFFFFF)) found.insert(v & 0xFFFFFF);
                     return v;
                 };
                 RemapRecord(*records[i], SigText(records[i]->sig()), probe, localized, nullptr, 0, &perThread[slot]);
-                hit[i] = found;
+                hit[i] = std::move(found);
             }
         };
         std::vector<std::thread> pool;
@@ -2706,18 +2714,19 @@ struct Editor::Impl {
         for (auto& t : pool) t.join();
         *unscanned = 0;
         for (const auto& s : perThread) *unscanned += s.unscanned + (s.undecodable ? 1 : 0);
-        std::vector<std::string> out;
+        std::vector<std::pair<std::string, std::vector<uint32_t>>> out;
         for (size_t i = 0; i < records.size(); ++i) {
-            if (!hit[i]) continue;
+            if (hit[i].empty()) continue;
             std::string edid = EditorIdOf(*records[i]);
-            out.push_back(SigText(records[i]->sig()) + " " + FormKey(records[i]->formId()) + (edid.empty() ? "" : " " + edid));
+            out.emplace_back(SigText(records[i]->sig()) + " " + FormKey(records[i]->formId()) + (edid.empty() ? "" : " " + edid),
+                             std::vector<uint32_t>(hit[i].begin(), hit[i].end()));
         }
         return out;
     }
 
     // remove-override: the record leaves the plugin entirely (no deleted stub), with groups left empty. Meant for
-    // overrides: the master's record shows through again. An own record goes the same way only when nothing in the
-    // plugin points at it.
+    // overrides: the master's record shows through again. Own records go the same way (the form itself, or with
+    // withChildren every own record in its child group) only when nothing else in the plugin points at them.
     bool OpRemoveOverride(const Value& op) {
         const std::string& formText = StrOr(op, "form", "");
         Path path;
@@ -2727,7 +2736,8 @@ struct Editor::Impl {
         const Node& node = *doc.At(path, &chain);
         NodePtr keepAlive = doc.rootPtr();  // chain views the current tree
         std::string rt = TypeOf(node);
-        bool own = stored >> 24 >= SelfIndex();
+        const uint32_t self = SelfIndex();
+        bool own = stored >> 24 >= self;
         const Node& parent = *chain[chain.size() - 2];
         size_t idx = path.back();
         bool hasKids = idx + 1 < parent.children.size() && parent.children[idx + 1]->isGroup &&
@@ -2735,32 +2745,74 @@ struct Editor::Impl {
                        (parent.children[idx + 1]->groupType() == 1 || parent.children[idx + 1]->groupType() == 6 ||
                         parent.children[idx + 1]->groupType() == 7);
         bool interior = rt == "CELL" && ParentGroupType(chain) == 3;
-        if (own) {
-            int unscanned = 0;
-            std::vector<std::string> refs = ReferencersOf(stored, &unscanned);
-            if (!refs.empty()) {
-                res.referencedBy = refs;
-                return Fail("referenced", formText + " is this plugin's own record, not an override, and " + std::to_string(refs.size()) +
-                                              " record(s) here point at it (see referencedBy): removing it would leave them pointing at nothing. "
-                                              "Repoint or remove them first; delete-record removes an own record regardless.");
-            }
-            if (unscanned) Warn(std::to_string(unscanned) + " subrecord(s) here could not be read, so references in them were not looked for");
-            Warn(formText + " is this plugin's own record: removed (nothing here points at it; other plugins are not checked)");
-        }
-        if (hasKids && !BoolOr(op, "withChildren", false)) {
+        bool withChildren = hasKids && BoolOr(op, "withChildren", false);
+        if (hasKids && !withChildren && !own) {
             return Fail("has_children", formText + " has a child group; give withChildren to remove it too");
         }
-        // ONAM loses the overrides that go.
+        // Every record that goes, and the own ones among them: what points at those must not be left dangling.
+        std::set<const Node*> removed{&node};
         std::vector<std::tuple<std::string, uint32_t, uint32_t>> gone{{rt, node.flags(), stored}};
-        Path up(path.begin(), path.end() - 1);
-        if (hasKids) {
+        std::set<uint32_t> ownGone;
+        std::map<uint32_t, std::string> ownText;
+        auto noteOwn = [&](const Node& r) {
+            if (r.formId() >> 24 < self) return;
+            ownGone.insert(r.formId() & 0xFFFFFF);
+            ownText[r.formId() & 0xFFFFFF] = TypeOf(r) + " " + FormKey(r.formId());
+        };
+        noteOwn(node);
+        if (withChildren) {
             std::function<void(const Node&)> walk = [&](const Node& n) {
                 for (const auto& c : n.children) {
-                    if (c->isGroup) walk(*c);
-                    else gone.emplace_back(TypeOf(*c), c->flags(), c->formId());
+                    if (c->isGroup) {
+                        walk(*c);
+                        continue;
+                    }
+                    removed.insert(c.get());
+                    gone.emplace_back(TypeOf(*c), c->flags(), c->formId());
+                    noteOwn(*c);
                 }
             };
             walk(*parent.children[idx + 1]);
+        }
+        if (!ownGone.empty()) {
+            int unscanned = 0;
+            // References from records that go too don't count.
+            auto refs = ReferencersOf(ownGone, removed, &unscanned);
+            if (!refs.empty()) {
+                bool onlySelf = true;
+                for (const auto& [who, targets] : refs)
+                    for (uint32_t t : targets)
+                        if (!own || t != (stored & 0xFFFFFF)) onlySelf = false;
+                res.referencedBy.clear();
+                for (const auto& [who, targets] : refs) {
+                    std::string line = who;
+                    if (!onlySelf) {
+                        line += " ->";
+                        for (uint32_t t : targets) line += " " + ownText[t];
+                    }
+                    res.referencedBy.push_back(line);
+                }
+                if (onlySelf) {
+                    return Fail("referenced", formText + " is this plugin's own record, not an override, and " + std::to_string(refs.size()) +
+                                                  " record(s) here point at it (see referencedBy): removing it would leave them pointing at nothing. "
+                                                  "Repoint or remove them first; delete-record removes an own record regardless.");
+                }
+                return Fail("referenced", std::to_string(refs.size()) + " record(s) here point at own records that would go with " + formText +
+                                              " (see referencedBy, \"referencer -> target\"): removing them would leave those pointing at nothing. "
+                                              "Repoint or remove them first; delete-record removes an own record regardless.");
+            }
+            if (unscanned) Warn(std::to_string(unscanned) + " subrecord(s) here could not be read, so references in them were not looked for");
+            if (own) Warn(formText + " is this plugin's own record: removed (nothing here points at it; other plugins are not checked)");
+            size_t kidsOwn = ownGone.size() - (own ? 1 : 0);
+            if (kidsOwn)
+                Warn(std::to_string(kidsOwn) + " own record(s) of its child group removed with it (nothing else here points at them; other plugins are not checked)");
+        }
+        if (hasKids && !withChildren) {
+            return Fail("has_children", formText + " has a child group; give withChildren to remove it too");
+        }
+        // ONAM loses the overrides that go.
+        Path up(path.begin(), path.end() - 1);
+        if (hasKids) {
             Path kids = up;
             kids.push_back(static_cast<uint32_t>(idx + 1));
             doc.SetRoot(doc.Replaced(kids, nullptr));
@@ -3605,6 +3657,11 @@ bool Editor::Save(const std::wstring& path, const SaveOptions& opt, std::string*
             return false;
         }
     }
+    if (opt.staged) {
+        *opt.staged = temp;
+        original_ = doc_->rootPtr();
+        return true;
+    }
     // A rename, never a write into the old file: a hard link (Vortex) is
     // replaced here rather than written through into Data.
     if (!MoveFileExW(temp.c_str(), full.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
@@ -3891,7 +3948,9 @@ const char* OpHelp() {
       The record leaves the plugin entirely (no deleted stub: the master's record
       shows through), with the groups left empty; ONAM and INCC follow. A child
       group needs withChildren. An own record goes the same way only when
-      nothing in the plugin points at it, else refused with referencedBy.
+      nothing in the plugin points at it, else refused with referencedBy;
+      with withChildren that holds for every own record of the child group
+      too (references from inside the removed group don't count).
   {"op":"delete-record","form":F[,"withChildren":true]}
       A form this plugin owns goes away. An override stays, marked deleted, in
       the shape the Creation Kit writes.
@@ -3936,7 +3995,8 @@ const char* OpHelp() {
       those IDs are free (else nothing is written); they join the map as rows
       "injected by <patch>; accepted by the user". Values holding a renumbered record's ID
       where the catalog marks no FormID (a stray field or a catalog gap: report
-      it) refuse it unless force. The map document is written after the save to
+      it) refuse it unless force. The map document is written before the plugin
+      is moved into place (a map that can't be written leaves no output), to
       skqe-ESLification\<plugin>.json/.csv beside the output (--map-doc <file>
       elsewhere, --no-map-doc skips it). --dependents --load-order <plugins.txt>
       --data <folder>: the map's plugin, then every plugin of the load order that

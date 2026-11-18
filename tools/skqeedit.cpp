@@ -435,33 +435,10 @@ static std::string Lower(std::string s) {
 
 // After apply-map and the save: the map's plugin gets a full document (its map, the file before and after);
 // a dependent gets its section added to the document (replacing an older section for the same plugin). The
-// document is read from mapDoc when that exists, else from the map the op read.
-// Two renumberings of one plugin in one run (apply-map, change-formid) make one map: the input's IDs to the output's.
-// `later`'s rows hold every own record at its time, keyed by the ID `earlier` gave it.
-void ComposeRows(MapDocument* earlier, const MapDocument& later) {
-    std::map<uint32_t, const MapRow*> byOld;
-    for (const auto& r : later.rows) byOld[r.oldId] = &r;
-    std::set<uint32_t> reached;
-    for (auto& r : earlier->rows) {
-        if (!r.placed) continue;
-        auto it = byOld.find(r.newId);
-        if (it == byOld.end()) continue;
-        reached.insert(r.newId);
-        const MapRow& l = *it->second;
-        if (l.placed && l.newId != l.oldId) {
-            r.newId = l.newId;
-            r.how = r.how == "unchanged" || r.how.empty() ? l.how : r.how + "; " + l.how;
-        }
-        if (!l.editorId.empty()) r.editorId = l.editorId;
-    }
-    for (const auto& l : later.rows)
-        if (!reached.count(l.oldId)) earlier->rows.push_back(l);  // made in this run
-    std::sort(earlier->rows.begin(), earlier->rows.end(), [](const MapRow& a, const MapRow& b) { return a.oldId < b.oldId; });
-    if (earlier->mapSource != later.mapSource) earlier->mapSource += "; then " + later.mapSource;
-}
-
-bool WriteMapDocs(const std::vector<OpResult>& results, const std::wstring& input, const OutputArgs& o, std::string* error,
-                  std::wstring* written) {
+// document is read from mapDoc when that exists, else from the map the op read. `saved`: the file that holds the
+// output's bytes now (it is moved to o.out after the map is written).
+bool WriteMapDocs(const std::vector<OpResult>& results, const std::wstring& input, const std::wstring& saved, const OutputArgs& o,
+                  std::string* error, std::wstring* written) {
     // The map's own plugin: one document for every renumbering of it in this run.
     std::vector<OpResult> merged;
     for (const auto& r : results) {
@@ -471,7 +448,7 @@ bool WriteMapDocs(const std::vector<OpResult>& results, const std::wstring& inpu
             for (auto& m : merged) {
                 if (m.mapApplied->asTarget && Lower(m.mapApplied->source.plugin) == Lower(r.mapApplied->source.plugin)) {
                     auto copy = std::make_shared<MapApplied>(*m.mapApplied);
-                    ComposeRows(&copy->source, r.mapApplied->source);
+                    ComposeMapRows(&copy->source, r.mapApplied->source);
                     if (copy->renumbering != r.mapApplied->renumbering) copy->renumbering.clear();
                     m.mapApplied = copy;
                     joined = true;
@@ -492,7 +469,7 @@ bool WriteMapDocs(const std::vector<OpResult>& results, const std::wstring& inpu
         std::error_code ec;
         std::filesystem::create_directories(std::filesystem::path(docPath).parent_path(), ec);
         FileIdentity before, after;
-        if (!IdentityOf(input, &before) || !IdentityOf(o.out, &after)) {
+        if (!IdentityOf(input, &before) || !IdentityOf(saved, &after)) {
             *error = "cannot read the plugin files for the map document";
             return false;
         }
@@ -594,8 +571,28 @@ bool RunOne(const std::wstring& plugin, const std::vector<skqe::Value>& ops, con
     if (ok && !o.dryRun) {
         SaveOptions so;
         so.overwrite = o.overwrite;
-        if (!s.editor->Save(o.out, so, &saveError)) ok = false;
-        if (ok && !o.noMapDoc && !WriteMapDocs(r->results, plugin, o, &saveError, &r->mapDoc)) ok = false;
+        bool maps = false;
+        if (!o.noMapDoc)
+            for (const auto& res : r->results) maps = maps || res.mapApplied != nullptr;
+        // With a map document, the map is written first and the plugin moved into place after it: a renumbered
+        // plugin without its map can't be followed by its dependents, and a failed run leaves no output behind.
+        std::wstring staged;
+        if (maps) so.staged = &staged;
+        if (!s.editor->Save(o.out, so, &saveError)) {
+            ok = false;
+        } else if (maps) {
+            if (!WriteMapDocs(r->results, plugin, staged, o, &saveError, &r->mapDoc)) {
+                ok = false;
+                DeleteFileW(staged.c_str());
+            } else if (!MoveFileExW(staged.c_str(), o.out.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+                DWORD why = GetLastError();
+                saveError = "the FormID map was written to " + Narrow(r->mapDoc) + ", but the output could not be renamed into place (error " +
+                            std::to_string(why) + "): the plugin was not saved";
+                DeleteFileW(staged.c_str());
+                r->mapDoc.clear();
+                ok = false;
+            }
+        }
     }
     json += ",\"ok\":" + std::string(ok ? "true" : "false");
     auto str = [](const std::string& v) {
