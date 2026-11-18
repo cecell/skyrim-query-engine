@@ -117,6 +117,9 @@ forms, 19 million field rows, 13 million references) in about 85 seconds
   (columns, child tables, nested JSON), indexed both ways: what references a
   form, and what a form references. Views `winning_refs` (references the load
   order ends up with) and `dangling_refs` (references to forms nobody defines).
+  A `COED` whose owner is an `NPC_` (in any plugin of the load order; the last copy in load order decides) adds a
+  row for its +4, the Global (path `COED.global_variable_or_rank`), unless +4 is 0 or -1 ("none"); the column
+  keeps the number as stored.
 - `st_tables` / `st_columns`: the data dictionary (what each column is,
   which subrecord and path it comes from, what a key refers to, notes such
   as how to read a BLOB).
@@ -642,6 +645,15 @@ in `src/edit/ops.h`, with undo, redo and structured results).
   every run) and refuse the
   op unless forced. A value the lookup tables (`ut_reference.sql`) bind to a flag set or an enumeration, such as
   `ARMA` `BOD2`'s slot flags, is no candidate; raw and unknown bytes still are.
+- **`COED` +4** is a Global's FormID when the owner (+0) is an `NPC_`, and a faction rank otherwise; 0 and -1 are
+  "none" and never touched. Every op that rewrites FormIDs (the copy ops and `clean` included) looks the owner up
+  (this plugin's record, a copy's source, or the last master in `--data` that holds it) and moves +4 with the Global
+  for an `NPC_` owner; a copy adds the Global's plugin as a master. `apply-map` on a dependent finds an owner the map
+  renumbers through the map: the row's type, else an identified copy of the target (the map's compacted or original
+  CRC32, or `--target-file`); a map without types or CRC32s and the data folder's copy leave the type unknown. When
+  the owner's type can't be found, +4 stays a number and a warning names each such value the op would have changed
+  (for `remove-master`, also each one pointing into the removed master), with the reason; removing a record counts
+  such a value equal to its ID as a reference.
 - **The header stays as it was** except what the op is about: `HEDR` version is never
   raised unasked, the count and next object ID change only on structural ops, `ONAM` and
   `INCC` follow only where the plugin keeps them (`ONAM` also in any `.esm` or `.esl`). `ONAM` lists the overrides of

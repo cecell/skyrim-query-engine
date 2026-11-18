@@ -172,4 +172,20 @@ private:
 // Returns every value found.
 std::vector<Value> Select(const Value& v, const std::string& path);
 
+// COED (an item's extra data in a container, leveled list, recipe, NPC or
+// quest): the owner's FormID at +0, then at +4 a Global's FormID when the owner
+// is an NPC_ and a faction rank otherwise (both programs decide it by the
+// owner's form type when they load it). A pattern can't say so, so the
+// catalog calls +4 a number; db-build and skqeedit's FormID remap ask this.
+constexpr size_t kCoedOwnerOffset = 0;
+constexpr size_t kCoedGlobalOrRankOffset = 4;
+constexpr const char* kCoedGlobalOrRankPath = "COED.global_variable_or_rank";
+enum class CoedSecond { None, Rank, Global, Unknown };
+// +4 of 0 or -1 (0xFFFFFFFF) is "none" (no Global, no rank) whatever the
+// owner: never a FormID.
+constexpr bool CoedSecondIsNone(uint32_t second) { return second == 0 || second == 0xFFFFFFFFu; }
+// What +4 (`second`) holds, given the owner's FormID and record type (empty:
+// the type could not be found). None for 0 and -1; no owner (0): a number.
+CoedSecond CoedSecondKind(uint32_t owner, const std::string& ownerType, uint32_t second);
+
 }  // namespace skqe

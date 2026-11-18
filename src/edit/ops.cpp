@@ -474,7 +474,33 @@ bool ReadWhole(const std::wstring& path, std::string* out) {
     return true;
 }
 
+// A plugin file's record types by FormID as that file stores it (its first record of each), and its master list,
+// for COED owners. Kept for the run, keyed by the full path (lower case), checked against size and write time.
+// Editor::Save drops the entry of the file it writes (renumbering can keep the size, and a write within one tick of
+// the clock keeps the time); Editor::ForgetFileTypes drops the lot, for callers that write plugin files themselves.
+struct FileTypes {
+    uint64_t size = 0;
+    int64_t time = 0;
+    std::vector<std::string> masters;
+    std::unordered_map<uint32_t, std::string> types;
+};
+std::mutex g_fileTypesMu;
+std::map<std::wstring, std::shared_ptr<const FileTypes>> g_fileTypes;
+
+std::wstring FileTypesKey(const std::wstring& path) {
+    wchar_t buf[MAX_PATH * 4];
+    DWORD n = GetFullPathNameW(path.c_str(), static_cast<DWORD>(std::size(buf)), buf, nullptr);
+    std::wstring key = n && n < std::size(buf) ? std::wstring(buf, n) : path;
+    for (auto& ch : key) ch = ch == L'/' ? L'\\' : static_cast<wchar_t>(towlower(ch));
+    return key;
+}
+
 }  // namespace
+
+void Editor::ForgetFileTypes() {
+    std::lock_guard<std::mutex> lock(g_fileTypesMu);
+    g_fileTypes.clear();
+}
 
 bool FieldOrder::Load(const std::string& csvText) {
     auto rows = ParseCsv(csvText);
@@ -3992,12 +4018,367 @@ struct Editor::Impl {
         bool undecodable = false;
         int unscanned = 0;  // subrecords with no decode, so no FormIDs found in them
         std::vector<std::string> possible;
+        // COED +4 values that may be FormIDs, left as numbers because their owner's type could not be found (see
+        // RemapRecord).
+        std::vector<std::string> coedUnknown;
     };
+
+    // A COED owner's record type, as found: found 1 (type set), 0 (no record holds it), -1 (can't tell); `why` says
+    // what was missing when it is not 1.
+    struct CoedOwner {
+        std::string type;
+        int found = 0;
+        std::string why;
+    };
+    // COED owners (stored FormIDs) -> what was found (see CoedOwnerTypes).
+    using CoedTypes = std::unordered_map<uint32_t, CoedOwner>;
+    // Which unknown COED +4 values a real pass names in its warning (empty: none, as in a probe).
+    using CoedNameIf = std::function<bool(uint32_t)>;
+    static CoedNameIf ChangedBy(const ByteMap& map) {
+        return [&map](uint32_t v) { return map(v) != v; };
+    }
+
+    // A plugin file's record types (FileTypes), read once per run. A file this editor already holds open is used as it
+    // is; one opened here is let go once its types are read.
+    std::shared_ptr<const FileTypes> TypesOfFile(const std::wstring& path) {
+        WIN32_FILE_ATTRIBUTE_DATA fa;
+        if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fa)) return nullptr;
+        const uint64_t size = static_cast<uint64_t>(fa.nFileSizeHigh) << 32 | fa.nFileSizeLow;
+        const int64_t time = static_cast<int64_t>(static_cast<uint64_t>(fa.ftLastWriteTime.dwHighDateTime) << 32 | fa.ftLastWriteTime.dwLowDateTime);
+        const std::wstring key = FileTypesKey(path);
+        {
+            std::lock_guard<std::mutex> lock(g_fileTypesMu);
+            auto it = g_fileTypes.find(key);
+            if (it != g_fileTypes.end() && it->second->size == size && it->second->time == time) return it->second;
+        }
+        const Document* d = nullptr;
+        std::unique_ptr<Document> opened;
+        if (auto it = e.sources_.find(path); it != e.sources_.end()) {
+            d = it->second.get();
+        } else {
+            std::string why;
+            opened = Document::Open(path, &why);
+            if (!opened) return nullptr;
+            d = opened.get();
+        }
+        auto ft = std::make_shared<FileTypes>();
+        ft->size = size;
+        ft->time = time;
+        ft->masters = MastersOf(*d);
+        std::function<void(const Node&)> walk = [&](const Node& n) {
+            for (const auto& c : n.children) {
+                if (c->isGroup) walk(*c);
+                else if (!SigIs(c->sig(), "TES4")) ft->types.emplace(c->formId(), SigText(c->sig()));
+            }
+        };
+        walk(d->root());
+        std::lock_guard<std::mutex> lock(g_fileTypesMu);
+        g_fileTypes[key] = ft;
+        return ft;
+    }
+    std::wstring InDataFolder(const std::string& name) const {
+        if (e.dataDir_.empty()) return {};
+        std::wstring path = e.dataDir_;
+        if (path.back() != L'\\' && path.back() != L'/') path += L'\\';
+        return path + WidenUtf8(name);
+    }
+
+    // apply-map on a dependent: an owner in the map's plugin (master index t). One the map renumbers is found by the
+    // map row's type; without one, in a copy of the target that is identified: its CRC32 is the map's compacted one
+    // (new ID) or original one (old ID), or it is the op's target_file (new ID: the copy the user names as the
+    // compacted one, which apply-map then checks). A copy that can't be identified (a map without CRC32s and the data
+    // folder's copy) gives no type: it may be either. One the map doesn't move has the same ID in both copies.
+    struct CoedMapTarget {
+        uint32_t t = UINT32_MAX;
+        const std::unordered_map<uint32_t, uint32_t>* renum = nullptr;
+        const MapDocument* m = nullptr;
+        std::wstring copy;        // target_file, else the data folder's copy
+        bool explicitFile = false;  // copy is target_file
+        int copyIs = -2;          // -2 not looked at yet, 1 compacted, 0 original, -1 can't tell, -3 does not read
+        std::unordered_map<uint32_t, std::string> rowTypes;  // old ID -> the map row's type
+    } coedTarget_;
+
+    // What the target's copy is (CoedMapTarget::copyIs), worked out once per op.
+    int CoedTargetCopy() {
+        CoedMapTarget& ct = coedTarget_;
+        if (ct.copyIs != -2) return ct.copyIs;
+        FileIdentity fid;
+        if (ct.copy.empty() || !IdentityOf(ct.copy, &fid)) return ct.copyIs = -3;
+        if (ct.m->compacted.known && fid.crc32 == ct.m->compacted.crc32) return ct.copyIs = 1;
+        if (ct.m->original.known && fid.crc32 == ct.m->original.crc32) return ct.copyIs = 0;
+        if (ct.explicitFile && (ct.m->compacted.known || ct.m->original.known)) {
+            Warn("target_file " + Utf8Of(ct.copy) + " (CRC32 " + fid.crc32 + ") is neither the map's compacted nor its original copy: COED owners the map "
+                 "moves are read in it at their new IDs, as the compacted copy it is given as");
+        }
+        return ct.copyIs = ct.explicitFile ? 1 : -1;
+    }
+
+    // A plugin file's master list, from its header record alone (cached for the run with the same key and checks as
+    // FileTypes); null when it does not read.
+    const std::vector<std::string>* MastersOfFile(const std::wstring& path) {
+        struct Entry {
+            uint64_t size = 0;
+            int64_t time = 0;
+            std::vector<std::string> masters;
+        };
+        static std::mutex mu;
+        static std::map<std::wstring, std::unique_ptr<Entry>> cache;
+        WIN32_FILE_ATTRIBUTE_DATA fa;
+        if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fa)) return nullptr;
+        const uint64_t size = static_cast<uint64_t>(fa.nFileSizeHigh) << 32 | fa.nFileSizeLow;
+        const int64_t time = static_cast<int64_t>(static_cast<uint64_t>(fa.ftLastWriteTime.dwHighDateTime) << 32 | fa.ftLastWriteTime.dwLowDateTime);
+        const std::wstring key = FileTypesKey(path);
+        std::lock_guard<std::mutex> lock(mu);
+        auto& slot = cache[key];
+        if (slot && slot->size == size && slot->time == time) return &slot->masters;
+        // The header record: its 24-byte record header, then its data size of bytes.
+        std::ifstream in(path.c_str(), std::ios::binary);
+        Bytes head(24);
+        if (!in.read(reinterpret_cast<char*>(head.data()), 24)) return nullptr;
+        const uint32_t dataSize = U32(head.data() + 4);
+        if (dataSize > (64u << 20)) return nullptr;
+        head.resize(24 + dataSize);
+        if (!in.read(reinterpret_cast<char*>(head.data() + 24), dataSize)) return nullptr;
+        std::string err;
+        auto d = Document::FromMemory(head.data(), head.size(), "header", &err);
+        if (!d) return nullptr;
+        slot = std::make_unique<Entry>();
+        slot->size = size;
+        slot->time = time;
+        slot->masters = MastersOf(*d);
+        return &slot->masters;
+    }
+
+    // The type of the form `id` of a plugin file, as that file stores its own forms.
+    static const std::string* OwnTypeIn(const FileTypes& ft, uint32_t id) {
+        auto it = ft.types.find(static_cast<uint32_t>(ft.masters.size()) << 24 | id);
+        return it == ft.types.end() ? nullptr : &it->second;
+    }
+
+    // A COED owner's record type: this plugin's own form (or its override of a master's), the map's plugin through the
+    // map (coedTarget_), else the last of its masters in the data folder that holds it (the copy the game uses, as
+    // build-db takes the last copy in load order). HEDR below 1.71: an object ID below 0x800 that is no form of the
+    // map's plugin is Skyrim.esm's whatever its index (read from the data folder when Skyrim.esm is no master).
+    CoedOwner CoedOwnerTypeOf(uint32_t stored) {
+        CoedOwner out;
+        uint32_t h = stored >> 24, id = stored & 0xFFFFFF;
+        const uint32_t self = SelfIndex();
+        auto found = [&](const std::string& type) {
+            out.type = type;
+            out.found = 1;
+            return out;
+        };
+        if (h < self) {
+            if (const auto* f = doc.Find(stored); f && !f->empty()) return found(TypeOf(*doc.At((*f)[0])));
+        } else if (const auto* f = doc.Find(self << 24 | id); f && !f->empty()) {
+            return found(TypeOf(*doc.At((*f)[0])));  // this plugin's own record, before the HEDR rule looks elsewhere
+        }
+        // The map's plugin first, by the stored index (as the FormID map itself reads the owner).
+        if (h == coedTarget_.t && coedTarget_.renum) {
+            CoedMapTarget& ct = coedTarget_;
+            const std::string& name = e.masters_[h];
+            auto moved = ct.renum->find(id);
+            if (moved != ct.renum->end()) {
+                if (auto rt = ct.rowTypes.find(id); rt != ct.rowTypes.end()) return found(rt->second);
+                const int is = CoedTargetCopy();
+                if (is == -3) {
+                    out.found = -1;
+                    out.why = "the map moves it and gives no type, and no copy of " + name + " to look in (give --data or --target-file)";
+                    return out;
+                }
+                if (is == -1) {
+                    out.found = -1;
+                    const bool crcs = ct.m->compacted.known || ct.m->original.known;
+                    out.why = "the map moves it and gives no type, and the copy of " + name + " in the data folder " +
+                              (crcs ? std::string("matches neither the map's compacted nor its original CRC32 (another version of it)")
+                                    : std::string("can't be told from the original (the map has no CRC32s; give --target-file with the compacted copy)"));
+                    return out;
+                }
+                auto ft = TypesOfFile(ct.copy);
+                if (!ft) {
+                    out.found = -1;
+                    out.why = "the map moves it and gives no type, and " + name + " does not read";
+                    return out;
+                }
+                const uint32_t look = is == 1 ? moved->second : id;
+                if (const std::string* t = OwnTypeIn(*ft, look)) return found(*t);
+                out.why = "no record of " + name + " holds it (" + (is == 1 ? "new" : "old") + " ID " + Hex6(look) + ")";
+                return out;
+            }
+            if (!ct.copy.empty()) {
+                if (auto ft = TypesOfFile(ct.copy)) {
+                    if (const std::string* t = OwnTypeIn(*ft, id)) return found(*t);
+                }
+            }
+        }
+        if (e.version_ < 1.705f && id != 0 && id < 0x800) {
+            uint32_t sky = UINT32_MAX;
+            for (uint32_t i = 0; i < e.masters_.size(); ++i)
+                if (Lower(e.masters_[i]) == "skyrim.esm") sky = i;
+            if (sky == UINT32_MAX) {
+                if (id == 0x14) return found("ACHR");
+                std::wstring path = InDataFolder("Skyrim.esm");
+                auto ft = path.empty() ? nullptr : TypesOfFile(path);
+                if (!ft) {
+                    out.found = -1;
+                    out.why = "HEDR below 1.71 reads it as Skyrim.esm's, and " +
+                              std::string(e.dataDir_.empty() ? "there is no data folder to read Skyrim.esm from (give --data)" : "Skyrim.esm is not in the data folder");
+                    return out;
+                }
+                if (const std::string* t = OwnTypeIn(*ft, id)) return found(*t);
+                out.why = "HEDR below 1.71 reads it as Skyrim.esm's, and no record of Skyrim.esm holds it";
+                return out;
+            }
+            h = sky;
+            stored = h << 24 | id;
+            if (const auto* f = doc.Find(stored); f && !f->empty()) return found(TypeOf(*doc.At((*f)[0])));
+        }
+        if (h >= self) {
+            const auto* f = doc.Find(self << 24 | id);
+            if (!f || f->empty()) {
+                out.why = "no record of " + doc.name() + " holds it";
+                return out;
+            }
+            return found(TypeOf(*doc.At((*f)[0])));
+        }
+        if (id == 0x14 && Lower(e.masters_[h]) == "skyrim.esm") return found("ACHR");
+        // The last master that holds it (its own file, or a later master overriding it).
+        std::string missing;
+        for (uint32_t m = self; m-- > h;) {
+            std::wstring path = InDataFolder(e.masters_[m]);
+            if (m != h && !path.empty()) {
+                // A later master that doesn't have the owner's plugin as a master can't hold it: read by its header alone.
+                const std::vector<std::string>* listed = MastersOfFile(path);
+                bool lists = false;
+                if (listed)
+                    for (const auto& x : *listed) lists = lists || Lower(x) == Lower(e.masters_[h]);
+                if (listed && !lists) continue;
+            }
+            auto ft = path.empty() ? nullptr : TypesOfFile(path);
+            if (!ft) {
+                if (missing.empty() || m == h) missing = e.masters_[m];
+                continue;
+            }
+            // The owner's index in that file's own master list (the owner's own file: its own index).
+            uint32_t index = static_cast<uint32_t>(ft->masters.size());
+            if (m != h) {
+                index = UINT32_MAX;
+                for (size_t i = 0; i < ft->masters.size(); ++i)
+                    if (Lower(ft->masters[i]) == Lower(e.masters_[h])) index = static_cast<uint32_t>(i);
+                if (index == UINT32_MAX) continue;
+            }
+            auto it = ft->types.find(index << 24 | id);
+            if (it == ft->types.end()) continue;
+            return found(it->second);
+        }
+        if (!missing.empty()) {
+            out.found = -1;
+            out.why = e.dataDir_.empty() ? "no data folder to read " + missing + " from (give --data)" : missing + " is not in the data folder or does not read";
+        } else {
+            out.why = "no record of " + e.masters_[h] + " (or of a later master) holds it";
+        }
+        return out;
+    }
+
+    // The record type of every COED owner in this plugin whose +4 is not "none" (0, -1). COED +4 is a Global's FormID
+    // when the owner is an NPC_, else a rank (skqe::CoedSecondKind). Worked out once per state of the plugin: every
+    // probe and pass of an op on the same tree shares it.
+    NodePtr coedRoot_;
+    CoedTypes coedTypes_;
+    const CoedTypes& CoedOwnerTypes() {
+        if (coedRoot_ && coedRoot_ == doc.rootPtr()) return coedTypes_;
+        CoedTypes types;
+        std::function<void(const Node&)> walk = [&](const Node& n) {
+            for (const auto& c : n.children) {
+                if (c->isGroup) {
+                    walk(*c);
+                    continue;
+                }
+                const std::string rt = SigText(c->sig());
+                if (!cat.Find(rt, "COED")) continue;
+                Bytes scratch;
+                const uint8_t* body;
+                size_t size;
+                if (!Document::PlainBody(*c, &scratch, &body, &size)) continue;
+                ParsedBody parsed = ParseBody(body, size);
+                if (parsed.issue != BodyIssue::None) continue;
+                for (const SubView& sv : parsed.subs) {
+                    if (!SigIs(sv.sig, "COED") || sv.size < kCoedGlobalOrRankOffset + 4) continue;
+                    uint32_t owner = U32(sv.data + kCoedOwnerOffset);
+                    if (owner == 0 || CoedSecondIsNone(U32(sv.data + kCoedGlobalOrRankOffset)) || types.count(owner)) continue;
+                    types[owner] = CoedOwnerTypeOf(owner);
+                }
+            }
+        };
+        walk(doc.root());
+        coedTypes_ = std::move(types);
+        coedRoot_ = doc.rootPtr();
+        return coedTypes_;
+    }
+    // Forget the owner types (the lookup rules changed, e.g. coedTarget_ was set).
+    void ResetCoedOwnerTypes() { coedRoot_.reset(); }
+
+    // The same for one record copied from `src` (whose FormIDs `toHere` turns into this plugin's): the source's own
+    // record (or its override) first, else the owner as this plugin will store it.
+    CoedTypes CoedOwnerTypesOfCopy(const Node& rec, const Document& src, const ByteMap& toHere) {
+        CoedTypes types;
+        if (!cat.Find(SigText(rec.sig()), "COED")) return types;
+        Bytes scratch;
+        const uint8_t* body;
+        size_t size;
+        if (!Document::PlainBody(rec, &scratch, &body, &size)) return types;
+        ParsedBody parsed = ParseBody(body, size);
+        if (parsed.issue != BodyIssue::None) return types;
+        for (const SubView& sv : parsed.subs) {
+            if (!SigIs(sv.sig, "COED") || sv.size < kCoedGlobalOrRankOffset + 4) continue;
+            uint32_t owner = U32(sv.data + kCoedOwnerOffset);
+            if (owner == 0 || CoedSecondIsNone(U32(sv.data + kCoedGlobalOrRankOffset)) || types.count(owner)) continue;
+            if (const auto* f = src.Find(owner); f && !f->empty()) {
+                types[owner] = CoedOwner{TypeOf(*src.At((*f)[0])), 1, ""};
+                continue;
+            }
+            types[owner] = CoedOwnerTypeOf(toHere(owner));
+        }
+        return types;
+    }
+
+    // A COED owner of a record about to be copied from `src` (its FormIDs as src stores them), before the masters the
+    // copy needs are added: the source's own record (or override), the owner as copied when this plugin can name it,
+    // else its plugin's file in the data folder.
+    template <typename Mapped>
+    CoedOwner SourceOwnerType(const Document& src, const std::vector<std::string>& srcMasters, uint32_t owner, Mapped& mapped) {
+        if (const auto* f = src.Find(owner); f && !f->empty()) return CoedOwner{TypeOf(*src.At((*f)[0])), 1, ""};
+        uint32_t here = owner;
+        if (mapped(owner, &here)) return CoedOwnerTypeOf(here);
+        const uint32_t h = owner >> 24;
+        const std::string name = h < srcMasters.size() ? srcMasters[h] : src.name();
+        std::wstring path = InDataFolder(name);
+        auto ft = path.empty() ? nullptr : TypesOfFile(path);
+        if (!ft) return CoedOwner{"", -1, e.dataDir_.empty() ? "no data folder to read " + name + " from (give --data)" : name + " is not in the data folder"};
+        if (const std::string* t = OwnTypeIn(*ft, owner & 0xFFFFFF)) return CoedOwner{*t, 1, ""};
+        return CoedOwner{"", 0, "no record of " + name + " holds it"};
+    }
+
+    // The warning for COED +4 values kept as numbers (RemapStats::coedUnknown), once per op.
+    std::set<std::string> coedWarned_;
+    void WarnCoedUnknown(std::vector<std::string> list) {
+        list.erase(std::remove_if(list.begin(), list.end(), [&](const std::string& x) { return !coedWarned_.insert(x).second; }), list.end());
+        if (list.empty()) return;
+        std::sort(list.begin(), list.end());
+        std::string some;
+        for (size_t k = 0; k < list.size() && k < 10; ++k) some += (k ? "; " : "") + list[k];
+        if (list.size() > 10) some += "; ...";
+        Warn(std::to_string(list.size()) + " COED value(s) at +4 kept as numbers: +4 is a Global's FormID when the owner is an NPC_ and a "
+             "faction rank otherwise, and the owner's type was not found: " + some);
+    }
 
     // A record's FormIDs rewritten through `map`. Returns null when nothing
     // changed: the node, and its compressed bytes, stay as they are.
+    // `coed`: COED owners' types (CoedOwnerTypes); without it every COED +4 stays a number. `nameIf`: which COED +4
+    // values kept as numbers (owner's type not found) go into stats->coedUnknown; null in a probe, which names none.
     NodePtr RemapRecord(const Node& n, const std::string& rt, const ByteMap& map, bool localized,
-                        const std::vector<uint32_t>* selfIds, uint32_t selfByte, RemapStats* stats) const {
+                        const std::vector<uint32_t>* selfIds, uint32_t selfByte, RemapStats* stats,
+                        const CoedTypes* coed = nullptr, const CoedNameIf* nameIf = nullptr) const {
         Bytes scratch;
         const uint8_t* body;
         size_t size;
@@ -4042,6 +4423,30 @@ struct Editor::Impl {
                 if (m == v) continue;
                 if (copy.empty()) copy.assign(s.data, s.data + s.size);
                 PutU32(copy.data() + l.offset, m);
+            }
+            // COED +4: a Global's FormID when the owner is an NPC_ (the catalog can only call it a number).
+            if (SigIs(s.sig, "COED") && st.decoded && s.size >= kCoedGlobalOrRankOffset + 4) {
+                const uint32_t owner = U32(s.data + kCoedOwnerOffset);
+                const uint32_t v = U32(s.data + kCoedGlobalOrRankOffset);
+                const CoedOwner* found = nullptr;
+                if (coed) {
+                    auto it = coed->find(owner);
+                    if (it != coed->end()) found = &it->second;
+                }
+                const CoedSecond kind = CoedSecondKind(owner, found && found->found == 1 ? found->type : std::string(), v);
+                if (kind == CoedSecond::Global) {
+                    formOffsets.insert(kCoedGlobalOrRankOffset);
+                    uint32_t m = map(v);
+                    if (m != v) {
+                        if (copy.empty()) copy.assign(s.data, s.data + s.size);
+                        PutU32(copy.data() + kCoedGlobalOrRankOffset, m);
+                    }
+                } else if (kind == CoedSecond::Unknown && nameIf && *nameIf && (*nameIf)(v)) {
+                    char buf[64];
+                    snprintf(buf, sizeof(buf), " COED owner %08X: +4 = %08X", owner, v);
+                    stats->coedUnknown.push_back(rt + " " + Hex6(oldId) + buf + " (" +
+                                                 (found && !found->why.empty() ? found->why : std::string("owner not looked up")) + ")");
+                }
             }
             if (!copy.empty()) {
                 changed.push_back(std::move(copy));
@@ -4111,7 +4516,11 @@ struct Editor::Impl {
     static bool GroupLabelIsForm(uint32_t type) { return type == 1 || type == 6 || type == 7 || type == 8 || type == 9 || type == 10; }
 
     // The whole tree through `map`, on all cores. Untouched nodes stay shared.
-    NodePtr RemapTree(const ByteMap& map, const std::vector<uint32_t>& selfIds, uint32_t selfByte, RemapStats* stats) {
+    // `nameIf` as RemapRecord's: set for a real renumbering (not a probe). COED +4 values kept as numbers because
+    // their owner's type is not known, and that nameIf picks, are named in a warning (once per op: Impl lives for one).
+    NodePtr RemapTree(const ByteMap& map, const std::vector<uint32_t>& selfIds, uint32_t selfByte, RemapStats* stats,
+                      const CoedNameIf& nameIf = {}) {
+        const CoedTypes& coed = CoedOwnerTypes();
         std::vector<const Node*> records;
         std::function<void(const Node&)> walk = [&](const Node& n) {
             for (const auto& c : n.children) {
@@ -4131,7 +4540,8 @@ struct Editor::Impl {
             RemapStats& s = perThread[slot];
             for (size_t i; (i = next++) < records.size();) {
                 s.possible.clear();
-                results[i] = RemapRecord(*records[i], SigText(records[i]->sig()), map, localized, &selfIds, selfByte, &s);
+                results[i] = RemapRecord(*records[i], SigText(records[i]->sig()), map, localized, &selfIds, selfByte, &s, &coed,
+                                         &nameIf);
                 if (!s.possible.empty()) possible[i] = std::move(s.possible);
             }
             s.possible.clear();
@@ -4141,6 +4551,9 @@ struct Editor::Impl {
         work(0);
         for (auto& t : pool) t.join();
         for (const auto& s : perThread) stats->undecodable = stats->undecodable || s.undecodable;
+        std::vector<std::string> coedUnknown;
+        for (const auto& s : perThread) coedUnknown.insert(coedUnknown.end(), s.coedUnknown.begin(), s.coedUnknown.end());
+        WarnCoedUnknown(std::move(coedUnknown));
         for (auto& p : possible) {
             for (auto& line : p) {
                 if (stats->possible.size() >= 200) break;
@@ -4368,7 +4781,7 @@ struct Editor::Impl {
         }
         std::vector<uint32_t> selfIds = SelfObjectIds();
         RemapStats stats;
-        NodePtr root = RemapTree(map, selfIds, oldSelf, &stats);
+        NodePtr root = RemapTree(map, selfIds, oldSelf, &stats, ChangedBy(map));
         if (!stats.possible.empty()) {
             res.possibleMisses = stats.possible;
             if (!force) {
@@ -4523,7 +4936,10 @@ struct Editor::Impl {
         };
         std::vector<uint32_t> selfIds = SelfObjectIds();
         RemapStats stats;
-        NodePtr root = RemapTree(down, selfIds, oldSelf, &stats);
+        // An unknown-owner +4 pointing into the removed master is named; under index 0 only from 0x20 up, as a rank (a
+        // small number) reads as index 0 and no Global of Skyrim.esm is below 0x35.
+        NodePtr root = RemapTree(down, selfIds, oldSelf, &stats,
+                                 [&down, mm](uint32_t v) { return (v >> 24 == mm && (mm != 0 || v >= 0x20)) || down(v) != v; });
         if (!stats.possible.empty()) {
             res.possibleMisses = stats.possible;
             if (!force) {
@@ -4746,7 +5162,7 @@ struct Editor::Impl {
         ByteMap map = [a, tb](uint32_t v) { return v != 0 && v >> 24 == a ? (tb << 24 | (v & 0xFFFFFF)) : v; };
         std::vector<uint32_t> idList(ids.begin(), ids.end());
         RemapStats stats;
-        NodePtr root = RemapTree(map, idList, mm, &stats);
+        NodePtr root = RemapTree(map, idList, mm, &stats, ChangedBy(map));
         if (!stats.possible.empty()) {
             res.possibleMisses = stats.possible;
             if (!force) {
@@ -4855,7 +5271,7 @@ struct Editor::Impl {
             return newIndex[h] << 24 | (v & 0xFFFFFF);
         };
         RemapStats stats;
-        NodePtr root = RemapTree(map, SelfObjectIds(), self, &stats);
+        NodePtr root = RemapTree(map, SelfObjectIds(), self, &stats, ChangedBy(map));
         doc.SetRoot(root);
         std::vector<std::string> before = e.masters_;
         e.LoadHeaderFacts();
@@ -4990,6 +5406,14 @@ struct Editor::Impl {
                 for (const TraceLeaf& l : traces[i].leaves) {
                     if (l.pattern && LeafIsFormId(*l.pattern) && l.size == 4) needOwner(U32(parsed.subs[i].data + l.offset));
                 }
+                // COED +4 of an NPC_ owner is a Global's FormID: its plugin is needed too.
+                const SubView& s = parsed.subs[i];
+                if (SigIs(s.sig, "COED") && traces[i].decoded && s.size >= kCoedGlobalOrRankOffset + 4) {
+                    const uint32_t owner = U32(s.data + kCoedOwnerOffset), v = U32(s.data + kCoedGlobalOrRankOffset);
+                    if (owner != 0 && !CoedSecondIsNone(v) &&
+                        CoedSecondKind(owner, SourceOwnerType(src, srcMasters, owner, mapped).type, v) == CoedSecond::Global)
+                        needOwner(v);
+                }
             }
         }
         for (const std::string& m : needed) {
@@ -5007,7 +5431,7 @@ struct Editor::Impl {
             // An interior cell: the block and sub-block of its new ID, as add-record places one; no children.
             Path group;
             if (!GroupForNew(rec->sig(), targetId, rec->flags(), Value::Map(), &group)) return false;
-            NodePtr copy = BuildCopy(*rec, rt, srcMasters, mapped, localizedSrc, targetId);
+            NodePtr copy = BuildCopy(src, *rec, rt, srcMasters, mapped, localizedSrc, targetId);
             if (!copy) return false;
             auto c = std::make_shared<Node>(*copy);
             SetU32(c.get(), 12, targetId);
@@ -5021,7 +5445,7 @@ struct Editor::Impl {
             if (parentOnly) return true;  // the parent is already here
             if (!replace) return Fail("already_here", asked + " is already in " + doc.name() + "; give replace to overwrite it");
             if (there->size() != 1) return Fail("duplicate_form", asked + " occurs several times here");
-            NodePtr copy = BuildCopy(*rec, rt, srcMasters, mapped, localizedSrc);
+            NodePtr copy = BuildCopy(src, *rec, rt, srcMasters, mapped, localizedSrc);
             if (!copy) return false;
             PutRecord((*there)[0], copy);
             Changed(asked, "replace-record", rt);
@@ -5064,7 +5488,7 @@ struct Editor::Impl {
             }
             group = ChildGroup(group, type, label);
         }
-        NodePtr copy = BuildCopy(*rec, rt, srcMasters, mapped, localizedSrc, asNew ? targetId : 0);
+        NodePtr copy = BuildCopy(src, *rec, rt, srcMasters, mapped, localizedSrc, asNew ? targetId : 0);
         if (!copy) return false;
         if (asNew) {
             auto c = std::make_shared<Node>(*copy);
@@ -5088,7 +5512,7 @@ struct Editor::Impl {
     }
 
     template <typename Mapped>
-    NodePtr BuildCopy(const Node& rec, const std::string& rt, const std::vector<std::string>&, Mapped& mapped,
+    NodePtr BuildCopy(const Document& src, const Node& rec, const std::string& rt, const std::vector<std::string>&, Mapped& mapped,
                       bool localizedSrc, uint32_t newFormId = 0) {
         ByteMap map = [&](uint32_t v) {
             uint32_t out = v;
@@ -5096,7 +5520,38 @@ struct Editor::Impl {
             return out;
         };
         RemapStats stats;
-        NodePtr changed = RemapRecord(rec, rt, map, localizedSrc, nullptr, 0, &stats);
+        // COED +4 follows its Global when the owner is an NPC_ (looked up in the source, else here); an owner whose
+        // type is not found leaves a value the copy changes (or can't place: its index means another plugin here)
+        // named in a warning. A Global whose plugin this plugin can't name is said too (CopyOne adds that master, so
+        // only a refused master gets here).
+        const CoedTypes coed = CoedOwnerTypesOfCopy(rec, src, map);
+        const CoedNameIf nameIf = [&mapped](uint32_t v) {
+            uint32_t o = v;
+            return !mapped(v, &o) || o != v;
+        };
+        NodePtr changed = RemapRecord(rec, rt, map, localizedSrc, nullptr, 0, &stats, &coed, &nameIf);
+        WarnCoedUnknown(std::move(stats.coedUnknown));
+        {
+            Bytes scratch;
+            const uint8_t* body;
+            size_t size;
+            if (Document::PlainBody(rec, &scratch, &body, &size)) {
+                ParsedBody parsed = ParseBody(body, size);
+                for (const SubView& s : parsed.subs) {
+                    if (!SigIs(s.sig, "COED") || s.size < kCoedGlobalOrRankOffset + 4) continue;
+                    const uint32_t owner = U32(s.data + kCoedOwnerOffset), v = U32(s.data + kCoedGlobalOrRankOffset);
+                    auto it = coed.find(owner);
+                    uint32_t o = v;
+                    if (it == coed.end() || CoedSecondKind(owner, it->second.found == 1 ? it->second.type : std::string(), v) != CoedSecond::Global ||
+                        mapped(v, &o))
+                        continue;
+                    char buf[96];
+                    snprintf(buf, sizeof(buf), "COED owner %08X: +4 = %08X", owner, v);
+                    Warn(rt + " " + Hex6(rec.formId()) + " " + buf + " is a Global of a plugin that is no master of " + doc.name() +
+                         ": copied as it was, so it names another plugin's form here");
+                }
+            }
+        }
         if (stats.unscanned && IdentityBroken(map)) {
             Warn(rt + ": " + std::to_string(stats.unscanned) + " subrecords have no decode, so FormIDs in them were not remapped");
         }
@@ -5671,8 +6126,8 @@ struct Editor::Impl {
     }
 
     // Every record of this plugin outside `skip` with one of the own object IDs `targets` in a field the catalog
-    // marks as a FormID: ("TYPE Owner:XXXXXX EditorID", the targets it points at). unscanned: subrecords nothing could
-    // be read from.
+    // marks as a FormID, or in a COED +4 that is a Global's FormID or may be one (owner's type not found): ("TYPE
+    // Owner:XXXXXX EditorID", the targets it points at). unscanned: subrecords nothing could be read from.
     std::vector<std::pair<std::string, std::vector<uint32_t>>> ReferencersOf(const std::set<uint32_t>& targets, const std::set<const Node*>& skip,
                                                                               int* unscanned) {
         const uint32_t self = SelfIndex();
@@ -5685,9 +6140,11 @@ struct Editor::Impl {
         };
         walk(doc.root());
         std::vector<std::set<uint32_t>> hit(records.size());
+        std::vector<char> maybeHit(records.size(), 0);
         std::vector<RemapStats> perThread(std::max(1u, std::thread::hardware_concurrency()));
         std::atomic<size_t> next{0};
         bool localized = e.localized_;
+        const CoedTypes& coed = CoedOwnerTypes();  // a COED Global of an NPC_ owner points at its GLOB too
         auto work = [&](size_t slot) {
             for (size_t i; (i = next++) < records.size();) {
                 std::set<uint32_t> found;
@@ -5695,7 +6152,16 @@ struct Editor::Impl {
                     if (v != 0 && v >> 24 >= self && targets.count(v & 0xFFFFFF)) found.insert(v & 0xFFFFFF);
                     return v;
                 };
-                RemapRecord(*records[i], SigText(records[i]->sig()), probe, localized, nullptr, 0, &perThread[slot]);
+                // A COED +4 whose owner's type is not known and that equals a target may be a Global's FormID: counted
+                // as a reference, as it is when the owner is known to be an NPC_.
+                const CoedNameIf maybe = [&](uint32_t v) {
+                    if (v >> 24 >= self && targets.count(v & 0xFFFFFF)) {
+                        found.insert(v & 0xFFFFFF);
+                        maybeHit[i] = 1;
+                    }
+                    return false;
+                };
+                RemapRecord(*records[i], SigText(records[i]->sig()), probe, localized, nullptr, 0, &perThread[slot], &coed, &maybe);
                 hit[i] = std::move(found);
             }
         };
@@ -5709,7 +6175,8 @@ struct Editor::Impl {
         for (size_t i = 0; i < records.size(); ++i) {
             if (hit[i].empty()) continue;
             std::string edid = EditorIdOf(*records[i]);
-            out.emplace_back(SigText(records[i]->sig()) + " " + FormKey(records[i]->formId()) + (edid.empty() ? "" : " " + edid),
+            out.emplace_back(SigText(records[i]->sig()) + " " + FormKey(records[i]->formId()) + (edid.empty() ? "" : " " + edid) +
+                                 (maybeHit[i] ? " (a COED +4 that equals it; its owner's type was not found, so it may be a Global's FormID)" : ""),
                              std::vector<uint32_t>(hit[i].begin(), hit[i].end()));
         }
         return out;
@@ -5863,7 +6330,7 @@ struct Editor::Impl {
             return newForm;
         };
         RemapStats stats;
-        NodePtr root = RemapTree(map, {old}, self, &stats);
+        NodePtr root = RemapTree(map, {old}, self, &stats, ChangedBy(map));
         if (!stats.possible.empty()) {
             res.possibleMisses = stats.possible;
             if (!BoolOr(op, "force", false)) {
@@ -6719,6 +7186,27 @@ struct Editor::Impl {
         for (auto it = renum.begin(); it != renum.end();) it = it->first == it->second ? renum.erase(it) : std::next(it);
         if (notPlaced) Warn(std::to_string(notPlaced) + " record(s) the map could not place keep their IDs");
 
+        // COED owners in the target (dependent): looked up through the map (CoedOwnerTypeOf), never at their old ID in
+        // a copy that may be renumbered already. For this call only.
+        struct CoedTargetScope {
+            Impl& im;
+            ~CoedTargetScope() {
+                im.coedTarget_ = CoedMapTarget{};
+                im.ResetCoedOwnerTypes();
+            }
+        } coedScope{*this};
+        if (!applied->asTarget) {
+            coedTarget_.t = t;
+            coedTarget_.renum = &renum;
+            coedTarget_.m = &m;
+            const std::string& tf = StrOr(op, "target_file", "");
+            coedTarget_.explicitFile = !tf.empty();
+            coedTarget_.copy = !tf.empty() ? WidenUtf8(tf) : InDataFolder(target);
+            for (const auto& r : m.rows)
+                if (r.placed && !r.type.empty()) coedTarget_.rowTypes.emplace(r.oldId, r.type);
+            ResetCoedOwnerTypes();
+        }
+
         // The map's plugin against the map: the renumbered copy is left alone, another copy is refused.
         if (applied->asTarget) {
             FileIdentity tid;
@@ -6877,7 +7365,9 @@ struct Editor::Impl {
                 return v;
             };
             RemapStats probeStats;
-            RemapTree(probe, {}, self, &probeStats);
+            // A COED +4 kept as a number (owner's type not found) that the map would change is named here, where the op
+            // may still end as "uses none of the renumbered records".
+            RemapTree(probe, {}, self, &probeStats, [&renum, t](uint32_t v) { return v >> 24 == t && renum.count(v & 0xFFFFFF) != 0; });
             applied->usesRecords = used.size();
             for (uint32_t u : used) {
                 auto it = renum.find(u);
@@ -6967,7 +7457,7 @@ struct Editor::Impl {
         for (const auto& [o, n] : renum) oldIds.push_back(o);
         std::sort(oldIds.begin(), oldIds.end());
         RemapStats stats;
-        NodePtr root = RemapTree(map, oldIds, t, &stats);
+        NodePtr root = RemapTree(map, oldIds, t, &stats, ChangedBy(map));
         if (!stats.possible.empty()) {
             res.possibleMisses = stats.possible;
             if (!forcePossible) {
@@ -8032,6 +8522,11 @@ bool CommitFiles(const std::vector<std::pair<std::wstring, std::wstring>>& moves
 }
 
 bool Editor::Save(const std::wstring& path, const SaveOptions& opt, std::string* error) {
+    {
+        // the file written now may have been read for COED owners
+        std::lock_guard<std::mutex> lock(g_fileTypesMu);
+        g_fileTypes.erase(FileTypesKey(path));
+    }
     // The Strings folder made here goes again when the save fails (only while it is empty: nothing else is touched).
     struct MadeFolder {
         std::wstring path;
@@ -8643,7 +9138,11 @@ const char* OpHelp() {
       reading anything (for checks; it can break those rules). The indexes from
       its position up move, so every FormID pointing at them is rewritten; values
       that look like FormIDs of this plugin the catalog doesn't mark are listed in
-      possibleMisses and refuse the op unless force.
+      possibleMisses and refuse the op unless force. COED +4 (every op that
+      rewrites FormIDs, copies included): a Global's FormID when the owner is
+      an NPC_ (looked up here, in a copy's source, or in --data; through the
+      map for apply-map on a dependent), a rank otherwise; 0 and -1 are none.
+      An owner whose type can't be found leaves it a number, with a warning.
       Refused: a plugin of the masters group (.esm, .esl or ESM-flagged) taking
       an .esp without the ESM flag as a master (not_a_master); a HEDR 0.94
       target (le_format); a master that has this plugin, or a master of its
