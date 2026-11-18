@@ -369,7 +369,7 @@ Ops: `set`, `add-sub`, `remove-sub`, `add-item`, `remove-item`, `add-record`,
 `apply-map`, `compact-light`, `renumber`, `upgrade-le`, `add-condition`, `move-condition`, and the script ops
 `vmad-add-script`, `vmad-remove-script`, `vmad-move-script`, `vmad-add-property`, `vmad-remove-property`,
 `vmad-move-property`, `vmad-set-property`, `vmad-array-add`, `vmad-array-remove`, `vmad-array-set`, `vmad-array-move`,
-`vmad-add-fragment`, `vmad-remove-fragment`, `vmad-add-alias`, `vmad-remove-alias`. They
+`vmad-add-fragment`, `vmad-remove-fragment`, `vmad-set-fragment-file`, `vmad-add-alias`, `vmad-remove-alias`. They
 are JSON objects, so a script, the CLI and a later UI share one path (`Editor::Apply`
 in `src/edit/ops.h`, with undo, redo and structured results).
 

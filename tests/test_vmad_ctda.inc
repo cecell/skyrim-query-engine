@@ -563,6 +563,10 @@ void TestVmadFragments() {
                                                  U32Bytes(1), Bytes{1}, W16("PRKF_X"), W16("Fragment_1")}));
     r = k.ed->Apply(Op(R"({"op":"vmad-remove-fragment","form":"Test.esp:000800","index":0})"));
     CHECK(r.ok);
+    // The file name alone: entries keep theirs.
+    r = k.ed->Apply(Op(R"({"op":"vmad-set-fragment-file","form":"Test.esp:000800","file":"PRKF_Other"})"));
+    CHECK(r.ok);
+    CHECK(BytesOf(k.Out(), id, "VMAD") == Join({VmadHead(0), Bytes{2}, W16("PRKF_Other"), Bytes{1, 0}, U32Bytes(1), Bytes{1}, W16("PRKF_X"), W16("Fragment_1")}));
     // QUST: stage fragments by stage and log entry, alias entries and their scripts.
     Bytes qsec = Join({Bytes{2}, Bytes{0, 0}, W16("QF_Q"), Bytes{0, 0}});
     Bytes qust = Join({Sub("EDID", Str("Q")), Sub("VMAD", Join({VmadHead(1), ScriptBytes("QF_Q", 0, 0), qsec})), Sub("INDX", Bytes{10, 0, 0, 0}),

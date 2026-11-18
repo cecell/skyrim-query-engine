@@ -6619,6 +6619,9 @@ const char* OpHelp() {
       exist (force); one of each only. A new section needs "file"; an entry
       names that file unless "script" says otherwise. The section emptied by
       a remove stays unless "dropEmpty":true.
+  {"op":"vmad-set-fragment-file","form":F,"file":"TIF__..."}
+      The fragment section's file name; the entries keep the script names
+      they hold.
   {"op":"vmad-add-alias"|"vmad-remove-alias","form":QUST,"alias":id}
       A quest's alias script entry (the alias must exist; version and format
       the VMAD's). Script and property ops take "alias" to work on its scripts.

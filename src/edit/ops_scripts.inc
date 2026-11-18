@@ -551,6 +551,18 @@
             }
             return SaveVmad(x, name.c_str(), "VMAD fragment " + field, force);
         }
+        if (name == "vmad-set-fragment-file") {
+            // The section's file name only: the entries keep the script names they hold.
+            if (!x.v.frag.present) return Fail("not_found", x.formText + " VMAD has no fragment section");
+            std::string fn;
+            if (!VmadName(op.Find("file"), "file", force, {}, &fn)) return false;
+            if (fn == x.v.frag.file) {
+                Changed(x.formText, "unchanged", "VMAD fragment file");
+                return true;
+            }
+            x.v.frag.file = fn;
+            return SaveVmad(x, "vmad-set-fragment-file", "VMAD fragment file", force);
+        }
         if (name == "vmad-add-alias" || name == "vmad-remove-alias") {
             if (x.rt != "QUST") return Fail("bad_op", "alias entries belong to a QUST's VMAD");
             const Value* a = op.Find("alias");
