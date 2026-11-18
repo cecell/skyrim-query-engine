@@ -2455,6 +2455,20 @@ void TestLocalizedEdit() {
         CHECK(!r.ok && r.code == "localized_damage");
         // No table was changed by any of this.
         CHECK(f.ed->TableOutputs((d.out / L"R.esp").wstring()).empty());
+        // The ID index follows the ops: MISC now holds 2 like BOOK, so its text edit takes a new ID (4)...
+        CHECK(f.ed->Apply(Op(R"({"op":"set","form":"L.esp:000800","field":"FULL","value":2})")).ok);
+        r = f.ed->Apply(Op(R"({"op":"set","form":"L.esp:000800","field":"FULL","value":"Mine"})"));
+        CHECK(r.ok && HasText(r.warnings, "shared"));
+        // ...and BOOK, alone on 2 again, is edited in place; a new field after that takes 5.
+        r = f.ed->Apply(Op(R"({"op":"set","form":"L.esp:000801","field":"FULL","value":"Book 2"})"));
+        CHECK(r.ok && r.changes.size() == 1);
+        CHECK(f.ed->Apply(Op(R"({"op":"add-sub","form":"L.esp:000802","sig":"FULL","value":"Five"})")).ok);
+        SaveOptions so;
+        std::string why;
+        CHECK(f.ed->Save((d.out / L"Ix.esp").wstring(), so, &why));
+        Bytes out = ReadBytes(d.out / L"Ix.esp");
+        CHECK(SubId(out, 0x800, "FULL") == 4 && SubId(out, 0x801, "FULL") == 2 && SubId(out, 0x802, "FULL") == 5);
+        CHECK(d.OutTable("Ix_english.STRINGS") == Table(0, {{1, "Ring"}, {2, "Book 2"}, {4, "Mine"}, {5, "Five"}}));
     }
     {
         // A shared ID: the edited field gets a new ID, the other keeps the old text.

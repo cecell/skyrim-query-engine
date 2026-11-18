@@ -1087,11 +1087,30 @@ struct Editor::Impl {
         return v.IsString();
     }
 
-    void PutLstringId(const Path& path, const Node& node, OwnedBody& b, size_t target, uint32_t id) {
+    // The index follows an ID this op stored, so the next text op needn't read the whole plugin again.
+    void IndexMoved(bool valid, int c, uint32_t from, uint32_t to) {
+        if (!valid) return;
+        auto& uses = e.index_.uses;
+        if (from) {
+            auto it = uses.find({c, from});
+            if (it != uses.end() && --it->second == 0) uses.erase(it);
+        }
+        if (to) {
+            ++uses[{c, to}];
+            e.index_.any = true;
+            if (to != 0xFFFFFFFF) e.index_.maxId = std::max(e.index_.maxId, to);
+        }
+        e.indexedRoot_ = doc.rootPtr();
+    }
+
+    void PutLstringId(const Path& path, const Node& node, OwnedBody& b, size_t target, uint32_t id, int c) {
+        uint32_t from = U32(b.subs[target].data);
+        bool valid = e.indexedRoot_ && e.indexedRoot_ == doc.rootPtr();
         Bytes v(4);
         PutU32(v.data(), id);
         b.Replace(target, std::move(v));
         PutRecord(path, WithBody(node, b));
+        IndexMoved(valid, c, from, id);
     }
 
     // set on a text field of a localized plugin.
@@ -1115,7 +1134,7 @@ struct Editor::Impl {
                 return true;
             }
             if (asked != 0 && !CheckIdInTable(lang, c, asked, fieldText, force)) return false;
-            PutLstringId(path, node, b, target, asked);
+            PutLstringId(path, node, b, target, asked, c);
             Changed(formText, "set", fieldText, JsonText(IdText(cur)), JsonText(IdText(asked)));
             return true;
         }
@@ -1149,7 +1168,7 @@ struct Editor::Impl {
         uint32_t id;
         if (!NewStringId(lang, &id)) return false;
         PutEntry(lang, c, id, text);
-        PutLstringId(path, node, b, target, id);
+        PutLstringId(path, node, b, target, id, c);
         Changed(formText, "set", fieldText, before, JsonText(text));
         Changed(formText, "string-id", fieldText, JsonText(IdText(cur)), JsonText(IdText(id)));
         return true;
@@ -1776,7 +1795,9 @@ struct Editor::Impl {
         b.Insert(at, sig, std::move(bytes));
         if (!CheckNeighbours(rt, node, oldSubs, b, BoolOr(op, "force", false))) return false;
         if (!SyncCounts(rt, b, sig)) return false;
+        bool indexValid = text && e.indexedRoot_ && e.indexedRoot_ == doc.rootPtr();
         PutRecord(path, WithBody(node, b));
+        if (text) IndexMoved(indexValid, StringsClassIndex(cat.LstringClass(rt, SigText(sig))), 0, U32(b.subs[at].data));
         Changed(formText, "add-sub", SigText(sig), "", after);
         return true;
     }
