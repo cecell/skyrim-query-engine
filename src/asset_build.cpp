@@ -1148,6 +1148,40 @@ bool ReadMo2(const std::wstring& instance, const std::wstring& profile, Mo2Layou
 
 }  // namespace
 
+bool Mo2VirtualPlugins(const std::wstring& dataIn, const std::wstring& instance, const std::wstring& profile,
+                       std::vector<std::pair<std::string, std::wstring>>* plugins, std::wstring* pluginsTxt,
+                       std::string* error) {
+    Mo2Layout mo2;
+    if (!ReadMo2(FullDir(instance), profile, &mo2, error)) return false;
+    // name (lower) -> priority, name, file; a higher priority replaces.
+    std::unordered_map<std::string, std::tuple<int64_t, std::string, std::wstring>> top;
+    auto scan = [&](const std::wstring& dir, int64_t priority) {
+        WIN32_FIND_DATAW fd;
+        HANDLE f = FindFirstFileExW((dir + L"*").c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
+        if (f == INVALID_HANDLE_VALUE) return;
+        do {
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+            const std::string name = Utf8(fd.cFileName);
+            const std::string ext = assets::SplitPath(Lower(name)).ext;
+            if (ext != "esm" && ext != "esp" && ext != "esl") continue;
+            auto& slot = top[Lower(name)];
+            if (std::get<2>(slot).empty() || priority > std::get<0>(slot)) slot = {priority, name, dir + fd.cFileName};
+        } while (FindNextFileW(f, &fd));
+        FindClose(f);
+    };
+    scan(FullDir(dataIn), 0);
+    const int64_t n = static_cast<int64_t>(mo2.modlist.size());
+    for (int64_t i = 0; i < n; ++i)
+        if (mo2.modlist[i].second == 1) scan(mo2.mods + Widen(mo2.modlist[i].first) + L"\\", n - i);  // MO2's folders end in a backslash
+    if (IsDir(mo2.overwrite)) scan(mo2.overwrite, n + 1);
+    plugins->clear();
+    for (const auto& kv : top) plugins->push_back({std::get<1>(kv.second), std::get<2>(kv.second)});
+    std::sort(plugins->begin(), plugins->end(), [](const auto& a, const auto& b) { return Lower(a.first) < Lower(b.first); });
+    const std::wstring txt = mo2.profileDir + L"plugins.txt";
+    *pluginsTxt = GetFileAttributesW(txt.c_str()) != INVALID_FILE_ATTRIBUTES ? txt : std::wstring();
+    return true;
+}
+
 bool LoadedArchiveRanks(const std::wstring& dataIn, const std::wstring& loadOrderFile,
                         std::unordered_map<std::string, int>* ranks, std::string* error) {
     const std::wstring data = FullDir(dataIn);

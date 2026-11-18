@@ -13,7 +13,7 @@
 //       --csv | --psv | --json    output format (default json)
 //       --out <file>              write there instead of the console
 //   --patterns <file>             pattern catalog (default: see DATA FILES in the help)
-//   skqe build-db --out <db> --data <Data> [--load-order plugins.txt | --plugins a,b,..]
+//   skqe build-db --out <db> --data <Data> [--load-order plugins.txt | --plugins a,b,..] [--mo2 <instance> --profile <name>]
 //                                               a SQLite database of a whole load order
 //   skqe bash-tags <plugin | list.txt | a.esp;b.esp> [--data <Data>] [--load-order plugins.txt] [--out f.csv]
 //                                               Wrye Bash tags as a BashTags.csv (also: skqe --bash-tags ..)
@@ -867,6 +867,16 @@ OPTIONS
                            Neither: every plugin in the Data folder (base
                            masters, Skyrim.ccc order, then by name).
                            Either way masters (ESM flag) load first.
+  --mo2 <instance> --profile <name>
+                           a Mod Organizer 2 setup, as the game sees it when
+                           MO2 starts it: each plugin is read from the
+                           highest of Overwrite, the profile's enabled mods
+                           (modlist.txt, the first line wins) and the real
+                           Data folder; the load order is the profile's
+                           plugins.txt unless --load-order / --plugins is
+                           given. <instance> is the folder with
+                           ModOrganizer.ini. A plugin's strings are read next
+                           to its own file (its mod's Strings\ or BSA).
   --language <name>        strings language (default english).
   --with m1,m2             build optional modules too (see MODULES). rebuild adds
                            what skqeedit rebuild needs to write each plugin back
@@ -1028,6 +1038,7 @@ KEYS
 EXAMPLES
   skqe build-db --out skyrim.db --data "C:\Games\Skyrim Special Edition\Data"
   skqe build-db --out lo.db --data D:\Data --load-order "%LOCALAPPDATA%\Skyrim Special Edition\plugins.txt"
+  skqe build-db --out mo2.db --data D:\Skyrim\Data --mo2 D:\MO2 --profile Default
 
   SELECT form, recorded_in FROM forms_v WHERE edid = 'IronSword';
   SELECT recorded_in, count(*) FROM forms_v WHERE is_override GROUP BY 1;
@@ -1359,7 +1370,7 @@ int Usage() {
             "  skqe export --load-order <plugins.txt> --data <folder> [--form ID,..] [--form-file <file|->] [--type T,..] [--fields F,..] [--csv|--json] [--out file]\n"
             "  skqe diff <copy> <copy>.. | --name X.esp --in <folder>.. [--type T,..] [--form ID,..] [--fields F,..] [--summary] [--include-unknown] [--raw] [--out file]\n"
             "  skqe bash-tags <plugin | list.txt | a.esp;b.esp> [--data <Data>] [--load-order plugins.txt] [--out f.csv] [--tags-compat analyzer] [--all-plugins] [--threads N]\n"
-            "  skqe build-db [--out <db|folder>] [--data <Data>] [--load-order plugins.txt | --plugins a,b,..] [--with m,..] [--skip e,..] [--desc t] [--stamp S] [--diagnostic] [--comment t]\n"
+            "  skqe build-db [--out <db|folder>] [--data <Data>] [--load-order plugins.txt | --plugins a,b,..] [--mo2 <dir> --profile <p>] [--with m,..] [--skip e,..] [--desc t] [--stamp S] [--diagnostic] [--comment t]\n"
             "  skqe db add <module>[,..] --db <db>\n"
             "  skqe build-assets [--out <db|folder>] [--data <Data>] [--staging <root> | --mo2 <dir> --profile <p>] [--desc t] [--stamp S] [--diagnostic] [--comment t]\n"
             "  skqe settings [list | get <key> | set <key> <value> | unset <key>]      (any command: --settings <file>)\n"
@@ -1765,12 +1776,15 @@ int BuildDbCommand(int argc, wchar_t** argv) {
     SnapshotFlags snap;
     bool threadsGiven = false;
     int early = -1;  // -1: on when --out does not exist yet
+    std::wstring mo2, profile;
     for (int i = 2; i < argc; ++i) {
         std::string a = Utf8(argv[i]);
         bool hasNext = i + 1 < argc;
         if (a == "--out" && hasNext) opt.out = argv[++i];
         else if (a == "--data" && hasNext) opt.data = argv[++i];
         else if (a == "--load-order" && hasNext) opt.loadOrderFile = argv[++i];
+        else if (a == "--mo2" && hasNext) mo2 = argv[++i];
+        else if (a == "--profile" && hasNext) profile = argv[++i];
         else if (a == "--plugins" && hasNext) {
             std::string list = Utf8(argv[++i]);
             for (size_t p = 0; p <= list.size();) {
@@ -1799,7 +1813,8 @@ int BuildDbCommand(int argc, wchar_t** argv) {
     }
     // A flag on the command line beats the build.* settings.
     if (opt.data.empty()) opt.data = WidenUtf8(GetSetting("build.data"));
-    if (opt.loadOrderFile.empty() && opt.plugins.empty()) opt.loadOrderFile = WidenUtf8(GetSetting("build.load_order"));
+    // With --mo2 the profile's plugins.txt is the load order unless one was given on the command line.
+    if (opt.loadOrderFile.empty() && opt.plugins.empty() && mo2.empty()) opt.loadOrderFile = WidenUtf8(GetSetting("build.load_order"));
     if (!threadsGiven) opt.threads = atoi(GetSetting("build.threads").c_str());
     if (opt.data.empty() || (opt.out.empty() && GetSetting("output.dir").empty())) {
         fprintf(stderr, "build-db: --data and --out are required (or the settings build.data and output.dir; skqe build-db --help)\n");
@@ -1812,6 +1827,19 @@ int BuildDbCommand(int argc, wchar_t** argv) {
     opt.early = early == 1 || (early == -1 && GetFileAttributesW(opt.out.c_str()) == INVALID_FILE_ATTRIBUTES);
     std::string err;
     const auto t0 = std::chrono::steady_clock::now();
+    if (!mo2.empty() || !profile.empty()) {
+        if (mo2.empty() || profile.empty()) {
+            fprintf(stderr, "build-db: --mo2 and --profile go together (skqe build-db --help)\n");
+            return 2;
+        }
+        std::wstring pluginsTxt;
+        if (!Mo2VirtualPlugins(opt.data, mo2, profile, &opt.present, &pluginsTxt, &err)) {
+            fprintf(stderr, "build-db: %s\n", err.c_str());
+            return 1;
+        }
+        if (opt.loadOrderFile.empty() && opt.plugins.empty()) opt.loadOrderFile = pluginsTxt;
+        opt.dataSource = "MO2 " + Utf8(mo2) + ", profile " + Utf8(profile);
+    }
     int rc = BuildDb(opt, &err);
     if (rc) {
         fprintf(stderr, "build-db: %s\n", err.c_str());

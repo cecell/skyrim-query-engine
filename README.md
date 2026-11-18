@@ -93,7 +93,14 @@ Skyrim.esm:012EB7,WEAP,,IronSword,Iron Sword,7
 
 ```
 skqe build-db --out skyrim.db --data "<Skyrim>\Data" [--load-order plugins.txt | --plugins a.esm,b.esp]
+skqe build-db --out mo2.db --data "<Skyrim>\Data" --mo2 <MO2 instance> --profile <name>
 ```
+
+With `--mo2` it builds what the game sees when Mod Organizer 2 starts it,
+without MO2 running: each plugin is read from the highest of Overwrite, the
+profile's enabled mods (`modlist.txt`, the first line wins) and the real Data
+folder, and the load order is the profile's `plugins.txt`. `skqe_meta.data_source`
+records it. `build-assets --mo2` does the same for every asset file.
 
 Plugins are decoded in parallel and one thread writes. The Bethesda plugins
 build in about 20 seconds (640 MB); a 4,883-plugin load order (5.6 million

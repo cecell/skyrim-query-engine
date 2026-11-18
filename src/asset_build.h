@@ -77,6 +77,15 @@ bool CompareAssetDbs(const std::wstring& a, const std::wstring& b, std::string* 
 bool LoadedArchiveRanks(const std::wstring& data, const std::wstring& loadOrderFile,
                         std::unordered_map<std::string, int>* ranks, std::string* error);
 
+// MO2's virtual Data, for build-db: the plugins the game would see when MO2
+// starts it with `profile` (file name, the file it is). Each name's copy comes
+// from the highest of: overwrite, the enabled mods by modlist.txt priority (the
+// first line wins), the real Data folder. `pluginsTxt` gets the profile's
+// plugins.txt (empty when it has none).
+bool Mo2VirtualPlugins(const std::wstring& data, const std::wstring& instance, const std::wstring& profile,
+                       std::vector<std::pair<std::string, std::wstring>>* plugins, std::wstring* pluginsTxt,
+                       std::string* error);
+
 // The extras (on by default, --skip to leave out) and what each is.
 std::vector<std::pair<std::string, std::string>> AssetExtras();
 

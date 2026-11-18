@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "asset_build.h"
+#include "db_build.h"
 #include "asset_readers.h"
 #include "asset_search.h"
 #include "db_build.h"
@@ -1132,6 +1133,56 @@ void TestAssetSyncMo2() {
     CHECK(r.changed == 1);
 }
 
+// build-db --mo2: plugins from the virtual Data (overwrite > mods by modlist.txt > Data).
+void TestBuildDbMo2(const std::wstring& patterns) {
+    const std::wstring root = FixtureDir() + L"mo2db\\";
+    RemoveFixture(root);
+    const std::wstring data = root + L"Data\\", inst = root + L"instance\\";
+    auto plugin = [](const char* edid) {
+        Bytes b = Header({});
+        b.add(Group("WEAP", 0, Weapon(0x800, edid, 5)));
+        return std::string(b.b.begin(), b.b.end());
+    };
+    WriteFile(inst + L"ModOrganizer.ini", "[General]\r\ngameName=Skyrim Special Edition\r\n");
+    WriteFile(inst + L"profiles\\Default\\modlist.txt", "# order\r\n+ModY\r\n+ModX\r\n-ModZ\r\n");
+    WriteFile(inst + L"profiles\\Default\\plugins.txt", "*A.esp\r\n*X.esp\r\n*Z.esp\r\n*O.esp\r\n");
+    WriteFile(data + L"A.esp", plugin("FromData"));
+    WriteFile(data + L"X.esp", plugin("XFromData"));
+    WriteFile(inst + L"mods\\ModX\\X.esp", plugin("XFromModX"));
+    WriteFile(inst + L"mods\\ModY\\X.esp", plugin("XFromModY"));
+    WriteFile(inst + L"mods\\ModZ\\Z.esp", plugin("FromZ"));
+    WriteFile(inst + L"overwrite\\O.esp", plugin("FromOverwrite"));
+
+    BuildOptions opt;
+    opt.out = root + L"mo2.db";
+    opt.data = data;
+    opt.patterns = patterns;
+    opt.quiet = true;
+    opt.threads = 2;
+    std::wstring pluginsTxt;
+    std::string err;
+    CHECK(Mo2VirtualPlugins(data, inst, L"Default", &opt.present, &pluginsTxt, &err));
+    CHECK(pluginsTxt == inst + L"profiles\\Default\\plugins.txt");
+    opt.loadOrderFile = pluginsTxt;
+    opt.dataSource = "MO2 test";
+    int rc = BuildDb(opt, &err);
+    if (rc) fprintf(stderr, "build-db: %s\n", err.c_str());
+    CHECK(rc == 0);
+    sqlite3* db = nullptr;
+    sqlite3_open16(opt.out.c_str(), &db);
+    auto edid = [&](const char* name) {
+        return Query(db, std::string("SELECT f.edid FROM forms f JOIN plugins p USING(plugin_no) WHERE p.name = '") + name + "'");
+    };
+    CHECK(edid("X.esp") == "XFromModY");  // the higher mod in modlist.txt, over ModX and Data
+    CHECK(edid("A.esp") == "FromData");
+    CHECK(edid("O.esp") == "FromOverwrite");
+    // Z.esp's mod is disabled: like a plugins.txt entry with no file, it isn't loaded.
+    CHECK(Query(db, "SELECT count(*) FROM plugins WHERE name = 'Z.esp'") == "0");
+    CHECK(Query(db, "SELECT count(*) FROM plugins") == "3");
+    CHECK(Query(db, "SELECT value FROM skqe_meta WHERE key = 'data_source'") == "MO2 test");
+    sqlite3_close(db);
+}
+
 }  // namespace
 
 // Writes valid hand-built inputs as fuzzing seeds (CI cannot ship real
@@ -1677,6 +1728,8 @@ int wmain(int argc, wchar_t** argv) {
     TestAssetSyncMo2();
     if (trace) fprintf(stderr, "test: %s\n", "TestEarlyDb");
     TestEarlyDb(patterns);
+    if (trace) fprintf(stderr, "test: %s\n", "TestBuildDbMo2");
+    TestBuildDbMo2(patterns);
     if (trace) fprintf(stderr, "test: %s\n", "TestFindStaging");
     TestFindStaging();
     if (trace) fprintf(stderr, "test: %s\n", "TestSearch");

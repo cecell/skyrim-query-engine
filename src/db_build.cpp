@@ -2136,7 +2136,15 @@ bool LoadCatalog(const std::wstring& path, PatternCatalog* catalog, std::string*
 bool ResolvePlugins(const BuildOptions& opt, const std::wstring& data, const Logger& say, std::vector<PluginInfo>* allOut,
                     std::unordered_map<std::string, int>* noByNameOut, size_t* loadedOut, int* engineNoOut,
                     std::string* error) {
-    std::vector<std::string> order = ResolveLoadOrder(opt, data, error);
+    // With a virtual Data (MO2), its plugin list replaces the Data folder's,
+    // and each plugin is read from its own file.
+    std::vector<std::string> presentNames;
+    std::unordered_map<std::string, std::wstring> presentPath;  // lower name -> file
+    for (const auto& p : opt.present) {
+        presentNames.push_back(p.first);
+        presentPath[Lower(p.first)] = p.second;
+    }
+    std::vector<std::string> order = ResolveLoadOrder(opt, data, error, opt.present.empty() ? nullptr : &presentNames);
     if (order.empty()) {
         if (error->empty()) *error = "the load order is empty";
         return false;
@@ -2150,7 +2158,8 @@ bool ResolvePlugins(const BuildOptions& opt, const std::wstring& data, const Log
         p.no = static_cast<int>(all.size());
         p.name = name;
         p.inLoadOrder = inLoadOrder;
-        p.path = data + Widen(name);
+        auto it = presentPath.find(Lower(name));
+        p.path = it != presentPath.end() ? it->second : data + Widen(name);
         ReadHeader(&p);
         noByName[Lower(name)] = p.no;
         all.push_back(std::move(p));
@@ -2160,7 +2169,8 @@ bool ResolvePlugins(const BuildOptions& opt, const std::wstring& data, const Log
         addPlugin(n, true);
         // A plugin whose header does not read stays in the load order and is
         // reported (plugins.load_error) when its decode fails.
-        if (!all.back().exists) say("warning: %s is listed but not in the Data folder", n.c_str());
+        if (!all.back().exists)
+            say("warning: %s is listed but not in the %s", n.c_str(), opt.present.empty() ? "Data folder" : "virtual Data (disabled or missing mod?)");
     }
     // The game loads masters (ESM flag) before everything else.
     std::stable_partition(all.begin(), all.end(), [](const PluginInfo& p) { return p.master; });
@@ -2958,6 +2968,7 @@ int BuildDb(const BuildOptions& opt, std::string* error) {
         putMeta("built_at", NowIso());
         putMeta("sqlite_version", sqlite3_libversion());
         putMeta("data_dir", Utf8(data));
+        putMeta("data_source", opt.dataSource.empty() ? "the Data folder" : opt.dataSource);
         putMeta("load_order_source", !opt.plugins.empty()       ? "--plugins"
                                      : !opt.loadOrderFile.empty() ? Utf8(opt.loadOrderFile)
                                                                   : "every plugin in data_dir");
