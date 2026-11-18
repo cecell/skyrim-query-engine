@@ -385,6 +385,8 @@ in `src/edit/ops.h`, with undo, redo and structured results).
   `CNAM[2]`. Enum names are taken in any case; an unknown name lists the names.
 - **FormIDs are checked:** a `set` or `add-sub` FormID must name a record that exists (this plugin's, or a master's
   read from `--data`; without it, a warning), of the kind the field holds where that is known (`ETYP`: `EQUP`).
+- **Fields the Creation Kit reads but never writes** (`INFO.QSTI`, `NPC_` `ENAM` / `HEAD`, `RACE` `INAM` / `JNAM` /
+  `XNAM`): `add-sub` and `add-record` refuse them (`load_only`); `force` adds one with a warning.
 - **Refused rather than guessed:** a change of a value later data depends on (a union's key, a
   count) that gives that data another layout, a field whose catalog layout is an open question (`data/catalog_open.csv`),
   object IDs a light plugin or a `HEDR` below 1.71 can't hold. `force` accepts the ones that can be accepted. `"raw":"<hex>"` replaces a whole

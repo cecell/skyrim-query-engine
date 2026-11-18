@@ -2027,6 +2027,17 @@ struct Editor::Impl {
     // The bytes of a new subrecord from an op or an add-record sub (`spec`): a text field (lstring) of a localized
     // plugin gets a string ID by NewLocalizedSub's rules (text gets a new entry, an ID must have text in its table);
     // a plugin that is not localized takes text, never a string ID; anything else as SubBytesFrom.
+    // Fields the Creation Kit reads but never writes (a save drops them): adding one is refused unless forced.
+    bool CheckLoadOnly(const std::string& rt, const Sig& sig, const Value& spec, const std::string& formText) {
+        static const std::set<std::string> kLoadOnly = {"INFO.QSTI", "NPC_.ENAM", "NPC_.HEAD", "RACE.INAM", "RACE.JNAM", "RACE.XNAM"};
+        if (!kLoadOnly.count(rt + "." + SigText(sig))) return true;
+        if (!BoolOr(spec, "force", false)) {
+            return Fail("load_only", rt + "." + SigText(sig) + ": the Creation Kit reads it but never writes it (a save drops it); force to add it anyway");
+        }
+        Warn(formText + " " + rt + "." + SigText(sig) + ": added although the Creation Kit never writes it (a save drops it)");
+        return true;
+    }
+
     bool NewSubBytes(const std::string& rt, const Sig& sig, const Value& spec, const std::string& formText, Bytes* out) {
         if (!spec.Find("raw") && spec.Find("value")) {
             const Pattern* pat = cat.Find(rt, SigText(sig));
@@ -2395,6 +2406,8 @@ struct Editor::Impl {
         if (!FindUnique(formText, op, &path, &stored)) return false;
         const Node& node = *doc.At(path);
         std::string rt = TypeOf(node);
+        // (an inner call of this op, for the bytes it settled on, was checked by the outer one)
+        if (!op.Find("_load_only_checked") && !CheckLoadOnly(rt, sig, op, formText)) return false;
         OwnedBody b;
         if (!LoadBody(node, &b)) return false;
         if (const Value* val = op.Find("value"); val && !op.Find("raw") &&
@@ -2419,6 +2432,7 @@ struct Editor::Impl {
             if (PatternIsLeaf(*pat) && (LeafTypeName(*pat) == "zstring" || (LeafTypeName(*pat) == "lstring" && !e.localized_))) {
                 Value nul = op;
                 nul.Set("raw", Value::Str("00"));
+                nul.Set("_load_only_checked", Value::Bool(true));
                 return OpAddSub(nul);
             }
             // No value: the catalog's smallest layout, zero-filled, as add-sub with values makes it (a marker, or a
@@ -2433,6 +2447,7 @@ struct Editor::Impl {
             if (n > 0) {
                 Value zeros = op;
                 zeros.Set("raw", Value::Str(std::string(n * 2, '0')));
+                zeros.Set("_load_only_checked", Value::Bool(true));
                 if (!OpAddSub(zeros)) return false;
                 if (!leftZero.empty()) {
                     std::string names;
@@ -2536,6 +2551,7 @@ struct Editor::Impl {
             if (m.first != "value") zeros.Set(m.first, m.second);
         }
         zeros.Set("raw", Value::Str(std::string(found * 2, '0')));
+        zeros.Set("_load_only_checked", Value::Bool(true));
         if (!OpAddSub(zeros)) return false;
         std::string field = SigText(sig);
         if (total > 1 || cat.IsMulti(rt, field)) field += "[" + std::to_string(before) + "]";
@@ -3829,6 +3845,7 @@ struct Editor::Impl {
             Value spec = given;
             for (const char* k : {"language", "force"})
                 if (!spec.Find(k) && op.Find(k)) spec.Set(k, *op.Find(k));
+            if (!CheckLoadOnly(t, sig, spec, newText)) return false;
             Bytes bytes;
             if (!NewSubBytes(t, sig, spec, newText, &bytes)) return false;
             size_t at = b.subs.size();
@@ -8508,7 +8525,10 @@ const char* OpHelp() {
       (occurrence without after / before: bad_op). Nothing else moves. A list's count follows
       (KSIZ, COCT, SPCT, LLCT, CITC, PRKZ, IDLC, SMQN QNAM, MGEF ESCE in
       DATA.counter_effect_count); one that would not
-      fit (LLCT, IDLC: 255) is refused (count_overflow).
+      fit (LLCT, IDLC: 255) is refused (count_overflow). A field the Creation
+      Kit reads but never writes (INFO QSTI, NPC_ ENAM / HEAD, RACE INAM /
+      JNAM / XNAM) is refused (load_only; force adds it with a warning), here
+      and in add-record.
   {"op":"remove-sub","form":F,"sig":"KWDA"[,"occurrence":n]}
       Takes its followers along (CNTO+COED, CTDA+CIS1/2, MODL+MODT/MODS, an
       effect's EFIT and conditions, the parts of a FURN marker, HDPT extra
