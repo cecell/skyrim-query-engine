@@ -930,6 +930,21 @@ struct Editor::Impl {
             }
         }
         const Value* val = op.Find("value");
+        if (SigIs(fp.sig, "EDID") && inner.empty() && val && val->IsString()) {
+            const std::string& edid = val->AsString();
+            if (rt == "GMST" && (stored >> 24 < SelfIndex() || edid.empty()) && !force) {
+                return Fail("bad_op", "a GMST is identified by its EDID: renaming it makes another setting; force to do it anyway");
+            }
+            if (edid.empty()) {
+                // The Creation Kit writes no EDID for an empty editor ID.
+                std::string before = JsonText(HexOf(b.subs[target].data, b.subs[target].size));
+                b.subs.erase(b.subs.begin() + static_cast<std::ptrdiff_t>(target));
+                PutRecord(path, WithBody(node, b));
+                Changed(formText, "remove-sub", "EDID", before, "");
+                return true;
+            }
+            if (!force && !CheckEditorIdFree(edid, stored)) return false;
+        }
         if (const Value* raw = op.Find("raw"); raw && inner.empty()) {
             // Whole subrecord, exact bytes: no catalog involved.
             Bytes bytes;
@@ -1594,6 +1609,7 @@ struct Editor::Impl {
             *group = OwnedGroup(dp, 7, dial);
             return true;
         }
+        if (!parentText.empty()) return Fail("bad_parent", t + " is a top-level record: it takes no parent");
         *group = TopGroup(type);
         return true;
     }
@@ -1605,6 +1621,14 @@ struct Editor::Impl {
         if (!SigFrom(op.Find("type"), &type)) return Fail("bad_op", "add-record needs type, four characters");
         std::string t = SigText(type);
         if (t == "TES4" || t == "GRUP") return Fail("bad_op", "not a record type you can add");
+        // One of each in the game, owned by Skyrim.esm: a plugin overrides them, never adds another.
+        if (t == "PLYR") return Fail("bad_op", "PLYR: the player is the engine's form 00000007; a plugin cannot add another");
+        if (t == "NAVI") return Fail("bad_op", "NAVI: the game has one navmesh info map, Skyrim.esm's; a plugin overrides it");
+        const Value* edidValue = op.Find("edid");
+        // The Creation Kit writes no EDID for an empty editor ID.
+        if (edidValue && edidValue->IsString() && edidValue->AsString().empty()) edidValue = nullptr;
+        if (t == "GMST" && !edidValue) return Fail("bad_op", "a GMST is identified by its EDID: give edid");
+        if (edidValue && edidValue->IsString() && !CheckEditorIdFree(edidValue->AsString(), 0)) return false;
         uint32_t flags = 0;
         if (const Value* f = op.Find("flags")) {
             int64_t v;
@@ -1656,10 +1680,10 @@ struct Editor::Impl {
             b.Insert(at, sig, std::move(bytes));
             return SyncCounts(t, b, sig);
         };
-        if (const Value* edid = op.Find("edid")) {
+        if (edidValue) {
             Value spec = Value::Map();
             spec.Set("sig", Value::Str("EDID"));
-            spec.Set("value", *edid);
+            spec.Set("value", *edidValue);
             if (!addSub(spec)) return false;
         }
         if (const Value* subs = op.Find("subs")) {
@@ -1705,6 +1729,27 @@ struct Editor::Impl {
         res.newForm = doc.name() + ":" + Hex6(formId);
         Changed(res.newForm, "add-record", t, "", "");
         MissingFieldsWarning(t, b);
+        return true;
+    }
+
+    // Editor IDs are unique: no other record of this plugin may have this one (compared without case, as the
+    // Creation Kit does). `except`: the record being renamed. Only this plugin's records are seen.
+    bool CheckEditorIdFree(const std::string& edid, uint32_t except) {
+        if (edid.empty()) return true;
+        std::string want = Lower(edid);
+        std::string clash;
+        std::function<void(const Node&)> walk = [&](const Node& n) {
+            for (const auto& c : n.children) {
+                if (!clash.empty()) return;
+                if (c->isGroup) {
+                    walk(*c);
+                } else if (!SigIs(c->sig(), "TES4") && c->formId() != except && Lower(EditorIdOf(*c)) == want) {
+                    clash = TypeOf(*c) + " " + FormKey(c->formId());
+                }
+            }
+        };
+        walk(doc.root());
+        if (!clash.empty()) return Fail("duplicate_edid", "editor ID " + edid + " is already used by " + clash);
         return true;
     }
 

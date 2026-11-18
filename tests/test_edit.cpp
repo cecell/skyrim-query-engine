@@ -1733,6 +1733,50 @@ void TestExteriorCells() {
     CHECK(!r.ok && r.code == "bad_parent");
 }
 
+void TestAddRecordRefusals() {
+    Bytes in = SamplePlugin();
+    Fixture f(in);
+    OpResult r = f.ed->Apply(Op(R"({"op":"add-record","type":"PLYR","edid":"x"})"));
+    CHECK(!r.ok && r.code == "bad_op");
+    r = f.ed->Apply(Op(R"({"op":"add-record","type":"NAVI"})"));
+    CHECK(!r.ok && r.code == "bad_op");
+    r = f.ed->Apply(Op(R"({"op":"add-record","type":"GMST"})"));
+    CHECK(!r.ok && r.code == "bad_op");
+    r = f.ed->Apply(Op(R"({"op":"add-record","type":"GMST","edid":""})"));
+    CHECK(!r.ok && r.code == "bad_op");
+    // A top-level type takes no parent.
+    r = f.ed->Apply(Op(R"({"op":"add-record","type":"WEAP","edid":"w","parent":"Test.esp:000801"})"));
+    CHECK(!r.ok && r.code == "bad_parent");
+    // Editor IDs are unique in the plugin, without regard to case.
+    r = f.ed->Apply(Op(R"({"op":"add-record","type":"GLOB","edid":"testsword"})"));
+    CHECK(!r.ok && r.code == "duplicate_edid");
+    r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"EDID","value":"TestCell"})"));
+    CHECK(!r.ok && r.code == "duplicate_edid");
+    CHECK(Same(f.Out(), in));
+    r = f.ed->Apply(Op(R"({"op":"add-record","type":"GLOB","edid":"Fresh"})"));
+    CHECK(r.ok);
+    r = f.ed->Apply(Op(R"({"op":"add-record","type":"GMST","edid":"fMyValue"})"));
+    CHECK(r.ok);
+    // A GMST override keeps its EDID: that is what it overrides.
+    Bytes gmst = Join({Tes4WithSkyrim(), Group(Label("GMST"), 0, Rec("GMST", 0, 0x00000E9D, Join({Sub("EDID", Str("fOld")), Sub("DATA", Bytes(4, 0))})))});
+    Fixture g(gmst);
+    r = g.ed->Apply(Op(R"({"op":"set","form":"Skyrim.esm:000E9D","field":"EDID","value":"fNew"})"));
+    CHECK(!r.ok && r.code == "bad_op");
+    r = g.ed->Apply(Op(R"({"op":"set","form":"Skyrim.esm:000E9D","field":"EDID","value":"fNew","force":true})"));
+    CHECK(r.ok);
+}
+
+void TestEmptyEditorId() {
+    // The Creation Kit writes no EDID for an empty editor ID: never a one-byte EDID.
+    Fixture f(SamplePlugin());
+    OpResult r = f.ed->Apply(Op(R"({"op":"add-record","type":"WEAP","edid":""})"));
+    CHECK(r.ok);
+    CHECK(SigsOf(f.Out(), 0x01000803).find("EDID") == std::string::npos);
+    r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"EDID","value":""})"));
+    CHECK(r.ok);
+    CHECK(SigsOf(f.Out(), 0x01000800) == "FULL KSIZ KWDA DATA");
+}
+
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
@@ -1787,6 +1831,8 @@ int wmain(int argc, wchar_t** argv) {
     TestBlockOrder();
     TestPersistentRegroup();
     TestExteriorCells();
+    TestAddRecordRefusals();
+    TestEmptyEditorId();
     printf("%d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;
 }
