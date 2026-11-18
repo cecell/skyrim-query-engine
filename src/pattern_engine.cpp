@@ -1549,6 +1549,7 @@ bool PatternCatalog::Load(const std::string& jsonText, std::string* error) {
     }
     byKey_.clear();
     lstringClass_.clear();
+    lstringTypes_.clear();
     display_.clear();
     names_.clear();
     multi_.clear();
@@ -1576,7 +1577,9 @@ bool PatternCatalog::Load(const std::string& jsonText, std::string* error) {
         }
         if (key == "_lstrings" && val.kind() == Value::Kind::Map) {
             for (const auto& m : val.Members()) {
-                if (m.second.IsString()) lstringClass_[m.first] = m.second.AsString();
+                if (!m.second.IsString()) continue;
+                lstringClass_[m.first] = m.second.AsString();
+                lstringTypes_.insert(m.first.substr(0, m.first.find('.')));
             }
             continue;
         }

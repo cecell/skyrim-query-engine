@@ -183,7 +183,8 @@ int CmdSelfCheck(const std::vector<std::wstring>& args) {
     for (auto& t : pool) t.join();
     QueryPerformanceCounter(&stop);
     SelfCheck sum;
-    uint64_t refused = 0;
+    uint64_t refused = 0, localizedPlugins = 0;
+    std::vector<std::string> tableProblems;
     for (size_t i = 0; i < results.size(); ++i) {
         const SelfCheck& r = results[i];
         if (!r.refused.empty()) {
@@ -202,6 +203,15 @@ int CmdSelfCheck(const std::vector<std::wstring>& args) {
         sum.cellGroupWrong += r.cellGroupWrong;
         sum.childGroupWrong += r.childGroupWrong;
         sum.orphanGroups += r.orphanGroups;
+        if (r.localized) {
+            ++localizedPlugins;
+            sum.lstrings += r.lstrings;
+            sum.lstringWrongSize += r.lstringWrongSize;
+            sum.lstringDangling += r.lstringDangling;
+            sum.lstringLooksText += r.lstringLooksText;
+            if (!r.firstLstring.empty() && sum.firstLstring.empty()) sum.firstLstring = Narrow(files[i]) + ": " + r.firstLstring;
+            if (!r.tableProblem.empty()) tableProblems.push_back(Narrow(files[i]) + ": " + r.tableProblem);
+        }
         if (sum.firstProblem.empty() && !r.firstProblem.empty()) sum.firstProblem = Narrow(files[i]) + ": " + r.firstProblem;
         if (sum.firstPlacement.empty() && !r.firstPlacement.empty()) sum.firstPlacement = Narrow(files[i]) + ": " + r.firstPlacement;
         for (const auto& e : r.encode) {
@@ -221,13 +231,22 @@ int CmdSelfCheck(const std::vector<std::wstring>& args) {
     printf("top groups out of order %llu, cells checked %llu, cell group wrong %llu, child group wrong %llu, owned group misplaced %llu\n",
            sum.topOutOfOrder, sum.cellsChecked, sum.cellGroupWrong, sum.childGroupWrong, sum.orphanGroups);
     if (!sum.firstPlacement.empty()) printf("  first: %s\n", sum.firstPlacement.c_str());
+    if (localizedPlugins) {
+        printf("localized plugins %llu, text fields %llu, not a 4-byte ID %llu, ID not in its english table %llu (of those, bytes that are text %llu)\n",
+               localizedPlugins, sum.lstrings, sum.lstringWrongSize, sum.lstringDangling, sum.lstringLooksText);
+        if (!sum.firstLstring.empty()) printf("  first: %s\n", sum.firstLstring.c_str());
+        if (sum.lstringWrongSize || sum.lstringLooksText) {
+            printf("  DAMAGED: text written inline under the localized flag (what a Creation Kit save of a localized plugin does); edits refuse\n");
+        }
+        for (const auto& t : tableProblems) printf("  tables: %s\n", t.c_str());
+    }
     printf("%-22s %12s %12s %10s %10s %8s\n", "leaf type", "values", "identical", "same show", "differs", "refused");
     for (const auto& e : sum.encode) {
         printf("%-22s %12llu %12llu %10llu %10llu %8llu  %s\n", e.first.c_str(), e.second.total, e.second.identical, e.second.sameDisplay,
                e.second.differs, e.second.refused, e.second.differs || e.second.refused ? e.second.example.c_str() : "");
     }
     printf("%.2f s on %u threads\n", double(stop.QuadPart - start.QuadPart) / freq.QuadPart, threads);
-    return sum.traceDiffers || sum.leafOutOfRange || sum.leafPathWrong ? 1 : 0;
+    return sum.traceDiffers || sum.leafOutOfRange || sum.leafPathWrong || sum.lstringWrongSize || sum.lstringLooksText ? 1 : 0;
 }
 
 // add-master on every plugin, in memory: afterwards every record must decode to
@@ -1391,7 +1410,10 @@ was not asked to change as it was.
       with the original by decoded values and what its FormIDs point at.
   skqeedit selfcheck <plugin|folder>... [--threads n]
       Read-only. The tracer against the decoder on every subrecord, every value
-      encoded back and compared, group placement against the writer's rules.
+      encoded back and compared, group placement against the writer's rules. A
+      localized plugin's text fields are checked against its english tables:
+      a subrecord that is no 4-byte ID or an ID that is text bytes is damage
+      (text written inline under the flag), and fails the check.
   skqeedit roundtrip <plugin|folder>... [--csv out.csv] [--recompress] [--threads n]
       Read each plugin, write it back in memory at three levels, compare with the
       input. Writes nothing except --csv.
@@ -1525,7 +1547,8 @@ int wmain(int argc, wchar_t** argv) {
     }
     for (const wchar_t* op : {L"set", L"add-sub", L"remove-sub", L"add-item", L"remove-item", L"add-record",
                               L"copy-as-override", L"delete-record", L"add-master", L"clean-masters", L"sort-masters",
-                              L"set-flags", L"set-form-version", L"set-header", L"apply-map", L"compact-light", L"renumber"}) {
+                              L"set-flags", L"set-form-version", L"set-header", L"apply-map", L"compact-light", L"renumber",
+                              L"localize", L"delocalize"}) {
         if (cmd == op) return CmdOneOp(cmd, args);
     }
     fprintf(stderr, "unknown command: %ls (try: skqeedit help)\n", cmd.c_str());

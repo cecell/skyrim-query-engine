@@ -723,6 +723,744 @@ struct Editor::Impl {
         return true;
     }
 
+    // --- localized text ------------------------------------------------------
+    //
+    // A localized plugin keeps a 4-byte string ID in each text field; the text is
+    // in <plugin>_<language>.STRINGS / .DLSTRINGS / .ILSTRINGS, the table the
+    // catalog names for the field. Ops read the edited plugin's tables once (loose
+    // beside it, else its BSA, else Skyrim - Interface.bsa), change them in
+    // memory, and Save writes the changed language's three tables beside the
+    // output. Nothing here writes into an archive or the game's Data folder.
+
+    std::map<std::string, LanguageTables*> writable_;  // languages copied for this op
+    std::set<std::string> noted_;                      // languages whose write warnings were given
+
+    static std::wstring DirOf(const Document& d) {
+        const std::wstring& p = d.path();
+        if (p.empty()) return {};
+        size_t slash = p.find_last_of(L"\\/");
+        return slash == std::wstring::npos ? std::wstring(L".\\") : p.substr(0, slash + 1);
+    }
+    static std::string BaseOf(const std::string& name) { return name.substr(0, name.find_last_of('.')); }
+
+    static std::string IdText(uint32_t id) {
+        char b[24];
+        snprintf(b, sizeof(b), "[LSTRING:0x%08X]", id);
+        return b;
+    }
+
+    // Four bytes that read as printable text: what a text field written inline
+    // under the flag looks like when read as an ID ("Heel" = 0x6C656548).
+    static bool LooksLikeText(uint32_t id) {
+        for (int i = 0; i < 4; ++i) {
+            uint8_t c = static_cast<uint8_t>(id >> (8 * i));
+            if (c < 0x20 || c > 0x7E) return false;
+        }
+        return true;
+    }
+
+    // Fields no Bethesda plugin has text in, so which table the game reads them
+    // from is not confirmed: text is not written to them under the flag unless forced.
+    static bool UnconfirmedTable(const std::string& rt, const std::string& fs) {
+        static const char* const kFields[] = {"ALCH.DESC", "AMMO.ONAM", "APPA.DESC", "BPTD.DESC", "CLAS.DESC", "MSTT.FULL", "SOPM.FULL"};
+        std::string key = rt + "." + fs;
+        for (const char* f : kFields)
+            if (key == f) return true;
+        return false;
+    }
+
+    bool LanguageOf(const Value& op, std::string* lang) {
+        *lang = Lower(StrOr(op, "language", "english"));
+        if (IsGameLanguage(*lang)) return true;
+        std::string all;
+        for (const char* l : kGameLanguages) all += (all.empty() ? "" : ", ") + std::string(l);
+        return Fail("bad_language", "\"" + *lang + "\" is not a language the game has string tables for (" + all + ")");
+    }
+
+    // The edited plugin's tables of a language, read on first use.
+    const LanguageTables& Tables(const std::string& lang) {
+        auto it = e.strings_.find(lang);
+        if (it != e.strings_.end()) return *it->second;
+        auto t = std::make_shared<LanguageTables>();
+        t->language = lang;
+        std::wstring dir = DirOf(doc);
+        if (!dir.empty()) {
+            for (int c = 0; c < 3; ++c) {
+                FindStringFile(dir, BaseOf(doc.name()), lang, c, &t->found[c]);
+                t->raw[c] = t->found[c].raw;
+            }
+        }
+        e.strings_[lang] = t;
+        return *t;
+    }
+
+    // The tables of a language to change in this op (a copy: undo keeps the old).
+    LanguageTables& Writable(const std::string& lang) {
+        auto w = writable_.find(lang);
+        if (w != writable_.end()) return *w->second;
+        auto fresh = std::make_shared<LanguageTables>(Tables(lang));
+        LanguageTables* p = fresh.get();
+        e.strings_[lang] = std::move(fresh);
+        writable_[lang] = p;
+        return *p;
+    }
+
+    void PutEntry(const std::string& lang, int c, uint32_t id, const std::string& text) {
+        LanguageTables& w = Writable(lang);
+        w.raw[c][id] = text;
+        w.changed = true;
+    }
+
+    // Languages that have any table of this plugin on disk.
+    const std::vector<std::string>& LanguagesFound() {
+        if (!e.languagesScanned_) {
+            e.languagesScanned_ = true;
+            std::wstring dir = DirOf(doc);
+            if (!dir.empty()) {
+                for (const char* l : kGameLanguages) {
+                    for (int c = 0; c < 3; ++c) {
+                        StringFile f;
+                        FindStringFile(dir, BaseOf(doc.name()), l, c, &f);
+                        if (f.found) {
+                            e.languagesFound_.push_back(l);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        return e.languagesFound_;
+    }
+
+    std::string OtherLanguages(const std::string& lang) {
+        std::string others;
+        for (const auto& l : LanguagesFound())
+            if (l != lang) others += (others.empty() ? "" : ", ") + l;
+        return others;
+    }
+
+    // Calls fn for each text leaf of every record: under the flag the 4-byte ID
+    // leaf, or nullptr when a text subrecord doesn't decode (a 1-byte chunk);
+    // without it, the zstring. Records that won't open are skipped unless strict.
+    using LstringFn = std::function<bool(const Node& rec, const std::string& rt, const std::vector<SubView>& subs, size_t i,
+                                         const TraceLeaf* leaf)>;
+    bool ForEachLstring(bool localized, bool strict, const LstringFn& fn) {
+        std::function<bool(const Node&)> walk = [&](const Node& n) -> bool {
+            for (const auto& child : n.children) {
+                if (child->isGroup) {
+                    if (!walk(*child)) return false;
+                    continue;
+                }
+                std::string rt = TypeOf(*child);
+                if (!cat.HasLstrings(rt)) continue;
+                Bytes scratch;
+                const uint8_t* body;
+                size_t size;
+                if (!Document::PlainBody(*child, &scratch, &body, &size)) {
+                    if (strict) return Fail("opaque_record", FormKey(child->formId()) + ": the compressed body will not inflate");
+                    continue;
+                }
+                ParsedBody parsed = ParseBody(body, size);
+                if (parsed.issue != BodyIssue::None) {
+                    if (strict) return Fail("opaque_record", FormKey(child->formId()) + ": the body cannot be split exactly");
+                    continue;
+                }
+                bool anyText = false;
+                for (const SubView& s : parsed.subs) anyText = anyText || !cat.LstringClass(rt, SigText(s.sig)).empty();
+                if (!anyText) continue;
+                auto traces = TraceSubs(rt, child->formVersion(), localized, parsed.subs, cat);
+                for (size_t i = 0; i < parsed.subs.size(); ++i) {
+                    if (cat.LstringClass(rt, SigText(parsed.subs[i].sig)).empty()) continue;
+                    bool found = false;
+                    for (const TraceLeaf& l : traces[i].leaves) {
+                        if (!l.pattern || LeafTypeName(*l.pattern) != "lstring") continue;
+                        found = true;
+                        if (!fn(*child, rt, parsed.subs, i, &l)) return false;
+                    }
+                    if (!found && traces[i].hasPattern && !traces[i].decoded && !fn(*child, rt, parsed.subs, i, nullptr)) return false;
+                }
+            }
+            return true;
+        };
+        return walk(doc.root());
+    }
+
+    // The string IDs the records hold (cached for the tree it was made from).
+    const LstringIndex& Index() {
+        if (e.indexedRoot_ && e.indexedRoot_ == doc.rootPtr()) return e.index_;
+        LstringIndex ix;
+        if (e.localized_) {
+            ForEachLstring(true, false, [&](const Node&, const std::string& rt, const std::vector<SubView>& subs, size_t i, const TraceLeaf* leaf) {
+                const SubView& s = subs[i];
+                if (!leaf || leaf->offset + 4 > s.size) return true;
+                uint32_t id = U32(s.data + leaf->offset);
+                if (!id) return true;
+                int c = StringsClassIndex(cat.LstringClass(rt, SigText(s.sig)));
+                ++ix.uses[{c, id}];
+                ix.any = true;
+                if (id != 0xFFFFFFFF) ix.maxId = std::max(ix.maxId, id);
+                return true;
+            });
+        }
+        e.index_ = std::move(ix);
+        e.indexedRoot_ = doc.rootPtr();
+        return e.index_;
+    }
+
+    uint32_t UsesOf(int c, uint32_t id) {
+        const auto& uses = Index().uses;
+        auto it = uses.find({c, id});
+        return it == uses.end() ? 0 : it->second;
+    }
+
+    // Text fields of the plugin as read that hold no 4-byte string ID under the
+    // flag: a subrecord of another size, or four bytes of text that are no ID in
+    // the english tables. A Creation Kit save of a localized plugin leaves it so.
+    const std::vector<std::string>& InlineDamage() {
+        static const std::vector<std::string> kNone;
+        if (!e.localized_) return kNone;
+        if (!e.damageScanned_) {
+            e.damageScanned_ = true;
+            std::vector<std::string> out;
+            const LanguageTables& t = Tables("english");
+            ForEachLstring(true, false, [&](const Node& rec, const std::string& rt, const std::vector<SubView>& subs, size_t i, const TraceLeaf* leaf) {
+                const SubView& s = subs[i];
+                std::string where = FormKey(rec.formId()) + " " + rt + "." + SigText(s.sig);
+                if (!leaf || s.size != 4 || leaf->offset != 0) {
+                    out.push_back(where + " is " + std::to_string(s.size) + " byte(s), not a 4-byte string ID");
+                    return true;
+                }
+                uint32_t id = U32(s.data);
+                int c = StringsClassIndex(cat.LstringClass(rt, SigText(s.sig)));
+                if (id && LooksLikeText(id) && c >= 0 && !t.raw[c].count(id)) {
+                    out.push_back(where + " holds \"" + std::string(reinterpret_cast<const char*>(s.data), 4) +
+                                  "\": text bytes, no string ID of its table");
+                }
+                return true;
+            });
+            e.inlineDamage_ = std::move(out);
+        }
+        return e.inlineDamage_;
+    }
+
+    std::string DamageList(const std::vector<std::string>& d) {
+        std::string list;
+        for (size_t i = 0; i < d.size() && i < 3; ++i) list += (list.empty() ? "" : "; ") + d[i];
+        if (d.size() > 3) list += "; and " + std::to_string(d.size() - 3) + " more";
+        return list;
+    }
+
+    bool RefuseDamage() {
+        const auto& d = InlineDamage();
+        return Fail("localized_damage", doc.name() + " is flagged localized but " + std::to_string(d.size()) +
+                                            " text field(s) hold text where a string ID belongs (" + DamageList(d) +
+                                            "). Text written inline under the flag reads as garbage, as a Creation Kit save of a "
+                                            "localized plugin leaves it; text ops are refused");
+    }
+
+    // Before any op on a localized plugin: one damaged as above refuses every op;
+    // force lets an op that touches no text through.
+    bool DamageGate(const Value& op, const std::string& name) {
+        if (!e.localized_ || InlineDamage().empty()) return true;
+        if (name == "localize" || name == "delocalize" || name == "copy-as-override") return RefuseDamage();
+        if (!BoolOr(op, "force", false)) {
+            return Fail("localized_damage", doc.name() + " is flagged localized but " + std::to_string(InlineDamage().size()) +
+                                                " text field(s) hold text where a string ID belongs (" + DamageList(InlineDamage()) +
+                                                "): edits are refused; force makes an edit that touches no text anyway");
+        }
+        Warn(doc.name() + ": " + std::to_string(InlineDamage().size()) + " text field(s) hold text where a string ID belongs (forced past)");
+        return true;
+    }
+
+    // The tables of a language can be rewritten: none damaged, no ID listed twice
+    // with different text, and found unless the plugin holds no string ID yet.
+    bool CheckTablesForWrite(const std::string& lang) {
+        const LanguageTables& t = Tables(lang);
+        for (int c = 0; c < 3; ++c) {
+            const StringFile& f = t.found[c];
+            if (!f.damage.empty()) {
+                return Fail("strings_damaged", f.Where() + " is damaged (" + f.damage + "): rewriting it would lose text");
+            }
+            if (!f.conflicts.empty()) {
+                return Fail("strings_damaged", f.Where() + " lists string ID " + std::to_string(*f.conflicts.begin()) +
+                                                   " twice with different text (which one the game reads is not known): rewriting it would have to pick one");
+            }
+        }
+        if (!t.AnyFound() && !t.changed && Index().any) {
+            std::string others = OtherLanguages(lang);
+            return Fail("strings_missing", "no " + lang + " string tables were found for " + doc.name() +
+                                               (others.empty() ? std::string() : " (found: " + others + ")") +
+                                               ": tables written now would hold only the new text, and every other text of the plugin would be lost");
+        }
+        return true;
+    }
+
+    // Warnings about what a table write leaves alone, once per op and language.
+    void NoteWrites(const std::string& lang) {
+        if (!noted_.insert(lang).second) return;
+        const LanguageTables& t = Tables(lang);
+        for (int c = 0; c < 3; ++c) {
+            if (t.found[c].inBsa) {
+                Warn("the " + lang + " string tables were read from " + t.found[c].Where() +
+                     ": the loose tables written beside the output hold every entry and hide the archive's");
+                break;
+            }
+        }
+        std::string others = OtherLanguages(lang);
+        if (!others.empty()) {
+            Warn("string tables of " + others + " are not changed (" + lang + " only): a new ID has no text there, an edited entry keeps its old text");
+        }
+    }
+
+    // A new ID: one above the highest in the language's three tables and in the
+    // records (0xFFFFFFFF not counted). Gaps are not reused.
+    bool NewStringId(const std::string& lang, uint32_t* out) {
+        const LanguageTables& t = Tables(lang);
+        uint64_t max = 0;
+        for (int c = 0; c < 3; ++c) {
+            for (const auto& en : t.raw[c])
+                if (en.first != 0xFFFFFFFF) max = std::max<uint64_t>(max, en.first);
+        }
+        if (e.localized_) max = std::max<uint64_t>(max, Index().maxId);
+        if (max + 1 >= 0xFFFFFFFF) return Fail("ids_exhausted", "no string ID is free above " + std::to_string(max));
+        *out = static_cast<uint32_t>(max + 1);
+        return true;
+    }
+
+    // A raw string ID to store in a field of table c: it must have text in that table.
+    bool CheckIdInTable(const std::string& lang, int c, uint32_t id, const std::string& fieldText, bool force) {
+        const LanguageTables& t = Tables(lang);
+        const StringFile& f = t.found[c];
+        if (t.raw[c].count(id) && !f.conflicts.count(id)) return true;
+        std::string why;
+        if (f.conflicts.count(id)) {
+            why = "listed twice with different text in " + f.Where();
+        } else if (!t.AnyFound() && !t.changed) {
+            why = "not checkable: no " + lang + " string tables were found";
+        } else {
+            std::string other;
+            for (int k = 0; k < 3; ++k)
+                if (k != c && t.raw[k].count(id)) other = StringsExt(k);
+            why = other.empty() ? "in no " + lang + " table"
+                                : "only in the " + other + " table, and this field reads the " + std::string(StringsExt(c));
+        }
+        if (!force) {
+            return Fail("string_dangling", fieldText + ": string ID " + std::to_string(id) + " is " + why +
+                                               ": the field would read empty in game (force to write it anyway)");
+        }
+        Warn(fieldText + ": string ID " + std::to_string(id) + " is " + why + " (forced)");
+        return true;
+    }
+
+    // Text given for a localized field, as table bytes.
+    bool CheckNewText(const std::string& text, const std::string& rt, const std::string& fs, const std::string& fieldText, bool force) {
+        if (text.empty()) {
+            return Fail("empty_text", fieldText + ": empty text under the localized flag: whether such a field is left out, holds ID 0 or an "
+                                                  "empty entry is not settled; give 0 (ID 0, empty in game) or use remove-sub");
+        }
+        if (text.find('\0') != std::string::npos) return Fail("bad_value", fieldText + ": text with a NUL character in it");
+        if (UnconfirmedTable(rt, fs) && !force) {
+            return Fail("unknown_table", rt + "." + fs + ": no Bethesda plugin shows which table the game reads it from (the catalog says " +
+                                             cat.LstringClass(rt, fs) + "); force to write it there");
+        }
+        return true;
+    }
+
+    // The value a localized field is set to: a string ID (a number, "[LSTRING:0x..]") or text.
+    static bool IdFromValue(const Value& v, uint32_t* id, bool* isId) {
+        *isId = false;
+        if (v.kind() == Value::Kind::Int) {
+            if (v.AsInt() < 0 || v.AsInt() > 0xFFFFFFFFLL) return false;
+            *id = static_cast<uint32_t>(v.AsInt());
+            *isId = true;
+            return true;
+        }
+        if (v.IsString() && v.AsString().rfind("[LSTRING:0x", 0) == 0) {
+            const std::string& s = v.AsString();
+            char* end = nullptr;
+            unsigned long long n = strtoull(s.c_str() + 11, &end, 16);
+            if (s.size() != 20 || end != s.c_str() + 19 || *end != ']') return false;
+            *id = static_cast<uint32_t>(n);
+            *isId = true;
+            return true;
+        }
+        return v.IsString();
+    }
+
+    void PutLstringId(const Path& path, const Node& node, OwnedBody& b, size_t target, uint32_t id) {
+        Bytes v(4);
+        PutU32(v.data(), id);
+        b.Replace(target, std::move(v));
+        PutRecord(path, WithBody(node, b));
+    }
+
+    // set on a text field of a localized plugin.
+    bool SetLocalized(const Value& op, const std::string& formText, const std::string& fieldText, const std::string& rt,
+                      const std::string& fs, const Path& path, const Node& node, OwnedBody& b, size_t target, const TraceLeaf& leaf,
+                      const Value& val, bool force) {
+        int c = StringsClassIndex(cat.LstringClass(rt, fs));
+        if (c < 0) return Fail("unknown_table", rt + "." + fs + ": the catalog names no string table for it");
+        std::string lang;
+        if (!LanguageOf(op, &lang)) return false;
+        if (!InlineDamage().empty()) return RefuseDamage();
+        if (b.subs[target].size != 4 || leaf.offset != 0 || leaf.size != 4) {
+            return Fail("localized_damage", fieldText + " is " + std::to_string(b.subs[target].size) + " byte(s): no 4-byte string ID");
+        }
+        uint32_t cur = U32(b.subs[target].data), asked = 0;
+        bool isId = false;
+        if (!IdFromValue(val, &asked, &isId)) return Fail("bad_value", fieldText + ": give text, or a string ID as a number");
+        if (isId) {
+            if (asked == cur) {
+                Changed(formText, "unchanged", fieldText, JsonText(IdText(cur)), JsonText(IdText(cur)));
+                return true;
+            }
+            if (asked != 0 && !CheckIdInTable(lang, c, asked, fieldText, force)) return false;
+            PutLstringId(path, node, b, target, asked);
+            Changed(formText, "set", fieldText, JsonText(IdText(cur)), JsonText(IdText(asked)));
+            return true;
+        }
+        const std::string& text = val.AsString();
+        if (!CheckNewText(text, rt, fs, fieldText, force)) return false;
+        if (!CheckTablesForWrite(lang)) return false;
+        const std::string& mode = StrOr(op, "string_id", "");
+        if (!mode.empty() && mode != "new" && mode != "keep") return Fail("bad_op", "string_id is \"new\" or \"keep\"");
+        const LanguageTables& t = Tables(lang);
+        bool curOk = cur != 0 && t.raw[c].count(cur) != 0;
+        if (curOk && t.raw[c].at(cur) == text) {
+            Changed(formText, "unchanged", fieldText, JsonText(text), JsonText(text));
+            return true;
+        }
+        std::string before = curOk ? JsonText(TextToUtf8(reinterpret_cast<const uint8_t*>(t.raw[c].at(cur).data()), t.raw[c].at(cur).size()))
+                                   : JsonText(IdText(cur));
+        uint32_t uses = curOk ? UsesOf(c, cur) : 0;
+        NoteWrites(lang);
+        if (curOk && (mode == "keep" || (mode.empty() && uses <= 1))) {
+            if (uses > 1) Warn(fieldText + ": string ID " + std::to_string(cur) + " is held by " + std::to_string(uses) + " fields: all of them now read the new text");
+            PutEntry(lang, c, cur, text);
+            Changed(formText, "set", fieldText, before, JsonText(text));
+            return true;
+        }
+        if (curOk && uses > 1) {
+            Warn(fieldText + ": string ID " + std::to_string(cur) + " is shared with " + std::to_string(uses - 1) +
+                 " other field(s): this field gets a new ID, the others keep the old text");
+        } else if (cur != 0 && !curOk) {
+            Warn(fieldText + ": its string ID " + std::to_string(cur) + " had no text in its table: it gets a new ID");
+        }
+        uint32_t id;
+        if (!NewStringId(lang, &id)) return false;
+        PutEntry(lang, c, id, text);
+        PutLstringId(path, node, b, target, id);
+        Changed(formText, "set", fieldText, before, JsonText(text));
+        Changed(formText, "string-id", fieldText, JsonText(IdText(cur)), JsonText(IdText(id)));
+        return true;
+    }
+
+    // add-sub of a text field to a localized plugin: the 4 bytes, an entry made for text.
+    bool NewLocalizedSub(const Value& op, const std::string& formText, const std::string& rt, const std::string& fs, Bytes* out) {
+        int c = StringsClassIndex(cat.LstringClass(rt, fs));
+        if (c < 0) return Fail("unknown_table", rt + "." + fs + ": the catalog names no string table for it");
+        std::string lang;
+        if (!LanguageOf(op, &lang)) return false;
+        if (!InlineDamage().empty()) return RefuseDamage();
+        bool force = BoolOr(op, "force", false);
+        const Value& val = *op.Find("value");
+        uint32_t id = 0;
+        bool isId = false;
+        if (!IdFromValue(val, &id, &isId)) return Fail("bad_value", fs + ": give text, or a string ID as a number");
+        if (isId) {
+            if (id != 0 && !CheckIdInTable(lang, c, id, fs, force)) return false;
+        } else {
+            const std::string& text = val.AsString();
+            if (!CheckNewText(text, rt, fs, fs, force) || !CheckTablesForWrite(lang)) return false;
+            NoteWrites(lang);
+            if (!NewStringId(lang, &id)) return false;
+            PutEntry(lang, c, id, text);
+            Changed(formText, "set", fs, "", JsonText(text));
+            Changed(formText, "string-id", fs, "", JsonText(IdText(id)));
+        }
+        out->assign(4, 0);
+        PutU32(out->data(), id);
+        return true;
+    }
+
+    // New bytes for one text leaf of subrecord s (leaf null: the subrecord doesn't decode).
+    using LeafRewrite = std::function<bool(const std::string& rt, const SubView& s, const TraceLeaf* leaf, Bytes* out)>;
+
+    // Rewrites the text leaves of one body in place (new bytes kept in store).
+    bool RewriteBody(const std::string& rt, uint16_t formVersion, bool localizedNow, std::vector<SubView>& subs, std::deque<Bytes>& store,
+                     const LeafRewrite& fn, bool* any) {
+        *any = false;
+        bool anyText = false;
+        for (const SubView& s : subs) anyText = anyText || !cat.LstringClass(rt, SigText(s.sig)).empty();
+        if (!anyText) return true;
+        auto traces = TraceSubs(rt, formVersion, localizedNow, subs, cat);
+        for (size_t i = 0; i < subs.size(); ++i) {
+            SubView& s = subs[i];
+            if (cat.LstringClass(rt, SigText(s.sig)).empty()) continue;
+            std::vector<const TraceLeaf*> texts;
+            for (const TraceLeaf& l : traces[i].leaves)
+                if (l.pattern && LeafTypeName(*l.pattern) == "lstring") texts.push_back(&l);
+            Bytes out;
+            if (texts.empty()) {
+                if (traces[i].decoded || !traces[i].hasPattern) continue;
+                if (!fn(rt, s, nullptr, &out)) return false;
+                continue;
+            }
+            size_t at = 0;
+            for (const TraceLeaf* l : texts) {
+                out.insert(out.end(), s.data + at, s.data + l->offset);
+                Bytes leafOut;
+                if (!fn(rt, s, l, &leafOut)) return false;
+                out.insert(out.end(), leafOut.begin(), leafOut.end());
+                at = l->offset + l->size;
+            }
+            out.insert(out.end(), s.data + at, s.data + s.size);
+            if (out.size() == s.size && (out.empty() || std::memcmp(out.data(), s.data, out.size()) == 0)) continue;
+            store.push_back(std::move(out));
+            s.data = store.back().data();
+            s.size = store.back().size();
+            s.viaXxxx = s.size > 0xFFFF;
+            s.sizeField = s.viaXxxx ? 0 : static_cast<uint16_t>(s.size);
+            *any = true;
+        }
+        return true;
+    }
+
+    // The same on a record node that is not in the document yet (a copy).
+    bool RewriteNode(Node* c, const std::string& rt, bool localizedNow, const LeafRewrite& fn) {
+        Bytes scratch;
+        const uint8_t* body;
+        size_t size;
+        if (!Document::PlainBody(*c, &scratch, &body, &size)) return Fail("opaque_record", rt + ": will not inflate");
+        ParsedBody parsed = ParseBody(body, size);
+        if (parsed.issue != BodyIssue::None) return Fail("opaque_record", rt + ": cannot split the body to convert its text");
+        std::deque<Bytes> store;
+        bool any = false;
+        if (!RewriteBody(rt, c->formVersion(), localizedNow, parsed.subs, store, fn, &any)) return false;
+        if (!any) return true;
+        auto plain = std::make_shared<Bytes>();
+        EmitBody(parsed.subs, plain.get());
+        c->plain = plain;
+        c->stored = nullptr;
+        c->storedSize = 0;
+        c->owned.reset();
+        return true;
+    }
+
+    // Every record of the document with text, rewritten in file order; the tree
+    // is rebuilt once. *records: how many changed.
+    bool RewriteAllRecords(bool localizedNow, const LeafRewrite& fn, size_t* records) {
+        std::vector<const Node*> recs;
+        std::function<void(const Node&)> walk = [&](const Node& n) {
+            for (const auto& c : n.children) {
+                if (c->isGroup) walk(*c);
+                else if (cat.HasLstrings(TypeOf(*c))) recs.push_back(c.get());
+            }
+        };
+        walk(doc.root());
+        std::unordered_map<const Node*, NodePtr> replaced;
+        for (const Node* r : recs) {
+            OwnedBody b;
+            if (!LoadBody(*r, &b)) return false;
+            std::deque<Bytes> store;
+            bool any = false;
+            if (!RewriteBody(TypeOf(*r), r->formVersion(), localizedNow, b.subs, store, fn, &any)) return false;
+            if (!any) continue;
+            replaced[r] = WithBody(*r, b);
+        }
+        *records = replaced.size();
+        if (replaced.empty()) return true;
+        std::function<NodePtr(const NodePtr&)> rebuild = [&](const NodePtr& n) -> NodePtr {
+            if (!n->isGroup) {
+                auto it = replaced.find(n.get());
+                return it == replaced.end() ? n : it->second;
+            }
+            bool changed = false;
+            std::vector<NodePtr> kids;
+            kids.reserve(n->children.size());
+            for (const auto& c : n->children) {
+                kids.push_back(rebuild(c));
+                changed = changed || kids.back() != c;
+            }
+            if (!changed) return n;
+            auto g = std::make_shared<Node>(*n);
+            g->span = nullptr;
+            g->spanSize = 0;
+            g->children = std::move(kids);
+            return g;
+        };
+        auto root = std::make_shared<Node>(doc.root());
+        root->span = nullptr;
+        for (auto& c : root->children) c = rebuild(c);
+        doc.SetRootKeepIndex(root);
+        return true;
+    }
+
+    bool SetLocalizedFlag(bool on) {
+        auto c = std::make_shared<Node>(*doc.tes4());
+        c->span = nullptr;
+        c->spanSize = 0;
+        uint32_t f = on ? c->flags() | 0x80 : c->flags() & ~0x80u;
+        SetU32(c.get(), 8, f);
+        PutRecord(Path{0}, c);
+        e.LoadHeaderFacts();
+        return true;
+    }
+
+    // Inline text of a plain plugin as table bytes: UTF-8 kept, else read as
+    // Windows-1252 and written as UTF-8 (what new text in a table is). The five
+    // bytes Windows-1252 leaves undefined are refused rather than guessed at.
+    bool InlineToTable(const uint8_t* p, size_t n, const std::string& where, std::string* out) {
+        if (!IsValidUtf8(p, n)) {
+            for (size_t i = 0; i < n; ++i) {
+                uint8_t b = p[i];
+                if (b == 0x81 || b == 0x8D || b == 0x8F || b == 0x90 || b == 0x9D) {
+                    char hex[8];
+                    snprintf(hex, sizeof(hex), "%02X", b);
+                    return Fail("bad_text", where + ": byte " + std::string(hex) + " is no character of Windows-1252 and the text is not UTF-8");
+                }
+            }
+        }
+        *out = TextToUtf8(p, n);
+        if (out->rfind("<ID=", 0) == 0) {
+            return Fail("bad_text", where + ": the text starts with an <ID=..> tag (left by the Creation Kit's bReconstructIDTags): not text");
+        }
+        return true;
+    }
+
+    // localize: every text field's inline text into the tables, a new ID each.
+    bool OpLocalize(const Value& op) {
+        if (e.localized_) return Fail("already_localized", doc.name() + " is already localized");
+        std::string lang;
+        if (!LanguageOf(op, &lang)) return false;
+        bool force = BoolOr(op, "force", false);
+        if (DirOf(doc).empty()) return Fail("bad_op", "localize needs the plugin read from a file");
+        const LanguageTables& t = Tables(lang);
+        for (int c = 0; c < 3; ++c) {
+            if (t.found[c].found && !t.found[c].inBsa) {
+                return Fail("strings_exist", t.found[c].Where() + " exists: localizing would mix its entries into new tables; move it away first");
+            }
+        }
+        std::string others = OtherLanguages(lang);
+        bool fromBsa = t.found[0].inBsa || t.found[1].inBsa || t.found[2].inBsa;
+        // Start from empty tables: a BSA's old entries are not mixed in.
+        LanguageTables& w = Writable(lang);
+        for (int c = 0; c < 3; ++c) w.raw[c].clear();
+        w.changed = true;
+        size_t fields = 0, empty = 0, records = 0;
+        std::vector<std::string> unconfirmed;
+        auto fn = [&](const std::string& rt, const SubView& s, const TraceLeaf* leaf, Bytes* out) -> bool {
+            std::string fs = SigText(s.sig);
+            std::string where = rt + "." + fs;
+            if (!leaf) return Fail("not_decodable", where + ": the text subrecord does not decode");
+            if (leaf->offset + leaf->size != s.size) return Fail("bad_text", where + ": bytes after the text's terminator would be left after the ID");
+            const uint8_t* p = s.data + leaf->offset;
+            size_t n = strnlen(reinterpret_cast<const char*>(p), leaf->size);
+            int c = StringsClassIndex(cat.LstringClass(rt, fs));
+            if (c < 0) return Fail("unknown_table", where + ": the catalog names no string table for it");
+            out->assign(4, 0);
+            ++fields;
+            if (n == 0) {
+                ++empty;
+                return true;  // ID 0: empty, no entry
+            }
+            if (UnconfirmedTable(rt, fs)) {
+                if (!force) return Fail("unknown_table", where + ": no Bethesda plugin shows which table the game reads it from; force to use the catalog's (" + cat.LstringClass(rt, fs) + ")");
+                if (std::find(unconfirmed.begin(), unconfirmed.end(), where) == unconfirmed.end()) unconfirmed.push_back(where);
+            }
+            std::string text;
+            if (!InlineToTable(p, n, where, &text)) return false;
+            uint32_t id;
+            if (!NewStringId(lang, &id)) return false;
+            PutEntry(lang, c, id, text);
+            PutU32(out->data(), id);
+            return true;
+        };
+        if (!RewriteAllRecords(false, fn, &records)) return false;
+        SetLocalizedFlag(true);
+        e.damageScanned_ = false;
+        // Read back: every field's ID has its text in its own table.
+        size_t checked = 0;
+        bool good = true;
+        const LanguageTables& now = Tables(lang);
+        std::string bad;
+        ForEachLstring(true, true, [&](const Node& rec, const std::string& rt, const std::vector<SubView>& subs, size_t i, const TraceLeaf* leaf) {
+            const SubView& s = subs[i];
+            int c = StringsClassIndex(cat.LstringClass(rt, SigText(s.sig)));
+            if (!leaf || s.size != 4 || c < 0 || (U32(s.data) && !now.raw[c].count(U32(s.data)))) {
+                good = false;
+                if (bad.empty()) bad = FormKey(rec.formId()) + " " + rt + "." + SigText(s.sig);
+            }
+            ++checked;
+            return true;
+        });
+        if (!good) return Fail("readback", "after localizing, " + bad + " does not read its text back");
+        if (fromBsa) Warn("old " + lang + " tables of " + doc.name() + " are in an archive: the loose tables written beside the output hide them");
+        if (!others.empty()) Warn("string tables of " + others + " exist for " + doc.name() + ": their IDs do not match the new ones (" + lang + " only)");
+        for (const auto& u : unconfirmed) Warn(u + ": written to the catalog's table, which no Bethesda plugin confirms (forced)");
+        Changed(doc.name(), "localize", lang, std::to_string(fields) + " text field(s) in " + std::to_string(records) + " record(s)",
+                std::to_string(fields - empty) + " string(s), " + std::to_string(empty) + " empty field(s) as ID 0");
+        return true;
+    }
+
+    // delocalize: every text field's ID becomes its text, inline. All or nothing.
+    bool OpDelocalize(const Value& op) {
+        if (!e.localized_) return Fail("not_localized", doc.name() + " is not localized");
+        std::string lang;
+        if (!LanguageOf(op, &lang)) return false;
+        bool force = BoolOr(op, "force", false);
+        const LanguageTables& t = Tables(lang);
+        if (!t.AnyFound() && !t.changed && Index().any && !force) {
+            std::string others = OtherLanguages(lang);
+            return Fail("strings_missing", "no " + lang + " string tables were found for " + doc.name() +
+                                               (others.empty() ? std::string() : " (found: " + others + ")") +
+                                               ": nothing was changed (force writes every text field empty)");
+        }
+        // First every field's text; nothing changes unless all of it is there.
+        std::vector<std::string> missing;
+        auto missingWhy = [&](int c, uint32_t id) {
+            const StringFile& f = t.found[c];
+            if (f.conflicts.count(id)) return std::string(" (listed twice with different text in ") + f.Where() + ")";
+            if (!f.damage.empty()) return " (" + f.Where() + " is damaged: " + f.damage + ")";
+            if (!f.found && !t.changed) return std::string(" (no ") + StringsExt(c) + " table)";
+            return std::string();
+        };
+        size_t fields = 0, records = 0;
+        auto fn = [&](const std::string& rt, const SubView& s, const TraceLeaf* leaf, Bytes* out) -> bool {
+            std::string where = rt + "." + SigText(s.sig);
+            if (!leaf || s.size != 4 || leaf->offset != 0) return Fail("localized_damage", where + " is " + std::to_string(s.size) + " byte(s): no 4-byte string ID");
+            int c = StringsClassIndex(cat.LstringClass(rt, SigText(s.sig)));
+            if (c < 0) return Fail("unknown_table", where + ": the catalog names no string table for it");
+            uint32_t id = U32(s.data);
+            ++fields;
+            std::string text;
+            if (id) {
+                auto it = t.raw[c].find(id);
+                if (it == t.raw[c].end() || t.found[c].conflicts.count(id)) {
+                    missing.push_back(where + " ID " + std::to_string(id) + missingWhy(c, id));
+                } else {
+                    text = it->second;
+                }
+            }
+            if (text.find('\0') != std::string::npos) return Fail("bad_text", where + ": the text of ID " + std::to_string(id) + " holds a NUL character");
+            out->assign(text.begin(), text.end());
+            out->push_back(0);
+            return true;
+        };
+        if (!RewriteAllRecords(true, fn, &records)) return false;
+        if (!missing.empty()) {
+            if (!force) {
+                return Fail("string_missing", std::to_string(missing.size()) + " text field(s) have no " + lang + " text: " + DamageList(missing) +
+                                                  "; nothing was changed (force writes them empty)");
+            }
+            Warn(std::to_string(missing.size()) + " text field(s) written empty, no " + lang + " text: " + DamageList(missing));
+        }
+        SetLocalizedFlag(false);
+        Changed(doc.name(), "delocalize", lang, std::to_string(fields) + " text field(s) in " + std::to_string(records) + " record(s)",
+                "inline; tables on disk untouched");
+        return true;
+    }
+
     // --- set ---------------------------------------------------------------
 
     // Bytes for a whole new subrecord from an op's "raw" (hex) or "value".
@@ -856,6 +1594,14 @@ struct Editor::Impl {
             if (!afterTrace[target].decoded && afterTrace[target].hasPattern) {
                 Warn(fieldText + ": the new bytes do not fit the catalog's pattern");
             }
+            if (e.localized_ && !cat.LstringClass(rt, sigText).empty()) {
+                bool text = false;
+                for (const TraceLeaf& l : afterTrace[target].leaves) text = text || (l.pattern && LeafTypeName(*l.pattern) == "lstring");
+                if ((text && b.subs[target].size != 4) || (!afterTrace[target].decoded && afterTrace[target].hasPattern)) {
+                    if (!force) return Fail("localized_damage", fieldText + ": under the localized flag a text field holds a 4-byte string ID, not " + std::to_string(b.subs[target].size) + " byte(s) (force to write it anyway)");
+                    Warn(fieldText + ": " + std::to_string(b.subs[target].size) + " byte(s) where a 4-byte string ID belongs (forced)");
+                }
+            }
             PutRecord(path, WithBody(node, b));
             Changed(formText, "set", fieldText, before, after);
             return true;
@@ -886,6 +1632,9 @@ struct Editor::Impl {
             return Fail("not_found", "no value at " + fieldText + "; values here: " + names);
         }
         if (!leaf->pattern) return Fail("layout_dependency", fieldText + " is a list's length");
+        if (e.localized_ && LeafTypeName(*leaf->pattern) == "lstring" && !(val->IsString() && val->AsString().rfind("raw:", 0) == 0)) {
+            return SetLocalized(op, formText, fieldText, rt, sigText, path, node, b, target, *leaf, *val, force);
+        }
         if (leaf->bound && !force) {
             return Fail("layout_dependency", fieldText + ": later values in this subrecord depend on it; use raw on the whole subrecord, or force");
         }
@@ -1011,7 +1760,15 @@ struct Editor::Impl {
             if (pat && !PatternIsLeaf(*pat)) return AddSubStructured(op, formText, sig, rt, node, b);
         }
         Bytes bytes;
-        if (!SubBytesFrom(rt, sig, op, &bytes)) return false;
+        bool text = false;
+        if (e.localized_ && !op.Find("raw") && op.Find("value")) {
+            const Pattern* pat = cat.Find(rt, SigText(sig));
+            if (pat && PatternIsLeaf(*pat) && LeafTypeName(*pat) == "lstring") {
+                if (!NewLocalizedSub(op, formText, rt, SigText(sig), &bytes)) return false;
+                text = true;
+            }
+        }
+        if (!text && !SubBytesFrom(rt, sig, op, &bytes)) return false;
         size_t at = 0;
         if (!PlaceNew(rt, b, sig, op, &at)) return false;
         std::vector<SubView> oldSubs = b.subs;
@@ -2192,6 +2949,7 @@ struct Editor::Impl {
             c->storedSize = own->size();
         }
         if (inlineFrom && !InlineStrings(c.get(), rt)) return nullptr;
+        if (localizeInto && !LocalizeCopy(c.get(), rt, localizedSrc)) return nullptr;
         return c;
     }
 
@@ -2199,64 +2957,114 @@ struct Editor::Impl {
     // becomes its text, read from the source's strings. Without this the field
     // would read as garbage, which is the damage this avoids.
     const StringTables* inlineFrom = nullptr;
+    // Into a localized plugin: each text field gets a new ID in this plugin's
+    // tables, holding the source's text (from its tables, or inline).
+    bool localizeInto = false;
+    const StringTables* fromTables = nullptr;  // a localized source's
+    std::string copyLanguage;
     std::wstring copyMasterDir;  // where copy-as-override finds the masters it adds: data, --data, else the source's folder
     bool forceMissingText = false;
 
-    bool InlineStrings(Node* c, const std::string& rt) {
-        Bytes scratch;
-        const uint8_t* body;
-        size_t size;
-        if (!Document::PlainBody(*c, &scratch, &body, &size)) return Fail("opaque_record", rt + ": will not inflate");
-        ParsedBody parsed = ParseBody(body, size);
-        if (parsed.issue != BodyIssue::None) return Fail("opaque_record", rt + ": cannot split the body to convert its text");
-        auto traces = TraceSubs(rt, c->formVersion(), true, parsed.subs, cat);
-        std::deque<Bytes> converted;
-        bool any = false;
-        for (size_t i = 0; i < parsed.subs.size(); ++i) {
-            SubView& s = parsed.subs[i];
-            std::vector<const TraceLeaf*> texts;
-            for (const TraceLeaf& l : traces[i].leaves) {
-                if (l.pattern && l.size == 4 && LeafTypeName(*l.pattern) == "lstring") texts.push_back(&l);
+    // A source field's ID with no text: refused, or empty with force.
+    bool MissingSourceText(const StringTables& t, const std::string& where, int c, uint32_t id) {
+        const StringFile& f = t.file(c);
+        const char* code = "string_missing";
+        std::string what = "no text for string ID " + std::to_string(id);
+        if (f.conflicts.count(id)) {
+            code = "strings_damaged";
+            what = "string ID " + std::to_string(id) + " is listed twice with different text in " + f.Where() + " (which one the game reads is not known)";
+        } else if (!f.damage.empty()) {
+            code = "strings_damaged";
+            what += ": the source's " + f.Where() + " is damaged (" + f.damage + ")";
+        } else if (!f.found) {
+            what += ": the source has no " + std::string(StringsExt(c)) + " table";
+        } else {
+            what += " in the source's " + std::string(StringsExt(c)) + " table";
+            for (int k = 0; k < 3; ++k) {
+                if (k != c && t.file(k).raw.count(id)) what += " (it is in the " + std::string(StringsExt(k)) + " table, which this field does not read)";
             }
-            if (texts.empty()) continue;
-            Bytes out;
-            size_t at = 0;
-            for (const TraceLeaf* l : texts) {
-                out.insert(out.end(), s.data + at, s.data + l->offset);
-                uint32_t id = U32(s.data + l->offset);
-                std::string text;
+        }
+        if (!forceMissingText) return Fail(code, where + ": " + what + "; force to write it empty");
+        Warn(where + ": " + what + ": written empty");
+        return true;
+    }
+
+    bool InlineStrings(Node* c, const std::string& rt) {
+        return RewriteNode(c, rt, true, [&](const std::string& rtype, const SubView& s, const TraceLeaf* l, Bytes* out) {
+            std::string fs = SigText(s.sig), where = rtype + "." + fs;
+            if (!l || s.size != 4 || l->offset != 0) {
+                return Fail("localized_damage", "the source's " + where + " is " + std::to_string(s.size) +
+                                                    " byte(s), not a 4-byte string ID (text written inline under the flag)");
+            }
+            uint32_t id = U32(s.data);
+            std::string text;
+            if (id) {
+                std::string cls = cat.LstringClass(rtype, fs);
+                if (const std::string* found = inlineFrom->Find(id, cls)) text = *found;
+                else if (!MissingSourceText(*inlineFrom, where, std::max(StringsClassIndex(cls), 0), id)) return false;
+            }
+            std::string err;
+            if (!EncodeLeaf(*l->pattern, Value::Str(text), nullptr, 0, false, out, &err)) return Fail("bad_value", err);
+            return true;
+        });
+    }
+
+    bool LocalizeCopy(Node* c, const std::string& rt, bool localizedSrc) {
+        return RewriteNode(c, rt, localizedSrc, [&](const std::string& rtype, const SubView& s, const TraceLeaf* l, Bytes* out) {
+            std::string fs = SigText(s.sig), where = rtype + "." + fs;
+            int cls = StringsClassIndex(cat.LstringClass(rtype, fs));
+            if (cls < 0) return Fail("unknown_table", where + ": the catalog names no string table for it");
+            if (!l) return Fail(localizedSrc ? "localized_damage" : "not_decodable", "the source's " + where + " does not decode");
+            std::string text;  // table bytes
+            if (localizedSrc) {
+                if (s.size != 4 || l->offset != 0) {
+                    return Fail("localized_damage", "the source's " + where + " is " + std::to_string(s.size) +
+                                                        " byte(s), not a 4-byte string ID (text written inline under the flag)");
+                }
+                uint32_t id = U32(s.data);
                 if (id) {
-                    const std::string* found = inlineFrom->Find(id, cat.LstringClass(rt, SigText(s.sig)));
-                    if (found) {
-                        text = *found;
-                    } else if (!forceMissingText) {
-                        return Fail("string_missing", rt + "." + SigText(s.sig) + ": no text for string ID " + std::to_string(id) + " in the source's strings; force to write it empty");
+                    const StringFile& f = fromTables->file(cls);
+                    auto it = f.raw.find(id);
+                    if (it == f.raw.end() || f.conflicts.count(id)) {
+                        if (!MissingSourceText(*fromTables, where, cls, id)) return false;
                     } else {
-                        Warn(rt + "." + SigText(s.sig) + ": no text for string ID " + std::to_string(id) + ": written empty");
+                        text = it->second;
                     }
                 }
-                Bytes enc;
-                std::string err;
-                if (!EncodeLeaf(*l->pattern, Value::Str(text), nullptr, 0, false, &enc, &err)) return Fail("bad_value", err);
-                out.insert(out.end(), enc.begin(), enc.end());
-                at = l->offset + l->size;
+            } else {
+                if (l->offset + l->size != s.size) return Fail("bad_text", "the source's " + where + " has bytes after its text's terminator");
+                const uint8_t* p = s.data + l->offset;
+                size_t n = strnlen(reinterpret_cast<const char*>(p), l->size);
+                if (n && !InlineToTable(p, n, "the source's " + where, &text)) return false;
             }
-            out.insert(out.end(), s.data + at, s.data + s.size);
-            converted.push_back(std::move(out));
-            s.data = converted.back().data();
-            s.size = converted.back().size();
-            s.viaXxxx = s.size > 0xFFFF;
-            s.sizeField = s.viaXxxx ? 0 : static_cast<uint16_t>(s.size);
-            any = true;
+            out->assign(4, 0);
+            if (text.empty()) return true;  // ID 0: empty in game, no entry
+            if (text.find('\0') != std::string::npos) return Fail("bad_text", "the source's " + where + " text holds a NUL character");
+            if (UnconfirmedTable(rtype, fs)) {
+                if (!forceMissingText) {
+                    return Fail("unknown_table", where + ": no Bethesda plugin shows which table the game reads it from (the catalog says " +
+                                                     cat.LstringClass(rtype, fs) + "); force to write it there");
+                }
+                Warn(where + ": written to the catalog's table, which no Bethesda plugin confirms (forced)");
+            }
+            uint32_t id;
+            if (!NewStringId(copyLanguage, &id)) return false;
+            PutEntry(copyLanguage, cls, id, text);
+            PutU32(out->data(), id);
+            Changed(FormKey(c->formId()), "string-id", fs, "", JsonText(IdText(id)));
+            return true;
+        });
+    }
+
+    // The tables of a plugin copied from, read once per plugin and language.
+    const StringTables* SourceTables(const Document& src, const std::string& language) {
+        auto& tables = e.sourceStrings_[Lower(src.name()) + "|" + language];
+        if (!tables) {
+            tables = std::make_unique<StringTables>();
+            std::wstring dir = DirOf(src);
+            if (!dir.empty()) tables->Load(dir, BaseOf(src.name()), language);
         }
-        if (!any) return true;
-        auto plain = std::make_shared<Bytes>();
-        EmitBody(parsed.subs, plain.get());
-        c->plain = plain;
-        c->stored = nullptr;
-        c->storedSize = 0;
-        c->owned.reset();
-        return true;
+        return tables.get();
     }
 
     // Whether the two plugins' master lists disagree anywhere.
@@ -2279,27 +3087,30 @@ struct Editor::Impl {
         }
         std::vector<std::string> srcMasters = MastersOf(*src);
         bool localizedSrc = (src->tes4()->flags() & 0x80) != 0;
+        bool force = BoolOr(op, "force", false);
+        forceMissingText = force;
+        std::string language;
+        if (!LanguageOf(op, &language)) return false;
         if (localizedSrc && !e.localized_) {
             // Text comes along as text.
-            std::string language = StrOr(op, "language", "english");
-            std::string base = src->name().substr(0, src->name().find_last_of('.'));
-            auto& tables = e.sourceStrings_[Lower(src->name()) + "|" + language];
-            if (!tables) {
-                tables = std::make_unique<StringTables>();
-                const std::wstring& srcPath = src->path();
-                size_t slash = srcPath.find_last_of(L"\\/");
-                tables->Load(slash == std::wstring::npos ? std::wstring(L".\\") : srcPath.substr(0, slash + 1), base, language);
+            const StringTables* tables = SourceTables(*src, language);
+            if (!tables->anyFound() && !force) {
+                return Fail("strings_missing", src->name() + " is localized and " + doc.name() + " is not, and no " + language +
+                                                   " strings were found beside the source; force to write its text empty");
             }
-            forceMissingText = BoolOr(op, "force", false);
-            if (tables->empty() && !forceMissingText) {
-                return Fail("strings_missing", src->name() + " is localized and " + doc.name() + " is not, and no " + language + " strings were found beside the source; force to write its text empty");
+            inlineFrom = tables;
+        } else if (e.localized_) {
+            // Text gets new IDs in this plugin's tables.
+            if (localizedSrc) {
+                fromTables = SourceTables(*src, language);
+                if (!fromTables->anyFound() && !force) {
+                    return Fail("strings_missing", src->name() + " is localized and no " + language + " strings were found beside it; force to write its text empty");
+                }
             }
-            inlineFrom = tables.get();
-        } else if (!localizedSrc && e.localized_) {
-            if (!BoolOr(op, "force", false)) {
-                return Fail("localized_mismatch", doc.name() + " is localized and the source is not: its text cannot become string IDs here; force to keep inline text under the flag");
-            }
-            Warn("inline text under the localized flag: the record's text fields will not read correctly");
+            if (!CheckTablesForWrite(language)) return false;
+            NoteWrites(language);
+            localizeInto = true;
+            copyLanguage = language;
         }
         // The form is named as the source names it.
         uint32_t stored = 0;
@@ -3426,6 +4237,9 @@ struct Editor::Impl {
     bool Dispatch(const Value& op) {
         if (op.kind() != Value::Kind::Map) return Fail("bad_op", "an op is a JSON object");
         const std::string& name = StrOr(op, "op", "");
+        if (!DamageGate(op, name)) return false;
+        if (name == "localize") return OpLocalize(op);
+        if (name == "delocalize") return OpDelocalize(op);
         if (name == "set") return OpSet(op);
         if (name == "add-sub") return OpAddSub(op);
         if (name == "remove-sub") return OpRemoveSub(op);
@@ -3514,6 +4328,7 @@ void Editor::LoadHeaderFacts() {
 
 OpResult Editor::Apply(const Value& op) {
     NodePtr before = doc_->rootPtr();
+    StringsState stringsBefore = strings_;
     Impl impl(*this);
     bool ok = false;
     try {
@@ -3524,12 +4339,13 @@ OpResult Editor::Apply(const Value& op) {
     impl.res.ok = ok;
     if (!ok) {
         doc_->SetRoot(before);  // nothing happened
+        strings_ = stringsBefore;
         LoadHeaderFacts();
         impl.res.changes.clear();
         return impl.res;
     }
-    if (doc_->rootPtr() != before) {
-        undo_.push_back(before);
+    if (doc_->rootPtr() != before || !impl.writable_.empty()) {
+        undo_.push_back({before, stringsBefore});
         redo_.clear();
     }
     return impl.res;
@@ -3537,8 +4353,9 @@ OpResult Editor::Apply(const Value& op) {
 
 bool Editor::Undo() {
     if (undo_.empty()) return false;
-    redo_.push_back(doc_->rootPtr());
-    doc_->SetRoot(undo_.back());
+    redo_.push_back({doc_->rootPtr(), strings_});
+    doc_->SetRoot(undo_.back().root);
+    strings_ = undo_.back().strings;
     undo_.pop_back();
     LoadHeaderFacts();
     return true;
@@ -3546,11 +4363,22 @@ bool Editor::Undo() {
 
 bool Editor::Redo() {
     if (redo_.empty()) return false;
-    undo_.push_back(doc_->rootPtr());
-    doc_->SetRoot(redo_.back());
+    undo_.push_back({doc_->rootPtr(), strings_});
+    doc_->SetRoot(redo_.back().root);
+    strings_ = redo_.back().strings;
     redo_.pop_back();
     LoadHeaderFacts();
     return true;
+}
+
+bool Editor::Dirty() const {
+    if (doc_->rootPtr() != original_) return true;
+    for (const auto& [lang, t] : strings_) {
+        if (!t->changed) continue;
+        auto it = savedStrings_.find(lang);
+        if (it == savedStrings_.end() || it->second != t) return true;
+    }
+    return false;
 }
 
 OpResult Editor::Describe(const std::string& form, std::string* json) {
@@ -3592,6 +4420,18 @@ OpResult Editor::Describe(const std::string& form, std::string* json) {
             lv.Set("value", l.value);
             if (l.bound) lv.Set("bound", Value::Bool(true));
             if (l.pattern && LeafIsFormId(*l.pattern)) lv.Set("formid", Value::Bool(true));
+            if (localized_ && l.pattern && LeafTypeName(*l.pattern) == "lstring" && l.size == 4 && b.subs[i].size == 4) {
+                // The text the ID reads in the plugin's english tables.
+                int c = StringsClassIndex(data_->catalog->LstringClass(rt, SigText(b.subs[i].sig)));
+                const LanguageTables& t = impl.Tables("english");
+                uint32_t id = U32(b.subs[i].data);
+                if (c >= 0 && id) {
+                    auto it = t.raw[c].find(id);
+                    if (it != t.raw[c].end() && !t.found[c].conflicts.count(id)) {
+                        lv.Set("text", Value::Str(TextToUtf8(reinterpret_cast<const uint8_t*>(it->second.data()), it->second.size())));
+                    }
+                }
+            }
             leaves.Items().push_back(std::move(lv));
         }
         s.Set("values", std::move(leaves));
@@ -3721,6 +4561,64 @@ bool Editor::Save(const std::wstring& path, const SaveOptions& opt, std::string*
             }
         }
     }
+    // The string tables an op changed go beside the output, under the same rules.
+    struct TableOut {
+        std::wstring path;
+        Bytes bytes;
+    };
+    std::vector<TableOut> tables;
+    for (const std::wstring& tp : TableOutputs(path)) tables.push_back({tp, {}});
+    if (!tables.empty()) {
+        std::wstring stringsDir = folder + L"\\Strings";
+        // Another plugin of the same base name in the folder reads the same tables.
+        std::wstring name = full.substr(slash + 1);
+        std::wstring base = name.substr(0, name.find_last_of(L'.'));
+        for (const wchar_t* ext : {L".esm", L".esp", L".esl"}) {
+            std::wstring sibling = folder + L"\\" + base + ext;
+            std::wstring a = sibling, b = full;
+            for (auto& ch : a) ch = towlower(ch);
+            for (auto& ch : b) ch = towlower(ch);
+            if (a != b && GetFileAttributesW(sibling.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                *error = "refused: another plugin of the same name (" + doc_->name().substr(0, doc_->name().find_last_of('.')) +
+                         " with another extension) is in the output folder and would read these string tables";
+                return false;
+            }
+        }
+        size_t k = 0;
+        for (const auto& [lang, t] : strings_) {
+            if (!t->changed) continue;
+            for (int c = 0; c < 3; ++c, ++k) {
+                TableOut& o = tables[k];
+                // A table no op changed is copied as it was read; a changed one is written whole.
+                if (t->found[c].found && t->found[c].damage.empty() && t->raw[c] == t->found[c].raw) o.bytes = t->found[c].bytes;
+                else o.bytes = WriteStringFile(c, t->raw[c]);
+                BY_HANDLE_FILE_INFORMATION ti{};
+                if (FileIdOf(o.path, &ti)) {
+                    if (!opt.overwrite) {
+                        *error = "refused: a string table exists at the output (overwrite to replace it)";
+                        return false;
+                    }
+                    // Never the tables read, or a hard link of them.
+                    for (const auto& [lang2, t2] : strings_) {
+                        for (int c2 = 0; c2 < 3; ++c2) {
+                            BY_HANDLE_FILE_INFORMATION in{};
+                            if (t2->found[c2].found && !t2->found[c2].inBsa && FileIdOf(t2->found[c2].path, &in) &&
+                                in.dwVolumeSerialNumber == ti.dwVolumeSerialNumber && in.nFileIndexHigh == ti.nFileIndexHigh &&
+                                in.nFileIndexLow == ti.nFileIndexLow) {
+                                *error = "refused: a string table at the output is one the plugin was read with (or a hard link of it)";
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (InGameData(stringsDir) || InGameData(FinalPath(folder))) {
+            *error = "refused: never writes into a Skyrim Special Edition\\Data folder";
+            return false;
+        }
+        CreateDirectoryW(stringsDir.c_str(), nullptr);
+    }
     Bytes bytes;
     if (!doc_->Serialize(&bytes, {}, error)) return false;
     // It must read back before it replaces anything.
@@ -3729,29 +4627,73 @@ bool Editor::Save(const std::wstring& path, const SaveOptions& opt, std::string*
         *error = "internal: the result does not read back: " + reread;
         return false;
     }
-    std::wstring temp = full + L".skqeedit.tmp";
-    {
+    auto writeTemp = [&](const std::wstring& temp, const Bytes& b) {
         std::ofstream f(temp.c_str(), std::ios::binary | std::ios::trunc);
         if (!f) {
             *error = "cannot create the output file";
             return false;
         }
-        f.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        f.write(reinterpret_cast<const char*>(b.data()), static_cast<std::streamsize>(b.size()));
         f.flush();
         if (!f) {
             *error = "write failed";
             return false;
         }
+        return true;
+    };
+    std::wstring temp = full + L".skqeedit.tmp";
+    std::vector<std::wstring> temps;
+    auto dropTemps = [&] {
+        for (const auto& t : temps) DeleteFileW(t.c_str());
+    };
+    for (const TableOut& t : tables) {
+        temps.push_back(t.path + L".skqeedit.tmp");
+        if (!writeTemp(temps.back(), t.bytes)) {
+            dropTemps();
+            return false;
+        }
     }
-    // A rename, never a write into the old file: a hard link (Vortex) is
-    // replaced here rather than written through into Data.
+    temps.push_back(temp);
+    if (!writeTemp(temp, bytes)) {
+        dropTemps();
+        return false;
+    }
+    // Renames, never a write into an old file: a hard link (Vortex) is
+    // replaced here rather than written through into Data. The tables first,
+    // then the plugin.
+    for (size_t i = 0; i < tables.size(); ++i) {
+        if (!MoveFileExW(temps[i].c_str(), tables[i].path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            *error = "cannot rename a string table into place (error " + std::to_string(GetLastError()) + ")";
+            dropTemps();
+            return false;
+        }
+    }
     if (!MoveFileExW(temp.c_str(), full.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
         *error = "cannot rename the output into place (error " + std::to_string(GetLastError()) + ")";
         DeleteFileW(temp.c_str());
         return false;
     }
     original_ = doc_->rootPtr();
+    savedStrings_ = strings_;
     return true;
+}
+
+std::vector<std::wstring> Editor::TableOutputs(const std::wstring& path) const {
+    std::vector<std::wstring> out;
+    std::wstring full = FullPath(path);
+    size_t slash = full.find_last_of(L"\\/");
+    std::wstring folder = slash == std::wstring::npos ? L"." : full.substr(0, slash);
+    std::wstring name = slash == std::wstring::npos ? full : full.substr(slash + 1);
+    std::wstring base = name.substr(0, name.find_last_of(L'.'));
+    for (const auto& [lang, t] : strings_) {
+        if (!t->changed) continue;
+        for (int c = 0; c < 3; ++c) {
+            std::wstring l(lang.begin(), lang.end()), ext;
+            for (const char* p = StringsExt(c); *p; ++p) ext.push_back(static_cast<wchar_t>(*p));
+            out.push_back(folder + L"\\Strings\\" + base + L"_" + l + L"." + ext);
+        }
+    }
+    return out;
 }
 
 namespace {
@@ -3833,6 +4775,22 @@ SelfCheck RunSelfCheck(const std::wstring& path, const PatternCatalog& cat) {
         return c;
     }
     bool localized = (doc->tes4()->flags() & 0x80) != 0;
+    // A localized plugin's text is checked against its english tables.
+    StringTables tables;
+    c.localized = localized;
+    if (localized) {
+        size_t slash = path.find_last_of(L"\\/");
+        std::wstring dir = slash == std::wstring::npos ? std::wstring(L".\\") : path.substr(0, slash + 1);
+        tables.Load(dir, doc->name().substr(0, doc->name().find_last_of('.')), "english");
+        if (!tables.anyFound()) c.tableProblem = "no english string tables found";
+        for (int k = 0; k < 3; ++k) {
+            const StringFile& f = tables.file(k);
+            std::string problem;
+            if (!f.damage.empty()) problem = f.Where() + " is damaged: " + f.damage;
+            else if (!f.conflicts.empty()) problem = f.Where() + " lists " + std::to_string(f.conflicts.size()) + " ID(s) twice with different text";
+            if (!problem.empty()) c.tableProblem += (c.tableProblem.empty() ? "" : "; ") + problem;
+        }
+    }
     int lastRank = -1;
     for (size_t i = 1; i < doc->root().children.size(); ++i) {
         const Node& g = *doc->root().children[i];
@@ -3862,6 +4820,39 @@ SelfCheck RunSelfCheck(const std::wstring& path, const PatternCatalog& cat) {
             ParsedBody parsed = ParseBody(body, size);
             std::string rt = SigText(child->sig());
             auto traces = TraceSubs(rt, child->formVersion(), localized, parsed.subs, cat);
+            if (localized && cat.HasLstrings(rt)) {
+                // Under the flag every text field is a 4-byte ID with text in its own table.
+                for (size_t i = 0; i < parsed.subs.size(); ++i) {
+                    std::string fs = SigText(parsed.subs[i].sig);
+                    std::string cls = cat.LstringClass(rt, fs);
+                    if (cls.empty()) continue;
+                    const TraceLeaf* leaf = nullptr;
+                    for (const TraceLeaf& l : traces[i].leaves)
+                        if (l.pattern && LeafTypeName(*l.pattern) == "lstring") leaf = &l;
+                    if (!leaf && (traces[i].decoded || !traces[i].hasPattern)) continue;
+                    ++c.lstrings;
+                    char where[64];
+                    snprintf(where, sizeof(where), "%08X %s.%s", child->formId(), rt.c_str(), fs.c_str());
+                    if (!leaf || parsed.subs[i].size != 4) {
+                        ++c.lstringWrongSize;
+                        if (c.firstLstring.empty()) c.firstLstring = std::string(where) + " is " + std::to_string(parsed.subs[i].size) + " byte(s), not a 4-byte string ID";
+                        continue;
+                    }
+                    uint32_t id = U32(parsed.subs[i].data);
+                    if (!id || tables.Find(id, cls)) continue;
+                    ++c.lstringDangling;
+                    bool text = true;
+                    for (int k = 0; k < 4; ++k) {
+                        uint8_t b = parsed.subs[i].data[k];
+                        text = text && b >= 0x20 && b <= 0x7E;
+                    }
+                    if (text) ++c.lstringLooksText;
+                    if (c.firstLstring.empty() || (text && c.lstringLooksText == 1 && c.lstringWrongSize == 0)) {
+                        c.firstLstring = std::string(where) + " string ID " + std::to_string(id) + " has no text in its table" +
+                                         (text ? " (its bytes are text: \"" + std::string(reinterpret_cast<const char*>(parsed.subs[i].data), 4) + "\")" : "");
+                    }
+                }
+            }
             DecodeContext ctx;
             ctx.rt = rt;
             ctx.formVersion = child->formVersion();
@@ -3975,6 +4966,24 @@ const char* OpHelp() {
       row whose layout is in question; force accepts these.
   {"op":"set","form":F,"field":"DATA","raw":"0A0B..."}
       A whole subrecord's bytes; the catalog is not involved.
+  {"op":"set","form":F,"field":"FULL","value":"Name"[,"language":"english"][,"string_id":"new"|"keep"]}
+      Text in a localized plugin (TES4 flag 0x80) goes into its string tables
+      (Strings\<plugin>_<language>.STRINGS / .DLSTRINGS / .ILSTRINGS, the table
+      the catalog names for the field, read loose, else from <plugin>.bsa or
+      Skyrim - Interface.bsa). A field whose ID no other field holds has its
+      entry changed in place; a field with no ID, ID 0, an ID with no text, or
+      an ID other fields share (they keep the old text) gets a new ID: one
+      above the highest in the language's three tables and in the records.
+      string_id "new" always takes a new ID, "keep" changes a shared entry for
+      every field holding it. Save writes the language's three tables, every
+      other entry as it was, beside the output in its Strings folder, named
+      after the output; other languages are left alone (a warning names them).
+      Refused: empty text (give 0 for ID 0, or remove-sub), no tables found
+      while the plugin holds string IDs, a damaged table, an ID listed twice
+      with different text, fields whose table no Bethesda plugin confirms
+      (ALCH/APPA/BPTD/CLAS DESC, AMMO ONAM, MSTT/SOPM FULL) unless force.
+      A number or "[LSTRING:0x..]" sets the ID itself: refused unless it has
+      text in the field's own table (force to write it anyway); 0 is empty.
   {"op":"add-sub","form":F,"sig":"FULL","value":"Name"}   or "raw":"hex"
   {"op":"add-sub","form":F,"sig":"QNAM","value":{"Red":198,"Green":176,"Blue":168}}
       A structure from named values: the smallest layout that has them all,
@@ -3996,6 +5005,12 @@ const char* OpHelp() {
       plugins' master lists agree; FormIDs remapped where they don't; masters
       added as needed, placed as add-master places them, from the files in
       data (or --data), else in the source's folder.
+      Text: from a localized source into a plain plugin it is written inline,
+      read from the source's tables in the field's own table (a missing or
+      damaged entry refuses; force writes it empty). Into a localized plugin
+      each text field gets a new ID in this plugin's tables holding the
+      source's text (from its tables, or its inline text); ID 0 stays 0.
+      "language" picks the tables (default english).
   {"op":"delete-record","form":F[,"withChildren":true]}
       A form this plugin owns goes away. An override stays, marked deleted, in
       the shape the Creation Kit writes.
@@ -4019,13 +5034,33 @@ const char* OpHelp() {
       Every master nothing points at is removed and the
       indexes above it move down. Values that look like FormIDs of this plugin
       the catalog doesn't mark refuse it unless force.
+  {"op":"localize"[,"language":"english"][,"force":true]}
+      Sets the localized flag: every text field the catalog marks gets its own
+      new ID (from 1, file order; empty text is ID 0) and its text goes into
+      the table the catalog names, UTF-8 (Windows-1252 text converted). EDID,
+      scripts, condition strings and the header's author and description stay
+      inline. The three tables are written on save. Refused: already
+      localized, loose tables of this plugin already there, text starting with
+      an <ID=..> tag, bytes that are neither UTF-8 nor Windows-1252, fields
+      whose table no Bethesda plugin confirms (force). INTV is not changed.
+  {"op":"delocalize"[,"language":"english"][,"force":true]}
+      Clears the flag: every text field's ID becomes its text inline, the
+      table's bytes as they are; ID 0 becomes empty text (one 00 byte). All or
+      nothing: an ID with no text in its own table refuses it and names the
+      fields (force writes them empty). The tables on disk are not touched;
+      INTV is not changed.
+  A localized plugin with text where an ID belongs (a subrecord not 4 bytes,
+  or 4 bytes of text that are no ID of its table: what a Creation Kit save of a
+  localized plugin leaves) refuses every op; force lets an op that touches no
+  text through. skqeedit selfcheck reports it.
   {"op":"set-flags","form":F,"set":"0x400","clear":"0x0"}
   {"op":"set-form-version","form":F,"version":43}
       The record header's form version only, for tests; the body is not converted.
   {"op":"set-header","author":"..","description":"..","version":1.71,"esm":true,"esl":true}
       esm/esl: true sets the flag, false clears it. esl:true is refused while an
       object ID is past 0xFFF (compact first), or below 0x800 with HEDR 1.70
-      (give version 1.71 in the same op). The localized flag is not changed here.
+      (give version 1.71 in the same op). The localized flag is not changed here:
+      localize and delocalize change it with the text.
   {"op":"apply-map","map":"X.esp.json"[,"target":"X.esp"][,"target_file":"<path>"]
                       [,"force-identity":true][,"force-possible":true]}
       A FormID map document (.json or .csv: old_id,new_id per record, from a
