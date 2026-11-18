@@ -1436,6 +1436,136 @@ void TestApplyMapCli() {
     std::filesystem::remove_all(temp, ec);
 }
 
+// A plugin Test.esp, HEDR 1.70, master Skyrim.esm, with these records in one KYWD group.
+Bytes KywdTarget(std::initializer_list<std::pair<uint32_t, const char*>> recs) {
+    Bytes body;
+    for (const auto& [id, edid] : recs) body = Join({body, Rec("KYWD", 0, id, Join({Sub("EDID", Str(edid)), Sub("CNAM", Bytes{0, 0, 0, 0})}))});
+    Bytes tes4 = Join({Sub("HEDR", Hedr(1.70f, static_cast<uint32_t>(recs.size() + 1), 0x6000)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0)),
+                       Sub("INTV", Bytes{1, 0, 0, 0})});
+    return Join({Rec("TES4", 0, 0, tes4), Group(Label("KYWD"), 0, body)});
+}
+
+// Area E follow-ups: editor IDs in map documents (UTF-8), duplicate FormIDs, injected records named with the record
+// the map puts on their ID, and an edited compacted copy of the target.
+void TestEslFixes2() {
+    auto temp = std::filesystem::temp_directory_path() / L"skqeedit_eslfixes2";
+    std::error_code ec;
+    std::filesystem::remove_all(temp, ec);
+    std::filesystem::create_directories(temp);
+    std::string err;
+    // B2: an editor ID with a Windows-1252 byte (0xE9) is UTF-8 in the map and in its documents (JSON and CSV), and an
+    // older document holding the raw byte reads as UTF-8 too.
+    {
+        Fixture f(KywdTarget({{0x01005000, "Caf\xE9"}, {0x01005001, "Plain"}}));
+        OpResult r = f.ed->Apply(Op(R"({"op":"compact-light"})"));
+        CHECK(r.ok && r.mapApplied);
+        if (r.mapApplied) {
+            const auto& rows = r.mapApplied->source.rows;
+            CHECK(rows.size() == 2 && rows[0].editorId == "Caf\xC3\xA9");
+            CHECK(WriteMapDocument((temp / L"utf8").wstring(), r.mapApplied->source, &err));
+            for (const wchar_t* ext : {L"utf8.json", L"utf8.csv"}) {
+                Bytes b = ReadBytes(temp / ext);
+                CHECK(!b.empty() && IsValidUtf8(b.data(), b.size()));
+                std::string s(b.begin(), b.end());
+                CHECK(s.find("Caf\xC3\xA9") != std::string::npos);
+                MapDocument back;
+                CHECK(ReadMapDocument((temp / ext).wstring(), &back, &err) && back.rows.size() == 2 && back.rows[0].editorId == "Caf\xC3\xA9");
+            }
+        }
+        WriteText(temp / L"raw.csv", "# plugin: Test.esp\nold_id,new_id,type,editor_id,how\n005000,000800,KYWD,Caf\xE9,test\n");
+        MapDocument raw;
+        CHECK(ReadMapDocument((temp / L"raw.csv").wstring(), &raw, &err) && raw.rows.size() == 1 && raw.rows[0].editorId == "Caf\xC3\xA9");
+    }
+    // B7: two records with one FormID: compact-light and apply-map refuse the plugin, nothing changes.
+    {
+        Bytes in = KywdTarget({{0x01005000, "A"}, {0x01005000, "B"}, {0x01005001, "C"}});
+        Fixture f(in);
+        OpResult r = f.ed->Apply(Op(R"({"op":"compact-light"})"));
+        CHECK(!r.ok && r.code == "duplicate_formids" && r.message.find("005000") != std::string::npos);
+        CHECK(Same(f.Out(), in));
+        WriteText(temp / L"dup.csv", "# plugin: Test.esp\nold_id,new_id\n005000,000800\n005001,000801\n");
+        Fixture g(in);
+        r = g.ed->Apply(Op(MapOp(temp / L"dup.csv").c_str()));
+        CHECK(!r.ok && r.code == "duplicate_formids");
+        CHECK(Same(g.Out(), in));
+    }
+    // B5: an injected record on an ID the map gives another record is named with that record.
+    {
+        WriteText(temp / L"inj.csv", "# plugin: Test.esp\nold_id,new_id,type,editor_id,how\n005000,000800,KYWD,R5000,test\n");
+        Bytes tes4 = Join({Sub("HEDR", Hedr(1.71f, 2, 0x801)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0)), Sub("MAST", Str("Test.esp")),
+                           Sub("DATA", Bytes(8, 0)), Sub("INTV", Bytes{1, 0, 0, 0})});
+        Bytes dep = Join({Rec("TES4", 0, 0, tes4), Group(Label("KYWD"), 0, Rec("KYWD", 0, 0x01000800, Join({Sub("EDID", Str("Inj800")), Sub("CNAM", Bytes{0, 0, 0, 0})})))});
+        Fixture f(dep, "Dep.esp");
+        OpResult r = f.ed->Apply(Op(MapOp(temp / L"inj.csv").c_str()));
+        CHECK(!r.ok && r.code == "injected_records");
+        CHECK(r.possibleMisses.size() == 1 && r.possibleMisses[0].find("Inj800") != std::string::npos &&
+              r.possibleMisses[0].find("KYWD R5000") != std::string::npos && r.possibleMisses[0].find("005000") != std::string::npos);
+        CHECK(r.message.find("000800") != std::string::npos && r.message.find("R5000") != std::string::npos);
+    }
+    // B6: the user's target is not the compacted copy by CRC32 but holds every renumbered record at its new ID (an
+    // edited compacted copy: a record added): applied, with a warning that names the difference.
+    {
+        WriteText(temp / L"tm.json",
+                  R"({"plugin":"Test.esp","original":{"crc32":"11111111"},"compacted":{"crc32":"22222222"},"map":[)"
+                  R"({"old_id":"005000","new_id":"000800","type":"KYWD","editor_id":"A"},{"old_id":"005001","new_id":"000801","type":"KYWD","editor_id":"B"}]})");
+        WriteBytes(temp / L"Test.esp", KywdTarget({{0x01000800, "A"}, {0x01000801, "B"}, {0x01000900, "Extra"}}));
+        Bytes tes4 = Join({Sub("HEDR", Hedr(1.71f, 2, 0x801)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0)), Sub("MAST", Str("Test.esp")),
+                           Sub("DATA", Bytes(8, 0)), Sub("INTV", Bytes{1, 0, 0, 0})});
+        Bytes dep = Join({Rec("TES4", 0, 0, tes4), Group(Label("WEAP"), 0, Rec("WEAP", 0, 0x02000800, Weap("Mine", {0x01005000})))});
+        Fixture f(dep, "Dep.esp");
+        OpResult r = f.ed->Apply(Op(MapOp(temp / L"tm.json", (R"(,"target_file":")" + JsonPath(temp / L"Test.esp") + "\"").c_str()).c_str()));
+        CHECK(r.ok);
+        CHECK(HasText(r.warnings, "not the compacted copy") && HasText(r.warnings, "000900"));
+    }
+    std::filesystem::remove_all(temp, ec);
+}
+
+// Area E follow-ups through skqeedit.exe: compact-light --dependents with --force-possible reaches the dependents (no
+// torn pair), --force alone writes nothing; --accept-injections finds the injections the same run reports.
+void TestEslFixes2Cli() {
+    auto temp = std::filesystem::temp_directory_path() / L"skqeedit_eslfixes2_cli";
+    std::error_code ec;
+    std::filesystem::remove_all(temp, ec);
+    auto data = temp / L"Data";
+    std::filesystem::create_directories(data);
+    WriteBytes(data / L"Test.esp", KywdTarget({{0x01005000, "K"}}));
+    // B3: Dep.esp points at 005000 from a keyword and from a value the catalog marks no FormID (a stray ZZZZ).
+    WriteBytes(data / L"Dep.esp", MapDependent(Rec("WEAP", 0, 0x02000800, Weap("Mine", {0x01005000}, Sub("ZZZZ", Bytes{0x00, 0x50, 0x00, 0x01})))));
+    WriteText(temp / L"lo_b3.txt", "*Test.esp\n*Dep.esp\n");
+    auto run = [&](const wchar_t* lo, const std::filesystem::path& out, const wchar_t* more) {
+        return RunJson(L"compact-light " + Q(data / L"Test.esp") + L" --dependents --load-order " + Q(temp / lo) + L" --data " + Q(data) + L" --out " +
+                       Q(out / L"Test.esp") + L" " + more);
+    };
+    {
+        Value v = run(L"lo_b3.txt", temp / L"out_b3_force", L"--force");
+        CHECK(!OkOf(v));
+        CHECK(FilesIn(temp / L"out_b3_force") == 0);
+        v = run(L"lo_b3.txt", temp / L"out_b3_possible", L"--force-possible");
+        CHECK(OkOf(v));
+        CHECK(std::filesystem::exists(temp / L"out_b3_possible" / L"Test.esp") && std::filesystem::exists(temp / L"out_b3_possible" / L"Dep.esp"));
+    }
+    // B4: Inj.esp injects Test.esp:000800 with the type and editor ID of the record compact-light puts there.
+    std::filesystem::remove(data / L"Dep.esp");
+    {
+        Bytes tes4 = Join({Sub("HEDR", Hedr(1.71f, 2, 0x801)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0)), Sub("MAST", Str("Test.esp")),
+                           Sub("DATA", Bytes(8, 0)), Sub("INTV", Bytes{1, 0, 0, 0})});
+        WriteBytes(data / L"Inj.esp",
+                   Join({Rec("TES4", 0, 0, tes4), Group(Label("KYWD"), 0, Rec("KYWD", 0, 0x01000800, Join({Sub("EDID", Str("K")), Sub("CNAM", Bytes{0, 0, 0, 0})})))}));
+        WriteText(temp / L"lo_b4.txt", "*Test.esp\n*Inj.esp\n");
+        Value v = run(L"lo_b4.txt", temp / L"out_b4_plain", L"");
+        CHECK(OkOf(v));
+        const Value* an = v.Find("anomalous_patches");
+        CHECK(an && an->kind() == Value::Kind::List && an->Items().size() == 1 && StrAt(an->Items()[0], "plugin") == "Inj.esp");
+        v = run(L"lo_b4.txt", temp / L"out_b4_accept", L"--accept-injections Inj.esp");
+        CHECK(OkOf(v));
+        const Value* acc = v.Find("accepted_injections");
+        CHECK(acc && acc->kind() == Value::Kind::List && acc->Items().size() == 1 && StrAt(acc->Items()[0], "old_id") == "000800" &&
+              StrAt(acc->Items()[0], "new_id") == "000FFF");
+        CHECK(std::filesystem::exists(temp / L"out_b4_accept" / L"Inj.esp"));
+    }
+    std::filesystem::remove_all(temp, ec);
+}
+
 void TestMasterOrder() {
     auto temp = std::filesystem::temp_directory_path() / L"skqeedit_order";
     std::filesystem::create_directories(temp);
@@ -1966,6 +2096,8 @@ int wmain(int argc, wchar_t** argv) {
     TestApplyMap();
     TestApplyMapRules();
     TestApplyMapCli();
+    TestEslFixes2();
+    TestEslFixes2Cli();
     TestCompactLight();
     TestCellBlocks();
     TestSortMasters();

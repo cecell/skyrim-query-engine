@@ -56,6 +56,10 @@ void ReadIdentity(const Value* v, FileIdentity* out) {
     if (const Value* x = v->Find("crc32")) out->crc32 = x->AsString();
 }
 
+// An editor ID as a map document holds it: UTF-8. Older documents wrote the plugin's Windows-1252 bytes as they
+// were; those read as Windows-1252.
+std::string EditorIdText(const std::string& s) { return TextToUtf8(reinterpret_cast<const uint8_t*>(s.data()), s.size()); }
+
 std::string Str(const Value& v, const char* key) {
     const Value* x = v.Find(key);
     return x && x->kind() == Value::Kind::String ? x->AsString() : std::string();
@@ -188,7 +192,7 @@ bool ReadCsv(const std::string& text, MapDocument* out, std::string* error) {
             return false;
         }
         if (f.size() > 2) r.type = f[2];
-        if (f.size() > 3) r.editorId = f[3];
+        if (f.size() > 3) r.editorId = EditorIdText(f[3]);
         if (f.size() > 4) r.how = f[4];
         out->rows.push_back(std::move(r));
     }
@@ -224,7 +228,7 @@ bool ReadJson(const std::string& text, MapDocument* out, std::string* error) {
             return false;
         }
         r.type = Str(item, "type");
-        r.editorId = Str(item, "editor_id");
+        r.editorId = EditorIdText(Str(item, "editor_id"));
         r.how = Str(item, "how");
         out->rows.push_back(std::move(r));
     }

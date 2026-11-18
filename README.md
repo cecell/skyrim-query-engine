@@ -419,22 +419,28 @@ in `src/edit/ops.h`, with undo, redo and structured results).
   - A reference to an ID that is only a new ID (`new_id_references`), or to an ID the map doesn't list inside the
     range of its new IDs (`dangling_references`), is refused: once renumbered it would name whatever record the map
     puts there. Outside that range it is a warning (a record this version of the plugin doesn't have).
-  These plugins are anomalous patches, almost always made for another version: left as they were and reported, in
-  the result and in the map document, as patches to replace; with `--dependents` the other plugins are still
+  An injected record on an ID the map gives one of the plugin's records is listed with that record (the two would
+  collide). These plugins are anomalous patches, almost always made for another version: left as they were and
+  reported, in the result and in the map document, as patches to replace; with `--dependents` the other plugins are still
   updated. If you review an injecting patch and decide the injections are valid, `--accept-injections <patch>` (once
   per patch) gives the injected records IDs counting down from 0xFFF, lowest old ID first, provided every one of those
   IDs is free in the renumbered plugin (else nothing is written). They join the map as rows marked `injected by
   <patch>; accepted by the user`, so the patch and everything that points at those records follow the same map; they
   don't count for the plugin's next object ID, and the result and the map document say how many IDs the next object
-  ID has left before it reaches them.
+  ID has left before it reaches them. With `compact-light`, the patch's injections are found against the plugin as
+  it is (what the run without the flag reports), not against the new map.
 - **Which copy:** the plugin itself must be the copy the map was made from (CRC32), else it is refused unless
   `force-identity`; the renumbered copy is left alone. A dependent is checked against your copy of the renumbered
   plugin (`--target-file <file>`, or the one in `--data`): it must be the compacted copy the map names (CRC32), or hold
-  every renumbered record at its new ID with the map's type and editor ID. Compactions of one plugin differ (which
+  every renumbered record at its new ID with the map's type and editor ID (then a warning says it is not the file the
+  map names, and lists the records the map doesn't know: an edited compacted copy). Compactions of one plugin differ (which
   plugins were loaded changes which IDs are free), so a map fits only the compacted file it was made with; a
   mismatch (`target_mismatch`) is refused unless `force-identity`. Values holding a renumbered record's ID where the
   catalog marks no FormID (a field that doesn't belong in that record, or a gap in the catalog: report it) are refused
-  unless `force-possible`. `force` alone means `force-identity` only.
+  unless `force-possible`. `force` alone means `force-identity` only. With `--dependents` the force flags given
+  apply to the plugin and to every dependent alike, so what was checked is what is written.
+- **Duplicate FormIDs are refused:** a plugin with two records of one FormID (`duplicate_formids`) is not renumbered
+  by `apply-map` or `compact-light`: both would take one new ID.
 - **Files named by FormIDs are not renamed:** renumbered NPC_ (FaceGen `.nif`/`.dds` under `facegendata`), INFO (voice
   files under `sound\voice\<plugin>`) and QUST (`seq\<plugin>.seq`) records leave those files on the old IDs. The
   result (`files_to_rename`, a warning) and the map document list them, old and new path; renaming them, and
@@ -452,7 +458,8 @@ in `src/edit/ops.h`, with undo, redo and structured results).
   the size, time and CRC32 of the file before and after, and for each dependent updated its own before and after and
   the part of the map it uses, and the anomalous patches with what they hold. Keep it and publish it with the plugin:
   it is what updates plugins made against the old IDs later. An existing document is added to only when it
-  renumbers the same records to the same IDs; one of another map is refused (move it away, or `--map-doc`).
+  renumbers the same records to the same IDs; one of another map is refused (move it away, or `--map-doc`). Editor
+  IDs are written as UTF-8 (the plugin's Windows-1252 converted); an older document with the raw bytes reads the same.
 - **`add-master`** rewrites every FormID the plugin holds of its own. Values that look
   like FormIDs the catalog doesn't mark are listed in `possibleMisses` and refuse the
   op unless forced.

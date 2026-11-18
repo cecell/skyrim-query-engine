@@ -3,6 +3,7 @@
 #include <windows.h>
 
 #include "plugin.h"
+#include "pattern_value.h"
 
 #include <algorithm>
 #include <atomic>
@@ -2555,7 +2556,8 @@ struct Editor::Impl {
         return true;
     }
 
-    // The editor ID of a record node ("" when it has none or the body can't be read).
+    // The editor ID of a record node as UTF-8 (the plugin's Windows-1252 converted; "" when it has none or the body
+    // can't be read). Map rows and documents hold editor IDs this way.
     static std::string EditorIdOf(const Node& n) {
         Bytes scratch;
         const uint8_t* body;
@@ -2563,7 +2565,7 @@ struct Editor::Impl {
         if (!Document::PlainBody(n, &scratch, &body, &size)) return {};
         ParsedBody parsed = ParseBody(body, size);
         for (const auto& sub : parsed.subs)
-            if (SigIs(sub.sig, "EDID")) return std::string(reinterpret_cast<const char*>(sub.data), strnlen(reinterpret_cast<const char*>(sub.data), sub.size));
+            if (SigIs(sub.sig, "EDID")) return TextToUtf8(sub.data, strnlen(reinterpret_cast<const char*>(sub.data), sub.size));
         return {};
     }
 
@@ -2687,7 +2689,26 @@ struct Editor::Impl {
                     Warn("the map gives no record types and " + target + " (CRC32 " + id.crc32 + ") is not its compacted copy: which copy you have was not checked");
                     return true;
                 }
-                if (!bad) return true;  // a compacted copy numbered as the map says
+                if (!bad && !m.compacted.known) return true;  // numbered as the map says; the map names no file to compare
+                if (!bad) {
+                    // A compacted copy numbered as the map says, edited since (the ESL flag set, records added): fine for
+                    // this plugin, but said, with the records the map doesn't know.
+                    std::set<uint32_t> listed;
+                    for (const auto& r : m.rows) listed.insert(r.placed ? r.newId : r.oldId);
+                    std::vector<std::string> extra;
+                    for (const auto& [fid, f] : facts)
+                        if (!listed.count(fid)) extra.push_back(f.first + " " + Hex6(fid) + (f.second.empty() ? "" : " " + f.second));
+                    std::string list;
+                    for (size_t i = 0; i < extra.size() && i < 10; ++i) list += (i ? ", " : "") + extra[i];
+                    if (extra.size() > 10) list += ", ...";
+                    Warn("your " + target + " (CRC32 " + id.crc32 + ") is not the compacted copy the map names (CRC32 " + m.compacted.crc32 +
+                         "), but holds all " + std::to_string(checked) +
+                         " renumbered records at their new IDs with the map's type and editor ID: taken as that copy, edited since" +
+                         (extra.empty() ? std::string(" (the header, or record contents)")
+                                        : " (" + std::to_string(extra.size()) + " record(s) the map doesn't list: " + list + ")") +
+                         ". If it is another compaction of " + target + ", use the map made with it.");
+                    return true;
+                }
                 why = std::to_string(bad) + " of the map's " + std::to_string(checked) +
                       " renumbered records are not at their new IDs with the map's type and editor ID (first: " + first + ")";
             }
@@ -2728,6 +2749,33 @@ struct Editor::Impl {
         applied->asTarget = Lower(target) == Lower(doc.name());
         if (applied->asTarget) {
             t = self;
+            // Two records with one FormID (a broken plugin): renumbered, both would take one new ID, and nothing that
+            // points at them can tell them apart. Refused.
+            std::unordered_map<uint32_t, std::vector<const Node*>> seenOwn;  // object ID -> its records
+            std::function<void(const Node&)> dupWalk = [&](const Node& n) {
+                for (const auto& c : n.children) {
+                    if (c->isGroup) dupWalk(*c);
+                    else if (!SigIs(c->sig(), "TES4") && c->formId() >> 24 >= self) seenOwn[c->formId() & 0xFFFFFF].push_back(c.get());
+                }
+            };
+            dupWalk(doc.root());
+            std::map<uint32_t, std::string> dupOf;
+            for (const auto& [id, nodes] : seenOwn) {
+                if (nodes.size() < 2) continue;
+                std::string w;
+                for (const Node* x : nodes) {
+                    std::string edid = EditorIdOf(*x);
+                    w += (w.empty() ? "" : ", ") + SigText(x->sig()) + (edid.empty() ? "" : " " + edid);
+                }
+                dupOf[id] = FormKey(self << 24 | id) + " (" + std::to_string(nodes.size()) + " records: " + w + ")";
+            }
+            std::vector<std::string> dups;
+            for (auto& [id, d] : dupOf) dups.push_back(std::move(d));
+            if (!dups.empty()) {
+                res.possibleMisses = dups;
+                return Fail("duplicate_formids", doc.name() + " holds " + std::to_string(dups.size()) + " FormID(s) used by more than one record (first: " + dups[0] +
+                                                     "). Renumbered, they would share one new ID. Remove or renumber the duplicates first; listed in possibleMisses.");
+            }
         } else {
             for (size_t i = 0; i < e.masters_.size(); ++i)
                 if (Lower(e.masters_[i]) == Lower(target)) t = static_cast<uint32_t>(i);
@@ -2854,10 +2902,25 @@ struct Editor::Impl {
             };
             if (!use.injected.empty()) {
                 res.possibleMisses = describe(use.injected);
+                // An injected record on an ID the map gives one of the target's records: both are named.
+                std::map<uint32_t, const MapRow*> rowAtNew;
+                for (const auto& r : m.rows)
+                    if (r.placed && r.newId != r.oldId) rowAtNew[r.newId] = &r;
+                std::string firstClash;
+                for (size_t i = 0; i < use.injected.size(); ++i) {
+                    auto it = rowAtNew.find(use.injected[i].objectId);
+                    if (it == rowAtNew.end()) continue;
+                    const MapRow& row = *it->second;
+                    std::string other = (row.type.empty() ? std::string("record") : row.type) + (row.editorId.empty() ? "" : " " + row.editorId) + " " +
+                                        Hex6(row.oldId) + " -> " + Hex6(row.newId);
+                    res.possibleMisses[i] += " (the map gives this ID to " + target + "'s " + other + ")";
+                    if (firstClash.empty()) firstClash = "; first: " + res.possibleMisses[i];
+                }
                 return Fail("injected_records",
                             doc.name() + " injects " + std::to_string(use.injected.size()) + " record(s) into " + target +
                                 " (records with its index that are none of its records in the map" +
-                                (use.injectedAtNewIds ? ", " + std::to_string(use.injectedAtNewIds) + " of them on IDs the map gives other records" : std::string()) +
+                                (use.injectedAtNewIds ? ", " + std::to_string(use.injectedAtNewIds) + " of them on IDs the map gives other records" + firstClash
+                                                      : std::string()) +
                                 "): an anomalous patch, most likely out of date for this version of " + target +
                                 ", and it should be replaced. It is left as it was; its injected IDs are never kept against the new map. Listed in possibleMisses.");
             }
@@ -3874,6 +3937,8 @@ const char* OpHelp() {
       a map whose map source or row how says "renumber" may go past 0xFFF
       (not on a light plugin). A renumbered interior CELL moves to the block
       and sub-block of its new ID, its child group with it (own and override).
+      A plugin with two records of one FormID is refused (duplicate_formids).
+      Editor IDs in the map and its documents are UTF-8.
       A dependent that injects records into the map's plugin (its index at an ID
       that is no old ID of the map) is an anomalous patch: refused alone, left
       as it was and reported with --dependents (the rest are updated). A record

@@ -863,7 +863,13 @@ int RunOps(const std::wstring& plugin, const std::vector<skqe::Value>& ops, cons
                 fprintf(stderr, "%s: %s\n", want.c_str(), err.c_str());
                 return 2;
             }
-            auto list = InjectedRecordsOf(*doc, m.plugin, m);
+            // compact-light: what the patch injects into the plugin as it is now (as the run without the flag finds
+            // it), not against the map just made, where an injected record that happens to match the record the map
+            // puts on its ID would read as made for a compacted copy.
+            MapDocument against = m;
+            if (firstOp == "compact-light")
+                for (auto& row : against.rows) row.newId = row.oldId;
+            auto list = InjectedRecordsOf(*doc, m.plugin, against);
             if (list.empty()) {
                 fprintf(stderr, "--accept-injections %s: it injects no records into %s\n", want.c_str(), m.plugin.c_str());
                 return 2;
@@ -1039,6 +1045,10 @@ int RunOps(const std::wstring& plugin, const std::vector<skqe::Value>& ops, cons
         depOp.Set("op", skqe::Value::Str("apply-map"));
         depOp.Set("map", skqe::Value::Str(Narrow(t.mapDoc.empty() ? mapPath : t.mapDoc)));
         depOp.Set("target_file", skqe::Value::Str(Narrow(o.out)));
+        // The force flags pass 1 checked the dependents with: pass 2 must apply the same op, or a dependent pass 1
+        // accepted would be refused after the target is written.
+        for (const char* k : {"force", "force-identity", "force-possible"})
+            if (const skqe::Value* f = runOps[0].Find(k)) depOp.Set(k, *f);
         bool first = true;
         for (size_t i = 0; i < deps.size(); ++i) {
             if (skip.count(deps[i])) continue;
