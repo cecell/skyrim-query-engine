@@ -118,8 +118,11 @@ bool EncodeSubrecord(const Pattern& pattern, const Value& value, const DecodeCon
 // {"add":[...],"remove":[...]}, hex for byte runs; any type takes "raw:<hex>"
 // for exact bytes. False with *err when the value does not fit. A FormID is the
 // stored number: resolving Owner.esm:XXXXXX is the caller's.
+// Text keeps the encoding the old text shows (Windows-1252 where every
+// character has a place there, else UTF-8); with utf8Text it is always UTF-8
+// (what the editor writes: the game reads text as UTF-8).
 bool EncodeLeaf(const Pattern& leaf, const Value& input, const uint8_t* cur, size_t curSize, bool localized,
-                std::vector<uint8_t>* out, std::string* err);
+                std::vector<uint8_t>* out, std::string* err, bool utf8Text = false);
 bool LeafIsFormId(const Pattern& leaf);
 bool LeafIsByteRun(const Pattern& leaf);
 // The leaf's type, as the catalog names it: "uint32", "formid", "flags", "bytes"...

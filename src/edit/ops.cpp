@@ -1219,60 +1219,29 @@ struct Editor::Impl {
         w.changed = true;
     }
 
-    // How a table holds text that is not ASCII, read from its entries. Tables differ: the english tables of
-    // Skyrim.esm, Update.esm and Dawnguard.esm hold UTF-8 (all 15 non-ASCII entries), tables saved by the Creation
-    // Kit and by other editors hold Windows-1252 (a 0x92 apostrophe; 61 such tables in the test corpus). A table
-    // whose entries are all ASCII says nothing.
-    enum class TableText { Undecided, Utf8, SingleByte, Mixed };
-    static TableText EncodingOf(const std::map<uint32_t, std::string>& raw) {
-        bool utf8 = false, single = false;
-        for (const auto& en : raw) {
-            const auto* p = reinterpret_cast<const uint8_t*>(en.second.data());
-            if (std::all_of(p, p + en.second.size(), [](uint8_t b) { return b < 0x80; })) continue;
-            (IsValidUtf8(p, en.second.size()) ? utf8 : single) = true;
-        }
-        return utf8 && single ? TableText::Mixed : utf8 ? TableText::Utf8 : single ? TableText::SingleByte : TableText::Undecided;
-    }
-
-    // Text (UTF-8) as the bytes of a new entry in table c of `lang`: in the encoding the table's entries use (its
-    // siblings' when its own are all ASCII; UTF-8 when no table of the language tells). Refused: text the table's
-    // encoding can't hold, and a table that holds both encodings.
+    // Text (UTF-8) as the bytes of a new entry in table c of `lang`: UTF-8, always. The game reads every table, in every
+    // language, as UTF-8 and converts nothing, so text in another code page shows wrong whatever the table already
+    // holds. A table holding entries that are not UTF-8 (the Creation Kit's and other editors' saves hold
+    // Windows-1252) gets a warning with their count, once per table and op; those entries keep their bytes until
+    // convert-text-utf8 converts them.
     bool TextForTable(const std::string& lang, int c, const std::string& text, const std::string& fieldText, std::string* out) {
-        if (std::all_of(text.begin(), text.end(), [](char ch) { return static_cast<unsigned char>(ch) < 0x80; })) {
-            *out = text;
-            return true;
+        *out = text;
+        if (std::all_of(text.begin(), text.end(), [](char ch) { return static_cast<unsigned char>(ch) < 0x80; })) return true;
+        const std::string key = lang + "/" + std::to_string(c);
+        if (std::find(warnedTables_.begin(), warnedTables_.end(), key) != warnedTables_.end()) return true;
+        size_t notUtf8 = 0;
+        for (const auto& en : Tables(lang).raw[c]) {
+            const auto* p = reinterpret_cast<const uint8_t*>(en.second.data());
+            if (!IsValidUtf8(p, en.second.size())) ++notUtf8;
         }
-        const LanguageTables& t = Tables(lang);
-        TableText enc = EncodingOf(t.raw[c]);
-        std::string from = std::string("the ") + lang + " " + StringsExt(c) + " table";
-        if (enc == TableText::Undecided) {
-            for (int k = 0; k < 3; ++k) {
-                if (k == c) continue;
-                TableText other = EncodingOf(t.raw[k]);
-                if (other == TableText::Undecided) continue;
-                enc = enc == TableText::Undecided || enc == other ? other : TableText::Mixed;
-                from = "the other " + lang + " tables";
-            }
-        }
-        if (enc == TableText::Mixed) {
-            return Fail("text_encoding", fieldText + ": " + from + " hold(s) both UTF-8 and single-byte entries, so the encoding of new text "
-                                                     "can't be told; give ASCII text, or a string ID");
-        }
-        if (enc != TableText::SingleByte) {  // UTF-8, or no entry tells (new text as UTF-8)
-            *out = text;
-            return true;
-        }
-        static const char* const kWestern[] = {"english", "french", "german", "italian", "spanish"};
-        if (std::find_if(std::begin(kWestern), std::end(kWestern), [&](const char* l) { return lang == l; }) == std::end(kWestern)) {
-            return Fail("text_encoding", fieldText + ": " + from + " hold(s) single-byte text in a code page not known for " + lang +
-                                             "; give ASCII text, or a string ID");
-        }
-        if (!ToCp1252(text, fieldText, out)) {
-            return Fail("text_encoding", fieldText + ": " + from + " hold(s) Windows-1252 text and a character of this text has no code there; "
-                                                      "give text it can hold, or a string ID");
+        if (notUtf8) {
+            warnedTables_.push_back(key);
+            Warn(fieldText + ": written as UTF-8 into the " + lang + " " + StringsExt(c) + " table, which holds " + std::to_string(notUtf8) +
+                 (notUtf8 == 1 ? " entry that is" : " entries that are") + " not UTF-8 (the game reads them as UTF-8: convert-text-utf8 converts them)");
         }
         return true;
     }
+    std::vector<std::string> warnedTables_;  // tables TextForTable has warned about in this op
 
     // Whether an entry's bytes read as `text` (UTF-8): the table may hold it as UTF-8 or as Windows-1252.
     static bool EntryReads(const std::string& raw, const std::string& text) {
@@ -1750,6 +1719,8 @@ struct Editor::Impl {
         return true;
     }
 
+    uint32_t rewriting_ = 0;  // the stored FormID of the record RewriteAllRecords is at
+
     // Every record of the document with text, rewritten in file order; the tree
     // is rebuilt once. *records: how many changed.
     bool RewriteAllRecords(bool localizedNow, const LeafRewrite& fn, size_t* records) {
@@ -1767,6 +1738,7 @@ struct Editor::Impl {
             if (!LoadBody(*r, &b)) return false;
             std::deque<Bytes> store;
             bool any = false;
+            rewriting_ = r->formId();
             if (!RewriteBody(TypeOf(*r), r->formVersion(), localizedNow, b.subs, store, fn, &any)) return false;
             if (!any) continue;
             replaced[r] = WithBody(*r, b);
@@ -1906,6 +1878,120 @@ struct Editor::Impl {
         return true;
     }
 
+    // convert-text-utf8: existing text that is not UTF-8 rewritten as UTF-8, which is what the game reads (string tables
+    // and inline text alike, in every language). A plain plugin: its text fields inline. A localized plugin: its string
+    // tables (every language found, or "language"), entries keeping their IDs; the three tables of a language are saved
+    // together. ASCII and valid UTF-8 are left as they are. The source code page is Windows-1252 unless "codepage" (all)
+    // or "codepages" ({"polish":1250}, per language) says another. Every converted entry is reported with its bytes
+    // before and after. Bytes the code page leaves undefined refuse the op (bad_text): nothing changes.
+    bool OpConvertTextUtf8(const Value& op) {
+        int64_t defaultCp = 1252;
+        if (const Value* v = op.Find("codepage")) {
+            if (!v->ToInt(&defaultCp) || defaultCp <= 0 || defaultCp > 65535 || defaultCp == 65001) return Fail("bad_op", "codepage is a Windows code page number such as 1252");
+        }
+        std::map<std::string, int64_t> perLanguage;
+        if (const Value* v = op.Find("codepages")) {
+            if (v->kind() != Value::Kind::Map) return Fail("bad_op", "codepages is {\"language\":code page, ..}");
+            for (const auto& m : v->Members()) {
+                int64_t cp;
+                if (!m.second.ToInt(&cp) || cp <= 0 || cp > 65535 || cp == 65001) return Fail("bad_op", "codepages: " + m.first + " needs a code page number");
+                perLanguage[Lower(m.first)] = cp;
+            }
+        }
+        std::string only;
+        if (const Value* v = op.Find("language")) {
+            if (!v->IsString() || v->AsString().empty()) return Fail("bad_op", "language names one language (english, french, ...)");
+            only = Lower(v->AsString());
+        }
+        // One text as UTF-8: ok with *changed false when it is ASCII or UTF-8 already.
+        auto toUtf8 = [&](const uint8_t* p, size_t n, int64_t cp, const std::string& where, std::string* out, bool* changed) {
+            *changed = false;
+            if (std::all_of(p, p + n, [](uint8_t b) { return b < 0x80; }) || IsValidUtf8(p, n)) return true;
+            if (cp == 1252) {
+                for (size_t i = 0; i < n; ++i) {
+                    if (p[i] == 0x81 || p[i] == 0x8D || p[i] == 0x8F || p[i] == 0x90 || p[i] == 0x9D) {
+                        char hex[8];
+                        snprintf(hex, sizeof(hex), "%02X", p[i]);
+                        return Fail("bad_text", where + ": byte " + std::string(hex) + " is no character of Windows-1252; nothing was changed");
+                    }
+                }
+            }
+            const char* s = reinterpret_cast<const char*>(p);
+            int wn = MultiByteToWideChar(static_cast<UINT>(cp), MB_ERR_INVALID_CHARS, s, static_cast<int>(n), nullptr, 0);
+            if (wn <= 0) return Fail("bad_text", where + ": not text in code page " + std::to_string(cp) + "; nothing was changed");
+            std::wstring w(static_cast<size_t>(wn), L'\0');
+            MultiByteToWideChar(static_cast<UINT>(cp), MB_ERR_INVALID_CHARS, s, static_cast<int>(n), w.data(), wn);
+            int un = WideCharToMultiByte(CP_UTF8, 0, w.data(), wn, nullptr, 0, nullptr, nullptr);
+            out->assign(static_cast<size_t>(std::max(un, 0)), '\0');
+            if (un > 0) WideCharToMultiByte(CP_UTF8, 0, w.data(), wn, out->data(), un, nullptr, nullptr);
+            *changed = true;
+            return true;
+        };
+        size_t converted = 0;
+        if (!e.localized_) {
+            if (!only.empty() || !perLanguage.empty()) return Fail("bad_op", doc.name() + " is not localized: its text is inline, in no language's table; give codepage");
+            size_t records = 0;
+            auto fn = [&](const std::string& rt, const SubView& s, const TraceLeaf* leaf, Bytes* out) -> bool {
+                const std::string where = FormKey(rewriting_) + " " + rt + "." + SigText(s.sig);
+                if (!leaf) return true;  // does not decode: left as it is
+                const uint8_t* p = s.data + leaf->offset;
+                size_t n = leaf->size;
+                const bool nul = n > 0 && p[n - 1] == 0;
+                size_t len = strnlen(reinterpret_cast<const char*>(p), n);
+                std::string utf8;
+                bool changed = false;
+                if (!toUtf8(p, len, defaultCp, where, &utf8, &changed)) return false;
+                if (!changed) {
+                    out->assign(p, p + n);
+                    return true;
+                }
+                out->assign(utf8.begin(), utf8.end());
+                if (nul) out->push_back(0);
+                ++converted;
+                Changed(FormKey(rewriting_), "convert-text-utf8", rt + "." + SigText(s.sig), JsonText(HexOf(p, n)),
+                        JsonText(HexOf(out->data(), out->size())));
+                return true;
+            };
+            if (!RewriteAllRecords(false, fn, &records)) return false;
+            if (!converted) Changed(doc.name(), "unchanged", "text", "", "all ASCII or UTF-8");
+            return true;
+        }
+        std::vector<std::string> langs;
+        for (const auto& l : LanguagesFound())
+            if (only.empty() || Lower(l) == only) langs.push_back(l);
+        if (langs.empty()) return Fail("strings_missing", "no " + (only.empty() ? std::string("") : only + " ") + "string tables of " + doc.name() + " were found");
+        // Every entry first (nothing changes when one can't be converted), then the tables.
+        struct Conv {
+            std::string lang;
+            int c;
+            uint32_t id;
+            std::string before, after;
+        };
+        std::vector<Conv> all;
+        for (const auto& lang : langs) {
+            auto pl = perLanguage.find(Lower(lang));
+            const int64_t cp = pl == perLanguage.end() ? defaultCp : pl->second;
+            const LanguageTables& t = Tables(lang);
+            for (int c = 0; c < 3; ++c) {
+                for (const auto& [id, raw] : t.raw[c]) {
+                    std::string utf8;
+                    bool changed = false;
+                    const std::string where = lang + " " + StringsExt(c) + " ID " + std::to_string(id);
+                    if (!toUtf8(reinterpret_cast<const uint8_t*>(raw.data()), raw.size(), cp, where, &utf8, &changed)) return false;
+                    if (changed) all.push_back({lang, c, id, raw, utf8});
+                }
+            }
+        }
+        for (const Conv& v : all) {
+            PutEntry(v.lang, v.c, v.id, v.after);
+            Changed(doc.name(), "convert-text-utf8", v.lang + " " + StringsExt(v.c) + " ID " + std::to_string(v.id),
+                    JsonText(HexOf(reinterpret_cast<const uint8_t*>(v.before.data()), v.before.size())),
+                    JsonText(HexOf(reinterpret_cast<const uint8_t*>(v.after.data()), v.after.size())));
+        }
+        if (all.empty()) Changed(doc.name(), "unchanged", "string tables", "", "all ASCII or UTF-8");
+        return true;
+    }
+
     // delocalize: every text field's ID becomes its text, inline. All or nothing.
     bool OpDelocalize(const Value& op) {
         if (!e.localized_) return Fail("not_localized", doc.name() + " is not localized");
@@ -2035,7 +2121,7 @@ struct Editor::Impl {
         if (!CheckFormTarget(rt, sig, "", *pat, input, *val, BoolOr(op, "force", false))) return false;
         std::string err;
         if (!PatternIsLeaf(*pat)) return Fail("not_a_leaf", rt + "." + SigText(sig) + " has a structure: give raw bytes");
-        if (!EncodeLeaf(*pat, input, nullptr, 0, e.localized_, out, &err)) return Fail("bad_value", err);
+        if (!EncodeLeaf(*pat, input, nullptr, 0, e.localized_, out, &err, true)) return Fail("bad_value", err);
         return true;
     }
 
@@ -2309,7 +2395,7 @@ struct Editor::Impl {
         }
         Bytes encoded;
         std::string err;
-        if (!EncodeLeaf(*leaf->pattern, input, curBytes, leaf->size, e.localized_, &encoded, &err)) {
+        if (!EncodeLeaf(*leaf->pattern, input, curBytes, leaf->size, e.localized_, &encoded, &err, true)) {
             return Fail("bad_value", fieldText + ": " + err);
         }
         if (encoded.size() == leaf->size && (encoded.empty() || std::memcmp(encoded.data(), curBytes, encoded.size()) == 0)) {
@@ -5227,7 +5313,7 @@ struct Editor::Impl {
                 else if (!MissingSourceText(*inlineFrom, where, std::max(StringsClassIndex(cls), 0), id)) return false;
             }
             std::string err;
-            if (!EncodeLeaf(*l->pattern, Value::Str(text), nullptr, 0, false, out, &err)) return Fail("bad_value", err);
+            if (!EncodeLeaf(*l->pattern, Value::Str(text), nullptr, 0, false, out, &err, true)) return Fail("bad_value", err);
             return true;
         });
     }
@@ -7604,6 +7690,7 @@ struct Editor::Impl {
         if (!DamageGate(op, name)) return false;
         if (name == "localize") return OpLocalize(op);
         if (name == "delocalize") return OpDelocalize(op);
+        if (name == "convert-text-utf8") return OpConvertTextUtf8(op);
         if (name == "set") return OpSet(op);
         if (name == "add-sub") return OpAddSub(op);
         if (name == "remove-sub") return OpRemoveSub(op);
@@ -8879,6 +8966,19 @@ const char* OpHelp() {
       nothing: an ID with no text in its own table refuses it and names the
       fields (force writes them empty). The tables on disk are not touched;
       INTV is not changed.
+  {"op":"convert-text-utf8"[,"language":"english"][,"codepage":1252]
+                           [,"codepages":{"polish":1250}]}
+      Existing text that is not UTF-8 rewritten as UTF-8 (the game reads text
+      as UTF-8 in every language): a plain plugin's text fields inline, a
+      localized plugin's string tables (every language found, or language),
+      entries keeping their IDs; the three tables of a language are saved
+      together. ASCII and valid UTF-8 stay as they are. Read as Windows-1252
+      unless codepage (all) or codepages (per language) says another. Every
+      converted text is listed with its bytes before and after. A byte the
+      code page leaves undefined refuses it (bad_text): nothing changes.
+  New text is always written as UTF-8, in tables and inline; text not
+  touched keeps its bytes. A table that holds entries that are not UTF-8
+  gets a warning with their count (convert-text-utf8 converts them).
   A localized plugin with text where an ID belongs (a subrecord not 4 bytes,
   or 4 bytes of text that are no ID of its table: what a Creation Kit save of a
   localized plugin leaves) refuses every op; force lets an op that touches no

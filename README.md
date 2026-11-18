@@ -508,17 +508,23 @@ in `src/edit/ops.h`, with undo, redo and structured results).
   write it to the plugin's string tables, in the table the catalog names for the field
   (`STRINGS`, `DLSTRINGS` or `ILSTRINGS`). An entry no other field shares is changed in
   place; otherwise the field gets a new ID, one above the highest ID in the three tables of
-  every language found. The same text again is "unchanged" (compared as text). New text is
-  written in the encoding the table's entries use: UTF-8 (as Skyrim.esm's english tables)
-  or Windows-1252 (as tables saved by the Creation Kit); a table of ASCII only follows the
-  language's other tables, else UTF-8. Text the table can't hold, or a table holding both
-  encodings, is refused (`text_encoding`). Save writes that language's three tables beside the output, in its
+  every language found. The same text again is "unchanged" (compared as text).
+  Save writes that language's three tables beside the output, in its
   `Strings` folder and named after it, every other entry kept byte for byte; other
   languages, the input's tables and archives are never written. A number (or
   `[LSTRING:0x..]`) sets the ID itself, and must have text in the field's own table.
   Refused rather than guessed: empty text, no tables while the plugin holds string IDs,
   a damaged table, an ID listed twice with different text. `localize` and `delocalize`
   turn a plain plugin's inline text into tables and back, all or nothing.
+- **Text is written as UTF-8.** The game reads string tables and inline text as UTF-8 in every language and converts
+  nothing, so every new text skqeedit writes is UTF-8, in tables and inline. Text an op does not touch keeps its bytes
+  (a table entry, an inline name). A table that holds entries that are not UTF-8 (the Creation Kit's and other
+  editors' saves hold Windows-1252) takes new UTF-8 text with a warning that counts them. `convert-text-utf8`
+  converts what is there: a plain plugin's inline text fields, or a localized plugin's string tables (every language
+  found, or `language`), read as Windows-1252 unless `codepage` (or `codepages` per language, e.g.
+  `{"polish":1250}`) names another; ASCII and UTF-8 are left alone, IDs stay, each converted text is listed with its
+  bytes before and after, and a byte the code page leaves undefined refuses it. Script names, property names and
+  condition strings (`VMAD`, `CIS1`, `CIS2`) are not display text and stay Windows-1252.
 - **Damaged localized plugins:** text written inline under the localized flag (a text
   subrecord that is not a 4-byte ID, or four bytes of text that are no ID of its table)
   is what a Creation Kit save of a localized plugin leaves. `skqeedit selfcheck` reports

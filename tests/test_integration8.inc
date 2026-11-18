@@ -509,7 +509,92 @@ void TestNewPlugin() {
     std::filesystem::remove_all(temp, ec);
 }
 
+// A plain plugin: MISC 000800 FULL `a`, MISC 000801 FULL `b` (bytes as given).
+Bytes PlainTextPlugin(const std::string& a, const std::string& b) {
+    auto misc = [](uint32_t id, const char* edid, const std::string& full) {
+        return Rec("MISC", 0, 0x01000000 | id, Join({Sub("EDID", Str(edid)), Sub("FULL", Join({Bytes(full.begin(), full.end()), Bytes{0}})),
+                                                     Sub("DATA", Bytes{1, 0, 0, 0, 0, 0, 0, 0x3F})}));
+    };
+    return Join({Tes4WithSkyrim(), Group(Label("MISC"), 0, Join({misc(0x800, "A", a), misc(0x801, "B", b)}))});
+}
+
+// New text is UTF-8, inline and in tables (the game reads text as UTF-8 in every language); text not touched keeps
+// its bytes.
+void TestNewTextIsUtf8() {
+    Bytes in = PlainTextPlugin("caf\xE9", "Ring");
+    Fixture f(in);
+    OpResult r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"FULL","value":"café"})"));
+    CHECK(r.ok && r.changes.size() == 1 && r.changes[0].what == "unchanged");  // the same text: bytes kept (Windows-1252)
+    CHECK(Same(f.Out(), in));
+    r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000801","field":"FULL","value":"naïve ’"})"));
+    CHECK(r.ok);
+    CHECK(BytesOf(f.Out(), 0x01000801, "FULL") == Bytes({'n', 'a', 0xC3, 0xAF, 'v', 'e', ' ', 0xE2, 0x80, 0x99, 0}));  // was Windows-1252
+    CHECK(BytesOf(f.Out(), 0x01000800, "FULL") == Bytes({'c', 'a', 'f', 0xE9, 0}));
+}
+
+// convert-text-utf8: inline text and string table entries that are not UTF-8 become UTF-8 (Windows-1252 unless a code
+// page is given); ASCII and UTF-8 are left alone; every conversion is reported with its bytes; IDs stay.
+void TestConvertTextUtf8() {
+    {
+        // Inline: a Windows-1252 name converted, a UTF-8 one left; then nothing left to convert.
+        Fixture f(PlainTextPlugin("caf\xE9", "na\xC3\xAFve"));
+        OpResult r = f.ed->Apply(Op(R"({"op":"convert-text-utf8"})"));
+        CHECK(r.ok);
+        CHECK(r.changes.size() == 1 && r.changes[0].what == "convert-text-utf8" && r.changes[0].before == "\"636166E900\"" &&
+              r.changes[0].after == "\"636166C3A900\"");
+        CHECK(BytesOf(f.Out(), 0x01000800, "FULL") == Bytes({'c', 'a', 'f', 0xC3, 0xA9, 0}));
+        CHECK(BytesOf(f.Out(), 0x01000801, "FULL") == Bytes({'n', 'a', 0xC3, 0xAF, 'v', 'e', 0}));
+        // Read back: the reader shows the same text as before.
+        CHECK(FieldJson(f.Out(), 0x01000800, "FULL").find("caf\xC3\xA9") != std::string::npos);
+        r = f.ed->Apply(Op(R"({"op":"convert-text-utf8"})"));
+        CHECK(r.ok && r.changes.size() == 1 && r.changes[0].what == "unchanged");
+        // Another code page: 1251 C6 is Cyrillic Zhe.
+        Fixture g(PlainTextPlugin("\xC6", "x"));
+        CHECK(g.ed->Apply(Op(R"({"op":"convert-text-utf8","codepage":1251})")).ok);
+        CHECK(BytesOf(g.Out(), 0x01000800, "FULL") == Bytes({0xD0, 0x96, 0}));
+        // A byte Windows-1252 leaves undefined: refused, nothing changes.
+        Bytes bad = PlainTextPlugin("a\x81", "caf\xE9");
+        Fixture h(bad);
+        r = h.ed->Apply(Op(R"({"op":"convert-text-utf8"})"));
+        CHECK(!r.ok && r.code == "bad_text");
+        CHECK(Same(h.Out(), bad));
+    }
+    {
+        // Tables: a Windows-1252 entry, a mixed table (only its non-UTF-8 entry changes), the IDs kept; all three
+        // tables written together; read back as the same text.
+        LocDir d(L"skqeedit_i8_convert");
+        WriteBytes(d.in / L"L.esp", LocPlugin());
+        Bytes dl = Table(1, {{3, "D\xE9sc"}});
+        d.Tables("L", "english", Table(0, {{1, "caf\xE9"}, {2, "Bo\xC3\xB6k"}}), dl, Table(2, {}));
+        FileFixture f(d.in / L"L.esp");
+        OpResult r = f.ed->Apply(Op(R"({"op":"convert-text-utf8"})"));
+        CHECK(r.ok && r.changes.size() == 2);
+        SaveOptions so;
+        std::string why;
+        CHECK(f.ed->Save((d.out / L"L.esp").wstring(), so, &why));
+        CHECK(d.OutTable("L_english.STRINGS") == Table(0, {{1, "caf\xC3\xA9"}, {2, "Bo\xC3\xB6k"}}));
+        CHECK(d.OutTable("L_english.DLSTRINGS") == Table(1, {{3, "D\xC3\xA9sc"}}));
+        CHECK(d.OutHas("L_english.ILSTRINGS"));
+        CHECK(Same(ReadBytes(d.out / L"L.esp"), ReadBytes(d.in / L"L.esp")));  // the plugin's IDs are untouched
+        FileFixture back(d.out / L"L.esp");
+        r = back.ed->Apply(Op(R"({"op":"set","form":"L.esp:000800","field":"FULL","value":"café"})"));
+        CHECK(r.ok && r.changes.size() == 1 && r.changes[0].what == "unchanged");
+    }
+    {
+        // An all-UTF-8 table: unchanged, no table written.
+        LocDir d(L"skqeedit_i8_convert_utf8");
+        WriteBytes(d.in / L"L.esp", LocPlugin());
+        d.Tables("L", "english", Table(0, {{1, "caf\xC3\xA9"}, {2, "Book"}}), Table(1, {{3, "Desc"}}), Table(2, {}));
+        FileFixture f(d.in / L"L.esp");
+        OpResult r = f.ed->Apply(Op(R"({"op":"convert-text-utf8"})"));
+        CHECK(r.ok && r.changes.size() == 1 && r.changes[0].what == "unchanged");
+        CHECK(f.ed->TableOutputs((d.out / L"L.esp").wstring()).empty());
+    }
+}
+
 void RunIntegration8Tests() {
+    TestNewTextIsUtf8();
+    TestConvertTextUtf8();
     TestNewPlugin();
     TestWriteUsesOwnLayout();
     TestLightNextObjectId();
