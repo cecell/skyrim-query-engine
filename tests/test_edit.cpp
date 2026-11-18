@@ -1107,6 +1107,415 @@ void TestDelete() {
     }
 }
 
+// A field's value of a record in serialized bytes, as JSON text ("" when absent).
+std::string FieldJson(const Bytes& bytes, uint32_t id, const char* sig, const char* name = "Test.esp") {
+    std::string err;
+    auto p = Plugin::FromMemory(bytes.data(), bytes.size(), name, g_catalog, &err);
+    if (!p) return "";
+    const Record* r = p->Find(id);
+    if (!r) return "";
+    for (const auto& fd : p->Fields(*r))
+        if (fd.sig == sig) return ListJson(fd.value);
+    return "";
+}
+
+// Group labels from the root down to a record ({type, label} of each group), read from the editor's own tree.
+std::vector<std::pair<uint32_t, uint32_t>> GroupsAbove(const Document& d, uint32_t id) {
+    std::vector<std::pair<uint32_t, uint32_t>> out;
+    const auto* paths = d.Find(id);
+    if (!paths || paths->size() != 1) return out;
+    std::vector<const Node*> chain;
+    d.At((*paths)[0], &chain);
+    for (size_t i = 1; i + 1 < chain.size(); ++i) out.emplace_back(chain[i]->groupType(), chain[i]->groupLabel());
+    return out;
+}
+
+bool HedrCountTrue(const Bytes& out) {
+    std::string err;
+    auto p = Plugin::FromMemory(out.data(), out.size(), "Test.esp", g_catalog, &err);
+    auto d = Document::FromMemory(out.data(), out.size(), "Test.esp", &err);
+    return p && d && p->info().numRecords == d->CountForHedr();
+}
+
+void TestDuplicate() {
+    Bytes in = SamplePlugin();
+    Fixture f(in);
+    // Keeping the editor ID would make two records of one name.
+    OpResult r = f.ed->Apply(Op(R"({"op":"duplicate","form":"Test.esp:000800"})"));
+    CHECK(!r.ok && r.code == "edid_in_use");
+    CHECK(Same(f.Out(), in));
+    r = f.ed->Apply(Op(R"({"op":"duplicate","form":"Test.esp:000800","edid":"testsword"})"));  // case doesn't make it new
+    CHECK(!r.ok && r.code == "edid_in_use");
+    r = f.ed->Apply(Op(R"({"op":"duplicate","form":"Test.esp:000800","edid":"TestSword2"})"));
+    CHECK(r.ok && r.newForm == "Test.esp:000803");
+    Bytes out = f.Out();
+    CHECK(FieldJson(out, 0x01000803, "EDID") == "\"TestSword2\"");
+    CHECK(FieldJson(out, 0x01000803, "KWDA") == FieldJson(out, 0x01000800, "KWDA"));
+    CHECK(FieldJson(out, 0x01000803, "DATA") == FieldJson(out, 0x01000800, "DATA"));
+    {
+        std::string err;
+        auto p = Plugin::FromMemory(out.data(), out.size(), "Test.esp", g_catalog, &err);
+        CHECK(p && p->info().nextObjectId == 0x804);
+        CHECK(p && p->info().overrideCount == 0);
+    }
+    CHECK(GroupsAbove(*f.doc, 0x01000803) == GroupsAbove(*f.doc, 0x01000800));
+    CHECK(HedrCountTrue(out));
+    // The record header (flags, VC bytes, form version) is the original's but for the FormID.
+    {
+        const Node* a = f.doc->At((*f.doc->Find(0x01000800))[0]);
+        const Node* b = f.doc->At((*f.doc->Find(0x01000803))[0]);
+        CHECK(a && b && std::equal(a->header.begin() + 16, a->header.end(), b->header.begin() + 16) && a->flags() == b->flags());
+    }
+    // A reference without an editor ID: same cell, same group kind.
+    r = f.ed->Apply(Op(R"({"op":"duplicate","form":"Test.esp:000802"})"));
+    CHECK(r.ok && r.newForm == "Test.esp:000804");
+    out = f.Out();
+    {
+        std::string err;
+        auto p = Plugin::FromMemory(out.data(), out.size(), "Test.esp", g_catalog, &err);
+        const Record* rec = p ? p->Find(0x01000804) : nullptr;
+        CHECK(rec && rec->parent == 0x01000801);
+    }
+    CHECK(GroupsAbove(*f.doc, 0x01000804) == GroupsAbove(*f.doc, 0x01000802));
+    CHECK(FieldJson(out, 0x01000804, "NAME") == "\"Test.esp:000800\"");  // still the original weapon
+    // An interior cell: the block and sub-block of its new ID, no children.
+    r = f.ed->Apply(Op(R"({"op":"duplicate","form":"Test.esp:000801","edid":"TestCell2"})"));
+    CHECK(r.ok && r.newForm == "Test.esp:000805");
+    {
+        auto g = GroupsAbove(*f.doc, 0x01000805);  // 0x805 = 2053: block 3, sub-block 5
+        CHECK(g.size() == 3 && g[1] == std::make_pair(2u, 3u) && g[2] == std::make_pair(3u, 5u));
+    }
+    out = f.Out();
+    CHECK(HedrCountTrue(out));
+    // An override: a new own record from its body.
+    r = f.ed->Apply(Op(R"({"op":"duplicate","form":"Skyrim.esm:000900","edid":"Ov2"})"));
+    CHECK(r.ok && r.newForm == "Test.esp:000806");
+    CHECK(FieldJson(f.Out(), 0x01000806, "CNAM") == FieldJson(f.Out(), 0x00000900, "CNAM"));
+    // Refusals: a deleted override; objectId in use.
+    r = f.ed->Apply(Op(R"({"op":"delete-record","form":"Skyrim.esm:000900"})"));
+    CHECK(r.ok);
+    r = f.ed->Apply(Op(R"({"op":"duplicate","form":"Skyrim.esm:000900","edid":"Ov3"})"));
+    CHECK(!r.ok && r.code == "deleted_record");
+    r = f.ed->Apply(Op(R"({"op":"duplicate","form":"Test.esp:000802","objectId":"000800"})"));
+    CHECK(!r.ok && r.code == "id_in_use");
+    r = f.ed->Apply(Op(R"({"op":"duplicate","form":"Test.esp:000802","objectId":"000A00"})"));
+    CHECK(r.ok && r.newForm == "Test.esp:000A00");
+
+    // Game settings: a new name with the same type letter.
+    Bytes gmst = Join({Sub("EDID", Str("fTestSetting")), Sub("DATA", Bytes{0, 0, 0x80, 0x3F})});
+    Bytes tes4 = Join({Sub("HEDR", Hedr(1.71f, 2, 0x801)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0))});
+    Bytes gin = Join({Rec("TES4", 0, 0, tes4), Group(Label("GMST"), 0, Rec("GMST", 0, 0x01000800, gmst))});
+    Fixture g(gin);
+    r = g.ed->Apply(Op(R"({"op":"duplicate","form":"Test.esp:000800","edid":""})"));
+    CHECK(!r.ok && r.code == "gmst_edid");
+    r = g.ed->Apply(Op(R"({"op":"duplicate","form":"Test.esp:000800","edid":"iTestSetting2"})"));
+    CHECK(!r.ok && r.code == "gmst_edid");
+    r = g.ed->Apply(Op(R"({"op":"duplicate","form":"Test.esp:000800","edid":"fTestSetting2"})"));
+    CHECK(r.ok);
+    // A light plugin with no room left.
+    Bytes ltes4 = Join({Sub("HEDR", Hedr(1.71f, 2, 0x1000)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0))});
+    Fixture l(Join({Rec("TES4", 0x200, 0, ltes4), Group(Label("GMST"), 0, Rec("GMST", 0, 0x01000FFF, gmst))}));
+    r = l.ed->Apply(Op(R"({"op":"duplicate","form":"Test.esp:000FFF","edid":"fOther"})"));
+    CHECK(!r.ok && r.code == "light_full");
+    // Undo gives the input back, byte for byte.
+    Fixture u(in);
+    r = u.ed->Apply(Op(R"({"op":"duplicate","form":"Test.esp:000802"})"));
+    CHECK(r.ok && u.ed->Undo() && Same(u.Out(), in));
+}
+
+void TestCopyAsNew() {
+    // Source: Skyrim-like, no masters: a compressed NPC_, an interior cell with a reference, a deleted GLOB.
+    Bytes cell = Join({Sub("EDID", Str("SrcCell")), Sub("DATA", Bytes{1, 0})});
+    Bytes refr = Join({Sub("NAME", Bytes{0x00, 0x10, 0x00, 0x00}), Sub("DATA", Bytes(24, 0))});
+    Bytes npcPlain = Join({Sub("EDID", Str("SrcNpc")), Sub("RNAM", Bytes{0x00, 0x10, 0x00, 0x00})});
+    Bytes npcZ;
+    CHECK(ZlibDeflate(npcPlain.data(), npcPlain.size(), &npcZ));
+    Bytes npcBody;
+    U32(&npcBody, static_cast<uint32_t>(npcPlain.size()));
+    npcBody.insert(npcBody.end(), npcZ.begin(), npcZ.end());
+    uint32_t cellId = 0x00002000;
+    Bytes kids = Group(cellId, 6, Group(cellId, 9, Rec("REFR", 0, 0x00002001, refr)));
+    Bytes srcBytes = Join({Rec("TES4", 1, 0, Join({Sub("HEDR", Hedr(0.94f, 9, 0x3000))})),
+                           Group(Label("GLOB"), 0, Rec("GLOB", kFlagDeleted, 0x00002003, Bytes{})),
+                           Group(Label("NPC_"), 0, Rec("NPC_", kFlagCompressed | 0x200000, 0x00002002, npcBody, 43)),
+                           Group(Label("CELL"), 0, Group(0, 2, Group(0, 3, Join({Rec("CELL", 0, cellId, cell), kids}))))});
+    auto temp = std::filesystem::temp_directory_path() / L"skqeedit_tests_cn";
+    std::filesystem::create_directories(temp);
+    auto srcPath = temp / L"Skyrim.esm";
+    {
+        std::ofstream o(srcPath, std::ios::binary);
+        o.write(reinterpret_cast<const char*>(srcBytes.data()), static_cast<std::streamsize>(srcBytes.size()));
+    }
+    std::string from = JsonPath(srcPath);
+    Bytes targetTes4 = Join({Sub("HEDR", Hedr(1.71f, 0, 0x800)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0))});
+    Bytes in = Rec("TES4", 0, 0, targetTes4);
+    {
+        Fixture f(in);
+        auto op = [&](const char* form, const char* extra = "") {
+            return Op((R"({"op":"copy-as-new","from":")" + from + R"(","form":")" + form + "\"" + extra + "}").c_str());
+        };
+        OpResult r = f.ed->Apply(op("Skyrim.esm:002002"));
+        CHECK(r.ok && r.newForm == "Test.esp:000800");
+        CHECK(!r.warnings.empty());  // the editor ID is also the master's record's
+        Bytes out = f.Out();
+        // A new form: no override of the source record; the stored (compressed) bytes kept as they were.
+        CHECK(std::search(out.begin(), out.end(), npcBody.begin(), npcBody.end()) != out.end());
+        CHECK(FieldJson(out, 0x00002002, "EDID").empty());
+        CHECK(FieldJson(out, 0x01000800, "EDID") == "\"SrcNpc\"");
+        CHECK(FieldJson(out, 0x01000800, "RNAM") == "\"Skyrim.esm:001000\"");
+        {
+            std::string err;
+            auto p = Plugin::FromMemory(out.data(), out.size(), "Test.esp", g_catalog, &err);
+            const Record* rec = p ? p->Find(0x01000800) : nullptr;
+            CHECK(rec && rec->flags == (kFlagCompressed | 0x200000) && rec->formVersion == 43);
+            CHECK(p && p->info().nextObjectId == 0x801 && p->info().overrideCount == 0);
+        }
+        CHECK(HedrCountTrue(out));
+        // Its editor ID is now this plugin's.
+        r = f.ed->Apply(op("Skyrim.esm:002002"));
+        CHECK(!r.ok && r.code == "edid_in_use");
+        r = f.ed->Apply(op("Skyrim.esm:002002", R"(,"edid":"SrcNpc2")"));
+        CHECK(r.ok && r.newForm == "Test.esp:000801");
+        CHECK(FieldJson(f.Out(), 0x01000801, "EDID") == "\"SrcNpc2\"");
+        CHECK(FieldJson(f.Out(), 0x01000801, "RNAM") == "\"Skyrim.esm:001000\"");
+        r = f.ed->Apply(op("Skyrim.esm:002002", R"(,"edid":"")"));
+        CHECK(r.ok && FieldJson(f.Out(), 0x01000802, "EDID").empty() && !FieldJson(f.Out(), 0x01000802, "RNAM").empty());
+        // A reference: into an override of its cell, brought along.
+        r = f.ed->Apply(op("Skyrim.esm:002001"));
+        CHECK(r.ok && r.newForm == "Test.esp:000803");
+        out = f.Out();
+        {
+            std::string err;
+            auto p = Plugin::FromMemory(out.data(), out.size(), "Test.esp", g_catalog, &err);
+            CHECK(p && p->Find(0x00002000) != nullptr && p->Find(0x00002001) == nullptr);
+            const Record* rec = p ? p->Find(0x01000803) : nullptr;
+            CHECK(rec && rec->parent == 0x00002000);
+        }
+        auto gr = GroupsAbove(*f.doc, 0x01000803);
+        CHECK(gr.size() == 5 && gr[3] == std::make_pair(6u, 0x00002000u) && gr[4] == std::make_pair(9u, 0x00002000u));
+        CHECK(HedrCountTrue(out));
+        // An interior cell: the override above holds its editor ID; with a new one it gets the block of its new ID.
+        r = f.ed->Apply(op("Skyrim.esm:002000"));
+        CHECK(!r.ok && r.code == "edid_in_use");
+        r = f.ed->Apply(op("Skyrim.esm:002000", R"(,"edid":"NewCell","objectId":"000815")"));
+        CHECK(r.ok && r.newForm == "Test.esp:000815");
+        gr = GroupsAbove(*f.doc, 0x01000815);  // 0x815 = 2069: block 9, sub-block 6
+        CHECK(gr.size() == 3 && gr[1] == std::make_pair(2u, 9u) && gr[2] == std::make_pair(3u, 6u));
+        out = f.Out();
+        {
+            std::string err;
+            auto p = Plugin::FromMemory(out.data(), out.size(), "Test.esp", g_catalog, &err);
+            CHECK(p && p->info().nextObjectId == 0x816);
+        }
+        // Refusals: a deleted source; nothing changes.
+        Bytes before = f.Out();
+        r = f.ed->Apply(op("Skyrim.esm:002003"));
+        CHECK(!r.ok && r.code == "deleted_source");
+        r = f.ed->Apply(op("Skyrim.esm:009999"));
+        CHECK(!r.ok && r.code == "not_found");
+        CHECK(Same(f.Out(), before));
+    }
+    {
+        // A light target whose next ID is past 0xFFF: light_full, as add-record.
+        Bytes lt = Join({Sub("HEDR", Hedr(1.71f, 0, 0x5900)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0))});
+        Fixture f(Rec("TES4", 0x200, 0, lt));
+        OpResult r = f.ed->Apply(Op((R"({"op":"copy-as-new","from":")" + from + R"(","form":"Skyrim.esm:002002"})").c_str()));
+        CHECK(!r.ok && r.code == "light_full");
+        // A target without the source as a master: the source is added only when the body points at its records.
+        Bytes nm = Join({Sub("HEDR", Hedr(1.71f, 0, 0x800)), Sub("MAST", Str("Other.esm")), Sub("DATA", Bytes(8, 0))});
+        WriteStub(temp / L"Other.esm", 1, {});
+        Fixture g(Rec("TES4", 0, 0, nm));
+        r = g.ed->Apply(Op((R"({"op":"copy-as-new","from":")" + from + R"(","form":"Skyrim.esm:002002","edid":"N"})").c_str()));
+        CHECK(r.ok && r.newForm == "Test.esp:000800");  // RNAM points at Skyrim.esm:001000: added, Test.esp stays index 2
+        CHECK(g.ed->masters().size() == 2 && g.ed->masters()[1] == "Skyrim.esm");  // no load order: after Other.esm
+        CHECK(FieldJson(g.Out(), 0x02000800, "RNAM") == "\"Skyrim.esm:001000\"");
+    }
+    std::error_code ec;
+    std::filesystem::remove_all(temp, ec);
+}
+
+void TestChangeFormId() {
+    Bytes in = SamplePlugin();
+    {
+        Fixture f(in);
+        OpResult r = f.ed->Apply(Op(R"({"op":"change-formid","form":"Test.esp:000800","objectId":"000900"})"));
+        CHECK(r.ok && r.newForm == "Test.esp:000900");
+        Bytes out = f.Out();
+        CHECK(FieldJson(out, 0x01000800, "EDID").empty());
+        CHECK(FieldJson(out, 0x01000900, "EDID") == "\"TestSword\"");
+        CHECK(FieldJson(out, 0x01000802, "NAME") == "\"Test.esp:000900\"");  // the reference follows
+        {
+            std::string err;
+            auto p = Plugin::FromMemory(out.data(), out.size(), "Test.esp", g_catalog, &err);
+            CHECK(p && p->info().nextObjectId == 0x901);
+        }
+        CHECK(GroupsAbove(*f.doc, 0x01000900).size() == 1);  // same top group, same place
+        CHECK(r.mapApplied && r.mapApplied->asTarget && r.mapApplied->renumbering == "change-formid");
+        if (r.mapApplied) {
+            const auto& rows = r.mapApplied->source.rows;
+            CHECK(rows.size() == 3);
+            if (rows.size() == 3) {
+                CHECK(rows[0].oldId == 0x800 && rows[0].newId == 0x900 && rows[0].how == "change-formid" && rows[0].type == "WEAP" &&
+                      rows[0].editorId == "TestSword");
+                CHECK(rows[1].oldId == 0x801 && rows[1].newId == 0x801 && rows[1].how == "unchanged");
+            }
+        }
+        // Lower than the next ID: HEDR's next stays.
+        r = f.ed->Apply(Op(R"({"op":"change-formid","form":"Test.esp:000900","objectId":"000850"})"));
+        CHECK(r.ok);
+        {
+            Bytes o2 = f.Out();
+            std::string err;
+            auto p = Plugin::FromMemory(o2.data(), o2.size(), "Test.esp", g_catalog, &err);
+            CHECK(p && p->info().nextObjectId == 0x901);
+            CHECK(FieldJson(o2, 0x01000802, "NAME") == "\"Test.esp:000850\"");
+        }
+        // The same ID: nothing to do, no map.
+        r = f.ed->Apply(Op(R"({"op":"change-formid","form":"Test.esp:000850","objectId":"850"})"));
+        CHECK(r.ok && !r.mapApplied && !r.changes.empty() && r.changes[0].what == "unchanged");
+        // Undo twice: the input again.
+        CHECK(f.ed->Undo() && f.ed->Undo() && Same(f.Out(), in));
+    }
+    {
+        // Refusals.
+        Fixture f(in);
+        OpResult r = f.ed->Apply(Op(R"({"op":"change-formid","form":"Test.esp:000800","objectId":"000801"})"));
+        CHECK(!r.ok && r.code == "id_in_use");
+        r = f.ed->Apply(Op(R"({"op":"change-formid","form":"Skyrim.esm:000900","objectId":"000A00"})"));
+        CHECK(!r.ok && r.code == "not_own");
+        r = f.ed->Apply(Op(R"({"op":"change-formid","form":"Test.esp:000800","objectId":"1000000"})"));
+        CHECK(!r.ok && r.code == "bad_op");
+        r = f.ed->Apply(Op(R"({"op":"change-formid","form":"Test.esp:000800"})"));
+        CHECK(!r.ok && r.code == "bad_op");
+        r = f.ed->Apply(Op(R"({"op":"change-formid","form":"Test.esp:000999","objectId":"000A00"})"));
+        CHECK(!r.ok && r.code == "not_found");
+        CHECK(Same(f.Out(), in));
+        // 1.71 with masters: 0x7FF is allowed.
+        r = f.ed->Apply(Op(R"({"op":"change-formid","form":"Test.esp:000800","objectId":"0007FF"})"));
+        CHECK(r.ok);
+    }
+    {
+        // Light: past 0xFFF refused. HEDR 1.70: below 0x800 refused.
+        Bytes light = in;
+        light[8] |= 0x00;
+        light[9] |= 0x02;  // TES4 flags 0x200
+        Fixture f(light);
+        OpResult r = f.ed->Apply(Op(R"({"op":"change-formid","form":"Test.esp:000800","objectId":"001001"})"));
+        CHECK(!r.ok && r.code == "light_full");
+        r = f.ed->Apply(Op(R"({"op":"change-formid","form":"Test.esp:000800","objectId":"000FFF"})"));
+        CHECK(r.ok);
+        Fixture g(in);
+        CHECK(g.ed->Apply(Op(R"({"op":"set-header","version":1.7})")).ok);
+        r = g.ed->Apply(Op(R"({"op":"change-formid","form":"Test.esp:000800","objectId":"0007FF"})"));
+        CHECK(!r.ok && r.code == "low_id_needs_171");
+    }
+    {
+        // An interior cell: its child group follows (relabelled) into the block of the new ID; the old one goes.
+        Fixture f(in);
+        OpResult r = f.ed->Apply(Op(R"({"op":"change-formid","form":"Test.esp:000801","objectId":"000805"})"));
+        CHECK(r.ok);
+        auto g = GroupsAbove(*f.doc, 0x01000805);
+        CHECK(g.size() == 3 && g[1] == std::make_pair(2u, 3u) && g[2] == std::make_pair(3u, 5u));
+        auto k = GroupsAbove(*f.doc, 0x01000802);
+        CHECK(k.size() == 5 && k[1] == std::make_pair(2u, 3u) && k[3] == std::make_pair(6u, 0x01000805u) && k[4] == std::make_pair(9u, 0x01000805u));
+        Bytes out = f.Out();
+        std::string err;
+        auto p = Plugin::FromMemory(out.data(), out.size(), "Test.esp", g_catalog, &err);
+        const Record* rec = p ? p->Find(0x01000802) : nullptr;
+        CHECK(rec && rec->parent == 0x01000805);
+        auto d = Document::FromMemory(out.data(), out.size(), "Test.esp", &err);
+        CHECK(d && d->root().children.size() == 4);  // TES4, KYWD, WEAP, CELL
+        if (d && d->root().children.size() == 4) CHECK(d->root().children[3]->children.size() == 1);  // the old block is gone
+        CHECK(HedrCountTrue(out));
+    }
+    {
+        // A value holding the old ID where the catalog marks no FormID: refused unless force.
+        Bytes weap = Join({Sub("EDID", Str("W")), Sub("DATA", Bytes{0x00, 0x08, 0x00, 0x01, 0, 0, 0x40, 0x40, 7, 0})});
+        Bytes tes4 = Join({Sub("HEDR", Hedr(1.71f, 2, 0x801)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0))});
+        Bytes b = Join({Rec("TES4", 0, 0, tes4), Group(Label("WEAP"), 0, Rec("WEAP", 0, 0x01000800, weap))});
+        Fixture f(b);
+        OpResult r = f.ed->Apply(Op(R"({"op":"change-formid","form":"Test.esp:000800","objectId":"000900"})"));
+        CHECK(!r.ok && r.code == "possible_formids" && !r.possibleMisses.empty());
+        r = f.ed->Apply(Op(R"({"op":"change-formid","form":"Test.esp:000800","objectId":"000900","force":true})"));
+        CHECK(r.ok && !r.warnings.empty());
+    }
+}
+
+void TestRemoveOverride() {
+    Bytes in = SamplePlugin();
+    {
+        Fixture f(in);
+        // An own record something points at: refused, with the referencer.
+        OpResult r = f.ed->Apply(Op(R"({"op":"remove-override","form":"Test.esp:000800"})"));
+        CHECK(!r.ok && r.code == "referenced" && r.referencedBy.size() == 1 && r.referencedBy[0] == "REFR Test.esp:000802");
+        CHECK(ResultJson(r).find("referencedBy") != std::string::npos);
+        // An override: gone entirely, with its now empty top group.
+        r = f.ed->Apply(Op(R"({"op":"remove-override","form":"Skyrim.esm:000900"})"));
+        CHECK(r.ok);
+        Bytes out = f.Out();
+        {
+            std::string err;
+            auto p = Plugin::FromMemory(out.data(), out.size(), "Test.esp", g_catalog, &err);
+            CHECK(p && p->Find(0x00000900) == nullptr);
+            auto d = Document::FromMemory(out.data(), out.size(), "Test.esp", &err);
+            CHECK(d && d->root().children.size() == 3);  // TES4, WEAP, CELL
+        }
+        CHECK(HedrCountTrue(out));
+        // An own record nothing points at: removed (a warning says so); its groups left empty go too.
+        r = f.ed->Apply(Op(R"({"op":"remove-override","form":"Test.esp:000802"})"));
+        CHECK(r.ok && !r.warnings.empty());
+        auto g = GroupsAbove(*f.doc, 0x01000801);
+        CHECK(g.size() == 3);
+        {
+            const auto* paths = f.doc->Find(0x01000801);
+            std::vector<const Node*> chain;
+            f.doc->At((*paths)[0], &chain);
+            CHECK(chain[chain.size() - 2]->children.size() == 1);  // the cell's child group is gone
+        }
+        // Now the weapon is free to go.
+        r = f.ed->Apply(Op(R"({"op":"remove-override","form":"Test.esp:000800"})"));
+        CHECK(r.ok);
+        r = f.ed->Apply(Op(R"({"op":"remove-override","form":"Test.esp:000800"})"));
+        CHECK(!r.ok && r.code == "not_found");
+        CHECK(HedrCountTrue(f.Out()));
+    }
+    {
+        // An ESM-flagged plugin with ONAM: a cell override with a temporary reference override under it.
+        Bytes cell = Join({Sub("EDID", Str("C")), Sub("DATA", Bytes{1, 0})});
+        Bytes refr = Join({Sub("NAME", Bytes{0x00, 0x10, 0x00, 0x00}), Sub("DATA", Bytes(24, 0))});
+        Bytes onam;
+        U32(&onam, 0x00002001);
+        U32(&onam, 0x00002005);
+        Bytes tes4 = Join({Sub("HEDR", Hedr(1.71f, 7, 0x800)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0)), Sub("ONAM", onam),
+                           Sub("INTV", Bytes{1, 0, 0, 0}), Sub("INCC", Bytes{1, 0, 0, 0})});
+        Bytes kids = Group(0x2000, 6, Group(0x2000, 9, Join({Rec("REFR", 0, 0x00002001, refr), Rec("REFR", 0, 0x00002005, refr)})));
+        Bytes b = Join({Rec("TES4", 1, 0, tes4), Group(Label("CELL"), 0, Group(0, 2, Group(0, 3, Join({Rec("CELL", 0, 0x2000, cell), kids}))))});
+        Fixture f(b);
+        OpResult r = f.ed->Apply(Op(R"({"op":"remove-override","form":"Skyrim.esm:002000"})"));
+        CHECK(!r.ok && r.code == "has_children");
+        r = f.ed->Apply(Op(R"({"op":"remove-override","form":"Skyrim.esm:002001"})"));
+        CHECK(r.ok);
+        Bytes out = f.Out();
+        {
+            std::string err;
+            auto p = Plugin::FromMemory(out.data(), out.size(), "Test.esp", g_catalog, &err);
+            CHECK(p && p->info().overrideCount == 1 && p->Find(0x00002001) == nullptr && p->Find(0x00002005) != nullptr);
+        }
+        r = f.ed->Apply(Op(R"({"op":"remove-override","form":"Skyrim.esm:002000","withChildren":true})"));
+        CHECK(r.ok);
+        out = f.Out();
+        {
+            std::string err;
+            auto p = Plugin::FromMemory(out.data(), out.size(), "Test.esp", g_catalog, &err);
+            CHECK(p && p->info().overrideCount == 0 && p->Find(0x00002005) == nullptr && p->Find(0x00002000) == nullptr);
+            CHECK(p && p->info().incc && *p->info().incc == 0);
+            auto d = Document::FromMemory(out.data(), out.size(), "Test.esp", &err);
+            CHECK(d && d->root().children.size() == 1);  // only TES4
+        }
+        CHECK(HedrCountTrue(out));
+    }
+}
+
 void TestCompressedEdit() {
     Bytes plain = Join({Sub("EDID", Str("SomeNpcWithALongEnoughNameToCompressWellEnoughForTheTest_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"))});
     Bytes z;
@@ -1313,6 +1722,10 @@ int wmain(int argc, wchar_t** argv) {
     TestCopyAsOverride();
     TestCopyConvertsText();
     TestDelete();
+    TestDuplicate();
+    TestCopyAsNew();
+    TestChangeFormId();
+    TestRemoveOverride();
     TestCompressedEdit();
     TestLocalized();
     TestDependency();

@@ -436,12 +436,59 @@ static std::string Lower(std::string s) {
 // After apply-map and the save: the map's plugin gets a full document (its map, the file before and after);
 // a dependent gets its section added to the document (replacing an older section for the same plugin). The
 // document is read from mapDoc when that exists, else from the map the op read.
+// Two renumberings of one plugin in one run (apply-map, change-formid) make one map: the input's IDs to the output's.
+// `later`'s rows hold every own record at its time, keyed by the ID `earlier` gave it.
+void ComposeRows(MapDocument* earlier, const MapDocument& later) {
+    std::map<uint32_t, const MapRow*> byOld;
+    for (const auto& r : later.rows) byOld[r.oldId] = &r;
+    std::set<uint32_t> reached;
+    for (auto& r : earlier->rows) {
+        if (!r.placed) continue;
+        auto it = byOld.find(r.newId);
+        if (it == byOld.end()) continue;
+        reached.insert(r.newId);
+        const MapRow& l = *it->second;
+        if (l.placed && l.newId != l.oldId) {
+            r.newId = l.newId;
+            r.how = r.how == "unchanged" || r.how.empty() ? l.how : r.how + "; " + l.how;
+        }
+        if (!l.editorId.empty()) r.editorId = l.editorId;
+    }
+    for (const auto& l : later.rows)
+        if (!reached.count(l.oldId)) earlier->rows.push_back(l);  // made in this run
+    std::sort(earlier->rows.begin(), earlier->rows.end(), [](const MapRow& a, const MapRow& b) { return a.oldId < b.oldId; });
+    if (earlier->mapSource != later.mapSource) earlier->mapSource += "; then " + later.mapSource;
+}
+
 bool WriteMapDocs(const std::vector<OpResult>& results, const std::wstring& input, const OutputArgs& o, std::string* error,
                   std::wstring* written) {
+    // The map's own plugin: one document for every renumbering of it in this run.
+    std::vector<OpResult> merged;
     for (const auto& r : results) {
         if (!r.mapApplied) continue;
+        if (r.mapApplied->asTarget) {
+            bool joined = false;
+            for (auto& m : merged) {
+                if (m.mapApplied->asTarget && Lower(m.mapApplied->source.plugin) == Lower(r.mapApplied->source.plugin)) {
+                    auto copy = std::make_shared<MapApplied>(*m.mapApplied);
+                    ComposeRows(&copy->source, r.mapApplied->source);
+                    if (copy->renumbering != r.mapApplied->renumbering) copy->renumbering.clear();
+                    m.mapApplied = copy;
+                    joined = true;
+                }
+            }
+            if (joined) continue;
+        }
+        merged.push_back(r);
+    }
+    for (const auto& r : merged) {
         const MapApplied& a = *r.mapApplied;
-        const std::wstring docPath = o.mapDoc.empty() ? DefaultMapDoc(o.out, a.source.plugin) : o.mapDoc;
+        std::wstring docPath = o.mapDoc.empty() ? DefaultMapDoc(o.out, a.source.plugin) : o.mapDoc;
+        if (o.mapDoc.empty() && a.renumbering == "change-formid") {
+            // An earlier map of this plugin (a compaction, an earlier change) is kept: this one gets the next free name.
+            for (int n = 2; std::filesystem::exists(docPath + L".json") || std::filesystem::exists(docPath + L".csv"); ++n)
+                docPath = DefaultMapDoc(o.out, a.source.plugin) + L".change-formid-" + std::to_wstring(n);
+        }
         std::error_code ec;
         std::filesystem::create_directories(std::filesystem::path(docPath).parent_path(), ec);
         FileIdentity before, after;
@@ -961,9 +1008,9 @@ was not asked to change as it was.
       A record (default TES4): every value, its path, byte offset and size.
   skqeedit ops
       The ops and their arguments: set, add-sub, remove-sub, add-item,
-      remove-item, add-record, copy-as-override, delete-record, add-master,
-      clean-masters, sort-masters, set-flags, set-form-version, set-header,
-      apply-map.
+      remove-item, add-record, copy-as-override, copy-as-new, duplicate,
+      change-formid, delete-record, remove-override, add-master, clean-masters,
+      sort-masters, set-flags, set-form-version, set-header, apply-map.
       --data names the folder with the masters' files: add-master, sort-masters
       and copy-as-override place masters by the load order rules (the masters
       group first, every master before its dependents). --load-order orders the
@@ -1113,7 +1160,8 @@ int wmain(int argc, wchar_t** argv) {
     }
     for (const wchar_t* op : {L"set", L"add-sub", L"remove-sub", L"add-item", L"remove-item", L"add-record",
                               L"copy-as-override", L"delete-record", L"add-master", L"clean-masters", L"sort-masters",
-                              L"set-flags", L"set-form-version", L"set-header", L"apply-map"}) {
+                              L"set-flags", L"set-form-version", L"set-header", L"apply-map", L"copy-as-new",
+                              L"duplicate", L"change-formid", L"remove-override"}) {
         if (cmd == op) return CmdOneOp(cmd, args);
     }
     fprintf(stderr, "unknown command: %ls (try: skqeedit help)\n", cmd.c_str());

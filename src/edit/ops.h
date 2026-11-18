@@ -80,6 +80,7 @@ struct MapApplied {
     bool asTarget = false;   // the plugin is the map's plugin (its own records renumbered), else a dependent
     size_t usesRecords = 0;  // dependent: the target's records it points at
     std::vector<MiniRow> used;  // dependent: the renumbered ones among them
+    std::string renumbering;    // "change-formid" when that op made the map (the map's plugin only), else empty
 };
 
 struct OpResult {
@@ -88,9 +89,10 @@ struct OpResult {
     std::string message;  // on failure: why
     std::vector<std::string> warnings;
     std::vector<Change> changes;
-    std::string newForm;  // add-record: the form it made
+    std::string newForm;  // add-record, copy-as-new, duplicate, change-formid: the form it made
     std::vector<std::string> possibleMisses;  // add-master, copy: values that look like FormIDs the catalog does not mark
-    std::shared_ptr<MapApplied> mapApplied;   // apply-map
+    std::shared_ptr<MapApplied> mapApplied;   // apply-map, change-formid
+    std::vector<std::string> referencedBy;    // remove-override refused: the records that point at the form
 };
 
 // A record injected into a plugin by another one (see InjectedRecordsOf).
