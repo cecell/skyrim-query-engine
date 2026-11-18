@@ -620,26 +620,32 @@ struct Editor::Impl {
         return type == "LAND" || type == "NAVM" || (IsPlacedType(type) && !persistent);
     }
 
-    // Keeps ONAM true for an override that came or went: only where the plugin
-    // already keeps one or is ESM-flagged; the Creation Kit's rule for what
-    // belongs in it (OnamBelongs); sorted.
+    // Keeps ONAM true for an override that came or went: only where the plugin already keeps one or loads as a
+    // master (the ESM flag, or the .esm / .esl extension); the Creation Kit's rule for what belongs in it
+    // (OnamBelongs). The list is searched as it is (the Creation Kit often leaves it unsorted) and keeps its order:
+    // a new entry goes to its sorted place in a sorted list, else at the end.
     bool SyncOnam(const std::string& type, uint32_t recordFlags, uint32_t stored, bool add) {
         if (stored >> 24 >= SelfIndex()) return true;  // not an override
         if (!OnamBelongs(type, recordFlags)) return true;
-        if (!HasOnam() && !(doc.tes4()->flags() & 1)) return true;
+        if (!HasOnam() && !InMastersGroup()) return true;
         return EditTes4([&](OwnedBody& b) {
             size_t i = FindSub(b, "ONAM");
             std::vector<uint32_t> ids;
             if (i != SIZE_MAX) {
                 for (size_t k = 0; k + 4 <= b.subs[i].size; k += 4) ids.push_back(U32(b.subs[i].data + k));
             }
-            auto it = std::lower_bound(ids.begin(), ids.end(), stored);
+            bool present = std::find(ids.begin(), ids.end(), stored) != ids.end();
             if (add) {
-                if (it != ids.end() && *it == stored) return true;
-                ids.insert(it, stored);
+                if (present) return true;
+                if (std::is_sorted(ids.begin(), ids.end())) {
+                    ids.insert(std::lower_bound(ids.begin(), ids.end(), stored), stored);
+                } else {
+                    ids.push_back(stored);
+                    Warn("ONAM is not sorted: " + FormKey(stored) + " was added at its end, the other entries kept in their order");
+                }
             } else {
-                if (it == ids.end() || *it != stored) return true;
-                ids.erase(it);
+                if (!present) return true;
+                ids.erase(std::remove(ids.begin(), ids.end(), stored), ids.end());
             }
             WriteOnam(b, i, ids);
             return true;
@@ -670,8 +676,8 @@ struct Editor::Impl {
     // override counts like any other: the Bethesda masters list their deleted temporary references and navmeshes.
     // Only where the game reads ONAM: a plugin that keeps one or is ESM-flagged.
     bool OpRebuildOnam(const Value&) {
-        if (!HasOnam() && !(doc.tes4()->flags() & 1)) {
-            return Fail("bad_op", doc.name() + " has no ONAM and is not ESM-flagged: the game reads ONAM only from master files, so there is nothing to rebuild");
+        if (!HasOnam() && !InMastersGroup()) {
+            return Fail("bad_op", doc.name() + " has no ONAM and is not a master (no ESM flag, not .esm or .esl): the game reads ONAM only from master files, so there is nothing to rebuild");
         }
         uint32_t self = SelfIndex();
         std::vector<uint32_t> want;
@@ -1055,6 +1061,11 @@ struct Editor::Impl {
             if (!afterTrace[target].decoded && afterTrace[target].hasPattern) {
                 Warn(fieldText + ": the new bytes do not fit the catalog's pattern");
             }
+            if (!KeepsCellPlace(path, oldSubs, b.subs, force, formText)) return false;
+            if (rt == "WRLD" && SigIs(fp.sig, "WNAM") && b.subs[target].size >= 4 && U32(b.subs[target].data) &&
+                !CheckWorldParent(stored, U32(b.subs[target].data))) {
+                return false;
+            }
             PutRecord(path, WithBody(node, b));
             Changed(formText, "set", fieldText, before, after);
             return true;
@@ -1123,6 +1134,10 @@ struct Editor::Impl {
         Value input = *asked;
         if (!ResolveInput(*leaf->pattern, &input)) return false;
         if (!CheckFormTarget(rt, fp.sig, leaf->path, *leaf->pattern, input, *val)) return false;
+        if (rt == "WRLD" && SigIs(fp.sig, "WNAM") && LeafIsFormId(*leaf->pattern)) {
+            int64_t v;
+            if (input.ToInt(&v) && v && !CheckWorldParent(stored, static_cast<uint32_t>(v))) return false;
+        }
         const uint8_t* curBytes = b.subs[target].data + leaf->offset;
 
         // Asking for what it already shows changes nothing, even where the
@@ -1172,6 +1187,7 @@ struct Editor::Impl {
                 return Fail("readback", fieldText + ": wrote " + JsonOf(*asked) + " but it reads back as " + afterJson);
             }
         }
+        if (!KeepsCellPlace(path, oldSubs, b.subs, force, formText)) return false;
         PutRecord(path, WithBody(node, b));
         Changed(formText, "set", fieldText, beforeJson, afterJson);
         return true;
@@ -1270,6 +1286,10 @@ struct Editor::Impl {
         b.Insert(at, sig, std::move(bytes));
         if (!CheckNeighbours(rt, node, oldSubs, b, BoolOr(op, "force", false))) return false;
         if (!SyncCounts(rt, b, sig)) return false;
+        if (!KeepsCellPlace(path, oldSubs, b.subs, BoolOr(op, "force", false), formText)) return false;
+        if (rt == "WRLD" && SigIs(sig, "WNAM") && b.subs[at].size >= 4 && U32(b.subs[at].data) && !CheckWorldParent(stored, U32(b.subs[at].data))) {
+            return false;
+        }
         PutRecord(path, WithBody(node, b));
         Changed(formText, "add-sub", SigText(sig), "", after);
         // An item made of several subrecords needs all of them, or the parallel runs no longer line up.
@@ -1425,9 +1445,11 @@ struct Editor::Impl {
             if (std::find(removedSigs.begin(), removedSigs.end(), b.subs[i].sig) == removedSigs.end()) removedSigs.push_back(b.subs[i].sig);
         }
         std::string before = JsonText(HexOf(b.subs[first].data, b.subs[first].size));
+        std::vector<SubView> oldSubs = b.subs;
         b.subs.erase(b.subs.begin() + first, b.subs.begin() + last);
         for (const Sig& s : removedSigs)
             if (!SyncCounts(rt, b, s)) return false;
+        if (!KeepsCellPlace(path, oldSubs, b.subs, force, formText)) return false;
         PutRecord(path, WithBody(node, b));
         Changed(formText, "remove-sub", removed, before, "");
         return true;
@@ -1439,6 +1461,11 @@ struct Editor::Impl {
     static const std::vector<std::string>* FieldItemTypes(const std::string& rt, const Sig& sig, const std::string& leafPath) {
         static const std::vector<std::string> kInventory = {"ALCH", "AMMO", "ARMO", "BOOK", "INGR", "KEYM",
                                                             "LIGH", "LVLI", "MISC", "SCRL", "SLGM", "WEAP"};
+        // A placed object's base. SPEL: Skyrim.esm places one (REFR 0A9D18).
+        static const std::vector<std::string> kRefrBase = {"ACTI", "ADDN", "ALCH", "AMMO", "APPA", "ARMO", "ARTO", "ASPC", "BOOK", "CONT",
+                                                           "DOOR", "FLOR", "FURN", "IDLM", "INGR", "KEYM", "LIGH", "MISC", "MSTT", "SCOL",
+                                                           "SCRL", "SLGM", "SOUN", "SPEL", "STAT", "TACT", "TREE", "TXST", "WEAP"};
+        static const std::vector<std::string> kProjectileBase = {"HAZD", "PROJ"};
         static const std::map<std::string, std::vector<std::string>> kTypes = {
             // FormID lists (add-item / remove-item, and set of one item)
             {"*.KWDA", {"KYWD"}}, {"*.IDLA", {"IDLE"}}, {"NPC_.PKID", {"PACK"}}, {"OTFT.INAM", {"ARMO", "LVLI"}},
@@ -1459,7 +1486,12 @@ struct Editor::Impl {
             {"NPC_.PNAM", {"HDPT"}},
             {"BOOK.DATA.teaches", {"SPEL"}},
             {"*.CNTO.[]", kInventory}, {"LVLI.LVLO.reference", kInventory},
-            {"LVLN.LVLO.reference", {"NPC_", "LVLN"}}, {"LVSP.LVLO.reference", {"SPEL", "LVSP"}}};
+            {"LVLN.LVLO.reference", {"NPC_", "LVLN"}}, {"LVSP.LVLO.reference", {"SPEL", "LVSP"}},
+            // placed references, worlds, encounter zones
+            {"REFR.NAME", kRefrBase}, {"ACHR.NAME", {"NPC_"}}, {"PGRE.NAME", kProjectileBase}, {"PMIS.NAME", kProjectileBase},
+            {"PARW.NAME", kProjectileBase}, {"PBEA.NAME", kProjectileBase}, {"PFLA.NAME", kProjectileBase},
+            {"PCON.NAME", kProjectileBase}, {"PBAR.NAME", kProjectileBase}, {"PHZD.NAME", kProjectileBase},
+            {"WRLD.WNAM", {"WRLD"}}, {"*.XEZN", {"ECZN"}}};
         std::string norm;
         for (size_t i = 0; i < leafPath.size(); ++i) {
             norm.push_back(leafPath[i]);
@@ -1572,6 +1604,598 @@ struct Editor::Impl {
             return 1;
         }
         return unknown ? -1 : 0;
+    }
+
+    // --- cells, worlds and placed references ---------------------------------
+
+    // A FormID as document d stores it (its own master list dm) -> as this plugin stores it; UINT32_MAX when this
+    // plugin can't name the owner.
+    uint32_t OursFrom(const Document& d, const std::vector<std::string>& dm, uint32_t v) const {
+        uint32_t h = v >> 24;
+        std::string owner = Lower(h < dm.size() ? dm[h] : d.name());
+        for (size_t i = 0; i < e.masters_.size(); ++i)
+            if (Lower(e.masters_[i]) == owner) return static_cast<uint32_t>(i) << 24 | (v & 0xFFFFFF);
+        if (owner == Lower(doc.name())) return SelfIndex() << 24 | (v & 0xFFFFFF);
+        return UINT32_MAX;
+    }
+
+    // The other way: this plugin's stored FormID as d stores it; UINT32_MAX when d can't name the owner.
+    uint32_t TheirsOf(const Document& d, const std::vector<std::string>& dm, uint32_t stored) const {
+        uint32_t h = stored >> 24;
+        std::string owner = Lower(h < e.masters_.size() ? e.masters_[h] : doc.name());
+        for (size_t i = 0; i < dm.size(); ++i)
+            if (Lower(dm[i]) == owner) return static_cast<uint32_t>(i) << 24 | (stored & 0xFFFFFF);
+        if (owner == Lower(d.name())) return static_cast<uint32_t>(dm.size()) << 24 | (stored & 0xFFFFFF);
+        return UINT32_MAX;
+    }
+
+    struct MasterHit {
+        Document* d = nullptr;
+        std::vector<std::string> masters;
+        Path path;
+    };
+
+    // The masters' files, last master first (the one that wins among them) down to `owner`'s index, each with
+    // its master list. fn returns true to stop. Returns false when a file was missing (no data folder, or it
+    // can't be read).
+    bool EachMasterFile(uint32_t owner, const std::function<bool(Document&, const std::vector<std::string>&)>& fn) {
+        bool all = true;
+        for (uint32_t m = SelfIndex(); m-- > owner;) {
+            Document* d = MasterDocument(m);
+            if (!d) {
+                all = false;
+                continue;
+            }
+            if (fn(*d, MastersOf(*d))) return all;
+        }
+        return all;
+    }
+
+    // A master's record (this plugin's stored FormID) in the masters' files: the last master holding it.
+    // 1 found, 0 in none of them, -1 not found and a file could not be read.
+    int FindInMasters(uint32_t stored, MasterHit* hit) {
+        if (stored >> 24 >= SelfIndex()) return 0;
+        bool found = false;
+        bool all = EachMasterFile(stored >> 24, [&](Document& d, const std::vector<std::string>& dm) {
+            uint32_t local = TheirsOf(d, dm, stored);
+            const auto* f = local == UINT32_MAX ? nullptr : d.Find(local);
+            if (!f || f->empty()) return false;
+            *hit = MasterHit{&d, dm, (*f)[0]};
+            return found = true;
+        });
+        return found ? 1 : all ? 0 : -1;
+    }
+
+    static std::string Utf8Of(const std::wstring& w) {
+        int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, nullptr, 0, nullptr, nullptr);
+        std::string s(static_cast<size_t>(std::max(n - 1, 0)), '\0');
+        WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, s.data(), n, nullptr, nullptr);
+        return s;
+    }
+
+    // A subrecord's bytes (the first of its signature).
+    static bool SubOf(const Node& n, const char* sig, Bytes* out) {
+        Bytes scratch;
+        const uint8_t* body;
+        size_t size;
+        if (n.isGroup || !Document::PlainBody(n, &scratch, &body, &size)) return false;
+        ParsedBody p = ParseBody(body, size);
+        for (const SubView& s : p.subs) {
+            if (SigIs(s.sig, sig)) {
+                out->assign(s.data, s.data + s.size);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static uint32_t PackedGrid(int64_t x, int64_t y, int shift) {
+        return static_cast<uint32_t>((static_cast<uint32_t>(x >> shift) << 16) | (static_cast<uint32_t>(y >> shift) & 0xFFFF));
+    }
+
+    static bool GridOf(const Node& cell, int32_t* x, int32_t* y) {
+        Bytes xclc;
+        if (!SubOf(cell, "XCLC", &xclc) || xclc.size() < 8) return false;
+        *x = static_cast<int32_t>(U32(xclc.data()));
+        *y = static_cast<int32_t>(U32(xclc.data() + 4));
+        return true;
+    }
+
+    // A placed reference's position: the first three floats of DATA.
+    static bool PositionOf(const Node& ref, float pos[3]) {
+        Bytes data;
+        if (!SubOf(ref, "DATA", &data) || data.size() < 12) return false;
+        std::memcpy(pos, data.data(), 12);
+        return true;
+    }
+
+    // The exterior cell grid a position lies in: 4096 units a cell.
+    static int32_t GridAt(float v) { return static_cast<int32_t>(std::floor(static_cast<double>(v) / 4096.0)); }
+
+    // A world's children group (type 1) in d.
+    static bool WorldKidsIn(const Document& d, uint32_t world, Path* kids) {
+        const auto* f = d.Find(world);
+        if (!f || f->empty()) return false;
+        Path wp = (*f)[0];
+        Path up(wp.begin(), wp.end() - 1);
+        const Node& p = *d.At(up);
+        size_t k = wp.back() + 1;
+        if (k >= p.children.size() || !p.children[k]->isGroup || p.children[k]->groupType() != 1 || p.children[k]->groupLabel() != world) return false;
+        *kids = up;
+        kids->push_back(static_cast<uint32_t>(k));
+        return true;
+    }
+
+    // The world's persistent cell in d: the CELL directly in its children group.
+    static bool PersistentCellIn(const Document& d, uint32_t world, Path* cell) {
+        Path kids;
+        if (!WorldKidsIn(d, world, &kids)) return false;
+        const Node& g = *d.At(kids);
+        for (uint32_t i = 0; i < g.children.size(); ++i) {
+            const Node& c = *g.children[i];
+            if (!c.isGroup && SigIs(c.sig(), "CELL")) {
+                *cell = kids;
+                cell->push_back(i);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // The world's cell at a grid in d, found through the block and sub-block its grid is labelled with.
+    static bool GridCellIn(const Document& d, uint32_t world, int32_t x, int32_t y, Path* cell) {
+        Path kids;
+        if (!WorldKidsIn(d, world, &kids)) return false;
+        const Node& g = *d.At(kids);
+        for (uint32_t i = 0; i < g.children.size(); ++i) {
+            const Node& b = *g.children[i];
+            if (!b.isGroup || b.groupType() != 4 || b.groupLabel() != PackedGrid(x, y, 5)) continue;
+            for (uint32_t j = 0; j < b.children.size(); ++j) {
+                const Node& s = *b.children[j];
+                if (!s.isGroup || s.groupType() != 5 || s.groupLabel() != PackedGrid(x, y, 3)) continue;
+                for (uint32_t k = 0; k < s.children.size(); ++k) {
+                    const Node& c = *s.children[k];
+                    int32_t cx, cy;
+                    if (c.isGroup || !SigIs(c.sig(), "CELL") || !GridOf(c, &cx, &cy) || cx != x || cy != y) continue;
+                    *cell = kids;
+                    cell->insert(cell->end(), {i, j, k});
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    // The same two in the masters' files (the last master holding one wins): 1 found (*cell as this plugin
+    // stores it), 0 none, -1 none found and a file could not be read.
+    int PersistentCellInMasters(uint32_t world, MasterHit* hit, uint32_t* cell) {
+        bool found = false;
+        bool all = EachMasterFile(world >> 24, [&](Document& d, const std::vector<std::string>& dm) {
+            uint32_t local = TheirsOf(d, dm, world);
+            Path p;
+            if (local == UINT32_MAX || !PersistentCellIn(d, local, &p)) return false;
+            uint32_t ours = OursFrom(d, dm, d.At(p)->formId());
+            if (ours == UINT32_MAX) return false;
+            *hit = MasterHit{&d, dm, p};
+            *cell = ours;
+            return found = true;
+        });
+        return found ? 1 : all ? 0 : -1;
+    }
+
+    int GridCellInMasters(uint32_t world, int32_t x, int32_t y, MasterHit* hit, uint32_t* cell) {
+        bool found = false;
+        bool all = EachMasterFile(world >> 24, [&](Document& d, const std::vector<std::string>& dm) {
+            uint32_t local = TheirsOf(d, dm, world);
+            Path p;
+            if (local == UINT32_MAX || !GridCellIn(d, local, x, y, &p)) return false;
+            uint32_t ours = OursFrom(d, dm, d.At(p)->formId());
+            if (ours == UINT32_MAX) return false;
+            *hit = MasterHit{&d, dm, p};
+            *cell = ours;
+            return found = true;
+        });
+        return found ? 1 : all ? 0 : -1;
+    }
+
+    // The CELL a cell child belongs to: the record right before its type 6 group.
+    bool CellOfChild(const Path& path, Path* cellPath) const {
+        std::vector<const Node*> chain;
+        if (!doc.At(path, &chain) || chain.size() < 4) return false;
+        const Node* kids = chain[chain.size() - 3];
+        if (!kids->isGroup || kids->groupType() != 6) return false;
+        Path kidsPath(path.begin(), path.end() - 2);
+        if (kidsPath.back() == 0) return false;
+        Path cp = kidsPath;
+        cp.back() -= 1;
+        const Node* c = doc.At(cp);
+        if (!c || c->isGroup || c->formId() != kids->groupLabel()) return false;
+        *cellPath = cp;
+        return true;
+    }
+
+    enum class CellKind { Interior, Grid, Persistent, Unknown };
+
+    // What a CELL is by where it sits: an interior block, an exterior sub-block, or directly in a world's
+    // children group (the world's persistent cell). *world: the world of an exterior one.
+    CellKind KindOfCell(const Path& cellPath, uint32_t* world = nullptr) const {
+        std::vector<const Node*> chain;
+        if (!doc.At(cellPath, &chain) || chain.size() < 2) return CellKind::Unknown;
+        const Node* g = chain[chain.size() - 2];
+        if (!g->isGroup) return CellKind::Unknown;
+        if (g->groupType() == 2 || g->groupType() == 3) return CellKind::Interior;
+        for (size_t i = chain.size() - 1; i-- > 0;) {
+            if (chain[i]->isGroup && chain[i]->groupType() == 1) {
+                if (world) *world = chain[i]->groupLabel();
+                if (g->groupType() == 5) return CellKind::Grid;
+                if (g->groupType() == 1) return CellKind::Persistent;
+                break;
+            }
+        }
+        return CellKind::Unknown;
+    }
+
+    // A master's record copied here as an override (copy-as-override from the master's file that holds it last),
+    // with its parents. formText: as this plugin names it.
+    bool CopyFromMaster(const MasterHit& hit, const std::string& formText) {
+        Value op = Value::Map();
+        op.Set("op", Value::Str("copy-as-override"));
+        op.Set("from", Value::Str(Utf8Of(hit.d->path())));
+        op.Set("form", Value::Str(formText));
+        return OpCopy(op);
+    }
+
+    // The world's persistent cell in this plugin: the one here, else the masters' (copied), else a new one, as the
+    // Creation Kit keeps one per world. Its FormID text.
+    bool PersistentCellFor(const std::string& worldText, std::string* cellText) {
+        uint32_t world;
+        if (!ResolveForm(worldText, &world)) return false;
+        Path cp;
+        if (PersistentCellIn(doc, world, &cp)) {
+            *cellText = FormKey(doc.At(cp)->formId());
+            return true;
+        }
+        if (world >> 24 < SelfIndex()) {
+            MasterHit hit;
+            uint32_t cell = 0;
+            int found = PersistentCellInMasters(world, &hit, &cell);
+            if (found < 0) {
+                return Fail("needs_data", worldText + " is a master's world: its persistent cell is in the masters' files, which were not found; give --data");
+            }
+            if (found > 0) {
+                std::string text = FormKey(cell);
+                if (!CopyFromMaster(hit, text)) return false;
+                *cellText = text;
+                return true;
+            }
+        }
+        Value op = Value::Map();
+        op.Set("op", Value::Str("add-record"));
+        op.Set("type", Value::Str("CELL"));
+        op.Set("parent", Value::Str(worldText));
+        op.Set("persistentCell", Value::Bool(true));
+        Value data = Value::Map();
+        data.Set("sig", Value::Str("DATA"));
+        data.Set("raw", Value::Str("0000"));
+        Value xclc = Value::Map();
+        xclc.Set("sig", Value::Str("XCLC"));
+        xclc.Set("raw", Value::Str("000000000000000000000000"));
+        op.Set("subs", Value::List({data, xclc}));
+        std::string keep = res.newForm;
+        size_t warnings = res.warnings.size();
+        if (!OpAddRecord(op)) return false;
+        res.warnings.resize(warnings);  // the new cell's missing-fields note is not the caller's
+        *cellText = res.newForm;
+        res.newForm = keep;
+        Warn(worldText + " had no persistent cell: made " + *cellText);
+        return true;
+    }
+
+    // The world's cell at a grid in this plugin: the one here, else the masters' (copied). None anywhere: refused.
+    bool GridCellFor(const std::string& worldText, int32_t x, int32_t y, std::string* cellText) {
+        uint32_t world;
+        if (!ResolveForm(worldText, &world)) return false;
+        Path cp;
+        if (GridCellIn(doc, world, x, y, &cp)) {
+            *cellText = FormKey(doc.At(cp)->formId());
+            return true;
+        }
+        std::string grid = "(" + std::to_string(x) + ", " + std::to_string(y) + ")";
+        if (world >> 24 < SelfIndex()) {
+            MasterHit hit;
+            uint32_t cell = 0;
+            int found = GridCellInMasters(world, x, y, &hit, &cell);
+            if (found < 0) {
+                return Fail("needs_data", worldText + " is a master's world: its cell at grid " + grid + " may be in the masters' files, which were not found; give --data");
+            }
+            if (found > 0) {
+                std::string text = FormKey(cell);
+                if (!CopyFromMaster(hit, text)) return false;
+                *cellText = text;
+                return true;
+            }
+        }
+        return Fail("no_cell", "no cell at grid " + grid + " of " + worldText + " in " + doc.name() + (world >> 24 < SelfIndex() ? " or its masters" : "") +
+                                   ": add one first (add-record CELL with parent " + worldText + " and grid [" + std::to_string(x) + ", " + std::to_string(y) + "])");
+    }
+
+    // A placed reference under a cell's persistent (8) or temporary (9) group, with its record flags and, when
+    // given, a new position; groups emptied on the way out go. Forms by their text: a copy made just before may
+    // have added a master and moved every index.
+    bool PlaceRefUnder(const std::string& formText, const std::string& cellText, uint32_t kind, uint32_t flags, const float* pos) {
+        Path path;
+        uint32_t stored;
+        if (!FindUnique(formText, Value::Map(), &path, &stored)) return false;
+        NodePtr keepAlive = doc.rootPtr();
+        const Node& node = *doc.At(path);
+        std::string rt = TypeOf(node);
+        std::shared_ptr<Node> rec;
+        if (pos) {
+            OwnedBody b;
+            if (!LoadBody(node, &b)) return false;
+            size_t i = FindSub(b, "DATA");
+            Bytes data = i == SIZE_MAX ? Bytes(24, 0) : Bytes(b.subs[i].data, b.subs[i].data + b.subs[i].size);
+            if (data.size() < 12) data.resize(24, 0);
+            std::memcpy(data.data(), pos, 12);
+            if (i == SIZE_MAX) {
+                size_t at = b.subs.size();
+                if (e.data_->order.Of(rt) && !PlaceNew(rt, b, MakeSig("DATA"), Value::Map(), &at)) return false;
+                b.Insert(at, MakeSig("DATA"), std::move(data));
+            } else {
+                b.Replace(i, std::move(data));
+            }
+            rec = std::const_pointer_cast<Node>(WithBody(node, b));
+        } else {
+            rec = std::make_shared<Node>(node);
+            rec->span = nullptr;
+            rec->spanSize = 0;
+        }
+        SetU32(rec.get(), 8, flags);
+        Path group(path.begin(), path.end() - 1);
+        doc.SetRoot(doc.Replaced(path, nullptr));
+        PruneEmpty(group);
+        uint32_t cell;
+        Path cp;
+        if (!FindUnique(cellText, Value::Map(), &cp, &cell)) return false;
+        Path kids = OwnedGroup(cp, 6, cell);
+        AppendRecord(ChildGroup(kids, kind, cell), rec);
+        return RefreshHedr();
+    }
+
+    // A world's parent chain (WNAM) must not come back to it.
+    bool CheckWorldParent(uint32_t world, uint32_t parent) {
+        uint32_t at = parent;
+        for (int step = 0; at && step < 256; ++step) {
+            if (at == world) {
+                return Fail("circular_parent", FormKey(world) + ": WNAM " + FormKey(parent) +
+                                                   (step ? " has it as a parent world itself" : " is the world itself") + "; a world cannot be its own parent");
+            }
+            Bytes w;
+            uint32_t next = 0;
+            if (const auto* f = doc.Find(at); f && !f->empty()) {
+                if (SubOf(*doc.At((*f)[0]), "WNAM", &w) && w.size() >= 4) next = U32(w.data());
+            } else {
+                MasterHit hit;
+                if (FindInMasters(at, &hit) == 1 && SubOf(*hit.d->At(hit.path), "WNAM", &w) && w.size() >= 4) {
+                    next = OursFrom(*hit.d, hit.masters, U32(w.data()));
+                    if (next == UINT32_MAX) next = 0;
+                }
+            }
+            at = next;
+        }
+        return true;
+    }
+
+    // set, add-sub, remove-sub on a CELL: the interior bit of DATA and an exterior cell's XCLC grid say where the
+    // cell belongs (the CELL top group or a world, and which block); an edit may not make them disagree with where
+    // it is. force: written, with a warning.
+    bool KeepsCellPlace(const Path& path, const std::vector<SubView>& before, const std::vector<SubView>& after, bool force,
+                        const std::string& formText) {
+        const Node& node = *doc.At(path);
+        if (TypeOf(node) != "CELL") return true;
+        struct Place {
+            bool interiorBit = false, hasGrid = false;
+            int32_t x = 0, y = 0;
+        };
+        auto placeOf = [](const std::vector<SubView>& subs) {
+            Place p;
+            for (const SubView& s : subs) {
+                if (SigIs(s.sig, "DATA") && s.size >= 1) p.interiorBit = (s.data[0] & 1) != 0;
+                if (SigIs(s.sig, "XCLC") && s.size >= 8) {
+                    p.hasGrid = true;
+                    p.x = static_cast<int32_t>(U32(s.data));
+                    p.y = static_cast<int32_t>(U32(s.data + 4));
+                }
+            }
+            return p;
+        };
+        Place a = placeOf(before), b = placeOf(after);
+        CellKind kind = KindOfCell(path);
+        std::string why;
+        if (a.interiorBit != b.interiorBit && (kind == CellKind::Interior) != b.interiorBit && kind != CellKind::Unknown) {
+            why = std::string("the interior bit of DATA would say ") + (b.interiorBit ? "interior" : "exterior") + " for a cell that sits in " +
+                  (kind == CellKind::Interior ? "the CELL top group" : "a world") + "; moving a cell between them is not a field edit";
+        } else if (kind == CellKind::Interior && b.hasGrid && !a.hasGrid) {
+            why = "an interior cell has no grid (XCLC)";
+        } else if (kind == CellKind::Grid && (a.hasGrid != b.hasGrid || a.x != b.x || a.y != b.y)) {
+            std::vector<const Node*> chain;
+            doc.At(path, &chain);
+            uint32_t subBlock = chain[chain.size() - 2]->groupLabel();
+            if (!b.hasGrid || a.hasGrid || PackedGrid(b.x, b.y, 3) != subBlock) {
+                why = "XCLC holds the grid the cell's block and sub-block are labelled with; a cell does not move by it (references move with move-ref)";
+            }
+        }
+        if (why.empty()) return true;
+        if (!force) return Fail("cell_placement", formText + ": " + why + "; force writes it and leaves the cell where it is");
+        Warn(formText + ": " + why + "; written, the cell stays where it is");
+        return true;
+    }
+
+    // --- move-ref ----------------------------------------------------------
+
+    // A placed reference to another cell: named, or the one holding a position (exterior). Persistent references
+    // in a world live in its persistent cell, temporary ones in the grid cell of their position.
+    bool OpMoveRef(const Value& op) {
+        const std::string formText = StrOr(op, "form", "");
+        const bool force = BoolOr(op, "force", false);
+        Path path;
+        uint32_t stored;
+        if (!FindUnique(formText, op, &path, &stored)) return false;
+        NodePtr keepAlive = doc.rootPtr();
+        const Node& node = *doc.At(path);
+        const std::string rt = TypeOf(node);
+        if (rt == "LAND" || rt == "NAVM") return Fail("bad_op", formText + " is a " + rt + ": its geometry belongs to its cell, it does not move");
+        if (!IsPlacedType(rt)) return Fail("bad_op", formText + " is a " + rt + ", not a placed reference");
+        Path fromCell;
+        if (!CellOfChild(path, &fromCell)) return Fail("bad_source", formText + " is not in a cell's children group");
+        uint32_t fromWorld = 0;
+        const CellKind fromKind = KindOfCell(fromCell, &fromWorld);
+        const std::string fromWorldText = fromWorld ? FormKey(fromWorld) : "";
+        const bool persistent = (node.flags() & 0x400) != 0;
+        const uint32_t flags = node.flags();
+        const uint32_t kind = persistent ? 8 : 9;
+        float cur[3] = {0, 0, 0}, pos[3] = {0, 0, 0};
+        const bool hasCur = PositionOf(node, cur);
+        bool hasPos = false;
+        if (const Value* pv = op.Find("position")) {
+            if (pv->kind() != Value::Kind::List || pv->Items().size() != 3) return Fail("bad_op", "position is [x, y, z]");
+            for (size_t i = 0; i < 3; ++i) {
+                const Value& v = pv->Items()[i];
+                int64_t n;
+                if (v.kind() == Value::Kind::Float) pos[i] = static_cast<float>(v.AsFloat());
+                else if (v.ToInt(&n)) pos[i] = static_cast<float>(n);
+                else return Fail("bad_op", "position is [x, y, z], three numbers");
+                if (!std::isfinite(pos[i])) return Fail("bad_value", "position: not a finite number");
+            }
+            hasPos = true;
+        }
+        const std::string cellText = StrOr(op, "cell", "");
+        const std::string worldText = StrOr(op, "world", "");
+        if (cellText.empty() && !hasPos) return Fail("bad_op", "move-ref needs cell, or position (with world for a reference not in a world)");
+        if (!cellText.empty() && !worldText.empty()) return Fail("bad_op", "give cell or world, not both: a cell names its world");
+        auto gridText = [](int32_t x, int32_t y) { return "(" + std::to_string(x) + ", " + std::to_string(y) + ")"; };
+        std::string target;
+        if (!cellText.empty()) {
+            uint32_t cell;
+            if (!ResolveForm(cellText, &cell)) return false;
+            const auto* f = doc.Find(cell);
+            if (!f || f->empty()) {
+                if (cell >> 24 >= SelfIndex()) return Fail("not_found", cellText + " is not in " + doc.name());
+                MasterHit hit;
+                int found = FindInMasters(cell, &hit);
+                if (found < 0) return Fail("needs_data", cellText + " is not in " + doc.name() + " and the masters' files were not found to copy it from; give --data");
+                if (found == 0) return Fail("not_found", cellText + " is in neither " + doc.name() + " nor its masters");
+                std::string ty = TypeOf(*hit.d->At(hit.path));
+                if (ty != "CELL") return Fail("bad_parent", cellText + " is a " + ty + ", not a CELL");
+                if (!CopyFromMaster(hit, cellText)) return false;
+                if (!ResolveForm(cellText, &cell)) return false;
+                f = doc.Find(cell);
+                if (!f || f->empty()) return Fail("internal", cellText + " did not copy");
+            }
+            Path cp = (*f)[0];
+            if (TypeOf(*doc.At(cp)) != "CELL") return Fail("bad_parent", cellText + " is a " + TypeOf(*doc.At(cp)) + ", not a CELL");
+            uint32_t tw = 0;
+            CellKind tk = KindOfCell(cp, &tw);
+            if (tk == CellKind::Interior) {
+                target = cellText;
+            } else if (tk == CellKind::Persistent) {
+                if (!persistent) {
+                    return Fail("bad_op", cellText + " is its world's persistent cell, and " + formText +
+                                              " is temporary: temporary references belong to the grid cell of their position");
+                }
+                target = cellText;
+            } else if (tk == CellKind::Grid) {
+                if (persistent) {
+                    if (!PersistentCellFor(FormKey(tw), &target)) return false;
+                    Warn(formText + " is persistent: in a world it lives in the world's persistent cell " + target + ", not in " + cellText);
+                } else {
+                    int32_t gx = 0, gy = 0;
+                    GridOf(*doc.At(cp), &gx, &gy);
+                    if (hasPos && (GridAt(pos[0]) != gx || GridAt(pos[1]) != gy)) {
+                        std::string why = "the position lies in grid " + gridText(GridAt(pos[0]), GridAt(pos[1])) + ", not in " + cellText + "'s " + gridText(gx, gy);
+                        if (!force) return Fail("bad_op", why + " (move by position alone, or force)");
+                        Warn(why);
+                    } else if (!hasPos && hasCur && (GridAt(cur[0]) != gx || GridAt(cur[1]) != gy)) {
+                        Warn(formText + "'s position lies in grid " + gridText(GridAt(cur[0]), GridAt(cur[1])) + ", not in " + cellText + "'s " +
+                             gridText(gx, gy) + ": give position to change it");
+                    } else if (!hasPos && !hasCur) {
+                        Warn(formText + " has no DATA position");
+                    }
+                    target = cellText;
+                }
+            } else {
+                return Fail("bad_parent", cellText + " is a CELL in neither an interior block nor a world");
+            }
+        } else {
+            std::string wt = fromWorldText;
+            if (!worldText.empty()) {
+                uint32_t w;
+                if (!ResolveForm(worldText, &w)) return false;
+                std::string ty;
+                int there = FormTypeOf(w, &ty);
+                if (there == 0) return Fail("not_found", worldText + " is in neither " + doc.name() + " nor its masters");
+                if (there > 0 && ty != "WRLD") return Fail("bad_parent", worldText + " is a " + ty + ", not a WRLD");
+                wt = worldText;
+            } else if (fromKind != CellKind::Grid && fromKind != CellKind::Persistent) {
+                return Fail("bad_op", formText + " is not in a world: give cell, or world with the position");
+            }
+            if (persistent) {
+                if (!PersistentCellFor(wt, &target)) return false;
+            } else if (!GridCellFor(wt, GridAt(pos[0]), GridAt(pos[1]), &target)) {
+                return false;
+            }
+        }
+        // Where it is now (a copy may have moved paths and indexes).
+        if (!FindUnique(formText, Value::Map(), &path, &stored)) return false;
+        Path nowCell;
+        if (!CellOfChild(path, &nowCell)) return Fail("internal", formText + " lost its cell");
+        uint32_t nowCellId = doc.At(nowCell)->formId();
+        uint32_t targetId;
+        if (!ResolveForm(target, &targetId)) return false;
+        std::vector<const Node*> chain;
+        doc.At(path, &chain);
+        bool samePlace = nowCellId == targetId && chain[chain.size() - 2]->groupType() == kind;
+        bool samePos = !hasPos || (hasCur && std::memcmp(pos, cur, 12) == 0);
+        if (samePlace && samePos) {
+            Changed(formText, "unchanged", "cell");
+            return true;
+        }
+        if (!samePlace) {
+            Bytes xtel;
+            if (SubOf(*doc.At(path), "XTEL", &xtel)) {
+                Warn(formText + " is a door with a teleport (XTEL): its partner's XTEL and this one are kept; check the teleport markers' positions");
+            }
+            size_t children = EnableChildrenOf(stored);
+            if (children) Warn(std::to_string(children) + " references here have " + formText + " as their enable parent (XESP); they stay where they are");
+        }
+        std::string fromText = FormKey(nowCellId);
+        if (!PlaceRefUnder(formText, target, kind, flags, hasPos ? pos : nullptr)) return false;
+        if (!samePlace) Changed(formText, "move-ref", "cell", fromText, target);
+        if (hasPos && !samePos) {
+            char a[96], b[96];
+            snprintf(a, sizeof(a), "[%g, %g, %g]", cur[0], cur[1], cur[2]);
+            snprintf(b, sizeof(b), "[%g, %g, %g]", pos[0], pos[1], pos[2]);
+            Changed(formText, "set", "DATA.position", hasCur ? a : "", b);
+        }
+        return true;
+    }
+
+    // This plugin's placed references whose enable parent (XESP) is `stored`.
+    size_t EnableChildrenOf(uint32_t stored) {
+        size_t n = 0;
+        std::function<void(const Node&)> walk = [&](const Node& x) {
+            for (const auto& c : x.children) {
+                if (c->isGroup) {
+                    walk(*c);
+                    continue;
+                }
+                if (!IsPlacedType(TypeOf(*c))) continue;
+                Bytes xesp;
+                if (SubOf(*c, "XESP", &xesp) && xesp.size() >= 4 && U32(xesp.data()) == stored) ++n;
+            }
+        };
+        walk(doc.root());
+        return n;
     }
 
     // A FormID into / out of a pure FormID array, like KWDA.
@@ -1760,6 +2384,17 @@ struct Editor::Impl {
         return true;
     }
 
+    // A new record into its group: appended, except a world's persistent cell (a CELL directly in the world's
+    // children group), which goes first, before the blocks, where the Creation Kit and the Bethesda files have it.
+    bool InsertInGroup(const Path& group, NodePtr rec) {
+        const Node& g = *doc.At(group);
+        if (g.groupType() == 1 && SigIs(rec->sig(), "CELL")) {
+            doc.SetRoot(doc.Inserted(group, 0, std::move(rec)));
+            return true;
+        }
+        return AppendRecord(group, std::move(rec));
+    }
+
     // Where a record of this type lives: for a new record.
     bool GroupForNew(const Sig& type, uint32_t formId, uint32_t flags, const Value& op, Path* group) {
         std::string t = SigText(type);
@@ -1776,15 +2411,25 @@ struct Editor::Impl {
             Path wp;
             if (!FindUnique(parentText, Value::Map(), &wp, &wrld)) return false;
             if (TypeOf(*doc.At(wp)) != "WRLD") return Fail("bad_parent", parentText + " is not a WRLD");
-            Path kids = OwnedGroup(wp, 1, wrld);
+            const bool masterWorld = wrld >> 24 < SelfIndex();
             if (BoolOr(op, "persistentCell", false)) {
-                // A world has one persistent cell, directly under it.
-                for (const auto& c : doc.At(kids)->children) {
-                    if (!c->isGroup && TypeOf(*c) == "CELL") {
-                        return Fail("persistent_cell_exists", parentText + " already has its persistent cell " + FormKey(c->formId()));
-                    }
+                if (op.Find("grid")) return Fail("bad_op", "a persistent cell has no grid: give persistentCell or grid, not both");
+                // A world has one persistent cell, directly under it: this plugin's, or its masters'.
+                Path there;
+                if (PersistentCellIn(doc, wrld, &there)) {
+                    return Fail("persistent_cell_exists", parentText + " already has its persistent cell " + FormKey(doc.At(there)->formId()));
                 }
-                *group = kids;
+                if (masterWorld) {
+                    MasterHit hit;
+                    uint32_t cell = 0;
+                    int found = PersistentCellInMasters(wrld, &hit, &cell);
+                    if (found > 0) {
+                        return Fail("persistent_cell_exists", parentText + " already has its persistent cell " + FormKey(cell) + " (in " + hit.d->name() +
+                                                                  "): copy-as-override it");
+                    }
+                    if (found < 0) Warn("not checked whether " + parentText + " already has a persistent cell in a master (give --data)");
+                }
+                *group = OwnedGroup(wp, 1, wrld);
                 return true;
             }
             const Value* grid = op.Find("grid");
@@ -1794,6 +2439,25 @@ struct Editor::Impl {
             int64_t x = 0, y = 0;
             grid->Items()[0].ToInt(&x);
             grid->Items()[1].ToInt(&y);
+            // One cell at a grid of a world: this plugin's, or its masters'.
+            {
+                std::string at = "(" + std::to_string(x) + ", " + std::to_string(y) + ")";
+                Path there;
+                if (GridCellIn(doc, wrld, static_cast<int32_t>(x), static_cast<int32_t>(y), &there)) {
+                    return Fail("cell_exists", parentText + " already has a cell at grid " + at + ": " + FormKey(doc.At(there)->formId()));
+                }
+                if (masterWorld) {
+                    MasterHit hit;
+                    uint32_t cell = 0;
+                    int found = GridCellInMasters(wrld, static_cast<int32_t>(x), static_cast<int32_t>(y), &hit, &cell);
+                    if (found > 0) {
+                        return Fail("cell_exists", parentText + " already has a cell at grid " + at + ": " + FormKey(cell) + " (in " + hit.d->name() +
+                                                       "): copy-as-override it instead");
+                    }
+                    if (found < 0) Warn("not checked whether a master already has a cell at grid " + at + " of " + parentText + " (give --data)");
+                }
+            }
+            Path kids = OwnedGroup(wp, 1, wrld);
             auto packed = [](int64_t a, int64_t b, int shift) {
                 return static_cast<uint32_t>((static_cast<uint32_t>(a >> shift) << 16) | (static_cast<uint32_t>(b >> shift) & 0xFFFF));
             };
@@ -1867,6 +2531,32 @@ struct Editor::Impl {
         if (flags & (kFlagCompressed | kFlagDeleted)) return Fail("bad_op", "a new record is neither compressed nor deleted");
         const bool persistentCell = t == "CELL" && BoolOr(op, "persistentCell", false);
         if (persistentCell) flags |= 0x400;  // what makes it the world's persistent cell
+        if ((t == "LAND" || t == "NAVM") && (flags & 0x400)) return Fail("bad_op", t + " is never persistent: it sits in its cell's temporary group");
+        // Where a cell child goes in a world: the persistent cell takes persistent references only (a reference
+        // added there is persistent), and a persistent reference given a grid cell goes to the world's persistent
+        // cell, made or copied first when needed (before this record's ID is taken).
+        Value placed = op;
+        if (IsCellChildType(t) && !StrOr(op, "parent", "").empty()) {
+            const std::string parentText = StrOr(op, "parent", "");
+            uint32_t cell;
+            const std::vector<Path>* found = ResolveForm(parentText, &cell, true) ? doc.Find(cell) : nullptr;
+            if (found && found->size() == 1 && TypeOf(*doc.At((*found)[0])) == "CELL") {
+                uint32_t world = 0;
+                CellKind kind = KindOfCell((*found)[0], &world);
+                if (kind == CellKind::Persistent) {
+                    if (!IsPlacedType(t)) return Fail("bad_parent", parentText + " is its world's persistent cell: a " + t + " belongs to a grid cell");
+                    if (!(flags & 0x400)) {
+                        flags |= 0x400;
+                        Warn(t + " added to the world's persistent cell " + parentText + ": made persistent, as everything there is");
+                    }
+                } else if (kind == CellKind::Grid && IsPlacedType(t) && (flags & 0x400)) {
+                    std::string pc;
+                    if (!PersistentCellFor(FormKey(world), &pc)) return false;
+                    placed.Set("parent", Value::Str(pc));
+                    Warn(t + " is persistent: placed in the world's persistent cell " + pc + ", not in the grid cell " + parentText);
+                }
+            }
+        }
         // An ID: the one asked for, or the next free one at or above 0x800.
         const auto& index = doc.Index();
         std::set<uint32_t> used;
@@ -1874,9 +2564,12 @@ struct Editor::Impl {
         for (const auto& en : index)
             if (en.first >> 24 >= self) used.insert(en.first & 0xFFFFFF);
         uint32_t id;
-        // HEDR's next object ID past 0xFFFFFF means every ID was given out: no wrapping back to 0x800.
-        uint32_t next = NextObjectId();
-        if (next > 0xFFFFFF && !op.Find("objectId")) return Fail("id_exhausted", "no object IDs left: HEDR's next object ID is past FFFFFF");
+        // HEDR's next object ID: the counter is its low 24 bits. The high byte is kept as found (the Bethesda
+        // masters store FF there). Past FFFFFF nothing is left: no wrapping back to 0x800.
+        const uint32_t nextStored = NextObjectId();
+        const uint32_t nextHigh = nextStored & 0xFF000000u;
+        const uint32_t next = nextStored & 0xFFFFFF;
+        auto nextAfter = [&](uint32_t used1) { return nextHigh | std::min<uint32_t>(used1 + 1, 0xFFFFFF); };
         std::optional<uint32_t> newNext;
         if (const Value* want = op.Find("objectId")) {
             int64_t v = 0;
@@ -1887,13 +2580,13 @@ struct Editor::Impl {
             if (used.count(id)) return Fail("id_in_use", "object ID " + Hex6(id) + " is already used here");
             if (id < 0x800 && e.version_ < 1.705f) return Fail("low_id_needs_171", "object IDs below 0x800 need HEDR 1.71");
             if (id < 0x800 && e.masters_.empty()) return Fail("low_id_needs_master", "a plugin with no masters reads IDs below 0x800 as the engine's own");
-            if (id >= next) newNext = id + 1;
+            if (id >= next) newNext = nextAfter(id);
         } else {
             id = std::max<uint32_t>(next, 0x800);
-            while (used.count(id)) ++id;
-            newNext = id + 1;
+            while (id <= 0xFFFFFF && used.count(id)) ++id;
+            if (id > 0xFFFFFF) return Fail("id_exhausted", "no object IDs left: every ID from HEDR's next object ID to FFFFFF is used");
+            newNext = nextAfter(id);
         }
-        if (id > 0xFFFFFF) return Fail("id_exhausted", "no object IDs left");
         if (IsLightSelf() && id > 0xFFF) {
             return Fail("light_full", doc.name() + " is light: object ID " + Hex6(id) + " is past 0xFFF");
         }
@@ -1953,8 +2646,8 @@ struct Editor::Impl {
         rec->plain = plain;
 
         Path group;
-        if (!GroupForNew(type, formId, flags, op, &group)) return false;
-        AppendRecord(group, rec);
+        if (!GroupForNew(type, formId, flags, placed, &group)) return false;
+        InsertInGroup(group, rec);
         if (t == "CELL" && StrOr(op, "parent", "").empty()) BumpIncc(+1);
         if (!RefreshHedr(newNext ? std::optional<uint32_t>(*newNext) : std::nullopt)) return false;
         res.newForm = doc.name() + ":" + Hex6(formId);
@@ -2946,7 +3639,7 @@ struct Editor::Impl {
         }
         NodePtr copy = BuildCopy(*rec, rt, srcMasters, mapped, localizedSrc);
         if (!copy) return false;
-        AppendRecord(group, copy);
+        InsertInGroup(group, copy);
         if (rt == "CELL" && chain.size() >= 2 && chain[chain.size() - 2]->isGroup && chain[chain.size() - 2]->groupType() == 3) BumpIncc(+1);
         if (!RefreshHedr()) return false;
         if (!SyncOnam(rt, rec->flags(), targetId, true)) return false;
@@ -3227,6 +3920,26 @@ struct Editor::Impl {
             Changed(formText, "unchanged", "flags");
             return true;
         }
+        const bool force = BoolOr(op, "force", false);
+        std::string rt = TypeOf(node);
+        if ((before ^ after) & 0x400) {
+            if ((rt == "LAND" || rt == "NAVM") && (after & 0x400)) {
+                return Fail("bad_op", formText + " is a " + rt + ": never persistent, it sits in its cell's temporary group");
+            }
+            if (rt == "CELL") {
+                std::string why = (after & 0x400) ? " Persistent marks a world's persistent cell (the one directly under the world, without a grid); "
+                                                    "setting it does not make this cell that one"
+                                                  : " Persistent marks a world's persistent cell; clearing it does not make it a grid cell";
+                if (!force) return Fail("bad_op", formText + ":" + why + "; force sets the bit anyway");
+                Warn(formText + ":" + why + "; set anyway");
+            }
+            Path cp;
+            uint32_t world = 0;
+            CellKind kind = IsPlacedType(rt) && CellOfChild(path, &cp) ? KindOfCell(cp, &world) : CellKind::Unknown;
+            if (kind == CellKind::Grid || kind == CellKind::Persistent) {
+                return SetPersistentExterior(op, formText, path, before, after, world, force);
+            }
+        }
         auto c = std::make_shared<Node>(node);
         c->span = nullptr;
         c->spanSize = 0;
@@ -3242,7 +3955,6 @@ struct Editor::Impl {
             c->owned.reset();
         }
         SetU32(c.get(), 8, after);
-        std::string rt = TypeOf(node);
         if (IsPlacedType(rt) && ((before ^ after) & 0x400)) {
             // Persistent placed references sit in their cell's persistent group (8), temporary ones in the
             // temporary group (9); an override's ONAM entry follows (temporary ones only).
@@ -3251,6 +3963,60 @@ struct Editor::Impl {
         } else {
             PutRecord(path, c);
         }
+        char a[16], b[16];
+        snprintf(a, sizeof(a), "%08X", before);
+        snprintf(b, sizeof(b), "%08X", after);
+        Changed(formText, "set-flags", "flags", a, b);
+        return true;
+    }
+
+    // set-flags Persistent on a reference in a world: a persistent one lives in the world's persistent cell (the
+    // one here, the masters' copied, or a new one), a temporary one in the grid cell its position lies in (here, or
+    // the masters' copied; none anywhere: refused). The cell it leaves stays. force: when no place can be had,
+    // the flag alone, with a warning.
+    bool SetPersistentExterior(const Value& op, const std::string& formText, const Path& path, uint32_t before, uint32_t after,
+                               uint32_t world, bool force) {
+        NodePtr start = doc.rootPtr();
+        size_t changes = res.changes.size(), warnings = res.warnings.size();
+        const bool toPersistent = (after & 0x400) != 0;
+        const std::string worldText = FormKey(world);
+        const std::string rt = TypeOf(*doc.At(path));
+        auto place = [&]() {
+            std::string target;
+            if (toPersistent) {
+                if (!PersistentCellFor(worldText, &target)) return false;
+            } else {
+                float pos[3];
+                if (!PositionOf(*doc.At(path), pos)) {
+                    return Fail("bad_op", formText + " has no DATA position, so the grid cell it belongs to is unknown; move it with move-ref and a cell");
+                }
+                if (!GridCellFor(worldText, GridAt(pos[0]), GridAt(pos[1]), &target)) return false;
+            }
+            return PlaceRefUnder(formText, target, toPersistent ? 8 : 9, after, nullptr);
+        };
+        if (!place()) {
+            if (!force) return false;
+            std::string why = res.message;
+            doc.SetRoot(start);
+            e.LoadHeaderFacts();
+            res.ok = true;
+            res.code.clear();
+            res.message.clear();
+            res.changes.resize(changes);
+            res.warnings.resize(warnings);
+            Path p;
+            uint32_t s;
+            if (!FindUnique(formText, op, &p, &s)) return false;
+            auto c = std::make_shared<Node>(*doc.At(p));
+            c->span = nullptr;
+            c->spanSize = 0;
+            SetU32(c.get(), 8, after);
+            PutRecord(p, c);
+            Warn(formText + ": the flag changed, the record stays in its group (" + why + ")");
+        }
+        uint32_t stored;
+        if (!ResolveForm(formText, &stored)) return false;
+        if (!SyncOnam(rt, toPersistent ? before : after, stored, !toPersistent)) return false;
         char a[16], b[16];
         snprintf(a, sizeof(a), "%08X", before);
         snprintf(b, sizeof(b), "%08X", after);
@@ -3796,6 +4562,7 @@ struct Editor::Impl {
         if (name == "rebuild-onam") return OpRebuildOnam(op);
         if (name == "sort-masters") return OpSortMasters(op);
         if (name == "set-flags") return OpSetFlags(op);
+        if (name == "move-ref") return OpMoveRef(op);
         if (name == "set-form-version") return OpSetFormVersion(op);
         if (name == "set-header") return OpSetHeader(op);
         if (name == "apply-map") return OpApplyMap(op);
@@ -4315,7 +5082,10 @@ const char* OpHelp() {
       list's count (KSIZ ...) while the list is there; force accepts these.
       true / false only fit a bool value. EDID:
       unique in the plugin (duplicate_edid), "" removes it, a GMST override's
-      is refused (force).
+      is refused (force). WRLD WNAM: no world its own parent, no loop
+      (circular_parent). CELL: the interior bit of DATA and a grid cell's
+      XCLC x / y say where it sits and are not changed (cell_placement, also
+      by add-sub / remove-sub; force).
   {"op":"set","form":F,"field":"DATA","raw":"0A0B..."}
       A whole subrecord's bytes; the catalog is not involved.
   {"op":"add-sub","form":F,"sig":"FULL","value":"Name"}   or "raw":"hex"
@@ -4342,12 +5112,19 @@ const char* OpHelp() {
   {"op":"add-record","type":"WEAP","edid":"MySword","subs":[{"sig":"FULL","value":"x"},..]
                      [,"parent":CELL|DIAL|WRLD][,"flags":n][,"objectId":"000900"]
                      [,"grid":[x,y]][,"persistentCell":true]}
-      A new form at the next free object ID (none past FFFFFF: id_exhausted).
+      A new form at the next free object ID (HEDR's next object ID: its low 24
+      bits count, its high byte is kept; none past FFFFFF: id_exhausted).
       Records under a CELL, DIAL or WRLD name it in parent; other types take
-      none. An exterior CELL gets XCLC from grid; persistentCell makes the
-      world's one persistent cell. Refused: PLYR, NAVI, a GMST without edid, a
-      second LAND in a cell or one in an interior cell, an editor ID another
-      record has. edid "" writes no EDID. Result: newForm.
+      none. An exterior CELL gets XCLC from grid; one cell per grid of a world
+      (cell_exists, checked in the masters' files too with --data).
+      persistentCell (no grid) makes the world's one persistent cell, flagged
+      Persistent, written before the world's blocks (persistent_cell_exists
+      when the plugin or a master has it). A reference added to the persistent
+      cell is persistent; a persistent reference given a grid cell goes to the
+      world's persistent cell (made, or copied from a master, first).
+      Refused: PLYR, NAVI, a GMST without edid, a second LAND in a cell or one
+      in an interior or the persistent cell, LAND / NAVM with Persistent, an
+      editor ID another record has. edid "" writes no EDID. Result: newForm.
   {"op":"copy-as-override","from":"path\\Source.esm","form":"Skyrim.esm:012EB7"[,"replace":true]}
       A record from another plugin, with its group chain and parent records
       (a REFR brings its CELL, a CELL its WRLD). Unchanged bytes where the two
@@ -4391,9 +5168,29 @@ const char* OpHelp() {
       indexes above it move down. Values that look like FormIDs of this plugin
       the catalog doesn't mark refuse it unless force.
   {"op":"set-flags","form":F,"set":"0x400","clear":"0x0"}
-      Persistent on a placed reference of an interior cell moves it to the
-      cell's persistent or temporary group, and its ONAM entry follows; in an
-      exterior cell it is refused (force: the flag only).
+      Persistent on a placed reference moves it, and its ONAM entry follows.
+      Interior: to its cell's persistent or temporary group. In a world: a
+      persistent one to the world's persistent cell (this plugin's, else the
+      masters' copied from their files, else a new one), a temporary one to
+      the grid cell its DATA position lies in (this plugin's or the masters'
+      copied; none anywhere: no_cell; a master's world without --data:
+      needs_data; force: the flag only). The cell it leaves stays. Refused:
+      Persistent on LAND / NAVM, and any change of it on a CELL (it marks the
+      world's persistent cell; force).
+  {"op":"move-ref","form":F,"cell":C}   {"op":"move-ref","form":F,"position":[x,y,z][,"world":W]}
+  {"op":"move-ref","form":F,"cell":C,"position":[x,y,z]}
+      A placed reference to another cell, FormID and fields kept; groups it
+      leaves empty go, the cell stays. cell: an interior cell (group 8 or 9 by
+      the Persistent flag), or a world's cell: a persistent reference goes to
+      the world's persistent cell, a temporary one to the grid cell named (a
+      position given must lie in it: bad_op unless force). position alone: the
+      grid cell holding it in the reference's world (or world), copied from a
+      master when the plugin lacks it (needs --data), none anywhere: no_cell;
+      a persistent reference stays in its persistent cell, only DATA changes.
+      A master's cell named is copied first. Refused: LAND, NAVM, other record
+      types, a temporary reference into the persistent cell, a cell that is no
+      CELL. Warnings: a door with XTEL, references here that have it as their
+      enable parent. ONAM is not touched.
   {"op":"set-form-version","form":F,"version":43}
       The record header's form version only, for tests; the body is not converted.
   {"op":"set-header","author":"..","description":"..","version":1.71,"esm":true,"esl":true,"nextObjectId":"0x000900"}
@@ -4409,8 +5206,8 @@ const char* OpHelp() {
   {"op":"rebuild-onam"}
       ONAM made again from the records: every override of a temporary placed
       reference (REFR, ACHR and the other placed types), LAND and NAVM,
-      deleted ones included, sorted. Only for a plugin that keeps ONAM or is
-      ESM-flagged (the game reads it only from masters).
+      deleted ones included, sorted. Only for a plugin that keeps ONAM or is a
+      master (ESM flag, .esm or .esl; the game reads it only from masters).
   {"op":"apply-map","map":"X.esp.json"[,"target":"X.esp"][,"force":true]}
       A FormID map document (.json or .csv: old_id,new_id per record, from a
       compaction) applied to this plugin. If it is the map's plugin, its records
@@ -4434,7 +5231,8 @@ const char* OpHelp() {
 
 F is Owner.esm:XXXXXX, or a stored FormID as eight hex digits. "nth" picks among
 duplicates of one FormID in a file. HEDR's count and next object ID, ONAM and
-INCC follow structural ops; everything else in the header stays as it was.)";
+INCC follow structural ops (ONAM: entries found wherever they are, its order kept;
+a new one sorted in when the list is sorted, else appended); everything else in the header stays as it was.)";
 }
 
 std::string ResultJson(const OpResult& r) {

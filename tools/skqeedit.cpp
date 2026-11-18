@@ -1013,7 +1013,7 @@ was not asked to change as it was.
   skqeedit ops
       The ops and their arguments: set, add-sub, remove-sub, add-item,
       remove-item, add-record, copy-as-override, delete-record, add-master,
-      remove-master, clean-masters, sort-masters, set-flags, set-form-version,
+      remove-master, clean-masters, sort-masters, set-flags, move-ref, set-form-version,
       set-header, rebuild-onam, apply-map.
       --data names the folder with the masters' files: add-master, sort-masters
       and copy-as-override place masters by the load order rules (the masters
@@ -1166,7 +1166,7 @@ int wmain(int argc, wchar_t** argv) {
     for (const wchar_t* op : {L"set", L"add-sub", L"remove-sub", L"add-item", L"remove-item", L"add-record",
                               L"copy-as-override", L"delete-record", L"add-master", L"remove-master", L"clean-masters", L"sort-masters",
                               L"rebuild-onam",
-                              L"set-flags", L"set-form-version", L"set-header", L"apply-map"}) {
+                              L"set-flags", L"move-ref", L"set-form-version", L"set-header", L"apply-map"}) {
         if (cmd == op) return CmdOneOp(cmd, args);
     }
     fprintf(stderr, "unknown command: %ls (try: skqeedit help)\n", cmd.c_str());

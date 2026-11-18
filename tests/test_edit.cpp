@@ -1691,19 +1691,21 @@ void TestPersistentRegroup() {
     CHECK(Tes4SigsOf(g.Out()) == "HEDR MAST DATA ONAM INTV");
     CHECK(!GroupsOf(g.Out(), 0x00012345).empty() && GroupsOf(g.Out(), 0x00012345)[0].first == 9);
 
-    // Exterior: the world's persistent cell is where it would go; refused, force sets the flag only.
+    // Exterior: into the world's persistent cell (TestExteriorPersistentRegroup). A master's world whose
+    // persistent cell can't be looked up (no data folder): refused, force sets the flag only.
     Bytes wrld = Sub("EDID", Str("World"));
-    Bytes ext = Join({Rec("CELL", 0, 0x01000801, Sub("XCLC", Bytes(12, 0))),
-                      Group(0x01000801, 6, Group(0x01000801, 9, Rec("REFR", 0, 0x01000802, refr)))});
-    Bytes world = Join({Rec("WRLD", 0, 0x01000800, wrld), Group(0x01000800, 1, Group(0, 4, Group(0, 5, ext)))});
+    Bytes ext = Join({Rec("CELL", 0, 0x00000801, Sub("XCLC", Bytes(12, 0))),
+                      Group(0x00000801, 6, Group(0x00000801, 9, Rec("REFR", 0, 0x00000802, refr)))});
+    Bytes world = Join({Rec("WRLD", 0, 0x00000800, wrld), Group(0x00000800, 1, Group(0, 4, Group(0, 5, ext)))});
     Bytes extIn = Join({Tes4WithSkyrim(), Group(Label("WRLD"), 0, world)});
     Fixture h(extIn);
-    r = h.ed->Apply(Op(R"({"op":"set-flags","form":"Test.esp:000802","set":"0x400"})"));
-    CHECK(!r.ok && r.code == "bad_op");
+    r = h.ed->Apply(Op(R"({"op":"set-flags","form":"Skyrim.esm:000802","set":"0x400"})"));
+    CHECK(!r.ok && r.code == "needs_data");
     CHECK(Same(h.Out(), extIn));
-    r = h.ed->Apply(Op(R"({"op":"set-flags","form":"Test.esp:000802","set":"0x400","force":true})"));
+    r = h.ed->Apply(Op(R"({"op":"set-flags","form":"Skyrim.esm:000802","set":"0x400","force":true})"));
     CHECK(r.ok && !r.warnings.empty());
-    CHECK(!GroupsOf(h.Out(), 0x01000802).empty() && GroupsOf(h.Out(), 0x01000802)[0].first == 9);
+    CHECK(!GroupsOf(h.Out(), 0x00000802).empty() && GroupsOf(h.Out(), 0x00000802)[0].first == 9);
+    CHECK((FlagsOf(h.Out(), 0x00000802) & 0x400) != 0);
 }
 
 void TestExteriorCells() {
@@ -2353,6 +2355,532 @@ void TestRemoveMaster() {
     CHECK(!r.ok && r.code == "le_format");
 }
 
+// ---- cells, worlds, references (area F) ----------------------------------------------------------------------
+
+uint32_t Packed(int x, int y, int shift) {
+    return static_cast<uint32_t>((static_cast<uint32_t>(x >> shift) << 16) | (static_cast<uint32_t>(y >> shift) & 0xFFFF));
+}
+
+Bytes Xclc(int x, int y) { return Join({U32Bytes(static_cast<uint32_t>(x)), U32Bytes(static_cast<uint32_t>(y)), U32Bytes(0)}); }
+
+Bytes Floats(std::initializer_list<float> v) {
+    Bytes b;
+    for (float f : v) {
+        uint32_t u;
+        std::memcpy(&u, &f, 4);
+        U32(&b, u);
+    }
+    return b;
+}
+
+// A placed reference's body: NAME, then DATA at a position (rotation zero).
+Bytes RefAt(uint32_t base, float x, float y, float z = 0) { return Join({Sub("NAME", U32Bytes(base)), Sub("DATA", Floats({x, y, z, 0, 0, 0}))}); }
+
+// An exterior grid cell inside its block and sub-block, with its children group when given.
+Bytes GridCell(uint32_t id, int x, int y, const Bytes& temporary = {}, const Bytes& persistent = {}) {
+    Bytes kids;
+    if (!persistent.empty()) kids = Join({kids, Group(id, 8, persistent)});
+    if (!temporary.empty()) kids = Join({kids, Group(id, 9, temporary)});
+    Bytes cell = Rec("CELL", 0, id, Join({Sub("DATA", Bytes{0, 0}), Sub("XCLC", Xclc(x, y))}));
+    if (!kids.empty()) cell = Join({cell, Group(id, 6, kids)});
+    return Group(Packed(x, y, 5), 4, Group(Packed(x, y, 3), 5, cell));
+}
+
+// A world record and its children group (content as given).
+Bytes World(uint32_t id, const char* edid, const Bytes& kids, const Bytes& extra = {}) {
+    Bytes w = Rec("WRLD", 0, id, Join({Sub("EDID", Str(edid)), extra}));
+    return kids.empty() ? w : Join({w, Group(id, 1, kids)});
+}
+
+Bytes WorldPlugin(const Bytes& worlds, const Bytes& before = {}) {
+    return Join({Tes4WithSkyrim(), before, Group(Label("WRLD"), 0, worlds)});
+}
+
+// The children of a world's type 1 group, in order: "C<FormID>" for a record, "G<type>" for a group.
+std::string WorldKids(const Bytes& file, uint32_t world) {
+    std::string err, s;
+    auto d = Document::FromMemory(file.data(), file.size(), "Test.esp", &err);
+    if (!d) return "?";
+    const auto* found = d->Find(world);
+    if (!found || found->empty()) return "?";
+    Path p = (*found)[0];
+    Path up(p.begin(), p.end() - 1);
+    const Node& parent = *d->At(up);
+    size_t k = p.back() + 1;
+    if (k >= parent.children.size() || !parent.children[k]->isGroup || parent.children[k]->groupType() != 1) return "";
+    for (const auto& c : parent.children[k]->children) {
+        char buf[16];
+        if (c->isGroup) snprintf(buf, sizeof(buf), "G%u", c->groupType());
+        else snprintf(buf, sizeof(buf), "C%08X", c->formId());
+        s += (s.empty() ? "" : " ") + std::string(buf);
+    }
+    return s;
+}
+
+int CountType(const Bytes& file, const char* type) {
+    std::string err;
+    auto d = Document::FromMemory(file.data(), file.size(), "Test.esp", &err);
+    if (!d) return -1;
+    int n = 0;
+    std::function<void(const Node&)> walk = [&](const Node& x) {
+        for (const auto& c : x.children) {
+            if (c->isGroup) walk(*c);
+            else if (SigText(c->sig()) == type) ++n;
+        }
+    };
+    walk(d->root());
+    return n;
+}
+
+uint32_t HedrCount(const Bytes& file) {
+    Bytes h = Tes4Sub(file, "HEDR");
+    return h.size() >= 8 ? (uint32_t(h[4]) | uint32_t(h[5]) << 8 | uint32_t(h[6]) << 16 | uint32_t(h[7]) << 24) : 0xFFFFFFFF;
+}
+
+uint32_t CountForHedrOf(const Bytes& file) {
+    std::string err;
+    auto d = Document::FromMemory(file.data(), file.size(), "Test.esp", &err);
+    return d ? d->CountForHedr() : 0;
+}
+
+// A Skyrim.esm stand-in for the data folder: one record of each base type the reference checks look at, a world
+// with its persistent cell 000D74 and a grid cell 000910 at (0,0) holding a reference, an interior cell 000920.
+void WriteCellMaster(const std::filesystem::path& dir) {
+    auto rec = [](const char* type, uint32_t id) { return Group(Label(type), 0, Rec(type, 0, id, Sub("EDID", Str(type)))); };
+    Bytes tes4 = Rec("TES4", 1, 0, Sub("HEDR", Hedr(1.71f, 30, 0x1000)));
+    Bytes pcell = Join({Rec("CELL", 0x400, 0x00000D74, Join({Sub("DATA", Bytes{2, 0}), Sub("XCLC", Bytes{0, 0, 0, 0, 0, 0, 0, 0, 0, 0x17, 0, 0})})),
+                        Group(0x00000D74, 6, Group(0x00000D74, 8, Rec("REFR", 0x400, 0x00000D80, RefAt(0x00000A01, 50, 50))))});
+    Bytes grid = GridCell(0x00000910, 0, 0, Rec("REFR", 0, 0x00000911, RefAt(0x00000A01, 100, 100)));
+    Bytes grid2 = GridCell(0x00000912, 1, 0);
+    Bytes tamriel = World(0x00000D3C, "Tamriel", Join({pcell, grid, grid2}));
+    Bytes child = World(0x00000D3D, "ChildWorld", {}, Sub("WNAM", U32Bytes(0x00000D3C)));
+    Bytes interior = Group(Label("CELL"), 0, Group(0, 2, Group(2, 3, Join({Rec("CELL", 0, 0x00000920, Join({Sub("EDID", Str("Inside")), Sub("DATA", Bytes{1, 0})})),
+                                                                             Group(0x00000920, 6, Group(0x00000920, 9, Rec("REFR", 0, 0x00000921, RefAt(0x00000A01, 1, 1))))}))));
+    WriteFileBytes(dir / L"Skyrim.esm",
+                   Join({tes4, rec("STAT", 0x00000A01), rec("DOOR", 0x00000A02), rec("PROJ", 0x00000A03), rec("HAZD", 0x00000A04), rec("NPC_", 0x00000A05),
+                         rec("ECZN", 0x00000A06), rec("SPEL", 0x00000A07), interior, Group(Label("WRLD"), 0, Join({tamriel, child}))}));
+}
+
+void TestExteriorPersistentRegroup() {
+    // An own world: grid cell 000801 at (0,0) with a temporary REFR 000802 at (100,100) and one more at (5000,100), which lies in (1,0).
+    const uint32_t W = 0x01000800, C = 0x01000801, R = 0x01000802, R2 = 0x01000803;
+    Bytes in = WorldPlugin(World(W, "World", GridCell(C, 0, 0, Join({Rec("REFR", 0, R, RefAt(0x00000F00, 100, 100)), Rec("REFR", 0, R2, RefAt(0x00000F00, 5000, 100))}))));
+    Fixture f(in);
+    // Temporary -> persistent: into the world's persistent cell, made here (it has none), written before the blocks.
+    OpResult r = f.ed->Apply(Op(R"({"op":"set-flags","form":"Test.esp:000802","set":"0x400"})"));
+    CHECK(r.ok);
+    Bytes out = f.Out();
+    auto groups = GroupsOf(out, R);
+    CHECK(!groups.empty() && groups[0].first == 8);
+    uint32_t pcell = groups.empty() ? 0 : groups[0].second;
+    CHECK(pcell != C && pcell >> 24 == 1);
+    CHECK((FlagsOf(out, pcell) & 0x400) != 0);
+    CHECK(groups.size() > 2 && groups[1].first == 6 && groups[2].first == 1 && groups[2].second == W);
+    char want[64];
+    snprintf(want, sizeof(want), "C%08X G6 G4", pcell);
+    CHECK(WorldKids(out, W) == want);
+    CHECK(SigsOf(out, pcell) == "DATA XCLC");
+    CHECK(HedrCount(out) == CountForHedrOf(out));
+    // A second one reuses it.
+    r = f.ed->Apply(Op(R"({"op":"set-flags","form":"Test.esp:000803","set":"0x400"})"));
+    CHECK(r.ok);
+    out = f.Out();
+    CHECK(CountType(out, "CELL") == 2);
+    CHECK(!GroupsOf(out, R2).empty() && GroupsOf(out, R2)[0] == std::make_pair(8u, pcell));
+    // Persistent -> temporary: the grid cell its position lies in.
+    r = f.ed->Apply(Op(R"({"op":"set-flags","form":"Test.esp:000802","clear":"0x400"})"));
+    CHECK(r.ok);
+    out = f.Out();
+    CHECK(!GroupsOf(out, R).empty() && GroupsOf(out, R)[0] == std::make_pair(9u, C));
+    // (5000,100) is in (1,0), where no cell exists anywhere: refused.
+    Bytes keep = f.Out();
+    r = f.ed->Apply(Op(R"({"op":"set-flags","form":"Test.esp:000803","clear":"0x400"})"));
+    CHECK(!r.ok && r.code == "no_cell");
+    CHECK(Same(f.Out(), keep));
+    CHECK(HedrCount(f.Out()) == CountForHedrOf(f.Out()));
+
+    // A master's world: its persistent cell is copied from the master's file (needs the data folder).
+    auto temp = std::filesystem::temp_directory_path() / L"skqeedit_f_regroup";
+    std::filesystem::create_directories(temp);
+    WriteCellMaster(temp);
+    // The plugin overrides Tamriel, its grid cell 000910 and that cell's reference 000911.
+    Bytes ov = WorldPlugin(World(0x00000D3C, "Tamriel", GridCell(0x00000910, 0, 0, Rec("REFR", 0, 0x00000911, RefAt(0x00000A01, 100, 100)))));
+    Fixture g(ov);
+    r = g.ed->Apply(Op(R"({"op":"set-flags","form":"Skyrim.esm:000911","set":"0x400"})"));
+    CHECK(!r.ok && r.code == "needs_data");
+    g.ed->SetDataFolder(temp.wstring());
+    r = g.ed->Apply(Op(R"({"op":"set-flags","form":"Skyrim.esm:000911","set":"0x400"})"));
+    CHECK(r.ok);
+    out = g.Out();
+    CHECK(!GroupsOf(out, 0x00000911).empty() && GroupsOf(out, 0x00000911)[0] == std::make_pair(8u, 0x00000D74u));
+    CHECK(WorldKids(out, 0x00000D3C) == "C00000D74 G6 G4");
+    CHECK(BytesOf(out, 0x00000D74, "XCLC") == (Bytes{0, 0, 0, 0, 0, 0, 0, 0, 0, 0x17, 0, 0}));  // as the master has it
+    CHECK((FlagsOf(out, 0x00000D74) & 0x400) != 0);
+    // The grid cell override stays.
+    CHECK(CountType(out, "CELL") == 2);
+    // And back: the master's grid cell holding the position is here already.
+    r = g.ed->Apply(Op(R"({"op":"set-flags","form":"Skyrim.esm:000911","clear":"0x400"})"));
+    CHECK(r.ok);
+    CHECK(!GroupsOf(g.Out(), 0x00000911).empty() && GroupsOf(g.Out(), 0x00000911)[0] == std::make_pair(9u, 0x00000910u));
+    // A persistent override whose grid cell the plugin lacks: the master's cell is copied.
+    Bytes ov2 = WorldPlugin(World(0x00000D3C, "Tamriel", Join({Rec("CELL", 0x400, 0x00000D74, Sub("DATA", Bytes{2, 0})),
+                                                               Group(0x00000D74, 6, Group(0x00000D74, 8, Rec("REFR", 0x400, 0x00000D80, RefAt(0x00000A01, 4200, 50))))})));
+    Fixture h(ov2);
+    h.ed->SetDataFolder(temp.wstring());
+    r = h.ed->Apply(Op(R"({"op":"set-flags","form":"Skyrim.esm:000D80","clear":"0x400"})"));
+    CHECK(r.ok);
+    out = h.Out();
+    CHECK(!GroupsOf(out, 0x00000D80).empty() && GroupsOf(out, 0x00000D80)[0] == std::make_pair(9u, 0x00000912u));
+    CHECK(WorldKids(out, 0x00000D3C) == "C00000D74 G4");
+    CHECK(HedrCount(out) == CountForHedrOf(out));
+    std::filesystem::remove_all(temp);
+}
+
+void TestPersistentCellPlacement() {
+    const uint32_t W = 0x01000800;
+    Fixture f(WorldPlugin(World(W, "World", GridCell(0x01000801, 0, 0))));
+    // A persistent cell has no grid.
+    OpResult r = f.ed->Apply(Op(R"({"op":"add-record","type":"CELL","parent":"Test.esp:000800","persistentCell":true,"grid":[0,0]})"));
+    CHECK(!r.ok && r.code == "bad_op");
+    // persistentCell writes the flag itself and goes before the blocks.
+    r = f.ed->Apply(Op(R"({"op":"add-record","type":"CELL","parent":"Test.esp:000800","persistentCell":true})"));
+    CHECK(r.ok);
+    Bytes out = f.Out();
+    uint32_t p = 0x01000000 | static_cast<uint32_t>(strtoul(r.newForm.substr(r.newForm.find(':') + 1).c_str(), nullptr, 16));
+    CHECK((FlagsOf(out, p) & 0x400) != 0);
+    char want[64];
+    snprintf(want, sizeof(want), "C%08X G4", p);
+    CHECK(WorldKids(out, W) == want);
+    // A second cell at one grid: refused.
+    r = f.ed->Apply(Op(R"({"op":"add-record","type":"CELL","parent":"Test.esp:000800","grid":[0,0]})"));
+    CHECK(!r.ok && r.code == "cell_exists");
+    r = f.ed->Apply(Op(R"({"op":"add-record","type":"CELL","parent":"Test.esp:000800","grid":[0,1]})"));
+    CHECK(r.ok);
+
+    // A grid or the persistent cell the master's world already has: refused with the data folder, a warning without.
+    auto temp = std::filesystem::temp_directory_path() / L"skqeedit_f_cells";
+    std::filesystem::create_directories(temp);
+    WriteCellMaster(temp);
+    Bytes ov = WorldPlugin(World(0x00000D3C, "Tamriel", {}));
+    Fixture g(ov);
+    r = g.ed->Apply(Op(R"({"op":"add-record","type":"CELL","parent":"Skyrim.esm:000D3C","grid":[0,0]})"));
+    CHECK(r.ok && HasWarning(r, "not checked"));
+    CHECK(g.ed->Undo());
+    g.ed->SetDataFolder(temp.wstring());
+    r = g.ed->Apply(Op(R"({"op":"add-record","type":"CELL","parent":"Skyrim.esm:000D3C","grid":[0,0]})"));
+    CHECK(!r.ok && r.code == "cell_exists" && r.message.find("000910") != std::string::npos);
+    r = g.ed->Apply(Op(R"({"op":"add-record","type":"CELL","parent":"Skyrim.esm:000D3C","persistentCell":true})"));
+    CHECK(!r.ok && r.code == "persistent_cell_exists");
+    r = g.ed->Apply(Op(R"({"op":"add-record","type":"CELL","parent":"Skyrim.esm:000D3C","grid":[5,5]})"));
+    CHECK(r.ok && !HasWarning(r, "not checked"));
+    CHECK(Same(Tes4Sub(g.Out(), "MAST"), Str("Skyrim.esm")));
+
+    // A copied persistent cell goes before the blocks too.
+    Fixture h(WorldPlugin(World(0x00000D3C, "Tamriel", GridCell(0x00000910, 0, 0))));
+    std::string op = R"({"op":"copy-as-override","from":")" + JsonPath(temp / L"Skyrim.esm") + R"(","form":"Skyrim.esm:000D74"})";
+    r = h.ed->Apply(Op(op.c_str()));
+    CHECK(r.ok);
+    CHECK(WorldKids(h.Out(), 0x00000D3C) == "C00000D74 G4");
+    std::filesystem::remove_all(temp);
+}
+
+void TestCellPlacementFields() {
+    // XCLC x / y and the interior bit of DATA say where a cell belongs: set, add-sub and remove-sub keep them.
+    const uint32_t W = 0x01000800, C = 0x01000801;
+    Bytes in = WorldPlugin(World(W, "World", GridCell(C, 0, 0)));
+    Fixture f(in);
+    OpResult r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000801","field":"XCLC.x","value":40})"));
+    CHECK(!r.ok && r.code == "cell_placement");
+    r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000801","field":"XCLC","raw":"280000000000000000000000"})"));
+    CHECK(!r.ok && r.code == "cell_placement");
+    r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000801","field":"DATA","raw":"0100"})"));
+    CHECK(!r.ok && r.code == "cell_placement");
+    r = f.ed->Apply(Op(R"({"op":"remove-sub","form":"Test.esp:000801","sig":"XCLC"})"));
+    CHECK(!r.ok && r.code == "cell_placement");
+    CHECK(Same(f.Out(), in));
+    // Other bits and values stay editable.
+    r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000801","field":"DATA","raw":"0200"})"));
+    CHECK(r.ok);
+    r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000801","field":"XCLC","raw":"000000000000000001000000"})"));
+    CHECK(r.ok);
+    // force: written, with a warning that the cell stays where it is.
+    r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000801","field":"XCLC.x","value":40,"force":true})"));
+    CHECK(r.ok && !r.warnings.empty());
+    // Interior: the bit stays set, no XCLC comes in.
+    Fixture g(SamplePlugin());
+    r = g.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000801","field":"DATA","raw":"0000"})"));
+    CHECK(!r.ok && r.code == "cell_placement");
+    r = g.ed->Apply(Op(R"({"op":"add-sub","form":"Test.esp:000801","sig":"XCLC","raw":"000000000000000000000000"})"));
+    CHECK(!r.ok && r.code == "cell_placement");
+    r = g.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000801","field":"DATA","raw":"0300"})"));
+    CHECK(r.ok);
+}
+
+void TestPersistentFlagRules() {
+    const uint32_t W = 0x01000800, C = 0x01000801, P = 0x01000802;
+    Bytes pcell = Join({Rec("CELL", 0x400, P, Sub("DATA", Bytes{0, 0})), GridCell(C, 0, 0, Rec("LAND", 0, 0x01000803, Sub("DATA", U32Bytes(0))))});
+    Bytes in = WorldPlugin(World(W, "World", pcell));
+    Fixture f(in);
+    // LAND and NAVM are never persistent.
+    OpResult r = f.ed->Apply(Op(R"({"op":"set-flags","form":"Test.esp:000803","set":"0x400"})"));
+    CHECK(!r.ok && r.code == "bad_op");
+    r = f.ed->Apply(Op(R"({"op":"add-record","type":"NAVM","parent":"Test.esp:000801","flags":1024})"));
+    CHECK(!r.ok && r.code == "bad_op");
+    // 0x400 on a CELL marks the world's persistent cell: not a flag to flip.
+    r = f.ed->Apply(Op(R"({"op":"set-flags","form":"Test.esp:000802","clear":"0x400"})"));
+    CHECK(!r.ok && r.code == "bad_op");
+    r = f.ed->Apply(Op(R"({"op":"set-flags","form":"Test.esp:000801","set":"0x400"})"));
+    CHECK(!r.ok && r.code == "bad_op");
+    Fixture s(SamplePlugin());
+    r = s.ed->Apply(Op(R"({"op":"set-flags","form":"Test.esp:000801","set":"0x400"})"));
+    CHECK(!r.ok && r.code == "bad_op");
+    CHECK(s.ed->Apply(Op(R"({"op":"set-flags","form":"Test.esp:000801","set":"0x80"})")).ok);
+    CHECK(Same(f.Out(), in));
+    // A reference added to the persistent cell is persistent.
+    r = f.ed->Apply(Op(R"({"op":"add-record","type":"REFR","parent":"Test.esp:000802"})"));
+    CHECK(r.ok);
+    Bytes out = f.Out();
+    uint32_t ref = 0x01000000 | static_cast<uint32_t>(strtoul(r.newForm.substr(r.newForm.find(':') + 1).c_str(), nullptr, 16));
+    CHECK(!GroupsOf(out, ref).empty() && GroupsOf(out, ref)[0] == std::make_pair(8u, P));
+    CHECK((FlagsOf(out, ref) & 0x400) != 0);
+    // No LAND there.
+    r = f.ed->Apply(Op(R"({"op":"add-record","type":"LAND","parent":"Test.esp:000802"})"));
+    CHECK(!r.ok && r.code == "bad_parent");
+    // A persistent reference given a grid cell goes to the world's persistent cell.
+    r = f.ed->Apply(Op(R"({"op":"add-record","type":"ACHR","parent":"Test.esp:000801","flags":1024})"));
+    CHECK(r.ok);
+    out = f.Out();
+    ref = 0x01000000 | static_cast<uint32_t>(strtoul(r.newForm.substr(r.newForm.find(':') + 1).c_str(), nullptr, 16));
+    CHECK(!GroupsOf(out, ref).empty() && GroupsOf(out, ref)[0] == std::make_pair(8u, P));
+    CHECK(HedrCount(out) == CountForHedrOf(out));
+}
+
+void TestPlacedFormIdTypes() {
+    // NAME of a placed reference, WNAM, XEZN: the kinds each holds.
+    auto temp = std::filesystem::temp_directory_path() / L"skqeedit_f_types";
+    std::filesystem::create_directories(temp);
+    WriteCellMaster(temp);
+    Bytes cellKids = Group(0x01000801, 6, Group(0x01000801, 9, Join({Rec("REFR", 0, 0x01000802, RefAt(0x00000A01, 0, 0)), Rec("ACHR", 0, 0x01000803, RefAt(0x00000A05, 0, 0)),
+                                                                     Rec("PGRE", 0, 0x01000804, RefAt(0x00000A03, 0, 0)), Rec("PHZD", 0, 0x01000805, RefAt(0x00000A04, 0, 0))})));
+    Bytes interior = Group(Label("CELL"), 0, Group(1, 2, Group(0, 3, Join({Rec("CELL", 0, 0x01000801, Join({Sub("EDID", Str("C")), Sub("DATA", Bytes{1, 0})})), cellKids}))));
+    Bytes worlds = Join({World(0x01000806, "A", {}), World(0x01000807, "B", {}, Sub("WNAM", U32Bytes(0x01000806)))});
+    Bytes in = Join({Tes4WithSkyrim(), interior, Group(Label("WRLD"), 0, worlds)});
+    Fixture f(in);
+    f.ed->SetDataFolder(temp.wstring());
+    struct Case {
+        const char* form;
+        const char* field;
+        const char* value;
+        bool ok;
+    };
+    const Case cases[] = {
+        {"Test.esp:000802", "NAME", "Skyrim.esm:000A05", false},  // REFR -> NPC_
+        {"Test.esp:000802", "NAME", "Skyrim.esm:000A04", false},  // REFR -> HAZD
+        {"Test.esp:000802", "NAME", "Skyrim.esm:000A02", true},   // REFR -> DOOR
+        {"Test.esp:000802", "NAME", "Skyrim.esm:000A07", true},   // REFR -> SPEL (one in Skyrim.esm)
+        {"Test.esp:000803", "NAME", "Skyrim.esm:000A01", false},  // ACHR -> STAT
+        {"Test.esp:000804", "NAME", "Skyrim.esm:000A01", false},  // PGRE -> STAT
+        {"Test.esp:000804", "NAME", "Skyrim.esm:000A04", true},   // PGRE -> HAZD
+        {"Test.esp:000805", "NAME", "Skyrim.esm:000A03", true},   // PHZD -> PROJ
+        {"Test.esp:000805", "NAME", "Skyrim.esm:000A05", false},  // PHZD -> NPC_
+        {"Test.esp:000807", "WNAM", "Skyrim.esm:000A01", false},  // a STAT as parent world
+        {"Test.esp:000807", "WNAM", "Skyrim.esm:000D3C", true},
+    };
+    for (const Case& c : cases) {
+        std::string op = std::string(R"({"op":"set","form":")") + c.form + R"(","field":")" + c.field + R"(","value":")" + c.value + R"("})";
+        OpResult r = f.ed->Apply(Op(op.c_str()));
+        CHECK(r.ok == c.ok);
+        if (!c.ok) CHECK(r.code == "wrong_type");
+    }
+    // XEZN: an encounter zone.
+    OpResult r = f.ed->Apply(Op(R"({"op":"add-sub","form":"Test.esp:000802","sig":"XEZN","value":"Skyrim.esm:000A01"})"));
+    CHECK(!r.ok && r.code == "wrong_type");
+    r = f.ed->Apply(Op(R"({"op":"add-sub","form":"Test.esp:000801","sig":"XEZN","value":"Skyrim.esm:000A01"})"));
+    CHECK(!r.ok && r.code == "wrong_type");
+    CHECK(f.ed->Apply(Op(R"({"op":"add-sub","form":"Test.esp:000802","sig":"XEZN","value":"Skyrim.esm:000A06"})")).ok);
+    // A new reference's NAME in add-record.
+    r = f.ed->Apply(Op(R"({"op":"add-record","type":"ACHR","parent":"Test.esp:000801","subs":[{"sig":"NAME","value":"Skyrim.esm:000A01"}]})"));
+    CHECK(!r.ok && r.code == "wrong_type");
+    // WNAM: not the world itself, no loop.
+    r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000807","field":"WNAM","value":"Test.esp:000807"})"));
+    CHECK(!r.ok && r.code == "circular_parent");
+    r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000807","field":"WNAM","value":"Test.esp:000806"})"));
+    CHECK(r.ok);
+    r = f.ed->Apply(Op(R"({"op":"add-sub","form":"Test.esp:000806","sig":"WNAM","value":"Test.esp:000807"})"));
+    CHECK(!r.ok && r.code == "circular_parent");
+    std::filesystem::remove_all(temp);
+}
+
+void TestOnamInEsl() {
+    // An .esl is a master by its extension, ESM flag or not: ONAM is kept up for it.
+    Bytes tes4 = Rec("TES4", 0, 0, Join({Sub("HEDR", Hedr(1.71f, 9, 0x800)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0)), Sub("INTV", U32Bytes(1))}));
+    Bytes cell = Join({Sub("EDID", Str("Cell")), Sub("DATA", Bytes{1, 0})});
+    Bytes kids = Group(0x00000900, 6, Group(0x00000900, 8, Rec("REFR", 0x400, 0x00012345, PlacedBody())));
+    Bytes in = Join({tes4, Group(Label("CELL"), 0, Group(0, 2, Group(0, 3, Join({Rec("CELL", 0, 0x00000900, cell), kids}))))});
+    Fixture f(in, "Test.esl");
+    OpResult r = f.ed->Apply(Op(R"({"op":"set-flags","form":"Skyrim.esm:012345","clear":"0x400"})"));
+    CHECK(r.ok);
+    CHECK(Tes4Sub(f.Out(), "ONAM") == Ids({0x00012345}));
+    Fixture g(in, "Test.esp");
+    CHECK(g.ed->Apply(Op(R"({"op":"set-flags","form":"Skyrim.esm:012345","clear":"0x400"})")).ok);
+    CHECK(Tes4Sub(g.Out(), "ONAM").empty());
+}
+
+void TestMoveRef() {
+    // Interior: two own cells 000801 (with REFR 000802, persistent REFR 000803, LAND-free) and 000804.
+    Bytes kidsA = Group(0x01000801, 6, Join({Group(0x01000801, 8, Rec("REFR", 0x400, 0x01000803, RefAt(0x00000F00, 1, 1))),
+                                             Group(0x01000801, 9, Join({Rec("REFR", 0, 0x01000802, RefAt(0x00000F00, 1, 1)),
+                                                                        Rec("REFR", 0, 0x01000805, Join({RefAt(0x00000F00, 1, 1), Sub("XTEL", Bytes(32, 0))}))}))}));
+    Bytes cellA = Rec("CELL", 0, 0x01000801, Join({Sub("EDID", Str("A")), Sub("DATA", Bytes{1, 0})}));
+    Bytes cellB = Rec("CELL", 0, 0x01000804, Join({Sub("EDID", Str("B")), Sub("DATA", Bytes{1, 0})}));
+    Bytes interior = Group(Label("CELL"), 0, Join({Group(1, 2, Group(0, 3, Join({cellA, kidsA}))), Group(4, 2, Group(0, 3, cellB))}));
+    // An own world 000810: grid cells 000811 (0,0) with REFR 000812 and LAND 000813, 000814 (1,0), 000815 (40,40); persistent cell 000816
+    // with persistent REFR 000817.
+    const uint32_t W = 0x01000810;
+    Bytes pc = Join({Rec("CELL", 0x400, 0x01000816, Sub("DATA", Bytes{0, 0})), Group(0x01000816, 6, Group(0x01000816, 8, Rec("REFR", 0x400, 0x01000817, RefAt(0x00000F00, 10, 10))))});
+    Bytes c0 = GridCell(0x01000811, 0, 0, Join({Rec("REFR", 0, 0x01000812, RefAt(0x00000F00, 100, 100)), Rec("LAND", 0, 0x01000813, Sub("DATA", U32Bytes(0)))}));
+    Bytes world = World(W, "World", Join({pc, c0, GridCell(0x01000814, 1, 0), GridCell(0x01000815, 40, 40)}));
+    Bytes in = Join({Tes4WithSkyrim(), interior, Group(Label("WRLD"), 0, world)});
+    Fixture f(in);
+    // Refusals.
+    OpResult r = f.ed->Apply(Op(R"({"op":"move-ref","form":"Test.esp:000813","cell":"Test.esp:000814"})"));
+    CHECK(!r.ok && r.code == "bad_op");  // LAND
+    r = f.ed->Apply(Op(R"({"op":"move-ref","form":"Test.esp:000802","cell":"Test.esp:000810"})"));
+    CHECK(!r.ok && r.code == "bad_parent");  // a WRLD
+    r = f.ed->Apply(Op(R"({"op":"move-ref","form":"Test.esp:000802","cell":"Test.esp:000999"})"));
+    CHECK(!r.ok && r.code == "not_found");
+    r = f.ed->Apply(Op(R"({"op":"move-ref","form":"Test.esp:000802"})"));
+    CHECK(!r.ok && r.code == "bad_op");  // neither cell nor position
+    r = f.ed->Apply(Op(R"({"op":"move-ref","form":"Test.esp:000812","position":[5000,5000,0]})"));
+    CHECK(!r.ok && r.code == "no_cell");  // (1,1): no cell there
+    r = f.ed->Apply(Op(R"({"op":"move-ref","form":"Test.esp:000812","cell":"Test.esp:000814","position":[100,100,0]})"));
+    CHECK(!r.ok && r.code == "bad_op");  // the position lies in (0,0)
+    r = f.ed->Apply(Op(R"({"op":"move-ref","form":"Test.esp:000802","cell":"Test.esp:000816"})"));
+    CHECK(!r.ok && r.code == "bad_op");  // a temporary reference into the persistent cell
+    CHECK(Same(f.Out(), in));
+    // Same cell: unchanged.
+    r = f.ed->Apply(Op(R"({"op":"move-ref","form":"Test.esp:000802","cell":"Test.esp:000801"})"));
+    CHECK(r.ok && !r.changes.empty() && r.changes[0].what == "unchanged");
+    // Interior to interior: temporary to 9, persistent to 8; the emptied groups go, the cell stays.
+    r = f.ed->Apply(Op(R"({"op":"move-ref","form":"Test.esp:000802","cell":"Test.esp:000804"})"));
+    CHECK(r.ok);
+    CHECK(!GroupsOf(f.Out(), 0x01000802).empty() && GroupsOf(f.Out(), 0x01000802)[0] == std::make_pair(9u, 0x01000804u));
+    r = f.ed->Apply(Op(R"({"op":"move-ref","form":"Test.esp:000803","cell":"Test.esp:000804"})"));
+    CHECK(r.ok);
+    Bytes out = f.Out();
+    CHECK(!GroupsOf(out, 0x01000803).empty() && GroupsOf(out, 0x01000803)[0] == std::make_pair(8u, 0x01000804u));
+    {
+        auto g = GroupsOf(out, 0x01000805);  // still in A's 9; A's 8 is gone
+        CHECK(!g.empty() && g[0] == std::make_pair(9u, 0x01000801u));
+    }
+    // A door with a teleport: moved, with a warning.
+    r = f.ed->Apply(Op(R"({"op":"move-ref","form":"Test.esp:000805","cell":"Test.esp:000804"})"));
+    CHECK(r.ok && HasWarning(r, "XTEL"));
+    out = f.Out();
+    CHECK(CountType(out, "CELL") == 6);  // cell A stays, with no children group left
+    CHECK(HedrCount(out) == CountForHedrOf(out));
+    // Exterior by position: the grid cell holding it, position written.
+    r = f.ed->Apply(Op(R"({"op":"move-ref","form":"Test.esp:000812","position":[5000,100,7]})"));
+    CHECK(r.ok);
+    out = f.Out();
+    CHECK(!GroupsOf(out, 0x01000812).empty() && GroupsOf(out, 0x01000812)[0] == std::make_pair(9u, 0x01000814u));
+    CHECK(BytesOf(out, 0x01000812, "DATA") == Floats({5000, 100, 7, 0, 0, 0}));
+    // Into another block: groups made; the LAND stays in (0,0).
+    r = f.ed->Apply(Op(R"({"op":"move-ref","form":"Test.esp:000812","cell":"Test.esp:000815","position":[163900,163900,0]})"));
+    CHECK(r.ok);
+    out = f.Out();
+    CHECK(!GroupsOf(out, 0x01000812).empty() && GroupsOf(out, 0x01000812)[0] == std::make_pair(9u, 0x01000815u));
+    CHECK(!GroupsOf(out, 0x01000813).empty() && GroupsOf(out, 0x01000813)[0] == std::make_pair(9u, 0x01000811u));
+    // A persistent exterior reference: the position changes, it stays in the persistent cell.
+    r = f.ed->Apply(Op(R"({"op":"move-ref","form":"Test.esp:000817","position":[90000,90000,0]})"));
+    CHECK(r.ok);
+    out = f.Out();
+    CHECK(!GroupsOf(out, 0x01000817).empty() && GroupsOf(out, 0x01000817)[0] == std::make_pair(8u, 0x01000816u));
+    CHECK(BytesOf(out, 0x01000817, "DATA") == Floats({90000, 90000, 0, 0, 0, 0}));
+    // Interior to exterior: a persistent one goes to the persistent cell, a temporary one to its grid cell.
+    r = f.ed->Apply(Op(R"({"op":"move-ref","form":"Test.esp:000803","cell":"Test.esp:000811"})"));
+    CHECK(r.ok);
+    CHECK(!GroupsOf(f.Out(), 0x01000803).empty() && GroupsOf(f.Out(), 0x01000803)[0] == std::make_pair(8u, 0x01000816u));
+    r = f.ed->Apply(Op(R"({"op":"move-ref","form":"Test.esp:000802","world":"Test.esp:000810","position":[10,10,0]})"));
+    CHECK(r.ok);
+    out = f.Out();
+    CHECK(!GroupsOf(out, 0x01000802).empty() && GroupsOf(out, 0x01000802)[0] == std::make_pair(9u, 0x01000811u));
+    // Exterior to interior.
+    r = f.ed->Apply(Op(R"({"op":"move-ref","form":"Test.esp:000812","cell":"Test.esp:000801","position":[0,0,0]})"));
+    CHECK(r.ok);
+    CHECK(!GroupsOf(f.Out(), 0x01000812).empty() && GroupsOf(f.Out(), 0x01000812)[0] == std::make_pair(9u, 0x01000801u));
+    CHECK(HedrCount(f.Out()) == CountForHedrOf(f.Out()));
+    // Undo walks back to the input.
+    while (f.ed->Undo()) {
+    }
+    CHECK(Same(f.Out(), in));
+
+    // A master's reference into a master's cell the plugin doesn't hold: the cell is copied first (data folder).
+    auto temp = std::filesystem::temp_directory_path() / L"skqeedit_f_move";
+    std::filesystem::create_directories(temp);
+    WriteCellMaster(temp);
+    Bytes ov = WorldPlugin(World(0x00000D3C, "Tamriel", GridCell(0x00000910, 0, 0, Rec("REFR", 0, 0x00000911, RefAt(0x00000A01, 100, 100)))));
+    Fixture g(ov);
+    r = g.ed->Apply(Op(R"({"op":"move-ref","form":"Skyrim.esm:000911","position":[4200,100,0]})"));
+    CHECK(!r.ok && r.code == "needs_data");
+    g.ed->SetDataFolder(temp.wstring());
+    r = g.ed->Apply(Op(R"({"op":"move-ref","form":"Skyrim.esm:000911","position":[4200,100,0]})"));
+    CHECK(r.ok);
+    out = g.Out();
+    CHECK(!GroupsOf(out, 0x00000911).empty() && GroupsOf(out, 0x00000911)[0] == std::make_pair(9u, 0x00000912u));
+    r = g.ed->Apply(Op(R"({"op":"move-ref","form":"Skyrim.esm:000911","cell":"Skyrim.esm:000920","position":[0,0,0]})"));
+    CHECK(r.ok);
+    CHECK(!GroupsOf(g.Out(), 0x00000911).empty() && GroupsOf(g.Out(), 0x00000911)[0] == std::make_pair(9u, 0x00000920u));
+    CHECK(HedrCount(g.Out()) == CountForHedrOf(g.Out()));
+    std::filesystem::remove_all(temp);
+}
+
+uint32_t HedrNext(const Bytes& file) {
+    Bytes h = Tes4Sub(file, "HEDR");
+    return h.size() >= 12 ? (uint32_t(h[8]) | uint32_t(h[9]) << 8 | uint32_t(h[10]) << 16 | uint32_t(h[11]) << 24) : 0;
+}
+
+void TestNextIdHighByte() {
+    // The Bethesda masters store the next object ID with high byte FF (HearthFires.esm: FF000EA5): the counter is the
+    // low 24 bits, the high byte is kept as found.
+    Bytes tes4 = Rec("TES4", 0, 0, Join({Sub("HEDR", Hedr(1.71f, 0, 0xFF000EA5)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0))}));
+    Fixture f(tes4);
+    OpResult r = f.ed->Apply(Op(R"({"op":"add-record","type":"KYWD","edid":"A"})"));
+    CHECK(r.ok && r.newForm == "Test.esp:000EA5");
+    CHECK(HedrNext(f.Out()) == 0xFF000EA6);
+    r = f.ed->Apply(Op(R"({"op":"add-record","type":"KYWD","edid":"B","objectId":"001000"})"));
+    CHECK(r.ok && HedrNext(f.Out()) == 0xFF001001);
+    // The end of the range with the high byte set: FFFFFE, FFFFFF, then refused.
+    Bytes tes4b = Rec("TES4", 0, 0, Join({Sub("HEDR", Hedr(1.71f, 0, 0xFFFFFFFE)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0))}));
+    Fixture g(tes4b);
+    r = g.ed->Apply(Op(R"({"op":"add-record","type":"KYWD","edid":"A"})"));
+    CHECK(r.ok && r.newForm == "Test.esp:FFFFFE");
+    r = g.ed->Apply(Op(R"({"op":"add-record","type":"KYWD","edid":"B"})"));
+    CHECK(r.ok && r.newForm == "Test.esp:FFFFFF");
+    r = g.ed->Apply(Op(R"({"op":"add-record","type":"KYWD","edid":"C"})"));
+    CHECK(!r.ok && r.code == "id_exhausted");
+}
+
+void TestOnamUnsorted() {
+    // ONAM as the Creation Kit leaves it is often not sorted: an entry is found wherever it is, the order kept.
+    Bytes temps = Join({Rec("REFR", 0, 0x00012345, PlacedBody()), Rec("REFR", 0, 0x00012350, PlacedBody())});
+    Bytes in = EsmWithCell(Rec("REFR", 0x400, 0x00012340, PlacedBody()), temps, Sub("ONAM", Ids({0x00012350, 0x00012345, 0x00012360})));
+    Fixture f(in, "Test.esm");
+    OpResult r = f.ed->Apply(Op(R"({"op":"delete-record","form":"Skyrim.esm:012345"})"));
+    CHECK(r.ok);
+    CHECK(Tes4Sub(f.Out(), "ONAM") == Ids({0x00012350, 0x00012360}));
+    // Present already: no duplicate.
+    r = f.ed->Apply(Op(R"({"op":"set-flags","form":"Skyrim.esm:012350","set":"0x400"})"));
+    CHECK(r.ok && Tes4Sub(f.Out(), "ONAM") == Ids({0x00012360}));
+    r = f.ed->Apply(Op(R"({"op":"set-flags","form":"Skyrim.esm:012350","clear":"0x400"})"));
+    CHECK(r.ok && Tes4Sub(f.Out(), "ONAM") == Ids({0x00012350, 0x00012360}));  // sorted list: sorted in
+    // An unsorted list: the new entry goes at the end, the others stay as they were.
+    Fixture g(in, "Test.esm");
+    r = g.ed->Apply(Op(R"({"op":"set-flags","form":"Skyrim.esm:012340","clear":"0x400"})"));
+    CHECK(r.ok && Tes4Sub(g.Out(), "ONAM") == Ids({0x00012350, 0x00012345, 0x00012360, 0x00012340}));
+    CHECK(HasWarning(r, "not sorted"));
+}
+
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
@@ -2423,6 +2951,15 @@ int wmain(int argc, wchar_t** argv) {
     TestSetHeaderKeys();
     TestAddMasterRefusals();
     TestRemoveMaster();
+    TestExteriorPersistentRegroup();
+    TestPersistentCellPlacement();
+    TestCellPlacementFields();
+    TestPersistentFlagRules();
+    TestPlacedFormIdTypes();
+    TestOnamInEsl();
+    TestMoveRef();
+    TestNextIdHighByte();
+    TestOnamUnsorted();
     printf("%d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;
 }
