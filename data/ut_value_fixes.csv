@@ -1,0 +1,411 @@
+# Corrections to the value and flag lists, applied by tools/import_ut_tables.py before the kinds are renamed
+# and copied per usage (data/ut_kind_names.csv), so kind names here are the earlier ones.
+kind_table,kind,value,action,label
+enum,actor_value,33,set,CritChance
+enum,actor_value,44,set,MagicResist
+enum,actor_value,45,set,DiseaseResist
+enum,actor_value,46,set,PerceptionCondition
+enum,actor_value,47,set,EnduranceCondition
+enum,actor_value,48,set,LeftAttackCondition
+enum,actor_value,49,set,RightAttackCondition
+enum,actor_value,50,set,LeftMobilityCondition
+enum,actor_value,51,set,RightMobilityCondition
+enum,actor_value,52,set,BrainCondition
+enum,actor_value,59,set,IgnoreCrippledLimbs
+enum,actor_value,96,set,OneHandedMod
+enum,actor_value,97,set,TwoHandedMod
+enum,actor_value,98,set,MarksmanMod
+enum,actor_value,99,set,BlockMod
+enum,actor_value,100,set,SmithingMod
+enum,actor_value,101,set,HeavyArmorMod
+enum,actor_value,102,set,LightArmorMod
+enum,actor_value,103,set,PickPocketMod
+enum,actor_value,104,set,LockpickingMod
+enum,actor_value,105,set,SneakMod
+enum,actor_value,106,set,AlchemyMod
+enum,actor_value,107,set,SpeechcraftMod
+enum,actor_value,108,set,AlterationMod
+enum,actor_value,109,set,ConjurationMod
+enum,actor_value,110,set,DestructionMod
+enum,actor_value,111,set,IllusionMod
+enum,actor_value,112,set,RestorationMod
+enum,actor_value,113,set,EnchantingMod
+enum,actor_value,123,set,SneakSkillAdvance
+enum,actor_value,132,set,LeftWeaponSpeedMult
+enum,actor_value,134,set,CombatHealthRegenMult
+enum,actor_value,135,set,OneHandedPowerMod
+enum,actor_value,136,set,TwoHandedPowerMod
+enum,actor_value,137,set,MarksmanPowerMod
+enum,actor_value,138,set,BlockPowerMod
+enum,actor_value,139,set,SmithingPowerMod
+enum,actor_value,140,set,HeavyArmorPowerMod
+enum,actor_value,141,set,LightArmorPowerMod
+enum,actor_value,142,set,PickPocketPowerMod
+enum,actor_value,143,set,LockpickingPowerMod
+enum,actor_value,144,set,SneakPowerMod
+enum,actor_value,145,set,AlchemyPowerMod
+enum,actor_value,146,set,SpeechcraftPowerMod
+enum,actor_value,147,set,AlterationPowerMod
+enum,actor_value,148,set,ConjurationPowerMod
+enum,actor_value,149,set,DestructionPowerMod
+enum,actor_value,150,set,IllusionPowerMod
+enum,actor_value,151,set,RestorationPowerMod
+enum,actor_value,152,set,EnchantingPowerMod
+enum,actor_value,162,set,DEPRECATED05
+enum,actor_value,255,drop,
+enum,avif_skill_category,4294967295,drop,
+enum,cast_type,3,drop,
+enum,ctda_crime_type,5,set,Escape Jail
+enum,ctda_crime_type,4294967295,drop,
+enum,ctda_furniture_anim,3,drop,
+enum,ctda_furniture_anim,4,set,Lean
+enum,ctda_vats_delivery,1,set,Contact
+enum,ctda_vats_function,5,set,Targeted Part
+enum,ctda_vats_function,9,set,Crit Effect Is
+enum,ctda_vats_function,10,set,Crit Effect In List
+enum,dial_category,1,set,Favor Dialogue
+enum,dial_subtype,3,set,Custom
+enum,dial_subtype,14,set,Custom
+enum,dlbr_category,0,set,Player Dialogue
+enum,dlbr_category,1,set,Favor Dialogue
+enum,dobj_use_type,0,drop,
+enum,dobj_use_type,844123972,set,Dialogue Output Model (3D)
+enum,dobj_use_type,844385869,set,Keyword - Mount
+enum,dobj_use_type,860901188,set,Dialogue Output Model (2D)
+enum,dobj_use_type,1094992210,drop,
+enum,dobj_use_type,1179867469,drop,
+enum,dobj_use_type,1263816269,drop,
+enum,dobj_use_type,1314085197,drop,
+enum,dobj_use_type,1347571533,drop,
+enum,dobj_use_type,1380012112,drop,
+enum,efsh_blend_mode,8,set,Dest Inverse Alpha
+enum,efsh_z_test_func,8,set,Always Show
+enum,ench_delivery,1,set,Contact
+enum,fact_location_type,2,set,Near Package Start Location
+enum,info_favor_level,1,set,Small
+enum,info_favor_level,3,set,Large
+enum,magic_delivery,1,set,Contact
+enum,mgef_archetype,32,set,Accum. Magnitude (Accumulate Magnitude)
+enum,must_cnam_track_type,603355331,set,Palette Track
+enum,navm_edge_link_type,3,set,Enable/Disable Portal
+enum,npc_assistance,3,drop,
+enum,pack_day_of_week,255,drop,
+enum,pack_day_of_week,-1,set,Any
+enum,pack_month,255,drop,
+enum,pack_month,-1,set,Any
+enum,pack_pldt_type,2,set,Near Package Start Location
+enum,pack_pldt_type,6,set,Linked Reference
+enum,pack_pldt_type,10,set,Interrupt Data
+enum,pack_pldt_type,11,set,Packdata Target
+enum,pack_pldt_type,12,set,Near Self
+enum,pack_ptda_object_type,9,set,Flora
+enum,pack_ptda_object_type,13,set,Keys
+enum,pack_ptda_object_type,25,set,Actors: Any
+enum,pack_ptda_type,5,set,Interrupt Data
+enum,pack_ptda_type,7,drop,
+enum,perk_entry_point,6,set,Modify Recovered Health
+enum,perk_entry_point,8,set,Modify Buy Prices
+enum,perk_entry_point,11,set,Modify Addiction Chance
+enum,perk_entry_point,12,set,Modify Addiction Duration
+enum,perk_entry_point,13,set,Modify Positive Chem Duration
+enum,perk_entry_point,17,set,Modify Enemy Critical Hit Chance
+enum,perk_entry_point,18,set,Modify Sneak Attack Mult
+enum,perk_entry_point,19,set,Modify Max Placeable Mines
+enum,perk_entry_point,20,set,Modify Bow Zoom
+enum,perk_entry_point,21,set,Modify Recover Arrow Chance
+enum,perk_entry_point,22,set,Modify Skill Use
+enum,perk_entry_point,23,set,Modify Telekinesis Distance
+enum,perk_entry_point,24,set,Modify Telekinesis Damage Mult
+enum,perk_entry_point,25,set,Modify Telekinesis Damage
+enum,perk_entry_point,56,set,Modify Pickpocket Chance
+enum,perk_entry_point,57,set,Modify Detection Sneak Skill
+enum,perk_entry_point,58,set,Modify Falling Damage
+enum,perk_entry_point,59,set,Modify Lockpick Sweet Spot
+enum,perk_entry_point,60,set,Modify Sell Prices
+enum,perk_entry_point,62,set,Modify Lockpick level allowed
+enum,perk_entry_point,66,set,Modify Alchemy Effectiveness
+enum,perk_entry_point,68,set,Modify Commanded Actor Limit
+enum,perk_entry_point,70,set,Modify Player Magic Slowdown
+enum,perk_entry_point,71,set,Modify Ward Magicka Absorption Pct
+enum,perk_entry_point,72,set,Modify Initial Ingredient Effects Learned
+enum,perk_entry_point,76,set,Modify Tempering Health
+enum,perk_entry_point,77,set,Modify Enchantment Power
+enum,perk_entry_point,78,set,Modify Soul Pct Captured to Weapon
+enum,perk_entry_point,85,set,Modify Armor Rating
+enum,perk_entry_point,86,set,Modify lockpicking crime chance
+enum,perk_entry_point,87,set,Modify ingredients harvested
+enum,perk_entry_point,88,set,Modify Spell Range (Target Loc.)
+enum,perk_entry_point,89,set,Modify Potions Created
+enum,perk_entry_point,90,set,Modify lockpicking key reward chance
+enum,perk_function,0,set,Null Function
+enum,qust_type,7,set,Daedric Quests
+enum,qust_type,8,set,Side Quests
+enum,race_biped_object,29,set,59
+enum,race_biped_object,31,set,61 - FX01
+enum,race_mask_type,15,drop,
+enum,refr_tnam_marker_type,7,set,Nordic Ruin
+enum,refr_tnam_marker_type,55,set,DLC02 -- Standing Stones
+enum,refr_tnam_marker_type,56,set,DLC02 -- Telvanni Tower
+enum,refr_xprm_type,3,set,Plane
+enum,refr_xprm_type,4,set,Line
+enum,regn_rdat_type,5,set,Landscape
+enum,regn_rdat_type,8,drop,
+enum,scen_death_behavior,1,drop,
+enum,scrl_cast_type,2,set,Concentration
+enum,scrl_cast_type,3,drop,
+enum,scrl_spell_type,0,set,Spell
+enum,scrl_spell_type,11,set,Voice Power
+enum,spell_type,11,set,Voice Power
+enum,weap_on_hit,0,set,Normal formula behavior
+enum,weap_skill,0,drop,
+enum,weap_skill,1,drop,
+enum,weap_skill,2,drop,
+enum,weap_skill,3,drop,
+enum,weap_skill,4,drop,
+enum,weap_skill,5,drop,
+enum,wthr_sound_type,1,set,Precip
+flag,alch_enit_flags,2,drop,
+flag,alch_enit_flags,3,drop,
+flag,alch_enit_flags,4,drop,
+flag,alch_enit_flags,5,drop,
+flag,alch_enit_flags,6,drop,
+flag,alch_enit_flags,7,drop,
+flag,alch_enit_flags,8,drop,
+flag,alch_enit_flags,9,drop,
+flag,alch_enit_flags,10,drop,
+flag,alch_enit_flags,11,drop,
+flag,alch_enit_flags,12,drop,
+flag,alch_enit_flags,13,drop,
+flag,alch_enit_flags,14,drop,
+flag,alch_enit_flags,15,drop,
+flag,anio_record_flags,9,drop,
+flag,arma_dnam_weight_slider,0,drop,
+flag,arma_dnam_weight_slider,1,drop,
+flag,bodt_general_flags,0,drop,
+flag,bodt_general_flags,1,drop,
+flag,bodt_general_flags,2,drop,
+flag,bodt_general_flags,3,drop,
+flag,bodt_general_flags,5,drop,
+flag,bodt_general_flags,6,drop,
+flag,bodt_general_flags,7,drop,
+flag,cams_data_flags,1,set,Rotation Follows Target
+flag,cams_data_flags,2,set,Don't Follow Bone
+flag,cell_data_flags,2,set,Can't Travel From Here (exterior) / Can Travel (interior)
+flag,cell_record_flags,14,drop,
+flag,dial_record_flags,14,drop,
+flag,expl_data_flags,0,set,Radius In Game Units (clear = feet)
+flag,fact_data_flags,0,set,Hidden From PC
+flag,fact_data_flags,2,drop,
+flag,fact_data_flags,3,drop,
+flag,fact_data_flags,4,drop,
+flag,fact_data_flags,5,drop,
+flag,furn_mnam_flags,0,set,"Marker 0 Enabled (CK lists it as ""Sit 0"" or ""Sleep 0"")"
+flag,furn_mnam_flags,1,set,"Marker 1 Enabled (CK lists it as ""Sit 1"" or ""Sleep 1"")"
+flag,furn_mnam_flags,2,set,"Marker 2 Enabled (CK lists it as ""Sit 2"" or ""Sleep 2"")"
+flag,furn_mnam_flags,3,set,"Marker 3 Enabled (CK lists it as ""Sit 3"" or ""Sleep 3"")"
+flag,furn_mnam_flags,4,set,"Marker 4 Enabled (CK lists it as ""Sit 4"" or ""Sleep 4"")"
+flag,furn_mnam_flags,5,set,"Marker 5 Enabled (CK lists it as ""Sit 5"" or ""Sleep 5"")"
+flag,furn_mnam_flags,6,set,"Marker 6 Enabled (CK lists it as ""Sit 6"" or ""Sleep 6"")"
+flag,furn_mnam_flags,7,set,"Marker 7 Enabled (CK lists it as ""Sit 7"" or ""Sleep 7"")"
+flag,furn_mnam_flags,8,set,"Marker 8 Enabled (CK lists it as ""Sit 8"" or ""Sleep 8"")"
+flag,furn_mnam_flags,9,set,"Marker 9 Enabled (CK lists it as ""Sit 9"" or ""Sleep 9"")"
+flag,furn_mnam_flags,10,set,"Marker 10 Enabled (CK lists it as ""Sit 10"" or ""Sleep 10"")"
+flag,furn_mnam_flags,11,set,"Marker 11 Enabled (CK lists it as ""Sit 11"" or ""Sleep 11"")"
+flag,furn_mnam_flags,12,set,"Marker 12 Enabled (CK lists it as ""Sit 12"" or ""Sleep 12"")"
+flag,furn_mnam_flags,13,set,"Marker 13 Enabled (CK lists it as ""Sit 13"" or ""Sleep 13"")"
+flag,furn_mnam_flags,14,set,"Marker 14 Enabled (CK lists it as ""Sit 14"" or ""Sleep 14"")"
+flag,furn_mnam_flags,15,set,"Marker 15 Enabled (CK lists it as ""Sit 15"" or ""Sleep 15"")"
+flag,furn_mnam_flags,16,set,"Marker 16 Enabled (CK lists it as ""Sit 16"" or ""Sleep 16"")"
+flag,furn_mnam_flags,17,set,"Marker 17 Enabled (CK lists it as ""Sit 17"" or ""Sleep 17"")"
+flag,furn_mnam_flags,18,set,"Marker 18 Enabled (CK lists it as ""Sit 18"" or ""Sleep 18"")"
+flag,furn_mnam_flags,19,set,"Marker 19 Enabled (CK lists it as ""Sit 19"" or ""Sleep 19"")"
+flag,furn_mnam_flags,20,set,"Marker 20 Enabled (CK lists it as ""Sit 20"" or ""Sleep 20"")"
+flag,furn_mnam_flags,21,set,"Marker 21 Enabled (CK lists it as ""Sit 21"" or ""Sleep 21"")"
+flag,furn_mnam_flags,22,set,"Marker 22 Enabled (CK lists it as ""Sit 22"" or ""Sleep 22"")"
+flag,furn_mnam_flags,23,set,"Marker 23 Enabled (CK lists it as ""Sit 23"" or ""Sleep 23"")"
+flag,gras_data_flags,1,set,Uniform Scaling
+flag,gras_data_flags,2,set,Fit to Slope
+flag,idle_data_flags,0,set,Loose
+flag,idlm_idlf_flags,3,set,Loose Only
+flag,info_data_response_flags,4,set,On Activation
+flag,info_enam_response_flags,3,drop,
+flag,info_enam_response_flags,4,set,On Activation
+flag,ipct_dodt_flags,4,drop,
+flag,ipct_dodt_flags,5,drop,
+flag,ipct_dodt_flags,6,drop,
+flag,ipct_dodt_flags,7,drop,
+flag,land_data_flags,3,set,Data Loaded (runtime; file value ignored)
+flag,land_data_flags,10,set,Uses Parent World Land (CK cache)
+flag,navm_tri_flags,3,drop,
+flag,npc_acbs_flags,8,set,Owns Creature Sound Data (CSDI)
+flag,npc_record_flags,19,set,Health <= 0 at init (actor spawns dead)
+flag,pack_pkdt_flags,7,set,Unlock Doors on Package Change
+flag,pack_pkdt_flags,28,set,No Warn/Attack Behaviour (inverted Guard option)
+flag,pack_prcb_flags,1,set,Run Until All Children Complete
+flag,qust_alias_fnam_flags,11,set,Forced By Alias
+flag,qust_alias_fnam_flags,17,set,Clears Name When Removed
+flag,qust_dnam_flags,7,set,Starting or Stopping (Stage Wait)
+flag,qust_indx_flags,0,set,Stage Done
+flag,qust_loc_alias_fnam_flags,11,set,Forced By Alias
+flag,race_vnam_flags,9,set,Crossbow
+flag,race_vnam_flags,10,set,Spell
+flag,race_vnam_flags,11,set,Shield
+flag,race_vnam_flags,12,set,Torch
+flag,sndr_fnam_flags,0,set,Output mode: 3D HRTF
+flag,sndr_fnam_flags,1,set,Output mode: plain (default)
+flag,sndr_fnam_flags,2,set,Output mode: defined speaker output
+flag,tes4_record_flags,1,drop,
+flag,tes4_record_flags,2,drop,
+flag,tes4_record_flags,3,drop,
+flag,tes4_record_flags,5,drop,
+flag,tes4_record_flags,8,drop,
+flag,tes4_record_flags,18,drop,
+flag,weap_dnam_flags2,7,set,Override Damage To Weapon Mult (enables +64)
+flag,wrld_record_flags,14,set,Temporary (runtime; not a file flag)
+enum,race_biped_object,-1,set,NONE
+enum,ctda_form_type,103,set,LensFlare
+enum,ctda_form_type,105,set,VolumetricLighting
+enum,cpth_camera_zoom,2,set,"Shot List, Must have Camera Shots"
+enum,cpth_camera_zoom,128,set,Default (Must have Camera Shots off)
+enum,cpth_camera_zoom,129,set,Disable (Must have Camera Shots off)
+enum,cpth_camera_zoom,130,set,Shot List (Must have Camera Shots off)
+enum,ctda_crime_type,6,set,Werewolf Transformation
+enum,dlvw_topic_type,1,set,Favor Dialogue
+enum,dlvw_topic_type,2,set,Scenes
+enum,dlvw_topic_type,3,set,Combat
+enum,dlvw_topic_type,4,set,Favors
+enum,dlvw_topic_type,5,set,Detection
+enum,dlvw_topic_type,6,set,Service
+enum,fact_location_type,4,set,Object ID
+enum,fact_location_type,5,set,Object Type
+enum,fact_location_type,6,set,Linked Reference
+enum,fact_location_type,7,set,At Package Location
+enum,fact_location_type,8,set,Ref Alias
+enum,fact_location_type,9,set,Loc Alias
+enum,fact_location_type,10,set,Interrupt Data
+enum,fact_location_type,11,set,Packdata Target
+enum,imgs_dnam_skyblur,16672,set,Radius 1
+enum,imgs_dnam_skyblur,17016,set,"No Sky, Radius 7"
+enum,refr_tnam_marker_type,1,set,City
+enum,refr_tnam_marker_type,20,set,Smelter
+enum,refr_tnam_marker_type,25,set,Altar
+enum,refr_tnam_marker_type,26,set,Rock
+enum,refr_tnam_marker_type,47,set,Morthal Castle
+enum,refr_tnam_marker_type,49,set,Falkreath Castle
+enum,refr_tnam_marker_type,59,set,DLC02 -- Castle Karstaag
+enum,spell_type,6,set,Enchantment
+enum,spell_type,7,set,Potion
+enum,spell_type,8,set,Wortcraft
+enum,spell_type,9,set,Levelled Spell
+enum,spell_type,12,set,Staff Enchantment
+enum,spell_type,13,set,Scroll
+enum,scrl_spell_type,6,set,Enchantment
+enum,scrl_spell_type,7,set,Potion
+enum,scrl_spell_type,8,set,Wortcraft
+enum,scrl_spell_type,9,set,Levelled Spell
+enum,scrl_spell_type,12,set,Staff Enchantment
+enum,scrl_spell_type,13,set,Scroll
+enum,smen_enam_type,1128681033,set,Player Infected
+enum,smen_enam_type,1163023683,set,Player Cured
+enum,smen_enam_type,1447449168,set,Player Recieves Favor
+enum,smen_enam_type,1313424976,set,Pay Fine Event
+enum,smen_enam_type,1246319699,set,Served Time
+enum,smen_enam_type,1397051988,set,Trespass Actor Event
+enum,smen_enam_type,1381258065,set,Quest Start
+enum,nvnm_edge_link_type,3,set,Enable/Disable Portal
+flag,achr_record_flags,30,set,No Respawn (inverse of Respawns)
+flag,imad_dof_flags,2,set,No Sky
+enum,imgs_dnam_skyblur,2,set,No Sky
+flag,ligh_data_flags,5,set,Off By Default
+flag,npc_acbs_flags,13,set,No Rumors (condition GetNoRumors)
+enum,npc_aggression,8,set,UNDEFINED
+enum,pack_interrupt_override,5,set,Wander
+enum,pack_interrupt_override,6,set,Travel
+enum,pack_interrupt_override,7,set,Accompany
+enum,pack_interrupt_override,8,set,Use Item At
+enum,pack_interrupt_override,9,set,Ambush
+enum,pack_interrupt_override,10,set,Flee not Combat
+enum,pack_interrupt_override,11,set,Cast Magic
+enum,pack_interrupt_override,12,set,SandBox
+enum,pack_interrupt_override,13,set,Patrol
+enum,pack_interrupt_override,14,set,Guard
+enum,pack_interrupt_override,15,set,Dialogue
+enum,pack_interrupt_override,16,set,Use Weapon
+enum,pack_interrupt_override,17,set,Find
+enum,pack_month,12,set,Spring (MAM)
+enum,pack_month,13,set,Summer (JJA)
+enum,pack_month,14,set,Autumn (SON)
+enum,pack_month,15,set,Winter (DJF)
+flag,qust_alias_fnam_flags,16,set,Allow Cleared
+flag,race_data_flags2,3,set,Supports Direct Control
+flag,refr_record_flags,6,set,Hidden From Local Map (door refs)
+flag,refr_record_flags,7,set,Turn Off Fire
+flag,refr_record_flags,8,set,Inaccessible (door refs) / Doesn't Light Water (light refs)
+flag,refr_record_flags,9,set,Motion Blur (moveable static) / Casts Shadows (light) / inverse Hidden From Local Map (others)
+flag,refr_record_flags,16,set,Never Fades (light refs) / Is Full LOD (others)
+flag,refr_record_flags,17,set,Doesn't Light Landscape (light refs)
+flag,refr_record_flags,28,set,Reflected By Auto Water
+flag,xesp_flags,2,set,Pop Out
+flag,smbn_dnam_flags,1,set,Warn If No Child Quest Started
+flag,sndr_fnam_flags,25,set,Envelope Fast (legacy; moved to bit 12)
+flag,sndr_fnam_flags,26,set,Envelope Slow (legacy; moved to bit 13)
+flag,watr_fnam_flags,2,set,Directional Sound
+flag,dest_flags,,kind,
+flag,dest_flags,0,set,VATS Targetable
+flag,avif_fnam_flags,,kind,
+flag,avif_fnam_flags,0,set,Parents Required
+enum,furn_bench_type,,kind,
+enum,furn_bench_type,0,set,None
+enum,furn_bench_type,1,set,Create Object
+enum,furn_bench_type,2,set,Smithing Weapon
+enum,furn_bench_type,3,set,Enchanting
+enum,furn_bench_type,4,set,Enchanting Experiment
+enum,furn_bench_type,5,set,Alchemy
+enum,furn_bench_type,6,set,Alchemy Experiment
+enum,furn_bench_type,7,set,Smithing Armor
+enum,npc_csdt_sound_type,,kind,
+enum,npc_csdt_sound_type,0,set,Idle
+enum,npc_csdt_sound_type,1,set,Aware
+enum,npc_csdt_sound_type,2,set,Attack
+enum,npc_csdt_sound_type,3,set,Hit
+enum,npc_csdt_sound_type,4,set,Death
+enum,npc_csdt_sound_type,5,set,Weapon
+enum,npc_csdt_sound_type,6,set,Movement Loop
+enum,npc_csdt_sound_type,7,set,Conscious Loop
+enum,race_morph_preset_group,,kind,
+enum,race_morph_preset_group,0,set,Nose
+enum,race_morph_preset_group,1,set,Brow
+enum,race_morph_preset_group,2,set,Eyes
+enum,race_morph_preset_group,3,set,Lips
+flag,refr_xtel_flags,,kind,
+flag,refr_xtel_flags,0,set,No Alarm
+flag,regn_rdot_flags,,kind,
+flag,regn_rdot_flags,0,set,Conform to Slope
+flag,stat_dnam_flags,,kind,
+flag,stat_dnam_flags,0,set,Considered Snow
+flag,weap_crdt_flags,,kind,
+flag,weap_crdt_flags,0,set,On Death
+flag,equp_data_flags,,kind,
+flag,equp_data_flags,0,set,Use All Parents
+flag,qust_qsta_flags,,kind,
+flag,qust_qsta_flags,0,set,Compass Marker Ignores Locks
+enum,mgef_sndd_type,,kind,
+enum,mgef_sndd_type,0,set,Draw/Sheathe
+enum,mgef_sndd_type,1,set,Charge
+enum,mgef_sndd_type,2,set,Ready Loop
+enum,mgef_sndd_type,3,set,Release
+enum,mgef_sndd_type,4,set,Cast Loop
+enum,mgef_sndd_type,5,set,Hit
+enum,pack_ptda_value,,kind,
+enum,pack_ptda_value,-1,set,None
+enum,pack_ptda_value,0,set,Spectator
+enum,pack_ptda_value,1,set,ObserveDead
+enum,pack_ptda_value,2,set,GuardWarn (Guarded)
+enum,pack_ptda_value,3,set,GuardWarn (Trespasser)
+enum,pack_ptda_value,4,set,Combat
+flag,addn_dnam_flags,,kind,
+flag,addn_dnam_flags,0,set,Master Particle System
+flag,addn_dnam_flags,1,set,Always Loaded
+flag,vmad_object_handle_flags,,kind,
+flag,vmad_object_handle_flags,0,set,Inventory Item Handle
+flag,vmad_object_handle_flags,1,set,Active Effect Handle
