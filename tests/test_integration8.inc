@@ -422,7 +422,7 @@ void TestWriteUsesOwnLayout() {
         // add-sub of a second effect on the same record: the old layout too.
         r = f.ed->Apply(Op(R"({"op":"add-sub","form":"Test.esp:000800","sig":"EFIT","value":[9,0,4],"after":"EFID"})"));
         CHECK(r.ok);
-        CHECK(BytesOf(f.Out(), 0x01000800, "EFIT", 0) == Join({U32Bytes(9), U32Bytes(0), U32Bytes(4)}));  // right after the EFID
+        CHECK(BytesOf(f.Out(), 0x01000800, "EFIT", 1) == Join({U32Bytes(9), U32Bytes(0), U32Bytes(4)}));  // after the EFID's EFIT
     }
     {
         Fixture f(RecordAtVersion("SPEL", spel, 44));
@@ -592,7 +592,136 @@ void TestConvertTextUtf8() {
     }
 }
 
+// Where add-sub (no after / before) puts `sig` in a record of `rt` with these signatures (space separated).
+size_t PlaceIn(const char* rt, const char* sigs, const char* sig, std::string* why = nullptr) {
+    Fixture f(Tes4WithSkyrim());
+    std::vector<Sig> v;
+    std::string s = sigs;
+    for (size_t p = 0; p + 4 <= s.size(); p += 5) v.push_back(MakeSig(s.substr(p, 4).c_str()));
+    std::string w;
+    size_t at = f.ed->PlacementOf(rt, v, MakeSig(sig), &w);
+    if (why) *why = w;
+    return at;
+}
+
+// New subrecords go where the Creation Kit writes them (check 4 of the catalog types study: 622,542 of 18,267,833
+// test insertions on real records landed elsewhere before; the placement proof's count is in the integration-8 notes).
+void TestPlacementFollowsCk() {
+    // CELL.FULL is the cell's name, after EDID (not the end of the record, where a map marker's name would go).
+    CHECK(PlaceIn("CELL", "EDID DATA XCLL LTMP XCLW XOWN", "FULL") == 1);
+    // Members of grouped extra data stay with their leader, in their order.
+    CHECK(PlaceIn("REFR", "NAME XMRK FNAM TNAM XOWN DATA", "FULL") == 3);
+    CHECK(PlaceIn("REFR", "NAME XPRD INAM PDTO XOWN DATA", "XPPA") == 2);
+    CHECK(PlaceIn("ACHR", "NAME XRMR INAM XLRM XOWN DATA", "LNAM") == 2);
+    CHECK(PlaceIn("PGRE", "NAME XMRK FNAM XOWN DATA", "TNAM") == 3);
+    // A group's member at its rank, not at the item's end; followers among themselves (MODT before MODS).
+    CHECK(PlaceIn("INFO", "ENAM CNAM TRDT NAM2 NAM3 CTDA", "NAM1") == 3);
+    CHECK(PlaceIn("STAT", "EDID OBND MODL MODS DNAM", "MODT") == 3);
+    CHECK(PlaceIn("ARMO", "EDID OBND FULL MOD2 MO2S", "MO2T") == 4);
+    // A field written at several positions anchors by the copy it is: PACK's data inputs and entries.
+    CHECK(PlaceIn("PACK", "EDID PKDT PSDT PKCU ANAM CNAM ANAM CNAM UNAM UNAM POBA INAM PDTO", "XNAM") == 10);
+    CHECK(PlaceIn("PACK", "EDID PKDT PKCU ANAM CNAM", "PSDT") == 2);
+    // WRLD: NAM0 / NAM9 after DATA (the early-exit copies at 3-4 are no place for an ordinary world).
+    CHECK(PlaceIn("WRLD", "EDID RNAM MHDT WCTR DATA NAM0 NAM9", "FULL") == 3);
+    CHECK(PlaceIn("WRLD", "EDID FULL DATA ZNAM", "NAM0") == 3);
+    // WTHR: each cloud texture has its row; LNAM after them.
+    CHECK(PlaceIn("WTHR", "EDID 00TX 10TX MNAM", "LNAM") == 3);
+    CHECK(PlaceIn("WTHR", "EDID 00TX 20TX LNAM", "10TX") == 2);
+    // FLOR SNAM: the harvest sound (the only one the loader keeps), after PFIG.
+    std::string why;
+    CHECK(PlaceIn("FLOR", "EDID OBND FULL PNAM FNAM PFIG PFPC", "SNAM", &why) == 6);
+    // A follower goes with the last of its leaders; "after" with "occurrence" names another (an effect's conditions).
+    Bytes spel = Join({Sub("EDID", Str("S")), Sub("EFID", U32Bytes(0x00012346)), Sub("EFIT", Join({U32Bytes(3), U32Bytes(0), U32Bytes(10)})),
+                       Sub("EFID", U32Bytes(0x00012347)), Sub("EFIT", Join({U32Bytes(3), U32Bytes(0), U32Bytes(10)}))});
+    Fixture f(OneRecord("SPEL", spel));
+    CHECK(f.ed->Apply(Op(R"({"op":"add-sub","form":"Test.esp:000800","sig":"CTDA","raw":"000000000000803F4800000045230100000000000000000000000000FFFFFFFF"})")).ok);
+    CHECK(SigsOf(f.Out(), 0x01000800) == "EDID EFID EFIT EFID EFIT CTDA");
+    CHECK(f.ed->Apply(Op(R"({"op":"add-sub","form":"Test.esp:000800","sig":"CTDA","after":"EFID","occurrence":0,"raw":"000000000000803F4800000045230100000000000000000000000000FFFFFFFF"})")).ok);
+    CHECK(SigsOf(f.Out(), 0x01000800) == "EDID EFID EFIT CTDA EFID EFIT CTDA");
+}
+
+// remove-sub of a group's first subrecord takes the group (the same follower table add-sub places by); a follower
+// alone may still go.
+void TestRemoveSubTakesGroup() {
+    struct Case {
+        const char* rt;
+        Bytes body;
+        const char* sig;
+        const char* left;
+    };
+    Bytes data24(24, 0);
+    std::vector<Case> cases = {
+        {"QUST", Join({Sub("EDID", Str("Q")), Sub("ALST", U32Bytes(0)), Sub("ALCO", U32Bytes(0x00012345)), Sub("ALCA", U32Bytes(0)), Sub("ALCL", U32Bytes(0)),
+                       Sub("ALED", Bytes{})}),
+         "ALCO", "EDID ALST ALED"},
+        {"WEAP", Join({Sub("EDID", Str("W")), Sub("EITM", U32Bytes(0x00012345)), Sub("EAMT", Bytes{5, 0}), Sub("DATA", Bytes(10, 0))}), "EITM", "EDID DATA"},
+        {"NPC_", Join({Sub("EDID", Str("N")), Sub("TINI", Bytes{1, 0}), Sub("TINC", Bytes(4, 0)), Sub("TINV", U32Bytes(0)), Sub("TIAS", Bytes{0, 0}),
+                       Sub("TINI", Bytes{2, 0})}),
+         "TINI", "EDID TINI"},
+        {"NPC_", Join({Sub("EDID", Str("N")), Sub("CSDT", U32Bytes(0)), Sub("CSDI", U32Bytes(0x00012345)), Sub("CSDC", Bytes{50})}), "CSDI", "EDID CSDT"},
+        {"INFO", Join({Sub("ENAM", Bytes(4, 0)), Sub("TRDT", Bytes(24, 0)), Sub("NAM1", Bytes{0}), Sub("NAM2", Bytes{0}), Sub("NAM3", Bytes{0}),
+                       Sub("SNAM", U32Bytes(0x00012345))}),
+         "TRDT", "ENAM"},
+    };
+    for (const auto& c : cases) {
+        Fixture f(OneRecord(c.rt, c.body));
+        Value op = Value::Map();
+        op.Set("op", Value::Str("remove-sub"));
+        op.Set("form", Value::Str("Test.esp:000800"));
+        op.Set("sig", Value::Str(c.sig));
+        op.Set("occurrence", Value::Int(0));
+        OpResult r = f.ed->Apply(op);
+        if (!r.ok) printf("remove-sub %s %s: %s\n", c.rt, c.sig, r.message.c_str());
+        CHECK(r.ok);
+        std::string got = SigsOf(f.Out(), 0x01000800);
+        if (got != c.left) printf("remove-sub %s %s left %s\n", c.rt, c.sig, got.c_str());
+        CHECK(got == c.left);
+    }
+    // Placed references: a map marker and patrol data with all their members.
+    Bytes cell = Join({Sub("EDID", Str("C")), Sub("DATA", Bytes{1, 0})});
+    Bytes refr = Join({Sub("NAME", U32Bytes(0x00000F00)), Sub("XMRK", Bytes{}), Sub("FNAM", Bytes{1}), Sub("FULL", Str("M")), Sub("TNAM", Bytes{1, 0}),
+                       Sub("XOWN", U32Bytes(0x00012345)), Sub("DATA", data24)});
+    Bytes tes4 = Join({Sub("HEDR", Hedr(1.71f, 4, 0x803)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0)), Sub("INTV", Bytes{1, 0, 0, 0})});
+    Bytes in = Join({Rec("TES4", 0, 0, tes4), Group(Label("CELL"), 0, Group(0, 2, Group(0, 3, Join({Rec("CELL", 0, 0x01000800, cell),
+                     Group(0x01000800, 6, Group(0x01000800, 9, Rec("REFR", 0, 0x01000801, refr)))}))))});
+    Fixture g(in);
+    CHECK(g.ed->Apply(Op(R"({"op":"remove-sub","form":"Test.esp:000801","sig":"FULL"})")).ok);  // a follower alone
+    CHECK(SigsOf(g.Out(), 0x01000801) == "NAME XMRK FNAM TNAM XOWN DATA");
+    CHECK(g.ed->Apply(Op(R"({"op":"remove-sub","form":"Test.esp:000801","sig":"XMRK"})")).ok);
+    CHECK(SigsOf(g.Out(), 0x01000801) == "NAME XOWN DATA");
+}
+
+// An added text field with no value is the empty text: one NUL (a plain plugin), or string ID 0 (a localized one).
+void TestAddSubEmptyText() {
+    struct Case {
+        const char* rt;
+        const char* sig;
+    };
+    for (const Case& c : {Case{"TXST", "TX05"}, Case{"DIAL", "FULL"}, Case{"INFO", "RNAM"}, Case{"HDPT", "FULL"}, Case{"MGEF", "DNAM"},
+                          Case{"STAT", "MODL"}, Case{"QUST", "NNAM"}}) {
+        Fixture f(OneRecord(c.rt, Sub("EDID", Str("X"))));
+        Value op = Value::Map();
+        op.Set("op", Value::Str("add-sub"));
+        op.Set("form", Value::Str("Test.esp:000800"));
+        op.Set("sig", Value::Str(c.sig));
+        OpResult r = f.ed->Apply(op);
+        if (!r.ok) printf("add-sub %s.%s: %s\n", c.rt, c.sig, r.message.c_str());
+        CHECK(r.ok && BytesOf(f.Out(), 0x01000800, c.sig) == Bytes{0});
+    }
+    LocDir d(L"skqeedit_i8_emptytext");
+    WriteBytes(d.in / L"L.esp", LocPlugin());
+    d.Tables("L", "english", Table(0, {{1, "Ring"}, {2, "Book"}}), Table(1, {{3, "Desc"}}), Table(2, {}));
+    FileFixture f(d.in / L"L.esp");
+    OpResult r = f.ed->Apply(Op(R"({"op":"add-sub","form":"L.esp:000802","sig":"FULL"})"));
+    Bytes out;
+    f.doc->Serialize(&out);
+    CHECK(r.ok && BytesOf(out, 0x00000802, "FULL") == Bytes(4, 0));
+}
+
 void RunIntegration8Tests() {
+    TestPlacementFollowsCk();
+    TestRemoveSubTakesGroup();
+    TestAddSubEmptyText();
     TestNewTextIsUtf8();
     TestConvertTextUtf8();
     TestNewPlugin();

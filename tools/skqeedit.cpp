@@ -1612,6 +1612,74 @@ int CmdNewPlugin(const std::vector<std::wstring>& args) {
     return code;
 }
 
+// skqeedit placement-proof <layouts.tsv> <out.tsv>: for each line (records <TAB> type <TAB> signatures <TAB> indexes),
+// each listed signature is taken out and placed again by add-sub's rule (no after / before); one line out per test:
+// records, type, index, signature, the place it got (or -1 and the refusal). Read-only.
+int CmdPlacementProof(const std::vector<std::wstring>& args) {
+    if (args.size() != 2) {
+        fprintf(stderr, "usage: skqeedit placement-proof <layouts.tsv> <out.tsv>\n");
+        return 2;
+    }
+    std::string text, err;
+    skqe::PatternCatalog catalog;
+    EditData data;
+    if (!ReadFileText(ExeFolder() + L"patterns.json", &text) || !catalog.Load(text, &err) || !LoadEditData(ExeFolder(), &catalog, &data, &err)) {
+        fprintf(stderr, "patterns.json / edit data: %s\n", err.c_str());
+        return 2;
+    }
+    // An empty plugin to hold the editor (nothing of it is read by the placement rule).
+    std::vector<uint8_t> tes4 = {'T', 'E', 'S', '4', 18, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 44, 0, 0, 0,
+                                 'H', 'E', 'D', 'R', 12, 0, 0x48, 0xE1, 0xDA, 0x3F, 0, 0, 0, 0, 0, 8, 0, 0};
+    auto doc = Document::FromMemory(tes4.data(), tes4.size(), "Proof.esp", &err);
+    if (!doc) {
+        fprintf(stderr, "%s\n", err.c_str());
+        return 2;
+    }
+    Editor ed(doc.get(), &data);
+    std::ifstream in(std::filesystem::path(args[0]), std::ios::binary);
+    std::ofstream out(std::filesystem::path(args[1]), std::ios::binary);
+    if (!in || !out) {
+        fprintf(stderr, "cannot open the input or the output\n");
+        return 2;
+    }
+    std::string line;
+    uint64_t tests = 0;
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        std::vector<std::string> col;
+        for (size_t p = 0;;) {
+            size_t q = line.find('\t', p);
+            col.push_back(line.substr(p, q == std::string::npos ? std::string::npos : q - p));
+            if (q == std::string::npos) break;
+            p = q + 1;
+        }
+        if (col.size() < 4) continue;
+        std::vector<Sig> sigs;
+        for (size_t p = 0; p < col[2].size(); p += 5) {
+            Sig s{};
+            std::memcpy(s.data(), col[2].data() + p, 4);
+            sigs.push_back(s);
+        }
+        for (size_t p = 0; p < col[3].size();) {
+            size_t q = col[3].find(',', p);
+            size_t i = static_cast<size_t>(std::stoul(col[3].substr(p, q == std::string::npos ? std::string::npos : q - p)));
+            p = q == std::string::npos ? col[3].size() : q + 1;
+            if (i >= sigs.size()) continue;
+            std::vector<Sig> rest = sigs;
+            rest.erase(rest.begin() + static_cast<std::ptrdiff_t>(i));
+            std::string why;
+            size_t at = ed.PlacementOf(col[1], rest, sigs[i], &why);
+            for (auto& c : why)
+                if (c == '\t' || c == '\n' || c == '\r') c = ' ';
+            out << col[0] << '\t' << col[1] << '\t' << i << '\t' << std::string(sigs[i].data(), 4) << '\t'
+                << (at == SIZE_MAX ? std::string("-1") : std::to_string(at)) << '\t' << why << '\n';
+            ++tests;
+        }
+    }
+    printf("{\"tests\":%llu}\n", static_cast<unsigned long long>(tests));
+    return 0;
+}
+
 // skqeedit tree: the group and record skeleton, one line each, from the editor's own reading of the file.
 void PrintTree(const Node& n, int depth) {
     for (const auto& c : n.children) {
@@ -2057,6 +2125,7 @@ int wmain(int argc, wchar_t** argv) {
     if (cmd == L"list-dependents") return CmdListDependents(args);
     if (cmd == L"check") return CmdCheck(args);
     if (cmd == L"new-plugin") return CmdNewPlugin(args);
+    if (cmd == L"placement-proof") return CmdPlacementProof(args);
     if (cmd == L"ops") {
         puts(OpHelp());
         return 0;

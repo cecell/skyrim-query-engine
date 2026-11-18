@@ -415,7 +415,13 @@ in `src/edit/ops.h`, with undo, redo and structured results).
   alias, a dialogue response, a perk entry, a scene's phases, actions and actors, a package's data inputs, procedure
   branches and event blocks, a race's body and head parts, tints, tint presets and morphs...); a count that would
   overflow is refused. A scene's phases and actions are marker pairs (`HNAM` .. `HNAM`, `ANAM` .. `ANAM`): the closing
-  marker is no item of its own.
+  marker is no item of its own. A field written at several places (a package's `PDTO` / `CNAM`, a quest's
+  conditions) is placed by the copy each existing field is, read in file order; a field of a group goes into its group
+  at its rank (`NAM1` of an INFO response before `NAM2`, `MODT` before `MODS`); the members of a placed reference's
+  map marker, patrol data, room marker and water currents stay with their leader (the game reads them by place); a
+  cell's `FULL` is its name, after `EDID`. A follower (`CIS1`, `COED`, an effect's `CTDA`) goes into the last item of
+  its leader; `"after":"<leader>","occurrence":n` names another. `remove-sub` of a group's first subrecord takes the
+  group, by the same table; a follower alone can still be removed.
 - **`move-sub`** moves the n-th item of a run of repeated subrecords (with its followers, or its whole item) to
   another place in the same run. Lists the game reads as a set (inventory `CNTO`, `SPLO`, `XLKR`, an NPC's factions, perks
   and head parts, `ARMA` models, `LTEX` grass) move freely; leveled `LVLO` entries move within their level (every

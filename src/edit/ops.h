@@ -225,6 +225,11 @@ public:
     float version() const { return version_; }
     bool localized() const { return localized_; }
 
+    // Where add-sub with no "after" / "before" would put a new `sig` in a record of type `rt` whose subrecords have
+    // the signatures `sigs` (in order): its index, or SIZE_MAX with *why (the refusal's code: message). For the
+    // placement proof; the document is not touched.
+    size_t PlacementOf(const std::string& rt, const std::vector<Sig>& sigs, const Sig& sig, std::string* why);
+
 private:
     struct Impl;
     friend struct Impl;

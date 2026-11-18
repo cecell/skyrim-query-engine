@@ -106,10 +106,15 @@ int TopRank(const Sig& s) {
 // furniture marker) is its leader and the followers after it, followers of
 // followers included. rt null: in every record type.
 struct Follower {
-    const char* rt;
+    const char* rt;  // null: every type; "A|B": either
     const char* leader;
     const char* follower;
 };
+// The placed reference types (and with CELL), for the tables' rt.
+#define SKQE_PLACED "REFR|ACHR|PGRE|PHZD|PMIS|PARW|PBEA|PFLA|PCON|PBAR"
+const char* const kPlacedTypes = SKQE_PLACED;
+const char* const kPlacedOrCell = SKQE_PLACED "|CELL";
+#undef SKQE_PLACED
 const Follower kFollowers[] = {
     {nullptr, "CNTO", "COED"}, {nullptr, "LVLO", "COED"}, {nullptr, "CTDA", "CIS1"}, {nullptr, "CTDA", "CIS2"},
     {nullptr, "MODL", "MODT"}, {nullptr, "MODL", "MODS"}, {nullptr, "MOD2", "MO2T"}, {nullptr, "MOD2", "MO2S"},
@@ -129,7 +134,24 @@ const Follower kFollowers[] = {
     {"MESG", "ITXT", "CTDA"},
     // perk tree node
     {"AVIF", "PNAM", "FNAM"}, {"AVIF", "PNAM", "XNAM"}, {"AVIF", "PNAM", "YNAM"}, {"AVIF", "PNAM", "HNAM"},
-    {"AVIF", "PNAM", "VNAM"}, {"AVIF", "PNAM", "SNAM"}, {"AVIF", "PNAM", "CNAM"}, {"AVIF", "PNAM", "INAM"}};
+    {"AVIF", "PNAM", "VNAM"}, {"AVIF", "PNAM", "SNAM"}, {"AVIF", "PNAM", "CNAM"}, {"AVIF", "PNAM", "INAM"},
+    // Extra data of placed references (and cells) made of several subrecords, read by place after their leader: a
+    // map marker (flags, name, type), patrol data (idle time, marker, idle, topic), a room marker (linked rooms, ...),
+    // water currents. Detached from the leader they are lost or misread on load.
+    {kPlacedTypes, "XMRK", "FNAM"}, {kPlacedTypes, "XMRK", "FULL"}, {kPlacedTypes, "XMRK", "TNAM"},
+    {"CELL", "XMRK", "FNAM"}, {"CELL", "XMRK", "TNAM"},  // a cell's FULL is its name (position 3), never the marker's
+    {kPlacedOrCell, "XPRD", "XPPA"}, {kPlacedOrCell, "XPRD", "INAM"}, {kPlacedOrCell, "XPRD", "PDTO"},
+    {kPlacedOrCell, "XRMR", "LNAM"}, {kPlacedOrCell, "XRMR", "INAM"}, {kPlacedOrCell, "XRMR", "XLRM"},
+    {kPlacedOrCell, "XCVL", "XCVR"}, {kPlacedOrCell, "XCVL", "XCZR"}, {kPlacedOrCell, "XCVL", "XCZA"}, {kPlacedOrCell, "XCZC", "XCZA"},
+    // More items read by place after their first subrecord (the Creation Kit's write order): a quest alias's created
+    // object (object, alias, level), a perk entry point's function (type, button label, flags, data), an NPC's tint
+    // layer (index, colour, value, preset), an NPC's sound type (type, then sound / chance pairs), a weapon's
+    // enchantment and its amount.
+    {"QUST", "ALCO", "ALCA"}, {"QUST", "ALCO", "ALCL"},
+    {"PERK", "EPFT", "EPF2"}, {"PERK", "EPFT", "EPF3"}, {"PERK", "EPFT", "EPFD"},
+    {"NPC_", "TINI", "TINC"}, {"NPC_", "TINI", "TINV"}, {"NPC_", "TINI", "TIAS"},
+    {"NPC_", "CSDT", "CSDI"}, {"NPC_", "CSDT", "CSDC"}, {"NPC_", "CSDI", "CSDC"},
+    {"WEAP", "EITM", "EAMT"}};
 
 // Items of a repeating list that are a run of subrecords led by one signature: either up to an end marker
 // (inclusive), or while the next subrecord is one of the members. Checked against every record of the 80 Bethesda
@@ -152,8 +174,8 @@ const GroupItem kGroupItems[] = {
     // quest alias (reference or location): to its ALED
     {"QUST", "ALST", "ALED", {}},
     {"QUST", "ALLS", "ALED", {}},
-    // dialogue response: data, text, script notes, edits
-    {"INFO", "TRDT", nullptr, {"NAM1", "NAM2", "NAM3"}},
+    // dialogue response: data, text, script notes, edits, speaker idle, listener idle
+    {"INFO", "TRDT", nullptr, {"NAM1", "NAM2", "NAM3", "SNAM", "LNAM"}},
     // perk entry: to its PRKF
     {"PERK", "PRKE", "PRKF", {}},
     // perk entry condition tab (inside an entry): run index, then that tab's conditions (1,234 tabs in 417 PERKs, each
@@ -203,7 +225,17 @@ const CountedList kCounted[] = {{nullptr, "KWDA", "KSIZ", 4, true, true, false},
                                 {nullptr, "IDLA", "IDLC", 1, true, true, false},
                                 {"SMQN", "NNAM", "QNAM", 4, false, true, true}};
 
-bool AppliesTo(const char* rt, const std::string& type) { return !rt || type == rt; }
+// rt null: every type; else one type or several separated by '|'.
+bool AppliesTo(const char* rt, const std::string& type) {
+    if (!rt) return true;
+    for (const char* p = rt;;) {
+        const char* bar = std::strchr(p, '|');
+        size_t n = bar ? static_cast<size_t>(bar - p) : std::strlen(p);
+        if (type.size() == n && std::memcmp(p, type.data(), n) == 0) return true;
+        if (!bar) return false;
+        p = bar + 1;
+    }
+}
 
 // Fields the lookup tables (ut_reference.sql: the tables build-db loads) bind to a flag set or an enumeration: coded
 // values, never FormIDs, so the possible-FormID audit passes them by. Bound as build-db binds them: ut_field_links
@@ -866,7 +898,8 @@ struct Editor::Impl {
             int64_t seen = 0;
             for (size_t i = 0; i < b.subs.size(); ++i) {
                 if (b.subs[i].sig != anchor || seen++ != k) continue;
-                *at = !after ? i : IsFollowerOf(rt, sig, anchor) ? i + 1 : BlockEnd(rt, b.subs, i);
+                // After an item: past its followers; a follower of it (or a member) at its place among them.
+                *at = !after ? i : MemberRank(rt, anchor, sig) >= 0 ? MemberSlot(rt, b.subs, i, sig) : BlockEnd(rt, b.subs, i);
                 return true;
             }
             return Fail("not_found", "no " + SigText(anchor) + " [" + std::to_string(k) + "] to place it " + (after ? "after" : "before") + " (" +
@@ -875,8 +908,9 @@ struct Editor::Impl {
         if (SigFrom(op.Find("after"), &anchor)) {
             for (size_t i = b.subs.size(); i-- > 0;) {
                 if (b.subs[i].sig == anchor) {
-                    // After that item: past its followers, unless the new one is one of them.
-                    *at = IsFollowerOf(rt, sig, anchor) ? i + 1 : BlockEnd(rt, b.subs, i);
+                    // After that item: past its followers, unless the new one is one of them (then at its place
+                    // among them).
+                    *at = MemberRank(rt, anchor, sig) >= 0 ? MemberSlot(rt, b.subs, i, sig) : BlockEnd(rt, b.subs, i);
                     return true;
                 }
             }
@@ -891,11 +925,14 @@ struct Editor::Impl {
             }
             return Fail("not_found", "no " + SigText(anchor) + " to place it before");
         }
+        // A follower goes into the last item of its leader, at its place among the leader's followers (MODT before
+        // MODS, an effect's EFIT before its conditions). Which item: the last one; "after" with "occurrence" names
+        // another.
         for (const Follower& f : kFollowers) {
             if (!AppliesTo(f.rt, rt) || std::memcmp(f.follower, sig.data(), 4) != 0) continue;
             for (size_t i = b.subs.size(); i-- > 0;) {
                 if (SigIs(b.subs[i].sig, f.leader)) {
-                    *at = BlockEnd(rt, b.subs, i);
+                    *at = MemberSlot(rt, b.subs, i, sig);
                     return true;
                 }
             }
@@ -916,14 +953,14 @@ struct Editor::Impl {
             *why = "no_order: " + rt + " has no known subrecord order; give after or before";
             return false;
         }
-        std::vector<int> mine;
-        bool extra = false;
-        for (const auto& en : *order) {
-            if (en.sig == sig) {
-                mine.push_back(en.position);
-                extra = extra || en.extraList;
-            }
-        }
+        // The signature's positions. A signature written both as a field of its own and as a member of the extra data
+        // (CELL.FULL: the cell's name at 3, a map marker's name in the extra list) takes its own field's positions;
+        // only one that is extra data alone goes with the extra data.
+        std::vector<int> mine, mineExtra;
+        for (const auto& en : *order)
+            if (en.sig == sig) (en.extraList ? mineExtra : mine).push_back(en.position);
+        const bool extra = mine.empty() && !mineExtra.empty();
+        if (extra) mine = mineExtra;
         if (mine.empty()) {
             *why = "no_order: " + SigText(sig) + " has no known position in " + rt + "; give after or before";
             return false;
@@ -955,16 +992,45 @@ struct Editor::Impl {
             *why = "ambiguous: " + SigText(sig) + " appears at several positions in " + rt + "; give after or before";
             return false;
         }
-        int rank = mine[0];
-        auto minRank = [&](const Sig& s) {
-            int best = INT_MAX;
-            for (const auto& en : *order)
-                if (en.sig == s) best = std::min(best, en.position);
-            return best;
-        };
+        const int rank = mine[0];
+        // Each subrecord already there gets the position its context gives it: in file order, the first of its
+        // signature's positions at or after the previous subrecord's (a signature written at several positions -
+        // PACK's PDTO and CNAM in the package and in its data inputs, QUST's CTDA, WRLD's NAM0 - is ranked by the copy
+        // it is, not by its first position). One with no such position (out of order) keeps its last; one with none
+        // at all never anchors.
+        std::map<Sig, std::vector<int>> positions;
+        for (const auto& en : *order) positions[en.sig].push_back(en.position);
+        for (auto& p : positions) std::sort(p.second.begin(), p.second.end());
+        // An item that starts right where the previous item of its signature ends is the next of a repeated list (a
+        // package's data inputs ANAM CNAM ANAM CNAM, its UNAM entries, quest aliases): it takes that item's position
+        // again rather than a later one.
+        std::vector<int> placedAt(b.subs.size(), INT_MAX);
+        std::map<Sig, size_t> lastAt;
+        int prev = 0;
+        for (size_t i = 0; i < b.subs.size(); ++i) {
+            auto it = positions.find(b.subs[i].sig);
+            if (it == positions.end()) continue;
+            auto last = lastAt.find(b.subs[i].sig);
+            if (last != lastAt.end() && placedAt[last->second] != INT_MAX && BlockEnd(rt, b.subs, last->second) == i) {
+                placedAt[i] = placedAt[last->second];
+                prev = placedAt[i];
+                last->second = i;
+                continue;
+            }
+            lastAt[b.subs[i].sig] = i;
+            auto p = std::lower_bound(it->second.begin(), it->second.end(), prev);
+            if (p == it->second.end()) {
+                placedAt[i] = it->second.back();
+                continue;
+            }
+            placedAt[i] = *p;
+            prev = *p;
+        }
         for (size_t i = b.subs.size(); i-- > 0;) {
-            if (minRank(b.subs[i].sig) <= rank) {
-                *at = BlockEnd(rt, b.subs, i);
+            if (placedAt[i] <= rank) {
+                // After that item; a member of it (an INFO response's NAM1 after its TRDT) at its place among the
+                // item's members.
+                *at = MemberRank(rt, b.subs[i].sig, sig) >= 0 ? MemberSlot(rt, b.subs, i, sig) : BlockEnd(rt, b.subs, i);
                 return true;
             }
         }
@@ -1004,6 +1070,17 @@ struct Editor::Impl {
             any = true;
         }
         return any;
+    }
+
+    // Where `sig`, a follower or member of the item that starts at `i`, goes in it: before the first of the item's
+    // own followers / members that comes after it in the item's order, else at the item's end.
+    static size_t MemberSlot(const std::string& rt, const std::vector<SubView>& subs, size_t i, const Sig& sig) {
+        const size_t end = BlockEnd(rt, subs, i);
+        const int mine = MemberRank(rt, subs[i].sig, sig);
+        if (mine < 0) return end;
+        for (size_t j = i + 1; j < end; ++j)
+            if (MemberRank(rt, subs[i].sig, subs[j].sig) > mine) return j;
+        return end;
     }
 
     // One past the last subrecord of the item that starts at `i`: its followers, and theirs.
@@ -7998,6 +8075,19 @@ OpResult Editor::Apply(const Value& op) {
     return impl.res;
 }
 
+size_t Editor::PlacementOf(const std::string& rt, const std::vector<Sig>& sigs, const Sig& sig, std::string* why) {
+    Impl impl(*this);
+    OwnedBody b;
+    b.subs.reserve(sigs.size());
+    for (const Sig& s : sigs) b.Insert(b.subs.size(), s, Bytes{});
+    size_t at = 0;
+    if (!impl.PlaceNew(rt, b, sig, Value::Map(), &at, true)) {
+        *why = impl.res.code + ": " + impl.res.message;
+        return SIZE_MAX;
+    }
+    return at;
+}
+
 bool Editor::Undo() {
     if (undo_.empty()) return false;
     redo_.push_back({doc_->rootPtr(), strings_});
@@ -8807,7 +8897,11 @@ const char* OpHelp() {
   {"op":"remove-sub","form":F,"sig":"KWDA"[,"occurrence":n]}
       Takes its followers along (CNTO+COED, CTDA+CIS1/2, MODL+MODT/MODS, an
       effect's EFIT and conditions, the parts of a FURN marker, HDPT extra
-      part, REGN area, MESG button, AVIF perk node, DEBR model), and a list
+      part, REGN area, MESG button, AVIF perk node, DEBR model, a placed
+      reference's map marker XMRK, patrol XPRD, room marker XRMR and water
+      current XCVL / XCZC, QUST created object ALCO, PERK entry point function
+      EPFT, NPC_ tint layer TINI and sound type CSDT / CSDI, WEAP enchantment
+      EITM; the same table add-sub places followers by), and a list
       item's whole run: FACT rank (RNAM), QUST stage (INDX), log entry
       (QSDT), objective (QOBJ), alias (ALST / ALLS to ALED), INFO response
       (TRDT), PERK entry (PRKE to PRKF), SCEN phase (HNAM to HNAM), action
