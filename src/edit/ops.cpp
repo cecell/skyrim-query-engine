@@ -3439,7 +3439,8 @@ const char* OpHelp() {
       case, masters of masters added, override checks. Bytes where the Creation
       Kit writes leftover memory are written as zero. What it would also drop
       (deleted own records, references to missing or deleted bases, overrides
-      of another type, LAND of worlds using their parent's land) is listed and
+      of another type, LAND of worlds using their parent's land, a sixth LAND
+      layer's alpha, REFR.XPTL) is listed and
       kept unless ck_drops; template refreshes, NAVI and navmesh grids are
       listed, never done. Changes list each rule with its count.
   {"op":"apply-map","map":"X.esp.json"[,"target":"X.esp"][,"force":true]}

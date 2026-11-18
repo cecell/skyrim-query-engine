@@ -359,12 +359,13 @@ skqeedit set X.esp --form X.esp:000800 --field DATA.damage --value 9 --out Y.esp
 skqeedit apply X.esp --ops ops.json --out Y.esp        a list of ops; the first failure saves nothing
 skqeedit apply X.esp --ops ops.json --dry-run
 skqeedit show X.esp --form X.esp:000800                every value: path, byte offset, size
+skqeedit tree X.esp                                    every group and record, indented by depth
 skqeedit ops                                           the ops and their arguments
 ```
 
 Ops: `set`, `add-sub`, `remove-sub`, `add-item`, `remove-item`, `add-record`,
 `copy-as-override`, `delete-record`, `add-master`, `clean-masters`, `sort-masters`, `set-flags`, `set-header`,
-`apply-map`. They
+`apply-map`, `upgrade-le`. They
 are JSON objects, so a script, the CLI and a later UI share one path (`Editor::Apply`
 in `src/edit/ops.h`, with undo, redo and structured results).
 
@@ -412,6 +413,25 @@ in `src/edit/ops.h`, with undo, redo and structured results).
   the size, time and CRC32 of the file before and after, and for each dependent updated its own before and after and
   the part of the map it uses, and the anomalous patches with the records they inject. Keep it and publish it with the plugin: it is what updates plugins made against the
   old IDs later.
+- **Skyrim LE plugins to SE (`upgrade-le`):** `skqeedit upgrade-le X.esp --data "<Skyrim>\Data" --out Y.esp`
+  converts a plugin saved by the LE Creation Kit (HEDR 0.94, records at form 43 or 40) to form 44 the way the SE
+  Creation Kit converts it when it saves, without the Creation Kit. Each record is converted by its own form version.
+  Every record goes to form 44 and `HEDR` to 1.71. Layouts change to SE's: `BODT` becomes `BOD2` (the non-playable
+  bit becomes record flag 0x4), and `WEAP.CRDT` goes to 24 bytes. `STAT.DNAM`, `WRLD.MNAM`, `AMMO.DATA` and
+  `WATR.DNAM` get their SE sizes and defaults. The fields an SE save always has are added (`MGEF.SNDD`,
+  `WTHR.HNAM`, `LTEX.INAM`, `WATR.NAM5`, `ENCH.ENIT`). Values SE reads another way are rewritten: the `DIAL`
+  subtype, `BOOK` type 255, the `QUST` version byte, negative Z rotations, `LAND` opacity (1/255 steps), flat
+  portal boxes. Script and property names lose a trailing NUL. Unused bytes become zero. FormIDs whose index is past
+  the master list become the plugin's own. The lists a Creation Kit save reverses are reversed (`keep_order` keeps
+  them). With `--data`, it also reads the masters: master names get their file's case, masters of masters are
+  added (`Update.esm` before `HearthFires.esm`), and overrides are checked against the masters. It never writes
+  there. Where a Creation Kit save writes leftover memory or a hash-table order, the op writes zero or keeps the
+  input's order. What a Creation Kit save drops is kept and listed unless `ck_drops` is given: deleted records the
+  plugin owns, references to a missing or deleted base, list entries pointing at nothing, overrides of another
+  record type, `LAND` in a world that uses its parent's land, a sixth landscape layer's alpha, and `REFR.XPTL`
+  (LE portal data an SE save never writes). What it
+  refreshes from the loaded masters or the whole load order is listed and never done: templated records, `NAVI`,
+  navmesh grids, `LCTN` lists. The result lists each rule with its count and examples.
 - **`add-master`** rewrites every FormID the plugin holds of its own. Values that look
   like FormIDs the catalog doesn't mark are listed in `possibleMisses` and refuse the
   op unless forced.

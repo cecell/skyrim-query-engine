@@ -1589,7 +1589,8 @@ void TestUpgradeDrops() {
     Bytes refr = Join({Sub("NAME", U32Bytes(0x01000AAA)), Sub("DATA", Bytes(24, 0))});
     Bytes cell = Join({Sub("EDID", Str("C")), Sub("DATA", Bytes{1, 0})});
     uint32_t cellId = 0x01000900;
-    Bytes kids = Group(cellId, 6, Group(cellId, 9, Rec("REFR", 0, 0x01000901, refr, 43)));
+    Bytes portal = Join({Sub("NAME", U32Bytes(0x00000020)), Sub("XPTL", Bytes(36, 0)), Sub("DATA", Bytes(24, 0))});
+    Bytes kids = Group(cellId, 6, Group(cellId, 9, Join({Rec("REFR", 0, 0x01000901, refr, 43), Rec("REFR", 0, 0x01000902, portal, 43)})));
     Bytes cellGroup = Group(Label("CELL"), 0, Group(0, 2, Group(0, 3, Join({Rec("CELL", 0, cellId, cell, 43), kids}))));
     Bytes in = LePlugin({"Skyrim.esm"}, Join({Group(Label("FACT"), 0, Rec("FACT", 0, 0x01000800, fact, 43)),
                                               Group(Label("WEAP"), 0, Join({Rec("WEAP", kFlagDeleted, 0x01000801, weap, 43),
@@ -1600,6 +1601,7 @@ void TestUpgradeDrops() {
     CHECK(k.res.ok);
     if (!k.plugin) return;
     CHECK(k.Rec(0x01000801) != nullptr && k.Rec(0x01000901) != nullptr && k.Has(0x01000803, "SNAM", 1));
+    CHECK(k.Has(0x01000902, "XPTL") && k.Warned("refr_xptl (1)"));
     CHECK(k.Warned("deleted_own_record (1)") && k.Warned("reference_base_missing (1)") && k.Warned("list_entry_missing_form (1)"));
     // ck_drops: as the Creation Kit; a deleted override stays.
     Upgraded d = Upgrade(in, R"({"op":"upgrade-le","ck_drops":true})");
@@ -1608,6 +1610,7 @@ void TestUpgradeDrops() {
     CHECK(d.Rec(0x01000801) == nullptr && d.Rec(0x00000802) != nullptr && d.Rec(0x01000901) == nullptr);
     CHECK(d.Has(0x01000803, "SNAM") && !d.Has(0x01000803, "SNAM", 1) && U32At(d.SubOf(0x01000803, "SNAM"), 0) == 0x01000800);
     CHECK(d.plugin->info().numRecords == k.plugin->info().numRecords - 2);
+    CHECK(d.Rec(0x01000902) != nullptr && !d.Has(0x01000902, "XPTL"));
 }
 
 // Writes a tiny plugin file for the master tests.

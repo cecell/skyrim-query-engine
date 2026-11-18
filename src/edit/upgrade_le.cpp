@@ -214,6 +214,7 @@ public:
     }
 
     bool Has(const std::string& name) const { return index_.count(Lower(name)) != 0; }
+    size_t Count() const { return order_.size(); }
     std::string FileCase(const std::string& name) const {
         auto it = fileCase_.find(Lower(name));
         return it == fileCase_.end() ? name : it->second;
@@ -316,11 +317,14 @@ struct Upgrader {
         return (v >> 24) > self ? (self << 24 | (v & 0xFFFFFF)) : v;
     }
 
+    // The master owning this FormID is loaded, so the masters can answer for it.
+    bool Knows(uint32_t stored) const { return haveMasters && mastersLoaded.Has(OwnerOf(stored)); }
+
     bool Exists(uint32_t stored) const {
         if (stored == 0) return true;
         if (present.count(stored)) return true;
         if ((stored >> 24) >= self) return false;
-        if (!haveMasters) return true;  // can't tell
+        if (!Knows(stored)) return true;  // can't tell
         Masters::Hit h;
         return mastersLoaded.Winner(OwnerOf(stored), stored, &h);
     }
@@ -735,18 +739,18 @@ struct Upgrader {
                     // in this plugin (its own, or injected into a master's ID space)
                 } else if ((base >> 24) >= self) {
                     if (base && !present.count(base)) return "reference_base_missing";
-                } else if (haveMasters && base) {
+                } else if (base && Knows(base)) {
                     Masters::Hit h;
                     if (!mastersLoaded.Winner(OwnerOf(base), base, &h)) return "reference_base_missing";
                     if (h.record->flags & kFlagDeleted) return "reference_base_deleted";
                 }
             }
         }
-        if (!own && haveMasters) {
+        if (!own && Knows(id)) {
             Masters::Hit h;
             if (mastersLoaded.Winner(OwnerOf(id), id, &h) && h.record->type != rt) return "override_of_other_type";
         }
-        if (rt == "LAND" && world && haveMasters) {
+        if (rt == "LAND" && world && (Knows(world) || present.count(world))) {
             if (WorldUsesParentLand(world)) return "land_in_world_using_parent_land";
         }
         return {};
@@ -791,7 +795,7 @@ struct Upgrader {
             if (i != SIZE_MAX && b.subs[i].size >= 4) {
                 bool inMaster = false;
                 if (override) {
-                    if (haveMasters) {
+                    if (Knows(id)) {
                         Masters::Hit h;
                         inMaster = mastersLoaded.Winner(OwnerOf(id), id, &h) && h.record->type == "QUST";
                     } else {
@@ -811,7 +815,7 @@ struct Upgrader {
         if (rt == "NPC_" && override) {
             size_t i = b.Find("ACBS");
             if (i != SIZE_MAX && b.subs[i].size >= 4) {
-                if (!haveMasters) {
+                if (!Knows(id)) {
                     NotDone("npc_preset_flag_not_checked", form);
                 } else {
                     Masters::Hit h;
@@ -883,7 +887,19 @@ struct Upgrader {
         if (rt == "NAVM") NotDone("navm_grid_recomputed", form);
         if (rt == "DOBJ") NotDone("dobj_rewritten_to_se_list", form);
         if (rt == "LCTN") NotDone("lctn_lists_rewritten_against_master", form);
-        if (IsPlacedType(rt) && b.Find("XPTL") != SIZE_MAX) NotDone("refr_xptl_kept", form);
+    }
+
+    // REFR.XPTL (LE room portal data): an SE Creation Kit save never writes it.
+    void PortalData(Body& b, const std::string& rt, const std::string& form) {
+        if (!IsPlacedType(rt)) return;
+        for (size_t i = b.Find("XPTL"); i != SIZE_MAX; i = b.Find("XPTL")) {
+            if (!opt.ckDrops) {
+                NotDone("refr_xptl", form);
+                return;
+            }
+            b.Erase(i);
+            Did("refr_xptl_dropped", form);
+        }
     }
 
     NodePtr Record(const NodePtr& np, uint32_t world, bool* drop) {
@@ -960,6 +976,7 @@ struct Upgrader {
         MasterRules(b, rt, id, form);
         Lists(b, rt, form);
         ReportOnly(b, rt, form);
+        PortalData(b, rt, form);
 
         if (b.changed) {
             auto plain = std::make_shared<Bytes>();
@@ -1123,9 +1140,10 @@ struct Upgrader {
         for (const auto& [fid, paths] : doc.Index()) present.insert(FixIndex(fid));
 
         if (!opt.dataDir.empty()) {
-            haveMasters = mastersLoaded.Load(opt.dataDir, masters, cat, &res.warnings);
-            res.mastersLoaded = haveMasters;
-            if (haveMasters) {
+            bool all = mastersLoaded.Load(opt.dataDir, masters, cat, &res.warnings);
+            haveMasters = mastersLoaded.Count() > 0;
+            res.mastersLoaded = all;
+            if (all) {
                 // Masters of masters the plugin doesn't list, in load order.
                 std::set<std::string> listed;
                 for (const auto& m : masters) listed.insert(Lower(m));
@@ -1143,7 +1161,7 @@ struct Upgrader {
         } else {
             res.warnings.push_back("no --data: rules that need the masters were skipped");
         }
-        if (!haveMasters) {
+        if (!res.mastersLoaded) {
             NotDone("masters_not_loaded", doc.name());
         }
 
@@ -1223,7 +1241,7 @@ const char* LeUpgradeRuleHelp() {
   npc_chargen_preset_flag_from_master (masters).
 With ck_drops: deleted_own_record, reference_base_missing, reference_base_deleted (masters),
   override_of_other_type (masters), land_in_world_using_parent_land (masters),
-  list_entry_missing_form_dropped, land_alpha_layer_past_5_dropped.)";
+  list_entry_missing_form_dropped, land_alpha_layer_past_5_dropped, refr_xptl_dropped.)";
 }
 
 }  // namespace skqe::edit
