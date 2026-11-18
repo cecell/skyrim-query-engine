@@ -3840,6 +3840,38 @@ struct Editor::Impl {
     // This plugin loads in the masters group: .esm or .esl, or the ESM flag.
     bool InMastersGroup() const { return InMasterGroup(doc); }
 
+    // `start` as a master of this plugin, followed through the masters' own masters (their files in `dir`): a chain
+    // that comes back to this plugin, or to a plugin already on it, is a circle, and no load order puts every master
+    // before its dependents (master_order, force or not). A file that can't be read ends its chain unjudged.
+    bool RefuseMasterCircle(const std::string& start, const std::wstring& dir) {
+        std::vector<std::string> chain{doc.name()};
+        std::set<std::string> done;
+        std::function<bool(const std::string&)> visit = [&](const std::string& n) -> bool {
+            const std::string low = Lower(n);
+            for (size_t k = 0; k < chain.size(); ++k) {
+                if (Lower(chain[k]) != low) continue;
+                std::string text;
+                for (size_t j = k; j < chain.size(); ++j) text += chain[j] + " -> ";
+                return Fail("master_order", "masters in a circle: " + text + n + " (each has the next as a master): no load order puts every "
+                                                "master before the plugins that depend on it");
+            }
+            if (done.count(low)) return true;
+            MasterFacts f;
+            std::string why;
+            if (!FactsOf(n, dir, &f, &why)) {
+                done.insert(low);
+                return true;
+            }
+            chain.push_back(n);
+            for (const auto& m : f.masters)
+                if (!visit(m)) return false;
+            chain.pop_back();
+            done.insert(low);
+            return true;
+        };
+        return visit(start);
+    }
+
     // Where a new master goes under the load order rules: every plugin of the masters group (.esm, .esl or the
     // ESM flag) before every .esp without the ESM flag, and every master before the plugins that depend on it.
     // The latest position that keeps both; false, with a reason, when there is none.
@@ -3856,6 +3888,7 @@ struct Editor::Impl {
             for (const auto& m : missing) list += (list.empty() ? "" : ", ") + m;
             return Fail("master_not_found", "to place " + name + " by the load order rules every master's file is needed, and these aren't in the data folder: " + list);
         }
+        if (!RefuseMasterCircle(name, dir)) return false;
         if (InMastersGroup() && !mine.masterGroup) {
             return Fail("not_a_master", name + " is an .esp without the ESM flag, so it loads after every plugin of the masters group; " + doc.name() +
                                             " is in that group and would load before its own master");
@@ -4028,12 +4061,30 @@ struct Editor::Impl {
         return true;
     }
 
+    // A stored FormID points at master `mm`: its index is mm, or (HEDR below 1.71, where every object ID below
+    // 0x800 reads as Skyrim.esm's whatever index it is stored under) mm is Skyrim.esm and the object ID is below
+    // 0x800. A null FormID points at nothing.
+    struct MasterPointer {
+        uint32_t mm;
+        bool lowToSkyrim;
+        bool operator()(uint32_t v) const {
+            if (v == 0) return false;
+            if (v >> 24 == mm) return true;
+            uint32_t id = v & 0xFFFFFF;
+            return lowToSkyrim && id != 0 && id < 0x800;
+        }
+    };
+    MasterPointer PointsAt(uint32_t mm) const {
+        return MasterPointer{mm, e.version_ < 1.705f && mm < e.masters_.size() && Lower(e.masters_[mm]) == "skyrim.esm"};
+    }
+
     // Anything in the plugin points at master `mm`: a FormID the catalog marks (record and group-label FormIDs
-    // included); a null FormID points at nothing.
+    // included), as PointsAt reads it.
     bool MasterUsed(uint32_t mm) {
         std::atomic<bool> used{false};
-        ByteMap probe = [&used, mm](uint32_t v) {
-            if (v != 0 && (v >> 24) == mm) used = true;
+        MasterPointer at = PointsAt(mm);
+        ByteMap probe = [&used, at](uint32_t v) {
+            if (at(v)) used = true;
             return v;
         };
         RemapStats probeStats;
@@ -4080,6 +4131,7 @@ struct Editor::Impl {
     // FormIDs of it) and per group label not right after its own record. The count, and the first `limit` lines.
     size_t UsesOf(uint32_t mm, std::vector<std::string>* first, size_t limit) {
         size_t count = 0;
+        MasterPointer at = PointsAt(mm);
         auto note = [&](std::string s) {
             ++count;
             if (first->size() < limit) first->push_back(std::move(s));
@@ -4097,7 +4149,7 @@ struct Editor::Impl {
                 }
                 bool tes4 = SigIs(c->sig(), "TES4");
                 std::string rt = SigText(c->sig());
-                bool overrides = !tes4 && c->formId() >> 24 == mm;
+                bool overrides = !tes4 && at(c->formId());
                 if (!tes4) lastRecord = c->formId();
                 std::set<std::string> sigs;
                 Bytes scratch;
@@ -4111,7 +4163,7 @@ struct Editor::Impl {
                             for (const TraceLeaf& l : traces[i].leaves) {
                                 if (!l.pattern || !LeafIsFormId(*l.pattern) || l.size != 4) continue;
                                 uint32_t v = U32(parsed.subs[i].data + l.offset);
-                                if (v != 0 && v >> 24 == mm) sigs.insert(SigText(parsed.subs[i].sig));
+                                if (at(v)) sigs.insert(SigText(parsed.subs[i].sig));
                             }
                         }
                     }
@@ -4172,14 +4224,27 @@ struct Editor::Impl {
     // Every FormID of master `mm` points at the same object ID in `target` instead. With the masters' files
     // (data, or --data), each such form must exist in the target's file with the same record type (force: a
     // warning). Overrides of mm's forms become overrides of the target's.
+    static bool IsBaseMaster(const std::string& name) {
+        const std::string low = Lower(name);
+        return low == "skyrim.esm" || low == "update.esm" || low == "dawnguard.esm" || low == "hearthfires.esm" || low == "dragonborn.esm";
+    }
+
     bool RedirectMaster(uint32_t mm, const std::string& target, const Value& op) {
         bool force = BoolOr(op, "force", false);
         std::string from = e.masters_[mm];
         if (Lower(target) == Lower(from)) return Fail("bad_op", "redirect names the master being removed");
         if (Lower(target) == Lower(doc.name())) return Fail("bad_op", "a plugin cannot be its own master");
+        if (IsBaseMaster(from)) {
+            if (!force) {
+                return Fail("base_master", from + " is a base master of the game (Skyrim.esm, Update.esm and the three DLCs load first, in a "
+                                                  "fixed order, and their forms are their own): its FormIDs are not another file's; force to redirect anyway");
+            }
+            Warn(from + " is a base master: its FormIDs now point at " + target + " (force)");
+        }
         std::wstring dir = DataDir(op);
         bool listed = false;
         for (const auto& m : e.masters_) listed = listed || Lower(m) == Lower(target);
+        if (listed && !dir.empty() && !RefuseMasterCircle(target, dir)) return false;
         if (!listed) {
             if (!AddMaster(target, force, dir, false)) return false;
             for (uint32_t i = 0; i < e.masters_.size(); ++i)
@@ -4324,6 +4389,8 @@ struct Editor::Impl {
             for (const auto& m : missing) list += (list.empty() ? "" : ", ") + m;
             return Fail("master_not_found", "sorting needs every master's file; not in the data folder: " + list);
         }
+        for (size_t i = 0; i < n; ++i)
+            if (!RefuseMasterCircle(e.masters_[i], dir)) return false;
         auto rank = [&](size_t i) {
             auto it = e.loadRank_.find(Lower(e.masters_[i]));
             return it == e.loadRank_.end() ? 1000000 + static_cast<int>(i) : it->second;
@@ -5771,6 +5838,16 @@ struct Editor::Impl {
             if (next == now) {
                 Changed(self, "unchanged", "nextObjectId");
             } else {
+                // Below 0x800 the Creation Kit would hand out object IDs that are not this plugin's own: with HEDR
+                // 1.70 they read as Skyrim.esm's, with no masters as the engine's (the rule an objectId follows).
+                if ((next & 0xFFFFFF) < 0x800 && HedrVersion() < 1.705f) {
+                    return Fail("low_id_needs_171", "next object ID " + Hex6(next & 0xFFFFFF) +
+                                                        " is below 0x800: with HEDR 1.70 new forms there would read as Skyrim.esm's (needs 1.71)");
+                }
+                if ((next & 0xFFFFFF) < 0x800 && e.masters_.empty()) {
+                    return Fail("low_id_needs_master", "next object ID " + Hex6(next & 0xFFFFFF) +
+                                                           " is below 0x800: a plugin with no masters reads those IDs as the engine's own forms");
+                }
                 if (!ids.empty() && (next & 0xFFFFFF) <= ids.back()) {
                     if (!BoolOr(op, "force", false)) {
                         return Fail("id_in_use", "next object ID " + Hex6(next) + " is at or below " + Hex6(ids.back()) +
@@ -5903,6 +5980,66 @@ struct Editor::Impl {
         std::wstring w(static_cast<size_t>(std::max(n - 1, 0)), L'\0');
         MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, w.data(), n);
         return w;
+    }
+
+    // apply-map on the map's own plugin, by its records: each renumbered row of the map (not injected) is at its old
+    // ID, at its new ID (with the map's type and editor ID where the map gives them, and nothing at the old), or
+    // neither. All at the new IDs with the map's types: renumbered already, left as it is (1). None at a new ID: the
+    // original, go on (0). Anything between (some moved, a new ID holding another record, no types to confirm it):
+    // refused, map_mismatch (-1).
+    int RenumberedByContent(const MapDocument& m, uint32_t self) {
+        std::map<uint32_t, std::pair<std::string, std::string>> own;
+        std::function<void(const Node&)> walk = [&](const Node& n) {
+            for (const auto& c : n.children) {
+                if (c->isGroup) walk(*c);
+                else if (!SigIs(c->sig(), "TES4") && c->formId() >> 24 >= self)
+                    own.emplace(c->formId() & 0xFFFFFF, std::make_pair(SigText(c->sig()), EditorIdOf(*c)));
+            }
+        };
+        walk(doc.root());
+        size_t moved = 0, atOld = 0, atNew = 0, otherAtNew = 0;
+        bool typed = true;
+        std::string first;
+        for (const auto& r : m.rows) {
+            if (!r.placed || r.newId == r.oldId || IsInjectedRow(r)) continue;
+            ++moved;
+            typed = typed && !r.type.empty();
+            if (own.count(r.oldId)) {
+                ++atOld;
+                continue;
+            }
+            auto f = own.find(r.newId);
+            if (f == own.end()) continue;
+            if ((r.type.empty() || f->second.first == r.type) && (r.editorId.empty() || f->second.second == r.editorId)) {
+                ++atNew;
+            } else {
+                ++otherAtNew;
+                if (first.empty()) {
+                    first = Hex6(r.newId) + " holds " + f->second.first + (f->second.second.empty() ? "" : " " + f->second.second) + ", the map puts " +
+                            r.type + (r.editorId.empty() ? "" : " " + r.editorId) + " there";
+                }
+            }
+        }
+        if (!atNew && !otherAtNew) return 0;
+        if (typed && atNew == moved) {
+            Changed(doc.name(), "unchanged", "apply-map", "",
+                    "already renumbered: all " + std::to_string(moved) + " renumbered records of the map are at their new IDs with its type and editor ID");
+            return 1;
+        }
+        std::string why;
+        if (otherAtNew) {
+            why = std::to_string(otherAtNew) + " of the map's new IDs hold another record (first: " + first + ")";
+        } else if (atOld) {
+            why = "it is partly renumbered: " + std::to_string(atNew) + " of the map's " + std::to_string(moved) + " renumbered records are at their new IDs, " +
+                  std::to_string(atOld) + " at their old";
+        } else if (!typed) {
+            why = std::to_string(atNew) + " of the map's " + std::to_string(moved) +
+                  " renumbered IDs are records here and none of the old IDs is: it looks renumbered already, and the map gives no record types to confirm it";
+        } else {
+            why = std::to_string(atNew) + " of the map's " + std::to_string(moved) + " renumbered records are at their new IDs, the rest at neither";
+        }
+        Fail("map_mismatch", doc.name() + " is not the copy this map renumbers: " + why + ". Renumbering it again would move the wrong records");
+        return -1;
     }
 
     // Dependent mode: the user's copy of the target (op target_file, else the one in the data folder) must be the
@@ -6088,11 +6225,17 @@ struct Editor::Impl {
         // The map's plugin against the map: the renumbered copy is left alone, another copy is refused.
         if (applied->asTarget) {
             FileIdentity tid;
-            if (!doc.path().empty() && IdentityOf(doc.path(), &tid)) {
-                if (m.compacted.known && tid.crc32 == m.compacted.crc32) {
-                    Changed(doc.name(), "unchanged", "apply-map", "", "already renumbered (CRC32 matches the map's compacted copy)");
-                    return true;
-                }
+            const bool haveId = !doc.path().empty() && IdentityOf(doc.path(), &tid);
+            if (haveId && m.compacted.known && tid.crc32 == m.compacted.crc32) {
+                Changed(doc.name(), "unchanged", "apply-map", "", "already renumbered (CRC32 matches the map's compacted copy)");
+                return true;
+            }
+            // By content: a file that already holds the map's records at their new IDs is a renumbered copy, never
+            // the original (edited since, so no CRC32 matched, or a map without CRC32s).
+            int byContent = RenumberedByContent(m, self);
+            if (byContent < 0) return false;
+            if (byContent > 0) return true;
+            if (haveId) {
                 if (m.original.known && tid.crc32 != m.original.crc32) {
                     if (!forceIdentity) {
                         return Fail("map_mismatch", "this file (CRC32 " + tid.crc32 + ") is not the copy the map was made from (CRC32 " + m.original.crc32 +
@@ -6734,6 +6877,15 @@ struct Editor::Impl {
     bool Dispatch(const Value& op) {
         if (op.kind() != Value::Kind::Map) return Fail("bad_op", "an op is a JSON object");
         const std::string& name = StrOr(op, "op", "");
+        {
+            std::vector<std::string> damage = HeaderDamageOf(doc, name == "upgrade-le");
+            if (!damage.empty()) {
+                std::string list;
+                for (const auto& d : damage) list += (list.empty() ? "" : "; ") + d;
+                return Fail("bad_header", doc.name() + ": the header (TES4) is damaged: " + list +
+                                              ". What the game makes of it is not known and no op can keep it straight: nothing was done");
+            }
+        }
         if (!DamageGate(op, name)) return false;
         if (name == "localize") return OpLocalize(op);
         if (name == "delocalize") return OpDelocalize(op);
@@ -6953,6 +7105,68 @@ bool Editor::MasterFactsOf(const std::string& name, const std::wstring& dir, boo
     return true;
 }
 
+std::vector<std::string> HeaderDamageOf(const Document& doc, bool leRepairs) {
+    std::vector<std::string> out;
+    Bytes scratch;
+    const uint8_t* body;
+    size_t size;
+    if (!Document::PlainBody(*doc.tes4(), &scratch, &body, &size)) {
+        out.push_back("the header record will not inflate");
+        return out;
+    }
+    ParsedBody p = ParseBody(body, size);
+    if (p.issue != BodyIssue::None) {
+        out.push_back("its subrecords can't be split exactly");
+        return out;
+    }
+    auto nulText = [](const SubView& v) {
+        return v.size >= 1 && v.data[v.size - 1] == 0 && std::memchr(v.data, 0, v.size) == v.data + v.size - 1;
+    };
+    size_t hedr = 0, cnam = 0, snam = 0;
+    std::set<std::string> seen;
+    const std::string self = Lower(doc.name());
+    for (size_t i = 0; i < p.subs.size(); ++i) {
+        const SubView& v = p.subs[i];
+        std::string sig = SigText(v.sig);
+        if (sig == "HEDR") {
+            if (++hedr == 2) out.push_back("HEDR is there twice");
+            if (i != 0 && hedr == 1) out.push_back("HEDR is not the first subrecord");
+            if (v.size != 12) out.push_back("HEDR is " + std::to_string(v.size) + " bytes, not 12");
+        } else if (sig == "MAST") {
+            if (!nulText(v)) {
+                out.push_back("a MAST name is not one NUL-terminated text");
+            } else if (v.size == 1) {
+                out.push_back("a MAST name is empty");
+            } else {
+                std::string name = Lower(std::string(reinterpret_cast<const char*>(v.data), v.size - 1));
+                if (!seen.insert(name).second) out.push_back("master " + std::string(reinterpret_cast<const char*>(v.data)) + " is listed twice");
+                if (name == self) out.push_back("the plugin lists itself (" + doc.name() + ") as a master");
+            }
+            if (!leRepairs && (i + 1 >= p.subs.size() || !SigIs(p.subs[i + 1].sig, "DATA"))) {
+                out.push_back("MAST " + std::to_string(seen.size()) + " has no DATA after it");
+            }
+        } else if (sig == "DATA") {
+            const bool afterMast = i > 0 && SigIs(p.subs[i - 1].sig, "MAST");
+            size_t back = i;
+            while (back > 0 && SigIs(p.subs[back - 1].sig, "DATA")) --back;
+            const bool secondData = back < i && back > 0 && SigIs(p.subs[back - 1].sig, "MAST");  // a DATA after a master's DATA
+            if (!afterMast && !(leRepairs && secondData)) {
+                out.push_back("a DATA is not right after a MAST");
+            } else if (afterMast && v.size != 8 && !leRepairs) {
+                out.push_back("a master's DATA is " + std::to_string(v.size) + " bytes, not 8");
+            }
+        } else if (sig == "CNAM" || sig == "SNAM") {
+            size_t& n = sig == "CNAM" ? cnam : snam;
+            if (++n == 2) out.push_back(sig + " is there twice");
+            if (!nulText(v) && !(leRepairs && v.size > 0 && std::memchr(v.data, 0, v.size) == nullptr)) {
+                out.push_back(sig + " is not one NUL-terminated text");
+            }
+        }
+    }
+    if (hedr == 0) out.push_back("HEDR is missing");
+    return out;
+}
+
 OpResult Editor::Apply(const Value& op) {
     NodePtr before = doc_->rootPtr();
     StringsState stringsBefore = strings_;
@@ -7006,6 +7220,11 @@ bool Editor::Dirty() const {
         if (it == savedStrings_.end() || it->second != t) return true;
     }
     return false;
+}
+
+const std::vector<std::string>& Editor::LocalizedDamage() {
+    Impl impl(*this);
+    return impl.InlineDamage();
 }
 
 OpResult Editor::Describe(const std::string& form, std::string* json) {
@@ -7160,6 +7379,14 @@ bool CanWriteOutput(const std::wstring& path, bool overwrite, const std::vector<
 }
 
 bool Editor::Save(const std::wstring& path, const SaveOptions& opt, std::string* error) {
+    // The Strings folder made here goes again when the save fails (only while it is empty: nothing else is touched).
+    struct MadeFolder {
+        std::wstring path;
+        bool keep = false;
+        ~MadeFolder() {
+            if (!path.empty() && !keep) RemoveDirectoryW(path.c_str());
+        }
+    } madeFolder;
     std::wstring full = FullPath(path);
     size_t slash = full.find_last_of(L"\\/");
     std::wstring folder = slash == std::wstring::npos ? L"." : full.substr(0, slash);
@@ -7244,7 +7471,7 @@ bool Editor::Save(const std::wstring& path, const SaveOptions& opt, std::string*
             *error = "refused: never writes into a Skyrim Special Edition\\Data folder";
             return false;
         }
-        CreateDirectoryW(stringsDir.c_str(), nullptr);
+        if (CreateDirectoryW(stringsDir.c_str(), nullptr)) madeFolder.path = stringsDir;
     }
     Bytes bytes;
     if (!doc_->Serialize(&bytes, {}, error)) return false;
@@ -7294,6 +7521,10 @@ bool Editor::Save(const std::wstring& path, const SaveOptions& opt, std::string*
             return false;
         }
         for (size_t i = 0; i < tables.size(); ++i) opt.stagedTables->emplace_back(temps[i], tables[i].path);
+        if (opt.stagedNewFolder) {
+            *opt.stagedNewFolder = madeFolder.path;
+            madeFolder.keep = true;
+        }
         *opt.staged = temp;
         original_ = doc_->rootPtr();
         savedStrings_ = strings_;
@@ -7314,6 +7545,7 @@ bool Editor::Save(const std::wstring& path, const SaveOptions& opt, std::string*
         DeleteFileW(temp.c_str());
         return false;
     }
+    madeFolder.keep = true;
     original_ = doc_->rootPtr();
     savedStrings_ = strings_;
     return true;
@@ -7745,7 +7977,9 @@ const char* OpHelp() {
       possibleMisses and refuse the op unless force.
       Refused: a plugin of the masters group (.esm, .esl or ESM-flagged) taking
       an .esp without the ESM flag as a master (not_a_master); a HEDR 0.94
-      target (le_format).
+      target (le_format); a master that has this plugin, or a master of its
+      chain, among its own masters, followed through the files in data
+      (master_order: masters in a circle fit no load order).
   {"op":"remove-master","name":"Other.esm"[,"redirect":"Another.esm"][,"data":"<folder>"][,"force":true]}
       One master leaves the list and the indexes above it move down. Refused
       while anything points at it (master_in_use; uses lists the records and
@@ -7756,15 +7990,23 @@ const char* OpHelp() {
       the same record type (form_missing, wrong_type; force accepts them with
       a warning); without them it is not checked. Removing the last master
       while an own object ID is below 0x800 is refused (low_id_needs_master).
+      Redirecting a base master (Skyrim.esm, Update.esm, the three DLCs) is
+      refused unless force (base_master); a redirect into a master whose chain
+      of masters comes back to this plugin is refused (master_order).
   {"op":"sort-masters"[,"data":"<folder>"]}
       Sorts the masters under the load order rules: the masters group first,
       every master before the plugins that depend on it, then --load-order (or
       the current order). FormIDs pointing at moved masters are rewritten.
+      Masters in a circle (through their own masters, this plugin included):
+      refused (master_order).
   {"op":"clean-masters"[,"keep":["Skyrim.esm"]][,"force":true]}
       Every master nothing points at is removed and the
-      indexes above it move down; masters named in keep stay. Values that look
+      indexes above it move down; masters named in keep stay. With HEDR below
+      1.71 an object ID below 0x800 reads as Skyrim.esm's under any index, so
+      it keeps Skyrim.esm as well. Values that look
       like FormIDs of this plugin the catalog doesn't mark refuse it unless force.
-  {"op":"localize"[,"language":"english"][,"force":true]}
+)"
+           R"(  {"op":"localize"[,"language":"english"][,"force":true]}
       Sets the localized flag: every text field the catalog marks gets its own
       new ID (from 1, file order; empty text is ID 0) and its text goes into
       the table the catalog names, UTF-8 (Windows-1252 text converted). EDID,
@@ -7879,7 +8121,8 @@ const char* OpHelp() {
       1.70 is refused while an own object ID, or a reference into a master
       other than Skyrim.esm, is below 0x800 (low_id_needs_171); to or from
       0.94 is a conversion, refused (le_format). nextObjectId at or below the
-      highest own object ID is refused unless force. A NUL in author or
+      highest own object ID is refused unless force; below 0x800 with HEDR
+      1.70 (low_id_needs_171) or no masters (low_id_needs_master), always. A NUL in author or
       description is refused. Any other key is refused: INTV, INCC, the record
       count and ONAM follow the records; the localized flag is not changed here:
       localize and delocalize change it with the text.
@@ -7923,7 +8166,10 @@ const char* OpHelp() {
       reference to a renumbered record (fields, overrides, group labels) is
       rewritten. The copy the map says was renumbered or updated (by CRC32) is
       left unchanged; a copy the map wasn't made from is refused unless
-      force-identity ("force" alone means force-identity).
+      force-identity ("force" alone means force-identity). A copy that holds
+      the map's records at their new IDs with its types and editor IDs is
+      renumbered already: unchanged; partly so, a new ID holding another
+      record, or no types in the map to confirm it: map_mismatch.
       New IDs are checked: never 0, at most 0xFFF, from 0x800 with HEDR 1.70;
       a map whose map source or row how says "renumber" may go past 0xFFF
       (not on a light plugin). A renumbered interior CELL moves to the block

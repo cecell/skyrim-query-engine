@@ -73,7 +73,7 @@ const char* const kCodes[] = {"NOT_A_PLUGIN", "DAMAGED_STRUCTURE", "DAMAGED_RECO
                               "LOW_ID_REF_WITHOUT_171", "CK_CRASH_FIELD", "HEDR_MISSING", "HEDR_170", "HEDR_094", "HEDR_VERSION_UNKNOWN",
                               "HEDR_COUNT", "NEXT_OBJECT_ID", "NEXT_OBJECT_ID_LIGHT", "MASTER_DUPLICATE", "MASTER_UNUSED", "MASTER_MISSING",
                               "MASTER_ORDER", "MASTER_GROUP_ORDER", "ONAM_MISSING", "ONAM_EXTRA", "TOP_GROUP_LABEL", "INVALID_REF",
-                              "WRONG_TYPE", "LEVELED_CYCLE"};
+                              "WRONG_TYPE", "LEVELED_CYCLE", "HEADER_DAMAGED", "LOCALIZED_DAMAGE"};
 
 bool IsPlaced(const std::string& t) {
     return t == "REFR" || t == "ACHR" || t == "PGRE" || t == "PMIS" || t == "PARW" || t == "PBEA" || t == "PFLA" ||
@@ -399,6 +399,7 @@ struct Checker {
                                   " reference(s) into masters whose files can't be read were not checked");
         }
 
+        DamageChecks();
         HeaderChecks(hdr, lowIdsRead171);
         TopGroupChecks();
         MasterChecks(used, notScanned);
@@ -506,6 +507,33 @@ struct Checker {
         if (notFollowed && !dir.empty()) {
             rep.skipped.push_back("leveled lists: " + std::to_string(notFollowed) +
                                   " entr(ies) in masters' lists not followed (their files can't be read)");
+        }
+    }
+
+    // What every skqeedit op refuses: a damaged header (bad_header), a localized plugin with text inline under the
+    // flag (localized_damage). One finding each, with the list.
+    void DamageChecks() {
+        auto listOf = [](const std::vector<std::string>& d) {
+            std::string list;
+            for (size_t i = 0; i < d.size() && i < 5; ++i) list += (list.empty() ? "" : "; ") + d[i];
+            if (d.size() > 5) list += "; and " + std::to_string(d.size() - 5) + " more";
+            return list;
+        };
+        std::vector<std::string> header = HeaderDamageOf(doc);
+        if (!header.empty()) {
+            rep.findings.push_back(Make("error", "HEADER_DAMAGED", "", "TES4", "", "the header is damaged: " + listOf(header),
+                                        "what the game and the Creation Kit make of it is not established; every skqeedit op refuses the plugin "
+                                        "(bad_header)",
+                                        ""));
+        }
+        const std::vector<std::string>& text = ed.LocalizedDamage();
+        if (!text.empty()) {
+            rep.findings.push_back(Make("error", "LOCALIZED_DAMAGE", "", "TES4", "",
+                                        "flagged localized, but " + std::to_string(text.size()) +
+                                            " text field(s) hold text where a 4-byte string ID belongs: " + listOf(text),
+                                        "under the flag the game reads those bytes as string IDs: the text shows wrong or empty. A Creation Kit "
+                                        "save of a localized plugin leaves it so; skqeedit refuses text ops on it (localized_damage)",
+                                        ""));
         }
     }
 

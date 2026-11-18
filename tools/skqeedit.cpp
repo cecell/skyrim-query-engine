@@ -651,13 +651,16 @@ bool RunOne(const std::wstring& plugin, const std::vector<skqe::Value>& ops, con
         // plugin without its map can't be followed by its dependents, and a failed run leaves no output behind.
         std::wstring staged;
         std::vector<std::pair<std::wstring, std::wstring>> stagedTables;
+        std::wstring stagedFolder;  // a Strings folder the save made
         if (maps) {
             so.staged = &staged;
             so.stagedTables = &stagedTables;
+            so.stagedNewFolder = &stagedFolder;
         }
         auto dropStaged = [&] {
             for (const auto& t : stagedTables) DeleteFileW(t.first.c_str());
             DeleteFileW(staged.c_str());
+            if (!stagedFolder.empty()) RemoveDirectoryW(stagedFolder.c_str());  // only while empty
         };
         if (maps && MapDocConflict(r->results, o, &saveError)) {
             ok = false;
@@ -1674,7 +1677,9 @@ was not asked to change as it was.
       change-formid, delete-record, remove-override, add-master,
       remove-master, clean-masters, sort-masters, set-flags, move-ref,
       set-form-version, set-header, refresh-header, rebuild-onam, apply-map,
-      compact-light, renumber, upgrade-le.
+      compact-light, renumber, upgrade-le, localize, delocalize, add-condition,
+      move-condition and the vmad-* script ops. A damaged header (TES4)
+      refuses every op (bad_header).
       --data names the folder with the masters' files: add-master, sort-masters
       and copy-as-override place masters by the load order rules (the masters
       group first, every master before its dependents). --load-order orders the

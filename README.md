@@ -387,6 +387,11 @@ in `src/edit/ops.h`, with undo, redo and structured results).
   count) that gives that data another layout, a field whose catalog layout is an open question (`data/catalog_open.csv`),
   object IDs a light plugin or a `HEDR` below 1.71 can't hold. `force` accepts the ones that can be accepted. `"raw":"<hex>"` replaces a whole
   subrecord with no catalog involved.
+- **A damaged header refuses every op** (`bad_header`, force or not): `HEDR` missing, twice, not first or not 12
+  bytes; a `MAST` empty, without its NUL, listed twice (case does not count), naming the plugin itself, or without an
+  8-byte `DATA` after it; a `DATA` not after a `MAST`; two `CNAM` or `SNAM`, or one without its NUL. `upgrade-le`
+  still repairs what the Creation Kit's conversion repairs in a 2011-game header (a missing or odd master `DATA`, a
+  second `DATA`, `CNAM` / `SNAM` without NUL). `check` reports it (`HEADER_DAMAGED`).
 - **New subrecords** go where the Creation Kit writes them (`data/field_order.csv`, from
   the CK's machine code), a new list item after the last one of its run; nothing already there moves. A list's
   count and followers come along (`KSIZ`, `COCT`, `SPCT`, `LLCT`, `PRKZ`, `IDLC`, `CNTO`+`COED`, `CTDA`+`CIS1`,
@@ -461,12 +466,17 @@ in `src/edit/ops.h`, with undo, redo and structured results).
   ESM flag (the ESL flag alone doesn't count), and every master before the plugins that depend on it. `add-master`,
   `copy-as-override` and `sort-masters` read the masters' own files from `--data` to place them, and refuse when
   no position keeps the rules; `--load-order <plugins.txt>` orders the masters that don't depend on one another.
-  `clean-masters` drops masters nothing points at. A plugin of the masters group can't take an `.esp` without the
-  ESM flag as a master (`not_a_master`), and a HEDR 0.94 plugin takes no masters (`le_format`).
+  `clean-masters` drops masters nothing points at; with `HEDR` below 1.71 every object ID below 0x800 reads as
+  Skyrim.esm's whatever index it is stored under, so such a FormID keeps Skyrim.esm too. A plugin of the masters
+  group can't take an `.esp` without the ESM flag as a master (`not_a_master`), and a HEDR 0.94 plugin takes no
+  masters (`le_format`). Masters in a circle (a master that has this plugin, or another master of the chain, among
+  its own masters, followed through the files in `--data`) fit no load order: `add-master`, `sort-masters` and a
+  redirect refuse them (`master_order`).
 - **`remove-master`** removes one master and moves the indexes above it down; it is refused while anything points
   at it (`master_in_use`, with the records and groups in `uses`). With `"redirect":"Other.esm"` every FormID of
   it first points at the same object ID in that master (already listed, or added by the rules above); with
-  `--data` each form must exist there as the same record type, unless forced.
+  `--data` each form must exist there as the same record type, unless forced. A base master (Skyrim.esm,
+  Update.esm and the three DLCs) is not redirected unless forced (`base_master`): their forms are their own.
 - **FormID maps (`apply-map`):** a map document (old ID to new ID for every record of a renumbered plugin, as JSON
   or CSV) applied to the plugin itself renumbers its records and sets `HEDR`'s next object ID after the last new ID
   (at least 0x800, past any ID a record already holds); applied to a plugin that has it as a master, it points every
@@ -475,7 +485,10 @@ in `src/edit/ops.h`, with undo, redo and structured results).
   a master. All are checked first, the ops and every file that would be written (an existing output without
   `--overwrite`, an output over an input, a game Data folder, a folder that can't be made); if any is refused,
   nothing is written. Plugins the load order lists that are missing from `--data` or don't read refuse it too (their
-  dependents would stay on the old IDs) unless `--allow-missing`; the result lists them either way.
+  dependents would stay on the old IDs) unless `--allow-missing`; the result lists them either way. A copy of the
+  map's plugin that already holds the map's records at their new IDs (with the map's types and editor IDs) is taken
+  as renumbered and left alone; partly renumbered, a new ID holding another record, or a map without types to
+  confirm it: refused (`map_mismatch`), never renumbered a second time.
 - **Map rows are checked:** a renumbered record's new ID is never 0, never past 0xFFF, and not below 0x800 when the
   plugin's `HEDR` is 1.70 (1.71 allows 0x001 up). A map that renumbers rather than compacts says so (`renumber` in
   its map source or in the row's `how`): its new IDs may go past 0xFFF, unless the plugin is light (ESL flag or
@@ -586,7 +599,8 @@ in `src/edit/ops.h`, with undo, redo and structured results).
   apply-map, compact-light, renumber, upgrade-le, refresh-header) keeps that byte and stops at FFFFFF. `set-header`
   takes `author`, `description` (no NUL inside), `version` (1.71, 1.70 or 0.94; 1.70 refused while an own object ID
   or a reference into a master other than Skyrim.esm is below 0x800, and no conversion to or from 0.94), `esm`,
-  `esl` and `nextObjectId` (not at or below an object ID in use unless forced); any other key is refused.
+  `esl` and `nextObjectId` (not at or below an object ID in use unless forced; not below 0x800 with `HEDR` 1.70,
+  `low_id_needs_171`, or with no masters, `low_id_needs_master`); any other key is refused.
 - **Saving** goes to a temp file, re-reads it, then renames. It refuses the input itself
   (by file ID, so a hard link counts), any `Skyrim Special Edition\Data` folder, and an
   existing file without `--overwrite`.
@@ -624,6 +638,8 @@ than what was written; **note**, harmless (or nothing known to read it).
 | `MASTER_GROUP_ORDER` | warning | a plugin of the masters group (`.esm`, `.esl`, the ESM flag) listed after ones that aren't (masters whose files are missing are not judged) | `sort-masters` |
 | `MASTER_UNUSED` | note | no FormID points at it | `clean-masters` (never removes Skyrim.esm) |
 | `MASTER_DUPLICATE` | note | the same master listed twice | |
+| `HEADER_DAMAGED` | error | a damaged header (see `bad_header` above: `HEDR` missing, twice, not first or not 12 bytes; a `MAST` empty, without NUL, twice or naming the plugin; a master without its 8-byte `DATA`; two `CNAM` / `SNAM` or one without NUL), one finding with the list; every op refuses the plugin | |
+| `LOCALIZED_DAMAGE` | error | a localized plugin with text fields that hold no 4-byte string ID (another size, or four bytes of text that are no ID of its table): a Creation Kit save of a localized plugin leaves it so; one finding with the count and the first fields | |
 | `LOW_ID_WITHOUT_171` | error | an own record with an object ID below 0x800 while `HEDR` is below 1.71: read as Skyrim.esm's | `set-header` 1.71 (none for `HEDR` 0.94) |
 | `LOW_ID_REF_WITHOUT_171` | error | a reference to such an ID of a master other than Skyrim.esm (index 00 below 0x800 is the engine's own) | `set-header` 1.71 (none for `HEDR` 0.94) |
 | `HEDR_170` | note | `HEDR` 1.70: a CK save writes 1.71 and changes nothing else | `set-header` 1.71 |

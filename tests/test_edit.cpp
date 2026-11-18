@@ -3846,9 +3846,12 @@ void TestRemoveMaster() {
     CHECK((MastersIn(f.Out()) == std::vector<std::string>{"Skyrim.esm", "Dawnguard.esm", "Other.esp"}));
     CHECK(NumOf(f.Out(), 0x01000900, "EDID") >= 0);  // Dawnguard's override, now index 01
     CHECK(BytesOf(f.Out(), 0x03000800, "KWDA") == Ids({0x0001E718, 0x02000822}));
-    // redirect: Dawnguard's override becomes Skyrim's (no data folder: not checked, a warning).
+    // redirect: Dawnguard's override becomes Skyrim's (no data folder: not checked, a warning). Dawnguard.esm is a
+    // base master (fixed order and identity): refused without force.
     r = f.ed->Apply(Op(R"({"op":"remove-master","name":"Dawnguard.esm","redirect":"Skyrim.esm"})"));
-    CHECK(r.ok && HasWarning(r, "not checked"));
+    CHECK(!r.ok && r.code == "base_master");
+    r = f.ed->Apply(Op(R"({"op":"remove-master","name":"Dawnguard.esm","redirect":"Skyrim.esm","force":true})"));
+    CHECK(r.ok && HasWarning(r, "not checked") && HasWarning(r, "base master"));
     CHECK((MastersIn(f.Out()) == std::vector<std::string>{"Skyrim.esm", "Other.esp"}));
     CHECK(NumOf(f.Out(), 0x00000900, "EDID") >= 0);
     CHECK(BytesOf(f.Out(), 0x02000800, "KWDA") == Ids({0x0001E718, 0x01000822}));
@@ -3858,7 +3861,7 @@ void TestRemoveMaster() {
                         Sub("MAST", Str("Dawnguard.esm")), Sub("DATA", Bytes(8, 0))});
     Bytes both = Join({Rec("TES4", 0, 0, tes4b), Group(Label("KYWD"), 0, Join({Rec("KYWD", 0, 0x00000900, kywd), Rec("KYWD", 0, 0x01000900, kywd)}))});
     Fixture g(both);
-    r = g.ed->Apply(Op(R"({"op":"remove-master","name":"Dawnguard.esm","redirect":"Skyrim.esm"})"));
+    r = g.ed->Apply(Op(R"({"op":"remove-master","name":"Dawnguard.esm","redirect":"Skyrim.esm","force":true})"));
     CHECK(!r.ok && r.code == "duplicate_form");
     r = g.ed->Apply(Op(R"({"op":"remove-master","name":"Dawnguard.esm","redirect":"Dawnguard.esm"})"));
     CHECK(!r.ok && r.code == "bad_op");
@@ -6349,12 +6352,310 @@ void TestMapAndTablesStaged() {
     for (const auto& e : std::filesystem::recursive_directory_iterator(d.out, ec))
         if (e.path().filename().wstring().find(L".skqeedit.tmp") != std::wstring::npos) ++leftovers;
     CHECK(leftovers == 0);
+    // ... nor a Strings folder the save made for the tables (one that was there before stays).
+    CHECK(!std::filesystem::exists(d.out / L"Strings"));
+    std::filesystem::create_directories(d.root / L"out2" / L"Strings");
+    code = RunTool(L"apply " + q(d.in / L"L.esp") + L" --ops " + q(d.in / L"ops.json") + L" --out " + q(d.root / L"out2" / L"L.esp") +
+                   L" --map-doc " + q(d.root / L"blocker" / L"map2"));
+    CHECK(code == 1);
+    CHECK(std::filesystem::is_directory(d.root / L"out2" / L"Strings") && std::filesystem::is_empty(d.root / L"out2" / L"Strings"));
     code = RunTool(base + L" --map-doc " + q(d.root / L"map"));
     CHECK(code == 0);
     CHECK(std::filesystem::exists(d.out / L"L.esp") && std::filesystem::exists(d.root / L"map.json"));
     CHECK(d.OutTable("L_english.STRINGS") == Table(0, {{1, "New ring"}, {2, "Book"}}));
     CHECK(d.OutTable("L_english.DLSTRINGS") == Table(1, {{3, "Desc"}}));
     CHECK(d.OutTable("L_english.ILSTRINGS") == Table(2, {}));
+}
+
+// --- integration-4 fixes ----------------------------------------------------
+
+// clean-masters and Skyrim.esm's object IDs below 0x800: Skyrim.esm:000007 (the Player NPC_, a record of the file)
+// and 000014 (the player's reference, which the engine makes) stored at Skyrim.esm's index are uses of it. With HEDR
+// below 1.71 every object ID below 0x800 reads as Skyrim.esm's, whatever index it is stored under: a use of
+// Skyrim.esm too (the master of the stored index stays as well).
+void TestCleanMastersLowIds() {
+    auto plugin = [](float version, std::initializer_list<const char*> masters, uint32_t stored) {
+        Bytes tes4 = Sub("HEDR", Hedr(version, 1, 0x801));
+        for (const char* m : masters) tes4 = Join({tes4, Sub("MAST", Str(m)), Sub("DATA", Bytes(8, 0))});
+        tes4 = Join({tes4, Sub("INTV", Bytes{1, 0, 0, 0})});
+        Bytes flst = Join({Sub("EDID", Str("L")), Sub("LNAM", U32Bytes(stored))});
+        uint32_t self = static_cast<uint32_t>(masters.size()) << 24;
+        return Join({Rec("TES4", 0, 0, tes4), Group(Label("FLST"), 0, Rec("FLST", 0, self | 0x800, flst))});
+    };
+    using V = std::vector<std::string>;
+    for (uint32_t low : {0x14u, 0x07u}) {
+        Fixture f(plugin(1.71f, {"Skyrim.esm", "Update.esm", "HNT.esm"}, low));
+        OpResult r = f.ed->Apply(Op(R"({"op":"clean-masters"})"));
+        CHECK(r.ok && f.ed->masters() == V{"Skyrim.esm"});
+        CHECK(NumOf(f.Out(), 0x01000800, "LNAM") == low);
+    }
+    // HEDR 1.70: 01000014 (HNT.esm's index) reads as Skyrim.esm:000014. Both stay.
+    {
+        Fixture f(plugin(1.70f, {"Skyrim.esm", "HNT.esm"}, 0x01000014));
+        OpResult r = f.ed->Apply(Op(R"({"op":"clean-masters"})"));
+        CHECK(r.ok && f.ed->masters() == (V{"Skyrim.esm", "HNT.esm"}));
+    }
+    // HEDR 1.70, an own low ID (02000007): reads as Skyrim.esm:000007; HNT.esm, unused, goes.
+    {
+        Fixture f(plugin(1.70f, {"Skyrim.esm", "HNT.esm"}, 0x02000007));
+        OpResult r = f.ed->Apply(Op(R"({"op":"clean-masters"})"));
+        CHECK(r.ok && f.ed->masters() == V{"Skyrim.esm"});
+        CHECK(NumOf(f.Out(), 0x01000800, "LNAM") == 0x01000007);
+    }
+    // HEDR 1.71: the same own low ID is the plugin's own form: nothing keeps Skyrim.esm.
+    {
+        Fixture f(plugin(1.71f, {"Skyrim.esm", "HNT.esm"}, 0x02000007));
+        OpResult r = f.ed->Apply(Op(R"({"op":"clean-masters"})"));
+        CHECK(r.ok && f.ed->masters().empty());
+    }
+    // An index past the master list (stored 14000000) is the plugin's own (the game's reading), no use of a master.
+    {
+        Fixture f(plugin(1.71f, {"Skyrim.esm", "HNT.esm"}, 0x14000000));
+        OpResult r = f.ed->Apply(Op(R"({"op":"clean-masters"})"));
+        CHECK(r.ok && f.ed->masters().empty());
+    }
+}
+
+// A damaged TES4 header refuses every op (bad_header) before anything is done: one HEDR of 12 bytes and first; each
+// MAST a non-empty NUL-terminated name, followed by an 8-byte DATA, no name twice and not the plugin's own; DATA only
+// after a MAST; at most one CNAM and one SNAM, each NUL-terminated. A sound header with OFST / DELE after HEDR and
+// non-zero MAST DATA (as Bethesda's and old plugins have) is not damage.
+void TestBadHeader() {
+    const Bytes hedr = Sub("HEDR", Hedr(1.71f, 2, 0x801));
+    const Bytes skyrim = Join({Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0))});
+    const Bytes update = Join({Sub("MAST", Str("Update.esm")), Sub("DATA", Bytes(8, 0))});
+    const Bytes intv = Sub("INTV", Bytes{1, 0, 0, 0});
+    auto plugin = [](const Bytes& tes4) {
+        Bytes kywd = Join({Sub("EDID", Str("K"))});
+        return Join({Rec("TES4", 0, 0, tes4), Group(Label("KYWD"), 0, Rec("KYWD", 0, 0x02000800, kywd))});
+    };
+    struct Case {
+        const char* what;
+        Bytes tes4;
+    };
+    const Bytes noNul = Sub("MAST", Bytes{'U', 'p', 'd', 'a', 't', 'e', '.', 'e', 's', 'm'});
+    const Case damaged[] = {
+        {"HEDR absent", Join({skyrim, update, intv})},
+        {"two HEDR", Join({hedr, hedr, skyrim, update, intv})},
+        {"HEDR 8 bytes", Join({Sub("HEDR", Bytes(8, 0)), skyrim, update, intv})},
+        {"HEDR 16 bytes", Join({Sub("HEDR", Join({Hedr(1.71f, 2, 0x801), Bytes(4, 0)})), skyrim, update, intv})},
+        {"HEDR not first", Join({Sub("CNAM", Str("me")), hedr, skyrim, update, intv})},
+        {"MAST before HEDR", Join({skyrim, hedr, update, intv})},
+        {"MAST empty", Join({hedr, skyrim, Sub("MAST", Str("")), Sub("DATA", Bytes(8, 0)), intv})},
+        {"MAST without NUL", Join({hedr, skyrim, noNul, Sub("DATA", Bytes(8, 0)), intv})},
+        {"MAST twice", Join({hedr, skyrim, update, update, intv})},
+        {"MAST twice, other case", Join({hedr, skyrim, update, Sub("MAST", Str("UPDATE.ESM")), Sub("DATA", Bytes(8, 0)), intv})},
+        {"MAST names the plugin", Join({hedr, skyrim, Sub("MAST", Str("Test.esp")), Sub("DATA", Bytes(8, 0)), intv})},
+        {"no DATA after any MAST", Join({hedr, Sub("MAST", Str("Skyrim.esm")), Sub("MAST", Str("Update.esm")), intv})},
+        {"last MAST without DATA", Join({hedr, skyrim, Sub("MAST", Str("Update.esm")), intv})},
+        {"DATA 4 bytes", Join({hedr, skyrim, Sub("MAST", Str("Update.esm")), Sub("DATA", Bytes(4, 0)), intv})},
+        {"DATA without MAST", Join({hedr, Sub("DATA", Bytes(8, 0)), skyrim, update, intv})},
+        {"two CNAM", Join({hedr, Sub("CNAM", Str("a")), Sub("CNAM", Str("b")), skyrim, update, intv})},
+        {"CNAM without NUL", Join({hedr, Sub("CNAM", Bytes{'a', 'b'}), skyrim, update, intv})},
+        {"two SNAM", Join({hedr, Sub("SNAM", Str("a")), Sub("SNAM", Str("b")), skyrim, update, intv})},
+        {"SNAM without NUL", Join({hedr, Sub("SNAM", Bytes{'a'}), skyrim, update, intv})},
+    };
+    const char* ops[] = {R"({"op":"set-header","author":"x"})", R"({"op":"add-master","name":"Dawnguard.esm"})",
+                         R"({"op":"clean-masters"})", R"({"op":"sort-masters"})", R"({"op":"refresh-header"})",
+                         R"({"op":"set","form":"Test.esp:000800","field":"EDID","value":"K2","force":true})",
+                         R"({"op":"remove-master","name":"Update.esm","force":true})"};
+    for (const Case& c : damaged) {
+        Bytes in = plugin(c.tes4);
+        Fixture f(in);
+        if (!f.ed) {
+            printf("FAILED TestBadHeader: %s did not open\n", c.what);
+            ++g_failed;
+            continue;
+        }
+        for (const char* op : ops) {
+            OpResult r = f.ed->Apply(Op(op));
+            if (r.ok || r.code != "bad_header") printf("  bad header \"%s\", %s: %s %s\n", c.what, op, r.ok ? "ok" : r.code.c_str(), r.message.c_str());
+            CHECK(!r.ok && r.code == "bad_header");
+        }
+        CHECK(Same(f.Out(), in));
+    }
+    // Sound headers: OFST and DELE after HEDR, non-zero MAST DATA, one CNAM and one SNAM, ONAM / INTV / INCC.
+    const Bytes sound[] = {
+        Join({hedr, Sub("OFST", Bytes(12, 1)), Sub("DELE", Bytes(8, 2)), Sub("CNAM", Str("me")), Sub("SNAM", Str("d")),
+              Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes{1, 2, 3, 4, 5, 6, 7, 8}), update, intv, Sub("INCC", Bytes{1, 0, 0, 0})}),
+        Join({hedr, intv}),
+    };
+    for (const Bytes& t : sound) {
+        Fixture f(plugin(t));
+        OpResult r = f.ed->Apply(Op(R"({"op":"set-header","author":"x"})"));
+        CHECK(r.ok);
+    }
+}
+
+// Masters in a circle: no load order puts every master before its dependents. add-master, sort-masters and
+// remove-master's redirect refuse a master list that would close one, through the masters' own masters (from the
+// data folder), the plugin itself included (master_order).
+void TestMasterCircles() {
+    auto temp = TestTemp() / L"skqeedit_circles";
+    std::filesystem::create_directories(temp);
+    WriteStub(temp / L"Skyrim.esm", 1, {});
+    WriteStub(temp / L"A.esp", 0, {"Skyrim.esm", "T.esp"});  // A depends on the target
+    WriteStub(temp / L"B.esp", 0, {"Skyrim.esm", "A.esp"});  // ... and B on A
+    WriteStub(temp / L"C.esp", 0, {"Skyrim.esm"});
+    WriteStub(temp / L"D.esp", 0, {"Skyrim.esm", "E.esp"});  // D and E: a circle of their own
+    WriteStub(temp / L"E.esp", 0, {"Skyrim.esm", "D.esp"});
+    std::string dir = JsonPath(temp);
+    auto withData = [&](const std::string& json) { return json.substr(0, json.size() - 1) + R"(,"data":")" + dir + R"("})"; };
+    auto masters = [](std::initializer_list<const char*> ms) {
+        Bytes t = Sub("HEDR", Hedr(1.71f, 2, 0x801));
+        for (const char* m : ms) t = Join({t, Sub("MAST", Str(m)), Sub("DATA", Bytes(8, 0))});
+        return Rec("TES4", 0, 0, t);
+    };
+    {
+        Bytes in = masters({"Skyrim.esm"});
+        Fixture f(in, "T.esp");
+        for (const char* name : {"A.esp", "B.esp", "D.esp"}) {
+            OpResult r = f.ed->Apply(Op(withData(std::string(R"({"op":"add-master","name":")") + name + R"("})").c_str()));
+            CHECK(!r.ok && r.code == "master_order" && r.message.find("circle") != std::string::npos);
+        }
+        CHECK(Same(f.Out(), in));
+        CHECK(f.ed->Apply(Op(withData(R"({"op":"add-master","name":"C.esp"})").c_str())).ok);
+    }
+    {
+        // T already lists A (a circle through the target): sort-masters refuses rather than call the list sorted.
+        Bytes in = masters({"Skyrim.esm", "C.esp", "A.esp"});
+        Fixture f(in, "T.esp");
+        OpResult r = f.ed->Apply(Op(withData(R"({"op":"sort-masters"})").c_str()));
+        CHECK(!r.ok && r.code == "master_order" && r.message.find("T.esp") != std::string::npos);
+        CHECK(Same(f.Out(), in));
+        // The same list in a plugin of another name has no circle.
+        Fixture g(in, "U.esp");
+        CHECK(g.ed->Apply(Op(withData(R"({"op":"sort-masters"})").c_str())).ok);
+    }
+    {
+        // remove-master C.esp redirected to B.esp (B -> A -> T): refused, force or not.
+        Bytes kywd = Join({Sub("EDID", Str("K"))});
+        Bytes in = Join({masters({"Skyrim.esm", "C.esp"}), Group(Label("KYWD"), 0, Rec("KYWD", 0, 0x01000801, kywd))});
+        Fixture f(in, "T.esp");
+        OpResult r = f.ed->Apply(Op(withData(R"({"op":"remove-master","name":"C.esp","redirect":"B.esp"})").c_str()));
+        CHECK(!r.ok && r.code == "master_order");
+        r = f.ed->Apply(Op(withData(R"({"op":"remove-master","name":"C.esp","redirect":"B.esp","force":true})").c_str()));
+        CHECK(!r.ok && r.code == "master_order");
+        CHECK(Same(f.Out(), in));
+    }
+}
+
+// set-header nextObjectId below 0x800 where object IDs below 0x800 are not the plugin's own: HEDR 1.70 (they read as
+// Skyrim.esm's) or no masters (the engine's). Refused as an objectId there is (low_id_needs_171 / low_id_needs_master);
+// the low 24 bits count. 1.71 with a master takes it.
+void TestNextObjectIdFloor() {
+    auto plugin = [](float version, bool master) {
+        Bytes t = Sub("HEDR", Hedr(version, 0, 0x900));
+        if (master) t = Join({t, Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0))});
+        return Rec("TES4", 0, 0, t);
+    };
+    for (const char* next : {"0x000100", "0x0007FF", "0xFF000100", "0"}) {
+        std::string op = std::string(R"({"op":"set-header","nextObjectId":")") + next + R"("})";
+        Bytes a = plugin(1.70f, true);
+        Fixture f(a);
+        OpResult r = f.ed->Apply(Op(op.c_str()));
+        CHECK(!r.ok && r.code == "low_id_needs_171");
+        CHECK(Same(f.Out(), a));
+        Bytes b = plugin(1.71f, false);
+        Fixture g(b);
+        r = g.ed->Apply(Op(op.c_str()));
+        CHECK(!r.ok && r.code == "low_id_needs_master");
+        CHECK(Same(g.Out(), b));
+    }
+    // In the same op: version 1.70 then a low next is refused too; 0x800 is taken.
+    Fixture h(plugin(1.71f, true));
+    OpResult r = h.ed->Apply(Op(R"({"op":"set-header","version":1.7,"nextObjectId":"0x000100"})"));
+    CHECK(!r.ok && r.code == "low_id_needs_171");
+    CHECK(h.ed->Apply(Op(R"({"op":"set-header","nextObjectId":"0x000100"})")).ok);
+    Fixture k(plugin(1.70f, true));
+    CHECK(k.ed->Apply(Op(R"({"op":"set-header","nextObjectId":"0x000800"})")).ok);
+}
+
+// apply-map on the map's own plugin when that plugin already holds the map's records at their new IDs (a compacted
+// copy, maybe edited since, so no CRC32 matches): with the map's types and editor IDs all there, it is recognised as
+// renumbered already and left as it is; without types to confirm it, or with only some records moved, or another
+// record on a new ID, refused (map_mismatch). Never renumbered a second time as if it were the original.
+void TestApplyMapOnCompactedTarget() {
+    auto temp = TestTemp() / L"skqeedit_applymap_compacted";
+    std::filesystem::create_directories(temp);
+    WriteText(temp / L"typed.csv", "# plugin: Test.esp\nold_id,new_id,type,editor_id,how\n000900,000800,WEAP,W,test\n000901,000801,KYWD,K,test\n000950,000950,KYWD,Keep,unchanged\n");
+    WriteText(temp / L"untyped.csv", "# plugin: Test.esp\nold_id,new_id\n000900,000800\n000901,000801\n000950,000950\n");
+    auto target = [](uint32_t weapAt, uint32_t kywdAt, const char* weapType = "WEAP") {
+        Bytes weap = Join({Sub("EDID", Str("W")), Sub("KSIZ", Bytes{1, 0, 0, 0}), Sub("KWDA", U32Bytes(0x01000000 | kywdAt))});
+        Bytes tes4 = Join({Sub("HEDR", Hedr(1.71f, 4, 0x951)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0)), Sub("INTV", Bytes{1, 0, 0, 0})});
+        Bytes kw = Join({Rec("KYWD", 0, 0x01000000 | kywdAt, Sub("EDID", Str("K"))), Rec("KYWD", 0, 0x01000950, Sub("EDID", Str("Keep")))});
+        Bytes w = std::string(weapType) == "WEAP" ? Group(Label("WEAP"), 0, Rec("WEAP", 0, 0x01000000 | weapAt, weap))
+                                                  : Group(Label("ARMO"), 0, Rec("ARMO", 0, 0x01000000 | weapAt, Sub("EDID", Str("W"))));
+        return Join({Rec("TES4", 0, 0, tes4), Group(Label("KYWD"), 0, kw), w});
+    };
+    {
+        // Compacted, the map typed: recognised, unchanged.
+        Bytes in = target(0x800, 0x801);
+        Fixture f(in);
+        OpResult r = f.ed->Apply(Op(MapOp(temp / L"typed.csv").c_str()));
+        CHECK(r.ok && !r.changes.empty() && r.changes[0].what == "unchanged" && r.changes[0].after.find("already renumbered") != std::string::npos);
+        CHECK(Same(f.Out(), in));
+        // The same, map without types: can't be confirmed, refused.
+        r = f.ed->Apply(Op(MapOp(temp / L"untyped.csv").c_str()));
+        CHECK(!r.ok && r.code == "map_mismatch");
+        CHECK(Same(f.Out(), in));
+    }
+    {
+        // Partly renumbered: refused.
+        Bytes in = target(0x800, 0x901);
+        Fixture f(in);
+        OpResult r = f.ed->Apply(Op(MapOp(temp / L"typed.csv").c_str()));
+        CHECK(!r.ok && r.code == "map_mismatch");
+        CHECK(Same(f.Out(), in));
+    }
+    {
+        // Another record (an ARMO) on the WEAP's new ID, the KYWD moved: refused.
+        Bytes in = target(0x800, 0x801, "ARMO");
+        Fixture f(in);
+        OpResult r = f.ed->Apply(Op(MapOp(temp / L"typed.csv").c_str()));
+        CHECK(!r.ok && r.code == "map_mismatch");
+        CHECK(Same(f.Out(), in));
+    }
+    {
+        // The original: renumbered as before.
+        Fixture f(target(0x900, 0x901));
+        OpResult r = f.ed->Apply(Op(MapOp(temp / L"typed.csv").c_str()));
+        CHECK(r.ok && r.mapApplied && r.mapApplied->asTarget);
+        CHECK(NumOf(f.Out(), 0x01000800, "KWDA") == 0x01000801);
+    }
+}
+
+// check reports what every op refuses: a damaged localized plugin (text inline under the flag, the editor's
+// localized_damage) and a damaged header (bad_header), one error finding each with what was found.
+void TestCheckDamageFindings() {
+    LocDir d(L"skqeedit_check_loc_damage");
+    d.Tables("L", "english", Table(0, {{1, "Ring"}, {2, "Book"}}), Table(1, {{3, "Desc"}}), Table(2, {}));
+    for (const wchar_t* ext : {L".STRINGS", L".DLSTRINGS", L".ILSTRINGS"}) {
+        std::filesystem::copy_file(d.in / L"Strings" / (std::wstring(L"L_english") + ext), d.in / L"Strings" / (std::wstring(L"Heel_english") + ext),
+                                   std::filesystem::copy_options::overwrite_existing);
+        std::filesystem::copy_file(d.in / L"Strings" / (std::wstring(L"L_english") + ext), d.in / L"Strings" / (std::wstring(L"Six_english") + ext),
+                                   std::filesystem::copy_options::overwrite_existing);
+    }
+    WriteBytes(d.in / L"Heel.esp", LocPlugin(0x80, Bytes{'H', 'e', 'e', 'l'}));
+    WriteBytes(d.in / L"Six.esp", LocPlugin(0x80, Bytes{1, 0, 0, 0, 0, 0}));
+    WriteBytes(d.in / L"L.esp", LocPlugin());
+    CheckOptions o;
+    for (const wchar_t* name : {L"Heel.esp", L"Six.esp"}) {
+        CheckReport r = CheckFile((d.in / name).wstring(), g_data, o);
+        CHECK(CountCode(r, "LOCALIZED_DAMAGE") == 1);
+        if (const Finding* f = FirstOf(r, "LOCALIZED_DAMAGE")) {
+            CHECK(f->severity == "error" && f->what.find("MISC.FULL") != std::string::npos && f->fix.empty());
+        }
+    }
+    CHECK(CountCode(CheckFile((d.in / L"L.esp").wstring(), g_data, o), "LOCALIZED_DAMAGE") == 0);
+    // Header damage: one finding listing it; a sound header none.
+    Bytes dup = Join({Rec("TES4", 0, 0, Join({Sub("HEDR", Hedr(1.71f, 0, 0x800)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0)),
+                                              Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0))}))});
+    CheckReport r = CheckOf(dup);
+    CHECK(CountCode(r, "HEADER_DAMAGED") == 1);
+    if (const Finding* f = FirstOf(r, "HEADER_DAMAGED")) CHECK(f->severity == "error" && f->what.find("listed twice") != std::string::npos);
+    CHECK(CountCode(CheckOf(PluginWith(0, 0x800, {})), "HEADER_DAMAGED") == 0);
+    CHECK(UnknownCheckCodes({"LOCALIZED_DAMAGE", "HEADER_DAMAGED"}).empty());
 }
 
 #include "test_vmad_ctda.inc"
@@ -6499,6 +6800,12 @@ int wmain(int argc, wchar_t** argv) {
     TestCheckFixCodes();
     TestEditorIdOneRule();
     RunVmadCtdaTests();
+    TestCleanMastersLowIds();
+    TestBadHeader();
+    TestMasterCircles();
+    TestNextObjectIdFloor();
+    TestApplyMapOnCompactedTarget();
+    TestCheckDamageFindings();
     RemoveTestTemp();
     printf("%d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;

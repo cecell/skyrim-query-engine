@@ -111,6 +111,9 @@ struct SaveOptions {
     // With staged: the string tables' temp files and where each goes, for the caller to move into place before the
     // plugin (or delete). Needed when the save writes tables.
     std::vector<std::pair<std::wstring, std::wstring>>* stagedTables = nullptr;
+    // With staged: the Strings folder this save made for the tables (empty: none made), for the caller to remove
+    // with the temp files when it gives up. A failed save that is not staged removes it itself.
+    std::wstring* stagedNewFolder = nullptr;
 };
 
 // The edited plugin's string tables of one language, as the ops left them.
@@ -153,6 +156,12 @@ public:
 
     // Every value of a record, with byte ranges. For inspection.
     OpResult Describe(const std::string& form, std::string* json);
+
+    // A localized plugin's text fields that hold no 4-byte string ID (a subrecord of another size, or four bytes of
+    // text that are no ID of its english table): what a Creation Kit save of a localized plugin leaves. Every op
+    // refuses such a plugin (localized_damage; force lets an op that touches no text through). Empty when the
+    // plugin is not localized or is sound. One line each.
+    const std::vector<std::string>& LocalizedDamage();
 
     // The folder with the masters' files, for placing a new master by the load order rules (ops may name their own).
     void SetDataFolder(const std::wstring& dir) { dataDir_ = dir; }
@@ -278,6 +287,14 @@ struct SelfCheck {
     std::string tableProblem;  // missing tables, damaged tables, IDs listed twice with different text
 };
 SelfCheck RunSelfCheck(const std::wstring& path, const PatternCatalog& catalog);
+
+// What is damaged in a plugin's header (TES4), one line each; empty when it is sound. Sound: one HEDR of 12 bytes,
+// first; each MAST a non-empty NUL-terminated name followed by an 8-byte DATA, no name twice (case does not count)
+// and not the plugin's own; DATA only after a MAST; at most one CNAM and one SNAM, each NUL-terminated. Every op
+// refuses a damaged header (bad_header): what the game makes of it is not known, and the ops that rewrite the
+// header can't keep it straight. leRepairs: leave out what upgrade-le repairs as the Creation Kit's conversion does
+// (a MAST without DATA, a DATA not of 8 bytes, a second DATA after a master's, CNAM / SNAM without NUL).
+std::vector<std::string> HeaderDamageOf(const Document& doc, bool leRepairs = false);
 
 const char* OpHelp();
 
