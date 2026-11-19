@@ -697,9 +697,10 @@ std::string LinkReason(const std::string& rt, const std::string& sig, const std:
         if (sig == "NAM0") return "P-058";
         // The location's lists the Creation Kit builds from the references: no persistence (P-070 to P-074). An
         // enable point's parent is not one of them.
-        // RCPR (a list of references, like LCPR): Update.esm leaves its 3 targets temporary.
+        // The RC* lists (RCPR, RCSR, RCUN) are the same lists as LCPR / LCSR / LCUN, kept by the editor for references
+        // changed since: Update.esm leaves the 3 RCPR targets temporary.
         if (sig == "LCSR" || sig == "ACSR" || sig == "LCID" || sig == "ACID" || sig == "LCPR" || sig == "ACPR" || sig == "LCUN" || sig == "ACUN" ||
-            sig == "RCPR")
+            sig == "RCPR" || sig == "RCSR" || sig == "RCUN")
             return "";
         if ((sig == "LCEP" || sig == "ACEP") && path != "enable_parent") return "";
     }

@@ -289,6 +289,8 @@ void TestPersistenceTexts() {
     // Links that are no reason.
     CHECK(LinkReason("LCTN", "LCPR", "[0].ref", 1, nullptr).empty());
     CHECK(LinkReason("LCTN", "RCPR", "[0]", 1, nullptr).empty());
+    CHECK(LinkReason("LCTN", "RCSR", "[0]", 1, nullptr).empty());
+    CHECK(LinkReason("LCTN", "RCUN", "[0]", 1, nullptr).empty());
     CHECK(LinkReason("WRLD", "RNAM", "large_references[3].ref", 1, nullptr).empty());
     CHECK(LinkReason("NAVM", "ONAM", "[0]", 1, nullptr).empty());
     CHECK(LinkReason("REFR", "XLRT", "[0]", 1, nullptr).empty());
