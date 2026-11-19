@@ -755,6 +755,14 @@ OPTIONS
   --skip e1,e2             leave out extras built by default (see EXTRAS).
   --threads <n>            decode threads (default: logical cores - 1).
   --quiet                  no progress output.
+  --early / --no-early     write --out first as an EARLY database in seconds (plugins,
+                           every record with its winner, EditorIDs, names and name
+                           search; skqe_meta.build_state = early, every other table
+                           empty), then the full build replaces it. Default: on when
+                           --out does not exist yet (a first build), off when it
+                           does (the old database stays usable until the new one is
+                           done). Readers that find build_state superseded reopen.
+  --early-only             stop after the early database.
 
 WHAT IS IN IT (schema version 17)
   plugins         one row per plugin: plugin_no (its number in this DB),
@@ -1458,6 +1466,7 @@ int DbCommand(int argc, wchar_t** argv) {
 
 int BuildDbCommand(int argc, wchar_t** argv) {
     BuildOptions opt;
+    int early = -1;  // -1: on when --out does not exist yet
     for (int i = 2; i < argc; ++i) {
         std::string a = Utf8(argv[i]);
         bool hasNext = i + 1 < argc;
@@ -1474,6 +1483,9 @@ int BuildDbCommand(int argc, wchar_t** argv) {
         } else if (a == "--language" && hasNext) opt.language = Utf8(argv[++i]);
         else if (a == "--threads" && hasNext) opt.threads = _wtoi(argv[++i]);
         else if (a == "--quiet") opt.quiet = true;
+        else if (a == "--early") early = 1;
+        else if (a == "--no-early") early = 0;
+        else if (a == "--early-only") opt.earlyOnly = true;
         else if (a == "--patterns" && hasNext) opt.patterns = argv[++i];
         else if (a == "--with" && hasNext) {
             for (const auto& m : SplitList(Utf8(argv[++i]))) opt.modules.push_back(m);
@@ -1488,6 +1500,8 @@ int BuildDbCommand(int argc, wchar_t** argv) {
         fprintf(stderr, "build-db: --out and --data are required (skqe build-db --help)\n");
         return 2;
     }
+    // A first build (no --out yet) gets the early database unless --no-early.
+    opt.early = early == 1 || (early == -1 && GetFileAttributesW(opt.out.c_str()) == INVALID_FILE_ATTRIBUTES);
     std::string err;
     int rc = BuildDb(opt, &err);
     if (rc) fprintf(stderr, "build-db: %s\n", err.c_str());

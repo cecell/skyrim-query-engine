@@ -1538,6 +1538,7 @@ struct Engine::Impl {
                 if (d) sqlite3_close(d);
                 return false;
             }
+            std::string buildState;  // build-db --early: "early" until the full database replaces it
             sqlite3_stmt* st = nullptr;
             if (sqlite3_prepare_v2(d, "SELECT key, value FROM skqe_meta", -1, &st, nullptr) == SQLITE_OK) {
                 while (sqlite3_step(st) == SQLITE_ROW) {
@@ -1548,10 +1549,20 @@ struct Engine::Impl {
                     if (k == "built_at") info.builtAt = val;
                     if (k == "data_dir") info.dataDir = val;
                     if (k == "schema_version") info.schema = atoi(val.c_str());
+                    if (k == "build_state") buildState = val;
                 }
                 sqlite3_finalize(st);
             }
             sqlite3_close(d);
+            if (buildState == "early" || buildState == "superseded") {
+                *error = ToUtf8(p) + " is still being built: names and FormIDs can be looked up already, questions work "
+                         "when build-db finishes (about two minutes)";
+                return false;
+            }
+            if (buildState == "failed") {
+                *error = ToUtf8(p) + " is an unfinished build: build it again (skqe build-db)";
+                return false;
+            }
             if (info.builtBy.find("build-db") != std::string::npos) {
                 info.ok = true;
                 pinfo = info;

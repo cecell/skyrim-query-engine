@@ -29,6 +29,10 @@ struct BuildOptions {
     std::string language = "english";
     int threads = 0;                   // 0 = one per logical core, minus the writer
     bool quiet = false;
+    // Write `out` first as an early database (plugins, forms with winners, form_names and the
+    // substring index; skqe_meta.build_state = 'early') in seconds, then the full build replaces it.
+    bool early = false;
+    bool earlyOnly = false;  // stop after the early database
 };
 
 // Returns 0 on success; prints progress to stderr unless quiet.

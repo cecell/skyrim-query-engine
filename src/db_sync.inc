@@ -247,6 +247,13 @@ int SyncDb(const SyncOptions& opt, std::string* error, SyncResult* result) {
         dataDir = MetaValue(db, "data_dir");
         source = MetaValue(db, "load_order_source");
         inputsHash = MetaValue(db, "inputs_hash");
+        // An early database (build-db --early) belongs to the build still writing it.
+        const std::string state = MetaValue(db, "build_state");
+        if (state == "early" || state == "superseded") {
+            *error = Utf8(opt.db) + " is still being built (an early database); sync it when that build-db finishes";
+            return 1;
+        }
+        if (state == "failed") why = "its build did not finish";
         const std::string version = MetaValue(db, "schema_version");
         if (version != std::to_string(kSchemaVersion))
             why = "the database has schema " + (version.empty() ? std::string("?") : version) + ", this skqe writes " +

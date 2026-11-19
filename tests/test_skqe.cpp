@@ -1170,6 +1170,103 @@ int WriteSeeds(const std::wstring& dir) {
     return 0;
 }
 
+// build-db --early: the early database's forms (winners too), form_names and plugins rows equal a full
+// build's; a full build with --early ends as an ordinary database; sync and dbq refuse an early one.
+void TestEarlyDb(const std::wstring& patterns) {
+    const std::wstring root = FixtureDir() + L"early\\";
+    RemoveFixture(root);
+    const std::wstring data = root + L"Data\\";
+    auto weapon = [](uint32_t id, const char* edid, const char* full, uint32_t flags = 0) {
+        Bytes d;
+        d.u32(25).f32(9.0f).u16(7);
+        Bytes body = Sub("EDID", Zstring(edid));
+        if (full) body.add(Sub("FULL", Zstring(full)));
+        return Rec("WEAP", id, body.add(Sub("DATA", d)), flags);
+    };
+    auto plugin = [](const Bytes& header, const Bytes& recs) {
+        Bytes b = header;
+        b.add(Group("WEAP", 0, recs));
+        return std::string(b.b.begin(), b.b.end());
+    };
+    Bytes a;
+    a.add(weapon(0x800, "SwordA", "Iron Thing")).add(weapon(0x801, "AxeA", nullptr)).add(weapon(0x802, "GoneA", nullptr, 0x20));
+    WriteFile(data + L"A.esm", plugin(Header({}), a));
+    Bytes b;  // overrides A's sword with a new name, adds its own dagger
+    b.add(weapon(0x000800, "SwordA", "Better Iron")).add(weapon(0x01000800, "DaggerB", "Dagger"));
+    WriteFile(data + L"B.esp", plugin(Header({"A.esm"}), b));
+    Bytes c;  // overrides A's axe: the winner
+    c.add(weapon(0x000801, "AxeA", "Axe of C"));
+    WriteFile(data + L"C.esp", plugin(Header({"A.esm"}), c));
+    WriteFile(root + L"plugins.txt", "*A.esm\r\n*B.esp\r\n*C.esp\r\n");
+
+    auto build = [&](const wchar_t* name, bool early, bool earlyOnly) {
+        BuildOptions opt;
+        opt.out = root + name;
+        opt.data = data;
+        opt.loadOrderFile = root + L"plugins.txt";
+        opt.patterns = patterns;
+        opt.quiet = true;
+        opt.threads = 2;
+        opt.early = early;
+        opt.earlyOnly = earlyOnly;
+        std::string err;
+        const int rc = BuildDb(opt, &err);
+        if (rc) fprintf(stderr, "build-db: %s\n", err.c_str());
+        CHECK(rc == 0);
+    };
+    build(L"early.db", false, true);
+    build(L"full.db", false, false);
+    build(L"both.db", true, false);
+
+    auto all = [](sqlite3* db, const std::string& select) {
+        return Query(db, "SELECT group_concat(r, ';') FROM (" + select + ")");
+    };
+    const std::string forms =
+        "SELECT form_key || ',' || plugin_no || ',' || type || ',' || coalesce(edid, '-') || ',' || flags || ',' || "
+        "coalesce(form_version, '-') || ',' || coalesce(parent_key, '-') || ',' || stored_formid || ',' || is_winner AS r "
+        "FROM forms ORDER BY form_key, plugin_no";
+    const std::string names =
+        "SELECT form_key || ',' || plugin_no || ',' || coalesce(edid, '-') || ',' || coalesce(name, '-') AS r "
+        "FROM form_names ORDER BY form_key, plugin_no";
+    const std::string plugins =
+        "SELECT plugin_no || ',' || name || ',' || coalesce(load_order, '-') || ',' || is_light || ',' || is_master AS r "
+        "FROM plugins ORDER BY plugin_no";
+    sqlite3 *e = nullptr, *f = nullptr, *both = nullptr;
+    sqlite3_open16((root + L"early.db").c_str(), &e);
+    sqlite3_open16((root + L"full.db").c_str(), &f);
+    sqlite3_open16((root + L"both.db").c_str(), &both);
+    CHECK(!all(f, forms).empty());
+    CHECK(all(e, forms) == all(f, forms));
+    CHECK(all(e, names) == all(f, names));
+    CHECK(all(e, plugins) == all(f, plugins));
+    CHECK(Query(e, "SELECT edid FROM forms WHERE type = 'WEAP' AND is_winner AND form_key = 1") == "");  // keys, not stored ids
+    CHECK(Query(e, "SELECT p.name FROM forms f JOIN plugins p USING(plugin_no) WHERE f.edid = 'AxeA' AND f.is_winner") == "C.esp");
+    CHECK(Query(e, "SELECT n.name FROM form_names n JOIN plugins p USING(plugin_no) WHERE p.name = 'B.esp' AND n.edid = 'SwordA'") ==
+          "Better Iron");
+    CHECK(Query(e, "SELECT count(*) FROM form_names WHERE rowid IN (SELECT rowid FROM fts_names_tri WHERE fts_names_tri MATCH 'Iron')") ==
+          "2");
+    CHECK(Query(e, "SELECT value FROM skqe_meta WHERE key = 'build_state'") == "early");
+    CHECK(Query(e, "SELECT count(*) FROM weap") == "0");  // the full build's tables are there, empty
+    // --early then the full build: an ordinary database in the end.
+    CHECK(all(both, forms) == all(f, forms));
+    CHECK(Query(both, "SELECT count(*) FROM skqe_meta WHERE key = 'build_state'") == "0");
+    CHECK(Query(both, "SELECT count(*) FROM weap") == Query(f, "SELECT count(*) FROM weap"));
+    CHECK(GetFileAttributesW((root + L"both.db.early").c_str()) == INVALID_FILE_ATTRIBUTES);
+    sqlite3_close(e);
+    sqlite3_close(f);
+    sqlite3_close(both);
+    // db sync leaves an early database to its build.
+    {
+        SyncOptions so;
+        so.db = root + L"early.db";
+        so.patterns = patterns;
+        so.quiet = true;
+        std::string err;
+        CHECK(SyncDb(so, &err) != 0);
+        CHECK(err.find("still being built") != std::string::npos);
+    }
+}
+
 void TestFindStaging() {
     CHECK(QtIniDecode("@ByteArray(D:\\\\Games\\\\Skyrim)") == "D:\\Games\\Skyrim");
     CHECK(QtIniDecode("\"C:/a b\"") == "C:/a b");
@@ -1570,6 +1667,8 @@ int wmain(int argc, wchar_t** argv) {
     TestAssetSyncVortex();
     if (trace) fprintf(stderr, "test: %s\n", "TestAssetSyncMo2");
     TestAssetSyncMo2();
+    if (trace) fprintf(stderr, "test: %s\n", "TestEarlyDb");
+    TestEarlyDb(patterns);
     if (trace) fprintf(stderr, "test: %s\n", "TestFindStaging");
     TestFindStaging();
     if (trace) fprintf(stderr, "test: %s\n", "TestSearch");
