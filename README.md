@@ -267,8 +267,10 @@ writes. Data and staging folders are only read.
 - `paths`: every normalized relative path once (lower case, backslashes,
   relative to Data), with dir, name, ext and kind.
 - `files`: every copy of every file, loose or packed (`archive_id`), with
-  size, packed size, mtime, `in_data`, `is_winner`, optional SHA-256 and
-  `error` (why the file or its header could not be read).
+  size, packed size, mtime, `in_data`, `is_winner`, optional SHA-256,
+  `error` (why the file or its header could not be read) and, for loose
+  files, `file_ref` (NTFS file ID) and `write_time` (100 ns), which `assets
+  sync` compares.
 - `archives`: per BSA, its header facts and whether, why (`ini` / `plugin`)
   and in which order (`load_rank`) the game loads it.
 - Header facts, loose and packed alike: `dds`, `tga`, `nif` (with vertex and
@@ -282,7 +284,7 @@ writes. Data and staging folders are only read.
   `pex` (script and parent), `tri` / `tri_morphs` (FaceGen and BodySlide
   morph names); `voice` and `facegen` from their path conventions (plugin +
   object id). `nif.game` follows Cathedral Assets Optimizer's rule, never
-  the BS version. assets.db schema version 4.
+  the BS version. assets.db schema version 6.
 - Extras, on by default (`--skip` leaves them out): `nif_textures` (every
   texture path a mesh expects, `path_id` NULL when no such file exists) and
   the indexes `files_path`, `files_root`, `files_archive`, `paths_kind`,
@@ -301,6 +303,39 @@ overwrite highest, real Data lowest) decides `in_data`.
 
 The real Data folder (870,401 loose files, 892 BSAs, 1.53 million rows)
 builds in about 100 seconds (1.3 GB).
+
+### Keeping an asset database up to date (`assets sync`)
+
+```
+skqe assets sync --db assets.db [--data D] [--staging <root>|auto | --mo2 I --profile P]
+                 [--load-order plugins.txt] [--threads n] [--dry-run] [--no-rebuild] [--quiet]
+skqe assets compare a.db b.db
+```
+
+Updates the database in place instead of building it again. By default it
+uses the inputs the database was built from (Data, staging or MO2, the
+load-order file, `--hash`, skipped extras: all recorded in `skqe_meta`).
+It walks every root as the build does and compares each loose file with its
+row by path, size, mtime, NTFS file ID and write time. Only new and changed
+files are read (a changed BSA: all its packed files); gone files are
+deleted with their detail rows. `in_data` (hardlinks: a Vortex deploy or
+purge), the archive load plan (plugins.txt, Skyrim.ccc, the ini archive
+lists), `is_winner`, `nif_textures.path_id`, `roots` and the counts are
+recomputed. One transaction: a failure leaves the database as it was.
+The result equals a fresh build of the same inputs apart from row ids,
+timestamps and ANALYZE statistics; `skqe assets compare` checks exactly that
+(every table, ids mapped to paths and roots).
+
+It builds fresh into the same file instead, and says why, when more than
+half the reads would have to be redone, when the schema version differs, or
+when the database was built by an older skqe without file stamps
+(`--no-rebuild` makes those an error; `--dry-run` only reports the plan).
+
+On the real Data folder above (874k loose files, 831 BSAs, 1.53 million rows;
+a fresh build takes 143 s): a sync with nothing changed takes 2.4 s (the
+walk is 0.8 s), a plugins.txt reorder that re-ranks 409 archives 7.6 s, and
+adding a 1,926-file mod with a BSA to a staging folder 5.6 s. Each compared
+equal to a fresh build.
 
 ## `skqe dbq`: ask a database in plain English
 
