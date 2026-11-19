@@ -910,14 +910,26 @@ the wording can be tuned; nothing leaves your PC.
 int DbUseCommand(int argc, wchar_t** argv);
 int DbqCommand(int argc, wchar_t** argv);
 
+// skqe db use <file.db> [<file.db>]: remembers a plugin database (build-db) and an
+// asset database (build-assets), one of each. A database replaces only the one of
+// its own kind, so "db use new_assets.db" keeps the plugin database; --only keeps
+// just the ones given. No database: shows them. --clear forgets both.
 int DbUseCommand(int argc, wchar_t** argv) {
     CliState s;
     skqe::dbq::LoadState(&s);
     std::vector<std::wstring> dbs;
-    bool clear = false;
+    bool clear = false, only = false;
     for (int i = 3; i < argc; ++i) {
         std::wstring a = argv[i];
         if (a == L"--clear") clear = true;
+        else if (a == L"--only") only = true;
+        else if (a == L"--help" || a == L"-h") {
+            printf("skqe db use <file.db> [<file.db>]   remember a plugin and / or an asset database for skqe dbq\n"
+                   "  A plugin database (build-db) replaces the remembered plugin database, an asset database\n"
+                   "  (build-assets) the asset one; the other stays. --only: keep just the ones given.\n"
+                   "skqe db use            show them        skqe db use --clear    forget them\n");
+            return 0;
+        }
         else dbs.push_back(FullPath(a));
     }
     if (clear) {
@@ -926,6 +938,23 @@ int DbUseCommand(int argc, wchar_t** argv) {
         skqe::dbq::SaveState(s);
         printf("cleared\n");
         return 0;
+    }
+    if (!dbs.empty() && !only) {
+        // Which kind each new one is; then keep the remembered one of the other kind.
+        Engine fresh;
+        if (!OpenEngine(fresh, dbs)) return 1;
+        std::wstring plugins = fresh.plugins().ok ? fresh.plugins().path : L"";
+        std::wstring assets = fresh.assets().ok ? fresh.assets().path : L"";
+        for (const auto& old : s.dbs) {  // one at a time: a remembered file that is gone just drops out
+            Engine o;
+            std::string err;
+            if (!o.LoadFamilies(&err) || !o.Open({old}, &err)) continue;
+            if (plugins.empty() && o.plugins().ok) plugins = o.plugins().path;
+            if (assets.empty() && o.assets().ok) assets = o.assets().path;
+        }
+        dbs.clear();
+        if (!plugins.empty()) dbs.push_back(plugins);
+        if (!assets.empty()) dbs.push_back(assets);
     }
     if (dbs.empty()) dbs = s.dbs;
     if (dbs.empty()) {

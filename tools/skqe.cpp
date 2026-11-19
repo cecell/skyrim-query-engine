@@ -873,7 +873,20 @@ EXAMPLES
     WHERE ref_key = (SELECT form_key FROM winning_forms WHERE edid = 'IronSword');
 )HELP";
 
-const char kHelpDb[] = R"HELP(skqe db add <module>[,<module>] --db <file.db> [--threads n] [--quiet]
+const char kHelpDb[] = R"HELP(skqe db use <file.db> [<file.db>]      remember the database(s) skqe dbq asks
+skqe db add <module>[,<module>] --db <file.db> [--threads n] [--quiet]
+skqe db drop <extra>[,<extra>] --db <file.db>
+
+USE
+Remembers one plugin database (build-db) and one asset database
+(build-assets) for skqe dbq, so questions need no --db. Which is which comes
+from the database itself. A database replaces only the remembered one of its
+own kind: "skqe db use new_assets.db" keeps the plugin database. Each
+question uses the one it needs, or both. --only keeps just the ones given;
+"skqe db use" alone shows them; "skqe db use --clear" forgets them. A --db
+on a dbq command overrides them for that question.
+
+ADD
 
 Adds optional modules to a database build-db made: re-reads only those
 modules' subrecords from the same plugins and fills their tables (plus xref
@@ -1052,7 +1065,7 @@ void CollectPaths(const Value& v, const std::string& prefix, std::set<std::strin
 int DbCommand(int argc, wchar_t** argv) {
     std::string sub = argc > 2 ? Utf8(argv[2]) : "";
     if (sub != "add" && sub != "drop") {
-        fprintf(stderr, "usage: skqe db add|drop <name>[,<name>] --db <file.db> (skqe db --help)\n");
+        fprintf(stderr, "usage: skqe db use <file.db> [<file.db>] | skqe db add|drop <name>[,<name>] --db <file.db> (skqe db --help)\n");
         return 2;
     }
     AddOptions opt;
