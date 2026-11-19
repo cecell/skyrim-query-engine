@@ -273,10 +273,21 @@ private:
     friend struct Impl;
     friend std::vector<std::string> MastersOfDocument(const Document& d);
     friend std::vector<InjectedRecord> InjectedRecordsOf(const Document& d, const std::string& target, const MapDocument& m);
+    // What the session's ops did that the tree alone does not say, kept with each undo step.
+    struct SessionFacts {
+        // Records renumbered in this session (change-formid, renumber, compact-light, apply-map): their stored FormID
+        // now -> their stored FormID in the input. The position rules find a reference's input copy through it.
+        std::map<uint32_t, uint32_t> inputIds;
+        // CELL overrides a re-home copied (not the user): the only ones a later re-home may remove again.
+        std::set<uint32_t> rehomeCopies;
+    };
     struct Snapshot {
         NodePtr root;
         StringsState strings;
+        SessionFacts facts;
     };
+    SessionFacts facts_;
+    void RecordRenumbering(const MapApplied& m);
     Document* doc_;
     const EditData* data_;
     NodePtr original_;

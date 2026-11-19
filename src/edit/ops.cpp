@@ -2678,8 +2678,13 @@ struct Editor::Impl {
             }
             if (c.old && c.oldCell != c.cell && isPersistentCell(c.oldCell) && !isPersistentCell(c.cell)) fromPersistent.push_back(c.node->formId());
         }
+        // A record's FormID in the input (through the session's renumberings).
+        auto inputId = [&](uint32_t id) {
+            auto it = e.facts_.inputIds.find(id);
+            return it == e.facts_.inputIds.end() ? id : it->second;
+        };
         std::vector<uint32_t> allIds;
-        for (const Cand& c : cands) allIds.push_back(c.node->formId());
+        for (const Cand& c : cands) allIds.push_back(inputId(c.node->formId()));
         auto base = copiesIn(*e.original_, allIds);
         std::set<uint32_t> leftPersistent(fromPersistent.begin(), fromPersistent.end());
         for (Cand& c : cands) {
@@ -2700,7 +2705,7 @@ struct Editor::Impl {
                 if (leftPersistent.count(c.node->formId())) {
                     // Out of the persistent cell: where it lay in the input; a reference persistent there too is new
                     // to the grid.
-                    const auto& b = base[c.node->formId()];
+                    const auto& b = base[inputId(c.node->formId())];
                     known = b.first && !isPersistentCell(b.second);
                     if (known) {
                         wasCell = b.second;
@@ -2744,7 +2749,7 @@ struct Editor::Impl {
                 // this op; a new one: its cell), so several short moves add up; back within a cell of it is no question.
                 float org[3] = {0, 0, 0};
                 bool haveOrg = false;
-                const auto bi = base.find(c.node->formId());
+                const auto bi = base.find(inputId(c.node->formId()));
                 if (bi != base.end() && bi->second.first) {
                     if (!isPersistentCell(bi->second.second)) haveOrg = PositionOf(*bi->second.first, org) || true;
                 } else if (c.node->formId() >> 24 < SelfIndex()) {
@@ -2781,12 +2786,45 @@ struct Editor::Impl {
             Path p;
             uint32_t cell = 0;
             int found = 0;
-            if (GridCellIn(doc, h.world, h.gx, h.gy, &p)) {
-                cell = doc.At(p)->formId();
+            // The cell at the grid, by the world's cells' own XCLC (every block), checked against where each sits
+            // and against the masters: two cells claiming one grid is refused, not guessed (force: it stays).
+            std::string conflict;
+            const std::vector<Path> claims = GridClaimsIn(h.world, h.gx, h.gy);
+            MasterHit mhit;
+            uint32_t mcell = 0;
+            const int mfound = h.world >> 24 < SelfIndex() ? GridCellInMasters(h.world, h.gx, h.gy, &mhit, &mcell) : 0;
+            if (claims.size() > 1) {
+                conflict = "cells " + FormKey(doc.At(claims[0])->formId()) + " and " + FormKey(doc.At(claims[1])->formId()) + " of this plugin both have XCLC " +
+                           GridText(h.gx, h.gy);
+            } else if (claims.size() == 1) {
+                cell = doc.At(claims[0])->formId();
+                std::vector<const Node*> chain;
+                doc.At(claims[0], &chain);
+                const Node* sub = chain.size() >= 2 ? chain[chain.size() - 2] : nullptr;
+                const Node* block = chain.size() >= 3 ? chain[chain.size() - 3] : nullptr;
+                if (!sub || !block || !sub->isGroup || !block->isGroup || sub->groupLabel() != PackedGrid(h.gx, h.gy, 3) ||
+                    block->groupLabel() != PackedGrid(h.gx, h.gy, 5)) {
+                    conflict = FormKey(cell) + " has XCLC " + GridText(h.gx, h.gy) + " but sits in the block of another grid";
+                } else if (mfound > 0 && mcell != cell) {
+                    conflict = FormKey(cell) + " of this plugin and " + FormKey(mcell) + " of the masters both lie at " + GridText(h.gx, h.gy);
+                }
                 found = 1;
-            } else if (h.world >> 24 < SelfIndex()) {
-                MasterHit hit;
-                found = GridCellInMasters(h.world, h.gx, h.gy, &hit, &cell);
+                p = claims[0];
+            } else if (mfound > 0 && doc.Find(mcell) && !doc.Find(mcell)->empty()) {
+                int32_t ax = 0, ay = 0;
+                GridOf(*doc.At((*doc.Find(mcell))[0]), &ax, &ay);
+                conflict = FormKey(mcell) + " lies at " + GridText(h.gx, h.gy) + " in the masters, but this plugin's copy has XCLC " + GridText(ax, ay);
+            } else {
+                found = mfound;
+                cell = mcell;
+            }
+            if (!conflict.empty()) {
+                if (!force) {
+                    return Fail("cell_conflict", formText + ": its position lies in " + GridText(h.gx, h.gy) + ", and " + conflict +
+                                                     ": which cell is there can't be told; fix the cells' XCLC first, or force to leave it outside its cell");
+                }
+                Warn(formText + " stays outside its cell (force): " + conflict);
+                continue;
             }
             if (found <= 0) {
                 // A temporary reference always lies in the cell of its position: without that cell, refused (force:
@@ -2808,8 +2846,10 @@ struct Editor::Impl {
             mv.Set("form", Value::Str(formText));
             mv.Set("position", Value::List({Value::Float(h.pos[0]), Value::Float(h.pos[1]), Value::Float(h.pos[2])}));
             if (!OpMoveRef(mv)) return false;
-            // The cell it left: an override this session copied only to hold references, now empty and as the master
-            // has it, goes again (a cell the input had stays).
+            for (size_t i = firstChange; i < res.changes.size(); ++i)
+                if (res.changes[i].what == "copy-as-override") e.facts_.rehomeCopies.insert(cell);
+            // The cell it left: a copy a re-home made, now empty and as the master has it, goes again (a cell the
+            // input had, or one the user copied or made, stays).
             DropVacatedCell(h.from);
             // The re-home's changes belong to the op that moved the reference.
             for (size_t i = firstChange; i < res.changes.size(); ++i) {
@@ -2833,10 +2873,33 @@ struct Editor::Impl {
         return true;
     }
 
+    // The cells of a world in this plugin whose XCLC says (x, y), wherever they sit among the world's blocks.
+    std::vector<Path> GridClaimsIn(uint32_t world, int32_t x, int32_t y) {
+        std::vector<Path> out;
+        Path kids;
+        if (!WorldKidsIn(doc, world, &kids)) return out;
+        std::function<void(const Node&, Path&)> walk = [&](const Node& n, Path& at) {
+            for (uint32_t i = 0; i < n.children.size(); ++i) {
+                const Node& c = *n.children[i];
+                at.push_back(i);
+                if (c.isGroup && (c.groupType() == 4 || c.groupType() == 5)) {
+                    walk(c, at);
+                } else if (!c.isGroup && SigIs(c.sig(), "CELL")) {
+                    int32_t cx, cy;
+                    if (GridOf(c, &cx, &cy) && cx == x && cy == y) out.push_back(at);
+                }
+                at.pop_back();
+            }
+        };
+        Path at = kids;
+        walk(*doc.At(kids), at);
+        return out;
+    }
+
     // Removes the override of a CELL this session made (the input has no record with its FormID) when it holds no
     // children and its record is as its master has it: what a re-home leaves behind when it moves a reference on.
     void DropVacatedCell(uint32_t cell) {
-        if (!cell || cell >> 24 >= SelfIndex()) return;
+        if (!cell || cell >> 24 >= SelfIndex() || !e.facts_.rehomeCopies.count(cell)) return;
         bool inInput = false;
         std::function<void(const Node&)> find = [&](const Node& n) {
             for (const auto& c : n.children) {
@@ -2871,6 +2934,7 @@ struct Editor::Impl {
         op.Set("form", Value::Str(FormKey(cell)));
         const OpResult keep = res;
         if (!OpRemoveOverride(op)) res = keep;  // left as it is when it can't go
+        else e.facts_.rehomeCopies.erase(cell);
     }
 
     // A cell's LAND: a LAND record in the cell's children group (any of its subgroups) in d.
@@ -9508,9 +9572,39 @@ std::vector<std::string> HeaderDamageOf(const Document& doc, bool leRepairs) {
     return out;
 }
 
+// The rows of a renumbering (own records, or the target's in a dependent) as full stored FormIDs; each now points to
+// the FormID its record had in the input.
+void Editor::RecordRenumbering(const MapApplied& m) {
+    uint32_t idx = static_cast<uint32_t>(masters_.size());
+    if (!m.asTarget) {
+        auto lower = [](std::string s) {
+            for (auto& c : s) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+            return s;
+        };
+        idx = UINT32_MAX;
+        for (size_t i = 0; i < masters_.size(); ++i)
+            if (lower(masters_[i]) == lower(m.source.plugin)) idx = static_cast<uint32_t>(i);
+        if (idx == UINT32_MAX) return;
+    }
+    std::vector<std::pair<uint32_t, uint32_t>> moves;  // old, new
+    for (const MapRow& r : m.source.rows)
+        if (r.placed && r.oldId != r.newId) moves.push_back({idx << 24 | (r.oldId & 0xFFFFFF), idx << 24 | (r.newId & 0xFFFFFF)});
+    std::vector<std::pair<uint32_t, uint32_t>> origin;  // new, input
+    for (const auto& [o, n] : moves) {
+        auto it = facts_.inputIds.find(o);
+        origin.push_back({n, it == facts_.inputIds.end() ? o : it->second});
+    }
+    for (const auto& mv : moves) facts_.inputIds.erase(mv.first);
+    for (const auto& [n, in] : origin) {
+        if (n == in) facts_.inputIds.erase(n);
+        else facts_.inputIds[n] = in;
+    }
+}
+
 OpResult Editor::Apply(const Value& op) {
     NodePtr before = doc_->rootPtr();
     StringsState stringsBefore = strings_;
+    SessionFacts factsBefore = facts_;
     Impl impl(*this);
     bool ok = false;
     try {
@@ -9522,12 +9616,14 @@ OpResult Editor::Apply(const Value& op) {
     if (!ok) {
         doc_->SetRoot(before);  // nothing happened
         strings_ = stringsBefore;
+        facts_ = factsBefore;
         LoadHeaderFacts();
         impl.res.changes.clear();
         return impl.res;
     }
+    if (impl.res.mapApplied) RecordRenumbering(*impl.res.mapApplied);
     if (doc_->rootPtr() != before || !impl.writable_.empty()) {
-        undo_.push_back({before, stringsBefore});
+        undo_.push_back({before, stringsBefore, factsBefore});
         redo_.clear();
     }
     return impl.res;
@@ -9569,9 +9665,10 @@ size_t Editor::PlacementOf(const std::string& rt, const std::vector<Sig>& sigs, 
 
 bool Editor::Undo() {
     if (undo_.empty()) return false;
-    redo_.push_back({doc_->rootPtr(), strings_});
+    redo_.push_back({doc_->rootPtr(), strings_, facts_});
     doc_->SetRoot(undo_.back().root);
     strings_ = undo_.back().strings;
+    facts_ = undo_.back().facts;
     undo_.pop_back();
     LoadHeaderFacts();
     return true;
@@ -9579,9 +9676,10 @@ bool Editor::Undo() {
 
 bool Editor::Redo() {
     if (redo_.empty()) return false;
-    undo_.push_back({doc_->rootPtr(), strings_});
+    undo_.push_back({doc_->rootPtr(), strings_, facts_});
     doc_->SetRoot(redo_.back().root);
     strings_ = redo_.back().strings;
+    facts_ = redo_.back().facts;
     redo_.pop_back();
     LoadHeaderFacts();
     return true;
