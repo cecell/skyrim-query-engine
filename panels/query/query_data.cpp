@@ -4,7 +4,11 @@
 // tables; winning_files in the asset database.
 #include "query_data.h"
 
+#include "data_files.h"
 #include "dbq.h"
+#include "pattern_engine.h"
+#include "plugin.h"
+#include "pattern_value.h"
 #include "sqlite3.h"
 
 #include <algorithm>
@@ -199,6 +203,12 @@ struct QueryData::Impl {
     skqe::dbq::Answer lastAnswer;  // for Choose()
     bool hasLastAnswer = false;
     std::atomic<sqlite3*> live{nullptr};  // for Interrupt from another thread
+    std::string buildState;               // skqe_meta.build_state ("" = complete)
+    // An early database has no field tables yet: records are decoded from their plugin files.
+    std::unique_ptr<skqe::PatternCatalog> catalog;
+    std::string catalogError;
+    std::unordered_map<int64_t, std::string> pluginPath;      // plugin_no -> file (plugins.path)
+    std::vector<std::pair<int64_t, std::shared_ptr<skqe::Plugin>>> openPlugins;  // a few, most recent last
 
     // plugin_no -> name / load order / masters (loaded once per Open)
     std::unordered_map<int64_t, std::string> pluginName;
@@ -267,6 +277,16 @@ void QueryData::Close() {
     d_->masters.clear();
     d_->modIndex.clear();
     d_->lightIndex.clear();
+    d_->buildState.clear();
+    d_->pluginPath.clear();
+    d_->openPlugins.clear();
+}
+
+std::string QueryData::BuildState() {
+    if (!d_->db) return "?";
+    Stmt s(d_->db, "SELECT value FROM skqe_meta WHERE key='build_state'");
+    if (!s.ok()) return "?";
+    return s.step() ? s.text(0) : std::string();
 }
 
 OpenResult QueryData::Open(const std::string& pluginsDb, const std::string& assetsDb) {
@@ -320,6 +340,14 @@ OpenResult QueryData::Open(const std::string& pluginsDb, const std::string& asse
         sqlite3_free(err);
     }
     {
+        Stmt s(db, "SELECT value FROM skqe_meta WHERE key='build_state'");
+        if (s.step()) r.buildState = d_->buildState = s.text(0);
+    }
+    {
+        Stmt s(db, "SELECT plugin_no, coalesce(path,'') FROM plugins");
+        while (s.step()) d_->pluginPath[s.i64(0)] = s.text(1);
+    }
+    {
         Stmt s(db, "SELECT plugin_no, name, coalesce(load_order,-1), coalesce(mod_index,-1), is_light FROM plugins");
         while (s.step()) {
             const int64_t no = s.i64(0);
@@ -335,8 +363,14 @@ OpenResult QueryData::Open(const std::string& pluginsDb, const std::string& asse
         while (s.step()) d_->masters[s.i64(0)].insert(s.i64(1));
     }
     {
-        Stmt s(db, "SELECT coalesce(sum(form_count),0) FROM plugins");
+        // An early database has no per-plugin counts yet.
+        Stmt s(db, d_->buildState.empty() ? "SELECT coalesce(sum(form_count),0) FROM plugins" : "SELECT count(*) FROM forms");
         if (s.step()) r.forms = s.i64(0);
+    }
+    if (!d_->buildState.empty()) {   // early: no questions until the full build is done
+        d_->engineError = "the database is still being built";
+        r.ok = true;
+        return r;
     }
     // dbq: its own read-only connections (same files).
     d_->engine = std::make_unique<skqe::dbq::Engine>();
@@ -548,6 +582,12 @@ Result QueryData::Ask(const std::string& text, const std::set<int64_t>& excluded
     if (!rest.empty()) {
         // Free text: dbq answers it, chips narrow its rows.
         r.source = "dbq";
+        if (!d_->buildState.empty()) {
+            r.kind = Result::Kind::Message;
+            r.message = "Questions work when the full build finishes. Until then: names, FormIDs (Skyrim.esm:013105, D62) "
+                        "and filters like type:ARMO plugin:Update or injected.";
+            return done(r);
+        }
         if (!d_->engineOk) {
             r.kind = Result::Kind::Error;
             r.message = "Questions are unavailable: " + d_->engineError;
@@ -813,13 +853,13 @@ RecordView QueryData::Record(int64_t key) {
         return v;
     }
     d_->live = d_->db;
-    struct Copy { int64_t plugin; int64_t lo; int64_t flags; bool winner; std::string edid, type; };
+    struct Copy { int64_t plugin; int64_t lo; int64_t flags; bool winner; std::string edid, type; int64_t stored; };
     std::vector<Copy> copies;
     {
-        Stmt s(d_->db, "SELECT f.plugin_no, coalesce(p.load_order, 1000000+f.plugin_no), f.flags, f.is_winner, f.edid, f.type"
-                       " FROM forms f JOIN plugins p USING(plugin_no) WHERE f.form_key=? ORDER BY 2");
+        Stmt s(d_->db, "SELECT f.plugin_no, coalesce(p.load_order, 1000000+f.plugin_no), f.flags, f.is_winner, f.edid, f.type,"
+                       " f.stored_formid FROM forms f JOIN plugins p USING(plugin_no) WHERE f.form_key=? ORDER BY 2");
         s.bind(1, key);
-        while (s.step()) copies.push_back({s.i64(0), s.i64(1), s.i64(2), s.i64(3) != 0, s.text(4), s.text(5)});
+        while (s.step()) copies.push_back({s.i64(0), s.i64(1), s.i64(2), s.i64(3) != 0, s.text(4), s.text(5), s.i64(6)});
     }
     if (copies.empty()) {
         v.error = "No record " + d_->Form(key) + " in this database.";
@@ -868,6 +908,67 @@ RecordView QueryData::Record(int64_t key) {
         v.fields.push_back(std::move(f));
     }
 
+    // An early database: no field tables yet, so each copy is decoded from its plugin file.
+    const bool fromFiles = !d_->buildState.empty();
+    if (fromFiles) {
+        if (!d_->catalog && d_->catalogError.empty()) {
+            std::string text, err;
+            auto cat = std::make_unique<skqe::PatternCatalog>();
+            if (!skqe::ReadDataFile(L"patterns.json", &text) || !cat->Load(text, &err))
+                d_->catalogError = err.empty() ? "patterns.json not found" : err;
+            else
+                d_->catalog = std::move(cat);
+        }
+        if (!d_->catalog) {
+            v.error = "Cannot decode records from the plugin files: " + d_->catalogError;
+            d_->live = nullptr;
+            return v;
+        }
+        auto openPlugin = [&](int64_t no) -> std::shared_ptr<skqe::Plugin> {
+            for (auto& op : d_->openPlugins)
+                if (op.first == no) return op.second;
+            auto it = d_->pluginPath.find(no);
+            if (it == d_->pluginPath.end() || it->second.empty()) return nullptr;
+            std::string err;
+            std::shared_ptr<skqe::Plugin> pl(skqe::Plugin::Open(Widen(it->second), *d_->catalog, &err).release());
+            if (!pl) return nullptr;
+            d_->openPlugins.push_back({no, pl});
+            if (d_->openPlugins.size() > 6) d_->openPlugins.erase(d_->openPlugins.begin());
+            return pl;
+        };
+        // Fields by signature (repeats numbered), in first-seen order across the copies.
+        std::vector<std::string> order;
+        std::map<std::string, std::vector<std::string>> byLabel;
+        for (size_t ci = 0; ci < nc; ++ci) {
+            auto pl = openPlugin(copies[ci].plugin);
+            const skqe::Record* rec = pl ? pl->Find(static_cast<uint32_t>(copies[ci].stored)) : nullptr;
+            if (!rec) continue;
+            std::map<std::string, int> seen;
+            for (const auto& f : pl->Fields(*rec)) {
+                const int n = seen[f.sig]++;
+                const std::string label = n ? f.sig + "#" + std::to_string(n + 1) : f.sig;
+                std::string val;
+                if (f.value.IsString()) val = f.value.AsString();
+                else WriteJson(f.value, &val);
+                auto& slot = byLabel[label];
+                if (slot.empty()) {
+                    slot.assign(nc, "");
+                    order.push_back(label);
+                }
+                slot[ci] = val;
+            }
+        }
+        for (const auto& label : order) {
+            FieldRow f;
+            f.label = label;
+            f.description = "decoded from the plugin file";
+            f.perCopy = byLabel[label];
+            // A winning value that names a form ("Skyrim.esm:012EB7") can be opened.
+            std::string pp, hh;
+            if (ParsePluginForm(f.perCopy.back(), &pp, &hh)) f.refKey = KeyOf(pp, hh);
+            v.fields.push_back(std::move(f));
+        }
+    }
     // The type table: one column per field.
     struct ColInfo { std::string name, kind, path, desc; };
     auto columnsOf = [&](const std::string& t) {
@@ -901,7 +1002,7 @@ RecordView QueryData::Record(int64_t key) {
         }
     };
 
-    const auto cols = columnsOf(table);
+    const auto cols = fromFiles ? std::vector<ColInfo>() : columnsOf(table);
     if (!cols.empty()) {
         std::string sel;
         for (size_t i = 0; i < cols.size(); ++i) sel += (i ? ", " : "") + std::string("\"") + cols[i].name + "\"";
@@ -930,7 +1031,7 @@ RecordView QueryData::Record(int64_t key) {
         }
     }
     // Child tables: lists and repeated structures, one field each.
-    {
+    if (!fromFiles) {
         Stmt s(d_->db, "SELECT table_name, coalesce(subrecord,''), coalesce(description,'') FROM st_tables"
                        " WHERE kind='child' AND record_type=? ORDER BY table_name");
         s.bind(1, v.type);

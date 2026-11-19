@@ -140,7 +140,10 @@ public:
         retranslate();
         QTimer::singleShot(0, this, [this] { openDatabases(); });
     }
-    ~QueryPanel() override { m_worker.stop(); }
+    ~QueryPanel() override {
+        if (m_buildPoll) m_buildPoll->stop();
+        m_worker.stop();
+    }
 
     // ---- host -> panel ---------------------------------------------------------
     int command(const QByteArray &verb, const QByteArray &json, char *out, int cap) {
@@ -571,6 +574,8 @@ private:
         for (QAbstractItemView *v : std::initializer_list<QAbstractItemView *>{m_table, m_fields, m_refs, m_files, m_issues, m_text})
             nameViewParts(v);
         m_bar->setText(setting("last_question", ""));
+        m_buildPoll = new QTimer(this);
+        connect(m_buildPoll, &QTimer::timeout, this, &QueryPanel::checkBuildState);
         setBusy(false);
     }
 
@@ -721,10 +726,18 @@ private:
         QPointer<QueryPanel> self(this);
         m_worker.post([self, pdb, adb](QueryData &d) {
             OpenResult r = (pdb == adb && !adb.empty()) ? d.Open(pdb, "") : d.Open(pdb, adb);
+            if (r.buildState == "superseded") d.Close();   // never hold the file the full build is replacing
             std::vector<ScopePlugin> scope;
-            if (r.ok) scope = d.Scope();
+            if (r.ok && d.IsOpen()) scope = d.Scope();
             QMetaObject::invokeMethod(qApp, [self, r, scope] {
                 if (!self) return;
+                // While the full database replaces the early one the file can briefly be missing: try again.
+                if (!r.ok && self->m_swapTries > 0) {
+                    --self->m_swapTries;
+                    QTimer::singleShot(1500, self.data(), [self] { if (self) self->openDatabases(); });
+                    return;
+                }
+                if (r.ok && r.buildState.empty()) self->m_swapTries = 0;
                 self->m_open = r;
                 self->m_scope = scope;
                 self->m_opened = true;
@@ -746,13 +759,54 @@ private:
                                       .arg(m_open.schema).arg(kMinSchema).arg(kMaxSchema));
             return;
         }
-        QString s = tr_("panel.skqe.query.status.ready", "Ready: %1 plugins, %2 records.")
-                        .arg(QLocale().toString(qlonglong(m_open.plugins)), QLocale().toString(qlonglong(m_open.forms)));
+        if (m_open.buildState == "superseded") {   // the full database is replacing this one: try again shortly
+            if (m_swapTries <= 0) m_swapTries = 40;
+            m_answerLine->setText(tr_("panel.skqe.query.status.swapping", "The full database is replacing the early one..."));
+            QTimer::singleShot(1500, this, [this] { openDatabases(); });
+            return;
+        }
+        if (m_open.buildState == "failed") {
+            m_answerLine->setText(tr_("panel.skqe.query.status.build_failed",
+                                      "This database's build did not finish. Build it again with skqe build-db."));
+            return;
+        }
+        const bool early = m_open.buildState == "early";
+        m_buildPoll->setInterval(2000);
+        if (early) m_buildPoll->start(); else m_buildPoll->stop();
+        QString s = early ? tr_("panel.skqe.query.status.early",
+                                "Early database: %1 plugins, %2 records. Names, FormIDs and filters work now; the record view reads "
+                                "the plugin files. Questions, references and plugin checks arrive when the full build finishes.")
+                                .arg(QLocale().toString(qlonglong(m_open.plugins)), QLocale().toString(qlonglong(m_open.forms)))
+                          : tr_("panel.skqe.query.status.ready", "Ready: %1 plugins, %2 records.")
+                                .arg(QLocale().toString(qlonglong(m_open.plugins)), QLocale().toString(qlonglong(m_open.forms)));
         if (m_open.assetSchema > 0) s += QLatin1Char(' ') + tr_("panel.skqe.query.status.assets", "Asset database attached.");
         else if (!m_open.assetError.empty()) s += QLatin1Char(' ') + tr_("panel.skqe.query.status.assets_failed", "Asset database not usable: ") + U(m_open.assetError);
         else s += QLatin1Char(' ') + tr_("panel.skqe.query.status.no_assets", "No asset database (the Files tab needs one).");
         m_answerLine->setText(s);
         if (!m_bar->text().trimmed().isEmpty() && !testMode()) ask(0);
+    }
+
+    // An early database: ask the worker what the build is doing. When the full database is about to
+    // replace it ("superseded") the worker closes the file at once so the swap can happen, then the
+    // panel reopens; a complete database ("") is reopened too (dbq, references and checks come with it).
+    void checkBuildState() {
+        if (m_pollPending) return;
+        m_pollPending = true;
+        QPointer<QueryPanel> self(this);
+        m_worker.post([self](QueryData &d) {
+            std::string st = d.BuildState();
+            const bool reopen = st != "early";
+            if (reopen) d.Close();
+            QMetaObject::invokeMethod(qApp, [self, reopen] {
+                if (!self) return;
+                self->m_pollPending = false;
+                if (!reopen) return;
+                self->m_buildPoll->stop();
+                self->m_swapTries = 40;
+                self->m_answerLine->setText(self->tr_("panel.skqe.query.status.swapping", "The full database is replacing the early one..."));
+                QTimer::singleShot(1500, self.data(), [self] { if (self) self->openDatabases(); });
+            }, Qt::QueuedConnection);
+        });
     }
 
     // ---- scope rail ----------------------------------------------------------------------
@@ -1077,7 +1131,10 @@ private:
             }
             top->setExpanded(true);
         };
-        if (m_record.ok) {
+        if (m_record.ok && m_open.buildState == "early") {
+            new QTreeWidgetItem(m_refs, {tr_("panel.skqe.query.inspector.refs_later",
+                                             "References are added when the full build finishes.")});
+        } else if (m_record.ok) {
             addGroups(tr_("panel.skqe.query.inspector.uses", "Uses (%1)"), in.usesTotal, in.refsUses);
             addGroups(tr_("panel.skqe.query.inspector.used_by", "Used by (%1)"), in.usedByTotal, in.refsUsedBy);
         }
@@ -1133,6 +1190,9 @@ private:
     int m_answers = 0, m_recordShownGen = 0, m_inspectShownGen = 0;
     bool m_busy = false;
     bool m_sized = false;
+    QTimer *m_buildPoll = nullptr;
+    bool m_pollPending = false;
+    int m_swapTries = 0;   // reopen attempts left while the full database replaces the early one
 };
 
 }  // namespace

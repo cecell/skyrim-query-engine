@@ -22,6 +22,10 @@ struct OpenResult {
     std::string error;      // when !ok
     std::string assetError; // asset db given but unusable
     int64_t plugins = 0, forms = 0;
+    // skqe_meta.build_state: "" = complete; "early" = build-db --early wrote what search needs and the
+    // full build is still running (fields come from the plugin files, no references or plugin checks yet);
+    // "superseded" = the full database is about to replace it (close and reopen); "failed".
+    std::string buildState;
 };
 
 struct ScopePlugin {
@@ -109,6 +113,8 @@ public:
     // Any thread: stops the statement running on the worker (sqlite3_interrupt).
     void Interrupt();
 
+    // skqe_meta.build_state read again ("" = complete, "?" = unreadable).
+    std::string BuildState();
     std::vector<ScopePlugin> Scope();
     // The question bar: chips (key:value) and free text. `excluded` = plugin_no
     // unticked on the scope rail. pageSize rows from offset.
