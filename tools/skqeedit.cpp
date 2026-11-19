@@ -2102,7 +2102,7 @@ int CmdWhy(const std::vector<std::wstring>& args) {
     }
     Session s;
     if (!OpenSession(plugin, &s)) return 2;
-    if (data.empty()) data = fs::path(plugin).parent_path().wstring();
+    if (data.empty()) data = fs::absolute(fs::path(plugin)).parent_path().wstring();
     if (!data.empty()) s.editor->SetDataFolder(data);
     skqe::edit::PersistenceResult r = skqe::edit::PersistenceReasons(*s.editor, form, scope);
     if (json) {

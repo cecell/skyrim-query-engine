@@ -656,7 +656,16 @@ std::string LinkReason(const std::string& rt, const std::string& sig, const std:
         return false;
     };
     if (sig == "VMAD") return "P-050";
-    if (sig == "CTDA") return path == "reference" ? "P-054" : "P-055";
+    if (sig == "CTDA") {
+        if (path == "reference") return "P-054";
+        // IsCloserToAThanB (577) reads its reference parameters without a check: a missing one crashes the game.
+        if (body && value != 0)
+            for (const SubView& v : *body)
+                if (std::memcmp(v.sig.data(), "CTDA", 4) == 0 && v.size >= 20 && (v.data[8] | v.data[9] << 8) == 577 &&
+                    (Le32(v.data + 12) == value || Le32(v.data + 16) == value))
+                    return "P-062";
+        return "P-055";
+    }
     if (IsPlacedReferenceType(rt)) {
         if (sig == "XLKR") return path == "ref" || path.empty() ? "P-030" : "P-061";
         if (sig == "XESP") return "P-031";
@@ -688,7 +697,10 @@ std::string LinkReason(const std::string& rt, const std::string& sig, const std:
         if (sig == "NAM0") return "P-058";
         // The location's lists the Creation Kit builds from the references: no persistence (P-070 to P-074). An
         // enable point's parent is not one of them.
-        if (sig == "LCSR" || sig == "ACSR" || sig == "LCID" || sig == "ACID" || sig == "LCPR" || sig == "ACPR" || sig == "LCUN" || sig == "ACUN") return "";
+        // RCPR (a list of references, like LCPR): Update.esm leaves its 3 targets temporary.
+        if (sig == "LCSR" || sig == "ACSR" || sig == "LCID" || sig == "ACID" || sig == "LCPR" || sig == "ACPR" || sig == "LCUN" || sig == "ACUN" ||
+            sig == "RCPR")
+            return "";
         if ((sig == "LCEP" || sig == "ACEP") && path != "enable_parent") return "";
     }
     if (rt == "FLST" && sig == "LNAM") return "P-059";
@@ -702,7 +714,7 @@ std::vector<std::string> PersistenceRuleIds() {
     std::vector<std::string> ids = {"P-001", "P-002", "P-003", "P-004", "P-005", "P-006", "P-007", "P-008", "P-009", "P-010", "P-011",
                                     "P-012", "P-013", "P-020", "P-021", "P-022"};
     for (int i = 30; i <= 45; ++i) ids.push_back("P-0" + std::to_string(i));
-    for (int i = 50; i <= 61; ++i) ids.push_back("P-0" + std::to_string(i));
+    for (int i = 50; i <= 62; ++i) ids.push_back("P-0" + std::to_string(i));
     ids.push_back("P-080");
     ids.push_back("P-090");
     ids.push_back("P-091");
@@ -1192,6 +1204,7 @@ void CheckPersistence(Editor& ed, const std::function<bool(const std::string&)>&
             if (selected(list[i].id)) {
                 PersistenceReason r = MakeReason(ed, list[i], refDisplay, baseDisplay, masterGroup);
                 std::string what = "temporary: " + r.whyShort;
+                if (!what.empty() && what.back() == '.') what.pop_back();
                 if (referrers.size() > 1) what += " (and " + std::to_string(referrers.size() - 1) + " more of this kind)";
                 std::string field = list[i].referrerKey.empty() ? list[i].field : list[i].referrerType + "." + list[i].field;
                 add(list[i].id, record, form, type, field, list[i].referrerKey.empty() ? base.key : list[i].referrerKey, what, r.consequence);

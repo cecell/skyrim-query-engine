@@ -16,6 +16,7 @@
 #include <string>
 #include <vector>
 
+#include "edit/persistence.h"
 #include "edit/check.h"
 #include "edit/document.h"
 #include "edit/ops.h"
@@ -7030,6 +7031,7 @@ void TestCheckDamageFindings() {
 #include "test_edit_menu3.inc"
 #include "test_position_rules.inc"
 #include "test_position_rules2.inc"
+#include "test_persistence.inc"
 
 }  // namespace
 
@@ -7202,6 +7204,7 @@ int wmain(int argc, wchar_t** argv) {
     RunEditMenu3Tests();
     RunPositionRuleTests();
     RunPositionRule2Tests();
+    RunPersistenceTests();
     RemoveTestTemp();
     printf("%d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;
