@@ -67,6 +67,7 @@ using namespace skqe;
 std::wstring WidenUtf8(const std::string& s);
 // tools/dbq_cli.cpp
 int DbUseCommand(int argc, wchar_t** argv);
+int DbBuildCommand(int argc, wchar_t** argv);
 int DbqCommand(int argc, wchar_t** argv);
 extern const char kHelpDbq[];
 
@@ -1053,12 +1054,22 @@ EXAMPLES
     WHERE ref_key = (SELECT form_key FROM winning_forms WHERE edid = 'IronSword');
 )HELP";
 
-const char kHelpDb[] = R"HELP(skqe db use <file.db> [<file.db>]      remember the database(s) skqe dbq asks
+const char kHelpDb[] = R"HELP(skqe db build [--in data|local|<folder>] [--threads n] [--plugins-only|--assets-only]
+skqe db use <file.db> [<file.db>]      remember the database(s) skqe dbq asks
 skqe db add <module>[,<module>] --db <file.db> [--threads n] [--quiet]
 skqe db drop <extra>[,<extra>] --db <file.db>
 skqe db sync --db <file.db>                 bring it up to date in place
 skqe db compare <a.db> <b.db>               the same rows, ids apart?
 skqe db watch --db <file.db> [--auto|--ask]  keep databases current while it runs
+
+BUILD
+Finds this game's Data folder (skqe staging --set-data, else the installed
+game), its mod manager (Vortex's staging folder, or MO2's selected profile
+as the game sees it) and load order (plugins.txt, or the MO2 profile's),
+builds skqe_plugins.db (build-db) and skqe_assets.db (build-assets) in the
+folder, and remembers them for skqe dbq. --in data: in the Data folder;
+local (default): %LOCALAPPDATA%\skqe\db; or any folder. --threads: default
+half the logical cores. skqe dbq offers this when there is no database.
 
 USE
 Remembers one plugin database (build-db) and one asset database
@@ -1639,7 +1650,7 @@ int DbCommand(int argc, wchar_t** argv) {
     if (sub == "watch") return DbWatchCommand(argc, argv);
     if (sub == "compare") return DbCompareCommand(argc, argv);
     if (sub != "add" && sub != "drop") {
-        fprintf(stderr, "usage: skqe db use <file.db> [<file.db>] | skqe db add|drop <name>[,<name>] --db <file.db> (skqe db --help)\n");
+        fprintf(stderr, "usage: skqe db build | skqe db use <file.db> [<file.db>] | skqe db add|drop <name>[,<name>] --db <file.db> (skqe db --help)\n");
         return 2;
     }
     AddOptions opt;
@@ -3831,6 +3842,7 @@ int wmain(int argc, wchar_t** argv) {
     if (arg1 == "settings") return SettingsCommand(argc, argv);
     if (arg1 == "build-db") return BuildDbCommand(argc, argv);
     if (arg1 == "db" && argc > 2 && Utf8(argv[2]) == "use") return DbUseCommand(argc, argv);
+    if (arg1 == "db" && argc > 2 && Utf8(argv[2]) == "build") return DbBuildCommand(argc, argv);
     if (arg1 == "db") return DbCommand(argc, argv);
     if (arg1 == "dbq") return DbqCommand(argc, argv);
     if (arg1 == "build-assets") return BuildAssetsCommand(argc, argv);

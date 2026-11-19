@@ -129,6 +129,8 @@ struct CliState {
     std::string console;  // which console window it belongs to
     int64_t time = 0;
     std::vector<Interpretation> choices;  // the last answer's numbered choices
+    std::string noDb;                     // with no database: "slow" = the user chose to read the plugins per question
+    int64_t buildPid = 0;                 // a background `skqe db build` started from dbq (0 = none)
 };
 bool LoadState(CliState* s);
 bool SaveState(const CliState& s);

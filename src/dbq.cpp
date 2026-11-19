@@ -3498,6 +3498,8 @@ bool LoadState(CliState* s) {
     if (const Value* x = v.Find("page_size")) s->pageSize = x->AsInt();
     if (const Value* x = v.Find("console")) s->console = x->AsString();
     if (const Value* x = v.Find("time")) s->time = x->AsInt();
+    if (const Value* x = v.Find("no_db")) s->noDb = x->AsString();
+    if (const Value* x = v.Find("build_pid")) s->buildPid = x->AsInt();
     if (const Value* c = v.Find("choices"))
         for (const auto& x : c->Items()) {
             Interpretation in;
@@ -3522,6 +3524,8 @@ bool SaveState(const CliState& s) {
     Value c = Value::List();
     for (const auto& in : s.choices) c.Items().push_back(InterpToValue(in));
     m.Set("choices", c);
+    if (!s.noDb.empty()) m.Set("no_db", Value::Str(s.noDb));
+    if (s.buildPid) m.Set("build_pid", Value::Int(s.buildPid));
     std::string text;
     WriteJson(m, &text);
     std::ofstream f(StateDir() + L"\\state.json", std::ios::binary | std::ios::trunc);
