@@ -251,6 +251,31 @@ removed and 5 moved 3.6 s, two large plugins (62,000 forms) removed 7.6 s,
 152 plugins (a quarter of the bytes, 940,000 forms) removed 45 s. Each synced
 database compared equal to a fresh build (718 tables, 33 million rows).
 
+### Keeping databases current while skqe runs (`db watch`)
+
+```
+skqe db watch --db skyrim.db [--db assets.db] [--auto | --ask] [--quiet-ms 3000]
+skqe db watch --set-mode auto|ask
+```
+
+Watches the folders the databases were built from (read-only): Data, the
+load-order file, `Skyrim.ccc`, and for an asset database every staging or MO2
+folder. A burst of changes (a mod manager deploying thousands of files, the
+game rewriting `plugins.txt` at launch) counts once: it waits until the
+folders have been quiet for `--quiet-ms` and no changed file is still open for
+writing, then prints what changed and syncs, or asks first (`--auto` /
+`--ask`; without either it uses the saved choice in
+`%LOCALAPPDATA%\skqe\settings.json`, asking for it the first time).
+`plugins.txt` rewritten with the same lines is no change; a folder whose
+change notices overflow is reported as "look again", and the sync finds what
+changed. A plugin database ignores files it doesn't read (meshes, textures).
+
+The engine is library code (`src/db_watch.h`: `DbWatcher` with a "changes
+pending" callback and `Sync`) for the dbq console and other hosts. On a
+scratch load order, an edited plugin is reported 0.41 s after the write with a
+0.4 s quiet period and synced in 0.1 s; 3,000 files written over 2.3 s give one
+report 0.9 s after the last.
+
 ## `skqe staging`: where the mods are
 
 Finds the folder Vortex or Mod Organizer 2 keeps this game's mods in, and only reads. For Vortex it uses

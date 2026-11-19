@@ -29,6 +29,7 @@
 #include "staging_find.h"
 #include "strings.h"
 #include "test_db_sync.inc"
+#include "test_db_watch.inc"
 
 using namespace skqe;
 
@@ -1523,31 +1524,57 @@ int wmain(int argc, wchar_t** argv) {
         fprintf(stderr, "cannot load patterns: %s\n", err.c_str());
         return 2;
     }
+    const bool trace = getenv("SKQE_TEST_TRACE") != nullptr;  // which test was running when a run dies
+    if (trace) setvbuf(stdout, nullptr, _IONBF, 0);
+    if (trace) fprintf(stderr, "test: %s\n", "TestTextDecoding");
     TestTextDecoding();
+    if (trace) fprintf(stderr, "test: %s\n", "TestHeaderFacts");
     TestHeaderFacts(cat);
+    if (trace) fprintf(stderr, "test: %s\n", "TestExportRequest");
     TestExportRequest();
+    if (trace) fprintf(stderr, "test: %s\n", "TestValidPlugin");
     TestValidPlugin(cat);
+    if (trace) fprintf(stderr, "test: %s\n", "TestDamagedStructure");
     TestDamagedStructure(cat);
+    if (trace) fprintf(stderr, "test: %s\n", "TestDamagedFields");
     TestDamagedFields(cat);
+    if (trace) fprintf(stderr, "test: %s\n", "TestInflate");
     TestInflate();
+    if (trace) fprintf(stderr, "test: %s\n", "TestStrings");
     TestStrings();
+    if (trace) fprintf(stderr, "test: %s\n", "TestBuildDbInactiveMasters");
     TestBuildDbInactiveMasters();
     // db sync: every step equal to a fresh build, with the default extras, and with every module and extra.
+    if (trace) fprintf(stderr, "test: %s\n", "synctest::RunSequence");
     synctest::RunSequence(patterns, {}, "default");
+    if (trace) fprintf(stderr, "test: %s\n", "synctest::RunSequence");
     synctest::RunSequence(patterns, {"rebuild", "itm", "idx_ref_base", "idx_persistent_type"}, "all");
+    watchtest::Run(patterns);  // the database watcher (same counters)
     g_passed += synctest::passed;
     g_failed += synctest::failed;
+    if (trace) fprintf(stderr, "test: %s\n", "TestSchema");
     TestSchema(cat);
+    if (trace) fprintf(stderr, "test: %s\n", "TestAssetPaths");
     TestAssetPaths();
+    if (trace) fprintf(stderr, "test: %s\n", "TestPlanArchives");
     TestPlanArchives();
+    if (trace) fprintf(stderr, "test: %s\n", "TestPex");
     TestPex();
+    if (trace) fprintf(stderr, "test: %s\n", "TestTri");
     TestTri();
+    if (trace) fprintf(stderr, "test: %s\n", "TestBuildAssetsStaging");
     TestBuildAssetsStaging();
+    if (trace) fprintf(stderr, "test: %s\n", "TestBuildAssetsMo2");
     TestBuildAssetsMo2();
+    if (trace) fprintf(stderr, "test: %s\n", "TestAssetSyncVortex");
     TestAssetSyncVortex();
+    if (trace) fprintf(stderr, "test: %s\n", "TestAssetSyncMo2");
     TestAssetSyncMo2();
+    if (trace) fprintf(stderr, "test: %s\n", "TestFindStaging");
     TestFindStaging();
+    if (trace) fprintf(stderr, "test: %s\n", "TestSearch");
     TestSearch();
+    if (trace) fprintf(stderr, "test: %s\n", "TestSearchFilters");
     TestSearchFilters();
     if (!g_fixtureDir.empty()) RemoveFixture(g_fixtureDir);
     printf("%d passed, %d failed\n", g_passed, g_failed);

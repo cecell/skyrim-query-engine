@@ -200,6 +200,7 @@ struct Fixture {
 // Syncs `synced`, builds `fresh` from the same inputs, and compares them.
 inline void Step(Fixture& fx, const fs::path& synced, const char* name, const char* expect, double maxShare = 1.0,
                  std::wstring patternsPath = L"") {
+    if (getenv("SKQE_TEST_TRACE")) fprintf(stderr, "sync step: %s\n", name);
     skqe::SyncOptions so;
     so.db = synced.wstring();
     so.loadOrderFile = fx.lo.wstring();

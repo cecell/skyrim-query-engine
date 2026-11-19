@@ -26,6 +26,9 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <deque>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -47,6 +50,8 @@
 #include "../src/asset_build.h"
 #include "../src/asset_search.h"
 #include "../src/db_build.h"
+#include "../src/db_watch.h"
+#include "../src/settings.h"
 #include "../src/export_request.h"
 #include "../src/data_files.h"
 #include "../src/plugin.h"
@@ -207,6 +212,7 @@ COMMANDS
   skqe db add <module> --db x.db   add an optional module (navmesh, landscape...) later
   skqe db sync --db x.db           bring a database up to date in place (only what
                                   changed is read again; seconds instead of a rebuild)
+  skqe db watch --db x.db          watch Data and plugins.txt; sync (or ask) after changes
   skqe db use <file.db> [<file.db>]  remember the database(s) for dbq
   skqe dbq ["question"]            ask a database in plain English ("which meshes use
                                   femalehead.dds"); no question = interactive console
@@ -882,6 +888,7 @@ skqe db add <module>[,<module>] --db <file.db> [--threads n] [--quiet]
 skqe db drop <extra>[,<extra>] --db <file.db>
 skqe db sync --db <file.db>                 bring it up to date in place
 skqe db compare <a.db> <b.db>               the same rows, ids apart?
+skqe db watch --db <file.db> [--auto|--ask]  keep databases current while it runs
 
 USE
 Remembers one plugin database (build-db) and one asset database
@@ -955,6 +962,31 @@ Measured on a 2,734-plugin load order (fresh build 118 s): nothing changed
 
   skqe db sync --db skyrim.db
   skqe db sync --db skyrim.db --load-order "%LOCALAPPDATA%\Skyrim Special Edition\plugins.txt" --dry-run
+
+skqe db watch --db <file.db> [--db <file.db>] [--auto | --ask] [--quiet-ms n] [--once] [--for seconds]
+skqe db watch --set-mode auto|ask
+
+WATCH
+Keeps databases current while it runs (in the foreground; Ctrl+C stops).
+It watches the folders each database was built from, read-only:
+  plugin database  Data (plugins, BSAs, Strings\), the load-order file's
+                   folder (that file only), the game folder (Skyrim.ccc)
+  asset database   Data and every staging or MO2 folder (all files), the
+                   load-order file, the MO2 profile folder, Skyrim.ccc
+When files change, it waits until nothing has changed for --quiet-ms
+(default 3000) and no changed file is still open for writing, so a mod
+manager deploying thousands of files or the game rewriting plugins.txt at
+launch is one change. It then prints what changed and syncs (db sync /
+assets sync), or asks first. plugins.txt rewritten with the same lines is no
+change. When there were too many notices to keep, it says so and the sync
+finds what changed.
+
+--auto syncs at once, --ask asks y/n each time. Without either it uses the
+saved choice (settings.json in %LOCALAPPDATA%\skqe; --set-mode changes it),
+and asks for it the first time. --once stops after the first change, --for
+after that many seconds.
+
+  skqe db watch --db skyrim.db --db assets.db
 
 skqe db compare <a.db> <b.db>
 
@@ -1162,6 +1194,125 @@ void CollectPaths(const Value& v, const std::string& prefix, std::set<std::strin
 // skqe db add|drop <name>[,<name>...] --db <file.db>
 int AssetsSyncCommand(int argc, wchar_t** argv);
 
+// skqe db watch: keeps databases current while it runs (src/db_watch.h).
+std::atomic<bool> g_watchStop{false};
+BOOL WINAPI WatchCtrl(DWORD) {
+    g_watchStop = true;
+    return TRUE;
+}
+
+int DbWatchCommand(int argc, wchar_t** argv) {
+    std::vector<std::wstring> dbs;
+    std::string mode, setMode;
+    int quietMs = 3000, threads = 0, forSeconds = 0;
+    bool once = false;
+    for (int i = 3; i < argc; ++i) {
+        std::string a = Utf8(argv[i]);
+        bool hasNext = i + 1 < argc;
+        if (a == "--db" && hasNext) dbs.push_back(argv[++i]);
+        else if (a == "--auto") mode = "auto";
+        else if (a == "--ask") mode = "ask";
+        else if (a == "--set-mode" && hasNext) setMode = Utf8(argv[++i]);
+        else if (a == "--quiet-ms" && hasNext) quietMs = _wtoi(argv[++i]);
+        else if (a == "--threads" && hasNext) threads = _wtoi(argv[++i]);
+        else if (a == "--for" && hasNext) forSeconds = _wtoi(argv[++i]);
+        else if (a == "--once") once = true;
+        else {
+            fprintf(stderr, "db watch: unknown option %s (skqe db --help)\n", a.c_str());
+            return 2;
+        }
+    }
+    std::string err;
+    if (!setMode.empty()) {
+        if (setMode != "auto" && setMode != "ask") {
+            fprintf(stderr, "db watch: --set-mode is auto or ask\n");
+            return 2;
+        }
+        if (!SetSetting("watch.mode", setMode, &err)) {
+            fprintf(stderr, "db watch: %s\n", err.c_str());
+            return 1;
+        }
+        printf("watch.mode = %s (%s)\n", setMode.c_str(), Utf8(SettingsDir() + L"\\settings.json").c_str());
+        if (dbs.empty()) return 0;
+    }
+    if (dbs.empty()) {
+        fprintf(stderr, "db watch: give --db (one or more: a plugin database, an asset database)\n");
+        return 2;
+    }
+    // Sync on its own, or ask first: --auto / --ask, else the saved choice, else ask once and save it.
+    if (mode.empty()) mode = GetSetting("watch.mode");
+    if (mode.empty()) {
+        printf("When a change is found, sync the database automatically, or ask you first?\n"
+               "  a = automatically, k = ask first (saved; change it later with skqe db watch --set-mode auto|ask): ");
+        fflush(stdout);
+        char line[64] = {};
+        if (!fgets(line, sizeof(line), stdin)) return 1;
+        mode = (line[0] == 'a' || line[0] == 'A') ? "auto" : "ask";
+        if (!SetSetting("watch.mode", mode, &err)) fprintf(stderr, "db watch: %s (not saved)\n", err.c_str());
+    }
+    WatchOptions wo;
+    wo.quietMs = quietMs;
+    for (const auto& d : dbs) {
+        WatchedDb w;
+        if (!WatchedDbFor(d, &w, &err)) {
+            fprintf(stderr, "db watch: %s\n", err.c_str());
+            return 1;
+        }
+        wo.dbs.push_back(std::move(w));
+    }
+    // Changes arrive on the watcher's thread; this thread prints, asks and syncs.
+    std::mutex qm;
+    std::condition_variable qcv;
+    std::deque<WatchChange> queue;
+    DbWatcher watcher;
+    if (!watcher.Start(wo,
+                       [&](const WatchChange& c) {
+                           std::lock_guard<std::mutex> g(qm);
+                           queue.push_back(c);
+                           qcv.notify_all();
+                       },
+                       &err)) {
+        fprintf(stderr, "db watch: %s\n", err.c_str());
+        return 1;
+    }
+    SetConsoleCtrlHandler(WatchCtrl, TRUE);
+    printf("watching (%s; %d ms quiet before a change counts; Ctrl+C stops):\n", mode == "auto" ? "syncs automatically" : "asks first", quietMs);
+    for (const auto& f : watcher.Folders()) printf("  %s\n", Utf8(f).c_str());
+    fflush(stdout);
+    const auto t0 = std::chrono::steady_clock::now();
+    int rc = 0;
+    while (!g_watchStop) {
+        if (forSeconds > 0 && std::chrono::steady_clock::now() - t0 > std::chrono::seconds(forSeconds)) break;
+        WatchChange c;
+        {
+            std::unique_lock<std::mutex> g(qm);
+            qcv.wait_for(g, std::chrono::milliseconds(250));
+            if (queue.empty()) continue;
+            c = queue.front();
+            queue.pop_front();
+        }
+        printf("changes pending (quiet for %.1f s):\n%s", c.quietSeconds, c.summary.c_str());
+        bool go = mode == "auto";
+        if (!go) {
+            printf("sync now? [Y/n] ");
+            fflush(stdout);
+            char line[64] = {};
+            go = fgets(line, sizeof(line), stdin) && line[0] != 'n' && line[0] != 'N';
+            if (!go) printf("not synced; the next change asks again\n");
+        }
+        if (go) {
+            std::string report;
+            if (!watcher.Sync(c, &report, threads)) rc = 1;
+            printf("%s", report.c_str());
+        }
+        fflush(stdout);
+        if (once) break;
+    }
+    watcher.Stop();
+    return rc;
+}
+
+
 // An asset database (build-assets) rather than a plugin database (build-db).
 bool IsAssetDb(const std::wstring& path) {
     sqlite3* db = nullptr;
@@ -1274,6 +1425,7 @@ int DbCompareCommand(int argc, wchar_t** argv) {
 int DbCommand(int argc, wchar_t** argv) {
     std::string sub = argc > 2 ? Utf8(argv[2]) : "";
     if (sub == "sync") return DbSyncCommand(argc, argv);
+    if (sub == "watch") return DbWatchCommand(argc, argv);
     if (sub == "compare") return DbCompareCommand(argc, argv);
     if (sub != "add" && sub != "drop") {
         fprintf(stderr, "usage: skqe db use <file.db> [<file.db>] | skqe db add|drop <name>[,<name>] --db <file.db> (skqe db --help)\n");
