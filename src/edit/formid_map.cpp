@@ -1,4 +1,5 @@
 #include "edit/formid_map.h"
+#include "edit/ops.h"
 
 #include <windows.h>
 
@@ -400,6 +401,10 @@ bool WriteMapDocument(const std::wstring& path, const MapDocument& doc, std::str
     std::filesystem::path jsonPath = base, csvPath = base;
     jsonPath += L".json";
     csvPath += L".csv";
+    if (InGameFolder(jsonPath.wstring()) || InGameFolder(csvPath.wstring())) {
+        *error = std::string("refused: the FormID map document ") + kGameFolderRefusal;
+        return false;
+    }
 
     size_t renumbered = 0, notPlaced = 0;
     for (const auto& r : doc.rows) {

@@ -62,6 +62,14 @@ void Collect(const std::wstring& arg, std::vector<std::wstring>* files) {
     }
 }
 
+// The engine's save guard for a file a command writes (a report, an output folder): false, said, in the game's folder
+// or a game Data folder.
+bool GuardedOutput(const char* what, const std::wstring& path) {
+    if (path.empty() || !InGameFolder(path)) return true;
+    fprintf(stderr, "%s %ls: refused: %s\n", what, path.c_str(), kGameFolderRefusal);
+    return false;
+}
+
 int CmdRoundTrip(const std::vector<std::wstring>& args) {
     std::vector<std::wstring> files;
     std::wstring csvPath;
@@ -77,6 +85,7 @@ int CmdRoundTrip(const std::vector<std::wstring>& args) {
         fprintf(stderr, "roundtrip: no plugins given\n");
         return 2;
     }
+    if (!GuardedOutput("roundtrip --csv", csvPath)) return 2;
     LARGE_INTEGER start, stop, freq;
     QueryPerformanceFrequency(&freq);
     QueryPerformanceCounter(&start);
@@ -261,6 +270,7 @@ int CmdMasterCheck(const std::vector<std::wstring>& args) {
         if (args[i] == L"--csv" && i + 1 < args.size()) csvPath = args[++i];
         else Collect(args[i], &files);
     }
+    if (!GuardedOutput("mastercheck --csv", csvPath)) return 2;
     skqe::PatternCatalog cat;
     EditData data;
     std::string text, err;
@@ -1632,6 +1642,7 @@ int CmdPlacementProof(const std::vector<std::wstring>& args) {
         fprintf(stderr, "usage: skqeedit placement-proof <layouts.tsv> <out.tsv>\n");
         return 2;
     }
+    if (!GuardedOutput("placement-proof", args[1])) return 2;
     std::string text, err;
     skqe::PatternCatalog catalog;
     EditData data;
@@ -1899,6 +1910,7 @@ int CmdCheck(const std::vector<std::wstring>& args) {
         puts("fix: nothing to fix");
         return 0;
     }
+    if (!GuardedOutput("check --csv", csvPath)) return 2;
     if (std::vector<std::string> unknown = UnknownCheckCodes(codes); !unknown.empty()) {
         std::string list;
         for (const auto& c : unknown) list += (list.empty() ? "" : ", ") + c;
@@ -2304,12 +2316,7 @@ int CmdRebuild(const std::vector<std::wstring>& args) {
         return 2;
     }
     if (patterns.empty()) patterns = ExeDir() + L"\\patterns.json";
-    std::wstring lowerOut = outDir;
-    std::transform(lowerOut.begin(), lowerOut.end(), lowerOut.begin(), towlower);
-    if (lowerOut.find(L"skyrim special edition\\data") != std::wstring::npos) {
-        fprintf(stderr, "rebuild: refusing to write into a game Data folder\n");
-        return 2;
-    }
+    if (!GuardedOutput("rebuild --out-dir", outDir + L"\\x.esp") || !GuardedOutput("rebuild --csv", csvPath)) return 2;
     std::error_code ec;
     fs::create_directories(outDir, ec);
     Rebuilder rb;

@@ -24,7 +24,8 @@ skqeedit ops                                                       every op with
   kind is `bad_op`.
 - Never writes into a game's Data folder (any `Skyrim Special Edition\Data`, or the `Data` beside `SkyrimSE.exe`, and
   below it) or into the game's folder itself (beside `SkyrimSE.exe`; its other subfolders, such as an MO2 instance,
-  are fine), and never replaces its input.
+  are fine), and never replaces its input. The same rule covers every file it writes: string tables, FormID map
+  documents, `--csv` reports, `rebuild --out-dir`.
 
 ## Ops
 
@@ -96,7 +97,12 @@ references are exempt.
 
 - A temporary reference moved into an adjoining cell (max(|dx|, |dy|) = 1, diagonals too) is not asked: it goes into
   the cell its position lies in, as `move-ref` places it (an override of a master's cell is made), with a note
-  (`notes` in the result). The Creation Kit keeps every temporary reference in the cell of its position.
+  (`notes` in the result); its changes are listed with `what` "re-home". A cell copy this session made only for
+  re-homing goes again when the reference moves on and leaves it empty and as the master has it. Without that cell:
+  `needs_data` (the masters' files not given) or `no_cell` (none exists); `force` leaves the reference outside its
+  cell. The Creation Kit keeps every temporary reference in the cell of its position.
+- Distances count from where the reference lay in the input (else the master's copy), so several short moves add
+  up; a move that ends within one cell of it is not asked.
 - `cell_crossing`: a temporary reference's position lies 2 or more cells from where it lay. The message names the
   destination (editor ID, else `Owner.esm:XXXXXX`), its grid and world, or says no cell exists there (this plugin
   and, with `--data`, its masters searched). Confirmed, the reference goes into that cell (where none exists it

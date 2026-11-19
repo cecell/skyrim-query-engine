@@ -317,6 +317,12 @@ std::vector<InjectedRecord> InjectedRecordsOf(const Document& d, const std::stri
 // nearest existing ancestor is a folder). Writes nothing.
 bool CanWriteOutput(const std::wstring& path, bool overwrite, const std::vector<std::wstring>& inputs, std::string* why);
 
+// The save guard every file written goes through (plugins, string tables, map documents, reports): true when a file
+// at `path` would lie in the game's folder itself (beside SkyrimSE.exe), in a game Data folder (the Data beside
+// SkyrimSE.exe and below it, or any Skyrim Special Edition\Data), past junctions and \\?\ forms.
+bool InGameFolder(const std::wstring& path);
+extern const char* const kGameFolderRefusal;  // "never writes into the game's folder ... or a game Data folder"
+
 // Corpus self-check of one plugin, read-only.
 struct SelfCheck {
     std::string refused;

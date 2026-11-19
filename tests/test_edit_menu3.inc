@@ -122,22 +122,22 @@ void TestMenuScriptAnswersOnly() {
     const int x = MenuNumber(in, "World.esp:000812", "DATA.pos_x");
     const std::wstring args = L"edit " + Q(in) + L" --form World.esp:000812";
     // A question followed by a /command: the script stops (exit 1), naming --keep-going; nothing saved.
-    MenuRun r = RunMenu(args, Line(x) + "9000\n/save " + Line(out) + "/exit\n");
+    MenuRun r = RunMenu(args, Line(x) + "-5000\n/save " + Line(out) + "/exit\n");
     CHECK(r.code == 1 && Has(r.err, "does not answer") && Has(r.err, "--keep-going") && !std::filesystem::exists(out));
     // Kept answers don't count in a script: with "cell_crossing" kept as yes, the script is still asked.
     const auto state = TestTemp() / L"dbq_state";
     WriteBytes(state / L"edit_settings.json", Bytes{'{', '"', 'a', 'n', 's', 'w', 'e', 'r', 's', '"', ':', '{', '"', 'c', 'e', 'l', 'l', '_', 'c', 'r', 'o', 's',
                                                     's', 'i', 'n', 'g', '"', ':', '"', 'y', 'e', 's', '"', '}', '}'});
-    r = RunMenu(args, Line(x) + "9000\ncell_crossing 1\nunknown_area 1\n/save " + Line(out) + "/exit\n");
+    r = RunMenu(args, Line(x) + "-5000\ncell_crossing 1\nunknown_area 1\n/save " + Line(out) + "/exit\n");
     CHECK(r.code == 0 && Has(r.out, "? cell_crossing") && std::filesystem::exists(out));
     // --confirm answers up front.
     const auto out2 = temp / L"Out2.esp";
-    r = RunMenu(args + L" --confirm \"cell_crossing, unknown_area\"", Line(x) + "9000\n/save " + Line(out2) + "/exit\n");
+    r = RunMenu(args + L" --confirm \"cell_crossing, unknown_area\"", Line(x) + "-5000\n/save " + Line(out2) + "/exit\n");
     CHECK(r.code == 0 && !Has(r.out, "? cell_crossing") && Has(r.out, "cell_crossing: yes (--confirm)") && std::filesystem::exists(out2));
     WriteBytes(state / L"edit_settings.json", Bytes{'{', '}'});
     // The stop leaves the session's ops in the state folder.
     const int level = MenuNumber(in, "World.esp:000812", "DATA.pos_z");
-    r = RunMenu(args + L" --script", Line(level) + "5\n" + Line(x) + "9000\n/exit\n");
+    r = RunMenu(args + L" --script", Line(level) + "5\n" + Line(x) + "-5000\n/exit\n");
     CHECK(r.code == 1 && Has(r.err, "edit_recovery_ops.json") && std::filesystem::exists(state / L"edit_recovery_ops.json"));
 }
 
