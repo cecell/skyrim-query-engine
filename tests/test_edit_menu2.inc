@@ -23,7 +23,8 @@ void TestMoveNothingNotAsked() {
     // A plugin whose own reference already lies outside its cell (forced there): ops that change FormIDs move nothing.
     auto outside = [] {
         Fixture f(CrossingPlugin());
-        f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000812","field":"DATA.pos_x","value":5000.0,"force":true})"));
+        // 9000 lies in (2, 0), where no cell is: it stays in its cell (0, 0), outside it.
+        f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000812","field":"DATA.pos_x","value":9000.0,"force":true})"));
         return f.Out();
     };
     const Bytes out = outside();
@@ -133,9 +134,9 @@ void TestMenuScriptStops() {
     const auto world = temp / L"World.esp";
     WriteBytes(world, CrossingPlugin());
     const int x = MenuNumber(world, "World.esp:000812", "DATA.pos_x");
-    r = RunMenu(L"edit " + Q(world) + L" --form World.esp:000812", Line(x) + "5000\n1\n/exit\n");
+    r = RunMenu(L"edit " + Q(world) + L" --form World.esp:000812", Line(x) + "-5000\n1\n/exit\n");
     CHECK(r.code == 1 && Has(r.err, "cell_crossing") && Has(r.err, "does not answer"));
-    r = RunMenu(L"edit " + Q(world) + L" --form World.esp:000812", Line(x) + "5000\ncell_crossing 3\n/diff\n/exit\n");
+    r = RunMenu(L"edit " + Q(world) + L" --form World.esp:000812", Line(x) + "-5000\ncell_crossing 3\n/diff\n/exit\n");
     CHECK(r.code == 0 && Has(r.out, "no changes"));
     // A UTF-8 BOM before the first line (Notepad) is passed by.
     const auto out2 = temp / L"Out2.esp";
@@ -174,14 +175,14 @@ void TestMenuGuardsAndState() {
     const auto world = temp / L"World.esp";
     WriteBytes(world, CrossingPlugin());
     const int x = MenuNumber(world, "World.esp:000812", "DATA.pos_x");
-    r = RunMenu(L"edit " + Q(world) + L" --form World.esp:000812", Line(x) + "5000\ncell_crossing 4\n/exit\n");
+    r = RunMenu(L"edit " + Q(world) + L" --form World.esp:000812", Line(x) + "-5000\ncell_crossing 4\n/exit\n");
     CHECK(r.code == 0 && std::filesystem::exists(state / L"edit_settings.json") && std::filesystem::exists(state / L"edit_history.jsonl"));
     WriteBytes(state / L"edit_settings.json", Bytes{'{', '"', 'o', '"', ':', '1', ',', '"', 'a', 'n', 's', 'w', 'e', 'r', 's', '"', ':', '{', '}', '}'});
-    r = RunMenu(L"edit " + Q(world) + L" --form World.esp:000812", Line(x) + "5000\ncell_crossing 2\nunknown_area 3\n/exit\n");
+    r = RunMenu(L"edit " + Q(world) + L" --form World.esp:000812", Line(x) + "-5000\ncell_crossing 2\nunknown_area 3\n/exit\n");
     Bytes sb = ReadBytes(state / L"edit_settings.json");
     CHECK(Has(std::string(sb.begin(), sb.end()), "\"o\":1") && Has(std::string(sb.begin(), sb.end()), "\"cell_crossing\":\"yes\""));
-    // A kept yes does not say "written" before the next question is answered (here: no).
-    r = RunMenu(L"edit " + Q(world) + L" --form World.esp:000812", Line(x) + "5000\nunknown_area 3\n/diff\n/exit\n");
+    // A kept yes (a person; a script ignores kept answers) does not say "written" before the next question is answered.
+    r = RunPerson(L"edit " + Q(world) + L" --form World.esp:000812", Line(x) + "-5000\n3\n\n/diff\n/exit\n");
     CHECK(r.code == 0 && !Has(r.out, "written (your saved answer") && Has(r.out, "cell_crossing: yes (your saved answer") && Has(r.out, "no changes"));
     SetFileAttributesW((state / L"edit_settings.json").c_str(), FILE_ATTRIBUTE_READONLY);
     r = RunMenu(L"edit " + Q(world) + L" --form World.esp:000812", "/prompts reset\n/prompts\n/exit\n");

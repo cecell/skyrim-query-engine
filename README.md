@@ -519,12 +519,13 @@ in `src/edit/ops.h`, with undo, redo and structured results).
 - **`move-ref`** moves a placed reference to another cell: one named (`"cell"`), or the one holding a new position
   (`"position":[x,y,z]`, in the reference's world or `"world"`). FormID and fields stay, block and sub-block groups
   are made, emptied ones go; a master's cell is copied first. A persistent reference in a world stays in the
-  persistent cell. Any other op that leaves an exterior reference at a position in another cell (`floor(v / 4096)`, the rule
-  `move-ref` places by: a `set` of `DATA.pos_x` / `pos_y`, several values, raw bytes, `add-sub` DATA, `add-record`)
-  is refused with the question `cell_crossing`, naming the destination cell, its grid and its world, or saying no
-  cell exists there; then `unknown_area` when that cell has no land (a city world's parent's land counts). The op
-  passes with `"confirm":["cell_crossing","unknown_area"]` (`--confirm cell_crossing,unknown_area`), or `force`.
-  References in a world's persistent cell and interior references are exempt.
+  persistent cell. Any other op that moves a temporary exterior reference into another cell (`floor(v / 4096)`, the
+  rule `move-ref` places by: a `set` of `DATA.pos_x` / `pos_y`, several values, raw bytes, `add-sub` DATA,
+  `add-record`) puts it into the cell its new position lies in, as the Creation Kit does, with a note; 2 or more
+  cells away it first asks `cell_crossing`, naming the destination cell, its grid and its world, or saying no cell
+  exists there. A position in no cell with land asks `unknown_area` (a city world's parent's land counts), for
+  persistent references too. The op passes with `"confirm":["cell_crossing","unknown_area"]` (`--confirm
+  cell_crossing,unknown_area`), or `force`. Interior references are exempt.
 - **Conditions:** `add-condition` builds a condition with its `CIS1` / `CIS2` in one op, in the list it names (the
   conditions after a stage's `QSDT`, an objective target's `QSTA`, a perk entry's `PRKC`, a package branch's `CITC`,
   after or before `NEXT`...), at any place in it; `move-condition` reorders a list. FormID parameters take the record

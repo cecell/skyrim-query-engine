@@ -190,32 +190,32 @@ std::string ConfirmOp(const char* form, const char* field, const char* value, co
 
 void TestConfirmKeys() {
     // Non-interactive: a question refuses with its kind as the code and in "confirm"; the op's "confirm" list passes
-    // it. cell_crossing first, then unknown_area (East (1, 0) has no land).
+    // it. cell_crossing first, then unknown_area (FarWest (-2, 0) has no land).
     const Bytes in = CrossingPlugin();
     {
         Fixture f(in);
-        OpResult r = f.ed->Apply(Op(ConfirmOp("Test.esp:000812", "DATA.pos_x", "5000.0", nullptr).c_str()));
-        CHECK(!r.ok && r.code == "cell_crossing" && r.confirm == "cell_crossing" && Has(r.message, "East"));
+        OpResult r = f.ed->Apply(Op(ConfirmOp("Test.esp:000812", "DATA.pos_x", "-5000.0", nullptr).c_str()));
+        CHECK(!r.ok && r.code == "cell_crossing" && r.confirm == "cell_crossing" && Has(r.message, "FarWest"));
         CHECK(Has(ResultJson(r), "\"confirm\":\"cell_crossing\""));
-        r = f.ed->Apply(Op(ConfirmOp("Test.esp:000812", "DATA.pos_x", "5000.0", R"(["cell_crossing"])").c_str()));
-        CHECK(!r.ok && r.code == "unknown_area" && r.confirm == "unknown_area" && Has(r.message, "known area of World") && Has(r.message, "(1, 0)"));
+        r = f.ed->Apply(Op(ConfirmOp("Test.esp:000812", "DATA.pos_x", "-5000.0", R"(["cell_crossing"])").c_str()));
+        CHECK(!r.ok && r.code == "unknown_area" && r.confirm == "unknown_area" && Has(r.message, "known area of World") && Has(r.message, "(-2, 0)"));
         CHECK(Same(f.Out(), in));
-        r = f.ed->Apply(Op(ConfirmOp("Test.esp:000812", "DATA.pos_x", "5000.0", R"(["cell_crossing","unknown_area"])").c_str()));
+        r = f.ed->Apply(Op(ConfirmOp("Test.esp:000812", "DATA.pos_x", "-5000.0", R"(["cell_crossing","unknown_area"])").c_str()));
         CHECK(r.ok && HasWarning(r, "confirmed"));
-        CHECK(BytesOf(f.Out(), 0x01000812, "DATA") == Floats({5000, 100, 0, 0, 0, 0}));
+        CHECK(BytesOf(f.Out(), 0x01000812, "DATA") == Floats({-5000, 100, 0, 0, 0, 0}));
     }
     {
         // One string with commas (the CLI's --confirm a,b); an unknown kind is bad_op; force still passes both.
         Fixture f(in);
-        CHECK(f.ed->Apply(Op(ConfirmOp("Test.esp:000812", "DATA.pos_x", "5000.0", R"("cell_crossing,unknown_area")").c_str())).ok);
+        CHECK(f.ed->Apply(Op(ConfirmOp("Test.esp:000812", "DATA.pos_x", "-5000.0", R"("cell_crossing,unknown_area")").c_str())).ok);
         OpResult r = f.ed->Apply(Op(ConfirmOp("Test.esp:000812", "DATA.pos_x", "100.0", R"(["cell_crosing"])").c_str()));
         CHECK(!r.ok && r.code == "bad_op" && Has(r.message, "cell_crossing"));
         Fixture g(in);
-        r = g.ed->Apply(Op(SetOp("Test.esp:000812", "DATA.pos_x", "5000.0", true).c_str()));
-        CHECK(r.ok && HasWarning(r, "East") && HasWarning(r, "known area"));
+        r = g.ed->Apply(Op(SetOp("Test.esp:000812", "DATA.pos_x", "-5000.0", true).c_str()));
+        CHECK(r.ok && HasWarning(r, "FarWest") && HasWarning(r, "known area"));
         // The whole subrecord as bytes asks the same questions.
         Fixture h(in);
-        const std::string raw = std::string(R"({"op":"set","form":"Test.esp:000812","field":"DATA","raw":"00409C450000C842)") + std::string(32, '0') + "\"";
+        const std::string raw = std::string(R"({"op":"set","form":"Test.esp:000812","field":"DATA","raw":"00409CC50000C842)") + std::string(32, '0') + "\"";
         r = h.ed->Apply(Op((raw + "}").c_str()));
         CHECK(!r.ok && r.confirm == "cell_crossing");
         r = h.ed->Apply(Op((raw + R"(,"confirm":["cell_crossing"]})").c_str()));
@@ -238,7 +238,7 @@ void TestConfirmKeys() {
         // The CLI: --confirm.
         auto temp = MenuTemp(L"confirm_cli");
         WriteBytes(temp / L"World.esp", CrossingPlugin());
-        const std::wstring base = L"set " + Q(temp / L"World.esp") + L" --form World.esp:000812 --field DATA.pos_x --value 5000 --dry-run";
+        const std::wstring base = L"set " + Q(temp / L"World.esp") + L" --form World.esp:000812 --field DATA.pos_x --value -5000 --dry-run";
         Value v = RunJson(base);
         CHECK(!OkOf(v) && ListJson(v).find("\"confirm\":\"cell_crossing\"") != std::string::npos);
         v = RunJson(base + L" --confirm cell_crossing,unknown_area");
@@ -254,12 +254,12 @@ void TestPlacementPaths() {
     // Every path that writes a reference's position is judged on the final position.
     const Bytes in = CrossingPlugin();
     {
-        // M1: raw:<hex> on one value (5000.0f = 0x459C4000).
+        // M1: raw:<hex> on one value (-5000.0f = 0xC59C4000: 2 cells away).
         Fixture f(in);
-        OpResult r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000812","field":"DATA.pos_x","value":"raw:00409C45"})"));
-        CHECK(!r.ok && r.code == "cell_crossing" && Has(r.message, "East"));
+        OpResult r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000812","field":"DATA.pos_x","value":"raw:00409CC5"})"));
+        CHECK(!r.ok && r.code == "cell_crossing" && Has(r.message, "FarWest"));
         CHECK(Same(f.Out(), in));
-        CHECK(f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000812","field":"DATA.pos_x","value":"raw:00409C45","confirm":["cell_crossing","unknown_area"]})")).ok);
+        CHECK(f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000812","field":"DATA.pos_x","value":"raw:00409CC5","confirm":["cell_crossing","unknown_area"]})")).ok);
     }
     {
         // L1: a several-value set is judged once, on where it ends: a reference outside its cell (forced there) comes
@@ -277,29 +277,29 @@ void TestPlacementPaths() {
         // L2: remove-sub DATA, then add-sub DATA: raw bytes or values, judged on what is given.
         Fixture f(in);
         CHECK(f.ed->Apply(Op(R"({"op":"remove-sub","form":"Test.esp:000812","sig":"DATA"})")).ok);
-        const std::string raw = std::string(R"({"op":"add-sub","form":"Test.esp:000812","sig":"DATA","raw":"00409C450000C842)") + std::string(32, '0') + "\"}";
+        const std::string raw = std::string(R"({"op":"add-sub","form":"Test.esp:000812","sig":"DATA","raw":"00409CC50000C842)") + std::string(32, '0') + "\"}";
         OpResult r = f.ed->Apply(Op(raw.c_str()));
         CHECK(!r.ok && r.code == "cell_crossing");
-        r = f.ed->Apply(Op(R"({"op":"add-sub","form":"Test.esp:000812","sig":"DATA","value":{"pos_x":5000.0,"pos_y":100.0}})"));
+        r = f.ed->Apply(Op(R"({"op":"add-sub","form":"Test.esp:000812","sig":"DATA","value":{"pos_x":-5000.0,"pos_y":100.0}})"));
         CHECK(!r.ok && r.code == "cell_crossing");
         r = f.ed->Apply(Op(R"({"op":"add-sub","form":"Test.esp:000812","sig":"DATA","value":{"pos_x":300.0,"pos_y":100.0}})"));
         CHECK(r.ok);
     }
     {
         // L2: add-record of a reference in an exterior cell: with a position in another cell, or none (it lies at
-        // (0, 0)): cell (1, 0) East is not (0, 0).
+        // (0, 0)): FarWest (-2, 0) is 2 cells from (0, 0).
         Fixture f(in);
-        const std::string away = std::string(R"({"op":"add-record","type":"REFR","parent":"Test.esp:000814","subs":[{"sig":"NAME","raw":"000F0000"},{"sig":"DATA","raw":"0000C8420000C842)") + std::string(32, '0') + "\"}]}";
+        const std::string away = std::string(R"({"op":"add-record","type":"REFR","parent":"Test.esp:00081A","subs":[{"sig":"NAME","raw":"000F0000"},{"sig":"DATA","raw":"0000C8420000C842)") + std::string(32, '0') + "\"}]}";
         OpResult r = f.ed->Apply(Op(away.c_str()));
         CHECK(!r.ok && r.code == "cell_crossing" && Has(r.message, "(0, 0)"));
-        r = f.ed->Apply(Op(R"({"op":"add-record","type":"REFR","parent":"Test.esp:000814","subs":[{"sig":"NAME","raw":"000F0000"}]})"));
+        r = f.ed->Apply(Op(R"({"op":"add-record","type":"REFR","parent":"Test.esp:00081A","subs":[{"sig":"NAME","raw":"000F0000"}]})"));
         CHECK(!r.ok && r.code == "cell_crossing");
         CHECK(Same(f.Out(), in));
         // Inside its cell (4196, 100), but East has no land: unknown_area. An ACHR without DATA: cell_crossing.
         const std::string inside = std::string(R"({"op":"add-record","type":"REFR","parent":"Test.esp:000814","subs":[{"sig":"NAME","raw":"000F0000"},{"sig":"DATA","raw":"002083450000C842)") + std::string(32, '0') + "\"}]}";
         r = f.ed->Apply(Op(inside.c_str()));
         CHECK(!r.ok && r.confirm == "unknown_area");  // East has no land
-        r = f.ed->Apply(Op(R"({"op":"add-record","type":"ACHR","parent":"Test.esp:000814","subs":[{"sig":"NAME","raw":"070D0100"}]})"));
+        r = f.ed->Apply(Op(R"({"op":"add-record","type":"ACHR","parent":"Test.esp:00081A","subs":[{"sig":"NAME","raw":"070D0100"}]})"));
         CHECK(!r.ok && r.code == "cell_crossing");
         // In an interior cell or the persistent cell: any position.
         CHECK(f.ed->Apply(Op(R"({"op":"add-record","type":"REFR","parent":"Test.esp:000801","subs":[{"sig":"NAME","raw":"000F0000"}]})")).ok);
@@ -314,20 +314,20 @@ void TestMenuCellCrossing() {
     CHECK(n > 0);
     const std::wstring args = L"edit " + Q(in) + L" --form World.esp:000812";
     // 3 (No): nothing written; the value prompt again.
-    MenuRun r = RunPerson(args, Line(n) + "5000\n3\n\n/diff\n/exit\n");
+    MenuRun r = RunPerson(args, Line(n) + "-5000\n3\n\n/diff\n/exit\n");
     CHECK(r.code == 0);
     // The hint: the cell's x range.
     CHECK(Has(r.out, "0 <= x <= 4095.99"));
     // The question names the destination cell, its grid and world, and offers the four answers.
-    CHECK(Has(r.out, "? cell_crossing") && Has(r.out, "East") && Has(r.out, "(1, 0)") && Has(r.out, "World"));
+    CHECK(Has(r.out, "? cell_crossing") && Has(r.out, "FarWest") && Has(r.out, "(-2, 0)") && Has(r.out, "World"));
     CHECK(Has(r.out, "1  Yes") && Has(r.out, "2  Yes and don't show this again") && Has(r.out, "3  No") && Has(r.out, "4  No and don't show this again"));
     CHECK(Has(r.out, "no changes"));
     CHECK(!Has(r.out, "? unknown_area"));
     // 1 (Yes) to both questions: written; /ops carries the confirm.
     const auto out = temp / L"Out.esp", ops = temp / L"ops.json";
-    r = RunPerson(args, Line(n) + "5000\n1\n1\n/ops " + Line(ops) + "/save " + Line(out) + "/exit\n");
+    r = RunPerson(args, Line(n) + "-5000\n1\n1\n/ops " + Line(ops) + "/save " + Line(out) + "/exit\n");
     CHECK(r.code == 0 && Has(r.out, "? unknown_area") && Has(r.out, "known area of World"));
-    CHECK(BytesOf(ReadBytes(out), 0x01000812, "DATA") == Floats({5000, 100, 0, 0, 0, 0}));
+    CHECK(BytesOf(ReadBytes(out), 0x01000812, "DATA") == Floats({-5000, 100, 0, 0, 0, 0}));
     Bytes j = ReadBytes(ops);
     CHECK(Has(std::string(j.begin(), j.end()), "\"confirm\":[\"cell_crossing\",\"unknown_area\"]"));
     // A position inside the cell asks nothing.
@@ -344,39 +344,40 @@ void TestMenuMutedAnswers() {
     const std::wstring args = L"edit " + Q(in) + L" --form World.esp:000812";
     const auto settings = TestTemp() / L"dbq_state" / L"edit_settings.json";
     // 4 (No, don't show again): not written, kept in the settings file.
-    MenuRun r = RunPerson(args, Line(n) + "5000\n4\n\n/exit\n");
+    MenuRun r = RunPerson(args, Line(n) + "-5000\n4\n\n/exit\n");
     CHECK(r.code == 0 && std::filesystem::exists(settings));
     Bytes sb = ReadBytes(settings);
     CHECK(Has(std::string(sb.begin(), sb.end()), "\"cell_crossing\":\"no\""));
     // The next run answers no silently: one dim line, no question.
-    r = RunPerson(args, Line(n) + "5000\n\n/diff\n/prompts\n/exit\n");
+    r = RunPerson(args, Line(n) + "-5000\n\n/diff\n/prompts\n/exit\n");
     CHECK(r.code == 0 && !Has(r.out, "? cell_crossing") && Has(r.out, "cell_crossing: no (your saved answer") && Has(r.out, "no changes"));
     CHECK(Has(r.out, "always no"));
     // 2 (Yes, don't show again) after a reset of that one: then answered yes silently.
     const auto out = temp / L"Out.esp";
-    r = RunPerson(args, "/prompts reset cell_crossing\n" + Line(n) + "5000\n2\n1\n/exit\n/exit\n");
+    r = RunPerson(args, "/prompts reset cell_crossing\n" + Line(n) + "-5000\n2\n1\n/exit\n/exit\n");
     CHECK(r.code == 0 && Has(r.out, "reset: cell_crossing") && Has(r.out, "? cell_crossing"));
     sb = ReadBytes(settings);
     CHECK(Has(std::string(sb.begin(), sb.end()), "\"cell_crossing\":\"yes\""));
-    r = RunPerson(args, Line(n) + "5000\n1\n/save " + Line(out) + "/prompts\n/exit\n");
+    r = RunPerson(args, Line(n) + "-5000\n1\n/save " + Line(out) + "/prompts\n/exit\n");
     CHECK(r.code == 0 && !Has(r.out, "? cell_crossing") && Has(r.out, "cell_crossing: yes (your saved answer") && Has(r.out, "? unknown_area"));
     CHECK(Has(r.out, "always yes"));
-    CHECK(BytesOf(ReadBytes(out), 0x01000812, "DATA") == Floats({5000, 100, 0, 0, 0, 0}));
+    CHECK(BytesOf(ReadBytes(out), 0x01000812, "DATA") == Floats({-5000, 100, 0, 0, 0, 0}));
     // /prompts reset (all): asked again.
-    r = RunPerson(args, "/prompts reset\n" + Line(n) + "5000\n3\n\n/exit\n");
+    r = RunPerson(args, "/prompts reset\n" + Line(n) + "-5000\n3\n\n/exit\n");
     CHECK(r.code == 0 && Has(r.out, "every question is asked again") && Has(r.out, "? cell_crossing"));
     sb = ReadBytes(settings);
     CHECK(!Has(std::string(sb.begin(), sb.end()), "cell_crossing"));
 }
 
 void TestMenuUnknownAreaChildWorld() {
-    // In the menu: a child world using its parent's land asks only cell_crossing for (1, 0), both for (2, 0).
+    // In the menu: a child world using its parent's land: (1, 0) is adjoining and has land: nothing asked; on to (2, 0),
+    // adjoining again but without land: unknown_area.
     auto temp = MenuTemp(L"menu_child");
     const auto in = temp / L"City.esp";
     WriteBytes(in, ChildWorldPlugin());
     const int n = MenuNumber(in, "City.esp:000832", "DATA.pos_x");
     CHECK(n > 0);
-    MenuRun r = RunPerson(L"edit " + Q(in) + L" --form City.esp:000832", Line(n) + "5000\n1\n" + Line(n) + "9000\n1\n3\n\n/exit\n/exit\n");
+    MenuRun r = RunPerson(L"edit " + Q(in) + L" --form City.esp:000832", Line(n) + "5000\n" + Line(n) + "9000\n3\n\n/exit\n/exit\n");
     CHECK(r.code == 0);
     const size_t second = r.out.find("value> 9000");
     const size_t ask = r.out.find("? unknown_area");
@@ -439,7 +440,7 @@ void TestMenuSaveRefusals() {
                         Line(n) + "5\n/save " + Line(inData) + "/save " + Line(inSub) + "/save " + Line(in) + "/save\n/save " + Line(ok) + "/exit\n");
     CHECK(r.code == 0);
     CHECK(!std::filesystem::exists(inData) && !std::filesystem::exists(inSub));
-    CHECK(Has(r.out, "game Data folder"));
+    CHECK(Has(r.out, "Data folder"));
     CHECK(Has(r.out, "--overwrite"));
     CHECK(ReadBytes(in) == original);
     CHECK(std::filesystem::exists(ok));

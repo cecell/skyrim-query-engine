@@ -22,7 +22,9 @@ skqeedit ops                                                       every op with
 - A refusal that is a question carries `"confirm": KIND`: the same op with `"confirm": ["KIND", ..]` (CLI:
   `--confirm KIND[,KIND]`) is written, with a warning. Kinds: `cell_crossing`, `unknown_area` (below). An unknown
   kind is `bad_op`.
-- Never writes into a `Skyrim Special Edition\Data` folder and never replaces its input.
+- Never writes into a game's Data folder (any `Skyrim Special Edition\Data`, or the `Data` beside `SkyrimSE.exe`, and
+  below it) or into the game's folder itself (beside `SkyrimSE.exe`; its other subfolders, such as an MO2 instance,
+  are fine), and never replaces its input.
 
 ## Ops
 
@@ -83,20 +85,25 @@ A value's spec carries the rules that apply to it (`describe` lists them). An `e
 its id as the code; `force` writes it with a warning. A rule marked `"confirm": true` is a question: the op passes
 when its `confirm` list names the rule (`force` passes it too).
 
-The two position questions judge every placed reference (REFR, ACHR, PGRE, ...) of an exterior grid cell that an op
-moves, on its final position, whatever wrote it: `set` of one value, several or `raw:` bytes, `add-sub` /
-`remove-sub` of DATA, `add-record` (a reference without DATA lies at (0, 0)), `move-ref` (a cell without a position
-too), a bulk `set --type`. Moved means: its position or its cell changed, or the op made it. Deleted records and ops
-that only change FormIDs (renumber, compact-light, change-formid, apply-map) are never asked. The cell is
-`floor(v / 4096)` on each axis (-1.0 is cell -1, 4096.0 is cell 1), the rule `move-ref` places by. References in a
-world's persistent cell and interior references are exempt; a reference already outside its cell may move within
-the grid it lies in (a warning).
+The two position questions judge every placed reference (REFR, ACHR, PGRE, ...) of a world that an op moves, on its
+final position, whatever wrote it: `set` of one value, several or `raw:` bytes, `add-sub` / `remove-sub` of DATA,
+`add-record` (a reference without DATA lies at (0, 0)), `move-ref` (a cell without a position too), `set-flags`
+regrouping, a bulk `set --type`. Moved means: its position or its cell changed, or the op made it; a reference that
+leaves the persistent cell is compared with its copy in the input, not with where it was while persistent. Deleted
+records and ops that only change FormIDs (renumber, compact-light, change-formid, apply-map) are never asked. The cell
+is `floor(v / 4096)` on each axis (-1.0 is cell -1, 4096.0 is cell 1), the rule `move-ref` places by. Interior
+references are exempt.
 
-- `cell_crossing`: the position lies in another cell. The message names it (editor ID, else
-  `Owner.esm:XXXXXX`), its grid and world, or says no cell exists there (this plugin and, with `--data`, its
-  masters searched). To move a reference to another cell, `move-ref` is the op.
-- `unknown_area`: the position lies in no cell with land (for a reference that only moved within its cell, its own
-  cell is not judged): no cell there, or one without LAND
+- A temporary reference moved into an adjoining cell (max(|dx|, |dy|) = 1, diagonals too) is not asked: it goes into
+  the cell its position lies in, as `move-ref` places it (an override of a master's cell is made), with a note
+  (`notes` in the result). The Creation Kit keeps every temporary reference in the cell of its position.
+- `cell_crossing`: a temporary reference's position lies 2 or more cells from where it lay. The message names the
+  destination (editor ID, else `Owner.esm:XXXXXX`), its grid and world, or says no cell exists there (this plugin
+  and, with `--data`, its masters searched). Confirmed, the reference goes into that cell (where none exists it
+  stays, with a warning). `move-ref` given a cell whose grid does not hold the position asks it too. Never asked for
+  a persistent reference (it may lie anywhere in its world).
+- `unknown_area`: the position lies in no cell with land (not asked for a move within the reference's own cell),
+  for temporary and persistent references alike: no cell there, or one without LAND
   (here or in any master). A world whose PNAM has Use Land Data (the city worlds) shows its parent's land: the
   parent world's cell at the same grid counts. Asked after `cell_crossing`.
 
@@ -108,7 +115,7 @@ the grid it lies in (a warning).
 | `bad_value` | the value does not fit the field's kind or range (the message says what it takes) |
 | `bad_field` / `not_found` / `ambiguous_field` | no such field or form; a field that occurs several times needs `SIG[n]` |
 | `wrong_type` / `form_missing` / `index_past_masters` | a FormID of the wrong type, of a missing form, or of no master |
-| `cell_crossing` | a question: a reference's new position is in another cell (`confirm`, or `move-ref`) |
+| `cell_crossing` | a question: a temporary reference's new position is 2 or more cells away (`confirm`, or `move-ref`) |
 | `unknown_area` | a question: a reference's new position is in no cell with land (`confirm`) |
 | `cell_placement` | a CELL edit that disagrees with where the cell sits |
 | `layout_dependency` / `readback` | the write would change how later values decode, or does not read back as asked |

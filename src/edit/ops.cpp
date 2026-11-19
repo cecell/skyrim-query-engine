@@ -2531,20 +2531,9 @@ struct Editor::Impl {
 
     static std::string GridText(int32_t x, int32_t y) { return "(" + std::to_string(x) + ", " + std::to_string(y) + ")"; }
 
-    // A reference of an exterior grid cell moved from (ox, oy) to (nx, ny) by a field edit: true when it stays in its
-    // cell's grid (floor(v / 4096), as move-ref places), or stays in the grid it already lay in outside its cell (a
-    // warning). Else false, with *why naming where it would go: the cell's editor ID (else its FormID), its grid and
-    // its world, or that no cell exists there (this plugin and its masters searched).
-    bool StaysInCell(const Path& refPath, float ox, float oy, float nx, float ny, const std::string& formText, std::string* why) {
-        int32_t cx = 0, cy = 0;
-        uint32_t world = 0;
-        if (!RefGridCell(refPath, &cx, &cy, &world)) return true;
-        const int32_t gx = GridAt(nx), gy = GridAt(ny);
-        if (gx == cx && gy == cy) return true;
-        if (gx == GridAt(ox) && gy == GridAt(oy)) {
-            Warn(formText + " lies outside its cell " + GridText(cx, cy) + " already, in grid " + GridText(gx, gy));
-            return true;
-        }
+    // Where a grid of a world is, for a refusal: "this would move the reference into cell <editor ID, else FormID>
+    // (x, y) of <world>", or that no cell exists there (this plugin and its masters searched).
+    std::string DestinationText(uint32_t world, int32_t gx, int32_t gy, int32_t cx, int32_t cy, const std::string& formText) {
         const std::string worldName = NameOf(world);
         Path p;
         uint32_t cell = 0;
@@ -2556,16 +2545,13 @@ struct Editor::Impl {
             MasterHit hit;
             found = GridCellInMasters(world, gx, gy, &hit, &cell);
         }
-        if (found > 0) {
-            *why = "this would move the reference into cell " + NameOf(cell) + " " + GridText(gx, gy) + " of " + worldName;
-        } else if (found < 0) {
+        if (found > 0) return "this would move the reference into cell " + NameOf(cell) + " " + GridText(gx, gy) + " of " + worldName;
+        if (found < 0) {
             Warn(formText + ": the masters' files were not found (give --data), so the cell at " + GridText(gx, gy) + " could not be named");
-            *why = "this would move the reference out of its cell " + GridText(cx, cy) + " into the cell at " + GridText(gx, gy) + " of " + worldName +
+            return "this would move the reference out of its cell " + GridText(cx, cy) + " into the cell at " + GridText(gx, gy) + " of " + worldName +
                    " (not named: the masters' files were not found)";
-        } else {
-            *why = "no cell exists at " + GridText(gx, gy) + " in " + worldName + ": the reference would leave its cell " + GridText(cx, cy);
         }
-        return false;
+        return "no cell exists at " + GridText(gx, gy) + " in " + worldName + ": the reference would leave its cell " + GridText(cx, cy);
     }
 
     // DATA.pos_x / pos_y of a placed reference in an exterior grid cell: the cell_crossing rule.
@@ -2573,7 +2559,16 @@ struct Editor::Impl {
         if (!IsPlacedType(rt) || sigText != "DATA" || (path != "pos_x" && path != "pos_y")) return;
         int32_t cx = 0, cy = 0;
         uint32_t world = 0;
-        if (!RefGridCell(recPath, &cx, &cy, &world)) return;
+        LeafRule u;
+        u.id = "unknown_area";
+        u.severity = "error";
+        u.confirm = true;
+        u.summary = "its new position must lie in a cell with land (the parent world's where the world uses the parent's land)";
+        if (!RefGridCell(recPath, &cx, &cy, &world)) {
+            Path cell;
+            if (CellOfChild(recPath, &cell) && KindOfCell(cell) == CellKind::Persistent) s->rules.push_back(std::move(u));  // anywhere, on land
+            return;
+        }
         const bool isX = path == "pos_x";
         const int32_t c = isX ? cx : cy;
         LeafRule r;
@@ -2584,28 +2579,31 @@ struct Editor::Impl {
         // As float32 values, the type the position is stored in: the upper end is the last float below the next
         // cell's edge (143359.999 is stored as 143360.0 and is in the next cell).
         const double upper = static_cast<double>(std::nextafter(static_cast<float>((c + 1) * 4096.0), -std::numeric_limits<float>::infinity()));
-        r.summary = std::string("stays in its cell ") + GridText(cx, cy) + ": " + NumberText(c * 4096.0, false) + " <= " + (isX ? "x" : "y") +
-                    " <= " + NumberText(upper, false) + "; another cell: move-ref";
+        r.summary = std::string("its cell ") + GridText(cx, cy) + ": " + NumberText(c * 4096.0, false) + " <= " + (isX ? "x" : "y") +
+                    " <= " + NumberText(upper, false) + "; into an adjoining cell: moved there; 2 or more cells away: asks";
         // Judged on the reference's final position after the op (CheckPlacedRefs), whatever path wrote it.
         s->rules.push_back(std::move(r));
-        LeafRule u;
-        u.id = "unknown_area";
-        u.severity = "error";
-        u.confirm = true;
-        u.summary = "another cell must have land (its own, or the parent world's where the world uses the parent's land)";
         s->rules.push_back(std::move(u));
     }
 
-    // Every placed reference an op wrote in an exterior grid cell is judged once on its final position, whatever wrote
-    // it (set of one value, several or raw bytes, add-sub / remove-sub, add-record, move-ref, a bulk set), when it moved:
-    // its position or its cell changed, or the op made it. A reference is the same record by FormID; ops that change
-    // FormIDs (renumber, compact-light, change-formid, apply-map) move nothing and are not judged. A deleted record is
-    // passed by. A reference with no old copy is judged only when the op makes references (add-record, copy-as-new,
-    // duplicate, copy-as-override; an override of a master's reference is compared with the master's copy when its
-    // file can be read). Without DATA a reference lies at (0, 0).
-    //   cell_crossing: the position lies outside the grid of its cell (after a cell change: of its new cell).
-    //   unknown_area: the position lies in no cell with land; for a reference that is new or changed cell, its own
-    //                 cell's grid is judged too.
+    // Every placed reference of a world (not interior) an op moved is judged once on its final position, whatever wrote
+    // it (set of one value, several or raw bytes, add-sub / remove-sub, add-record, move-ref, set-flags regrouping, a
+    // bulk set). Moved: its position or its cell changed, or the op made it. A reference is the same record by FormID;
+    // ops that change FormIDs (renumber, compact-light, change-formid, apply-map) move nothing and are not judged. A
+    // deleted record is passed by. A reference with no old copy is judged only when the op makes references
+    // (add-record, copy-as-new, duplicate, copy-as-override; an override new to the plugin is compared with the
+    // master's copy). A reference that leaves the world's persistent cell for the grid is judged against the session's
+    // base (its copy in the input, else as new), not against where it was while persistent. Without DATA a reference
+    // lies at (0, 0).
+    //   A temporary reference (grid cell):
+    //     cell_crossing: its position lies 2 or more cells (max of |dx|, |dy|) from where it lay (a new one: from its
+    //       cell); back into its own cell (unchanged) is never asked. An adjoining cell, diagonals too, is no surprise and is not
+    //       asked. After a position edit it goes into the cell its position lies in, as move-ref places it (the
+    //       Creation Kit keeps every temporary reference in the cell of its position), with a note. move-ref given a
+    //       cell whose grid does not hold the position: cell_crossing (the reference is not re-homed).
+    //     unknown_area: its position lies in no cell with land, unless it moved within its own cell.
+    //   A persistent reference (the world's persistent cell): no cell_crossing (it may lie anywhere in its world);
+    //     unknown_area when its position has no land.
     // Both are questions (Confirm). Only the changed parts of the tree are walked (nodes are shared between the trees).
     bool CheckPlacedRefs(const NodePtr& before, const std::string& opName, bool force) {
         const Node* oldRoot = before.get();
@@ -2619,6 +2617,13 @@ struct Editor::Impl {
             uint32_t cell, oldCell;  // the CELL whose children group holds it (0: none)
         };
         std::vector<Cand> cands;
+        struct Rehome {
+            uint32_t form;
+            float pos[3];
+            uint32_t world;
+            int32_t gx, gy;
+        };
+        std::vector<Rehome> rehome;
         Path at;
         std::function<void(const Node&, const Node*, uint32_t, uint32_t)> walk = [&](const Node& n, const Node* o, uint32_t cell, uint32_t oldCell) {
             for (uint32_t i = 0; i < n.children.size(); ++i) {
@@ -2638,27 +2643,45 @@ struct Editor::Impl {
         };
         walk(doc.root(), oldRoot, 0, 0);
         if (cands.empty()) return true;
-        // The old copies the parallel walk did not line up (the tree's shape changed): by FormID, with their cell.
-        std::unordered_map<uint32_t, std::pair<const Node*, uint32_t>> olds;
-        for (const Cand& c : cands)
-            if (!c.old) olds[c.node->formId()] = {nullptr, 0};
-        if (!olds.empty()) {
+        // Copies by FormID in a tree, with the CELL of their children group.
+        auto copiesIn = [&](const Node& root, const std::vector<uint32_t>& ids) {
+            std::unordered_map<uint32_t, std::pair<const Node*, uint32_t>> found;
+            for (uint32_t id : ids) found[id] = {nullptr, 0};
             std::function<void(const Node&, uint32_t)> find = [&](const Node& n, uint32_t cell) {
                 for (const auto& ch : n.children) {
                     if (ch->isGroup) {
                         find(*ch, ch->groupType() == 6 ? ch->groupLabel() : cell);
-                    } else if (auto it = olds.find(ch->formId()); it != olds.end() && !it->second.first && IsPlacedType(SigText(ch->sig()))) {
+                    } else if (auto it = found.find(ch->formId()); it != found.end() && !it->second.first && IsPlacedType(SigText(ch->sig()))) {
                         it->second = {ch.get(), cell};
                     }
                 }
             };
-            find(*oldRoot, 0);
-        }
+            if (!ids.empty()) find(root, 0);
+            return found;
+        };
+        auto isPersistentCell = [&](uint32_t cell) {
+            const auto* f = cell ? doc.Find(cell) : nullptr;
+            return f && !f->empty() && KindOfCell((*f)[0]) == CellKind::Persistent;
+        };
+        std::vector<uint32_t> lost;  // not lined up by the parallel walk
+        for (const Cand& c : cands)
+            if (!c.old) lost.push_back(c.node->formId());
+        auto olds = copiesIn(*oldRoot, lost);
+        std::vector<uint32_t> fromPersistent;  // left the persistent cell for the grid: judged against the input's copy
         for (Cand& c : cands) {
             if (!c.old) {
                 c.old = olds[c.node->formId()].first;
                 c.oldCell = olds[c.node->formId()].second;
             }
+            if (c.old && c.oldCell != c.cell && isPersistentCell(c.oldCell) && !isPersistentCell(c.cell)) fromPersistent.push_back(c.node->formId());
+        }
+        auto base = copiesIn(*e.original_, fromPersistent);
+        for (Cand& c : cands) {
+            Path cellPath;
+            if (!CellOfChild(c.path, &cellPath)) continue;
+            uint32_t world = 0;
+            const CellKind kind = KindOfCell(cellPath, &world);
+            if (kind != CellKind::Grid && kind != CellKind::Persistent) continue;
             float now[3] = {0, 0, 0};
             PositionOf(*c.node, now);
             float was[3] = {0, 0, 0};
@@ -2668,51 +2691,93 @@ struct Editor::Impl {
                 known = true;
                 wasCell = c.oldCell;
                 PositionOf(*c.old, was);
+                if (base.count(c.node->formId())) {
+                    // Out of the persistent cell: where it lay in the input; a reference persistent there too is new
+                    // to the grid.
+                    const auto& b = base[c.node->formId()];
+                    known = b.first && !isPersistentCell(b.second);
+                    if (known) {
+                        wasCell = b.second;
+                        was[0] = was[1] = was[2] = 0;
+                        PositionOf(*b.first, was);
+                    }
+                }
             } else if (!makes) {
                 continue;  // no old copy, and the op makes no references: nothing of it moved
             } else if (c.node->formId() >> 24 < SelfIndex()) {
-                // An override new to this plugin: where the master has it (when its file can be read), in the same cell.
                 MasterHit hit;
                 if (FindInMasters(c.node->formId(), &hit) == 1) {
                     known = true;
                     PositionOf(*hit.d->At(hit.path), was);
                 }
             }
-            bool cellChanged = known && wasCell != c.cell;
-            if (cellChanged && was[0] == now[0] && was[1] == now[1]) {
-                // From the world's persistent cell into the grid at the same position (set-flags clearing Persistent
-                // regroups it): it does not move in the world.
-                const auto* f = doc.Find(wasCell);
-                if (f && !f->empty() && KindOfCell((*f)[0]) == CellKind::Persistent) cellChanged = false;
-            }
+            const bool cellChanged = known && wasCell != c.cell;
             if (known && !cellChanged && was[0] == now[0] && was[1] == now[1]) continue;
-            int32_t cx = 0, cy = 0;
-            uint32_t world = 0;
-            if (!RefGridCell(c.path, &cx, &cy, &world)) continue;
-            if (!known) {
-                // A new reference: from the middle of its cell, so only its own grid is "where it lay".
-                was[0] = static_cast<float>(cx * 4096.0 + 2048.0);
-                was[1] = static_cast<float>(cy * 4096.0 + 2048.0);
-            }
             const std::string formText = FormKey(c.node->formId());
+            const int32_t gx = GridAt(now[0]), gy = GridAt(now[1]);
             std::string why;
-            if (cellChanged) {
-                const int32_t gx = GridAt(now[0]), gy = GridAt(now[1]);
-                if ((gx != cx || gy != cy) &&
+            if (kind == CellKind::Persistent) {
+                // Anywhere in its world; asked only when its position changed (or it is new) and has no land.
+                if (known && was[0] == now[0] && was[1] == now[1]) continue;
+                if (!LandAt(world, gx, gy, formText, &why) && !Confirm("unknown_area", formText + " position: " + why, force)) return false;
+                continue;
+            }
+            int32_t cx = 0, cy = 0;
+            GridOf(*doc.At(cellPath), &cx, &cy);
+            const bool inOwn = gx == cx && gy == cy;
+            if (opName == "move-ref") {
+                if (!inOwn &&
                     !Confirm("cell_crossing",
                              formText + " position: its new cell " + NameOf(c.cell) + " " + GridText(cx, cy) + " of " + NameOf(world) +
                                  " does not hold its position, which lies in grid " + GridText(gx, gy) + "; give move-ref a position in that cell",
                              force)) {
                     return false;
                 }
-            } else if (!StaysInCell(c.path, was[0], was[1], now[0], now[1], formText, &why) &&
-                       !Confirm("cell_crossing", formText + " position: " + why + "; use move-ref to move it to another cell", force)) {
+            } else {
+                const int32_t ox = known ? GridAt(was[0]) : cx, oy = known ? GridAt(was[1]) : cy;
+                const int32_t d = std::max(std::abs(gx - ox), std::abs(gy - oy));
+                // Back into its own cell (it lay outside it) is never asked; a regroup into another cell is.
+                if (d >= 2 && !(inOwn && !cellChanged) &&
+                    !Confirm("cell_crossing",
+                             formText + " position: " + DestinationText(world, gx, gy, cx, cy, formText) + " (" + std::to_string(d) +
+                                 " cells away); use move-ref to move it to another cell",
+                             force)) {
+                    return false;
+                }
+                if (!inOwn) rehome.push_back({c.node->formId(), {now[0], now[1], now[2]}, world, gx, gy});
+            }
+            if ((!inOwn || !known || cellChanged) && !LandAt(world, gx, gy, formText, &why) &&
+                !Confirm("unknown_area", formText + " position: " + why, force)) {
                 return false;
             }
-            why.clear();
-            if (!InKnownArea(c.path, now[0], now[1], formText, &why, !known || cellChanged) && !Confirm("unknown_area", formText + " position: " + why, force)) {
-                return false;
+        }
+        // Re-home: move-ref by the position it has now, into the cell there (an override of a master's cell made as
+        // move-ref makes it). Where no cell is (here or in the masters), it stays in its cell, with a warning.
+        for (const Rehome& h : rehome) {
+            const std::string formText = FormKey(h.form);
+            Path p;
+            uint32_t cell = 0;
+            int found = 0;
+            if (GridCellIn(doc, h.world, h.gx, h.gy, &p)) {
+                cell = doc.At(p)->formId();
+                found = 1;
+            } else if (h.world >> 24 < SelfIndex()) {
+                MasterHit hit;
+                found = GridCellInMasters(h.world, h.gx, h.gy, &hit, &cell);
             }
+            if (found <= 0) {
+                Warn(formText + " stays in its cell: " +
+                     (found < 0 ? std::string("the masters' files were not found (give --data), so the cell at ") + GridText(h.gx, h.gy) + " could not be found"
+                                : "no cell exists at " + GridText(h.gx, h.gy) + " in " + NameOf(h.world)));
+                continue;
+            }
+            Value mv = Value::Map();
+            mv.Set("op", Value::Str("move-ref"));
+            mv.Set("form", Value::Str(formText));
+            mv.Set("position", Value::List({Value::Float(h.pos[0]), Value::Float(h.pos[1]), Value::Float(h.pos[2])}));
+            if (!OpMoveRef(mv)) return false;
+            res.notes.push_back(formText + " is now in cell " + NameOf(cell) + " " + GridText(h.gx, h.gy) + " of " + NameOf(h.world) +
+                                ", where its position lies");
         }
         return true;
     }
@@ -2772,13 +2837,10 @@ struct Editor::Impl {
     // A reference of an exterior grid cell moved to (nx, ny): true when that is its own cell's grid, or a cell with
     // land (the world's, or its parent's when the world uses the parent's land data). Else false with *why: the move
     // leaves the known area of the world. Can't tell (a master's file not found): true, with a warning.
-    // ownCell: judge the reference's own cell's grid too (a new reference, or one that changed cell).
-    bool InKnownArea(const Path& refPath, float nx, float ny, const std::string& formText, std::string* why, bool ownCell = false) {
-        int32_t cx = 0, cy = 0;
-        uint32_t world = 0;
-        if (!RefGridCell(refPath, &cx, &cy, &world)) return true;
-        const int32_t gx = GridAt(nx), gy = GridAt(ny);
-        if (gx == cx && gy == cy && !ownCell) return true;
+    // Whether a world's grid has land (the world's, or its parent's when the world uses the parent's land data): true;
+    // can't tell (a master's file not found): true with a warning; else false with *why (the position leaves the known
+    // area of the world).
+    bool LandAt(uint32_t world, int32_t gx, int32_t gy, const std::string& formText, std::string* why) {
         const uint32_t landWorld = LandWorldOf(world);
         const int has = GridHasLand(landWorld, gx, gy);
         if (has == 1) return true;
@@ -9682,12 +9744,32 @@ bool FileIdOf(const std::wstring& p, BY_HANDLE_FILE_INFORMATION* info) {
     return ok != 0;
 }
 
+// A folder the game's files live in, where nothing is written: any Skyrim Special Edition\Data folder (by name); the
+// game's folder itself (the one holding SkyrimSE.exe; not its other subfolders, such as an MO2 instance kept there);
+// and the Data folder beside SkyrimSE.exe with everything below it. \\?\, \\?\UNC\ and \\.\ forms are read as the
+// paths they name.
 bool InGameData(std::wstring folder) {
-    for (auto& c : folder) c = towlower(c);
     for (auto& c : folder)
         if (c == L'/') c = L'\\';
-    folder += L"\\";
-    return folder.find(L"\\skyrim special edition\\data\\") != std::wstring::npos;
+    if (folder.rfind(L"\\\\?\\UNC\\", 0) == 0) folder = L"\\\\" + folder.substr(8);
+    else if (folder.rfind(L"\\\\?\\", 0) == 0 || folder.rfind(L"\\\\.\\", 0) == 0) folder = folder.substr(4);
+    std::wstring lower = folder;
+    for (auto& c : lower) c = towlower(c);
+    if ((lower + L"\\").find(L"\\skyrim special edition\\data\\") != std::wstring::npos) return true;
+    while (!folder.empty() && folder.back() == L'\\' && folder.size() > 3) folder.pop_back();
+    auto hasExe = [](const std::wstring& dir) { return GetFileAttributesW((dir + L"\\SkyrimSE.exe").c_str()) != INVALID_FILE_ATTRIBUTES; };
+    if (hasExe(folder)) return true;  // the game's folder itself
+    std::wstring at = folder;
+    while (true) {
+        const size_t slash = at.find_last_of(L'\\');
+        if (slash == std::wstring::npos || slash < 2) break;
+        std::wstring name = at.substr(slash + 1);
+        for (auto& c : name) c = towlower(c);
+        const std::wstring up = at.substr(0, slash);
+        if (name == L"data" && hasExe(up)) return true;  // the game's Data folder, or below it
+        at = up;
+    }
+    return false;
 }
 
 }  // namespace
@@ -9704,7 +9786,7 @@ bool CanWriteOutput(const std::wstring& path, bool overwrite, const std::vector<
         existing.resize(up);
     }
     if (InGameData(folder) || InGameData(FinalPath(existing))) {
-        *why = "never writes into a Skyrim Special Edition\\Data folder";
+        *why = "never writes into the game's folder (beside SkyrimSE.exe) or a game Data folder";
         return false;
     }
     DWORD attr = GetFileAttributesW(existing.c_str());
@@ -9864,7 +9946,7 @@ bool Editor::Save(const std::wstring& path, const SaveOptions& opt, std::string*
     size_t slash = full.find_last_of(L"\\/");
     std::wstring folder = slash == std::wstring::npos ? L"." : full.substr(0, slash);
     if (InGameData(folder) || InGameData(FinalPath(folder))) {
-        *error = "refused: never writes into a Skyrim Special Edition\\Data folder";
+        *error = "refused: never writes into the game's folder (beside SkyrimSE.exe) or a game Data folder";
         return false;
     }
     BY_HANDLE_FILE_INFORMATION out{};
@@ -9941,7 +10023,7 @@ bool Editor::Save(const std::wstring& path, const SaveOptions& opt, std::string*
             }
         }
         if (InGameData(stringsDir) || InGameData(FinalPath(folder))) {
-            *error = "refused: never writes into a Skyrim Special Edition\\Data folder";
+            *error = "refused: never writes into the game's folder (beside SkyrimSE.exe) or a game Data folder";
             return false;
         }
         if (CreateDirectoryW(stringsDir.c_str(), nullptr)) madeFolder.path = stringsDir;
@@ -10849,6 +10931,7 @@ std::string ResultJson(const OpResult& r) {
         v.Set(key, std::move(list));
     };
     strings("warnings", r.warnings);
+    strings("notes", r.notes);
     strings("possibleMisses", r.possibleMisses);
     strings("uses", r.uses);
     strings("files_to_rename", r.filesToRename);

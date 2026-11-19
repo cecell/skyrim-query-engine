@@ -255,7 +255,7 @@ void TestDescribeCli() {
 // --- cell crossing ----------------------------------------------------------------------------------------------
 
 // An own world 000810 "World": grid cells (0,0) 000811 with REFR 000812 at (100,100), (1,0) 000814 "East", (-1,0)
-// 000818 (no editor ID); persistent cell 000816 with persistent REFR 000817; an interior cell 000801 with REFR 000802.
+// 000818 (no editor ID), (-2,0) 00081A "FarWest" (2 cells from (0,0)); no cell has land; persistent cell 000816 with persistent REFR 000817; an interior cell 000801 with REFR 000802.
 Bytes CrossingPlugin() {
     Bytes kidsA = Group(0x01000801, 6, Group(0x01000801, 9, Rec("REFR", 0, 0x01000802, RefAt(0x00000F00, 1, 1))));
     Bytes cellA = Rec("CELL", 0, 0x01000801, Join({Sub("EDID", Str("Inside")), Sub("DATA", Bytes{1, 0})}));
@@ -264,32 +264,33 @@ Bytes CrossingPlugin() {
                      Group(0x01000816, 6, Group(0x01000816, 8, Rec("REFR", 0x400, 0x01000817, RefAt(0x00000F00, 10, 10))))});
     Bytes c0 = GridCell(0x01000811, 0, 0, Rec("REFR", 0, 0x01000812, RefAt(0x00000F00, 100, 100)));
     Bytes east = Group(Packed(1, 0, 5), 4, Group(Packed(1, 0, 3), 5, Rec("CELL", 0, 0x01000814, Join({Sub("EDID", Str("East")), Sub("DATA", Bytes{0, 0}), Sub("XCLC", Xclc(1, 0))}))));
-    Bytes world = World(0x01000810, "World", Join({pc, c0, east, GridCell(0x01000818, -1, 0)}));
+    Bytes farWest = Group(Packed(-2, 0, 5), 4, Group(Packed(-2, 0, 3), 5, Rec("CELL", 0, 0x0100081A, Join({Sub("EDID", Str("FarWest")), Sub("DATA", Bytes{0, 0}), Sub("XCLC", Xclc(-2, 0))}))));
+    Bytes world = World(0x01000810, "World", Join({pc, c0, east, GridCell(0x01000818, -1, 0), farWest}));
     return Join({Tes4WithSkyrim(), interior, Group(Label("WRLD"), 0, world)});
 }
 
 void TestCellCrossing() {
+    // CrossingPlugin's cells have no land: every move into another cell asks unknown_area too.
     const Bytes in = CrossingPlugin();
     {
         Fixture f(in);
-        // Into (1, 0): refused, naming the cell by its editor ID, its grid and its world.
-        OpResult r = f.ed->Apply(Op(SetOp("Test.esp:000812", "DATA.pos_x", "5000.0").c_str()));
-        CHECK(!r.ok && r.code == "cell_crossing");
-        CHECK(r.message.find("East") != std::string::npos && r.message.find("(1, 0)") != std::string::npos && r.message.find("World") != std::string::npos);
+        // 2 cells away, (2, 0), where no cell exists: cell_crossing, saying so.
+        OpResult r = f.ed->Apply(Op(SetOp("Test.esp:000812", "DATA.pos_x", "9000.0").c_str()));
+        CHECK(!r.ok && r.code == "cell_crossing" && r.message.find("no cell exists at (2, 0)") != std::string::npos && r.message.find("World") != std::string::npos);
         CHECK(r.message.find("move-ref") != std::string::npos);
-        // Exactly 4096.0 is cell 1.
-        r = f.ed->Apply(Op(SetOp("Test.esp:000812", "DATA.pos_x", "4096.0").c_str()));
-        CHECK(!r.ok && r.code == "cell_crossing" && r.message.find("(1, 0)") != std::string::npos);
-        // -1.0 is cell -1 (floor, not truncation); that cell has no editor ID: Owner.esm:XXXXXX.
-        r = f.ed->Apply(Op(SetOp("Test.esp:000812", "DATA.pos_x", "-1.0").c_str()));
-        CHECK(!r.ok && r.code == "cell_crossing" && r.message.find("Test.esp:000818") != std::string::npos && r.message.find("(-1, 0)") != std::string::npos);
         // No cell at (0, 2).
         r = f.ed->Apply(Op(SetOp("Test.esp:000812", "DATA.pos_y", "9000").c_str()));
         CHECK(!r.ok && r.code == "cell_crossing" && r.message.find("no cell exists at (0, 2)") != std::string::npos);
-        // Several values of DATA at once, and the whole subrecord as bytes.
-        r = f.ed->Apply(Op(SetOp("Test.esp:000812", "DATA", R"({"pos_x":5000.0,"pos_z":3.0})").c_str()));
+        // The adjoining cells are not cell_crossing: exactly 4096.0 is cell 1 (East), -1.0 is cell -1 (floor, not
+        // truncation); both lack land: unknown_area.
+        r = f.ed->Apply(Op(SetOp("Test.esp:000812", "DATA.pos_x", "4096.0").c_str()));
+        CHECK(!r.ok && r.code == "unknown_area" && r.message.find("(1, 0)") != std::string::npos);
+        r = f.ed->Apply(Op(SetOp("Test.esp:000812", "DATA.pos_x", "-1.0").c_str()));
+        CHECK(!r.ok && r.code == "unknown_area" && r.message.find("(-1, 0)") != std::string::npos);
+        // Several values of DATA at once, and the whole subrecord as bytes: the same.
+        r = f.ed->Apply(Op(SetOp("Test.esp:000812", "DATA", R"({"pos_x":9000.0,"pos_z":3.0})").c_str()));
         CHECK(!r.ok && r.code == "cell_crossing");
-        const std::string raw = std::string(R"({"op":"set","form":"Test.esp:000812","field":"DATA","raw":"00409C450000C842)") + std::string(32, '0') + "\"}";
+        const std::string raw = std::string(R"({"op":"set","form":"Test.esp:000812","field":"DATA","raw":"00A00C460000C842)") + std::string(32, '0') + "\"}";
         r = f.ed->Apply(Op(raw.c_str()));
         CHECK(!r.ok && r.code == "cell_crossing");
         CHECK(Same(f.Out(), in));
@@ -298,15 +299,18 @@ void TestCellCrossing() {
         CHECK(f.ed->Apply(Op(SetOp("Test.esp:000812", "DATA.pos_x", "0.0").c_str())).ok);
         CHECK(f.ed->Apply(Op(SetOp("Test.esp:000812", "DATA.pos_z", "-90000.0").c_str())).ok);
         CHECK(f.ed->Apply(Op(SetOp("Test.esp:000812", "DATA", R"({"pos_x":10.0,"pos_y":20.0})").c_str())).ok);
-        // force: written, with a warning naming the cell.
+        // force: into East (adjoining, no land): written with a warning, and the reference is now in East.
         r = f.ed->Apply(Op(SetOp("Test.esp:000812", "DATA.pos_x", "5000.0", true).c_str()));
-        CHECK(r.ok && HasWarning(r, "East"));
+        CHECK(r.ok && HasWarning(r, "known area"));
         CHECK(BytesOf(f.Out(), 0x01000812, "DATA") == Floats({5000, 20, -90000, 0, 0, 0}));
+        CHECK(!GroupsOf(f.Out(), 0x01000812).empty() && GroupsOf(f.Out(), 0x01000812)[0] == std::make_pair(9u, 0x01000814u));
     }
     {
-        // The persistent cell's references and interior references: any position.
+        // The persistent cell's references: no cell_crossing, but a position with no land is unknown_area. Interior
+        // references: any position.
         Fixture f(in);
-        CHECK(f.ed->Apply(Op(SetOp("Test.esp:000817", "DATA.pos_x", "90000.0").c_str())).ok);
+        OpResult r = f.ed->Apply(Op(SetOp("Test.esp:000817", "DATA.pos_x", "90000.0").c_str()));
+        CHECK(!r.ok && r.code == "unknown_area");
         CHECK(f.ed->Apply(Op(SetOp("Test.esp:000802", "DATA.pos_x", "90000.0").c_str())).ok);
         CHECK(f.ed->Apply(Op(SetOp("Test.esp:000802", "DATA.pos_y", "-90000.0").c_str())).ok);
     }
@@ -321,21 +325,25 @@ void TestCellCrossing() {
         CHECK(f.ed->Apply(Op(SetOp("Test.esp:000812", "DATA.pos_x", "8000.0").c_str())).ok);
     }
     {
-        // A master's world: without the masters' files the grid only, with a warning; with them the master's cell.
+        // A master's world: 2 cells away is named from the master's file with --data; without it, a warning.
         auto temp = TestTemp() / L"skqeedit_f_crossing";
         std::filesystem::create_directories(temp);
         WriteCellMaster(temp);
         Bytes ov = WorldPlugin(World(0x00000D3C, "Tamriel", GridCell(0x00000910, 0, 0, Rec("REFR", 0, 0x00000911, RefAt(0x00000A01, 100, 100)))));
         Fixture g(ov);
-        OpResult r = g.ed->Apply(Op(SetOp("Skyrim.esm:000911", "DATA.pos_x", "4200.0").c_str()));
-        CHECK(!r.ok && r.code == "cell_crossing" && r.message.find("(1, 0)") != std::string::npos);
+        OpResult r = g.ed->Apply(Op(SetOp("Skyrim.esm:000911", "DATA.pos_x", "8300.0").c_str()));
+        CHECK(!r.ok && r.code == "cell_crossing" && r.message.find("(2, 0)") != std::string::npos);
         CHECK(!r.warnings.empty());
         g.ed->SetDataFolder(temp.wstring());
+        r = g.ed->Apply(Op(SetOp("Skyrim.esm:000911", "DATA.pos_x", "8300.0").c_str()));
+        CHECK(!r.ok && r.code == "cell_crossing" && r.message.find("no cell exists at (2, 0)") != std::string::npos && r.message.find("Tamriel") != std::string::npos);
+        // The master's adjoining cell 000912 (1, 0), without land: unknown_area only; confirmed, the reference goes
+        // into a copy of that cell.
         r = g.ed->Apply(Op(SetOp("Skyrim.esm:000911", "DATA.pos_x", "4200.0").c_str()));
-        CHECK(!r.ok && r.code == "cell_crossing" && r.message.find("Skyrim.esm:000912") != std::string::npos && r.message.find("Tamriel") != std::string::npos);
-        r = g.ed->Apply(Op(SetOp("Skyrim.esm:000911", "DATA.pos_y", "-5.0").c_str()));
-        CHECK(!r.ok && r.code == "cell_crossing" && r.message.find("no cell exists at (0, -1)") != std::string::npos);
+        CHECK(!r.ok && r.code == "unknown_area");
         CHECK(Same(g.Out(), ov));
+        r = g.ed->Apply(Op(R"({"op":"set","form":"Skyrim.esm:000911","field":"DATA.pos_x","value":4200.0,"confirm":["unknown_area"]})"));
+        CHECK(r.ok && !GroupsOf(g.Out(), 0x00000911).empty() && GroupsOf(g.Out(), 0x00000911)[0] == std::make_pair(9u, 0x00000912u));
         std::filesystem::remove_all(temp);
     }
 }

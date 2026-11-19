@@ -77,10 +77,18 @@ bool ReadText(const fs::path& p, std::string* out) {
     return true;
 }
 
-// Whether input comes from a console (a person) or a script. Not in the console module (noted for it).
-bool InputIsConsole() {
+// Whether input comes from a person: a console, or a mintty / msys terminal (Git Bash without winpty: a named pipe
+// called \msys-...-ptyN-from-master). Anything else is a script. Not in the console module (noted for it).
+bool InputIsPerson() {
+    HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
     DWORD mode = 0;
-    return GetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), &mode) != 0;
+    if (GetConsoleMode(in, &mode)) return true;
+    if (GetFileType(in) != FILE_TYPE_PIPE) return false;
+    alignas(FILE_NAME_INFO) char buf[sizeof(FILE_NAME_INFO) + 1024 * sizeof(wchar_t)] = {};
+    if (!GetFileInformationByHandleEx(in, FileNameInfo, buf, sizeof(buf) - sizeof(wchar_t))) return false;
+    const auto* info = reinterpret_cast<const FILE_NAME_INFO*>(buf);
+    const std::wstring name(info->FileName, info->FileNameLength / sizeof(wchar_t));
+    return name.find(L"msys-") != std::wstring::npos && name.find(L"-pty") != std::wstring::npos;
 }
 
 // ---------------------------------------------------------------- the record's values
@@ -340,6 +348,8 @@ struct Options {
     std::string form;
     bool overwrite = false, ascii = false, noColor = false;
     bool keepGoing = false;  // a script (stdin not a console) goes on after a refusal, as a person would
+    bool script = false;     // a script, whatever stdin is
+    std::set<std::string> confirm;  // questions answered yes up front (--confirm)
 };
 
 struct Logged {
@@ -364,7 +374,18 @@ private:
     Numbering numbers_;
     size_t page_ = 0;  // first row shown
     std::vector<Logged> log_;
-    bool dirty_ = false, exitWarned_ = false;
+    bool exitWarned_ = false;
+    size_t savedMark_ = 0;   // log_ entries at the last save (or the start)
+    bool diverged_ = false;  // an undo went below savedMark_: the saved file differs whatever the log holds
+    bool Dirty() const { return diverged_ || log_.size() != savedMark_; }
+    std::string Unsaved() const {
+        return !diverged_ && log_.size() > savedMark_ ? std::to_string(log_.size() - savedMark_) + " change(s) not saved"
+                                                      : "changes since the last /save not saved";
+    }
+    void MarkSaved() {
+        savedMark_ = log_.size();
+        diverged_ = false;
+    }
     std::vector<std::wstring> history_;
     std::map<std::string, std::string> answers_;
     bool echo_ = false;    // input is a script: echo it
@@ -565,9 +586,11 @@ Value Menu::SetOp(const std::string& field, Value value) const {
     return op;
 }
 
-// An op's warnings, each once.
+// An op's notes (a reference re-homed into the cell its position lies in) and warnings, each once.
 void Menu::Warnings(const OpResult& r) {
     std::set<std::string> seen;
+    for (const auto& n : r.notes)
+        if (seen.insert(n).second) Note(Forms(n));
     for (const auto& w : r.warnings)
         if (seen.insert(w).second) Note("warning: " + Forms(w));
 }
@@ -582,7 +605,13 @@ void Menu::ShowChanges(const OpResult& r) {
 
 // Asks a question (a refusal an op passes when confirmed). *yes: the answer. False on end of input.
 bool Menu::Question(const std::string& kind, const std::string& message, bool* yes, bool* eof) {
-    auto kept = answers_.find(kind);
+    if (o_.confirm.count(kind)) {
+        *yes = true;
+        Note(kind + ": yes (--confirm)");
+        return true;
+    }
+    // A script does not use the kept answers: only its own lines (and --confirm) answer, the same on every machine.
+    auto kept = strict_ ? answers_.end() : answers_.find(kind);
     if (kept != answers_.end()) {
         *yes = kept->second == "yes";
         Note(kind + ": " + kept->second + " (your saved answer; /prompts to change it)");
@@ -598,6 +627,14 @@ bool Menu::Question(const std::string& kind, const std::string& message, bool* y
         std::string a = Ask("  answer> ", eof);
         if (*eof) return false;
         if (Cancelled()) {
+            if (strict_) {
+                const std::string line = pending_;
+                pending_.clear();
+                Refuse("the question " + kind + " was asked and the script does not answer it (it reads \"" + line + "\"; a line \"" + kind +
+                           " <1-4>\" answers)",
+                       eof);
+                return false;
+            }
             *yes = false;
             return true;
         }
@@ -636,7 +673,6 @@ Menu::Outcome Menu::Apply(Value op, OpResult* res, bool* eof) {
             for (const Change& c : res->changes) changed = changed || c.what != "unchanged";
             if (changed) {
                 log_.push_back({op, *res});
-                dirty_ = true;
                 exitWarned_ = false;
             }
             return Outcome::Done;
@@ -845,15 +881,21 @@ fs::path Normalised(const std::wstring& in) {
     return ec ? a : c;
 }
 
-// Whether the menu may write `out`: never in the game's folder (the folder that holds SkyrimSE.exe) or below it, never
-// in the --data folder. *why when not.
+// Whether the menu may write `out`: never directly in the game's folder (the folder that holds SkyrimSE.exe), never in
+// its Data folder or below it, never in the --data folder. Other folders inside the game's folder (an MO2 instance's
+// mods) are fine. *why when not.
 bool GuardOutput(const std::wstring& out, const std::wstring& dataDir, std::string* why) {
     const fs::path o = Normalised(out);
     std::error_code ec;
+    if (fs::exists(o.parent_path() / L"SkyrimSE.exe", ec)) {
+        *why = "refused: " + N(o.wstring()) + " is in the game's folder (" + N(o.parent_path().wstring()) +
+               ", which holds SkyrimSE.exe); the game's files are never written: write elsewhere";
+        return false;
+    }
     for (fs::path p = o.parent_path(); !p.empty(); p = p.parent_path()) {
-        if (fs::exists(p / L"SkyrimSE.exe", ec)) {
-            *why = "refused: " + N(o.wstring()) + " is in the game's folder (" + N(p.wstring()) +
-                   ", which holds SkyrimSE.exe) or a game Data folder; the game's files are never written: write elsewhere";
+        if (Lower(N(p.filename().wstring())) == "data" && fs::exists(p.parent_path() / L"SkyrimSE.exe", ec)) {
+            *why = "refused: " + N(o.wstring()) + " is in the game's Data folder (" + N(p.wstring()) +
+                   ", SkyrimSE.exe beside it); the game's files are never written: write elsewhere";
             return false;
         }
         if (p == p.parent_path()) break;
@@ -916,7 +958,7 @@ void Menu::Save(const std::string& arg, bool* eof) {
             Refuse("not saved: " + why, eof);
             return;
         }
-        dirty_ = false;
+        MarkSaved();
         Good("saved " + N(out.wstring()));
         return;
     }
@@ -955,8 +997,8 @@ void Menu::Save(const std::string& arg, bool* eof) {
         return;
     }
     Good("saved onto the input " + N(out.wstring()) + "; undo and /ops start again from it");
-    dirty_ = false;
     log_.clear();
+    MarkSaved();
     if (!Open(&err) || !Load(form_, &err)) {
         Refuse("reopening the plugin: " + err, eof);
         stop_ = stop_.empty() ? "reopening the plugin: " + err : stop_;
@@ -972,7 +1014,7 @@ void Menu::Undo() {
     editor_->Undo();
     const Logged l = log_.back();
     log_.pop_back();
-    dirty_ = true;
+    if (log_.size() < savedMark_) diverged_ = true;
     Good("undone: " + Str(l.op, "op") + " " + Str(l.op, "form") + " " + Str(l.op, "field"));
     std::string err;
     if (!Load(form_, &err)) Error(err);
@@ -1235,6 +1277,12 @@ bool Menu::OpenRow(const std::string& form, const std::string& plugin, bool* eof
     if (o_.ascii) cmd += L" --ascii";
     if (o_.noColor) cmd += L" --no-color";
     if (o_.keepGoing) cmd += L" --keep-going";
+    if (o_.script) cmd += L" --script";
+    if (!o_.confirm.empty()) {
+        std::string list;
+        for (const auto& k : o_.confirm) list += (list.empty() ? "" : ",") + k;
+        cmd += L" --confirm " + Wd(list);
+    }
     Note("opening " + form + " in " + plugin + " (a new menu; /exit comes back here)");
     int code = RunProcess(cmd, nullptr);
     Note("back in " + mine + (code == 0 ? "" : " (that menu ended with exit code " + std::to_string(code) + ")"));
@@ -1256,8 +1304,8 @@ bool Menu::Command(const std::string& line, bool* eof, bool* quit) {
     arg.erase(0, arg.find_first_not_of(' '));
     if (cmd != "/exit" && cmd != "/quit") exitWarned_ = false;
     if (cmd == "/exit" || cmd == "/quit") {
-        if (dirty_ && !exitWarned_) {
-            Error(std::to_string(log_.size()) + " change(s) not saved: /save <file> first, or " + cmd + " again to leave without saving");
+        if (Dirty() && !exitWarned_) {
+            Error(Unsaved() + ": /save <file> first, or " + cmd + " again to leave without saving");
             exitWarned_ = true;
             return true;
         }
@@ -1299,7 +1347,7 @@ int Menu::Run() {
         fprintf(stderr, "%s\n", err.c_str());
         return 1;
     }
-    echo_ = !InputIsConsole();
+    echo_ = o_.script || !InputIsPerson();
     strict_ = echo_ && !o_.keepGoing;
     history_ = LoadHistory();
     answers_ = LoadAnswers();
@@ -1333,11 +1381,24 @@ int Menu::Run() {
     }
     fflush(stdout);
     if (!stop_.empty()) {
-        fprintf(stderr, "skqeedit edit: script stopped at %s; nothing after it ran%s\n", stop_.c_str(),
-                dirty_ ? ", and the changes since the last /save were not saved" : "");
+        std::string unsaved;
+        if (Dirty() && !log_.empty()) {
+            // The session's ops, kept for the person who runs the script (apply them to the input to get them back).
+            const std::wstring rec = StatePath(L"edit_recovery_ops.json");
+            std::string text = "[";
+            for (size_t i = 0; i < log_.size(); ++i) text += std::string(i ? "," : "") + "\n  " + Json(log_[i].op);
+            text += "\n]\n";
+            std::ofstream f(fs::path(rec), std::ios::binary | std::ios::trunc);
+            f << text;
+            f.close();
+            unsaved = "; the changes since the last /save were not saved" +
+                      (f.fail() ? std::string() : " (their ops: " + N(rec) + ")");
+        }
+        fprintf(stderr, "skqeedit edit: script stopped at %s; nothing after it ran%s. A script stops at the first refusal; --keep-going runs it as a person would.\n",
+                stop_.c_str(), unsaved.c_str());
         return 1;
     }
-    if (dirty_) Note("end of input: " + std::to_string(log_.size()) + " change(s) not saved");
+    if (Dirty()) Note("end of input: " + Unsaved());
     return 0;
 }
 
@@ -1353,6 +1414,26 @@ int CmdEdit(const std::vector<std::wstring>& args) {
         else if (a == L"--db" && i + 1 < args.size()) o.dbs.push_back(args[++i]);
         else if (a == L"--overwrite") o.overwrite = true;
         else if (a == L"--keep-going") o.keepGoing = true;
+        else if (a == L"--script") o.script = true;
+        else if (a == L"--confirm" && i + 1 < args.size()) {
+            std::string list = N(args[++i]);
+            size_t p = 0;
+            while (p <= list.size()) {
+                size_t q = list.find(',', p);
+                if (q == std::string::npos) q = list.size();
+                std::string k = list.substr(p, q - p);
+                while (!k.empty() && k.front() == ' ') k.erase(0, 1);
+                while (!k.empty() && k.back() == ' ') k.pop_back();
+                bool known = false;
+                for (const ConfirmKind& ck : ConfirmKinds()) known = known || k == ck.kind;
+                if (!k.empty() && !known) {
+                    fprintf(stderr, "edit: --confirm: no question is called %s\n", k.c_str());
+                    return 2;
+                }
+                if (!k.empty()) o.confirm.insert(k);
+                p = q + 1;
+            }
+        }
         else if (a == L"--ascii") o.ascii = true;
         else if (a == L"--no-color") o.noColor = true;
         else if (a.rfind(L"--", 0) == 0) {
@@ -1363,7 +1444,7 @@ int CmdEdit(const std::vector<std::wstring>& args) {
     if (o.plugin.empty() || o.form.empty()) {
         fprintf(stderr,
                 "usage: skqeedit edit <plugin> --form <Owner.esm:XXXXXX> [--data <folder>] [--load-order <plugins.txt>] [--db <x.db>].. "
-                "[--overwrite] [--keep-going] [--ascii] [--no-color]\n");
+                "[--overwrite] [--confirm KIND[,KIND]] [--script] [--keep-going] [--ascii] [--no-color]\n");
         return 2;
     }
     con::Setup();

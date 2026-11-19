@@ -4347,7 +4347,8 @@ void TestExteriorBlockOrder() {
                         Group(0x00000D74, 6, Group(0x00000D74, 8, Rec("REFR", 0x400, 0x00000D80, RefAt(0x00000A01, 50, 50))))});
     Fixture h(WorldPlugin(World(0x00000D3C, "Tamriel", Join({pcell, GridCell(0x01000801, 40, 0)}))));
     h.ed->SetDataFolder(temp.wstring());
-    r = h.ed->Apply(Op(R"({"op":"set-flags","form":"Skyrim.esm:000D80","clear":"0x400"})"));
+    // Made temporary in a cell without land: unknown_area, confirmed.
+    r = h.ed->Apply(Op(R"({"op":"set-flags","form":"Skyrim.esm:000D80","clear":"0x400","confirm":["unknown_area"]})"));
     CHECK(r.ok);
     CHECK(!GroupsOf(h.Out(), 0x00000D80).empty() && GroupsOf(h.Out(), 0x00000D80)[0] == std::make_pair(9u, 0x00000910u));
     CHECK((BlockLabels(h.Out(), 0x00000D3C) == std::vector<uint32_t>{Packed(0, 0, 5), Packed(40, 0, 5)}));
@@ -4428,7 +4429,8 @@ void TestExteriorPersistentRegroup() {
                                                                Group(0x00000D74, 6, Group(0x00000D74, 8, Rec("REFR", 0x400, 0x00000D80, RefAt(0x00000A01, 4200, 50))))})));
     Fixture h(ov2);
     h.ed->SetDataFolder(temp.wstring());
-    r = h.ed->Apply(Op(R"({"op":"set-flags","form":"Skyrim.esm:000D80","clear":"0x400"})"));
+    // Made temporary in a cell without land: unknown_area, confirmed.
+    r = h.ed->Apply(Op(R"({"op":"set-flags","form":"Skyrim.esm:000D80","clear":"0x400","confirm":["unknown_area"]})"));
     CHECK(r.ok);
     out = h.Out();
     CHECK(!GroupsOf(out, 0x00000D80).empty() && GroupsOf(out, 0x00000D80)[0] == std::make_pair(9u, 0x00000912u));
@@ -4703,7 +4705,7 @@ void TestMoveRef() {
     CHECK(!GroupsOf(out, 0x01000812).empty() && GroupsOf(out, 0x01000812)[0] == std::make_pair(9u, 0x01000815u));
     CHECK(!GroupsOf(out, 0x01000813).empty() && GroupsOf(out, 0x01000813)[0] == std::make_pair(9u, 0x01000811u));
     // A persistent exterior reference: the position changes, it stays in the persistent cell.
-    r = f.ed->Apply(Op(R"({"op":"move-ref","form":"Test.esp:000817","position":[90000,90000,0]})"));
+    r = f.ed->Apply(Op(R"({"op":"move-ref","form":"Test.esp:000817","position":[90000,90000,0],"confirm":["unknown_area"]})"));
     CHECK(r.ok);
     out = f.Out();
     CHECK(!GroupsOf(out, 0x01000817).empty() && GroupsOf(out, 0x01000817)[0] == std::make_pair(8u, 0x01000816u));
@@ -7024,6 +7026,7 @@ void TestCheckDamageFindings() {
 #include "test_field_model.inc"
 #include "test_edit_menu.inc"
 #include "test_edit_menu2.inc"
+#include "test_edit_menu3.inc"
 
 }  // namespace
 
@@ -7192,6 +7195,7 @@ int wmain(int argc, wchar_t** argv) {
     RunFieldModelTests();
     RunEditMenuTests();
     RunEditMenu2Tests();
+    RunEditMenu3Tests();
     RemoveTestTemp();
     printf("%d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;

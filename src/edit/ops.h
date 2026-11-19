@@ -90,6 +90,7 @@ struct OpResult {
     std::string code;     // on failure: a stable name, e.g. "not_found", "layout_dependency"
     std::string message;  // on failure: why
     std::vector<std::string> warnings;
+    std::vector<std::string> notes;  // what an op did beyond what was asked, nothing to worry about (a reference re-homed)
     std::vector<Change> changes;
     std::string newForm;  // add-record, copy-as-new, duplicate, change-formid: the form it made
     std::vector<std::string> possibleMisses;  // add-master, copy: values that look like FormIDs the catalog does not mark

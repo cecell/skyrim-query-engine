@@ -1959,8 +1959,8 @@ int CmdDescribe(const std::vector<std::wstring>& args) {
 }
 
 void Help() {
-    puts(R"(skqeedit: writes and edits Skyrim SE plugins. Never writes into a Skyrim
-Special Edition\Data folder, never replaces its input, and leaves every byte it
+    puts(R"(skqeedit: writes and edits Skyrim SE plugins. Never writes into a game
+Data folder or the game's folder itself (beside SkyrimSE.exe), never replaces its input, and leaves every byte it
 was not asked to change as it was.
 
   skqeedit apply <plugin> --ops ops.json [--data <folder>] [--load-order <plugins.txt>] (--out <file> | --dry-run) [--overwrite]
@@ -1969,8 +1969,9 @@ was not asked to change as it was.
       One op from flags: skqeedit set X.esp --form X.esp:000800 --field DATA.damage
       --value 9 --out Y.esp. --text gives a value that is text even if it looks
       like a number. Numbers and JSON parse as JSON. A refusal that is a
-      question (cell_crossing: an exterior reference moved into another cell;
-      unknown_area: into no cell with land) passes with --confirm KIND[,KIND]
+      question (cell_crossing: an exterior reference moved 2 or more cells;
+      an adjoining cell is not asked, the reference goes into it; unknown_area:
+      to a position with no land) passes with --confirm KIND[,KIND]
       ("confirm":["cell_crossing"] in an op). set --type T in place of
       --form: every record of type T, e.g. clear the chargen preset flag on
       every NPC_: skqeedit set X.esp --type NPC_ --field ACBS.flags
