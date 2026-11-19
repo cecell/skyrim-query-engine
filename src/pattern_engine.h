@@ -112,6 +112,10 @@ struct PathTarget {
 std::vector<PathTarget> ResolvePatternPath(const Pattern& root, const std::string& path, const std::string& id, bool whole,
                                            bool* byId = nullptr, const std::string& rt = "");
 
+// The members whose values select the union arms a path names explicitly (caseN, case(a|b)): the ids of the
+// members bound to those unions' selectors ("as"). A default or case* arm adds none.
+std::vector<std::string> PathArmSelectors(const Pattern& root, const std::string& path);
+
 // One value a wanted node decoded, as stored: the number behind an enum, flags or a FormID (formId set), a
 // bool as 0 / 1, a "Default" float as the largest float; a structure as DecodeSubrecord gives it.
 struct NodeHit {
