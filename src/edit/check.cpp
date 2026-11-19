@@ -501,7 +501,10 @@ struct Checker {
                 if (r == 0) {
                     if (lightOf[h] < 0) lightOf[h] = MasterIsLight(h) ? 1 : 0;
                     // A light master: only the low 12 bits of the object ID count, as in the game.
-                    if (lightOf[h] == 1 && (stored & 0xFFFFFF) > 0xFFF) r = ed.FormTypeOf(stored & 0xFF000FFF, &t);
+                    if (lightOf[h] == 1 && (stored & 0xFFFFFF) > 0xFFF) {
+                        r = ed.FormTypeOf(stored & 0xFF000FFF, &t);
+                        if (r == 1) t += "@" + Hex(stored & 0xFFF, 6);  // the message says which ID it was found as
+                    }
                 }
                 it = cache.emplace(stored, std::make_pair(r, t)).first;
             }
@@ -516,11 +519,19 @@ struct Checker {
                            RuleReason(*f.rule), "", std::move(f.value)};
         };
         for (auto& f : file) rep.findings.push_back(convert(f));
+        for (const RuleIssue& i : opt.validation.rules->issues())
+            rep.skipped.push_back("validation rules: line " + std::to_string(i.line) + (i.rule.empty() ? "" : " (" + i.rule + ")") + ": " + i.reason);
         for (size_t i = 0; i < per.size() && i < validationPer.size(); ++i)
             for (auto& f : per[i]) validationPer[i].push_back(convert(f));
-        if (rep.validation.notJudged)
-            rep.skipped.push_back("validation: " + std::to_string(rep.validation.notJudged) +
-                                  " value(s) not judged (a FormID into a master whose file can't be read, or a value of another kind)");
+        if (rep.validation.notJudged) {
+            const ValidationStats& st = rep.validation;
+            const uint64_t other = st.notJudged - st.noRecord - st.unreadable;
+            std::string why;
+            if (st.noRecord) why += std::to_string(st.noRecord) + " FormID(s) that name no record (see INVALID_REF)";
+            if (st.unreadable) why += std::string(why.empty() ? "" : ", ") + std::to_string(st.unreadable) + " into masters whose files can't be read";
+            if (other) why += std::string(why.empty() ? "" : ", ") + std::to_string(other) + " of another kind than the rule reads (a text, a list)";
+            rep.skipped.push_back("validation: " + std::to_string(st.notJudged) + " value(s) not judged: " + why);
+        }
         if (rep.validation.undecodable)
             rep.skipped.push_back("validation: " + std::to_string(rep.validation.undecodable) +
                                   " field(s) do not decode with the catalog and were not judged");

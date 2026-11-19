@@ -17,6 +17,9 @@
 // a type mismatch) is not judged and is counted as such.
 #pragma once
 
+// RuleSet::issues() and the not-judged causes exist.
+#define SKQE_VALIDATION_ISSUES 1
+
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -50,6 +53,14 @@ struct ValidationRule {
 // The reason a finding's rule gives: its own, else the one its kind and severity give.
 std::string RuleReason(const ValidationRule& r);
 
+// A row of the rule file that was not loaded (a severity other than the three, no id), or an expression that
+// does not parse: the rest of the file loads and runs.
+struct RuleIssue {
+    size_t line = 0;      // line in the file (1 = the first)
+    std::string rule;     // the row's rule id, or ""
+    std::string reason;
+};
+
 // Per rule x key: placed on the catalog or not.
 struct RuleCoverage {
     std::string rule, key;
@@ -59,9 +70,11 @@ struct RuleCoverage {
 
 class RuleSet {
 public:
-    // Parses the CSV. False with *error when the file is not a rule file; a row whose expression does not parse
-    // is kept (status expr, parseError set: never evaluated, listed by Coverage).
+    // Parses the CSV (a UTF-8 BOM is skipped). False with *error only when the file is not a rule file (no
+    // header with the columns). A bad row is skipped and listed in issues(); a row whose expression does not parse
+    // is kept (status expr, parseError set: never evaluated, listed by Coverage and in issues()).
     bool Load(const std::string& csvText, std::string* error);
+    const std::vector<RuleIssue>& issues() const { return issues_; }
     // Places every rule on the catalog (once; the catalog must outlive the set).
     void Bind(const PatternCatalog& catalog);
     const std::vector<ValidationRule>& rules() const { return rules_; }
@@ -77,6 +90,7 @@ public:
 
 private:
     std::vector<ValidationRule> rules_;
+    std::vector<RuleIssue> issues_;
     std::shared_ptr<Impl> impl_;
 };
 
@@ -95,11 +109,14 @@ struct RuleFinding {
 
 struct ValidationStats {
     uint64_t evaluated = 0;     // values judged
-    uint64_t notJudged = 0;     // values that could not be judged (target in an unreadable master, type mismatch)
+    uint64_t notJudged = 0;     // values that could not be judged, in all:
+    uint64_t noRecord = 0;      //   a FormID that names no record (INVALID_REF says it)
+    uint64_t unreadable = 0;    //   a FormID into a master whose file can't be read
     uint64_t undecodable = 0;   // fields that do not decode with the catalog
 };
 
 // Where a stored FormID points: 1 found (*type set), 0 no such record, -1 can't tell. Called from many threads.
+// *type may end in "@XXXXXX": the object ID the form was found under (a light master's low 12 bits), for the message.
 using TargetTypeFn = std::function<int(uint32_t stored, std::string* type)>;
 
 // Runs the rules on the plugin's records (the TES4 header first, then `records` in file order). One findings

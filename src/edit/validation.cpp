@@ -3,7 +3,9 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <cmath>
+#include <intrin.h>
 #include <cstdio>
 #include <cstring>
 #include <set>
@@ -64,11 +66,33 @@ struct EV {
     double asD() const { return k == Float ? d : static_cast<double>(i); }
 };
 
+enum class Cause { Other, NoRecord, Unreadable };
+
 struct Unjudged {
     std::string why;
+    Cause cause = Cause::Other;
 };
 
-[[noreturn]] void Cannot(const std::string& why) { throw Unjudged{why}; }
+[[noreturn]] void Cannot(const std::string& why, Cause cause = Cause::Other) { throw Unjudged{why, cause}; }
+
+// int64 arithmetic that leaves int64 (Python has no limit) goes on as a float.
+bool AddOverflows(int64_t a, int64_t b, int64_t* r) {
+    if ((b > 0 && a > INT64_MAX - b) || (b < 0 && a < INT64_MIN - b)) return true;
+    *r = a + b;
+    return false;
+}
+bool SubOverflows(int64_t a, int64_t b, int64_t* r) {
+    if ((b < 0 && a > INT64_MAX + b) || (b > 0 && a < INT64_MIN + b)) return true;
+    *r = a - b;
+    return false;
+}
+bool MulOverflows(int64_t a, int64_t b, int64_t* r) {
+    int64_t hi;
+    const int64_t lo = _mul128(a, b, &hi);
+    if (hi != (lo < 0 ? -1 : 0)) return true;
+    *r = lo;
+    return false;
+}
 
 bool Truth(const EV& e) {
     switch (e.k) {
@@ -103,7 +127,7 @@ int Order(const EV& a, const EV& b) {
     if (a.num() && b.num()) {
         if (a.integral() && b.integral()) return a.i < b.i ? -1 : a.i > b.i ? 1 : 0;
         double x = a.asD(), y = b.asD();
-        if (std::isnan(x) || std::isnan(y)) Cannot("NaN compared");
+        if (std::isnan(x) || std::isnan(y)) return 2;  // unordered: every ordering comparison is false
         return x < y ? -1 : x > y ? 1 : 0;
     }
     if (a.k == EV::Str && b.k == EV::Str) return a.s < b.s ? -1 : a.s > b.s ? 1 : 0;
@@ -232,21 +256,46 @@ bool Lex(const std::string& s, std::vector<Tok>* out, std::string* err) {
             if (c == '0' && i + 1 < s.size() && (s[i + 1] == 'x' || s[i + 1] == 'X')) {
                 j = i + 2;
                 while (j < s.size() && std::isxdigit(static_cast<unsigned char>(s[j]))) ++j;
-                t.num = EV::MakeInt(static_cast<int64_t>(std::strtoull(s.substr(i + 2, j - i - 2).c_str(), nullptr, 16)));
+                const std::string digits = s.substr(i + 2, j - i - 2);
+                if (digits.empty()) {
+                    *err = "0x without digits";
+                    return false;
+                }
+                const uint64_t u = std::strtoull(digits.c_str(), nullptr, 16);
+                const bool big = digits.size() > 16 || u > static_cast<uint64_t>(INT64_MAX);
+                t.num = big ? EV::MakeFloat(std::strtod(("0x" + digits).c_str(), nullptr)) : EV::MakeInt(static_cast<int64_t>(u));
             } else {
                 bool real = false;
+                int dots = 0;
                 while (j < s.size() && (std::isdigit(static_cast<unsigned char>(s[j])) || s[j] == '.')) {
+                    if (s[j] == '.') ++dots;
                     real = real || s[j] == '.';
                     ++j;
+                }
+                if (dots > 1) {
+                    *err = "a number with two decimal points";
+                    return false;
                 }
                 if (j < s.size() && (s[j] == 'e' || s[j] == 'E')) {
                     real = true;
                     ++j;
                     if (j < s.size() && (s[j] == '+' || s[j] == '-')) ++j;
+                    const size_t exp = j;
                     while (j < s.size() && std::isdigit(static_cast<unsigned char>(s[j]))) ++j;
+                    if (j == exp) {
+                        *err = "an exponent without digits";
+                        return false;
+                    }
                 }
                 std::string text = s.substr(i, j - i);
-                t.num = real ? EV::MakeFloat(std::strtod(text.c_str(), nullptr)) : EV::MakeInt(std::strtoll(text.c_str(), nullptr, 10));
+                if (!real) {
+                    errno = 0;
+                    long long x = std::strtoll(text.c_str(), nullptr, 10);
+                    if (errno == ERANGE) t.num = EV::MakeFloat(std::strtod(text.c_str(), nullptr));  // past int64: a float
+                    else t.num = EV::MakeInt(x);
+                } else {
+                    t.num = EV::MakeFloat(std::strtod(text.c_str(), nullptr));
+                }
             }
             t.t = Tok::Num;
             i = j;
@@ -256,7 +305,12 @@ bool Lex(const std::string& s, std::vector<Tok>* out, std::string* err) {
             while (j < s.size() && s[j] != c) {
                 if (s[j] == '\\' && j + 1 < s.size()) {
                     char e = s[j + 1];
-                    if (e == 'x' && j + 3 < s.size()) {
+                    if (e == 'x') {
+                        if (j + 3 >= s.size() || !std::isxdigit(static_cast<unsigned char>(s[j + 2])) ||
+                            !std::isxdigit(static_cast<unsigned char>(s[j + 3]))) {
+                            *err = "\\x needs two hex digits";
+                            return false;
+                        }
                         v += static_cast<char>(std::strtoul(s.substr(j + 2, 2).c_str(), nullptr, 16));
                         j += 4;
                         continue;
@@ -303,6 +357,8 @@ bool Lex(const std::string& s, std::vector<Tok>* out, std::string* err) {
 class Parser {
 public:
     explicit Parser(std::vector<Tok> toks) : t_(std::move(toks)) {}
+    static constexpr size_t kMaxTokens = 1000;  // a rule's expression; more is refused
+    static constexpr int kMaxDepth = 64;        // nesting (brackets, unary operators); deeper is refused
     ExprPtr Parse() {
         ExprPtr e = Test();
         if (t_[p_].t != Tok::End) Fail("unexpected '" + t_[p_].text + "'");
@@ -326,7 +382,15 @@ private:
         e->name = std::move(name);
         return e;
     }
+    struct Deeper {
+        Parser& p;
+        explicit Deeper(Parser& q) : p(q) {
+            if (++p.depth_ > kMaxDepth) p.Fail("nested too deep (more than 64 levels)");
+        }
+        ~Deeper() { --p.depth_; }
+    };
     ExprPtr Test() {
+        Deeper d(*this);
         ExprPtr a = OrTest();
         if (IsKw("if")) {
             ++p_;
@@ -438,6 +502,7 @@ private:
     ExprPtr Arith() { return Binary(&Parser::Term, {"+", "-"}); }
     ExprPtr Term() { return Binary(&Parser::Factor, {"*", "/", "//", "%"}); }
     ExprPtr Factor() {
+        Deeper d(*this);
         if (IsOp("-") || IsOp("+") || IsOp("~")) {
             std::string o = t_[p_++].text;
             ExprPtr e = Node(ValidationExpr::K::Unary, o);
@@ -562,11 +627,16 @@ private:
 
     std::vector<Tok> t_;
     size_t p_ = 0;
+    int depth_ = 0;
 
 public:
     static ExprPtr ParseText(const std::string& text, std::string* err) {
         std::vector<Tok> toks;
         if (!Lex(text, &toks, err)) return nullptr;
+        if (toks.size() > kMaxTokens) {
+            *err = "longer than " + std::to_string(kMaxTokens) + " tokens";
+            return nullptr;
+        }
         try {
             Parser p(std::move(toks));
             return p.Parse();
@@ -616,7 +686,9 @@ EV Arith(const std::string& op, const EV& a, const EV& b) {
         if (op == "|") return EV::MakeInt(x | y);
         if (op == "^") return EV::MakeInt(x ^ y);
         if (y < 0 || y > 62) Cannot("shift out of range");
-        return EV::MakeInt(op == "<<" ? x << y : x >> y);
+        if (op == ">>") return EV::MakeInt(x >> y);
+        if (x != 0 && (std::llabs(x == INT64_MIN ? INT64_MAX : x) >> (62 - y)) != 0) return EV::MakeFloat(std::ldexp(static_cast<double>(x), static_cast<int>(y)));
+        return EV::MakeInt(x << y);
     }
     if (op == "/") {
         if (b.asD() == 0) Cannot("division by zero");
@@ -625,6 +697,7 @@ EV Arith(const std::string& op, const EV& a, const EV& b) {
     if (op == "//" || op == "%") {
         if (ints) {
             if (b.i == 0) Cannot("division by zero");
+            if (a.i == INT64_MIN && b.i == -1) return op == "//" ? EV::MakeFloat(9223372036854775808.0) : EV::MakeInt(0);
             int64_t q = a.i / b.i, r = a.i % b.i;
             if (r != 0 && ((r < 0) != (b.i < 0))) {
                 --q;
@@ -640,15 +713,21 @@ EV Arith(const std::string& op, const EV& a, const EV& b) {
     if (op == "**") {
         if (ints && b.i >= 0) {
             int64_t r = 1;
-            for (int64_t k = 0; k < b.i && k < 64; ++k) r *= a.i;
+            for (int64_t k = 0; k < b.i; ++k) {
+                int64_t n;
+                if (MulOverflows(r, a.i, &n)) return EV::MakeFloat(std::pow(a.asD(), b.asD()));
+                r = n;
+                if (r == 0 || r == 1) break;
+            }
             return EV::MakeInt(r);
         }
         return EV::MakeFloat(std::pow(a.asD(), b.asD()));
     }
     if (ints) {
-        if (op == "+") return EV::MakeInt(a.i + b.i);
-        if (op == "-") return EV::MakeInt(a.i - b.i);
-        if (op == "*") return EV::MakeInt(a.i * b.i);
+        int64_t r;
+        if (op == "+") return AddOverflows(a.i, b.i, &r) ? EV::MakeFloat(a.asD() + b.asD()) : EV::MakeInt(r);
+        if (op == "-") return SubOverflows(a.i, b.i, &r) ? EV::MakeFloat(a.asD() - b.asD()) : EV::MakeInt(r);
+        if (op == "*") return MulOverflows(a.i, b.i, &r) ? EV::MakeFloat(a.asD() * b.asD()) : EV::MakeInt(r);
     }
     if (op == "+") return EV::MakeFloat(a.asD() + b.asD());
     if (op == "-") return EV::MakeFloat(a.asD() - b.asD());
@@ -659,7 +738,7 @@ EV Arith(const std::string& op, const EV& a, const EV& b) {
 bool Compare(const std::string& op, const EV& a, const EV& b) {
     if (op == "==") return Equal(a, b);
     if (op == "!=") return !Equal(a, b);
-    if (op == "is") return a.k == EV::None ? b.k == EV::None : (b.k != EV::None && Equal(a, b));
+    if (op == "is") return a.k == EV::None || b.k == EV::None ? a.k == b.k : (a.integral() == b.integral() && Equal(a, b));
     if (op == "is not") return !Compare("is", a, b);
     if (op == "in" || op == "not in") {
         bool in = false;
@@ -673,6 +752,7 @@ bool Compare(const std::string& op, const EV& a, const EV& b) {
         return op == "in" ? in : !in;
     }
     int o = Order(a, b);
+    if (o == 2) return false;  // NaN
     if (op == "<") return o < 0;
     if (op == "<=") return o <= 0;
     if (op == ">") return o > 0;
@@ -729,12 +809,18 @@ EV Call(const ValidationExpr& e, EvalCtx& c) {
             if (std::fabs(a[0].d) >= 9.2e18) return EV::MakeFloat(std::trunc(a[0].d));  // beyond int64: still whole
             return EV::MakeInt(static_cast<int64_t>(std::trunc(a[0].d)));
         }
-        if (a[0].k == EV::Str) return EV::MakeInt(std::strtoll(a[0].s.c_str(), nullptr, 0));
+        if (a[0].k == EV::Str) {
+            const char* t = a[0].s.c_str();
+            char* end = nullptr;
+            long long x = std::strtoll(t, &end, 10);  // base 10, as Python's int()
+            if (end == t || *end != 0) Cannot("int: not a number");
+            return EV::MakeInt(x);
+        }
         Cannot("int: not a number");
     }
     if (fn == "abs") {
         need(1);
-        if (a[0].integral()) return EV::MakeInt(a[0].i < 0 ? -a[0].i : a[0].i);
+        if (a[0].integral()) return a[0].i == INT64_MIN ? EV::MakeFloat(9223372036854775808.0) : EV::MakeInt(a[0].i < 0 ? -a[0].i : a[0].i);
         if (a[0].k == EV::Float) return EV::MakeFloat(std::fabs(a[0].d));
         Cannot("abs: not a number");
     }
@@ -763,6 +849,7 @@ EV Call(const ValidationExpr& e, EvalCtx& c) {
         EV best = xs[0];
         for (const EV& x : xs) {
             int o = Order(x, best);
+            if (o == 2) continue;
             if ((fn == "min" && o < 0) || (fn == "max" && o > 0)) best = x;
         }
         return best;
@@ -792,7 +879,7 @@ EV Eval(const ValidationExpr& e, EvalCtx& c) {
             EV x = Eval(*e.kids[0], c);
             if (!x.num()) Cannot("arithmetic on a value that is not a number");
             if (e.name == "~") return EV::MakeInt(~AsInt(x));
-            if (e.name == "-") return x.integral() ? EV::MakeInt(-x.i) : EV::MakeFloat(-x.d);
+            if (e.name == "-") return x.integral() ? (x.i == INT64_MIN ? EV::MakeFloat(9223372036854775808.0) : EV::MakeInt(-x.i)) : EV::MakeFloat(-x.d);
             return x.k == EV::Bool ? EV::MakeInt(x.i) : x;
         }
         case K::Bin: return Arith(e.name, Eval(*e.kids[0], c), Eval(*e.kids[1], c));
@@ -877,20 +964,25 @@ bool UsesLengthOfV(const ValidationExpr& e) {
 
 // ---- CSV -----------------------------------------------------------------------
 
-std::vector<std::vector<std::string>> ParseCsv(const std::string& text) {
+std::vector<std::vector<std::string>> ParseCsv(const std::string& text, std::vector<size_t>* lines) {
     std::vector<std::vector<std::string>> rows;
     size_t i = 0;
+    if (text.compare(0, 3, "\xEF\xBB\xBF") == 0) i = 3;  // a UTF-8 BOM (Excel, Notepad++)
+    size_t line = 1;
     while (i < text.size()) {
         if (text[i] == '#') {  // a comment line
             while (i < text.size() && text[i] != '\n') ++i;
             ++i;
+            ++line;
             continue;
         }
+        const size_t rowLine = line;
         std::vector<std::string> row;
         std::string cell;
         bool quoted = false, any = false;
         while (i < text.size()) {
             char c = text[i];
+            if (c == '\n') ++line;
             if (quoted) {
                 if (c == '"') {
                     if (i + 1 < text.size() && text[i + 1] == '"') {
@@ -931,7 +1023,10 @@ std::vector<std::vector<std::string>> ParseCsv(const std::string& text) {
             ++i;
         }
         row.push_back(std::move(cell));
-        if (any || row.size() > 1) rows.push_back(std::move(row));
+        if (any || row.size() > 1) {
+            rows.push_back(std::move(row));
+            lines->push_back(rowLine);
+        }
     }
     return rows;
 }
@@ -993,7 +1088,9 @@ RuleSet::~RuleSet() = default;
 
 bool RuleSet::Load(const std::string& csvText, std::string* error) {
     rules_.clear();
-    auto rows = ParseCsv(csvText);
+    issues_.clear();
+    std::vector<size_t> lines;
+    auto rows = ParseCsv(csvText, &lines);
     if (rows.empty()) {
         *error = "no rows";
         return false;
@@ -1015,7 +1112,10 @@ bool RuleSet::Load(const std::string& csvText, std::string* error) {
         const auto& r = rows[i];
         ValidationRule v;
         v.id = at(r, cId);
-        if (v.id.empty()) continue;
+        if (v.id.empty()) {
+            issues_.push_back({lines[i], "", "no rule id: row skipped"});
+            continue;
+        }
         v.severity = Lower(at(r, cSev));
         v.kind = at(r, cKind);
         v.status = Lower(at(r, cStatus));
@@ -1033,13 +1133,26 @@ bool RuleSet::Load(const std::string& csvText, std::string* error) {
         v.why = at(r, cWhy);
         v.skip = at(r, cSkip);
         if (SeverityRank(v.severity) > 2) {
-            *error = "rule " + v.id + ": severity must be error, warning or info";
-            return false;
+            issues_.push_back({lines[i], v.id, "severity '" + at(r, cSev) + "' is not error, warning or info: rule skipped"});
+            continue;
+        }
+        if (v.status != "expr" && v.status != "code" && v.status != "off") {
+            issues_.push_back({lines[i], v.id, "status '" + at(r, cStatus) + "' is not expr, code or off: rule skipped"});
+            continue;
+        }
+        bool dup = false;
+        for (const auto& o : rules_) dup = dup || o.id == v.id;
+        if (dup) {
+            issues_.push_back({lines[i], v.id, "the rule id is used by an earlier row: row skipped"});
+            continue;
         }
         if (v.status == "expr") {
             std::string err;
             ExprPtr e = Parser::ParseText(v.text, &err);
-            if (!e) v.parseError = err.empty() ? "does not parse" : err;
+            if (!e) {
+                v.parseError = err.empty() ? "does not parse" : err;
+                issues_.push_back({lines[i], v.id, "the expression does not parse (" + v.parseError + "): rule not checked"});
+            }
             else {
                 v.lengthRule = UsesLengthOfV(*e);
                 v.expr = std::shared_ptr<const ValidationExpr>(e.release());
@@ -1055,6 +1168,62 @@ const ValidationRule* RuleSet::Find(const std::string& id) const {
         if (r.id == id) return &r;
     return nullptr;
 }
+
+namespace {
+
+// The arm keys a path names explicitly (caseN, case(a|b)); empty when it names none.
+std::vector<std::string> PathArmKeys(const std::string& path) {
+    std::vector<std::string> keys;
+    for (size_t p = path.find("case"); p != std::string::npos; p = path.find("case", p + 4)) {
+        size_t q = p + 4;
+        if (q < path.size() && path[q] == '(') {
+            size_t e = path.find(')', q);
+            if (e == std::string::npos) break;
+            std::string list = path.substr(q + 1, e - q - 1);
+            for (size_t a = 0; a <= list.size();) {
+                size_t bar = list.find('|', a);
+                if (bar == std::string::npos) bar = list.size();
+                keys.push_back(list.substr(a, bar - a));
+                a = bar + 1;
+            }
+        } else if (q < path.size() && path[q] != '*') {
+            size_t e = q;
+            while (e < path.size() && path[e] != '/' && path[e] != '[') ++e;
+            keys.push_back(path.substr(q, e - q));
+        }
+    }
+    return keys;
+}
+
+// A rule written "f('SIG.x') != N or ..." (or "not in {..}") only judges when SIG.x is N: when SIG is the rule's
+// own field and its path names union arms, one of them must be N's, or the rule can never reject anything.
+std::string GuardExcluded(const ValidationExpr& e, const std::string& path, const std::string& sig) {
+    if (e.k != ValidationExpr::K::Or || e.kids.empty()) return "";
+    const ValidationExpr& g = *e.kids[0];
+    if (g.k != ValidationExpr::K::Cmp || g.cmps.size() != 1 || (g.cmps[0] != "!=" && g.cmps[0] != "not in")) return "";
+    const ValidationExpr& call = *g.kids[0];
+    if (call.k != ValidationExpr::K::Call || call.name != "f" || call.kids.empty() || call.kids[0]->k != ValidationExpr::K::Lit) return "";
+    const std::string spec = call.kids[0]->lit.s;
+    if (spec.compare(0, sig.size(), sig) != 0 || spec.size() <= sig.size() || spec[sig.size()] != '.') return "";
+    std::vector<std::string> arms = PathArmKeys(path);
+    // A path through a default arm takes every key no case names: the guard's value may be one of them.
+    if (arms.empty() || path.find("default") != std::string::npos) return "";
+    std::vector<std::string> wanted;
+    const ValidationExpr& rhs = *g.kids[1];
+    auto add = [&](const EV& x) {
+        if (x.integral()) wanted.push_back(std::to_string(x.i));
+    };
+    if (rhs.k == ValidationExpr::K::Lit) add(rhs.lit);
+    else if (rhs.k == ValidationExpr::K::List)
+        for (const auto& k : rhs.kids)
+            if (k->k == ValidationExpr::K::Lit) add(k->lit);
+    if (wanted.empty()) return "";
+    for (const auto& w : wanted)
+        if (std::find(arms.begin(), arms.end(), w) != arms.end()) return "";
+    return "its guard (" + spec + ") selects union arms its path excludes: it could never reject a value";
+}
+
+}  // namespace
 
 void RuleSet::Bind(const PatternCatalog& catalog) {
     Impl& im = *impl_;
@@ -1092,7 +1261,15 @@ void RuleSet::Bind(const PatternCatalog& catalog) {
             b.rule = &r;
             b.key = key;
             bool byId = false;
-            b.targets = ResolvePatternPath(*root, r.path, r.member, false, &byId);
+            b.targets = ResolvePatternPath(*root, r.path, r.member, false, &byId, rt);
+            if (b.targets.empty() && !ResolvePatternPath(*root, r.path, r.member, false, nullptr).empty()) {
+                im.coverage.push_back({r.id, key, "not placed", "its path names a record-type arm " + rt + " records never take"});
+                continue;
+            }
+            if (std::string why = GuardExcluded(*r.expr, r.path, sig); !why.empty()) {
+                im.coverage.push_back({r.id, key, "not placed", why});
+                continue;
+            }
             if (b.targets.empty()) {
                 im.coverage.push_back({r.id, key, "not placed", "path " + r.path + (r.member.empty() ? "" : " member " + r.member) + " names no part of the pattern"});
                 continue;
@@ -1236,7 +1413,7 @@ struct RecordRun : EvalCtx {
     size_t cur = 0;       // the subrecord whose value is judged
     size_t curElem = 0;   // which value of its node (a list's element) is judged
     size_t curElems = 0;  // how many values that node has in the field
-    std::map<std::pair<size_t, std::string>, EV> fcache;
+    std::map<std::pair<size_t, std::string>, std::vector<EV>> fcache;
     std::unordered_map<std::string, int64_t> counts;
 
     RecordRun(const Runner& r, const Node& n) : run(r), node(n), rt(SigText(n.sig())) {}
@@ -1280,7 +1457,12 @@ struct Runner {
     const TargetTypeFn& typeOf;
     const std::vector<std::string>& masters;
     bool localized = false;
-    mutable std::atomic<uint64_t> evaluated{0}, notJudged{0}, undecodable{0};
+    mutable std::atomic<uint64_t> evaluated{0}, notJudged{0}, noRecord{0}, unreadable{0}, undecodable{0};
+    void Count(const Unjudged& u) const {
+        ++notJudged;
+        if (u.cause == Cause::NoRecord) ++noRecord;
+        else if (u.cause == Cause::Unreadable) ++unreadable;
+    }
 
     std::string FormKey(uint32_t stored) const { return FormKeyOf(masters, doc.name(), stored); }
 
@@ -1331,30 +1513,32 @@ EV RecordRun::F(const std::string& spec) {
     }
     const size_t at = Occurrence(fs.sig);
     if (at == SIZE_MAX) return EV::MakeNone();
-    auto key = std::make_pair(at, spec);
-    if (auto c = fcache.find(key); c != fcache.end()) return c->second;
     const SubDecoded& d = dec[at];
     if (!d.ok) Cannot("f: the field does not decode");
-    EV out;
-    {
+    // The values once per field and spec (a long list stays linear); the pairing is decided on every call.
+    auto key = std::make_pair(at, spec);
+    auto c = fcache.find(key);
+    if (c == fcache.end()) {
         std::vector<EV> vals;
         for (const NodeHit& h : d.hits)
             for (const PathTarget& t : fs.targets)
                 if (t.node == h.node) vals.push_back(FromHit(h, t.count));
-        // In the rule's own field, a member of each list element pairs with the element judged.
-        if (at == cur && curElems > 1 && vals.size() == curElems) return vals[curElem];
-        if (vals.size() == 1) out = vals[0];
-        else if (!vals.empty()) out = EV::MakeList(std::move(vals));
+        c = fcache.emplace(key, std::move(vals)).first;
     }
-    fcache[key] = out;
-    return out;
+    const std::vector<EV>& vals = c->second;
+    // In the rule's own field, a member of each list element pairs with the element judged.
+    if (at == cur && curElems > 1 && vals.size() == curElems) return vals[curElem];
+    if (vals.size() == 1) return vals[0];
+    if (vals.empty()) return EV::MakeNone();
+    return EV::MakeList(vals);
 }
 
 EV RecordRun::TargetType(uint32_t stored) {
     std::string t;
     int r = run.typeOf(stored, &t);
-    if (r == 1) return EV::MakeStr(t);
-    Cannot(r == 0 ? "the FormID names no record" : "the target is in a master that can't be read");
+    if (r == 1) return EV::MakeStr(t.substr(0, t.find('@')));
+    if (r == 0) Cannot("the FormID names no record", Cause::NoRecord);
+    Cannot("the target is in a master that can't be read", Cause::Unreadable);
 }
 
 void Runner::Decode(RecordRun& rr) const {
@@ -1433,18 +1617,18 @@ void Runner::Judge(RecordRun& rr, std::vector<RuleFinding>* out) {
                     bool ok;
                     try {
                         ok = Truth(Eval(*r.expr, rr));
-                    } catch (const Unjudged&) {
-                        ++notJudged;
+                    } catch (const Unjudged& u) {
+                        Count(u);
                         continue;
                     }
                     ++evaluated;
                     if (ok) continue;
                     std::string tt;
                     if (x.fid) {
-                        try {
-                            EV t2 = rr.TargetType(static_cast<uint32_t>(x.i));
-                            tt = t2.s;
-                        } catch (const Unjudged&) {
+                        std::string full;
+                        if (typeOf(static_cast<uint32_t>(x.i), &full) == 1) {
+                            size_t at = full.find('@');
+                            tt = at == std::string::npos ? full : full.substr(0, at) + ", as " + full.substr(at + 1);
                         }
                     }
                     RuleFinding f;
@@ -1752,10 +1936,12 @@ void CoedOwner(CodeCtx& c) {  // S-SHARED-151
         if (owner == 0) continue;
         std::string t;
         if (c.run.typeOf(owner, &t) != 1) continue;
+        t = t.substr(0, t.find('@'));
         if (t == "NPC_") {
             if (second == 0 || second == 0xFFFFFFFF) continue;
             std::string g;
             int r = c.run.typeOf(second, &g);
+            g = g.substr(0, g.find('@'));
             if (r == 1 && g != "GLOB") c.Report("COED.global_variable_or_rank", c.run.FormKey(second) + " (" + g + ")", "");
         } else if (t == "FACT") {
             if (static_cast<int32_t>(second) < -1) c.Report("COED.global_variable_or_rank", std::to_string(static_cast<int32_t>(second)), "");
@@ -2002,6 +2188,8 @@ void ValidateRecords(const Document& doc, const std::vector<const Node*>& record
     if (stats) {
         stats->evaluated += run.evaluated;
         stats->notJudged += run.notJudged;
+        stats->noRecord += run.noRecord;
+        stats->unreadable += run.unreadable;
         stats->undecodable += run.undecodable;
     }
 }

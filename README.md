@@ -799,13 +799,21 @@ valid value is in plain English. A severity is changed by editing its row. Rules
 checked in code, each tied to its rule id (`status` `code`); rows with `status` `off` are not checked and say why.
 Each value a rule rejects is a finding whose code is the rule id, with the form, the field, the value, what a valid
 one is and why it matters in the Creation Kit or the game. A rule on a FormID's target reads the masters' files
-(`--data`); a target in a master that can't be read is not judged, and the report says how many were not.
+(`--data`); a value that can't be judged (a FormID naming no record, a target in a master that can't be read) is
+counted per cause in the report. A bad row of the rule file (a severity other than the three, an expression that does
+not parse or is nested too deep) is skipped and named; every other rule still runs.
+
+Exit codes: `check` exits 1 when a plugin has a structural error (the codes in the table above); validation findings
+never change the exit code unless `--strict` is given, so Bethesda's own masters check with exit code 0. `--fix`
+fixes structural findings only (rule findings have no automatic fix; naming a rule id says so) and exits 1 on what
+it could not fix structurally.
 
 ```
 skqeedit check X.esp --data <folder>                      structure checks plus the rules' errors and warnings
 skqeedit check X.esp --validation info                    every severity (error, warning, info; off)
 skqeedit check X.esp --rule F-WEAP-001,C-NAVI-*           only those rules (a trailing * matches a prefix)
 skqeedit check X.esp --no-validation                      the structure checks only
+skqeedit check X.esp --strict                             an error-severity rule finding also gives exit code 1
 skqeedit rules [--all] [--json]                           the rules: how each is checked, and where it is placed
 ```
 

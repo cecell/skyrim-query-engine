@@ -1,6 +1,6 @@
 // libFuzzer target: every input is tried as a plugin (index + decode every
-// field of every record, and the validation rules on every record), a strings
-// file, and a zlib stream. Built only with
+// field of every record, and the validation rules on every record), a rule
+// expression, a strings file, and a zlib stream. Built only with
 // -DSKQE_FUZZ=ON (MSVC /fsanitize=fuzzer,address); see README.
 //
 //   skqe_fuzz corpus_dir [-max_total_time=600]
@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <sstream>
 
 #include "inflate.h"
@@ -104,6 +105,13 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
         std::vector<edit::RuleFinding> file;
         doc->Index();
         edit::ValidateRecords(*doc, recs, Catalog(), vo, [](uint32_t, std::string*) { return -1; }, {}, &per, &file, nullptr);
+    }
+    // The rule evaluator: the input as an expression, judged with a few values of v.
+    if (size > 0 && size <= 2048) {
+        const std::string expr(reinterpret_cast<const char*>(data), size);
+        static const double vs[] = {0, 1, -1, 4294967295.0, -9.3e18, 3.4028234663852886e+38, std::numeric_limits<double>::quiet_NaN()};
+        bool r = false;
+        for (double v : vs) edit::EvaluateForTest(expr, v, &r);
     }
     if (size > 1) {
         StringTables t;

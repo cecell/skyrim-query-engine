@@ -3243,7 +3243,8 @@ struct Editor::Impl {
             return 1;
         }
         bool unknown = false;
-        for (uint32_t m = h; m < SelfIndex(); ++m) {
+        // The last master that defines the FormID wins (it loads last): from the last master down to the owner.
+        for (uint32_t m = SelfIndex(); m-- > h;) {
             Document* d = MasterDocument(m);
             if (!d) {
                 unknown = true;

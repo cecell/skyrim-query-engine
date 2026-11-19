@@ -1340,7 +1340,8 @@ const Pattern* ArmOfKey(const Pattern& p, const std::string& key) {
     return nullptr;
 }
 
-void WalkPath(const Pattern& p, const std::vector<PathTok>& toks, const std::string& id, std::vector<PathTarget>* out, int depth) {
+void WalkPath(const Pattern& p, const std::vector<PathTok>& toks, const std::string& id, std::vector<PathTarget>* out, int depth,
+              const std::string& rt = "") {
     if (depth > 64) return;
     auto rest = [&](size_t from, std::optional<size_t> idx) {
         std::vector<PathTok> r;
@@ -1351,10 +1352,10 @@ void WalkPath(const Pattern& p, const std::vector<PathTok>& toks, const std::str
     const PathTok* t = toks.empty() ? nullptr : &toks[0];
     switch (p.type) {
         case PType::Opt:
-            if (t && t->name == "opt") WalkPath(*p.body, rest(1, t->index), id, out, depth + 1);
-            else WalkPath(*p.body, toks, id, out, depth + 1);
+            if (t && t->name == "opt") WalkPath(*p.body, rest(1, t->index), id, out, depth + 1, rt);
+            else WalkPath(*p.body, toks, id, out, depth + 1, rt);
             return;
-        case PType::Window: WalkPath(*p.body, toks, id, out, depth + 1); return;
+        case PType::Window: WalkPath(*p.body, toks, id, out, depth + 1, rt); return;
         case PType::Union: {
             std::vector<const Pattern*> arms;
             bool consumed = false;
@@ -1385,8 +1386,17 @@ void WalkPath(const Pattern& p, const std::vector<PathTok>& toks, const std::str
                 for (const auto& r : p.ranges) arms.push_back(std::get<2>(r).get());
                 if (p.deflt) arms.push_back(p.deflt.get());
             }
+            if (!rt.empty() && p.on == "$@RT") {
+                // Only the record type's own arm can be taken.
+                const Pattern* own = ArmOfKey(p, rt);
+                if (!own) own = p.deflt.get();
+                std::vector<const Pattern*> keep;
+                for (const Pattern* a : arms)
+                    if (a == own) keep.push_back(a);
+                arms = keep;
+            }
             const std::vector<PathTok> next = consumed ? rest(1, t->index) : toks;
-            for (const Pattern* a : arms) WalkPath(*a, next, id, out, depth + 1);
+            for (const Pattern* a : arms) WalkPath(*a, next, id, out, depth + 1, rt);
             return;
         }
         case PType::Repeat:
@@ -1394,8 +1404,8 @@ void WalkPath(const Pattern& p, const std::vector<PathTok>& toks, const std::str
                 out->push_back({&p, true});
                 return;
             }
-            if (t && t->name == "repeat") WalkPath(*p.body, rest(1, t->index), id, out, depth + 1);
-            else WalkPath(*p.body, toks, id, out, depth + 1);
+            if (t && t->name == "repeat") WalkPath(*p.body, rest(1, t->index), id, out, depth + 1, rt);
+            else WalkPath(*p.body, toks, id, out, depth + 1, rt);
             return;
         case PType::Seq:
         case PType::Packed:
@@ -1409,7 +1419,7 @@ void WalkPath(const Pattern& p, const std::vector<PathTok>& toks, const std::str
                     FindId(*item.first, id, &inside, depth + 1);
                     if (inside.empty()) return;
                 }
-                WalkPath(*item.first, rest(1, std::nullopt), id, out, depth + 1);
+                WalkPath(*item.first, rest(1, std::nullopt), id, out, depth + 1, rt);
                 return;
             }
             if (t) return;  // a token that names no part of a seq
@@ -1430,14 +1440,20 @@ void WalkPath(const Pattern& p, const std::vector<PathTok>& toks, const std::str
 
 }  // namespace
 
-std::vector<PathTarget> ResolvePatternPath(const Pattern& root, const std::string& path, const std::string& id, bool whole, bool* byId) {
+std::vector<PathTarget> ResolvePatternPath(const Pattern& root, const std::string& path, const std::string& id, bool whole, bool* byId,
+                                           const std::string& rt) {
     std::vector<PathTarget> out;
     if (byId) *byId = false;
     if (whole && path.empty() && id.empty()) {
         out.push_back({&root, false});
         return out;
     }
-    WalkPath(root, PathTokens(path), id, &out, 0);
+    WalkPath(root, PathTokens(path), id, &out, 0, rt);
+    if (out.empty() && !rt.empty()) {
+        std::vector<PathTarget> anyType;
+        WalkPath(root, PathTokens(path), id, &anyType, 0);
+        if (!anyType.empty()) return out;  // the path fits, but only through another record type's arm
+    }
     if (out.empty() && !id.empty()) {
         // The path no longer fits the pattern (the catalog's layout changed): the member by its id, when one
         // member has it (or, for a path through any arm, every arm's member of that id).

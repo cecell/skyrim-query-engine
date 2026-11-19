@@ -1732,6 +1732,9 @@ std::string JsonText(const std::string& v) {
     return q;
 }
 
+// A validation rule's id (A-CAMS-001, T-WEAP-001): a letter, '-', ...; the structural checks' codes have no '-'.
+bool IsRuleCode(const std::string& c) { return c.size() > 2 && c[1] == '-' && std::isupper(static_cast<unsigned char>(c[0])); }
+
 // The validation rules next to the exe, placed on the catalog. False (with *err) when the file is missing or broken.
 bool LoadRules(const skqe::PatternCatalog& cat, skqe::edit::RuleSet* rules, std::string* err) {
     std::string text;
@@ -1780,6 +1783,8 @@ int CmdRules(const std::vector<std::wstring>& args) {
         if (c.status == "placed" && !c.detail.empty()) byIdOf.insert(c.rule);
         else if (c.status == "not placed" && notPlaced[c.rule].empty()) notPlaced[c.rule] = c.key + ": " + c.detail;
     }
+    for (const auto& i : rules.issues())
+        fprintf(stderr, "validation_rules.csv line %zu%s: %s\n", i.line, i.rule.empty() ? "" : (" (" + i.rule + ")").c_str(), i.reason.c_str());
     std::map<std::string, size_t> byStatus;
     std::string out = json ? "[" : "";
     bool first = true;
@@ -1821,7 +1826,7 @@ int CmdCheck(const std::vector<std::wstring>& args) {
     std::vector<std::wstring> files;
     std::wstring csvPath, out;
     CheckOptions copt;
-    bool json = false, summary = false, fix = false, overwrite = false, dryRun = false, validate = true;
+    bool json = false, summary = false, fix = false, overwrite = false, dryRun = false, validate = true, strict = false;
     std::set<std::string> codes;
     std::vector<std::string> onlyRules;
     auto split = [](const std::string& list, std::vector<std::string>* out) {
@@ -1837,6 +1842,7 @@ int CmdCheck(const std::vector<std::wstring>& args) {
         const std::wstring& a = args[i];
         if (a == L"--data" && i + 1 < args.size()) copt.data = args[++i];
         else if (a == L"--no-validation") validate = false;
+        else if (a == L"--strict") strict = true;
         else if (a == L"--validation" && i + 1 < args.size()) {
             std::wstring v = args[++i];
             if (v == L"off") validate = false;
@@ -1873,9 +1879,24 @@ int CmdCheck(const std::vector<std::wstring>& args) {
     if (files.empty() || (fix && (files.size() != 1 || (out.empty() && !dryRun)))) {
         fprintf(stderr,
                 "usage: skqeedit check <plugin|folder>... [--data <folder>] [--json] [--csv out.csv] [--summary]\n"
-                "       [--validation error|warning|info|off] [--no-validation] [--rule ID,PREFIX*,..]\n"
+                "       [--validation error|warning|info|off] [--no-validation] [--rule ID,PREFIX*,..] [--strict]\n"
                 "       skqeedit check <plugin> --fix [CODE,..] (--out <file> | --dry-run) [--overwrite] [--data <folder>]\n");
         return 2;
+    }
+    // Rule ids (A-CAMS-001, ...) name validation findings: they have no automatic fix.
+    bool onlyRuleCodes = !codes.empty();
+    for (auto it = codes.begin(); it != codes.end();) {
+        if (IsRuleCode(*it)) {
+            printf("fix: %s is a validation rule: rule findings have no automatic fix\n", it->c_str());
+            it = codes.erase(it);
+        } else {
+            onlyRuleCodes = false;
+            ++it;
+        }
+    }
+    if (fix && onlyRuleCodes) {
+        puts("fix: nothing to fix");
+        return 0;
     }
     if (std::vector<std::string> unknown = UnknownCheckCodes(codes); !unknown.empty()) {
         std::string list;
@@ -1891,10 +1912,13 @@ int CmdCheck(const std::vector<std::wstring>& args) {
         return 2;
     }
     skqe::edit::RuleSet rules;
+    if (!validate && !onlyRules.empty()) fprintf(stderr, "--rule is ignored: the validation layer is off\n");
     if (validate) {
         if (!LoadRules(cat, &rules, &err)) {
             fprintf(stderr, "validation is off: %s\n", err.c_str());
         } else {
+            for (const auto& i : rules.issues())
+                fprintf(stderr, "validation_rules.csv line %zu%s: %s\n", i.line, i.rule.empty() ? "" : (" (" + i.rule + ")").c_str(), i.reason.c_str());
             copt.validation.rules = &rules;
             copt.validation.only = onlyRules;
             std::string unknown;
@@ -1907,6 +1931,17 @@ int CmdCheck(const std::vector<std::wstring>& args) {
             if (!unknown.empty()) {
                 fprintf(stderr, "--rule: no rule has the id(s) %s\n", unknown.c_str());
                 return 2;
+            }
+            // A rule below the severity filter reports nothing: say so.
+            static const char* names[] = {"error", "warning", "info"};
+            for (const auto& r : rules.rules()) {
+                bool named = false;
+                for (const auto& o : onlyRules)
+                    named = named || r.id == o || (!o.empty() && o.back() == '*' && r.id.compare(0, o.size() - 1, o, 0, o.size() - 1) == 0);
+                const int rank = skqe::edit::SeverityRank(r.severity);
+                if (named && rank > copt.validation.lowest)
+                    fprintf(stderr, "--rule: %s is %s: its findings show only with --validation %s\n", r.id.c_str(), r.severity.c_str(), names[rank]);
+                if (named && r.status == "off") fprintf(stderr, "--rule: %s is not checked (%s)\n", r.id.c_str(), r.skip.c_str());
             }
         }
     }
@@ -1928,7 +1963,7 @@ int CmdCheck(const std::vector<std::wstring>& args) {
         bool err1 = false;
         std::set<std::string> seen;
         for (const auto& f : rep.findings) {
-            if (f.severity == "error") err1 = true;
+            if (f.severity == "error" && (strict || !IsRuleCode(f.code))) err1 = true;
             auto& pc = perCode[f.code];
             ++pc.first;
             if (seen.insert(f.code).second) ++pc.second;
@@ -1990,7 +2025,7 @@ int CmdCheck(const std::vector<std::wstring>& args) {
         fputs(("after: " + CheckLog(after)).c_str(), stdout);
         // Saved, but errors are left: the exit code says so (1), as a check with errors does.
         for (const auto& f : after.findings)
-            if (f.severity == "error") return 1;
+            if (f.severity == "error" && !IsRuleCode(f.code)) return 1;
         return 0;
     }
     if (csv) fclose(csv);
@@ -2060,7 +2095,7 @@ was not asked to change as it was.
       written; note: harmless), the form and field, what the game does, and the
       fix if there is one. --data names the masters' folder (default: the
       plugin's own). --json: one JSON object per plugin. --summary: counts per
-      code over all plugins. Exit code 1 when any plugin has an error.
+      code over all plugins. Exit code 1 when any plugin has a structural error.
       The validation layer also judges each value against the rules in
       validation_rules.csv (next to the exe): a finding per value a rule
       rejects, its code the rule id, its severity the rule's (error, warning,
@@ -2068,7 +2103,13 @@ was not asked to change as it was.
       Creation Kit or the game. A rule on a FormID's target reads the masters'
       files (--data). --validation error|warning|info|off: the lowest
       severity reported (default warning: errors and warnings);
-      --no-validation: off. --rule ID,PREFIX*,..: only those rules.
+      --no-validation: off. --rule ID,PREFIX*,..: only those rules (a rule
+      below the severity filter, or not checked, is said on stderr). A bad row
+      of the rule file is skipped and named; the other rules run.
+      Exit code: 1 when a plugin has a structural error; validation findings
+      do not change it unless --strict is given (then an error-severity rule
+      finding counts too). --fix fixes structural findings only (rule
+      findings have no automatic fix) and exits on what it could not fix.
   skqeedit rules [--all] [--json]
       The validation rules: how each is checked (an expression, in code, or
       not, and why), and the fields it is placed on. Without --all only the

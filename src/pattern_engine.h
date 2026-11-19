@@ -107,8 +107,10 @@ struct PathTarget {
 };
 // A path that no longer fits the pattern falls back to the member `id` names when one member has it (any
 // number for a path through union arms); *byId says so.
+// With `rt`, a union on the record type ($@RT) takes only that type's arm: a path naming another arm resolves to
+// nothing.
 std::vector<PathTarget> ResolvePatternPath(const Pattern& root, const std::string& path, const std::string& id, bool whole,
-                                           bool* byId = nullptr);
+                                           bool* byId = nullptr, const std::string& rt = "");
 
 // One value a wanted node decoded, as stored: the number behind an enum, flags or a FormID (formId set), a
 // bool as 0 / 1, a "Default" float as the largest float; a structure as DecodeSubrecord gives it.
