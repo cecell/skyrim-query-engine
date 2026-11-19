@@ -408,6 +408,43 @@ std::vector<std::string> FullLoadOrder(const std::wstring& pluginsTxt, const std
     return out;
 }
 
+bool HasLandRecord(const Node& n) {
+    for (const auto& c : n.children) {
+        if (c->isGroup ? HasLandRecord(*c) : std::memcmp(c->header.data(), "LAND", 4) == 0) return true;
+    }
+    return false;
+}
+
+// Whether a world (as the plugin stores it) has any LAND in the plugin or its masters: 1 yes, 0 none anywhere, -1
+// none found and a master's file could not be read.
+int WorldHasAnyLand(Editor& ed, uint32_t world) {
+    const Document& self = ed.document();
+    const std::vector<std::string> masters = ed.masters();
+    const std::string owner = LowerText(OwnerOf(self, masters, world));
+    bool unread = false;
+    auto in = [&](const Document& d, const std::vector<std::string>& dm) {
+        const uint32_t local = LocalIn(d, dm, owner, world);
+        const auto* f = local == UINT32_MAX ? nullptr : d.Find(local);
+        if (!f || f->empty()) return false;
+        const Path& wp = (*f)[0];
+        const Node* parent = d.At(Path(wp.begin(), wp.end() - 1));
+        const size_t k = wp.back() + 1;
+        if (!parent || k >= parent->children.size()) return false;
+        const Node& kids = *parent->children[k];
+        return kids.isGroup && kids.groupType() == 1 && kids.groupLabel() == local && HasLandRecord(kids);
+    };
+    if (in(self, masters)) return 1;
+    for (uint32_t m = 0; m < masters.size(); ++m) {
+        Document* d = ed.MasterFile(m);
+        if (!d) {
+            unread = true;
+            continue;
+        }
+        if (in(*d, MastersOfDocument(*d))) return 1;
+    }
+    return unread ? -1 : 0;
+}
+
 const PersistenceText* TextOf(const Editor& ed, const std::string& id) {
     const auto& t = ed.editData().persistence;
     return t ? t->Find(id) : nullptr;
@@ -1214,7 +1251,8 @@ void CheckPersistence(Editor& ed, const std::function<bool(const std::string&)>&
             i = j;
         }
     };
-    uint64_t landUnknown = 0;
+    uint64_t landUnknown = 0, landless = 0;
+    std::unordered_map<uint32_t, int> landed;  // world -> WorldHasAnyLand
     for (size_t i = 0; i < refs.size(); ++i) {
         const Node& n = *refs[i].node;
         if (n.flags() & kFlagDeleted) continue;
@@ -1250,6 +1288,13 @@ void CheckPersistence(Editor& ed, const std::function<bool(const std::string&)>&
                 continue;
             }
             if (has == 0) {
+                // A world with no land at all (the parent's, for a world that uses it) is built of statics: skipped.
+                auto known = landed.find(landWorld);
+                if (known == landed.end()) known = landed.emplace(landWorld, WorldHasAnyLand(ed, landWorld)).first;
+                if (known->second != 1) {
+                    ++landless;
+                    continue;
+                }
                 auto nameOf = [&](uint32_t w) {
                     Editor::Located l;
                     std::string e;
@@ -1265,6 +1310,9 @@ void CheckPersistence(Editor& ed, const std::function<bool(const std::string&)>&
             }
         }
     }
+    if (landless)
+        skipped->push_back("persistence: " + std::to_string(landless) +
+                           " persistent exterior reference(s) in worlds with no land at all: not judged for land (P-090)");
     if (landUnknown) skipped->push_back("persistence: " + std::to_string(landUnknown) + " persistent exterior reference(s) not judged for land: the masters' files were not read");
     if (baseUnknown) skipped->push_back("persistence: " + std::to_string(baseUnknown) + " reference(s) whose base object is in a master that was not read: base rules not judged");
 

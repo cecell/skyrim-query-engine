@@ -401,7 +401,7 @@ documented in [SKQEEDIT_REFERENCE.md](SKQEEDIT_REFERENCE.md). Ops ask two questi
 `persistence_needed` (clearing Persistent on a reference that has a reason) and `make_persistent` (a field now points
 at a temporary reference: confirmed, it is made persistent); both carry the reasons in the result. `check` reports a
 temporary reference with a reason (one rule per reason id, P-001 to P-062), a persistent exterior reference where no
-cell has land (P-090) and, at `--validation info`, a persistent reference with no reason (P-091). The reasons' texts
+cell has land in a world that has land (P-090) and, at `--validation info`, a persistent reference with no reason (P-091). The reasons' texts
 are `persistence_reasons.csv` next to the exe.
 
 **The edit menu.** `skqeedit edit X.esp --form F` shows one record's values numbered 1..N, grouped by subrecord. Type

@@ -207,7 +207,8 @@ gets "none" (the game makes every temporary reference of a non-master plugin per
 a temporary reference with a reason gives one finding per reason (code = the reason id, severity from the rule row,
 the message its short reason); its own references and its masters' that it points at are judged, and an override it
 made temporary is judged with its masters' referrers. `P-090` (warning): a persistent exterior reference whose grid
-has no cell with LAND (a world with Use Land Data uses its parent's land at the same grid). `P-091` (info, so off by
+has no cell with LAND (a world with Use Land Data uses its parent's land at the same grid); a world with no LAND
+at all (its parent's, with Use Land Data) is skipped. `P-091` (info, so off by
 default): a persistent reference with no reason in the plugin and its masters.
 
 ## Ask the tool: `describe`

@@ -164,13 +164,18 @@ Bytes ReasonPlugin(bool* opsOk = nullptr) {
 }
 
 // A Skyrim.esm stand-in: Tamriel (D3C) with a LAND at (0,0) only (cell 000912 at (1,0) has none); WhiterunWorld (D40)
-// uses Tamriel's land (PNAM bit 0, WNAM D3C); MarkarthWorld (D41) has Tamriel as parent but not its land. An interior
+// uses Tamriel's land (PNAM bit 0, WNAM D3C); MarkarthWorld (D41) has Tamriel as parent but not its land, and a LAND
+// of its own at (5,5) only. MazeWorld (D42) has a cell but no LAND anywhere; MazeCity (D43) uses MazeWorld's land
+// (none). An interior
 // cell 000920: a persistent reference 000921 linked from 000922 (XLKR), a temporary one 000923.
 Bytes LandMaster() {
     Bytes tamriel = World(0x00000D3C, "Tamriel",
                           Join({GridCell(0x00000910, 0, 0, Rec("LAND", 0, 0x00000911, Sub("DATA", U32Bytes(0)))), GridCell(0x00000912, 1, 0)}));
     Bytes whiterun = World(0x00000D40, "WhiterunWorld", {}, Join({Sub("WNAM", U32Bytes(0x00000D3C)), Sub("PNAM", Bytes{1, 0})}));
-    Bytes markarth = World(0x00000D41, "MarkarthWorld", {}, Join({Sub("WNAM", U32Bytes(0x00000D3C)), Sub("PNAM", Bytes{0, 0})}));
+    Bytes markarth = World(0x00000D41, "MarkarthWorld", GridCell(0x00000930, 5, 5, Rec("LAND", 0, 0x00000931, Sub("DATA", U32Bytes(0)))),
+                           Join({Sub("WNAM", U32Bytes(0x00000D3C)), Sub("PNAM", Bytes{0, 0})}));
+    Bytes maze = World(0x00000D42, "MazeWorld", GridCell(0x00000940, 0, 0));
+    Bytes mazeCity = World(0x00000D43, "MazeCity", {}, Join({Sub("WNAM", U32Bytes(0x00000D42)), Sub("PNAM", Bytes{1, 0})}));
     Bytes cell = Rec("CELL", 0, 0x00000920, Join({Sub("EDID", Str("Inside")), Sub("DATA", Bytes{1, 0})}));
     Bytes kids = Join({Group(0x00000920, 8, Ref("REFR", 0x400, 0x00000921, 0x00000A01)),
                        Group(0x00000920, 9, Join({Ref("REFR", 0, 0x00000922, 0x00000A01, Sub("XLKR", Ids({0, 0x00000921}))),
@@ -178,7 +183,7 @@ Bytes LandMaster() {
     Bytes interior = Top("CELL", Group(0, 2, Group(0, 3, Join({cell, Group(0x00000920, 6, kids)}))));
     Bytes tes4 = Rec("TES4", 1, 0, Sub("HEDR", Hedr(1.71f, 20, 0x1000)));
     return Join({tes4, Top("STAT", Rec("STAT", 0, 0x00000A01, Sub("EDID", Str("Rock")))), interior,
-                 Top("WRLD", Join({tamriel, whiterun, markarth}))});
+                 Top("WRLD", Join({tamriel, whiterun, markarth, maze, mazeCity}))});
 }
 
 // A world's persistent cell (own CELL `cell`) holding `refs` in its persistent children group.
@@ -199,7 +204,10 @@ Bytes LandPlugin() {
                                Ref("REFR", 0x400, 0x01000A20, rock, {}, 100, 100));
     Bytes m = PersistentCellOf(0x00000D41, "MarkarthWorld", Join({Sub("WNAM", U32Bytes(0x00000D3C)), Sub("PNAM", Bytes{0, 0})}), 0x01000A02,
                                Ref("REFR", 0x400, 0x01000A30, rock, {}, 100, 100));
-    return Join({Tes4WithSkyrim(), Top("WRLD", Join({t, w, m}))});
+    Bytes z = PersistentCellOf(0x00000D42, "MazeWorld", {}, 0x01000A03, Ref("REFR", 0x400, 0x01000A40, rock, {}, 100, 100));
+    Bytes zc = PersistentCellOf(0x00000D43, "MazeCity", Join({Sub("WNAM", U32Bytes(0x00000D42)), Sub("PNAM", Bytes{1, 0})}), 0x01000A04,
+                                Ref("REFR", 0x400, 0x01000A50, rock, {}, 9000, 9000));
+    return Join({Tes4WithSkyrim(), Top("WRLD", Join({t, w, m, z, zc}))});
 }
 
 // Test.esp overriding the master's references: 000921 made temporary (its master copy is persistent and 000922 links
@@ -428,11 +436,15 @@ void TestPersistenceNoLand() {
     CHECK(!HasCode(rep, "P-090", "Test.esp:000A10"));
     CHECK(HasCode(rep, "P-090", "Test.esp:000A11"));
     CHECK(HasCode(rep, "P-090", "Test.esp:000A12"));
-    // The city worlds: WhiterunWorld uses Tamriel's land (PNAM Use Land Data); MarkarthWorld does not.
+    // The city worlds: WhiterunWorld uses Tamriel's land (PNAM Use Land Data); MarkarthWorld does not, and has some
+    // land of its own (at (5,5)), so its landless (0,0) is flagged.
     CHECK(!HasCode(rep, "P-090", "Test.esp:000A20"));
     CHECK(HasCode(rep, "P-090", "Test.esp:000A30"));
     for (const auto& fd : rep.findings)
         if (fd.code == "P-090" && fd.form == "Test.esp:000A30") CHECK(Has(fd.what, "MarkarthWorld") && Has(fd.what, "(0, 0)"));
+    // A world with no LAND at all is skipped (MazeWorld), and so is a child world that uses such a world's land.
+    CHECK(!HasCode(rep, "P-090", "Test.esp:000A40"));
+    CHECK(!HasCode(rep, "P-090", "Test.esp:000A50"));
     // A temporary reference stored with the world's persistent references: P-080.
     CHECK(HasCode(rep, "P-080", "Test.esp:000A13"));
     CHECK(CountCode(rep, "P-090") == 3);
