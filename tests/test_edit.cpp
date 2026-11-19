@@ -7074,6 +7074,7 @@ void TestSyncThenRebuild(const std::wstring& patterns) {
 #include "test_position_rules.inc"
 #include "test_position_rules2.inc"
 #include "test_persistence.inc"
+#include "test_persistence2.inc"
 #include "test_position_rules3.inc"
 
 }  // namespace
@@ -7249,6 +7250,7 @@ int wmain(int argc, wchar_t** argv) {
     RunPositionRuleTests();
     RunPositionRule2Tests();
     RunPersistenceTests();
+    RunPersistence330Tests();
     RunPositionRule3Tests();
     RemoveTestTemp();
     printf("%d passed, %d failed\n", g_passed, g_failed);

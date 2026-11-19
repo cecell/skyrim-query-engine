@@ -2983,6 +2983,11 @@ struct Editor::Impl {
         else e.facts_.rehomeCopies.erase(RecordIdentity(cell));
     }
 
+    static std::string NoPeriod(std::string s) {
+        while (!s.empty() && s.back() == '.') s.pop_back();
+        return s;
+    }
+
     // persistence_needed / make_persistent (persistence.h), judged on what the op changed. A placed reference that
     // loses its Persistent flag while it has a reason asks persistence_needed (refused unless confirmed). A field that
     // now points at a temporary placed reference in a way the Creation Kit makes persistent (a linked reference, an
@@ -3013,9 +3018,33 @@ struct Editor::Impl {
         };
         walk(doc.root(), oldRoot);
         if (changed.empty()) return true;
+        // A FormID as a record's identity (owner file, object ID), so a master-list op (add-master, sort-masters, ...)
+        // that shifts indexes makes no link new. The old tree's own master list reads the old copies.
+        std::vector<std::string> oldMasters;
+        {
+            Bytes scratch;
+            const uint8_t* body;
+            size_t size;
+            if (!oldRoot->children.empty() && Document::PlainBody(*oldRoot->children.front(), &scratch, &body, &size))
+                for (const SubView& v : ParseBody(body, size).subs)
+                    if (SigIs(v.sig, "MAST")) oldMasters.emplace_back(reinterpret_cast<const char*>(v.data), strnlen(reinterpret_cast<const char*>(v.data), v.size));
+        }
+        auto identity = [&](const std::vector<std::string>& dm, const std::string& self, uint32_t v) {
+            const uint32_t h = v >> 24;
+            return Lower(h < dm.size() ? dm[h] : self) + "|" + Hex6(v);
+        };
+        // The same record in the old tree: its FormID as the old master list stores it.
+        auto toOld = [&](uint32_t v) -> uint32_t {
+            const uint32_t h = v >> 24;
+            const std::string owner = Lower(h < e.masters_.size() ? e.masters_[h] : doc.name());
+            for (size_t i = 0; i < oldMasters.size(); ++i)
+                if (Lower(oldMasters[i]) == owner) return static_cast<uint32_t>(i) << 24 | (v & 0xFFFFFF);
+            if (owner == Lower(doc.name())) return static_cast<uint32_t>(oldMasters.size()) << 24 | (v & 0xFFFFFF);
+            return UINT32_MAX;
+        };
         std::unordered_map<uint32_t, const Node*> olds;
         for (const Ch& c : changed)
-            if (!c.old) olds[c.node->formId()] = nullptr;
+            if (!c.old) olds[toOld(c.node->formId())] = nullptr;
         if (!olds.empty()) {
             std::function<void(const Node&)> find = [&](const Node& n) {
                 for (const auto& ch : n.children) {
@@ -3029,7 +3058,7 @@ struct Editor::Impl {
         std::vector<uint32_t> targets;
         std::set<uint32_t> targetSet;
         for (Ch& c : changed) {
-            if (!c.old) c.old = olds[c.node->formId()];
+            if (!c.old) c.old = olds[toOld(c.node->formId())];
             const std::string rt = TypeOf(*c.node);
             // The copy before the op: the old tree's, else (an override new to the plugin) the master's.
             const Node* was = c.old;
@@ -3044,12 +3073,11 @@ struct Editor::Impl {
             if (IsPlacedType(rt) && was && (was->flags() & 0x400) && !(c.node->flags() & 0x400)) cleared.push_back(c.node->formId());
             std::vector<Editor::FormRef> now, then;
             if (!e.FormRefsOf(*c.node, &now)) continue;
-            std::multiset<std::tuple<std::string, std::string, uint32_t>> old;
+            std::multiset<std::tuple<std::string, std::string, std::string>> old;
             if (was && e.FormRefsOf(*was, &then)) {
-                for (const auto& r : then) {
-                    uint32_t v = wasDoc == &doc ? r.value : OursFrom(*wasDoc, wasMasters, r.value);
-                    old.insert({SigText(r.sig), r.path, v});
-                }
+                for (const auto& r : then)
+                    old.insert({SigText(r.sig), r.path,
+                                wasDoc == &doc ? identity(oldMasters, doc.name(), r.value) : identity(wasMasters, wasDoc->name(), r.value)});
             }
             Bytes scratch;
             const uint8_t* body = nullptr;
@@ -3061,7 +3089,7 @@ struct Editor::Impl {
                 parsed = true;
             }
             for (const auto& r : now) {
-                auto it = old.find({SigText(r.sig), r.path, r.value});
+                auto it = old.find({SigText(r.sig), r.path, identity(e.masters_, doc.name(), r.value)});
                 if (it != old.end()) {
                     old.erase(it);
                     continue;
@@ -3086,9 +3114,11 @@ struct Editor::Impl {
                 std::string msg;
                 for (const auto& pr : need)
                     msg += (msg.empty() ? "" : "; ") + pr.ref + " has " + std::to_string(pr.reasons.size()) + " reason(s) to stay persistent: " +
-                           pr.reasons[0].whyShort;
+                           NoPeriod(pr.reasons[0].whyShort);
                 res.persistence = PersistencePayload("persistence_needed", "Clear the Persistent flag anyway? " + msg, need);
-                if (!Confirm("persistence_needed", msg, force)) return false;
+                // Only the question's own answer passes it: force stays for structural overrides.
+                (void)force;
+                if (!Confirm("persistence_needed", msg, false)) return false;
             }
         }
         if (!targets.empty()) {
@@ -3096,16 +3126,29 @@ struct Editor::Impl {
                 for (uint32_t t : targets) {
                     const std::string key = FormKey(t);
                     const auto* f = doc.Find(t >> 24 >= SelfIndex() ? (SelfIndex() << 24 | (t & 0xFFFFFF)) : t);
+                    std::vector<uint32_t> copiedCells;
                     if (!f || f->empty()) {
                         MasterHit hit;
                         if (FindInMasters(t, &hit) != 1) return Fail("needs_data", key + ": its master's file was not found (give --data), so it can't be made persistent");
+                        const size_t firstChange = res.changes.size();
                         if (!CopyFromMaster(hit, key)) return false;
+                        for (size_t i = firstChange; i < res.changes.size(); ++i) {
+                            uint32_t cell;
+                            if (res.changes[i].what != "copy-as-override" || res.changes[i].form == key || !ResolveForm(res.changes[i].form, &cell, true)) continue;
+                            const auto* cf = doc.Find(cell);
+                            if (cf && !cf->empty() && TypeOf(*doc.At((*cf)[0])) == "CELL") {
+                                e.facts_.rehomeCopies.insert(RecordIdentity(cell));
+                                copiedCells.push_back(cell);
+                            }
+                        }
                     }
                     Value op = Value::Map();
                     op.Set("op", Value::Str("set-flags"));
                     op.Set("form", Value::Str(key));
                     op.Set("set", Value::Str("0x400"));
                     if (!OpSetFlags(op)) return false;
+                    // The grid cell it was copied through, now empty and as its master has it, goes again.
+                    for (uint32_t cell : copiedCells) DropVacatedCell(cell);
                     res.notes.push_back(key + " is now persistent (make_persistent confirmed)");
                 }
             } else {
@@ -3114,7 +3157,7 @@ struct Editor::Impl {
                 for (uint32_t t : targets) {
                     PersistenceResult pr = PersistenceReasonsOf(e, t, PersistenceScope{});
                     if (!pr.ok) continue;
-                    msg += (msg.empty() ? "" : "; ") + (pr.reasons.empty() ? pr.ref + " is temporary" : pr.reasons[0].whyShort);
+                    msg += (msg.empty() ? "" : "; ") + (pr.reasons.empty() ? pr.ref + " is temporary" : NoPeriod(pr.reasons[0].whyShort));
                     refs.push_back(std::move(pr));
                 }
                 if (!refs.empty()) {
@@ -3305,6 +3348,8 @@ struct Editor::Impl {
         std::string rt = TypeOf(node);
         OwnedBody b;
         if (!LoadBody(node, &b)) return false;
+        if (fieldText.rfind("Record Header", 0) == 0)
+            return Fail("bad_field", fieldText + " is the record header, not a field: set its flags with set-flags (\"set\" / \"clear\")");
         FieldPath fp;
         if (!ParseFieldPath(fieldText, &fp)) return Fail("bad_field", "cannot read field path " + fieldText);
         std::vector<size_t> occ;
@@ -11335,7 +11380,7 @@ const std::vector<ConfirmKind>& ConfirmKinds() {
     static const std::vector<ConfirmKind> k = {
         {"cell_crossing", "an exterior reference's new position is in another cell"},
         {"unknown_area", "an exterior reference's new position is in no cell with land (it leaves the world's known area)"},
-        {"persistence_needed", "a placed reference the Creation Kit keeps persistent (it has a reason) loses its Persistent flag"},
+        {"persistence_needed", "a placed reference the Creation Kit keeps persistent (it has a reason) loses its Persistent flag (force does not pass it)"},
         {"make_persistent", "a field now points at a temporary placed reference that must be persistent: set its Persistent flag"},
     };
     return k;

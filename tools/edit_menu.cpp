@@ -1120,7 +1120,7 @@ bool IsPluginName(const std::string& s) {
 }
 
 // /find: skqe dbq "<question>" --json (skqe.exe beside skqeedit.exe), its rows numbered; a number opens one.
-// Which record a row is (fields of dbq's --json answer this relies on, see doc 323):
+// Which record a row is (fields of dbq's --json answer this relies on):
 //   the form: the column "form" (Owner.esm:XXXXXX), else the question's one slot of kind "form";
 //   the plugin: the first of the columns in_plugin, plugin, winner_in, winning_plugin, winner whose value in this
 //   row is a plugin file name; else, for the family p_records_in_plugin, its one slot of kind "plugin".

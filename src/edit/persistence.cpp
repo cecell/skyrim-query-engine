@@ -346,16 +346,53 @@ void ScanDocument(const Editor& ed, const Document& d, const std::vector<std::st
 struct ScanDoc {
     const Document* doc = nullptr;
     std::vector<std::string> masters;
+    std::string name;    // file name (a load order entry not opened yet: doc is null)
+    std::wstring path;
 };
 
-// Drops hits whose referrer a later document (in scan order) also holds: the later copy wins.
-void DropShadowed(const std::vector<ScanDoc>& docs, std::vector<Hit>* hits) {
+// The value as a plugin named `name` with masters `dm` stores a form of `owner` (lower case), by names alone.
+uint32_t LocalInNames(const std::string& name, const std::vector<std::string>& dm, const std::string& ownerLower, uint32_t id) {
+    for (size_t i = 0; i < dm.size(); ++i)
+        if (LowerText(dm[i]) == ownerLower) return static_cast<uint32_t>(i) << 24 | (id & 0xFFFFFF);
+    if (LowerText(name) == ownerLower) return static_cast<uint32_t>(dm.size()) << 24 | (id & 0xFFFFFF);
+    return UINT32_MAX;
+}
+
+// A plugin's master names from its header alone (the file is not opened as a document). False with *why.
+bool HeaderMasters(const std::wstring& path, std::vector<std::string>* out, std::string* why) {
+    std::ifstream f(path, std::ios::binary);
+    uint8_t head[24] = {};
+    if (!f.read(reinterpret_cast<char*>(head), 24) || std::memcmp(head, "TES4", 4) != 0) {
+        *why = "not a plugin (no TES4 header)";
+        return false;
+    }
+    const uint32_t size = Le32(head + 4);
+    if (size > (64u << 20) || (Le32(head + 8) & kFlagCompressed)) {
+        *why = "its header can't be read";
+        return false;
+    }
+    Bytes body(size);
+    if (size && !f.read(reinterpret_cast<char*>(body.data()), size)) {
+        *why = "its header is cut short";
+        return false;
+    }
+    for (const SubView& v : ParseBody(body.data(), body.size()).subs)
+        if (std::memcmp(v.sig.data(), "MAST", 4) == 0)
+            out->emplace_back(reinterpret_cast<const char*>(v.data), strnlen(reinterpret_cast<const char*>(v.data), v.size));
+    return true;
+}
+
+// Drops hits whose referrer a later document (in scan order) also holds: the later copy wins, whatever its masters.
+// `open` opens a load order entry that is not open yet (false: it can't be read).
+void DropShadowed(std::vector<ScanDoc>& docs, std::vector<Hit>* hits, const std::function<bool(size_t)>& open) {
     std::vector<Hit> kept;
     for (Hit& h : *hits) {
         const std::string owner = LowerText(h.referrerOwner);
         bool shadowed = false;
         for (size_t j = h.docIndex + 1; j < docs.size() && !shadowed; ++j) {
-            if (!docs[j].doc) continue;
+            const std::string& name = docs[j].doc ? docs[j].doc->name() : docs[j].name;
+            if (LocalInNames(name, docs[j].masters, owner, h.referrerId) == UINT32_MAX) continue;  // can't hold it
+            if (!docs[j].doc && !open(j)) continue;
             const uint32_t local = LocalIn(*docs[j].doc, docs[j].masters, owner, h.referrerId);
             if (local == UINT32_MAX) continue;
             const auto* f = docs[j].doc->Find(local);
@@ -829,6 +866,19 @@ PersistenceResult PersistenceReasonsOf(Editor& ed, uint32_t stored, const Persis
     const std::string ownerName = stored >> 24 < masters.size() ? masters[stored >> 24] : self.name();
     const std::string ownerLower = LowerText(ownerName);
     const uint32_t id = stored & 0xFFFFFF;
+    // Plugin names as their files spell them (the data folder's listing; else as given).
+    std::unordered_map<std::string, std::string> fileNames;
+    if (!ed.dataFolder().empty()) {
+        std::error_code ec;
+        for (auto it = std::filesystem::directory_iterator(ed.dataFolder(), ec); !ec && it != std::filesystem::directory_iterator(); it.increment(ec)) {
+            const std::string n = Utf8(it->path().filename().wstring());
+            fileNames.emplace(LowerText(n), n);
+        }
+    }
+    auto Canon = [&](const std::string& n) {
+        auto it = fileNames.find(LowerText(n));
+        return it == fileNames.end() ? n : it->second;
+    };
     std::vector<ScanDoc> docs;
     std::vector<std::unique_ptr<Document>> opened;
     auto masterIndex = [&](const std::string& n) -> int {
@@ -843,22 +893,24 @@ PersistenceResult PersistenceReasonsOf(Editor& ed, uint32_t stored, const Persis
         if (!err.empty()) {
             res.notSearched.push_back("load order: " + err);
         }
+        // Every installed plugin of the load order is an entry: those that can name the reference's owner are searched
+        // for links, and any later one that holds a referrer's record replaces its copy (opened when needed).
         bool selfListed = false;
         for (const auto& n : order) {
             if (LowerText(n) == LowerText(self.name())) {
-                docs.push_back({&self, masters});
-                res.searched.push_back(self.name());
+                docs.push_back({&self, masters, self.name(), {}});
+                res.searched.push_back(Canon(self.name()));
                 selfListed = true;
                 continue;
             }
             if (int mi = masterIndex(n); mi >= 0) {
                 Document* d = ed.MasterFile(static_cast<uint32_t>(mi));
                 if (!d) {
-                    res.notSearched.push_back(n + ": not found in the data folder");
+                    res.notSearched.push_back(Canon(n) + ": listed in the load order, not installed");
                     continue;
                 }
-                docs.push_back({d, MastersOfDocument(*d)});
-                res.searched.push_back(n);
+                docs.push_back({d, MastersOfDocument(*d), d->name(), {}});
+                res.searched.push_back(Canon(n));
                 continue;
             }
             if (ed.dataFolder().empty()) {
@@ -867,23 +919,22 @@ PersistenceResult PersistenceReasonsOf(Editor& ed, uint32_t stored, const Persis
             }
             std::filesystem::path p = std::filesystem::path(ed.dataFolder()) / Wide(n);
             std::error_code ec;
-            if (!std::filesystem::exists(p, ec)) continue;  // listed but not installed
-            std::string why;
-            auto d = Document::Open(p.wstring(), &why);
-            if (!d) {
-                res.notSearched.push_back(n + ": " + why);
+            if (!std::filesystem::exists(p, ec)) {
+                res.notSearched.push_back(n + ": listed in the load order, not installed");
                 continue;
             }
-            std::vector<std::string> dm = MastersOfDocument(*d);
-            // Only a plugin that can name the reference's owner can point at it.
-            if (LocalIn(*d, dm, ownerLower, id) == UINT32_MAX) continue;
-            docs.push_back({d.get(), dm});
-            res.searched.push_back(n);
-            opened.push_back(std::move(d));
+            std::string why;
+            std::vector<std::string> dm;
+            if (!HeaderMasters(p.wstring(), &dm, &why)) {
+                res.notSearched.push_back(Canon(n) + ": " + why);
+                continue;
+            }
+            docs.push_back({nullptr, dm, n, p.wstring()});
+            res.searched.push_back(Canon(n));
         }
         if (!selfListed) {
-            docs.push_back({&self, masters});
-            res.searched.push_back(self.name());
+            docs.push_back({&self, masters, self.name(), {}});
+            res.searched.push_back(Canon(self.name()));
         }
     } else {
         res.scope = scope.db.empty() ? "plugin_and_masters" : "db";
@@ -894,25 +945,42 @@ PersistenceResult PersistenceReasonsOf(Editor& ed, uint32_t stored, const Persis
                     res.notSearched.push_back(masters[i] + (ed.dataFolder().empty() ? ": no data folder (give --data)" : ": not found in the data folder"));
                     continue;
                 }
-                docs.push_back({d, MastersOfDocument(*d)});
-                res.searched.push_back(masters[i]);
+                docs.push_back({d, MastersOfDocument(*d), d->name(), {}});
+                res.searched.push_back(Canon(masters[i]));
             }
         }
-        docs.push_back({&self, masters});
-        res.searched.push_back(self.name());
+        docs.push_back({&self, masters, self.name(), {}});
+        res.searched.push_back(Canon(self.name()));
     }
+    auto open = [&](size_t k) {
+        if (docs[k].doc) return true;
+        std::string why;
+        auto d = Document::Open(docs[k].path, &why);
+        if (!d) {
+            res.notSearched.push_back(Canon(docs[k].name) + ": " + why);
+            docs[k].path.clear();
+            return false;
+        }
+        docs[k].doc = d.get();
+        opened.push_back(std::move(d));
+        return true;
+    };
     std::vector<Hit> hits;
     for (size_t k = 0; k < docs.size(); ++k) {
+        // Only a plugin that can name the reference's owner can point at it.
+        const std::string& name = docs[k].doc ? docs[k].doc->name() : docs[k].name;
+        if (LocalInNames(name, docs[k].masters, ownerLower, id) == UINT32_MAX) continue;
+        if (!docs[k].doc && (docs[k].path.empty() || !open(k))) continue;
         const uint32_t local = LocalIn(*docs[k].doc, docs[k].masters, ownerLower, id);
         if (local == UINT32_MAX) continue;
         docs[k].doc->Index();
         std::unordered_map<uint32_t, size_t> locals = {{local, 0}};
         ScanDocument(ed, *docs[k].doc, docs[k].masters, k, locals, &hits);
     }
-    DropShadowed(docs, &hits);
+    DropShadowed(docs, &hits, [&](size_t k) { return !docs[k].path.empty() && open(k); });
     for (const Hit& h : hits) {
         if (!scope.db.empty() && DbLaterWinner(scope.db, h.referrerOwner, h.referrerId, self.name())) continue;
-        raws.push_back({h.reason, h.field, h.referrerOwner + ":" + HexId(h.referrerId), h.referrerType, h.referrerEdid, h.plugin});
+        raws.push_back({h.reason, h.field, Canon(h.referrerOwner) + ":" + HexId(h.referrerId), h.referrerType, h.referrerEdid, Canon(h.plugin)});
     }
     if (!scope.db.empty()) {
         std::string note, err;
@@ -921,8 +989,18 @@ PersistenceResult PersistenceReasonsOf(Editor& ed, uint32_t stored, const Persis
             const auto* f = local == UINT32_MAX ? nullptr : self.Find(local);
             return f && !f->empty();
         };
+        const size_t first = raws.size();
         if (DbReferrers(scope.db, ownerName, id, self.name(), holds, &raws, &note, &err)) {
             res.searched.push_back(note);
+            for (size_t i = first; i < raws.size(); ++i) {
+                Raw& r = raws[i];
+                const size_t colon = r.referrerKey.rfind(':');
+                if (colon != std::string::npos) r.referrerKey = Canon(r.referrerKey.substr(0, colon)) + r.referrerKey.substr(colon);
+                r.referrerPlugin = Canon(r.referrerPlugin);
+            }
+            // The database holds no navmesh door links (NVNM / NVMI door references): not searched there.
+            res.notSearched.push_back("navmesh door links of the database's plugins (P-060): the database does not hold them; " +
+                                      self.name() + "'s own were read from its file, and --load-order searches every plugin's");
         } else {
             res.notSearched.push_back("database: " + err);
         }
@@ -1219,7 +1297,7 @@ void CheckPersistence(Editor& ed, const std::function<bool(const std::string&)>&
                 }
                 ScanDocument(ed, *docs[k].doc, docs[k].masters, k, locals, &hits);
             }
-            DropShadowed(docs, &hits);
+            DropShadowed(docs, &hits, [](size_t) { return false; });
             for (const Hit& h : hits)
                 raws[h.target].push_back({h.reason, h.field, h.referrerOwner + ":" + HexId(h.referrerId), h.referrerType, h.referrerEdid, h.plugin});
             if (unread) skipped->push_back("persistence: " + std::to_string(unread) + " master file(s) not read (give --data): references from them not searched");
@@ -1228,7 +1306,9 @@ void CheckPersistence(Editor& ed, const std::function<bool(const std::string&)>&
 
     auto add = [&](const std::string& rule, const Node* record, const std::string& form, const std::string& type, const std::string& field,
                    const std::string& value, const std::string& what, const std::string& game) {
-        out->push_back({rule, record, form, type, field, value, what, game});
+        std::string g = game;
+        while (!g.empty() && g.back() == '.') g.pop_back();
+        out->push_back({rule, record, form, type, field, value, what, g});
     };
     auto report = [&](const Node* record, const std::string& form, const std::string& type, const std::string& edid,
                       const BaseFacts& base, std::vector<Raw> list) {

@@ -2087,7 +2087,17 @@ int CmdWhy(const std::vector<std::wstring>& args) {
         else if (args[i] == L"--load-order" && i + 1 < args.size()) scope.loadOrder = args[++i];
         else if (args[i] == L"--db" && i + 1 < args.size()) scope.db = args[++i];
         else if (args[i] == L"--json") json = true;
-        else if (args[i].rfind(L"--", 0) == 0) {
+        else if (args[i] == L"--help") {
+            puts("skqeedit why <plugin> --form F [--data <folder>] [--load-order <plugins.txt> | --db <x.db>] [--json]\n"
+                 "  Every reason the Creation Kit has to keep the placed reference F persistent: its base object, its own\n"
+                 "  data, and every form that points at it, each with a short reason, numbered steps and the fix.\n"
+                 "  Searched: the plugin and its masters (--data; default the plugin's folder). --load-order: every active\n"
+                 "  plugin of the load order, the winning copy of each referrer counting (plugins listed but not installed\n"
+                 "  are named). --db: a skqe build-db database (its form_refs); it holds no navmesh door links, so links from\n"
+                 "  other plugins' navmesh doors are not searched there (the result says so; --load-order finds them).\n"
+                 "  Exit 0 (reasons or none), 1 (not a placed reference, not found), 2 (usage).");
+            return 0;
+        } else if (args[i].rfind(L"--", 0) == 0) {
             fprintf(stderr, "unknown option %ls\n", args[i].c_str());
             return 2;
         } else plugin = args[i];
@@ -2195,7 +2205,10 @@ was not asked to change as it was.
       like a number. Numbers and JSON parse as JSON. A refusal that is a
       question (cell_crossing: an exterior reference moved 2 or more cells;
       an adjoining cell is not asked, the reference goes into it; unknown_area:
-      to a position with no land) passes with --confirm KIND[,KIND]
+      to a position with no land; persistence_needed: clearing Persistent on
+      a reference that has a reason, which force does not pass;
+      make_persistent: a field now points at a temporary reference, written
+      with a warning) passes with --confirm KIND[,KIND]
       ("confirm":["cell_crossing"] in an op). set --type T in place of
       --form: every record of type T, e.g. clear the chargen preset flag on
       every NPC_: skqeedit set X.esp --type NPC_ --field ACBS.flags
@@ -2267,7 +2280,8 @@ was not asked to change as it was.
       explain it, and the fix; or "no reason found" and what was searched.
       Searched: the plugin and its masters (--data, default: the plugin's
       folder); --load-order: also every active plugin of the load order;
-      --db: a skqe build-db database (its form_refs: every plugin it holds).
+      --db: a skqe build-db database (its form_refs: every plugin it holds;
+      navmesh door links are not in it, and the result says so).
       --json: the shape the edit panel reads (SKQEEDIT_REFERENCE.md).
   skqeedit edit <plugin> --form F [--data <folder>] [--load-order <plugins.txt>] [--db <x.db>].. [--overwrite] [--keep-going] [--ascii] [--no-color]
       A terminal menu over one record: its values numbered, grouped by

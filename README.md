@@ -500,7 +500,7 @@ persistent (its base object, its own data, and every form that points at it, sea
 or the load order with `--load-order`, or a `skqe build-db` database with `--db`), each with a short reason,
 numbered steps that explain it and the fix; or "no reason found" and what was searched. `--json` gives the shape
 documented in [SKQEEDIT_REFERENCE.md](SKQEEDIT_REFERENCE.md). Ops ask two questions through `confirm`:
-`persistence_needed` (clearing Persistent on a reference that has a reason) and `make_persistent` (a field now points
+`persistence_needed` (clearing Persistent on a reference that has a reason; `force` does not pass it) and `make_persistent` (a field now points
 at a temporary reference: confirmed, it is made persistent); both carry the reasons in the result. `check` reports a
 temporary reference with a reason (one rule per reason id, P-001 to P-062), a persistent exterior reference where no
 cell has land in a world that has land (P-090) and, at `--validation info`, a persistent reference with no reason (P-091). The reasons' texts

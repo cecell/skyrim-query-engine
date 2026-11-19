@@ -18,7 +18,8 @@ skqeedit ops                                                       every op with
 - `F` below is a form as `Owner.esm:XXXXXX` (the owner's name and the object ID).
 - `--data` lets ops read the masters' files (copying a master's record, naming a master's cell).
 - Every op is all or nothing; the result is JSON: `ok`, `changes` (`before` / `after`), `warnings`, or `code`
-  and `message`. `force: true` lets an op past a refusal that says "force"; it then warns.
+  and `message`. `force: true` lets an op past a refusal that says "force"; it then warns. It does not answer
+  `persistence_needed`.
 - A refusal that is a question carries `"confirm": KIND`: the same op with `"confirm": ["KIND", ..]` (CLI:
   `--confirm KIND[,KIND]`) is written, with a warning. Kinds: `cell_crossing`, `unknown_area` (below), `persistence_needed`, `make_persistent` (Persistence). An unknown
   kind is `bad_op`.
@@ -161,10 +162,14 @@ skqeedit why X.esp --form F [--data <folder>] [--load-order <plugins.txt> | --db
 Read-only. Text: the reference, its base, persistent or temporary, what was searched, then each reason: its short
 reason, `Why?` with numbered steps, `Fix:`, and for a temporary reference what happens if it stays so; or "No reason
 found" with what was searched. Searched: the plugin and its masters (`--data`, default the plugin's folder);
-`--load-order`: also every active plugin of the load order (base masters, Skyrim.ccc, plugins.txt) that can name the
-reference's owner; `--db`: a `skqe build-db` database, whose `form_refs` find referrers in every plugin it holds
-(the plugin itself is read from its file). The winning copy of each referrer counts. Exit 0 (reasons or none), 1
-(not a placed reference, not found), 2 (usage).
+`--load-order`: also every active plugin of the load order (base masters, Skyrim.ccc, plugins.txt); a plugin that can
+name the reference's owner is searched for links, and the load order's winning copy of each referrer counts, whatever
+its masters (a later override without the link removes it). Plugins listed but not installed are named in
+`not_searched`. `--db`: a `skqe build-db` database, whose `form_refs` find referrers in every plugin it holds (the
+plugin itself is read from its file). The database holds no navmesh door links (P-060), so other plugins' navmesh
+doors are not searched with `--db`; `not_searched` says so (`--load-order` finds them). Plugin names are given as
+their files spell them, in every scope. Exit 0 (reasons or none), 1 (not a placed reference, not found), 2 (usage);
+`why --help` prints this.
 
 `--json` (stable keys, for a UI):
 
@@ -195,7 +200,8 @@ gets "none" (the game makes every temporary reference of a non-master plugin per
 ```
 
 - `persistence_needed`: an op clears 0x400 (`set-flags`) on a reference that has a reason. Refused with code and
-  `confirm` `persistence_needed`; the same op with `"confirm":["persistence_needed"]` clears it (with a warning).
+  `confirm` `persistence_needed`; only the same op with `"confirm":["persistence_needed"]` (or the menu's answer)
+  clears it (with a warning). `force` does not pass it: force stays for structural overrides.
 - `make_persistent`: an op makes a field point at a temporary reference in a way that is a reason (a linked
   reference, an enable parent, a script property, a forced alias, a package target, a condition, ...). Without the
   kind in `confirm` the op is written and returns a warning and the question (`written: true`); with

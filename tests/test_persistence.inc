@@ -170,7 +170,8 @@ Bytes ReasonPlugin(bool* opsOk = nullptr) {
 // cell 000920: a persistent reference 000921 linked from 000922 (XLKR), a temporary one 000923.
 Bytes LandMaster() {
     Bytes tamriel = World(0x00000D3C, "Tamriel",
-                          Join({GridCell(0x00000910, 0, 0, Rec("LAND", 0, 0x00000911, Sub("DATA", U32Bytes(0)))), GridCell(0x00000912, 1, 0)}));
+                          Join({GridCell(0x00000910, 0, 0, Join({Rec("LAND", 0, 0x00000911, Sub("DATA", U32Bytes(0))), Ref("REFR", 0, 0x00000913, 0x00000A01)})),
+                                GridCell(0x00000912, 1, 0)}));
     Bytes whiterun = World(0x00000D40, "WhiterunWorld", {}, Join({Sub("WNAM", U32Bytes(0x00000D3C)), Sub("PNAM", Bytes{1, 0})}));
     Bytes markarth = World(0x00000D41, "MarkarthWorld", GridCell(0x00000930, 5, 5, Rec("LAND", 0, 0x00000931, Sub("DATA", U32Bytes(0)))),
                            Join({Sub("WNAM", U32Bytes(0x00000D3C)), Sub("PNAM", Bytes{0, 0})}));
