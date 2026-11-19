@@ -2128,8 +2128,8 @@ bool HedrCountTrue(const Bytes& out) {
 void TestDuplicate() {
     Bytes in = SamplePlugin();
     Fixture f(in);
-    // Keeping the editor ID would make two records of one name.
-    OpResult r = f.ed->Apply(Op(R"({"op":"duplicate","form":"Test.esp:000800"})"));
+    // Keeping the editor ID would make two records of one name (without edid the copy is named: test_duplicate_names).
+    OpResult r = f.ed->Apply(Op(R"({"op":"duplicate","form":"Test.esp:000800","edid":"TestSword"})"));
     CHECK(!r.ok && r.code == "duplicate_edid");
     CHECK(Same(f.Out(), in));
     r = f.ed->Apply(Op(R"({"op":"duplicate","form":"Test.esp:000800","edid":"testsword"})"));  // case doesn't make it new
@@ -7076,6 +7076,7 @@ void TestSyncThenRebuild(const std::wstring& patterns) {
 #include "test_persistence.inc"
 #include "test_persistence2.inc"
 #include "test_position_rules3.inc"
+#include "test_duplicate_names.inc"
 
 }  // namespace
 
@@ -7252,6 +7253,7 @@ int wmain(int argc, wchar_t** argv) {
     RunPersistenceTests();
     RunPersistence330Tests();
     RunPositionRule3Tests();
+    RunDuplicateNameTests();
     RemoveTestTemp();
     printf("%d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;
