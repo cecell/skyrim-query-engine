@@ -112,7 +112,7 @@ A-ACHR-003,info,default_when_absent,off,ACHR.XCNT;REFR.XCNT,,item_count,,,,docum
 A-ACHR-004,warning,enum,expr,ACHR.XLCM;REFR.XLCM,,,"v in {0,1,2,3,4}","it must be one of 0, 1, 2, 3 or 4",,
 A-ACHR-005,info,sentinel,expr,ACHR.XLCM,,,v != 4,it must not be 4,,
 A-ACHR-006,info,sentinel,expr,ACHR.XRNK;CELL.XRNK,,,v == -1 or v >= 0,it must be -1 or at least 0,,
-A-ACHR-007,warning,ck_range,expr,ACHR.XSCL,,,0.01 <= v <= 10,it must be from 0.01 to 10,,
+A-ACHR-007,warning,ck_range,off,ACHR.XSCL,,,,,,merged into S-SHARED-171 (the same field and condition)
 A-ACHR-008,error,game_range,off,ACHR.XSCL,,,,times 100 it must be from 0 to 65535,,merged into S-SHARED-170 (the same field and condition)
 A-ACHR-009,warning,flags_known_bits,expr,ACHR.XESP,[1],flags,v & ~0x03 == 0,it must use no flag bits outside 0x3,,
 A-AVIF-001,warning,enum,code,AVIF.CNAM,[0],skill_category,"v in {0,1,2,3}","it must be one of 0, 1, 2 or 3",,
@@ -529,7 +529,7 @@ C-NPC_-042,error,truncation,expr,NPC_.QNAM,[0],Red,0 <= v <= 255,it must be from
 C-NPC_-043,error,truncation,expr,NPC_.QNAM,[1],Green,0 <= v <= 255,it must be from 0 to 255,,
 C-NPC_-044,error,truncation,expr,NPC_.QNAM,[2],Blue,0 <= v <= 255,it must be from 0 to 255,,
 D-SHARED-001,error,truncation,expr,REFR.XSCL;ACHR.XSCL;PARW.XSCL;PBAR.XSCL;PBEA.XSCL;PCON.XSCL;PFLA.XSCL;PGRE.XSCL;PHZD.XSCL;PMIS.XSCL,,,isfinite(v) and -0.005 < v < 655.355,it must be a finite number and be greater than -0.005 and less than 655.355,,
-D-SHARED-002,warning,ck_range,expr,REFR.XSCL;ACHR.XSCL;PARW.XSCL;PBAR.XSCL;PBEA.XSCL;PCON.XSCL;PFLA.XSCL;PGRE.XSCL;PHZD.XSCL;PMIS.XSCL,,,0.0099999 <= v <= 10.0001,it must be from 0.0099999 to 10.0001,,
+D-SHARED-002,warning,ck_range,off,REFR.XSCL;ACHR.XSCL;PARW.XSCL;PBAR.XSCL;PBEA.XSCL;PCON.XSCL;PFLA.XSCL;PGRE.XSCL;PHZD.XSCL;PMIS.XSCL,,,,,,merged into S-SHARED-171 (the same field and condition)
 D-SHARED-003,info,truncation,expr,REFR.XSCL;ACHR.XSCL;PARW.XSCL;PBAR.XSCL;PBEA.XSCL;PCON.XSCL;PFLA.XSCL;PGRE.XSCL;PHZD.XSCL;PMIS.XSCL,,,abs(v*100 - round(v*100)) < 0.001,it must be a multiple of 0.01,,
 D-SHARED-004,info,default_when_absent,off,REFR.XSCL;ACHR.XSCL;PARW.XSCL;PBAR.XSCL;PBEA.XSCL;PCON.XSCL;PFLA.XSCL;PGRE.XSCL;PHZD.XSCL;PMIS.XSCL,,,,,,documents the default the game uses when the field is absent; nothing to check
 D-SHARED-010,error,game_range,expr,REFR.XRGD;ACHR.XRGD,[0]/repeat[0],bone_id,0 <= v <= 31,it must be from 0 to 31,,

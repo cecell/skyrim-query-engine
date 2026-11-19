@@ -713,12 +713,15 @@ EV Arith(const std::string& op, const EV& a, const EV& b) {
     }
     if (op == "**") {
         if (ints && b.i >= 0) {
+            // Bases whose powers never grow: by the exponent alone (a long exponent must not loop).
+            if (a.i == 0) return EV::MakeInt(b.i == 0 ? 1 : 0);
+            if (a.i == 1) return EV::MakeInt(1);
+            if (a.i == -1) return EV::MakeInt(b.i % 2 ? -1 : 1);
             int64_t r = 1;
-            for (int64_t k = 0; k < b.i; ++k) {
+            for (int64_t k = 0; k < b.i; ++k) {  // |a| >= 2: overflows within 63 steps
                 int64_t n;
                 if (MulOverflows(r, a.i, &n)) return EV::MakeFloat(std::pow(a.asD(), b.asD()));
                 r = n;
-                if (r == 0 || r == 1) break;
             }
             return EV::MakeInt(r);
         }
@@ -1198,7 +1201,7 @@ std::vector<std::string> PathArmKeys(const std::string& path) {
 
 // A rule written "f('SIG.x') != N or ..." (or "not in {..}") only judges when SIG.x is N: when SIG is the rule's
 // own field and its path names union arms, one of them must be N's, or the rule can never reject anything.
-std::string GuardExcluded(const ValidationExpr& e, const std::string& path, const std::string& sig) {
+std::string GuardExcluded(const ValidationExpr& e, const std::string& path, const std::string& sig, const Pattern& root) {
     if (e.k != ValidationExpr::K::Or || e.kids.empty()) return "";
     const ValidationExpr& g = *e.kids[0];
     if (g.k != ValidationExpr::K::Cmp || g.cmps.size() != 1 || (g.cmps[0] != "!=" && g.cmps[0] != "not in")) return "";
@@ -1206,6 +1209,9 @@ std::string GuardExcluded(const ValidationExpr& e, const std::string& path, cons
     if (call.k != ValidationExpr::K::Call || call.name != "f" || call.kids.empty() || call.kids[0]->k != ValidationExpr::K::Lit) return "";
     const std::string spec = call.kids[0]->lit.s;
     if (spec.compare(0, sig.size(), sig) != 0 || spec.size() <= sig.size() || spec[sig.size()] != '.') return "";
+    // Only a guard on the member that selects the path's union arms says which arms judge anything.
+    const std::vector<std::string> selectors = PathArmSelectors(root, path);
+    if (std::find(selectors.begin(), selectors.end(), spec.substr(sig.size() + 1)) == selectors.end()) return "";
     std::vector<std::string> arms = PathArmKeys(path);
     // A path through a default arm takes every key no case names: the guard's value may be one of them.
     if (arms.empty() || path.find("default") != std::string::npos) return "";
@@ -1267,7 +1273,7 @@ void RuleSet::Bind(const PatternCatalog& catalog) {
                 im.coverage.push_back({r.id, key, "not placed", "its path names a record-type arm " + rt + " records never take"});
                 continue;
             }
-            if (std::string why = GuardExcluded(*r.expr, r.path, sig); !why.empty()) {
+            if (std::string why = GuardExcluded(*r.expr, r.path, sig, *root); !why.empty()) {
                 im.coverage.push_back({r.id, key, "not placed", why});
                 continue;
             }

@@ -1342,7 +1342,7 @@ const Pattern* ArmOfKey(const Pattern& p, const std::string& key) {
 }
 
 void WalkPath(const Pattern& p, const std::vector<PathTok>& toks, const std::string& id, std::vector<PathTarget>* out, int depth,
-              const std::string& rt = "") {
+              const std::string& rt = "", std::vector<std::string>* selectors = nullptr) {
     if (depth > 64) return;
     auto rest = [&](size_t from, std::optional<size_t> idx) {
         std::vector<PathTok> r;
@@ -1353,10 +1353,10 @@ void WalkPath(const Pattern& p, const std::vector<PathTok>& toks, const std::str
     const PathTok* t = toks.empty() ? nullptr : &toks[0];
     switch (p.type) {
         case PType::Opt:
-            if (t && t->name == "opt") WalkPath(*p.body, rest(1, t->index), id, out, depth + 1, rt);
-            else WalkPath(*p.body, toks, id, out, depth + 1, rt);
+            if (t && t->name == "opt") WalkPath(*p.body, rest(1, t->index), id, out, depth + 1, rt, selectors);
+            else WalkPath(*p.body, toks, id, out, depth + 1, rt, selectors);
             return;
-        case PType::Window: WalkPath(*p.body, toks, id, out, depth + 1, rt); return;
+        case PType::Window: WalkPath(*p.body, toks, id, out, depth + 1, rt, selectors); return;
         case PType::Union: {
             std::vector<const Pattern*> arms;
             bool consumed = false;
@@ -1396,8 +1396,10 @@ void WalkPath(const Pattern& p, const std::vector<PathTok>& toks, const std::str
                     if (a == own) keep.push_back(a);
                 arms = keep;
             }
+            // The union's selector, when the path names its arms (the default arm takes every unnamed key: not recorded).
+            if (selectors && consumed && t->name != "default" && t->name != "case*") selectors->push_back(p.on);
             const std::vector<PathTok> next = consumed ? rest(1, t->index) : toks;
-            for (const Pattern* a : arms) WalkPath(*a, next, id, out, depth + 1, rt);
+            for (const Pattern* a : arms) WalkPath(*a, next, id, out, depth + 1, rt, selectors);
             return;
         }
         case PType::Repeat:
@@ -1405,8 +1407,8 @@ void WalkPath(const Pattern& p, const std::vector<PathTok>& toks, const std::str
                 out->push_back({&p, true});
                 return;
             }
-            if (t && t->name == "repeat") WalkPath(*p.body, rest(1, t->index), id, out, depth + 1, rt);
-            else WalkPath(*p.body, toks, id, out, depth + 1, rt);
+            if (t && t->name == "repeat") WalkPath(*p.body, rest(1, t->index), id, out, depth + 1, rt, selectors);
+            else WalkPath(*p.body, toks, id, out, depth + 1, rt, selectors);
             return;
         case PType::Seq:
         case PType::Packed:
@@ -1420,7 +1422,7 @@ void WalkPath(const Pattern& p, const std::vector<PathTok>& toks, const std::str
                     FindId(*item.first, id, &inside, depth + 1);
                     if (inside.empty()) return;
                 }
-                WalkPath(*item.first, rest(1, std::nullopt), id, out, depth + 1, rt);
+                WalkPath(*item.first, rest(1, std::nullopt), id, out, depth + 1, rt, selectors);
                 return;
             }
             if (t) return;  // a token that names no part of a seq
@@ -1440,6 +1442,36 @@ void WalkPath(const Pattern& p, const std::vector<PathTok>& toks, const std::str
 }
 
 }  // namespace
+
+namespace {
+// The id of the member that binds `var` ("as") anywhere in the pattern, or "".
+std::string BinderId(const Pattern& p, const std::string& var, int depth) {
+    if (depth > 64) return "";
+    for (const auto& [item, iid] : p.items) {
+        if (item->bindAs && *item->bindAs == var && iid) return *iid;
+        std::string r = BinderId(*item, var, depth + 1);
+        if (!r.empty()) return r;
+    }
+    if (p.body) return BinderId(*p.body, var, depth + 1);
+    for (const auto& kv : p.cases) {
+        std::string r = BinderId(*kv.second, var, depth + 1);
+        if (!r.empty()) return r;
+    }
+    return p.deflt ? BinderId(*p.deflt, var, depth + 1) : "";
+}
+}  // namespace
+
+std::vector<std::string> PathArmSelectors(const Pattern& root, const std::string& path) {
+    std::vector<std::string> on, ids;
+    std::vector<PathTarget> ignored;
+    WalkPath(root, PathTokens(path), "", &ignored, 0, "", &on);
+    for (const std::string& v : on) {
+        if (v.size() < 2 || v[0] != '$') continue;
+        std::string id = BinderId(root, v.substr(1), 0);
+        if (!id.empty() && std::find(ids.begin(), ids.end(), id) == ids.end()) ids.push_back(id);
+    }
+    return ids;
+}
 
 std::vector<PathTarget> ResolvePatternPath(const Pattern& root, const std::string& path, const std::string& id, bool whole, bool* byId,
                                            const std::string& rt) {

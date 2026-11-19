@@ -536,6 +536,22 @@ void TestRuleFixes() {
     CHECK(Rule(Validate(cell(1), {"A-CELL-002"}), "A-CELL-002") == 0);
 }
 
+
+// A negative base's power by parity; a guard on another member is no arm guard; one XSCL finding.
+void TestRelookLows() {
+    bool ok = false;
+    CHECK(EvaluateForTest("(-1) ** 3 == -1", 0, &ok).empty() && ok);
+    CHECK(EvaluateForTest("(-1) ** 4 == 1", 0, &ok).empty() && ok);
+    CHECK(EvaluateForTest("(-1) ** v == -1", 4294967295.0, &ok).empty() && ok);
+    CHECK(EvaluateForTest("0 ** 0 == 1 and 0 ** 5 == 0 and 1 ** 9 == 1 and (-2) ** 3 == -8", 0, &ok).empty() && ok);
+    Custom c("X-GUARD-001,error,cross_record,expr,PACK.PTDA,/case(0|1|3)[2],target,\"f('PTDA.count_distance') != 5 or v is None or target_type(v) in {'REFR','ACHR'}\",x\n");
+    CHECK(c.Status("X-GUARD-001") == "placed");
+    Bytes xscl = PluginWith(0, 0x900, Group(Label("CELL"), 0, Group(0, 2, Group(0, 3, Join({Rec("CELL", 0, 0x01000800, Join({Sub("EDID", Str("C")), Sub("DATA", Bytes{1, 0})})),
+        Group(0x01000800, 6, Group(0x01000800, 9, Rec("ACHR", 0, 0x01000801, Join({Sub("NAME", U32Bytes(0x00000007)), Sub("XSCL", F32Bytes(20.0f)), Sub("DATA", Bytes(24, 0))}))))})))));
+    CheckReport r = Validate(xscl, {"A-ACHR-007", "S-SHARED-171", "D-SHARED-002"});
+    CHECK(Rule(r, "A-ACHR-007") + Rule(r, "S-SHARED-171") + Rule(r, "D-SHARED-002") == 1);
+}
+
 }  // namespace round2
 
 void RunValidationTests() {
@@ -554,4 +570,5 @@ void RunValidationTests() {
     round2::TestIntegerCorners();
     round2::TestLastMasterWins();
     round2::TestRuleFixes();
+    round2::TestRelookLows();
 }
