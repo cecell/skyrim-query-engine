@@ -45,6 +45,7 @@ add_library(skqe STATIC
     src/plugin.cpp
     src/db_schema.cpp
     src/db_build.cpp
+    src/db_compare.cpp
     src/itm.cpp
     src/asset_readers.cpp
     src/asset_build.cpp

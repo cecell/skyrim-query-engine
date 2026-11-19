@@ -28,6 +28,7 @@
 #include "sqlite3.h"
 #include "staging_find.h"
 #include "strings.h"
+#include "test_db_sync.inc"
 
 using namespace skqe;
 
@@ -1285,6 +1286,11 @@ int wmain(int argc, wchar_t** argv) {
     TestInflate();
     TestStrings();
     TestBuildDbInactiveMasters();
+    // db sync: every step equal to a fresh build, with the default extras, and with every module and extra.
+    synctest::RunSequence(patterns, {}, "default");
+    synctest::RunSequence(patterns, {"rebuild", "itm", "idx_ref_base", "idx_persistent_type"}, "all");
+    g_passed += synctest::passed;
+    g_failed += synctest::failed;
     TestSchema(cat);
     TestAssetPaths();
     TestPlanArchives();

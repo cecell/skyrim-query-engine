@@ -1062,8 +1062,88 @@ void CollectPaths(const Value& v, const std::string& prefix, std::set<std::strin
 }
 
 // skqe db add|drop <name>[,<name>...] --db <file.db>
+// skqe db sync: a build-db database up to date with its Data folder and load order, in place.
+int DbSyncCommand(int argc, wchar_t** argv) {
+    SyncOptions opt;
+    bool json = false;
+    for (int i = 3; i < argc; ++i) {
+        std::string a = Utf8(argv[i]);
+        bool hasNext = i + 1 < argc;
+        if (a == "--db" && hasNext) opt.db = argv[++i];
+        else if (a == "--data" && hasNext) opt.data = argv[++i];
+        else if (a == "--load-order" && hasNext) opt.loadOrderFile = argv[++i];
+        else if (a == "--plugins" && hasNext) {
+            for (const auto& p : SplitList(Utf8(argv[++i]))) opt.plugins.push_back(p);
+        } else if (a == "--threads" && hasNext) opt.threads = _wtoi(argv[++i]);
+        else if (a == "--patterns" && hasNext) opt.patterns = argv[++i];
+        else if (a == "--max-share" && hasNext) opt.maxShare = _wtof(argv[++i]) / 100.0;
+        else if (a == "--dry-run") opt.dryRun = true;
+        else if (a == "--no-rebuild") opt.noRebuild = true;
+        else if (a == "--analyze") opt.analyze = true;
+        else if (a == "--quiet") opt.quiet = true;
+        else if (a == "--json") json = true;
+        else {
+            fprintf(stderr, "db sync: unknown option %s (skqe db sync --help)\n", a.c_str());
+            return 2;
+        }
+    }
+    if (opt.db.empty()) {
+        fprintf(stderr, "db sync: --db is required (skqe db sync --help)\n");
+        return 2;
+    }
+    std::string err;
+    SyncResult r;
+    int rc = SyncDb(opt, &err, &r);
+    if (rc) fprintf(stderr, "db sync: %s\n", err.c_str());
+    if (json) {
+        Value o = Value::Map();
+        o.Set("action", Value::Str(r.action));
+        if (!r.reason.empty()) o.Set("reason", Value::Str(r.reason));
+        o.Set("added", Value::Int(r.added));
+        o.Set("changed", Value::Int(r.changed));
+        o.Set("removed", Value::Int(r.removed));
+        o.Set("moved", Value::Int(r.moved));
+        o.Set("touched", Value::Int(r.touched));
+        o.Set("failed", Value::Int(r.failed));
+        o.Set("share", Value::Float(r.share));
+        o.Set("seconds", Value::Float(r.seconds));
+        if (rc) o.Set("error", Value::Str(err));
+        std::string out;
+        WriteJson(o, &out);
+        printf("%s\n", out.c_str());
+    } else if (!rc) {
+        printf("%s%s%s (%.1f s)\n", r.action.c_str(), r.reason.empty() ? "" : ": ", r.reason.c_str(), r.seconds);
+    }
+    return rc;
+}
+
+// skqe db compare: two build-db databases hold the same rows (ids apart).
+int DbCompareCommand(int argc, wchar_t** argv) {
+    std::vector<std::wstring> dbs;
+    int threads = 0;
+    for (int i = 3; i < argc; ++i) {
+        std::string a = Utf8(argv[i]);
+        if (a == "--threads" && i + 1 < argc) threads = _wtoi(argv[++i]);
+        else if (!a.empty() && a[0] != '-') dbs.push_back(argv[i]);
+        else {
+            fprintf(stderr, "db compare: unknown option %s (skqe db --help)\n", a.c_str());
+            return 2;
+        }
+    }
+    if (dbs.size() != 2) {
+        fprintf(stderr, "usage: skqe db compare <a.db> <b.db>\n");
+        return 2;
+    }
+    std::string report;
+    bool same = CompareDbs(dbs[0], dbs[1], &report, threads);
+    fputs(report.c_str(), stdout);
+    return same ? 0 : 1;
+}
+
 int DbCommand(int argc, wchar_t** argv) {
     std::string sub = argc > 2 ? Utf8(argv[2]) : "";
+    if (sub == "sync") return DbSyncCommand(argc, argv);
+    if (sub == "compare") return DbCompareCommand(argc, argv);
     if (sub != "add" && sub != "drop") {
         fprintf(stderr, "usage: skqe db use <file.db> [<file.db>] | skqe db add|drop <name>[,<name>] --db <file.db> (skqe db --help)\n");
         return 2;

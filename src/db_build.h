@@ -62,6 +62,41 @@ int DropExtras(const AddOptions& opt, std::string* error);
 std::vector<std::string> LoadOrder(const BuildOptions& opt, const std::vector<std::pair<std::string, std::wstring>>* present,
                                    std::string* error);
 
+struct SyncOptions {
+    std::wstring db;                   // a database build-db wrote; updated in place
+    std::wstring data;                 // empty = the Data folder the database was built from
+    std::wstring loadOrderFile;        // empty = the load order source the database recorded
+    std::vector<std::string> plugins;  // an explicit load order instead
+    std::wstring patterns;
+    int threads = 0;
+    bool dryRun = false;     // say what would change; change nothing
+    bool noRebuild = false;  // refuse instead of building fresh when sync can't (or shouldn't) do it
+    bool analyze = false;    // ANALYZE afterwards
+    bool quiet = false;
+    double maxShare = -1;    // build fresh above this share of the load order's bytes changed (-1 = default 0.25)
+};
+
+struct SyncResult {
+    std::string action;  // "up to date", "synced", "rebuilt", "would rebuild", "plan", "refused"
+    std::string reason;  // why it built fresh
+    int added = 0, changed = 0, removed = 0, moved = 0, touched = 0, failed = 0;
+    double share = 0;    // the load order's bytes the change touches
+    double seconds = 0;
+};
+
+// skqe db sync: brings a build-db database up to date with its Data folder and
+// load order, in place and in one transaction, so it holds what a fresh build
+// would (plugin numbers and row ids apart: a plugin keeps its plugin_no, a new
+// one gets the next). Builds fresh instead when the change is too big for
+// sync to win or the database can't be compared (schema, catalog, Data folder).
+int SyncDb(const SyncOptions& opt, std::string* error, SyncResult* result = nullptr);
+
+// skqe db compare: whether two build-db databases hold the same rows, with
+// plugin numbers, form keys, path and layout ids compared by what they name,
+// and row ids, build times and ANALYZE statistics left out. `report` lists
+// the tables that differ with sample rows, and a summary line.
+bool CompareDbs(const std::wstring& a, const std::wstring& b, std::string* report, int threads = 0);
+
 // The optional modules and what each holds.
 std::vector<std::pair<std::string, std::string>> AvailableModules();
 

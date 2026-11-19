@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <climits>
 #include <cmath>
 #include <condition_variable>
 #include <cstdarg>
@@ -15,9 +16,11 @@
 #include <functional>
 #include <iterator>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <thread>
+#include <tuple>
 #include <unordered_map>
 
 #include "pattern_value.h"
@@ -31,7 +34,8 @@
 namespace skqe {
 namespace {
 
-constexpr int kSchemaVersion = 17;  // 17: audit 314: qust_alca alias any, proj _unnamed_bits, stat direction material by form version
+constexpr int kSchemaVersion = 18;  // 18: plugin_inputs (what db sync compares); skqe_meta.inputs_hash
+                                    // 17: audit 314: qust_alca alias any, proj _unnamed_bits, stat direction material by form version
                                     // 16: 16: uint64 columns: kind uint64, 20-digit text with leading zeros (sorts and compares as numbers)
                                     // 15: 15: _unnamed_bits columns of packed integers, uint64 columns as TEXT
                                     // 14: 14: st_columns.disp_transform; packed members, place-chosen fields (AVIF.CNAM child_node,
@@ -143,6 +147,8 @@ struct PluginInfo {
     std::vector<std::string> masters;
     std::wstring path;
     int64_t size = 0, mtime = 0;
+    int64_t fileTime = 0;      // last write time as a FILETIME (100 ns), for db sync
+    std::string stringsStamp;  // localized: what its strings files are (StringsStamp), for db sync
 };
 
 bool ReadHeader(PluginInfo* p) {
@@ -155,6 +161,7 @@ bool ReadHeader(PluginInfo* p) {
     p->size = (static_cast<int64_t>(fi.nFileSizeHigh) << 32) | fi.nFileSizeLow;
     int64_t ft = (static_cast<int64_t>(fi.ftLastWriteTime.dwHighDateTime) << 32) | fi.ftLastWriteTime.dwLowDateTime;
     p->mtime = ft / 10000000 - 11644473600LL;  // unix seconds
+    p->fileTime = ft;
     uint8_t hdr[24];
     DWORD got = 0;
     bool ok = ReadFile(h, hdr, 24, &got, nullptr) && got == 24 && memcmp(hdr, "TES4", 4) == 0;
@@ -196,6 +203,56 @@ bool ReadHeader(PluginInfo* p) {
     }
     return true;
 }
+
+// What a localized plugin's text is read from (FindStringFile's places, in its
+// order): each place's size and write time, or "-" when absent. A strings file
+// can change while its plugin does not; db sync compares this.
+std::string StringsStamp(const PluginInfo& p, const std::string& language) {
+    if (!p.localized || p.path.empty()) return std::string();
+    const std::wstring dir = p.path.substr(0, p.path.find_last_of(L"\\/") + 1);
+    const std::wstring base = Widen(p.name.substr(0, p.name.find_last_of('.')));
+    const std::wstring lang = Widen(Lower(language));
+    std::vector<std::wstring> places;
+    for (const wchar_t* ext : {L"strings", L"dlstrings", L"ilstrings"})
+        places.push_back(dir + L"Strings\\" + base + L"_" + lang + L"." + ext);
+    places.push_back(dir + base + L".bsa");
+    places.push_back(dir + L"Skyrim - Interface.bsa");
+    std::string stamp;
+    for (const auto& place : places) {
+        WIN32_FILE_ATTRIBUTE_DATA fa{};
+        if (!stamp.empty()) stamp += ' ';
+        if (!GetFileAttributesExW(place.c_str(), GetFileExInfoStandard, &fa) || (fa.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+            stamp += '-';
+            continue;
+        }
+        const int64_t size = (static_cast<int64_t>(fa.nFileSizeHigh) << 32) | fa.nFileSizeLow;
+        const int64_t ft = (static_cast<int64_t>(fa.ftLastWriteTime.dwHighDateTime) << 32) | fa.ftLastWriteTime.dwLowDateTime;
+        stamp += std::to_string(size) + ':' + std::to_string(ft);
+    }
+    return stamp;
+}
+
+// Progress lines on stderr with the time since start: say("decoding %d", n).
+class Logger {
+public:
+    explicit Logger(bool quiet) : quiet_(quiet), t0_(std::chrono::steady_clock::now()) {}
+    void operator()(const char* fmt, ...) const {
+        if (quiet_) return;
+        double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0_).count();
+        fprintf(stderr, "[%6.2fs] ", s);
+        va_list ap;
+        va_start(ap, fmt);
+        vfprintf(stderr, fmt, ap);
+        va_end(ap);
+        fputc('\n', stderr);
+    }
+    double Seconds() const { return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0_).count(); }
+    bool quiet() const { return quiet_; }
+
+private:
+    bool quiet_;
+    std::chrono::steady_clock::time_point t0_;
+};
 
 // The load order: names only, in order. `present`, when given, replaces the
 // listing of the Data folder (build-assets: an MO2 virtual Data).
@@ -825,6 +882,15 @@ CREATE TABLE plugins(
   load_error     TEXT
 );
 
+-- What db sync compares to tell whether a plugin of the load order changed:
+-- the file's write time in 100 ns units (plugins.mtime is in seconds) and,
+-- for a localized plugin, where its strings files are and what they are.
+CREATE TABLE plugin_inputs(
+  plugin_no     INTEGER PRIMARY KEY REFERENCES plugins,
+  file_time     INTEGER NOT NULL,
+  strings_stamp TEXT
+);
+
 CREATE TABLE plugin_masters(
   plugin_no INTEGER NOT NULL REFERENCES plugins,
   idx       INTEGER NOT NULL,
@@ -1051,7 +1117,18 @@ struct ExtraContext {
     const Schema& schema;
     const PatternCatalog& catalog;
     int threads;
+    // db sync: only the plugins in temp.sync_dec (decoded again) and their
+    // occurrences in temp.sync_new (form_key, plugin_no, type); their old rows
+    // are already gone.
+    bool partial = false;
 };
+
+const char kSyncDec[] = " AND plugin_no IN (SELECT plugin_no FROM temp.sync_dec)";
+
+// db sync: the rows of one type or child table that belong to temp.sync_new.
+std::string SyncNewRows(const TableDef& t) {
+    return " AND (form_key, plugin_no) IN (SELECT form_key, plugin_no FROM temp.sync_new WHERE type = '" + t.rt + "')";
+}
 
 // Fills form_names and both indexes from forms and the type tables' FULL.
 bool BuildFtsNames(ExtraContext& c, std::string* error) {
@@ -1064,12 +1141,26 @@ bool BuildFtsNames(ExtraContext& c, std::string* error) {
             if (col.path == "FULL")
                 names += (names.empty() ? "" : " UNION ALL ") + std::string("SELECT form_key, plugin_no, ") +
                          Quote(col.name) + " FROM " + Quote(t.name) + " WHERE " + Quote(col.name) +
-                         " NOT LIKE '[LSTRING:%'";  // unresolved (no strings file): not text to search
+                         " NOT LIKE '[LSTRING:%'" +  // unresolved (no strings file): not text to search
+                         (c.partial ? SyncNewRows(t) : std::string());
     }
     std::string sql =
         "CREATE TEMP TABLE full_names(form_key INTEGER, plugin_no INTEGER, name TEXT, PRIMARY KEY(form_key, plugin_no)) "
         "WITHOUT ROWID;\n";
     if (!names.empty()) sql += "INSERT OR IGNORE INTO full_names " + names + ";\n";
+    if (c.partial) {  // the new rows and their index entries; sync removed the old ones
+        sql += "CREATE TEMP TABLE fn_max AS SELECT coalesce(max(id), 0) AS m FROM form_names;\n"
+               "INSERT INTO form_names(form_key, plugin_no, edid, name) "
+               "SELECT f.form_key, f.plugin_no, f.edid, n.name FROM forms f "
+               "LEFT JOIN full_names n ON n.form_key = f.form_key AND n.plugin_no = f.plugin_no "
+               "WHERE (f.edid IS NOT NULL OR n.name IS NOT NULL) AND f.plugin_no IN (SELECT plugin_no FROM temp.sync_dec) "
+               "ORDER BY f.form_key, f.plugin_no;\n"
+               "DROP TABLE full_names;\n"
+               "INSERT INTO fts_names(rowid, edid, name) SELECT id, edid, name FROM form_names WHERE id > (SELECT m FROM fn_max);\n"
+               "INSERT INTO fts_names_tri(rowid, edid, name) SELECT id, edid, name FROM form_names WHERE id > (SELECT m FROM fn_max);\n"
+               "DROP TABLE fn_max;\n";
+        return db.Exec(sql, error);
+    }
     sql += "DELETE FROM form_names;\n"
            "INSERT INTO form_names(form_key, plugin_no, edid, name) "
            "SELECT f.form_key, f.plugin_no, f.edid, n.name FROM forms f "
@@ -1091,16 +1182,17 @@ const char kFactRows[] = "INSERT OR IGNORE INTO plugin_facts(plugin_no) SELECT p
 // the newer CK gives them a 1.71 header ("Save in CK"). Plugins that would
 // need compacting count as False.
 bool BuildEslable(ExtraContext& c, std::string* error) {
+    const std::string only = c.partial ? kSyncDec : "";
     return c.db.Exec(std::string(kFactRows) + R"SQL(
 WITH own AS (
   SELECT plugin_no, count(*) AS n, min(form_key & 16777215) AS lo, max(form_key & 16777215) AS hi
-  FROM forms WHERE form_key >> 24 = plugin_no GROUP BY plugin_no),
+  FROM forms WHERE form_key >> 24 = plugin_no)SQL" + only + R"SQL( GROUP BY plugin_no),
 c AS (
   SELECT p.plugin_no, coalesce(o.n, 0) AS n, p.is_light, p.load_error,
          coalesce(p.hedr_version >= 1.705, 0) AS new_range,
          coalesce(o.hi <= 4095, 1) AS in000,
          coalesce(o.hi <= 4095 AND o.lo >= 2048, 1) AS in800
-  FROM plugins p LEFT JOIN own o USING (plugin_no) WHERE p.load_order >= 0),
+  FROM plugins p LEFT JOIN own o USING (plugin_no) WHERE p.load_order >= 0)SQL" + (c.partial ? std::string(" AND p.plugin_no IN (SELECT plugin_no FROM temp.sync_dec)") : std::string()) + R"SQL(),
 s AS (
   SELECT plugin_no, n, new_range, in800,
          CASE WHEN is_light THEN 'Already'
@@ -1120,14 +1212,16 @@ FROM s WHERE s.plugin_no = plugin_facts.plugin_no;
 // Deleted records: the placed-object types xEdit's "Undelete and Disable
 // References" handles, and navmeshes apart (as the shell extension counts).
 bool BuildDeleted(ExtraContext& c, std::string* error) {
+    const std::string only = c.partial ? kSyncDec : "";
     return c.db.Exec(std::string(kFactRows) + R"SQL(
 WITH d AS (
   SELECT plugin_no,
          sum(type IN ('ACHR','PARW','PBAR','PBEA','PCON','PFLA','PGRE','PHZD','PMIS','REFR')) AS refs,
          sum(type = 'NAVM') AS navm
-  FROM forms WHERE flags & 0x20 GROUP BY plugin_no)
+  FROM forms WHERE flags & 0x20)SQL" + only + R"SQL( GROUP BY plugin_no)
 UPDATE plugin_facts SET deleted_refs = coalesce(d.refs, 0), deleted_navm = coalesce(d.navm, 0)
-FROM (SELECT p.plugin_no, d.refs, d.navm FROM plugin_facts p LEFT JOIN d USING (plugin_no)) AS d
+FROM (SELECT p.plugin_no, d.refs, d.navm FROM plugin_facts p LEFT JOIN d USING (plugin_no)
+      WHERE 1)SQL" + (c.partial ? std::string(" AND p.plugin_no IN (SELECT plugin_no FROM temp.sync_dec)") : std::string()) + R"SQL() AS d
 WHERE d.plugin_no = plugin_facts.plugin_no;
 )SQL",
                    error);
@@ -1187,9 +1281,11 @@ bool BuildItm(ExtraContext& c, std::string* error) {
     };
     std::vector<Job> jobs;
     {
-        Stmt q{c.db.Prepare("SELECT plugin_no, name, path, size, mtime, is_light FROM plugins "
-                            "WHERE load_order >= 0 AND path IS NOT NULL AND load_error IS NULL ORDER BY size DESC",
-                            error)};
+        const std::string sql = std::string("SELECT plugin_no, name, path, size, mtime, is_light FROM plugins "
+                                            "WHERE load_order >= 0 AND path IS NOT NULL AND load_error IS NULL") +
+                                (c.partial ? " AND plugin_no IN (SELECT plugin_no FROM temp.sync_itm)" : "") +
+                                " ORDER BY size DESC";
+        Stmt q{c.db.Prepare(sql.c_str(), error)};
         Stmt m{c.db.Prepare("SELECT x.plugin_no, x.is_light FROM plugin_masters pm JOIN plugins x "
                             "ON x.plugin_no = pm.master_no WHERE pm.plugin_no = ? ORDER BY pm.idx",
                             error)};
@@ -1228,7 +1324,8 @@ bool BuildItm(ExtraContext& c, std::string* error) {
     // Stored FormIDs to form keys, as the decoder computes them.
     Stmt ins{c.db.Prepare("INSERT INTO itm_forms VALUES(?,?,?)", error)};
     Stmt fact{c.db.Prepare("UPDATE plugin_facts SET itm = ? WHERE plugin_no = ?", error)};
-    if (!ins.st || !fact.st || !c.db.Exec(std::string(kFactRows) + "DELETE FROM itm_forms;", error)) return false;
+    if (!ins.st || !fact.st || !c.db.Exec(std::string(kFactRows) + (c.partial ? "" : "DELETE FROM itm_forms;"), error))
+        return false;
     for (const auto& j : jobs) {
         if (!j.result.ok || !j.result.missingMasters.empty()) continue;  // itm stays NULL: not known
         for (const auto& r : j.result.itms) {
@@ -1310,27 +1407,40 @@ void Strings(const Value& v, std::vector<std::string>* out) {
         for (const auto& x : v.Items()) Strings(x, out);
 }
 
+// Whether a column holds file paths (asset_refs): its ref_paths path
+// (`field`: the subrecord, or VMAD for script names) and the folder its paths
+// are relative to.
+bool AssetColumn(const TableDef& t, const ColumnDef& col, std::string* field, const char** root, bool* vmad) {
+    *field = col.path.substr(0, col.path.find_first_of(".["));
+    if (col.path == "DATA[1]") *field = col.path;  // DEBR: the model inside DATA
+    *vmad = *field == "VMAD" && (col.path == "VMAD[3]" || col.path == "VMAD[4]");
+    *root = *vmad ? "scripts\\" : AssetRoot(t.rt, *field);
+    if (!*root || (col.kind != "text" && col.kind != "json" && col.kind != "any")) return false;
+    if (*vmad) *field = "VMAD";
+    return true;
+}
+
 // asset_refs from the path fields of the type and child tables and from
 // VMAD script names (Scripts\<name>.pex).
 bool BuildAssetRefs(ExtraContext& c, std::string* error) {
-    if (!c.db.Exec("DELETE FROM asset_refs;", error)) return false;
+    if (!c.partial && !c.db.Exec("DELETE FROM asset_refs;", error)) return false;
     Stmt ins{c.db.Prepare("INSERT INTO asset_refs VALUES(?,?,?,?)", error)};
     Stmt addPath{c.db.Prepare("INSERT OR IGNORE INTO ref_paths(type, path) VALUES(?,?)", error)};
     Stmt getPath{c.db.Prepare("SELECT path_id FROM ref_paths WHERE type = ? AND path = ?", error)};
     if (!ins.st || !addPath.st || !getPath.st) return false;
     for (const auto& t : c.schema.tables()) {
         for (const auto& col : t.columns) {
-            std::string field = col.path.substr(0, col.path.find_first_of(".["));
-            if (col.path == "DATA[1]") field = col.path;  // DEBR: the model inside DATA
-            const bool vmad = field == "VMAD" && (col.path == "VMAD[3]" || col.path == "VMAD[4]");
-            const char* root = vmad ? "scripts\\" : AssetRoot(t.rt, field);
-            if (!root || (col.kind != "text" && col.kind != "json" && col.kind != "any")) continue;
-            addPath.Text(1, t.rt).Text(2, vmad ? "VMAD" : field).Run();
-            getPath.Text(1, t.rt).Text(2, vmad ? "VMAD" : field);
+            std::string field;
+            const char* root = nullptr;
+            bool vmad = false;
+            if (!AssetColumn(t, col, &field, &root, &vmad)) continue;
+            addPath.Text(1, t.rt).Text(2, field).Run();
+            getPath.Text(1, t.rt).Text(2, field);
             int64_t pathId = sqlite3_step(getPath.st) == SQLITE_ROW ? sqlite3_column_int64(getPath.st, 0) : 0;
             sqlite3_reset(getPath.st);
             const std::string sql = "SELECT form_key, plugin_no, " + Quote(col.name) + " FROM " + Quote(t.name) +
-                                    " WHERE " + Quote(col.name) + " IS NOT NULL";
+                                    " WHERE " + Quote(col.name) + " IS NOT NULL" +
+                                    (c.partial ? SyncNewRows(t) : std::string());
             Stmt q{c.db.Prepare(sql.c_str(), error)};
             if (!q.st) return false;
             std::vector<std::string> names;
@@ -1504,6 +1614,7 @@ const char* kReferenceTables[][2] = {
 const char* kCoreTables[][2] = {
     {"plugins", "Every plugin in the load order, plus masters it lacks (load_order NULL) and SkyrimSE.exe (load_order -1, the engine's own forms). load_error: why a plugin could not be read (it then has no rows)."},
     {"plugin_masters", "Each plugin's masters, in order."},
+    {"plugin_inputs", "Per plugin of the load order, what skqe db sync compares to see whether it changed: the file's write time (100 ns) and its strings files' sizes and times (localized plugins)."},
     {"forms", "One row per occurrence of a form: the plugin that owns it and every plugin that overrides it."},
     {"strings", "Every localized string of every plugin."},
     {"subrecord_overflow", "Extra occurrences of subrecords the catalog says occur once per record."},
@@ -1572,9 +1683,14 @@ std::string TableDdl(const TableDef& t) {
     return sql + "\n);\n";
 }
 
-std::string InsertSql(const std::string& table, size_t columns) {
-    std::string sql = "INSERT INTO " + Quote(table) + " VALUES(";
-    for (size_t i = 0; i < columns; ++i) sql += i ? ",?" : "?";
+// Names the columns, so a table that got a column after its pattern columns
+// (tes4.form_version) still takes rows (db sync).
+std::string InsertSql(const TableDef& t) {
+    std::string sql = "INSERT INTO " + Quote(t.name) + "(form_key, plugin_no";
+    if (!t.fs.empty()) sql += ", idx";
+    for (const auto& c : t.columns) sql += ", " + Quote(c.name);
+    sql += ") VALUES(";
+    for (size_t i = 0; i < (t.fs.empty() ? 2 : 3) + t.columns.size(); ++i) sql += i ? ",?" : "?";
     return sql + ")";
 }
 
@@ -1683,7 +1799,7 @@ struct RowSink {
         insTable.resize(schema.tables().size());
         for (size_t t = 0; t < schema.tables().size(); ++t) {
             const TableDef& td = schema.tables()[t];
-            insTable[t].st = db.Prepare(InsertSql(td.name, (td.fs.empty() ? 2 : 3) + td.columns.size()).c_str(), error);
+            insTable[t].st = db.Prepare(InsertSql(td).c_str(), error);
             if (!insTable[t].st) return false;
         }
         insOverflow.st = db.Prepare("INSERT INTO subrecord_overflow VALUES(?,?,?,?,?)", error);
@@ -1712,6 +1828,22 @@ struct RowSink {
         return true;
     }
 
+    // Continues the layout ids of an existing database (db sync).
+    bool LoadLayouts(Db& db, std::string* error) {
+        Stmt q{db.Prepare("SELECT layout_id, type, sigs FROM rb_layouts", error)};
+        if (!q.st) return false;
+        while (sqlite3_step(q.st) == SQLITE_ROW) {
+            std::string key = reinterpret_cast<const char*>(sqlite3_column_text(q.st, 1));
+            key += '|';
+            key += reinterpret_cast<const char*>(sqlite3_column_text(q.st, 2));
+            rbLayoutIds[key] = sqlite3_column_int64(q.st, 0);
+            nextLayoutId = std::max(nextLayoutId, sqlite3_column_int64(q.st, 0) + 1);
+        }
+        return true;
+    }
+
+    std::vector<uint8_t> usedPaths;  // [path_id] = 1: handed out by this sink (db sync keeps those)
+
     int64_t PathId(const std::string& type, const std::string& path) {
         std::string key = type + ' ' + path;
         auto it = pathIds.find(key);
@@ -1720,6 +1852,8 @@ struct RowSink {
             it = pathIds.emplace(std::move(key), id).first;
             insPath.Int(1, id).Text(2, type).Text(3, path).Run();
         }
+        if (static_cast<size_t>(it->second) >= usedPaths.size()) usedPaths.resize(static_cast<size_t>(it->second) + 1);
+        usedPaths[static_cast<size_t>(it->second)] = 1;
         return it->second;
     }
 
@@ -1803,26 +1937,51 @@ bool ResolveCoed(Db& db, RowSink& sink, const std::vector<int>& failed, std::str
     return db.Exec("DROP TABLE coed_owner;", error);
 }
 
+// FNV-1a 64 of a text as 16 hex digits: a fingerprint of a build input.
+std::string Fingerprint(const std::string& text) {
+    uint64_t h = 1469598103934665603ULL;
+    for (unsigned char c : text) {
+        h ^= c;
+        h *= 1099511628211ULL;
+    }
+    char buf[20];
+    snprintf(buf, sizeof(buf), "%016llx", static_cast<unsigned long long>(h));
+    return buf;
+}
+
+// skqe_meta.inputs_hash: what decides every row besides the plugins: the
+// layout, how rows are filled, the catalog and the reference tables
+// (`texts`: their fingerprints, as LoadCatalog and ReadReference append them).
+std::string InputsHash(const std::string& texts) {
+    return "schema " + std::to_string(kSchemaVersion) + " dml " + std::to_string(kDmlVersion) + " " + texts;
+}
+
 // The lookup tables carried forward from the old database (ut_*: CTDA
 // functions, enum and flag kinds with their values, data types, stored
 // formats, display transforms), ut_reference.sql next to the catalog.
-bool LoadReference(Db& db, const std::wstring& patterns, std::string* error) {
+bool ReadReference(const std::wstring& patterns, std::string* text, std::string* error) {
     // Next to an explicitly given catalog first, then where data files are
     // looked for (src/data_files.h).
-    std::string text;
     if (!patterns.empty()) {
         const std::wstring path = patterns.substr(0, patterns.find_last_of(L"\\/") + 1) + L"ut_reference.sql";
         FILE* fp = nullptr;
         if (_wfopen_s(&fp, path.c_str(), L"rb") == 0 && fp) {
             char buf[65536];
-            for (size_t n; (n = fread(buf, 1, sizeof(buf), fp)) > 0;) text.append(buf, n);
+            for (size_t n; (n = fread(buf, 1, sizeof(buf), fp)) > 0;) text->append(buf, n);
             fclose(fp);
         }
     }
-    if (text.empty() && !ReadDataFile(L"ut_reference.sql", &text)) {
+    if (text->empty() && !ReadDataFile(L"ut_reference.sql", text)) {
         *error = "cannot find ut_reference.sql (in SKQE_DATA, next to the exe, or built in)";
         return false;
     }
+    return true;
+}
+
+bool LoadReference(Db& db, const std::wstring& patterns, std::string* error, std::string* hash = nullptr) {
+    std::string text;
+    if (!ReadReference(patterns, &text, error)) return false;
+    if (hash) *hash += " ut " + Fingerprint(text);
     return db.Exec(text, error);
 }
 
@@ -1871,7 +2030,7 @@ UPDATE st_columns SET flag_kind = 'any__head'
 WHERE table_name = 'forms' AND column_name = 'flags';
 )SQL";
 
-bool LoadCatalog(const std::wstring& path, PatternCatalog* catalog, std::string* error) {
+bool LoadCatalog(const std::wstring& path, PatternCatalog* catalog, std::string* error, std::string* hash = nullptr) {
     // An explicit path, else where data files are looked for (src/data_files.h).
     std::string text;
     if (path.empty()) {
@@ -1888,6 +2047,7 @@ bool LoadCatalog(const std::wstring& path, PatternCatalog* catalog, std::string*
         }
     }
     std::string perr;
+    if (hash) *hash += "catalog " + Fingerprint(text);
     if (text.empty() || !catalog->Load(text, &perr)) {
         *error = "patterns: " + (perr.empty() ? "cannot read " + Utf8(path) : perr);
         return false;
@@ -1896,63 +2056,25 @@ bool LoadCatalog(const std::wstring& path, PatternCatalog* catalog, std::string*
 }
 
 
-}  // namespace
+// ---- Build steps shared by build-db and db sync ----
 
-int BuildDb(const BuildOptions& opt, std::string* error) {
-    using Clock = std::chrono::steady_clock;
-    auto t0 = Clock::now();
-    auto say = [&](const char* fmt, ...) {
-        if (opt.quiet) return;
-        double s = std::chrono::duration<double>(Clock::now() - t0).count();
-        fprintf(stderr, "[%6.2fs] ", s);
-        va_list ap;
-        va_start(ap, fmt);
-        vfprintf(stderr, fmt, ap);
-        va_end(ap);
-        fputc('\n', stderr);
-    };
-    const std::wstring data = WithSlash(opt.data);
-
-    // The pattern catalog decodes the fields; the schema is generated from it.
-    PatternCatalog catalog;
-    if (!LoadCatalog(opt.patterns, &catalog, error)) return 2;
-    Schema schema;
-    schema.Build(catalog, UsableName);
-    std::set<std::string> modules;  // optional modules built too (--with)
-    std::set<std::string> extras;   // extras built (default ones unless --skip)
-    for (const auto& e : kExtras)
-        if (e.byDefault) extras.insert(e.name);
-    bool rebuild = false;
-    for (const auto& m : opt.modules) {
-        if (m == "rebuild") {  // needs every module: a rebuild writes every field
-            rebuild = true;
-            for (const auto& km : Schema::Modules()) modules.insert(km.first);
-            continue;
-        }
-        bool known = IsExtra(m);
-        for (const auto& km : Schema::Modules()) known = known || km.first == m;
-        if (!known) {
-            *error = "unknown module '" + m + "' (skqe build-db --help lists them)";
-            return 2;
-        }
-        (IsExtra(m) ? extras : modules).insert(m);
-    }
-    for (const auto& s : opt.skip) {
-        if (!IsExtra(s)) {
-            *error = "--skip: '" + s + "' is not an extra (skqe build-db --help lists them)";
-            return 2;
-        }
-        extras.erase(s);
-    }
-
-    // Phase 1: load order and headers.
+// Phase 1: the load order and every plugin's header. `all` holds the plugins
+// of the load order (masters first) numbered 0.. in that order, then masters
+// the load order lacks (and their own masters), then the engine's pseudo
+// plugin when Skyrim.esm is loaded (`engineNo`, else -1). False when the load
+// order is empty.
+bool ResolvePlugins(const BuildOptions& opt, const std::wstring& data, const Logger& say, std::vector<PluginInfo>* allOut,
+                    std::unordered_map<std::string, int>* noByNameOut, size_t* loadedOut, int* engineNoOut,
+                    std::string* error) {
     std::vector<std::string> order = ResolveLoadOrder(opt, data, error);
     if (order.empty()) {
         if (error->empty()) *error = "the load order is empty";
-        return 1;
+        return false;
     }
-    std::vector<PluginInfo> all;
-    std::unordered_map<std::string, int> noByName;
+    std::vector<PluginInfo>& all = *allOut;
+    std::unordered_map<std::string, int>& noByName = *noByNameOut;
+    all.clear();
+    noByName.clear();
     auto addPlugin = [&](const std::string& name, bool inLoadOrder) {
         PluginInfo p;
         p.no = static_cast<int>(all.size());
@@ -1977,6 +2099,7 @@ int BuildDb(const BuildOptions& opt, std::string* error) {
         all[i].no = static_cast<int>(i);
         all[i].loadOrder = static_cast<int>(i);
         all[i].modIndex = all[i].light ? light++ : full++;
+        all[i].stringsStamp = StringsStamp(all[i], opt.language);
         noByName[Lower(all[i].name)] = all[i].no;
     }
     // Past the game's limits the DB is still useful; only in-game FormIDs
@@ -2013,6 +2136,209 @@ int BuildDb(const BuildOptions& opt, std::string* error) {
         noByName[Lower(e.name)] = e.no;
         all.push_back(std::move(e));
     }
+    *loadedOut = loaded;
+    *engineNoOut = engineNo;
+    return true;
+}
+
+// plugins, plugin_masters and plugin_inputs rows of `plugins` (crc32,
+// form_count and load_error are set after decoding).
+bool InsertPluginRows(Db& db, const std::vector<const PluginInfo*>& plugins,
+                      const std::unordered_map<std::string, int>& noByName, const Logger& say, std::string* error) {
+    Stmt insPlugin{db.Prepare("INSERT INTO plugins VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,NULL,NULL)", error)};
+    Stmt insMaster{db.Prepare("INSERT INTO plugin_masters VALUES(?,?,?)", error)};
+    Stmt insInputs{db.Prepare("INSERT INTO plugin_inputs VALUES(?,?,?)", error)};
+    if (!insPlugin.st || !insMaster.st || !insInputs.st) return false;
+    for (const PluginInfo* pp : plugins) {
+        const PluginInfo& p = *pp;
+        insPlugin.Int(1, p.no).Text(2, p.name);
+        if (p.inLoadOrder) insPlugin.Int(3, p.loadOrder);
+        else insPlugin.Null(3);
+        if (p.modIndex >= 0) insPlugin.Int(4, p.modIndex);
+        else insPlugin.Null(4);
+        insPlugin.Int(5, p.light).Int(6, p.master).Int(7, p.localized);
+        if (p.exists) {
+            insPlugin.Int(8, p.flags).Real(9, p.hedrVersion).Int(10, p.numRecords).Int(11, p.nextObjectId)
+                .Text(12, p.author);
+        } else {
+            for (int c = 8; c <= 12; ++c) insPlugin.Null(c);
+        }
+        if (p.exists || !p.description.empty()) insPlugin.Text(13, p.description);
+        else insPlugin.Null(13);
+        insPlugin.Int(14, p.exists);
+        if (p.path.empty()) insPlugin.Null(15);
+        else insPlugin.Text(15, Utf8(p.path));
+        if (p.exists) insPlugin.Int(16, p.size).Int(17, p.mtime);
+        else insPlugin.Null(16).Null(17);
+        if (!insPlugin.Run()) {
+            *error = db.Message();
+            return false;
+        }
+        for (size_t k = 0; k < p.masters.size(); ++k) {
+            auto m = noByName.find(Lower(p.masters[k]));
+            if (m == noByName.end()) {  // every master gets a number; report rather than end the build
+                say("warning: %s: master %s has no number", p.name.c_str(), p.masters[k].c_str());
+                continue;
+            }
+            insMaster.Int(1, p.no).Int(2, static_cast<int64_t>(k)).Int(3, m->second).Run();
+        }
+        // What db sync compares to see whether the plugin changed.
+        if (p.inLoadOrder && p.exists && !p.path.empty()) {
+            insInputs.Int(1, p.no).Int(2, p.fileTime);
+            if (p.stringsStamp.empty()) insInputs.Null(3);
+            else insInputs.Text(3, p.stringsStamp);
+            if (!insInputs.Run()) {
+                *error = db.Message();
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+// What DecodeAndWrite did.
+struct DecodeRun {
+    int64_t forms = 0, strings = 0;
+    size_t done = 0;
+    int threads = 0;
+    std::vector<int> failed;  // plugin_no of plugins that could not be read (load_error is set)
+    std::vector<int> decoded; // plugin_no of plugins written whole (crc32, form_count set)
+};
+
+// Phase 2: decode workers (biggest plugin first) -> this thread writes forms,
+// strings and the sink's rows. `byNo[no]` is plugin no (masters' light flags
+// decide their dependents' keys). A plugin that cannot be read is recorded in
+// run->failed with its load_error; its rows may be partly written (the caller
+// removes them). False only when the database itself fails.
+bool DecodeAndWrite(Db& db, RowSink& sink, const std::vector<PluginInfo>& byNo,
+                    const std::unordered_map<std::string, int>& noByName, std::vector<int> work,
+                    const std::string& language, const PatternCatalog& catalog, const Schema& schema,
+                    const std::set<std::string>& modules, bool rebuild, int threadsOpt, const Logger& say,
+                    DecodeRun* run, std::string* error) {
+    Stmt insForm{db.Prepare("INSERT INTO forms VALUES(?,?,?,?,?,?,?,?,0)", error)};
+    Stmt insString{db.Prepare("INSERT OR REPLACE INTO strings VALUES(?,?,?,?)", error)};
+    Stmt setFacts{db.Prepare("UPDATE plugins SET crc32=?, form_count=?, load_error=NULL WHERE plugin_no=?", error)};
+    Stmt setError{db.Prepare("UPDATE plugins SET load_error=? WHERE plugin_no=?", error)};
+    if (!insForm.st || !insString.st || !setFacts.st || !setError.st) return false;
+    if (work.empty()) return true;
+    std::sort(work.begin(), work.end(), [&](int a, int b) { return byNo[a].size > byNo[b].size; });
+    int threads = threadsOpt > 0 ? threadsOpt : std::max(1, static_cast<int>(std::thread::hardware_concurrency()) - 1);
+    threads = std::min<int>(threads, static_cast<int>(work.size()));
+    run->threads = threads;
+    BatchQueue queue;
+    queue.SetProducers(threads);
+    std::atomic<size_t> nextWork{0};
+    std::vector<std::thread> pool;
+    for (int t = 0; t < threads; ++t) {
+        pool.emplace_back([&] {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            for (size_t w; (w = nextWork++) < work.size();) {
+                // A plugin that cannot be read is reported and skipped;
+                // it never takes the build (or the process) down.
+                std::string failure;
+                try {
+                    DecodePlugin(byNo[work[w]], byNo, noByName, language, catalog, schema, modules, true, rebuild, &queue);
+                } catch (const std::exception& e) {
+                    failure = e.what();
+                } catch (...) {
+                    failure = "unexpected error";
+                }
+                if (!failure.empty()) {
+                    Batch fail;
+                    fail.pluginNo = byNo[work[w]].no;
+                    fail.last = true;
+                    fail.error = "failed while decoding: " + failure;
+                    queue.Push(std::move(fail));
+                }
+            }
+            queue.ProducerDone();
+        });
+    }
+    say("decoding %zu plugins with %d threads", work.size(), threads);
+    static const char* kKinds[3] = {"strings", "dlstrings", "ilstrings"};
+    std::string firstError;
+    Batch b;
+    while (queue.Pop(&b)) {
+        for (const auto& f : b.forms) {
+            insForm.Int(1, f.key).Int(2, b.pluginNo).Text(3, std::string(f.type, 4));
+            if (f.edid.empty()) insForm.Null(4);
+            else insForm.Text(4, f.edid);
+            insForm.Int(5, f.flags).Int(6, f.formVersion);
+            if (f.parent < 0) insForm.Null(7);
+            else insForm.Int(7, f.parent);
+            insForm.Int(8, f.storedId);
+            if (!insForm.Run() && firstError.empty()) firstError = db.Message();
+        }
+        for (const auto& s : b.strings)
+            insString.Int(1, b.pluginNo).Text(2, kKinds[s.kind]).Int(3, s.id).Text(4, s.text).Run();
+        sink.Write(db, b.rows, &firstError);
+        run->forms += static_cast<int64_t>(b.forms.size());
+        run->strings += static_cast<int64_t>(b.strings.size());
+        if (b.last) {
+            ++run->done;
+            if (!b.error.empty()) {
+                run->failed.push_back(b.pluginNo);
+                setError.Text(1, b.error).Int(2, b.pluginNo).Run();
+                say("warning: %s skipped: %s", byNo[b.pluginNo].name.c_str(), b.error.c_str());
+            } else {
+                run->decoded.push_back(b.pluginNo);
+                setFacts.Int(1, b.crc).Int(2, b.formCount).Int(3, b.pluginNo).Run();
+            }
+        }
+    }
+    for (auto& t : pool) t.join();
+    if (!firstError.empty()) {  // the database itself failed
+        *error = firstError;
+        return false;
+    }
+    return true;
+}
+
+}  // namespace
+
+int BuildDb(const BuildOptions& opt, std::string* error) {
+    const Logger say(opt.quiet);
+    const std::wstring data = WithSlash(opt.data);
+
+    // The pattern catalog decodes the fields; the schema is generated from it.
+    PatternCatalog catalog;
+    std::string inputsHash;  // the catalog and reference tables: db sync refuses a database built from others
+    if (!LoadCatalog(opt.patterns, &catalog, error, &inputsHash)) return 2;
+    Schema schema;
+    schema.Build(catalog, UsableName);
+    std::set<std::string> modules;  // optional modules built too (--with)
+    std::set<std::string> extras;   // extras built (default ones unless --skip)
+    for (const auto& e : kExtras)
+        if (e.byDefault) extras.insert(e.name);
+    bool rebuild = false;
+    for (const auto& m : opt.modules) {
+        if (m == "rebuild") {  // needs every module: a rebuild writes every field
+            rebuild = true;
+            for (const auto& km : Schema::Modules()) modules.insert(km.first);
+            continue;
+        }
+        bool known = IsExtra(m);
+        for (const auto& km : Schema::Modules()) known = known || km.first == m;
+        if (!known) {
+            *error = "unknown module '" + m + "' (skqe build-db --help lists them)";
+            return 2;
+        }
+        (IsExtra(m) ? extras : modules).insert(m);
+    }
+    for (const auto& s : opt.skip) {
+        if (!IsExtra(s)) {
+            *error = "--skip: '" + s + "' is not an extra (skqe build-db --help lists them)";
+            return 2;
+        }
+        extras.erase(s);
+    }
+
+    // Phase 1: load order and headers.
+    std::vector<PluginInfo> all;
+    std::unordered_map<std::string, int> noByName;
+    size_t loaded = 0;
+    int engineNo = -1;
+    if (!ResolvePlugins(opt, data, say, &all, &noByName, &loaded, &engineNo, error)) return 1;
 
     // The database, written beside the target and moved over it at the end.
     std::wstring tmp = opt.out + L".building";
@@ -2026,52 +2352,20 @@ int BuildDb(const BuildOptions& opt, std::string* error) {
         if (!db.Exec("PRAGMA page_size=8192; PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF;"
                      "PRAGMA locking_mode=EXCLUSIVE; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-262144;",
                      error) ||
-            !db.Exec(kSchema, error) || !db.Exec("BEGIN", error) || !LoadReference(db, opt.patterns, error))
+            !db.Exec(kSchema, error) || !db.Exec("BEGIN", error) || !LoadReference(db, opt.patterns, error, &inputsHash))
             return 1;
         for (const auto& td : schema.tables())
             if (!db.Exec(TableDdl(td), error)) return 1;
         RowSink sink;
         if (!sink.Prepare(db, schema, error)) return 1;
 
-        Stmt insPlugin{db.Prepare("INSERT INTO plugins VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULL,NULL,NULL)", error)};
-        Stmt insMaster{db.Prepare("INSERT INTO plugin_masters VALUES(?,?,?)", error)};
         Stmt insForm{db.Prepare("INSERT INTO forms VALUES(?,?,?,?,?,?,?,?,0)", error)};
-        Stmt insString{db.Prepare("INSERT OR REPLACE INTO strings VALUES(?,?,?,?)", error)};
         Stmt setFacts{db.Prepare("UPDATE plugins SET crc32=?, form_count=? WHERE plugin_no=?", error)};
-        Stmt setError{db.Prepare("UPDATE plugins SET load_error=? WHERE plugin_no=?", error)};
-        if (!insPlugin.st || !insMaster.st || !insForm.st || !insString.st || !setFacts.st || !setError.st) return 1;
-        for (const auto& p : all) {
-            insPlugin.Int(1, p.no).Text(2, p.name);
-            if (p.inLoadOrder) insPlugin.Int(3, p.loadOrder);
-            else insPlugin.Null(3);
-            if (p.modIndex >= 0) insPlugin.Int(4, p.modIndex);
-            else insPlugin.Null(4);
-            insPlugin.Int(5, p.light).Int(6, p.master).Int(7, p.localized);
-            if (p.exists) {
-                insPlugin.Int(8, p.flags).Real(9, p.hedrVersion).Int(10, p.numRecords).Int(11, p.nextObjectId)
-                    .Text(12, p.author);
-            } else {
-                for (int c = 8; c <= 12; ++c) insPlugin.Null(c);
-            }
-            if (p.exists || !p.description.empty()) insPlugin.Text(13, p.description);
-            else insPlugin.Null(13);
-            insPlugin.Int(14, p.exists);
-            if (p.path.empty()) insPlugin.Null(15);
-            else insPlugin.Text(15, Utf8(p.path));
-            if (p.exists) insPlugin.Int(16, p.size).Int(17, p.mtime);
-            else insPlugin.Null(16).Null(17);
-            if (!insPlugin.Run()) {
-                *error = db.Message();
-                return 1;
-            }
-            for (size_t k = 0; k < p.masters.size(); ++k) {
-                auto m = noByName.find(Lower(p.masters[k]));
-                if (m == noByName.end()) {  // every master gets a number above; report rather than end the build
-                    say("warning: %s: master %s has no number", p.name.c_str(), p.masters[k].c_str());
-                    continue;
-                }
-                insMaster.Int(1, p.no).Int(2, static_cast<int64_t>(k)).Int(3, m->second).Run();
-            }
+        if (!insForm.st || !setFacts.st) return 1;
+        {
+            std::vector<const PluginInfo*> rows;
+            for (const auto& p : all) rows.push_back(&p);
+            if (!InsertPluginRows(db, rows, noByName, say, error)) return 1;
         }
 
         if (engineNo >= 0) {
@@ -2110,79 +2404,13 @@ int BuildDb(const BuildOptions& opt, std::string* error) {
         // Phase 2: decode workers (biggest plugin first) -> this thread writes.
         std::vector<int> work;
         for (size_t i = 0; i < loaded; ++i) work.push_back(static_cast<int>(i));
-        std::sort(work.begin(), work.end(), [&](int a, int b) { return all[a].size > all[b].size; });
-        int threads = opt.threads > 0 ? opt.threads
-                                      : std::max(1, static_cast<int>(std::thread::hardware_concurrency()) - 1);
-        threads = std::min<int>(threads, static_cast<int>(work.size()));
-        BatchQueue queue;
-        queue.SetProducers(threads);
-        std::atomic<size_t> nextWork{0};
-        std::vector<std::thread> pool;
-        for (int t = 0; t < threads; ++t) {
-            pool.emplace_back([&] {
-                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-                for (size_t w; (w = nextWork++) < work.size();) {
-                    // A plugin that cannot be read is reported and skipped;
-                    // it never takes the build (or the process) down.
-                    std::string failure;
-                    try {
-                        DecodePlugin(all[work[w]], all, noByName, opt.language, catalog, schema, modules, true,
-                                     rebuild, &queue);
-                    } catch (const std::exception& e) {
-                        failure = e.what();
-                    } catch (...) {
-                        failure = "unexpected error";
-                    }
-                    if (!failure.empty()) {
-                        Batch fail;
-                        fail.pluginNo = all[work[w]].no;
-                        fail.last = true;
-                        fail.error = "failed while decoding: " + failure;
-                        queue.Push(std::move(fail));
-                    }
-                }
-                queue.ProducerDone();
-            });
-        }
-        say("decoding with %d threads", threads);
-        static const char* kKinds[3] = {"strings", "dlstrings", "ilstrings"};
-        int64_t forms = 0, strings = 0;
-        size_t done = 0;
-        std::vector<int> failed;  // plugin_no of plugins that could not be read
-        std::string firstError;
-        Batch b;
-        while (queue.Pop(&b)) {
-            for (const auto& f : b.forms) {
-                insForm.Int(1, f.key).Int(2, b.pluginNo).Text(3, std::string(f.type, 4));
-                if (f.edid.empty()) insForm.Null(4);
-                else insForm.Text(4, f.edid);
-                insForm.Int(5, f.flags).Int(6, f.formVersion);
-                if (f.parent < 0) insForm.Null(7);
-                else insForm.Int(7, f.parent);
-                insForm.Int(8, f.storedId);
-                if (!insForm.Run() && firstError.empty()) firstError = db.Message();
-            }
-            for (const auto& s : b.strings)
-                insString.Int(1, b.pluginNo).Text(2, kKinds[s.kind]).Int(3, s.id).Text(4, s.text).Run();
-            sink.Write(db, b.rows, &firstError);
-            forms += static_cast<int64_t>(b.forms.size());
-            strings += static_cast<int64_t>(b.strings.size());
-            if (b.last) {
-                ++done;
-                if (!b.error.empty()) {
-                    failed.push_back(b.pluginNo);
-                    setError.Text(1, b.error).Int(2, b.pluginNo).Run();
-                    say("warning: %s skipped: %s", all[b.pluginNo].name.c_str(), b.error.c_str());
-                } else {
-                    setFacts.Int(1, b.crc).Int(2, b.formCount).Int(3, b.pluginNo).Run();
-                }
-            }
-        }
-        for (auto& t : pool) t.join();
-        if (!firstError.empty()) {  // the database itself failed
-            *error = firstError;
+        DecodeRun run;
+        if (!DecodeAndWrite(db, sink, all, noByName, work, opt.language, catalog, schema, modules, rebuild, opt.threads,
+                            say, &run, error))
             return 1;
-        }
+        const std::vector<int>& failed = run.failed;
+        const int64_t forms = run.forms, strings = run.strings;
+        const size_t done = run.done;
         // A plugin that failed part-way may have rows already: remove them, so
         // the database holds each plugin completely or not at all.
         for (int no : failed) {
@@ -2322,6 +2550,7 @@ int BuildDb(const BuildOptions& opt, std::string* error) {
                                      : !opt.loadOrderFile.empty() ? Utf8(opt.loadOrderFile)
                                                                   : "every plugin in data_dir");
         putMeta("language", opt.language);
+        putMeta("inputs_hash", InputsHash(inputsHash));
         putMeta("key_scheme", "form_key = owner plugin_no * 16777216 + object id (12-bit when the owner is light)");
         std::string skipped;
         for (const auto& m : Schema::Modules())
@@ -2556,10 +2785,12 @@ int AddModules(const AddOptions& opt, std::string* error) {
                 p.size = sqlite3_column_int64(q.st, 6);
                 p.mtime = sqlite3_column_int64(q.st, 7);
                 bool failed = sqlite3_column_type(q.st, 8) != SQLITE_NULL;
-                if (p.no != static_cast<int>(all.size())) {
-                    *error = "the plugins table is not numbered 0..n-1";
+                // `all` is indexed by plugin_no; db sync keeps numbers, so there can be gaps.
+                if (p.no < static_cast<int>(all.size()) || p.no > (1 << 20)) {
+                    *error = "the plugins table has an unexpected plugin_no " + std::to_string(p.no);
                     return 1;
                 }
+                all.resize(static_cast<size_t>(p.no));
                 noByName[Lower(p.name)] = p.no;
                 if (p.inLoadOrder && p.exists && !failed) {
                     PluginInfo now = p;
@@ -2665,5 +2896,8 @@ int AddModules(const AddOptions& opt, std::string* error) {
     say("done: %s", Utf8(opt.db).c_str());
     return 0;
 }
+
+// skqe db sync (its own file; it uses the build steps above).
+#include "db_sync.inc"
 
 }  // namespace skqe
