@@ -20,7 +20,7 @@ skqeedit ops                                                       every op with
 - Every op is all or nothing; the result is JSON: `ok`, `changes` (`before` / `after`), `warnings`, or `code`
   and `message`. `force: true` lets an op past a refusal that says "force"; it then warns.
 - A refusal that is a question carries `"confirm": KIND`: the same op with `"confirm": ["KIND", ..]` (CLI:
-  `--confirm KIND[,KIND]`) is written, with a warning. Kinds: `cell_crossing`, `unknown_area` (below). An unknown
+  `--confirm KIND[,KIND]`) is written, with a warning. Kinds: `cell_crossing`, `unknown_area` (below), `persistence_needed`, `make_persistent` (Persistence). An unknown
   kind is `bad_op`.
 - Never writes into a game's Data folder (any `Skyrim Special Edition\Data`, or the `Data` beside `SkyrimSE.exe`, and
   below it) or into the game's folder itself (beside `SkyrimSE.exe`; its other subfolders, such as an MO2 instance,
@@ -123,6 +123,7 @@ references are exempt.
 | `wrong_type` / `form_missing` / `index_past_masters` | a FormID of the wrong type, of a missing form, or of no master |
 | `cell_crossing` | a question: a temporary reference's new position is 2 or more cells away (`confirm`, or `move-ref`) |
 | `unknown_area` | a question: a reference's new position is in no cell with land (`confirm`) |
+| `persistence_needed` | a question: clearing Persistent on a reference that has a reason (`confirm`) |
 | `cell_placement` | a CELL edit that disagrees with where the cell sits |
 | `layout_dependency` / `readback` | the write would change how later values decode, or does not read back as asked |
 | `linked_subrecord` | a list's count: edit the list instead |
@@ -137,6 +138,77 @@ references are exempt.
 | `bad_header` | the TES4 header is damaged |
 
 `skqeedit ops` describes every op's own refusals.
+
+## Persistence: `why`, the questions and the check rules
+
+A placed reference (REFR, ACHR, PGRE PMIS PARW PBEA PFLA PCON PBAR PHZD) is persistent when record flag 0x400 is set.
+The Creation Kit makes a reference persistent for a fixed set of reasons: its base object (MapMarker, XMarker,
+XMarkerHeading, RoomMarker, the dragon markers and the other built-in markers, a texture set, an activator with a
+water type, a door with random teleport destinations), its own data (a teleport door, the PersistAll location,
+Is Full LOD), where it is stored (with a world's persistent references), and every form that points at it: linked
+references, enable and activate parents, teleport doors, rooms, portals, multibounds, horses, water, spawn and
+merchant containers, script properties, quest alias forced references, package locations and targets, conditions
+(the reference they run on, their reference parameters), faction jail / wait / stolen goods / vendor references,
+location markers, form lists, navmesh doors, and any other FormID field. A location's lists (LCSR, LCPR, LCEP
+children, LCID, LCUN, RCPR and the actor versions), a reference's XLRT / other persist locations, a worldspace's
+large references, a navmesh's ONAM and a form pointing at itself are not reasons. The reasons and their texts are
+`persistence_reasons.csv` next to the exe (ids P-001 to P-062).
+
+```
+skqeedit why X.esp --form F [--data <folder>] [--load-order <plugins.txt> | --db <x.db>] [--json]
+```
+
+Read-only. Text: the reference, its base, persistent or temporary, what was searched, then each reason: its short
+reason, `Why?` with numbered steps, `Fix:`, and for a temporary reference what happens if it stays so; or "No reason
+found" with what was searched. Searched: the plugin and its masters (`--data`, default the plugin's folder);
+`--load-order`: also every active plugin of the load order (base masters, Skyrim.ccc, plugins.txt) that can name the
+reference's owner; `--db`: a `skqe build-db` database, whose `form_refs` find referrers in every plugin it holds
+(the plugin itself is read from its file). The winning copy of each referrer counts. Exit 0 (reasons or none), 1
+(not a placed reference, not found), 2 (usage).
+
+`--json` (stable keys, for a UI):
+
+```
+{"ok":true, "ref":"Owner.esm:XXXXXX", "type":"REFR", "edid":"..", "plugin":"<file whose copy was judged>",
+ "base":{"form":"..","type":"STAT","edid":".."}, "persistent":false, "should_be_persistent":true,
+ "master_group":false,
+ "scope":{"kind":"plugin_and_masters"|"load_order"|"db", "searched":[".."], "not_searched":["<file>: why"]},
+ "reasons":[{"id":"P-030", "kind":"base_object"|"extra_data"|"referenced_by"|"setting", "severity":"error"|"warning",
+             "confidence":95, "referrer":{"form":"..","type":"..","edid":"..","plugin":".."} | null,
+             "field":"XLKR.ref", "why_short":"..", "why_steps":["..",".."], "fix_hint":"..", "consequence":".."}],
+ "summary":".."}
+```
+
+A failure is `{"ok":false,"code":"not_found"|"not_a_reference"|"bad_form"|"needs_data","message":"..","ref":".."}`.
+`consequence` is for this plugin: a master-group plugin (`master_group`) gets the in-game effect; a plain plugin
+gets "none" (the game makes every temporary reference of a non-master plugin persistent at load).
+
+**Questions** (ops; the generic `confirm` mechanism). Both put a `persistence` object in the op's result:
+
+```
+"persistence":{"kind":"persistence_needed"|"make_persistent", "question":"..",
+  "options":[{"answer":"yes","label":"Yes","confirm":true,"remember":false},
+             {"answer":"yes_always","label":"Yes, and don't show this again","confirm":true,"remember":true},
+             {"answer":"no","label":"No","confirm":false,"remember":false},
+             {"answer":"no_always","label":"No, and don't show this again","confirm":false,"remember":true}],
+  "default":"no", "written":false|true, "yes":"..", "no":"..", "refs":[<why JSON>, ..]}
+```
+
+- `persistence_needed`: an op clears 0x400 (`set-flags`) on a reference that has a reason. Refused with code and
+  `confirm` `persistence_needed`; the same op with `"confirm":["persistence_needed"]` clears it (with a warning).
+- `make_persistent`: an op makes a field point at a temporary reference in a way that is a reason (a linked
+  reference, an enable parent, a script property, a forced alias, a package target, a condition, ...). Without the
+  kind in `confirm` the op is written and returns a warning and the question (`written: true`); with
+  `"confirm":["make_persistent"]` the reference is made persistent too (a master's reference is copied here as an
+  override first; `needs_data` without the masters' files). A link to a persistent reference, or one that is no
+  reason, asks nothing.
+
+**Check rules** (`skqeedit check`, validation rows with `status` `code`, ids from `persistence_reasons.csv`):
+a temporary reference with a reason gives one finding per reason (code = the reason id, severity from the rule row,
+the message its short reason); its own references and its masters' that it points at are judged, and an override it
+made temporary is judged with its masters' referrers. `P-090` (warning): a persistent exterior reference whose grid
+has no cell with LAND (a world with Use Land Data uses its parent's land at the same grid). `P-091` (info, so off by
+default): a persistent reference with no reason in the plugin and its masters.
 
 ## Ask the tool: `describe`
 

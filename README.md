@@ -384,6 +384,7 @@ skqeedit apply X.esp --ops ops.json --dry-run
 skqeedit show X.esp --form X.esp:000800                every value: path, byte offset, size
 skqeedit describe X.esp --form X.esp:000800 [--field DATA.damage]   what each value is, holds and takes
 skqeedit describe --type NPC_ --field ACBS.flags      the same from the catalogue alone
+skqeedit why X.esp --form X.esp:000801 [--data D] [--load-order P | --db x.db] [--json]   why a reference must be persistent
 skqeedit edit X.esp --form X.esp:000800 [--data D]     a terminal menu over one record (below)
 skqeedit ops                                           the ops and their arguments
 skqeedit tree X.esp                                    groups and record headers, one line each
@@ -391,6 +392,17 @@ skqeedit tree X.esp                                    groups and record headers
 
 A compact reference for scripts and assistants (ops, the one input syntax of each value kind, error codes,
 `describe`): [SKQEEDIT_REFERENCE.md](SKQEEDIT_REFERENCE.md).
+
+**Persistence.** `skqeedit why X.esp --form F` lists every reason the Creation Kit has to keep a placed reference
+persistent (its base object, its own data, and every form that points at it, searched in the plugin and its masters,
+or the load order with `--load-order`, or a `skqe build-db` database with `--db`), each with a short reason,
+numbered steps that explain it and the fix; or "no reason found" and what was searched. `--json` gives the shape
+documented in [SKQEEDIT_REFERENCE.md](SKQEEDIT_REFERENCE.md). Ops ask two questions through `confirm`:
+`persistence_needed` (clearing Persistent on a reference that has a reason) and `make_persistent` (a field now points
+at a temporary reference: confirmed, it is made persistent); both carry the reasons in the result. `check` reports a
+temporary reference with a reason (one rule per reason id, P-001 to P-062), a persistent exterior reference where no
+cell has land (P-090) and, at `--validation info`, a persistent reference with no reason (P-091). The reasons' texts
+are `persistence_reasons.csv` next to the exe.
 
 **The edit menu.** `skqeedit edit X.esp --form F` shows one record's values numbered 1..N, grouped by subrecord. Type
 a number and Enter: an enum lists its options (the current one marked), flags a `[x]` / `[ ]` list to toggle, any
