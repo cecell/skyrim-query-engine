@@ -530,7 +530,7 @@ int SyncDb(const SyncOptions& opt, std::string* error, SyncResult* result) {
 
     // ---- One transaction: a failure leaves the database as it was ----
     const std::string before = PluginTablesDigest(db);
-    if (!db.Exec("PRAGMA cache_size=-1048576; PRAGMA temp_store=MEMORY; BEGIN IMMEDIATE;", error)) {
+    if (!db.Exec("PRAGMA cache_size=-1048576; PRAGMA temp_store=MEMORY; PRAGMA synchronous=NORMAL; BEGIN IMMEDIATE;", error)) {
         *error = "cannot write " + Utf8(opt.db) + " (in use?): " + *error;
         return 1;
     }
@@ -673,7 +673,8 @@ int SyncDb(const SyncOptions& opt, std::string* error, SyncResult* result) {
         for (const auto& kv : old) oldLo[kv.second.no] = kv.second.loadOrder;
         std::vector<int64_t> owners;
         {
-            Stmt q{db.Prepare("SELECT DISTINCT r.ref_key FROM temp.sync_keys k JOIN form_refs r ON r.ref_key = k.form_key "
+            // CROSS JOIN: from the touched keys into form_refs(ref_key), never a scan of form_refs.
+            Stmt q{db.Prepare("SELECT DISTINCT r.ref_key FROM temp.sync_keys k CROSS JOIN form_refs r ON r.ref_key = k.form_key "
                               "WHERE r.path_id IN (SELECT path_id FROM ref_paths WHERE path = 'COED.owner') "
                               "AND r.plugin_no NOT IN (SELECT plugin_no FROM temp.sync_dec)",
                               error)};
@@ -719,6 +720,7 @@ int SyncDb(const SyncOptions& opt, std::string* error, SyncResult* result) {
             }
         }
     }
+    say("COED owners checked");
     if (!coedChange.empty()) {  // statements finalized first, so the connection closes and the file can be replaced
         fail();
         sinkOwner.reset();
@@ -770,25 +772,35 @@ int SyncDb(const SyncOptions& opt, std::string* error, SyncResult* result) {
                 candidates.emplace_back(id, reinterpret_cast<const char*>(sqlite3_column_text(q.st, 1)));
             }
         }
-        Stmt used{db.Prepare("SELECT EXISTS (SELECT 1 FROM form_refs WHERE path_id = ?)", error)};
-        Stmt drop{db.Prepare("DELETE FROM ref_paths WHERE path_id = ?", error)};
-        if (!used.st || !drop.st) return fail();
+        // form_refs has no path_id index. Most candidates are common paths: a sample of the table settles them;
+        // one scan settles the rest.
+        std::set<int64_t> open;
+        for (const auto& c : candidates)
+            if (!assetPaths.count(c.second)) open.insert(c.first);
         int dropped = 0;
-        for (const auto& c : candidates) {
-            if (assetPaths.count(c.second)) continue;
-            used.Int(1, c.first);
-            const bool inUse = sqlite3_step(used.st) == SQLITE_ROW && sqlite3_column_int(used.st, 0);
-            sqlite3_reset(used.st);
-            if (!inUse) {
-                drop.Int(1, c.first).Run();
-                ++dropped;
+        if (!open.empty()) {
+            if (!db.Exec("CREATE TEMP TABLE sync_open(path_id INTEGER PRIMARY KEY);", error)) return fail();
+            {
+                Stmt ins{db.Prepare("INSERT INTO temp.sync_open VALUES(?)", error)};
+                if (!ins.st) return fail();
+                for (int64_t id : open) ins.Int(1, id).Run();
             }
+            for (const char* sql :
+                 {"DELETE FROM temp.sync_open WHERE path_id IN (SELECT path_id FROM (SELECT path_id FROM form_refs LIMIT 300000));",
+                  "DELETE FROM temp.sync_open WHERE path_id IN (SELECT path_id FROM form_refs WHERE path_id IN "
+                  "(SELECT path_id FROM temp.sync_open));"}) {
+                if (QueryInt(db, "SELECT count(*) FROM temp.sync_open", 0) == 0) break;
+                if (!db.Exec(sql, error)) return fail();
+            }
+            dropped = static_cast<int>(QueryInt(db, "SELECT count(*) FROM temp.sync_open", 0));
+            if (!db.Exec("DELETE FROM ref_paths WHERE path_id IN (SELECT path_id FROM temp.sync_open); DROP TABLE temp.sync_open;", error))
+                return fail();
         }
         if (rebuildData && !del.empty() &&
             !db.Exec("DELETE FROM rb_layouts WHERE layout_id NOT IN (SELECT layout_id FROM rb_nodes WHERE layout_id IS NOT NULL);",
                      error))
             return fail();
-        if (dropped) say("dropped %d unused field paths", dropped);
+        say("field paths: %zu to check, %d unused dropped", candidates.size(), dropped);
     }
 
     // ---- Settings and versions ----
@@ -803,6 +815,7 @@ int SyncDb(const SyncOptions& opt, std::string* error, SyncResult* result) {
         Stmt v{db.Prepare("UPDATE skqe_version SET last_edited_by = ?, last_edited_at = ?", &ignored)};
         if (v.st) v.Text(1, std::string("skqe ") + SKQE_VERSION + " db sync").Text(2, NowIso()).Run();
     }
+    say("committing");
     if (!db.Exec("DROP TABLE temp.sync_del; DROP TABLE temp.sync_dec; DROP TABLE temp.sync_itm; DROP TABLE temp.sync_old;"
                  "DROP TABLE temp.sync_new; DROP TABLE temp.sync_failed; DROP TABLE temp.sync_junk; DROP TABLE temp.sync_keys;"
                  "DROP TABLE temp.sync_paths; COMMIT;",

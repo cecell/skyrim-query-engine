@@ -64,6 +64,7 @@ struct Side {
     std::unordered_map<int64_t, std::string> path_;   // path_id -> "TYPE PATH"
     std::unordered_map<int64_t, std::string> layout;  // layout_id -> "TYPE|sigs"
     std::map<std::string, std::set<std::string>> formidCols, jsonCols;  // table -> columns
+    std::set<std::string> fieldTables;  // type and child tables: a union column can hold a key in an integer
 
     std::string Plugin(int64_t no) const {
         auto it = plugin.find(no);
@@ -107,6 +108,7 @@ bool LoadSide(Side* s, std::string* error) {
         if (k == "json" || k == "any") s->jsonCols[text(st, 0)].insert(text(st, 1));
     });
     s->jsonCols["subrecord_overflow"].insert("value");
+    each("SELECT table_name FROM st_tables WHERE kind IN ('type', 'child')", [&](sqlite3_stmt* st) { s->fieldTables.insert(text(st, 0)); });
     sqlite3_close(db);
     return true;
 }
@@ -204,6 +206,7 @@ void CompareTable(const Side* sides, TableResult* r, bool keep, const std::unord
         }
         std::string row, cell;
         std::unordered_set<int64_t> refs;
+        const bool fieldTable = s.fieldTables.count(r->name) != 0;
         while (sqlite3_step(st) == SQLITE_ROW) {
             if (r->name == "skqe_meta") {
                 const unsigned char* key = sqlite3_column_text(st, 0);
@@ -212,6 +215,16 @@ void CompareTable(const Side* sides, TableResult* r, bool keep, const std::unord
             }
             row.clear();
             bool refsLoaded = false;
+            // The occurrence's references (form_refs), once per row when a value could be one.
+            auto loadRefs = [&] {
+                if (refsLoaded) return;
+                refs.clear();
+                sqlite3_bind_int64(refQ, 1, sqlite3_column_int64(st, fkCol));
+                sqlite3_bind_int64(refQ, 2, sqlite3_column_int64(st, pnCol));
+                while (sqlite3_step(refQ) == SQLITE_ROW) refs.insert(sqlite3_column_int64(refQ, 0));
+                sqlite3_reset(refQ);
+                refsLoaded = true;
+            };
             for (int c = 0; c < n; ++c) {
                 if (kinds[c] == ColKind::Skip) continue;
                 const int t = sqlite3_column_type(st, c);
@@ -236,7 +249,13 @@ void CompareTable(const Side* sides, TableResult* r, bool keep, const std::unord
                         default: break;
                     }
                 } else if (t == SQLITE_INTEGER) {
-                    cell = "I" + std::to_string(sqlite3_column_int64(st, c));
+                    const int64_t v = sqlite3_column_int64(st, c);
+                    bool key = false;
+                    if (fieldTable && v >= (int64_t{1} << 24) && fkCol >= 0 && pnCol >= 0 && refQ) {
+                        loadRefs();
+                        key = refs.count(v) != 0;
+                    }
+                    cell = key ? "K" + s.Key(v) : "I" + std::to_string(v);
                 } else if (t == SQLITE_FLOAT) {
                     char buf[40];
                     snprintf(buf, sizeof(buf), "F%.17g", sqlite3_column_double(st, c));
@@ -260,14 +279,7 @@ void CompareTable(const Side* sides, TableResult* r, bool keep, const std::unord
                             candidate = d >= 8;
                         }
                         if (candidate) {
-                            if (!refsLoaded) {
-                                refs.clear();
-                                sqlite3_bind_int64(refQ, 1, sqlite3_column_int64(st, fkCol));
-                                sqlite3_bind_int64(refQ, 2, sqlite3_column_int64(st, pnCol));
-                                while (sqlite3_step(refQ) == SQLITE_ROW) refs.insert(sqlite3_column_int64(refQ, 0));
-                                sqlite3_reset(refQ);
-                                refsLoaded = true;
-                            }
+                            loadRefs();
                             text = MapJson(text, s, refs);
                         }
                     }
