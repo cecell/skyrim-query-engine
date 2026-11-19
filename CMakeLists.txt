@@ -77,12 +77,17 @@ endif()
 target_link_libraries(skqe PUBLIC sqlite3 PRIVATE bsa::reader asset::metadata bcrypt shell32 ole32 advapi32)
 target_compile_definitions(skqe PRIVATE SKQE_VERSION="${PROJECT_VERSION}")
 
+# The terminal look shared by skqe dbq and skqeedit's edit menu (src/console.h):
+# no database, no plugin writer.
+add_library(skqe_console STATIC src/console.cpp)
+target_include_directories(skqe_console PUBLIC src)
+
 add_executable(skqe_cli tools/skqe.cpp tools/dbq_cli.cpp)
 if(WIN32)
     target_sources(skqe_cli PRIVATE res/skqe.rc)  # the icon
 endif()
 set_target_properties(skqe_cli PROPERTIES OUTPUT_NAME skqe)
-target_link_libraries(skqe_cli PRIVATE skqe)
+target_link_libraries(skqe_cli PRIVATE skqe skqe_console)
 target_compile_definitions(skqe_cli PRIVATE SKQE_VERSION="${PROJECT_VERSION}")
 # skqe.exe looks for patterns.json next to itself. Copied whenever the catalog
 # changes, not only when skqe.exe relinks.
@@ -146,7 +151,7 @@ if(SKQE_EDIT)
     target_link_libraries(skqe_edit PUBLIC skqe PRIVATE skqe_zlib)
 
     add_executable(skqeedit tools/skqeedit.cpp)
-    target_link_libraries(skqeedit PRIVATE skqe_edit)
+    target_link_libraries(skqeedit PRIVATE skqe_edit skqe_console)
     add_dependencies(skqeedit skqe_patterns)
     # skqeedit.exe also reads these next to itself.
     foreach(f field_order.csv catalog_open.csv)
