@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <climits>
 #include <cmath>
 #include <cstring>
@@ -263,8 +264,45 @@ struct CodedFields {
                  [&](sqlite3_stmt* st) { links.insert(text(st, 0) + "|" + text(st, 1) + "|" + text(st, 2)); });
             each("SELECT kind_name FROM ut_flag_kinds", [&](sqlite3_stmt* st) { flagKinds.insert(text(st, 0)); });
             each("SELECT kind_name FROM ut_enum_kinds", [&](sqlite3_stmt* st) { enumKinds.insert(text(st, 0)); });
+            each("SELECT record_type, subrecord, leaf, enum_kind, flag_kind FROM ut_field_links", [&](sqlite3_stmt* st) {
+                linkKinds[text(st, 0) + "|" + text(st, 1) + "|" + text(st, 2)] = {text(st, 3), text(st, 4)};
+            });
+            each("SELECT k.kind_name, v.bit, v.label FROM ut_flag_values v JOIN ut_flag_kinds k ON k.id = v.fk_kind ORDER BY v.bit",
+                 [&](sqlite3_stmt* st) { flagBits[text(st, 0)].emplace_back(sqlite3_column_int(st, 1), text(st, 2)); });
         }
         sqlite3_close(db);
+    }
+    std::map<std::string, std::pair<std::string, std::string>> linkKinds;  // "RT|FS|leaf" -> {enum kind, flag kind}
+    std::map<std::string, std::vector<std::pair<int, std::string>>> flagBits;  // flag kind -> (bit, label), by bit
+
+    // The flag list (or enumeration) the dictionary binds a value to, by the rule Coded uses: ut_field_links first,
+    // then the naming rule. *isEnum: bound to an enumeration instead. Empty: neither.
+    std::string FlagKindOf(const std::string& rt, const std::string& fs, const std::string& path, bool* isEnum) const {
+        *isEnum = false;
+        std::string leaf = path;
+        size_t cut = leaf.find_last_of(".]");
+        if (cut != std::string::npos) leaf = leaf.substr(cut + 1);
+        for (const std::string& key : {rt + "|" + fs + "|" + leaf, "*|" + fs + "|" + leaf}) {
+            auto it = linkKinds.find(key);
+            if (it == linkKinds.end()) continue;
+            if (!it->second.second.empty()) return it->second.second;
+            if (!it->second.first.empty()) {
+                *isEnum = true;
+                return it->second.first;
+            }
+        }
+        auto lower = [](std::string t) {
+            for (char& c : t) c = static_cast<char>(c >= 'A' && c <= 'Z' ? c + 32 : c);
+            return t;
+        };
+        const std::string rf = lower(rt) + "_" + lower(fs);
+        if (leaf.empty()) return flagKinds.count(rf) ? rf : std::string();
+        if (flagKinds.count(rf + "_" + leaf)) return rf + "_" + leaf;
+        if (enumKinds.count(rf + "_" + leaf)) {
+            *isEnum = true;
+            return rf + "_" + leaf;
+        }
+        return {};
     }
     // `path` is a trace leaf's path ("first_person_flags", "[2].flags", "" for a whole-subrecord value).
     bool Coded(const std::string& rt, const std::string& fs, const std::string& path) const {
@@ -2464,7 +2502,176 @@ struct Editor::Impl {
         return true;
     }
 
+    // {"add":[..],"remove":[..]} on an integer value: the bits named (by the dictionary's flag list linked to the
+    // value, in any case), numbered (0 = the lowest) or given as a "0x.." mask set or cleared; every other bit, named
+    // or not, stays. *out: the new value, as the field reads it (signed for a signed field).
+    bool FlagBitsValue(const std::string& rt, const std::string& sigText, const std::string& fieldText, const TraceLeaf& leaf,
+                       const uint8_t* cur, const Value& val, Value* out) {
+        const int bits = static_cast<int>(leaf.size) * 8;
+        const uint64_t width = (uint64_t{1} << bits) - 1;  // leaf.size is 1 to 4 (IntegerLeaf)
+        bool isEnum = false;
+        const std::string kind = Coded().FlagKindOf(rt, sigText, leaf.path, &isEnum);
+        if (isEnum) return Fail("bad_value", fieldText + ": an enumeration (" + kind + "), not flags: give one value");
+        const std::vector<std::pair<int, std::string>>* names = nullptr;
+        if (!kind.empty()) {
+            auto it = Coded().flagBits.find(kind);
+            if (it != Coded().flagBits.end()) names = &it->second;
+        }
+        auto nameList = [&]() {
+            std::string list;
+            if (names)
+                for (const auto& n : *names)
+                    if (n.first < bits) list += (list.empty() ? "" : ", ") + n.second + " (" + std::to_string(n.first) + ")";
+            return list;
+        };
+        auto digits = [](const std::string& t) {
+            return !t.empty() && std::all_of(t.begin(), t.end(), [](char c) { return c >= '0' && c <= '9'; });
+        };
+        auto maskOf = [&](const Value& item, uint64_t* mask) {
+            if (item.kind() == Value::Kind::Int || (item.IsString() && digits(item.AsString()))) {
+                int64_t n = bits;
+                if (item.kind() == Value::Kind::Int) n = item.AsInt();
+                else if (item.AsString().size() <= 3) n = std::strtoll(item.AsString().c_str(), nullptr, 10);
+                if (n < 0 || n >= bits) {
+                    return Fail("bad_value", fieldText + ": bit " + JsonOf(item) + " is not in a " + std::to_string(bits) + "-bit value (0 to " +
+                                                 std::to_string(bits - 1) + ")");
+                }
+                *mask = uint64_t{1} << n;
+                return true;
+            }
+            if (!item.IsString()) return Fail("bad_value", fieldText + ": a flag is a name, a bit number or a \"0x..\" mask, not " + JsonOf(item));
+            const std::string& t = item.AsString();
+            if (t.size() > 2 && t[0] == '0' && (t[1] == 'x' || t[1] == 'X')) {
+                bool hex = t.size() <= 10 && std::all_of(t.begin() + 2, t.end(), [](char c) { return std::isxdigit(static_cast<unsigned char>(c)) != 0; });
+                uint64_t m = hex ? std::strtoull(t.c_str() + 2, nullptr, 16) : ~uint64_t{0};
+                if (!hex || (m & ~width)) {
+                    return Fail("bad_value", fieldText + ": the mask " + t + " is not hex digits that fit a " + std::to_string(bits) + "-bit value");
+                }
+                *mask = m;
+                return true;
+            }
+            if (!names) {
+                return Fail("bad_value", fieldText + ": no flag names here (the dictionary links no flag list to it): give bit numbers or \"0x..\" masks, not \"" +
+                                             t + "\"");
+            }
+            uint64_t m = 0;
+            for (const auto& n : *names)
+                if (n.first < bits && Lower(n.second) == Lower(t)) m |= uint64_t{1} << n.first;
+            if (!m) return Fail("bad_value", fieldText + ": no flag named \"" + t + "\" in " + kind + "; names: " + nameList());
+            *mask = m;
+            return true;
+        };
+        for (const auto& m : val.Members()) {
+            if (m.first != "add" && m.first != "remove") {
+                return Fail("bad_value", fieldText + ": flags take {\"add\":[..],\"remove\":[..]}, not \"" + m.first + "\"");
+            }
+        }
+        uint64_t raw = 0;
+        for (size_t i = 0; i < leaf.size; ++i) raw |= static_cast<uint64_t>(cur[i]) << (8 * i);
+        for (const char* key : {"add", "remove"}) {
+            const Value* list = val.Find(key);
+            if (!list) continue;
+            if (list->kind() != Value::Kind::List) return Fail("bad_value", fieldText + ": " + key + " takes a list");
+            for (const Value& item : list->Items()) {
+                uint64_t mask = 0;
+                if (!maskOf(item, &mask)) return false;
+                raw = std::strcmp(key, "add") == 0 ? raw | mask : raw & ~mask;
+            }
+        }
+        int64_t v = static_cast<int64_t>(raw);
+        if (LeafTypeName(*leaf.pattern).rfind("int", 0) == 0 && ((raw >> (bits - 1)) & 1)) v -= int64_t{1} << bits;
+        *out = Value::Int(v);
+        return true;
+    }
+
+    // An integer the flag form ({"add":[..],"remove":[..]}) applies to: a plain integer the catalog shows as a number.
+    static bool IntegerLeaf(const TraceLeaf& leaf) {
+        if (!leaf.pattern || leaf.value.kind() != Value::Kind::Int || leaf.size == 0 || leaf.size > 4) return false;
+        const std::string lt = LeafTypeName(*leaf.pattern);
+        return lt == "uint8" || lt == "uint16" || lt == "uint32" || lt == "int8" || lt == "int16" || lt == "int32" || lt == "hex_uint8";
+    }
+
+    // set with "type" in place of "form": the same set on every record of that type in the plugin, in file order (an
+    // override of a master's form is changed in this plugin, as it is). A record without the subrecord is passed by
+    // (skipped); the first failure stops it all and nothing changes. Changes list only the records whose value changed.
+    bool OpSetEveryRecord(const Value& op) {
+        if (op.Find("form")) return Fail("bad_op", "set takes form (one record) or type (every record of it), not both");
+        Sig type;
+        if (!SigFrom(op.Find("type"), &type)) return Fail("bad_op", "set: type is a record type, four characters (NPC_)");
+        const std::string& fieldText = StrOr(op, "field", "");
+        FieldPath fp;
+        if (!ParseFieldPath(fieldText, &fp)) return Fail("bad_field", "cannot read field path " + fieldText);
+        std::vector<Path> paths;
+        Path at;
+        std::function<void(const Node&)> walk = [&](const Node& n) {
+            for (uint32_t i = 0; i < n.children.size(); ++i) {
+                at.push_back(i);
+                const Node& c = *n.children[i];
+                if (c.isGroup) walk(c);
+                else if (c.sig() == type) paths.push_back(at);
+                at.pop_back();
+            }
+        };
+        walk(doc.root());
+        uint64_t changed = 0, unchanged = 0, without = 0;
+        const size_t firstWarning = res.warnings.size();
+        std::vector<size_t> warningsAt;  // where each record's warnings start
+        for (const Path& p : paths) {
+            const Node& node = *doc.At(p);
+            const uint32_t stored = node.formId();
+            const std::string formText = FormKey(stored);
+            OwnedBody b;
+            if (!LoadBody(node, &b)) return false;
+            if (std::none_of(b.subs.begin(), b.subs.end(), [&](const SubView& s) { return s.sig == fp.sig; })) {
+                ++without;
+                res.skipped.push_back(formText + ": no " + SigText(fp.sig));
+                continue;
+            }
+            uint32_t named = 0;
+            const std::vector<Path>* same = ResolveForm(formText, &named, true) && named == stored ? doc.Find(stored) : nullptr;
+            if (!same) return Fail("bad_form", formText + ": its stored FormID cannot be named by a set of one record");
+            Value sub = Value::Map();
+            for (const auto& m : op.Members())
+                if (m.first != "type" && m.first != "nth") sub.Set(m.first, m.second);
+            sub.Set("form", Value::Str(formText));
+            if (same->size() > 1) sub.Set("nth", Value::Int(std::find(same->begin(), same->end(), p) - same->begin()));
+            const size_t first = res.changes.size();
+            warningsAt.push_back(res.warnings.size());
+            if (!OpSet(sub)) {
+                res.message = formText + ": " + res.message;
+                return false;
+            }
+            bool any = false;
+            for (size_t i = first; i < res.changes.size(); ++i) any = any || res.changes[i].what != "unchanged";
+            res.changes.erase(std::remove_if(res.changes.begin() + static_cast<std::ptrdiff_t>(first), res.changes.end(),
+                                             [](const Change& c) { return c.what == "unchanged"; }),
+                              res.changes.end());
+            ++(any ? changed : unchanged);
+        }
+        warningsAt.push_back(res.warnings.size());
+        // The same warning from many records is listed once, with how many records gave it.
+        std::vector<std::pair<std::string, size_t>> seen;
+        for (size_t r = 0; r + 1 < warningsAt.size(); ++r) {
+            std::set<std::string> once(res.warnings.begin() + static_cast<std::ptrdiff_t>(warningsAt[r]),
+                                       res.warnings.begin() + static_cast<std::ptrdiff_t>(warningsAt[r + 1]));
+            for (size_t i = warningsAt[r]; i < warningsAt[r + 1]; ++i) {
+                if (!once.erase(res.warnings[i])) continue;  // a second copy from the same record
+                auto it = std::find_if(seen.begin(), seen.end(), [&](const auto& w) { return w.first == res.warnings[i]; });
+                if (it == seen.end()) seen.emplace_back(res.warnings[i], 1);
+                else ++it->second;
+            }
+        }
+        res.warnings.resize(firstWarning);
+        for (const auto& w : seen) res.warnings.push_back(w.second > 1 ? w.first + " (" + std::to_string(w.second) + " records)" : w.first);
+        res.counts["records"] = paths.size();
+        res.counts["changed"] = changed;
+        res.counts["unchanged"] = unchanged;
+        if (without) res.counts["without_field"] = without;
+        return true;
+    }
+
     bool OpSet(const Value& op) {
+        if (op.Find("type")) return OpSetEveryRecord(op);
         const std::string& formText = StrOr(op, "form", "");
         const std::string& fieldText = StrOr(op, "field", "");
         bool force = BoolOr(op, "force", false);
@@ -2644,6 +2851,11 @@ struct Editor::Impl {
                 return Fail("catalog_open", fieldText + ": the catalog's layout here is in question (" + r.correction + "); use raw, or force");
             }
             Warn(fieldText + ": open catalog row (" + r.correction + ")");
+        }
+        Value flagsValue;
+        if (asked->kind() == Value::Kind::Map && IntegerLeaf(*leaf)) {
+            if (!FlagBitsValue(rt, sigText, fieldText, *leaf, b.subs[target].data + leaf->offset, *asked, &flagsValue)) return false;
+            asked = &flagsValue;
         }
         Value input = *asked;
         if (!ResolveInput(*leaf->pattern, &input)) return false;
@@ -9684,6 +9896,23 @@ const char* OpHelp() {
       (circular_parent). CELL: the interior bit of DATA and a grid cell's
       XCLC x / y say where it sits and are not changed (cell_placement, also
       by add-sub / remove-sub; force).
+  {"op":"set","form":F,"field":"ACBS.flags","value":{"remove":["Is CharGen Face Preset"]}}
+      Bits of an integer: {"add":[..],"remove":[..]} sets and clears the bits
+      given as names (when the data dictionary links the field to a flag
+      list, as NPC_ ACBS.flags; in any case, spelled as the dictionary
+      labels them), bit numbers (0 = lowest) or "0x.." masks; a field with
+      no flag list takes numbers and masks only, an enumeration none. Every
+      other bit, named or not, stays. An unknown name is bad_value and the
+      message lists the names. Removing a bit that is already clear changes
+      nothing (unchanged).
+  {"op":"set","type":"NPC_","field":"ACBS.flags","value":{"remove":["Is CharGen Face Preset"]}}
+      "type" in place of "form": the same set on every record of that type in
+      the plugin, overrides of a master's forms included (changed in this
+      plugin). changes lists only the records whose value changed; counts
+      gives records / changed / unchanged (and without_field: records with
+      no such subrecord, listed in skipped). The first failure stops it and
+      nothing changes. From the command line:
+        skqeedit set X.esp --type NPC_ --field ACBS.flags --value '{"remove":["Is CharGen Face Preset"]}' --out Y.esp
   {"op":"set","form":F,"field":"DATA","raw":"0A0B..."}
       A whole subrecord's bytes; the catalog is not involved.
   {"op":"set","form":F,"field":"FULL","value":"Name"[,"language":"english"][,"string_id":"new"|"keep"]}

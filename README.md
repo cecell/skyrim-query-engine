@@ -406,6 +406,19 @@ in `src/edit/ops.h`, with undo, redo and structured results).
   at zero and named in a warning; with no value at all, the smallest layout, all zero (a text field: the empty
   text, one NUL, as the Creation Kit writes it). One component of a colour is
   `CNAM[2]`. Enum names are taken in any case; an unknown name lists the names.
+- **Flag bits by name:** `{"add":[..],"remove":[..]}` on an integer value sets and clears bits given by name, where
+  the data dictionary links the field to a flag list (in any case, spelled as the dictionary labels them), by bit
+  number (0 = lowest) or as a `"0x.."` mask. A field with no flag list takes numbers and masks only. Every other bit,
+  named or not, stays; an unknown name is `bad_value` and lists the names; removing a bit that is already clear
+  changes nothing.
+- **Every record of a type:** `set` with `"type"` in place of `"form"` (CLI `--type`) makes the same set on every
+  record of that type in the plugin, overrides of a master's forms included. The result lists only the records whose
+  value changed, with counts. Clearing "Is CharGen Face Preset" (bit 2 of `NPC_` `ACBS.flags`) on every NPC of a
+  plugin:
+
+  ```
+  skqeedit set X.esp --type NPC_ --field ACBS.flags --value '{"remove":["Is CharGen Face Preset"]}' --out Y.esp
+  ```
 - **FormIDs are checked:** a `set` or `add-sub` FormID must name a record that exists (this plugin's, or a master's
   read from `--data`; without it, a warning), of the kind the field holds where that is known (`ETYP`: `EQUP`).
 - **Fields the Creation Kit reads but never writes** (`INFO.QSTI`, `NPC_` `ENAM` / `HEAD`, `RACE` `INAM` / `JNAM` /

@@ -1902,7 +1902,10 @@ was not asked to change as it was.
   skqeedit <op> <plugin> --key value ... [--data <folder>] [--load-order <plugins.txt>] (--out <file> | --dry-run) [--overwrite] [--map-doc <file>]
       One op from flags: skqeedit set X.esp --form X.esp:000800 --field DATA.damage
       --value 9 --out Y.esp. --text gives a value that is text even if it looks
-      like a number. Numbers and JSON parse as JSON.
+      like a number. Numbers and JSON parse as JSON. set --type T in place of
+      --form: every record of type T, e.g. clear the chargen preset flag on
+      every NPC_: skqeedit set X.esp --type NPC_ --field ACBS.flags
+      --value '{"remove":["Is CharGen Face Preset"]}' --out Y.esp
       apply-map also takes --dependents (with --load-order, --data, --out;
       --allow-missing, --accept-injections <patch>), --target-file <the
       compacted plugin> (checked before a dependent is updated; --data serves
