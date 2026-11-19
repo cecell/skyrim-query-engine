@@ -146,6 +146,7 @@ if(SKQE_EDIT)
         src/edit/formid_map.cpp
         src/edit/check.cpp
         src/edit/validation.cpp
+        src/edit/persistence.cpp
         src/edit/ops.cpp
         src/edit/field_model.cpp
         src/edit/vmad.cpp
@@ -156,7 +157,7 @@ if(SKQE_EDIT)
     target_link_libraries(skqeedit PRIVATE skqe_edit skqe_console)
     add_dependencies(skqeedit skqe_patterns)
     # skqeedit.exe also reads these next to itself.
-    foreach(f field_order.csv catalog_open.csv validation_rules.csv)
+    foreach(f field_order.csv catalog_open.csv validation_rules.csv persistence_reasons.csv)
         add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${f}
             COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_CURRENT_SOURCE_DIR}/data/${f} ${CMAKE_CURRENT_BINARY_DIR}/${f}
             DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/data/${f})

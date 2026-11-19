@@ -1,4 +1,5 @@
 // The validation layer of `skqeedit check`. See validation.h.
+#include "edit/persistence.h"
 #include "edit/validation.h"
 
 #include <algorithm>
@@ -2013,6 +2014,8 @@ std::vector<std::string> CodeRuleIds() {
     std::vector<std::string> ids;
     for (const CodeRule& c : kCodeRules) ids.push_back(c.id);
     for (const char* f : kFileRules) ids.push_back(f);
+    // The persistence rules, run by check itself (persistence.h).
+    for (const auto& p : PersistenceRuleIds()) ids.push_back(p);
     return ids;
 }
 

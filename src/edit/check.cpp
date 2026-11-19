@@ -14,6 +14,7 @@
 #include <thread>
 #include <unordered_map>
 
+#include "edit/persistence.h"
 #include "edit/record_body.h"
 
 namespace skqe::edit {
@@ -519,6 +520,26 @@ struct Checker {
                            RuleReason(*f.rule), "", std::move(f.value)};
         };
         for (auto& f : file) rep.findings.push_back(convert(f));
+        // The persistence rules (persistence.h): code rules that read the plugin, its masters and their references.
+        {
+            auto selected = [&](const std::string& id) {
+                const ValidationRule* r = opt.validation.rules->Find(id);
+                return r && r->status == "code" && RuleSelected(*r, opt.validation);
+            };
+            std::vector<PersistenceFinding> pf;
+            CheckPersistence(ed, selected, &pf, &rep.skipped);
+            std::unordered_map<const Node*, size_t> at;
+            for (size_t i = 0; i < recs.size(); ++i) at[recs[i].node] = i;
+            for (auto& f : pf) {
+                const ValidationRule* r = opt.validation.rules->Find(f.rule);
+                if (!r) continue;
+                Finding x{r->severity, r->id, std::move(f.form), std::move(f.type), std::move(f.field), std::move(f.what),
+                          f.game.empty() ? RuleReason(*r) : std::move(f.game), "", std::move(f.value)};
+                auto it = f.record ? at.find(f.record) : at.end();
+                if (it != at.end() && it->second < validationPer.size()) validationPer[it->second].push_back(std::move(x));
+                else rep.findings.push_back(std::move(x));
+            }
+        }
         for (const RuleIssue& i : opt.validation.rules->issues())
             rep.skipped.push_back("validation rules: line " + std::to_string(i.line) + (i.rule.empty() ? "" : " (" + i.rule + ")") + ": " + i.reason);
         for (size_t i = 0; i < per.size() && i < validationPer.size(); ++i)

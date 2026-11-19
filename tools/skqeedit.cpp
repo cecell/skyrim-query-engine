@@ -15,6 +15,7 @@
 
 #include "edit/check.h"
 #include "edit/ops.h"
+#include "edit/persistence.h"
 #include "edit/rebuild.h"
 #include "edit/roundtrip.h"
 #include "edit_menu.h"
@@ -2073,6 +2074,49 @@ int CmdShow(const std::vector<std::wstring>& args) {
     return 0;
 }
 
+// skqeedit why <plugin> --form F [--data D] [--load-order P] [--db x.db] [--json]: every reason the reference must be
+// persistent, each with its short reason, the steps that explain it and the fix (persistence.h).
+int CmdWhy(const std::vector<std::wstring>& args) {
+    std::wstring plugin, data;
+    std::string form;
+    skqe::edit::PersistenceScope scope;
+    bool json = false;
+    for (size_t i = 0; i < args.size(); ++i) {
+        if (args[i] == L"--form" && i + 1 < args.size()) form = Narrow(args[++i]);
+        else if (args[i] == L"--data" && i + 1 < args.size()) data = args[++i];
+        else if (args[i] == L"--load-order" && i + 1 < args.size()) scope.loadOrder = args[++i];
+        else if (args[i] == L"--db" && i + 1 < args.size()) scope.db = args[++i];
+        else if (args[i] == L"--json") json = true;
+        else if (args[i].rfind(L"--", 0) == 0) {
+            fprintf(stderr, "unknown option %ls\n", args[i].c_str());
+            return 2;
+        } else plugin = args[i];
+    }
+    if (plugin.empty() || form.empty() || (!scope.loadOrder.empty() && !scope.db.empty())) {
+        fprintf(stderr, "usage: skqeedit why <plugin> --form F [--data <folder>] [--load-order <plugins.txt> | --db <x.db>] [--json]\n");
+        return 2;
+    }
+    if (!scope.db.empty() && !fs::exists(scope.db)) {
+        fprintf(stderr, "--db: %s does not exist\n", Narrow(scope.db).c_str());
+        return 2;
+    }
+    Session s;
+    if (!OpenSession(plugin, &s)) return 2;
+    if (data.empty()) data = fs::path(plugin).parent_path().wstring();
+    if (!data.empty()) s.editor->SetDataFolder(data);
+    skqe::edit::PersistenceResult r = skqe::edit::PersistenceReasons(*s.editor, form, scope);
+    if (json) {
+        std::string j;
+        skqe::WriteJson(skqe::edit::PersistenceJson(r), &j);
+        puts(j.c_str());
+    } else if (r.ok) {
+        fputs(skqe::edit::PersistenceReport(r).c_str(), stdout);
+    } else {
+        fprintf(stderr, "%s: %s\n", r.code.c_str(), r.message.c_str());
+    }
+    return r.ok ? 0 : 1;
+}
+
 // skqeedit describe <plugin> --form F [--field P] [--json] [--full] [--data D], or describe --type T --field P [--json]:
 // what each value is, holds and takes (the field model), from the plugin's record or from the catalogue alone.
 int CmdDescribe(const std::vector<std::wstring>& args) {
@@ -2214,6 +2258,17 @@ was not asked to change as it was.
       options or flag names (with --field or --full), FormID target types,
       read-only and why, rules (cell_crossing, unknown_area). --type: from
       the catalogue and the dictionary alone. See SKQEEDIT_REFERENCE.md.
+  skqeedit why <plugin> --form F [--data <folder>] [--load-order <plugins.txt> | --db <x.db>] [--json]
+      Read-only. Why a placed reference (REFR, ACHR, P***) must be
+      persistent: every reason the Creation Kit has (its base object, its
+      own data, and every form that points at it: linked references,
+      enable parents, script properties, quest aliases, packages,
+      conditions, ...), each with a short reason, numbered steps that
+      explain it, and the fix; or "no reason found" and what was searched.
+      Searched: the plugin and its masters (--data, default: the plugin's
+      folder); --load-order: also every active plugin of the load order;
+      --db: a skqe build-db database (its form_refs: every plugin it holds).
+      --json: the shape the edit panel reads (SKQEEDIT_REFERENCE.md).
   skqeedit edit <plugin> --form F [--data <folder>] [--load-order <plugins.txt>] [--db <x.db>].. [--overwrite] [--keep-going] [--ascii] [--no-color]
       A terminal menu over one record: its values numbered, grouped by
       subrecord; a number edits one (enum: pick an option; flags: toggle;
@@ -2423,6 +2478,7 @@ int wmain(int argc, wchar_t** argv) {
     if (cmd == L"apply") return CmdApply(args);
     if (cmd == L"show") return CmdShow(args);
     if (cmd == L"describe") return CmdDescribe(args);
+    if (cmd == L"why") return CmdWhy(args);
     if (cmd == L"edit") return skqeedit::CmdEdit(args);
     if (cmd == L"tree") return CmdTree(args);
     if (cmd == L"list-dependents") return CmdListDependents(args);

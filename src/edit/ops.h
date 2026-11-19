@@ -55,10 +55,14 @@ private:
     std::map<std::string, std::vector<Row>> byKey_;
 };
 
+class PersistenceTexts;  // persistence.h
+
 struct EditData {
     const PatternCatalog* catalog = nullptr;
     FieldOrder order;
     CatalogOpen open;
+    // persistence_reasons.csv (optional): the reasons' texts. Null: the persistence questions name reason ids only.
+    std::shared_ptr<const PersistenceTexts> persistence;
 };
 
 // A plugins.txt (or any list of plugin names, one per line; a leading * and # comments are allowed).
@@ -103,6 +107,9 @@ struct OpResult {
     // A refusal that is a question (see ConfirmKinds): the same op with this kind in its "confirm" list is written.
     // Empty for any other refusal. The code is the kind too.
     std::string confirm;
+    // persistence_needed / make_persistent: the question with its four answers and the reasons, as JSON (ResultJson
+    // writes it under "persistence"; see PersistencePayload in persistence.h). Empty: none.
+    std::string persistence;
 };
 
 // Refusals an op passes when its "confirm" list names them ({"op":"set",...,"confirm":["cell_crossing"]}; the CLI:
@@ -255,6 +262,32 @@ public:
                        std::string* why);
     float version() const { return version_; }
     bool localized() const { return localized_; }
+
+    // --- read-only lookups for the persistence reasons (persistence.h) ---
+    const Document& document() const { return *doc_; }
+    const EditData& editData() const { return *data_; }
+    const std::wstring& dataFolder() const { return dataDir_; }
+    std::string FormKeyOf(uint32_t stored);   // Owner.esm:XXXXXX
+    // A master's file in the data folder (index in this plugin's master list), opened once; null when there is no
+    // data folder or it can't be read. Not thread safe.
+    Document* MasterFile(uint32_t index);
+    // A form's copy as this plugin sees it: its own record, else the last master's that holds it. 1 found, 0 none,
+    // -1 not found and a master's file could not be read. Not thread safe.
+    struct Located {
+        const Document* doc = nullptr;
+        std::vector<std::string> masters;  // that file's master list
+        Path path;
+        bool own = false;
+    };
+    int Locate(uint32_t stored, Located* out);
+    // A FormID as document d stores it (its master list dm) -> as this plugin stores it, and back; UINT32_MAX when
+    // the owner can't be named.
+    uint32_t StoredFrom(const Document& d, const std::vector<std::string>& dm, uint32_t v);
+    uint32_t StoredIn(const Document& d, const std::vector<std::string>& dm, uint32_t stored);
+    // Whether a world's grid has land: the world's own, or its parent's when the world's PNAM has Use Land Data (the
+    // edit rule unknown_area's lookup). 1 yes, 0 no, -1 can't tell (a master's file not read). *landWorld: the world
+    // whose land counts. Not thread safe.
+    int GridLand(uint32_t world, int32_t gx, int32_t gy, uint32_t* landWorld);
 
     // Where add-sub with no "after" / "before" would put a new `sig` in a record of type `rt` whose subrecords have
     // the signatures `sigs` (in order): its index, or SIZE_MAX with *why (the refusal's code: message). For the

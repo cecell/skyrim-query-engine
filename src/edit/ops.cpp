@@ -1,6 +1,7 @@
 #include "edit/ops.h"
 #include "edit/check.h"
 #include "edit/field_model.h"
+#include "edit/persistence.h"
 
 #include <windows.h>
 
@@ -27,6 +28,7 @@
 #include <mutex>
 #include <sstream>
 #include <thread>
+#include <tuple>
 
 #include <sqlite3.h>
 
@@ -550,6 +552,11 @@ bool LoadEditData(const std::wstring& folder, const PatternCatalog* catalog, Edi
         return false;
     }
     if (ReadWhole(folder + L"catalog_open.csv", &text)) out->open.Load(text);
+    if (ReadWhole(folder + L"persistence_reasons.csv", &text)) {
+        auto t = std::make_shared<PersistenceTexts>();
+        std::string why;
+        if (t->Load(text, &why)) out->persistence = std::move(t);
+    }
     return true;
 }
 
@@ -2871,6 +2878,149 @@ struct Editor::Impl {
         op.Set("form", Value::Str(FormKey(cell)));
         const OpResult keep = res;
         if (!OpRemoveOverride(op)) res = keep;  // left as it is when it can't go
+    }
+
+    // persistence_needed / make_persistent (persistence.h), judged on what the op changed. A placed reference that
+    // loses its Persistent flag while it has a reason asks persistence_needed (refused unless confirmed). A field that
+    // now points at a temporary placed reference in a way the Creation Kit makes persistent (a linked reference, an
+    // enable parent, a script property, a forced alias, ...) offers make_persistent: confirmed, the reference is made
+    // persistent (a master's copied here first); else the op is written with a warning. Both put the question, its four
+    // answers and the reasons in res.persistence.
+    bool CheckPersistenceRules(const NodePtr& before, const std::string& opName, bool force) {
+        const Node* oldRoot = before.get();
+        if (!oldRoot || oldRoot == &doc.root()) return true;
+        if (opName == "renumber" || opName == "compact-light" || opName == "change-formid" || opName == "apply-map") return true;
+        struct Ch {
+            const Node* node;
+            const Node* old;
+        };
+        std::vector<Ch> changed;
+        std::function<void(const Node&, const Node*)> walk = [&](const Node& n, const Node* o) {
+            for (uint32_t i = 0; i < n.children.size(); ++i) {
+                const Node* c = n.children[i].get();
+                const Node* oc = o && i < o->children.size() ? o->children[i].get() : nullptr;
+                if (c == oc) continue;
+                if (c->isGroup) {
+                    walk(*c, oc && oc->isGroup ? oc : nullptr);
+                } else if (!(c->flags() & kFlagDeleted) && !SigIs(c->sig(), "TES4")) {
+                    const bool same = oc && !oc->isGroup && oc->formId() == c->formId() && oc->sig() == c->sig();
+                    changed.push_back({c, same ? oc : nullptr});
+                }
+            }
+        };
+        walk(doc.root(), oldRoot);
+        if (changed.empty()) return true;
+        std::unordered_map<uint32_t, const Node*> olds;
+        for (const Ch& c : changed)
+            if (!c.old) olds[c.node->formId()] = nullptr;
+        if (!olds.empty()) {
+            std::function<void(const Node&)> find = [&](const Node& n) {
+                for (const auto& ch : n.children) {
+                    if (ch->isGroup) find(*ch);
+                    else if (auto it = olds.find(ch->formId()); it != olds.end() && !it->second) it->second = ch.get();
+                }
+            };
+            find(*oldRoot);
+        }
+        std::vector<uint32_t> cleared;
+        std::vector<uint32_t> targets;
+        std::set<uint32_t> targetSet;
+        for (Ch& c : changed) {
+            if (!c.old) c.old = olds[c.node->formId()];
+            const std::string rt = TypeOf(*c.node);
+            // The copy before the op: the old tree's, else (an override new to the plugin) the master's.
+            const Node* was = c.old;
+            const Document* wasDoc = &doc;
+            std::vector<std::string> wasMasters = e.masters_;
+            MasterHit hit;
+            if (!was && c.node->formId() >> 24 < SelfIndex() && FindInMasters(c.node->formId(), &hit) == 1) {
+                was = hit.d->At(hit.path);
+                wasDoc = hit.d;
+                wasMasters = hit.masters;
+            }
+            if (IsPlacedType(rt) && was && (was->flags() & 0x400) && !(c.node->flags() & 0x400)) cleared.push_back(c.node->formId());
+            std::vector<Editor::FormRef> now, then;
+            if (!e.FormRefsOf(*c.node, &now)) continue;
+            std::multiset<std::tuple<std::string, std::string, uint32_t>> old;
+            if (was && e.FormRefsOf(*was, &then)) {
+                for (const auto& r : then) {
+                    uint32_t v = wasDoc == &doc ? r.value : OursFrom(*wasDoc, wasMasters, r.value);
+                    old.insert({SigText(r.sig), r.path, v});
+                }
+            }
+            Bytes scratch;
+            const uint8_t* body = nullptr;
+            size_t size = 0;
+            ParsedBody pb;
+            bool parsed = false;
+            if (Document::PlainBody(*c.node, &scratch, &body, &size)) {
+                pb = ParseBody(body, size);
+                parsed = true;
+            }
+            for (const auto& r : now) {
+                auto it = old.find({SigText(r.sig), r.path, r.value});
+                if (it != old.end()) {
+                    old.erase(it);
+                    continue;
+                }
+                if (r.value == 0 || r.value == c.node->formId() || targetSet.count(r.value)) continue;
+                Editor::Located at;
+                if (e.Locate(r.value, &at) != 1) continue;
+                const Node& t = *at.doc->At(at.path);
+                if (!IsPlacedType(TypeOf(t)) || (t.flags() & (0x400 | kFlagDeleted))) continue;
+                if (LinkReason(rt, SigText(r.sig), r.path, r.value, parsed ? &pb.subs : nullptr).empty()) continue;
+                targetSet.insert(r.value);
+                targets.push_back(r.value);
+            }
+        }
+        if (!cleared.empty()) {
+            std::vector<PersistenceResult> need;
+            for (uint32_t f : cleared) {
+                PersistenceResult pr = PersistenceReasonsOf(e, f, PersistenceScope{});
+                if (pr.ok && !pr.reasons.empty()) need.push_back(std::move(pr));
+            }
+            if (!need.empty()) {
+                std::string msg;
+                for (const auto& pr : need)
+                    msg += (msg.empty() ? "" : "; ") + pr.ref + " has " + std::to_string(pr.reasons.size()) + " reason(s) to stay persistent: " +
+                           pr.reasons[0].whyShort;
+                res.persistence = PersistencePayload("persistence_needed", "Clear the Persistent flag anyway? " + msg, need);
+                if (!Confirm("persistence_needed", msg, force)) return false;
+            }
+        }
+        if (!targets.empty()) {
+            if (confirmed_.count("make_persistent")) {
+                for (uint32_t t : targets) {
+                    const std::string key = FormKey(t);
+                    const auto* f = doc.Find(t >> 24 >= SelfIndex() ? (SelfIndex() << 24 | (t & 0xFFFFFF)) : t);
+                    if (!f || f->empty()) {
+                        MasterHit hit;
+                        if (FindInMasters(t, &hit) != 1) return Fail("needs_data", key + ": its master's file was not found (give --data), so it can't be made persistent");
+                        if (!CopyFromMaster(hit, key)) return false;
+                    }
+                    Value op = Value::Map();
+                    op.Set("op", Value::Str("set-flags"));
+                    op.Set("form", Value::Str(key));
+                    op.Set("set", Value::Str("0x400"));
+                    if (!OpSetFlags(op)) return false;
+                    res.notes.push_back(key + " is now persistent (make_persistent confirmed)");
+                }
+            } else {
+                std::vector<PersistenceResult> refs;
+                std::string msg;
+                for (uint32_t t : targets) {
+                    PersistenceResult pr = PersistenceReasonsOf(e, t, PersistenceScope{});
+                    if (!pr.ok) continue;
+                    msg += (msg.empty() ? "" : "; ") + (pr.reasons.empty() ? pr.ref + " is temporary" : pr.reasons[0].whyShort);
+                    refs.push_back(std::move(pr));
+                }
+                if (!refs.empty()) {
+                    Warn(msg + ": it should be persistent (confirm make_persistent to set its Persistent flag)");
+                    res.persistence = PersistencePayload("make_persistent", "Make it persistent? " + msg, refs);
+                }
+            }
+        }
+        return true;
     }
 
     // A cell's LAND: a LAND record in the cell's children group (any of its subgroups) in d.
@@ -9395,6 +9545,48 @@ int Editor::FormTypeOf(uint32_t stored, std::string* type) {
     return im.FormTypeOf(stored, type);
 }
 
+std::string Editor::FormKeyOf(uint32_t stored) {
+    Impl im(*this);
+    return im.FormKey(stored);
+}
+
+Document* Editor::MasterFile(uint32_t index) {
+    Impl im(*this);
+    return im.MasterDocument(index);
+}
+
+int Editor::Locate(uint32_t stored, Located* out) {
+    Impl im(*this);
+    *out = Located{};
+    const uint32_t h = stored >> 24;
+    const uint32_t key = h >= im.SelfIndex() ? (im.SelfIndex() << 24 | (stored & 0xFFFFFF)) : stored;
+    if (const auto* f = doc_->Find(key); f && !f->empty()) {
+        *out = Located{doc_, masters_, (*f)[0], true};
+        return 1;
+    }
+    if (h >= im.SelfIndex()) return 0;
+    Impl::MasterHit hit;
+    const int r = im.FindInMasters(stored, &hit);
+    if (r == 1) *out = Located{hit.d, hit.masters, hit.path, false};
+    return r;
+}
+
+uint32_t Editor::StoredFrom(const Document& d, const std::vector<std::string>& dm, uint32_t v) {
+    Impl im(*this);
+    return im.OursFrom(d, dm, v);
+}
+
+uint32_t Editor::StoredIn(const Document& d, const std::vector<std::string>& dm, uint32_t stored) {
+    Impl im(*this);
+    return im.TheirsOf(d, dm, stored);
+}
+
+int Editor::GridLand(uint32_t world, int32_t gx, int32_t gy, uint32_t* landWorld) {
+    Impl im(*this);
+    *landWorld = im.LandWorldOf(world);
+    return im.GridHasLand(*landWorld, gx, gy);
+}
+
 int Editor::SeenListOf(uint32_t stored, SeenList* out) {
     Impl im(*this);
     *out = SeenList{};
@@ -9515,7 +9707,8 @@ OpResult Editor::Apply(const Value& op) {
     Impl impl(*this);
     bool ok = false;
     try {
-        ok = impl.Dispatch(op) && impl.CheckPlacedRefs(before, StrOr(op, "op", ""), BoolOr(op, "force", false));
+        ok = impl.Dispatch(op) && impl.CheckPlacedRefs(before, StrOr(op, "op", ""), BoolOr(op, "force", false)) &&
+             impl.CheckPersistenceRules(before, StrOr(op, "op", ""), BoolOr(op, "force", false));
     } catch (const std::exception& ex) {
         impl.Fail("internal", ex.what());
     }
@@ -11012,6 +11205,8 @@ const std::vector<ConfirmKind>& ConfirmKinds() {
     static const std::vector<ConfirmKind> k = {
         {"cell_crossing", "an exterior reference's new position is in another cell"},
         {"unknown_area", "an exterior reference's new position is in no cell with land (it leaves the world's known area)"},
+        {"persistence_needed", "a placed reference the Creation Kit keeps persistent (it has a reason) loses its Persistent flag"},
+        {"make_persistent", "a field now points at a temporary placed reference that must be persistent: set its Persistent flag"},
     };
     return k;
 }
@@ -11055,6 +11250,11 @@ std::string ResultJson(const OpResult& r) {
         Value m = Value::Map();
         for (const auto& [k, n] : r.counts) m.Set(k, Value::Int(static_cast<int64_t>(n)));
         v.Set("counts", std::move(m));
+    }
+    if (!r.persistence.empty()) {
+        Value p;
+        std::string err;
+        if (ParseJson(r.persistence, &p, &err)) v.Set("persistence", std::move(p));
     }
     return JsonOf(v);
 }
