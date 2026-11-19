@@ -2618,6 +2618,25 @@ struct Editor::Impl {
         const Node* oldRoot = before.get();
         if (!oldRoot || oldRoot == &doc.root()) return true;
         if (opName == "renumber" || opName == "compact-light" || opName == "change-formid" || opName == "apply-map") return true;
+        // An op that rewrote the master list (add-master, remove-master, sort-masters, clean-masters, ...) rewrote
+        // stored FormIDs, not positions: nothing moved.
+        {
+            auto mastersOf = [](const Node& root) {
+                std::vector<std::string> out;
+                if (root.children.empty()) return out;
+                Bytes scratch;
+                const uint8_t* body;
+                size_t size;
+                const Node& tes4 = *root.children.front();
+                if (tes4.isGroup || !Document::PlainBody(tes4, &scratch, &body, &size)) return out;
+                for (const SubView& sv : ParseBody(body, size).subs)
+                    if (SigIs(sv.sig, "MAST")) out.push_back(Lower(std::string(reinterpret_cast<const char*>(sv.data), strnlen(reinterpret_cast<const char*>(sv.data), sv.size))));
+                return out;
+            };
+            if (oldRoot->children.empty() || doc.root().children.empty() || oldRoot->children.front() != doc.root().children.front()) {
+                if (mastersOf(*oldRoot) != mastersOf(doc.root())) return true;
+            }
+        }
         const bool makes = opName == "add-record" || opName == "copy-as-new" || opName == "duplicate" || opName == "copy-as-override";
         struct Cand {
             Path path;
@@ -2685,13 +2704,11 @@ struct Editor::Impl {
             }
             if (c.old && c.oldCell != c.cell && isPersistentCell(c.oldCell) && !isPersistentCell(c.cell)) fromPersistent.push_back(c.node->formId());
         }
-        // A record's FormID in the input (through the session's renumberings).
-        auto inputId = [&](uint32_t id) {
-            auto it = e.facts_.inputIds.find(id);
-            return it == e.facts_.inputIds.end() ? id : it->second;
-        };
+        // A record's stored FormID in the input (through the session's renumberings, by identity).
+        auto inputId = [&](uint32_t id) { return InputStoredOf(id); };
         std::vector<uint32_t> allIds;
-        for (const Cand& c : cands) allIds.push_back(inputId(c.node->formId()));
+        for (const Cand& c : cands)
+            if (inputId(c.node->formId()) != UINT32_MAX) allIds.push_back(inputId(c.node->formId()));
         auto base = copiesIn(*e.original_, allIds);
         std::set<uint32_t> leftPersistent(fromPersistent.begin(), fromPersistent.end());
         for (Cand& c : cands) {
@@ -2854,7 +2871,7 @@ struct Editor::Impl {
             mv.Set("position", Value::List({Value::Float(h.pos[0]), Value::Float(h.pos[1]), Value::Float(h.pos[2])}));
             if (!OpMoveRef(mv)) return false;
             for (size_t i = firstChange; i < res.changes.size(); ++i)
-                if (res.changes[i].what == "copy-as-override") e.facts_.rehomeCopies.insert(cell);
+                if (res.changes[i].what == "copy-as-override") e.facts_.rehomeCopies.insert(RecordIdentity(cell));
             // The cell it left: a copy a re-home made, now empty and as the master has it, goes again (a cell the
             // input had, or one the user copied or made, stays).
             DropVacatedCell(h.from);
@@ -2903,19 +2920,41 @@ struct Editor::Impl {
         return out;
     }
 
+    // A stored FormID of the plugin now as an identity (owner file, object ID), and an identity as the input stores
+    // it (UINT32_MAX: the input has no such owner among its masters, nor is it the plugin).
+    Editor::Identity RecordIdentity(uint32_t stored) const {
+        const uint32_t idx = stored >> 24;
+        return {Lower(idx < e.masters_.size() ? e.masters_[idx] : doc.name()), stored & 0xFFFFFF};
+    }
+    uint32_t InputStored(const Editor::Identity& id) const {
+        for (size_t i = 0; i < e.inputMasters_.size(); ++i)
+            if (Lower(e.inputMasters_[i]) == id.first) return static_cast<uint32_t>(i) << 24 | id.second;
+        if (Lower(doc.name()) == id.first) return static_cast<uint32_t>(e.inputMasters_.size()) << 24 | id.second;
+        return UINT32_MAX;
+    }
+    // A stored FormID now -> the stored FormID of the same record in the input (through renumberings and master-list
+    // changes).
+    uint32_t InputStoredOf(uint32_t stored) const {
+        Editor::Identity k = RecordIdentity(stored);
+        auto it = e.facts_.inputIds.find(k);
+        if (it != e.facts_.inputIds.end()) k = it->second;
+        return InputStored(k);
+    }
+
     // Removes the override of a CELL this session made (the input has no record with its FormID) when it holds no
     // children and its record is as its master has it: what a re-home leaves behind when it moves a reference on.
     void DropVacatedCell(uint32_t cell) {
-        if (!cell || cell >> 24 >= SelfIndex() || !e.facts_.rehomeCopies.count(cell)) return;
+        if (!cell || cell >> 24 >= SelfIndex() || !e.facts_.rehomeCopies.count(RecordIdentity(cell))) return;
         bool inInput = false;
+        const uint32_t inputCell = InputStoredOf(cell);
         std::function<void(const Node&)> find = [&](const Node& n) {
             for (const auto& c : n.children) {
                 if (inInput) return;
                 if (c->isGroup) find(*c);
-                else if (c->formId() == cell) inInput = true;
+                else if (c->formId() == inputCell) inInput = true;
             }
         };
-        find(*e.original_);
+        if (inputCell != UINT32_MAX) find(*e.original_);
         if (inInput) return;
         const auto* f = doc.Find(cell);
         if (!f || f->size() != 1) return;
@@ -2941,7 +2980,7 @@ struct Editor::Impl {
         op.Set("form", Value::Str(FormKey(cell)));
         const OpResult keep = res;
         if (!OpRemoveOverride(op)) res = keep;  // left as it is when it can't go
-        else e.facts_.rehomeCopies.erase(cell);
+        else e.facts_.rehomeCopies.erase(RecordIdentity(cell));
     }
 
     // persistence_needed / make_persistent (persistence.h), judged on what the op changed. A placed reference that
@@ -9473,7 +9512,10 @@ struct Editor::Impl {
     }
 };
 
-Editor::Editor(Document* doc, const EditData* data) : doc_(doc), data_(data), original_(doc->rootPtr()) { LoadHeaderFacts(); }
+Editor::Editor(Document* doc, const EditData* data) : doc_(doc), data_(data), original_(doc->rootPtr()) {
+    LoadHeaderFacts();
+    inputMasters_ = masters_;
+}
 
 void Editor::SetLoadOrder(const std::vector<std::string>& names) {
     loadRank_.clear();
@@ -9768,21 +9810,11 @@ std::vector<std::string> HeaderDamageOf(const Document& doc, bool leRepairs) {
 // The rows of a renumbering (own records, or the target's in a dependent) as full stored FormIDs; each now points to
 // the FormID its record had in the input.
 void Editor::RecordRenumbering(const MapApplied& m) {
-    uint32_t idx = static_cast<uint32_t>(masters_.size());
-    if (!m.asTarget) {
-        auto lower = [](std::string s) {
-            for (auto& c : s) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
-            return s;
-        };
-        idx = UINT32_MAX;
-        for (size_t i = 0; i < masters_.size(); ++i)
-            if (lower(masters_[i]) == lower(m.source.plugin)) idx = static_cast<uint32_t>(i);
-        if (idx == UINT32_MAX) return;
-    }
-    std::vector<std::pair<uint32_t, uint32_t>> moves;  // old, new
+    const std::string owner = Lower(m.asTarget ? doc_->name() : m.source.plugin);
+    std::vector<std::pair<Identity, Identity>> moves;  // old, new
     for (const MapRow& r : m.source.rows)
-        if (r.placed && r.oldId != r.newId) moves.push_back({idx << 24 | (r.oldId & 0xFFFFFF), idx << 24 | (r.newId & 0xFFFFFF)});
-    std::vector<std::pair<uint32_t, uint32_t>> origin;  // new, input
+        if (r.placed && r.oldId != r.newId) moves.push_back({{owner, r.oldId & 0xFFFFFF}, {owner, r.newId & 0xFFFFFF}});
+    std::vector<std::pair<Identity, Identity>> origin;  // new, input
     for (const auto& [o, n] : moves) {
         auto it = facts_.inputIds.find(o);
         origin.push_back({n, it == facts_.inputIds.end() ? o : it->second});
