@@ -47,6 +47,8 @@ struct LeafRule {
     std::string summary;   // one line: what it requires
     std::string remedy;    // what to do instead, added to a refusal ("use move-ref to move it to another cell")
     std::function<bool(const Value& input, std::string* why)> check;
+    // An "error" rule that is a question (ConfirmKinds in ops.h): the op's "confirm" list naming `id` passes it.
+    bool confirm = false;
 };
 
 struct LeafSpec {

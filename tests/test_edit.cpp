@@ -7022,6 +7022,7 @@ void TestCheckDamageFindings() {
 #include "test_review317.inc"
 #include "test_flag_names.inc"
 #include "test_field_model.inc"
+#include "test_edit_menu.inc"
 
 }  // namespace
 
@@ -7188,6 +7189,7 @@ int wmain(int argc, wchar_t** argv) {
     RunReview317Tests();
     RunFlagNamesTests();
     RunFieldModelTests();
+    RunEditMenuTests();
     RemoveTestTemp();
     printf("%d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;

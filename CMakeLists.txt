@@ -151,7 +151,7 @@ if(SKQE_EDIT)
         src/edit/upgrade_le.cpp)
     target_link_libraries(skqe_edit PUBLIC skqe PRIVATE skqe_zlib)
 
-    add_executable(skqeedit tools/skqeedit.cpp)
+    add_executable(skqeedit tools/skqeedit.cpp tools/edit_menu.cpp)
     target_link_libraries(skqeedit PRIVATE skqe_edit skqe_console)
     add_dependencies(skqeedit skqe_patterns)
     # skqeedit.exe also reads these next to itself.

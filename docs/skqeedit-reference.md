@@ -19,6 +19,9 @@ skqeedit ops                                                       every op with
 - `--data` lets ops read the masters' files (copying a master's record, naming a master's cell).
 - Every op is all or nothing; the result is JSON: `ok`, `changes` (`before` / `after`), `warnings`, or `code`
   and `message`. `force: true` lets an op past a refusal that says "force"; it then warns.
+- A refusal that is a question carries `"confirm": KIND`: the same op with `"confirm": ["KIND", ..]` (CLI:
+  `--confirm KIND[,KIND]`) is written, with a warning. Kinds: `cell_crossing`, `unknown_area` (below). An unknown
+  kind is `bad_op`.
 - Never writes into a `Skyrim Special Edition\Data` folder and never replaces its input.
 
 ## Ops
@@ -77,14 +80,22 @@ ordinary set with every check).
 ## Rules on values
 
 A value's spec carries the rules that apply to it (`describe` lists them). An `error` rule refuses the set with
-its id as the code; `force` writes it with a warning.
+its id as the code; `force` writes it with a warning. A rule marked `"confirm": true` is a question: the op passes
+when its `confirm` list names the rule (`force` passes it too).
 
-- `cell_crossing`: a placed reference (REFR, ACHR, PGRE, ...) in an exterior cell of a world may not be moved
-  into another cell by a `set` of `DATA.pos_x` / `pos_y` (one value, several, or raw bytes). The cell is
-  `floor(v / 4096)` on each axis (so -1.0 is cell -1 and 4096.0 is cell 1), the same rule `move-ref` places by.
-  The refusal names the destination cell (editor ID, else `Owner.esm:XXXXXX`), its grid and its world, or says
-  no cell exists there (this plugin and, with `--data`, its masters searched). References in a world's
-  persistent cell and interior references are exempt. Use `move-ref` to move a reference to another cell.
+The two position questions judge every placed reference (REFR, ACHR, PGRE, ...) of an exterior grid cell that an op
+writes, on its final position, whatever wrote it: `set` of one value, several or `raw:` bytes, `add-sub` /
+`remove-sub` of DATA, `add-record` (a reference without DATA lies at (0, 0)), a bulk `set --type`. The cell is
+`floor(v / 4096)` on each axis (-1.0 is cell -1, 4096.0 is cell 1), the rule `move-ref` places by. References in a
+world's persistent cell and interior references are exempt; a reference already outside its cell may move within
+the grid it lies in (a warning).
+
+- `cell_crossing`: the position lies in another cell. The message names it (editor ID, else
+  `Owner.esm:XXXXXX`), its grid and world, or says no cell exists there (this plugin and, with `--data`, its
+  masters searched). To move a reference to another cell, `move-ref` is the op.
+- `unknown_area`: the position (in another cell) lies in no cell with land: no cell there, or one without LAND
+  (here or in any master). A world whose PNAM has Use Land Data (the city worlds) shows its parent's land: the
+  parent world's cell at the same grid counts. Asked after `cell_crossing`.
 
 ## Error codes (the common ones)
 
@@ -94,7 +105,8 @@ its id as the code; `force` writes it with a warning.
 | `bad_value` | the value does not fit the field's kind or range (the message says what it takes) |
 | `bad_field` / `not_found` / `ambiguous_field` | no such field or form; a field that occurs several times needs `SIG[n]` |
 | `wrong_type` / `form_missing` / `index_past_masters` | a FormID of the wrong type, of a missing form, or of no master |
-| `cell_crossing` | a position set would move an exterior reference into another cell (use `move-ref`) |
+| `cell_crossing` | a question: a reference's new position is in another cell (`confirm`, or `move-ref`) |
+| `unknown_area` | a question: a reference's new position is in no cell with land (`confirm`) |
 | `cell_placement` | a CELL edit that disagrees with where the cell sits |
 | `layout_dependency` / `readback` | the write would change how later values decode, or does not read back as asked |
 | `linked_subrecord` | a list's count: edit the list instead |
@@ -134,3 +146,30 @@ $ skqeedit set Skyrim.esm --form Skyrim.esm:1076ED --field DATA.casting_type --v
 
 Read-only values say why: a list's count (`KSIZ` follows `KWDA`), a count kept in another value, a computed value,
 a marker, a layout the catalogue has in question. Use `set` with `raw` or `force` only when you mean it.
+
+## The edit menu: `edit`
+
+```
+skqeedit edit X.esp --form F [--data <folder>] [--load-order plugins.txt] [--db x.db].. [--overwrite] [--ascii] [--no-color]
+```
+
+A terminal menu over one record, for people. Its values are `describe`'s, numbered 1..N and grouped by subrecord.
+A number edits one: an enum shows its options (the current one marked; a number picks), flags a `[x]` / `[ ]` list
+(a number toggles, Enter finishes), any other value a prompt with its range; a refusal says why and asks again.
+Every change is one `set` op; the menu has no rules of its own. A question (`cell_crossing`, `unknown_area`) is
+asked: 1 Yes, 2 Yes and don't show this again, 3 No, 4 No and don't show this again; a kept answer is given
+silently (a dim line) from then on.
+
+| command | does |
+|---|---|
+| `/save <file>` | writes the plugin; refused inside a game Data folder (SkyrimSE.exe beside a parent folder) or the `--data` folder, and onto the input unless `--overwrite` |
+| `/undo`, `/diff` | take back the last change; the changes so far |
+| `/check` | `check` on the plugin in memory |
+| `/ops [file]` | the op list that reproduces the session (`skqeedit apply X.esp --ops file --out Y.esp`) |
+| `/find <question>` | `skqe dbq "<question>" --json` (skqe.exe beside skqeedit.exe; `--db` passed on), its rows numbered; a number opens one |
+| `/prompts [reset [kind]]` | the questions and their kept answers; reset |
+| `/clear`, `/help`, `/exit` | `/exit` asks once when changes are not saved |
+
+It reads a script of inputs on stdin too (each input echoed: a transcript). Files: `edit_history.jsonl` and
+`edit_settings.json` (kept answers) in `%LOCALAPPDATA%\skqe\dbq` (`SKQE_DBQ_STATE` overrides). Exit code 0: saved
+or quit; anything else is an error, on stderr.

@@ -99,7 +99,19 @@ struct OpResult {
     std::vector<std::string> referencedBy;    // remove-override refused: the records that point at the form
     std::vector<std::string> skipped;         // undelete-refs, clean-itm, clean: records left as they are, and why
     std::map<std::string, uint64_t> counts;   // undelete-refs, clean-itm, clean: what was done, counted
+    // A refusal that is a question (see ConfirmKinds): the same op with this kind in its "confirm" list is written.
+    // Empty for any other refusal. The code is the kind too.
+    std::string confirm;
 };
+
+// Refusals an op passes when its "confirm" list names them ({"op":"set",...,"confirm":["cell_crossing"]}; the CLI:
+// --confirm cell_crossing,unknown_area). Each is a question for a person ("this moves the reference into cell X:
+// go on?"): the edit menu asks it, a script confirms it up front. An unknown kind in "confirm" is bad_op.
+struct ConfirmKind {
+    const char* kind;
+    const char* title;  // one line: what is being confirmed
+};
+const std::vector<ConfirmKind>& ConfirmKinds();
 
 // A record injected into a plugin by another one (see InjectedRecordsOf).
 struct InjectedRecord {

@@ -384,12 +384,22 @@ skqeedit apply X.esp --ops ops.json --dry-run
 skqeedit show X.esp --form X.esp:000800                every value: path, byte offset, size
 skqeedit describe X.esp --form X.esp:000800 [--field DATA.damage]   what each value is, holds and takes
 skqeedit describe --type NPC_ --field ACBS.flags      the same from the catalogue alone
+skqeedit edit X.esp --form X.esp:000800 [--data D]     a terminal menu over one record (below)
 skqeedit ops                                           the ops and their arguments
 skqeedit tree X.esp                                    groups and record headers, one line each
 ```
 
 A compact reference for scripts and assistants (ops, the one input syntax of each value kind, error codes,
 `describe`): [docs/skqeedit-reference.md](docs/skqeedit-reference.md).
+
+**The edit menu.** `skqeedit edit X.esp --form F` shows one record's values numbered 1..N, grouped by subrecord. Type
+a number and Enter: an enum lists its options (the current one marked), flags a `[x]` / `[ ]` list to toggle, any
+other value a prompt with its valid range; a bad value is refused with the reason and asked again. Every change is
+a `set` op, as `apply` runs it. A question such as `cell_crossing` offers Yes / No, each also as "don't show this
+again" (`/prompts` lists and resets those). `/save <file>` (never into a game Data folder; onto the input only with
+`--overwrite`), `/undo`, `/diff`, `/check`, `/ops [file]` (the session as an op list for `apply`), `/find <question>`
+(asks `skqe dbq`, opens a row), `/help`, `/exit`. `--ascii` and `--no-color` as in `skqe dbq`; redirected, it reads
+a script of inputs and prints plain text. Details: the reference's last section.
 
 Ops: `set`, `add-sub`, `remove-sub`, `add-item`, `remove-item`, `add-record`,
 `copy-as-override`, `copy-as-new`, `duplicate`, `change-formid`, `delete-record`, `remove-override`, `add-master`,
@@ -508,10 +518,12 @@ in `src/edit/ops.h`, with undo, redo and structured results).
 - **`move-ref`** moves a placed reference to another cell: one named (`"cell"`), or the one holding a new position
   (`"position":[x,y,z]`, in the reference's world or `"world"`). FormID and fields stay, block and sub-block groups
   are made, emptied ones go; a master's cell is copied first. A persistent reference in a world stays in the
-  persistent cell. A `set` of an exterior reference's `DATA.pos_x` / `pos_y` (one value, several, or raw bytes) that
-  would put it in another cell (`floor(v / 4096)`, the rule `move-ref` places by) is refused (`cell_crossing`),
-  naming the destination cell, its grid and its world, or saying no cell exists there; `force` writes it with a
-  warning. References in a world's persistent cell and interior references are exempt.
+  persistent cell. Any other op that leaves an exterior reference at a position in another cell (`floor(v / 4096)`, the rule
+  `move-ref` places by: a `set` of `DATA.pos_x` / `pos_y`, several values, raw bytes, `add-sub` DATA, `add-record`)
+  is refused with the question `cell_crossing`, naming the destination cell, its grid and its world, or saying no
+  cell exists there; then `unknown_area` when that cell has no land (a city world's parent's land counts). The op
+  passes with `"confirm":["cell_crossing","unknown_area"]` (`--confirm cell_crossing,unknown_area`), or `force`.
+  References in a world's persistent cell and interior references are exempt.
 - **Conditions:** `add-condition` builds a condition with its `CIS1` / `CIS2` in one op, in the list it names (the
   conditions after a stage's `QSDT`, an objective target's `QSTA`, a perk entry's `PRKC`, a package branch's `CITC`,
   after or before `NEXT`...), at any place in it; `move-condition` reorders a list. FormID parameters take the record

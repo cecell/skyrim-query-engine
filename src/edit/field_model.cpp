@@ -719,6 +719,7 @@ Value SpecJson(const LeafSpec& s, bool full) {
             rv.Set("id", Value::Str(r.id));
             rv.Set("severity", Value::Str(r.severity));
             rv.Set("summary", Value::Str(r.summary));
+            if (r.confirm) rv.Set("confirm", Value::Bool(true));
             list.Items().push_back(std::move(rv));
         }
         j.Set("rules", std::move(list));
@@ -774,7 +775,7 @@ std::string SpecText(const LeafSpec& s, bool full) {
     }
     if (!s.editable) line += "\n    read-only: " + s.why;
     if (!s.note.empty()) line += "\n    note: " + s.note;
-    for (const auto& r : s.rules) line += "\n    rule " + r.id + " (" + r.severity + "): " + r.summary;
+    for (const auto& r : s.rules) line += "\n    rule " + r.id + " (" + (r.confirm ? std::string("confirm") : r.severity) + "): " + r.summary;
     return line;
 }
 

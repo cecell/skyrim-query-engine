@@ -17,6 +17,7 @@
 #include "edit/ops.h"
 #include "edit/rebuild.h"
 #include "edit/roundtrip.h"
+#include "edit_menu.h"
 #include "plugin.h"
 
 using namespace skqe::edit;
@@ -1967,7 +1968,10 @@ was not asked to change as it was.
   skqeedit <op> <plugin> --key value ... [--data <folder>] [--load-order <plugins.txt>] (--out <file> | --dry-run) [--overwrite] [--map-doc <file>]
       One op from flags: skqeedit set X.esp --form X.esp:000800 --field DATA.damage
       --value 9 --out Y.esp. --text gives a value that is text even if it looks
-      like a number. Numbers and JSON parse as JSON. set --type T in place of
+      like a number. Numbers and JSON parse as JSON. A refusal that is a
+      question (cell_crossing: an exterior reference moved into another cell;
+      unknown_area: into no cell with land) passes with --confirm KIND[,KIND]
+      ("confirm":["cell_crossing"] in an op). set --type T in place of
       --form: every record of type T, e.g. clear the chargen preset flag on
       every NPC_: skqeedit set X.esp --type NPC_ --field ACBS.flags
       --value '{"remove":["Is CharGen Face Preset"]}' --out Y.esp
@@ -2009,8 +2013,18 @@ was not asked to change as it was.
   skqeedit describe --type T --field P [--json]
       Read-only. What each value is, holds and takes: kind, value, range,
       options or flag names (with --field or --full), FormID target types,
-      read-only and why, rules (cell_crossing). --type: from the catalogue
-      and the dictionary alone. See docs/skqeedit-reference.md.
+      read-only and why, rules (cell_crossing, unknown_area). --type: from
+      the catalogue and the dictionary alone. See docs/skqeedit-reference.md.
+  skqeedit edit <plugin> --form F [--data <folder>] [--load-order <plugins.txt>] [--db <x.db>].. [--overwrite] [--ascii] [--no-color]
+      A terminal menu over one record: its values numbered, grouped by
+      subrecord; a number edits one (enum: pick an option; flags: toggle;
+      others: a value checked against its range). Every change is a set op.
+      A question (cell_crossing, unknown_area) is asked: yes / no, either
+      kept with "don't show this again" (/prompts lists and resets them).
+      /save <file> /undo /diff /check /ops [file] /find <question> (skqe dbq,
+      skqe.exe beside skqeedit.exe) /prompts /clear /help /exit. Never saves
+      into a game Data folder; onto the input only with --overwrite. Reads a
+      script of inputs from stdin too. Exit code 0: saved or quit.
   skqeedit tree <plugin>
       Read-only. Groups and records, one line each: group type and label;
       record type, stored FormID, flags, form version and the header's
@@ -2212,6 +2226,7 @@ int wmain(int argc, wchar_t** argv) {
     if (cmd == L"apply") return CmdApply(args);
     if (cmd == L"show") return CmdShow(args);
     if (cmd == L"describe") return CmdDescribe(args);
+    if (cmd == L"edit") return skqeedit::CmdEdit(args);
     if (cmd == L"tree") return CmdTree(args);
     if (cmd == L"list-dependents") return CmdListDependents(args);
     if (cmd == L"check") return CmdCheck(args);

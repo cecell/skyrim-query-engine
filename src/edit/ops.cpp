@@ -570,6 +570,24 @@ struct Editor::Impl {
         return false;
     }
     void Warn(std::string w) { res.warnings.push_back(std::move(w)); }
+
+    // The kinds the op's "confirm" list names (ConfirmKinds).
+    std::set<std::string> confirmed_;
+    // A question (ConfirmKinds): passed when the op confirms `kind` (a warning says so) or with force (as before);
+    // else refused with `kind` as the code and res.confirm set, so a caller can ask and send the op again.
+    bool Confirm(const char* kind, const std::string& message, bool force) {
+        if (confirmed_.count(kind)) {
+            Warn(message + " (written: confirmed)");
+            return true;
+        }
+        if (force) {
+            Warn(message + " (written: force)");
+            return true;
+        }
+        Fail(kind, message + " (confirm " + kind + " to write it)");
+        res.confirm = kind;
+        return false;
+    }
     void Changed(const std::string& form, const char* what, const std::string& field, std::string before = {},
                  std::string after = {}) {
         res.changes.push_back({form, what, field, std::move(before), std::move(after)});
@@ -2561,54 +2579,176 @@ struct Editor::Impl {
         LeafRule r;
         r.id = "cell_crossing";
         r.severity = "error";
+        r.confirm = true;
         r.remedy = "use move-ref to move it to another cell";
         // As float32 values, the type the position is stored in: the upper end is the last float below the next
         // cell's edge (143359.999 is stored as 143360.0 and is in the next cell).
         const double upper = static_cast<double>(std::nextafter(static_cast<float>((c + 1) * 4096.0), -std::numeric_limits<float>::infinity()));
         r.summary = std::string("stays in its cell ") + GridText(cx, cy) + ": " + NumberText(c * 4096.0, false) + " <= " + (isX ? "x" : "y") +
                     " <= " + NumberText(upper, false) + "; another cell: move-ref";
-        r.check = [this, recPath, isX](const Value& input, std::string* why) {
-            double d = 0;
-            if (input.kind() == Value::Kind::Int) {
-                d = static_cast<double>(input.AsInt());
-            } else if (input.kind() == Value::Kind::Float) {
-                d = input.AsFloat();
-            } else if (input.IsString() && !input.AsString().empty()) {
-                char* end = nullptr;
-                d = std::strtod(input.AsString().c_str(), &end);
-                if (*end) return true;
-            } else {
-                return true;  // not a number: the encoder refuses it
-            }
-            float pos[3] = {0, 0, 0};
-            if (!PositionOf(*doc.At(recPath), pos)) return true;
-            float n[2] = {pos[0], pos[1]};
-            n[isX ? 0 : 1] = static_cast<float>(d);
-            return StaysInCell(recPath, pos[0], pos[1], n[0], n[1], FormKey(doc.At(recPath)->formId()), why);
-        };
+        // Judged on the reference's final position after the op (CheckPlacedRefs), whatever path wrote it.
         s->rules.push_back(std::move(r));
+        LeafRule u;
+        u.id = "unknown_area";
+        u.severity = "error";
+        u.confirm = true;
+        u.summary = "another cell must have land (its own, or the parent world's where the world uses the parent's land)";
+        s->rules.push_back(std::move(u));
     }
 
-    // A whole-subrecord edit of a placed reference's DATA (raw bytes): the same cell_crossing rule.
-    bool KeepsRefCell(const Path& recPath, const std::string& rt, const std::vector<SubView>& before, const std::vector<SubView>& after, bool force,
-                      const std::string& formText, const std::string& fieldText) {
-        if (!IsPlacedType(rt)) return true;
-        auto posOf = [](const std::vector<SubView>& subs, float p[2]) {
-            for (const SubView& s : subs) {
-                if (SigIs(s.sig, "DATA") && s.size >= 8) {
-                    std::memcpy(p, s.data, 8);
-                    return true;
+    // Every placed reference an op wrote in an exterior grid cell (a new one, or one whose DATA position changed) is
+    // judged once on its final position, whatever wrote it: set of one value, several or raw bytes, add-sub /
+    // remove-sub, add-record, a bulk set. cell_crossing: the position lies outside its cell's grid; unknown_area: in
+    // no cell with land. Both are questions (Confirm). A reference without DATA lies at (0, 0). Only the changed
+    // parts of the tree are walked (nodes are shared between the trees).
+    bool CheckPlacedRefs(const NodePtr& before, bool force) {
+        const Node* oldRoot = before.get();
+        if (!oldRoot || oldRoot == &doc.root()) return true;
+        struct Cand {
+            Path path;
+            const Node* node;
+            const Node* old;
+        };
+        std::vector<Cand> cands;
+        Path at;
+        std::function<void(const Node&, const Node*)> walk = [&](const Node& n, const Node* o) {
+            for (uint32_t i = 0; i < n.children.size(); ++i) {
+                const Node* c = n.children[i].get();
+                const Node* oc = o && i < o->children.size() ? o->children[i].get() : nullptr;
+                if (c == oc) continue;
+                at.push_back(i);
+                if (c->isGroup) {
+                    walk(*c, oc && oc->isGroup ? oc : nullptr);
+                } else if (IsPlacedType(SigText(c->sig()))) {
+                    cands.push_back({at, c, oc && !oc->isGroup && oc->formId() == c->formId() && oc->sig() == c->sig() ? oc : nullptr});
+                }
+                at.pop_back();
+            }
+        };
+        walk(doc.root(), oldRoot);
+        if (cands.empty()) return true;
+        // The old copies the parallel walk did not line up (the tree's shape changed): by FormID.
+        std::unordered_map<uint32_t, const Node*> olds;
+        for (const Cand& c : cands)
+            if (!c.old) olds[c.node->formId()] = nullptr;
+        if (!olds.empty()) {
+            std::function<void(const Node&)> find = [&](const Node& n) {
+                for (const auto& ch : n.children) {
+                    if (ch->isGroup) find(*ch);
+                    else if (auto it = olds.find(ch->formId()); it != olds.end() && !it->second && IsPlacedType(SigText(ch->sig()))) it->second = ch.get();
+                }
+            };
+            find(*oldRoot);
+        }
+        for (Cand& c : cands) {
+            if (!c.old) c.old = olds[c.node->formId()];
+            float now[3] = {0, 0, 0};
+            PositionOf(*c.node, now);
+            float was[3] = {0, 0, 0};
+            bool known = false;
+            if (c.old) {
+                known = true;
+                PositionOf(*c.old, was);
+            } else if (c.node->formId() >> 24 < SelfIndex()) {
+                // An override new to this plugin: where the master has it (when its file can be read).
+                MasterHit hit;
+                if (FindInMasters(c.node->formId(), &hit) == 1) {
+                    known = true;
+                    PositionOf(*hit.d->At(hit.path), was);
                 }
             }
-            return false;
-        };
-        float a[2], b[2];
-        if (!posOf(before, a) || !posOf(after, b) || (a[0] == b[0] && a[1] == b[1])) return true;
-        std::string why;
-        if (StaysInCell(recPath, a[0], a[1], b[0], b[1], formText, &why)) return true;
-        if (!force) return Fail("cell_crossing", formText + " " + fieldText + ": " + why + "; use move-ref to move it to another cell (or force)");
-        Warn(formText + " " + fieldText + ": " + why + " (written: force)");
+            if (known && was[0] == now[0] && was[1] == now[1]) continue;
+            int32_t cx = 0, cy = 0;
+            uint32_t world = 0;
+            if (!RefGridCell(c.path, &cx, &cy, &world)) continue;
+            if (!known) {
+                // A new reference: from the middle of its cell, so only its own grid is "where it lay".
+                was[0] = static_cast<float>(cx * 4096.0 + 2048.0);
+                was[1] = static_cast<float>(cy * 4096.0 + 2048.0);
+            }
+            const std::string formText = FormKey(c.node->formId());
+            std::string why;
+            if (!StaysInCell(c.path, was[0], was[1], now[0], now[1], formText, &why) &&
+                !Confirm("cell_crossing", formText + " position: " + why + "; use move-ref to move it to another cell", force)) {
+                return false;
+            }
+            why.clear();
+            if (!InKnownArea(c.path, now[0], now[1], formText, &why) && !Confirm("unknown_area", formText + " position: " + why, force)) return false;
+        }
         return true;
+    }
+
+    // A cell's LAND: a LAND record in the cell's children group (any of its subgroups) in d.
+    static bool HasLandIn(const Document& d, const Path& cellPath) {
+        Path up(cellPath.begin(), cellPath.end() - 1);
+        const Node& parent = *d.At(up);
+        const size_t k = cellPath.back() + 1;
+        if (k >= parent.children.size()) return false;
+        const Node& kids = *parent.children[k];
+        if (!kids.isGroup || kids.groupType() != 6 || kids.groupLabel() != d.At(cellPath)->formId()) return false;
+        for (const auto& g : kids.children) {
+            if (!g->isGroup) continue;
+            for (const auto& r : g->children)
+                if (!r->isGroup && SigIs(r->sig(), "LAND")) return true;
+        }
+        return false;
+    }
+
+    // The world whose land a world shows: its parent (WNAM) when PNAM has Use Land Data (bit 0), else itself. Read
+    // from this plugin's WRLD record, else the masters'. As this plugin stores FormIDs.
+    uint32_t LandWorldOf(uint32_t world) {
+        Bytes pnam, wnam;
+        if (const auto* f = doc.Find(world); f && !f->empty()) {
+            const Node& w = *doc.At((*f)[0]);
+            if (SubOf(w, "PNAM", &pnam) && !pnam.empty() && (pnam[0] & 1) && SubOf(w, "WNAM", &wnam) && wnam.size() >= 4) return U32(wnam.data());
+            return world;
+        }
+        MasterHit hit;
+        if (FindInMasters(world, &hit) == 1) {
+            const Node& w = *hit.d->At(hit.path);
+            if (SubOf(w, "PNAM", &pnam) && !pnam.empty() && (pnam[0] & 1) && SubOf(w, "WNAM", &wnam) && wnam.size() >= 4) {
+                uint32_t ours = OursFrom(*hit.d, hit.masters, U32(wnam.data()));
+                if (ours != UINT32_MAX) return ours;
+            }
+        }
+        return world;
+    }
+
+    // Whether a world's cell at a grid has land, here or in any master: 1 yes, 0 no (no cell there, or none with
+    // LAND), -1 no and a master's file could not be read.
+    int GridHasLand(uint32_t world, int32_t x, int32_t y) {
+        Path p;
+        if (GridCellIn(doc, world, x, y, &p) && HasLandIn(doc, p)) return 1;
+        if (world >> 24 >= SelfIndex()) return 0;
+        bool found = false;
+        bool all = EachMasterFile(world >> 24, [&](Document& d, const std::vector<std::string>& dm) {
+            uint32_t local = TheirsOf(d, dm, world);
+            Path mp;
+            if (local != UINT32_MAX && GridCellIn(d, local, x, y, &mp) && HasLandIn(d, mp)) return found = true;
+            return false;
+        });
+        return found ? 1 : all ? 0 : -1;
+    }
+
+    // A reference of an exterior grid cell moved to (nx, ny): true when that is its own cell's grid, or a cell with
+    // land (the world's, or its parent's when the world uses the parent's land data). Else false with *why: the move
+    // leaves the known area of the world. Can't tell (a master's file not found): true, with a warning.
+    bool InKnownArea(const Path& refPath, float nx, float ny, const std::string& formText, std::string* why) {
+        int32_t cx = 0, cy = 0;
+        uint32_t world = 0;
+        if (!RefGridCell(refPath, &cx, &cy, &world)) return true;
+        const int32_t gx = GridAt(nx), gy = GridAt(ny);
+        if (gx == cx && gy == cy) return true;
+        const uint32_t landWorld = LandWorldOf(world);
+        const int has = GridHasLand(landWorld, gx, gy);
+        if (has == 1) return true;
+        if (has < 0) {
+            Warn(formText + ": the masters' files were not found (give --data), so whether " + GridText(gx, gy) + " has land could not be told");
+            return true;
+        }
+        *why = "this would move the reference out of the known area of " + NameOf(world) + ": no cell with land at " + GridText(gx, gy) +
+               (landWorld != world ? " (" + NameOf(world) + " uses the land of " + NameOf(landWorld) + ")" : std::string());
+        return false;
     }
 
     // set with "type" in place of "form": the same set on every record of that type in the plugin, in file order (an
@@ -2801,7 +2941,6 @@ struct Editor::Impl {
                 Warn(fieldText + ": the new bytes do not fit the catalog's pattern");
             }
             if (!KeepsCellPlace(path, oldSubs, b.subs, force, formText)) return false;
-            if (!KeepsRefCell(path, rt, oldSubs, b.subs, force, formText, fieldText)) return false;
             if (rt == "WRLD" && SigIs(fp.sig, "WNAM") && b.subs[target].size >= 4 && U32(b.subs[target].data) &&
                 !CheckWorldParent(stored, U32(b.subs[target].data))) {
                 return false;
@@ -2938,11 +3077,14 @@ struct Editor::Impl {
                                              " is stored only with force");
             }
         }
-        // The rules that apply to this value (cell_crossing, validation rules): an error refuses (force: a warning).
+        // The rules that apply to this value (cell_crossing, unknown_area, validation rules): an error refuses (force:
+        // a warning); a question (rule.confirm) refuses unless the op confirms it.
         for (const LeafRule& rule : spec.rules) {
             std::string why;
             if (!rule.check || rule.check(input, &why)) continue;
-            if (rule.severity == "error") {
+            if (rule.severity == "error" && rule.confirm) {
+                if (!Confirm(rule.id.c_str(), formText + " " + fieldText + ": " + why + (rule.remedy.empty() ? "" : "; " + rule.remedy), force)) return false;
+            } else if (rule.severity == "error") {
                 if (!force) {
                     return Fail(rule.id.c_str(), formText + " " + fieldText + ": " + why + (rule.remedy.empty() ? "" : "; " + rule.remedy) + " (or force)");
                 }
@@ -8835,6 +8977,37 @@ struct Editor::Impl {
     bool Dispatch(const Value& op) {
         if (op.kind() != Value::Kind::Map) return Fail("bad_op", "an op is a JSON object");
         const std::string& name = StrOr(op, "op", "");
+        if (const Value* c = op.Find("confirm")) {
+            // A list of kinds, or one string (the CLI's --confirm a,b).
+            std::vector<std::string> kinds;
+            if (c->IsString()) {
+                const std::string& t = c->AsString();
+                size_t p = 0;
+                while (p <= t.size()) {
+                    size_t q = t.find(',', p);
+                    if (q == std::string::npos) q = t.size();
+                    if (q > p) kinds.push_back(t.substr(p, q - p));
+                    p = q + 1;
+                }
+            } else if (c->kind() == Value::Kind::List) {
+                for (const Value& k : c->Items()) {
+                    if (!k.IsString()) return Fail("bad_op", "confirm: a list of kinds (strings)");
+                    kinds.push_back(k.AsString());
+                }
+            } else {
+                return Fail("bad_op", "confirm: a list of kinds, e.g. [\"cell_crossing\"]");
+            }
+            for (const std::string& k : kinds) {
+                bool known = false;
+                std::string all;
+                for (const ConfirmKind& ck : ConfirmKinds()) {
+                    known = known || k == ck.kind;
+                    all += (all.empty() ? "" : ", ") + std::string(ck.kind);
+                }
+                if (!known) return Fail("bad_op", "confirm: no question is called " + k + " (there are: " + all + ")");
+                confirmed_.insert(k);
+            }
+        }
         {
             std::vector<std::string> damage = HeaderDamageOf(doc, name == "upgrade-le");
             if (!damage.empty()) {
@@ -9141,7 +9314,7 @@ OpResult Editor::Apply(const Value& op) {
     Impl impl(*this);
     bool ok = false;
     try {
-        ok = impl.Dispatch(op);
+        ok = impl.Dispatch(op) && impl.CheckPlacedRefs(before, BoolOr(op, "force", false));
     } catch (const std::exception& ex) {
         impl.Fail("internal", ex.what());
     }
@@ -10599,12 +10772,21 @@ INCC follow structural ops (ONAM: entries found wherever they are, its order kep
 a new one sorted in when the list is sorted, else appended); everything else in the header stays as it was.)";
 }
 
+const std::vector<ConfirmKind>& ConfirmKinds() {
+    static const std::vector<ConfirmKind> k = {
+        {"cell_crossing", "an exterior reference's new position is in another cell"},
+        {"unknown_area", "an exterior reference's new position is in no cell with land (it leaves the world's known area)"},
+    };
+    return k;
+}
+
 std::string ResultJson(const OpResult& r) {
     Value v = Value::Map();
     v.Set("ok", Value::Bool(r.ok));
     if (!r.ok) {
         v.Set("code", Value::Str(r.code));
         v.Set("message", Value::Str(r.message));
+        if (!r.confirm.empty()) v.Set("confirm", Value::Str(r.confirm));
     }
     if (!r.newForm.empty()) v.Set("newForm", Value::Str(r.newForm));
     if (!r.changes.empty()) {
