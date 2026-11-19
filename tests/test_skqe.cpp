@@ -451,8 +451,23 @@ void TestBuildDbInactiveMasters() {
         sqlite3_step(st) == SQLITE_ROW)
         missing = sqlite3_column_int(st, 0);
     if (st) sqlite3_finalize(st);
+    auto count = [&](const char* sql) {
+        sqlite3_stmt* q = nullptr;
+        int n = -1;
+        if (db && sqlite3_prepare_v2(db, sql, -1, &q, nullptr) == SQLITE_OK && sqlite3_step(q) == SQLITE_ROW) n = sqlite3_column_int(q, 0);
+        if (q) sqlite3_finalize(q);
+        return n;
+    };
+    // One file, one number: the eight inactive masters share Z.esp, which gets one row, and all eight links
+    // point at that row.
+    const int zRows = count("SELECT count(*) FROM plugins WHERE name = 'Z.esp'");
+    const int zLinks = count("SELECT count(*) FROM plugin_masters pm JOIN plugins z ON z.plugin_no = pm.master_no WHERE z.name = 'Z.esp'");
+    const int zTargets = count("SELECT count(DISTINCT pm.master_no) FROM plugin_masters pm JOIN plugins z ON z.plugin_no = pm.master_no WHERE z.name = 'Z.esp'");
     if (db) sqlite3_close(db);
     CHECK(missing == 8);
+    CHECK(zRows == 1);
+    CHECK(zLinks == 8);
+    CHECK(zTargets == 1);
     std::filesystem::remove_all(dir, ec);
 }
 

@@ -416,7 +416,14 @@ void DecodePlugin(const PluginInfo& info, const std::vector<PluginInfo>& all,
     std::vector<int64_t> ownerBase;
     std::vector<uint32_t> objMask;
     for (const auto& m : plugin->masters()) {
-        int no = noByName.at(Lower(m));
+        auto found = noByName.find(Lower(m));
+        if (found == noByName.end()) {  // this plugin's load error; an exception here would end the whole build
+            batch.last = true;
+            batch.error = "master " + m + " has no number in this database";
+            queue->Push(std::move(batch));
+            return;
+        }
+        int no = found->second;
         ownerBase.push_back(no * kKeyShift);
         objMask.push_back(all[no].light ? 0xFFF : 0xFFFFFF);
     }
@@ -2057,8 +2064,14 @@ int BuildDb(const BuildOptions& opt, std::string* error) {
                 *error = db.Message();
                 return 1;
             }
-            for (size_t k = 0; k < p.masters.size(); ++k)
-                insMaster.Int(1, p.no).Int(2, static_cast<int64_t>(k)).Int(3, noByName.at(Lower(p.masters[k]))).Run();
+            for (size_t k = 0; k < p.masters.size(); ++k) {
+                auto m = noByName.find(Lower(p.masters[k]));
+                if (m == noByName.end()) {  // every master gets a number above; report rather than end the build
+                    say("warning: %s: master %s has no number", p.name.c_str(), p.masters[k].c_str());
+                    continue;
+                }
+                insMaster.Int(1, p.no).Int(2, static_cast<int64_t>(k)).Int(3, m->second).Run();
+            }
         }
 
         if (engineNo >= 0) {
