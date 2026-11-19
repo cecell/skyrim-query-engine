@@ -270,7 +270,7 @@ void TestPersistenceTexts() {
     for (const auto& t : g_data.persistence->rows()) {
         for (const std::string* s : {&t.whyShort, &t.fixHint, &t.consequenceEsm}) {
             for (unsigned char c : *s) CHECK(c < 0x80);
-            CHECK(s->find("xEdit") == std::string::npos && s->find("CK") == std::string::npos);
+            CHECK(s->find("(code") == std::string::npos && s->find("CK") == std::string::npos);
         }
         std::string all = t.whyShort + t.fixHint;
         for (const auto& st : t.whySteps) all += st;
