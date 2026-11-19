@@ -35,7 +35,31 @@ bool Digits(const std::string& t) {
     return !t.empty() && std::all_of(t.begin(), t.end(), [](char c) { return c >= '0' && c <= '9'; });
 }
 
-// An integer from a JSON number (a float only when whole) or text (decimal, or 0x.. hex, as the encoder reads it).
+}  // namespace
+
+bool NumberTextOf(const std::string& s, int64_t* out, bool* overflow) {
+    if (overflow) *overflow = false;
+    size_t i = 0;
+    while (i < s.size() && (s[i] == ' ' || s[i] == '	')) ++i;
+    size_t j = i;
+    if (j < s.size() && (s[j] == '+' || s[j] == '-')) ++j;
+    const bool hex = j + 1 < s.size() && s[j] == '0' && (s[j + 1] == 'x' || s[j + 1] == 'X');
+    if (i == s.size()) return false;
+    char* end = nullptr;
+    errno = 0;
+    const long long v = std::strtoll(s.c_str() + i, &end, hex ? 16 : 10);
+    if (end == s.c_str() + i || *end) return false;
+    if (errno == ERANGE) {
+        if (overflow) *overflow = true;
+        return false;
+    }
+    *out = v;
+    return true;
+}
+
+namespace {
+
+// An integer from a JSON number (a float only when whole) or text (decimal, or 0x.. hex: NumberTextOf).
 // Bool is not a number here. *overflow: text past 64 bits.
 bool IntegerOf(const Value& v, int64_t* out, bool* overflow = nullptr) {
     if (overflow) *overflow = false;
@@ -54,17 +78,7 @@ bool IntegerOf(const Value& v, int64_t* out, bool* overflow = nullptr) {
         return true;
     }
     if (!v.IsString() || v.AsString().empty()) return false;
-    const std::string& s = v.AsString();
-    char* end = nullptr;
-    errno = 0;
-    long long i = std::strtoll(s.c_str(), &end, 0);
-    if (*end) return false;
-    if (errno == ERANGE) {
-        if (overflow) *overflow = true;
-        return false;
-    }
-    *out = i;
-    return true;
+    return NumberTextOf(v.AsString(), out, overflow);
 }
 
 bool DoubleOf(const Value& v, double* out) {
@@ -105,6 +119,22 @@ bool InRange(const LeafSpec& s, int64_t v, const std::string& shown, std::string
     return true;
 }
 
+// The values a label stands for (exact, or in any case when exact finds none), in option order, distinct.
+std::vector<int64_t> ValuesOf(const LeafSpec& s, const std::string& name, bool anyCase) {
+    std::vector<int64_t> vals;
+    for (const auto& o : s.options) {
+        if (anyCase ? Lower(o.label) != Lower(name) : o.label != name) continue;
+        if (std::find(vals.begin(), vals.end(), o.value) == vals.end()) vals.push_back(o.value);
+    }
+    return vals;
+}
+
+std::string ValueListText(const std::vector<int64_t>& vals) {
+    std::string t;
+    for (size_t i = 0; i < vals.size(); ++i) t += (i == 0 ? "" : i + 1 == vals.size() ? " and " : ", ") + std::to_string(vals[i]);
+    return t;
+}
+
 std::string OptionList(const std::vector<LeafOption>& opts, int bits = 64) {
     std::string list;
     for (const auto& o : opts)
@@ -121,7 +151,7 @@ bool FlagInput(const LeafSpec& s, const Value& in, uint64_t raw, Value* out, std
         if (item.kind() == Value::Kind::Int || (item.IsString() && Digits(item.AsString()))) {
             int64_t n = bits;
             if (item.kind() == Value::Kind::Int) n = item.AsInt();
-            else if (item.AsString().size() <= 3) n = std::strtoll(item.AsString().c_str(), nullptr, 10);
+            else if (item.AsString().size() <= 18) n = std::strtoll(item.AsString().c_str(), nullptr, 10);
             if (n < 0 || n >= bits) {
                 *err = "bit " + JsonOf(item) + " is not in a " + std::to_string(bits) + "-bit value (0 to " + std::to_string(bits - 1) + ")";
                 return false;
@@ -160,6 +190,13 @@ bool FlagInput(const LeafSpec& s, const Value& in, uint64_t raw, Value* out, std
             *err = "no flag named \"" + t + "\" in " + s.from + "; names: " + OptionList(s.options, bits);
             return false;
         }
+        if (m & (m - 1)) {
+            std::string list;
+            for (int b = 0; b < bits; ++b)
+                if ((m >> b) & 1) list += (list.empty() ? "" : ", ") + std::to_string(b);
+            *err = "\"" + t + "\" names several bits in " + s.from + " (" + list + "): give bit numbers";
+            return false;
+        }
         *mask = m;
         return true;
     };
@@ -190,8 +227,9 @@ bool FlagInput(const LeafSpec& s, const Value& in, uint64_t raw, Value* out, std
                    ": give {\"add\":[..],\"remove\":[..]} or a number";
             return false;
         }
+        // A name several bits share does not name a bit: those bits stay unless listed by number.
         for (const auto& o : s.options)
-            if (o.value < bits) raw &= ~(uint64_t{1} << o.value);
+            if (o.value < bits && !SharedLabel(s, o.label)) raw &= ~(uint64_t{1} << o.value);
         for (const Value& item : in.Items()) {
             uint64_t mask = 0;
             if (!maskOf(item, &mask)) return false;
@@ -409,30 +447,42 @@ bool ParseLeafInput(const LeafSpec& s, const Value& in, const uint8_t* cur, size
         bool overflow = false;
         if (in.IsString() && !IntegerOf(in, &v, &overflow) && !overflow) {
             const std::string& name = in.AsString();
-            for (const auto& o : s.options) {
-                if (o.label == name) {
-                    *out = Value::Int(o.value);
+            // A label the options give to several values names none of them: refused, unless the value holds one
+            // of them now (asking for a value's own label changes nothing).
+            std::vector<int64_t> vals = ValuesOf(s, name, false);
+            if (vals.empty()) vals = ValuesOf(s, name, true);
+            if (vals.empty()) {
+                for (const auto& a : s.aliases)
+                    if (Lower(a.first) == Lower(name) && std::find(vals.begin(), vals.end(), a.second) == vals.end()) vals.push_back(a.second);
+            }
+            if (vals.size() > 1) {
+                // The value now: from its bytes (a packed member: its bits), else the traced value.
+                int64_t now = 0;
+                bool known = false;
+                if (cur && curSize >= 1 && curSize <= 8) {
+                    uint64_t raw = 0;
+                    for (size_t i = 0; i < curSize; ++i) raw |= static_cast<uint64_t>(cur[i]) << (8 * i);
+                    int bits = static_cast<int>(curSize) * 8;
+                    if (s.bitWidth) {
+                        raw = (raw >> s.bitLo) & ((uint64_t{1} << s.bitWidth) - 1);
+                        bits = s.bitWidth;
+                    }
+                    now = static_cast<int64_t>(raw);
+                    if (s.isSigned && bits < 64 && ((raw >> (bits - 1)) & 1)) now -= int64_t{1} << bits;
+                    known = true;
+                } else if (s.hasValue && s.value.kind() == Value::Kind::Int) {
+                    known = s.value.ToInt(&now);
+                }
+                if (known && std::find(vals.begin(), vals.end(), now) != vals.end()) {
+                    *out = Value::Int(now);
                     return true;
                 }
+                *err = "\"" + name + "\" is " + ValueListText(vals) + " in " + s.from + ": give the number";
+                return false;
             }
-            const LeafOption* match = nullptr;
-            for (const auto& o : s.options) {
-                if (Lower(o.label) != Lower(name)) continue;
-                if (match && match->value != o.value) {
-                    *err = name + " matches several options here: give the exact case";
-                    return false;
-                }
-                match = &o;
-            }
-            if (match) {
-                *out = Value::Int(match->value);
+            if (vals.size() == 1) {
+                *out = Value::Int(vals[0]);
                 return true;
-            }
-            for (const auto& a : s.aliases) {
-                if (Lower(a.first) == Lower(name)) {
-                    *out = Value::Int(a.second);
-                    return true;
-                }
             }
             *err = "no option \"" + name + "\" in " + s.from + "; options: " + OptionList(s.options) + " (or give a number)";
             return false;
@@ -475,7 +525,18 @@ bool ParseLeafInput(const LeafSpec& s, const Value& in, const uint8_t* cur, size
         return true;
     }
     if (s.kind == "int") {
-        if (s.type == "uint64") return true;  // the encoder reads its text (20 digits do not fit an int64)
+        if (s.type == "uint64") {
+            // The encoder reads text (20 digits do not fit an int64): give it decimal, as every number is read.
+            if (in.IsString()) {
+                const std::string& t = in.AsString();
+                const bool hex = t.size() > 2 && t[0] == '0' && (t[1] == 'x' || t[1] == 'X');
+                char* end = nullptr;
+                errno = 0;
+                const unsigned long long u = std::strtoull(t.c_str(), &end, hex ? 16 : 10);
+                if (!t.empty() && t[0] != '-' && !*end && errno != ERANGE) *out = Value::Str(std::to_string(u));
+            }
+            return true;
+        }
         int64_t v;
         bool overflow = false;
         if (!IntegerOf(in, &v, &overflow)) {
@@ -488,13 +549,24 @@ bool ParseLeafInput(const LeafSpec& s, const Value& in, const uint8_t* cur, size
     }
     if (s.kind == "float") {
         double d;
-        if (!s.hasRange || !DoubleOf(in, &d)) return true;  // "Default", or the encoder says why
+        if (!DoubleOf(in, &d)) return true;  // "Default", or the encoder says why
+        // Every float-based kind alike (float32, div / scaled, color255, rad2deg): no NaN, no infinity.
         if (std::isnan(d) || std::isinf(d)) {
             *err = "not a finite number";
             return false;
         }
+        if (!s.hasRange) return true;
+        if (s.hi >= 1e30) {
+            // A float32 range (scaled by a divisor or not): every value whose float32 rounding is finite is in
+            // range, so FLT_MAX in its shortest spelling ("3.4028235e38") is too. Half an ulp past FLT_MAX rounds
+            // to infinity.
+            const double fmax = static_cast<double>(std::numeric_limits<float>::max());
+            const double edge = (fmax + std::ldexp(1.0, 103)) * (s.hi / fmax);
+            if (std::fabs(d) >= edge) return OutOfRange(s, NumberText(d, false), err);
+            return true;
+        }
         // Stored integers round: half a step past either end still rounds into the range.
-        const double slack = s.width && s.hi < 1e12 ? (s.hi - s.lo) / (std::ldexp(1.0, s.width * 8) - 1) / 2 : 0;
+        const double slack = s.width ? (s.hi - s.lo) / (std::ldexp(1.0, s.width * 8) - 1) / 2 : 0;
         if (d < s.lo - slack || d > s.hi + slack) return OutOfRange(s, NumberText(d, false), err);
         return true;
     }
@@ -517,6 +589,18 @@ bool ParseLeafInput(const LeafSpec& s, const Value& in, const uint8_t* cur, size
     }
     return true;
 }
+
+std::vector<std::string> SharedLabels(const LeafSpec& s) {
+    std::vector<std::string> out;
+    for (size_t i = 0; i < s.options.size(); ++i) {
+        const std::string& l = s.options[i].label;
+        if (std::find(out.begin(), out.end(), l) != out.end()) continue;
+        if (ValuesOf(s, l, false).size() > 1) out.push_back(l);
+    }
+    return out;
+}
+
+bool SharedLabel(const LeafSpec& s, const std::string& label) { return ValuesOf(s, label, false).size() > 1; }
 
 // ---- output -------------------------------------------------------------------------------------------------------
 
@@ -607,6 +691,12 @@ Value SpecJson(const LeafSpec& s, bool full) {
             j.Set(s.kind == "flags" ? "flag_count" : "option_count", Value::Int(static_cast<int64_t>(s.options.size())));
         }
     }
+    if (const std::vector<std::string> shared = SharedLabels(s); !shared.empty()) {
+        // Labels several values share: set refuses them (give the number), add / remove too for flags.
+        Value list = Value::List();
+        for (const auto& l : shared) list.Items().push_back(Value::Str(l));
+        j.Set("ambiguous", std::move(list));
+    }
     if (full && !s.aliases.empty()) {
         Value list = Value::List();
         for (const auto& a : s.aliases) list.Items().push_back(Value::List({Value::Int(a.second), Value::Str(a.first)}));
@@ -676,6 +766,11 @@ std::string SpecText(const LeafSpec& s, bool full) {
         std::string t;
         for (const auto& x : s.targets) t += (t.empty() ? "" : ",") + x;
         line += "  -> " + (t.empty() ? std::string("any") : t);
+    }
+    if (const std::vector<std::string> shared = SharedLabels(s); !shared.empty()) {
+        std::string t;
+        for (const auto& l : shared) t += (t.empty() ? "" : ", ") + l + " (" + ValueListText(ValuesOf(s, l, false)) + ")";
+        line += "\n    ambiguous (give the number): " + t;
     }
     if (!s.editable) line += "\n    read-only: " + s.why;
     if (!s.note.empty()) line += "\n    note: " + s.note;

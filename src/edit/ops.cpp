@@ -18,6 +18,7 @@
 #include <cmath>
 #include <cstring>
 #include <deque>
+#include <limits>
 #include <fstream>
 #include <functional>
 #include <set>
@@ -2561,8 +2562,11 @@ struct Editor::Impl {
         r.id = "cell_crossing";
         r.severity = "error";
         r.remedy = "use move-ref to move it to another cell";
+        // As float32 values, the type the position is stored in: the upper end is the last float below the next
+        // cell's edge (143359.999 is stored as 143360.0 and is in the next cell).
+        const double upper = static_cast<double>(std::nextafter(static_cast<float>((c + 1) * 4096.0), -std::numeric_limits<float>::infinity()));
         r.summary = std::string("stays in its cell ") + GridText(cx, cy) + ": " + NumberText(c * 4096.0, false) + " <= " + (isX ? "x" : "y") +
-                    " < " + NumberText((c + 1) * 4096.0, false) + "; another cell: move-ref";
+                    " <= " + NumberText(upper, false) + "; another cell: move-ref";
         r.check = [this, recPath, isX](const Value& input, std::string* why) {
             double d = 0;
             if (input.kind() == Value::Kind::Int) {
@@ -2614,6 +2618,22 @@ struct Editor::Impl {
         if (op.Find("form")) return Fail("bad_op", "set takes form (one record) or type (every record of it), not both");
         Sig type;
         if (!SigFrom(op.Find("type"), &type)) return Fail("bad_op", "set: type is a record type, four characters (NPC_)");
+        {
+            // A type the catalogue does not know is a typo (npc_ for NPC_), not "no records".
+            const std::string t = SigText(type);
+            bool known = false;
+            for (const std::string& k : e.data_->catalog->Keys()) {
+                if (k.size() > 5 && k.compare(0, 5, t + ".") == 0) {
+                    known = true;
+                    break;
+                }
+            }
+            if (!known) {
+                std::string upper = t;
+                for (char& ch : upper) ch = static_cast<char>(ch >= 'a' && ch <= 'z' ? ch - 32 : ch);
+                return Fail("bad_type", "set: no record type " + t + (upper != t ? " (record types are upper case: " + upper + ")" : std::string()));
+            }
+        }
         const std::string& fieldText = StrOr(op, "field", "");
         FieldPath fp;
         if (!ParseFieldPath(fieldText, &fp)) return Fail("bad_field", "cannot read field path " + fieldText);
@@ -2679,6 +2699,7 @@ struct Editor::Impl {
         }
         res.warnings.resize(firstWarning);
         for (const auto& w : seen) res.warnings.push_back(w.second > 1 ? w.first + " (" + std::to_string(w.second) + " records)" : w.first);
+        if (paths.empty()) Warn("no " + SigText(type) + " record in this plugin: nothing set");
         res.counts["records"] = paths.size();
         res.counts["changed"] = changed;
         res.counts["unchanged"] = unchanged;
@@ -9378,10 +9399,14 @@ bool Editor::DescribeTypeField(const PatternCatalog& catalog, const std::string&
         return false;
     }
     std::string inner = field.substr(4);
+    std::string base = sig;
     if (!inner.empty() && inner[0] == '[') {
-        // An occurrence ("CTDA[2].run_on"): every occurrence reads alike.
+        // An occurrence ("CTDA[2].run_on"): every occurrence reads alike; the field is printed as named.
         size_t close = inner.find(']');
-        if (close != std::string::npos) inner = inner.substr(close + 1);
+        if (close != std::string::npos) {
+            base = sig + inner.substr(0, close + 1);
+            inner = inner.substr(close + 1);
+        }
     }
     if (!inner.empty() && inner[0] == '.') inner = inner.substr(1);
     const std::string want = AnyIndex(inner);
@@ -9396,6 +9421,7 @@ bool Editor::DescribeTypeField(const PatternCatalog& catalog, const std::string&
         if (!want.empty() && !FieldMatches(l.first, want)) continue;
         LeafSpec spec = SpecOfPattern(type, sig, l.first, l.second);
         Impl::AddFieldFacts(type, s, l.first, &spec);
+        spec.field = FieldText(base, l.first);
         leaves.Items().push_back(SpecJson(spec, full));
         lines += "  " + SpecText(spec, full) + "\n";
     }

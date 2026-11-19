@@ -350,12 +350,139 @@ void TestDescribeCellRule() {
     Value v = RunJson(L"describe " + Q(temp / L"World.esp") + L" --form World.esp:000812 --field DATA --json");
     CHECK(OkOf(v));
     const Value* l = LeafOf(v, "DATA.pos_x");
-    CHECK(l && ListJson(*l).find("cell_crossing") != std::string::npos && ListJson(*l).find("4096") != std::string::npos);
+    CHECK(l && ListJson(*l).find("cell_crossing") != std::string::npos && ListJson(*l).find("4095.9998") != std::string::npos);
     l = LeafOf(v, "DATA.pos_z");
     CHECK(l && ListJson(*l).find("cell_crossing") == std::string::npos);
     v = RunJson(L"describe " + Q(temp / L"World.esp") + L" --form World.esp:000817 --field DATA.pos_x --json");
     l = LeafOf(v, "DATA.pos_x");
     CHECK(l && ListJson(*l).find("cell_crossing") == std::string::npos);
+    std::filesystem::remove_all(temp, ec);
+}
+
+// --- review 322 --------------------------------------------------------------------------------------------------
+
+void TestAmbiguousEnumLabel() {
+    // DIAL DATA.subtype (dial_data_subtype): "Custom" is 0, 3 and 14. The label names none of them: refused with the
+    // values, exact case or not; asking for a value's own label changes nothing.
+    const Bytes dial = OneRecord("DIAL", Join({Sub("EDID", Str("Topic")), Sub("DATA", Bytes{0, 0, 14, 0})}));
+    Fixture f(dial);
+    OpResult r = f.ed->Apply(Op(SetOp("Test.esp:000800", "DATA.subtype", "\"Custom\"").c_str()));
+    CHECK(r.ok && !r.changes.empty() && r.changes[0].what == "unchanged");
+    CHECK(f.ed->Apply(Op(SetOp("Test.esp:000800", "DATA.subtype", "\"custom\"").c_str())).ok);
+    CHECK(BytesOf(f.Out(), 0x01000800, "DATA") == (Bytes{0, 0, 14, 0}));
+    CHECK(f.ed->Apply(Op(SetOp("Test.esp:000800", "DATA.subtype", "\"Rumors\"").c_str())).ok);
+    const Bytes before = f.Out();
+    for (const char* v : {"\"Custom\"", "\"custom\""}) {
+        r = f.ed->Apply(Op(SetOp("Test.esp:000800", "DATA.subtype", v).c_str()));
+        CHECK(!r.ok && r.code == "bad_value");
+        CHECK(r.message.find("0, 3 and 14") != std::string::npos && r.message.find("give the number") != std::string::npos);
+        CHECK(r.message.find("exact case") == std::string::npos);
+    }
+    CHECK(Same(f.Out(), before));
+    CHECK(f.ed->Apply(Op(SetOp("Test.esp:000800", "DATA.subtype", "14").c_str())).ok);
+    CHECK(BytesOf(f.Out(), 0x01000800, "DATA") == (Bytes{0, 0, 14, 0}));
+
+    // describe marks the label.
+    auto temp = TestTemp() / L"skqeedit_ambiguous";
+    std::error_code ec;
+    std::filesystem::remove_all(temp, ec);
+    std::filesystem::create_directories(temp);
+    WriteBytes(temp / L"Dial.esp", dial);
+    Value v = RunJson(L"describe " + Q(temp / L"Dial.esp") + L" --form Dial.esp:000800 --field DATA.subtype --json");
+    const Value* l = LeafOf(v, "DATA.subtype");
+    CHECK(l && ListJson(*l).find("\"ambiguous\":[\"Custom\"]") != std::string::npos);
+    std::string text = RunSkqeedit(L"describe --type DIAL --field DATA.subtype");
+    CHECK(text.find("ambiguous (give the number): Custom (0, 3 and 14)") != std::string::npos);
+    std::filesystem::remove_all(temp, ec);
+}
+
+void TestFloatEdges() {
+    // float32: text that rounds to FLT_MAX is in range (its shortest spelling, the 9-digit one, negatives); the
+    // printed bound reads back in range; NaN / infinity are refused on every float-based kind.
+    const Bytes spel = OneRecord("SPEL", Join({Sub("EDID", Str("Spell")), Sub("SPIT", SpitBytes(0))}));
+    Fixture s(spel);
+    const uint32_t fmaxBits = 0x7F7FFFFFu;
+    for (const char* v : {"\"3.4028235e38\"", "\"3.40282347e+38\"", "3.4028235e38"}) {
+        CHECK(s.ed->Apply(Op(SetOp("Test.esp:000800", "SPIT.charge_time", v).c_str())).ok);
+        CHECK(U32At(BytesOf(s.Out(), 0x01000800, "SPIT"), 12) == fmaxBits);
+    }
+    CHECK(s.ed->Apply(Op(SetOp("Test.esp:000800", "SPIT.charge_time", "\"-3.4028235e38\"").c_str())).ok);
+    CHECK(U32At(BytesOf(s.Out(), 0x01000800, "SPIT"), 12) == (fmaxBits | 0x80000000u));
+    OpResult r = s.ed->Apply(Op(SetOp("Test.esp:000800", "SPIT.charge_time", "\"3.4028236e38\"").c_str()));
+    CHECK(!r.ok && r.code == "bad_value" && r.message.find("takes -3.4028235e+38 to 3.4028235e+38") != std::string::npos);
+    CHECK(s.ed->Apply(Op(SetOp("Test.esp:000800", "SPIT.charge_time", "\"3.4028235e+38\"").c_str())).ok);
+    for (const char* v : {"\"nan\"", "\"inf\"", "\"-Infinity\""}) {
+        r = s.ed->Apply(Op(SetOp("Test.esp:000800", "SPIT.charge_time", v).c_str()));
+        CHECK(!r.ok && r.code == "bad_value" && r.message.find("not a finite number") != std::string::npos);
+    }
+    // float_color255 (NPC_ QNAM): no range, same refusal.
+    const Bytes npc = OneOf("NPC_", {{"EDID", Str("N")}, {"QNAM", Join({F32Bytes(0.5f), F32Bytes(0.5f), F32Bytes(0.5f)})}});
+    Fixture n(npc);
+    for (const char* v : {"\"inf\"", "\"nan\""}) {
+        r = n.ed->Apply(Op(SetOp("Test.esp:000800", "QNAM.Red", v).c_str()));
+        CHECK(!r.ok && r.code == "bad_value" && r.message.find("not a finite number") != std::string::npos);
+    }
+    CHECK(Same(n.Out(), npc));
+}
+
+void TestSharedFlagName() {
+    // PACK PKDT.general_flags (pack_pkdt_general) names 16 bits "Unused": add / remove by that name is refused
+    // (give bit numbers); a list replacing the named bits leaves them as they are.
+    const Bytes pkdt = Join({U32Bytes(0x2 | 0x4), Bytes{18, 0, 2, 0x41}, Bytes{0, 0}, Bytes{0, 0}});
+    const Bytes pack = OneOf("PACK", {{"EDID", Str("P")}, {"PKDT", pkdt}});
+    Fixture f(pack);
+    auto flags = [&]() { return U32At(BytesOf(f.Out(), 0x01000800, "PKDT"), 0); };
+    for (const char* v : {R"({"remove":["Unused"]})", R"({"add":["unused"]})"}) {
+        OpResult r = f.ed->Apply(Op(SetOp("Test.esp:000800", "PKDT.general_flags", v).c_str()));
+        CHECK(!r.ok && r.code == "bad_value" && r.message.find("several bits") != std::string::npos &&
+              r.message.find("give bit numbers") != std::string::npos);
+    }
+    CHECK(Same(f.Out(), pack));
+    CHECK(f.ed->Apply(Op(SetOp("Test.esp:000800", "PKDT.general_flags", R"(["Offers Services"])").c_str())).ok);
+    CHECK(flags() == (0x1u | 0x2u));  // Must Complete (2) cleared, Unused bit 1 kept
+    CHECK(f.ed->Apply(Op(SetOp("Test.esp:000800", "PKDT.general_flags", R"({"remove":[1]})").c_str())).ok);
+    CHECK(flags() == 0x1u);
+}
+
+void TestDecimalText() {
+    // Numeric text is decimal, or hex after 0x, for a whole value and a flag item alike: "010" is ten.
+    Fixture f(FlagPlugin());
+    CHECK(f.ed->Apply(Op(SetOp("Test.esp:000800", "ACBS.Level", "\"010\"").c_str())).ok);
+    CHECK(f.ed->Apply(Op(SetOp("Test.esp:000800", "ACBS.Level", "\"0x10\"").c_str())).ok);
+    OpResult r = f.ed->Apply(Op(SetOp("Test.esp:000800", "ACBS.Level", "\"010\"").c_str()));
+    CHECK(r.ok && !r.changes.empty() && r.changes[0].after == "10");
+    CHECK(f.ed->Apply(Op(SetOp("Test.esp:000800", "ACBS.flags", "\"010\"").c_str())).ok);
+    CHECK(FlagsOf(f, 0x01000800) == 10u);
+    CHECK(f.ed->Apply(Op(SetOp("Test.esp:000800", "ACBS.flags", R"({"add":["010"]})").c_str())).ok);
+    CHECK(FlagsOf(f, 0x01000800) == (10u | 0x400u));
+}
+
+void TestBulkTypeChecks() {
+    // set --type: a type the catalogue does not know is refused (npc_ for NPC_); a known type with no record (ARMO)
+    // warns.
+    Fixture f(FlagPlugin());
+    const Bytes before = f.Out();
+    OpResult r = f.ed->Apply(Op(R"({"op":"set","type":"npc_","field":"ACBS.flags","value":{"add":[3]}})"));
+    CHECK(!r.ok && r.code == "bad_type" && r.message.find("NPC_") != std::string::npos);
+    r = f.ed->Apply(Op(R"({"op":"set","type":"ARMO","field":"DNAM","value":9})"));
+    CHECK(r.ok);
+    bool warned = false;
+    for (const auto& w : r.warnings) warned = warned || w.find("no ARMO record") != std::string::npos;
+    CHECK(warned);
+    CHECK(Same(f.Out(), before));
+}
+
+void TestDescribeEdges() {
+    // The crossing rule's upper end is the last float32 below the next cell; describe --type keeps an occurrence.
+    auto temp = TestTemp() / L"skqeedit_describe_edges";
+    std::error_code ec;
+    std::filesystem::remove_all(temp, ec);
+    std::filesystem::create_directories(temp);
+    WriteBytes(temp / L"World.esp", CrossingPlugin());
+    std::string text = RunSkqeedit(L"describe " + Q(temp / L"World.esp") + L" --form World.esp:000812 --field DATA.pos_x");
+    CHECK(text.find("0.0 <= x <= 4095.9998") != std::string::npos);
+    text = RunSkqeedit(L"describe --type QUST --field CTDA[2].run_on");
+    CHECK(text.find("CTDA[2].run_on") != std::string::npos);
     std::filesystem::remove_all(temp, ec);
 }
 
@@ -367,4 +494,10 @@ void RunFieldModelTests() {
     TestDescribeCli();
     TestCellCrossing();
     TestDescribeCellRule();
+    TestAmbiguousEnumLabel();
+    TestFloatEdges();
+    TestSharedFlagName();
+    TestDecimalText();
+    TestBulkTypeChecks();
+    TestDescribeEdges();
 }

@@ -93,6 +93,14 @@ LeafSpec SpecOfPattern(const std::string& rt, const std::string& sig, const std:
 //   others: as given ("raw:<hex>" always)
 bool ParseLeafInput(const LeafSpec& spec, const Value& in, const uint8_t* cur, size_t curSize, Value* out, std::string* err);
 
+// Numeric text as every value reads it: decimal, or hex after 0x ("010" is ten, never octal); a sign and leading
+// blanks allowed. *overflow: past 64 bits.
+bool NumberTextOf(const std::string& text, int64_t* out, bool* overflow = nullptr);
+
+// Option (or flag) labels that stand for several values / bits: set refuses them by name.
+std::vector<std::string> SharedLabels(const LeafSpec& spec);
+bool SharedLabel(const LeafSpec& spec, const std::string& label);
+
 // A number as describe and messages print it: integers without a fraction, others shortest-exact.
 std::string NumberText(double v, bool integral);
 

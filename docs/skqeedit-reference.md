@@ -25,7 +25,7 @@ skqeedit ops                                                       every op with
 
 | op | required | what it does |
 |---|---|---|
-| `set` | `form` or `type`, `field`, `value` or `raw` | one value (`DATA.damage`), several (`"value":{...}`), or a whole subrecord's bytes; `type` in place of `form`: every record of that type |
+| `set` | `form` or `type`, `field`, `value` or `raw` | one value (`DATA.damage`), several (`"value":{...}`), or a whole subrecord's bytes; `type` in place of `form`: every record of that type (an unknown type such as `npc_` is `bad_type`; none in the plugin is a warning) |
 | `add-sub` | `form`, `sig`, `value` or `raw` | a new subrecord, placed where the Creation Kit writes it |
 | `remove-sub` | `form`, `sig` | a subrecord (`occurrence` for one of several); list counts follow |
 | `move-sub` | `form`, `sig`, `occurrence`, `to` | reorder subrecords of one signature |
@@ -61,10 +61,10 @@ enumeration or a flag list take exactly the same inputs; only the names and the 
 
 | kind | takes | refused (`bad_value`) |
 |---|---|---|
-| `enum` | a label in any case (`"Concentration"`, `"concentration"`), an earlier name the catalogue keeps as an alias, or the number (`2`, `"2"`) | an unknown label (the message lists every option with its number); a number past the field's width (the message states the range); flag forms |
-| `flags` | `{"add":[..],"remove":[..]}`, or a list that replaces the named bits (`["Female","Unique"]`); items are names in any case, bit numbers (`2`, `"2"`; 0 is the lowest) or `"0x.."` masks; or the whole number. Bits no name covers stay unless an item names them | an unknown name (the message lists the names with their bits); a bit or mask past the width |
-| `int` | a number (`9`, `"9"`, `"0x1F"`); also `{"add","remove"}` with bit numbers or masks | out of range: `70000 is out of range: uint16 takes 0 to 65535`; `true` / `false` |
-| `float` | a number, or text parsed exactly (`"1.5"`); `"Default"` where the field has a default | out of the type's range (float32: about +-3.4e38; `*_div100` and scaled types: their shown range) |
+| `enum` | a label in any case (`"Concentration"`, `"concentration"`), an earlier name the catalogue keeps as an alias, or the number (`2`, `"2"`) | an unknown label (the message lists every option with its number); a label several values share (DIAL `DATA.subtype` "Custom" is 0, 3 and 14: give the number; `describe` lists such labels as `ambiguous`), unless the value holds one of them now (then unchanged); a number past the field's width (the message states the range); flag forms |
+| `flags` | `{"add":[..],"remove":[..]}`, or a list that replaces the named bits (`["Female","Unique"]`); items are names in any case, bit numbers (`2`, `"2"`; 0 is the lowest) or `"0x.."` masks; or the whole number. Bits no name covers stay unless an item names them, and so do bits whose name several bits share ("Unused") | an unknown name (the message lists the names with their bits); a name several bits share (give bit numbers); a bit or mask past the width |
+| `int` | a number (`9`, `"9"`, `"0x1F"`); also `{"add","remove"}` with bit numbers or masks. Text is decimal, or hex after `0x`: `"010"` is ten (never octal), as a whole value and as a bit number | out of range: `70000 is out of range: uint16 takes 0 to 65535`; `true` / `false` |
+| `float` | a number, or text parsed exactly (`"1.5"`); `"Default"` where the field has a default. float32: any value whose float32 rounding is finite, so `"3.4028235e38"` (FLT_MAX) is in range | NaN and infinity on every float-based kind (float32, div / scaled, color 0-255, radians shown as degrees); out of the type's range (`*_div100` and scaled types: their shown range) |
 | `bool` | `true` / `false`, `"true"` / `"false"` in any case, `1` / `0` | another number is written only with `force` (it is what a byte the game reads as true can hold) |
 | `formid` | `Owner.esm:XXXXXX`; `""` or `0` for none | a form of the wrong record type (`wrong_type`), an owner that is no master |
 | `string` / `lstring` | text (UTF-8); a localized plugin's text field takes text (a string table entry) or a string ID | |
