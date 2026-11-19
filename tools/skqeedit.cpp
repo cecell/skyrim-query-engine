@@ -1726,16 +1726,128 @@ int CmdTree(const std::vector<std::wstring>& args) {
     return 0;
 }
 
+std::string JsonText(const std::string& v) {
+    std::string q;
+    skqe::WriteJson(skqe::Value::Str(v), &q);
+    return q;
+}
+
+// The validation rules next to the exe, placed on the catalog. False (with *err) when the file is missing or broken.
+bool LoadRules(const skqe::PatternCatalog& cat, skqe::edit::RuleSet* rules, std::string* err) {
+    std::string text;
+    if (!ReadFileText(ExeFolder() + L"validation_rules.csv", &text)) {
+        *err = "validation_rules.csv is not next to skqeedit.exe";
+        return false;
+    }
+    if (!rules->Load(text, err)) {
+        *err = "validation_rules.csv: " + *err;
+        return false;
+    }
+    rules->Bind(cat);
+    return true;
+}
+
+// skqeedit rules: the validation rules, how each is checked, and where it is placed.
+int CmdRules(const std::vector<std::wstring>& args) {
+    bool json = false, all = false;
+    for (const auto& a : args) {
+        if (a == L"--json") json = true;
+        else if (a == L"--all") all = true;
+        else {
+            fprintf(stderr, "usage: skqeedit rules [--all] [--json]\n");
+            return 2;
+        }
+    }
+    skqe::PatternCatalog cat;
+    std::string text, err;
+    if (!ReadFileText(ExeFolder() + L"patterns.json", &text) || !cat.Load(text, &err)) {
+        fprintf(stderr, "data files: %s\n", err.c_str());
+        return 2;
+    }
+    skqe::edit::RuleSet rules;
+    if (!LoadRules(cat, &rules, &err)) {
+        fprintf(stderr, "%s\n", err.c_str());
+        return 2;
+    }
+    // Per rule: placed keys / keys, and the reasons a key is not placed.
+    std::map<std::string, std::pair<size_t, size_t>> placed;
+    std::map<std::string, std::string> notPlaced;
+    std::set<std::string> byIdOf;
+    for (const auto& c : rules.Coverage()) {
+        auto& pc = placed[c.rule];
+        ++pc.second;
+        if (c.status == "placed" || c.status == "code") ++pc.first;
+        if (c.status == "placed" && !c.detail.empty()) byIdOf.insert(c.rule);
+        else if (c.status == "not placed" && notPlaced[c.rule].empty()) notPlaced[c.rule] = c.key + ": " + c.detail;
+    }
+    std::map<std::string, size_t> byStatus;
+    std::string out = json ? "[" : "";
+    bool first = true;
+    for (const auto& r : rules.rules()) {
+        const auto& pc = placed[r.id];
+        std::string status = r.status;
+        if (r.status != "off" && pc.first == 0) status = "not placed";
+        else if (r.status == "expr" && pc.first < pc.second) status = "expr (partly placed)";
+        else if (r.status == "expr" && byIdOf.count(r.id)) status = "expr (by member id)";
+        ++byStatus[status];
+        if (json) {
+            std::string why = r.status == "off" ? r.skip : notPlaced[r.id];
+            out += std::string(first ? "" : ",") + "{\"rule\":" + JsonText(r.id) + ",\"severity\":" + JsonText(r.severity) +
+                   ",\"kind\":" + JsonText(r.kind) + ",\"status\":" + JsonText(status) +
+                   ",\"keys\":" + std::to_string(pc.second) + ",\"placed\":" + std::to_string(pc.first) +
+                   ",\"expect\":" + JsonText(r.expect) + ",\"why\":" + JsonText(why) + "}";
+            first = false;
+        } else if (all || status != "expr") {
+            std::string why = r.status == "off" ? r.skip : notPlaced[r.id];
+            char line[256];
+            snprintf(line, sizeof(line), "%-14s %-8s %-17s %-22s %zu/%zu  ", r.id.c_str(), r.severity.c_str(), r.kind.c_str(), status.c_str(),
+                     pc.first, pc.second);
+            out += line + (why.empty() ? r.expect : why) + "\n";
+        }
+    }
+    if (json) {
+        puts((out + "]").c_str());
+        return 0;
+    }
+    fputs(out.c_str(), stdout);
+    printf("rules: %zu", rules.rules().size());
+    for (const auto& [st, n] : byStatus) printf("   %s %zu", st.c_str(), n);
+    printf("\n");
+    return 0;
+}
+
 // skqeedit check: scan and advise; --fix runs the fixes into --out.
 int CmdCheck(const std::vector<std::wstring>& args) {
     std::vector<std::wstring> files;
     std::wstring csvPath, out;
     CheckOptions copt;
-    bool json = false, summary = false, fix = false, overwrite = false, dryRun = false;
+    bool json = false, summary = false, fix = false, overwrite = false, dryRun = false, validate = true;
     std::set<std::string> codes;
+    std::vector<std::string> onlyRules;
+    auto split = [](const std::string& list, std::vector<std::string>* out) {
+        size_t p = 0;
+        while (p <= list.size()) {
+            size_t c = list.find(',', p);
+            if (c == std::string::npos) c = list.size();
+            if (c > p) out->push_back(list.substr(p, c - p));
+            p = c + 1;
+        }
+    };
     for (size_t i = 0; i < args.size(); ++i) {
         const std::wstring& a = args[i];
         if (a == L"--data" && i + 1 < args.size()) copt.data = args[++i];
+        else if (a == L"--no-validation") validate = false;
+        else if (a == L"--validation" && i + 1 < args.size()) {
+            std::wstring v = args[++i];
+            if (v == L"off") validate = false;
+            else if (v == L"error") copt.validation.lowest = 0;
+            else if (v == L"warning") copt.validation.lowest = 1;
+            else if (v == L"info") copt.validation.lowest = 2;
+            else {
+                fprintf(stderr, "--validation takes error, warning, info or off\n");
+                return 2;
+            }
+        } else if (a == L"--rule" && i + 1 < args.size()) split(Narrow(args[++i]), &onlyRules);
         else if (a == L"--csv" && i + 1 < args.size()) csvPath = args[++i];
         else if (a == L"--out" && i + 1 < args.size()) out = args[++i];
         else if (a == L"--json") json = true;
@@ -1761,6 +1873,7 @@ int CmdCheck(const std::vector<std::wstring>& args) {
     if (files.empty() || (fix && (files.size() != 1 || (out.empty() && !dryRun)))) {
         fprintf(stderr,
                 "usage: skqeedit check <plugin|folder>... [--data <folder>] [--json] [--csv out.csv] [--summary]\n"
+                "       [--validation error|warning|info|off] [--no-validation] [--rule ID,PREFIX*,..]\n"
                 "       skqeedit check <plugin> --fix [CODE,..] (--out <file> | --dry-run) [--overwrite] [--data <folder>]\n");
         return 2;
     }
@@ -1777,13 +1890,33 @@ int CmdCheck(const std::vector<std::wstring>& args) {
         fprintf(stderr, "data files: %s\n", err.c_str());
         return 2;
     }
+    skqe::edit::RuleSet rules;
+    if (validate) {
+        if (!LoadRules(cat, &rules, &err)) {
+            fprintf(stderr, "validation is off: %s\n", err.c_str());
+        } else {
+            copt.validation.rules = &rules;
+            copt.validation.only = onlyRules;
+            std::string unknown;
+            for (const auto& o : onlyRules) {
+                bool hit = false;
+                for (const auto& r : rules.rules())
+                    hit = hit || r.id == o || (!o.empty() && o.back() == '*' && r.id.compare(0, o.size() - 1, o, 0, o.size() - 1) == 0);
+                if (!hit) unknown += (unknown.empty() ? "" : ", ") + o;
+            }
+            if (!unknown.empty()) {
+                fprintf(stderr, "--rule: no rule has the id(s) %s\n", unknown.c_str());
+                return 2;
+            }
+        }
+    }
     FILE* csv = nullptr;
     if (!csvPath.empty()) {
         if (_wfopen_s(&csv, csvPath.c_str(), L"wb") != 0 || !csv) {
             fprintf(stderr, "cannot write %ls\n", csvPath.c_str());
             return 2;
         }
-        fputs("plugin,severity,code,form,type,field,what,game,fix\n", csv);
+        fputs("plugin,severity,code,form,type,field,what,game,fix,value\n", csv);
     }
     std::map<std::string, std::pair<size_t, size_t>> perCode;  // code -> findings, plugins
     std::map<std::string, std::string> severityOf;
@@ -1801,13 +1934,13 @@ int CmdCheck(const std::vector<std::wstring>& args) {
             if (seen.insert(f.code).second) ++pc.second;
             severityOf[f.code] = f.severity;
             if (csv) {
-                fprintf(csv, "%s,%s,%s,%s,%s,%s,%s,%s,%s\n", CsvField(rep.plugin).c_str(), f.severity.c_str(), f.code.c_str(),
+                fprintf(csv, "%s,%s,%s,%s,%s,%s,%s,%s,%s,%s\n", CsvField(rep.plugin).c_str(), f.severity.c_str(), f.code.c_str(),
                         CsvField(f.form).c_str(), CsvField(f.type).c_str(), CsvField(f.field).c_str(), CsvField(f.what).c_str(),
-                        CsvField(f.game).c_str(), CsvField(f.fix).c_str());
+                        CsvField(f.game).c_str(), CsvField(f.fix).c_str(), CsvField(f.value).c_str());
             }
         }
         for (const auto& k : rep.skipped)
-            if (csv) fprintf(csv, "%s,skipped,,,,,%s,,\n", CsvField(rep.plugin).c_str(), CsvField(k).c_str());
+            if (csv) fprintf(csv, "%s,skipped,,,,,%s,,,\n", CsvField(rep.plugin).c_str(), CsvField(k).c_str());
         if (rep.findings.empty()) ++clean;
         if (err1) ++withErrors;
         anyError = anyError || err1;
@@ -1928,6 +2061,18 @@ was not asked to change as it was.
       fix if there is one. --data names the masters' folder (default: the
       plugin's own). --json: one JSON object per plugin. --summary: counts per
       code over all plugins. Exit code 1 when any plugin has an error.
+      The validation layer also judges each value against the rules in
+      validation_rules.csv (next to the exe): a finding per value a rule
+      rejects, its code the rule id, its severity the rule's (error, warning,
+      info), with the value, what a valid one is and why it matters in the
+      Creation Kit or the game. A rule on a FormID's target reads the masters'
+      files (--data). --validation error|warning|info|off: the lowest
+      severity reported (default warning: errors and warnings);
+      --no-validation: off. --rule ID,PREFIX*,..: only those rules.
+  skqeedit rules [--all] [--json]
+      The validation rules: how each is checked (an expression, in code, or
+      not, and why), and the fields it is placed on. Without --all only the
+      rules that are not plain expressions are listed, then the counts.
   skqeedit check <plugin> --fix [CODE,..] (--out <file> | --dry-run) [--overwrite]
       Runs the fixes of the findings (the errors, or those codes of any
       severity), each listed with its before and after, saves to --out and
@@ -2140,6 +2285,7 @@ int wmain(int argc, wchar_t** argv) {
     if (cmd == L"tree") return CmdTree(args);
     if (cmd == L"list-dependents") return CmdListDependents(args);
     if (cmd == L"check") return CmdCheck(args);
+    if (cmd == L"rules") return CmdRules(args);
     if (cmd == L"new-plugin") return CmdNewPlugin(args);
     if (cmd == L"placement-proof") return CmdPlacementProof(args);
     if (cmd == L"ops") {

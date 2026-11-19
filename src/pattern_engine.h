@@ -14,6 +14,7 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "pattern_value.h"
@@ -95,6 +96,32 @@ struct TraceLeaf {
 // end of the pattern belong to no leaf.
 Value TraceSubrecord(const Pattern& pattern, const uint8_t* data, size_t size, const DecodeContext& ctx,
                      std::vector<TraceLeaf>* leaves);
+
+// The validation layer's view of a pattern. A catalog path names nodes by the pattern's own structure:
+// "[3]/default/repeat/seq[1]/case*" (seq items by index; union arms by name: default, caseN, case* = every
+// case, case(a|b) those cases; repeat and opt by name; "#count" a list's element count). `id` names a member below where the path
+// ends (or an "as" name). Without a path or id: a list's elements, or with `whole` the subrecord's value.
+struct PathTarget {
+    const Pattern* node = nullptr;
+    bool count = false;  // the number of elements of the list `node`
+};
+// A path that no longer fits the pattern falls back to the member `id` names when one member has it (any
+// number for a path through union arms); *byId says so.
+std::vector<PathTarget> ResolvePatternPath(const Pattern& root, const std::string& path, const std::string& id, bool whole,
+                                           bool* byId = nullptr);
+
+// One value a wanted node decoded, as stored: the number behind an enum, flags or a FormID (formId set), a
+// bool as 0 / 1, a "Default" float as the largest float; a structure as DecodeSubrecord gives it.
+struct NodeHit {
+    const Pattern* node = nullptr;
+    Value value;
+    bool formId = false;
+    bool f32 = false;  // a float32 leaf (compare as the decimal the Creation Kit shows)
+};
+// DecodeSubrecord that also reports, in decode order, every value one of `want`'s nodes decodes (a list's
+// element node once per element; only the union arm the data selects).
+Value CollectSubrecord(const Pattern& pattern, const uint8_t* data, size_t size, const DecodeContext& ctx,
+                       const std::unordered_set<const Pattern*>& want, std::vector<NodeHit>* hits);
 
 // What a decoded value cannot say, recorded per field when a database is built
 // for rebuilding (build-db --with rebuild) and used by EncodeSubrecord. `ordinal`

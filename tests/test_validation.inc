@@ -1,0 +1,331 @@
+// The validation layer of skqeedit check: the expression language, rule placement on the catalog, one failing and
+// one passing input per rule kind (with the shipped rules), the code rules, filters, and a light master's targets.
+
+namespace validation_tests {
+
+RuleSet& ShippedRules() {
+    static RuleSet rules;
+    static bool loaded = false;
+    if (!loaded) {
+        std::ifstream f(g_testDataDir + L"validation_rules.csv", std::ios::binary);
+        std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        std::string err;
+        CHECK(rules.Load(text, &err));
+        rules.Bind(g_catalog);
+        loaded = true;
+    }
+    return rules;
+}
+
+// The plugin checked with only the rules in `only` (all severities).
+CheckReport Validate(const Bytes& file, std::vector<std::string> only, const char* name = "Test.esp", const std::wstring& data = L"") {
+    CheckOptions o;
+    o.data = data;
+    o.validation.rules = &ShippedRules();
+    o.validation.lowest = 2;
+    o.validation.only = std::move(only);
+    return CheckBytes(file.data(), file.size(), name, g_data, o);
+}
+
+size_t Rule(const CheckReport& r, const char* id) { return CountCode(r, id); }
+
+bool Eval(const char* expr, double v) {
+    bool ok = false;
+    std::string why = EvaluateForTest(expr, v, &ok);
+    if (!why.empty()) printf("  eval %s: %s\n", expr, why.c_str());
+    return why.empty() && ok;
+}
+
+void TestExpressions() {
+    // Chained comparisons, sets, Python precedence of & against ==, ~, ternaries, None, floats, int(), // and %.
+    CHECK(Eval("0 <= v <= 3", 3) && !Eval("0 <= v <= 3", 4) && !Eval("0 <= v <= 3", -1));
+    CHECK(Eval("v in {0, 1, 2}", 2) && !Eval("v in {0, 1, 2}", 5) && Eval("v not in (7, 8)", 5));
+    CHECK(Eval("v & ~0x3F == 0", 0x20) && !Eval("v & ~0x3F == 0", 0x40));
+    CHECK(Eval("(v & 0x03) != 0x03", 1) && !Eval("(v & 0x03) != 0x03", 3));
+    CHECK(Eval("v == 3.4028234663852886e+38 or -1 <= v <= 1", 3.4028234663852886e+38));
+    CHECK(Eval("v is not None", 0) && !Eval("v is None", 0));
+    CHECK(Eval("v == (2 if v > 1 else 0)", 2) && Eval("v == (2 if v > 1 else 0)", 0));
+    CHECK(Eval("v % 1 == 0", 4) && !Eval("v % 1 == 0", 4.5) && Eval("v == int(v)", -7));
+    CHECK(Eval("v // 2 == 2", 5) && Eval("-7 // 2 == -4", 0) && Eval("-7 % 2 == 1", 0));
+    CHECK(Eval("v >> 8 == 0", 255) && !Eval("v >> 8 == 0", 256) && Eval("2 ** 3 == 8", 0));
+    CHECK(Eval("isfinite(v)", 1.5) && Eval("abs(v) == 2", -2) && Eval("round(v) == 2", 2.4));
+    CHECK(Eval("[31, 28, 31][1] == 28", 0) && Eval("'bAbc'[:1] != 'b' or v in (0, 1)", 1) && !Eval("'bAbc'[:1] != 'b' or v in (0, 1)", 2));
+    CHECK(Eval("(v or 4) & 4", 0) && Eval("not (v & 1)", 2));
+    // What the language does not have is refused when the file is read, not guessed.
+    bool ok = false;
+    CHECK(!EvaluateForTest("v is the id of an alias", 1, &ok).empty());
+    CHECK(!EvaluateForTest("<prose>", 1, &ok).empty());
+    CHECK(!EvaluateForTest("{1: 'a'}.get(v)", 1, &ok).empty());
+    // A record's fields are not there for a bare expression: not judged rather than false.
+    CHECK(EvaluateForTest("f('DATA') == 1", 1, &ok).find("unjudged") == 0);
+}
+
+void TestRuleFile() {
+    RuleSet& rules = ShippedRules();
+    CHECK(rules.rules().size() >= 1240);
+    // Every rule is checked (an expression placed on the catalog, or in code) or says why not.
+    size_t notPlaced = 0, code = 0, off = 0;
+    for (const auto& c : rules.Coverage()) {
+        notPlaced += c.status == "not placed";
+        code += c.status == "code";
+        off += c.status == "off";
+    }
+    CHECK(notPlaced == 0);
+    CHECK(code > 0 && off > 0);
+    for (const auto& r : rules.rules()) {
+        if (r.status == "expr") CHECK(r.expr != nullptr);
+        if (r.status == "off") CHECK(!r.skip.empty());
+        CHECK(!r.expect.empty() || r.status == "off");
+        CHECK(r.severity == "error" || r.severity == "warning" || r.severity == "info");
+    }
+    // Severities from the live Creation Kit tests are the file's.
+    CHECK(rules.Find("A-ADDN-001") && rules.Find("A-ADDN-001")->severity == "warning");
+    CHECK(rules.Find("G-MGEF-001") && rules.Find("G-MGEF-001")->severity == "info");
+    CHECK(rules.Find("T-WEAP-001") && rules.Find("T-WEAP-001")->severity == "warning");
+    // A rule file is refused when it is not one; a severity must be one of the three.
+    RuleSet bad;
+    std::string err;
+    CHECK(!bad.Load("a,b,c\n1,2,3\n", &err));
+    CHECK(!bad.Load("rule_id,severity,kind,status,keys,path,id,rule\nX-1,fatal,enum,expr,GLOB.FNAM,,,v == 1\n", &err) &&
+          err.find("severity") != std::string::npos);
+    // A rule's severity is data: the same rule edited to info is reported as info.
+    RuleSet edited;
+    CHECK(edited.Load("rule_id,severity,kind,status,keys,path,id,rule,expect\nX-LVLD,info,ck_range,expr,LVLI.LVLD,,,0 <= v <= 100,it must be 0 to 100\n", &err));
+    edited.Bind(g_catalog);
+    CheckOptions o;
+    o.validation.rules = &edited;
+    o.validation.lowest = 2;
+    Bytes file = PluginWith(0, 0x900, Group(Label("LVLI"), 0, Rec("LVLI", 0, 0x01000800, Join({Sub("EDID", Str("L")), Sub("LVLD", Bytes{150})}))));
+    CheckReport r = CheckBytes(file.data(), file.size(), "Test.esp", g_data, o);
+    CHECK(Rule(r, "X-LVLD") == 1 && FirstOf(r, "X-LVLD")->severity == "info" && FirstOf(r, "X-LVLD")->value == "150");
+    o.validation.lowest = 1;  // the default: errors and warnings
+    r = CheckBytes(file.data(), file.size(), "Test.esp", g_data, o);
+    CHECK(Rule(r, "X-LVLD") == 0);
+}
+
+Bytes Lvli(uint32_t id, const Bytes& body) { return Rec("LVLI", 0, id, Join({Sub("EDID", Str("List")), body})); }
+
+void TestKinds() {
+    // ck_range: chance none 0..100.
+    auto lvld = [](uint8_t v) { return PluginWith(0, 0x900, Group(Label("LVLI"), 0, Lvli(0x01000800, Sub("LVLD", Bytes{v})))); };
+    CheckReport r = Validate(lvld(150), {"C-LVLI-002"});
+    CHECK(Rule(r, "C-LVLI-002") == 1);
+    if (const Finding* f = FirstOf(r, "C-LVLI-002")) {
+        CHECK(f->severity == "warning" && f->form == "Test.esp:000800" && f->type == "LVLI" && f->field == "LVLD" && f->value == "150");
+        CHECK(f->what.find("150") != std::string::npos && f->what.find("from 0 to 100") != std::string::npos);
+        CHECK(f->game.find("Creation Kit") != std::string::npos && f->fix.empty());
+    }
+    CHECK(Rule(Validate(lvld(50), {"C-LVLI-002"}), "C-LVLI-002") == 0);
+
+    // enum: a global's type is s, f or l.
+    auto glob = [](uint8_t type, float value) {
+        return PluginWith(0, 0x900, Group(Label("GLOB"), 0, Rec("GLOB", 0, 0x01000800, Join({Sub("EDID", Str("G")), Sub("FNAM", Bytes{type}), Sub("FLTV", F32Bytes(value))}))));
+    };
+    CHECK(Rule(Validate(glob('x', 1), {"B-GLOB-001"}), "B-GLOB-001") == 1);
+    CHECK(Rule(Validate(glob('s', 1), {"B-GLOB-001"}), "B-GLOB-001") == 0);
+    // cross_field: a short global holds a whole number (f() reads the type).
+    CHECK(Rule(Validate(glob('s', 1.5f), {"B-GLOB-002"}), "B-GLOB-002") == 1);
+    CHECK(Rule(Validate(glob('s', 3), {"B-GLOB-002"}), "B-GLOB-002") == 0);
+    CHECK(Rule(Validate(glob('f', 1.5f), {"B-GLOB-002"}), "B-GLOB-002") == 0);
+
+    // flags_known_bits (info): bits above 0x0F of a leveled list's flags.
+    CHECK(Rule(Validate(PluginWith(0, 0x900, Group(Label("LVLI"), 0, Lvli(0x01000800, Sub("LVLF", Bytes{0x11})))), {"C-LVLI-005"}), "C-LVLI-005") == 1);
+    CHECK(Rule(Validate(PluginWith(0, 0x900, Group(Label("LVLI"), 0, Lvli(0x01000800, Sub("LVLF", Bytes{0x01})))), {"C-LVLI-005"}), "C-LVLI-005") == 0);
+
+    // flags on the record header: the Ignored flag (0x1000).
+    auto kywd = [](uint32_t flags) {
+        return PluginWith(0, 0x900, Group(Label("KYWD"), 0, Rec("KYWD", flags, 0x01000800, Sub("EDID", Str("K")))));
+    };
+    r = Validate(kywd(0x1000), {"S-SHARED-002"});
+    CHECK(Rule(r, "S-SHARED-002") == 1 && FirstOf(r, "S-SHARED-002") && FirstOf(r, "S-SHARED-002")->severity == "error");
+    CHECK(Rule(Validate(kywd(0), {"S-SHARED-002"}), "S-SHARED-002") == 0);
+    // assert: the header's version-control byte (the test records carry 0x77; a valid one is at most 15).
+    r = Validate(kywd(0), {"S-SHARED-004"});
+    bool kywdVc2 = false, tes4Vc2 = false;  // the test records and their TES4 header both carry 0x77
+    for (const auto& f : r.findings) {
+        kywdVc2 = kywdVc2 || (f.code == "S-SHARED-004" && f.form == "Test.esp:000800" && f.value == "119");
+        tes4Vc2 = tes4Vc2 || (f.code == "S-SHARED-004" && f.type == "TES4" && f.form.empty());
+    }
+    CHECK(kywdVc2 && tes4Vc2);
+
+    // cross_record: a leveled list's global must be a GLOB (an own KYWD is not).
+    Bytes glb = Rec("GLOB", 0, 0x01000801, Join({Sub("EDID", Str("G")), Sub("FNAM", Bytes{'f'}), Sub("FLTV", F32Bytes(1))}));
+    Bytes kw = Rec("KYWD", 0, 0x01000802, Sub("EDID", Str("K")));
+    auto withGlobal = [&](uint32_t target) {
+        return PluginWith(0, 0x900, Join({Group(Label("GLOB"), 0, glb), Group(Label("KYWD"), 0, kw),
+                                          Group(Label("LVLI"), 0, Lvli(0x01000800, Sub("LVLG", U32Bytes(target))))}));
+    };
+    r = Validate(withGlobal(0x01000802), {"F-LVLI-001"});
+    CHECK(Rule(r, "F-LVLI-001") == 1 && FirstOf(r, "F-LVLI-001") && FirstOf(r, "F-LVLI-001")->value == "Test.esp:000802 (KYWD)");
+    CHECK(Rule(Validate(withGlobal(0x01000801), {"F-LVLI-001"}), "F-LVLI-001") == 0);
+    CHECK(Rule(Validate(withGlobal(0), {"F-LVLI-001"}), "F-LVLI-001") == 0);  // none is fine there
+
+    // truncation: more than 255 entries in a list whose count is one byte.
+    Bytes many = Sub("LLCT", Bytes{0});
+    for (int i = 0; i < 256; ++i) many = Join({many, Lvlo(0x01000801)});
+    CHECK(Rule(Validate(PluginWith(0, 0x900, Join({Group(Label("GLOB"), 0, glb), Group(Label("LVLI"), 0, Lvli(0x01000800, many))})), {"C-LVLI-004"}), "C-LVLI-004") == 1);
+    CHECK(Rule(Validate(PluginWith(0, 0x900, Group(Label("LVLI"), 0, Lvli(0x01000800, Join({Sub("LLCT", Bytes{1}), Lvlo(0x01000800)})))), {"C-LVLI-004"}),
+               "C-LVLI-004") == 0);
+
+    // game_range: a weather chance read as a signed number by the CK, unsigned by the game.
+    auto clmt = [](uint32_t chance) {
+        return PluginWith(0, 0x900, Group(Label("CLMT"), 0, Rec("CLMT", 0, 0x01000800, Join({Sub("EDID", Str("C")), Sub("WLST", Ids({0, chance, 0}))}))));
+    };
+    CHECK(Rule(Validate(clmt(0xFFFFFFFB), {"G-SHARED-001"}), "G-SHARED-001") == 1);
+    CHECK(Rule(Validate(clmt(100), {"G-SHARED-001"}), "G-SHARED-001") == 0);
+    // ... and a code rule on the same list: the chances should add up to 100 (info).
+    CHECK(Rule(Validate(clmt(85), {"G-SHARED-002"}), "G-SHARED-002") == 1);
+    CHECK(Rule(Validate(clmt(100), {"G-SHARED-002"}), "G-SHARED-002") == 0);
+
+    // sentinel (info): an add-on index is 0xFFFFFFFF (none) or at most 0x7FFFFFFF.
+    auto addn = [](uint32_t index) {
+        return PluginWith(0, 0x900, Group(Label("ADDN"), 0, Rec("ADDN", 0, 0x01000800, Join({Sub("EDID", Str("A")), Sub("DATA", U32Bytes(index))}))));
+    };
+    CHECK(Rule(Validate(addn(0x80000000), {"A-ADDN-002"}), "A-ADDN-002") == 1);
+    CHECK(Rule(Validate(addn(0xFFFFFFFF), {"A-ADDN-002"}), "A-ADDN-002") == 0);
+    CHECK(Rule(Validate(addn(5), {"A-ADDN-002"}), "A-ADDN-002") == 0);
+}
+
+void TestPairsAndArms() {
+    // f() on the rule's own list pairs a member with the element judged: one element of two is wrong.
+    Bytes lcpr = Join({Ids({0, 0}), Bytes{0xFF, 0x7F, 0xFF, 0x7F}, Ids({0, 0}), Bytes{0x05, 0x00, 0xFF, 0x7F}});
+    Bytes file = PluginWith(0, 0x900, Group(Label("LCTN"), 0, Rec("LCTN", 0, 0x01000800, Join({Sub("EDID", Str("L")), Sub("LCPR", lcpr)}))));
+    CHECK(Rule(Validate(file, {"C-LCTN-003b"}), "C-LCTN-003b") == 1);
+    // A union arm the data selects: the 16-byte critical data's effect (T-WEAP-001, from a live CK test); the
+    // 24-byte form is not judged by it.
+    auto crdt = [](const Bytes& c) {
+        return PluginWith(0, 0x900, Group(Label("WEAP"), 0, Rec("WEAP", 0, 0x01000800, Join({Sub("EDID", Str("W")), Sub("CRDT", c)}))));
+    };
+    Bytes c16 = Join({Bytes{5, 0, 0, 0}, F32Bytes(1), Bytes{0, 0, 0, 0}, U32Bytes(0x00012345)});
+    Bytes c16none = Join({Bytes{5, 0, 0, 0}, F32Bytes(1), Bytes{0, 0, 0, 0}, U32Bytes(0)});
+    Bytes c24 = Join({Bytes{5, 0, 0, 0}, F32Bytes(1), Bytes{0, 0, 0, 0}, U32Bytes(0), U32Bytes(0x00012345), U32Bytes(0)});
+    CheckReport r = Validate(crdt(c16), {"T-WEAP-001"});
+    CHECK(Rule(r, "T-WEAP-001") == 1 && FirstOf(r, "T-WEAP-001") && FirstOf(r, "T-WEAP-001")->severity == "warning");
+    if (const Finding* f = FirstOf(r, "T-WEAP-001")) CHECK(f->game.find("resave") != std::string::npos);
+    CHECK(Rule(Validate(crdt(c16none), {"T-WEAP-001"}), "T-WEAP-001") == 0);
+    CHECK(Rule(Validate(crdt(c24), {"T-WEAP-001"}), "T-WEAP-001") == 0);
+}
+
+void TestCodeRules() {
+    // Two aliases of one quest with the same ID (D-QUST-005), and a stage's alias that is none of them (D-QUST-006).
+    Bytes qust = Join({Sub("EDID", Str("Q")), Sub("ALST", U32Bytes(1)), Sub("ALED", {}), Sub("ALST", U32Bytes(1)), Sub("ALED", {}),
+                       Sub("QSTA", Join({U32Bytes(7), Bytes{0, 0, 0, 0}}))});
+    Bytes good = Join({Sub("EDID", Str("Q")), Sub("ALST", U32Bytes(1)), Sub("ALED", {}), Sub("ALST", U32Bytes(2)), Sub("ALED", {}),
+                       Sub("QSTA", Join({U32Bytes(2), Bytes{0, 0, 0, 0}}))});
+    auto quest = [](const Bytes& b) { return PluginWith(0, 0x900, Group(Label("QUST"), 0, Rec("QUST", 0, 0x01000800, b))); };
+    CheckReport r = Validate(quest(qust), {"D-QUST-005", "D-QUST-006"});
+    CHECK(Rule(r, "D-QUST-005") == 1 && Rule(r, "D-QUST-006") == 1);
+    r = Validate(quest(good), {"D-QUST-005", "D-QUST-006"});
+    CHECK(Rule(r, "D-QUST-005") == 0 && Rule(r, "D-QUST-006") == 0);
+
+    // Editor IDs used twice in the plugin (S-SHARED-011, case ignored); add-on indexes used twice (A-ADDN-001).
+    Bytes twice = PluginWith(0, 0x900, Group(Label("KYWD"), 0, Join({Rec("KYWD", 0, 0x01000800, Sub("EDID", Str("Same"))),
+                                                                    Rec("KYWD", 0, 0x01000801, Sub("EDID", Str("SAME")))})));
+    r = Validate(twice, {"S-SHARED-011"});
+    CHECK(Rule(r, "S-SHARED-011") == 1 && FirstOf(r, "S-SHARED-011") && FirstOf(r, "S-SHARED-011")->form == "Test.esp:000801");
+    Bytes once = PluginWith(0, 0x900, Group(Label("KYWD"), 0, Join({Rec("KYWD", 0, 0x01000800, Sub("EDID", Str("One"))),
+                                                                   Rec("KYWD", 0, 0x01000801, Sub("EDID", Str("Two")))})));
+    CHECK(Rule(Validate(once, {"S-SHARED-011"}), "S-SHARED-011") == 0);
+    auto addns = [](uint32_t a, uint32_t b) {
+        return PluginWith(0, 0x900, Group(Label("ADDN"), 0, Join({Rec("ADDN", 0, 0x01000800, Join({Sub("EDID", Str("A")), Sub("DATA", U32Bytes(a))})),
+                                                                 Rec("ADDN", 0, 0x01000801, Join({Sub("EDID", Str("B")), Sub("DATA", U32Bytes(b))}))})));
+    };
+    r = Validate(addns(88, 88), {"A-ADDN-001"});
+    CHECK(Rule(r, "A-ADDN-001") == 1 && FirstOf(r, "A-ADDN-001") && FirstOf(r, "A-ADDN-001")->severity == "warning");
+    CHECK(Rule(Validate(addns(88, 89), {"A-ADDN-001"}), "A-ADDN-001") == 0);
+    CHECK(Rule(Validate(addns(0xFFFFFFFF, 0xFFFFFFFF), {"A-ADDN-001"}), "A-ADDN-001") == 0);
+
+    // A light plugin's own records above FFF (S-TES4-002).
+    Bytes heavy = PluginWith(0x200, 0x2000, Group(Label("KYWD"), 0, Rec("KYWD", 0, 0x01001800, Sub("EDID", Str("K")))));
+    CHECK(Rule(Validate(heavy, {"S-TES4-002"}), "S-TES4-002") == 1);
+    Bytes fits = PluginWith(0x200, 0x900, Group(Label("KYWD"), 0, Rec("KYWD", 0, 0x01000800, Sub("EDID", Str("K")))));
+    CHECK(Rule(Validate(fits, {"S-TES4-002"}), "S-TES4-002") == 0);
+    CHECK(Rule(Validate(heavy, {"S-TES4-002"}, "Test.esm"), "S-TES4-002") == 1);  // the flag, not the name
+
+    // A navmesh triangle naming a vertex past the vertex count (C-NAVM-002) and a neighbour past the triangle
+    // count (C-NAVM-003).
+    auto navm = [](uint16_t v2, uint16_t n01) {
+        Bytes nvnm = Join({U32Bytes(12), U32Bytes(0), U32Bytes(0), Bytes{0, 0, 0, 0}, U32Bytes(3), Bytes(36, 0), U32Bytes(1),
+                           Bytes{0, 0, 1, 0, static_cast<uint8_t>(v2), static_cast<uint8_t>(v2 >> 8), static_cast<uint8_t>(n01), static_cast<uint8_t>(n01 >> 8),
+                                 0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0},
+                           U32Bytes(0), U32Bytes(0), U32Bytes(0), U32Bytes(0), Bytes(32, 0)});
+        return PluginWith(0, 0x900, Group(Label("NAVM"), 0, Rec("NAVM", 0, 0x01000800, Sub("NVNM", nvnm))));
+    };
+    r = Validate(navm(5, 0xFFFF), {"C-NAVM-002", "C-NAVM-003"});
+    CHECK(Rule(r, "C-NAVM-002") == 1 && Rule(r, "C-NAVM-003") == 0);
+    r = Validate(navm(2, 4), {"C-NAVM-002", "C-NAVM-003"});
+    CHECK(Rule(r, "C-NAVM-002") == 0 && Rule(r, "C-NAVM-003") == 1);
+    r = Validate(navm(2, 0xFFFF), {"C-NAVM-002", "C-NAVM-003"});
+    CHECK(Rule(r, "C-NAVM-002") == 0 && Rule(r, "C-NAVM-003") == 0);
+}
+
+void TestFilters() {
+    Bytes file = PluginWith(0, 0x900, Join({Group(Label("KYWD"), 0, Rec("KYWD", 0x1000, 0x01000801, Sub("EDID", Str("K")))),
+                                            Group(Label("LVLI"), 0, Lvli(0x01000800, Join({Sub("LVLD", Bytes{150}), Sub("LVLF", Bytes{0x30})})))}));
+    CheckOptions o;
+    o.validation.rules = &ShippedRules();
+    // The default: errors and warnings.
+    CheckReport r = CheckBytes(file.data(), file.size(), "Test.esp", g_data, o);
+    CHECK(Rule(r, "S-SHARED-002") == 1 && Rule(r, "C-LVLI-002") == 1 && Rule(r, "C-LVLI-005") == 0);
+    // Errors only.
+    o.validation.lowest = 0;
+    r = CheckBytes(file.data(), file.size(), "Test.esp", g_data, o);
+    CHECK(Rule(r, "S-SHARED-002") == 1 && Rule(r, "C-LVLI-002") == 0);
+    // Info too.
+    o.validation.lowest = 2;
+    r = CheckBytes(file.data(), file.size(), "Test.esp", g_data, o);
+    CHECK(Rule(r, "C-LVLI-005") == 1);
+    // Rules by prefix.
+    o.validation.only = {"C-LVLI-*"};
+    r = CheckBytes(file.data(), file.size(), "Test.esp", g_data, o);
+    CHECK(Rule(r, "S-SHARED-002") == 0 && Rule(r, "C-LVLI-002") == 1 && Rule(r, "C-LVLI-005") == 1);
+    // Off: no rule findings at all; the other checks are unchanged.
+    CheckReport off = CheckBytes(file.data(), file.size(), "Test.esp", g_data, CheckOptions{});
+    for (const auto& f : off.findings) CHECK(f.value.empty() && f.code.find('-') == std::string::npos);
+    // The findings carry their value into JSON; the log names the rule.
+    std::string json = CheckJson(r);
+    Value parsed;
+    std::string err;
+    CHECK(ParseJson(json, &parsed, &err) && json.find("\"value\":\"150\"") != std::string::npos);
+    CHECK(CheckLog(r).find("C-LVLI-002") != std::string::npos && CheckLog(r).find("info") != std::string::npos);
+    // Plain text: what a finding says is ASCII.
+    for (const auto& f : r.findings) {
+        for (char c : f.what + f.game) CHECK(static_cast<unsigned char>(c) < 0x80);
+    }
+}
+
+void TestLightMasterTargets() {
+    // A light master: the game finds its forms by the low 12 bits of the object ID, so a stored 0A0802 reaches 802.
+    auto temp = TestTemp() / L"skqeedit_validation_light";
+    std::filesystem::create_directories(temp);
+    WriteStub(temp / L"Skyrim.esm", 1, {}, {});
+    WriteStub(temp / L"Light.esp", 0x201, {"Skyrim.esm"},
+              Join({Group(Label("GLOB"), 0, Rec("GLOB", 0, 0x01000801, Join({Sub("EDID", Str("G")), Sub("FNAM", Bytes{'f'}), Sub("FLTV", F32Bytes(1))}))),
+                    Group(Label("KYWD"), 0, Rec("KYWD", 0, 0x01000802, Sub("EDID", Str("K"))))}));
+    auto plugin = [](uint32_t target) {
+        return PluginWith(0, 0x900, Group(Label("LVLI"), 0, Lvli(0x02000800, Sub("LVLG", U32Bytes(target)))), {"Skyrim.esm", "Light.esp"});
+    };
+    CheckReport r = Validate(plugin(0x010A0802), {"F-LVLI-001"}, "Test.esp", temp.wstring());
+    CHECK(Rule(r, "F-LVLI-001") == 1 && FirstOf(r, "F-LVLI-001") && FirstOf(r, "F-LVLI-001")->value.find("(KYWD)") != std::string::npos);
+    CHECK(Rule(Validate(plugin(0x010A0801), {"F-LVLI-001"}, "Test.esp", temp.wstring()), "F-LVLI-001") == 0);
+    // Without the masters' files a target in them is not judged, and the report says so.
+    r = Validate(plugin(0x010A0802), {"F-LVLI-001"});
+    CHECK(Rule(r, "F-LVLI-001") == 0);
+    bool said = false;
+    for (const auto& k : r.skipped) said = said || k.find("validation") != std::string::npos;
+    CHECK(said);
+    std::error_code ec;
+    std::filesystem::remove_all(temp, ec);
+}
+
+}  // namespace validation_tests
+
+void RunValidationTests() {
+    validation_tests::TestExpressions();
+    validation_tests::TestRuleFile();
+    validation_tests::TestKinds();
+    validation_tests::TestPairsAndArms();
+    validation_tests::TestCodeRules();
+    validation_tests::TestFilters();
+    validation_tests::TestLightMasterTargets();
+}

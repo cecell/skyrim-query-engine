@@ -145,6 +145,7 @@ if(SKQE_EDIT)
         src/edit/rebuild.cpp
         src/edit/formid_map.cpp
         src/edit/check.cpp
+        src/edit/validation.cpp
         src/edit/ops.cpp
         src/edit/vmad.cpp
         src/edit/upgrade_le.cpp)
@@ -154,7 +155,7 @@ if(SKQE_EDIT)
     target_link_libraries(skqeedit PRIVATE skqe_edit skqe_console)
     add_dependencies(skqeedit skqe_patterns)
     # skqeedit.exe also reads these next to itself.
-    foreach(f field_order.csv catalog_open.csv)
+    foreach(f field_order.csv catalog_open.csv validation_rules.csv)
         add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${f}
             COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_CURRENT_SOURCE_DIR}/data/${f} ${CMAKE_CURRENT_BINARY_DIR}/${f}
             DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/data/${f})
@@ -185,5 +186,7 @@ if(SKQE_FUZZ)
     target_link_options(skqe_fuzz PRIVATE /INCREMENTAL:NO /DEBUG)
     add_custom_command(TARGET skqe_fuzz POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_CURRENT_SOURCE_DIR}/data/patterns.json
-                $<TARGET_FILE_DIR:skqe_fuzz>/patterns.json)
+                $<TARGET_FILE_DIR:skqe_fuzz>/patterns.json
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_CURRENT_SOURCE_DIR}/data/validation_rules.csv
+                $<TARGET_FILE_DIR:skqe_fuzz>/validation_rules.csv)
 endif()

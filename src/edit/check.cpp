@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <mutex>
 #include <thread>
 #include <unordered_map>
 
@@ -172,6 +173,8 @@ struct Checker {
     uint32_t self = 0;
     std::wstring dir;  // the masters' folder, or empty
     std::set<uint32_t> danglingOwn;  // own object IDs that references name and no record holds
+    const PatternCatalog* catalog = nullptr;
+    std::vector<std::vector<Finding>> validationPer;  // the validation layer's findings, per record
 
     std::string FormKey(uint32_t stored) const {
         uint32_t h = stored >> 24;
@@ -181,7 +184,7 @@ struct Checker {
 
     static Finding Make(const char* severity, const char* code, std::string form, std::string type, std::string field,
                         std::string what, std::string game, std::string fix) {
-        return Finding{severity, code, std::move(form), std::move(type), std::move(field), std::move(what), std::move(game), std::move(fix)};
+        return Finding{severity, code, std::move(form), std::move(type), std::move(field), std::move(what), std::move(game), std::move(fix), ""};
     }
 
     // A reference that resolved to `type` (or to nothing: found false): its finding, if any.
@@ -440,14 +443,87 @@ struct Checker {
                                   " reference(s) into masters whose files can't be read were not checked");
         }
 
+        if (opt.validation.rules) {
+            validationPer.assign(recs.size(), {});
+            Validate(recs);
+        }
+
         DamageChecks();
         HeaderChecks(hdr, lowIdsRead171);
         TopGroupChecks();
         MasterChecks(used, notScanned);
         OnamChecks(hdr);
-        for (auto& v : per)
-            for (auto& f : v) rep.findings.push_back(std::move(f));
+        for (size_t i = 0; i < per.size(); ++i) {
+            for (auto& f : per[i]) rep.findings.push_back(std::move(f));
+            if (i < validationPer.size())
+                for (auto& f : validationPer[i]) rep.findings.push_back(std::move(f));
+        }
         CycleChecks(recs);
+    }
+
+    // Light masters by file: the game finds a light master's form by the low 12 bits of its object ID.
+    bool MasterIsLight(uint32_t h) {
+        if (h >= masters.size() || dir.empty()) return false;
+        std::string low = Lower(masters[h]);
+        if (EndsWith(low, ".esl")) return true;
+        std::filesystem::path p = std::filesystem::path(dir) / std::filesystem::path(Widen(masters[h]));
+        std::ifstream f(p, std::ios::binary);
+        uint8_t head[12] = {};
+        if (!f.read(reinterpret_cast<char*>(head), sizeof(head))) return false;
+        return std::memcmp(head, "TES4", 4) == 0 && (U32(head + 8) & 0x200) != 0;
+    }
+
+    // The validation layer: every value a rule rejects, as findings of this check.
+    void Validate(const std::vector<RecordAt>& recs) {
+        std::vector<const Node*> nodes;
+        nodes.reserve(recs.size());
+        for (const RecordAt& r : recs) nodes.push_back(r.node);
+        std::mutex lock;
+        std::unordered_map<uint32_t, std::pair<int, std::string>> cache;
+        std::vector<int> lightOf(masters.size(), -1);
+        TargetTypeFn typeOf = [&](uint32_t stored, std::string* type) -> int {
+            const uint32_t h = stored >> 24;
+            if (h >= self) {
+                const std::vector<Path>* at = doc.Find(self << 24 | (stored & 0xFFFFFF));
+                if (!at || at->empty()) return 0;
+                *type = SigText(doc.At((*at)[0])->sig());
+                return 1;
+            }
+            if (const std::vector<Path>* at = doc.Find(stored); at && !at->empty()) {
+                *type = SigText(doc.At((*at)[0])->sig());
+                return 1;
+            }
+            std::lock_guard<std::mutex> g(lock);
+            auto it = cache.find(stored);
+            if (it == cache.end()) {
+                std::string t;
+                int r = dir.empty() ? -1 : ed.FormTypeOf(stored, &t);
+                if (r == 0) {
+                    if (lightOf[h] < 0) lightOf[h] = MasterIsLight(h) ? 1 : 0;
+                    // A light master: only the low 12 bits of the object ID count, as in the game.
+                    if (lightOf[h] == 1 && (stored & 0xFFFFFF) > 0xFFF) r = ed.FormTypeOf(stored & 0xFF000FFF, &t);
+                }
+                it = cache.emplace(stored, std::make_pair(r, t)).first;
+            }
+            *type = it->second.second;
+            return it->second.first;
+        };
+        std::vector<std::vector<RuleFinding>> per;
+        std::vector<RuleFinding> file;
+        ValidateRecords(doc, nodes, *catalog, opt.validation, typeOf, masters, &per, &file, &rep.validation);
+        auto convert = [](RuleFinding& f) {
+            return Finding{f.rule->severity, f.rule->id, std::move(f.form), std::move(f.type), std::move(f.field), std::move(f.what),
+                           RuleReason(*f.rule), "", std::move(f.value)};
+        };
+        for (auto& f : file) rep.findings.push_back(convert(f));
+        for (size_t i = 0; i < per.size() && i < validationPer.size(); ++i)
+            for (auto& f : per[i]) validationPer[i].push_back(convert(f));
+        if (rep.validation.notJudged)
+            rep.skipped.push_back("validation: " + std::to_string(rep.validation.notJudged) +
+                                  " value(s) not judged (a FormID into a master whose file can't be read, or a value of another kind)");
+        if (rep.validation.undecodable)
+            rep.skipped.push_back("validation: " + std::to_string(rep.validation.undecodable) +
+                                  " field(s) do not decode with the catalog and were not judged");
     }
 
     // A top group's label names the type of the records directly in it (CELL, WRLD and DIAL keep their children in
@@ -784,9 +860,10 @@ void Analyse(Document& doc, const EditData& data, const CheckOptions& opt, Check
     rep->opened = true;
     Editor ed(&doc, &data);
     Checker c{doc, ed, opt, *rep};
+    c.catalog = data.catalog;
     c.Run();
     // Most severe first, the file's order kept within a severity.
-    auto rank = [](const std::string& s) { return s == "error" ? 0 : s == "warning" ? 1 : 2; };
+    auto rank = [](const std::string& s) { return s == "error" ? 0 : s == "warning" ? 1 : s == "note" ? 2 : 3; };
     std::stable_sort(rep->findings.begin(), rep->findings.end(),
                      [&](const Finding& a, const Finding& b) { return rank(a.severity) < rank(b.severity); });
 }
@@ -794,10 +871,10 @@ void Analyse(Document& doc, const EditData& data, const CheckOptions& opt, Check
 void FileFinding(CheckReport* rep, const std::string& why, const uint8_t* head, size_t n, size_t total) {
     if (why.rfind("damaged plugin", 0) == 0 || why == "truncated header") {
         rep->findings.push_back(Finding{"error", "DAMAGED_STRUCTURE", "", "", "", why,
-                                        "the game and the Creation Kit stop reading the file there or crash", ""});
+                                        "the game and the Creation Kit stop reading the file there or crash", "", ""});
     } else {
         rep->findings.push_back(Finding{"error", "NOT_A_PLUGIN", "", "", "", "not a plugin: " + WhatIsIt(head, n, total),
-                                        "the game and the Creation Kit cannot load it", ""});
+                                        "the game and the Creation Kit cannot load it", "", ""});
     }
 }
 
@@ -950,7 +1027,8 @@ std::string CheckJson(const CheckReport& r) {
         if (i) j += ",";
         j += "{\"severity\":" + JsonStr(f.severity) + ",\"code\":" + JsonStr(f.code) + ",\"form\":" + JsonStr(f.form) +
              ",\"type\":" + JsonStr(f.type) + ",\"field\":" + JsonStr(f.field) + ",\"what\":" + JsonStr(f.what) +
-             ",\"game\":" + JsonStr(f.game) + ",\"fix\":" + JsonStr(f.fix) + "}";
+             ",\"game\":" + JsonStr(f.game) + ",\"fix\":" + JsonStr(f.fix) +
+             (f.value.empty() ? std::string() : ",\"value\":" + JsonStr(f.value)) + "}";
     }
     j += "],\"skipped\":[";
     for (size_t i = 0; i < r.skipped.size(); ++i) j += (i ? "," : "") + JsonStr(r.skipped[i]);
@@ -959,10 +1037,11 @@ std::string CheckJson(const CheckReport& r) {
 }
 
 std::string CheckLog(const CheckReport& r) {
-    size_t counts[3] = {0, 0, 0};
-    for (const Finding& f : r.findings) ++counts[f.severity == "error" ? 0 : f.severity == "warning" ? 1 : 2];
+    size_t counts[4] = {0, 0, 0, 0};
+    for (const Finding& f : r.findings) ++counts[f.severity == "error" ? 0 : f.severity == "warning" ? 1 : f.severity == "note" ? 2 : 3];
     std::string s = r.plugin + ": " + std::to_string(r.records) + " records, " + std::to_string(counts[0]) + " error(s), " +
-                    std::to_string(counts[1]) + " warning(s), " + std::to_string(counts[2]) + " note(s)\n";
+                    std::to_string(counts[1]) + " warning(s), " + std::to_string(counts[2]) + " note(s)" +
+                    (counts[3] ? ", " + std::to_string(counts[3]) + " info" : std::string()) + "\n";
     // At most 20 lines per code; the JSON has all of them.
     std::map<std::string, size_t> shown, total;
     for (const Finding& f : r.findings) ++total[f.code];
@@ -977,6 +1056,10 @@ std::string CheckLog(const CheckReport& r) {
         std::string where = f.form.empty() ? "-" : f.form;
         if (!f.type.empty()) where += " " + f.type;
         if (!f.field.empty()) where += " " + f.field;
+        if (!f.value.empty()) {  // a validation finding: the rule's reason, no fix
+            s += "  " + std::string(sev) + " " + f.code + "  " + where + ": " + f.what + ". " + f.game + "\n";
+            continue;
+        }
         s += "  " + std::string(sev) + " " + f.code + "  " + where + ": " + f.what + ". Game/CK: " + f.game + ". Fix: " +
              (f.fix.empty() ? "none" : f.fix) + "\n";
     }

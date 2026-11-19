@@ -7,6 +7,11 @@
 // Severity: "error" (the game or the Creation Kit crashes, or data is lost),
 // "warning" (the game or the Creation Kit reads something other than what was
 // written), "note" (harmless, or foreign data with no effect).
+//
+// The validation layer (validation.h) adds a finding per value a rule rejects:
+// its code is the rule id (A-CAMS-001, ...), its severity the rule's (error,
+// warning or info), `value` the value, `what` the field, the value and what a
+// valid one is, `game` why it matters.
 #pragma once
 
 #include <cstdint>
@@ -16,6 +21,7 @@
 
 #include "edit/document.h"
 #include "edit/ops.h"
+#include "edit/validation.h"
 
 namespace skqe::edit {
 
@@ -28,11 +34,14 @@ struct Finding {
     std::string what;      // one line: what was found
     std::string game;      // what the game or the Creation Kit does with it
     std::string fix;       // the fix that resolves it (see FixOps), or empty: none
+    std::string value;     // validation findings: the value the rule rejects
 };
 
 struct CheckOptions {
     // The folder that holds the masters' files. Empty: the plugin's own folder.
     std::wstring data;
+    // The validation layer: off unless validation.rules is set.
+    ValidationOptions validation;
 };
 
 struct CheckReport {
@@ -42,6 +51,7 @@ struct CheckReport {
     std::vector<std::string> skipped;  // checks that could not run, and why
     uint64_t records = 0;
     bool opened = false;  // false: the file is not a readable plugin; only file checks ran
+    ValidationStats validation;
 };
 
 // Every check on a file. Never writes.

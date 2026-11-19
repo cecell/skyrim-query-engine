@@ -1,9 +1,10 @@
 // libFuzzer target: every input is tried as a plugin (index + decode every
-// field of every record), a strings file, and a zlib stream. Built only with
+// field of every record, and the validation rules on every record), a strings
+// file, and a zlib stream. Built only with
 // -DSKQE_FUZZ=ON (MSVC /fsanitize=fuzzer,address); see README.
 //
 //   skqe_fuzz corpus_dir [-max_total_time=600]
-// patterns.json is read from next to the exe.
+// patterns.json and validation_rules.csv are read from next to the exe.
 #include <windows.h>
 
 #include <cstddef>
@@ -14,12 +15,24 @@
 
 #include "inflate.h"
 #include "edit/document.h"
+#include "edit/validation.h"
 #include "plugin.h"
 #include "strings.h"
 
 using namespace skqe;
 
 namespace {
+
+std::string NextToExe(const wchar_t* name) {
+    wchar_t exe[MAX_PATH];
+    GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    std::wstring path = exe;
+    path = path.substr(0, path.find_last_of(L"\\/") + 1) + name;
+    std::ifstream f(path, std::ios::binary);
+    std::stringstream ss;
+    ss << f.rdbuf();
+    return ss.str();
+}
 
 const PatternCatalog& Catalog() {
     static PatternCatalog cat = [] {
@@ -36,6 +49,25 @@ const PatternCatalog& Catalog() {
         return c;
     }();
     return cat;
+}
+
+const edit::RuleSet& Rules() {
+    static edit::RuleSet rules;
+    static bool loaded = [] {
+        std::string err;
+        if (!rules.Load(NextToExe(L"validation_rules.csv"), &err)) abort();  // no rules: the layer is not fuzzed
+        rules.Bind(Catalog());
+        return true;
+    }();
+    (void)loaded;
+    return rules;
+}
+
+void CollectRecords(const edit::Node& n, std::vector<const edit::Node*>* out) {
+    for (const auto& c : n.children) {
+        if (c->isGroup) CollectRecords(*c, out);
+        else out->push_back(c.get());
+    }
 }
 
 }  // namespace
@@ -60,6 +92,18 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
         edit::WriteOptions rebuild;
         rebuild.rebuildGroups = rebuild.rebuildRecords = true;
         if (doc->Serialize(&out, rebuild) && (out.size() != size || memcmp(out.data(), data, size) != 0)) abort();
+        // The validation layer: every rule on every record (no masters' files: their targets are not judged).
+        std::vector<const edit::Node*> recs;
+        CollectRecords(doc->root(), &recs);
+        if (!recs.empty()) recs.erase(recs.begin());  // TES4 is judged on its own
+        edit::ValidationOptions vo;
+        vo.rules = &Rules();
+        vo.lowest = 2;
+        vo.threads = 1;
+        std::vector<std::vector<edit::RuleFinding>> per;
+        std::vector<edit::RuleFinding> file;
+        doc->Index();
+        edit::ValidateRecords(*doc, recs, Catalog(), vo, [](uint32_t, std::string*) { return -1; }, {}, &per, &file, nullptr);
     }
     if (size > 1) {
         StringTables t;

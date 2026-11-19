@@ -540,6 +540,8 @@ public:
     bool deferDisplay = false;                // see Exec
     std::vector<TraceLeaf>* trace = nullptr;  // set by TraceSubrecord: also report where each leaf's bytes are
     Recorder* rec = nullptr;                  // set by CaptureSubrecord: note what the value cannot say
+    const std::unordered_set<const Pattern*>* want = nullptr;  // set by CollectSubrecord: the nodes to report
+    std::vector<NodeHit>* hits = nullptr;
 
     // A literal, a "$name" / "$@KEY" lookup, or one of the meta-refs.
     Value Resolve(const Value& raw, const Cursor& cur) const {
@@ -896,8 +898,69 @@ bool Spliced(const std::pair<std::shared_ptr<const Pattern>, std::optional<std::
     return item.first->type == PType::Packed && !item.second;
 }
 
-// nullopt = a skip, which an enclosing seq drops.
+std::optional<Value> ExecNode(const Pattern& p, Cursor& cur, Scope& scope);
+
+// A value as stored (CollectSubrecord): the number behind an enum, a FormID, flags or a "Default" float.
+NodeHit StoredValue(const Pattern& p, const uint8_t* at, size_t n, Value decoded) {
+    NodeHit h;
+    h.node = &p;
+    auto readUint = [&](size_t k) {
+        uint32_t x = 0;
+        for (size_t i = 0; i < k && i < n; ++i) x |= uint32_t(at[i]) << (8 * i);
+        return x;
+    };
+    if (p.type == PType::Bitfield || p.type == PType::Packed) {
+        h.value = Value::Int(readUint(static_cast<size_t>(p.size)));
+        return h;
+    }
+    if (p.type != PType::Prim) {
+        h.value = std::move(decoded);
+        return h;
+    }
+    switch (p.prim) {
+        case Prim::Formid:
+            h.value = Value::Int(readUint(4));
+            h.formId = true;
+            break;
+        case Prim::EnumU8: h.value = Value::Int(readUint(1)); break;
+        case Prim::EnumU16: h.value = Value::Int(readUint(2)); break;
+        case Prim::EnumU32: h.value = Value::Int(readUint(4)); break;
+        case Prim::HexU8: h.value = Value::Int(readUint(1)); break;
+        case Prim::Bool:
+        case Prim::Bool32:
+            h.value = decoded.kind() == Value::Kind::Bool ? Value::Int(decoded.AsBool() ? 1 : 0) : std::move(decoded);
+            break;
+        case Prim::FloatDefault:
+        case Prim::FloatDefaultRad2Deg:
+            h.value = decoded.IsString() ? Value::Float(3.4028234663852886e+38) : std::move(decoded);
+            h.f32 = p.prim == Prim::FloatDefault;
+            break;
+        case Prim::F32:
+            h.value = std::move(decoded);
+            h.f32 = true;
+            break;
+        default: h.value = std::move(decoded); break;
+    }
+    return h;
+}
+
+// nullopt = a skip, which an enclosing seq drops. With CollectSubrecord's set, also reports the wanted nodes.
 std::optional<Value> Exec(const Pattern& p, Cursor& cur, Scope& scope) {
+    if (!scope.want) return ExecNode(p, cur, scope);
+    const size_t start = cur.pos;
+    std::optional<Value> r = ExecNode(p, cur, scope);
+    if (p.type == PType::Packed) {
+        // Members are not executed on their own: their values come from the integer.
+        uint32_t raw = 0;
+        for (size_t i = 0; i < static_cast<size_t>(p.size) && start + i < cur.pos; ++i) raw |= uint32_t(cur.data[start + i]) << (8 * i);
+        for (const auto& [member, id] : p.items)
+            if (scope.want->count(member.get())) scope.hits->push_back(NodeHit{member.get(), MemberValue(*member, raw), false, false});
+    }
+    if (r && scope.want->count(&p)) scope.hits->push_back(StoredValue(p, cur.data + start, cur.pos - start, *r));
+    return r;
+}
+
+std::optional<Value> ExecNode(const Pattern& p, Cursor& cur, Scope& scope) {
     // A structure that applies its members' display transforms itself (after reading all of them, so a
     // condition tests a sibling's stored value) sets this for the member it is about to read.
     const bool deferred = scope.deferDisplay;
@@ -1189,6 +1252,209 @@ Value DecodeSubrecord(const Pattern& pattern, const uint8_t* data, size_t size, 
     Scope scope(ctx);
     std::optional<Value> v = Exec(pattern, cur, scope);
     return v ? std::move(*v) : Value();
+}
+
+Value CollectSubrecord(const Pattern& pattern, const uint8_t* data, size_t size, const DecodeContext& ctx,
+                       const std::unordered_set<const Pattern*>& want, std::vector<NodeHit>* hits) {
+    Cursor cur{data, 0, size};
+    Scope scope(ctx);
+    scope.want = &want;
+    scope.hits = hits;
+    std::optional<Value> v = Exec(pattern, cur, scope);
+    return v ? std::move(*v) : Value();
+}
+
+namespace {
+
+struct PathTok {
+    std::string name;  // "", seq, repeat, opt, default, case*, caseN, #count
+    std::optional<size_t> index;
+};
+
+std::vector<PathTok> PathTokens(const std::string& path) {
+    std::vector<PathTok> out;
+    size_t p = 0;
+    while (p <= path.size()) {
+        size_t q = path.find('/', p);
+        if (q == std::string::npos) q = path.size();
+        std::string part = path.substr(p, q - p);
+        p = q + 1;
+        bool count = false;
+        if (part.size() >= 6 && part.compare(part.size() - 6, 6, "#count") == 0) {
+            count = true;
+            part.resize(part.size() - 6);
+        }
+        size_t i = 0;
+        while (i < part.size()) {
+            PathTok t;
+            size_t j = i;
+            while (j < part.size() && part[j] != '[') ++j;
+            t.name = part.substr(i, j - i);
+            i = j;
+            if (i < part.size() && part[i] == '[') {
+                size_t e = part.find(']', i);
+                if (e == std::string::npos) break;
+                t.index = static_cast<size_t>(std::strtoull(part.c_str() + i + 1, nullptr, 10));
+                i = e + 1;
+            }
+            out.push_back(t);
+        }
+        if (count) out.push_back({"#count", std::nullopt});
+        if (q == path.size()) break;
+    }
+    return out;
+}
+
+void FindId(const Pattern& p, const std::string& id, std::vector<PathTarget>* out, int depth) {
+    if (depth > 64) return;
+    switch (p.type) {
+        case PType::Seq:
+        case PType::Packed:
+            for (const auto& [item, iid] : p.items) {
+                if ((iid && *iid == id) || (!iid && item->bindAs && *item->bindAs == id)) out->push_back({item.get(), false});
+                else FindId(*item, id, out, depth + 1);
+            }
+            break;
+        case PType::Union:
+            for (const auto& kv : p.cases) FindId(*kv.second, id, out, depth + 1);
+            for (const auto& r : p.ranges) FindId(*std::get<2>(r), id, out, depth + 1);
+            if (p.deflt) FindId(*p.deflt, id, out, depth + 1);
+            break;
+        case PType::Repeat:
+        case PType::Opt:
+        case PType::Window:
+            if (p.body) FindId(*p.body, id, out, depth + 1);
+            break;
+        default: break;
+    }
+}
+
+// The arm a case key names: the exact key, else a "lo..hi" range holding it.
+const Pattern* ArmOfKey(const Pattern& p, const std::string& key) {
+    if (auto it = p.cases.find(key); it != p.cases.end()) return it->second.get();
+    char* end = nullptr;
+    long long k = std::strtoll(key.c_str(), &end, 10);
+    if (key.empty() || !end || *end != 0) return nullptr;
+    for (const auto& [lo, hi, arm] : p.ranges)
+        if (k >= lo && k <= hi) return arm.get();
+    return nullptr;
+}
+
+void WalkPath(const Pattern& p, const std::vector<PathTok>& toks, const std::string& id, std::vector<PathTarget>* out, int depth) {
+    if (depth > 64) return;
+    auto rest = [&](size_t from, std::optional<size_t> idx) {
+        std::vector<PathTok> r;
+        if (idx) r.push_back({"", idx});
+        r.insert(r.end(), toks.begin() + static_cast<std::ptrdiff_t>(from), toks.end());
+        return r;
+    };
+    const PathTok* t = toks.empty() ? nullptr : &toks[0];
+    switch (p.type) {
+        case PType::Opt:
+            if (t && t->name == "opt") WalkPath(*p.body, rest(1, t->index), id, out, depth + 1);
+            else WalkPath(*p.body, toks, id, out, depth + 1);
+            return;
+        case PType::Window: WalkPath(*p.body, toks, id, out, depth + 1); return;
+        case PType::Union: {
+            std::vector<const Pattern*> arms;
+            bool consumed = false;
+            if (t && t->name == "default") {
+                if (p.deflt) arms.push_back(p.deflt.get());
+                consumed = true;
+            } else if (t && t->name == "case*") {
+                for (const auto& kv : p.cases) arms.push_back(kv.second.get());
+                for (const auto& r : p.ranges) arms.push_back(std::get<2>(r).get());
+                consumed = true;
+            } else if (t && t->name.size() > 6 && t->name.compare(0, 5, "case(") == 0 && t->name.back() == ')') {
+                // case(a|b|c): those arms
+                const std::string list = t->name.substr(5, t->name.size() - 6);
+                for (size_t q = 0; q <= list.size();) {
+                    size_t bar = list.find('|', q);
+                    if (bar == std::string::npos) bar = list.size();
+                    if (const Pattern* arm = ArmOfKey(p, list.substr(q, bar - q))) arms.push_back(arm);
+                    q = bar + 1;
+                }
+                std::sort(arms.begin(), arms.end());
+                arms.erase(std::unique(arms.begin(), arms.end()), arms.end());
+                consumed = true;
+            } else if (t && t->name.size() > 4 && t->name.compare(0, 4, "case") == 0) {
+                if (const Pattern* arm = ArmOfKey(p, t->name.substr(4))) arms.push_back(arm);
+                consumed = true;
+            } else {
+                for (const auto& kv : p.cases) arms.push_back(kv.second.get());
+                for (const auto& r : p.ranges) arms.push_back(std::get<2>(r).get());
+                if (p.deflt) arms.push_back(p.deflt.get());
+            }
+            const std::vector<PathTok> next = consumed ? rest(1, t->index) : toks;
+            for (const Pattern* a : arms) WalkPath(*a, next, id, out, depth + 1);
+            return;
+        }
+        case PType::Repeat:
+            if (t && t->name == "#count") {
+                out->push_back({&p, true});
+                return;
+            }
+            if (t && t->name == "repeat") WalkPath(*p.body, rest(1, t->index), id, out, depth + 1);
+            else WalkPath(*p.body, toks, id, out, depth + 1);
+            return;
+        case PType::Seq:
+        case PType::Packed:
+            if (t && (t->name.empty() || t->name == "seq") && t->index) {
+                if (*t->index >= p.items.size()) return;
+                const auto& item = p.items[*t->index];
+                // The path ends on a member with an id of its own that is not the rule's: the layout has moved
+                // (unless the rule's id names something inside it).
+                if (toks.size() == 1 && !id.empty() && item.second && *item.second != id) {
+                    std::vector<PathTarget> inside;
+                    FindId(*item.first, id, &inside, depth + 1);
+                    if (inside.empty()) return;
+                }
+                WalkPath(*item.first, rest(1, std::nullopt), id, out, depth + 1);
+                return;
+            }
+            if (t) return;  // a token that names no part of a seq
+            if (!id.empty()) {
+                const size_t before = out->size();
+                FindId(p, id, out, depth);
+                if (out->size() == before) out->push_back({&p, false});  // the id names this structure itself
+                return;
+            }
+            out->push_back({&p, false});
+            return;
+        default:
+            // A leaf: the path ends here (a leaf's own "[0]" too).
+            if (toks.empty() || (toks.size() == 1 && toks[0].name.empty() && toks[0].index == 0u)) out->push_back({&p, false});
+            return;
+    }
+}
+
+}  // namespace
+
+std::vector<PathTarget> ResolvePatternPath(const Pattern& root, const std::string& path, const std::string& id, bool whole, bool* byId) {
+    std::vector<PathTarget> out;
+    if (byId) *byId = false;
+    if (whole && path.empty() && id.empty()) {
+        out.push_back({&root, false});
+        return out;
+    }
+    WalkPath(root, PathTokens(path), id, &out, 0);
+    if (out.empty() && !id.empty()) {
+        // The path no longer fits the pattern (the catalog's layout changed): the member by its id, when one
+        // member has it (or, for a path through any arm, every arm's member of that id).
+        std::vector<PathTarget> found;
+        FindId(root, id, &found, 0);
+        if (found.size() == 1 || (!found.empty() && path.find("case") != std::string::npos)) {
+            out = found;
+            if (byId) *byId = true;
+        }
+    }
+    std::vector<PathTarget> uniq;
+    for (const auto& t : out) {
+        bool seen = false;
+        for (const auto& u : uniq) seen = seen || (u.node == t.node && u.count == t.count);
+        if (!seen) uniq.push_back(t);
+    }
+    return uniq;
 }
 
 Value TraceSubrecord(const Pattern& pattern, const uint8_t* data, size_t size, const DecodeContext& ctx,

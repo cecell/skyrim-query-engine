@@ -790,6 +790,25 @@ than what was written; **note**, harmless (or nothing known to read it).
 | `PERSISTENT_GROUP_NOT_FLAGGED` | warning | a reference in a cell's persistent group without the Persistent flag | |
 | `FLAGGED_IN_TEMPORARY_GROUP` | note | the Persistent flag on a reference in a temporary group | |
 
+**The validation layer.** Besides the structure, `check` judges each value: is it one the Creation Kit and the game
+can use? The rules are data, `validation_rules.csv` next to `skqeedit.exe` (`data/` in the repository): one row per
+rule, with its id, severity (`error`, `warning`, `info`), the fields it applies to, where the value sits in the
+field (a path through the catalog's pattern), the condition as a small expression in `v` (`0 <= v <= 100`,
+`v in {0, 1, 2}`, `v & ~0x3F == 0`, `v is None or target_type(v) in {'KYWD'}`, `v == count('LVLO')`, ...) and what a
+valid value is in plain English. A severity is changed by editing its row. Rules an expression can't say are
+checked in code, each tied to its rule id (`status` `code`); rows with `status` `off` are not checked and say why.
+Each value a rule rejects is a finding whose code is the rule id, with the form, the field, the value, what a valid
+one is and why it matters in the Creation Kit or the game. A rule on a FormID's target reads the masters' files
+(`--data`); a target in a master that can't be read is not judged, and the report says how many were not.
+
+```
+skqeedit check X.esp --data <folder>                      structure checks plus the rules' errors and warnings
+skqeedit check X.esp --validation info                    every severity (error, warning, info; off)
+skqeedit check X.esp --rule F-WEAP-001,C-NAVI-*           only those rules (a trailing * matches a prefix)
+skqeedit check X.esp --no-validation                      the structure checks only
+skqeedit rules [--all] [--json]                           the rules: how each is checked, and where it is placed
+```
+
 **Rebuilding from a database.** `skqe build-db --with rebuild` also stores what the
 decoded tables can't say about a file (the `rb_` tables: group layout, header words,
 field order, and each field's residuals such as string IDs, non-zero padding or text
