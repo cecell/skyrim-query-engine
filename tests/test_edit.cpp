@@ -7029,6 +7029,7 @@ void TestCheckDamageFindings() {
 #include "test_edit_menu2.inc"
 #include "test_edit_menu3.inc"
 #include "test_position_rules.inc"
+#include "test_position_rules2.inc"
 
 }  // namespace
 
@@ -7200,6 +7201,7 @@ int wmain(int argc, wchar_t** argv) {
     RunEditMenu2Tests();
     RunEditMenu3Tests();
     RunPositionRuleTests();
+    RunPositionRule2Tests();
     RemoveTestTemp();
     printf("%d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;
