@@ -377,7 +377,7 @@ void TestMenuUnknownAreaChildWorld() {
     WriteBytes(in, ChildWorldPlugin());
     const int n = MenuNumber(in, "City.esp:000832", "DATA.pos_x");
     CHECK(n > 0);
-    MenuRun r = RunPerson(L"edit " + Q(in) + L" --form City.esp:000832", Line(n) + "5000\n" + Line(n) + "9000\n3\n\n/exit\n/exit\n");
+    MenuRun r = RunPerson(L"edit " + Q(in) + L" --form City.esp:000832", Line(n) + "5000\n" + Line(n) + "9000\n1\n3\n\n/exit\n/exit\n");
     CHECK(r.code == 0);
     const size_t second = r.out.find("value> 9000");
     const size_t ask = r.out.find("? unknown_area");
