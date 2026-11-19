@@ -4806,7 +4806,7 @@ void TestRecordOpsNextIdHighByte() {
     {
         // One editor ID rule for every op: duplicate_edid, and force does not accept a duplicate in a copy.
         Fixture f(plugin(0x00000801));
-        OpResult r = f.ed->Apply(Op(R"({"op":"duplicate","form":"Test.esp:000800","force":true})"));
+        OpResult r = f.ed->Apply(Op(R"({"op":"duplicate","form":"Test.esp:000800","edid":"k","force":true})"));
         CHECK(!r.ok && r.code == "duplicate_edid");
         r = f.ed->Apply(Op(R"({"op":"add-record","type":"KYWD","edid":"k"})"));
         CHECK(!r.ok && r.code == "duplicate_edid");

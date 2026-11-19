@@ -664,8 +664,15 @@ in `src/edit/ops.h`, with undo, redo and structured results).
   at its next free object ID (the light and `HEDR` rules of `add-record`), remapped and with masters added as
   `copy-as-override` does; a placed reference or an INFO goes into an override of its cell or topic, an interior cell
   into the block of its new ID. `duplicate` does the same inside one plugin, into the record's own group. The bytes,
-  flags, form version and record header are the source's. The editor ID is kept unless `edid` gives one, and refused
-  when a record of the plugin already has it (so a duplicate of a named record always needs one). Not for LAND, NAVM,
+  flags, form version and record header are the source's. `copy-as-new` keeps the editor ID unless `edid` gives one,
+  and refuses one a record of the plugin already has. `duplicate` without `edid` names the copy as the Creation Kit
+  names a duplicate: trailing digits come off and their number counts on, the stem gets `DUPLICATE` (unless the name
+  already holds that word, in any case) and the first free number of at least 3 digits (`IronDagger` ->
+  `IronDaggerDUPLICATE001`, `IronDaggerDUPLICATE001` -> `IronDaggerDUPLICATE002`, `Sword01` -> `SwordDUPLICATE002`).
+  Free means no record of the plugin (copies made earlier in the run included) or of its masters and theirs (read
+  from `--data`; a warning says when they can't be read) has it, in any case. Names over 259 characters are refused;
+  a record without an editor ID gives a copy without one; a game setting still needs `edid`. The result's
+  `newEditorId` says the name. Not for LAND, NAVM,
   NAVI, exterior cells or deleted records. Into a localized plugin, both give each text field a new string ID holding
   the source's text, as `copy-as-override` does.
 - **`change-formid`** gives one of the plugin's own records a new object ID: every FormID and group label pointing at

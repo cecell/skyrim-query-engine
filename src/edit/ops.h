@@ -12,6 +12,7 @@
 
 #include <map>
 #include <set>
+#include <unordered_set>
 #include <memory>
 #include <string>
 #include <vector>
@@ -97,6 +98,9 @@ struct OpResult {
     std::vector<std::string> notes;  // what an op did beyond what was asked, nothing to worry about (a reference re-homed)
     std::vector<Change> changes;
     std::string newForm;  // add-record, copy-as-new, duplicate, change-formid: the form it made
+    // duplicate: the copy's editor ID ("" when it has none), written as newEditorId when reportEditorId is set.
+    bool reportEditorId = false;
+    std::string newEditorId;
     std::vector<std::string> possibleMisses;  // add-master, copy: values that look like FormIDs the catalog does not mark
     std::vector<std::string> uses;            // remove-master refused: where the master is still pointed at (the first 50)
     std::shared_ptr<MapApplied> mapApplied;   // apply-map, change-formid
@@ -347,6 +351,8 @@ private:
     std::wstring dataDir_;
     std::map<std::string, int> loadRank_;  // lower-case name -> position in the load order
     std::map<std::wstring, std::unique_ptr<Document>> sources_;  // plugins copied from
+    // duplicate's naming: the lower-case editor IDs of a file of the data folder, by its path (read once).
+    std::map<std::wstring, std::unordered_set<std::string>> fileEdids_;
     std::map<std::string, std::unique_ptr<StringTables>> sourceStrings_;  // their text, by plugin name + language
     // The plugin's own IDs that broken references name, for the tree they were found in (add-record skips them).
     NodePtr danglingRoot_;

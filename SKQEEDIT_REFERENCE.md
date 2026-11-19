@@ -40,7 +40,7 @@ skqeedit ops                                                       every op with
 | `add-record` | `type` | a new record (`edid`, `subs`, `parent` for cell children) |
 | `copy-as-override` | `from`, `form` | a master's record into this plugin as an override |
 | `copy-as-new` | `from`, `form` | a record of another plugin as a new record of this one |
-| `duplicate` | `form` | a copy of a record with a new FormID |
+| `duplicate` | `form` | a copy of a record with a new FormID, named `<stem>DUPLICATE001` and up as the Creation Kit names it unless `edid` is given (result: `newEditorId`) |
 | `change-formid` | `form`, `objectId` | renumber one own record and every reference to it |
 | `remove-override` / `delete-record` | `form` | drop an override / delete a record (`withChildren`) |
 | `set-flags` | `form`, `set` / `clear` | record header flags (`"0x400"`) |
