@@ -210,6 +210,8 @@ COMMANDS
                                   femalehead.dds"); no question = interactive console
   skqe build-assets [options]      a SQLite database of every asset file (Data, mod
                                   staging folders, MO2, BSA contents) with winners
+  skqe assets sync --db assets.db  bring an asset database up to date in place
+                                  (reads only new and changed files)
   skqe search <text>               find files by name in Data and its BSAs;
                                   --all adds the staging folder, each file once
   skqe staging                     where Vortex or MO2 keeps this game's mods
@@ -1024,6 +1026,51 @@ EXAMPLES
   ATTACH 'skyrim.db' AS lo;  -- the plugin DB
 )HELP";
 
+const char kHelpAssetsSync[] = R"HELP(skqe assets sync --db <assets.db> [options]
+
+Brings an asset database (skqe build-assets) up to date in place: the result
+equals a fresh build-assets of the same inputs, apart from row ids
+(file_id, path_id, root_id), timestamps and ANALYZE statistics.
+
+It walks every root as the build does and compares each loose file with its
+row by path, size, mtime, NTFS file ID and write time (files.file_ref,
+files.write_time). Only new and changed files are read; a changed .bsa has
+every packed file read again. Gone files are deleted with their detail
+rows. in_data (hardlinks), the archive load plan (load_rank, loaded_by,
+plugin: plugins.txt, Skyrim.ccc, the ini archive lists), is_winner,
+nif_textures.path_id, roots and the counts in skqe_meta are recomputed.
+All in one transaction: a failure leaves the database as it was.
+
+It builds fresh (into the same file) instead, saying why, when the change
+is so big that a build is faster (more than half the reads), when the
+database has another schema version, or when it was built by an older skqe
+without file stamps.
+
+OPTIONS
+  --db <assets.db>         the database to update.
+  --data <folder>          Data folder. Default: the one it was built from.
+  --staging <root>|auto    staging root (auto: see skqe staging), or
+  --mo2 <instance> --profile <name>
+                           an MO2 instance. Default: what it was built from.
+  --load-order <file>      plugins.txt. Default: what it was built with.
+  --threads <n>            read threads (default: logical cores - 1).
+  --dry-run                say what would change (or why it would rebuild);
+                           change nothing.
+  --no-rebuild             fail instead of falling back to a fresh build.
+  --quiet                  no progress output.
+  The hash setting and skipped extras are always the ones it was built with.
+
+skqe assets compare <a.db> <b.db> tells whether two asset databases hold the
+same: every table, ids mapped to what they stand for (a file to its root,
+path and archive), row order, build / edit times and statistics ignored.
+Exit code 0 when equal; otherwise the differing rows are listed.
+
+EXAMPLES
+  skqe assets sync --db assets.db
+  skqe assets sync --db assets.db --dry-run
+  skqe assets sync --db assets.db --load-order "%LOCALAPPDATA%\Skyrim Special Edition\plugins.txt"
+)HELP";
+
 int Usage() {
     fprintf(stderr,
             "usage:\n"
@@ -1036,6 +1083,7 @@ int Usage() {
             "  skqe build-db --out <db> --data <Data> [--load-order plugins.txt | --plugins a,b,..] [--with m,..] [--skip e,..]\n"
             "  skqe db add <module>[,..] --db <db>\n"
             "  skqe build-assets --out <db> --data <Data> [--staging <root> | --mo2 <dir> --profile <p>]\n"
+            "  skqe assets sync --db <db> [--dry-run] [--no-rebuild]\n"
             "  skqe help [command]      (full explanation)\n");
     return 2;
 }
@@ -1044,6 +1092,7 @@ int Help(const std::string& topic) {
     const char* text = topic == "info" ? kHelpInfo : topic == "fields" ? kHelpFields : topic == "staging" ? kHelpStaging : topic == "search" ? kHelpSearch
                      : topic == "export" ? kHelpExport : topic == "diff" ? kHelpDiff : topic == "build-db" ? kHelpBuildDb
                      : topic == "db" ? kHelpDb : topic == "build-assets" ? kHelpBuildAssets
+                     : topic == "assets" ? kHelpAssetsSync
                      : topic == "dbq" ? kHelpDbq : kHelp;
     _setmode(_fileno(stdout), _O_BINARY);
     fwrite(text, 1, strlen(text), stdout);
@@ -1533,6 +1582,51 @@ int BuildAssetsCommand(int argc, wchar_t** argv) {
     }
     int rc = BuildAssets(opt, &err);
     if (rc) fprintf(stderr, "build-assets: %s\n", err.c_str());
+    return rc;
+}
+
+// skqe assets sync --db <assets.db> [...]
+int AssetsSyncCommand(int argc, wchar_t** argv) {
+    if (argc == 5 && Utf8(argv[2]) == "compare") {
+        std::string report;
+        const bool same = CompareAssetDbs(argv[3], argv[4], &report);
+        fwrite(report.data(), 1, report.size(), stdout);
+        return same ? 0 : 1;
+    }
+    if (argc < 3 || Utf8(argv[2]) != "sync") {
+        fprintf(stderr, "assets: the subcommands are sync and compare (skqe assets sync --help)\n");
+        return 2;
+    }
+    AssetSyncOptions opt;
+    for (int i = 3; i < argc; ++i) {
+        std::string a = Utf8(argv[i]);
+        bool hasNext = i + 1 < argc;
+        if (a == "--db" && hasNext) opt.db = argv[++i];
+        else if (a == "--data" && hasNext) opt.data = argv[++i];
+        else if (a == "--staging" && hasNext) opt.staging = argv[++i];
+        else if (a == "--mo2" && hasNext) opt.mo2 = argv[++i];
+        else if (a == "--profile" && hasNext) opt.profile = argv[++i];
+        else if (a == "--load-order" && hasNext) opt.loadOrderFile = argv[++i];
+        else if (a == "--threads" && hasNext) opt.threads = _wtoi(argv[++i]);
+        else if (a == "--dry-run") opt.dryRun = true;
+        else if (a == "--no-rebuild") opt.noRebuild = true;
+        else if (a == "--quiet") opt.quiet = true;
+        else {
+            fprintf(stderr, "assets sync: unknown option %s (skqe assets sync --help)\n", a.c_str());
+            return 2;
+        }
+    }
+    if (opt.db.empty()) {
+        fprintf(stderr, "assets sync: --db is required (skqe assets sync --help)\n");
+        return 2;
+    }
+    if (!opt.mo2.empty() && opt.profile.empty()) {
+        fprintf(stderr, "assets sync: --mo2 needs --profile\n");
+        return 2;
+    }
+    std::string err;
+    int rc = SyncAssets(opt, &err);
+    if (rc) fprintf(stderr, "assets sync: %s\n", err.c_str());
     return rc;
 }
 
@@ -2964,6 +3058,7 @@ int wmain(int argc, wchar_t** argv) {
     if (arg1 == "db") return DbCommand(argc, argv);
     if (arg1 == "dbq") return DbqCommand(argc, argv);
     if (arg1 == "build-assets") return BuildAssetsCommand(argc, argv);
+    if (arg1 == "assets") return AssetsSyncCommand(argc, argv);
     if (arg1 == "staging") return StagingCommand(argc, argv);
     if (arg1 == "search") return SearchCommand(argc, argv);
     if (arg1 == "export") return ExportCommand(argc, argv);
