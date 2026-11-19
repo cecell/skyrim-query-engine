@@ -48,6 +48,7 @@ add_library(skqe STATIC
     src/itm.cpp
     src/asset_readers.cpp
     src/asset_build.cpp
+    src/asset_compare.cpp
     src/staging_find.cpp
     src/asset_search.cpp
     src/data_files.cpp
