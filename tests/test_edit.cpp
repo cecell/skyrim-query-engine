@@ -7021,6 +7021,7 @@ void TestCheckDamageFindings() {
 #include "test_integration8b.inc"
 #include "test_review317.inc"
 #include "test_flag_names.inc"
+#include "test_field_model.inc"
 
 }  // namespace
 
@@ -7186,6 +7187,7 @@ int wmain(int argc, wchar_t** argv) {
     RunIntegration8bTests();
     RunReview317Tests();
     RunFlagNamesTests();
+    RunFieldModelTests();
     RemoveTestTemp();
     printf("%d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;

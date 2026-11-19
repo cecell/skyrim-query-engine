@@ -1,5 +1,6 @@
 #include "edit/ops.h"
 #include "edit/check.h"
+#include "edit/field_model.h"
 
 #include <windows.h>
 
@@ -238,91 +239,9 @@ bool AppliesTo(const char* rt, const std::string& type) {
     }
 }
 
-// Fields the lookup tables (ut_reference.sql: the tables build-db loads) bind to a flag set or an enumeration: coded
-// values, never FormIDs, so the possible-FormID audit passes them by. Bound as build-db binds them: ut_field_links
-// first ("RT|FS|leaf", "*|FS|leaf"), then the naming rule {rt}_{fs}_{leaf} (flags or enumeration), and {rt}_{fs}
-// (flags) for a subrecord that is one value. No tables found: nothing is coded and the audit is as before.
-struct CodedFields {
-    std::set<std::string> links, flagKinds, enumKinds;
-    CodedFields() {
-        std::string sql;
-        if (!ReadDataFile(L"ut_reference.sql", &sql)) return;
-        sqlite3* db = nullptr;
-        if (sqlite3_open(":memory:", &db) != SQLITE_OK) return;
-        if (sqlite3_exec(db, sql.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK) {
-            auto each = [&](const char* q, auto&& row) {
-                sqlite3_stmt* st = nullptr;
-                if (sqlite3_prepare_v2(db, q, -1, &st, nullptr) != SQLITE_OK) return;
-                while (sqlite3_step(st) == SQLITE_ROW) row(st);
-                sqlite3_finalize(st);
-            };
-            auto text = [](sqlite3_stmt* st, int i) {
-                const unsigned char* t = sqlite3_column_text(st, i);
-                return t ? std::string(reinterpret_cast<const char*>(t)) : std::string();
-            };
-            each("SELECT record_type, subrecord, leaf FROM ut_field_links WHERE enum_kind IS NOT NULL OR flag_kind IS NOT NULL",
-                 [&](sqlite3_stmt* st) { links.insert(text(st, 0) + "|" + text(st, 1) + "|" + text(st, 2)); });
-            each("SELECT kind_name FROM ut_flag_kinds", [&](sqlite3_stmt* st) { flagKinds.insert(text(st, 0)); });
-            each("SELECT kind_name FROM ut_enum_kinds", [&](sqlite3_stmt* st) { enumKinds.insert(text(st, 0)); });
-            each("SELECT record_type, subrecord, leaf, enum_kind, flag_kind FROM ut_field_links", [&](sqlite3_stmt* st) {
-                linkKinds[text(st, 0) + "|" + text(st, 1) + "|" + text(st, 2)] = {text(st, 3), text(st, 4)};
-            });
-            each("SELECT k.kind_name, v.bit, v.label FROM ut_flag_values v JOIN ut_flag_kinds k ON k.id = v.fk_kind ORDER BY v.bit",
-                 [&](sqlite3_stmt* st) { flagBits[text(st, 0)].emplace_back(sqlite3_column_int(st, 1), text(st, 2)); });
-        }
-        sqlite3_close(db);
-    }
-    std::map<std::string, std::pair<std::string, std::string>> linkKinds;  // "RT|FS|leaf" -> {enum kind, flag kind}
-    std::map<std::string, std::vector<std::pair<int, std::string>>> flagBits;  // flag kind -> (bit, label), by bit
-
-    // The flag list (or enumeration) the dictionary binds a value to, by the rule Coded uses: ut_field_links first,
-    // then the naming rule. *isEnum: bound to an enumeration instead. Empty: neither.
-    std::string FlagKindOf(const std::string& rt, const std::string& fs, const std::string& path, bool* isEnum) const {
-        *isEnum = false;
-        std::string leaf = path;
-        size_t cut = leaf.find_last_of(".]");
-        if (cut != std::string::npos) leaf = leaf.substr(cut + 1);
-        for (const std::string& key : {rt + "|" + fs + "|" + leaf, "*|" + fs + "|" + leaf}) {
-            auto it = linkKinds.find(key);
-            if (it == linkKinds.end()) continue;
-            if (!it->second.second.empty()) return it->second.second;
-            if (!it->second.first.empty()) {
-                *isEnum = true;
-                return it->second.first;
-            }
-        }
-        auto lower = [](std::string t) {
-            for (char& c : t) c = static_cast<char>(c >= 'A' && c <= 'Z' ? c + 32 : c);
-            return t;
-        };
-        const std::string rf = lower(rt) + "_" + lower(fs);
-        if (leaf.empty()) return flagKinds.count(rf) ? rf : std::string();
-        if (flagKinds.count(rf + "_" + leaf)) return rf + "_" + leaf;
-        if (enumKinds.count(rf + "_" + leaf)) {
-            *isEnum = true;
-            return rf + "_" + leaf;
-        }
-        return {};
-    }
-    // `path` is a trace leaf's path ("first_person_flags", "[2].flags", "" for a whole-subrecord value).
-    bool Coded(const std::string& rt, const std::string& fs, const std::string& path) const {
-        std::string leaf = path;
-        size_t cut = leaf.find_last_of(".]");
-        if (cut != std::string::npos) leaf = leaf.substr(cut + 1);
-        if (links.count(rt + "|" + fs + "|" + leaf) || links.count("*|" + fs + "|" + leaf)) return true;
-        auto lower = [](std::string t) {
-            for (char& c : t) c = static_cast<char>(c >= 'A' && c <= 'Z' ? c + 32 : c);
-            return t;
-        };
-        const std::string rf = lower(rt) + "_" + lower(fs);
-        if (leaf.empty()) return flagKinds.count(rf) > 0;
-        return flagKinds.count(rf + "_" + leaf) > 0 || enumKinds.count(rf + "_" + leaf) > 0;
-    }
-};
-const CodedFields& Coded() {
-    static const CodedFields c;  // built once, by the first thread that asks (a function-local static is thread-safe)
-    return c;
-}
+// Fields the lookup tables bind to a flag set or an enumeration: coded values, never FormIDs, so the possible-FormID
+// audit passes them by (field_model.h: Dictionary).
+const Dictionary& Coded() { return Dict(); }
 
 // A list whose length sits in a value of another subrecord, not in a subrecord of its own. Every MGEF of the 80
 // Bethesda plugins and of the corpus holds as many ESCE as DATA.counter_effect_count says.
@@ -2418,6 +2337,12 @@ struct Editor::Impl {
         const Pattern* pat = cat.Find(rt, SigText(sig));
         if (!pat) return Fail("no_pattern", rt + "." + SigText(sig) + " has no pattern: give raw bytes");
         Value input = *val;
+        if (PatternIsLeaf(*pat)) {
+            // The same input syntax as set (field_model.h).
+            const LeafSpec spec = SpecOfPattern(rt, SigText(sig), "", pat);
+            std::string why;
+            if (!ParseLeafInput(spec, *val, nullptr, 0, &input, &why)) return Fail("bad_value", SigText(sig) + ": " + why);
+        }
         if (!ResolveInput(*pat, &input)) return false;
         if (!CheckFormTarget(rt, sig, "", *pat, input, *val, BoolOr(op, "force", false))) return false;
         std::string err;
@@ -2502,93 +2427,184 @@ struct Editor::Impl {
         return true;
     }
 
-    // {"add":[..],"remove":[..]} on an integer value: the bits named (by the dictionary's flag list linked to the
-    // value, in any case), numbered (0 = the lowest) or given as a "0x.." mask set or cleared; every other bit, named
-    // or not, stays. *out: the new value, as the field reads it (signed for a signed field).
-    bool FlagBitsValue(const std::string& rt, const std::string& sigText, const std::string& fieldText, const TraceLeaf& leaf,
-                       const uint8_t* cur, const Value& val, Value* out) {
-        const int bits = static_cast<int>(leaf.size) * 8;
-        const uint64_t width = (uint64_t{1} << bits) - 1;  // leaf.size is 1 to 4 (IntegerLeaf)
-        bool isEnum = false;
-        const std::string kind = Coded().FlagKindOf(rt, sigText, leaf.path, &isEnum);
-        if (isEnum) return Fail("bad_value", fieldText + ": an enumeration (" + kind + "), not flags: give one value");
-        const std::vector<std::pair<int, std::string>>* names = nullptr;
-        if (!kind.empty()) {
-            auto it = Coded().flagBits.find(kind);
-            if (it != Coded().flagBits.end()) names = &it->second;
+    // --- the field model -----------------------------------------------------
+
+    // What this editor knows about a leaf beyond its pattern (field_model.h): the record types a FormID may name, and
+    // whether set changes it (a list's length, a count kept in another value). `subs` / `target`: the record's
+    // subrecords, when there is a record (a count is read-only only while its list is there); null for the
+    // catalogue alone.
+    static void AddFieldFacts(const std::string& rt, const Sig& sig, const std::string& path, LeafSpec* s,
+                              const std::vector<SubView>* subs = nullptr, size_t target = 0) {
+        const std::string sigText = SigText(sig);
+        if (s->kind == "formid") {
+            const std::vector<std::string>* types = nullptr;
+            std::vector<std::string> storage;
+            bool typed = false;
+            if (subs && SigIs(sig, "CTDA")) {
+                types = Editor::FieldFormTypesIn(rt, sig, path, (*subs)[target].data, (*subs)[target].size, &storage, &typed);
+            }
+            if (!typed) types = FieldItemTypes(rt, sig, path);
+            if (types) s->targets = *types;
         }
-        auto nameList = [&]() {
-            std::string list;
-            if (names)
-                for (const auto& n : *names)
-                    if (n.first < bits) list += (list.empty() ? "" : ", ") + n.second + " (" + std::to_string(n.first) + ")";
-            return list;
-        };
-        auto digits = [](const std::string& t) {
-            return !t.empty() && std::all_of(t.begin(), t.end(), [](char c) { return c >= '0' && c <= '9'; });
-        };
-        auto maskOf = [&](const Value& item, uint64_t* mask) {
-            if (item.kind() == Value::Kind::Int || (item.IsString() && digits(item.AsString()))) {
-                int64_t n = bits;
-                if (item.kind() == Value::Kind::Int) n = item.AsInt();
-                else if (item.AsString().size() <= 3) n = std::strtoll(item.AsString().c_str(), nullptr, 10);
-                if (n < 0 || n >= bits) {
-                    return Fail("bad_value", fieldText + ": bit " + JsonOf(item) + " is not in a " + std::to_string(bits) + "-bit value (0 to " +
-                                                 std::to_string(bits - 1) + ")");
-                }
-                *mask = uint64_t{1} << n;
-                return true;
-            }
-            if (!item.IsString()) return Fail("bad_value", fieldText + ": a flag is a name, a bit number or a \"0x..\" mask, not " + JsonOf(item));
-            const std::string& t = item.AsString();
-            if (t.size() > 2 && t[0] == '0' && (t[1] == 'x' || t[1] == 'X')) {
-                bool hex = t.size() <= 10 && std::all_of(t.begin() + 2, t.end(), [](char c) { return std::isxdigit(static_cast<unsigned char>(c)) != 0; });
-                uint64_t m = hex ? std::strtoull(t.c_str() + 2, nullptr, 16) : ~uint64_t{0};
-                if (!hex || (m & ~width)) {
-                    return Fail("bad_value", fieldText + ": the mask " + t + " is not hex digits that fit a " + std::to_string(bits) + "-bit value");
-                }
-                *mask = m;
-                return true;
-            }
-            if (!names) {
-                return Fail("bad_value", fieldText + ": no flag names here (the dictionary links no flag list to it): give bit numbers or \"0x..\" masks, not \"" +
-                                             t + "\"");
-            }
-            uint64_t m = 0;
-            for (const auto& n : *names)
-                if (n.first < bits && Lower(n.second) == Lower(t)) m |= uint64_t{1} << n.first;
-            if (!m) return Fail("bad_value", fieldText + ": no flag named \"" + t + "\" in " + kind + "; names: " + nameList());
-            *mask = m;
-            return true;
-        };
-        for (const auto& m : val.Members()) {
-            if (m.first != "add" && m.first != "remove") {
-                return Fail("bad_value", fieldText + ": flags take {\"add\":[..],\"remove\":[..]}, not \"" + m.first + "\"");
+        if (!s->editable) return;
+        for (const CountedList& c : kCounted) {
+            if (!AppliesTo(c.rt, rt) || !SigIs(sig, c.count)) continue;
+            bool listThere = !subs;
+            if (subs)
+                for (const SubView& v : *subs) listThere = listThere || SigIs(v.sig, c.list);
+            if (!listThere) continue;
+            s->editable = false;
+            s->why = sigText + " holds the length of " + c.list + ", which follows the list: edit the list (force writes it)";
+        }
+        for (const CountInField& c : kCountedInField) {
+            if (rt == c.rt && sigText == c.holder && path == c.field) {
+                s->editable = false;
+                s->why = std::string("holds how many ") + c.list + " follow: add or remove " + c.list + " (force writes it)";
             }
         }
-        uint64_t raw = 0;
-        for (size_t i = 0; i < leaf.size; ++i) raw |= static_cast<uint64_t>(cur[i]) << (8 * i);
-        for (const char* key : {"add", "remove"}) {
-            const Value* list = val.Find(key);
-            if (!list) continue;
-            if (list->kind() != Value::Kind::List) return Fail("bad_value", fieldText + ": " + key + " takes a list");
-            for (const Value& item : list->Items()) {
-                uint64_t mask = 0;
-                if (!maskOf(item, &mask)) return false;
-                raw = std::strcmp(key, "add") == 0 ? raw | mask : raw & ~mask;
-            }
+        if (sigText == "CTDA" && (path == "type_flags" || path == "run_on")) {
+            s->note = "a condition key: set checks it against the condition's other values as add-condition does";
         }
-        int64_t v = static_cast<int64_t>(raw);
-        if (LeafTypeName(*leaf.pattern).rfind("int", 0) == 0 && ((raw >> (bits - 1)) & 1)) v -= int64_t{1} << bits;
-        *out = Value::Int(v);
-        return true;
     }
 
-    // An integer the flag form ({"add":[..],"remove":[..]}) applies to: a plain integer the catalog shows as a number.
-    static bool IntegerLeaf(const TraceLeaf& leaf) {
-        if (!leaf.pattern || leaf.value.kind() != Value::Kind::Int || leaf.size == 0 || leaf.size > 4) return false;
-        const std::string lt = LeafTypeName(*leaf.pattern);
-        return lt == "uint8" || lt == "uint16" || lt == "uint32" || lt == "int8" || lt == "int16" || lt == "int32" || lt == "hex_uint8";
+    // The spec of one traced leaf of a record of this plugin: the pattern's facts, the value, editability and the
+    // rules that apply.
+    LeafSpec SpecFor(const std::string& rt, const std::vector<SubView>& subs, size_t target, const TraceLeaf& l, const Path& recPath) {
+        const std::string sigText = SigText(subs[target].sig);
+        LeafSpec s = SpecOfPattern(rt, sigText, l.path, l.pattern);
+        s.hasValue = true;
+        s.value = l.value;
+        AddFieldFacts(rt, subs[target].sig, l.path, &s, &subs, target);
+        if (s.editable && l.bound) s.note = "later values depend on it (a selector or a size): set changes it only where the layout stays";
+        if (s.editable) {
+            for (const CatalogOpen::Row& r : e.data_->open.Overlapping(rt, sigText, l.offset, l.size)) {
+                if (r.correction == "SIZE_MISMATCH" || r.correction == "FIELD_SPLIT" || r.correction == "MISSING_FIELD" || r.correction == "REPEAT_WRONG") {
+                    s.editable = false;
+                    s.why = "the catalog's layout here is in question (" + r.correction + "): use raw, or force";
+                }
+            }
+        }
+        AddCellRule(rt, sigText, l.path, recPath, &s);
+        return s;
+    }
+
+    // --- exterior positions ----------------------------------------------------
+
+    // The exterior grid cell a placed reference sits in (not a world's persistent cell, not an interior).
+    bool RefGridCell(const Path& refPath, int32_t* cx, int32_t* cy, uint32_t* world) {
+        Path cell;
+        if (!CellOfChild(refPath, &cell)) return false;
+        if (KindOfCell(cell, world) != CellKind::Grid) return false;
+        return GridOf(*doc.At(cell), cx, cy);
+    }
+
+    // A form's editor ID, here or in the masters' files; else Owner.esm:XXXXXX.
+    std::string NameOf(uint32_t stored) {
+        std::string edid;
+        if (const auto* f = doc.Find(stored); f && !f->empty()) {
+            edid = EditorIdOf(*doc.At((*f)[0]));
+        } else {
+            MasterHit hit;
+            if (FindInMasters(stored, &hit) == 1) edid = EditorIdOf(*hit.d->At(hit.path));
+        }
+        return edid.empty() ? FormKey(stored) : edid;
+    }
+
+    static std::string GridText(int32_t x, int32_t y) { return "(" + std::to_string(x) + ", " + std::to_string(y) + ")"; }
+
+    // A reference of an exterior grid cell moved from (ox, oy) to (nx, ny) by a field edit: true when it stays in its
+    // cell's grid (floor(v / 4096), as move-ref places), or stays in the grid it already lay in outside its cell (a
+    // warning). Else false, with *why naming where it would go: the cell's editor ID (else its FormID), its grid and
+    // its world, or that no cell exists there (this plugin and its masters searched).
+    bool StaysInCell(const Path& refPath, float ox, float oy, float nx, float ny, const std::string& formText, std::string* why) {
+        int32_t cx = 0, cy = 0;
+        uint32_t world = 0;
+        if (!RefGridCell(refPath, &cx, &cy, &world)) return true;
+        const int32_t gx = GridAt(nx), gy = GridAt(ny);
+        if (gx == cx && gy == cy) return true;
+        if (gx == GridAt(ox) && gy == GridAt(oy)) {
+            Warn(formText + " lies outside its cell " + GridText(cx, cy) + " already, in grid " + GridText(gx, gy));
+            return true;
+        }
+        const std::string worldName = NameOf(world);
+        Path p;
+        uint32_t cell = 0;
+        int found = 0;
+        if (GridCellIn(doc, world, gx, gy, &p)) {
+            cell = doc.At(p)->formId();
+            found = 1;
+        } else if (world >> 24 < SelfIndex()) {
+            MasterHit hit;
+            found = GridCellInMasters(world, gx, gy, &hit, &cell);
+        }
+        if (found > 0) {
+            *why = "this would move the reference into cell " + NameOf(cell) + " " + GridText(gx, gy) + " of " + worldName;
+        } else if (found < 0) {
+            Warn(formText + ": the masters' files were not found (give --data), so the cell at " + GridText(gx, gy) + " could not be named");
+            *why = "this would move the reference out of its cell " + GridText(cx, cy) + " into the cell at " + GridText(gx, gy) + " of " + worldName +
+                   " (not named: the masters' files were not found)";
+        } else {
+            *why = "no cell exists at " + GridText(gx, gy) + " in " + worldName + ": the reference would leave its cell " + GridText(cx, cy);
+        }
+        return false;
+    }
+
+    // DATA.pos_x / pos_y of a placed reference in an exterior grid cell: the cell_crossing rule.
+    void AddCellRule(const std::string& rt, const std::string& sigText, const std::string& path, const Path& recPath, LeafSpec* s) {
+        if (!IsPlacedType(rt) || sigText != "DATA" || (path != "pos_x" && path != "pos_y")) return;
+        int32_t cx = 0, cy = 0;
+        uint32_t world = 0;
+        if (!RefGridCell(recPath, &cx, &cy, &world)) return;
+        const bool isX = path == "pos_x";
+        const int32_t c = isX ? cx : cy;
+        LeafRule r;
+        r.id = "cell_crossing";
+        r.severity = "error";
+        r.remedy = "use move-ref to move it to another cell";
+        r.summary = std::string("stays in its cell ") + GridText(cx, cy) + ": " + NumberText(c * 4096.0, false) + " <= " + (isX ? "x" : "y") +
+                    " < " + NumberText((c + 1) * 4096.0, false) + "; another cell: move-ref";
+        r.check = [this, recPath, isX](const Value& input, std::string* why) {
+            double d = 0;
+            if (input.kind() == Value::Kind::Int) {
+                d = static_cast<double>(input.AsInt());
+            } else if (input.kind() == Value::Kind::Float) {
+                d = input.AsFloat();
+            } else if (input.IsString() && !input.AsString().empty()) {
+                char* end = nullptr;
+                d = std::strtod(input.AsString().c_str(), &end);
+                if (*end) return true;
+            } else {
+                return true;  // not a number: the encoder refuses it
+            }
+            float pos[3] = {0, 0, 0};
+            if (!PositionOf(*doc.At(recPath), pos)) return true;
+            float n[2] = {pos[0], pos[1]};
+            n[isX ? 0 : 1] = static_cast<float>(d);
+            return StaysInCell(recPath, pos[0], pos[1], n[0], n[1], FormKey(doc.At(recPath)->formId()), why);
+        };
+        s->rules.push_back(std::move(r));
+    }
+
+    // A whole-subrecord edit of a placed reference's DATA (raw bytes): the same cell_crossing rule.
+    bool KeepsRefCell(const Path& recPath, const std::string& rt, const std::vector<SubView>& before, const std::vector<SubView>& after, bool force,
+                      const std::string& formText, const std::string& fieldText) {
+        if (!IsPlacedType(rt)) return true;
+        auto posOf = [](const std::vector<SubView>& subs, float p[2]) {
+            for (const SubView& s : subs) {
+                if (SigIs(s.sig, "DATA") && s.size >= 8) {
+                    std::memcpy(p, s.data, 8);
+                    return true;
+                }
+            }
+            return false;
+        };
+        float a[2], b[2];
+        if (!posOf(before, a) || !posOf(after, b) || (a[0] == b[0] && a[1] == b[1])) return true;
+        std::string why;
+        if (StaysInCell(recPath, a[0], a[1], b[0], b[1], formText, &why)) return true;
+        if (!force) return Fail("cell_crossing", formText + " " + fieldText + ": " + why + "; use move-ref to move it to another cell (or force)");
+        Warn(formText + " " + fieldText + ": " + why + " (written: force)");
+        return true;
     }
 
     // set with "type" in place of "form": the same set on every record of that type in the plugin, in file order (an
@@ -2764,6 +2780,7 @@ struct Editor::Impl {
                 Warn(fieldText + ": the new bytes do not fit the catalog's pattern");
             }
             if (!KeepsCellPlace(path, oldSubs, b.subs, force, formText)) return false;
+            if (!KeepsRefCell(path, rt, oldSubs, b.subs, force, formText, fieldText)) return false;
             if (rt == "WRLD" && SigIs(fp.sig, "WNAM") && b.subs[target].size >= 4 && U32(b.subs[target].data) &&
                 !CheckWorldParent(stored, U32(b.subs[target].data))) {
                 return false;
@@ -2852,12 +2869,21 @@ struct Editor::Impl {
             }
             Warn(fieldText + ": open catalog row (" + r.correction + ")");
         }
-        Value flagsValue;
-        if (asked->kind() == Value::Kind::Map && IntegerLeaf(*leaf)) {
-            if (!FlagBitsValue(rt, sigText, fieldText, *leaf, b.subs[target].data + leaf->offset, *asked, &flagsValue)) return false;
-            asked = &flagsValue;
+        // The input, read by its value kind's one syntax (field_model.h), the same for every field of that kind.
+        const LeafSpec spec = SpecFor(rt, b.subs, target, *leaf, path);
+        Value input;
+        {
+            std::string why;
+            if (!ParseLeafInput(spec, *asked, b.subs[target].data + leaf->offset, leaf->size, &input, &why)) {
+                return Fail("bad_value", fieldText + ": " + why);
+            }
         }
-        Value input = *asked;
+        // Flag forms and a dictionary's enumeration read back as the number they were written as.
+        Value canonical;
+        if (spec.kind == "flags" || (spec.kind == "int" && asked->kind() == Value::Kind::Map) || (spec.kind == "enum" && spec.from != "catalogue")) {
+            canonical = input;
+            asked = &canonical;
+        }
         if (!ResolveInput(*leaf->pattern, &input)) return false;
         std::vector<std::string> conditionTypes;
         const std::vector<std::string>* allowed = nullptr;
@@ -2889,6 +2915,19 @@ struct Editor::Impl {
                 !force) {
                 return Fail("bad_value", fieldText + ": a bool takes true or false; " + std::to_string(n) +
                                              " is stored only with force");
+            }
+        }
+        // The rules that apply to this value (cell_crossing, validation rules): an error refuses (force: a warning).
+        for (const LeafRule& rule : spec.rules) {
+            std::string why;
+            if (!rule.check || rule.check(input, &why)) continue;
+            if (rule.severity == "error") {
+                if (!force) {
+                    return Fail(rule.id.c_str(), formText + " " + fieldText + ": " + why + (rule.remedy.empty() ? "" : "; " + rule.remedy) + " (or force)");
+                }
+                Warn(formText + " " + fieldText + ": " + why + " (written: force)");
+            } else if (rule.severity == "warning") {
+                Warn(formText + " " + fieldText + ": " + why);
             }
         }
         Bytes encoded;
@@ -9235,6 +9274,142 @@ OpResult Editor::Describe(const std::string& form, std::string* json) {
     WriteJson(out, json);
     impl.res.ok = true;
     return impl.res;
+}
+
+namespace {
+// A field filter: "" every value, "SPIT" a subrecord's, "SPIT.cast_type" one (and the values below it).
+bool FieldMatches(const std::string& field, const std::string& filter) {
+    if (filter.empty() || field == filter) return true;
+    if (field.size() <= filter.size() || field.compare(0, filter.size(), filter) != 0) return false;
+    const char next = field[filter.size()];
+    return next == '.' || next == '[';
+}
+
+// "[2]" -> "[n]": a list's items as StaticLeaves names them.
+std::string AnyIndex(const std::string& path) {
+    std::string out;
+    for (size_t i = 0; i < path.size(); ++i) {
+        if (path[i] == '[') {
+            size_t close = path.find(']', i);
+            if (close != std::string::npos && close > i + 1 &&
+                std::all_of(path.begin() + static_cast<std::ptrdiff_t>(i) + 1, path.begin() + static_cast<std::ptrdiff_t>(close), [](char c) { return c >= '0' && c <= '9'; })) {
+                out += "[n]";
+                i = close;
+                continue;
+            }
+        }
+        out.push_back(path[i]);
+    }
+    return out;
+}
+}  // namespace
+
+OpResult Editor::DescribeFields(const std::string& form, const std::string& field, bool full, Value* out, std::string* text) {
+    Impl impl(*this);
+    Path path;
+    uint32_t stored = 0;
+    Value none = Value::Map();
+    if (!impl.FindUnique(form, none, &path, &stored)) return impl.res;
+    const Node& node = *doc_->At(path);
+    OwnedBody b;
+    if (!impl.LoadBody(node, &b)) return impl.res;
+    const std::string rt = SigText(node.sig());
+    auto traces = TraceSubs(rt, node.formVersion(), localized_, b.subs, *data_->catalog);
+    Value leaves = Value::List();
+    std::string lines;
+    std::map<std::string, size_t> seen, total;
+    for (const SubView& s : b.subs) ++total[SigText(s.sig)];
+    for (size_t i = 0; i < b.subs.size(); ++i) {
+        const std::string sig = SigText(b.subs[i].sig);
+        const size_t nth = seen[sig]++;
+        // A subrecord that occurs more than once is named by its occurrence, as set names it.
+        const std::string base = total[sig] > 1 || data_->catalog->IsMulti(rt, sig) ? sig + "[" + std::to_string(nth) + "]" : sig;
+        auto add = [&](LeafSpec spec) {
+            if (!FieldMatches(spec.field, field)) return;
+            leaves.Items().push_back(SpecJson(spec, full));
+            lines += "  " + SpecText(spec, full) + "\n";
+        };
+        if (!traces[i].hasPattern || !traces[i].decoded) {
+            LeafSpec spec;
+            spec.field = base;
+            spec.kind = "bytes";
+            spec.type = "bytes";
+            spec.note = traces[i].hasPattern ? "does not decode (" + traces[i].failure + "): set it with raw" : "no pattern: set it with raw";
+            add(spec);
+            continue;
+        }
+        for (const TraceLeaf& l : traces[i].leaves) {
+            LeafSpec spec = impl.SpecFor(rt, b.subs, i, l, path);
+            spec.field = l.path.empty() ? base : l.path[0] == '[' ? base + l.path : base + "." + l.path;
+            add(std::move(spec));
+        }
+    }
+    if (!field.empty() && leaves.Items().empty()) {
+        impl.Fail("not_found", "no value at " + field + " in " + rt + " " + form);
+        return impl.res;
+    }
+    Value o = Value::Map();
+    o.Set("ok", Value::Bool(true));
+    o.Set("form", Value::Str(impl.FormKey(stored)));
+    o.Set("type", Value::Str(rt));
+    const std::string edid = Impl::EditorIdOf(node);
+    if (!edid.empty()) o.Set("edid", Value::Str(edid));
+    o.Set("leaves", std::move(leaves));
+    *out = std::move(o);
+    *text = rt + " " + (edid.empty() ? std::string() : edid + " ") + impl.FormKey(stored) + "\n" + lines;
+    impl.res.ok = true;
+    return impl.res;
+}
+
+bool Editor::DescribeTypeField(const PatternCatalog& catalog, const std::string& type, const std::string& field, bool full, Value* out,
+                               std::string* text, std::string* error) {
+    if (type.size() != 4) {
+        *error = "a record type is four characters (NPC_)";
+        return false;
+    }
+    if (field.size() < 4) {
+        *error = "give --field: a subrecord (ACBS) or a value in it (ACBS.flags)";
+        return false;
+    }
+    const std::string sig = field.substr(0, 4);
+    const Pattern* pat = catalog.Find(type, sig);
+    if (!pat) {
+        *error = "the catalogue has no pattern for " + type + "." + sig;
+        return false;
+    }
+    std::string inner = field.substr(4);
+    if (!inner.empty() && inner[0] == '[') {
+        // An occurrence ("CTDA[2].run_on"): every occurrence reads alike.
+        size_t close = inner.find(']');
+        if (close != std::string::npos) inner = inner.substr(close + 1);
+    }
+    if (!inner.empty() && inner[0] == '.') inner = inner.substr(1);
+    const std::string want = AnyIndex(inner);
+    std::vector<std::pair<std::string, const Pattern*>> all;
+    StaticLeaves(*pat, &all);
+    Value leaves = Value::List();
+    std::string lines, names;
+    Sig s;
+    std::memcpy(s.data(), sig.data(), 4);
+    for (const auto& l : all) {
+        names += (names.empty() ? "" : ", ") + (l.first.empty() ? std::string("(whole)") : l.first);
+        if (!want.empty() && !FieldMatches(l.first, want)) continue;
+        LeafSpec spec = SpecOfPattern(type, sig, l.first, l.second);
+        Impl::AddFieldFacts(type, s, l.first, &spec);
+        leaves.Items().push_back(SpecJson(spec, full));
+        lines += "  " + SpecText(spec, full) + "\n";
+    }
+    if (leaves.Items().empty()) {
+        *error = "no value at " + field + " in " + type + "; values of " + sig + ": " + names;
+        return false;
+    }
+    Value o = Value::Map();
+    o.Set("ok", Value::Bool(true));
+    o.Set("type", Value::Str(type));
+    o.Set("leaves", std::move(leaves));
+    *out = std::move(o);
+    *text = type + " (catalogue)\n" + lines;
+    return true;
 }
 
 namespace {

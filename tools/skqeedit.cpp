@@ -1892,6 +1892,71 @@ int CmdShow(const std::vector<std::wstring>& args) {
     return 0;
 }
 
+// skqeedit describe <plugin> --form F [--field P] [--json] [--full] [--data D], or describe --type T --field P [--json]:
+// what each value is, holds and takes (the field model), from the plugin's record or from the catalogue alone.
+int CmdDescribe(const std::vector<std::wstring>& args) {
+    std::wstring plugin, data;
+    std::string form, field, type;
+    bool json = false, full = false;
+    for (size_t i = 0; i < args.size(); ++i) {
+        if (args[i] == L"--form" && i + 1 < args.size()) form = Narrow(args[++i]);
+        else if (args[i] == L"--field" && i + 1 < args.size()) field = Narrow(args[++i]);
+        else if (args[i] == L"--type" && i + 1 < args.size()) type = Narrow(args[++i]);
+        else if (args[i] == L"--data" && i + 1 < args.size()) data = args[++i];
+        else if (args[i] == L"--json") json = true;
+        else if (args[i] == L"--full") full = true;
+        else plugin = args[i];
+    }
+    if (!field.empty()) full = true;
+    auto fail = [&](const char* code, const std::string& message) {
+        if (json) {
+            skqe::Value v = skqe::Value::Map();
+            v.Set("ok", skqe::Value::Bool(false));
+            v.Set("code", skqe::Value::Str(code));
+            v.Set("message", skqe::Value::Str(message));
+            std::string s;
+            skqe::WriteJson(v, &s);
+            puts(s.c_str());
+        } else {
+            fprintf(stderr, "%s: %s\n", code, message.c_str());
+        }
+        return 1;
+    };
+    skqe::Value out;
+    std::string text;
+    if (plugin.empty()) {
+        if (type.empty()) {
+            fprintf(stderr, "usage: skqeedit describe <plugin> --form F [--field P] [--json] [--full] | describe --type T --field P [--json]\n");
+            return 2;
+        }
+        Session s;
+        std::string err;
+        if (!ReadFileText(ExeFolder() + L"patterns.json", &text) || !s.catalog.Load(text, &err)) {
+            fprintf(stderr, "patterns.json: %s\n", err.empty() ? "cannot read it next to skqeedit.exe" : err.c_str());
+            return 2;
+        }
+        if (!Editor::DescribeTypeField(s.catalog, type, field, full, &out, &text, &err)) return fail("not_found", err);
+    } else {
+        if (form.empty()) {
+            fprintf(stderr, "usage: skqeedit describe <plugin> --form F [--field P] [--json] [--full]\n");
+            return 2;
+        }
+        Session s;
+        if (!OpenSession(plugin, &s)) return 2;
+        if (!data.empty()) s.editor->SetDataFolder(data);
+        OpResult r = s.editor->DescribeFields(form, field, full, &out, &text);
+        if (!r.ok) return fail(r.code.c_str(), r.message);
+    }
+    if (json) {
+        std::string j;
+        skqe::WriteJson(out, &j);
+        puts(j.c_str());
+    } else {
+        fputs(text.c_str(), stdout);
+    }
+    return 0;
+}
+
 void Help() {
     puts(R"(skqeedit: writes and edits Skyrim SE plugins. Never writes into a Skyrim
 Special Edition\Data folder, never replaces its input, and leaves every byte it
@@ -1940,6 +2005,12 @@ was not asked to change as it was.
       errors are left in the saved result.
   skqeedit show <plugin> [--form F]
       A record (default TES4): every value, its path, byte offset and size.
+  skqeedit describe <plugin> --form F [--field P] [--json] [--full]
+  skqeedit describe --type T --field P [--json]
+      Read-only. What each value is, holds and takes: kind, value, range,
+      options or flag names (with --field or --full), FormID target types,
+      read-only and why, rules (cell_crossing). --type: from the catalogue
+      and the dictionary alone. See docs/skqeedit-reference.md.
   skqeedit tree <plugin>
       Read-only. Groups and records, one line each: group type and label;
       record type, stored FormID, flags, form version and the header's
@@ -2140,6 +2211,7 @@ int wmain(int argc, wchar_t** argv) {
     if (cmd == L"rebuild") return CmdRebuild(args);
     if (cmd == L"apply") return CmdApply(args);
     if (cmd == L"show") return CmdShow(args);
+    if (cmd == L"describe") return CmdDescribe(args);
     if (cmd == L"tree") return CmdTree(args);
     if (cmd == L"list-dependents") return CmdListDependents(args);
     if (cmd == L"check") return CmdCheck(args);

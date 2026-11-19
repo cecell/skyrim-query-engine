@@ -146,6 +146,7 @@ if(SKQE_EDIT)
         src/edit/formid_map.cpp
         src/edit/check.cpp
         src/edit/ops.cpp
+        src/edit/field_model.cpp
         src/edit/vmad.cpp
         src/edit/upgrade_le.cpp)
     target_link_libraries(skqe_edit PUBLIC skqe PRIVATE skqe_zlib)

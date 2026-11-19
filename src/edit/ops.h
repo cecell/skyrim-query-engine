@@ -171,6 +171,15 @@ public:
     // Every value of a record, with byte ranges. For inspection.
     OpResult Describe(const std::string& form, std::string* json);
 
+    // The field model (field_model.h) of a record's values: every one, or those of `field` ("SPIT" for a subrecord's,
+    // "SPIT.cast_type" for one). full: the option and flag lists (else their count). *out: {"ok","form","type",
+    // "leaves":[LeafSpec JSON]}; *text: a header and one line a value.
+    OpResult DescribeFields(const std::string& form, const std::string& field, bool full, Value* out, std::string* text);
+    // The same from the catalogue and the dictionary alone: a record type's field. False with *error when the type
+    // or field is unknown.
+    static bool DescribeTypeField(const PatternCatalog& catalog, const std::string& type, const std::string& field, bool full, Value* out,
+                                  std::string* text, std::string* error);
+
     // A localized plugin's text fields that hold no 4-byte string ID (a subrecord of another size, or four bytes of
     // text that are no ID of its english table): what a Creation Kit save of a localized plugin leaves. Every op
     // refuses such a plugin (localized_damage; force lets an op that touches no text through). Empty when the

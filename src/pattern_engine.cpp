@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <tuple>
 
 namespace skqe {
@@ -2149,6 +2150,195 @@ bool PatternIsLeaf(const Pattern& p) { return p.type == PType::Prim || p.type ==
 
 bool PatternIsFormIdList(const Pattern& p) {
     return p.type == PType::Repeat && !p.n && p.nPfx == 0 && p.body && p.body->type == PType::Prim && p.body->prim == Prim::Formid;
+}
+
+LeafFacts FactsOfLeaf(const Pattern& p) {
+    LeafFacts f;
+    f.type = LeafTypeName(p);
+    f.disp = p.disp;
+    auto ints = [&f](int width, bool isSigned) {
+        f.width = width;
+        f.isSigned = isSigned;
+        f.hasRange = f.integral = true;
+        const double span = std::ldexp(1.0, width * 8);
+        f.lo = isSigned ? -span / 2 : 0;
+        f.hi = isSigned ? span / 2 - 1 : span - 1;
+    };
+    auto reals = [&f](int width, double lo, double hi) {
+        f.width = width;
+        f.isSigned = lo < 0;
+        f.hasRange = true;
+        f.lo = lo;
+        f.hi = hi;
+    };
+    const double fmax = static_cast<double>(std::numeric_limits<float>::max());
+    if (p.type == PType::Bitfield) {
+        ints(p.size, false);
+        for (const auto& b : p.bits)
+            if (b.first < 32) f.flagNames.emplace_back(b.first, b.second);
+        return f;
+    }
+    if (p.type == PType::Bytes) return f;
+    if (p.type != PType::Prim) return f;
+    switch (p.prim) {
+        case Prim::U8: case Prim::HexU8: case Prim::Bool: ints(1, false); break;
+        case Prim::U16: ints(2, false); break;
+        case Prim::U32: case Prim::Bool32: ints(4, false); break;
+        case Prim::I8: ints(1, true); break;
+        case Prim::I16: ints(2, true); break;
+        case Prim::I32: ints(4, true); break;
+        case Prim::U64: f.width = 8; f.hasRange = f.integral = true; f.lo = 0; f.hi = 18446744073709551615.0; break;
+        case Prim::EnumU8: ints(1, false); break;
+        case Prim::EnumU16: ints(2, false); break;
+        case Prim::EnumU32: ints(4, false); break;
+        case Prim::F32: case Prim::FloatDefault: reals(4, -fmax, fmax); break;
+        case Prim::FloatRad2Deg: case Prim::FloatDefaultRad2Deg: f.width = 4; break;
+        case Prim::FloatColor255: f.width = 4; break;
+        case Prim::F32Div100: reals(4, -fmax / 100, fmax / 100); break;
+        case Prim::I32Div100: reals(4, -2147483648.0 / 100, 2147483647.0 / 100); break;
+        case Prim::I16Div100: reals(2, -32768.0 / 100, 32767.0 / 100); break;
+        case Prim::U8Div100: reals(1, 0, 255.0 / 100); break;
+        case Prim::U16Div100: reals(2, 0, 65535.0 / 100); break;
+        case Prim::U32Div100: reals(4, 0, 4294967295.0 / 100); break;
+        case Prim::U16Div65535: reals(2, 0, 1); break;
+        case Prim::Scaled: {
+            const std::string& r = p.scaledRead;
+            if (r == "float32") {
+                f.width = 4;
+                break;
+            }
+            const int width = r == "uint8" || r == "int8" ? 1 : r == "uint16" || r == "int16" ? 2 : 4;
+            const double span = std::ldexp(1.0, width * 8);
+            double a = r[0] == 'i' ? -span / 2 : 0, b = r[0] == 'i' ? span / 2 - 1 : span - 1;
+            const double div = p.scaledDivisor != 0.0 ? p.scaledDivisor : 1.0;
+            a = (a - p.scaledOffset) / div;
+            b = (b - p.scaledOffset) / div;
+            reals(width, std::min(a, b), std::max(a, b));
+            break;
+        }
+        case Prim::PackedUint:
+        case Prim::PackedInt:
+        case Prim::PackedBool: {
+            f.width = p.size;
+            f.bitLo = p.bitLo;
+            f.bitWidth = p.bitWidth;
+            f.hasRange = f.integral = true;
+            const double span = std::ldexp(1.0, p.bitWidth);
+            f.isSigned = p.prim == Prim::PackedInt;
+            f.lo = f.isSigned ? -span / 2 : 0;
+            f.hi = f.isSigned ? span / 2 - 1 : span - 1;
+            break;
+        }
+        case Prim::PackedRest: {
+            f.width = p.size;
+            const uint32_t width = p.size >= 4 ? 0xFFFFFFFFu : (1u << (8 * p.size)) - 1;
+            f.freeBits = width & ~p.covered;
+            break;
+        }
+        case Prim::Formid: case Prim::Lstring: f.width = 4; break;
+        case Prim::Fourcc: f.width = 4; break;
+        case Prim::ColorRgb: f.width = 3; break;
+        case Prim::ColorRgba: f.width = 4; break;
+        default: break;
+    }
+    if (p.enumMap) {
+        for (const auto& e : *p.enumMap) f.enumNames.emplace_back(strtoll(e.first.c_str(), nullptr, 0), e.second);
+        std::sort(f.enumNames.begin(), f.enumNames.end());
+    }
+    for (const auto& a : p.enumAliases) f.enumAliases.emplace_back(a.first, a.second);
+    return f;
+}
+
+namespace {
+
+// false: the pattern is a skip (an enclosing seq drops it, as Exec does).
+bool StaticWalk(const Pattern& p, std::vector<std::pair<std::string, const Pattern*>>* out) {
+    auto prefix = [](std::vector<std::pair<std::string, const Pattern*>>* v, size_t from, const std::string& seg) {
+        for (size_t i = from; i < v->size(); ++i) {
+            std::string& path = (*v)[i].first;
+            if (path.empty()) path = seg;
+            else if (path[0] == '[') path = seg + path;
+            else path = seg + "." + path;
+        }
+    };
+    switch (p.type) {
+        case PType::Prim:
+        case PType::Bytes:
+        case PType::Bitfield:
+            out->emplace_back("", &p);
+            return true;
+        case PType::Packed:
+            for (const auto& mi : p.items) out->emplace_back(*mi.second, mi.first.get());
+            if (p.rest) out->emplace_back(kUnnamedBits, p.rest.get());
+            return true;
+        case PType::Skip: return false;
+        case PType::Opt:
+        case PType::Window:
+            if (!p.body || !StaticWalk(*p.body, out)) return p.type == PType::Window;
+            return true;
+        case PType::Repeat: {
+            size_t mark = out->size();
+            if (p.body) StaticWalk(*p.body, out);
+            prefix(out, mark, "[n]");
+            return true;
+        }
+        case PType::Union: {
+            std::vector<std::pair<std::string, const Pattern*>> all;
+            bool any = false;
+            auto add = [&](const Pattern& c) {
+                std::vector<std::pair<std::string, const Pattern*>> arm;
+                if (!StaticWalk(c, &arm)) return;
+                any = true;
+                for (auto& l : arm)
+                    if (std::none_of(all.begin(), all.end(), [&](const auto& x) { return x.first == l.first; })) all.push_back(l);
+            };
+            for (const auto& c : p.cases) add(*c.second);
+            for (const auto& r : p.ranges) add(*std::get<2>(r));
+            if (p.deflt) add(*p.deflt);
+            out->insert(out->end(), all.begin(), all.end());
+            return any;
+        }
+        case PType::Seq: {
+            struct Part {
+                std::vector<std::pair<std::string, const Pattern*>> leaves;
+                std::string seg;
+                bool spliced = false;
+            };
+            std::vector<Part> parts;
+            bool labeled = false;
+            size_t next = 0;
+            for (const auto& item : p.items) {
+                Part part;
+                if (Spliced(item)) {
+                    StaticWalk(*item.first, &part.leaves);
+                    part.spliced = labeled = true;
+                    next += item.first->items.size();
+                    parts.push_back(std::move(part));
+                    continue;
+                }
+                if (!StaticWalk(*item.first, &part.leaves)) continue;
+                if (item.second) labeled = true;
+                part.seg = item.second ? *item.second : "_" + std::to_string(next);
+                ++next;
+                parts.push_back(std::move(part));
+            }
+            const bool prefixed = labeled || !p.unwrap || parts.size() != 1;
+            for (size_t i = 0; i < parts.size(); ++i) {
+                size_t mark = out->size();
+                out->insert(out->end(), parts[i].leaves.begin(), parts[i].leaves.end());
+                if (prefixed && !parts[i].spliced) prefix(out, mark, labeled ? parts[i].seg : "[" + std::to_string(i) + "]");
+            }
+            return true;
+        }
+    }
+    return true;
+}
+
+}  // namespace
+
+void StaticLeaves(const Pattern& pattern, std::vector<std::pair<std::string, const Pattern*>>* out) {
+    out->clear();
+    StaticWalk(pattern, out);
 }
 
 bool ValidDisplay(const std::string& disp, std::string* why) {
