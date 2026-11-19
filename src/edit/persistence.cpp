@@ -1124,6 +1124,7 @@ void CheckPersistence(Editor& ed, const std::function<bool(const std::string&)>&
             masterLinks.insert(masterLinks.end(), theirs.begin(), theirs.end());
         };
         unsigned threads = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
+        if (recs.size() < 2000) threads = 1;
         std::vector<std::thread> pool;
         for (unsigned t = 1; t < threads; ++t) pool.emplace_back(work);
         work();

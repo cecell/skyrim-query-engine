@@ -179,7 +179,7 @@ if(SKQE_FUZZ)
     # annotations). Coverage-instrumented code needs libFuzzer's runtime, so
     # in a fuzz build only skqe_fuzz links: build that target alone.
     foreach(t skqe skqe_edit bsa_reader asset_metadata)
-        target_compile_options(${t} PRIVATE /Zi /fsanitize=address /fsanitize-coverage=inline-8bit-counters
+        target_compile_options(${t} PRIVATE /Zi /bigobj /fsanitize=address /fsanitize-coverage=inline-8bit-counters
             /fsanitize-coverage=edge /fsanitize-coverage=trace-cmp)
     endforeach()
     add_executable(skqe_fuzz tests/fuzz_plugin.cpp)
@@ -190,5 +190,9 @@ if(SKQE_FUZZ)
         COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_CURRENT_SOURCE_DIR}/data/patterns.json
                 $<TARGET_FILE_DIR:skqe_fuzz>/patterns.json
         COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_CURRENT_SOURCE_DIR}/data/validation_rules.csv
-                $<TARGET_FILE_DIR:skqe_fuzz>/validation_rules.csv)
+                $<TARGET_FILE_DIR:skqe_fuzz>/validation_rules.csv
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_CURRENT_SOURCE_DIR}/data/field_order.csv
+                $<TARGET_FILE_DIR:skqe_fuzz>/field_order.csv
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_CURRENT_SOURCE_DIR}/data/persistence_reasons.csv
+                $<TARGET_FILE_DIR:skqe_fuzz>/persistence_reasons.csv)
 endif()
