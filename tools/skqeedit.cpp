@@ -2014,7 +2014,7 @@ was not asked to change as it was.
       Read-only. What each value is, holds and takes: kind, value, range,
       options or flag names (with --field or --full), FormID target types,
       read-only and why, rules (cell_crossing, unknown_area). --type: from
-      the catalogue and the dictionary alone. See docs/skqeedit-reference.md.
+      the catalogue and the dictionary alone. See SKQEEDIT_REFERENCE.md.
   skqeedit edit <plugin> --form F [--data <folder>] [--load-order <plugins.txt>] [--db <x.db>].. [--overwrite] [--ascii] [--no-color]
       A terminal menu over one record: its values numbered, grouped by
       subrecord; a number edits one (enum: pick an option; flags: toggle;

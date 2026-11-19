@@ -172,6 +172,20 @@ std::string RangeText(const Leaf& l) {
     return FloatText(lo.AsFloat()) + " - " + FloatText(hi.AsFloat());
 }
 
+// Labels the options give to several values (describe's "ambiguous"): set takes them only as numbers.
+std::set<std::string> AmbiguousOf(const Leaf& l) {
+    std::set<std::string> out;
+    if (const Value* a = l.spec.Find("ambiguous"))
+        for (const Value& x : a->Items())
+            if (x.IsString()) out.insert(x.AsString());
+    return out;
+}
+
+// An option's or a flag's label in a pick list, marked when it is ambiguous.
+std::string LabelCell(const std::string& label, const std::set<std::string>& ambiguous) {
+    return ambiguous.count(label) ? label + " (several values: pick by number)" : label;
+}
+
 size_t CountOf(const Leaf& l, const char* key) {
     const Value* v = l.spec.Find(key);
     return v ? v->Items().size() : 0;
@@ -599,6 +613,7 @@ void Menu::Edit(size_t i, bool* eof) {
 void Menu::EditEnum(const Leaf& l, bool* eof) {
     const Value& opts = *l.spec.Find("options");
     const Value* cur = l.spec.Find("value");
+    const std::set<std::string> ambiguous = AmbiguousOf(l);
     size_t first = 0;
     while (true) {
         con::Grid g;
@@ -608,7 +623,7 @@ void Menu::EditEnum(const Leaf& l, bool* eof) {
         for (size_t k = first; k < end; ++k) {
             const Value& o = opts.Items()[k];
             const bool now = cur && cur->kind() == Value::Kind::Int && o.Items()[0].AsInt() == cur->AsInt();
-            g.rows.push_back({std::to_string(k + 1), now ? "*" : "", o.Items()[1].AsString(), std::to_string(o.Items()[0].AsInt())});
+            g.rows.push_back({std::to_string(k + 1), now ? "*" : "", LabelCell(o.Items()[1].AsString(), ambiguous), std::to_string(o.Items()[0].AsInt())});
         }
         con::PrintGrid(g, 4);
         if (opts.Items().size() > kPage)
@@ -657,9 +672,10 @@ void Menu::EditFlags(size_t i, bool* eof) {
         if (const Value* s = l.spec.Find("set"))
             for (const Value& n : s->Items()) on.insert(n.AsString());
         const Value& flags = *l.spec.Find("flags");
+        const std::set<std::string> ambiguous = AmbiguousOf(l);
         for (size_t k = 0; k < flags.Items().size(); ++k) {
             const std::string& name = flags.Items()[k].Items()[1].AsString();
-            g.rows.push_back({std::to_string(k + 1), on.count(name) ? "[x]" : "[ ]", name, std::to_string(flags.Items()[k].Items()[0].AsInt())});
+            g.rows.push_back({std::to_string(k + 1), on.count(name) ? "[x]" : "[ ]", LabelCell(name, ambiguous), std::to_string(flags.Items()[k].Items()[0].AsInt())});
         }
         con::PrintGrid(g, 4);
         std::string unnamed = Str(l.spec, "unnamed_set");

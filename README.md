@@ -390,7 +390,7 @@ skqeedit tree X.esp                                    groups and record headers
 ```
 
 A compact reference for scripts and assistants (ops, the one input syntax of each value kind, error codes,
-`describe`): [docs/skqeedit-reference.md](docs/skqeedit-reference.md).
+`describe`): [SKQEEDIT_REFERENCE.md](SKQEEDIT_REFERENCE.md).
 
 **The edit menu.** `skqeedit edit X.esp --form F` shows one record's values numbered 1..N, grouped by subrecord. Type
 a number and Enter: an enum lists its options (the current one marked), flags a `[x]` / `[ ]` list to toggle, any

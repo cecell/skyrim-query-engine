@@ -113,6 +113,24 @@ void TestMenuEnumPick() {
     CHECK(r.out.rfind("\xE2\x80\xA2 SPEL", 0) == 0);
 }
 
+void TestMenuAmbiguousLabel() {
+    // DIAL DATA.subtype (now 1, ForceGreet): "Custom" is 0, 3 and 14. The list marks it; typing it is refused (asked again);
+    // a number picks the value it stands for.
+    auto temp = MenuTemp(L"menu_ambiguous");
+    const auto in = temp / L"Dial.esp", out = temp / L"Out.esp";
+    WriteBytes(in, OneRecord("DIAL", Join({Sub("EDID", Str("Topic")), Sub("DATA", Bytes{0, 0, 1, 0})})));
+    const int n = MenuNumber(in, "Dial.esp:000800", "DATA.subtype");
+    CHECK(n > 0);
+    MenuRun r = RunMenu(L"edit " + Q(in) + L" --form Dial.esp:000800 --ascii", Line(n) + "Custom\n4\n/save " + Line(out) + "/exit\n");
+    CHECK(r.code == 0);
+    CHECK(Has(r.out, "| * | ForceGreet") && Has(r.out, "|   | Custom (several values: pick by number)"));
+    CHECK(Has(r.out, "bad_value") && Has(r.out, "give the number"));
+    size_t first = r.out.find("pick> "), second = first == std::string::npos ? first : r.out.find("pick> ", first + 1);
+    CHECK(second != std::string::npos);
+    Bytes data = BytesOf(ReadBytes(out), 0x01000800, "DATA");
+    CHECK(data.size() == 4 && data[2] == 3 && data[3] == 0);
+}
+
 void TestMenuFlagToggle() {
     auto temp = MenuTemp(L"menu_flags");
     const auto in = temp / L"Test.esp", out = temp / L"Out.esp";
@@ -489,6 +507,7 @@ void RunEditMenuTests() {
     std::filesystem::create_directories(state);
     SetEnvironmentVariableW(L"SKQE_DBQ_STATE", state.wstring().c_str());
     TestMenuEnumPick();
+    TestMenuAmbiguousLabel();
     TestMenuFlagToggle();
     TestMenuFloatReprompt();
     TestConfirmKeys();
