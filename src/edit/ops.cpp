@@ -2596,68 +2596,96 @@ struct Editor::Impl {
         s->rules.push_back(std::move(u));
     }
 
-    // Every placed reference an op wrote in an exterior grid cell (a new one, or one whose DATA position changed) is
-    // judged once on its final position, whatever wrote it: set of one value, several or raw bytes, add-sub /
-    // remove-sub, add-record, a bulk set. cell_crossing: the position lies outside its cell's grid; unknown_area: in
-    // no cell with land. Both are questions (Confirm). A reference without DATA lies at (0, 0). Only the changed
-    // parts of the tree are walked (nodes are shared between the trees).
-    bool CheckPlacedRefs(const NodePtr& before, bool force) {
+    // Every placed reference an op wrote in an exterior grid cell is judged once on its final position, whatever wrote
+    // it (set of one value, several or raw bytes, add-sub / remove-sub, add-record, move-ref, a bulk set), when it moved:
+    // its position or its cell changed, or the op made it. A reference is the same record by FormID; ops that change
+    // FormIDs (renumber, compact-light, change-formid, apply-map) move nothing and are not judged. A deleted record is
+    // passed by. A reference with no old copy is judged only when the op makes references (add-record, copy-as-new,
+    // duplicate, copy-as-override; an override of a master's reference is compared with the master's copy when its
+    // file can be read). Without DATA a reference lies at (0, 0).
+    //   cell_crossing: the position lies outside the grid of its cell (after a cell change: of its new cell).
+    //   unknown_area: the position lies in no cell with land; for a reference that is new or changed cell, its own
+    //                 cell's grid is judged too.
+    // Both are questions (Confirm). Only the changed parts of the tree are walked (nodes are shared between the trees).
+    bool CheckPlacedRefs(const NodePtr& before, const std::string& opName, bool force) {
         const Node* oldRoot = before.get();
         if (!oldRoot || oldRoot == &doc.root()) return true;
+        if (opName == "renumber" || opName == "compact-light" || opName == "change-formid" || opName == "apply-map") return true;
+        const bool makes = opName == "add-record" || opName == "copy-as-new" || opName == "duplicate" || opName == "copy-as-override";
         struct Cand {
             Path path;
             const Node* node;
             const Node* old;
+            uint32_t cell, oldCell;  // the CELL whose children group holds it (0: none)
         };
         std::vector<Cand> cands;
         Path at;
-        std::function<void(const Node&, const Node*)> walk = [&](const Node& n, const Node* o) {
+        std::function<void(const Node&, const Node*, uint32_t, uint32_t)> walk = [&](const Node& n, const Node* o, uint32_t cell, uint32_t oldCell) {
             for (uint32_t i = 0; i < n.children.size(); ++i) {
                 const Node* c = n.children[i].get();
                 const Node* oc = o && i < o->children.size() ? o->children[i].get() : nullptr;
                 if (c == oc) continue;
                 at.push_back(i);
                 if (c->isGroup) {
-                    walk(*c, oc && oc->isGroup ? oc : nullptr);
-                } else if (IsPlacedType(SigText(c->sig()))) {
-                    cands.push_back({at, c, oc && !oc->isGroup && oc->formId() == c->formId() && oc->sig() == c->sig() ? oc : nullptr});
+                    const Node* og = oc && oc->isGroup ? oc : nullptr;
+                    walk(*c, og, c->groupType() == 6 ? c->groupLabel() : cell, og ? (og->groupType() == 6 ? og->groupLabel() : oldCell) : 0);
+                } else if (IsPlacedType(SigText(c->sig())) && !(c->flags() & 0x20)) {
+                    const bool same = oc && !oc->isGroup && oc->formId() == c->formId() && oc->sig() == c->sig();
+                    cands.push_back({at, c, same ? oc : nullptr, cell, same ? oldCell : 0});
                 }
                 at.pop_back();
             }
         };
-        walk(doc.root(), oldRoot);
+        walk(doc.root(), oldRoot, 0, 0);
         if (cands.empty()) return true;
-        // The old copies the parallel walk did not line up (the tree's shape changed): by FormID.
-        std::unordered_map<uint32_t, const Node*> olds;
+        // The old copies the parallel walk did not line up (the tree's shape changed): by FormID, with their cell.
+        std::unordered_map<uint32_t, std::pair<const Node*, uint32_t>> olds;
         for (const Cand& c : cands)
-            if (!c.old) olds[c.node->formId()] = nullptr;
+            if (!c.old) olds[c.node->formId()] = {nullptr, 0};
         if (!olds.empty()) {
-            std::function<void(const Node&)> find = [&](const Node& n) {
+            std::function<void(const Node&, uint32_t)> find = [&](const Node& n, uint32_t cell) {
                 for (const auto& ch : n.children) {
-                    if (ch->isGroup) find(*ch);
-                    else if (auto it = olds.find(ch->formId()); it != olds.end() && !it->second && IsPlacedType(SigText(ch->sig()))) it->second = ch.get();
+                    if (ch->isGroup) {
+                        find(*ch, ch->groupType() == 6 ? ch->groupLabel() : cell);
+                    } else if (auto it = olds.find(ch->formId()); it != olds.end() && !it->second.first && IsPlacedType(SigText(ch->sig()))) {
+                        it->second = {ch.get(), cell};
+                    }
                 }
             };
-            find(*oldRoot);
+            find(*oldRoot, 0);
         }
         for (Cand& c : cands) {
-            if (!c.old) c.old = olds[c.node->formId()];
+            if (!c.old) {
+                c.old = olds[c.node->formId()].first;
+                c.oldCell = olds[c.node->formId()].second;
+            }
             float now[3] = {0, 0, 0};
             PositionOf(*c.node, now);
             float was[3] = {0, 0, 0};
             bool known = false;
+            uint32_t wasCell = c.cell;
             if (c.old) {
                 known = true;
+                wasCell = c.oldCell;
                 PositionOf(*c.old, was);
+            } else if (!makes) {
+                continue;  // no old copy, and the op makes no references: nothing of it moved
             } else if (c.node->formId() >> 24 < SelfIndex()) {
-                // An override new to this plugin: where the master has it (when its file can be read).
+                // An override new to this plugin: where the master has it (when its file can be read), in the same cell.
                 MasterHit hit;
                 if (FindInMasters(c.node->formId(), &hit) == 1) {
                     known = true;
                     PositionOf(*hit.d->At(hit.path), was);
                 }
             }
-            if (known && was[0] == now[0] && was[1] == now[1]) continue;
+            bool cellChanged = known && wasCell != c.cell;
+            if (cellChanged && was[0] == now[0] && was[1] == now[1]) {
+                // From the world's persistent cell into the grid at the same position (set-flags clearing Persistent
+                // regroups it): it does not move in the world.
+                const auto* f = doc.Find(wasCell);
+                if (f && !f->empty() && KindOfCell((*f)[0]) == CellKind::Persistent) cellChanged = false;
+            }
+            if (known && !cellChanged && was[0] == now[0] && was[1] == now[1]) continue;
             int32_t cx = 0, cy = 0;
             uint32_t world = 0;
             if (!RefGridCell(c.path, &cx, &cy, &world)) continue;
@@ -2668,12 +2696,23 @@ struct Editor::Impl {
             }
             const std::string formText = FormKey(c.node->formId());
             std::string why;
-            if (!StaysInCell(c.path, was[0], was[1], now[0], now[1], formText, &why) &&
-                !Confirm("cell_crossing", formText + " position: " + why + "; use move-ref to move it to another cell", force)) {
+            if (cellChanged) {
+                const int32_t gx = GridAt(now[0]), gy = GridAt(now[1]);
+                if ((gx != cx || gy != cy) &&
+                    !Confirm("cell_crossing",
+                             formText + " position: its new cell " + NameOf(c.cell) + " " + GridText(cx, cy) + " of " + NameOf(world) +
+                                 " does not hold its position, which lies in grid " + GridText(gx, gy) + "; give move-ref a position in that cell",
+                             force)) {
+                    return false;
+                }
+            } else if (!StaysInCell(c.path, was[0], was[1], now[0], now[1], formText, &why) &&
+                       !Confirm("cell_crossing", formText + " position: " + why + "; use move-ref to move it to another cell", force)) {
                 return false;
             }
             why.clear();
-            if (!InKnownArea(c.path, now[0], now[1], formText, &why) && !Confirm("unknown_area", formText + " position: " + why, force)) return false;
+            if (!InKnownArea(c.path, now[0], now[1], formText, &why, !known || cellChanged) && !Confirm("unknown_area", formText + " position: " + why, force)) {
+                return false;
+            }
         }
         return true;
     }
@@ -2733,12 +2772,13 @@ struct Editor::Impl {
     // A reference of an exterior grid cell moved to (nx, ny): true when that is its own cell's grid, or a cell with
     // land (the world's, or its parent's when the world uses the parent's land data). Else false with *why: the move
     // leaves the known area of the world. Can't tell (a master's file not found): true, with a warning.
-    bool InKnownArea(const Path& refPath, float nx, float ny, const std::string& formText, std::string* why) {
+    // ownCell: judge the reference's own cell's grid too (a new reference, or one that changed cell).
+    bool InKnownArea(const Path& refPath, float nx, float ny, const std::string& formText, std::string* why, bool ownCell = false) {
         int32_t cx = 0, cy = 0;
         uint32_t world = 0;
         if (!RefGridCell(refPath, &cx, &cy, &world)) return true;
         const int32_t gx = GridAt(nx), gy = GridAt(ny);
-        if (gx == cx && gy == cy) return true;
+        if (gx == cx && gy == cy && !ownCell) return true;
         const uint32_t landWorld = LandWorldOf(world);
         const int has = GridHasLand(landWorld, gx, gy);
         if (has == 1) return true;
@@ -4189,9 +4229,6 @@ struct Editor::Impl {
                         std::string why = "the position lies in grid " + gridText(GridAt(pos[0]), GridAt(pos[1])) + ", not in " + cellText + "'s " + gridText(gx, gy);
                         if (!force) return Fail("bad_op", why + " (move by position alone, or force)");
                         Warn(why);
-                    } else if (!hasPos && hasCur && (GridAt(cur[0]) != gx || GridAt(cur[1]) != gy)) {
-                        Warn(formText + "'s position lies in grid " + gridText(GridAt(cur[0]), GridAt(cur[1])) + ", not in " + cellText + "'s " +
-                             gridText(gx, gy) + ": give position to change it");
                     } else if (!hasPos && !hasCur) {
                         Warn(formText + " has no DATA position");
                     }
@@ -8986,7 +9023,10 @@ struct Editor::Impl {
                 while (p <= t.size()) {
                     size_t q = t.find(',', p);
                     if (q == std::string::npos) q = t.size();
-                    if (q > p) kinds.push_back(t.substr(p, q - p));
+                    std::string k = t.substr(p, q - p);
+                    while (!k.empty() && k.front() == ' ') k.erase(0, 1);
+                    while (!k.empty() && k.back() == ' ') k.pop_back();
+                    if (!k.empty()) kinds.push_back(k);
                     p = q + 1;
                 }
             } else if (c->kind() == Value::Kind::List) {
@@ -9314,7 +9354,7 @@ OpResult Editor::Apply(const Value& op) {
     Impl impl(*this);
     bool ok = false;
     try {
-        ok = impl.Dispatch(op) && impl.CheckPlacedRefs(before, BoolOr(op, "force", false));
+        ok = impl.Dispatch(op) && impl.CheckPlacedRefs(before, StrOr(op, "op", ""), BoolOr(op, "force", false));
     } catch (const std::exception& ex) {
         impl.Fail("internal", ex.what());
     }

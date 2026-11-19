@@ -211,7 +211,13 @@ std::string TakesText(const Leaf& l) {
 
 // ---------------------------------------------------------------- state files
 
-std::wstring StatePath(const wchar_t* name) { return skqe::dbq::StateDir() + L"\\" + name; }
+// A file in the dbq state folder; the folder is made when it is missing (with its parents).
+std::wstring StatePath(const wchar_t* name) {
+    const std::wstring dir = skqe::dbq::StateDir();
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    return dir + L"\\" + name;
+}
 
 std::vector<std::wstring> LoadHistory() {
     std::vector<std::wstring> h;
@@ -261,14 +267,20 @@ std::map<std::string, std::string> LoadAnswers() {
     return a;
 }
 
+// Writes the answers into edit_settings.json; the file's other keys are kept. False when it can't be written.
 bool SaveAnswers(const std::map<std::string, std::string>& a) {
+    const std::wstring path = StatePath(L"edit_settings.json");
+    Value v = Value::Map();
+    std::string text, err;
+    Value old;
+    if (ReadText(path, &text) && skqe::ParseJson(text, &old, &err) && old.kind() == Value::Kind::Map) v = old;
     Value m = Value::Map();
     for (const auto& [k, x] : a) m.Set(k, Value::Str(x));
-    Value v = Value::Map();
     v.Set("answers", std::move(m));
-    std::ofstream f(fs::path(StatePath(L"edit_settings.json")), std::ios::binary | std::ios::trunc);
+    std::ofstream f(fs::path(path), std::ios::binary | std::ios::trunc);
     f << Json(v) << "\n";
-    return static_cast<bool>(f);
+    f.close();
+    return !f.fail();
 }
 
 // ---------------------------------------------------------------- processes
@@ -327,6 +339,7 @@ struct Options {
     std::vector<std::wstring> dbs;
     std::string form;
     bool overwrite = false, ascii = false, noColor = false;
+    bool keepGoing = false;  // a script (stdin not a console) goes on after a refusal, as a person would
 };
 
 struct Logged {
@@ -354,7 +367,11 @@ private:
     bool dirty_ = false, exitWarned_ = false;
     std::vector<std::wstring> history_;
     std::map<std::string, std::string> answers_;
-    bool echo_ = false;  // input is a script: echo it
+    bool echo_ = false;    // input is a script: echo it
+    bool strict_ = false;  // a script stops at the first refusal or unexpected question (no --keep-going)
+    std::string stop_;     // why a script stopped
+    std::string pending_;  // a /command typed at a sub-prompt: run at the main prompt
+    size_t line_ = 0;      // script lines read
 
     bool Open(std::string* error);
     std::string Forms(const std::string& text) const;
@@ -362,6 +379,9 @@ private:
     void Header();
     void Table();
     std::string Ask(const std::string& prompt, bool* eof, bool main = false);
+    // A refusal: said; in a strict script the run stops (true: stop now).
+    bool Refuse(const std::string& message, bool* eof);
+    bool Cancelled() const { return !pending_.empty(); }
     void Note(const std::string& s) { con::Out("  " + std::string(con::Dim()) + s + con::Reset() + "\n"); }
     void Error(const std::string& s) { con::Out("  " + std::string(con::Red()) + s + con::Reset() + "\n"); }
     void Good(const std::string& s) { con::Out("  " + std::string(con::Green()) + s + con::Reset() + "\n"); }
@@ -378,15 +398,16 @@ private:
     void Warnings(const OpResult& r);
 
     bool Command(const std::string& line, bool* eof, bool* quit);
-    void Save(const std::string& arg);
+    void Save(const std::string& arg, bool* eof);
+    bool Reopen(std::string* error);
     void Undo();
     void Diff();
     void Check();
-    void Ops(const std::string& arg);
+    void Ops(const std::string& arg, bool* eof);
     void Find(const std::string& question, bool* eof);
     void Prompts(const std::string& arg);
     void Help();
-    bool OpenRow(const std::string& form, const std::string& plugin);
+    bool OpenRow(const std::string& form, const std::string& plugin, bool* eof);
 };
 
 bool Menu::Open(std::string* error) {
@@ -498,11 +519,25 @@ std::string Menu::Ask(const std::string& prompt, bool* eof, bool main) {
         con::Out(std::string(con::Accent()) + prompt + con::Reset());
         fflush(stdout);
         line = con::ReadLine(eof);
-        if (echo_) con::Out(*eof ? "\n" : line + "\n");
+        if (echo_) {
+            ++line_;
+            if (line_ == 1 && line.rfind("\xEF\xBB\xBF", 0) == 0) line.erase(0, 3);  // a UTF-8 BOM (Notepad)
+            con::Out(*eof ? "\n" : line + "\n");
+        }
     }
     while (!line.empty() && (line.back() == ' ' || line.back() == '\t')) line.pop_back();
     size_t s = line.find_first_not_of(" \t");
     line = s == std::string::npos ? "" : line.substr(s);
+    if (!main && !*eof && !line.empty() && line[0] == '/') {
+        // At a sub-prompt a /command leaves it and runs; "//" gives a value that starts with "/".
+        if (line.rfind("//", 0) == 0) {
+            line.erase(0, 1);
+        } else {
+            pending_ = line;
+            Note("left " + prompt.substr(prompt.find_first_not_of(' ')) + "for " + line.substr(0, line.find(' ')));
+            return "";
+        }
+    }
     if (main && !line.empty() && !*eof) {
         if (!con::style().color || echo_) {
             if (history_.empty() || history_.back() != Wd(line)) history_.push_back(Wd(line));
@@ -511,6 +546,14 @@ std::string Menu::Ask(const std::string& prompt, bool* eof, bool main) {
     }
     fflush(stdout);
     return line;
+}
+
+bool Menu::Refuse(const std::string& message, bool* eof) {
+    Error(message);
+    if (!strict_) return false;
+    stop_ = "script line " + std::to_string(line_) + ": " + message;
+    *eof = true;
+    return true;
 }
 
 Value Menu::SetOp(const std::string& field, Value value) const {
@@ -542,7 +585,7 @@ bool Menu::Question(const std::string& kind, const std::string& message, bool* y
     auto kept = answers_.find(kind);
     if (kept != answers_.end()) {
         *yes = kept->second == "yes";
-        Note(kind + ": " + (*yes ? "written" : "not written") + " (your saved answer: " + kept->second + "; /prompts to change it)");
+        Note(kind + ": " + kept->second + " (your saved answer; /prompts to change it)");
         return true;
     }
     std::string text = message;
@@ -550,19 +593,33 @@ bool Menu::Question(const std::string& kind, const std::string& message, bool* y
     if (cut != std::string::npos) text.erase(cut);
     con::Out("  " + std::string(con::Accent()) + "? " + kind + con::Reset() + ": " + text + "\n");
     con::Out("     1  Yes\n     2  Yes and don't show this again\n     3  No\n     4  No and don't show this again\n");
+    if (strict_) Note("a script answers with a line \"" + kind + " <1-4>\"");
     while (true) {
         std::string a = Ask("  answer> ", eof);
         if (*eof) return false;
+        if (Cancelled()) {
+            *yes = false;
+            return true;
+        }
+        if (strict_) {
+            // A script answers this question by name, so a line meant for something else never answers it.
+            if (a.rfind(kind + " ", 0) != 0) {
+                Refuse("the question " + kind + " was asked and the script does not answer it (a line \"" + kind + " <1-4>\" does)", eof);
+                return false;
+            }
+            a = a.substr(kind.size() + 1);
+            a.erase(0, a.find_first_not_of(' '));
+        }
         if (a == "1" || a == "2") *yes = true;
         else if (a == "3" || a == "4" || a.empty()) *yes = false;
         else {
-            Error("answer 1 to 4");
+            if (Refuse("answer 1 to 4", eof)) return false;
             continue;
         }
         if (a == "2" || a == "4") {
             answers_[kind] = *yes ? "yes" : "no";
             if (SaveAnswers(answers_)) Note("kept: " + kind + " is answered " + answers_[kind] + " from now on (/prompts to change it)");
-            else Error("could not write " + N(StatePath(L"edit_settings.json")));
+            else Error("could not write " + N(StatePath(L"edit_settings.json")) + ": the answer holds for this session only");
         }
         return true;
     }
@@ -633,7 +690,7 @@ void Menu::EditEnum(const Leaf& l, bool* eof) {
              std::string(end < opts.Items().size() ? "shows more" : "leaves it as it is"));
         while (true) {
             std::string a = Ask("  pick> ", eof);
-            if (*eof) return;
+            if (*eof || Cancelled()) return;
             if (a.empty()) {
                 if (end < opts.Items().size()) {
                     first = end;
@@ -646,7 +703,7 @@ void Menu::EditEnum(const Leaf& l, bool* eof) {
             if (AllDigits(a)) {
                 size_t k = static_cast<size_t>(std::stoull(a.size() > 9 ? "0" : a));
                 if (k < 1 || k > opts.Items().size()) {
-                    Error(a + ": pick 1 to " + std::to_string(opts.Items().size()));
+                    if (Refuse(a + ": pick 1 to " + std::to_string(opts.Items().size()), eof)) return;
                     continue;
                 }
                 v = Value::Int(opts.Items()[k - 1].Items()[0].AsInt());
@@ -657,8 +714,9 @@ void Menu::EditEnum(const Leaf& l, bool* eof) {
                 ShowChanges(r);
                 return;
             }
-            if (*eof) return;
-            if (out == Outcome::Refused) Error(r.code + ": " + r.message);
+            if (*eof || Cancelled()) return;
+            if (out == Outcome::Kept && strict_) return;
+            if (out == Outcome::Refused && Refuse(r.code + ": " + r.message, eof)) return;
         }
     }
 }
@@ -685,14 +743,14 @@ void Menu::EditFlags(size_t i, bool* eof) {
     show(leaves_[i]);
     while (true) {
         std::string a = Ask("  toggle> ", eof);
-        if (*eof || a.empty()) {
-            if (!*eof) Note("done");
+        if (*eof || Cancelled() || a.empty()) {
+            if (!*eof && !Cancelled()) Note("done");
             return;
         }
         const Leaf& l = leaves_[i];
         const Value& flags = *l.spec.Find("flags");
         if (!AllDigits(a) || a.size() > 9 || std::stoul(a) < 1 || std::stoul(a) > flags.Items().size()) {
-            Error(a + ": toggle 1 to " + std::to_string(flags.Items().size()));
+            if (Refuse(a + ": toggle 1 to " + std::to_string(flags.Items().size()), eof)) return;
             continue;
         }
         const Value& f = flags.Items()[std::stoul(a) - 1];
@@ -713,9 +771,9 @@ void Menu::EditFlags(size_t i, bool* eof) {
                 return;
             }
         } else if (out == Outcome::Refused) {
-            Error(r.code + ": " + r.message);
+            if (Refuse(r.code + ": " + r.message, eof)) return;
         }
-        if (*eof) return;
+        if (*eof || Cancelled()) return;
     }
 }
 
@@ -734,7 +792,7 @@ void Menu::EditValue(const Leaf& l, bool* eof) {
     Note("Enter alone leaves it as it is");
     while (true) {
         std::string a = Ask("  value> ", eof);
-        if (*eof) return;
+        if (*eof || Cancelled()) return;
         if (a.empty()) {
             Note("kept");
             return;
@@ -745,8 +803,9 @@ void Menu::EditValue(const Leaf& l, bool* eof) {
             ShowChanges(r);
             return;
         }
-        if (*eof) return;
-        if (out == Outcome::Refused) Error(r.code + ": " + r.message);
+        if (*eof || Cancelled()) return;
+        if (out == Outcome::Kept && strict_) return;  // a script goes on with its next line at the main prompt
+        if (out == Outcome::Refused && Refuse(r.code + ": " + r.message, eof)) return;
         Note("another value, or Enter to leave it");
     }
 }
@@ -756,7 +815,7 @@ void Menu::EditValue(const Leaf& l, bool* eof) {
 void Menu::Help() {
     con::Out(R"(  a number      edit that value (enum: pick an option; flags: toggle; others: type a value)
   Enter         the next page of values (after the last, the first again, refreshed)
-  /save <file>  write the plugin to <file> (never into a game Data folder; onto the input only with --overwrite)
+  /save <file>  write the plugin to <file> (never into the game's folder; onto the input only with --overwrite)
   /undo         take back the last change
   /diff         the changes so far
   /check        run check on the plugin as it is now (in memory)
@@ -766,79 +825,143 @@ void Menu::Help() {
   /clear        clear the screen and show the record again
   /help         this list
   /exit         leave (asks once when changes are not saved); /quit too
+  At a value, option or answer prompt a /command leaves the prompt and runs; //text gives a value "/text".
+  A script (stdin not a console) stops at the first refusal (exit code 1) unless --keep-going; it answers a
+  question with a line "<kind> <1-4>", e.g. "cell_crossing 1".
 )");
 }
 
-// Where a save may not go: inside a game Data folder (SkyrimSE.exe beside one of the output's folders) or the --data
-// folder; onto the input unless --overwrite.
-void Menu::Save(const std::string& arg) {
-    if (arg.empty()) {
-        Error("/save <file>: name the output file");
-        return;
-    }
+// A path as Windows resolves it, without the \\?\ and \\.\ prefixes (\\?\UNC\server\share -> \\server\share), made
+// absolute and canonical as far as it exists.
+fs::path Normalised(const std::wstring& in) {
+    std::wstring p = in;
+    for (auto& c : p)
+        if (c == L'/') c = L'\\';
+    if (p.rfind(L"\\\\?\\UNC\\", 0) == 0) p = L"\\\\" + p.substr(8);
+    else if (p.rfind(L"\\\\?\\", 0) == 0 || p.rfind(L"\\\\.\\", 0) == 0) p = p.substr(4);
     std::error_code ec;
-    const fs::path out = fs::weakly_canonical(fs::absolute(Wd(arg), ec), ec);
-    for (fs::path p = out.parent_path(); !p.empty(); p = p.parent_path()) {
-        if (fs::exists(p.parent_path() / L"SkyrimSE.exe", ec)) {
-            Error("refused: " + N(out.wstring()) + " is inside a game Data folder (" + N(p.wstring()) +
-                  ", SkyrimSE.exe beside it); the game's files are never written: save elsewhere");
-            return;
+    fs::path a = fs::absolute(fs::path(p), ec);
+    fs::path c = fs::weakly_canonical(a, ec);
+    return ec ? a : c;
+}
+
+// Whether the menu may write `out`: never in the game's folder (the folder that holds SkyrimSE.exe) or below it, never
+// in the --data folder. *why when not.
+bool GuardOutput(const std::wstring& out, const std::wstring& dataDir, std::string* why) {
+    const fs::path o = Normalised(out);
+    std::error_code ec;
+    for (fs::path p = o.parent_path(); !p.empty(); p = p.parent_path()) {
+        if (fs::exists(p / L"SkyrimSE.exe", ec)) {
+            *why = "refused: " + N(o.wstring()) + " is in the game's folder (" + N(p.wstring()) +
+                   ", which holds SkyrimSE.exe) or a game Data folder; the game's files are never written: write elsewhere";
+            return false;
         }
         if (p == p.parent_path()) break;
     }
-    if (!o_.data.empty()) {
-        const fs::path data = fs::weakly_canonical(fs::absolute(o_.data, ec), ec);
-        std::wstring a = Wd(Lower(N(out.parent_path().wstring()))) + L"\\", d = Wd(Lower(N(data.wstring())));
-        if (d.empty() || d.back() != L'\\') d += L"\\";
-        if (a.rfind(d, 0) == 0) {
-            Error("refused: " + N(out.wstring()) + " is inside the --data folder (" + N(data.wstring()) +
-                  "), the game's Data folder: save elsewhere");
-            return;
+    if (!dataDir.empty()) {
+        const fs::path d = Normalised(dataDir);
+        std::wstring a = Wd(Lower(N(o.parent_path().wstring()))) + L"\\", dd = Wd(Lower(N(d.wstring())));
+        if (dd.empty() || dd.back() != L'\\') dd += L'\\';
+        if (a.rfind(dd, 0) == 0) {
+            *why = "refused: " + N(o.wstring()) + " is inside the --data folder (" + N(d.wstring()) + "), the game's Data folder: write elsewhere";
+            return false;
         }
     }
-    const bool ontoInput = fs::exists(out, ec) && fs::equivalent(out, fs::path(o_.plugin), ec);
-    if (ontoInput && !o_.overwrite) {
-        Error("refused: that is the input plugin; save to another file, or start the menu with --overwrite to write onto it");
+    return true;
+}
+
+// Opens the plugin again (after a save onto it) and replays the session's ops onto it, so the edits, the undo steps
+// and /ops stay as they were.
+bool Menu::Reopen(std::string* error) {
+    if (!Open(error)) return false;
+    for (const Logged& l : log_) {
+        OpResult r = editor_->Apply(l.op);
+        if (!r.ok) {
+            *error = "replaying " + Str(l.op, "field") + ": " + r.code + ": " + r.message;
+            return false;
+        }
+    }
+    return Load(form_, error);
+}
+
+void Menu::Save(const std::string& arg, bool* eof) {
+    if (arg.empty()) {
+        Refuse("/save <file>: name the output file", eof);
         return;
     }
     std::string why;
-    if (!ontoInput) {
+    if (!GuardOutput(Wd(arg), o_.data, &why)) {
+        Refuse(why, eof);
+        return;
+    }
+    std::error_code ec;
+    const fs::path out = Normalised(Wd(arg));
+    const fs::path input = Normalised(o_.plugin);
+    // The input by file identity (a hard link is the input too).
+    const bool sameFile = fs::exists(out, ec) && fs::equivalent(out, input, ec);
+    if (sameFile && !o_.overwrite) {
+        Refuse("refused: that is the input plugin; save to another file, or start the menu with --overwrite to write onto it", eof);
+        return;
+    }
+    if (sameFile && Lower(N(out.wstring())) != Lower(N(input.wstring()))) {
+        Refuse("refused: " + N(out.wstring()) + " is another name (a hard link) of the input " + N(input.wstring()) +
+                   "; saving onto it would part the two names: save onto the input's own name, or to another file",
+               eof);
+        return;
+    }
+    if (!sameFile) {
         SaveOptions so;
         so.overwrite = o_.overwrite;
         if (!editor_->Save(out.wstring(), so, &why)) {
-            Error("not saved: " + why);
+            Refuse("not saved: " + why, eof);
             return;
         }
         dirty_ = false;
         Good("saved " + N(out.wstring()));
         return;
     }
-    // Onto the input: written beside it, the input released (it is mapped), then replaced; the session goes on from
-    // the saved file.
+    // Onto the input: written beside it, the input released (it is mapped), then replaced. Either way the session
+    // goes on with its edits: from the saved file, or (the input could not be replaced) replayed onto the input.
     const std::wstring temp = out.wstring() + L".skqeedit-" + std::to_wstring(GetCurrentProcessId());
     if (!editor_->TableOutputs(temp).empty()) {
-        Error("refused: this save writes string tables, which go beside the output by its name: save to another file");
+        Refuse("refused: this save writes string tables, which go beside the output by its name: save to another file", eof);
         return;
     }
     SaveOptions so;
     so.overwrite = true;
     if (!editor_->Save(temp, so, &why)) {
-        Error("not saved: " + why);
+        Refuse("not saved: " + why, eof);
         return;
     }
     editor_.reset();
     doc_.reset();
     Editor::ForgetFileTypes();
-    if (!MoveFileExW(temp.c_str(), out.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        DeleteFileW(temp.c_str());
-        Error("not saved: the input could not be replaced (error " + std::to_string(GetLastError()) + ")");
-    } else {
-        Good("saved onto the input " + N(out.wstring()) + "; undo and /ops start again from it");
-        dirty_ = false;
-    }
-    log_.clear();
     std::string err;
-    if (!Open(&err) || !Load(form_, &err)) Error("reopening the plugin: " + err);
+    if (!MoveFileExW(temp.c_str(), out.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        const DWORD e = GetLastError();
+        if (Reopen(&err)) {
+            DeleteFileW(temp.c_str());
+            Refuse("not saved: the input could not be replaced (error " + std::to_string(e) + ", read-only or in use); the session keeps its " +
+                       std::to_string(log_.size()) + " change(s): save to another file",
+                   eof);
+        } else {
+            // The edits are in the temp file: kept there, and said.
+            Refuse("not saved: the input could not be replaced (error " + std::to_string(e) + "), and reopening it failed (" + err +
+                       "); the edited plugin is kept as " + N(temp),
+                   eof);
+            stop_ = stop_.empty() ? "the session could not go on: the edited plugin is kept as " + N(temp) : stop_;
+            *eof = true;
+        }
+        return;
+    }
+    Good("saved onto the input " + N(out.wstring()) + "; undo and /ops start again from it");
+    dirty_ = false;
+    log_.clear();
+    if (!Open(&err) || !Load(form_, &err)) {
+        Refuse("reopening the plugin: " + err, eof);
+        stop_ = stop_.empty() ? "reopening the plugin: " + err : stop_;
+        *eof = true;
+    }
 }
 
 void Menu::Undo() {
@@ -850,7 +973,7 @@ void Menu::Undo() {
     const Logged l = log_.back();
     log_.pop_back();
     dirty_ = true;
-    Good("undone: set " + Str(l.op, "form") + " " + Str(l.op, "field"));
+    Good("undone: " + Str(l.op, "op") + " " + Str(l.op, "form") + " " + Str(l.op, "field"));
     std::string err;
     if (!Load(form_, &err)) Error(err);
 }
@@ -894,7 +1017,7 @@ void Menu::Check() {
     con::Out(CheckLog(rep));
 }
 
-void Menu::Ops(const std::string& arg) {
+void Menu::Ops(const std::string& arg, bool* eof) {
     std::string text = "[";
     for (size_t i = 0; i < log_.size(); ++i) text += std::string(i ? "," : "") + "\n  " + Json(log_[i].op);
     text += log_.empty() ? "]\n" : "\n]\n";
@@ -902,9 +1025,15 @@ void Menu::Ops(const std::string& arg) {
         con::Out(text);
         return;
     }
-    std::ofstream f(fs::path(Wd(arg)), std::ios::binary | std::ios::trunc);
+    std::string why;
+    if (!GuardOutput(Wd(arg), o_.data, &why)) {
+        Refuse(why, eof);
+        return;
+    }
+    std::ofstream f(Normalised(Wd(arg)), std::ios::binary | std::ios::trunc);
     f << text;
-    if (!f) Error("could not write " + arg);
+    f.close();
+    if (f.fail()) Refuse("could not write " + arg, eof);
     else Good(std::to_string(log_.size()) + " op(s) written to " + arg + " (skqeedit apply " + N(fs::path(o_.plugin).filename().wstring()) +
               " --ops " + arg + " --out <file>)");
 }
@@ -913,12 +1042,17 @@ void Menu::Prompts(const std::string& arg) {
     if (arg.rfind("reset", 0) == 0) {
         std::string kind = arg.size() > 5 ? arg.substr(5) : "";
         kind.erase(0, kind.find_first_not_of(' '));
-        if (kind.empty()) answers_.clear();
-        else if (!answers_.erase(kind)) {
+        std::map<std::string, std::string> next = answers_;
+        if (kind.empty()) next.clear();
+        else if (!next.erase(kind)) {
             Error(kind + ": no answer is kept for it");
             return;
         }
-        SaveAnswers(answers_);
+        if (!SaveAnswers(next)) {
+            Error("not reset: " + N(StatePath(L"edit_settings.json")) + " could not be written");
+            return;
+        }
+        answers_ = next;
         Good(kind.empty() ? "reset: every question is asked again" : "reset: " + kind + " is asked again");
         return;
     }
@@ -936,16 +1070,28 @@ void Menu::Prompts(const std::string& arg) {
     Note("/prompts reset [kind] asks again");
 }
 
+bool IsPluginName(const std::string& s) {
+    const std::string l = Lower(s);
+    if (l.size() <= 4) return false;
+    const std::string ext = l.substr(l.size() - 4);
+    return ext == ".esp" || ext == ".esm" || ext == ".esl";
+}
+
 // /find: skqe dbq "<question>" --json (skqe.exe beside skqeedit.exe), its rows numbered; a number opens one.
+// Which record a row is (fields of dbq's --json answer this relies on, see doc 323):
+//   the form: the column "form" (Owner.esm:XXXXXX), else the question's one slot of kind "form";
+//   the plugin: the first of the columns in_plugin, plugin, winner_in, winning_plugin, winner whose value in this
+//   row is a plugin file name; else, for the family p_records_in_plugin, its one slot of kind "plugin".
+// Nothing else is guessed: a row that says neither is not opened.
 void Menu::Find(const std::string& question, bool* eof) {
     if (question.empty()) {
-        Error("/find <question>, e.g. /find npcs in Skyrim.esm named Lydia");
+        Refuse("/find <question>, e.g. /find npcs in Skyrim.esm", eof);
         return;
     }
     const fs::path skqe = fs::path(ExeFolder()) / L"skqe.exe";
     std::error_code ec;
     if (!fs::exists(skqe, ec)) {
-        Error("/find: skqe.exe not found next to skqeedit.exe (" + N(ExeFolder()) + "); /find runs skqe dbq");
+        Refuse("/find: skqe.exe not found next to skqeedit.exe (" + N(ExeFolder()) + "); /find runs skqe dbq", eof);
         return;
     }
     std::wstring cmd = Quote(skqe.wstring()) + L" dbq " + Quote(Wd(question)) + L" --json";
@@ -955,27 +1101,40 @@ void Menu::Find(const std::string& question, bool* eof) {
     Value a;
     std::string err;
     if (code < 0 || !skqe::ParseJson(out, &a, &err)) {
-        Error("/find: skqe dbq gave no answer" + (code < 0 ? std::string(" (it did not start)") : " (exit code " + std::to_string(code) + ")"));
+        Refuse("/find: skqe dbq gave no answer" + (code < 0 ? std::string(" (it did not start)") : " (exit code " + std::to_string(code) + ")"), eof);
         return;
     }
     const std::string result = Str(a, "result");
     const char* bullet = con::style().unicode ? "\xE2\x80\xA2" : "*";
     con::Out(std::string(con::Accent()) + bullet + con::Reset() + " " + Str(a, "interpreted") + "\n");
     if (!Str(a, "resolved").empty()) Note(Str(a, "resolved"));
+    // The interpretation: its family and its slots of kind form / plugin.
+    Value interp;
+    std::string family, slotForm, slotPlugin;
+    int formSlots = 0, pluginSlots = 0;
+    if (skqe::ParseJson(Str(a, "interpretation"), &interp, &err)) {
+        family = Str(interp, "family");
+        if (const Value* slots = interp.Find("slots"))
+            for (const Value& sl : slots->Items()) {
+                if (Str(sl, "kind") == "form") ++formSlots, slotForm = Str(sl, "text");
+                if (Str(sl, "kind") == "plugin") ++pluginSlots, slotPlugin = Str(sl, "text");
+            }
+    }
     const Value* cols = a.Find("columns");
     const Value* rows = a.Find("rows");
-    int formCol = -1, pluginCol = -1;
+    int formCol = -1;
+    std::vector<int> pluginCols;
     if (cols) {
-        for (size_t c = 0; c < cols->Items().size(); ++c) {
-            const std::string n = cols->Items()[c].AsString();
-            if (n == "form" && formCol < 0) formCol = static_cast<int>(c);
-            for (const char* p : {"in_plugin", "winner_in", "winning_plugin", "plugin"})
-                if (n == p && pluginCol < 0) pluginCol = static_cast<int>(c);
-        }
+        for (const char* want : {"in_plugin", "plugin", "winner_in", "winning_plugin", "winner"})
+            for (size_t c = 0; c < cols->Items().size(); ++c)
+                if (cols->Items()[c].AsString() == want) pluginCols.push_back(static_cast<int>(c));
+        for (size_t c = 0; c < cols->Items().size(); ++c)
+            if (cols->Items()[c].AsString() == "form" && formCol < 0) formCol = static_cast<int>(c);
     }
-    if (result != "rows" || !rows || rows->Items().empty() || formCol < 0) {
+    const bool formFromSlot = formCol < 0 && formSlots == 1;
+    if (result != "rows" || !rows || rows->Items().empty() || (formCol < 0 && !formFromSlot)) {
         if (!Str(a, "message").empty()) Note(Str(a, "message"));
-        if (result == "rows" && rows && !rows->Items().empty()) Note("these rows name no record (no form column): nothing to open");
+        if (result == "rows" && rows && !rows->Items().empty()) Note("these rows name no record: nothing to open");
         else if (result == "rows") Note("no rows");
         else Note("dbq answered " + result + ": ask a question that lists records");
         return;
@@ -993,7 +1152,8 @@ void Menu::Find(const std::string& question, bool* eof) {
         const size_t end = std::min(total, first + kPage);
         for (size_t r = first; r < end; ++r) {
             std::vector<std::string> row = {std::to_string(r + 1)};
-            for (const Value& v : rows->Items()[r].Items()) row.push_back(AllDigits(v.AsString()) && v.AsString().size() > 4 ? con::Grouped(_atoi64(v.AsString().c_str())) : v.AsString());
+            for (const Value& v : rows->Items()[r].Items())
+                row.push_back(AllDigits(v.AsString()) && v.AsString().size() > 4 ? con::Grouped(_atoi64(v.AsString().c_str())) : v.AsString());
             g.rows.push_back(row);
         }
         con::PrintGrid(g);
@@ -1001,7 +1161,7 @@ void Menu::Find(const std::string& question, bool* eof) {
              (end < total ? "shows more" : "goes back"));
         while (true) {
             std::string n = Ask("  open> ", eof);
-            if (*eof) return;
+            if (*eof || Cancelled()) return;
             if (n.empty()) {
                 if (end < total) {
                     first = end;
@@ -1010,27 +1170,44 @@ void Menu::Find(const std::string& question, bool* eof) {
                 return;
             }
             if (!AllDigits(n) || n.size() > 9 || std::stoul(n) < 1 || std::stoul(n) > total) {
-                Error(n + ": open 1 to " + std::to_string(total));
+                if (Refuse(n + ": open 1 to " + std::to_string(total), eof)) return;
                 continue;
             }
             const Value& row = rows->Items()[std::stoul(n) - 1];
-            const std::string form = row.Items()[static_cast<size_t>(formCol)].AsString();
-            const std::string plugin = pluginCol >= 0 ? row.Items()[static_cast<size_t>(pluginCol)].AsString() : "";
-            if (OpenRow(form, plugin)) return;
+            const std::string form = formCol >= 0 ? row.Items()[static_cast<size_t>(formCol)].AsString() : slotForm;
+            std::string plugin;
+            for (int c : pluginCols) {
+                const std::string v = row.Items()[static_cast<size_t>(c)].AsString();
+                if (IsPluginName(v)) {
+                    plugin = v;
+                    break;
+                }
+            }
+            if (plugin.empty() && family == "p_records_in_plugin" && pluginSlots == 1 && IsPluginName(slotPlugin)) plugin = slotPlugin;
+            if (plugin.empty()) {
+                if (Refuse("row " + n + " does not say which plugin its record " + form +
+                               " is from; nothing opened (ask for records in a plugin: /find <type> in X.esp)",
+                           eof)) {
+                    return;
+                }
+                continue;
+            }
+            if (OpenRow(form, plugin, eof)) return;
+            if (*eof) return;
         }
     }
 }
 
-// Opens a record dbq named: in this session when it is this plugin's, else in a new menu (skqeedit edit, the same
-// console) on that plugin's file from --data or beside this one. True when something opened.
-bool Menu::OpenRow(const std::string& form, const std::string& plugin) {
+// Opens a record dbq named in `plugin`: in this session when that is this plugin, else in a new menu (skqeedit edit,
+// the same console) on that plugin's file from --data or beside this one. True when something opened.
+bool Menu::OpenRow(const std::string& form, const std::string& plugin, bool* eof) {
     const std::string mine = N(fs::path(o_.plugin).filename().wstring());
-    if (plugin.empty() || Lower(plugin) == Lower(mine)) {
+    if (Lower(plugin) == Lower(mine)) {
         std::string err;
         const std::string was = form_;
         if (!Load(form, &err)) {
-            Error(err);
             Load(was, &err);
+            Refuse(err, eof);
             return false;
         }
         page_ = 0;
@@ -1048,7 +1225,7 @@ bool Menu::OpenRow(const std::string& form, const std::string& plugin) {
         }
     }
     if (file.empty()) {
-        Error(plugin + " was not found in --data or beside " + mine + ": nothing opened");
+        Refuse(plugin + " was not found in --data or beside " + mine + ": nothing opened", eof);
         return false;
     }
     std::wstring cmd = Quote(fs::path(ExeFolder()) / L"skqeedit.exe") + L" edit " + Quote(file.wstring()) + L" --form " + Wd(form);
@@ -1057,9 +1234,15 @@ bool Menu::OpenRow(const std::string& form, const std::string& plugin) {
     for (const auto& db : o_.dbs) cmd += L" --db " + Quote(db);
     if (o_.ascii) cmd += L" --ascii";
     if (o_.noColor) cmd += L" --no-color";
+    if (o_.keepGoing) cmd += L" --keep-going";
     Note("opening " + form + " in " + plugin + " (a new menu; /exit comes back here)");
     int code = RunProcess(cmd, nullptr);
     Note("back in " + mine + (code == 0 ? "" : " (that menu ended with exit code " + std::to_string(code) + ")"));
+    if (code != 0 && strict_) {
+        stop_ = "the menu on " + plugin + " ended with exit code " + std::to_string(code);
+        *eof = true;
+        return true;
+    }
     Header();
     Table();
     return true;
@@ -1080,7 +1263,7 @@ bool Menu::Command(const std::string& line, bool* eof, bool* quit) {
         }
         *quit = true;
     } else if (cmd == "/save") {
-        Save(arg);
+        Save(arg, eof);
     } else if (cmd == "/undo") {
         Undo();
     } else if (cmd == "/diff") {
@@ -1088,7 +1271,7 @@ bool Menu::Command(const std::string& line, bool* eof, bool* quit) {
     } else if (cmd == "/check") {
         Check();
     } else if (cmd == "/ops") {
-        Ops(arg);
+        Ops(arg, eof);
     } else if (cmd == "/find") {
         Find(arg, eof);
     } else if (cmd == "/prompts") {
@@ -1101,7 +1284,7 @@ bool Menu::Command(const std::string& line, bool* eof, bool* quit) {
         Header();
         Table();
     } else {
-        Error(cmd + ": unknown command; /help lists them");
+        Refuse(cmd + ": unknown command; /help lists them", eof);
     }
     return true;
 }
@@ -1117,6 +1300,7 @@ int Menu::Run() {
         return 1;
     }
     echo_ = !InputIsConsole();
+    strict_ = echo_ && !o_.keepGoing;
     history_ = LoadHistory();
     answers_ = LoadAnswers();
     Header();
@@ -1124,11 +1308,13 @@ int Menu::Run() {
     bool quit = false;
     while (!quit) {
         bool eof = false;
-        std::string line = Ask("> ", &eof, true);
-        if (eof) {
-            if (dirty_) Note("end of input: " + std::to_string(log_.size()) + " change(s) not saved");
-            break;
+        std::string line;
+        if (!pending_.empty()) {
+            line.swap(pending_);
+        } else {
+            line = Ask("> ", &eof, true);
         }
+        if (eof) break;
         if (line.empty()) {
             page_ += kPage;
             if (page_ >= leaves_.size()) page_ = 0;
@@ -1140,15 +1326,18 @@ int Menu::Run() {
             Command(line, &eof, &quit);
         } else {
             int i = numbers_.Find(line);
-            if (i < 0) Error(line + ": no value has that number (1 to " + std::to_string(leaves_.size()) + "); /help lists commands");
+            if (i < 0) Refuse(line + ": no value has that number (1 to " + std::to_string(leaves_.size()) + "); /help lists commands", &eof);
             else Edit(static_cast<size_t>(i), &eof);
         }
-        if (eof) {
-            if (dirty_) Note("end of input: " + std::to_string(log_.size()) + " change(s) not saved");
-            break;
-        }
+        if (eof) break;
     }
     fflush(stdout);
+    if (!stop_.empty()) {
+        fprintf(stderr, "skqeedit edit: script stopped at %s; nothing after it ran%s\n", stop_.c_str(),
+                dirty_ ? ", and the changes since the last /save were not saved" : "");
+        return 1;
+    }
+    if (dirty_) Note("end of input: " + std::to_string(log_.size()) + " change(s) not saved");
     return 0;
 }
 
@@ -1163,6 +1352,7 @@ int CmdEdit(const std::vector<std::wstring>& args) {
         else if (a == L"--load-order" && i + 1 < args.size()) o.loadOrder = args[++i];
         else if (a == L"--db" && i + 1 < args.size()) o.dbs.push_back(args[++i]);
         else if (a == L"--overwrite") o.overwrite = true;
+        else if (a == L"--keep-going") o.keepGoing = true;
         else if (a == L"--ascii") o.ascii = true;
         else if (a == L"--no-color") o.noColor = true;
         else if (a.rfind(L"--", 0) == 0) {
@@ -1173,7 +1363,7 @@ int CmdEdit(const std::vector<std::wstring>& args) {
     if (o.plugin.empty() || o.form.empty()) {
         fprintf(stderr,
                 "usage: skqeedit edit <plugin> --form <Owner.esm:XXXXXX> [--data <folder>] [--load-order <plugins.txt>] [--db <x.db>].. "
-                "[--overwrite] [--ascii] [--no-color]\n");
+                "[--overwrite] [--keep-going] [--ascii] [--no-color]\n");
         return 2;
     }
     con::Setup();

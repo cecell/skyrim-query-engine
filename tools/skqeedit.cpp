@@ -2015,7 +2015,7 @@ was not asked to change as it was.
       options or flag names (with --field or --full), FormID target types,
       read-only and why, rules (cell_crossing, unknown_area). --type: from
       the catalogue and the dictionary alone. See SKQEEDIT_REFERENCE.md.
-  skqeedit edit <plugin> --form F [--data <folder>] [--load-order <plugins.txt>] [--db <x.db>].. [--overwrite] [--ascii] [--no-color]
+  skqeedit edit <plugin> --form F [--data <folder>] [--load-order <plugins.txt>] [--db <x.db>].. [--overwrite] [--keep-going] [--ascii] [--no-color]
       A terminal menu over one record: its values numbered, grouped by
       subrecord; a number edits one (enum: pick an option; flags: toggle;
       others: a value checked against its range). Every change is a set op.
@@ -2023,8 +2023,11 @@ was not asked to change as it was.
       kept with "don't show this again" (/prompts lists and resets them).
       /save <file> /undo /diff /check /ops [file] /find <question> (skqe dbq,
       skqe.exe beside skqeedit.exe) /prompts /clear /help /exit. Never saves
-      into a game Data folder; onto the input only with --overwrite. Reads a
-      script of inputs from stdin too. Exit code 0: saved or quit.
+      into the game's folder or its Data; onto the input only with
+      --overwrite. A /command at any prompt leaves the prompt and runs. Reads a
+      script of inputs from stdin too: it stops at the first refusal (exit 1)
+      unless --keep-going, and answers a question with "<kind> <1-4>".
+      Exit code 0: saved or quit.
   skqeedit tree <plugin>
       Read-only. Groups and records, one line each: group type and label;
       record type, stored FormID, flags, form version and the header's

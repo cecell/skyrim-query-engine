@@ -50,6 +50,8 @@ std::filesystem::path EditExe() {
 }
 
 MenuRun RunMenu(const std::wstring& args, const std::string& input) { return RunMenuWith(EditExe(), args, input); }
+// As a person would: a refusal asks again and the next line answers it (--keep-going).
+MenuRun RunPerson(const std::wstring& args, const std::string& input) { return RunMenu(args + L" --keep-going", input); }
 
 bool Has(const std::string& s, const char* what) { return s.find(what) != std::string::npos; }
 
@@ -121,7 +123,7 @@ void TestMenuAmbiguousLabel() {
     WriteBytes(in, OneRecord("DIAL", Join({Sub("EDID", Str("Topic")), Sub("DATA", Bytes{0, 0, 1, 0})})));
     const int n = MenuNumber(in, "Dial.esp:000800", "DATA.subtype");
     CHECK(n > 0);
-    MenuRun r = RunMenu(L"edit " + Q(in) + L" --form Dial.esp:000800 --ascii", Line(n) + "Custom\n4\n/save " + Line(out) + "/exit\n");
+    MenuRun r = RunPerson(L"edit " + Q(in) + L" --form Dial.esp:000800 --ascii", Line(n) + "Custom\n4\n/save " + Line(out) + "/exit\n");
     CHECK(r.code == 0);
     CHECK(Has(r.out, "| * | ForceGreet") && Has(r.out, "|   | Custom (several values: pick by number)"));
     CHECK(Has(r.out, "bad_value") && Has(r.out, "give the number"));
@@ -156,7 +158,7 @@ void TestMenuFloatReprompt() {
     WriteBytes(in, OneRecord("MUSC", Join({Sub("EDID", Str("Tune")), Sub("PNAM", Bytes{50, 0, 0x10, 0x27})})));
     const int n = MenuNumber(in, "Music.esp:000800", "PNAM.ducking_db");
     CHECK(n > 0);
-    MenuRun r = RunMenu(L"edit " + Q(in) + L" --form Music.esp:000800", Line(n) + "1000\n12.5\n/save " + Line(out) + "/exit\n");
+    MenuRun r = RunPerson(L"edit " + Q(in) + L" --form Music.esp:000800", Line(n) + "1000\n12.5\n/save " + Line(out) + "/exit\n");
     CHECK(r.code == 0);
     CHECK(Has(r.out, "0.000000 - 655.350000"));
     CHECK(Has(r.out, "bad_value"));
@@ -293,9 +295,10 @@ void TestPlacementPaths() {
         r = f.ed->Apply(Op(R"({"op":"add-record","type":"REFR","parent":"Test.esp:000814","subs":[{"sig":"NAME","raw":"000F0000"}]})"));
         CHECK(!r.ok && r.code == "cell_crossing");
         CHECK(Same(f.Out(), in));
-        // Inside its cell (4196, 100): fine. ACHR the same.
+        // Inside its cell (4196, 100), but East has no land: unknown_area. An ACHR without DATA: cell_crossing.
         const std::string inside = std::string(R"({"op":"add-record","type":"REFR","parent":"Test.esp:000814","subs":[{"sig":"NAME","raw":"000F0000"},{"sig":"DATA","raw":"002083450000C842)") + std::string(32, '0') + "\"}]}";
-        CHECK(f.ed->Apply(Op(inside.c_str())).ok);
+        r = f.ed->Apply(Op(inside.c_str()));
+        CHECK(!r.ok && r.confirm == "unknown_area");  // East has no land
         r = f.ed->Apply(Op(R"({"op":"add-record","type":"ACHR","parent":"Test.esp:000814","subs":[{"sig":"NAME","raw":"070D0100"}]})"));
         CHECK(!r.ok && r.code == "cell_crossing");
         // In an interior cell or the persistent cell: any position.
@@ -311,7 +314,7 @@ void TestMenuCellCrossing() {
     CHECK(n > 0);
     const std::wstring args = L"edit " + Q(in) + L" --form World.esp:000812";
     // 3 (No): nothing written; the value prompt again.
-    MenuRun r = RunMenu(args, Line(n) + "5000\n3\n\n/diff\n/exit\n");
+    MenuRun r = RunPerson(args, Line(n) + "5000\n3\n\n/diff\n/exit\n");
     CHECK(r.code == 0);
     // The hint: the cell's x range.
     CHECK(Has(r.out, "0 <= x <= 4095.99"));
@@ -322,14 +325,14 @@ void TestMenuCellCrossing() {
     CHECK(!Has(r.out, "? unknown_area"));
     // 1 (Yes) to both questions: written; /ops carries the confirm.
     const auto out = temp / L"Out.esp", ops = temp / L"ops.json";
-    r = RunMenu(args, Line(n) + "5000\n1\n1\n/ops " + Line(ops) + "/save " + Line(out) + "/exit\n");
+    r = RunPerson(args, Line(n) + "5000\n1\n1\n/ops " + Line(ops) + "/save " + Line(out) + "/exit\n");
     CHECK(r.code == 0 && Has(r.out, "? unknown_area") && Has(r.out, "known area of World"));
     CHECK(BytesOf(ReadBytes(out), 0x01000812, "DATA") == Floats({5000, 100, 0, 0, 0, 0}));
     Bytes j = ReadBytes(ops);
     CHECK(Has(std::string(j.begin(), j.end()), "\"confirm\":[\"cell_crossing\",\"unknown_area\"]"));
     // A position inside the cell asks nothing.
     const auto out2 = temp / L"Out2.esp";
-    r = RunMenu(args, Line(n) + "4000\n/save " + Line(out2) + "/exit\n");
+    r = RunPerson(args, Line(n) + "4000\n/save " + Line(out2) + "/exit\n");
     CHECK(r.code == 0 && std::filesystem::exists(out2) && !Has(r.out, "? cell_crossing"));
 }
 
@@ -341,26 +344,26 @@ void TestMenuMutedAnswers() {
     const std::wstring args = L"edit " + Q(in) + L" --form World.esp:000812";
     const auto settings = TestTemp() / L"dbq_state" / L"edit_settings.json";
     // 4 (No, don't show again): not written, kept in the settings file.
-    MenuRun r = RunMenu(args, Line(n) + "5000\n4\n\n/exit\n");
+    MenuRun r = RunPerson(args, Line(n) + "5000\n4\n\n/exit\n");
     CHECK(r.code == 0 && std::filesystem::exists(settings));
     Bytes sb = ReadBytes(settings);
     CHECK(Has(std::string(sb.begin(), sb.end()), "\"cell_crossing\":\"no\""));
     // The next run answers no silently: one dim line, no question.
-    r = RunMenu(args, Line(n) + "5000\n\n/diff\n/prompts\n/exit\n");
-    CHECK(r.code == 0 && !Has(r.out, "? cell_crossing") && Has(r.out, "your saved answer: no") && Has(r.out, "no changes"));
+    r = RunPerson(args, Line(n) + "5000\n\n/diff\n/prompts\n/exit\n");
+    CHECK(r.code == 0 && !Has(r.out, "? cell_crossing") && Has(r.out, "cell_crossing: no (your saved answer") && Has(r.out, "no changes"));
     CHECK(Has(r.out, "always no"));
     // 2 (Yes, don't show again) after a reset of that one: then answered yes silently.
     const auto out = temp / L"Out.esp";
-    r = RunMenu(args, "/prompts reset cell_crossing\n" + Line(n) + "5000\n2\n1\n/exit\n/exit\n");
+    r = RunPerson(args, "/prompts reset cell_crossing\n" + Line(n) + "5000\n2\n1\n/exit\n/exit\n");
     CHECK(r.code == 0 && Has(r.out, "reset: cell_crossing") && Has(r.out, "? cell_crossing"));
     sb = ReadBytes(settings);
     CHECK(Has(std::string(sb.begin(), sb.end()), "\"cell_crossing\":\"yes\""));
-    r = RunMenu(args, Line(n) + "5000\n1\n/save " + Line(out) + "/prompts\n/exit\n");
-    CHECK(r.code == 0 && !Has(r.out, "? cell_crossing") && Has(r.out, "your saved answer: yes") && Has(r.out, "? unknown_area"));
+    r = RunPerson(args, Line(n) + "5000\n1\n/save " + Line(out) + "/prompts\n/exit\n");
+    CHECK(r.code == 0 && !Has(r.out, "? cell_crossing") && Has(r.out, "cell_crossing: yes (your saved answer") && Has(r.out, "? unknown_area"));
     CHECK(Has(r.out, "always yes"));
     CHECK(BytesOf(ReadBytes(out), 0x01000812, "DATA") == Floats({5000, 100, 0, 0, 0, 0}));
     // /prompts reset (all): asked again.
-    r = RunMenu(args, "/prompts reset\n" + Line(n) + "5000\n3\n\n/exit\n");
+    r = RunPerson(args, "/prompts reset\n" + Line(n) + "5000\n3\n\n/exit\n");
     CHECK(r.code == 0 && Has(r.out, "every question is asked again") && Has(r.out, "? cell_crossing"));
     sb = ReadBytes(settings);
     CHECK(!Has(std::string(sb.begin(), sb.end()), "cell_crossing"));
@@ -373,7 +376,7 @@ void TestMenuUnknownAreaChildWorld() {
     WriteBytes(in, ChildWorldPlugin());
     const int n = MenuNumber(in, "City.esp:000832", "DATA.pos_x");
     CHECK(n > 0);
-    MenuRun r = RunMenu(L"edit " + Q(in) + L" --form City.esp:000832", Line(n) + "5000\n1\n" + Line(n) + "9000\n1\n3\n\n/exit\n/exit\n");
+    MenuRun r = RunPerson(L"edit " + Q(in) + L" --form City.esp:000832", Line(n) + "5000\n1\n" + Line(n) + "9000\n1\n3\n\n/exit\n/exit\n");
     CHECK(r.code == 0);
     const size_t second = r.out.find("value> 9000");
     const size_t ask = r.out.find("? unknown_area");
@@ -432,7 +435,7 @@ void TestMenuSaveRefusals() {
     WriteBytes(temp / L"Game" / L"SkyrimSE.exe", Bytes{0});
     const auto inData = temp / L"Game" / L"Data" / L"X.esp", inSub = temp / L"Game" / L"Data" / L"Sub" / L"X.esp", ok = temp / L"Ok.esp";
     const int n = MenuNumber(in, "Test.esp:000800", "ACBS.Level");
-    MenuRun r = RunMenu(L"edit " + Q(in) + L" --form Test.esp:000800",
+    MenuRun r = RunPerson(L"edit " + Q(in) + L" --form Test.esp:000800",
                         Line(n) + "5\n/save " + Line(inData) + "/save " + Line(inSub) + "/save " + Line(in) + "/save\n/save " + Line(ok) + "/exit\n");
     CHECK(r.code == 0);
     CHECK(!std::filesystem::exists(inData) && !std::filesystem::exists(inSub));
@@ -443,12 +446,12 @@ void TestMenuSaveRefusals() {
     // The folder named by --data counts as the game's.
     std::filesystem::create_directories(temp / L"Masters");
     const auto inMasters = temp / L"Masters" / L"Y.esp";
-    r = RunMenu(L"edit " + Q(in) + L" --form Test.esp:000800 --data " + Q(temp / L"Masters"), Line(n) + "6\n/save " + Line(inMasters) + "/exit\n/exit\n");
+    r = RunPerson(L"edit " + Q(in) + L" --form Test.esp:000800 --data " + Q(temp / L"Masters"), Line(n) + "6\n/save " + Line(inMasters) + "/exit\n/exit\n");
     CHECK(r.code == 0 && !std::filesystem::exists(inMasters) && Has(r.out, "--data"));
     // Leaving with changes not saved asks once; the second /exit leaves.
     CHECK(Has(r.out, "not saved"));
     // --overwrite: onto the input itself.
-    r = RunMenu(L"edit " + Q(in) + L" --form Test.esp:000800 --overwrite", Line(n) + "9\n/save " + Line(in) + "/exit\n");
+    r = RunPerson(L"edit " + Q(in) + L" --form Test.esp:000800 --overwrite", Line(n) + "9\n/save " + Line(in) + "/exit\n");
     CHECK(r.code == 0);
     Bytes acbs = BytesOf(ReadBytes(in), 0x01000800, "ACBS");
     CHECK(acbs.size() >= 10 && acbs[8] == 9);
@@ -465,7 +468,7 @@ void TestMenuFindWithoutSkqe() {
         std::filesystem::copy_file(std::filesystem::path(g_testDataDir) / f, dir / f, ec);
     const auto in = temp / L"Test.esp";
     WriteBytes(in, FlagPlugin());
-    MenuRun r = RunMenuWith(dir / L"skqeedit.exe", L"edit " + Q(in) + L" --form Test.esp:000800", "/find npcs in Test.esp\n/help\n/exit\n");
+    MenuRun r = RunMenuWith(dir / L"skqeedit.exe", L"edit " + Q(in) + L" --form Test.esp:000800 --keep-going", "/find npcs in Test.esp\n/help\n/exit\n");
     CHECK(r.code == 0);
     CHECK(Has(r.out, "skqe.exe") && Has(r.out, "not found"));
     CHECK(Has(r.out, "/find"));  // the help after it: the menu went on
@@ -477,20 +480,20 @@ void TestMenuReadOnlyAndErrors() {
     WriteBytes(in, OneRecord("ARMO", Join({Sub("EDID", Str("Armor")), Sub("KSIZ", U32Bytes(1)), Sub("KWDA", U32Bytes(0x00000F00))})));
     const int n = MenuNumber(in, "Armor.esp:000800", "KSIZ");
     CHECK(n > 0);
-    MenuRun r = RunMenu(L"edit " + Q(in) + L" --form Armor.esp:000800", Line(n) + "/exit\n");
+    MenuRun r = RunPerson(L"edit " + Q(in) + L" --form Armor.esp:000800", Line(n) + "/exit\n");
     CHECK(r.code == 0 && Has(r.out, "read-only") && Has(r.out, "KWDA"));
     // A number past the list, and an unknown command: said, and the menu goes on.
-    r = RunMenu(L"edit " + Q(in) + L" --form Armor.esp:000800", "999\n/nope\n/exit\n");
+    r = RunPerson(L"edit " + Q(in) + L" --form Armor.esp:000800", "999\n/nope\n/exit\n");
     CHECK(r.code == 0 && Has(r.out, "999") && Has(r.out, "/nope"));
     // End of input leaves (quit).
-    r = RunMenu(L"edit " + Q(in) + L" --form Armor.esp:000800", "");
+    r = RunPerson(L"edit " + Q(in) + L" --form Armor.esp:000800", "");
     CHECK(r.code == 0);
     // Errors: exit code not 0, the reason on stderr.
-    r = RunMenu(L"edit " + Q(in) + L" --form Armor.esp:000999", "/exit\n");
+    r = RunPerson(L"edit " + Q(in) + L" --form Armor.esp:000999", "/exit\n");
     CHECK(r.code != 0 && Has(r.err, "000999"));
-    r = RunMenu(L"edit " + Q(in), "/exit\n");
+    r = RunPerson(L"edit " + Q(in), "/exit\n");
     CHECK(r.code != 0 && Has(r.err, "usage"));
-    r = RunMenu(L"edit " + Q(temp / L"Missing.esp") + L" --form Missing.esp:000800", "/exit\n");
+    r = RunPerson(L"edit " + Q(temp / L"Missing.esp") + L" --form Missing.esp:000800", "/exit\n");
     CHECK(r.code != 0 && !r.err.empty());
 }
 

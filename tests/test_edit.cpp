@@ -4355,7 +4355,7 @@ void TestExteriorBlockOrder() {
     // move-ref into a master's grid cell the plugin lacks: the same.
     Fixture m(WorldPlugin(World(0x00000D3C, "Tamriel", GridCell(0x01000801, 40, 0, Rec("REFR", 0, 0x01000802, RefAt(0x00000A01, 40 * 4096 + 10, 10))))));
     m.ed->SetDataFolder(temp.wstring());
-    r = m.ed->Apply(Op(R"({"op":"move-ref","form":"Test.esp:000802","position":[100,100,0]})"));
+    r = m.ed->Apply(Op(R"({"op":"move-ref","form":"Test.esp:000802","position":[100,100,0],"confirm":["unknown_area"]})"));
     CHECK(r.ok);
     CHECK(!GroupsOf(m.Out(), 0x01000802).empty() && GroupsOf(m.Out(), 0x01000802)[0] == std::make_pair(9u, 0x00000910u));
     CHECK((BlockLabels(m.Out(), 0x00000D3C) == std::vector<uint32_t>{Packed(0, 0, 5), Packed(40, 0, 5)}));
@@ -4691,13 +4691,13 @@ void TestMoveRef() {
     CHECK(CountType(out, "CELL") == 6);  // cell A stays, with no children group left
     CHECK(HedrCount(out) == CountForHedrOf(out));
     // Exterior by position: the grid cell holding it, position written.
-    r = f.ed->Apply(Op(R"({"op":"move-ref","form":"Test.esp:000812","position":[5000,100,7]})"));
+    r = f.ed->Apply(Op(R"({"op":"move-ref","form":"Test.esp:000812","position":[5000,100,7],"confirm":["unknown_area"]})"));
     CHECK(r.ok);
     out = f.Out();
     CHECK(!GroupsOf(out, 0x01000812).empty() && GroupsOf(out, 0x01000812)[0] == std::make_pair(9u, 0x01000814u));
     CHECK(BytesOf(out, 0x01000812, "DATA") == Floats({5000, 100, 7, 0, 0, 0}));
     // Into another block: groups made; the LAND stays in (0,0).
-    r = f.ed->Apply(Op(R"({"op":"move-ref","form":"Test.esp:000812","cell":"Test.esp:000815","position":[163900,163900,0]})"));
+    r = f.ed->Apply(Op(R"({"op":"move-ref","form":"Test.esp:000812","cell":"Test.esp:000815","position":[163900,163900,0],"confirm":["unknown_area"]})"));
     CHECK(r.ok);
     out = f.Out();
     CHECK(!GroupsOf(out, 0x01000812).empty() && GroupsOf(out, 0x01000812)[0] == std::make_pair(9u, 0x01000815u));
@@ -4732,10 +4732,10 @@ void TestMoveRef() {
     WriteCellMaster(temp);
     Bytes ov = WorldPlugin(World(0x00000D3C, "Tamriel", GridCell(0x00000910, 0, 0, Rec("REFR", 0, 0x00000911, RefAt(0x00000A01, 100, 100)))));
     Fixture g(ov);
-    r = g.ed->Apply(Op(R"({"op":"move-ref","form":"Skyrim.esm:000911","position":[4200,100,0]})"));
+    r = g.ed->Apply(Op(R"({"op":"move-ref","form":"Skyrim.esm:000911","position":[4200,100,0],"confirm":["unknown_area"]})"));
     CHECK(!r.ok && r.code == "needs_data");
     g.ed->SetDataFolder(temp.wstring());
-    r = g.ed->Apply(Op(R"({"op":"move-ref","form":"Skyrim.esm:000911","position":[4200,100,0]})"));
+    r = g.ed->Apply(Op(R"({"op":"move-ref","form":"Skyrim.esm:000911","position":[4200,100,0],"confirm":["unknown_area"]})"));
     CHECK(r.ok);
     out = g.Out();
     CHECK(!GroupsOf(out, 0x00000911).empty() && GroupsOf(out, 0x00000911)[0] == std::make_pair(9u, 0x00000912u));
@@ -7023,6 +7023,7 @@ void TestCheckDamageFindings() {
 #include "test_flag_names.inc"
 #include "test_field_model.inc"
 #include "test_edit_menu.inc"
+#include "test_edit_menu2.inc"
 
 }  // namespace
 
@@ -7190,6 +7191,7 @@ int wmain(int argc, wchar_t** argv) {
     RunFlagNamesTests();
     RunFieldModelTests();
     RunEditMenuTests();
+    RunEditMenu2Tests();
     RemoveTestTemp();
     printf("%d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;

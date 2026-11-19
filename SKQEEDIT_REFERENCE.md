@@ -84,8 +84,10 @@ its id as the code; `force` writes it with a warning. A rule marked `"confirm": 
 when its `confirm` list names the rule (`force` passes it too).
 
 The two position questions judge every placed reference (REFR, ACHR, PGRE, ...) of an exterior grid cell that an op
-writes, on its final position, whatever wrote it: `set` of one value, several or `raw:` bytes, `add-sub` /
-`remove-sub` of DATA, `add-record` (a reference without DATA lies at (0, 0)), a bulk `set --type`. The cell is
+moves, on its final position, whatever wrote it: `set` of one value, several or `raw:` bytes, `add-sub` /
+`remove-sub` of DATA, `add-record` (a reference without DATA lies at (0, 0)), `move-ref` (a cell without a position
+too), a bulk `set --type`. Moved means: its position or its cell changed, or the op made it. Deleted records and ops
+that only change FormIDs (renumber, compact-light, change-formid, apply-map) are never asked. The cell is
 `floor(v / 4096)` on each axis (-1.0 is cell -1, 4096.0 is cell 1), the rule `move-ref` places by. References in a
 world's persistent cell and interior references are exempt; a reference already outside its cell may move within
 the grid it lies in (a warning).
@@ -93,7 +95,8 @@ the grid it lies in (a warning).
 - `cell_crossing`: the position lies in another cell. The message names it (editor ID, else
   `Owner.esm:XXXXXX`), its grid and world, or says no cell exists there (this plugin and, with `--data`, its
   masters searched). To move a reference to another cell, `move-ref` is the op.
-- `unknown_area`: the position (in another cell) lies in no cell with land: no cell there, or one without LAND
+- `unknown_area`: the position lies in no cell with land (for a reference that only moved within its cell, its own
+  cell is not judged): no cell there, or one without LAND
   (here or in any master). A world whose PNAM has Use Land Data (the city worlds) shows its parent's land: the
   parent world's cell at the same grid counts. Asked after `cell_crossing`.
 
@@ -162,14 +165,17 @@ silently (a dim line) from then on.
 
 | command | does |
 |---|---|
-| `/save <file>` | writes the plugin; refused inside a game Data folder (SkyrimSE.exe beside a parent folder) or the `--data` folder, and onto the input unless `--overwrite` |
+| `/save <file>` | writes the plugin; refused in the game's folder (the one with SkyrimSE.exe) or below it, in the `--data` folder, onto the input unless `--overwrite`, onto another hard link of the input; a failed save keeps the session |
 | `/undo`, `/diff` | take back the last change; the changes so far |
 | `/check` | `check` on the plugin in memory |
-| `/ops [file]` | the op list that reproduces the session (`skqeedit apply X.esp --ops file --out Y.esp`) |
-| `/find <question>` | `skqe dbq "<question>" --json` (skqe.exe beside skqeedit.exe; `--db` passed on), its rows numbered; a number opens one |
+| `/ops [file]` | the op list that reproduces the session (`skqeedit apply X.esp --ops file --out Y.esp`); the same folder rules as `/save` |
+| `/find <question>` | `skqe dbq "<question>" --json` (skqe.exe beside skqeedit.exe; `--db` passed on), its rows numbered; a number opens the row's record in the plugin the row names (another plugin: a new menu), never a guess |
 | `/prompts [reset [kind]]` | the questions and their kept answers; reset |
 | `/clear`, `/help`, `/exit` | `/exit` asks once when changes are not saved |
 
-It reads a script of inputs on stdin too (each input echoed: a transcript). Files: `edit_history.jsonl` and
+At a value, option or answer prompt a line starting with `/` leaves the prompt and runs as a command (`//x` gives the
+value `/x`). It reads a script of inputs on stdin too (each input echoed: a transcript); a script stops at the first
+refusal, unknown number or unanswered question (exit code 1, the reason on stderr) unless `--keep-going`, and answers
+a question with a line naming it: `cell_crossing 1`. Files: `edit_history.jsonl` and
 `edit_settings.json` (kept answers) in `%LOCALAPPDATA%\skqe\dbq` (`SKQE_DBQ_STATE` overrides). Exit code 0: saved
 or quit; anything else is an error, on stderr.

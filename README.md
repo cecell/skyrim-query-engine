@@ -399,7 +399,8 @@ a `set` op, as `apply` runs it. A question such as `cell_crossing` offers Yes / 
 again" (`/prompts` lists and resets those). `/save <file>` (never into a game Data folder; onto the input only with
 `--overwrite`), `/undo`, `/diff`, `/check`, `/ops [file]` (the session as an op list for `apply`), `/find <question>`
 (asks `skqe dbq`, opens a row), `/help`, `/exit`. `--ascii` and `--no-color` as in `skqe dbq`; redirected, it reads
-a script of inputs and prints plain text. Details: the reference's last section.
+a script of inputs and prints plain text; a script stops at the first refusal unless `--keep-going`. Details: the
+reference's last section.
 
 Ops: `set`, `add-sub`, `remove-sub`, `add-item`, `remove-item`, `add-record`,
 `copy-as-override`, `copy-as-new`, `duplicate`, `change-formid`, `delete-record`, `remove-override`, `add-master`,

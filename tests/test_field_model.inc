@@ -311,11 +311,11 @@ void TestCellCrossing() {
         CHECK(f.ed->Apply(Op(SetOp("Test.esp:000802", "DATA.pos_y", "-90000.0").c_str())).ok);
     }
     {
-        // move-ref places by the same rule: -1.0 lies in (-1, 0), 4096.0 in (1, 0).
+        // move-ref places by the same rule: -1.0 lies in (-1, 0), 4096.0 in (1, 0) (cells without land: confirmed).
         Fixture f(in);
-        CHECK(f.ed->Apply(Op(R"({"op":"move-ref","form":"Test.esp:000812","position":[-1.0,100.0,0.0]})")).ok);
+        CHECK(f.ed->Apply(Op(R"({"op":"move-ref","form":"Test.esp:000812","position":[-1.0,100.0,0.0],"confirm":["unknown_area"]})")).ok);
         CHECK(!GroupsOf(f.Out(), 0x01000812).empty() && GroupsOf(f.Out(), 0x01000812)[0] == std::make_pair(9u, 0x01000818u));
-        CHECK(f.ed->Apply(Op(R"({"op":"move-ref","form":"Test.esp:000812","position":[4096.0,100.0,0.0]})")).ok);
+        CHECK(f.ed->Apply(Op(R"({"op":"move-ref","form":"Test.esp:000812","position":[4096.0,100.0,0.0],"confirm":["unknown_area"]})")).ok);
         CHECK(!GroupsOf(f.Out(), 0x01000812).empty() && GroupsOf(f.Out(), 0x01000812)[0] == std::make_pair(9u, 0x01000814u));
         // After move-ref, a set inside the new cell is fine.
         CHECK(f.ed->Apply(Op(SetOp("Test.esp:000812", "DATA.pos_x", "8000.0").c_str())).ok);
