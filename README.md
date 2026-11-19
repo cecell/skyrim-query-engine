@@ -206,8 +206,50 @@ types of Skyrim.esm and Dawnguard.esm (12.8 million values, 0 mismatches).
 
 Every form has one integer key, `form_key = owner plugin_no * 16777216 +
 object ID`, computed from the bytes. It is the same whichever plugin a
-reference is read from, so joins are plain integer joins. `skqe build-db
+reference is read from, so joins are plain integer joins. plugin_no is a stable id, not a position: after a `db sync` it no longer
+follows load order (`plugins.load_order` does). `skqe build-db
 --help` has the details.
+
+### Keeping a plugin database up to date (`db sync`)
+
+```
+skqe db sync --db skyrim.db [--data D] [--load-order plugins.txt | --plugins a,b,..]
+             [--dry-run] [--no-rebuild] [--max-share pct] [--analyze] [--json] [--threads n]
+skqe db compare a.db b.db
+```
+
+Updates the database in place instead of building it again, in one
+transaction (a failure leaves it as it was). By default it uses the Data
+folder and load order the database was built from. It reads every plugin's
+header and compares size and write time (and, for localized plugins, their
+strings files, loose or in a BSA; a write time alone is settled by CRC). Then
+only added and changed plugins are decoded, removed and changed plugins' rows
+are deleted through the key indexes, and derived data is recomputed only where
+it can change: winners of the touched forms and of plugins that moved,
+`fts_names`, `asset_refs`, the plugin facts, `invalid_refs`, `itm` and the
+rebuild data when built. A master whose light flag changed re-keys its
+dependents, so they are decoded again too.
+
+The result holds what a fresh build of the same inputs holds, apart from
+plugin numbers, row ids, timestamps and ANALYZE statistics; `skqe db compare`
+checks exactly that (every table; plugin numbers, form keys, field paths and
+FormIDs inside JSON and union columns compared by what they name). A plugin
+keeps its `plugin_no` for as long as the database has it, and a new plugin
+gets the next free number, so after a sync `plugin_no` order is not load
+order: use `plugins.load_order`.
+
+It builds fresh instead, and says why, when that is faster or sync can't
+compare: the change touches more than 35% of the load order's bytes, the
+schema, catalog or Data folder differ, an index sync relies on was dropped, or
+a form that a COED names as its owner changed record type (`--no-rebuild`
+makes those an error, `--dry-run` only reports). An asset database given to
+`db sync` is synced as `assets sync` does it.
+
+On a 2,734-plugin load order (4.98 million forms, 3.4 GB; a fresh build takes
+118 s): nothing changed 1.4 s, 20 plugins moved 1.2 s, 3 plugins added, 3
+removed and 5 moved 3.6 s, two large plugins (62,000 forms) removed 7.6 s,
+152 plugins (a quarter of the bytes, 940,000 forms) removed 45 s. Each synced
+database compared equal to a fresh build (718 tables, 33 million rows).
 
 ## `skqe staging`: where the mods are
 

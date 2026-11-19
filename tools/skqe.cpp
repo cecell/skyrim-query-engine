@@ -205,6 +205,8 @@ COMMANDS
                                   --name X.esp --in <folder>: every copy of a name)
   skqe build-db [options]          a SQLite database of a whole load order
   skqe db add <module> --db x.db   add an optional module (navmesh, landscape...) later
+  skqe db sync --db x.db           bring a database up to date in place (only what
+                                  changed is read again; seconds instead of a rebuild)
   skqe db use <file.db> [<file.db>]  remember the database(s) for dbq
   skqe dbq ["question"]            ask a database in plain English ("which meshes use
                                   femalehead.dds"); no question = interactive console
@@ -878,6 +880,8 @@ EXAMPLES
 const char kHelpDb[] = R"HELP(skqe db use <file.db> [<file.db>]      remember the database(s) skqe dbq asks
 skqe db add <module>[,<module>] --db <file.db> [--threads n] [--quiet]
 skqe db drop <extra>[,<extra>] --db <file.db>
+skqe db sync --db <file.db>                 bring it up to date in place
+skqe db compare <a.db> <b.db>               the same rows, ids apart?
 
 USE
 Remembers one plugin database (build-db) and one asset database
@@ -913,6 +917,51 @@ refused too. skqe_modules lists what is built.
   skqe db add navmesh --db skyrim.db
   skqe db add landscape,wrld_large_refs --db skyrim.db
   skqe db add fts_names --db skyrim.db
+
+skqe db sync --db <file.db> [--data <Data>] [--load-order plugins.txt | --plugins a,b,..]
+             [--dry-run] [--no-rebuild] [--max-share pct] [--analyze] [--json] [--threads n] [--quiet]
+
+SYNC
+Brings a database up to date with its Data folder and load order, in place,
+in one transaction: the result holds what a fresh build-db of the same inputs
+holds. Plugin numbers (plugin_no) stay as they were: a plugin keeps its
+number for as long as the database has it and a new plugin gets the next free
+one, so after a sync plugin_no order is not load order (plugins.load_order
+is). An asset database (build-assets) is synced as skqe assets sync does it.
+
+Default inputs are what the database recorded at build time (skqe_meta:
+data_dir, load_order_source); --load-order or --plugins gives another load
+order, and the database then records that one.
+
+What it looks at: every plugin's size and write time, and for localized
+plugins their strings files (loose or in a BSA). A plugin whose write time
+alone changed is checked by CRC. Then:
+  added, changed      decoded (only those), their old rows removed
+  removed             their rows removed (a placeholder row stays while
+                      another plugin lists it as a master)
+  moved               nothing re-read: winners of their forms recomputed
+  light flag changed  the plugin and every plugin that lists it as a master
+Derived data follows: winners, fts_names, asset_refs, plugin facts,
+invalid_refs, itm (if built), rebuild data (if built).
+
+It builds fresh instead, and says why, when that is faster or sync can't
+compare: the change touches more than 35% of the load order's bytes
+(--max-share), the schema, catalog or Data folder differ, an index sync uses
+was dropped, or a COED owner changed record type. --no-rebuild refuses then
+instead; --dry-run only reports what would happen.
+
+Measured on a 2,734-plugin load order (fresh build 118 s): nothing changed
+1.4 s, 20 plugins moved 1.2 s, 3 added + 3 removed + 5 moved 3.6 s.
+
+  skqe db sync --db skyrim.db
+  skqe db sync --db skyrim.db --load-order "%LOCALAPPDATA%\Skyrim Special Edition\plugins.txt" --dry-run
+
+skqe db compare <a.db> <b.db>
+
+Whether two databases of the same kind hold the same rows: plugin numbers,
+form keys and ids are compared by what they name; row ids, build times and
+ANALYZE statistics are left out. Lists the tables that differ with sample
+rows. Exit code 0 = the same. (How sync is tested against fresh builds.)
 
 skqe db drop <extra>[,<extra>] --db <file.db>
 
@@ -1111,8 +1160,36 @@ void CollectPaths(const Value& v, const std::string& prefix, std::set<std::strin
 }
 
 // skqe db add|drop <name>[,<name>...] --db <file.db>
+int AssetsSyncCommand(int argc, wchar_t** argv);
+
+// An asset database (build-assets) rather than a plugin database (build-db).
+bool IsAssetDb(const std::wstring& path) {
+    sqlite3* db = nullptr;
+    bool asset = false;
+    if (sqlite3_open_v2(Utf8(path).c_str(), &db, SQLITE_OPEN_READONLY, nullptr) == SQLITE_OK) {
+        sqlite3_stmt* st = nullptr;
+        if (sqlite3_prepare_v2(db, "SELECT (SELECT count(*) FROM sqlite_master WHERE name = 'roots') AND "
+                                   "NOT (SELECT count(*) FROM sqlite_master WHERE name = 'plugins')",
+                               -1, &st, nullptr) == SQLITE_OK &&
+            sqlite3_step(st) == SQLITE_ROW)
+            asset = sqlite3_column_int(st, 0) != 0;
+        sqlite3_finalize(st);
+    }
+    sqlite3_close(db);
+    return asset;
+}
+
 // skqe db sync: a build-db database up to date with its Data folder and load order, in place.
+// An asset database goes to assets sync (the same options).
 int DbSyncCommand(int argc, wchar_t** argv) {
+    for (int i = 3; i + 1 < argc; ++i) {
+        if (Utf8(argv[i]) == "--db" && IsAssetDb(argv[i + 1])) {
+            std::vector<wchar_t*> args(argv, argv + argc);
+            static wchar_t assets[] = L"assets";
+            args[1] = assets;
+            return AssetsSyncCommand(argc, args.data());
+        }
+    }
     SyncOptions opt;
     bool json = false;
     for (int i = 3; i < argc; ++i) {
@@ -1184,7 +1261,12 @@ int DbCompareCommand(int argc, wchar_t** argv) {
         return 2;
     }
     std::string report;
-    bool same = CompareDbs(dbs[0], dbs[1], &report, threads);
+    const bool assets = IsAssetDb(dbs[0]);
+    if (assets != IsAssetDb(dbs[1])) {
+        fprintf(stderr, "db compare: one is an asset database, the other a plugin database\n");
+        return 2;
+    }
+    bool same = assets ? CompareAssetDbs(dbs[0], dbs[1], &report) : CompareDbs(dbs[0], dbs[1], &report, threads);
     fputs(report.c_str(), stdout);
     return same ? 0 : 1;
 }

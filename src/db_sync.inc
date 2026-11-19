@@ -515,7 +515,7 @@ int SyncDb(const SyncOptions& opt, std::string* error, SyncResult* result) {
         if (kv.second.loaded && del.count(kv.second.no)) workBytes += kv.second.size;
     const double share = totalBytes > 0 ? static_cast<double>(workBytes) / static_cast<double>(totalBytes) : 1.0;
     res.share = share;
-    const double limit = opt.maxShare >= 0 ? opt.maxShare : 0.25;
+    const double limit = opt.maxShare >= 0 ? opt.maxShare : 0.35;  // measured: removing 25% sync 45 s, a fresh build 77 s
     say("plan: decode %zu, remove %zu, %zu moved; %.1f%% of the load order's bytes", decode.size(), removed.size(),
         movedNos.size(), share * 100);
     if (share > limit) {

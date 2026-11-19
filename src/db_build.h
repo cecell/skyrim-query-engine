@@ -73,7 +73,7 @@ struct SyncOptions {
     bool noRebuild = false;  // refuse instead of building fresh when sync can't (or shouldn't) do it
     bool analyze = false;    // ANALYZE afterwards
     bool quiet = false;
-    double maxShare = -1;    // build fresh above this share of the load order's bytes changed (-1 = default 0.25)
+    double maxShare = -1;    // build fresh above this share of the load order's bytes changed (-1 = default 0.35)
 };
 
 struct SyncResult {
