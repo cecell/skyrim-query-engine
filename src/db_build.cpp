@@ -2350,7 +2350,7 @@ int BuildDb(const BuildOptions& opt, std::string* error) {
         Db db;
         if (!db.Open(tmp, error)) return 1;
         if (!db.Exec("PRAGMA page_size=8192; PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF;"
-                     "PRAGMA locking_mode=EXCLUSIVE; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-262144;",
+                     "PRAGMA locking_mode=EXCLUSIVE; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-262144; PRAGMA threads=8;",
                      error) ||
             !db.Exec(kSchema, error) || !db.Exec("BEGIN", error) || !LoadReference(db, opt.patterns, error, &inputsHash))
             return 1;
