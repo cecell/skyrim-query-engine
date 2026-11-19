@@ -1188,6 +1188,77 @@ void TestBuildDbMo2(const std::wstring& patterns) {
 // Writes valid hand-built inputs as fuzzing seeds (CI cannot ship real
 // plugins): plain, compressed and nested-group plugins, a strings file and a
 // zlib stream.
+// skqe_tests --make-tiny <dir> [patterns.json]: a tiny, made-up but self-consistent
+// load order (two plugins, loose files and a BSA) and the two databases built from it,
+// with their DDL. For panel and lookup tests that need a real database of the current
+// schema; regenerate after every schema change.
+int MakeTiny(const std::wstring& dir, const std::wstring& patterns) {
+    const std::wstring root = dir + (dir.empty() || dir.back() == L'\\' ? L"" : L"\\");
+    const std::wstring data = root + L"Data\\";
+    auto save = [&](const std::wstring& path, const Bytes& b) { WriteFile(path, std::string(b.b.begin(), b.b.end())); };
+    auto named = [](const char* sig, uint32_t id, const char* edid, const char* full) {
+        Bytes body = Sub("EDID", Zstring(edid));
+        if (full) body.add(Sub("FULL", Zstring(full)));
+        return Rec(sig, id, body);
+    };
+    // Tiny.esm: a keyword, two weapons, an armor, an NPC
+    Bytes master = Header({});
+    master.b[8] = 1;  // ESM
+    master.add(Group("KYWD", 0, named("KYWD", 0x800, "TinyKeyword", nullptr)))
+        .add(Group("WEAP", 0, Weapon(0x801, "TinySword", 7).add(Weapon(0x802, "TinyAxe", 9))))
+        .add(Group("ARMO", 0, named("ARMO", 0x803, "TinyCuirass", "Tiny Cuirass")))
+        .add(Group("NPC_", 0, named("NPC_", 0x804, "TinyNpc", nullptr)));
+    save(data + L"Tiny.esm", master);
+    // TinyPatch.esp: overrides TinySword (more damage), adds a weapon of its own
+    Bytes patch = Header({"Tiny.esm"});
+    patch.add(Group("WEAP", 0, Weapon(0x00000801, "TinySword", 12).add(Weapon(0x01000800, "TinyDagger", 4))));
+    save(data + L"TinyPatch.esp", patch);
+    // assets: loose textures, and a BSA whose copy of one of them loses to the loose file
+    WriteFile(data + L"textures\\tiny\\a.dds", Dds(4, 4));
+    WriteFile(data + L"textures\\tiny\\b.dds", Dds(8, 8));
+    WriteFile(data + L"Tiny.bsa", Bsa("textures\\tiny", {{"b.dds", Dds(4, 4)}, {"c.dds", Dds(4, 4)}}));
+    WriteFile(root + L"plugins.txt", "*Tiny.esm\r\n*TinyPatch.esp\r\n");
+
+    std::string err;
+    BuildOptions o;
+    o.out = root + L"tiny_plugins.db";
+    o.data = data;
+    o.loadOrderFile = root + L"plugins.txt";
+    o.patterns = patterns;
+    o.quiet = true;
+    if (BuildDb(o, &err) != 0) {
+        fprintf(stderr, "build-db: %s\n", err.c_str());
+        return 1;
+    }
+    AssetOptions a;
+    a.out = root + L"tiny_assets.db";
+    a.data = data;
+    a.loadOrderFile = root + L"plugins.txt";
+    a.quiet = true;
+    if (BuildAssets(a, &err) != 0) {
+        fprintf(stderr, "build-assets: %s\n", err.c_str());
+        return 1;
+    }
+    // the DDL of each, as SQLite stores it
+    for (const auto& [db, sql] : {std::pair<std::wstring, std::wstring>{L"tiny_plugins.db", L"tiny_plugins.ddl.sql"},
+                                  std::pair<std::wstring, std::wstring>{L"tiny_assets.db", L"tiny_assets.ddl.sql"}}) {
+        sqlite3* h = nullptr;
+        if (sqlite3_open16((root + db).c_str(), &h) != SQLITE_OK) return 1;
+        std::string ddl = "-- " + Utf8(db) + ": schema as built by skqe (sqlite_master)\n";
+        sqlite3_stmt* st = nullptr;
+        sqlite3_prepare_v2(h,
+                           "SELECT type, name, sql FROM sqlite_master WHERE sql IS NOT NULL "
+                           "ORDER BY CASE type WHEN 'table' THEN 0 WHEN 'view' THEN 1 WHEN 'index' THEN 2 ELSE 3 END, name",
+                           -1, &st, nullptr);
+        while (st && sqlite3_step(st) == SQLITE_ROW) ddl += std::string(reinterpret_cast<const char*>(sqlite3_column_text(st, 2))) + ";\n\n";
+        if (st) sqlite3_finalize(st);
+        sqlite3_close(h);
+        WriteFile(root + sql, ddl);
+    }
+    printf("wrote %s: Data\\, plugins.txt, tiny_plugins.db, tiny_assets.db and their .ddl.sql\n", Utf8(root).c_str());
+    return 0;
+}
+
 int WriteSeeds(const std::wstring& dir) {
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);  // parents too
@@ -1656,6 +1727,16 @@ void TestSchema(const PatternCatalog& cat) {
 
 int wmain(int argc, wchar_t** argv) {
     if (argc > 2 && std::wstring(argv[1]) == L"--seeds") return WriteSeeds(argv[2]);
+    if (argc > 2 && std::wstring(argv[1]) == L"--make-tiny") {
+        std::wstring patterns = argc > 3 ? argv[3] : L"";
+        if (patterns.empty()) {
+            wchar_t exe[MAX_PATH];
+            GetModuleFileNameW(nullptr, exe, MAX_PATH);
+            patterns = exe;
+            patterns = patterns.substr(0, patterns.find_last_of(L"\\/") + 1) + L"patterns.json";
+        }
+        return MakeTiny(argv[2], patterns);
+    }
     std::wstring patterns;
     if (argc > 1) {
         patterns = argv[1];
