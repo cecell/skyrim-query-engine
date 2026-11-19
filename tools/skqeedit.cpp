@@ -17,6 +17,7 @@
 #include "edit/ops.h"
 #include "edit/rebuild.h"
 #include "edit/roundtrip.h"
+#include "edit_menu.h"
 #include "plugin.h"
 
 using namespace skqe::edit;
@@ -2060,9 +2061,74 @@ int CmdShow(const std::vector<std::wstring>& args) {
     return 0;
 }
 
+// skqeedit describe <plugin> --form F [--field P] [--json] [--full] [--data D], or describe --type T --field P [--json]:
+// what each value is, holds and takes (the field model), from the plugin's record or from the catalogue alone.
+int CmdDescribe(const std::vector<std::wstring>& args) {
+    std::wstring plugin, data;
+    std::string form, field, type;
+    bool json = false, full = false;
+    for (size_t i = 0; i < args.size(); ++i) {
+        if (args[i] == L"--form" && i + 1 < args.size()) form = Narrow(args[++i]);
+        else if (args[i] == L"--field" && i + 1 < args.size()) field = Narrow(args[++i]);
+        else if (args[i] == L"--type" && i + 1 < args.size()) type = Narrow(args[++i]);
+        else if (args[i] == L"--data" && i + 1 < args.size()) data = args[++i];
+        else if (args[i] == L"--json") json = true;
+        else if (args[i] == L"--full") full = true;
+        else plugin = args[i];
+    }
+    if (!field.empty()) full = true;
+    auto fail = [&](const char* code, const std::string& message) {
+        if (json) {
+            skqe::Value v = skqe::Value::Map();
+            v.Set("ok", skqe::Value::Bool(false));
+            v.Set("code", skqe::Value::Str(code));
+            v.Set("message", skqe::Value::Str(message));
+            std::string s;
+            skqe::WriteJson(v, &s);
+            puts(s.c_str());
+        } else {
+            fprintf(stderr, "%s: %s\n", code, message.c_str());
+        }
+        return 1;
+    };
+    skqe::Value out;
+    std::string text;
+    if (plugin.empty()) {
+        if (type.empty()) {
+            fprintf(stderr, "usage: skqeedit describe <plugin> --form F [--field P] [--json] [--full] | describe --type T --field P [--json]\n");
+            return 2;
+        }
+        Session s;
+        std::string err;
+        if (!ReadFileText(ExeFolder() + L"patterns.json", &text) || !s.catalog.Load(text, &err)) {
+            fprintf(stderr, "patterns.json: %s\n", err.empty() ? "cannot read it next to skqeedit.exe" : err.c_str());
+            return 2;
+        }
+        if (!Editor::DescribeTypeField(s.catalog, type, field, full, &out, &text, &err)) return fail("not_found", err);
+    } else {
+        if (form.empty()) {
+            fprintf(stderr, "usage: skqeedit describe <plugin> --form F [--field P] [--json] [--full]\n");
+            return 2;
+        }
+        Session s;
+        if (!OpenSession(plugin, &s)) return 2;
+        if (!data.empty()) s.editor->SetDataFolder(data);
+        OpResult r = s.editor->DescribeFields(form, field, full, &out, &text);
+        if (!r.ok) return fail(r.code.c_str(), r.message);
+    }
+    if (json) {
+        std::string j;
+        skqe::WriteJson(out, &j);
+        puts(j.c_str());
+    } else {
+        fputs(text.c_str(), stdout);
+    }
+    return 0;
+}
+
 void Help() {
-    puts(R"(skqeedit: writes and edits Skyrim SE plugins. Never writes into a Skyrim
-Special Edition\Data folder, never replaces its input, and leaves every byte it
+    puts(R"(skqeedit: writes and edits Skyrim SE plugins. Never writes into a game
+Data folder or the game's folder itself (beside SkyrimSE.exe), never replaces its input, and leaves every byte it
 was not asked to change as it was.
 
   skqeedit apply <plugin> --ops ops.json [--data <folder>] [--load-order <plugins.txt>] (--out <file> | --dry-run) [--overwrite]
@@ -2070,7 +2136,14 @@ was not asked to change as it was.
   skqeedit <op> <plugin> --key value ... [--data <folder>] [--load-order <plugins.txt>] (--out <file> | --dry-run) [--overwrite] [--map-doc <file>]
       One op from flags: skqeedit set X.esp --form X.esp:000800 --field DATA.damage
       --value 9 --out Y.esp. --text gives a value that is text even if it looks
-      like a number. Numbers and JSON parse as JSON.
+      like a number. Numbers and JSON parse as JSON. A refusal that is a
+      question (cell_crossing: an exterior reference moved 2 or more cells;
+      an adjoining cell is not asked, the reference goes into it; unknown_area:
+      to a position with no land) passes with --confirm KIND[,KIND]
+      ("confirm":["cell_crossing"] in an op). set --type T in place of
+      --form: every record of type T, e.g. clear the chargen preset flag on
+      every NPC_: skqeedit set X.esp --type NPC_ --field ACBS.flags
+      --value '{"remove":["Is CharGen Face Preset"]}' --out Y.esp
       apply-map also takes --dependents (with --load-order, --data, --out;
       --allow-missing, --accept-injections <patch>), --target-file <the
       compacted plugin> (checked before a dependent is updated; --data serves
@@ -2123,6 +2196,25 @@ was not asked to change as it was.
       errors are left in the saved result.
   skqeedit show <plugin> [--form F]
       A record (default TES4): every value, its path, byte offset and size.
+  skqeedit describe <plugin> --form F [--field P] [--json] [--full]
+  skqeedit describe --type T --field P [--json]
+      Read-only. What each value is, holds and takes: kind, value, range,
+      options or flag names (with --field or --full), FormID target types,
+      read-only and why, rules (cell_crossing, unknown_area). --type: from
+      the catalogue and the dictionary alone. See SKQEEDIT_REFERENCE.md.
+  skqeedit edit <plugin> --form F [--data <folder>] [--load-order <plugins.txt>] [--db <x.db>].. [--overwrite] [--keep-going] [--ascii] [--no-color]
+      A terminal menu over one record: its values numbered, grouped by
+      subrecord; a number edits one (enum: pick an option; flags: toggle;
+      others: a value checked against its range). Every change is a set op.
+      A question (cell_crossing, unknown_area) is asked: yes / no, either
+      kept with "don't show this again" (/prompts lists and resets them).
+      /save <file> /undo /diff /check /ops [file] /find <question> (skqe dbq,
+      skqe.exe beside skqeedit.exe) /prompts /clear /help /exit. Never saves
+      into the game's folder or its Data; onto the input only with
+      --overwrite. A /command at any prompt leaves the prompt and runs. Reads a
+      script of inputs from stdin too: it stops at the first refusal (exit 1)
+      unless --keep-going, and answers a question with "<kind> <1-4>".
+      Exit code 0: saved or quit.
   skqeedit tree <plugin>
       Read-only. Groups and records, one line each: group type and label;
       record type, stored FormID, flags, form version and the header's
@@ -2323,6 +2415,8 @@ int wmain(int argc, wchar_t** argv) {
     if (cmd == L"rebuild") return CmdRebuild(args);
     if (cmd == L"apply") return CmdApply(args);
     if (cmd == L"show") return CmdShow(args);
+    if (cmd == L"describe") return CmdDescribe(args);
+    if (cmd == L"edit") return skqeedit::CmdEdit(args);
     if (cmd == L"tree") return CmdTree(args);
     if (cmd == L"list-dependents") return CmdListDependents(args);
     if (cmd == L"check") return CmdCheck(args);

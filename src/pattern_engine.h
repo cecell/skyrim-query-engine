@@ -204,6 +204,28 @@ bool PatternIsLeaf(const Pattern& pattern);
 // The pattern is a list of FormIDs and nothing else, as long as the subrecord: no fixed count, no count prefix.
 bool PatternIsFormIdList(const Pattern& pattern);
 
+// What one leaf pattern says about the values it takes, from the pattern alone: what describing a field and reading
+// an edit's input need. Numbers in the units the value is given in (a *_div100 leaf's range is its shown range).
+struct LeafFacts {
+    std::string type;    // LeafTypeName
+    int width = 0;       // bytes it is stored in (a packed member: its integer's); 0 when it varies
+    int bitLo = 0;       // a packed member: its bits
+    int bitWidth = 0;
+    bool isSigned = false;
+    bool hasRange = false;
+    bool integral = false;   // the range is of integers
+    double lo = 0, hi = 0;   // the range, when hasRange
+    std::vector<std::pair<int64_t, std::string>> enumNames;    // an enum's names, by value
+    std::vector<std::pair<std::string, int64_t>> enumAliases;  // earlier names it still takes
+    std::vector<std::pair<int, std::string>> flagNames;        // a bitfield's named bits
+    uint32_t freeBits = 0;   // a packed integer's bits no member names (its _unnamed_bits leaf)
+    std::string disp;        // the display transform, if any
+};
+LeafFacts FactsOfLeaf(const Pattern& leaf);
+// Every leaf a pattern can give, with the path a trace would give it ("[n]" for any item of a list), every union
+// arm's (the first one for a path two arms share). In pattern order.
+void StaticLeaves(const Pattern& pattern, std::vector<std::pair<std::string, const Pattern*>>* out);
+
 // The shape of what a pattern decodes to, worked out from the pattern alone
 // (the decoder's output rules applied statically). build-db generates its
 // tables from it.

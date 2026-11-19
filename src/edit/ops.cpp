@@ -1,5 +1,6 @@
 #include "edit/ops.h"
 #include "edit/check.h"
+#include "edit/field_model.h"
 
 #include <windows.h>
 
@@ -12,10 +13,12 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <climits>
 #include <cmath>
 #include <cstring>
 #include <deque>
+#include <limits>
 #include <fstream>
 #include <functional>
 #include <set>
@@ -237,54 +240,9 @@ bool AppliesTo(const char* rt, const std::string& type) {
     }
 }
 
-// Fields the lookup tables (ut_reference.sql: the tables build-db loads) bind to a flag set or an enumeration: coded
-// values, never FormIDs, so the possible-FormID audit passes them by. Bound as build-db binds them: ut_field_links
-// first ("RT|FS|leaf", "*|FS|leaf"), then the naming rule {rt}_{fs}_{leaf} (flags or enumeration), and {rt}_{fs}
-// (flags) for a subrecord that is one value. No tables found: nothing is coded and the audit is as before.
-struct CodedFields {
-    std::set<std::string> links, flagKinds, enumKinds;
-    CodedFields() {
-        std::string sql;
-        if (!ReadDataFile(L"ut_reference.sql", &sql)) return;
-        sqlite3* db = nullptr;
-        if (sqlite3_open(":memory:", &db) != SQLITE_OK) return;
-        if (sqlite3_exec(db, sql.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK) {
-            auto each = [&](const char* q, auto&& row) {
-                sqlite3_stmt* st = nullptr;
-                if (sqlite3_prepare_v2(db, q, -1, &st, nullptr) != SQLITE_OK) return;
-                while (sqlite3_step(st) == SQLITE_ROW) row(st);
-                sqlite3_finalize(st);
-            };
-            auto text = [](sqlite3_stmt* st, int i) {
-                const unsigned char* t = sqlite3_column_text(st, i);
-                return t ? std::string(reinterpret_cast<const char*>(t)) : std::string();
-            };
-            each("SELECT record_type, subrecord, leaf FROM ut_field_links WHERE enum_kind IS NOT NULL OR flag_kind IS NOT NULL",
-                 [&](sqlite3_stmt* st) { links.insert(text(st, 0) + "|" + text(st, 1) + "|" + text(st, 2)); });
-            each("SELECT kind_name FROM ut_flag_kinds", [&](sqlite3_stmt* st) { flagKinds.insert(text(st, 0)); });
-            each("SELECT kind_name FROM ut_enum_kinds", [&](sqlite3_stmt* st) { enumKinds.insert(text(st, 0)); });
-        }
-        sqlite3_close(db);
-    }
-    // `path` is a trace leaf's path ("first_person_flags", "[2].flags", "" for a whole-subrecord value).
-    bool Coded(const std::string& rt, const std::string& fs, const std::string& path) const {
-        std::string leaf = path;
-        size_t cut = leaf.find_last_of(".]");
-        if (cut != std::string::npos) leaf = leaf.substr(cut + 1);
-        if (links.count(rt + "|" + fs + "|" + leaf) || links.count("*|" + fs + "|" + leaf)) return true;
-        auto lower = [](std::string t) {
-            for (char& c : t) c = static_cast<char>(c >= 'A' && c <= 'Z' ? c + 32 : c);
-            return t;
-        };
-        const std::string rf = lower(rt) + "_" + lower(fs);
-        if (leaf.empty()) return flagKinds.count(rf) > 0;
-        return flagKinds.count(rf + "_" + leaf) > 0 || enumKinds.count(rf + "_" + leaf) > 0;
-    }
-};
-const CodedFields& Coded() {
-    static const CodedFields c;  // built once, by the first thread that asks (a function-local static is thread-safe)
-    return c;
-}
+// Fields the lookup tables bind to a flag set or an enumeration: coded values, never FormIDs, so the possible-FormID
+// audit passes them by (field_model.h: Dictionary).
+const Dictionary& Coded() { return Dict(); }
 
 // A list whose length sits in a value of another subrecord, not in a subrecord of its own. Every MGEF of the 80
 // Bethesda plugins and of the corpus holds as many ESCE as DATA.counter_effect_count says.
@@ -612,6 +570,24 @@ struct Editor::Impl {
         return false;
     }
     void Warn(std::string w) { res.warnings.push_back(std::move(w)); }
+
+    // The kinds the op's "confirm" list names (ConfirmKinds).
+    std::set<std::string> confirmed_;
+    // A question (ConfirmKinds): passed when the op confirms `kind` (a warning says so) or with force (as before);
+    // else refused with `kind` as the code and res.confirm set, so a caller can ask and send the op again.
+    bool Confirm(const char* kind, const std::string& message, bool force) {
+        if (confirmed_.count(kind)) {
+            Warn(message + " (written: confirmed)");
+            return true;
+        }
+        if (force) {
+            Warn(message + " (written: force)");
+            return true;
+        }
+        Fail(kind, message + " (confirm " + kind + " to write it)");
+        res.confirm = kind;
+        return false;
+    }
     void Changed(const std::string& form, const char* what, const std::string& field, std::string before = {},
                  std::string after = {}) {
         res.changes.push_back({form, what, field, std::move(before), std::move(after)});
@@ -2380,6 +2356,12 @@ struct Editor::Impl {
         const Pattern* pat = cat.Find(rt, SigText(sig));
         if (!pat) return Fail("no_pattern", rt + "." + SigText(sig) + " has no pattern: give raw bytes");
         Value input = *val;
+        if (PatternIsLeaf(*pat)) {
+            // The same input syntax as set (field_model.h).
+            const LeafSpec spec = SpecOfPattern(rt, SigText(sig), "", pat);
+            std::string why;
+            if (!ParseLeafInput(spec, *val, nullptr, 0, &input, &why)) return Fail("bad_value", SigText(sig) + ": " + why);
+        }
         if (!ResolveInput(*pat, &input)) return false;
         if (!CheckFormTarget(rt, sig, "", *pat, input, *val, BoolOr(op, "force", false))) return false;
         std::string err;
@@ -2464,7 +2446,511 @@ struct Editor::Impl {
         return true;
     }
 
+    // --- the field model -----------------------------------------------------
+
+    // What this editor knows about a leaf beyond its pattern (field_model.h): the record types a FormID may name, and
+    // whether set changes it (a list's length, a count kept in another value). `subs` / `target`: the record's
+    // subrecords, when there is a record (a count is read-only only while its list is there); null for the
+    // catalogue alone.
+    static void AddFieldFacts(const std::string& rt, const Sig& sig, const std::string& path, LeafSpec* s,
+                              const std::vector<SubView>* subs = nullptr, size_t target = 0) {
+        const std::string sigText = SigText(sig);
+        if (s->kind == "formid") {
+            const std::vector<std::string>* types = nullptr;
+            std::vector<std::string> storage;
+            bool typed = false;
+            if (subs && SigIs(sig, "CTDA")) {
+                types = Editor::FieldFormTypesIn(rt, sig, path, (*subs)[target].data, (*subs)[target].size, &storage, &typed);
+            }
+            if (!typed) types = FieldItemTypes(rt, sig, path);
+            if (types) s->targets = *types;
+        }
+        if (!s->editable) return;
+        for (const CountedList& c : kCounted) {
+            if (!AppliesTo(c.rt, rt) || !SigIs(sig, c.count)) continue;
+            bool listThere = !subs;
+            if (subs)
+                for (const SubView& v : *subs) listThere = listThere || SigIs(v.sig, c.list);
+            if (!listThere) continue;
+            s->editable = false;
+            s->why = sigText + " holds the length of " + c.list + ", which follows the list: edit the list (force writes it)";
+        }
+        for (const CountInField& c : kCountedInField) {
+            if (rt == c.rt && sigText == c.holder && path == c.field) {
+                s->editable = false;
+                s->why = std::string("holds how many ") + c.list + " follow: add or remove " + c.list + " (force writes it)";
+            }
+        }
+        if (sigText == "CTDA" && (path == "type_flags" || path == "run_on")) {
+            s->note = "a condition key: set checks it against the condition's other values as add-condition does";
+        }
+    }
+
+    // The spec of one traced leaf of a record of this plugin: the pattern's facts, the value, editability and the
+    // rules that apply.
+    LeafSpec SpecFor(const std::string& rt, const std::vector<SubView>& subs, size_t target, const TraceLeaf& l, const Path& recPath) {
+        const std::string sigText = SigText(subs[target].sig);
+        LeafSpec s = SpecOfPattern(rt, sigText, l.path, l.pattern);
+        s.hasValue = true;
+        s.value = l.value;
+        AddFieldFacts(rt, subs[target].sig, l.path, &s, &subs, target);
+        if (s.editable && l.bound) s.note = "later values depend on it (a selector or a size): set changes it only where the layout stays";
+        if (s.editable) {
+            for (const CatalogOpen::Row& r : e.data_->open.Overlapping(rt, sigText, l.offset, l.size)) {
+                if (r.correction == "SIZE_MISMATCH" || r.correction == "FIELD_SPLIT" || r.correction == "MISSING_FIELD" || r.correction == "REPEAT_WRONG") {
+                    s.editable = false;
+                    s.why = "the catalog's layout here is in question (" + r.correction + "): use raw, or force";
+                }
+            }
+        }
+        AddCellRule(rt, sigText, l.path, recPath, &s);
+        return s;
+    }
+
+    // --- exterior positions ----------------------------------------------------
+
+    // The exterior grid cell a placed reference sits in (not a world's persistent cell, not an interior).
+    bool RefGridCell(const Path& refPath, int32_t* cx, int32_t* cy, uint32_t* world) {
+        Path cell;
+        if (!CellOfChild(refPath, &cell)) return false;
+        if (KindOfCell(cell, world) != CellKind::Grid) return false;
+        return GridOf(*doc.At(cell), cx, cy);
+    }
+
+    // A form's editor ID, here or in the masters' files; else Owner.esm:XXXXXX.
+    std::string NameOf(uint32_t stored) {
+        std::string edid;
+        if (const auto* f = doc.Find(stored); f && !f->empty()) {
+            edid = EditorIdOf(*doc.At((*f)[0]));
+        } else {
+            MasterHit hit;
+            if (FindInMasters(stored, &hit) == 1) edid = EditorIdOf(*hit.d->At(hit.path));
+        }
+        return edid.empty() ? FormKey(stored) : edid;
+    }
+
+    static std::string GridText(int32_t x, int32_t y) { return "(" + std::to_string(x) + ", " + std::to_string(y) + ")"; }
+
+    // Where a grid of a world is, for a refusal: "this would move the reference into cell <editor ID, else FormID>
+    // (x, y) of <world>", or that no cell exists there (this plugin and its masters searched).
+    std::string DestinationText(uint32_t world, int32_t gx, int32_t gy, int32_t cx, int32_t cy, const std::string& formText) {
+        const std::string worldName = NameOf(world);
+        Path p;
+        uint32_t cell = 0;
+        int found = 0;
+        if (GridCellIn(doc, world, gx, gy, &p)) {
+            cell = doc.At(p)->formId();
+            found = 1;
+        } else if (world >> 24 < SelfIndex()) {
+            MasterHit hit;
+            found = GridCellInMasters(world, gx, gy, &hit, &cell);
+        }
+        if (found > 0) return "this would move the reference into cell " + NameOf(cell) + " " + GridText(gx, gy) + " of " + worldName;
+        if (found < 0) {
+            Warn(formText + ": the masters' files were not found (give --data), so the cell at " + GridText(gx, gy) + " could not be named");
+            return "this would move the reference out of its cell " + GridText(cx, cy) + " into the cell at " + GridText(gx, gy) + " of " + worldName +
+                   " (not named: the masters' files were not found)";
+        }
+        return "no cell exists at " + GridText(gx, gy) + " in " + worldName + ": the reference would leave its cell " + GridText(cx, cy);
+    }
+
+    // DATA.pos_x / pos_y of a placed reference in an exterior grid cell: the cell_crossing rule.
+    void AddCellRule(const std::string& rt, const std::string& sigText, const std::string& path, const Path& recPath, LeafSpec* s) {
+        if (!IsPlacedType(rt) || sigText != "DATA" || (path != "pos_x" && path != "pos_y")) return;
+        int32_t cx = 0, cy = 0;
+        uint32_t world = 0;
+        LeafRule u;
+        u.id = "unknown_area";
+        u.severity = "error";
+        u.confirm = true;
+        u.summary = "its new position must lie in a cell with land (the parent world's where the world uses the parent's land)";
+        if (!RefGridCell(recPath, &cx, &cy, &world)) {
+            Path cell;
+            if (CellOfChild(recPath, &cell) && KindOfCell(cell) == CellKind::Persistent) s->rules.push_back(std::move(u));  // anywhere, on land
+            return;
+        }
+        const bool isX = path == "pos_x";
+        const int32_t c = isX ? cx : cy;
+        LeafRule r;
+        r.id = "cell_crossing";
+        r.severity = "error";
+        r.confirm = true;
+        r.remedy = "use move-ref to move it to another cell";
+        // As float32 values, the type the position is stored in: the upper end is the last float below the next
+        // cell's edge (143359.999 is stored as 143360.0 and is in the next cell).
+        const double upper = static_cast<double>(std::nextafter(static_cast<float>((c + 1) * 4096.0), -std::numeric_limits<float>::infinity()));
+        r.summary = std::string("its cell ") + GridText(cx, cy) + ": " + NumberText(c * 4096.0, false) + " <= " + (isX ? "x" : "y") +
+                    " <= " + NumberText(upper, false) + "; into an adjoining cell: moved there; 2 or more cells away: asks";
+        // Judged on the reference's final position after the op (CheckPlacedRefs), whatever path wrote it.
+        s->rules.push_back(std::move(r));
+        s->rules.push_back(std::move(u));
+    }
+
+    // Every placed reference of a world (not interior) an op moved is judged once on its final position, whatever wrote
+    // it (set of one value, several or raw bytes, add-sub / remove-sub, add-record, move-ref, set-flags regrouping, a
+    // bulk set). Moved: its position or its cell changed, or the op made it. A reference is the same record by FormID;
+    // ops that change FormIDs (renumber, compact-light, change-formid, apply-map) move nothing and are not judged. A
+    // deleted record is passed by. A reference with no old copy is judged only when the op makes references
+    // (add-record, copy-as-new, duplicate, copy-as-override; an override new to the plugin is compared with the
+    // master's copy). A reference that leaves the world's persistent cell for the grid is judged against the session's
+    // base (its copy in the input, else as new), not against where it was while persistent. Without DATA a reference
+    // lies at (0, 0).
+    //   A temporary reference (grid cell):
+    //     cell_crossing: its position lies 2 or more cells (max of |dx|, |dy|) from where it lay (a new one: from its
+    //       cell); back into its own cell (unchanged) is never asked. An adjoining cell, diagonals too, is no surprise and is not
+    //       asked. After a position edit it goes into the cell its position lies in, as move-ref places it (the
+    //       Creation Kit keeps every temporary reference in the cell of its position), with a note. move-ref given a
+    //       cell whose grid does not hold the position: cell_crossing (the reference is not re-homed).
+    //     unknown_area: its position lies in no cell with land, unless it moved within its own cell.
+    //   A persistent reference (the world's persistent cell): no cell_crossing (it may lie anywhere in its world);
+    //     unknown_area when its position has no land.
+    // Both are questions (Confirm). Only the changed parts of the tree are walked (nodes are shared between the trees).
+    bool CheckPlacedRefs(const NodePtr& before, const std::string& opName, bool force) {
+        const Node* oldRoot = before.get();
+        if (!oldRoot || oldRoot == &doc.root()) return true;
+        if (opName == "renumber" || opName == "compact-light" || opName == "change-formid" || opName == "apply-map") return true;
+        const bool makes = opName == "add-record" || opName == "copy-as-new" || opName == "duplicate" || opName == "copy-as-override";
+        struct Cand {
+            Path path;
+            const Node* node;
+            const Node* old;
+            uint32_t cell, oldCell;  // the CELL whose children group holds it (0: none)
+        };
+        std::vector<Cand> cands;
+        struct Rehome {
+            uint32_t form;
+            float pos[3];
+            uint32_t world;
+            int32_t gx, gy;
+        };
+        std::vector<Rehome> rehome;
+        Path at;
+        std::function<void(const Node&, const Node*, uint32_t, uint32_t)> walk = [&](const Node& n, const Node* o, uint32_t cell, uint32_t oldCell) {
+            for (uint32_t i = 0; i < n.children.size(); ++i) {
+                const Node* c = n.children[i].get();
+                const Node* oc = o && i < o->children.size() ? o->children[i].get() : nullptr;
+                if (c == oc) continue;
+                at.push_back(i);
+                if (c->isGroup) {
+                    const Node* og = oc && oc->isGroup ? oc : nullptr;
+                    walk(*c, og, c->groupType() == 6 ? c->groupLabel() : cell, og ? (og->groupType() == 6 ? og->groupLabel() : oldCell) : 0);
+                } else if (IsPlacedType(SigText(c->sig())) && !(c->flags() & 0x20)) {
+                    const bool same = oc && !oc->isGroup && oc->formId() == c->formId() && oc->sig() == c->sig();
+                    cands.push_back({at, c, same ? oc : nullptr, cell, same ? oldCell : 0});
+                }
+                at.pop_back();
+            }
+        };
+        walk(doc.root(), oldRoot, 0, 0);
+        if (cands.empty()) return true;
+        // Copies by FormID in a tree, with the CELL of their children group.
+        auto copiesIn = [&](const Node& root, const std::vector<uint32_t>& ids) {
+            std::unordered_map<uint32_t, std::pair<const Node*, uint32_t>> found;
+            for (uint32_t id : ids) found[id] = {nullptr, 0};
+            std::function<void(const Node&, uint32_t)> find = [&](const Node& n, uint32_t cell) {
+                for (const auto& ch : n.children) {
+                    if (ch->isGroup) {
+                        find(*ch, ch->groupType() == 6 ? ch->groupLabel() : cell);
+                    } else if (auto it = found.find(ch->formId()); it != found.end() && !it->second.first && IsPlacedType(SigText(ch->sig()))) {
+                        it->second = {ch.get(), cell};
+                    }
+                }
+            };
+            if (!ids.empty()) find(root, 0);
+            return found;
+        };
+        auto isPersistentCell = [&](uint32_t cell) {
+            const auto* f = cell ? doc.Find(cell) : nullptr;
+            return f && !f->empty() && KindOfCell((*f)[0]) == CellKind::Persistent;
+        };
+        std::vector<uint32_t> lost;  // not lined up by the parallel walk
+        for (const Cand& c : cands)
+            if (!c.old) lost.push_back(c.node->formId());
+        auto olds = copiesIn(*oldRoot, lost);
+        std::vector<uint32_t> fromPersistent;  // left the persistent cell for the grid: judged against the input's copy
+        for (Cand& c : cands) {
+            if (!c.old) {
+                c.old = olds[c.node->formId()].first;
+                c.oldCell = olds[c.node->formId()].second;
+            }
+            if (c.old && c.oldCell != c.cell && isPersistentCell(c.oldCell) && !isPersistentCell(c.cell)) fromPersistent.push_back(c.node->formId());
+        }
+        auto base = copiesIn(*e.original_, fromPersistent);
+        for (Cand& c : cands) {
+            Path cellPath;
+            if (!CellOfChild(c.path, &cellPath)) continue;
+            uint32_t world = 0;
+            const CellKind kind = KindOfCell(cellPath, &world);
+            if (kind != CellKind::Grid && kind != CellKind::Persistent) continue;
+            float now[3] = {0, 0, 0};
+            PositionOf(*c.node, now);
+            float was[3] = {0, 0, 0};
+            bool known = false;
+            uint32_t wasCell = c.cell;
+            if (c.old) {
+                known = true;
+                wasCell = c.oldCell;
+                PositionOf(*c.old, was);
+                if (base.count(c.node->formId())) {
+                    // Out of the persistent cell: where it lay in the input; a reference persistent there too is new
+                    // to the grid.
+                    const auto& b = base[c.node->formId()];
+                    known = b.first && !isPersistentCell(b.second);
+                    if (known) {
+                        wasCell = b.second;
+                        was[0] = was[1] = was[2] = 0;
+                        PositionOf(*b.first, was);
+                    }
+                }
+            } else if (!makes) {
+                continue;  // no old copy, and the op makes no references: nothing of it moved
+            } else if (c.node->formId() >> 24 < SelfIndex()) {
+                MasterHit hit;
+                if (FindInMasters(c.node->formId(), &hit) == 1) {
+                    known = true;
+                    PositionOf(*hit.d->At(hit.path), was);
+                }
+            }
+            const bool cellChanged = known && wasCell != c.cell;
+            if (known && !cellChanged && was[0] == now[0] && was[1] == now[1]) continue;
+            const std::string formText = FormKey(c.node->formId());
+            const int32_t gx = GridAt(now[0]), gy = GridAt(now[1]);
+            std::string why;
+            if (kind == CellKind::Persistent) {
+                // Anywhere in its world; asked only when its position changed (or it is new) and has no land.
+                if (known && was[0] == now[0] && was[1] == now[1]) continue;
+                if (!LandAt(world, gx, gy, formText, &why) && !Confirm("unknown_area", formText + " position: " + why, force)) return false;
+                continue;
+            }
+            int32_t cx = 0, cy = 0;
+            GridOf(*doc.At(cellPath), &cx, &cy);
+            const bool inOwn = gx == cx && gy == cy;
+            if (opName == "move-ref") {
+                if (!inOwn &&
+                    !Confirm("cell_crossing",
+                             formText + " position: its new cell " + NameOf(c.cell) + " " + GridText(cx, cy) + " of " + NameOf(world) +
+                                 " does not hold its position, which lies in grid " + GridText(gx, gy) + "; give move-ref a position in that cell",
+                             force)) {
+                    return false;
+                }
+            } else {
+                const int32_t ox = known ? GridAt(was[0]) : cx, oy = known ? GridAt(was[1]) : cy;
+                const int32_t d = std::max(std::abs(gx - ox), std::abs(gy - oy));
+                // Back into its own cell (it lay outside it) is never asked; a regroup into another cell is.
+                if (d >= 2 && !(inOwn && !cellChanged) &&
+                    !Confirm("cell_crossing",
+                             formText + " position: " + DestinationText(world, gx, gy, cx, cy, formText) + " (" + std::to_string(d) +
+                                 " cells away); use move-ref to move it to another cell",
+                             force)) {
+                    return false;
+                }
+                if (!inOwn) rehome.push_back({c.node->formId(), {now[0], now[1], now[2]}, world, gx, gy});
+            }
+            if ((!inOwn || !known || cellChanged) && !LandAt(world, gx, gy, formText, &why) &&
+                !Confirm("unknown_area", formText + " position: " + why, force)) {
+                return false;
+            }
+        }
+        // Re-home: move-ref by the position it has now, into the cell there (an override of a master's cell made as
+        // move-ref makes it). Where no cell is (here or in the masters), it stays in its cell, with a warning.
+        for (const Rehome& h : rehome) {
+            const std::string formText = FormKey(h.form);
+            Path p;
+            uint32_t cell = 0;
+            int found = 0;
+            if (GridCellIn(doc, h.world, h.gx, h.gy, &p)) {
+                cell = doc.At(p)->formId();
+                found = 1;
+            } else if (h.world >> 24 < SelfIndex()) {
+                MasterHit hit;
+                found = GridCellInMasters(h.world, h.gx, h.gy, &hit, &cell);
+            }
+            if (found <= 0) {
+                Warn(formText + " stays in its cell: " +
+                     (found < 0 ? std::string("the masters' files were not found (give --data), so the cell at ") + GridText(h.gx, h.gy) + " could not be found"
+                                : "no cell exists at " + GridText(h.gx, h.gy) + " in " + NameOf(h.world)));
+                continue;
+            }
+            Value mv = Value::Map();
+            mv.Set("op", Value::Str("move-ref"));
+            mv.Set("form", Value::Str(formText));
+            mv.Set("position", Value::List({Value::Float(h.pos[0]), Value::Float(h.pos[1]), Value::Float(h.pos[2])}));
+            if (!OpMoveRef(mv)) return false;
+            res.notes.push_back(formText + " is now in cell " + NameOf(cell) + " " + GridText(h.gx, h.gy) + " of " + NameOf(h.world) +
+                                ", where its position lies");
+        }
+        return true;
+    }
+
+    // A cell's LAND: a LAND record in the cell's children group (any of its subgroups) in d.
+    static bool HasLandIn(const Document& d, const Path& cellPath) {
+        Path up(cellPath.begin(), cellPath.end() - 1);
+        const Node& parent = *d.At(up);
+        const size_t k = cellPath.back() + 1;
+        if (k >= parent.children.size()) return false;
+        const Node& kids = *parent.children[k];
+        if (!kids.isGroup || kids.groupType() != 6 || kids.groupLabel() != d.At(cellPath)->formId()) return false;
+        for (const auto& g : kids.children) {
+            if (!g->isGroup) continue;
+            for (const auto& r : g->children)
+                if (!r->isGroup && SigIs(r->sig(), "LAND")) return true;
+        }
+        return false;
+    }
+
+    // The world whose land a world shows: its parent (WNAM) when PNAM has Use Land Data (bit 0), else itself. Read
+    // from this plugin's WRLD record, else the masters'. As this plugin stores FormIDs.
+    uint32_t LandWorldOf(uint32_t world) {
+        Bytes pnam, wnam;
+        if (const auto* f = doc.Find(world); f && !f->empty()) {
+            const Node& w = *doc.At((*f)[0]);
+            if (SubOf(w, "PNAM", &pnam) && !pnam.empty() && (pnam[0] & 1) && SubOf(w, "WNAM", &wnam) && wnam.size() >= 4) return U32(wnam.data());
+            return world;
+        }
+        MasterHit hit;
+        if (FindInMasters(world, &hit) == 1) {
+            const Node& w = *hit.d->At(hit.path);
+            if (SubOf(w, "PNAM", &pnam) && !pnam.empty() && (pnam[0] & 1) && SubOf(w, "WNAM", &wnam) && wnam.size() >= 4) {
+                uint32_t ours = OursFrom(*hit.d, hit.masters, U32(wnam.data()));
+                if (ours != UINT32_MAX) return ours;
+            }
+        }
+        return world;
+    }
+
+    // Whether a world's cell at a grid has land, here or in any master: 1 yes, 0 no (no cell there, or none with
+    // LAND), -1 no and a master's file could not be read.
+    int GridHasLand(uint32_t world, int32_t x, int32_t y) {
+        Path p;
+        if (GridCellIn(doc, world, x, y, &p) && HasLandIn(doc, p)) return 1;
+        if (world >> 24 >= SelfIndex()) return 0;
+        bool found = false;
+        bool all = EachMasterFile(world >> 24, [&](Document& d, const std::vector<std::string>& dm) {
+            uint32_t local = TheirsOf(d, dm, world);
+            Path mp;
+            if (local != UINT32_MAX && GridCellIn(d, local, x, y, &mp) && HasLandIn(d, mp)) return found = true;
+            return false;
+        });
+        return found ? 1 : all ? 0 : -1;
+    }
+
+    // A reference of an exterior grid cell moved to (nx, ny): true when that is its own cell's grid, or a cell with
+    // land (the world's, or its parent's when the world uses the parent's land data). Else false with *why: the move
+    // leaves the known area of the world. Can't tell (a master's file not found): true, with a warning.
+    // Whether a world's grid has land (the world's, or its parent's when the world uses the parent's land data): true;
+    // can't tell (a master's file not found): true with a warning; else false with *why (the position leaves the known
+    // area of the world).
+    bool LandAt(uint32_t world, int32_t gx, int32_t gy, const std::string& formText, std::string* why) {
+        const uint32_t landWorld = LandWorldOf(world);
+        const int has = GridHasLand(landWorld, gx, gy);
+        if (has == 1) return true;
+        if (has < 0) {
+            Warn(formText + ": the masters' files were not found (give --data), so whether " + GridText(gx, gy) + " has land could not be told");
+            return true;
+        }
+        *why = "this would move the reference out of the known area of " + NameOf(world) + ": no cell with land at " + GridText(gx, gy) +
+               (landWorld != world ? " (" + NameOf(world) + " uses the land of " + NameOf(landWorld) + ")" : std::string());
+        return false;
+    }
+
+    // set with "type" in place of "form": the same set on every record of that type in the plugin, in file order (an
+    // override of a master's form is changed in this plugin, as it is). A record without the subrecord is passed by
+    // (skipped); the first failure stops it all and nothing changes. Changes list only the records whose value changed.
+    bool OpSetEveryRecord(const Value& op) {
+        if (op.Find("form")) return Fail("bad_op", "set takes form (one record) or type (every record of it), not both");
+        Sig type;
+        if (!SigFrom(op.Find("type"), &type)) return Fail("bad_op", "set: type is a record type, four characters (NPC_)");
+        {
+            // A type the catalogue does not know is a typo (npc_ for NPC_), not "no records".
+            const std::string t = SigText(type);
+            bool known = false;
+            for (const std::string& k : e.data_->catalog->Keys()) {
+                if (k.size() > 5 && k.compare(0, 5, t + ".") == 0) {
+                    known = true;
+                    break;
+                }
+            }
+            if (!known) {
+                std::string upper = t;
+                for (char& ch : upper) ch = static_cast<char>(ch >= 'a' && ch <= 'z' ? ch - 32 : ch);
+                return Fail("bad_type", "set: no record type " + t + (upper != t ? " (record types are upper case: " + upper + ")" : std::string()));
+            }
+        }
+        const std::string& fieldText = StrOr(op, "field", "");
+        FieldPath fp;
+        if (!ParseFieldPath(fieldText, &fp)) return Fail("bad_field", "cannot read field path " + fieldText);
+        std::vector<Path> paths;
+        Path at;
+        std::function<void(const Node&)> walk = [&](const Node& n) {
+            for (uint32_t i = 0; i < n.children.size(); ++i) {
+                at.push_back(i);
+                const Node& c = *n.children[i];
+                if (c.isGroup) walk(c);
+                else if (c.sig() == type) paths.push_back(at);
+                at.pop_back();
+            }
+        };
+        walk(doc.root());
+        uint64_t changed = 0, unchanged = 0, without = 0;
+        const size_t firstWarning = res.warnings.size();
+        std::vector<size_t> warningsAt;  // where each record's warnings start
+        for (const Path& p : paths) {
+            const Node& node = *doc.At(p);
+            const uint32_t stored = node.formId();
+            const std::string formText = FormKey(stored);
+            OwnedBody b;
+            if (!LoadBody(node, &b)) return false;
+            if (std::none_of(b.subs.begin(), b.subs.end(), [&](const SubView& s) { return s.sig == fp.sig; })) {
+                ++without;
+                res.skipped.push_back(formText + ": no " + SigText(fp.sig));
+                continue;
+            }
+            uint32_t named = 0;
+            const std::vector<Path>* same = ResolveForm(formText, &named, true) && named == stored ? doc.Find(stored) : nullptr;
+            if (!same) return Fail("bad_form", formText + ": its stored FormID cannot be named by a set of one record");
+            Value sub = Value::Map();
+            for (const auto& m : op.Members())
+                if (m.first != "type" && m.first != "nth") sub.Set(m.first, m.second);
+            sub.Set("form", Value::Str(formText));
+            if (same->size() > 1) sub.Set("nth", Value::Int(std::find(same->begin(), same->end(), p) - same->begin()));
+            const size_t first = res.changes.size();
+            warningsAt.push_back(res.warnings.size());
+            if (!OpSet(sub)) {
+                res.message = formText + ": " + res.message;
+                return false;
+            }
+            bool any = false;
+            for (size_t i = first; i < res.changes.size(); ++i) any = any || res.changes[i].what != "unchanged";
+            res.changes.erase(std::remove_if(res.changes.begin() + static_cast<std::ptrdiff_t>(first), res.changes.end(),
+                                             [](const Change& c) { return c.what == "unchanged"; }),
+                              res.changes.end());
+            ++(any ? changed : unchanged);
+        }
+        warningsAt.push_back(res.warnings.size());
+        // The same warning from many records is listed once, with how many records gave it.
+        std::vector<std::pair<std::string, size_t>> seen;
+        for (size_t r = 0; r + 1 < warningsAt.size(); ++r) {
+            std::set<std::string> once(res.warnings.begin() + static_cast<std::ptrdiff_t>(warningsAt[r]),
+                                       res.warnings.begin() + static_cast<std::ptrdiff_t>(warningsAt[r + 1]));
+            for (size_t i = warningsAt[r]; i < warningsAt[r + 1]; ++i) {
+                if (!once.erase(res.warnings[i])) continue;  // a second copy from the same record
+                auto it = std::find_if(seen.begin(), seen.end(), [&](const auto& w) { return w.first == res.warnings[i]; });
+                if (it == seen.end()) seen.emplace_back(res.warnings[i], 1);
+                else ++it->second;
+            }
+        }
+        res.warnings.resize(firstWarning);
+        for (const auto& w : seen) res.warnings.push_back(w.second > 1 ? w.first + " (" + std::to_string(w.second) + " records)" : w.first);
+        if (paths.empty()) Warn("no " + SigText(type) + " record in this plugin: nothing set");
+        res.counts["records"] = paths.size();
+        res.counts["changed"] = changed;
+        res.counts["unchanged"] = unchanged;
+        if (without) res.counts["without_field"] = without;
+        return true;
+    }
+
     bool OpSet(const Value& op) {
+        if (op.Find("type")) return OpSetEveryRecord(op);
         const std::string& formText = StrOr(op, "form", "");
         const std::string& fieldText = StrOr(op, "field", "");
         bool force = BoolOr(op, "force", false);
@@ -2645,7 +3131,21 @@ struct Editor::Impl {
             }
             Warn(fieldText + ": open catalog row (" + r.correction + ")");
         }
-        Value input = *asked;
+        // The input, read by its value kind's one syntax (field_model.h), the same for every field of that kind.
+        const LeafSpec spec = SpecFor(rt, b.subs, target, *leaf, path);
+        Value input;
+        {
+            std::string why;
+            if (!ParseLeafInput(spec, *asked, b.subs[target].data + leaf->offset, leaf->size, &input, &why)) {
+                return Fail("bad_value", fieldText + ": " + why);
+            }
+        }
+        // Flag forms and a dictionary's enumeration read back as the number they were written as.
+        Value canonical;
+        if (spec.kind == "flags" || (spec.kind == "int" && asked->kind() == Value::Kind::Map) || (spec.kind == "enum" && spec.from != "catalogue")) {
+            canonical = input;
+            asked = &canonical;
+        }
         if (!ResolveInput(*leaf->pattern, &input)) return false;
         std::vector<std::string> conditionTypes;
         const std::vector<std::string>* allowed = nullptr;
@@ -2677,6 +3177,22 @@ struct Editor::Impl {
                 !force) {
                 return Fail("bad_value", fieldText + ": a bool takes true or false; " + std::to_string(n) +
                                              " is stored only with force");
+            }
+        }
+        // The rules that apply to this value (cell_crossing, unknown_area, validation rules): an error refuses (force:
+        // a warning); a question (rule.confirm) refuses unless the op confirms it.
+        for (const LeafRule& rule : spec.rules) {
+            std::string why;
+            if (!rule.check || rule.check(input, &why)) continue;
+            if (rule.severity == "error" && rule.confirm) {
+                if (!Confirm(rule.id.c_str(), formText + " " + fieldText + ": " + why + (rule.remedy.empty() ? "" : "; " + rule.remedy), force)) return false;
+            } else if (rule.severity == "error") {
+                if (!force) {
+                    return Fail(rule.id.c_str(), formText + " " + fieldText + ": " + why + (rule.remedy.empty() ? "" : "; " + rule.remedy) + " (or force)");
+                }
+                Warn(formText + " " + fieldText + ": " + why + " (written: force)");
+            } else if (rule.severity == "warning") {
+                Warn(formText + " " + fieldText + ": " + why);
             }
         }
         Bytes encoded;
@@ -3776,9 +4292,6 @@ struct Editor::Impl {
                         std::string why = "the position lies in grid " + gridText(GridAt(pos[0]), GridAt(pos[1])) + ", not in " + cellText + "'s " + gridText(gx, gy);
                         if (!force) return Fail("bad_op", why + " (move by position alone, or force)");
                         Warn(why);
-                    } else if (!hasPos && hasCur && (GridAt(cur[0]) != gx || GridAt(cur[1]) != gy)) {
-                        Warn(formText + "'s position lies in grid " + gridText(GridAt(cur[0]), GridAt(cur[1])) + ", not in " + cellText + "'s " +
-                             gridText(gx, gy) + ": give position to change it");
                     } else if (!hasPos && !hasCur) {
                         Warn(formText + " has no DATA position");
                     }
@@ -8564,6 +9077,40 @@ struct Editor::Impl {
     bool Dispatch(const Value& op) {
         if (op.kind() != Value::Kind::Map) return Fail("bad_op", "an op is a JSON object");
         const std::string& name = StrOr(op, "op", "");
+        if (const Value* c = op.Find("confirm")) {
+            // A list of kinds, or one string (the CLI's --confirm a,b).
+            std::vector<std::string> kinds;
+            if (c->IsString()) {
+                const std::string& t = c->AsString();
+                size_t p = 0;
+                while (p <= t.size()) {
+                    size_t q = t.find(',', p);
+                    if (q == std::string::npos) q = t.size();
+                    std::string k = t.substr(p, q - p);
+                    while (!k.empty() && k.front() == ' ') k.erase(0, 1);
+                    while (!k.empty() && k.back() == ' ') k.pop_back();
+                    if (!k.empty()) kinds.push_back(k);
+                    p = q + 1;
+                }
+            } else if (c->kind() == Value::Kind::List) {
+                for (const Value& k : c->Items()) {
+                    if (!k.IsString()) return Fail("bad_op", "confirm: a list of kinds (strings)");
+                    kinds.push_back(k.AsString());
+                }
+            } else {
+                return Fail("bad_op", "confirm: a list of kinds, e.g. [\"cell_crossing\"]");
+            }
+            for (const std::string& k : kinds) {
+                bool known = false;
+                std::string all;
+                for (const ConfirmKind& ck : ConfirmKinds()) {
+                    known = known || k == ck.kind;
+                    all += (all.empty() ? "" : ", ") + std::string(ck.kind);
+                }
+                if (!known) return Fail("bad_op", "confirm: no question is called " + k + " (there are: " + all + ")");
+                confirmed_.insert(k);
+            }
+        }
         {
             std::vector<std::string> damage = HeaderDamageOf(doc, name == "upgrade-le");
             if (!damage.empty()) {
@@ -8870,7 +9417,7 @@ OpResult Editor::Apply(const Value& op) {
     Impl impl(*this);
     bool ok = false;
     try {
-        ok = impl.Dispatch(op);
+        ok = impl.Dispatch(op) && impl.CheckPlacedRefs(before, StrOr(op, "op", ""), BoolOr(op, "force", false));
     } catch (const std::exception& ex) {
         impl.Fail("internal", ex.what());
     }
@@ -9027,6 +9574,147 @@ OpResult Editor::Describe(const std::string& form, std::string* json) {
 }
 
 namespace {
+// A field filter: "" every value, "SPIT" a subrecord's, "SPIT.cast_type" one (and the values below it).
+bool FieldMatches(const std::string& field, const std::string& filter) {
+    if (filter.empty() || field == filter) return true;
+    if (field.size() <= filter.size() || field.compare(0, filter.size(), filter) != 0) return false;
+    const char next = field[filter.size()];
+    return next == '.' || next == '[';
+}
+
+// "[2]" -> "[n]": a list's items as StaticLeaves names them.
+std::string AnyIndex(const std::string& path) {
+    std::string out;
+    for (size_t i = 0; i < path.size(); ++i) {
+        if (path[i] == '[') {
+            size_t close = path.find(']', i);
+            if (close != std::string::npos && close > i + 1 &&
+                std::all_of(path.begin() + static_cast<std::ptrdiff_t>(i) + 1, path.begin() + static_cast<std::ptrdiff_t>(close), [](char c) { return c >= '0' && c <= '9'; })) {
+                out += "[n]";
+                i = close;
+                continue;
+            }
+        }
+        out.push_back(path[i]);
+    }
+    return out;
+}
+}  // namespace
+
+OpResult Editor::DescribeFields(const std::string& form, const std::string& field, bool full, Value* out, std::string* text) {
+    Impl impl(*this);
+    Path path;
+    uint32_t stored = 0;
+    Value none = Value::Map();
+    if (!impl.FindUnique(form, none, &path, &stored)) return impl.res;
+    const Node& node = *doc_->At(path);
+    OwnedBody b;
+    if (!impl.LoadBody(node, &b)) return impl.res;
+    const std::string rt = SigText(node.sig());
+    auto traces = TraceSubs(rt, node.formVersion(), localized_, b.subs, *data_->catalog);
+    Value leaves = Value::List();
+    std::string lines;
+    std::map<std::string, size_t> seen, total;
+    for (const SubView& s : b.subs) ++total[SigText(s.sig)];
+    for (size_t i = 0; i < b.subs.size(); ++i) {
+        const std::string sig = SigText(b.subs[i].sig);
+        const size_t nth = seen[sig]++;
+        // A subrecord that occurs more than once is named by its occurrence, as set names it.
+        const std::string base = total[sig] > 1 || data_->catalog->IsMulti(rt, sig) ? sig + "[" + std::to_string(nth) + "]" : sig;
+        auto add = [&](LeafSpec spec) {
+            if (!FieldMatches(spec.field, field)) return;
+            leaves.Items().push_back(SpecJson(spec, full));
+            lines += "  " + SpecText(spec, full) + "\n";
+        };
+        if (!traces[i].hasPattern || !traces[i].decoded) {
+            LeafSpec spec;
+            spec.field = base;
+            spec.kind = "bytes";
+            spec.type = "bytes";
+            spec.note = traces[i].hasPattern ? "does not decode (" + traces[i].failure + "): set it with raw" : "no pattern: set it with raw";
+            add(spec);
+            continue;
+        }
+        for (const TraceLeaf& l : traces[i].leaves) {
+            LeafSpec spec = impl.SpecFor(rt, b.subs, i, l, path);
+            spec.field = l.path.empty() ? base : l.path[0] == '[' ? base + l.path : base + "." + l.path;
+            add(std::move(spec));
+        }
+    }
+    if (!field.empty() && leaves.Items().empty()) {
+        impl.Fail("not_found", "no value at " + field + " in " + rt + " " + form);
+        return impl.res;
+    }
+    Value o = Value::Map();
+    o.Set("ok", Value::Bool(true));
+    o.Set("form", Value::Str(impl.FormKey(stored)));
+    o.Set("type", Value::Str(rt));
+    const std::string edid = Impl::EditorIdOf(node);
+    if (!edid.empty()) o.Set("edid", Value::Str(edid));
+    o.Set("leaves", std::move(leaves));
+    *out = std::move(o);
+    *text = rt + " " + (edid.empty() ? std::string() : edid + " ") + impl.FormKey(stored) + "\n" + lines;
+    impl.res.ok = true;
+    return impl.res;
+}
+
+bool Editor::DescribeTypeField(const PatternCatalog& catalog, const std::string& type, const std::string& field, bool full, Value* out,
+                               std::string* text, std::string* error) {
+    if (type.size() != 4) {
+        *error = "a record type is four characters (NPC_)";
+        return false;
+    }
+    if (field.size() < 4) {
+        *error = "give --field: a subrecord (ACBS) or a value in it (ACBS.flags)";
+        return false;
+    }
+    const std::string sig = field.substr(0, 4);
+    const Pattern* pat = catalog.Find(type, sig);
+    if (!pat) {
+        *error = "the catalogue has no pattern for " + type + "." + sig;
+        return false;
+    }
+    std::string inner = field.substr(4);
+    std::string base = sig;
+    if (!inner.empty() && inner[0] == '[') {
+        // An occurrence ("CTDA[2].run_on"): every occurrence reads alike; the field is printed as named.
+        size_t close = inner.find(']');
+        if (close != std::string::npos) {
+            base = sig + inner.substr(0, close + 1);
+            inner = inner.substr(close + 1);
+        }
+    }
+    if (!inner.empty() && inner[0] == '.') inner = inner.substr(1);
+    const std::string want = AnyIndex(inner);
+    std::vector<std::pair<std::string, const Pattern*>> all;
+    StaticLeaves(*pat, &all);
+    Value leaves = Value::List();
+    std::string lines, names;
+    Sig s;
+    std::memcpy(s.data(), sig.data(), 4);
+    for (const auto& l : all) {
+        names += (names.empty() ? "" : ", ") + (l.first.empty() ? std::string("(whole)") : l.first);
+        if (!want.empty() && !FieldMatches(l.first, want)) continue;
+        LeafSpec spec = SpecOfPattern(type, sig, l.first, l.second);
+        Impl::AddFieldFacts(type, s, l.first, &spec);
+        spec.field = FieldText(base, l.first);
+        leaves.Items().push_back(SpecJson(spec, full));
+        lines += "  " + SpecText(spec, full) + "\n";
+    }
+    if (leaves.Items().empty()) {
+        *error = "no value at " + field + " in " + type + "; values of " + sig + ": " + names;
+        return false;
+    }
+    Value o = Value::Map();
+    o.Set("ok", Value::Bool(true));
+    o.Set("type", Value::Str(type));
+    o.Set("leaves", std::move(leaves));
+    *out = std::move(o);
+    *text = type + " (catalogue)\n" + lines;
+    return true;
+}
+
+namespace {
 
 std::wstring FullPath(const std::wstring& p) {
     DWORD n = GetFullPathNameW(p.c_str(), 0, nullptr, nullptr);
@@ -9057,12 +9745,32 @@ bool FileIdOf(const std::wstring& p, BY_HANDLE_FILE_INFORMATION* info) {
     return ok != 0;
 }
 
+// A folder the game's files live in, where nothing is written: any Skyrim Special Edition\Data folder (by name); the
+// game's folder itself (the one holding SkyrimSE.exe; not its other subfolders, such as an MO2 instance kept there);
+// and the Data folder beside SkyrimSE.exe with everything below it. \\?\, \\?\UNC\ and \\.\ forms are read as the
+// paths they name.
 bool InGameData(std::wstring folder) {
-    for (auto& c : folder) c = towlower(c);
     for (auto& c : folder)
         if (c == L'/') c = L'\\';
-    folder += L"\\";
-    return folder.find(L"\\skyrim special edition\\data\\") != std::wstring::npos;
+    if (folder.rfind(L"\\\\?\\UNC\\", 0) == 0) folder = L"\\\\" + folder.substr(8);
+    else if (folder.rfind(L"\\\\?\\", 0) == 0 || folder.rfind(L"\\\\.\\", 0) == 0) folder = folder.substr(4);
+    std::wstring lower = folder;
+    for (auto& c : lower) c = towlower(c);
+    if ((lower + L"\\").find(L"\\skyrim special edition\\data\\") != std::wstring::npos) return true;
+    while (!folder.empty() && folder.back() == L'\\' && folder.size() > 3) folder.pop_back();
+    auto hasExe = [](const std::wstring& dir) { return GetFileAttributesW((dir + L"\\SkyrimSE.exe").c_str()) != INVALID_FILE_ATTRIBUTES; };
+    if (hasExe(folder)) return true;  // the game's folder itself
+    std::wstring at = folder;
+    while (true) {
+        const size_t slash = at.find_last_of(L'\\');
+        if (slash == std::wstring::npos || slash < 2) break;
+        std::wstring name = at.substr(slash + 1);
+        for (auto& c : name) c = towlower(c);
+        const std::wstring up = at.substr(0, slash);
+        if (name == L"data" && hasExe(up)) return true;  // the game's Data folder, or below it
+        at = up;
+    }
+    return false;
 }
 
 }  // namespace
@@ -9079,7 +9787,7 @@ bool CanWriteOutput(const std::wstring& path, bool overwrite, const std::vector<
         existing.resize(up);
     }
     if (InGameData(folder) || InGameData(FinalPath(existing))) {
-        *why = "never writes into a Skyrim Special Edition\\Data folder";
+        *why = "never writes into the game's folder (beside SkyrimSE.exe) or a game Data folder";
         return false;
     }
     DWORD attr = GetFileAttributesW(existing.c_str());
@@ -9239,7 +9947,7 @@ bool Editor::Save(const std::wstring& path, const SaveOptions& opt, std::string*
     size_t slash = full.find_last_of(L"\\/");
     std::wstring folder = slash == std::wstring::npos ? L"." : full.substr(0, slash);
     if (InGameData(folder) || InGameData(FinalPath(folder))) {
-        *error = "refused: never writes into a Skyrim Special Edition\\Data folder";
+        *error = "refused: never writes into the game's folder (beside SkyrimSE.exe) or a game Data folder";
         return false;
     }
     BY_HANDLE_FILE_INFORMATION out{};
@@ -9316,7 +10024,7 @@ bool Editor::Save(const std::wstring& path, const SaveOptions& opt, std::string*
             }
         }
         if (InGameData(stringsDir) || InGameData(FinalPath(folder))) {
-            *error = "refused: never writes into a Skyrim Special Edition\\Data folder";
+            *error = "refused: never writes into the game's folder (beside SkyrimSE.exe) or a game Data folder";
             return false;
         }
         if (CreateDirectoryW(stringsDir.c_str(), nullptr)) madeFolder.path = stringsDir;
@@ -9685,6 +10393,23 @@ const char* OpHelp() {
       (circular_parent). CELL: the interior bit of DATA and a grid cell's
       XCLC x / y say where it sits and are not changed (cell_placement, also
       by add-sub / remove-sub; force).
+  {"op":"set","form":F,"field":"ACBS.flags","value":{"remove":["Is CharGen Face Preset"]}}
+      Bits of an integer: {"add":[..],"remove":[..]} sets and clears the bits
+      given as names (when the data dictionary links the field to a flag
+      list, as NPC_ ACBS.flags; in any case, spelled as the dictionary
+      labels them), bit numbers (0 = lowest) or "0x.." masks; a field with
+      no flag list takes numbers and masks only, an enumeration none. Every
+      other bit, named or not, stays. An unknown name is bad_value and the
+      message lists the names. Removing a bit that is already clear changes
+      nothing (unchanged).
+  {"op":"set","type":"NPC_","field":"ACBS.flags","value":{"remove":["Is CharGen Face Preset"]}}
+      "type" in place of "form": the same set on every record of that type in
+      the plugin, overrides of a master's forms included (changed in this
+      plugin). changes lists only the records whose value changed; counts
+      gives records / changed / unchanged (and without_field: records with
+      no such subrecord, listed in skipped). The first failure stops it and
+      nothing changes. From the command line:
+        skqeedit set X.esp --type NPC_ --field ACBS.flags --value '{"remove":["Is CharGen Face Preset"]}' --out Y.esp
   {"op":"set","form":F,"field":"DATA","raw":"0A0B..."}
       A whole subrecord's bytes; the catalog is not involved.
   {"op":"set","form":F,"field":"FULL","value":"Name"[,"language":"english"][,"string_id":"new"|"keep"]}
@@ -10170,12 +10895,21 @@ INCC follow structural ops (ONAM: entries found wherever they are, its order kep
 a new one sorted in when the list is sorted, else appended); everything else in the header stays as it was.)";
 }
 
+const std::vector<ConfirmKind>& ConfirmKinds() {
+    static const std::vector<ConfirmKind> k = {
+        {"cell_crossing", "an exterior reference's new position is in another cell"},
+        {"unknown_area", "an exterior reference's new position is in no cell with land (it leaves the world's known area)"},
+    };
+    return k;
+}
+
 std::string ResultJson(const OpResult& r) {
     Value v = Value::Map();
     v.Set("ok", Value::Bool(r.ok));
     if (!r.ok) {
         v.Set("code", Value::Str(r.code));
         v.Set("message", Value::Str(r.message));
+        if (!r.confirm.empty()) v.Set("confirm", Value::Str(r.confirm));
     }
     if (!r.newForm.empty()) v.Set("newForm", Value::Str(r.newForm));
     if (!r.changes.empty()) {
@@ -10198,6 +10932,7 @@ std::string ResultJson(const OpResult& r) {
         v.Set(key, std::move(list));
     };
     strings("warnings", r.warnings);
+    strings("notes", r.notes);
     strings("possibleMisses", r.possibleMisses);
     strings("uses", r.uses);
     strings("files_to_rename", r.filesToRename);

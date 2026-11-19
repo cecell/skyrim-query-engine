@@ -90,6 +90,7 @@ struct OpResult {
     std::string code;     // on failure: a stable name, e.g. "not_found", "layout_dependency"
     std::string message;  // on failure: why
     std::vector<std::string> warnings;
+    std::vector<std::string> notes;  // what an op did beyond what was asked, nothing to worry about (a reference re-homed)
     std::vector<Change> changes;
     std::string newForm;  // add-record, copy-as-new, duplicate, change-formid: the form it made
     std::vector<std::string> possibleMisses;  // add-master, copy: values that look like FormIDs the catalog does not mark
@@ -99,7 +100,19 @@ struct OpResult {
     std::vector<std::string> referencedBy;    // remove-override refused: the records that point at the form
     std::vector<std::string> skipped;         // undelete-refs, clean-itm, clean: records left as they are, and why
     std::map<std::string, uint64_t> counts;   // undelete-refs, clean-itm, clean: what was done, counted
+    // A refusal that is a question (see ConfirmKinds): the same op with this kind in its "confirm" list is written.
+    // Empty for any other refusal. The code is the kind too.
+    std::string confirm;
 };
+
+// Refusals an op passes when its "confirm" list names them ({"op":"set",...,"confirm":["cell_crossing"]}; the CLI:
+// --confirm cell_crossing,unknown_area). Each is a question for a person ("this moves the reference into cell X:
+// go on?"): the edit menu asks it, a script confirms it up front. An unknown kind in "confirm" is bad_op.
+struct ConfirmKind {
+    const char* kind;
+    const char* title;  // one line: what is being confirmed
+};
+const std::vector<ConfirmKind>& ConfirmKinds();
 
 // A record injected into a plugin by another one (see InjectedRecordsOf).
 struct InjectedRecord {
@@ -170,6 +183,15 @@ public:
 
     // Every value of a record, with byte ranges. For inspection.
     OpResult Describe(const std::string& form, std::string* json);
+
+    // The field model (field_model.h) of a record's values: every one, or those of `field` ("SPIT" for a subrecord's,
+    // "SPIT.cast_type" for one). full: the option and flag lists (else their count). *out: {"ok","form","type",
+    // "leaves":[LeafSpec JSON]}; *text: a header and one line a value.
+    OpResult DescribeFields(const std::string& form, const std::string& field, bool full, Value* out, std::string* text);
+    // The same from the catalogue and the dictionary alone: a record type's field. False with *error when the type
+    // or field is unknown.
+    static bool DescribeTypeField(const PatternCatalog& catalog, const std::string& type, const std::string& field, bool full, Value* out,
+                                  std::string* text, std::string* error);
 
     // A localized plugin's text fields that hold no 4-byte string ID (a subrecord of another size, or four bytes of
     // text that are no ID of its english table): what a Creation Kit save of a localized plugin leaves. Every op

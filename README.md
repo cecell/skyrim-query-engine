@@ -382,9 +382,25 @@ skqeedit set X.esp --form X.esp:000800 --field DATA.damage --value 9 --out Y.esp
 skqeedit apply X.esp --ops ops.json --out Y.esp        a list of ops; the first failure saves nothing
 skqeedit apply X.esp --ops ops.json --dry-run
 skqeedit show X.esp --form X.esp:000800                every value: path, byte offset, size
+skqeedit describe X.esp --form X.esp:000800 [--field DATA.damage]   what each value is, holds and takes
+skqeedit describe --type NPC_ --field ACBS.flags      the same from the catalogue alone
+skqeedit edit X.esp --form X.esp:000800 [--data D]     a terminal menu over one record (below)
 skqeedit ops                                           the ops and their arguments
 skqeedit tree X.esp                                    groups and record headers, one line each
 ```
+
+A compact reference for scripts and assistants (ops, the one input syntax of each value kind, error codes,
+`describe`): [SKQEEDIT_REFERENCE.md](SKQEEDIT_REFERENCE.md).
+
+**The edit menu.** `skqeedit edit X.esp --form F` shows one record's values numbered 1..N, grouped by subrecord. Type
+a number and Enter: an enum lists its options (the current one marked), flags a `[x]` / `[ ]` list to toggle, any
+other value a prompt with its valid range; a bad value is refused with the reason and asked again. Every change is
+a `set` op, as `apply` runs it. A question such as `cell_crossing` offers Yes / No, each also as "don't show this
+again" (`/prompts` lists and resets those). `/save <file>` (never into a game Data folder; onto the input only with
+`--overwrite`), `/undo`, `/diff`, `/check`, `/ops [file]` (the session as an op list for `apply`), `/find <question>`
+(asks `skqe dbq`, opens a row), `/help`, `/exit`. `--ascii` and `--no-color` as in `skqe dbq`; redirected, it reads
+a script of inputs and prints plain text; a script stops at the first refusal unless `--keep-going`. Details: the
+reference's last section.
 
 Ops: `set`, `add-sub`, `remove-sub`, `add-item`, `remove-item`, `add-record`,
 `copy-as-override`, `copy-as-new`, `duplicate`, `change-formid`, `delete-record`, `remove-override`, `add-master`,
@@ -406,6 +422,19 @@ in `src/edit/ops.h`, with undo, redo and structured results).
   at zero and named in a warning; with no value at all, the smallest layout, all zero (a text field: the empty
   text, one NUL, as the Creation Kit writes it). One component of a colour is
   `CNAM[2]`. Enum names are taken in any case; an unknown name lists the names.
+- **Flag bits by name:** `{"add":[..],"remove":[..]}` on an integer value sets and clears bits given by name, where
+  the data dictionary links the field to a flag list (in any case, spelled as the dictionary labels them), by bit
+  number (0 = lowest) or as a `"0x.."` mask. A field with no flag list takes numbers and masks only. Every other bit,
+  named or not, stays; an unknown name is `bad_value` and lists the names; removing a bit that is already clear
+  changes nothing.
+- **Every record of a type:** `set` with `"type"` in place of `"form"` (CLI `--type`) makes the same set on every
+  record of that type in the plugin, overrides of a master's forms included. The result lists only the records whose
+  value changed, with counts. Clearing "Is CharGen Face Preset" (bit 2 of `NPC_` `ACBS.flags`) on every NPC of a
+  plugin:
+
+  ```
+  skqeedit set X.esp --type NPC_ --field ACBS.flags --value '{"remove":["Is CharGen Face Preset"]}' --out Y.esp
+  ```
 - **FormIDs are checked:** a `set` or `add-sub` FormID must name a record that exists (this plugin's, or a master's
   read from `--data`; without it, a warning), of the kind the field holds where that is known (`ETYP`: `EQUP`).
 - **Fields the Creation Kit reads but never writes** (`INFO.QSTI`, `NPC_` `ENAM` / `HEAD`, `RACE` `INAM` / `JNAM` /
@@ -490,7 +519,13 @@ in `src/edit/ops.h`, with undo, redo and structured results).
 - **`move-ref`** moves a placed reference to another cell: one named (`"cell"`), or the one holding a new position
   (`"position":[x,y,z]`, in the reference's world or `"world"`). FormID and fields stay, block and sub-block groups
   are made, emptied ones go; a master's cell is copied first. A persistent reference in a world stays in the
-  persistent cell.
+  persistent cell. Any other op that moves a temporary exterior reference into another cell (`floor(v / 4096)`, the
+  rule `move-ref` places by: a `set` of `DATA.pos_x` / `pos_y`, several values, raw bytes, `add-sub` DATA,
+  `add-record`) puts it into the cell its new position lies in, as the Creation Kit does, with a note; 2 or more
+  cells away it first asks `cell_crossing`, naming the destination cell, its grid and its world, or saying no cell
+  exists there. A position in no cell with land asks `unknown_area` (a city world's parent's land counts), for
+  persistent references too. The op passes with `"confirm":["cell_crossing","unknown_area"]` (`--confirm
+  cell_crossing,unknown_area`), or `force`. Interior references are exempt.
 - **Conditions:** `add-condition` builds a condition with its `CIS1` / `CIS2` in one op, in the list it names (the
   conditions after a stage's `QSDT`, an objective target's `QSTA`, a perk entry's `PRKC`, a package branch's `CITC`,
   after or before `NEXT`...), at any place in it; `move-condition` reorders a list. FormID parameters take the record
