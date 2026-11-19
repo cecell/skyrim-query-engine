@@ -382,9 +382,14 @@ skqeedit set X.esp --form X.esp:000800 --field DATA.damage --value 9 --out Y.esp
 skqeedit apply X.esp --ops ops.json --out Y.esp        a list of ops; the first failure saves nothing
 skqeedit apply X.esp --ops ops.json --dry-run
 skqeedit show X.esp --form X.esp:000800                every value: path, byte offset, size
+skqeedit describe X.esp --form X.esp:000800 [--field DATA.damage]   what each value is, holds and takes
+skqeedit describe --type NPC_ --field ACBS.flags      the same from the catalogue alone
 skqeedit ops                                           the ops and their arguments
 skqeedit tree X.esp                                    groups and record headers, one line each
 ```
+
+A compact reference for scripts and assistants (ops, the one input syntax of each value kind, error codes,
+`describe`): [docs/skqeedit-reference.md](docs/skqeedit-reference.md).
 
 Ops: `set`, `add-sub`, `remove-sub`, `add-item`, `remove-item`, `add-record`,
 `copy-as-override`, `copy-as-new`, `duplicate`, `change-formid`, `delete-record`, `remove-override`, `add-master`,
@@ -503,7 +508,10 @@ in `src/edit/ops.h`, with undo, redo and structured results).
 - **`move-ref`** moves a placed reference to another cell: one named (`"cell"`), or the one holding a new position
   (`"position":[x,y,z]`, in the reference's world or `"world"`). FormID and fields stay, block and sub-block groups
   are made, emptied ones go; a master's cell is copied first. A persistent reference in a world stays in the
-  persistent cell.
+  persistent cell. A `set` of an exterior reference's `DATA.pos_x` / `pos_y` (one value, several, or raw bytes) that
+  would put it in another cell (`floor(v / 4096)`, the rule `move-ref` places by) is refused (`cell_crossing`),
+  naming the destination cell, its grid and its world, or saying no cell exists there; `force` writes it with a
+  warning. References in a world's persistent cell and interior references are exempt.
 - **Conditions:** `add-condition` builds a condition with its `CIS1` / `CIS2` in one op, in the list it names (the
   conditions after a stage's `QSDT`, an objective target's `QSTA`, a perk entry's `PRKC`, a package branch's `CITC`,
   after or before `NEXT`...), at any place in it; `move-condition` reorders a list. FormID parameters take the record
