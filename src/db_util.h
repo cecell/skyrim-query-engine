@@ -44,6 +44,10 @@ public:
         if (sqlite3_prepare_v2(db_, sql, -1, &st, nullptr) != SQLITE_OK) *error = sqlite3_errmsg(db_);
         return st;
     }
+    void Close() {  // statements still open keep it open until they are finalized
+        if (db_) sqlite3_close_v2(db_);
+        db_ = nullptr;
+    }
     const char* Message() const { return sqlite3_errmsg(db_); }
     sqlite3* raw() const { return db_; }
 

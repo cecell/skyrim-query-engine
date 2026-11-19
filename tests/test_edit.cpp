@@ -23,6 +23,7 @@
 #include "db_build.h"
 #include "edit/roundtrip.h"
 #include "edit/vmad.h"
+#include "edit/rebuild.h"
 #include "itm.h"
 #include "plugin.h"
 #include "sqlite3.h"
@@ -7021,6 +7022,47 @@ void TestCheckDamageFindings() {
 #include "test_review313.inc"
 #include "test_catalog_engine_data.inc"
 #include "test_integration8.inc"
+
+// skqe db sync, then rebuilding plugins from the synced database: after a master ahead of B.esm leaves the load order
+// (a fresh build would renumber B.esm; sync keeps its number) and a new plugin comes in, the plugins whose master
+// numbers differ between the synced and a fresh database rebuild byte for byte.
+#include "test_db_sync.inc"
+
+void TestSyncThenRebuild(const std::wstring& patterns) {
+    synctest::RunSequence(patterns, {"rebuild"}, "rebuild", [&](synctest::Fixture& fx, const std::filesystem::path& synced) {
+        auto numberOf = [](const std::filesystem::path& db, const char* name) {
+            sqlite3* d = nullptr;
+            int no = -1;
+            sqlite3_stmt* st = nullptr;
+            if (sqlite3_open_v2(db.string().c_str(), &d, SQLITE_OPEN_READONLY, nullptr) == SQLITE_OK &&
+                sqlite3_prepare_v2(d, "SELECT plugin_no FROM plugins WHERE name = ?", -1, &st, nullptr) == SQLITE_OK) {
+                sqlite3_bind_text(st, 1, name, -1, SQLITE_STATIC);
+                if (sqlite3_step(st) == SQLITE_ROW) no = sqlite3_column_int(st, 0);
+            }
+            sqlite3_finalize(st);
+            sqlite3_close(d);
+            return no;
+        };
+        // The step's fresh build is fx.dir / fresh.db: B.esm has another number there.
+        CHECK(numberOf(synced, "B.esm") != numberOf(fx.dir / "fresh.db", "B.esm"));
+        skqe::edit::Rebuilder rb;
+        std::string err;
+        CHECK(rb.Open(synced.wstring(), fx.patterns, &err));
+        for (const char* name : {"C.esp", "N.esp", "B.esm", "A.esp", "L.esp"}) {
+            auto rows = rb.ListPlugins(0, 0, name, &err);
+            CHECK(rows.size() == 1);
+            if (rows.size() != 1) continue;
+            skqe::edit::Bytes out;
+            CHECK(rb.Build(rows[0], &out, &err));
+            std::ifstream f(fx.data / name, std::ios::binary);
+            std::vector<uint8_t> original((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+            if (out != original) printf("sync then rebuild: %s differs (%zu vs %zu bytes) %s\n", name, out.size(), original.size(), err.c_str());
+            CHECK(out == original);
+        }
+    });
+    g_passed += synctest::passed;
+    g_failed += synctest::failed;
+}
 #include "test_integration8b.inc"
 #include "test_review317.inc"
 #include "test_validation.inc"
@@ -7057,6 +7099,7 @@ int wmain(int argc, wchar_t** argv) {
         return 2;
     }
     TestRoundTrip();
+    TestSyncThenRebuild(folder + L"patterns.json");
     TestDamaged();
     TestBodyParser();
     TestSetValue();

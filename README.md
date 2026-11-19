@@ -206,8 +206,75 @@ types of Skyrim.esm and Dawnguard.esm (12.8 million values, 0 mismatches).
 
 Every form has one integer key, `form_key = owner plugin_no * 16777216 +
 object ID`, computed from the bytes. It is the same whichever plugin a
-reference is read from, so joins are plain integer joins. `skqe build-db
+reference is read from, so joins are plain integer joins. plugin_no is a stable id, not a position: after a `db sync` it no longer
+follows load order (`plugins.load_order` does). `skqe build-db
 --help` has the details.
+
+### Keeping a plugin database up to date (`db sync`)
+
+```
+skqe db sync --db skyrim.db [--data D] [--load-order plugins.txt | --plugins a,b,..]
+             [--dry-run] [--no-rebuild] [--max-share pct] [--analyze] [--json] [--threads n]
+skqe db compare a.db b.db
+```
+
+Updates the database in place instead of building it again, in one
+transaction (a failure leaves it as it was). By default it uses the Data
+folder and load order the database was built from. It reads every plugin's
+header and compares size and write time (and, for localized plugins, their
+strings files, loose or in a BSA; a write time alone is settled by CRC). Then
+only added and changed plugins are decoded, removed and changed plugins' rows
+are deleted through the key indexes, and derived data is recomputed only where
+it can change: winners of the touched forms and of plugins that moved,
+`fts_names`, `asset_refs`, the plugin facts, `invalid_refs`, `itm` and the
+rebuild data when built. A master whose light flag changed re-keys its
+dependents, so they are decoded again too.
+
+The result holds what a fresh build of the same inputs holds, apart from
+plugin numbers, row ids, timestamps and ANALYZE statistics; `skqe db compare`
+checks exactly that (every table; plugin numbers, form keys, field paths and
+FormIDs inside JSON and union columns compared by what they name). A plugin
+keeps its `plugin_no` for as long as the database has it, and a new plugin
+gets the next free number, so after a sync `plugin_no` order is not load
+order: use `plugins.load_order`.
+
+It builds fresh instead, and says why, when that is faster or sync can't
+compare: the change touches more than 35% of the load order's bytes, the
+schema, catalog or Data folder differ, an index sync relies on was dropped, or
+a form that a COED names as its owner changed record type (`--no-rebuild`
+makes those an error, `--dry-run` only reports). An asset database given to
+`db sync` is synced as `assets sync` does it.
+
+On a 2,734-plugin load order (4.98 million forms, 3.4 GB; a fresh build takes
+118 s): nothing changed 1.4 s, 20 plugins moved 1.2 s, 3 plugins added, 3
+removed and 5 moved 3.6 s, two large plugins (62,000 forms) removed 7.6 s,
+152 plugins (a quarter of the bytes, 940,000 forms) removed 45 s. Each synced
+database compared equal to a fresh build (718 tables, 33 million rows).
+
+### Keeping databases current while skqe runs (`db watch`)
+
+```
+skqe db watch --db skyrim.db [--db assets.db] [--auto | --ask] [--quiet-ms 3000]
+skqe db watch --set-mode auto|ask
+```
+
+Watches the folders the databases were built from (read-only): Data, the
+load-order file, `Skyrim.ccc`, and for an asset database every staging or MO2
+folder. A burst of changes (a mod manager deploying thousands of files, the
+game rewriting `plugins.txt` at launch) counts once: it waits until the
+folders have been quiet for `--quiet-ms` and no changed file is still open for
+writing, then prints what changed and syncs, or asks first (`--auto` /
+`--ask`; without either it uses the saved choice in
+`%LOCALAPPDATA%\skqe\settings.json`, asking for it the first time).
+`plugins.txt` rewritten with the same lines is no change; a folder whose
+change notices overflow is reported as "look again", and the sync finds what
+changed. A plugin database ignores files it doesn't read (meshes, textures).
+
+The engine is library code (`src/db_watch.h`: `DbWatcher` with a "changes
+pending" callback and `Sync`) for the dbq console and other hosts. On a
+scratch load order, an edited plugin is reported 0.41 s after the write with a
+0.4 s quiet period and synced in 0.1 s; 3,000 files written over 2.3 s give one
+report 0.9 s after the last.
 
 ## `skqe staging`: where the mods are
 
@@ -267,8 +334,10 @@ writes. Data and staging folders are only read.
 - `paths`: every normalized relative path once (lower case, backslashes,
   relative to Data), with dir, name, ext and kind.
 - `files`: every copy of every file, loose or packed (`archive_id`), with
-  size, packed size, mtime, `in_data`, `is_winner`, optional SHA-256 and
-  `error` (why the file or its header could not be read).
+  size, packed size, mtime, `in_data`, `is_winner`, optional SHA-256,
+  `error` (why the file or its header could not be read) and, for loose
+  files, `file_ref` (NTFS file ID) and `write_time` (100 ns), which `assets
+  sync` compares.
 - `archives`: per BSA, its header facts and whether, why (`ini` / `plugin`)
   and in which order (`load_rank`) the game loads it.
 - Header facts, loose and packed alike: `dds`, `tga`, `nif` (with vertex and
@@ -282,7 +351,7 @@ writes. Data and staging folders are only read.
   `pex` (script and parent), `tri` / `tri_morphs` (FaceGen and BodySlide
   morph names); `voice` and `facegen` from their path conventions (plugin +
   object id). `nif.game` follows Cathedral Assets Optimizer's rule, never
-  the BS version. assets.db schema version 4.
+  the BS version. assets.db schema version 6.
 - Extras, on by default (`--skip` leaves them out): `nif_textures` (every
   texture path a mesh expects, `path_id` NULL when no such file exists) and
   the indexes `files_path`, `files_root`, `files_archive`, `paths_kind`,
@@ -301,6 +370,39 @@ overwrite highest, real Data lowest) decides `in_data`.
 
 The real Data folder (870,401 loose files, 892 BSAs, 1.53 million rows)
 builds in about 100 seconds (1.3 GB).
+
+### Keeping an asset database up to date (`assets sync`)
+
+```
+skqe assets sync --db assets.db [--data D] [--staging <root>|auto | --mo2 I --profile P]
+                 [--load-order plugins.txt] [--threads n] [--dry-run] [--no-rebuild] [--quiet]
+skqe assets compare a.db b.db
+```
+
+Updates the database in place instead of building it again. By default it
+uses the inputs the database was built from (Data, staging or MO2, the
+load-order file, `--hash`, skipped extras: all recorded in `skqe_meta`).
+It walks every root as the build does and compares each loose file with its
+row by path, size, mtime, NTFS file ID and write time. Only new and changed
+files are read (a changed BSA: all its packed files); gone files are
+deleted with their detail rows. `in_data` (hardlinks: a Vortex deploy or
+purge), the archive load plan (plugins.txt, Skyrim.ccc, the ini archive
+lists), `is_winner`, `nif_textures.path_id`, `roots` and the counts are
+recomputed. One transaction: a failure leaves the database as it was.
+The result equals a fresh build of the same inputs apart from row ids,
+timestamps and ANALYZE statistics; `skqe assets compare` checks exactly that
+(every table, ids mapped to paths and roots).
+
+It builds fresh into the same file instead, and says why, when more than
+half the reads would have to be redone, when the schema version differs, or
+when the database was built by an older skqe without file stamps
+(`--no-rebuild` makes those an error; `--dry-run` only reports the plan).
+
+On the real Data folder above (874k loose files, 831 BSAs, 1.53 million rows;
+a fresh build takes 143 s): a sync with nothing changed takes 2.4 s (the
+walk is 0.8 s), a plugins.txt reorder that re-ranks 409 archives 7.6 s, and
+adding a 1,926-file mod with a BSA to a staging folder 5.6 s. Each compared
+equal to a fresh build.
 
 ## `skqe dbq`: ask a database in plain English
 

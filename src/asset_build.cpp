@@ -9,10 +9,12 @@
 #include <atomic>
 #include <chrono>
 #include <climits>
+#include <condition_variable>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <thread>
@@ -29,7 +31,7 @@
 namespace skqe {
 namespace {
 
-constexpr int kAssetSchemaVersion = 5;  // 5: skqe_version
+constexpr int kAssetSchemaVersion = 6;  // 5: skqe_version; 6: files.file_ref, write_time, meta load_order_option
 constexpr int kAssetDmlVersion = 1;
 #ifndef SKQE_VERSION
 #define SKQE_VERSION "dev"
@@ -185,66 +187,141 @@ struct Loose {
     std::string path;     // normalized, relative to its root
     std::string topName;  // the name as on disk, for files directly in the root (plugins, archives)
     int64_t size = 0, mtime = 0;
+    int64_t writeTime = 0;  // FILETIME, 100 ns units
     uint64_t fileId = 0;
     int root = 0;         // index into roots
     bool inData = false;
     int64_t dbId = 0;
 };
 
-// Every file under a root, with its NTFS file ID, read from directory
-// listings (FileIdBothDirectoryInfo): no file is opened. Directory reparse
-// points (junctions, links) are not followed.
-void WalkRoot(Root* root, std::vector<Loose>* out, int rootIndex, std::atomic<int64_t>* reparse) {
-    std::vector<std::wstring> dirs{L""};
-    std::vector<uint64_t> buf(64 * 1024 / 8);
-    const std::wstring base = LongPath(root->path);
-    bool first = true;
-    while (!dirs.empty()) {
-        std::wstring rel = dirs.back();
-        dirs.pop_back();
-        HANDLE h = CreateFileW((base + rel).c_str(), FILE_LIST_DIRECTORY,
-                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
-                               FILE_FLAG_BACKUP_SEMANTICS, nullptr);
-        if (h == INVALID_HANDLE_VALUE) {
-            if (first) root->walkError = "cannot open the folder";
-            continue;
-        }
-        if (first) {
-            BY_HANDLE_FILE_INFORMATION fi{};
-            if (GetFileInformationByHandle(h, &fi)) root->volume = fi.dwVolumeSerialNumber;
-            first = false;
-        }
-        FILE_INFO_BY_HANDLE_CLASS cls = FileIdBothDirectoryRestartInfo;
-        while (GetFileInformationByHandleEx(h, cls, buf.data(), static_cast<DWORD>(buf.size() * 8))) {
-            cls = FileIdBothDirectoryInfo;
-            auto* p = reinterpret_cast<const uint8_t*>(buf.data());
-            for (;;) {
-                auto* e = reinterpret_cast<const FILE_ID_BOTH_DIR_INFO*>(p);
-                std::wstring name(e->FileName, e->FileNameLength / sizeof(wchar_t));
-                if (name != L"." && name != L"..") {
-                    if (e->FileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-                        if (e->FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) ++*reparse;
-                        else dirs.push_back(rel + name + L"\\");
-                    } else {
-                        Loose f;
-                        f.path = assets::NormalizePath(Utf8(rel + name));
-                        if (rel.empty()) f.topName = Utf8(name);
-                        f.size = e->EndOfFile.QuadPart;
-                        f.mtime = UnixTime(e->LastWriteTime.QuadPart);
-                        f.fileId = static_cast<uint64_t>(e->FileId.QuadPart);
-                        f.root = rootIndex;
-                        ++root->fileCount;
-                        root->totalSize += f.size;
-                        root->maxMtime = std::max(root->maxMtime, f.mtime);
-                        out->push_back(std::move(f));
-                    }
-                }
-                if (!e->NextEntryOffset) break;
-                p += e->NextEntryOffset;
-            }
-        }
-        CloseHandle(h);
+// Per-root totals one walk thread gathered.
+struct RootTally {
+    int64_t files = 0, size = 0, maxMtime = 0;
+};
+
+// One folder of a root, from its directory listing (FileIdBothDirectoryInfo):
+// no file is opened. Files go to `out`, subfolders to `dirs`. Directory
+// reparse points (junctions, links) are not followed. False when the folder
+// cannot be opened.
+bool WalkDir(Root* root, int rootIndex, const std::wstring& rel, std::vector<uint64_t>* buf, std::vector<Loose>* out,
+             std::vector<std::wstring>* dirs, RootTally* tally, std::atomic<int64_t>* reparse) {
+    HANDLE h = CreateFileW((LongPath(root->path) + rel).c_str(), FILE_LIST_DIRECTORY,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                           FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    if (rel.empty()) {
+        BY_HANDLE_FILE_INFORMATION fi{};
+        if (GetFileInformationByHandle(h, &fi)) root->volume = fi.dwVolumeSerialNumber;
     }
+    FILE_INFO_BY_HANDLE_CLASS cls = FileIdBothDirectoryRestartInfo;
+    while (GetFileInformationByHandleEx(h, cls, buf->data(), static_cast<DWORD>(buf->size() * 8))) {
+        cls = FileIdBothDirectoryInfo;
+        auto* p = reinterpret_cast<const uint8_t*>(buf->data());
+        for (;;) {
+            auto* e = reinterpret_cast<const FILE_ID_BOTH_DIR_INFO*>(p);
+            std::wstring name(e->FileName, e->FileNameLength / sizeof(wchar_t));
+            if (name != L"." && name != L"..") {
+                if (e->FileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+                    if (e->FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) ++*reparse;
+                    else dirs->push_back(rel + name + L"\\");
+                } else {
+                    Loose f;
+                    f.path = assets::NormalizePath(Utf8(rel + name));
+                    if (rel.empty()) f.topName = Utf8(name);
+                    f.size = e->EndOfFile.QuadPart;
+                    f.mtime = UnixTime(e->LastWriteTime.QuadPart);
+                    f.writeTime = e->LastWriteTime.QuadPart;
+                    f.fileId = static_cast<uint64_t>(e->FileId.QuadPart);
+                    f.root = rootIndex;
+                    ++tally->files;
+                    tally->size += f.size;
+                    tally->maxMtime = std::max(tally->maxMtime, f.mtime);
+                    out->push_back(std::move(f));
+                }
+            }
+            if (!e->NextEntryOffset) break;
+            p += e->NextEntryOffset;
+        }
+    }
+    CloseHandle(h);
+    return true;
+}
+
+// Every file under every root, walked by `threads` threads sharing one stack
+// of folders (so one big Data folder is walked in parallel too). walked[r]
+// holds root r's files, sorted by path.
+void WalkRoots(std::vector<Root>* roots, int threads, std::vector<std::vector<Loose>>* walked,
+               std::atomic<int64_t>* reparse) {
+    struct Job {
+        int root;
+        std::wstring rel;
+    };
+    std::vector<Job> stack;
+    for (int r = static_cast<int>(roots->size()) - 1; r >= 0; --r) stack.push_back({r, L""});  // Data on top
+    std::mutex m;
+    std::condition_variable cv;
+    int busy = 0;
+    const size_t n = roots->size();
+    std::vector<std::vector<std::vector<Loose>>> parts(threads, std::vector<std::vector<Loose>>(n));
+    std::vector<std::vector<RootTally>> tallies(threads, std::vector<RootTally>(n));
+    std::vector<std::thread> pool;
+    for (int t = 0; t < threads; ++t) {
+        pool.emplace_back([&, t] {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            std::vector<uint64_t> buf(64 * 1024 / 8);
+            std::vector<std::wstring> dirs;
+            for (;;) {
+                Job job;
+                {
+                    std::unique_lock<std::mutex> lk(m);
+                    cv.wait(lk, [&] { return !stack.empty() || busy == 0; });
+                    if (stack.empty()) break;  // and nobody busy: done
+                    job = std::move(stack.back());
+                    stack.pop_back();
+                    ++busy;
+                }
+                dirs.clear();
+                Root* root = &(*roots)[job.root];
+                if (!WalkDir(root, job.root, job.rel, &buf, &parts[t][job.root], &dirs, &tallies[t][job.root], reparse) &&
+                    job.rel.empty())
+                    root->walkError = "cannot open the folder";
+                {
+                    std::lock_guard<std::mutex> lk(m);
+                    for (auto& d : dirs) stack.push_back({job.root, std::move(d)});
+                    --busy;
+                }
+                cv.notify_all();
+            }
+            cv.notify_all();
+        });
+    }
+    for (auto& t : pool) t.join();
+    for (size_t r = 0; r < n; ++r) {
+        Root& root = (*roots)[r];
+        size_t total = 0;
+        for (int t = 0; t < threads; ++t) {
+            total += parts[t][r].size();
+            root.fileCount += tallies[t][r].files;
+            root.totalSize += tallies[t][r].size;
+            root.maxMtime = std::max(root.maxMtime, tallies[t][r].maxMtime);
+        }
+        auto& out = (*walked)[r];
+        out.reserve(total);
+        for (int t = 0; t < threads; ++t) {
+            for (auto& f : parts[t][r]) out.push_back(std::move(f));
+            std::vector<Loose>().swap(parts[t][r]);
+        }
+    }
+    // The same order on every walk, whichever thread found what.
+    std::atomic<size_t> next{0};
+    std::vector<std::thread> sorters;
+    for (int t = 0; t < threads; ++t)
+        sorters.emplace_back([&] {
+            for (size_t r; (r = next++) < n;)
+                std::sort((*walked)[r].begin(), (*walked)[r].end(),
+                          [](const Loose& a, const Loose& b) { return a.path < b.path; });
+        });
+    for (auto& t : sorters) t.join();
 }
 
 // ---- Rows flowing from the read workers to the writer ----
@@ -263,8 +340,25 @@ struct FileRow {
     int64_t packed = -1;   // -1 = NULL
     int64_t mtime = -1;    // -1 = NULL
     int inData = 0;
+    int64_t fileRef = 0, writeTime = 0;  // loose only (stored when hasStamp)
+    bool hasStamp = false;
     std::string hash, error;
 };
+
+// A loose file's row: the facts the walk gave.
+FileRow LooseRow(const Loose& f, int64_t rootId) {
+    FileRow row;
+    row.id = f.dbId;
+    row.path = f.path;
+    row.root = rootId;
+    row.size = f.size;
+    row.mtime = f.mtime;
+    row.inData = f.inData;
+    row.fileRef = static_cast<int64_t>(f.fileId);
+    row.writeTime = f.writeTime;
+    row.hasStamp = true;
+    return row;
+}
 
 struct TableRow {
     int table;
@@ -539,13 +633,7 @@ void FlushIfFull(AssetBatch* b, AssetQueue* q) {
 void ProcessLoose(const Shared& sh, size_t index, AssetBatch* batch) {
     const Loose& f = (*sh.files)[index];
     const Root& r = (*sh.roots)[f.root];
-    FileRow row;
-    row.id = f.dbId;
-    row.path = f.path;
-    row.root = r.id;
-    row.size = f.size;
-    row.mtime = f.mtime;
-    row.inData = f.inData;
+    FileRow row = LooseRow(f, r.id);
     std::vector<TableRow> rows;
     const std::string ext = assets::SplitPath(f.path).ext;
     size_t want = BytesNeeded(ext);
@@ -581,13 +669,7 @@ void ProcessLoose(const Shared& sh, size_t index, AssetBatch* batch) {
 void ProcessArchive(const Shared& sh, size_t index, AssetBatch* batch, AssetQueue* queue) {
     const Loose& f = (*sh.files)[index];
     const Root& r = (*sh.roots)[f.root];
-    FileRow row;
-    row.id = f.dbId;
-    row.path = f.path;
-    row.root = r.id;
-    row.size = f.size;
-    row.mtime = f.mtime;
-    row.inData = f.inData;
+    FileRow row = LooseRow(f, r.id);
     auto pl = sh.plan->find(index);
     auto archiveRow = [&](const bsa::Header* h) {
         TableRow a{kArchives, std::vector<Cell>(9)};
@@ -622,8 +704,9 @@ void ProcessArchive(const Shared& sh, size_t index, AssetBatch* batch, AssetQueu
         return;
     }
     const bsa::Header& h = reader.header();
-    batch->files.push_back(std::move(row));
-    batch->rows.push_back(archiveRow(&h));
+    // The archive's own rows go last: its error counts the entries that
+    // failed, and a flush in between must not separate them.
+    TableRow archive = archiveRow(&h);
     const int64_t base = sh.nextFileId->fetch_add(h.fileCount);
     std::vector<uint8_t> buf;
     int64_t failed = 0;
@@ -689,11 +772,9 @@ void ProcessArchive(const Shared& sh, size_t index, AssetBatch* batch, AssetQueu
         for (auto& t : rows) batch->rows.push_back(std::move(t));
         FlushIfFull(batch, queue);
     }
-    if (failed) {
-        // The entry's names did not read: noted on the archive's own row.
-        for (auto& fr : batch->files)
-            if (fr.id == f.dbId) fr.error = "bsa: " + std::to_string(failed) + " entries unreadable";
-    }
+    if (failed) row.error = "bsa: " + std::to_string(failed) + " entries unreadable";  // names did not read
+    batch->files.push_back(std::move(row));
+    batch->rows.push_back(std::move(archive));
 }
 
 // ---- SQL ----
@@ -734,7 +815,9 @@ CREATE TABLE files(
   in_data     INTEGER NOT NULL,
   is_winner   INTEGER NOT NULL,
   hash        BLOB,
-  error       TEXT
+  error       TEXT,
+  file_ref    INTEGER,
+  write_time  INTEGER
 );
 
 CREATE TABLE archives(
@@ -920,6 +1003,8 @@ const char* kColumnDocs[][5] = {
     {"files", "is_winner", "1 = the copy the game loads: the loose in_data copy, else the copy in the loaded archive with the highest load_rank", nullptr, nullptr},
     {"files", "hash", "SHA-256 (--hash only); packed: of the unpacked bytes", nullptr, "raw bytes; SELECT hex(col) for hex text"},
     {"files", "error", "why the file or its header could not be read", nullptr, nullptr},
+    {"files", "file_ref", "loose only: the NTFS file ID", nullptr, "with size and write_time, how `skqe assets sync` tells a file changed"},
+    {"files", "write_time", "loose only: the last-write time in 100 ns units (FILETIME)", nullptr, nullptr},
     {"archives", "file_id", "the archive's files row", "files.file_id", nullptr},
     {"archives", "version", "103 / 104 / 105", nullptr, nullptr},
     {"archives", "flags", "archive flags", nullptr, nullptr},
@@ -1125,11 +1210,16 @@ std::vector<ArchiveLoad> PlanArchives(const std::vector<std::string>& archivesIn
 
 }  // namespace assets
 
-int BuildAssets(const AssetOptions& opt, std::string* error) {
-    using Clock = std::chrono::steady_clock;
-    auto t0 = Clock::now();
-    auto say = [&](const char* fmt, ...) {
-        if (opt.quiet) return;
+namespace {
+
+using Clock = std::chrono::steady_clock;
+
+// Progress lines with the time since the start, as the build prints them.
+struct Log {
+    bool quiet = false;
+    Clock::time_point t0 = Clock::now();
+    void operator()(const char* fmt, ...) const {
+        if (quiet) return;
         double s = std::chrono::duration<double>(Clock::now() - t0).count();
         fprintf(stderr, "[%6.2fs] ", s);
         va_list ap;
@@ -1137,15 +1227,34 @@ int BuildAssets(const AssetOptions& opt, std::string* error) {
         vfprintf(stderr, fmt, ap);
         va_end(ap);
         fputc('\n', stderr);
-    };
+    }
+};
+
+// Everything a build derives from its inputs before it reads a file: the
+// roots, every loose file stored (with in_data), the load order and which
+// archives load. Build and sync share it, so both see the same thing.
+struct Scan {
+    std::wstring data, stagingRoot, loadOrderFile;  // loadOrderFile: the one used ('' = every plugin)
+    bool isMo2 = false, virtualData = false;
+    int64_t hardlinks = 0;
     std::set<std::string> extras;
-    for (const auto& e : kAssetExtras) extras.insert(e.name);
-    for (const auto& s : opt.skip) {
-        if (!extras.count(s)) {
-            *error = "--skip: '" + s + "' is not an extra (skqe build-assets --help lists them)";
+    int threads = 1;
+    std::vector<Root> roots;   // ids 1..n
+    std::vector<Loose> files;  // root order; dbId not set
+    std::unordered_map<size_t, ArchivePlanEntry> plan;
+    size_t order = 0;          // plugins in the load order
+    size_t archivesInData = 0;
+    std::string iniSource;
+};
+
+int ScanInputs(const AssetOptions& opt, const Log& say, Scan* s, std::string* error) {
+    for (const auto& e : kAssetExtras) s->extras.insert(e.name);
+    for (const auto& k : opt.skip) {
+        if (!s->extras.count(k)) {
+            *error = "--skip: '" + k + "' is not an extra (skqe build-assets --help lists them)";
             return 2;
         }
-        extras.erase(s);
+        s->extras.erase(k);
     }
     if (!opt.mo2.empty() && !opt.staging.empty()) {
         *error = "give --staging or --mo2, not both (MO2's mods folder is its staging)";
@@ -1156,13 +1265,14 @@ int BuildAssets(const AssetOptions& opt, std::string* error) {
         return 2;
     }
     const std::wstring data = FullDir(opt.data);
+    s->data = data;
     if (!IsDir(data)) {
         *error = "no Data folder at " + Utf8(data);
         return 1;
     }
 
     // Roots: Data first, then staging folders (by name) or MO2 mods.
-    std::vector<Root> roots;
+    std::vector<Root>& roots = s->roots;
     {
         Root d;
         d.kind = "data";
@@ -1172,6 +1282,7 @@ int BuildAssets(const AssetOptions& opt, std::string* error) {
     }
     Mo2Layout mo2;
     const bool isMo2 = !opt.mo2.empty();
+    s->isMo2 = isMo2;
     std::wstring stagingRoot;
     std::string manager;
     if (isMo2) {
@@ -1187,6 +1298,7 @@ int BuildAssets(const AssetOptions& opt, std::string* error) {
         if (GetFileAttributesW((stagingRoot + L"__vortex_staging_folder").c_str()) != INVALID_FILE_ATTRIBUTES)
             manager = "vortex";
     }
+    s->stagingRoot = stagingRoot;
     if (!stagingRoot.empty()) {
         std::vector<std::wstring> names;
         WIN32_FIND_DATAW fd;
@@ -1234,21 +1346,13 @@ int BuildAssets(const AssetOptions& opt, std::string* error) {
     for (size_t i = 0; i < roots.size(); ++i) roots[i].id = static_cast<int64_t>(i) + 1;
     const int threads = opt.threads > 0 ? opt.threads
                                         : std::max(1, static_cast<int>(std::thread::hardware_concurrency()) - 1);
+    s->threads = threads;
 
-    // Phase 1: walk every root in parallel (biggest first: Data, then by
-    // index, which keeps the pool busy enough for thousands of mod folders).
+    // Phase 1: walk every root, folders in parallel.
     std::vector<std::vector<Loose>> walked(roots.size());
     {
-        std::atomic<size_t> next{0};
         std::atomic<int64_t> reparse{0};
-        std::vector<std::thread> pool;
-        for (int t = 0; t < std::min<int>(threads, static_cast<int>(roots.size())); ++t) {
-            pool.emplace_back([&] {
-                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-                for (size_t w; (w = next++) < roots.size();) WalkRoot(&roots[w], &walked[w], static_cast<int>(w), &reparse);
-            });
-        }
-        for (auto& t : pool) t.join();
+        WalkRoots(&roots, threads, &walked, &reparse);
         int64_t total = 0;
         for (const auto& w : walked) total += static_cast<int64_t>(w.size());
         say("walked %zu roots: %lld files%s", roots.size(), static_cast<long long>(total),
@@ -1265,16 +1369,18 @@ int BuildAssets(const AssetOptions& opt, std::string* error) {
     int64_t hardlinks = 0;
     std::vector<char> claimed(walked[0].size(), 0);
     {
-        std::unordered_map<std::string, size_t> dataIdx;
-        dataIdx.reserve(walked[0].size());
-        for (size_t i = 0; i < walked[0].size(); ++i) dataIdx.emplace(walked[0][i].path, i);
+        // Data's files are sorted by path (the walk sorts them).
+        const std::vector<Loose>& dataFiles = walked[0];
         for (size_t r = 1; r < roots.size(); ++r) {
             for (auto& f : walked[r]) {
-                auto it = dataIdx.find(f.path);
-                if (it == dataIdx.end() || claimed[it->second]) continue;
-                const Loose& d = walked[0][it->second];
+                auto it = std::lower_bound(dataFiles.begin(), dataFiles.end(), f.path,
+                                           [](const Loose& a, const std::string& p) { return a.path < p; });
+                if (it == dataFiles.end() || it->path != f.path) continue;
+                const size_t k = static_cast<size_t>(it - dataFiles.begin());
+                if (claimed[k]) continue;
+                const Loose& d = *it;
                 if (d.fileId == f.fileId && roots[0].volume == roots[r].volume && d.fileId != 0) {
-                    claimed[it->second] = 1;
+                    claimed[k] = 1;
                     f.inData = true;
                     ++hardlinks;
                 }
@@ -1282,9 +1388,11 @@ int BuildAssets(const AssetOptions& opt, std::string* error) {
         }
         for (auto& f : walked[0]) f.inData = true;
     }
+    s->hardlinks = hardlinks;
     // MO2 with nothing deployed: the virtual Data is the enabled roots by
     // priority over the real Data; the top copy of each path is in_data.
     const bool virtualData = isMo2 && hardlinks == 0;
+    s->virtualData = virtualData;
     if (virtualData) {
         std::unordered_map<std::string, std::pair<int64_t, Loose*>> top;
         for (size_t r = 0; r < roots.size(); ++r) {
@@ -1302,8 +1410,8 @@ int BuildAssets(const AssetOptions& opt, std::string* error) {
             static_cast<long long>(hardlinks));
     }
 
-    // One list of every loose file stored, file ids 1..n in root order.
-    std::vector<Loose> files;
+    // One list of every loose file stored, in root order.
+    std::vector<Loose>& files = s->files;
     {
         size_t n = 0;
         for (const auto& w : walked) n += w.size();
@@ -1315,7 +1423,6 @@ int BuildAssets(const AssetOptions& opt, std::string* error) {
             }
             std::vector<Loose>().swap(walked[r]);
         }
-        for (size_t i = 0; i < files.size(); ++i) files[i].dbId = static_cast<int64_t>(i) + 1;
     }
     say("in_data: %lld staging files hardlinked to Data%s", static_cast<long long>(hardlinks),
         virtualData ? "; MO2 virtual Data" : "");
@@ -1327,6 +1434,7 @@ int BuildAssets(const AssetOptions& opt, std::string* error) {
     if (lo.loadOrderFile.empty() && isMo2 &&
         GetFileAttributesW((mo2.profileDir + L"plugins.txt").c_str()) != INVALID_FILE_ATTRIBUTES)
         lo.loadOrderFile = mo2.profileDir + L"plugins.txt";
+    s->loadOrderFile = lo.loadOrderFile;
     std::vector<std::pair<std::string, std::wstring>> present;
     std::vector<std::string> archiveNames;
     std::vector<size_t> archiveIdx;
@@ -1347,21 +1455,254 @@ int BuildAssets(const AssetOptions& opt, std::string* error) {
         *error = loErr;
         return 1;
     }
+    s->order = order.size();
     std::vector<std::wstring> iniDirs;
     if (isMo2) iniDirs.push_back(mo2.profileDir);
     const std::wstring docs = DocumentsDir();
     if (!docs.empty()) iniDirs.push_back(docs + L"\\My Games\\Skyrim Special Edition\\");
-    std::string iniSource;
-    std::vector<std::string> iniList = IniArchives(iniDirs, &iniSource);
-    std::unordered_map<size_t, ArchivePlanEntry> plan;
+    std::vector<std::string> iniList = IniArchives(iniDirs, &s->iniSource);
     {
         std::unordered_map<std::string, size_t> byName;
         for (size_t k = 0; k < archiveNames.size(); ++k) byName[Lower(archiveNames[k])] = archiveIdx[k];
         for (const auto& a : assets::PlanArchives(archiveNames, iniList, order))
-            plan[byName.at(Lower(a.name))] = {a.loadedBy, a.plugin, a.rank};
+            s->plan[byName.at(Lower(a.name))] = {a.loadedBy, a.plugin, a.rank};
     }
-    say("load order: %zu plugins; %zu of %zu archives in Data load (archive lists: %s)", order.size(), plan.size(),
-        archiveNames.size(), iniSource.c_str());
+    s->archivesInData = archiveNames.size();
+    say("load order: %zu plugins; %zu of %zu archives in Data load (archive lists: %s)", order.size(), s->plan.size(),
+        archiveNames.size(), s->iniSource.c_str());
+    return 0;
+}
+
+const char* const kDetailTables[] = {"archives", "dds", "tga", "nif", "nif_textures", "audio", "lip", "voice",
+                                     "facegen", "pex", "hkx", "hkx_names", "tri", "tri_morphs"};
+
+// Writes file rows (interning their paths) and detail rows, on one thread.
+// A build starts with no paths; a sync looks existing ones up and numbers
+// new ones after the highest, remembering which it added and touched.
+struct AssetWriter {
+    Db* db = nullptr;
+    Stmt insPath, insFile, insVoice, insFace, findPath;
+    std::vector<Stmt> insTable;
+    std::unordered_map<std::string, int64_t> pathIds;
+    int64_t nextPathId = 1;
+    bool sync = false;
+    std::vector<std::string> newPaths;   // sync: paths added
+    std::vector<int64_t> touchedPaths;   // sync: path of every row written
+    int64_t fileRows = 0, errors = 0, detailRows = 0;
+    std::string firstError;
+
+    bool Prepare(std::string* error) {
+        insPath.st = db->Prepare("INSERT INTO paths VALUES(?,?,?,?,?,?)", error);
+        insFile.st = db->Prepare("INSERT INTO files VALUES(?,?,?,?,?,?,?,?,0,?,?,?,?)", error);
+        insVoice.st = db->Prepare("INSERT INTO voice VALUES(?,?,?,?,?)", error);
+        insFace.st = db->Prepare("INSERT INTO facegen VALUES(?,?,?,?)", error);
+        if (!insPath.st || !insFile.st || !insVoice.st || !insFace.st) return false;
+        if (sync && !(findPath.st = db->Prepare("SELECT path_id FROM paths WHERE path = ?", error))) return false;
+        insTable.resize(kTableCount);
+        for (int t = 0; t < kTableCount; ++t) {
+            std::string sql = std::string("INSERT INTO ") + kTableNames[t] + " VALUES(";
+            for (int c = 0; c < kTableColumns[t]; ++c) sql += c ? ",?" : "?";
+            insTable[t].st = db->Prepare((sql + ")").c_str(), error);
+            if (!insTable[t].st) return false;
+        }
+        return true;
+    }
+
+    int64_t PathId(const std::string& path) {
+        auto it = pathIds.find(path);
+        if (it != pathIds.end()) return it->second;
+        if (sync) {
+            findPath.Text(1, path);
+            int64_t id = 0;
+            if (sqlite3_step(findPath.st) == SQLITE_ROW) id = sqlite3_column_int64(findPath.st, 0);
+            sqlite3_reset(findPath.st);
+            if (id) return pathIds.emplace(path, id).first->second;
+        }
+        const int64_t id = nextPathId++;
+        pathIds.emplace(path, id);
+        if (sync) newPaths.push_back(path);
+        assets::PathParts pp = assets::SplitPath(path);
+        insPath.Int(1, id).Text(2, path).Text(3, pp.dir).Text(4, pp.name).Text(5, pp.ext).Text(6, assets::PathKind(path));
+        if (!insPath.Run() && firstError.empty()) firstError = db->Message();
+        return id;
+    }
+
+    // One file row, and the facts its path alone gives (voice, FaceGen).
+    void WriteFile(const FileRow& f) {
+        const int64_t pathId = PathId(f.path);
+        if (sync) touchedPaths.push_back(pathId);
+        insFile.Int(1, f.id).Int(2, pathId).Int(3, f.root);
+        if (f.archive < 0) insFile.Null(4);
+        else insFile.Int(4, f.archive);
+        insFile.Int(5, f.size);
+        if (f.packed < 0) insFile.Null(6);
+        else insFile.Int(6, f.packed);
+        if (f.mtime < 0 || f.archive >= 0) insFile.Null(7);
+        else insFile.Int(7, f.mtime);
+        insFile.Int(8, f.inData);
+        if (f.hash.empty()) insFile.Null(9);
+        else insFile.Blob(9, f.hash);
+        if (f.error.empty()) insFile.Null(10);
+        else insFile.Text(10, f.error), ++errors;
+        if (f.hasStamp && f.archive < 0) insFile.Int(11, f.fileRef).Int(12, f.writeTime);
+        else insFile.Null(11).Null(12);
+        if (!insFile.Run() && firstError.empty()) firstError = db->Message();
+        ++fileRows;
+        if (f.path.compare(0, 12, "sound\\voice\\") == 0) {
+            assets::VoicePath v;
+            if (assets::ParseVoicePath(f.path, &v))
+                insVoice.Int(1, f.id).Text(2, v.plugin).Text(3, v.voiceType).Int(4, v.objectId).Int(5, v.response).Run();
+        } else if (f.path.find("facegendata\\") != std::string::npos) {
+            assets::FaceGenPath g;
+            if (assets::ParseFaceGenPath(f.path, &g)) insFace.Int(1, f.id).Text(2, g.kind).Text(3, g.plugin).Int(4, g.objectId).Run();
+        }
+    }
+
+    void WriteRow(const TableRow& r) {
+        if (!BindRun(insTable[r.table].st, r.cells) && firstError.empty())
+            firstError = std::string(kTableNames[r.table]) + ": " + db->Message();
+        ++detailRows;
+    }
+};
+
+// Reads the loose files `which` (indexes into s.files, dbId set) and writes
+// their rows: files with no reader (and no hash wanted) directly, the rest
+// by the read workers (archives first, then largest first); packed files
+// take ids from firstPackedId on. False when a row could not be written.
+bool ReadAndWrite(const Scan& s, const std::vector<size_t>& which, bool hash, int64_t firstPackedId, AssetWriter* w,
+                  const Log& say, bool quiet, std::string* error) {
+    std::vector<size_t> work;
+    std::vector<char> isArchive(s.files.size(), 0);
+    size_t archives = 0;
+    for (size_t i : which) {
+        const std::string ext = assets::SplitPath(s.files[i].path).ext;
+        if (ext == "bsa") isArchive[i] = 1, ++archives;
+        if (isArchive[i] || hash || BytesNeeded(ext)) work.push_back(i);
+        else w->WriteFile(LooseRow(s.files[i], s.roots[s.files[i].root].id));
+    }
+    std::sort(work.begin(), work.end(), [&](size_t a, size_t b) {
+        if (isArchive[a] != isArchive[b]) return isArchive[a] > isArchive[b];
+        return s.files[a].size > s.files[b].size;
+    });
+    std::atomic<int64_t> nextFileId{firstPackedId};
+    Shared sh{&s.roots, &s.files, &s.plan, hash, s.extras.count("nif_textures") != 0, &nextFileId};
+    const int workers = std::max(1, std::min<int>(s.threads, static_cast<int>(work.size())));
+    AssetQueue queue;
+    queue.SetProducers(workers);
+    std::atomic<size_t> nextWork{0};
+    std::vector<std::thread> pool;
+    for (int t = 0; t < workers; ++t) {
+        pool.emplace_back([&] {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            AssetBatch batch;
+            for (size_t k; (k = nextWork++) < work.size();) {
+                const size_t i = work[k];
+                // A file that cannot be read is recorded with the reason;
+                // it never takes the build (or the process) down.
+                std::string failure;
+                try {
+                    if (isArchive[i]) ProcessArchive(sh, i, &batch, &queue);
+                    else ProcessLoose(sh, i, &batch);
+                } catch (const std::exception& e) {
+                    failure = e.what();
+                } catch (...) {
+                    failure = "unexpected error";
+                }
+                if (!failure.empty()) {
+                    bool have = false;
+                    for (auto& fr : batch.files)
+                        if (fr.id == s.files[i].dbId) fr.error = "failed while reading: " + failure, have = true;
+                    if (!have) {
+                        FileRow row = LooseRow(s.files[i], s.roots[s.files[i].root].id);
+                        row.error = "failed while reading: " + failure;
+                        batch.files.push_back(std::move(row));
+                    }
+                }
+                FlushIfFull(&batch, &queue);
+            }
+            if (batch.Size()) queue.Push(std::move(batch));
+            queue.ProducerDone();
+        });
+    }
+    if (!work.empty()) say("reading %zu files (%zu archives) with %d threads", work.size(), archives, workers);
+    AssetBatch b;
+    auto lastReport = Clock::now();
+    while (queue.Pop(&b)) {
+        for (const auto& f : b.files) w->WriteFile(f);
+        for (const auto& r : b.rows) w->WriteRow(r);
+        if (!quiet && Clock::now() - lastReport > std::chrono::seconds(30)) {
+            lastReport = Clock::now();
+            say("  %lld file rows, %zu/%zu work items started", static_cast<long long>(w->fileRows),
+                std::min(nextWork.load(), work.size()), work.size());
+        }
+    }
+    for (auto& t : pool) t.join();
+    if (!w->firstError.empty()) {
+        *error = w->firstError;
+        return false;
+    }
+    return true;
+}
+
+// skqe_meta rows that describe the inputs and the counts (all but
+// schema_version, built_by, built_at).
+std::vector<std::pair<std::string, std::string>> InputMeta(const AssetOptions& opt, const Scan& s) {
+    std::string skipped;
+    for (const auto& e : kAssetExtras)
+        if (!s.extras.count(e.name)) skipped += (skipped.empty() ? "" : ",") + std::string(e.name);
+    return {
+        {"sqlite_version", sqlite3_libversion()},
+        {"data_dir", Utf8(s.data)},
+        {"staging_root", s.isMo2 ? "" : Utf8(s.stagingRoot)},
+        {"mo2_instance", s.isMo2 ? Utf8(FullDir(opt.mo2)) : ""},
+        {"mo2_profile", s.isMo2 ? Utf8(opt.profile) : ""},
+        {"mo2_virtual_data", s.virtualData ? "1" : "0"},
+        {"load_order_option", opt.loadOrderFile.empty() ? "" : Utf8(opt.loadOrderFile)},
+        {"load_order_source", !s.loadOrderFile.empty() ? Utf8(s.loadOrderFile) : "every plugin in Data"},
+        {"load_order_count", std::to_string(s.order)},
+        {"archive_list_source", s.iniSource},
+        {"hashed", opt.hash ? "1" : "0"},
+        {"hardlink_matches", std::to_string(s.hardlinks)},
+        {"count_roots", std::to_string(s.roots.size())},
+        {"modules_not_built", skipped},
+    };
+}
+
+bool InsertRoot(Stmt& st, const Root& r) {
+    st.Int(1, r.id).Text(2, r.kind).Text(3, r.name).Text(4, Utf8(r.path));
+    if (r.manager.empty()) st.Null(5);
+    else st.Text(5, r.manager);
+    if (r.enabled < 0) st.Null(6);
+    else st.Int(6, r.enabled);
+    if (r.hasPriority) st.Int(7, r.priority);
+    else st.Null(7);
+    st.Int(8, r.fileCount).Int(9, r.totalSize).Int(10, r.maxMtime);
+    return st.Run();
+}
+
+// The winner query restricted to the paths in temp.sync_paths.
+const char kWinnersFor[] = R"SQL(
+UPDATE files SET is_winner = 0 WHERE is_winner <> 0 AND path_id IN (SELECT path_id FROM temp.sync_paths);
+UPDATE files SET is_winner = 1 WHERE file_id IN (
+  SELECT file_id FROM (
+    SELECT f.file_id,
+           ROW_NUMBER() OVER (PARTITION BY f.path_id
+                              ORDER BY f.archive_id IS NULL DESC, a.load_rank DESC, f.file_id DESC) AS rn
+    FROM files f LEFT JOIN archives a ON a.file_id = f.archive_id
+    WHERE f.path_id IN (SELECT path_id FROM temp.sync_paths)
+      AND f.in_data = 1 AND (f.archive_id IS NULL OR a.load_rank IS NOT NULL))
+  WHERE rn = 1);
+)SQL";
+
+}  // namespace
+
+int BuildAssets(const AssetOptions& opt, std::string* error) {
+    Log say;
+    say.quiet = opt.quiet;
+    Scan s;
+    if (int rc = ScanInputs(opt, say, &s, error)) return rc;
+    std::vector<Loose>& files = s.files;
+    for (size_t i = 0; i < files.size(); ++i) files[i].dbId = static_cast<int64_t>(i) + 1;
 
     // The database, written beside the target and moved over it at the end.
     std::wstring tmp = opt.out + L".building";
@@ -1369,7 +1710,6 @@ int BuildAssets(const AssetOptions& opt, std::string* error) {
         *error = Utf8(tmp) + " is in use: another build is writing this database";
         return 1;
     }
-    int64_t fileRows = 0, errors = 0, pathCount = 0;
     {
         Db db;
         if (!db.Open(tmp, error)) return 1;
@@ -1379,191 +1719,39 @@ int BuildAssets(const AssetOptions& opt, std::string* error) {
             !db.Exec(kSchema, error) || !db.Exec("BEGIN", error))
             return 1;
         Stmt insRoot{db.Prepare("INSERT INTO roots VALUES(?,?,?,?,?,?,?,?,?,?)", error)};
-        Stmt insPath{db.Prepare("INSERT INTO paths VALUES(?,?,?,?,?,?)", error)};
-        Stmt insFile{db.Prepare("INSERT INTO files VALUES(?,?,?,?,?,?,?,?,0,?,?)", error)};
-        Stmt insVoice{db.Prepare("INSERT INTO voice VALUES(?,?,?,?,?)", error)};
-        Stmt insFace{db.Prepare("INSERT INTO facegen VALUES(?,?,?,?)", error)};
-        if (!insRoot.st || !insPath.st || !insFile.st || !insVoice.st || !insFace.st) return 1;
-        std::vector<Stmt> insTable(kTableCount);
-        for (int t = 0; t < kTableCount; ++t) {
-            std::string sql = std::string("INSERT INTO ") + kTableNames[t] + " VALUES(";
-            for (int c = 0; c < kTableColumns[t]; ++c) sql += c ? ",?" : "?";
-            insTable[t].st = db.Prepare((sql + ")").c_str(), error);
-            if (!insTable[t].st) return 1;
-        }
-        for (const auto& r : roots) {
-            insRoot.Int(1, r.id).Text(2, r.kind).Text(3, r.name).Text(4, Utf8(r.path));
-            if (r.manager.empty()) insRoot.Null(5);
-            else insRoot.Text(5, r.manager);
-            if (r.enabled < 0) insRoot.Null(6);
-            else insRoot.Int(6, r.enabled);
-            if (r.hasPriority) insRoot.Int(7, r.priority);
-            else insRoot.Null(7);
-            insRoot.Int(8, r.fileCount).Int(9, r.totalSize).Int(10, r.maxMtime);
-            if (!insRoot.Run()) {
+        if (!insRoot.st) return 1;
+        for (const auto& r : s.roots) {
+            if (!InsertRoot(insRoot, r)) {
                 *error = db.Message();
                 return 1;
             }
         }
+        AssetWriter w;
+        w.db = &db;
+        if (!w.Prepare(error)) return 1;
 
-        // Writes one file row: its path (interned), and the facts its path
-        // alone gives (voice, FaceGen).
-        std::unordered_map<std::string, int64_t> pathIds;
-        pathIds.reserve(files.size() + 1024);
-        std::string firstError;
-        auto writeFile = [&](const FileRow& f) {
-            auto it = pathIds.find(f.path);
-            const bool fresh = it == pathIds.end();
-            if (fresh) {
-                const int64_t id = static_cast<int64_t>(pathIds.size()) + 1;
-                it = pathIds.emplace(f.path, id).first;
-                assets::PathParts pp = assets::SplitPath(f.path);
-                insPath.Int(1, id).Text(2, f.path).Text(3, pp.dir).Text(4, pp.name).Text(5, pp.ext)
-                    .Text(6, assets::PathKind(f.path));
-                if (!insPath.Run() && firstError.empty()) firstError = db.Message();
-            }
-            insFile.Int(1, f.id).Int(2, it->second).Int(3, f.root);
-            if (f.archive < 0) insFile.Null(4);
-            else insFile.Int(4, f.archive);
-            insFile.Int(5, f.size);
-            if (f.packed < 0) insFile.Null(6);
-            else insFile.Int(6, f.packed);
-            if (f.mtime < 0 || f.archive >= 0) insFile.Null(7);
-            else insFile.Int(7, f.mtime);
-            insFile.Int(8, f.inData);
-            if (f.hash.empty()) insFile.Null(9);
-            else insFile.Blob(9, f.hash);
-            if (f.error.empty()) insFile.Null(10);
-            else insFile.Text(10, f.error), ++errors;
-            if (!insFile.Run() && firstError.empty()) firstError = db.Message();
-            ++fileRows;
-            if (f.path.compare(0, 12, "sound\\voice\\") == 0) {
-                assets::VoicePath v;
-                if (assets::ParseVoicePath(f.path, &v))
-                    insVoice.Int(1, f.id).Text(2, v.plugin).Text(3, v.voiceType).Int(4, v.objectId).Int(5, v.response)
-                        .Run();
-            } else if (f.path.find("facegendata\\") != std::string::npos) {
-                assets::FaceGenPath g;
-                if (assets::ParseFaceGenPath(f.path, &g))
-                    insFace.Int(1, f.id).Text(2, g.kind).Text(3, g.plugin).Int(4, g.objectId).Run();
-            }
-        };
-
-        // Phase 3: read workers (largest first) -> this thread writes. Loose
-        // files with no reader (and no hash wanted) need no work.
-        std::vector<size_t> work;
-        std::vector<char> isArchive(files.size(), 0);
-        for (size_t i = 0; i < files.size(); ++i) {
-            const std::string ext = assets::SplitPath(files[i].path).ext;
-            if (ext == "bsa") isArchive[i] = 1;
-            if (isArchive[i] || opt.hash || BytesNeeded(ext)) {
-                work.push_back(i);
-            } else {
-                FileRow row;
-                row.id = files[i].dbId;
-                row.path = files[i].path;
-                row.root = roots[files[i].root].id;
-                row.size = files[i].size;
-                row.mtime = files[i].mtime;
-                row.inData = files[i].inData;
-                writeFile(row);
-            }
-        }
-        std::sort(work.begin(), work.end(), [&](size_t a, size_t b) {
-            if (isArchive[a] != isArchive[b]) return isArchive[a] > isArchive[b];
-            return files[a].size > files[b].size;
-        });
-        std::atomic<int64_t> nextFileId{static_cast<int64_t>(files.size()) + 1};
-        Shared sh{&roots, &files, &plan, opt.hash, extras.count("nif_textures") != 0, &nextFileId};
-        const int workers = std::max(1, std::min<int>(threads, static_cast<int>(work.size())));
-        AssetQueue queue;
-        queue.SetProducers(workers);
-        std::atomic<size_t> nextWork{0};
-        std::atomic<size_t> archivesDone{0};
-        std::vector<std::thread> pool;
-        for (int t = 0; t < workers; ++t) {
-            pool.emplace_back([&] {
-                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-                AssetBatch batch;
-                for (size_t w; (w = nextWork++) < work.size();) {
-                    const size_t i = work[w];
-                    // A file that cannot be read is recorded with the reason;
-                    // it never takes the build (or the process) down.
-                    std::string failure;
-                    try {
-                        if (isArchive[i]) {
-                            ProcessArchive(sh, i, &batch, &queue);
-                            ++archivesDone;
-                        } else {
-                            ProcessLoose(sh, i, &batch);
-                        }
-                    } catch (const std::exception& e) {
-                        failure = e.what();
-                    } catch (...) {
-                        failure = "unexpected error";
-                    }
-                    if (!failure.empty()) {
-                        bool have = false;
-                        for (auto& fr : batch.files)
-                            if (fr.id == files[i].dbId) fr.error = "failed while reading: " + failure, have = true;
-                        if (!have) {
-                            FileRow row;
-                            row.id = files[i].dbId;
-                            row.path = files[i].path;
-                            row.root = roots[files[i].root].id;
-                            row.size = files[i].size;
-                            row.mtime = files[i].mtime;
-                            row.inData = files[i].inData;
-                            row.error = "failed while reading: " + failure;
-                            batch.files.push_back(std::move(row));
-                        }
-                    }
-                    FlushIfFull(&batch, &queue);
-                }
-                if (batch.Size()) queue.Push(std::move(batch));
-                queue.ProducerDone();
-            });
-        }
-        say("reading %zu files (%zu archives) with %d threads", work.size(),
-            static_cast<size_t>(std::count(isArchive.begin(), isArchive.end(), 1)), workers);
-        AssetBatch b;
-        int64_t detailRows = 0;
-        auto lastReport = Clock::now();
-        while (queue.Pop(&b)) {
-            for (const auto& f : b.files) writeFile(f);
-            for (const auto& r : b.rows) {
-                if (!BindRun(insTable[r.table].st, r.cells) && firstError.empty())
-                    firstError = std::string(kTableNames[r.table]) + ": " + db.Message();
-                ++detailRows;
-            }
-            if (!opt.quiet && Clock::now() - lastReport > std::chrono::seconds(30)) {
-                lastReport = Clock::now();
-                say("  %lld file rows, %zu/%zu work items started", static_cast<long long>(fileRows),
-                    std::min(nextWork.load(), work.size()), work.size());
-            }
-        }
-        for (auto& t : pool) t.join();
-        if (!firstError.empty()) {
-            *error = firstError;
+        // Phase 3: read workers -> this thread writes.
+        std::vector<size_t> all(files.size());
+        for (size_t i = 0; i < files.size(); ++i) all[i] = i;
+        if (!ReadAndWrite(s, all, opt.hash, static_cast<int64_t>(files.size()) + 1, &w, say, opt.quiet, error))
             return 1;
-        }
-        pathCount = static_cast<int64_t>(pathIds.size());
-        say("wrote %lld file rows (%lld paths), %lld detail rows, %lld errors", static_cast<long long>(fileRows),
-            static_cast<long long>(pathCount), static_cast<long long>(detailRows), static_cast<long long>(errors));
+        const int64_t pathCount = static_cast<int64_t>(w.pathIds.size());
+        say("wrote %lld file rows (%lld paths), %lld detail rows, %lld errors", static_cast<long long>(w.fileRows),
+            static_cast<long long>(pathCount), static_cast<long long>(w.detailRows), static_cast<long long>(w.errors));
 
         std::string sql;
         const std::string late = "nif_textures_path";  // after path_id is filled in
         for (const auto& e : kAssetExtras)
-            if (e.sql && extras.count(e.name) && e.name != late) sql += e.sql;
+            if (e.sql && s.extras.count(e.name) && e.name != late) sql += e.sql;
         if (!sql.empty() && !db.Exec(sql, error)) return 1;
         say("indexes");
         if (!db.Exec(kWinners, error)) return 1;
-        if (extras.count("nif_textures") &&
+        if (s.extras.count("nif_textures") &&
             !db.Exec("UPDATE nif_textures SET path_id = (SELECT p.path_id FROM paths p WHERE p.path = nif_textures.texture);",
                      error))
             return 1;
         for (const auto& e : kAssetExtras)
-            if (e.name == late && extras.count(e.name) && extras.count("nif_textures") && !db.Exec(e.sql, error))
+            if (e.name == late && s.extras.count(e.name) && s.extras.count("nif_textures") && !db.Exec(e.sql, error))
                 return 1;
         if (!db.Exec(kViews, error)) return 1;
         say("winners");
@@ -1595,7 +1783,7 @@ int BuildAssets(const AssetOptions& opt, std::string* error) {
         }
 
         Stmt meta{db.Prepare("INSERT INTO skqe_meta VALUES(?,?)", error)};
-        auto putMeta = [&](const char* k, const std::string& v) { meta.Text(1, k).Text(2, v).Run(); };
+        auto putMeta = [&](const std::string& k, const std::string& v) { meta.Text(1, k).Text(2, v).Run(); };
         putMeta("schema_version", std::to_string(kAssetSchemaVersion));
         putMeta("built_by", "skqe build-assets");
         {
@@ -1607,25 +1795,10 @@ int BuildAssets(const AssetOptions& opt, std::string* error) {
             v.Text(1, by).Text(2, at).Text(3, by).Text(4, at).Int(5, kAssetSchemaVersion).Int(6, kAssetDmlVersion).Run();
         }
         putMeta("built_at", NowIso());
-        putMeta("sqlite_version", sqlite3_libversion());
-        putMeta("data_dir", Utf8(data));
-        putMeta("staging_root", isMo2 ? "" : Utf8(stagingRoot));
-        putMeta("mo2_instance", isMo2 ? Utf8(FullDir(opt.mo2)) : "");
-        putMeta("mo2_profile", isMo2 ? Utf8(opt.profile) : "");
-        putMeta("mo2_virtual_data", virtualData ? "1" : "0");
-        putMeta("load_order_source", !lo.loadOrderFile.empty() ? Utf8(lo.loadOrderFile) : "every plugin in Data");
-        putMeta("load_order_count", std::to_string(order.size()));
-        putMeta("archive_list_source", iniSource);
-        putMeta("hashed", opt.hash ? "1" : "0");
-        putMeta("hardlink_matches", std::to_string(hardlinks));
-        putMeta("count_roots", std::to_string(roots.size()));
-        putMeta("count_files", std::to_string(fileRows));
+        for (const auto& kv : InputMeta(opt, s)) putMeta(kv.first, kv.second);
+        putMeta("count_files", std::to_string(w.fileRows));
         putMeta("count_paths", std::to_string(pathCount));
-        putMeta("count_errors", std::to_string(errors));
-        std::string skipped;
-        for (const auto& e : kAssetExtras)
-            if (!extras.count(e.name)) skipped += (skipped.empty() ? "" : ",") + std::string(e.name);
-        putMeta("modules_not_built", skipped);
+        putMeta("count_errors", std::to_string(w.errors));
         if (!db.Exec("COMMIT; ANALYZE;", error)) return 1;
         say("committed");
     }
@@ -1634,6 +1807,559 @@ int BuildAssets(const AssetOptions& opt, std::string* error) {
         return 1;
     }
     say("done: %s", Utf8(opt.out).c_str());
+    return 0;
+}
+
+// ---- assets sync ----
+
+namespace {
+
+// One loose files row as the database has it.
+struct DbLoose {
+    int64_t id = 0, rootId = 0, pathId = 0, size = 0, mtime = -1, fileRef = -1, writeTime = -1;
+    int inData = 0;
+    bool retry = false;  // its read failed in a way a new attempt may fix
+    bool seen = false;
+};
+
+uint64_t LooseKey(int64_t rootId, const std::string& path) {
+    uint64_t h = 1469598103934665603ULL ^ static_cast<uint64_t>(rootId) * 0x9E3779B97F4A7C15ULL;
+    for (unsigned char c : path) h = (h ^ c) * 1099511628211ULL;
+    return h ^ (h >> 29);
+}
+
+struct DbArchive {
+    std::string loadedBy, plugin;  // loadedBy '' = not loaded
+    int64_t rank = -1, fileCount = 0;
+};
+
+std::string ColText(sqlite3_stmt* st, int c) {
+    const unsigned char* t = sqlite3_column_text(st, c);
+    return t ? reinterpret_cast<const char*>(t) : std::string();
+}
+
+int64_t ColInt(sqlite3_stmt* st, int c, int64_t null) {
+    return sqlite3_column_type(st, c) == SQLITE_NULL ? null : sqlite3_column_int64(st, c);
+}
+
+// What the database holds, as sync compares it: roots by path, every loose
+// file by root and path, the archives' load facts, the counts.
+struct DbState {
+    std::unordered_map<std::string, int64_t> rootByPath;  // lower path -> root_id
+    std::set<int64_t> roots;
+    int64_t maxRoot = 0, maxFile = 0, maxPath = 0, packed = 0;
+    int64_t countFiles = 0, countPaths = 0, countErrors = 0;
+    std::vector<std::string> paths;  // by path_id (loose files' paths only)
+    std::vector<DbLoose> loose;
+    std::unordered_map<uint64_t, uint32_t> index;  // LooseKey -> loose[]
+    std::vector<uint32_t> collided;                // rows whose key another row took
+    std::vector<int64_t> dupes;                    // a second row of one root and path (never from a build)
+    std::unordered_map<int64_t, DbArchive> archives;
+    std::string error;
+
+    DbLoose* Find(int64_t rootId, const std::string& path) {
+        auto it = index.find(LooseKey(rootId, path));
+        if (it != index.end()) {
+            DbLoose& d = loose[it->second];
+            if (d.rootId == rootId && paths[d.pathId] == path) return d.seen ? nullptr : &d;
+        }
+        for (uint32_t k : collided)  // a 64-bit key collision: practically never
+            if (loose[k].rootId == rootId && paths[loose[k].pathId] == path && !loose[k].seen) return &loose[k];
+        return nullptr;
+    }
+};
+
+bool LoadDbState(Db& db, DbState* st) {
+    std::string& e = st->error;
+    Stmt r{db.Prepare("SELECT root_id, path FROM roots", &e)};
+    Stmt m{db.Prepare("SELECT (SELECT max(file_id) FROM files), (SELECT max(path_id) FROM paths), "
+                      "(SELECT sum(file_count) FROM archives)",
+                      &e)};
+    Stmt f{db.Prepare("SELECT file_id, root_id, path_id, size, mtime, file_ref, write_time, in_data, error FROM files "
+                      "WHERE archive_id IS NULL",
+                      &e)};
+    Stmt p{db.Prepare("SELECT path_id, path FROM paths", &e)};
+    Stmt a{db.Prepare("SELECT file_id, loaded_by, plugin, load_rank, file_count FROM archives", &e)};
+    Stmt c{db.Prepare("SELECT key, value FROM skqe_meta WHERE key IN ('count_files', 'count_paths', 'count_errors')", &e)};
+    if (!r.st || !f.st || !p.st || !a.st || !m.st || !c.st) return false;
+    while (sqlite3_step(r.st) == SQLITE_ROW) {
+        const int64_t id = sqlite3_column_int64(r.st, 0);
+        st->rootByPath[Lower(ColText(r.st, 1))] = id;
+        st->roots.insert(id);
+        st->maxRoot = std::max(st->maxRoot, id);
+    }
+    if (sqlite3_step(m.st) == SQLITE_ROW) {
+        st->maxFile = ColInt(m.st, 0, 0);
+        st->maxPath = ColInt(m.st, 1, 0);
+        st->packed = ColInt(m.st, 2, 0);
+    }
+    while (sqlite3_step(c.st) == SQLITE_ROW) {
+        const std::string k = ColText(c.st, 0);
+        const int64_t v = _atoi64(ColText(c.st, 1).c_str());
+        (k == "count_files" ? st->countFiles : k == "count_paths" ? st->countPaths : st->countErrors) = v;
+    }
+    // Rows first, then the text of the paths they use (one pass over paths
+    // in order beats a join's lookup per row).
+    std::vector<char> used(static_cast<size_t>(st->maxPath) + 1, 0);
+    while (sqlite3_step(f.st) == SQLITE_ROW) {
+        DbLoose d;
+        d.id = sqlite3_column_int64(f.st, 0);
+        d.rootId = sqlite3_column_int64(f.st, 1);
+        d.pathId = sqlite3_column_int64(f.st, 2);
+        d.size = sqlite3_column_int64(f.st, 3);
+        d.mtime = ColInt(f.st, 4, -1);
+        d.fileRef = ColInt(f.st, 5, -1);
+        d.writeTime = ColInt(f.st, 6, -1);
+        d.inData = static_cast<int>(sqlite3_column_int64(f.st, 7));
+        if (sqlite3_column_type(f.st, 8) != SQLITE_NULL) {
+            const std::string err = ColText(f.st, 8);
+            d.retry = err.compare(0, 11, "cannot open") == 0 || err == "read failed" ||
+                      err.compare(0, 20, "failed while reading") == 0;
+        }
+        if (d.pathId <= 0 || d.pathId > st->maxPath) {
+            e = "files row " + std::to_string(d.id) + " has no path";
+            return false;
+        }
+        used[static_cast<size_t>(d.pathId)] = 1;
+        st->loose.push_back(d);
+    }
+    st->paths.resize(used.size());
+    while (sqlite3_step(p.st) == SQLITE_ROW) {
+        const int64_t id = sqlite3_column_int64(p.st, 0);
+        if (id > 0 && id < static_cast<int64_t>(used.size()) && used[static_cast<size_t>(id)])
+            st->paths[static_cast<size_t>(id)].assign(reinterpret_cast<const char*>(sqlite3_column_text(p.st, 1)),
+                                                      static_cast<size_t>(sqlite3_column_bytes(p.st, 1)));
+    }
+    st->index.reserve(st->loose.size() * 2);
+    for (uint32_t k = 0; k < st->loose.size(); ++k) {
+        DbLoose& d = st->loose[k];
+        auto ins = st->index.emplace(LooseKey(d.rootId, st->paths[d.pathId]), k);
+        if (ins.second) continue;
+        const DbLoose& o = st->loose[ins.first->second];
+        if (o.rootId == d.rootId && st->paths[o.pathId] == st->paths[d.pathId]) {
+            st->dupes.push_back(d.id);  // dropped; its copy is read again
+            d.seen = true;
+        } else {
+            st->collided.push_back(k);
+        }
+    }
+    while (sqlite3_step(a.st) == SQLITE_ROW) {
+        DbArchive d;
+        d.loadedBy = ColText(a.st, 1);
+        d.plugin = ColText(a.st, 2);
+        d.rank = ColInt(a.st, 3, -1);
+        d.fileCount = ColInt(a.st, 4, 0);
+        st->archives[sqlite3_column_int64(a.st, 0)] = d;
+    }
+    return true;
+}
+
+bool HasColumn(Db& db, const char* table, const char* column) {
+    std::string e;
+    Stmt st{db.Prepare(("SELECT 1 FROM pragma_table_info('" + std::string(table) + "') WHERE name = '" + column + "'").c_str(), &e)};
+    return st.st && sqlite3_step(st.st) == SQLITE_ROW;
+}
+
+}  // namespace
+
+int SyncAssets(const AssetSyncOptions& so, std::string* error) {
+    Log say;
+    say.quiet = so.quiet;
+    AssetSyncResult local;
+    AssetSyncResult& res = so.result ? *so.result : local;
+    res = AssetSyncResult();
+    if (GetFileAttributesW(so.db.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        *error = "no database at " + Utf8(so.db) + " (skqe build-assets makes one)";
+        return 1;
+    }
+    auto db = std::make_unique<Db>();
+    if (!db->Open(so.db, error)) return 1;
+    sqlite3_busy_timeout(db->raw(), 10000);
+
+    // The recorded inputs, overridden by the options given.
+    std::map<std::string, std::string> meta;
+    {
+        std::string e;
+        Stmt st{db->Prepare("SELECT key, value FROM skqe_meta", &e)};
+        if (!st.st || !HasColumn(*db, "roots", "root_id")) {
+            *error = Utf8(so.db) + " is not an asset database (skqe build-assets makes one)";
+            return 1;
+        }
+        while (sqlite3_step(st.st) == SQLITE_ROW) meta[ColText(st.st, 0)] = ColText(st.st, 1);
+    }
+    AssetOptions opt;
+    opt.out = so.db;
+    opt.threads = so.threads;
+    opt.quiet = so.quiet;
+    opt.data = !so.data.empty() ? so.data : Widen(meta["data_dir"]);
+    if (opt.data.empty()) {
+        *error = "the database records no Data folder: give --data";
+        return 2;
+    }
+    if (!so.staging.empty() || !so.mo2.empty()) {
+        opt.staging = so.staging;
+        opt.mo2 = so.mo2;
+        opt.profile = so.profile;
+    } else {
+        opt.staging = Widen(meta["staging_root"]);
+        opt.mo2 = Widen(meta["mo2_instance"]);
+        opt.profile = !so.profile.empty() ? so.profile : Widen(meta["mo2_profile"]);
+    }
+    if (opt.staging == L"auto") {
+        StagingResult found;
+        if (!FindStaging(opt.data, "", CurrentStagingEnv(), &found, error)) return 1;
+        opt.staging.clear();
+        if (found.chosen.manager == "mo2") {
+            opt.mo2 = found.chosen.instance;
+            if (opt.profile.empty()) opt.profile = Widen(found.chosen.profile);
+        } else {
+            opt.staging = found.chosen.staging;
+        }
+        say("staging: %s, %s", found.chosen.manager.c_str(), Utf8(found.chosen.staging).c_str());
+    }
+    std::string why;  // set = rebuild
+    if (!so.loadOrderFile.empty()) {
+        opt.loadOrderFile = so.loadOrderFile;
+    } else if (meta.count("load_order_option")) {
+        opt.loadOrderFile = Widen(meta["load_order_option"]);
+    } else {
+        const std::string& src = meta["load_order_source"];
+        if (src != "every plugin in Data" && !src.empty() && opt.mo2.empty()) opt.loadOrderFile = Widen(src);
+    }
+    opt.hash = meta["hashed"] == "1";
+    {
+        const std::string& list = meta["modules_not_built"];
+        for (size_t a = 0; a < list.size();) {
+            size_t b = list.find(',', a);
+            if (b == std::string::npos) b = list.size();
+            if (b > a) opt.skip.push_back(list.substr(a, b - a));
+            a = b + 1;
+        }
+    }
+    if (meta["built_by"] != "skqe build-assets") why = "not built by skqe build-assets";
+    else if (meta["schema_version"] != std::to_string(kAssetSchemaVersion))
+        why = "schema version " + meta["schema_version"] + "; this skqe writes " + std::to_string(kAssetSchemaVersion);
+    else if (!meta.count("load_order_option") || !HasColumn(*db, "files", "file_ref"))
+        why = "built by an older skqe (no file stamps to compare)";
+
+    auto rebuild = [&](const std::string& reason) -> int {
+        res.rebuilt = true;
+        res.reason = reason;
+        if (so.noRebuild) {
+            *error = "sync would need a rebuild (" + reason + "); --no-rebuild given";
+            return 1;
+        }
+        if (so.dryRun) {
+            if (!so.quiet) fprintf(stderr, "dry run: would rebuild: %s\n", reason.c_str());
+            return 0;
+        }
+        say("rebuilding: %s", reason.c_str());
+        db.reset();
+        return BuildAssets(opt, error);
+    };
+    if (!why.empty()) return rebuild(why);
+
+    // What the inputs hold now, and (at the same time) what the database holds.
+    DbState dbs;
+    bool dbOk = false;
+    std::thread loader([&] { dbOk = LoadDbState(*db, &dbs); });
+    Scan s;
+    const int scanRc = ScanInputs(opt, say, &s, error);
+    loader.join();
+    if (scanRc) return scanRc;
+    if (!dbOk) {
+        *error = "reading the database: " + dbs.error;
+        return 1;
+    }
+    say("database: %zu loose files, %zu archives, %zu roots", dbs.loose.size(), dbs.archives.size(), dbs.roots.size());
+    auto& rootByPath = dbs.rootByPath;
+    auto& dbRoots = dbs.roots;
+    auto& archives = dbs.archives;
+    int64_t maxRoot = dbs.maxRoot;
+    const int64_t maxFile = dbs.maxFile, maxPath = dbs.maxPath, dbPacked = dbs.packed;
+
+    // Roots by path; new ones numbered after the highest.
+    std::vector<char> rootIsNew(s.roots.size(), 0);
+    std::set<int64_t> keptRoots;
+    for (size_t i = 0; i < s.roots.size(); ++i) {
+        auto it = rootByPath.find(Lower(Utf8(s.roots[i].path)));
+        if (it != rootByPath.end()) {
+            s.roots[i].id = it->second;
+            keptRoots.insert(it->second);
+        } else {
+            s.roots[i].id = ++maxRoot;
+            rootIsNew[i] = 1;
+            ++res.rootsAdded;
+        }
+    }
+    std::vector<int64_t> goneRoots;
+    for (int64_t id : dbRoots)
+        if (!keptRoots.count(id)) goneRoots.push_back(id), ++res.rootsRemoved;
+
+    // Loose files: unchanged (same size, mtime, NTFS file ID and write time)
+    // keep their rows; changed and new ones are read; the rest go.
+    std::vector<size_t> work;
+    std::vector<int64_t> delLoose = dbs.dupes, delArchives;
+    std::vector<std::pair<int64_t, int>> inDataFix;  // file_id, new in_data
+    std::vector<std::pair<int64_t, size_t>> rankFix;  // archive file_id, index into s.files
+    std::set<int64_t> touchedArchives;               // in_data or rank changed: their packed paths re-rank
+    int64_t fullCost = 0, cost = 0;
+    for (size_t i = 0; i < s.files.size(); ++i) {
+        Loose& f = s.files[i];
+        const std::string ext = assets::SplitPath(f.path).ext;
+        const bool isBsa = ext == "bsa";
+        const bool reads = isBsa || opt.hash || BytesNeeded(ext);
+        DbLoose* d = rootIsNew[f.root] ? nullptr : dbs.Find(s.roots[f.root].id, f.path);
+        int64_t packedCount = 0;
+        if (isBsa && d) {
+            auto a = archives.find(d->id);
+            if (a != archives.end()) packedCount = a->second.fileCount;
+        }
+        fullCost += reads ? 1 : 0;
+        if (d) {
+            d->seen = true;
+            const bool same = d->size == f.size && d->mtime == (f.mtime < 0 ? -1 : f.mtime) &&
+                              d->fileRef == static_cast<int64_t>(f.fileId) && d->writeTime == f.writeTime && !d->retry;
+            if (same) {
+                f.dbId = d->id;
+                if (d->inData != static_cast<int>(f.inData)) {
+                    inDataFix.push_back({d->id, f.inData ? 1 : 0});
+                    if (isBsa) touchedArchives.insert(d->id);
+                }
+                if (isBsa) {
+                    auto a = archives.find(d->id);
+                    auto p = s.plan.find(i);
+                    const DbArchive have = a != archives.end() ? a->second : DbArchive();
+                    const bool loaded = p != s.plan.end();
+                    if (loaded != !have.loadedBy.empty() ||
+                        (loaded && (p->second.loadedBy != have.loadedBy || p->second.plugin != have.plugin ||
+                                    p->second.rank != have.rank))) {
+                        rankFix.push_back({d->id, i});
+                        touchedArchives.insert(d->id);
+                    }
+                }
+                continue;
+            }
+            delLoose.push_back(d->id);
+            if (isBsa) delArchives.push_back(d->id);
+            ++res.changed;
+        } else {
+            ++res.added;
+        }
+        work.push_back(i);
+        if (isBsa) {
+            if (!packedCount) {  // a new archive: its header says how many files it packs
+                bsa::Reader reader;
+                if (reader.open(LongPath(s.roots[f.root].path + Widen(f.path))) == bsa::Status::Ok)
+                    packedCount = reader.header().fileCount;
+            }
+        }
+        cost += (reads ? 1 : 0) + packedCount;
+    }
+    for (const auto& d : dbs.loose)
+        if (!d.seen) {
+            delLoose.push_back(d.id);
+            if (archives.count(d.id)) delArchives.push_back(d.id);
+            ++res.removed;
+        }
+    fullCost += dbPacked;
+    res.inDataChanged = static_cast<int64_t>(inDataFix.size());
+    res.archivesReranked = static_cast<int64_t>(rankFix.size());
+    say("compared: %lld new, %lld changed, %lld gone, %lld in_data changes, %lld archives re-ranked, roots +%lld -%lld; "
+        "about %lld files to read",
+        static_cast<long long>(res.added), static_cast<long long>(res.changed), static_cast<long long>(res.removed),
+        static_cast<long long>(res.inDataChanged), static_cast<long long>(res.archivesReranked),
+        static_cast<long long>(res.rootsAdded), static_cast<long long>(res.rootsRemoved), static_cast<long long>(cost));
+    if (fullCost > 0 && static_cast<double>(cost) > so.maxChange * static_cast<double>(fullCost)) {
+        char buf[160];
+        snprintf(buf, sizeof(buf), "%lld of %lld reads to redo: a fresh build is faster", static_cast<long long>(cost),
+                 static_cast<long long>(fullCost));
+        return rebuild(buf);
+    }
+    const bool nothing = work.empty() && delLoose.empty() && inDataFix.empty() && rankFix.empty() &&
+                         res.rootsAdded == 0 && res.rootsRemoved == 0;
+    if (so.dryRun) {
+        if (!so.quiet) fprintf(stderr, "dry run: %s\n", nothing ? "the database is up to date" : "would sync the changes above");
+        return 0;
+    }
+
+    // Apply, in one transaction: any failure leaves the database as it was.
+    if (!db->Exec("PRAGMA temp_store=MEMORY; PRAGMA cache_size=-262144; BEGIN IMMEDIATE;", error)) return 1;
+    auto fail = [&](const std::string& e) {
+        *error = e;
+        std::string ignored;
+        db->Exec("ROLLBACK", &ignored);
+        return 1;
+    };
+    std::string e;
+    if (!db->Exec("CREATE TEMP TABLE sync_del(file_id INTEGER PRIMARY KEY);"
+                  "CREATE TEMP TABLE sync_del_arch(file_id INTEGER PRIMARY KEY);"
+                  "CREATE TEMP TABLE sync_arch(file_id INTEGER PRIMARY KEY);"
+                  "CREATE TEMP TABLE sync_paths(path_id INTEGER PRIMARY KEY);"
+                  "CREATE TEMP TABLE sync_live(path_id INTEGER PRIMARY KEY);"
+                  "CREATE TEMP TABLE sync_newtex(path TEXT PRIMARY KEY);",
+                  &e))
+        return fail(e);
+    auto fillIds = [&](const char* table, const std::vector<int64_t>& ids) {
+        Stmt st{db->Prepare((std::string("INSERT OR IGNORE INTO temp.") + table + " VALUES(?)").c_str(), &e)};
+        for (int64_t id : ids) st.Int(1, id).Run();
+    };
+    fillIds("sync_del", delLoose);
+    fillIds("sync_del_arch", delArchives);
+    {
+        std::string sql;
+        if (!delArchives.empty())
+            sql += "INSERT OR IGNORE INTO temp.sync_del SELECT file_id FROM files WHERE archive_id IN (SELECT file_id FROM temp.sync_del_arch);";
+        sql += "INSERT OR IGNORE INTO temp.sync_paths SELECT path_id FROM files WHERE file_id IN (SELECT file_id FROM temp.sync_del);";
+        sql += "CREATE TEMP TABLE sync_del_count AS SELECT count(*) AS n, count(error) AS errors FROM files "
+               "WHERE file_id IN (SELECT file_id FROM temp.sync_del);";
+        for (const char* t : kDetailTables)
+            sql += std::string("DELETE FROM ") + t + " WHERE file_id IN (SELECT file_id FROM temp.sync_del);";
+        sql += "DELETE FROM files WHERE file_id IN (SELECT file_id FROM temp.sync_del);";
+        if (!delLoose.empty() && !db->Exec(sql, &e)) return fail(e);
+        if (!delLoose.empty()) {
+            Stmt n{db->Prepare("SELECT n, errors FROM temp.sync_del_count", &e)};
+            if (n.st && sqlite3_step(n.st) == SQLITE_ROW) {
+                dbs.countFiles -= sqlite3_column_int64(n.st, 0);
+                dbs.countErrors -= sqlite3_column_int64(n.st, 1);
+            }
+        }
+    }
+    say("deleted %lld file rows' data", static_cast<long long>(delLoose.size()));
+
+    // Roots: gone ones out, new ones in, every one's facts as walked.
+    {
+        Stmt del{db->Prepare("DELETE FROM roots WHERE root_id = ?", &e)};
+        Stmt ins{db->Prepare("INSERT INTO roots VALUES(?,?,?,?,?,?,?,?,?,?)", &e)};
+        Stmt upd{db->Prepare("UPDATE roots SET kind=?2, name=?3, path=?4, manager=?5, enabled=?6, priority=?7, "
+                             "file_count=?8, total_size=?9, max_mtime=?10 WHERE root_id=?1",
+                             &e)};
+        if (!del.st || !ins.st || !upd.st) return fail(e);
+        for (int64_t id : goneRoots) del.Int(1, id).Run();
+        for (size_t i = 0; i < s.roots.size(); ++i)
+            if (!InsertRoot(rootIsNew[i] ? ins : upd, s.roots[i])) return fail(db->Message());
+    }
+
+    // in_data and archive load facts of rows kept.
+    {
+        Stmt upd{db->Prepare("UPDATE files SET in_data = ? WHERE file_id = ?", &e)};
+        Stmt path{db->Prepare("INSERT OR IGNORE INTO temp.sync_paths SELECT path_id FROM files WHERE file_id = ?", &e)};
+        Stmt rank{db->Prepare("UPDATE archives SET loaded_by = ?, plugin = ?, load_rank = ? WHERE file_id = ?", &e)};
+        if (!upd.st || !path.st || !rank.st) return fail(e);
+        for (const auto& kv : inDataFix) {
+            upd.Int(1, kv.second).Int(2, kv.first).Run();
+            path.Int(1, kv.first).Run();
+        }
+        for (const auto& kv : rankFix) {
+            auto p = s.plan.find(kv.second);
+            if (p == s.plan.end()) rank.Null(1).Null(2).Null(3);
+            else {
+                rank.Text(1, p->second.loadedBy);
+                if (p->second.plugin.empty()) rank.Null(2);
+                else rank.Text(2, p->second.plugin);
+                rank.Int(3, p->second.rank);
+            }
+            rank.Int(4, kv.first).Run();
+        }
+        fillIds("sync_arch", std::vector<int64_t>(touchedArchives.begin(), touchedArchives.end()));
+        if (!touchedArchives.empty() &&
+            !db->Exec("UPDATE files SET in_data = (SELECT a.in_data FROM files a WHERE a.file_id = files.archive_id) "
+                      "WHERE archive_id IN (SELECT file_id FROM temp.sync_arch);"
+                      "INSERT OR IGNORE INTO temp.sync_paths SELECT path_id FROM files "
+                      "WHERE archive_id IN (SELECT file_id FROM temp.sync_arch);",
+                      &e))
+            return fail(e);
+    }
+
+    // New and changed files: read, written with ids after the highest.
+    int64_t firstNew = maxFile + 1;
+    {
+        int64_t next = firstNew;
+        for (size_t i : work) s.files[i].dbId = next++;
+        AssetWriter w;
+        w.db = db.get();
+        w.sync = true;
+        w.nextPathId = maxPath + 1;
+        if (!w.Prepare(&e)) return fail(e);
+        if (!ReadAndWrite(s, work, opt.hash, next, &w, say, opt.quiet, &e)) return fail(e);
+        res.packedReread = w.fileRows - static_cast<int64_t>(work.size());
+        dbs.countFiles += w.fileRows;
+        dbs.countErrors += w.errors;
+        dbs.countPaths += static_cast<int64_t>(w.newPaths.size());
+        say("wrote %lld file rows (%zu new paths), %lld detail rows", static_cast<long long>(w.fileRows),
+            w.newPaths.size(), static_cast<long long>(w.detailRows));
+        fillIds("sync_paths", w.touchedPaths);
+        Stmt tex{db->Prepare("INSERT OR IGNORE INTO temp.sync_newtex VALUES(?)", &e)};
+        for (const auto& p : w.newPaths)
+            if (p.compare(0, 9, "textures\\") == 0) tex.Text(1, p).Run();
+    }
+
+    // Paths no file has any more; nif_textures.path_id for new rows, new
+    // paths and paths gone.
+    const bool textures = s.extras.count("nif_textures") != 0;
+    int64_t gone = 0, newtex = 0;
+    {
+        std::string sql =
+            "INSERT INTO temp.sync_live SELECT DISTINCT path_id FROM files "
+            "WHERE path_id IN (SELECT path_id FROM temp.sync_paths);"
+            "CREATE TEMP TABLE sync_gone AS SELECT path_id FROM temp.sync_paths "
+            "WHERE path_id NOT IN (SELECT path_id FROM temp.sync_live);"
+            "DELETE FROM paths WHERE path_id IN (SELECT path_id FROM temp.sync_gone);";
+        if (textures) {
+            sql += "UPDATE nif_textures SET path_id = (SELECT p.path_id FROM paths p WHERE p.path = nif_textures.texture) "
+                   "WHERE file_id >= " + std::to_string(firstNew) + ";";
+        }
+        if (!db->Exec(sql, &e)) return fail(e);
+        if (!textures) {
+            Stmt n{db->Prepare("SELECT count(*) FROM temp.sync_gone", &e)};
+            if (n.st && sqlite3_step(n.st) == SQLITE_ROW) gone = sqlite3_column_int64(n.st, 0);
+        }
+        if (textures) {
+            Stmt n{db->Prepare("SELECT (SELECT count(*) FROM temp.sync_gone), (SELECT count(*) FROM temp.sync_newtex)", &e)};
+            if (n.st && sqlite3_step(n.st) == SQLITE_ROW) gone = sqlite3_column_int64(n.st, 0), newtex = sqlite3_column_int64(n.st, 1);
+            if (gone && !db->Exec("UPDATE nif_textures SET path_id = NULL WHERE path_id IN (SELECT path_id FROM temp.sync_gone);", &e))
+                return fail(e);
+            if (newtex &&
+                !db->Exec("UPDATE nif_textures SET path_id = (SELECT p.path_id FROM paths p WHERE p.path = nif_textures.texture) "
+                          "WHERE path_id IS NULL AND texture IN (SELECT path FROM temp.sync_newtex);",
+                          &e))
+                return fail(e);
+        }
+    }
+    dbs.countPaths -= gone;
+    say("paths (%lld gone)", static_cast<long long>(gone));
+
+    // Winners: for the paths touched (by index), or all when that is most of them.
+    {
+        int64_t touched = 0, paths = 0;
+        Stmt n{db->Prepare("SELECT (SELECT count(*) FROM temp.sync_paths), (SELECT max(path_id) FROM paths)", &e)};
+        if (n.st && sqlite3_step(n.st) == SQLITE_ROW) touched = sqlite3_column_int64(n.st, 0), paths = ColInt(n.st, 1, 0);
+        const bool indexed = s.extras.count("files_path") != 0;
+        if (touched == 0) {
+        } else if (indexed && touched * 5 < paths) {
+            if (!db->Exec(kWinnersFor, &e)) return fail(e);
+        } else if (!db->Exec(std::string("UPDATE files SET is_winner = 0 WHERE is_winner <> 0;") + kWinners, &e)) {
+            return fail(e);
+        }
+        say("winners (%lld paths touched)", static_cast<long long>(touched));
+    }
+
+    // skqe_meta: inputs and counts; skqe_version: who edited it last.
+    {
+        Stmt put{db->Prepare("INSERT OR REPLACE INTO skqe_meta VALUES(?,?)", &e)};
+        if (!put.st) return fail(e);
+        for (const auto& kv : InputMeta(opt, s)) put.Text(1, kv.first).Text(2, kv.second).Run();
+        // Counts kept up to date as rows went and came (a count(*) of
+        // everything would cost a second on a big database).
+        put.Text(1, "count_files").Text(2, std::to_string(dbs.countFiles)).Run();
+        put.Text(1, "count_paths").Text(2, std::to_string(dbs.countPaths)).Run();
+        put.Text(1, "count_errors").Text(2, std::to_string(dbs.countErrors)).Run();
+        Stmt v{db->Prepare("UPDATE skqe_version SET last_edited_by = ?, last_edited_at = ?", &e)};
+        if (!v.st) return fail(e);
+        v.Text(1, std::string("skqe ") + SKQE_VERSION + " assets sync").Text(2, NowIso()).Run();
+    }
+    if (!db->Exec("COMMIT;", &e)) return fail(e);
+    say("committed: %s", nothing ? "no changes" : "synced");
     return 0;
 }
 

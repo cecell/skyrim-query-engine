@@ -28,6 +28,8 @@
 #include "sqlite3.h"
 #include "staging_find.h"
 #include "strings.h"
+#include "test_db_sync.inc"
+#include "test_db_watch.inc"
 
 using namespace skqe;
 
@@ -884,6 +886,252 @@ void TestBuildAssetsMo2() {
     sqlite3_close(db);
 }
 
+
+// ---- assets sync: every change synced must equal a fresh build ----
+
+// Syncs `db`, builds the same inputs fresh beside it, and compares the two.
+AssetSyncResult SyncAndCompare(const char* step, const std::wstring& db, const AssetOptions& inputs,
+                               double maxChange = 100.0) {
+    AssetSyncOptions so;
+    so.db = db;
+    so.quiet = true;
+    so.threads = 3;
+    so.maxChange = maxChange;
+    AssetSyncResult r;
+    so.result = &r;
+    std::string err;
+    const int rc = SyncAssets(so, &err);
+    if (rc) fprintf(stderr, "sync (%s): %s\n", step, err.c_str());
+    CHECK(rc == 0);
+    AssetOptions fresh = inputs;
+    fresh.out = db + L".fresh";
+    fresh.quiet = true;
+    fresh.threads = 2;
+    CHECK(BuildAssets(fresh, &err) == 0);
+    std::string report;
+    const bool same = CompareAssetDbs(db, fresh.out, &report);
+    if (!same) fprintf(stderr, "sync (%s) differs from a fresh build:\n%s", step, report.c_str());
+    CHECK(same);
+    return r;
+}
+
+// Rewrites a file in place (same file ID), with new bytes and a later write time.
+void Rewrite(const std::wstring& path, const std::string& bytes) {
+    WriteFile(path, bytes);
+    HANDLE h = CreateFileW(path.c_str(), FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    FILETIME ft;
+    GetSystemTimeAsFileTime(&ft);
+    ULARGE_INTEGER u{{ft.dwLowDateTime, ft.dwHighDateTime}};
+    static int bump = 0;
+    u.QuadPart += 10000000ULL * static_cast<ULONGLONG>(++bump);  // a second later each time
+    ft.dwLowDateTime = u.LowPart;
+    ft.dwHighDateTime = u.HighPart;
+    SetFileTime(h, nullptr, nullptr, &ft);
+    CloseHandle(h);
+}
+
+void TestAssetSyncVortex() {
+    const std::wstring root = FixtureDir() + L"sync\\";
+    const std::wstring data = root + L"Data\\", staging = root + L"staging\\", db = root + L"assets.db";
+    const std::string dds4 = Dds(4, 4), dds8 = Dds(8, 8), dds16 = Dds(16, 16);
+    WriteFile(staging + L"__vortex_staging_folder", "");
+    WriteFile(staging + L"ModA\\textures\\a.dds", dds4);
+    WriteFile(staging + L"ModA\\textures\\keep.dds", dds4);
+    WriteFile(staging + L"ModB\\textures\\a.dds", dds8);
+    WriteFile(staging + L"ModB\\meshes\\m.nif", "not a mesh");
+    std::filesystem::create_directories(data + L"textures");
+    CHECK(CreateHardLinkW((data + L"textures\\a.dds").c_str(), (staging + L"ModA\\textures\\a.dds").c_str(), nullptr));
+    CHECK(CreateHardLinkW((data + L"textures\\keep.dds").c_str(), (staging + L"ModA\\textures\\keep.dds").c_str(), nullptr));
+    WriteFile(data + L"textures\\d.dds", dds4);
+    WriteFile(data + L"textures\\gone.dds", dds4);
+    WriteFile(data + L"textures\\old name.dds", dds8);
+    WriteFile(data + L"sound\\voice\\test.esp\\malenord\\x_00012345_1.fuz", "FUZE");
+    WriteFile(data + L"abc.txt", "abc");
+    WriteFile(data + L"Test.esp", "TES4");
+    WriteFile(data + L"A.esp", "TES4");
+    WriteFile(data + L"B.esp", "TES4");
+    WriteFile(data + L"Test.bsa", Bsa("textures", {{"b.dds", dds4}, {"c.dds", dds4}, {"d.dds", dds4}}));
+    WriteFile(data + L"A.bsa", Bsa("textures", {{"shared.dds", dds4}, {"a_only.dds", dds4}}));
+    WriteFile(data + L"B.bsa", Bsa("textures", {{"shared.dds", dds8}}));
+    WriteFile(data + L"Other.bsa", Bsa("textures", {{"c.dds", dds8}}));
+    WriteFile(root + L"plugins.txt", "*Test.esp\r\n*A.esp\r\n*B.esp\r\n");
+
+    AssetOptions in;
+    in.data = data;
+    in.staging = staging;
+    in.loadOrderFile = root + L"plugins.txt";
+    {
+        AssetOptions b = in;
+        b.out = db;
+        b.quiet = true;
+        b.threads = 3;
+        std::string err;
+        CHECK(BuildAssets(b, &err) == 0);
+    }
+    AssetSyncResult r = SyncAndCompare("no change", db, in);
+    CHECK(!r.rebuilt && r.added == 0 && r.changed == 0 && r.removed == 0 && r.inDataChanged == 0 &&
+          r.archivesReranked == 0);
+
+    // A new mod, deployed (one file hardlinked), with its own plugin and archive.
+    WriteFile(staging + L"ModC\\textures\\c1.dds", dds16);
+    WriteFile(staging + L"ModC\\textures\\d.dds", dds16);
+    WriteFile(staging + L"ModC\\C.esp", "TES4");
+    WriteFile(staging + L"ModC\\C.bsa", Bsa("textures", {{"shared.dds", dds16}, {"c_only.dds", dds4}}));
+    for (const wchar_t* f : {L"textures\\c1.dds", L"C.esp", L"C.bsa"})
+        CHECK(CreateHardLinkW((data + f).c_str(), (staging + L"ModC\\" + f).c_str(), nullptr));
+    WriteFile(root + L"plugins.txt", "*Test.esp\r\n*A.esp\r\n*B.esp\r\n*C.esp\r\n");
+    r = SyncAndCompare("new mod", db, in);
+    CHECK(!r.rebuilt && r.rootsAdded == 1 && r.added == 4 && r.inDataChanged == 0 && r.packedReread == 2);
+
+    // A file changed: one with a new size, one with the same size and a later write time.
+    Rewrite(data + L"textures\\d.dds", dds8);
+    Rewrite(data + L"abc.txt", "xyz");
+    r = SyncAndCompare("changed files", db, in);
+    CHECK(r.changed == 2 && r.added == 0 && r.removed == 0);
+
+    // A file deleted; a file renamed.
+    DeleteFileW((data + L"textures\\gone.dds").c_str());
+    MoveFileW((data + L"textures\\old name.dds").c_str(), (data + L"textures\\new name.dds").c_str());
+    r = SyncAndCompare("delete and rename", db, in);
+    CHECK(r.removed == 2 && r.added == 1);
+
+    // An archive replaced: other files in it.
+    WriteFile(data + L"Test.bsa", Bsa("textures", {{"b.dds", dds8}, {"e.dds", dds4}}));
+    r = SyncAndCompare("archive replaced", db, in);
+    CHECK(r.changed == 1 && r.packedReread == 2);
+
+    // plugins.txt reordered: archive ranks change, so does the winner of shared.dds.
+    WriteFile(root + L"plugins.txt", "*Test.esp\r\n*C.esp\r\n*B.esp\r\n*A.esp\r\n");
+    r = SyncAndCompare("reorder", db, in);
+    CHECK(r.archivesReranked >= 2 && r.added == 0 && r.changed == 0);
+    // A plugin deactivated: its archive no longer loads.
+    WriteFile(root + L"plugins.txt", "*Test.esp\r\n*C.esp\r\nB.esp\r\n*A.esp\r\n");
+    r = SyncAndCompare("deactivate", db, in);
+    CHECK(r.archivesReranked >= 1);
+
+    // A purge: the hardlinks in Data are gone; then a deploy by copy (a
+    // different file with the same size and mtime), then by hardlink again.
+    for (const wchar_t* f : {L"textures\\a.dds", L"textures\\keep.dds", L"textures\\c1.dds", L"C.esp", L"C.bsa"})
+        DeleteFileW((data + f).c_str());
+    r = SyncAndCompare("purge", db, in);
+    CHECK(r.inDataChanged == 5 && r.removed == 0);
+    CHECK(CopyFileW((staging + L"ModA\\textures\\a.dds").c_str(), (data + L"textures\\a.dds").c_str(), FALSE));
+    r = SyncAndCompare("deploy by copy", db, in);
+    CHECK(r.added == 1 && r.inDataChanged == 0);
+    DeleteFileW((data + L"textures\\a.dds").c_str());
+    for (const wchar_t* f : {L"textures\\a.dds", L"textures\\keep.dds"})
+        CHECK(CreateHardLinkW((data + f).c_str(), (staging + L"ModA\\" + f).c_str(), nullptr));
+    r = SyncAndCompare("deploy by hardlink", db, in);
+    CHECK(r.removed == 1 && r.inDataChanged == 2);
+
+    // A mod folder removed.
+    RemoveFixture(staging + L"ModC");
+    r = SyncAndCompare("mod removed", db, in);
+    CHECK(r.rootsRemoved == 1 && r.removed == 4);
+
+    // A dry run changes nothing.
+    sqlite3* h = nullptr;
+    auto countFiles = [&] {
+        sqlite3_open16(db.c_str(), &h);
+        std::string n = Query(h, "SELECT count(*) FROM files");
+        sqlite3_close(h);
+        return n;
+    };
+    const std::string before = countFiles();
+    WriteFile(data + L"textures\\dry.dds", dds4);
+    {
+        AssetSyncOptions so;
+        so.db = db;
+        so.quiet = true;
+        so.dryRun = true;
+        so.maxChange = 100;
+        AssetSyncResult dr;
+        so.result = &dr;
+        std::string err;
+        CHECK(SyncAssets(so, &err) == 0 && dr.added == 1 && !dr.rebuilt);
+    }
+    CHECK(countFiles() == before);
+    r = SyncAndCompare("after dry run", db, in);
+    CHECK(r.added == 1);
+
+    // Too big a change: a fresh build instead (the default threshold).
+    for (int i = 0; i < 40; ++i) WriteFile(data + L"textures\\many\\" + std::to_wstring(i) + L".dds", dds4);
+    r = SyncAndCompare("too big", db, in, 0.5);
+    CHECK(r.rebuilt && r.reason.find("fresh build") != std::string::npos);
+
+    // Built by an older version: --no-rebuild refuses, otherwise rebuilt.
+    sqlite3_open16(db.c_str(), &h);
+    sqlite3_exec(h, "UPDATE skqe_meta SET value = '5' WHERE key = 'schema_version'", nullptr, nullptr, nullptr);
+    sqlite3_close(h);
+    {
+        AssetSyncOptions so;
+        so.db = db;
+        so.quiet = true;
+        so.noRebuild = true;
+        std::string err;
+        CHECK(SyncAssets(so, &err) == 1 && err.find("schema version 5") != std::string::npos);
+    }
+    r = SyncAndCompare("old schema", db, in);
+    CHECK(r.rebuilt);
+
+    // The comparison itself sees a difference.
+    sqlite3_open16(db.c_str(), &h);
+    sqlite3_exec(h, "UPDATE files SET is_winner = 1 - is_winner WHERE file_id = (SELECT min(file_id) FROM files)", nullptr,
+                 nullptr, nullptr);
+    sqlite3_close(h);
+    std::string report;
+    CHECK(!CompareAssetDbs(db, db + L".fresh", &report) && report.find("table files") != std::string::npos);
+}
+
+void TestAssetSyncMo2() {
+    const std::wstring root = FixtureDir() + L"syncmo2\\";
+    const std::wstring data = root + L"Data\\", inst = root + L"instance\\", db = root + L"assets.db";
+    const std::wstring prof = inst + L"profiles\\Default\\";
+    WriteFile(inst + L"ModOrganizer.ini", "[General]\r\ngameName=Skyrim Special Edition\r\n");
+    WriteFile(prof + L"modlist.txt", "+ModY\r\n+ModX\r\n-ModZ\r\n");
+    WriteFile(prof + L"plugins.txt", "*X.esp\r\n");
+    WriteFile(prof + L"Skyrim.ini", "[Archive]\r\nsResourceArchiveList=Extra.bsa\r\nsResourceArchiveList2=\r\n");
+    WriteFile(data + L"textures\\t.dds", Dds(4, 4));
+    WriteFile(data + L"Extra.bsa", Bsa("textures", {{"t.dds", Dds(8, 8)}, {"e.dds", Dds(8, 8)}}));
+    WriteFile(data + L"Second.bsa", Bsa("textures", {{"e.dds", Dds(16, 16)}}));
+    WriteFile(inst + L"mods\\ModX\\textures\\u.dds", Dds(8, 8));
+    WriteFile(inst + L"mods\\ModY\\textures\\u.dds", Dds(16, 16));
+    WriteFile(inst + L"mods\\ModZ\\textures\\u.dds", Dds(16, 16));
+    WriteFile(inst + L"mods\\ModX\\X.esp", "TES4");
+    WriteFile(inst + L"mods\\ModX\\X.bsa", Bsa("textures", {{"x.dds", Dds(4, 4)}}));
+
+    AssetOptions in;
+    in.data = data;
+    in.mo2 = inst;
+    in.profile = L"Default";
+    in.hash = true;
+    in.skip = {"files_path"};  // winners by the full recompute
+    {
+        AssetOptions b = in;
+        b.out = db;
+        b.quiet = true;
+        std::string err;
+        CHECK(BuildAssets(b, &err) == 0);
+    }
+    AssetSyncResult r = SyncAndCompare("mo2 no change", db, in);
+    CHECK(!r.rebuilt && r.added == 0 && r.changed == 0);
+
+    // The ini archive list: Second.bsa joins and outranks Extra.bsa.
+    WriteFile(prof + L"Skyrim.ini", "[Archive]\r\nsResourceArchiveList=Extra.bsa, Second.bsa\r\nsResourceArchiveList2=\r\n");
+    r = SyncAndCompare("ini list", db, in);
+    CHECK(r.archivesReranked == 2);  // Second.bsa loads, X.bsa moves up one
+
+    // modlist: ModZ enabled and on top; ModY disabled. Virtual Data moves.
+    WriteFile(prof + L"modlist.txt", "+ModZ\r\n-ModY\r\n+ModX\r\n");
+    r = SyncAndCompare("modlist", db, in);
+    CHECK(r.inDataChanged >= 2 && r.added == 0);
+
+    // A mod's file changed (hashed database: hashes follow).
+    Rewrite(inst + L"mods\\ModX\\textures\\u.dds", Dds(4, 4));
+    r = SyncAndCompare("mo2 changed", db, in);
+    CHECK(r.changed == 1);
+}
+
 }  // namespace
 
 // Writes valid hand-built inputs as fuzzing seeds (CI cannot ship real
@@ -1276,24 +1524,57 @@ int wmain(int argc, wchar_t** argv) {
         fprintf(stderr, "cannot load patterns: %s\n", err.c_str());
         return 2;
     }
+    const bool trace = getenv("SKQE_TEST_TRACE") != nullptr;  // which test was running when a run dies
+    if (trace) setvbuf(stdout, nullptr, _IONBF, 0);
+    if (trace) fprintf(stderr, "test: %s\n", "TestTextDecoding");
     TestTextDecoding();
+    if (trace) fprintf(stderr, "test: %s\n", "TestHeaderFacts");
     TestHeaderFacts(cat);
+    if (trace) fprintf(stderr, "test: %s\n", "TestExportRequest");
     TestExportRequest();
+    if (trace) fprintf(stderr, "test: %s\n", "TestValidPlugin");
     TestValidPlugin(cat);
+    if (trace) fprintf(stderr, "test: %s\n", "TestDamagedStructure");
     TestDamagedStructure(cat);
+    if (trace) fprintf(stderr, "test: %s\n", "TestDamagedFields");
     TestDamagedFields(cat);
+    if (trace) fprintf(stderr, "test: %s\n", "TestInflate");
     TestInflate();
+    if (trace) fprintf(stderr, "test: %s\n", "TestStrings");
     TestStrings();
+    if (trace) fprintf(stderr, "test: %s\n", "TestBuildDbInactiveMasters");
     TestBuildDbInactiveMasters();
+    // db sync: every step equal to a fresh build, with the default extras, and with every module and extra.
+    if (trace) fprintf(stderr, "test: %s\n", "synctest::RunSequence");
+    synctest::RunSequence(patterns, {}, "default");
+    if (trace) fprintf(stderr, "test: %s\n", "synctest::RunSequence");
+    synctest::RunSequence(patterns, {"rebuild", "itm", "idx_ref_base", "idx_persistent_type"}, "all");
+    watchtest::Run(patterns);  // the database watcher (same counters)
+    g_passed += synctest::passed;
+    g_failed += synctest::failed;
+    if (trace) fprintf(stderr, "test: %s\n", "TestSchema");
     TestSchema(cat);
+    if (trace) fprintf(stderr, "test: %s\n", "TestAssetPaths");
     TestAssetPaths();
+    if (trace) fprintf(stderr, "test: %s\n", "TestPlanArchives");
     TestPlanArchives();
+    if (trace) fprintf(stderr, "test: %s\n", "TestPex");
     TestPex();
+    if (trace) fprintf(stderr, "test: %s\n", "TestTri");
     TestTri();
+    if (trace) fprintf(stderr, "test: %s\n", "TestBuildAssetsStaging");
     TestBuildAssetsStaging();
+    if (trace) fprintf(stderr, "test: %s\n", "TestBuildAssetsMo2");
     TestBuildAssetsMo2();
+    if (trace) fprintf(stderr, "test: %s\n", "TestAssetSyncVortex");
+    TestAssetSyncVortex();
+    if (trace) fprintf(stderr, "test: %s\n", "TestAssetSyncMo2");
+    TestAssetSyncMo2();
+    if (trace) fprintf(stderr, "test: %s\n", "TestFindStaging");
     TestFindStaging();
+    if (trace) fprintf(stderr, "test: %s\n", "TestSearch");
     TestSearch();
+    if (trace) fprintf(stderr, "test: %s\n", "TestSearchFilters");
     TestSearchFilters();
     if (!g_fixtureDir.empty()) RemoveFixture(g_fixtureDir);
     printf("%d passed, %d failed\n", g_passed, g_failed);

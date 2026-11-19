@@ -26,11 +26,13 @@ FetchContent_MakeAvailable(asset_metadata)
 add_compile_definitions(UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00)
 add_compile_options(/utf-8 "$<$<COMPILE_LANGUAGE:CXX>:/W4;/permissive-;/EHsc>")
 
-# SQLite (public domain amalgamation, third_party/sqlite, 3.54.1). Only the
-# writer thread touches a connection, hence THREADSAFE=0.
+# SQLite (public domain amalgamation, third_party/sqlite, 3.54.1). THREADSAFE=2
+# (multi-thread): a connection is used by one thread at a time, and threads
+# may each have their own (db compare, assets compare, a UI hosting the
+# watcher). THREADSAFE=0 made any two threads using SQLite at once unsafe.
 add_library(sqlite3 STATIC third_party/sqlite/sqlite3.c)
 target_include_directories(sqlite3 PUBLIC third_party/sqlite)
-target_compile_definitions(sqlite3 PRIVATE SQLITE_THREADSAFE=0 SQLITE_DQS=0 SQLITE_DEFAULT_MEMSTATUS=0
+target_compile_definitions(sqlite3 PRIVATE SQLITE_THREADSAFE=2 SQLITE_DQS=0 SQLITE_DEFAULT_MEMSTATUS=0
     SQLITE_OMIT_LOAD_EXTENSION SQLITE_ENABLE_FTS5 SQLITE_ENABLE_MATH_FUNCTIONS SQLITE_OMIT_DEPRECATED)
 target_compile_options(sqlite3 PRIVATE /W0)
 
@@ -45,9 +47,13 @@ add_library(skqe STATIC
     src/plugin.cpp
     src/db_schema.cpp
     src/db_build.cpp
+    src/db_compare.cpp
+    src/db_watch.cpp
+    src/settings.cpp
     src/itm.cpp
     src/asset_readers.cpp
     src/asset_build.cpp
+    src/asset_compare.cpp
     src/staging_find.cpp
     src/asset_search.cpp
     src/data_files.cpp
