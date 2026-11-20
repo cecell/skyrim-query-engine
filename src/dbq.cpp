@@ -4443,7 +4443,7 @@ struct Engine::Impl {
         return false;
     }
     bool AnyFieldQuestion(const std::string& q, int64_t offset, int64_t page, Answer* a) {
-        return BookQuestion(q, offset, page, a) || RaceBonusQuestion(q, offset, page, a) || ColumnQuestion(q, offset, page, a) ||
+        return SpellTierQuestion(q, offset, page, a) || BookQuestion(q, offset, page, a) || RaceBonusQuestion(q, offset, page, a) || ColumnQuestion(q, offset, page, a) ||
                FieldQuestion(q, offset, page, a) || MemberQuestion(q, offset, page, a);
     }
 
@@ -4677,6 +4677,230 @@ struct Engine::Impl {
         (void)raceWord;
         FinishRows(a, question, offset, page, head);
         a->sql = "(race skill bonuses)";
+        return true;
+    }
+
+    // ------------------------------------------------------------ spell tiers
+    // Novice / Apprentice / Adept / Expert / Master, decided from the data, never guessed:
+    //   1. the spell's half-cost perk (SPEL SPIT half_cost_perk): its EditorID ends in the tier's skill number
+    //      (MAG_Elementalist50 = 50), else its name holds a tier word ("Master Conjuration");
+    //   2. else the minimum skill level (MGEF data_min_skill_level) of the spell's costliest effect, which is the one
+    //      with the largest base cost x magnitude x duration (a missing magnitude or duration counts as 1); only the
+    //      exact levels 0 / 25 / 50 / 75 / 100 name a tier (0 Novice, 25 Apprentice, 50 Adept, 75 Expert, 100 Master).
+    // A spell with neither is left out and counted. Spells where the perk and the MGEF level name different tiers are
+    // counted too ("spell tier conflicts" lists them). The school is the first effect's magic skill, as for tomes.
+    struct SpellTier {
+        int64_t key = 0;
+        int perkTier = -1, mgefTier = -1, tier = -1, spellType = -1;
+        int64_t level = -1, school = -1;
+        std::string perk;  // the half-cost perk's EditorID
+    };
+    std::vector<SpellTier> spellTiers;
+    bool spellTiersBuilt = false;
+    static std::string TierName(int t) {
+        static const char* n[] = {"Novice", "Apprentice", "Adept", "Expert", "Master"};
+        return t >= 0 && t < 5 ? n[t] : "";
+    }
+    static int TierOfLevel(int64_t l) { return l == 0 ? 0 : l == 25 ? 1 : l == 50 ? 2 : l == 75 ? 3 : l == 100 ? 4 : -1; }
+    void BuildSpellTiers() {
+        if (spellTiersBuilt) return;
+        spellTiersBuilt = true;
+        spellTiers.clear();
+        std::map<int64_t, int> perkCache;
+        std::map<int64_t, std::string> perkEdid;
+        auto perkTierOf = [&](int64_t pk) {
+            auto it = perkCache.find(pk);
+            if (it != perkCache.end()) return it->second;
+            std::string edid = Scalar("SELECT edid FROM forms WHERE form_key = ?1 AND is_winner", {std::to_string(pk)});
+            std::string name = hasNameIndex ? Scalar("SELECT name FROM form_names WHERE form_key = ?1 AND name IS NOT NULL LIMIT 1", {std::to_string(pk)}) : "";
+            if (edid == "\x01") edid.clear();
+            if (name == "\x01") name.clear();
+            perkEdid[pk] = edid;
+            int tier = -1;
+            size_t e = edid.size();
+            while (e > 0 && isdigit(static_cast<unsigned char>(edid[e - 1]))) --e;
+            if (e < edid.size()) tier = TierOfLevel(atoll(edid.c_str() + e));
+            if (tier < 0) {
+                const std::string l = Lower(name + " " + edid);
+                static const char* words[] = {"novice", "apprentice", "adept", "expert", "master"};
+                for (int i = 0; i < 5; ++i)
+                    if (l.find(words[i]) != std::string::npos) tier = i;
+            }
+            return perkCache[pk] = tier;
+        };
+        auto rows = Rows("SELECT f.form_key, s.spit_half_cost_perk, s.spit_spell_type, e.idx, t.magnitude, t.duration, m.data_base_cost, m.data_min_skill_level, m.data_magic_skill "
+                         "FROM forms f JOIN spel s ON s.form_key = f.form_key AND s.plugin_no = f.plugin_no "
+                         "LEFT JOIN spel_efid e ON e.form_key = f.form_key AND e.plugin_no = f.plugin_no "
+                         "LEFT JOIN spel_efit t ON t.form_key = e.form_key AND t.plugin_no = e.plugin_no AND t.idx = e.idx "
+                         "LEFT JOIN forms mf ON mf.form_key = e.efid AND mf.is_winner "
+                         "LEFT JOIN mgef m ON m.form_key = mf.form_key AND m.plugin_no = mf.plugin_no "
+                         "WHERE f.is_winner AND f.type = 'SPEL' ORDER BY f.form_key, e.idx",
+                         {});
+        int64_t cur = -1;
+        double bestCost = -1;
+        int64_t firstIdx = INT64_MAX;
+        SpellTier st;
+        auto flush = [&]() {
+            if (cur < 0) return;
+            // the MGEF level only tiers a real spell (type Spell); abilities, powers, diseases... have no school tier unless a perk says so
+            st.tier = st.perkTier >= 0 ? st.perkTier : (st.spellType == 0 ? st.mgefTier : -1);
+            spellTiers.push_back(st);
+        };
+        for (const auto& r : rows) {
+            const int64_t key = _atoi64(r[0].c_str());
+            if (key != cur) {
+                flush();
+                cur = key;
+                st = SpellTier();
+                st.key = key;
+                bestCost = -1;
+                firstIdx = INT64_MAX;
+                st.spellType = r[2].empty() ? -1 : atoi(r[2].c_str());
+                if (!r[1].empty() && r[1] != "0") {
+                    const int64_t pk = _atoi64(r[1].c_str());
+                    st.perkTier = perkTierOf(pk);
+                    st.perk = perkEdid[pk];
+                }
+            }
+            if (r[3].empty() || r[7].empty()) continue;
+            const int64_t idx = _atoi64(r[3].c_str());
+            const double cost = atof(r[6].c_str()) * std::max(1.0, atof(r[4].c_str())) * std::max(1.0, atof(r[5].c_str()));
+            if (idx < firstIdx && !r[8].empty()) firstIdx = idx, st.school = _atoi64(r[8].c_str());
+            if (cost > bestCost) {
+                bestCost = cost;
+                st.level = _atoi64(r[7].c_str());
+                st.mgefTier = TierOfLevel(st.level);
+            }
+        }
+        flush();
+    }
+    std::string TierSource(const SpellTier& t) {
+        if (t.perkTier >= 0 && t.tier == t.perkTier) return "half-cost perk " + t.perk + (t.mgefTier >= 0 && t.mgefTier != t.perkTier ? " (MGEF level " + std::to_string(t.level) + " says " + TierName(t.mgefTier) + ")" : "");
+        if (t.tier >= 0) return "MGEF minimum skill level " + std::to_string(t.level) + (t.perk.empty() ? "" : " (perk " + t.perk + " names no tier)");
+        return "neither a tiered perk nor an exact MGEF level" + (t.level >= 0 ? " (level " + std::to_string(t.level) + ")" : "");
+    }
+    std::string TierNote(int64_t* nSpell = nullptr) {
+        int64_t all = 0, viaPerk = 0, viaMgef = 0, neither = 0, conflicts = 0, spellType = 0, spellNeither = 0, notSpell = 0;
+        for (const auto& t : spellTiers) {
+            ++all;
+            if (t.tier < 0) {
+                ++neither;
+                if (t.spellType != 0) ++notSpell;
+            } else if (t.perkTier >= 0) {
+                ++viaPerk;
+            } else {
+                ++viaMgef;
+            }
+            if (t.perkTier >= 0 && t.mgefTier >= 0 && t.perkTier != t.mgefTier) ++conflicts;
+            if (t.spellType == 0) {
+                ++spellType;
+                if (t.tier < 0) ++spellNeither;
+            }
+        }
+        if (nSpell) *nSpell = all;
+        return "Tier = the half-cost perk's tier when it names one (" + std::to_string(viaPerk) + " spells), else the MGEF minimum skill level of the costliest effect (base cost x magnitude x duration; " +
+               std::to_string(viaMgef) + " spells); " + std::to_string(neither) + " of " + std::to_string(all) + " have no tier and are left out: " + std::to_string(spellNeither) + " of the " +
+               std::to_string(spellType) + " spells of type Spell have neither a tiered perk nor an exact MGEF level, and " + std::to_string(notSpell) +
+               " abilities / powers / diseases etc. have no tiered perk (the MGEF level is only used for type Spell). The perk and the MGEF level name different tiers for " + std::to_string(conflicts) + " spells (\"spell tier conflicts\" lists them).";
+    }
+
+    bool SpellTierQuestion(const std::string& question, int64_t offset, int64_t page, Answer* a) {
+        if (!hasPlugins || Scalar("SELECT 1 FROM st_tables WHERE table_name = 'spel_efid'", {}).empty()) return false;
+        std::string s = Lower(question);
+        for (char& c : s)
+            if (c == '?' || c == '!' || c == ',' || c == ';' || c == '"' || c == '-') c = ' ';
+        std::vector<std::string> w = QWords(s);
+        int tierWord = -1;
+        bool spellish = false, tome = false, tierToken = false, each = false, conflictWord = false;
+        size_t tierTokenAt = 0;
+        static const char* names[] = {"novice", "apprentice", "adept", "expert", "master"};
+        for (size_t i = 0; i < w.size(); ++i) {
+            for (int t = 0; t < 5; ++t)
+                if (w[i] == names[t] || w[i] == std::string(names[t]) + "s") tierWord = t;
+            const std::string sg = Singular(w[i]);
+            if (sg == "spell" || sg == "tome" || sg == "spellbook" || sg == "scroll") spellish = true;
+            if (sg == "tome" || w[i] == "spellbook" || w[i] == "spellbooks") tome = true;
+            if (w[i] == "tier" || w[i] == "tiers") tierToken = true, tierTokenAt = i;
+            if (In(w[i], {"each", "per", "every", "by"})) each = true;
+            if (In(w[i], {"disagree", "disagrees", "conflict", "conflicts", "conflicting", "differ", "differs", "mismatch", "mismatches"})) conflictWord = true;
+        }
+        if (tierWord < 0 && !tierToken) return false;
+        if (tierWord >= 0 && !spellish && !tierToken) return false;
+        int sIdx = -1;
+        size_t sPos = 0, sLen = 0;
+        const bool hasSchool = FindSkillWord(w, &sIdx, &sPos, &sLen) && sIdx >= 12 && sIdx <= 16;
+        BuildSpellTiers();
+        a->table = Table{};
+        std::string head;
+        auto schoolOk = [&](const SpellTier& t) { return !hasSchool || t.school == sIdx + 6; };
+        auto schoolName = [&](const SpellTier& t) { return t.school >= 0 ? SkillNameOfAv(t.school) : std::string(); };
+        if (tierToken && tierWord < 0 && !conflictWord && !each) {
+            // which tier is <spell> / <spell>'s tier / tier of <spell>
+            std::string name;
+            for (size_t i = 0; i < w.size(); ++i)
+                if (EndsWith(w[i], "'s") && w[i].size() > 2 && i + 1 == tierTokenAt) {
+                    name = w[i].substr(0, w[i].size() - 2);
+                    for (size_t j = i; j-- > 0 && !In(w[j], {"the", "what", "which", "is", "of"});) name = w[j] + " " + name;
+                }
+            if (name.empty())
+                for (size_t i = 0; i < w.size(); ++i)
+                    if (In(w[i], {"is", "of", "was", "for"}) && i > 0 && i >= tierTokenAt) {
+                        std::vector<std::string> rest(w.begin() + i + 1, w.end());
+                        while (!rest.empty() && In(rest[0], {"the", "a", "an", "spell"})) rest.erase(rest.begin());
+                        name = Join(rest, " ");
+                        break;
+                    }
+            if (name.empty()) return false;
+            std::vector<int64_t> keys = FormsNamed(name, "SPEL");
+            if (keys.empty()) return false;
+            a->table.columns = {"spell", "tier", "school", "decided by"};
+            a->table.numeric = {false, false, false, false};
+            for (const auto& t : spellTiers)
+                if (std::find(keys.begin(), keys.end(), t.key) != keys.end())
+                    a->table.rows.push_back({Label(t.key), t.tier >= 0 ? TierName(t.tier) : "unknown", schoolName(t), TierSource(t)});
+            if (a->table.rows.empty()) return false;
+            head = "Tier of " + (a->table.rows.size() == 1 ? a->table.rows[0][0] : name);
+        } else if (conflictWord && tierToken) {
+            a->table.columns = {"spell", "perk says", "MGEF level says", "school"};
+            a->table.numeric = {false, false, false, false};
+            for (const auto& t : spellTiers)
+                if (t.perkTier >= 0 && t.mgefTier >= 0 && t.perkTier != t.mgefTier && schoolOk(t))
+                    a->table.rows.push_back({Label(t.key), TierName(t.perkTier) + " (" + t.perk + ")", TierName(t.mgefTier) + " (level " + std::to_string(t.level) + ")", schoolName(t)});
+            head = std::to_string(a->table.rows.size()) + " spells whose half-cost perk and MGEF level name different tiers";
+        } else if (tierWord < 0 && each) {
+            std::map<int, int64_t> per;
+            int64_t none = 0;
+            for (const auto& t : spellTiers)
+                if (schoolOk(t) && (!spellish || true)) (t.tier >= 0 ? per[t.tier] : none)++;
+            a->table.columns = {"tier", "spells"};
+            a->table.numeric = {false, true};
+            for (int t = 0; t < 5; ++t) a->table.rows.push_back({TierName(t), std::to_string(per[t])});
+            a->table.rows.push_back({"no tier", std::to_string(none)});
+            head = "Spells per tier" + std::string(hasSchool ? " (" + SkillNameOfAv(sIdx + 6) + ")" : "");
+        } else if (tierWord >= 0 && tome) {
+            // spell tomes for expert spells
+            std::map<int64_t, const SpellTier*> bySpell;
+            for (const auto& t : spellTiers) bySpell[t.key] = &t;
+            a->table.columns = {"book", "teaches", "tier", "school"};
+            a->table.numeric = {false, false, false, false};
+            for (const auto& r : Rows("SELECT f.form_key, b.data_teaches FROM forms f JOIN book b ON b.form_key = f.form_key AND b.plugin_no = f.plugin_no "
+                                      "WHERE f.is_winner AND f.type = 'BOOK' AND (b.data_flags & 4) <> 0 ORDER BY f.form_key", {})) {
+                auto it = bySpell.find(_atoi64(r[1].c_str()));
+                if (it == bySpell.end() || it->second->tier != tierWord || !schoolOk(*it->second)) continue;
+                a->table.rows.push_back({Label(_atoi64(r[0].c_str())), Label(it->second->key), TierName(tierWord), schoolName(*it->second)});
+            }
+            head = std::to_string(a->table.rows.size()) + " spell tomes teach a " + TierName(tierWord) + " spell" + (hasSchool ? " of " + SkillNameOfAv(sIdx + 6) : "");
+        } else if (tierWord >= 0) {
+            a->table.columns = {"spell", "tier", "school", "decided by"};
+            a->table.numeric = {false, false, false, false};
+            for (const auto& t : spellTiers)
+                if (t.tier == tierWord && schoolOk(t)) a->table.rows.push_back({Label(t.key), TierName(t.tier), schoolName(t), TierSource(t)});
+            head = std::to_string(a->table.rows.size()) + " " + TierName(tierWord) + (hasSchool ? " " + SkillNameOfAv(sIdx + 6) : "") + " spells";
+        } else {
+            return false;
+        }
+        FinishRows(a, question, offset, page, head);
+        a->note = TierNote();
         return true;
     }
 

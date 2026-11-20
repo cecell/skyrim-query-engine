@@ -65,9 +65,9 @@ inline Bytes Book(uint32_t id, const char* edid, uint8_t flags, uint32_t teaches
     data.u8(flags).u8(0).u16(0).u32(teaches).u32(10).f32(1.0f);
     return Rec("BOOK", id, Sub("EDID", Zstring(edid)).add(Sub("DATA", data)));
 }
-inline Bytes Mgef(uint32_t id, const char* edid, int32_t magicSkill) {
+inline Bytes Mgef(uint32_t id, const char* edid, int32_t magicSkill, uint32_t minLevel = 0) {
     Bytes d;
-    d.u32(0).f32(1.0f).u32(0).u32(static_cast<uint32_t>(magicSkill));
+    d.u32(0).f32(10.0f).u32(0).u32(static_cast<uint32_t>(magicSkill)).u32(0).u16(0).u16(0).u32(0).f32(0.0f).u32(0).u32(0).u32(minLevel);
     while (d.size() < 152) d.u8(0);
     return Rec("MGEF", id, Sub("EDID", Zstring(edid)).add(Sub("DATA", d)));
 }
@@ -79,6 +79,12 @@ inline Bytes Race(uint32_t id, const char* edid, const std::vector<std::pair<int
     }
     while (d.size() < 164) d.u8(0);
     return Rec("RACE", id, Sub("EDID", Zstring(edid)).add(Sub("DATA", d)));
+}
+// A SPEL with SPIT (type, half-cost perk) and one effect.
+inline Bytes Spel(uint32_t id, const char* edid, uint32_t type, uint32_t perk, uint32_t mgef) {
+    Bytes spit;
+    spit.u32(10).u32(0).u32(type).f32(0.0f).u32(1).u32(0).f32(0.0f).f32(0.0f).u32(perk);
+    return Rec("SPEL", id, Sub("EDID", Zstring(edid)).add(Sub("SPIT", spit)).add(Sub("EFID", Bytes().u32(mgef))).add(Sub("EFIT", Bytes().f32(10.0f).u32(0).u32(0))));
 }
 inline Bytes Ammo(uint32_t id, const char* edid) { return Rec("AMMO", id, Sub("EDID", Zstring(edid))); }
 
@@ -127,7 +133,12 @@ inline void Run() {
     skyrim.add(Group("BOOK", 0, Book(0x840, "SkillBookSmith", 1, 10).add(Book(0x841, "SkillBookSneak", 1, 15)).add(Book(0x842, "SpellTomeFire", 4, 0x850))
                                     .add(Book(0x843, "PlainBook", 0, 0))));
     skyrim.add(Group("SPEL", 0, Rec("SPEL", 0x850, Sub("EDID", Zstring("TestFireSpell")).add(Sub("EFID", Bytes().u32(0x860))).add(Sub("EFIT", Bytes().f32(10.0f).u32(0).u32(0))))));
-    skyrim.add(Group("MGEF", 0, Mgef(0x860, "TestFireMgef", 20)));
+    skyrim.add(Group("MGEF", 0, Mgef(0x860, "TestFireMgef", 20).add(Mgef(0x861, "MgefLvl25", 20, 25)).add(Mgef(0x862, "MgefLvl75", 20, 75)).add(Mgef(0x863, "MgefLvl10", 20, 10))
+                                      .add(Mgef(0x864, "MgefLvl0", 20, 0))));
+    skyrim.add(Group("PERK", 0, Rec("PERK", 0x880, Sub("EDID", Zstring("MAG_TestElementalist50")))));
+    skyrim.add(Group("SPEL", 0, Spel(0x851, "TierPerkAdept", 0, 0x880, 0x861).add(Spel(0x852, "TierMgefExpert", 0, 0, 0x862)).add(Spel(0x853, "TierNone", 0, 0, 0x863))
+                                    .add(Spel(0x854, "TierAbility", 4, 0, 0x864))));
+    skyrim.add(Group("BOOK", 0, Book(0x844, "TomeExpert", 4, 0x852)));
     skyrim.add(Group("RACE", 0, Race(0x870, "TestRaceSmith", {{10, 10}, {15, 5}})));
     skyrim.add(Group("FACT", 0, Rec("FACT", 0x820, Sub("EDID", Zstring("TestGuildFaction")))));
     // a female Skyrim.esm NPC with a sword: Mod.esp overrides it
@@ -364,7 +375,7 @@ inline void Run() {
     a = ask("how many skill books for each skill");
     CHECK(a.table.rows.size() == 2 && a.table.rows[0][0] == "Smithing" && a.table.rows[0][1] == "1");
     a = ask("spell tomes that teach a destruction spell");
-    CHECK(a.table.rows.size() == 1 && a.table.rows[0][3] == "Destruction" && a.table.rows[0][1].find("TestFireSpell") != std::string::npos);
+    CHECK(a.table.rows.size() == 2 && a.table.rows[0][3] == "Destruction" && a.table.rows[0][1].find("TestFireSpell") != std::string::npos);
     a = ask("spell tomes that teach an illusion spell");
     CHECK(a.table.rows.empty());
     a = ask("which book teaches TestFireSpell");
@@ -377,6 +388,30 @@ inline void Run() {
     CHECK(a.table.rows.size() == 2 && a.table.rows[0][1] == "Smithing" && a.table.rows[0][2] == "+10");
     a = ask("races with a smithing bonus");
     CHECK(a.table.rows.size() == 1 && a.table.rows[0][0].find("TestRaceSmith") != std::string::npos);
+
+    // ---- spell tiers: the half-cost perk first, else the MGEF level of the costliest effect (type Spell only)
+    a = ask("adept spells");
+    CHECK(a.table.rows.size() == 1 && a.table.rows[0][0].find("TierPerkAdept") != std::string::npos && a.table.rows[0][3].find("half-cost perk MAG_TestElementalist50") != std::string::npos);
+    a = ask("expert spells");
+    CHECK(a.table.rows.size() == 1 && a.table.rows[0][0].find("TierMgefExpert") != std::string::npos && a.table.rows[0][3].find("MGEF minimum skill level 75") != std::string::npos);
+    a = ask("expert destruction spells");
+    CHECK(a.table.rows.size() == 1 && a.table.rows[0][2] == "Destruction");
+    a = ask("master destruction spells");
+    CHECK(a.table.rows.empty());
+    a = ask("novice spells");  // TierAbility has MGEF level 0 but is an ability: not tiered
+    CHECK(a.table.rows.empty());
+    a = ask("which tier is TierMgefExpert");
+    CHECK(a.table.rows.size() == 1 && a.table.rows[0][1] == "Expert");
+    a = ask("which tier is TierNone");
+    CHECK(a.table.rows.size() == 1 && a.table.rows[0][1] == "unknown");  // level 10 names no tier
+    a = ask("spell tier conflicts");
+    CHECK(a.table.rows.size() == 1 && a.table.rows[0][1].find("Adept") != std::string::npos && a.table.rows[0][2].find("Apprentice") != std::string::npos);
+    a = ask("how many spells for each tier");
+    CHECK(a.table.rows.size() == 6 && a.table.rows[2][1] == "1" && a.table.rows[3][1] == "1");
+    a = ask("spell tomes for expert spells");
+    CHECK(a.table.rows.size() == 1 && a.table.rows[0][0].find("TomeExpert") != std::string::npos);
+    a = ask("spell tomes that teach a destruction spell");  // the tier code does not take this one
+    CHECK(a.table.rows.size() >= 1 && a.table.columns[3] == "school");
 
     // paging an x_field answer through Run
     a = ask("how many female npcs from Mod.esp have a weapon in their inventory");
