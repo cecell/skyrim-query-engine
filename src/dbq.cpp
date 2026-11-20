@@ -3329,8 +3329,9 @@ struct Engine::Impl {
     }
     std::string ShortForm(int64_t key) {  // Plugin.esm:XXXXXX
         std::string s = FormName(key);
-        size_t sp = s.find(' ');
-        return sp == std::string::npos ? s : s.substr(0, sp);
+        static const std::regex re("^(.*?\.es[mpl]:[0-9A-Fa-f]{6})", std::regex::icase);  // plugin names may hold spaces
+        std::smatch m;
+        return std::regex_search(s, m, re) ? m[1].str() : s;
     }
     static std::string Pct(double p) {
         double v = p * 100.0;
