@@ -86,6 +86,33 @@ inline Bytes Spel(uint32_t id, const char* edid, uint32_t type, uint32_t perk, u
     spit.u32(10).u32(0).u32(type).f32(0.0f).u32(1).u32(0).f32(0.0f).f32(0.0f).u32(perk);
     return Rec("SPEL", id, Sub("EDID", Zstring(edid)).add(Sub("SPIT", spit)).add(Sub("EFID", Bytes().u32(mgef))).add(Sub("EFIT", Bytes().f32(10.0f).u32(0).u32(0))));
 }
+// Places: LCTN (parent), CELL (interior flag, location), DOOR refs with XTEL load doors, in cell child groups.
+inline Bytes Lctn(uint32_t id, const char* edid, uint32_t parent) {
+    Bytes body = Sub("EDID", Zstring(edid));
+    if (parent) body.add(Sub("PNAM", Bytes().u32(parent)));
+    return Rec("LCTN", id, body);
+}
+inline Bytes CellRec(uint32_t id, const char* edid, bool interior, uint32_t loc) {
+    Bytes body = Sub("EDID", Zstring(edid));
+    body.add(Sub("DATA", Bytes().u16(interior ? 1 : 0)));
+    if (loc) body.add(Sub("XLCN", Bytes().u32(loc)));
+    return Rec("CELL", id, body);
+}
+inline Bytes DoorRef(uint32_t id, uint32_t baseDoor, uint32_t destDoor) {
+    Bytes body = Sub("NAME", Bytes().u32(baseDoor));
+    Bytes xtel;
+    xtel.u32(destDoor).f32(0).f32(0).f32(0).f32(0).f32(0).f32(0).u32(0);
+    body.add(Sub("XTEL", xtel));
+    return Rec("REFR", id, body);
+}
+// a cell with its child group (type 6, labelled with the cell's form id) holding the refs
+inline Bytes CellWithRefs(uint32_t id, const char* edid, bool interior, uint32_t loc, const Bytes& refs) {
+    char label[4];
+    memcpy(label, &id, 4);
+    Bytes out = CellRec(id, edid, interior, loc);
+    if (refs.size()) out.add(Group(label, 6, Group(label, 9, refs)));
+    return out;
+}
 inline Bytes Ammo(uint32_t id, const char* edid) { return Rec("AMMO", id, Sub("EDID", Zstring(edid))); }
 
 // A cell of the row for (record, item) whose via text contains viaPart. Columns: record, item, count, from level, chance, via.
@@ -140,6 +167,21 @@ inline void Run() {
                                     .add(Spel(0x854, "TierAbility", 4, 0, 0x864))));
     skyrim.add(Group("BOOK", 0, Book(0x844, "TomeExpert", 4, 0x852)));
     skyrim.add(Group("RACE", 0, Race(0x870, "TestRaceSmith", {{10, 10}, {15, 5}})));
+    skyrim.add(Group("LCTN", 0, Lctn(0xD00, "TestTownLocation", 0).add(Lctn(0xD01, "TestInnLocation", 0xD00)).add(Lctn(0xD02, "TestOtherLocation", 0))
+                                     .add(Lctn(0xD03, "TestHavenNorth", 0)).add(Lctn(0xD04, "TestHavenSouth", 0))));
+    skyrim.add(Group("DOOR", 0, Rec("DOOR", 0xC00, Sub("EDID", Zstring("TestDoor")))));
+    {
+        Bytes cells;
+        cells.add(CellWithRefs(0xB00, "ExtTown", false, 0xD00, DoorRef(0xC01, 0xC00, 0xC02).add(DoorRef(0xC05, 0xC00, 0xC0A))));
+        cells.add(CellWithRefs(0xB01, "InnCell", true, 0xD01, Bytes()));
+        cells.add(CellWithRefs(0xB02, "HouseA", true, 0, DoorRef(0xC02, 0xC00, 0xC01).add(DoorRef(0xC03, 0xC00, 0xC04))));
+        cells.add(CellWithRefs(0xB03, "CaveL1", true, 0, DoorRef(0xC04, 0xC00, 0xC03).add(DoorRef(0xC06, 0xC00, 0xC07)).add(DoorRef(0xC09, 0xC00, 0xC08))));
+        cells.add(CellWithRefs(0xB04, "CaveL2", true, 0, DoorRef(0xC07, 0xC00, 0xC06).add(DoorRef(0xC08, 0xC00, 0xC09))));  // C08 leads back: a cycle
+        cells.add(CellWithRefs(0xB05, "OtherHouse", true, 0xD02, DoorRef(0xC0A, 0xC00, 0xC05)));  // has a location of its own: not placed by a door
+        cells.add(CellWithRefs(0xB06, "HouseFromOther", true, 0, DoorRef(0xC0C, 0xC00, 0xC0B)));
+        cells.add(CellWithRefs(0xB07, "ExtOther", false, 0xD02, DoorRef(0xC0B, 0xC00, 0xC0C)));
+        skyrim.add(Group("CELL", 0, cells));
+    }
     skyrim.add(Group("FACT", 0, Rec("FACT", 0x820, Sub("EDID", Zstring("TestGuildFaction")))));
     // a female Skyrim.esm NPC with a sword: Mod.esp overrides it
     skyrim.add(Group("NPC_", 0, Npc(0xA00, "SkFemaleSword", true, {Cnto(kSword, 1)})));
@@ -413,12 +455,36 @@ inline void Run() {
     a = ask("spell tomes that teach a destruction spell");  // the tier code does not take this one
     CHECK(a.table.rows.size() >= 1 && a.table.columns[3] == "school");
 
+    // ---- places: the cells of a location tree, and interiors placed through load doors
+    a = ask("what are the cells of TestTown");
+    CHECK(a.resolved.find("4 interiors, 1 exteriors") != std::string::npos && a.resolved.find("3 more interiors placed only through load doors") != std::string::npos);
+    CHECK(Cell5(a, "HouseA", 3).find("via load door from") != std::string::npos && Cell5(a, "HouseA", 3).find("ExtTown") != std::string::npos);
+    CHECK(Cell5(a, "CaveL2", 3).find("CaveL1") != std::string::npos);  // a door chain, level 3
+    CHECK(Cell5(a, "InnCell", 3).empty());                              // by location: no "via"
+    CHECK(Cell5(a, "OtherHouse", 0) == "<none>" && Cell5(a, "HouseFromOther", 0) == "<none>");
+    a = ask("what are the interior cells of TestTown");
+    CHECK(a.table.rows.size() == 4);
+    a = ask("exterior cells of TestTown");
+    CHECK(a.table.rows.size() == 1 && Cell5(a, "ExtTown", 1) == "exterior");
+    a = ask("interiors in TestTown");
+    CHECK(a.table.rows.size() == 4);
+    a = ask("which place is HouseA in");
+    CHECK(a.table.rows.size() == 1 && a.table.rows[0][1].find("TestTownLocation") != std::string::npos && a.table.rows[0][3].find("ExtTown") != std::string::npos);
+    a = ask("which place is InnCell in");
+    CHECK(a.table.rows.size() == 1 && a.table.rows[0][1].find("TestInnLocation") != std::string::npos && a.table.rows[0][2].find("TestTownLocation") != std::string::npos);
+    a = ask("what are the cells of TestOther");
+    CHECK(a.table.rows.size() == 3 && Cell5(a, "HouseFromOther", 3).find("ExtOther") != std::string::npos);  // ExtOther, OtherHouse by location; HouseFromOther by door (the door into the town is not an interior)
+    a = ask("cells of TestHaven");  // two unrelated locations match: ask
+    CHECK(a.kind == Answer::Kind::Ask && a.choices.size() == 2 && a.choiceInterps.size() == 2);
+    Answer chosen = e.Run(a.choiceInterps[1], 0, 0);
+    CHECK(chosen.kind == Answer::Kind::Rows && chosen.table.rows.empty());
+
     // paging an x_field answer through Run
     a = ask("how many female npcs from Mod.esp have a weapon in their inventory");
     Answer p2 = e.Run(a.interp, 1, 2);
     CHECK(p2.kind == Answer::Kind::Rows && p2.table.rows.size() == 2 && p2.total == a.total);
 
-    std::filesystem::remove_all(dir, ec);
+    if (!GetEnvironmentVariableW(L"SKQE_TEST_KEEP", nullptr, 0)) std::filesystem::remove_all(dir, ec);
 }
 
 }  // namespace dbqfields

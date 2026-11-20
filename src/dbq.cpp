@@ -2746,7 +2746,10 @@ struct Engine::Impl {
         a.interp = in;
         int64_t t0 = NowMs();
         if (in.family == "x_field") {
-            if (in.slots.empty() || !AnyFieldQuestion(in.slots[0].text, offset, page, &a)) {
+            forcedPick = in.slots.empty() ? -1 : in.slots[0].pick;
+            const bool answered = !in.slots.empty() && AnyFieldQuestion(in.slots[0].text, offset, page, &a);
+            forcedPick = -1;
+            if (!answered) {
                 a.kind = Answer::Kind::Unknown;
                 a.message = "I can't answer that field question any more.";
             }
@@ -4443,7 +4446,7 @@ struct Engine::Impl {
         return false;
     }
     bool AnyFieldQuestion(const std::string& q, int64_t offset, int64_t page, Answer* a) {
-        return SpellTierQuestion(q, offset, page, a) || BookQuestion(q, offset, page, a) || RaceBonusQuestion(q, offset, page, a) || ColumnQuestion(q, offset, page, a) ||
+        return SpellTierQuestion(q, offset, page, a) || PlaceQuestion(q, offset, page, a) || BookQuestion(q, offset, page, a) || RaceBonusQuestion(q, offset, page, a) || ColumnQuestion(q, offset, page, a) ||
                FieldQuestion(q, offset, page, a) || MemberQuestion(q, offset, page, a);
     }
 
@@ -4901,6 +4904,222 @@ struct Engine::Impl {
         }
         FinishRows(a, question, offset, page, head);
         a->note = TierNote();
+        return true;
+    }
+
+    // ------------------------------------------------------------ places: cells of a location
+    // A place is an LCTN (EditorID or name; "Riverwood" -> RiverwoodLocation) with all its child locations (lctn.pnam
+    // is the parent, recursively). Its cells are the winning CELLs whose XLCN is in that tree. An interior (cell
+    // data_flags bit 0) without an XLCN is placed through load doors: a REFR whose base is a DOOR and whose xtel_door
+    // is the partner door in another cell; the cell holding the partner door belongs to the place when the door sits in
+    // one of the place's cells. Door chains (interior -> interior, a cave's second level) are followed; a cell is
+    // visited once. Those rows say "via load door from <cell>".
+    //   what are the cells of Riverwood / interior cells of Riverwood / exterior cells of Kynesgrove / interiors in Karthwasten
+    //   which place is the Sleeping Giant Inn in
+    struct PlaceInfo {
+        std::string edid;
+        int64_t parent = 0;
+    };
+    std::map<int64_t, PlaceInfo> placeMap;  // winning LCTN -> edid, parent
+    bool placesBuilt = false;
+    int forcedPick = -1;
+    void BuildPlaces() {
+        if (placesBuilt) return;
+        placesBuilt = true;
+        for (const auto& r : Rows("SELECT f.form_key, coalesce(f.edid, ''), coalesce(l.pnam, 0) FROM forms f JOIN lctn l ON l.form_key = f.form_key AND l.plugin_no = f.plugin_no "
+                                  "WHERE f.is_winner AND f.type = 'LCTN'", {}))
+            placeMap[_atoi64(r[0].c_str())] = {r[1], _atoi64(r[2].c_str())};
+    }
+    bool IsUnder(int64_t loc, const std::set<int64_t>& roots) {
+        for (int guard = 0; loc && guard < 40; ++guard) {
+            if (roots.count(loc)) return true;
+            auto it = placeMap.find(loc);
+            if (it == placeMap.end()) return false;
+            loc = it->second.parent;
+        }
+        return false;
+    }
+    // the locations a place name can mean: an exact EditorID / name / name + "Location", else any that contain it;
+    // a location inside another match is not a separate choice
+    std::vector<int64_t> FindPlaces(const std::string& name) {
+        BuildPlaces();
+        const std::string squash = Squash2(name);
+        std::vector<int64_t> exact, partial;
+        for (const auto& [k, p] : placeMap) {
+            const std::string e = Squash2(p.edid);
+            std::string nm = hasNameIndex ? Scalar("SELECT name FROM form_names WHERE form_key = ?1 AND name IS NOT NULL LIMIT 1", {std::to_string(k)}) : "";
+            if (nm == "\x01") nm.clear();
+            const std::string n2 = Squash2(nm);
+            if (e == squash || e == squash + "location" || n2 == squash) exact.push_back(k);
+            else if (e.find(squash) != std::string::npos || n2.find(squash) != std::string::npos) partial.push_back(k);
+        }
+        std::vector<int64_t> c = exact.empty() ? partial : exact;
+        std::set<int64_t> all(c.begin(), c.end());
+        std::vector<int64_t> top;
+        for (int64_t k : c) {
+            std::set<int64_t> others = all;
+            others.erase(k);
+            if (!IsUnder(placeMap[k].parent, others)) top.push_back(k);  // keep it unless an ancestor is also a match
+        }
+        return top;
+    }
+    struct PlaceCell {
+        int64_t key;
+        bool interior;
+        int64_t loc;      // its XLCN (0 = none)
+        int64_t viaCell;  // the cell holding the load door it was reached from (0 = by XLCN)
+    };
+
+    bool PlaceQuestion(const std::string& question, int64_t offset, int64_t page, Answer* a) {
+        if (!hasPlugins || Scalar("SELECT 1 FROM st_tables WHERE table_name = 'lctn'", {}).empty()) return false;
+        std::string s = Lower(question);
+        for (char& c : s)
+            if (c == '?' || c == '!' || c == ',' || c == ';' || c == '"') c = ' ';
+        std::vector<std::string> w = QWords(s);
+        bool cellWord = false, interior = false, exterior = false, whichPlace = false;
+        size_t cellAt = w.size();
+        for (size_t i = 0; i < w.size(); ++i) {
+            const std::string sg = Singular(w[i]);
+            if (sg == "cell") cellWord = true, cellAt = std::min(cellAt, i);
+            if (sg == "interior") interior = true, cellWord = true, cellAt = std::min(cellAt, i);
+            if (sg == "exterior") exterior = true, cellWord = true, cellAt = std::min(cellAt, i);
+        }
+        if (w.size() >= 3 && In(w[0], {"which", "what", "where"}) && In(Singular(w[1]), {"place", "town", "location", "city", "hold", "area"}) && w.size() >= 4 && In(w[2], {"is", "are"})) whichPlace = true;
+        if (!cellWord && !whichPlace) return false;
+        BuildPlaces();
+        if (placeMap.empty()) return false;
+        a->table = Table{};
+        // ---- which place is <cell> in
+        if (whichPlace) {
+            std::vector<std::string> nm(w.begin() + 3, w.end());
+            while (!nm.empty() && In(nm.back(), {"in", "located", "found", "at"})) nm.pop_back();
+            while (!nm.empty() && In(nm[0], {"the"})) nm.erase(nm.begin());
+            if (nm.empty()) return false;
+            const std::string name = Join(nm, " ");
+            std::vector<int64_t> keys = FormsNamed(name, "CELL");
+            if (keys.empty()) return false;
+            a->table.columns = {"cell", "place", "inside", "via"};
+            a->table.numeric = {false, false, false, false};
+            for (int64_t k : keys) {
+                if (a->table.rows.size() >= 20) break;
+                auto r = Rows("SELECT xlcn FROM cell WHERE form_key = ?1 AND plugin_no = ?2", {std::to_string(k), std::to_string(Item(k).plugin)});
+                int64_t loc = r.empty() || r[0][0].empty() ? 0 : _atoi64(r[0][0].c_str());
+                std::string via;
+                if (!loc) {  // a load door back to a cell that has one: the partner door's cell
+                    for (const auto& d : Rows("SELECT sp.parent_key FROM forms d JOIN refr r ON r.form_key = d.form_key AND r.plugin_no = d.plugin_no JOIN forms sp ON sp.form_key = r.xtel_door AND sp.is_winner "
+                                              "WHERE d.parent_key = ?1 AND d.is_winner AND d.type = 'REFR' AND r.xtel_door IS NOT NULL LIMIT 20", {std::to_string(k)})) {
+                        const int64_t src = _atoi64(d[0].c_str());
+                        auto sr = Rows("SELECT xlcn FROM cell WHERE form_key = ?1 AND plugin_no = ?2", {std::to_string(src), std::to_string(Item(src).plugin)});
+                        if (!sr.empty() && !sr[0][0].empty() && _atoi64(sr[0][0].c_str())) {
+                            loc = _atoi64(sr[0][0].c_str());
+                            via = "load door from " + Label(src);
+                            break;
+                        }
+                    }
+                }
+                std::vector<std::string> chain;
+                int64_t at = loc;
+                for (int guard = 0; at && guard < 12; ++guard) {
+                    chain.push_back(placeMap.count(at) ? Label(at) : std::to_string(at));
+                    at = placeMap.count(at) ? placeMap[at].parent : 0;
+                }
+                a->table.rows.push_back({Label(k), chain.empty() ? "unknown (no location on the cell, no load door to a located cell)" : chain[0], chain.size() > 1 ? Join(std::vector<std::string>(chain.begin() + 1, chain.end()), " > ") : "", via});
+            }
+            if (a->table.rows.empty()) return false;
+            FinishRows(a, question, offset, page, "Place of " + (a->table.rows.size() == 1 ? a->table.rows[0][0] : name));
+            a->sql = "(place of a cell)";
+            return true;
+        }
+        // ---- cells of <place>
+        size_t at = w.size();
+        for (size_t i = cellAt + 1; i < w.size(); ++i)
+            if (In(w[i], {"of", "in", "at", "inside", "within"})) {
+                at = i;
+                break;
+            }
+        if (at >= w.size() - 1) return false;
+        std::vector<std::string> nm(w.begin() + at + 1, w.end());
+        while (!nm.empty() && In(nm[0], {"the"})) nm.erase(nm.begin());
+        while (!nm.empty() && In(nm.back(), {"location", "place", "town", "city", "hold", "village"}) && nm.size() > 1) nm.pop_back();
+        if (nm.empty()) return false;
+        const std::string name = Join(nm, " ");
+        if (name.find(".es") != std::string::npos) return false;
+        std::vector<int64_t> places = FindPlaces(name);
+        if (GetEnvironmentVariableW(L"SKQE_DBQ_DEBUG", nullptr, 0)) fprintf(stderr, "place %s: %zu candidates, %zu locations known\n", name.c_str(), places.size(), placeMap.size());
+        if (places.empty()) return false;
+        if (places.size() > 1) {
+            int pick = forcedPick;
+            if (pick < 0 || pick >= static_cast<int>(places.size())) {
+                a->kind = Answer::Kind::Ask;
+                a->message = std::to_string(places.size()) + " locations match \"" + name + "\". Which one?";
+                for (size_t i = 0; i < places.size() && i < 12; ++i) {
+                    a->choices.push_back(Label(places[i]));
+                    Interpretation in;
+                    in.family = "x_field";
+                    in.slots.push_back({"q", "text", question, static_cast<int>(i)});
+                    in.score = 1.0;
+                    a->choiceInterps.push_back(in);
+                }
+                return true;
+            }
+            places = {places[static_cast<size_t>(pick)]};
+        }
+        const int64_t place = places[0];
+        std::set<int64_t> tree = {place};
+        for (bool grew = true; grew;) {  // the place and every location below it
+            grew = false;
+            for (const auto& [k, p] : placeMap)
+                if (!tree.count(k) && p.parent && tree.count(p.parent)) tree.insert(k), grew = true;
+        }
+        std::string list;
+        for (int64_t k : tree) list += (list.empty() ? "" : ",") + std::to_string(k);
+        std::vector<PlaceCell> cells;
+        std::set<int64_t> seen;
+        for (const auto& r : Rows("SELECT f.form_key, c.data_flags, c.xlcn FROM forms f JOIN cell c ON c.form_key = f.form_key AND c.plugin_no = f.plugin_no "
+                                  "WHERE f.is_winner AND f.type = 'CELL' AND c.xlcn IN (" + list + ") ORDER BY f.form_key", {})) {
+            cells.push_back({_atoi64(r[0].c_str()), (_atoi64(r[1].c_str()) & 1) != 0, _atoi64(r[2].c_str()), 0});
+            seen.insert(cells.back().key);
+        }
+        const size_t byXlcn = cells.size();
+        // interiors without an XLCN, through load doors (breadth first from the place's own cells)
+        std::vector<int64_t> queue;
+        for (const auto& c : cells) queue.push_back(c.key);
+        for (size_t qi = 0; qi < queue.size() && queue.size() < 5000; ++qi) {
+            const int64_t from = queue[qi];
+            for (const auto& d : Rows("SELECT dd.parent_key FROM forms f JOIN refr r ON r.form_key = f.form_key AND r.plugin_no = f.plugin_no "
+                                      "JOIN forms b ON b.form_key = r.name AND b.is_winner AND b.type = 'DOOR' JOIN forms dd ON dd.form_key = r.xtel_door AND dd.is_winner "
+                                      "WHERE f.parent_key = ?1 AND f.is_winner AND f.type = 'REFR' AND r.xtel_door IS NOT NULL", {std::to_string(from)})) {
+                if (d[0].empty()) continue;
+                const int64_t to = _atoi64(d[0].c_str());
+                if (seen.count(to)) continue;
+                auto cr = Rows("SELECT data_flags, xlcn FROM cell WHERE form_key = ?1 AND plugin_no = ?2", {std::to_string(to), std::to_string(Item(to).plugin)});
+                if (cr.empty()) continue;
+                const bool inter = (_atoi64(cr[0][0].c_str()) & 1) != 0;
+                const int64_t xl = cr[0][1].empty() ? 0 : _atoi64(cr[0][1].c_str());
+                if (!inter || xl) continue;  // only an interior with no location of its own is placed by a door
+                seen.insert(to);
+                cells.push_back({to, true, 0, from});
+                queue.push_back(to);
+            }
+        }
+        a->table.columns = {"cell", "kind", "location", "via"};
+        a->table.numeric = {false, false, false, false};
+        int64_t nInt = 0, nExt = 0, nDoor = 0;
+        for (const auto& c : cells) {
+            if (interior && !c.interior) continue;
+            if (exterior && c.interior) continue;
+            (c.interior ? nInt : nExt)++;
+            if (c.viaCell) ++nDoor;
+            a->table.rows.push_back({Label(c.key), c.interior ? "interior" : "exterior", c.loc && placeMap.count(c.loc) ? Label(c.loc) : "", c.viaCell ? "via load door from " + Label(c.viaCell) : ""});
+        }
+        std::string head = std::to_string(a->table.rows.size()) + std::string(interior ? " interior" : exterior ? " exterior" : "") + " cells of " + Label(place) + " (" +
+                           std::to_string(tree.size()) + " locations)";
+        if (!interior && !exterior) head += ": " + std::to_string(nInt) + " interiors, " + std::to_string(nExt) + " exteriors";
+        head += "; " + std::to_string(byXlcn) + " by location, " + std::to_string(cells.size() - byXlcn) + " more interiors placed only through load doors";
+        FinishRows(a, question, offset, page, head);
+        a->note = "A cell belongs to a place when its location (XLCN) is the place or one of its child locations. An interior with no location is placed through a load door "
+                  "(a door whose partner door sits in one of the place's cells), following door chains; those rows say so.";
+        a->sql = "(cells of a place)";
         return true;
     }
 
