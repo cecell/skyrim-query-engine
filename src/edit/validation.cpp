@@ -1688,6 +1688,23 @@ struct CodeCtx {
             return false;
         }
     }
+    // A field decoded with its capture, so what trails the pattern is known (false, with *why, when it does not decode).
+    bool CaptureAt(size_t k, FieldCapture* cap, std::string* why) {
+        const Pattern* p = run.cat.Find(rr.rt, rr.sigs[k]);
+        if (!p) return false;
+        RecordContext rc(rr.rt, rr.node.formVersion(), run.localized);
+        const DecodeContext* ctx = nullptr;
+        for (size_t i = 0; i <= k; ++i)
+            if (rr.sigs[i] != "Record Header") ctx = &rc.Next(rr.sigs[i], rr.subs[i].data, rr.subs[i].size);
+        if (!ctx) return false;
+        try {
+            CaptureSubrecord(*p, rr.subs[k].data, rr.subs[k].size, *ctx, [](uint32_t) { return true; }, cap);
+            return true;
+        } catch (const std::exception& e) {
+            if (why) *why = e.what();
+            return false;
+        }
+    }
     static uint32_t U32(const uint8_t* p) { return uint32_t(p[0]) | uint32_t(p[1]) << 8 | uint32_t(p[2]) << 16 | uint32_t(p[3]) << 24; }
     static uint16_t U16(const uint8_t* p) { return static_cast<uint16_t>(p[0] | p[1] << 8); }
 };
@@ -1812,6 +1829,20 @@ void NavmGeometry(CodeCtx& c) {
             if (m.divisor == 0 && !m.triangles.empty()) report("divisor", "0 with " + std::to_string(m.triangles.size()) + " triangles");
         }
         if (found > 20) c.Report("NVNM", std::to_string(found) + " values", "NVNM: " + std::to_string(found - 20) + " more values like the ones above; " + c.rule->expect);
+    }
+}
+
+// C-NAVM-017: the NVNM decodes with the catalogue and reads to its end.
+void NavmDecodes(CodeCtx& c) {
+    for (size_t k = 0; k < c.rr.subs.size(); ++k) {
+        if (c.rr.sigs[k] != "NVNM") continue;
+        FieldCapture cap;
+        std::string why;
+        if (!c.CaptureAt(k, &cap, &why)) {
+            c.Report("NVNM", std::to_string(c.rr.subs[k].size) + " bytes", "NVNM does not decode (" + (why.empty() ? std::string("it is shorter than its parts need") : why) + "): " + c.rule->expect);
+        } else if (!cap.tail.empty()) {
+            c.Report("NVNM", std::to_string(cap.tail.size()) + " bytes past its end", "NVNM has " + std::to_string(cap.tail.size()) + " byte(s) past what decodes: " + c.rule->expect);
+        }
     }
 }
 
@@ -2050,7 +2081,7 @@ struct CodeRule {
 const CodeRule kCodeRules[] = {
     {"C-NAVM-002", NavmTriangles}, {"C-NAVM-003", NavmTriangles}, {"C-NAVM-005", NavmTriangles}, {"C-NAVM-006", NavmTriangles},
     {"C-NAVM-012", NavmGeometry},  {"C-NAVM-013", NavmGeometry},  {"C-NAVM-014", NavmGeometry},  {"C-NAVM-015", NavmGeometry},
-    {"C-NAVM-016", NavmGeometry},
+    {"C-NAVM-016", NavmGeometry},  {"C-NAVM-017", NavmDecodes},
     {"A-CELL-004", CellXclc},      {"A-CELL-022", Xwcn},          {"A-AVIF-001", AvifCnam},      {"A-COLL-002", CollIntv},
     {"B-IMAD-001", ImadOrder},     {"C-LAND-006", LandVtxt},      {"D-QUST-005", QustAliasUnique}, {"D-QUST-006", QustQsta},
     {"D-QUST-008", QustLogEntries}, {"S-SHARED-105", QustCoct},    {"E-WTHR-005", WthrSize},      {"G-SHARED-002", ChanceSum},

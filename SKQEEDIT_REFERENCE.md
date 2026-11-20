@@ -121,7 +121,9 @@ references are exempt.
 
 A NAVM's NVNM decodes with its vertices as `{x, y, z}` floats, cover triangles and grid cell entries as numbers.
 The three ops change only the floats of the vertices they move, and `set` of `NVNM.vertices[i]` (or its `.x` / `.y`
-/ `.z`) is the same op with the same guards and report (other parts of `vertices` are `bad_op`). Triangles hold
+/ `.z`) is the same op with the same guards and report (other parts of `vertices` are `bad_op`). `set` of `NVNM.triangles[i].v0` / `.v1` / `.v2` and `set NVNM --raw <hex>` go through
+the same guards: an index must name a vertex (`bad_geometry`); a raw subrecord that does not decode, or does not read
+to its end, is `not_decodable`, and one that decodes is judged like a move of the vertices and triangles that differ. Triangles hold
 vertex indices, so a vertex moves for every triangle that uses it; vertices of the navmesh at the same old position
 that no triangle shares by index stay (a warning names them).
 
@@ -134,7 +136,7 @@ Refusals:
 | `bad_value` | a coordinate that is not a finite number a float32 holds (NaN, infinity, 1e39): `set`'s own reading, so "3.4028235e38" is fine |
 | `not_exterior`, `edge_not_open`, `not_border_edge` | `snap-edge-to-cell-border` only: an interior navmesh; an edge with a neighbour or an edge link; an edge that does not face the border (see below) |
 
-Questions (each is passed by `"confirm":["kind"]`, or by `"force":"kind"` / `"force":["kind", ...]`; a bare
+Questions (each is passed by `"confirm":["kind"]`, or by `"force":"kind"` / `"force":["kind", ...]` / `--force kind,kind`; a bare
 `"force":true` passes none, so forcing one never passes another):
 
 | kind | when |
@@ -158,7 +160,7 @@ other navmeshes hold into those triangles: in this plugin, in its masters from `
 the plugins before it; without `--data` the masters are not searched and a warning says so), `door_links`, and `navi`
 (the navmesh's NAVI entry; `neighbours` the navmeshes named above; `neighbour_cells` the cells across a border a
 moved vertex lies on within 8 units, at its old or new position). `check` judges broken geometry with the rules
-C-NAVM-002 to 006 and 012 to 016 (a vertex or edge-link index out of range, a door link triangle out of range, NaN or
+C-NAVM-002 to 006 and 012 to 017 (an NVNM that does not decode, or does not read to its end, is an error: 017; a vertex or edge-link index out of range, a door link triangle out of range, NaN or
 infinite vertices, repeated vertices, the grid's cell count, a missing grid, flat triangles); those the game crashes
 on are errors.
 

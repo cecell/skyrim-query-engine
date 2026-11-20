@@ -218,7 +218,10 @@ public:
     const std::vector<std::string>& LocalizedDamage();
 
     // The folder with the masters' files, for placing a new master by the load order rules (ops may name their own).
-    void SetDataFolder(const std::wstring& dir) { dataDir_ = dir; }
+    void SetDataFolder(const std::wstring& dir) {
+        dataDir_ = dir;
+        navCache_.reset();
+    }
     // A load order (plugin names, first loads first; the five base masters count as first even if absent). New
     // masters that don't depend on one another are then placed in this order. Empty: in the order added.
     void SetLoadOrder(const std::vector<std::string>& names);
@@ -365,6 +368,9 @@ private:
     float version_ = 0;
     bool localized_ = false;
     std::wstring dataDir_;
+    // The portal index of the navmesh geometry ops (ops_navgeom.inc): masters opened once, navmeshes read once.
+    struct NavCache;
+    std::shared_ptr<NavCache> navCache_;
     std::map<std::string, int> loadRank_;  // lower-case name -> position in the load order
     std::map<std::wstring, std::unique_ptr<Document>> sources_;  // plugins copied from
     // duplicate's naming: the editor IDs of a file of the data folder (ASCII-folded -> as stored), by its path (read once).

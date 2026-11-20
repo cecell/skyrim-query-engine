@@ -639,14 +639,14 @@ in `src/edit/ops.h`, with undo, redo and structured results).
 - **Navmesh geometry.** A NAVM's NVNM decodes with `{x, y, z}` vertices. `move-vertex` (`index`, `x`, `y`, `z`),
   `move-edge` (`triangle`, `edge`, `a`, `b`: both end points of a triangle's edge) and `snap-edge-to-cell-border`
   (an open edge of an exterior navmesh onto the nearest cell line) change only the vertices' floats; a vertex moves
-  for every triangle that uses it; `set` of `NVNM.vertices[i]` (or `.x` / `.y` / `.z`) is the same op. They refuse
+  for every triangle that uses it; `set` of `NVNM.vertices[i]` (or `.x` / `.y` / `.z`), of `NVNM.triangles[i].v0..v2` and of the whole `NVNM` by `--raw` is the same op. They refuse
   indices out of range and non-finite values, and ask a question where a move would leave a triangle degenerate
   (also seen from above) or turn it over, take a vertex out of an exterior navmesh's cell, or carry the end of a portal
   edge past its 16-unit tolerance (`confirm` names the question, or `force` names it: `"force":"too_far"`; a bare
   `force` passes none). `snap-edge-to-cell-border` only takes an open edge that faces the border. The result's
   `stale` lists the derived data now out of date (triangle grid, edge links and door links on the moved vertices,
   portals other navmeshes hold into those triangles, the neighbour cells of a border, the NAVI entry); nothing is
-  rebuilt. `check` has rules for broken geometry (C-NAVM-002..006, 012..016).
+  rebuilt. `check` has rules for broken geometry (C-NAVM-002..006, 012..017).
 - **`move-ref`** moves a placed reference to another cell: one named (`"cell"`), or the one holding a new position
   (`"position":[x,y,z]`, in the reference's world or `"world"`). FormID and fields stay, block and sub-block groups
   are made, emptied ones go; a master's cell is copied first. A persistent reference in a world stays in the

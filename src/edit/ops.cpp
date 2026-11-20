@@ -584,6 +584,37 @@ void Editor::ShareBaseMasters(bool on) {
     if (!on) g_sharedDocs.clear();
 }
 
+// The portal index of the navmesh geometry ops: for each navmesh of a file its links (one row per linked edge), read once.
+struct NavLinkRow {
+    uint32_t tri = 0, edge = 0, slot = 0, type = 0, targetTri = 0;
+    std::string target;  // the target navmesh, "owner.esm:xxxxxx" in lower case
+};
+struct NavRec {
+    std::string key, display;
+    bool deleted = false, decoded = false;
+    bool known = false;  // the cell's grid position is known (exterior)
+    int32_t gx = 0, gy = 0;
+    bool hasParent = false;
+    std::string parentKey;
+    std::vector<NavLinkRow> rows;
+};
+struct NavFile {
+    std::string name, error;
+    std::unique_ptr<Plugin> plugin;
+    std::vector<const Record*> recs;
+    std::vector<NavRec> info;
+    bool gridRead = false;
+};
+struct Editor::NavCache {
+    std::map<std::string, std::shared_ptr<NavFile>> files;
+    struct Own {
+        NodePtr keep;
+        NavRec rec;
+    };
+    std::map<const Node*, Own> own;
+    uint64_t filesOpened = 0, recordsRead = 0;
+};
+
 struct Editor::Impl {
     Editor& e;
     Document& doc;
@@ -3372,6 +3403,19 @@ struct Editor::Impl {
         if (!ParseFieldPath(fieldText, &fp)) return Fail("bad_field", "cannot read field path " + fieldText);
         // A navmesh vertex goes through the geometry ops' code: the same guards, the same stale report.
         if (rt == "NAVM" && SigIs(fp.sig, "NVNM") && fp.inner.rfind("vertices", 0) == 0) return OpSetNavVertex(op, fp.inner);
+        if (rt == "NAVM" && SigIs(fp.sig, "NVNM") && (fp.inner == "triangles" || fp.inner.rfind("triangles[", 0) == 0)) {
+            // A triangle's vertex indices (and a whole triangle or list, which holds them): the geometry guards. Its other
+            // members are plain values.
+            const bool member = fp.inner.find("].") != std::string::npos;
+            const bool corner = member && (fp.inner.compare(fp.inner.size() - 3, 3, ".v0") == 0 || fp.inner.compare(fp.inner.size() - 3, 3, ".v1") == 0 || fp.inner.compare(fp.inner.size() - 3, 3, ".v2") == 0);
+            if (!member || corner) return OpSetNavTriangle(op, fp.inner);
+        }
+        if (rt == "NAVM" && SigIs(fp.sig, "NVNM") && fp.inner.empty() && op.Find("raw")) {
+            // The whole subrecord by its bytes: refused when it does not decode, judged as the geometry ops judge a move.
+            Bytes rawBytes;
+            if (!SubBytesFrom(rt, fp.sig, op, &rawBytes)) return false;
+            return OpSetNavRaw(op, rawBytes);
+        }
         std::vector<size_t> occ;
         for (size_t i = 0; i < b.subs.size(); ++i)
             if (b.subs[i].sig == fp.sig) occ.push_back(i);
@@ -11604,18 +11648,20 @@ const char* OpHelp() {
       Counts stay; the same place is "unchanged".
 )" R"(  Navmesh geometry (NAVM NVNM; the vertices are {x, y, z} floats). Only the moved vertices' floats change. A triangle holds
   vertex indices, so a vertex moves for every triangle that uses it (a vertex another navmesh or an unshared copy holds
-  at the same place stays: a warning names it). set of NVNM.vertices[i] (or .x / .y / .z) is the same op: the same guards
-  and report (other parts of vertices: bad_op). Refusals: bad_index (vertex, triangle or edge out of range), bad_geometry
+  at the same place stays: a warning names it). set of NVNM.vertices[i] (or .x / .y / .z), of NVNM.triangles[i].v0 / v1
+  / v2 (the index must name a vertex: bad_geometry) and of the whole NVNM by raw bytes is the same op: the same guards
+  and report (a raw NVNM that does not decode, or does not read to its end, is not_decodable; other parts of vertices
+  and triangles: bad_op). Refusals: bad_index (vertex, triangle or edge out of range), bad_geometry
   (a triangle that uses the vertices names one the navmesh lacks), bad_value (NaN, infinity, past float32; the numbers
-  set reads). Questions, each passed by "confirm" naming it or by "force" naming it ("force":"too_far", or a list; a
-  bare "force":true passes none): degenerate_triangle (a sound triangle would repeat a point, lie on a line, or have
+  set reads). Questions, each passed by "confirm" naming it or by "force" naming it ("force":"too_far", a list, or a
+  comma list "too_far,portal_break"; a bare "force":true passes none): degenerate_triangle (a sound triangle would repeat a point, lie on a line, or have
   no area seen from above), folded_triangle (a triangle would turn over), cell_crossing (an exterior navmesh's vertex
   would go out of its cell, the border inside, or farther out than it was), portal_break (the end of a type 0 edge link
   moves more than 16 units across or 64 up), too_far (snap). The result's "stale" says what the move left out of date,
   and none of it is rebuilt: the triangle grid (bounds and cells), the edge links and door links on triangles that use
   a moved vertex, "incoming_links" (portals other navmeshes hold into those triangles: this plugin, its masters and,
   with --load-order, the plugins before it, from --data; without --data the masters are not searched, a warning says
-  so), the navmesh's NAVI entry (its position average, links and island bounds; "neighbours" the navmeshes named above;
+  so; the files and navmeshes read are kept for the session, so a batch reads them once), the navmesh's NAVI entry (its position average, links and island bounds; "neighbours" the navmeshes named above;
   "neighbour_cells" the cells across a border a vertex lies on within 8 units, before or after).
 )" R"(  {"op":"move-vertex","form":F,"index":i,"x":X,"y":Y,"z":Z}
   {"op":"move-edge","form":F,"triangle":t,"edge":e,"a":{"x":..,"y":..,"z":..},"b":{"x":..,"y":..,"z":..}}

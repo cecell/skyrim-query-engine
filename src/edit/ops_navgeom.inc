@@ -34,7 +34,18 @@
         if (!f || f->kind() == Value::Kind::Bool) return true;
         std::vector<std::string> names;
         if (f->IsString()) {
-            names.push_back(f->AsString());
+            // A comma list, as confirm takes one.
+            const std::string& s = f->AsString();
+            size_t pos = 0;
+            while (pos <= s.size()) {
+                size_t q = s.find(',', pos);
+                if (q == std::string::npos) q = s.size();
+                std::string k = s.substr(pos, q - pos);
+                while (!k.empty() && k.front() == ' ') k.erase(0, 1);
+                while (!k.empty() && k.back() == ' ') k.pop_back();
+                if (!k.empty()) names.push_back(k);
+                pos = q + 1;
+            }
         } else if (f->kind() == Value::Kind::List) {
             for (const Value& i : f->Items()) {
                 if (!i.IsString()) return Fail("bad_op", "force names the questions it passes, as strings");
@@ -88,16 +99,7 @@
         if (!t->trace.decoded) return Fail("not_decodable", t->formText + ": the NVNM does not fit its pattern (" + t->trace.failure + ")");
         std::string why;
         if (!NavMeshFromValue(t->trace.value, &t->mesh, &why)) return Fail("not_decodable", t->formText + ": " + why);
-        // The FormIDs the links hold, as this plugin stores them: read from their own four bytes.
-        const SubView& sv = t->b.subs[t->sub];
-        for (const TraceLeaf& l : t->trace.leaves) {
-            unsigned n = 0;
-            if (!l.pattern || l.size != 4 || l.offset + 4 > sv.size) continue;
-            if (std::sscanf(l.path.c_str(), "edge_links[%u].navmesh", &n) == 1 && n < t->mesh.edgeLinks.size() && l.path.find(".navmesh") != std::string::npos)
-                t->mesh.edgeLinks[n].navmesh = U32(sv.data + l.offset);
-            else if (std::sscanf(l.path.c_str(), "door_links[%u].door_ref", &n) == 1 && n < t->mesh.doorLinks.size() && l.path.find(".door_ref") != std::string::npos)
-                t->mesh.doorLinks[n].door = U32(sv.data + l.offset);
-        }
+        NavFixIds(&t->mesh, t->trace, t->b.subs[t->sub]);
         return true;
     }
 
@@ -185,62 +187,177 @@
         return s;
     }
 
-    // Every navmesh of `p` (a plugin as a Plugin reads it) with an edge link whose target is `targetKey` at one of
-    // `triangles`, by link order. Only navmeshes in the cell or an orthogonal neighbour are read (an interior one: the
-    // same cell); `ours` is the cell of the moved navmesh (exterior grid, or the parent cell's key; unknown: all).
-    void NavScanFile(const Plugin& p, const std::string& targetKey, const std::set<size_t>& triangles, const NavMesh& mesh, const std::string& ourCell,
-                     std::map<std::string, std::vector<NavIncoming>>* found) {
-        std::map<uint32_t, std::pair<int32_t, int32_t>> grid;
-        if (mesh.exterior) {
-            Plugin::SigFilter wantXclc = [](const std::string& s) { return s == "XCLC"; };
-            for (const Record* c : p.OfType("CELL")) {
-                for (const Field& f : p.Fields(*c, nullptr, &wantXclc)) {
-                    int64_t x, y;
-                    if (f.sig == "XCLC" && f.value.Find("x") && f.value.Find("y") && f.value.Find("x")->ToInt(&x) && f.value.Find("y")->ToInt(&y))
-                        grid[c->formId] = {static_cast<int32_t>(x), static_cast<int32_t>(y)};
+    // The FormIDs the links hold, as this plugin stores them: read from their own four bytes.
+    static void NavFixIds(NavMesh* mesh, const SubTrace& trace, const SubView& sv) {
+        for (const TraceLeaf& l : trace.leaves) {
+            unsigned n = 0;
+            if (!l.pattern || l.size != 4 || l.offset + 4 > sv.size) continue;
+            if (std::sscanf(l.path.c_str(), "edge_links[%u].navmesh", &n) == 1 && n < mesh->edgeLinks.size() && l.path.find(".navmesh") != std::string::npos)
+                mesh->edgeLinks[n].navmesh = U32(sv.data + l.offset);
+            else if (std::sscanf(l.path.c_str(), "door_links[%u].door_ref", &n) == 1 && n < mesh->doorLinks.size() && l.path.find(".door_ref") != std::string::npos)
+                mesh->doorLinks[n].door = U32(sv.data + l.offset);
+        }
+    }
+
+    Editor::NavCache& NavIndex() {
+        if (!e.navCache_) e.navCache_ = std::make_shared<Editor::NavCache>();
+        return *e.navCache_;
+    }
+
+    // One navmesh of the edited plugin, read quietly (nothing in res changes), by its node: the node of a navmesh an op
+    // changes is a new one, so it is read again; the others keep what was read.
+    NavRec& NavOwnRec(Editor::NavCache& cache, const NodePtr& np) {
+        auto it = cache.own.find(np.get());
+        if (it != cache.own.end()) return it->second.rec;
+        Editor::NavCache::Own o;
+        o.keep = np;
+        const Node& node = *np;
+        o.rec.key = LowerKey(FormKey(node.formId()));
+        o.rec.deleted = (node.flags() & 0x20) != 0;
+        o.rec.decoded = true;
+        if (!o.rec.deleted) {
+            Bytes scratch;
+            const uint8_t* body;
+            size_t size;
+            if (Document::PlainBody(node, &scratch, &body, &size)) {
+                ParsedBody pb = ParseBody(body, size);
+                size_t sub = SIZE_MAX;
+                for (size_t i = 0; i < pb.subs.size(); ++i)
+                    if (SigIs(pb.subs[i].sig, "NVNM")) {
+                        sub = i;
+                        break;
+                    }
+                if (pb.issue == BodyIssue::None && sub != SIZE_MAX) {
+                    std::vector<SubTrace> traces = TraceSubs("NAVM", node.formVersion(), e.localized_, pb.subs, cat);
+                    NavMesh m;
+                    if (traces[sub].decoded && NavMeshFromValue(traces[sub].value, &m, nullptr)) {
+                        NavFixIds(&m, traces[sub], pb.subs[sub]);
+                        o.rec.known = m.exterior;
+                        o.rec.gx = m.gridX, o.rec.gy = m.gridY;
+                        for (size_t ti = 0; ti < m.triangles.size(); ++ti) {
+                            const NavTriangle& tr = m.triangles[ti];
+                            for (int k = 0; k < 3; ++k) {
+                                if (!tr.EdgeIsLink(k) || tr.slot[k] >= m.edgeLinks.size()) continue;
+                                const NavEdgeLink& l = m.edgeLinks[tr.slot[k]];
+                                o.rec.rows.push_back({static_cast<uint32_t>(ti), static_cast<uint32_t>(k), tr.slot[k], l.type, l.triangle, LowerKey(FormKey(l.navmesh))});
+                            }
+                        }
+                    }
                 }
             }
         }
-        Plugin::SigFilter wantNvnm = [](const std::string& s) { return s == "NVNM"; };
-        for (const Record* r : p.OfType("NAVM")) {
-            if (r->flags & 0x20) continue;
-            const std::string key = p.FormKey(r->formId);
-            // Replaces what an earlier file said of this navmesh (a later copy wins).
-            (*found)[LowerKey(key)].clear();
-            if (r->parent) {
-                if (mesh.exterior) {
-                    auto g = grid.find(r->parent);
-                    if (g != grid.end() && (std::abs(g->second.first - mesh.gridX) > 1 || std::abs(g->second.second - mesh.gridY) > 1)) continue;
-                } else if (!ourCell.empty() && LowerKey(p.FormKey(r->parent)) != ourCell) {
-                    continue;
-                }
+        return cache.own.emplace(np.get(), std::move(o)).first->second.rec;
+    }
+
+    void NavCollectOwn(const Node& n, uint32_t cell, std::vector<std::pair<NodePtr, uint32_t>>* out) {
+        for (const auto& c : n.children) {
+            if (c->isGroup) {
+                const uint32_t gt = c->groupType();
+                NavCollectOwn(*c, (gt == 6 || gt == 8 || gt == 9 || gt == 10) ? c->groupLabel() : cell, out);
+            } else if (TypeOf(*c) == "NAVM") {
+                out->push_back({c, cell});
             }
-            for (const Field& f : p.Fields(*r, nullptr, &wantNvnm)) {
-                if (f.sig != "NVNM" || f.value.kind() != Value::Kind::Map) continue;
-                const Value* tris = f.value.Find("triangles");
-                const Value* links = f.value.Find("edge_links");
-                if (!tris || !links || tris->kind() != Value::Kind::List || links->kind() != Value::Kind::List) continue;
-                for (size_t ti = 0; ti < tris->Items().size(); ++ti) {
-                    const Value& tr = tris->Items()[ti];
-                    int64_t flags = 0;
-                    if (const Value* fl = tr.Find("flags")) fl->ToInt(&flags);
-                    const char* ns[3] = {"n01", "n12", "n20"};
-                    for (int e = 0; e < 3; ++e) {
-                        int64_t slot;
-                        if (!((flags >> e) & 1) || !tr.Find(ns[e]) || !tr.Find(ns[e])->ToInt(&slot)) continue;
-                        if (slot < 0 || static_cast<size_t>(slot) >= links->Items().size()) continue;
-                        const Value& l = links->Items()[static_cast<size_t>(slot)];
-                        const Value* nm = l.Find("navmesh");
-                        int64_t target = 0, type = 0;
-                        if (!nm || !nm->IsString() || LowerKey(nm->AsString()) != targetKey) continue;
-                        if (!l.Find("triangle") || !l.Find("triangle")->ToInt(&target) || !triangles.count(static_cast<size_t>(target))) continue;
-                        if (const Value* ty = l.Find("type")) ty->ToInt(&type);
-                        NavIncoming in;
-                        in.navmesh = key, in.file = p.name();
-                        in.triangle = static_cast<uint32_t>(ti), in.edge = static_cast<uint32_t>(e), in.link = static_cast<uint32_t>(slot);
-                        in.type = static_cast<uint32_t>(type), in.target = static_cast<uint32_t>(target);
-                        (*found)[LowerKey(key)].push_back(in);
-                    }
+        }
+    }
+
+    // Whether a navmesh in `r`'s place can hold a portal into ours: the same cell or an orthogonal neighbour (a grid
+    // not known, or no cell: yes).
+    static bool NavNear(const NavMesh& ours, const std::string& ourCell, const NavRec& r) {
+        if (ours.exterior) return !r.known || (std::abs(r.gx - ours.gridX) <= 1 && std::abs(r.gy - ours.gridY) <= 1);
+        return !r.hasParent || ourCell.empty() || r.parentKey == ourCell;
+    }
+
+    static void NavMatch(const NavRec& r, const std::string& fileName, const std::string& display, const std::string& targetKey, const std::set<size_t>& triangles,
+                         std::map<std::string, std::vector<NavIncoming>>* found) {
+        for (const NavLinkRow& row : r.rows) {
+            if (row.target != targetKey || !triangles.count(row.targetTri)) continue;
+            NavIncoming in;
+            in.navmesh = display, in.file = fileName;
+            in.triangle = row.tri, in.edge = row.edge, in.link = row.slot, in.type = row.type, in.target = row.targetTri;
+            (*found)[r.key].push_back(in);
+        }
+    }
+
+    // A master (or load order) file, opened once for the session: its navmeshes' cells, and each navmesh's links read
+    // the first time one is a candidate.
+    NavFile* NavOpenFile(Editor::NavCache& cache, const std::string& name) {
+        const std::string low = LowerKey(name);
+        auto it = cache.files.find(low);
+        if (it != cache.files.end()) return it->second.get();
+        auto f = std::make_shared<NavFile>();
+        f->name = name;
+        const std::wstring p = e.dataDir_ + L"\\" + WidenUtf8(name);
+        if (GetFileAttributesW(p.c_str()) == INVALID_FILE_ATTRIBUTES) {
+            f->error = "was not found in the data folder";
+        } else {
+            std::string err;
+            f->plugin = Plugin::Open(p, cat, &err);
+            if (!f->plugin) f->error = "could not be read (" + err + ")";
+            ++cache.filesOpened;
+        }
+        if (f->plugin) {
+            for (const Record* r : f->plugin->OfType("NAVM")) {
+                NavRec rec;
+                rec.display = f->plugin->FormKey(r->formId);
+                rec.key = LowerKey(rec.display);
+                rec.deleted = (r->flags & 0x20) != 0;
+                rec.hasParent = r->parent != 0;
+                if (r->parent) rec.parentKey = LowerKey(f->plugin->FormKey(r->parent));
+                f->recs.push_back(r);
+                f->info.push_back(std::move(rec));
+            }
+        }
+        cache.files[low] = f;
+        return f.get();
+    }
+
+    void NavReadGrid(NavFile& f) {
+        if (f.gridRead || !f.plugin) return;
+        f.gridRead = true;
+        std::map<uint32_t, std::pair<int32_t, int32_t>> grid;
+        Plugin::SigFilter wantXclc = [](const std::string& s) { return s == "XCLC"; };
+        for (const Record* c : f.plugin->OfType("CELL")) {
+            for (const Field& fd : f.plugin->Fields(*c, nullptr, &wantXclc)) {
+                int64_t x, y;
+                if (fd.sig == "XCLC" && fd.value.Find("x") && fd.value.Find("y") && fd.value.Find("x")->ToInt(&x) && fd.value.Find("y")->ToInt(&y))
+                    grid[c->formId] = {static_cast<int32_t>(x), static_cast<int32_t>(y)};
+            }
+        }
+        for (size_t i = 0; i < f.recs.size(); ++i) {
+            auto g = grid.find(f.recs[i]->parent);
+            if (g == grid.end()) continue;
+            f.info[i].known = true;
+            f.info[i].gx = g->second.first, f.info[i].gy = g->second.second;
+        }
+    }
+
+    // The links of one master navmesh, read once.
+    void NavReadLinks(Editor::NavCache& cache, NavFile& f, size_t i) {
+        NavRec& rec = f.info[i];
+        if (rec.decoded) return;
+        rec.decoded = true;
+        ++cache.recordsRead;
+        Plugin::SigFilter wantNvnm = [](const std::string& s) { return s == "NVNM"; };
+        for (const Field& fd : f.plugin->Fields(*f.recs[i], nullptr, &wantNvnm)) {
+            if (fd.sig != "NVNM" || fd.value.kind() != Value::Kind::Map) continue;
+            const Value* tris = fd.value.Find("triangles");
+            const Value* links = fd.value.Find("edge_links");
+            if (!tris || !links || tris->kind() != Value::Kind::List || links->kind() != Value::Kind::List) continue;
+            for (size_t ti = 0; ti < tris->Items().size(); ++ti) {
+                const Value& tr = tris->Items()[ti];
+                int64_t flags = 0;
+                if (const Value* fl = tr.Find("flags")) fl->ToInt(&flags);
+                const char* ns[3] = {"n01", "n12", "n20"};
+                for (int k = 0; k < 3; ++k) {
+                    int64_t slot;
+                    if (!((flags >> k) & 1) || !tr.Find(ns[k]) || !tr.Find(ns[k])->ToInt(&slot)) continue;
+                    if (slot < 0 || static_cast<size_t>(slot) >= links->Items().size()) continue;
+                    const Value& l = links->Items()[static_cast<size_t>(slot)];
+                    const Value* nm = l.Find("navmesh");
+                    int64_t target = 0, type = 0;
+                    if (!nm || !nm->IsString() || !l.Find("triangle") || !l.Find("triangle")->ToInt(&target)) continue;
+                    if (const Value* ty = l.Find("type")) ty->ToInt(&type);
+                    rec.rows.push_back({static_cast<uint32_t>(ti), static_cast<uint32_t>(k), static_cast<uint32_t>(slot), static_cast<uint32_t>(type), static_cast<uint32_t>(target), LowerKey(nm->AsString())});
                 }
             }
         }
@@ -275,10 +392,14 @@
         return out;
     }
 
-    // Everything that holds a portal into a triangle of the moved navmesh: this plugin as it stands, then the masters
-    // (and load order) in order, a later copy of a navmesh replacing an earlier one.
+    // Everything that holds a portal into a triangle of the moved navmesh: the masters (and load order) in order, then
+    // this plugin as it stands; a later copy of a navmesh replaces an earlier one, a deleted one clears it. The files
+    // and the navmeshes read are kept for the session (the masters do not change under it); the edited plugin's
+    // navmeshes are kept by node, so an op that changes one makes the next read that one again.
     std::vector<NavIncoming> NavFindIncoming(const NavTarget& t, const std::vector<size_t>& touched) {
         std::vector<NavIncoming> out;
+        Editor::NavCache& cache = NavIndex();
+        const uint64_t opened0 = cache.filesOpened, read0 = cache.recordsRead;
         const std::string targetKey = LowerKey(FormKey(t.stored));
         std::set<size_t> tris(touched.begin(), touched.end());
         std::string ourCell;
@@ -287,47 +408,138 @@
             if (CellOfChild(t.path, &cell)) ourCell = LowerKey(FormKey(doc.At(cell)->formId()));
         }
         std::map<std::string, std::vector<NavIncoming>> found;
-        const std::string own = LowerKey(FormKey(t.stored));
-        std::string err;
-        bool searchedMasters = true;
-        if (!e.masters_.empty() && e.dataDir_.empty()) searchedMasters = false;
-        if (searchedMasters) {
-            for (const std::string& name : NavSearchFiles()) {
-                const std::wstring p = e.dataDir_ + L"\\" + WidenUtf8(name);
-                if (GetFileAttributesW(p.c_str()) == INVALID_FILE_ATTRIBUTES) {
-                    Warn("portals into these triangles: " + name + " was not found in the data folder, so its navmeshes were not searched");
-                    continue;
-                }
-                auto plugin = Plugin::Open(p, cat, &err);
-                if (!plugin) {
-                    Warn("portals into these triangles: " + name + " could not be read (" + err + ")");
-                    continue;
-                }
-                NavScanFile(*plugin, targetKey, tris, t.mesh, ourCell, &found);
-            }
-        } else {
+        if (!e.masters_.empty() && e.dataDir_.empty()) {
             Warn("the masters' navmeshes were not searched for portals into these triangles (give --data)");
+        } else if (!e.masters_.empty() || !e.loadRank_.empty()) {
+            for (const std::string& name : NavSearchFiles()) {
+                NavFile* f = NavOpenFile(cache, name);
+                if (!f->plugin) {
+                    Warn("portals into these triangles: " + name + " " + f->error + ", so its navmeshes were not searched");
+                    continue;
+                }
+                if (t.mesh.exterior) NavReadGrid(*f);
+                for (size_t i = 0; i < f->recs.size(); ++i) {
+                    NavRec& r = f->info[i];
+                    found[r.key].clear();  // a later copy replaces an earlier one (a deleted one clears it)
+                    if (r.deleted || !NavNear(t.mesh, ourCell, r)) continue;
+                    NavReadLinks(cache, *f, i);
+                    NavMatch(r, f->name, r.display, targetKey, tris, &found);
+                }
+            }
         }
         // This plugin last, as it is now.
-        Bytes bytes;
-        if (doc.Serialize(&bytes)) {
-            auto plugin = Plugin::FromMemory(bytes.data(), bytes.size(), doc.name(), cat, &err);
-            if (plugin) NavScanFile(*plugin, targetKey, tris, t.mesh, ourCell, &found);
+        std::vector<std::pair<NodePtr, uint32_t>> own;
+        NavCollectOwn(doc.root(), 0, &own);
+        std::set<const Node*> live;
+        for (const auto& [np, cell] : own) {
+            live.insert(np.get());
+            NavRec& r = NavOwnRec(cache, np);
+            found[r.key].clear();
+            if (r.deleted) continue;
+            r.hasParent = cell != 0;
+            r.parentKey = cell ? LowerKey(FormKey(cell)) : std::string();
+            if (!NavNear(t.mesh, ourCell, r)) continue;
+            NavMatch(r, doc.name(), FormKey(np->formId()), targetKey, tris, &found);
         }
+        if (cache.own.size() > live.size() * 2 + 64) {
+            for (auto it = cache.own.begin(); it != cache.own.end();) it = live.count(it->first) ? std::next(it) : cache.own.erase(it);
+        }
+        const std::string own1 = targetKey;
         for (auto& [key, list] : found) {
-            if (key == own) continue;  // the navmesh's own links are in edge_links
+            if (key == own1) continue;  // the navmesh's own links are in edge_links
             for (NavIncoming& in : list) out.push_back(in);
         }
+        if (cache.filesOpened > opened0) res.counts["portal_index_files_opened"] = cache.filesOpened - opened0;
+        if (cache.recordsRead > read0) res.counts["portal_index_navmeshes_read"] = cache.recordsRead - read0;
         return out;
     }
 
-    // Moves the vertices to the positions in `to` (index -> new position). The rules, in this order:
-    //  - every triangle that uses a moved vertex names vertices the navmesh has (bad_geometry);
+    // The rules a change of geometry is judged by. `after` is the navmesh as it will be (t.mesh is as it is);
+    // `moved` the vertices whose position changed or that are new; `touched` the triangles to judge (those that use a
+    // moved vertex, or that changed):
     //  - no triangle that was sound becomes degenerate (a repeated point, three points on one line, or no area seen
     //    from above): the degenerate_triangle question; none turns over: folded_triangle;
     //  - an exterior navmesh's vertices stay in their cell, the border included, or no farther out than they were:
     //    cell_crossing;
     //  - the end of a portal edge (an edge link of type 0) moves no more than 16 units across, 64 up: portal_break.
+    bool NavJudge(NavTarget& t, const NavMesh& after, const std::set<uint32_t>& moved, const std::vector<size_t>& touched) {
+        const NavMesh& m = t.mesh;
+        const std::string& at = t.formText;
+        auto badTri = [](const NavMesh& mm, const NavTriangle& tr) {
+            for (uint32_t v : tr.v)
+                if (v >= mm.vertices.size()) return false;  // can't be judged
+            if (tr.v[0] == tr.v[1] || tr.v[1] == tr.v[2] || tr.v[0] == tr.v[2]) return true;
+            const NavVertex& a = mm.vertices[tr.v[0]];
+            const NavVertex& b = mm.vertices[tr.v[1]];
+            const NavVertex& c = mm.vertices[tr.v[2]];
+            return NavFlat(a, b, c) || NavPlanFlat(a, b, c);
+        };
+        auto windOf = [](const NavMesh& mm, const NavTriangle& tr) {
+            for (uint32_t v : tr.v)
+                if (v >= mm.vertices.size()) return 0;
+            return NavWinding(mm.vertices[tr.v[0]], mm.vertices[tr.v[1]], mm.vertices[tr.v[2]]);
+        };
+        std::string flat, folded;
+        size_t flatCount = 0, foldCount = 0;
+        for (size_t ti : touched) {
+            const NavTriangle& now = after.triangles[ti];
+            const bool had = ti < m.triangles.size();
+            const bool badAfter = badTri(after, now), badBefore = had && badTri(m, m.triangles[ti]);
+            if (badAfter && !badBefore) {
+                if (++flatCount <= 5) flat += (flat.empty() ? "" : ", ") + std::to_string(ti);
+            } else if (had && !badAfter && !badBefore) {
+                const int w0 = windOf(m, m.triangles[ti]), w1 = windOf(after, now);
+                if (w0 != 0 && w1 != 0 && w0 != w1 && ++foldCount <= 5) folded += (folded.empty() ? "" : ", ") + std::to_string(ti);
+            }
+        }
+        if (flatCount &&
+            !NavAsk("degenerate_triangle", at + ": " + std::to_string(flatCount) + " triangle(s) would be degenerate (a repeated point, three points on one line, or no area seen from above): " + flat +
+                                               (flatCount > 5 ? ", ..." : "")))
+            return false;
+        if (foldCount &&
+            !NavAsk("folded_triangle", at + ": " + std::to_string(foldCount) + " triangle(s) would turn over (their points run the other way round): " + folded + (foldCount > 5 ? ", ..." : "")))
+            return false;
+        // The cell: out of it, or farther out than before.
+        if (m.exterior) {
+            double xl, xh, yl, yh;
+            NavCellRange(m, &xl, &xh, &yl, &yh);
+            for (uint32_t i : moved) {
+                const NavVertex& p = after.vertices[i];
+                const double now = NavOutside(m, p), was = i < m.vertices.size() ? NavOutside(m, m.vertices[i]) : 0.0;
+                if (now == 0 || now <= was) continue;
+                char b[256];
+                snprintf(b, sizeof(b), "vertex %u moves to %s, outside the navmesh's cell (%d, %d) which covers x %g to %g and y %g to %g", i, NavText(p).c_str(), m.gridX, m.gridY, xl, xh, yl, yh);
+                if (!NavAsk("cell_crossing", at + ": " + b)) return false;
+            }
+        }
+        // Portals: the ends of an edge link of type 0 lie where the neighbour's edge meets them, within 16 across and 64 up.
+        std::string broken;
+        size_t n = 0;
+        for (size_t ti : touched) {
+            const NavTriangle& tr = after.triangles[ti];
+            for (int k = 0; k < 3; ++k) {
+                if (!tr.EdgeIsLink(k) || tr.slot[k] >= after.edgeLinks.size() || after.edgeLinks[tr.slot[k]].type != 0) continue;
+                for (uint32_t v : {tr.v[k], tr.v[(k + 1) % 3]}) {
+                    if (!moved.count(v) || v >= m.vertices.size() || v >= after.vertices.size()) continue;
+                    const NavVertex& o = m.vertices[v];
+                    const NavVertex& p = after.vertices[v];
+                    const double dxy = std::hypot(static_cast<double>(p.x) - o.x, static_cast<double>(p.y) - o.y), dz = std::fabs(static_cast<double>(p.z) - o.z);
+                    if (dxy <= 16 && dz <= 64) continue;
+                    if (++n <= 5) {
+                        char b[200];
+                        snprintf(b, sizeof(b), "%striangle %zu edge %d (vertex %u moves %g across, %g up)", broken.empty() ? "" : "; ", ti, k, v, dxy, dz);
+                        broken += b;
+                    }
+                }
+            }
+        }
+        if (n && !NavAsk("portal_break", at + ": the portal(s) on " + broken + (n > 5 ? "; ..." : "") +
+                                             " would no longer meet the neighbour's edge (the ends must lie within 16 units across and 64 up)"))
+            return false;
+        return true;
+    }
+
+    // Moves the vertices to the positions in `to` (index -> new position), judged by NavJudge.
     bool NavMove(const std::string& opName, NavTarget& t, const std::map<uint32_t, NavVertex>& to) {
         NavMesh& m = t.mesh;
         const std::string label = opName;
@@ -349,76 +561,9 @@
                                                     std::to_string(m.vertices.size()) + ": the geometry is broken and a vertex it uses can't be moved safely");
             }
         }
-        auto at = [&](uint32_t i, bool after) -> NavVertex {
-            if (after && moved.count(i)) return to.at(i);
-            return m.vertices[i];
-        };
-        // Degenerate and folded triangles that were not before.
-        std::string flat, folded;
-        size_t flatCount = 0, foldCount = 0;
-        for (size_t ti : touched) {
-            const NavTriangle& tr = m.triangles[ti];
-            auto bad = [&](bool after) {
-                const NavVertex a = at(tr.v[0], after), b = at(tr.v[1], after), c = at(tr.v[2], after);
-                return tr.v[0] == tr.v[1] || tr.v[1] == tr.v[2] || tr.v[0] == tr.v[2] || NavFlat(a, b, c) || NavPlanFlat(a, b, c);
-            };
-            const bool badAfter = bad(true), badBefore = bad(false);
-            if (badAfter && !badBefore) {
-                if (++flatCount <= 5) flat += (flat.empty() ? "" : ", ") + std::to_string(ti);
-            } else if (!badAfter && !badBefore) {
-                const int w0 = NavWinding(at(tr.v[0], false), at(tr.v[1], false), at(tr.v[2], false));
-                const int w1 = NavWinding(at(tr.v[0], true), at(tr.v[1], true), at(tr.v[2], true));
-                if (w0 != 0 && w1 != 0 && w0 != w1 && ++foldCount <= 5) folded += (folded.empty() ? "" : ", ") + std::to_string(ti);
-            }
-        }
-        if (flatCount &&
-            !NavAsk("degenerate_triangle", t.formText + ": " + std::to_string(flatCount) + " triangle(s) would be degenerate (a repeated point, three points on one line, or no area seen from above): " + flat +
-                                               (flatCount > 5 ? ", ..." : "")))
-            return false;
-        if (foldCount &&
-            !NavAsk("folded_triangle", t.formText + ": " + std::to_string(foldCount) + " triangle(s) would turn over (their points run the other way round): " + folded +
-                                           (foldCount > 5 ? ", ..." : "")))
-            return false;
-        // The cell: out of it, or farther out than before.
-        if (m.exterior) {
-            double xl, xh, yl, yh;
-            NavCellRange(m, &xl, &xh, &yl, &yh);
-            for (uint32_t i : moved) {
-                const NavVertex& p = to.at(i);
-                const double now = NavOutside(m, p), was = NavOutside(m, m.vertices[i]);
-                if (now == 0 || now <= was) continue;
-                char b[256];
-                snprintf(b, sizeof(b), "vertex %u moves to %s, outside the navmesh's cell (%d, %d) which covers x %g to %g and y %g to %g", i, NavText(p).c_str(),
-                         m.gridX, m.gridY, xl, xh, yl, yh);
-                if (!NavAsk("cell_crossing", t.formText + ": " + b)) return false;
-            }
-        }
-        // Portals: the ends of an edge link of type 0 lie where the neighbour's edge meets them, within 16 across and 64 up.
-        {
-            std::string broken;
-            size_t n = 0;
-            for (size_t ti : touched) {
-                const NavTriangle& tr = m.triangles[ti];
-                for (int e = 0; e < 3; ++e) {
-                    if (!tr.EdgeIsLink(e) || tr.slot[e] >= m.edgeLinks.size() || m.edgeLinks[tr.slot[e]].type != 0) continue;
-                    for (uint32_t v : {tr.v[e], tr.v[(e + 1) % 3]}) {
-                        if (!moved.count(v)) continue;
-                        const NavVertex& o = m.vertices[v];
-                        const NavVertex& p = to.at(v);
-                        const double dxy = std::hypot(static_cast<double>(p.x) - o.x, static_cast<double>(p.y) - o.y), dz = std::fabs(static_cast<double>(p.z) - o.z);
-                        if (dxy <= 16 && dz <= 64) continue;
-                        if (++n <= 5) {
-                            char b[200];
-                            snprintf(b, sizeof(b), "%striangle %zu edge %d (vertex %u moves %g across, %g up)", broken.empty() ? "" : "; ", ti, e, v, dxy, dz);
-                            broken += b;
-                        }
-                    }
-                }
-            }
-            if (n && !NavAsk("portal_break", t.formText + ": the portal(s) on " + broken + (n > 5 ? "; ..." : "") +
-                                                 " would no longer meet the neighbour's edge (the ends must lie within 16 units across and 64 up)"))
-                return false;
-        }
+        NavMesh after = m;
+        for (uint32_t i : moved) after.vertices[i] = to.at(i);
+        if (!NavJudge(t, after, moved, touched)) return false;
         // Soft findings.
         for (uint32_t i : moved) {
             std::string same;
@@ -446,10 +591,109 @@
         t.b.Replace(t.sub, std::move(data));
         PutRecord(t.path, WithBody(node, t.b));
         for (uint32_t i : moved) Changed(t.formText, label.c_str(), "NVNM.vertices[" + std::to_string(i) + "]", JsonOf(NavVertexValue(m.vertices[i])), JsonOf(NavVertexValue(to.at(i))));
-        // What is stale now.
-        NavMesh after = m;
-        for (uint32_t i : moved) after.vertices[i] = to.at(i);
         res.stale = JsonOf(NavStale(t, after, moved, touched));
+        return true;
+    }
+
+    // set NVNM --raw <hex>: the whole subrecord. What does not decode (or does not read to its end) is refused
+    // (not_decodable); a triangle naming a vertex the new subrecord lacks is bad_geometry; the rest is judged as the ops
+    // judge a move: the vertices that differ (or are new) and the triangles that use them or differ.
+    bool OpSetNavRaw(const Value& op, const Bytes& bytes) {
+        NodePtr keepAlive = doc.rootPtr();
+        NavTarget t;
+        if (!NavLoad(op, &t)) return false;
+        const SubView& old = t.b.subs[t.sub];
+        if (bytes.size() == old.size && (bytes.empty() || std::memcmp(bytes.data(), old.data, bytes.size()) == 0)) {
+            Changed(t.formText, "unchanged", "NVNM");
+            return true;
+        }
+        std::vector<SubView> subs = t.b.subs;
+        subs[t.sub].data = bytes.data();
+        subs[t.sub].size = bytes.size();
+        std::vector<SubTrace> traces = TraceSubs("NAVM", doc.At(t.path)->formVersion(), e.localized_, subs, cat);
+        SubTrace& nt = traces[t.sub];
+        if (!nt.decoded) return Fail("not_decodable", t.formText + ": the new NVNM does not decode (" + (nt.failure.empty() ? std::string("it does not fit the catalogue's layout") : nt.failure) + "): nothing was written");
+        size_t reach = 0;
+        for (const TraceLeaf& l : nt.leaves) reach = std::max(reach, l.offset + l.size);
+        if (reach != bytes.size())
+            return Fail("not_decodable", t.formText + ": the new NVNM does not read to its end (" + std::to_string(bytes.size() - reach) + " byte(s) trail what decodes): nothing was written");
+        NavMesh after;
+        std::string why;
+        if (!NavMeshFromValue(nt.value, &after, &why)) return Fail("not_decodable", t.formText + ": " + why);
+        NavFixIds(&after, nt, subs[t.sub]);
+        for (size_t ti = 0; ti < after.triangles.size(); ++ti)
+            for (uint32_t v : after.triangles[ti].v)
+                if (v >= after.vertices.size())
+                    return Fail("bad_geometry", t.formText + ": triangle " + std::to_string(ti) + " of the new NVNM names vertex " + std::to_string(v) + ", past its vertex count " +
+                                                    std::to_string(after.vertices.size()));
+        const NavMesh& m = t.mesh;
+        std::set<uint32_t> moved;
+        for (uint32_t i = 0; i < after.vertices.size(); ++i)
+            if (i >= m.vertices.size() || std::memcmp(&m.vertices[i], &after.vertices[i], sizeof(NavVertex)) != 0) moved.insert(i);
+        std::set<size_t> touchedSet;
+        for (size_t ti : NavTrianglesUsing(after, moved)) touchedSet.insert(ti);
+        for (size_t ti = 0; ti < after.triangles.size(); ++ti) {
+            if (ti >= m.triangles.size()) {
+                touchedSet.insert(ti);
+                continue;
+            }
+            const NavTriangle& a = m.triangles[ti];
+            const NavTriangle& b = after.triangles[ti];
+            if (std::memcmp(a.v, b.v, sizeof(a.v)) != 0 || std::memcmp(a.slot, b.slot, sizeof(a.slot)) != 0 || a.flags != b.flags) touchedSet.insert(ti);
+        }
+        const std::vector<size_t> touched(touchedSet.begin(), touchedSet.end());
+        if (!NavJudge(t, after, moved, touched)) return false;
+        const Node& node = *doc.At(t.path);
+        t.b.Replace(t.sub, Bytes(bytes));
+        PutRecord(t.path, WithBody(node, t.b));
+        Changed(t.formText, "set", "NVNM", "raw, " + std::to_string(old.size) + " bytes", "raw, " + std::to_string(bytes.size()) + " bytes");
+        if (!moved.empty() || !touched.empty()) res.stale = JsonOf(NavStale(t, after, moved, touched));
+        return true;
+    }
+
+    // set NVNM.triangles[i].v0 / v1 / v2: the same judgment as a vertex move (a repeated point, a flat triangle, one
+    // turned over), and the index must name a vertex the navmesh has (bad_geometry).
+    bool OpSetNavTriangle(const Value& op, const std::string& inner) {
+        NodePtr keepAlive = doc.rootPtr();
+        NavTarget t;
+        if (!NavLoad(op, &t)) return false;
+        unsigned long index = 0;
+        int corner = -1, consumed = 0;
+        const bool one = std::sscanf(inner.c_str(), "triangles[%lu].v%d%n", &index, &corner, &consumed) == 2 && static_cast<size_t>(consumed) == inner.size() && corner >= 0 && corner <= 2;
+        if (!one)
+            return Fail("bad_op", "NVNM." + inner + ": a triangle's vertex indices are set one at a time (NVNM.triangles[i].v0, .v1, .v2)");
+        if (op.Find("raw")) return Fail("bad_op", "a triangle's vertex index is set by value, not raw bytes");
+        const Value* val = op.Find("value");
+        if (!val) return Fail("bad_op", "set needs value");
+        if (index >= t.mesh.triangles.size())
+            return Fail("bad_index", t.formText + ": triangle " + std::to_string(index) + " does not exist (the navmesh has " + std::to_string(t.mesh.triangles.size()) + ")");
+        int64_t v;
+        if (val->kind() == Value::Kind::Bool || !val->ToInt(&v) || v < 0 || v > 0xFFFF) return Fail("bad_value", "NVNM." + inner + " is a whole number from 0 to 65535");
+        if (static_cast<size_t>(v) >= t.mesh.vertices.size())
+            return Fail("bad_geometry", t.formText + ": vertex " + std::to_string(v) + " does not exist (the navmesh has " + std::to_string(t.mesh.vertices.size()) + ")");
+        if (t.mesh.triangles[index].v[corner] == static_cast<uint32_t>(v)) {
+            Changed(t.formText, "unchanged", "NVNM." + inner);
+            return true;
+        }
+        NavMesh after = t.mesh;
+        after.triangles[index].v[corner] = static_cast<uint32_t>(v);
+        std::set<uint32_t> verts(after.triangles[index].v, after.triangles[index].v + 3);
+        verts.insert(t.mesh.triangles[index].v[corner]);
+        const std::vector<size_t> touched = {static_cast<size_t>(index)};
+        if (!NavJudge(t, after, std::set<uint32_t>(), touched)) return false;
+        const TraceLeaf* leaf = nullptr;
+        const std::string want = "triangles[" + std::to_string(index) + "].v" + std::to_string(corner);
+        for (const TraceLeaf& l : t.trace.leaves)
+            if (l.pattern && l.size == 2 && l.path == want) leaf = &l;
+        if (!leaf) return Fail("internal", "triangle " + std::to_string(index) + " has no vertex index to write");
+        Bytes data(t.b.subs[t.sub].data, t.b.subs[t.sub].data + t.b.subs[t.sub].size);
+        data[leaf->offset] = static_cast<uint8_t>(v & 0xFF);
+        data[leaf->offset + 1] = static_cast<uint8_t>(v >> 8);
+        const Node& node = *doc.At(t.path);
+        t.b.Replace(t.sub, std::move(data));
+        PutRecord(t.path, WithBody(node, t.b));
+        Changed(t.formText, "set", "NVNM." + inner, std::to_string(t.mesh.triangles[index].v[corner]), std::to_string(v));
+        res.stale = JsonOf(NavStale(t, after, verts, touched));
         return true;
     }
 

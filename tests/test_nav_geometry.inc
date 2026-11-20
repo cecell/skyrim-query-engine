@@ -968,6 +968,202 @@ void TestNavLows() {
     CHECK(q.ed->Apply(Op(R"({"op":"move-vertex","form":"Test.esp:000800","index":5,"x":5000,"y":1000,"z":0,"force":"cell_crossing"})")).ok);
 }
 
+// --- last round: raw NVNM, triangle indices, check on an NVNM that does not decode, the portal index --------------
+
+std::string HexStr(const Bytes& b) {
+    static const char* d = "0123456789ABCDEF";
+    std::string s;
+    for (uint8_t c : b) s += std::string(1, d[c >> 4]) + d[c & 15];
+    return s;
+}
+
+std::string RawSetJson(const Bytes& nvnm, const std::string& extra = "") {
+    return std::string("{\"op\":\"set\",\"form\":\"Test.esp:000800\",\"field\":\"NVNM\",\"raw\":\"") + HexStr(nvnm) + "\"" + extra + "}";
+}
+
+// set NVNM --raw replaces the whole subrecord: what does not decode is refused, the rest is judged as the geometry ops
+// judge a move.
+void TestNavRawSet() {
+    Bytes in = FileOf(Grid());
+    Mesh m = Grid();
+    auto raw = [&](const Mesh& x, const std::string& extra = "") { return RawSetJson(Nvnm(x), extra); };
+    // Nothing that does not decode, and nothing trailing.
+    CHECK(Refused(in, RawSetJson(Bytes{0}).c_str(), "not_decodable"));
+    Bytes trailing = Nvnm(m);
+    trailing.push_back(1);
+    trailing.push_back(2);
+    trailing.push_back(3);
+    CHECK(Refused(in, RawSetJson(trailing).c_str(), "not_decodable"));
+    Bytes cut = Nvnm(m);
+    cut.resize(cut.size() - 5);
+    CHECK(Refused(in, RawSetJson(cut).c_str(), "not_decodable"));
+    // The same bytes: unchanged.
+    Fixture same(in);
+    OpResult r = same.ed->Apply(Op(raw(m).c_str()));
+    CHECK(r.ok && !r.changes.empty() && r.changes[0].what == "unchanged" && Same(same.Out(), in));
+    // A sound move: written, with the stale report.
+    Mesh moved = m;
+    moved.verts[4] = {1100, 1050, 5};
+    Fixture f(in);
+    r = f.ed->Apply(Op(raw(moved).c_str()));
+    CHECK(r.ok && VertexIs(f.Out(), 4, 1100, 1050, 5));
+    CHECK(StaleOf(r).Find("grid") != nullptr && IntList(StaleOf(r).Find("moved_vertices")) == (std::vector<int64_t>{4}));
+    // The questions of the ops, on the decoded result.
+    Mesh flat = m;
+    flat.verts[4] = {1000, 0, 5};  // no area seen from above
+    CHECK(Refused(in, raw(flat).c_str(), "degenerate_triangle"));
+    Mesh fold = m;
+    fold.verts[4] = {1500, 200, 0};
+    CHECK(Refused(in, raw(fold).c_str(), "folded_triangle"));
+    Mesh out = m;
+    out.verts[5] = {5000, 1000, 0};
+    CHECK(Refused(in, raw(out).c_str(), "cell_crossing"));
+    Mesh portal = m;
+    portal.verts[1] = {1100, 0, 0};  // the end of t2's portal edge moves 100
+    CHECK(Refused(in, raw(portal).c_str(), "portal_break"));
+    // force names what it passes; a bare force passes none.
+    CHECK(Refused(in, raw(flat, ",\"force\":true").c_str(), "degenerate_triangle"));
+    Fixture g(in);
+    r = g.ed->Apply(Op(raw(flat, ",\"force\":\"degenerate_triangle\"").c_str()));
+    CHECK(r.ok && VertexIs(g.Out(), 4, 1000, 0, 5));
+    // A triangle naming a vertex the new subrecord lacks.
+    Mesh bad = m;
+    bad.tris[1].v[2] = 9;
+    CHECK(Refused(in, raw(bad).c_str(), "bad_geometry"));
+    // More vertices and triangles: judged where they are new.
+    Mesh grown = m;
+    grown.verts.push_back({3000, 500, 0});
+    grown.tris.push_back({{2, 6, 5}, {kNone, kNone, kNone}, 0});
+    grown.divisor = 1;
+    Fixture h(in);
+    r = h.ed->Apply(Op(raw(grown).c_str()));
+    CHECK(r.ok);
+    Mesh grownFlat = grown;
+    grownFlat.verts[6] = {2000, 500, 0};  // on the line v2 v5
+    CHECK(Refused(in, raw(grownFlat).c_str(), "degenerate_triangle"));
+}
+
+// check: an NVNM that does not decode (or does not read to its end) is an error.
+void TestNavCheckDecodes() {
+    std::string sev;
+    CHECK(NavRule(FileOf(Grid()), "C-NAVM-017") == 0);
+    CHECK(NavRule(FileOfNvnm(Bytes{0}), "C-NAVM-017", &sev) == 1 && sev == "error");
+    Bytes trailing = Nvnm(Grid());
+    trailing.push_back(9);
+    trailing.push_back(9);
+    CHECK(NavRule(FileOfNvnm(trailing), "C-NAVM-017", &sev) == 1 && sev == "error");
+    Bytes cut = Nvnm(Grid());
+    cut.resize(cut.size() - 7);
+    CHECK(NavRule(FileOfNvnm(cut), "C-NAVM-017") == 1);
+    CHECK(validation_tests::ShippedRules().Find("C-NAVM-017") != nullptr);
+    // The plain check (all errors) says so.
+    CheckOptions o;
+    o.validation.rules = &validation_tests::ShippedRules();
+    o.validation.lowest = 0;
+    Bytes bad = FileOfNvnm(Bytes{0});
+    CheckReport r = CheckBytes(bad.data(), bad.size(), "Test.esp", g_data, o);
+    size_t errors = 0;
+    for (const auto& f : r.findings) errors += f.severity == "error" && f.code == "C-NAVM-017";
+    CHECK(errors == 1);
+}
+
+// set on a triangle's vertex indices goes through the guards.
+void TestNavSetTriangle() {
+    Bytes in = FileOf(Grid());
+    CHECK(Refused(in, R"({"op":"set","form":"Test.esp:000800","field":"NVNM.triangles[0].v0","value":4})", "degenerate_triangle"));  // repeats v4
+    CHECK(Refused(in, R"({"op":"set","form":"Test.esp:000800","field":"NVNM.triangles[0].v0","value":9})", "bad_geometry"));         // past the vertex count
+    CHECK(Refused(in, R"({"op":"set","form":"Test.esp:000800","field":"NVNM.triangles[0].v0","value":2})", "folded_triangle"));      // turns it over
+    CHECK(Refused(in, R"({"op":"set","form":"Test.esp:000800","field":"NVNM.triangles[0].v0","value":-1})", "bad_value"));
+    CHECK(Refused(in, R"({"op":"set","form":"Test.esp:000800","field":"NVNM.triangles[9].v0","value":1})", "bad_index"));
+    CHECK(Refused(in, R"({"op":"set","form":"Test.esp:000800","field":"NVNM.triangles","value":[]})", "bad_op"));
+    CHECK(Refused(in, R"({"op":"set","form":"Test.esp:000800","field":"NVNM.triangles[0]","value":{"v0":4}})", "bad_op"));
+    Fixture f(in);
+    OpResult r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"NVNM.triangles[0].v0","value":3})"));
+    CHECK(r.ok && StaleOf(r).Find("grid") != nullptr && !r.changes.empty());
+    Value nv = NvnmOf(f.Out());
+    const Value* tris = nv.Find("triangles");
+    CHECK(tris && tris->Items().size() == 4 && Num(tris->Items()[0].Find("v0")) == 3);
+    // The other fields of a triangle are plain values still.
+    r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"NVNM.triangles[1].n12","value":65535})"));
+    CHECK(r.ok);
+    // A named force passes the question.
+    Fixture g(in);
+    r = g.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"NVNM.triangles[0].v0","value":2,"force":"folded_triangle"})"));
+    CHECK(r.ok);
+}
+
+// force takes a comma list, as confirm does.
+void TestNavForceList() {
+    Bytes in = FileOf(Grid());
+    // v4 to (1500, 200): t3 turns over; and onto t1's line... two questions: the fold, and the cell (out to x 5000).
+    const char* both = R"({"op":"move-vertex","form":"Test.esp:000800","index":5,"x":5000,"y":-5,"z":0,"force":"folded_triangle,cell_crossing"})";
+    Fixture f(in);
+    OpResult r = f.ed->Apply(Op(both));
+    CHECK(r.ok && VertexIs(f.Out(), 5, 5000, -5, 0));
+    CHECK(Refused(in, R"({"op":"move-vertex","form":"Test.esp:000800","index":5,"x":5000,"y":-5,"z":0,"force":"folded_triangle"})", "cell_crossing"));
+    CHECK(Refused(in, R"({"op":"move-vertex","form":"Test.esp:000800","index":5,"x":5000,"y":-5,"z":0,"force":"folded_triangle,nonsense"})", "bad_op"));
+}
+
+// The portals into a navmesh are indexed once: later ops of the session find the masters' files, and the navmeshes
+// read, already done; an override that is deleted clears the portals of the copy before it; a changed navmesh of the
+// edited plugin is read again.
+void TestNavIncomingIndex() {
+    Mesh a = Grid();
+    Mesh b;
+    b.verts = {{0, 2000, 0}, {500, 2000, 0}, {0, 2500, 0}};
+    b.tris = {{{0, 1, 2}, {0, kNone, kNone}, 1}};
+    b.links = {{0, 0x00000800, 3}};  // a portal into navmesh 000800 triangle 3
+    b.gsx = 500, b.gsy = 500;
+    b.bmin[1] = 2000, b.bmax[0] = 500, b.bmax[1] = 2500;
+    b.cells = {{0}};
+    auto temp = TestTemp() / L"skqeedit_navindex";
+    std::filesystem::create_directories(temp);
+    WriteStub(temp / L"Skyrim.esm", 1, {}, Group(Label("NAVM"), 0, Join({Rec("NAVM", 0, 0x00000800, Sub("NVNM", Nvnm(a))), Rec("NAVM", 0, 0x00000900, Sub("NVNM", Nvnm(b)))})));
+    auto count = [](const OpResult& r, const char* key) {
+        auto it = r.counts.find(key);
+        return it == r.counts.end() ? uint64_t(0) : it->second;
+    };
+    Bytes over = PluginWith(0, 0x900, Group(Label("NAVM"), 0, Rec("NAVM", 0, 0x00000800, Sub("NVNM", Nvnm(a)))));
+    Fixture f(over);
+    f.ed->SetDataFolder(temp.wstring());
+    OpResult r1 = f.ed->Apply(Op(R"({"op":"move-vertex","form":"Skyrim.esm:000800","index":4,"x":1050,"y":1000,"z":0})"));
+    CHECK(r1.ok);
+    CHECK(count(r1, "portal_index_files_opened") >= 1 && count(r1, "portal_index_navmeshes_read") >= 1);
+    const char* more[] = {R"({"op":"move-vertex","form":"Skyrim.esm:000800","index":4,"x":1060,"y":1000,"z":0})",
+                          R"({"op":"move-vertex","form":"Skyrim.esm:000800","index":4,"x":1070,"y":1000,"z":0})",
+                          R"({"op":"move-vertex","form":"Skyrim.esm:000800","index":4,"x":1080,"y":1000,"z":0})"};
+    for (const char* op : more) {
+        OpResult r = f.ed->Apply(Op(op));
+        CHECK(r.ok);
+        CHECK(count(r, "portal_index_files_opened") == 0 && count(r, "portal_index_navmeshes_read") == 0);
+        Value s = StaleOf(r);
+        const Value* in = s.Find("incoming_links");
+        CHECK(in && in->Items().size() == 1 && in->Items()[0].Find("navmesh") && in->Items()[0].Find("navmesh")->AsString() == "Skyrim.esm:000900");
+    }
+    // A later copy that is deleted clears what the earlier one held.
+    Bytes del = PluginWith(0, 0x900, Group(Label("NAVM"), 0, Join({Rec("NAVM", 0, 0x00000800, Sub("NVNM", Nvnm(a))), Rec("NAVM", 0x20, 0x00000900, Bytes{})})));
+    Fixture d(del);
+    d.ed->SetDataFolder(temp.wstring());
+    OpResult r = d.ed->Apply(Op(R"({"op":"move-vertex","form":"Skyrim.esm:000800","index":4,"x":1050,"y":1000,"z":0})"));
+    CHECK(r.ok);
+    Value s = StaleOf(r);
+    CHECK(s.Find("incoming_links") && s.Find("incoming_links")->Items().empty());
+    // An override of the holder in the edited plugin replaces the master's, and a change to it is seen by the next op.
+    Bytes both = PluginWith(0, 0x900, Group(Label("NAVM"), 0, Join({Rec("NAVM", 0, 0x00000800, Sub("NVNM", Nvnm(a))), Rec("NAVM", 0, 0x00000900, Sub("NVNM", Nvnm(b)))})));
+    Fixture e(both);
+    e.ed->SetDataFolder(temp.wstring());
+    r = e.ed->Apply(Op(R"({"op":"move-vertex","form":"Skyrim.esm:000800","index":4,"x":1050,"y":1000,"z":0})"));
+    s = StaleOf(r);
+    CHECK(r.ok && s.Find("incoming_links") && s.Find("incoming_links")->Items().size() == 1);
+    r = e.ed->Apply(Op(R"({"op":"set","form":"Skyrim.esm:000900","field":"NVNM.triangles[0].flags","value":0})"));
+    CHECK(r.ok);
+    r = e.ed->Apply(Op(R"({"op":"move-vertex","form":"Skyrim.esm:000800","index":4,"x":1051,"y":1000,"z":0})"));
+    s = StaleOf(r);
+    CHECK(r.ok && s.Find("incoming_links") && s.Find("incoming_links")->Items().empty());
+    std::error_code ec;
+    std::filesystem::remove_all(temp, ec);
+}
+
 void RunNavGeometryTests() {
     TestNavDecodeShape();
     TestNavDecodeVanilla();
@@ -986,6 +1182,11 @@ void RunNavGeometryTests() {
     TestNavNeighbourCells();
     TestNavSetRouted();
     TestNavLows();
+    TestNavRawSet();
+    TestNavCheckDecodes();
+    TestNavSetTriangle();
+    TestNavForceList();
+    TestNavIncomingIndex();
 }
 
 }  // namespace navgeom_tests
