@@ -1479,7 +1479,7 @@ int CmdApply(const std::vector<std::wstring>& args) {
 
 // skqeedit <op> <plugin> --key value ...: one op built from flags.
 int CmdOneOp(const std::wstring& opName, const std::vector<std::wstring>& args) {
-    std::wstring plugin;
+    std::wstring plugin, pluginOpt;
     OutputArgs o;
     skqe::Value op = skqe::Value::Map();
     op.Set("op", skqe::Value::Str(Narrow(opName)));
@@ -1511,6 +1511,8 @@ int CmdOneOp(const std::wstring& opName, const std::vector<std::wstring>& args) 
             o.allowMissing = true;
         } else if (a == L"--esl") {
             op.Set("esl", skqe::Value::Bool(true));  // a switch: never takes the next word as its value
+        } else if (a == L"--plugin" && i + 1 < args.size() && opName == L"finalize-navmesh") {
+            pluginOpt = args[++i];
         } else if (a == L"--target-file" && i + 1 < args.size()) {
             o.targetFile = args[++i];
         } else if (a.rfind(L"--", 0) == 0) {
@@ -1532,6 +1534,61 @@ int CmdOneOp(const std::wstring& opName, const std::vector<std::wstring>& args) 
             op.Set(key, std::move(parsed));
         } else {
             plugin = a;
+        }
+    }
+    if (opName == L"finalize-navmesh" && plugin.empty()) {
+        // finalize-navmesh --plugin P: the plugin the overrides go into. A file that exists is edited (and saved with
+        // --out, as every op does); one that does not is made new, empty, and written. Neither a plugin nor --out: a
+        // dry run on an empty plugin (the report only).
+        std::error_code ec;
+        const bool exists = !pluginOpt.empty() && std::filesystem::exists(std::filesystem::path(pluginOpt), ec);
+        if (exists) {
+            plugin = pluginOpt;
+        } else {
+            std::filesystem::path outFile = pluginOpt.empty() ? std::filesystem::path(L"Finalize.esp") : std::filesystem::absolute(std::filesystem::path(pluginOpt), ec);
+            std::filesystem::path tempDir = std::filesystem::temp_directory_path(ec) / (L"skqeedit-fin" + std::to_wstring(GetCurrentProcessId()));
+            std::filesystem::create_directories(tempDir, ec);
+            std::filesystem::path temp = tempDir / outFile.filename();
+            std::vector<uint8_t> body;
+            auto put32 = [](std::vector<uint8_t>* b, uint32_t v) {
+                for (int k = 0; k < 4; ++k) b->push_back(static_cast<uint8_t>(v >> (8 * k)));
+            };
+            for (char c : std::string("HEDR")) body.push_back(static_cast<uint8_t>(c));
+            body.push_back(12), body.push_back(0);
+            const float version = 1.71f;
+            uint32_t vbits;
+            std::memcpy(&vbits, &version, 4);
+            put32(&body, vbits);
+            put32(&body, 0);
+            put32(&body, 0x800);
+            for (char c : std::string("INTV")) body.push_back(static_cast<uint8_t>(c));
+            body.push_back(4), body.push_back(0);
+            put32(&body, 1);
+            std::vector<uint8_t> file;
+            for (char c : std::string("TES4")) file.push_back(static_cast<uint8_t>(c));
+            put32(&file, static_cast<uint32_t>(body.size()));
+            put32(&file, 0);
+            put32(&file, 0);
+            put32(&file, 0);
+            file.push_back(44), file.push_back(0);
+            file.push_back(0), file.push_back(0);
+            file.insert(file.end(), body.begin(), body.end());
+            {
+                std::ofstream f(temp, std::ios::binary);
+                f.write(reinterpret_cast<const char*>(file.data()), static_cast<std::streamsize>(file.size()));
+                if (!f) {
+                    fprintf(stderr, "cannot write %ls\n", temp.c_str());
+                    return 2;
+                }
+            }
+            if (o.out.empty() && !pluginOpt.empty()) o.out = outFile.wstring();
+            if (o.out.empty() && !o.dryRun) o.dryRun = true;
+            skqe::Value header = skqe::Value::Map();
+            header.Set("op", skqe::Value::Str("set-header"));
+            header.Set("author", skqe::Value::Str("DEFAULT"));
+            const int code = RunOps(temp.wstring(), {header, op}, o);
+            std::filesystem::remove_all(tempDir, ec);
+            return code;
         }
     }
     if (plugin.empty()) {
@@ -2398,7 +2455,8 @@ was not asked to change as it was.
       set-form-version, set-header, refresh-header, rebuild-onam, apply-map,
       compact-light, renumber, upgrade-le, localize, delocalize, add-condition,
       move-condition, move-sub, move-vertex, move-edge, snap-edge-to-cell-border (navmesh
-      geometry; the result says what is left stale), the vmad-* script ops,
+      geometry; the result says what is left stale), finalize-navmesh (a cell's portals,
+      grids, door links and navmesh info, rebuilt), the vmad-* script ops,
       undelete-refs, clean-itm and clean. A damaged header (TES4)
       refuses every op (bad_header).
       --data names the folder with the masters' files: add-master, sort-masters
@@ -2622,7 +2680,7 @@ int wmain(int argc, wchar_t** argv) {
                               L"set-flags", L"move-ref", L"set-form-version", L"set-header", L"apply-map", L"compact-light",
                               L"renumber", L"copy-as-new", L"duplicate", L"change-formid", L"remove-override",
                               L"upgrade-le", L"refresh-header", L"localize", L"delocalize", L"convert-text-utf8", L"undelete-refs", L"clean-itm",
-                              L"clean", L"move-sub", L"move-vertex", L"move-edge", L"snap-edge-to-cell-border"}) {
+                              L"clean", L"move-sub", L"move-vertex", L"move-edge", L"snap-edge-to-cell-border", L"finalize-navmesh"}) {
         if (cmd == op) return CmdOneOp(cmd, args);
     }
     fprintf(stderr, "unknown command: %ls (try: skqeedit help)\n", cmd.c_str());

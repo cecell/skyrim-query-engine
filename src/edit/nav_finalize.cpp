@@ -1,0 +1,1103 @@
+// Navmesh finalize: see nav_finalize.h. The rules are those of the finalize behaviour spec (strip, border portals with
+// T-junction splits, triangle grid, door links, save-time rules, info entries); the numbers (tolerances, thresholds)
+// are the spec's. Every coordinate operation is float32.
+#include "edit/nav_finalize.h"
+
+#include <algorithm>
+#include <cfloat>
+#include <cmath>
+#include <cstring>
+#include <tuple>
+
+namespace skqe::edit::navfin {
+
+namespace {
+
+// --- reading and writing bytes ---------------------------------------------------------------------------------------
+
+struct Reader {
+    const uint8_t* d;
+    size_t n;
+    size_t p = 0;
+    bool ok = true;
+    bool Need(size_t k) {
+        if (!ok || n - p < k) ok = false;
+        return ok;
+    }
+    size_t Left() const { return n - p; }
+    uint32_t U32() {
+        if (!Need(4)) return 0;
+        uint32_t v = d[p] | d[p + 1] << 8 | d[p + 2] << 16 | static_cast<uint32_t>(d[p + 3]) << 24;
+        p += 4;
+        return v;
+    }
+    uint16_t U16() {
+        if (!Need(2)) return 0;
+        uint16_t v = static_cast<uint16_t>(d[p] | d[p + 1] << 8);
+        p += 2;
+        return v;
+    }
+    uint8_t U8() {
+        if (!Need(1)) return 0;
+        return d[p++];
+    }
+    float F32() {
+        uint32_t u = U32();
+        float f;
+        std::memcpy(&f, &u, 4);
+        return f;
+    }
+};
+
+void PutU32(Bytes* b, uint32_t v) {
+    for (int i = 0; i < 4; ++i) b->push_back(static_cast<uint8_t>(v >> (8 * i)));
+}
+void PutU16(Bytes* b, uint16_t v) {
+    b->push_back(static_cast<uint8_t>(v));
+    b->push_back(static_cast<uint8_t>(v >> 8));
+}
+void PutF32(Bytes* b, float f) {
+    uint32_t u;
+    std::memcpy(&u, &f, 4);
+    PutU32(b, u);
+}
+
+}  // namespace
+
+bool ParseNvnm(const uint8_t* d, size_t n, const std::function<Handle(uint32_t)>& handleOf, Nav* out, std::string* why) {
+    Reader r{d, n};
+    auto fail = [&](const char* m) {
+        if (why) *why = m;
+        return false;
+    };
+    *out = Nav();
+    if (n < 16) return fail("the NVNM is shorter than its header");
+    r.U32();  // version
+    out->crc = r.U32();
+    const uint32_t world = r.U32();
+    out->exterior = world != 0;
+    if (out->exterior) {
+        out->gy = static_cast<int16_t>(r.U16());
+        out->gx = static_cast<int16_t>(r.U16());
+    } else {
+        r.U32();  // the parent cell
+    }
+    const uint32_t nv = r.U32();
+    if (!r.ok || static_cast<uint64_t>(nv) * 12 > r.Left()) return fail("the vertex count runs past the data");
+    out->verts.resize(nv);
+    for (V3& v : out->verts) v.x = r.F32(), v.y = r.F32(), v.z = r.F32();
+    const uint32_t nt = r.U32();
+    if (!r.ok || static_cast<uint64_t>(nt) * 16 > r.Left()) return fail("the triangle count runs past the data");
+    out->tris.resize(nt);
+    for (Tri& t : out->tris) {
+        for (int k = 0; k < 3; ++k) t.v[k] = r.U16();
+        for (int k = 0; k < 3; ++k) t.slot[k] = r.U16();
+        t.word = r.U32();
+    }
+    const uint32_t ne = r.U32();
+    if (!r.ok || static_cast<uint64_t>(ne) * 10 > r.Left()) return fail("the edge link count runs past the data");
+    out->links.resize(ne);
+    for (ELink& l : out->links) {
+        l.type = r.U32();
+        l.nav = handleOf(r.U32());
+        l.tri = r.U16();
+    }
+    const uint32_t nd = r.U32();
+    if (!r.ok || static_cast<uint64_t>(nd) * 10 > r.Left()) return fail("the door link count runs past the data");
+    out->doors.resize(nd);
+    for (DLink& l : out->doors) {
+        l.tri = r.U16();
+        l.crc = r.U32();
+        l.door = handleOf(r.U32());
+    }
+    const uint32_t nc = r.U32();
+    if (!r.ok || static_cast<uint64_t>(nc) * 2 > r.Left()) return fail("the cover count runs past the data");
+    out->cover.resize(nc);
+    for (uint16_t& c : out->cover) c = r.U16();
+    out->divisor = r.U32();
+    out->gsx = r.F32();
+    out->gsy = r.F32();
+    out->bmin.x = r.F32(), out->bmin.y = r.F32(), out->bmin.z = r.F32();
+    out->bmax.x = r.F32(), out->bmax.y = r.F32(), out->bmax.z = r.F32();
+    if (!r.ok) return fail("the grid header runs past the data");
+    if (out->divisor > 4096) return fail("the grid divisor is out of range");
+    const uint64_t cells = static_cast<uint64_t>(out->divisor) * out->divisor;
+    out->cells.resize(static_cast<size_t>(cells));
+    for (std::vector<uint16_t>& c : out->cells) {
+        const uint32_t k = r.U32();
+        if (!r.ok || static_cast<uint64_t>(k) * 2 > r.Left()) return fail("a grid cell runs past the data");
+        c.resize(k);
+        for (uint16_t& e : c) e = r.U16();
+    }
+    if (!r.ok) return fail("the grid runs past the data");
+    if (r.Left() != 0) return fail("bytes trail the grid");
+    return true;
+}
+
+bool SerializeNvnm(const Nav& nav, const uint8_t header[16], const std::function<bool(Handle, uint32_t*)>& stored, Bytes* out, std::string* why) {
+    out->clear();
+    out->insert(out->end(), header, header + 16);
+    if (nav.verts.size() > 0xFFFF || nav.tris.size() > 0xFFFF) {
+        if (why) *why = "the navmesh has more than 65535 vertices or triangles";
+        return false;
+    }
+    PutU32(out, static_cast<uint32_t>(nav.verts.size()));
+    for (const V3& v : nav.verts) PutF32(out, v.x), PutF32(out, v.y), PutF32(out, v.z);
+    PutU32(out, static_cast<uint32_t>(nav.tris.size()));
+    for (const Tri& t : nav.tris) {
+        for (int k = 0; k < 3; ++k) PutU16(out, t.v[k]);
+        for (int k = 0; k < 3; ++k) PutU16(out, t.slot[k]);
+        PutU32(out, t.word);
+    }
+    PutU32(out, static_cast<uint32_t>(nav.links.size()));
+    for (const ELink& l : nav.links) {
+        uint32_t s = 0;
+        if (!stored(l.nav, &s)) {
+            if (why) *why = "an edge link names a navmesh the plugin cannot name";
+            return false;
+        }
+        PutU32(out, l.type);
+        PutU32(out, s);
+        PutU16(out, l.tri);
+    }
+    PutU32(out, static_cast<uint32_t>(nav.doors.size()));
+    for (const DLink& l : nav.doors) {
+        uint32_t s = 0;
+        if (!stored(l.door, &s)) {
+            if (why) *why = "a door link names a door the plugin cannot name";
+            return false;
+        }
+        PutU16(out, l.tri);
+        PutU32(out, l.crc);
+        PutU32(out, s);
+    }
+    PutU32(out, static_cast<uint32_t>(nav.cover.size()));
+    for (uint16_t c : nav.cover) PutU16(out, c);
+    PutU32(out, nav.divisor);
+    PutF32(out, nav.gsx);
+    PutF32(out, nav.gsy);
+    PutF32(out, nav.bmin.x), PutF32(out, nav.bmin.y), PutF32(out, nav.bmin.z);
+    PutF32(out, nav.bmax.x), PutF32(out, nav.bmax.y), PutF32(out, nav.bmax.z);
+    for (const auto& c : nav.cells) {
+        PutU32(out, static_cast<uint32_t>(c.size()));
+        for (uint16_t e : c) PutU16(out, e);
+    }
+    return true;
+}
+
+namespace {
+
+bool SameBits(const V3& a, const V3& b) { return std::memcmp(&a, &b, sizeof(V3)) == 0; }
+bool SameBits(float a, float b) { return std::memcmp(&a, &b, 4) == 0; }
+
+}  // namespace
+
+bool SameIgnoringTableOrder(const Nav& a, const Nav& b) {
+    if (a.exterior != b.exterior || a.gx != b.gx || a.gy != b.gy || a.crc != b.crc) return false;
+    if (a.verts.size() != b.verts.size() || a.tris.size() != b.tris.size()) return false;
+    for (size_t i = 0; i < a.verts.size(); ++i)
+        if (!SameBits(a.verts[i], b.verts[i])) return false;
+    for (size_t i = 0; i < a.tris.size(); ++i) {
+        const Tri& x = a.tris[i];
+        const Tri& y = b.tris[i];
+        if (std::memcmp(x.v, y.v, sizeof(x.v)) != 0 || x.word != y.word) return false;
+        for (int e = 0; e < 3; ++e) {
+            if (x.Link(e)) {
+                if (x.slot[e] >= a.links.size() || y.slot[e] >= b.links.size()) return false;
+                if (!(a.links[x.slot[e]] == b.links[y.slot[e]])) return false;
+            } else if (x.slot[e] != y.slot[e]) {
+                return false;
+            }
+        }
+    }
+    std::vector<ELink> la = a.links, lb = b.links;
+    std::sort(la.begin(), la.end());
+    std::sort(lb.begin(), lb.end());
+    if (la != lb) return false;
+    std::vector<DLink> da = a.doors, db = b.doors;
+    std::sort(da.begin(), da.end());
+    std::sort(db.begin(), db.end());
+    if (da != db) return false;
+    if (a.cover != b.cover) return false;
+    if (a.divisor != b.divisor || !SameBits(a.gsx, b.gsx) || !SameBits(a.gsy, b.gsy) || !SameBits(a.bmin, b.bmin) || !SameBits(a.bmax, b.bmax)) return false;
+    return a.cells == b.cells;
+}
+
+Handle World::CellAt(Handle world, int32_t gx, int32_t gy) const {
+    for (const auto& [id, c] : cells)
+        if (c.exterior && c.world == world && c.gx == gx && c.gy == gy) return id;
+    return 0;
+}
+
+// --- small geometry (float32) ------------------------------------------------------------------------------------------
+
+namespace {
+
+float Cross2(float ax, float ay, float bx, float by) { return ax * by - ay * bx; }
+
+// A point in a triangle seen from above, edges included. A triangle with no area holds nothing.
+bool InTri(float px, float py, const V3& a, const V3& b, const V3& c) {
+    if (Cross2(b.x - a.x, b.y - a.y, c.x - a.x, c.y - a.y) == 0) return false;
+    const float d1 = Cross2(b.x - a.x, b.y - a.y, px - a.x, py - a.y);
+    const float d2 = Cross2(c.x - b.x, c.y - b.y, px - b.x, py - b.y);
+    const float d3 = Cross2(a.x - c.x, a.y - c.y, px - c.x, py - c.y);
+    const bool neg = d1 < 0 || d2 < 0 || d3 < 0;
+    const bool pos = d1 > 0 || d2 > 0 || d3 > 0;
+    return !(neg && pos);
+}
+
+// The height of a triangle's plane at (px, py).
+float SurfaceZ(float px, float py, const V3& a, const V3& b, const V3& c) {
+    const float det = (b.x - a.x) * (c.y - a.y) - (c.x - a.x) * (b.y - a.y);
+    if (det == 0) return a.z;
+    const float u = ((px - a.x) * (c.y - a.y) - (c.x - a.x) * (py - a.y)) / det;
+    const float v = ((b.x - a.x) * (py - a.y) - (px - a.x) * (b.y - a.y)) / det;
+    return a.z + u * (b.z - a.z) + v * (c.z - a.z);
+}
+
+float Side(float ax, float ay, float bx, float by, float px, float py) { return Cross2(bx - ax, by - ay, px - ax, py - ay); }
+
+// Segments c-d and a-b cross: c, d not strictly on one side of a-b, and a, b strictly on opposite sides of c-d.
+bool Crosses(float cx, float cy, float dx, float dy, float ax, float ay, float bx, float by) {
+    const float s1 = Side(ax, ay, bx, by, cx, cy), s2 = Side(ax, ay, bx, by, dx, dy);
+    if ((s1 > 0 && s2 > 0) || (s1 < 0 && s2 < 0)) return false;
+    const float t1 = Side(cx, cy, dx, dy, ax, ay), t2 = Side(cx, cy, dx, dy, bx, by);
+    return (t1 > 0 && t2 < 0) || (t1 < 0 && t2 > 0);
+}
+
+float Sq(float x) { return x * x; }
+
+// --- the grid -----------------------------------------------------------------------------------------------------------
+
+struct GridGeometry {
+    V3 lo, hi;
+    uint32_t d = 0;
+    float w = 0, h = 0;
+};
+
+bool UsedBounds(const Nav& n, V3* lo, V3* hi) {
+    bool any = false;
+    for (const Tri& t : n.tris) {
+        for (int k = 0; k < 3; ++k) {
+            if (t.v[k] >= n.verts.size()) continue;
+            const V3& v = n.verts[t.v[k]];
+            if (!any) {
+                *lo = *hi = v;
+                any = true;
+                continue;
+            }
+            lo->x = std::min(lo->x, v.x), lo->y = std::min(lo->y, v.y), lo->z = std::min(lo->z, v.z);
+            hi->x = std::max(hi->x, v.x), hi->y = std::max(hi->y, v.y), hi->z = std::max(hi->z, v.z);
+        }
+    }
+    return any;
+}
+
+uint32_t Divisor(size_t triangles) {
+    if (triangles <= 16) return 1;
+    const size_t d = triangles / 50 + 2;
+    return static_cast<uint32_t>(std::min<size_t>(12, std::max<size_t>(2, d)));
+}
+
+// The grid cell (column or row) of one coordinate: a true float division, clamped.
+int CellOf(float v, float lo, float size, uint32_t d) {
+    if (!(size > 0)) return 0;
+    const float q = std::floor((v - lo) / size);
+    if (!(q > 0)) return 0;
+    if (q >= static_cast<float>(d - 1)) return static_cast<int>(d) - 1;
+    return static_cast<int>(q);
+}
+
+}  // namespace
+
+void BuildGrid(Nav* n, bool safe) {
+    V3 lo, hi;
+    n->cells.clear();
+    if (!UsedBounds(*n, &lo, &hi)) {
+        n->divisor = 0;
+        n->gsx = n->gsy = 0;
+        n->bmin = {FLT_MAX, FLT_MAX, FLT_MAX};
+        n->bmax = {-FLT_MAX, -FLT_MAX, -FLT_MAX};
+        return;
+    }
+    const uint32_t d = Divisor(n->tris.size());
+    const float inv = 1.0f / static_cast<float>(d);
+    const float w = std::fabs(inv * (hi.x - lo.x));
+    const float h = std::fabs(inv * (hi.y - lo.y));
+    n->divisor = d;
+    n->gsx = w;
+    n->gsy = h;
+    n->bmin = lo;
+    n->bmax = hi;
+    n->cells.assign(static_cast<size_t>(d) * d, {});
+    const float eps = safe ? 0.01f : 0.0f;
+    for (size_t ti = 0; ti < n->tris.size(); ++ti) {
+        const Tri& t = n->tris[ti];
+        if (t.v[0] >= n->verts.size() || t.v[1] >= n->verts.size() || t.v[2] >= n->verts.size()) continue;
+        const V3& a = n->verts[t.v[0]];
+        const V3& b = n->verts[t.v[1]];
+        const V3& c = n->verts[t.v[2]];
+        const V3* p[3] = {&a, &b, &c};
+        int col[3], row[3];
+        for (int k = 0; k < 3; ++k) col[k] = CellOf(p[k]->x, lo.x, w, d), row[k] = CellOf(p[k]->y, lo.y, h, d);
+        int c0 = std::min({col[0], col[1], col[2]}), c1 = std::max({col[0], col[1], col[2]});
+        int r0 = std::min({row[0], row[1], row[2]}), r1 = std::max({row[0], row[1], row[2]});
+        if (safe) {
+            // Touches count: the box is that of the triangle widened by eps.
+            c0 = std::min(c0, CellOf(std::min({a.x, b.x, c.x}) - eps, lo.x, w, d));
+            c1 = std::max(c1, CellOf(std::max({a.x, b.x, c.x}) + eps, lo.x, w, d));
+            r0 = std::min(r0, CellOf(std::min({a.y, b.y, c.y}) - eps, lo.y, h, d));
+            r1 = std::max(r1, CellOf(std::max({a.y, b.y, c.y}) + eps, lo.y, h, d));
+        }
+        if (c0 == c1 && r0 == r1) {
+            n->cells[static_cast<size_t>(r0) * d + c0].push_back(static_cast<uint16_t>(ti));
+            continue;
+        }
+        const bool flat = Cross2(b.x - a.x, b.y - a.y, c.x - a.x, c.y - a.y) == 0;
+        for (int cc = c0; cc <= c1; ++cc) {
+            for (int rr = r0; rr <= r1; ++rr) {
+                const float x0 = lo.x + static_cast<float>(cc) * w - eps, x1 = lo.x + static_cast<float>(cc + 1) * w + eps;
+                const float y0 = lo.y + static_cast<float>(rr) * h - eps, y1 = lo.y + static_cast<float>(rr + 1) * h + eps;
+                bool in = false;
+                // a. a vertex has this cell.
+                for (int k = 0; k < 3 && !in; ++k) in = col[k] == cc && row[k] == rr;
+                // b. a vertex lies in the cell's rectangle (for the second vertex the lower bound is tested on the
+                //    third vertex's y).
+                if (!in) {
+                    in = (a.x >= x0 && a.x <= x1 && a.y >= y0 && a.y <= y1) || (b.x >= x0 && b.x <= x1 && c.y >= y0 && b.y <= y1) ||
+                         (c.x >= x0 && c.x <= x1 && c.y >= y0 && c.y <= y1);
+                }
+                // c. a cell corner lies inside the triangle (the corner's height is the grid's lowest; the CK's rule
+                //    drops a triangle whose surface there is more than 180 above it).
+                if (!in && !flat) {
+                    const float cx[4] = {x0, x1, x0, x1}, cy[4] = {y0, y0, y1, y1};
+                    for (int k = 0; k < 4 && !in; ++k) {
+                        if (!InTri(cx[k], cy[k], a, b, c)) continue;
+                        in = safe || SurfaceZ(cx[k], cy[k], a, b, c) - lo.z <= 180.0f;
+                    }
+                }
+                // d. a triangle edge crosses an edge of the cell's rectangle.
+                if (!in) {
+                    const float rx[4] = {x0, x1, x1, x0}, ry[4] = {y0, y0, y1, y1};
+                    for (int k = 0; k < 3 && !in; ++k) {
+                        const V3& e0 = *p[k];
+                        const V3& e1 = *p[(k + 1) % 3];
+                        for (int s = 0; s < 4 && !in; ++s) in = Crosses(e0.x, e0.y, e1.x, e1.y, rx[s], ry[s], rx[(s + 1) % 4], ry[(s + 1) % 4]);
+                    }
+                }
+                if (in) n->cells[static_cast<size_t>(rr) * d + cc].push_back(static_cast<uint16_t>(ti));
+            }
+        }
+    }
+}
+
+std::vector<uint16_t> CoverList(const Nav& n) {
+    std::vector<uint16_t> out;
+    const uint32_t mask = 0x3E0000u | 0x0F800000u;  // bits 17-21 and 23-27
+    for (size_t i = 0; i < n.tris.size(); ++i)
+        if (!(n.tris[i].word & 0x20) && (n.tris[i].word & mask)) out.push_back(static_cast<uint16_t>(i));
+    return out;
+}
+
+int FindTriangleAt(const Nav& n, V3 p) {
+    if (n.divisor == 0 || n.cells.size() != static_cast<size_t>(n.divisor) * n.divisor) return -1;
+    if (!(p.x >= n.bmin.x && p.x <= n.bmax.x && p.y >= n.bmin.y && p.y <= n.bmax.y)) return -1;
+    const int col = CellOf(p.x, n.bmin.x, n.gsx, n.divisor), row = CellOf(p.y, n.bmin.y, n.gsy, n.divisor);
+    const std::vector<uint16_t>& list = n.cells[static_cast<size_t>(row) * n.divisor + col];
+    int best = -1;
+    float bestDiff = 0;
+    for (uint16_t ti : list) {
+        if (ti >= n.tris.size()) continue;
+        const Tri& t = n.tris[ti];
+        if (t.word & 0x20) continue;
+        if (t.v[0] >= n.verts.size() || t.v[1] >= n.verts.size() || t.v[2] >= n.verts.size()) continue;
+        const V3& a = n.verts[t.v[0]];
+        const V3& b = n.verts[t.v[1]];
+        const V3& c = n.verts[t.v[2]];
+        if (!InTri(p.x, p.y, a, b, c)) continue;
+        const float diff = p.z - SurfaceZ(p.x, p.y, a, b, c);  // above the surface: positive
+        if (diff > 180.0f || diff < -64.0f) continue;
+        const float ad = std::fabs(diff);
+        if (best < 0 || ad < bestDiff) {
+            best = ti;
+            bestDiff = ad;
+        }
+        if (ad < 40.0f) break;
+    }
+    return best;
+}
+
+uint32_t Islands(const Nav& n) {
+    const size_t nt = n.tris.size();
+    if (nt == 0) return 0;
+    std::vector<size_t> parent(nt);
+    for (size_t i = 0; i < nt; ++i) parent[i] = i;
+    std::function<size_t(size_t)> find = [&](size_t x) {
+        while (parent[x] != x) x = parent[x] = parent[parent[x]];
+        return x;
+    };
+    for (size_t t = 0; t < nt; ++t) {
+        for (int e = 0; e < 3; ++e) {
+            if (n.tris[t].Link(e)) continue;
+            const size_t o = n.tris[t].slot[e];
+            if (o < nt) parent[find(t)] = find(o);
+        }
+    }
+    uint32_t count = 0;
+    for (size_t i = 0; i < nt; ++i) count += find(i) == i ? 1 : 0;
+    return count;
+}
+
+// --- finalize -----------------------------------------------------------------------------------------------------------
+
+namespace {
+
+void RemoveLink(Nav& n, size_t idx) {
+    const size_t last = n.links.size() - 1;
+    for (Tri& t : n.tris)
+        for (int e = 0; e < 3; ++e)
+            if (t.Link(e) && t.slot[e] == idx) {
+                t.word &= ~(1u << e);
+                t.slot[e] = 0xFFFF;
+            }
+    if (idx != last) {
+        n.links[idx] = n.links[last];
+        for (Tri& t : n.tris)
+            for (int e = 0; e < 3; ++e)
+                if (t.Link(e) && t.slot[e] == last) t.slot[e] = static_cast<uint16_t>(idx);
+    }
+    n.links.pop_back();
+}
+
+enum Side4 { kEast, kWest, kNorth, kSouth };
+const char kSideChar[4] = {'E', 'W', 'N', 'S'};
+const int kSideDx[4] = {1, -1, 0, 0}, kSideDy[4] = {0, 0, 1, -1};
+Side4 Opposite(Side4 s) { return s == kEast ? kWest : s == kWest ? kEast : s == kNorth ? kSouth : kNorth; }
+
+struct BEdge {
+    Handle nav = 0;
+    uint32_t tri = 0;
+    int edge = 0;
+    V3 a, b;
+};
+
+struct Work {
+    const World* world = nullptr;
+    std::map<Handle, Nav> cur;
+    Nav& Get(Handle h) {
+        auto it = cur.find(h);
+        if (it == cur.end()) it = cur.emplace(h, world->navs.at(h)).first;
+        return it->second;
+    }
+};
+
+float Along(Side4 s, const V3& v) { return (s == kEast || s == kWest) ? v.y : v.x; }
+float Across(Side4 s, const V3& v) { return (s == kEast || s == kWest) ? v.x : v.y; }
+
+// One side of a cell's border: the edges of its navmeshes that lie in the band and run the way a border edge runs.
+std::vector<BEdge> BorderEdges(Work& w, const std::vector<Handle>& navs, Side4 side, float line) {
+    std::vector<BEdge> out;
+    for (Handle h : navs) {
+        const Nav& n = w.Get(h);
+        for (size_t ti = 0; ti < n.tris.size(); ++ti) {
+            const Tri& t = n.tris[ti];
+            bool have = false;
+            BEdge best;
+            float bestMean = 0;
+            for (int e = 0; e < 3; ++e) {
+                if (!t.Open(e)) continue;
+                if (t.v[e] >= n.verts.size() || t.v[(e + 1) % 3] >= n.verts.size()) continue;
+                const V3& p0 = n.verts[t.v[e]];
+                const V3& p1 = n.verts[t.v[(e + 1) % 3]];
+                const float d0 = std::fabs(Across(side, p0) - line), d1 = std::fabs(Across(side, p1) - line);
+                if (!(d0 < 8.0f && d1 < 8.0f)) continue;
+                const float a0 = Along(side, p0), a1 = Along(side, p1);
+                bool runs;
+                switch (side) {
+                    case kEast: runs = a0 <= a1; break;
+                    case kWest: runs = a0 > a1; break;
+                    case kNorth: runs = a0 > a1; break;
+                    default: runs = a0 <= a1; break;
+                }
+                if (!runs) continue;
+                const float mean = (d0 + d1) / 2.0f;
+                if (!have || mean < bestMean) {
+                    have = true;
+                    bestMean = mean;
+                    best = {h, static_cast<uint32_t>(ti), e, p0, p1};
+                }
+            }
+            if (have) out.push_back(best);
+        }
+    }
+    return out;
+}
+
+V3 ClosestOnSegment(const V3& p, const V3& a, const V3& b) {
+    const float dx = b.x - a.x, dy = b.y - a.y, dz = b.z - a.z;
+    const float len2 = dx * dx + dy * dy + dz * dz;
+    float t = 0;
+    if (len2 > 0) t = ((p.x - a.x) * dx + (p.y - a.y) * dy + (p.z - a.z) * dz) / len2;
+    t = std::min(1.0f, std::max(0.0f, t));
+    return {a.x + t * dx, a.y + t * dy, a.z + t * dz};
+}
+
+float Dist3Sq(const V3& a, const V3& b) { return Sq(a.x - b.x) + Sq(a.y - b.y) + Sq(a.z - b.z); }
+
+struct SplitHit {
+    Handle nav;
+    uint32_t tri;
+    int edge;
+    V3 a, b, q;
+};
+
+void FindSplits(const std::vector<BEdge>& lc, const std::vector<BEdge>& ln, std::vector<SplitHit>* out) {
+    for (int dir = 0; dir < 2; ++dir) {
+        const std::vector<BEdge>& first = dir == 0 ? lc : ln;
+        const std::vector<BEdge>& second = dir == 0 ? ln : lc;
+        for (const BEdge& A : first) {
+            for (const BEdge& B : second) {
+                for (const V3* p : {&B.a, &B.b}) {
+                    const V3 q = ClosestOnSegment(*p, A.a, A.b);
+                    if (Sq(q.x - p->x) + Sq(q.y - p->y) <= 256.0f && std::fabs(q.z - p->z) <= 64.0f && Dist3Sq(q, A.a) >= 1024.0f && Dist3Sq(q, A.b) >= 1024.0f)
+                        out->push_back({A.nav, A.tri, A.edge, A.a, A.b, q});
+                }
+            }
+        }
+    }
+}
+
+uint32_t CoverField(uint32_t word, int edge) {
+    if (edge == 0) return (word >> 16) & 0x3F;
+    if (edge == 1) return (word >> 22) & 0x3F;
+    return 0;
+}
+
+// Splits triangle t of n at q on edge e. The first new triangle (q, o, a0) is appended; the second (a1, o, q) takes
+// the old one's place (the swap-with-last of the old triangle leaves exactly this). Returns the second's index (it
+// is where the rest of the edge, q to a1, now is: its edge 2).
+uint32_t SplitEdge(Nav& n, uint32_t t, int e, const V3& q) {
+    const Tri old = n.tris[t];
+    const uint16_t a0 = old.v[e], a1 = old.v[(e + 1) % 3], o = old.v[(e + 2) % 3];
+    const uint16_t qi = static_cast<uint16_t>(n.verts.size());
+    n.verts.push_back(q);
+    const uint16_t i1 = static_cast<uint16_t>(n.tris.size()), i2 = static_cast<uint16_t>(t);
+    const int k1 = (e + 2) % 3, k2 = (e + 1) % 3;  // the kept edges: o to a0, a1 to o
+    Tri t1, t2;
+    t1.v[0] = qi, t1.v[1] = o, t1.v[2] = a0;
+    t2.v[0] = a1, t2.v[1] = o, t2.v[2] = qi;
+    t1.slot[0] = i2;
+    t1.slot[1] = old.slot[k1];
+    t2.slot[0] = old.slot[k2];
+    t2.slot[1] = i1;
+    const uint32_t keep = old.word & 0x1FF0u;
+    t1.word = keep, t2.word = keep;
+    if (old.Link(k1)) t1.word |= 2u;
+    if (old.Link(k2)) t2.word |= 1u;
+    if (k1 < 2) t1.word |= CoverField(old.word, k1) << 22;
+    if (k2 < 2) t2.word |= CoverField(old.word, k2) << 16;
+    // The neighbour across o to a0 pointed at t: it now points at the first new triangle.
+    if (!old.Link(k1) && old.slot[k1] != 0xFFFF && old.slot[k1] < n.tris.size()) {
+        Tri& nb = n.tris[old.slot[k1]];
+        int fix = -1;
+        for (int j = 0; j < 3; ++j) {
+            if (nb.Link(j) || nb.slot[j] != t) continue;
+            if (nb.v[j] == a0 && nb.v[(j + 1) % 3] == o) fix = j;
+            else if (fix < 0) fix = j;
+        }
+        if (fix >= 0) nb.slot[fix] = i1;
+    }
+    n.tris[t] = t2;
+    n.tris.push_back(t1);
+    return i2;
+}
+
+}  // namespace
+
+Outcome FinalizeCell(const World& world, Handle cellId, const Options& opt) {
+    Outcome out;
+    auto cit = world.cells.find(cellId);
+    if (cit == world.cells.end() || cit->second.navs.empty()) {
+        out.noNavmeshes = true;
+        return out;
+    }
+    const CellInfo& cell = cit->second;
+    Work w;
+    w.world = &world;
+    for (Handle h : cell.navs) out.cellNavs.insert(h);
+
+    // The neighbours of an exterior cell (the four orthogonal ones that have navmeshes), in the order east, west, north, south.
+    Handle neighbour[4] = {0, 0, 0, 0};
+    std::vector<Handle> holders = cell.navs;
+    if (cell.exterior) {
+        for (int s = 0; s < 4; ++s) {
+            const Handle nc = world.CellAt(cell.world, cell.gx + kSideDx[s], cell.gy + kSideDy[s]);
+            if (!nc) continue;
+            const CellInfo& ci = world.cells.at(nc);
+            if (ci.navs.empty()) continue;
+            neighbour[s] = nc;
+            for (Handle h : ci.navs) holders.push_back(h);
+        }
+    }
+    for (Handle h : world.extraHolders)
+        if (world.navs.count(h)) holders.push_back(h);
+    {
+        std::set<Handle> seen;
+        std::vector<Handle> uniq;
+        for (Handle h : holders)
+            if (world.navs.count(h) && seen.insert(h).second) uniq.push_back(h);
+        holders = std::move(uniq);
+    }
+
+    std::set<Handle> stripDoors;
+
+    // 1. Strip: per navmesh of the cell, in array order.
+    for (Handle m : cell.navs) {
+        // 1a. portals into m held by any other navmesh.
+        for (Handle hh : holders) {
+            if (hh == m) continue;
+            const Nav& peek = w.Get(hh);
+            bool any = false;
+            for (const ELink& l : peek.links) any = any || (l.type == 0 && l.nav == m);
+            if (!any) continue;
+            Nav& h = w.Get(hh);
+            size_t i = 0;
+            while (i < h.links.size()) {
+                if (h.links[i].type == 0 && h.links[i].nav == m) {
+                    // A portal with no partner on the other side is a one-way leftover.
+                    bool back = false;
+                    for (const ELink& l : w.Get(m).links) back = back || (l.type == 0 && l.nav == hh);
+                    if (!back) {
+                        OneWayLink ow;
+                        ow.holder = hh;
+                        ow.target = m;
+                        ow.targetTri = h.links[i].tri;
+                        for (size_t ti = 0; ti < h.tris.size() && ow.tri == 0 && ow.edge == 0; ++ti)
+                            for (int e = 0; e < 3; ++e)
+                                if (h.tris[ti].Link(e) && h.tris[ti].slot[e] == i) {
+                                    ow.tri = static_cast<uint32_t>(ti), ow.edge = e;
+                                    break;
+                                }
+                        out.oneWay.push_back(ow);
+                    }
+                    RemoveLink(h, i);
+                    out.infoRebuild.insert(hh);
+                } else {
+                    ++i;
+                }
+            }
+        }
+        Nav& n = w.Get(m);
+        // 1b. its own portals (exterior only).
+        if (cell.exterior) {
+            size_t i = 0;
+            while (i < n.links.size()) {
+                if (n.links[i].type == 0) RemoveLink(n, i);
+                else ++i;
+            }
+        }
+        // 1c. door links, last to first; the flag on every triangle.
+        for (size_t k = n.doors.size(); k-- > 0;) {
+            if (n.doors[k].door) stripDoors.insert(n.doors[k].door);
+            n.doors.erase(n.doors.begin() + static_cast<std::ptrdiff_t>(k));
+        }
+        for (Tri& t : n.tris) t.word &= ~0x400u;
+    }
+
+    // 2. Portals, in an exterior cell: east, west, north, south.
+    if (cell.exterior) {
+        for (int s = 0; s < 4; ++s) {
+            if (!neighbour[s]) continue;
+            const Side4 side = static_cast<Side4>(s);
+            const CellInfo& nc = world.cells.at(neighbour[s]);
+            float line;
+            switch (side) {
+                case kEast: line = static_cast<float>(4096 * (cell.gx + 1)); break;
+                case kWest: line = static_cast<float>(4096 * cell.gx); break;
+                case kNorth: line = static_cast<float>(4096 * (cell.gy + 1)); break;
+                default: line = static_cast<float>(4096 * cell.gy); break;
+            }
+            // Pass 1: split T-junctions (one edge at a time; the lists are made again after each).
+            for (int guard = 0; guard < 1000; ++guard) {
+                std::vector<BEdge> lc = BorderEdges(w, cell.navs, side, line);
+                std::vector<BEdge> ln = BorderEdges(w, nc.navs, Opposite(side), line);
+                std::vector<SplitHit> hits;
+                FindSplits(lc, ln, &hits);
+                if (hits.empty()) break;
+                if (opt.split == 0) {
+                    // Not splitting: say what was found, once for each edge, and go on to matching.
+                    std::vector<std::tuple<Handle, uint32_t, int>> seen;
+                    for (const SplitHit& h : hits) {
+                        const auto key = std::make_tuple(h.nav, h.tri, h.edge);
+                        if (std::find(seen.begin(), seen.end(), key) != seen.end()) continue;
+                        seen.push_back(key);
+                        SplitPoint sp;
+                        sp.side = kSideChar[s], sp.nav = h.nav, sp.tri = h.tri, sp.edge = h.edge, sp.a = h.a, sp.b = h.b;
+                        for (const SplitHit& g : hits) {
+                            if (g.nav != h.nav || g.tri != h.tri || g.edge != h.edge) continue;
+                            bool dup = false;
+                            for (const V3& p : sp.points) dup = dup || (p.x == g.q.x && p.y == g.q.y && p.z == g.q.z);
+                            if (!dup) sp.points.push_back(g.q);
+                        }
+                        out.splits.push_back(sp);
+                    }
+                    break;
+                }
+                const SplitHit first = hits.front();
+                std::vector<V3> pts;
+                for (const SplitHit& h : hits) {
+                    if (h.nav != first.nav || h.tri != first.tri || h.edge != first.edge) continue;
+                    bool dup = false;
+                    for (const V3& p : pts) dup = dup || (p.x == h.q.x && p.y == h.q.y && p.z == h.q.z);
+                    if (!dup) pts.push_back(h.q);
+                }
+                std::sort(pts.begin(), pts.end(), [&](const V3& p, const V3& q) { return Dist3Sq(p, first.a) < Dist3Sq(q, first.a); });
+                SplitPoint sp;
+                sp.side = kSideChar[s];
+                sp.nav = first.nav;
+                sp.tri = first.tri;
+                sp.edge = first.edge;
+                sp.a = first.a;
+                sp.b = first.b;
+                sp.points = pts;
+                out.splits.push_back(sp);
+                out.infoRebuild.insert(first.nav);
+                Nav& n = w.Get(first.nav);
+                uint32_t tri = first.tri;
+                int edge = first.edge;
+                for (const V3& q : pts) {
+                    tri = SplitEdge(n, tri, edge, q);
+                    edge = 2;  // the rest of the edge, q to a1
+                }
+            }
+            // Pass 2: match and link.
+            std::vector<BEdge> lc = BorderEdges(w, cell.navs, side, line);
+            std::vector<BEdge> ln = BorderEdges(w, nc.navs, Opposite(side), line);
+            for (const BEdge& A : lc) {
+                size_t found = ln.size();
+                for (size_t bi = 0; bi < ln.size(); ++bi) {
+                    const BEdge& B = ln[bi];
+                    if (Sq(B.a.x - A.b.x) + Sq(B.a.y - A.b.y) < 256.0f && std::fabs(B.a.z - A.b.z) < 64.0f && Sq(B.b.x - A.a.x) + Sq(B.b.y - A.a.y) < 256.0f &&
+                        std::fabs(B.b.z - A.a.z) < 64.0f) {
+                        found = bi;
+                        break;
+                    }
+                }
+                if (found == ln.size()) continue;
+                const BEdge B = ln[found];
+                ln.erase(ln.begin() + static_cast<std::ptrdiff_t>(found));
+                if (A.nav == B.nav && A.tri == B.tri) continue;
+                auto put = [&](const BEdge& x, const BEdge& y) {
+                    Nav& n = w.Get(x.nav);
+                    Tri& t = n.tris[x.tri];
+                    size_t idx;
+                    if (t.Link(x.edge) && t.slot[x.edge] < n.links.size()) {
+                        idx = t.slot[x.edge];
+                    } else {
+                        idx = n.links.size();
+                        n.links.push_back(ELink());
+                        t.word |= 1u << x.edge;
+                        t.slot[x.edge] = static_cast<uint16_t>(idx);
+                    }
+                    n.links[idx].type = 0;
+                    n.links[idx].nav = y.nav;
+                    n.links[idx].tri = static_cast<uint16_t>(y.tri);
+                };
+                put(A, B);
+                put(B, A);
+                out.infoRebuild.insert(A.nav);
+                out.infoRebuild.insert(B.nav);
+            }
+        }
+    }
+
+    // 3. Grid of every navmesh of the cell.
+    for (Handle m : cell.navs) BuildGrid(&w.Get(m), opt.safeGrid);
+
+    // 4. Doors whose marker lies in the cell.
+    std::map<Handle, DoorWanted> wanted;
+    for (Handle d : stripDoors) {
+        DoorWanted dw;
+        dw.door = d;
+        wanted[d] = dw;
+    }
+    {
+        std::vector<const DoorInfo*> mine;
+        for (const auto& [id, d] : world.doors) {
+            if (!d.hasMarker) continue;
+            bool in = false;
+            if (cell.exterior) {
+                auto dc = world.cells.find(d.cell);
+                if (dc != world.cells.end() && dc->second.world == cell.world) {
+                    const int32_t gx = static_cast<int32_t>(std::floor(d.marker.x / 4096.0f)), gy = static_cast<int32_t>(std::floor(d.marker.y / 4096.0f));
+                    in = gx == cell.gx && gy == cell.gy;
+                }
+            } else {
+                in = d.cell == cell.id;
+            }
+            if (in) mine.push_back(&d);
+        }
+        std::sort(mine.begin(), mine.end(), [](const DoorInfo* a, const DoorInfo* b) { return a->order != b->order ? a->order < b->order : a->id < b->id; });
+        for (const DoorInfo* d : mine) {
+            DoorWanted dw;
+            dw.door = d->id;
+            bool placed = false;
+            for (Handle m : cell.navs) {
+                Nav& n = w.Get(m);
+                const int t = FindTriangleAt(n, d->marker);
+                if (t < 0) continue;
+                DLink l;
+                l.tri = static_cast<uint16_t>(t);
+                l.crc = kDoorCrc;
+                l.door = d->id;
+                n.doors.push_back(l);
+                n.tris[static_cast<size_t>(t)].word |= 0x400u;
+                dw.has = true, dw.nav = m, dw.tri = static_cast<uint16_t>(t);
+                placed = true;
+                break;
+            }
+            if (!placed) out.markerOnNoNav.push_back(d->id);
+            wanted[d->id] = dw;
+        }
+    }
+
+    // What differs now: a navmesh that is only in another table order is kept as it was.
+    auto settle = [&]() {
+        for (auto& [h, n] : w.cur) {
+            const Nav& orig = world.navs.at(h);
+            if (SameIgnoringTableOrder(orig, n)) {
+                if (!(orig.links == n.links) || !(orig.doors == n.doors)) {
+                    if (std::find(out.restoredOrder.begin(), out.restoredOrder.end(), h) == out.restoredOrder.end()) out.restoredOrder.push_back(h);
+                }
+                n = orig;
+            }
+        }
+    };
+    settle();
+    std::set<Handle> save;
+    for (auto& [h, n] : w.cur)
+        if (!SameIgnoringTableOrder(world.navs.at(h), n)) save.insert(h);
+
+    // 6. What saving a changed navmesh does: the grid of one outside the cell, the cover list, the pieces, XNDP.
+    for (Handle m : cell.navs) save.insert(m);
+    for (Handle h : save) {
+        Nav& n = w.Get(h);
+        if (!out.cellNavs.count(h)) BuildGrid(&n, opt.safeGrid);
+        n.cover = CoverList(n);
+    }
+    settle();
+    for (auto& [h, n] : w.cur)
+        if (!SameIgnoringTableOrder(world.navs.at(h), n)) out.changed.insert(h);
+    for (Handle h : out.changed) out.infoRebuild.insert(h);
+    for (Handle h : out.cellNavs) out.infoRebuild.insert(h);
+    for (Handle h : save) {
+        const uint32_t pieces = Islands(w.Get(h));
+        if (pieces > 1) out.islands.push_back({h, pieces});
+    }
+    for (Handle h : save) {
+        const Nav& n = w.Get(h);
+        for (const DLink& l : n.doors) {
+            if (!l.door) continue;
+            DoorWanted dw;
+            dw.door = l.door;
+            dw.has = true;
+            dw.nav = h;
+            dw.tri = l.tri;
+            wanted[l.door] = dw;
+        }
+    }
+    for (const auto& [d, dw] : wanted) out.doors.push_back(dw);
+    out.navs = w.cur;
+    return out;
+}
+
+// --- the navmesh info map -----------------------------------------------------------------------------------------------
+
+bool Nvmi::operator==(const Nvmi& o) const {
+    return nav == o.nav && flags == o.flags && std::memcmp(approx, o.approx, sizeof(approx)) == 0 && std::memcmp(&pct, &o.pct, 4) == 0 && edge == o.edge && prefEdge == o.prefEdge &&
+           doors == o.doors && hasIsland == o.hasIsland && island == o.island && crc == o.crc && world == o.world && cell == o.cell && gy == o.gy && gx == o.gx;
+}
+
+Nvmi BuildNvmi(Handle id, const Nav& n, uint32_t oldFlags, const NviContext& ctx) {
+    Nvmi e;
+    e.nav = id;
+    e.flags = oldFlags & 0x40u;
+    if (n.tris.empty()) e.flags |= 0x08u;
+    float sx = 0, sy = 0, sz = 0;
+    for (const V3& v : n.verts) sx += v.x, sy += v.y, sz += v.z;
+    if (!n.verts.empty()) {
+        const float inv = 1.0f / static_cast<float>(n.verts.size());
+        e.approx[0] = sx * inv, e.approx[1] = sy * inv, e.approx[2] = sz * inv;
+    }
+    if (!n.tris.empty()) {
+        size_t pref = 0;
+        for (const Tri& t : n.tris) pref += (t.word & 0x40) ? 1 : 0;
+        e.pct = static_cast<float>(pref) / static_cast<float>(n.tris.size());
+    }
+    std::vector<Handle> list;
+    size_t nn = 0;
+    for (const Tri& t : n.tris) {
+        for (int k = 0; k < 3; ++k) {
+            if (!t.Link(k)) continue;
+            if (t.slot[k] >= n.links.size()) continue;
+            const ELink& l = n.links[t.slot[k]];
+            if (l.nav == 0 || l.tri == 0xFFFF || l.nav == id) continue;
+            if (ctx.hasInfo && !ctx.hasInfo(l.nav)) continue;
+            const bool pref = (t.word & 0x40) != 0;
+            size_t i = list.size();
+            for (size_t j = 0; j < list.size(); ++j)
+                if (list[j] == l.nav) {
+                    i = j;
+                    break;
+                }
+            const bool found = i != list.size();
+            if (found && pref && i < nn) {
+                if (i < nn - 1) std::swap(list[i], list[nn - 1]);
+                nn -= 1;
+            }
+            if (!found) {
+                if (pref) {
+                    list.push_back(l.nav);
+                } else {
+                    list.insert(list.begin(), l.nav);
+                    nn += 1;
+                }
+            }
+        }
+    }
+    e.edge.assign(list.begin(), list.begin() + static_cast<std::ptrdiff_t>(nn));
+    e.prefEdge.assign(list.begin() + static_cast<std::ptrdiff_t>(nn), list.end());
+    for (const DLink& d : n.doors)
+        if (d.door) e.doors.push_back({d.crc, d.door});
+    e.crc = n.crc;
+    return e;
+}
+
+bool ParseNvmi(const uint8_t* d, size_t n, const std::function<Handle(uint32_t)>& handleOf, Nvmi* out, std::string* why) {
+    Reader r{d, n};
+    auto fail = [&](const char* m) {
+        if (why) *why = m;
+        return false;
+    };
+    *out = Nvmi();
+    out->nav = handleOf(r.U32());
+    out->flags = r.U32();
+    for (float& f : out->approx) f = r.F32();
+    out->pct = r.F32();
+    uint32_t k = r.U32();
+    if (!r.ok || static_cast<uint64_t>(k) * 4 > r.Left()) return fail("the edge link count runs past the data");
+    for (uint32_t i = 0; i < k; ++i) out->edge.push_back(handleOf(r.U32()));
+    k = r.U32();
+    if (!r.ok || static_cast<uint64_t>(k) * 4 > r.Left()) return fail("the preferred edge link count runs past the data");
+    for (uint32_t i = 0; i < k; ++i) out->prefEdge.push_back(handleOf(r.U32()));
+    k = r.U32();
+    if (!r.ok || static_cast<uint64_t>(k) * 8 > r.Left()) return fail("the door link count runs past the data");
+    for (uint32_t i = 0; i < k; ++i) {
+        const uint32_t crc = r.U32();
+        out->doors.push_back({crc, handleOf(r.U32())});
+    }
+    out->hasIsland = r.U8() != 0;
+    if (out->hasIsland) {
+        const size_t start = r.p;
+        if (!r.Need(24)) return fail("the island bounds run past the data");
+        r.p += 24;
+        const uint32_t tc = r.U32();
+        if (!r.ok || static_cast<uint64_t>(tc) * 6 > r.Left()) return fail("the island triangle count runs past the data");
+        r.p += static_cast<size_t>(tc) * 6;
+        const uint32_t vc = r.U32();
+        if (!r.ok || static_cast<uint64_t>(vc) * 12 > r.Left()) return fail("the island vertex count runs past the data");
+        r.p += static_cast<size_t>(vc) * 12;
+        out->island.assign(d + start, d + r.p);
+    }
+    out->crc = r.U32();
+    out->world = handleOf(r.U32());
+    if (out->world == 0) {
+        out->cell = handleOf(r.U32());
+    } else {
+        out->gy = static_cast<int16_t>(r.U16());
+        out->gx = static_cast<int16_t>(r.U16());
+    }
+    if (!r.ok) return fail("the entry runs past the data");
+    if (r.Left() != 0) return fail("bytes trail the entry");
+    return true;
+}
+
+bool SerializeNvmi(const Nvmi& e, const std::function<bool(Handle, uint32_t*)>& stored, Bytes* out, std::string* why) {
+    out->clear();
+    auto put = [&](Handle h) {
+        uint32_t s = 0;
+        if (!stored(h, &s)) {
+            if (why) *why = "a form the plugin cannot name";
+            return false;
+        }
+        PutU32(out, s);
+        return true;
+    };
+    if (!put(e.nav)) return false;
+    PutU32(out, e.flags);
+    for (float f : e.approx) PutF32(out, f);
+    PutF32(out, e.pct);
+    PutU32(out, static_cast<uint32_t>(e.edge.size()));
+    for (Handle h : e.edge)
+        if (!put(h)) return false;
+    PutU32(out, static_cast<uint32_t>(e.prefEdge.size()));
+    for (Handle h : e.prefEdge)
+        if (!put(h)) return false;
+    PutU32(out, static_cast<uint32_t>(e.doors.size()));
+    for (const auto& dl : e.doors) {
+        PutU32(out, dl.first);
+        if (!put(dl.second)) return false;
+    }
+    out->push_back(e.hasIsland ? 1 : 0);
+    if (e.hasIsland) out->insert(out->end(), e.island.begin(), e.island.end());
+    PutU32(out, e.crc);
+    if (e.world == 0) {
+        PutU32(out, 0);
+        if (!put(e.cell)) return false;
+    } else {
+        if (!put(e.world)) return false;
+        PutU16(out, static_cast<uint16_t>(e.gy));
+        PutU16(out, static_cast<uint16_t>(e.gx));
+    }
+    return true;
+}
+
+Bytes BoxIsland(V3 lo, V3 hi) {
+    Bytes b;
+    PutF32(&b, lo.x), PutF32(&b, lo.y), PutF32(&b, lo.z);
+    PutF32(&b, hi.x), PutF32(&b, hi.y), PutF32(&b, hi.z);
+    PutU32(&b, 0);
+    PutU32(&b, 0);
+    return b;
+}
+
+std::vector<BoundsResult> ComputeBounds(const std::vector<const Nav*>& navs) {
+    std::vector<BoundsResult> out(navs.size());
+    if (navs.size() < 2) return out;
+    std::vector<V3> lo(navs.size()), hi(navs.size());
+    std::vector<bool> has(navs.size(), false);
+    for (size_t i = 0; i < navs.size(); ++i) has[i] = UsedBounds(*navs[i], &lo[i], &hi[i]);
+    bool overlap = false;
+    for (size_t i = 0; i < navs.size() && !overlap; ++i) {
+        for (size_t j = i + 1; j < navs.size(); ++j) {
+            if (!has[i] || !has[j]) continue;
+            if (lo[i].x < hi[j].x && lo[j].x < hi[i].x && lo[i].y < hi[j].y && lo[j].y < hi[i].y && lo[i].z - 180.0f < hi[j].z + 180.0f &&
+                lo[j].z - 180.0f < hi[i].z + 180.0f) {
+                overlap = true;
+                break;
+            }
+        }
+    }
+    for (size_t i = 0; i < navs.size(); ++i) {
+        if (overlap) {
+            out[i].kind = BoundsResult::Overlap;
+        } else if (i + 1 < navs.size() && has[i]) {
+            out[i].kind = BoundsResult::Box;
+            out[i].lo = lo[i];
+            out[i].hi = hi[i];
+        }
+    }
+    return out;
+}
+
+}  // namespace skqe::edit::navfin

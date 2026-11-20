@@ -9,6 +9,8 @@
 #include "edit/upgrade_le.h"
 #include "edit/vmad.h"
 #include "edit/nav_geometry.h"
+#include "edit/nav_finalize.h"
+#include "edit/nav_finalize_view.h"
 #include "data_files.h"
 #include "itm.h"
 #include "plugin.h"
@@ -22,6 +24,7 @@
 #include <cstring>
 #include <deque>
 #include <limits>
+#include <filesystem>
 #include <fstream>
 #include <functional>
 #include <set>
@@ -604,6 +607,7 @@ struct NavFile {
     std::vector<const Record*> recs;
     std::vector<NavRec> info;
     bool gridRead = false;
+    std::shared_ptr<navfin::FileScan> scan;  // finalize-navmesh: the file's cells, navmeshes, doors and NAVI, read once
 };
 struct Editor::NavCache {
     std::map<std::string, std::shared_ptr<NavFile>> files;
@@ -3781,6 +3785,15 @@ struct Editor::Impl {
             return Fail("bad_op", "entry names the leveled-list entry a COED belongs to; it means nothing for " + rt + " " + SigText(sig) +
                                         " (give after / before with occurrence to place it)");
         }
+        // A navmesh's geometry is one subrecord that the geometry rules judge when it is set (raw bytes, a vertex, a triangle
+        // index): adding it whole would write it past them.
+        if (rt == "NAVM" && SigIs(sig, "NVNM")) {
+            if (!BoolOr(op, "force", false)) {
+                return Fail("navmesh_geometry", formText + ": add-sub of NVNM would write a navmesh's geometry past the geometry rules (a NAVM has one NVNM; set NVNM with raw bytes, move-vertex, move-edge "
+                                                    "and snap-edge-to-cell-border change it under those rules; force adds it)");
+            }
+            Warn(formText + ": NVNM added (forced): the geometry rules did not judge it");
+        }
         // (an inner call of this op, for the bytes it settled on, was checked by the outer one: loadOnlyChecked_,
         // which an op can't set)
         if (!loadOnlyChecked_ && !CheckLoadOnly(rt, sig, op, formText)) return false;
@@ -4014,6 +4027,15 @@ struct Editor::Impl {
         if (!FindUnique(formText, op, &path, &stored)) return false;
         const Node& node = *doc.At(path);
         std::string rt = TypeOf(node);
+        // A navmesh's geometry is one subrecord: taking it out leaves a navmesh with none, which none of the geometry
+        // rules judge. delete-record removes a navmesh; set NVNM (raw bytes, or a vertex) is guarded.
+        if (rt == "NAVM" && SigIs(sig, "NVNM")) {
+            if (!force) {
+                return Fail("navmesh_geometry", formText + ": remove-sub of NVNM would leave the navmesh without geometry, which no geometry rule judges (delete-record deletes a navmesh; "
+                                                    "set NVNM with raw bytes, move-vertex, move-edge and snap-edge-to-cell-border change it under the geometry rules; force removes it)");
+            }
+            Warn(formText + ": NVNM removed (forced): the navmesh has no geometry");
+        }
         OwnedBody b;
         if (!LoadBody(node, &b)) return false;
         std::vector<size_t> occ;
@@ -9864,6 +9886,7 @@ struct Editor::Impl {
 #include "edit/ops_items.inc"
 #include "edit/ops_cycles.inc"
 #include "edit/ops_navgeom.inc"
+#include "edit/ops_navfinalize.inc"
 
     bool Dispatch(const Value& op) {
         if (op.kind() != Value::Kind::Map) return Fail("bad_op", "an op is a JSON object");
@@ -9947,6 +9970,7 @@ struct Editor::Impl {
         if (name == "move-vertex") return OpMoveVertex(op);
         if (name == "move-edge") return OpMoveEdge(op);
         if (name == "snap-edge-to-cell-border") return OpSnapEdge(op);
+        if (name == "finalize-navmesh") return OpFinalizeNavmesh(op);
         if (name == "undelete-refs") return OpClean(op, true, false);
         if (name == "clean-itm") return OpClean(op, false, true);
         if (name == "clean") return OpClean(op, true, true);
@@ -11674,7 +11698,24 @@ const char* OpHelp() {
       its triangle's third point strictly inside and the cell's interior on its left (east: northward, west: southward,
       north: westward, south: eastward), else not_border_edge. Both ends take the line's coordinate, the other two
       stay. Over 64 units away asks too_far. An edge already on the line is "unchanged".
-  Conditions: set CTDA[n].type_flags changing the Use Global bit needs the
+)" R"(  {"op":"finalize-navmesh","cell":C[,"split-tjunctions":"ask|yes|no"][,"grid":"ck|safe"][,"plan":true]}
+      What the Creation Kit's Finalize Cell does to the navmeshes of cell C (Owner.esm:XXXXXX), from plugin data alone: the
+      cell's stale portals (and the ones other navmeshes hold into it) and door links are stripped, the portals along
+      the four borders of an exterior cell are made again (a neighbour vertex that lies along a border edge splits that
+      edge first: the split_tjunction question, "split-tjunctions" ask by default, yes splits, no leaves the edges
+      unlinked), every triangle grid of the cell is rebuilt ("grid" ck: the Creation Kit's rule; safe: no height
+      filter and touches count, a superset), the doors whose teleport marker lies in the cell get a door link on the
+      triangle under it and an XNDP, a changed navmesh gets the save-time rules (its cover list, its grid, door XNDP;
+      pieces that are not joined are reported, never split off), and the navmesh info entries of the cell's and of the
+      changed navmeshes, with the island bounds of the cell and its neighbours, are rebuilt in NAVI (NVPP is copied).
+      Needs --data and, for the plugins after the masters, --load-order: the masters, the plugins before this one in
+      the load order (all of them when it is not in it) and this plugin are read; only records whose bytes change are
+      written, as overrides of the winners (a navmesh whose link tables only come out in another order stays as it
+      was). "plan":true reports without writing. The result's "finalize" lists, for each navmesh changed, the links
+      added and removed, the doors' XNDP, the splits, the pieces, the one-way portals removed, door markers on no
+      navmesh, and the info entries. Refused: needs_data, not_found (no such cell), bad_op, not_decodable (a navmesh of
+      the cell does not read), split_tjunction (the question above).
+)" R"(  Conditions: set CTDA[n].type_flags changing the Use Global bit needs the
       new comparison value in the same op ("comp_value": a GLOB, or a number),
       unless it is zero (force zeroes it); set CTDA[n].run_on clears the
       reference when the new run on has none; Reference (2) needs "reference"
@@ -11873,6 +11914,7 @@ const std::vector<ConfirmKind>& ConfirmKinds() {
         {"folded_triangle", "a navmesh geometry change turns a triangle over"},
         {"portal_break", "a navmesh geometry change moves the end of a portal edge past the portal tolerance"},
         {"too_far", "snap-edge-to-cell-border: the edge is more than 64 units from the cell line"},
+        {"split_tjunction", "finalize-navmesh: a border edge of the cell would be split where a neighbour's vertex lies along it"},
         {"unknown_area", "an exterior reference's new position is in no cell with land (it leaves the world's known area)"},
         {"persistence_needed", "a placed reference the Creation Kit keeps persistent (it has a reason) loses its Persistent flag (force does not pass it)"},
         {"make_persistent", "a field now points at a temporary placed reference that must be persistent: set its Persistent flag"},
@@ -11930,6 +11972,11 @@ std::string ResultJson(const OpResult& r) {
         Value s;
         std::string err;
         if (ParseJson(r.stale, &s, &err)) v.Set("stale", std::move(s));
+    }
+    if (!r.report.empty()) {
+        Value s;
+        std::string err;
+        if (ParseJson(r.report, &s, &err)) v.Set("finalize", std::move(s));
     }
     return JsonOf(v);
 }

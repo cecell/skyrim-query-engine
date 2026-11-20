@@ -118,6 +118,9 @@ struct OpResult {
     // (ResultJson writes it under "stale"): the vertices moved, the triangles using them, the grid, the edge links and door
     // links on those triangles, and the navmesh info entry. Empty: none.
     std::string stale;
+    // finalize-navmesh: what it found and did, as JSON (ResultJson writes it under "finalize"): the navmeshes changed with
+    // their links added and removed, the doors, the splits, the islands, the info entries. Empty: none.
+    std::string report;
 };
 
 // Refusals an op passes when its "confirm" list names them ({"op":"set",...,"confirm":["cell_crossing"]}; the CLI:
@@ -227,6 +230,9 @@ public:
     void SetLoadOrder(const std::vector<std::string>& names);
 
     const std::vector<std::string>& masters() const { return masters_; }
+    // Share the file scans and the portal index of another editor that has the same data folder (set it first): a run over
+    // many plugins or cells reads each master once.
+    void AdoptNavCache(const Editor& other) { navCache_ = other.navCache_; }
 
     // Every FormID the catalog marks in a record's fields, as (field signature, value), in field order. False when
     // the body will not inflate or cannot be split. Safe to call from several threads at once.

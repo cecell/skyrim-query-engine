@@ -1,0 +1,814 @@
+    // --- finalize-navmesh ----------------------------------------------------------------------------------------------
+    // Included inside Editor::Impl (ops.cpp). finalize-navmesh runs what the Creation Kit's Finalize Cell does to a
+    // cell's navmeshes, from plugin data alone (nav_finalize.h has the rules): the stale portals and door links are
+    // stripped, the cell-border portals are made again (T-junctions split first, after the finalize_split question),
+    // the triangle grids are rebuilt, the doors whose teleport marker lies in the cell are linked (XNDP), a changed
+    // navmesh gets the save-time rules (cover list, grid, door XNDP), and the navmesh info map entries of the cell and
+    // of the navmeshes that changed, with the bounds of the cell and its neighbours, are rebuilt in NAVI (its path
+    // list, NVPP, is copied as it is). The plugin is the output: only records whose bytes change are written into it,
+    // as overrides of the load order's winners. The load order is read from --data and --load-order: the masters, the
+    // plugins before this one in the load order (all of them when this plugin is not in it), then this plugin.
+
+    struct FinIds {
+        std::map<std::string, navfin::Handle> ids;  // lower-case key -> handle
+        std::vector<std::string> text{std::string()};
+        std::map<std::string, std::string> proper;  // lower-case owner -> the owner as its own file is named
+        navfin::Handle Of(const std::string& key) {
+            if (key.empty()) return 0;
+            const std::string low = navfin::LowerKey(key);
+            auto it = ids.find(low);
+            if (it != ids.end()) return it->second;
+            const navfin::Handle h = static_cast<navfin::Handle>(text.size());
+            ids[low] = h;
+            text.push_back(low);
+            return h;
+        }
+        // "Owner.esm:XXXXXX" with the owner in its proper spelling.
+        std::string Proper(navfin::Handle h) const {
+            if (h == 0 || h >= text.size()) return std::string();
+            const std::string& low = text[h];
+            const size_t colon = low.rfind(':');
+            std::string owner = low.substr(0, colon);
+            auto p = proper.find(owner);
+            if (p != proper.end()) owner = p->second;
+            std::string id = low.substr(colon + 1);
+            for (char& c : id) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+            return owner + ":" + id;
+        }
+        std::string Owner(navfin::Handle h) const {
+            const std::string p = Proper(h);
+            return p.substr(0, p.rfind(':'));
+        }
+    };
+
+    // A file name as the file system spells it (the load order may have it in lower case).
+    static std::string FinProperName(const std::wstring& dir, const std::string& name) {
+        const std::wstring p = dir + L"\\" + WidenUtf8(name);
+        WIN32_FIND_DATAW fd;
+        HANDLE h = FindFirstFileW(p.c_str(), &fd);
+        if (h == INVALID_HANDLE_VALUE) return name;
+        FindClose(h);
+        const std::wstring w = fd.cFileName;
+        int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, nullptr, 0, nullptr, nullptr);
+        std::string s(static_cast<size_t>(std::max(n - 1, 0)), '\0');
+        WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, s.data(), n, nullptr, nullptr);
+        return s;
+    }
+
+    // The plugins to read, in load order: the masters, the load order's plugins before this one.
+    std::vector<std::string> FinFileNames() {
+        std::vector<std::string> names;
+        // The five base masters always load first, in this order, whether the plugin names them or not.
+        for (const char* b : {"Skyrim.esm", "Update.esm", "Dawnguard.esm", "HearthFires.esm", "Dragonborn.esm"})
+            if (GetFileAttributesW((e.dataDir_ + L"\\" + WidenUtf8(b)).c_str()) != INVALID_FILE_ATTRIBUTES) names.push_back(b);
+        {
+            std::set<std::string> seen;
+            for (const std::string& n : names) seen.insert(LowerKey(n));
+            for (const std::string& n : NavSearchFiles())
+                if (seen.insert(LowerKey(n)).second) names.push_back(n);
+        }
+        if (!e.loadRank_.empty()) {
+            auto rank = [&](const std::string& n) {
+                auto it = e.loadRank_.find(LowerKey(n));
+                return it == e.loadRank_.end() ? 4.5 : static_cast<double>(it->second);
+            };
+            std::stable_sort(names.begin(), names.end(), [&](const std::string& a, const std::string& b) { return rank(a) < rank(b); });
+        }
+        return names;
+    }
+
+    static Value FinV3(const navfin::V3& v) {
+        Value l = Value::List();
+        l.Items().push_back(Value::Float(v.x));
+        l.Items().push_back(Value::Float(v.y));
+        l.Items().push_back(Value::Float(v.z));
+        return l;
+    }
+
+    // One navmesh's links as "triangle:edge" -> "type,target,target triangle", for the report.
+    static std::map<std::pair<uint32_t, int>, navfin::ELink> FinEdgeLinks(const navfin::Nav& n) {
+        std::map<std::pair<uint32_t, int>, navfin::ELink> m;
+        for (size_t ti = 0; ti < n.tris.size(); ++ti)
+            for (int k = 0; k < 3; ++k)
+                if (n.tris[ti].Link(k) && n.tris[ti].slot[k] < n.links.size()) m[{static_cast<uint32_t>(ti), k}] = n.links[n.tris[ti].slot[k]];
+        return m;
+    }
+
+    bool OpFinalizeNavmesh(const Value& op) {
+        NodePtr keepAlive = doc.rootPtr();
+        using namespace navfin;
+        const std::string cellText = StrOr(op, "cell", "");
+        if (cellText.empty()) return Fail("bad_op", "finalize-navmesh needs cell: the CELL as Owner.esm:XXXXXX");
+        const std::string cellKey = NormalKey(cellText);
+        if (cellKey.empty()) return Fail("bad_op", "cell: expected Owner.esm:XXXXXX, got " + cellText);
+        std::string splitMode = StrOr(op, "split-tjunctions", "");
+        if (splitMode.empty()) splitMode = StrOr(op, "splitTjunctions", "ask");
+        if (splitMode != "ask" && splitMode != "yes" && splitMode != "no") return Fail("bad_op", "split-tjunctions is ask, yes or no");
+        const std::string gridMode = StrOr(op, "grid", "ck");
+        if (gridMode != "ck" && gridMode != "safe") return Fail("bad_op", "grid is ck or safe");
+        const bool plan = BoolOr(op, "plan", false);
+        if (e.dataDir_.empty()) return Fail("needs_data", "finalize-navmesh reads the masters and the load order's plugins: give --data (and --load-order)");
+
+        // --- the plugins ---------------------------------------------------------------------------------------------
+        FinIds ids;
+        Editor::NavCache& cache = NavIndex();
+        std::vector<std::shared_ptr<FileScan>> scans;
+        for (const std::string& name : FinFileNames()) {
+            NavFile* f = NavOpenFile(cache, name);
+            if (!f->plugin) {
+                Warn(name + " " + f->error + ": its cells, navmeshes and doors were not read");
+                continue;
+            }
+            if (!f->scan) f->scan = ScanFile(*f->plugin, f->name);
+            ids.proper[LowerKey(f->name)] = FinProperName(e.dataDir_, f->name);
+            scans.push_back(f->scan);
+        }
+        ids.proper[LowerKey(doc.name())] = doc.name();
+        Bytes selfBytes;
+        {
+            std::string err;
+            if (!doc.Serialize(&selfBytes, WriteOptions(), &err)) return Fail("internal", "the plugin does not serialize: " + err);
+        }
+        std::string err;
+        std::unique_ptr<Plugin> self = Plugin::FromMemory(selfBytes.data(), selfBytes.size(), doc.name(), cat, &err);
+        if (!self) return Fail("internal", "the plugin does not read back: " + err);
+        std::shared_ptr<FileScan> selfScan = ScanFile(*self, doc.name());
+        scans.push_back(selfScan);
+        for (const std::string& m : e.masters_) {
+            const std::string low = LowerKey(m);
+            if (!ids.proper.count(low)) ids.proper[low] = m;
+        }
+        const View view = BuildView(scans);
+
+        auto cellIt = view.cells.find(cellKey);
+        if (cellIt == view.cells.end() || view.Cell(cellIt->second).deleted)
+            return Fail("not_found", cellText + " is not a cell of this load order (the masters, the plugins before " + doc.name() + ", and " + doc.name() + ")");
+        const ScanCell& cellRec = view.Cell(cellIt->second);
+        const bool exterior = !cellRec.worldKey.empty();
+        if (exterior && (!cellRec.hasGrid || cellRec.persistent)) return Fail("bad_op", cellText + " is a persistent cell (no grid position): it has no navmeshes to finalize");
+
+        // --- the world -----------------------------------------------------------------------------------------------
+        World world;
+        std::set<std::string> loadedNavs;
+        auto handleOfIn = [&](const Plugin* pl) {
+            return [&ids, pl](uint32_t st) -> Handle { return st ? ids.Of(pl->FormKey(st)) : 0; };
+        };
+        auto loadNav = [&](const std::string& navKey, std::string* why) -> bool {
+            if (loadedNavs.count(navKey)) return true;
+            const View::NavW& w = view.navs.at(navKey);
+            const ScanNav& sn = view.Nav(w);
+            const Plugin* pl = w.file->plugin;
+            const Record* rec = pl->Find(sn.stored);
+            std::vector<Plugin::RawSub> subs;
+            if (!rec || !pl->RawSubrecords(*rec, &subs)) {
+                *why = "the record cannot be read";
+                return false;
+            }
+            for (const auto& s : subs) {
+                if (s.sig != "NVNM") continue;
+                Nav nav;
+                if (!ParseNvnm(s.bytes.data(), s.bytes.size(), handleOfIn(pl), &nav, why)) return false;
+                world.navs[ids.Of(navKey)] = std::move(nav);
+                loadedNavs.insert(navKey);
+                return true;
+            }
+            *why = "no NVNM";
+            return false;
+        };
+        // A cell and its navmeshes (live ones with a readable NVNM, in array order).
+        auto addCell = [&](const std::string& ckey, bool must) -> Handle {
+            auto it = view.cells.find(ckey);
+            if (it == view.cells.end()) return 0;
+            const ScanCell& sc = view.Cell(it->second);
+            CellInfo ci;
+            ci.id = ids.Of(ckey);
+            ci.exterior = !sc.worldKey.empty();
+            ci.world = ids.Of(sc.worldKey);
+            ci.gx = sc.gx, ci.gy = sc.gy;
+            auto nl = view.navsOfCell.find(ckey);
+            if (nl != view.navsOfCell.end()) {
+                for (const std::string& nk : nl->second) {
+                    std::string why;
+                    if (!loadNav(nk, &why)) {
+                        if (must) {
+                            Fail("not_decodable", ids.Proper(ids.Of(nk)) + ": the NVNM does not read (" + why + "): nothing was done");
+                            return ~0u;
+                        }
+                        Warn(ids.Proper(ids.Of(nk)) + ": the NVNM does not read (" + why + "): it is left out");
+                        continue;
+                    }
+                    ci.navs.push_back(ids.Of(nk));
+                }
+            }
+            world.cells[ci.id] = ci;
+            return ci.id;
+        };
+        const Handle cellH = addCell(cellKey, true);
+        if (cellH == ~0u) return false;
+        if (exterior) {
+            const int dx[4] = {1, -1, 0, 0}, dy[4] = {0, 0, 1, -1};
+            for (int s = 0; s < 4; ++s) {
+                auto g = view.grid.find(std::make_tuple(cellRec.worldKey, cellRec.gx + dx[s], cellRec.gy + dy[s]));
+                if (g == view.grid.end()) continue;
+                if (addCell(g->second, false) == ~0u) return false;
+            }
+        }
+        const CellInfo& cellInfo = world.cells.at(cellH);
+        if (cellInfo.navs.empty()) {
+            res.report = "{\"cell\":\"" + ids.Proper(cellH) + "\",\"navmeshes\":0,\"note\":\"the cell has no navmeshes: nothing to finalize\"}";
+            Warn(ids.Proper(cellH) + " has no navmeshes: nothing was done");
+            return true;
+        }
+        // Navmeshes that hold a portal into the cell's navmeshes by their info entries but are not in the cells above.
+        auto baselineOf = [&](const std::string& navKey, Nvmi* out) -> bool {
+            auto it = view.nvmi.find(navKey);
+            if (it == view.nvmi.end()) return false;
+            const Plugin* pl = it->second.file->plugin;
+            std::string why;
+            return ParseNvmi(it->second.file->naviSubs[it->second.sub].bytes.data(), it->second.file->naviSubs[it->second.sub].bytes.size(), handleOfIn(pl), out, &why);
+        };
+        for (Handle h : std::vector<Handle>(cellInfo.navs)) {
+            Nvmi b;
+            if (!baselineOf(ids.text[h], &b)) continue;
+            for (const auto* list : {&b.edge, &b.prefEdge}) {
+                for (Handle t : *list) {
+                    if (world.navs.count(t)) continue;
+                    auto vn = view.navs.find(ids.text[t]);
+                    if (vn == view.navs.end() || view.Nav(vn->second).deleted || !view.Nav(vn->second).hasNvnm) continue;
+                    std::string why;
+                    if (loadNav(ids.text[t], &why)) world.extraHolders.push_back(t);
+                }
+            }
+        }
+        // The doors whose marker lies in the cell (the marker is the partner's XTEL position).
+        for (const auto& [dk, dw] : view.doors) {
+            const ScanDoor& d = view.Door(dw);
+            auto pit = view.doors.find(d.partnerKey);
+            if (d.partnerKey.empty() || pit == view.doors.end()) continue;
+            const V3 marker = view.Door(pit->second).pos;
+            bool in = false;
+            auto dc = view.cells.find(d.cellKey);
+            if (dc == view.cells.end()) continue;
+            if (exterior) {
+                const ScanCell& c = view.Cell(dc->second);
+                in = c.worldKey == cellRec.worldKey && static_cast<int32_t>(std::floor(marker.x / 4096.0f)) == cellRec.gx && static_cast<int32_t>(std::floor(marker.y / 4096.0f)) == cellRec.gy;
+            } else {
+                in = d.cellKey == cellKey;
+            }
+            if (!in) continue;
+            DoorInfo di;
+            di.id = ids.Of(dk);
+            di.cell = ids.Of(d.cellKey);
+            di.hasMarker = true;
+            di.marker = marker;
+            di.hasXndp = d.hasXndp;
+            di.xndpNav = ids.Of(d.xndpKey);
+            di.xndpTri = d.xndpTri;
+            di.order = static_cast<uint32_t>(dw.firstFile) << 24 | (dw.firstOrder & 0xFFFFFF);
+            world.doors[di.id] = di;
+            if (!world.cells.count(di.cell)) {
+                const ScanCell& c = view.Cell(dc->second);
+                CellInfo ci;
+                ci.id = di.cell;
+                ci.exterior = !c.worldKey.empty();
+                ci.world = ids.Of(c.worldKey);
+                ci.gx = c.gx, ci.gy = c.gy;
+                world.cells[ci.id] = ci;
+            }
+        }
+
+        // --- run -----------------------------------------------------------------------------------------------------
+        Options fo;
+        fo.split = splitMode == "no" ? 0 : splitMode == "yes" ? 1 : 2;
+        fo.safeGrid = gridMode == "safe";
+        Outcome out = FinalizeCell(world, cellH, fo);
+
+        auto navName = [&](Handle h) { return ids.Proper(h); };
+        auto vtext = [](const V3& v) {
+            char b[96];
+            snprintf(b, sizeof(b), "(%g, %g, %g)", v.x, v.y, v.z);
+            return std::string(b);
+        };
+        if (!out.splits.empty() && fo.split == 2 && !confirmed_.count("split_tjunction")) {
+            std::string list;
+            size_t shown = 0;
+            for (const SplitPoint& sp : out.splits) {
+                if (++shown > 8) break;
+                list += (list.empty() ? "" : "; ") + std::string(1, sp.side) + " border, " + navName(sp.nav) + " triangle " + std::to_string(sp.tri) + " edge " + std::to_string(sp.edge) + " from " + vtext(sp.a) + " to " + vtext(sp.b) +
+                        ": at";
+                for (const V3& p : sp.points) list += " " + vtext(p);
+            }
+            Fail("split_tjunction", std::to_string(out.splits.size()) + " edge(s) of " + ids.Proper(cellH) + " would be split where a neighbour's vertex lies along them (T-junctions): " + list +
+                                        (out.splits.size() > 8 ? "; ..." : "") + " (confirm split_tjunction, or split-tjunctions yes, to split them; split-tjunctions no leaves them: those edges then get no portal). Nothing was written");
+            res.confirm = "split_tjunction";
+            return false;
+        }
+        for (const SplitPoint& sp : out.splits) Warn(std::string(1, sp.side) + " border: " + navName(sp.nav) + " triangle " + std::to_string(sp.tri) + " edge " + std::to_string(sp.edge) + " " + (fo.split == 0 ? "has" : "split at") + " " +
+                                                      std::to_string(sp.points.size()) + " point(s) where a neighbour's vertex lies along it" + (fo.split == 0 ? " (not split: split-tjunctions no)" : ""));
+
+        // --- what to write -------------------------------------------------------------------------------------------
+        NviContext nctx;
+        nctx.hasInfo = [&](Handle h) {
+            auto it = view.navs.find(ids.text[h]);
+            if (it == view.navs.end()) return false;
+            const ScanNav& sn = view.Nav(it->second);
+            return !sn.deleted && sn.hasNvnm && sn.cellKey != "skyrim.esm:000025";
+        };
+        auto finalNav = [&](Handle h) -> const Nav& {
+            auto it = out.navs.find(h);
+            return it != out.navs.end() ? it->second : world.navs.at(h);
+        };
+        // The info entries to write: those of the cell's navmeshes and of the changed ones, then the entries whose bounds change.
+        struct NviWrite {
+            Handle nav;
+            Nvmi entry;
+            bool isNew;
+        };
+        std::vector<NviWrite> naviWrites;
+        std::set<Handle> naviSeen;
+        std::vector<std::string> boundsCells;
+        {
+            std::set<Handle> s8(out.infoRebuild.begin(), out.infoRebuild.end());
+            std::set<Handle> cellsForBounds = {cellH};
+            if (exterior) {
+                const int dx[4] = {1, -1, 0, 0}, dy[4] = {0, 0, 1, -1};
+                for (int s = 0; s < 4; ++s) {
+                    const Handle nc = world.CellAt(cellInfo.world, cellInfo.gx + dx[s], cellInfo.gy + dy[s]);
+                    if (nc && !world.cells.at(nc).navs.empty()) cellsForBounds.insert(nc);
+                }
+            }
+            // Bounds per cell.
+            std::map<Handle, BoundsResult> bounds;
+            std::set<Handle> overlapKept;
+            for (Handle ch : cellsForBounds) {
+                const CellInfo& ci = world.cells.at(ch);
+                std::vector<const Nav*> ns;
+                for (Handle h : ci.navs) ns.push_back(&finalNav(h));
+                const std::vector<BoundsResult> br = ComputeBounds(ns);
+                boundsCells.push_back(ids.Proper(ch));
+                for (size_t i = 0; i < ci.navs.size(); ++i) bounds[ci.navs[i]] = br[i];
+            }
+            auto entryFor = [&](Handle h, bool inSet, Nvmi* result, bool* hadBase) {
+                Nvmi base;
+                const bool have = baselineOf(ids.text[h], &base);
+                *hadBase = have;
+                Nvmi e2;
+                if (inSet || !have) e2 = BuildNvmi(h, finalNav(h), have ? base.flags : 0, nctx);
+                else e2 = base;
+                // Where it lives: from its cell.
+                {
+                    const ScanNav& sn = view.Nav(view.navs.at(ids.text[h]));
+                    auto cc = view.cells.find(sn.cellKey);
+                    if (cc != view.cells.end()) {
+                        const ScanCell& c = view.Cell(cc->second);
+                        if (!c.worldKey.empty() && c.hasGrid) {
+                            e2.world = ids.Of(c.worldKey);
+                            e2.cell = 0;
+                            e2.gx = static_cast<int16_t>(c.gx), e2.gy = static_cast<int16_t>(c.gy);
+                        } else if (c.worldKey.empty()) {
+                            e2.world = 0;
+                            e2.cell = ids.Of(sn.cellKey);
+                        }
+                    }
+                }
+                // Bounds.
+                auto b = bounds.find(h);
+                if (b != bounds.end()) {
+                    const BoundsResult& r = b->second;
+                    if (r.kind == BoundsResult::Box) {
+                        e2.hasIsland = true;
+                        e2.island = BoxIsland(r.lo, r.hi);
+                        e2.flags |= 0x20u;
+                    } else if (r.kind == BoundsResult::None) {
+                        e2.hasIsland = false;
+                        e2.island.clear();
+                        e2.flags &= ~0x20u;
+                    } else if (have) {
+                        // The navmeshes of the cell overlap: the simplified bounds are not computed. What the info held stays
+                        // when the cell's geometry did not change.
+                        e2.hasIsland = base.hasIsland;
+                        e2.island = base.island;
+                        e2.flags = (e2.flags & ~0x20u) | (base.flags & 0x20u);
+                        overlapKept.insert(h);
+                    } else {
+                        e2.hasIsland = false;
+                        e2.island.clear();
+                        e2.flags &= ~0x20u;
+                        overlapKept.insert(h);
+                    }
+                } else if (have) {
+                    e2.hasIsland = base.hasIsland;
+                    e2.island = base.island;
+                    e2.flags = (e2.flags & ~0x20u) | (base.flags & 0x20u);
+                }
+                *result = e2;
+                return have && base == e2;
+            };
+            std::vector<Handle> order;
+            for (Handle ch : cellsForBounds)
+                for (Handle h : world.cells.at(ch).navs) order.push_back(h);
+            for (Handle h : s8)
+                if (std::find(order.begin(), order.end(), h) == order.end()) order.push_back(h);
+            for (Handle h : order) {
+                if (!naviSeen.insert(h).second) continue;
+                if (ids.text[h].empty() || view.navs.find(ids.text[h]) == view.navs.end()) continue;
+                const ScanNav& sn = view.Nav(view.navs.at(ids.text[h]));
+                if (sn.cellKey == "skyrim.esm:000025") continue;
+                Nvmi entry;
+                bool had = false;
+                const bool same = entryFor(h, s8.count(h) != 0, &entry, &had);
+                if (!same) naviWrites.push_back({h, entry, !had});
+            }
+            // The navmeshes of a cell that overlap: their simplified island bounds are not computed. What the info held stays; when a
+            // navmesh of the cell changed its geometry (a split), that is said.
+            std::set<Handle> warnedCells;
+            for (Handle h : overlapKept) {
+                const ScanNav& sn = view.Nav(view.navs.at(ids.text[h]));
+                const Handle ch = ids.Of(sn.cellKey);
+                if (!world.cells.count(ch) || !warnedCells.insert(ch).second) continue;
+                bool geometryChanged = false;
+                for (Handle m : world.cells.at(ch).navs) {
+                    auto fn = out.navs.find(m);
+                    if (fn == out.navs.end()) continue;
+                    const Nav& was = world.navs.at(m);
+                    geometryChanged = geometryChanged || fn->second.verts.size() != was.verts.size() || fn->second.tris.size() != was.tris.size();
+                }
+                if (geometryChanged)
+                    Warn(ids.Proper(ch) + ": its navmeshes overlap and their geometry changed, and the simplified island bounds of overlapping navmeshes are not computed: the info entries keep the bounds they had (the Creation Kit makes them again when it saves the cell)");
+            }
+        }
+
+        // Doors: the XNDP each should end with, against what it has.
+        struct DoorWrite {
+            Handle door;
+            DoorWanted want;
+            const ScanDoor* base;
+        };
+        std::vector<DoorWrite> doorWrites;
+        for (const DoorWanted& dw : out.doors) {
+            auto it = view.doors.find(ids.text[dw.door]);
+            if (it == view.doors.end()) {
+                Warn("door " + ids.Proper(dw.door) + " is not a reference with XTEL in this load order: its XNDP was not written");
+                continue;
+            }
+            const ScanDoor& base = view.Door(it->second);
+            const bool same = base.hasXndp == dw.has && (!dw.has || (ids.Of(base.xndpKey) == dw.nav && base.xndpTri == dw.tri));
+            if (!same) doorWrites.push_back({dw.door, dw, &base});
+        }
+
+        // --- the report ----------------------------------------------------------------------------------------------
+        Value rep = Value::Map();
+        rep.Set("cell", Value::Str(ids.Proper(cellH)));
+        rep.Set("exterior", Value::Bool(exterior));
+        rep.Set("grid", Value::Str(gridMode));
+        rep.Set("plan", Value::Bool(plan));
+        {
+            Value navs = Value::List();
+            for (Handle h : out.changed) {
+                const Nav& was = world.navs.at(h);
+                const Nav& now = out.navs.at(h);
+                Value m = Value::Map();
+                m.Set("form", Value::Str(navName(h)));
+                m.Set("in_cell", Value::Bool(out.cellNavs.count(h) != 0));
+                const auto lw = FinEdgeLinks(was), ln = FinEdgeLinks(now);
+                Value added = Value::List(), removed = Value::List();
+                auto linkValue = [&](const std::pair<std::pair<uint32_t, int>, ELink>& kv) {
+                    Value l = Value::Map();
+                    l.Set("triangle", Value::Int(kv.first.first));
+                    l.Set("edge", Value::Int(kv.first.second));
+                    l.Set("type", Value::Int(kv.second.type));
+                    l.Set("target", Value::Str(navName(kv.second.nav)));
+                    l.Set("target_triangle", Value::Int(kv.second.tri));
+                    return l;
+                };
+                for (const auto& kv : ln) {
+                    auto o = lw.find(kv.first);
+                    if (o == lw.end() || !(o->second == kv.second)) added.Items().push_back(linkValue(kv));
+                }
+                for (const auto& kv : lw) {
+                    auto o = ln.find(kv.first);
+                    if (o == ln.end() || !(o->second == kv.second)) removed.Items().push_back(linkValue(kv));
+                }
+                m.Set("links_added", std::move(added));
+                m.Set("links_removed", std::move(removed));
+                Value da = Value::List(), dr = Value::List();
+                for (const DLink& d : now.doors)
+                    if (std::find(was.doors.begin(), was.doors.end(), d) == was.doors.end()) {
+                        Value l = Value::Map();
+                        l.Set("triangle", Value::Int(d.tri));
+                        l.Set("door", Value::Str(navName(d.door)));
+                        da.Items().push_back(std::move(l));
+                    }
+                for (const DLink& d : was.doors)
+                    if (std::find(now.doors.begin(), now.doors.end(), d) == now.doors.end()) {
+                        Value l = Value::Map();
+                        l.Set("triangle", Value::Int(d.tri));
+                        l.Set("door", Value::Str(navName(d.door)));
+                        dr.Items().push_back(std::move(l));
+                    }
+                m.Set("door_links_added", std::move(da));
+                m.Set("door_links_removed", std::move(dr));
+                m.Set("vertices", Value::Str(std::to_string(was.verts.size()) + " -> " + std::to_string(now.verts.size())));
+                m.Set("triangles", Value::Str(std::to_string(was.tris.size()) + " -> " + std::to_string(now.tris.size())));
+                m.Set("grid_changed", Value::Bool(was.divisor != now.divisor || was.cells != now.cells || std::memcmp(&was.bmin, &now.bmin, sizeof(V3)) != 0 || std::memcmp(&was.bmax, &now.bmax, sizeof(V3)) != 0));
+                m.Set("cover_changed", Value::Bool(was.cover != now.cover));
+                navs.Items().push_back(std::move(m));
+            }
+            rep.Set("navmeshes_changed", std::move(navs));
+            Value nav0 = Value::List();
+            for (Handle h : out.cellNavs)
+                if (!out.changed.count(h)) nav0.Items().push_back(Value::Str(navName(h)));
+            rep.Set("navmeshes_unchanged", std::move(nav0));
+            Value ds = Value::List();
+            for (const DoorWrite& d : doorWrites) {
+                Value m = Value::Map();
+                m.Set("door", Value::Str(navName(d.door)));
+                m.Set("xndp_before", d.base->hasXndp ? Value::Str(ids.Proper(ids.Of(d.base->xndpKey)) + " triangle " + std::to_string(d.base->xndpTri)) : Value::Str("none"));
+                m.Set("xndp_after", d.want.has ? Value::Str(navName(d.want.nav) + " triangle " + std::to_string(d.want.tri)) : Value::Str("none"));
+                ds.Items().push_back(std::move(m));
+            }
+            rep.Set("doors_changed", std::move(ds));
+            // Every door the run placed (its marker lies in the cell), where it ended: changed or not.
+            Value dl = Value::List();
+            for (const DoorWanted& dw : out.doors) {
+                if (!dw.has) continue;
+                Value m = Value::Map();
+                m.Set("door", Value::Str(navName(dw.door)));
+                m.Set("navmesh", Value::Str(navName(dw.nav)));
+                m.Set("triangle", Value::Int(dw.tri));
+                dl.Items().push_back(std::move(m));
+            }
+            rep.Set("doors_linked", std::move(dl));
+            Value sp = Value::List();
+            for (const SplitPoint& s : out.splits) {
+                Value m = Value::Map();
+                m.Set("border", Value::Str(std::string(1, s.side)));
+                m.Set("navmesh", Value::Str(navName(s.nav)));
+                m.Set("triangle", Value::Int(s.tri));
+                m.Set("edge", Value::Int(s.edge));
+                m.Set("from", FinV3(s.a));
+                m.Set("to", FinV3(s.b));
+                Value pts = Value::List();
+                for (const V3& p : s.points) pts.Items().push_back(FinV3(p));
+                m.Set("points", std::move(pts));
+                m.Set("done", Value::Bool(fo.split != 0));
+                sp.Items().push_back(std::move(m));
+            }
+            rep.Set("splits", std::move(sp));
+            Value isl = Value::List();
+            for (const auto& [h, n] : out.islands) {
+                Value m = Value::Map();
+                m.Set("navmesh", Value::Str(navName(h)));
+                m.Set("pieces", Value::Int(n));
+                isl.Items().push_back(std::move(m));
+            }
+            rep.Set("islands", std::move(isl));
+            Value ow = Value::List();
+            for (const OneWayLink& l : out.oneWay) {
+                Value m = Value::Map();
+                m.Set("holder", Value::Str(navName(l.holder)));
+                m.Set("triangle", Value::Int(l.tri));
+                m.Set("edge", Value::Int(l.edge));
+                m.Set("target", Value::Str(navName(l.target)));
+                m.Set("target_triangle", Value::Int(l.targetTri));
+                ow.Items().push_back(std::move(m));
+            }
+            rep.Set("one_way_links_cleaned", std::move(ow));
+            Value mk = Value::List();
+            for (Handle d : out.markerOnNoNav) mk.Items().push_back(Value::Str(navName(d)));
+            rep.Set("markers_on_no_navmesh", std::move(mk));
+            Value nopart = Value::List();
+            for (const auto& [dk, dw] : view.doors) {
+                const ScanDoor& d = view.Door(dw);
+                if (d.cellKey != cellKey) continue;
+                if (d.partnerKey.empty() || !view.doors.count(d.partnerKey)) nopart.Items().push_back(Value::Str(ids.Proper(ids.Of(dk))));
+            }
+            rep.Set("doors_without_partner", std::move(nopart));
+            Value kept = Value::List();
+            for (Handle h : out.restoredOrder) kept.Items().push_back(Value::Str(navName(h)));
+            rep.Set("link_order_only_kept_as_was", std::move(kept));
+            Value ni = Value::Map();
+            Value ent = Value::List();
+            for (const NviWrite& w : naviWrites) ent.Items().push_back(Value::Str(navName(w.nav)));
+            ni.Set("entries", std::move(ent));
+            Value bc = Value::List();
+            for (const std::string& c : boundsCells) bc.Items().push_back(Value::Str(c));
+            ni.Set("bounds_cells", std::move(bc));
+            ni.Set("nvpp", Value::Str(view.lastNavi ? "copied from " + view.lastNavi->name + " (not recomputed)" : std::string("no NAVI in the load order")));
+            rep.Set("navi", std::move(ni));
+        }
+        res.counts["navmeshes_changed"] = out.changed.size();
+        res.counts["doors_changed"] = doorWrites.size();
+        res.counts["navi_entries"] = naviWrites.size();
+        res.counts["splits"] = out.splits.size();
+        if (!out.islands.empty()) Warn(std::to_string(out.islands.size()) + " navmesh(es) have more than one connected piece: the Creation Kit splits them into new navmeshes when it saves; nothing is split here (see islands)");
+        for (Handle d : out.markerOnNoNav) Warn("the teleport marker of door " + navName(d) + " is not on a navmesh of " + ids.Proper(cellH) + ": it has no door link and no XNDP");
+        if (!out.oneWay.empty()) Warn(std::to_string(out.oneWay.size()) + " one-way portal(s) into the cell's navmeshes (no portal back) were removed");
+        if (view.lastNavi && !naviWrites.empty()) Warn("NVPP (the road path list) is copied as the last NAVI has it, not recomputed");
+        if (!view.lastNavi && !naviWrites.empty()) Warn("no plugin of the load order has a NAVI record: the navmesh info entries were not written");
+
+        if (plan || (out.changed.empty() && doorWrites.empty() && naviWrites.empty())) {
+            res.report = JsonOf(rep);
+            if (!plan) Changed(ids.Proper(cellH), "unchanged", "finalize-navmesh");
+            return true;
+        }
+
+        // --- write ---------------------------------------------------------------------------------------------------
+        // Masters first: every plugin the written data names, so no FormID is renumbered afterwards.
+        {
+            std::set<Handle> named;
+            for (Handle h : out.changed) {
+                named.insert(h);
+                for (const ELink& l : out.navs.at(h).links) named.insert(l.nav);
+                for (const DLink& l : out.navs.at(h).doors) named.insert(l.door);
+            }
+            for (const DoorWrite& d : doorWrites) {
+                named.insert(d.door);
+                if (d.want.has) named.insert(d.want.nav);
+            }
+            for (const NviWrite& w : naviWrites) {
+                named.insert(w.nav);
+                for (Handle h : w.entry.edge) named.insert(h);
+                for (Handle h : w.entry.prefEdge) named.insert(h);
+                for (const auto& d : w.entry.doors) named.insert(d.second);
+                named.insert(w.entry.world);
+                named.insert(w.entry.cell);
+            }
+            std::set<std::string> owners;
+            for (Handle h : named)
+                if (h) owners.insert(ids.Owner(h));
+            for (const std::string& o : owners) {
+                if (Lower(o) == Lower(doc.name())) continue;
+                bool have = false;
+                for (const std::string& m : e.masters_) have = have || Lower(m) == Lower(o);
+                if (!have && !AddMaster(o, false, e.dataDir_, false)) return false;
+            }
+        }
+        auto stored = [&](Handle h, uint32_t* s) {
+            if (h == 0) {
+                *s = 0;
+                return true;
+            }
+            return ResolveForm(ids.Proper(h), s, true);
+        };
+        const std::function<bool(Handle, uint32_t*)> storedFn = stored;
+        // An override of a record in this plugin: its path (copied from the load order's winner when it is not here yet).
+        auto ensure = [&](Handle h, const std::string& rtype, Path* path) -> bool {
+            uint32_t s = 0;
+            if (ResolveForm(ids.Proper(h), &s, true))
+                if (const auto* f = doc.Find(s)) {
+                    *path = (*f)[0];
+                    return true;
+                }
+            const std::string key = ids.text[h];
+            const FileScan* file = nullptr;
+            if (rtype == "NAVM") file = view.navs.at(key).file;
+            else if (rtype == "REFR") file = view.doors.at(key).file;
+            if (!file || file == selfScan.get()) return Fail("internal", ids.Proper(h) + " is not in " + doc.name() + " and has no other file to copy it from");
+            Value cop = Value::Map();
+            cop.Set("op", Value::Str("copy-as-override"));
+            cop.Set("from", Value::Str(std::filesystem::path(e.dataDir_ + L"\\" + WidenUtf8(file->name)).u8string()));
+            cop.Set("form", Value::Str(ids.Proper(h)));
+            if (!OpCopy(cop)) return false;
+            if (!ResolveForm(ids.Proper(h), &s, true)) return Fail("internal", ids.Proper(h) + " was copied but cannot be found");
+            const auto* f = doc.Find(s);
+            if (!f || f->empty()) return Fail("internal", ids.Proper(h) + " was copied but cannot be found");
+            *path = (*f)[0];
+            return true;
+        };
+        // 1. The overrides.
+        for (Handle h : out.changed) {
+            Path p;
+            if (!ensure(h, "NAVM", &p)) return false;
+        }
+        for (const DoorWrite& d : doorWrites) {
+            Path p;
+            if (!ensure(d.door, "REFR", &p)) return false;
+        }
+        // 2. The navmeshes.
+        for (Handle h : out.changed) {
+            Path p;
+            if (!ensure(h, "NAVM", &p)) return false;
+            const Node& node = *doc.At(p);
+            OwnedBody b;
+            if (!LoadBody(node, &b)) return false;
+            const size_t sub = FindSub(b, "NVNM");
+            if (sub == SIZE_MAX || b.subs[sub].size < 16) return Fail("internal", navName(h) + " has no NVNM to write");
+            uint8_t header[16];
+            std::memcpy(header, b.subs[sub].data, 16);
+            Bytes bytes;
+            std::string why;
+            if (!SerializeNvnm(out.navs.at(h), header, storedFn, &bytes, &why)) return Fail("internal", navName(h) + ": " + why);
+            const size_t was = b.subs[sub].size;
+            b.Replace(sub, std::move(bytes));
+            PutRecord(p, WithBody(node, b));
+            Changed(navName(h), "finalize-navmesh", "NVNM", std::to_string(was) + " bytes", std::to_string(b.subs[sub].size) + " bytes");
+        }
+        // 3. The doors' XNDP.
+        for (const DoorWrite& d : doorWrites) {
+            Path p;
+            if (!ensure(d.door, "REFR", &p)) return false;
+            const Node& node = *doc.At(p);
+            OwnedBody b;
+            if (!LoadBody(node, &b)) return false;
+            const size_t sub = FindSub(b, "XNDP");
+            if (!d.want.has) {
+                if (sub != SIZE_MAX) {
+                    b.subs.erase(b.subs.begin() + static_cast<std::ptrdiff_t>(sub));
+                    PutRecord(p, WithBody(node, b));
+                }
+                Changed(navName(d.door), "finalize-navmesh", "XNDP", "set", "removed");
+                continue;
+            }
+            uint32_t nv = 0;
+            if (!stored(d.want.nav, &nv)) return Fail("internal", "the navmesh " + navName(d.want.nav) + " cannot be named in " + doc.name());
+            Bytes x(8, 0);
+            PutU32(x.data(), nv);
+            x[4] = static_cast<uint8_t>(d.want.tri & 0xFF);
+            x[5] = static_cast<uint8_t>(d.want.tri >> 8);
+            if (sub != SIZE_MAX) {
+                b.Replace(sub, std::move(x));
+                PutRecord(p, WithBody(node, b));
+            } else {
+                static const char* const hexd = "0123456789ABCDEF";
+                std::string hex;
+                for (uint8_t c : x) hex += hexd[c >> 4], hex += hexd[c & 15];
+                uint32_t s = 0;
+                ResolveForm(ids.Proper(d.door), &s, true);
+                Value add = Value::Map();
+                add.Set("op", Value::Str("add-sub"));
+                add.Set("form", Value::Str(FormKey(s)));
+                add.Set("sig", Value::Str("XNDP"));
+                add.Set("raw", Value::Str(hex));
+                if (!OpAddSub(add)) return false;
+            }
+            Changed(navName(d.door), "finalize-navmesh", "XNDP", d.base->hasXndp ? "set" : "none", navName(d.want.nav) + " triangle " + std::to_string(d.want.tri));
+        }
+        // 4. The navmesh info map.
+        if (!naviWrites.empty() && view.lastNavi) {
+            const FileScan* src = view.lastNavi;
+            Path np;
+            bool fresh = false;
+            {
+                uint32_t s = 0;
+                bool found = false;
+                if (ResolveForm(ids.Proper(ids.Of(src->plugin->FormKey(src->naviStored))), &s, true))
+                    if (const auto* f = doc.Find(s)) {
+                        np = (*f)[0];
+                        found = true;
+                    }
+                if (!found) {
+                    Value cop = Value::Map();
+                    cop.Set("op", Value::Str("copy-as-override"));
+                    cop.Set("from", Value::Str(std::filesystem::path(e.dataDir_ + L"\\" + WidenUtf8(src->name)).u8string()));
+                    cop.Set("form", Value::Str(src->plugin->FormKey(src->naviStored)));
+                    if (!OpCopy(cop)) return false;
+                    if (!ResolveForm(src->plugin->FormKey(src->naviStored), &s, true)) return Fail("internal", "the NAVI was copied but cannot be found");
+                    const auto* f = doc.Find(s);
+                    if (!f || f->empty()) return Fail("internal", "the NAVI was copied but cannot be found");
+                    np = (*f)[0];
+                    fresh = true;
+                }
+            }
+            const Node& node = *doc.At(np);
+            OwnedBody b;
+            if (!LoadBody(node, &b)) return false;
+            if (fresh) {
+                // This plugin's NAVI holds only the entries it changes (the game merges them by navmesh): the copy's entries go.
+                size_t at = SIZE_MAX;
+                for (size_t i = b.subs.size(); i-- > 0;)
+                    if (SigIs(b.subs[i].sig, "NVMI")) {
+                        at = i;
+                        b.subs.erase(b.subs.begin() + static_cast<std::ptrdiff_t>(i));
+                    }
+                (void)at;
+            }
+            auto keyOfSub = [&](const SubView& s) -> std::string { return s.size >= 4 ? LowerKey(FormKey(U32(s.data))) : std::string(); };
+            for (const NviWrite& w : naviWrites) {
+                Bytes bytes;
+                std::string why;
+                if (!SerializeNvmi(w.entry, storedFn, &bytes, &why)) return Fail("internal", navName(w.nav) + ": the info entry cannot be written (" + why + ")");
+                size_t at = SIZE_MAX, lastNvmi = SIZE_MAX, nvpp = SIZE_MAX;
+                for (size_t i = 0; i < b.subs.size(); ++i) {
+                    if (SigIs(b.subs[i].sig, "NVMI")) {
+                        lastNvmi = i;
+                        if (keyOfSub(b.subs[i]) == ids.text[w.nav]) at = i;
+                    } else if (SigIs(b.subs[i].sig, "NVPP") && nvpp == SIZE_MAX) {
+                        nvpp = i;
+                    }
+                }
+                if (at != SIZE_MAX) {
+                    b.Replace(at, std::move(bytes));
+                } else {
+                    size_t pos = lastNvmi != SIZE_MAX ? lastNvmi + 1 : nvpp != SIZE_MAX ? nvpp : b.subs.size();
+                    b.Insert(pos, MakeSig("NVMI"), std::move(bytes));
+                }
+                Changed(navName(w.nav), "finalize-navmesh", "NAVI.NVMI", w.isNew ? "none" : "set", "rebuilt");
+            }
+            PutRecord(np, WithBody(node, b));
+        }
+        if (!RefreshHedr()) return false;
+        res.report = JsonOf(rep);
+        return true;
+    }
+

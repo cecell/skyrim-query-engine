@@ -48,6 +48,7 @@ skqeedit ops                                                       every op with
 | `move-vertex` | `form`, `index`, `x`, `y`, `z` | move one vertex of a NAVM's geometry (NVNM); it moves for every triangle that uses it; the result's `stale` lists the derived data now out of date |
 | `move-edge` | `form`, `triangle`, `edge`, `a`, `b` | set both end points (`{"x":..,"y":..,"z":..}`) of a triangle's edge (edge 0: vertex 0 to 1, 1: 1 to 2, 2: 2 to 0) |
 | `snap-edge-to-cell-border` | `form`, `triangle`, `edge` | put an open edge of an exterior navmesh onto the nearest cell line (cells are 4096 units) |
+| `finalize-navmesh` | `cell` (`split-tjunctions`, `grid`, `plan`) | what the Creation Kit's Finalize Cell does to a cell's navmeshes, from plugin data (needs `--data`, `--load-order`): portals along the borders, triangle grids, door links and XNDP, the save-time rules, the NAVI entries and bounds; only changed records are written (section below) |
 | `add-condition` / `move-condition` | `form`, `condition` | CTDA conditions, checked as the Creation Kit does |
 | `vmad-*` | `form`, ... | scripts, properties, fragments, aliases (see `skqeedit ops`) |
 | `add-master` / `remove-master` | `name` | masters, placed by the load order rules (`redirect` to move references) |
@@ -164,6 +165,51 @@ C-NAVM-002 to 006 and 012 to 017 (an NVNM that does not decode, or does not read
 infinite vertices, repeated vertices, the grid's cell count, a missing grid, flat triangles); those the game crashes
 on are errors.
 
+## Finalize a cell: `finalize-navmesh`
+
+```
+skqeedit finalize-navmesh --cell Owner.esm:XXXXXX --data <Data> --load-order <plugins.txt> [--plugin out.esp] [--split-tjunctions ask|yes|no] [--grid ck|safe]
+skqeedit finalize-navmesh X.esp --cell .. --data .. --out Y.esp        on an existing plugin, like any op
+{"op":"finalize-navmesh","cell":"Skyrim.esm:008FAA","split-tjunctions":"ask","grid":"ck","plan":false}
+```
+
+The plugin is the output: only records whose bytes change are written into it, as overrides of what the load order has
+(its masters, the plugins before it in `--load-order`, all of them when it is not in the list). `--plugin P` names the
+plugin: a file that exists is edited and saved with `--out`; one that does not is created, empty, and written. Without
+`--plugin` and `--out` nothing is written (a dry run; the result is the report). `"plan":true` in an op does the same
+inside a script. It never needs the Creation Kit, and it changes nothing a cell does not hold.
+
+What it does to the cell C, in order: (1) strips C's navmeshes of their own portals (exterior cell), of the portals other
+navmeshes hold into them (every navmesh of C and its four orthogonal neighbours, and any navmesh their info entries
+list), and of their door links and door flags; (2) in an exterior cell, makes the portals along the east, west, north
+and south borders: a neighbour's vertex that lies along a border edge splits the edge first (the `split_tjunction`
+question), then the edges that meet within 16 units across and 64 up are linked both ways; (3) rebuilds the triangle grid
+of every navmesh of C; (4) links every door whose teleport marker lies in C (the marker is the partner door's `XTEL`
+position; an exterior door belongs to the cell its marker lies in) to the triangle under it: a door link, flag 0x400 on
+the triangle, `XNDP` on the door; (5) a changed navmesh gets what saving does: the cover list, a rebuilt grid, `XNDP`
+for each door link, and its pieces counted (a navmesh with several unjoined pieces is reported, never split into new
+navmeshes); (6) the `NAVI` entries (`NVMI`) of C's navmeshes and of those that lost or gained a portal are rebuilt, with
+the island bounds of C and its neighbours (the navmeshes of a cell that overlap keep their simplified bounds; see the
+result's warnings); `NVPP` is copied from the last `NAVI` and not recomputed. Edge-link and door-link tables keep their
+entries in place: an entry is removed by moving the last into its place, and new ones are appended; a navmesh whose
+tables only come out in another order is left as it was.
+
+`--split-tjunctions`: `ask` (default) refuses with the question `split_tjunction` when an edge would be split (the
+message names border, navmesh, triangle, edge and the points; nothing is written) and passes it with `--confirm
+split_tjunction`; `yes` splits; `no` leaves such edges unlinked. `--grid`: `ck` is the Creation Kit's grid rule; `safe`
+lists a triangle in every cell it touches (a superset: a lookup never misses).
+
+The result's `finalize` lists, for each navmesh changed, `links_added` and `links_removed` (triangle, edge, type, target,
+target triangle), door links, the vertex and triangle counts, whether the grid and cover list changed; `doors_changed`
+(XNDP before and after); `splits`; `islands`; `one_way_links_cleaned` (portals into C with none back); `markers_on_no_navmesh`;
+`doors_without_partner`; `link_order_only_kept_as_was`; and `navi` (the entries written, the cells whose bounds were
+rebuilt, where `NVPP` came from). Refusals: `needs_data`, `not_found` (no such cell), `bad_op` (a persistent cell, a bad
+argument), `not_decodable` (a navmesh of C does not read), `split_tjunction`.
+
+`add-sub` and `remove-sub` of a whole `NAVM` `NVNM` are refused (`navmesh_geometry`) unless `force`: the geometry is changed
+with `move-vertex`, `move-edge`, `snap-edge-to-cell-border` or `set NVNM` (guarded), and a navmesh is removed with
+`delete-record`.
+
 ## Error codes (the common ones)
 
 | code | meaning |
@@ -173,6 +219,8 @@ on are errors.
 | `bad_field` / `not_found` / `ambiguous_field` | no such field or form; a field that occurs several times needs `SIG[n]` |
 | `wrong_type` / `form_missing` / `index_past_masters` | a FormID of the wrong type, of a missing form, or of no master |
 | `cell_crossing` | a question: a temporary reference's new position is 2 or more cells away (`confirm`, or `move-ref`) |
+| `split_tjunction` | a question: `finalize-navmesh` would split a border edge where a neighbour's vertex lies along it (`confirm`, or `split-tjunctions yes`) |
+| `navmesh_geometry` | `add-sub` / `remove-sub` of a NAVM's NVNM (use the geometry ops; `force` writes it) |
 | `unknown_area` | a question: a reference's new position is in no cell with land (`confirm`) |
 | `persistence_needed` | a question: clearing Persistent on a reference that has a reason (`confirm`) |
 | `cell_placement` | a CELL edit that disagrees with where the cell sits |

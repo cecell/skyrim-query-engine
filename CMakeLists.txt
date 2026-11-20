@@ -160,7 +160,9 @@ if(SKQE_EDIT)
         src/edit/field_model.cpp
         src/edit/vmad.cpp
         src/edit/upgrade_le.cpp
-        src/edit/nav_geometry.cpp)
+        src/edit/nav_geometry.cpp
+        src/edit/nav_finalize.cpp
+        src/edit/nav_finalize_view.cpp)
     target_link_libraries(skqe_edit PUBLIC skqe PRIVATE skqe_zlib)
 
     add_executable(skqeedit tools/skqeedit.cpp tools/edit_menu.cpp)

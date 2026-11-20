@@ -520,7 +520,7 @@ Ops: `set`, `add-sub`, `remove-sub`, `add-item`, `remove-item`, `add-record`,
 `copy-as-override`, `copy-as-new`, `duplicate`, `change-formid`, `delete-record`, `remove-override`, `add-master`,
 `remove-master`, `clean-masters`, `sort-masters`, `set-flags`, `move-ref`, `set-header`, `refresh-header`, `rebuild-onam`,
 `apply-map`, `compact-light`, `renumber`, `upgrade-le`, `localize`, `delocalize`, `add-condition`, `move-condition`, `move-sub`,
-`move-vertex`, `move-edge`, `snap-edge-to-cell-border`,
+`move-vertex`, `move-edge`, `snap-edge-to-cell-border`, `finalize-navmesh`,
 `undelete-refs`, `clean-itm`, `clean`, and the script ops
 `vmad-add-script`, `vmad-set-script`, `vmad-remove-script`, `vmad-move-script`, `vmad-add-property`, `vmad-remove-property`,
 `vmad-move-property`, `vmad-set-property`, `vmad-array-add`, `vmad-array-remove`, `vmad-array-set`, `vmad-array-move`,
@@ -647,6 +647,15 @@ in `src/edit/ops.h`, with undo, redo and structured results).
   `stale` lists the derived data now out of date (triangle grid, edge links and door links on the moved vertices,
   portals other navmeshes hold into those triangles, the neighbour cells of a border, the NAVI entry); nothing is
   rebuilt. `check` has rules for broken geometry (C-NAVM-002..006, 012..017).
+- **`finalize-navmesh`** does what the Creation Kit's Finalize Cell does to a cell's navmeshes, from plugin data alone
+  (`--cell Owner.esm:XXXXXX --data <Data> --load-order <plugins.txt> [--plugin out.esp]`): the stale portals and door
+  links are stripped, the portals along an exterior cell's four borders are made again (a neighbour's vertex that lies
+  along a border edge splits that edge first, after the `split_tjunction` question), the triangle grids are rebuilt
+  (`--grid ck|safe`), the doors whose teleport marker lies in the cell are linked (door link, triangle flag, `XNDP`),
+  a changed navmesh gets the cover list and the door `XNDP` saving gives it, and the cell's `NAVI` entries and island
+  bounds are rebuilt (`NVPP` is copied). It writes only the records whose bytes change, as overrides of what the load
+  order has, and reports islands and one-way portals instead of acting on them. `plan` reports without writing.
+  `add-sub` and `remove-sub` of a whole navmesh `NVNM` are refused (`navmesh_geometry`) unless `force`.
 - **`move-ref`** moves a placed reference to another cell: one named (`"cell"`), or the one holding a new position
   (`"position":[x,y,z]`, in the reference's world or `"world"`). FormID and fields stay, block and sub-block groups
   are made, emptied ones go; a master's cell is copied first. A persistent reference in a world stays in the
