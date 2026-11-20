@@ -9,6 +9,7 @@
 // dbq engine). The GUI thread only posts jobs and receives results queued back;
 // host callbacks happen on the GUI thread only.
 #include "skqe_panel_api.h"
+#include "skqe_panel_t.h"
 #include "query_data.h"
 #include "query_results.h"
 
@@ -65,6 +66,7 @@
 #include <string>
 #include <thread>
 
+using skqe_panel::t;
 using skqe::panel::FieldRow;
 using skqe::panel::Inspect;
 using skqe::panel::OpenResult;
@@ -186,7 +188,7 @@ public:
                 const int64_t key = d.KeyOf(plugin, formid);
                 QMetaObject::invokeMethod(qApp, [self, key, plugin, formid] {
                     if (!self) return;
-                    if (key < 0) self->status(self->tr_("panel.skqe.query.status.no_record", "That record is not in this database: ") +
+                    if (key < 0) self->status(t("panel.skqe.query.status.no_record", "That record is not in this database: ") +
                                               U(plugin) + QLatin1Char(':') + U(formid));
                     else self->showRecord(key, true);
                 }, Qt::QueuedConnection);
@@ -639,11 +641,6 @@ private:
     }
 
     // ---- host helpers --------------------------------------------------------------
-    QString tr_(const char *key, const char *fallback) const {
-        if (!m_host.translate) return QString::fromUtf8(fallback);
-        const char *s = m_host.translate(m_host.host_ctx, key, fallback);
-        return QString::fromUtf8(s ? s : fallback);
-    }
     void status(const QString &s) {
         if (m_host.status_message) m_host.status_message(m_host.host_ctx, s.toUtf8().constData(), 4000);
     }
@@ -999,18 +996,18 @@ private:
 
     // ---- text -----------------------------------------------------------------------
     void retranslate() {
-        m_bar->setPlaceholderText(tr_("panel.skqe.query.bar.placeholder",
+        m_bar->setPlaceholderText(t("panel.skqe.query.bar.placeholder",
             "Ask a question, type a name or a FormID (Skyrim.esm:013105, D62), or add filters like type:ARMO plugin:Update"));
-        m_bar->setAccessibleName(tr_("panel.skqe.query.a11y.bar", "Question or filter"));
-        m_askButton->setText(tr_("panel.skqe.query.bar.ask", "Ask"));
-        m_askButton->setAccessibleName(tr_("panel.skqe.query.a11y.ask", "Ask the question"));
-        m_cancelButton->setText(tr_("panel.skqe.query.bar.cancel", "Cancel"));
-        m_cancelButton->setAccessibleName(tr_("panel.skqe.query.a11y.cancel", "Cancel the running question"));
-        m_backButton->setText(tr_("panel.skqe.query.bar.back", "Back"));
-        m_backButton->setAccessibleName(tr_("panel.skqe.query.a11y.back", "Back to the previous record"));
-        m_chipsLabel->setText(tr_("panel.skqe.query.chips.title", "Filters:"));
-        m_addChip->setText(tr_("panel.skqe.query.chips.add", "+ add filter"));
-        m_addChip->setAccessibleName(tr_("panel.skqe.query.a11y.add_filter", "Add a filter"));
+        m_bar->setAccessibleName(t("panel.skqe.query.a11y.bar", "Question or filter"));
+        m_askButton->setText(t("panel.skqe.query.bar.ask", "Ask"));
+        m_askButton->setAccessibleName(t("panel.skqe.query.a11y.ask", "Ask the question"));
+        m_cancelButton->setText(t("panel.skqe.query.bar.cancel", "Cancel"));
+        m_cancelButton->setAccessibleName(t("panel.skqe.query.a11y.cancel", "Cancel the running question"));
+        m_backButton->setText(t("panel.skqe.query.bar.back", "Back"));
+        m_backButton->setAccessibleName(t("panel.skqe.query.a11y.back", "Back to the previous record"));
+        m_chipsLabel->setText(t("panel.skqe.query.chips.title", "Filters:"));
+        m_addChip->setText(t("panel.skqe.query.chips.add", "+ add filter"));
+        m_addChip->setAccessibleName(t("panel.skqe.query.a11y.add_filter", "Add a filter"));
         m_addChipMenu->clear();
         struct K { const char *chip; const char *key; const char *en; };
         static const K keys[] = {
@@ -1024,7 +1021,7 @@ private:
             {"from", "panel.skqe.query.chips.from", "from: the plugin its FormID belongs to"},
         };
         for (const auto &k : keys) {
-            QAction *a = m_addChipMenu->addAction(tr_(k.key, k.en));
+            QAction *a = m_addChipMenu->addAction(t(k.key, k.en));
             const QString chip = QLatin1String(k.chip);
             connect(a, &QAction::triggered, this, [this, chip] {
                 m_bar->setText((m_bar->text().trimmed() + QLatin1Char(' ') + chip + QLatin1Char(':')).trimmed());
@@ -1032,91 +1029,91 @@ private:
                 m_bar->end(false);
             });
         }
-        m_viewsLabel->setText(tr_("panel.skqe.query.views.title", "Views:"));
+        m_viewsLabel->setText(t("panel.skqe.query.views.title", "Views:"));
         for (auto *b : m_viewButtons) {
             const QString v = b->property("chip").toString();
             if (v == QLatin1String("overridden")) {
-                b->setText(tr_("panel.skqe.query.views.overridden", "Overridden"));
-                b->setAccessibleName(tr_("panel.skqe.query.a11y.views.overridden", "Show records with more than one copy"));
+                b->setText(t("panel.skqe.query.views.overridden", "Overridden"));
+                b->setAccessibleName(t("panel.skqe.query.a11y.views.overridden", "Show records with more than one copy"));
             } else if (v == QLatin1String("injected")) {
-                b->setText(tr_("panel.skqe.query.views.injected", "Injected"));
-                b->setAccessibleName(tr_("panel.skqe.query.a11y.views.injected", "Show injected records"));
+                b->setText(t("panel.skqe.query.views.injected", "Injected"));
+                b->setAccessibleName(t("panel.skqe.query.a11y.views.injected", "Show injected records"));
             } else if (v == QLatin1String("deleted")) {
-                b->setText(tr_("panel.skqe.query.views.deleted", "Deleted"));
-                b->setAccessibleName(tr_("panel.skqe.query.a11y.views.deleted", "Show deleted records"));
+                b->setText(t("panel.skqe.query.views.deleted", "Deleted"));
+                b->setAccessibleName(t("panel.skqe.query.a11y.views.deleted", "Show deleted records"));
             } else {
-                b->setText(tr_("panel.skqe.query.views.persistent", "Persistent"));
-                b->setAccessibleName(tr_("panel.skqe.query.a11y.views.persistent", "Show persistent records"));
+                b->setText(t("panel.skqe.query.views.persistent", "Persistent"));
+                b->setAccessibleName(t("panel.skqe.query.a11y.views.persistent", "Show persistent records"));
             }
         }
-        m_scopeFilter->setPlaceholderText(tr_("panel.skqe.query.scope.filter", "Find a plugin"));
-        m_scopeFilter->setAccessibleName(tr_("panel.skqe.query.a11y.scope_filter", "Find a plugin in the load order"));
-        m_issuesOnly->setText(tr_("panel.skqe.query.scope.issues_only", "Only plugins with issues"));
-        m_issuesOnly->setAccessibleName(tr_("panel.skqe.query.a11y.issues_only", "Show only plugins with issues"));
-        m_scopeList->setAccessibleName(tr_("panel.skqe.query.a11y.scope", "Load order: untick plugins to leave them out"));
-        m_scopeAll->setText(tr_("panel.skqe.query.scope.all", "All"));
-        m_scopeAll->setAccessibleName(tr_("panel.skqe.query.a11y.scope_all", "Include every plugin"));
-        m_scopeNone->setText(tr_("panel.skqe.query.scope.none", "None"));
-        m_scopeNone->setAccessibleName(tr_("panel.skqe.query.a11y.scope_none", "Leave every plugin out"));
-        m_facetsTitle->setText(tr_("panel.skqe.query.facets.title", "Record types in the result (double-click to filter)"));
-        m_facets->setAccessibleName(tr_("panel.skqe.query.a11y.facets", "Record types in the result"));
-        m_resultTitle->setText(tr_("panel.skqe.query.result.title", "Result:"));
-        m_moreButton->setText(tr_("panel.skqe.query.result.more", "Show more"));
-        m_moreButton->setAccessibleName(tr_("panel.skqe.query.a11y.more", "Show the next rows"));
-        m_copyCsv->setText(tr_("panel.skqe.query.result.copy_csv", "Copy CSV"));
-        m_copyCsv->setAccessibleName(tr_("panel.skqe.query.a11y.copy_csv", "Copy the result as CSV"));
-        m_openSql->setText(tr_("panel.skqe.query.result.open_sql", "SQL console"));
-        m_openSql->setAccessibleName(tr_("panel.skqe.query.a11y.open_sql", "Open the SQL in a read-only SQL console tab"));
-        m_showSql->setText(tr_("panel.skqe.query.result.show_sql", "SQL"));
-        m_showSql->setAccessibleName(tr_("panel.skqe.query.a11y.show_sql", "Show the SQL that ran"));
-        m_choices->setAccessibleName(tr_("panel.skqe.query.a11y.choices", "What the question could mean"));
-        m_table->setAccessibleName(tr_("panel.skqe.query.a11y.results", "Result rows"));
-        m_recordTitle->setText(tr_("panel.skqe.query.record.title", "Record:"));
-        m_modeDiff->setText(tr_("panel.skqe.query.record.only_diff", "Only what differs"));
-        m_modeDiff->setAccessibleName(tr_("panel.skqe.query.a11y.only_diff", "Show only fields that differ between copies"));
-        m_modeAll->setText(tr_("panel.skqe.query.record.all", "All fields"));
-        m_modeAll->setAccessibleName(tr_("panel.skqe.query.a11y.all", "Show every field"));
-        m_modeWinner->setText(tr_("panel.skqe.query.record.winner", "Winner only"));
-        m_modeWinner->setAccessibleName(tr_("panel.skqe.query.a11y.winner", "Show only the winning values"));
-        m_copyForm->setText(tr_("panel.skqe.query.record.copy_formid", "Copy FormID"));
-        m_copyForm->setAccessibleName(tr_("panel.skqe.query.a11y.copy_formid", "Copy the record's FormID"));
-        m_fields->setHeaderLabels({tr_("panel.skqe.query.record.col_field", "Field"),
-                                   tr_("panel.skqe.query.record.col_final", "Final value"),
-                                   tr_("panel.skqe.query.record.col_how", "How it got there")});
-        m_fields->setAccessibleName(tr_("panel.skqe.query.a11y.fields", "Fields of the record"));
-        m_inspectTitle->setText(tr_("panel.skqe.query.inspector.title", "Inspector"));
-        m_tabs->setTabText(0, tr_("panel.skqe.query.inspector.refs", "Refs"));
-        m_tabs->setTabText(1, tr_("panel.skqe.query.inspector.files", "Files"));
-        m_tabs->setTabText(2, tr_("panel.skqe.query.inspector.issues", "Issues"));
-        m_tabs->setTabText(3, tr_("panel.skqe.query.inspector.text", "Text"));
-        m_tabs->setAccessibleName(tr_("panel.skqe.query.a11y.inspector", "Inspector"));
-        m_tabs->tabBar()->setAccessibleName(tr_("panel.skqe.query.a11y.inspector_tabs", "Inspector tabs"));
-        m_refs->setHeaderLabels({tr_("panel.skqe.query.inspector.col_ref", "Reference")});
-        m_refs->setAccessibleName(tr_("panel.skqe.query.a11y.refs", "References both ways"));
-        m_files->setHeaderLabels({tr_("panel.skqe.query.inspector.col_path", "File"),
-                                  tr_("panel.skqe.query.inspector.col_where", "Where the game finds it"),
-                                  tr_("panel.skqe.query.inspector.col_status", "Status")});
-        m_files->setAccessibleName(tr_("panel.skqe.query.a11y.files", "Files the record uses"));
-        m_issues->setHeaderLabels({tr_("panel.skqe.query.inspector.col_issue", "Issue"),
-                                   tr_("panel.skqe.query.inspector.col_detail", "Detail")});
-        m_issues->setAccessibleName(tr_("panel.skqe.query.a11y.issues", "Issues of the record and its plugins"));
-        m_text->setHeaderLabels({tr_("panel.skqe.query.inspector.col_field", "Field"),
-                                 tr_("panel.skqe.query.inspector.col_plugin", "Plugin"),
-                                 tr_("panel.skqe.query.inspector.col_text", "Text")});
-        m_text->setAccessibleName(tr_("panel.skqe.query.a11y.text", "The record's text"));
-        m_trayReview->setText(tr_("panel.skqe.query.changes.review", "Review"));
-        m_trayReview->setAccessibleName(tr_("panel.skqe.query.a11y.changes.review", "Review the staged changes"));
-        m_traySave->setText(tr_("panel.skqe.query.changes.save", "Save to mod folder..."));
-        m_traySave->setAccessibleName(tr_("panel.skqe.query.a11y.changes.save", "Save the staged changes to a mod folder"));
-        m_trayUndo->setText(tr_("panel.skqe.query.changes.undo", "Undo"));
-        m_trayUndo->setAccessibleName(tr_("panel.skqe.query.a11y.changes.undo", "Undo the last staged change"));
-        m_trayLabel->setText(tr_("panel.skqe.query.changes.label",
+        m_scopeFilter->setPlaceholderText(t("panel.skqe.query.scope.filter", "Find a plugin"));
+        m_scopeFilter->setAccessibleName(t("panel.skqe.query.a11y.scope_filter", "Find a plugin in the load order"));
+        m_issuesOnly->setText(t("panel.skqe.query.scope.issues_only", "Only plugins with issues"));
+        m_issuesOnly->setAccessibleName(t("panel.skqe.query.a11y.issues_only", "Show only plugins with issues"));
+        m_scopeList->setAccessibleName(t("panel.skqe.query.a11y.scope", "Load order: untick plugins to leave them out"));
+        m_scopeAll->setText(t("panel.skqe.query.scope.all", "All"));
+        m_scopeAll->setAccessibleName(t("panel.skqe.query.a11y.scope_all", "Include every plugin"));
+        m_scopeNone->setText(t("panel.skqe.query.scope.none", "None"));
+        m_scopeNone->setAccessibleName(t("panel.skqe.query.a11y.scope_none", "Leave every plugin out"));
+        m_facetsTitle->setText(t("panel.skqe.query.facets.title", "Record types in the result (double-click to filter)"));
+        m_facets->setAccessibleName(t("panel.skqe.query.a11y.facets", "Record types in the result"));
+        m_resultTitle->setText(t("panel.skqe.query.result.title", "Result:"));
+        m_moreButton->setText(t("panel.skqe.query.result.more", "Show more"));
+        m_moreButton->setAccessibleName(t("panel.skqe.query.a11y.more", "Show the next rows"));
+        m_copyCsv->setText(t("panel.skqe.query.result.copy_csv", "Copy CSV"));
+        m_copyCsv->setAccessibleName(t("panel.skqe.query.a11y.copy_csv", "Copy the result as CSV"));
+        m_openSql->setText(t("panel.skqe.query.result.open_sql", "SQL console"));
+        m_openSql->setAccessibleName(t("panel.skqe.query.a11y.open_sql", "Open the SQL in a read-only SQL console tab"));
+        m_showSql->setText(t("panel.skqe.query.result.show_sql", "SQL"));
+        m_showSql->setAccessibleName(t("panel.skqe.query.a11y.show_sql", "Show the SQL that ran"));
+        m_choices->setAccessibleName(t("panel.skqe.query.a11y.choices", "What the question could mean"));
+        m_table->setAccessibleName(t("panel.skqe.query.a11y.results", "Result rows"));
+        m_recordTitle->setText(t("panel.skqe.query.record.title", "Record:"));
+        m_modeDiff->setText(t("panel.skqe.query.record.only_diff", "Only what differs"));
+        m_modeDiff->setAccessibleName(t("panel.skqe.query.a11y.only_diff", "Show only fields that differ between copies"));
+        m_modeAll->setText(t("panel.skqe.query.record.all", "All fields"));
+        m_modeAll->setAccessibleName(t("panel.skqe.query.a11y.all", "Show every field"));
+        m_modeWinner->setText(t("panel.skqe.query.record.winner", "Winner only"));
+        m_modeWinner->setAccessibleName(t("panel.skqe.query.a11y.winner", "Show only the winning values"));
+        m_copyForm->setText(t("panel.skqe.query.record.copy_formid", "Copy FormID"));
+        m_copyForm->setAccessibleName(t("panel.skqe.query.a11y.copy_formid", "Copy the record's FormID"));
+        m_fields->setHeaderLabels({t("panel.skqe.query.record.col_field", "Field"),
+                                   t("panel.skqe.query.record.col_final", "Final value"),
+                                   t("panel.skqe.query.record.col_how", "How it got there")});
+        m_fields->setAccessibleName(t("panel.skqe.query.a11y.fields", "Fields of the record"));
+        m_inspectTitle->setText(t("panel.skqe.query.inspector.title", "Inspector"));
+        m_tabs->setTabText(0, t("panel.skqe.query.inspector.refs", "Refs"));
+        m_tabs->setTabText(1, t("panel.skqe.query.inspector.files", "Files"));
+        m_tabs->setTabText(2, t("panel.skqe.query.inspector.issues", "Issues"));
+        m_tabs->setTabText(3, t("panel.skqe.query.inspector.text", "Text"));
+        m_tabs->setAccessibleName(t("panel.skqe.query.a11y.inspector", "Inspector"));
+        m_tabs->tabBar()->setAccessibleName(t("panel.skqe.query.a11y.inspector_tabs", "Inspector tabs"));
+        m_refs->setHeaderLabels({t("panel.skqe.query.inspector.col_ref", "Reference")});
+        m_refs->setAccessibleName(t("panel.skqe.query.a11y.refs", "References both ways"));
+        m_files->setHeaderLabels({t("panel.skqe.query.inspector.col_path", "File"),
+                                  t("panel.skqe.query.inspector.col_where", "Where the game finds it"),
+                                  t("panel.skqe.query.inspector.col_status", "Status")});
+        m_files->setAccessibleName(t("panel.skqe.query.a11y.files", "Files the record uses"));
+        m_issues->setHeaderLabels({t("panel.skqe.query.inspector.col_issue", "Issue"),
+                                   t("panel.skqe.query.inspector.col_detail", "Detail")});
+        m_issues->setAccessibleName(t("panel.skqe.query.a11y.issues", "Issues of the record and its plugins"));
+        m_text->setHeaderLabels({t("panel.skqe.query.inspector.col_field", "Field"),
+                                 t("panel.skqe.query.inspector.col_plugin", "Plugin"),
+                                 t("panel.skqe.query.inspector.col_text", "Text")});
+        m_text->setAccessibleName(t("panel.skqe.query.a11y.text", "The record's text"));
+        m_trayReview->setText(t("panel.skqe.query.changes.review", "Review"));
+        m_trayReview->setAccessibleName(t("panel.skqe.query.a11y.changes.review", "Review the staged changes"));
+        m_traySave->setText(t("panel.skqe.query.changes.save", "Save to mod folder..."));
+        m_traySave->setAccessibleName(t("panel.skqe.query.a11y.changes.save", "Save the staged changes to a mod folder"));
+        m_trayUndo->setText(t("panel.skqe.query.changes.undo", "Undo"));
+        m_trayUndo->setAccessibleName(t("panel.skqe.query.a11y.changes.undo", "Undo the last staged change"));
+        m_trayLabel->setText(t("panel.skqe.query.changes.label",
                                  "Changes (staged, nothing written yet): 0. Editing comes from skqeedit and is not wired into this preview."));
         for (QWidget *w : m_viewParts) {
             const QString on = w->objectName();
-            if (on.endsWith(QLatin1String(".corner"))) w->setAccessibleName(tr_("panel.skqe.query.a11y.select_all", "Select all rows"));
-            else if (on.contains(QLatin1String(".rows"))) w->setAccessibleName(tr_("panel.skqe.query.a11y.row_header", "Row numbers"));
-            else w->setAccessibleName(tr_("panel.skqe.query.a11y.column_header", "Column headers: click to sort"));
+            if (on.endsWith(QLatin1String(".corner"))) w->setAccessibleName(t("panel.skqe.query.a11y.select_all", "Select all rows"));
+            else if (on.contains(QLatin1String(".rows"))) w->setAccessibleName(t("panel.skqe.query.a11y.row_header", "Row numbers"));
+            else w->setAccessibleName(t("panel.skqe.query.a11y.column_header", "Column headers: click to sort"));
         }
         renderChips();
         renderScopeTitle();
@@ -1133,7 +1130,7 @@ private:
         m_open = OpenResult();
         m_scope.clear();
         renderScope();
-        m_answerLine->setText(tr_("panel.skqe.query.status.opening", "Opening the database..."));
+        m_answerLine->setText(t("panel.skqe.query.status.opening", "Opening the database..."));
         QPointer<QueryPanel> self(this);
         m_worker.post([self, pdb, adb](QueryData &d) {
             OpenResult r = (pdb == adb && !adb.empty()) ? d.Open(pdb, "") : d.Open(pdb, adb);
@@ -1160,39 +1157,39 @@ private:
     void renderOpenState() {
         if (!m_open.ok) {
             const bool none = m_open.error == "no plugin database configured";
-            m_answerLine->setText(none ? tr_("panel.skqe.query.status.no_db",
+            m_answerLine->setText(none ? t("panel.skqe.query.status.no_db",
                                              "No plugin database is configured. Build one with skqe build-db, then set it in SkQE's paths.")
-                                       : tr_("panel.skqe.query.status.open_failed", "The plugin database could not be opened: ") + U(m_open.error));
+                                       : t("panel.skqe.query.status.open_failed", "The plugin database could not be opened: ") + U(m_open.error));
             return;
         }
         if (m_open.schema < kMinSchema || m_open.schema > kMaxSchema) {
-            m_answerLine->setText(tr_("panel.skqe.query.status.schema", "This database is schema %1; this panel needs %2-%3. Rebuild it with skqe build-db.")
+            m_answerLine->setText(t("panel.skqe.query.status.schema", "This database is schema %1; this panel needs %2-%3. Rebuild it with skqe build-db.")
                                       .arg(m_open.schema).arg(kMinSchema).arg(kMaxSchema));
             return;
         }
         if (m_open.buildState == "superseded") {   // the full database is replacing this one: try again shortly
             if (m_swapTries <= 0) m_swapTries = 40;
-            m_answerLine->setText(tr_("panel.skqe.query.status.swapping", "The full database is replacing the early one..."));
+            m_answerLine->setText(t("panel.skqe.query.status.swapping", "The full database is replacing the early one..."));
             QTimer::singleShot(1500, this, [this] { openDatabases(); });
             return;
         }
         if (m_open.buildState == "failed") {
-            m_answerLine->setText(tr_("panel.skqe.query.status.build_failed",
+            m_answerLine->setText(t("panel.skqe.query.status.build_failed",
                                       "This database's build did not finish. Build it again with skqe build-db."));
             return;
         }
         const bool early = m_open.buildState == "early";
         m_buildPoll->setInterval(2000);
         if (early) m_buildPoll->start(); else m_buildPoll->stop();
-        QString s = early ? tr_("panel.skqe.query.status.early",
+        QString s = early ? t("panel.skqe.query.status.early",
                                 "Early database: %1 plugins, %2 records. Names, FormIDs and filters work now; the record view reads "
                                 "the plugin files. Questions, references and plugin checks arrive when the full build finishes.")
                                 .arg(QLocale().toString(qlonglong(m_open.plugins)), QLocale().toString(qlonglong(m_open.forms)))
-                          : tr_("panel.skqe.query.status.ready", "Ready: %1 plugins, %2 records.")
+                          : t("panel.skqe.query.status.ready", "Ready: %1 plugins, %2 records.")
                                 .arg(QLocale().toString(qlonglong(m_open.plugins)), QLocale().toString(qlonglong(m_open.forms)));
-        if (m_open.assetSchema > 0) s += QLatin1Char(' ') + tr_("panel.skqe.query.status.assets", "Asset database attached.");
-        else if (!m_open.assetError.empty()) s += QLatin1Char(' ') + tr_("panel.skqe.query.status.assets_failed", "Asset database not usable: ") + U(m_open.assetError);
-        else s += QLatin1Char(' ') + tr_("panel.skqe.query.status.no_assets", "No asset database (the Files tab needs one).");
+        if (m_open.assetSchema > 0) s += QLatin1Char(' ') + t("panel.skqe.query.status.assets", "Asset database attached.");
+        else if (!m_open.assetError.empty()) s += QLatin1Char(' ') + t("panel.skqe.query.status.assets_failed", "Asset database not usable: ") + U(m_open.assetError);
+        else s += QLatin1Char(' ') + t("panel.skqe.query.status.no_assets", "No asset database (the Files tab needs one).");
         m_answerLine->setText(s);
         if (!m_bar->text().trimmed().isEmpty() && !testMode()) ask(0);
     }
@@ -1214,7 +1211,7 @@ private:
                 if (!reopen) return;
                 self->m_buildPoll->stop();
                 self->m_swapTries = 40;
-                self->m_answerLine->setText(self->tr_("panel.skqe.query.status.swapping", "The full database is replacing the early one..."));
+                self->m_answerLine->setText(t("panel.skqe.query.status.swapping", "The full database is replacing the early one..."));
                 QTimer::singleShot(1500, self.data(), [self] { if (self) self->openDatabases(); });
             }, Qt::QueuedConnection);
         });
@@ -1247,10 +1244,10 @@ private:
     }
     void renderScopeTitle() {
         if (m_scope.empty()) {
-            m_scopeTitle->setText(tr_("panel.skqe.query.scope.title_empty", "Load order"));
+            m_scopeTitle->setText(t("panel.skqe.query.scope.title_empty", "Load order"));
             return;
         }
-        m_scopeTitle->setText(tr_("panel.skqe.query.scope.title", "Load order: %1 of %2 in scope")
+        m_scopeTitle->setText(t("panel.skqe.query.scope.title", "Load order: %1 of %2 in scope")
                                   .arg(qlonglong(m_scope.size() - m_excluded.size())).arg(qlonglong(m_scope.size())));
     }
 
@@ -1267,7 +1264,7 @@ private:
             const QString txt = chips[i].value.empty() ? U(chips[i].key) : U(chips[i].key) + QLatin1Char(':') + U(chips[i].value);
             b->setText(txt + QStringLiteral("  x"));
             dataWidget(b);
-            b->setAccessibleName(tr_("panel.skqe.query.a11y.chip", "Remove filter ") + txt);
+            b->setAccessibleName(t("panel.skqe.query.a11y.chip", "Remove filter ") + txt);
             connect(b, &QToolButton::clicked, this, [this, i] { removeChip(int(i)); });
             m_chipBox->addWidget(b);
             m_chipButtons.push_back(b);
@@ -1303,7 +1300,7 @@ private:
         const int gen = ++m_gen;
         m_offset = offset;
         setBusy(true);
-        m_answerLine->setText(tr_("panel.skqe.query.status.asking", "Working..."));
+        m_answerLine->setText(t("panel.skqe.query.status.asking", "Working..."));
         const std::string text = S(q);
         const std::set<int64_t> excluded = m_excluded;
         QPointer<QueryPanel> self(this);
@@ -1334,7 +1331,7 @@ private:
         m_worker.clearQueue();
         m_worker.interrupt();
         setBusy(false);
-        m_answerLine->setText(tr_("panel.skqe.query.status.cancelled", "Cancelled."));
+        m_answerLine->setText(t("panel.skqe.query.status.cancelled", "Cancelled."));
     }
     void takeResult(const Result &r, int64_t offset) {
         setBusy(false);
@@ -1359,7 +1356,7 @@ private:
         QString line;
         switch (r.kind) {
         case Result::Kind::Rows:
-            if (!r.interpreted.empty()) line = tr_("panel.skqe.query.result.understood", "Understood: ") + U(r.interpreted);
+            if (!r.interpreted.empty()) line = t("panel.skqe.query.result.understood", "Understood: ") + U(r.interpreted);
             if (!r.resolved.empty()) line += QStringLiteral(" | ") + U(r.resolved);
             if (!r.note.empty()) line += QStringLiteral(" | ") + U(r.note);
             break;
@@ -1373,8 +1370,8 @@ private:
         if (m_answers > 0) m_answerLine->setText(line);
         // count
         if (r.kind == Result::Kind::Rows) {
-            QString c = tr_("panel.skqe.query.result.count", "%1 shown of %2").arg(qlonglong(r.rows.size())).arg(qlonglong(r.total));
-            if (r.hiddenByScope) c += QStringLiteral(", ") + tr_("panel.skqe.query.result.hidden", "%1 hidden by scope").arg(qlonglong(r.hiddenByScope));
+            QString c = t("panel.skqe.query.result.count", "%1 shown of %2").arg(qlonglong(r.rows.size())).arg(qlonglong(r.total));
+            if (r.hiddenByScope) c += QStringLiteral(", ") + t("panel.skqe.query.result.hidden", "%1 hidden by scope").arg(qlonglong(r.hiddenByScope));
             if (r.ms > 0) c += QStringLiteral("  (%1 ms)").arg(qlonglong(r.ms));
             m_resultCount->setText(c);
         } else {
@@ -1436,7 +1433,7 @@ private:
             out += QLatin1Char('\n');
         }
         QApplication::clipboard()->setText(out);
-        status(tr_("panel.skqe.query.status.copied", "Copied %1 rows as CSV").arg(qlonglong(m_result.rows.size())));
+        status(t("panel.skqe.query.status.copied", "Copied %1 rows as CSV").arg(qlonglong(m_result.rows.size())));
     }
 
     // ---- the record view ------------------------------------------------------------------
@@ -1473,7 +1470,7 @@ private:
         m_fields->clear();
         const RecordView &v = m_record;
         if (!v.ok) {
-            m_recordHead->setText(v.error.empty() ? tr_("panel.skqe.query.record.none", "Pick a row, or type a FormID.") : U(v.error));
+            m_recordHead->setText(v.error.empty() ? t("panel.skqe.query.record.none", "Pick a row, or type a FormID.") : U(v.error));
             m_recordCopies->clear();
             m_folded->clear();
             m_copyForm->setEnabled(false);
@@ -1483,13 +1480,13 @@ private:
         QString head = QStringLiteral("%1  %2").arg(U(v.type), U(v.edid));
         if (!v.name.empty()) head += QStringLiteral("  \"%1\"").arg(U(v.name));
         head += QStringLiteral("   %1").arg(U(v.form));
-        if (v.deleted) head += QStringLiteral("   [") + tr_("panel.skqe.query.record.deleted", "deleted") + QLatin1Char(']');
-        if (v.injected) head += QStringLiteral("   [") + tr_("panel.skqe.query.record.injected", "injected") + QLatin1Char(']');
+        if (v.deleted) head += QStringLiteral("   [") + t("panel.skqe.query.record.deleted", "deleted") + QLatin1Char(']');
+        if (v.injected) head += QStringLiteral("   [") + t("panel.skqe.query.record.injected", "injected") + QLatin1Char(']');
         m_recordHead->setText(head);
         QString copies;
         for (size_t i = 0; i < v.copies.size(); ++i) copies += (i ? QStringLiteral("  ->  ") : QString()) + U(v.copies[i]);
-        m_recordCopies->setText(tr_("panel.skqe.query.record.copies", "%1 copies: ").arg(qlonglong(v.copies.size())) + copies +
-                                QStringLiteral("   (") + tr_("panel.skqe.query.record.winner_is", "winner ") + U(v.winner) + QLatin1Char(')'));
+        m_recordCopies->setText(t("panel.skqe.query.record.copies", "%1 copies: ").arg(qlonglong(v.copies.size())) + copies +
+                                QStringLiteral("   (") + t("panel.skqe.query.record.winner_is", "winner ") + U(v.winner) + QLatin1Char(')'));
         const bool onlyDiff = m_modeDiff->isChecked(), winnerOnly = m_modeWinner->isChecked();
         const QColor warn = themeColor("warning", palette().color(QPalette::WindowText));
         const QColor accent = themeColor("accent", palette().color(QPalette::Highlight));
@@ -1520,9 +1517,9 @@ private:
         m_fields->resizeColumnToContents(1);
         if (m_fields->columnWidth(1) > 260) m_fields->setColumnWidth(1, 260);
         QString fold;
-        if (same) fold = tr_("panel.skqe.query.record.folded", "%1 fields are the same in every copy").arg(same);
+        if (same) fold = t("panel.skqe.query.record.folded", "%1 fields are the same in every copy").arg(same);
         if (absent) fold += (fold.isEmpty() ? QString() : QStringLiteral("; ")) +
-                            tr_("panel.skqe.query.record.absent", "%1 fields are not in any copy").arg(absent);
+                            t("panel.skqe.query.record.absent", "%1 fields are not in any copy").arg(absent);
         m_folded->setText(fold);
     }
 
@@ -1543,23 +1540,23 @@ private:
             top->setExpanded(true);
         };
         if (m_record.ok && m_open.buildState == "early") {
-            new QTreeWidgetItem(m_refs, {tr_("panel.skqe.query.inspector.refs_later",
+            new QTreeWidgetItem(m_refs, {t("panel.skqe.query.inspector.refs_later",
                                              "References are added when the full build finishes.")});
         } else if (m_record.ok) {
-            addGroups(tr_("panel.skqe.query.inspector.uses", "Uses (%1)"), in.usesTotal, in.refsUses);
-            addGroups(tr_("panel.skqe.query.inspector.used_by", "Used by (%1)"), in.usedByTotal, in.refsUsedBy);
+            addGroups(t("panel.skqe.query.inspector.uses", "Uses (%1)"), in.usesTotal, in.refsUses);
+            addGroups(t("panel.skqe.query.inspector.used_by", "Used by (%1)"), in.usedByTotal, in.refsUsedBy);
         }
         m_files->clear();
         for (const auto &f : in.files) new QTreeWidgetItem(m_files, {U(f[0]), U(f[1]), U(f[2])});
         if (m_record.ok && in.files.empty())
-            new QTreeWidgetItem(m_files, {tr_("panel.skqe.query.inspector.no_files", "This record names no files.")});
+            new QTreeWidgetItem(m_files, {t("panel.skqe.query.inspector.no_files", "This record names no files.")});
         m_issues->clear();
         for (const auto &f : in.issues) new QTreeWidgetItem(m_issues, {U(f[0]), U(f[1])});
         if (m_record.ok && in.issues.empty())
-            new QTreeWidgetItem(m_issues, {tr_("panel.skqe.query.inspector.no_issues", "No issues found.")});
+            new QTreeWidgetItem(m_issues, {t("panel.skqe.query.inspector.no_issues", "No issues found.")});
         m_text->clear();
         for (const auto &f : in.text) new QTreeWidgetItem(m_text, {U(f[0]), U(f[1]), U(f[2])});
-        m_tabs->setTabText(2, tr_("panel.skqe.query.inspector.issues", "Issues") +
+        m_tabs->setTabText(2, t("panel.skqe.query.inspector.issues", "Issues") +
                                   (in.issues.empty() ? QString() : QStringLiteral(" (%1)").arg(qlonglong(in.issues.size()))));
         m_files->resizeColumnToContents(0);
         m_issues->resizeColumnToContents(0);
@@ -1642,6 +1639,7 @@ SKQE_PANEL_EXPORT int skqe_panel_info(SkqePanelInfo *out) {
 SKQE_PANEL_EXPORT void *skqe_panel_create(const SkqePanelHost *host, void *parent) {
     try {
         if (!host) return nullptr;
+        skqe_panel::init(host);
         SkqePanelHost h{};
         std::memcpy(&h, host, host->struct_size < sizeof(h) ? host->struct_size : sizeof(h));
         return new QueryPanel(h, static_cast<QWidget *>(parent));

@@ -1,4 +1,4 @@
-"""Writes <id>.strings.json (key -> English) from every tr_("panel.skqe.query...", "English")
+"""Writes <id>.strings.json (key -> English) from every t("panel.skqe.query...", "English")
 call in the panel source, so the shipped strings can never drift from the code.
 Usage: gen_strings.py query_panel.cpp skqe.query.strings.json"""
 import json
@@ -9,7 +9,7 @@ import sys
 def main():
     src, out = sys.argv[1], sys.argv[2]
     text = open(src, encoding="utf-8").read()
-    # tr_("key", "English" "continued") and the {chip, key, en} table rows
+    # t("key", "English" "continued") and the {chip, key, en} table rows
     pat = re.compile(r'"(panel\.skqe\.query\.[a-z0-9_.]+)"\s*,\s*((?:"(?:[^"\\]|\\.)*"\s*)+)')
     strings = {"panel.skqe.query.panel.title": "Query"}
     for m in pat.finditer(text):
