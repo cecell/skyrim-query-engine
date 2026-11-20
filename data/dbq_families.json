@@ -4062,6 +4062,84 @@
   "spells": "SPLO",
   "factions": "SNAM"
  },
+ "field_arrays": {
+  "DNAM.skill_values": {
+   "words": [
+    "skill",
+    "skills"
+   ],
+   "elements": [
+    [
+     "one handed",
+     "one-handed"
+    ],
+    [
+     "two handed",
+     "two-handed"
+    ],
+    [
+     "archery",
+     "marksman",
+     "marksmanship"
+    ],
+    [
+     "block"
+    ],
+    [
+     "smithing",
+     "blacksmithing"
+    ],
+    [
+     "heavy armor",
+     "heavy-armor"
+    ],
+    [
+     "light armor",
+     "light-armor"
+    ],
+    [
+     "pickpocket"
+    ],
+    [
+     "lockpicking"
+    ],
+    [
+     "sneak"
+    ],
+    [
+     "alchemy"
+    ],
+    [
+     "speech",
+     "speechcraft",
+     "speech craft"
+    ],
+    [
+     "alteration",
+     "alteration magic"
+    ],
+    [
+     "conjuration",
+     "conjuration magic"
+    ],
+    [
+     "destruction",
+     "destruction magic"
+    ],
+    [
+     "illusion",
+     "illusion magic"
+    ],
+    [
+     "restoration",
+     "restoration magic"
+    ],
+    [
+     "enchanting"
+    ]
+   ]
+  }
+ },
  "record_type_names": {
   "AACT": "action",
   "ACHR": "placed npc",

@@ -43,12 +43,35 @@ inline Bytes Npc(uint32_t id, const char* edid, bool female, const std::vector<B
     for (const auto& i : inv) body.add(i);
     return Rec("NPC_", id, body);
 }
+// An NPC_ with DNAM skill values (every skill 15 except the overrides), ACBS flags and template flags, optional TPLT.
+inline Bytes NpcSkills(uint32_t id, const char* edid, uint32_t flags, uint16_t tflags, uint32_t tplt, const std::vector<std::pair<int, int>>& sk) {
+    Bytes acbs;
+    acbs.u32(flags).u16(0).u16(0).u16(1).u16(1).u16(1).u16(100).u16(0).u16(tflags).u16(0).u16(0);
+    uint8_t vals[18];
+    for (auto& v : vals) v = 15;
+    for (const auto& [i, v] : sk) vals[i] = static_cast<uint8_t>(v);
+    Bytes dnam;
+    for (uint8_t v : vals) dnam.u8(v);
+    for (int i = 0; i < 18; ++i) dnam.u8(0);
+    dnam.u16(100).u16(50).u16(50).u16(0).f32(0.0f).u8(0).u8(0).u8(0).u8(0);
+    Bytes body = Sub("EDID", Zstring(edid));
+    body.add(Sub("ACBS", acbs));
+    if (tplt) body.add(Sub("TPLT", Bytes().u32(tplt)));
+    body.add(Sub("DNAM", dnam));
+    return Rec("NPC_", id, body);
+}
 inline Bytes Ammo(uint32_t id, const char* edid) { return Rec("AMMO", id, Sub("EDID", Zstring(edid))); }
 
 // A cell of the row for (record, item) whose via text contains viaPart. Columns: record, item, count, from level, chance, via.
 inline std::string Cell(const Answer& a, const char* recordPart, const char* itemPart, const char* viaPart, size_t col) {
     for (const auto& r : a.table.rows)
         if (r[0].find(recordPart) != std::string::npos && r[1].find(itemPart) != std::string::npos && r[5].find(viaPart) != std::string::npos) return r[col];
+    return "<none>";
+}
+
+inline std::string Cell5(const Answer& a, const char* recordPart, size_t col) {
+    for (const auto& r : a.table.rows)
+        if (r[0].find(recordPart) != std::string::npos) return r[col];
     return "<none>";
 }
 
@@ -94,6 +117,11 @@ inline void Run() {
     npcs.add(Npc(0x01000805, "M1Male", false, {Cnto(kSword, 1)}));
     npcs.add(Npc(0x01000806, "F6Cycle", true, {Cnto(kLCyc, 1)}));
     npcs.add(Npc(0x01000807, "F7Sum", true, {Cnto(kLA, 1), Cnto(kLA, 1), Cnto(kLA, 1)}));
+    // skills: A female, B female, C male with auto-calc stats (flag 0x10), D female with a template that supplies stats
+    npcs.add(NpcSkills(0x01000810, "SkillA", 1, 0, 0, {{0, 60}, {4, 100}, {2, 30}, {9, 10}}));
+    npcs.add(NpcSkills(0x01000811, "SkillB", 1, 0, 0, {{0, 40}, {4, 100}, {14, 80}}));
+    npcs.add(NpcSkills(0x01000812, "SkillC", 0x10, 0, 0, {{0, 75}, {4, 20}}));
+    npcs.add(NpcSkills(0x01000813, "SkillD", 1, 2, 0x01000800, {{0, 55}}));
     npcs.add(Npc(0x00000A00, "SkFemaleSword", true, {Cnto(kSword, 1), Cnto(kArrow, 1)}));
     mod.add(Group("NPC_", 0, npcs));
     write("Mod.esp", mod);
@@ -120,11 +148,11 @@ inline void Run() {
         if (l.find("field:CNTO") != std::string::npos) saw = true;
     CHECK(saw);
 
-    // records that Mod.esp adds: 6 of the 7 female NPCs have a weapon (F1 direct; F2, F4, F5, F6, F7 via lists); F3 has none
+    // records that Mod.esp adds: 6 of the 10 female NPCs have a weapon (F1 direct; F2, F4, F5, F6, F7 via lists); F3 has none
     Answer a = ask("how many female npcs from Mod.esp have a weapon in their inventory");
     CHECK(a.kind == Answer::Kind::Rows);
     CHECK(a.countValue == 6);
-    CHECK(a.resolved.find("6 of 7 ") != std::string::npos);
+    CHECK(a.resolved.find("6 of 10 ") != std::string::npos);
     CHECK(a.resolved.find("1 directly, 5 only through leveled lists") != std::string::npos);
     CHECK(a.resolved.find("every level") != std::string::npos);  // no player level unless the question says so
     const std::string kL0 = "Skyrim.esm:000900", kL1 = "Skyrim.esm:000901", kL2 = "Skyrim.esm:000902";
@@ -189,6 +217,40 @@ inline void Run() {
     CHECK(msg.find("No repeating field") != std::string::npos);
     CHECK(e.Teach("teach nonsense = field:CNTO type:WEAP", &msg));
     CHECK(msg.find("stands alone") != std::string::npos);
+
+    // ---- array field words: skills (DNAM.skill_values)
+    a = ask("npcs from Mod.esp with one handed above 50");
+    CHECK(a.kind == Answer::Kind::Rows && a.table.rows.size() == 3);  // A 60, C 75, D 55
+    CHECK(a.resolved.find("2 of 3 use auto-calc stats or template stats") != std::string::npos);  // C auto-calc, D template
+    CHECK(Cell5(a, "SkillC", 3).find("auto-calc stats") != std::string::npos);
+    CHECK(Cell5(a, "SkillD", 3).find("template") != std::string::npos);
+    CHECK(Cell5(a, "SkillA", 3).empty() && Cell5(a, "SkillA", 2) == "60");
+    a = ask("npcs from Mod.esp with one-handed above 50");  // the hyphen spelling
+    CHECK(a.table.rows.size() == 3);
+    a = ask("which npcs from Mod.esp have smithing 100");  // a bare number = equal
+    CHECK(a.table.rows.size() == 2);
+    a = ask("female npcs with destruction magic over 75");
+    CHECK(a.table.rows.size() == 1 && Cell5(a, "SkillB", 2) == "80");
+    a = ask("npcs from Mod.esp with one handed at least 60");
+    CHECK(a.table.rows.size() == 2);
+    a = ask("npcs from Mod.esp with one handed below 50");
+    CHECK(a.table.rows.size() == 1 && Cell5(a, "SkillB", 2) == "40");
+    a = ask("highest smithing npc");
+    CHECK(a.table.rows.size() >= 3 && a.table.rows[0][2] == "100");
+    a = ask("bottom 2 npcs by one handed");
+    CHECK(a.table.rows.size() == 2 && Cell5(a, "SkillB", 2) == "40");
+    a = ask("SkillA's skills");
+    CHECK(a.table.rows.size() == 18 && a.table.rows[0][1] == "One handed" && a.table.rows[6][1] == "Light armor" && a.table.rows[11][1] == "Speech");
+    CHECK(a.table.rows[4][2] == "100");
+    a = ask("SkillA's smithing");
+    CHECK(a.table.rows.size() == 1 && a.table.rows[0][2] == "100");
+    // a word of my own for one slot, and a refused one
+    CHECK(e.Teach("teach bowmanship = field:DNAM.skill_values[2]", &msg));
+    CHECK(msg.find("field:DNAM.skill_values[2]") != std::string::npos);
+    a = ask("npcs from Mod.esp with bowmanship 30");
+    CHECK(a.table.rows.size() == 1 && Cell5(a, "SkillA", 2) == "30");
+    CHECK(e.Teach("teach foo = field:DNAM.nope", &msg));
+    CHECK(msg.find("No column") != std::string::npos);
 
     // paging an x_field answer through Run
     a = ask("how many female npcs from Mod.esp have a weapon in their inventory");
