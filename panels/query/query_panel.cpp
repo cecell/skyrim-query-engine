@@ -435,7 +435,7 @@ public:
                 if (!mnames.contains(QLatin1String("slot"))) return "the slot is not its own column";
                 const QJsonArray rrows = texRecords.value(QLatin1String("rows")).toArray();
                 if (rrows.size() != 2) return "records using texture a.dds: expected 1 direct + 1 via mesh";
-                if (!rrows[0].toArray()[4].toString().isEmpty() || rrows[1].toArray()[4].toString() != QLatin1String("meshes\\tiny\\sword.nif [diffuse]"))
+                if (!rrows[0].toArray()[4].toString().isEmpty() || rrows[1].toArray()[4].toString() != QLatin1String("meshes\\tiny\\sword.nif [0]"))
                     return "records using texture a.dds: direct row first, via = mesh [slot]";
                 if (rrows[0].toArray()[2].toString() != QLatin1String("ARMO") || rrows[1].toArray()[2].toString() != QLatin1String("WEAP")) return "records using texture a.dds: wrong record types";
                 QJsonObject m2;

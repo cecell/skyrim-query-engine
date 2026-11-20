@@ -51,7 +51,7 @@ inline void Run() {
         CHECK(sqlite3_open16((root + L"a.db").c_str(), &h) == SQLITE_OK);
         Sql(h, "INSERT INTO paths(path_id,path,dir,name,ext,kind) VALUES(100,'meshes\\tiny\\sword.nif','meshes\\tiny','sword.nif','nif','mesh')");
         Sql(h, "INSERT INTO files(file_id,path_id,root_id,archive_id,size,mtime,in_data,is_winner) VALUES(100,100,1,NULL,900,1,1,1)");
-        Sql(h, "INSERT INTO nif_textures(file_id,idx,block,slot,texture,path_id) VALUES(100,0,3,'diffuse','textures\\tiny\\a.dds',"
+        Sql(h, "INSERT INTO nif_textures(file_id,idx,block,slot,texture,path_id) VALUES(100,0,'BSShaderTextureSet',0,'textures\\tiny\\a.dds',"
                "(SELECT path_id FROM paths WHERE path='textures\\tiny\\a.dds'))");
         // a staging root with its own, winning copy of a.dds
         Sql(h, "INSERT INTO roots(root_id,kind,name,path,priority,file_count,total_size) VALUES(2,'staging','Tiny Mod A','C:\\stage\\Tiny Mod A\\',1,1,136)");
@@ -93,6 +93,32 @@ inline void Run() {
     m = ask("which mods contain textures\\tiny\\a.dds");
     CHECK(m.kind == Answer::Kind::Rows && m.total == 2);
 
+    // an archive the ini loads shows "Skyrim.ini"; one nothing loads shows "not loaded" and never wins
+    // (a fresh engine after each change: an open engine keeps what it read)
+    {
+        auto askFresh = [&](const char* q) {
+            dbq::Engine fe;
+            std::string ferr;
+            CHECK(fe.LoadFamilies(&ferr));
+            CHECK(fe.Open({o.out, a.out}, &ferr));
+            return fe.Ask(q, nullptr, 0, 0);
+        };
+        sqlite3* h = nullptr;
+        CHECK(sqlite3_open16((root + L"a.db").c_str(), &h) == SQLITE_OK);
+        Sql(h, "UPDATE archives SET loaded_by='ini', plugin=NULL");
+        sqlite3_close(h);
+        Answer mi = askFresh("mods with file textures\\tiny\\b.dds");
+        CHECK(mi.total == 2 && mi.table.rows[1][1] == "Skyrim.ini");
+        CHECK(sqlite3_open16((root + L"a.db").c_str(), &h) == SQLITE_OK);
+        Sql(h, "UPDATE archives SET loaded_by=NULL, plugin=NULL; UPDATE files SET is_winner=1 WHERE archive_id IS NOT NULL");
+        sqlite3_close(h);
+        mi = askFresh("mods with file textures\\tiny\\b.dds");
+        CHECK(mi.total == 2 && mi.table.rows[1][1] == "not loaded" && mi.table.rows[1][2] == "No");
+        CHECK(sqlite3_open16((root + L"a.db").c_str(), &h) == SQLITE_OK);
+        Sql(h, "UPDATE archives SET loaded_by='plugin', plugin='Tiny.esm'; UPDATE files SET is_winner=0 WHERE archive_id IS NOT NULL");   // as built
+        sqlite3_close(h);
+    }
+
     // records using texture: the direct reference first, then the record whose mesh uses it (via = mesh [slot])
     Answer r = ask("records using texture textures\\tiny\\a.dds");
     CHECK(r.kind == Answer::Kind::Rows);
@@ -100,7 +126,7 @@ inline void Run() {
     CHECK(r.table.columns.size() == 5 && r.table.columns[0] == "plugin" && r.table.columns[1] == "form" && r.table.columns[2] == "type" && r.table.columns[3] == "field" && r.table.columns[4] == "via");
     CHECK(r.table.rows.size() == 2);
     CHECK(r.table.rows[0][1] == "Tiny.esm:000801 TinySword" && r.table.rows[0][3] == "ICON" && r.table.rows[0][4].empty());
-    CHECK(r.table.rows[1][1] == "Tiny.esm:000802 TinyAxe" && r.table.rows[1][3] == "MODL" && r.table.rows[1][4] == "meshes\\tiny\\sword.nif [diffuse]");
+    CHECK(r.table.rows[1][1] == "Tiny.esm:000802 TinyAxe" && r.table.rows[1][3] == "MODL" && r.table.rows[1][4] == "meshes\\tiny\\sword.nif [0]");
     r = ask("which records use the texture tiny/a.dds");
     CHECK(r.kind == Answer::Kind::Rows && r.total == 2);
 
@@ -108,7 +134,7 @@ inline void Run() {
     Answer w = ask("meshes using texture textures\\tiny\\a.dds");
     CHECK(w.kind == Answer::Kind::Rows && w.total == 1);
     CHECK(w.table.columns.size() >= 5 && w.table.columns[0] == "mesh" && w.table.columns[1] == "slot" && w.table.columns[4] == "mesh_from");
-    CHECK(w.table.rows[0][0] == "meshes\\tiny\\sword.nif" && w.table.rows[0][1] == "diffuse" && w.table.rows[0][4] == "loose");
+    CHECK(w.table.rows[0][0] == "meshes\\tiny\\sword.nif" && w.table.rows[0][1] == "0" && w.table.rows[0][4] == "loose");
 
     // without the asset database, the file questions say so (SkQE shows error.kind no_database)
     dbq::Engine pe;

@@ -1,8 +1,8 @@
 """Makes temp copies of the tiny schema-17 databases with a few HAND-INJECTED rows so the three texture
 questions have something to answer (the tiny Data folder has no mesh and no record that names a texture):
 
-  assets:  a loose mesh meshes\\tiny\\sword.nif whose textures are textures\\tiny\\a.dds (slot 'diffuse') and a
-           texture that exists nowhere (slot 'normal'); a second root "Tiny Mod A" (a staging folder) holding a loose
+  assets:  a loose mesh meshes\\tiny\\sword.nif whose textures are textures\\tiny\\a.dds (slot 0) and a
+           texture that exists nowhere (slot 1); a second root "Tiny Mod A" (a staging folder) holding a loose
            copy of textures\\tiny\\a.dds, so "mods with file" names a mod.
   plugins: ARMO TinyCuirass names textures\\tiny\\a.dds itself (direct); WEAP TinySword names the mesh (via the mesh).
 
@@ -25,8 +25,8 @@ def main():
     # paths: 7 = the mesh
     a.execute("INSERT INTO paths(path_id,path,dir,name,ext,kind) VALUES(7,'meshes\\tiny\\sword.nif','meshes\\tiny','sword.nif','nif','mesh')")
     a.execute("INSERT INTO files(file_id,path_id,root_id,archive_id,size,mtime,in_data,is_winner) VALUES(8,7,1,NULL,900,1795117078,1,1)")
-    a.execute("INSERT INTO nif_textures(file_id,idx,block,slot,texture,path_id) VALUES(8,0,3,'diffuse','textures\\tiny\\a.dds',4)")
-    a.execute("INSERT INTO nif_textures(file_id,idx,block,slot,texture,path_id) VALUES(8,1,3,'normal','textures\\tiny\\a_n.dds',NULL)")
+    a.execute("INSERT INTO nif_textures(file_id,idx,block,slot,texture,path_id) VALUES(8,0,'BSShaderTextureSet',0,'textures\\tiny\\a.dds',4)")
+    a.execute("INSERT INTO nif_textures(file_id,idx,block,slot,texture,path_id) VALUES(8,1,'BSShaderTextureSet',1,'textures\\tiny\\a_n.dds',NULL)")
     # a staging root (one folder per mod) with its own loose copy of a.dds, winning over the Data copy
     a.execute("INSERT INTO roots(root_id,kind,name,path,priority,file_count,total_size) VALUES(2,'staging','Tiny Mod A','C:\\stage\\Tiny Mod A\\',1,1,136)")
     a.execute("UPDATE files SET is_winner=0 WHERE file_id=4")

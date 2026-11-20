@@ -1756,7 +1756,29 @@ struct Engine::Impl {
         return Singular(last) == last;
     }
 
+    // FreeFits depends only on the words (raw, stemmed word, capitalised or not) and the slot kind, and the matcher asks it
+    // for the same few (words, kind) pairs from every wording of every family: remember the answers. (This was 2.8 s of
+    // the 2.9 s a question took on a real load order.)
+    mutable std::unordered_map<std::string, bool> freeFitsCache;
     bool FreeFits(const std::vector<Tok>& toks, size_t i, size_t n, const std::string& kind) const {
+        std::string key = kind;
+        key += '\x1d';
+        for (size_t k = i; k < i + n; ++k) {
+            if (toks[k].ent != Ent::None) return false;
+            key += toks[k].raw;
+            key += '\x1f';
+            key += toks[k].word;
+            key += '\x1e';
+        }
+        key += Titled(toks, i, n) ? 'T' : 't';
+        auto it = freeFitsCache.find(key);
+        if (it != freeFitsCache.end()) return it->second;
+        const bool fits = FreeFitsUncached(toks, i, n, kind);
+        if (freeFitsCache.size() > 200000) freeFitsCache.clear();
+        freeFitsCache.emplace(std::move(key), fits);
+        return fits;
+    }
+    bool FreeFitsUncached(const std::vector<Tok>& toks, size_t i, size_t n, const std::string& kind) const {
         std::vector<std::string> words;
         bool unknown = false;
         for (size_t k = i; k < i + n; ++k) {
@@ -5795,10 +5817,19 @@ struct Engine::Impl {
             a.message = "Ask a question, for example: which meshes use femalehead.dds";
             return a;
         }
+        Answer fieldUnknown;   // "No record is named ..." from a column reading: said only when no family reads the question
+        bool haveFieldUnknown = false;
         if (AnyFieldQuestion(q, offset, page, &a)) {
-            a.ms = static_cast<double>(NowMs() - t0);
-            return a;
+            if (a.kind == Answer::Kind::Unknown && !pendingUnknown.empty() && a.message == pendingUnknown) {
+                fieldUnknown = a;
+                haveFieldUnknown = true;
+                a = Answer();
+            } else {
+                a.ms = static_cast<double>(NowMs() - t0);
+                return a;
+            }
         }
+        freeFitsCache.clear();  // words can be taught between questions
         std::vector<Tok> toks = Tokenize(q);
         std::vector<Candidate> cands;
         for (const auto& f : families) {
@@ -5883,6 +5914,10 @@ struct Engine::Impl {
             }
         }
         double top = cands.empty() ? 0 : cands[0].score;
+        if (haveFieldUnknown && top < 0.75) {   // no family reads it either: the column reading's complaint stands
+            fieldUnknown.ms = static_cast<double>(NowMs() - t0);
+            return fieldUnknown;
+        }
         if (refineScore > 0 && refineScore >= top) {
             Interpretation in;
             in.family = refine.fam->id;
