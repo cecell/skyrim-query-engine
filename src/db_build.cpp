@@ -45,7 +45,8 @@ constexpr int kSchemaVersion = 18;  // 18: plugin_inputs (what db sync compares)
                                     // 12: tables / columns of the catalogue's new FormID fields (scol_onam, scpt_scro, flor.knam ...)
                                     // 11: NPC_ tables keep the 4th character (npc_, npc__snam); skqe_version; st_record_types
                                     // (the rb_* tables of --with rebuild are optional and need no new number)
-constexpr int kDmlVersion = 9;  // 9: COED +4 of an NPC_ owner is an xref (form_refs, COED.global_variable_or_rank);
+constexpr int kDmlVersion = 10;  // 10: NAVM.NVNM vertices as {x, y, z} floats, cover triangles and grid cell entries as numbers (navmesh module)
+                                // 9: COED +4 of an NPC_ owner is an xref (form_refs, COED.global_variable_or_rank);
                                 // -1 and 0 are none (no row)
                                 // 8: 8: audit 314: signed enums, ALCA none, value lists
                                 // 7: 7: uint64 cells 20 digits with leading zeros

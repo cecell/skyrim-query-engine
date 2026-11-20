@@ -1747,9 +1747,8 @@ void NavmTriangles(CodeCtx& c) {
             const Value* list = v.Find("cover_triangles");
             if (!list || list->kind() != Value::Kind::List) continue;
             for (size_t t = 0; t < list->Items().size(); ++t) {
-                const Value& e = list->Items()[t];
-                if (!e.IsString() || e.AsString().size() < 4) continue;
-                int64_t x = std::strtol(e.AsString().substr(2, 2).c_str(), nullptr, 16) << 8 | std::strtol(e.AsString().substr(0, 2).c_str(), nullptr, 16);
+                int64_t x;
+                if (!list->Items()[t].ToInt(&x)) continue;
                 if (x >= tris) report("cover_triangles[" + std::to_string(t) + "]", std::to_string(x) + " (triangle count " + std::to_string(tris) + ")");
             }
         } else {
@@ -1759,9 +1758,8 @@ void NavmTriangles(CodeCtx& c) {
                 const Value* ents = cells->Items()[ci].kind() == Value::Kind::Map ? cells->Items()[ci].Find("cell_entries") : nullptr;
                 if (!ents || ents->kind() != Value::Kind::List) continue;
                 for (size_t t = 0; t < ents->Items().size(); ++t) {
-                    const Value& e = ents->Items()[t];
-                    if (!e.IsString() || e.AsString().size() < 4) continue;
-                    int64_t x = std::strtol(e.AsString().substr(2, 2).c_str(), nullptr, 16) << 8 | std::strtol(e.AsString().substr(0, 2).c_str(), nullptr, 16);
+                    int64_t x;
+                    if (!ents->Items()[t].ToInt(&x)) continue;
                     if (x >= tris)
                         report("cells[" + std::to_string(ci) + "].cell_entries[" + std::to_string(t) + "]",
                                std::to_string(x) + " (triangle count " + std::to_string(tris) + ")");
