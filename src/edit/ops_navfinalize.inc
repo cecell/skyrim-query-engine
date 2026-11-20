@@ -509,7 +509,7 @@
                 }
             }
             // The navmeshes of a cell that overlap: their simplified island bounds are not computed here (the mesh simplification of
-            // doc 170 is not given in enough detail to port). When the cell holds a navmesh with no info entry, or one whose geometry
+            // the navmesh info map description is not given in enough detail to port). When the cell holds a navmesh with no info entry, or one whose geometry
             // changed, every entry of the cell is out of date: each is named, in a warning and in navi.bounds_not_recomputed.
             for (Handle ch : cellsForBounds) {
                 const CellInfo& ci = world.cells.at(ch);
