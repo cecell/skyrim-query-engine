@@ -688,6 +688,7 @@ bool RunOne(const std::wstring& plugin, const std::vector<skqe::Value>& ops, con
             return false;
         }
         s.editor->SetLoadOrder(names);
+        s.editor->SetLoadOrderPath(o.loadOrder);
     }
     std::string json = "{\"plugin\":";
     {

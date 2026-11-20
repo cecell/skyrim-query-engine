@@ -230,6 +230,12 @@ public:
     void SetLoadOrder(const std::vector<std::string>& names);
 
     const std::vector<std::string>& masters() const { return masters_; }
+    // The plugins.txt the load order comes from (finalize-navmesh reads it through skqe::LoadOrder: the starred lines only, the
+    // base masters and Skyrim.ccc first, masters before the rest). Set it after the data folder. Empty: none.
+    void SetLoadOrderPath(const std::wstring& plugins) {
+        loadOrderPath_ = plugins;
+        navCache_.reset();
+    }
     // Share the file scans and the portal index of another editor that has the same data folder (set it first): a run over
     // many plugins or cells reads each master once.
     void AdoptNavCache(const Editor& other) { navCache_ = other.navCache_; }
@@ -377,6 +383,7 @@ private:
     // The portal index of the navmesh geometry ops (ops_navgeom.inc): masters opened once, navmeshes read once.
     struct NavCache;
     std::shared_ptr<NavCache> navCache_;
+    std::wstring loadOrderPath_;
     std::map<std::string, int> loadRank_;  // lower-case name -> position in the load order
     std::map<std::wstring, std::unique_ptr<Document>> sources_;  // plugins copied from
     // duplicate's naming: the editor IDs of a file of the data folder (ASCII-folded -> as stored), by its path (read once).

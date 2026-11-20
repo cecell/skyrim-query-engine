@@ -197,10 +197,11 @@ Bytes Nvmi(const NviSpec& s, const Mesh& m) {
     return b;
 }
 
-Bytes Navi(const std::vector<Bytes>& entries) {
+Bytes Navi(const std::vector<Bytes>& entries, bool nvsi = false) {
     Bytes body = Sub("NVER", Bytes{12, 0, 0, 0});
     for (const Bytes& e : entries) body = Join({body, Sub("NVMI", e)});
     body = Join({body, Sub("NVPP", Bytes(8, 0))});
+    if (nvsi) body = Join({body, Sub("NVSI", Bytes{0x8B, 0x2D, 0x03, 0x00})});
     return Group(Label("NAVI"), 0, Rec("NAVI", 0, 0x00012FB4, body));
 }
 
@@ -373,6 +374,7 @@ XndpRead XndpOf(const Bytes& file, uint32_t id) {
 
 struct Sky {
     std::filesystem::path dir;
+    bool nvsi = false;  // the NAVI holds an NVSI
     explicit Sky(const wchar_t* name) {
         dir = TestTemp() / name;
         std::error_code ec;
@@ -384,7 +386,7 @@ struct Sky {
         std::filesystem::remove_all(dir, ec);
     }
     void Master(const std::vector<CellDef>& cells, const std::vector<Bytes>& nvmi, const Bytes& intCell = {}, const Bytes& persistRefs = {}, bool noNavi = false) {
-        Bytes groups = Join({noNavi ? Bytes{} : Navi(nvmi), Wrld(cells, persistRefs), intCell});
+        Bytes groups = Join({noNavi ? Bytes{} : Navi(nvmi, nvsi), Wrld(cells, persistRefs), intCell});
         WriteStub(dir / L"Skyrim.esm", 1, {}, groups);
     }
 };
@@ -844,6 +846,401 @@ void TestFinInfoStale() {
 
 // --- plugins and masters ---------------------------------------------------------------------------------------------
 
+bool FinExists(const std::filesystem::path& p);
+// --- review round: the load order, door overrides, NVSI, overlap bounds, split references, unread targets, thresholds ----------
+
+struct ModCell {
+    uint32_t cell;
+    int x, y;
+    Bytes temp, persist;
+};
+
+// A plugin of the data folder that overrides cells of Tamriel (a master of Skyrim.esm; own records count from 01).
+Bytes ModFile(uint32_t flags, const std::vector<ModCell>& cells, const Bytes& extraTop = {}) {
+    Bytes tes4 = Join({Sub("HEDR", Hedr(1.71f, 0, 0x801)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0)), Sub("INTV", Bytes{1, 0, 0, 0})});
+    Bytes all;
+    for (const ModCell& c : cells) {
+        Bytes cell = Join({Sub("EDID", Str("Cell")), Sub("DATA", Bytes{0, 0}), Sub("XCLC", Xclc(c.x, c.y))});
+        Bytes kids;
+        if (!c.persist.empty()) kids = Group(c.cell, 8, c.persist);
+        if (!c.temp.empty()) kids = Join({kids, Group(c.cell, 9, c.temp)});
+        all = Join({all, Rec("CELL", 0, c.cell, cell)});
+        if (!kids.empty()) all = Join({all, Group(c.cell, 6, kids)});
+    }
+    Bytes groups = Group(Label("WRLD"), 0, Join({Rec("WRLD", 0, 0x0000003C, Sub("EDID", Str("Tamriel"))), Group(0x0000003C, 1, Group(0, 4, Group(0, 5, all)))}));
+    return Join({Rec("TES4", flags, 0, tes4), groups, extraTop});
+}
+
+Bytes PlainRef(uint32_t id) { return Rec("REFR", 0, id, Join({Sub("NAME", Bytes{0x00, 0x09, 0x00, 0x00}), Sub("DATA", Bytes(24, 0))})); }
+Bytes XndpOnlyRef(uint32_t id, const Bytes& xndp) { return Rec("REFR", 0, id, Join({Sub("NAME", Bytes{0x00, 0x09, 0x00, 0x00}), Sub("XNDP", xndp), Sub("DATA", Bytes(24, 0))})); }
+
+void WriteText(const std::filesystem::path& p, const std::string& text) { WriteBytes(p, Bytes(text.begin(), text.end())); }
+
+// Runs the op on an empty plugin with a plugins.txt of the given lines (written in the data folder) as the load order.
+struct RunLo {
+    Bytes in;
+    std::unique_ptr<Fixture> f;
+    OpResult r;
+    RunLo(Sky& sky, const char* opJson, const std::string& plugins) {
+        WriteText(sky.dir / L"plugins.txt", plugins);
+        in = PluginWith(0, 0x900, Bytes{});
+        f = std::make_unique<Fixture>(in, "Out.esp");
+        f->ed->SetDataFolder(sky.dir.wstring());
+        f->ed->SetLoadOrderPath((sky.dir / L"plugins.txt").wstring());
+        r = f->ed->Apply(Op(opJson));
+    }
+    Bytes Out() { return f->Out(); }
+};
+
+bool WarnsAbout(const OpResult& r, const char* a, const char* b = nullptr) {
+    for (const auto& w : r.warnings)
+        if (w.find(a) != std::string::npos && (!b || w.find(b) != std::string::npos)) return true;
+    return false;
+}
+
+// H1: the load order is the game's: starred plugins.txt lines only, Skyrim.ccc after the base masters.
+void TestFinLoadOrder() {
+    Sky sky(L"skqeedit_fin20\\Data");
+    Mesh c = CMesh(), e = EMesh();
+    sky.Master({{0x100, 0, 0, {{0x800, c}}, {}, {}}, {0x101, 1, 0, {{0x801, e}}, {}, {}}}, {Nvmi({0x800}, c), Nvmi({0x801}, e)});
+    // Inactive.esp and ccTest.esm both move E's navmesh border 100 units: no portal fits against them.
+    Mesh moved = EMesh();
+    moved.verts[1][1] += 100;
+    Regrid(moved);
+    const Bytes override801 = ModFile(0, {{0x101, 1, 0, Navm(0x801, moved), {}}});
+    WriteBytes(sky.dir / L"Inactive.esp", override801);
+    // An unstarred line is inactive: the portal is made from Skyrim.esm's navmeshes, and the plugin is no master.
+    {
+        RunLo run(sky, kRunC, "Inactive.esp\r\n");
+        CHECK(run.r.ok);
+        PNav pc = ReadNav(run.Out(), 0x800);
+        CHECK(pc.found && pc.links.size() == 1);
+        CHECK(run.f->ed->masters() == std::vector<std::string>{"Skyrim.esm"});
+    }
+    // A starred line is active: its navmesh wins, nothing fits, nothing is written.
+    {
+        RunLo run(sky, kRunC, "*Inactive.esp\r\n");
+        CHECK(run.r.ok && Same(run.Out(), run.in));
+    }
+    // A Creation Club plugin (Skyrim.ccc, next to the Data folder) loads before plugins.txt's.
+    WriteBytes(sky.dir / L"ccTest.esm", ModFile(1, {{0x101, 1, 0, Navm(0x801, moved), {}}}));
+    WriteText(sky.dir.parent_path() / L"Skyrim.ccc", "ccTest.esm\r\n");
+    {
+        RunLo run(sky, kRunC, "\r\n");
+        CHECK(run.r.ok && Same(run.Out(), run.in));
+    }
+}
+
+// Door world: C's navmesh holds door A00 (marker from partner A01 in E's cell); Mod.esp overrides a door record.
+void DoorWorld(Sky& sky) {
+    Mesh c = CMesh(), e = EMesh();
+    Portal(&c, &e);
+    Mesh cs = c;
+    cs.doors = {{0, 3834344435u, 0x00000A00}};
+    cs.tris[0].word |= 0x400;
+    const Bytes d = Door(0x00000A00, 0x00000A01, 50000, 50000, 0, Xndp(0x800, 0));
+    const Bytes p = Door(0x00000A01, 0x00000A00, 3900, 1200, 5);
+    sky.Master({{0x100, 0, 0, {{0x800, cs}}, d, {}}, {0x101, 1, 0, {{0x801, e}}, p, {}}}, {Nvmi({0x800, 0, {0x801}, {}, {{3834344435u, 0xA00}}}, cs), Nvmi({0x801, 0, {0x800}}, e)});
+}
+
+// H2 / M1: the winning record as a whole decides: a later override without XTEL ends the door, XNDP follows.
+void TestFinDoorOverrides() {
+    {
+        Sky sky(L"skqeedit_fin21");
+        DoorWorld(sky);
+        WriteBytes(sky.dir / L"Mod.esp", ModFile(0, {{0x100, 0, 0, PlainRef(0xA00), {}}}));
+        RunLo run(sky, kRunC, "*Mod.esp\r\n");
+        CHECK(run.r.ok);
+        Bytes out = run.Out();
+        PNav pc = ReadNav(out, 0x800);
+        CHECK(pc.found && pc.doors.empty() && (pc.t[0].flags & 0x400) == 0);
+        CHECK(!HasRec(out, 0xA00));  // the older door, with XTEL, is not copied back
+    }
+    {
+        // With an XNDP and no XTEL (a door that points at the navmesh but no longer teleports): the XNDP goes.
+        Sky sky(L"skqeedit_fin22");
+        DoorWorld(sky);
+        WriteBytes(sky.dir / L"Mod.esp", ModFile(0, {{0x100, 0, 0, XndpOnlyRef(0xA00, Xndp(0x800, 0)), {}}}));
+        RunLo run(sky, kRunC, "*Mod.esp\r\n");
+        CHECK(run.r.ok);
+        Bytes out = run.Out();
+        PNav pc = ReadNav(out, 0x800);
+        CHECK(pc.found && pc.doors.empty());
+        CHECK(HasRec(out, 0xA00) && !XndpOf(out, 0xA00).has && BytesOf(out, 0xA00, "XTEL").empty());
+    }
+    {
+        // The partner's override without XTEL: the door has no marker, so no link and no XNDP.
+        Sky sky(L"skqeedit_fin23");
+        DoorWorld(sky);
+        WriteBytes(sky.dir / L"Mod.esp", ModFile(0, {{0x101, 1, 0, PlainRef(0xA01), {}}}));
+        RunLo run(sky, kRunC, "*Mod.esp\r\n");
+        CHECK(run.r.ok);
+        Bytes out = run.Out();
+        PNav pc = ReadNav(out, 0x800);
+        CHECK(pc.found && pc.doors.empty());
+        CHECK(HasRec(out, 0xA00) && !XndpOf(out, 0xA00).has);
+    }
+    {
+        // A deleted partner: the same.
+        Sky sky(L"skqeedit_fin24");
+        DoorWorld(sky);
+        WriteBytes(sky.dir / L"Mod.esp", ModFile(0, {{0x101, 1, 0, Rec("REFR", 0x20, 0xA01, Bytes{}), {}}}));
+        RunLo run(sky, kRunC, "*Mod.esp\r\n");
+        CHECK(run.r.ok);
+        Bytes out = run.Out();
+        PNav pc = ReadNav(out, 0x800);
+        CHECK(pc.found && pc.doors.empty() && HasRec(out, 0xA00) && !XndpOf(out, 0xA00).has);
+    }
+}
+
+// M2: the copied NAVI keeps no NVSI (a normal plugin has none), whatever the source had.
+void TestFinNvsi() {
+    Sky sky(L"skqeedit_fin25");
+    Mesh c = CMesh(), e = EMesh();
+    sky.nvsi = true;
+    sky.Master({{0x100, 0, 0, {{0x800, c}}, {}, {}}, {0x101, 1, 0, {{0x801, e}}, {}, {}}}, {Nvmi({0x800}, c), Nvmi({0x801}, e)});
+    Run run(sky, kRunC);
+    CHECK(run.r.ok);
+    Bytes out = run.Out();
+    CHECK(HasRec(out, 0x12FB4) && !BytesOf(out, 0x12FB4, "NVPP").empty() && !BytesOf(out, 0x12FB4, "NVER").empty());
+    CHECK(BytesOf(out, 0x12FB4, "NVSI").empty());
+}
+
+// M3: navmeshes of a cell overlap, so their simplified bounds are not computed: each entry that is affected says so.
+void TestFinOverlapBounds() {
+    Sky sky(L"skqeedit_fin26");
+    Mesh c = CMesh(), e = EMesh();
+    Mesh over = c;  // a second navmesh over the same ground
+    sky.Master({{0x100, 0, 0, {{0x800, c}, {0x802, over}}, {}, {}}, {0x101, 1, 0, {{0x801, e}}, {}, {}}}, {Nvmi({0x800, 0x20, {}, {}, {}, true, {3000, 1000, 0, 4096, 2000, 0}}, c), Nvmi({0x801}, e)});
+    Run run(sky, kRunC);
+    CHECK(run.r.ok);
+    CHECK(WarnsAbout(run.r, "Skyrim.esm:000802", "overlap"));
+    Value rep;
+    std::string err;
+    ParseJson(ResultJson(run.r), &rep, &err);
+    const Value* list = rep.Find("finalize") && rep.Find("finalize")->Find("navi") ? rep.Find("finalize")->Find("navi")->Find("bounds_not_recomputed") : nullptr;
+    bool listed = false;
+    if (list)
+        for (const Value& v : list->Items()) listed = listed || v.AsString() == "Skyrim.esm:000802";
+    CHECK(listed);
+}
+
+// M4: a split moves one kept edge to the new triangle: portals and door links elsewhere that name the old triangle follow.
+void TestFinSplitReferences() {
+    Sky sky(L"skqeedit_fin27");
+    // C: vertex c2 (4096, 3500) lies mid-edge of E's west border edge. E: one triangle whose other border edge (north) holds a
+    // portal to M (cell 1, 1), and a door link whose marker lies on the half that gets the north edge.
+    Mesh c;
+    c.world = kWorldId, c.gx = 0, c.gy = 0;
+    c.verts = {{3000, 3000, 0}, {4096, 3000, 0}, {4096, 3500, 0}, {4096, 4095, 0}, {3000, 4095, 0}};
+    c.tris = {{{0, 1, 2}, {kNone, kNone, 1}, 0}, {{0, 2, 3}, {0, kNone, 2}, 0}, {{0, 3, 4}, {1, kNone, kNone}, 0}};
+    Regrid(c);
+    Mesh e;
+    e.world = kWorldId, e.gx = 1, e.gy = 0;
+    e.verts = {{4096, 4095, 0}, {4096, 3000, 0}, {5000, 4095, 0}};
+    e.tris = {{{0, 1, 2}, {kNone, kNone, 0}, 4}};  // edge 2 (v2 v0, the north border) is entry 0
+    e.links = {{0, 0x00000803, 0}};
+    e.doors = {{0, 3834344435u, 0x00000A00}};
+    e.tris[0].word |= 0x400;
+    Regrid(e);
+    Mesh m;
+    m.world = kWorldId, m.gx = 1, m.gy = 1;
+    m.verts = {{4096, 4096, 0}, {5000, 4096, 0}, {4500, 5000, 0}};
+    m.tris = {{{0, 1, 2}, {0, kNone, kNone}, 1}};  // edge 0 (v0 v1, the south border) is entry 0
+    m.links = {{0, 0x00000801, 0}};
+    Regrid(m);
+    // D in E's cell: its marker (partner A01's XTEL position) is on the north half; XNDP names the old triangle.
+    const Bytes d = Door(0x00000A00, 0x00000A01, 50000, 50000, 0, Xndp(0x801, 0));
+    const Bytes p = Door(0x00000A01, 0x00000A00, 4600, 4000, 0);
+    sky.Master({{0x100, 0, 0, {{0x800, c}}, {}, {}}, {0x101, 1, 0, {{0x801, e}}, d, {}}, {0x102, -1, 0, {}, p, {}}, {0x103, 1, 1, {{0x803, m}}, {}, {}}},
+               {Nvmi({0x800}, c), Nvmi({0x801, 0, {0x803}, {}, {{3834344435u, 0xA00}}}, e), Nvmi({0x803, 0, {0x801}}, m)});
+    Run run(sky, R"({"op":"finalize-navmesh","cell":"Skyrim.esm:000100","split-tjunctions":"yes"})");
+    CHECK(run.r.ok);
+    if (!run.r.ok) printf("  %s: %s\n", run.r.code.c_str(), run.r.message.c_str());
+    Bytes out = run.Out();
+    PNav pe = ReadNav(out, 0x801), pm = ReadNav(out, 0x803);
+    CHECK(pe.found && pe.t.size() == 2 && pe.v.size() == 4);
+    if (!pe.found || pe.t.size() != 2) return;
+    // (q, o, a0) is triangle 1: it holds the north edge (its edge 1) and the door marker.
+    CHECK(pe.t[1].v[0] == 3 && pe.t[1].v[1] == 2 && pe.t[1].v[2] == 0);
+    CHECK((pe.t[1].flags & 2) == 2 && pe.t[1].n[1] < pe.links.size() && pe.links[pe.t[1].n[1]].nav == "Skyrim.esm:000803");
+    CHECK(pe.doors.size() == 1 && pe.doors[0].tri == 1);
+    CHECK(pm.found && pm.links.size() == 1 && pm.links[0].nav == "Skyrim.esm:000801" && pm.links[0].tri == 1);
+    CHECK(XndpOf(out, 0xA00).has && XndpOf(out, 0xA00).nav == 0x801 && XndpOf(out, 0xA00).tri == 1);
+}
+
+// M5: a portal to a navmesh no read plugin has is kept as it is, with a warning, never cut silently.
+void TestFinUnreadTargets() {
+    Sky sky(L"skqeedit_fin28");
+    Mesh c = CMesh(), e = EMesh();
+    Portal(&c, &e);
+    c.links.push_back({0, 0x00000900, 3});  // a portal to a navmesh that is in none of the plugins read
+    c.tris[1].word |= 2;
+    c.tris[1].n[1] = 1;
+    sky.Master({{0x100, 0, 0, {{0x800, c}}, {}, {}}, {0x101, 1, 0, {{0x801, e}}, {}, {}}}, {Nvmi({0x800, 0, {0x801}}, c), Nvmi({0x801, 0, {0x800}}, e)});
+    Run run(sky, kRunC);
+    CHECK(run.r.ok);
+    CHECK(WarnsAbout(run.r, "Skyrim.esm:000900"));
+    PNav pc = ReadNav(run.Out(), 0x800);
+    // The navmesh is unchanged (the link stays), so it is not written; if it were, the link would be there.
+    CHECK(!pc.found || (pc.links.size() == 2 && pc.links[1].nav == "Skyrim.esm:000900"));
+}
+
+// M6: the split thresholds at their edges (a point 32 from the end of a 1024 long edge splits; 31 does not), and the vertical 64.
+bool SplitAsked(float y, float z, bool nearHigh = false) {
+    Sky sky(L"skqeedit_fin29");
+    Mesh c;
+    c.world = kWorldId, c.gx = 0, c.gy = 0;
+    c.verts = {{3000, 1000, 0}, {4096, 1000, 0}, {4096, 2024, 0}, {3000, 2024, 0}};
+    c.tris = {{{0, 1, 2}, {kNone, kNone, 1}, 0}, {{0, 2, 3}, {0, kNone, kNone}, 0}};
+    Regrid(c);
+    Mesh e;
+    e.world = kWorldId, e.gx = 1, e.gy = 0;
+    const float py = nearHigh ? 2024.0f - y : 1000.0f + y;  // y from the nearer end
+    e.verts = {{4096, 2024, 0}, {4096, py, z}, {4096, 1000, 0}, {5000, py, 0}};
+    e.tris = {{{0, 1, 3}, {kNone, 1, kNone}, 0}, {{1, 2, 3}, {kNone, kNone, 0}, 0}};
+    Regrid(e);
+    sky.Master({{0x100, 0, 0, {{0x800, c}}, {}, {}}, {0x101, 1, 0, {{0x801, e}}, {}, {}}}, {Nvmi({0x800}, c), Nvmi({0x801}, e)});
+    Run run(sky, kRunC);
+    return !run.r.ok && run.r.code == "split_tjunction";
+}
+
+void TestFinSplitThresholds() {
+    for (bool high : {false, true}) {
+        CHECK(!SplitAsked(31.0f, 0, high));
+        CHECK(SplitAsked(32.0f, 0, high));  // exactly 32: >= 32 splits
+        CHECK(SplitAsked(33.0f, 0, high));
+    }
+    CHECK(SplitAsked(500.0f, 63.9f));
+    CHECK(SplitAsked(500.0f, 64.0f));   // exactly 64: <= 64 splits
+    CHECK(!SplitAsked(500.0f, 64.1f));
+    // Two points on one edge: both are made, in order along the edge (2 vertices added, 2 triangles added).
+    Sky sky(L"skqeedit_fin30");
+    Mesh c = CMesh();
+    Mesh e;
+    e.world = kWorldId, e.gx = 1, e.gy = 0;
+    e.verts = {{4096, 2000, 0}, {4096, 1700, 0}, {4096, 1300, 0}, {4096, 1000, 0}, {5000, 1500, 0}};
+    e.tris = {{{0, 1, 4}, {kNone, 1, kNone}, 0}, {{1, 2, 4}, {kNone, 2, 0}, 0}, {{2, 3, 4}, {kNone, kNone, 1}, 0}};
+    Regrid(e);
+    sky.Master({{0x100, 0, 0, {{0x800, c}}, {}, {}}, {0x101, 1, 0, {{0x801, e}}, {}, {}}}, {Nvmi({0x800}, c), Nvmi({0x801}, e)});
+    Run run(sky, R"({"op":"finalize-navmesh","cell":"Skyrim.esm:000100","split-tjunctions":"yes"})");
+    CHECK(run.r.ok);
+    PNav pc = ReadNav(run.Out(), 0x800);
+    CHECK(pc.found && pc.v.size() == 6 && pc.t.size() == 4 && pc.links.size() == 3);
+}
+
+// M6: --grid safe widens a cell by 0.01: a triangle 0.005 short of a cell edge is listed in the next cell only by safe.
+void TestFinSafeGrid() {
+    Mesh m;
+    m.world = kWorldId, m.gx = 0, m.gy = 0;
+    const float xs[9] = {0, 500, 1000, 1500, 1999.995f, 2500, 3000, 3500, 4000};
+    for (int r = 0; r < 2; ++r)
+        for (int c = 0; c < 9; ++c) m.verts.push_back({xs[c], r * 100.0f, 0});
+    for (int c = 0; c < 8; ++c) {
+        const uint16_t a = static_cast<uint16_t>(c), b = static_cast<uint16_t>(c + 1), d = static_cast<uint16_t>(c + 9), e2 = static_cast<uint16_t>(c + 10);
+        m.tris.push_back({{a, b, e2}, {kNone, kNone, kNone}, 0});
+        m.tris.push_back({{a, e2, d}, {kNone, kNone, kNone}, 0});
+    }
+    m.verts.push_back({3900, 150, 0});
+    m.verts.push_back({3950, 100, 0});
+    m.verts.push_back({3999, 140, 0});
+    m.tris.push_back({{18, 19, 20}, {kNone, kNone, kNone}, 0});
+    // 17 triangles: divisor 2, the cell edge at x = 2000.
+    Regrid(m);
+    CHECK(m.tris.size() == 17 && m.divisor == 2);
+    // Triangles that use vertex 4 (x 1999.995): in the lower cell only for ck; safe also lists them in the upper cell (x from 2000 - 0.01).
+    auto cellsOf = [&](const char* mode) {
+        Sky sky(L"skqeedit_fin31");
+        Mesh stored = m;
+        stored.cells = {{0}};
+        stored.divisor = 1;
+        sky.Master({{0x100, 0, 0, {{0x800, stored}}, {}, {}}}, {Nvmi({0x800}, m)});
+        Run run(sky, (std::string("{\"op\":\"finalize-navmesh\",\"cell\":\"Skyrim.esm:000100\",\"grid\":\"") + mode + "\"}").c_str());
+        return ReadNav(run.Out(), 0x800);
+    };
+    PNav ck = cellsOf("ck"), safe = cellsOf("safe");
+    CHECK(ck.found && safe.found && ck.cells == CellsOf(m));
+    size_t ckTotal = 0, safeTotal = 0;
+    for (const auto& c : ck.cells) ckTotal += c.size();
+    for (const auto& c : safe.cells) safeTotal += c.size();
+    CHECK(safeTotal > ckTotal);
+    for (size_t i = 0; i < ck.cells.size() && i < safe.cells.size(); ++i)
+        for (int t : ck.cells[i]) CHECK(std::find(safe.cells[i].begin(), safe.cells[i].end(), t) != safe.cells[i].end());  // safe is a superset
+}
+
+// M6: the door search stops at the first triangle under 40 from the marker; one at 40 or more goes on to a nearer one.
+void TestFinDoorStop() {
+    auto tri = [&](float markerZ, float upperZ) {
+        Sky sky(L"skqeedit_fin32");
+        Mesh c = CMesh(), e = EMesh();
+        Portal(&c, &e);
+        // Triangle 2 lies over triangle 0 at height upperZ.
+        c.verts.push_back({3000, 1000, upperZ});
+        c.verts.push_back({4096, 1000, upperZ});
+        c.verts.push_back({4096, 2000, upperZ});
+        c.tris.push_back({{4, 5, 6}, {kNone, kNone, kNone}, 0});
+        Regrid(c);
+        const Bytes d = Door(0x00000A00, 0x00000A01, 50000, 50000, 0);
+        const Bytes p = Door(0x00000A01, 0x00000A00, 3900, 1200, markerZ);
+        sky.Master({{0x100, 0, 0, {{0x800, c}}, d, {}}, {0x101, 1, 0, {{0x801, e}}, p, {}}}, {Nvmi({0x800}, c), Nvmi({0x801}, e)});
+        Run run(sky, kRunC);
+        return run.r.ok ? XndpOf(run.Out(), 0x00000A00).tri : -2;
+    };
+    CHECK(tri(39.9f, 39.9f) == 0);   // triangle 0 is 39.9 below the marker: under 40, taken at once
+    CHECK(tri(40.1f, 40.1f) == 2);   // 40.1: goes on, and the exact one wins
+}
+
+// M6 / L2: malformed navmeshes do not crash; an unchanged one with a bad slot is not rewritten.
+void TestFinMalformed() {
+    {
+        Sky sky(L"skqeedit_fin33");
+        Mesh c = CMesh(), e = EMesh();
+        Portal(&c, &e);
+        c.tris[1].n[1] = 60000;  // a neighbour that is not there
+        sky.Master({{0x100, 0, 0, {{0x800, c}}, {}, {}}, {0x101, 1, 0, {{0x801, e}}, {}, {}}}, {Nvmi({0x800, 0, {0x801}}, c), Nvmi({0x801, 0, {0x800}}, e)});
+        Run run(sky, kRunC);
+        CHECK(run.r.ok && Same(run.Out(), run.in));
+        CHECK(WarnsAbout(run.r, "Skyrim.esm:000800", "out of range"));
+    }
+    {
+        Sky sky(L"skqeedit_fin34");
+        Mesh c = CMesh(), e = EMesh();
+        c.tris[1].v[2] = 99;  // a vertex that is not there
+        c.tris[0].word |= 1;  // a link bit with no table entry
+        c.tris[0].n[0] = 40000;
+        sky.Master({{0x100, 0, 0, {{0x800, c}}, {}, {}}, {0x101, 1, 0, {{0x801, e}}, {}, {}}}, {Nvmi({0x800}, c), Nvmi({0x801}, e)});
+        Run run(sky, kRunC);
+        CHECK(run.r.ok || run.r.code == "not_decodable");
+    }
+    {
+        // No triangles at all: no grid, info flag 0x08.
+        Sky sky(L"skqeedit_fin35");
+        Mesh c = CMesh();
+        c.tris.clear();
+        c.divisor = 0, c.gsx = c.gsy = 0, c.cells.clear();
+        sky.Master({{0x100, 0, 0, {{0x800, c}}, {}, {}}}, {Nvmi({0x800}, c)});
+        Run run(sky, kRunC);
+        CHECK(run.r.ok);
+        const NviRead* n = NaviOf(ReadNavi(run.Out()), 0x800);
+        CHECK(!n || (n->flags & 8) == 8);
+    }
+}
+
+// L8: --plugin and a positional plugin together are refused.
+void TestFinCliBoth() {
+    Sky sky(L"skqeedit_fin36");
+    Mesh c = CMesh(), e = EMesh();
+    sky.Master({{0x100, 0, 0, {{0x800, c}}, {}, {}}, {0x101, 1, 0, {{0x801, e}}, {}, {}}}, {Nvmi({0x800}, c), Nvmi({0x801}, e)});
+    auto temp = TestTemp() / L"skqeedit_fin36out";
+    std::filesystem::create_directories(temp);
+    WriteBytes(temp / L"A.esp", PluginWith(0, 0x900, Bytes{}));
+    auto q = [](const std::filesystem::path& p) { return L"\"" + p.wstring() + L"\""; };
+    RunSkqeedit(L"finalize-navmesh " + q(temp / L"A.esp") + L" --plugin " + q(temp / L"B.esp") + L" --cell Skyrim.esm:000100 --data " + q(sky.dir) + L" --out " + q(temp / L"Out.esp"));
+    CHECK(!FinExists(temp / L"Out.esp") && !FinExists(temp / L"B.esp"));
+    std::error_code ec;
+    std::filesystem::remove_all(temp, ec);
+}
+
 // A mod's navmesh next to a vanilla one: the output names the mod as a master, the load order is honoured, the winner
 // of a navmesh is the later plugin's.
 void TestFinMods() {
@@ -856,12 +1253,9 @@ void TestFinMods() {
     Bytes tes4 = Join({Sub("HEDR", Hedr(1.71f, 0, 0x801)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0)), Sub("INTV", Bytes{1, 0, 0, 0})});
     Bytes modGroups = Group(Label("WRLD"), 0, Join({Rec("WRLD", 0, 0x0000003C, Sub("EDID", Str("Tamriel"))), Group(0x0000003C, 1, Group(0, 4, Group(0, 5, Join({Rec("CELL", 0, 0x00000100, cell), Group(0x00000100, 6, Group(0x00000100, 9, Navm(0x01000800, mm)))}))))}));
     WriteBytes(sky.dir / L"Mod.esp", Join({Rec("TES4", 0, 0, tes4), modGroups}));
-    WriteBytes(sky.dir / L"plugins.txt", Bytes{'M', 'o', 'd', '.', 'e', 's', 'p', '\r', '\n'});
-    Bytes in = PluginWith(0, 0x900, Bytes{});
-    Fixture f(in, "Out.esp");
-    f.ed->SetDataFolder(sky.dir.wstring());
-    f.ed->SetLoadOrder({"Mod.esp"});
-    OpResult r = f.ed->Apply(Op(kRunC));
+    RunLo lo(sky, kRunC, "*Mod.esp\r\n");
+    Fixture& f = *lo.f;
+    OpResult r = lo.r;
     CHECK(r.ok);
     if (!r.ok) printf("  %s: %s\n", r.code.c_str(), r.message.c_str());
     CHECK(f.ed->masters() == (std::vector<std::string>{"Skyrim.esm", "Mod.esp"}));
@@ -887,11 +1281,9 @@ void TestFinNaviMasters() {
     Bytes tes4 = Join({Sub("HEDR", Hedr(1.71f, 0, 0x801)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0)), Sub("INTV", Bytes{1, 0, 0, 0})});
     Bytes navi = Group(Label("NAVI"), 0, Rec("NAVI", 0, 0x00012FB4, Join({Sub("NVER", Bytes{12, 0, 0, 0}), Sub("NVMI", Nvmi(spec, o)), Sub("NVPP", Bytes(8, 0))})));
     WriteBytes(sky.dir / L"Other.esm", Join({Rec("TES4", 1, 0, tes4), navi}));
-    Bytes in = PluginWith(0, 0x900, Bytes{});
-    Fixture f(in, "Out.esp");
-    f.ed->SetDataFolder(sky.dir.wstring());
-    f.ed->SetLoadOrder({"Other.esm"});
-    OpResult r = f.ed->Apply(Op(kRunC));
+    RunLo lo(sky, kRunC, "*Other.esm\r\n");
+    Fixture& f = *lo.f;
+    OpResult r = lo.r;
     CHECK(r.ok);
     if (!r.ok) printf("  %s: %s\n", r.code.c_str(), r.message.c_str());
     CHECK(f.ed->masters() == (std::vector<std::string>{"Skyrim.esm"}));
@@ -952,26 +1344,34 @@ void TestFinCli() {
 
 // --- the real data -------------------------------------------------------------------------------------------------------
 
-const wchar_t* const kFinMasters = L"C:\\projects\\creation-kit\\plugins\\";  // the Bethesda plugins (also kBethDir)
-const wchar_t* const kFinGameData = L"D:\\SteamLibrary\\steamapps\\common\\Skyrim Special Edition\\Data";
-const wchar_t* const kFinCkDir = L"D:\\skyrim-xedit-corpus\\results\\finalize_ck\\";
+// The real data is found through the environment, and the tests that need it are skipped without it:
+// SKQE_FIN_MASTERS (a folder with the five Bethesda masters), SKQE_GAME_DATA (the Data folder of the load order the Creation Kit
+// runs used), SKQE_FIN_CK_DIR (plugins\ and out\ of the Creation Kit runs), SKQE_FIN_BLACKBOX (the split runs).
+std::wstring FinEnv(const wchar_t* name) {
+    const wchar_t* v = _wgetenv(name);
+    return v ? std::wstring(v) : std::wstring();
+}
+const std::wstring kFinMasters = FinEnv(L"SKQE_FIN_MASTERS");
+const std::wstring kFinGameData = FinEnv(L"SKQE_GAME_DATA");
+const std::wstring kFinCkDir = FinEnv(L"SKQE_FIN_CK_DIR");
+const std::wstring kFinBlackbox = FinEnv(L"SKQE_FIN_BLACKBOX");
 
 bool FinExists(const std::filesystem::path& p) {
     std::error_code ec;
-    return std::filesystem::exists(p, ec);
+    return !p.empty() && std::filesystem::exists(p, ec);
 }
 
 // Every NVNM and every NVMI of the Bethesda masters is read into the plain structures and written back to the same bytes.
 void TestFinRoundTrip() {
     if (!FinExists(kFinMasters)) {
-        printf("  (finalize round trip skipped: %ls not found)\n", kFinMasters);
+        printf("  (finalize round trip skipped: %ls not found)\n", kFinMasters.c_str());
         return;
     }
     uint64_t navs = 0, navBad = 0, infos = 0, infoBad = 0;
     std::string first;
     for (const wchar_t* name : {L"Skyrim.esm", L"Update.esm", L"Dawnguard.esm", L"HearthFires.esm", L"Dragonborn.esm"}) {
         std::string err;
-        auto p = Plugin::Open(std::wstring(kFinMasters) + name, g_catalog, &err);
+        auto p = Plugin::Open(kFinMasters + name, g_catalog, &err);
         if (!p) continue;
         const std::function<navfin::Handle(uint32_t)> toHandle = [](uint32_t v) { return static_cast<navfin::Handle>(v); };
         const std::function<bool(navfin::Handle, uint32_t*)> toStored = [](navfin::Handle h, uint32_t* s) {
@@ -1270,7 +1670,7 @@ void CompareCk(const CkCase& c, const Bytes& input, const Bytes& ours, const Byt
 
 void TestFinCk() {
     if (!FinExists(kFinCkDir) || !FinExists(kFinGameData)) {
-        printf("  (finalize against the Creation Kit skipped: %ls not found)\n", kFinCkDir);
+        printf("  (finalize against the Creation Kit skipped: SKQE_FIN_CK_DIR / SKQE_GAME_DATA not set)\n");
         return;
     }
     CkTotals t;
@@ -1331,6 +1731,8 @@ void TestFinCk() {
     CHECK(t.cover == 0);
     CHECK(t.gridHeader == 0);
     CHECK(t.doorsBad == 0);
+    // The info entries made here agree with the Creation Kit's: links, position and percentage, bounds presence.
+    CHECK(t.infos >= 15 && t.infoMissing == 0 && t.infoLinks == t.infos && t.infoApprox == t.infos && t.infoIsland == t.infos);
     // The grid's cells: the rule is the Creation Kit's to within degenerate touches (doc: S5, under 0.1% of the entries).
     CHECK(t.gridEntries > 10000 && t.gridDiff * 500 < t.gridEntries);
 }
@@ -1406,7 +1808,7 @@ CorpusRow RunCorpusCell(Fixture& f, const std::string& cell, bool exterior) {
 // and writes the rows to <folder>\cells.tsv.
 void TestFinCorpus() {
     if (!FinExists(kFinGameData)) {
-        printf("  (finalize on the Bethesda masters skipped: %ls not found)\n", kFinGameData);
+        printf("  (finalize on the Bethesda masters skipped: SKQE_GAME_DATA not set)\n");
         return;
     }
     const char* base[] = {"Skyrim.esm", "Update.esm", "Dawnguard.esm", "HearthFires.esm", "Dragonborn.esm"};
@@ -1562,6 +1964,17 @@ void RunNavFinalizeTests() {
     TestFinRefusals();
     TestFinListed();
     TestFinCli();
+    TestFinLoadOrder();
+    TestFinDoorOverrides();
+    TestFinNvsi();
+    TestFinOverlapBounds();
+    TestFinSplitReferences();
+    TestFinUnreadTargets();
+    TestFinSplitThresholds();
+    TestFinSafeGrid();
+    TestFinDoorStop();
+    TestFinMalformed();
+    TestFinCliBoth();
     TestFinRoundTrip();
     TestFinCk();
     TestFinCorpus();
