@@ -25,6 +25,8 @@
 
 namespace skqe::edit {
 
+class LoadOrderGraph;  // cycles.h
+
 struct Finding {
     std::string severity;  // error, warning, note
     std::string code;      // stable, e.g. MASTER_ORDER
@@ -43,6 +45,9 @@ struct CheckOptions {
     std::wstring data;
     // The validation layer: off unless validation.rules is set.
     ValidationOptions validation;
+    // Cycles across a load order (cycles.h): judged with every active plugin's copies, the last winning. Null: with the
+    // plugin's own masters only. Built once by the caller, shared by every plugin checked.
+    LoadOrderGraph* loadOrder = nullptr;
 };
 
 struct CheckReport {

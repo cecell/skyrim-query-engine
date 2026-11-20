@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "edit/check.h"
+#include "edit/cycles.h"
 #include "edit/ops.h"
 #include "edit/persistence.h"
 #include "edit/rebuild.h"
@@ -1853,7 +1854,7 @@ int CmdRules(const std::vector<std::wstring>& args) {
 // skqeedit check: scan and advise; --fix runs the fixes into --out.
 int CmdCheck(const std::vector<std::wstring>& args) {
     std::vector<std::wstring> files;
-    std::wstring csvPath, out;
+    std::wstring csvPath, out, loadOrderPath;
     CheckOptions copt;
     bool json = false, summary = false, fix = false, overwrite = false, dryRun = false, validate = true, strict = false;
     std::set<std::string> codes;
@@ -1870,6 +1871,7 @@ int CmdCheck(const std::vector<std::wstring>& args) {
     for (size_t i = 0; i < args.size(); ++i) {
         const std::wstring& a = args[i];
         if (a == L"--data" && i + 1 < args.size()) copt.data = args[++i];
+        else if (a == L"--load-order" && i + 1 < args.size()) loadOrderPath = args[++i];
         else if (a == L"--no-validation") validate = false;
         else if (a == L"--strict") strict = true;
         else if (a == L"--validation" && i + 1 < args.size()) {
@@ -1974,6 +1976,23 @@ int CmdCheck(const std::vector<std::wstring>& args) {
                 if (named && r.status == "off") fprintf(stderr, "--rule: %s is not checked (%s)\n", r.id.c_str(), r.skip.c_str());
             }
         }
+    }
+    // --load-order: the cycles are judged across every active plugin of the order (the last copy of a form wins).
+    std::unique_ptr<skqe::edit::LoadOrderGraph> orderGraph;
+    if (!loadOrderPath.empty()) {
+        if (copt.data.empty() || fix) {
+            fprintf(stderr, "--load-order needs --data (the folder with the plugins' files) and takes no --fix\n");
+            return 2;
+        }
+        std::vector<std::string> names;
+        if (!skqe::edit::LoadOrderGraph::ReadOrder(loadOrderPath, copt.data, &names, &err)) {
+            fprintf(stderr, "%ls: %s\n", loadOrderPath.c_str(), err.c_str());
+            return 2;
+        }
+        std::vector<std::string> notes;
+        orderGraph = skqe::edit::LoadOrderGraph::Build(names, copt.data, &notes);
+        for (const auto& n : notes) fprintf(stderr, "--load-order: %s\n", n.c_str());
+        copt.loadOrder = orderGraph.get();
     }
     FILE* csv = nullptr;
     if (!csvPath.empty()) {
@@ -2272,6 +2291,12 @@ was not asked to change as it was.
       --no-validation: off. --rule ID,PREFIX*,..: only those rules (a rule
       below the severity filter, or not checked, is said on stderr). A bad row
       of the rule file is skipped and named; the other rules run.
+      --load-order <plugins.txt> (with --data): the cycles are judged across the
+      whole load order (the five base masters, Skyrim.ccc, the active lines of
+      plugins.txt) with the last copy of every form winning, so a loop that
+      closes through plugins that are not masters of one another is found; each
+      finding names the plugins whose copies make it. Without it a plugin is
+      judged with its own masters only.
       Cycles: a leveled list (LVLI, LVLN, LVSP), an NPC_ template chain (TPLT),
       a world's parent chain (WNAM, where PNAM says it takes the parent's land,
       LOD or climate), a location's (PNAM) or a perk's (NNAM) that leads back to

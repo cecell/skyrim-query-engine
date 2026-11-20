@@ -483,16 +483,21 @@ void TestCycleGenericGraph() {
         };
     };
     Graph g{{1, {1}}, {2, {3}}, {3, {2}}, {4, {5, 6}}, {5, {7}}, {6, {7}}, {7, {}}, {8, {9}}, {9, {10}}, {10, {8, 11}}, {11, {}}};
-    auto cycles = FindCycles({1, 2, 4, 8}, edges(g));
-    CHECK(cycles.size() == 3);  // 1; 2-3; 8-9-10; the diamond 4-5-6-7 is none
-    for (const auto& c : cycles) {
-        CHECK(c.size() == 1 || c.size() == 2 || c.size() == 3);
-        for (uint32_t n : c) CHECK(n != 4 && n != 5 && n != 6 && n != 7 && n != 11);
-    }
-    // Reached from a start that leads into a cycle: the cycle is found, the start is not a member.
+    auto groups = CyclicComponents({1, 2, 4, 8}, edges(g));
+    CHECK(groups.size() == 3);  // 1; 2-3; 8-9-10; the diamond 4-5-6-7 is none
+    CHECK(groups.size() == 3 && groups[0] == std::vector<uint32_t>({1}) && groups[1] == std::vector<uint32_t>({2, 3}) && groups[2].size() == 3);
+    // Reached from a start that leads into a cycle: the group is found, the start is not a member.
     Graph lead{{1, {2}}, {2, {3}}, {3, {2}}};
-    auto found = FindCycles({1}, edges(lead));
-    CHECK(found.size() == 1 && found[0].size() == 2 && found[0][0] == 2 && found[0][1] == 3);
+    auto found = CyclicComponents({1}, edges(lead));
+    CHECK(found.size() == 1 && found[0] == std::vector<uint32_t>({2, 3}));
+    // A cross edge into a finished node does not hide a group (R -> Y -> R, R -> X, X -> Y).
+    Graph cross{{1, {2, 3}}, {2, {1}}, {3, {2}}};
+    auto crossed = CyclicComponents({3, 1}, edges(cross));
+    CHECK(crossed.size() == 1 && crossed[0].size() == 3);
+    // A shortest cycle through a node.
+    CHECK(ShortestCycle(8, edges(g)) == std::vector<uint32_t>({8, 9, 10}));
+    CHECK(ShortestCycle(1, edges(g)) == std::vector<uint32_t>({1}));
+    CHECK(ShortestCycle(4, edges(g)).empty());
     // Cyclic nodes: the members of strongly connected groups and self-loops, by group.
     auto cyc = CyclicNodes({1, 2, 4, 8}, edges(g));
     CHECK(cyc.size() == 6 && cyc.count(1) && cyc.count(2) && cyc.count(3) && cyc.count(8) && cyc.count(9) && cyc.count(10));
@@ -512,10 +517,11 @@ void TestCycleGenericGraph() {
         };
     };
     auto t0 = std::chrono::steady_clock::now();
-    CHECK(FindCycles({0}, chain(false)).empty());
+    CHECK(CyclicComponents({0}, chain(false)).empty());
     CHECK(CyclicNodes({0}, chain(false)).empty());
-    auto ring = FindCycles({0}, chain(true));
+    auto ring = CyclicComponents({0}, chain(true));
     CHECK(ring.size() == 1 && ring[0].size() == n);
+    CHECK(ShortestCycle(0, chain(true)).size() == n);
     CHECK(CyclicNodes({0}, chain(true)).size() == n);
     CHECK(ShortestPath(5, 4, chain(true)).size() == n);
     CHECK(std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() < 30.0);
@@ -595,20 +601,23 @@ void TestCycleLvlgAndFlags() {
     };
     auto gameOf = [&](float v) {
         Bytes file = PluginWith(0, 0x900, Join({TopOf("GLOB", {{0x01000801, glob(v)}}), Group(Label("LVLI"), 0, Rec("LVLI", 0, 0x01000800, lvlg(0x01000801)))}));
-        auto f = CyclesOf(CheckOf(file), "LEVELED_CYCLE");
+        CheckReport rep = CheckOf(file);
+        auto f = CyclesOf(rep, "LEVELED_CYCLE");
         return f.size() == 1 ? f[0]->game : std::string("<") + std::to_string(f.size()) + " findings>";
     };
     CHECK(Mentions(gameOf(50.0f), "not a certain crash"));  // the global says 50 percent
     CHECK(Mentions(gameOf(0.0f), "crashes"));               // readable and 0
     // A global in a master that can't be read: not certain.
     Bytes unread = PluginWith(0, 0x900, Group(Label("LVLI"), 0, Rec("LVLI", 0, 0x01000800, lvlg(0x00000801))));
-    auto f = CyclesOf(CheckOf(unread), "LEVELED_CYCLE");
+    CheckReport unreadRep = CheckOf(unread);
+    auto f = CyclesOf(unreadRep, "LEVELED_CYCLE");
     CHECK(f.size() == 1 && Mentions(f[0]->game, "not a certain crash"));
     // Use-all is LVLF exactly 0x04: 0x05 (with "calculate from all levels") is not taken as certain.
     const uint32_t other = 0x01000850;
     auto flags = [&](int lvlf) {
         Bytes file = PluginWith(0, 0x900, Group(Label("LVLI"), 0, Rec("LVLI", 0, 0x01000800, CycList("A", {{0x01000800, 1}, {other, 1}}, 0, lvlf))));
-        auto g = CyclesOf(CheckOf(file), "LEVELED_CYCLE");
+        CheckReport rep = CheckOf(file);
+        auto g = CyclesOf(rep, "LEVELED_CYCLE");
         return g.size() == 1 ? g[0]->game : std::string("?");
     };
     CHECK(Mentions(flags(0x04), "crashes"));
@@ -616,7 +625,8 @@ void TestCycleLvlgAndFlags() {
     CHECK(Mentions(flags(0x0C), "not a certain crash"));
     // LVSP: an error, worded as the game code shows it.
     Bytes sp = PluginWith(0, 0x900, Group(Label("LVSP"), 0, Rec("LVSP", 0, 0x01000800, CycList("S", {{0x01000800, 1}}))));
-    auto sf = CyclesOf(CheckOf(sp), "LEVELED_CYCLE");
+    CheckReport spRep = CheckOf(sp);
+    auto sf = CyclesOf(spRep, "LEVELED_CYCLE");
     CHECK(sf.size() == 1 && sf[0]->severity == "error" && Mentions(sf[0]->game, "no crash found in the game code") && Mentions(sf[0]->game, "can never resolve"));
 }
 

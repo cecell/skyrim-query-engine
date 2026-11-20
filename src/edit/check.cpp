@@ -580,31 +580,44 @@ struct Checker {
     // Forms that lead back to themselves (cycles.h): leveled lists (LVLI, LVLN, LVSP) through their entries, NPC_ records
     // through their templates, worlds through a parent whose land, LOD or climate they take, locations, perks. As this
     // plugin sees them: its own records and overrides, and with the masters' files the masters' forms (the last master
-    // that holds one wins). Depth first from this file's records in file order; each cycle once, named from the first form
-    // of it reached; reported when one of its forms is this file's. A cycle is a structural error: the game crashes or
-    // freezes on it. The rule of a kind (X-LVLI-CYCLE, ...) is selected by --rule like the other code rules.
+    // that holds one wins); or, with a load order (CheckOptions::loadOrder), as the whole order has them, the last plugin
+    // that holds a form winning. One finding per strongly connected group, named from the first form of it reached,
+    // reported when one of its forms is this file's (load order: when this plugin's copy is a member's winner). A cycle is
+    // a structural error: the game crashes or freezes on it. The rule of a kind (X-LVLI-CYCLE, ...) is selected by --rule
+    // like the other code rules.
     void CycleChecks(const std::vector<RecordAt>& recs) {
+        const auto selected = [&](const CycleKind& kind) {
+            if (!opt.validation.rules) return true;
+            const ValidationRule* r = opt.validation.rules->Find(kind.rule);
+            return !r || RuleSelected(*r, opt.validation);
+        };
+        auto finding = [&](CycleGraph& graph, const CycleKind& kind, const CycleGroup& g, const std::string& suffix) {
+            rep.findings.push_back(Make("error", kind.code, graph.Key(g.members.front()), kind.type, kind.field,
+                                        graph.Describe(kind, g, suffix), CycleGameText(kind, g.certain, g.mask), ""));
+            rep.findings.back().rule = kind.rule;
+        };
+        if (opt.loadOrder) {
+            if (opt.loadOrder->Has(doc.name())) {
+                for (auto& [k, g] : opt.loadOrder->GroupsOf(doc.name())) {
+                    const CycleKind& kind = CycleKinds()[k];
+                    if (!selected(kind)) continue;
+                    std::string plugins;
+                    for (const std::string& p : g->plugins) plugins += (plugins.empty() ? "" : ", ") + p;
+                    finding(*opt.loadOrder, kind, *g, "seen in the load order; the plugins whose copies make it: " + plugins);
+                }
+                return;
+            }
+            rep.skipped.push_back("cycles: " + doc.name() + " is not in the load order: judged with its masters only");
+        }
         std::map<std::string, uint64_t> notFollowed;  // label -> forms
         for (const CycleKind& kind : CycleKinds()) {
-            if (opt.validation.rules) {
-                const ValidationRule* r = opt.validation.rules->Find(kind.rule);
-                if (r && !RuleSelected(*r, opt.validation)) continue;
-            }
+            if (!selected(kind)) continue;
             std::vector<uint32_t> starts;
             CycleWalker walker(ed);
             for (const RecordAt& r : recs)
                 if (SigText(r.node->sig()) == kind.type) starts.push_back(walker.Norm(r.node->formId()));
             if (starts.empty()) continue;
-            std::vector<uint16_t> masks;
-            const auto cycles = walker.OwnCycles(kind, starts, &masks);
-            for (size_t i = 0; i < cycles.size(); ++i) {
-                const auto& cycle = cycles[i];
-                rep.findings.push_back(Make("error", kind.code, walker.Key(cycle[0]), kind.type, kind.field,
-                                            std::string(kind.what) + " cycle: " + walker.Chain(cycle) + " (" + std::to_string(cycle.size()) +
-                                                (cycle.size() == 1 ? " form" : " forms") + ", seen from this plugin and its masters)",
-                                            CycleGameText(kind, walker.Certain(kind, cycle), masks[i]), ""));
-                rep.findings.back().rule = kind.rule;
-            }
+            for (const CycleGroup& g : walker.OwnGroups(kind, starts)) finding(walker, kind, g, "seen from this plugin and its masters");
             if (walker.notFollowed()) notFollowed[kind.label] += walker.notFollowed();
         }
         if (!dir.empty()) {

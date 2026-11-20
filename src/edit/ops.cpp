@@ -10065,6 +10065,10 @@ int Editor::SeenListOf(uint32_t stored, SeenList* out, bool mastersOnly) {
         out->chanceNone = cf.chanceNone;
         out->listFlags = cf.listFlags;
         out->useParent = cf.useParent;
+        if (cf.chanceGlobal) {
+            const uint32_t g = own ? cf.chanceGlobal : im.OursFrom(d, dm, cf.chanceGlobal);
+            out->chanceGlobal = g == UINT32_MAX ? 0 : g;
+        }
         for (size_t i = 0; i < cf.targets.size(); ++i) {
             uint32_t ours = own ? cf.targets[i] : im.OursFrom(d, dm, cf.targets[i]);
             if (ours == UINT32_MAX) continue;
@@ -10098,6 +10102,8 @@ int Editor::SeenListOf(uint32_t stored, SeenList* out, bool mastersOnly) {
     if (hit) return 1;
     return all ? 0 : -1;
 }
+
+std::string Editor::EditorIdOfRecord(const Node& record) { return Impl::EditorIdOf(record); }
 
 bool Editor::MasterFactsOf(const std::string& name, const std::wstring& dir, bool* masterGroup, std::vector<std::string>* masters,
                            std::string* why) {

@@ -263,8 +263,12 @@ public:
         std::vector<uint16_t> counts;  // leveled lists: each entry's count, parallel to entries
         uint8_t chanceNone = 0, listFlags = 0;  // leveled lists: LVLD, LVLF
         uint16_t useParent = 0;                 // worlds: PNAM
+        uint32_t chanceGlobal = 0;              // leveled lists: LVLG, as this plugin stores it (0: none)
+        std::string plugin;                     // a load order graph: the plugin whose copy this is
     };
     int SeenListOf(uint32_t stored, SeenList* out, bool mastersOnly = false);
+    // A record's editor ID (empty: none).
+    static std::string EditorIdOfRecord(const Node& record);
     // A master's facts, read from its file in `dir`: in the masters group (.esm, .esl or the ESM flag), and its own
     // masters. False, with a reason, when the file can't be read.
     bool MasterFactsOf(const std::string& name, const std::wstring& dir, bool* masterGroup, std::vector<std::string>* masters,
