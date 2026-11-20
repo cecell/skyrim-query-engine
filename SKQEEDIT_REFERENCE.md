@@ -309,27 +309,51 @@ or quit; anything else is an error, on stderr.
 ```
 skqeedit eslify plan   --data <Data> --plugin X.esp [--load-order plugins.txt] [--all-plugins] --out-plan <dir> [--overwrite]
 skqeedit eslify verify <plan dir> --compacted <folder>
+skqeedit eslify plan-check <plan dir>
 ```
 
 `plan` is read only on Data (it refuses to write into a game Data folder). It decides whether the plugin can be
 compacted and what that touches: eligibility (not already light: `already_light`; the own records fit a light
 range: `too_many_records`; no record names a master index past the master list: `bad_master_index`; no dependent
 with HEDR below 1.71 would receive an ID below 0x800: `dependent_header`; no dependent refused by apply-map:
-`dependent_refused`), the numbering (compact-light with `esl`, as a dry run: the one source of it), and every
+`dependent_refused`, `dependent_unreadable`: a plugin that names the target but does not read; its master list is read
+from its TES4 alone), the numbering (compact-light with `esl`, as a dry run: the one source of it), and every
 dependent in Data, active or not. Per dependent: records to visit, overrides, expected changes, injected records (an
 anomalous patch: left as it is, reported), `missing_refs` (CRITICAL: references to the plugin that no record
-answers). It writes `<dir>\plan.json` (a stamp of every plugin read: size, CRC32, SHA-256; range, counts, the
-per-dependent lists, an `outside_files` placeholder with only the names of the FaceGen, voice and SEQ files the map
-implies) and the map as `X.esp.json`, `X.esp.csv` and `X.esp_FormIDMap.txt`. Exit 0 eligible, 2 with the STOP
+answers; when all of them are new IDs of the target's catalog map, `cause` says "made for the compacted <target>, but
+Data holds the original: deploy the compacted copy, or reinstall a patch built for the original"). The catalog
+(`<Data>\ESLification`) is read only: its map is compared with the numbering (`catalog_map`). A dependent with HEDR below
+1.71 reads object IDs below 0x800 as Skyrim.esm's: such records are not injected, not missing, not the target's. The
+plugin name is the one Data spells; `--out-plan` is guarded as the file plan.json (junctions included). It writes
+`<dir>\plan.json` (a stamp of every plugin read: size, CRC32, SHA-256; range, counts, the per-dependent lists, `inputs`:
+SHA-256 of the exe, patterns.json, plugins.txt, the plan's map files and the listing of Data's plugins, `order_free_lists`
+and `known_lookalikes` (both empty), an `outside_files` placeholder with only the names of the FaceGen, voice and SEQ
+files the map implies) and the map as `X.esp.json`, `X.esp.csv` and `X.esp_FormIDMap.txt`. Exit 0 eligible, 2 with the STOP
 reasons (plan.json is still written, `eligible: false`).
 
-`verify` compares a folder of compacted plugins (made with `compact-light --esl --dependents --out`) with the
-originals the plan stamped in Data: the originals must still match the stamps; records the plan did not list are
-byte-identical; listed records decode to the planned values (old IDs mapped to new, lists compared as sets) and hold
-no old FormID in their bytes; overrides sit at their new IDs and under their renumbered parents; no record is added
-or lost; masters, header version, flags, next object ID and author as planned; the target has the ESL flag (not an
-.esl file) and the planned next object ID. A dependent missing from the folder fails when active, warns when not.
-Writes `<plan dir>erify.txt`; exit 0 passed, 2 failed.
+`plan-check` says whether the plan still describes Data (what `eslify run`, phase 3, calls first): every stamped
+plugin, the listing of Data's plugins (name, size, time: a plugin added since may name the target as a master),
+plugins.txt, patterns.json, the exe and the plan's own map files must be as planned; exit 0 yes, 2 with what changed.
+
+`verify` runs plan-check, then compares a folder of compacted plugins (made with `compact-light --esl --dependents
+--out`) with the originals the plan stamped in Data. A record twice, in the original or the copy, fails. Records the
+plan did not list are byte-identical, header included. Listed records have the same header (flags such as Deleted and
+Initially Disabled, form version, version control), decode to the planned values (old IDs mapped to new) with their
+subrecords IN ORDER (only the field signatures in `order_free_lists` may have their list values compared as sets: none
+by default), and hold no old FormID: not in a decoded field, not in a subrecord the decoder cannot read (unless
+`known_lookalikes` lists that exact spot, "Plugin|FORMID|SIG@offset"); old-looking bytes in decoded non-FormID data
+only warn. Overrides sit at their new IDs and under their renumbered parents; the groups around each record (temporary
+or persistent children, blocks) are as before, an interior cell's block and sub-block following its own ID; no
+record is added or lost. All of TES4: master list, flags, form version, every subrecord (ONAM with the renumbered IDs
+mapped, INTV, INCC, author...), HEDR version, record count (follows the structure) and next object ID (the target: as
+planned). The target has the ESL flag (not an .esl file). Every plugin the plan stamped is accounted for: a dependent
+that needs no change or is an anomalous patch must be byte-identical when it is in the folder; a plugin in the folder
+that the plan does not name fails; a missing active dependent fails, a missing inactive one warns; a Strings file in
+the folder must be Data's. Localized plugins are compared without their text (the tables are compared as files).
+Writes `<plan dir>\verify.txt`; exit 0 passed, 2 failed.
 
 The catalog map text (`<Data>\ESLification\X.esp_FormIDMap.txt`: `!KEY=value` header lines, rows `OLD|NEW`) is read by
-`apply-map --map` like a JSON or CSV map document; merge, version and rename maps are read, not applied.
+`apply-map --map` like a JSON or CSV map document; merge, version and rename maps are read, not applied. A line that
+is not a valid row (bad hex, `;` for `|`, a `0x` prefix, one field or more than five) is an error naming the line.
+Repeated header lines (`!STAGING`, `!PATCH`) are kept in order. A map text holds only the records that change: a
+dependent overriding an unchanged record of the target is read as injecting it (use the JSON/CSV map document).

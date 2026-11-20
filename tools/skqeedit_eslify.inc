@@ -54,6 +54,11 @@ std::wstring DefaultPluginsTxt() {
     return fs::exists(p, ec) ? p.wstring() : std::wstring();
 }
 
+bool BoolOfPlan(const Value& v, const char* key) {
+    const Value* x = v.Find(key);
+    return x && x->kind() == Value::Kind::Bool && x->AsBool();
+}
+
 bool IsAnomalyCode(const std::string& c) {
     return c == "injected_records" || c == "made_for_compacted_copy" || c == "new_id_references" || c == "dangling_references";
 }
@@ -83,12 +88,21 @@ int CmdEslifyPlan(const std::vector<std::wstring>& args) {
         fprintf(stderr, "usage: skqeedit eslify plan --data <Data> --plugin X.esp [--load-order plugins.txt] [--all-plugins] --out-plan <dir> [--overwrite]\n");
         return 2;
     }
-    if (!GuardedOutput("--out-plan", outPlan)) return 2;
+    // The guard looks at the file plan.json would be (past junctions and \\?\ forms), not at the folder alone.
+    if (!GuardedOutput("--out-plan", (fs::path(outPlan) / L"plan.json").wstring())) return 2;
     if (!loadOrderGiven) loadOrder = DefaultPluginsTxt();
-    const std::string targetName = Narrow(fs::path(plugin).filename().wstring());
+    std::string targetName = Narrow(fs::path(plugin).filename().wstring());
     const fs::path dataDir(data);
-    const fs::path targetPath = dataDir / Widen(targetName);
     std::error_code ec;
+    // The name as Data spells it: it goes into plan.json, the map's !PLUGIN line and, later, the catalog and the out folder.
+    for (const auto& e : fs::directory_iterator(dataDir, ec)) {
+        const std::string n = Narrow(e.path().filename().wstring());
+        if (Lower(n) == Lower(targetName)) {
+            targetName = n;
+            break;
+        }
+    }
+    const fs::path targetPath = dataDir / Widen(targetName);
     const fs::path planJson = fs::path(outPlan) / L"plan.json";
     if (fs::exists(planJson, ec) && !overwrite) {
         fprintf(stderr, "eslify plan: %ls exists (give --overwrite, or another --out-plan)\n", planJson.c_str());
@@ -256,12 +270,30 @@ int CmdEslifyPlan(const std::vector<std::wstring>& args) {
     for (const auto& n : allNames) {
         if (Lower(n) == Lower(targetName)) continue;
         std::string err;
+        std::vector<std::string> masters;
         auto pl = skqe::Plugin::Open((dataDir / Widen(n)).wstring(), cat, &err);
-        if (!pl) {
+        if (pl) {
+            masters = pl->mastersUtf8();
+        } else {
+            // The records don't read: the header alone still tells whether it depends on the target. One that does, or
+            // whose header does not read either, stops the plan: a run would leave it on the old IDs.
+            std::string why;
+            if (!ReadTes4Masters((dataDir / Widen(n)).wstring(), &masters, &why)) {
+                stops.push_back({"dependent_unreadable", n, "it does not read (" + err + "; its TES4 header: " + why + "), so it is not known whether it depends on " + targetName});
+                unreadable.push_back(n + ": " + err);
+                continue;
+            }
+            bool names = false;
+            for (const auto& m : masters) names = names || Lower(m) == Lower(targetName);
+            if (names) {
+                stops.push_back({"dependent_unreadable", n, "it lists " + targetName + " as a master but does not read (" + err +
+                                                              "): compacting would leave it on the old IDs. Repair or remove it, then plan again"});
+                unreadable.push_back(n + ": " + err);
+                continue;
+            }
             unreadable.push_back(n + ": " + err);
-            continue;
         }
-        for (const auto& m : pl->mastersUtf8())
+        for (const auto& m : masters)
             if (Lower(m) == Lower(targetName)) {
                 deps.push_back(n);
                 break;
@@ -289,6 +321,46 @@ int CmdEslifyPlan(const std::vector<std::wstring>& args) {
     std::unordered_map<uint32_t, uint32_t> moved;
     for (const auto& row : map.rows)
         if (row.placed && row.oldId != row.newId) moved[row.oldId] = row.newId;
+
+    // The target's catalog map (read only): the new IDs a patch made for the compacted copy names.
+    std::unordered_set<uint32_t> catalogNew;
+    Value catalogInfo = Value::Map();
+    {
+        const std::wstring cm = FindCatalogMap(data, targetName);
+        if (!cm.empty()) {
+            catalogInfo.Set("file", S(Narrow(fs::path(cm).filename().wstring())));
+            EslMap em;
+            std::string err;
+            if (!ReadEslMap(cm, &em, &err)) {
+                catalogInfo.Set("error", S(err));
+            } else if (!em.IsCompaction()) {
+                catalogInfo.Set("kind", S(em.Kind()));
+                catalogInfo.Set("note", S("not a compaction map: not used"));
+            } else {
+                size_t same = 0, onlyCatalog = 0, onlyPlan = 0;
+                std::map<uint32_t, uint32_t> cat2, plan2;
+                for (const auto& r : em.rows)
+                    if (r.oldObj != r.newObj) {
+                        cat2[r.oldObj] = r.newObj;
+                        catalogNew.insert(r.newObj);
+                    }
+                for (const auto& [o, n] : moved) plan2[o] = n;
+                for (const auto& [o, n] : cat2) {
+                    auto it = plan2.find(o);
+                    if (it != plan2.end() && it->second == n) ++same;
+                    else ++onlyCatalog;
+                }
+                for (const auto& [o, n] : plan2)
+                    if (!cat2.count(o)) ++onlyPlan;
+                catalogInfo.Set("kind", S("compaction"));
+                catalogInfo.Set("rows", I(static_cast<int64_t>(cat2.size())));
+                catalogInfo.Set("same_as_this_numbering", I(static_cast<int64_t>(same)));
+                catalogInfo.Set("only_in_catalog", I(static_cast<int64_t>(onlyCatalog)));
+                catalogInfo.Set("only_in_this_plan", I(static_cast<int64_t>(onlyPlan)));
+                catalogInfo.Set("identical", B(onlyCatalog == 0 && onlyPlan == 0));
+            }
+        }
+    }
 
     DependentAnalysis targetAn;
     {
@@ -332,11 +404,12 @@ int CmdEslifyPlan(const std::vector<std::wstring>& args) {
         Value d = Value::Map();
         d.Set("plugin", S(name));
         d.Set("active", B(isActive));
-        if (!AnalyseDependent(path.wstring(), name, targetName, moved, cat, false, &own, &an, &err)) {
+        if (!AnalyseDependent(path.wstring(), name, targetName, moved, cat, false, &own, &an, &err, catalogNew.empty() ? nullptr : &catalogNew)) {
             d.Set("status", S("unreadable"));
             d.Set("message", S(err));
             depList.Items().push_back(std::move(d));
             unreadable.push_back(name + ": " + err);
+            stops.push_back({"dependent_unreadable", name, "it lists " + targetName + " as a master but does not read (" + err + ")"});
             continue;
         }
         FileStamp st;
@@ -406,10 +479,16 @@ int CmdEslifyPlan(const std::vector<std::wstring>& args) {
             Value ex = Value::List();
             for (const auto& s : an.missingExamples) ex.Items().push_back(S(s));
             d.Set("missing_examples", ex);
+            // Every missing reference a new ID of the target's catalog map: made for the compacted copy.
+            const bool madeForCompacted = an.missingFromCatalogNew == an.missingRefs;
+            d.Set("missing_refs_catalog_new", I(an.missingFromCatalogNew));
+            if (madeForCompacted)
+                d.Set("cause", S("made for the compacted " + targetName + ", but Data holds the original: deploy the compacted copy, or reinstall a patch built for the original"));
             Value c = Value::Map();
             c.Set("plugin", S(name));
             c.Set("count", I(an.missingRefs));
             c.Set("examples", ex);
+            c.Set("made_for_compacted", B(madeForCompacted));
             critical.Items().push_back(std::move(c));
         }
         d.Set("records", RecordsValue(an));
@@ -487,6 +566,47 @@ int CmdEslifyPlan(const std::vector<std::wstring>& args) {
         o.Set("files_named_by_ids", files);
         out.Set("outside_files", o);
     }
+    out.Set("order_free_lists", Value::List());  // field signatures whose list values verify may compare as sets: none
+    out.Set("known_lookalikes", Value::List());  // "Plugin|FORMID|SIG@offset": old-looking bytes in undecoded data accepted as not FormIDs: none
+    if (!catalogInfo.Members().empty()) out.Set("catalog_map", catalogInfo);
+    {
+        // What the plan stands on: phase 3 and verify refuse when any of it changed (PlanCheck).
+        std::string listing, listingSha, err;
+        if (!DataListing(data, &listing, &listingSha)) {
+            fprintf(stderr, "eslify plan: cannot list the plugins of %ls\n", data.c_str());
+            return 2;
+        }
+        const fs::path listingFile = fs::path(outPlan) / L"data_listing.txt";
+        if (!GuardedOutput("data_listing.txt", listingFile.wstring())) return 2;
+        {
+            std::ofstream f(listingFile, std::ios::binary | std::ios::trunc);
+            f.write(listing.data(), static_cast<std::streamsize>(listing.size()));
+        }
+        Value in = Value::Map();
+        std::string sha;
+        wchar_t exe[MAX_PATH * 4];
+        GetModuleFileNameW(nullptr, exe, static_cast<DWORD>(std::size(exe)));
+        if (FileSha256(exe, &sha)) in.Set("exe_sha256", S(sha));
+        if (FileSha256(ExeFolder() + L"patterns.json", &sha)) in.Set("patterns_sha256", S(sha));
+        std::error_code e2;
+        if (!loadOrder.empty() && fs::exists(loadOrder, e2) && FileSha256(loadOrder, &sha)) {
+            Value pt = Value::Map();
+            pt.Set("path", S(Narrow(fs::absolute(loadOrder, e2).wstring())));
+            pt.Set("sha256", S(sha));
+            in.Set("plugins_txt", pt);
+        }
+        in.Set("data_listing_sha256", S(listingSha));
+        Value files = Value::List();
+        for (const std::wstring& f : {mapJson, mapBase.wstring() + L".csv", (fs::path(outPlan) / Widen(targetName + "_FormIDMap.txt")).wstring(), listingFile.wstring()}) {
+            if (!FileSha256(f, &sha)) continue;
+            Value fv = Value::Map();
+            fv.Set("file", S(Narrow(fs::path(f).filename().wstring())));
+            fv.Set("sha256", S(sha));
+            files.Items().push_back(std::move(fv));
+        }
+        in.Set("files", files);
+        out.Set("inputs", in);
+    }
     {
         std::ofstream f(planJson, std::ios::binary | std::ios::trunc);
         const std::string text = PrettyJson(out);
@@ -503,6 +623,13 @@ int CmdEslifyPlan(const std::vector<std::wstring>& args) {
     printf("  range %s; %zu own record(s): %zu renumbered, %zu kept; next object ID %s; %s\n", rangeText.c_str(), ownCount, movedCount, ownCount - movedCount,
            HexN(nextObjectId & 0xFFFFFF, 6).c_str(), eslFile ? "an .esl file: no ESL flag is set" : "the ESL flag will be set");
     printf("  %s itself: %zu record(s) to visit, %d expected change(s)\n", targetName.c_str(), targetAn.visit.size(), targetAn.expected);
+    if (const Value* cmv = out.Find("catalog_map")) {
+        if (cmv->Find("error")) printf("  catalog map %s: not read (%s)\n", StrOf(*cmv, "file").c_str(), StrOf(*cmv, "error").c_str());
+        else if (cmv->Find("identical")) {
+            printf("  catalog map %s: %s the numbering above (%lld row(s))\n", StrOf(*cmv, "file").c_str(), cmv->Find("identical")->AsBool() ? "identical to" : "DIFFERS from",
+                   static_cast<long long>(cmv->Find("rows")->AsInt()));
+        }
+    }
     printf("  dependents in Data: %zu (%d to update, %d need no change, %d anomalous, %d not active)\n", deps.size(), nUpdate, nNone, nAnomalous, nInactive);
     for (const auto& l : lines) {
         const DependentAnalysis& a = *l.an;
@@ -519,6 +646,9 @@ int CmdEslifyPlan(const std::vector<std::wstring>& args) {
         if (a.missingRefs) {
             printf("    CRITICAL: %d reference(s) to %s that no record answers, e.g.\n", a.missingRefs, targetName.c_str());
             for (const auto& s : a.missingExamples) printf("      %s\n", s.c_str());
+            if (a.missingFromCatalogNew == a.missingRefs)
+                printf("    all of them are new IDs of %s's catalog map: made for the compacted %s, but Data holds the original: deploy the compacted copy, or "
+                       "reinstall a patch built for the original\n", targetName.c_str(), targetName.c_str());
         }
     }
     if (!unreadable.empty()) {
@@ -585,7 +715,23 @@ int CmdEslifyVerify(const std::vector<std::wstring>& args) {
             return 2;
         }
     }
-    VerifyReport rep = VerifyCompacted(plan, map, compacted, cat);
+    VerifyReport rep;
+    {
+        // The plan must still describe Data (the originals, the plugin listing, plugins.txt, the plan's own files, this
+        // exe): else nothing is compared.
+        std::vector<std::string> problems;
+        wchar_t exe[MAX_PATH * 4];
+        GetModuleFileNameW(nullptr, exe, static_cast<DWORD>(std::size(exe)));
+        if (!PlanCheck(plan, planDir.wstring(), exe, ExeFolder() + L"patterns.json", &problems)) {
+            for (const auto& p : problems) {
+                rep.lines.push_back("FAIL  " + p);
+                ++rep.fails;
+            }
+            rep.lines.push_back("note  the plan no longer describes Data: nothing was compared. Plan again.");
+        } else {
+            rep = VerifyCompacted(plan, map, compacted, cat);
+        }
+    }
     time_t now = time(nullptr);
     tm utc;
     gmtime_s(&utc, &now);
@@ -614,6 +760,40 @@ int CmdEslifyVerify(const std::vector<std::wstring>& args) {
     return rep.fails ? 2 : 0;
 }
 
+// skqeedit eslify plan-check <plan dir | plan.json>: does the plan still describe Data? What `eslify run` (phase 3) calls first.
+int CmdEslifyPlanCheck(const std::vector<std::wstring>& args) {
+    using namespace eslify;
+    if (args.size() != 1 || args[0].rfind(L"--", 0) == 0) {
+        fprintf(stderr, "usage: skqeedit eslify plan-check <plan dir>\n");
+        return 2;
+    }
+    fs::path planDir(args[0]), planFile;
+    std::error_code ec;
+    if (fs::is_directory(planDir, ec)) planFile = planDir / L"plan.json";
+    else {
+        planFile = planDir;
+        planDir = planDir.parent_path();
+    }
+    std::string text, err;
+    skqe::Value plan;
+    if (!ReadFileText(planFile.wstring(), &text) || !skqe::ParseJson(text, &plan, &err)) {
+        fprintf(stderr, "eslify plan-check: cannot read %ls%s%s\n", planFile.c_str(), err.empty() ? "" : ": ", err.c_str());
+        return 2;
+    }
+    std::vector<std::string> problems;
+    wchar_t exe[MAX_PATH * 4];
+    GetModuleFileNameW(nullptr, exe, static_cast<DWORD>(std::size(exe)));
+    if (!BoolOfPlan(plan, "eligible")) problems.push_back("the plan says the plugin is not eligible");
+    PlanCheck(plan, planDir.wstring(), exe, ExeFolder() + L"patterns.json", &problems);
+    if (problems.empty()) {
+        printf("plan-check: %ls still describes Data\n", planFile.c_str());
+        return 0;
+    }
+    printf("plan-check: %ls is stale or refused:\n", planFile.c_str());
+    for (const auto& p : problems) printf("  %s\n", p.c_str());
+    return 2;
+}
+
 int CmdEslify(const std::vector<std::wstring>& args) {
     if (args.empty()) {
         fprintf(stderr, "usage: skqeedit eslify (plan | verify) ... (try: skqeedit help)\n");
@@ -622,6 +802,7 @@ int CmdEslify(const std::vector<std::wstring>& args) {
     std::vector<std::wstring> rest(args.begin() + 1, args.end());
     if (args[0] == L"plan") return CmdEslifyPlan(rest);
     if (args[0] == L"verify") return CmdEslifyVerify(rest);
+    if (args[0] == L"plan-check") return CmdEslifyPlanCheck(rest);
     fprintf(stderr, "eslify: unknown subcommand %ls (plan, verify; run, scan, patch and check-headers come in later phases)\n", args[0].c_str());
     return 2;
 }

@@ -32,7 +32,7 @@ std::string Lower(std::string s) {
 // 1 to 8 hex digits; the low 6 are the object ID.
 bool ObjectOf(std::string s, uint32_t* out) {
     s = Trim(s);
-    if (s.empty()) return false;
+    if (s.empty() || s.size() > 8) return false;
     for (char c : s)
         if (!isxdigit(static_cast<unsigned char>(c))) return false;
     if (s.size() > 6) s = s.substr(s.size() - 6);
@@ -82,7 +82,9 @@ bool ReadEslMap(const std::wstring& path, EslMap* out, std::string* error) {
     *out = EslMap{};
     out->path = path;
     size_t pos = 0;
+    size_t lineNo = 0;
     while (pos <= text.size()) {
+        ++lineNo;
         size_t e = text.find('\n', pos);
         std::string line = Trim(text.substr(pos, e == std::string::npos ? std::string::npos : e - pos));
         pos = e == std::string::npos ? text.size() + 1 : e + 1;
@@ -93,9 +95,12 @@ bool ReadEslMap(const std::wstring& path, EslMap* out, std::string* error) {
                 std::string key = Upper(Trim(line.substr(1, k - 1)));
                 std::string value = Trim(line.substr(k + 1));
                 out->header[key] = value;
-                if (key == "PATCH") out->repeated.emplace_back(key, value);
+                out->lines.emplace_back(key, value);
+                if (key == "PATCH" || key == "STAGING") out->repeated.emplace_back(key, value);
+                continue;
             }
-            continue;
+            *error = Narrow(path) + ":" + std::to_string(lineNo) + ": not a header line (!KEY=value): " + line;
+            return false;
         }
         std::vector<std::string> f;
         size_t s = 0;
@@ -106,7 +111,10 @@ bool ReadEslMap(const std::wstring& path, EslMap* out, std::string* error) {
             s = k + 1;
         }
         EslMapRow r;
-        if (f.size() < 2 || !ObjectOf(f[0], &r.oldObj) || !ObjectOf(f[1], &r.newObj)) continue;
+        if (f.size() < 2 || f.size() > 5 || !ObjectOf(f[0], &r.oldObj) || !ObjectOf(f[1], &r.newObj)) {
+            *error = Narrow(path) + ":" + std::to_string(lineNo) + ": not a map row (OLD|NEW[|flags|signature|editor ID], 1-8 hex digits): " + line;
+            return false;
+        }
         if (f.size() >= 3) r.flags = Upper(Trim(f[2]));
         if (f.size() >= 4) r.signature = Trim(f[3]);
         if (f.size() >= 5) r.editorId = Trim(f[4]);
@@ -137,7 +145,10 @@ std::wstring FindCatalogMap(const std::wstring& data, const std::string& plugin)
 
 bool EslMapToDocument(const EslMap& m, MapDocument* out, std::string* error) {
     if (!m.IsCompaction()) {
-        *error = Narrow(m.path) + " is a " + Lower(m.Kind()) + " map (it changes plugins' masters, not only FormIDs): it is read, not applied by apply-map";
+        if (m.Kind() == "VERSION")
+            *error = Narrow(m.path) + " is a version map (it maps the FormIDs of one version of a plugin to another's, not a compaction): it is read, not applied by apply-map";
+        else
+            *error = Narrow(m.path) + " is a " + Lower(m.Kind()) + " map (it changes plugins' masters, not only FormIDs): it is read, not applied by apply-map";
         return false;
     }
     *out = MapDocument{};
@@ -156,13 +167,15 @@ bool EslMapToDocument(const EslMap& m, MapDocument* out, std::string* error) {
     return true;
 }
 
-std::string EslMapText(const MapDocument& doc, uint32_t ownIndex) {
+std::string EslMapText(const MapDocument& doc, uint32_t ownIndex, const std::vector<std::pair<std::string, std::string>>* extraHeader) {
     char buf[64];
     std::string s = "\xEF\xBB\xBF# ESLification FormID Map v1 (skqeedit)\r\n";
     s += "!PLUGIN=" + doc.plugin + "\r\n";
     snprintf(buf, sizeof buf, "!MASTERBYTE=%02X\r\n", ownIndex & 0xFF);
     s += buf;
     s += "!UPDATEDMASTERINDEX=-1\r\n!UPDATEBYTE=0\r\n!CELLMASTER=\r\n";
+    if (extraHeader)
+        for (const auto& [k, v] : *extraHeader) s += "!" + k + "=" + v + "\r\n";
     for (const auto& r : doc.rows) {
         if (!r.placed || r.oldId == r.newId) continue;
         snprintf(buf, sizeof buf, "%02X%06X|%02X%06X\r\n", ownIndex & 0xFF, r.oldId & 0xFFFFFF, ownIndex & 0xFF, r.newId & 0xFFFFFF);
@@ -171,7 +184,8 @@ std::string EslMapText(const MapDocument& doc, uint32_t ownIndex) {
     return s;
 }
 
-bool WriteEslMap(const std::wstring& path, const MapDocument& doc, uint32_t ownIndex, std::string* error) {
+bool WriteEslMap(const std::wstring& path, const MapDocument& doc, uint32_t ownIndex, std::string* error,
+                 const std::vector<std::pair<std::string, std::string>>* extraHeader) {
     if (InGameFolder(path)) {
         *error = std::string("refused: ") + kGameFolderRefusal;
         return false;
@@ -181,7 +195,7 @@ bool WriteEslMap(const std::wstring& path, const MapDocument& doc, uint32_t ownI
         *error = "cannot write " + Narrow(path);
         return false;
     }
-    const std::string s = EslMapText(doc, ownIndex);
+    const std::string s = EslMapText(doc, ownIndex, extraHeader);
     out.write(s.data(), static_cast<std::streamsize>(s.size()));
     out.close();
     if (!out) {

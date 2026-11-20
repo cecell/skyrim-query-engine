@@ -2436,15 +2436,25 @@ Exit codes: 0 done, 1 an op or check failed, 2 bad usage or unreadable input.)")
       anomalous patch: left as it is, reported), and CRITICAL missing-record references (to the plugin, answered by
       no record). Writes <dir>\plan.json (a stamp of every plugin read: size, CRC32, SHA-256; the range, counts and
       per-dependent lists; a placeholder for the outside files) and the map as X.esp.json, X.esp.csv and
-      X.esp_FormIDMap.txt. Text summary on stdout; exit 0 eligible, 2 with the STOP reasons. --load-order defaults to
+      X.esp_FormIDMap.txt. Text summary on stdout; exit 0 eligible, 2 with the STOP reasons (also dependent_unreadable: a plugin that names the target but does not read). --load-order defaults to
       the game's plugins.txt (none found: every plugin counts as active); every dependent in Data is planned either
       way, --all-plugins is accepted for the command line of the later `eslify run`.
   skqeedit eslify verify <plan dir> --compacted <folder>
-      Read-only. The plugins of <folder> (made with compact-light --esl --dependents --out) against the originals
-      the plan stamped in Data: records the plan did not list byte-identical; listed ones decode to the planned
-      values (old IDs mapped to new, lists as sets) with no old FormID left in their bytes; overrides at their new
-      IDs; no record added or lost; masters and header as planned; for the target the ESL flag, the planned next
-      object ID and no other header change. Writes <plan dir>erify.txt; exit 0 passed, 2 failed.
+      Read-only. First plan-check (below). Then the plugins of <folder> (made with compact-light --esl
+      --dependents --out) against the originals the plan stamped in Data: a record twice is a failure; records the
+      plan did not list byte-identical (header too); listed ones have the same header (flags, form version),
+      decode to the planned values (old IDs mapped to new) with their subrecords in the original's order (plan.json's
+      order_free_lists names the fields whose lists may be compared as sets: none), and no old FormID left, none in a
+      subrecord the decoder cannot read unless plan.json's known_lookalikes lists that spot; overrides at their new
+      IDs; the groups around a record (temporary or persistent children, blocks) as they were; all of TES4 (ONAM
+      mapped, INTV, INCC, masters, HEDR count and, as planned, the next object ID); the ESL flag on the target. Every
+      plugin the plan stamped is accounted for: dependents that need no change (or are anomalous) must be
+      byte-identical when present, a plugin in the folder the plan does not name fails, a Strings file must equal
+      Data's. Writes <plan dir>\verify.txt; exit 0 passed, 2 failed.
+  skqeedit eslify plan-check <plan dir>
+      Read-only. Does the plan still describe Data? Every stamped plugin, the listing of Data's plugins (a plugin
+      added since may name the target as a master), plugins.txt, patterns.json, this exe and the plan's own map
+      files are checked against the plan; exit 0 yes, 2 with what changed. `eslify run` (phase 3) calls it first.
   skqeedit apply-map also reads the catalog's own map text (<plugin>_FormIDMap.txt, with the !PLUGIN header lines
       and OLD|NEW rows): --map X.esp_FormIDMap.txt. Merge, version and rename maps are read, not applied.)");
 }

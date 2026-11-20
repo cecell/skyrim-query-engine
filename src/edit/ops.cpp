@@ -8581,7 +8581,7 @@ struct Editor::Impl {
         std::vector<InjectedRecord> injected, compactedCopy;
         size_t injectedAtNewIds = 0;  // injected records on an ID the map gives another record
     };
-    static TargetRecordUse ClassifyTargetRecords(const Node& root, uint32_t t, const MapDocument& m, bool updatedCopy) {
+    static TargetRecordUse ClassifyTargetRecords(const Node& root, uint32_t t, const MapDocument& m, bool updatedCopy, bool oldHeader = false) {
         std::set<uint32_t> oldIds, newIds;
         std::map<uint32_t, const MapRow*> rowAtNew;
         for (const auto& r : m.rows) {
@@ -8601,6 +8601,9 @@ struct Editor::Impl {
                 uint32_t id = c->formId();
                 if (SigIs(c->sig(), "TES4") || id >> 24 != t) continue;
                 uint32_t o = id & 0xFFFFFF;
+                // A plugin with HEDR below 1.71 reads every object ID below 0x800 as Skyrim.esm's, whatever master index it
+                // carries: such a record is an override of Skyrim.esm's, not an injection into the target.
+                if (oldHeader && o < 0x800) continue;
                 if (oldIds.count(o) || !seen.insert(o).second) continue;
                 if (updatedCopy && newIds.count(o)) continue;
                 InjectedRecord rec{o, SigText(c->sig()), EditorIdOf(*c)};
@@ -9007,7 +9010,7 @@ struct Editor::Impl {
         bool updatedCopy = false;
         if (!applied->asTarget) {
             updatedCopy = IsUpdatedCopy(doc.path(), doc.name(), m);
-            TargetRecordUse use = ClassifyTargetRecords(doc.root(), t, m, updatedCopy);
+            TargetRecordUse use = ClassifyTargetRecords(doc.root(), t, m, updatedCopy, e.version_ < kHedr171);
             auto describe = [&](const std::vector<InjectedRecord>& list) {
                 std::vector<std::string> out;
                 for (const auto& r : list) out.push_back(r.type + " " + target + ":" + Hex6(r.objectId) + (r.editorId.empty() ? "" : " " + r.editorId));
@@ -9948,7 +9951,21 @@ std::vector<InjectedRecord> InjectedRecordsOf(const Document& d, const std::stri
     for (size_t i = 0; i < masters.size(); ++i)
         if (Lower(masters[i]) == Lower(target)) t = static_cast<uint32_t>(i);
     if (t == UINT32_MAX) return {};
-    return Editor::Impl::ClassifyTargetRecords(d.root(), t, m, Editor::Impl::IsUpdatedCopy(d.path(), d.name(), m)).injected;
+    float version = 0;
+    {
+        Bytes scratch;
+        const uint8_t* body;
+        size_t size;
+        if (Document::PlainBody(*d.tes4(), &scratch, &body, &size)) {
+            ParsedBody p = ParseBody(body, size);
+            for (const SubView& sv : p.subs)
+                if (SigIs(sv.sig, "HEDR") && sv.size >= 4) {
+                    std::memcpy(&version, sv.data, 4);
+                    break;
+                }
+        }
+    }
+    return Editor::Impl::ClassifyTargetRecords(d.root(), t, m, Editor::Impl::IsUpdatedCopy(d.path(), d.name(), m), version < kHedr171).injected;
 }
 
 void Editor::LoadHeaderFacts() {

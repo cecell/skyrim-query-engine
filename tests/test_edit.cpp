@@ -7087,6 +7087,7 @@ void TestSyncThenRebuild(const std::wstring& patterns) {
 #include "test_eslify1.inc"
 #include "test_cycles.inc"
 #include "test_eslify2.inc"
+#include "test_eslify3.inc"
 
 }  // namespace
 
@@ -7141,10 +7142,21 @@ int wmain(int argc, wchar_t** argv) {
     TestEslifyRound3();
     TestEslifyFallbackDependents();
     TestEslifyForceScope();
+    if (_wgetenv(L"SKQE_ONLY_ESLIFY3")) {
+        // Run just the review-round tests (a quick loop while fixing them).
+        TestEslifyMapRows();
+        TestEslifyReviewPlan();
+        TestEslifyReview();
+        printf("%d passed, %d failed\n", g_passed, g_failed);
+        return g_failed ? 1 : 0;
+    }
     TestEslifyMapText();
     TestEslifyStamp();
     TestEslifyStops();
     TestEslifyPlanAndVerify();
+    TestEslifyMapRows();
+    TestEslifyReviewPlan();
+    TestEslifyReview();
     TestCellBlocks();
     TestSortMasters();
     TestCopyAsOverride();

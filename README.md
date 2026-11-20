@@ -279,7 +279,7 @@ report 0.9 s after the last.
 ## `skqe staging`: where the mods are
 
 Finds the folder Vortex or Mod Organizer 2 keeps this game's mods in, and only reads. For Vortex it uses
-the `stagingPath` in `Dataortex.deployment.json`, so a moved staging folder is found. For MO2 it checks
+the `stagingPath` in `Data\vortex.deployment.json`, so a moved staging folder is found. For MO2 it checks
 global instances and portable ones named in `nxmhandler.ini`, and follows custom folders in
 `ModOrganizer.ini`. If both manage the game, Vortex wins when it has files deployed. `skqe build-assets
 --staging auto` uses the same search.
@@ -847,11 +847,14 @@ in `src/edit/ops.h`, with undo, redo and structured results).
   [--load-order plugins.txt]` (read only) says whether a plugin can be compacted (not light already, the records fit a
   light range, no dependent that needs a Creation Kit resave first) and what that touches in every dependent of Data,
   active or not: records to visit, overrides, expected changes, injected records (anomalous patches) and CRITICAL
-  references no record answers. It writes `plan.json` (with a size, CRC32 and SHA-256 stamp of every plugin read) and
-  the map as JSON, CSV and `X.esp_FormIDMap.txt`; exit 2 with the STOP reasons. `skqeedit eslify verify <dir>
-  --compacted <folder>` checks plugins compacted into a folder (`compact-light --esl --dependents --out`) against the
-  plan's originals: unlisted records byte-identical, listed ones as planned, no old FormID left, nothing added or
-  lost, the ESL flag and next object ID. `apply-map --map` also reads the catalog's own `X.esp_FormIDMap.txt`.
+  references no record answers (told apart from patches made for the compacted copy when the catalog holds the
+  map). It writes `plan.json` (with a size, CRC32 and SHA-256 stamp of every plugin read, and of what the plan stands
+  on) and the map as JSON, CSV and `X.esp_FormIDMap.txt`; exit 2 with the STOP reasons. `skqeedit eslify plan-check
+  <dir>` says whether the plan still describes Data; `skqeedit eslify verify <dir> --compacted <folder>` runs it, then
+  checks plugins compacted into a folder (`compact-light --esl --dependents --out`) against the plan's originals:
+  unlisted records byte-identical, listed ones as planned (header, subrecord order, no old FormID left), the groups
+  around records, all of TES4, every plugin of the plan accounted for, nothing added, lost or twice, the ESL flag
+  and next object ID. `apply-map --map` also reads the catalog's own `X.esp_FormIDMap.txt`.
 - **The map document is always written** (`--no-map-doc` skips it, which is not recommended: without the map
   document later runs - apply-map on dependents, `--dependents` updates, undo - can't follow the renumbering; the
   result carries a note saying so): `skqe-ESLification\<plugin>.json` and `.csv`

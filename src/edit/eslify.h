@@ -46,28 +46,55 @@ struct DependentAnalysis {
     std::vector<std::string> injected;  // "TYPE XXXXXX" of records it defines under the target's index that the target does not have
     int injectedCount = 0;
     int missingRefs = 0;     // references into the target that no record answers (CRITICAL)
+    int missingFromCatalogNew = 0;  // of those, the ones naming a new ID of the target's catalog map (made for the compacted copy)
     std::vector<std::string> missingExamples;
 };
 
-// `oldToNew`: the map's object IDs. `masterOwn`: the target's own object IDs (to find references no record answers
-// and records injected under its index); null for the target itself.
+// `oldToNew`: the map's moved object IDs. `masterOwn`: the target's own object IDs (to find references no record
+// answers and records injected under its index); null for the target itself. `catalogNew`: the new IDs of the
+// target's catalog map (null: none). A plugin with HEDR below 1.71 reads every object ID below 0x800 as Skyrim.esm's
+// whatever master index it carries: such values are neither the target's records, nor injected, nor missing.
 bool AnalyseDependent(const std::wstring& path, const std::string& name, const std::string& target,
                       const std::unordered_map<uint32_t, uint32_t>& oldToNew, const PatternCatalog& catalog, bool self,
-                      const std::unordered_set<uint32_t>* masterOwn, DependentAnalysis* out, std::string* error);
+                      const std::unordered_set<uint32_t>* masterOwn, DependentAnalysis* out, std::string* error,
+                      const std::unordered_set<uint32_t>* catalogNew = nullptr);
 
 // The target's own object IDs (records whose index is its own), for AnalyseDependent. Also: how many records name a
 // master index above its master list (0 = sound).
 bool OwnIdsOf(const std::wstring& path, const PatternCatalog& catalog, std::unordered_set<uint32_t>* own, size_t* badMasterIndex,
               std::string* error);
 
+// The master names (UTF-8) from the TES4 header record alone, for a plugin whose records don't read: the plan must
+// still know whether it depends on the target. False, with the reason, when the header itself does not read.
+bool ReadTes4Masters(const std::wstring& path, std::vector<std::string>* masters, std::string* error);
+
 // The plan as a JSON-shaped value is `plan` (see the tool); verify reads these members of it:
-//   data, plugin, target{plugin,own_index,esl_flag,next_object_id}, dependents[{plugin,active,status,master_index,
-//   records[[form,override,refs,raw]]}], stamps[{plugin,size,crc32,sha256}]; `map` is the plan's map document.
+//   data, eligible, order_free_lists (field signatures whose list values may be compared as sets; none by default),
+//   known_lookalikes ("Plugin|FORMID|SIG@offset": old-looking bytes in an undecoded subrecord the plan accepts as
+//   not FormIDs; none by default), target{plugin,own_index,esl_flag,next_object_id,records[[form,override,refs,raw]]},
+//   dependents[{plugin,active,status,master_index,records}], stamps[{plugin,size,crc32,sha256}]; `map` is the plan's
+//   map document. Every plugin the plan stamped is accounted for: the target and the `update` dependents are compared
+//   record by record, the `no_change` and `anomalous` ones, when present in the folder, must be byte-identical to the
+//   original; any other plugin in the folder fails; a Strings file in the folder must equal Data's.
 struct VerifyReport {
     std::vector<std::string> lines;  // "ok    ...", "WARN  ...", "FAIL  ...", "note  ..."
     int fails = 0, warns = 0;
 };
 VerifyReport VerifyCompacted(const Value& plan, const MapDocument& map, const std::wstring& compactedDir, const PatternCatalog& catalog);
+
+// What phase 3 (and verify) calls before anything is trusted: the plan still describes Data. Checks, each a line of
+// *problems when it differs: the stamp (size, CRC32, SHA-256) of every plugin the plan read, the digest of the plugin
+// listing of Data (a plugin added, removed or touched since: it may name the target as a master), the plan's own map
+// files and listing, plugins.txt, patterns.json and the exe. True when there is no problem.
+bool PlanCheck(const Value& plan, const std::wstring& planDir, const std::wstring& exePath, const std::wstring& patternsPath,
+               std::vector<std::string>* problems);
+
+// The plugin files of a folder as text, one "name|size|mtime" line each (sorted by lower-case name), and the SHA-256
+// of that text.
+bool DataListing(const std::wstring& data, std::string* text, std::string* sha256);
+
+// SHA-256 of a file (upper-case hex).
+bool FileSha256(const std::wstring& path, std::string* out);
 
 // A JSON text with one line for each member of the top level and each element of a list one level down; the rest
 // compact. For plan.json: readable, still plain JSON.
