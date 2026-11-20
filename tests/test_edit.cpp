@@ -23,6 +23,8 @@
 #include "edit/eslify.h"
 #include "edit/eslmap.h"
 #include "edit/document.h"
+#include "edit/nav_finalize.h"
+#include "edit/nav_finalize_view.h"
 #include "edit/ops.h"
 #include "db_build.h"
 #include "edit/roundtrip.h"
@@ -7112,6 +7114,13 @@ int wmain(int argc, wchar_t** argv) {
     if (!LoadEditData(folder, &g_catalog, &g_data, &err)) {
         printf("%s\n", err.c_str());
         return 2;
+    }
+    if (_wgetenv(L"SKQE_ONLY_NAVFINALIZE")) {
+        // Run just the finalize-navmesh tests (a quick loop while working on them).
+        navfin_tests::RunNavFinalizeTests();
+        RemoveTestTemp();
+        printf("%d passed, %d failed\n", g_passed, g_failed);
+        return g_failed ? 1 : 0;
     }
     TestRoundTrip();
     TestSyncThenRebuild(folder + L"patterns.json");
