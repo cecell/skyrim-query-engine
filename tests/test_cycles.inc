@@ -125,10 +125,16 @@ void TestCycleLeveledCrashOrSoft() {
         CheckReport r = CheckOf(file);
         CHECK(Mentions(CheckJson(r), (std::string("\"rule\":\"X-") + t + "-CYCLE\"").c_str()));
     }
-    // A list that holds a list of another kind is no cycle of either kind.
+    // The game's evaluator of a leveled list recurses into an entry of any leveled type: LVLI -> LVLN -> LVLI is one cycle,
+    // reported under the rule of its first list that is not a spell list.
     Bytes mixed = Join({Group(Label("LVLI"), 0, Rec("LVLI", 0, 0x01000800, CycList("I", {{0x01000801, 1}}))),
                         Group(Label("LVLN"), 0, Rec("LVLN", 0, 0x01000801, CycList("N", {{0x01000800, 1}})))});
-    CHECK(CyclesOf(CheckOf(PluginWith(0, 0x900, mixed)), "LEVELED_CYCLE").empty());
+    CheckReport mixedRep = CheckOf(PluginWith(0, 0x900, mixed));
+    CHECK(CyclesOf(mixedRep, "LEVELED_CYCLE").size() == 1);
+    CHECK(Mentions(CheckJson(mixedRep), "\"rule\":\"X-LVLI-CYCLE\""));
+    Bytes viaSpells = Join({Group(Label("LVLI"), 0, Rec("LVLI", 0, 0x01000800, CycList("I", {{0x01000801, 1}}))),
+                            Group(Label("LVSP"), 0, Rec("LVSP", 0, 0x01000801, CycList("S", {{0x01000800, 1}})))});
+    CHECK(CyclesOf(CheckOf(PluginWith(0, 0x900, viaSpells)), "LEVELED_CYCLE").size() == 1);
 }
 
 // NPC_ templates, worlds, locations, perks: one code and rule per kind; what each does in game.
@@ -674,6 +680,95 @@ void TestCycleLoadOrder() {
     std::filesystem::remove_all(temp, ec);
 }
 
+// The example cycle of a finding passes through the plugin's own forms when it has any in the group.
+void TestCycleExampleOwn() {
+    auto temp = TestTemp() / L"skqeedit_cycles_example";
+    std::filesystem::create_directories(temp);
+    WriteStub(temp / L"M.esm", 1, {}, TopOf("LVLI", {{0x00000801, CycList("R", {{0x00000802, 1}, {0x00000803, 1}})}, {0x00000802, CycList("Y", {{0x00000801, 1}})}, {0x00000803, CycList("X", {})}}));
+    // P overrides X -> [Y]: R -> Y -> R is the shortest cycle of the group, but it holds none of P's forms.
+    Bytes p = PluginWith(0, 0x800, TopOf("LVLI", {{0x00000803, CycList("X", {{0x00000802, 1}})}}), {"M.esm"});
+    CheckReport r = CheckOf(p, "P.esp", temp.wstring());
+    auto found = CyclesOf(r, "LEVELED_CYCLE");
+    CHECK(found.size() == 1);
+    if (!found.empty()) {
+        const std::string chain = found[0]->what.substr(0, found[0]->what.find(" ("));
+        CHECK(Mentions(chain.c_str(), "X [LVLI:M.esm:000803]"));
+        CHECK(found[0]->form == "M.esm:000803");
+    }
+    std::error_code ec;
+    std::filesystem::remove_all(temp, ec);
+}
+
+// The cross-kind loop through an op: LVLI -> LVLN -> LVLI.
+void TestCycleCrossKindOp() {
+    Bytes groups = Join({TopOf("LVLI", {{0x01000800, CycList("I", {{0x01000801, 1}})}}), TopOf("LVLN", {{0x01000801, CycList("N", {})}})});
+    Fixture f(PluginWith(0, 0x905, groups));
+    OpResult r = f.ed->Apply(Op(R"({"op":"add-sub","form":"Test.esp:000801","sig":"LVLO","value":{"level":1,"reference":"Test.esp:000800","count":1}})"));
+    CHECK(!r.ok && r.code == "cycle");
+}
+
+// The load order is the game's: every master (ESM flag, .esm, .esl) before the other plugins, whatever plugins.txt says;
+// only starred lines are active.
+void TestCycleLoadOrderMastersFirst() {
+    auto temp = TestTemp() / L"skqeedit_cycles_mastersfirst";
+    std::filesystem::create_directories(temp);
+    WriteStub(temp / L"M.esm", 1, {}, TopOf("LVLI", {{0x00000801, CycList("A", {})}, {0x00000802, CycList("B", {})}}));
+    // P.esp makes A <-> B. A later line breaks A: it wins in the listed order, but the game loads masters first, so P wins.
+    WriteBytes(temp / L"P.esp", PluginWith(0, 0x800, TopOf("LVLI", {{0x00000801, CycList("A", {{0x00000802, 1}})}, {0x00000802, CycList("B", {{0x00000801, 1}})}}), {"M.esm"}));
+    Bytes breaker = TopOf("LVLI", {{0x00000801, CycList("A", {})}});
+    WriteBytes(temp / L"X.esp", Join({PluginWith(0x1, 0x800, breaker, {"M.esm"})}));  // an ESM-flagged .esp
+    WriteBytes(temp / L"Y.esm", PluginWith(0, 0x800, breaker, {"M.esm"}));          // a .esm without the flag
+    WriteBytes(temp / L"L.esl", PluginWith(0x200, 0x800, breaker, {"M.esm"}));       // an .esl
+    auto q = [](const std::filesystem::path& p) { return L"\"" + p.wstring() + L"\""; };
+    const std::wstring data = L" --data " + q(temp);
+    for (const wchar_t* late : {L"X.esp", L"Y.esm", L"L.esl"}) {
+        std::string txt = "*M.esm\n*P.esp\n*";
+        for (const wchar_t* c = late; *c; ++c) txt.push_back(static_cast<char>(*c));
+        txt += "\n";
+        WriteText(temp / L"plugins.txt", txt);
+        MenuRun r = RunMenu(L"check " + q(temp / L"P.esp") + data + L" --load-order " + q(temp / L"plugins.txt"), "");
+        CHECK(r.code == 1 && Mentions(r.out, "LEVELED_CYCLE"));
+        // ... and the breaker, a master, is not blamed: its copy of A is not the winner.
+        MenuRun b = RunMenu(L"check " + q(temp / late) + data + L" --load-order " + q(temp / L"plugins.txt"), "");
+        CHECK(!Mentions(b.out, "LEVELED_CYCLE"));
+    }
+    // list-dependents lists the plugins in that order: the masters first.
+    WriteText(temp / L"plugins.txt", "*M.esm\n*P.esp\n*X.esp\n");
+    MenuRun d = RunMenu(L"list-dependents " + q(temp / L"M.esm") + L" --load-order " + q(temp / L"plugins.txt") + data, "");
+    CHECK(d.code == 0);
+    const size_t px = d.out.find("X.esp"), pp = d.out.find("P.esp");
+    CHECK(px != std::string::npos && pp != std::string::npos && px < pp);
+    // No star on any line: no plugin is active (the SSE format), whatever the lines list.
+    WriteText(temp / L"plugins_nostar.txt", "M.esm\nP.esp\n");
+    MenuRun n = RunMenu(L"check " + q(temp / L"P.esp") + data + L" --load-order " + q(temp / L"plugins_nostar.txt"), "");
+    CHECK(n.code == 0 && !Mentions(n.out, "LEVELED_CYCLE"));
+    std::error_code ec;
+    std::filesystem::remove_all(temp, ec);
+}
+
+// check --cycles-only: the graph is built once for the order; no per-plugin check runs.
+void TestCycleCyclesOnly() {
+    auto temp = TestTemp() / L"skqeedit_cycles_only";
+    std::filesystem::create_directories(temp);
+    WriteStub(temp / L"M.esm", 1, {}, TopOf("LVLI", {{0x00000801, CycList("A", {})}, {0x00000802, CycList("B", {})}}));
+    WriteBytes(temp / L"P1.esp", PluginWith(0, 0x800, TopOf("LVLI", {{0x00000801, CycList("A", {{0x00000802, 1}})}}), {"M.esm"}));
+    WriteBytes(temp / L"P2.esp", PluginWith(0, 0x800, TopOf("LVLI", {{0x00000802, CycList("B", {{0x00000801, 1}})}}), {"M.esm"}));
+    WriteBytes(temp / L"G.esp", Bytes(200, 0x41));  // not a plugin: a normal check says so, cycles-only never reads it
+    WriteText(temp / L"plugins.txt", "*M.esm\n*P1.esp\n*P2.esp\n*G.esp\n");
+    auto q = [](const std::filesystem::path& p) { return L"\"" + p.wstring() + L"\""; };
+    const std::wstring data = L" --data " + q(temp) + L" --load-order " + q(temp / L"plugins.txt");
+    MenuRun r = RunMenu(L"check --cycles-only" + data, "");
+    CHECK(r.code == 1 && Mentions(r.out, "LEVELED_CYCLE") && Mentions(r.out, "P1.esp") && Mentions(r.out, "P2.esp"));
+    CHECK(!Mentions(r.out, "NOT_A_PLUGIN"));
+    CHECK(RunMenu(L"check " + q(temp / L"G.esp") + data, "").code == 1);  // the ordinary check reports the damaged file
+    CHECK(RunMenu(L"check --cycles-only " + q(temp / L"G.esp") + data, "").code == 0);
+    CHECK(RunMenu(L"check --cycles-only " + q(temp / L"P1.esp") + data, "").code == 1);
+    // It needs a load order.
+    CHECK(RunMenu(L"check --cycles-only " + q(temp / L"P1.esp") + L" --data " + q(temp), "").code == 2);
+    std::error_code ec;
+    std::filesystem::remove_all(temp, ec);
+}
+
 void RunCycleTests() {
     TestCycleGenericGraph();
     TestCycleShapes();
@@ -691,4 +786,8 @@ void RunCycleTests() {
     TestCycleLvlgAndFlags();
     TestCycleChangeFormid();
     TestCycleLoadOrder();
+    TestCycleExampleOwn();
+    TestCycleCrossKindOp();
+    TestCycleLoadOrderMastersFirst();
+    TestCycleCyclesOnly();
 }
