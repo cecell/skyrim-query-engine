@@ -173,11 +173,16 @@ skqeedit finalize-navmesh X.esp --cell .. --data .. --out Y.esp        on an exi
 {"op":"finalize-navmesh","cell":"Skyrim.esm:008FAA","split-tjunctions":"ask","grid":"ck","plan":false}
 ```
 
-The plugin is the output: only records whose bytes change are written into it, as overrides of what the load order has
-(its masters, the plugins before it in `--load-order`, all of them when it is not in the list). `--plugin P` names the
+The plugin is the output: only records whose bytes change are written into it, as overrides of what the load order has.
+The load order is the game's: the five base masters, Skyrim.ccc (next to the Data folder's game), the **starred** lines of
+`--load-order` (a line without a star is inactive and is not read), every master before the rest, cut at the output plugin
+(all of it when the plugin is not in it); the plugin's own masters are read too. Without `--load-order` only the base masters and
+the plugin's masters are read, and portals to navmeshes of other plugins are kept as they are (see below). `--plugin P` names the
 plugin: a file that exists is edited and saved with `--out`; one that does not is created, empty, and written. Without
 `--plugin` and `--out` nothing is written (a dry run; the result is the report). `"plan":true` in an op does the same
-inside a script. It never needs the Creation Kit, and it changes nothing a cell does not hold.
+inside a script. It never needs the Creation Kit. It can write the navmeshes of C and of its four neighbour cells, navmeshes
+anywhere that held a portal into C (found through the info entries), the doors whose marker lies in C (persistent cell included),
+the cells and worlds those records sit in, and the NAVI record.
 
 What it does to the cell C, in order: (1) strips C's navmeshes of their own portals (exterior cell), of the portals other
 navmeshes hold into them (every navmesh of C and its four orthogonal neighbours, and any navmesh their info entries
@@ -189,8 +194,13 @@ position; an exterior door belongs to the cell its marker lies in) to the triang
 the triangle, `XNDP` on the door; (5) a changed navmesh gets what saving does: the cover list, a rebuilt grid, `XNDP`
 for each door link, and its pieces counted (a navmesh with several unjoined pieces is reported, never split into new
 navmeshes); (6) the `NAVI` entries (`NVMI`) of C's navmeshes and of those that lost or gained a portal are rebuilt, with
-the island bounds of C and its neighbours (the navmeshes of a cell that overlap keep their simplified bounds; see the
-result's warnings); `NVPP` is copied from the last `NAVI` and not recomputed. Edge-link and door-link tables keep their
+the island bounds of C and its neighbours (**not for a cell whose navmeshes overlap**: the simplified bounds are not
+computed; its entries keep the bounds they had or have none, and a warning names each entry when the cell holds a navmesh with no
+entry or one that changed, `navi.bounds_not_recomputed`); `NVPP` is copied from the last `NAVI` and not recomputed, and no `NVSI`
+is written (a normal plugin has none). A portal to a navmesh that no plugin read has is kept as it is, with a warning (give
+`--load-order`). The new vertices of a split edge with several points are numbered from the point farthest from the edge's start,
+as the Creation Kit numbers them; the portals other navmeshes hold into a split triangle, and the door links on it, follow.
+A navmesh with no triangles gets no grid (divisor 0, bounds FLT_MAX / -FLT_MAX: values no observed data confirms). Edge-link and door-link tables keep their
 entries in place: an entry is removed by moving the last into its place, and new ones are appended; a navmesh whose
 tables only come out in another order is left as it was.
 

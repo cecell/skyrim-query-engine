@@ -11709,8 +11709,10 @@ const char* OpHelp() {
       triangle under it and an XNDP, a changed navmesh gets the save-time rules (its cover list, its grid, door XNDP;
       pieces that are not joined are reported, never split off), and the navmesh info entries of the cell's and of the
       changed navmeshes, with the island bounds of the cell and its neighbours, are rebuilt in NAVI (NVPP is copied).
-      Needs --data and, for the plugins after the masters, --load-order: the masters, the plugins before this one in
-      the load order (all of them when it is not in it) and this plugin are read; only records whose bytes change are
+      Needs --data and, for the plugins after the masters, --load-order (plugins.txt: the starred lines, Skyrim.ccc and the
+      masters first, as the game loads them): that load order cut at this plugin (all of it when it is not in it), the
+      plugin's masters and this plugin are read; the island bounds of overlapping navmeshes are not computed (a warning
+      names the entries), a portal to a navmesh no plugin read has is kept with a warning; only records whose bytes change are
       written, as overrides of the winners (a navmesh whose link tables only come out in another order stays as it
       was). "plan":true reports without writing. The result's "finalize" lists, for each navmesh changed, the links
       added and removed, the doors' XNDP, the splits, the pieces, the one-way portals removed, door markers on no

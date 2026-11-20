@@ -653,7 +653,8 @@ in `src/edit/ops.h`, with undo, redo and structured results).
   along a border edge splits that edge first, after the `split_tjunction` question), the triangle grids are rebuilt
   (`--grid ck|safe`), the doors whose teleport marker lies in the cell are linked (door link, triangle flag, `XNDP`),
   a changed navmesh gets the cover list and the door `XNDP` saving gives it, and the cell's `NAVI` entries and island
-  bounds are rebuilt (`NVPP` is copied). It writes only the records whose bytes change, as overrides of what the load
+  bounds are rebuilt (`NVPP` is copied, no `NVSI` is written; overlapping navmeshes' simplified bounds are not computed and a
+  warning names them). The load order is the game's (`--load-order` plugins.txt: starred lines, Skyrim.ccc, masters first). It writes only the records whose bytes change, as overrides of what the load
   order has, and reports islands and one-way portals instead of acting on them. `plan` reports without writing.
   `add-sub` and `remove-sub` of a whole navmesh `NVNM` are refused (`navmesh_geometry`) unless `force`.
 - **`move-ref`** moves a placed reference to another cell: one named (`"cell"`), or the one holding a new position
