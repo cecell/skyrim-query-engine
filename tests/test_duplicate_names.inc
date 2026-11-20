@@ -125,9 +125,87 @@ void TestDuplicateNamesEdges() {
     CHECK(!r.ok && r.code == "gmst_edid");
 }
 
+// The EDID bytes of record `id` in the fixture's plugin as written (no NUL; empty when none).
+std::string RawEdidOf(Fixture& f, uint32_t id) {
+    for (const auto& s : SubsOf(f.Out(), id))
+        if (s.first == "EDID") {
+            std::string b(s.second.begin(), s.second.end());
+            size_t z = b.find('\0');
+            return z == std::string::npos ? b : b.substr(0, z);
+        }
+    return "";
+}
+
+void TestDuplicateNamesRawBytes() {
+    // Review 333: names are built from the EDID's bytes as stored (never re-encoded), then stripped to
+    // A-Z a-z 0-9 _ & % as the Creation Kit's SetEditorID does; lengths are bytes.
+    Fixture f(WeapsPlugin({"NonAscii\xC9\xE9", "My-Sword", "--", std::string(245, 'E') + "\xC9" + "E", "Rapier.v2"}));
+    OpResult r = f.ed->Apply(Op(R"({"op":"duplicate","form":"Test.esp:000800"})"));
+    CHECK(r.ok && RawEdidOf(f, 0x01000805) == "NonAsciiDUPLICATE001" && JsonHas(r, "\"newEditorId\":\"NonAsciiDUPLICATE001\""));
+    r = f.ed->Apply(Op(R"({"op":"duplicate","form":"Test.esp:000801"})"));
+    CHECK(r.ok && RawEdidOf(f, 0x01000806) == "MySwordDUPLICATE001");
+    // Only stripping leaves no stem: the suffix alone.
+    r = f.ed->Apply(Op(R"({"op":"duplicate","form":"Test.esp:000802"})"));
+    CHECK(r.ok && RawEdidOf(f, 0x01000807) == "DUPLICATE001");
+    // 247 bytes (one of them non-ASCII): 259 bytes before stripping, made; 258 after.
+    r = f.ed->Apply(Op(R"({"op":"duplicate","form":"Test.esp:000803"})"));
+    CHECK(r.ok && RawEdidOf(f, 0x01000808) == std::string(246, 'E') + "DUPLICATE001");
+    // Trailing digits after a stripped character: counted on, then stripped ("Rapier.v2" -> "Rapier.vDUPLICATE003").
+    r = f.ed->Apply(Op(R"({"op":"duplicate","form":"Test.esp:000804"})"));
+    CHECK(r.ok && RawEdidOf(f, 0x01000809) == "RapiervDUPLICATE003");
+
+    // The stripped name taken (any case): the Creation Kit renames from the name that holds it.
+    Fixture g(WeapsPlugin({"My-Sword", "MYSWORDDUPLICATE001", "--", "DUPLICATE001"}));
+    r = g.ed->Apply(Op(R"({"op":"duplicate","form":"Test.esp:000800"})"));
+    CHECK(r.ok && RawEdidOf(g, 0x01000804) == "MYSWORDDUPLICATE002");
+    r = g.ed->Apply(Op(R"({"op":"duplicate","form":"Test.esp:000802"})"));
+    CHECK(r.ok && RawEdidOf(g, 0x01000805) == "DUPLICATE002");
+    // Case folds for ASCII only: a non-ASCII byte is never equal to another by case.
+    Fixture c(WeapsPlugin({"Ab", "aBDUPLICATE001"}));
+    r = c.ed->Apply(Op(R"({"op":"duplicate","form":"Test.esp:000800"})"));
+    CHECK(r.ok && RawEdidOf(c, 0x01000802) == "AbDUPLICATE002");
+    // A source over 259 bytes: the Creation Kit can't copy it into its buffer.
+    Fixture l(WeapsPlugin({std::string(250, 'Z') + std::string(20, '0')}));
+    r = l.ed->Apply(Op(R"({"op":"duplicate","form":"Test.esp:000800"})"));
+    CHECK(!r.ok && r.code == "edid_too_long");
+}
+
+void TestCopyAsNewSameName() {
+    // copy-as-new decides "this plugin" by the file, not the name: another file named like the target is refused.
+    auto temp = TestTemp() / L"skqeedit_samename";
+    std::filesystem::create_directories(temp / L"other");
+    WriteBytes(temp / L"Test.esp", WeapsPlugin({"Mine"}));
+    WriteBytes(temp / L"other" / L"Test.esp", WeapsPlugin({"Theirs"}));
+    std::string err;
+    auto d = Document::Open((temp / L"Test.esp").wstring(), &err);
+    CHECK(d != nullptr);
+    if (d) {
+        Editor ed(d.get(), &g_data);
+        std::string other = (temp / L"other" / L"Test.esp").string();
+        std::string self = (temp / L"Test.esp").string();
+        Value op = Op(R"({"op":"copy-as-new","form":"Test.esp:000800"})");
+        op.Set("from", Value::Str(other));
+        OpResult r = ed.Apply(op);
+        CHECK(!r.ok && r.code == "same_name_source");
+        op.Set("from", Value::Str(self));
+        r = ed.Apply(op);
+        CHECK(r.ok && JsonHas(r, "\"newEditorId\":\"MineDUPLICATE001\""));
+    }
+    // A plugin opened from memory has no file: a source named like it is another file.
+    Fixture m(WeapsPlugin({"Mine"}));
+    Value op = Op(R"({"op":"copy-as-new","form":"Test.esp:000800"})");
+    op.Set("from", Value::Str((temp / L"Test.esp").string()));
+    OpResult r = m.ed->Apply(op);
+    CHECK(!r.ok && r.code == "same_name_source");
+    d.reset();
+    std::filesystem::remove_all(temp);
+}
+
 void RunDuplicateNameTests() {
     TestDuplicateNamesRule();
     TestDuplicateNamesSuffixes();
     TestDuplicateNamesCollisions();
     TestDuplicateNamesEdges();
+    TestDuplicateNamesRawBytes();
+    TestCopyAsNewSameName();
 }
