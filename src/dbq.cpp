@@ -4438,7 +4438,241 @@ struct Engine::Impl {
         return false;
     }
     bool AnyFieldQuestion(const std::string& q, int64_t offset, int64_t page, Answer* a) {
-        return ColumnQuestion(q, offset, page, a) || FieldQuestion(q, offset, page, a) || MemberQuestion(q, offset, page, a);
+        return BookQuestion(q, offset, page, a) || RaceBonusQuestion(q, offset, page, a) || ColumnQuestion(q, offset, page, a) ||
+               FieldQuestion(q, offset, page, a) || MemberQuestion(q, offset, page, a);
+    }
+
+    // ------------------------------------------------------------ books that teach, race skill bonuses
+    // book.data_flags bit 0 "Teaches Skill": data_teaches = an actor value 6..23 (the skill words' index + 6);
+    // bit 2 "Teaches Spell": data_teaches = the spell's form key. A spell's school is the magic skill (actor value) of
+    // its first effect's MGEF. race.data_skill_boosts = JSON [{skill: actor value or -1, boost}].
+    //   books that teach smithing / how many skill books for each skill / spell tomes that teach a destruction spell /
+    //   what does <book> teach / which book teaches Firebolt / Nord's skill bonuses / races with a smithing bonus
+    std::string SkillNameOfAv(int64_t av) {
+        auto& names = elemNames["DNAM.skill_values"];
+        auto it = names.find(static_cast<int>(av - 6));
+        return it == names.end() ? "" : Cap(it->second);
+    }
+    // a skill word in the question: its slot (0..17) and where it is
+    bool FindSkillWord(const std::vector<std::string>& w, int* idx, size_t* pos, size_t* len) {
+        *len = 0;
+        for (size_t i = 0; i < w.size(); ++i)
+            for (const auto& [key, cs] : fieldWords) {
+                std::vector<std::string> kw = SplitWs(key);
+                if (kw.empty() || kw.size() <= *len || i + kw.size() > w.size()) continue;
+                bool ok = true;
+                for (size_t j = 0; j < kw.size() && ok; ++j) ok = Singular(w[i + j]) == kw[j];
+                if (!ok) continue;
+                for (const auto& c : cs)
+                    if (c.compare(0, 18, "DNAM.skill_values[") == 0) *idx = atoi(c.c_str() + 18), *pos = i, *len = kw.size();
+            }
+        return *len > 0;
+    }
+    std::string SpellSchool(int64_t spell) {
+        const ItemInfo ii = Item(spell);
+        auto e = Rows("SELECT efid FROM spel_efid WHERE form_key = ?1 AND plugin_no = ?2 ORDER BY idx LIMIT 1", {std::to_string(spell), std::to_string(ii.plugin)});
+        if (e.empty() || e[0][0].empty()) return "";
+        const int64_t mg = _atoi64(e[0][0].c_str());
+        auto m = Rows("SELECT data_magic_skill FROM mgef WHERE form_key = ?1 AND plugin_no = ?2", {std::to_string(mg), std::to_string(Item(mg).plugin)});
+        return m.empty() || m[0][0].empty() ? "" : SkillNameOfAv(_atoi64(m[0][0].c_str()));
+    }
+    void FinishRows(Answer* a, const std::string& q, int64_t offset, int64_t page, const std::string& headline) {
+        a->kind = Answer::Kind::Rows;
+        a->unit = "rows";
+        a->resolved = headline;
+        a->total = static_cast<int64_t>(a->table.rows.size());
+        a->countValue = a->total;
+        a->offset = std::min<int64_t>(offset, a->total);
+        if (page > 0 || offset > 0) {
+            std::vector<std::vector<std::string>> rows;
+            for (int64_t i = a->offset; i < a->total && (page <= 0 || i < a->offset + page); ++i) rows.push_back(a->table.rows[static_cast<size_t>(i)]);
+            a->table.rows = rows;
+        }
+        a->interpreted = q;
+        Interpretation in;
+        in.family = "x_field";
+        in.slots.push_back({"q", "text", q, -1});
+        in.score = 1.0;
+        a->interp = in;
+    }
+
+    bool BookQuestion(const std::string& question, int64_t offset, int64_t page, Answer* a) {
+        if (!hasPlugins || Scalar("SELECT 1 FROM st_tables WHERE table_name = 'book'", {}).empty()) return false;
+        std::string s = Lower(question);
+        for (char& c : s)
+            if (c == '?' || c == '!' || c == ',' || c == ';' || c == '"' || c == '-') c = ' ';
+        std::vector<std::string> w = QWords(s);
+        bool teach = false, skillBook = false, spellTome = false, many = false, perSkill = false;
+        size_t teachAt = w.size();
+        for (size_t i = 0; i < w.size(); ++i) {
+            if (In(w[i], {"teach", "teaches", "teaching", "taught"}) && !teach) teach = true, teachAt = i;
+            if (Singular(w[i]) == "book" && i > 0 && w[i - 1] == "skill") skillBook = true;
+            if ((Singular(w[i]) == "tome" && i > 0 && w[i - 1] == "spell") || w[i] == "spellbook" || w[i] == "spellbooks" || w[i] == "spell" && i + 1 < w.size() && Singular(w[i + 1]) == "book") spellTome = true;
+            if (In(w[i], {"many", "number", "count", "total"})) many = true;
+            if (i + 1 < w.size() && In(w[i], {"each", "per", "every", "by"}) && w[i + 1] == "skill") perSkill = true;
+        }
+        if (!teach && !skillBook && !spellTome) return false;
+        bool bookWord = false;
+        for (const auto& t : w) bookWord = bookWord || Singular(t) == "book" || Singular(t) == "tome" || t == "spellbook" || t == "spellbooks";
+        int sIdx = -1;
+        size_t sPos = 0, sLen = 0;
+        const bool hasSkill = FindSkillWord(w, &sIdx, &sPos, &sLen);
+        std::vector<int64_t> bookKeys, spellKeys;
+        std::string schoolWanted;
+        // what does <book> teach
+        if (teach && !bookWord || (teach && teachAt >= 3 && w[0] == "what" && In(w[1], {"does", "do"}))) {
+            size_t from = (w.size() > 2 && In(w[1], {"does", "do"})) ? 2 : 0;
+            std::string name = Join(std::vector<std::string>(w.begin() + from, w.begin() + teachAt), " ");
+            for (int64_t k : FormsNamed(name, "BOOK")) bookKeys.push_back(k);
+            if (bookKeys.empty()) return false;
+        } else if (teach) {
+            // which book teaches <thing>: a skill word, a school ("a destruction spell"), or a spell's name
+            std::vector<std::string> rest(w.begin() + teachAt + 1, w.end());
+            while (!rest.empty() && In(rest[0], {"a", "an", "the", "any", "me", "you"})) rest.erase(rest.begin());
+            if (!hasSkill || sPos < teachAt) {
+                if (!rest.empty()) {
+                    std::string nm = Join(rest, " ");
+                    for (int64_t k : FormsNamed(nm, "SPEL")) spellKeys.push_back(k);
+                    if (spellKeys.empty() && !(skillBook || spellTome)) {
+                        a->kind = Answer::Kind::Unknown;
+                        a->message = "No spell or skill named \"" + nm + "\".";
+                        return true;
+                    }
+                }
+            }
+            if (hasSkill && sPos > teachAt) {
+                bool spellWord = false;
+                for (size_t i = sPos + sLen; i < w.size(); ++i) spellWord = spellWord || Singular(w[i]) == "spell";
+                if (spellWord || spellTome) schoolWanted = SkillNameOfAv(sIdx + 6);
+            }
+        }
+        std::string cond = "(b.data_flags & 5) <> 0";
+        if (skillBook && !spellTome) cond = "(b.data_flags & 1) <> 0";
+        if (spellTome && !skillBook) cond = "(b.data_flags & 4) <> 0";
+        if (!schoolWanted.empty()) cond = "(b.data_flags & 4) <> 0";
+        else if (hasSkill && spellKeys.empty() && bookKeys.empty()) cond = "(b.data_flags & 1) <> 0 AND b.data_teaches = " + std::to_string(sIdx + 6);
+        if (!spellKeys.empty()) {
+            std::string l;
+            for (int64_t k : spellKeys) l += (l.empty() ? "" : ",") + std::to_string(k);
+            cond = "(b.data_flags & 4) <> 0 AND b.data_teaches IN (" + l + ")";
+        }
+        if (!bookKeys.empty()) {
+            std::string l;
+            for (int64_t k : bookKeys) l += (l.empty() ? "" : ",") + std::to_string(k);
+            cond = "f.form_key IN (" + l + ") AND (b.data_flags & 5) <> 0";
+        }
+        auto rows = Rows("SELECT f.form_key, b.data_flags, b.data_teaches FROM forms f JOIN book b ON b.form_key = f.form_key AND b.plugin_no = f.plugin_no "
+                         "WHERE f.is_winner AND f.type = 'BOOK' AND " + cond + " ORDER BY b.data_flags & 1 DESC, b.data_teaches, f.form_key",
+                         {});
+        if (rows.empty() && !bookKeys.empty()) {
+            a->kind = Answer::Kind::Info;
+            a->message = "That book teaches nothing through its data (its flags have neither \"Teaches Skill\" nor \"Teaches Spell\"); a script may do it.";
+            return true;
+        }
+        a->table = Table{};
+        a->note = "A skill book's data_teaches is an actor value (6 One-Handed .. 23 Enchanting); a spell tome's is the spell. A spell's school is the school of its first effect.";
+        if (perSkill && !spellTome) {
+            std::map<int64_t, int64_t> perAv;
+            for (const auto& r : rows)
+                if (_atoi64(r[1].c_str()) & 1) ++perAv[_atoi64(r[2].c_str())];
+            a->table.columns = {"skill", "books"};
+            a->table.numeric = {false, true};
+            for (const auto& [av, n] : perAv) a->table.rows.push_back({SkillNameOfAv(av).empty() ? "actor value " + std::to_string(av) : SkillNameOfAv(av), std::to_string(n)});
+            FinishRows(a, question, offset, page, "Skill books for each skill: " + std::to_string(rows.size()) + " books in " + std::to_string(perAv.size()) + " skills");
+            return true;
+        }
+        a->table.columns = {"book", "teaches", "kind", "school"};
+        a->table.numeric = {false, false, false, false};
+        int64_t nSkill = 0, nSpell = 0;
+        for (const auto& r : rows) {
+            const int64_t key = _atoi64(r[0].c_str()), fl = _atoi64(r[1].c_str()), tv = _atoi64(r[2].c_str());
+            if (fl & 1) {
+                ++nSkill;
+                a->table.rows.push_back({Label(key), SkillNameOfAv(tv).empty() ? "actor value " + std::to_string(tv) : SkillNameOfAv(tv), "skill", ""});
+            } else if (fl & 4) {
+                const std::string school = SpellSchool(tv);
+                if (!schoolWanted.empty() && school != schoolWanted) continue;
+                ++nSpell;
+                a->table.rows.push_back({Label(key), tv ? Label(tv) : "none", "spell", school});
+            }
+        }
+        std::string head = std::to_string(a->table.rows.size()) + " books";
+        if (!bookKeys.empty()) head = "What " + std::to_string(bookKeys.size()) + (bookKeys.size() == 1 ? " book teaches" : " books teach");
+        else if (!spellKeys.empty()) head += " teach that spell";
+        else if (!schoolWanted.empty()) head += " teach a " + schoolWanted + " spell";
+        else if (hasSkill) head += " teach " + SkillNameOfAv(sIdx + 6);
+        else if (skillBook && !spellTome) head += " teach a skill";
+        else if (spellTome && !skillBook) head += " teach a spell";
+        else head += " teach a skill (" + std::to_string(nSkill) + ") or a spell (" + std::to_string(nSpell) + ")";
+        (void)many;
+        FinishRows(a, question, offset, page, head);
+        return true;
+    }
+
+    bool RaceBonusQuestion(const std::string& question, int64_t offset, int64_t page, Answer* a) {
+        if (!hasPlugins || Scalar("SELECT 1 FROM st_columns WHERE table_name = 'race' AND column_name = 'data_skill_boosts'", {}).empty()) return false;
+        std::string s = Lower(question);
+        for (char& c : s)
+            if (c == '?' || c == '!' || c == ',' || c == ';' || c == '"' || c == '-') c = ' ';
+        std::vector<std::string> w = QWords(s);
+        bool bonus = false, raceWord = false;
+        size_t bonusAt = w.size();
+        for (size_t i = 0; i < w.size(); ++i) {
+            if (In(w[i], {"bonus", "bonuses", "boost", "boosts", "bonuss"}) && !bonus) bonus = true, bonusAt = i;
+            if (Singular(w[i]) == "race") raceWord = true;
+        }
+        if (!bonus) return false;
+        int sIdx = -1;
+        size_t sPos = 0, sLen = 0;
+        const bool hasSkill = FindSkillWord(w, &sIdx, &sPos, &sLen);
+        bool skillWord = false;
+        for (size_t i = 0; i + 1 < w.size(); ++i) skillWord = skillWord || (w[i] == "skill" && i + 1 == bonusAt);
+        if (!skillWord && !hasSkill) return false;
+        // an owner: Nord's skill bonuses / skill bonuses of Nord
+        std::string owner;
+        size_t skillAt = skillWord ? bonusAt - 1 : bonusAt;
+        if (skillAt > 0 && EndsWith(w[skillAt - 1], "'s") && w[skillAt - 1].size() > 2) owner = w[skillAt - 1].substr(0, w[skillAt - 1].size() - 2);
+        else if (bonusAt + 1 < w.size() && w[bonusAt + 1] == "of")
+            for (size_t i = bonusAt + 2; i < w.size(); ++i)
+                if (!(owner.empty() && In(w[i], {"the", "race"})) && w[i] != "race") owner += (owner.empty() ? "" : " ") + w[i];
+        a->table = Table{};
+        a->table.columns = {"race", "skill", "bonus"};
+        a->table.numeric = {false, false, true};
+        std::string head;
+        auto skillOf = [&](int64_t av) { return SkillNameOfAv(av).empty() ? "actor value " + std::to_string(av) : SkillNameOfAv(av); };
+        if (!owner.empty() && !hasSkill) {
+            std::vector<int64_t> keys;
+            for (int64_t k : FormsNamed(owner, "RACE")) keys.push_back(k);
+            if (keys.empty()) return false;
+            for (int64_t k : keys) {
+                auto r = Rows("SELECT data_skill_boosts FROM race WHERE form_key = ?1 AND plugin_no = ?2", {std::to_string(k), std::to_string(Item(k).plugin)});
+                if (r.empty()) continue;
+                Value v;
+                std::string err;
+                if (!ParseJson(r[0][0], &v, &err)) continue;
+                for (const auto& x : v.Items()) {
+                    int64_t av = -1, bo = 0;
+                    if (const Value* sk = x.Find("skill")) sk->ToInt(&av);
+                    if (const Value* bv = x.Find("boost")) bv->ToInt(&bo);
+                    if (av >= 6 && av <= 23 && bo != 0) a->table.rows.push_back({Label(k), skillOf(av), (bo > 0 ? "+" : "") + std::to_string(bo)});
+                }
+            }
+            head = "Skill bonuses of " + (keys.size() == 1 ? Label(keys[0]) : owner);
+        } else {
+            std::string cond = hasSkill ? " AND json_extract(j.value, '$.skill') = " + std::to_string(sIdx + 6) : " AND json_extract(j.value, '$.skill') BETWEEN 6 AND 23";
+            auto rows = Rows("SELECT f.form_key, json_extract(j.value, '$.skill'), json_extract(j.value, '$.boost') FROM forms f JOIN race r ON r.form_key = f.form_key "
+                             "AND r.plugin_no = f.plugin_no, json_each(r.data_skill_boosts) j WHERE f.is_winner AND f.type = 'RACE' AND json_extract(j.value, '$.boost') <> 0" + cond +
+                             " ORDER BY json_extract(j.value, '$.boost') DESC, f.form_key", {});
+            for (const auto& r : rows) {
+                const int64_t bo = _atoi64(r[2].c_str());
+                a->table.rows.push_back({Label(_atoi64(r[0].c_str())), skillOf(_atoi64(r[1].c_str())), (bo > 0 ? "+" : "") + std::to_string(bo)});
+            }
+            head = std::to_string(rows.size()) + " race skill bonuses" + (hasSkill ? " to " + skillOf(sIdx + 6) : "");
+        }
+        (void)raceWord;
+        FinishRows(a, question, offset, page, head);
+        a->sql = "(race skill bonuses)";
+        return true;
     }
 
     // ------------------------------------------------------------ ask

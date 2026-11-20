@@ -4057,6 +4057,8 @@
   }
  ],
  "field_words": {
+  "BOOK:DATA.teaches": ["teaches", "teach", "skill book", "spell tome"],
+  "RACE:DATA.skill_boosts": ["skill bonuses", "skill boosts"],
   "INAM": ["outfit items", "outfit pieces"],
   "LNAM": ["form list entries", "list members"],
   "ACBS.flags[Essential]": ["essential"],

@@ -60,6 +60,26 @@ inline Bytes NpcSkills(uint32_t id, const char* edid, uint32_t flags, uint16_t t
     body.add(Sub("DNAM", dnam));
     return Rec("NPC_", id, body);
 }
+inline Bytes Book(uint32_t id, const char* edid, uint8_t flags, uint32_t teaches) {
+    Bytes data;
+    data.u8(flags).u8(0).u16(0).u32(teaches).u32(10).f32(1.0f);
+    return Rec("BOOK", id, Sub("EDID", Zstring(edid)).add(Sub("DATA", data)));
+}
+inline Bytes Mgef(uint32_t id, const char* edid, int32_t magicSkill) {
+    Bytes d;
+    d.u32(0).f32(1.0f).u32(0).u32(static_cast<uint32_t>(magicSkill));
+    while (d.size() < 152) d.u8(0);
+    return Rec("MGEF", id, Sub("EDID", Zstring(edid)).add(Sub("DATA", d)));
+}
+inline Bytes Race(uint32_t id, const char* edid, const std::vector<std::pair<int, int>>& boosts) {
+    Bytes d;
+    for (int i = 0; i < 7; ++i) {
+        if (i < static_cast<int>(boosts.size())) d.u8(static_cast<uint8_t>(boosts[static_cast<size_t>(i)].first)).u8(static_cast<uint8_t>(boosts[static_cast<size_t>(i)].second));
+        else d.u8(255).u8(0);
+    }
+    while (d.size() < 164) d.u8(0);
+    return Rec("RACE", id, Sub("EDID", Zstring(edid)).add(Sub("DATA", d)));
+}
 inline Bytes Ammo(uint32_t id, const char* edid) { return Rec("AMMO", id, Sub("EDID", Zstring(edid))); }
 
 // A cell of the row for (record, item) whose via text contains viaPart. Columns: record, item, count, from level, chance, via.
@@ -104,6 +124,11 @@ inline void Run() {
     skyrim.add(Group("LVLI", 0, lists));
     skyrim.add(Group("ALCH", 0, Rec("ALCH", 0x830, Sub("EDID", Zstring("TestPotion")).add(Sub("DATA", Bytes().f32(0.5f)))
                                                        .add(Sub("EFID", Bytes().u32(kAxe))).add(Sub("EFIT", Bytes().f32(25.0f).u32(0).u32(10))))));
+    skyrim.add(Group("BOOK", 0, Book(0x840, "SkillBookSmith", 1, 10).add(Book(0x841, "SkillBookSneak", 1, 15)).add(Book(0x842, "SpellTomeFire", 4, 0x850))
+                                    .add(Book(0x843, "PlainBook", 0, 0))));
+    skyrim.add(Group("SPEL", 0, Rec("SPEL", 0x850, Sub("EDID", Zstring("TestFireSpell")).add(Sub("EFID", Bytes().u32(0x860))).add(Sub("EFIT", Bytes().f32(10.0f).u32(0).u32(0))))));
+    skyrim.add(Group("MGEF", 0, Mgef(0x860, "TestFireMgef", 20)));
+    skyrim.add(Group("RACE", 0, Race(0x870, "TestRaceSmith", {{10, 10}, {15, 5}})));
     skyrim.add(Group("FACT", 0, Rec("FACT", 0x820, Sub("EDID", Zstring("TestGuildFaction")))));
     // a female Skyrim.esm NPC with a sword: Mod.esp overrides it
     skyrim.add(Group("NPC_", 0, Npc(0xA00, "SkFemaleSword", true, {Cnto(kSword, 1)})));
@@ -332,6 +357,26 @@ inline void Run() {
     CHECK(a.kind != Answer::Kind::Rows || a.table.rows.size() != 1 || Cell5(a, "SkillE", 2) == "<none>");  // two conditions are not understood: never half-answered
     a = ask("npcs from Mod.esp without essential");
     CHECK(a.table.rows.size() >= 10 && Cell5(a, "SkillE", 2) == "<none>");
+
+    // ---- books that teach, race skill bonuses
+    a = ask("books that teach smithing");
+    CHECK(a.table.rows.size() == 1 && a.table.rows[0][1] == "Smithing" && a.table.rows[0][2] == "skill");
+    a = ask("how many skill books for each skill");
+    CHECK(a.table.rows.size() == 2 && a.table.rows[0][0] == "Smithing" && a.table.rows[0][1] == "1");
+    a = ask("spell tomes that teach a destruction spell");
+    CHECK(a.table.rows.size() == 1 && a.table.rows[0][3] == "Destruction" && a.table.rows[0][1].find("TestFireSpell") != std::string::npos);
+    a = ask("spell tomes that teach an illusion spell");
+    CHECK(a.table.rows.empty());
+    a = ask("which book teaches TestFireSpell");
+    CHECK(a.table.rows.size() == 1 && a.table.rows[0][0].find("SpellTomeFire") != std::string::npos);
+    a = ask("what does SkillBookSneak teach");
+    CHECK(a.table.rows.size() == 1 && a.table.rows[0][1] == "Sneak");
+    a = ask("what does PlainBook teach");
+    CHECK(a.kind == Answer::Kind::Info);
+    a = ask("TestRaceSmith's skill bonuses");
+    CHECK(a.table.rows.size() == 2 && a.table.rows[0][1] == "Smithing" && a.table.rows[0][2] == "+10");
+    a = ask("races with a smithing bonus");
+    CHECK(a.table.rows.size() == 1 && a.table.rows[0][0].find("TestRaceSmith") != std::string::npos);
 
     // paging an x_field answer through Run
     a = ask("how many female npcs from Mod.esp have a weapon in their inventory");
