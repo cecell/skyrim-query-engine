@@ -122,6 +122,33 @@ inline Bytes Rela(uint32_t id, uint32_t parent, uint32_t child, uint32_t rank, b
     return Rec("RELA", id, Sub("DATA", Bytes().u32(parent).u32(child).u32(rank | (secret ? 0x80000000u : 0)).u32(assoc)));
 }
 inline Bytes Snam(uint32_t faction) { return Sub("SNAM", Bytes().u32(faction).u8(0).u8(0).u8(0).u8(0)); }
+inline Bytes Furn(uint32_t id, const char* edid, uint32_t markers) { return Rec("FURN", id, Sub("EDID", Zstring(edid)).add(Sub("MNAM", Bytes().u32(markers)))); }
+inline Bytes BedRef(uint32_t id, uint32_t base, uint32_t owner, int rank) {
+    Bytes b = Sub("NAME", Bytes().u32(base));
+    if (owner) b.add(Sub("XOWN", Bytes().u32(owner)));
+    if (rank >= 0) b.add(Sub("XRNK", Bytes().u32(static_cast<uint32_t>(rank))));
+    return Rec("REFR", id, b);
+}
+inline Bytes CellOwned(uint32_t id, const char* edid, uint32_t loc, uint32_t owner, const Bytes& refs) {
+    char label[4];
+    memcpy(label, &id, 4);
+    Bytes body = Sub("EDID", Zstring(edid));
+    body.add(Sub("DATA", Bytes().u16(1))).add(Sub("XLCN", Bytes().u32(loc)));
+    if (owner) body.add(Sub("XOWN", Bytes().u32(owner)));
+    Bytes out = Rec("CELL", id, body);
+    if (refs.size()) out.add(Group(label, 6, Group(label, 9, refs)));
+    return out;
+}
+inline Bytes Flst(uint32_t id, const char* edid, const std::vector<uint32_t>& entries) {
+    Bytes b = Sub("EDID", Zstring(edid));
+    for (uint32_t e : entries) b.add(Sub("LNAM", Bytes().u32(e)));
+    return Rec("FLST", id, b);
+}
+inline Bytes Lvsp(uint32_t id, const char* edid, uint32_t spell) {
+    Bytes b = Sub("EDID", Zstring(edid));
+    b.add(Sub("LVLD", Bytes().u8(0))).add(Sub("LVLF", Bytes().u8(0))).add(Sub("LLCT", Bytes().u8(1))).add(Lvlo(1, spell, 1));
+    return Rec("LVSP", id, b);
+}
 inline Bytes Ammo(uint32_t id, const char* edid) { return Rec("AMMO", id, Sub("EDID", Zstring(edid))); }
 
 // A cell of the row for (record, item) whose via text contains viaPart. Columns: record, item, count, from level, chance, via.
@@ -183,7 +210,10 @@ inline void Run() {
     skyrim.add(Group("BOOK", 0, Book(0x844, "TomeExpert", 4, 0x852)));
     skyrim.add(Group("RACE", 0, Race(0x870, "TestRaceSmith", {{10, 10}, {15, 5}})));
     skyrim.add(Group("LCTN", 0, Lctn(0xD00, "TestTownLocation", 0).add(Lctn(0xD01, "TestInnLocation", 0xD00)).add(Lctn(0xD02, "TestOtherLocation", 0))
-                                     .add(Lctn(0xD03, "TestHavenNorth", 0)).add(Lctn(0xD04, "TestHavenSouth", 0))));
+                                     .add(Lctn(0xD03, "TestHavenNorth", 0)).add(Lctn(0xD04, "TestHavenSouth", 0)).add(Lctn(0xD05, "TestMareLocation", 0))));
+    skyrim.add(Group("FLST", 0, Flst(0xF30, "TestListA", {kSword, kDagger, 0xF31}).add(Flst(0xF31, "TestListB", {kAxe}))));
+    skyrim.add(Group("LVSP", 0, Lvsp(0xF32, "TestSpellList", 0x850)));
+    skyrim.add(Group("FURN", 0, Furn(0xF20, "TestBed", 0x80000000u).add(Furn(0xF21, "TestChair", 0x40000000u))));
     skyrim.add(Group("DOOR", 0, Rec("DOOR", 0xC00, Sub("EDID", Zstring("TestDoor")))));
     {
         Bytes cells;
@@ -195,6 +225,9 @@ inline void Run() {
         cells.add(CellWithRefs(0xB05, "OtherHouse", true, 0xD02, DoorRef(0xC0A, 0xC00, 0xC05)));  // has a location of its own: not placed by a door
         cells.add(CellWithRefs(0xB06, "HouseFromOther", true, 0, DoorRef(0xC0C, 0xC00, 0xC0B)));
         cells.add(CellWithRefs(0xB07, "ExtOther", false, 0xD02, DoorRef(0xC0B, 0xC00, 0xC0C)));
+        cells.add(CellOwned(0xF00, "MareCell", 0xD05, 0, BedRef(0xF10, 0xF20, 0xE00, -1).add(BedRef(0xF11, 0xF20, 0xE40, 0)).add(BedRef(0xF12, 0xF20, 0xE41, 1)).add(BedRef(0xF13, 0xF20, 0, -1))
+                                                          .add(BedRef(0xF14, 0xF21, 0xE00, -1))));
+        cells.add(CellOwned(0xF01, "MareCell2", 0xD05, 0xE02, BedRef(0xF15, 0xF20, 0, -1)));  // the cell's owner owns the bed
         skyrim.add(Group("CELL", 0, cells));
     }
     {
@@ -541,6 +574,38 @@ inline void Run() {
     CHECK(a.table.rows.size() == 1 && a.table.rows[0][0].find("RelMom") != std::string::npos);
     a = ask("male potential spouses in TestTown");
     CHECK(a.table.rows.empty());
+
+    // ---- who lives in / with; form lists; leveled list contents
+    a = ask("who lives in TestMare");
+    CHECK(a.table.rows.size() == 6);  // Dad (bed), Dad + Mom (faction bed), no members (rank 1), Son (cell owner), unowned (1)
+    CHECK(a.resolved.find("beds owned by an NPC 2, by a faction 2 (2 member rows), unowned 1") != std::string::npos);
+    CHECK(Cell5(a, "MareCell2", 3).find("RelSon") != std::string::npos);
+    bool sawNoMembers = false, sawUnowned = false, sawChair = false;
+    for (const auto& r : a.table.rows) {
+        sawNoMembers = sawNoMembers || r[3] == "(no members)";
+        sawUnowned = sawUnowned || r[1].find("unowned (1)") == 0;
+        sawChair = sawChair || r[1].find("TestChair") != std::string::npos;
+    }
+    CHECK(sawNoMembers && sawUnowned && !sawChair);  // a chair has no sleep marker
+    a = ask("who lives with RelDad");
+    CHECK(a.table.rows.size() == 3);  // Mom (faction bed; Dad himself is left out), "(no members)", unowned (1)
+    a = ask("what's in formlist TestListA");
+    CHECK(a.table.rows.size() == 3 && a.resolved.find("2 forms, 1 nested form lists") != std::string::npos && a.table.rows[2][2].find("nested") != std::string::npos);
+    a = ask("what's in formlist TestListB");
+    CHECK(a.table.rows.size() == 1 && a.countValue == 1);
+    a = ask("how many forms are in formlist TestList");  // two lists match: ask
+    CHECK(a.kind == Answer::Kind::Ask && a.choices.size() == 2);
+    a = ask("what items would be returned by leveled list LTop");
+    {
+        std::string axe;
+        for (const auto& r : a.table.rows)
+            if (r[0].find("W4Axe") != std::string::npos && r[4].find("total of 2") != std::string::npos) axe = r[3];
+        CHECK(axe == "50%");
+    }
+    a = ask("what items would be returned by leveled list LTop at level 10");
+    CHECK(a.resolved.find("player level 10") != std::string::npos);
+    a = ask("what does the lvsp TestSpellList give");
+    CHECK(a.table.rows.size() == 1 && a.table.rows[0][3] == "100%" && a.table.rows[0][0].find("TestFireSpell") != std::string::npos);
 
     // paging an x_field answer through Run
     a = ask("how many female npcs from Mod.esp have a weapon in their inventory");

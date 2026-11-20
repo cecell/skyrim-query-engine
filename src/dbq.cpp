@@ -3257,6 +3257,7 @@ struct Engine::Impl {
         return itemCache.insert({key, ii}).first->second;
     }
 
+    static bool IsLeveledType(const std::string& t) { return t == "LVLI" || t == "LVLN" || t == "LVSP"; }
     struct LvEntry {
         int64_t level, ref, count;
     };
@@ -3272,9 +3273,10 @@ struct Engine::Impl {
         if (it != lvCache.end()) return it->second;
         LvList L;
         const ItemInfo ii = Item(key);
-        if (ii.type == "LVLI") {
+        if (IsLeveledType(ii.type)) {
+            const std::string lt = Lower(ii.type);  // lvli / lvln / lvsp share one layout
             const std::string k = std::to_string(key), p = std::to_string(ii.plugin);
-            auto h = Rows("SELECT lvld, lvlf, lvlg FROM lvli WHERE form_key = ?1 AND plugin_no = ?2", {k, p});
+            auto h = Rows("SELECT lvld, lvlf, lvlg FROM " + lt + " WHERE form_key = ?1 AND plugin_no = ?2", {k, p});
             if (!h.empty()) {
                 L.ok = true;
                 L.none = std::min(100.0, std::max(0.0, atof(h[0][0].c_str())));
@@ -3285,7 +3287,7 @@ struct Engine::Impl {
                                   {h[0][2]});
                     if (!g.empty() && !g[0][0].empty()) L.none = std::min(100.0, std::max(0.0, atof(g[0][0].c_str())));
                 }
-                for (const auto& e : Rows("SELECT level, reference, count FROM lvli_lvlo WHERE form_key = ?1 AND plugin_no = ?2 ORDER BY idx", {k, p}))
+                for (const auto& e : Rows("SELECT level, reference, count FROM " + lt + "_lvlo WHERE form_key = ?1 AND plugin_no = ?2 ORDER BY idx", {k, p}))
                     if (!e[1].empty() && e[1] != "0")
                         L.entries.push_back({_atoi64(e[0].c_str()), _atoi64(e[1].c_str()), std::max<int64_t>(1, _atoi64(e[2].c_str()))});
             }
@@ -3342,7 +3344,7 @@ struct Engine::Impl {
                 const double step = 1.0 - std::pow(1.0 - p, static_cast<double>(std::max<int64_t>(1, rolls)));
                 if (step <= 0) continue;
                 const int64_t pl = std::max(pathLevel, e.level);
-                if (Item(e.ref).type == "LVLI") {
+                if (IsLeveledType(Item(e.ref).type)) {
                     const double qf = each ? 1.0 : static_cast<double>(e.count);
                     const std::vector<Reach>& sub = LvRel(e.ref, each ? e.count : 1, level, pl, depth + 1);
                     for (const auto& r : sub) {
@@ -3457,7 +3459,7 @@ struct Engine::Impl {
             if (e[0].empty() || e[0] == "0") continue;
             const int64_t item = _atoi64(e[0].c_str());
             const int64_t cnt = e[1].empty() ? 1 : _atoi64(e[1].c_str());
-            if (Item(item).type == "LVLI") {
+            if (IsLeveledType(Item(item).type)) {
                 const auto ck = std::make_tuple(item, std::max<int64_t>(1, cnt), level);
                 const std::vector<Reach>& rel = LvRel(item, std::max<int64_t>(1, cnt), level, 0, 0);
                 auto fk = filtCache.find(ck);  // the paths that match the question's item, once per list
@@ -4446,7 +4448,7 @@ struct Engine::Impl {
         return false;
     }
     bool AnyFieldQuestion(const std::string& q, int64_t offset, int64_t page, Answer* a) {
-        return SpellTierQuestion(q, offset, page, a) || FactionShortcutQuestion(q, offset, page, a) || PlaceQuestion(q, offset, page, a) || RelationQuestion(q, offset, page, a) || BookQuestion(q, offset, page, a) || RaceBonusQuestion(q, offset, page, a) || ColumnQuestion(q, offset, page, a) ||
+        return LivesQuestion(q, offset, page, a) || FormListQuestion(q, offset, page, a) || LeveledListQuestion(q, offset, page, a) || SpellTierQuestion(q, offset, page, a) || FactionShortcutQuestion(q, offset, page, a) || PlaceQuestion(q, offset, page, a) || RelationQuestion(q, offset, page, a) || BookQuestion(q, offset, page, a) || RaceBonusQuestion(q, offset, page, a) || ColumnQuestion(q, offset, page, a) ||
                FieldQuestion(q, offset, page, a) || MemberQuestion(q, offset, page, a);
     }
 
@@ -4950,7 +4952,7 @@ struct Engine::Impl {
             std::string nm = hasNameIndex ? Scalar("SELECT name FROM form_names WHERE form_key = ?1 AND name IS NOT NULL LIMIT 1", {std::to_string(k)}) : "";
             if (nm == "\x01") nm.clear();
             const std::string n2 = Squash2(nm);
-            if (e == squash || e == squash + "location" || n2 == squash) exact.push_back(k);
+            if (e == squash || e == squash + "location" || n2 == squash || n2 == "the" + squash) exact.push_back(k);
             else if (e.find(squash) != std::string::npos || n2.find(squash) != std::string::npos) partial.push_back(k);
         }
         std::vector<int64_t> c = exact.empty() ? partial : exact;
@@ -5429,6 +5431,317 @@ struct Engine::Impl {
         a->note = "Members of " + factionEdid + " (NPC_ SNAM, winning copy)" + (placeName.empty() ? "" : "; placed = an ACHR of the NPC sits in a cell of the place (its cells by location, plus load-door interiors)") +
                   ". " + std::to_string(withTpl) + " of them have a template NPC (TPLT), " + std::to_string(lvlnTpl) + " of those a leveled NPC (LVLN) whose NPCs come from the list.";
         a->sql = "(faction shortcut)";
+        return true;
+    }
+
+    // ------------------------------------------------------------ who lives in / with, form lists, leveled list contents
+    // A bed is a placed REFR whose base is a FURN with the "Has Sleep Marker" flag (furn_mnam bit 31): beds, bedrolls,
+    // hammocks. The owner is the ref's XOWN, else the cell's XOWN (the rank limit XRNK goes with it): an NPC, or a FACT
+    // whose members (npc__snam, rank >= XRNK when set) all live there. Beds with no owner are counted, not dropped.
+    struct Bed {
+        int64_t ref, cell, base, owner;
+        bool hasRank;
+        int64_t rank;
+        std::string baseEdid;
+    };
+    std::vector<Bed> BedsInCells(const std::set<int64_t>& cells) {
+        std::vector<Bed> out;
+        if (cells.empty()) return out;
+        std::string cl;
+        for (int64_t c : cells) cl += (cl.empty() ? "" : ",") + std::to_string(c);
+        for (const auto& r : Rows("SELECT f.form_key, f.parent_key, b.form_key, coalesce(b.edid, ''), coalesce(r.xown, 0), r.xrnk, coalesce(c.xown, 0), c.xrnk "
+                                  "FROM forms f JOIN refr r ON r.form_key = f.form_key AND r.plugin_no = f.plugin_no "
+                                  "JOIN forms b ON b.form_key = r.name AND b.is_winner AND b.type = 'FURN' "
+                                  "JOIN furn u ON u.form_key = b.form_key AND u.plugin_no = b.plugin_no AND (u.mnam_active_markers & 2147483648) <> 0 "
+                                  "JOIN forms cf ON cf.form_key = f.parent_key AND cf.is_winner AND cf.type = 'CELL' "
+                                  "JOIN cell c ON c.form_key = cf.form_key AND c.plugin_no = cf.plugin_no "
+                                  "WHERE f.parent_key IN (" + cl + ") AND f.is_winner AND f.type = 'REFR' ORDER BY f.parent_key, f.form_key", {})) {
+            Bed b;
+            b.ref = _atoi64(r[0].c_str());
+            b.cell = _atoi64(r[1].c_str());
+            b.base = _atoi64(r[2].c_str());
+            b.baseEdid = r[3];
+            const int64_t ro = _atoi64(r[4].c_str()), co = _atoi64(r[6].c_str());
+            b.owner = ro ? ro : co;
+            const std::string& rk = ro ? r[5] : r[7];
+            b.hasRank = !rk.empty();
+            b.rank = rk.empty() ? 0 : _atoi64(rk.c_str());
+            out.push_back(b);
+        }
+        return out;
+    }
+    std::map<std::pair<int64_t, int64_t>, std::vector<int64_t>> factionMemberCache;
+    const std::vector<int64_t>& FactionMembers(int64_t faction, bool hasRank, int64_t minRank) {
+        const auto key = std::make_pair(faction, hasRank ? minRank : INT64_MIN);
+        auto it = factionMemberCache.find(key);
+        if (it != factionMemberCache.end()) return it->second;
+        std::vector<int64_t> v;
+        std::string sql = "SELECT DISTINCT f.form_key FROM forms f JOIN npc__snam s ON s.form_key = f.form_key AND s.plugin_no = f.plugin_no "
+                          "WHERE f.is_winner AND f.type = 'NPC_' AND s.faction = ?1";
+        if (hasRank) sql += " AND s.rank >= " + std::to_string(minRank);
+        for (const auto& r : Rows(sql + " ORDER BY f.form_key", {std::to_string(faction)})) v.push_back(_atoi64(r[0].c_str()));
+        return factionMemberCache[key] = v;
+    }
+    // rows for beds: one per bed and person; a faction owner lists the faction, then every member
+    void BedRows(const std::vector<Bed>& beds, Answer* a, int64_t exceptNpc, int64_t* nNpc, int64_t* nFaction, int64_t* nMembers, int64_t* nUnowned) {
+        std::map<int64_t, int64_t> unowned;
+        for (const auto& b : beds) {
+            const std::string bed = (b.baseEdid.empty() ? ShortForm(b.base) : b.baseEdid) + " " + ShortForm(b.ref);
+            const std::string type = b.owner ? Item(b.owner).type : "";
+            if (type == "NPC_") {
+                if (b.owner == exceptNpc) continue;
+                ++*nNpc;
+                a->table.rows.push_back({Label(b.cell), bed, "NPC", Label(b.owner)});
+            } else if (type == "FACT") {
+                ++*nFaction;
+                const auto& members = FactionMembers(b.owner, b.hasRank, b.rank);
+                const std::string fl = "faction " + Label(b.owner) + (b.hasRank ? " (rank >= " + std::to_string(b.rank) + ")" : "");
+                if (members.empty()) a->table.rows.push_back({Label(b.cell), bed, fl, "(no members)"});
+                for (int64_t m : members) {
+                    if (m == exceptNpc) continue;
+                    ++*nMembers;
+                    a->table.rows.push_back({Label(b.cell), bed, fl, Label(m)});
+                }
+            } else {
+                ++unowned[b.cell];
+                ++*nUnowned;
+            }
+        }
+        for (const auto& [cell, n] : unowned) a->table.rows.push_back({Label(cell), "unowned (" + std::to_string(n) + ")", "no owner", ""});
+    }
+
+    bool LivesQuestion(const std::string& question, int64_t offset, int64_t page, Answer* a) {
+        if (!hasPlugins) return false;
+        std::string s = Lower(question);
+        for (char& c : s)
+            if (c == '?' || c == '!' || c == ',' || c == ';' || c == '"') c = ' ';
+        std::vector<std::string> w = QWords(s);
+        size_t at = w.size();
+        for (size_t i = 0; i + 1 < w.size() && at == w.size(); ++i)
+            if (In(w[i], {"live", "lives", "living", "sleep", "sleeps", "sleeping", "resides", "reside"}) && In(w[i + 1], {"in", "at", "inside", "with"})) at = i;
+        if (at == w.size() || at == 0 || !In(w[0], {"who", "which", "what", "whom"})) return false;
+        const bool with = w[at + 1] == "with";
+        std::vector<std::string> nm(w.begin() + at + 2, w.end());
+        while (!nm.empty() && In(nm[0], {"the"})) nm.erase(nm.begin());
+        if (nm.empty()) return false;
+        const std::string name = Join(nm, " ");
+        a->table = Table{};
+        a->table.columns = {"cell", "bed", "owner", "who lives there"};
+        a->table.numeric = {false, false, false, false};
+        int64_t nNpc = 0, nFaction = 0, nMembers = 0, nUnowned = 0;
+        std::string head;
+        if (with) {
+            Resolved r = ResolveForm(name, true);
+            if (!r.ok) return false;
+            int64_t npc = 0;
+            for (const auto& row : r.rows)
+                if (Item(row.first).type == "NPC_") {
+                    npc = row.first;
+                    break;
+                }
+            if (!npc) return false;
+            // her beds: owned by her, or by a faction she belongs to (rank high enough); beds of a cell she owns
+            std::vector<std::pair<int64_t, int64_t>> factions;  // faction, rank
+            for (const auto& f : Rows("SELECT faction, rank FROM npc__snam WHERE form_key = ?1 AND plugin_no = ?2", {std::to_string(npc), std::to_string(Item(npc).plugin)}))
+                factions.push_back({_atoi64(f[0].c_str()), f[1].empty() ? 0 : _atoi64(f[1].c_str())});
+            std::string owners = std::to_string(npc);
+            for (const auto& [f, rk] : factions) owners += "," + std::to_string(f);
+            std::set<int64_t> cells;
+            for (const auto& c : Rows("SELECT DISTINCT f.parent_key, r.xown, r.xrnk FROM forms f JOIN refr r ON r.form_key = f.form_key AND r.plugin_no = f.plugin_no "
+                                      "JOIN forms b ON b.form_key = r.name AND b.is_winner AND b.type = 'FURN' "
+                                      "JOIN furn u ON u.form_key = b.form_key AND u.plugin_no = b.plugin_no AND (u.mnam_active_markers & 2147483648) <> 0 "
+                                      "WHERE f.is_winner AND f.type = 'REFR' AND r.xown IN (" + owners + ")", {})) {
+                const int64_t own = _atoi64(c[1].c_str());
+                bool mine = own == npc;
+                for (const auto& [f, rk] : factions)
+                    if (own == f && (c[2].empty() || rk >= _atoi64(c[2].c_str()))) mine = true;
+                if (mine) cells.insert(_atoi64(c[0].c_str()));
+            }
+            for (const auto& c : Rows("SELECT f.form_key FROM forms f JOIN cell c ON c.form_key = f.form_key AND c.plugin_no = f.plugin_no WHERE f.is_winner AND f.type = 'CELL' AND c.xown IN (" + owners + ")", {}))
+                cells.insert(_atoi64(c[0].c_str()));
+            // a faction's beds are many (every inn of the innkeepers): keep the cells where this NPC is placed, when there are any
+            std::set<int64_t> placedCells;
+            for (const auto& c : Rows("SELECT DISTINCT f.parent_key FROM forms f JOIN achr r ON r.form_key = f.form_key AND r.plugin_no = f.plugin_no WHERE f.is_winner AND f.type = 'ACHR' AND r.name = ?1", {std::to_string(npc)}))
+                if (!c[0].empty()) placedCells.insert(_atoi64(c[0].c_str()));
+            std::set<int64_t> both;
+            for (int64_t c : cells)
+                if (placedCells.count(c)) both.insert(c);
+            const bool narrowed = !both.empty() && both.size() < cells.size();
+            if (!both.empty()) cells = both;
+            if (cells.empty()) {
+                a->kind = Answer::Kind::Info;
+                a->message = Label(npc) + " owns no bed (nor belongs to a faction that owns one), so nobody is found to live with them.";
+                return true;
+            }
+            BedRows(BedsInCells(cells), a, npc, &nNpc, &nFaction, &nMembers, &nUnowned);
+            head = "Who lives with " + Label(npc) + ": " + std::to_string(cells.size()) + " cell(s) hold their beds" + (narrowed ? " (only the cells where they are placed)" : "");
+        } else {
+            std::set<int64_t> cells;
+            std::string where;
+            std::vector<int64_t> places = FindPlaces(name);
+            if (!places.empty()) {
+                if (places.size() > 1) {
+                    int pick = forcedPick;
+                    if (pick < 0 || pick >= static_cast<int>(places.size())) {
+                        a->kind = Answer::Kind::Ask;
+                        a->message = std::to_string(places.size()) + " locations match \"" + name + "\". Which one?";
+                        for (size_t i = 0; i < places.size() && i < 12; ++i) {
+                            a->choices.push_back(Label(places[i]));
+                            Interpretation in;
+                            in.family = "x_field";
+                            in.slots.push_back({"q", "text", question, static_cast<int>(i)});
+                            in.score = 1.0;
+                            a->choiceInterps.push_back(in);
+                        }
+                        return true;
+                    }
+                    places = {places[static_cast<size_t>(pick)]};
+                }
+                for (const auto& c : CellsOfPlace(places[0], nullptr, nullptr)) cells.insert(c.key);
+                where = Label(places[0]);
+            } else {
+                for (int64_t k : FormsNamed(name, "CELL")) cells.insert(k);
+                where = name;
+            }
+            if (cells.empty()) return false;
+            BedRows(BedsInCells(cells), a, 0, &nNpc, &nFaction, &nMembers, &nUnowned);
+            head = "Who lives in " + where + ": " + std::to_string(cells.size()) + " cell(s)";
+        }
+        head += "; beds owned by an NPC " + std::to_string(nNpc) + ", by a faction " + std::to_string(nFaction) + " (" + std::to_string(nMembers) + " member rows), unowned " + std::to_string(nUnowned);
+        FinishRows(a, question, offset, page, head);
+        a->note = "A bed is a placed ref whose base furniture has the Sleep Marker flag (so bedrolls and hammocks count). The owner is the ref's own, else the cell's; a faction owner lists every member "
+                  "(rank >= the ref's minimum rank when set).";
+        a->sql = "(who lives)";
+        return true;
+    }
+
+    // ---- form lists
+    bool PickOne(std::vector<int64_t>* keys, const std::string& question, const std::string& name, Answer* a) {
+        if (keys->size() <= 1) return true;
+        const int pick = forcedPick;
+        if (pick >= 0 && pick < static_cast<int>(keys->size())) {
+            *keys = {(*keys)[static_cast<size_t>(pick)]};
+            return true;
+        }
+        a->kind = Answer::Kind::Ask;
+        a->message = std::to_string(keys->size()) + " records match \"" + name + "\". Which one?";
+        for (size_t i = 0; i < keys->size() && i < 12; ++i) {
+            a->choices.push_back(Label((*keys)[i]));
+            Interpretation in;
+            in.family = "x_field";
+            in.slots.push_back({"q", "text", question, static_cast<int>(i)});
+            in.score = 1.0;
+            a->choiceInterps.push_back(in);
+        }
+        return false;
+    }
+    bool FormListQuestion(const std::string& question, int64_t offset, int64_t page, Answer* a) {
+        if (!hasPlugins || Scalar("SELECT 1 FROM st_tables WHERE table_name = 'flst_lnam'", {}).empty()) return false;
+        std::string s = Lower(question);
+        for (char& c : s)
+            if (c == '?' || c == '!' || c == ',' || c == ';' || c == '"') c = ' ';
+        std::vector<std::string> w = QWords(s);
+        size_t at = w.size(), len = 0;
+        for (size_t i = 0; i < w.size() && at == w.size(); ++i) {
+            if (w[i] == "formlist" || w[i] == "formlists") at = i, len = 1;
+            else if (w[i] == "form" && i + 1 < w.size() && Singular(w[i + 1]) == "list") at = i, len = 2;
+        }
+        if (at == w.size()) return false;
+        std::vector<std::string> nm(w.begin() + at + len, w.end());
+        while (!nm.empty() && In(nm.back(), {"have", "has", "contain", "contains", "hold", "holds", "include", "includes"})) nm.pop_back();
+        while (!nm.empty() && In(nm[0], {"the", "named", "called"})) nm.erase(nm.begin());
+        if (nm.empty()) return false;
+        const std::string name = Join(nm, " ");
+        std::vector<int64_t> keys = FormsNamed(name, "FLST");
+        if (keys.empty()) return false;
+        if (!PickOne(&keys, question, name, a)) return true;
+        const int64_t list = keys[0];
+        a->table = Table{};
+        a->table.columns = {"#", "entry", "type"};
+        a->table.numeric = {true, false, false};
+        int64_t nForms = 0, nNested = 0, idx = 0;
+        for (const auto& r : Rows("SELECT lnam FROM flst_lnam WHERE form_key = ?1 AND plugin_no = ?2 ORDER BY idx", {std::to_string(list), std::to_string(Item(list).plugin)})) {
+            if (r[0].empty() || r[0] == "0") continue;
+            const int64_t e = _atoi64(r[0].c_str());
+            const std::string t = Item(e).type;
+            if (t == "FLST") ++nNested;
+            else ++nForms;
+            a->table.rows.push_back({std::to_string(++idx), Label(e), t.empty() ? "(missing)" : t + (t == "FLST" ? " (nested list, not expanded)" : "")});
+        }
+        FinishRows(a, question, offset, page,
+                   std::to_string(a->table.rows.size()) + " entries in form list " + Label(list) + ": " + std::to_string(nForms) + " forms, " + std::to_string(nNested) + " nested form lists");
+        a->sql = "(form list)";
+        return true;
+    }
+
+    // ---- leveled list contents (LVLI items, LVLN NPCs, LVSP spells)
+    bool LeveledListQuestion(const std::string& question, int64_t offset, int64_t page, Answer* a) {
+        if (!hasPlugins) return false;
+        std::string s = Lower(question);
+        for (char& c : s)
+            if (c == '?' || c == '!' || c == ',' || c == ';' || c == '"') c = ' ';
+        int64_t level = -1;
+        std::smatch m;
+        static const std::regex lvRe("\\b(?:at\\s+)?(?:the\\s+)?(?:player\\s+)?level\\s+(\\d+)\\b");
+        if (std::regex_search(s, m, lvRe)) {
+            level = std::min(1000, atoi(m[1].str().c_str()));
+            s = m.prefix().str() + " " + m.suffix().str();
+        }
+        std::vector<std::string> w = QWords(s);
+        size_t at = w.size();
+        for (size_t i = 0; i < w.size() && at == w.size(); ++i) {
+            if ((w[i] == "leveled" || w[i] == "levelled" || w[i] == "level") && i + 1 < w.size() && Singular(w[i + 1]) == "list") at = i + 2;
+            else if (In(w[i], {"lvli", "lvln", "lvsp"})) at = i + 1;
+        }
+        if (at >= w.size()) return false;
+        std::vector<std::string> nm(w.begin() + at, w.end());
+        while (!nm.empty() && In(nm[0], {"the", "named", "called", "of"})) nm.erase(nm.begin());
+        while (!nm.empty() && In(nm.back(), {"return", "returns", "give", "gives", "contain", "contains", "drop", "drops", "yield", "yields", "have", "has", "hold", "holds"})) nm.pop_back();
+        if (nm.empty()) return false;
+        const std::string name = Join(nm, " ");
+        std::vector<int64_t> keys;
+        for (const auto& r : Rows("SELECT DISTINCT form_key FROM forms WHERE is_winner AND type IN ('LVLI', 'LVLN', 'LVSP') AND edid = ?1 COLLATE NOCASE", {name})) keys.push_back(_atoi64(r[0].c_str()));
+        if (keys.empty())
+            for (const auto& r : Rows("SELECT DISTINCT form_key FROM forms WHERE is_winner AND type IN ('LVLI', 'LVLN', 'LVSP') AND edid LIKE '%' || ?1 || '%' ORDER BY edid LIMIT 50", {name})) keys.push_back(_atoi64(r[0].c_str()));
+        if (keys.empty()) return false;
+        if (!PickOne(&keys, question, name, a)) return true;
+        const int64_t list = keys[0];
+        lvFilter = nullptr;
+        lvMemo.clear();
+        lvBusy.clear();
+        std::vector<Reach> reach = LvRel(list, 1, level, 0, 0);
+        std::map<int64_t, std::vector<const Reach*>> byItem;
+        std::vector<int64_t> order;
+        for (const auto& r : reach) {
+            if (r.chance <= 0) continue;
+            if (!byItem.count(r.item)) order.push_back(r.item);
+            byItem[r.item].push_back(&r);
+        }
+        a->table = Table{};
+        a->table.columns = {"item", "count", "from level", "chance", "via"};
+        a->table.numeric = {false, true, true, true, false};
+        constexpr size_t kMaxPaths = 20;
+        for (int64_t item : order) {
+            auto ps = byItem[item];
+            double total = 0, expected = 0;
+            for (const auto* r : ps) total += r->chance, expected += r->chance * r->qty;
+            const size_t all = ps.size();
+            if (ps.size() > kMaxPaths) {
+                std::partial_sort(ps.begin(), ps.begin() + kMaxPaths, ps.end(), [](const Reach* x, const Reach* y) { return x->chance > y->chance; });
+                ps.resize(kMaxPaths);
+            }
+            std::stable_sort(ps.begin(), ps.end(), [](const Reach* x, const Reach* y) { return x->level < y->level; });
+            const std::string label = Label(item);
+            for (const auto* r : ps) a->table.rows.push_back({label, Num(r->qty), std::to_string(r->level), Pct(r->chance), PathText(*r)});
+            if (all > ps.size()) a->table.rows.push_back({label, "", "", "", "... and " + std::to_string(all - ps.size()) + " more paths (all counted in the total)"});
+            if (all > 1) a->table.rows.push_back({label, "~" + Num(expected), "", Pct(total), "total of " + std::to_string(all) + " paths"});
+        }
+        const std::string typeName = Item(list).type == "LVLN" ? "NPCs" : Item(list).type == "LVSP" ? "spells" : "items";
+        FinishRows(a, question, offset, page,
+                   std::to_string(order.size()) + " " + typeName + " can come from " + Label(list) + (level >= 0 ? " (chances at player level " + std::to_string(level) + ")" : " (every level; each line says from which level)"));
+        a->note = "Every entry of every nested list is followed: each line is one path with the player level it first appears at and its chance there (chance none, flags, N rolls); the chances of one item are added "
+                  "(across rolls the sum is the expected count and can pass 100%). Say \"at level N\" for the chances at that player level.";
+        a->sql = "(leveled list)";
         return true;
     }
 
