@@ -7089,6 +7089,7 @@ void TestSyncThenRebuild(const std::wstring& patterns) {
 #include "test_eslify2.inc"
 #include "test_eslify3.inc"
 #include "test_nav_geometry.inc"
+#include "test_nav_finalize.inc"
 
 }  // namespace
 
@@ -7292,6 +7293,7 @@ int wmain(int argc, wchar_t** argv) {
     RunDuplicateNameTests();
     RunCycleTests();
     navgeom_tests::RunNavGeometryTests();
+    navfin_tests::RunNavFinalizeTests();
     RemoveTestTemp();
     printf("%d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;

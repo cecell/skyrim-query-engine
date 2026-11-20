@@ -176,6 +176,7 @@ if(SKQE_EDIT)
     add_custom_target(skqe_edit_data ALL DEPENDS ${SKQE_EDIT_DATA})
 
     add_executable(skqeedit_tests tests/test_edit.cpp)
+    target_compile_options(skqeedit_tests PRIVATE /bigobj)  # one translation unit holds every test
     target_link_libraries(skqeedit_tests PRIVATE skqe_edit)
     add_test(NAME edit COMMAND skqeedit_tests ${CMAKE_CURRENT_SOURCE_DIR}/data)
 endif()
