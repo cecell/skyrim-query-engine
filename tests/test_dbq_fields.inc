@@ -102,6 +102,8 @@ inline void Run() {
     lists.add(Lvli(kLCyc, "LCyc", 0, 4, {Lvlo(1, kLCyc2, 1), Lvlo(1, kDagger, 1)}));
     lists.add(Lvli(kLCyc2, "LCyc2", 0, 4, {Lvlo(1, kLCyc, 1), Lvlo(1, kSword, 1)}));
     skyrim.add(Group("LVLI", 0, lists));
+    skyrim.add(Group("ALCH", 0, Rec("ALCH", 0x830, Sub("EDID", Zstring("TestPotion")).add(Sub("DATA", Bytes().f32(0.5f)))
+                                                       .add(Sub("EFID", Bytes().u32(kAxe))).add(Sub("EFIT", Bytes().f32(25.0f).u32(0).u32(10))))));
     skyrim.add(Group("FACT", 0, Rec("FACT", 0x820, Sub("EDID", Zstring("TestGuildFaction")))));
     // a female Skyrim.esm NPC with a sword: Mod.esp overrides it
     skyrim.add(Group("NPC_", 0, Npc(0xA00, "SkFemaleSword", true, {Cnto(kSword, 1)})));
@@ -295,6 +297,32 @@ inline void Run() {
     CHECK(a.table.rows.size() == 1 && a.table.rows[0][0].find("GuildMember") != std::string::npos);
     a = ask("female npcs in the Guild faction");
     CHECK(a.kind != Answer::Kind::Rows || a.table.rows.empty() || a.resolved.find("0 ") == 0);
+
+    // ---- shared column words resolved by the record type: damage, weight, value (WEAP, ALCH...)
+    a = ask("weapons with damage over 7");
+    CHECK(a.table.rows.size() == 2);  // Mace 9, Axe 8
+    a = ask("top 2 weapons by damage");
+    CHECK(a.table.rows.size() == 2 && a.table.rows[0][0].find("W3Mace") != std::string::npos && a.table.rows[0][2] == "9");
+    a = ask("W3Mace's damage");
+    CHECK(a.table.rows.size() == 1 && a.table.rows[0][2] == "9");
+    a = ask("weapons with weight under 10");
+    CHECK(a.table.rows.size() == 5);
+    a = ask("weapons that weigh more than 8.5");  // decimals; "weigh" is a synonym
+    CHECK(a.table.rows.size() == 5);
+    a = ask("weapons with weight above 9.5");
+    CHECK(a.table.rows.size() == 0);
+    a = ask("weapons with value 25");  // a bare number = equal
+    CHECK(a.table.rows.size() == 5);
+    a = ask("alch with weight under 0.6");  // the ALCH weight is its own column (DATA)
+    CHECK(a.table.rows.size() == 1 && a.table.rows[0][2] == "0.5");
+    // effects: the entries with their magnitude, area, duration; and a name filter
+    a = ask("TestPotion's effects");
+    CHECK(a.table.rows.size() == 1 && a.table.rows[0][5] == "directly (magnitude 25, area 0, duration 10)");
+    a = ask("alch with a w4axe effect");
+    CHECK(a.countValue == 1);
+    // the word of a taught column in a type where it has no meaning is refused, not guessed
+    a = ask("npcs with damage over 5");
+    CHECK(a.kind != Answer::Kind::Rows || a.table.rows.empty());
 
     // paging an x_field answer through Run
     a = ask("how many female npcs from Mod.esp have a weapon in their inventory");

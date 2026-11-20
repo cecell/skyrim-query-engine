@@ -15,6 +15,7 @@
 #include <regex>
 #include <set>
 #include <sstream>
+#include <tuple>
 
 #include "data_files.h"
 #include "pattern_value.h"
@@ -3207,6 +3208,7 @@ struct Engine::Impl {
     struct FieldTable {
         std::string table, entryCol, qtyCol;
         std::vector<std::string> extra;  // the entry's other int columns (a faction's rank)
+        std::string sibling;             // an effect's EFIT table: magnitude, area, duration of the same idx
     };
     std::map<std::string, std::pair<bool, FieldTable>> fieldTableCache;
     bool FieldTableFor(const std::string& type, const std::string& code, FieldTable* out) {
@@ -3224,6 +3226,8 @@ struct Engine::Impl {
                     else if (c[1] == "int" && c[0] != "idx") ft.extra.push_back(c[0]);
                 }
                 ok = !ft.entryCol.empty();
+                if (ok && EndsWith(ft.table, "_efid") && !Scalar("SELECT 1 FROM st_tables WHERE table_name = ?1", {ft.table.substr(0, ft.table.size() - 5) + "_efit"}).empty())
+                    ft.sibling = ft.table.substr(0, ft.table.size() - 5) + "_efit";
             }
             it = fieldTableCache.insert({key, {ok, ft}}).first;
         }
@@ -3295,39 +3299,63 @@ struct Engine::Impl {
     // level >= 0: chances at that player level. level < 0 (the default): every entry of every list is reached;
     // an entry's chance is worked at the player level where it first appears (pathLevel = the highest LVLO
     // level on the way down, including its own), where the list keeps it (flag 1 / use all / top level).
-    void LvExpand(int64_t list, double chance, double qty, int64_t rolls, int64_t level, int64_t pathLevel, std::vector<int64_t>& path,
-                  std::vector<Reach>* out) {
-        if (path.size() >= 12 || std::find(path.begin(), path.end(), list) != path.end()) return;
+    // The expansion of one list, relative to reaching it (chance 1, quantity 1), memoized by (list, rolls, level,
+    // pathLevel): a list reached from many places is walked once. A list already being walked is a cycle: cut.
+    typedef std::tuple<int64_t, int64_t, int64_t, int64_t> LvKey;
+    std::map<LvKey, std::vector<Reach>> lvMemo;
+    std::set<LvKey> lvBusy;
+    struct ItemFilter;
+    const ItemFilter* lvFilter = nullptr;  // the question's item filter: leaves that don't match are not kept (memo is per question)
+    const std::vector<Reach>& LvRel(int64_t list, int64_t rolls, int64_t level, int64_t pathLevel, int depth) {
+        static const std::vector<Reach> kNone;
+        const LvKey key{list, rolls, level, pathLevel};
+        auto memo = lvMemo.find(key);
+        if (memo != lvMemo.end()) return memo->second;
+        if (depth >= 12 || lvBusy.count(key)) return kNone;
         const LvList L = LvLoad(list);  // a copy: the cache may grow below
-        if (!L.ok) return;
-        const bool allLevels = (L.flags & 1) != 0, each = (L.flags & 2) != 0, useAll = (L.flags & 4) != 0;
-        auto keptAt = [&](int64_t pl) {
-            std::vector<size_t> kept;
-            int64_t top = -1;
-            for (const auto& e : L.entries)
-                if (e.level <= pl) top = std::max(top, e.level);
-            for (size_t i = 0; i < L.entries.size(); ++i)
-                if (L.entries[i].level <= pl && (allLevels || useAll || L.entries[i].level == top)) kept.push_back(i);
-            return kept;
-        };
-        std::vector<size_t> fixedKept;
-        if (level >= 0) fixedKept = keptAt(level);
-        path.push_back(list);
-        for (size_t i = 0; i < L.entries.size(); ++i) {
-            const LvEntry& e = L.entries[i];
-            std::vector<size_t> kept = level >= 0 ? fixedKept : keptAt(std::max(pathLevel, e.level));
-            if (std::find(kept.begin(), kept.end(), i) == kept.end()) continue;
-            const double w = useAll ? 1.0 : 1.0 / static_cast<double>(kept.size());
-            const double p = (1.0 - L.none / 100.0) * w;
-            const double step = 1.0 - std::pow(1.0 - p, static_cast<double>(std::max<int64_t>(1, rolls)));
-            if (step <= 0) continue;
-            const int64_t pl = std::max(pathLevel, e.level);
-            if (Item(e.ref).type == "LVLI")
-                LvExpand(e.ref, chance * step, qty * (each ? 1.0 : static_cast<double>(e.count)), each ? e.count : 1, level, pl, path, out);
-            else
-                out->push_back({e.ref, chance * step, qty * static_cast<double>(e.count), pl, path});
+        std::vector<Reach> out;
+        if (L.ok) {
+            lvBusy.insert(key);
+            const bool allLevels = (L.flags & 1) != 0, each = (L.flags & 2) != 0, useAll = (L.flags & 4) != 0;
+            auto keptAt = [&](int64_t pl) {
+                std::vector<size_t> kept;
+                int64_t top = -1;
+                for (const auto& e : L.entries)
+                    if (e.level <= pl) top = std::max(top, e.level);
+                for (size_t i = 0; i < L.entries.size(); ++i)
+                    if (L.entries[i].level <= pl && (allLevels || useAll || L.entries[i].level == top)) kept.push_back(i);
+                return kept;
+            };
+            std::map<int64_t, std::vector<size_t>> keptByLevel;  // the kept entries at each player level asked about
+            for (size_t i = 0; i < L.entries.size(); ++i) {
+                const LvEntry& e = L.entries[i];
+                const int64_t at = level >= 0 ? level : std::max(pathLevel, e.level);
+                auto kb = keptByLevel.find(at);
+                if (kb == keptByLevel.end()) kb = keptByLevel.insert({at, keptAt(at)}).first;
+                const std::vector<size_t>& kept = kb->second;
+                if (std::find(kept.begin(), kept.end(), i) == kept.end()) continue;
+                const double w = useAll ? 1.0 : 1.0 / static_cast<double>(kept.size());
+                const double p = (1.0 - L.none / 100.0) * w;
+                const double step = 1.0 - std::pow(1.0 - p, static_cast<double>(std::max<int64_t>(1, rolls)));
+                if (step <= 0) continue;
+                const int64_t pl = std::max(pathLevel, e.level);
+                if (Item(e.ref).type == "LVLI") {
+                    const double qf = each ? 1.0 : static_cast<double>(e.count);
+                    const std::vector<Reach>& sub = LvRel(e.ref, each ? e.count : 1, level, pl, depth + 1);
+                    for (const auto& r : sub) {
+                        Reach x{r.item, step * r.chance, qf * r.qty, r.level, {}};
+                        x.path.reserve(r.path.size() + 1);
+                        x.path.push_back(list);
+                        x.path.insert(x.path.end(), r.path.begin(), r.path.end());
+                        out.push_back(std::move(x));
+                    }
+                } else if (!lvFilter || ItemMatches(*lvFilter, e.ref)) {
+                    out.push_back({e.ref, step, static_cast<double>(e.count), pl, {list}});
+                }
+            }
+            lvBusy.erase(key);
         }
-        path.pop_back();
+        return lvMemo.insert({key, std::move(out)}).first->second;
     }
 
     struct ItemFilter {
@@ -3406,31 +3434,44 @@ struct Engine::Impl {
     struct ItemAgg {
         double direct = 0;
         bool isDirect = false;
-        std::vector<Reach> paths;  // the leveled-list paths (chance, quantity per hit, from level, lists)
+        std::vector<const Reach*> paths;  // the leveled-list paths (chance, quantity per hit, from level, lists); owned by filtCache
         std::string extra;         // a direct entry's other columns ("rank 1")
     };
+    std::map<std::tuple<int64_t, int64_t, int64_t>, std::vector<Reach>> filtCache;
     std::map<int64_t, ItemAgg> RecordItems(const FieldTable& ft, int64_t key, int64_t plugin, int64_t level, const ItemFilter& filter) {
         std::map<int64_t, ItemAgg> agg;
         std::string extraCols;
         for (const auto& x : ft.extra) extraCols += ", \"" + x + "\"";
         std::string sql = "SELECT \"" + ft.entryCol + "\", " + (ft.qtyCol.empty() ? "1" : "\"" + ft.qtyCol + "\"") + extraCols + " FROM \"" + ft.table +
                           "\" WHERE form_key = ?1 AND plugin_no = ?2 ORDER BY idx";
+        std::map<std::string, std::string> efit;  // idx -> "magnitude 25, area 0, duration 30"
+        if (!ft.sibling.empty()) {
+            sql = ReplaceAll(sql, " FROM ", ", idx FROM ");
+            for (const auto& r : Rows("SELECT idx, magnitude, area, duration FROM \"" + ft.sibling + "\" WHERE form_key = ?1 AND plugin_no = ?2", {std::to_string(key), std::to_string(plugin)}))
+                efit[r[0]] = "magnitude " + Num(atof(r[1].c_str())) + ", area " + r[2] + ", duration " + r[3];
+        }
         for (const auto& e : Rows(sql, {std::to_string(key), std::to_string(plugin)})) {
             if (e[0].empty() || e[0] == "0") continue;
             const int64_t item = _atoi64(e[0].c_str());
             const int64_t cnt = e[1].empty() ? 1 : _atoi64(e[1].c_str());
             if (Item(item).type == "LVLI") {
-                std::vector<Reach> reach;
-                std::vector<int64_t> path;
-                LvExpand(item, 1.0, 1.0, std::max<int64_t>(1, cnt), level, 0, path, &reach);
-                for (const auto& r : reach)
-                    if (r.chance > 0 && ItemMatches(filter, r.item)) agg[r.item].paths.push_back(r);
+                const auto ck = std::make_tuple(item, std::max<int64_t>(1, cnt), level);
+                const std::vector<Reach>& rel = LvRel(item, std::max<int64_t>(1, cnt), level, 0, 0);
+                auto fk = filtCache.find(ck);  // the paths that match the question's item, once per list
+                if (fk == filtCache.end()) {
+                    std::vector<Reach> kept;
+                    for (const auto& r : rel)
+                        if (r.chance > 0 && ItemMatches(filter, r.item)) kept.push_back(r);
+                    fk = filtCache.insert({ck, std::move(kept)}).first;
+                }
+                for (const auto& r : fk->second) agg[r.item].paths.push_back(&r);
             } else if (ItemMatches(filter, item)) {
                 auto& a = agg[item];
                 a.isDirect = true;
                 a.direct += static_cast<double>(cnt);
                 for (size_t i = 0; i < ft.extra.size() && i + 2 < e.size(); ++i)
                     if (!e[i + 2].empty()) a.extra += (a.extra.empty() ? "" : ", ") + ft.extra[i] + " " + e[i + 2];
+                if (!ft.sibling.empty() && efit.count(e.back())) a.extra += (a.extra.empty() ? "" : ", ") + efit[e.back()];
             }
         }
         return agg;
@@ -3440,7 +3481,7 @@ struct Engine::Impl {
     // 100% and is shown as it is.
     static double Total(const ItemAgg& a) {
         double t = a.isDirect ? 1.0 : 0.0;
-        for (const auto& p : a.paths) t += p.chance;
+        for (const auto* p : a.paths) t += p->chance;
         return t;
     }
     std::string PathText(const Reach& r) {
@@ -3469,9 +3510,13 @@ struct Engine::Impl {
     }
 
     // Answers a question that uses a field word. False: it isn't one (the normal matcher takes it).
-    bool FieldQuestion(const std::string& question, int64_t offset, int64_t page, Answer* a) {
+    bool FieldOnce(const std::string& question, int64_t offset, int64_t page, Answer* a, size_t pick, size_t* total) {
         if (fieldWords.empty() || !hasPlugins) return false;
         itemMatchCache.clear();
+        filtCache.clear();
+        lvMemo.clear();
+        lvBusy.clear();
+        lvFilter = nullptr;
         std::string s = Lower(question);
         for (char& c : s)
             if (c == '?' || c == '!' || c == ',' || c == ';' || c == '"') c = ' ';
@@ -3491,24 +3536,34 @@ struct Engine::Impl {
         }
         std::vector<std::string> w = QWords(s);
         // the field word
-        size_t fi = w.size(), flen = 0;
-        std::string code;
-        for (size_t i = 0; i < w.size() && fi == w.size(); ++i)
+        struct Match {
+            size_t fi, flen;
+            std::string code;
+        };
+        std::vector<Match> matches;  // every word that names a child-table field, tried one after the other
+        for (size_t i = 0; i < w.size(); ++i) {
+            size_t bestLen = 0;
+            std::string bestCode;
             for (const auto& [key, cs] : fieldWords) {
                 std::string childCode;
                 for (const auto& c : cs)
                     if (IsChildCode(c)) childCode = c;  // column words: ColumnQuestion
                 if (childCode.empty()) continue;
                 std::vector<std::string> kw = SplitWs(key);
-                if (kw.empty() || i + kw.size() > w.size()) continue;
+                if (kw.empty() || i + kw.size() > w.size() || kw.size() <= bestLen) continue;
                 bool ok = true;
                 for (size_t j = 0; j < kw.size() && ok; ++j) ok = Singular(w[i + j]) == kw[j];
-                if (ok) {
-                    fi = i, flen = kw.size(), code = childCode;
-                    break;
-                }
+                if (ok) bestLen = kw.size(), bestCode = childCode;
             }
-        if (fi == w.size()) return false;
+            if (bestLen) {
+                matches.push_back({i, bestLen, bestCode});
+                i += bestLen - 1;
+            }
+        }
+        *total = matches.size();
+        if (pick >= matches.size()) return false;
+        const size_t fi = matches[pick].fi, flen = matches[pick].flen;
+        const std::string code = matches[pick].code;
         static const std::initializer_list<const char*> stopWords = {
             "in", "of", "the", "are", "is", "what", "whats", "what's", "how", "many", "much", "show", "list", "do", "does", "count", "total",
             "number", "there", "a", "an", "inside", "within", "for", "on", "me", "tell", "give", "and", "at", "from", "has", "have", "all", "any", "some"};
@@ -3527,8 +3582,8 @@ struct Engine::Impl {
             for (size_t i = fi + flen + 1; i < w.size(); ++i)
                 if (!(o.empty() && w[i] == "the")) o.push_back(w[i]);
             owner = Join(o, " ");
-        } else if (!In(prev, {"their", "its", "his", "her", "the"})) {
-            return false;
+        } else if (!In(prev, {"their", "its", "his", "her", "the"}) && code == "KWDA") {
+            return false;  // "weapons with keyword X" stays with the question families
         }
         auto stripArticles = [](std::vector<std::string> v) {
             v.erase(std::remove_if(v.begin(), v.end(), [](const std::string& t) { return In(t, {"a", "an", "any", "some", "the", "of", "all"}); }), v.end());
@@ -3646,6 +3701,8 @@ struct Engine::Impl {
         }
 
         // run
+        lvFilter = &filter;
+        const int64_t dbgT0 = NowMs();
         a->table = Table{};
         a->table.columns = {"record", "item", sumMode ? "count" : "in field", "from level", "chance", "via"};
         a->table.numeric = {false, false, true, true, true, false};
@@ -3666,18 +3723,26 @@ struct Engine::Impl {
                 double expected = 0;
                 sumDirect += ia.direct;
                 if (ia.isDirect) a->table.rows.push_back({rec, itm, Num(ia.direct), "", "100%", "directly" + (ia.extra.empty() ? "" : " (" + ia.extra + ")")});
-                std::vector<Reach> ps = ia.paths;
-                std::stable_sort(ps.begin(), ps.end(), [](const Reach& x, const Reach& y) { return x.level < y.level; });
-                for (const auto& r : ps) {
-                    expected += r.chance * r.qty;
-                    a->table.rows.push_back({rec, itm, Num(r.qty), std::to_string(r.level), Pct(r.chance), PathText(r)});
+                // every path counts in the sum; at most kMaxPaths of them are listed (the likeliest), the rest are counted
+                constexpr size_t kMaxPaths = 20;
+                for (const auto* r : ia.paths) expected += r->chance * r->qty;
+                std::vector<const Reach*> ps = ia.paths;
+                if (ps.size() > kMaxPaths) {
+                    std::partial_sort(ps.begin(), ps.begin() + kMaxPaths, ps.end(), [](const Reach* x, const Reach* y) { return x->chance > y->chance; });
+                    ps.resize(kMaxPaths);
                 }
+                std::stable_sort(ps.begin(), ps.end(), [](const Reach* x, const Reach* y) { return x->level < y->level; });
+                for (const auto* r : ps) a->table.rows.push_back({rec, itm, Num(r->qty), std::to_string(r->level), Pct(r->chance), PathText(*r)});
+                if (ia.paths.size() > ps.size())
+                    a->table.rows.push_back({rec, itm, "", "", "", "... and " + std::to_string(ia.paths.size() - ps.size()) + " more paths (all counted in the total)"});
                 sumExpected += expected;
                 const size_t sources = ia.paths.size() + (ia.isDirect ? 1 : 0);
                 if (sources > 1)
                     a->table.rows.push_back({rec, itm, "~" + Num(ia.direct + expected), "", Pct(Total(ia)), "total of " + std::to_string(sources) + " sources"});
             }
         }
+        if (GetEnvironmentVariableW(L"SKQE_DBQ_DEBUG", nullptr, 0))
+            fprintf(stderr, "field question: %zu subjects, loop %lld ms, items %zu, lists cached %zu, rows %zu\n", subjects.size(), static_cast<long long>(NowMs() - dbgT0), itemCache.size(), lvMemo.size(), a->table.rows.size());
         const std::string levelText = level >= 0 ? " (chances at player level " + std::to_string(level) + ")" : " (every level; each line says from which level)";
         a->kind = Answer::Kind::Rows;
         a->unit = "entries";
@@ -3698,7 +3763,7 @@ struct Engine::Impl {
         } else {
             a->countValue = qualify;
             std::string what = filter.any ? "something" : "a " + itemLabel;
-            a->resolved = std::to_string(qualify) + " of " + std::to_string(subjects.size()) + " " + headSubject + scopeText + " have " + what + " in their " +
+            a->resolved = std::to_string(qualify) + " of " + std::to_string(subjects.size()) + " " + headSubject + scopeText + " have " + what + (code == "CNTO" ? " in their " : " ") +
                           field + levelText + ": " + std::to_string(direct) + " directly, " + std::to_string(viaOnly) + " only through leveled lists";
         }
         a->total = static_cast<int64_t>(a->table.rows.size());
@@ -3923,7 +3988,7 @@ struct Engine::Impl {
         return "";
     }
 
-    bool ColumnQuestion(const std::string& question, int64_t offset, int64_t page, Answer* a) {
+    bool ColumnOnce(const std::string& question, int64_t offset, int64_t page, Answer* a, size_t pick, size_t* total) {
         if (!hasPlugins) return false;
         std::string s = Lower(question);
         for (char& c : s)
@@ -3939,13 +4004,18 @@ struct Engine::Impl {
         for (char& c : s)
             if (c == '-') c = ' ';
         std::vector<std::string> w = QWords(s);
-        // the word: the earliest, the longest; its column codes
-        size_t fi = w.size(), flen = 0;
-        std::vector<std::string> codes;
-        for (size_t i = 0; i < w.size() && fi == w.size(); ++i)
+        // every word of the question that names a column (the longest at each place), tried one after the other
+        struct Match {
+            size_t fi, flen;
+            std::vector<std::string> codes;
+        };
+        std::vector<Match> matches;
+        for (size_t i = 0; i < w.size(); ++i) {
+            size_t bestLen = 0;
+            std::vector<std::string> bestCodes;
             for (const auto& [key, cs] : fieldWords) {
                 std::vector<std::string> kw = SplitWs(key);
-                if (kw.empty() || i + kw.size() > w.size() || kw.size() <= flen) continue;
+                if (kw.empty() || i + kw.size() > w.size() || kw.size() <= bestLen) continue;
                 bool ok = true;
                 for (size_t j = 0; j < kw.size() && ok; ++j) ok = Singular(w[i + j]) == kw[j];
                 if (!ok) continue;
@@ -3953,9 +4023,17 @@ struct Engine::Impl {
                 for (const auto& c : cs)
                     if (!IsChildCode(c) && !TypesForCode(c).empty()) cc.push_back(c);
                 if (cc.empty()) continue;
-                codes = cc, flen = kw.size(), fi = i;
+                bestCodes = cc, bestLen = kw.size();
             }
-        if (flen == 0) return false;
+            if (bestLen) {
+                matches.push_back({i, bestLen, bestCodes});
+                i += bestLen - 1;
+            }
+        }
+        *total = matches.size();
+        if (pick >= matches.size()) return false;
+        const size_t fi = matches[pick].fi, flen = matches[pick].flen;
+        const std::vector<std::string> codes = matches[pick].codes;
         const std::string phrase = Join(std::vector<std::string>(w.begin() + fi, w.begin() + fi + flen), " ");
         static const std::initializer_list<const char*> stops = {
             "how", "many", "number", "of", "count", "list", "show", "me", "which", "what", "whats", "what's", "all", "the", "give", "tell", "total", "are", "there", "is",
@@ -4077,7 +4155,7 @@ struct Engine::Impl {
             // what the question asks of the value
             enum class Op { None, Cmp, Rank, Form, Enum, Bit } op = Op::None;
             std::string cmp;
-            int64_t num = 0;
+            double num = 0;
             std::string valuePhrase;
             const bool numeric = !first.array || first.idx >= 0 ? (first.kind == "int" || first.kind == "real" || first.array) &&
                                                                       first.flagKind.empty() && first.enumKind.empty() && first.bitName.empty()
@@ -4100,7 +4178,7 @@ struct Engine::Impl {
                     }
                 if (cmp.empty()) cmp = "=";
                 if (used >= right.size() || right[used].empty() || !(isdigit(static_cast<unsigned char>(right[used][0])) || right[used][0] == '-')) return false;
-                num = atoll(right[used].c_str());
+                num = atof(right[used].c_str());
                 op = Op::Cmp;
             } else if (first.kind == "formid" && !right.empty()) {
                 op = Op::Form;
@@ -4140,7 +4218,11 @@ struct Engine::Impl {
                     val = "n.\"" + sp.col + "\"";
                 }
                 std::string cond;
-                if (op == Op::Cmp) cond = " AND v " + cmp + " " + std::to_string(num);
+                if (op == Op::Cmp) {
+                    char nb[48];
+                    snprintf(nb, sizeof nb, "%.10g", num);
+                    cond = " AND v " + cmp + " " + nb;
+                }
                 else if (op == Op::Bit) cond = std::string(" AND v = ") + (negate ? "0" : "1");
                 else if (op == Op::Form) {
                     std::vector<int64_t> keys = FormsNamed(valuePhrase);
@@ -4197,7 +4279,7 @@ struct Engine::Impl {
             static const std::map<std::string, std::string> words = {{">", "above"}, {">=", "at least"}, {"<", "below"}, {"<=", "at most"}, {"=", "exactly"}};
             const std::string n = std::to_string(a->table.rows.size());
             if (op == Op::Rank) headline = std::string(rankDesc ? "Top " : "Bottom ") + n + " " + who + scopeText + " by " + sk;
-            else if (op == Op::Cmp) headline = n + " " + who + scopeText + " with " + sk + " " + words.at(cmp) + " " + std::to_string(num);
+            else if (op == Op::Cmp) headline = n + " " + who + scopeText + " with " + sk + " " + words.at(cmp) + " " + Num(num);
             else if (op == Op::Bit) headline = n + " " + who + scopeText + (negate ? " without " : " with ") + sk;
             else headline = n + " " + who + scopeText + " with " + sk + " " + valueText;
             a->countValue = static_cast<int64_t>(a->table.rows.size());
@@ -4330,6 +4412,18 @@ struct Engine::Impl {
         in.score = 1.0;
         a->interp = in;
         return true;
+    }
+    bool FieldQuestion(const std::string& question, int64_t offset, int64_t page, Answer* a) {
+        size_t total = 1;
+        for (size_t pick = 0; pick < total; ++pick)
+            if (FieldOnce(question, offset, page, a, pick, &total)) return true;
+        return false;
+    }
+    bool ColumnQuestion(const std::string& question, int64_t offset, int64_t page, Answer* a) {
+        size_t total = 1;
+        for (size_t pick = 0; pick < total; ++pick)
+            if (ColumnOnce(question, offset, page, a, pick, &total)) return true;
+        return false;
     }
     bool AnyFieldQuestion(const std::string& q, int64_t offset, int64_t page, Answer* a) {
         return ColumnQuestion(q, offset, page, a) || FieldQuestion(q, offset, page, a) || MemberQuestion(q, offset, page, a);
