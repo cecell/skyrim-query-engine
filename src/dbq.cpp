@@ -4239,9 +4239,8 @@ struct Engine::Impl {
                 else if (op == Op::Form) {
                     std::vector<int64_t> keys = FormsNamed(valuePhrase);
                     if (keys.empty()) {
-                        a->kind = Answer::Kind::Unknown;
-                        a->message = "No record is named \"" + valuePhrase + "\".";
-                        return true;
+                        pendingUnknown = "No record is named \"" + valuePhrase + "\".";  // said only when no other reading works
+                        return false;
                     }
                     std::string list;
                     for (int64_t k : keys) list += (list.empty() ? "" : ",") + std::to_string(k);
@@ -4254,9 +4253,8 @@ struct Engine::Impl {
                     if (list.empty()) {
                         std::vector<std::string> opts;
                         for (const auto& [pos, label] : EnumValues(sp.enumKind)) opts.push_back(label);
-                        a->kind = Answer::Kind::Unknown;
-                        a->message = "\"" + valuePhrase + "\" is not one of: " + Join(opts, ", ");
-                        return true;
+                        pendingUnknown = "\"" + valuePhrase + "\" is not one of: " + Join(opts, ", ");
+                        return false;
                     }
                     cond = " AND v IN (" + list + ")";
                     valueText = valuePhrase;
@@ -4431,10 +4429,17 @@ struct Engine::Impl {
             if (FieldOnce(question, offset, page, a, pick, &total)) return true;
         return false;
     }
+    std::string pendingUnknown;
     bool ColumnQuestion(const std::string& question, int64_t offset, int64_t page, Answer* a) {
         size_t total = 1;
+        pendingUnknown.clear();
         for (size_t pick = 0; pick < total; ++pick)
             if (ColumnOnce(question, offset, page, a, pick, &total)) return true;
+        if (!pendingUnknown.empty()) {
+            a->kind = Answer::Kind::Unknown;
+            a->message = pendingUnknown;
+            return true;
+        }
         return false;
     }
     bool AnyFieldQuestion(const std::string& q, int64_t offset, int64_t page, Answer* a) {
