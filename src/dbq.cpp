@@ -3133,8 +3133,10 @@ struct Engine::Impl {
     //   R is the CNTO count for a list held directly (N rolls); for a list inside a list it is the entry's
     //   count when the outer list has flag 2 ("calculate for each item in count"), else 1 roll (and the
     //   count multiplies the quantity instead). An item entry gives `count` copies.
-    //   A path's chance is the product of its steps along the way; an item reached by several paths gets
-    //   1 - product(1 - chance of each path) (the paths are treated as independent). Lists are followed to
+    //   A path's chance is the product of its steps along the way; an item reached by several paths gets the
+    //   SUM of the path chances (exact for branches of one roll; across rolls the expected count, can pass 100%).
+    //   Default (no "at level N"): every entry of every list is listed; each path carries the level it first
+    //   appears at (the highest LVLO level along it) and its chance worked at that level. Lists are followed to
     //   depth 12; a list already on the path is not entered again (cycle).
     //   Not modelled: templates (an NPC using a template's inventory), special-loot flag 8.
     std::map<std::string, std::string> fieldWords, fieldWordText;  // TypeKey(word) -> subrecord code / as taught
@@ -3255,30 +3257,43 @@ struct Engine::Impl {
     struct Reach {
         int64_t item;
         double chance, qty;
+        int64_t level;              // the player level from which this path can appear: the highest LVLO level along it
         std::vector<int64_t> path;  // the lists on the way (empty = direct)
     };
-    void LvExpand(int64_t list, double chance, double qty, int64_t rolls, int level, std::vector<int64_t>& path, std::vector<Reach>* out) {
+    // level >= 0: chances at that player level. level < 0 (the default): every entry of every list is reached;
+    // an entry's chance is worked at the player level where it first appears (pathLevel = the highest LVLO
+    // level on the way down, including its own), where the list keeps it (flag 1 / use all / top level).
+    void LvExpand(int64_t list, double chance, double qty, int64_t rolls, int64_t level, int64_t pathLevel, std::vector<int64_t>& path,
+                  std::vector<Reach>* out) {
         if (path.size() >= 12 || std::find(path.begin(), path.end(), list) != path.end()) return;
         const LvList L = LvLoad(list);  // a copy: the cache may grow below
         if (!L.ok) return;
         const bool allLevels = (L.flags & 1) != 0, each = (L.flags & 2) != 0, useAll = (L.flags & 4) != 0;
-        std::vector<LvEntry> kept;
-        int64_t top = -1;
-        for (const auto& e : L.entries)
-            if (e.level <= level) top = std::max(top, e.level);
-        for (const auto& e : L.entries)
-            if (e.level <= level && (allLevels || useAll || e.level == top)) kept.push_back(e);
-        if (kept.empty()) return;
-        const double w = useAll ? 1.0 : 1.0 / static_cast<double>(kept.size());
-        const double p = (1.0 - L.none / 100.0) * w;
-        const double step = 1.0 - std::pow(1.0 - p, static_cast<double>(std::max<int64_t>(1, rolls)));
-        if (step <= 0) return;
+        auto keptAt = [&](int64_t pl) {
+            std::vector<size_t> kept;
+            int64_t top = -1;
+            for (const auto& e : L.entries)
+                if (e.level <= pl) top = std::max(top, e.level);
+            for (size_t i = 0; i < L.entries.size(); ++i)
+                if (L.entries[i].level <= pl && (allLevels || useAll || L.entries[i].level == top)) kept.push_back(i);
+            return kept;
+        };
+        std::vector<size_t> fixedKept;
+        if (level >= 0) fixedKept = keptAt(level);
         path.push_back(list);
-        for (const auto& e : kept) {
+        for (size_t i = 0; i < L.entries.size(); ++i) {
+            const LvEntry& e = L.entries[i];
+            std::vector<size_t> kept = level >= 0 ? fixedKept : keptAt(std::max(pathLevel, e.level));
+            if (std::find(kept.begin(), kept.end(), i) == kept.end()) continue;
+            const double w = useAll ? 1.0 : 1.0 / static_cast<double>(kept.size());
+            const double p = (1.0 - L.none / 100.0) * w;
+            const double step = 1.0 - std::pow(1.0 - p, static_cast<double>(std::max<int64_t>(1, rolls)));
+            if (step <= 0) continue;
+            const int64_t pl = std::max(pathLevel, e.level);
             if (Item(e.ref).type == "LVLI")
-                LvExpand(e.ref, chance * step, qty * (each ? 1.0 : static_cast<double>(e.count)), each ? e.count : 1, level, path, out);
+                LvExpand(e.ref, chance * step, qty * (each ? 1.0 : static_cast<double>(e.count)), each ? e.count : 1, level, pl, path, out);
             else
-                out->push_back({e.ref, chance * step, qty * static_cast<double>(e.count), path});
+                out->push_back({e.ref, chance * step, qty * static_cast<double>(e.count), pl, path});
         }
         path.pop_back();
     }
@@ -3335,7 +3350,12 @@ struct Engine::Impl {
     }
     static std::string Pct(double p) {
         double v = p * 100.0;
-        if (v >= 99.95) return "100%";
+        if (v >= 99.95 && v < 100.05) return "100%";
+        if (v >= 100.05) {
+            char b[32];
+            snprintf(b, sizeof b, "%.0f%%", v);
+            return b;
+        }
         if (v < 0.1) return "<0.1%";
         char b[32];
         snprintf(b, sizeof b, "%.1f", v);
@@ -3354,10 +3374,9 @@ struct Engine::Impl {
     struct ItemAgg {
         double direct = 0;
         bool isDirect = false;
-        std::vector<std::pair<double, std::vector<int64_t>>> paths;  // chance, lists
-        std::vector<double> pathQty;
+        std::vector<Reach> paths;  // the leveled-list paths (chance, quantity per hit, from level, lists)
     };
-    std::map<int64_t, ItemAgg> RecordItems(const FieldTable& ft, int64_t key, int64_t plugin, int level, const ItemFilter& filter) {
+    std::map<int64_t, ItemAgg> RecordItems(const FieldTable& ft, int64_t key, int64_t plugin, int64_t level, const ItemFilter& filter) {
         std::map<int64_t, ItemAgg> agg;
         std::string sql = "SELECT \"" + ft.entryCol + "\", " + (ft.qtyCol.empty() ? "1" : "\"" + ft.qtyCol + "\"") + " FROM \"" + ft.table +
                           "\" WHERE form_key = ?1 AND plugin_no = ?2 ORDER BY idx";
@@ -3368,13 +3387,9 @@ struct Engine::Impl {
             if (Item(item).type == "LVLI") {
                 std::vector<Reach> reach;
                 std::vector<int64_t> path;
-                LvExpand(item, 1.0, 1.0, std::max<int64_t>(1, cnt), level, path, &reach);
+                LvExpand(item, 1.0, 1.0, std::max<int64_t>(1, cnt), level, 0, path, &reach);
                 for (const auto& r : reach)
-                    if (r.chance > 0 && ItemMatches(filter, r.item)) {
-                        auto& a = agg[r.item];
-                        a.paths.push_back({r.chance, r.path});
-                        a.pathQty.push_back(r.qty);
-                    }
+                    if (r.chance > 0 && ItemMatches(filter, r.item)) agg[r.item].paths.push_back(r);
             } else if (ItemMatches(filter, item)) {
                 auto& a = agg[item];
                 a.isDirect = true;
@@ -3383,16 +3398,18 @@ struct Engine::Impl {
         }
         return agg;
     }
-    static double Combined(const ItemAgg& a) {
-        if (a.isDirect) return 1.0;
-        double none = 1.0;
-        for (const auto& p : a.paths) none *= 1.0 - p.first;
-        return 1.0 - none;
+    // The chances of one item add up: 100% for a direct entry, plus each path's chance. Exact for branches of one
+    // roll (a list picks one entry); across separate rolls it is the expected number of the item, so it can pass
+    // 100% and is shown as it is.
+    static double Total(const ItemAgg& a) {
+        double t = a.isDirect ? 1.0 : 0.0;
+        for (const auto& p : a.paths) t += p.chance;
+        return t;
     }
-    std::string PathText(const std::pair<double, std::vector<int64_t>>& p) {
+    std::string PathText(const Reach& r) {
         std::vector<std::string> ls;
-        for (int64_t l : p.second) ls.push_back(ShortForm(l));
-        return Pct(p.first) + " chance via LVL " + Join(ls, " -> ");
+        for (int64_t l : r.path) ls.push_back(ShortForm(l));
+        return Pct(r.chance) + " chance via LVL " + Join(ls, " -> ");
     }
 
     // The question's pieces, as words (punctuation gone, apostrophes kept).
@@ -3422,7 +3439,7 @@ struct Engine::Impl {
         for (char& c : s)
             if (c == '?' || c == '!' || c == ',' || c == ';' || c == '"') c = ' ';
         std::smatch m;
-        int level = 50;
+        int64_t level = -1;  // -1: every level (no "at level N" in the question)
         static const std::regex lvRe("\\b(?:at\\s+)?(?:the\\s+)?(?:player\\s+)?level\\s+(\\d+)\\b");
         if (std::regex_search(s, m, lvRe)) {
             level = std::min(1000, atoi(m[1].str().c_str()));
@@ -3589,8 +3606,8 @@ struct Engine::Impl {
 
         // run
         a->table = Table{};
-        a->table.columns = {"record", "item", sumMode ? "count" : "in field", "chance", "via"};
-        a->table.numeric = {false, false, true, true, false};
+        a->table.columns = {"record", "item", sumMode ? "count" : "in field", "from level", "chance", "via"};
+        a->table.numeric = {false, false, true, true, true, false};
         int64_t qualify = 0, direct = 0, viaOnly = 0;
         double sumDirect = 0, sumExpected = 0;
         for (const auto& sub : subjects) {
@@ -3604,21 +3621,23 @@ struct Engine::Impl {
             direct += hasDirect ? 1 : 0;
             viaOnly += hasDirect ? 0 : 1;
             for (const auto& [item, ia] : agg) {
-                std::vector<std::string> via;
-                if (ia.isDirect) via.push_back("directly");
+                const std::string rec = Label(sub.key), itm = Label(item);
                 double expected = 0;
-                for (size_t i = 0; i < ia.paths.size(); ++i) {
-                    via.push_back(PathText(ia.paths[i]));
-                    expected += ia.paths[i].first * ia.pathQty[i];
-                }
                 sumDirect += ia.direct;
+                if (ia.isDirect) a->table.rows.push_back({rec, itm, Num(ia.direct), "", "100%", "directly"});
+                std::vector<Reach> ps = ia.paths;
+                std::stable_sort(ps.begin(), ps.end(), [](const Reach& x, const Reach& y) { return x.level < y.level; });
+                for (const auto& r : ps) {
+                    expected += r.chance * r.qty;
+                    a->table.rows.push_back({rec, itm, Num(r.qty), std::to_string(r.level), Pct(r.chance), PathText(r)});
+                }
                 sumExpected += expected;
-                std::string qty = ia.isDirect ? Num(ia.direct) : "~" + Num(expected);
-                if (ia.isDirect && !ia.paths.empty()) qty += " (+~" + Num(expected) + ")";
-                a->table.rows.push_back({Label(sub.key), Label(item), qty, Pct(Combined(ia)), Join(via, "; ")});
+                const size_t sources = ia.paths.size() + (ia.isDirect ? 1 : 0);
+                if (sources > 1)
+                    a->table.rows.push_back({rec, itm, "~" + Num(ia.direct + expected), "", Pct(Total(ia)), "total of " + std::to_string(sources) + " sources"});
             }
         }
-        const std::string levelText = " (player level " + std::to_string(level) + ")";
+        const std::string levelText = level >= 0 ? " (chances at player level " + std::to_string(level) + ")" : " (every level; each line says from which level)";
         a->kind = Answer::Kind::Rows;
         a->unit = "entries";
         const std::string field = code == "CNTO" ? "inventory" : fieldWord;
@@ -3648,8 +3667,9 @@ struct Engine::Impl {
             for (int64_t i = a->offset; i < a->total && (page <= 0 || i < a->offset + page); ++i) rows.push_back(a->table.rows[static_cast<size_t>(i)]);
             a->table.rows = rows;
         }
-        a->note = "Leveled lists are followed (chance none, levels <= the player level, flags: all levels / each in count / use all); chances compound along "
-                  "the path, several paths to one item combine as 1 - product(1 - chance). Say \"at level N\" to change the level.";
+        a->note = "Leveled lists are followed: each line is one path, with the player level it first appears at (the highest list level on the way) "
+                  "and its chance there (chance none, flags all levels / each in count / use all, N rolls). The chances of one item are added "
+                  "(it can pass 100%: across rolls the sum is the expected number). Say \"at level N\" for the chances at that player level.";
         a->interpreted = question;
         a->sql = "(field question: " + code + ")";
         Interpretation in;

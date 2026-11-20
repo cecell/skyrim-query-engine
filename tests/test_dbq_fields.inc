@@ -1,17 +1,22 @@
 // skqe dbq field words ("teach inventory = field:CNTO") and leveled lists, on hand-built plugins.
 // Included by tests/test_skqe.cpp inside its anonymous namespace (uses Bytes, Sub, Rec, Group, Header, Zstring).
 //
-// The lists (Skyrim.esm, player level 50 unless a question says otherwise). The math is in dbq.cpp
-// ("Leveled lists"); the expected numbers below are worked by hand from it:
-//   LTOP  none 20%, flags 0:   level 1 -> LMID, level 1 -> TestArrow, level 99 -> Sword (too high: out)
-//         kept = 2 entries (top level 1), w = 1/2, p = 0.8 * 0.5 = 0.4 for LMID and for the arrow
+// The lists (Skyrim.esm). By default every entry of every list is reached and each path says the player level
+// it first appears at (the highest LVLO level along it) and its chance there; "at level N" works the chances at
+// that player level. The chances of one item are ADDED. The math is in dbq.cpp ("Leveled lists"); the numbers
+// below are worked by hand from it:
+//   LTOP  none 20%, flags 0:   level 1 -> LMID, level 1 -> TestArrow, level 99 -> Sword
+//         at level 1 two entries are kept: w = 1/2, p = 0.8 * 0.5 = 0.4 (LMID, arrow); the level 99 entry alone at 99: p = 0.8
 //   LMID  none 0, flags 4 (use all): LLOW (p = 1), Axe (p = 1)
 //   LLOW  none 50%, flags 1 (all levels): level 1 Mace, level 1 Axe, level 30 Bow, level 60 Sword
-//         at level 50 kept = 3, w = 1/3, p = 0.5 / 3 = 1/6; at level 10 kept = 2, p = 0.25
-//   so  Axe: path LTOP>LMID = 0.4, path LTOP>LMID>LLOW = 0.4 / 6 = 0.0667; combined 1 - 0.6 * 0.9333 = 0.44
-//       Mace: 0.4 / 6 = 0.0667 (7%); at level 10: Mace 0.1, Axe 0.4 and 0.1 -> 0.46
-//   LA    none 0, flags 0: level 1 Sword, level 1 Dagger: p = 0.5 each; CNTO count 2 = 2 rolls: 1 - 0.5^2 = 0.75
-//   LOUT  none 0, flags 2 (each in count): LA with count 3 -> 3 rolls of LA: 1 - 0.5^3 = 0.875
+//         at level 1 kept = 2: p = 0.25; at 30 kept = 3: p = 1/6; at 60 kept = 4: p = 0.125
+//   default (every level): Axe = 0.4 (via LMID) + 0.4 * 0.25 = 0.1 (via LLOW) = 50%; Mace 10% (from level 1);
+//       Bow 0.4 / 6 = 6.7% from level 30; Sword 80% from level 99 (LTOP) + 5% from level 60 (LLOW) = 85%
+//   at level 10: LTOP keeps LMID and the arrow (Sword out), LLOW keeps Mace, Axe: Axe 0.4 + 0.1 = 50%, Mace 10%
+//   at level 50: LLOW keeps Mace, Axe, Bow: p = 1/6, Axe 0.4 + 0.0667 = 46.7%, Mace 6.7%, Bow 6.7%, Sword out
+//   LA    none 0, flags 0: level 1 Sword, level 1 Dagger: p = 0.5 each; CNTO count 2 = 2 rolls: 1 - 0.5^2 = 75%
+//   LOUT  none 0, flags 2 (each in count): LA with count 3 -> 3 rolls of LA: 1 - 0.5^3 = 87.5%
+//   F7 holds LA three times: Sword 3 x 50% = 150% (not capped)
 //   LCYC / LCYC2 hold each other (and a dagger / sword): the walk must end.
 namespace dbqfields {
 
@@ -40,9 +45,10 @@ inline Bytes Npc(uint32_t id, const char* edid, bool female, const std::vector<B
 }
 inline Bytes Ammo(uint32_t id, const char* edid) { return Rec("AMMO", id, Sub("EDID", Zstring(edid))); }
 
-inline std::string Row(const Answer& a, const char* recordPart, const char* itemPart, size_t col) {
+// A cell of the row for (record, item) whose via text contains viaPart. Columns: record, item, count, from level, chance, via.
+inline std::string Cell(const Answer& a, const char* recordPart, const char* itemPart, const char* viaPart, size_t col) {
     for (const auto& r : a.table.rows)
-        if (r[0].find(recordPart) != std::string::npos && r[1].find(itemPart) != std::string::npos) return r[col];
+        if (r[0].find(recordPart) != std::string::npos && r[1].find(itemPart) != std::string::npos && r[5].find(viaPart) != std::string::npos) return r[col];
     return "<none>";
 }
 
@@ -87,6 +93,7 @@ inline void Run() {
     npcs.add(Npc(0x01000804, "F5Each", true, {Cnto(kLOut, 1)}));
     npcs.add(Npc(0x01000805, "M1Male", false, {Cnto(kSword, 1)}));
     npcs.add(Npc(0x01000806, "F6Cycle", true, {Cnto(kLCyc, 1)}));
+    npcs.add(Npc(0x01000807, "F7Sum", true, {Cnto(kLA, 1), Cnto(kLA, 1), Cnto(kLA, 1)}));
     npcs.add(Npc(0x00000A00, "SkFemaleSword", true, {Cnto(kSword, 1), Cnto(kArrow, 1)}));
     mod.add(Group("NPC_", 0, npcs));
     write("Mod.esp", mod);
@@ -113,38 +120,51 @@ inline void Run() {
         if (l.find("field:CNTO") != std::string::npos) saw = true;
     CHECK(saw);
 
-    // records that Mod.esp adds: 5 female NPCs have a weapon (F1 direct; F2, F4, F5, F6 via lists); F3 has none
+    // records that Mod.esp adds: 6 of the 7 female NPCs have a weapon (F1 direct; F2, F4, F5, F6, F7 via lists); F3 has none
     Answer a = ask("how many female npcs from Mod.esp have a weapon in their inventory");
     CHECK(a.kind == Answer::Kind::Rows);
-    CHECK(a.countValue == 5);
-    CHECK(a.resolved.find("5 of 6 ") != std::string::npos);  // F1..F4, F5, F6 are female: 6 records
-    CHECK(a.resolved.find("1 directly, 4 only through leveled lists") != std::string::npos);
-    CHECK(a.resolved.find("player level 50") != std::string::npos);
-    // chances: Axe via two paths 0.4 and 0.4/6, combined 44%; Mace 6.7% (hand-worked above)
-    CHECK(Row(a, "F2Tower", "W4Axe", 3) == "44%");
-    CHECK(Row(a, "F2Tower", "W4Axe", 4).find("40% chance via LVL Skyrim.esm:000900 -> Skyrim.esm:000901") != std::string::npos);
-    CHECK(Row(a, "F2Tower", "W4Axe", 4).find("6.7% chance via LVL Skyrim.esm:000900 -> Skyrim.esm:000901 -> Skyrim.esm:000902") != std::string::npos);
-    CHECK(Row(a, "F2Tower", "W3Mace", 3) == "6.7%");
-    CHECK(Row(a, "F2Tower", "W5Bow", 3) == "6.7%");    // level 30 <= 50
-    CHECK(Row(a, "F2Tower", "W1Sword", 3) == "<none>");  // level 99 and level 60 entries stay out
-    CHECK(Row(a, "F4TwoRolls", "W1Sword", 3) == "75%");  // N = 2 rolls
-    CHECK(Row(a, "F5Each", "W1Sword", 3) == "87.5%");    // 3 rolls of LA
-    CHECK(Row(a, "F1Direct", "W2Dagger", 4) == "directly");
-    CHECK(Row(a, "F6Cycle", "W2Dagger", 3) == "100%");   // use all, cycle cut
-    CHECK(Row(a, "F3NoWeapon", "", 0) == "<none>");
-    CHECK(Row(a, "M1Male", "", 0) == "<none>");
+    CHECK(a.countValue == 6);
+    CHECK(a.resolved.find("6 of 7 ") != std::string::npos);
+    CHECK(a.resolved.find("1 directly, 5 only through leveled lists") != std::string::npos);
+    CHECK(a.resolved.find("every level") != std::string::npos);  // no player level unless the question says so
+    const std::string kL0 = "Skyrim.esm:000900", kL1 = "Skyrim.esm:000901", kL2 = "Skyrim.esm:000902";
+    // every path with its own level and chance
+    CHECK(Cell(a, "F2Tower", "W4Axe", ("40% chance via LVL " + kL0 + " -> " + kL1).c_str(), 4) == "40%");
+    CHECK(Cell(a, "F2Tower", "W4Axe", (kL1 + " -> " + kL2).c_str(), 4) == "10%");
+    CHECK(Cell(a, "F2Tower", "W4Axe", (kL1 + " -> " + kL2).c_str(), 3) == "1");
+    CHECK(Cell(a, "F2Tower", "W4Axe", "total of 2", 4) == "50%");  // the chances add
+    CHECK(Cell(a, "F2Tower", "W3Mace", kL2.c_str(), 4) == "10%");
+    CHECK(Cell(a, "F2Tower", "W5Bow", kL2.c_str(), 3) == "30");
+    CHECK(Cell(a, "F2Tower", "W5Bow", kL2.c_str(), 4) == "6.7%");
+    CHECK(Cell(a, "F2Tower", "W1Sword", ("80% chance via LVL " + kL0).c_str(), 3) == "99");  // level 99 entry of LTOP
+    CHECK(Cell(a, "F2Tower", "W1Sword", kL2.c_str(), 3) == "60");
+    CHECK(Cell(a, "F2Tower", "W1Sword", kL2.c_str(), 4) == "5%");
+    CHECK(Cell(a, "F2Tower", "W1Sword", "total of 2", 4) == "85%");
+    CHECK(Cell(a, "F4TwoRolls", "W1Sword", "chance via", 4) == "75%");  // N = 2 rolls
+    CHECK(Cell(a, "F5Each", "W1Sword", "chance via", 4) == "87.5%");    // 3 rolls of LA
+    CHECK(Cell(a, "F7Sum", "W1Sword", "total of 3", 4) == "150%");      // not capped
+    CHECK(Cell(a, "F1Direct", "W2Dagger", "directly", 4) == "100%");
+    CHECK(Cell(a, "F6Cycle", "W2Dagger", "Skyrim.esm:000905", 4) == "100%");  // use all, cycle cut
+    CHECK(Cell(a, "F3NoWeapon", "", "", 0) == "<none>");
+    CHECK(Cell(a, "M1Male", "", "", 0) == "<none>");
 
     // "in Mod.esp" also counts the override of a Skyrim.esm NPC
     a = ask("how many female npcs in Mod.esp have a weapon in their inventory");
-    CHECK(a.countValue == 6);
+    CHECK(a.countValue == 7);
 
-    // at level 10: Bow (level 30) drops out, Axe 0.4 and 0.1 -> 46%, Mace 10%
+    // at level 10: chances at that player level; Bow and the level 99 / 60 sword drop out, Axe 0.4 + 0.1 = 50%
     a = ask("how many female npcs from Mod.esp have a weapon in their inventory at level 10");
-    CHECK(a.countValue == 5);
+    CHECK(a.countValue == 6);
     CHECK(a.resolved.find("player level 10") != std::string::npos);
-    CHECK(Row(a, "F2Tower", "W4Axe", 3) == "46%");
-    CHECK(Row(a, "F2Tower", "W3Mace", 3) == "10%");
-    CHECK(Row(a, "F2Tower", "W5Bow", 3) == "<none>");
+    CHECK(Cell(a, "F2Tower", "W4Axe", "total of 2", 4) == "50%");
+    CHECK(Cell(a, "F2Tower", "W3Mace", kL2.c_str(), 4) == "10%");
+    CHECK(Cell(a, "F2Tower", "W5Bow", "", 4) == "<none>");
+    CHECK(Cell(a, "F2Tower", "W1Sword", "", 4) == "<none>");
+    // at level 50: Axe 0.4 + 1/15 = 46.7%
+    a = ask("how many female npcs from Mod.esp have a weapon in their inventory at level 50");
+    CHECK(Cell(a, "F2Tower", "W4Axe", "total of 2", 4) == "46.7%");
+    CHECK(Cell(a, "F2Tower", "W5Bow", kL2.c_str(), 4) == "6.7%");
+    CHECK(Cell(a, "F2Tower", "W1Sword", "", 4) == "<none>");
 
     // sums: arrows direct 5, plus the 40% chance of one through LTOP
     a = ask("how many arrows are in F2Tower's inventory");
@@ -164,7 +184,7 @@ inline void Run() {
     CHECK(e.Teach("teach carried stuff = field:CNTO", &msg));
     CHECK(msg.find("field:CNTO") != std::string::npos);
     a = ask("how many female npcs from Mod.esp have a weapon in their carried stuff");
-    CHECK(a.countValue == 5);
+    CHECK(a.countValue == 6);
     CHECK(e.Teach("teach bogus = field:ZZZZ", &msg));
     CHECK(msg.find("No repeating field") != std::string::npos);
     CHECK(e.Teach("teach nonsense = field:CNTO type:WEAP", &msg));
