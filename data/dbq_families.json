@@ -4056,6 +4056,12 @@
    ]
   }
  ],
+ "field_words": {
+  "inventory": "CNTO",
+  "keywords": "KWDA",
+  "spells": "SPLO",
+  "factions": "SNAM"
+ },
  "record_type_names": {
   "AACT": "action",
   "ACHR": "placed npc",

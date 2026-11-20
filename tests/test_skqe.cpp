@@ -23,6 +23,7 @@
 #include "asset_search.h"
 #include "db_build.h"
 #include "db_schema.h"
+#include "dbq.h"
 #include "export_request.h"
 #include "inflate.h"
 #include "plugin.h"
@@ -101,6 +102,8 @@ Bytes Weapon(uint32_t formId, const char* edid, uint16_t damage) {
     data.u32(25).f32(9.0f).u16(damage);
     return Rec("WEAP", formId, Sub("EDID", Zstring(edid)).add(Sub("DATA", data)));
 }
+
+#include "test_dbq_fields.inc"
 
 std::unique_ptr<Plugin> Load(const Bytes& b, const PatternCatalog& cat, std::string* err) {
     err->clear();
@@ -1781,6 +1784,8 @@ int wmain(int argc, wchar_t** argv) {
     TestStrings();
     if (trace) fprintf(stderr, "test: %s\n", "TestBuildDbInactiveMasters");
     TestBuildDbInactiveMasters();
+    if (trace) fprintf(stderr, "test: %s\n", "dbqfields::Run");
+    dbqfields::Run();
     // db sync: every step equal to a fresh build, with the default extras, and with every module and extra.
     if (trace) fprintf(stderr, "test: %s\n", "synctest::RunSequence");
     synctest::RunSequence(patterns, {}, "default");
