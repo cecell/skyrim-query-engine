@@ -874,6 +874,31 @@ void TestFinMods() {
     }
 }
 
+// The last NAVI of the load order is copied and trimmed to the entries this plugin changes: a master that only the
+// dropped entries named does not stay.
+void TestFinNaviMasters() {
+    Sky sky(L"skqeedit_fin17");
+    Mesh c = CMesh(), e = EMesh();
+    sky.Master({{0x100, 0, 0, {{0x800, c}}, {}, {}}, {0x101, 1, 0, {{0x801, e}}, {}, {}}}, {Nvmi({0x800}, c), Nvmi({0x801}, e)});
+    // Other.esm: a master of Skyrim.esm's; its NAVI holds an entry for a navmesh of its own (01000900), and is the last NAVI.
+    Mesh o = EMesh();
+    NviSpec spec;
+    spec.nav = 0x01000900;
+    Bytes tes4 = Join({Sub("HEDR", Hedr(1.71f, 0, 0x801)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0)), Sub("INTV", Bytes{1, 0, 0, 0})});
+    Bytes navi = Group(Label("NAVI"), 0, Rec("NAVI", 0, 0x00012FB4, Join({Sub("NVER", Bytes{12, 0, 0, 0}), Sub("NVMI", Nvmi(spec, o)), Sub("NVPP", Bytes(8, 0))})));
+    WriteBytes(sky.dir / L"Other.esm", Join({Rec("TES4", 1, 0, tes4), navi}));
+    Bytes in = PluginWith(0, 0x900, Bytes{});
+    Fixture f(in, "Out.esp");
+    f.ed->SetDataFolder(sky.dir.wstring());
+    f.ed->SetLoadOrder({"Other.esm"});
+    OpResult r = f.ed->Apply(Op(kRunC));
+    CHECK(r.ok);
+    if (!r.ok) printf("  %s: %s\n", r.code.c_str(), r.message.c_str());
+    CHECK(f.ed->masters() == (std::vector<std::string>{"Skyrim.esm"}));
+    std::vector<NviRead> navi2 = ReadNavi(f.Out());
+    CHECK(NaviOf(navi2, 0x800) != nullptr && NaviOf(navi2, 0x01000900) == nullptr);
+}
+
 // Errors: no data folder, a cell that is nowhere, a cell without navmeshes, the wrong shape.
 void TestFinRefusals() {
     Bytes in = PluginWith(0, 0x900, Bytes{});
@@ -1533,6 +1558,7 @@ void RunNavFinalizeTests() {
     TestFinInfoStale();
     TestFinIslands();
     TestFinMods();
+    TestFinNaviMasters();
     TestFinRefusals();
     TestFinListed();
     TestFinCli();
