@@ -1,4 +1,5 @@
 #include "edit/formid_map.h"
+#include "edit/eslmap.h"
 #include "edit/ops.h"
 
 #include <windows.h>
@@ -374,6 +375,14 @@ bool IdentityOf(const std::wstring& path, FileIdentity* out) {
 }
 
 bool ReadMapDocument(const std::wstring& path, MapDocument* out, std::string* error) {
+    std::wstring ext = std::filesystem::path(path).extension().wstring();
+    for (auto& c : ext) c = static_cast<wchar_t>(towlower(c));
+    if (ext == L".txt") {
+        // The ESLification catalog's own format (<plugin>_FormIDMap.txt).
+        EslMap m;
+        if (!ReadEslMap(path, &m, error)) return false;
+        return EslMapToDocument(m, out, error);
+    }
     std::ifstream in(std::filesystem::path(path), std::ios::binary);
     if (!in) {
         *error = "cannot read " + Narrow(path);
@@ -381,8 +390,6 @@ bool ReadMapDocument(const std::wstring& path, MapDocument* out, std::string* er
     }
     std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     if (text.size() >= 3 && text.compare(0, 3, "\xEF\xBB\xBF") == 0) text.erase(0, 3);
-    std::wstring ext = std::filesystem::path(path).extension().wstring();
-    for (auto& c : ext) c = static_cast<wchar_t>(towlower(c));
     *out = MapDocument{};
     bool ok = ext == L".csv" ? ReadCsv(text, out, error) : ReadJson(text, out, error);
     if (ok && out->plugin.empty()) {

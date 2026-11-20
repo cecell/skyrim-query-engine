@@ -150,6 +150,8 @@ if(SKQE_EDIT)
         src/edit/roundtrip.cpp
         src/edit/rebuild.cpp
         src/edit/formid_map.cpp
+        src/edit/eslmap.cpp
+        src/edit/eslify.cpp
         src/edit/check.cpp
         src/edit/cycles.cpp
         src/edit/validation.cpp

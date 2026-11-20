@@ -20,6 +20,8 @@
 #include "edit/persistence.h"
 #include "edit/check.h"
 #include "edit/cycles.h"
+#include "edit/eslify.h"
+#include "edit/eslmap.h"
 #include "edit/document.h"
 #include "edit/ops.h"
 #include "db_build.h"
@@ -7084,6 +7086,7 @@ void TestSyncThenRebuild(const std::wstring& patterns) {
 #include "test_duplicate_names.inc"
 #include "test_eslify1.inc"
 #include "test_cycles.inc"
+#include "test_eslify2.inc"
 
 }  // namespace
 
@@ -7138,6 +7141,10 @@ int wmain(int argc, wchar_t** argv) {
     TestEslifyRound3();
     TestEslifyFallbackDependents();
     TestEslifyForceScope();
+    TestEslifyMapText();
+    TestEslifyStamp();
+    TestEslifyStops();
+    TestEslifyPlanAndVerify();
     TestCellBlocks();
     TestSortMasters();
     TestCopyAsOverride();

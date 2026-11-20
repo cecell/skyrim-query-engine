@@ -303,3 +303,33 @@ refusal, unknown number or unanswered question (exit code 1, the reason on stder
 a question with a line naming it: `cell_crossing 1`. Files: `edit_history.jsonl` and
 `edit_settings.json` (kept answers) in `%LOCALAPPDATA%\skqe\dbq` (`SKQE_DBQ_STATE` overrides). Exit code 0: saved
 or quit; anything else is an error, on stderr.
+
+## ESLification plan and verify: `eslify`
+
+```
+skqeedit eslify plan   --data <Data> --plugin X.esp [--load-order plugins.txt] [--all-plugins] --out-plan <dir> [--overwrite]
+skqeedit eslify verify <plan dir> --compacted <folder>
+```
+
+`plan` is read only on Data (it refuses to write into a game Data folder). It decides whether the plugin can be
+compacted and what that touches: eligibility (not already light: `already_light`; the own records fit a light
+range: `too_many_records`; no record names a master index past the master list: `bad_master_index`; no dependent
+with HEDR below 1.71 would receive an ID below 0x800: `dependent_header`; no dependent refused by apply-map:
+`dependent_refused`), the numbering (compact-light with `esl`, as a dry run: the one source of it), and every
+dependent in Data, active or not. Per dependent: records to visit, overrides, expected changes, injected records (an
+anomalous patch: left as it is, reported), `missing_refs` (CRITICAL: references to the plugin that no record
+answers). It writes `<dir>\plan.json` (a stamp of every plugin read: size, CRC32, SHA-256; range, counts, the
+per-dependent lists, an `outside_files` placeholder with only the names of the FaceGen, voice and SEQ files the map
+implies) and the map as `X.esp.json`, `X.esp.csv` and `X.esp_FormIDMap.txt`. Exit 0 eligible, 2 with the STOP
+reasons (plan.json is still written, `eligible: false`).
+
+`verify` compares a folder of compacted plugins (made with `compact-light --esl --dependents --out`) with the
+originals the plan stamped in Data: the originals must still match the stamps; records the plan did not list are
+byte-identical; listed records decode to the planned values (old IDs mapped to new, lists compared as sets) and hold
+no old FormID in their bytes; overrides sit at their new IDs and under their renumbered parents; no record is added
+or lost; masters, header version, flags, next object ID and author as planned; the target has the ESL flag (not an
+.esl file) and the planned next object ID. A dependent missing from the folder fails when active, warns when not.
+Writes `<plan dir>erify.txt`; exit 0 passed, 2 failed.
+
+The catalog map text (`<Data>\ESLification\X.esp_FormIDMap.txt`: `!KEY=value` header lines, rows `OLD|NEW`) is read by
+`apply-map --map` like a JSON or CSV map document; merge, version and rename maps are read, not applied.

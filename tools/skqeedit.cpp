@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <ctime>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -11,11 +12,15 @@
 #include <set>
 #include <string>
 #include <thread>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "db_build.h"
 #include "edit/check.h"
 #include "edit/cycles.h"
+#include "edit/eslify.h"
+#include "edit/eslmap.h"
 #include "edit/ops.h"
 #include "edit/persistence.h"
 #include "edit/rebuild.h"
@@ -2420,6 +2425,28 @@ was not asked to change as it was.
       input. Writes nothing except --csv.
 
 Exit codes: 0 done, 1 an op or check failed, 2 bad usage or unreadable input.)");
+    puts(R"(
+  skqeedit eslify plan --data <Data> --plugin X.esp [--load-order <plugins.txt>] [--all-plugins] --out-plan <dir> [--overwrite]
+      Read-only on Data. Is the plugin eligible for ESL compaction, and what would it touch? Eligibility: not
+      already light (already_light), its own records fit a light range (too_many_records: 2,048 or fewer take
+      0x800-0xFFF, up to 4,095 need HEDR 1.71 and a master), no record names a master index past its master list
+      (bad_master_index), no dependent with HEDR below 1.71 would receive an ID below 0x800 (dependent_header), and
+      no dependent is refused by apply-map. The numbering is compact-light's, as a dry run. Every dependent in Data,
+      active or not, is listed with the records to visit, overrides, expected changes, injected records (an
+      anomalous patch: left as it is, reported), and CRITICAL missing-record references (to the plugin, answered by
+      no record). Writes <dir>\plan.json (a stamp of every plugin read: size, CRC32, SHA-256; the range, counts and
+      per-dependent lists; a placeholder for the outside files) and the map as X.esp.json, X.esp.csv and
+      X.esp_FormIDMap.txt. Text summary on stdout; exit 0 eligible, 2 with the STOP reasons. --load-order defaults to
+      the game's plugins.txt (none found: every plugin counts as active); every dependent in Data is planned either
+      way, --all-plugins is accepted for the command line of the later `eslify run`.
+  skqeedit eslify verify <plan dir> --compacted <folder>
+      Read-only. The plugins of <folder> (made with compact-light --esl --dependents --out) against the originals
+      the plan stamped in Data: records the plan did not list byte-identical; listed ones decode to the planned
+      values (old IDs mapped to new, lists as sets) with no old FormID left in their bytes; overrides at their new
+      IDs; no record added or lost; masters and header as planned; for the target the ESL flag, the planned next
+      object ID and no other header change. Writes <plan dir>erify.txt; exit 0 passed, 2 failed.
+  skqeedit apply-map also reads the catalog's own map text (<plugin>_FormIDMap.txt, with the !PLUGIN header lines
+      and OLD|NEW rows): --map X.esp_FormIDMap.txt. Merge, version and rename maps are read, not applied.)");
 }
 
 std::wstring ExeDir() {
@@ -2525,7 +2552,7 @@ int CmdRebuild(const std::vector<std::wstring>& args) {
 // trailing separators, so "Data\" and "Data" name the same folder and its parent is the game folder (Skyrim.ccc
 // lives there). A file option that ends in a separator names a folder, not a file: refused with a clear message.
 bool NormalisePathArgs(std::vector<std::wstring>* args) {
-    static const std::set<std::wstring> kFolders = {L"--data", L"--out-dir"};
+    static const std::set<std::wstring> kFolders = {L"--data", L"--out-dir", L"--out-plan", L"--compacted"};
     static const std::set<std::wstring> kFiles = {L"--out", L"--map-doc", L"--load-order", L"--target-file", L"--ops", L"--csv", L"--db", L"--patterns"};
     auto isSep = [](wchar_t c) { return c == L'\\' || c == L'/'; };
     for (size_t i = 0; i + 1 < args->size(); ++i) {
@@ -2545,6 +2572,8 @@ bool NormalisePathArgs(std::vector<std::wstring>* args) {
     }
     return true;
 }
+
+#include "skqeedit_eslify.inc"
 
 }  // namespace
 
@@ -2567,6 +2596,7 @@ int wmain(int argc, wchar_t** argv) {
     if (cmd == L"edit") return skqeedit::CmdEdit(args);
     if (cmd == L"tree") return CmdTree(args);
     if (cmd == L"list-dependents") return CmdListDependents(args);
+    if (cmd == L"eslify") return CmdEslify(args);
     if (cmd == L"check") return CmdCheck(args);
     if (cmd == L"rules") return CmdRules(args);
     if (cmd == L"new-plugin") return CmdNewPlugin(args);

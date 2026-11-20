@@ -843,6 +843,15 @@ in `src/edit/ops.h`, with undo, redo and structured results).
   carry its index (overrides of its records, and injected ones). The load order is the game's: the five base masters,
   the Creation Club plugins of `Skyrim.ccc` (beside the Data folder), then `plugins.txt`. A renumbering run with `--load-order` and `--data`
   but without `--dependents` lists them too, as not updated.
+- **ESLification plan and verify (`eslify`):** `skqeedit eslify plan --data <Data> --plugin X.esp --out-plan <dir>
+  [--load-order plugins.txt]` (read only) says whether a plugin can be compacted (not light already, the records fit a
+  light range, no dependent that needs a Creation Kit resave first) and what that touches in every dependent of Data,
+  active or not: records to visit, overrides, expected changes, injected records (anomalous patches) and CRITICAL
+  references no record answers. It writes `plan.json` (with a size, CRC32 and SHA-256 stamp of every plugin read) and
+  the map as JSON, CSV and `X.esp_FormIDMap.txt`; exit 2 with the STOP reasons. `skqeedit eslify verify <dir>
+  --compacted <folder>` checks plugins compacted into a folder (`compact-light --esl --dependents --out`) against the
+  plan's originals: unlisted records byte-identical, listed ones as planned, no old FormID left, nothing added or
+  lost, the ESL flag and next object ID. `apply-map --map` also reads the catalog's own `X.esp_FormIDMap.txt`.
 - **The map document is always written** (`--no-map-doc` skips it, which is not recommended: without the map
   document later runs - apply-map on dependents, `--dependents` updates, undo - can't follow the renumbering; the
   result carries a note saying so): `skqe-ESLification\<plugin>.json` and `.csv`
