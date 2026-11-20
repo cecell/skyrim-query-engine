@@ -644,6 +644,8 @@
         }
 
         // --- write ---------------------------------------------------------------------------------------------------
+        std::set<std::string> mastersBefore;
+        for (const std::string& m : e.masters_) mastersBefore.insert(Lower(m));
         // Masters first: every plugin the written data names, so no FormID is renumbered afterwards.
         {
             std::set<Handle> named;
@@ -836,6 +838,16 @@
                 Changed(navName(w.nav), "finalize-navmesh", "NAVI.NVMI", w.isNew ? "none" : "set", "rebuilt");
             }
             PutRecord(np, WithBody(node, b));
+        }
+        // The copy of the NAVI brought the masters its whole list named; the entries it does not keep leave some of them unused.
+        for (size_t k = e.masters_.size(); k-- > 0;) {
+            if (mastersBefore.count(Lower(e.masters_[k]))) continue;
+            std::vector<std::string> uses;
+            if (UsesOf(static_cast<uint32_t>(k), &uses, 1) != 0) continue;
+            const OpResult keep = res;
+            const std::string name = e.masters_[k];
+            if (RemoveMasterAt(static_cast<uint32_t>(k), false)) Changed(doc.name(), "remove-master", name, std::to_string(k), "");
+            else res = keep;
         }
         if (!RefreshHedr()) return false;
         res.report = JsonOf(rep);
