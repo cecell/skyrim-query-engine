@@ -423,8 +423,12 @@ struct Engine::Impl {
                 for (const auto& piece : SplitWs(CleanWords(w)))
                     if (piece.find('{') == std::string::npos) vocab.insert(CanonWord(piece, false));
             }
-        if (const Value* fw = root.Find("field_words"))
-            for (const auto& [k, v] : fw->Members()) RegisterFieldWord(k, v.AsString());
+        if (const Value* fw = root.Find("field_words"))  // "word": "CODE"  or  "CODE": ["word", "synonym", ...]
+            for (const auto& [k, v] : fw->Members()) {
+                if (v.IsString()) RegisterFieldWord(k, v.AsString());
+                else
+                    for (const auto& x : v.Items()) RegisterFieldWord(x.AsString(), k);
+            }
         if (const Value* fa = root.Find("field_arrays"))
             for (const auto& [field, def] : fa->Members()) {
                 if (const Value* ws = def.Find("words"))
@@ -477,7 +481,17 @@ struct Engine::Impl {
         if (const Value* t = v.Find("synonyms"))
             for (const auto& [k, c] : t->Members()) canon[k] = c.AsString();
         if (const Value* t = v.Find("fields"))
-            for (const auto& [k, c] : t->Members()) RegisterFieldWord(k, c.AsString());
+            for (const auto& [k, c] : t->Members()) {
+                std::string codes = c.AsString(), one;
+                for (char ch : codes + "|") {
+                    if (ch == '|') {
+                        if (!one.empty()) RegisterFieldWord(k, one);
+                        one.clear();
+                    } else {
+                        one += ch;
+                    }
+                }
+            }
         if (const Value* t = v.Find("values"))
             for (const auto& [kind, m] : t->Members())
                 for (const auto& [k, val] : m.Members()) valueMaps[kind][k] = val.AsString();
@@ -1016,13 +1030,14 @@ struct Engine::Impl {
         }
         {
             auto fw = fieldWords.find(TypeKey(p));
-            if (fw != fieldWords.end()) {
-                std::vector<std::string> tabs;
-                for (const auto& r : Rows("SELECT table_name FROM st_tables WHERE kind = 'child' AND subrecord = ?1 ORDER BY table_name", {fw->second}))
-                    tabs.push_back(r[0]);
-                out.push_back(p + " = field:" + fw->second + tag(IsTaught("fields", lp)) +
-                              (tabs.empty() ? "" : "  (tables " + Join(tabs, ", ") + ")"));
-            }
+            if (fw != fieldWords.end())
+                for (const auto& code : fw->second) {
+                    std::vector<std::string> tabs;
+                    for (const auto& r : Rows("SELECT table_name FROM st_tables WHERE kind = 'child' AND subrecord = ?1 ORDER BY table_name", {code}))
+                        tabs.push_back(r[0]);
+                    for (const auto& t : TypesForCode(code)) tabs.push_back(t);
+                    out.push_back(p + " = field:" + code + tag(IsTaught("fields", lp)) + (tabs.empty() ? "" : "  (" + Join(tabs, ", ") + ")"));
+                }
         }
         auto c = canon.find(lp);
         if (c != canon.end() && c->second != lp) out.push_back(p + " = word:" + c->second + tag(IsTaught("synonyms", lp)));
@@ -3145,29 +3160,29 @@ struct Engine::Impl {
     //   appears at (the highest LVLO level along it) and its chance worked at that level. Lists are followed to
     //   depth 12; a list already on the path is not entered again (cycle).
     //   Not modelled: templates (an NPC using a template's inventory), special-loot flag 8.
-    std::map<std::string, std::string> fieldWords, fieldWordText;  // TypeKey(word) -> subrecord code / as taught
+    std::map<std::string, std::vector<std::string>> fieldWords;  // TypeKey(word) -> its codes (subrecord, SUB.field, SUB.field[i], TYPE:SUB)
+    std::map<std::string, std::string> fieldWordText;           // TypeKey(word) -> as taught
 
     bool TeachField(const std::string& lhs, std::string code, std::string* message) {
-        static const std::regex shape("^[A-Za-z0-9]{4}(\\.[A-Za-z0-9_]+(\\[[0-9]+\\])?)?$");
+        static const std::regex shape("^(?:[A-Za-z0-9_]{4}:)?[A-Za-z0-9]{4}(\\.[A-Za-z0-9_]+)?(\\[[^\\]]+\\])?$");
         if (!std::regex_match(code, shape)) {
-            *message = "field: is a 4-letter subrecord code (CNTO, KWDA, SPLO, SNAM...), or CODE.name for an array column, "
-                       "or CODE.name[3] for one slot of it (DNAM.skill_values[4]).";
+            *message = "field: is a 4-letter subrecord code (CNTO, KWDA, SPLO, SNAM...), SUB.name for a column (DNAM.health), "
+                       "SUB.name[3] for one slot of an array, SUB.name[Flag name] for one flag, and TYPE: in front to limit it to one record type.";
             return true;
         }
-        for (size_t i = 0; i < 4; ++i) code[i] = static_cast<char>(toupper(static_cast<unsigned char>(code[i])));
+        size_t at = code.find(':') != std::string::npos ? code.find(':') + 1 : 0;
+        for (size_t i = 0; i < at; ++i) code[i] = static_cast<char>(toupper(static_cast<unsigned char>(code[i])));
+        for (size_t i = at; i < at + 4; ++i) code[i] = static_cast<char>(toupper(static_cast<unsigned char>(code[i])));
         std::vector<std::string> tabs;
-        if (code.size() > 4) {
-            std::string field = code.substr(0, code.find('[')), table, col, rt;
-            if (hasPlugins && !ArrayColumn(field, &table, &col, &rt)) {
-                *message = "No column " + Lower(field.substr(0, 4)) + "_" + field.substr(5) + " in this database for " + field + ".";
-                return true;
+        if (hasPlugins) {
+            if (code.size() == 4) {
+                for (const auto& r : Rows("SELECT table_name FROM st_tables WHERE kind = 'child' AND subrecord = ?1 ORDER BY table_name", {code}))
+                    tabs.push_back(r[0]);
             }
-            if (!table.empty()) tabs.push_back(table + "." + col);
-        } else if (hasPlugins) {
-            for (const auto& r : Rows("SELECT table_name FROM st_tables WHERE kind = 'child' AND subrecord = ?1 ORDER BY table_name", {code}))
-                tabs.push_back(r[0]);
+            if (tabs.empty())
+                for (const auto& t : TypesForCode(code)) tabs.push_back(t);
             if (tabs.empty()) {
-                *message = "No repeating field " + code + " in this database (st_tables has no child table for it).";
+                *message = "No field " + code + " in this database (no child table and no column for it).";
                 return true;
             }
         }
@@ -3178,7 +3193,7 @@ struct Engine::Impl {
         }
         for (const auto& t : terms) {
             RegisterFieldWord(t, code);
-            TaughtSet("fields", t, code);
+            TaughtSet("fields", t, Join(fieldWords[TypeKey(t)], "|"));
             done.push_back("\"" + t + "\" = field:" + code);
         }
         resolveCache.clear();
@@ -3472,14 +3487,17 @@ struct Engine::Impl {
         size_t fi = w.size(), flen = 0;
         std::string code;
         for (size_t i = 0; i < w.size() && fi == w.size(); ++i)
-            for (const auto& [key, c] : fieldWords) {
-                if (c.find('.') != std::string::npos) continue;  // array words: SkillQuestion
+            for (const auto& [key, cs] : fieldWords) {
+                std::string childCode;
+                for (const auto& c : cs)
+                    if (IsChildCode(c)) childCode = c;  // column words: ColumnQuestion
+                if (childCode.empty()) continue;
                 std::vector<std::string> kw = SplitWs(key);
                 if (kw.empty() || i + kw.size() > w.size()) continue;
                 bool ok = true;
                 for (size_t j = 0; j < kw.size() && ok; ++j) ok = Singular(w[i + j]) == kw[j];
                 if (ok) {
-                    fi = i, flen = kw.size(), code = c;
+                    fi = i, flen = kw.size(), code = childCode;
                     break;
                 }
             }
@@ -3696,40 +3714,170 @@ struct Engine::Impl {
         return true;
     }
 
-    // ------------------------------------------------------------ array field words
-    // teach skills = field:DNAM.skill_values            the whole array column (dnam_skill_values: 18 ints)
-    // teach smithing = field:DNAM.skill_values[4]       one slot of it
-    // The column is <subrecord>_<name> in the record type's table (st_columns). Questions (SkillQuestion):
-    //   Nazeem's skills / Nazeem's smithing           the values, every skill named
-    //   npcs with one handed above 50                 comparisons: above over more than greater than higher than,
-    //   which npcs from X.esm have smithing 100         at least, below under less than fewer than lower than, at most,
-    //   female npcs with destruction magic over 75      equal(s) to exactly (a bare number = equal)
-    //   highest archery npc / top 10 npcs by sneak    ranking (top / highest / best, bottom / lowest / worst)
-    // The stored values are DNAM's. For an NPC with ACBS "auto-calc stats", or a template that supplies the stats
-    // (template flag "Stats" with a TPLT), the game does not use DNAM: those rows are marked, nothing is computed.
+    // ------------------------------------------------------------ column words
+    // A field word can also name a COLUMN of a record type's table, written as the subrecord and field:
+    //   teach health = field:DNAM.health               a plain column (npc_.dnam_health)
+    //   teach outfit = field:DOFT                      a single-subrecord column (npc_.doft)
+    //   teach smithing = field:DNAM.skill_values[4]    one slot of an array column (json)
+    //   teach auto-calc stats = field:ACBS.flags[Auto-calc stats]    one flag by name (yes / no)
+    //   teach class = field:NPC_:CNAM                  "TYPE:" limits a word to one record type
+    // One word may carry several codes ("weight": WEAP DATA.weight, ARMO DATA.weight, NPC_ NAM7); the question's
+    // record type (or the owner record's type) picks the one that exists. Question shapes (ColumnQuestion):
+    //   Nazeem's health / health of Nazeem / Nazeem's skills         the values, flags and enums by name
+    //   npcs with one handed above 50, npcs from X.esm with health over 200      numbers: above over more than greater than
+    //                                                       higher than at least below under less than fewer than lower
+    //                                                       than at most equal to exactly; a bare number = equal
+    //   highest archery npc, top 10 npcs by sneak                     ranking (top / highest / best, bottom / lowest / worst)
+    //   npcs whose race is Nord, npcs with outfit ArmorIronOutfit     form values, matched by editor ID or name
+    //   npcs with auto-calc stats, npcs without auto-calc stats       a flag word
+    // For an NPC with ACBS "auto-calc stats", or a template that supplies the stats (template flag "Stats" with a
+    // TPLT), the game does not use the DNAM values: those rows are marked, nothing is computed.
     std::map<std::string, std::map<int, std::string>> elemNames;  // array field -> slot -> display name
+    std::map<std::string, std::string> codeName;                    // code -> its first word
 
     void RegisterFieldWord(const std::string& term, const std::string& code) {
-        fieldWords[TypeKey(term)] = code;
+        auto& v = fieldWords[TypeKey(term)];
+        if (std::find(v.begin(), v.end(), code) == v.end()) v.push_back(code);
         fieldWordText[TypeKey(term)] = term;
+        if (!codeName.count(code)) codeName[code] = term;
         size_t b = code.find('[');
-        if (b != std::string::npos) {
+        if (b != std::string::npos && isdigit(static_cast<unsigned char>(code[b + 1]))) {
             auto& names = elemNames[code.substr(0, b)];
             int idx = atoi(code.c_str() + b + 1);
             if (!names.count(idx)) names[idx] = term;
         }
     }
-    bool ArrayColumn(const std::string& field, std::string* table, std::string* col, std::string* recType) {
-        size_t dot = field.find('.');
-        if (dot == std::string::npos) return false;
-        *col = Lower(field.substr(0, dot)) + "_" + field.substr(dot + 1);
-        auto r = Rows("SELECT c.table_name, t.record_type FROM st_columns c JOIN st_tables t ON t.table_name = c.table_name WHERE "
-                      "c.column_name = ?1 AND t.kind = 'type'",
-                      {*col});
-        if (r.empty()) return false;
-        *table = r[0][0];
-        *recType = r[0][1];
-        return true;
+
+    struct ColSpec {
+        bool ok = false, array = false;
+        std::string type, table, col, kind, flagKind, enumKind, bitName;
+        int idx = -1;
+    };
+    std::map<std::string, ColSpec> colSpecCache;
+    ColSpec ColSpecFor(const std::string& type, const std::string& codeIn) {
+        const std::string key = type + "/" + codeIn;
+        auto it = colSpecCache.find(key);
+        if (it != colSpecCache.end()) return it->second;
+        ColSpec s;
+        std::string code = codeIn;
+        bool prefixOk = true;
+        size_t colon = code.find(':');
+        if (colon != std::string::npos) {
+            prefixOk = code.substr(0, colon) == type;
+            code = code.substr(colon + 1);
+        }
+        std::string base = code, br;
+        if (size_t b = code.find('['); b != std::string::npos) {
+            base = code.substr(0, b);
+            br = code.substr(b + 1, code.size() - b - 2);
+        }
+        std::string colName = Lower(ReplaceAll(base, ".", "_"));
+        if (prefixOk) {
+            std::string table = Scalar("SELECT table_name FROM st_tables WHERE kind = 'type' AND record_type = ?1", {type});
+            auto r = table.empty() ? std::vector<std::vector<std::string>>() :
+                                     Rows("SELECT kind, coalesce(flag_kind, ''), coalesce(enum_kind, '') FROM st_columns WHERE table_name = ?1 AND column_name = ?2",
+                                          {table, colName});
+            if (!r.empty() && r[0][0] != "key") {
+                s.ok = true;
+                s.type = type, s.table = table, s.col = colName, s.kind = r[0][0], s.flagKind = r[0][1], s.enumKind = r[0][2];
+                s.array = s.kind == "json";
+                if (!br.empty()) {
+                    if (isdigit(static_cast<unsigned char>(br[0]))) s.idx = atoi(br.c_str());
+                    else s.bitName = br;
+                }
+            }
+        }
+        return colSpecCache[key] = s;
+    }
+    std::map<std::string, std::set<std::string>> typesForCodeCache;
+    std::set<std::string> TypesForCode(const std::string& codeIn) {
+        auto it = typesForCodeCache.find(codeIn);
+        if (it != typesForCodeCache.end()) return it->second;
+        std::set<std::string> out;
+        std::string code = codeIn;
+        size_t colon = code.find(':');
+        if (colon != std::string::npos) {
+            if (ColSpecFor(code.substr(0, colon), codeIn).ok) out.insert(code.substr(0, colon));
+        } else {
+            std::string base = code.substr(0, code.find('['));
+            for (const auto& r : Rows("SELECT t.record_type FROM st_columns c JOIN st_tables t ON t.table_name = c.table_name WHERE c.column_name = ?1 AND t.kind = 'type' "
+                                      "AND c.kind <> 'key'",
+                                      {Lower(ReplaceAll(base, ".", "_"))}))
+                out.insert(r[0]);
+        }
+        return typesForCodeCache[codeIn] = out;
+    }
+    std::map<std::string, bool> isChildCodeCache;
+    bool IsChildCode(const std::string& code) {
+        auto it = isChildCodeCache.find(code);
+        if (it != isChildCodeCache.end()) return it->second;
+        return isChildCodeCache[code] = code.size() == 4 && !TypesWithField(code).empty();
+    }
+
+    // flag / enum names
+    std::map<std::string, std::vector<std::pair<int64_t, std::string>>> flagValuesCache, enumValuesCache;
+    const std::vector<std::pair<int64_t, std::string>>& FlagValues(const std::string& kind) {
+        auto it = flagValuesCache.find(kind);
+        if (it != flagValuesCache.end()) return it->second;
+        std::vector<std::pair<int64_t, std::string>> v;
+        for (const auto& r : Rows("SELECT v.bit, v.label FROM ut_flag_kinds k JOIN ut_flag_values v ON v.fk_kind = k.id WHERE k.kind_name = ?1 ORDER BY v.bit", {kind}))
+            v.push_back({_atoi64(r[0].c_str()), r[1]});
+        return flagValuesCache[kind] = v;
+    }
+    const std::vector<std::pair<int64_t, std::string>>& EnumValues(const std::string& kind) {
+        auto it = enumValuesCache.find(kind);
+        if (it != enumValuesCache.end()) return it->second;
+        std::vector<std::pair<int64_t, std::string>> v;
+        for (const auto& r : Rows("SELECT v.position, v.label FROM ut_enum_kinds k JOIN ut_enum_values v ON v.fk_kind = k.id WHERE k.kind_name = ?1 ORDER BY v.position", {kind}))
+            v.push_back({_atoi64(r[0].c_str()), r[1]});
+        return enumValuesCache[kind] = v;
+    }
+    static std::string Squash2(const std::string& s) {
+        std::string o;
+        for (char c : Lower(s))
+            if (isalnum(static_cast<unsigned char>(c))) o += c;
+        return o;
+    }
+    // A stored value as the question shows it: names for flags and enums, the record for a form.
+    std::string ShowValue(const ColSpec& sp, const std::string& v) {
+        if (v.empty()) return "";
+        if (sp.kind == "formid") {
+            int64_t k = _atoi64(v.c_str());
+            return k ? Label(k) : "none";
+        }
+        if (!sp.bitName.empty()) return v == "1" ? "yes" : "no";
+        if (!sp.flagKind.empty()) {
+            const int64_t bits = _atoi64(v.c_str());
+            std::vector<std::string> names;
+            for (const auto& [bit, label] : FlagValues(sp.flagKind))
+                if ((bits >> bit) & 1) names.push_back(label);
+            std::sort(names.begin(), names.end());
+            return names.empty() ? "(none)" : Join(names, ", ");
+        }
+        if (!sp.enumKind.empty()) {
+            for (const auto& [pos, label] : EnumValues(sp.enumKind))
+                if (std::to_string(pos) == v || label == v) return label;
+            return v;
+        }
+        if (sp.kind == "real") {
+            char b[48];
+            snprintf(b, sizeof b, "%.6g", atof(v.c_str()));
+            return b;
+        }
+        return v;
+    }
+    // Form records a phrase names: an editor ID, a name, or (no exact one) a name that contains it.
+    std::vector<int64_t> FormsNamed(const std::string& phrase) {
+        std::vector<int64_t> keys;
+        const std::string p = Trim(phrase);
+        if (p.empty()) return keys;
+        for (const auto& r : Rows("SELECT DISTINCT form_key FROM forms WHERE edid = ?1 COLLATE NOCASE LIMIT 50", {p})) keys.push_back(_atoi64(r[0].c_str()));
+        if (keys.empty() && hasNameIndex)
+            for (const auto& r : Rows("SELECT DISTINCT form_key FROM form_names WHERE name = ?1 COLLATE NOCASE LIMIT 50", {p})) keys.push_back(_atoi64(r[0].c_str()));
+        if (keys.empty())
+            for (const auto& r : Rows("SELECT DISTINCT form_key FROM forms WHERE edid LIKE '%' || ?1 || '%' LIMIT 50", {Squash2(p) == Lower(p) ? p : ReplaceAll(p, " ", "")}))
+                keys.push_back(_atoi64(r[0].c_str()));
+        return keys;
     }
     static std::vector<int64_t> JsonInts(const std::string& text) {
         std::vector<int64_t> out;
@@ -3753,12 +3901,19 @@ struct Engine::Impl {
         if (!s.empty() && s[0] >= 'a' && s[0] <= 'z') s[0] = static_cast<char>(s[0] - 'a' + 'A');
         return s;
     }
+    static bool IsDnamStat(const ColSpec& sp) {
+        return sp.col == "dnam_skill_values" || sp.col == "dnam_health" || sp.col == "dnam_magicka" || sp.col == "dnam_stamina";
+    }
+    // the per-row note: auto-calc / template stats for DNAM values, the level multiplier for ACBS level
+    std::string RowNote(const ColSpec& sp, const std::vector<std::string>& cav) {
+        if (cav.size() < 3) return "";
+        if (IsDnamStat(sp)) return StatsCaveat(cav[0], cav[1], cav[2]);
+        if (sp.col == "acbs_level" && (_atoi64(cav[0].c_str()) & 0x80)) return "PC Level Mult: a multiplier (level / 1000 x player level)";
+        return "";
+    }
 
-    bool SkillQuestion(const std::string& question, int64_t offset, int64_t page, Answer* a) {
+    bool ColumnQuestion(const std::string& question, int64_t offset, int64_t page, Answer* a) {
         if (!hasPlugins) return false;
-        bool any = false;
-        for (const auto& kv : fieldWords) any = any || kv.second.find('.') != std::string::npos;
-        if (!any) return false;
         std::string s = Lower(question);
         for (char& c : s)
             if (c == '?' || c == '!' || c == ',' || c == ';' || c == '"') c = ' ';
@@ -3773,37 +3928,27 @@ struct Engine::Impl {
         for (char& c : s)
             if (c == '-') c = ' ';
         std::vector<std::string> w = QWords(s);
-        // the skill word: the earliest, the longest
+        // the word: the earliest, the longest; its column codes
         size_t fi = w.size(), flen = 0;
-        std::string code;
+        std::vector<std::string> codes;
         for (size_t i = 0; i < w.size() && fi == w.size(); ++i)
-            for (const auto& [key, c] : fieldWords) {
-                if (c.find('.') == std::string::npos) continue;
+            for (const auto& [key, cs] : fieldWords) {
                 std::vector<std::string> kw = SplitWs(key);
                 if (kw.empty() || i + kw.size() > w.size() || kw.size() <= flen) continue;
                 bool ok = true;
                 for (size_t j = 0; j < kw.size() && ok; ++j) ok = Singular(w[i + j]) == kw[j];
-                if (ok) code = c, flen = kw.size(), fi = i;
+                if (!ok) continue;
+                std::vector<std::string> cc;
+                for (const auto& c : cs)
+                    if (!IsChildCode(c) && !TypesForCode(c).empty()) cc.push_back(c);
+                if (cc.empty()) continue;
+                codes = cc, flen = kw.size(), fi = i;
             }
         if (flen == 0) return false;
-        if (fi == w.size()) return false;
-        std::string field = code;
-        int idx = -1;
-        if (size_t b = code.find('['); b != std::string::npos) field = code.substr(0, b), idx = atoi(code.c_str() + b + 1);
-        std::string table, col, recType;
-        if (!ArrayColumn(field, &table, &col, &recType)) return false;
-        auto& names = elemNames[field];
-        std::vector<std::string> skillList;  // slot names, in order
-        for (const auto& [i, nm] : names) {
-            if (static_cast<size_t>(i) >= skillList.size()) skillList.resize(static_cast<size_t>(i) + 1);
-            skillList[static_cast<size_t>(i)] = Cap(nm);
-        }
-        auto slotName = [&](size_t i) { return i < skillList.size() && !skillList[i].empty() ? skillList[i] : "#" + std::to_string(i); };
-        const bool isNpc = table == npcTable;
-        const std::string caveatCols = isNpc ? ", n.acbs_flags, n.acbs_template_flags, n.tplt" : ", NULL, NULL, NULL";
-        static const std::initializer_list<const char*> stops = {"how", "many", "number", "of", "count", "list", "show", "me", "which", "what", "whats", "what's", "all", "the", "give",
-                                                                  "tell", "total", "are", "there", "is", "do", "does", "a", "an", "any", "with", "that", "who", "have",
-                                                                  "has", "having", "by", "for", "in", "at", "skill", "level", "ranked", "sorted", "order"};
+        const std::string phrase = Join(std::vector<std::string>(w.begin() + fi, w.begin() + fi + flen), " ");
+        static const std::initializer_list<const char*> stops = {
+            "how", "many", "number", "of", "count", "list", "show", "me", "which", "what", "whats", "what's", "all", "the", "give", "tell", "total", "are", "there", "is",
+            "do", "does", "a", "an", "any", "with", "that", "who", "have", "has", "having", "by", "for", "in", "at", "whose", "where", "ranked", "sorted", "order", "its", "their", "own"};
         const std::string prev = fi > 0 ? w[fi - 1] : "";
         std::string owner;
         bool ownerMode = false;
@@ -3820,79 +3965,141 @@ struct Engine::Impl {
             owner = Join(o, " ");
         }
         a->table = Table{};
-        a->table.columns = {"record", "skill", "value", "note"};
+        a->table.columns = {"record", "field", "value", "note"};
         a->table.numeric = {false, false, true, false};
         int64_t caveats = 0, subjectsN = 0;
-        std::string headline, scopeText;
+        std::string headline, scopeText, footer;
+        bool dnamStats = false;
+        auto fieldTitle = [&](const ColSpec& sp, size_t slot) {
+            if (sp.array) {
+                auto& names = elemNames[codes.empty() ? "" : codes[0].substr(0, codes[0].find('['))];
+                auto f = names.find(static_cast<int>(slot));
+                return f != names.end() ? Cap(f->second) : "#" + std::to_string(slot);
+            }
+            return Cap(codes.size() == 1 && codeName.count(codes[0]) ? codeName[codes[0]] : phrase);
+        };
+        // the codes' column spec for a record type
+        auto specFor = [&](const std::string& type) {
+            for (const auto& c : codes) {
+                ColSpec sp = ColSpecFor(type, c);
+                if (sp.ok) return sp;
+            }
+            return ColSpec();
+        };
+        const bool isNpcTable = true;
+        (void)isNpcTable;
+        auto cavCols = [&](const ColSpec& sp) { return sp.table == npcTable ? ", n.acbs_flags, n.acbs_template_flags, n.tplt" : ", NULL, NULL, NULL"; };
         if (ownerMode) {
             if (owner.empty()) return false;
             Resolved r = ResolveForm(owner, true);
             if (!r.ok) return false;
-            std::vector<int64_t> keys;
-            for (const auto& row : r.rows)
-                if (Item(row.first).type == recType && keys.size() < 12) keys.push_back(row.first);
-            if (keys.empty()) return false;
-            for (int64_t k : keys) {
+            std::vector<std::pair<int64_t, ColSpec>> subs;
+            for (const auto& row : r.rows) {
+                ColSpec sp = specFor(Item(row.first).type);
+                if (sp.ok && subs.size() < 12) subs.push_back({row.first, sp});
+            }
+            if (subs.empty()) return false;
+            for (const auto& [k, sp] : subs) {
                 const ItemInfo ii = Item(k);
-                auto rows = Rows("SELECT n.\"" + col + "\"" + caveatCols + " FROM \"" + table + "\" n WHERE n.form_key = ?1 AND n.plugin_no = ?2",
+                auto rows = Rows("SELECT n.\"" + sp.col + "\"" + cavCols(sp) + " FROM \"" + sp.table + "\" n WHERE n.form_key = ?1 AND n.plugin_no = ?2",
                                  {std::to_string(k), std::to_string(ii.plugin)});
                 if (rows.empty()) continue;
                 ++subjectsN;
-                const std::string note = StatsCaveat(rows[0][1], rows[0][2], rows[0][3]);
+                const std::vector<std::string> cav(rows[0].begin() + 1, rows[0].end());
+                const std::string note = RowNote(sp, cav);
+                dnamStats = dnamStats || IsDnamStat(sp);
                 if (!note.empty()) ++caveats;
-                std::vector<int64_t> vals = JsonInts(rows[0][0]);
-                for (size_t i = 0; i < vals.size(); ++i)
-                    if (idx < 0 || static_cast<size_t>(idx) == i) a->table.rows.push_back({Label(k), slotName(i), std::to_string(vals[i]), note});
+                if (sp.array) {
+                    std::vector<int64_t> vals = JsonInts(rows[0][0]);
+                    for (size_t i = 0; i < vals.size(); ++i)
+                        if (sp.idx < 0 || static_cast<size_t>(sp.idx) == i) a->table.rows.push_back({Label(k), fieldTitle(sp, i), std::to_string(vals[i]), note});
+                } else {
+                    ColSpec shown = sp;
+                    a->table.rows.push_back({Label(k), fieldTitle(sp, 0), ShowValue(shown, rows[0][0]), note});
+                }
             }
-            headline = (idx < 0 ? "Skills of " : slotName(static_cast<size_t>(idx)) + " of ") + (keys.size() == 1 ? Label(keys[0]) : owner);
+            if (a->table.rows.empty()) return false;
+            headline = Cap(phrase) + " of " + (subs.size() == 1 ? Label(subs[0].first) : owner);
         } else {
-            // comparison or ranking
             bool rankDesc = false, rank = false;
             int64_t topN = 10;
             for (size_t i = 0; i < w.size(); ++i) {
-                if (In(w[i], {"highest", "best", "top", "strongest", "most"})) rank = true, rankDesc = true;
-                else if (In(w[i], {"lowest", "worst", "bottom", "weakest", "least"}) && !(i > 0 && w[i - 1] == "at")) rank = true, rankDesc = false;
-                if (rank && In(w[i], {"top", "bottom"}) && i + 1 < w.size() && !w[i + 1].empty() && isdigit(static_cast<unsigned char>(w[i + 1][0]))) topN = atoll(w[i + 1].c_str());
+                if (In(w[i], {"highest", "best", "top", "strongest"})) rank = true, rankDesc = true;
+                else if (In(w[i], {"lowest", "worst", "bottom", "weakest"})) rank = true, rankDesc = false;
+                if (rank && In(w[i], {"top", "bottom"}) && i + 1 < w.size() && !w[i + 1].empty() && isdigit(static_cast<unsigned char>(w[i + 1][0])))
+                    topN = atoll(w[i + 1].c_str());
             }
-            if (idx < 0) return false;
-            std::string cmp;
-            int64_t num = 0;
+            bool negate = false;
+            for (size_t i = 0; i < fi; ++i)
+                if (In(w[i], {"without", "lacking", "not", "no"})) negate = true;
+            // the right of the word: a comparison, a number, or a value phrase
             std::vector<std::string> right(w.begin() + fi + flen, w.end());
-            while (!right.empty() && In(right[0], {"of", "is", "are", "a", "level", "skill", "has"})) right.erase(right.begin());
-            if (!rank) {
-                static const std::vector<std::pair<std::vector<std::string>, std::string>> ops = {
-                    {{"greater", "than", "or", "equal", "to"}, ">="}, {{"at", "least"}, ">="}, {{"greater", "than"}, ">"}, {{"more", "than"}, ">"},
-                    {{"higher", "than"}, ">"}, {{"above"}, ">"}, {{"over"}, ">"}, {{"fewer", "than"}, "<"}, {{"less", "than"}, "<"}, {{"lower", "than"}, "<"},
-                    {{"below"}, "<"}, {{"under"}, "<"}, {{"at", "most"}, "<="}, {{"equal", "to"}, "="}, {{"equals"}, "="}, {{"equal"}, "="}, {{"exactly"}, "="}};
-                size_t used = 0;
-                for (const auto& [ph, op] : ops)
-                    if (right.size() >= ph.size() && std::equal(ph.begin(), ph.end(), right.begin())) {
-                        cmp = op, used = ph.size();
-                        break;
-                    }
-                if (cmp.empty()) cmp = "=";
-                if (used >= right.size() || right[used].empty() || !isdigit(static_cast<unsigned char>(right[used][0]))) return false;
-                num = atoll(right[used].c_str());
-            }
+            while (!right.empty() && In(right[0], {"of", "is", "are", "a", "has", "=", "equals", "equal", "to", "as", "be", "was", "the"}) &&
+                   !(right[0] == "equal" || right[0] == "equals")) right.erase(right.begin());
             // the records: what is left of the sentence
             std::vector<std::string> left;
             for (size_t i = 0; i < fi; ++i)
-                if (!In(w[i], stops) && !In(w[i], {"highest", "best", "top", "lowest", "worst", "bottom", "strongest", "weakest"}) &&
+                if (!In(w[i], stops) && !In(w[i], {"highest", "best", "top", "lowest", "worst", "bottom", "strongest", "weakest", "without", "lacking", "not", "no"}) &&
                     !isdigit(static_cast<unsigned char>(w[i][0])))
                     left.push_back(w[i]);
             if (rank)
                 for (size_t i = fi + flen; i < w.size(); ++i)
                     if (!In(w[i], stops) && !isdigit(static_cast<unsigned char>(w[i][0]))) left.push_back(w[i]);
             Noun noun;
+            std::vector<std::string> types;
             if (left.empty()) {
-                noun.type = recType;
+                std::set<std::string> ts;
+                for (const auto& c : codes)
+                    for (const auto& t : TypesForCode(c)) ts.insert(t);
+                if (ts.size() != 1) return false;
+                noun.type = *ts.begin();
             } else if (!ParseNoun(left, &noun) || noun.type.empty()) {
                 return false;
             }
-            std::vector<std::string> codes;
-            for (const auto& c : SplitWs(ReplaceAll(noun.type, ",", " ")))
-                if (c == recType) codes.push_back(c);
-            if (codes.empty()) return false;
+            std::vector<ColSpec> specs;
+            for (const auto& t : SplitWs(ReplaceAll(noun.type, ",", " "))) {
+                ColSpec sp = specFor(t);
+                if (sp.ok) specs.push_back(sp);
+            }
+            if (specs.empty()) return false;
+            const ColSpec& first = specs[0];
+            // what the question asks of the value
+            enum class Op { None, Cmp, Rank, Form, Enum, Bit } op = Op::None;
+            std::string cmp;
+            int64_t num = 0;
+            std::string valuePhrase;
+            const bool numeric = !first.array || first.idx >= 0 ? (first.kind == "int" || first.kind == "real" || first.array) &&
+                                                                      first.flagKind.empty() && first.enumKind.empty() && first.bitName.empty()
+                                                                : false;
+            if (!first.bitName.empty()) {
+                op = Op::Bit;
+            } else if (rank && numeric) {
+                op = Op::Rank;
+            } else if (numeric) {
+                static const std::vector<std::pair<std::vector<std::string>, std::string>> ops = {
+                    {{"greater", "than", "or", "equal", "to"}, ">="}, {{"at", "least"}, ">="}, {{"greater", "than"}, ">"}, {{"more", "than"}, ">"},
+                    {{"higher", "than"}, ">"}, {{"above"}, ">"}, {{"over"}, ">"}, {{"fewer", "than"}, "<"}, {{"less", "than"}, "<"}, {{"lower", "than"}, "<"},
+                    {{"below"}, "<"}, {{"under"}, "<"}, {{"at", "most"}, "<="}, {{"equal", "to"}, "="}, {{"equals"}, "="}, {{"equal"}, "="}, {{"exactly"}, "="}};
+                size_t used = 0;
+                while (!right.empty() && In(right[0], {"level", "skill"}) && false) right.erase(right.begin());
+                for (const auto& [ph, o] : ops)
+                    if (right.size() >= ph.size() && std::equal(ph.begin(), ph.end(), right.begin())) {
+                        cmp = o, used = ph.size();
+                        break;
+                    }
+                if (cmp.empty()) cmp = "=";
+                if (used >= right.size() || right[used].empty() || !(isdigit(static_cast<unsigned char>(right[used][0])) || right[used][0] == '-')) return false;
+                num = atoll(right[used].c_str());
+                op = Op::Cmp;
+            } else if (first.kind == "formid" && !right.empty()) {
+                op = Op::Form;
+                valuePhrase = Join(right, " ");
+            } else if (!first.enumKind.empty() && !right.empty()) {
+                op = Op::Enum;
+                valuePhrase = Join(right, " ");
+            } else {
+                return false;
+            }
             std::string pno;
             if (!pluginName.empty()) {
                 pno = Scalar("SELECT plugin_no FROM plugins WHERE name = ?1 COLLATE NOCASE", {pluginName});
@@ -3903,50 +4110,103 @@ struct Engine::Impl {
                 }
                 pluginName = Scalar("SELECT name FROM plugins WHERE plugin_no = ?1", {pno});
             }
-            for (const auto& t : tempTables) Exec("DELETE FROM " + t);
-            typeFilter.clear();
-            for (const auto& c : codes) Exec("INSERT INTO s_type VALUES(NULL, '" + c + "')");
-            FillNoun(noun);
-            const std::string val = "CAST(json_extract(n.\"" + col + "\", '$[" + std::to_string(idx) + "]') AS INTEGER)";
-            std::string sql = "SELECT f.form_key, " + val + " AS v" + caveatCols + " FROM forms f JOIN \"" + table +
-                              "\" n ON n.form_key = f.form_key AND n.plugin_no = f.plugin_no WHERE f.is_winner AND " + typeFilter +
-                              " AND json_extract(n.\"" + col + "\", '$[" + std::to_string(idx) + "]') IS NOT NULL";
-            if (!pno.empty()) {
-                bool from = pluginWord == "from" || pluginWord == "by" || pluginWord == "added by";
-                sql += from ? " AND (f.form_key >> 24) = " + pno : " AND EXISTS(SELECT 1 FROM forms x WHERE x.form_key = f.form_key AND x.plugin_no = " + pno + ")";
-                scopeText = std::string(from ? " added by " : " in ") + pluginName;
+            std::string valueText;  // for the headline
+            std::vector<std::pair<double, std::vector<std::string>>> collected;
+            for (const auto& sp : specs) {
+                for (const auto& t : tempTables) Exec("DELETE FROM " + t);
+                typeFilter.clear();
+                Exec("INSERT INTO s_type VALUES(NULL, '" + sp.type + "')");
+                FillNoun(noun);
+                std::string val;
+                if (sp.array) val = "CAST(json_extract(n.\"" + sp.col + "\", '$[" + std::to_string(sp.idx) + "]') AS INTEGER)";
+                else if (op == Op::Bit) {
+                    int bit = -1;
+                    for (const auto& [b, label] : FlagValues(sp.flagKind))
+                        if (Squash2(label) == Squash2(sp.bitName)) bit = static_cast<int>(b);
+                    if (bit < 0) return false;
+                    val = "((n.\"" + sp.col + "\" >> " + std::to_string(bit) + ") & 1)";
+                } else {
+                    val = "n.\"" + sp.col + "\"";
+                }
+                std::string cond;
+                if (op == Op::Cmp) cond = " AND v " + cmp + " " + std::to_string(num);
+                else if (op == Op::Bit) cond = std::string(" AND v = ") + (negate ? "0" : "1");
+                else if (op == Op::Form) {
+                    std::vector<int64_t> keys = FormsNamed(valuePhrase);
+                    if (keys.empty()) {
+                        a->kind = Answer::Kind::Unknown;
+                        a->message = "No record is named \"" + valuePhrase + "\".";
+                        return true;
+                    }
+                    std::string list;
+                    for (int64_t k : keys) list += (list.empty() ? "" : ",") + std::to_string(k);
+                    cond = " AND v IN (" + list + ")";
+                    valueText = keys.size() == 1 ? Label(keys[0]) : valuePhrase;
+                } else if (op == Op::Enum) {
+                    std::string list;
+                    for (const auto& [pos, label] : EnumValues(sp.enumKind))
+                        if (Squash2(label) == Squash2(valuePhrase)) list += (list.empty() ? "" : ",") + std::to_string(pos);
+                    if (list.empty()) {
+                        std::vector<std::string> opts;
+                        for (const auto& [pos, label] : EnumValues(sp.enumKind)) opts.push_back(label);
+                        a->kind = Answer::Kind::Unknown;
+                        a->message = "\"" + valuePhrase + "\" is not one of: " + Join(opts, ", ");
+                        return true;
+                    }
+                    cond = " AND v IN (" + list + ")";
+                    valueText = valuePhrase;
+                }
+                std::string sql = "SELECT f.form_key, " + val + " AS v" + cavCols(sp) + " FROM forms f JOIN \"" + sp.table +
+                                  "\" n ON n.form_key = f.form_key AND n.plugin_no = f.plugin_no WHERE f.is_winner AND " + typeFilter + " AND " + val + " IS NOT NULL" + cond;
+                if (!pno.empty()) {
+                    bool from = pluginWord == "from" || pluginWord == "by" || pluginWord == "added by";
+                    sql += from ? " AND (f.form_key >> 24) = " + pno : " AND EXISTS(SELECT 1 FROM forms x WHERE x.form_key = f.form_key AND x.plugin_no = " + pno + ")";
+                    scopeText = std::string(from ? " added by " : " in ") + pluginName;
+                }
+                sql += std::string(" ORDER BY v ") + (op == Op::Rank && !rankDesc ? "ASC" : "DESC") + ", f.form_key";
+                if (op == Op::Rank) sql += " LIMIT " + std::to_string(std::max<int64_t>(1, topN));
+                for (const auto& r : Rows(sql, {})) {
+                    ++subjectsN;
+                    const std::vector<std::string> cav(r.begin() + 2, r.end());
+                    const std::string note = RowNote(sp, cav);
+                    dnamStats = dnamStats || IsDnamStat(sp);
+                    if (!note.empty()) ++caveats;
+                    collected.push_back({atof(r[1].c_str()), {Label(_atoi64(r[0].c_str())), fieldTitle(sp, static_cast<size_t>(std::max(0, sp.idx))), ShowValue(sp, r[1]), note}});
+                }
             }
-            if (!rank) sql += " AND v " + cmp + " " + std::to_string(num);
-            sql += std::string(" ORDER BY v ") + (rank && !rankDesc ? "ASC" : "DESC") + ", f.form_key";
-            if (rank) sql += " LIMIT " + std::to_string(std::max<int64_t>(1, topN));
-            auto rows = Rows(sql, {});
             for (const auto& t : tempTables) Exec("DELETE FROM " + t);
-            const std::string sk = slotName(static_cast<size_t>(idx));
-            for (const auto& r : rows) {
-                ++subjectsN;
-                const std::string note = StatsCaveat(r[2], r[3], r[4]);
-                if (!note.empty()) ++caveats;
-                a->table.rows.push_back({Label(_atoi64(r[0].c_str())), sk, r[1], note});
+            if (op == Op::Rank) {
+                std::stable_sort(collected.begin(), collected.end(), [&](const auto& x, const auto& y) { return rankDesc ? x.first > y.first : x.first < y.first; });
+                if (static_cast<int64_t>(collected.size()) > topN) collected.resize(static_cast<size_t>(std::max<int64_t>(1, topN)));
             }
+            for (auto& c : collected) a->table.rows.push_back(c.second);
+            const std::string sk = fieldTitle(first, static_cast<size_t>(std::max(0, first.idx)));
             std::string who = Join(noun.labels, ", ");
-            who = (who.empty() ? "" : who + " ") + recType;
+            who = (who.empty() ? "" : who + " ") + noun.type;
             static const std::map<std::string, std::string> words = {{">", "above"}, {">=", "at least"}, {"<", "below"}, {"<=", "at most"}, {"=", "exactly"}};
-            if (rank)
-                headline = std::string(rankDesc ? "Top " : "Bottom ") + std::to_string(rows.size()) + " " + who + scopeText + " by " + sk;
-            else
-                headline = std::to_string(rows.size()) + " " + who + scopeText + " with " + sk + " " + words.at(cmp) + " " + std::to_string(num);
-            a->countValue = static_cast<int64_t>(rows.size());
+            const std::string n = std::to_string(a->table.rows.size());
+            if (op == Op::Rank) headline = std::string(rankDesc ? "Top " : "Bottom ") + n + " " + who + scopeText + " by " + sk;
+            else if (op == Op::Cmp) headline = n + " " + who + scopeText + " with " + sk + " " + words.at(cmp) + " " + std::to_string(num);
+            else if (op == Op::Bit) headline = n + " " + who + scopeText + (negate ? " without " : " with ") + sk;
+            else headline = n + " " + who + scopeText + " with " + sk + " " + valueText;
+            a->countValue = static_cast<int64_t>(a->table.rows.size());
         }
         a->kind = Answer::Kind::Rows;
         a->unit = "rows";
         if (ownerMode) a->countValue = static_cast<int64_t>(a->table.rows.size());
         a->resolved = headline;
-        if (isNpc) {
+        if (dnamStats) {
             a->resolved += caveats ? ": " + std::to_string(caveats) + " of " + std::to_string(subjectsN) +
                                          " use auto-calc stats or template stats (marked in the note column): the game does not use their DNAM values"
                                    : "";
-            a->note = "Values are the NPC's DNAM skill values. For an NPC with ACBS \"auto-calc stats\", or a template that supplies stats, the game "
-                      "does not use them; those rows are marked and no auto-calc value is computed.";
+            footer = "Values are the NPC's DNAM values. For an NPC with ACBS \"auto-calc stats\", or a template that supplies stats, the game does not use "
+                     "them; those rows are marked and no auto-calc value is computed.";
+            bool basePool = false;
+            for (const auto& c : codes) basePool = basePool || c == "DNAM.health" || c == "DNAM.magicka" || c == "DNAM.stamina";
+            if (basePool)
+                footer += " DNAM health / magicka / stamina are base values the game adds to what the class and the level give (with the ACBS offsets); "
+                          "they are not the in-game totals.";
+            a->note = footer;
         }
         a->total = static_cast<int64_t>(a->table.rows.size());
         a->offset = std::min<int64_t>(offset, a->total);
@@ -3956,7 +4216,7 @@ struct Engine::Impl {
             a->table.rows = rows;
         }
         a->interpreted = question;
-        a->sql = "(array field question: " + field + ")";
+        a->sql = "(column question)";
         Interpretation in;
         in.family = "x_field";
         in.slots.push_back({"q", "text", question, -1});
@@ -3965,7 +4225,7 @@ struct Engine::Impl {
         return true;
     }
     bool AnyFieldQuestion(const std::string& q, int64_t offset, int64_t page, Answer* a) {
-        return SkillQuestion(q, offset, page, a) || FieldQuestion(q, offset, page, a);
+        return ColumnQuestion(q, offset, page, a) || FieldQuestion(q, offset, page, a);
     }
 
     // ------------------------------------------------------------ ask

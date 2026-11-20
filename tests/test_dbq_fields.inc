@@ -214,7 +214,7 @@ inline void Run() {
     a = ask("how many female npcs from Mod.esp have a weapon in their carried stuff");
     CHECK(a.countValue == 6);
     CHECK(e.Teach("teach bogus = field:ZZZZ", &msg));
-    CHECK(msg.find("No repeating field") != std::string::npos);
+    CHECK(msg.find("No field ZZZZ") != std::string::npos);
     CHECK(e.Teach("teach nonsense = field:CNTO type:WEAP", &msg));
     CHECK(msg.find("stands alone") != std::string::npos);
 
@@ -250,7 +250,39 @@ inline void Run() {
     a = ask("npcs from Mod.esp with bowmanship 30");
     CHECK(a.table.rows.size() == 1 && Cell5(a, "SkillA", 2) == "30");
     CHECK(e.Teach("teach foo = field:DNAM.nope", &msg));
-    CHECK(msg.find("No column") != std::string::npos);
+    CHECK(msg.find("No field") != std::string::npos);
+
+    // ---- column words: plain columns (DNAM.health ...), flags, form values
+    a = ask("SkillA's health");
+    CHECK(a.table.rows.size() == 1 && a.table.rows[0][2] == "100" && a.table.rows[0][3].empty());
+    a = ask("SkillC's health");
+    CHECK(a.table.rows.size() == 1 && a.table.rows[0][3] == "auto-calc stats");
+    CHECK(a.note.find("base values") != std::string::npos && a.note.find("not the in-game totals") != std::string::npos);
+    a = ask("SkillA's mana");
+    CHECK(a.table.rows.size() == 1 && a.table.rows[0][2] == "50" && a.table.rows[0][1] == "Magicka");
+    a = ask("hit points of SkillA");
+    CHECK(a.table.rows.size() == 1 && a.table.rows[0][2] == "100");
+    a = ask("npcs from Mod.esp with health over 60");
+    CHECK(a.table.rows.size() == 4);  // A, B, C, D; the others have no DNAM
+    a = ask("npcs from Mod.esp with stamina below 60");
+    CHECK(a.table.rows.size() == 4);
+    a = ask("SkillA's level");
+    CHECK(a.table.rows.size() == 1 && a.table.rows[0][2] == "1");
+    a = ask("SkillA's flags");
+    CHECK(a.table.rows.size() == 1 && a.table.rows[0][2].find("Female") != std::string::npos);
+    a = ask("npcs from Mod.esp with auto-calc stats");  // a flag word: yes
+    CHECK(a.table.rows.size() == 1 && Cell5(a, "SkillC", 2) == "yes");
+    a = ask("npcs from Mod.esp without auto calc stats");
+    CHECK(a.table.rows.size() >= 10 && Cell5(a, "SkillC", 2) == "<none>");
+    a = ask("npcs from Mod.esp whose template is F1Direct");  // a form value, by editor ID
+    CHECK(a.table.rows.size() == 1 && Cell5(a, "SkillD", 2).find("F1Direct") != std::string::npos);
+    // a word of my own over a plain column, limited to a type
+    CHECK(e.Teach("teach vitality = field:NPC_:DNAM.health", &msg));
+    a = ask("npcs from Mod.esp with vitality above 60");
+    CHECK(a.table.rows.size() == 4);
+    // "level" as a column word does not take over the leveled-list question
+    a = ask("how many female npcs from Mod.esp have a weapon in their inventory at level 10");
+    CHECK(a.countValue == 6);
 
     // paging an x_field answer through Run
     a = ask("how many female npcs from Mod.esp have a weapon in their inventory");
