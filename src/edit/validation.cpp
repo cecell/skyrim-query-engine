@@ -1,6 +1,7 @@
 // The validation layer of `skqeedit check`. See validation.h.
 #include "edit/persistence.h"
 #include "edit/validation.h"
+#include "edit/nav_geometry.h"
 #include "edit/cycles.h"
 
 #include <algorithm>
@@ -1770,6 +1771,50 @@ void NavmTriangles(CodeCtx& c) {
     }
 }
 
+// C-NAVM-012 / 013 / 014 / 015 / 016: the geometry itself (see nav_geometry.h): non-finite vertices, triangles that repeat
+// a vertex, the grid's cell count, a missing grid, flat triangles. Run once, under the id asked for.
+void NavmGeometry(CodeCtx& c) {
+    for (size_t k = 0; k < c.rr.subs.size(); ++k) {
+        if (c.rr.sigs[k] != "NVNM") continue;
+        Value v;
+        NavMesh m;
+        if (!c.DecodeAt(k, &v) || !NavMeshFromValue(v, &m, nullptr)) continue;
+        const std::string& id = c.rule->id;
+        size_t reported = 0, found = 0;
+        auto report = [&](const std::string& field, const std::string& value) {
+            ++found;
+            if (reported++ < 20) c.Report("NVNM." + field, value, "");
+        };
+        char b[160];
+        if (id == "C-NAVM-012") {
+            for (size_t i = 0; i < m.vertices.size(); ++i) {
+                const NavVertex& p = m.vertices[i];
+                if (NavFinite(p)) continue;
+                snprintf(b, sizeof(b), "(%g, %g, %g)", p.x, p.y, p.z);
+                report("vertices[" + std::to_string(i) + "]", b);
+            }
+        } else if (id == "C-NAVM-013" || id == "C-NAVM-016") {
+            for (size_t t = 0; t < m.triangles.size(); ++t) {
+                const NavTriangle& tr = m.triangles[t];
+                if (id == "C-NAVM-013") {
+                    if (tr.v[0] == tr.v[1] || tr.v[1] == tr.v[2] || tr.v[0] == tr.v[2])
+                        report("triangles[" + std::to_string(t) + "]", "vertices " + std::to_string(tr.v[0]) + ", " + std::to_string(tr.v[1]) + ", " + std::to_string(tr.v[2]));
+                } else if (tr.v[0] < m.vertices.size() && tr.v[1] < m.vertices.size() && tr.v[2] < m.vertices.size() &&
+                           NavFlat(m.vertices[tr.v[0]], m.vertices[tr.v[1]], m.vertices[tr.v[2]])) {
+                    report("triangles[" + std::to_string(t) + "]", "vertices " + std::to_string(tr.v[0]) + ", " + std::to_string(tr.v[1]) + ", " + std::to_string(tr.v[2]));
+                }
+            }
+        } else if (id == "C-NAVM-014") {
+            // The grid is divisor x divisor cells (more than 12 is C-NAVM-001's; the count is judged up to 255).
+            if (m.divisor >= 0 && m.divisor <= 255 && static_cast<int64_t>(m.cellCount) != m.divisor * m.divisor)
+                report("cells", std::to_string(m.cellCount) + " cells for divisor " + std::to_string(m.divisor));
+        } else if (id == "C-NAVM-015") {
+            if (m.divisor == 0 && !m.triangles.empty()) report("divisor", "0 with " + std::to_string(m.triangles.size()) + " triangles");
+        }
+        if (found > 20) c.Report("NVNM", std::to_string(found) + " values", "NVNM: " + std::to_string(found - 20) + " more values like the ones above; " + c.rule->expect);
+    }
+}
+
 size_t FirstOf(const RecordRun& rr, const char* sig, size_t from = 0) {
     for (size_t k = from; k < rr.sigs.size(); ++k)
         if (rr.sigs[k] == sig) return k;
@@ -2004,6 +2049,8 @@ struct CodeRule {
 };
 const CodeRule kCodeRules[] = {
     {"C-NAVM-002", NavmTriangles}, {"C-NAVM-003", NavmTriangles}, {"C-NAVM-005", NavmTriangles}, {"C-NAVM-006", NavmTriangles},
+    {"C-NAVM-012", NavmGeometry},  {"C-NAVM-013", NavmGeometry},  {"C-NAVM-014", NavmGeometry},  {"C-NAVM-015", NavmGeometry},
+    {"C-NAVM-016", NavmGeometry},
     {"A-CELL-004", CellXclc},      {"A-CELL-022", Xwcn},          {"A-AVIF-001", AvifCnam},      {"A-COLL-002", CollIntv},
     {"B-IMAD-001", ImadOrder},     {"C-LAND-006", LandVtxt},      {"D-QUST-005", QustAliasUnique}, {"D-QUST-006", QustQsta},
     {"D-QUST-008", QustLogEntries}, {"S-SHARED-105", QustCoct},    {"E-WTHR-005", WthrSize},      {"G-SHARED-002", ChanceSum},

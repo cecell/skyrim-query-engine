@@ -8,6 +8,7 @@
 
 #include "edit/upgrade_le.h"
 #include "edit/vmad.h"
+#include "edit/nav_geometry.h"
 #include "data_files.h"
 #include "itm.h"
 #include "plugin.h"
@@ -9816,6 +9817,7 @@ struct Editor::Impl {
 #include "edit/ops_clean.inc"
 #include "edit/ops_items.inc"
 #include "edit/ops_cycles.inc"
+#include "edit/ops_navgeom.inc"
 
     bool Dispatch(const Value& op) {
         if (op.kind() != Value::Kind::Map) return Fail("bad_op", "an op is a JSON object");
@@ -9896,6 +9898,9 @@ struct Editor::Impl {
         if (name == "add-condition") return OpAddCondition(op);
         if (name == "move-condition") return OpMoveCondition(op);
         if (name == "move-sub") return OpMoveSub(op);
+        if (name == "move-vertex") return OpMoveVertex(op);
+        if (name == "move-edge") return OpMoveEdge(op);
+        if (name == "snap-edge-to-cell-border") return OpSnapEdge(op);
         if (name == "undelete-refs") return OpClean(op, true, false);
         if (name == "clean-itm") return OpClean(op, false, true);
         if (name == "clean") return OpClean(op, true, true);
@@ -11595,6 +11600,24 @@ const char* OpHelp() {
       entries, SCEN phases, PACK data inputs and their IDs (other data names
       them by place: order_semantic), conditions (move-condition: bad_op).
       Counts stay; the same place is "unchanged".
+)" R"(  Navmesh geometry (NAVM NVNM; the vertices are {x, y, z} floats). Only the moved vertices' floats change. A triangle holds
+  vertex indices, so a vertex moves for every triangle that uses it (a vertex another navmesh or an unshared copy holds
+  at the same place stays: a warning names it). Every op keeps the geometry sound: bad_index (vertex, triangle or edge
+  out of range), bad_geometry (a triangle that uses the vertices names one the navmesh lacks), bad_value (NaN, infinity,
+  past float32), degenerate_triangle (a triangle that was sound would repeat a point or be flat: force writes it, with
+  a warning), cell_crossing (an exterior navmesh's vertex would leave its cell, the border counting as inside: the
+  question, confirm it or force). A winding flip is a warning. The result's "stale" says what the move left out of date,
+  and none of it is rebuilt: the triangle grid (bounds and cells), the edge links and door links on triangles that use
+  a moved vertex, and the navmesh's NAVI entry (its position average, links and island bounds).
+  {"op":"move-vertex","form":F,"index":i,"x":X,"y":Y,"z":Z[,"force":true]}
+  {"op":"move-edge","form":F,"triangle":t,"edge":e,"a":{"x":..,"y":..,"z":..},"b":{"x":..,"y":..,"z":..}[,"force":true]}
+      Sets both end points of edge e of triangle t (edge 0 runs from its vertex 0 to 1, 1 from 1 to 2, 2 from 2 to 0):
+      a is where the first of the two goes, b the second. bad_geometry when the two ends are one vertex.
+  {"op":"snap-edge-to-cell-border","form":F,"triangle":t,"edge":e[,"force":true]}
+      An open edge (no neighbour, no edge link; else edge_not_open) of an exterior navmesh (else not_exterior) goes onto
+      the nearest cell line of its cell (4096 units; east, west, north or south, by the larger of the two ends'
+      distances): both ends take the line's coordinate, the other two stay. too_far when that is over 64 units away
+      (force). An edge already on the line is "unchanged".
   Conditions: set CTDA[n].type_flags changing the Use Global bit needs the
       new comparison value in the same op ("comp_value": a GLOB, or a number),
       unless it is zero (force zeroes it); set CTDA[n].run_on clears the
@@ -11789,7 +11812,7 @@ a new one sorted in when the list is sorted, else appended); everything else in 
 
 const std::vector<ConfirmKind>& ConfirmKinds() {
     static const std::vector<ConfirmKind> k = {
-        {"cell_crossing", "an exterior reference's new position is in another cell"},
+        {"cell_crossing", "an exterior reference's new position is in another cell, or a navmesh vertex would leave its cell"},
         {"unknown_area", "an exterior reference's new position is in no cell with land (it leaves the world's known area)"},
         {"persistence_needed", "a placed reference the Creation Kit keeps persistent (it has a reason) loses its Persistent flag (force does not pass it)"},
         {"make_persistent", "a field now points at a temporary placed reference that must be persistent: set its Persistent flag"},
@@ -11842,6 +11865,11 @@ std::string ResultJson(const OpResult& r) {
         Value p;
         std::string err;
         if (ParseJson(r.persistence, &p, &err)) v.Set("persistence", std::move(p));
+    }
+    if (!r.stale.empty()) {
+        Value s;
+        std::string err;
+        if (ParseJson(r.stale, &s, &err)) v.Set("stale", std::move(s));
     }
     return JsonOf(v);
 }

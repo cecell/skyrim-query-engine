@@ -114,6 +114,10 @@ struct OpResult {
     // persistence_needed / make_persistent: the question with its four answers and the reasons, as JSON (ResultJson
     // writes it under "persistence"; see PersistencePayload in persistence.h). Empty: none.
     std::string persistence;
+    // move-vertex, move-edge, snap-edge-to-cell-border: the data derived from the geometry that is now out of date, as JSON
+    // (ResultJson writes it under "stale"): the vertices moved, the triangles using them, the grid, the edge links and door
+    // links on those triangles, and the navmesh info entry. Empty: none.
+    std::string stale;
 };
 
 // Refusals an op passes when its "confirm" list names them ({"op":"set",...,"confirm":["cell_crossing"]}; the CLI:

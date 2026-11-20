@@ -520,6 +520,7 @@ Ops: `set`, `add-sub`, `remove-sub`, `add-item`, `remove-item`, `add-record`,
 `copy-as-override`, `copy-as-new`, `duplicate`, `change-formid`, `delete-record`, `remove-override`, `add-master`,
 `remove-master`, `clean-masters`, `sort-masters`, `set-flags`, `move-ref`, `set-header`, `refresh-header`, `rebuild-onam`,
 `apply-map`, `compact-light`, `renumber`, `upgrade-le`, `localize`, `delocalize`, `add-condition`, `move-condition`, `move-sub`,
+`move-vertex`, `move-edge`, `snap-edge-to-cell-border`,
 `undelete-refs`, `clean-itm`, `clean`, and the script ops
 `vmad-add-script`, `vmad-set-script`, `vmad-remove-script`, `vmad-move-script`, `vmad-add-property`, `vmad-remove-property`,
 `vmad-move-property`, `vmad-set-property`, `vmad-array-add`, `vmad-array-remove`, `vmad-array-set`, `vmad-array-move`,
@@ -635,6 +636,13 @@ in `src/edit/ops.h`, with undo, redo and structured results).
   `NAVM` are never persistent. A cell's interior bit and a grid cell's `XCLC` grid say where it sits, so `set`,
   `add-sub` and `remove-sub` don't change them (`cell_placement`), and `set-flags` doesn't flip a `CELL`'s Persistent
   bit. A reference's base (`NAME`), a world's parent (`WNAM`, never a loop) and `XEZN` take only their kinds.
+- **Navmesh geometry.** A NAVM's NVNM decodes with `{x, y, z}` vertices. `move-vertex` (`index`, `x`, `y`, `z`),
+  `move-edge` (`triangle`, `edge`, `a`, `b`: both end points of a triangle's edge) and `snap-edge-to-cell-border`
+  (an open edge of an exterior navmesh onto the nearest cell line) change only the vertices' floats; a vertex moves
+  for every triangle that uses it. They refuse indices out of range, non-finite values and a triangle that would
+  become degenerate (`force`), and ask `cell_crossing` when a vertex would leave an exterior navmesh's cell. The
+  result's `stale` lists the derived data now out of date (triangle grid, edge links and door links on the moved
+  vertices, the NAVI entry); nothing is rebuilt. `check` has rules for broken geometry (C-NAVM-002..006, 012..016).
 - **`move-ref`** moves a placed reference to another cell: one named (`"cell"`), or the one holding a new position
   (`"position":[x,y,z]`, in the reference's world or `"world"`). FormID and fields stay, block and sub-block groups
   are made, emptied ones go; a master's cell is copied first. A persistent reference in a world stays in the

@@ -45,6 +45,9 @@ skqeedit ops                                                       every op with
 | `remove-override` / `delete-record` | `form` | drop an override / delete a record (`withChildren`) |
 | `set-flags` | `form`, `set` / `clear` | record header flags (`"0x400"`) |
 | `move-ref` | `form`, `cell` or `position` (`world`) | move a placed reference to another cell, by cell or by position |
+| `move-vertex` | `form`, `index`, `x`, `y`, `z` | move one vertex of a NAVM's geometry (NVNM); it moves for every triangle that uses it; the result's `stale` lists the derived data now out of date |
+| `move-edge` | `form`, `triangle`, `edge`, `a`, `b` | set both end points (`{"x":..,"y":..,"z":..}`) of a triangle's edge (edge 0: vertex 0 to 1, 1: 1 to 2, 2: 2 to 0) |
+| `snap-edge-to-cell-border` | `form`, `triangle`, `edge` | put an open edge of an exterior navmesh onto the nearest cell line (cells are 4096 units) |
 | `add-condition` / `move-condition` | `form`, `condition` | CTDA conditions, checked as the Creation Kit does |
 | `vmad-*` | `form`, ... | scripts, properties, fragments, aliases (see `skqeedit ops`) |
 | `add-master` / `remove-master` | `name` | masters, placed by the load order rules (`redirect` to move references) |
@@ -113,6 +116,33 @@ references are exempt.
   for temporary and persistent references alike: no cell there, or one without LAND
   (here or in any master). A world whose PNAM has Use Land Data (the city worlds) shows its parent's land: the
   parent world's cell at the same grid counts. Asked after `cell_crossing`.
+
+## Navmesh geometry: `move-vertex`, `move-edge`, `snap-edge-to-cell-border`
+
+A NAVM's NVNM decodes with its vertices as `{x, y, z}` floats (`NVNM.vertices[4].x` can be set like any value),
+cover triangles and grid cell entries as numbers. The three ops change only the floats of the vertices they move.
+Triangles hold vertex indices, so a vertex moves for every triangle that uses it; vertices of the navmesh at the same
+old position that no triangle shares by index stay (a warning names them).
+
+Every op keeps the geometry sound:
+
+| code | when |
+|---|---|
+| `bad_index` | the vertex, triangle or edge does not exist (`edge` is 0, 1 or 2) |
+| `bad_geometry` | a triangle that uses a moved vertex names one the navmesh does not have; or the two ends of an edge are one vertex |
+| `bad_value` | a coordinate that is not a finite number a float32 holds (NaN, infinity, 1e39) |
+| `degenerate_triangle` | a triangle that was sound would repeat a point or become flat (its three points on one line); `force` writes it with a warning |
+| `cell_crossing` | an exterior navmesh's vertex would leave its cell (the cell's border counts as inside); confirm it (`"confirm":["cell_crossing"]`) or `force`. Interior navmeshes have no bounds |
+| `not_exterior`, `edge_not_open`, `too_far` | `snap-edge-to-cell-border` only: an interior navmesh, an edge with a neighbour or an edge link, a nearest line more than 64 units from the edge's farther end (`force`) |
+
+A triangle that now winds the other way is a warning. The result's `stale` (JSON) says what the move left out of
+date; none of it is rebuilt here: `moved_vertices`, `triangles` (those using them), `grid` (`stale`, `bounds_changed`),
+`edge_links` (those on an edge that touches a moved vertex: triangle, edge, link index, type, target navmesh and
+triangle), `door_links` (on those triangles), and `navi` (the navmesh's NAVI entry: position average, links, island
+bounds; `neighbours` are the targets of those edge links). `check` judges broken geometry with the rules C-NAVM-002 to
+006 and 012 to 016 (a vertex or edge-link index out of range, a door link triangle out of range, NaN or infinite
+vertices, repeated vertices, the grid's cell count, a missing grid, flat triangles); those the game crashes on are
+errors.
 
 ## Error codes (the common ones)
 
