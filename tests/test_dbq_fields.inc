@@ -126,6 +126,7 @@ inline void Run() {
     npcs.add(NpcSkills(0x01000812, "SkillC", 0x10, 0, 0, {{0, 75}, {4, 20}}));
     npcs.add(NpcSkills(0x01000813, "SkillD", 1, 2, 0x01000800, {{0, 55}}));
     npcs.add(Npc(0x01000820, "GuildMember", false, {Sub("SNAM", Bytes().u32(0x820).u8(2).u8(0).u8(0).u8(0))}));
+    npcs.add(NpcSkills(0x01000814, "SkillE", 2, 0, 0, {{0, 20}}));  // male, essential (flag 2)
     npcs.add(Npc(0x00000A00, "SkFemaleSword", true, {Cnto(kSword, 1), Cnto(kArrow, 1)}));
     mod.add(Group("NPC_", 0, npcs));
     write("Mod.esp", mod);
@@ -238,7 +239,7 @@ inline void Run() {
     a = ask("npcs from Mod.esp with one handed at least 60");
     CHECK(a.table.rows.size() == 2);
     a = ask("npcs from Mod.esp with one handed below 50");
-    CHECK(a.table.rows.size() == 1 && Cell5(a, "SkillB", 2) == "40");
+    CHECK(a.table.rows.size() == 2 && Cell5(a, "SkillB", 2) == "40");  // B 40, E 20
     a = ask("highest smithing npc");
     CHECK(a.table.rows.size() >= 3 && a.table.rows[0][2] == "100");
     a = ask("bottom 2 npcs by one handed");
@@ -267,9 +268,9 @@ inline void Run() {
     a = ask("hit points of SkillA");
     CHECK(a.table.rows.size() == 1 && a.table.rows[0][2] == "100");
     a = ask("npcs from Mod.esp with health over 60");
-    CHECK(a.table.rows.size() == 4);  // A, B, C, D; the others have no DNAM
+    CHECK(a.table.rows.size() == 5);  // A, B, C, D, E; the others have no DNAM
     a = ask("npcs from Mod.esp with stamina below 60");
-    CHECK(a.table.rows.size() == 4);
+    CHECK(a.table.rows.size() == 5);
     a = ask("SkillA's level");
     CHECK(a.table.rows.size() == 1 && a.table.rows[0][2] == "1");
     a = ask("SkillA's flags");
@@ -283,7 +284,7 @@ inline void Run() {
     // a word of my own over a plain column, limited to a type
     CHECK(e.Teach("teach vitality = field:NPC_:DNAM.health", &msg));
     a = ask("npcs from Mod.esp with vitality above 60");
-    CHECK(a.table.rows.size() == 4);
+    CHECK(a.table.rows.size() == 5);
     // "level" as a column word does not take over the leveled-list question
     a = ask("how many female npcs from Mod.esp have a weapon in their inventory at level 10");
     CHECK(a.countValue == 6);
@@ -323,6 +324,14 @@ inline void Run() {
     // the word of a taught column in a type where it has no meaning is refused, not guessed
     a = ask("npcs with damage over 5");
     CHECK(a.kind != Answer::Kind::Rows || a.table.rows.empty());
+
+    // flag words by name: essential npcs
+    a = ask("essential npcs from Mod.esp");
+    CHECK(a.table.rows.size() == 1 && Cell5(a, "SkillE", 2) == "yes");
+    a = ask("npcs from Mod.esp that are not essential and with health over 60");
+    CHECK(a.kind != Answer::Kind::Rows || a.table.rows.size() != 1 || Cell5(a, "SkillE", 2) == "<none>");  // two conditions are not understood: never half-answered
+    a = ask("npcs from Mod.esp without essential");
+    CHECK(a.table.rows.size() >= 10 && Cell5(a, "SkillE", 2) == "<none>");
 
     // paging an x_field answer through Run
     a = ask("how many female npcs from Mod.esp have a weapon in their inventory");

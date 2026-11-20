@@ -4134,6 +4134,16 @@ struct Engine::Impl {
             if (rank)
                 for (size_t i = fi + flen; i < w.size(); ++i)
                     if (!In(w[i], stops) && !isdigit(static_cast<unsigned char>(w[i][0]))) left.push_back(w[i]);
+            // "essential npcs": a flag word before its noun; the words after it are the records
+            bool bitWord = false;
+            for (const auto& c : codes) bitWord = bitWord || (c.find('[') != std::string::npos && isalpha(static_cast<unsigned char>(c[c.find('[') + 1])));
+            if (bitWord) {
+                std::vector<std::string> rest;
+                for (const auto& t : right)
+                    if (!In(t, stops)) rest.push_back(t);
+                if (left.empty()) left = rest, right.clear();
+                else if (!rest.empty()) return false;  // more than one condition: not understood, never half-answered
+            }
             Noun noun;
             std::vector<std::string> types;
             if (left.empty()) {
@@ -4179,6 +4189,8 @@ struct Engine::Impl {
                 if (cmp.empty()) cmp = "=";
                 if (used >= right.size() || right[used].empty() || !(isdigit(static_cast<unsigned char>(right[used][0])) || right[used][0] == '-')) return false;
                 num = atof(right[used].c_str());
+                for (size_t i = used + 1; i < right.size(); ++i)  // only a unit may follow the number
+                    if (!In(right[i], {"gold", "points", "pts", "point", "percent", "%", "hp", "units", "lbs"})) return false;
                 op = Op::Cmp;
             } else if (first.kind == "formid" && !right.empty()) {
                 op = Op::Form;
