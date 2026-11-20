@@ -323,6 +323,7 @@
             Handle nav;
             Nvmi entry;
             bool isNew;
+            std::vector<std::string> differs;  // what differs from the entry the load order has
         };
         std::vector<NviWrite> naviWrites;
         std::set<Handle> naviSeen;
@@ -417,7 +418,22 @@
                 Nvmi entry;
                 bool had = false;
                 const bool same = entryFor(h, s8.count(h) != 0, &entry, &had);
-                if (!same) naviWrites.push_back({h, entry, !had});
+                if (!same) {
+                    NviWrite nw{h, entry, !had, {}};
+                    if (had) {
+                        Nvmi base;
+                        baselineOf(ids.text[h], &base);
+                        if (std::memcmp(base.approx, entry.approx, sizeof(base.approx)) != 0) nw.differs.push_back("position");
+                        if (std::memcmp(&base.pct, &entry.pct, 4) != 0) nw.differs.push_back("preferred_pct");
+                        if (base.flags != entry.flags) nw.differs.push_back("flags");
+                        if (base.edge != entry.edge) nw.differs.push_back("edge_links");
+                        if (base.prefEdge != entry.prefEdge) nw.differs.push_back("pref_edge_links");
+                        if (base.doors != entry.doors) nw.differs.push_back("door_links");
+                        if (base.hasIsland != entry.hasIsland || base.island != entry.island) nw.differs.push_back("island");
+                        if (base.crc != entry.crc || base.world != entry.world || base.cell != entry.cell || base.gx != entry.gx || base.gy != entry.gy) nw.differs.push_back("cell_key");
+                    }
+                    naviWrites.push_back(std::move(nw));
+                }
             }
             // The navmeshes of a cell that overlap: their simplified island bounds are not computed. What the info held stays; when a
             // navmesh of the cell changed its geometry (a split), that is said.
@@ -512,6 +528,12 @@
                 m.Set("triangles", Value::Str(std::to_string(was.tris.size()) + " -> " + std::to_string(now.tris.size())));
                 m.Set("grid_changed", Value::Bool(was.divisor != now.divisor || was.cells != now.cells || std::memcmp(&was.bmin, &now.bmin, sizeof(V3)) != 0 || std::memcmp(&was.bmax, &now.bmax, sizeof(V3)) != 0));
                 m.Set("cover_changed", Value::Bool(was.cover != now.cover));
+                {
+                    // Triangles whose flag word or neighbour slots differ (a stray door flag cleared, a link bit, a split).
+                    size_t flagDiff = 0;
+                    for (size_t ti = 0; ti < std::min(was.tris.size(), now.tris.size()); ++ti) flagDiff += was.tris[ti].word != now.tris[ti].word;
+                    m.Set("flags_changed", Value::Int(static_cast<int64_t>(flagDiff)));
+                }
                 navs.Items().push_back(std::move(m));
             }
             rep.Set("navmeshes_changed", std::move(navs));
@@ -589,7 +611,15 @@
             rep.Set("link_order_only_kept_as_was", std::move(kept));
             Value ni = Value::Map();
             Value ent = Value::List();
-            for (const NviWrite& w : naviWrites) ent.Items().push_back(Value::Str(navName(w.nav)));
+            for (const NviWrite& w : naviWrites) {
+                Value m = Value::Map();
+                m.Set("navmesh", Value::Str(navName(w.nav)));
+                m.Set("new", Value::Bool(w.isNew));
+                Value df = Value::List();
+                for (const std::string& d : w.differs) df.Items().push_back(Value::Str(d));
+                m.Set("differs", std::move(df));
+                ent.Items().push_back(std::move(m));
+            }
             ni.Set("entries", std::move(ent));
             Value bc = Value::List();
             for (const std::string& c : boundsCells) bc.Items().push_back(Value::Str(c));
