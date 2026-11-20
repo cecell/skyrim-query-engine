@@ -47,6 +47,8 @@ std::string Lower(std::string s) {
     return s;
 }
 
+bool FileIdOf(const std::wstring& p, BY_HANDLE_FILE_INFORMATION* info);  // below
+
 std::string Hex6(uint32_t v) {
     char b[16];
     snprintf(b, sizeof(b), "%06X", v & 0xFFFFFF);
@@ -7312,7 +7314,18 @@ struct Editor::Impl {
         if (!PrepareSource(op, "copy-as-new", &cs)) return false;
         const std::string& formText = StrOr(op, "form", "");
         if (Lower(cs.doc->name()) == Lower(doc.name())) {
-            // The source is this plugin: a duplicate, from the record as it is now.
+            // The source is this plugin's own file (by file ID, so a hard link counts): a duplicate, from the record
+            // as it is now. Another file of the same name is refused: its own forms and this plugin's carry one name,
+            // so "Name.esp:XXXXXX" can't say which plugin's record is meant, and the remapping can't tell them apart.
+            BY_HANDLE_FILE_INFORMATION a{}, b{};
+            const bool same = !doc.path().empty() && FileIdOf(doc.path(), &a) && FileIdOf(cs.doc->path(), &b) &&
+                              a.dwVolumeSerialNumber == b.dwVolumeSerialNumber && a.nFileIndexHigh == b.nFileIndexHigh &&
+                              a.nFileIndexLow == b.nFileIndexLow;
+            if (!same) {
+                return Fail("same_name_source", StrOr(op, "from", "") + " is another file named " + doc.name() +
+                                                    ", like the plugin being edited: its records and this plugin's can't be told apart; rename one, "
+                                                    "or name this plugin's own file to duplicate its record");
+            }
             Value dup = op;
             dup.Set("op", Value::Str("duplicate"));
             return OpDuplicate(dup);
@@ -7351,12 +7364,47 @@ struct Editor::Impl {
         return true;
     }
 
-    // The lower-case editor IDs of every master the Creation Kit loads with this plugin: its masters and theirs, read
-    // from the data folder (each file once a run). `unread`: masters that could not be read (no data folder, or not
-    // there).
-    void MasterEditorIds(std::vector<const std::unordered_set<std::string>*>* sets, std::vector<std::string>* unread) {
+    // Editor IDs for duplicate's naming: the name with ASCII a-z upper-cased (the Creation Kit's string pool folds
+    // only these and compares with _stricmp) -> the name's bytes as stored.
+    using EdidSet = std::unordered_map<std::string, std::string>;
+
+    static std::string AsciiFold(std::string s) {
+        for (char& c : s)
+            if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
+        return s;
+    }
+
+    // A record's EDID bytes as stored, up to the first NUL (never re-encoded); "" when none.
+    static std::string RawEditorIdOf(const Node& n) {
+        Bytes scratch;
+        const uint8_t* body;
+        size_t size;
+        if (!Document::PlainBody(n, &scratch, &body, &size)) return {};
+        ParsedBody parsed = ParseBody(body, size);
+        for (const auto& sub : parsed.subs)
+            if (SigIs(sub.sig, "EDID")) return std::string(reinterpret_cast<const char*>(sub.data), strnlen(reinterpret_cast<const char*>(sub.data), sub.size));
+        return {};
+    }
+
+    // Every editor ID of a file (the first record holding a name keeps it).
+    static void CollectEditorIds(const Node& n, EdidSet* out) {
+        for (const auto& c : n.children) {
+            if (c->isGroup) {
+                CollectEditorIds(*c, out);
+            } else if (!SigIs(c->sig(), "TES4")) {
+                std::string id = RawEditorIdOf(*c);
+                if (!id.empty()) out->emplace(AsciiFold(id), id);
+            }
+        }
+    }
+
+    // The editor IDs of every master the Creation Kit loads with this plugin: its masters and theirs, read from the
+    // data folder (each file once a run), the masters' masters first (they load first). `unread`: masters that could
+    // not be read (no data folder, or not there).
+    void MasterEditorIds(std::vector<const EdidSet*>* sets, std::vector<std::string>* unread) {
         std::vector<std::string> queue = e.masters_;
         std::set<std::string> seen;
+        std::vector<const EdidSet*> found;
         for (size_t i = 0; i < queue.size(); ++i) {
             const std::string name = queue[i];
             if (!seen.insert(Lower(name)).second) continue;
@@ -7368,68 +7416,83 @@ struct Editor::Impl {
             const std::wstring path = DataPath(name);
             auto it = e.fileEdids_.find(path);
             if (it == e.fileEdids_.end()) {
-                std::unordered_set<std::string> names;
+                EdidSet names;
                 CollectEditorIds(d->root(), &names);
                 it = e.fileEdids_.emplace(path, std::move(names)).first;
             }
-            sets->push_back(&it->second);
+            found.push_back(&it->second);
             for (const std::string& m : MastersOf(*d)) queue.push_back(m);
         }
+        sets->assign(found.rbegin(), found.rend());
     }
 
-    static void CollectEditorIds(const Node& n, std::unordered_set<std::string>* out) {
-        for (const auto& c : n.children) {
-            if (c->isGroup) {
-                CollectEditorIds(*c, out);
-            } else if (!SigIs(c->sig(), "TES4")) {
-                std::string id = EditorIdOf(*c);
-                if (!id.empty()) out->insert(Lower(id));
-            }
-        }
+    // The Creation Kit's EditorID__StripInvalidChars: every byte outside A-Z a-z 0-9 _ & % removed.
+    static std::string StripEditorId(const std::string& s) {
+        std::string out;
+        for (char c : s)
+            if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '&' || c == '%') out += c;
+        return out;
     }
 
-    // The editor ID the Creation Kit gives a duplicate of a record named `src` (its MakeUniqueEditorID): trailing
-    // digits (from the second character on) are taken off and their value n kept (else n = 0); "DUPLICATE" follows
-    // the stem unless the name holds that word already (any case); then n + 1, n + 2, ... as at least 3 digits, up
-    // to the first name no loaded file has: this plugin (copies made earlier included) and its masters and theirs,
-    // compared without case. The name must fit the Creation Kit's 260-byte buffer (259 characters).
+    // The editor ID the Creation Kit gives a duplicate of a record whose EDID bytes are `src`:
+    // 1. MakeUniqueEditorID on the source's name: trailing digits (from the second byte on) come off and their value
+    //    n is kept (else n = 0); "DUPLICATE" follows the stem unless the name holds that word (ASCII case ignored);
+    //    then n + 1, n + 2, ... as at least 3 digits, up to the first name no loaded file has.
+    // 2. SetEditorID on the copy strips every byte outside A-Z a-z 0-9 _ & %. When the stripped name is taken, the
+    //    name of the form holding it goes through step 1 instead, and that is the copy's name.
+    // Loaded files: this plugin (copies made earlier included), its masters and theirs. Names compare as the
+    // string pool compares them (ASCII case folded only). The Creation Kit's buffer holds 259 bytes.
     bool DuplicateName(const std::string& src, std::string* out) {
-        size_t start = std::string::npos;
-        for (size_t i = src.size(); i-- > 1;) {
-            if (src[i] < '0' || src[i] > '9') break;
-            start = i;
-        }
-        long long n = 0;
-        std::string stem = src;
-        if (start != std::string::npos) {
-            std::string digits = src.substr(start);
-            const size_t nz = digits.find_first_not_of('0');
-            digits = nz == std::string::npos ? "0" : digits.substr(nz);
-            if (digits.size() > 10 || std::stoll(digits) >= INT_MAX) {
-                return Fail("edid_number_too_large", "editor ID " + src + ": its number is too large to count on from; give edid");
-            }
-            n = std::stoll(digits);
-            stem = src.substr(0, start);
-        }
-        const bool addWord = Lower(src).find("duplicate") == std::string::npos;
-        std::unordered_set<std::string> own;
+        EdidSet own;
         CollectEditorIds(doc.root(), &own);
-        std::vector<const std::unordered_set<std::string>*> masters;
+        std::vector<const EdidSet*> masters;
         std::vector<std::string> unread;
         MasterEditorIds(&masters, &unread);
-        std::string name;
-        for (;;) {
-            if (++n > INT_MAX) return Fail("edid_number_too_large", "editor ID " + src + ": no free number left; give edid");
-            std::string num = std::to_string(n);
-            if (num.size() < 3) num.insert(0, 3 - num.size(), '0');
-            name = stem + (addWord ? "DUPLICATE" : "") + num;
-            if (name.size() > 259) {
-                return Fail("edid_too_long", "editor ID " + name + " is longer than the Creation Kit's 259 characters; give edid");
+        // The name a loaded file holds `name` under (the first loaded keeps it in the Creation Kit's map); null: free.
+        auto holder = [&](const std::string& name) -> const std::string* {
+            const std::string key = AsciiFold(name);
+            for (const EdidSet* m : masters)
+                if (auto it = m->find(key); it != m->end()) return &it->second;
+            if (auto it = own.find(key); it != own.end()) return &it->second;
+            return nullptr;
+        };
+        auto makeUnique = [&](const std::string& s, std::string* name) {
+            if (s.size() > 259) return Fail("edid_too_long", "editor ID " + StripEditorId(s) + " is over the Creation Kit's 259 bytes; give edid");
+            size_t start = std::string::npos;
+            for (size_t i = s.size(); i-- > 1;) {
+                if (s[i] < '0' || s[i] > '9') break;
+                start = i;
             }
-            const std::string low = Lower(name);
-            bool taken = own.count(low) > 0;
-            for (const auto* m : masters) taken = taken || m->count(low) > 0;
-            if (!taken) break;
+            long long n = 0;
+            std::string stem = s;
+            if (start != std::string::npos) {
+                std::string digits = s.substr(start);
+                const size_t nz = digits.find_first_not_of('0');
+                digits = nz == std::string::npos ? "0" : digits.substr(nz);
+                if (digits.size() > 10 || std::stoll(digits) >= INT_MAX) {
+                    return Fail("edid_number_too_large", "editor ID " + StripEditorId(s) + ": its number is too large to count on from; give edid");
+                }
+                n = std::stoll(digits);
+                stem = s.substr(0, start);
+            }
+            const bool addWord = AsciiFold(s).find("DUPLICATE") == std::string::npos;
+            for (;;) {
+                if (++n > INT_MAX) return Fail("edid_number_too_large", "editor ID " + StripEditorId(s) + ": no free number left; give edid");
+                std::string num = std::to_string(n);
+                if (num.size() < 3) num.insert(0, 3 - num.size(), '0');
+                *name = stem + (addWord ? "DUPLICATE" : "") + num;
+                if (name->size() > 259) {
+                    return Fail("edid_too_long", "editor ID " + StripEditorId(*name) + " is over the Creation Kit's 259 bytes; give edid");
+                }
+                if (!holder(*name)) return true;
+            }
+        };
+        std::string made;
+        if (!makeUnique(src, &made)) return false;
+        std::string name = StripEditorId(made);
+        if (const std::string* h = holder(name)) {
+            const std::string held = *h;
+            if (!makeUnique(held, &name)) return false;
         }
         if (!unread.empty()) {
             std::string list;
@@ -7462,7 +7525,7 @@ struct Editor::Impl {
         if (!op.Find("edid") && rt != "GMST" && !srcEdid.empty()) {
             // No edid: named as the Creation Kit names a duplicate. (A game setting still needs edid; a record with
             // no editor ID gives a copy with none.)
-            if (!DuplicateName(srcEdid, &finalEdid)) return false;
+            if (!DuplicateName(RawEditorIdOf(node), &finalEdid)) return false;
             set = finalEdid;
         } else if (!NewEdid(op, rt, srcEdid, &set, &finalEdid)) {
             return false;
@@ -11116,8 +11179,9 @@ const char* OpHelp() {
       a record of this plugin already has it (a game setting always needs a new
       one). Refused: a deleted source, LAND, NAVM, NAVI, PLYR, exterior cells.
       ONAM is not touched. Text: as copy-as-override (into a localized plugin,
-      new string IDs). Result: newForm. A source that is this plugin is a
-      duplicate.
+      new string IDs). Result: newForm. A source that is this plugin's own file
+      is a duplicate (auto-named as duplicate names it, newEditorId reported);
+      another file with this plugin's name is refused (same_name_source).
   {"op":"duplicate","form":F[,"edid":"New"][,"objectId":"000900"]}
       A record of this plugin (own or override) copied as a new form of it,
       into the same group (same cell, topic, persistent or temporary group); an
@@ -11129,8 +11193,13 @@ const char* OpHelp() {
       IronDaggerDUPLICATE001 -> IronDaggerDUPLICATE002, Sword01 ->
       SwordDUPLICATE002. Free means no record of this plugin (copies made
       before included) or of its masters and theirs (read from --data; when
-      they can't be read a warning says so) has it, in any case. Longer than
-      259 characters: refused (edid_too_long). No editor ID: the copy has none.
+      they can't be read a warning says so) has it, ASCII case ignored. Built
+      from the EDID's bytes as stored; then, as the Creation Kit does, every
+      byte outside A-Z a-z 0-9 _ & % is removed (My-Sword ->
+      MySwordDUPLICATE001), and if that name is taken the name holding it is
+      counted on instead. Over 259 bytes: refused (edid_too_long); a number too
+      large to count on: refused (edid_number_too_large). No editor ID: the
+      copy has none.
       edid: that name instead ("" for none; refused when this plugin has it).
       A game setting always needs edid (same first letter). In a localized
       plugin each text field gets a new string ID holding the same text

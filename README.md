@@ -665,12 +665,16 @@ in `src/edit/ops.h`, with undo, redo and structured results).
   `copy-as-override` does; a placed reference or an INFO goes into an override of its cell or topic, an interior cell
   into the block of its new ID. `duplicate` does the same inside one plugin, into the record's own group. The bytes,
   flags, form version and record header are the source's. `copy-as-new` keeps the editor ID unless `edid` gives one,
-  and refuses one a record of the plugin already has. `duplicate` without `edid` names the copy as the Creation Kit
+  and refuses one a record of the plugin already has; a source that is the plugin's own file is a duplicate (named
+  as below), and another file with the plugin's name is refused (`same_name_source`). `duplicate` without `edid` names the copy as the Creation Kit
   names a duplicate: trailing digits come off and their number counts on, the stem gets `DUPLICATE` (unless the name
   already holds that word, in any case) and the first free number of at least 3 digits (`IronDagger` ->
   `IronDaggerDUPLICATE001`, `IronDaggerDUPLICATE001` -> `IronDaggerDUPLICATE002`, `Sword01` -> `SwordDUPLICATE002`).
   Free means no record of the plugin (copies made earlier in the run included) or of its masters and theirs (read
-  from `--data`; a warning says when they can't be read) has it, in any case. Names over 259 characters are refused;
+  from `--data`; a warning says when they can't be read) has it, ASCII case ignored. The name is built from the
+  EDID's bytes as stored, then every byte outside `A-Z a-z 0-9 _ & %` is removed as the Creation Kit does
+  (`My-Sword` -> `MySwordDUPLICATE001`); when that name is taken, the name holding it is counted on instead. Names
+  over 259 bytes are refused;
   a record without an editor ID gives a copy without one; a game setting still needs `edid`. The result's
   `newEditorId` says the name. Not for LAND, NAVM,
   NAVI, exterior cells or deleted records. Into a localized plugin, both give each text field a new string ID holding

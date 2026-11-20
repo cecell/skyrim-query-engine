@@ -12,7 +12,7 @@
 
 #include <map>
 #include <set>
-#include <unordered_set>
+#include <unordered_map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -351,8 +351,8 @@ private:
     std::wstring dataDir_;
     std::map<std::string, int> loadRank_;  // lower-case name -> position in the load order
     std::map<std::wstring, std::unique_ptr<Document>> sources_;  // plugins copied from
-    // duplicate's naming: the lower-case editor IDs of a file of the data folder, by its path (read once).
-    std::map<std::wstring, std::unordered_set<std::string>> fileEdids_;
+    // duplicate's naming: the editor IDs of a file of the data folder (ASCII-folded -> as stored), by its path (read once).
+    std::map<std::wstring, std::unordered_map<std::string, std::string>> fileEdids_;
     std::map<std::string, std::unique_ptr<StringTables>> sourceStrings_;  // their text, by plugin name + language
     // The plugin's own IDs that broken references name, for the tree they were found in (add-record skips them).
     NodePtr danglingRoot_;

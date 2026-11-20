@@ -135,6 +135,8 @@ references are exempt.
 | `no_cell` | `move-ref` to a grid with no cell |
 | `localized_damage` / `strings_missing` | a localized plugin's text and its string tables disagree |
 | `duplicate_edid` / `id_in_use` / `duplicate_form` | the editor ID or FormID is taken |
+| `edid_too_long` / `edid_number_too_large` | `duplicate`'s automatic name would be over 259 bytes, or its number can't count on: give `edid` |
+| `same_name_source` | `copy-as-new` from another file with the edited plugin's name |
 | `master_missing` / `master_in_use` / `master_order` | master list problems |
 | `bad_header` | the TES4 header is damaged |
 
