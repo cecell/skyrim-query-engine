@@ -1936,6 +1936,25 @@ void TestFinCorpus() {
     }
     CHECK(failed == 0);
     CHECK(ok > 0);
+    // What came out of the masters, pinned: per cell (navmeshes changed, links added, links removed, doors changed, info entries) for the
+    // sampled cells, and over every cell when the whole corpus is run (a change in the counts is a change in the rules).
+    struct Pin {
+        const char* cell;
+        int changed, added, removed, doors, entries;
+    };
+    static const Pin pins[] = {{"Skyrim.esm:008FAA", 0, 0, 0, 0, 0}, {"Skyrim.esm:0090E9", 0, 0, 0, 0, 0}, {"Skyrim.esm:009656", 1, 0, 0, 0, 1}, {"Skyrim.esm:009712", 3, 6, 3, 0, 1}, {"Skyrim.esm:013A7E", 0, 0, 0, 0, 0}, {"Skyrim.esm:0152C0", 0, 0, 0, 0, 0}, {"Skyrim.esm:037CC6", 0, 0, 0, 0, 0}, {"Skyrim.esm:0580A2", 0, 0, 0, 0, 0}};
+    for (const CorpusRow& r : rows)
+        for (const Pin& pin : pins)
+            if (r.cell == pin.cell) CHECK(r.status == "ok" && r.changed == pin.changed && r.linksAdded == pin.added && r.linksRemoved == pin.removed && r.doors == pin.doors && r.entries == pin.entries);
+    if (full && !only) {
+        int cellsChanged = 0, added = 0, removed = 0, doors = 0, entries = 0, exteriors = 0, interiors = 0;
+        for (const CorpusRow& r : rows) {
+            cellsChanged += r.changed > 0, added += r.linksAdded, removed += r.linksRemoved, doors += r.doors, entries += r.entries;
+            (r.kind == "exterior" ? exteriors : interiors) += 1;
+        }
+        CHECK(rows.size() == 8405 && exteriors == 7665 && interiors == 740);
+        CHECK(cellsChanged == 794 && added == 916 && removed == 248 && doors == 39 && entries == 310);
+    }
     if (!full) {
         // The interior validation cells came out of the Creation Kit unchanged, and do here.
         for (const CorpusRow& r : rows)
