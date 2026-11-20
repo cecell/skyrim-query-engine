@@ -7399,20 +7399,19 @@ struct Editor::Impl {
     }
 
     // The editor IDs of every master the Creation Kit loads with this plugin: its masters and theirs, read from the
-    // data folder (each file once a run), the masters' masters first (they load first). `unread`: masters that could
-    // not be read (no data folder, or not there).
+    // data folder (each file once a run), in load order: the masters in the plugin's list order, each after its own
+    // masters (they load first), each file once. `unread`: masters that could not be read (no data folder, or not
+    // there).
     void MasterEditorIds(std::vector<const EdidSet*>* sets, std::vector<std::string>* unread) {
-        std::vector<std::string> queue = e.masters_;
         std::set<std::string> seen;
-        std::vector<const EdidSet*> found;
-        for (size_t i = 0; i < queue.size(); ++i) {
-            const std::string name = queue[i];
-            if (!seen.insert(Lower(name)).second) continue;
+        std::function<void(const std::string&)> visit = [&](const std::string& name) {
+            if (!seen.insert(Lower(name)).second) return;
             Document* d = DataDocument(name);
             if (!d) {
                 unread->push_back(name);
-                continue;
+                return;
             }
+            for (const std::string& m : MastersOf(*d)) visit(m);
             const std::wstring path = DataPath(name);
             auto it = e.fileEdids_.find(path);
             if (it == e.fileEdids_.end()) {
@@ -7420,10 +7419,9 @@ struct Editor::Impl {
                 CollectEditorIds(d->root(), &names);
                 it = e.fileEdids_.emplace(path, std::move(names)).first;
             }
-            found.push_back(&it->second);
-            for (const std::string& m : MastersOf(*d)) queue.push_back(m);
-        }
-        sets->assign(found.rbegin(), found.rend());
+            sets->push_back(&it->second);
+        };
+        for (const std::string& m : e.masters_) visit(m);
     }
 
     // The Creation Kit's EditorID__StripInvalidChars: every byte outside A-Z a-z 0-9 _ & % removed.
@@ -7456,8 +7454,16 @@ struct Editor::Impl {
             if (auto it = own.find(key); it != own.end()) return &it->second;
             return nullptr;
         };
+        // A name as stored, for a message (its bytes read as the plugin's text, Windows-1252).
+        auto shown = [](const std::string& s) { return TextToUtf8(reinterpret_cast<const uint8_t*>(s.data()), s.size()); };
         auto makeUnique = [&](const std::string& s, std::string* name) {
-            if (s.size() > 259) return Fail("edid_too_long", "editor ID " + StripEditorId(s) + " is over the Creation Kit's 259 bytes; give edid");
+            // The Creation Kit copies the name, and writes each candidate, into a 260-byte buffer: 259 bytes and the
+            // NUL, counted before stripping.
+            if (s.size() > 259) {
+                return Fail("edid_too_long", "editor ID " + shown(s) + " is " + std::to_string(s.size()) +
+                                                 " bytes: the Creation Kit's duplicate copies it into a 260-byte buffer (259 bytes and the end mark), "
+                                                 "so it can't make a name from it; give edid");
+            }
             size_t start = std::string::npos;
             for (size_t i = s.size(); i-- > 1;) {
                 if (s[i] < '0' || s[i] > '9') break;
@@ -7470,19 +7476,22 @@ struct Editor::Impl {
                 const size_t nz = digits.find_first_not_of('0');
                 digits = nz == std::string::npos ? "0" : digits.substr(nz);
                 if (digits.size() > 10 || std::stoll(digits) >= INT_MAX) {
-                    return Fail("edid_number_too_large", "editor ID " + StripEditorId(s) + ": its number is too large to count on from; give edid");
+                    return Fail("edid_number_too_large", "editor ID " + shown(s) + ": its number is too large to count on from; give edid");
                 }
                 n = std::stoll(digits);
                 stem = s.substr(0, start);
             }
             const bool addWord = AsciiFold(s).find("DUPLICATE") == std::string::npos;
             for (;;) {
-                if (++n > INT_MAX) return Fail("edid_number_too_large", "editor ID " + StripEditorId(s) + ": no free number left; give edid");
+                if (++n > INT_MAX) return Fail("edid_number_too_large", "editor ID " + shown(s) + ": no free number left; give edid");
                 std::string num = std::to_string(n);
                 if (num.size() < 3) num.insert(0, 3 - num.size(), '0');
                 *name = stem + (addWord ? "DUPLICATE" : "") + num;
                 if (name->size() > 259) {
-                    return Fail("edid_too_long", "editor ID " + StripEditorId(*name) + " is over the Creation Kit's 259 bytes; give edid");
+                    return Fail("edid_too_long", "editor ID " + shown(s) + " (" + std::to_string(s.size()) + " bytes) gives " + shown(*name) +
+                                                     ", " + std::to_string(name->size()) +
+                                                     " bytes before the Creation Kit strips it: over the 259 bytes its 260-byte name buffer holds "
+                                                     "(with the end mark), so the Creation Kit can't make it; give edid");
                 }
                 if (!holder(*name)) return true;
             }

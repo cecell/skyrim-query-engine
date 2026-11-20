@@ -201,6 +201,39 @@ void TestCopyAsNewSameName() {
     std::filesystem::remove_all(temp);
 }
 
+void TestDuplicateNamesHolderOrder() {
+    // Re-look 333 L4: the name a loaded file holds is the first loaded file's: masters' masters, then the masters in
+    // the plugin's list order, then the plugin. Masters A.esm then B.esm both hold the stripped name; A's (in A's
+    // letter case) is counted on.
+    auto temp = TestTemp() / L"skqeedit_dupholder";
+    std::filesystem::create_directories(temp);
+    auto master = [](const char* edid) {
+        return Join({Rec("TES4", 1, 0, Sub("HEDR", Hedr(1.71f, 1, 0x901))), Group(Label("WEAP"), 0, Rec("WEAP", 0, 0x00000900, Sub("EDID", Str(edid))))});
+    };
+    WriteBytes(temp / L"A.esm", master("IRONDAGGERDUPLICATE001"));
+    WriteBytes(temp / L"B.esm", master("IronDaggerDuplicate001"));
+    Bytes tes4 = Join({Sub("HEDR", Hedr(1.71f, 1, 0x801)), Sub("MAST", Str("A.esm")), Sub("DATA", Bytes(8, 0)), Sub("MAST", Str("B.esm")),
+                       Sub("DATA", Bytes(8, 0))});
+    Fixture f(Join({Rec("TES4", 0, 0, tes4), Group(Label("WEAP"), 0, Rec("WEAP", 0, 0x02000800, Join({Sub("EDID", Str("Iron-Dagger")), Sub("DATA", Bytes(10, 0))})))}));
+    f.ed->SetDataFolder(temp.wstring());
+    OpResult r = f.ed->Apply(Op(R"({"op":"duplicate","form":"Test.esp:000800"})"));
+    CHECK(r.ok && JsonHas(r, "\"newEditorId\":\"IRONDAGGERDUPLICATE002\""));
+    if (!r.ok || !JsonHas(r, "\"newEditorId\":\"IRONDAGGERDUPLICATE002\"")) printf("  holder order: %s\n", ResultJson(r).c_str());
+    std::filesystem::remove_all(temp);
+}
+
+void TestDuplicateNamesTooLongMessage() {
+    // Re-look 333 L6: the refusal names the source as it is and says the limit counts bytes before stripping.
+    std::string src = std::string(240, '-') + "AAAAAAAA";
+    Fixture f(WeapsPlugin({src}));
+    OpResult r = f.ed->Apply(Op(R"({"op":"duplicate","form":"Test.esp:000800"})"));
+    CHECK(!r.ok && r.code == "edid_too_long" && r.message.find(src) != std::string::npos && r.message.find("260 bytes") != std::string::npos &&
+          r.message.find("before") != std::string::npos);
+    Fixture g(WeapsPlugin({std::string(270, 'Q')}));
+    r = g.ed->Apply(Op(R"({"op":"duplicate","form":"Test.esp:000800"})"));
+    CHECK(!r.ok && r.code == "edid_too_long" && r.message.find(std::string(270, 'Q')) != std::string::npos && r.message.find("270 bytes") != std::string::npos);
+}
+
 void RunDuplicateNameTests() {
     TestDuplicateNamesRule();
     TestDuplicateNamesSuffixes();
@@ -208,4 +241,6 @@ void RunDuplicateNameTests() {
     TestDuplicateNamesEdges();
     TestDuplicateNamesRawBytes();
     TestCopyAsNewSameName();
+    TestDuplicateNamesHolderOrder();
+    TestDuplicateNamesTooLongMessage();
 }
