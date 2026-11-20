@@ -1191,6 +1191,8 @@ void TestBuildDbMo2(const std::wstring& patterns) {
 // Writes valid hand-built inputs as fuzzing seeds (CI cannot ship real
 // plugins): plain, compressed and nested-group plugins, a strings file and a
 // zlib stream.
+#include "test_dbq_textures.inc"
+
 // skqe_tests --make-tiny <dir> [patterns.json]: a tiny, made-up but self-consistent
 // load order (two plugins, loose files and a BSA) and the two databases built from it,
 // with their DDL. For panel and lookup tests that need a real database of the current
@@ -1786,6 +1788,8 @@ int wmain(int argc, wchar_t** argv) {
     TestBuildDbInactiveMasters();
     if (trace) fprintf(stderr, "test: %s\n", "dbqfields::Run");
     dbqfields::Run();
+    if (trace) fprintf(stderr, "test: %s\n", "dbqtex::Run");
+    dbqtex::Run();
     // db sync: every step equal to a fresh build, with the default extras, and with every module and extra.
     if (trace) fprintf(stderr, "test: %s\n", "synctest::RunSequence");
     synctest::RunSequence(patterns, {}, "default");

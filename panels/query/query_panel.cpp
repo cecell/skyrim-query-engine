@@ -390,6 +390,91 @@ public:
         const QJsonObject tlFx = TimelineResultJson(hv, tenv, false, false);
         if (const std::string v = ValidateResultJson(tlFx); !v.empty()) return "timeline fixture: " + v;
         noteCells(tlFx);
+        // 9. the three texture questions of SkQE's image tab (stable texts; data-relative paths)
+        QJsonObject texMeshes, texMods, texRecords;
+        const bool strictTex = qEnvironmentVariableIsSet("SKQE_QUERY_TEXTURES");   // db copy with hand-injected mesh / ref rows
+        {
+            auto quoted = [](const QString &t) { QByteArray b = QJsonDocument(QJsonArray{t}).toJson(QJsonDocument::Compact); return QString::fromUtf8(b.mid(1, b.size() - 2)); };
+            auto textOf = [&](const QString &q) { return QStringLiteral(",\"text\":%1").arg(quoted(q)); };
+            const QString a = QStringLiteral("textures\\tiny\\a.dds"), b = QStringLiteral("textures\\tiny\\b.dds");
+            if (!run("query.run", QStringLiteral("t-mods-b"), textOf(QStringLiteral("mods with file ") + b), &texMods, &err)) return err;
+            {
+                const QJsonArray cols = texMods.value(QLatin1String("columns")).toArray(), rows = texMods.value(QLatin1String("rows")).toArray();
+                if (texMods.value(QLatin1String("layout")).toString() != QLatin1String("list") || cols.size() < 4 || rows.size() != 2)
+                    return "mods with file b.dds: expected a list of 2 copies (the loose file and the BSA's)";
+                if (cols[0].toObject().value(QLatin1String("name")).toString() != QLatin1String("source") || cols[1].toObject().value(QLatin1String("name")).toString() != QLatin1String("plugin") ||
+                    cols[2].toObject().value(QLatin1String("name")).toString() != QLatin1String("winner"))
+                    return "mods with file: columns are not source, plugin, winner, size";
+                if (rows[0].toArray()[2].toString() != QLatin1String("Yes") || rows[1].toArray()[2].toString() != QLatin1String("No")) return "mods with file: the winner is not first";
+                if (rows[0].toArray()[0].toString() != QLatin1String("loose (Data)") || rows[1].toArray()[0].toString() != QLatin1String("tiny.bsa") ||
+                    rows[1].toArray()[1].toString() != QLatin1String("Tiny.esm"))
+                    return "mods with file: source / plugin of the BSA copy are wrong";
+                if (!texMods.value(QLatin1String("notes")).toArray().at(0).toString().contains(QLatin1String("--staging"))) return "mods with file: the footer does not mention --staging";
+            }
+            if (!run("query.run", QStringLiteral("t-mesh"), textOf(QStringLiteral("meshes using texture ") + a), &texMeshes, &err)) return err;
+            if (!run("query.run", QStringLiteral("t-rec"), textOf(QStringLiteral("records using texture ") + a), &texRecords, &err)) return err;
+            if (texMeshes.value(QLatin1String("layout")).toString() != QLatin1String("list") || texRecords.value(QLatin1String("layout")).toString() != QLatin1String("list"))
+                return "texture questions are not layout list";
+            {   // the record column set
+                QStringList names;
+                for (const auto &c : texRecords.value(QLatin1String("columns")).toArray()) names << c.toObject().value(QLatin1String("name")).toString();
+                if (names != QStringList{QStringLiteral("plugin"), QStringLiteral("form"), QStringLiteral("type"), QStringLiteral("field"), QStringLiteral("via")})
+                    return "records using texture: columns are not plugin, form, type, field, via";
+                if (texRecords.value(QLatin1String("columns")).toArray()[1].toObject().value(QLatin1String("kind")).toString() != QLatin1String("record") && !texRecords.value(QLatin1String("rows")).toArray().isEmpty())
+                    return "records using texture: form is not a record column";
+            }
+            if (strictTex) {
+                const QJsonArray mrows = texMeshes.value(QLatin1String("rows")).toArray();
+                if (mrows.size() != 1) return "meshes using texture a.dds: expected the 1 injected mesh";
+                const QJsonObject mc = mrows[0].toArray()[0].toObject();
+                if (mc.value(QLatin1String("kind")).toString() != QLatin1String("file") || mc.value(QLatin1String("path")).toString() != QLatin1String("meshes\\tiny\\sword.nif") ||
+                    mc.value(QLatin1String("where")).toString() != QLatin1String("loose") || mc.value(QLatin1String("status")).toString() != QLatin1String("ok"))
+                    return "the mesh column is not a file cell {path, where = loose, status ok}";
+                QStringList mnames;
+                for (const auto &c : texMeshes.value(QLatin1String("columns")).toArray()) mnames << c.toObject().value(QLatin1String("name")).toString();
+                if (!mnames.contains(QLatin1String("slot"))) return "the slot is not its own column";
+                const QJsonArray rrows = texRecords.value(QLatin1String("rows")).toArray();
+                if (rrows.size() != 2) return "records using texture a.dds: expected 1 direct + 1 via mesh";
+                if (!rrows[0].toArray()[4].toString().isEmpty() || rrows[1].toArray()[4].toString() != QLatin1String("meshes\\tiny\\sword.nif [diffuse]"))
+                    return "records using texture a.dds: direct row first, via = mesh [slot]";
+                if (rrows[0].toArray()[2].toString() != QLatin1String("ARMO") || rrows[1].toArray()[2].toString() != QLatin1String("WEAP")) return "records using texture a.dds: wrong record types";
+                QJsonObject m2;
+                if (!run("query.run", QStringLiteral("t-mods-a"), textOf(QStringLiteral("mods with file ") + a), &texMods, &err)) return err;
+                if (!run("query.run", QStringLiteral("t-mods-up"), textOf(QStringLiteral("MODS WITH FILE ") + a.toUpper().replace(QLatin1Char('\\'), QLatin1Char('/'))), &m2, &err)) return err;
+                for (const QJsonObject &mo : {texMods, m2}) {
+                    const QJsonArray r2 = mo.value(QLatin1String("rows")).toArray();
+                    if (r2.size() != 2 || r2[0].toArray()[0].toString() != QLatin1String("Tiny Mod A") || r2[0].toArray()[2].toString() != QLatin1String("Yes") ||
+                        r2[1].toArray()[0].toString() != QLatin1String("loose (Data)"))
+                        return "mods with file a.dds (also upper case with forward slashes): expected the staging mod 'Tiny Mod A' as the winner, then loose (Data)";
+                }
+                const QJsonObject rc0 = texRecords.value(QLatin1String("rows")).toArray()[0].toArray()[1].toObject();
+                if (rc0.value(QLatin1String("formid")).toString() != QLatin1String("Tiny.esm:000803") || rc0.value(QLatin1String("edid")).toString() != QLatin1String("TinyCuirass"))
+                    return "records using texture: the form cell has no edid";
+            }
+            // a missing asset database: error.kind no_database, the message names it. (A second connection to the plugin db only.)
+            {
+                QueryData plugOnly;
+                const OpenResult po = plugOnly.Open(S(hostPath("plugins_db")), "");
+                if (!po.ok) return "could not open the plugin db alone: " + po.error;
+                Result nr = plugOnly.Ask("mods with file " + S(b), {}, 0, 50);
+                ResultEnv env2;
+                env2.requestId = "t-nodb";
+                const QJsonObject nj = NonRowsResultJson(nr, env2);
+                if (!ValidateResultJson(nj).empty() || nj.value(QLatin1String("error")).toObject().value(QLatin1String("kind")).toString() != QLatin1String("no_database") ||
+                    !nj.value(QLatin1String("error")).toObject().value(QLatin1String("message")).toString().contains(QLatin1String("asset database"), Qt::CaseInsensitive))
+                    return "a missing asset database did not answer error.kind no_database naming the asset database";
+                Result er;
+                er.kind = Result::Kind::Message;
+                er.source = "dbq";
+                er.message = "Questions work when the full build finishes.";
+                ResultEnv env3;
+                env3.requestId = "t-early";
+                env3.buildState = "early";
+                const QJsonObject ej = NonRowsResultJson(er, env3);
+                if (ej.value(QLatin1String("error")).toObject().value(QLatin1String("kind")).toString() != QLatin1String("early_database") || !ej.value(QLatin1String("partial")).toBool())
+                    return "an early database did not answer error.kind early_database (+ partial)";
+            }
+        }
         // coverage
         for (const char *k : {"record", "plugin", "int", "real", "percent", "text", "flags", "path", "list", "file"})
             if (!kindsSeen.count(QLatin1String(k))) return std::string("cell kind never produced: ") + k;
@@ -409,6 +494,17 @@ public:
                 !save("stale.json", stale) || !save("page1.json", QJsonDocument::fromJson(deliveredFor("t-page")).object()) ||
                 !save("page2.json", more))
                 return "could not write the fixtures";
+            if (strictTex) {   // the texture questions' fixtures (hand-injected rows: say so in the notes)
+                auto withNote = [](QJsonObject o) {
+                    QJsonArray n = o.value(QLatin1String("notes")).toArray();
+                    n.append(QStringLiteral("hand-crafted data: the tiny load order has no meshes or texture references; make_texture_fixture_dbs.py injected a mesh, "
+                                            "a staging root and two asset_refs rows into a temp copy"));
+                    o.insert(QStringLiteral("notes"), n);
+                    return o;
+                };
+                if (!save("texture-meshes.json", withNote(texMeshes)) || !save("texture-mods.json", withNote(texMods)) || !save("texture-records.json", withNote(texRecords)))
+                    return "could not write the texture fixtures";
+            }
         }
         return "";
     }

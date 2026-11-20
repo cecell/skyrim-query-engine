@@ -1464,6 +1464,92 @@
     }
    ]
   },
+ {
+  "id": "a_mods_with_file",
+  "db": "assets",
+  "group": "Files",
+  "title": "mods that contain {file}",
+  "slots": [
+   {
+    "name": "file",
+    "kind": "file"
+   }
+  ],
+  "options": {
+   "winner_only": "AND f.is_winner",
+   "losers_only": "AND NOT f.is_winner",
+   "loose_only": "AND f.archive_id IS NULL",
+   "in_bsa_only": "AND f.archive_id IS NOT NULL"
+  },
+  "count": "count(*)",
+  "unit": "copies",
+  "sql": "SELECT CASE WHEN f.archive_id IS NULL THEN CASE WHEN r.kind = 'data' THEN 'loose (' || r.name || ')' ELSE r.name END ELSE ap.path END AS source, CASE WHEN f.archive_id IS NULL THEN '' ELSE coalesce(nullif(a.plugin, ''), nullif(a.loaded_by, ''), '') END AS plugin, CASE WHEN f.is_winner THEN 'Yes' ELSE 'No' END AS winner, f.size, p.path AS file FROM files f JOIN paths p ON p.path_id = f.path_id JOIN roots r ON r.root_id = f.root_id LEFT JOIN files af ON af.file_id = f.archive_id LEFT JOIN paths ap ON ap.path_id = af.path_id LEFT JOIN archives a ON a.file_id = f.archive_id WHERE f.path_id IN (SELECT id FROM s_file) {opts} ORDER BY f.is_winner DESC, CASE WHEN f.archive_id IS NULL THEN 1000000 ELSE coalesce(a.load_rank, 0) END DESC, source",
+  "note": "Mods are named only when the asset database was built with --staging (one folder per mod); otherwise loose files show as \"loose (Data)\". A BSA shows its archive path and the plugin that loads it. The winning copy comes first.",
+  "wordings": [
+   "mods with file {file}",
+   "mods that contain {file}",
+   "mods containing {file}",
+   "which mods have {file}",
+   "which mods contain {file}",
+   "which mods ship {file}",
+   "what mods have the file {file}",
+   "which mods include {file}",
+   "mods with the texture {file}",
+   "mods with the mesh {file}"
+  ],
+  "tests": [
+   {
+    "q": "mods with file femalehead.dds",
+    "min_rows": 1
+   }
+  ]
+ },
+ {
+  "id": "b_records_using_texture",
+  "db": "both",
+  "group": "Meshes and textures",
+  "title": "records that use the texture {texture}",
+  "slots": [
+   {
+    "name": "texture",
+    "kind": "texture"
+   }
+  ],
+  "defaults": {
+   "winner": "AND f.is_winner"
+  },
+  "options": {
+   "all_copies": {
+    "drop": [
+     "winner"
+    ]
+   },
+   "in_plugin": "AND r.plugin_no IN (SELECT id FROM s_plugin)",
+   "direct_only": "AND r.via = ''",
+   "via_mesh_only": "AND r.via <> ''"
+  },
+  "count": "count(DISTINCT form)",
+  "unit": "records",
+  "sql": "SELECT pl.name AS plugin, o.name || ':' || printf('%06X', r.form_key & 16777215) || CASE WHEN f.edid IS NOT NULL AND f.edid <> '' THEN ' ' || f.edid ELSE '' END AS form, f.type, rp.path AS field, r.via AS via FROM (SELECT a1.form_key, a1.plugin_no, a1.path_id, '' AS via FROM asset_refs a1 WHERE a1.path IN (SELECT txt FROM s_texture) UNION ALL SELECT a2.form_key, a2.plugin_no, a2.path_id, m.mesh || ' [' || m.slot || ']' AS via FROM (SELECT DISTINCT mp.path AS mesh, x.slot FROM nif_textures x JOIN files mf ON mf.file_id = x.file_id JOIN paths mp ON mp.path_id = mf.path_id WHERE x.path_id IN (SELECT id FROM s_texture WHERE id IS NOT NULL) AND mf.is_winner) m JOIN asset_refs a2 ON a2.path = m.mesh) r JOIN forms f ON f.form_key = r.form_key AND f.plugin_no = r.plugin_no JOIN plugins o ON o.plugin_no = r.form_key >> 24 JOIN plugins pl ON pl.plugin_no = r.plugin_no JOIN ref_paths rp ON rp.path_id = r.path_id WHERE 1 {defaults} {opts} ORDER BY (r.via = '') DESC, f.type, f.edid, form",
+  "note": "Direct: the record names the texture itself (a texture set's TX00...). Via: the record names a mesh whose textures include it; the via column gives the mesh and the slot.",
+  "wordings": [
+   "records using texture {texture}",
+   "records that use the texture {texture}",
+   "which records use the texture {texture}",
+   "which forms use the texture {texture}",
+   "forms using texture {texture}",
+   "plugins that reference the texture {texture}",
+   "which plugins use the texture {texture}",
+   "records with texture {texture}",
+   "what records need the texture {texture}"
+  ],
+  "tests": [
+   {
+    "q": "records using texture femalehead.dds",
+    "min_rows": 1
+   }
+  ]
+ },
   {
    "id": "a_textures_of_mesh",
    "db": "assets",

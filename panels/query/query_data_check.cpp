@@ -2,6 +2,7 @@
 // query_data_check <plugins.db> [assets.db] [question] [form_key hex]
 #include "query_data.h"
 #include <cstdio>
+#include <cstdlib>
 #include <exception>
 #include <string>
 using namespace skqe::panel;
@@ -16,6 +17,11 @@ int main(int argc, char** argv) {
         std::printf("scope: %zu plugins\n", d.Scope().size());
         const std::string q = argc > 3 ? argv[3] : "id:801";
         Result r = d.Ask(q, {}, 0, 20);
+        if (const char* rep = std::getenv("QDC_REPEAT"))   // timing: the same question again, warm
+            for (int i = 0, n = std::atoi(rep); i < n; ++i) {
+                Result w = d.Ask(q, {}, 0, 500);
+                std::printf("  repeat %d: first page of %zu rows in %.0f ms\n", i + 1, w.rows.size(), w.ms);
+            }
         std::printf("ask '%s': kind=%d rows=%zu total=%lld openKey=%llx msg=%s interp=%s (%.0f ms)\n", q.c_str(), (int)r.kind,
                     r.rows.size(), (long long)r.total, (long long)r.openKey, r.message.c_str(), r.interpreted.c_str(), r.ms);
         for (size_t i = 0; i < r.rows.size() && i < 5; ++i) {

@@ -22,7 +22,7 @@ QJsonObject Obj(const char* kind) {
 }
 
 // "Plugin.esm:012EB7" optionally "EDID [TYPE Plugin.esm:012EB7]". Returns false when not a FormID string.
-struct FormText { QString formid, edid; };
+struct FormText { QString formid, edid, name; };
 bool ParseForm(const QString& text, FormText* out) {
     static const QRegularExpression whole(QStringLiteral(R"(^\s*([^:\[\]]+\.(?:esm|esp|esl)):((?:0[xX])?[0-9A-Fa-f]{6,8})\s*$)"),
                                           QRegularExpression::CaseInsensitiveOption);
@@ -32,12 +32,23 @@ bool ParseForm(const QString& text, FormText* out) {
     if (m.hasMatch()) {
         out->formid = m.captured(1) + QLatin1Char(':') + m.captured(2);
         out->edid.clear();
+        out->name.clear();
+        return true;
+    }
+    static const QRegularExpression inline_(QStringLiteral(R"re(^\s*([^:\[\]]+\.(?:esm|esp|esl)):((?:0[xX])?[0-9A-Fa-f]{6,8})\s+([^\s"][^\s]*)(?:\s+"(.*)")?\s*$)re"),
+                                            QRegularExpression::CaseInsensitiveOption);
+    m = inline_.match(text);
+    if (m.hasMatch()) {
+        out->formid = m.captured(1) + QLatin1Char(':') + m.captured(2);
+        out->edid = m.captured(3);
+        out->name = m.captured(4);
         return true;
     }
     m = bracketed.match(text);
     if (m.hasMatch()) {
         out->formid = m.captured(2) + QLatin1Char(':') + m.captured(3);
         out->edid = m.captured(1);
+        out->name.clear();
         return true;
     }
     return false;
@@ -147,13 +158,13 @@ int FindColumn(const std::vector<std::string>& cols, std::initializer_list<const
     return -1;
 }
 
-QJsonValue ListCell(const QString& kind, const std::vector<std::string>& row, size_t c, int edidCol, int nameCol, int whereCol, int statusCol) {
+QJsonValue ListCell(const QString& kind, const std::string& colName, bool firstFile, const std::vector<std::string>& row, size_t c, int edidCol, int nameCol, int whereCol, int statusCol) {
     const QString v = c < row.size() ? U(row[c]) : QString();
     auto sib = [&](int col) { return col >= 0 && size_t(col) < row.size() ? U(row[size_t(col)]) : QString(); };
     if (kind == QLatin1String("record")) {
         FormText f;
         if (!ParseForm(v, &f)) return v;
-        return RecordCell(f.formid, f.edid.isEmpty() ? sib(edidCol) : f.edid, sib(nameCol));
+        return RecordCell(f.formid, f.edid.isEmpty() ? sib(edidCol) : f.edid, f.name.isEmpty() ? sib(nameCol) : f.name);
     }
     if (kind == QLatin1String("int")) { qlonglong x; return IsInt(v, &x) ? QJsonValue(qint64(x)) : QJsonValue(v); }
     if (kind == QLatin1String("real") || kind == QLatin1String("percent")) {
@@ -178,9 +189,15 @@ QJsonValue ListCell(const QString& kind, const std::vector<std::string>& row, si
         if (v.isEmpty()) return v;
         QJsonObject o = Obj("file");
         o.insert(QStringLiteral("path"), v);
-        o.insert(QStringLiteral("where"), sib(whereCol));
-        const QString st = sib(statusCol).toLower();
-        o.insert(QStringLiteral("status"), st == QLatin1String("missing") ? QStringLiteral("missing") : QStringLiteral("ok"));
+        o.insert(QStringLiteral("where"), firstFile ? sib(whereCol) : QString());   // where describes the first file column (the mesh, the mod copy)
+        const QString lc = U(colName).toLower();
+        QString status = QStringLiteral("ok");
+        if (lc == QLatin1String("file") || lc == QLatin1String("path")) {      // a result about one file: its own status column
+            if (statusCol >= 0 && sib(statusCol).toLower() == QLatin1String("missing")) status = QStringLiteral("missing");
+        } else if (!firstFile && statusCol >= 0) {                             // a second file column (the texture next to its mesh): the status column is its
+            if (sib(statusCol).toLower() != QLatin1String("ok")) status = QStringLiteral("missing");   // "missing" / "not loaded"
+        }                                                                      // the first one (the mesh) exists: it is a row of the files table
+        o.insert(QStringLiteral("status"), status);
         return o;
     }
     return v;   // plugin, text
@@ -243,16 +260,18 @@ QJsonObject ListResultJson(const Result& r, const ResultEnv& env, int64_t offset
         o.insert(QStringLiteral("assets_alias"), QStringLiteral("a"));
     }
     const int edidCol = FindColumn(r.columns, {"edid"}), nameCol = FindColumn(r.columns, {"name"});
-    const int whereCol = FindColumn(r.columns, {"where", "found in", "source", "archive"});
+    const int whereCol = FindColumn(r.columns, {"where", "mesh_from", "found in", "loaded_from", "location", "source", "archive"});
     const int statusCol = FindColumn(r.columns, {"status"});
     std::vector<ColInfo> cols;
     for (size_t c = 0; c < r.columns.size(); ++c) cols.push_back({U(r.columns[c]), GuessKind(r.columns[c], r.rows, c)});
+    size_t firstFileCol = cols.size();
+    for (size_t c = 0; c < cols.size(); ++c) if (cols[c].kind == QLatin1String("file")) { firstFileCol = c; break; }
     o.insert(QStringLiteral("columns"), Columns(cols));
     QJsonArray rows;
     size_t bytes = 0, used = 0;
     for (const auto& row : r.rows) {
         QJsonArray cells;
-        for (size_t c = 0; c < cols.size(); ++c) cells.append(ListCell(cols[c].kind, row, c, edidCol, nameCol, whereCol, statusCol));
+        for (size_t c = 0; c < cols.size(); ++c) cells.append(ListCell(cols[c].kind, r.columns[c], c == firstFileCol, row, c, edidCol, nameCol, whereCol, statusCol));
         const size_t sz = size_t(QJsonDocument(cells).toJson(QJsonDocument::Compact).size()) + 1;
         if (bytes + sz > size_t(kMaxPayloadBytes) - 64 * 1024 && used > 0) break;
         bytes += sz;
@@ -339,7 +358,7 @@ QJsonObject TimelineResultJson(const RecordView& v, const ResultEnv& env, bool a
             } else if (kind == QLatin1String("record")) {
                 FormText ft;
                 ParseForm(U(raw), &ft);
-                cell = RecordCell(ft.formid, ft.edid, QString());
+                cell = RecordCell(ft.formid, ft.edid, ft.name);
             } else if (kind == QLatin1String("int")) {
                 cell = Obj("int");
                 cell.insert(QStringLiteral("value"), qint64(U(raw).trimmed().toLongLong()));
@@ -417,6 +436,8 @@ QJsonObject NonRowsResultJson(const Result& r, const ResultEnv& env) {
         one.total = 1;
         return ListResultJson(one, env, 0, 1, false, nullptr);
     }
+    if ((r.message.find("asset database") != std::string::npos || r.message.find("both databases") != std::string::npos) && r.kind != Result::Kind::Rows)
+        return ErrorResultJson(env, "no_database", r.message);   // "needs an asset database (skqe build-assets)"
     if (r.kind == Result::Kind::Message) {
         if (!env.buildState.empty() && r.source == "dbq") return ErrorResultJson(env, "early_database", r.message);
         if (r.message.rfind("No plugin database", 0) == 0) return ErrorResultJson(env, "no_database", r.message);

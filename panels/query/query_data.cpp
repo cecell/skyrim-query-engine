@@ -491,7 +491,9 @@ namespace {
 bool ParsePluginForm(const std::string& s, std::string* plugin, std::string* hex) {
     const size_t c = s.rfind(':');
     if (c == std::string::npos || c == 0) return false;
-    const std::string p = Trim(s.substr(0, c)), h = Trim(s.substr(c + 1));
+    const std::string p = Trim(s.substr(0, c));
+    std::string h = Trim(s.substr(c + 1));
+    if (const size_t sp = h.find_first_of(" \t"); sp != std::string::npos) h = h.substr(0, sp);   // "Plugin.esm:000803 EDID"
     const std::string pl = Lower(p);
     if (!(pl.size() > 4 && (pl.compare(pl.size() - 4, 4, ".esm") == 0 || pl.compare(pl.size() - 4, 4, ".esp") == 0 ||
                             pl.compare(pl.size() - 4, 4, ".esl") == 0)))
@@ -610,7 +612,40 @@ Result QueryData::Ask(const std::string& text, const std::set<int64_t>& excluded
             r.message = "Questions are unavailable: " + d_->engineError;
             return done(r);
         }
-        skqe::dbq::Answer a = d_->engine->Ask(rest, nullptr, offset, pageSize);
+        skqe::dbq::Answer a;
+        // The three stable file questions SkQE's image tab sends are run straight from their family: matching them
+        // against every wording of every family costs seconds on a real load order and teaches nothing.
+        std::string fastFamily, fastSlot, fastKind, fastPath;
+        {
+            static const struct { const char* prefix; const char* family; const char* slot; const char* kind; } forms[] = {
+                {"meshes using texture ", "a_meshes_using_texture", "texture", "texture"},
+                {"records using texture ", "b_records_using_texture", "texture", "texture"},
+                {"mods with file ", "a_mods_with_file", "file", "file"}};
+            const std::string lr = Lower(rest);
+            for (const auto& f : forms) {
+                const std::string p = f.prefix;
+                if (lr.size() > p.size() && lr.compare(0, p.size(), p) == 0) {
+                    fastFamily = f.family, fastSlot = f.slot, fastKind = f.kind;
+                    fastPath = Trim(rest.substr(p.size()));
+                    if (fastPath.size() >= 2 && fastPath.front() == '"' && fastPath.back() == '"') fastPath = Trim(fastPath.substr(1, fastPath.size() - 2));
+                    break;
+                }
+            }
+        }
+        if (!fastFamily.empty() && !fastPath.empty()) {
+            if (!d_->haveAssets) {
+                r.kind = Result::Kind::Message;
+                r.message = "This question needs an asset database (skqe build-assets); none is attached.";
+                return done(r);
+            }
+            skqe::dbq::Interpretation in;
+            in.family = fastFamily;
+            in.slots.push_back({fastSlot, fastKind, fastPath, -1});
+            a = d_->engine->Run(in, offset, pageSize);
+            a.interp = in;
+        } else {
+            a = d_->engine->Ask(rest, nullptr, offset, pageSize);
+        }
         d_->lastAnswer = a;
         d_->hasLastAnswer = true;
         r.interpreted = a.interpreted;
