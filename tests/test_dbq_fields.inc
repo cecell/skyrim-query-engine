@@ -113,6 +113,15 @@ inline Bytes CellWithRefs(uint32_t id, const char* edid, bool interior, uint32_t
     if (refs.size()) out.add(Group(label, 6, Group(label, 9, refs)));
     return out;
 }
+inline Bytes Astp(uint32_t id, const char* edid, const char* mprt, const char* fprt, const char* mcht, const char* fcht, uint32_t flags) {
+    Bytes b = Sub("EDID", Zstring(edid));
+    b.add(Sub("MPRT", Zstring(mprt))).add(Sub("FPRT", Zstring(fprt))).add(Sub("MCHT", Zstring(mcht))).add(Sub("FCHT", Zstring(fcht))).add(Sub("DATA", Bytes().u32(flags)));
+    return Rec("ASTP", id, b);
+}
+inline Bytes Rela(uint32_t id, uint32_t parent, uint32_t child, uint32_t rank, bool secret, uint32_t assoc) {
+    return Rec("RELA", id, Sub("DATA", Bytes().u32(parent).u32(child).u32(rank | (secret ? 0x80000000u : 0)).u32(assoc)));
+}
+inline Bytes Snam(uint32_t faction) { return Sub("SNAM", Bytes().u32(faction).u8(0).u8(0).u8(0).u8(0)); }
 inline Bytes Ammo(uint32_t id, const char* edid) { return Rec("AMMO", id, Sub("EDID", Zstring(edid))); }
 
 // A cell of the row for (record, item) whose via text contains viaPart. Columns: record, item, count, from level, chance, via.
@@ -125,6 +134,12 @@ inline std::string Cell(const Answer& a, const char* recordPart, const char* ite
 inline std::string Cell5(const Answer& a, const char* recordPart, size_t col) {
     for (const auto& r : a.table.rows)
         if (r[0].find(recordPart) != std::string::npos) return r[col];
+    return "<none>";
+}
+
+inline std::string Cell1(const Answer& a, const char* otherPart, size_t col) {
+    for (const auto& r : a.table.rows)
+        if (r.size() > 1 && r[1].find(otherPart) != std::string::npos) return r[col];
     return "<none>";
 }
 
@@ -172,7 +187,7 @@ inline void Run() {
     skyrim.add(Group("DOOR", 0, Rec("DOOR", 0xC00, Sub("EDID", Zstring("TestDoor")))));
     {
         Bytes cells;
-        cells.add(CellWithRefs(0xB00, "ExtTown", false, 0xD00, DoorRef(0xC01, 0xC00, 0xC02).add(DoorRef(0xC05, 0xC00, 0xC0A))));
+        cells.add(CellWithRefs(0xB00, "ExtTown", false, 0xD00, DoorRef(0xC01, 0xC00, 0xC02).add(DoorRef(0xC05, 0xC00, 0xC0A)).add(Rec("ACHR", 0xC20, Sub("NAME", Bytes().u32(0xE01))))));
         cells.add(CellWithRefs(0xB01, "InnCell", true, 0xD01, Bytes()));
         cells.add(CellWithRefs(0xB02, "HouseA", true, 0, DoorRef(0xC02, 0xC00, 0xC01).add(DoorRef(0xC03, 0xC00, 0xC04))));
         cells.add(CellWithRefs(0xB03, "CaveL1", true, 0, DoorRef(0xC04, 0xC00, 0xC03).add(DoorRef(0xC06, 0xC00, 0xC07)).add(DoorRef(0xC09, 0xC00, 0xC08))));
@@ -181,6 +196,18 @@ inline void Run() {
         cells.add(CellWithRefs(0xB06, "HouseFromOther", true, 0, DoorRef(0xC0C, 0xC00, 0xC0B)));
         cells.add(CellWithRefs(0xB07, "ExtOther", false, 0xD02, DoorRef(0xC0B, 0xC00, 0xC0C)));
         skyrim.add(Group("CELL", 0, cells));
+    }
+    {
+        const uint32_t kPc = 0xE20, kSp = 0xE21, kCo = 0xE22;
+        skyrim.add(Group("ASTP", 0, Astp(kPc, "ParentChild", "Father", "Mother", "Son", "Daughter", 1).add(Astp(kSp, "Spouse", "Husband", "Wife", "Husband", "Wife", 1))
+                                        .add(Astp(kCo, "Courting", "Boyfriend", "Girlfriend", "", "", 0))));
+        skyrim.add(Group("NPC_", 0, Npc(0xE00, "RelDad", false, {Snam(0xE40)}).add(Npc(0xE01, "RelMom", true, {Snam(0xE40)})).add(Npc(0xE02, "RelSon", false, {Snam(0xE41)}))
+                                        .add(Npc(0xE03, "RelDaughter", true, {})).add(Npc(0xE04, "RelFriend", false, {Snam(0xE42), Sub("TPLT", Bytes().u32(0xE50))}))));
+        skyrim.add(Group("LVLN", 0, Rec("LVLN", 0xE50, Sub("EDID", Zstring("TestLeveledNpc")))));
+        skyrim.add(Group("FACT", 0, Rec("FACT", 0xE40, Sub("EDID", Zstring("PotentialMarriageFaction"))).add(Rec("FACT", 0xE41, Sub("EDID", Zstring("PotentialFollowerFaction"))))
+                                        .add(Rec("FACT", 0xE42, Sub("EDID", Zstring("BanditFaction"))))));
+        skyrim.add(Group("RELA", 0, Rela(0xE10, 0xE00, 0xE02, 1, false, kPc).add(Rela(0xE11, 0xE01, 0xE02, 1, false, kPc)).add(Rela(0xE12, 0xE00, 0xE03, 1, false, kPc))
+                                        .add(Rela(0xE13, 0xE00, 0xE01, 0, false, kSp)).add(Rela(0xE14, 0xE02, 0xE04, 3, false, 0)).add(Rela(0xE15, 0xE03, 0xE04, 0, true, kCo))));
     }
     skyrim.add(Group("FACT", 0, Rec("FACT", 0x820, Sub("EDID", Zstring("TestGuildFaction")))));
     // a female Skyrim.esm NPC with a sword: Mod.esp overrides it
@@ -478,6 +505,42 @@ inline void Run() {
     CHECK(a.kind == Answer::Kind::Ask && a.choices.size() == 2 && a.choiceInterps.size() == 2);
     Answer chosen = e.Run(a.choiceInterps[1], 0, 0);
     CHECK(chosen.kind == Answer::Kind::Rows && chosen.table.rows.empty());
+
+    // ---- relationships (RELA / ASTP) and faction shortcuts
+    a = ask("RelSon's parents");
+    CHECK(a.table.rows.size() == 2 && Cell1(a, "RelDad", 2) == "Father" && Cell1(a, "RelMom", 2) == "Mother" && Cell1(a, "RelDad", 3) == "Son");
+    a = ask("RelDad's children");
+    CHECK(a.table.rows.size() == 2 && Cell1(a, "RelSon", 2) == "Son" && Cell1(a, "RelDaughter", 2) == "Daughter" && Cell1(a, "RelSon", 3) == "Father");
+    a = ask("who is RelDad's wife");
+    CHECK(a.table.rows.size() == 1 && a.table.rows[0][1].find("RelMom") != std::string::npos && a.table.rows[0][2] == "Wife" && a.table.rows[0][3] == "Husband" && a.table.rows[0][4] == "Lover");
+    a = ask("RelMom's husband");
+    CHECK(a.table.rows.size() == 1 && a.table.rows[0][2] == "Husband");
+    a = ask("RelDad's wives");  // no title "wives" and no association word: not a relation question
+    CHECK(a.kind != Answer::Kind::Rows || a.table.columns.size() != 6);
+    a = ask("RelSon's mother");
+    CHECK(a.table.rows.size() == 1 && a.table.rows[0][1].find("RelMom") != std::string::npos);
+    a = ask("who are RelSon's friends");
+    CHECK(a.table.rows.size() == 1 && a.table.rows[0][1].find("RelFriend") != std::string::npos && a.table.rows[0][4] == "Friend");
+    a = ask("who is courting RelFriend");
+    CHECK(a.table.rows.size() == 1 && a.table.rows[0][1].find("RelDaughter") != std::string::npos);
+    a = ask("npcs with a secret relationship");
+    CHECK(a.table.rows.size() == 1 && a.table.rows[0][5] == "secret" && a.table.rows[0][0].find("RelDaughter") != std::string::npos);
+    a = ask("RelDad's relationships");
+    CHECK(a.table.rows.size() == 3);
+    a = ask("potential spouses");
+    CHECK(a.table.rows.size() == 2);
+    a = ask("female potential spouses");
+    CHECK(a.table.rows.size() == 1 && a.table.rows[0][1] == "female");
+    a = ask("how many potential followers");
+    CHECK(a.table.rows.size() == 1);
+    a = ask("bandits");
+    CHECK(a.table.rows.size() == 1 && a.table.rows[0][2].find("leveled NPC") != std::string::npos && a.note.find("1 of those a leveled NPC") != std::string::npos);
+    a = ask("bandits from Mod.esp");
+    CHECK(a.table.rows.empty());
+    a = ask("potential spouses in TestTown");  // RelMom is placed (ACHR) in ExtTown, a cell of the town
+    CHECK(a.table.rows.size() == 1 && a.table.rows[0][0].find("RelMom") != std::string::npos);
+    a = ask("male potential spouses in TestTown");
+    CHECK(a.table.rows.empty());
 
     // paging an x_field answer through Run
     a = ask("how many female npcs from Mod.esp have a weapon in their inventory");

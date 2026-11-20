@@ -4446,7 +4446,7 @@ struct Engine::Impl {
         return false;
     }
     bool AnyFieldQuestion(const std::string& q, int64_t offset, int64_t page, Answer* a) {
-        return SpellTierQuestion(q, offset, page, a) || PlaceQuestion(q, offset, page, a) || BookQuestion(q, offset, page, a) || RaceBonusQuestion(q, offset, page, a) || ColumnQuestion(q, offset, page, a) ||
+        return SpellTierQuestion(q, offset, page, a) || FactionShortcutQuestion(q, offset, page, a) || PlaceQuestion(q, offset, page, a) || RelationQuestion(q, offset, page, a) || BookQuestion(q, offset, page, a) || RaceBonusQuestion(q, offset, page, a) || ColumnQuestion(q, offset, page, a) ||
                FieldQuestion(q, offset, page, a) || MemberQuestion(q, offset, page, a);
     }
 
@@ -4970,6 +4970,50 @@ struct Engine::Impl {
         int64_t viaCell;  // the cell holding the load door it was reached from (0 = by XLCN)
     };
 
+    std::vector<PlaceCell> CellsOfPlace(int64_t place, size_t* byXlcnOut, size_t* treeOut) {
+        BuildPlaces();
+        std::set<int64_t> tree = {place};
+        for (bool grew = true; grew;) {  // the place and every location below it
+            grew = false;
+            for (const auto& [k, p] : placeMap)
+                if (!tree.count(k) && p.parent && tree.count(p.parent)) tree.insert(k), grew = true;
+        }
+        std::string list;
+        for (int64_t k : tree) list += (list.empty() ? "" : ",") + std::to_string(k);
+        std::vector<PlaceCell> cells;
+        std::set<int64_t> seen;
+        for (const auto& r : Rows("SELECT f.form_key, c.data_flags, c.xlcn FROM forms f JOIN cell c ON c.form_key = f.form_key AND c.plugin_no = f.plugin_no "
+                                  "WHERE f.is_winner AND f.type = 'CELL' AND c.xlcn IN (" + list + ") ORDER BY f.form_key", {})) {
+            cells.push_back({_atoi64(r[0].c_str()), (_atoi64(r[1].c_str()) & 1) != 0, _atoi64(r[2].c_str()), 0});
+            seen.insert(cells.back().key);
+        }
+        const size_t byXlcn = cells.size();
+        // interiors without an XLCN, through load doors (breadth first from the place's own cells)
+        std::vector<int64_t> queue;
+        for (const auto& c : cells) queue.push_back(c.key);
+        for (size_t qi = 0; qi < queue.size() && queue.size() < 5000; ++qi) {
+            const int64_t from = queue[qi];
+            for (const auto& d : Rows("SELECT dd.parent_key FROM forms f JOIN refr r ON r.form_key = f.form_key AND r.plugin_no = f.plugin_no "
+                                      "JOIN forms b ON b.form_key = r.name AND b.is_winner AND b.type = 'DOOR' JOIN forms dd ON dd.form_key = r.xtel_door AND dd.is_winner "
+                                      "WHERE f.parent_key = ?1 AND f.is_winner AND f.type = 'REFR' AND r.xtel_door IS NOT NULL", {std::to_string(from)})) {
+                if (d[0].empty()) continue;
+                const int64_t to = _atoi64(d[0].c_str());
+                if (seen.count(to)) continue;
+                auto cr = Rows("SELECT data_flags, xlcn FROM cell WHERE form_key = ?1 AND plugin_no = ?2", {std::to_string(to), std::to_string(Item(to).plugin)});
+                if (cr.empty()) continue;
+                const bool inter = (_atoi64(cr[0][0].c_str()) & 1) != 0;
+                const int64_t xl = cr[0][1].empty() ? 0 : _atoi64(cr[0][1].c_str());
+                if (!inter || xl) continue;  // only an interior with no location of its own is placed by a door
+                seen.insert(to);
+                cells.push_back({to, true, 0, from});
+                queue.push_back(to);
+            }
+        }
+        if (byXlcnOut) *byXlcnOut = byXlcn;
+        if (treeOut) *treeOut = tree.size();
+        return cells;
+    }
+
     bool PlaceQuestion(const std::string& question, int64_t offset, int64_t page, Answer* a) {
         if (!hasPlugins || Scalar("SELECT 1 FROM st_tables WHERE table_name = 'lctn'", {}).empty()) return false;
         std::string s = Lower(question);
@@ -5065,43 +5109,8 @@ struct Engine::Impl {
             places = {places[static_cast<size_t>(pick)]};
         }
         const int64_t place = places[0];
-        std::set<int64_t> tree = {place};
-        for (bool grew = true; grew;) {  // the place and every location below it
-            grew = false;
-            for (const auto& [k, p] : placeMap)
-                if (!tree.count(k) && p.parent && tree.count(p.parent)) tree.insert(k), grew = true;
-        }
-        std::string list;
-        for (int64_t k : tree) list += (list.empty() ? "" : ",") + std::to_string(k);
-        std::vector<PlaceCell> cells;
-        std::set<int64_t> seen;
-        for (const auto& r : Rows("SELECT f.form_key, c.data_flags, c.xlcn FROM forms f JOIN cell c ON c.form_key = f.form_key AND c.plugin_no = f.plugin_no "
-                                  "WHERE f.is_winner AND f.type = 'CELL' AND c.xlcn IN (" + list + ") ORDER BY f.form_key", {})) {
-            cells.push_back({_atoi64(r[0].c_str()), (_atoi64(r[1].c_str()) & 1) != 0, _atoi64(r[2].c_str()), 0});
-            seen.insert(cells.back().key);
-        }
-        const size_t byXlcn = cells.size();
-        // interiors without an XLCN, through load doors (breadth first from the place's own cells)
-        std::vector<int64_t> queue;
-        for (const auto& c : cells) queue.push_back(c.key);
-        for (size_t qi = 0; qi < queue.size() && queue.size() < 5000; ++qi) {
-            const int64_t from = queue[qi];
-            for (const auto& d : Rows("SELECT dd.parent_key FROM forms f JOIN refr r ON r.form_key = f.form_key AND r.plugin_no = f.plugin_no "
-                                      "JOIN forms b ON b.form_key = r.name AND b.is_winner AND b.type = 'DOOR' JOIN forms dd ON dd.form_key = r.xtel_door AND dd.is_winner "
-                                      "WHERE f.parent_key = ?1 AND f.is_winner AND f.type = 'REFR' AND r.xtel_door IS NOT NULL", {std::to_string(from)})) {
-                if (d[0].empty()) continue;
-                const int64_t to = _atoi64(d[0].c_str());
-                if (seen.count(to)) continue;
-                auto cr = Rows("SELECT data_flags, xlcn FROM cell WHERE form_key = ?1 AND plugin_no = ?2", {std::to_string(to), std::to_string(Item(to).plugin)});
-                if (cr.empty()) continue;
-                const bool inter = (_atoi64(cr[0][0].c_str()) & 1) != 0;
-                const int64_t xl = cr[0][1].empty() ? 0 : _atoi64(cr[0][1].c_str());
-                if (!inter || xl) continue;  // only an interior with no location of its own is placed by a door
-                seen.insert(to);
-                cells.push_back({to, true, 0, from});
-                queue.push_back(to);
-            }
-        }
+        size_t byXlcn = 0, treeSize = 0;
+        std::vector<PlaceCell> cells = CellsOfPlace(place, &byXlcn, &treeSize);
         a->table.columns = {"cell", "kind", "location", "via"};
         a->table.numeric = {false, false, false, false};
         int64_t nInt = 0, nExt = 0, nDoor = 0;
@@ -5113,13 +5122,313 @@ struct Engine::Impl {
             a->table.rows.push_back({Label(c.key), c.interior ? "interior" : "exterior", c.loc && placeMap.count(c.loc) ? Label(c.loc) : "", c.viaCell ? "via load door from " + Label(c.viaCell) : ""});
         }
         std::string head = std::to_string(a->table.rows.size()) + std::string(interior ? " interior" : exterior ? " exterior" : "") + " cells of " + Label(place) + " (" +
-                           std::to_string(tree.size()) + " locations)";
+                           std::to_string(treeSize) + " locations)";
         if (!interior && !exterior) head += ": " + std::to_string(nInt) + " interiors, " + std::to_string(nExt) + " exteriors";
         head += "; " + std::to_string(byXlcn) + " by location, " + std::to_string(cells.size() - byXlcn) + " more interiors placed only through load doors";
         FinishRows(a, question, offset, page, head);
         a->note = "A cell belongs to a place when its location (XLCN) is the place or one of its child locations. An interior with no location is placed through a load door "
                   "(a door whose partner door sits in one of the place's cells), following door chains; those rows say so.";
         a->sql = "(cells of a place)";
+        return true;
+    }
+
+    // ------------------------------------------------------------ relationships (RELA) and faction shortcuts
+    // A RELA joins two NPCs: data_parent and data_child, with an association type (ASTP) and a rank. The ASTP's own
+    // titles name the two sides: mprt / fprt = the parent side's title for a male / female NPC, mcht / fcht = the
+    // child side's. Each row is told from the other person's side: "<other> is <owner>'s <title by the other's sex>".
+    // Words come from the data: the ASTP EditorIDs (spouse, siblings, courting...), their titles (wife, father, uncle...),
+    // the rank names (lover, ally, friend, rival, foe, enemy...), plus parent(s) / child(ren).
+    struct AstpInfo {
+        std::string edid, mprt, fprt, mcht, fcht;
+        bool family = false;
+    };
+    std::map<int64_t, AstpInfo> astpMap;
+    bool astpBuilt = false;
+    void BuildAstp() {
+        if (astpBuilt) return;
+        astpBuilt = true;
+        for (const auto& r : Rows("SELECT f.form_key, coalesce(a.edid, ''), coalesce(a.mprt, ''), coalesce(a.fprt, ''), coalesce(a.mcht, ''), coalesce(a.fcht, ''), coalesce(a.data_flags, 0) "
+                                  "FROM forms f JOIN astp a ON a.form_key = f.form_key AND a.plugin_no = f.plugin_no WHERE f.is_winner AND f.type = 'ASTP'", {}))
+            astpMap[_atoi64(r[0].c_str())] = {r[1], r[2], r[3], r[4], r[5], (_atoi64(r[6].c_str()) & 1) != 0};
+    }
+    std::map<int64_t, int> femaleCache;
+    bool IsFemale(int64_t npc) {
+        auto it = femaleCache.find(npc);
+        if (it != femaleCache.end()) return it->second != 0;
+        auto r = Rows("SELECT acbs_flags FROM \"" + npcTable + "\" WHERE form_key = ?1 AND plugin_no = ?2", {std::to_string(npc), std::to_string(Item(npc).plugin)});
+        const bool f = !r.empty() && (_atoi64(r[0][0].c_str()) & 1);
+        femaleCache[npc] = f ? 1 : 0;
+        return f;
+    }
+    // the title of one side of an association for an NPC
+    std::string AstpTitle(const AstpInfo& a, bool parentSide, int64_t npc) {
+        const bool f = IsFemale(npc);
+        const std::string& t = parentSide ? (f ? a.fprt : a.mprt) : (f ? a.fcht : a.mcht);
+        return t;
+    }
+    struct RelaRow {
+        int64_t parent, child, assoc;
+        int rank;
+        bool secret;
+    };
+
+    bool RelationQuestion(const std::string& question, int64_t offset, int64_t page, Answer* a) {
+        if (!hasPlugins || Scalar("SELECT 1 FROM st_tables WHERE table_name = 'rela'", {}).empty()) return false;
+        std::string s = Lower(question);
+        for (char& c : s)
+            if (c == '?' || c == '!' || c == ',' || c == ';' || c == '"') c = ' ';
+        std::vector<std::string> w = QWords(s);
+        BuildAstp();
+        // ---- the relation word
+        struct Rel {
+            std::string kind;   // "all", "assoc", "role", "title", "rank", "secret"
+            std::string value;  // association EditorID / title / role / rank label
+            bool parentRole = false;
+        } rel;
+        size_t relAt = w.size();
+        auto lowerEq = [](const std::string& x, const std::string& y) { return Lower(x) == Lower(y); };
+        static const std::vector<std::pair<std::string, std::string>> assocWords = {{"spouse", "Spouse"}, {"married", "Spouse"}, {"sibling", "Siblings"}, {"courting", "Courting"}, {"courts", "Courting"},
+                                                                                    {"cousin", "Cousins"}, {"conspirator", "Conspirators"}};
+        std::vector<std::string> rankNames;
+        for (const auto& [pos, label] : EnumValues("rela_data_rank")) rankNames.push_back(Lower(label));
+        for (size_t i = 0; i < w.size() && rel.kind.empty(); ++i) {
+            const std::string sg = Singular(w[i]);
+            if (sg == "relationship" || sg == "relation") rel.kind = "all", relAt = i;
+            else if (i + 1 < w.size() && w[i] == "secret" && (Singular(w[i + 1]) == "relationship")) rel.kind = "secret", relAt = i;
+            else if (sg == "parent") rel.kind = "role", rel.value = "ParentChild", rel.parentRole = true, relAt = i;
+            else if (sg == "child" || sg == "children") rel.kind = "role", rel.value = "ParentChild", rel.parentRole = false, relAt = i;
+            else {
+                for (const auto& [wd, as] : assocWords)
+                    if (sg == wd || w[i] == wd) rel.kind = "assoc", rel.value = as, relAt = i;
+                if (rel.kind.empty())
+                    for (size_t r = 0; r < rankNames.size(); ++r)
+                        if (sg == rankNames[r] || (rankNames[r] == "ally" && sg == "ally")) rel.kind = "rank", rel.value = std::to_string(r), relAt = i;
+                if (rel.kind.empty())  // a title from the ASTP records: wife, father, uncle, boyfriend...
+                    for (const auto& [k, as] : astpMap)
+                        for (const std::string& t : {as.mprt, as.fprt, as.mcht, as.fcht})
+                            if (!t.empty() && Lower(t) == sg && rel.kind.empty()) rel.kind = "title", rel.value = sg, relAt = i;
+            }
+        }
+        if (rel.kind.empty()) return false;
+        (void)lowerEq;
+        // ---- the NPC: X's <word> / <word> of X / who is courting X / married to X
+        std::string owner;
+        static const std::initializer_list<const char*> stops = {"who", "is", "are", "what", "whats", "what's", "the", "of", "a", "an", "how", "many", "list", "show", "me", "all", "does", "do", "has", "have",
+                                                                  "which", "npcs", "npc", "people", "with", "to", "by", "from", "his", "her", "their", "relationships", "relationship"};
+        if (relAt > 0 && EndsWith(w[relAt - 1], "'s") && w[relAt - 1].size() > 2) {
+            std::vector<std::string> o = {w[relAt - 1].substr(0, w[relAt - 1].size() - 2)};
+            for (size_t i = relAt - 1; i-- > 0 && !In(w[i], stops);) o.insert(o.begin(), w[i]);
+            owner = Join(o, " ");
+        } else if (relAt + 1 < w.size() && In(w[relAt + 1], {"of", "to", "by"})) {
+            std::vector<std::string> o;
+            for (size_t i = relAt + 2; i < w.size(); ++i)
+                if (!(o.empty() && w[i] == "the")) o.push_back(w[i]);
+            owner = Join(o, " ");
+        } else if (relAt + 1 < w.size() && In(w[relAt], {"courting", "courts", "married"}) ) {
+            std::vector<std::string> o;
+            for (size_t i = relAt + 1; i < w.size(); ++i)
+                if (!(o.empty() && In(w[i], {"the", "to"}))) o.push_back(w[i]);
+            owner = Join(o, " ");
+        } else if (rel.kind != "secret") {
+            return false;
+        }
+        std::vector<int64_t> keys;
+        if (rel.kind != "secret") {
+            if (owner.empty()) return false;
+            Resolved r = ResolveForm(owner, true);
+            if (!r.ok) return false;
+            for (const auto& row : r.rows)
+                if (Item(row.first).type == "NPC_" && keys.size() < 8) keys.push_back(row.first);
+            if (keys.empty()) return false;
+        }
+        // ---- the relationships
+        std::vector<RelaRow> rows;
+        std::string sql = "SELECT r.data_parent, r.data_child, coalesce(r.data_association_type, 0), coalesce(r.data_rank, -1), coalesce(r.data_secret, 0) FROM forms f JOIN rela r ON r.form_key = f.form_key "
+                          "AND r.plugin_no = f.plugin_no WHERE f.is_winner AND f.type = 'RELA'";
+        if (rel.kind == "secret") sql += " AND r.data_secret = 1";
+        for (const auto& r : Rows(sql, {})) rows.push_back({_atoi64(r[0].c_str()), _atoi64(r[1].c_str()), _atoi64(r[2].c_str()), atoi(r[3].c_str()), r[4] == "1"});
+        a->table = Table{};
+        a->table.columns = {"owner", "other", "other is the owner's", "owner is the other's", "rank", "secret"};
+        a->table.numeric = {false, false, false, false, false, false};
+        auto rankName = [&](int r) {
+            for (const auto& [pos, label] : EnumValues("rela_data_rank"))
+                if (pos == r) return label;
+            return std::string();
+        };
+        auto emit = [&](int64_t owner, const RelaRow& rr) {
+            const bool ownerIsParent = rr.parent == owner;
+            const int64_t other = ownerIsParent ? rr.child : rr.parent;
+            auto ai = astpMap.find(rr.assoc);
+            std::string otherIs, ownerIs;
+            if (ai != astpMap.end()) {
+                otherIs = AstpTitle(ai->second, !ownerIsParent, other);  // the other is the parent if the owner is the child
+                ownerIs = AstpTitle(ai->second, ownerIsParent, owner);
+                if (otherIs.empty()) otherIs = ai->second.edid;
+                if (ownerIs.empty()) ownerIs = ai->second.edid;
+            }
+            a->table.rows.push_back({Label(owner), Label(other), otherIs, ownerIs, rankName(rr.rank), rr.secret ? "secret" : ""});
+        };
+        if (rel.kind == "secret") {
+            for (const auto& rr : rows) emit(rr.parent, rr);
+        } else {
+            for (int64_t k : keys)
+                for (const auto& rr : rows) {
+                    if (rr.parent != k && rr.child != k) continue;
+                    const bool ownerIsParent = rr.parent == k;
+                    const int64_t other = ownerIsParent ? rr.child : rr.parent;
+                    auto ai = astpMap.find(rr.assoc);
+                    bool ok = false;
+                    if (rel.kind == "all") ok = true;
+                    else if (rel.kind == "rank") ok = rr.rank == atoi(rel.value.c_str());
+                    else if (ai == astpMap.end()) ok = false;
+                    else if (rel.kind == "assoc") ok = Lower(ai->second.edid) == Lower(rel.value);
+                    else if (rel.kind == "role") ok = Lower(ai->second.edid) == Lower(rel.value) && (rel.parentRole ? !ownerIsParent : ownerIsParent);  // "parents": the other is the parent
+                    else if (rel.kind == "title") ok = Lower(AstpTitle(ai->second, !ownerIsParent, other)) == rel.value;
+                    if (ok) emit(k, rr);
+                }
+        }
+        std::string head;
+        if (rel.kind == "secret") head = std::to_string(a->table.rows.size()) + " secret relationships";
+        else head = std::to_string(a->table.rows.size()) + " " + (rel.kind == "all" ? "relationships" : rel.kind == "rank" ? Lower(rankName(atoi(rel.value.c_str()))) + " relationships" : "'" + w[relAt] + "' relations") +
+                    " of " + (keys.size() == 1 ? Label(keys[0]) : owner);
+        FinishRows(a, question, offset, page, head);
+        a->note = "From the ASTP records: the titles name each side by sex (e.g. ParentChild: Father / Mother and Son / Daughter); the association is the record's own EditorID.";
+        a->sql = "(relationships)";
+        return true;
+    }
+
+    // potential spouse / follower / bandit: members of a faction, with optional sex, place and plugin
+    bool FactionShortcutQuestion(const std::string& question, int64_t offset, int64_t page, Answer* a) {
+        if (!hasPlugins || Scalar("SELECT 1 FROM st_tables WHERE table_name = 'npc__snam'", {}).empty()) return false;
+        std::string s = Lower(question);
+        for (char& c : s)
+            if (c == '?' || c == '!' || c == ',' || c == ';' || c == '"') c = ' ';
+        static const std::regex plRe("(?:^|\\s)(added\\s+by|from|by|in|of|within|inside)\\s+([^\\s]+\\.(?:esm|esp|esl))(?=\\s|$)");
+        std::smatch m;
+        std::string pluginName, pluginWord;
+        if (std::regex_search(s, m, plRe)) {
+            pluginWord = m[1].str();
+            pluginName = m[2].str();
+            s = m.prefix().str() + " " + m.suffix().str();
+        }
+        std::vector<std::string> w = QWords(s);
+        std::string factionEdid, label;
+        size_t at = w.size(), len = 0;
+        auto has = [&](size_t i, std::initializer_list<const char*> phrase) {
+            size_t j = i;
+            for (const char* p : phrase) {
+                if (j >= w.size() || Singular(w[j]) != Singular(std::string(p))) return false;
+                ++j;
+            }
+            return true;
+        };
+        for (size_t i = 0; i < w.size() && factionEdid.empty(); ++i) {
+            if (has(i, {"potential", "spouse"}) || has(i, {"marriageable"}) || has(i, {"can", "marry"}) || has(i, {"can", "be", "married"})) {
+                factionEdid = "PotentialMarriageFaction", label = "potential spouses";
+                at = i, len = has(i, {"marriageable"}) ? 1 : has(i, {"can", "be", "married"}) ? 3 : 2;
+            } else if (has(i, {"potential", "follower"}) || has(i, {"recruitable"}) || has(i, {"can", "follow"})) {
+                factionEdid = "PotentialFollowerFaction", label = "potential followers";
+                at = i, len = has(i, {"recruitable"}) ? 1 : 2;
+            } else if (has(i, {"bandit"})) {
+                factionEdid = "BanditFaction", label = "bandits";
+                at = i, len = 1;
+            }
+        }
+        if (factionEdid.empty()) return false;
+        std::vector<int64_t> fkeys = FormsNamed(factionEdid, "FACT");
+        if (fkeys.empty()) return false;
+        // sex and place around the phrase
+        std::string sex;
+        std::string placeName;
+        for (size_t i = 0; i < w.size(); ++i) {
+            if (i >= at && i < at + len) continue;
+            if (valueMaps.count("sex") && valueMaps.at("sex").count(w[i])) sex = valueMaps.at("sex").at(w[i]);
+            if (In(w[i], {"in", "at", "of", "near"}) && i + 1 < w.size() && i > at) {
+                std::vector<std::string> nm(w.begin() + i + 1, w.end());
+                while (!nm.empty() && In(nm[0], {"the"})) nm.erase(nm.begin());
+                placeName = Join(nm, " ");
+                break;
+            }
+        }
+        std::set<int64_t> placeCellSet;
+        std::string placeLabel;
+        if (!placeName.empty()) {
+            std::vector<int64_t> places = FindPlaces(placeName);
+            if (places.empty()) return false;
+            if (places.size() > 1) {
+                int pick = forcedPick;
+                if (pick < 0 || pick >= static_cast<int>(places.size())) {
+                    a->kind = Answer::Kind::Ask;
+                    a->message = std::to_string(places.size()) + " locations match \"" + placeName + "\". Which one?";
+                    for (size_t i = 0; i < places.size() && i < 12; ++i) {
+                        a->choices.push_back(Label(places[i]));
+                        Interpretation in;
+                        in.family = "x_field";
+                        in.slots.push_back({"q", "text", question, static_cast<int>(i)});
+                        in.score = 1.0;
+                        a->choiceInterps.push_back(in);
+                    }
+                    return true;
+                }
+                places = {places[static_cast<size_t>(pick)]};
+            }
+            std::vector<PlaceCell> cells = CellsOfPlace(places[0], nullptr, nullptr);
+            for (const auto& c : cells) placeCellSet.insert(c.key);
+            placeLabel = Label(places[0]);
+        }
+        std::string pno;
+        if (!pluginName.empty()) {
+            pno = Scalar("SELECT plugin_no FROM plugins WHERE name = ?1 COLLATE NOCASE", {pluginName});
+            if (pno.empty()) {
+                a->kind = Answer::Kind::Unknown;
+                a->message = "No plugin named " + pluginName + " in this database.";
+                return true;
+            }
+            pluginName = Scalar("SELECT name FROM plugins WHERE plugin_no = ?1", {pno});
+        }
+        std::string flist;
+        for (int64_t k : fkeys) flist += (flist.empty() ? "" : ",") + std::to_string(k);
+        std::string sql = "SELECT DISTINCT f.form_key, n.tplt, n.acbs_flags FROM forms f JOIN \"" + npcTable + "\" n ON n.form_key = f.form_key AND n.plugin_no = f.plugin_no "
+                          "JOIN npc__snam c ON c.form_key = f.form_key AND c.plugin_no = f.plugin_no WHERE f.is_winner AND f.type = 'NPC_' AND c.faction IN (" + flist + ")";
+        if (!sex.empty()) sql += std::string(" AND (n.acbs_flags & 1) = ") + (atoi(sex.c_str()) ? "1" : "0");
+        std::string scopeText;
+        if (!pno.empty()) {
+            const bool from = pluginWord == "from" || pluginWord == "by" || pluginWord == "added by";
+            sql += from ? " AND (f.form_key >> 24) = " + pno : " AND EXISTS(SELECT 1 FROM forms x WHERE x.form_key = f.form_key AND x.plugin_no = " + pno + ")";
+            scopeText = std::string(from ? " added by " : " in ") + pluginName;
+        }
+        sql += " ORDER BY f.form_key";
+        std::set<int64_t> placed;
+        if (!placeName.empty()) {  // NPCs placed (ACHR) in one of the place's cells
+            std::string cl;
+            for (int64_t c : placeCellSet) cl += (cl.empty() ? "" : ",") + std::to_string(c);
+            if (!cl.empty())
+                for (const auto& r : Rows("SELECT DISTINCT r.name FROM forms f JOIN achr r ON r.form_key = f.form_key AND r.plugin_no = f.plugin_no WHERE f.is_winner AND f.type = 'ACHR' AND f.parent_key IN (" + cl + ")", {}))
+                    placed.insert(_atoi64(r[0].c_str()));
+        }
+        a->table = Table{};
+        a->table.columns = {"npc", "sex", "template"};
+        a->table.numeric = {false, false, false};
+        int64_t withTpl = 0, lvlnTpl = 0;
+        for (const auto& r : Rows(sql, {})) {
+            const int64_t k = _atoi64(r[0].c_str());
+            if (!placeName.empty() && !placed.count(k)) continue;
+            std::string tpl;
+            if (!r[1].empty() && r[1] != "0") {
+                const int64_t t = _atoi64(r[1].c_str());
+                ++withTpl;
+                const bool lv = Item(t).type == "LVLN";
+                if (lv) ++lvlnTpl;
+                tpl = (lv ? "leveled NPC " : "template ") + ShortForm(t);
+            }
+            a->table.rows.push_back({Label(k), (_atoi64(r[2].c_str()) & 1) ? "female" : "male", tpl});
+        }
+        std::string head = std::to_string(a->table.rows.size()) + (sex.empty() ? "" : (atoi(sex.c_str()) ? " female" : " male")) + " " + label + scopeText +
+                           (placeName.empty() ? "" : " placed in " + placeLabel);
+        FinishRows(a, question, offset, page, head);
+        a->note = "Members of " + factionEdid + " (NPC_ SNAM, winning copy)" + (placeName.empty() ? "" : "; placed = an ACHR of the NPC sits in a cell of the place (its cells by location, plus load-door interiors)") +
+                  ". " + std::to_string(withTpl) + " of them have a template NPC (TPLT), " + std::to_string(lvlnTpl) + " of those a leveled NPC (LVLN) whose NPCs come from the list.";
+        a->sql = "(faction shortcut)";
         return true;
     }
 
