@@ -665,6 +665,9 @@ void TestCycleLoadOrder() {
     // A plugin whose copies are not in the loop is not blamed; an inactive plugin (no star) is not in the order.
     CHECK(RunMenu(L"check " + q(temp / L"P3.esp") + data + L" --load-order " + q(temp / L"plugins.txt"), "").code == 0);
     CHECK(RunMenu(L"check " + q(temp / L"P1.esp") + data + L" --load-order " + q(temp / L"plugins_p2_off.txt"), "").code == 0);
+    // No plugin named: every plugin of the order is checked.
+    MenuRun all = RunMenu(L"check" + data + L" --load-order " + q(temp / L"plugins.txt"), "");
+    CHECK(all.code == 1 && Mentions(all.out, "LEVELED_CYCLE") && Mentions(all.out, "P3.esp"));
     // --load-order needs --data.
     CHECK(RunMenu(L"check " + q(temp / L"P1.esp") + L" --load-order " + q(temp / L"plugins.txt"), "").code == 2);
     std::error_code ec;

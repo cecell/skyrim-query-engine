@@ -1907,7 +1907,7 @@ int CmdCheck(const std::vector<std::wstring>& args) {
             Collect(a, &files);
         }
     }
-    if (files.empty() || (fix && (files.size() != 1 || (out.empty() && !dryRun)))) {
+    if ((files.empty() && loadOrderPath.empty()) || (fix && (files.size() != 1 || (out.empty() && !dryRun)))) {
         fprintf(stderr,
                 "usage: skqeedit check <plugin|folder>... [--data <folder>] [--json] [--csv out.csv] [--summary]\n"
                 "       [--validation error|warning|info|off] [--no-validation] [--rule ID,PREFIX*,..] [--strict]\n"
@@ -1993,6 +1993,14 @@ int CmdCheck(const std::vector<std::wstring>& args) {
         orderGraph = skqe::edit::LoadOrderGraph::Build(names, copt.data, &notes);
         for (const auto& n : notes) fprintf(stderr, "--load-order: %s\n", n.c_str());
         copt.loadOrder = orderGraph.get();
+        // No plugin named: every plugin of the load order that has a file.
+        if (files.empty()) {
+            for (const auto& n : names) {
+                std::error_code ec;
+                const std::wstring w = Widen(n);
+                if (fs::exists(fs::path(copt.data) / w, ec)) files.push_back((fs::path(copt.data) / w).wstring());
+            }
+        }
     }
     FILE* csv = nullptr;
     if (!csvPath.empty()) {
@@ -2296,7 +2304,8 @@ was not asked to change as it was.
       plugins.txt) with the last copy of every form winning, so a loop that
       closes through plugins that are not masters of one another is found; each
       finding names the plugins whose copies make it. Without it a plugin is
-      judged with its own masters only.
+      judged with its own masters only. With --load-order and no plugin named,
+      every plugin of the load order that has a file is checked.
       Cycles: a leveled list (LVLI, LVLN, LVSP), an NPC_ template chain (TPLT),
       a world's parent chain (WNAM, where PNAM says it takes the parent's land,
       LOD or climate), a location's (PNAM) or a perk's (NNAM) that leads back to
