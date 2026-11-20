@@ -281,6 +281,20 @@ public:
             return "query.more did not append the last row";
         if (!run("query.more", QStringLiteral("t-stale"), QStringLiteral(",\"cursor\":\"99:%1:2\",\"limit\":2").arg(m_dbGen), &stale, &err)) return err;
         if (stale.value(QLatin1String("error")).toObject().value(QLatin1String("kind")).toString() != QLatin1String("stale_cursor")) return "an unknown cursor did not answer stale_cursor";
+        if (!stale.value(QLatin1String("append")).toBool()) return "a stale_cursor error answering query.more has append:false";
+        {   // two requests paged in interleaved order; each continues correctly (cursors are per request)
+            QJsonObject a1, a2, b1, b2;
+            if (!run("query.run", QStringLiteral("r1"), QStringLiteral(",\"text\":\"type:WEAP\",\"limit\":2"), &a1, &err)) return err;
+            if (!run("query.run", QStringLiteral("r2"), QStringLiteral(",\"text\":\"type:WEAP\",\"limit\":2"), &a2, &err)) return err;
+            if (!a1.contains(QLatin1String("next")) || !a2.contains(QLatin1String("next"))) return "r1/r2 first pages have no next";
+            if (!run("query.more", QStringLiteral("r1m"), QStringLiteral(",\"cursor\":\"%1\",\"limit\":2").arg(a1.value(QLatin1String("next")).toString()), &b1, &err)) return err;
+            if (!run("query.more", QStringLiteral("r2m"), QStringLiteral(",\"cursor\":\"%1\",\"limit\":2").arg(a2.value(QLatin1String("next")).toString()), &b2, &err)) return err;
+            if (b2.value(QLatin1String("rows")).toArray().size() != 1 || b2.contains(QLatin1String("next"))) return "r2 did not finish after r1 was paged";
+            if (b1.value(QLatin1String("rows")).toArray().size() != 1 || b1.contains(QLatin1String("next"))) return "r1 page 2 is wrong";
+            QJsonObject c1;   // r1's first cursor still works after r2 ran in between
+            if (!run("query.more", QStringLiteral("r1n"), QStringLiteral(",\"cursor\":\"%1\",\"limit\":2").arg(a1.value(QLatin1String("next")).toString()), &c1, &err)) return err;
+            if (c1.value(QLatin1String("rows")).toArray().size() != 1 || c1.contains(QLatin1String("next"))) return "r1 did not continue after r2 ran in between";
+        }
         // 3. cancel: c2 is cancelled while queued or running and is never answered; c1 still is
         {
             clearDelivered();
@@ -453,6 +467,8 @@ private:
         if (!objOk || !o.value(QLatin1String("request_id")).isString() || o.value(QLatin1String("request_id")).toString().isEmpty()) return 2;
         const std::string id = S(o.value(QLatin1String("request_id")).toString());
         if (verb == "query.cancel") {
+            auto tk = m_idToken.find(id);   // a cancelled request's cursor is dropped
+            if (tk != m_idToken.end()) { m_cursors.erase(tk->second); m_idToken.erase(tk); }
             auto it = m_reqFlags.find(id);
             if (it != m_reqFlags.end()) {
                 it->second->store(true);
@@ -472,7 +488,8 @@ private:
             if (text.empty()) return 2;
             tokenNo = ++m_tokenSeq;
             m_cursors[tokenNo] = CursorInfo{text, m_dbGen};
-            while (m_cursors.size() > 256) m_cursors.erase(m_cursors.begin());
+            m_idToken[id] = tokenNo;
+            while (m_cursors.size() > 32) m_cursors.erase(m_cursors.begin());   // oldest evicted: its query.more answers stale_cursor
         } else {
             if (!o.value(QLatin1String("cursor")).isString()) return 2;
             const int lim = o.value(QLatin1String("limit")).toInt(kPage);
@@ -487,7 +504,9 @@ private:
             if (ci == m_cursors.end() || ci->second.dbGen != gen || gen != m_dbGen || off < 0) {
                 ResultEnv env;
                 env.requestId = id;
-                const QByteArray payload = ToPayload(ErrorResultJson(env, "stale_cursor", "This result is out of date; run the question again."));
+                QJsonObject se = ErrorResultJson(env, "stale_cursor", "This result is out of date; run the question again.");
+                se.insert(QStringLiteral("append"), true);   // any error answering query.more carries append:true
+                const QByteArray payload = ToPayload(se);
                 QPointer<QueryPanel> self(this);
                 QMetaObject::invokeMethod(qApp, [self, payload] { if (self) self->deliver(payload, nullptr); }, Qt::QueuedConnection);
                 return writeReply(out, cap, "{\"accepted\":true}");
@@ -560,6 +579,7 @@ private:
                 }
             }
             { std::lock_guard<std::mutex> g(self->m_runMu); self->m_runningId.clear(); }
+            if (more && res.contains(QLatin1String("error"))) res.insert(QStringLiteral("append"), true);
             const QByteArray payload = ToPayload(res);
             QMetaObject::invokeMethod(qApp, [self, id, payload, fb, flag] {
                 if (!self) return;
@@ -1570,6 +1590,7 @@ private:
     std::map<std::string, std::shared_ptr<std::atomic<bool>>> m_reqFlags;   // GUI thread: requests queued or running
     std::mutex m_runMu;
     std::string m_runningId;                 // guarded by m_runMu
+    std::map<std::string, int> m_idToken;    // request_id of a query.run -> its cursor token
     std::map<int, CursorInfo> m_cursors;     // GUI thread: query.more cursors by token
     int m_tokenSeq = 0, m_dbGen = 0, m_fallbackShown = 0;
     bool m_hostShowsResults = true;
