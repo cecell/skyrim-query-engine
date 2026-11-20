@@ -534,6 +534,28 @@
                     for (size_t ti = 0; ti < std::min(was.tris.size(), now.tris.size()); ++ti) flagDiff += was.tris[ti].word != now.tris[ti].word;
                     m.Set("flags_changed", Value::Int(static_cast<int64_t>(flagDiff)));
                 }
+                {
+                    // Which parts of the navmesh differ from the input.
+                    Value parts = Value::List();
+                    auto part = [&](bool differs, const char* name) {
+                        if (differs) parts.Items().push_back(Value::Str(name));
+                    };
+                    bool tv = was.tris.size() != now.tris.size(), tf = false, ts = false;
+                    for (size_t ti = 0; ti < std::min(was.tris.size(), now.tris.size()); ++ti) {
+                        tv = tv || std::memcmp(was.tris[ti].v, now.tris[ti].v, sizeof(was.tris[ti].v)) != 0;
+                        tf = tf || was.tris[ti].word != now.tris[ti].word;
+                        for (int k = 0; k < 3; ++k) ts = ts || (!now.tris[ti].Link(k) && was.tris[ti].slot[k] != now.tris[ti].slot[k]);
+                    }
+                    part(was.verts.size() != now.verts.size() || (was.verts.size() && std::memcmp(was.verts.data(), now.verts.data(), was.verts.size() * sizeof(V3)) != 0), "vertices");
+                    part(tv, "triangle_vertices");
+                    part(tf, "triangle_flags");
+                    part(ts, "triangle_neighbours");
+                    part(!(was.links == now.links), "edge_links");
+                    part(!(was.doors == now.doors), "door_links");
+                    part(was.cover != now.cover, "cover");
+                    part(was.divisor != now.divisor || was.cells != now.cells || std::memcmp(&was.bmin, &now.bmin, sizeof(V3)) != 0 || std::memcmp(&was.bmax, &now.bmax, sizeof(V3)) != 0 || was.gsx != now.gsx || was.gsy != now.gsy, "grid");
+                    m.Set("differs", std::move(parts));
+                }
                 navs.Items().push_back(std::move(m));
             }
             rep.Set("navmeshes_changed", std::move(navs));
