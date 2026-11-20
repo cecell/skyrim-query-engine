@@ -1799,7 +1799,7 @@ void NavmGeometry(CodeCtx& c) {
                 if (id == "C-NAVM-013") {
                     if (tr.v[0] == tr.v[1] || tr.v[1] == tr.v[2] || tr.v[0] == tr.v[2])
                         report("triangles[" + std::to_string(t) + "]", "vertices " + std::to_string(tr.v[0]) + ", " + std::to_string(tr.v[1]) + ", " + std::to_string(tr.v[2]));
-                } else if (tr.v[0] < m.vertices.size() && tr.v[1] < m.vertices.size() && tr.v[2] < m.vertices.size() &&
+                } else if (tr.v[0] != tr.v[1] && tr.v[1] != tr.v[2] && tr.v[0] != tr.v[2] && tr.v[0] < m.vertices.size() && tr.v[1] < m.vertices.size() && tr.v[2] < m.vertices.size() &&
                            NavFlat(m.vertices[tr.v[0]], m.vertices[tr.v[1]], m.vertices[tr.v[2]])) {
                     report("triangles[" + std::to_string(t) + "]", "vertices " + std::to_string(tr.v[0]) + ", " + std::to_string(tr.v[1]) + ", " + std::to_string(tr.v[2]));
                 }

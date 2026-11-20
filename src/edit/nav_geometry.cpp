@@ -115,6 +115,12 @@ bool NavFlat(const NavVertex& a, const NavVertex& b, const NavVertex& c) {
     return cx * cx + cy * cy + cz * cz < 0.01 * 0.01;
 }
 
+bool NavPlanFlat(const NavVertex& a, const NavVertex& b, const NavVertex& c) {
+    if (!NavFinite(a) || !NavFinite(b) || !NavFinite(c)) return false;
+    const double area = (static_cast<double>(b.x) - a.x) * (static_cast<double>(c.y) - a.y) - (static_cast<double>(c.x) - a.x) * (static_cast<double>(b.y) - a.y);
+    return std::fabs(area) < 0.01;
+}
+
 int NavWinding(const NavVertex& a, const NavVertex& b, const NavVertex& c) {
     const double area = (static_cast<double>(b.x) - a.x) * (static_cast<double>(c.y) - a.y) -
                         (static_cast<double>(c.x) - a.x) * (static_cast<double>(b.y) - a.y);

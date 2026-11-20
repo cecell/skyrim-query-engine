@@ -55,6 +55,8 @@ bool NavFinite(const NavVertex& v);
 // A triangle with no area worth the name: its three points lie on one line or one point (the cross product of two
 // edges shorter than 0.01). A triangle with a non-finite point is not judged flat.
 bool NavFlat(const NavVertex& a, const NavVertex& b, const NavVertex& c);
+// A triangle with no area seen from above: twice its x, y area under 0.01.
+bool NavPlanFlat(const NavVertex& a, const NavVertex& b, const NavVertex& c);
 // The sign of the triangle's area in x and y: 1 counter-clockwise, -1 clockwise, 0 none.
 int NavWinding(const NavVertex& a, const NavVertex& b, const NavVertex& c);
 // The triangles that use any of the vertices, ascending.

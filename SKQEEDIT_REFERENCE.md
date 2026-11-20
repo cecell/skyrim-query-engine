@@ -119,30 +119,48 @@ references are exempt.
 
 ## Navmesh geometry: `move-vertex`, `move-edge`, `snap-edge-to-cell-border`
 
-A NAVM's NVNM decodes with its vertices as `{x, y, z}` floats (`NVNM.vertices[4].x` can be set like any value),
-cover triangles and grid cell entries as numbers. The three ops change only the floats of the vertices they move.
-Triangles hold vertex indices, so a vertex moves for every triangle that uses it; vertices of the navmesh at the same
-old position that no triangle shares by index stay (a warning names them).
+A NAVM's NVNM decodes with its vertices as `{x, y, z}` floats, cover triangles and grid cell entries as numbers.
+The three ops change only the floats of the vertices they move, and `set` of `NVNM.vertices[i]` (or its `.x` / `.y`
+/ `.z`) is the same op with the same guards and report (other parts of `vertices` are `bad_op`). Triangles hold
+vertex indices, so a vertex moves for every triangle that uses it; vertices of the navmesh at the same old position
+that no triangle shares by index stay (a warning names them).
 
-Every op keeps the geometry sound:
+Refusals:
 
 | code | when |
 |---|---|
 | `bad_index` | the vertex, triangle or edge does not exist (`edge` is 0, 1 or 2) |
 | `bad_geometry` | a triangle that uses a moved vertex names one the navmesh does not have; or the two ends of an edge are one vertex |
-| `bad_value` | a coordinate that is not a finite number a float32 holds (NaN, infinity, 1e39) |
-| `degenerate_triangle` | a triangle that was sound would repeat a point or become flat (its three points on one line); `force` writes it with a warning |
-| `cell_crossing` | an exterior navmesh's vertex would leave its cell (the cell's border counts as inside); confirm it (`"confirm":["cell_crossing"]`) or `force`. Interior navmeshes have no bounds |
-| `not_exterior`, `edge_not_open`, `too_far` | `snap-edge-to-cell-border` only: an interior navmesh, an edge with a neighbour or an edge link, a nearest line more than 64 units from the edge's farther end (`force`) |
+| `bad_value` | a coordinate that is not a finite number a float32 holds (NaN, infinity, 1e39): `set`'s own reading, so "3.4028235e38" is fine |
+| `not_exterior`, `edge_not_open`, `not_border_edge` | `snap-edge-to-cell-border` only: an interior navmesh; an edge with a neighbour or an edge link; an edge that does not face the border (see below) |
 
-A triangle that now winds the other way is a warning. The result's `stale` (JSON) says what the move left out of
-date; none of it is rebuilt here: `moved_vertices`, `triangles` (those using them), `grid` (`stale`, `bounds_changed`),
-`edge_links` (those on an edge that touches a moved vertex: triangle, edge, link index, type, target navmesh and
-triangle), `door_links` (on those triangles), and `navi` (the navmesh's NAVI entry: position average, links, island
-bounds; `neighbours` are the targets of those edge links). `check` judges broken geometry with the rules C-NAVM-002 to
-006 and 012 to 016 (a vertex or edge-link index out of range, a door link triangle out of range, NaN or infinite
-vertices, repeated vertices, the grid's cell count, a missing grid, flat triangles); those the game crashes on are
-errors.
+Questions (each is passed by `"confirm":["kind"]`, or by `"force":"kind"` / `"force":["kind", ...]`; a bare
+`"force":true` passes none, so forcing one never passes another):
+
+| kind | when |
+|---|---|
+| `degenerate_triangle` | a sound triangle would repeat a point, lie on one line, or have (nearly) no area seen from above (x, y) |
+| `folded_triangle` | a triangle would turn over (its points run the other way round) |
+| `cell_crossing` | an exterior navmesh's vertex would leave its cell (the border counts as inside), or go farther out than it was. Interior navmeshes have no bounds |
+| `portal_break` | the end of a portal (an edge link of type 0) would move more than 16 units across or 64 up from where the neighbour's edge meets it |
+| `too_far` | `snap-edge-to-cell-border`: the nearest cell line is more than 64 units from the edge's farther end |
+
+A triangle that was already degenerate or flat from above is not blamed for a move that leaves it so.
+`snap-edge-to-cell-border` takes the cell line (east, west, north, south; 4096 units) both ends are nearest to, by
+the larger of their two distances (ties to a line the edge faces). The edge faces it when it runs along it (more
+along than across), the cell's interior is on its left (east: northward, west: southward, north: westward, south:
+eastward) and the triangle's third point lies strictly on the inner side. Both ends then take the line's coordinate.
+
+The result's `stale` (JSON) says what the move left out of date; none of it is rebuilt here: `moved_vertices`,
+`triangles` (those using them), `grid` (`stale`, `bounds_changed`), `edge_links` (this navmesh's, on an edge that
+touches a moved vertex: triangle, edge, link index, type, target navmesh and triangle), `incoming_links` (portals
+other navmeshes hold into those triangles: in this plugin, in its masters from `--data` and, with `--load-order`, in
+the plugins before it; without `--data` the masters are not searched and a warning says so), `door_links`, and `navi`
+(the navmesh's NAVI entry; `neighbours` the navmeshes named above; `neighbour_cells` the cells across a border a
+moved vertex lies on within 8 units, at its old or new position). `check` judges broken geometry with the rules
+C-NAVM-002 to 006 and 012 to 016 (a vertex or edge-link index out of range, a door link triangle out of range, NaN or
+infinite vertices, repeated vertices, the grid's cell count, a missing grid, flat triangles); those the game crashes
+on are errors.
 
 ## Error codes (the common ones)
 

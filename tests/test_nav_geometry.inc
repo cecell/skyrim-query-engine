@@ -383,8 +383,9 @@ void TestNavMoveVertex() {
     CHECK(links && links->Items().empty());
     const Value* navi = s.Find("navi");
     CHECK(navi && navi->Find("navmesh") && navi->Find("navmesh")->AsString() == "Test.esp:000800");
+    const Bytes afterFirst = f.Out();
     // Vertex 1 is used by t0, t2 and t3; t2's edge 0 (v1 v2) is an edge link: touched.
-    r = f.ed->Apply(Op(R"({"op":"move-vertex","form":"Test.esp:000800","index":1,"x":1000,"y":20,"z":0})"));
+    r = f.ed->Apply(Op(R"({"op":"move-vertex","form":"Test.esp:000800","index":1,"x":1000,"y":10,"z":0})"));
     CHECK(r.ok);
     s = StaleOf(r);
     CHECK(IntList(s.Find("triangles")) == (std::vector<int64_t>{0, 2, 3}));
@@ -395,10 +396,10 @@ void TestNavMoveVertex() {
         CHECK(Num(l.Find("triangle")) == 2 && Num(l.Find("edge")) == 0 && Num(l.Find("link")) == 0 && Num(l.Find("target_triangle")) == 5);
         CHECK(l.Find("navmesh") && l.Find("navmesh")->AsString() == "Test.esp:000900");
     }
-    CHECK(VertexIs(f.Out(), 1, 1000, 20, 0));
+    CHECK(VertexIs(f.Out(), 1, 1000, 10, 0));
     // The same position again: nothing to do.
     Bytes before = f.Out();
-    r = f.ed->Apply(Op(R"({"op":"move-vertex","form":"Test.esp:000800","index":1,"x":1000,"y":20,"z":0})"));
+    r = f.ed->Apply(Op(R"({"op":"move-vertex","form":"Test.esp:000800","index":1,"x":1000,"y":10,"z":0})"));
     CHECK(r.ok && !r.changes.empty() && r.changes[0].what == "unchanged" && Same(before, f.Out()));
     CHECK(StaleOf(r).Find("grid") == nullptr);
     // A vertex no triangle uses moves too (nothing is stale but the information entry).
@@ -408,8 +409,9 @@ void TestNavMoveVertex() {
     r = g.ed->Apply(Op(R"({"op":"move-vertex","form":"Test.esp:000800","index":6,"x":3100,"y":3000,"z":0})"));
     CHECK(r.ok && VertexIs(g.Out(), 6, 3100, 3000, 0));
     CHECK(IntList(StaleOf(r).Find("triangles")).empty());
-    // Undo puts the last move back.
-    CHECK(f.ed->Undo() && VertexIs(f.Out(), 1, 1000, 20, 0) == false);
+    // Undo puts the bytes back exactly: the file as it was after the first move, then as it was read.
+    CHECK(f.ed->Undo() && Same(f.Out(), afterFirst));
+    CHECK(f.ed->Undo() && Same(f.Out(), in));
 }
 
 void TestNavMoveVertexRefusals() {
@@ -434,12 +436,12 @@ void TestNavMoveVertexRefusals() {
     CHECK(refused(R"({"op":"move-vertex","form":"Test.esp:000800","index":4,"x":500,"y":0,"z":0})", "degenerate_triangle"));
     // Outside the navmesh's cell (0, 0): a question; confirmed or forced it is written with a warning.
     CHECK(refused(R"({"op":"move-vertex","form":"Test.esp:000800","index":5,"x":5000,"y":1000,"z":0})", "cell_crossing"));
-    CHECK(refused(R"({"op":"move-vertex","form":"Test.esp:000800","index":5,"x":2000,"y":-1,"z":0})", "cell_crossing"));
+    CHECK(refused(R"({"op":"move-vertex","form":"Test.esp:000800","index":2,"x":2000,"y":-1,"z":0})", "cell_crossing"));
     OpResult r = f.ed->Apply(Op(R"({"op":"move-vertex","form":"Test.esp:000800","index":5,"x":5000,"y":1000,"z":0,"confirm":["cell_crossing"]})"));
     CHECK(r.ok && HasWarning(r, "cell") && VertexIs(f.Out(), 5, 5000, 1000, 0));
     // Force writes a degenerate triangle, with a warning.
     Fixture g(in);
-    r = g.ed->Apply(Op(R"({"op":"move-vertex","form":"Test.esp:000800","index":4,"x":0,"y":0,"z":0,"force":true})"));
+    r = g.ed->Apply(Op(R"({"op":"move-vertex","form":"Test.esp:000800","index":4,"x":0,"y":0,"z":0,"force":"degenerate_triangle"})"));
     CHECK(r.ok && HasWarning(r, "degenerate") && VertexIs(g.Out(), 4, 0, 0, 0));
     // The border of the cell is inside it.
     Fixture h(in);
@@ -462,7 +464,7 @@ void TestNavMoveEdge() {
     Bytes in = FileOf(Grid());
     Fixture f(in);
     // t0 edge 1 runs v1 -> v4. Both vertices are shared (t2, t3 use v1; t1, t3 use v4).
-    OpResult r = f.ed->Apply(Op(R"({"op":"move-edge","form":"Test.esp:000800","triangle":0,"edge":1,"a":{"x":1100,"y":0,"z":2},"b":{"x":1100,"y":1000,"z":3}})"));
+    OpResult r = f.ed->Apply(Op(R"({"op":"move-edge","form":"Test.esp:000800","triangle":0,"edge":1,"a":{"x":1100,"y":0,"z":2},"b":{"x":1100,"y":1000,"z":3},"confirm":["portal_break"]})"));
     CHECK(r.ok);
     Bytes out = f.Out();
     CHECK(VertexIs(out, 1, 1100, 0, 2) && VertexIs(out, 4, 1100, 1000, 3));
@@ -554,8 +556,13 @@ void TestNavSnap() {
         if (!ok) printf("  expected %s, got ok=%d %s: %s\n", code, q.ok ? 1 : 0, q.code.c_str(), q.message.c_str());
         return ok;
     };
-    // Edge 1 (v1 v2) is no border edge: far from every cell line.
-    CHECK(refused(in, R"({"op":"snap-edge-to-cell-border","form":"Test.esp:000800","triangle":0,"edge":1})", "too_far"));
+    // Edge 1 (v1 v2) is no border edge: it does not face the line it is nearest to.
+    CHECK(refused(in, R"({"op":"snap-edge-to-cell-border","form":"Test.esp:000800","triangle":0,"edge":1})", "not_border_edge"));
+    // An edge that faces the east line but 196 units from it: the too_far question.
+    Mesh farE = Border();
+    farE.verts[0] = {3900, 100, 10};
+    farE.verts[1] = {3900, 900, 12};
+    CHECK(refused(FileOf(farE), R"({"op":"snap-edge-to-cell-border","form":"Test.esp:000800","triangle":0,"edge":0})", "too_far"));
     CHECK(refused(in, R"({"op":"snap-edge-to-cell-border","form":"Test.esp:000800","triangle":0,"edge":3})", "bad_index"));
     CHECK(refused(in, R"({"op":"snap-edge-to-cell-border","form":"Test.esp:000800","triangle":1,"edge":0})", "bad_index"));
     // A linked edge is not open: it is a portal or a neighbour already.
@@ -571,10 +578,10 @@ void TestNavSnap() {
     Mesh in2 = Border();
     in2.world = 0;
     CHECK(refused(FileOf(in2), R"({"op":"snap-edge-to-cell-border","form":"Test.esp:000800","triangle":0,"edge":0})", "not_exterior"));
-    // Snapping that would flatten a triangle: the other end of the edge is already on the line next to a third point.
+    // The third point on the line the edge would snap to: the triangle does not lie inside it.
     Mesh flat = Border();
-    flat.verts = {{4090, 100, 10}, {4090, 900, 12}, {4096, 500, 11}};  // the third point is on the line the edge snaps to
-    CHECK(refused(FileOf(flat), R"({"op":"snap-edge-to-cell-border","form":"Test.esp:000800","triangle":0,"edge":0})", "degenerate_triangle"));
+    flat.verts = {{4090, 100, 10}, {4090, 900, 12}, {4096, 500, 11}};
+    CHECK(refused(FileOf(flat), R"({"op":"snap-edge-to-cell-border","form":"Test.esp:000800","triangle":0,"edge":0})", "not_border_edge"));
     // A neighbour triangle shares the vertices: they move for it too.
     Mesh shared = Border();
     shared.verts.push_back({3500, 900, 12});
@@ -589,8 +596,8 @@ void TestNavInteriorMove() {
     Mesh m = Grid();
     m.world = 0;  // an interior navmesh: no cell bounds to keep
     Fixture f(FileOf(m));
-    OpResult r = f.ed->Apply(Op(R"({"op":"move-vertex","form":"Test.esp:000800","index":5,"x":90000,"y":-90000,"z":0})"));
-    CHECK(r.ok && !HasWarning(r, "cell") && VertexIs(f.Out(), 5, 90000, -90000, 0));
+    OpResult r = f.ed->Apply(Op(R"({"op":"move-vertex","form":"Test.esp:000800","index":5,"x":90000,"y":90000,"z":0})"));
+    CHECK(r.ok && !HasWarning(r, "cell") && VertexIs(f.Out(), 5, 90000, 90000, 0));
 }
 
 // The stale report in the CLI's JSON, and the ops through the command line.
@@ -606,7 +613,7 @@ void TestNavCli() {
     CHECK(s && s->Find("grid") && s->Find("navi"));
     Bytes out = ReadBytes(temp / L"Out.esp");
     CHECK(VertexIs(out, 4, 1100, 1050, 5));
-    v = RunJson(L"move-edge " + q(temp / L"Test.esp") + L" --form Test.esp:000800 --triangle 0 --edge 1 --a {\\\"x\\\":1100,\\\"y\\\":0,\\\"z\\\":0} --b {\\\"x\\\":1100,\\\"y\\\":1000,\\\"z\\\":0} --out " + q(temp / L"Out2.esp"));
+    v = RunJson(L"move-edge " + q(temp / L"Test.esp") + L" --form Test.esp:000800 --triangle 0 --edge 1 --a {\\\"x\\\":1100,\\\"y\\\":0,\\\"z\\\":0} --b {\\\"x\\\":1100,\\\"y\\\":1000,\\\"z\\\":0} --confirm portal_break --out " + q(temp / L"Out2.esp"));
     CHECK(v.Find("ok") && v.Find("ok")->AsBool());
     CHECK(VertexIs(ReadBytes(temp / L"Out2.esp"), 1, 1100, 0, 0));
     WriteBytes(temp / L"Test.esp", FileOf(Border()));
@@ -676,6 +683,7 @@ void TestNavRules() {
     m = Grid();
     m.tris[1].v[2] = 0;  // v0 v4 v0
     CHECK(NavRule(FileOf(m), "C-NAVM-013", &sev) == 1 && sev == "warning");
+    CHECK(NavRule(FileOf(m), "C-NAVM-016") == 0);  // a repeated index is 013's, not also a flat triangle
     m = Grid();
     m.verts[4] = {500, 0, 0};  // t0 (v0 v1 v4) lies on one line; t1 and t3 are thin but not flat
     CHECK(NavRule(FileOf(m), "C-NAVM-016", &sev) == 1 && sev == "info");
@@ -723,6 +731,243 @@ void TestNavRulesVanillaQuiet() {
     CHECK(navmErrors == 0);
 }
 
+// --- review fixes: plan view, facing, incoming portals, set, confirm kinds ------------------------------
+
+Bytes FileOf2(const Mesh& a, uint32_t ida, const Mesh& b, uint32_t idb) {
+    Bytes recs = Join({Rec("NAVM", 0, ida, Sub("NVNM", Nvnm(a))), Rec("NAVM", 0, idb, Sub("NVNM", Nvnm(b)))});
+    return PluginWith(0, 0x900, Group(Label("NAVM"), 0, recs));
+}
+
+bool Refused(const Bytes& file, const char* json, const char* code) {
+    Fixture f(file);
+    OpResult r = f.ed->Apply(Op(json));
+    bool ok = !r.ok && r.code == code && Same(f.Out(), file);
+    if (!ok) printf("  expected %s, got ok=%d %s: %s\n", code, r.ok ? 1 : 0, r.code.c_str(), r.message.c_str());
+    return ok;
+}
+
+// A triangle that drops to no area in plan view (x, y) but keeps its height is as bad as a flat one; a triangle that
+// turns over is a fold. Each is its own question; one `force` names the refusal it passes.
+void TestNavPlanView() {
+    Bytes in = FileOf(Grid());
+    // v4 straight above v1: t0 (v0 v1 v4) has height but no area seen from above.
+    CHECK(Refused(in, R"({"op":"move-vertex","form":"Test.esp:000800","index":4,"x":1000,"y":0,"z":5})", "degenerate_triangle"));
+    CHECK(Refused(in, R"({"op":"move-edge","form":"Test.esp:000800","triangle":0,"edge":1,"a":{"x":1000,"y":0,"z":0},"b":{"x":1000,"y":0,"z":5}})", "degenerate_triangle"));
+    // v4 across the line v1-v5: t3 (v1 v5 v4) turns over.
+    CHECK(Refused(in, R"({"op":"move-vertex","form":"Test.esp:000800","index":4,"x":1500,"y":200,"z":0})", "folded_triangle"));
+    Fixture f(in);
+    OpResult r = f.ed->Apply(Op(R"({"op":"move-vertex","form":"Test.esp:000800","index":4,"x":1500,"y":200,"z":0,"confirm":["folded_triangle"]})"));
+    CHECK(r.ok && VertexIs(f.Out(), 4, 1500, 200, 0) && HasWarning(r, "turn"));
+    // A bare force passes nothing here; force names what it passes.
+    CHECK(Refused(in, R"({"op":"move-vertex","form":"Test.esp:000800","index":4,"x":1000,"y":0,"z":5,"force":true})", "degenerate_triangle"));
+    CHECK(Refused(in, R"({"op":"move-vertex","form":"Test.esp:000800","index":4,"x":1000,"y":0,"z":5,"force":"folded_triangle"})", "degenerate_triangle"));
+    Fixture g(in);
+    r = g.ed->Apply(Op(R"({"op":"move-vertex","form":"Test.esp:000800","index":4,"x":1000,"y":0,"z":5,"force":["degenerate_triangle"]})"));
+    CHECK(r.ok && VertexIs(g.Out(), 4, 1000, 0, 5));
+    // A triangle that was already flat in plan view is not blamed for a move that leaves it so.
+    Mesh m = Grid();
+    m.verts[4] = {1000, 0, 7};  // t0 already has no plan view area
+    Fixture h(FileOf(m));
+    r = h.ed->Apply(Op(R"({"op":"move-vertex","form":"Test.esp:000800","index":4,"x":1000,"y":0,"z":9})"));
+    CHECK(r.ok);
+}
+
+// A snapped edge faces the border: open, along the line, its triangle on the cell's inner side, running the way the
+// cell's interior is on its left.
+void TestNavSnapFacing() {
+    const char* snap = R"({"op":"snap-edge-to-cell-border","form":"Test.esp:000800","triangle":0,"edge":0})";
+    // The same edge as Border() but wound the other way: it runs south on the east side.
+    Mesh rev = Border();
+    rev.tris[0].v[0] = 1, rev.tris[0].v[1] = 0;
+    CHECK(Refused(FileOf(rev), snap, "not_border_edge"));
+    // An edge across the line, not along it: (4160, 64640) -> (4096, 64640) in cell (1, 15).
+    Mesh across;
+    across.gx = 1, across.gy = 15;
+    across.verts = {{4160, 64640, -4692}, {4096, 64640, -4689}, {4200, 64000, -4690}};
+    across.tris = {{{0, 1, 2}, {kNone, kNone, kNone}, 0}};
+    across.gsx = 104, across.gsy = 640;
+    across.bmin[0] = 4096, across.bmin[1] = 64000, across.bmin[2] = -4692, across.bmax[0] = 4200, across.bmax[1] = 64640, across.bmax[2] = -4689;
+    across.cells = {{0}};
+    CHECK(Refused(FileOf(across), snap, "not_border_edge"));
+    // The third point outside the line: the triangle is on the border's far side.
+    Mesh out = Border();
+    out.verts[2] = {4100, 500, 11};
+    CHECK(Refused(FileOf(out), snap, "not_border_edge"));
+    // Facing: written as before.
+    Fixture f(FileOf(Border()));
+    CHECK(f.ed->Apply(Op(snap)).ok);
+    // The corner tie: ends 6 from the east line and 6 from the north line; only the north line is faced by an edge running west.
+    Mesh corner;
+    corner.verts = {{4090, 4090, 0}, {3000, 4090, 0}, {3500, 3000, 0}};
+    corner.tris = {{{0, 1, 2}, {kNone, kNone, kNone}, 0}};
+    corner.gsx = 1090, corner.gsy = 1090;
+    corner.bmin[0] = 3000, corner.bmin[1] = 3000, corner.bmax[0] = 4090, corner.bmax[1] = 4090;
+    corner.cells = {{0}};
+    Fixture c(FileOf(corner));
+    OpResult r = c.ed->Apply(Op(snap));
+    CHECK(r.ok && VertexIs(c.Out(), 0, 4090, 4096, 0) && VertexIs(c.Out(), 1, 3000, 4096, 0));
+}
+
+void TestNavIncoming() {
+    Mesh a = Grid();
+    Mesh b;
+    b.verts = {{0, 2000, 0}, {500, 2000, 0}, {0, 2500, 0}};
+    b.tris = {{{0, 1, 2}, {0, kNone, kNone}, 1}};  // edge 0 is edge link 0: a portal into navmesh 000800, triangle 3
+    b.links = {{0, 0x01000800, 3}};
+    b.gsx = 500, b.gsy = 500;
+    b.bmin[1] = 2000, b.bmax[0] = 500, b.bmax[1] = 2500;
+    b.cells = {{0}};
+    Bytes both = FileOf2(a, 0x01000800, b, 0x01000900);
+    Fixture f(both);
+    OpResult r = f.ed->Apply(Op(R"({"op":"move-vertex","form":"Test.esp:000800","index":4,"x":1050,"y":1000,"z":0})"));
+    CHECK(r.ok);
+    Value s = StaleOf(r);
+    const Value* in = s.Find("incoming_links");
+    CHECK(in && in->Items().size() == 1);
+    if (in && in->Items().size() == 1) {
+        const Value& l = in->Items()[0];
+        CHECK(l.Find("navmesh") && l.Find("navmesh")->AsString() == "Test.esp:000900");
+        CHECK(Num(l.Find("triangle")) == 0 && Num(l.Find("edge")) == 0 && Num(l.Find("target_triangle")) == 3 && Num(l.Find("type")) == 0);
+    }
+    const Value* nb = s.Find("navi") ? s.Find("navi")->Find("neighbours") : nullptr;
+    bool named = false;
+    if (nb)
+        for (const Value& n : nb->Items()) named = named || n.AsString() == "Test.esp:000900";
+    CHECK(named);
+    // A vertex of triangles that no portal targets: nothing incoming.
+    Fixture g(both);
+    r = g.ed->Apply(Op(R"({"op":"move-vertex","form":"Test.esp:000800","index":0,"x":0,"y":5,"z":0})"));
+    CHECK(r.ok);
+    s = StaleOf(r);
+    CHECK(s.Find("incoming_links") && s.Find("incoming_links")->Items().empty());
+    // A portal held by a master's navmesh into this plugin's override: found through the data folder.
+    auto temp = TestTemp() / L"skqeedit_navincoming";
+    std::filesystem::create_directories(temp);
+    Mesh bm = b;
+    bm.links = {{0, 0x00000800, 3}};
+    WriteStub(temp / L"Skyrim.esm", 1, {}, Group(Label("NAVM"), 0, Join({Rec("NAVM", 0, 0x00000800, Sub("NVNM", Nvnm(a))), Rec("NAVM", 0, 0x00000900, Sub("NVNM", Nvnm(bm)))})));
+    Bytes over = PluginWith(0, 0x900, Group(Label("NAVM"), 0, Rec("NAVM", 0, 0x00000800, Sub("NVNM", Nvnm(a)))));
+    Fixture h(over);
+    h.ed->SetDataFolder(temp.wstring());
+    r = h.ed->Apply(Op(R"({"op":"move-vertex","form":"Skyrim.esm:000800","index":4,"x":1050,"y":1000,"z":0})"));
+    CHECK(r.ok);
+    s = StaleOf(r);
+    in = s.Find("incoming_links");
+    CHECK(in && in->Items().size() == 1 && in->Items()[0].Find("navmesh") && in->Items()[0].Find("navmesh")->AsString() == "Skyrim.esm:000900");
+    // Without the data folder the masters are not searched, and the result says so.
+    Fixture k(over);
+    r = k.ed->Apply(Op(R"({"op":"move-vertex","form":"Skyrim.esm:000800","index":4,"x":1050,"y":1000,"z":0})"));
+    CHECK(r.ok && HasWarning(r, "masters"));
+    std::error_code ec;
+    std::filesystem::remove_all(temp, ec);
+}
+
+std::vector<std::string> SidesOf(const Value& stale, std::vector<std::pair<int64_t, int64_t>>* grids = nullptr) {
+    std::vector<std::string> out;
+    const Value* navi = stale.Find("navi");
+    const Value* cells = navi ? navi->Find("neighbour_cells") : nullptr;
+    if (!cells) return out;
+    for (const Value& c : cells->Items()) {
+        const Value* side = c.Find("side");
+        if (side) out.push_back(side->AsString());
+        std::vector<int64_t> g = IntList(c.Find("grid"));
+        if (grids && g.size() == 2) grids->push_back({g[0], g[1]});
+    }
+    return out;
+}
+
+void TestNavNeighbourCells() {
+    // An edge goes onto the east line of cell (0, 0): the stale report names cell (1, 0).
+    Fixture f(FileOf(Border()));
+    OpResult r = f.ed->Apply(Op(R"({"op":"snap-edge-to-cell-border","form":"Test.esp:000800","triangle":0,"edge":0})"));
+    CHECK(r.ok);
+    std::vector<std::pair<int64_t, int64_t>> grids;
+    std::vector<std::string> sides = SidesOf(StaleOf(r), &grids);
+    const bool eastOnly = sides.size() == 1 && sides[0] == "east" && grids.size() == 1 && grids[0].first == 1 && grids[0].second == 0;
+    CHECK(eastOnly);
+    // A vertex leaves the west and south lines: both neighbours are named (its old position was on them).
+    Fixture g(FileOf(Grid()));
+    r = g.ed->Apply(Op(R"({"op":"move-vertex","form":"Test.esp:000800","index":0,"x":0,"y":50,"z":0})"));
+    CHECK(r.ok);
+    sides = SidesOf(StaleOf(r), &grids);
+    CHECK(std::find(sides.begin(), sides.end(), "west") != sides.end() && std::find(sides.begin(), sides.end(), "south") != sides.end());
+    // Far from every line: none.
+    Fixture h(FileOf(Grid()));
+    r = h.ed->Apply(Op(R"({"op":"move-vertex","form":"Test.esp:000800","index":4,"x":1100,"y":1000,"z":0})"));
+    CHECK(r.ok && SidesOf(StaleOf(r)).empty());
+}
+
+// The generic set of a vertex goes through the same guards and writes the same report.
+void TestNavSetRouted() {
+    Bytes in = FileOf(Grid());
+    CHECK(Refused(in, R"({"op":"set","form":"Test.esp:000800","field":"NVNM.vertices[4].x","value":1e30})", "folded_triangle"));
+    CHECK(Refused(in, R"({"op":"set","form":"Test.esp:000800","field":"NVNM.vertices[4].y","value":5000})", "cell_crossing"));
+    CHECK(Refused(in, R"({"op":"set","form":"Test.esp:000800","field":"NVNM.vertices[4]","value":{"x":1000,"y":0,"z":0}})", "degenerate_triangle"));
+    CHECK(Refused(in, R"({"op":"set","form":"Test.esp:000800","field":"NVNM.vertices[4].x","value":"nan"})", "bad_value"));
+    CHECK(Refused(in, R"({"op":"set","form":"Test.esp:000800","field":"NVNM.vertices[9].x","value":5})", "bad_index"));
+    CHECK(Refused(in, R"({"op":"set","form":"Test.esp:000800","field":"NVNM.vertices","value":[{"x":0,"y":0,"z":0}]})", "bad_op"));
+    Fixture f(in);
+    OpResult r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"NVNM.vertices[4].x","value":1100})"));
+    CHECK(r.ok && VertexIs(f.Out(), 4, 1100, 1000, 0));
+    CHECK(StaleOf(r).Find("grid") != nullptr);
+    CHECK(!r.changes.empty());
+    r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"NVNM.vertices[4]","value":{"x":1100,"y":1010,"z":4}})"));
+    CHECK(r.ok && VertexIs(f.Out(), 4, 1100, 1010, 4) && StaleOf(r).Find("navi") != nullptr);
+    // Other fields of the subrecord still go through set as they did.
+    r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"NVNM.divisor","value":1})"));
+    CHECK(r.ok);
+}
+
+void TestNavLows() {
+    // L1: a z-only move of a vertex already outside the cell is not a crossing; moving it out farther is.
+    Mesh m = Grid();
+    m.verts[2] = {4100, 0, 0};
+    Bytes in = FileOf(m);
+    Fixture f(in);
+    OpResult r = f.ed->Apply(Op(R"({"op":"move-vertex","form":"Test.esp:000800","index":2,"x":4100,"y":0,"z":5})"));
+    CHECK(r.ok && !HasWarning(r, "cell"));
+    CHECK(Refused(in, R"({"op":"move-vertex","form":"Test.esp:000800","index":2,"x":4108,"y":0,"z":0})", "cell_crossing"));
+    r = f.ed->Apply(Op(R"({"op":"move-vertex","form":"Test.esp:000800","index":2,"x":4097,"y":0,"z":5})"));
+    CHECK(r.ok);
+    // L2: a snap that carries the end of a portal edge past the 16-unit tolerance asks portal_break.
+    Mesh pb = Border();
+    pb.verts[1] = {4070, 900, 12};
+    pb.tris[0].n[1] = 0;
+    pb.tris[0].word = 2;  // edge 1 (v1 v2) is edge link 0
+    pb.links = {{0, 0x01000900, 2}};
+    const char* snap = R"({"op":"snap-edge-to-cell-border","form":"Test.esp:000800","triangle":0,"edge":0})";
+    CHECK(Refused(FileOf(pb), snap, "portal_break"));
+    Fixture g(FileOf(pb));
+    r = g.ed->Apply(Op(R"({"op":"snap-edge-to-cell-border","form":"Test.esp:000800","triangle":0,"edge":0,"confirm":["portal_break"]})"));
+    CHECK(r.ok && VertexIs(g.Out(), 1, 4096, 900, 12));
+    // A ledge link (type 1 or 2) is no portal.
+    pb.links = {{2, 0x01000900, 2}};
+    Fixture g2(FileOf(pb));
+    CHECK(g2.ed->Apply(Op(snap)).ok);
+    // L3: FLT_MAX as a float32 prints it is accepted, as in set (an interior navmesh has no cell).
+    Mesh inner = Grid();
+    inner.world = 0;
+    Fixture h(FileOf(inner));
+    r = h.ed->Apply(Op(R"({"op":"move-vertex","form":"Test.esp:000800","index":5,"x":3.4028235e38,"y":1000,"z":0})"));
+    CHECK(r.ok);
+    r = h.ed->Apply(Op(R"({"op":"move-vertex","form":"Test.esp:000800","index":5,"x":"3.4028235e38","y":1001,"z":0})"));
+    CHECK(r.ok);
+    CHECK(Refused(FileOf(inner), R"({"op":"move-vertex","form":"Test.esp:000800","index":5,"x":3.5e38,"y":1000,"z":0})", "bad_value"));
+    // L4: one force passes the refusal it names, not the others.
+    Mesh farMesh = Border();
+    farMesh.verts[0] = {3900, 100, 10};
+    farMesh.verts[1] = {3900, 900, 12};
+    const char* far1 = R"({"op":"snap-edge-to-cell-border","form":"Test.esp:000800","triangle":0,"edge":0,"force":true})";
+    CHECK(Refused(FileOf(farMesh), far1, "too_far"));
+    Fixture k(FileOf(farMesh));
+    r = k.ed->Apply(Op(R"({"op":"snap-edge-to-cell-border","form":"Test.esp:000800","triangle":0,"edge":0,"force":"too_far"})"));
+    CHECK(r.ok && HasWarning(r, "far"));
+    // The cell question is passed by naming it, too.
+    CHECK(Refused(FileOf(Grid()), R"({"op":"move-vertex","form":"Test.esp:000800","index":5,"x":5000,"y":1000,"z":0,"force":true})", "cell_crossing"));
+    Fixture q(FileOf(Grid()));
+    CHECK(q.ed->Apply(Op(R"({"op":"move-vertex","form":"Test.esp:000800","index":5,"x":5000,"y":1000,"z":0,"force":"cell_crossing"})")).ok);
+}
+
 void RunNavGeometryTests() {
     TestNavDecodeShape();
     TestNavDecodeVanilla();
@@ -735,6 +980,12 @@ void RunNavGeometryTests() {
     TestNavCli();
     TestNavRules();
     TestNavRulesVanillaQuiet();
+    TestNavPlanView();
+    TestNavSnapFacing();
+    TestNavIncoming();
+    TestNavNeighbourCells();
+    TestNavSetRouted();
+    TestNavLows();
 }
 
 }  // namespace navgeom_tests
