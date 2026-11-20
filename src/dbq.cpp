@@ -5483,7 +5483,7 @@ struct Engine::Impl {
         return factionMemberCache[key] = v;
     }
     // rows for beds: one per bed and person; a faction owner lists the faction, then every member
-    void BedRows(const std::vector<Bed>& beds, Answer* a, int64_t exceptNpc, int64_t* nNpc, int64_t* nFaction, int64_t* nMembers, int64_t* nUnowned) {
+    void BedRows(const std::vector<Bed>& beds, const std::set<int64_t>& placed, Answer* a, int64_t exceptNpc, int64_t* nNpc, int64_t* nFaction, int64_t* nMembers, int64_t* nUnowned) {
         std::map<int64_t, int64_t> unowned;
         for (const auto& b : beds) {
             const std::string bed = (b.baseEdid.empty() ? ShortForm(b.base) : b.baseEdid) + " " + ShortForm(b.ref);
@@ -5496,12 +5496,17 @@ struct Engine::Impl {
                 ++*nFaction;
                 const auto& members = FactionMembers(b.owner, b.hasRank, b.rank);
                 const std::string fl = "faction " + Label(b.owner) + (b.hasRank ? " (rank >= " + std::to_string(b.rank) + ")" : "");
-                if (members.empty()) a->table.rows.push_back({Label(b.cell), bed, fl, "(no members)"});
+                // only the members with a placed ref (ACHR) in the asked cells live here; a broad faction (innkeepers) would flood the answer
+                int64_t here = 0;
                 for (int64_t m : members) {
+                    if (!placed.count(m)) continue;
+                    ++here;
                     if (m == exceptNpc) continue;
                     ++*nMembers;
                     a->table.rows.push_back({Label(b.cell), bed, fl, Label(m)});
                 }
+                if (members.empty()) a->table.rows.push_back({Label(b.cell), bed, fl, "(no members)"});
+                else if (here == 0) a->table.rows.push_back({Label(b.cell), bed, fl, std::to_string(members.size()) + " members, none placed here"});
             } else {
                 ++unowned[b.cell];
                 ++*nUnowned;
@@ -5510,6 +5515,15 @@ struct Engine::Impl {
         for (const auto& [cell, n] : unowned) a->table.rows.push_back({Label(cell), "unowned (" + std::to_string(n) + ")", "no owner", ""});
     }
 
+    std::set<int64_t> PlacedNpcs(const std::set<int64_t>& cells) {
+        std::set<int64_t> out;
+        if (cells.empty()) return out;
+        std::string cl;
+        for (int64_t c : cells) cl += (cl.empty() ? "" : ",") + std::to_string(c);
+        for (const auto& r : Rows("SELECT DISTINCT r.name FROM forms f JOIN achr r ON r.form_key = f.form_key AND r.plugin_no = f.plugin_no WHERE f.is_winner AND f.type = 'ACHR' AND f.parent_key IN (" + cl + ")", {}))
+            if (!r[0].empty()) out.insert(_atoi64(r[0].c_str()));
+        return out;
+    }
     bool LivesQuestion(const std::string& question, int64_t offset, int64_t page, Answer* a) {
         if (!hasPlugins) return false;
         std::string s = Lower(question);
@@ -5573,7 +5587,7 @@ struct Engine::Impl {
                 a->message = Label(npc) + " owns no bed (nor belongs to a faction that owns one), so nobody is found to live with them.";
                 return true;
             }
-            BedRows(BedsInCells(cells), a, npc, &nNpc, &nFaction, &nMembers, &nUnowned);
+            BedRows(BedsInCells(cells), PlacedNpcs(cells), a, npc, &nNpc, &nFaction, &nMembers, &nUnowned);
             head = "Who lives with " + Label(npc) + ": " + std::to_string(cells.size()) + " cell(s) hold their beds" + (narrowed ? " (only the cells where they are placed)" : "");
         } else {
             std::set<int64_t> cells;
@@ -5604,13 +5618,13 @@ struct Engine::Impl {
                 where = name;
             }
             if (cells.empty()) return false;
-            BedRows(BedsInCells(cells), a, 0, &nNpc, &nFaction, &nMembers, &nUnowned);
+            BedRows(BedsInCells(cells), PlacedNpcs(cells), a, 0, &nNpc, &nFaction, &nMembers, &nUnowned);
             head = "Who lives in " + where + ": " + std::to_string(cells.size()) + " cell(s)";
         }
         head += "; beds owned by an NPC " + std::to_string(nNpc) + ", by a faction " + std::to_string(nFaction) + " (" + std::to_string(nMembers) + " member rows), unowned " + std::to_string(nUnowned);
         FinishRows(a, question, offset, page, head);
-        a->note = "A bed is a placed ref whose base furniture has the Sleep Marker flag (so bedrolls and hammocks count). The owner is the ref's own, else the cell's; a faction owner lists every member "
-                  "(rank >= the ref's minimum rank when set).";
+        a->note = "A bed is a placed ref whose base furniture has the Sleep Marker flag (so bedrolls and hammocks count). The owner is the ref's own, else the cell's; a faction owner lists the members "
+                  "(rank >= the ref's minimum rank when set) that have a placed ref (ACHR) in these cells; if none is placed here, one row says \"N members, none placed here\".";
         a->sql = "(who lives)";
         return true;
     }
@@ -5722,19 +5736,37 @@ struct Engine::Impl {
         a->table.numeric = {false, true, true, true, false};
         constexpr size_t kMaxPaths = 20;
         for (int64_t item : order) {
-            auto ps = byItem[item];
+            const auto& paths = byItem[item];
             double total = 0, expected = 0;
-            for (const auto* r : ps) total += r->chance, expected += r->chance * r->qty;
-            const size_t all = ps.size();
-            if (ps.size() > kMaxPaths) {
-                std::partial_sort(ps.begin(), ps.begin() + kMaxPaths, ps.end(), [](const Reach* x, const Reach* y) { return x->chance > y->chance; });
-                ps.resize(kMaxPaths);
+            for (const auto* r : paths) total += r->chance, expected += r->chance * r->qty;
+            // identical paths (same chain, level, count: the list holds that entry several times) are one row
+            struct Group {
+                const Reach* first;
+                int n = 0;
+            };
+            std::vector<Group> groups;
+            std::map<std::tuple<std::vector<int64_t>, int64_t, double>, size_t> where;
+            for (const auto* r : paths) {
+                const auto key = std::make_tuple(r->path, r->level, r->qty);
+                auto it = where.find(key);
+                if (it == where.end()) where[key] = groups.size(), groups.push_back({r, 1});
+                else ++groups[it->second].n;
             }
-            std::stable_sort(ps.begin(), ps.end(), [](const Reach* x, const Reach* y) { return x->level < y->level; });
+            const size_t all = groups.size();
+            if (groups.size() > kMaxPaths) {
+                std::partial_sort(groups.begin(), groups.begin() + kMaxPaths, groups.end(), [](const Group& x, const Group& y) { return x.first->chance * x.n > y.first->chance * y.n; });
+                groups.resize(kMaxPaths);
+            }
+            std::stable_sort(groups.begin(), groups.end(), [](const Group& x, const Group& y) { return x.first->level < y.first->level; });
             const std::string label = Label(item);
-            for (const auto* r : ps) a->table.rows.push_back({label, Num(r->qty), std::to_string(r->level), Pct(r->chance), PathText(*r)});
-            if (all > ps.size()) a->table.rows.push_back({label, "", "", "", "... and " + std::to_string(all - ps.size()) + " more paths (all counted in the total)"});
-            if (all > 1) a->table.rows.push_back({label, "~" + Num(expected), "", Pct(total), "total of " + std::to_string(all) + " paths"});
+            for (const auto& g : groups) {
+                const double each = g.first->chance, sum = each * g.n;
+                std::string via = PathText(Reach{g.first->item, sum, g.first->qty, g.first->level, g.first->path});
+                if (g.n > 1) via += " (" + std::to_string(g.n) + " entries of " + Pct(each) + ")";
+                a->table.rows.push_back({label, Num(g.first->qty), std::to_string(g.first->level), Pct(sum), via});
+            }
+            if (all > groups.size()) a->table.rows.push_back({label, "", "", "", "... and " + std::to_string(all - groups.size()) + " more paths (all counted in the total)"});
+            if (paths.size() > 1) a->table.rows.push_back({label, "~" + Num(expected), "", Pct(total), "total of " + std::to_string(paths.size()) + " entries"});
         }
         const std::string typeName = Item(list).type == "LVLN" ? "NPCs" : Item(list).type == "LVSP" ? "spells" : "items";
         FinishRows(a, question, offset, page,

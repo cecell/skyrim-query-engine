@@ -212,6 +212,7 @@ inline void Run() {
     skyrim.add(Group("LCTN", 0, Lctn(0xD00, "TestTownLocation", 0).add(Lctn(0xD01, "TestInnLocation", 0xD00)).add(Lctn(0xD02, "TestOtherLocation", 0))
                                      .add(Lctn(0xD03, "TestHavenNorth", 0)).add(Lctn(0xD04, "TestHavenSouth", 0)).add(Lctn(0xD05, "TestMareLocation", 0))));
     skyrim.add(Group("FLST", 0, Flst(0xF30, "TestListA", {kSword, kDagger, 0xF31}).add(Flst(0xF31, "TestListB", {kAxe}))));
+    skyrim.add(Group("LVLI", 0, Lvli(0xF33, "TestDup", 0, 0, {Lvlo(1, kDagger, 1), Lvlo(1, kDagger, 1), Lvlo(1, kDagger, 1), Lvlo(1, kSword, 1)})));
     skyrim.add(Group("LVSP", 0, Lvsp(0xF32, "TestSpellList", 0x850)));
     skyrim.add(Group("FURN", 0, Furn(0xF20, "TestBed", 0x80000000u).add(Furn(0xF21, "TestChair", 0x40000000u))));
     skyrim.add(Group("DOOR", 0, Rec("DOOR", 0xC00, Sub("EDID", Zstring("TestDoor")))));
@@ -226,8 +227,9 @@ inline void Run() {
         cells.add(CellWithRefs(0xB06, "HouseFromOther", true, 0, DoorRef(0xC0C, 0xC00, 0xC0B)));
         cells.add(CellWithRefs(0xB07, "ExtOther", false, 0xD02, DoorRef(0xC0B, 0xC00, 0xC0C)));
         cells.add(CellOwned(0xF00, "MareCell", 0xD05, 0, BedRef(0xF10, 0xF20, 0xE00, -1).add(BedRef(0xF11, 0xF20, 0xE40, 0)).add(BedRef(0xF12, 0xF20, 0xE41, 1)).add(BedRef(0xF13, 0xF20, 0, -1))
-                                                          .add(BedRef(0xF14, 0xF21, 0xE00, -1))));
-        cells.add(CellOwned(0xF01, "MareCell2", 0xD05, 0xE02, BedRef(0xF15, 0xF20, 0, -1)));  // the cell's owner owns the bed
+                                                          .add(BedRef(0xF14, 0xF21, 0xE00, -1))
+                                                          .add(Rec("ACHR", 0xF40, Sub("NAME", Bytes().u32(0xE00)))).add(Rec("ACHR", 0xF41, Sub("NAME", Bytes().u32(0xE01))))));
+        cells.add(CellOwned(0xF01, "MareCell2", 0xD05, 0xE02, BedRef(0xF15, 0xF20, 0, -1).add(BedRef(0xF16, 0xF20, 0xE42, -1))));  // the cell's owner owns the bed
         skyrim.add(Group("CELL", 0, cells));
     }
     {
@@ -577,8 +579,8 @@ inline void Run() {
 
     // ---- who lives in / with; form lists; leveled list contents
     a = ask("who lives in TestMare");
-    CHECK(a.table.rows.size() == 6);  // Dad (bed), Dad + Mom (faction bed), no members (rank 1), Son (cell owner), unowned (1)
-    CHECK(a.resolved.find("beds owned by an NPC 2, by a faction 2 (2 member rows), unowned 1") != std::string::npos);
+    CHECK(a.table.rows.size() == 7);  // Dad (bed), Dad + Mom (faction bed, both placed in the cell), no members (rank 1), Son (cell owner), unowned (1), bandit faction bed: its member is not placed here
+    CHECK(a.resolved.find("beds owned by an NPC 2, by a faction 3 (2 member rows), unowned 1") != std::string::npos);
     CHECK(Cell5(a, "MareCell2", 3).find("RelSon") != std::string::npos);
     bool sawNoMembers = false, sawUnowned = false, sawChair = false;
     for (const auto& r : a.table.rows) {
@@ -586,7 +588,12 @@ inline void Run() {
         sawUnowned = sawUnowned || r[1].find("unowned (1)") == 0;
         sawChair = sawChair || r[1].find("TestChair") != std::string::npos;
     }
-    CHECK(sawNoMembers && sawUnowned && !sawChair);  // a chair has no sleep marker
+    CHECK(sawNoMembers && sawUnowned && !sawChair);
+    CHECK(Cell5(a, "MareCell2", 3) != "<none>");
+    bool sawNotPlaced = false;
+    for (const auto& r : a.table.rows) sawNotPlaced = sawNotPlaced || r[3] == "1 members, none placed here";
+    CHECK(sawNotPlaced);  // RelFriend is in the bandit faction but has no ACHR in these cells
+    CHECK(a.note.find("none placed here") != std::string::npos);  // a chair has no sleep marker
     a = ask("who lives with RelDad");
     CHECK(a.table.rows.size() == 3);  // Mom (faction bed; Dad himself is left out), "(no members)", unowned (1)
     a = ask("what's in formlist TestListA");
@@ -606,6 +613,22 @@ inline void Run() {
     CHECK(a.resolved.find("player level 10") != std::string::npos);
     a = ask("what does the lvsp TestSpellList give");
     CHECK(a.table.rows.size() == 1 && a.table.rows[0][3] == "100%" && a.table.rows[0][0].find("TestFireSpell") != std::string::npos);
+
+    // identical leveled-list paths collapse into one row (LA holds the same entry twice here: see TestDup)
+    a = ask("what items would be returned by leveled list TestDup");
+    {
+        int rows = 0;
+        std::string via, total;
+        for (const auto& r : a.table.rows)
+            if (r[0].find("W2Dagger") != std::string::npos) {
+                ++rows;
+                if (r[4].find("entries of") != std::string::npos) via = r[3] + " " + r[4];
+                if (r[4].find("total of") != std::string::npos) total = r[3];
+            }
+        CHECK(rows == 2);                       // one collapsed row + the total row
+        CHECK(via == "75% 3 entries of 25%" || via.find("3 entries of 25%") != std::string::npos);
+        CHECK(total == "75%");                  // the total did not change
+    }
 
     // paging an x_field answer through Run
     a = ask("how many female npcs from Mod.esp have a weapon in their inventory");
