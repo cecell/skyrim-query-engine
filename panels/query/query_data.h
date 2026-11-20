@@ -57,6 +57,7 @@ struct Result {
     std::string sql;
     double ms = 0;
     int64_t openKey = -1;        // a lookup that found exactly one record: show it at once
+    bool info = false;           // kind Message that is an answer ("3 records"), not a failure
 };
 
 // One field of the record view ("how it got there").
@@ -125,6 +126,9 @@ public:
     Inspect InspectRecord(int64_t formKey);
     // "Skyrim.esm" + "0x00012EB7" (record.selected) -> form_key, -1 if unknown.
     int64_t KeyOf(const std::string& plugin, const std::string& formid);
+    // A question that is nothing but one FormID ("Skyrim.esm:012EB7", or 8 hex digits with the load-order byte)
+    // -> form_key, -1 when the text is not a bare FormID or the record's plugin is unknown.
+    int64_t BareFormKey(const std::string& text);
 
     // Splits the bar into chips (key:value, quoted values allowed, bare flag
     // words) and the rest. Pure; used by the UI too.

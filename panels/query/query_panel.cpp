@@ -10,6 +10,7 @@
 // host callbacks happen on the GUI thread only.
 #include "skqe_panel_api.h"
 #include "query_data.h"
+#include "query_results.h"
 
 #include <QAbstractButton>
 #include <QAbstractItemView>
@@ -19,6 +20,8 @@
 #include <QCheckBox>
 #include <QClipboard>
 #include <QCoreApplication>
+#include <QDir>
+#include <QFile>
 #include <QEvent>
 #include <QEventLoop>
 #include <QFileInfo>
@@ -40,6 +43,7 @@
 #include <QShortcut>
 #include <QSplitter>
 #include <QStandardItemModel>
+#include <QStringList>
 #include <QTabWidget>
 #include <QTableView>
 #include <QTimer>
@@ -49,6 +53,8 @@
 #include <QWidget>
 
 #include <atomic>
+#include <map>
+#include <memory>
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
@@ -66,6 +72,13 @@ using skqe::panel::QueryData;
 using skqe::panel::RecordView;
 using skqe::panel::Result;
 using skqe::panel::ScopePlugin;
+using skqe::panel::ResultEnv;
+using skqe::panel::ListResultJson;
+using skqe::panel::TimelineResultJson;
+using skqe::panel::ErrorResultJson;
+using skqe::panel::NonRowsResultJson;
+using skqe::panel::ToPayload;
+using skqe::panel::ValidateResultJson;
 
 static const char *kPanelId = "skqe.query";
 static const char *kVersion = "0.1.0";
@@ -91,12 +104,18 @@ class Worker {
 public:
     Worker() : m_thread([this] { loop(); }) {}
     ~Worker() { stop(); }
-    void post(std::function<void(QueryData &)> job) {
-        { std::lock_guard<std::mutex> g(m_mu); m_jobs.push_back(std::move(job)); }
+    // sticky jobs (query.run / query.more) survive clearQueue(): each one must still answer or be cancelled by id.
+    void post(std::function<void(QueryData &)> job, bool sticky = false) {
+        { std::lock_guard<std::mutex> g(m_mu); m_jobs.push_back({std::move(job), sticky}); }
         m_cv.notify_one();
     }
     void interrupt() { m_data.Interrupt(); }
-    void clearQueue() { std::lock_guard<std::mutex> g(m_mu); m_jobs.clear(); }
+    void clearQueue() {
+        std::lock_guard<std::mutex> g(m_mu);
+        std::deque<Job> keep;
+        for (auto &j : m_jobs) if (j.sticky) keep.push_back(std::move(j));
+        m_jobs.swap(keep);
+    }
     void stop() {
         {
             std::lock_guard<std::mutex> g(m_mu);
@@ -116,7 +135,7 @@ private:
                 std::unique_lock<std::mutex> lk(m_mu);
                 m_cv.wait(lk, [this] { return m_stop || !m_jobs.empty(); });
                 if (m_stop) break;
-                job = std::move(m_jobs.front());
+                job = std::move(m_jobs.front().fn);
                 m_jobs.pop_front();
             }
             try { job(m_data); } catch (...) {}
@@ -126,7 +145,8 @@ private:
     QueryData m_data;
     std::mutex m_mu;
     std::condition_variable m_cv;
-    std::deque<std::function<void(QueryData &)>> m_jobs;
+    struct Job { std::function<void(QueryData &)> fn; bool sticky = false; };
+    std::deque<Job> m_jobs;
     bool m_stop = false;
     std::thread m_thread;   // last: starts after the members above exist
 };
@@ -173,6 +193,7 @@ public:
             });
             return writeReply(out, cap, "{\"ok\":true}");
         }
+        if (verb == "query.run" || verb == "query.more" || verb == "query.cancel") return queryVerb(verb, o, objOk, out, cap);
         if (verb == "focus.query") {
             if (!objOk || !o.value(QLatin1String("text")).isString()) return 2;
             m_bar->setText(o.value(QLatin1String("text")).toString());
@@ -204,6 +225,191 @@ public:
         const bool idle = waitFor([this] { return !m_busy; }, ms);
         return idle && m_answers == before;
     }
+    // ---- selftest of the results contract: drives query.run / more / cancel through command() -----------------
+    // Returns "" when everything passed, else the first problem. With fixtureDir set, also writes the fixture files.
+    std::string resultsSelfTest(const QString &fixtureDir) {
+        char reply[256];
+        std::set<QString> kindsSeen, statesSeen;
+        auto noteCells = [&](const QJsonObject &o) {
+            for (const auto &c : o.value(QLatin1String("columns")).toArray()) kindsSeen.insert(c.toObject().value(QLatin1String("kind")).toString());
+            std::function<void(const QJsonValue &)> walk = [&](const QJsonValue &v) {
+                if (!v.isObject()) return;
+                const QJsonObject c = v.toObject();
+                if (c.contains(QLatin1String("kind"))) kindsSeen.insert(c.value(QLatin1String("kind")).toString());
+                if (c.contains(QLatin1String("state"))) statesSeen.insert(c.value(QLatin1String("state")).toString());
+                for (const auto &it : c.value(QLatin1String("items")).toArray()) walk(it);
+            };
+            for (const auto &r : o.value(QLatin1String("rows")).toArray())
+                for (const auto &c : r.toArray()) walk(c);
+        };
+        // sends a request and returns the result delivered for it ("" id check included)
+        auto run = [&](const char *verb, const QString &id, const QString &extra, QJsonObject *res, std::string *err) -> bool {
+            const size_t before = m_delivered.size();
+            const QByteArray js = QStringLiteral("{\"request_id\":\"%1\"%2}").arg(id, extra).toUtf8();
+            if (command(verb, js, reply, sizeof reply) != 0 || QByteArray(reply).indexOf("\"accepted\":true") < 0) {
+                *err = std::string(verb) + " was not accepted at once";
+                return false;
+            }
+            if (!waitDelivered(before + 1, 20000)) { *err = std::string(verb) + " " + S(id) + " was not answered in 20 s"; return false; }
+            *res = QJsonDocument::fromJson(m_delivered.back()).object();
+            const std::string v = ValidateResultJson(*res);
+            if (!v.empty()) { *err = std::string(verb) + " " + S(id) + ": invalid result: " + v; return false; }
+            if (res->value(QLatin1String("request_id")).toString() != id) { *err = "result echoes the wrong request_id"; return false; }
+            noteCells(*res);
+            return true;
+        };
+        std::string err;
+        if (!openAndWait(0x801, 15000)) return "record Tiny.esm:000801 did not open";
+        QJsonObject list, more, tl, tlAll, rec, bad, stale;
+        // 1. a list; the first page is a fresh answer, the harness may answer show_result 1 (fallback shows it in the panel)
+        if (!run("query.run", QStringLiteral("t-list"), QStringLiteral(",\"text\":\"type:WEAP\""), &list, &err)) return err;
+        if (list.value(QLatin1String("layout")).toString() != QLatin1String("list") || list.value(QLatin1String("rows")).toArray().size() != 3 ||
+            list.value(QLatin1String("total")).toInt() != 3 || list.contains(QLatin1String("next")) || list.value(QLatin1String("append")).toBool())
+            return "type:WEAP list result has the wrong shape";
+        if (list.value(QLatin1String("columns")).toArray().at(0).toObject().value(QLatin1String("kind")).toString() != QLatin1String("record"))
+            return "the form column is not kind record";
+        const QJsonObject c00 = list.value(QLatin1String("rows")).toArray().at(0).toArray().at(0).toObject();
+        if (c00.value(QLatin1String("formid")).toString().isEmpty() || c00.value(QLatin1String("edid")).toString().isEmpty())
+            return "a record cell has no formid/edid";
+        if (m_hostShowsResults == false && lastResult().rows.size() != 3) return "fallback: the panel's own table was not filled";
+        // 2. paging: first page of 2, then query.more appends the rest; a stale cursor answers stale_cursor
+        if (!run("query.run", QStringLiteral("t-page"), QStringLiteral(",\"text\":\"type:WEAP\",\"limit\":2"), &list, &err)) return err;
+        if (list.value(QLatin1String("rows")).toArray().size() != 2 || !list.contains(QLatin1String("next"))) return "page 1 of 2 rows has no next cursor";
+        const QString cursor = list.value(QLatin1String("next")).toString();
+        if (!run("query.more", QStringLiteral("t-more"), QStringLiteral(",\"cursor\":\"%1\",\"limit\":2").arg(cursor), &more, &err)) return err;
+        if (!more.value(QLatin1String("append")).toBool() || more.value(QLatin1String("rows")).toArray().size() != 1 || more.contains(QLatin1String("next")))
+            return "query.more did not append the last row";
+        if (!run("query.more", QStringLiteral("t-stale"), QStringLiteral(",\"cursor\":\"99:%1:2\",\"limit\":2").arg(m_dbGen), &stale, &err)) return err;
+        if (stale.value(QLatin1String("error")).toObject().value(QLatin1String("kind")).toString() != QLatin1String("stale_cursor")) return "an unknown cursor did not answer stale_cursor";
+        // 3. cancel: c2 is cancelled while queued or running and is never answered; c1 still is
+        {
+            clearDelivered();
+            command("query.run", "{\"request_id\":\"t-c1\",\"text\":\"type:WEAP\"}", reply, sizeof reply);
+            command("query.run", "{\"request_id\":\"t-c2\",\"text\":\"type:ARMO\"}", reply, sizeof reply);
+            if (command("query.cancel", "{\"request_id\":\"t-c2\"}", reply, sizeof reply) != 0) return "query.cancel was not answered 0";
+            if (!waitIdle(20000)) return "requests were still pending 20 s after cancel";
+            bool c1 = false, c2 = false;
+            for (const auto &b : m_delivered) {
+                const QString id = QJsonDocument::fromJson(b).object().value(QLatin1String("request_id")).toString();
+                if (id == QLatin1String("t-c1")) c1 = true;
+                if (id == QLatin1String("t-c2")) c2 = true;
+            }
+            if (!c1) return "the uncancelled request t-c1 was not answered";
+            if (c2) return "the cancelled request t-c2 was answered";
+            if (command("query.cancel", "{\"request_id\":\"never-seen\"}", reply, sizeof reply) != 0) return "cancel of an unknown id was not rc 0";
+        }
+        // 4. timeline (bare FormID, as Ctrl+click sends it) and the all-fields variant
+        if (!run("query.run", QStringLiteral("t-tl"), QStringLiteral(",\"text\":\"Tiny.esm:000801\""), &tl, &err)) return err;
+        if (tl.value(QLatin1String("layout")).toString() != QLatin1String("timeline") || !tl.value(QLatin1String("differs_only")).toBool() ||
+            tl.value(QLatin1String("row_label")).toInt(-1) != 0 || tl.value(QLatin1String("rows")).toArray().size() != 2)
+            return "Tiny.esm:000801 did not answer a 2-row timeline with differs_only";
+        {
+            int dmg = -1;
+            const QJsonArray cols = tl.value(QLatin1String("columns")).toArray();
+            for (int i = 0; i < cols.size(); ++i) if (cols[i].toObject().value(QLatin1String("name")).toString() == QLatin1String("DATA.damage")) dmg = i;
+            if (dmg < 0) return "the timeline has no DATA.damage column (the changed field)";
+            const QJsonArray rows = tl.value(QLatin1String("rows")).toArray();
+            const QJsonObject a = rows[0].toArray()[dmg].toObject(), b = rows[1].toArray()[dmg].toObject();
+            if (rows[0].toArray()[0].toString() != QLatin1String("Tiny.esm") || rows[1].toArray()[0].toString() != QLatin1String("TinyPatch.esp"))
+                return "timeline rows are not in load order (master first)";
+            if (a.value(QLatin1String("value")).toInt() != 7 || a.value(QLatin1String("state")).toString() != QLatin1String("same") ||
+                b.value(QLatin1String("value")).toInt() != 12 || b.value(QLatin1String("state")).toString() != QLatin1String("changed"))
+                return "DATA.damage is not 7 (same) -> 12 (changed)";
+        }
+        if (!run("query.run", QStringLiteral("t-tl-all"), QStringLiteral(",\"text\":\"Tiny.esm:000801\",\"all_fields\":true"), &tlAll, &err)) return err;
+        if (tlAll.value(QLatin1String("differs_only")).toBool() || tlAll.value(QLatin1String("columns")).toArray().size() <= tl.value(QLatin1String("columns")).toArray().size())
+            return "all_fields did not add columns";
+        // 5. a name that finds one record: the record layout
+        if (!run("query.run", QStringLiteral("t-rec"), QStringLiteral(",\"text\":\"TinySword\""), &rec, &err)) return err;
+        if (rec.value(QLatin1String("layout")).toString() != QLatin1String("record")) return "a one-record answer is not layout record";
+        // 6. an error with choices; a question that is not understood
+        if (!run("query.run", QStringLiteral("t-bad"), QStringLiteral(",\"text\":\"zzzz qqq\""), &bad, &err)) return err;
+        if (!bad.contains(QLatin1String("error")) || bad.value(QLatin1String("error")).toObject().value(QLatin1String("kind")).toString() != QLatin1String("not_understood"))
+            return "an unintelligible question is not error.kind not_understood";
+        // 7. bad arguments
+        if (command("query.run", "{}", reply, sizeof reply) != 2) return "query.run without request_id was not rc 2";
+        if (command("query.run", "{\"request_id\":\"x\"}", reply, sizeof reply) != 2) return "query.run without text was not rc 2";
+        if (command("query.more", "{\"request_id\":\"x\"}", reply, sizeof reply) != 2) return "query.more without cursor was not rc 2";
+        if (command("query.cancel", "{}", reply, sizeof reply) != 2) return "query.cancel without request_id was not rc 2";
+        // 8. hand-built inputs for what the tiny load order cannot produce
+        ResultEnv env;
+        env.requestId = "fx-kinds";
+        env.question = "hand-crafted: every cell kind";
+        env.assetsAttached = true;
+        Result kr;
+        kr.kind = Result::Kind::Rows;
+        kr.interpreted = "hand-crafted rows with every cell kind";
+        kr.sql = "SELECT 1 FROM a.asset_refs";
+        kr.columns = {"form", "edid", "name", "plugin", "count", "weight", "chance %", "chain", "keywords", "file", "where", "status", "note"};
+        kr.rows = {{"Tiny.esm:000801", "TinySword", "Tiny Sword", "Tiny.esm", "3", "9.5", "16.7", "Tiny.esm:000801 -> TinyPatch.esp:000800",
+                    "2 items: TinyKw [KYWD Tiny.esm:000900] | VendorItem", "meshes\\weapons\\tiny.nif", "loose (Data)", "ok", "free text"},
+                   {"TinyPatch.esp:000800", "TinyDagger", "", "TinyPatch.esp", "0", "1.0", "120.5", "Tiny.esm:000802 -> TinyPatch.esp:000800",
+                    "1 item: TinyKw [KYWD Tiny.esm:000900]", "textures\\tiny_n.dds", "", "missing", ""}};
+        kr.total = 2;
+        const QJsonObject kinds = ListResultJson(kr, env, 0, 500, false, nullptr);
+        if (const std::string v = ValidateResultJson(kinds); !v.empty()) return "hand-crafted kinds list: " + v;
+        noteCells(kinds);
+        RecordView hv = lastRecordForFixture();
+        if (!hv.ok) return "no record view for the timeline fixture";
+        {
+            FieldRow lost;   // a lost value needs 3 copies (Update.esm sets, a mod puts the old one back): the tiny load order has 2
+            lost.label = "X.hand_lost"; lost.description = "hand-crafted"; lost.state = FieldRow::State::Lost;
+            lost.perCopy = {"3", "4"}; lost.finalValue = "4"; lost.lostNote = "Tiny.esm set 3; TinyPatch.esp put back 4 (hand-crafted)";
+            FieldRow absent;
+            absent.label = "X.hand_absent"; absent.description = "hand-crafted"; absent.state = FieldRow::State::Changed;
+            absent.perCopy = {"", "7"}; absent.finalValue = "7";
+            FieldRow ref;
+            ref.label = "X.hand_ref"; ref.description = "hand-crafted"; ref.state = FieldRow::State::Changed;
+            ref.perCopy = {"TinyAxe [WEAP Tiny.esm:000802]", "TinyDagger [WEAP TinyPatch.esp:000800]"}; ref.finalValue = ref.perCopy[1];
+            FieldRow lst;
+            lst.label = "X.hand_keywords[]"; lst.description = "hand-crafted"; lst.state = FieldRow::State::Changed; lst.isList = true;
+            lst.perCopy = {"1 item: TinyKw [KYWD Tiny.esm:000900]", "2 items: TinyKw [KYWD Tiny.esm:000900] | VendorItem"};
+            lst.finalValue = "2 items";
+            hv.fields.push_back(lost); hv.fields.push_back(absent); hv.fields.push_back(ref); hv.fields.push_back(lst);
+        }
+        ResultEnv tenv;
+        tenv.requestId = "fx-timeline";
+        tenv.question = "Tiny.esm:000801";
+        tenv.notes = {"hand-crafted: the columns X.hand_* are added by the fixture generator (the tiny load order has no lost, absent, record or list values)"};
+        const QJsonObject tlFx = TimelineResultJson(hv, tenv, false, false);
+        if (const std::string v = ValidateResultJson(tlFx); !v.empty()) return "timeline fixture: " + v;
+        noteCells(tlFx);
+        // coverage
+        for (const char *k : {"record", "plugin", "int", "real", "percent", "text", "flags", "path", "list", "file"})
+            if (!kindsSeen.count(QLatin1String(k))) return std::string("cell kind never produced: ") + k;
+        for (const char *k : {"same", "changed", "lost", "absent"})
+            if (!statesSeen.count(QLatin1String(k))) return std::string("cell state never produced: ") + k;
+        if (!fixtureDir.isEmpty()) {
+            QDir().mkpath(fixtureDir);
+            auto save = [&](const char *name, const QJsonObject &o) {
+                QFile f(QDir(fixtureDir).filePath(QString::fromLatin1(name)));
+                if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) return false;
+                f.write(QJsonDocument(o).toJson(QJsonDocument::Indented));
+                return true;
+            };
+            QJsonObject listFx = QJsonDocument::fromJson(deliveredFor("t-list")).object();
+            if (!save("list.json", listFx) || !save("timeline.json", tlFx) || !save("record.json", QJsonDocument::fromJson(deliveredFor("t-rec")).object()) ||
+                !save("error.json", QJsonDocument::fromJson(deliveredFor("t-bad")).object()) || !save("kinds.json", kinds) ||
+                !save("stale.json", stale) || !save("page1.json", QJsonDocument::fromJson(deliveredFor("t-page")).object()) ||
+                !save("page2.json", more))
+                return "could not write the fixtures";
+        }
+        return "";
+    }
+    RecordView lastRecordForFixture() const { return m_record; }
+    QByteArray deliveredFor(const char *id) const {
+        for (const auto &b : m_allDelivered)
+            if (QJsonDocument::fromJson(b).object().value(QLatin1String("request_id")).toString() == QLatin1String(id)) return b;
+        return QByteArray("{}");
+    }
+    const std::vector<QByteArray> &delivered() const { return m_delivered; }
+    void clearDelivered() { m_delivered.clear(); }
+    int fallbackShown() const { return m_fallbackShown; }
+    void forceFallback(bool on) { m_hostShowsResults = !on; }
+    bool pendingRequests() const { return !m_reqFlags.empty(); }
+    int dbGeneration() const { return m_dbGen; }
+    bool waitDelivered(size_t count, int ms) { return waitFor([this, count] { return m_delivered.size() >= count; }, ms); }
+    bool waitIdle(int ms) { return waitFor([this] { return m_reqFlags.empty(); }, ms); }
     const Result &lastResult() const { return m_result; }
     const RecordView &lastRecord() const { return m_record; }
     const Inspect &lastInspect() const { return m_inspect; }
@@ -234,6 +440,183 @@ protected:
     }
 
 private:
+    // ---- the query results contract (query.run / query.more / query.cancel -> host show_result) ----------
+    struct Fallback {   // what the panel's own table shows when the host answers show_result with 1 (unknown verb)
+        Result r;
+        int64_t offset = 0;
+        bool isRecord = false;
+        int64_t recordKey = -1;
+    };
+    struct CursorInfo { std::string text; int dbGen = 0; };
+
+    int queryVerb(const QByteArray &verb, const QJsonObject &o, bool objOk, char *out, int cap) {
+        if (!objOk || !o.value(QLatin1String("request_id")).isString() || o.value(QLatin1String("request_id")).toString().isEmpty()) return 2;
+        const std::string id = S(o.value(QLatin1String("request_id")).toString());
+        if (verb == "query.cancel") {
+            auto it = m_reqFlags.find(id);
+            if (it != m_reqFlags.end()) {
+                it->second->store(true);
+                { std::lock_guard<std::mutex> g(m_runMu); if (m_runningId == id) m_worker.interrupt(); }
+            }
+            return writeReply(out, cap, "{\"ok\":true}");
+        }
+        std::string text;
+        int64_t offset = 0, pageSize = kPage;
+        int tokenNo = 0;
+        bool allFields = false;
+        if (verb == "query.run") {
+            if (!o.value(QLatin1String("text")).isString()) return 2;
+            text = S(o.value(QLatin1String("text")).toString().trimmed());
+            allFields = o.value(QLatin1String("all_fields")).toBool(false);
+            pageSize = std::max(1, std::min(o.value(QLatin1String("limit")).toInt(kPage), kPage));   // optional, add-only
+            if (text.empty()) return 2;
+            tokenNo = ++m_tokenSeq;
+            m_cursors[tokenNo] = CursorInfo{text, m_dbGen};
+            while (m_cursors.size() > 256) m_cursors.erase(m_cursors.begin());
+        } else {
+            if (!o.value(QLatin1String("cursor")).isString()) return 2;
+            const int lim = o.value(QLatin1String("limit")).toInt(kPage);
+            pageSize = std::max(1, std::min(lim, 5000));
+            // cursor = "<token>:<dbgen>:<offset>"
+            const QStringList parts = o.value(QLatin1String("cursor")).toString().split(QLatin1Char(':'));
+            bool ok1 = false, ok2 = false, ok3 = false;
+            const int tok = parts.size() == 3 ? parts[0].toInt(&ok1) : 0;
+            const int gen = parts.size() == 3 ? parts[1].toInt(&ok2) : 0;
+            const qlonglong off = parts.size() == 3 ? parts[2].toLongLong(&ok3) : 0;
+            auto ci = ok1 && ok2 && ok3 ? m_cursors.find(tok) : m_cursors.end();
+            if (ci == m_cursors.end() || ci->second.dbGen != gen || gen != m_dbGen || off < 0) {
+                ResultEnv env;
+                env.requestId = id;
+                const QByteArray payload = ToPayload(ErrorResultJson(env, "stale_cursor", "This result is out of date; run the question again."));
+                QPointer<QueryPanel> self(this);
+                QMetaObject::invokeMethod(qApp, [self, payload] { if (self) self->deliver(payload, nullptr); }, Qt::QueuedConnection);
+                return writeReply(out, cap, "{\"accepted\":true}");
+            }
+            text = ci->second.text;
+            offset = off;
+            tokenNo = tok;
+        }
+        auto flag = std::make_shared<std::atomic<bool>>(false);
+        m_reqFlags[id] = flag;
+        const int dbGen = m_dbGen;
+        const bool assets = m_open.assetSchema > 0, more = verb == "query.more";
+        QPointer<QueryPanel> self(this);
+        m_worker.post([self, id, text, offset, pageSize, tokenNo, dbGen, assets, more, allFields, flag](QueryData &d) {
+            if (!self) return;
+            if (flag->load()) {
+                QMetaObject::invokeMethod(qApp, [self, id] { if (self) self->m_reqFlags.erase(id); }, Qt::QueuedConnection);
+                return;
+            }
+            { std::lock_guard<std::mutex> g(self->m_runMu); self->m_runningId = id; }
+            ResultEnv env;
+            env.requestId = id;
+            env.question = text;
+            env.assetsAttached = assets;
+            env.buildState = d.IsOpen() ? d.BuildState() : std::string();
+            if (env.buildState == "?") env.buildState.clear();
+            auto fb = std::make_shared<Fallback>();
+            QJsonObject res;
+            if (!d.IsOpen()) {
+                Result r;
+                r.kind = Result::Kind::Error;
+                r.message = "No plugin database is open.";
+                res = NonRowsResultJson(r, env);
+                fb->r = r;
+            } else {
+                const int64_t bare = more ? -1 : d.BareFormKey(text);
+                if (bare >= 0) {
+                    RecordView v = d.Record(bare);
+                    if (!v.ok) {
+                        Result r;
+                        r.kind = Result::Kind::Message;
+                        r.message = v.error;
+                        res = ErrorResultJson(env, "not_understood", v.error);
+                        fb->r = r;
+                    } else {
+                        res = TimelineResultJson(v, env, allFields, false);
+                        fb->isRecord = true;
+                        fb->recordKey = bare;
+                    }
+                } else {
+                    Result r = d.Ask(text, {}, offset, pageSize);
+                    fb->r = r;
+                    fb->offset = offset;
+                    if (r.kind == Result::Kind::Rows && r.openKey >= 0 && !more) {   // one record: the record layout
+                        RecordView v = d.Record(r.openKey);
+                        if (v.ok) {
+                            res = TimelineResultJson(v, env, true, true);
+                            fb->isRecord = true;
+                            fb->recordKey = r.openKey;
+                        }
+                    }
+                    if (res.isEmpty()) {
+                        if (r.kind == Result::Kind::Rows)
+                            res = ListResultJson(r, env, offset, pageSize, more, [tokenNo, dbGen](int64_t next) {
+                                return std::to_string(tokenNo) + ":" + std::to_string(dbGen) + ":" + std::to_string(next);
+                            });
+                        else
+                            res = NonRowsResultJson(r, env);
+                    }
+                }
+            }
+            { std::lock_guard<std::mutex> g(self->m_runMu); self->m_runningId.clear(); }
+            const QByteArray payload = ToPayload(res);
+            QMetaObject::invokeMethod(qApp, [self, id, payload, fb, flag] {
+                if (!self) return;
+                self->m_reqFlags.erase(id);
+                if (flag->load()) return;   // cancelled: that id is never answered
+                self->deliver(payload, fb);
+            }, Qt::QueuedConnection);
+        }, true);
+        return writeReply(out, cap, "{\"accepted\":true}");
+    }
+
+    // GUI thread. Hands the payload to the host; with no show_result verb it shows the answer in the panel's own widgets.
+    void deliver(const QByteArray &payload, const std::shared_ptr<Fallback> &fb) {
+        if (testMode()) {
+            m_delivered.push_back(payload);
+            if (m_delivered.size() > 64) m_delivered.erase(m_delivered.begin());
+            m_allDelivered.push_back(payload);
+            if (m_allDelivered.size() > 256) m_allDelivered.erase(m_allDelivered.begin());
+        }
+        if (m_hostShowsResults && m_host.invoke) {
+            char reply[256] = {0};
+            const int rc = m_host.invoke(m_host.host_ctx, "show_result", payload.constData(), reply, int(sizeof reply));
+            if (rc == 0) return;
+            if (rc == 1) m_hostShowsResults = false;   // the host does not know the verb: show results here from now on
+            else return;                                // bad args or other: nothing more to do
+        }
+        ++m_fallbackShown;
+        if (!fb) return;
+        if (fb->isRecord) {
+            showRecord(fb->recordKey, true);
+            ++m_answers;
+        } else {
+            takeResult(fb->r, fb->offset);
+        }
+    }
+    void openSql() {
+        if (m_result.sql.empty() || !m_host.invoke) return;
+        const std::string sql = m_result.sql;
+        const bool both = m_open.assetSchema > 0 && sql.find("a.") != std::string::npos;
+        QJsonObject o;
+        o.insert(QStringLiteral("db"), both ? QStringLiteral("both") : QStringLiteral("plugins"));
+        o.insert(QStringLiteral("sql"), U(sql));
+        o.insert(QStringLiteral("title"), U(m_result.interpreted.empty() ? std::string("Query SQL") : m_result.interpreted));
+        if (both) o.insert(QStringLiteral("assets_alias"), QStringLiteral("a"));
+        const QByteArray js = QJsonDocument(o).toJson(QJsonDocument::Compact);
+        char reply[256] = {0};
+        const int rc = m_host.invoke(m_host.host_ctx, "open_sql", js.constData(), reply, int(sizeof reply));
+        if (rc == 1) {   // no SQL console in this host: show the text
+            QJsonObject t;
+            t.insert(QStringLiteral("title"), o.value(QLatin1String("title")));
+            t.insert(QStringLiteral("text"), U(sql));
+            t.insert(QStringLiteral("lang"), QStringLiteral("sql"));
+            const QByteArray tj = QJsonDocument(t).toJson(QJsonDocument::Compact);
+            m_host.invoke(m_host.host_ctx, "open_text", tj.constData(), reply, int(sizeof reply));
+        }
+    }
+
     // ---- host helpers --------------------------------------------------------------
     QString tr_(const char *key, const char *fallback) const {
         if (!m_host.translate) return QString::fromUtf8(fallback);
@@ -402,9 +785,12 @@ private:
         m_showSql = new QToolButton(resBox);
         name(m_showSql, "skqe.query.show_sql");
         m_showSql->setCheckable(true);
+        m_openSql = new QToolButton(resBox);
+        name(m_openSql, "skqe.query.open_sql");
         resHead->addWidget(m_resultTitle);
         resHead->addWidget(m_resultCount, 1);
         resHead->addWidget(m_showSql);
+        resHead->addWidget(m_openSql);
         resHead->addWidget(m_copyCsv);
         resHead->addWidget(m_moreButton);
         rl->addLayout(resHead);
@@ -564,6 +950,7 @@ private:
         }
         connect(m_showSql, &QToolButton::toggled, this, [this] { renderResult(); });
         connect(m_copyCsv, &QToolButton::clicked, this, &QueryPanel::copyCsv);
+        connect(m_openSql, &QToolButton::clicked, this, &QueryPanel::openSql);
         connect(m_copyForm, &QToolButton::clicked, this, [this] {
             if (m_record.ok && !testMode()) QApplication::clipboard()->setText(U(m_record.form));
         });
@@ -657,6 +1044,8 @@ private:
         m_moreButton->setAccessibleName(tr_("panel.skqe.query.a11y.more", "Show the next rows"));
         m_copyCsv->setText(tr_("panel.skqe.query.result.copy_csv", "Copy CSV"));
         m_copyCsv->setAccessibleName(tr_("panel.skqe.query.a11y.copy_csv", "Copy the result as CSV"));
+        m_openSql->setText(tr_("panel.skqe.query.result.open_sql", "SQL console"));
+        m_openSql->setAccessibleName(tr_("panel.skqe.query.a11y.open_sql", "Open the SQL in a read-only SQL console tab"));
         m_showSql->setText(tr_("panel.skqe.query.result.show_sql", "SQL"));
         m_showSql->setAccessibleName(tr_("panel.skqe.query.a11y.show_sql", "Show the SQL that ran"));
         m_choices->setAccessibleName(tr_("panel.skqe.query.a11y.choices", "What the question could mean"));
@@ -719,6 +1108,7 @@ private:
     void openDatabases() {
         const std::string pdb = S(hostPath("plugins_db")), adb = S(hostPath("assets_db"));
         m_opened = false;
+        ++m_dbGen;   // cursors from the old database are stale
         m_open = OpenResult();
         m_scope.clear();
         renderScope();
@@ -1176,6 +1566,16 @@ private:
     QSplitter *m_hsplit, *m_vsplit;
     std::vector<QWidget *> m_viewParts;
 
+    std::map<std::string, std::shared_ptr<std::atomic<bool>>> m_reqFlags;   // GUI thread: requests queued or running
+    std::mutex m_runMu;
+    std::string m_runningId;                 // guarded by m_runMu
+    std::map<int, CursorInfo> m_cursors;     // GUI thread: query.more cursors by token
+    int m_tokenSeq = 0, m_dbGen = 0, m_fallbackShown = 0;
+    bool m_hostShowsResults = true;
+    std::vector<QByteArray> m_delivered;     // test mode: every payload handed to the host (clearable)
+    std::vector<QByteArray> m_allDelivered;  // test mode: the same, never cleared (last 256)
+    QToolButton *m_openSql = nullptr;
+
     OpenResult m_open;
     bool m_opened = false;
     std::vector<ScopePlugin> m_scope;
@@ -1311,8 +1711,14 @@ SKQE_PANEL_EXPORT int skqe_panel_selftest(const SkqePanelHost *host, void *panel
             return p->lastRecord().key == daggerKey && p->lastRecord().ok;
         }();
         if (!shown) return fail(report, cap, "record.selected TinyPatch.esp:000800 did not show TinyDagger");
+        {   // the results contract: query.run / more / cancel -> show_result JSON (validated), every cell kind and state
+            const QByteArray fx = qgetenv("SKQE_QUERY_FIXTURE_DIR");
+            const std::string e = p->resultsSelfTest(QString::fromLocal8Bit(fx));
+            if (!e.empty()) return fail(report, cap, "results contract: " + e);
+        }
         if (report && cap > 0)
-            std::snprintf(report, cap, "short-id search ok, record view ok (damage chain), FormID lookup ok, cancel ok, commands ok");
+            std::snprintf(report, cap, "short-id search ok, record view ok (damage chain), FormID lookup ok, cancel ok, commands ok, "
+                                       "results contract ok (run/more/cancel, list/timeline/record/error, all kinds and states)");
         return 0;
     } catch (...) {
         return fail(report, cap, "exception in selftest");

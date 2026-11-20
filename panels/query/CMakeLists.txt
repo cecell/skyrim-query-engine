@@ -21,7 +21,7 @@ add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../.. skqe EXCLUDE_FROM_ALL)
 
 find_package(Qt6 6.8 REQUIRED COMPONENTS Widgets)
 
-add_library(skqe_panel_query SHARED query_panel.cpp query_data.cpp query_data.h)
+add_library(skqe_panel_query SHARED query_panel.cpp query_results.cpp query_results.h query_data.cpp query_data.h)
 target_include_directories(skqe_panel_query PRIVATE ${SKQE_PANEL_SDK}/include)
 target_link_libraries(skqe_panel_query PRIVATE skqe Qt6::Widgets)
 target_compile_definitions(skqe_panel_query PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)

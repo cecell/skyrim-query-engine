@@ -515,6 +515,23 @@ int64_t QueryData::KeyOf(const std::string& plugin, const std::string& formid) {
     return (it->second << 24) | id;
 }
 
+int64_t QueryData::BareFormKey(const std::string& text) {
+    const std::string rest = Trim(text);
+    std::string plugin, hex;
+    if (ParsePluginForm(rest, &plugin, &hex)) return KeyOf(plugin, hex);
+    if (rest.size() == 8 && IsHex(rest)) {
+        const uint32_t v = (uint32_t)std::stoul(rest, nullptr, 16);
+        if ((v >> 24) == 0xFE) {
+            auto it = d_->lightIndex.find((v >> 12) & 0xFFF);
+            if (it != d_->lightIndex.end()) return (it->second << 24) | (v & 0xFFF);
+        } else {
+            auto it = d_->modIndex.find(v >> 24);
+            if (it != d_->modIndex.end()) return (it->second << 24) | (v & 0xFFFFFF);
+        }
+    }
+    return -1;
+}
+
 Result QueryData::Ask(const std::string& text, const std::set<int64_t>& excluded, int64_t offset, int64_t pageSize) {
     const auto t0 = std::chrono::steady_clock::now();
     Result r;
@@ -614,6 +631,7 @@ Result QueryData::Ask(const std::string& text, const std::set<int64_t>& excluded
         }
         if (a.kind == K::Info) {
             r.kind = Result::Kind::Message;
+            r.info = true;
             r.message = a.message;
             if (a.countValue >= 0) r.message = Num(a.countValue) + " " + a.unit;
             return done(r);
@@ -815,6 +833,7 @@ Result QueryData::Choose(int index, const std::set<int64_t>& excluded, int64_t p
         r.choices = a.choices;
     } else if (a.kind == K::Error || a.kind == K::Info) {
         r.kind = a.kind == K::Error ? Result::Kind::Error : Result::Kind::Message;
+        r.info = a.kind == K::Info;
         r.message = a.countValue >= 0 ? Num(a.countValue) + " " + a.unit : a.message;
     } else {
         r.kind = Result::Kind::Rows;
