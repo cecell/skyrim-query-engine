@@ -428,23 +428,31 @@ int FindTriangleAt(const Nav& n, V3 p) {
 }
 
 uint32_t Islands(const Nav& n) {
+    // Pieces as the Creation Kit counts them: from the lowest triangle not yet reached, follow the neighbour slots outward
+    // (a slot that names a triangle, not an edge link); each start is one piece. A triangle another one points at but that
+    // does not point back is reached only from that other one. 48 of the 19,269 navmeshes of the masters have several.
     const size_t nt = n.tris.size();
-    if (nt == 0) return 0;
-    std::vector<size_t> parent(nt);
-    for (size_t i = 0; i < nt; ++i) parent[i] = i;
-    std::function<size_t(size_t)> find = [&](size_t x) {
-        while (parent[x] != x) x = parent[x] = parent[parent[x]];
-        return x;
-    };
-    for (size_t t = 0; t < nt; ++t) {
-        for (int e = 0; e < 3; ++e) {
-            if (n.tris[t].Link(e)) continue;
-            const size_t o = n.tris[t].slot[e];
-            if (o < nt) parent[find(t)] = find(o);
+    std::vector<char> seen(nt, 0);
+    uint32_t count = 0;
+    std::vector<size_t> stack;
+    for (size_t s = 0; s < nt; ++s) {
+        if (seen[s]) continue;
+        ++count;
+        seen[s] = 1;
+        stack.assign(1, s);
+        while (!stack.empty()) {
+            const size_t t = stack.back();
+            stack.pop_back();
+            for (int e = 0; e < 3; ++e) {
+                if (n.tris[t].Link(e)) continue;
+                const size_t o = n.tris[t].slot[e];
+                if (o < nt && !seen[o]) {
+                    seen[o] = 1;
+                    stack.push_back(o);
+                }
+            }
         }
     }
-    uint32_t count = 0;
-    for (size_t i = 0; i < nt; ++i) count += find(i) == i ? 1 : 0;
     return count;
 }
 

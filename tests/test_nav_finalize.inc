@@ -444,6 +444,9 @@ void TestFinPortals() {
     // The overrides came with their cells and the master; the report says what happened.
     CHECK(HasRec(out, 0x100) && HasRec(out, 0x101) && HasRec(out, 0x12FB4));
     CHECK(run.f->ed->masters() == std::vector<std::string>{"Skyrim.esm"});
+    // The neighbour finalized next finds everything as finalize leaves it: the plugin does not change.
+    OpResult next = run.f->ed->Apply(Op(R"({"op":"finalize-navmesh","cell":"Skyrim.esm:000101"})"));
+    CHECK(next.ok && Same(run.Out(), out));
     Value rep;
     std::string err;
     CHECK(ParseJson(ResultJson(run.r), &rep, &err) && rep.Find("finalize") && rep.Find("finalize")->Find("navmeshes_changed") &&
@@ -777,6 +780,17 @@ void TestFinIslands() {
     bool warned = false;
     for (const auto& w : run.r.warnings) warned = warned || w.find("more than one connected piece") != std::string::npos;
     CHECK(warned);
+    // Pieces are followed outward from each triangle (a slot that is not mirrored reaches one way only): t1 names t0, t0 names no one.
+    Sky sky2(L"skqeedit_fin16b");
+    Mesh one = CMesh();
+    one.tris[0].n[2] = kNone;
+    Regrid(one);
+    sky2.Master({{0x100, 0, 0, {{0x800, one}}, {}, {}}}, {Nvmi({0x800}, one)});
+    Run run2(sky2, kRunC);
+    Value rep2;
+    ParseJson(ResultJson(run2.r), &rep2, &err);
+    const Value* isl2 = rep2.Find("finalize") ? rep2.Find("finalize")->Find("islands") : nullptr;
+    CHECK(run2.r.ok && isl2 && isl2->Items().size() == 1 && Num(isl2->Items()[0].Find("pieces")) == 2);
 }
 
 // --- the info map and its bounds -------------------------------------------------------------------------------------
@@ -1399,7 +1413,16 @@ void TestFinCorpus() {
     std::sort(cells.begin(), cells.end());
     const wchar_t* full = _wgetenv(L"SKQE_NAV_FINALIZE_CORPUS");
     std::vector<std::pair<std::string, bool>> run;
-    if (full) {
+    const wchar_t* only = _wgetenv(L"SKQE_NAV_FINALIZE_CELLS");  // a file of cells (Owner.esm:XXXXXX, one a line) to run, with the corpus folder
+    if (full && only) {
+        std::ifstream in{std::filesystem::path(only)};
+        std::string line;
+        while (std::getline(in, line)) {
+            while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+            for (const auto& c : cells)
+                if (c.first == line) run.push_back(c);
+        }
+    } else if (full) {
         run = cells;
     } else {
         const char* must[] = {"Skyrim.esm:013A7E", "Skyrim.esm:0580A2", "Skyrim.esm:0152C0", "Skyrim.esm:037CC6", "Skyrim.esm:008FAA", "Skyrim.esm:009656", "Skyrim.esm:009712", "Skyrim.esm:0090E9"};
