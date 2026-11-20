@@ -223,7 +223,7 @@ default): a persistent reference with no reason in the plugin and its masters.
 ## Cycles: `check` and the ops
 
 A form that leads back to itself makes the game recurse or loop: one graph checker over FormID edges, applied to
-leveled lists (`LVLI`, `LVLN`, `LVSP`: an `LVLO` entry naming a list of the same kind), `NPC_` templates (`TPLT`, through
+leveled lists (`LVLI`, `LVLN`, `LVSP`: an `LVLO` entry naming a leveled list of any type: the game's evaluator recurses into all three), `NPC_` templates (`TPLT`, through
 `NPC_` records only), worlds (`WNAM`, where every world in the loop takes its parent's land, LOD or climate: `PNAM`
 bits 0x01, 0x02, 0x10), locations (`PNAM`) and perks (`NNAM`). The graph spans the plugin and its masters (`--data`),
 each form's winning copy as the plugin sees it; iterative, linear in the graph (a 100,000-list chain is checked in
@@ -239,7 +239,8 @@ well under a second).
   crash; a spell list says no crash was found in the game code and the list can never resolve. An entry
   of count 0 is no edge.
 - `check --load-order <plugins.txt> --data <Data>`: the graph spans every active plugin of the order (base masters, `Skyrim.ccc`,
-  the starred lines of `plugins.txt`), the last copy of a form winning; a finding names the plugins whose copies make the
+  the starred lines of `plugins.txt`, every master before the other plugins: `skqe::LoadOrder`, shared with `build-db`, `why` and
+  `list-dependents`), the last copy of a form winning; `--cycles-only` skips the per-plugin checks (seconds); a finding names the plugins whose copies make the
   group; reported for a plugin when its copy wins one of the members. Without it a plugin has its own masters only. Without the masters' files a cycle through a master
   can't be found, and the report says so (`skipped`).
 - Ops: any op that would create a cycle is refused with `cycle` (the message names it; `force` writes it with a

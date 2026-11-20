@@ -565,6 +565,24 @@ bool LoadEditData(const std::wstring& folder, const PatternCatalog* catalog, Edi
 
 // ---- the editor --------------------------------------------------------------
 
+// The base masters' files, shared by every editor while Editor::ShareBaseMasters is on.
+namespace {
+std::mutex g_sharedMutex;
+bool g_shareBase = false;
+std::map<std::wstring, std::unique_ptr<Document>> g_sharedDocs;
+bool IsBaseMasterName(const std::string& name) {
+    std::string l;
+    for (char c : name) l += static_cast<char>(tolower(static_cast<unsigned char>(c)));
+    return l == "skyrim.esm" || l == "update.esm" || l == "dawnguard.esm" || l == "hearthfires.esm" || l == "dragonborn.esm";
+}
+}  // namespace
+
+void Editor::ShareBaseMasters(bool on) {
+    std::lock_guard<std::mutex> lock(g_sharedMutex);
+    g_shareBase = on;
+    if (!on) g_sharedDocs.clear();
+}
+
 struct Editor::Impl {
     Editor& e;
     Document& doc;
@@ -4128,6 +4146,18 @@ struct Editor::Impl {
     Document* DataDocument(const std::string& name) {
         const std::wstring path = DataPath(name);
         if (path.empty()) return nullptr;
+        if (IsBaseMasterName(name)) {
+            std::lock_guard<std::mutex> lock(g_sharedMutex);
+            if (g_shareBase) {
+                if (auto it = g_sharedDocs.find(path); it != g_sharedDocs.end()) return it->second.get();
+                std::string why;
+                auto opened = Document::Open(path, &why);
+                if (!opened) return nullptr;
+                Document* d = opened.get();
+                g_sharedDocs[path] = std::move(opened);
+                return d;
+            }
+        }
         if (auto it = e.sources_.find(path); it != e.sources_.end()) return it->second.get();
         std::string why;
         auto opened = Document::Open(path, &why);

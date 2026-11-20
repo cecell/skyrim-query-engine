@@ -254,10 +254,26 @@ private:
     std::chrono::steady_clock::time_point t0_;
 };
 
+// The lines of a text file (a trailing space, CR and LF dropped; a UTF-8 BOM skipped). False when it can't be opened.
+bool ReadLines(const std::wstring& path, std::vector<std::string>* lines) {
+    FILE* fp = nullptr;
+    if (_wfopen_s(&fp, path.c_str(), L"rb") != 0 || !fp) return false;
+    char buf[1024];
+    while (fgets(buf, sizeof(buf), fp)) {
+        std::string s(buf);
+        while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' ')) s.pop_back();
+        if (s.size() >= 3 && static_cast<uint8_t>(s[0]) == 0xEF) s.erase(0, 3);  // BOM
+        lines->push_back(s);
+    }
+    fclose(fp);
+    return true;
+}
+
 // The load order: names only, in order. `present`, when given, replaces the
 // listing of the Data folder (build-assets: an MO2 virtual Data).
 std::vector<std::string> ResolveLoadOrder(const BuildOptions& opt, const std::wstring& data, std::string* error,
-                                          const std::vector<std::string>* present = nullptr) {
+                                          const std::vector<std::string>* present = nullptr,
+                                          std::vector<std::string>* missing = nullptr) {
     if (!opt.plugins.empty()) return opt.plugins;
 
     std::vector<std::string> inData;  // every plugin file in the Data folder
@@ -284,38 +300,25 @@ std::vector<std::string> ResolveLoadOrder(const BuildOptions& opt, const std::ws
     std::unordered_map<std::string, bool> seen;
     auto add = [&](const std::string& name) {
         auto it = byLower.find(Lower(name));
-        if (it == byLower.end() || seen[it->first]) return;
+        if (it == byLower.end()) {
+            if (missing && !name.empty()) missing->push_back(name);  // listed (base master, Skyrim.ccc, starred line), no file
+            return;
+        }
+        if (seen[it->first]) return;
         seen[it->first] = true;
         order.push_back(it->second);
     };
     // The game loads these first, without being listed: the base masters,
     // then Creation Club content in Skyrim.ccc order.
     for (const char* n : {"Skyrim.esm", "Update.esm", "Dawnguard.esm", "HearthFires.esm", "Dragonborn.esm"}) add(n);
-    auto readLines = [](const std::wstring& path, std::vector<std::string>* lines) {
-        FILE* fp = nullptr;
-        if (_wfopen_s(&fp, path.c_str(), L"rb") != 0 || !fp) return false;
-        char buf[1024];
-        while (fgets(buf, sizeof(buf), fp)) {
-            std::string s(buf);
-            while (!s.empty() && (s.back() == '\n' || s.back() == '\r' || s.back() == ' ')) s.pop_back();
-            if (s.size() >= 3 && static_cast<uint8_t>(s[0]) == 0xEF) s.erase(0, 3);  // BOM
-            lines->push_back(s);
-        }
-        fclose(fp);
-        return true;
-    };
     std::vector<std::string> ccc;
-    readLines(data + L"..\\Skyrim.ccc", &ccc);
+    ReadLines(data + L"..\\Skyrim.ccc", &ccc);
     for (const auto& n : ccc) add(n);
 
     if (!opt.loadOrderFile.empty()) {
-        std::vector<std::string> lines;
-        if (!readLines(opt.loadOrderFile, &lines)) {
-            *error = "cannot read " + Utf8(opt.loadOrderFile);
-            return {};
-        }
-        for (const auto& l : lines)
-            if (!l.empty() && l[0] == '*') add(l.substr(1));  // '*' = active
+        std::vector<std::string> active;
+        if (!ReadPluginsTxt(opt.loadOrderFile, &active, error)) return {};
+        for (const auto& n : active) add(n);
     } else {
         std::vector<std::string> rest = inData;
         std::sort(rest.begin(), rest.end(), [](const std::string& a, const std::string& b) { return Lower(a) < Lower(b); });
@@ -2910,8 +2913,20 @@ std::vector<std::pair<std::string, std::string>> AvailableModules() { return Sch
 
 void BuildSchemaForRebuild(const PatternCatalog& catalog, Schema* schema) { schema->Build(catalog, UsableName); }
 
+bool ReadPluginsTxt(const std::wstring& path, std::vector<std::string>* active, std::string* error) {
+    std::vector<std::string> lines;
+    if (!ReadLines(path, &lines)) {
+        *error = "cannot read " + Utf8(path);
+        return false;
+    }
+    active->clear();
+    for (const auto& l : lines)
+        if (!l.empty() && l[0] == '*') active->push_back(l.substr(1));  // '*' = active (the SSE format); a line without it is not
+    return true;
+}
+
 std::vector<std::string> LoadOrder(const BuildOptions& opt, const std::vector<std::pair<std::string, std::wstring>>* present,
-                                   std::string* error) {
+                                   std::string* error, std::vector<std::string>* missing) {
     const std::wstring data = WithSlash(opt.data);
     std::vector<std::string> names;
     std::unordered_map<std::string, std::wstring> pathOf;  // lower name -> file
@@ -2921,7 +2936,7 @@ std::vector<std::string> LoadOrder(const BuildOptions& opt, const std::vector<st
             pathOf[Lower(p.first)] = p.second;
         }
     }
-    std::vector<std::string> order = ResolveLoadOrder(opt, data, error, present ? &names : nullptr);
+    std::vector<std::string> order = ResolveLoadOrder(opt, data, error, present ? &names : nullptr, missing);
     // As build-db: masters (ESM flag, from the header) load first.
     std::vector<PluginInfo> all;
     std::set<std::string> seen;

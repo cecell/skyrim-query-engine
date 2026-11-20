@@ -12,6 +12,7 @@
 #include <sstream>
 #include <unordered_set>
 
+#include "db_build.h"
 #include "edit/record_body.h"
 
 namespace skqe::edit {
@@ -170,13 +171,13 @@ std::vector<uint32_t> ShortestCycle(uint32_t node, const CycleSuccessors& next) 
 
 const std::vector<CycleKind>& CycleKinds() {
     static const std::vector<CycleKind> kinds = {
-        {"LVLI", "LEVELED_CYCLE", "X-LVLI-CYCLE", "LVLO", "leveled lists", "leveled list"},
-        {"LVLN", "LEVELED_CYCLE", "X-LVLN-CYCLE", "LVLO", "leveled lists", "leveled list"},
-        {"LVSP", "LEVELED_CYCLE", "X-LVSP-CYCLE", "LVLO", "leveled lists", "leveled list"},
-        {"NPC_", "TEMPLATE_CYCLE", "X-NPC_-TPLT-CYCLE", "TPLT", "NPC_ templates", "NPC_ template chain"},
-        {"WRLD", "WORLD_PARENT_CYCLE", "X-WRLD-WNAM-CYCLE", "WNAM", "world parents", "world parent chain"},
-        {"LCTN", "LOCATION_PARENT_CYCLE", "X-LCTN-PNAM-CYCLE", "PNAM", "location parents", "location parent chain"},
-        {"PERK", "PERK_CHAIN_CYCLE", "X-PERK-NNAM-CYCLE", "NNAM", "perk chains", "perk next-perk chain"},
+        {"LVLI", "LVLI", "LEVELED_CYCLE", "X-LVLI-CYCLE", "LVLO", "leveled lists", "leveled list"},
+        {"LVLN", "LVLI", "LEVELED_CYCLE", "X-LVLN-CYCLE", "LVLO", "leveled lists", "leveled list"},
+        {"LVSP", "LVLI", "LEVELED_CYCLE", "X-LVSP-CYCLE", "LVLO", "leveled lists", "leveled list"},
+        {"NPC_", "NPC_", "TEMPLATE_CYCLE", "X-NPC_-TPLT-CYCLE", "TPLT", "NPC_ templates", "NPC_ template chain"},
+        {"WRLD", "WRLD", "WORLD_PARENT_CYCLE", "X-WRLD-WNAM-CYCLE", "WNAM", "world parents", "world parent chain"},
+        {"LCTN", "LCTN", "LOCATION_PARENT_CYCLE", "X-LCTN-PNAM-CYCLE", "PNAM", "location parents", "location parent chain"},
+        {"PERK", "PERK", "PERK_CHAIN_CYCLE", "X-PERK-NNAM-CYCLE", "NNAM", "perk chains", "perk next-perk chain"},
     };
     return kinds;
 }
@@ -185,6 +186,19 @@ const CycleKind* CycleKindOf(const std::string& recordType) {
     for (const CycleKind& k : CycleKinds())
         if (recordType == k.type) return &k;
     return nullptr;
+}
+
+std::vector<const CycleKind*> CycleFamilies() {
+    std::vector<const CycleKind*> out;
+    for (const CycleKind& k : CycleKinds())
+        if (std::strcmp(k.type, k.family) == 0) out.push_back(&k);
+    return out;
+}
+
+const CycleKind& FamilyOf(const CycleKind& kind) {
+    for (const CycleKind& k : CycleKinds())
+        if (std::strcmp(k.type, kind.family) == 0) return k;
+    return kind;
 }
 
 std::vector<std::string> CycleRuleIds() {
@@ -243,7 +257,7 @@ void CycleGraph::Successors(const CycleKind& kind, uint16_t mask, uint32_t id, s
     int state = 0;
     const Editor::SeenList* form = Lookup(id, &state);
     if (!form || (form->flags & 0x20)) return;  // a deleted record holds no entries
-    if (std::strcmp(kind.type, "WRLD") == 0 && !(form->useParent & mask)) return;
+    if (std::strcmp(kind.family, "WRLD") == 0 && !(form->useParent & mask)) return;
     for (uint32_t raw : form->entries) {
         const uint32_t to = Norm(raw);
         int ts = 0;
@@ -252,7 +266,8 @@ void CycleGraph::Successors(const CycleKind& kind, uint16_t mask, uint32_t id, s
             unreadable_.insert(to);
             continue;
         }
-        if (!t || t->type != kind.type) continue;
+        const CycleKind* tk = t ? CycleKindOf(t->type) : nullptr;
+        if (!tk || std::strcmp(tk->family, kind.family) != 0) continue;
         out->push_back(to);
     }
 }
@@ -290,12 +305,14 @@ bool CycleGraph::Certain(const CycleKind& kind, const std::vector<uint32_t>& mem
     return true;
 }
 
-std::vector<CycleGroup> CycleGraph::Groups(const CycleKind& kind, const std::vector<uint32_t>& starts,
-                                           const std::function<bool(const std::vector<uint32_t>&)>& keep) {
+std::vector<CycleGroup> CycleGraph::Groups(const CycleKind& kindIn, const std::vector<uint32_t>& starts,
+                                           const std::function<bool(const std::vector<uint32_t>&)>& keep,
+                                           const std::function<bool(uint32_t)>& prefer) {
+    const CycleKind& kind = FamilyOf(kindIn);
     std::vector<CycleGroup> out;
     std::map<std::vector<uint32_t>, size_t> index;  // sorted members -> place in out (a world group found under two bits)
     std::vector<uint16_t> pass = {0};
-    if (std::strcmp(kind.type, "WRLD") == 0) pass.assign(std::begin(kWorldWalkBits), std::end(kWorldWalkBits));
+    if (std::strcmp(kind.family, "WRLD") == 0) pass.assign(std::begin(kWorldWalkBits), std::end(kWorldWalkBits));
     for (uint16_t mask : pass) {
         for (auto& members : CyclicComponents(starts, Edges(kind, mask))) {
             if (keep && !keep(members)) continue;
@@ -316,18 +333,44 @@ std::vector<CycleGroup> CycleGraph::Groups(const CycleKind& kind, const std::vec
     }
     for (CycleGroup& g : out) {
         g.certain = Certain(kind, g.members);
-        // The example: a shortest cycle through the entry, inside the group.
-        const std::unordered_set<uint32_t> in(g.members.begin(), g.members.end());
-        const CycleSuccessors all = Edges(kind, g.mask ? static_cast<uint16_t>(g.mask & (~g.mask + 1)) : 0);
-        g.example = ShortestCycle(g.members.front(), [&](uint32_t n, std::vector<uint32_t>* o) {
-            std::vector<uint32_t> succ;
-            all(n, &succ);
-            for (uint32_t s : succ)
-                if (in.count(s)) o->push_back(s);
-        });
-        if (g.example.empty()) g.example = {g.members.front()};
+        uint32_t start = g.members.front();
+        if (prefer) {
+            for (uint32_t m : g.members)
+                if (prefer(m)) {
+                    start = m;
+                    break;
+                }
+        }
+        g.example = ExampleThrough(kind, g, start);
     }
     return out;
+}
+
+std::vector<uint32_t> CycleGraph::ExampleThrough(const CycleKind& kindIn, const CycleGroup& g, uint32_t start) {
+    const CycleKind& kind = FamilyOf(kindIn);
+    const std::unordered_set<uint32_t> in(g.members.begin(), g.members.end());
+    const CycleSuccessors all = Edges(kind, g.mask ? static_cast<uint16_t>(g.mask & (~g.mask + 1)) : 0);
+    std::vector<uint32_t> example = ShortestCycle(start, [&](uint32_t n, std::vector<uint32_t>* o) {
+        std::vector<uint32_t> succ;
+        all(n, &succ);
+        for (uint32_t s : succ)
+            if (in.count(s)) o->push_back(s);
+    });
+    if (example.empty()) example = {start};
+    return example;
+}
+
+const CycleKind& CycleGraph::ReportKind(const std::vector<uint32_t>& members) {
+    const CycleKind* first = nullptr;
+    for (uint32_t m : members) {
+        int st = 0;
+        const Editor::SeenList* f = Lookup(Norm(m), &st);
+        const CycleKind* k = f ? CycleKindOf(f->type) : nullptr;
+        if (!k) continue;
+        if (!first) first = k;
+        if (std::strcmp(k->type, "LVSP") != 0) return *k;
+    }
+    return first ? *first : CycleKinds().front();
 }
 
 std::string CycleGraph::Chain(const std::vector<uint32_t>& c, size_t limit) {
@@ -409,54 +452,22 @@ std::vector<CycleGroup> CycleWalker::OwnGroups(const CycleKind& kind, const std:
             if (f && f->own) return true;
         }
         return false;
+    }, [&](uint32_t m) {
+        const Editor::SeenList* f = Form(m);
+        return f && f->own;
     });
 }
 
 // --- the load order -----------------------------------------------------------------------------------------------------
 
 bool LoadOrderGraph::ReadOrder(const std::wstring& pluginsTxt, const std::wstring& dir, std::vector<std::string>* names, std::string* error) {
-    names->clear();
-    std::ifstream in(pluginsTxt, std::ios::binary);
-    if (!in) {
-        *error = "cannot read the load order file";
-        return false;
-    }
-    std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    if (text.size() >= 3 && static_cast<uint8_t>(text[0]) == 0xEF && static_cast<uint8_t>(text[1]) == 0xBB && static_cast<uint8_t>(text[2]) == 0xBF) text.erase(0, 3);
-    std::vector<std::pair<std::string, bool>> lines;  // name, starred
-    bool anyStar = false;
-    std::istringstream ls(text);
-    std::string line;
-    while (std::getline(ls, line)) {
-        while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t')) line.pop_back();
-        const size_t s = line.find_first_not_of(" \t");
-        if (s == std::string::npos || line[s] == '#') continue;
-        line.erase(0, s);
-        const bool star = line[0] == '*';
-        if (star) line.erase(0, 1);
-        anyStar = anyStar || star;
-        if (!line.empty()) lines.emplace_back(line, star);
-    }
-    std::set<std::string> seen;
-    auto add = [&](const std::string& n) {
-        if (seen.insert(Lower(n)).second) names->push_back(n);
-    };
-    for (const char* b : {"Skyrim.esm", "Update.esm", "Dawnguard.esm", "HearthFires.esm", "Dragonborn.esm"}) add(b);
-    {
-        std::error_code ec;
-        std::filesystem::path data = std::filesystem::absolute(std::filesystem::path(dir), ec);
-        while (!data.has_filename() && data.has_relative_path()) data = data.parent_path();
-        const std::filesystem::path ccc = data.parent_path() / L"Skyrim.ccc";
-        std::ifstream cc(ccc, std::ios::binary);
-        std::string l;
-        while (cc && std::getline(cc, l)) {
-            while (!l.empty() && (l.back() == '\r' || l.back() == ' ')) l.pop_back();
-            if (!l.empty() && l[0] != '#') add(l);
-        }
-    }
-    for (const auto& [n, star] : lines)
-        if (star || !anyStar) add(n);
-    return true;
+    // build-db's load order (db_build.h): base masters, Skyrim.ccc, the starred plugins.txt lines, masters first.
+    BuildOptions o;
+    o.data = dir;
+    o.loadOrderFile = pluginsTxt;
+    error->clear();
+    *names = LoadOrder(o, nullptr, error);
+    return error->empty();
 }
 
 namespace {
@@ -515,7 +526,7 @@ std::unique_ptr<LoadOrderGraph> LoadOrderGraph::Build(const std::vector<std::str
             for (int i = 0; i < 4; ++i) label[i] = static_cast<char>(l >> (8 * i));
             const CycleKind* kind = CycleKindOf(label);
             if (!kind) continue;
-            const size_t ki = static_cast<size_t>(kind - &kinds[0]);
+            const size_t ki = static_cast<size_t>(&FamilyOf(*kind) - &kinds[0]);
             for (const auto& rec : top->children) {
                 if (rec->isGroup) continue;
                 CycleFields cf;
@@ -551,6 +562,16 @@ std::unique_ptr<LoadOrderGraph> LoadOrderGraph::Build(const std::vector<std::str
     return g;
 }
 
+uint32_t LoadOrderGraph::FirstOf(const CycleGroup& g, const std::string& plugin) {
+    const std::string low = Lower(plugin);
+    for (uint32_t m : g.members) {
+        int st = 0;
+        const Editor::SeenList* f = Lookup(m, &st);
+        if (f && Lower(f->plugin) == low) return m;
+    }
+    return g.members.front();
+}
+
 bool LoadOrderGraph::Has(const std::string& plugin) const {
     return std::find(pluginLower_.begin(), pluginLower_.end(), Lower(plugin)) != pluginLower_.end();
 }
@@ -568,6 +589,7 @@ std::vector<std::pair<size_t, const CycleGroup*>> LoadOrderGraph::GroupsOf(const
     const std::string low = Lower(plugin);
     std::vector<std::pair<size_t, const CycleGroup*>> out;
     for (size_t k = 0; k < kinds.size(); ++k) {
+        if (std::strcmp(kinds[k].type, kinds[k].family) != 0) continue;
         if (!groupsDone_[k]) {
             groups_[k] = Groups(kinds[k], order_[k], nullptr);
             for (CycleGroup& g : groups_[k]) {

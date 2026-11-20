@@ -165,6 +165,46 @@ Header ReadHeader(const Document& doc) {
     return h;
 }
 
+// Whether the cycle rule of `kind` is selected (check --rule); with the validation layer off every one is.
+bool CycleKindSelected(const CycleKind& kind, const CheckOptions& opt) {
+    if (!opt.validation.rules) return true;
+    const ValidationRule* r = opt.validation.rules->Find(kind.rule);
+    return !r || RuleSelected(*r, opt.validation);
+}
+
+}  // namespace
+
+// The cycle findings of one plugin in a load order: a group is reported when this plugin's copy wins one of its members; the
+// example cycle starts at such a member.
+void LoadOrderCycleFindings(LoadOrderGraph& graph, const std::string& plugin, const CheckOptions& opt, std::vector<Finding>* out) {
+    for (auto& [k, g] : graph.GroupsOf(plugin)) {
+        CycleGroup mine = *g;
+        mine.example = graph.ExampleThrough(CycleKinds()[k], mine, graph.FirstOf(mine, plugin));
+        const CycleKind& kind = graph.ReportKind(mine.members);
+        if (!CycleKindSelected(kind, opt)) continue;
+        std::string plugins;
+        for (const std::string& p : g->plugins) plugins += (plugins.empty() ? "" : ", ") + p;
+        Finding f{"error", kind.code, graph.Key(mine.example.front()), kind.type, kind.field,
+                  graph.Describe(kind, mine, "seen in the load order; the plugins whose copies make it: " + plugins),
+                  CycleGameText(kind, g->certain, g->mask), "", "", kind.rule};
+        out->push_back(std::move(f));
+    }
+}
+
+CheckReport CycleOnlyReport(const std::string& plugin, const CheckOptions& opt) {
+    CheckReport rep;
+    rep.plugin = plugin;
+    rep.opened = true;
+    if (!opt.loadOrder || !opt.loadOrder->Has(plugin)) {
+        rep.skipped.push_back("cycles: " + plugin + " is not in the load order");
+        return rep;
+    }
+    LoadOrderCycleFindings(*opt.loadOrder, plugin, opt, &rep.findings);
+    return rep;
+}
+
+namespace {
+
 struct Checker {
     Document& doc;
     Editor& ed;
@@ -586,39 +626,35 @@ struct Checker {
     // a structural error: the game crashes or freezes on it. The rule of a kind (X-LVLI-CYCLE, ...) is selected by --rule
     // like the other code rules.
     void CycleChecks(const std::vector<RecordAt>& recs) {
-        const auto selected = [&](const CycleKind& kind) {
-            if (!opt.validation.rules) return true;
-            const ValidationRule* r = opt.validation.rules->Find(kind.rule);
-            return !r || RuleSelected(*r, opt.validation);
-        };
-        auto finding = [&](CycleGraph& graph, const CycleKind& kind, const CycleGroup& g, const std::string& suffix) {
-            rep.findings.push_back(Make("error", kind.code, graph.Key(g.members.front()), kind.type, kind.field,
-                                        graph.Describe(kind, g, suffix), CycleGameText(kind, g.certain, g.mask), ""));
-            rep.findings.back().rule = kind.rule;
-        };
+        const auto selected = [&](const CycleKind& kind) { return CycleKindSelected(kind, opt); };
         if (opt.loadOrder) {
             if (opt.loadOrder->Has(doc.name())) {
-                for (auto& [k, g] : opt.loadOrder->GroupsOf(doc.name())) {
-                    const CycleKind& kind = CycleKinds()[k];
-                    if (!selected(kind)) continue;
-                    std::string plugins;
-                    for (const std::string& p : g->plugins) plugins += (plugins.empty() ? "" : ", ") + p;
-                    finding(*opt.loadOrder, kind, *g, "seen in the load order; the plugins whose copies make it: " + plugins);
-                }
+                LoadOrderCycleFindings(*opt.loadOrder, doc.name(), opt, &rep.findings);
                 return;
             }
             rep.skipped.push_back("cycles: " + doc.name() + " is not in the load order: judged with its masters only");
         }
         std::map<std::string, uint64_t> notFollowed;  // label -> forms
-        for (const CycleKind& kind : CycleKinds()) {
-            if (!selected(kind)) continue;
+        for (const CycleKind* family : CycleFamilies()) {
+            bool any = false;
+            for (const CycleKind& k : CycleKinds()) any = any || (std::strcmp(k.family, family->type) == 0 && selected(k));
+            if (!any) continue;
             std::vector<uint32_t> starts;
             CycleWalker walker(ed);
-            for (const RecordAt& r : recs)
-                if (SigText(r.node->sig()) == kind.type) starts.push_back(walker.Norm(r.node->formId()));
+            for (const RecordAt& r : recs) {
+                const CycleKind* k = CycleKindOf(SigText(r.node->sig()));
+                if (k && std::strcmp(k->family, family->type) == 0) starts.push_back(walker.Norm(r.node->formId()));
+            }
             if (starts.empty()) continue;
-            for (const CycleGroup& g : walker.OwnGroups(kind, starts)) finding(walker, kind, g, "seen from this plugin and its masters");
-            if (walker.notFollowed()) notFollowed[kind.label] += walker.notFollowed();
+            for (const CycleGroup& g : walker.OwnGroups(*family, starts)) {
+                const CycleKind& kind = walker.ReportKind(g.members);
+                if (!selected(kind)) continue;
+                rep.findings.push_back(Make("error", kind.code, walker.Key(g.example.front()), kind.type, kind.field,
+                                            walker.Describe(kind, g, "seen from this plugin and its masters"),
+                                            CycleGameText(kind, g.certain, g.mask), ""));
+                rep.findings.back().rule = kind.rule;
+            }
+            if (walker.notFollowed()) notFollowed[family->label] += walker.notFollowed();
         }
         if (!dir.empty()) {
             for (const auto& [label, n] : notFollowed)

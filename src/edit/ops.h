@@ -189,6 +189,9 @@ public:
     // The record types read from masters for COED owners are kept for the run (every editor); a caller that
     // rewrites a plugin file itself drops them with this (a Save does it on its own).
     static void ForgetFileTypes();
+    // Keep the five base masters' files open across editors, for a run that checks many plugins (check): each is read
+    // once instead of once per plugin. Off by default; not for runs that write.
+    static void ShareBaseMasters(bool on);
     // The string table files Save would write for `path` (empty: none).
     std::vector<std::wstring> TableOutputs(const std::wstring& path) const;
 

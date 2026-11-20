@@ -13,6 +13,7 @@
 #include <thread>
 #include <vector>
 
+#include "db_build.h"
 #include "edit/check.h"
 #include "edit/cycles.h"
 #include "edit/ops.h"
@@ -818,42 +819,35 @@ bool RunOne(const std::wstring& plugin, const std::vector<skqe::Value>& ops, con
 // order lists that are not in --data go to missing, ones that don't open to unreadable (with why).
 bool FindDependents(const OutputArgs& o, const std::string& target, std::vector<std::wstring>* out, std::vector<std::string>* missing,
                     std::vector<std::string>* unreadable, std::string* error) {
-    // The full load order, as the game (and skqe build-db) builds it: the five base masters, the Creation Club
-    // plugins in Skyrim.ccc (beside the Data folder) order, then plugins.txt. The base masters and Creation Club
-    // plugins that are not in --data are passed by silently (an install need not have them all); a plugins.txt line
-    // without its file is reported missing.
-    std::vector<std::string> listed;
-    if (!skqe::edit::ReadLoadOrder(o.loadOrder, &listed, error)) return false;
-    std::vector<std::pair<std::string, bool>> names;  // name, listed in plugins.txt
-    for (const char* b : {"Skyrim.esm", "Update.esm", "Dawnguard.esm", "HearthFires.esm", "Dragonborn.esm"}) names.emplace_back(b, false);
-    {
-        std::error_code ec;
-        // "Data\" or "Data/" ends in an empty name: drop it, so the folder's parent is the game folder.
-        std::filesystem::path dataFolder = std::filesystem::absolute(std::filesystem::path(o.data), ec);
-        while (!dataFolder.has_filename() && dataFolder.has_relative_path()) dataFolder = dataFolder.parent_path();
-        std::filesystem::path ccc = dataFolder.parent_path() / L"Skyrim.ccc";
-        std::vector<std::string> cc;
-        std::string ignored;
-        if (std::filesystem::exists(ccc, ec) && skqe::edit::ReadLoadOrder(ccc.wstring(), &cc, &ignored))
-            for (const auto& n : cc) names.emplace_back(n, false);
+    // The full load order, as the game (and skqe build-db) builds it: skqe::LoadOrder (db_build.h), the one shared
+    // function: the five base masters, Skyrim.ccc, the starred plugins.txt lines, every master before the others. Only
+    // plugins with a file in --data are in it; a starred line without its file is reported missing.
+    std::vector<std::string> active;
+    if (!skqe::ReadPluginsTxt(o.loadOrder, &active, error)) return false;
+    skqe::BuildOptions bo;
+    bo.data = o.data;
+    bo.loadOrderFile = o.loadOrder;
+    std::string orderError;
+    const std::vector<std::string> ordered = skqe::LoadOrder(bo, nullptr, &orderError);
+    if (!orderError.empty()) {
+        *error = orderError;
+        return false;
     }
-    for (const auto& n : listed) names.emplace_back(n, true);
-    std::set<std::string> seen;
-    std::string low = target;
-    for (auto& c : low) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
-    for (const auto& [n, inPluginsTxt] : names) {
-        std::string ln = n;
-        for (auto& c : ln) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
-        if (ln == low || !seen.insert(ln).second) continue;
+    auto lowerOf = [](std::string n) {
+        for (auto& c : n) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+        return n;
+    };
+    std::set<std::string> inOrder;
+    for (const auto& n : ordered) inOrder.insert(lowerOf(n));
+    for (const auto& n : active)
+        if (!inOrder.count(lowerOf(n))) missing->push_back(n);
+    const std::string low = lowerOf(target);
+    for (const auto& n : ordered) {
+        if (lowerOf(n) == low) continue;
         int k = MultiByteToWideChar(CP_UTF8, 0, n.c_str(), -1, nullptr, 0);
         std::wstring w(static_cast<size_t>(k > 0 ? k - 1 : 0), L'\0');
         MultiByteToWideChar(CP_UTF8, 0, n.c_str(), -1, w.data(), k);
         std::filesystem::path path = std::filesystem::path(o.data) / w;
-        std::error_code ec;
-        if (!std::filesystem::exists(path, ec)) {
-            if (inPluginsTxt) missing->push_back(n);
-            continue;
-        }
         std::string err;
         auto doc = Document::Open(path.wstring(), &err);
         if (!doc) {
@@ -1855,6 +1849,7 @@ int CmdRules(const std::vector<std::wstring>& args) {
 int CmdCheck(const std::vector<std::wstring>& args) {
     std::vector<std::wstring> files;
     std::wstring csvPath, out, loadOrderPath;
+    bool cyclesOnly = false;
     CheckOptions copt;
     bool json = false, summary = false, fix = false, overwrite = false, dryRun = false, validate = true, strict = false;
     std::set<std::string> codes;
@@ -1872,6 +1867,7 @@ int CmdCheck(const std::vector<std::wstring>& args) {
         const std::wstring& a = args[i];
         if (a == L"--data" && i + 1 < args.size()) copt.data = args[++i];
         else if (a == L"--load-order" && i + 1 < args.size()) loadOrderPath = args[++i];
+        else if (a == L"--cycles-only") cyclesOnly = true;
         else if (a == L"--no-validation") validate = false;
         else if (a == L"--strict") strict = true;
         else if (a == L"--validation" && i + 1 < args.size()) {
@@ -1977,6 +1973,10 @@ int CmdCheck(const std::vector<std::wstring>& args) {
             }
         }
     }
+    if (cyclesOnly && loadOrderPath.empty()) {
+        fprintf(stderr, "--cycles-only needs --load-order (and --data): the graph is built once for the whole order\n");
+        return 2;
+    }
     // --load-order: the cycles are judged across every active plugin of the order (the last copy of a form wins).
     std::unique_ptr<skqe::edit::LoadOrderGraph> orderGraph;
     if (!loadOrderPath.empty()) {
@@ -2014,8 +2014,9 @@ int CmdCheck(const std::vector<std::wstring>& args) {
     std::map<std::string, std::string> severityOf;
     size_t plugins = 0, clean = 0, withErrors = 0;
     bool anyError = false;
+    if (files.size() > 1) skqe::edit::Editor::ShareBaseMasters(true);  // each base master read once, not once per plugin
     for (const auto& file : files) {
-        CheckReport rep = CheckFile(file, data, copt);
+        CheckReport rep = cyclesOnly ? CycleOnlyReport(Narrow(fs::path(file).filename().wstring()), copt) : CheckFile(file, data, copt);
         ++plugins;
         bool err1 = false;
         std::set<std::string> seen;
@@ -2299,9 +2300,12 @@ was not asked to change as it was.
       --no-validation: off. --rule ID,PREFIX*,..: only those rules (a rule
       below the severity filter, or not checked, is said on stderr). A bad row
       of the rule file is skipped and named; the other rules run.
+      --cycles-only (with --load-order): build the graph once for the whole order
+      and report only the cycles, with none of the per-plugin checks (seconds
+      for the whole order instead of the time of every plugin's own checks).
       --load-order <plugins.txt> (with --data): the cycles are judged across the
-      whole load order (the five base masters, Skyrim.ccc, the active lines of
-      plugins.txt) with the last copy of every form winning, so a loop that
+      whole load order (as skqe build-db has it: the five base masters, Skyrim.ccc, the starred lines of
+      plugins.txt, every master before the other plugins) with the last copy of every form winning, so a loop that
       closes through plugins that are not masters of one another is found; each
       finding names the plugins whose copies make it. Without it a plugin is
       judged with its own masters only. With --load-order and no plugin named,

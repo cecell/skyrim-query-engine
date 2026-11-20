@@ -60,6 +60,12 @@ struct CheckReport {
     ValidationStats validation;
 };
 
+// Only the cycle findings of `plugin` (by file name) in the load order opt.loadOrder: no file is read. For check
+// --cycles-only: the graph was built once for the whole order.
+CheckReport CycleOnlyReport(const std::string& plugin, const CheckOptions& opt);
+// The cycle findings of one plugin of the load order, appended to *out.
+void LoadOrderCycleFindings(LoadOrderGraph& graph, const std::string& plugin, const CheckOptions& opt, std::vector<Finding>* out);
+
 // Every check on a file. Never writes.
 CheckReport CheckFile(const std::wstring& path, const EditData& data, const CheckOptions& opt);
 // Every check on bytes (for tests). `dir` is the masters' folder ("" skips the master file checks).

@@ -671,6 +671,10 @@ void TestCycleLoadOrder() {
     // A plugin whose copies are not in the loop is not blamed; an inactive plugin (no star) is not in the order.
     CHECK(RunMenu(L"check " + q(temp / L"P3.esp") + data + L" --load-order " + q(temp / L"plugins.txt"), "").code == 0);
     CHECK(RunMenu(L"check " + q(temp / L"P1.esp") + data + L" --load-order " + q(temp / L"plugins_p2_off.txt"), "").code == 0);
+    // No star on any line: no plugin is active (the SSE format), whatever the lines list: P1 is judged alone.
+    WriteText(temp / L"plugins_nostar.txt", "M.esm\nP1.esp\nP2.esp\n");
+    MenuRun nostar = RunMenu(L"check " + q(temp / L"P1.esp") + data + L" --load-order " + q(temp / L"plugins_nostar.txt"), "");
+    CHECK(nostar.code == 0 && !Mentions(nostar.out, "LEVELED_CYCLE"));
     // No plugin named: every plugin of the order is checked.
     MenuRun all = RunMenu(L"check" + data + L" --load-order " + q(temp / L"plugins.txt"), "");
     CHECK(all.code == 1 && Mentions(all.out, "LEVELED_CYCLE") && Mentions(all.out, "P3.esp"));
@@ -703,7 +707,8 @@ void TestCycleExampleOwn() {
 void TestCycleCrossKindOp() {
     Bytes groups = Join({TopOf("LVLI", {{0x01000800, CycList("I", {{0x01000801, 1}})}}), TopOf("LVLN", {{0x01000801, CycList("N", {})}})});
     Fixture f(PluginWith(0, 0x905, groups));
-    OpResult r = f.ed->Apply(Op(R"({"op":"add-sub","form":"Test.esp:000801","sig":"LVLO","value":{"level":1,"reference":"Test.esp:000800","count":1}})"));
+    // An LVLN entry naming an LVLI (the types table refuses it by name; raw bytes put it there).
+    OpResult r = f.ed->Apply(Op(R"({"op":"add-sub","form":"Test.esp:000801","sig":"LVLO","raw":"010000000008000101000000"})"));
     CHECK(!r.ok && r.code == "cycle");
 }
 
@@ -738,10 +743,6 @@ void TestCycleLoadOrderMastersFirst() {
     CHECK(d.code == 0);
     const size_t px = d.out.find("X.esp"), pp = d.out.find("P.esp");
     CHECK(px != std::string::npos && pp != std::string::npos && px < pp);
-    // No star on any line: no plugin is active (the SSE format), whatever the lines list.
-    WriteText(temp / L"plugins_nostar.txt", "M.esm\nP.esp\n");
-    MenuRun n = RunMenu(L"check " + q(temp / L"P.esp") + data + L" --load-order " + q(temp / L"plugins_nostar.txt"), "");
-    CHECK(n.code == 0 && !Mentions(n.out, "LEVELED_CYCLE"));
     std::error_code ec;
     std::filesystem::remove_all(temp, ec);
 }

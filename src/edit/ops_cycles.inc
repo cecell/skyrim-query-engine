@@ -128,14 +128,15 @@
         // Which new edges lie on a cycle: both ends in one strongly connected group, in the graph as it stands.
         uint64_t closing = 0;
         std::string first;
-        for (const CycleKind& kind : CycleKinds()) {
+        for (const CycleKind* fam : CycleFamilies()) {
+            const CycleKind& kind = *fam;
             std::set<uint16_t> masks;
             for (const Added& a : added)
-                if (std::strcmp(a.kind->type, kind.type) == 0) masks.insert(a.mask);
+                if (std::strcmp(a.kind->family, kind.family) == 0) masks.insert(a.mask);
             for (uint16_t mask : masks) {
                 std::vector<uint32_t> starts;
                 for (const Added& a : added)
-                    if (std::strcmp(a.kind->type, kind.type) == 0 && a.mask == mask) starts.push_back(a.from);
+                    if (std::strcmp(a.kind->family, kind.family) == 0 && a.mask == mask) starts.push_back(a.from);
                 const CycleSuccessors edges = walker.Edges(kind, mask);
                 const auto comps = CyclicComponents(starts, edges);
                 if (comps.empty()) continue;
@@ -143,7 +144,7 @@
                 for (uint32_t g = 0; g < comps.size(); ++g)
                     for (uint32_t n : comps[g]) where[n] = g;
                 for (const Added& a : added) {
-                    if (std::strcmp(a.kind->type, kind.type) != 0 || a.mask != mask) continue;
+                    if (std::strcmp(a.kind->family, kind.family) != 0 || a.mask != mask) continue;
                     auto u = where.find(a.from), v = where.find(a.to);
                     if (u == where.end() || v == where.end() || u->second != v->second) continue;
                     ++closing;
@@ -151,8 +152,9 @@
                     std::vector<uint32_t> path = ShortestPath(a.to, a.from, edges);
                     std::vector<uint32_t> cycle{a.from};
                     if (path.size() > 1) cycle.insert(cycle.end(), path.begin(), path.end() - 1);
-                    first = std::string(kind.what) + " cycle: " + walker.Chain(cycle) + " (" + kind.rule + "); " +
-                            CycleGameText(kind, walker.Certain(kind, comps[u->second]), mask);
+                    const CycleKind& shown = walker.ReportKind(comps[u->second]);
+                    first = std::string(shown.what) + " cycle: " + walker.Chain(cycle) + " (" + shown.rule + "); " +
+                            CycleGameText(shown, walker.Certain(kind, comps[u->second]), mask);
                 }
             }
         }

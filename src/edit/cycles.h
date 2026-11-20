@@ -44,7 +44,9 @@ std::vector<uint32_t> ShortestCycle(uint32_t node, const CycleSuccessors& next);
 
 // --- the record kinds -----------------------------------------------------------------------------------------------
 struct CycleKind {
-    const char* type;     // the record type: every node of the graph, and the only type an edge may lead to
+    const char* type;     // the record type of the nodes this kind names
+    const char* family;   // the graph's name: an edge may lead to any record of the same family (the three leveled list
+                          // types are one: the game's evaluator of a list recurses into an entry of any of them)
     const char* code;     // the structural finding code (check): an error, so check exits 1
     const char* rule;     // the validation rule id (skqeedit rules, check --rule)
     const char* field;    // where the edge is held: LVLO.reference, TPLT, WNAM, PNAM, NNAM
@@ -53,6 +55,10 @@ struct CycleKind {
 };
 const std::vector<CycleKind>& CycleKinds();
 const CycleKind* CycleKindOf(const std::string& recordType);
+// The kinds that name a graph (the first of each family), in the order of the table.
+std::vector<const CycleKind*> CycleFamilies();
+// The first kind of the kind's family: the one whose graph, starts and groups are used.
+const CycleKind& FamilyOf(const CycleKind& kind);
 // The rule ids of the kinds, in the order of the table.
 std::vector<std::string> CycleRuleIds();
 
@@ -94,7 +100,7 @@ public:
     virtual bool GlobalIsZero(uint32_t global) { (void)global; return false; }
 
     // The successors of a node in the graph of `kind` for edge `mask` (worlds: one of kWorldWalkBits, else 0): the
-    // targets that are records of the kind's own type; a deleted record holds none.
+    // targets that are records of the kind's family; a deleted record holds none.
     void Successors(const CycleKind& kind, uint16_t mask, uint32_t id, std::vector<uint32_t>* out);
     CycleSuccessors Edges(const CycleKind& kind, uint16_t mask);
     int Found(uint32_t id);
@@ -103,11 +109,16 @@ public:
     // Forms an edge led to that could not be followed (a master's file can't be read), counted once each.
     uint64_t notFollowed() const { return unreadable_.size(); }
 
-    // The groups of `kind` reachable from `starts` for which keep(members) holds (null: every one), each with its example
-    // cycle and whether the game certainly walks it. Worlds: one pass per use-parent bit, a group found under two bits
-    // once (mask = both).
+    // The groups of `kind`'s family reachable from `starts` for which keep(members) holds (null: every one), each with its
+    // example cycle and whether the game certainly walks it. The example starts at the first member for which prefer()
+    // holds (null: the first member). Worlds: one pass per use-parent bit, a group found under two bits once (mask = both).
     std::vector<CycleGroup> Groups(const CycleKind& kind, const std::vector<uint32_t>& starts,
-                                   const std::function<bool(const std::vector<uint32_t>&)>& keep);
+                                   const std::function<bool(const std::vector<uint32_t>&)>& keep,
+                                   const std::function<bool(uint32_t)>& prefer = nullptr);
+    // A shortest cycle of the group through `start` (a member), `start` first.
+    std::vector<uint32_t> ExampleThrough(const CycleKind& kind, const CycleGroup& group, uint32_t start);
+    // The kind a group is reported under: that of its first member that is not a spell list (else the first member's).
+    const CycleKind& ReportKind(const std::vector<uint32_t>& members);
     // Leveled lists: at every member chance none is 0 (the LVLG global's value, when there is one, readable and 0), and
     // either the list uses all its entries (LVLF exactly 0x04) or every entry a roll can pick leads on into the group.
     // Every other kind: a loop is a loop.
@@ -133,7 +144,7 @@ public:
     std::string Key(uint32_t id) override;
     bool GlobalIsZero(uint32_t global) override;
     const Editor::SeenList* Form(uint32_t id);
-    // The groups with a form of this plugin (its own record or override) among their members.
+    // The groups with a form of this plugin (its own record or override) among their members; the example starts at one.
     std::vector<CycleGroup> OwnGroups(const CycleKind& kind, const std::vector<uint32_t>& starts);
 
 private:
@@ -153,15 +164,18 @@ public:
     // names: the plugins in load order; dir: the folder with their files. Plugins whose file is missing or unreadable
     // are listed in *notes.
     static std::unique_ptr<LoadOrderGraph> Build(const std::vector<std::string>& names, const std::wstring& dir, std::vector<std::string>* notes);
-    // The load order a Skyrim install uses: the five base masters, Skyrim.ccc (beside the Data folder), then the
-    // plugins.txt lines that are active (starred when any line is; else all). False with *error when plugins.txt can't be read.
+    // The load order of a Skyrim install: skqe::LoadOrder (db_build.h), the one shared function: the five base masters,
+    // Skyrim.ccc (beside the Data folder), the starred plugins.txt lines, every master (ESM flag, .esm, .esl) first.
     static bool ReadOrder(const std::wstring& pluginsTxt, const std::wstring& dir, std::vector<std::string>* names, std::string* error);
     bool Has(const std::string& plugin) const;
-    // The groups of every kind in which a form's winning copy is this plugin's: (kind index, group).
+    // The groups of every family in which a form's winning copy is this plugin's: (family kind index, group). The group's
+    // example is the one for the whole order; ExampleThrough starts one at a member this plugin wins.
     std::vector<std::pair<size_t, const CycleGroup*>> GroupsOf(const std::string& plugin);
     const Editor::SeenList* Lookup(uint32_t id, int* state) override;
     std::string Key(uint32_t id) override;
     size_t plugins() const { return pluginNames_.size(); }
+    // The first member of the group whose winning copy is `plugin`'s (else the first member).
+    uint32_t FirstOf(const CycleGroup& group, const std::string& plugin);
 
 private:
     std::vector<std::string> pluginNames_;

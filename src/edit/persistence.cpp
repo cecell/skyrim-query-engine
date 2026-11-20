@@ -1,4 +1,5 @@
 #include "edit/persistence.h"
+#include "db_build.h"
 
 #include <windows.h>
 
@@ -403,46 +404,18 @@ void DropShadowed(std::vector<ScanDoc>& docs, std::vector<Hit>* hits, const std:
     *hits = std::move(kept);
 }
 
-// The load order: the five base masters, Skyrim.ccc (beside the data folder), then plugins.txt's active plugins (all
-// of them when none is marked active).
+// The load order of build-db (db_build.h LoadOrder): the five base masters, Skyrim.ccc (beside the data folder), then
+// plugins.txt's active (starred) plugins, every master (ESM flag, .esm, .esl) before the others.
 std::vector<std::string> FullLoadOrder(const std::wstring& pluginsTxt, const std::wstring& data, std::string* error) {
-    std::vector<std::string> names = {"Skyrim.esm", "Update.esm", "Dawnguard.esm", "HearthFires.esm", "Dragonborn.esm"};
-    std::error_code ec;
-    std::filesystem::path dataFolder = std::filesystem::absolute(std::filesystem::path(data), ec);
-    while (!dataFolder.has_filename() && dataFolder.has_relative_path()) dataFolder = dataFolder.parent_path();
-    std::vector<std::string> cc;
-    std::string ignored;
-    if (std::filesystem::exists(dataFolder.parent_path() / L"Skyrim.ccc", ec) &&
-        ReadLoadOrder((dataFolder.parent_path() / L"Skyrim.ccc").wstring(), &cc, &ignored))
-        names.insert(names.end(), cc.begin(), cc.end());
-    std::ifstream in(pluginsTxt, std::ios::binary);
-    if (!in) {
-        *error = "cannot read the load order file";
-        return {};
-    }
-    std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-    if (text.size() >= 3 && static_cast<uint8_t>(text[0]) == 0xEF) text.erase(0, 3);
-    std::vector<std::pair<std::string, bool>> lines;
-    bool anyActive = false;
-    std::istringstream ls(text);
-    std::string line;
-    while (std::getline(ls, line)) {
-        while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t')) line.pop_back();
-        size_t s = line.find_first_not_of(" \t");
-        if (s == std::string::npos || line[s] == '#') continue;
-        line.erase(0, s);
-        bool active = line[0] == '*';
-        if (active) line.erase(0, 1);
-        anyActive = anyActive || active;
-        if (!line.empty()) lines.emplace_back(line, active);
-    }
-    for (const auto& [n, active] : lines)
-        if (active || !anyActive) names.push_back(n);
-    std::set<std::string> seen;
-    std::vector<std::string> out;
-    for (const auto& n : names)
-        if (seen.insert(LowerText(n)).second) out.push_back(n);
-    return out;
+    BuildOptions o;
+    o.data = data;
+    o.loadOrderFile = pluginsTxt;
+    std::vector<std::string> missing;
+    std::vector<std::string> order = LoadOrder(o, nullptr, error, &missing);
+    // What the order lists and the Data folder lacks stays in it (the reasons say "listed in the load order, not
+    // installed"), ahead of the plugins that are there.
+    order.insert(order.begin(), missing.begin(), missing.end());
+    return order;
 }
 
 bool HasLandRecord(const Node& n) {

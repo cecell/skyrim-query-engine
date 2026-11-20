@@ -63,8 +63,15 @@ int DropExtras(const AddOptions& opt, std::string* error);
 // active plugins or every plugin; masters first), for other builders.
 // `present`, when given, lists the plugins the Data folder holds (file name,
 // full path) instead of listing opt.data: an MO2 virtual Data.
+// *missing (when given): the names the order lists that have no file there (a base master, a Skyrim.ccc or starred
+// plugins.txt line), in the order listed.
 std::vector<std::string> LoadOrder(const BuildOptions& opt, const std::vector<std::pair<std::string, std::wstring>>* present,
-                                   std::string* error);
+                                   std::string* error, std::vector<std::string>* missing = nullptr);
+
+// The plugins a plugins.txt makes active, in file order: the starred lines only (the SSE format; a line without a star
+// is inactive, and a list with no star has no active plugin). The one reader of plugins.txt: LoadOrder, skqeedit's
+// check --load-order, why --load-order and the dependents commands all go through it.
+bool ReadPluginsTxt(const std::wstring& path, std::vector<std::string>* active, std::string* error);
 
 struct SyncOptions {
     std::wstring db;                   // a database build-db wrote; updated in place
