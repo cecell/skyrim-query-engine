@@ -4,6 +4,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -7081,6 +7082,7 @@ void TestSyncThenRebuild(const std::wstring& patterns) {
 #include "test_position_rules3.inc"
 #include "test_duplicate_names.inc"
 #include "test_eslify1.inc"
+#include "test_cycles.inc"
 
 }  // namespace
 
@@ -7267,6 +7269,7 @@ int wmain(int argc, wchar_t** argv) {
     RunPersistence330Tests();
     RunPositionRule3Tests();
     RunDuplicateNameTests();
+    RunCycleTests();
     RemoveTestTemp();
     printf("%d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;
