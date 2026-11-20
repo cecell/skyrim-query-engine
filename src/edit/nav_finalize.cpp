@@ -122,6 +122,7 @@ bool ParseNvnm(const uint8_t* d, size_t n, const std::function<Handle(uint32_t)>
     if (!r.ok) return fail("the grid header runs past the data");
     if (out->divisor > 4096) return fail("the grid divisor is out of range");
     const uint64_t cells = static_cast<uint64_t>(out->divisor) * out->divisor;
+    if (cells * 4 > r.Left()) return fail("the grid has fewer bytes than its divisor needs");
     out->cells.resize(static_cast<size_t>(cells));
     for (std::vector<uint16_t>& c : out->cells) {
         const uint32_t k = r.U32();
@@ -203,7 +204,11 @@ bool SameIgnoringTableOrder(const Nav& a, const Nav& b) {
         if (std::memcmp(x.v, y.v, sizeof(x.v)) != 0 || x.word != y.word) return false;
         for (int e = 0; e < 3; ++e) {
             if (x.Link(e)) {
-                if (x.slot[e] >= a.links.size() || y.slot[e] >= b.links.size()) return false;
+                if (x.slot[e] >= a.links.size() || y.slot[e] >= b.links.size()) {
+                    // A link slot past its table names nothing: the same raw value is the same.
+                    if (x.slot[e] != y.slot[e]) return false;
+                    continue;
+                }
                 if (!(a.links[x.slot[e]] == b.links[y.slot[e]])) return false;
             } else if (x.slot[e] != y.slot[e]) {
                 return false;
@@ -221,6 +226,27 @@ bool SameIgnoringTableOrder(const Nav& a, const Nav& b) {
     if (a.cover != b.cover) return false;
     if (a.divisor != b.divisor || !SameBits(a.gsx, b.gsx) || !SameBits(a.gsy, b.gsy) || !SameBits(a.bmin, b.bmin) || !SameBits(a.bmax, b.bmax)) return false;
     return a.cells == b.cells;
+}
+
+std::vector<std::string> IndexProblems(const Nav& n) {
+    std::vector<std::string> out;
+    size_t badV = 0, badN = 0, badL = 0, badD = 0;
+    for (const Tri& t : n.tris) {
+        for (int k = 0; k < 3; ++k) {
+            badV += t.v[k] >= n.verts.size();
+            if (t.Link(k)) badL += t.slot[k] >= n.links.size();
+            else badN += t.slot[k] != 0xFFFF && t.slot[k] >= n.tris.size();
+        }
+    }
+    for (const DLink& d : n.doors) badD += d.tri >= n.tris.size();
+    auto add = [&](size_t c, const char* what) {
+        if (c) out.push_back(std::to_string(c) + " " + what);
+    };
+    add(badV, "triangle vertex index(es) past the vertex count");
+    add(badN, "neighbour slot(s) past the triangle count");
+    add(badL, "edge link slot(s) past the edge link table");
+    add(badD, "door link triangle(s) past the triangle count");
+    return out;
 }
 
 Handle World::CellAt(Handle world, int32_t gx, int32_t gy) const {
@@ -598,7 +624,7 @@ uint32_t SplitEdge(Nav& n, uint32_t t, int e, const V3& q) {
     t1.slot[1] = old.slot[k1];
     t2.slot[0] = old.slot[k2];
     t2.slot[1] = i1;
-    const uint32_t keep = old.word & 0x1FF0u;
+    const uint32_t keep = (old.word & 0x1FF0u) | (old.word & 0xF0000000u);  // the flags 0x10..0x1000 and the autogen / top bits
     t1.word = keep, t2.word = keep;
     if (old.Link(k1)) t1.word |= 2u;
     if (old.Link(k2)) t2.word |= 1u;
@@ -618,6 +644,43 @@ uint32_t SplitEdge(Nav& n, uint32_t t, int e, const V3& q) {
     n.tris[t] = t2;
     n.tris.push_back(t1);
     return i2;
+}
+
+// After triangle t of X was split (t now the second half (a1, o, q), i1 the first (q, o, a0), which holds the kept edge o to a0):
+// a portal another navmesh holds into t on that edge now names i1, and a door link of X on t goes to the half that holds its marker.
+void RepointAfterSplit(Work& w, Handle x, uint32_t t, uint32_t i1, const V3& a0, const V3& o) {
+    std::vector<Handle> all;
+    for (const auto& kv : w.world->navs) all.push_back(kv.first);
+    for (Handle h : all) {
+        if (h == x) continue;
+        Nav& hn = w.Get(h);
+        for (size_t li = 0; li < hn.links.size(); ++li) {
+            ELink& l = hn.links[li];
+            if (l.type != 0 || l.nav != x || l.tri != t) continue;
+            bool onKept = false;
+            for (const Tri& tr : hn.tris) {
+                for (int e = 0; e < 3 && !onKept; ++e) {
+                    if (!tr.Link(e) || tr.slot[e] != li) continue;
+                    if (tr.v[e] >= hn.verts.size() || tr.v[(e + 1) % 3] >= hn.verts.size()) continue;
+                    const V3& h0 = hn.verts[tr.v[e]];
+                    const V3& h1 = hn.verts[tr.v[(e + 1) % 3]];
+                    onKept = Sq(h0.x - a0.x) + Sq(h0.y - a0.y) <= 256.0f && std::fabs(h0.z - a0.z) <= 64.0f && Sq(h1.x - o.x) + Sq(h1.y - o.y) <= 256.0f && std::fabs(h1.z - o.z) <= 64.0f;
+                }
+            }
+            if (onKept) l.tri = static_cast<uint16_t>(i1);
+        }
+    }
+    Nav& xn = w.Get(x);
+    for (DLink& d : xn.doors) {
+        if (d.tri != t) continue;
+        auto m = w.world->markers.find(d.door);
+        if (m == w.world->markers.end()) continue;
+        auto inTri = [&](uint32_t ti) {
+            const Tri& tr = xn.tris[ti];
+            return tr.v[0] < xn.verts.size() && tr.v[1] < xn.verts.size() && tr.v[2] < xn.verts.size() && InTri(m->second.x, m->second.y, xn.verts[tr.v[0]], xn.verts[tr.v[1]], xn.verts[tr.v[2]]);
+        };
+        if (!inTri(t) && inTri(i1)) d.tri = static_cast<uint16_t>(i1);
+    }
 }
 
 }  // namespace
@@ -680,11 +743,12 @@ Outcome FinalizeCell(const World& world, Handle cellId, const Options& opt) {
                         ow.holder = hh;
                         ow.target = m;
                         ow.targetTri = h.links[i].tri;
-                        for (size_t ti = 0; ti < h.tris.size() && ow.tri == 0 && ow.edge == 0; ++ti)
-                            for (int e = 0; e < 3; ++e)
+                        bool found = false;
+                        for (size_t ti = 0; ti < h.tris.size() && !found; ++ti)
+                            for (int e = 0; e < 3 && !found; ++e)
                                 if (h.tris[ti].Link(e) && h.tris[ti].slot[e] == i) {
                                     ow.tri = static_cast<uint32_t>(ti), ow.edge = e;
-                                    break;
+                                    found = true;
                                 }
                         out.oneWay.push_back(ow);
                     }
@@ -700,7 +764,7 @@ Outcome FinalizeCell(const World& world, Handle cellId, const Options& opt) {
         if (cell.exterior) {
             size_t i = 0;
             while (i < n.links.size()) {
-                if (n.links[i].type == 0) RemoveLink(n, i);
+                if (n.links[i].type == 0 && !world.unread.count(n.links[i].nav)) RemoveLink(n, i);
                 else ++i;
             }
         }
@@ -770,11 +834,17 @@ Outcome FinalizeCell(const World& world, Handle cellId, const Options& opt) {
                 sp.points = pts;
                 out.splits.push_back(sp);
                 out.infoRebuild.insert(first.nav);
+                const Handle first_nav = first.nav;
                 Nav& n = w.Get(first.nav);
                 uint32_t tri = first.tri;
                 int edge = first.edge;
                 for (const V3& q : pts) {
+                    const Tri before = n.tris[tri];
+                    const V3 pa0 = n.verts[before.v[edge]], po = n.verts[before.v[(edge + 2) % 3]];
+                    const uint32_t newTri = static_cast<uint32_t>(n.tris.size());
+                    const uint32_t old = tri;
                     tri = SplitEdge(n, tri, edge, q);
+                    RepointAfterSplit(w, first_nav, old, newTri, pa0, po);
                     edge = 2;  // the rest of the edge, q to a1
                 }
             }
@@ -926,7 +996,7 @@ bool Nvmi::operator==(const Nvmi& o) const {
            doors == o.doors && hasIsland == o.hasIsland && island == o.island && crc == o.crc && world == o.world && cell == o.cell && gy == o.gy && gx == o.gx;
 }
 
-Nvmi BuildNvmi(Handle id, const Nav& n, uint32_t oldFlags, const NviContext& ctx) {
+Nvmi BuildNvmi(Handle id, const Nav& n, uint32_t oldFlags, float oldPct, const NviContext& ctx) {
     Nvmi e;
     e.nav = id;
     e.flags = oldFlags & 0x40u;
@@ -937,6 +1007,7 @@ Nvmi BuildNvmi(Handle id, const Nav& n, uint32_t oldFlags, const NviContext& ctx
         const float inv = 1.0f / static_cast<float>(n.verts.size());
         e.approx[0] = sx * inv, e.approx[1] = sy * inv, e.approx[2] = sz * inv;
     }
+    e.pct = oldPct;  // no triangles: left as it was
     if (!n.tris.empty()) {
         size_t pref = 0;
         for (const Tri& t : n.tris) pref += (t.word & 0x40) ? 1 : 0;

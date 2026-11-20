@@ -100,6 +100,8 @@ struct World {
     std::map<Handle, CellInfo> cells;
     std::map<Handle, DoorInfo> doors;   // every door with XTEL (the ones whose marker may lie in the cell)
     std::vector<Handle> extraHolders;   // navmeshes known (by their info) to hold a portal into the cell's navmeshes
+    std::set<Handle> unread;            // navmeshes a portal names that no plugin read has: those portals are kept as they are
+    std::map<Handle, V3> markers;       // the teleport marker of the doors the door links of the navmeshes name (where it is known)
     // The exterior cell at a grid position of a world (0: none).
     Handle CellAt(Handle world, int32_t gx, int32_t gy) const;
 };
@@ -187,9 +189,12 @@ struct NviContext {
     std::function<bool(Handle)> hasInfo;  // a navmesh that is live and has an info of its own
 };
 
+// The indexes of a navmesh that name nothing (a vertex, a neighbour triangle, an edge link or a door link triangle past its table), as text.
+std::vector<std::string> IndexProblems(const Nav& n);
+
 // Builds the entry (without bounds: hasIsland is false; the caller sets it from ComputeBounds). The flags carry the
 // road marker bit 0x40 of `oldFlags`.
-Nvmi BuildNvmi(Handle id, const Nav& n, uint32_t oldFlags, const NviContext& ctx);
+Nvmi BuildNvmi(Handle id, const Nav& n, uint32_t oldFlags, float oldPct, const NviContext& ctx);
 
 bool ParseNvmi(const uint8_t* d, size_t n, const std::function<Handle(uint32_t)>& handleOf, Nvmi* out, std::string* why);
 bool SerializeNvmi(const Nvmi& e, const std::function<bool(Handle, uint32_t*)>& stored, Bytes* out, std::string* why);

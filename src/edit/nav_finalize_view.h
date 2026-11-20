@@ -56,7 +56,7 @@ struct FileScan {
     const Plugin* plugin = nullptr;  // owned by whoever opened it; must outlive the scan
     std::vector<ScanCell> cells;
     std::vector<ScanNav> navs;
-    std::vector<ScanDoor> doors;     // references with XTEL or XNDP, and deleted ones
+    std::vector<ScanDoor> doors;     // references with XTEL or XNDP, deleted ones, and overrides of a master's reference without either
     bool hasNavi = false;
     uint32_t naviStored = 0;
     std::vector<Plugin::RawSub> naviSubs;
@@ -92,6 +92,7 @@ struct View {
     std::map<std::tuple<std::string, int, int>, std::string> grid;   // (world, x, y) -> an exterior grid cell
     std::map<std::string, std::vector<std::string>> navsOfCell;      // live navmeshes of a cell in array order
     std::map<std::string, DoorW> doors;                              // live references with XTEL
+    std::map<std::string, DoorW> refs;                               // the winner of every reference scanned (XTEL, XNDP, or an override of one that has none)
     std::map<std::string, NviW> nvmi;                                // the info entry of each navmesh
     const FileScan* lastNavi = nullptr;                              // the last plugin with a NAVI record
 

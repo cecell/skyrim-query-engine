@@ -55,25 +55,59 @@
         return s;
     }
 
-    // The plugins to read, in load order: the masters, the load order's plugins before this one.
-    std::vector<std::string> FinFileNames() {
+    // The plugins to read, in load order: the five base masters, this plugin's masters (through their own), and with a plugins.txt
+    // (SetLoadOrderPath) the game's load order as skqe::LoadOrder builds it (the base masters, Skyrim.ccc, the starred lines,
+    // masters before the rest), cut at this plugin. Without one: the masters only. *problems: what could not be settled.
+    std::vector<std::string> FinFileNames(std::vector<std::string>* problems) {
         std::vector<std::string> names;
-        // The five base masters always load first, in this order, whether the plugin names them or not.
-        for (const char* b : {"Skyrim.esm", "Update.esm", "Dawnguard.esm", "HearthFires.esm", "Dragonborn.esm"})
-            if (GetFileAttributesW((e.dataDir_ + L"\\" + WidenUtf8(b)).c_str()) != INVALID_FILE_ATTRIBUTES) names.push_back(b);
+        std::set<std::string> seen;
+        auto add = [&](const std::string& n) {
+            if (seen.insert(LowerKey(n)).second) names.push_back(n);
+        };
+        static const char* const kBase[] = {"Skyrim.esm", "Update.esm", "Dawnguard.esm", "HearthFires.esm", "Dragonborn.esm"};
+        for (const char* b : kBase)
+            if (GetFileAttributesW((e.dataDir_ + L"\\" + WidenUtf8(b)).c_str()) != INVALID_FILE_ATTRIBUTES) add(b);
+        std::vector<std::string> masters;
         {
-            std::set<std::string> seen;
-            for (const std::string& n : names) seen.insert(LowerKey(n));
-            for (const std::string& n : NavSearchFiles())
-                if (seen.insert(LowerKey(n)).second) names.push_back(n);
-        }
-        if (!e.loadRank_.empty()) {
-            auto rank = [&](const std::string& n) {
-                auto it = e.loadRank_.find(LowerKey(n));
-                return it == e.loadRank_.end() ? 4.5 : static_cast<double>(it->second);
+            std::set<std::string> walked;
+            std::function<void(const std::string&)> walk = [&](const std::string& name) {
+                if (!walked.insert(LowerKey(name)).second) return;
+                std::vector<std::string> sub;
+                bool mg;
+                std::string why;
+                if (e.MasterFactsOf(name, e.dataDir_, &mg, &sub, &why))
+                    for (const std::string& m : sub) walk(m);
+                masters.push_back(name);
             };
-            std::stable_sort(names.begin(), names.end(), [&](const std::string& a, const std::string& b) { return rank(a) < rank(b); });
+            for (const std::string& m : e.masters_) walk(m);
         }
+        if (!e.loadOrderPath_.empty()) {
+            skqe::BuildOptions bo;
+            bo.data = e.dataDir_;
+            bo.loadOrderFile = e.loadOrderPath_;
+            std::string err;
+            std::vector<std::string> missing;
+            const std::vector<std::string> order = skqe::LoadOrder(bo, nullptr, &err, &missing);
+            if (!err.empty()) {
+                problems->push_back("the load order could not be built (" + err + "): only the masters were read");
+            } else {
+                for (const std::string& m : missing) {
+                    bool base = false;
+                    for (const char* b : kBase) base = base || LowerKey(b) == LowerKey(m);
+                    if (!base) problems->push_back(m + " is in the load order but not in the data folder: its navmeshes and doors were not read");
+                }
+                std::set<std::string> inOrder;
+                for (const std::string& n : order) inOrder.insert(LowerKey(n));
+                for (const std::string& m : masters)
+                    if (!inOrder.count(LowerKey(m))) add(m);
+                for (const std::string& n : order) {
+                    if (LowerKey(n) == LowerKey(doc.name())) break;
+                    add(n);
+                }
+                return names;
+            }
+        }
+        for (const std::string& m : masters) add(m);
         return names;
     }
 
@@ -113,7 +147,10 @@
         FinIds ids;
         Editor::NavCache& cache = NavIndex();
         std::vector<std::shared_ptr<FileScan>> scans;
-        for (const std::string& name : FinFileNames()) {
+        std::vector<std::string> orderProblems;
+        const std::vector<std::string> fileNames = FinFileNames(&orderProblems);
+        for (const std::string& pr : orderProblems) Warn(pr);
+        for (const std::string& name : fileNames) {
             NavFile* f = NavOpenFile(cache, name);
             if (!f->plugin) {
                 Warn(name + " " + f->error + ": its cells, navmeshes and doors were not read");
@@ -227,16 +264,45 @@
             std::string why;
             return ParseNvmi(it->second.file->naviSubs[it->second.sub].bytes.data(), it->second.file->naviSubs[it->second.sub].bytes.size(), handleOfIn(pl), out, &why);
         };
-        for (Handle h : std::vector<Handle>(cellInfo.navs)) {
-            Nvmi b;
-            if (!baselineOf(ids.text[h], &b)) continue;
-            for (const auto* list : {&b.edge, &b.prefEdge}) {
-                for (Handle t : *list) {
-                    if (world.navs.count(t)) continue;
-                    auto vn = view.navs.find(ids.text[t]);
-                    if (vn == view.navs.end() || view.Nav(vn->second).deleted || !view.Nav(vn->second).hasNvnm) continue;
-                    std::string why;
-                    if (loadNav(ids.text[t], &why)) world.extraHolders.push_back(t);
+        {
+            // The navmeshes the info entries of the cell's navmeshes and of its neighbours' name: they may hold a portal into them (or
+            // into a neighbour's triangle a split moves).
+            std::vector<Handle> from;
+            for (const auto& kv : world.cells)
+                for (Handle h : kv.second.navs) from.push_back(h);
+            for (Handle h : from) {
+                Nvmi b;
+                if (!baselineOf(ids.text[h], &b)) continue;
+                for (const auto* list : {&b.edge, &b.prefEdge}) {
+                    for (Handle t : *list) {
+                        if (world.navs.count(t)) continue;
+                        auto vn = view.navs.find(ids.text[t]);
+                        if (vn == view.navs.end()) {
+                            Warn(ids.Proper(h) + "'s info entry names " + ids.Proper(t) + ", which no plugin read has: it was not searched for portals");
+                            continue;
+                        }
+                        if (view.Nav(vn->second).deleted || !view.Nav(vn->second).hasNvnm) continue;
+                        std::string why;
+                        if (loadNav(ids.text[t], &why)) world.extraHolders.push_back(t);
+                    }
+                }
+            }
+        }
+        // A portal to a navmesh no plugin read has stays as it is (it cannot be made again); the markers of the doors the door links name.
+        {
+            std::set<std::string> said;
+            for (const auto& kv : world.navs) {
+                for (const ELink& l : kv.second.links) {
+                    if (l.type != 0 || !l.nav || view.navs.count(ids.text[l.nav])) continue;
+                    world.unread.insert(l.nav);
+                    if (said.insert(ids.text[kv.first] + ">" + ids.text[l.nav]).second)
+                        Warn(ids.Proper(kv.first) + " holds a portal to " + ids.Proper(l.nav) + ", which no plugin read has: the portal is kept as it is (read the plugin that has it: --load-order)");
+                }
+                for (const DLink& d : kv.second.doors) {
+                    auto dk = view.doors.find(ids.text[d.door]);
+                    if (dk == view.doors.end()) continue;
+                    auto pk = view.doors.find(view.Door(dk->second).partnerKey);
+                    if (pk != view.doors.end()) world.markers[d.door] = view.Door(pk->second).pos;
                 }
             }
         }
@@ -284,6 +350,8 @@
         Outcome out = FinalizeCell(world, cellH, fo);
 
         auto navName = [&](Handle h) { return ids.Proper(h); };
+        for (Handle h : out.cellNavs)
+            for (const std::string& pr : IndexProblems(world.navs.at(h))) Warn(navName(h) + ": " + pr + " (out of range: the geometry is broken)");
         auto vtext = [](const V3& v) {
             char b[96];
             snprintf(b, sizeof(b), "(%g, %g, %g)", v.x, v.y, v.z);
@@ -328,6 +396,7 @@
         std::vector<NviWrite> naviWrites;
         std::set<Handle> naviSeen;
         std::vector<std::string> boundsCells;
+        std::vector<Handle> boundsNotRecomputed;
         {
             std::set<Handle> s8(out.infoRebuild.begin(), out.infoRebuild.end());
             std::set<Handle> cellsForBounds = {cellH};
@@ -354,7 +423,7 @@
                 const bool have = baselineOf(ids.text[h], &base);
                 *hadBase = have;
                 Nvmi e2;
-                if (inSet || !have) e2 = BuildNvmi(h, finalNav(h), have ? base.flags : 0, nctx);
+                if (inSet || !have) e2 = BuildNvmi(h, finalNav(h), have ? base.flags : 0, have ? base.pct : 0.0f, nctx);
                 else e2 = base;
                 // Where it lives: from its cell.
                 {
@@ -369,7 +438,11 @@
                         } else if (c.worldKey.empty()) {
                             e2.world = 0;
                             e2.cell = ids.Of(sn.cellKey);
+                        } else if (have) {
+                            e2.world = base.world, e2.cell = base.cell, e2.gx = base.gx, e2.gy = base.gy;  // a cell with no grid: the key it had
                         }
+                    } else if (have) {
+                        e2.world = base.world, e2.cell = base.cell, e2.gx = base.gx, e2.gy = base.gy;
                     }
                 }
                 // Bounds.
@@ -435,22 +508,34 @@
                     naviWrites.push_back(std::move(nw));
                 }
             }
-            // The navmeshes of a cell that overlap: their simplified island bounds are not computed. What the info held stays; when a
-            // navmesh of the cell changed its geometry (a split), that is said.
-            std::set<Handle> warnedCells;
-            for (Handle h : overlapKept) {
-                const ScanNav& sn = view.Nav(view.navs.at(ids.text[h]));
-                const Handle ch = ids.Of(sn.cellKey);
-                if (!world.cells.count(ch) || !warnedCells.insert(ch).second) continue;
-                bool geometryChanged = false;
-                for (Handle m : world.cells.at(ch).navs) {
-                    auto fn = out.navs.find(m);
-                    if (fn == out.navs.end()) continue;
-                    const Nav& was = world.navs.at(m);
-                    geometryChanged = geometryChanged || fn->second.verts.size() != was.verts.size() || fn->second.tris.size() != was.tris.size();
+            // The navmeshes of a cell that overlap: their simplified island bounds are not computed here (the mesh simplification of
+            // doc 170 is not given in enough detail to port). When the cell holds a navmesh with no info entry, or one whose geometry
+            // changed, every entry of the cell is out of date: each is named, in a warning and in navi.bounds_not_recomputed.
+            for (Handle ch : cellsForBounds) {
+                const CellInfo& ci = world.cells.at(ch);
+                bool overlap = false;
+                for (Handle h : ci.navs) {
+                    auto bi = bounds.find(h);
+                    overlap = overlap || (bi != bounds.end() && bi->second.kind == BoundsResult::Overlap);
                 }
-                if (geometryChanged)
-                    Warn(ids.Proper(ch) + ": its navmeshes overlap and their geometry changed, and the simplified island bounds of overlapping navmeshes are not computed: the info entries keep the bounds they had (the Creation Kit makes them again when it saves the cell)");
+                if (!overlap) continue;
+                std::string why;
+                for (Handle h : ci.navs) {
+                    Nvmi probe;
+                    auto fn = out.navs.find(h);
+                    const Nav& was = world.navs.at(h);
+                    const bool geometry = fn != out.navs.end() && (fn->second.verts.size() != was.verts.size() || fn->second.tris.size() != was.tris.size() ||
+                                                                   (was.verts.size() && std::memcmp(fn->second.verts.data(), was.verts.data(), was.verts.size() * sizeof(V3)) != 0));
+                    if (!baselineOf(ids.text[h], &probe)) why = ids.Proper(h) + " has no info entry";
+                    else if (geometry) why = ids.Proper(h) + "'s geometry changed";
+                    if (!why.empty()) break;
+                }
+                if (why.empty()) continue;
+                for (Handle h : ci.navs) {
+                    boundsNotRecomputed.push_back(h);
+                    Warn(ids.Proper(h) + ": the navmeshes of " + ids.Proper(ch) + " overlap and the simplified island bounds are not computed (" + why +
+                         "): its info entry keeps the bounds it had, or has none; the Creation Kit makes them when it saves the cell");
+                }
             }
         }
 
@@ -462,9 +547,9 @@
         };
         std::vector<DoorWrite> doorWrites;
         for (const DoorWanted& dw : out.doors) {
-            auto it = view.doors.find(ids.text[dw.door]);
-            if (it == view.doors.end()) {
-                Warn("door " + ids.Proper(dw.door) + " is not a reference with XTEL in this load order: its XNDP was not written");
+            auto it = view.refs.find(ids.text[dw.door]);
+            if (it == view.refs.end()) {
+                Warn("door " + ids.Proper(dw.door) + " is in no plugin read (or is deleted): its XNDP was not written");
                 continue;
             }
             const ScanDoor& base = view.Door(it->second);
@@ -645,6 +730,9 @@
             ni.Set("entries", std::move(ent));
             Value bc = Value::List();
             for (const std::string& c : boundsCells) bc.Items().push_back(Value::Str(c));
+            Value bn = Value::List();
+            for (Handle h : boundsNotRecomputed) bn.Items().push_back(Value::Str(navName(h)));
+            ni.Set("bounds_not_recomputed", std::move(bn));
             ni.Set("bounds_cells", std::move(bc));
             ni.Set("nvpp", Value::Str(view.lastNavi ? "copied from " + view.lastNavi->name + " (not recomputed)" : std::string("no NAVI in the load order")));
             rep.Set("navi", std::move(ni));
@@ -717,7 +805,7 @@
             const std::string key = ids.text[h];
             const FileScan* file = nullptr;
             if (rtype == "NAVM") file = view.navs.at(key).file;
-            else if (rtype == "REFR") file = view.doors.at(key).file;
+            else if (rtype == "REFR") file = view.refs.at(key).file;
             if (!file || file == selfScan.get()) return Fail("internal", ids.Proper(h) + " is not in " + doc.name() + " and has no other file to copy it from");
             Value cop = Value::Map();
             cop.Set("op", Value::Str("copy-as-override"));
@@ -829,13 +917,9 @@
             if (!LoadBody(node, &b)) return false;
             if (fresh) {
                 // This plugin's NAVI holds only the entries it changes (the game merges them by navmesh): the copy's entries go.
-                size_t at = SIZE_MAX;
+                // A normal plugin has no NVSI (the game would drop the infos it lists): none is carried over.
                 for (size_t i = b.subs.size(); i-- > 0;)
-                    if (SigIs(b.subs[i].sig, "NVMI")) {
-                        at = i;
-                        b.subs.erase(b.subs.begin() + static_cast<std::ptrdiff_t>(i));
-                    }
-                (void)at;
+                    if (SigIs(b.subs[i].sig, "NVMI") || SigIs(b.subs[i].sig, "NVSI")) b.subs.erase(b.subs.begin() + static_cast<std::ptrdiff_t>(i));
             }
             auto keyOfSub = [&](const SubView& s) -> std::string { return s.size >= 4 ? LowerKey(FormKey(U32(s.data))) : std::string(); };
             for (const NviWrite& w : naviWrites) {

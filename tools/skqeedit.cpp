@@ -1537,6 +1537,10 @@ int CmdOneOp(const std::wstring& opName, const std::vector<std::wstring>& args) 
             plugin = a;
         }
     }
+    if (opName == L"finalize-navmesh" && !plugin.empty() && !pluginOpt.empty()) {
+        fprintf(stderr, "finalize-navmesh: give the plugin once: positionally (it is edited, saved with --out) or with --plugin\n");
+        return 2;
+    }
     if (opName == L"finalize-navmesh" && plugin.empty()) {
         // finalize-navmesh --plugin P: the plugin the overrides go into. A file that exists is edited (and saved with
         // --out, as every op does); one that does not is made new, empty, and written. Neither a plugin nor --out: a

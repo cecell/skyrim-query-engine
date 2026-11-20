@@ -9,6 +9,7 @@
 #include "edit/upgrade_le.h"
 #include "edit/vmad.h"
 #include "edit/nav_geometry.h"
+#include "db_build.h"
 #include "edit/nav_finalize.h"
 #include "edit/nav_finalize_view.h"
 #include "data_files.h"

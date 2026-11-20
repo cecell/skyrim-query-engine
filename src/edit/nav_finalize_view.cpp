@@ -127,7 +127,8 @@ std::shared_ptr<FileScan> ScanFile(const Plugin& p, const std::string& name) {
                         d.xndpTri = static_cast<uint16_t>(b[4] | b[5] << 8);
                     }
                 });
-            if (!d.hasXtel && !d.hasXndp && !deleted) continue;
+            // A reference with neither is kept only when it overrides a master's (an earlier copy may have had XTEL or XNDP).
+            if (!d.hasXtel && !d.hasXndp && !deleted && (r.formId >> 24) >= p.masters().size()) continue;
             d.key = LowerKey(p.FormKey(r.formId));
             if (r.parent) d.cellKey = LowerKey(p.FormKey(r.parent));
             d.stored = r.formId;
@@ -164,6 +165,17 @@ View BuildView(const std::vector<std::shared_ptr<FileScan>>& files) {
         }
         for (size_t i = 0; i < f->doors.size(); ++i) {
             const ScanDoor& d = f->doors[i];
+            {
+                auto rf = v.refs.find(d.key);
+                if (d.deleted) {
+                    if (rf != v.refs.end()) v.refs.erase(rf);
+                } else if (rf == v.refs.end()) {
+                    v.refs[d.key] = {f, i, fi, d.order};
+                } else {
+                    rf->second.file = f;
+                    rf->second.idx = i;
+                }
+            }
             auto it = v.doors.find(d.key);
             if (d.deleted || !d.hasXtel) {
                 if (it != v.doors.end()) v.doors.erase(it);

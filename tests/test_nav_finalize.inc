@@ -903,9 +903,9 @@ void TestFinLoadOrder() {
     Sky sky(L"skqeedit_fin20\\Data");
     Mesh c = CMesh(), e = EMesh();
     sky.Master({{0x100, 0, 0, {{0x800, c}}, {}, {}}, {0x101, 1, 0, {{0x801, e}}, {}, {}}}, {Nvmi({0x800}, c), Nvmi({0x801}, e)});
-    // Inactive.esp and ccTest.esm both move E's navmesh border 100 units: no portal fits against them.
+    // Inactive.esp and ccTest.esm both raise E's navmesh 100 units: no portal fits against them.
     Mesh moved = EMesh();
-    moved.verts[1][1] += 100;
+    for (auto& v : moved.verts) v[2] += 100;  // 100 up: no portal fits (64 is the limit), nothing is split
     Regrid(moved);
     const Bytes override801 = ModFile(0, {{0x101, 1, 0, Navm(0x801, moved), {}}});
     WriteBytes(sky.dir / L"Inactive.esp", override801);
@@ -921,6 +921,7 @@ void TestFinLoadOrder() {
     {
         RunLo run(sky, kRunC, "*Inactive.esp\r\n");
         CHECK(run.r.ok && Same(run.Out(), run.in));
+        if (!run.r.ok) printf("%s: %s\n", run.r.code.c_str(), run.r.message.c_str());
     }
     // A Creation Club plugin (Skyrim.ccc, next to the Data folder) loads before plugins.txt's.
     WriteBytes(sky.dir / L"ccTest.esm", ModFile(1, {{0x101, 1, 0, Navm(0x801, moved), {}}}));
