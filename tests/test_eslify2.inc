@@ -20,8 +20,8 @@ std::string RunSkqeeditRc(const std::wstring& args, int* rc) {
 }
 
 // A dependent of Test.esp (masters Skyrim.esm = 0, Test.esp = 1): a WEAP of its own naming keywords, plus extra records.
-Bytes EslifyDependent(float version, const Bytes& records) {
-    Bytes tes4 = Join({Sub("HEDR", Hedr(version, 1, 0x801)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0)), Sub("MAST", Str("Test.esp")),
+Bytes EslifyDependent(float version, const Bytes& records, uint32_t count = 1) {
+    Bytes tes4 = Join({Sub("HEDR", Hedr(version, count, 0x801)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0)), Sub("MAST", Str("Test.esp")),
                        Sub("DATA", Bytes(8, 0)), Sub("INTV", Bytes{1, 0, 0, 0})});
     return Join({Rec("TES4", 0, 0, tes4), records});
 }

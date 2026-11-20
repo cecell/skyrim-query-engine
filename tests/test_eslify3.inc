@@ -19,6 +19,7 @@ struct ActOptions {
     bool dupFirst = false, swapExtra = false;
     uint32_t zzb = 0x01009999;
     uint32_t childGroupType = 9;
+    bool emptyGroup = false;  // an empty top-level group at the end, the header's record count raised to match
 };
 Bytes ActPlugin(const ActOptions& o) {
     Bytes zz;
@@ -30,6 +31,7 @@ Bytes ActPlugin(const ActOptions& o) {
     Bytes refr = Rec("REFR", 0, 0x02000901, Sub("DATA", Bytes(24, 0)));
     Bytes cell = Group(Label("CELL"), 0,
                        Group(4, 2, Group(0, 3, Join({Rec("CELL", 0, 0x02000900, Sub("EDID", Str("Cell"))), Group(0x02000900, o.childGroupType, refr)}))));
+    if (o.emptyGroup) return EslifyDependent(1.71f, Join({weap, cell, Group(Label("GLOB"), 0, Bytes{})}), 2);
     return EslifyDependent(1.71f, Join({weap, cell}));
 }
 
@@ -49,8 +51,9 @@ void TestEslifyReview() {
     WriteBytes(data / L"Test.esp", EslifyPlugin(1.71f, true, {0x2000, 0x2001, 0x2002, 0x2003, 0x2004}));
     WriteBytes(data / L"Act.esp", ActPlugin({}));
     WriteBytes(data / L"Free.esp", EslifyDependent(1.71f, EslifyWeapGroup({Rec("WEAP", 0, 0x02000800, Weap("W", {}))})));
+    WriteBytes(data / L"Other.esp", EslifyPlugin(1.71f, true, {0x2000}));  // names Skyrim.esm only: not a dependent
     WriteBytes(data / L"Esm.esp", EslifyDependentOnam(0x1, {0x01002002}, Group(Label("KYWD"), 0, Rec("KYWD", 0, 0x01002002, Join({Sub("EDID", Str("K")), Sub("CNAM", Bytes{0, 0, 0, 0})})))));
-    WriteText(temp / L"lo.txt", "*Test.esp\n*Act.esp\n*Free.esp\n*Esm.esp\n");
+    WriteText(temp / L"lo.txt", "*Test.esp\n*Act.esp\n*Free.esp\n*Esm.esp\n*Other.esp\n");
     const std::wstring plan = Q(temp / L"plan");
     int rc = 0;
     std::string out = RunSkqeeditRc(L"eslify plan --data " + Q(data) + L" --plugin Test.esp --load-order " + Q(temp / L"lo.txt") + L" --out-plan " + plan, &rc);
@@ -112,6 +115,20 @@ void TestEslifyReview() {
     tamper("reorder", [&](const auto& c) { ActOptions o; o.swapExtra = true; act2(c, o); }, "does not decode to the planned values");
     // M1: an old FormID in a subrecord the decoder cannot read is never accepted.
     tamper("undecoded_old_id", [&](const auto& c) { ActOptions o; o.zzb = 0x01002003; act2(c, o); }, "cannot read");
+    // N3: an empty group with the header's count raised (no record is lost, the count is consistent): still a failure.
+    tamper("empty_group", [&](const auto& c) { ActOptions o; o.emptyGroup = true; act2(c, o); }, "empty group");
+    // Files that are not plugins or Strings are not verify's to account for: said, not failed.
+    {
+        auto c = temp / L"t_other_files";
+        CopyFolder(c1, c);
+        std::filesystem::create_directories(c / L"Scripts");
+        WriteText(c / L"Scripts" / L"a.pex", "x");
+        WriteText(c / L"Free.esp.bak", "x");
+        WriteText(c / L"Archive.bsa", "x");
+        out = RunSkqeeditRc(L"eslify verify " + plan + L" --compacted " + Q(c), &rc);
+        CHECK(rc == 0 && out.find("3 file(s)") != std::string::npos && out.find("Scripts\\a.pex") != std::string::npos && out.find("Archive.bsa") != std::string::npos &&
+              out.find("Free.esp.bak") != std::string::npos);
+    }
     // M3: the temporary children of a cell turned persistent.
     tamper("grouptype", [&](const auto& c) { ActOptions o; o.childGroupType = 8; act2(c, o); }, "sits in groups");
     // M2: all of TES4: INTV, ONAM.
@@ -137,6 +154,60 @@ void TestEslifyReview() {
     }
     std::filesystem::remove_all(data / L"Strings", ec);
 
+    // N1: a plugin touched without its bytes changing (a redeploy) does not refuse the plan; a plugin removed, or an
+    // unstamped one that now names the target, does.
+    {
+        const auto later = std::filesystem::file_time_type::clock::now() + std::chrono::hours(2);
+        std::filesystem::last_write_time(data / L"Free.esp", later);
+        out = RunSkqeeditRc(L"eslify plan-check " + plan, &rc);
+        CHECK(rc == 0 && out.find("still describes Data") != std::string::npos && out.find("Free.esp: its size or modified time changed") != std::string::npos);
+        out = RunSkqeeditRc(L"eslify verify " + plan + L" --compacted " + Q(c1), &rc);
+        CHECK(rc == 0 && out.find("RESULT: PASSED") != std::string::npos);
+        // The unstamped Other.esp touched: fine; rewritten to name the target: refused; restored (new time): fine; removed: refused.
+        const Bytes otherKeep = ReadBytes(data / L"Other.esp");
+        std::filesystem::last_write_time(data / L"Other.esp", later);
+        out = RunSkqeeditRc(L"eslify plan-check " + plan, &rc);
+        CHECK(rc == 0 && out.find("Other.esp: its size or modified time changed") != std::string::npos);
+        WriteBytes(data / L"Other.esp", EslifyDependent(1.71f, EslifyWeapGroup({Rec("WEAP", 0, 0x02000800, Weap("W", {0x01002000}))})));
+        out = RunSkqeeditRc(L"eslify plan-check " + plan, &rc);
+        CHECK(rc == 2 && out.find("Other.esp (changed, and now names Test.esp as a master)") != std::string::npos);
+        WriteBytes(data / L"Other.esp", otherKeep);
+        out = RunSkqeeditRc(L"eslify plan-check " + plan, &rc);
+        CHECK(rc == 0);
+        std::filesystem::remove(data / L"Other.esp");
+        out = RunSkqeeditRc(L"eslify plan-check " + plan, &rc);
+        CHECK(rc == 2 && out.find("Other.esp (removed)") != std::string::npos);
+        WriteBytes(data / L"Other.esp", otherKeep);
+    }
+    // N2: plan.json is stamped: a hand edit is refused; a relaxation the plan carries is said by verify even when the stamp
+    // was renewed on purpose.
+    {
+        const Bytes keep = ReadBytes(temp / L"plan" / L"plan.json");
+        const Bytes keepSide = ReadBytes(temp / L"plan" / L"plan.sha256");
+        std::string text(keep.begin(), keep.end());
+        const size_t at = text.find("\"order_free_lists\": []");
+        CHECK(at != std::string::npos);
+        std::string edited = text;
+        edited.replace(at, 22, "\"order_free_lists\": [\"ZZA1\"]");
+        WriteText(temp / L"plan" / L"plan.json", edited);
+        out = RunSkqeeditRc(L"eslify plan-check " + plan, &rc);
+        CHECK(rc == 2 && out.find("plan.json changed since the plan was made") != std::string::npos);
+        out = RunSkqeeditRc(L"eslify verify " + plan + L" --compacted " + Q(c1), &rc);
+        CHECK(rc == 2 && out.find("plan.json changed") != std::string::npos);
+        std::string sha;
+        CHECK(FileSha256((temp / L"plan" / L"plan.json").wstring(), &sha));
+        WriteText(temp / L"plan" / L"plan.sha256", sha + "\n");
+        out = RunSkqeeditRc(L"eslify verify " + plan + L" --compacted " + Q(c1), &rc);
+        CHECK(rc == 0 && out.find("WARN  plan.json's order_free_lists names ZZA1") != std::string::npos);
+        // And without the sidecar the plan is not trusted.
+        std::filesystem::remove(temp / L"plan" / L"plan.sha256");
+        out = RunSkqeeditRc(L"eslify plan-check " + plan, &rc);
+        CHECK(rc == 2 && out.find("plan.sha256") != std::string::npos);
+        WriteBytes(temp / L"plan" / L"plan.json", keep);
+        WriteBytes(temp / L"plan" / L"plan.sha256", keepSide);
+        out = RunSkqeeditRc(L"eslify plan-check " + plan, &rc);
+        CHECK(rc == 0);
+    }
     // M5: the plan describes Data: a plugin added since (one that names the target) refuses a later run, so do a changed
     // map file of the plan and a changed plugins.txt; plan-check says so.
     out = RunSkqeeditRc(L"eslify plan-check " + plan, &rc);

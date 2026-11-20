@@ -54,6 +54,18 @@ std::wstring DefaultPluginsTxt() {
     return fs::exists(p, ec) ? p.wstring() : std::wstring();
 }
 
+// plan.sha256 beside plan.json: the SHA-256 of plan.json, so a hand-edited plan is refused (PlanCheck).
+bool WritePlanStamp(const fs::path& planJson) {
+    std::string sha;
+    if (!FileSha256(planJson.wstring(), &sha)) return false;
+    fs::path side = planJson;
+    side.replace_filename(L"plan.sha256");
+    if (!GuardedOutput("plan.sha256", side.wstring())) return false;
+    std::ofstream f(side, std::ios::binary | std::ios::trunc);
+    f << sha << "\n";
+    return static_cast<bool>(f);
+}
+
 bool BoolOfPlan(const Value& v, const char* key) {
     const Value* x = v.Find(key);
     return x && x->kind() == Value::Kind::Bool && x->AsBool();
@@ -153,6 +165,8 @@ int CmdEslifyPlan(const std::vector<std::wstring>& args) {
         std::ofstream f(planJson, std::ios::binary | std::ios::trunc);
         const std::string text = PrettyJson(out);
         f.write(text.data(), static_cast<std::streamsize>(text.size()));
+        f.close();
+        WritePlanStamp(planJson);
         printf("eslify plan: %s\n  NOT ELIGIBLE (nothing planned; %ls records the reasons)\n", summaryHead.c_str(), planJson.c_str());
         for (const auto& s : stops) printf("  STOP %s%s%s: %s\n", s.code.c_str(), s.plugin.empty() ? "" : " ", s.plugin.c_str(), s.message.c_str());
         return 2;
@@ -611,7 +625,8 @@ int CmdEslifyPlan(const std::vector<std::wstring>& args) {
         std::ofstream f(planJson, std::ios::binary | std::ios::trunc);
         const std::string text = PrettyJson(out);
         f.write(text.data(), static_cast<std::streamsize>(text.size()));
-        if (!f) {
+        f.close();
+        if (!f || !WritePlanStamp(planJson)) {
             fprintf(stderr, "eslify plan: cannot write %ls\n", planJson.c_str());
             return 2;
         }
@@ -722,14 +737,19 @@ int CmdEslifyVerify(const std::vector<std::wstring>& args) {
         std::vector<std::string> problems;
         wchar_t exe[MAX_PATH * 4];
         GetModuleFileNameW(nullptr, exe, static_cast<DWORD>(std::size(exe)));
-        if (!PlanCheck(plan, planDir.wstring(), exe, ExeFolder() + L"patterns.json", &problems)) {
+        std::vector<std::string> notes;
+        const bool fresh = PlanCheck(plan, planDir.wstring(), exe, ExeFolder() + L"patterns.json", &problems, &notes);
+        for (const auto& n : notes) rep.lines.push_back("note  " + n);
+        if (!fresh) {
             for (const auto& p : problems) {
                 rep.lines.push_back("FAIL  " + p);
                 ++rep.fails;
             }
             rep.lines.push_back("note  the plan no longer describes Data: nothing was compared. Plan again.");
         } else {
+            std::vector<std::string> keep = rep.lines;
             rep = VerifyCompacted(plan, map, compacted, cat);
+            rep.lines.insert(rep.lines.begin(), keep.begin(), keep.end());
         }
     }
     time_t now = time(nullptr);
@@ -784,9 +804,11 @@ int CmdEslifyPlanCheck(const std::vector<std::wstring>& args) {
     wchar_t exe[MAX_PATH * 4];
     GetModuleFileNameW(nullptr, exe, static_cast<DWORD>(std::size(exe)));
     if (!BoolOfPlan(plan, "eligible")) problems.push_back("the plan says the plugin is not eligible");
-    PlanCheck(plan, planDir.wstring(), exe, ExeFolder() + L"patterns.json", &problems);
+    std::vector<std::string> notes;
+    PlanCheck(plan, planDir.wstring(), exe, ExeFolder() + L"patterns.json", &problems, &notes);
     if (problems.empty()) {
         printf("plan-check: %ls still describes Data\n", planFile.c_str());
+        for (const auto& n : notes) printf("  note: %s\n", n.c_str());
         return 0;
     }
     printf("plan-check: %ls is stale or refused:\n", planFile.c_str());

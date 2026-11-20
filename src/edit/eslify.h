@@ -86,8 +86,11 @@ VerifyReport VerifyCompacted(const Value& plan, const MapDocument& map, const st
 // *problems when it differs: the stamp (size, CRC32, SHA-256) of every plugin the plan read, the digest of the plugin
 // listing of Data (a plugin added, removed or touched since: it may name the target as a master), the plan's own map
 // files and listing, plugins.txt, patterns.json and the exe. True when there is no problem.
+// A plugin of Data touched without its bytes changing (a redeploy) is not a problem: only a plugin added or removed, a
+// stamped plugin whose bytes changed, or an unstamped one that now names the target as a master is. Such touches go to
+// *notes (when given). plan.json is stamped too (plan.sha256 beside it): a hand-edited plan is refused.
 bool PlanCheck(const Value& plan, const std::wstring& planDir, const std::wstring& exePath, const std::wstring& patternsPath,
-               std::vector<std::string>* problems);
+               std::vector<std::string>* problems, std::vector<std::string>* notes = nullptr);
 
 // The plugin files of a folder as text, one "name|size|mtime" line each (sorted by lower-case name), and the SHA-256
 // of that text.

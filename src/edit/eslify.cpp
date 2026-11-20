@@ -392,19 +392,35 @@ bool ReadText(const std::filesystem::path& p, std::string* out) {
 }  // namespace
 
 bool PlanCheck(const Value& plan, const std::wstring& planDir, const std::wstring& exePath, const std::wstring& patternsPath,
-               std::vector<std::string>* problems) {
+               std::vector<std::string>* problems, std::vector<std::string>* notes) {
     const size_t before = problems->size();
     const std::wstring data = Wide(StrOf(plan, "data"));
     if (StrOf(plan, "format") != "skqeedit-eslify-plan") problems->push_back("it is not an eslify plan");
+    // plan.json itself: what verify reads from it (the records, order_free_lists, known_lookalikes) is as the tool wrote it.
+    {
+        std::string now, want;
+        if (!FileSha256(planDir + L"\\plan.json", &now)) {
+            problems->push_back("cannot read plan.json in " + Narrow(planDir));
+        } else if (!ReadText(std::filesystem::path(planDir) / L"plan.sha256", &want)) {
+            problems->push_back("plan.sha256 (the stamp of plan.json) is missing: the plan cannot be trusted");
+        } else {
+            while (!want.empty() && (want.back() == '\n' || want.back() == '\r' || want.back() == ' ')) want.pop_back();
+            if (Lower(want) != Lower(now)) problems->push_back("plan.json changed since the plan was made (it does not match plan.sha256)");
+        }
+    }
     // Every plugin the plan read.
+    std::set<std::string> stamped, badStamp;
     if (const Value* st = plan.Find("stamps")) {
         for (const Value& s : st->Items()) {
             const std::string name = StrOf(s, "plugin");
+            stamped.insert(Lower(name));
             FileStamp now;
             if (!StampFile(data + L"\\" + Wide(name), &now)) {
                 problems->push_back(name + ": cannot read the original in Data (it was there when the plan was made)");
+                badStamp.insert(Lower(name));
             } else if (now.size != static_cast<uint64_t>(IntOf(s, "size")) || now.crc32 != StrOf(s, "crc32") || now.sha256 != StrOf(s, "sha256")) {
                 problems->push_back(name + ": the original in Data changed since the plan was made (size, CRC32 or SHA-256 differ from the stamp)");
+                badStamp.insert(Lower(name));
             }
         }
     }
@@ -423,32 +439,60 @@ bool PlanCheck(const Value& plan, const std::wstring& planDir, const std::wstrin
     if (const Value* pt = inputs->Find("plugins_txt")) hashIs(Wide(StrOf(*pt, "path")), StrOf(*pt, "sha256"), "plugins.txt (" + StrOf(*pt, "path") + ")");
     if (const Value* files = inputs->Find("files"))
         for (const Value& f : files->Items()) hashIs(planDir + L"\\" + Wide(StrOf(f, "file")), StrOf(f, "sha256"), "the plan's file " + StrOf(f, "file"));
-    // Data's plugin listing: a plugin added since may name the target as a master.
+    // Data's plugin listing (name, size, time). A plugin added or removed, a stamped one whose bytes changed (the stamps
+    // above), or an unstamped one that now names the target as a master refuses the plan; a plugin merely touched (a
+    // redeploy rewrites times) does not.
     std::string text, sha;
     if (!DataListing(data, &text, &sha)) {
         problems->push_back("cannot list the plugins of " + Narrow(data));
     } else if (sha != StrOf(*inputs, "data_listing_sha256")) {
         std::string was;
-        std::string detail;
-        if (ReadText(std::filesystem::path(planDir) / L"data_listing.txt", &was)) {
-            std::set<std::string> a, b;
-            for (const auto& l : LinesOf(was)) a.insert(l);
-            for (const auto& l : LinesOf(text)) b.insert(l);
-            std::map<std::string, int> kinds;
+        if (!ReadText(std::filesystem::path(planDir) / L"data_listing.txt", &was)) {
+            problems->push_back("data_listing.txt of the plan cannot be read");
+        } else {
+            auto parse = [](const std::string& t) {
+                std::map<std::string, std::pair<std::string, std::string>> m;  // lower name -> (name, size|time)
+                for (const auto& l : LinesOf(t)) {
+                    const size_t bar = l.find('|');
+                    if (bar == std::string::npos) continue;
+                    m[Lower(l.substr(0, bar))] = {l.substr(0, bar), l.substr(bar + 1)};
+                }
+                return m;
+            };
+            const auto a = parse(was), b = parse(text);
+            const std::string targetName = StrOf(plan, "plugin");
             std::vector<std::string> shown;
-            auto nameOf = [](const std::string& l) { return l.substr(0, l.find('|')); };
-            std::set<std::string> namesA, namesB;
-            for (const auto& l : a) namesA.insert(Lower(nameOf(l)));
-            for (const auto& l : b) namesB.insert(Lower(nameOf(l)));
-            for (const auto& l : b)
-                if (!a.count(l)) shown.push_back(nameOf(l) + (namesA.count(Lower(nameOf(l))) ? " (changed)" : " (added)"));
-            for (const auto& l : a)
-                if (!b.count(l) && !namesB.count(Lower(nameOf(l)))) shown.push_back(nameOf(l) + " (removed)");
-            for (size_t i = 0; i < shown.size() && i < 8; ++i) detail += (detail.empty() ? ": " : ", ") + shown[i];
-            if (shown.size() > 8) detail += ", ... (" + std::to_string(shown.size()) + " in all)";
+            for (const auto& [low, nl] : b) {
+                auto it = a.find(low);
+                if (it == a.end()) {
+                    shown.push_back(nl.first + " (added)");
+                } else if (it->second.second != nl.second) {
+                    if (stamped.count(low)) {
+                        if (!badStamp.count(low) && notes) notes->push_back(nl.first + ": its size or modified time changed since the plan, its bytes did not");
+                        continue;
+                    }
+                    std::vector<std::string> masters;
+                    std::string why;
+                    if (!ReadTes4Masters(data + L"\\" + Wide(nl.first), &masters, &why)) {
+                        shown.push_back(nl.first + " (changed, and it does not read)");
+                        continue;
+                    }
+                    bool names = false;
+                    for (const auto& m : masters) names = names || Lower(m) == Lower(targetName);
+                    if (names) shown.push_back(nl.first + " (changed, and now names " + targetName + " as a master)");
+                    else if (notes) notes->push_back(nl.first + ": its size or modified time changed since the plan; it does not name " + targetName + ", so it does not matter");
+                }
+            }
+            for (const auto& [low, nl] : a)
+                if (!b.count(low)) shown.push_back(nl.first + " (removed)");
+            if (!shown.empty()) {
+                std::string detail;
+                for (size_t i = 0; i < shown.size() && i < 8; ++i) detail += (detail.empty() ? ": " : ", ") + shown[i];
+                if (shown.size() > 8) detail += ", ... (" + std::to_string(shown.size()) + " in all)";
+                problems->push_back("the plugins in Data changed since the plan was made" + detail +
+                                    "; a plugin added, removed or replaced may name the target as a master, so plan again");
+            }
         }
-        problems->push_back("the plugins in Data changed since the plan was made" + detail +
-                            "; a plugin added or replaced may name the target as a master, so plan again");
     }
     return problems->size() == before;
 }
@@ -476,7 +520,7 @@ void Canon(Value* v) {
 // a condition chains to the next one); FormIDs pointing at the target (index idx) shown as M:<object>, old objects
 // mapped to new when `mapOld` (the original). Only the signatures in `orderFree` have their list values sorted.
 std::vector<std::string> Shape(const Plugin& pl, const Record& r, int idx, const std::unordered_map<uint32_t, uint32_t>& oldToNew, bool mapOld,
-                               const std::set<std::string>& orderFree) {
+                               const std::set<std::string>& orderFree, std::map<std::string, int>* relaxed = nullptr) {
     Plugin::FormIdMap cb = [&](uint32_t fid, const std::string&) -> Value {
         const uint32_t hi = fid >> 24;
         uint32_t obj = fid & 0xFFFFFF;
@@ -491,7 +535,10 @@ std::vector<std::string> Shape(const Plugin& pl, const Record& r, int idx, const
     };
     std::vector<std::string> out;
     for (auto& f : pl.Fields(r, &cb)) {
-        if (orderFree.count(f.sig)) Canon(&f.value);
+        if (orderFree.count(f.sig)) {
+            Canon(&f.value);
+            if (relaxed) ++(*relaxed)[f.sig];
+        }
         std::string j;
         WriteJson(f.value, &j);
         out.push_back(f.sig + "=" + j);
@@ -578,6 +625,15 @@ std::vector<Chain> ChainsOf(const Plugin& pl) {
         }
     }
     return out;
+}
+
+// Groups with nothing in them. Renumbering can drop an emptied block, never add an empty group.
+size_t EmptyGroups(const Plugin& pl) {
+    const auto& nodes = pl.nodes();
+    size_t n = 0;
+    for (size_t i = 0; i < nodes.size(); ++i)
+        if (nodes[i].isGroup && (i + 1 >= nodes.size() || nodes[i + 1].depth <= nodes[i].depth)) ++n;
+    return n;
 }
 
 // Group types whose label is a FormID (a world, a cell, a topic): renumbered with the record.
@@ -669,6 +725,29 @@ VerifyReport VerifyCompacted(const Value& plan, const MapDocument& map, const st
             if (!planned.count(Lower(name))) FAIL(name + ": a plugin in the compacted folder that the plan does not name (neither the target nor one of its dependents)");
         }
     }
+    // Files that are not plugins or Strings: not accounted for here (outside files are phase 4's); the folder is what gets shipped.
+    {
+        std::vector<std::string> other;
+        std::error_code ec;
+        for (auto it = std::filesystem::recursive_directory_iterator(compacted, ec); !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
+            std::error_code e2;
+            if (!it->is_regular_file(e2)) continue;
+            const std::filesystem::path rel = std::filesystem::relative(it->path(), compacted, e2);
+            const std::string top = Lower(Narrow(*rel.begin()));
+            if (top == "strings" || top == "skqe-eslification") continue;
+            const std::string ext = Lower(Narrow(it->path().extension().wstring()));
+            if (rel.has_parent_path() == false && (ext == ".esp" || ext == ".esm" || ext == ".esl")) continue;  // plugins: above
+            other.push_back(Narrow(rel.wstring()));
+        }
+        if (!other.empty()) {
+            std::string list;
+            for (size_t i = 0; i < other.size() && i < 20; ++i) list += (list.empty() ? "" : ", ") + other[i];
+            if (other.size() > 20) list += ", ... (" + std::to_string(other.size()) + " in all)";
+            WARN(std::to_string(other.size()) + " file(s) in the compacted folder that verify does not account for (not plugins, not Strings): " + list);
+        }
+    }
+    std::map<std::string, int> relaxedLists;       // order_free_lists signatures actually applied
+    std::set<std::string> usedLookalikes;          // known_lookalikes spots actually accepted
     // Plugins that need no change are byte-identical to the original when they are in the folder.
     for (const auto& [name, why] : untouched) {
         const std::filesystem::path p = compacted / Wide(name);
@@ -730,6 +809,9 @@ VerifyReport VerifyCompacted(const Value& plan, const MapDocument& map, const st
             else ++rep.fails;
         };
         if (saved->masters() != orig->masters()) fail(name + ": its master list changed");
+        if (EmptyGroups(*saved) > EmptyGroups(*orig))
+            fail(name + ": the compacted plugin has " + std::to_string(EmptyGroups(*saved)) + " empty group(s), the original " + std::to_string(EmptyGroups(*orig)) +
+                 " (renumbering never adds a group with nothing in it)");
 
         // ---- TES4, subrecord by subrecord
         {
@@ -938,6 +1020,7 @@ VerifyReport VerifyCompacted(const Value& plan, const MapDocument& map, const st
                         } else {
                             const std::string spot = name + "|" + Hex8(s.formId) + "|" + sig + "@" + std::to_string(k);
                             if (!lookalikes.count(Lower(spot))) undecodedHits.push_back(sig + "@" + std::to_string(k));
+                            else usedLookalikes.insert(Lower(spot));
                         }
                     }
                 });
@@ -949,7 +1032,7 @@ VerifyReport VerifyCompacted(const Value& plan, const MapDocument& map, const st
                 for (size_t k = 0; k < undecodedHits.size() && k < 3; ++k) spots += (spots.empty() ? "" : ", ") + undecodedHits[k];
                 fail(rec + ": " + std::to_string(undecodedHits.size()) + " old FormID(s) left in a subrecord the decoder cannot read (" + spots +
                      "): not accepted unless the plan lists that spot as not a FormID");
-            } else if (Shape(*orig, o, idx, oldToNew, true, orderFree) == Shape(*saved, s, idx, oldToNew, false, orderFree)) {
+            } else if (Shape(*orig, o, idx, oldToNew, true, orderFree, &relaxedLists) == Shape(*saved, s, idx, oldToNew, false, orderFree)) {
                 if (decodedHits)
                     WARN(rec + ": " + std::to_string(decodedHits) + " value(s) that look like an old FormID are left in data the decoder reads as non-FormID "
                          "(a coincidence in e.g. navmesh triangles): expected");
@@ -968,6 +1051,12 @@ VerifyReport VerifyCompacted(const Value& plan, const MapDocument& map, const st
                (it.isTarget ? ", ESL flag " + std::string(BoolOfKey(*target, "esl_flag", false) ? "set" : "not set (.esl)") + ", next object ID " + StrOf(*target, "next_object_id") : std::string()));
     }
     (void)NOTE;
+    // Every relaxation the plan carries and verify applied is said, even when the plan is genuine.
+    for (const std::string& sig : orderFree)
+        WARN("plan.json's order_free_lists names " + sig + ": the list values of " + sig + " were compared as sets in " + std::to_string(relaxedLists[sig]) +
+             " listed record(s) (their order is not checked)");
+    for (const std::string& spot : lookalikes)
+        WARN("plan.json's known_lookalikes lists " + spot + ": " + (usedLookalikes.count(spot) ? "old-looking bytes there were accepted as not a FormID" : "not met in the compacted plugins"));
     return rep;
 }
 
