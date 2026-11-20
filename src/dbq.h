@@ -40,6 +40,11 @@ struct Table {
     std::vector<bool> numeric;  // per column: right-align
 };
 
+// CSV export: a column whose every non-empty cell is a record ("Plugin.esm:XXXXXX edid \"name\"", the plugin name up to the
+// last ':' before the hex) becomes three columns <col>_formid, <col>_edid, <col>_name; an empty part is an empty field.
+// Other columns, the table view and --json are unchanged.
+Table SplitRecordColumns(const Table& t);
+
 struct Answer {
     enum class Kind { Rows, Detail, Ask, Unknown, Error, Info };
     Kind kind = Kind::Error;

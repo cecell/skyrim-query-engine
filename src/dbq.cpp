@@ -5976,6 +5976,55 @@ const DbInfo& Engine::assets() const { return impl_->ainfo; }
 Answer Engine::Ask(const std::string& q, const Interpretation* last, int64_t offset, int64_t page) {
     return impl_->AskQ(q, last, offset, page);
 }
+Table SplitRecordColumns(const Table& t) {
+    static const std::regex rec("^(.+?\\.es[mpl]):([0-9A-Fa-f]{6,8})(?: ([^ \"][^ ]*))?(?: \"(.*)\")?$", std::regex::icase);
+    std::vector<bool> isRec(t.columns.size(), false);
+    for (size_t c = 0; c < t.columns.size(); ++c) {
+        size_t seen = 0;
+        bool all = true;
+        for (const auto& r : t.rows) {
+            if (c >= r.size() || r[c].empty()) continue;
+            ++seen;
+            if (!std::regex_match(r[c], rec)) {
+                all = false;
+                break;
+            }
+        }
+        isRec[c] = all && seen > 0;
+    }
+    Table out;
+    for (size_t c = 0; c < t.columns.size(); ++c) {
+        if (isRec[c]) {
+            out.columns.push_back(t.columns[c] + "_formid");
+            out.columns.push_back(t.columns[c] + "_edid");
+            out.columns.push_back(t.columns[c] + "_name");
+        } else {
+            out.columns.push_back(t.columns[c]);
+        }
+    }
+    for (const auto& r : t.rows) {
+        std::vector<std::string> row;
+        for (size_t c = 0; c < t.columns.size(); ++c) {
+            const std::string cell = c < r.size() ? r[c] : "";
+            std::smatch m;
+            if (isRec[c]) {
+                if (!cell.empty() && std::regex_match(cell, m, rec)) {
+                    row.push_back(m[1].str() + ":" + m[2].str());
+                    row.push_back(m[3].matched ? m[3].str() : "");
+                    row.push_back(m[4].matched ? m[4].str() : "");
+                } else {
+                    row.insert(row.end(), 3, "");
+                }
+            } else {
+                row.push_back(cell);
+            }
+        }
+        out.rows.push_back(row);
+    }
+    out.numeric.assign(out.columns.size(), false);
+    return out;
+}
+
 Answer Engine::Run(const Interpretation& in, int64_t offset, int64_t page) { return impl_->RunInterp(in, offset, page); }
 bool Engine::Teach(const std::string& line, std::string* message) { return impl_->Teach(line, message); }
 

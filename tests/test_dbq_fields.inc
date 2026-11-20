@@ -630,6 +630,29 @@ inline void Run() {
         CHECK(total == "75%");                  // the total did not change
     }
 
+    // CSV export: record cells split into <col>_formid / _edid / _name; other columns stay
+    {
+        dbq::Table t;
+        t.columns = {"record", "note", "item"};
+        t.rows = {{"Skyrim.esm:013475 Alvor \"Alvor\"", "a, b", "Open World Loot.esp:000810 aaa_Edid"},
+                  {"Skyrim.esm:013BBF Nazeem", "", "Open World Loot.esp:000B14 \"Only a name\""},
+                  {"Skyrim.esm:01CB8C", "x", ""},
+                  {"My Mod.esp:0A26FD edid2 \"Name, with comma\"", "y", "Open World Loot.esp:000821"}};
+        const dbq::Table c = dbq::SplitRecordColumns(t);
+        CHECK(c.columns.size() == 7);
+        CHECK(c.columns[0] == "record_formid" && c.columns[1] == "record_edid" && c.columns[2] == "record_name" && c.columns[3] == "note" && c.columns[4] == "item_formid");
+        CHECK(c.rows[0][0] == "Skyrim.esm:013475" && c.rows[0][1] == "Alvor" && c.rows[0][2] == "Alvor" && c.rows[0][3] == "a, b");
+        CHECK(c.rows[1][0] == "Skyrim.esm:013BBF" && c.rows[1][1] == "Nazeem" && c.rows[1][2].empty());     // no name: empty field
+        CHECK(c.rows[2][0] == "Skyrim.esm:01CB8C" && c.rows[2][1].empty() && c.rows[2][2].empty() && c.rows[2][4].empty());  // id only, and an empty cell
+        CHECK(c.rows[1][4] == "Open World Loot.esp:000B14" && c.rows[1][5].empty() && c.rows[1][6] == "Only a name");     // a name but no EditorID
+        CHECK(c.rows[3][0] == "My Mod.esp:0A26FD" && c.rows[3][1] == "edid2" && c.rows[3][2] == "Name, with comma");      // plugin names may hold spaces
+        dbq::Table plain;
+        plain.columns = {"a", "b"};
+        plain.rows = {{"Skyrim.esm:013475 Alvor", "text"}, {"not a record", "text"}};  // one non-record cell: the column is not split
+        const dbq::Table p2 = dbq::SplitRecordColumns(plain);
+        CHECK(p2.columns.size() == 2 && p2.rows[0][0] == "Skyrim.esm:013475 Alvor");
+    }
+
     // paging an x_field answer through Run
     a = ask("how many female npcs from Mod.esp have a weapon in their inventory");
     Answer p2 = e.Run(a.interp, 1, 2);

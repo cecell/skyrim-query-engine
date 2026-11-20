@@ -186,16 +186,18 @@ std::string CsvField(const std::string& s) {
     for (char c : s) o += c == '"' ? "\"\"" : std::string(1, c);
     return o + "\"";
 }
-void PrintCsv(const Answer& a) {
+std::string CsvText(const Answer& a) {
+    const skqe::dbq::Table t = skqe::dbq::SplitRecordColumns(a.table);  // record cells: <col>_formid, <col>_edid, <col>_name
     std::string out;
-    for (size_t c = 0; c < a.table.columns.size(); ++c) out += (c ? "," : "") + CsvField(a.table.columns[c]);
+    for (size_t c = 0; c < t.columns.size(); ++c) out += (c ? "," : "") + CsvField(t.columns[c]);
     out += "\n";
-    for (const auto& r : a.table.rows) {
+    for (const auto& r : t.rows) {
         for (size_t c = 0; c < r.size(); ++c) out += (c ? "," : "") + CsvField(r[c]);
         out += "\n";
     }
-    Out(out);
+    return out;
 }
+void PrintCsv(const Answer& a) { Out(CsvText(a)); }
 void PrintJson(const Answer& a) {
     using skqe::Value;
     Value m = Value::Map();
@@ -848,13 +850,7 @@ int RunConsole(Engine& e, std::vector<std::wstring> dbs, int64_t pageSize, NoDb&
             if (cmd.size() > 5) {
                 FILE* f = nullptr;
                 if (_wfopen_s(&f, W(cmd.substr(5)).c_str(), L"wb") == 0 && f) {
-                    std::string csv;
-                    for (size_t c = 0; c < all.table.columns.size(); ++c) csv += (c ? "," : "") + CsvField(all.table.columns[c]);
-                    csv += "\n";
-                    for (const auto& r : all.table.rows) {
-                        for (size_t c = 0; c < r.size(); ++c) csv += (c ? "," : "") + CsvField(r[c]);
-                        csv += "\n";
-                    }
+                    const std::string csv = CsvText(all);
                     fwrite(csv.data(), 1, csv.size(), f);
                     fclose(f);
                     Out(std::string("  ") + GREEN + "Wrote " + Grouped(static_cast<int64_t>(all.table.rows.size())) + " rows to " + cmd.substr(5) + RESET + "\n\n");
