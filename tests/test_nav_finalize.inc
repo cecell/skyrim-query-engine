@@ -1128,6 +1128,8 @@ void TestFinSplitThresholds() {
     CHECK(run.r.ok);
     PNav pc = ReadNav(run.Out(), 0x800);
     CHECK(pc.found && pc.v.size() == 6 && pc.t.size() == 4 && pc.links.size() == 3);
+    // The Creation Kit makes the point farthest from the edge's start first: it is vertex 4, the nearer one vertex 5.
+    CHECK(pc.v.size() == 6 && pc.v[4] == (std::array<float, 3>{4096, 1700, 0}) && pc.v[5] == (std::array<float, 3>{4096, 1300, 0}));
 }
 
 // M6: --grid safe widens a cell by 0.01: a triangle 0.005 short of a cell edge is listed in the next cell only by safe.
@@ -1679,22 +1681,27 @@ void TestFinCk() {
     std::map<std::string, std::pair<std::unique_ptr<Plugin>, std::shared_ptr<navfin::FileScan>>> files;
     std::unique_ptr<Fixture> keep;
     uint64_t ran = 0, refused = 0;
-    for (const CkCase& c : kCkCases) {
-        const std::filesystem::path in = std::filesystem::path(kFinCkDir) / L"plugins" / (std::string(c.name) + ".esp");
-        const std::filesystem::path ckp = std::filesystem::path(kFinCkDir) / L"out" / (std::string(c.name) + ".fin.esp");
-        if (!FinExists(in) || !FinExists(ckp)) continue;
-        Bytes input = ReadBytes(in);
+    struct CkRun {
+        CkCase c;
+        std::filesystem::path in, ck;
+        bool split;
+    };
+    // One run: the op on the input plugin, then the navmeshes the CK wrote against ours.
+    auto runOne = [&](const CkRun& run, CkTotals* tot, uint64_t* ranCount, uint64_t* refusedCount) {
+        const CkCase& c = run.c;
+        if (!FinExists(run.in) || !FinExists(run.ck)) return;
+        Bytes input = ReadBytes(run.in);
         Fixture f(input, (std::string(c.name) + ".esp").c_str());
         f.ed->SetDataFolder(kFinGameData);
         if (keep) f.ed->AdoptNavCache(*keep->ed);
-        OpResult r = f.ed->Apply(Op((std::string("{\"op\":\"finalize-navmesh\",\"cell\":\"") + c.cell + "\"}").c_str()));
+        OpResult r = f.ed->Apply(Op((std::string("{\"op\":\"finalize-navmesh\",\"cell\":\"") + c.cell + (run.split ? "\",\"split-tjunctions\":\"yes\"}" : "\"}")).c_str()));
         if (!keep) keep = std::make_unique<Fixture>(input, "keep.esp"), keep->ed->SetDataFolder(kFinGameData), keep->ed->AdoptNavCache(*f.ed);
         if (!r.ok) {
-            ++refused;
+            ++*refusedCount;
             printf("  %s: %s: %s\n", c.name, r.code.c_str(), r.message.c_str());
-            continue;
+            return;
         }
-        ++ran;
+        ++*ranCount;
         // The load order as the input plugin names it (its masters, each with its own masters first): the doors as they stand.
         std::vector<std::shared_ptr<navfin::FileScan>> scans;
         {
@@ -1711,8 +1718,10 @@ void TestFinCk() {
             }
         }
         const navfin::View view = navfin::BuildView(scans);
-        CompareCk(c, input, f.Out(), ReadBytes(ckp), &t, &firstDiff, view);
-    }
+        CompareCk(c, input, f.Out(), ReadBytes(run.ck), tot, &firstDiff, view);
+    };
+    for (const CkCase& c : kCkCases)
+        runOne({c, std::filesystem::path(kFinCkDir) / L"plugins" / (std::string(c.name) + ".esp"), std::filesystem::path(kFinCkDir) / L"out" / (std::string(c.name) + ".fin.esp"), false}, &t, &ran, &refused);
     printf("  finalize against the CK: %llu runs (%llu refused), %llu navmeshes: %llu exact; geometry %llu, resolved links %llu (of %llu edges), table order where written %llu (kept as was %llu), doors %llu (table order where written %llu, kept as was %llu), flags %llu, cover %llu, grid header %llu;\n"
            "    grid entries %llu differ of %llu (%llu navmeshes of %llu); info entries %llu (links %llu, doors %llu, position %llu, island flag %llu; %llu with no CK entry); door XNDP %llu seen, %llu differ\n",
            static_cast<unsigned long long>(ran), static_cast<unsigned long long>(refused), static_cast<unsigned long long>(t.copies), static_cast<unsigned long long>(t.exact), static_cast<unsigned long long>(t.geometry),
@@ -1736,6 +1745,24 @@ void TestFinCk() {
     CHECK(t.infos >= 15 && t.infoMissing == 0 && t.infoLinks == t.infos && t.infoApprox == t.infos && t.infoIsland == t.infos);
     // The grid's cells: the rule is the Creation Kit's to within degenerate touches (doc: S5, under 0.1% of the entries).
     CHECK(t.gridEntries > 10000 && t.gridDiff * 500 < t.gridEntries);
+    // The two runs with T-junction splits (the hidden CK crashed on them until its tooling was fixed): ours splits the same edges.
+    if (FinExists(kFinBlackbox)) {
+        CkTotals sp;
+        uint64_t sran = 0, srefused = 0;
+        const std::filesystem::path bb(kFinBlackbox);
+        const CkCase ff = {"ff_split", "Skyrim.esm:008FAA"}, mw = {"mixwater", "Skyrim.esm:0095E6"};
+        runOne({ff, bb / L"inputs" / L"fck_FF_split.esp", bb / L"outputs" / L"ff_split.fin.esp", true}, &sp, &sran, &srefused);
+        runOne({mw, bb / L"inputs" / L"fck_MixwaterMillExterior.esp", bb / L"outputs" / L"mixwater.fin.esp", true}, &sp, &sran, &srefused);
+        printf("  finalize with splits against the CK: %llu runs (%llu refused), %llu navmeshes: %llu exact; geometry %llu, resolved links %llu (of %llu edges), link table order where written %llu, door links %llu, flags %llu, cover %llu, grid header %llu, grid entries %llu differ of %llu\n",
+               static_cast<unsigned long long>(sran), static_cast<unsigned long long>(srefused), static_cast<unsigned long long>(sp.copies), static_cast<unsigned long long>(sp.exact), static_cast<unsigned long long>(sp.geometry),
+               static_cast<unsigned long long>(sp.links), static_cast<unsigned long long>(sp.linkEdges), static_cast<unsigned long long>(sp.linkOrder), static_cast<unsigned long long>(sp.doors), static_cast<unsigned long long>(sp.flags),
+               static_cast<unsigned long long>(sp.cover), static_cast<unsigned long long>(sp.gridHeader), static_cast<unsigned long long>(sp.gridDiff), static_cast<unsigned long long>(sp.gridEntries));
+        if (!firstDiff.empty()) printf("    first difference so far: %s\n", firstDiff.c_str());
+        CHECK(sran == 2 && srefused == 0);
+        // Every field of every navmesh the CK wrote agrees but a few grid entries (degenerate touches), new vertex order included.
+        CHECK(sp.copies >= 20 && sp.geometry == 0 && sp.links == 0 && sp.linkOrder == 0 && sp.doors == 0 && sp.flags == 0 && sp.cover == 0 && sp.gridHeader == 0);
+        CHECK(sp.gridDiff * 500 < sp.gridEntries);
+    }
 }
 
 // --- the Bethesda masters ---------------------------------------------------------------------------------------------

@@ -838,14 +838,18 @@ Outcome FinalizeCell(const World& world, Handle cellId, const Options& opt) {
                 Nav& n = w.Get(first.nav);
                 uint32_t tri = first.tri;
                 int edge = first.edge;
-                for (const V3& q : pts) {
+                // The points are made from the one farthest from a0 down, each time splitting the part that still reaches a0 (the
+                // appended triangle (q, o, a0), its edge 2): the Creation Kit's order, which numbers the new vertices that way.
+                for (size_t qi = pts.size(); qi-- > 0;) {
+                    const V3& q = pts[qi];
                     const Tri before = n.tris[tri];
                     const V3 pa0 = n.verts[before.v[edge]], po = n.verts[before.v[(edge + 2) % 3]];
                     const uint32_t newTri = static_cast<uint32_t>(n.tris.size());
                     const uint32_t old = tri;
-                    tri = SplitEdge(n, tri, edge, q);
+                    SplitEdge(n, tri, edge, q);
                     RepointAfterSplit(w, first_nav, old, newTri, pa0, po);
-                    edge = 2;  // the rest of the edge, q to a1
+                    tri = newTri;
+                    edge = 2;  // the rest of the edge, a0 to q
                 }
             }
             // Pass 2: match and link.
