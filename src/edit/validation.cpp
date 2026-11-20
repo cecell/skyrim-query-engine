@@ -1,6 +1,7 @@
 // The validation layer of `skqeedit check`. See validation.h.
 #include "edit/persistence.h"
 #include "edit/validation.h"
+#include "edit/cycles.h"
 
 #include <algorithm>
 #include <atomic>
@@ -2022,6 +2023,8 @@ std::vector<std::string> CodeRuleIds() {
     for (const char* f : kFileRules) ids.push_back(f);
     // The persistence rules, run by check itself (persistence.h).
     for (const auto& p : PersistenceRuleIds()) ids.push_back(p);
+    // The cycle rules, run by check itself (cycles.h).
+    for (const auto& c : CycleRuleIds()) ids.push_back(c);
     return ids;
 }
 

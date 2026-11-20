@@ -2272,6 +2272,15 @@ was not asked to change as it was.
       --no-validation: off. --rule ID,PREFIX*,..: only those rules (a rule
       below the severity filter, or not checked, is said on stderr). A bad row
       of the rule file is skipped and named; the other rules run.
+      Cycles: a leveled list (LVLI, LVLN, LVSP), an NPC_ template chain (TPLT),
+      a world's parent chain (WNAM, where PNAM says it takes the parent's land,
+      LOD or climate), a location's (PNAM) or a perk's (NNAM) that leads back to
+      itself is a structural error (LEVELED_CYCLE, TEMPLATE_CYCLE,
+      WORLD_PARENT_CYCLE, LOCATION_PARENT_CYCLE, PERK_CHAIN_CYCLE; the rules
+      X-LVLI-CYCLE .. X-PERK-NNAM-CYCLE, which --rule selects): one finding per
+      cycle with its forms and what the game does, found through the masters'
+      files (--data) with each form's winning copy. The edit ops refuse to
+      create one (code cycle; force writes it with a warning).
       Exit code: 1 when a plugin has a structural error; validation findings
       do not change it unless --strict is given (then an error-severity rule
       finding counts too). --fix fixes structural findings only (rule

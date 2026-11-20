@@ -1,5 +1,6 @@
 #include "edit/ops.h"
 #include "edit/check.h"
+#include "edit/cycles.h"
 #include "edit/field_model.h"
 #include "edit/persistence.h"
 
@@ -9781,6 +9782,7 @@ struct Editor::Impl {
 #include "edit/ops_scripts.inc"
 #include "edit/ops_clean.inc"
 #include "edit/ops_items.inc"
+#include "edit/ops_cycles.inc"
 
     bool Dispatch(const Value& op) {
         if (op.kind() != Value::Kind::Map) return Fail("bad_op", "an op is a JSON object");
@@ -10050,7 +10052,7 @@ int Editor::GridLand(uint32_t world, int32_t gx, int32_t gy, uint32_t* landWorld
     return im.GridHasLand(*landWorld, gx, gy);
 }
 
-int Editor::SeenListOf(uint32_t stored, SeenList* out) {
+int Editor::SeenListOf(uint32_t stored, SeenList* out, bool mastersOnly) {
     Impl im(*this);
     *out = SeenList{};
     auto fill = [&](const Document& d, const Node& n, const std::vector<std::string>& dm, bool own) {
@@ -10058,21 +10060,26 @@ int Editor::SeenListOf(uint32_t stored, SeenList* out) {
         out->editorId = Impl::EditorIdOf(n);
         out->flags = n.flags();
         out->own = own;
-        if (out->type != "LVLI" && out->type != "LVLN" && out->type != "LVSP") return;
-        std::vector<FormRef> refs;
-        RefsOfRecord(n, false, *data_->catalog, &refs);
-        for (const FormRef& r : refs) {
-            if (!SigIs(r.sig, "LVLO") || r.path != "reference" || r.value == 0) continue;
-            uint32_t ours = own ? r.value : im.OursFrom(d, dm, r.value);
-            if (ours != UINT32_MAX) out->entries.push_back(ours);
+        CycleFields cf;
+        if (!CycleKindOf(out->type) || !ReadCycleFields(n, &cf)) return;
+        out->chanceNone = cf.chanceNone;
+        out->listFlags = cf.listFlags;
+        out->useParent = cf.useParent;
+        for (size_t i = 0; i < cf.targets.size(); ++i) {
+            uint32_t ours = own ? cf.targets[i] : im.OursFrom(d, dm, cf.targets[i]);
+            if (ours == UINT32_MAX) continue;
+            out->entries.push_back(ours);
+            if (i < cf.counts.size()) out->counts.push_back(cf.counts[i]);
         }
     };
     uint32_t h = stored >> 24;
     uint32_t key = h >= im.SelfIndex() ? (im.SelfIndex() << 24 | (stored & 0xFFFFFF)) : stored;
-    if (const auto* found = doc_->Find(key); found && !found->empty()) {
-        if (const Node* n = doc_->At((*found)[0])) {
-            fill(*doc_, *n, masters_, true);
-            return 1;
+    if (!mastersOnly) {
+        if (const auto* found = doc_->Find(key); found && !found->empty()) {
+            if (const Node* n = doc_->At((*found)[0])) {
+                fill(*doc_, *n, masters_, true);
+                return 1;
+            }
         }
     }
     if (h >= im.SelfIndex()) return 0;
@@ -10190,7 +10197,8 @@ OpResult Editor::Apply(const Value& op) {
     Impl impl(*this);
     bool ok = false;
     try {
-        ok = impl.Dispatch(op) && impl.CheckPlacedRefs(before, StrOr(op, "op", ""), BoolOr(op, "force", false)) &&
+        ok = impl.Dispatch(op) && impl.CheckCycles(before, StrOr(op, "op", ""), BoolOr(op, "force", false)) &&
+             impl.CheckPlacedRefs(before, StrOr(op, "op", ""), BoolOr(op, "force", false)) &&
              impl.CheckPersistenceRules(before, StrOr(op, "op", ""), BoolOr(op, "force", false));
     } catch (const std::exception& ex) {
         impl.Fail("internal", ex.what());
@@ -11183,7 +11191,10 @@ const char* OpHelp() {
       printable ASCII (bad_value), unique in the plugin (duplicate_edid), ""
       removes it; a GMST's is never removed or given another first letter
       (its value type), a GMST override's is not changed (gmst_edid; force). WRLD WNAM: no world its own parent, no loop
-      (circular_parent). CELL: the interior bit of DATA and a grid cell's
+      (circular_parent). A cycle: a leveled list that reaches itself through its entries, an NPC_ template (TPLT)
+      chain, a world's use-parent bits (PNAM) that close a loop of WNAM parents, a location's PNAM or a perk's NNAM
+      chain that returns to its start (also by add-sub, add-record, duplicate, copy-as-new, copy-as-override) is
+      refused: cycle, the cycle named; force writes it with a warning. CELL: the interior bit of DATA and a grid cell's
       XCLC x / y say where it sits and are not changed (cell_placement, also
       by add-sub / remove-sub; force).
   {"op":"set","form":F,"field":"ACBS.flags","value":{"remove":["Is CharGen Face Preset"]}}

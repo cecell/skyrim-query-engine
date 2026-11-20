@@ -35,6 +35,7 @@ struct Finding {
     std::string game;      // what the game or the Creation Kit does with it
     std::string fix;       // the fix that resolves it (see FixOps), or empty: none
     std::string value;     // validation findings: the value the rule rejects
+    std::string rule;      // a structural finding that a validation rule of the same name selects (X-LVLI-CYCLE); or empty
 };
 
 struct CheckOptions {

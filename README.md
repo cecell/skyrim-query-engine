@@ -607,6 +607,11 @@ in `src/edit/ops.h`, with undo, redo and structured results).
   for any other list the order may mean something the catalog can't tell, so it needs `force` (`order_semantic`).
   Quest log entries, scene phases and package data inputs are never moved (other data names them by their place),
   and conditions move with `move-condition`.
+- **No edit makes a cycle**, or is refused (`cycle`; `force` writes it with a warning that names it): an entry that leads a leveled list
+  back to itself (`set` or `add-sub` of an `LVLO`, `add-record`, `duplicate`, `copy-as-new` and `copy-as-override` of a list), an
+  `NPC_` template (`TPLT`) that returns to the actor, a world's `PNAM` use-parent bits that close a loop of parents (a `WNAM` that
+  makes a loop is `circular_parent`, whatever the bits), a location's `PNAM`, a perk's `NNAM`. Judged on the entries the op added, in
+  the graph of the plugin and its masters' files (`--data`; a note says when a master's file can't be read), linear in the graph.
 - **Removing a list item keeps what names it true**, or is refused (`linked_subrecord`; `force` removes the item and
   leaves the rest): a quest stage's `VMAD` fragments go with it (fragments name a stage by number), a log entry's
   fragment too and the stage's later log entries move up; an alias's `VMAD` alias entry goes (script properties that
@@ -954,7 +959,11 @@ than what was written; **note**, harmless (or nothing known to read it).
 | `UNNAMED_RECORD_FLAG` | note | record flag 0x4000 on any other type, where it has no name | |
 | `INVALID_REF` | warning | a FormID that names no record: in this plugin, or (with the masters' files) in its owner or a later master; Skyrim.esm's object IDs below 0x800 (the engine's own forms) are not looked for | |
 | `WRONG_TYPE` | warning | a FormID naming a record of a type its field doesn't hold, where that is known (the table `set` and `add-item` check against; a condition's parameters by its function, its run-on reference a placed reference, a global comparison value a GLOB, as `set` and `add-condition` check them) | |
-| `LEVELED_CYCLE` | error | leveled lists (`LVLI`, `LVLN`, `LVSP`) that reach themselves through their entries, within the plugin or, with the masters' files, through the masters' lists; one finding per cycle with the chain | |
+| `LEVELED_CYCLE` | error | leveled lists that reach themselves through their entries (`LVLO` entries naming a list of the same kind: `LVLI`, `LVLN`, `LVSP`), a list that holds itself included, within the plugin or, with the masters' files, through the masters' lists (each form's winning copy); one finding per cycle with the chain. A cycle the game can't avoid (chance none 0, and every list uses all its entries or has only the looping entry to pick) is described as a crash, any other as not a certain crash. Rules `X-LVLI-CYCLE`, `X-LVLN-CYCLE`, `X-LVSP-CYCLE` | |
+| `TEMPLATE_CYCLE` | error | an `NPC_` whose template chain (`TPLT`, through `NPC_` records only; a leveled actor list ends it) returns to a member, itself included: the game copies every template at startup and crashes. Rule `X-NPC_-TPLT-CYCLE` | |
+| `WORLD_PARENT_CYCLE` | error | a world whose parent chain (`WNAM`) returns to a member while every world in the loop takes its parent's land, LOD or climate (`PNAM` bits 0x01, 0x02, 0x10): the game freezes or crashes when it asks a world of the loop for it. Rule `X-WRLD-WNAM-CYCLE` | |
+| `LOCATION_PARENT_CYCLE` | error | a location whose parent chain (`PNAM`) returns to a member: the game freezes on a location test or a cell's music lookup. Rule `X-LCTN-PNAM-CYCLE` | |
+| `PERK_CHAIN_CYCLE` | error | a perk whose next-perk chain (`NNAM`) returns to a member: the game freezes when the skills menu shows it. Rule `X-PERK-NNAM-CYCLE` | |
 | `CK_CRASH_FIELD` | error | a field signature the Creation Kit crashes on when it loads it there (`XPPA` on cells and placed projectiles, `XAPR` on cells, `PACK` `PKDD`, `PKPT`, `PKE2` with `PKFD`) | |
 | `ITEM_NOT_CLOSED` | warning | an item that runs to an end marker (a quest alias `ALST` / `ALLS` .. `ALED`, a perk entry `PRKE` .. `PRKF`) whose end marker never comes: another such item opens first, or the record ends | |
 | `MEMBER_OUTSIDE_ITEM` | warning | a field written only inside an item that runs to an end marker (a quest alias's `ALRT`, `ALFL`, ...; a perk entry point's `EPFT`, `PRKC`, ...) standing outside every such item | |

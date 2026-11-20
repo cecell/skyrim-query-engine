@@ -250,16 +250,21 @@ public:
     // (SetDataFolder). 1 found, 0 no such record, -1 can't tell (no data folder, or a master's file can't be read).
     // Not thread safe (masters' files are opened on first use).
     int FormTypeOf(uint32_t stored, std::string* type);
-    // A leveled list (or any record) as this plugin sees it: its own record, else the last master's that holds it.
-    // Its type, editor ID, record flags and the FormIDs of its LVLO entries (as this plugin stores them; entries
-    // whose owner this plugin can't name are left out). 1 found, 0 none, -1 can't tell. Not thread safe.
+    // A form as this plugin sees it (cycles.h): its own record, else the last master's that holds it. Its type, editor ID,
+    // record flags, and for the record types of CycleKinds the FormIDs of its cycle field (LVLO.reference of a leveled
+    // list, TPLT, WNAM, a location's PNAM, NNAM), as this plugin stores them (entries whose owner this plugin can't name
+    // are left out). 1 found, 0 none, -1 can't tell. Not thread safe. mastersOnly: skip this plugin's own record (the
+    // form as it stands without it: 0 when only this plugin has it).
     struct SeenList {
         std::string type, editorId;
         uint32_t flags = 0;
         bool own = false;  // this plugin's record (its own or its override)
         std::vector<uint32_t> entries;
+        std::vector<uint16_t> counts;  // leveled lists: each entry's count, parallel to entries
+        uint8_t chanceNone = 0, listFlags = 0;  // leveled lists: LVLD, LVLF
+        uint16_t useParent = 0;                 // worlds: PNAM
     };
-    int SeenListOf(uint32_t stored, SeenList* out);
+    int SeenListOf(uint32_t stored, SeenList* out, bool mastersOnly = false);
     // A master's facts, read from its file in `dir`: in the masters group (.esm, .esl or the ESM flag), and its own
     // masters. False, with a reason, when the file can't be read.
     bool MasterFactsOf(const std::string& name, const std::wstring& dir, bool* masterGroup, std::vector<std::string>* masters,

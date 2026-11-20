@@ -151,6 +151,7 @@ if(SKQE_EDIT)
         src/edit/rebuild.cpp
         src/edit/formid_map.cpp
         src/edit/check.cpp
+        src/edit/cycles.cpp
         src/edit/validation.cpp
         src/edit/persistence.cpp
         src/edit/ops.cpp

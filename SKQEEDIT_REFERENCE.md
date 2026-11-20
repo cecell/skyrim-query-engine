@@ -128,6 +128,7 @@ references are exempt.
 | `cell_placement` | a CELL edit that disagrees with where the cell sits |
 | `layout_dependency` / `readback` | the write would change how later values decode, or does not read back as asked |
 | `linked_subrecord` | a list's count: edit the list instead |
+| `cycle` | the write would make a form lead back to itself (a leveled list that holds itself, an `NPC_` template loop, a world's, location's or perk's parent chain); the message names the cycle; `force` writes it with a warning |
 | `catalog_open` | the catalogue's layout of these bytes is in question: use `raw`, or `force` |
 | `no_pattern` / `not_decodable` / `not_a_leaf` | the subrecord can only be set with `raw` |
 | `load_only` | a field the Creation Kit reads but never writes |
@@ -218,6 +219,28 @@ made temporary is judged with its masters' referrers. `P-090` (warning): a persi
 has no cell with LAND (a world with Use Land Data uses its parent's land at the same grid); a world with no LAND
 at all (its parent's, with Use Land Data) is skipped. `P-091` (info, so off by
 default): a persistent reference with no reason in the plugin and its masters.
+
+## Cycles: `check` and the ops
+
+A form that leads back to itself makes the game recurse or loop: one graph checker over FormID edges, applied to
+leveled lists (`LVLI`, `LVLN`, `LVSP`: an `LVLO` entry naming a list of the same kind), `NPC_` templates (`TPLT`, through
+`NPC_` records only), worlds (`WNAM`, where every world in the loop takes its parent's land, LOD or climate: `PNAM`
+bits 0x01, 0x02, 0x10), locations (`PNAM`) and perks (`NNAM`). The graph spans the plugin and its masters (`--data`),
+each form's winning copy as the plugin sees it; iterative, linear in the graph (a 100,000-list chain is checked in
+well under a second).
+
+- `check`: one structural error per cycle, listing its forms (`Owner.esm:XXXXXX` with the editor ID) and what the game
+  does: codes `LEVELED_CYCLE`, `TEMPLATE_CYCLE`, `WORLD_PARENT_CYCLE`, `LOCATION_PARENT_CYCLE`, `PERK_CHAIN_CYCLE`; so
+  `check` exits 1 without `--strict`. Each finding names its rule (`rule` in `--json`): `X-LVLI-CYCLE`, `X-LVLN-CYCLE`,
+  `X-LVSP-CYCLE`, `X-NPC_-TPLT-CYCLE`, `X-WRLD-WNAM-CYCLE`, `X-LCTN-PNAM-CYCLE`, `X-PERK-NNAM-CYCLE` (listed by
+  `skqeedit rules`; `--rule` limits the cycle checks to the rules named). A leveled-list cycle the game can't avoid (chance
+  none 0, and every list in it uses all its entries or has only the looping entry to pick) is described as a crash;
+  any other is still an error, described as not a certain crash. Without the masters' files a cycle through a master
+  can't be found, and the report says so (`skipped`).
+- Ops: any op that would create a cycle is refused with `cycle` (the message names it; `force` writes it with a
+  warning): `set` / `add-sub` of an `LVLO`, `TPLT`, a world's `PNAM`, a location's `PNAM`, a perk's `NNAM`, `add-record`,
+  `duplicate`, `copy-as-new`, `copy-as-override`. Judged on the entries the op added. A world's `WNAM` that makes a
+  loop of parents stays `circular_parent`, whatever the `PNAM` bits.
 
 ## Ask the tool: `describe`
 

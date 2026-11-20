@@ -19,6 +19,7 @@
 
 #include "edit/persistence.h"
 #include "edit/check.h"
+#include "edit/cycles.h"
 #include "edit/document.h"
 #include "edit/ops.h"
 #include "db_build.h"

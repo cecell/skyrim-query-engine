@@ -14,6 +14,7 @@
 #include <thread>
 #include <unordered_map>
 
+#include "edit/cycles.h"
 #include "edit/persistence.h"
 #include "edit/record_body.h"
 
@@ -58,8 +59,6 @@ std::wstring Widen(const std::string& s) {
 // on every other type the bit has no name).
 bool PartialFormType(const std::string& t) { return t == "CELL" || t == "WRLD" || t == "DIAL"; }
 
-bool IsLeveledList(const std::string& t) { return t == "LVLI" || t == "LVLN" || t == "LVSP"; }
-
 std::string LabelText(uint32_t label) {
     std::string s;
     for (int i = 0; i < 4; ++i) {
@@ -75,7 +74,8 @@ const char* const kCodes[] = {"NOT_A_PLUGIN", "DAMAGED_STRUCTURE", "DAMAGED_RECO
                               "LOW_ID_REF_WITHOUT_171", "LOW_ID_NO_MASTER", "CK_CRASH_FIELD", "HEDR_MISSING", "HEDR_170", "HEDR_094", "HEDR_VERSION_UNKNOWN",
                               "HEDR_COUNT", "NEXT_OBJECT_ID", "NEXT_OBJECT_ID_LIGHT", "MASTER_DUPLICATE", "MASTER_UNUSED", "MASTER_MISSING",
                               "MASTER_ORDER", "MASTER_GROUP_ORDER", "ONAM_MISSING", "ONAM_EXTRA", "TOP_GROUP_LABEL", "INVALID_REF",
-                              "WRONG_TYPE", "LEVELED_CYCLE", "HEADER_DAMAGED", "LOCALIZED_DAMAGE", "MEMBER_OUTSIDE_ITEM",
+                              "WRONG_TYPE", "LEVELED_CYCLE", "TEMPLATE_CYCLE", "WORLD_PARENT_CYCLE", "LOCATION_PARENT_CYCLE",
+                              "PERK_CHAIN_CYCLE", "HEADER_DAMAGED", "LOCALIZED_DAMAGE", "MEMBER_OUTSIDE_ITEM",
                               "ITEM_NOT_CLOSED"};
 
 bool IsPlaced(const std::string& t) {
@@ -577,85 +577,39 @@ struct Checker {
         }
     }
 
-    // Leveled lists that reach themselves through their entries (LVLI, LVLN, LVSP, mixed too), as this plugin sees
-    // them: its own records and overrides, and with the masters' files the masters' lists (the last master that holds
-    // one wins). Depth first from this file's lists in file order; each cycle once, named from the first list of it
-    // reached; reported when one of its lists is this file's.
+    // Forms that lead back to themselves (cycles.h): leveled lists (LVLI, LVLN, LVSP) through their entries, NPC_ records
+    // through their templates, worlds through a parent whose land, LOD or climate they take, locations, perks. As this
+    // plugin sees them: its own records and overrides, and with the masters' files the masters' forms (the last master
+    // that holds one wins). Depth first from this file's records in file order; each cycle once, named from the first form
+    // of it reached; reported when one of its forms is this file's. A cycle is a structural error: the game crashes or
+    // freezes on it. The rule of a kind (X-LVLI-CYCLE, ...) is selected by --rule like the other code rules.
     void CycleChecks(const std::vector<RecordAt>& recs) {
-        struct Info {
-            int state = 0;  // 0 new, 1 on the path, 2 done
-            int found = 0;
-            Editor::SeenList list;
-        };
-        std::unordered_map<uint32_t, Info> info;
-        uint64_t notFollowed = 0;
-        auto norm = [&](uint32_t id) { return (id >> 24) >= self ? (self << 24 | (id & 0xFFFFFF)) : id; };
-        auto get = [&](uint32_t id) -> Info& {
-            auto [it, fresh] = info.try_emplace(id);
-            if (fresh) {
-                if ((id >> 24) < self && dir.empty() && !doc.Find(id)) it->second.found = -1;
-                else it->second.found = ed.SeenListOf(id, &it->second.list);
+        std::map<std::string, uint64_t> notFollowed;  // label -> forms
+        for (const CycleKind& kind : CycleKinds()) {
+            if (opt.validation.rules) {
+                const ValidationRule* r = opt.validation.rules->Find(kind.rule);
+                if (r && !RuleSelected(*r, opt.validation)) continue;
             }
-            return it->second;
-        };
-        auto name = [&](uint32_t id) {
-            const Info& i = info[id];
-            return i.list.editorId + " [" + i.list.type + ":" + FormKey(id) + "]";
-        };
-        std::set<std::vector<uint32_t>> reported;
-        for (const RecordAt& r : recs) {
-            const std::string type = SigText(r.node->sig());
-            if (!IsLeveledList(type)) continue;
-            const uint32_t start = norm(r.node->formId());
-            if (get(start).state != 0) continue;
-            std::vector<std::pair<uint32_t, size_t>> stack{{start, 0}};
-            info[start].state = 1;
-            while (!stack.empty()) {
-                auto& [id, k] = stack.back();
-                Info& cur = info[id];
-                const bool deleted = (cur.list.flags & 0x20) != 0;
-                if (deleted || k >= cur.list.entries.size()) {
-                    cur.state = 2;
-                    stack.pop_back();
-                    continue;
-                }
-                const uint32_t next = norm(cur.list.entries[k++]);
-                Info& to = get(next);
-                if (to.found < 0) {
-                    ++notFollowed;
-                    continue;
-                }
-                if (to.found == 0 || !IsLeveledList(to.list.type)) continue;
-                if (to.state == 0) {
-                    to.state = 1;
-                    stack.push_back({next, 0});
-                    continue;
-                }
-                if (to.state != 1) continue;
-                // A cycle: from `next` on the path to the top, and back to `next`.
-                size_t from = 0;
-                while (stack[from].first != next) ++from;
-                std::vector<uint32_t> chain;
-                bool ours = false;
-                for (size_t q = from; q < stack.size(); ++q) {
-                    chain.push_back(stack[q].first);
-                    ours = ours || info[stack[q].first].list.own;
-                }
-                std::vector<uint32_t> key = chain;
-                std::sort(key.begin(), key.end());
-                if (!ours || !reported.insert(key).second) continue;
-                std::string text;
-                for (uint32_t c : chain) text += name(c) + " -> ";
-                text += name(next);
-                rep.findings.push_back(Make("error", "LEVELED_CYCLE", FormKey(next), info[next].list.type, "LVLO",
-                                            "leveled list cycle: " + text + " (seen from this plugin and its masters)",
-                                            "picking an entry can lead the game back into the same list without end: a hang or a crash is expected (not measured)",
-                                            ""));
+            std::vector<uint32_t> starts;
+            CycleWalker walker(ed);
+            for (const RecordAt& r : recs)
+                if (SigText(r.node->sig()) == kind.type) starts.push_back(walker.Norm(r.node->formId()));
+            if (starts.empty()) continue;
+            std::vector<uint16_t> masks;
+            const auto cycles = walker.OwnCycles(kind, starts, &masks);
+            for (size_t i = 0; i < cycles.size(); ++i) {
+                const auto& cycle = cycles[i];
+                rep.findings.push_back(Make("error", kind.code, walker.Key(cycle[0]), kind.type, kind.field,
+                                            std::string(kind.what) + " cycle: " + walker.Chain(cycle) + " (" + std::to_string(cycle.size()) +
+                                                (cycle.size() == 1 ? " form" : " forms") + ", seen from this plugin and its masters)",
+                                            CycleGameText(kind, walker.Certain(kind, cycle), masks[i]), ""));
+                rep.findings.back().rule = kind.rule;
             }
+            if (walker.notFollowed()) notFollowed[kind.label] += walker.notFollowed();
         }
-        if (notFollowed && !dir.empty()) {
-            rep.skipped.push_back("leveled lists: " + std::to_string(notFollowed) +
-                                  " entr(ies) in masters' lists not followed (their files can't be read)");
+        if (!dir.empty()) {
+            for (const auto& [label, n] : notFollowed)
+                rep.skipped.push_back(label + ": " + std::to_string(n) + " form(s) in masters' files that can't be read not followed");
         }
     }
 
@@ -796,8 +750,8 @@ struct Checker {
         }
         if (masters.empty()) return;
         if (dir.empty()) {
-            rep.skipped.push_back("masters: no folder with the masters' files (give --data); references into them and leveled lists "
-                                  "through them were not checked");
+            rep.skipped.push_back("masters: no folder with the masters' files (give --data); references into them and cycles through them "
+                                  "(leveled lists, NPC_ templates, world and location parents, perk chains) were not checked");
             return;
         }
         // Facts from the masters' files.
@@ -1059,7 +1013,8 @@ std::string CheckJson(const CheckReport& r) {
         j += "{\"severity\":" + JsonStr(f.severity) + ",\"code\":" + JsonStr(f.code) + ",\"form\":" + JsonStr(f.form) +
              ",\"type\":" + JsonStr(f.type) + ",\"field\":" + JsonStr(f.field) + ",\"what\":" + JsonStr(f.what) +
              ",\"game\":" + JsonStr(f.game) + ",\"fix\":" + JsonStr(f.fix) +
-             (f.value.empty() ? std::string() : ",\"value\":" + JsonStr(f.value)) + "}";
+             (f.value.empty() ? std::string() : ",\"value\":" + JsonStr(f.value)) +
+             (f.rule.empty() ? std::string() : ",\"rule\":" + JsonStr(f.rule)) + "}";
     }
     j += "],\"skipped\":[";
     for (size_t i = 0; i < r.skipped.size(); ++i) j += (i ? "," : "") + JsonStr(r.skipped[i]);
@@ -1091,7 +1046,7 @@ std::string CheckLog(const CheckReport& r) {
             s += "  " + std::string(sev) + " " + f.code + "  " + where + ": " + f.what + ". " + f.game + "\n";
             continue;
         }
-        s += "  " + std::string(sev) + " " + f.code + "  " + where + ": " + f.what + ". Game/CK: " + f.game + ". Fix: " +
+        s += "  " + std::string(sev) + " " + f.code + (f.rule.empty() ? "" : " (" + f.rule + ")") + "  " + where + ": " + f.what + ". Game/CK: " + f.game + ". Fix: " +
              (f.fix.empty() ? "none" : f.fix) + "\n";
     }
     for (const std::string& k : r.skipped) s += "  skipped  " + k + "\n";

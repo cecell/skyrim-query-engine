@@ -215,7 +215,7 @@ void TestCycleThroughMasters() {
     r = CheckOf(npc);
     CHECK(CyclesOf(r, "TEMPLATE_CYCLE").empty());
     bool said = false;
-    for (const auto& k : r.skipped) said = said || (Mentions(k, "template") && Mentions(k, "not followed"));
+    for (const auto& k : r.skipped) said = said || (Mentions(k, "template") && Mentions(k, "not checked"));
     CHECK(said);
     // The winning copy counts: Skyrim.esm's loop BaseA <-> BaseB is gone where Update.esm's BaseB wins.
     Bytes over = PluginWith(0, 0x801, TopOf("LVLI", {{0x00000810, CycList("BaseA", {{0x00000811, 1}})}}), {"Skyrim.esm", "Update.esm"});
@@ -318,10 +318,10 @@ void TestCycleOpsNewForms() {
     {
         Fixture f(in);
         const Bytes before = f.Out();
-        OpResult r = f.ed->Apply(Op(R"({"op":"add-record","type":"LVLI","edid":"N","objectId":"000900","subs":[{"sig":"LVLO","value":{"level":1,"reference":"Test.esp:000800","count":1}}]})"));
+        OpResult r = f.ed->Apply(Op(R"({"op":"add-record","type":"LVLI","edid":"N","objectId":"000900","subs":[{"sig":"LVLO","raw":"010000000008000101000000"}]})"));
         CHECK(!r.ok && r.code == "cycle");
         CHECK(Same(f.Out(), before));
-        r = f.ed->Apply(Op(R"({"op":"add-record","type":"LVLI","edid":"N","objectId":"000900","force":true,"subs":[{"sig":"LVLO","value":{"level":1,"reference":"Test.esp:000800","count":1}}]})"));
+        r = f.ed->Apply(Op(R"({"op":"add-record","type":"LVLI","edid":"N","objectId":"000900","force":true,"subs":[{"sig":"LVLO","raw":"010000000008000101000000"}]})"));
         CHECK(r.ok);
         // The same record without the entry is no cycle.
         Fixture g(in);
@@ -386,10 +386,10 @@ void TestCycleOpsCopyOverride() {
     std::filesystem::remove_all(temp, ec);
 }
 
-// set of TPLT, PNAM (world use-parent bits), a location's PNAM and a perk's NNAM.
+// set / add-sub of TPLT, PNAM (world use-parent bits), a location's PNAM and a perk's NNAM.
 void TestCycleOpsOtherKinds() {
     {  // NPC_ TPLT
-        Fixture f(PluginWith(0, 0x905, Join({TopOf("NPC_", {{0x01000800, CycNpc("A", 0x01000801)}, {0x01000801, CycNpc("B", 0)}}),
+        Fixture f(PluginWith(0, 0x905, Join({TopOf("NPC_", {{0x01000800, CycNpc("A", 0x01000801)}, {0x01000801, CycNpc("B", 0x01000803)}, {0x01000802, CycNpc("C", 0)}}),
                                               TopOf("LVLN", {{0x01000803, CycList("Actors", {})}})})));
         const Bytes before = f.Out();
         OpResult r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000801","field":"TPLT","value":"Test.esp:000800"})"));
@@ -397,9 +397,12 @@ void TestCycleOpsOtherKinds() {
         CHECK(Same(f.Out(), before));
         r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"TPLT","value":"Test.esp:000800"})"));
         CHECK(!r.ok && r.code == "cycle");
-        r = f.ed->Apply(Op(R"({"op":"add-sub","form":"Test.esp:000801","sig":"TPLT","value":"Test.esp:000800"})"));
+        r = f.ed->Apply(Op(R"({"op":"add-sub","form":"Test.esp:000802","sig":"TPLT","value":"Test.esp:000802"})"));
         CHECK(!r.ok && r.code == "cycle");
-        CHECK(f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000801","field":"TPLT","value":"Test.esp:000803"})")).ok);  // an LVLN ends the walk
+        CHECK(f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000801","field":"TPLT","value":"Test.esp:000802"})")).ok);  // A -> B -> C
+        r = f.ed->Apply(Op(R"({"op":"add-sub","form":"Test.esp:000802","sig":"TPLT","value":"Test.esp:000800"})"));
+        CHECK(!r.ok && r.code == "cycle");  // C -> A -> B -> C
+        CHECK(Mentions(r.message, "Test.esp:000802"));
         r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"TPLT","value":"Test.esp:000800","force":true})"));
         CHECK(r.ok && !r.warnings.empty());
     }
@@ -419,16 +422,18 @@ void TestCycleOpsOtherKinds() {
     }
     {  // LCTN PNAM
         Fixture f(PluginWith(0, 0x905, TopOf("LCTN", {{0x01000800, CycOne("A", "PNAM", 0x01000801)}, {0x01000801, CycOne("B", "PNAM", 0)}})));
-        OpResult r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000801","field":"PNAM","value":"Test.esp:000800"})"));
+        OpResult r = f.ed->Apply(Op(R"({"op":"add-sub","form":"Test.esp:000801","sig":"PNAM","value":"Test.esp:000800"})"));
         CHECK(!r.ok && r.code == "cycle");
-        r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000801","field":"PNAM","value":"Test.esp:000801"})"));
+        r = f.ed->Apply(Op(R"({"op":"add-sub","form":"Test.esp:000801","sig":"PNAM","value":"Test.esp:000801"})"));
+        CHECK(!r.ok && r.code == "cycle");
+        r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"PNAM","value":"Test.esp:000800"})"));
         CHECK(!r.ok && r.code == "cycle");
     }
     {  // PERK NNAM
         Fixture f(PluginWith(0, 0x905, TopOf("PERK", {{0x01000800, CycOne("A", "NNAM", 0x01000801)}, {0x01000801, CycOne("B", "NNAM", 0)}})));
-        OpResult r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000801","field":"NNAM","value":"Test.esp:000800"})"));
+        OpResult r = f.ed->Apply(Op(R"({"op":"add-sub","form":"Test.esp:000801","sig":"NNAM","value":"Test.esp:000800"})"));
         CHECK(!r.ok && r.code == "cycle");
-        r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000801","field":"NNAM","value":"Test.esp:000800","force":true})"));
+        r = f.ed->Apply(Op(R"({"op":"add-sub","form":"Test.esp:000801","sig":"NNAM","value":"Test.esp:000800","force":true})"));
         CHECK(r.ok && !r.warnings.empty());
     }
 }
@@ -468,7 +473,56 @@ void TestCycleExitCodes() {
     std::filesystem::remove_all(temp, ec);
 }
 
+// The generic checker on plain graphs: shapes, and a chain of a million nodes (iterative, linear).
+void TestCycleGenericGraph() {
+    using Graph = std::map<uint32_t, std::vector<uint32_t>>;
+    auto edges = [](const Graph& g) {
+        return [&g](uint32_t n, std::vector<uint32_t>* out) {
+            auto it = g.find(n);
+            if (it != g.end()) *out = it->second;
+        };
+    };
+    Graph g{{1, {1}}, {2, {3}}, {3, {2}}, {4, {5, 6}}, {5, {7}}, {6, {7}}, {7, {}}, {8, {9}}, {9, {10}}, {10, {8, 11}}, {11, {}}};
+    auto cycles = FindCycles({1, 2, 4, 8}, edges(g));
+    CHECK(cycles.size() == 3);  // 1; 2-3; 8-9-10; the diamond 4-5-6-7 is none
+    for (const auto& c : cycles) {
+        CHECK(c.size() == 1 || c.size() == 2 || c.size() == 3);
+        for (uint32_t n : c) CHECK(n != 4 && n != 5 && n != 6 && n != 7 && n != 11);
+    }
+    // Reached from a start that leads into a cycle: the cycle is found, the start is not a member.
+    Graph lead{{1, {2}}, {2, {3}}, {3, {2}}};
+    auto found = FindCycles({1}, edges(lead));
+    CHECK(found.size() == 1 && found[0].size() == 2 && found[0][0] == 2 && found[0][1] == 3);
+    // Cyclic nodes: the members of strongly connected groups and self-loops, by group.
+    auto cyc = CyclicNodes({1, 2, 4, 8}, edges(g));
+    CHECK(cyc.size() == 6 && cyc.count(1) && cyc.count(2) && cyc.count(3) && cyc.count(8) && cyc.count(9) && cyc.count(10));
+    CHECK(cyc[2] == cyc[3] && cyc[8] == cyc[9] && cyc[8] == cyc[10] && cyc[1] != cyc[2] && cyc[2] != cyc[8]);
+    CHECK(!cyc.count(11) && !cyc.count(7));
+    // Shortest path.
+    auto path = ShortestPath(8, 11, edges(g));
+    CHECK(path.size() == 4 && path.front() == 8 && path.back() == 11);
+    CHECK(ShortestPath(4, 4, edges(g)) == std::vector<uint32_t>({4}));
+    CHECK(ShortestPath(7, 4, edges(g)).empty());
+    // A million-node chain: open (no cycle), then closed (one cycle of a million), no stack to overflow.
+    const uint32_t n = 1000000;
+    auto chain = [n](bool close) {
+        return [n, close](uint32_t node, std::vector<uint32_t>* out) {
+            if (node + 1 < n) out->push_back(node + 1);
+            else if (close) out->push_back(0);
+        };
+    };
+    auto t0 = std::chrono::steady_clock::now();
+    CHECK(FindCycles({0}, chain(false)).empty());
+    CHECK(CyclicNodes({0}, chain(false)).empty());
+    auto ring = FindCycles({0}, chain(true));
+    CHECK(ring.size() == 1 && ring[0].size() == n);
+    CHECK(CyclicNodes({0}, chain(true)).size() == n);
+    CHECK(ShortestPath(5, 4, chain(true)).size() == n);
+    CHECK(std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() < 30.0);
+}
+
 void RunCycleTests() {
+    TestCycleGenericGraph();
     TestCycleShapes();
     TestCycleLeveledCrashOrSoft();
     TestCycleOtherKinds();
