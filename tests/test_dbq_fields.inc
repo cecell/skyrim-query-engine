@@ -102,6 +102,7 @@ inline void Run() {
     lists.add(Lvli(kLCyc, "LCyc", 0, 4, {Lvlo(1, kLCyc2, 1), Lvlo(1, kDagger, 1)}));
     lists.add(Lvli(kLCyc2, "LCyc2", 0, 4, {Lvlo(1, kLCyc, 1), Lvlo(1, kSword, 1)}));
     skyrim.add(Group("LVLI", 0, lists));
+    skyrim.add(Group("FACT", 0, Rec("FACT", 0x820, Sub("EDID", Zstring("TestGuildFaction")))));
     // a female Skyrim.esm NPC with a sword: Mod.esp overrides it
     skyrim.add(Group("NPC_", 0, Npc(0xA00, "SkFemaleSword", true, {Cnto(kSword, 1)})));
     write("Skyrim.esm", skyrim);
@@ -122,6 +123,7 @@ inline void Run() {
     npcs.add(NpcSkills(0x01000811, "SkillB", 1, 0, 0, {{0, 40}, {4, 100}, {14, 80}}));
     npcs.add(NpcSkills(0x01000812, "SkillC", 0x10, 0, 0, {{0, 75}, {4, 20}}));
     npcs.add(NpcSkills(0x01000813, "SkillD", 1, 2, 0x01000800, {{0, 55}}));
+    npcs.add(Npc(0x01000820, "GuildMember", false, {Sub("SNAM", Bytes().u32(0x820).u8(2).u8(0).u8(0).u8(0))}));
     npcs.add(Npc(0x00000A00, "SkFemaleSword", true, {Cnto(kSword, 1), Cnto(kArrow, 1)}));
     mod.add(Group("NPC_", 0, npcs));
     write("Mod.esp", mod);
@@ -283,6 +285,16 @@ inline void Run() {
     // "level" as a column word does not take over the leveled-list question
     a = ask("how many female npcs from Mod.esp have a weapon in their inventory at level 10");
     CHECK(a.countValue == 6);
+
+    // ---- factions: a child table with a rank, and membership by the faction's name
+    a = ask("GuildMember's factions");
+    CHECK(a.table.rows.size() == 1 && a.table.rows[0][5] == "directly (rank 2)");
+    a = ask("npcs in the TestGuildFaction");
+    CHECK(a.table.rows.size() == 1 && a.table.rows[0][2] == "rank 2");
+    a = ask("male npcs in the Guild faction");
+    CHECK(a.table.rows.size() == 1 && a.table.rows[0][0].find("GuildMember") != std::string::npos);
+    a = ask("female npcs in the Guild faction");
+    CHECK(a.kind != Answer::Kind::Rows || a.table.rows.empty() || a.resolved.find("0 ") == 0);
 
     // paging an x_field answer through Run
     a = ask("how many female npcs from Mod.esp have a weapon in their inventory");
