@@ -158,14 +158,23 @@ void TestEslifyEslFlag() {
         OpResult r = f.ed->Apply(Op(R"({"op":"compact-light","esl":true})"));
         CHECK(r.ok && !FlagLight(f.Out()) && HasText(r.notes, ".esl"));
     }
-    // Already flagged light: compact-light still works, with a note.
+    // Already flagged light: refused (rule 3.1.1 is a STOP), nothing changes; force goes ahead with a warning.
     {
-        Fixture f(EslifyPlugin(1.71f, true, {0x805, 0x900, 0xA00}, {}, 0x200));
+        Bytes in = EslifyPlugin(1.71f, true, {0x005, 0x805, 0x900, 0xA00}, {}, 0x200);
+        Fixture f(in);
         OpResult r = f.ed->Apply(Op(R"({"op":"compact-light"})"));
-        CHECK(r.ok && HasText(r.notes, "already light") && FlagLight(f.Out()));
-        Fixture g(EslifyPlugin(1.71f, true, {0x805, 0x900, 0xA00}, {}, 0x200));
-        r = g.ed->Apply(Op(R"({"op":"compact-light","esl":true})"));
-        CHECK(r.ok && HasText(r.notes, "already light") && FlagLight(g.Out()));
+        CHECK(!r.ok && r.code == "already_light" && Same(f.Out(), in));
+        r = f.ed->Apply(Op(R"({"op":"compact-light","esl":true})"));
+        CHECK(!r.ok && r.code == "already_light" && Same(f.Out(), in));
+        Fixture g(in);
+        r = g.ed->Apply(Op(R"({"op":"compact-light","force":true})"));
+        CHECK(r.ok && HasText(r.warnings, "already light") && FlagLight(g.Out()) && !Same(g.Out(), in));
+    }
+    // A .esl file without the flag is compacted in its light slot, no flag, no refusal.
+    {
+        Fixture f(EslifyPlugin(1.71f, true, {0x005, 0x2000}), "Test.esl");
+        OpResult r = f.ed->Apply(Op(R"({"op":"compact-light"})"));
+        CHECK(r.ok && !FlagLight(f.Out()));
     }
 }
 
@@ -218,4 +227,171 @@ void TestEslifyDependentsCli() {
         CHECK(p && p->Find(0x01000800) && !p->Find(0x01000001) && !FlagLight(b));
     }
     std::filesystem::remove_all(temp, ec);
+}
+
+uint32_t EslifyNext(const Bytes& b) {
+    std::string err;
+    auto p = Plugin::FromMemory(b.data(), b.size(), "Test.esp", g_catalog, &err);
+    return p ? p->info().nextObjectId & 0xFFFFFF : 0;
+}
+
+// M1: the next object ID after a compact into 0x800-0xFFF is one past the highest newly assigned ID; the next new
+// record stays in the light range. A full range writes 0x1000 and warns.
+void TestEslifyNextObjectId() {
+    {
+        std::vector<uint32_t> ids = EslifyIds(0x2000, 10);
+        ids.push_back(0xFFF);
+        Fixture f(EslifyPlugin(1.71f, true, ids));
+        OpResult r = f.ed->Apply(Op(R"({"op":"compact-light","esl":true})"));
+        CHECK(r.ok && FlagLight(f.Out()) && EslifyNext(f.Out()) == 0x80A);
+        r = f.ed->Apply(Op(R"({"op":"add-record","type":"KYWD","edid":"New"})"));
+        CHECK(r.ok && r.newForm == "Test.esp:00080A");
+    }
+    {
+        Fixture f(EslifyPlugin(1.71f, true, EslifyIds(0x2000, 2048)));
+        OpResult r = f.ed->Apply(Op(R"({"op":"compact-light","esl":true})"));
+        CHECK(r.ok && EslifyNext(f.Out()) == 0x1000 && HasText(r.warnings, "no new records as light"));
+    }
+    {
+        // The 0x001 range: one past the highest new ID too.
+        Fixture f(EslifyPlugin(1.71f, true, EslifyIds(0x2000, 2049)));
+        OpResult r = f.ed->Apply(Op(R"({"op":"compact-light","esl":true})"));
+        CHECK(r.ok && EslifyNext(f.Out()) == 0x802);
+    }
+    {
+        // Through --dependents: the target gets the same next ID.
+        auto temp = TestTemp() / L"skqeedit_eslify1_next";
+        std::error_code ec;
+        std::filesystem::remove_all(temp, ec);
+        auto data = temp / L"Data";
+        std::filesystem::create_directories(data);
+        WriteBytes(data / L"Test.esp", EslifyPlugin(1.71f, true, EslifyIds(0x2000, 10)));
+        WriteText(temp / L"lo.txt", "*Test.esp\n");
+        Value v = RunJson(L"compact-light " + Q(data / L"Test.esp") + L" --esl --dependents --load-order " + Q(temp / L"lo.txt") + L" --data " + Q(data) +
+                          L" --out " + Q(temp / L"out" / L"Test.esp"));
+        Bytes b = ReadBytes(temp / L"out" / L"Test.esp");
+        CHECK(OkOf(v) && FlagLight(b) && EslifyNext(b) == 0x80A);
+        // A flagged target is refused through --dependents too, nothing written.
+        WriteBytes(data / L"Test.esp", EslifyPlugin(1.71f, true, EslifyIds(0x1, 10), {}, 0x200));
+        v = RunJson(L"compact-light " + Q(data / L"Test.esp") + L" --dependents --load-order " + Q(temp / L"lo.txt") + L" --data " + Q(data) +
+                    L" --out " + Q(temp / L"out2" / L"Test.esp"));
+        CHECK(!OkOf(v) && ListJson(v).find("already_light") != std::string::npos && FilesIn(temp / L"out2") == 0);
+        std::filesystem::remove_all(temp, ec);
+    }
+}
+
+// M2: injected IDs are not kept free; a dangling own ID that takes a slot of a 2,048 plugin falls back to 0x001
+// (HEDR 1.71 and a master) or is refused (said as dangling, not reserved).
+void TestEslifyDanglingAndInjected() {
+    auto withDangling = [](float version, bool master, uint32_t dangling) {
+        Bytes kw = Join({Sub("EDID", Str("K")), Sub("CNAM", Bytes{0, 0, 0, 0})});
+        Bytes body;
+        for (uint32_t i = 0; i < 2047; ++i) {
+            Bytes r = Rec("KYWD", 0, (master ? 0x01000000u : 0u) | (0x2000 + i), kw);
+            body.insert(body.end(), r.begin(), r.end());
+        }
+        Bytes flst = Join({Sub("EDID", Str("L")), Sub("LNAM", U32Bytes((master ? 0x01000000u : 0u) | dangling))});
+        Bytes hedr = Sub("HEDR", Hedr(version, 2048, 0x9000));
+        Bytes tes4 = master ? Join({hedr, Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0)), Sub("INTV", Bytes{1, 0, 0, 0})})
+                            : Join({hedr, Sub("INTV", Bytes{1, 0, 0, 0})});
+        return Join({Rec("TES4", 0, 0, tes4), Group(Label("FLST"), 0, Rec("FLST", 0, (master ? 0x01000000u : 0u) | 0x1FFF, flst)), Group(Label("KYWD"), 0, body)});
+    };
+    {
+        Fixture f(withDangling(1.71f, true, 0x900));
+        OpResult r = f.ed->Apply(Op(R"({"op":"compact-light"})"));
+        CHECK(r.ok && HasText(r.warnings, "0x001-0xFFF"));
+        std::string err;
+        Bytes out = f.Out();
+        auto p = Plugin::FromMemory(out.data(), out.size(), "Test.esp", g_catalog, &err);
+        CHECK(p && p->Find(0x01000001) && !p->Find(0x01000900));
+        CHECK(NumOf(out, 0x01000001, "LNAM") == 0x01000900);
+    }
+    {
+        Bytes in = withDangling(1.70f, true, 0x900);
+        Fixture f(in);
+        OpResult r = f.ed->Apply(Op(R"({"op":"compact-light"})"));
+        CHECK(!r.ok && r.code == "too_many_records" && r.message.find("dangling") != std::string::npos && r.message.find("reserved") == std::string::npos);
+        CHECK(Same(f.Out(), in));
+    }
+    {
+        // An explicit reserve is still said as reserved.
+        Bytes in = EslifyPlugin(1.70f, true, EslifyIds(0x2000, 2048));
+        Fixture f(in);
+        OpResult r = f.ed->Apply(Op(R"({"op":"compact-light","reserve":["000900"]})"));
+        CHECK(!r.ok && r.message.find("reserved") != std::string::npos);
+    }
+    // An injecting patch's IDs are not kept free: a 2,048 plugin compacts.
+    {
+        auto temp = TestTemp() / L"skqeedit_eslify1_inj";
+        std::error_code ec;
+        std::filesystem::remove_all(temp, ec);
+        auto data = temp / L"Data";
+        std::filesystem::create_directories(data);
+        WriteBytes(data / L"Test.esp", EslifyPlugin(1.71f, true, EslifyIds(0x2000, 2048)));
+        Bytes tes4 = Join({Sub("HEDR", Hedr(1.71f, 1, 0x801)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0)), Sub("MAST", Str("Test.esp")),
+                           Sub("DATA", Bytes(8, 0)), Sub("INTV", Bytes{1, 0, 0, 0})});
+        WriteBytes(data / L"Inj.esp", Join({Rec("TES4", 0, 0, tes4), Group(Label("KYWD"), 0, Rec("KYWD", 0, 0x01000900, Join({Sub("EDID", Str("Inj")), Sub("CNAM", Bytes{0, 0, 0, 0})})))}));
+        WriteText(temp / L"lo.txt", "*Test.esp\n*Inj.esp\n");
+        Value v = RunJson(L"compact-light " + Q(data / L"Test.esp") + L" --dependents --load-order " + Q(temp / L"lo.txt") + L" --data " + Q(data) +
+                          L" --out " + Q(temp / L"out" / L"Test.esp"));
+        CHECK(OkOf(v) && v.Find("kept_free") == nullptr);
+        std::filesystem::remove_all(temp, ec);
+    }
+}
+
+// L1, L2, L3, L4.
+void TestEslifyLows() {
+    // L1: HEDR 1.705 is an old header everywhere: 2,049 records are refused with the resave advice, and set-header
+    // refuses the light flag on a record below 0x800.
+    {
+        Bytes in = EslifyPlugin(1.705f, true, EslifyIds(0x2000, 2049));
+        Fixture f(in);
+        OpResult r = f.ed->Apply(Op(R"({"op":"compact-light"})"));
+        CHECK(!r.ok && r.message.find("resave in the Creation Kit first") != std::string::npos);
+        Fixture g(EslifyPlugin(1.705f, true, {0x005, 0x900}));
+        r = g.ed->Apply(Op(R"({"op":"set-header","esl":true})"));
+        CHECK(!r.ok && r.code == "low_id_needs_171");
+    }
+    // L2: --esl on a 1.70 plugin with a record below 0x800: refused, resave in the Creation Kit, never "set version".
+    {
+        Bytes in = EslifyPlugin(1.70f, true, {0x002, 0x2000});
+        Fixture f(in);
+        OpResult r = f.ed->Apply(Op(R"({"op":"compact-light","esl":true})"));
+        CHECK(!r.ok && r.message.find("resave in the Creation Kit first (header 1.71)") != std::string::npos && r.message.find("set version") == std::string::npos);
+        CHECK(Same(f.Out(), in));
+    }
+    // L3: a 1.71 plugin with no master: IDs below 0x800 are the engine's forms, neither counted nor moved.
+    {
+        std::vector<uint32_t> ids = EslifyIds(0x2000, 2048);
+        ids.push_back(0x002);
+        ids.push_back(0x005);
+        Fixture f(EslifyPlugin(1.71f, false, ids));
+        OpResult r = f.ed->Apply(Op(R"({"op":"compact-light"})"));
+        CHECK(r.ok);
+        std::string err;
+        Bytes out = f.Out();
+        auto p = Plugin::FromMemory(out.data(), out.size(), "Test.esp", g_catalog, &err);
+        CHECK(p && p->Find(0x00000002) && p->Find(0x00000005) && p->Find(0x00000800) && p->Find(0x00000FFF));
+    }
+    // L4: a broken own reference inside 0x001-0x7FF, in the 0x001 range: no record takes the ID, the reference stays.
+    {
+        Bytes kw = Join({Sub("EDID", Str("K")), Sub("CNAM", Bytes{0, 0, 0, 0})});
+        Bytes body;
+        for (uint32_t i = 0; i < 2048; ++i) {
+            Bytes r = Rec("KYWD", 0, 0x01002000 + i, kw);
+            body.insert(body.end(), r.begin(), r.end());
+        }
+        Bytes flst = Join({Sub("EDID", Str("L")), Sub("LNAM", U32Bytes(0x01000002))});
+        Bytes tes4 = Join({Sub("HEDR", Hedr(1.71f, 2049, 0x9000)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0)), Sub("INTV", Bytes{1, 0, 0, 0})});
+        Fixture f(Join({Rec("TES4", 0, 0, tes4), Group(Label("FLST"), 0, Rec("FLST", 0, 0x01001FFF, Join({Sub("EDID", Str("L")), Sub("LNAM", U32Bytes(0x01000002))}))),
+                        Group(Label("KYWD"), 0, body)}));
+        OpResult r = f.ed->Apply(Op(R"({"op":"compact-light"})"));
+        CHECK(r.ok && HasText(r.warnings, "not given out"));
+        std::string err;
+        Bytes out = f.Out();
+        auto p = Plugin::FromMemory(out.data(), out.size(), "Test.esp", g_catalog, &err);
+        CHECK(p && !p->Find(0x01000002) && p->Find(0x01000001) && p->Find(0x01000003));
+        // the FLST (old 0x1FFF, the lowest) took 0x001 and still names 0x002
+        CHECK(NumOf(out, 0x01000001, "LNAM") == 0x01000002);
+    }
 }

@@ -21,6 +21,10 @@
 namespace skqe::edit {
 
 constexpr size_t kHeaderSize = 24;
+
+// The header version from which a plugin's object IDs below 0x800 are its own (HEDR 1.71; 1.70 reads them as
+// Skyrim.esm forms). One threshold for every rule: HEDR 1.709 or later counts as 1.71.
+constexpr float kHedr171 = 1.709f;
 constexpr uint32_t kFlagDeleted = 0x20;
 constexpr uint32_t kFlagCompressed = 0x40000;
 

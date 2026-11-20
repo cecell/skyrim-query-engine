@@ -55,7 +55,7 @@ skqeedit ops                                                       every op with
 | `localize` / `delocalize` / `convert-text-utf8` | | text into / out of string tables; text to UTF-8 |
 | `undelete-refs` / `clean-itm` / `clean` | | undelete and disable deleted references; drop identical-to-master records |
 | `upgrade-le` | | a Skyrim LE plugin to SE form |
-| `compact-light` / `renumber` / `apply-map` | `esl` (compact-light) | renumber own records (writes a FormID map); update a plugin by a map. compact-light: 0x800-0xFFF for up to 2,048 own records, 0x001-0xFFF for 2,049-4,095 (HEDR 1.71 + master only); `esl` sets the ESL flag afterwards |
+| `compact-light` / `renumber` / `apply-map` | `esl` (compact-light) | renumber own records (writes a FormID map); update a plugin by a map. compact-light: 0x800-0xFFF for up to 2,048 own records, 0x001-0xFFF for 2,049-4,095 (HEDR 1.71 + master only); `esl` sets the ESL flag afterwards; an ESL-flagged plugin is refused (`already_light`, `force` overrides) |
 
 Read-only commands: `describe`, `show` (bytes and offsets), `tree`, `check`, `list-dependents`, `selfcheck`,
 `roundtrip`.

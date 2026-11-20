@@ -621,7 +621,7 @@ struct Editor::Impl {
     // A light plugin with HEDR 1.71 and a master: its own object IDs run 0x001-0xFFF. The Creation Kit hands out a
     // new object ID upward from HEDR's next object ID, stepping past every ID a loaded record already holds, so the
     // stored value needs only to be free and past the IDs that broken references name (no record holds those).
-    bool Light171() const { return IsLightSelf() && e.version_ >= 1.705f && SelfIndex() > 0; }
+    bool Light171() const { return IsLightSelf() && e.version_ >= kHedr171 && SelfIndex() > 0; }
 
     // Such a plugin's next object ID: the lowest ID no own record holds, at or above 0x001 and past every own ID up to
     // 0xFFF that a broken reference names. Past 0xFFF when every ID there is taken: the plugin is full.
@@ -673,7 +673,7 @@ struct Editor::Impl {
         if (id > 0xFFF && low.size() >= 4 && low.compare(low.size() - 4, 4, ".esl") == 0) {
             return Fail("light_master_range", FormKey(stored) + ": a light master's references are masked to 12 bits");
         }
-        if (id < 0x800 && e.version_ < 1.705f && low != "skyrim.esm") {
+        if (id < 0x800 && e.version_ < kHedr171 && low != "skyrim.esm") {
             return Fail("low_id_needs_171", FormKey(stored) + ": object IDs below 0x800 read as Skyrim.esm in a plugin with HEDR below 1.71");
         }
         return true;
@@ -5105,7 +5105,7 @@ struct Editor::Impl {
     }
 
     bool CheckOwnId(uint32_t id) {
-        if (id < 0x800 && e.version_ < 1.705f) return Fail("low_id_needs_171", "object IDs below 0x800 need HEDR 1.71");
+        if (id < 0x800 && e.version_ < kHedr171) return Fail("low_id_needs_171", "object IDs below 0x800 need HEDR 1.71");
         if (id < 0x800 && e.masters_.empty()) return Fail("low_id_needs_master", "a plugin with no masters reads IDs below 0x800 as the engine's own");
         if (IsLightSelf() && id > 0xFFF) {
             return Fail("light_full", doc.name() + " is light: object ID " + Hex6(id) + " is past 0xFFF");
@@ -5132,7 +5132,7 @@ struct Editor::Impl {
         if (const Value* want = op.Find("objectId")) {
             if (!ParseObjectId(want, &id)) return false;
             if (used.count(id)) return Fail("id_in_use", "object ID " + Hex6(id) + " is already used here");
-            if (id < 0x800 && e.version_ < 1.705f) return Fail("low_id_needs_171", "object IDs below 0x800 need HEDR 1.71");
+            if (id < 0x800 && e.version_ < kHedr171) return Fail("low_id_needs_171", "object IDs below 0x800 need HEDR 1.71");
             if (id < 0x800 && e.masters_.empty()) return Fail("low_id_needs_master", "a plugin with no masters reads IDs below 0x800 as the engine's own");
             if (id >= next) *newNext = nextAfter(id);
         } else {
@@ -5296,7 +5296,7 @@ struct Editor::Impl {
         } else if (danglingCurrent) {
             e.dangling_.erase(id);
             std::vector<std::pair<Sig, uint32_t>> refs;
-            const uint32_t lowest = (self == 0 || e.version_ < 1.705f) ? 0x800 : 0x001;
+            const uint32_t lowest = (self == 0 || e.version_ < kHedr171) ? 0x800 : 0x001;
             if (e.FormIdsOf(*rec, &refs)) {
                 for (const auto& [s, v] : refs) {
                     const uint32_t oid = v & 0xFFFFFF;
@@ -5584,7 +5584,7 @@ struct Editor::Impl {
                 }
             }
         }
-        if (e.version_ < 1.705f && id != 0 && id < 0x800) {
+        if (e.version_ < kHedr171 && id != 0 && id < 0x800) {
             uint32_t sky = UINT32_MAX;
             for (uint32_t i = 0; i < e.masters_.size(); ++i)
                 if (Lower(e.masters_[i]) == "skyrim.esm") sky = i;
@@ -6307,7 +6307,7 @@ struct Editor::Impl {
         }
     };
     MasterPointer PointsAt(uint32_t mm) const {
-        return MasterPointer{mm, e.version_ < 1.705f && mm < e.masters_.size() && Lower(e.masters_[mm]) == "skyrim.esm"};
+        return MasterPointer{mm, e.version_ < kHedr171 && mm < e.masters_.size() && Lower(e.masters_[mm]) == "skyrim.esm"};
     }
 
     // Anything in the plugin points at master `mm`: a FormID the catalog marks (record and group-label FormIDs
@@ -8440,7 +8440,7 @@ struct Editor::Impl {
             } else {
                 // Below 0x800 the Creation Kit would hand out object IDs that are not this plugin's own: with HEDR
                 // 1.70 they read as Skyrim.esm's, with no masters as the engine's (the rule an objectId follows).
-                if ((next & 0xFFFFFF) < 0x800 && HedrVersion() < 1.705f) {
+                if ((next & 0xFFFFFF) < 0x800 && HedrVersion() < kHedr171) {
                     return Fail("low_id_needs_171", "next object ID " + Hex6(next & 0xFFFFFF) +
                                                         " is below 0x800: with HEDR 1.70 new forms there would read as Skyrim.esm's (needs 1.71)");
                 }
@@ -8497,7 +8497,7 @@ struct Editor::Impl {
                 return Fail("light_full", "object ID " + Hex6(ids.back()) + " is past 0xFFF: compact the IDs before flagging it light");
             }
             // HEDR 1.70: a light plugin's object IDs start at 0x800 (1.71 allows 0x000-0x7FF too).
-            if (!ids.empty() && ids.front() < 0x800 && e.version_ < 1.705f) {
+            if (!ids.empty() && ids.front() < 0x800 && e.version_ < kHedr171) {
                 return Fail("low_id_needs_171", "object ID " + Hex6(ids.front()) +
                                                     " is below 0x800, which a light plugin with HEDR 1.70 can't hold: set version 1.71 first (same op is fine)");
             }
@@ -8770,7 +8770,10 @@ struct Editor::Impl {
         applied->mapPath = mapPath;
         std::string err;
         if (!ReadMapDocument(mapPath, &applied->source, &err)) return Fail("bad_map", err);
-        return ApplyMapDocument(op, applied, StrOr(op, "target", applied->source.plugin), forceIdentity, forcePossible);
+        if (!ApplyMapDocument(op, applied, StrOr(op, "target", applied->source.plugin), forceIdentity, forcePossible)) return false;
+        // The target of a compact-light --dependents run: its next object ID and ESL flag as compact-light leaves them.
+        if (applied->asTarget && BoolOr(op, "esl", false)) return LightFinish(applied->source.rows, true);
+        return true;
     }
 
     // apply-map's work, on a map already in memory (read from a document, or made by compact-light).
@@ -8821,7 +8824,7 @@ struct Editor::Impl {
         // the plugin itself; for a dependent 0x001 is the floor. A plugin itself with no masters has 0x800 too: its
         // own IDs below 0x800 read as the engine's hard-coded forms (index 00), as renumber and add-record refuse.
         // A renumbering (the map source or the row says "renumber") may give IDs past 0xFFF, unless the plugin is light.
-        const bool lowFloor = applied->asTarget && (e.version_ < 1.705f || self == 0);
+        const bool lowFloor = applied->asTarget && (e.version_ < kHedr171 || self == 0);
         const uint32_t floor = lowFloor ? 0x800 : 0x001;
         auto saysRenumber = [](const std::string& s) { return Lower(s).find("renumber") != std::string::npos; };
         const bool renumberMap = saysRenumber(m.mapSource);
@@ -9383,7 +9386,7 @@ struct Editor::Impl {
     // HEDR 1.70 plugin's own IDs there as Skyrim.esm's: neither is a broken reference, and neither is counted.
     std::set<uint32_t> DanglingOwnRefs() {
         const uint32_t self = SelfIndex();
-        const uint32_t lowest = (self == 0 || e.version_ < 1.705f) ? 0x800 : 0x001;
+        const uint32_t lowest = (self == 0 || e.version_ < kHedr171) ? 0x800 : 0x001;
         std::vector<uint32_t> own = SelfObjectIds();
         std::mutex mu;
         std::set<uint32_t> out;
@@ -9451,7 +9454,7 @@ struct Editor::Impl {
         const bool forceIdentity = BoolOr(op, "force-identity", false) || BoolOr(op, "force", false);
         const bool forcePossible = BoolOr(op, "force-possible", false);
         const uint32_t self = SelfIndex();
-        const uint32_t floor = (e.version_ >= 1.705f && self > 0) ? 0x000 : 0x800;
+        const uint32_t floor = (e.version_ >= kHedr171 && self > 0) ? 0x000 : 0x800;
         uint32_t start = 0;
         const Value* sv = op.Find("start");
         if (!sv || !sv->IsString() || !ParseHexId(sv->AsString(), &start)) return Fail("bad_op", "renumber needs start, the first new object ID (hex, e.g. \"000800\")");
@@ -9525,12 +9528,75 @@ struct Editor::Impl {
         return true;
     }
 
+    // After compact-light (and apply-map with "esl"): the next object ID and the ESL flag of a plugin that is or becomes
+    // light (HEDR 1.71 and a master). The next object ID is one past the highest ID the map newly assigned, stepped
+    // past IDs records hold and past own IDs that broken references name, and never below the range: when that is
+    // past 0xFFF the plugin is full, 0x1000 is written, and it can take no new records as light. The ESL flag is set
+    // when wantEsl, except on a file named .esl (it needs none) or one that has it.
+    bool LightFinish(const std::vector<MapRow>& rows, bool wantEsl) {
+        const uint32_t self = SelfIndex();
+        const bool lightNow = IsLightSelf();
+        if ((lightNow || wantEsl) && self > 0 && e.version_ >= kHedr171) {
+            uint64_t top = 0;
+            for (const auto& r : rows)
+                if (r.placed && r.newId != r.oldId && !IsInjectedRow(r)) top = std::max<uint64_t>(top, r.newId);
+            if (top) {
+                std::vector<uint32_t> ids = SelfObjectIds();
+                uint64_t next = top + 1;
+                while (next <= 0xFFF && std::binary_search(ids.begin(), ids.end(), static_cast<uint32_t>(next))) ++next;
+                for (uint32_t d : DanglingOwnRefs())
+                    if (d <= 0xFFF && d + 1 > next) next = d + 1;
+                while (next <= 0xFFF && std::binary_search(ids.begin(), ids.end(), static_cast<uint32_t>(next))) ++next;
+                if (next > 0xFFF) {
+                    next = 0x1000;
+                    Warn(doc.name() + " is full: no object ID is free in the light range above the new IDs; HEDR's next object ID is 0x1000 and the "
+                                      "plugin can take no new records as light");
+                }
+                uint32_t before = NextObjectId();
+                uint32_t stored = (before & 0xFF000000u) | static_cast<uint32_t>(next);
+                if (stored != before) {
+                    if (!RefreshHedr(stored)) return false;
+                    Changed(doc.name(), "compact-light", "HEDR next object ID", Hex6(before & 0xFFFFFF), Hex6(static_cast<uint32_t>(next)));
+                }
+            }
+        }
+        if (!wantEsl) return true;
+        std::string lowName = Lower(doc.name());
+        if (lowName.size() >= 4 && lowName.compare(lowName.size() - 4, 4, ".esl") == 0) {
+            res.notes.push_back(doc.name() + " is an .esl file: it needs no ESL flag, none was set");
+            return true;
+        }
+        if (doc.tes4()->flags() & 0x200) return true;
+        std::vector<uint32_t> ids = SelfObjectIds();
+        if (!ids.empty() && ids.back() > 0xFFF) return Fail("light_full", "object ID " + Hex6(ids.back()) + " is past 0xFFF: it can't be flagged light");
+        if (!ids.empty() && ids.front() < 0x800 && e.version_ < kHedr171) {
+            return Fail("low_id_needs_171", "object ID " + Hex6(ids.front()) + " is below 0x800: with HEDR 1.70 it names a Skyrim.esm form, which a light plugin "
+                                            "can't hold; resave in the Creation Kit first (header 1.71)");
+        }
+        auto c = std::make_shared<Node>(*doc.tes4());
+        c->span = nullptr;
+        c->spanSize = 0;
+        SetU32(c.get(), 8, c->flags() | 0x200);
+        PutRecord(Path{0}, c);
+        Changed(doc.name(), "compact-light", "esl", "", "true");
+        e.LoadHeaderFacts();
+        return true;
+    }
+
     bool OpCompactLight(const Value& op) {
         const bool forceIdentity = BoolOr(op, "force-identity", false) || BoolOr(op, "force", false);
         const bool forcePossible = BoolOr(op, "force-possible", false);
         const uint32_t self = SelfIndex();
-        const bool oldHeader = e.version_ < 1.709f;
+        const bool oldHeader = e.version_ < kHedr171;
         const bool wantEsl = BoolOr(op, "esl", false);
+        // An ESL-flagged plugin is light already: nothing to compact. force goes ahead.
+        if (doc.tes4()->flags() & 0x200) {
+            if (!BoolOr(op, "force", false)) {
+                return Fail("already_light", doc.name() + " already has the ESL flag: it is light, there is nothing to compact (renumbering it would break "
+                                             "saves, FaceGen and voice files and patches made for its IDs); force to renumber it anyway");
+            }
+            Warn("already light: " + doc.name() + " has the ESL flag; its records were renumbered inside the light range (force)");
+        }
         std::set<uint32_t> reserved;
         if (const Value* rv = op.Find("reserve")) {
             if (rv->kind() != Value::Kind::List) return Fail("bad_op", "reserve is a list of object IDs");
@@ -9563,16 +9629,17 @@ struct Editor::Impl {
             }
         };
         walk(doc.root());
-        // With an old header, records below 0x800 name Skyrim.esm forms: not this plugin's, not counted, not moved.
-        const uint32_t ownFloor = oldHeader ? 0x800 : 0;
+        // Below 0x800 a plugin with an old header names Skyrim.esm forms and one without masters the engine's own
+        // forms: those records are not this plugin's, not counted, not moved.
+        const uint32_t ownFloor = (oldHeader || self == 0) ? 0x800 : 0;
         size_t counted = 0;
         for (const auto& [id, f] : own)
             if (id >= ownFloor) ++counted;
-        uint32_t lo = 0x800;
         if (counted > 4095) {
             return Fail("too_many_records", std::to_string(counted) + " own records: more than 4095 can't be a light plugin");
         }
-        if (counted > 2048) {
+        const bool wide = counted > 2048;
+        if (wide) {
             if (self == 0) {
                 return Fail("too_many_records", std::to_string(counted) + " own records: this plugin has no master, so it does not fit 0x001-0xFFF; it can only use 0x800-0xFFF "
                                                 "(2,048 records), as 0x001-0x7FF would read as the engine's own forms");
@@ -9580,49 +9647,77 @@ struct Editor::Impl {
             if (oldHeader) {
                 return Fail("too_many_records", std::to_string(counted) + " own records need 0x001-0xFFF, which needs header 1.71: resave in the Creation Kit first (header 1.71), then compact");
             }
-            lo = 0x001;
         }
-        std::set<uint32_t> taken = reserved;
-        for (const auto& [id, f] : own)
-            if (id >= lo && id <= 0xFFF) taken.insert(id);
         const std::set<uint32_t> dangling = DanglingOwnRefs();
-        taken.insert(dangling.begin(), dangling.end());
+        std::vector<MapRow> rows;
+        size_t moved = 0, navm = 0;
+        std::string why, failCode;
+        // 0: assigned; 1: does not fit (why); 2: refused (failCode, why).
+        auto assign = [&](uint32_t lo) -> int {
+            rows.clear();
+            moved = navm = 0;
+            std::set<uint32_t> taken = reserved;
+            for (const auto& [id, f] : own)
+                if (id >= std::max(lo, ownFloor) && id <= 0xFFF) taken.insert(id);
+            taken.insert(dangling.begin(), dangling.end());
+            uint32_t next = lo;
+            for (const auto& [id, f] : own) {
+                MapRow r;
+                r.oldId = r.newId = id;
+                r.type = f.first;
+                r.editorId = f.second;
+                if (id < ownFloor) {
+                    r.how = "unchanged";
+                } else if (id >= lo && id <= 0xFFF) {
+                    if (reserved.count(id)) {
+                        failCode = "reserved_id";
+                        why = "record " + Hex6(id) + " (" + f.first + ") holds an ID that is reserved: another plugin injects a record with it";
+                        return 2;
+                    }
+                    r.how = "unchanged";
+                } else {
+                    while (next <= 0xFFF && taken.count(next)) ++next;
+                    if (next > 0xFFF) {
+                        size_t outside = 0, dang = 0;
+                        for (const auto& o : own)
+                            if (o.first >= ownFloor && (o.first < lo || o.first > 0xFFF)) ++outside;
+                        for (uint32_t d : dangling)
+                            if (d >= lo && d <= 0xFFF) ++dang;
+                        why = std::to_string(counted) + " records (" + std::to_string(outside) + " outside the range) don't fit in " + Hex6(lo) + "-000FFF" +
+                              (reserved.empty() ? "" : " with " + std::to_string(reserved.size()) + " reserved ID(s)") +
+                              (dang ? std::string(reserved.empty() ? " with " : " and ") + std::to_string(dang) +
+                                          " dangling own ID(s) kept free (references name them, no record holds them)"
+                                    : std::string());
+                        return 1;
+                    }
+                    r.newId = next++;
+                    r.how = "skqeedit compact-light";
+                    ++moved;
+                    if (f.first == "NAVM") ++navm;
+                }
+                rows.push_back(std::move(r));
+            }
+            return 0;
+        };
+        uint32_t lo = wide ? 0x001 : 0x800;
+        int rc = assign(lo);
+        if (rc == 1 && lo == 0x800 && self > 0 && !oldHeader) {
+            // The reserved or dangling IDs took the room: 0x001-0xFFF is allowed (HEDR 1.71 and a master).
+            lo = 0x001;
+            rc = assign(lo);
+            if (rc == 0) Warn("the records did not fit in 0x800-0xFFF beside the IDs kept free; they were renumbered into 0x001-0xFFF (HEDR 1.71 and a master allow it)");
+        }
+        if (rc == 2) return Fail(failCode.c_str(), why);
+        if (rc == 1) {
+            std::string more;
+            if (lo == 0x800) more = oldHeader ? "; resave in the Creation Kit first (header 1.71) to use 0x001-0xFFF" : "; with no master 0x001-0x7FF is not available";
+            return Fail("too_many_records", why + more);
+        }
         auto applied = std::make_shared<MapApplied>();
         MapDocument& m = applied->source;
         m.plugin = doc.name();
         m.mapSource = "skqeedit compact-light";
-        uint32_t next = lo;
-        size_t moved = 0, navm = 0;
-        for (const auto& [id, f] : own) {
-            MapRow r;
-            r.oldId = r.newId = id;
-            r.type = f.first;
-            r.editorId = f.second;
-            if (id < ownFloor) {
-                r.how = "unchanged";
-            } else if (id >= lo && id <= 0xFFF) {
-                if (reserved.count(id)) {
-                    return Fail("reserved_id", "record " + Hex6(id) + " (" + f.first + ") holds an ID that is reserved: another plugin injects a record with it");
-                }
-                r.how = "unchanged";
-            } else {
-                while (next <= 0xFFF && taken.count(next)) ++next;
-                if (next > 0xFFF) {
-                    size_t outside = 0;
-                    for (const auto& o : own)
-                        if (o.first >= ownFloor && (o.first < lo || o.first > 0xFFF)) ++outside;
-                    return Fail("too_many_records", std::to_string(counted) + " records (" + std::to_string(outside) +
-                                                        " outside the range) don't fit in " + Hex6(lo) + "-000FFF" +
-                                                        (reserved.empty() ? "" : " with " + std::to_string(reserved.size()) + " reserved ID(s)") +
-                                                        (lo == 0x800 ? " (reserved IDs take room of the 2,048)" : ""));
-                }
-                r.newId = next++;
-                r.how = "skqeedit compact-light";
-                ++moved;
-                if (f.first == "NAVM") ++navm;
-            }
-            m.rows.push_back(std::move(r));
-        }
+        m.rows = rows;
         if (navm) {
             std::function<bool(const Node&)> anyNavi = [&](const Node& n) {
                 for (const auto& c : n.children)
@@ -9637,19 +9732,7 @@ struct Editor::Impl {
         if (!ApplyMapDocument(op, applied, doc.name(), forceIdentity, forcePossible)) return false;
         WarnDanglingKept(dangling);
         Changed(doc.name(), "compact-light", "range", "", Hex6(lo) + "-000FFF, " + std::to_string(moved) + " of " + std::to_string(counted) + " record(s) renumbered");
-        if (doc.tes4()->flags() & 0x200) res.notes.push_back("already light: " + doc.name() + " has the ESL flag; its records were renumbered inside the light range");
-        if (wantEsl) {
-            std::string lowName = Lower(doc.name());
-            if (lowName.size() >= 4 && lowName.compare(lowName.size() - 4, 4, ".esl") == 0) {
-                res.notes.push_back(doc.name() + " is an .esl file: it needs no ESL flag, none was set");
-            } else if (!(doc.tes4()->flags() & 0x200)) {
-                Value h = Value::Map();
-                h.Set("op", Value::Str("set-header"));
-                h.Set("esl", Value::Bool(true));
-                if (!OpSetHeader(h)) return false;
-            }
-        }
-        return true;
+        return LightFinish(m.rows, wantEsl);
     }
 
     // --- upgrade-le ---------------------------------------------------------
@@ -11592,20 +11675,25 @@ const char* OpHelp() {
       only with HEDR 1.71 and at least one master (an older header: refused,
       resave in the Creation Kit first; no master: refused, it does not fit);
       more than 4,095: refused. Records injected under a master's index are not
-      own; with HEDR below 1.71 records below 0x800 are not own either (the
-      game reads them as Skyrim.esm forms): neither counted nor moved. Records
+      own; with HEDR below 1.71, or with no master, records below 0x800 are not
+      own either (Skyrim.esm forms / the engine's forms): neither counted nor
+      moved. If dangling own IDs (named by references, held by no record) take
+      so much of 0x800-0xFFF that the records don't fit, 0x001-0xFFF is used
+      when HEDR 1.71 and a master allow it, else refused. A plugin that has the
+      ESL flag is refused (already_light; force renumbers it anyway). Records
       already in range keep their IDs; the rest, lowest old ID first, take the
       lowest free IDs upward. The map is applied as apply-map does and written
       as the map document (same --map-doc / --no-map-doc). reserve: IDs not to
-      give out. With --dependents --load-order --data, the IDs that patches
-      inject into the plugin are reserved (unless --accept-injections names the
-      patch), then every dependent is updated as with apply-map; a dependent
+      give out. With --dependents --load-order --data every dependent is
+      updated as with apply-map (IDs that patches inject are not kept free:
+      such a patch is reported as anomalous); a dependent
       with HEDR below 1.71 that would receive a new ID below 0x800 refuses the
       whole run (resave it in the Creation Kit first). esl (--esl): after a
       successful compact the ESL flag is set on the output (never on a file
-      named .esl, which needs none: a note). Without it no flag is set. A
-      plugin that already has the ESL flag is still compacted, with the note
-      "already light". NAVI navmesh info entries keep their order.
+      named .esl, which needs none: a note). Without it no flag is set. For a
+      light plugin (HEDR 1.71, a master) the next object ID is one past the
+      highest new ID (0x1000 and a warning when the range is full). NAVI
+      navmesh info entries keep their order.)" R"(
   {"op":"renumber","start":"000800"[,"reserve":["000801",..]][,"force":true]}
       Renumbers this plugin's own records to IDs from start up. N = the records
       it renumbers plus the reserved IDs. HEDR 1.70 or no masters: records

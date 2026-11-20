@@ -292,12 +292,13 @@ uint32_t NextOf(const Bytes& out, const char* name = "Test.esp") {
 // record at 0xFFF no longer pushes it to 0x1000. check, refresh-header, set-header and add-record agree.
 void TestLightNextObjectId() {
     {
-        // compact-light: 0xFFF kept, 0x5000 moved to 0x800: next is the lowest free ID, 0x001 (integration-7: 0x1000).
+        // compact-light (force: the plugin is flagged light already): 0xFFF kept, 0x5000 moved to 0x800: next is one
+        // past the highest new ID, 0x801, not 0x001 (a new record must stay in 0x800-0xFFF).
         Fixture f(LightPlugin(0x5001, {0xFFF, 0x5000}));
-        OpResult r = f.ed->Apply(Op(R"({"op":"compact-light"})"));
+        OpResult r = f.ed->Apply(Op(R"({"op":"compact-light","force":true})"));
         CHECK(r.ok);
         Bytes out = f.Out();
-        CHECK(NextOf(out) == 0x001);
+        CHECK(NextOf(out) == 0x801);
         CheckReport c = CheckOf(out);
         CHECK(CountCode(c, "NEXT_OBJECT_ID") == 0 && CountCode(c, "NEXT_OBJECT_ID_LIGHT") == 0);
         r = f.ed->Apply(Op(R"({"op":"add-record","type":"KYWD","edid":"New"})"));
@@ -305,12 +306,12 @@ void TestLightNextObjectId() {
         std::string err;
         out = f.Out();
         auto p = Plugin::FromMemory(out.data(), out.size(), "Test.esp", g_catalog, &err);
-        CHECK(p && p->Find(0x01000001) != nullptr && NextOf(out) == 0x002);
+        CHECK(p && p->Find(0x01000801) != nullptr && NextOf(out) == 0x802);
     }
     {
         // A broken reference to 0x950: next past it, at the lowest free ID there.
         Fixture f(LightPlugin(0x5001, {0x951, 0x5000}, 0x950));
-        OpResult r = f.ed->Apply(Op(R"({"op":"compact-light"})"));
+        OpResult r = f.ed->Apply(Op(R"({"op":"compact-light","force":true})"));
         CHECK(r.ok && HasWarning(r, "past the own ID"));
         CHECK(NextOf(f.Out()) == 0x952);
     }

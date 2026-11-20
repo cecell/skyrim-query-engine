@@ -988,47 +988,9 @@ bool CompactLightMap(const std::wstring& plugin, const skqe::Value& op, const Ou
         return false;
     }
     MapDocument m = r.results.back().mapApplied->source;
-    // What the patches inject: against the plugin's own IDs as they are now.
-    MapDocument now = m;
-    for (auto& row : now.rows) row.newId = row.oldId;
-    std::vector<std::wstring> deps;
-    std::vector<std::string> missing, unreadable;  // RunOps reports these
-    if (!FindDependents(o, m.plugin, &deps, &missing, &unreadable, error)) return false;
-    std::set<uint32_t> reserve;
-    for (const auto& d : deps) {
-        std::string name = Narrow(std::filesystem::path(d).filename().wstring());
-        bool accepted = false;
-        for (const auto& a : o.acceptInjections) accepted = accepted || Lower(a) == Lower(name);
-        if (accepted) continue;
-        std::string why;
-        auto doc = Document::Open(d, &why);
-        if (!doc) continue;
-        const bool light = StrOf(op, "op") == "compact-light";  // only IDs in the light range can collide there
-        for (const auto& inj : InjectedRecordsOf(*doc, m.plugin, now))
-            if (!light || inj.objectId <= 0xFFF) reserve.insert(inj.objectId);
-    }
-    if (!reserve.empty()) {
-        skqe::Value again = op;
-        skqe::Value list = skqe::Value::List();
-        for (uint32_t id : reserve) list.Items().push_back(skqe::Value::Str(skqe::edit::Hex6Id(id)));
-        again.Set("reserve", std::move(list));
-        RunResult r2;
-        RunOne(plugin, {again}, dry, &r2);
-        if (!r2.ok || r2.results.empty() || !r2.results.back().mapApplied) {
-            *result = r2.json.empty() ? "{\"ok\":false}" : r2.json;
-            return false;
-        }
-        r = std::move(r2);
-        m = r.results.back().mapApplied->source;
-    }
+    // IDs that patches inject into the plugin are not kept free (such a patch is anomalous: reported, never honoured);
+    // only a "reserve" given in the op is.
     *result = ResultJson(r.results.back());
-    if (!reserve.empty()) {
-        std::string ids;
-        for (uint32_t id : reserve) ids += (ids.empty() ? "\"" : ",\"") + skqe::edit::Hex6Id(id) + "\"";
-        result->pop_back();
-        *result += ",\"kept_free\":[" + ids + "],\"kept_free_why\":\"IDs that patches of the load order inject into " + m.plugin +
-                   ": not given to its records, so an out-of-date patch can't land on one of them\"}";
-    }
     m.original = {};  // the file the map was made from: this one
     IdentityOf(plugin, &m.original);
     m.compacted = {};
@@ -1217,7 +1179,7 @@ int RunOps(const std::wstring& plugin, const std::vector<skqe::Value>& ops, cons
         for (const auto& r : m.rows) holder[r.placed ? r.newId : r.oldId] = r.oldId;
         Session ts;
         if (!OpenSession(plugin, &ts)) return 2;
-        const uint32_t floor = ts.editor->version() < 1.705f ? 0x800 : 0x001;
+        const uint32_t floor = ts.editor->version() < skqe::edit::kHedr171 ? 0x800 : 0x001;
         const uint32_t n = static_cast<uint32_t>(inj.size());
         std::string why;
         if (n > 0x1000 - floor) {
@@ -1279,19 +1241,12 @@ int RunOps(const std::wstring& plugin, const std::vector<skqe::Value>& ops, cons
     // was and reported, the rest go ahead. Any other refusal stops everything. The user's target is not checked
     // here (it is the one being renumbered); pass 2 checks each dependent against the target just written.
     for (auto& op : runOps) op.Set("check_target", skqe::Value::Bool(false));
-    // The plugin itself runs the map and, with compact-light --esl, then gets the ESL flag (a file named .esl needs none);
-    // the dependents run the map only.
+    // The plugin itself runs the map and, with compact-light --esl, then gets the ESL flag and its light next object
+    // ID (apply-map's "esl" key does that for the map's own plugin); the dependents run the map only.
     std::vector<skqe::Value> targetOps = runOps;
     if (firstOp == "compact-light") {
         const skqe::Value* esl = ops[0].Find("esl");
-        const std::string lowName = Lower(Narrow(std::filesystem::path(plugin).filename().wstring()));
-        const bool dotEsl = lowName.size() >= 4 && lowName.compare(lowName.size() - 4, 4, ".esl") == 0;
-        if (esl && esl->kind() == skqe::Value::Kind::Bool && esl->AsBool() && !dotEsl) {
-            skqe::Value h = skqe::Value::Map();
-            h.Set("op", skqe::Value::Str("set-header"));
-            h.Set("esl", skqe::Value::Bool(true));
-            targetOps.push_back(std::move(h));
-        }
+        if (esl && esl->kind() == skqe::Value::Kind::Bool && esl->AsBool()) targetOps[0].Set("esl", skqe::Value::Bool(true));
     }
     // The dependent header rule: a dependent with HEDR below 1.71 reads every object ID below 0x800 as Skyrim.esm's, so
     // one that would receive a new ID there must be resaved in the Creation Kit first.
@@ -1316,7 +1271,7 @@ int RunOps(const std::wstring& plugin, const std::vector<skqe::Value>& ops, cons
             RunResult r;
             RunOne(all[i], i == 0 ? targetOps : runOps, dry, &r);
             if (i == 0) targetCheck = r.results;
-            if (r.ok && i > 0 && r.hedrVersion < 1.709f && !r.results.empty() && r.results.back().mapApplied) {
+            if (r.ok && i > 0 && r.hedrVersion < skqe::edit::kHedr171 && !r.results.empty() && r.results.back().mapApplied) {
                 OldHeaderDependent od;
                 od.plugin = Narrow(std::filesystem::path(all[i]).filename().wstring());
                 od.version = r.hedrVersion;
@@ -1680,7 +1635,7 @@ int CmdNewPlugin(const std::vector<std::wstring>& args) {
     header.Set("author", skqe::Value::Str(haveAuthor ? author : std::string("DEFAULT")));
     if (haveDescription) header.Set("description", skqe::Value::Str(description));
     // A light plugin with HEDR 1.71 and a master counts its own object IDs from 0x001.
-    if (esl && version > 1.705f && !masters.empty()) header.Set("nextObjectId", skqe::Value::Str("000001"));
+    if (esl && version > skqe::edit::kHedr171 && !masters.empty()) header.Set("nextObjectId", skqe::Value::Str("000001"));
     ops.push_back(header);
     if (localized) {
         // The flag and its three (empty) english tables beside the plugin, as a localized plugin reads them.
@@ -2283,8 +2238,10 @@ was not asked to change as it was.
       on the output after a successful compact (never on a file named .esl).
       Range: 2,048 own records or fewer take 0x800-0xFFF; 2,049-4,095 take
       0x001-0xFFF only with HEDR 1.71 and a master (else refused); more are
-      refused. With --dependents, a dependent with HEDR below 1.71 that would
-      receive an ID below 0x800 refuses the run: resave it in the Creation Kit. With --load-order and --data but no --dependents,
+      refused. A plugin that already has the ESL flag is refused (already_light;
+      force renumbers it anyway). IDs that patches inject are not kept free.
+      With --dependents, a dependent with HEDR below 1.71 that would receive an
+      ID below 0x800 refuses the run: resave it in the Creation Kit. With --load-order and --data but no --dependents,
       the result lists the plugins that have the renumbered one as a master
       (dependents_not_updated): they still point at the old IDs.
   skqeedit list-dependents <plugin> --load-order <plugins.txt> [--data <folder>]

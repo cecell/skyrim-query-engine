@@ -743,12 +743,13 @@ void TestCompactLight() {
         r = h.ed->Apply(Op(R"({"op":"compact-light","reserve":"000900"})"));
         CHECK(!r.ok && r.code == "bad_op");
     }
-    // HEDR 1.71 without masters: stored IDs below 0x800 would read as hard-coded forms, so the range starts at 0x800.
+    // HEDR 1.71 without masters: stored IDs below 0x800 are the engine's hard-coded forms, not this plugin's own: they
+    // stay (and aren't counted); the range is 0x800 up.
     {
         Fixture f(plugin(1.71f, false, 0x1001));
         OpResult r = f.ed->Apply(Op(R"({"op":"compact-light"})"));
         CHECK(r.ok);
-        CHECK(newOf(r, 0x002) == 0x800 && newOf(r, 0x005) == 0x801 && newOf(r, 0x1000) == 0x802 && newOf(r, 0x900) == 0x900);
+        CHECK(newOf(r, 0x002) == 0x002 && newOf(r, 0x005) == 0x005 && newOf(r, 0x1000) == 0x800 && newOf(r, 0x900) == 0x900);
     }
     // Too many records for the range: refused, nothing changes.
     {
@@ -7128,6 +7129,9 @@ int wmain(int argc, wchar_t** argv) {
     TestEslifyRange();
     TestEslifyEslFlag();
     TestEslifyDependentsCli();
+    TestEslifyNextObjectId();
+    TestEslifyDanglingAndInjected();
+    TestEslifyLows();
     TestCellBlocks();
     TestSortMasters();
     TestCopyAsOverride();

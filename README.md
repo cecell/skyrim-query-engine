@@ -810,16 +810,19 @@ in `src/edit/ops.h`, with undo, redo and structured results).
   follows the number of own records: 2,048 or fewer always take 0x800-0xFFF, even when the header would allow 0x001, so
   no dependent needs `HEDR` 1.71; 2,049-4,095 take 0x001-0xFFF, only with `HEDR` 1.71 and at least one master (an older
   header is refused with "resave in the Creation Kit first (header 1.71)", no master with "does not fit"); more than
-  4,095 are refused. Own records: records injected under a master's index are not own, and with `HEDR` below 1.71
-  records below 0x800 are not either (the game reads them as Skyrim.esm forms), so they are neither counted nor moved.
-  Records already in the range keep their IDs; the rest, lowest old ID first, take the lowest free IDs upward. With
-  `--dependents`, the IDs that patches of the load order inject into the plugin are not given out (unless that
-  patch's injections are accepted), so an out-of-date patch can't land on one of its records; and a dependent with
+  4,095 are refused. Own records: records injected under a master's index are not own, and with `HEDR` below 1.71 (or
+  with no master) records below 0x800 are not either (Skyrim.esm forms, or the engine's own), so they are neither
+  counted nor moved. Own IDs that references name but no record holds (broken references) are never given out; if they
+  leave too little room in 0x800-0xFFF, the range falls back to 0x001-0xFFF when `HEDR` 1.71 and a master allow it,
+  else the run is refused. Records already in the range keep their IDs; the rest, lowest old ID first, take the lowest
+  free IDs upward. A plugin that already has the ESL flag is refused (`already_light`; `force` renumbers it anyway).
+  With `--dependents`, IDs that patches of the load order inject into the plugin are not kept free (such a patch is
+  anomalous: reported, never honoured); and a dependent with
   `HEDR` below 1.71 that would receive a new ID below 0x800 (only possible in the 0x001 range) refuses the whole run,
   naming it: resave it in the Creation Kit now, before compacting. `--esl` sets the ESL flag on the output after a
-  successful compact (never on a file named `.esl`, which needs none: a note); without it no flag is set. A plugin
-  that already has the flag is still compacted, with the note "already light". `NAVI` navmesh info entries keep
-  their order.
+  successful compact (never on a file named `.esl`, which needs none: a note); without it no flag is set. The next
+  object ID of a light plugin (HEDR 1.71, a master) is one past the highest new ID, so a new record stays in
+  0x800-0xFFF (0x1000 and a warning when the range is full). `NAVI` navmesh info entries keep their order.
 - **Renumbering from a start ID (`renumber --start <hex>`):** the plugin's own records take IDs from the start
   up, for a full (not light) plugin too: N is the number of records it renumbers plus the IDs patches inject into it
   (with `--dependents`). With `HEDR` 1.70 or no masters, records below 0x800 are left alone and not counted, and
