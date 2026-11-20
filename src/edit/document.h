@@ -9,8 +9,10 @@
 // The tree needs no pattern catalog. Field-level work is in ops.h.
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
+#include <set>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -25,6 +27,19 @@ constexpr size_t kHeaderSize = 24;
 // The header version from which a plugin's object IDs below 0x800 are its own (HEDR 1.71; 1.70 reads them as
 // Skyrim.esm forms). One threshold for every rule: HEDR 1.709 or later counts as 1.71.
 constexpr float kHedr171 = 1.709f;
+
+// The next object ID of a light plugin (HEDR 1.71 and a master), one rule for compact-light, refresh-header and check:
+// the lowest ID no own record holds, counting from 0x800 (from 0x001 when the plugin has an own ID below 0x800), past
+// every own ID up to 0xFFE that a broken reference names (no record holds it, so a new form would take it and the
+// reference would name that). An ID of 0xFFF named by a broken reference does not push it: that would call a plugin
+// full that has free IDs. Past 0xFFF when every ID there is taken: the plugin is full.
+inline uint32_t LightNextObjectId(const std::set<uint32_t>& dangling, const std::vector<uint32_t>& ownSorted) {
+    uint32_t n = (!ownSorted.empty() && ownSorted.front() < 0x800) ? 1 : 0x800;
+    for (uint32_t d : dangling)
+        if (d <= 0xFFE && d + 1 > n) n = d + 1;
+    while (std::binary_search(ownSorted.begin(), ownSorted.end(), n)) ++n;
+    return n;
+}
 constexpr uint32_t kFlagDeleted = 0x20;
 constexpr uint32_t kFlagCompressed = 0x40000;
 

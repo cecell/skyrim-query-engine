@@ -7132,6 +7132,9 @@ int wmain(int argc, wchar_t** argv) {
     TestEslifyNextObjectId();
     TestEslifyDanglingAndInjected();
     TestEslifyLows();
+    TestEslifyRound3();
+    TestEslifyFallbackDependents();
+    TestEslifyForceScope();
     TestCellBlocks();
     TestSortMasters();
     TestCopyAsOverride();

@@ -626,11 +626,7 @@ struct Editor::Impl {
     // Such a plugin's next object ID: the lowest ID no own record holds, at or above 0x001 and past every own ID up to
     // 0xFFF that a broken reference names. Past 0xFFF when every ID there is taken: the plugin is full.
     static uint32_t LightNextId(const std::set<uint32_t>& dangling, const std::vector<uint32_t>& ownSorted) {
-        uint32_t n = 1;
-        for (uint32_t d : dangling)
-            if (d <= 0xFFF) n = std::max(n, d + 1);
-        while (std::binary_search(ownSorted.begin(), ownSorted.end(), n)) ++n;
-        return n;
+        return LightNextObjectId(dangling, ownSorted);
     }
 
     // "Owner.esm:012EB7" or a stored "00012EB7" -> stored FormID in this plugin.
@@ -8290,7 +8286,7 @@ struct Editor::Impl {
                         uint32_t lightNext = LightNextId(dangling, ids);
                         uint32_t bound = 1;
                         for (uint32_t d : dangling)
-                            if (d <= 0xFFF) bound = std::max(bound, d + 1);
+                            if (d <= 0xFFE) bound = std::max(bound, d + 1);
                         if ((old > 0xFFF && lightNext <= 0xFFF) || old < bound) want = lightNext;
                     } else {
                         // Raised past the highest own record and past every own ID a broken reference names (in a
@@ -8772,7 +8768,7 @@ struct Editor::Impl {
         if (!ReadMapDocument(mapPath, &applied->source, &err)) return Fail("bad_map", err);
         if (!ApplyMapDocument(op, applied, StrOr(op, "target", applied->source.plugin), forceIdentity, forcePossible)) return false;
         // The target of a compact-light --dependents run: its next object ID and ESL flag as compact-light leaves them.
-        if (applied->asTarget && BoolOr(op, "esl", false)) return LightFinish(applied->source.rows, true);
+        if (applied->asTarget && BoolOr(op, "esl", false)) return LightFinish(true);
         return true;
     }
 
@@ -9529,35 +9525,31 @@ struct Editor::Impl {
     }
 
     // After compact-light (and apply-map with "esl"): the next object ID and the ESL flag of a plugin that is or becomes
-    // light (HEDR 1.71 and a master). The next object ID is one past the highest ID the map newly assigned, stepped
-    // past IDs records hold and past own IDs that broken references name, and never below the range: when that is
-    // past 0xFFF the plugin is full, 0x1000 is written, and it can take no new records as light. The ESL flag is set
-    // when wantEsl, except on a file named .esl (it needs none) or one that has it.
-    bool LightFinish(const std::vector<MapRow>& rows, bool wantEsl) {
+    // light (HEDR 1.71 and a master). The next object ID is always computed, whether or not a record moved: the lowest
+    // free ID from 0x800 (see LightNextObjectId), so a new record stays in the light range. When every ID is taken it
+    // is 0x1000 and the plugin can take no new records as light. The ESL flag is set when wantEsl, except on a file
+    // named .esl (it needs none) or one that has it.
+    bool LightFinish(bool wantEsl) {
         const uint32_t self = SelfIndex();
         const bool lightNow = IsLightSelf();
         if ((lightNow || wantEsl) && self > 0 && e.version_ >= kHedr171) {
-            uint64_t top = 0;
-            for (const auto& r : rows)
-                if (r.placed && r.newId != r.oldId && !IsInjectedRow(r)) top = std::max<uint64_t>(top, r.newId);
-            if (top) {
-                std::vector<uint32_t> ids = SelfObjectIds();
-                uint64_t next = top + 1;
-                while (next <= 0xFFF && std::binary_search(ids.begin(), ids.end(), static_cast<uint32_t>(next))) ++next;
-                for (uint32_t d : DanglingOwnRefs())
-                    if (d <= 0xFFF && d + 1 > next) next = d + 1;
-                while (next <= 0xFFF && std::binary_search(ids.begin(), ids.end(), static_cast<uint32_t>(next))) ++next;
-                if (next > 0xFFF) {
-                    next = 0x1000;
-                    Warn(doc.name() + " is full: no object ID is free in the light range above the new IDs; HEDR's next object ID is 0x1000 and the "
-                                      "plugin can take no new records as light");
-                }
-                uint32_t before = NextObjectId();
-                uint32_t stored = (before & 0xFF000000u) | static_cast<uint32_t>(next);
-                if (stored != before) {
-                    if (!RefreshHedr(stored)) return false;
-                    Changed(doc.name(), "compact-light", "HEDR next object ID", Hex6(before & 0xFFFFFF), Hex6(static_cast<uint32_t>(next)));
-                }
+            std::vector<uint32_t> ids = SelfObjectIds();
+            const std::set<uint32_t> dangling = DanglingOwnRefs();
+            uint32_t next = LightNextObjectId(dangling, ids);
+            if (next > 0xFFF) {
+                next = 0x1000;
+                Warn(doc.name() + " is full: every object ID in the light range is held by a record; HEDR's next object ID is 0x1000 and the "
+                                  "plugin can take no new records as light");
+            }
+            if (dangling.count(0xFFF)) {
+                Warn("own object ID 000FFF is named by a broken reference and no record holds it: the next object ID stays below it, so "
+                     "after enough new records one would take it");
+            }
+            uint32_t before = NextObjectId();
+            uint32_t stored = (before & 0xFF000000u) | next;
+            if (stored != before) {
+                if (!RefreshHedr(stored)) return false;
+                Changed(doc.name(), "compact-light", "HEDR next object ID", Hex6(before & 0xFFFFFF), Hex6(next));
             }
         }
         if (!wantEsl) return true;
@@ -9584,7 +9576,9 @@ struct Editor::Impl {
     }
 
     bool OpCompactLight(const Value& op) {
-        const bool forceIdentity = BoolOr(op, "force-identity", false) || BoolOr(op, "force", false);
+        // "force" passes the one refusal compact-light names (already_light), nothing else: the identity checks and the
+        // unmarked-value check have their own keys (force-identity, force-possible).
+        const bool forceIdentity = BoolOr(op, "force-identity", false);
         const bool forcePossible = BoolOr(op, "force-possible", false);
         const uint32_t self = SelfIndex();
         const bool oldHeader = e.version_ < kHedr171;
@@ -9653,14 +9647,25 @@ struct Editor::Impl {
         size_t moved = 0, navm = 0;
         std::string why, failCode;
         // 0: assigned; 1: does not fit (why); 2: refused (failCode, why).
-        auto assign = [&](uint32_t lo) -> int {
+        // spill: 0x800-0xFFF is filled first and only the overflow goes below 0x800 (the fallback range, 0x001-0xFFF);
+        // records already anywhere in 0x001-0xFFF keep their IDs.
+        auto assign = [&](uint32_t lo, bool spill) -> int {
             rows.clear();
             moved = navm = 0;
             std::set<uint32_t> taken = reserved;
             for (const auto& [id, f] : own)
                 if (id >= std::max(lo, ownFloor) && id <= 0xFFF) taken.insert(id);
             taken.insert(dangling.begin(), dangling.end());
-            uint32_t next = lo;
+            uint32_t next = spill ? 0x800 : lo;
+            uint32_t low = 1;  // spill: the next candidate below 0x800, once 0x800-0xFFF is full
+            // The next free ID for a moved record, 0 when none is left.
+            auto slot = [&]() -> uint32_t {
+                while (next <= 0xFFF && taken.count(next)) ++next;
+                if (next <= 0xFFF) return next++;
+                if (!spill) return 0;
+                while (low <= 0x7FF && taken.count(low)) ++low;
+                return low <= 0x7FF ? low++ : 0;
+            };
             for (const auto& [id, f] : own) {
                 MapRow r;
                 r.oldId = r.newId = id;
@@ -9676,8 +9681,8 @@ struct Editor::Impl {
                     }
                     r.how = "unchanged";
                 } else {
-                    while (next <= 0xFFF && taken.count(next)) ++next;
-                    if (next > 0xFFF) {
+                    const uint32_t got = slot();
+                    if (!got) {
                         size_t outside = 0, dang = 0;
                         for (const auto& o : own)
                             if (o.first >= ownFloor && (o.first < lo || o.first > 0xFFF)) ++outside;
@@ -9690,7 +9695,7 @@ struct Editor::Impl {
                                     : std::string());
                         return 1;
                     }
-                    r.newId = next++;
+                    r.newId = got;
                     r.how = "skqeedit compact-light";
                     ++moved;
                     if (f.first == "NAVM") ++navm;
@@ -9700,12 +9705,16 @@ struct Editor::Impl {
             return 0;
         };
         uint32_t lo = wide ? 0x001 : 0x800;
-        int rc = assign(lo);
+        int rc = assign(lo, false);
         if (rc == 1 && lo == 0x800 && self > 0 && !oldHeader) {
-            // The reserved or dangling IDs took the room: 0x001-0xFFF is allowed (HEDR 1.71 and a master).
+            // The reserved or dangling IDs took the room: 0x001-0xFFF is allowed (HEDR 1.71 and a master). 0x800-0xFFF is
+            // filled first; only the overflow goes below 0x800.
             lo = 0x001;
-            rc = assign(lo);
-            if (rc == 0) Warn("the records did not fit in 0x800-0xFFF beside the IDs kept free; they were renumbered into 0x001-0xFFF (HEDR 1.71 and a master allow it)");
+            rc = assign(lo, true);
+            if (rc == 0) {
+                Warn("the records did not fit in 0x800-0xFFF beside the IDs kept free (reserved or dangling); 0x800-0xFFF was filled first and the "
+                     "overflow went below 0x800 (0x001-0xFFF: HEDR 1.71 and a master allow it)");
+            }
         }
         if (rc == 2) return Fail(failCode.c_str(), why);
         if (rc == 1) {
@@ -9732,7 +9741,7 @@ struct Editor::Impl {
         if (!ApplyMapDocument(op, applied, doc.name(), forceIdentity, forcePossible)) return false;
         WarnDanglingKept(dangling);
         Changed(doc.name(), "compact-light", "range", "", Hex6(lo) + "-000FFF, " + std::to_string(moved) + " of " + std::to_string(counted) + " record(s) renumbered");
-        return LightFinish(m.rows, wantEsl);
+        return LightFinish(wantEsl);
     }
 
     // --- upgrade-le ---------------------------------------------------------
@@ -11679,8 +11688,10 @@ const char* OpHelp() {
       own either (Skyrim.esm forms / the engine's forms): neither counted nor
       moved. If dangling own IDs (named by references, held by no record) take
       so much of 0x800-0xFFF that the records don't fit, 0x001-0xFFF is used
-      when HEDR 1.71 and a master allow it, else refused. A plugin that has the
-      ESL flag is refused (already_light; force renumbers it anyway). Records
+      when HEDR 1.71 and a master allow it (0x800-0xFFF is filled first, only
+      the overflow goes below 0x800), else refused. A plugin that has the ESL
+      flag is refused (already_light); force passes that refusal and nothing
+      else (force-identity and force-possible are separate). Records
       already in range keep their IDs; the rest, lowest old ID first, take the
       lowest free IDs upward. The map is applied as apply-map does and written
       as the map document (same --map-doc / --no-map-doc). reserve: IDs not to
@@ -11691,9 +11702,11 @@ const char* OpHelp() {
       whole run (resave it in the Creation Kit first). esl (--esl): after a
       successful compact the ESL flag is set on the output (never on a file
       named .esl, which needs none: a note). Without it no flag is set. For a
-      light plugin (HEDR 1.71, a master) the next object ID is one past the
-      highest new ID (0x1000 and a warning when the range is full). NAVI
-      navmesh info entries keep their order.)" R"(
+      light plugin (HEDR 1.71, a master) the next object ID is always set (also
+      when nothing moved) to the lowest free ID from 0x800 (from 0x001 when the
+      plugin holds IDs below 0x800), past IDs that broken references name (0xFFF
+      excepted); 0x1000 and a warning when the range is full. refresh-header and
+      check use the same rule. NAVI navmesh info entries keep their order.)" R"(
   {"op":"renumber","start":"000800"[,"reserve":["000801",..]][,"force":true]}
       Renumbers this plugin's own records to IDs from start up. N = the records
       it renumbers plus the reserved IDs. HEDR 1.70 or no masters: records

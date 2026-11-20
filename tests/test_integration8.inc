@@ -320,11 +320,12 @@ void TestLightNextObjectId() {
         Bytes in = LightPlugin(0x1500, {0x800, 0x801});
         CheckReport c = CheckOf(in);
         const Finding* l = FirstOf(c, "NEXT_OBJECT_ID_LIGHT");
-        CHECK(l && l->what.find("000001 is the lowest free ID") != std::string::npos && l->fix == "refresh-header");
+        // A plugin in 0x800-0xFFF counts from 0x800 (as compact-light does), not from 0x001: a new record stays light.
+        CHECK(l && l->what.find("000802 is the lowest free ID") != std::string::npos && l->fix == "refresh-header");
         CHECK(CountCode(c, "NEXT_OBJECT_ID") == 0);
         Fixture f(in);
         CHECK(f.ed->Apply(Op(R"({"op":"refresh-header"})")).ok);
-        CHECK(NextOf(f.Out()) == 0x001);
+        CHECK(NextOf(f.Out()) == 0x802);
         // A next below the highest record but free is fine in such a plugin; below a broken reference's ID it is not.
         CHECK(CountCode(CheckOf(LightPlugin(0x005, {0x800})), "NEXT_OBJECT_ID") == 0);
         Bytes below = LightPlugin(0x005, {0x800}, 0x900);

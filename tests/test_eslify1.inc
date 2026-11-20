@@ -303,8 +303,9 @@ void TestEslifyDanglingAndInjected() {
         std::string err;
         Bytes out = f.Out();
         auto p = Plugin::FromMemory(out.data(), out.size(), "Test.esp", g_catalog, &err);
-        CHECK(p && p->Find(0x01000001) && !p->Find(0x01000900));
-        CHECK(NumOf(out, 0x01000001, "LNAM") == 0x01000900);
+        // 0x800-0xFFF is filled first (the FLST, lowest old ID, takes 0x800); only the overflow goes below 0x800.
+        CHECK(p && p->Find(0x01000800) && !p->Find(0x01000900) && p->Find(0x01000001) && !p->Find(0x01000002));
+        CHECK(NumOf(out, 0x01000800, "LNAM") == 0x01000900);
     }
     {
         Bytes in = withDangling(1.70f, true, 0x900);
@@ -394,4 +395,99 @@ void TestEslifyLows() {
         // the FLST (old 0x1FFF, the lowest) took 0x001 and still names 0x002
         CHECK(NumOf(out, 0x01000001, "LNAM") == 0x01000002);
     }
+}
+
+// Round 3. N2: nothing to move, --esl: the next object ID is still computed. N4: a dangling 0xFFF does not make a
+// plugin full. Refresh-header and check agree with compact-light.
+void TestEslifyRound3() {
+    {
+        Fixture f(EslifyPlugin(1.71f, true, EslifyIds(0x800, 10)));
+        OpResult r = f.ed->Apply(Op(R"({"op":"compact-light","esl":true})"));
+        CHECK(r.ok && FlagLight(f.Out()) && EslifyNext(f.Out()) == 0x80A);
+        r = f.ed->Apply(Op(R"({"op":"add-record","type":"KYWD","edid":"New"})"));
+        CHECK(r.ok && r.newForm == "Test.esp:00080A");
+    }
+    {
+        // refresh-header agrees after a full-range compact: 0x1000 stays.
+        Fixture f(EslifyPlugin(1.71f, true, EslifyIds(0x2000, 2048)));
+        CHECK(f.ed->Apply(Op(R"({"op":"compact-light","esl":true})")).ok && EslifyNext(f.Out()) == 0x1000);
+        CHECK(f.ed->Apply(Op(R"({"op":"refresh-header"})")).ok && EslifyNext(f.Out()) == 0x1000);
+    }
+    {
+        // N4: a broken reference to 0xFFF; 0x803-0xFFE are free.
+        Bytes kw = Join({Sub("EDID", Str("K")), Sub("CNAM", Bytes{0, 0, 0, 0})});
+        Bytes body;
+        for (uint32_t i = 0; i < 3; ++i) {
+            Bytes r = Rec("KYWD", 0, 0x01002000 + i, kw);
+            body.insert(body.end(), r.begin(), r.end());
+        }
+        Bytes tes4 = Join({Sub("HEDR", Hedr(1.71f, 4, 0x9000)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0)), Sub("INTV", Bytes{1, 0, 0, 0})});
+        Fixture f(Join({Rec("TES4", 0, 0, tes4),
+                        Group(Label("FLST"), 0, Rec("FLST", 0, 0x01002003, Join({Sub("EDID", Str("L")), Sub("LNAM", U32Bytes(0x01000FFF))}))),
+                        Group(Label("KYWD"), 0, body)}));
+        OpResult r = f.ed->Apply(Op(R"({"op":"compact-light","esl":true})"));
+        CHECK(r.ok && EslifyNext(f.Out()) == 0x804 && !HasText(r.warnings, "no new records as light"));
+        r = f.ed->Apply(Op(R"({"op":"add-record","type":"KYWD","edid":"New"})"));
+        CHECK(r.ok);
+        // refresh-header and check do not call it full either
+        CHECK(f.ed->Apply(Op(R"({"op":"refresh-header"})")).ok && EslifyNext(f.Out()) <= 0x805);
+    }
+}
+
+// N1 through --dependents: the fallback range puts only the overflow below 0x800, so a 1.70 dependent that names a
+// record that stays in 0x800-0xFFF is not refused; one that names the overflow record still is.
+void TestEslifyFallbackDependents() {
+    auto temp = TestTemp() / L"skqeedit_eslify1_fallback";
+    std::error_code ec;
+    std::filesystem::remove_all(temp, ec);
+    auto data = temp / L"Data";
+    std::filesystem::create_directories(data);
+    Bytes kw = Join({Sub("EDID", Str("K")), Sub("CNAM", Bytes{0, 0, 0, 0})});
+    Bytes body;
+    for (uint32_t i = 0; i < 2047; ++i) {
+        Bytes r = Rec("KYWD", 0, 0x01002000 + i, kw);
+        body.insert(body.end(), r.begin(), r.end());
+    }
+    Bytes tes4 = Join({Sub("HEDR", Hedr(1.71f, 2048, 0x9000)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0)), Sub("INTV", Bytes{1, 0, 0, 0})});
+    WriteBytes(data / L"Test.esp", Join({Rec("TES4", 0, 0, tes4),
+                                          Group(Label("FLST"), 0, Rec("FLST", 0, 0x01001FFF, Join({Sub("EDID", Str("L")), Sub("LNAM", U32Bytes(0x01000900))}))),
+                                          Group(Label("KYWD"), 0, body)}));
+    auto dependent = [&](uint32_t keyword) {
+        Bytes dt = Join({Sub("HEDR", Hedr(1.70f, 1, 0x801)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0)), Sub("MAST", Str("Test.esp")),
+                         Sub("DATA", Bytes(8, 0)), Sub("INTV", Bytes{1, 0, 0, 0})});
+        return Join({Rec("TES4", 0, 0, dt), Group(Label("WEAP"), 0, Rec("WEAP", 0, 0x02000800, Weap("Mine", {keyword})))});
+    };
+    WriteText(temp / L"lo.txt", "*Test.esp\n*Old.esp\n");
+    auto run = [&](const wchar_t* out) {
+        return RunJson(L"compact-light " + Q(data / L"Test.esp") + L" --dependents --load-order " + Q(temp / L"lo.txt") + L" --data " + Q(data) +
+                       L" --out " + Q(temp / out / L"Test.esp"));
+    };
+    WriteBytes(data / L"Old.esp", dependent(0x01002000));
+    CHECK(OkOf(run(L"out_ok")));
+    WriteBytes(data / L"Old.esp", dependent(0x010027FE));  // the last record: the overflow, it goes below 0x800
+    Value v = run(L"out_bad");
+    CHECK(!OkOf(v) && StrAt(v, "code") == "dependent_header" && FilesIn(temp / L"out_bad") == 0);
+    std::filesystem::remove_all(temp, ec);
+}
+
+// force passes only already_light: through --dependents too, and not the identity checks (apply-map's key is built
+// without it).
+void TestEslifyForceScope() {
+    auto temp = TestTemp() / L"skqeedit_eslify1_force";
+    std::error_code ec;
+    std::filesystem::remove_all(temp, ec);
+    auto data = temp / L"Data";
+    std::filesystem::create_directories(data);
+    WriteBytes(data / L"Test.esp", EslifyPlugin(1.71f, true, EslifyIds(0x1, 10), {}, 0x200));
+    WriteText(temp / L"lo.txt", "*Test.esp\n");
+    auto run = [&](const wchar_t* out, const wchar_t* more) {
+        return RunJson(L"compact-light " + Q(data / L"Test.esp") + L" --dependents --load-order " + Q(temp / L"lo.txt") + L" --data " + Q(data) +
+                       L" --out " + Q(temp / out / L"Test.esp") + L" " + more);
+    };
+    CHECK(!OkOf(run(L"o1", L"")));
+    Value v = run(L"o2", L"--force");
+    CHECK(OkOf(v));
+    // compact-light's force alone no longer means force-identity: force-identity still has its own key
+    CHECK(OkOf(run(L"o3", L"--force --force-identity")));
+    std::filesystem::remove_all(temp, ec);
 }

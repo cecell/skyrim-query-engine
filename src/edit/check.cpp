@@ -739,7 +739,7 @@ struct Checker {
         const bool light171 = light && hdr.version >= 1.705f && self > 0;
         uint32_t bound = 0;  // one past the highest own ID a broken reference names (a light plugin: up to 0xFFF)
         for (uint32_t d : danglingOwn)
-            if (!light || d <= 0xFFF) bound = std::max(bound, d + 1);
+            if (!light || d <= 0xFFE) bound = std::max(bound, d + 1);
         if (!light171 && any && next <= maxOwn) {
             rep.findings.push_back(Make("note", "NEXT_OBJECT_ID", "", "TES4", "HEDR.next",
                                         "next object ID " + Hex(next, 6) + " is not past the highest own object ID " + Hex(maxOwn, 6),
@@ -759,8 +759,7 @@ struct Checker {
             std::string room;
             std::string fix;
             if (light171) {
-                uint32_t n = std::max<uint32_t>(bound, 1);
-                while (std::binary_search(ownIds.begin(), ownIds.end(), n)) ++n;
+                uint32_t n = LightNextObjectId(std::set<uint32_t>(danglingOwn.begin(), danglingOwn.end()), ownIds);
                 if (n <= 0xFFF) {
                     room = "; " + Hex(n, 6) + " is the lowest free ID (refresh-header sets it there)";
                     fix = "refresh-header";

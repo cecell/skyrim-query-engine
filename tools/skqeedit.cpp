@@ -1120,8 +1120,11 @@ int RunOps(const std::wstring& plugin, const std::vector<skqe::Value>& ops, cons
         skqe::Value a = skqe::Value::Map();
         a.Set("op", skqe::Value::Str("apply-map"));
         a.Set("map", skqe::Value::Str(Narrow(mapPath)));
+        // compact-light's "force" passes its own refusal (an ESL-flagged plugin), not the apply-map checks of the
+        // dependents; renumber's "force" is force-identity as before.
         for (const char* k : {"force", "force-identity", "force-possible"})
-            if (const skqe::Value* f = ops[0].Find(k)) a.Set(k, *f);
+            if (const skqe::Value* f = ops[0].Find(k))
+                if (firstOp != "compact-light" || std::string(k) != "force") a.Set(k, *f);
         runOps = {a};
     }
     std::string accepted;  // JSON: the injections renumbered
@@ -2239,7 +2242,8 @@ was not asked to change as it was.
       Range: 2,048 own records or fewer take 0x800-0xFFF; 2,049-4,095 take
       0x001-0xFFF only with HEDR 1.71 and a master (else refused); more are
       refused. A plugin that already has the ESL flag is refused (already_light;
-      force renumbers it anyway). IDs that patches inject are not kept free.
+      force passes only that, not the identity checks of the dependents). IDs
+      that patches inject are not kept free.
       With --dependents, a dependent with HEDR below 1.71 that would receive an
       ID below 0x800 refuses the run: resave it in the Creation Kit. With --load-order and --data but no --dependents,
       the result lists the plugins that have the renumbered one as a master
