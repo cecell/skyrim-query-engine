@@ -111,9 +111,9 @@ void TestCycleLeveledCrashOrSoft() {
     // Chance none above 0: not certain, even when it is the only entry.
     CHECK(Mentions(gameOf(Rec("LVLI", 0, 0x01000800, CycList("A", {{0x01000800, 1}}, 25, 0))), "not a certain crash"));
     CHECK(Mentions(gameOf(Rec("LVLI", 0, 0x01000800, CycList("A", {{0x01000800, 1}, {other, 1}}, 25, 4))), "not a certain crash"));
-    // An entry with count 0 stops it.
-    CHECK(Mentions(gameOf(Rec("LVLI", 0, 0x01000800, CycList("A", {{0x01000800, 0}}))), "not a certain crash"));
-    CHECK(Mentions(gameOf(Rec("LVLI", 0, 0x01000800, CycList("A", {{0x01000800, 0}, {other, 1}}, 0, 4))), "not a certain crash"));
+    // An entry with count 0 is no edge: the game stops there.
+    CHECK(Mentions(gameOf(Rec("LVLI", 0, 0x01000800, CycList("A", {{0x01000800, 0}}))), "<0 findings>"));
+    CHECK(Mentions(gameOf(Rec("LVLI", 0, 0x01000800, CycList("A", {{0x01000800, 0}, {other, 1}}, 0, 4))), "<0 findings>"));
     // Two lists: both must be unavoidable.
     Bytes two = Join({Rec("LVLN", 0, 0x01000800, CycList("A", {{0x01000801, 1}})), Rec("LVLN", 0, 0x01000801, CycList("B", {{0x01000800, 1}}))});
     CHECK(Mentions(gameOf(two, "LVLN"), "crashes"));
@@ -521,6 +521,146 @@ void TestCycleGenericGraph() {
     CHECK(std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() < 30.0);
 }
 
+// remove-override uncovers the master's copy: its edges are judged like a written entry.
+void TestCycleRemoveOverride() {
+    auto temp = TestTemp() / L"skqeedit_cycles_removeover";
+    std::filesystem::create_directories(temp);
+    // M.esm: A -> [], B -> [A]. The plugin overrides A -> [B] and B -> []: no cycle. Removing B's override brings B -> [A]
+    // back, and A -> [B] closes it. Removing A's override brings A -> [] back: nothing closes.
+    WriteStub(temp / L"M.esm", 1, {}, TopOf("LVLI", {{0x00000801, CycList("A", {})}, {0x00000802, CycList("B", {{0x00000801, 1}})}}));
+    Bytes in = PluginWith(0, 0x800, TopOf("LVLI", {{0x00000801, CycList("A", {{0x00000802, 1}})}, {0x00000802, CycList("B", {})}}), {"M.esm"});
+    Fixture f(in);
+    f.ed->SetDataFolder(temp.wstring());
+    const Bytes before = f.Out();
+    OpResult r = f.ed->Apply(Op(R"({"op":"remove-override","form":"M.esm:000802"})"));
+    CHECK(!r.ok && r.code == "cycle");
+    CHECK(Mentions(r.message, "M.esm:000801") && Mentions(r.message, "M.esm:000802"));
+    CHECK(Same(f.Out(), before));
+    r = f.ed->Apply(Op(R"({"op":"remove-override","form":"M.esm:000802","force":true})"));
+    CHECK(r.ok);
+    bool warned = false;
+    for (const auto& w : r.warnings) warned = warned || Mentions(w, "cycle");
+    CHECK(warned);
+    Fixture g(in);
+    g.ed->SetDataFolder(temp.wstring());
+    CHECK(g.ed->Apply(Op(R"({"op":"remove-override","form":"M.esm:000801"})")).ok);
+    std::error_code ec;
+    std::filesystem::remove_all(temp, ec);
+}
+
+// One finding per strongly connected group, whatever the record order; a 3,000-list tangle is one finding, fast.
+void TestCycleGroups() {
+    // A -> [B, C], B -> [A], C -> [A]: one group, and every pick loops, so it is certain.
+    Bytes lists = TopOf("LVLI", {{0x01000800, CycList("A", {{0x01000801, 1}, {0x01000802, 1}})}, {0x01000801, CycList("B", {{0x01000800, 1}})}, {0x01000802, CycList("C", {{0x01000800, 1}})}});
+    CheckReport r = CheckOf(PluginWith(0, 0x900, lists));
+    auto found = CyclesOf(r, "LEVELED_CYCLE");
+    CHECK(found.size() == 1);
+    if (!found.empty()) CHECK(Mentions(found[0]->game, "crashes") && Mentions(found[0]->what, "group of 3"));
+    // A hub: list i -> [i + 1, list 0], chance none 50.
+    const uint32_t n = 3000;
+    Bytes hub;
+    for (uint32_t i = 0; i < n; ++i) {
+        std::vector<CycEntry> e = {{0x01000800 + (i + 1) % n, 1}};
+        if (i) e.push_back({0x01000800, 1});
+        Bytes one = Rec("LVLI", 0, 0x01000800 + i, CycList("H", e, 50));
+        hub.insert(hub.end(), one.begin(), one.end());
+    }
+    auto t0 = std::chrono::steady_clock::now();
+    r = CheckOf(PluginWith(0, 0x800 + n, Group(Label("LVLI"), 0, hub)));
+    found = CyclesOf(r, "LEVELED_CYCLE");
+    CHECK(found.size() == 1);
+    if (!found.empty()) CHECK(found[0]->what.size() < 30000 && Mentions(found[0]->what, "group of 3000") && Mentions(found[0]->game, "not a certain crash"));
+    CHECK(std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() < 20.0);
+    // A cycle already in a master, and this plugin's records in either order: found both times.
+    auto temp = TestTemp() / L"skqeedit_cycles_order";
+    std::filesystem::create_directories(temp);
+    WriteStub(temp / L"M.esm", 1, {}, TopOf("LVLI", {{0x00000801, CycList("R", {{0x00000802, 1}, {0x00000803, 1}})}, {0x00000802, CycList("Y", {{0x00000801, 1}})}, {0x00000803, CycList("X", {})}}));
+    Bytes oa = Rec("LVLI", 0, 0x01000800, CycList("Oa", {{0x00000801, 1}}));
+    Bytes x = Rec("LVLI", 0, 0x00000803, CycList("X", {{0x00000802, 1}}));
+    CHECK(CyclesOf(CheckOf(PluginWith(0, 0x801, Group(Label("LVLI"), 0, Join({oa, x})), {"M.esm"}), "Test.esp", temp.wstring()), "LEVELED_CYCLE").size() == 1);
+    CHECK(CyclesOf(CheckOf(PluginWith(0, 0x801, Group(Label("LVLI"), 0, Join({x, oa})), {"M.esm"}), "Test.esp", temp.wstring()), "LEVELED_CYCLE").size() == 1);
+    std::error_code ec;
+    std::filesystem::remove_all(temp, ec);
+}
+
+// A chance none that comes from a global (LVLG); use-all is LVLF exactly 0x04; spell lists get their own wording.
+void TestCycleLvlgAndFlags() {
+    auto lvlg = [](uint32_t glob) {
+        return Join({Sub("EDID", Str("G")), Sub("LVLD", Bytes{0}), Sub("LVLF", Bytes{0}), Sub("LVLG", Ids({glob})), Sub("LLCT", Bytes{1}), CycLvlo(0x01000800, 1)});
+    };
+    auto glob = [](float v) {
+        Bytes f(4);
+        std::memcpy(f.data(), &v, 4);
+        return Join({Sub("EDID", Str("Chance")), Sub("FNAM", Bytes{'f'}), Sub("FLTV", f)});
+    };
+    auto gameOf = [&](float v) {
+        Bytes file = PluginWith(0, 0x900, Join({TopOf("GLOB", {{0x01000801, glob(v)}}), Group(Label("LVLI"), 0, Rec("LVLI", 0, 0x01000800, lvlg(0x01000801)))}));
+        auto f = CyclesOf(CheckOf(file), "LEVELED_CYCLE");
+        return f.size() == 1 ? f[0]->game : std::string("<") + std::to_string(f.size()) + " findings>";
+    };
+    CHECK(Mentions(gameOf(50.0f), "not a certain crash"));  // the global says 50 percent
+    CHECK(Mentions(gameOf(0.0f), "crashes"));               // readable and 0
+    // A global in a master that can't be read: not certain.
+    Bytes unread = PluginWith(0, 0x900, Group(Label("LVLI"), 0, Rec("LVLI", 0, 0x01000800, lvlg(0x00000801))));
+    auto f = CyclesOf(CheckOf(unread), "LEVELED_CYCLE");
+    CHECK(f.size() == 1 && Mentions(f[0]->game, "not a certain crash"));
+    // Use-all is LVLF exactly 0x04: 0x05 (with "calculate from all levels") is not taken as certain.
+    const uint32_t other = 0x01000850;
+    auto flags = [&](int lvlf) {
+        Bytes file = PluginWith(0, 0x900, Group(Label("LVLI"), 0, Rec("LVLI", 0, 0x01000800, CycList("A", {{0x01000800, 1}, {other, 1}}, 0, lvlf))));
+        auto g = CyclesOf(CheckOf(file), "LEVELED_CYCLE");
+        return g.size() == 1 ? g[0]->game : std::string("?");
+    };
+    CHECK(Mentions(flags(0x04), "crashes"));
+    CHECK(Mentions(flags(0x05), "not a certain crash"));
+    CHECK(Mentions(flags(0x0C), "not a certain crash"));
+    // LVSP: an error, worded as the game code shows it.
+    Bytes sp = PluginWith(0, 0x900, Group(Label("LVSP"), 0, Rec("LVSP", 0, 0x01000800, CycList("S", {{0x01000800, 1}}))));
+    auto sf = CyclesOf(CheckOf(sp), "LEVELED_CYCLE");
+    CHECK(sf.size() == 1 && sf[0]->severity == "error" && Mentions(sf[0]->game, "no crash found in the game code") && Mentions(sf[0]->game, "can never resolve"));
+}
+
+// change-formid onto an ID that entries already name writes a cycle: a warning says so.
+void TestCycleChangeFormid() {
+    Bytes groups = TopOf("LVLI", {{0x01000800, CycList("A", {{0x01000900, 1}})}, {0x01000801, CycList("B", {{0x01000800, 1}})}});
+    Fixture f(PluginWith(0, 0x901, groups));
+    OpResult r = f.ed->Apply(Op(R"({"op":"change-formid","form":"Test.esp:000801","objectId":"000900","force":true})"));
+    CHECK(r.ok);
+    bool warned = false;
+    for (const auto& w : r.warnings) warned = warned || (Mentions(w, "cycle") && Mentions(w, "Test.esp:000900"));
+    CHECK(warned);
+}
+
+// check --load-order: a loop that closes through plugins that are not masters of one another.
+void TestCycleLoadOrder() {
+    auto temp = TestTemp() / L"skqeedit_cycles_order_cli";
+    std::filesystem::create_directories(temp);
+    WriteStub(temp / L"M.esm", 1, {}, TopOf("LVLI", {{0x00000801, CycList("A", {})}, {0x00000802, CycList("B", {})}}));
+    WriteBytes(temp / L"P1.esp", PluginWith(0, 0x800, TopOf("LVLI", {{0x00000801, CycList("A", {{0x00000802, 1}})}}), {"M.esm"}));
+    WriteBytes(temp / L"P2.esp", PluginWith(0, 0x800, TopOf("LVLI", {{0x00000802, CycList("B", {{0x00000801, 1}})}}), {"M.esm"}));
+    WriteBytes(temp / L"P3.esp", PluginWith(0, 0x800, TopOf("LVLI", {{0x01000800, CycList("C", {})}}), {"M.esm"}));
+    WriteText(temp / L"plugins.txt", "# plugins\n*M.esm\n*P1.esp\n*P2.esp\n*P3.esp\n");
+    WriteText(temp / L"plugins_p2_off.txt", "*M.esm\n*P1.esp\nP2.esp\n*P3.esp\n");
+    auto q = [](const std::filesystem::path& p) { return L"\"" + p.wstring() + L"\""; };
+    const std::wstring data = L" --data " + q(temp);
+    // Alone, each plugin is fine.
+    CHECK(RunMenu(L"check " + q(temp / L"P1.esp") + data, "").code == 0);
+    CHECK(RunMenu(L"check " + q(temp / L"P2.esp") + data, "").code == 0);
+    // With the load order, both see the loop, and name the plugins that make it.
+    for (const wchar_t* p : {L"P1.esp", L"P2.esp"}) {
+        MenuRun r = RunMenu(L"check " + q(temp / p) + data + L" --load-order " + q(temp / L"plugins.txt"), "");
+        CHECK(r.code == 1);
+        CHECK(Mentions(r.out, "LEVELED_CYCLE") && Mentions(r.out, "P1.esp") && Mentions(r.out, "P2.esp"));
+    }
+    // A plugin whose copies are not in the loop is not blamed; an inactive plugin (no star) is not in the order.
+    CHECK(RunMenu(L"check " + q(temp / L"P3.esp") + data + L" --load-order " + q(temp / L"plugins.txt"), "").code == 0);
+    CHECK(RunMenu(L"check " + q(temp / L"P1.esp") + data + L" --load-order " + q(temp / L"plugins_p2_off.txt"), "").code == 0);
+    // --load-order needs --data.
+    CHECK(RunMenu(L"check " + q(temp / L"P1.esp") + L" --load-order " + q(temp / L"plugins.txt"), "").code == 2);
+    std::error_code ec;
+    std::filesystem::remove_all(temp, ec);
+}
+
 void RunCycleTests() {
     TestCycleGenericGraph();
     TestCycleShapes();
@@ -533,4 +673,9 @@ void RunCycleTests() {
     TestCycleOpsCopyOverride();
     TestCycleOpsOtherKinds();
     TestCycleExitCodes();
+    TestCycleRemoveOverride();
+    TestCycleGroups();
+    TestCycleLvlgAndFlags();
+    TestCycleChangeFormid();
+    TestCycleLoadOrder();
 }
