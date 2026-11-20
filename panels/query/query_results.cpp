@@ -237,7 +237,7 @@ QJsonObject ListResultJson(const Result& r, const ResultEnv& env, int64_t offset
                            const std::function<std::string(int64_t)>& cursorFor, size_t* rowsUsed) {
     QJsonObject o = Base(env, "list");
     o.insert(QStringLiteral("understood"), Understood(r));
-    o.insert(QStringLiteral("sql"), U(r.sql));
+    o.insert(QStringLiteral("sql"), r.sql.empty() ? QStringLiteral("-- no SQL ran: answered from the plugin database directly") : U(r.sql));
     if (env.assetsAttached && UsesAssetsAlias(r.sql)) {
         o.insert(QStringLiteral("db"), QStringLiteral("both"));
         o.insert(QStringLiteral("assets_alias"), QStringLiteral("a"));
@@ -373,7 +373,7 @@ QJsonObject ErrorResultJson(const ResultEnv& env, const std::string& kind, const
                             const std::vector<std::pair<std::string, std::string>>& choices) {
     QJsonObject o = Base(env, "list");
     o.insert(QStringLiteral("understood"), U(message));
-    o.insert(QStringLiteral("sql"), QString());
+    o.insert(QStringLiteral("sql"), QStringLiteral("-- no SQL ran: %1").arg(U(kind)));   // always present, never empty
     o.insert(QStringLiteral("columns"), QJsonArray());
     o.insert(QStringLiteral("rows"), QJsonArray());
     o.insert(QStringLiteral("total"), 0);

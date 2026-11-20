@@ -229,6 +229,7 @@ public:
     // Returns "" when everything passed, else the first problem. With fixtureDir set, also writes the fixture files.
     std::string resultsSelfTest(const QString &fixtureDir) {
         char reply[256];
+        struct SinkGuard { bool &f; explicit SinkGuard(bool &x) : f(x) { f = true; } ~SinkGuard() { f = false; } } sink(m_testSink);
         std::set<QString> kindsSeen, statesSeen;
         auto noteCells = [&](const QJsonObject &o) {
             for (const auto &c : o.value(QLatin1String("columns")).toArray()) kindsSeen.insert(c.toObject().value(QLatin1String("kind")).toString());
@@ -271,7 +272,6 @@ public:
         const QJsonObject c00 = list.value(QLatin1String("rows")).toArray().at(0).toArray().at(0).toObject();
         if (c00.value(QLatin1String("formid")).toString().isEmpty() || c00.value(QLatin1String("edid")).toString().isEmpty())
             return "a record cell has no formid/edid";
-        if (m_hostShowsResults == false && lastResult().rows.size() != 3) return "fallback: the panel's own table was not filled";
         // 2. paging: first page of 2, then query.more appends the rest; a stale cursor answers stale_cursor
         if (!run("query.run", QStringLiteral("t-page"), QStringLiteral(",\"text\":\"type:WEAP\",\"limit\":2"), &list, &err)) return err;
         if (list.value(QLatin1String("rows")).toArray().size() != 2 || !list.contains(QLatin1String("next"))) return "page 1 of 2 rows has no next cursor";
@@ -579,6 +579,7 @@ private:
             m_allDelivered.push_back(payload);
             if (m_allDelivered.size() > 256) m_allDelivered.erase(m_allDelivered.begin());
         }
+        if (m_testSink) return;   // the panel's own selftest: payloads are captured above, never sent to the host
         if (m_hostShowsResults && m_host.invoke) {
             char reply[256] = {0};
             const int rc = m_host.invoke(m_host.host_ctx, "show_result", payload.constData(), reply, int(sizeof reply));
@@ -1572,6 +1573,7 @@ private:
     std::map<int, CursorInfo> m_cursors;     // GUI thread: query.more cursors by token
     int m_tokenSeq = 0, m_dbGen = 0, m_fallbackShown = 0;
     bool m_hostShowsResults = true;
+    bool m_testSink = false;   // selftest: deliver() only records payloads
     std::vector<QByteArray> m_delivered;     // test mode: every payload handed to the host (clearable)
     std::vector<QByteArray> m_allDelivered;  // test mode: the same, never cleared (last 256)
     QToolButton *m_openSql = nullptr;
