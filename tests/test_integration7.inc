@@ -368,14 +368,14 @@ Bytes DanglingRefPlugin(uint32_t dangling) {
 // change-formid refuses moving a record there.
 void TestRenumberKeepsDanglingIds() {
     {
-        Fixture f(DanglingRefPlugin(0x001));
+        Fixture f(DanglingRefPlugin(0x800));  // compact-light's range starts at 0x800 for a plugin this small
         OpResult r = f.ed->Apply(Op(R"({"op":"compact-light"})"));
         CHECK(r.ok && HasWarning(r, "not given out"));
         Bytes out = f.Out();
         std::string err;
         auto p = Plugin::FromMemory(out.data(), out.size(), "Test.esp", g_catalog, &err);
-        CHECK(p && p->Find(0x01000001) == nullptr && p->Find(0x01000002) != nullptr && p->Find(0x01000003) != nullptr);
-        CHECK(NumOf(out, 0x01000003, "LNAM") == 0x01000001);
+        CHECK(p && p->Find(0x01000800) == nullptr && p->Find(0x01000801) != nullptr && p->Find(0x01000802) != nullptr);
+        CHECK(NumOf(out, 0x01000802, "LNAM") == 0x01000800);
     }
     {
         Fixture f(DanglingRefPlugin(0x800));

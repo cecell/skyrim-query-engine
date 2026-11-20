@@ -9366,12 +9366,16 @@ struct Editor::Impl {
     }
 
     // compact-light: this plugin's own records renumbered into the light range, as a FormID map that apply-map's
-    // work then applies (and that the tool writes as the map document). The range is 0x001-0xFFF with HEDR 1.71
-    // and at least one master, else 0x800-0xFFF (1.70 and older; and a plugin without masters, whose stored IDs
-    // below 0x800 would read as the engine's hard-coded forms of index 00). Records already in the range keep their
-    // IDs; the rest, in old-ID order, take the lowest free IDs from the bottom of the range upward. "reserve" names
-    // IDs not to give out (with --dependents: IDs that patches inject into this plugin, which the patches still use).
-    // The ESL flag is not set here (set-header does that).
+    // work then applies (and that the tool writes as the map document). The range depends on how many own records
+    // there are: 2,048 or fewer always take 0x800-0xFFF (even when the header would allow 0x001, so that no
+    // dependent needs HEDR 1.71); 2,049-4,095 take 0x001-0xFFF, only with HEDR 1.709 or later and at least one
+    // master (else refused: "resave in the Creation Kit first" for an old header, "does not fit" without a master);
+    // more are refused. Own records: records injected under a master's index are not own, and with HEDR below 1.71
+    // records below 0x800 are not (the game reads those as Skyrim.esm's), so they are neither counted nor moved.
+    // Records already in the range keep their IDs; the rest, in old-ID order, take the lowest free IDs from the
+    // bottom of the range upward. "reserve" names IDs not to give out (with --dependents: IDs that patches inject
+    // into this plugin, which the patches still use). "esl":true sets the ESL flag after a successful compact
+    // (never on a file named .esl, which needs none).
     // The plugin's own references to its own object IDs that no record of it holds: FormIDs stored under its own
     // index (or past the master list, which the game reads as its own) naming nothing. Renumbering must not hand
     // those IDs out, or the references would name whatever record takes them.
@@ -9525,7 +9529,8 @@ struct Editor::Impl {
         const bool forceIdentity = BoolOr(op, "force-identity", false) || BoolOr(op, "force", false);
         const bool forcePossible = BoolOr(op, "force-possible", false);
         const uint32_t self = SelfIndex();
-        const uint32_t lo = (e.version_ >= 1.705f && self > 0) ? 0x001 : 0x800;
+        const bool oldHeader = e.version_ < 1.709f;
+        const bool wantEsl = BoolOr(op, "esl", false);
         std::set<uint32_t> reserved;
         if (const Value* rv = op.Find("reserve")) {
             if (rv->kind() != Value::Kind::List) return Fail("bad_op", "reserve is a list of object IDs");
@@ -9558,6 +9563,25 @@ struct Editor::Impl {
             }
         };
         walk(doc.root());
+        // With an old header, records below 0x800 name Skyrim.esm forms: not this plugin's, not counted, not moved.
+        const uint32_t ownFloor = oldHeader ? 0x800 : 0;
+        size_t counted = 0;
+        for (const auto& [id, f] : own)
+            if (id >= ownFloor) ++counted;
+        uint32_t lo = 0x800;
+        if (counted > 4095) {
+            return Fail("too_many_records", std::to_string(counted) + " own records: more than 4095 can't be a light plugin");
+        }
+        if (counted > 2048) {
+            if (self == 0) {
+                return Fail("too_many_records", std::to_string(counted) + " own records: this plugin has no master, so it does not fit 0x001-0xFFF; it can only use 0x800-0xFFF "
+                                                "(2,048 records), as 0x001-0x7FF would read as the engine's own forms");
+            }
+            if (oldHeader) {
+                return Fail("too_many_records", std::to_string(counted) + " own records need 0x001-0xFFF, which needs header 1.71: resave in the Creation Kit first (header 1.71), then compact");
+            }
+            lo = 0x001;
+        }
         std::set<uint32_t> taken = reserved;
         for (const auto& [id, f] : own)
             if (id >= lo && id <= 0xFFF) taken.insert(id);
@@ -9574,7 +9598,9 @@ struct Editor::Impl {
             r.oldId = r.newId = id;
             r.type = f.first;
             r.editorId = f.second;
-            if (id >= lo && id <= 0xFFF) {
+            if (id < ownFloor) {
+                r.how = "unchanged";
+            } else if (id >= lo && id <= 0xFFF) {
                 if (reserved.count(id)) {
                     return Fail("reserved_id", "record " + Hex6(id) + " (" + f.first + ") holds an ID that is reserved: another plugin injects a record with it");
                 }
@@ -9584,11 +9610,11 @@ struct Editor::Impl {
                 if (next > 0xFFF) {
                     size_t outside = 0;
                     for (const auto& o : own)
-                        if (o.first < lo || o.first > 0xFFF) ++outside;
-                    return Fail("too_many_records", std::to_string(own.size()) + " records (" + std::to_string(outside) +
+                        if (o.first >= ownFloor && (o.first < lo || o.first > 0xFFF)) ++outside;
+                    return Fail("too_many_records", std::to_string(counted) + " records (" + std::to_string(outside) +
                                                         " outside the range) don't fit in " + Hex6(lo) + "-000FFF" +
                                                         (reserved.empty() ? "" : " with " + std::to_string(reserved.size()) + " reserved ID(s)") +
-                                                        (lo == 0x800 && self > 0 ? " (HEDR 1.71 would add 0x001-0x7FF)" : ""));
+                                                        (lo == 0x800 ? " (reserved IDs take room of the 2,048)" : ""));
                 }
                 r.newId = next++;
                 r.how = "skqeedit compact-light";
@@ -9610,7 +9636,19 @@ struct Editor::Impl {
         }
         if (!ApplyMapDocument(op, applied, doc.name(), forceIdentity, forcePossible)) return false;
         WarnDanglingKept(dangling);
-        Changed(doc.name(), "compact-light", "range", "", Hex6(lo) + "-000FFF, " + std::to_string(moved) + " of " + std::to_string(own.size()) + " record(s) renumbered");
+        Changed(doc.name(), "compact-light", "range", "", Hex6(lo) + "-000FFF, " + std::to_string(moved) + " of " + std::to_string(counted) + " record(s) renumbered");
+        if (doc.tes4()->flags() & 0x200) res.notes.push_back("already light: " + doc.name() + " has the ESL flag; its records were renumbered inside the light range");
+        if (wantEsl) {
+            std::string lowName = Lower(doc.name());
+            if (lowName.size() >= 4 && lowName.compare(lowName.size() - 4, 4, ".esl") == 0) {
+                res.notes.push_back(doc.name() + " is an .esl file: it needs no ESL flag, none was set");
+            } else if (!(doc.tes4()->flags() & 0x200)) {
+                Value h = Value::Map();
+                h.Set("op", Value::Str("set-header"));
+                h.Set("esl", Value::Bool(true));
+                if (!OpSetHeader(h)) return false;
+            }
+        }
         return true;
     }
 
@@ -11547,17 +11585,27 @@ const char* OpHelp() {
       if any is refused. Plugins of the load order missing from --data or
       unreadable refuse it unless --allow-missing. An existing map document is
       reused only when it renumbers the same records the same way.
-  {"op":"compact-light"[,"reserve":["000800",..]][,"force":true]}
-      Renumbers this plugin's own records into the light range: 0x001-0xFFF
-      with HEDR 1.71 and at least one master, else 0x800-0xFFF. Records already
-      in range keep their IDs; the rest, lowest old ID first, take the lowest
-      free IDs upward. The map is applied as apply-map does and written as the
-      map document (same --map-doc / --no-map-doc). reserve: IDs not to give
-      out. With --dependents --load-order --data, the IDs that patches inject
-      into the plugin are reserved (unless --accept-injections names the
-      patch), then every dependent is updated as with apply-map. Refused when
-      the records don't fit. The ESL flag is not set: use set-header. NAVI
-      navmesh info entries keep their order.
+  {"op":"compact-light"[,"reserve":["000800",..]][,"esl":true][,"force":true]}
+      Renumbers this plugin's own records into the light range. The range
+      follows the count of own records: 2,048 or fewer always take 0x800-0xFFF
+      (even when the header would allow 0x001); 2,049-4,095 take 0x001-0xFFF,
+      only with HEDR 1.71 and at least one master (an older header: refused,
+      resave in the Creation Kit first; no master: refused, it does not fit);
+      more than 4,095: refused. Records injected under a master's index are not
+      own; with HEDR below 1.71 records below 0x800 are not own either (the
+      game reads them as Skyrim.esm forms): neither counted nor moved. Records
+      already in range keep their IDs; the rest, lowest old ID first, take the
+      lowest free IDs upward. The map is applied as apply-map does and written
+      as the map document (same --map-doc / --no-map-doc). reserve: IDs not to
+      give out. With --dependents --load-order --data, the IDs that patches
+      inject into the plugin are reserved (unless --accept-injections names the
+      patch), then every dependent is updated as with apply-map; a dependent
+      with HEDR below 1.71 that would receive a new ID below 0x800 refuses the
+      whole run (resave it in the Creation Kit first). esl (--esl): after a
+      successful compact the ESL flag is set on the output (never on a file
+      named .esl, which needs none: a note). Without it no flag is set. A
+      plugin that already has the ESL flag is still compacted, with the note
+      "already light". NAVI navmesh info entries keep their order.
   {"op":"renumber","start":"000800"[,"reserve":["000801",..]][,"force":true]}
       Renumbers this plugin's own records to IDs from start up. N = the records
       it renumbers plus the reserved IDs. HEDR 1.70 or no masters: records

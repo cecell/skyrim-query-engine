@@ -658,8 +658,9 @@ void WriteText(const std::filesystem::path& p, const std::string& text) {
 }
 
 // compact-light: the plugin's own records renumbered into the light range by skqeedit itself. Records in range keep
-// their IDs; the rest, lowest old ID first, take the lowest free IDs from 0x001 (HEDR 1.71 with a master) or 0x800
-// (1.70, or no master); references follow; the ESL flag is left alone.
+// their IDs; the rest, lowest old ID first, take the lowest free IDs from 0x800 (up to 2,048 own records; the 0x001
+// range needs 2,049 or more, see TestEslifyRange); with HEDR 1.70 records below 0x800 are not the plugin's own and
+// stay; references follow; the ESL flag is left alone.
 void TestCompactLight() {
     Bytes kywd = Join({Sub("EDID", Str("K"))});
     auto weapNaming = [](uint32_t kw) {
@@ -682,15 +683,16 @@ void TestCompactLight() {
             if (row.oldId == old) return row.newId;
         return -1;
     };
-    // HEDR 1.71 with a master: 0x002, 0x005, 0x900, 0x901 are in range and stay; 0x1000 takes 0x001.
+    // HEDR 1.71 with a master and few records: 0x800 up. 0x900 and 0x901 are in range and stay; 0x002, 0x005, 0x1000
+    // take 0x800, 0x801, 0x802.
     {
         Bytes in = plugin(1.71f, true, 0x1001);
         Fixture f(in);
         OpResult r = f.ed->Apply(Op(R"({"op":"compact-light"})"));
         CHECK(r.ok);
         CHECK(r.mapApplied && r.mapApplied->asTarget && r.mapApplied->source.mapSource == "skqeedit compact-light");
-        CHECK(newOf(r, 0x002) == 0x002 && newOf(r, 0x005) == 0x005);
-        CHECK(newOf(r, 0x900) == 0x900 && newOf(r, 0x901) == 0x901 && newOf(r, 0x1000) == 0x001);
+        CHECK(newOf(r, 0x002) == 0x800 && newOf(r, 0x005) == 0x801);
+        CHECK(newOf(r, 0x900) == 0x900 && newOf(r, 0x901) == 0x901 && newOf(r, 0x1000) == 0x802);
         if (r.mapApplied) {
             CHECK(r.mapApplied->source.rows.size() == 5);
             for (const auto& row : r.mapApplied->source.rows)
@@ -701,7 +703,7 @@ void TestCompactLight() {
         auto p = Plugin::FromMemory(out.data(), out.size(), "Test.esp", g_catalog, &err);
         CHECK(p != nullptr);
         if (p) {
-            CHECK(p->Find(0x01000001) && p->Find(0x01000002) && p->Find(0x01000900) && !p->Find(0x01001000));
+            CHECK(p->Find(0x01000800) && p->Find(0x01000801) && p->Find(0x01000802) && p->Find(0x01000900) && !p->Find(0x01001000));
             CHECK(!p->info().light);  // the ESL flag is set-header's job
             // Past every own record: 0x901 is kept (integration-7: this used to expect 0x800, below the kept 0x900
             // and 0x901, which check reports as NEXT_OBJECT_ID).
@@ -709,21 +711,21 @@ void TestCompactLight() {
             bool saw = false;
             if (const Record* w = p->Find(0x01000900))
                 for (const auto& fd : p->Fields(*w))
-                    if (fd.sig == "KWDA") saw = ListJson(fd.value).find("Test.esp:000001") != std::string::npos;
+                    if (fd.sig == "KWDA") saw = ListJson(fd.value).find("Test.esp:000802") != std::string::npos;
             CHECK(saw);  // the reference followed
         }
         // Again: everything in range, nothing to renumber.
         r = f.ed->Apply(Op(R"({"op":"compact-light"})"));
-        CHECK(r.ok && newOf(r, 0x001) == 0x001);
+        CHECK(r.ok && newOf(r, 0x800) == 0x800);
         CHECK(Same(f.Out(), out));
     }
-    // HEDR 1.70: the range starts at 0x800, so 0x002 and 0x005 move too (old-ID order: 0x002, 0x005, 0x1000).
+    // HEDR 1.70: 0x002 and 0x005 name Skyrim.esm forms (not own records): they stay, and only 0x1000 moves.
     {
         Fixture f(plugin(1.70f, true, 0x1001));
         OpResult r = f.ed->Apply(Op(R"({"op":"compact-light"})"));
         CHECK(r.ok);
         CHECK(newOf(r, 0x900) == 0x900 && newOf(r, 0x901) == 0x901);
-        CHECK(newOf(r, 0x002) == 0x800 && newOf(r, 0x005) == 0x801 && newOf(r, 0x1000) == 0x802);
+        CHECK(newOf(r, 0x002) == 0x002 && newOf(r, 0x005) == 0x005 && newOf(r, 0x1000) == 0x800);
         Bytes out = f.Out();
         std::string err;
         auto p = Plugin::FromMemory(out.data(), out.size(), "Test.esp", g_catalog, &err);
@@ -731,7 +733,7 @@ void TestCompactLight() {
         // reserved IDs are skipped
         Fixture g(plugin(1.70f, true, 0x1001));
         r = g.ed->Apply(Op(R"({"op":"compact-light","reserve":["000800","000802"]})"));
-        CHECK(r.ok && newOf(r, 0x002) == 0x801 && newOf(r, 0x005) == 0x803 && newOf(r, 0x1000) == 0x804);
+        CHECK(r.ok && newOf(r, 0x002) == 0x002 && newOf(r, 0x005) == 0x005 && newOf(r, 0x1000) == 0x801);
         // a reserved ID one of its own records holds: refused, nothing changes
         Bytes in = plugin(1.70f, true, 0x1001);
         Fixture h(in);
@@ -7077,6 +7079,7 @@ void TestSyncThenRebuild(const std::wstring& patterns) {
 #include "test_persistence2.inc"
 #include "test_position_rules3.inc"
 #include "test_duplicate_names.inc"
+#include "test_eslify1.inc"
 
 }  // namespace
 
@@ -7122,6 +7125,9 @@ int wmain(int argc, wchar_t** argv) {
     TestRenumber();
     TestDependentsCli();
     TestCompactLight();
+    TestEslifyRange();
+    TestEslifyEslFlag();
+    TestEslifyDependentsCli();
     TestCellBlocks();
     TestSortMasters();
     TestCopyAsOverride();

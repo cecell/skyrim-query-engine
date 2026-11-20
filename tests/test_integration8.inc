@@ -22,7 +22,7 @@ void TestNextIdPastDangling() {
         std::string err;
         auto p = Plugin::FromMemory(out.data(), out.size(), "Test.esp", g_catalog, &err);
         CHECK(p && p->info().nextObjectId == 0x951);  // integration-7: 0x802, below the broken reference's 000950
-        CHECK(NumOf(out, 0x01000002, "LNAM") == 0x01000950);
+        CHECK(NumOf(out, 0x01000802, "LNAM") == 0x01000950);  // 0x801 stays, 0x5000, 0x5001, 0x5002 take 0x800, 0x802, 0x803
         r = f.ed->Apply(Op(R"({"op":"add-record","type":"KYWD","edid":"New"})"));
         CHECK(r.ok);
         out = f.Out();
@@ -47,7 +47,7 @@ void TestNextIdPastDangling() {
         Bytes out = f.Out();
         std::string err;
         auto p = Plugin::FromMemory(out.data(), out.size(), "Test.esp", g_catalog, &err);
-        CHECK(p && p->info().nextObjectId == 0x802);
+        CHECK(p && p->info().nextObjectId == 0x804);
     }
 }
 
@@ -292,12 +292,12 @@ uint32_t NextOf(const Bytes& out, const char* name = "Test.esp") {
 // record at 0xFFF no longer pushes it to 0x1000. check, refresh-header, set-header and add-record agree.
 void TestLightNextObjectId() {
     {
-        // compact-light: 0xFFF kept, 0x5000 moved to 0x001: next 0x002 (integration-7: 0x1000).
+        // compact-light: 0xFFF kept, 0x5000 moved to 0x800: next is the lowest free ID, 0x001 (integration-7: 0x1000).
         Fixture f(LightPlugin(0x5001, {0xFFF, 0x5000}));
         OpResult r = f.ed->Apply(Op(R"({"op":"compact-light"})"));
         CHECK(r.ok);
         Bytes out = f.Out();
-        CHECK(NextOf(out) == 0x002);
+        CHECK(NextOf(out) == 0x001);
         CheckReport c = CheckOf(out);
         CHECK(CountCode(c, "NEXT_OBJECT_ID") == 0 && CountCode(c, "NEXT_OBJECT_ID_LIGHT") == 0);
         r = f.ed->Apply(Op(R"({"op":"add-record","type":"KYWD","edid":"New"})"));
@@ -305,7 +305,7 @@ void TestLightNextObjectId() {
         std::string err;
         out = f.Out();
         auto p = Plugin::FromMemory(out.data(), out.size(), "Test.esp", g_catalog, &err);
-        CHECK(p && p->Find(0x01000002) != nullptr && NextOf(out) == 0x003);
+        CHECK(p && p->Find(0x01000001) != nullptr && NextOf(out) == 0x002);
     }
     {
         // A broken reference to 0x950: next past it, at the lowest free ID there.

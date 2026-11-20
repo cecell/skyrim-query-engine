@@ -659,6 +659,7 @@ struct RunResult {
     int status = 0;    // exit code
     std::wstring mapDoc;  // the map document written, if any
     std::vector<OpResult> results;
+    float hedrVersion = 0;  // the plugin's header version (HEDR), once it opened
 };
 
 // Opens `plugin`, applies the ops in order (the first failure stops it and nothing is saved), saves, writes the map
@@ -669,6 +670,7 @@ bool RunOne(const std::wstring& plugin, const std::vector<skqe::Value>& ops, con
         r->status = 2;
         return false;
     }
+    r->hedrVersion = s.editor->version();
     if (!o.data.empty()) s.editor->SetDataFolder(o.data);
     if (!o.loadOrder.empty()) {
         std::vector<std::string> names;
@@ -1277,6 +1279,28 @@ int RunOps(const std::wstring& plugin, const std::vector<skqe::Value>& ops, cons
     // was and reported, the rest go ahead. Any other refusal stops everything. The user's target is not checked
     // here (it is the one being renumbered); pass 2 checks each dependent against the target just written.
     for (auto& op : runOps) op.Set("check_target", skqe::Value::Bool(false));
+    // The plugin itself runs the map and, with compact-light --esl, then gets the ESL flag (a file named .esl needs none);
+    // the dependents run the map only.
+    std::vector<skqe::Value> targetOps = runOps;
+    if (firstOp == "compact-light") {
+        const skqe::Value* esl = ops[0].Find("esl");
+        const std::string lowName = Lower(Narrow(std::filesystem::path(plugin).filename().wstring()));
+        const bool dotEsl = lowName.size() >= 4 && lowName.compare(lowName.size() - 4, 4, ".esl") == 0;
+        if (esl && esl->kind() == skqe::Value::Kind::Bool && esl->AsBool() && !dotEsl) {
+            skqe::Value h = skqe::Value::Map();
+            h.Set("op", skqe::Value::Str("set-header"));
+            h.Set("esl", skqe::Value::Bool(true));
+            targetOps.push_back(std::move(h));
+        }
+    }
+    // The dependent header rule: a dependent with HEDR below 1.71 reads every object ID below 0x800 as Skyrim.esm's, so
+    // one that would receive a new ID there must be resaved in the Creation Kit first.
+    struct OldHeaderDependent {
+        std::string plugin;
+        float version;
+        std::vector<std::string> ids;
+    };
+    std::vector<OldHeaderDependent> oldHeader;
     std::string body = "{\"dependents_found\":" + std::to_string(deps.size()) + missingJson + ",\"check\":[";
     bool allOk = true;
     std::vector<AnomalousPatch> anomalous;
@@ -1290,8 +1314,16 @@ int RunOps(const std::wstring& plugin, const std::vector<skqe::Value>& ops, cons
         all.insert(all.end(), deps.begin(), deps.end());
         for (size_t i = 0; i < all.size(); ++i) {
             RunResult r;
-            RunOne(all[i], runOps, dry, &r);
+            RunOne(all[i], i == 0 ? targetOps : runOps, dry, &r);
             if (i == 0) targetCheck = r.results;
+            if (r.ok && i > 0 && r.hedrVersion < 1.709f && !r.results.empty() && r.results.back().mapApplied) {
+                OldHeaderDependent od;
+                od.plugin = Narrow(std::filesystem::path(all[i]).filename().wstring());
+                od.version = r.hedrVersion;
+                for (const auto& row : r.results.back().mapApplied->used)
+                    if (row.newId != row.oldId && row.newId < 0x800) od.ids.push_back(skqe::edit::Hex6Id(row.oldId) + " -> " + skqe::edit::Hex6Id(row.newId));
+                if (!od.ids.empty()) oldHeader.push_back(std::move(od));
+            }
             if (r.ok) continue;
             const std::string code = r.results.empty() ? std::string() : r.results.back().code;
             if (i > 0 && (code == "injected_records" || code == "made_for_compacted_copy" || code == "new_id_references" || code == "dangling_references")) {
@@ -1321,6 +1353,30 @@ int RunOps(const std::wstring& plugin, const std::vector<skqe::Value>& ops, cons
     body += "]";
     if (!allOk) {
         body += ",\"ok\":false,\"message\":\"refused: nothing was written (the refusals are under check)\"}";
+        return finish(body, false);
+    }
+    if (!oldHeader.empty()) {
+        std::string names, detail;
+        for (const auto& od : oldHeader) {
+            names += (names.empty() ? "" : ", ") + od.plugin;
+            std::string ids;
+            for (size_t k = 0; k < od.ids.size() && k < 5; ++k) ids += (ids.empty() ? "" : ", ") + od.ids[k];
+            if (od.ids.size() > 5) ids += ", ... (" + std::to_string(od.ids.size()) + " in all)";
+            detail += (detail.empty() ? "" : "; ") + od.plugin + " (" + std::to_string(od.ids.size()) + " ID(s): " + ids + ")";
+        }
+        skqe::Value list = skqe::Value::List();
+        for (const auto& od : oldHeader) {
+            skqe::Value v = skqe::Value::Map();
+            v.Set("plugin", skqe::Value::Str(od.plugin));
+            v.Set("ids", skqe::Value::Int(static_cast<int64_t>(od.ids.size())));
+            list.Items().push_back(std::move(v));
+        }
+        std::string listJson;
+        skqe::WriteJson(list, &listJson);
+        body += ",\"ok\":false,\"code\":\"dependent_header\",\"dependents_old_header\":" + listJson + ",\"message\":" +
+                quoted("refused: " + names + " (HEDR below 1.71) would receive new object IDs below 0x800, which a plugin with an old header reads as "
+                       "Skyrim.esm forms: " + detail + ". Resave these in the Creation Kit now, before compacting " + targetName + ". Nothing was written.") +
+                "}";
         return finish(body, false);
     }
     // Still pass 1: every file pass 2 would write must be writable (not into a game Data folder, not over an existing
@@ -1364,7 +1420,7 @@ int RunOps(const std::wstring& plugin, const std::vector<skqe::Value>& ops, cons
     // Pass 2: the target, its map document, then each dependent with that document, each checked against the
     // target just written.
     RunResult t;
-    RunOne(plugin, runOps, o, &t);
+    RunOne(plugin, targetOps, o, &t);
     body = "{" + (compacted.empty() ? std::string() : (firstOp == "renumber" ? "\"renumber\":" : "\"compact_light\":") + compacted + ",") + "\"target\":" + t.json + missingJson + ",\"dependents\":[";
     bool ok = t.ok;
     if (ok) {
@@ -1495,6 +1551,8 @@ int CmdOneOp(const std::wstring& opName, const std::vector<std::wstring>& args) 
             o.acceptInjections.push_back(Narrow(args[++i]));
         } else if (a == L"--allow-missing") {
             o.allowMissing = true;
+        } else if (a == L"--esl") {
+            op.Set("esl", skqe::Value::Bool(true));  // a switch: never takes the next word as its value
         } else if (a == L"--target-file" && i + 1 < args.size()) {
             o.targetFile = args[++i];
         } else if (a.rfind(L"--", 0) == 0) {
@@ -2221,7 +2279,12 @@ was not asked to change as it was.
       map document later runs - apply-map on dependents, --dependents
       updates, undo - can't follow the renumbering). compact-light and renumber (--start <hex>)
       take the same options but --target-file; renumber takes no
-      --accept-injections. With --load-order and --data but no --dependents,
+      --accept-injections. compact-light also takes --esl: the ESL flag is set
+      on the output after a successful compact (never on a file named .esl).
+      Range: 2,048 own records or fewer take 0x800-0xFFF; 2,049-4,095 take
+      0x001-0xFFF only with HEDR 1.71 and a master (else refused); more are
+      refused. With --dependents, a dependent with HEDR below 1.71 that would
+      receive an ID below 0x800 refuses the run: resave it in the Creation Kit. With --load-order and --data but no --dependents,
       the result lists the plugins that have the renumbered one as a master
       (dependents_not_updated): they still point at the old IDs.
   skqeedit list-dependents <plugin> --load-order <plugins.txt> [--data <folder>]
