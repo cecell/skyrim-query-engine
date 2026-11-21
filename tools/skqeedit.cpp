@@ -26,6 +26,8 @@
 #include "edit/rebuild.h"
 #include "edit/roundtrip.h"
 #include "edit_menu.h"
+#include "nif/nif_lib.h"
+#include "nif/nif_source.h"
 #include "plugin.h"
 
 using namespace skqe::edit;
@@ -2452,6 +2454,23 @@ was not asked to change as it was.
       (records, type, signatures, indexes) has each listed subrecord taken out
       and placed again; one line out per test (records, type, index,
       signature, the place it got or -1 and the refusal).
+  skqeedit nif inspect <mesh> [--what header,bounds,textures,strings,skin,extra,collision|all] [--data <folder>]
+      [--load-order <plugins.txt>] [--game-winner]
+      Read-only. The NIF library's facts about one mesh, as its JSON on stdout
+      (default sections: header, bounds, textures); the file it came from is
+      printed on stderr ("source: ..."). <mesh> is an absolute or relative
+      file, a path under the Data folder (the loose file, else the archive of
+      the Data folder that holds it), or <archive>.bsa:<path in the archive>.
+      A name that could mean two files is refused and the choices listed: a
+      relative file under both the current folder and the Data folder, or an
+      entry held by several archives (--game-winner takes the one the game
+      loads last: its own archives, then plugin archives in load order from
+      the five masters, Skyrim.ccc and --load-order). Bounds are raw floats in
+      the mesh's own space (the root node's transform excluded), with the
+      variants that include it or leave hidden shapes out. Exit 1 when the
+      mesh is refused (not found, ambiguous, over 64 MiB, damaged, not Skyrim
+      LE/SE) or this build has no NIF support, 2 usage; skqeedit nif version,
+      or --version, names the library.
   skqeedit ops
       The ops and their arguments: set, add-sub, remove-sub, add-item,
       remove-item, add-record, copy-as-override, copy-as-new, duplicate,
@@ -2648,6 +2667,7 @@ bool NormalisePathArgs(std::vector<std::wstring>* args) {
 }
 
 #include "skqeedit_eslify.inc"
+#include "skqeedit_nif.inc"
 
 }  // namespace
 
@@ -2657,6 +2677,10 @@ int wmain(int argc, wchar_t** argv) {
         return argc < 2 ? 2 : 0;
     }
     std::wstring cmd = argv[1];
+    if (cmd == L"--version" || cmd == L"version") {
+        printf("skqeedit %s\n%s\n", SKQE_VERSION, skqe::nif::VersionLine().c_str());
+        return 0;
+    }
     std::vector<std::wstring> args(argv + 2, argv + argc);
     if (!NormalisePathArgs(&args)) return 2;
     if (cmd == L"roundtrip") return CmdRoundTrip(args);
@@ -2675,6 +2699,7 @@ int wmain(int argc, wchar_t** argv) {
     if (cmd == L"rules") return CmdRules(args);
     if (cmd == L"new-plugin") return CmdNewPlugin(args);
     if (cmd == L"placement-proof") return CmdPlacementProof(args);
+    if (cmd == L"nif") return CmdNif(args);
     if (cmd == L"ops") {
         puts(OpHelp());
         return 0;
