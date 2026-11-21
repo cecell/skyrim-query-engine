@@ -28,7 +28,7 @@ namespace nif {
 bool Built();
 // The commit of the nif-ffi source this build pins ("" when not built).
 const char* PinnedCommit();
-// nif_version() of the linked library, "nif-ffi 1.4.0" ("" when not built).
+// nif_version() of the linked library, "nif-ffi 1.5.0" ("" when not built).
 std::string LibraryVersion();
 // One line for `skqeedit --version`.
 std::string VersionLine();
@@ -100,6 +100,7 @@ struct ShapeBox {
     int64_t block = -1;
     std::string name, type, placement;
     bool hidden = false, skinned = false;
+    bool activeBranch = true;  // not under a switch or LOD node's inactive child (1.5.0; true when the library does not say)
     int64_t vertices = 0;
     Box box;
 };
@@ -110,6 +111,8 @@ struct Bounds {
     Box aabb;
     Box visibleOnly;       // the same without hidden shapes
     Box rootApplied;       // the root node's own transform applied too
+    Box activeBranchOnly;  // only the child a switch node shows (1.5.0; the same as aabb without switch nodes)
+    int64_t switchNodes = 0;  // switch and LOD nodes (1.5.0)
     std::vector<ShapeBox> shapes;
     std::vector<std::string> skipped;  // "<name> (<type>): <reason>"
 };

@@ -22,7 +22,7 @@ import os
 import sys
 from collections import Counter, defaultdict
 
-BOXES = ["aabb", "visible", "root", "collision", "collision_root", "collision_solid"]
+BOXES = ["aabb", "active_branch", "visible", "root", "collision", "collision_root", "collision_solid"]
 MODES = {  # trunc first: on a tie (every value of a small type has the same sign) it is the one reported
     "trunc": lambda x: int(x),
     "floor": math.floor,
@@ -52,6 +52,7 @@ def element_ok(raw, stored, mode, noise):
 
 def main(folder):
     rows = list(csv.DictReader(open(os.path.join(folder, "d_obnd_dump.csv"), encoding="utf-8")))
+    boxes = [b for b in BOXES if rows and b in rows[0]]  # a table from an older run may lack a column
     total = len(rows)
     status = Counter(r["status"] for r in rows)
     usable = []
@@ -85,7 +86,7 @@ def main(folder):
 
     fit = []
     for t, items in [("ALL", usable)] + sorted(by_type.items()):
-        for bx in BOXES:
+        for bx in boxes:
             for lo in MODES:
                 for hi in MODES:
                     ok, n = score(items, bx, lo, hi)

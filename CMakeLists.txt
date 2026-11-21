@@ -157,7 +157,7 @@ if(SKQE_EDIT)
     #   git -C <repo> worktree add --detach <SKQE_NIF_FFI_DIR> <commit>
     # The library is built for the static CRT (like this project, /MT): the exe imports no CRT DLL
     # (a test checks).
-    set(SKQE_NIF_FFI_COMMIT e8453dd2facb7ced199c9ac0cc5b6e42c9f2ecb0)  # nif-ffi 1.4.0: the one place the pin lives
+    set(SKQE_NIF_FFI_COMMIT 56f2c5e4de189d8a8deb565252fd83373eb14188)  # nif-ffi 1.5.0: the one place the pin lives
     string(SUBSTRING ${SKQE_NIF_FFI_COMMIT} 0 7 SKQE_NIF_FFI_SHORT)
     set(SKQE_NIF "AUTO" CACHE STRING "NIF library: AUTO, ON or OFF")
     set_property(CACHE SKQE_NIF PROPERTY STRINGS AUTO ON OFF)

@@ -209,6 +209,8 @@ Error NifBounds(const uint8_t* d, size_t n, Bounds* out) {
     BoxFromJson(b->Find("aabb"), &out->aabb);
     BoxFromJson(b->Find("aabb_visible_only"), &out->visibleOnly);
     BoxFromJson(b->Find("aabb_root_transform_applied"), &out->rootApplied);
+    BoxFromJson(b->Find("aabb_active_branch_only"), &out->activeBranchOnly);
+    if (const Value* sn = b->Find("switch_nodes"); sn && sn->kind() == Value::Kind::List) out->switchNodes = static_cast<int64_t>(sn->Items().size());
     if (const Value* shapes = b->Find("shapes"); shapes && shapes->kind() == Value::Kind::List) {
         for (const Value& s : shapes->Items()) {
             ShapeBox sb;
@@ -217,6 +219,7 @@ Error NifBounds(const uint8_t* d, size_t n, Bounds* out) {
             sb.type = AsText(s.Find("type"));
             sb.placement = AsText(s.Find("placement"));
             sb.hidden = s.Find("hidden") && s.Find("hidden")->AsBool();
+            if (const Value* ab = s.Find("active_branch"); ab && ab->kind() == Value::Kind::Bool) sb.activeBranch = ab->AsBool();
             sb.skinned = s.Find("skinned") && s.Find("skinned")->AsBool();
             sb.vertices = AsInt(s.Find("vertex_count"));
             BoxFromJson(s.Find("aabb"), &sb.box);

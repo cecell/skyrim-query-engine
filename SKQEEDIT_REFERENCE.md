@@ -477,7 +477,7 @@ entry held by several archives; name one (`archive.bsa:path`) or give `--game-wi
 last: its own archives, then plugin archives in load order from the masters, Skyrim.ccc and `--load-order`). A
 mesh over 64 MiB is refused. Exit 0 printed, 1 the mesh was refused (not found, ambiguous, unreadable, damaged, not
 Skyrim LE/SE, or this build has no NIF support), 2 usage. `skqeedit nif version` and `skqeedit --version` name the library
-(`nif-ffi 1.4.0 (<commit>)`) or say "NIF support not built". Bounds are raw floats in the mesh's own space with
+(`nif-ffi 1.5.0 (<commit>)`) or say "NIF support not built". Bounds are raw floats in the mesh's own space with
 the root node's own transform excluded (`aabb`), the variant with it (`aabb_root_transform_applied`) and the one
 without hidden shapes (`aabb_visible_only`); no rounding. The library is built from a pinned source checkout
 (`SKQE_NIF_FFI_DIR`, `SKQE_NIF=AUTO|ON|OFF`); a build without it works and skips every NIF feature and test (a

@@ -230,12 +230,12 @@ void TestNifSmoke() {
         return;
     }
     const std::vector<uint8_t> cube(kCubeNif, kCubeNif + sizeof kCubeNif);
-    CHECK(LibraryVersion() == "nif-ffi 1.4.0");
+    CHECK(LibraryVersion() == "nif-ffi 1.5.0");
 #ifdef SKQE_NIF_FFI
     CHECK(LibraryVersion() == NIF_API_VERSION);  // the header the code was built against and the library agree
 #endif
     CHECK(strlen(PinnedCommit()) == 40);
-    CHECK(VersionLine().find("nif-ffi 1.4.0") != std::string::npos);
+    CHECK(VersionLine().find("nif-ffi 1.5.0") != std::string::npos);
 
     // nif_inspect: every section, as JSON
     std::string json;
@@ -258,6 +258,8 @@ void TestNifSmoke() {
     for (int i = 0; i < 3; ++i) CHECK(FloatNear(b.aabb.max[i] - b.aabb.min[i], 64.0f));
     CHECK(b.shapes.size() == 1 && b.shapes[0].name == "S" && b.shapes[0].vertices == 8);
     CHECK(b.skipped.empty());
+    CHECK(b.activeBranchOnly.valid && b.switchNodes == 0 && b.shapes[0].activeBranch);  // no switch node: the active branch is everything
+    for (int i = 0; i < 3; ++i) CHECK(b.activeBranchOnly.min[i] == b.aabb.min[i] && b.activeBranchOnly.max[i] == b.aabb.max[i]);
 
     // textures: one shape, no texture set
     std::vector<ShapeTextures> tx;
@@ -610,6 +612,7 @@ void TestNifTexturesAgainstReader(const VanillaRun& run) {
                 const Value& r = rs2->Items()[k];
                 good = tb.shapes[k].block == r.Find("block")->AsInt() && tb.shapes[k].name == r.Find("name")->AsString() &&
                        tb.shapes[k].hidden == r.Find("hidden")->AsBool() && tb.shapes[k].skinned == r.Find("skinned")->AsBool() &&
+                       tb.shapes[k].activeBranch == r.Find("active_branch")->AsBool() &&
                        tb.shapes[k].placement == r.Find("placement")->AsString() && tb.shapes[k].vertices == r.Find("vertex_count")->AsInt();
             }
             const Value* rsk = rb ? rb->Find("skipped") : nullptr;
@@ -867,6 +870,8 @@ struct ModelBoxes {
     Box aabb, visible, rootApplied;                     // bounds section
     Box collision, collisionRoot, collisionSolid;       // collision section
     Box bsbound;                                        // the mesh's own BSBound extra data (centre and half extents as a box)
+    Box activeBranch;                                   // bounds of the shown child of every switch node (1.5.0)
+    int switchNodes = 0;
     int shapes = 0, hidden = 0, skinned = 0, skipped = 0, unplaced = 0;  // unplaced: shapes whose placement is not the plain node chain
 };
 
@@ -920,6 +925,8 @@ void TestNifBoundsAgainstObnd(const VanillaRun& run, const std::wstring& data) {
         BoxFromJson(b ? b->Find("aabb") : nullptr, &mb.aabb);
         BoxFromJson(b ? b->Find("aabb_visible_only") : nullptr, &mb.visible);
         BoxFromJson(b ? b->Find("aabb_root_transform_applied") : nullptr, &mb.rootApplied);
+        BoxFromJson(b ? b->Find("aabb_active_branch_only") : nullptr, &mb.activeBranch);
+        if (b && b->Find("switch_nodes")) mb.switchNodes = static_cast<int>(b->Find("switch_nodes")->Items().size());
         if (b) {
             if (const Value* sh = b->Find("shapes")) {
                 for (const Value& s : sh->Items()) {
@@ -960,7 +967,7 @@ void TestNifBoundsAgainstObnd(const VanillaRun& run, const std::wstring& data) {
     });
     std::string csv =
         "type,form,edid,model,x1,y1,z1,x2,y2,z2,status,shapes,hidden,skinned,skipped,unplaced,"
-        "aabb,visible,root,collision,collision_root,collision_solid,bsbound\n";
+        "aabb,visible,root,collision,collision_root,collision_solid,bsbound,active_branch,switch_nodes\n";
     auto boxText = [](const Box& b) {
         if (!b.valid) return std::string();
         char buf[256];
@@ -981,7 +988,7 @@ void TestNifBoundsAgainstObnd(const VanillaRun& run, const std::wstring& data) {
         for (int i = 0; i < 6; ++i) csv += "," + std::to_string(r.obnd[i]);
         csv += "," + mb.status + "," + std::to_string(mb.shapes) + "," + std::to_string(mb.hidden) + "," + std::to_string(mb.skinned) + "," +
                std::to_string(mb.skipped) + "," + std::to_string(mb.unplaced) + "," + boxText(mb.aabb) + "," + boxText(mb.visible) + "," + boxText(mb.rootApplied) + "," +
-               boxText(mb.collision) + "," + boxText(mb.collisionRoot) + "," + boxText(mb.collisionSolid) + "," + boxText(mb.bsbound) + "\n";
+               boxText(mb.collision) + "," + boxText(mb.collisionRoot) + "," + boxText(mb.collisionSolid) + "," + boxText(mb.bsbound) + "," + boxText(mb.activeBranch) + "," + std::to_string(mb.switchNodes) + "\n";
     }
     WriteTable(run, "d_obnd_dump.csv", csv);
     std::string types;
@@ -1229,9 +1236,9 @@ void TestNifCli() {
         fs::remove_all(dir, ec);
         return;
     }
-    CHECK(Contains(out, "nif-ffi 1.4.0"));
+    CHECK(Contains(out, "nif-ffi 1.5.0"));
     out = RunSkqeeditRc(L"nif version", &rc, &err);
-    CHECK(rc == 0 && out.find("nif-ffi 1.4.0") == 0);
+    CHECK(rc == 0 && out.find("nif-ffi 1.5.0") == 0);
     // Success: JSON with the sections asked, the source on stderr.
     out = RunSkqeeditRc(L"nif inspect " + Q(cube) + L" --what bounds,header", &rc, &err);
     CHECK(rc == 0);
