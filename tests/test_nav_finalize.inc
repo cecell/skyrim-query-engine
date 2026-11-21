@@ -2028,7 +2028,7 @@ void TestFinBlackbox() {
         if (!items.empty() && items.find(std::wstring(item).substr(0, 2)) == std::wstring::npos) continue;
         const bool save = std::wstring(item) == L"06-save-rules";
         const std::vector<BbResult> r = RunBbItem(runner, item, std::wstring(item) == L"03-grid-height",
-                                                  save ? ",\"empty-navmeshes\":\"delete\"" : std::wstring(item) == L"05-edge-tie-stripping" ? ",\"clockwise\":\"rewind\"" : "");
+                                                  save ? ",\"empty-navmeshes\":\"delete\",\"clockwise\":\"rewind\"" : ",\"clockwise\":\"rewind\"");
         size_t n = 0, m = 0;
         for (const BbResult& x : r) ++n, m += x.match;
         printf("  black box %ls: %zu of %zu runs equal to the CK, both ways%s\n", item, m, n, save ? " (the island-split runs without the navmesh that was split; it is compared by its report)" : "");
@@ -2351,7 +2351,7 @@ void TestFinCorpus() {
             (r.kind == "exterior" ? exteriors : interiors) += 1;
         }
         CHECK(rows.size() == 8405 && exteriors == 7665 && interiors == 740);
-        CHECK(cellsChanged == 794 && added == 916 && removed == 248 && doors == 39 && entries == 310);
+        CHECK(cellsChanged == 794 && added == 916 && removed == 248 && doors == 38 && entries == 310);
     }
     if (!full) {
         // The interior validation cells came out of the Creation Kit unchanged, and do here.
@@ -2496,16 +2496,17 @@ void TestFinEmpty() {
 }
 
 // A clockwise triangle: listed and left as it is by default; "clockwise":"rewind" turns over the one case the Creation Kit's output shows (only
-// its second neighbour slot set, no cover bits): the first two vertices swap and the slot goes to position 0. Any other case stays, with a warning.
+// third slot open, no cover bits): the first two vertices swap and so do the first two slots. Any other case stays, with a warning.
 void TestFinRewind() {
-    auto run = [&](bool slotZero, const char* mode) {
-        Sky sky(slotZero ? L"skqeedit_fin43" : L"skqeedit_fin47");
+    auto run = [&](bool slotZero, const char* mode, bool slot2 = false) {
+        Sky sky(slotZero ? L"skqeedit_fin43" : slot2 ? L"skqeedit_fin49" : L"skqeedit_fin47");
         Mesh c = CMesh(), e = EMesh();
         // C's triangle 1 (v0 v2 v3) is turned clockwise: (v2 v0 v3) has negative area.
         c.tris[1].v[0] = 2, c.tris[1].v[1] = 0;
         c.tris[1].n[0] = slotZero ? 0 : kNone;
         c.tris[1].n[1] = slotZero ? kNone : 0;
         c.tris[0].n[2] = kNone;
+        c.tris[1].n[2] = slot2 ? 0 : kNone;
         Regrid(c);
         sky.Master({{0x100, 0, 0, {{0x800, c}}, {}, {}}, {0x101, 1, 0, {{0x801, e}}, {}, {}}}, {Nvmi({0x800}, c), Nvmi({0x801}, e)});
         const std::string op = std::string("{\"op\":\"finalize-navmesh\",\"cell\":\"Skyrim.esm:000100\"") + mode + "}";
@@ -2527,9 +2528,12 @@ void TestFinRewind() {
     // Rewind, the observed case (only slot 1 set): turned over, the slot in position 0.
     PNav b = run(false, ",\"clockwise\":\"rewind\"");
     CHECK(b.found && b.t[1].v[0] == 0 && b.t[1].v[1] == 2 && b.t[1].v[2] == 3 && b.t[1].n[0] == 0 && b.t[1].n[1] == 0xFFFF);
-    // Rewind, slot 0 set (not observed): left as it is.
+    // Rewind, slot 0 set: the first two slots swap too (the d-order-reversed run: neighbours in slots 0 and 1).
     PNav c = run(true, ",\"clockwise\":\"rewind\"");
-    CHECK(c.found && c.t[1].v[0] == 2 && c.t[1].v[1] == 0 && c.t[1].n[0] == 0);
+    CHECK(c.found && c.t[1].v[0] == 0 && c.t[1].v[1] == 2 && c.t[1].n[1] == 0 && c.t[1].n[0] == 0xFFFF);
+    // Slot 2 set (not observed): left as it is, with the triangle listed.
+    PNav d = run(false, ",\"clockwise\":\"rewind\"", true);
+    CHECK(d.found && d.t[1].v[0] == 2 && d.t[1].v[1] == 0 && d.t[1].n[2] == 0);
 }
 
 // All splits are found once, from the border as it is before any split: the vertices a split makes do not split the neighbour's edges.

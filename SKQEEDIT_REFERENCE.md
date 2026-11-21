@@ -193,8 +193,8 @@ of every navmesh of C; (4) links every door whose teleport marker lies in C (the
 position; an exterior door belongs to the cell its marker lies in) to the triangle under it: a door link, flag 0x400 on
 the triangle, `XNDP` on the door; (5) a changed navmesh gets what saving does: the cover list, a rebuilt grid, `XNDP`
 for each door link, clockwise triangles listed (`clockwise_triangles`; the Creation Kit turns them over when it saves,
-`--clockwise rewind` does it only for the one case its output shows: a triangle with just its second neighbour slot set and no
-cover bits, whose first two vertices swap and whose slot moves to position 0; any other clockwise triangle stays, with a warning),
+`--clockwise rewind` does it only where its output shows: a triangle whose third neighbour slot is open and that has no cover bits has its first
+two vertices swapped and its first two slots (and link bits) swapped; any other clockwise triangle stays, with a warning),
 and its islands counted (triangles joined by a shared pair of vertex indices; a navmesh with several is reported, with what the
 Creation Kit would make of each, and never split into new navmeshes); (6) the `NAVI` entries (`NVMI`) of C's navmeshes and of those that lost or gained a portal are rebuilt, with
 the island bounds of C and its neighbours (**not for a cell whose navmeshes overlap**: the simplified bounds are not

@@ -832,7 +832,7 @@
         if (!out.clockwise.empty()) {
             const size_t turned = out.clockwiseTurned.size();
             Warn(std::to_string(out.clockwise.size()) + " clockwise triangle(s) in the navmeshes written (see clockwise_triangles): the Creation Kit turns them over when it saves; " + std::to_string(turned) +
-                 " turned over here (clockwise rewind covers only a triangle with just its second neighbour slot set and no cover bits: no other case is observed)");
+                 " turned over here (clockwise rewind covers only a triangle with its third neighbour slot open and no cover bits: no other case is observed)");
         }
         if (!out.oneWay.empty()) Warn(std::to_string(out.oneWay.size()) + " one-way portal(s) into the cell's navmeshes (no portal back) were removed");
         if (view.lastNavi && !naviWrites.empty()) Warn("NVPP (the road path list) is copied as the last NAVI has it, not recomputed");

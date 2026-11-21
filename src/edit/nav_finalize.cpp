@@ -506,10 +506,10 @@ void RemoveLink(Nav& n, size_t idx) {
     n.links.pop_back();
 }
 
-// The Creation Kit turns a clockwise triangle (negative area seen from above) over when it saves. What one run shows: a triangle with
-// only slot 1 set (all other slots open, no cover bits) ends with its first two vertices swapped and that slot in position 0. Where
-// slot 0 or slot 2 would go, and what happens to cover bits, is not observed, so only that case is turned over; every clockwise triangle
-// is listed. (The vanilla navmeshes have none: 0 of 3,312,888.)
+// The Creation Kit turns a clockwise triangle (negative area seen from above) over when it saves. Two runs show it: the first two vertices
+// swap and so do the first two neighbour slots (and link bits), whatever they hold (one run with a portal in slot 1, one with neighbours in
+// slots 0 and 1), with slot 2 open and no cover bits. What happens to a slot 2 that is set, and to cover bits, is not observed, so only
+// that case is turned over; every clockwise triangle is listed. (The vanilla navmeshes have none: 0 of 3,312,888.)
 void ClockwiseTriangles(Handle h, Nav& n, bool turn, Outcome* out) {
     for (size_t ti = 0; ti < n.tris.size(); ++ti) {
         Tri& t = n.tris[ti];
@@ -517,7 +517,7 @@ void ClockwiseTriangles(Handle h, Nav& n, bool turn, Outcome* out) {
         const V3 &a = n.verts[t.v[0]], &b = n.verts[t.v[1]], &c = n.verts[t.v[2]];
         if (!(Cross2(b.x - a.x, b.y - a.y, c.x - a.x, c.y - a.y) < 0)) continue;
         out->clockwise.push_back({h, static_cast<uint32_t>(ti)});
-        const bool observed = t.Open(0) && t.Open(2) && (t.word & 0x0FFF0000u) == 0;
+        const bool observed = t.Open(2) && (t.word & 0x0FFF0000u) == 0;
         if (!turn || !observed) continue;
         std::swap(t.v[0], t.v[1]);
         std::swap(t.slot[0], t.slot[1]);

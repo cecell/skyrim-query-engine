@@ -11707,7 +11707,7 @@ const char* OpHelp() {
       unlinked), every triangle grid of the cell is rebuilt ("grid" ck: the Creation Kit's rule; safe: no height
       filter and touches count, a superset), the doors whose teleport marker lies in the cell get a door link on the
       triangle under it and an XNDP, a changed navmesh gets the save-time rules (its cover list, its grid, door XNDP;
-      clockwise triangles are listed ("clockwise":"rewind" turns over the one case the Creation Kit's output shows),
+      clockwise triangles are listed ("clockwise":"rewind" turns over the cases the Creation Kit's output shows),
       islands (triangles joined by shared vertex pairs) are reported with what the Creation Kit would make of them, never split
       off; a navmesh with no triangles: the empty_navmesh question, "empty-navmeshes" ask by default, delete saves it as a deleted
       record and removes the links to it, as the Creation Kit does, keep leaves it), and the navmesh info entries of the cell's and of the
