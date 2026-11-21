@@ -144,6 +144,95 @@ if(SKQE_EDIT)
     target_compile_definitions(skqe_zlib PRIVATE _CRT_SECURE_NO_WARNINGS _CRT_NONSTDC_NO_WARNINGS)
     target_compile_options(skqe_zlib PRIVATE /W0)
 
+
+    # The NIF library (nif-ffi, a Rust static library with a C ABI): facts from
+    # meshes (bounds, textures, strings, ...) and byte-exact string replacement.
+    # Built from a source checkout pinned by one commit (SKQE_NIF_FFI_COMMIT).
+    #   SKQE_NIF=AUTO  (default) build it when the checkout, cargo and the toolchain work; otherwise warn and
+    #                  build without it (the NIF calls then report "NIF support not built")
+    #   SKQE_NIF=ON    it must work: any problem stops the configure
+    #   SKQE_NIF=OFF   skip it (an empty SKQE_NIF_FFI_DIR does too)
+    # Checked at configure time: the checkout is at the pinned commit and has no changed tracked file, and a probe
+    # build of the crate succeeds (cargo --locked --offline). The checkout is only built in, never changed.
+    #   git -C <repo> worktree add --detach <SKQE_NIF_FFI_DIR> <commit>
+    # The library is built for the static CRT (like this project, /MT): the exe imports no CRT DLL
+    # (a test checks).
+    set(SKQE_NIF_FFI_COMMIT af8af0dc133dd50e546729f38cc9bd00236836b8)  # nif-ffi 1.3.0: the one place the pin lives
+    string(SUBSTRING ${SKQE_NIF_FFI_COMMIT} 0 7 SKQE_NIF_FFI_SHORT)
+    set(SKQE_NIF "AUTO" CACHE STRING "NIF library: AUTO, ON or OFF")
+    set_property(CACHE SKQE_NIF PROPERTY STRINGS AUTO ON OFF)
+    set(SKQE_NIF_FFI_DIR "C:/projects/nif-ffi-${SKQE_NIF_FFI_SHORT}" CACHE PATH
+        "Checkout of the nif-ffi source at SKQE_NIF_FFI_COMMIT; empty turns NIF off")
+    set(SKQE_NIF_FFI_CRATE "${SKQE_NIF_FFI_DIR}/skyrim-db-builder/crates/nif-ffi")
+    set(SKQE_NIF_TARGET x86_64-pc-windows-msvc)
+    set(SKQE_NIF_ON OFF)
+    set(SKQE_NIF_WHY "")
+    if(SKQE_NIF STREQUAL "OFF" OR NOT SKQE_NIF_FFI_DIR)
+        set(SKQE_NIF_WHY "turned off (SKQE_NIF=OFF or no SKQE_NIF_FFI_DIR)")
+    elseif(SKQE_FUZZ)
+        set(SKQE_NIF_WHY "turned off in a fuzz build")
+    else()
+        find_program(SKQE_CARGO cargo HINTS "$ENV{USERPROFILE}/.cargo/bin" "$ENV{CARGO_HOME}/bin")
+        find_program(SKQE_GIT git)
+        if(NOT EXISTS "${SKQE_NIF_FFI_CRATE}/include/nif_api.h")
+            set(SKQE_NIF_WHY "no nif-ffi checkout at ${SKQE_NIF_FFI_DIR}")
+        elseif(NOT SKQE_CARGO)
+            set(SKQE_NIF_WHY "cargo not found")
+        elseif(NOT SKQE_GIT)
+            set(SKQE_NIF_WHY "git not found (needed to check the checkout)")
+        endif()
+        if(NOT SKQE_NIF_WHY)
+            execute_process(COMMAND ${SKQE_GIT} -C ${SKQE_NIF_FFI_DIR} rev-parse HEAD
+                OUTPUT_VARIABLE SKQE_NIF_HEAD OUTPUT_STRIP_TRAILING_WHITESPACE RESULT_VARIABLE rc ERROR_QUIET)
+            if(NOT rc EQUAL 0 OR NOT SKQE_NIF_HEAD STREQUAL SKQE_NIF_FFI_COMMIT)
+                set(SKQE_NIF_WHY "the checkout is at '${SKQE_NIF_HEAD}', not the pinned ${SKQE_NIF_FFI_COMMIT}")
+            endif()
+        endif()
+        if(NOT SKQE_NIF_WHY)
+            execute_process(COMMAND ${SKQE_GIT} -C ${SKQE_NIF_FFI_DIR} status --porcelain --untracked-files=no
+                OUTPUT_VARIABLE SKQE_NIF_DIRTY OUTPUT_STRIP_TRAILING_WHITESPACE RESULT_VARIABLE rc ERROR_QUIET)
+            if(NOT rc EQUAL 0 OR SKQE_NIF_DIRTY)
+                set(SKQE_NIF_WHY "the checkout has changed files")
+            endif()
+        endif()
+        set(SKQE_NIF_LIB ${CMAKE_CURRENT_BINARY_DIR}/nif-ffi-target/${SKQE_NIF_TARGET}/release/nif_ffi.lib)
+        set(SKQE_NIF_CARGO_CMD ${CMAKE_COMMAND} -E env
+            CARGO_TARGET_DIR=${CMAKE_CURRENT_BINARY_DIR}/nif-ffi-target
+            CARGO_PROFILE_RELEASE_DEBUG=0
+            "RUSTFLAGS=-C target-feature=+crt-static"
+            ${SKQE_CARGO} build --release --locked --offline -p nif-ffi --target ${SKQE_NIF_TARGET})
+        if(NOT SKQE_NIF_WHY)
+            # The probe is the build itself (cargo has nothing to do on the next run).
+            execute_process(COMMAND ${SKQE_NIF_CARGO_CMD} WORKING_DIRECTORY ${SKQE_NIF_FFI_DIR}/skyrim-db-builder
+                RESULT_VARIABLE rc OUTPUT_VARIABLE probe_out ERROR_VARIABLE probe_out)
+            if(NOT rc EQUAL 0 OR NOT EXISTS "${SKQE_NIF_LIB}")
+                string(REGEX REPLACE "\n.*" "" probe_first "${probe_out}")
+                string(LENGTH "${probe_out}" probe_len)
+                string(SUBSTRING "${probe_out}" 0 1500 probe_head)
+                set(SKQE_NIF_WHY "the probe build of nif-ffi failed (cargo exit ${rc}): ${probe_head}")
+            endif()
+        endif()
+    endif()
+    if(NOT SKQE_NIF_WHY)
+        set(SKQE_NIF_ON ON)
+        # cargo decides what is out of date (a no-op run is a fraction of a second), so the target runs every build.
+        add_custom_target(nif_ffi_build
+            COMMAND ${SKQE_NIF_CARGO_CMD}
+            WORKING_DIRECTORY ${SKQE_NIF_FFI_DIR}/skyrim-db-builder
+            BYPRODUCTS ${SKQE_NIF_LIB}
+            COMMENT "Building nif-ffi (Rust)" VERBATIM)
+        add_library(nif_ffi STATIC IMPORTED)
+        set_target_properties(nif_ffi PROPERTIES IMPORTED_LOCATION ${SKQE_NIF_LIB})
+        add_dependencies(nif_ffi nif_ffi_build)
+        message(STATUS "NIF support: nif-ffi ${SKQE_NIF_FFI_COMMIT} from ${SKQE_NIF_FFI_DIR}")
+    elseif(SKQE_NIF STREQUAL "ON")
+        message(FATAL_ERROR "SKQE_NIF=ON but NIF support cannot be built: ${SKQE_NIF_WHY}")
+    elseif(SKQE_NIF STREQUAL "AUTO" AND SKQE_NIF_FFI_DIR AND NOT SKQE_FUZZ)
+        message(WARNING "NIF support not built: ${SKQE_NIF_WHY}")
+    else()
+        message(STATUS "NIF support: not built (${SKQE_NIF_WHY})")
+    endif()
+
     add_library(skqe_edit STATIC
         src/edit/record_body.cpp
         src/edit/document.cpp
@@ -162,11 +251,20 @@ if(SKQE_EDIT)
         src/edit/upgrade_le.cpp
         src/edit/nav_geometry.cpp
         src/edit/nav_finalize.cpp
-        src/edit/nav_finalize_view.cpp)
-    target_link_libraries(skqe_edit PUBLIC skqe PRIVATE skqe_zlib)
+        src/edit/nav_finalize_view.cpp
+        src/nif/nif_lib.cpp
+        src/nif/nif_source.cpp)
+    target_link_libraries(skqe_edit PUBLIC skqe PRIVATE skqe_zlib bsa::reader)
+    if(SKQE_NIF_ON)
+        # nif_ffi.lib and the system libraries a Rust static library needs.
+        target_include_directories(skqe_edit PRIVATE ${SKQE_NIF_FFI_CRATE}/include)
+        target_compile_definitions(skqe_edit PRIVATE SKQE_NIF_FFI SKQE_NIF_FFI_COMMIT="${SKQE_NIF_FFI_COMMIT}")
+        target_link_libraries(skqe_edit PUBLIC nif_ffi kernel32 ntdll userenv ws2_32 dbghelp)
+    endif()
 
     add_executable(skqeedit tools/skqeedit.cpp tools/edit_menu.cpp)
     target_link_libraries(skqeedit PRIVATE skqe_edit skqe_console)
+    target_compile_definitions(skqeedit PRIVATE SKQE_VERSION="${PROJECT_VERSION}")
     add_dependencies(skqeedit skqe_patterns)
     # skqeedit.exe also reads these next to itself.
     foreach(f field_order.csv catalog_open.csv validation_rules.csv persistence_reasons.csv)
@@ -179,7 +277,14 @@ if(SKQE_EDIT)
 
     add_executable(skqeedit_tests tests/test_edit.cpp)
     target_compile_options(skqeedit_tests PRIVATE /bigobj)  # one translation unit holds every test
-    target_link_libraries(skqeedit_tests PRIVATE skqe_edit)
+    target_link_libraries(skqeedit_tests PRIVATE skqe_edit asset::metadata bsa::reader)
+    if(SKQE_NIF_ON)
+        target_include_directories(skqeedit_tests PRIVATE ${SKQE_NIF_FFI_CRATE}/include)
+        target_compile_definitions(skqeedit_tests PRIVATE SKQE_NIF_FFI)  # the tests call two exports the wrapper does not carry
+    endif()
+    if(SKQE_NIF STREQUAL "ON")
+        target_compile_definitions(skqeedit_tests PRIVATE SKQE_NIF_REQUIRED)  # NIF was asked for: the NIF tests fail, not skip, without it
+    endif()
     add_test(NAME edit COMMAND skqeedit_tests ${CMAKE_CURRENT_SOURCE_DIR}/data)
 endif()
 
