@@ -655,7 +655,8 @@ in `src/edit/ops.h`, with undo, redo and structured results).
   a changed navmesh gets the cover list and the door `XNDP` saving gives it, and the cell's `NAVI` entries and island
   bounds are rebuilt (`NVPP` is copied, no `NVSI` is written; overlapping navmeshes' simplified bounds are not computed and a
   warning names them). The load order is the game's (`--load-order` plugins.txt: starred lines, Skyrim.ccc, masters first). It writes only the records whose bytes change, as overrides of what the load
-  order has, and reports islands and one-way portals instead of acting on them. `plan` reports without writing.
+  order has, and reports islands (with what the Creation Kit would split off) and one-way portals instead of acting on them; a
+  navmesh with no triangles is the `empty_navmesh` question (`--empty-navmeshes ask|delete|keep`). `plan` reports without writing.
   `add-sub` and `remove-sub` of a whole navmesh `NVNM` are refused (`navmesh_geometry`) unless `force`.
 - **`move-ref`** moves a placed reference to another cell: one named (`"cell"`), or the one holding a new position
   (`"position":[x,y,z]`, in the reference's world or `"world"`). FormID and fields stay, block and sub-block groups
