@@ -109,6 +109,7 @@ struct World {
 struct Options {
     int split = 2;          // T-junction splits: 0 no, 1 yes, 2 ask (reported; the caller decides)
     bool safeGrid = false;  // grid: no height filter, touches count (a superset of the CK's grid)
+    int emptyNavs = 2;      // navmeshes with no triangles: 0 keep them, 1 delete them (the Creation Kit saves them as deleted records and removes the links to them), 2 ask (reported; the caller decides)
 };
 
 struct SplitPoint {
@@ -135,6 +136,18 @@ struct DoorWanted {
     uint16_t tri = 0;
 };
 
+// What the Creation Kit does with a navmesh that has several islands when it saves: the island holding triangle 0 stays, every
+// other one becomes a new navmesh (in the order of its lowest triangle). Nothing is split here; this says what would be.
+struct IslandReport {
+    Handle nav = 0;
+    // pieces[0] holds triangle 0 and stays (its triangles in the order the navmesh has after the others are taken out). Each other piece is a new navmesh: its triangles in the order
+    // a depth-first walk from its lowest triangle reaches them (neighbour slots in edge order).
+    std::vector<std::vector<uint32_t>> pieces;
+    // Per island the vertices (original indices) of the navmesh it becomes: for the one that stays the used ones, the unused ones taken out (see the cpp),
+    // for a new one in order of first use by its triangles.
+    std::vector<std::vector<uint32_t>> vertices;
+};
+
 struct Outcome {
     bool noNavmeshes = false;           // the cell has none: nothing was done
     std::map<Handle, Nav> navs;         // the navmeshes as they are now (every one in play)
@@ -145,7 +158,8 @@ struct Outcome {
     std::vector<SplitPoint> splits;     // T-junction splits found (done when Options::split != 0)
     std::vector<OneWayLink> oneWay;     // stale portals that had no partner on the other side
     std::vector<Handle> markerOnNoNav;  // doors whose marker lies on no navmesh of the cell
-    std::vector<std::pair<Handle, uint32_t>> islands;  // navmeshes with more than one connected piece, and how many
+    std::vector<IslandReport> islands;  // navmeshes with more than one island (triangles joined by shared vertex pairs)
+    std::vector<Handle> emptied;        // navmeshes with no triangles (of the cell and its neighbours): with emptyNavs != 0 they are deleted and no navmesh links to them
     std::vector<Handle> restoredOrder;  // navmeshes whose link tables only came out in another order: kept as they were
     std::vector<std::string> notes;
 };
@@ -161,10 +175,11 @@ void BuildGrid(Nav* n, bool safe);
 std::vector<uint16_t> CoverList(const Nav& n);
 // The triangle a point lies on (a door marker), by the grid: the grid cell of the point, triangles not flagged 0x20
 // that contain it in x, y with the point at most 180 above and 64 below the surface; the smallest height difference,
-// the first one under 40 at once. -1: none.
+// the first one with -40 < dz <= 40 at once (the window is -64 < dz <= 180). -1: none.
 int FindTriangleAt(const Nav& n, V3 p);
-// The number of connected pieces (triangles joined through neighbour slots; edge links do not join).
-uint32_t Islands(const Nav& n);
+// The islands of a navmesh: triangles joined through a shared pair of vertex indices (neighbour slots and edge links play no part).
+// Ordered by lowest triangle index, so the first holds triangle 0.
+std::vector<std::vector<uint32_t>> Islands(const Nav& n);
 
 // --- the navmesh info map (NAVI.NVMI) --------------------------------------------------------------------------------
 

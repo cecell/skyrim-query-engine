@@ -11699,7 +11699,7 @@ const char* OpHelp() {
       its triangle's third point strictly inside and the cell's interior on its left (east: northward, west: southward,
       north: westward, south: eastward), else not_border_edge. Both ends take the line's coordinate, the other two
       stay. Over 64 units away asks too_far. An edge already on the line is "unchanged".
-)" R"(  {"op":"finalize-navmesh","cell":C[,"split-tjunctions":"ask|yes|no"][,"grid":"ck|safe"][,"plan":true]}
+)" R"(  {"op":"finalize-navmesh","cell":C[,"split-tjunctions":"ask|yes|no"][,"empty-navmeshes":"ask|delete|keep"][,"grid":"ck|safe"][,"plan":true]}
       What the Creation Kit's Finalize Cell does to the navmeshes of cell C (Owner.esm:XXXXXX), from plugin data alone: the
       cell's stale portals (and the ones other navmeshes hold into it) and door links are stripped, the portals along
       the four borders of an exterior cell are made again (a neighbour vertex that lies along a border edge splits that
@@ -11707,7 +11707,9 @@ const char* OpHelp() {
       unlinked), every triangle grid of the cell is rebuilt ("grid" ck: the Creation Kit's rule; safe: no height
       filter and touches count, a superset), the doors whose teleport marker lies in the cell get a door link on the
       triangle under it and an XNDP, a changed navmesh gets the save-time rules (its cover list, its grid, door XNDP;
-      pieces that are not joined are reported, never split off), and the navmesh info entries of the cell's and of the
+      islands (triangles joined by shared vertex pairs) are reported with what the Creation Kit would make of them, never split
+      off; a navmesh with no triangles: the empty_navmesh question, "empty-navmeshes" ask by default, delete saves it as a deleted
+      record and removes the links to it, as the Creation Kit does, keep leaves it), and the navmesh info entries of the cell's and of the
       changed navmeshes, with the island bounds of the cell and its neighbours, are rebuilt in NAVI (NVPP is copied).
       Needs --data and, for the plugins after the masters, --load-order (plugins.txt: the starred lines, Skyrim.ccc and the
       masters first, as the game loads them): that load order cut at this plugin (all of it when it is not in it), the
@@ -11717,7 +11719,7 @@ const char* OpHelp() {
       was). "plan":true reports without writing. The result's "finalize" lists, for each navmesh changed, the links
       added and removed, the doors' XNDP, the splits, the pieces, the one-way portals removed, door markers on no
       navmesh, and the info entries. Refused: needs_data, not_found (no such cell), bad_op, not_decodable (a navmesh of
-      the cell does not read), split_tjunction (the question above).
+      the cell does not read), split_tjunction and empty_navmesh (the questions above).
 )" R"(  Conditions: set CTDA[n].type_flags changing the Use Global bit needs the
       new comparison value in the same op ("comp_value": a GLOB, or a number),
       unless it is zero (force zeroes it); set CTDA[n].run_on clears the
@@ -11918,6 +11920,7 @@ const std::vector<ConfirmKind>& ConfirmKinds() {
         {"portal_break", "a navmesh geometry change moves the end of a portal edge past the portal tolerance"},
         {"too_far", "snap-edge-to-cell-border: the edge is more than 64 units from the cell line"},
         {"split_tjunction", "finalize-navmesh: a border edge of the cell would be split where a neighbour's vertex lies along it"},
+        {"empty_navmesh", "finalize-navmesh: a navmesh has no triangles: it becomes a deleted record and the links to it are removed"},
         {"unknown_area", "an exterior reference's new position is in no cell with land (it leaves the world's known area)"},
         {"persistence_needed", "a placed reference the Creation Kit keeps persistent (it has a reason) loses its Persistent flag (force does not pass it)"},
         {"make_persistent", "a field now points at a temporary placed reference that must be persistent: set its Persistent flag"},

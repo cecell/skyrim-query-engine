@@ -140,6 +140,9 @@
         if (splitMode != "ask" && splitMode != "yes" && splitMode != "no") return Fail("bad_op", "split-tjunctions is ask, yes or no");
         const std::string gridMode = StrOr(op, "grid", "ck");
         if (gridMode != "ck" && gridMode != "safe") return Fail("bad_op", "grid is ck or safe");
+        std::string emptyMode = StrOr(op, "empty-navmeshes", "");
+        if (emptyMode.empty()) emptyMode = StrOr(op, "emptyNavmeshes", "ask");
+        if (emptyMode != "ask" && emptyMode != "delete" && emptyMode != "keep") return Fail("bad_op", "empty-navmeshes is ask, delete or keep");
         const bool plan = BoolOr(op, "plan", false);
         if (e.dataDir_.empty()) return Fail("needs_data", "finalize-navmesh reads the masters and the load order's plugins: give --data (and --load-order)");
 
@@ -347,7 +350,18 @@
         Options fo;
         fo.split = splitMode == "no" ? 0 : splitMode == "yes" ? 1 : 2;
         fo.safeGrid = gridMode == "safe";
+        fo.emptyNavs = emptyMode == "keep" ? 0 : emptyMode == "delete" ? 1 : 2;
         Outcome out = FinalizeCell(world, cellH, fo);
+        const std::set<Handle> gone = fo.emptyNavs != 0 ? std::set<Handle>(out.emptied.begin(), out.emptied.end()) : std::set<Handle>();
+        if (!gone.empty() && fo.emptyNavs == 2 && !confirmed_.count("empty_navmesh")) {
+            std::string list;
+            for (Handle h : out.emptied) list += (list.empty() ? "" : ", ") + ids.Proper(h);
+            Fail("empty_navmesh", std::to_string(out.emptied.size()) + " navmesh(es) have no triangles: " + list +
+                                      ". The Creation Kit saves such a navmesh as a deleted record and removes every navmesh link to it (confirm empty_navmesh, or empty-navmeshes delete, to do the same; "
+                                      "empty-navmeshes keep leaves them). Nothing was written");
+            res.confirm = "empty_navmesh";
+            return false;
+        }
 
         auto navName = [&](Handle h) { return ids.Proper(h); };
         for (Handle h : out.cellNavs)
@@ -413,17 +427,23 @@
             for (Handle ch : cellsForBounds) {
                 const CellInfo& ci = world.cells.at(ch);
                 std::vector<const Nav*> ns;
-                for (Handle h : ci.navs) ns.push_back(&finalNav(h));
+                std::vector<Handle> live;
+                for (Handle h : ci.navs)
+                    if (!gone.count(h)) live.push_back(h), ns.push_back(&finalNav(h));
                 const std::vector<BoundsResult> br = ComputeBounds(ns);
                 boundsCells.push_back(ids.Proper(ch));
-                for (size_t i = 0; i < ci.navs.size(); ++i) bounds[ci.navs[i]] = br[i];
+                for (size_t i = 0; i < live.size(); ++i) bounds[live[i]] = br[i];
             }
             auto entryFor = [&](Handle h, bool inSet, Nvmi* result, bool* hadBase) {
                 Nvmi base;
                 const bool have = baselineOf(ids.text[h], &base);
                 *hadBase = have;
                 Nvmi e2;
-                if (inSet || !have) e2 = BuildNvmi(h, finalNav(h), have ? base.flags : 0, have ? base.pct : 0.0f, nctx);
+                // A navmesh this plugin already holds may differ from the load order's earlier copy (its links, its shape): the entry the
+                // masters have for it is then stale, and it is made again.
+                auto vn = view.navs.find(ids.text[h]);
+                const bool ownCopy = vn != view.navs.end() && vn->second.file == selfScan.get();
+                if (inSet || !have || ownCopy) e2 = BuildNvmi(h, finalNav(h), have ? base.flags : 0, have ? base.pct : 0.0f, nctx);
                 else e2 = base;
                 // Where it lives: from its cell.
                 {
@@ -484,7 +504,7 @@
             for (Handle h : s8)
                 if (std::find(order.begin(), order.end(), h) == order.end()) order.push_back(h);
             for (Handle h : order) {
-                if (!naviSeen.insert(h).second) continue;
+                if (gone.count(h) || !naviSeen.insert(h).second) continue;
                 if (ids.text[h].empty() || view.navs.find(ids.text[h]) == view.navs.end()) continue;
                 const ScanNav& sn = view.Nav(view.navs.at(ids.text[h]));
                 if (sn.cellKey == "skyrim.esm:000025") continue;
@@ -685,10 +705,35 @@
             }
             rep.Set("splits", std::move(sp));
             Value isl = Value::List();
-            for (const auto& [h, n] : out.islands) {
+            // What the Creation Kit makes of each navmesh with several islands when it saves (it does so at every save of a plugin that
+            // holds the navmesh, finalize or not): the island with triangle 0 stays; each other island becomes a new navmesh, in the
+            // order of its lowest triangle, with its triangles in the order of a depth-first walk over their neighbour slots and the
+            // vertices they use renumbered in order of first use (the navmesh that stays loses the vertices no triangle uses). The new navmeshes' object ids are the plugin's next object id (HEDR) plus 0x5100, then +1 each (0x5100 is the
+            // Creation Kit's jump over the base masters it loads: it depends on the loaded masters); the neighbours' portals into the
+            // moved triangles are removed, not moved. Nothing of this is done here.
+            uint32_t newCount = 0;
+            auto idList = [](const std::vector<uint32_t>& v) {
+                Value l = Value::List();
+                for (uint32_t i : v) l.Items().push_back(Value::Int(i));
+                return l;
+            };
+            for (const IslandReport& ir : out.islands) {
                 Value m = Value::Map();
-                m.Set("navmesh", Value::Str(navName(h)));
-                m.Set("pieces", Value::Int(n));
+                m.Set("navmesh", Value::Str(navName(ir.nav)));
+                m.Set("pieces", Value::Int(static_cast<int64_t>(ir.pieces.size())));
+                Value stay = Value::Map();
+                stay.Set("triangles", idList(ir.pieces[0]));
+                stay.Set("vertices", idList(ir.vertices[0]));
+                m.Set("stays", std::move(stay));
+                Value nn = Value::List();
+                for (size_t k = 1; k < ir.pieces.size(); ++k) {
+                    Value x = Value::Map();
+                    x.Set("triangles", idList(ir.pieces[k]));
+                    x.Set("vertices", idList(ir.vertices[k]));
+                    x.Set("new_object_id", Value::Str("HEDR next object id + 0x5100 + " + std::to_string(newCount++)));
+                    nn.Items().push_back(std::move(x));
+                }
+                m.Set("new_navmeshes", std::move(nn));
                 isl.Items().push_back(std::move(m));
             }
             rep.Set("islands", std::move(isl));
@@ -741,13 +786,19 @@
         res.counts["doors_changed"] = doorWrites.size();
         res.counts["navi_entries"] = naviWrites.size();
         res.counts["splits"] = out.splits.size();
-        if (!out.islands.empty()) Warn(std::to_string(out.islands.size()) + " navmesh(es) have more than one connected piece: the Creation Kit splits them into new navmeshes when it saves; nothing is split here (see islands)");
+        if (!out.islands.empty()) Warn(std::to_string(out.islands.size()) + " navmesh(es) have more than one island: the Creation Kit splits them into new navmeshes when it saves; nothing is split here (see islands)");
         for (Handle d : out.markerOnNoNav) Warn("the teleport marker of door " + navName(d) + " is not on a navmesh of " + ids.Proper(cellH) + ": it has no door link and no XNDP");
         if (!out.oneWay.empty()) Warn(std::to_string(out.oneWay.size()) + " one-way portal(s) into the cell's navmeshes (no portal back) were removed");
         if (view.lastNavi && !naviWrites.empty()) Warn("NVPP (the road path list) is copied as the last NAVI has it, not recomputed");
         if (!view.lastNavi && !naviWrites.empty()) Warn("no plugin of the load order has a NAVI record: the navmesh info entries were not written");
 
-        if (plan || (out.changed.empty() && doorWrites.empty() && naviWrites.empty())) {
+        {
+            Value em = Value::List();
+            for (Handle h : out.emptied) em.Items().push_back(Value::Str(navName(h)));
+            rep.Set("empty_navmeshes", std::move(em));
+            rep.Set("empty_navmeshes_deleted", Value::Bool(!gone.empty()));
+        }
+        if (plan || (out.changed.empty() && doorWrites.empty() && naviWrites.empty() && gone.empty())) {
             res.report = JsonOf(rep);
             if (!plan) Changed(ids.Proper(cellH), "unchanged", "finalize-navmesh");
             return true;
@@ -820,6 +871,7 @@
         };
         // 1. The overrides.
         for (Handle h : out.changed) {
+            if (gone.count(h)) continue;
             Path p;
             if (!ensure(h, "NAVM", &p)) return false;
         }
@@ -845,6 +897,16 @@
             b.Replace(sub, std::move(bytes));
             PutRecord(p, WithBody(node, b));
             Changed(navName(h), "finalize-navmesh", "NVNM", std::to_string(was) + " bytes", std::to_string(b.subs[sub].size) + " bytes");
+        }
+        // 2b. Navmeshes with no triangles are saved as deleted records (what the Creation Kit does), and the links to them are gone (above).
+        for (Handle h : out.emptied) {
+            if (!gone.count(h)) continue;
+            Path p;
+            if (!ensure(h, "NAVM", &p)) return false;
+            Value del = Value::Map();
+            del.Set("op", Value::Str("delete-record"));
+            del.Set("form", Value::Str(navName(h)));
+            if (!OpDelete(del)) return false;
         }
         // 3. The doors' XNDP.
         for (const DoorWrite& d : doorWrites) {
