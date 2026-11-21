@@ -4,6 +4,8 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <atomic>
+#include <cmath>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
@@ -12,9 +14,12 @@
 #include <functional>
 #include <iterator>
 #include <map>
+#include <memory>
+#include <mutex>
 #include <random>
 #include <set>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "edit/persistence.h"
@@ -30,9 +35,17 @@
 #include "edit/roundtrip.h"
 #include "edit/vmad.h"
 #include "edit/rebuild.h"
+#include "asset_readers.h"
 #include "itm.h"
+#include "nif/nif_lib.h"
+#include "nif/nif_source.h"
 #include "plugin.h"
 #include "sqlite3.h"
+#include <asset/metadata.hpp>
+#include <bsa/reader.hpp>
+#ifdef SKQE_NIF_FFI
+#include "nif_api.h"
+#endif
 
 using namespace skqe;
 using namespace skqe::edit;
@@ -7092,6 +7105,7 @@ void TestSyncThenRebuild(const std::wstring& patterns) {
 #include "test_eslify3.inc"
 #include "test_nav_geometry.inc"
 #include "test_nav_finalize.inc"
+#include "test_nif.inc"
 
 }  // namespace
 
@@ -7114,6 +7128,13 @@ int wmain(int argc, wchar_t** argv) {
     if (!LoadEditData(folder, &g_catalog, &g_data, &err)) {
         printf("%s\n", err.c_str());
         return 2;
+    }
+    if (_wgetenv(L"SKQE_ONLY_NIF")) {
+        // Run just the NIF library tests (a quick loop while working on them).
+        nif_tests::RunNifTests();
+        RemoveTestTemp();
+        printf("%d passed, %d failed\n", g_passed, g_failed);
+        return g_failed ? 1 : 0;
     }
     if (_wgetenv(L"SKQE_ONLY_NAVFINALIZE")) {
         // Run just the finalize-navmesh tests (a quick loop while working on them).
@@ -7303,6 +7324,7 @@ int wmain(int argc, wchar_t** argv) {
     RunCycleTests();
     navgeom_tests::RunNavGeometryTests();
     navfin_tests::RunNavFinalizeTests();
+    nif_tests::RunNifTests();
     RemoveTestTemp();
     printf("%d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;
