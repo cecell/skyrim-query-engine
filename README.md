@@ -1112,6 +1112,28 @@ table.
   (`subrecord_raw.bytes` BLOB in the database, `"#0A1B..."` in exports); the rest of the
   record still decodes.
 
+### `skqeedit nif`: facts from a mesh
+
+```
+skqeedit nif inspect <mesh> [--what header,bounds,textures,strings,skin,extra,collision|all] [--data <Data>]
+skqeedit nif version                   which NIF library this build has (also: skqeedit --version)
+```
+
+Read-only. Prints, as JSON, what the NIF library finds in one Skyrim LE or SE mesh. `<mesh>` is a file, a
+path under the Data folder (the loose file, else the first archive in the folder that holds it) or
+`<archive>.bsa:<path in the archive>`. The sections: `header` (versions, engine, block types, string table),
+`bounds` (the box of the renderable geometry in raw floats, with the variants that include the root node's
+own transform or leave hidden shapes out, and the shapes it skipped with the reason), `textures` (per shape,
+in file order, every slot of its texture set, its material file, an effect shader's texture), `strings`
+(every string with where it lives), `skin` (bones and body-part slots), `extra` (addon nodes, furniture
+markers, BSXFlags, BSBound, ...) and `collision` (Havok collision objects, their shapes and box). A mesh the
+library cannot read (damaged, another game's format) exits 1 with the reason. The library also has a
+byte-exact whole-string replacement, meant for the FaceGen files of an ESLified plugin; no command
+uses it yet.
+
+The library is a Rust static library (`nif-ffi`) built from a pinned source checkout; a build without it
+still works and says "NIF support not built". See Building.
+
 ## Releases
 
 A version tag runs `.github/workflows/release.yml`, which builds, tests, packages, hashes and scans on
@@ -1160,6 +1182,22 @@ Releases are built with `-DSKQE_EMBED_DATA=ON`, which compiles the three
 files into the exe; a copy on disk still wins over the built-in one.
 `skqe --version` lists where each file came from.
 
+Optional Rust step: skqeedit's NIF features (`skqeedit nif`, the mesh checks to come) use `nif-ffi`, a Rust
+static library with a C ABI, built from a source checkout pinned by one commit (`SKQE_NIF_FFI_COMMIT` in
+`CMakeLists.txt`; the checkout is made with `git -C <repo> worktree add --detach <dir> <commit>`). The cache
+variable `SKQE_NIF_FFI_DIR` (default `C:/projects/nif-ffi-<first 7 of the commit>`) names it, and
+`SKQE_NIF=AUTO|ON|OFF` decides what a problem means: AUTO (the default) builds NIF support when everything
+works and otherwise warns at configure time and builds without it; ON stops the configure with the reason; OFF
+skips it (an empty `SKQE_NIF_FFI_DIR` does too). At configure time CMake checks that the checkout is at the
+pinned commit with no changed tracked file, and builds the crate once as a probe: `cargo build --release
+--locked --offline -p nif-ffi --target x86_64-pc-windows-msvc` with `RUSTFLAGS="-C target-feature=+crt-static"`
+(the static runtime, like the rest of the project) into the build folder's `nif-ffi-target`; Rust 1.92.0 is
+selected by the checkout's `rust-toolchain.toml`. The library is linked with kernel32, ntdll, userenv, ws2_32 and
+dbghelp. A build without it works: the NIF features report "NIF support not built" and the tests that need it
+print that they are skipped, unless NIF was required (`-DSKQE_NIF=ON`, or `SKQE_REQUIRE_NIF=1` when running the
+tests), when that is a failure. `skqeedit --version` names the library or says it is missing. The release
+workflow builds without it.
+
 ## Testing
 
 - `ctest --test-dir build` (or `build\skqe_tests.exe`): unit tests with
@@ -1201,4 +1239,7 @@ files into the exe; a copy on disk still wins over the built-in one.
 - `third_party/sqlite`: the SQLite amalgamation (3.54.1, public domain)
 - `tools/skqe.cpp`: the command-line tool
 - `src/edit/`, `tools/skqeedit.cpp`, `tests/test_edit.cpp`: the plugin writer
+- `src/nif/`: the NIF library's C++ wrapper (`nif_lib`) and mesh bytes from files and BSAs (`nif_source`);
+  `tools/skqeedit_nif.inc`: `skqeedit nif`; `tests/test_nif.inc`: its tests; `tools/nif_obnd_study.py`: fits
+  the OBND rule from the table the tests write
 - `data/patterns.json`: the pattern catalog, with the strings file each localized field uses

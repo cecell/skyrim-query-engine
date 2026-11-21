@@ -465,3 +465,20 @@ The catalog map text (`<Data>\ESLification\X.esp_FormIDMap.txt`: `!KEY=value` he
 is not a valid row (bad hex, `;` for `|`, a `0x` prefix, one field or more than five) is an error naming the line.
 Repeated header lines (`!STAGING`, `!PATCH`) are kept in order. A map text holds only the records that change: a
 dependent overriding an unchanged record of the target is read as injecting it (use the JSON/CSV map document).
+
+## Meshes: `nif inspect`
+
+`skqeedit nif inspect <mesh> [--what header,bounds,textures,strings,skin,extra,collision|all] [--data <Data>]`
+prints the NIF library's JSON for one Skyrim LE or SE mesh (default sections: header, bounds, textures). `<mesh>`
+is a file, a path under the Data folder (the loose file, else the first archive there that holds it) or
+`<archive>.bsa:<path>`. Read-only. The file it read is printed on stderr (`source: ...`). A name that could mean
+two files is refused (exit 1, the choices listed): a relative file under both the current folder and `--data`, or an
+entry held by several archives; name one (`archive.bsa:path`) or give `--game-winner` (the archive the game loads
+last: its own archives, then plugin archives in load order from the masters, Skyrim.ccc and `--load-order`). A
+mesh over 64 MiB is refused. Exit 0 printed, 1 the mesh was refused (not found, ambiguous, unreadable, damaged, not
+Skyrim LE/SE, or this build has no NIF support), 2 usage. `skqeedit nif version` and `skqeedit --version` name the library
+(`nif-ffi 1.3.0 (<commit>)`) or say "NIF support not built". Bounds are raw floats in the mesh's own space with
+the root node's own transform excluded (`aabb`), the variant with it (`aabb_root_transform_applied`) and the one
+without hidden shapes (`aabb_visible_only`); no rounding. The library is built from a pinned source checkout
+(`SKQE_NIF_FFI_DIR`, `SKQE_NIF=AUTO|ON|OFF`); a build without it works and skips every NIF feature and test (a
+failure when `SKQE_NIF=ON` or `SKQE_REQUIRE_NIF=1`).
