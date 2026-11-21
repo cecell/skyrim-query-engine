@@ -15,6 +15,7 @@
 #include <array>
 #include <cmath>
 #include <cstring>
+#include <fstream>
 
 namespace navfin_tests {
 
@@ -691,6 +692,10 @@ void TestFinDoorHeights() {
     CHECK(!xndpFor(181.0f));
     CHECK(xndpFor(-63.0f));
     CHECK(!xndpFor(-65.0f));
+    // The window is -64 < dz <= 180: 180 is in, -64 is out.
+    CHECK(xndpFor(180.0f));
+    CHECK(!xndpFor(-64.0f));
+    CHECK(xndpFor(-63.99f));
 }
 
 // An interior cell: no portals, doors by their own cell.
@@ -780,9 +785,22 @@ void TestFinIslands() {
     const Value* isl = rep.Find("finalize") ? rep.Find("finalize")->Find("islands") : nullptr;
     CHECK(isl && isl->Items().size() == 1 && isl->Items()[0].Find("pieces") && Num(isl->Items()[0].Find("pieces")) == 2);
     bool warned = false;
-    for (const auto& w : run.r.warnings) warned = warned || w.find("more than one connected piece") != std::string::npos;
+    for (const auto& w : run.r.warnings) warned = warned || w.find("more than one island") != std::string::npos;
     CHECK(warned);
-    // Pieces are followed outward from each triangle (a slot that is not mirrored reaches one way only): t1 names t0, t0 names no one.
+    // The report says what the Creation Kit makes of the second piece: a new navmesh with its triangles (original indices, in order)
+    // and the vertices they use in order of first use; the first piece (the one with triangle 0) stays.
+    const Value& i0 = isl->Items()[0];
+    const Value* stays = i0.Find("stays");
+    const Value* nn = i0.Find("new_navmeshes");
+    CHECK(stays && stays->Find("triangles") && stays->Find("triangles")->Items().size() == 2 && nn && nn->Items().size() == 1);
+    if (nn && nn->Items().size() == 1) {
+        const Value& n0 = nn->Items()[0];
+        CHECK(n0.Find("triangles") && n0.Find("triangles")->Items().size() == 2 && Num(&n0.Find("triangles")->Items()[0]) == 2 && Num(&n0.Find("triangles")->Items()[1]) == 3);
+        CHECK(n0.Find("vertices") && n0.Find("vertices")->Items().size() == 4 && Num(&n0.Find("vertices")->Items()[0]) == 4);
+        CHECK(n0.Find("new_object_id") && n0.Find("new_object_id")->AsString().find("0x5100") != std::string::npos);
+    }
+    // Pieces are triangles joined by shared vertex pairs, not by neighbour slots: a slot that names nothing leaves one piece when the
+    // vertices are shared, and a slot that names a triangle with no shared edge does not join.
     Sky sky2(L"skqeedit_fin16b");
     Mesh one = CMesh();
     one.tris[0].n[2] = kNone;
@@ -792,7 +810,19 @@ void TestFinIslands() {
     Value rep2;
     ParseJson(ResultJson(run2.r), &rep2, &err);
     const Value* isl2 = rep2.Find("finalize") ? rep2.Find("finalize")->Find("islands") : nullptr;
-    CHECK(run2.r.ok && isl2 && isl2->Items().size() == 1 && Num(isl2->Items()[0].Find("pieces")) == 2);
+    CHECK(run2.r.ok && (!isl2 || isl2->Items().empty()));
+    Sky sky3(L"skqeedit_fin16c");
+    Mesh sep = CMesh();
+    sep.verts.push_back({3200, 1000, 0});  // a copy of v1 and v2 for t1: it shares only v0 with t0, and the slots still join them
+    sep.verts.push_back({3200, 2000, 0});
+    sep.tris[1].v[1] = 4, sep.tris[1].v[2] = 5;
+    Regrid(sep);
+    sky3.Master({{0x100, 0, 0, {{0x800, sep}}, {}, {}}}, {Nvmi({0x800}, sep)});
+    Run run3(sky3, kRunC);
+    Value rep3;
+    ParseJson(ResultJson(run3.r), &rep3, &err);
+    const Value* isl3 = rep3.Find("finalize") ? rep3.Find("finalize")->Find("islands") : nullptr;
+    CHECK(run3.r.ok && isl3 && isl3->Items().size() == 1 && Num(isl3->Items()[0].Find("pieces")) == 2);
 }
 
 // --- the info map and its bounds -------------------------------------------------------------------------------------
@@ -1191,6 +1221,10 @@ void TestFinDoorStop() {
     };
     CHECK(tri(39.9f, 39.9f) == 0);   // triangle 0 is 39.9 below the marker: under 40, taken at once
     CHECK(tri(40.1f, 40.1f) == 2);   // 40.1: goes on, and the exact one wins
+    // The stop is -40 < dz <= 40: +40 stops at triangle 0 (the marker 40 above it), -40 does not (the marker 40 below it goes on; triangle 2 is
+    // at the marker's height, so it is the nearer one).
+    CHECK(tri(40.0f, 40.0f) == 0);
+    CHECK(tri(-40.0f, -40.0f) == 2);
 }
 
 // M6 / L2: malformed navmeshes do not crash; an unchanged one with a bad slot is not rewritten.
@@ -1222,7 +1256,7 @@ void TestFinMalformed() {
         c.tris.clear();
         c.divisor = 0, c.gsx = c.gsy = 0, c.cells.clear();
         sky.Master({{0x100, 0, 0, {{0x800, c}}, {}, {}}}, {Nvmi({0x800}, c)});
-        Run run(sky, kRunC);
+        Run run(sky, R"({"op":"finalize-navmesh","cell":"Skyrim.esm:000100","empty-navmeshes":"keep"})");
         CHECK(run.r.ok);
         const NviRead* n = NaviOf(ReadNavi(run.Out()), 0x800);
         CHECK(!n || (n->flags & 8) == 8);
@@ -1364,13 +1398,24 @@ bool FinExists(const std::filesystem::path& p) {
     return !p.empty() && std::filesystem::exists(p, ec);
 }
 
+// SKQE_FIN_BLACKBOX names the folder of the black-box Creation Kit runs, one folder an item (01-split-crash, 02-split-thresholds, ...);
+// a folder that itself holds inputs\ and outputs\ is taken as the folder of the item asked for.
+std::filesystem::path BlackboxItem(const wchar_t* item) {
+    if (kFinBlackbox.empty()) return {};
+    const std::filesystem::path root(kFinBlackbox);
+    if (FinExists(root / item)) return root / item;
+    return FinExists(root / L"inputs") ? root : std::filesystem::path();
+}
+
+unsigned long long U64c(uint64_t v) { return static_cast<unsigned long long>(v); }
+
 // Every NVNM and every NVMI of the Bethesda masters is read into the plain structures and written back to the same bytes.
 void TestFinRoundTrip() {
     if (!FinExists(kFinMasters)) {
         printf("  (finalize round trip skipped: %ls not found)\n", kFinMasters.c_str());
         return;
     }
-    uint64_t navs = 0, navBad = 0, infos = 0, infoBad = 0;
+    uint64_t navs = 0, navBad = 0, infos = 0, infoBad = 0, cwTris = 0, allTris = 0;
     std::string first;
     for (const wchar_t* name : {L"Skyrim.esm", L"Update.esm", L"Dawnguard.esm", L"HearthFires.esm", L"Dragonborn.esm"}) {
         std::string err;
@@ -1394,6 +1439,12 @@ void TestFinRoundTrip() {
                     bool ok = sub.bytes.size() >= 16 && navfin::ParseNvnm(sub.bytes.data(), sub.bytes.size(), toHandle, &nav, &why) &&
                               navfin::SerializeNvnm(nav, sub.bytes.data(), toStored, &out, &why) && out == sub.bytes;
                     if (!ok && ++navBad == 1) first = p->FormKey(r.formId) + " " + why;
+                    if (ok)
+                        for (const navfin::Tri& t : nav.tris) {
+                            const navfin::V3 &p0 = nav.verts[t.v[0]], &p1 = nav.verts[t.v[1]], &p2 = nav.verts[t.v[2]];
+                            const double ar = (static_cast<double>(p1.x) - p0.x) * (static_cast<double>(p2.y) - p0.y) - (static_cast<double>(p2.x) - p0.x) * (static_cast<double>(p1.y) - p0.y);
+                            ++allTris, cwTris += ar < 0;
+                        }
                 } else if (r.type == "NAVI" && sub.sig == "NVMI") {
                     ++infos;
                     navfin::Nvmi e;
@@ -1407,6 +1458,7 @@ void TestFinRoundTrip() {
     }
     printf("  finalize round trip: %llu NVNM (%llu differ), %llu NVMI (%llu differ) %s\n", static_cast<unsigned long long>(navs), static_cast<unsigned long long>(navBad),
            static_cast<unsigned long long>(infos), static_cast<unsigned long long>(infoBad), first.c_str());
+    printf("  clockwise triangles (negative area seen from above) in the masters: %llu of %llu\n", U64c(cwTris), U64c(allTris));
     CHECK(navs > 19000 && navBad == 0);
     CHECK(infos > 19000 && infoBad == 0);
 }
@@ -1471,6 +1523,9 @@ struct CkTotals {
     uint64_t gridEntries = 0, gridDiff = 0, gridNavs = 0, gridNavsDiff = 0;
     uint64_t doorOrder = 0, doorOrderKept = 0;
     uint64_t infos = 0, infoLinks = 0, infoDoors = 0, infoApprox = 0, infoIsland = 0, infoMissing = 0, doorsSeen = 0, doorsBad = 0;
+    // The black-box inputs carry hand-made grids that the Creation Kit rebuilds on every navmesh it saves; a navmesh this op does not write
+    // keeps its input grid. With this set the grid of a navmesh that was not written is not compared.
+    bool lenientGrid = false;
 };
 
 std::map<std::string, std::pair<const Record*, PNav>> NavsOf(const Plugin& p) {
@@ -1608,10 +1663,13 @@ void CompareCk(const CkCase& c, const Bytes& input, const Bytes& ours, const Byt
         for (size_t i = 0; fl && i < a.t.size(); ++i) fl = a.t[i].flags == b.t[i].flags;
         if (!fl) ++t->flags, note("triangle flags");
         if (a.cover != b.cover) ++t->cover, note("cover list");
-        const bool hdr = a.divisor == b.divisor && a.gsx == b.gsx && a.gsy == b.gsy && std::equal(a.bmin, a.bmin + 3, b.bmin) && std::equal(a.bmax, a.bmax + 3, b.bmax);
+        const bool skipGrid = t->lenientGrid && !written;
+        const bool hdr = skipGrid || (a.divisor == b.divisor && a.gsx == b.gsx && a.gsy == b.gsy && std::equal(a.bmin, a.bmin + 3, b.bmin) && std::equal(a.bmax, a.bmax + 3, b.bmax));
         if (!hdr) ++t->gridHeader, note("grid header");
         uint64_t diff = 0, entries = 0;
-        if (a.cells.size() == b.cells.size()) {
+        if (skipGrid) {
+            // not compared
+        } else if (a.cells.size() == b.cells.size()) {
             for (size_t i = 0; i < a.cells.size(); ++i) {
                 std::set<int> x(a.cells[i].begin(), a.cells[i].end()), y(b.cells[i].begin(), b.cells[i].end());
                 entries += y.size();
@@ -1671,35 +1729,27 @@ void CompareCk(const CkCase& c, const Bytes& input, const Bytes& ours, const Byt
     }
 }
 
-void TestFinCk() {
-    if (!FinExists(kFinCkDir) || !FinExists(kFinGameData)) {
-        printf("  (finalize against the Creation Kit skipped: SKQE_FIN_CK_DIR / SKQE_GAME_DATA not set)\n");
-        return;
-    }
-    CkTotals t;
-    std::string firstDiff;
+// One input plugin run through the op, and the navmeshes the CK wrote compared with ours. The master scans are kept between runs.
+struct CkRunner {
     std::map<std::string, std::pair<std::unique_ptr<Plugin>, std::shared_ptr<navfin::FileScan>>> files;
     std::unique_ptr<Fixture> keep;
-    uint64_t ran = 0, refused = 0;
-    struct CkRun {
-        CkCase c;
-        std::filesystem::path in, ck;
-        bool split;
-    };
-    // One run: the op on the input plugin, then the navmeshes the CK wrote against ours.
-    auto runOne = [&](const CkRun& run, CkTotals* tot, uint64_t* ranCount, uint64_t* refusedCount) {
-        const CkCase& c = run.c;
-        if (!FinExists(run.in) || !FinExists(run.ck)) return;
-        Bytes input = ReadBytes(run.in);
+    std::string firstDiff;
+    // Runs the op on `in` (cell c.cell) and compares with the CK's output `ck`. False: a file is missing or the op refused.
+    // `opExtra`: JSON members added to the op. `result`, `oursOut`: the op's result and the plugin it wrote.
+    bool Run(const CkCase& c, const std::filesystem::path& in, const std::filesystem::path& ck, bool split, CkTotals* tot, uint64_t* ranCount, uint64_t* refusedCount, OpResult* result = nullptr, Bytes* oursOut = nullptr,
+             const char* opExtra = "") {
+        if (!FinExists(in) || !FinExists(ck)) return false;
+        Bytes input = ReadBytes(in);
         Fixture f(input, (std::string(c.name) + ".esp").c_str());
         f.ed->SetDataFolder(kFinGameData);
         if (keep) f.ed->AdoptNavCache(*keep->ed);
-        OpResult r = f.ed->Apply(Op((std::string("{\"op\":\"finalize-navmesh\",\"cell\":\"") + c.cell + (run.split ? "\",\"split-tjunctions\":\"yes\"}" : "\"}")).c_str()));
+        OpResult r = f.ed->Apply(Op((std::string("{\"op\":\"finalize-navmesh\",\"cell\":\"") + c.cell + "\"" + (split ? ",\"split-tjunctions\":\"yes\"" : "") + opExtra + "}").c_str()));
         if (!keep) keep = std::make_unique<Fixture>(input, "keep.esp"), keep->ed->SetDataFolder(kFinGameData), keep->ed->AdoptNavCache(*f.ed);
+        if (result) *result = r;
         if (!r.ok) {
             ++*refusedCount;
             printf("  %s: %s: %s\n", c.name, r.code.c_str(), r.message.c_str());
-            return;
+            return false;
         }
         ++*ranCount;
         // The load order as the input plugin names it (its masters, each with its own masters first): the doors as they stand.
@@ -1718,19 +1768,33 @@ void TestFinCk() {
             }
         }
         const navfin::View view = navfin::BuildView(scans);
-        CompareCk(c, input, f.Out(), ReadBytes(run.ck), tot, &firstDiff, view);
-    };
-    for (const CkCase& c : kCkCases)
-        runOne({c, std::filesystem::path(kFinCkDir) / L"plugins" / (std::string(c.name) + ".esp"), std::filesystem::path(kFinCkDir) / L"out" / (std::string(c.name) + ".fin.esp"), false}, &t, &ran, &refused);
-    printf("  finalize against the CK: %llu runs (%llu refused), %llu navmeshes: %llu exact; geometry %llu, resolved links %llu (of %llu edges), table order where written %llu (kept as was %llu), doors %llu (table order where written %llu, kept as was %llu), flags %llu, cover %llu, grid header %llu;\n"
+        if (oursOut) *oursOut = f.Out();
+        CompareCk(c, input, f.Out(), ReadBytes(ck), tot, &firstDiff, view);
+        return true;
+    }
+};
+
+unsigned long long U64(uint64_t v) { return static_cast<unsigned long long>(v); }
+
+void PrintCkTotals(const char* what, uint64_t ran, uint64_t refused, const CkTotals& t) {
+    printf("  %s: %llu runs (%llu refused), %llu navmeshes: %llu exact; geometry %llu, resolved links %llu (of %llu edges), table order where written %llu (kept as was %llu), doors %llu (table order where written %llu, kept as was %llu), flags %llu, cover %llu, grid header %llu;\n"
            "    grid entries %llu differ of %llu (%llu navmeshes of %llu); info entries %llu (links %llu, doors %llu, position %llu, island flag %llu; %llu with no CK entry); door XNDP %llu seen, %llu differ\n",
-           static_cast<unsigned long long>(ran), static_cast<unsigned long long>(refused), static_cast<unsigned long long>(t.copies), static_cast<unsigned long long>(t.exact), static_cast<unsigned long long>(t.geometry),
-           static_cast<unsigned long long>(t.links), static_cast<unsigned long long>(t.linkEdges), static_cast<unsigned long long>(t.linkOrder), static_cast<unsigned long long>(t.orderKept),
-           static_cast<unsigned long long>(t.doors), static_cast<unsigned long long>(t.doorOrder), static_cast<unsigned long long>(t.doorOrderKept), static_cast<unsigned long long>(t.flags), static_cast<unsigned long long>(t.cover), static_cast<unsigned long long>(t.gridHeader),
-           static_cast<unsigned long long>(t.gridDiff), static_cast<unsigned long long>(t.gridEntries), static_cast<unsigned long long>(t.gridNavsDiff), static_cast<unsigned long long>(t.gridNavs),
-           static_cast<unsigned long long>(t.infos), static_cast<unsigned long long>(t.infoLinks), static_cast<unsigned long long>(t.infoDoors), static_cast<unsigned long long>(t.infoApprox),
-           static_cast<unsigned long long>(t.infoIsland), static_cast<unsigned long long>(t.infoMissing), static_cast<unsigned long long>(t.doorsSeen), static_cast<unsigned long long>(t.doorsBad));
-    if (!firstDiff.empty()) printf("    first difference: %s\n", firstDiff.c_str());
+           what, U64(ran), U64(refused), U64(t.copies), U64(t.exact), U64(t.geometry), U64(t.links), U64(t.linkEdges), U64(t.linkOrder), U64(t.orderKept), U64(t.doors), U64(t.doorOrder), U64(t.doorOrderKept), U64(t.flags), U64(t.cover),
+           U64(t.gridHeader), U64(t.gridDiff), U64(t.gridEntries), U64(t.gridNavsDiff), U64(t.gridNavs), U64(t.infos), U64(t.infoLinks), U64(t.infoDoors), U64(t.infoApprox), U64(t.infoIsland), U64(t.infoMissing), U64(t.doorsSeen), U64(t.doorsBad));
+}
+
+void TestFinCk() {
+    if (!FinExists(kFinCkDir) || !FinExists(kFinGameData)) {
+        printf("  (finalize against the Creation Kit skipped: SKQE_FIN_CK_DIR / SKQE_GAME_DATA not set)\n");
+        return;
+    }
+    CkTotals t;
+    CkRunner runner;
+    uint64_t ran = 0, refused = 0;
+    for (const CkCase& c : kCkCases)
+        runner.Run(c, std::filesystem::path(kFinCkDir) / L"plugins" / (std::string(c.name) + ".esp"), std::filesystem::path(kFinCkDir) / L"out" / (std::string(c.name) + ".fin.esp"), false, &t, &ran, &refused);
+    PrintCkTotals("finalize against the CK", ran, refused, t);
+    if (!runner.firstDiff.empty()) printf("    first difference: %s\n", runner.firstDiff.c_str());
     CHECK(refused == 0 && ran >= 20);
     // What the Creation Kit made of the links, the doors, the flags and the cover list, and the grid's header, finalize makes too.
     CHECK(t.geometry == 0);
@@ -1746,23 +1810,287 @@ void TestFinCk() {
     // The grid's cells: the rule is the Creation Kit's to within degenerate touches (doc: S5, under 0.1% of the entries).
     CHECK(t.gridEntries > 10000 && t.gridDiff * 500 < t.gridEntries);
     // The two runs with T-junction splits (the hidden CK crashed on them until its tooling was fixed): ours splits the same edges.
-    if (FinExists(kFinBlackbox)) {
+    const std::filesystem::path bb = BlackboxItem(L"01-split-crash");
+    if (FinExists(bb)) {
         CkTotals sp;
         uint64_t sran = 0, srefused = 0;
-        const std::filesystem::path bb(kFinBlackbox);
         const CkCase ff = {"ff_split", "Skyrim.esm:008FAA"}, mw = {"mixwater", "Skyrim.esm:0095E6"};
-        runOne({ff, bb / L"inputs" / L"fck_FF_split.esp", bb / L"outputs" / L"ff_split.fin.esp", true}, &sp, &sran, &srefused);
-        runOne({mw, bb / L"inputs" / L"fck_MixwaterMillExterior.esp", bb / L"outputs" / L"mixwater.fin.esp", true}, &sp, &sran, &srefused);
-        printf("  finalize with splits against the CK: %llu runs (%llu refused), %llu navmeshes: %llu exact; geometry %llu, resolved links %llu (of %llu edges), link table order where written %llu, door links %llu, flags %llu, cover %llu, grid header %llu, grid entries %llu differ of %llu\n",
-               static_cast<unsigned long long>(sran), static_cast<unsigned long long>(srefused), static_cast<unsigned long long>(sp.copies), static_cast<unsigned long long>(sp.exact), static_cast<unsigned long long>(sp.geometry),
-               static_cast<unsigned long long>(sp.links), static_cast<unsigned long long>(sp.linkEdges), static_cast<unsigned long long>(sp.linkOrder), static_cast<unsigned long long>(sp.doors), static_cast<unsigned long long>(sp.flags),
-               static_cast<unsigned long long>(sp.cover), static_cast<unsigned long long>(sp.gridHeader), static_cast<unsigned long long>(sp.gridDiff), static_cast<unsigned long long>(sp.gridEntries));
-        if (!firstDiff.empty()) printf("    first difference so far: %s\n", firstDiff.c_str());
+        runner.Run(ff, bb / L"inputs" / L"fck_FF_split.esp", bb / L"outputs" / L"ff_split.fin.esp", true, &sp, &sran, &srefused);
+        runner.Run(mw, bb / L"inputs" / L"fck_MixwaterMillExterior.esp", bb / L"outputs" / L"mixwater.fin.esp", true, &sp, &sran, &srefused);
+        PrintCkTotals("finalize with splits against the CK", sran, srefused, sp);
         CHECK(sran == 2 && srefused == 0);
         // Every field of every navmesh the CK wrote agrees but a few grid entries (degenerate touches), new vertex order included.
         CHECK(sp.copies >= 20 && sp.geometry == 0 && sp.links == 0 && sp.linkOrder == 0 && sp.doors == 0 && sp.flags == 0 && sp.cover == 0 && sp.gridHeader == 0);
         CHECK(sp.gridDiff * 500 < sp.gridEntries);
     }
+}
+
+// --- the black-box runs of the Creation Kit (one folder an item under SKQE_FIN_BLACKBOX) -------------------------------------
+
+std::vector<std::string> CsvLine(const std::string& line) {
+    std::vector<std::string> out;
+    std::string cur;
+    bool q = false;
+    for (size_t i = 0; i < line.size(); ++i) {
+        const char ch = line[i];
+        if (q) {
+            if (ch == '"' && i + 1 < line.size() && line[i + 1] == '"') cur += '"', ++i;
+            else if (ch == '"') q = false;
+            else cur += ch;
+        } else if (ch == '"') {
+            q = true;
+        } else if (ch == ',') {
+            out.push_back(cur);
+            cur.clear();
+        } else if (ch != '\r') {
+            cur += ch;
+        }
+    }
+    out.push_back(cur);
+    return out;
+}
+
+struct BbVariant {
+    std::string name, cell, mode, finStatus, plainStatus;
+};
+
+std::vector<BbVariant> BbVariants(const std::filesystem::path& dir) {
+    std::vector<BbVariant> out;
+    std::ifstream f(dir / L"runs.csv");
+    std::string line;
+    std::vector<std::string> head;
+    while (std::getline(f, line)) {
+        if (line.empty()) continue;
+        std::vector<std::string> c = CsvLine(line);
+        if (head.empty()) {
+            head = c;
+            continue;
+        }
+        auto col = [&](const char* n) -> std::string {
+            for (size_t i = 0; i < head.size() && i < c.size(); ++i)
+                if (head[i] == n) return c[i];
+            return "";
+        };
+        BbVariant v;
+        v.name = col("variant"), v.cell = col("cell"), v.mode = col("mode"), v.finStatus = col("finalize_status"), v.plainStatus = col("plain_status");
+        out.push_back(v);
+    }
+    return out;
+}
+
+// The result of one variant: whether every navmesh the CK wrote (that we can compare) is the same, with what differs first.
+struct BbResult {
+    std::string name;
+    bool ran = false, match = false;
+    CkTotals t;
+    std::string diff;
+};
+
+bool Matches(const CkTotals& t) {
+    return t.copies > 0 && t.exact == t.copies && t.doorsBad == 0 && t.infoMissing == 0 && t.infoLinks == t.infos && t.infoApprox == t.infos && t.infoIsland == t.infos;
+}
+
+// Every variant of an item that has a CK output (the finalize output, or for a plain-resave-only run the plain one, which the CK
+// results say is the same thing for the rules they test): finalize-navmesh on the input, against the output.
+std::vector<BbResult> RunBbItem(CkRunner& runner, const wchar_t* item, bool plainOk, const char* opExtra = "") {
+    std::vector<BbResult> res;
+    const std::filesystem::path dir = BlackboxItem(item);
+    if (!FinExists(dir)) return res;
+    const std::wstring only = FinEnv(L"SKQE_FIN_BB_ONLY");  // a part of a variant's name: run just those
+    for (const BbVariant& v : BbVariants(dir)) {
+        if (!only.empty() && std::filesystem::u8path(v.name).wstring().find(only) == std::wstring::npos) continue;
+        std::filesystem::path out;
+        const std::filesystem::path base = dir / L"outputs" / std::filesystem::u8path(v.name);
+        if (v.finStatus == "OK") out = base.wstring() + L".fin.esp";
+        else if (plainOk && v.mode == "plain" && v.plainStatus == "OK") out = base.wstring() + L".plain.esp";
+        else continue;
+        BbResult r;
+        r.name = v.name;
+        r.t.lenientGrid = true;
+        const std::string cell = v.cell;
+        const std::string nm = v.name;
+        CkCase c = {nm.c_str(), cell.c_str()};
+        const std::filesystem::path in = dir / L"inputs" / std::filesystem::u8path(v.name + ".esp");
+        uint64_t ran = 0, refused = 0;
+        runner.firstDiff.clear();
+        r.ran = runner.Run(c, in, out, true, &r.t, &ran, &refused, nullptr, nullptr, opExtra);
+        if (!r.ran) {
+            if (FinExists(in) && FinExists(out)) r.diff = "refused";
+            else continue;
+        }
+        r.match = r.ran && Matches(r.t);
+        if (r.ran && !r.match) {
+            r.diff = runner.firstDiff.empty() ? "" : runner.firstDiff + "; ";
+            char b[200];
+            snprintf(b, sizeof(b), "copies %llu exact %llu, infos %llu (links %llu, approx %llu, island %llu, missing %llu), doorsBad %llu", U64(r.t.copies), U64(r.t.exact), U64(r.t.infos), U64(r.t.infoLinks), U64(r.t.infoApprox),
+                     U64(r.t.infoIsland), U64(r.t.infoMissing), U64(r.t.doorsBad));
+            r.diff += b;
+        }
+        res.push_back(r);
+    }
+    return res;
+}
+
+// Whether the CK's output holds a navmesh the plugin itself made (an island split off): the variants of the save-rules item that do are
+// compared by TestFinBlackboxIslands, not field by field (this op does not split).
+bool CkMadeNavmesh(const std::filesystem::path& ck) {
+    std::string err;
+    Bytes b = ReadBytes(ck);
+    auto p = Plugin::FromMemory(b.data(), b.size(), "ck.esp", g_catalog, &err);
+    if (!p) return false;
+    for (const Record& rec : p->records())
+        if (rec.type == "NAVM" && (rec.formId >> 24) >= p->mastersUtf8().size()) return true;
+    return false;
+}
+
+void TestFinBlackbox() {
+    if (!FinExists(kFinGameData) || kFinBlackbox.empty()) {
+        printf("  (finalize against the black-box runs skipped: SKQE_FIN_BLACKBOX / SKQE_GAME_DATA not set)\n");
+        return;
+    }
+    CkRunner runner;
+    // What each item must reach: every run with a CK output equal to ours (the save-rules item but the island splits), and at least this many runs.
+    struct Want {
+        const wchar_t* item;
+        size_t runs;
+    };
+    for (const Want& want : {Want{L"01-split-crash", 2}, Want{L"02-split-thresholds", 43}, Want{L"03-grid-height", 121}, Want{L"04-door-search", 15}, Want{L"05-edge-tie-stripping", 27}, Want{L"06-save-rules", 17}}) {
+        const wchar_t* item = want.item;
+        const std::wstring items = FinEnv(L"SKQE_FIN_BB_ITEMS");  // e.g. "02,04": only those items
+        const bool filtered = !items.empty() || !FinEnv(L"SKQE_FIN_BB_ONLY").empty();
+        if (!items.empty() && items.find(std::wstring(item).substr(0, 2)) == std::wstring::npos) continue;
+        const bool save = std::wstring(item) == L"06-save-rules";
+        const std::vector<BbResult> r = RunBbItem(runner, item, std::wstring(item) == L"03-grid-height", save ? ",\"empty-navmeshes\":\"delete\"" : "");
+        size_t n = 0, m = 0, islandSplits = 0;
+        for (const BbResult& x : r) {
+            ++n, m += x.match;
+            if (!x.match && save && CkMadeNavmesh(BlackboxItem(item) / L"outputs" / std::filesystem::u8path(x.name + ".fin.esp"))) ++islandSplits;
+        }
+        printf("  black box %ls: %zu of %zu runs equal to the CK%s\n", item, m, n, save ? (" (the rest: " + std::to_string(islandSplits) + " island splits, compared by their report)").c_str() : "");
+        for (const BbResult& x : r)
+            if (!x.match) printf("    %s: %s\n", x.name.c_str(), x.diff.c_str());
+        fflush(stdout);
+        if (!filtered) {
+            CHECK(n >= want.runs);
+            CHECK(m + islandSplits == n);
+        }
+    }
+}
+
+// The island variants of the save-rules item: the Creation Kit splits a navmesh with several islands into new navmeshes at every save. This op does not
+// split; its report says what would be made. The report is compared with the navmeshes the Creation Kit wrote: how many new ones, the triangles of
+// each (the same vertex coordinates, in the order the report gives), the vertices in order of first use, and the object ids.
+struct IslandTotals {
+    int variants = 0, matched = 0, controls = 0, controlsOk = 0, newNavs = 0, newNavsOk = 0;
+    std::string firstDiff;
+};
+
+void CompareIslands(const std::string& variant, const std::filesystem::path& in, const std::filesystem::path& ck, const std::string& cell, IslandTotals* t) {
+    Bytes inBytes = ReadBytes(in);
+    Fixture f(inBytes, (variant + ".esp").c_str());
+    f.ed->SetDataFolder(kFinGameData);
+    OpResult r = f.ed->Apply(Op((std::string("{\"op\":\"finalize-navmesh\",\"cell\":\"") + cell + "\",\"plan\":true,\"split-tjunctions\":\"yes\",\"empty-navmeshes\":\"keep\"}").c_str()));
+    std::string err;
+    auto pin = Plugin::FromMemory(inBytes.data(), inBytes.size(), variant + ".esp", g_catalog, &err);
+    Bytes ckBytes = ReadBytes(ck);
+    auto pck = Plugin::FromMemory(ckBytes.data(), ckBytes.size(), variant + ".esp", g_catalog, &err);
+    if (!r.ok || !pin || !pck) {
+        ++t->variants;
+        if (t->firstDiff.empty()) t->firstDiff = variant + ": the op or a plugin did not load";
+        return;
+    }
+    // The navmeshes the CK wrote that the input does not hold, by id.
+    std::vector<std::pair<uint32_t, PNav>> fresh;
+    std::map<uint32_t, PNav> ckNav;
+    std::set<uint32_t> inIds;
+    for (const Record& rec : pin->records())
+        if (rec.type == "NAVM") inIds.insert(rec.formId & 0xFFFFFF);
+    for (const Record& rec : pck->records()) {
+        if (rec.type != "NAVM" || (rec.flags & 0x20)) continue;
+        const bool own = (rec.formId >> 24) >= pck->mastersUtf8().size();  // a record the plugin itself makes, not an override
+        if (own) fresh.push_back({rec.formId & 0xFFFFFF, ReadNavRec(*pck, rec)});
+        else ckNav[rec.formId & 0xFFFFFF] = ReadNavRec(*pck, rec);
+    }
+    std::sort(fresh.begin(), fresh.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    Value rep;
+    ParseJson(ResultJson(r), &rep, &err);
+    const Value* isl = rep.Find("finalize") ? rep.Find("finalize")->Find("islands") : nullptr;
+    const size_t reported = isl ? isl->Items().size() : 0;
+    if (fresh.empty()) {
+        ++t->controls;
+        if (reported == 0) ++t->controlsOk;
+        else if (t->firstDiff.empty()) t->firstDiff = variant + ": islands reported, the CK made no new navmesh";
+        return;
+    }
+    ++t->variants;
+    // The input navmesh that was split: the one the report names.
+    bool ok = reported == 1;
+    if (ok) {
+        const Value& i0 = isl->Items()[0];
+        const std::string name = i0.Find("navmesh")->AsString();  // Owner.esm:XXXXXX
+        const uint32_t id = static_cast<uint32_t>(std::stoul(name.substr(name.rfind(':') + 1), nullptr, 16));
+        const Record* orig = nullptr;
+        for (const Record& rec : pin->records())
+            if (rec.type == "NAVM" && (rec.formId & 0xFFFFFF) == id) orig = &rec;
+        PNav origNav = orig ? ReadNavRec(*pin, *orig) : PNav();
+        const Value* stays = i0.Find("stays");
+        const Value* nn = i0.Find("new_navmeshes");
+        ok = orig && stays && nn && nn->Items().size() == fresh.size() && ckNav.count(id) && ckNav[id].t.size() == stays->Find("triangles")->Items().size();
+        auto coords = [](const PNav& n, int v) { return n.v[static_cast<size_t>(v)]; };
+        // The CK's navmesh `c` is the triangles `tris` of `origNav` with the vertices `verts`.
+        auto same = [&](const PNav& c, const Value* tris, const Value* verts) {
+            if (!tris || !verts || c.t.size() != tris->Items().size() || c.v.size() != verts->Items().size()) return false;
+            for (size_t j = 0; j < c.v.size(); ++j)
+                if (c.v[j] != coords(origNav, static_cast<int>(Num(&verts->Items()[j])))) return false;
+            for (size_t j = 0; j < c.t.size(); ++j) {
+                const int ti = static_cast<int>(Num(&tris->Items()[j]));
+                for (int k = 0; k < 3; ++k)
+                    if (c.v[static_cast<size_t>(c.t[j].v[k])] != coords(origNav, origNav.t[static_cast<size_t>(ti)].v[k])) return false;
+                if ((c.t[j].flags & 0x400) != (origNav.t[static_cast<size_t>(ti)].flags & 0x400)) return false;
+            }
+            return true;
+        };
+        if (!ok && t->firstDiff.empty())
+            t->firstDiff = variant + ": counts: orig " + std::to_string(orig != nullptr) + " new " + std::to_string(nn ? nn->Items().size() : 0) + " of " + std::to_string(fresh.size()) + ", CK stay triangles " +
+                           std::to_string(ckNav.count(id) ? ckNav[id].t.size() : 0) + " against " + std::to_string(stays ? stays->Find("triangles")->Items().size() : 0);
+        if (ok) ok = same(ckNav[id], stays->Find("triangles"), stays->Find("vertices"));
+        if (!ok && t->firstDiff.empty()) t->firstDiff = variant + ": the navmesh that stays differs (vertices " + std::to_string(ckNav[id].v.size()) + " against " + std::to_string(stays->Find("vertices")->Items().size()) + ")";
+        for (size_t k = 0; ok && k < fresh.size(); ++k) {
+            const Value& x = nn->Items()[k];
+            const bool geo = same(fresh[k].second, x.Find("triangles"), x.Find("vertices"));
+            // The id: the input's next object id + 0x5100 + k (the report says the rule).
+            const bool idOk = fresh[k].first == (pin->info().nextObjectId & 0xFFFFFF) + 0x5100 + k && x.Find("new_object_id")->AsString().find("0x5100") != std::string::npos;
+            ++t->newNavs;
+            t->newNavsOk += geo && idOk;
+            if (!(geo && idOk)) {
+                ok = false;
+                if (t->firstDiff.empty()) t->firstDiff = variant + ": new navmesh " + std::to_string(k) + (geo ? "" : " geometry") + (idOk ? "" : " object id");
+            }
+        }
+    }
+    if (ok) ++t->matched;
+    else if (t->firstDiff.empty()) t->firstDiff = variant + ": islands differ from the CK";
+}
+
+void TestFinBlackboxIslands() {
+    const std::filesystem::path dir = BlackboxItem(L"06-save-rules");
+    if (!FinExists(dir) || !FinExists(kFinGameData)) {
+        printf("  (island report against the CK skipped: SKQE_FIN_BLACKBOX / SKQE_GAME_DATA not set)\n");
+        return;
+    }
+    IslandTotals t;
+    for (const BbVariant& v : BbVariants(dir)) {
+        if (v.name.rfind("6a", 0) != 0 || v.finStatus != "OK") continue;
+        const std::filesystem::path in = dir / L"inputs" / std::filesystem::u8path(v.name + ".esp");
+        const std::filesystem::path ck = dir / L"outputs" / std::filesystem::u8path(v.name + ".fin.esp");
+        if (!FinExists(in) || !FinExists(ck)) continue;
+        CompareIslands(v.name, in, ck, v.cell, &t);
+    }
+    printf("  islands against the CK (06-save-rules): %d splitting variants, %d reports equal (%d of %d new navmeshes); %d controls with no split, %d reported none\n", t.variants, t.matched, t.newNavsOk, t.newNavs, t.controls,
+           t.controlsOk);
+    if (!t.firstDiff.empty()) printf("    first difference: %s\n", t.firstDiff.c_str());
+    CHECK(t.variants >= 10 && t.matched == t.variants);
+    CHECK(t.controls >= 2 && t.controlsOk == t.controls);
 }
 
 // --- the Bethesda masters ---------------------------------------------------------------------------------------------
@@ -1991,6 +2319,64 @@ void TestFinNvnmGuards() {
     CHECK(r.ok);
 }
 
+// A navmesh with no triangles: the Creation Kit saves it as a deleted record and removes the links to it. The question comes first.
+void TestFinEmpty() {
+    auto build = [&](Sky& sky) {
+        Mesh c;  // no vertices, no triangles
+        c.world = kWorldId, c.gx = 0, c.gy = 0;
+        Mesh e = EMesh();
+        // E's triangle 0, edge 0 holds a portal to the empty navmesh.
+        e.tris[0].n[0] = 0;
+        e.tris[0].word |= 1;
+        e.links.push_back({0, 0x00000800, 0});
+        sky.Master({{0x100, 0, 0, {{0x800, c}}, {}, {}}, {0x101, 1, 0, {{0x801, e}}, {}, {}}}, {Nvmi({0x801, 0, {0x800}}, e)});
+    };
+    {
+        Sky sky(L"skqeedit_fin40");
+        build(sky);
+        Run run(sky, kRunC);
+        CHECK(!run.r.ok && run.r.code == "empty_navmesh" && run.r.confirm == "empty_navmesh");
+        CHECK(Same(run.Out(), run.in));
+    }
+    {
+        Sky sky(L"skqeedit_fin41");
+        build(sky);
+        Run run(sky, R"({"op":"finalize-navmesh","cell":"Skyrim.esm:000100","empty-navmeshes":"keep"})");
+        CHECK(run.r.ok);
+        std::string err;
+        const Bytes out = run.Out();
+        auto p = Plugin::FromMemory(out.data(), out.size(), "Out.esp", g_catalog, &err);
+        CHECK(p && (!p->Find(0x800) || !(p->Find(0x800)->flags & 0x20)));
+    }
+    {
+        Sky sky(L"skqeedit_fin42");
+        build(sky);
+        Run run(sky, R"({"op":"finalize-navmesh","cell":"Skyrim.esm:000100","empty-navmeshes":"delete"})");
+        CHECK(run.r.ok);
+        std::string err;
+        const Bytes out = run.Out();
+        auto p = Plugin::FromMemory(out.data(), out.size(), "Out.esp", g_catalog, &err);
+        CHECK(p && p->Find(0x800) && (p->Find(0x800)->flags & 0x20));
+        // E no longer links to it: its triangle's slot and link bit are clear and its link table is empty.
+        PNav pe = ReadNav(out, 0x801);
+        CHECK(pe.found && pe.links.empty() && pe.t.size() == 2 && pe.t[0].n[0] == 0xFFFF && (pe.t[0].flags & 1) == 0);
+    }
+}
+
+// A clockwise triangle is turned over when the navmesh is saved (first two vertices swap, with the first two slots and link bits).
+void TestFinRewind() {
+    Sky sky(L"skqeedit_fin43");
+    Mesh c = CMesh(), e = EMesh();
+    // C's triangle 1 (v0 v2 v3) is turned clockwise: (v2 v0 v3) has negative area. Its neighbour slot 0 names triangle 0.
+    c.tris[1].v[0] = 2, c.tris[1].v[1] = 0;
+    Regrid(c);
+    sky.Master({{0x100, 0, 0, {{0x800, c}}, {}, {}}, {0x101, 1, 0, {{0x801, e}}, {}, {}}}, {Nvmi({0x800}, c), Nvmi({0x801}, e)});
+    Run run(sky, kRunC);
+    CHECK(run.r.ok);
+    PNav pc = ReadNav(run.Out(), 0x800);
+    CHECK(pc.found && pc.t.size() == 2 && pc.t[1].v[0] == 0 && pc.t[1].v[1] == 2 && pc.t[1].v[2] == 3 && pc.t[1].n[1] == 0);
+}
+
 void RunNavFinalizeTests() {
     TestFinPortals();
     TestFinTolerances();
@@ -2022,8 +2408,12 @@ void RunNavFinalizeTests() {
     TestFinDoorStop();
     TestFinMalformed();
     TestFinCliBoth();
+    TestFinEmpty();
+    TestFinRewind();
     TestFinRoundTrip();
     TestFinCk();
+    TestFinBlackbox();
+    TestFinBlackboxIslands();
     TestFinCorpus();
 }
 
