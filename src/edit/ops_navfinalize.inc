@@ -143,6 +143,8 @@
         std::string emptyMode = StrOr(op, "empty-navmeshes", "");
         if (emptyMode.empty()) emptyMode = StrOr(op, "emptyNavmeshes", "ask");
         if (emptyMode != "ask" && emptyMode != "delete" && emptyMode != "keep") return Fail("bad_op", "empty-navmeshes is ask, delete or keep");
+        const std::string cwMode = StrOr(op, "clockwise", "report");
+        if (cwMode != "report" && cwMode != "rewind") return Fail("bad_op", "clockwise is report or rewind");
         const bool plan = BoolOr(op, "plan", false);
         if (e.dataDir_.empty()) return Fail("needs_data", "finalize-navmesh reads the masters and the load order's plugins: give --data (and --load-order)");
 
@@ -350,12 +352,34 @@
         Options fo;
         fo.split = splitMode == "no" ? 0 : splitMode == "yes" ? 1 : 2;
         fo.safeGrid = gridMode == "safe";
+        fo.clockwise = cwMode == "rewind" ? 1 : 0;
         fo.emptyNavs = emptyMode == "keep" ? 0 : emptyMode == "delete" ? 1 : 2;
+        // The navmeshes this plugin holds as overrides of a master's: the only ones an empty navmesh delete may touch (the Creation Kit
+        // saves the plugin it works on; a navmesh of another plugin is left alone, and one this plugin made is not observed).
+        for (const auto& kv : world.navs) {
+            auto vn = view.navs.find(ids.text[kv.first]);
+            if (vn != view.navs.end() && vn->second.file == selfScan.get() && LowerKey(ids.Owner(kv.first)) != LowerKey(doc.name())) world.deletable.insert(kv.first);
+        }
         Outcome out = FinalizeCell(world, cellH, fo);
+        {
+            std::set<Handle> said;
+            for (Handle h : out.emptyElsewhere) {
+                if (!said.insert(h).second) continue;
+                if (LowerKey(ids.Owner(h)) == LowerKey(doc.name())) {
+                    if (fo.emptyNavs != 0) {
+                        Fail("empty_navmesh_new", ids.Proper(h) + " has no triangles and is new in " + doc.name() + ": what the Creation Kit does when it saves such a navmesh is not observed (only an override of a master's navmesh is), so nothing was done; empty-navmeshes keep passes it as it is");
+                        return false;
+                    }
+                } else if (fo.emptyNavs != 0) {
+                    auto vn = view.navs.find(ids.text[h]);
+                    Warn(ids.Proper(h) + " has no triangles and is held by " + (vn != view.navs.end() ? vn->second.file->name : std::string("another plugin")) + ", not by " + doc.name() + ": it is left alone (the Creation Kit saves only the plugin it works on), and its links stay");
+                }
+            }
+        }
         const std::set<Handle> gone = fo.emptyNavs != 0 ? std::set<Handle>(out.emptied.begin(), out.emptied.end()) : std::set<Handle>();
         if (!gone.empty() && fo.emptyNavs == 2 && !confirmed_.count("empty_navmesh")) {
             std::string list;
-            for (Handle h : out.emptied) list += (list.empty() ? "" : ", ") + ids.Proper(h);
+            for (Handle h : out.emptied) list += (list.empty() ? "" : ", ") + ids.Proper(h) + " (held by " + doc.name() + ")";
             Fail("empty_navmesh", std::to_string(out.emptied.size()) + " navmesh(es) have no triangles: " + list +
                                       ". The Creation Kit saves such a navmesh as a deleted record and removes every navmesh link to it (confirm empty_navmesh, or empty-navmeshes delete, to do the same; "
                                       "empty-navmeshes keep leaves them). Nothing was written");
@@ -736,7 +760,23 @@
                 m.Set("new_navmeshes", std::move(nn));
                 isl.Items().push_back(std::move(m));
             }
+            if (!out.islands.empty()) {
+                Value un = Value::List();
+                un.Items().push_back(Value::Str("triangles joined only by a neighbour slot, with no shared vertex pair, count as separate islands: not observed"));
+                un.Items().push_back(Value::Str("the island split and a clockwise triangle's turning over are not observed together: the vertex order of a new navmesh holding one is not known"));
+                rep.Set("islands_unverified", std::move(un));
+            }
             rep.Set("islands", std::move(isl));
+            Value cw = Value::List();
+            for (const auto& [h, ti] : out.clockwise) {
+                Value m = Value::Map();
+                m.Set("navmesh", Value::Str(navName(h)));
+                m.Set("triangle", Value::Int(ti));
+                const bool turned = std::find(out.clockwiseTurned.begin(), out.clockwiseTurned.end(), std::make_pair(h, ti)) != out.clockwiseTurned.end();
+                m.Set("turned_over", Value::Bool(turned));
+                cw.Items().push_back(std::move(m));
+            }
+            rep.Set("clockwise_triangles", std::move(cw));
             Value ow = Value::List();
             for (const OneWayLink& l : out.oneWay) {
                 Value m = Value::Map();
@@ -787,7 +827,13 @@
         res.counts["navi_entries"] = naviWrites.size();
         res.counts["splits"] = out.splits.size();
         if (!out.islands.empty()) Warn(std::to_string(out.islands.size()) + " navmesh(es) have more than one island: the Creation Kit splits them into new navmeshes when it saves; nothing is split here (see islands)");
-        for (Handle d : out.markerOnNoNav) Warn("the teleport marker of door " + navName(d) + " is not on a navmesh of " + ids.Proper(cellH) + ": it has no door link and no XNDP");
+        for (Handle d : out.markerOnNoNav) Warn("the teleport marker of door " + navName(d) + " is not on a navmesh of " + ids.Proper(cellH) + ": it gets no door link (its XNDP goes only when a door link in the cell's navmeshes named the door)");
+        for (const std::string& note : out.notes) Warn(note);
+        if (!out.clockwise.empty()) {
+            const size_t turned = out.clockwiseTurned.size();
+            Warn(std::to_string(out.clockwise.size()) + " clockwise triangle(s) in the navmeshes written (see clockwise_triangles): the Creation Kit turns them over when it saves; " + std::to_string(turned) +
+                 " turned over here (clockwise rewind covers only a triangle with just its second neighbour slot set and no cover bits: no other case is observed)");
+        }
         if (!out.oneWay.empty()) Warn(std::to_string(out.oneWay.size()) + " one-way portal(s) into the cell's navmeshes (no portal back) were removed");
         if (view.lastNavi && !naviWrites.empty()) Warn("NVPP (the road path list) is copied as the last NAVI has it, not recomputed");
         if (!view.lastNavi && !naviWrites.empty()) Warn("no plugin of the load order has a NAVI record: the navmesh info entries were not written");
@@ -811,6 +857,7 @@
         {
             std::set<Handle> named;
             for (Handle h : out.changed) {
+                if (gone.count(h)) continue;
                 named.insert(h);
                 for (const ELink& l : out.navs.at(h).links) named.insert(l.nav);
                 for (const DLink& l : out.navs.at(h).doors) named.insert(l.door);
@@ -881,6 +928,7 @@
         }
         // 2. The navmeshes.
         for (Handle h : out.changed) {
+            if (gone.count(h)) continue;
             Path p;
             if (!ensure(h, "NAVM", &p)) return false;
             const Node& node = *doc.At(p);
@@ -1006,6 +1054,28 @@
                 Changed(navName(w.nav), "finalize-navmesh", "NAVI.NVMI", w.isNew ? "none" : "set", "rebuilt");
             }
             PutRecord(np, WithBody(node, b));
+        }
+        // The plugin's own info entry of a navmesh that was deleted goes (a deleted navmesh has none; the Creation Kit's NAVI of the empty-navmesh runs has none).
+        if (!gone.empty() && selfScan->hasNavi) {
+            if (const auto* f = doc.Find(selfScan->naviStored)) {
+                const Path np = (*f)[0];
+                const Node& node = *doc.At(np);
+                OwnedBody b;
+                if (!LoadBody(node, &b)) return false;
+                bool any = false;
+                for (size_t i = b.subs.size(); i-- > 0;) {
+                    if (!SigIs(b.subs[i].sig, "NVMI") || b.subs[i].size < 4) continue;
+                    const std::string key = LowerKey(FormKey(U32(b.subs[i].data)));
+                    for (Handle h : gone)
+                        if (key == ids.text[h]) {
+                            b.subs.erase(b.subs.begin() + static_cast<std::ptrdiff_t>(i));
+                            Changed(navName(h), "finalize-navmesh", "NAVI.NVMI", "set", "removed");
+                            any = true;
+                            break;
+                        }
+                }
+                if (any) PutRecord(np, WithBody(node, b));
+            }
         }
         // The copy of the NAVI brought the masters its whole list named; the entries it does not keep leave some of them unused.
         for (size_t k = e.masters_.size(); k-- > 0;) {

@@ -11699,7 +11699,7 @@ const char* OpHelp() {
       its triangle's third point strictly inside and the cell's interior on its left (east: northward, west: southward,
       north: westward, south: eastward), else not_border_edge. Both ends take the line's coordinate, the other two
       stay. Over 64 units away asks too_far. An edge already on the line is "unchanged".
-)" R"(  {"op":"finalize-navmesh","cell":C[,"split-tjunctions":"ask|yes|no"][,"empty-navmeshes":"ask|delete|keep"][,"grid":"ck|safe"][,"plan":true]}
+)" R"(  {"op":"finalize-navmesh","cell":C[,"split-tjunctions":"ask|yes|no"][,"empty-navmeshes":"ask|delete|keep"][,"clockwise":"report|rewind"][,"grid":"ck|safe"][,"plan":true]}
       What the Creation Kit's Finalize Cell does to the navmeshes of cell C (Owner.esm:XXXXXX), from plugin data alone: the
       cell's stale portals (and the ones other navmeshes hold into it) and door links are stripped, the portals along
       the four borders of an exterior cell are made again (a neighbour vertex that lies along a border edge splits that
@@ -11707,6 +11707,7 @@ const char* OpHelp() {
       unlinked), every triangle grid of the cell is rebuilt ("grid" ck: the Creation Kit's rule; safe: no height
       filter and touches count, a superset), the doors whose teleport marker lies in the cell get a door link on the
       triangle under it and an XNDP, a changed navmesh gets the save-time rules (its cover list, its grid, door XNDP;
+      clockwise triangles are listed ("clockwise":"rewind" turns over the one case the Creation Kit's output shows),
       islands (triangles joined by shared vertex pairs) are reported with what the Creation Kit would make of them, never split
       off; a navmesh with no triangles: the empty_navmesh question, "empty-navmeshes" ask by default, delete saves it as a deleted
       record and removes the links to it, as the Creation Kit does, keep leaves it), and the navmesh info entries of the cell's and of the

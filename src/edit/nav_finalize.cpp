@@ -506,18 +506,24 @@ void RemoveLink(Nav& n, size_t idx) {
     n.links.pop_back();
 }
 
-// The Creation Kit turns a clockwise triangle (negative area seen from above) over when it saves: the first two vertices swap and, as seen
-// in its output, the first two neighbour slots and link bits go with them (the vanilla navmeshes have none: 0 of 3,312,888). One triangle
-// observed; the cover bits are left as they are.
-void RewindClockwise(Nav& n) {
-    for (Tri& t : n.tris) {
+// The Creation Kit turns a clockwise triangle (negative area seen from above) over when it saves. What one run shows: a triangle with
+// only slot 1 set (all other slots open, no cover bits) ends with its first two vertices swapped and that slot in position 0. Where
+// slot 0 or slot 2 would go, and what happens to cover bits, is not observed, so only that case is turned over; every clockwise triangle
+// is listed. (The vanilla navmeshes have none: 0 of 3,312,888.)
+void ClockwiseTriangles(Handle h, Nav& n, bool turn, Outcome* out) {
+    for (size_t ti = 0; ti < n.tris.size(); ++ti) {
+        Tri& t = n.tris[ti];
         if (t.v[0] >= n.verts.size() || t.v[1] >= n.verts.size() || t.v[2] >= n.verts.size()) continue;
         const V3 &a = n.verts[t.v[0]], &b = n.verts[t.v[1]], &c = n.verts[t.v[2]];
         if (!(Cross2(b.x - a.x, b.y - a.y, c.x - a.x, c.y - a.y) < 0)) continue;
+        out->clockwise.push_back({h, static_cast<uint32_t>(ti)});
+        const bool observed = t.Open(0) && t.Open(2) && (t.word & 0x0FFF0000u) == 0;
+        if (!turn || !observed) continue;
         std::swap(t.v[0], t.v[1]);
         std::swap(t.slot[0], t.slot[1]);
         const uint32_t b0 = t.word & 1u, b1 = (t.word >> 1) & 1u;
         t.word = (t.word & ~3u) | (b0 << 1) | b1;
+        out->clockwiseTurned.push_back({h, static_cast<uint32_t>(ti)});
     }
 }
 
@@ -718,7 +724,10 @@ Outcome FinalizeCell(const World& worldIn, Handle cellId, const Options& opt) {
         std::set<Handle> empty;
         for (const auto& [id, c] : worldIn.cells)
             for (Handle h : c.navs)
-                if (worldIn.navs.count(h) && worldIn.navs.at(h).tris.empty()) empty.insert(h);
+                if (worldIn.navs.count(h) && worldIn.navs.at(h).tris.empty()) {
+                    if (worldIn.deletable.count(h)) empty.insert(h);
+                    else out.emptyElsewhere.push_back(h);
+                }
         out.emptied.assign(empty.begin(), empty.end());
         if (!empty.empty() && opt.emptyNavs != 0) {
             stripped = worldIn;
@@ -890,7 +899,10 @@ Outcome FinalizeCell(const World& worldIn, Handle cellId, const Options& opt) {
                         for (size_t ti = 0; ti < n.tris.size() && !found; ++ti)
                             for (int e = 0; e < 3 && !found; ++e)
                                 if (n.tris[ti].Open(e) && n.tris[ti].v[e] == g.va && n.tris[ti].v[(e + 1) % 3] == g.vb) tri = static_cast<uint32_t>(ti), edge = e, found = true;
-                        if (!found) continue;
+                        if (!found) {
+                            out.notes.push_back("a border edge of vertices " + std::to_string(g.va) + " and " + std::to_string(g.vb) + " was found for a split but not again when the split was to be made (two triangles with the same directed edge?): it was not split");
+                            continue;
+                        }
                     }
                     SplitPoint sp;
                     sp.side = kSideChar[s];
@@ -1004,7 +1016,12 @@ Outcome FinalizeCell(const World& worldIn, Handle cellId, const Options& opt) {
                 placed = true;
                 break;
             }
-            if (!placed) out.markerOnNoNav.push_back(d->id);
+            if (!placed) {
+                out.markerOnNoNav.push_back(d->id);
+                // An XNDP goes with the door link that named it (a door found in a link table above); a door nothing in the tables names
+                // keeps the XNDP it has.
+                if (!stripDoors.count(d->id)) continue;
+            }
             wanted[d->id] = dw;
         }
     }
@@ -1031,7 +1048,7 @@ Outcome FinalizeCell(const World& worldIn, Handle cellId, const Options& opt) {
     for (Handle h : save) {
         Nav& n = w.Get(h);
         if (!out.cellNavs.count(h)) BuildGrid(&n, opt.safeGrid);
-        RewindClockwise(n);
+        ClockwiseTriangles(h, n, opt.clockwise != 0, &out);
         n.cover = CoverList(n);
     }
     settle();

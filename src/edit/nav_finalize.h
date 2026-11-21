@@ -100,6 +100,7 @@ struct World {
     std::map<Handle, CellInfo> cells;
     std::map<Handle, DoorInfo> doors;   // every door with XTEL (the ones whose marker may lie in the cell)
     std::vector<Handle> extraHolders;   // navmeshes known (by their info) to hold a portal into the cell's navmeshes
+    std::set<Handle> deletable;         // navmeshes the output plugin holds (as overrides): the only ones an empty-navmesh delete may touch
     std::set<Handle> unread;            // navmeshes a portal names that no plugin read has: those portals are kept as they are
     std::map<Handle, V3> markers;       // the teleport marker of the doors the door links of the navmeshes name (where it is known)
     // The exterior cell at a grid position of a world (0: none).
@@ -109,6 +110,7 @@ struct World {
 struct Options {
     int split = 2;          // T-junction splits: 0 no, 1 yes, 2 ask (reported; the caller decides)
     bool safeGrid = false;  // grid: no height filter, touches count (a superset of the CK's grid)
+    int clockwise = 0;      // clockwise triangles of a navmesh that is written: 0 report them, 1 turn over the ones the Creation Kit's observed case covers
     int emptyNavs = 2;      // navmeshes with no triangles: 0 keep them, 1 delete them (the Creation Kit saves them as deleted records and removes the links to them), 2 ask (reported; the caller decides)
 };
 
@@ -159,7 +161,10 @@ struct Outcome {
     std::vector<OneWayLink> oneWay;     // stale portals that had no partner on the other side
     std::vector<Handle> markerOnNoNav;  // doors whose marker lies on no navmesh of the cell
     std::vector<IslandReport> islands;  // navmeshes with more than one island (triangles joined by shared vertex pairs)
+    std::vector<Handle> emptyElsewhere; // navmeshes with no triangles that the output plugin does not hold: left alone
     std::vector<Handle> emptied;        // navmeshes with no triangles (of the cell and its neighbours): with emptyNavs != 0 they are deleted and no navmesh links to them
+    std::vector<std::pair<Handle, uint32_t>> clockwise;      // clockwise triangles (navmesh, index) of the navmeshes written
+    std::vector<std::pair<Handle, uint32_t>> clockwiseTurned;  // those among them that were turned over (clockwise = 1 and the observed case)
     std::vector<Handle> restoredOrder;  // navmeshes whose link tables only came out in another order: kept as they were
     std::vector<std::string> notes;
 };
