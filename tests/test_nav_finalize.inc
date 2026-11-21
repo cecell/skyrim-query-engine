@@ -2038,7 +2038,7 @@ void TestFinBlackbox() {
         if (!filtered) {
             CHECK(n >= want.runs);
             // The save-rules runs in which islands with portals were cut off: the Creation Kit also removes the neighbours' links into the
-            // triangles that moved; the island split is not done here, so those links stay (reported in doc 354 as open).
+            // triangles that moved; the island split is not done here, so those links stay (an open item).
             size_t known = 0;
             for (const BbResult& x : r)
                 if (!x.match && save && (x.name == "6a11_vanilla_cut_own_vertices" || x.name == "6a13_vanilla_cut_own_vertices_empty_grid" || x.name == "6a15_cut_island_with_portals")) ++known;
