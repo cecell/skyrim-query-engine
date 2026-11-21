@@ -193,8 +193,9 @@ of every navmesh of C; (4) links every door whose teleport marker lies in C (the
 position; an exterior door belongs to the cell its marker lies in) to the triangle under it: a door link, flag 0x400 on
 the triangle, `XNDP` on the door; (5) a changed navmesh gets what saving does: the cover list, a rebuilt grid, `XNDP`
 for each door link, clockwise triangles listed (`clockwise_triangles`; the Creation Kit turns them over when it saves,
-`--clockwise rewind` does it only where its output shows: a triangle whose third neighbour slot is open and that has no cover bits has its first
-two vertices swapped and its first two slots (and link bits) swapped; any other clockwise triangle stays, with a warning),
+`--clockwise rewind` does what it does: swaps entries 0 and 1 (vertices, neighbour slots with their link bits, and the edge 0 and edge 1 cover fields,
+whose second part changes: 1 and 2 trade places, cleared when the low nibble is 0 or 1), leaving slot 2 and the other bits; the slots then no longer sit on
+their edges, which is why the default only lists them and warns),
 and its islands counted (triangles joined by a shared pair of vertex indices; a navmesh with several is reported, with what the
 Creation Kit would make of each, and never split into new navmeshes); (6) the `NAVI` entries (`NVMI`) of C's navmeshes and of those that lost or gained a portal are rebuilt, with
 the island bounds of C and its neighbours (**not for a cell whose navmeshes overlap**: the simplified bounds are not
@@ -209,7 +210,8 @@ tables only come out in another order is left as it was.
 
 A navmesh with no triangles that the output plugin holds as an override is saved by the Creation Kit as a deleted record, with every
 link to it removed from the other navmeshes, and no info entry; one held by another plugin is left alone (a warning), and one the
-output plugin made is refused (`empty_navmesh`, nothing observed for it): `--empty-navmeshes ask` (default) refuses with the question `empty_navmesh` (nothing is written; `--confirm
+output plugin made is not saved at all by the Creation Kit (no record, not even a deleted one, no info entry, the next object id unchanged): `delete`
+drops it (in a neighbour cell only with `delete`; `ask` warns and carries on), and the doors whose `XNDP` names it are named in a warning: `--empty-navmeshes ask` (default) refuses with the question `empty_navmesh` (nothing is written; `--confirm
 empty_navmesh` passes it), `delete` does that, `keep` leaves such a navmesh as it is.
 
 A door whose marker lies on no navmesh keeps its `XNDP` unless a door link in the cell's navmeshes named it (the link and the `XNDP` go together).

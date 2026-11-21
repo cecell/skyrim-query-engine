@@ -354,23 +354,23 @@
         fo.safeGrid = gridMode == "safe";
         fo.clockwise = cwMode == "rewind" ? 1 : 0;
         fo.emptyNavs = emptyMode == "keep" ? 0 : emptyMode == "delete" ? 1 : 2;
-        // The navmeshes this plugin holds as overrides of a master's: the only ones an empty navmesh delete may touch (the Creation Kit
-        // saves the plugin it works on; a navmesh of another plugin is left alone, and one this plugin made is not observed).
+        // The navmeshes an empty-navmesh delete may touch: the ones this plugin holds (the Creation Kit saves the plugin it works on). An override of a master's
+        // navmesh becomes a deleted record; one the plugin made is not saved at all. A new one in a neighbour cell is only dropped when delete is asked for.
         for (const auto& kv : world.navs) {
             auto vn = view.navs.find(ids.text[kv.first]);
-            if (vn != view.navs.end() && vn->second.file == selfScan.get() && LowerKey(ids.Owner(kv.first)) != LowerKey(doc.name())) world.deletable.insert(kv.first);
+            if (vn == view.navs.end() || vn->second.file != selfScan.get()) continue;
+            const bool own = LowerKey(ids.Owner(kv.first)) == LowerKey(doc.name());
+            const bool inCell = std::find(cellInfo.navs.begin(), cellInfo.navs.end(), kv.first) != cellInfo.navs.end();
+            if (!own || inCell || fo.emptyNavs == 1) world.deletable.insert(kv.first);
         }
         Outcome out = FinalizeCell(world, cellH, fo);
         {
             std::set<Handle> said;
             for (Handle h : out.emptyElsewhere) {
-                if (!said.insert(h).second) continue;
+                if (!said.insert(h).second || fo.emptyNavs == 0) continue;
                 if (LowerKey(ids.Owner(h)) == LowerKey(doc.name())) {
-                    if (fo.emptyNavs != 0) {
-                        Fail("empty_navmesh_new", ids.Proper(h) + " has no triangles and is new in " + doc.name() + ": what the Creation Kit does when it saves such a navmesh is not observed (only an override of a master's navmesh is), so nothing was done; empty-navmeshes keep passes it as it is");
-                        return false;
-                    }
-                } else if (fo.emptyNavs != 0) {
+                    Warn(ids.Proper(h) + " has no triangles and is new in " + doc.name() + " (in a neighbour cell): it is left as it is; empty-navmeshes delete would drop it (the Creation Kit does not save an empty new navmesh)");
+                } else {
                     auto vn = view.navs.find(ids.text[h]);
                     Warn(ids.Proper(h) + " has no triangles and is held by " + (vn != view.navs.end() ? vn->second.file->name : std::string("another plugin")) + ", not by " + doc.name() + ": it is left alone (the Creation Kit saves only the plugin it works on), and its links stay");
                 }
@@ -379,7 +379,7 @@
         const std::set<Handle> gone = fo.emptyNavs != 0 ? std::set<Handle>(out.emptied.begin(), out.emptied.end()) : std::set<Handle>();
         if (!gone.empty() && fo.emptyNavs == 2 && !confirmed_.count("empty_navmesh")) {
             std::string list;
-            for (Handle h : out.emptied) list += (list.empty() ? "" : ", ") + ids.Proper(h) + " (held by " + doc.name() + ")";
+            for (Handle h : out.emptied) list += (list.empty() ? "" : ", ") + ids.Proper(h) + (LowerKey(ids.Owner(h)) == LowerKey(doc.name()) ? " (new in " + doc.name() + ": not saved at all)" : " (an override in " + doc.name() + ": saved as a deleted record)");
             Fail("empty_navmesh", std::to_string(out.emptied.size()) + " navmesh(es) have no triangles: " + list +
                                       ". The Creation Kit saves such a navmesh as a deleted record and removes every navmesh link to it (confirm empty_navmesh, or empty-navmeshes delete, to do the same; "
                                       "empty-navmeshes keep leaves them). Nothing was written");
@@ -424,6 +424,32 @@
             auto it = out.navs.find(h);
             return it != out.navs.end() ? it->second : world.navs.at(h);
         };
+        // Whether this plugin's copy of a navmesh has an NVNM other than the copy before it in the load order (an own navmesh has none before it: it differs).
+        // Only then is the entry the masters have for it stale; a copy with the same bytes keeps its entry and is not rewritten.
+        auto nvnmOf = [](const FileScan& f, const std::string& key, Bytes* out) {
+            for (const ScanNav& sn : f.navs) {
+                if (sn.key != key) continue;
+                const Record* rec = f.plugin->Find(sn.stored);
+                std::vector<Plugin::RawSub> subs;
+                if (!rec || !f.plugin->RawSubrecords(*rec, &subs)) return false;
+                for (const auto& sub : subs)
+                    if (sub.sig == "NVNM") {
+                        *out = sub.bytes;
+                        return true;
+                    }
+                return false;
+            }
+            return false;
+        };
+        auto ownNvnmDiffers = [&](const std::string& key) {
+            Bytes mine, before;
+            if (!nvnmOf(*selfScan, key, &mine)) return true;
+            for (size_t i = scans.size(); i-- > 0;) {
+                if (scans[i].get() == selfScan.get()) continue;
+                if (nvnmOf(*scans[i], key, &before)) return before != mine;
+            }
+            return true;
+        };
         // The info entries to write: those of the cell's navmeshes and of the changed ones, then the entries whose bounds change.
         struct NviWrite {
             Handle nav;
@@ -466,7 +492,7 @@
                 // A navmesh this plugin already holds may differ from the load order's earlier copy (its links, its shape): the entry the
                 // masters have for it is then stale, and it is made again.
                 auto vn = view.navs.find(ids.text[h]);
-                const bool ownCopy = vn != view.navs.end() && vn->second.file == selfScan.get();
+                const bool ownCopy = vn != view.navs.end() && vn->second.file == selfScan.get() && ownNvnmDiffers(ids.text[h]);
                 if (inSet || !have || ownCopy) e2 = BuildNvmi(h, finalNav(h), have ? base.flags : 0, have ? base.pct : 0.0f, nctx);
                 else e2 = base;
                 // Where it lives: from its cell.
@@ -831,8 +857,8 @@
         for (const std::string& note : out.notes) Warn(note);
         if (!out.clockwise.empty()) {
             const size_t turned = out.clockwiseTurned.size();
-            Warn(std::to_string(out.clockwise.size()) + " clockwise triangle(s) in the navmeshes written (see clockwise_triangles): the Creation Kit turns them over when it saves; " + std::to_string(turned) +
-                 " turned over here (clockwise rewind covers only a triangle with its third neighbour slot open and no cover bits: no other case is observed)");
+            Warn(std::to_string(out.clockwise.size()) + " clockwise triangle(s) in the navmeshes written (see clockwise_triangles): the Creation Kit turns them over when it saves, swapping vertices 0 and 1, slots 0 and 1 and the edge 0 and 1 cover fields, "
+                 "so that the neighbours no longer sit on the edges they belong to; " + std::to_string(turned) + " turned over here (clockwise rewind does what the Creation Kit does; the default only lists them: write counter-clockwise triangles instead)");
         }
         if (!out.oneWay.empty()) Warn(std::to_string(out.oneWay.size()) + " one-way portal(s) into the cell's navmeshes (no portal back) were removed");
         if (view.lastNavi && !naviWrites.empty()) Warn("NVPP (the road path list) is copied as the last NAVI has it, not recomputed");
@@ -950,7 +976,12 @@
         for (Handle h : out.emptied) {
             if (!gone.count(h)) continue;
             Path p;
-            if (!ensure(h, "NAVM", &p)) return false;
+            if (LowerKey(ids.Owner(h)) != LowerKey(doc.name()) && !ensure(h, "NAVM", &p)) return false;
+            // Doors whose XNDP names it keep pointing at nothing: said.
+            for (const auto& [rk, rw] : view.refs) {
+                const ScanDoor& d = view.Door(rw);
+                if (d.hasXndp && d.xndpKey == ids.text[h]) Warn("door " + ids.Proper(ids.Of(rk)) + "'s XNDP names " + ids.Proper(h) + ", which is deleted: the XNDP is left as it is");
+            }
             Value del = Value::Map();
             del.Set("op", Value::Str("delete-record"));
             del.Set("form", Value::Str(navName(h)));

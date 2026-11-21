@@ -11710,7 +11710,9 @@ const char* OpHelp() {
       clockwise triangles are listed ("clockwise":"rewind" turns over the cases the Creation Kit's output shows),
       islands (triangles joined by shared vertex pairs) are reported with what the Creation Kit would make of them, never split
       off; a navmesh with no triangles: the empty_navmesh question, "empty-navmeshes" ask by default, delete saves it as a deleted
-      record and removes the links to it, as the Creation Kit does, keep leaves it), and the navmesh info entries of the cell's and of the
+      record and removes the links to it, as the Creation Kit does, keep leaves it; only an override the output plugin holds is
+      deleted: one held by another plugin is left alone with a warning; one the output plugin made is not saved at all, as the Creation Kit
+      does, and its info entry goes (in a neighbour cell only with delete; otherwise a warning)), and the navmesh info entries of the cell's and of the
       changed navmeshes, with the island bounds of the cell and its neighbours, are rebuilt in NAVI (NVPP is copied).
       Needs --data and, for the plugins after the masters, --load-order (plugins.txt: the starred lines, Skyrim.ccc and the
       masters first, as the game loads them): that load order cut at this plugin (all of it when it is not in it), the

@@ -506,10 +506,21 @@ void RemoveLink(Nav& n, size_t idx) {
     n.links.pop_back();
 }
 
-// The Creation Kit turns a clockwise triangle (negative area seen from above) over when it saves. Two runs show it: the first two vertices
-// swap and so do the first two neighbour slots (and link bits), whatever they hold (one run with a portal in slot 1, one with neighbours in
-// slots 0 and 1), with slot 2 open and no cover bits. What happens to a slot 2 that is set, and to cover bits, is not observed, so only
-// that case is turned over; every clockwise triangle is listed. (The vanilla navmeshes have none: 0 of 3,312,888.)
+// The cover field of an edge, as the Creation Kit rewrites it when it turns a triangle over: a nibble N (bits 0-3) that stays and a 2-bit S
+// (bits 4-5) whose values 1 and 2 trade places, cleared when N is 0 or 1.
+uint32_t TurnedCoverField(uint32_t f) {
+    const uint32_t n = f & 0xF;
+    uint32_t sd = (f >> 4) & 3;
+    if (sd == 1) sd = 2;
+    else if (sd == 2) sd = 1;
+    if (n <= 1) sd = 0;
+    return n | (sd << 4);
+}
+
+// The Creation Kit turns a clockwise triangle (negative area seen from above) over when it saves, by swapping its entries 0 and 1: the first
+// two vertices, the first two neighbour slots with their link bits, and the cover fields of edge 0 and edge 1 (TurnedCoverField); slot 2 and the
+// other bits stay. The slots do not follow the geometry afterwards (the neighbours of the other edge sit in them). Every clockwise triangle is
+// listed; with turn they are turned over. (The vanilla navmeshes have none: 0 of 3,312,888.)
 void ClockwiseTriangles(Handle h, Nav& n, bool turn, Outcome* out) {
     for (size_t ti = 0; ti < n.tris.size(); ++ti) {
         Tri& t = n.tris[ti];
@@ -517,12 +528,12 @@ void ClockwiseTriangles(Handle h, Nav& n, bool turn, Outcome* out) {
         const V3 &a = n.verts[t.v[0]], &b = n.verts[t.v[1]], &c = n.verts[t.v[2]];
         if (!(Cross2(b.x - a.x, b.y - a.y, c.x - a.x, c.y - a.y) < 0)) continue;
         out->clockwise.push_back({h, static_cast<uint32_t>(ti)});
-        const bool observed = t.Open(2) && (t.word & 0x0FFF0000u) == 0;
-        if (!turn || !observed) continue;
+        if (!turn) continue;
         std::swap(t.v[0], t.v[1]);
         std::swap(t.slot[0], t.slot[1]);
         const uint32_t b0 = t.word & 1u, b1 = (t.word >> 1) & 1u;
-        t.word = (t.word & ~3u) | (b0 << 1) | b1;
+        const uint32_t f0 = (t.word >> 16) & 0x3F, f1 = (t.word >> 22) & 0x3F;
+        t.word = (t.word & ~(3u | 0x0FFF0000u)) | (b0 << 1) | b1 | (TurnedCoverField(f1) << 16) | (TurnedCoverField(f0) << 22);
         out->clockwiseTurned.push_back({h, static_cast<uint32_t>(ti)});
     }
 }
