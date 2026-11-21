@@ -2319,6 +2319,32 @@ void TestFinNvnmGuards() {
     CHECK(r.ok);
 }
 
+// One neighbour vertex that ends two neighbour border edges splits the edge once; two vertices at the same spot split it twice (the
+// Creation Kit dedupes by vertex, not by position).
+void TestFinSplitDedupe() {
+    auto splitCounts = [&](bool coincident) {
+        Sky sky(coincident ? L"skqeedit_fin44" : L"skqeedit_fin45");
+        Mesh c = CMesh();
+        Mesh e;
+        e.world = kWorldId, e.gx = 1, e.gy = 0;
+        if (coincident) {
+            e.verts = {{4096, 2000, 0}, {4096, 1500, 0}, {4096, 1000, 0}, {5000, 1500, 0}, {4096, 1500, 0}};
+            e.tris = {{{0, 1, 3}, {kNone, kNone, kNone}, 0}, {{4, 2, 3}, {kNone, kNone, kNone}, 0}};
+        } else {
+            e.verts = {{4096, 2000, 0}, {4096, 1500, 0}, {4096, 1000, 0}, {5000, 1500, 0}};
+            e.tris = {{{0, 1, 3}, {kNone, 1, kNone}, 0}, {{1, 2, 3}, {kNone, kNone, 0}, 0}};
+        }
+        Regrid(e);
+        sky.Master({{0x100, 0, 0, {{0x800, c}}, {}, {}}, {0x101, 1, 0, {{0x801, e}}, {}, {}}}, {Nvmi({0x800}, c), Nvmi({0x801}, e)});
+        Run run(sky, R"({"op":"finalize-navmesh","cell":"Skyrim.esm:000100","split-tjunctions":"yes"})");
+        PNav pc = ReadNav(run.Out(), 0x800);
+        return std::make_pair(pc.v.size(), pc.t.size());
+    };
+    const auto shared = splitCounts(false), apart = splitCounts(true);
+    CHECK(shared.first == 5 && shared.second == 3);   // one vertex, one split
+    CHECK(apart.first == 6 && apart.second == 4);     // two vertices at one spot, two splits
+}
+
 // A navmesh with no triangles: the Creation Kit saves it as a deleted record and removes the links to it. The question comes first.
 void TestFinEmpty() {
     auto build = [&](Sky& sky) {
@@ -2408,6 +2434,7 @@ void RunNavFinalizeTests() {
     TestFinDoorStop();
     TestFinMalformed();
     TestFinCliBoth();
+    TestFinSplitDedupe();
     TestFinEmpty();
     TestFinRewind();
     TestFinRoundTrip();
