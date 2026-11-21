@@ -230,12 +230,12 @@ void TestNifSmoke() {
         return;
     }
     const std::vector<uint8_t> cube(kCubeNif, kCubeNif + sizeof kCubeNif);
-    CHECK(LibraryVersion() == "nif-ffi 1.3.0");
+    CHECK(LibraryVersion() == "nif-ffi 1.4.0");
 #ifdef SKQE_NIF_FFI
     CHECK(LibraryVersion() == NIF_API_VERSION);  // the header the code was built against and the library agree
 #endif
     CHECK(strlen(PinnedCommit()) == 40);
-    CHECK(VersionLine().find("nif-ffi 1.3.0") != std::string::npos);
+    CHECK(VersionLine().find("nif-ffi 1.4.0") != std::string::npos);
 
     // nif_inspect: every section, as JSON
     std::string json;
@@ -573,7 +573,7 @@ void TestNifTexturesAgainstReader(const VanillaRun& run) {
         // The library: the textures section (texture-set slots, effect source) per shape, and the greyscale texture of
         // effect shaders from the strings section (the textures section does not carry it).
         Value v;
-        Error e = InspectValue(bytes.data(), bytes.size(), kWhatTextures | kWhatStrings, &v);
+        Error e = InspectValue(bytes.data(), bytes.size(), kWhatTextures, &v);
         if (rs != asset::Status::Ok) ++readerFailed;
         if (!e.ok()) ++ffiFailed;
         if (rs != asset::Status::Ok || !e.ok()) return;
@@ -596,6 +596,8 @@ void TestNifTexturesAgainstReader(const VanillaRun& run) {
                 good = good && typed[k].materialPath == (mp && mp->IsString() ? mp->AsString() : std::string());
                 const Value* es = r.Find("effect_source_texture");
                 good = good && typed[k].effectSource == (es && es->IsString() ? es->AsString() : std::string());
+                const Value* gs2 = r.Find("effect_greyscale_texture");
+                good = good && typed[k].effectGreyscale == (gs2 && gs2->IsString() ? gs2->AsString() : std::string());
                 const Value* sl = r.Find("slots");
                 good = good && sl && sl->Items().size() == typed[k].slots.size();
                 for (size_t q = 0; good && q < typed[k].slots.size(); ++q)
@@ -636,18 +638,12 @@ void TestNifTexturesAgainstReader(const VanillaRun& run) {
                 std::string p = norm(es->AsString());
                 if (!p.empty()) a.push_back(p), aTagged.push_back("effect0:" + p);
             }
-        }
-        std::vector<std::string> grey;
-        if (const Value* bl = v.Find("strings")->Find("blocks")) {
-            for (const Value& s : bl->Items()) {
-                const Value* f = s.Find("field");
-                if (f && f->AsString() == "greyscale_texture") {
-                    std::string p = norm(s.Find("value")->AsString());
-                    if (!p.empty()) grey.push_back("effect1:" + p);
-                }
+            const Value* gs = sh.Find("effect_greyscale_texture");  // since 1.4.0 in the textures section
+            if (newShader && gs && gs->IsString()) {
+                std::string p = norm(gs->AsString());
+                if (!p.empty()) a.push_back(p), aTagged.push_back("effect1:" + p);
             }
         }
-        for (const auto& g : grey) a.push_back(g.substr(8)), aTagged.push_back(g);
         for (const auto& t : ref) {
             std::string p = norm(t.path);
             if (p.empty()) continue;
@@ -1233,9 +1229,9 @@ void TestNifCli() {
         fs::remove_all(dir, ec);
         return;
     }
-    CHECK(Contains(out, "nif-ffi 1.3.0"));
+    CHECK(Contains(out, "nif-ffi 1.4.0"));
     out = RunSkqeeditRc(L"nif version", &rc, &err);
-    CHECK(rc == 0 && out.find("nif-ffi 1.3.0") == 0);
+    CHECK(rc == 0 && out.find("nif-ffi 1.4.0") == 0);
     // Success: JSON with the sections asked, the source on stderr.
     out = RunSkqeeditRc(L"nif inspect " + Q(cube) + L" --what bounds,header", &rc, &err);
     CHECK(rc == 0);

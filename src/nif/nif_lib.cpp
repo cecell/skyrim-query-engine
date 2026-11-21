@@ -245,6 +245,7 @@ Error NifTextures(const uint8_t* d, size_t n, std::vector<ShapeTextures>* out) {
         st.shaderType = AsText(s.Find("shader_block_type"));
         st.materialPath = AsText(s.Find("material_path"));
         st.effectSource = AsText(s.Find("effect_source_texture"));
+        st.effectGreyscale = AsText(s.Find("effect_greyscale_texture"));
         if (const Value* slots = s.Find("slots"); slots && slots->kind() == Value::Kind::List) {
             for (const Value& sl : slots->Items())
                 st.slots.emplace_back(static_cast<int>(AsInt(sl.Find("slot"))), AsText(sl.Find("path")));

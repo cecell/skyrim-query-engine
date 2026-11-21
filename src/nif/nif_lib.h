@@ -28,7 +28,7 @@ namespace nif {
 bool Built();
 // The commit of the nif-ffi source this build pins ("" when not built).
 const char* PinnedCommit();
-// nif_version() of the linked library, "nif-ffi 1.3.0" ("" when not built).
+// nif_version() of the linked library, "nif-ffi 1.4.0" ("" when not built).
 std::string LibraryVersion();
 // One line for `skqeedit --version`.
 std::string VersionLine();
@@ -127,6 +127,7 @@ struct ShapeTextures {
     std::string materialPath;         // a .bgsm / .bgem the shader names, "" when none
     std::vector<std::pair<int, std::string>> slots;  // texture set: slot index and path (empty slots too)
     std::string effectSource;         // an effect shader's source texture, "" when none
+    std::string effectGreyscale;      // an effect shader's greyscale texture, "" when none
 };
 
 Error NifTextures(const uint8_t* d, size_t n, std::vector<ShapeTextures>* out);
