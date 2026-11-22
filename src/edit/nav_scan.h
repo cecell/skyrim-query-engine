@@ -36,6 +36,7 @@ struct Finding {
     int64_t tri = -1, edge = -1, tri2 = -1, edge2 = -1;
     std::string other;   // the other navmesh, target or door, as text
     std::string what;
+    uint64_t count = 1;   // how many findings this row stands for (the closing row of a capped list: the number not listed)
     bool mirror = false;  // the same as an earlier finding seen from the other triangle
 };
 
@@ -48,7 +49,8 @@ public:
     ~NavCache();
 
     struct Loaded {
-        std::string name;
+        std::string name;  // the file name
+        std::string path;  // the cache key: the full path, lower case (mem:name for bytes)
         std::unique_ptr<Plugin> plugin;
         std::shared_ptr<FileScan> scan;
     };
@@ -58,7 +60,10 @@ public:
     Loaded* Open(const std::wstring& path, std::string* why);
     Loaded* OpenBytes(const uint8_t* bytes, size_t size, const std::string& name, std::string* why);
     // Forgets a plugin and its parsed navmeshes.
-    void Release(const std::string& name);
+    void Release(Loaded* l);
+    // The masters found as two different files (a fixed folder and the own folder of the plugin), or that carry the file name of the plugin
+    // itself, since the last call: one line each.
+    std::vector<std::string> TakeAmbiguous();
     // A folder searched after the fixed ones, for the masters of the plugin being scanned (a mod folder). What is read from it
     // is forgotten by ClearLocal, so a master of the same name in another mod folder is not mistaken for it.
     void SetLocalDir(const std::wstring& dir) { local_ = dir; }
@@ -88,7 +93,9 @@ private:
     const PatternCatalog& catalog_;
     std::vector<std::wstring> dirs_;
     std::wstring local_;
-    std::vector<std::string> localLoaded_;
+    std::vector<std::string> localLoaded_;  // path keys
+    std::set<std::string> ambiguous_;
+    void ReleaseKey(const std::string& key);
     std::vector<std::string> text_{std::string()};
     std::map<std::string, Handle> ids_;
     std::map<std::string, std::string> proper_;
@@ -124,6 +131,8 @@ public:
         size_t fileIdx = 0;
         std::string cellKey, worldKey;     // the cell and its world (empty: interior)
         bool cellKnown = false, exterior = false;
+        bool gridKnown = false;  // exterior: the grid position was found in a CELL record of the world (a deleted copy takes it from the master's)
+        bool scratch = false;    // no parent cell, or record flag 0x80000000: the Creation Kit files it under its scratch cell (no worldspace)
         int gx = 0, gy = 0;
     };
     // The winner of a navmesh key (null: no plugin of the world has it).
@@ -131,6 +140,10 @@ public:
     // The parsed NVNM of a navmesh's winner (null: not live, or unreadable).
     const Nav* NavOf(const std::string& key);
     std::string CellText(const std::string& cellKey);
+    // The grid position of an exterior cell from the last CELL record of the world that has one (a deleted or persistent copy has none).
+    bool CellGrid(const std::string& cellKey, int* gx, int* gy);
+    // Non-empty when two plugins of the world have one file name (FormIDs name their owner by file name, so the world is ambiguous).
+    const std::string& ambiguity() const { return ambiguity_; }
     // The navmeshes (keys) of a cell, in array order, live ones only.
     const std::vector<std::string>& NavsOfCell(const std::string& cellKey) const;
     // The info entry that wins for a navmesh key (null: none).
@@ -153,6 +166,10 @@ private:
     std::map<std::string, bool> doorDeleted_;  // a door reference key -> its last record in the world is a deleted one (only references the scan holds)
     bool doorsDone_ = false;
     bool DoorIsDeleted(const std::string& key);
+    std::string ambiguity_;
+    std::map<std::string, std::pair<int, int>> cellGrids_;
+    bool cellGridsDone_ = false;
+    std::set<std::string> leftOut_;  // info entries the map leaves out at load: flag 0x08, or listed as a deleted navmesh
     bool dropsDone_ = false;
     std::set<std::string> dropped_;                              // keys the info map drops at load (deleted, no navmesh, listed deleted)
     std::map<std::string, std::vector<std::string>> infosOfCell_;  // info cell text -> navmesh keys

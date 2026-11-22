@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <map>
 #include <cmath>
 #include <set>
 
@@ -12,7 +13,7 @@ namespace {
 using Pt2 = std::array<double, 2>;
 using Poly = std::vector<Pt2>;
 
-bool Finite(const V3& v) { return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z); }
+bool Finite(const V3& v) { return SaneV(v); }
 
 // Keeps the part of a convex polygon where c0 + c1 x + c2 y >= 0.
 Poly ClipHalf(const Poly& in, double c0, double c1, double c2) {
@@ -39,11 +40,20 @@ double AreaOf(const Poly& p) {
     return std::fabs(s) / 2;
 }
 
+// The centroid of the polygon's area (not the mean of its corners: a clipped piece has four or more).
 Pt2 CentroidOf(const Poly& p) {
-    Pt2 c{0, 0};
-    for (const Pt2& q : p) c[0] += q[0], c[1] += q[1];
-    c[0] /= static_cast<double>(p.size()), c[1] /= static_cast<double>(p.size());
-    return c;
+    double a2 = 0, cx = 0, cy = 0;
+    for (size_t i = 0; i < p.size(); ++i) {
+        const Pt2 &u = p[i], &v = p[(i + 1) % p.size()];
+        const double cr = u[0] * v[1] - v[0] * u[1];
+        a2 += cr, cx += (u[0] + v[0]) * cr, cy += (u[1] + v[1]) * cr;
+    }
+    if (std::fabs(a2) < 1e-12) {
+        Pt2 c{0, 0};
+        for (const Pt2& q : p) c[0] += q[0], c[1] += q[1];
+        return {c[0] / static_cast<double>(p.size()), c[1] / static_cast<double>(p.size())};
+    }
+    return {cx / (3 * a2), cy / (3 * a2)};
 }
 
 // z = c[0] + c[1] x + c[2] y over the triangle's plane; false for a vertical or collapsed one.
@@ -158,19 +168,76 @@ Exact ExactOverlap(const Nav& a, const std::vector<uint32_t>& aTris, const Nav& 
 }
 
 bool SameVertexSet(const Nav& a, const std::vector<uint32_t>& aTris, const Nav& b, const std::vector<uint32_t>& bTris, double tol) {
-    auto keys = [&](const Nav& n, const std::vector<uint32_t>& tris) {
-        std::set<std::array<int64_t, 3>> s;
+    auto points = [&](const Nav& n, const std::vector<uint32_t>& tris) {
+        std::set<uint32_t> used;
         for (uint32_t t : tris)
             if (UsableTri(n, t))
-                for (int k = 0; k < 3; ++k) {
-                    const V3& v = n.verts[n.tris[t].v[k]];
-                    if (!Finite(v)) continue;
-                    s.insert({static_cast<int64_t>(std::llround(v.x / tol)), static_cast<int64_t>(std::llround(v.y / tol)), static_cast<int64_t>(std::llround(v.z / tol))});
-                }
-        return s;
+                for (int k = 0; k < 3; ++k)
+                    if (Finite(n.verts[n.tris[t].v[k]])) used.insert(n.tris[t].v[k]);
+        std::vector<V3> out;
+        for (uint32_t v : used) out.push_back(n.verts[v]);
+        return out;
     };
-    const auto ka = keys(a, aTris), kb = keys(b, bTris);
-    return !ka.empty() && ka == kb;
+    const std::vector<V3> pa = points(a, aTris), pb = points(b, bTris);
+    if (pa.empty() || pb.empty()) return false;
+    // Every point of each set has a point of the other within tol (hashed in cells of tol, the 27 neighbours probed).
+    auto cover = [&](const std::vector<V3>& from, const std::vector<V3>& to) {
+        std::map<std::array<int64_t, 3>, std::vector<size_t>> cells;
+        auto cellOf = [&](const V3& v) { return std::array<int64_t, 3>{static_cast<int64_t>(std::floor(v.x / tol)), static_cast<int64_t>(std::floor(v.y / tol)), static_cast<int64_t>(std::floor(v.z / tol))}; };
+        for (size_t i = 0; i < to.size(); ++i) cells[cellOf(to[i])].push_back(i);
+        for (const V3& v : from) {
+            const auto c = cellOf(v);
+            bool hit = false;
+            for (int dx = -1; dx <= 1 && !hit; ++dx)
+                for (int dy = -1; dy <= 1 && !hit; ++dy)
+                    for (int dz = -1; dz <= 1 && !hit; ++dz) {
+                        auto it = cells.find({c[0] + dx, c[1] + dy, c[2] + dz});
+                        if (it == cells.end()) continue;
+                        for (size_t i : it->second) {
+                            const double ex = static_cast<double>(v.x) - to[i].x, ey = static_cast<double>(v.y) - to[i].y, ez = static_cast<double>(v.z) - to[i].z;
+                            if (ex * ex + ey * ey + ez * ez <= tol * tol) hit = true;
+                        }
+                    }
+            if (!hit) return false;
+        }
+        return true;
+    };
+    return cover(pa, pb) && cover(pb, pa);
+}
+
+// Whether any triangle of a overlaps any triangle of b in plan view over an area (touching along an edge or at a point is not overlap).
+bool PlanOverlap(const Nav& a, const std::vector<uint32_t>& aTris, const Nav& b, const TriGrid& gb) {
+    std::vector<uint32_t> cand;
+    for (uint32_t at : aTris) {
+        if (!UsableTri(a, at)) continue;
+        const Tri& ta = a.tris[at];
+        const V3 P[3] = {a.verts[ta.v[0]], a.verts[ta.v[1]], a.verts[ta.v[2]]};
+        if (!Finite(P[0]) || !Finite(P[1]) || !Finite(P[2])) continue;
+        cand.clear();
+        gb.NearBox(std::min({P[0].x, P[1].x, P[2].x}), std::min({P[0].y, P[1].y, P[2].y}), std::max({P[0].x, P[1].x, P[2].x}), std::max({P[0].y, P[1].y, P[2].y}), &cand);
+        for (uint32_t bt : cand) {
+            const Tri& tb = b.tris[bt];
+            const V3 Q[3] = {b.verts[tb.v[0]], b.verts[tb.v[1]], b.verts[tb.v[2]]};
+            if (!Finite(Q[0]) || !Finite(Q[1]) || !Finite(Q[2])) continue;
+            // Separating axis test on the six edge normals; a gap of at most 1e-7 of the size counts as touching.
+            bool separated = false;
+            for (int w = 0; w < 2 && !separated; ++w) {
+                const V3* T = w == 0 ? P : Q;
+                for (int e = 0; e < 3 && !separated; ++e) {
+                    const double nx = -(static_cast<double>(T[(e + 1) % 3].y) - T[e].y), ny = static_cast<double>(T[(e + 1) % 3].x) - T[e].x;
+                    double lo1 = 1e300, hi1 = -1e300, lo2 = 1e300, hi2 = -1e300;
+                    for (int k = 0; k < 3; ++k) {
+                        const double d1 = nx * P[k].x + ny * P[k].y, d2 = nx * Q[k].x + ny * Q[k].y;
+                        lo1 = std::min(lo1, d1), hi1 = std::max(hi1, d1), lo2 = std::min(lo2, d2), hi2 = std::max(hi2, d2);
+                    }
+                    const double eps = 1e-7 * std::max({std::fabs(hi1), std::fabs(lo1), std::fabs(hi2), std::fabs(lo2), 1.0});
+                    if (hi1 <= lo2 + eps || hi2 <= lo1 + eps) separated = true;
+                }
+            }
+            if (!separated) return true;
+        }
+    }
+    return false;
 }
 
 bool BoxXY(const Nav& n, const std::vector<uint32_t>& tris, double* x0, double* y0, double* x1, double* y1) {

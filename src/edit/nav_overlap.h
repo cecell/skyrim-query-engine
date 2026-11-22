@@ -32,8 +32,10 @@ struct Exact {
 };
 Exact ExactOverlap(const Nav& a, const std::vector<uint32_t>& aTris, const Nav& b, const TriGrid& gridOfB);
 
-// Whether the used vertices of the two sets are the same points (each rounded to `tol`).
+// Whether the used vertices of the two sets are the same points: every point of each has a point of the other within `tol`.
 bool SameVertexSet(const Nav& a, const std::vector<uint32_t>& aTris, const Nav& b, const std::vector<uint32_t>& bTris, double tol = kTightTol);
+// Whether any triangle of a overlaps one of b in plan view over an area (touching is not overlap). Catches crossing meshes that no vertex of either lies over.
+bool PlanOverlap(const Nav& a, const std::vector<uint32_t>& aTris, const Nav& b, const TriGrid& gridOfB);
 // The bounding box (x, y) of the triangles' vertices; false when none.
 bool BoxXY(const Nav& n, const std::vector<uint32_t>& tris, double* x0, double* y0, double* x1, double* y1);
 

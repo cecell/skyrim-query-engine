@@ -531,7 +531,6 @@ struct Checker {
         if (!slot) slot = std::make_unique<navscan::NavCache>(*catalog, dir.empty() ? std::vector<std::wstring>() : std::vector<std::wstring>{dir});
         navscan::NavCache& cache = *slot;
         std::string why;
-        cache.Release(doc.name());
         navscan::NavCache::Loaded* me = doc.path().empty() ? cache.OpenBytes(doc.input(), doc.inputSize(), doc.name(), &why) : cache.Open(doc.path(), &why);
         if (!me) {
             rep.skipped.push_back("navmesh checks: the plugin could not be read again (" + why + ")");
@@ -540,11 +539,16 @@ struct Checker {
         bool relevant = !me->scan->navs.empty() || me->scan->hasNavi;
         for (const auto& d : me->scan->doors) relevant = relevant || d.hasXndp;
         if (!relevant) {
-            cache.Release(doc.name());
+            cache.Release(me);
             return;
         }
         std::vector<std::string> missing;
         std::vector<navscan::NavCache::Loaded*> chain = cache.Chain(me, &missing);
+        if (const std::vector<std::string> amb = cache.TakeAmbiguous(); !amb.empty()) {
+            for (const std::string& a : amb) rep.skipped.push_back("navmesh checks: ambiguous file name, not judged: " + a);
+            cache.Release(me);
+            return;
+        }
         navscan::Options no;
         no.enabled = [&](const std::string& id) {
             if (!want(id)) return false;
@@ -559,6 +563,11 @@ struct Checker {
         }
         std::vector<navscan::Finding> fs;
         navscan::NavWorld world(cache, chain);
+        if (!world.ambiguity().empty()) {
+            rep.skipped.push_back("navmesh checks: " + world.ambiguity());
+            cache.Release(me);
+            return;
+        }
         world.CheckMember(chain.size() - 1, no, &fs);
         for (navscan::Finding& f : fs) {
             const ValidationRule* r = opt.validation.rules->Find(f.rule);
@@ -572,9 +581,9 @@ struct Checker {
             if (f.edge2 >= 0) value += " edge " + std::to_string(f.edge2);
             if (value.empty()) value = f.other.empty() ? "navmesh" : f.other;
             std::string what = (f.cell.empty() ? std::string() : f.cell + ": ") + f.what;
-            rep.findings.push_back(Finding{r->severity, r->id, f.nav, n == 33 ? "REFR" : info ? "NAVI" : "NAVM", n == 33 ? "XNDP" : info ? "NVMI" : "NVNM", std::move(what), RuleReason(*r), "", std::move(value)});
+            rep.findings.push_back(Finding{r->severity, r->id, n == 33 && !f.other.empty() ? f.other : f.nav, n == 33 ? "REFR" : info ? "NAVI" : "NAVM", n == 33 ? "XNDP" : info ? "NVMI" : "NVNM", std::move(what), RuleReason(*r), "", std::move(value)});
         }
-        cache.Release(doc.name());
+        cache.Release(me);
     }
 
     // The validation layer: every value a rule rejects, as findings of this check.

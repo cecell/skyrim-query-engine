@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cwctype>
 #include <cstdio>
 #include <cstring>
 
@@ -38,7 +39,7 @@ const char* const kBaseMasters[] = {"skyrim.esm", "update.esm", "dawnguard.esm",
 // --- the cache ------------------------------------------------------------------------------------------------------------
 
 struct NavCache::Impl {
-    std::map<std::string, std::unique_ptr<Loaded>> files;  // lower name
+    std::map<std::string, std::unique_ptr<Loaded>> files;  // by path key (see PathKey)
     std::map<std::pair<const FileScan*, uint32_t>, std::pair<std::unique_ptr<Nav>, std::string>> navs;
     std::map<std::pair<const FileScan*, size_t>, std::unique_ptr<Nvmi>> infos;
 };
@@ -77,37 +78,51 @@ namespace {
 void Remember(std::map<std::string, std::string>* proper, const std::string& name) { (*proper)[LowerKey(name)] = name; }
 }  // namespace
 
+namespace {
+// A file identity: its full path, lower case, one kind of separator. A plugin read from bytes is "mem:" and its name.
+std::string PathKey(const std::wstring& path) {
+    wchar_t full[MAX_PATH * 4];
+    const DWORD n = GetFullPathNameW(path.c_str(), static_cast<DWORD>(sizeof(full) / sizeof(full[0])), full, nullptr);
+    std::wstring w = n > 0 && n < sizeof(full) / sizeof(full[0]) ? std::wstring(full, n) : path;
+    for (wchar_t& c : w) c = c == L'/' ? L'\\' : static_cast<wchar_t>(std::towlower(c));
+    return Narrow(w);
+}
+}  // namespace
+
 NavCache::Loaded* NavCache::Get(const std::string& name, std::string* why) {
-    const std::string low = LowerKey(name);
-    auto it = impl_->files.find(low);
-    if (it != impl_->files.end()) return it->second.get();
+    // A master by name: the fixed folders in order, then the own folder of the plugin being scanned. A name found in both places as two
+    // different files is ambiguous: the fixed folder is used (the slice rule) and the ambiguity is reported (TakeAmbiguous).
+    const std::wstring wn = Widen(name);
+    std::wstring fixed;
     for (const std::wstring& d : dirs_) {
-        const std::wstring p = d + L"\\" + Widen(name);
-        if (GetFileAttributesW(p.c_str()) == INVALID_FILE_ATTRIBUTES) continue;
-        Loaded* l = Open(p, why);
-        if (l) {
-            // Kept under the name asked for (a folder may spell it differently).
-            return l;
+        const std::wstring p = d + L"\\" + wn;
+        if (GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            fixed = p;
+            break;
         }
+    }
+    std::wstring local;
+    if (!local_.empty()) {
+        const std::wstring p = local_ + L"\\" + wn;
+        if (GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES) local = p;
+    }
+    if (!fixed.empty() && !local.empty() && PathKey(fixed) != PathKey(local)) ambiguous_.insert(name + ": " + Narrow(fixed) + " (used) and " + Narrow(local));
+    const std::wstring& use = !fixed.empty() ? fixed : local;
+    if (use.empty()) {
+        if (why) *why = name + " is in none of the folders";
         return nullptr;
     }
-    if (!local_.empty()) {
-        const std::wstring p = local_ + L"\\" + Widen(name);
-        if (GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES) {
-            Loaded* l = Open(p, why);
-            if (l) localLoaded_.push_back(low);
-            return l;
-        }
-    }
-    if (why) *why = name + " is in none of the folders";
-    return nullptr;
+    const bool wasLoaded = impl_->files.count(PathKey(use)) != 0;
+    Loaded* l = Open(use, why);
+    if (l && fixed.empty() && !wasLoaded) localLoaded_.push_back(PathKey(use));
+    return l;
 }
 
 NavCache::Loaded* NavCache::Open(const std::wstring& path, std::string* why) {
     const size_t slash = path.find_last_of(L"\\/");
     const std::string name = Narrow(slash == std::wstring::npos ? path : path.substr(slash + 1));
-    const std::string low = LowerKey(name);
-    auto it = impl_->files.find(low);
+    const std::string key = PathKey(path);
+    auto it = impl_->files.find(key);
     if (it != impl_->files.end()) return it->second.get();
     std::string err;
     auto pl = Plugin::Open(path, catalog_, &err);
@@ -117,18 +132,19 @@ NavCache::Loaded* NavCache::Open(const std::wstring& path, std::string* why) {
     }
     auto l = std::make_unique<Loaded>();
     l->name = name;
+    l->path = key;
     l->plugin = std::move(pl);
     l->scan = navfin::ScanFile(*l->plugin, name);
     Remember(&proper_, name);
     for (const std::string& m : l->plugin->mastersUtf8()) Remember(&proper_, m);
     Loaded* raw = l.get();
-    impl_->files[low] = std::move(l);
+    impl_->files[key] = std::move(l);
     return raw;
 }
 
 NavCache::Loaded* NavCache::OpenBytes(const uint8_t* bytes, size_t size, const std::string& name, std::string* why) {
-    const std::string low = LowerKey(name);
-    auto it = impl_->files.find(low);
+    const std::string key = "mem:" + LowerKey(name);
+    auto it = impl_->files.find(key);
     if (it != impl_->files.end()) return it->second.get();
     std::string err;
     auto pl = Plugin::FromMemory(bytes, size, name, catalog_, &err);
@@ -138,22 +154,33 @@ NavCache::Loaded* NavCache::OpenBytes(const uint8_t* bytes, size_t size, const s
     }
     auto l = std::make_unique<Loaded>();
     l->name = name;
+    l->path = key;
     l->plugin = std::move(pl);
     l->scan = navfin::ScanFile(*l->plugin, name);
     Remember(&proper_, name);
     for (const std::string& m : l->plugin->mastersUtf8()) Remember(&proper_, m);
     Loaded* raw = l.get();
-    impl_->files[low] = std::move(l);
+    impl_->files[key] = std::move(l);
     return raw;
 }
 
 void NavCache::ClearLocal() {
-    for (const std::string& n : localLoaded_) Release(n);
+    for (const std::string& k : localLoaded_) ReleaseKey(k);
     localLoaded_.clear();
 }
 
-void NavCache::Release(const std::string& name) {
-    auto it = impl_->files.find(LowerKey(name));
+std::vector<std::string> NavCache::TakeAmbiguous() {
+    std::vector<std::string> out(ambiguous_.begin(), ambiguous_.end());
+    ambiguous_.clear();
+    return out;
+}
+
+void NavCache::Release(Loaded* l) {
+    if (l) ReleaseKey(l->path);
+}
+
+void NavCache::ReleaseKey(const std::string& key) {
+    auto it = impl_->files.find(key);
     if (it == impl_->files.end()) return;
     const FileScan* fs = it->second->scan.get();
     for (auto n = impl_->navs.begin(); n != impl_->navs.end();) n = n->first.first == fs ? impl_->navs.erase(n) : std::next(n);
@@ -162,11 +189,15 @@ void NavCache::Release(const std::string& name) {
 }
 
 std::vector<NavCache::Loaded*> NavCache::Chain(Loaded* plugin, std::vector<std::string>* missing) {
-    std::vector<Loaded*> post;  // dependency order
-    std::set<std::string> walked;
+    std::vector<Loaded*> post;     // dependency order
+    std::set<std::string> walked;  // by file name: the game names masters by name
     std::function<void(Loaded*)> walk = [&](Loaded* l) {
         if (!walked.insert(LowerKey(l->name)).second) return;
         for (const std::string& m : l->plugin->mastersUtf8()) {
+            if (LowerKey(m) == LowerKey(plugin->name) && l != plugin) {
+                ambiguous_.insert(plugin->name + ": a master of " + l->name + " has the file name of the plugin itself");
+                continue;
+            }
             if (walked.count(LowerKey(m))) continue;
             std::string why;
             Loaded* ml = Get(m, &why);
@@ -175,6 +206,7 @@ std::vector<NavCache::Loaded*> NavCache::Chain(Loaded* plugin, std::vector<std::
                 walked.insert(LowerKey(m));
                 continue;
             }
+            if (ml == plugin) continue;
             walk(ml);
         }
         post.push_back(l);
@@ -246,6 +278,11 @@ NavWorld::NavWorld(NavCache& cache, std::vector<NavCache::Loaded*> members) : ca
     std::vector<std::shared_ptr<FileScan>> scans;
     for (NavCache::Loaded* m : members_) scans.push_back(m->scan);
     view_ = navfin::BuildView(scans);
+    std::map<std::string, std::string> names;
+    for (NavCache::Loaded* m : members_) {
+        auto ins = names.emplace(LowerKey(m->name), m->path);
+        if (!ins.second && ambiguity_.empty()) ambiguity_ = m->name + " is in the world twice (" + ins.first->second + " and " + m->path + "): FormIDs name their owner by file name";
+    }
 }
 
 size_t NavWorld::IndexOf(const NavCache::Loaded* f) const {
@@ -268,13 +305,14 @@ const NavWorld::NavRef* NavWorld::Ref(const std::string& key) {
     for (size_t i = 0; i < members_.size(); ++i)
         if (members_[i]->scan.get() == w->second.file) r.file = members_[i], r.fileIdx = i;
     r.cellKey = sn.cellKey;
+    r.scratch = sn.cellKey.empty() || (sn.flags & 0x80000000u) != 0;
     auto c = view_.cells.find(sn.cellKey);
     if (c != view_.cells.end()) {
         const navfin::ScanCell& sc = view_.Cell(c->second);
         r.cellKnown = true;
         r.worldKey = sc.worldKey;
         r.exterior = !sc.worldKey.empty();
-        r.gx = sc.gx, r.gy = sc.gy;
+        if (r.exterior) r.gridKnown = CellGrid(sn.cellKey, &r.gx, &r.gy);
     }
     return &refs_.emplace(key, std::move(r)).first->second;
 }
@@ -286,6 +324,19 @@ const Nav* NavWorld::NavOf(const std::string& key) {
     return cache_.NavOf(r->file, sn.stored, nullptr);
 }
 
+bool NavWorld::CellGrid(const std::string& cellKey, int* gx, int* gy) {
+    if (!cellGridsDone_) {
+        cellGridsDone_ = true;
+        for (NavCache::Loaded* m : members_)
+            for (const navfin::ScanCell& c : m->scan->cells)
+                if (c.hasGrid && !c.deleted) cellGrids_[c.key] = {c.gx, c.gy};
+    }
+    auto it = cellGrids_.find(cellKey);
+    if (it == cellGrids_.end()) return false;
+    *gx = it->second.first, *gy = it->second.second;
+    return true;
+}
+
 std::string NavWorld::CellText(const std::string& cellKey) {
     if (cellKey.empty()) return "unknown cell";
     auto c = view_.cells.find(cellKey);
@@ -294,7 +345,9 @@ std::string NavWorld::CellText(const std::string& cellKey) {
     const navfin::ScanCell& sc = view_.Cell(c->second);
     if (sc.worldKey.empty()) return t + " (interior)";
     char b[64];
-    std::snprintf(b, sizeof(b), " grid %d,%d", sc.gx, sc.gy);
+    int gx = 0, gy = 0;
+    if (!CellGrid(cellKey, &gx, &gy)) return t + " (world " + cache_.Proper(sc.worldKey) + " grid unknown)";
+    std::snprintf(b, sizeof(b), " grid %d,%d", gx, gy);
     return t + " (world " + cache_.Proper(sc.worldKey) + b + ")";
 }
 
@@ -402,6 +455,7 @@ void NavWorld::CheckNavs(size_t idx, const Options& opt, std::vector<Finding>* o
                 Finding f = fin(i.rule);
                 f.tri = i.tri, f.edge = i.edge, f.tri2 = i.tri2, f.edge2 = i.edge2;
                 f.what = i.what;
+                if (i.omitted) f.count = i.omitted;
                 out->push_back(std::move(f));
             }
         }
@@ -410,12 +464,13 @@ void NavWorld::CheckNavs(size_t idx, const Options& opt, std::vector<Finding>* o
         if (portals) {
             const NavRef* mine = nullptr;
             (void)mine;
+            BuildInfoCells();
+            // The world a navmesh is filed under: its cell's; none for a navmesh with no parent cell or flag 0x80000000 (the Creation Kit files both under its
+            // scratch cell, observed in its logs), the same rule for the source and the target.
             std::string myWorld;
             bool myCellKnown = false;
-            if (auto c = view_.cells.find(sn.cellKey); c != view_.cells.end()) myCellKnown = true, myWorld = view_.Cell(c->second).worldKey;
-            else if (sn.cellKey.empty()) myCellKnown = true;
-            // A navmesh with flag 0x80000000 (an editor-side deleted mark) is filed under the scratch cell too (observed in the Creation Kit's logs).
-            if (sn.flags & 0x80000000u) myCellKnown = true, myWorld.clear();  // no parent cell in the plugin: the Creation Kit files it under its scratch cell, which has no worldspace
+            if (sn.cellKey.empty() || (sn.flags & 0x80000000u)) myCellKnown = true;
+            else if (auto c = view_.cells.find(sn.cellKey); c != view_.cells.end()) myCellKnown = true, myWorld = view_.Cell(c->second).worldKey;
             for (size_t t = 0; t < nav->tris.size(); ++t)
                 for (int e = 0; e < 3; ++e) {
                     const navfin::Tri& tr = nav->tris[t];
@@ -431,7 +486,7 @@ void NavWorld::CheckNavs(size_t idx, const Options& opt, std::vector<Finding>* o
                                  " triangle " + std::to_string(L.tri) + ": " + what;
                         out->push_back(std::move(f));
                     };
-                    if (!L.nav || !view_.nvmi.count(target)) {
+                    if (!L.nav || !view_.nvmi.count(target) || leftOut_.count(target)) {
                         portal("C-NAVM-024", L.nav ? "no navmesh info entry names that navmesh" : "the target navmesh is 0");
                         continue;
                     }
@@ -449,8 +504,10 @@ void NavWorld::CheckNavs(size_t idx, const Options& opt, std::vector<Finding>* o
                         portal("C-NAVM-027", "that navmesh has " + std::to_string(tn->tris.size()) + " triangles");
                         continue;
                     }
-                    if (myCellKnown && tr2->cellKnown && myWorld != tr2->worldKey)
-                        portal("C-NAVM-028", "that navmesh is in " + (tr2->worldKey.empty() ? std::string("an interior cell") : "world " + cache_.Proper(tr2->worldKey)) +
+                    const bool targetKnown = tr2->scratch || tr2->cellKnown;
+                    const std::string targetWorld = tr2->scratch ? std::string() : tr2->worldKey;
+                    if (myCellKnown && targetKnown && myWorld != targetWorld)
+                        portal("C-NAVM-028", "that navmesh is in " + (targetWorld.empty() ? std::string("an interior cell") : "world " + cache_.Proper(targetWorld)) +
                                                  ", this one in " + (myWorld.empty() ? std::string("an interior cell") : "world " + cache_.Proper(myWorld)));
                 }
         }
@@ -467,7 +524,7 @@ void NavWorld::CheckNavs(size_t idx, const Options& opt, std::vector<Finding>* o
         }
         // Against the other navmeshes of the cell.
         const bool between = opt.Want(navint::kCoincidentTight) || opt.Want(navint::kCoincidentLoose) || opt.Want(navint::kCollinearOverlap);
-        const bool overlap = opt.Want("C-NAVM-035");
+        const bool overlap = opt.Want("C-NAVM-035") && (sn.flags & 0x80000000u) == 0;  // the Creation Kit does not test a navmesh it files under the scratch cell
         if ((between || overlap) && !sn.cellKey.empty() && sn.cellKey != "skyrim.esm:000025") {  // the generation scratch cell holds hundreds of unrelated navmeshes
             for (const std::string& ok : NavsOfCell(sn.cellKey)) {
                 if (ok == sn.key) continue;
@@ -485,6 +542,7 @@ void NavWorld::CheckNavs(size_t idx, const Options& opt, std::vector<Finding>* o
                         f.tri = i.tri, f.edge = i.edge, f.tri2 = i.tri2, f.edge2 = i.edge2;
                         f.other = cache_.Proper(ok);
                         f.what = i.what + " (other navmesh " + f.other + ")";
+                        if (i.omitted) f.count = i.omitted;
                         out->push_back(std::move(f));
                     }
                 }
@@ -498,7 +556,7 @@ void NavWorld::CheckNavs(size_t idx, const Options& opt, std::vector<Finding>* o
                         char b[64];
                         std::snprintf(b, sizeof(b), "%.0f%%", share * 100);
                         f.what = std::string(b) + " of this navmesh's triangles have their centre inside a triangle of " + f.other + " seen from above (" +
-                                 (share >= 0.5 ? "the Creation Kit warns about this when the navmesh is saved" : "the Creation Kit warns only when a sample hits it") + ")";
+                                 (share >= 0.5 ? "the Creation Kit is likely to warn about this when the navmesh is saved" : "the Creation Kit warns only when a sample hits it") + ")";
                         out->push_back(std::move(f));
                     }
                 }
@@ -524,12 +582,14 @@ void NavWorld::BuildInfoCells() {
         const NavRef* r = Ref(key);
         if (!r || !r->live || listed.count(key)) {
             dropped_.insert(key);
+            if (listed.count(key)) leftOut_.insert(key);
             continue;
         }
         NavCache::Loaded* f = InfoFile(key);
         const Nvmi* e = f ? cache_.NvmiOf(f, w.sub) : nullptr;
         if (e && (e->flags & 0x08)) {  // flagged as having no triangles: left out of the map
             dropped_.insert(key);
+            leftOut_.insert(key);
             continue;
         }
         if (e) infosOfCell_[InfoCellKey(*e)].push_back(key);
@@ -581,6 +641,7 @@ void NavWorld::CheckInfos(size_t idx, const Options& opt, std::vector<Finding>* 
             }
             continue;
         }
+        if (leftOut_.count(key)) continue;  // the map leaves this entry out: the Creation Kit judges nothing about it
         const Nav* nav = NavOf(key);
         if (nav && nav->tris.empty()) {  // no triangles: the Creation Kit drops the entry when it saves, and judges nothing about it
             if (opt.Want("C-NAVM-040")) {
@@ -593,8 +654,8 @@ void NavWorld::CheckInfos(size_t idx, const Options& opt, std::vector<Finding>* 
         std::set<Handle> listed;
         for (int which = 0; which < 2; ++which) {
             for (Handle id : which == 0 ? e->edge : e->prefEdge) {
-                listed.insert(id);
-                if (which == 1) continue;  // only the edge list is judged: the preferred list may name connections no edge of the navmesh has
+                if (which == 1) continue;  // one model for 029, 030 and 031: the portal list the checks walk is the edge list; the preferred list is never read
+                listed.insert(id);  // only the edge list is judged: the preferred list may name connections no edge of the navmesh has
                 const std::string idKey = id ? cache_.Text(id) : std::string();
                 if (!id || !view_.nvmi.count(idKey) || dropped_.count(idKey)) {
                     if (opt.Want("C-NAVM-029")) {
@@ -718,7 +779,7 @@ void NavWorld::CheckNonParent(size_t idx, const Options& opt, std::vector<Findin
 
 std::vector<std::string> NavIntegrityRuleIds() {
     std::vector<std::string> ids;
-    for (int i = 18; i <= 47; ++i) {
+    for (int i = 18; i <= 48; ++i) {
         char b[16];
         std::snprintf(b, sizeof(b), "C-NAVM-%03d", i);
         ids.push_back(b);

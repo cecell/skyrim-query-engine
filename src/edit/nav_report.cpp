@@ -58,21 +58,25 @@ struct Table {
 // Where a navmesh is: an exterior cell of a world, or an interior cell.
 struct Pos {
     bool known = false, exterior = false;
+    bool gridKnown = false;  // exterior: the grid position is known (a CELL record of the world, else the navmesh's own key or its info entry)
     std::string world, cell;
     int gx = 0, gy = 0;
     std::string Text() const {
         if (!known) return "unresolved";
         if (!exterior) return "interior " + cell;
+        if (!gridKnown) return "world " + world + " (grid unknown)";
         return "world " + world + " " + std::to_string(gx) + "," + std::to_string(gy);
     }
 };
 
+// unknown_position and unresolved are listed with the non-adjoining ones but are not claims about distance.
 bool NonAdjoining(const std::string& cls) { return cls == "diagonal" || cls == "dist2plus" || cls == "other_world" || cls == "interior_exterior" || cls == "interior_other_cell"; }
 
 std::string Classify(const Pos& a, const Pos& b) {
     if (!a.known || !b.known) return "unresolved";
     if (a.exterior && b.exterior) {
         if (a.world != b.world) return "other_world";
+        if (!a.gridKnown || !b.gridKnown) return "unknown_position";  // no CELL record of the world has a grid position for one of them
         const int dx = std::abs(a.gx - b.gx), dy = std::abs(a.gy - b.gy);
         if (dx == 0 && dy == 0) return "same_cell";
         if (dx + dy == 1) return "adjoining_orth";
@@ -119,7 +123,7 @@ struct Report::Impl {
         Pos p;
         p.known = true;
         p.exterior = e.world != 0;
-        if (p.exterior) p.world = cache.Text(e.world), p.gx = e.gx, p.gy = e.gy;
+        if (p.exterior) p.world = cache.Text(e.world), p.gx = e.gx, p.gy = e.gy, p.gridKnown = true;
         else p.cell = cache.Text(e.cell);
         return p;
     }
@@ -131,6 +135,12 @@ struct Report::Impl {
             p.known = true;
             p.exterior = r->exterior;
             p.world = r->worldKey, p.cell = r->cellKey, p.gx = r->gx, p.gy = r->gy;
+            p.gridKnown = r->gridKnown;
+            if (p.exterior && !p.gridKnown) {
+                // No CELL record of the world gives the position: the navmesh's own pathing key, else its info entry, hold it.
+                if (const navfin::Nav* nv = w.NavOf(key); nv && nv->exterior) p.gx = nv->gx, p.gy = nv->gy, p.gridKnown = true;
+                else if (const navfin::Nvmi* e = w.InfoOf(key); e && e->world != 0) p.gx = e->gx, p.gy = e->gy, p.gridKnown = true;
+            }
             return p;
         }
         if (const navfin::Nvmi* e = w.InfoOf(key)) return PosOfInfo(*e);
@@ -164,14 +174,9 @@ struct Report::Impl {
         if (!a.hasBox || !b.hasBox || a.box[2] < b.box[0] || b.box[2] < a.box[0] || a.box[3] < b.box[1] || b.box[3] < a.box[1]) return c;
         c.ab = ni::ScreenVertices(*a.nav, a.tris, *b.nav, *b.grid);
         c.ba = ni::ScreenVertices(*b.nav, b.tris, *a.nav, *a.grid);
-        // No vertex of either lies over the other: the pair does not overlap by this screen.
-        if (c.ab.inXY == 0 && c.ba.inXY == 0) return c;
+        // No vertex of either lies over the other and no triangle crosses one of the other's: the pair does not overlap.
+        if (c.ab.inXY == 0 && c.ba.inXY == 0 && !ni::PlanOverlap(*a.nav, a.tris, *b.nav, *b.grid)) return c;
         c.flagged = true;
-        const int k = kLevelsIndex64();
-        if (c.ab.within[k] == 0 && c.ba.within[k] == 0) {
-            c.cls = "stacked_layer";  // vertices lie over each other, none within 64 units of the other's surface
-            return c;
-        }
         c.eab = ni::ExactOverlap(*a.nav, a.tris, *b.nav, *b.grid);
         c.eba = ni::ExactOverlap(*b.nav, b.tris, *a.nav, *a.grid);
         const double xy = std::max(c.eab.xyArea, c.eba.xyArea);
@@ -296,7 +301,20 @@ struct Report::Impl {
         std::map<std::string, uint64_t> per;
         std::vector<std::string> missing;
         std::vector<NavCache::Loaded*> chain = cache.Chain(me, &missing);
+        std::string ambiguous;
+        for (const std::string& a : cache.TakeAmbiguous()) ambiguous += (ambiguous.empty() ? "" : "; ") + a;
         NavWorld w(cache, chain);
+        if (ambiguous.empty()) ambiguous = w.ambiguity();
+        if (!ambiguous.empty()) {
+            // Plugins are identified by path; two files of one name in one world cannot be told apart by their FormIDs: not judged, said.
+            Count(&per, "plugins_ambiguous");
+            plugins.Row({plugin, "", "", "", "not judged, ambiguous file name: " + ambiguous});
+            for (const auto& [k, v] : per) counts.Row({plugin, k, std::to_string(v)});
+            std::fflush(plugins.f), std::fflush(counts.f);
+            cache.Release(me);
+            cache.ClearLocal();
+            return true;
+        }
         const size_t idx = chain.size() - 1;
         std::string note;
         std::string miss;
@@ -323,8 +341,8 @@ struct Report::Impl {
                     const Pos b = PosOfNav(w, cache.Text(t));
                     const std::string cls = Classify(a, b);
                     Count(&per, "i1." + cls);
-                    if (NonAdjoining(cls) || cls == "unresolved") {
-                        any = any || cls != "unresolved";
+                    if (NonAdjoining(cls) || cls == "unresolved" || cls == "unknown_position") {
+                        any = any || NonAdjoining(cls);
                         i1.Row({plugin, cache.Proper(se.key), a.Text(), cache.Proper(t), b.Text(), cls, list == 1 ? "pref" : inBoth ? "both" : "edge"});
                     }
                 }
@@ -334,14 +352,7 @@ struct Report::Impl {
 
         // Items 2 to 4: the navmeshes the plugin holds.
         for (const navfin::ScanNav& sn : me->scan->navs) {
-            const Pos here = [&] {
-                Pos p;
-                if (auto c = w.view().cells.find(sn.cellKey); c != w.view().cells.end()) {
-                    const navfin::ScanCell& sc = w.view().Cell(c->second);
-                    p.known = true, p.exterior = !sc.worldKey.empty(), p.world = sc.worldKey, p.cell = sn.cellKey, p.gx = sc.gx, p.gy = sc.gy;
-                }
-                return p;
-            }();
+            const Pos here = PosOfNav(w, sn.key);
             const std::string cellText = w.CellText(sn.cellKey);
             const std::string navText = cache.Proper(sn.key);
             if (sn.deleted) {
@@ -376,8 +387,8 @@ struct Report::Impl {
                     const Pos b = PosOfNav(w, cache.Text(l.nav));
                     const std::string cls = Classify(here, b);
                     Count(&per, "i2." + cls);
-                    if (NonAdjoining(cls) || cls == "unresolved") {
-                        any = any || cls != "unresolved";
+                    if (NonAdjoining(cls) || cls == "unresolved" || cls == "unknown_position") {
+                        any = any || NonAdjoining(cls);
                         i2.Row({plugin, navText, here.Text(), cache.Proper(l.nav), b.Text(), cls, std::to_string(l.type), std::to_string(l.tri)});
                     }
                 }
@@ -436,7 +447,7 @@ struct Report::Impl {
             w.CheckMember(idx, opt, &fs);
             std::map<std::string, uint64_t> shown;
             for (const navscan::Finding& f : fs) {
-                Count(&per, "rule." + f.rule);
+                Count(&per, "rule." + f.rule, f.count);  // exact: a row can stand for many (the closing row of a capped list)
                 if (shown[f.rule]++ >= cfg.findingCap) continue;
                 findings.Row({plugin, f.rule, f.nav, f.cell, std::to_string(f.tri), std::to_string(f.edge), std::to_string(f.tri2), std::to_string(f.edge2), f.other, f.what});
             }
@@ -445,7 +456,7 @@ struct Report::Impl {
         plugins.Row({plugin, miss, std::to_string(ownNavs), std::to_string(me->scan->nvmi.size()), note});
         for (const auto& [k, v] : per) counts.Row({plugin, k, std::to_string(v)});
         std::fflush(plugins.f), std::fflush(counts.f), std::fflush(findings.f), std::fflush(i1.f), std::fflush(i2.f), std::fflush(i3.f), std::fflush(i4.f), std::fflush(i5.f);
-        cache.Release(plugin);
+        cache.Release(me);
         cache.ClearLocal();
         return true;
     }

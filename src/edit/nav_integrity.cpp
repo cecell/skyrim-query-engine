@@ -12,13 +12,21 @@ namespace skqe::edit::navint {
 
 namespace {
 
-constexpr size_t kMaxPerRule = 2000;  // findings per rule and call; the rest are counted in one closing issue
+constexpr size_t kMaxPerRule = 2000;  // findings listed per rule and call; the rest are counted in one closing issue (omitted)
 
-// Collects issues with a cap per rule.
+const char* const kAllRules[] = {kDownfacing, kOppositeNormals, kLinkNoBack, kLinkVerticesDiffer, kShouldBeLinked, kBadEdgeLinkIndex, kSameTarget, kDoorLinkTriangle,
+                                 kDoorTriFlag, kCoincidentTight, kCoincidentLoose, kCollinearOverlap, kDuplicateVertex, kFolded, kPlanFlat, kHugeVertex};
+
+// Lists issues up to a cap per rule and counts every one: the closing issue holds the number not listed. A mirror (the same
+// finding seen from the other triangle) is listed while its own count is under the cap and never counts toward the rule's total.
 struct Sink {
     std::vector<Issue>* out;
-    std::map<std::string, size_t> count;
+    std::map<std::string, size_t> count, mirrors;
     void Add(Issue i) {
+        if (i.mirror) {
+            if (++mirrors[i.rule] <= kMaxPerRule) out->push_back(std::move(i));
+            return;
+        }
         const size_t c = ++count[i.rule];
         if (c <= kMaxPerRule) out->push_back(std::move(i));
     }
@@ -26,9 +34,9 @@ struct Sink {
         for (const auto& [rule, c] : count) {
             if (c <= kMaxPerRule) continue;
             Issue i;
-            for (const char* r : {kDownfacing, kOppositeNormals, kLinkNoBack, kLinkVerticesDiffer, kShouldBeLinked, kBadEdgeLinkIndex, kSameTarget, kDoorLinkTriangle,
-                                  kDoorTriFlag, kCoincidentTight, kCoincidentLoose, kCollinearOverlap, kDuplicateVertex, kFolded, kPlanFlat})
+            for (const char* r : kAllRules)
                 if (rule == r) i.rule = r;
+            i.omitted = c - kMaxPerRule;
             i.what = std::to_string(c - kMaxPerRule) + " more like these were not listed";
             out->push_back(std::move(i));
         }
@@ -40,7 +48,8 @@ double Dist(const V3& a, const V3& b) {
     return std::sqrt(dx * dx + dy * dy + dz * dz);
 }
 
-bool Finite(const V3& v) { return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z); }
+// A usable coordinate: finite and inside the sane bound.
+bool Finite(const V3& v) { return SaneV(v); }
 
 // One open edge, with the vertices it runs between.
 struct OpenEdge {
@@ -206,7 +215,11 @@ bool PlaneZ(const V3& a, const V3& b, const V3& c, double x, double y, double* z
 
 namespace {
 constexpr double kGridCell = 128.0;
-int64_t CellOf(double v) { return static_cast<int64_t>(std::floor(v / kGridCell)); }
+int64_t CellOf(double v) {
+    v = std::min(std::max(v, -kSaneBound), kSaneBound);  // no value can overflow the conversion
+    return static_cast<int64_t>(std::floor(v / kGridCell));
+}
+double CellSpan(double lo, double hi) { return (std::min(std::max(hi, -kSaneBound), kSaneBound) - std::min(std::max(lo, -kSaneBound), kSaneBound)) / kGridCell + 1; }
 }  // namespace
 
 TriGrid::TriGrid(const Nav& n, bool skipFlag20) : n_(n) {
@@ -225,20 +238,20 @@ void TriGrid::Add(uint32_t t, bool skipFlag20) {
     bool fin = true;
     for (int k = 0; k < 3; ++k) {
         const V3& v = n.verts[tr.v[k]];
-        fin = fin && std::isfinite(v.x) && std::isfinite(v.y);
+        fin = fin && v.x >= -kSaneBound && v.x <= kSaneBound && v.y >= -kSaneBound && v.y <= kSaneBound;
         lox = std::min<double>(lox, v.x), hix = std::max<double>(hix, v.x), loy = std::min<double>(loy, v.y), hiy = std::max<double>(hiy, v.y);
     }
     if (!fin) return;
     const int64_t x0 = CellOf(lox), x1 = CellOf(hix), y0 = CellOf(loy), y1 = CellOf(hiy);
-    if ((x1 - x0 + 1) * (y1 - y0 + 1) > 1000000) return;  // absurd coordinates
+    if (CellSpan(lox, hix) * CellSpan(loy, hiy) > 1000000.0) return;  // a triangle that covers a million grid cells is not a navmesh triangle
     for (int64_t cx = x0; cx <= x1; ++cx)
         for (int64_t cy = y0; cy <= y1; ++cy) cells_[Key(cx, cy)].push_back(t);
 }
 
 void TriGrid::NearBox(double x0, double y0, double x1, double y1, std::vector<uint32_t>* out) const {
     const size_t start = out->size();
+    if (!(CellSpan(x0, x1) * CellSpan(y0, y1) <= 1000000.0)) return;  // also false for NaN
     const int64_t cx0 = CellOf(x0), cx1 = CellOf(x1), cy0 = CellOf(y0), cy1 = CellOf(y1);
-    if ((cx1 - cx0 + 1) * (cy1 - cy0 + 1) > 1000000) return;
     for (int64_t cx = cx0; cx <= cx1; ++cx)
         for (int64_t cy = cy0; cy <= cy1; ++cy) {
             auto it = cells_.find(Key(cx, cy));
@@ -350,12 +363,15 @@ void CheckMesh(const Nav& n, std::vector<Issue>* out) {
                         for (int t = 0; t < 3; ++t) {
                             if (t == s || tb.v[t] != a) continue;
                             if (t != (s + 1) % 3) {
-                                const std::array<int64_t, 5> key{0, static_cast<int64_t>(A), 0, static_cast<int64_t>(B), 0};
+                                const std::array<int64_t, 5> key{0, static_cast<int64_t>(A), i, static_cast<int64_t>(B), 0};
                                 if (!seen.count(key)) {
                                     Issue is;
                                     is.rule = kOppositeNormals;
-                                    is.tri = static_cast<int64_t>(A), is.tri2 = B;
-                                    is.mirror = seen.count({0, static_cast<int64_t>(B), 0, static_cast<int64_t>(A), 0}) != 0;
+                                    is.tri = static_cast<int64_t>(A), is.edge = i, is.tri2 = B;
+                                    // The same pair seen from B (any edge of B) before: a mirror.
+                                    bool mirror = false;
+                                    for (int k = 0; k < 3 && !mirror; ++k) mirror = seen.count({0, static_cast<int64_t>(B), k, static_cast<int64_t>(A), 0}) != 0;
+                                    is.mirror = mirror;
                                     seen.insert(key);
                                     is.what = "triangles " + std::to_string(A) + " and " + std::to_string(B) + " share vertices " + std::to_string(a) + " and " + std::to_string(b) +
                                               " in the same direction (inconsistent winding)";
@@ -430,6 +446,16 @@ void CheckMesh(const Nav& n, std::vector<Issue>* out) {
     }
 
     // --- vertices ------------------------------------------------------------------------------------------------------
+    for (size_t v = 0; v < n.verts.size(); ++v) {
+        const V3& p = n.verts[v];
+        if (std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z) && !SaneV(p)) {
+            Issue is;
+            is.rule = kHugeVertex;
+            is.edge = static_cast<int64_t>(v);
+            is.what = "vertex " + std::to_string(v) + " " + Pt(p) + " lies beyond +-1e7 units: it is left out of the position tests";
+            sink.Add(std::move(is));
+        }
+    }
     {
         std::unordered_map<int64_t, std::vector<uint32_t>> grid;
         auto key = [](int64_t x, int64_t y, int64_t z) { return (x * 73856093) ^ (y * 19349663) ^ (z * 83492791); };
@@ -473,6 +499,8 @@ void CheckMesh(const Nav& n, std::vector<Issue>* out) {
         for (size_t t = 0; t < nt; ++t) {
             if (!UsableTri(n, t)) continue;
             const Tri& tr = n.tris[t];
+            if (tr.v[0] == tr.v[1] || tr.v[1] == tr.v[2] || tr.v[0] == tr.v[2]) continue;  // a repeated index is C-NAVM-013's
+            if (!Finite(n.verts[tr.v[0]]) || !Finite(n.verts[tr.v[1]]) || !Finite(n.verts[tr.v[2]])) continue;
             for (int e = 0; e < 3; ++e) {
                 uint16_t a = tr.v[e], b = tr.v[(e + 1) % 3];
                 if (a == b) continue;
@@ -487,6 +515,7 @@ void CheckMesh(const Nav& n, std::vector<Issue>* out) {
         for (const auto& [vp, list] : byEdge) {
             for (size_t x = 0; x < list.size(); ++x)
                 for (size_t y = x + 1; y < list.size(); ++y) {
+                    if (list[x].first == list[y].first) continue;  // never a triangle against itself
                     const Tri &ta = n.tris[list[x].first], &tb = n.tris[list[y].first];
                     uint16_t ca = 0, cb = 0;
                     for (int k = 0; k < 3; ++k) {

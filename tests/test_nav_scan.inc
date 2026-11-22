@@ -116,7 +116,9 @@ void TestScanInfoMap() {
     p = Pair();
     p.nc.edge = {};
     CHECK(Rule(p.File(), "C-NAVM-031") == 1);
-    p.nc.pref = {0x801};  // the preferred list counts as listed
+    p.nc.pref = {0x801};  // the model: the portal list the checks walk is the edge list; the preferred list is never read
+    CHECK(Rule(p.File(), "C-NAVM-031") == 1);
+    p.nc.edge = {0x801};
     CHECK(Rule(p.File(), "C-NAVM-031") == 0);
     // Door links: in the navmesh and not the info entry, and the other way.
     p = Pair();
@@ -296,6 +298,200 @@ void TestScanDeletedTwice() {
     CHECK(Rule(Plain(1, Navi({}, true)), "C-NAVM-034") == 0);
 }
 
+
+// --- review fixes ------------------------------------------------------------------------------------------------------
+
+Mesh Quad(float x0, float y0, float x1, float y1, float z) {
+    Mesh m;
+    m.world = kWorldId, m.gx = 0, m.gy = 0;
+    m.verts = {{x0, y0, z}, {x1, y0, z}, {x1, y1, z}, {x0, y1, z}};
+    m.tris = {{{0, 1, 2}, {kNone, kNone, 1}, 0}, {{0, 2, 3}, {0, kNone, kNone}, 0}};
+    Regrid(m);
+    return m;
+}
+
+std::map<std::string, uint64_t> ReportOf(const wchar_t* name, const Bytes& file) {
+    Sky sky(name);
+    WriteBytes(sky.dir / L"Skyrim.esm", file);
+    navscan::NavCache cache(g_catalog, {sky.dir.wstring()});
+    navreport::Config cfg;
+    cfg.outDir = (sky.dir / L"out").wstring();
+    cfg.rules = false;
+    navreport::Report rep(cache, cfg);
+    std::string why;
+    CHECK(rep.ok() && rep.AddPlugin((sky.dir / L"Skyrim.esm").wstring(), &why));
+    return rep.totals();
+}
+
+uint64_t Tot(const std::map<std::string, uint64_t>& t, const char* k) {
+    auto it = t.find(k);
+    return it == t.end() ? 0 : it->second;
+}
+
+void TestScanPathIdentity() {
+    // Two files of one name in two folders: each is read from its own path, never swapped for the one a master lookup cached.
+    Sky sky(L"navscan_ident");
+    const std::filesystem::path dd = sky.dir / L"data", od = sky.dir / L"other";
+    std::filesystem::create_directories(dd);
+    std::filesystem::create_directories(od);
+    WriteBytes(dd / L"M.esm", Plain(1, Wrld({CellDef{0x100, 0, 0, {{0x800, CMesh()}}, {}, {}}})));
+    WriteBytes(od / L"M.esm", Plain(1, Wrld({CellDef{0x100, 0, 0, {{0x800, CMesh()}, {0x802, CMesh()}, {0x803, CMesh()}}, {}, {}}})));
+    WriteBytes(dd / L"X.esp", Plain(0, Bytes{}, {"M.esm"}));
+    WriteBytes(od / L"Y.esp", Plain(0, Bytes{}, {"M.esm"}));
+    navscan::NavCache cache(g_catalog, {dd.wstring()});
+    navreport::Config cfg;
+    cfg.outDir = (sky.dir / L"out").wstring();
+    cfg.rules = false;
+    navreport::Report rep(cache, cfg);
+    std::string why;
+    CHECK(rep.AddPlugin((dd / L"X.esp").wstring(), &why));  // pulls data\M.esm in as a master
+    CHECK(rep.AddPlugin((od / L"M.esm").wstring(), &why));  // the listed one is other\M.esm: 3 navmeshes, not data\M.esm's 1
+    CHECK(Tot(rep.totals(), "own.navmeshes") == 3);
+    // A plugin whose master name exists as two different files (the fixed folder and its own folder) is reported, not judged.
+    CHECK(rep.AddPlugin((od / L"Y.esp").wstring(), &why));
+    CHECK(Tot(rep.totals(), "plugins_ambiguous") == 1 && Tot(rep.totals(), "own.navmeshes") == 3);
+    // Two list entries of one name: the world is ambiguous and says so.
+    navscan::NavCache c2(g_catalog, {});
+    auto* a = c2.Open((dd / L"M.esm").wstring(), &why);
+    auto* b = c2.Open((od / L"M.esm").wstring(), &why);
+    CHECK(a && b && a != b);
+    navscan::NavWorld w(c2, {a, b});
+    CHECK(!w.ambiguity().empty());
+}
+
+void TestScanDeletedCellKeepsGrid() {
+    // The plugin holds a deleted copy of cell E (no grid in it): E is still at (1, 0), from the master's copy.
+    Sky sky(L"navscan_delcell");
+    Pair p;
+    WriteBytes(sky.dir / L"Skyrim.esm", p.File());
+    Mesh c = CMesh();
+    Portal(&c, &p.e);
+    CellDef cc{0x100, 0, 0, {{0x800, c}}, {}, {}};
+    Bytes wrld = Group(Label("WRLD"), 0, Join({Rec("WRLD", 0, kWorldId, Bytes{}), Group(kWorldId, 1, Group(0, 4, Group(0, 5, Join({navfin_tests::ExtCell(cc), Rec("CELL", 0x20, 0x101, Bytes{})}))))}));
+    WriteBytes(sky.dir / L"Mod.esp", Plain(0, wrld, {"Skyrim.esm"}));
+    navscan::NavCache cache(g_catalog, {sky.dir.wstring()});
+    std::string why;
+    auto chain = cache.Chain(cache.Open((sky.dir / L"Mod.esp").wstring(), &why), nullptr);
+    navscan::NavWorld w(cache, chain);
+    int gx = -9, gy = -9;
+    CHECK(w.CellGrid("skyrim.esm:000101", &gx, &gy) && gx == 1 && gy == 0);
+    CHECK(w.CellText("skyrim.esm:000101").find("grid 1,0") != std::string::npos);
+    const auto* ref = w.Ref("skyrim.esm:000801");
+    CHECK(ref && ref->gridKnown && ref->gx == 1);
+    navreport::Config cfg;
+    cfg.outDir = (sky.dir / L"out").wstring();
+    cfg.rules = false;
+    navreport::Report rep(cache, cfg);
+    CHECK(rep.AddPlugin((sky.dir / L"Mod.esp").wstring(), &why));
+    CHECK(Tot(rep.totals(), "i2.adjoining_orth") == 1 && Tot(rep.totals(), "i2.same_cell") == 0 && Tot(rep.totals(), "i2.unknown_position") == 0);
+}
+
+void TestScanScratchCell() {
+    // A navmesh with flag 0x80000000 is filed under the scratch cell: its portal into Tamriel is in a different worldspace; at triangle 0, edge 1.
+    Pair p;
+    CellDef cc{0x100, 0, 0, {}, Rec("NAVM", 0x80000000, 0x800, Sub("NVNM", Nvnm(p.c))), {}};
+    CellDef ce{0x101, 1, 0, {{0x801, p.e}}, {}, {}};
+    Bytes f = Plain(1, Join({Navi({Nvmi(p.nc, p.c), Nvmi(p.ne, p.e)}), Wrld({cc, ce})}));
+    CheckReport r = validation_tests::Validate(f, {"C-NAVM-028"}, "Skyrim.esm");
+    // Both directions: C (filed under the scratch cell) to E, and E to C (the target is filed there too).
+    CHECK(CountCode(r, "C-NAVM-028") == 2);
+    bool fromC = false, fromE = false;
+    for (const auto& x : r.findings) {
+        fromC = fromC || (x.code == "C-NAVM-028" && x.form == "Skyrim.esm:000800" && x.value == "triangle 0 edge 1");
+        fromE = fromE || (x.code == "C-NAVM-028" && x.form == "Skyrim.esm:000801" && x.value == "triangle 0 edge 0");
+    }
+    CHECK(fromC && fromE);
+    // A target filed there too: a portal from Tamriel to it is judged the same way.
+    Pair q;
+    CellDef c2{0x100, 0, 0, {{0x800, q.c}}, {}, {}};
+    CellDef e2{0x101, 1, 0, {}, Rec("NAVM", 0x80000000, 0x801, Sub("NVNM", Nvnm(q.e))), {}};
+    Bytes g = Plain(1, Join({Navi({Nvmi(q.nc, q.c), Nvmi(q.ne, q.e)}), Wrld({c2, e2})}));
+    CHECK(CountCode(validation_tests::Validate(g, {"C-NAVM-028"}, "Skyrim.esm"), "C-NAVM-028") >= 1);
+}
+
+void TestScanSaveFlipInWorld() {
+    // A clockwise triangle that is index-consistent with its neighbour: only the downfacing line at load; after the save turn, the link lines too.
+    Sky sky(L"navscan_flip");
+    Mesh cw = CMesh();
+    cw.verts[3] = {4096, 1500, 0};
+    WriteBytes(sky.dir / L"Skyrim.esm", Plain(1, Wrld({CellDef{0x100, 0, 0, {{0x800, cw}}, {}, {}}})));
+    navscan::NavCache cache(g_catalog, {sky.dir.wstring()});
+    std::string why;
+    auto* l = cache.Get("Skyrim.esm", &why);
+    navscan::NavWorld w(cache, {l});
+    auto count = [&](bool flip, const char* rule) {
+        navscan::Options o;
+        o.keepMirrors = true;
+        o.simulateSaveFlip = flip;
+        o.enabled = [](const std::string& id) { return id == "C-NAVM-018" || id == "C-NAVM-019" || id == "C-NAVM-021" || id == "C-NAVM-022"; };
+        std::vector<navscan::Finding> out;
+        w.CheckMember(0, o, &out);
+        size_t n = 0;
+        for (const auto& f : out) n += f.rule == rule;
+        return n;
+    };
+    CHECK(count(false, "C-NAVM-018") == 1 && count(false, "C-NAVM-019") + count(false, "C-NAVM-021") + count(false, "C-NAVM-022") == 0);
+    CHECK(count(true, "C-NAVM-018") == 1 && count(true, "C-NAVM-019") + count(true, "C-NAVM-021") + count(true, "C-NAVM-022") > 0);
+}
+
+void TestScanLeftOutEntries() {
+    // An info entry the map leaves out (flag 0x08) is judged for nothing: no door list difference, no 031.
+    Pair p;
+    p.c.doors = {{0, 3834344435u, 0x00000A00}};
+    p.nc.flags = 0x08;
+    CHECK(Rule(p.File(), "C-NAVM-039") == 0 && Rule(p.File(), "C-NAVM-031") == 0 && Rule(p.File(), "C-NAVM-040") == 0);
+    p.nc.flags = 0;
+    CHECK(Rule(p.File(), "C-NAVM-039") == 1);
+}
+
+void TestScanReportClasses() {
+    // Items 1 and 2: the classes of target cells. C (0, 0) with portals and info connections to (1, 1), (3, 0) and (1, 0).
+    Mesh c = CMesh();
+    Mesh d = Quad(4096 + 100, 4096 + 100, 4096 + 900, 4096 + 900, 0), f = Quad(3 * 4096 + 100, 100, 3 * 4096 + 900, 900, 0), g = EMesh();
+    d.gx = 1, d.gy = 1, f.gx = 3, f.gy = 0, g.gx = 1, g.gy = 0;
+    c.links = {{0, 0x802, 0}, {0, 0x803, 0}, {0, 0x804, 0}};
+    CellDef cc{0x100, 0, 0, {{0x800, c}}, {}, {}}, cd{0x102, 1, 1, {{0x802, d}}, {}, {}}, cf{0x103, 3, 0, {{0x803, f}}, {}, {}}, cg{0x101, 1, 0, {{0x804, g}}, {}, {}};
+    Bytes file = Plain(1, Join({Navi({Nvmi(NviSpec{0x800, 0, {0x802, 0x803, 0x804}}, c), Nvmi(NviSpec{0x802}, d), Nvmi(NviSpec{0x803}, f), Nvmi(NviSpec{0x804}, g)}), Wrld({cc, cd, cf, cg})}));
+    const auto t = ReportOf(L"navreport_classes", file);
+    CHECK(Tot(t, "i1.diagonal") == 1 && Tot(t, "i1.dist2plus") == 1 && Tot(t, "i1.adjoining_orth") == 1 && Tot(t, "i1.entries_with_nonadjoining") == 1);
+    CHECK(Tot(t, "i2.diagonal") == 1 && Tot(t, "i2.dist2plus") == 1 && Tot(t, "i2.adjoining_orth") == 1 && Tot(t, "i2.navmeshes_with_nonadjoining") == 1);
+}
+
+void TestScanOverlapClasses() {
+    auto classes = [&](const wchar_t* name, const Mesh& b) {
+        return ReportOf(name, Plain(1, Wrld({CellDef{0x100, 0, 0, {{0x800, Quad(3000, 1000, 4000, 2000, 0)}, {0x801, b}}, {}, {}}})));
+    };
+    CHECK(Tot(classes(L"ov_exact", Quad(3000, 1000, 4000, 2000, 0)), "i5.nav_pair.exact_copy") == 1);
+    CHECK(Tot(classes(L"ov_near", Quad(3000, 1000, 4000, 2000, 1)), "i5.nav_pair.near_duplicate") == 1);
+    CHECK(Tot(classes(L"ov_part", Quad(2500, 1000, 3500, 2000, 0)), "i5.nav_pair.partial_overlap") == 1);
+    CHECK(Tot(classes(L"ov_stack", Quad(3000, 1000, 4000, 2000, 100)), "i5.nav_pair.stacked_layer") == 1);
+    CHECK(Tot(classes(L"ov_touch", Quad(3000, 2000, 4000, 3000, 0)), "i5.nav_pair.touching") == 1);
+    // Strips crossing like a plus sign: no vertex of either over the other, and still a partial overlap.
+    const auto cross = classes(L"ov_cross", Quad(3400, 1000, 3600, 2000, 0));
+    // (the first mesh is the horizontal one in the helper: make the crossing pair directly)
+    const auto plus = ReportOf(L"ov_plus", Plain(1, Wrld({CellDef{0x100, 0, 0, {{0x800, Quad(3000, 1400, 4000, 1600, 0)}, {0x801, Quad(3400, 1000, 3600, 2000, 0)}}, {}, {}}})));
+    CHECK(Tot(plus, "i5.nav_pairs_flagged") == 1 && Tot(plus, "i5.nav_pair.partial_overlap") == 1);
+    (void)cross;
+    // Neighbours at a height step above 64 that only share a border are touching, not stacked.
+    CHECK(Tot(classes(L"ov_step", Quad(3000, 2000, 4000, 3000, 200)), "i5.nav_pair.stacked_layer") == 0);
+}
+
+void TestScanCapKeepsCounts() {
+    // 2,502 vertices at one place in one navmesh: the findings file lists at most --cap rows but the counter is exact.
+    Mesh m = Quad(3000, 1000, 4000, 2000, 0);
+    for (int i = 0; i < 2501; ++i) m.verts.push_back({3000, 1000, 0});
+    Sky sky(L"navreport_cap");
+    WriteBytes(sky.dir / L"Skyrim.esm", Plain(1, Wrld({CellDef{0x100, 0, 0, {{0x800, m}}, {}, {}}})));
+    navscan::NavCache cache(g_catalog, {sky.dir.wstring()});
+    navreport::Config cfg;
+    cfg.outDir = (sky.dir / L"out").wstring();
+    cfg.findingCap = 10;
+    navreport::Report rep(cache, cfg);
+    std::string why;
+    CHECK(rep.AddPlugin((sky.dir / L"Skyrim.esm").wstring(), &why));
+    CHECK(Tot(rep.totals(), "rule.C-NAVM-045") == 2501);
+}
+
 void RunNavScanTests() {
     TestScanPortals();
     TestScanInfoMap();
@@ -304,6 +500,14 @@ void RunNavScanTests() {
     TestScanTwoMasters();
     TestScanDeletedTwice();
     TestReportTables();
+    TestScanPathIdentity();
+    TestScanDeletedCellKeepsGrid();
+    TestScanScratchCell();
+    TestScanSaveFlipInWorld();
+    TestScanLeftOutEntries();
+    TestScanReportClasses();
+    TestScanOverlapClasses();
+    TestScanCapKeepsCounts();
 }
 
 }  // namespace navscan_tests

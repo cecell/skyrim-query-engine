@@ -26,6 +26,7 @@ struct Issue {
     int64_t tri = -1, edge = -1;    // the triangle and its edge
     int64_t tri2 = -1, edge2 = -1;  // the other triangle and edge of a pair
     std::string what;
+    uint64_t omitted = 0;  // a closing issue only: how many more findings of its rule were not listed (the cap lists, the counts stay exact)
     bool mirror = false;  // the same finding as an earlier issue seen from the other triangle (a log prints both)
 };
 
@@ -44,6 +45,14 @@ inline constexpr const char* kCollinearOverlap = "C-NAVM-044";
 inline constexpr const char* kDuplicateVertex = "C-NAVM-045";
 inline constexpr const char* kFolded = "C-NAVM-046";
 inline constexpr const char* kPlanFlat = "C-NAVM-047";
+inline constexpr const char* kHugeVertex = "C-NAVM-048";
+
+// Coordinates beyond this are not a place in any world (a cell is 4096 units; the largest worlds are a few hundred thousand): a vertex
+// outside it is reported (C-NAVM-048) and left out of every grid and area test.
+constexpr double kSaneBound = 1.0e7;
+inline bool SaneV(const V3& v) {
+    return v.x >= -kSaneBound && v.x <= kSaneBound && v.y >= -kSaneBound && v.y <= kSaneBound && v.z >= -kSaneBound && v.z <= kSaneBound;  // false for NaN too
+}
 
 constexpr double kTightTol = 0.01;  // positions that count as one point
 constexpr double kLooseTol = 1.0;   // positions that are almost one point

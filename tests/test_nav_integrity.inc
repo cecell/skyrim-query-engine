@@ -325,6 +325,118 @@ void TestNavIntOverlap() {
     CHECK(ni::BoxXY(a, all, &x0, &y0, &x1, &y1) && x0 == 0 && y0 == 0 && x1 == 100 && y1 == 100);
 }
 
+// The exact indices a finding carries (the Creation Kit comparison keys on them), mirror or not.
+bool Has(const Nav& n, const char* rule, bool mirror, int64_t tri, int64_t edge, int64_t tri2, int64_t edge2) {
+    std::vector<ni::Issue> out;
+    ni::CheckMesh(n, &out);
+    for (const auto& i : out)
+        if (std::string(i.rule) == rule && i.mirror == mirror && i.tri == tri && i.edge == edge && i.tri2 == tri2 && i.edge2 == edge2) return true;
+    return false;
+}
+
+void TestNavIntTuples() {
+    // Same-direction diagonal: t0 runs v2 -> v0 (edge 2), t1 = (v0 v3 v2) runs it the same way as its edge 2.
+    Nav n = Square();
+    n.tris[1].v[1] = 3, n.tris[1].v[2] = 2;
+    CHECK(Has(n, ni::kOppositeNormals, false, 0, 2, 1, -1) && Has(n, ni::kOppositeNormals, true, 1, 2, 0, -1));
+    // Unlinked diagonal: t0 edge 2 and t1 edge 0, from both sides.
+    n = Square();
+    n.tris[0].slot[2] = 0xFFFF, n.tris[1].slot[0] = 0xFFFF;
+    CHECK(Has(n, ni::kShouldBeLinked, false, 0, 2, 1, 0) && Has(n, ni::kShouldBeLinked, true, 1, 0, 0, 2));
+    // One-way link: t1 edge 0 names t0, t0 does not name t1.
+    n = Square();
+    n.tris[0].slot[2] = 0xFFFF;
+    CHECK(Has(n, ni::kLinkNoBack, false, 1, 0, 0, -1));
+    // Linked across different vertex indices: t0 edge 2 with t1 edge 0, and the other way.
+    n = Square();
+    n.verts.push_back({0, 0, 0});
+    n.tris[1].v[0] = 4;
+    CHECK(Has(n, ni::kLinkVerticesDiffer, false, 0, 2, 1, 0) && Has(n, ni::kLinkVerticesDiffer, false, 1, 0, 0, 2));
+    // Clockwise t1 only: triangle 1, no edge.
+    n = Square();
+    n.tris[1].v[1] = 3, n.tris[1].v[2] = 2;
+    CHECK(Has(n, ni::kDownfacing, false, 1, -1, -1, -1));
+    // A portal edge that is not linked: the first triangle of the pair, the edge and the other's edge.
+    n = Square();
+    n.tris[0].word = 4, n.tris[0].slot[2] = 0;
+    n.links = {{0, 7, 3}};
+    CHECK(Has(n, ni::kShouldBeLinked, false, 0, 2, 1, 0));
+}
+
+void TestNavIntHugeCoordinates() {
+    // A vertex at x = -1e30 (and one at 1e30): reported, left out, and nothing loops or overflows.
+    Nav n = Square();
+    n.verts[0].x = -1e30f;
+    n.verts.push_back({1e30f, 5e29f, 0});
+    n.tris.push_back(T(4, 1, 2));
+    CHECK(Count(n, ni::kHugeVertex) == 2);
+    ni::TriGrid g(n);
+    CHECK(g.Find(50, 50) >= 0 || g.Find(50, 50) == -1);  // returns
+    std::vector<uint32_t> found;
+    g.NearBox(-1e30, -1e30, 1e30, 1e30, &found);
+    CHECK(found.empty());
+    const Nav sq = Square();
+    ni::TriGrid gs(sq);
+    const std::vector<uint32_t> all = {0, 1, 2};
+    const ni::Exact e = ni::ExactOverlap(n, all, sq, gs);
+    CHECK(e.planArea >= 0);
+    CHECK(ni::CentroidShare(n, sq) >= 0);
+    std::vector<ni::Issue> out;
+    ni::CheckBetween(n, sq, &out);
+    CHECK(Count(Square(), ni::kHugeVertex) == 0);
+}
+
+void TestNavIntCapIsListOnly() {
+    // 2,500 vertices at one place: 2,499 duplicates. The list holds 2,000, the closing row the other 499: nothing is lost from the count.
+    Nav n = Square();
+    for (int i = 0; i < 2499; ++i) n.verts.push_back({0, 0, 0});
+    std::vector<ni::Issue> out;
+    ni::CheckMesh(n, &out);
+    size_t listed = 0, omitted = 0;
+    for (const auto& i : out)
+        if (std::string(i.rule) == ni::kDuplicateVertex) {
+            if (i.omitted) omitted += i.omitted;
+            else ++listed;
+        }
+    CHECK(listed == 2000 && omitted == 499);
+}
+
+void TestNavIntRepeatedIndexNotFolded() {
+    // A triangle with a repeated index is C-NAVM-013's: no fold, no pairing with itself, and vertex 0 never stands in for its third corner.
+    Nav n;
+    n.verts = {{500, 500, 0}, {0, 0, 0}, {100, 0, 0}, {50, 50, 0}};
+    n.tris = {T(1, 2, 3), T(1, 2, 2), T(2, 2, 1)};
+    CHECK(Count(n, ni::kFolded) == 0);
+    n.tris = {T(1, 2, 3), T(1, 2, 0)};  // a real fold: both above the edge 1-2 (vertex 0 is far above)
+    CHECK(Count(n, ni::kFolded) == 1);
+}
+
+void TestNavIntPlanOverlap() {
+    // Two strips crossing like a plus sign: no vertex of either lies over the other, yet they overlap in a square.
+    Nav a, b;
+    a.verts = {{0, 40, 0}, {100, 40, 0}, {100, 60, 0}, {0, 60, 0}};
+    a.tris = {T(0, 1, 2), T(0, 2, 3)};
+    b.verts = {{40, 0, 0}, {60, 0, 0}, {60, 100, 0}, {40, 100, 0}};
+    b.tris = {T(0, 1, 2), T(0, 2, 3)};
+    const std::vector<uint32_t> all = {0, 1};
+    ni::TriGrid ga(a), gb(b);
+    CHECK(ni::ScreenVertices(a, all, b, gb).inXY == 0 && ni::ScreenVertices(b, all, a, ga).inXY == 0);
+    CHECK(ni::PlanOverlap(a, all, b, gb));
+    const ni::Exact e = ni::ExactOverlap(a, all, b, gb);
+    CHECK(std::fabs(e.xyArea - 400) < 1e-6);
+    // Neighbours that share an edge only touch.
+    Nav c;
+    c.verts = {{100, 40, 0}, {200, 40, 0}, {200, 60, 0}, {100, 60, 0}};
+    c.tris = {T(0, 1, 2), T(0, 2, 3)};
+    ni::TriGrid gc(c);
+    CHECK(!ni::PlanOverlap(a, all, c, gc));
+    // A tolerance, not a rounding grid: points 0.004 apart across a rounding boundary are the same.
+    Nav d = Square(), e2 = Square();
+    d.verts[0].x = 0.0049f;
+    e2.verts[0].x = 0.0051f;
+    CHECK(ni::SameVertexSet(d, {0, 1}, e2, {0, 1}));
+}
+
 void RunNavIntegrityTests() {
     TestNavIntClean();
     TestNavIntDownfacing();
@@ -342,6 +454,11 @@ void RunNavIntegrityTests() {
     TestNavIntBetween();
     TestNavIntGeometry();
     TestNavIntOverlap();
+    TestNavIntTuples();
+    TestNavIntHugeCoordinates();
+    TestNavIntCapIsListOnly();
+    TestNavIntRepeatedIndexNotFolded();
+    TestNavIntPlanOverlap();
 }
 
 }  // namespace navint_tests
