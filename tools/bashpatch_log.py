@@ -62,7 +62,7 @@ def parse(path):
             imp = IMPORTERS[sect]
             d = importers.setdefault(imp, {"sources": []})
             c = counts.setdefault(imp, {})
-            m = re.match(r"\* Modified (\S+) Records: (\d+)$", l)
+            m = re.match(r"\* Modified (.+?) Records: (\d+)$", l)
             if m:
                 c[m.group(1)] = int(m.group(2))
             elif sub and sub.startswith("Source Mods") and l.startswith("* "):
