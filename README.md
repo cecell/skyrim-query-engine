@@ -58,6 +58,7 @@ skqe export <plugin> [options]             chosen fields of chosen forms, as JSO
                                           several plugins, or every copy across a load order with the winner and
                                           what conflicts: `skqe help export`
 skqe diff   <copy> <copy>...               what differs between copies of a plugin, as JSON
+skqe bash-tags <input> [--out tags.csv]    Wrye Bash tags of plugins as a BashTags.csv
 skqe staging [--manager vortex|mo2]        where Vortex or MO2 keeps this game's mods
 skqe search <text> [--all]                 files by name in Data and its BSAs; --all adds staging
     --type WEAP[,ARMO...]                 only these record types
@@ -275,6 +276,30 @@ pending" callback and `Sync`) for the dbq console and other hosts. On a
 scratch load order, an edited plugin is reported 0.41 s after the write with a
 0.4 s quiet period and synced in 0.1 s; 3,000 files written over 2.3 s give one
 report 0.9 s after the last.
+
+## `skqe bash-tags`: Wrye Bash tags as a CSV
+
+```
+skqe bash-tags <plugin | list.txt | a.esp;b.esp> [--data <Data>] [--load-order plugins.txt] [--out tags.csv]
+               [--tags-compat analyzer] [--all-plugins] [--threads N]
+```
+
+Writes the Wrye Bash tags of plugins (`Names`, `Stats`, `Delev`, `C.Water` ...), worked out from their
+records, as a `BashTags.csv`: the columns `"Plugin","Bash Tags"`, one row per plugin that has tags, the
+tags in one quoted cell. It only reads. It is a thin wrapper over the tag engine of `skqeedit profile`
+(same code, same tag table `data/bash_tags.csv`, same writer), so `skqeedit profile --no-itm
+--bash-tags-csv` and this command write the same bytes.
+
+The input is a plugin, a `.txt` anywhere in plugins.txt layout (`*` = active, `#` comments; its active
+plugins are tagged, all of them with `--all-plugins`; its lines are plugin names found in the Data folder,
+or paths; it is also the load order unless `--load-order` is given), or a `;`-separated list of plugins
+(paths or names). The copy of a record a plugin overrides is the last one in the load order among its
+masters: `--load-order`, else the input `.txt`, else the game's own plugins.txt (5 vanilla masters,
+`Skyrim.ccc`, plugins.txt, as `build-db` reads it). Plugins of one name in different folders are fine by
+path; a name that the same input also lists by path as another file is refused as ambiguous. Data
+folders are never written (`--out` is refused in a game folder). `--tags-compat analyzer` uses the rules
+of the earlier analyzer (`data/bash_tags_analyzer.csv`) instead. `skqe bash-tags --help` has the details;
+`skqe --bash-tags ...` is the same command.
 
 ## `skqe staging`: where the mods are
 

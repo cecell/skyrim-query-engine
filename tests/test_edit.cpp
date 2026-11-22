@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "edit/persistence.h"
+#include "bash_tags_run.h"
 #include "profile.h"
 #include "edit/check.h"
 #include "edit/cycles.h"

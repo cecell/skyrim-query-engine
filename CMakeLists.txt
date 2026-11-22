@@ -60,6 +60,7 @@ add_library(skqe STATIC
     src/record_diff.cpp
     src/bash_tags.cpp
     src/profile.cpp
+    src/bash_tags_run.cpp
     src/dbq.cpp)
 target_include_directories(skqe PUBLIC src)
 
@@ -117,6 +118,14 @@ add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/dbq_families.json
     COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_CURRENT_SOURCE_DIR}/data/dbq_families.json ${CMAKE_CURRENT_BINARY_DIR}/dbq_families.json
     DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/data/dbq_families.json)
 add_custom_target(skqe_dbq_families ALL DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/dbq_families.json)
+# skqe bash-tags' tag tables (and skqeedit profile's), next to the exes.
+foreach(f bash_tags.csv bash_tags_analyzer.csv)
+    add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${f}
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_CURRENT_SOURCE_DIR}/data/${f} ${CMAKE_CURRENT_BINARY_DIR}/${f}
+        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/data/${f})
+    list(APPEND SKQE_BASH_TAG_DATA ${CMAKE_CURRENT_BINARY_DIR}/${f})
+endforeach()
+add_custom_target(skqe_bash_tags ALL DEPENDS ${SKQE_BASH_TAG_DATA})
 # The lookup tables build-db loads (ut_*), next to the exe.
 add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/ut_reference.sql
     COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_CURRENT_SOURCE_DIR}/data/ut_reference.sql ${CMAKE_CURRENT_BINARY_DIR}/ut_reference.sql
@@ -276,7 +285,7 @@ if(SKQE_EDIT)
     target_compile_definitions(skqeedit PRIVATE SKQE_VERSION="${PROJECT_VERSION}")
     add_dependencies(skqeedit skqe_patterns)
     # skqeedit.exe also reads these next to itself.
-    foreach(f field_order.csv catalog_open.csv validation_rules.csv persistence_reasons.csv bash_tags.csv bash_tags_analyzer.csv)
+    foreach(f field_order.csv catalog_open.csv validation_rules.csv persistence_reasons.csv)
         add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${f}
             COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_CURRENT_SOURCE_DIR}/data/${f} ${CMAKE_CURRENT_BINARY_DIR}/${f}
             DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/data/${f})

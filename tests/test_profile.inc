@@ -1075,7 +1075,186 @@ void TestLastRound() {
     CHECK(BashTagsCsvRow(p).find("ForceAdd") == std::string::npos);
 }
 
+// ---- skqe bash-tags (src/bash_tags_run.h): the three input forms, the ambiguity refusal, and the CLI ----
+
+std::string RunSkqe(const std::wstring& args) {
+    wchar_t exe[MAX_PATH];
+    GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    std::filesystem::path p = std::filesystem::path(exe).parent_path() / L"skqe.exe";
+    if (!std::filesystem::exists(p)) return "<no skqe.exe>";
+    std::wstring cmd = L"\"\"" + p.wstring() + L"\" " + args + L" 2>nul\"";
+    FILE* f = _wpopen(cmd.c_str(), L"rb");
+    if (!f) return {};
+    std::string out;
+    char buf[4096];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) out.append(buf, n);
+    _pclose(f);
+    return out;
+}
+
+// What the profile engine gives for these files: the header and BashTagsCsvRow of each, the way skqeedit profile writes them.
+std::string ExpectedTagsCsv(const std::vector<std::filesystem::path>& files, const std::filesystem::path& data, bool analyzer) {
+    bt::Table t;
+    std::string err;
+    CHECK(analyzer ? t.LoadAnalyzerData(&err) : t.LoadData(&err));
+    t.SetUnorderedLists(true);
+    Options o;
+    o.dataDirs = {data.wstring()};
+    o.tags = &t;
+    o.itm = false;
+    Profiler prof(g_catalog, o);
+    std::string csv = BashTagsCsvHeader();
+    for (const auto& f : files) {
+        Profile p;
+        prof.Run(f.wstring(), &p, &err);
+        csv += BashTagsCsvRow(p);
+    }
+    return csv;
+}
+
+void TestBashTagsInputs() {
+    std::error_code ec;
+    auto dir = TestTemp() / L"bashtags_cmd";
+    std::filesystem::remove_all(dir, ec);
+    auto data = dir / L"Data";
+    std::filesystem::create_directories(data);
+    WriteBytes(data / L"M1.esm", M1Bytes());
+    WriteBytes(data / L"M2.esm", M2Bytes());
+    WriteBytes(data / L"P.esp", PBytes());
+    WriteText(dir / L"order.txt", "*M1.esm\r\n*M2.esm\r\n*P.esp\r\n");
+    const std::string want = ExpectedTagsCsv({data / L"P.esp"}, data, false);
+    const std::string wantPM2 = ExpectedTagsCsv({data / L"P.esp", data / L"M2.esm"}, data, false);
+    const std::string wantAll = ExpectedTagsCsv({data / L"M1.esm", data / L"P.esp", data / L"M2.esm"}, data, false);
+    CHECK(want.size() > BashTagsCsvHeader().size() && want.find("\"P.esp\",\"") != std::string::npos);
+    auto run = [&](const std::wstring& input, bool all = false, bool analyzer = false, unsigned threads = 1, const wchar_t* order = L"order.txt") {
+        BashTagsRun r;
+        r.input = input;
+        r.data = data.wstring();
+        r.loadOrderFile = order ? (dir / order).wstring() : L"";
+        r.allPlugins = all;
+        r.analyzer = analyzer;
+        r.threads = threads;
+        BashTagsResult res;
+        const bool ok = RunBashTags(g_catalog, r, &res);
+        return std::make_pair(ok, ok ? res.csv : res.error);
+    };
+    // 1. one plugin, by path and by name (a name is looked up in the Data folder).
+    CHECK(run((data / L"P.esp").wstring()) == std::make_pair(true, want));
+    CHECK(run(L"P.esp") == std::make_pair(true, want));
+    // 3. a ;-list: paths and names mixed, spaces around items, an empty item, the order kept; the plugin without tags has no row.
+    CHECK(run(L"M1.esm ; " + (data / L"P.esp").wstring() + L";;M2.esm") == std::make_pair(true, wantAll));
+    // 2. a .txt of names: comments, blank lines, CR LF, a BOM; only the starred plugins unless --all-plugins.
+    WriteText(dir / L"list.txt", "\xEF\xBB\xBF# plugins to tag\r\n\r\nM1.esm\r\n*P.esp\r\n  # another comment\r\n*M2.esm\r\n");
+    CHECK(run((dir / L"list.txt").wstring()) == std::make_pair(true, wantPM2));
+    {
+        BashTagsRun r;
+        r.input = (dir / L"list.txt").wstring();
+        r.data = data.wstring();
+        r.loadOrderFile = (dir / L"order.txt").wstring();
+        BashTagsResult res;
+        CHECK(RunBashTags(g_catalog, r, &res) && res.read == 2 && res.failed == 0);
+        r.allPlugins = true;
+        BashTagsResult all;
+        CHECK(RunBashTags(g_catalog, r, &all) && all.read == 3 && all.csv == wantAll);
+    }
+    // A .txt of paths, anywhere (not beside the Data folder), is the load order too when --load-order is not given.
+    {
+        auto elsewhere = dir / L"elsewhere";
+        std::filesystem::create_directories(elsewhere);
+        WriteText(elsewhere / L"paths.txt", "*" + (data / L"M1.esm").string() + "\r\n*" + (data / L"P.esp").string() + "\r\n");
+        CHECK(run((elsewhere / L"paths.txt").wstring(), false, false, 1, nullptr) == std::make_pair(true, want));
+        WriteText(elsewhere / L"names.txt", "*P.esp\r\n");
+        CHECK(run((elsewhere / L"names.txt").wstring(), false, false, 1, nullptr) == std::make_pair(true, want));
+    }
+    // The analyzer table, and threads change nothing but the table.
+    const std::string analyzer = ExpectedTagsCsv({data / L"P.esp"}, data, true);
+    CHECK(run(L"P.esp", false, true) == std::make_pair(true, analyzer));
+    CHECK(run(L"P.esp;M1.esm;M2.esm", false, false, 4) == std::make_pair(true, ExpectedTagsCsv({data / L"P.esp", data / L"M1.esm", data / L"M2.esm"}, data, false)));
+    // Same-named plugins in different folders are allowed by path: one row each.
+    auto other = dir / L"other";
+    std::filesystem::create_directories(other);
+    WriteBytes(other / L"P.esp", PBytes());
+    {
+        auto r = run((data / L"P.esp").wstring() + L";" + (other / L"P.esp").wstring());
+        CHECK(r.first && r.second == BashTagsCsvHeader() + want.substr(BashTagsCsvHeader().size()) + want.substr(BashTagsCsvHeader().size()));
+    }
+    // A name that the same input also lists by path as a different file is ambiguous: refused, nothing read.
+    auto third = dir / L"third";
+    std::filesystem::create_directories(third);
+    Bytes changed = PBytes();
+    changed.push_back(0);
+    WriteBytes(third / L"P.esp", changed);
+    {
+        auto r = run(L"P.esp;" + (third / L"P.esp").wstring());
+        CHECK(!r.first && r.second.find("ambiguous") != std::string::npos && r.second.find("P.esp") != std::string::npos);
+        // The same file by name and by path is no ambiguity, and is read once.
+        auto same = run(L"P.esp;" + (data / L"P.esp").wstring());
+        CHECK(same == std::make_pair(true, want));
+        // Both by path is fine.
+        CHECK(run((data / L"P.esp").wstring() + L";" + (third / L"P.esp").wstring()).first);
+    }
+    // Refusals: a missing file, a name not in Data, an empty or unreadable list, no input.
+    CHECK(!run((data / L"Nope.esp").wstring()).first);
+    CHECK(run(L"Nope.esp").second.find("not in the Data folder") != std::string::npos);
+    WriteText(dir / L"empty.txt", "# nothing\r\n*\r\n");
+    CHECK(!run((dir / L"empty.txt").wstring()).first);
+    CHECK(!run((dir / L"missing.txt").wstring()).first);
+    CHECK(!run(L"").first);
+    // A damaged plugin is reported, and the others are still read.
+    WriteBytes(data / L"Junk.esp", Bytes{1, 2, 3});
+    {
+        BashTagsRun r;
+        r.input = L"Junk.esp;P.esp";
+        r.data = data.wstring();
+        r.loadOrderFile = (dir / L"order.txt").wstring();
+        BashTagsResult res;
+        CHECK(RunBashTags(g_catalog, r, &res) && res.read == 1 && res.failed == 1 && res.csv == want && res.messages.size() == 1);
+    }
+}
+
+void TestBashTagsCli() {
+    auto dir = TestTemp() / L"bashtags_cmd";
+    auto data = dir / L"Data";
+    if (RunSkqe(L"help") == "<no skqe.exe>") {
+        printf("FAILED: skqe.exe not found next to the tests\n");
+        ++g_failed;
+        return;
+    }
+    const std::string want = ExpectedTagsCsv({data / L"P.esp"}, data, false);
+    const std::wstring common = L" --data " + Q(data) + L" --load-order " + Q(dir / L"order.txt");
+    CHECK(RunSkqe(L"bash-tags " + Q(data / L"P.esp") + common) == want);
+    CHECK(RunSkqe(L"--bash-tags " + Q(data / L"P.esp") + common) == want);
+    CHECK(RunSkqe(L"bash-tags \"P.esp;M1.esm\"" + common) == ExpectedTagsCsv({data / L"P.esp", data / L"M1.esm"}, data, false));
+    CHECK(RunSkqe(L"bash-tags " + Q(dir / L"list.txt") + common) == ExpectedTagsCsv({data / L"P.esp", data / L"M2.esm"}, data, false));
+    CHECK(RunSkqe(L"bash-tags " + Q(dir / L"list.txt") + common + L" --all-plugins --threads 2") ==
+          ExpectedTagsCsv({data / L"M1.esm", data / L"P.esp", data / L"M2.esm"}, data, false));
+    CHECK(RunSkqe(L"bash-tags P.esp" + common + L" --tags-compat analyzer") == ExpectedTagsCsv({data / L"P.esp"}, data, true));
+    // --out writes the same bytes and prints no CSV.
+    auto out = dir / L"cli_out.csv";
+    CHECK(RunSkqe(L"bash-tags P.esp" + common + L" --out " + Q(out)).empty());
+    {
+        std::ifstream f(out, std::ios::binary);
+        std::string got((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        CHECK(got == want);
+    }
+    // Help, and refused command lines print no CSV.
+    const std::string help = RunSkqe(L"bash-tags --help");
+    CHECK(help.find("--tags-compat") != std::string::npos && help.find("--all-plugins") != std::string::npos && help.find("a ;-separated list") != std::string::npos);
+    CHECK(RunSkqe(L"--bash-tags --help") == help && RunSkqe(L"help bash-tags") == help);
+    CHECK(RunSkqe(L"bash-tags").empty() && RunSkqe(L"bash-tags P.esp --bogus").empty() && RunSkqe(L"bash-tags P.esp --tags-compat other" + common).empty());
+    CHECK(RunSkqe(L"bash-tags \"P.esp;" + (dir / L"third" / L"P.esp").wstring() + L"\"" + common).empty());
+    // Nothing is written in a game folder.
+    auto game = dir / L"game";
+    std::filesystem::create_directories(game / L"Data");
+    WriteText(game / L"SkyrimSE.exe", "x");
+    RunSkqe(L"bash-tags P.esp" + common + L" --out " + Q(game / L"Data" / L"tags.csv"));
+    CHECK(!std::filesystem::exists(game / L"Data" / L"tags.csv"));
+}
+
 void RunProfileTests() {
+    TestBashTagsInputs();
+    TestBashTagsCli();
     if (_wgetenv(L"SKQE_TRACE")) printf("%s\n", "TestBashTagTable");
     TestBashTagTable();
     if (_wgetenv(L"SKQE_TRACE")) printf("%s\n", "TestBashTagModes");

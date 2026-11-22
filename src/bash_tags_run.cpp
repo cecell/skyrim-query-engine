@@ -1,0 +1,329 @@
+#include "bash_tags_run.h"
+
+#include <windows.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <mutex>
+#include <set>
+#include <thread>
+
+#include "bash_tags.h"
+#include "db_build.h"
+#include "profile.h"
+#include "staging_find.h"
+
+namespace skqe::profile {
+
+namespace fs = std::filesystem;
+
+namespace {
+
+std::wstring Widen(const std::string& s) {
+    if (s.empty()) return {};
+    for (UINT cp : {static_cast<UINT>(CP_UTF8), static_cast<UINT>(CP_ACP)}) {
+        const DWORD flags = cp == CP_UTF8 ? MB_ERR_INVALID_CHARS : 0;
+        const int n = MultiByteToWideChar(cp, flags, s.data(), static_cast<int>(s.size()), nullptr, 0);
+        if (n <= 0) continue;
+        std::wstring w(static_cast<size_t>(n), L'\0');
+        MultiByteToWideChar(cp, flags, s.data(), static_cast<int>(s.size()), w.data(), n);
+        return w;
+    }
+    return {};
+}
+
+std::string Narrow(const std::wstring& w) {
+    if (w.empty()) return {};
+    const int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
+    std::string s(static_cast<size_t>(n), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), s.data(), n, nullptr, nullptr);
+    return s;
+}
+
+std::wstring LowerW(std::wstring s) {
+    for (auto& c : s) c = static_cast<wchar_t>(towlower(c));
+    return s;
+}
+
+std::wstring Trim(const std::wstring& s) {
+    size_t a = 0, b = s.size();
+    while (a < b && iswspace(s[a])) ++a;
+    while (b > a && iswspace(s[b - 1])) --b;
+    return s.substr(a, b - a);
+}
+
+bool IsPathItem(const std::wstring& s) { return s.find_first_of(L"\\/:") != std::wstring::npos; }
+
+bool ExistsFile(const std::wstring& p) {
+    std::error_code ec;
+    return fs::is_regular_file(p, ec);
+}
+
+// The lines of a text file: a UTF-8 BOM skipped, CR LF dropped. False when it cannot be read.
+bool ReadAllLines(const std::wstring& path, std::vector<std::wstring>* lines) {
+    std::ifstream f(fs::path(path), std::ios::binary);
+    if (!f) return false;
+    std::string line;
+    bool first = true;
+    while (std::getline(f, line)) {
+        if (first && line.size() >= 3 && static_cast<uint8_t>(line[0]) == 0xEF && static_cast<uint8_t>(line[1]) == 0xBB &&
+            static_cast<uint8_t>(line[2]) == 0xBF)
+            line.erase(0, 3);
+        first = false;
+        while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+        lines->push_back(Widen(line));
+    }
+    return true;
+}
+
+struct Item {
+    std::wstring text;  // as written (without the star)
+    bool active = true;
+};
+
+// The plugin items of a plugins.txt layout file, in file order.
+bool ReadTxtItems(const std::wstring& path, std::vector<Item>* items, std::string* error) {
+    std::vector<std::wstring> lines;
+    if (!ReadAllLines(path, &lines)) {
+        *error = "cannot read " + Narrow(path);
+        return false;
+    }
+    for (auto l : lines) {
+        l = Trim(l);
+        if (l.empty() || l[0] == L'#') continue;
+        Item it;
+        if (l[0] == L'*') {
+            l = Trim(l.substr(1));
+            it.active = true;
+        } else {
+            it.active = false;
+        }
+        if (l.empty()) continue;
+        it.text = l;
+        items->push_back(it);
+    }
+    return true;
+}
+
+bool SameContent(const std::wstring& a, const std::wstring& b) {
+    std::error_code ec;
+    if (fs::equivalent(a, b, ec)) return true;
+    if (fs::file_size(a, ec) != fs::file_size(b, ec)) return false;
+    std::ifstream fa(fs::path(a), std::ios::binary), fb(fs::path(b), std::ios::binary);
+    static thread_local char x[65536], y[65536];
+    while (fa && fb) {
+        fa.read(x, sizeof(x));
+        fb.read(y, sizeof(y));
+        if (fa.gcount() != fb.gcount() || memcmp(x, y, static_cast<size_t>(fa.gcount())) != 0) return false;
+    }
+    return true;
+}
+
+}  // namespace
+
+bool ResolveBashTagsInput(const BashTagsRun& run, const std::wstring& data, std::vector<std::wstring>* files, std::wstring* txtLoadOrder,
+                          std::string* error) {
+    files->clear();
+    txtLoadOrder->clear();
+    const std::wstring input = Trim(run.input);
+    if (input.empty()) {
+        *error = "no input: a plugin, a plugins.txt layout .txt, or a ;-separated list of plugins";
+        return false;
+    }
+    std::vector<Item> items;
+    const bool list = input.find(L';') != std::wstring::npos;
+    const bool txt = !list && LowerW(fs::path(input).extension().wstring()) == L".txt";
+    if (list) {
+        size_t p = 0;
+        while (p <= input.size()) {
+            size_t s = input.find(L';', p);
+            if (s == std::wstring::npos) s = input.size();
+            const std::wstring t = Trim(input.substr(p, s - p));
+            if (!t.empty()) items.push_back({t, true});
+            p = s + 1;
+        }
+    } else if (txt) {
+        if (!ExistsFile(input)) {
+            *error = "cannot read " + Narrow(input);
+            return false;
+        }
+        if (!ReadTxtItems(input, &items, error)) return false;
+        if (!run.allPlugins) items.erase(std::remove_if(items.begin(), items.end(), [](const Item& i) { return !i.active; }), items.end());
+        *txtLoadOrder = input;
+    } else {
+        items.push_back({input, true});
+    }
+    if (items.empty()) {
+        *error = txt ? Narrow(input) + " lists no plugins" + (run.allPlugins ? "" : " (none is active; --all-plugins takes the unstarred ones too)")
+                     : "no plugin in the input";
+        return false;
+    }
+    // Paths as given; names in the Data folder.
+    std::vector<std::wstring> byPath, byName;
+    for (const auto& it : items) {
+        std::wstring file;
+        if (IsPathItem(it.text)) {
+            if (!ExistsFile(it.text)) {
+                *error = "no such plugin file: " + Narrow(it.text);
+                return false;
+            }
+            file = it.text;
+            byPath.push_back(file);
+        } else {
+            if (data.empty()) {
+                *error = "plugin name " + Narrow(it.text) + ": no Data folder to look in (use --data, or give a path)";
+                return false;
+            }
+            file = (fs::path(data) / it.text).wstring();
+            if (!ExistsFile(file)) {
+                *error = "plugin " + Narrow(it.text) + " is not in the Data folder " + Narrow(data) + " (give a path)";
+                return false;
+            }
+            byName.push_back(file);
+        }
+        files->push_back(file);
+    }
+    // A name that the same input also lists by path as another file is ambiguous.
+    for (const auto& n : byName)
+        for (const auto& p : byPath) {
+            if (LowerW(fs::path(n).filename().wstring()) != LowerW(fs::path(p).filename().wstring())) continue;
+            if (SameContent(n, p)) continue;
+            *error = "ambiguous: " + Narrow(fs::path(n).filename().wstring()) + " is named in the Data folder (" + Narrow(n) +
+                     ") and as another file by path (" + Narrow(p) + "); give a path for both";
+            return false;
+        }
+    // The same file twice is read once.
+    std::set<std::wstring> seen;
+    std::vector<std::wstring> unique;
+    for (const auto& f : *files) {
+        std::error_code ec;
+        std::wstring key = LowerW(fs::weakly_canonical(f, ec).wstring());
+        if (ec) key = LowerW(f);
+        if (seen.insert(key).second) unique.push_back(f);
+    }
+    *files = unique;
+    return true;
+}
+
+bool RunBashTags(const PatternCatalog& catalog, const BashTagsRun& run, BashTagsResult* result) {
+    const auto t0 = std::chrono::steady_clock::now();
+    std::wstring data = run.data;
+    bool dataKnown = !data.empty();
+    if (!dataKnown) {
+        std::string ignored;
+        if (ResolveDataFolder(L"", CurrentStagingEnv(), &data, &ignored) && !data.empty()) dataKnown = true;
+        else data.clear();
+    }
+    std::vector<std::wstring> files;
+    std::wstring txtOrder;
+    if (!ResolveBashTagsInput(run, data, &files, &txtOrder, &result->error)) return false;
+
+    bashtags::Table table;
+    std::string err;
+    if (!(run.analyzer ? table.LoadAnalyzerData(&err) : table.LoadData(&err))) {
+        result->error = err;
+        return false;
+    }
+    table.SetUnorderedLists(true);
+
+    Options opt;
+    opt.tags = &table;
+    opt.itm = false;
+    if (!dataKnown) data = fs::path(files[0]).parent_path().wstring();
+    opt.dataDirs = {data};
+
+    // The load order for the master resolution: --load-order, else the input .txt, else the game's own plugins.txt.
+    std::wstring orderFile = !run.loadOrderFile.empty() ? run.loadOrderFile : txtOrder;
+    if (orderFile.empty() && dataKnown) {
+        const StagingEnv env = CurrentStagingEnv();
+        const std::wstring own = env.localAppData + L"\\Skyrim Special Edition\\plugins.txt";
+        std::error_code ec;
+        if (!env.localAppData.empty() && fs::is_regular_file(own, ec)) orderFile = own;
+    }
+    if (!orderFile.empty()) {
+        BuildOptions bo;
+        bo.data = data;
+        bo.loadOrderFile = orderFile;
+        if (run.loadOrderFile.empty() && orderFile == txtOrder) {
+            // A .txt that lists paths: its load order is the file names (the base masters first), not looked up in the Data folder.
+            std::vector<Item> items;
+            if (!ReadTxtItems(orderFile, &items, &err)) {
+                result->error = err;
+                return false;
+            }
+            bool anyPath = false;
+            for (const auto& i : items) anyPath = anyPath || IsPathItem(i.text);
+            if (anyPath) {
+                bo.loadOrderFile.clear();
+                for (const char* n : {"Skyrim.esm", "Update.esm", "Dawnguard.esm", "HearthFires.esm", "Dragonborn.esm"}) bo.plugins.push_back(n);
+                for (const auto& i : items)
+                    if (i.active) bo.plugins.push_back(Narrow(fs::path(i.text).filename().wstring()));
+            }
+        }
+        err.clear();
+        const std::vector<std::string> ordered = LoadOrder(bo, nullptr, &err);
+        if (!err.empty()) {
+            result->error = err;
+            return false;
+        }
+        opt.loadOrder = ordered;
+    }
+    if (dataKnown) {
+        const fs::path guess = fs::path(data).parent_path() / L"Skyrim.ccc";
+        std::error_code ec;
+        if (fs::exists(guess, ec)) opt.cccPath = guess.wstring();
+    }
+
+    unsigned threads = run.threads ? run.threads : std::min(16u, std::max(1u, std::thread::hardware_concurrency()));
+    threads = std::max(1u, std::min<unsigned>(threads, static_cast<unsigned>(files.size())));
+    std::vector<std::string> rows(files.size()), problems(files.size());
+    std::vector<char> failed(files.size(), 0);
+    std::atomic<size_t> next{0};
+    std::mutex mu;
+    std::set<std::string> ambiguous;
+    auto work = [&]() {
+        Profiler profiler(catalog, opt);
+        for (size_t i; (i = next.fetch_add(1)) < files.size();) {
+            Profile p;
+            std::string e;
+            try {
+                if (profiler.Run(files[i], &p, &e)) {
+                    rows[i] = BashTagsCsvRow(p);
+                } else {
+                    failed[i] = 1;
+                    problems[i] = Narrow(files[i]) + ": " + e;
+                }
+            } catch (const std::exception& ex) {
+                failed[i] = 1;
+                problems[i] = Narrow(files[i]) + ": " + ex.what();
+            }
+        }
+        std::lock_guard<std::mutex> lock(mu);
+        for (const auto& a : profiler.TakeAmbiguous()) ambiguous.insert(a);
+    };
+    std::vector<std::thread> pool;
+    for (unsigned t = 1; t < threads; ++t) pool.emplace_back(work);
+    work();
+    for (auto& t : pool) t.join();
+
+    result->csv = BashTagsCsvHeader();
+    for (size_t i = 0; i < files.size(); ++i) {
+        result->csv += rows[i];
+        if (failed[i]) {
+            ++result->failed;
+            result->messages.push_back(problems[i]);
+        } else {
+            ++result->read;
+        }
+    }
+    for (const auto& a : ambiguous) result->messages.push_back("ambiguous master: " + a);
+    result->seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    return true;
+}
+
+}  // namespace skqe::profile

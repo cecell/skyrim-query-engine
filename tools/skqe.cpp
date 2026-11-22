@@ -15,6 +15,8 @@
 //   --patterns <file>             pattern catalog (default: see DATA FILES in the help)
 //   skqe build-db --out <db> --data <Data> [--load-order plugins.txt | --plugins a,b,..]
 //                                               a SQLite database of a whole load order
+//   skqe bash-tags <plugin | list.txt | a.esp;b.esp> [--data <Data>] [--load-order plugins.txt] [--out f.csv]
+//                                               Wrye Bash tags as a BashTags.csv (also: skqe --bash-tags ..)
 //   skqe staging [--data <Data>] [--manager vortex|mo2] [--json]   where Vortex or MO2 keeps the mods
 //   skqe search <text or wildcard> [--all] [--json]   files by name in Data and its BSAs, and staging with --all
 //   skqe build-assets --out <db> --data <Data> [--staging <root>|auto | --mo2 <instance> --profile <name>]
@@ -49,6 +51,7 @@
 
 #include "../src/asset_build.h"
 #include "../src/asset_search.h"
+#include "../src/bash_tags_run.h"
 #include "../src/db_build.h"
 #include "../src/db_watch.h"
 #include "../src/settings.h"
@@ -208,6 +211,7 @@ COMMANDS
                                   Only the plugins named are opened, never their masters.
   skqe diff   <copy> <copy>...     what differs between copies of a plugin (or
                                   --name X.esp --in <folder>: every copy of a name)
+  skqe bash-tags <input> [options] Wrye Bash tags of plugins, as a BashTags.csv
   skqe build-db [options]          a SQLite database of a whole load order
   skqe db add <module> --db x.db   add an optional module (navmesh, landscape...) later
   skqe db sync --db x.db           bring a database up to date in place (only what
@@ -729,6 +733,61 @@ Examples
   skqe diff --name X.esp --in D:\Mods\Staging --in D:\OtherMods --out x_diff.json
 )HELP";
 
+const char kHelpBashTags[] = R"HELP(skqe bash-tags <input> [--data <Data>] [--load-order <plugins.txt>] [--out <file.csv>] [options]
+skqe --bash-tags <input> ...     (the same)
+
+The Wrye Bash tags of plugins, computed from their records, as a BashTags.csv:
+the columns "Plugin","Bash Tags", one row per plugin that has tags, the tags in
+one quoted cell separated by ", ". It only reads. skqeedit profile
+--bash-tags-csv is the same engine and writes the same bytes; this command is a
+thin wrapper over it.
+
+<input> is one of
+  a plugin path            X.esp, X.esm or X.esl
+  a .txt file              any path, plugins.txt layout: * marks an active
+                           plugin, # starts a comment, blank lines and CR LF are
+                           fine. Its active plugins are tagged (every listed one
+                           with --all-plugins). Its lines are plugin names, found
+                           in the Data folder, or paths. The file is also the load
+                           order, unless --load-order is given.
+  a ;-separated list       a.esp;D:\Mods\B\b.esm;c.esl: each item a path or a name
+                           (a name is looked up in --data)
+
+An item with a \, / or : in it is a path; anything else is a name. Plugins of the
+same name in different folders are fine by path. A name is refused as ambiguous
+when the same input also lists another file of that name by path. A master found
+as two different files is reported on stderr (the first is used, and records
+whose copy to compare with might be in it are not tagged).
+
+Options
+  --data <folder>       the Data folder: for names, and for the masters of a plugin
+                        (after the plugin's own folder). Default: the saved one,
+                        else the installed game's, else the plugin's own folder.
+  --load-order <file>   plugins.txt, for picking the copy of a record a plugin
+                        overrides (the last in load order among its masters).
+                        Default: the input .txt, else the game's own plugins.txt
+                        (5 vanilla + Skyrim.ccc + plugins.txt, as build-db does it),
+                        else the masters' own list order. Needs the Data folder.
+  --out <file>          write the CSV there (default: the console). Refused in the
+                        game's folder or a Data folder.
+  --tags-compat analyzer
+                        the rules of the earlier analyzer (data/bash_tags_analyzer.csv)
+                        instead of Wrye Bash's meanings (data/bash_tags.csv, the
+                        default); a tag that is a substring of an earlier one is left
+                        out of the row, as that analyzer's writer does.
+  --all-plugins         with a .txt: every plugin it lists, active or not
+  --threads N           default: one per core, at most 16
+  --patterns <file>     pattern catalog (default: see DATA FILES in skqe help)
+
+Identical-to-master checking is off. Exit status: 0, or 1 when no plugin could
+be read, 2 for a refused command line.
+
+Examples
+  skqe bash-tags "D:\Mods\A\A.esp" --data "D:\Skyrim\Data"
+  skqe bash-tags "D:\Skyrim\Data\a.esp;b.esp" --data "D:\Skyrim\Data" --out tags.csv
+  skqe bash-tags mylist.txt --data "D:\Skyrim\Data" --load-order "%LOCALAPPDATA%\Skyrim Special Edition\plugins.txt" --tags-compat analyzer --out tags.csv
+)HELP";
+
 const char kHelpBuildDb[] = R"HELP(skqe build-db --out <file.db> --data <Data folder> [options]
 
 Builds one SQLite database of a whole load order, for any app or script to
@@ -1169,6 +1228,7 @@ int Usage() {
             "  skqe export --request <file|-> [--data <folder>] [--type T,..] [--fields F,..] [--csv|--json] [--out file]\n"
             "  skqe export --load-order <plugins.txt> --data <folder> [--form ID,..] [--form-file <file|->] [--type T,..] [--fields F,..] [--csv|--json] [--out file]\n"
             "  skqe diff <copy> <copy>.. | --name X.esp --in <folder>.. [--type T,..] [--form ID,..] [--fields F,..] [--summary] [--include-unknown] [--raw] [--out file]\n"
+            "  skqe bash-tags <plugin | list.txt | a.esp;b.esp> [--data <Data>] [--load-order plugins.txt] [--out f.csv] [--tags-compat analyzer] [--all-plugins] [--threads N]\n"
             "  skqe build-db --out <db> --data <Data> [--load-order plugins.txt | --plugins a,b,..] [--with m,..] [--skip e,..]\n"
             "  skqe db add <module>[,..] --db <db>\n"
             "  skqe build-assets --out <db> --data <Data> [--staging <root> | --mo2 <dir> --profile <p>]\n"
@@ -1179,6 +1239,7 @@ int Usage() {
 
 int Help(const std::string& topic) {
     const char* text = topic == "info" ? kHelpInfo : topic == "fields" ? kHelpFields : topic == "staging" ? kHelpStaging : topic == "search" ? kHelpSearch
+                     : topic == "bash-tags" || topic == "--bash-tags" ? kHelpBashTags
                      : topic == "export" ? kHelpExport : topic == "diff" ? kHelpDiff : topic == "build-db" ? kHelpBuildDb
                      : topic == "db" ? kHelpDb : topic == "build-assets" ? kHelpBuildAssets
                      : topic == "assets" ? kHelpAssetsSync
@@ -3282,6 +3343,78 @@ int DiffCommand(int argc, wchar_t** argv) {
     return status;
 }
 
+// True when the folder of a path is the game's folder (SkyrimSE.exe in it or above it), or a Data folder in one: skqe writes nothing there.
+bool InGameFolderPath(const std::wstring& path) {
+    std::error_code ec;
+    std::filesystem::path p = std::filesystem::absolute(path, ec).lexically_normal();
+    for (p = p.parent_path(); !p.empty() && p != p.root_path(); p = p.parent_path())
+        if (std::filesystem::exists(p / L"SkyrimSE.exe", ec) || std::filesystem::exists(p / L"SkyrimSELauncher.exe", ec)) return true;
+    return false;
+}
+
+// skqe bash-tags <input> [options]: the bash tag engine of the profile (src/profile.h) as a BashTags.csv. Read only.
+int BashTagsCommand(int argc, wchar_t** argv) {
+    profile::BashTagsRun run;
+    std::wstring out, patterns;
+    bool haveInput = false;
+    for (int i = 2; i < argc; ++i) {
+        const std::wstring a = argv[i];
+        const bool more = i + 1 < argc;
+        if (a == L"--data" && more) run.data = argv[++i];
+        else if (a == L"--load-order" && more) run.loadOrderFile = argv[++i];
+        else if (a == L"--out" && more) out = argv[++i];
+        else if (a == L"--patterns" && more) patterns = argv[++i];
+        else if (a == L"--threads" && more) run.threads = static_cast<unsigned>(std::max(0, _wtoi(argv[++i])));
+        else if (a == L"--all-plugins") run.allPlugins = true;
+        else if (a == L"--tags-compat" && more) {
+            const std::wstring v = argv[++i];
+            if (v != L"analyzer") {
+                fprintf(stderr, "bash-tags: --tags-compat takes `analyzer` (skqe bash-tags --help)\n");
+                return 2;
+            }
+            run.analyzer = true;
+        } else if (a.rfind(L"--", 0) == 0) {
+            fprintf(stderr, "bash-tags: unknown option %s (skqe bash-tags --help)\n", Utf8(a).c_str());
+            return 2;
+        } else if (!haveInput) {
+            run.input = a;
+            haveInput = true;
+        } else {
+            fprintf(stderr, "bash-tags: one input only; join plugins with ; (skqe bash-tags --help)\n");
+            return 2;
+        }
+    }
+    if (!haveInput) {
+        fprintf(stderr, "bash-tags: what to tag? A plugin, a .txt list or a;b (skqe bash-tags --help)\n");
+        return 2;
+    }
+    if (!out.empty() && InGameFolderPath(out)) {
+        fprintf(stderr, "bash-tags --out %s: refused: never writes into the game folder (beside SkyrimSE.exe) or a game Data folder\n", Utf8(out).c_str());
+        return 2;
+    }
+    PatternCatalog cat;
+    if (!LoadCatalog(patterns, &cat)) return 2;
+    profile::BashTagsResult res;
+    if (!profile::RunBashTags(cat, run, &res)) {
+        fprintf(stderr, "bash-tags: %s\n", res.error.c_str());
+        return 2;
+    }
+    for (const auto& m : res.messages) fprintf(stderr, "%s\n", m.c_str());
+    if (!out.empty()) {
+        std::ofstream f(std::filesystem::path(out), std::ios::binary);
+        f << res.csv;
+        if (!f) {
+            fprintf(stderr, "bash-tags: cannot write %s\n", Utf8(out).c_str());
+            return 2;
+        }
+    } else {
+        _setmode(_fileno(stdout), _O_BINARY);
+        fwrite(res.csv.data(), 1, res.csv.size(), stdout);
+    }
+    fprintf(stderr, "bash-tags: %zu plugin(s) read, %zu not, %.1f s\n", res.read, res.failed, res.seconds);
+    return res.failed && !res.read ? 1 : 0;
+}
+
 int wmain(int argc, wchar_t** argv) {
     // skqe help [cmd], skqe --help, skqe <cmd> --help
     std::string arg1 = argc > 1 ? Utf8(argv[1]) : "";
@@ -3301,6 +3434,7 @@ int wmain(int argc, wchar_t** argv) {
         std::string a = Utf8(argv[i]);
         if (a == "--help" || a == "-h") return Help(arg1);
     }
+    if (arg1 == "bash-tags" || arg1 == "--bash-tags") return BashTagsCommand(argc, argv);
     if (arg1 == "build-db") return BuildDbCommand(argc, argv);
     if (arg1 == "db" && argc > 2 && Utf8(argv[2]) == "use") return DbUseCommand(argc, argv);
     if (arg1 == "db") return DbCommand(argc, argv);
