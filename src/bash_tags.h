@@ -19,6 +19,7 @@
 //               list entries compared whole against the last master's list: equal entries first, then entries with one key
 //               (the first member) are changes, the rest are added (source) or removed (master)
 //   delev       an entry (by its first member) that some master has and the plugin's list lacks
+//   possible_add  like entry_add, but only ever evidence marked `possible` (the ForceAdd tags)
 //   list_relev  entries present in both lists whose tuple of members differs
 //   list_add / list_delev / equivalent / flag_count   rules of the analyzer table only (data/bash_tags_analyzer.csv)
 //
@@ -40,7 +41,7 @@
 
 namespace skqe::bashtags {
 
-enum class Mode { Default, FlagBits, ListAdd, ListDelev, ListRelev, Equivalent, FlagCount, Winner, EntryAdd, EntryRemove, EntryChange, Delev };
+enum class Mode { Default, FlagBits, ListAdd, ListDelev, ListRelev, Equivalent, FlagCount, Winner, EntryAdd, EntryRemove, EntryChange, Delev, PossibleAdd };
 
 struct Rule {
     std::string tag, record, field;
@@ -53,6 +54,9 @@ struct Evidence {
     std::string field;  // the rule's field
     std::string what;   // "changed", "added", "removed", "bit 3 changed", "re-leveled"
     std::string oldValue, newValue;
+    // Not a tag the records call for: a suggestion shown as evidence only (a ForceAdd tag is a user's choice in Wrye Bash; a record flags
+    // difference in the compression bit alone is storage, not content).
+    bool possible = false;
 };
 
 class Table {

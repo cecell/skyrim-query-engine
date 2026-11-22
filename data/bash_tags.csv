@@ -2,7 +2,7 @@
 # Derived from Wrye Bash's documentation (the v316 Advanced Readme, "List of Bash Tags", Skyrim / Skyrim SE) and checked against its behaviour:
 # the tags that apply to Skyrim SE, the records and subrecords each covers, member by member where skqe decodes the subrecord the same way
 # (otherwise the whole subrecord), with the field names of skqe's catalogue. Modes: default (differs from ANY master's own copy), winner (differs
-# from the winning copy), entry_add / entry_remove / entry_change (list entries against the last master's list), delev, list_relev, flag_bits.
+# from the winning copy), entry_add / entry_remove / entry_change (list entries against the last master's list), possible_add (a suggestion only), delev, list_relev, flag_bits.
 # "<flags32>" is the record header flags dword. Where the documentation and the behaviour differ the behaviour is followed (see the reference).
 tag,record,field,flag_bit,mode
 Actors.RecordFlags,NPC_,<flags32>,,default
@@ -28,9 +28,9 @@ Relations.Change,FACT,XNAM,,entry_change
 Outfits.Add,OTFT,INAM,,entry_add
 Outfits.Remove,OTFT,INAM,,entry_remove
 Actors.AIPackages,NPC_,PKID,,winner
-Actors.AIPackagesForceAdd,NPC_,PKID,,entry_add
+Actors.AIPackagesForceAdd,NPC_,PKID,,possible_add
 Actors.Spells,NPC_,SPLO,,winner
-Actors.SpellsForceAdd,NPC_,SPLO,,entry_add
+Actors.SpellsForceAdd,NPC_,SPLO,,possible_add
 R.AddSpells,RACE,SPLO,,entry_add
 R.ChangeSpells,RACE,SPLO,,winner
 Delev,LVLI,LVLO.reference,,delev
@@ -974,20 +974,6 @@ C.Water,CELL,XCLW,,default
 C.Water,CELL,XNAM,,default
 C.Water,CELL,XWEM,,default
 C.Water,CELL,DATA.flags,2,flag_bits
-Delev,LVLI,LVLD,,default
-Relev,LVLI,LVLD,,default
-Delev,LVLI,LVLG,,default
-Relev,LVLI,LVLG,,default
 Relev,LVLI,LVLF,,default
-Delev,LVLN,LVLD,,default
-Relev,LVLN,LVLD,,default
-Delev,LVLN,LVLG,,default
-Relev,LVLN,LVLG,,default
-Delev,LVLN,MODL,,default
-Delev,LVLN,MODS,,default
-Relev,LVLN,MODL,,default
-Relev,LVLN,MODS,,default
 Relev,LVLN,LVLF,,default
-Delev,LVSP,LVLD,,default
-Relev,LVSP,LVLD,,default
 Relev,LVSP,LVLF,,default

@@ -330,7 +330,7 @@ bool Profiler::Run(const std::wstring& path, Profile* out, std::string* error) {
     std::map<std::string, TypeRow> types;
     std::map<std::string, std::map<std::string, uint32_t>> sigCounts;
     std::map<std::string, uint32_t> resolvedOf;  // type -> non-deleted resolved overrides
-    std::map<std::string, TagRow> tagRows;
+    std::map<std::string, TagRow> tagRows, possibleRows;
     std::map<std::string, std::map<std::string, std::set<std::string>>> sigTags;  // type -> signature -> tags fired
     std::map<std::pair<std::string, std::string>, UncoveredRow> uncov;
     std::map<std::string, std::map<std::string, bool>> sigUncovered;
@@ -489,7 +489,19 @@ bool Profiler::Run(const std::wstring& path, Profile* out, std::string* error) {
             if (ctx.bases.empty()) ctx.bases.push_back(&sb);
             ctx.winner = &sb;
             ctx.active = activeNames.empty() ? nullptr : &activeNames;
+            std::set<std::string> firedPossible;
             bashtags::Evaluate(*I.opt.tags, r.type, so, ctx, [&](const bashtags::Evidence& ev) {
+                if (ev.possible) {
+                    TagRow& t = possibleRows[ev.tag];
+                    if (t.tag.empty()) t.order = static_cast<uint32_t>(possibleRows.size());
+                    t.tag = ev.tag;
+                    if (firedPossible.insert(ev.tag).second) ++t.records;
+                    if (t.evidence.size() < I.opt.evidencePerTag) {
+                        std::string text = P.FormKey(r.formId) + " [" + r.type + "]";
+                        t.evidence.push_back({text, ev});
+                    }
+                    return;
+                }
                 TagRow& t = tagRows[ev.tag];
                 if (t.tag.empty()) t.order = static_cast<uint32_t>(tagRows.size());
                 t.tag = ev.tag;
@@ -597,6 +609,7 @@ bool Profiler::Run(const std::wstring& path, Profile* out, std::string* error) {
     std::sort(out->uncovered.begin(), out->uncovered.end(), [](const UncoveredRow& a, const UncoveredRow& b) {
         return a.records != b.records ? a.records > b.records : a.type != b.type ? a.type < b.type : a.field < b.field;
     });
+    for (auto& e : possibleRows) out->possible.push_back(std::move(e.second));
     for (auto& e : tagRows) out->tags.push_back(std::move(e.second));
     std::sort(out->tags.begin(), out->tags.end(), [](const TagRow& a, const TagRow& b) { return a.order < b.order; });
 
@@ -890,6 +903,18 @@ Value ToJson(const Profile& p) {
     }
     o.Set("bash_tags", std::move(tg));
     o.Set("tag_new_records", cnt(p.added));
+    Value pl = Value::List();
+    for (const auto& t : p.possible) {
+        Value x = Value::Map();
+        x.Set("tag", Value::Str(t.tag));
+        x.Set("records", cnt(t.records));
+        if (!t.evidence.empty()) {
+            x.Set("record", Value::Str(t.evidence[0].record));
+            x.Set("what", Value::Str(t.evidence[0].ev.what));
+        }
+        pl.Items().push_back(std::move(x));
+    }
+    o.Set("possible_tags", std::move(pl));
     Value uc = Value::Map();
     uc.Set("changed_overrides", cnt(p.changedOverrides));
     uc.Set("overrides_with_uncovered", cnt(p.withUncovered));
@@ -982,7 +1007,7 @@ TableWriter::TableWriter(const std::wstring& dir, const std::string& suffix) : i
          "plugin,path,size,esm,esl,localized,error,masters,masters_bethesda,masters_cc,masters_mod,masters_missing,masters_ambiguous,"
          "records,new_records,override_records,new_pct,override_pct,only_overrides,injected,deleted,identical_by_diff,itm,itm_known,unresolved,base_unknown,"
          "bad_owner_index,new_refs,new_ref_cells,new_ref_interior_cells,new_ref_worlds,new_ref_types,top_type,top_type_share,dominant50,"
-         "dominant75,dominant90,owner_mods,patch_like,tags,focused75_types,focused90_types,unknown_text,changed_overrides,overrides_with_uncovered,"
+         "dominant75,dominant90,owner_mods,patch_like,tags,possible_tags,focused75_types,focused90_types,unknown_text,changed_overrides,overrides_with_uncovered,"
          "pct_overrides_with_uncovered,overrides_all_uncovered,pct_overrides_all_uncovered,category,category_rule,seconds");
     open(impl_->types, L"types",
          "plugin,path,type,total,new,override,injected,resolved,deleted,identical_by_diff,changed,itm,unresolved,base_unknown,top_signature,top_share,cover75_sigs,"
@@ -991,7 +1016,7 @@ TableWriter::TableWriter(const std::wstring& dir, const std::string& suffix) : i
     open(impl_->masters, L"masters", "plugin,path,order,master,kind,found,master_path,overridden,note");
     open(impl_->tags, L"tags", "plugin,path,tag,records,pct_of_records,pct_of_overrides,new_records,override_records");
     open(impl_->uncovered, L"uncovered", "plugin,path,type,field,records,example_record,example_old,example_new");
-    open(impl_->evidence, L"evidence", "plugin,path,tag,record,field,what,old,new");
+    open(impl_->evidence, L"evidence", "plugin,path,tag,record,field,what,old,new,possible");
     open(impl_->cells, L"cells", "plugin,path,cell,edid,world,new_cell,refs,refs_by_type");
 }
 
@@ -1007,8 +1032,9 @@ void TableWriter::Add(const Profile& p, const Options& opt) {
     for (const auto& m : p.masters) ++kinds[static_cast<int>(m.kind)];
     std::vector<std::string> nrt;
     for (auto& e : p.newRefTypes) nrt.push_back(e.first + ":" + std::to_string(e.second));
-    std::vector<std::string> tagNames;
+    std::vector<std::string> tagNames, possibleNames;
     for (auto& t : p.tags) tagNames.push_back(t.tag);
+    for (auto& t : p.possible) possibleNames.push_back(t.tag + ":" + std::to_string(t.records));
     const double nn = p.records ? static_cast<double>(p.added) / p.records : 0;
     const double oo = p.records ? static_cast<double>(p.overrides) / p.records : 0;
     w.plugins.Row({p.name, path, N(p.size), B(p.esm), B(p.esl), B(p.localized), p.error, N(p.masters.size()), N(kinds[0]), N(kinds[1]),
@@ -1016,7 +1042,7 @@ void TableWriter::Add(const Profile& p, const Options& opt) {
                    Num(oo), B(p.added + p.injected == 0 && p.records > 0), N(p.injected), N(p.deleted), N(p.unchanged), p.itmKnown ? N(p.itm) : "", B(p.itmKnown),
                    N(p.unresolved), N(p.baseUnknown), N(p.badOwnerIndex), N(p.newRefs), N(p.newRefCells), N(p.newRefInteriorCells), N(p.newRefWorlds),
                    Join(nrt, ";"), p.topType, Num(p.topTypeShare), B(p.dominant50), B(p.dominant75), B(p.dominant90), N(p.ownerMods),
-                   B(p.patchLike), Join(tagNames, ";"), Join(p.focused75Types, ";"), Join(p.focused90Types, ";"), N(p.unknownText),
+                   B(p.patchLike), Join(tagNames, ";"), Join(possibleNames, ";"), Join(p.focused75Types, ";"), Join(p.focused90Types, ";"), N(p.unknownText),
                    N(p.changedOverrides), N(p.withUncovered), Num(p.overrides ? 100.0 * p.withUncovered / p.overrides : 0), N(p.allUncovered),
                    Num(p.overrides ? 100.0 * p.allUncovered / p.overrides : 0), p.category, p.categoryRule, Num(p.seconds)});
     fflush(w.plugins.f);
@@ -1046,8 +1072,11 @@ void TableWriter::Add(const Profile& p, const Options& opt) {
     for (const auto& t : p.tags) {
         w.tags.Row({p.name, path, t.tag, N(t.records), Num(p.records ? 100.0 * t.records / p.records : 0), Num(p.overrides ? 100.0 * t.records / p.overrides : 0), N(p.added), N(p.overrides)});
         for (const auto& e : t.evidence)
-            w.evidence.Row({p.name, path, t.tag, e.record, e.ev.field, e.ev.what, e.ev.oldValue, e.ev.newValue});
+            w.evidence.Row({p.name, path, t.tag, e.record, e.ev.field, e.ev.what, e.ev.oldValue, e.ev.newValue, "0"});
     }
+    for (const auto& t : p.possible)
+        for (const auto& e : t.evidence)
+            w.evidence.Row({p.name, path, t.tag, e.record, e.ev.field, e.ev.what, e.ev.oldValue, e.ev.newValue, "1"});
     for (const auto& u : p.uncovered) w.uncovered.Row({p.name, path, u.type, u.field, N(u.records), u.example, u.oldValue, u.newValue});
     for (const auto& c : p.cells) {
         std::vector<std::string> by;

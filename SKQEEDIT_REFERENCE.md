@@ -383,12 +383,13 @@ master has that the plugin's list lacks), `list_relev` (entries in both lists wh
 `Actors.RecordFlags` and `C.RecordFlags`) or, for `list_relev`, `SIG.a,SIG.b` (the tuple; the first member names the entry).
 
 Wrye Bash's rules that differ from a plain comparison, and are followed: a record that is new in the plugin never carries a tag; a deleted or
-ignored record is no source; a FormID the record points at in a plugin that is not loaded skips the record for that tag (checked with `--load-order`;
-not for `Keywords` and `Destructible`); an interior cell's water height is not carried; the extra data of an inventory entry (`COED`) is not part of the
-entry here (skqe decodes it as its own subrecord); `Delev` / `Relev` look at the entries only, not at the chance-none, global, flags or model they also
-copy. Lists that are sets (`KWDA`, `SNAM`, `SPLO`, `PKID`, `XCLR`, `INAM`, `PRKR`, the package override lists, race skill boosts) compare in any order
-unless `--tag-lists ordered`; positional lists (`OBND`, destructible stages, `DALC`, objectives) always by position. Floats compare within a relative 1e-6
-and a value below 1e-30 is 0. A record counts for a tag when at least one of its changes falls under it. Tags are listed in the order they first fired.
+ignored record is no source; a FormID the record points at in a plugin that is not loaded skips the record for every tag of that importer (the NPC_ tags, the race tags, the cell tags; one
+tag alone for the others; checked with `--load-order`; not for `Keywords` and `Destructible`); an interior cell's water height is not carried; the extra data of an inventory entry (`COED`) is not part of the
+entry here (skqe decodes it as its own subrecord); `Delev` looks at the entries only and `Relev` at the entries and the whole `LVLF` flags; the chance none, global and model are never compared (the leveled list merge carries them from every plugin, tagged or not). Lists that are sets (`KWDA`, `SNAM`, `SPLO`, `PKID`, `XCLR`, `INAM`, `PRKR`, the package override lists, race skill boosts) compare in any order
+unless `--tag-lists ordered`; positional lists (`OBND`, destructible stages, `DALC`, objectives) always by position. Floats compare as float32: 2 ULP or less apart is the same value, and a value below 1e-30 is 0. A record flags difference in the compression bit alone is storage, not content: it is a `possible` note (below), not a tag (Wrye Bash copies the whole dword, bit included). A record counts for a tag when at least one of its changes falls under it. Tags are listed in the order they first fired.
+
+`possible` evidence: `Profile::possible` (and `evidence.csv` rows with `possible` = 1, `possible_tags` in `plugins.csv`) lists suggestions that are not tags and never reach `BashTagsCsvRow`: the ForceAdd tags (`Actors.SpellsForceAdd`, `Actors.AIPackagesForceAdd`, mode `possible_add`: a user's choice in Wrye Bash, shown when the plugin adds a spell or package) and the compression-bit-only record flags.
+Known false negative: when a master that loads before the copy found is missing, the record is still tagged against the other masters; the missing copy could have made a tag fire.
 
 `--tags-compat analyzer` loads `data/bash_tags_analyzer.csv` instead: the rules of the user's earlier analyzer, which compares every rule with the
 winning copy only, never gives EffectStats, Outfits.*, NPC.Perks.*, Relations.* and SpellStats, compares how many subrecord flags are set for the two

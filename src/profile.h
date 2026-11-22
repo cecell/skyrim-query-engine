@@ -144,6 +144,9 @@ struct Profile {
     uint32_t ownerMods = 0;  // non-Bethesda masters whose records it overrides
     bool patchLike = false;
     std::vector<TagRow> tags;
+    // Suggestions that are not tags: a ForceAdd tag is the user's choice, and a record flags difference in the compression bit alone is storage.
+    // Evidence only; never in BashTagsCsvRow and not counted in the tag percentages.
+    std::vector<TagRow> possible;
     // Changes no bash tag covers (only computed with a tag table).
     uint32_t withUncovered = 0, allUncovered = 0;  // overrides with at least one uncovered change / only uncovered changes
     uint32_t changedOverrides = 0;                  // overrides with at least one change

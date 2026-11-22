@@ -3,7 +3,9 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
+#include <cstring>
 
 namespace skqe::recdiff {
 
@@ -14,13 +16,20 @@ std::string Lower(std::string s) {
     return s;
 }
 
-// Floats compare at the precision the game keeps: |x| below 1e-30 (denormal leftovers, -0) is 0, otherwise equal within a relative 1e-6.
+// Floats compare as the game stores them (float32): |x| below 1e-30 (denormal leftovers, -0) is 0, otherwise the two values are the same
+// when they are at most 2 ULP apart.
 bool SameFloat(double x, double y) {
     if (x != x || y != y) return x != x && y != y;
     if (std::fabs(x) < 1e-30) x = 0;
     if (std::fabs(y) < 1e-30) y = 0;
     if (x == y) return true;
-    return std::fabs(x - y) <= 1e-6 * std::max(std::fabs(x), std::fabs(y));
+    const float fx = static_cast<float>(x), fy = static_cast<float>(y);
+    if (std::isinf(fx) || std::isinf(fy)) return false;
+    int32_t a, b;
+    std::memcpy(&a, &fx, 4);
+    std::memcpy(&b, &fy, 4);
+    if ((a < 0) != (b < 0)) return false;  // opposite signs (both are nonzero here)
+    return std::abs(static_cast<int64_t>(a) - b) <= 2;
 }
 
 bool UnknownText(const Value& v) { return v.IsString() && v.AsString().rfind("[LSTRING:0x", 0) == 0; }

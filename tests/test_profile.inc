@@ -977,6 +977,104 @@ void TestWryeBashSemantics() {
     CHECK(fired == 1);  // m2's entry is missing, though the winner m2 and m1 together hold it
 }
 
+
+// --- last review round: compression-only record flags, ForceAdd as a suggestion, the importer-wide FormID skip, float ULPs, Delev cap ---
+
+struct Ev {
+    std::string tag, what;
+    bool possible;
+};
+std::vector<Ev> Run(const char* rows, const char* type, const char* over, const char* base, const std::set<std::string>* active = nullptr) {
+    bt::Table t;
+    std::string err;
+    if (!t.Parse(std::string("tag,record,field,flag_bit,mode\n") + rows, &err)) printf("table: %s\n", err.c_str());
+    rd::SigMap o = SM(over), b = SM(base);
+    bt::EvalContext ctx;
+    ctx.bases = {&b};
+    ctx.winner = &b;
+    ctx.active = active;
+    std::vector<Ev> out;
+    bt::Evaluate(t, type, o, ctx, [&](const bt::Evidence& e) { out.push_back({e.tag, e.what, e.possible}); });
+    return out;
+}
+
+void TestLastRound() {
+    // Record flags: a difference in the compression bit alone is a note, not a tag; any other bit is a tag.
+    const char* rf = "Actors.RecordFlags,NPC_,<flags32>,,default\n";
+    auto c = Run(rf, "NPC_", R"({"<flags32>":[262144]})", R"({"<flags32>":[0]})");
+    CHECK(c.size() == 1 && c[0].possible && c[0].what == "compression bit only");
+    auto d = Run(rf, "NPC_", R"({"<flags32>":[262400]})", R"({"<flags32>":[0]})");  // 0x40100: compression and another bit
+    CHECK(d.size() == 1 && !d[0].possible);
+    auto e = Run(rf, "NPC_", R"({"<flags32>":[1024]})", R"({"<flags32>":[0]})");
+    CHECK(e.size() == 1 && !e[0].possible);
+    CHECK(Run(rf, "NPC_", R"({"<flags32>":[262144]})", R"({"<flags32>":[262144]})").empty());
+    // The ForceAdd tags are suggestions only.
+    const char* fa = "Actors.SpellsForceAdd,NPC_,SPLO,,possible_add\n";
+    auto f = Run(fa, "NPC_", R"({"SPLO":["a:000001","b:000002"]})", R"({"SPLO":["a:000001"]})");
+    CHECK(f.size() == 1 && f[0].possible && f[0].what == "added");
+    CHECK(Run(fa, "NPC_", R"({"SPLO":["a:000001"]})", R"({"SPLO":["a:000001"]})").empty());
+
+    // A FormID into a plugin that is not loaded skips the record for every tag of the importer (the NPC_ tags), not for another importer.
+    const char* imp = "Actors.ACBS,NPC_,ACBS.Level,,default\nNPC.Race,NPC_,RNAM,,default\nNames,NPC_,FULL,,default\n";
+    std::set<std::string> active = {"a.esm"};
+    const char* over = R"({"ACBS":[{"Level":9}],"RNAM":["ghost.esm:000800"],"FULL":["New"]})";
+    const char* base = R"({"ACBS":[{"Level":5}],"RNAM":["a.esm:000800"],"FULL":["Old"]})";
+    auto g = Run(imp, "NPC_", over, base, &active);
+    CHECK(g.size() == 1 && g[0].tag == "Names");  // Actors.ACBS and NPC.Race skipped together
+    CHECK(Run(imp, "NPC_", over, base).size() == 3);  // no load order: nothing is checked
+
+    // Float32 values compare by ULP: one or two ULP apart is the same value, three is a change.
+    const float one = 1.0f;
+    float up1, up3;
+    uint32_t bits;
+    std::memcpy(&bits, &one, 4);
+    bits += 1;
+    std::memcpy(&up1, &bits, 4);
+    bits += 2;
+    std::memcpy(&up3, &bits, 4);
+    CHECK(rd::SameValue(Value::Float(one), Value::Float(up1)) && !rd::SameValue(Value::Float(one), Value::Float(up3)));
+    CHECK(!rd::SameValue(Value::Float(200000.0f), Value::Float(200000.1f)));  // a real nudge at a world coordinate is kept
+    CHECK(rd::SameValue(Value::Float(-1e-40), Value::Float(1e-40)) && !rd::SameValue(Value::Float(-1.0), Value::Float(1.0)));
+
+    // Delev's evidence is capped per rule, not per master.
+    bt::Table dt;
+    std::string de;
+    CHECK(dt.Parse("tag,record,field,flag_bit,mode\nDelev,LVLI,LVLO.reference,,delev\n", &de));
+    rd::SigMap over2 = SM(R"({"LVLO":[]})");
+    rd::SigMap m1 = SM(R"({"LVLO":[{"reference":"a:1"},{"reference":"a:2"},{"reference":"a:3"}]})");
+    rd::SigMap m2 = SM(R"({"LVLO":[{"reference":"b:1"},{"reference":"b:2"},{"reference":"b:3"}]})");
+    bt::EvalContext ctx;
+    ctx.bases = {&m1, &m2};
+    ctx.winner = &m2;
+    int fired = 0;
+    bt::Evaluate(dt, "LVLI", over2, ctx, [&](const bt::Evidence&) { ++fired; }, 3);
+    CHECK(fired == 3);
+
+    // The shipped table: Delev and Relev look at the entries (Relev also at the whole flags), never at chance none, global or model;
+    // the ForceAdd tags are suggestions.
+    for (const auto& r : RealTable().rules()) {
+        if (r.tag == "Delev") CHECK(r.field == "LVLO.reference" && r.mode == bt::Mode::Delev);
+        if (r.tag == "Relev") CHECK(r.field == "LVLF" || r.mode == bt::Mode::ListRelev);
+        if (r.tag == "Actors.SpellsForceAdd" || r.tag == "Actors.AIPackagesForceAdd") CHECK(r.mode == bt::Mode::PossibleAdd);
+    }
+
+    // On a real plugin: a ForceAdd suggestion is not a tag.
+    std::error_code ec;
+    auto dir = TestTemp() / L"profile_force";
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir);
+    Bytes base0 = Join({Tes4Of(1, {}), Top("NPC_", Rec("NPC_", 0, 0x800, Join({Sub("EDID", Str("N")), Sub("ACBS", AcbsOf(0, 5))})))});
+    Bytes over0 = Join({Tes4Of(0, {"B.esm"}), Top("NPC_", Rec("NPC_", 0, 0x00000800, Join({Sub("EDID", Str("N")), Sub("ACBS", AcbsOf(0, 5)), Sub("SPLO", IdBytes(0x00000810))})))});
+    WriteBytes(dir / L"B.esm", base0);
+    WriteBytes(dir / L"S.esp", over0);
+    Profiler prof(g_catalog, ProfOptions(dir));
+    Profile p;
+    std::string err;
+    CHECK(prof.Run((dir / L"S.esp").wstring(), &p, &err));
+    CHECK(!TagOf(p, "Actors.SpellsForceAdd") && p.possible.size() == 1 && p.possible[0].tag == "Actors.SpellsForceAdd");
+    CHECK(BashTagsCsvRow(p).find("ForceAdd") == std::string::npos);
+}
+
 void RunProfileTests() {
     if (_wgetenv(L"SKQE_TRACE")) printf("%s\n", "TestBashTagTable");
     TestBashTagTable();
@@ -1000,6 +1098,7 @@ void RunProfileTests() {
     TestProfileGameFolder();
     TestFloatsAndText();
     TestWryeBashSemantics();
+    TestLastRound();
 }
 
 }  // namespace profile_tests

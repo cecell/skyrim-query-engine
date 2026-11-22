@@ -169,6 +169,7 @@ bool Table::Parse(const std::string& csv, std::string* error) {
         else if (m == "entry_remove") r.mode = Mode::EntryRemove;
         else if (m == "entry_change") r.mode = Mode::EntryChange;
         else if (m == "delev") r.mode = Mode::Delev;
+        else if (m == "possible_add") r.mode = Mode::PossibleAdd;
         else {
             *error = "bash_tags.csv line " + std::to_string(lineNo) + ": unknown mode " + m;
             return false;
@@ -356,6 +357,11 @@ bool EvalRule(const Table& table, const Rule& r, const SigMap& over, const SigMa
             if (SameValues(o, b)) return false;
             ev.what = b.empty() ? "added" : o.empty() ? "removed" : "changed";
             ev.oldValue = DumpAll(b), ev.newValue = DumpAll(o);
+            if (r.field == recdiff::kHeaderFlags32 && o.size() == 1 && b.size() == 1) {
+                // The compression bit is storage state: a record flags difference in that bit alone is no tag, only a note.
+                const uint64_t x = FlagsOf(o) ^ FlagsOf(b);
+                if (x != 0 && (x & ~0x00040000ull) == 0) ev.possible = true, ev.what = "compression bit only";
+            }
             emit(ev);
             return true;
         }
@@ -386,6 +392,7 @@ bool EvalRule(const Table& table, const Rule& r, const SigMap& over, const SigMa
             emit(ev);
             return true;
         }
+        case Mode::PossibleAdd:
         case Mode::EntryAdd:
         case Mode::EntryRemove:
         case Mode::EntryChange: {
@@ -399,7 +406,8 @@ bool EvalRule(const Table& table, const Rule& r, const SigMap& over, const SigMa
                     if (++n >= perRuleCap) break;
                 }
             } else {
-                const bool add = r.mode == Mode::EntryAdd;
+                const bool add = r.mode == Mode::EntryAdd || r.mode == Mode::PossibleAdd;
+                ev.possible = r.mode == Mode::PossibleAdd;
                 for (const auto& e : add ? d.added : d.removed) {
                     ev.what = add ? "added" : "removed";
                     ev.oldValue = add ? "(absent)" : Short(Dump(e)), ev.newValue = add ? Short(Dump(e)) : "(absent)";
@@ -457,6 +465,18 @@ bool EvalRule(const Table& table, const Rule& r, const SigMap& over, const SigMa
     return false;
 }
 
+// The Wrye Bash importer a tag belongs to: one FormID into a plugin that is not loaded skips the record for every tag of its importer.
+std::string ImporterOf(const std::string& tag) {
+    static const std::set<std::string> actors = {"Actors.ACBS", "Actors.AIData", "Actors.RecordFlags", "Actors.Stats", "Actors.CombatStyle",
+                                                 "Actors.DeathItem", "Actors.Voice", "NPC.AIPackageOverrides", "NPC.AttackRace", "NPC.Class",
+                                                 "NPC.CrimeFaction", "NPC.DefaultOutfit", "NPC.Race"};
+    static const std::set<std::string> races = {"R.Body-Size-F", "R.Body-Size-M", "R.Description", "R.Skills", "R.Stats", "R.Voice-F", "R.Voice-M"};
+    if (actors.count(tag)) return "actors";
+    if (races.count(tag)) return "races";
+    if (tag.rfind("C.", 0) == 0) return "cells";
+    return tag;
+}
+
 }  // namespace
 
 void Evaluate(const Table& table, const std::string& type, const SigMap& over, const SigMap& base,
@@ -479,12 +499,12 @@ void Evaluate(const Table& table, const std::string& type, const SigMap& over, c
             if (r.tag == "Keywords" || r.tag == "Destructible") continue;
             if (r.mode != Mode::Default && r.mode != Mode::Equivalent && r.mode != Mode::FlagBits) continue;
             for (const auto& v : Pick(over, recdiff::Split(r.field, '|')[0]))
-                if (PointsOutside(v, *ctx.active)) skip.insert(r.tag);
+                if (PointsOutside(v, *ctx.active)) skip.insert(ImporterOf(r.tag));
         }
     }
     for (size_t ri : *idx) {
         const Rule& r = table.rules()[ri];
-        if (skip.count(r.tag)) continue;
+        if (skip.count(ImporterOf(r.tag))) continue;
         if (r.tag == "C.Water" && r.field == "XCLW" && table.anyMaster()) {
             if (FlagsOf(Pick(over, "DATA.flags")) & 1) continue;  // an interior cell: the water height is not carried
         }
@@ -497,20 +517,23 @@ void Evaluate(const Table& table, const std::string& type, const SigMap& over, c
             ev.field = r.field;
             size_t n = 0;
             std::set<std::string> done;
-            for (const SigMap* b : ctx.bases)
+            for (const SigMap* b : ctx.bases) {
                 for (const auto& e : EntriesOf(*b, r.field)) {
+                    if (n >= perRuleCap) break;
                     const std::string k = KeyOf(e);
                     if (have.count(k) || !done.insert(k).second) continue;
                     ev.what = "removed";
                     ev.oldValue = Short(Dump(e)), ev.newValue = "(absent)";
                     emit(ev);
-                    if (++n >= perRuleCap) break;
+                    ++n;
                 }
+                if (n >= perRuleCap) break;
+            }
             continue;
         }
         if (r.mode == Mode::Winner || !table.anyMaster() || r.mode == Mode::ListAdd || r.mode == Mode::ListDelev) {
             EvalRule(table, r, over, *ctx.winner, emit, perRuleCap);
-        } else if (r.mode == Mode::EntryAdd || r.mode == Mode::EntryRemove || r.mode == Mode::EntryChange) {
+        } else if (r.mode == Mode::EntryAdd || r.mode == Mode::EntryRemove || r.mode == Mode::EntryChange || r.mode == Mode::PossibleAdd) {
             EvalRule(table, r, over, *ctx.bases.back(), emit, perRuleCap);  // the last master in master order
         } else {
             for (const SigMap* b : ctx.bases)  // differs from any master's own copy
