@@ -368,6 +368,37 @@ void MergeByPosition(MergedAcc* acc, const std::vector<Value>& temp, const std::
     }
 }
 
+// The importer of graphics decides whether a record is written with a looser comparison than the master test: strings are equal ignoring case,
+// and a model group ("MODL+MODS") is its path alone, ignoring case.
+bool GraphicsEqual(const std::string& field, const std::vector<Value>& a, const std::vector<Value>& b) {
+    auto lower = [](std::string x) {
+        for (auto& c : x) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        return x;
+    };
+    auto same = [&](const Value& x, const Value& y) {
+        if (x.IsString() && y.IsString()) return lower(x.AsString()) == lower(y.AsString());
+        return recdiff::SameValue(x, y);
+    };
+    if (field.find('+') != std::string::npos) {
+        const std::string sig = field.substr(0, 4);
+        auto paths = [&](const std::vector<Value>& v) {
+            std::vector<Value> out;
+            for (const auto& x : v)
+                if (x.kind() == Value::Kind::List && x.Items().size() == 2 && x.Items()[0].IsString() && x.Items()[0].AsString() == sig) out.push_back(x.Items()[1]);
+            return out;
+        };
+        const auto pa = paths(a), pb = paths(b);
+        if (pa.size() != pb.size()) return false;
+        for (size_t i = 0; i < pa.size(); ++i)
+            if (!same(pa[i], pb[i])) return false;
+        return true;
+    }
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i)
+        if (!same(a[i], b[i])) return false;
+    return true;
+}
+
 struct Interner {
     std::unordered_map<std::string, uint32_t> ids;
     uint32_t Add(const std::string& s) { return ids.emplace(s, static_cast<uint32_t>(ids.size())).first->second; }
@@ -846,6 +877,17 @@ void Predictor::Impl::Build() {
             f.winner = wv, f.value = pv;
             f.compressionOnly = s.compOnly;
             rp.fields.push_back(std::move(f));
+        }
+        {
+            // graphics: the record is written only when a field differs under the importer's own comparison
+            bool written = false, any = false;
+            for (const auto& f : rp.fields)
+                if (f.importer == "Graphics") {
+                    any = true;
+                    written = written || !GraphicsEqual(f.field, f.winner, f.value);
+                }
+            if (any && !written)
+                rp.fields.erase(std::remove_if(rp.fields.begin(), rp.fields.end(), [](const FieldPrediction& f) { return f.importer == "Graphics"; }), rp.fields.end());
         }
         for (auto& le : a.lists) {
             ListAcc& la = le.second;

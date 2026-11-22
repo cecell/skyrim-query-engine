@@ -133,6 +133,22 @@ bool SetLike(const std::string& field) {
     return true;
 }
 
+// Canonical form of the picked values of a rule's field for comparing: set-like lists sorted; in a model group ("MODL+MODS") the alternate
+// texture list sorted (Wrye Bash keeps it sorted).
+void Canon(const Table& table, const std::string& field, std::vector<Value>* v) {
+    if (!table.unorderedLists()) return;
+    if (field.find('+') != std::string::npos) {
+        for (auto& x : *v) {
+            if (x.kind() != Value::Kind::List || x.Items().size() != 2 || !x.Items()[0].IsString()) continue;
+            const std::string& sig = x.Items()[0].AsString();
+            if ((sig == "MODS" || sig == "MO2S" || sig == "MO3S" || sig == "MO4S" || sig == "MO5S") && x.Items()[1].kind() == Value::Kind::List)
+                std::stable_sort(x.Items()[1].Items().begin(), x.Items()[1].Items().end(), [](const Value& a, const Value& b) { return Dump(a) < Dump(b); });
+        }
+        return;
+    }
+    if (SetLike(field)) SortValues(v);
+}
+
 }  // namespace
 
 bool Table::Parse(const std::string& csv, std::string* error) {
@@ -231,7 +247,7 @@ std::vector<Value> SlotValues(const Table& table, const Rule& r, const SigMap& m
         case Mode::Equivalent: return PickAlt(m, recdiff::Split(r.field, '|'));
         default: {
             auto v = Pick(m, r.field);
-            if (table.unorderedLists() && SetLike(r.field)) SortValues(&v);
+            Canon(table, r.field, &v);
             return v;
         }
     }
@@ -393,10 +409,8 @@ bool EvalRule(const Table& table, const Rule& r, const SigMap& over, const SigMa
         case Mode::Default:
         case Mode::Winner: {
             auto o = Pick(over, r.field), b = Pick(base, r.field);
-            if (table.unorderedLists() && SetLike(r.field)) {
-                SortValues(&o);
-                SortValues(&b);
-            }
+            Canon(table, r.field, &o);
+            Canon(table, r.field, &b);
             if (SameValues(o, b)) return false;
             ev.what = b.empty() ? "added" : o.empty() ? "removed" : "changed";
             ev.oldValue = DumpAll(b), ev.newValue = DumpAll(o);
