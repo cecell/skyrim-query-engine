@@ -256,6 +256,9 @@ if(SKQE_EDIT)
         src/edit/nav_overlap.cpp
         src/edit/nav_scan.cpp
         src/edit/nav_report.cpp
+        src/edit/record_diff.cpp
+        src/edit/bash_tags.cpp
+        src/edit/profile.cpp
         src/nif/nif_lib.cpp
         src/nif/nif_source.cpp)
     target_link_libraries(skqe_edit PUBLIC skqe PRIVATE skqe_zlib bsa::reader)
@@ -271,7 +274,7 @@ if(SKQE_EDIT)
     target_compile_definitions(skqeedit PRIVATE SKQE_VERSION="${PROJECT_VERSION}")
     add_dependencies(skqeedit skqe_patterns)
     # skqeedit.exe also reads these next to itself.
-    foreach(f field_order.csv catalog_open.csv validation_rules.csv persistence_reasons.csv)
+    foreach(f field_order.csv catalog_open.csv validation_rules.csv persistence_reasons.csv bash_tags.csv)
         add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${f}
             COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_CURRENT_SOURCE_DIR}/data/${f} ${CMAKE_CURRENT_BINARY_DIR}/${f}
             DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/data/${f})

@@ -1,0 +1,194 @@
+// skqeedit profile: what a plugin does, from its records, and its bash tags (src/edit/profile.h). Included in skqeedit.cpp.
+
+void PrintProfileText(const skqe::edit::profile::Profile& p) {
+    using skqe::edit::profile::KindName;
+    printf("%s\n", Narrow(p.path).c_str());
+    if (!p.error.empty()) {
+        printf("  cannot be read: %s\n", p.error.c_str());
+        return;
+    }
+    printf("  category: %s (%s)\n", p.category.c_str(), p.categoryRule.c_str());
+    uint32_t k[3] = {0, 0, 0};
+    for (const auto& m : p.masters) ++k[static_cast<int>(m.kind)];
+    printf("  masters: %zu (bethesda %u, creation club %u, mod %u; missing %u, ambiguous %u)\n", p.masters.size(), k[0], k[1], k[2],
+           p.mastersMissing, p.mastersAmbiguous);
+    for (const auto& m : p.masters) {
+        printf("    %-8s %s%s  overridden %llu%s%s\n", KindName(m.kind), m.name.c_str(), m.found ? "" : " (not found)",
+               static_cast<unsigned long long>(m.overridden), m.note.empty() ? "" : "  ", m.note.c_str());
+    }
+    const double n = p.records ? 100.0 * p.added / p.records : 0, o = p.records ? 100.0 * p.overrides / p.records : 0;
+    printf("  records: %u   new %u (%.1f%%)   override %u (%.1f%%)%s\n", p.records, p.added, n, p.overrides, o,
+           p.added + p.injected == 0 && p.records ? "   [only overrides]" : "");
+    if (p.injected) printf("  injected (overrides a master's index for a record that master lacks): %u
+", p.injected);
+    printf("  deleted %u   identical by field comparison %u   ", p.deleted, p.unchanged);
+    if (p.itmKnown) printf("ITM %u", p.itm);
+    else printf("ITM not computed");
+    printf("   unresolved overrides %u   bad owner index %u\n", p.unresolved, p.badOwnerIndex);
+    if (p.newRefs) {
+        printf("  references: %u new in %u cells (%u interior) and %u worlds:", p.newRefs, p.newRefCells, p.newRefInteriorCells, p.newRefWorlds);
+        for (const auto& e : p.newRefTypes) printf(" %s %u", e.first.c_str(), e.second);
+        printf("\n");
+        for (size_t i = 0; i < p.cells.size() && i < 5; ++i) {
+            uint32_t t = 0;
+            for (auto& e : p.cells[i].refs) t += e.second;
+            printf("    %s %s%s%s: %u\n", p.cells[i].cell.c_str(), p.cells[i].edid.c_str(), p.cells[i].world.empty() ? "" : " in ",
+                   p.cells[i].world.c_str(), t);
+        }
+    } else {
+        printf("  references: no new references\n");
+    }
+    printf("  top type: %s %.1f%%%s%s%s\n", p.topType.c_str(), 100.0 * p.topTypeShare, p.dominant50 ? "  over 50" : "",
+           p.dominant75 ? ", 75" : "", p.dominant90 ? ", 90" : "");
+    printf("  types:");
+    for (size_t i = 0; i < p.types.size() && i < 12; ++i) printf(" %s %u(new %u)", p.types[i].type.c_str(), p.types[i].total, p.types[i].added);
+    printf("%s\n", p.types.size() > 12 ? " ..." : "");
+    for (const auto& t : p.types) {
+        if (t.sigs.empty()) continue;
+        printf("  overrides of %s: %u resolved, %u changed%s%s\n", t.type.c_str(), t.resolved, t.changed,
+               t.focused75 ? "  focused>=75" : "", t.focused90 ? " focused>=90" : "");
+        for (size_t i = 0; i < t.sigs.size() && i < 4; ++i)
+            printf("      %5.1f%%  %u  %s\n", 100.0 * t.sigs[i].share, t.sigs[i].count, t.sigs[i].signature.c_str());
+    }
+    printf("  patch-like: %s (overrides records of %u non-Bethesda masters)\n", p.patchLike ? "yes" : "no", p.ownerMods);
+    if (!p.tags.empty()) {
+        printf("  bash tags:");
+        for (const auto& t : p.tags) printf(" %s(%u)", t.tag.c_str(), t.records);
+        printf("\n");
+        for (const auto& t : p.tags)
+            for (size_t i = 0; i < t.evidence.size() && i < 2; ++i)
+                printf("      %s: %s %s: %s -> %s\n", t.tag.c_str(), t.evidence[i].record.c_str(), t.evidence[i].ev.field.c_str(),
+                       t.evidence[i].ev.oldValue.c_str(), t.evidence[i].ev.newValue.c_str());
+    }
+    printf("  unread localized strings: %u\n", p.unknownText);
+}
+
+// profile <plugin|folder>... [--list file] [--data <folder>]... [--load-order plugins.txt] [--json | --csv] [--out <folder>]
+//         [--shard i/n] [--no-itm] [--no-tags] [--tags <bash_tags.csv>] [--itm-masters <folder>] [--evidence N] [--ccc <Skyrim.ccc>]
+int CmdProfile(const std::vector<std::wstring>& args) {
+    std::vector<std::wstring> files, dirs;
+    std::wstring out, loadOrder, tagsFile, itmMasters, ccc, shardText;
+    bool json = false, csv = false, noItm = false, noTags = false;
+    int shard = 0, shards = 1;
+    skqe::edit::profile::Options opt;
+    for (size_t i = 0; i < args.size(); ++i) {
+        const std::wstring& a = args[i];
+        const bool more = i + 1 < args.size();
+        if (a == L"--out" && more) out = args[++i];
+        else if (a == L"--data" && more) dirs.push_back(args[++i]);
+        else if (a == L"--load-order" && more) loadOrder = args[++i];
+        else if (a == L"--tags" && more) tagsFile = args[++i];
+        else if (a == L"--itm-masters" && more) itmMasters = args[++i];
+        else if (a == L"--ccc" && more) ccc = args[++i];
+        else if (a == L"--evidence" && more) opt.evidencePerTag = static_cast<size_t>(_wtoi(args[++i].c_str()));
+        else if (a == L"--list" && more) {
+            std::ifstream f(args[++i]);
+            std::string line;
+            while (std::getline(f, line)) {
+                while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+                if (!line.empty()) files.push_back(Widen(line));
+            }
+        } else if (a == L"--shard" && more) {
+            const std::wstring v = args[++i];
+            const size_t s = v.find(L'/');
+            if (s == std::wstring::npos) return 2;
+            shard = _wtoi(v.substr(0, s).c_str()), shards = _wtoi(v.substr(s + 1).c_str());
+            shardText = std::to_wstring(shard);
+        } else if (a == L"--json") json = true;
+        else if (a == L"--csv") csv = true;
+        else if (a == L"--no-itm") noItm = true;
+        else if (a == L"--no-tags") noTags = true;
+        else if (a.rfind(L"--", 0) == 0) {
+            fprintf(stderr, "profile: unknown option %ls\n", a.c_str());
+            return 2;
+        } else Collect(a, &files);
+    }
+    if (shards < 1 || shard < 0 || shard >= shards) {
+        fprintf(stderr, "profile: --shard i/n with 0 <= i < n\n");
+        return 2;
+    }
+    // The load order names the plugins when none are given: the game's order, from --data.
+    if (!loadOrder.empty()) {
+        if (dirs.empty()) {
+            fprintf(stderr, "profile: --load-order needs --data (the folder the plugins are in)\n");
+            return 2;
+        }
+        std::string err;
+        skqe::BuildOptions bo;
+        bo.data = dirs[0];
+        bo.loadOrderFile = loadOrder;
+        const std::vector<std::string> ordered = skqe::LoadOrder(bo, nullptr, &err);
+        if (!err.empty()) {
+            fprintf(stderr, "profile: %s\n", err.c_str());
+            return 2;
+        }
+        if (files.empty())
+            for (const auto& n : ordered) files.push_back((fs::path(dirs[0]) / Widen(n)).wstring());
+    }
+    if (files.empty()) {
+        fprintf(stderr, "usage: skqeedit profile <plugin|folder>... [--list file] [--data <folder>]... [--load-order plugins.txt] [--json|--csv] [--out <folder>]\n"
+                        "                        [--shard i/n] [--no-itm] [--no-tags] [--tags <csv>] [--itm-masters <folder>] [--evidence N] [--ccc <file>]\n");
+        return 2;
+    }
+    if (!GuardedOutput("profile --out", out)) return 2;
+    skqe::PatternCatalog cat;
+    if (!LoadCatalogOnly(&cat)) return 2;
+    skqe::edit::bashtags::Table table;
+    if (!noTags) {
+        std::string err;
+        if (!table.LoadFile(tagsFile.empty() ? ExeFolder() + L"bash_tags.csv" : tagsFile, &err)) {
+            fprintf(stderr, "profile: %s\n", err.c_str());
+            return 2;
+        }
+        opt.tags = &table;
+    }
+    opt.dataDirs = dirs;
+    opt.itm = !noItm;
+    opt.itmMastersFolder = itmMasters;
+    if (ccc.empty() && !dirs.empty()) {
+        const fs::path guess = fs::path(dirs[0]).parent_path() / L"Skyrim.ccc";
+        std::error_code ec;
+        if (fs::exists(guess, ec)) ccc = guess.wstring();
+    }
+    opt.cccPath = ccc;
+    std::unique_ptr<skqe::edit::profile::TableWriter> writer;
+    if (!out.empty()) {
+        writer = std::make_unique<skqe::edit::profile::TableWriter>(out, shards > 1 ? std::to_string(shard) : std::string());
+        if (!writer->ok()) {
+            fprintf(stderr, "profile: %s\n", writer->error().c_str());
+            return 2;
+        }
+    }
+    skqe::edit::profile::Profiler profiler(cat, opt);
+    size_t done = 0, failed = 0, mine = 0;
+    const auto t0 = std::chrono::steady_clock::now();
+    if (csv) puts("plugin,category,records,new,override,only_overrides,new_refs,top_type,top_type_share,owner_mods,patch_like,tags");
+    for (size_t i = 0; i < files.size(); ++i) {
+        if (static_cast<int>(i % static_cast<size_t>(shards)) != shard) continue;
+        ++mine;
+        skqe::edit::profile::Profile p;
+        std::string err;
+        const bool ok = profiler.Run(files[i], &p, &err);
+        ok ? ++done : ++failed;
+        if (!ok) fprintf(stderr, "%ls: %s\n", files[i].c_str(), err.c_str());
+        if (writer) writer->Add(p, opt);
+        if (json) {
+            std::string s;
+            skqe::WriteJson(skqe::edit::profile::ToJson(p), &s);
+            puts(s.c_str());
+        } else if (csv) {
+            std::string tags;
+            for (const auto& t : p.tags) tags += (tags.empty() ? "" : ";") + t.tag;
+            printf("%s,%s,%u,%u,%u,%d,%u,%s,%.3f,%u,%d,%s\n", CsvField(p.name).c_str(), CsvField(p.category).c_str(), p.records, p.added,
+                   p.overrides, p.added + p.injected == 0 && p.records > 0, p.newRefs, p.topType.c_str(), p.topTypeShare, p.ownerMods, p.patchLike,
+                   CsvField(tags).c_str());
+        } else if (!writer || files.size() <= 3) {
+            PrintProfileText(p);
+        }
+        if (writer && mine % 100 == 0)
+            fprintf(stderr, "%zu plugins done (%.0f s)\n", mine, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+    }
+    for (const auto& a : profiler.TakeAmbiguous()) fprintf(stderr, "ambiguous master: %s\n", a.c_str());
+    if (writer) printf("profile: %zu plugin(s) read, %zu not, tables in %ls\n", done, failed, out.c_str());
+    return failed && !done ? 1 : 0;
+}

@@ -1,0 +1,178 @@
+#include "edit/record_diff.h"
+
+#include <algorithm>
+#include <cctype>
+#include <cstdio>
+
+namespace skqe::edit::recdiff {
+
+namespace {
+
+std::string Lower(std::string s) {
+    for (auto& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
+bool UnknownText(const Value& v) { return v.IsString() && v.AsString().rfind("[LSTRING:0x", 0) == 0; }
+
+bool SameImpl(const Value& a, const Value& b, uint32_t* unknown) {
+    if (UnknownText(a) || UnknownText(b)) {
+        if (unknown) ++*unknown;
+        return true;
+    }
+    if (a.kind() != b.kind()) {
+        // 1 and 1.0 are one number.
+        const bool an = a.kind() == Value::Kind::Int || a.kind() == Value::Kind::Float;
+        const bool bn = b.kind() == Value::Kind::Int || b.kind() == Value::Kind::Float;
+        if (an && bn) {
+            const double x = a.kind() == Value::Kind::Int ? static_cast<double>(a.AsInt()) : a.AsFloat();
+            const double y = b.kind() == Value::Kind::Int ? static_cast<double>(b.AsInt()) : b.AsFloat();
+            return x == y;
+        }
+        return false;
+    }
+    switch (a.kind()) {
+        case Value::Kind::Null: return true;
+        case Value::Kind::Bool:
+        case Value::Kind::Int: return a.AsInt() == b.AsInt();
+        case Value::Kind::Float: return a.AsFloat() == b.AsFloat() || (a.AsFloat() != a.AsFloat() && b.AsFloat() != b.AsFloat());
+        case Value::Kind::String: return a.AsString() == b.AsString();
+        case Value::Kind::List: {
+            if (a.Items().size() != b.Items().size()) return false;
+            for (size_t i = 0; i < a.Items().size(); ++i)
+                if (!SameImpl(a.Items()[i], b.Items()[i], unknown)) return false;
+            return true;
+        }
+        case Value::Kind::Map: {
+            if (a.Members().size() != b.Members().size()) return false;
+            for (const auto& m : a.Members()) {
+                const Value* o = b.Find(m.first);
+                if (!o || !SameImpl(m.second, *o, unknown)) return false;
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+// Collects the paths where a and b differ below `path`.
+void Walk(const Value& a, const Value& b, const std::string& path, std::set<std::string>* out, uint32_t* unknown) {
+    if (SameImpl(a, b, unknown)) return;
+    if (a.kind() == Value::Kind::Map && b.kind() == Value::Kind::Map) {
+        std::set<std::string> keys;
+        for (const auto& m : a.Members()) keys.insert(m.first);
+        for (const auto& m : b.Members()) keys.insert(m.first);
+        for (const auto& k : keys) {
+            const Value* x = a.Find(k);
+            const Value* y = b.Find(k);
+            const std::string p = path + "." + k;
+            if (!x || !y) out->insert(p);
+            else Walk(*x, *y, p, out, unknown);
+        }
+        return;
+    }
+    if (a.kind() == Value::Kind::List && b.kind() == Value::Kind::List && a.Items().size() == b.Items().size() &&
+        !a.Items().empty()) {
+        bool nested = true;
+        for (const auto& i : a.Items()) nested = nested && (i.kind() == Value::Kind::Map);
+        for (const auto& i : b.Items()) nested = nested && (i.kind() == Value::Kind::Map);
+        if (nested) {  // a list of structures: member by member, position by position
+            for (size_t i = 0; i < a.Items().size(); ++i) Walk(a.Items()[i], b.Items()[i], path, out, unknown);
+            return;
+        }
+    }
+    out->insert(path);
+}
+
+}  // namespace
+
+std::string Dump(const Value& v) {
+    std::string s;
+    WriteJson(v, &s);
+    return s;
+}
+
+bool SameValue(const Value& a, const Value& b) { return SameImpl(a, b, nullptr); }
+
+bool SameValues(const std::vector<Value>& a, const std::vector<Value>& b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i)
+        if (!SameImpl(a[i], b[i], nullptr)) return false;
+    return true;
+}
+
+bool Decode(const Plugin& plugin, const Record& rec, SigMap* out) {
+    out->clear();
+    const Plugin::FormIdMap lower = [&plugin](uint32_t id, const std::string&) { return Value::Str(Lower(plugin.FormKey(id))); };
+    std::vector<uint8_t> scratch;
+    const uint8_t* body;
+    size_t size;
+    if (!plugin.Body(rec, &scratch, &body, &size)) return false;
+    for (auto& f : plugin.Fields(rec, &lower)) (*out)[f.sig].push_back(std::move(f.value));
+    return true;
+}
+
+std::vector<std::string> ChangedFields(const SigMap& over, const SigMap& base, DiffStats* stats) {
+    std::set<std::string> out;
+    uint32_t unknown = 0;
+    std::set<std::string> sigs;
+    for (const auto& e : over) sigs.insert(e.first);
+    for (const auto& e : base) sigs.insert(e.first);
+    static const std::vector<Value> kNone;
+    for (const auto& sig : sigs) {
+        auto io = over.find(sig);
+        auto ib = base.find(sig);
+        const std::vector<Value>& a = io == over.end() ? kNone : io->second;
+        const std::vector<Value>& b = ib == base.end() ? kNone : ib->second;
+        if (a.size() != b.size()) {
+            out.insert(sig);
+            continue;
+        }
+        for (size_t i = 0; i < a.size(); ++i) Walk(a[i], b[i], sig, &out, &unknown);
+    }
+    if (stats) stats->unknownText += unknown;
+    return {out.begin(), out.end()};
+}
+
+std::vector<std::string> Split(const std::string& s, char sep) {
+    std::vector<std::string> out;
+    size_t at = 0;
+    while (true) {
+        size_t e = s.find(sep, at);
+        out.push_back(s.substr(at, e == std::string::npos ? std::string::npos : e - at));
+        if (e == std::string::npos) break;
+        at = e + 1;
+    }
+    return out;
+}
+
+namespace {
+
+void PickOne(const SigMap& m, const std::string& spec, std::vector<Value>* out) {
+    const std::string sig = spec.substr(0, 4);
+    auto it = m.find(sig);
+    if (it == m.end()) return;
+    const std::string rest = spec.substr(4);
+    for (const auto& v : it->second) {
+        if (rest.empty()) out->push_back(v);
+        else for (auto& x : Select(v, rest)) out->push_back(std::move(x));
+    }
+}
+
+}  // namespace
+
+std::vector<Value> Pick(const SigMap& m, const std::string& spec) {
+    std::vector<Value> out;
+    if (spec.find('+') == std::string::npos) {
+        PickOne(m, spec, &out);
+        return out;
+    }
+    for (const auto& part : Split(spec, '+')) {
+        std::vector<Value> vs;
+        PickOne(m, part, &vs);
+        for (auto& v : vs) out.push_back(Value::List({Value::Str(part.substr(0, 4)), std::move(v)}));
+    }
+    return out;
+}
+
+}  // namespace skqe::edit::recdiff

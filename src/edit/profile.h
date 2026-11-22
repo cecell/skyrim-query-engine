@@ -1,0 +1,170 @@
+// A mod profile: what a plugin does, read from its records (read only; nothing is written to a plugin or a Data folder).
+//
+//   1. New records and references: how many records are new (not an override of a master's), of which types, how many of
+//      them are placed references (REFR, ACHR, PGRE, ...) and in which cells and worlds.
+//   2. New against override, per record type.
+//   3. The record type histogram, and whether one type holds more than 50, 75 or 90 percent of the records.
+//   4. For each overridden type, which fields the overrides change against the copy they override (the winning copy
+//      among the plugin's own masters, found through the plugin's master list), the commonest sets of changed fields
+//      ("signatures"), and whether one signature, or a few fields, covers 75 / 90 percent of them ("focused").
+//
+// Also: the masters and their kind (Bethesda, Creation Club, mod), identical-to-master (ITM) and deleted records, which
+// mods' records the plugin overrides ("patch-like": records of two or more non-Bethesda masters), the bash tags
+// (bash_tags.h) with their evidence, and a rule-based category (profile_category in profile.cpp).
+//
+// Masters are looked for in the plugin's own folder first, then in the data folders given (the game's Data). A master
+// found in two places as two different files is ambiguous: the first is used, and the ambiguity is reported.
+#pragma once
+
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <set>
+#include <string>
+#include <vector>
+
+#include "edit/bash_tags.h"
+#include "pattern_engine.h"
+
+namespace skqe::edit::profile {
+
+enum class MasterKind { Bethesda, CreationClub, Mod };
+const char* KindName(MasterKind k);
+
+struct Options {
+    std::vector<std::wstring> dataDirs;  // masters are looked for here after the plugin's own folder
+    std::wstring cccPath;                // Skyrim.ccc: the Creation Club plugin names (empty: guess from the name)
+    const bashtags::Table* tags = nullptr;  // null: no bash tags
+    bool itm = true;                     // count identical-to-master overrides (loads the masters a second time)
+    std::wstring itmMastersFolder;       // ITM looks for masters here instead of next to the plugin (empty: next to it)
+    size_t evidencePerTag = 5;
+    size_t maxSignaturesPerType = 30;    // listed per type; the rest become one "(others)" row
+    size_t maxCells = 1000;              // cells listed per plugin
+    uint32_t focusMinOverrides = 3;      // a type with fewer changed overrides is never "focused"
+    uint32_t focusMaxFields = 3;         // "a small set of fields": at most this many different fields
+};
+
+struct MasterRow {
+    std::string name;
+    MasterKind kind = MasterKind::Mod;
+    bool found = false;
+    std::wstring path;
+    uint64_t overridden = 0;  // records of this master (as owner) the plugin overrides
+    std::string note;         // ambiguity
+};
+
+struct SigRow {
+    std::string signature;  // changed fields joined by "|", or "(identical)" / "(others)"
+    uint32_t count = 0;
+    uint32_t fields = 0;
+    double share = 0;       // of the type's changed overrides
+};
+
+struct TypeRow {
+    std::string type;
+    uint32_t total = 0, added = 0, overrides = 0;
+    uint32_t deleted = 0;        // deleted records (new or override)
+    uint32_t resolved = 0;       // overrides compared with a master copy (not deleted, copy found)
+    uint32_t unchanged = 0;      // overrides with no changed field (the plugin's own comparison)
+    uint32_t changed = 0;        // overrides with at least one changed field: the signatures
+    uint32_t itm = 0;            // overrides identical to master by the ITM rules
+    uint32_t injected = 0;       // overrides of a record that its owner master does not have (the plugin adds it under that master's index)
+    uint32_t unresolved = 0;     // overrides whose master copy could not be found (the master is missing, or a record cannot be read)
+    std::vector<SigRow> sigs;    // changed overrides by signature, most common first
+    std::string topSignature;
+    double topShare = 0;
+    uint32_t cover75Sigs = 0, cover75Fields = 0, cover90Sigs = 0, cover90Fields = 0;
+    bool focused75 = false, focused90 = false;
+};
+
+struct TagEvidence {
+    std::string record;  // "owner.esm:xxxxxx EDID [TYPE]"
+    bashtags::Evidence ev;
+};
+struct TagRow {
+    std::string tag;
+    uint32_t records = 0;  // records that fire the tag
+    std::vector<TagEvidence> evidence;
+};
+
+struct CellRow {
+    std::string cell, world, edid;
+    bool newCell = false;
+    uint32_t stored = 0;                   // the cell's FormID as the plugin stores it
+    std::map<std::string, uint32_t> refs;  // new reference records by type
+};
+
+struct Profile {
+    std::wstring path;
+    std::string name;
+    std::string error;  // the plugin could not be read
+    uint64_t size = 0;
+    bool esm = false, esl = false, localized = false;
+    std::vector<MasterRow> masters;
+    uint32_t mastersMissing = 0, mastersAmbiguous = 0;
+    uint32_t records = 0, added = 0, overrides = 0, deleted = 0, unchanged = 0, itm = 0, unresolved = 0, injected = 0;
+    uint32_t badOwnerIndex = 0;  // records whose FormID names a master the plugin does not list
+    bool itmKnown = false;       // ITM counts could be computed (every master was found)
+    std::vector<TypeRow> types;  // by record count, largest first
+    // references
+    uint32_t newRefs = 0, newRefCells = 0, newRefInteriorCells = 0, newRefWorlds = 0;
+    std::map<std::string, uint32_t> newRefTypes;
+    std::vector<CellRow> cells;  // cells holding new references, most first (capped)
+    // histogram
+    std::string topType;
+    double topTypeShare = 0;
+    bool dominant50 = false, dominant75 = false, dominant90 = false;
+    // owners
+    uint32_t ownerMods = 0;  // non-Bethesda masters whose records it overrides
+    bool patchLike = false;
+    std::vector<TagRow> tags;
+    std::vector<std::string> unresolvedSamples;  // the first few overrides with no master copy: "owner.esm:xxxxxx [TYPE] why"
+    uint32_t unknownText = 0;  // localized strings that could not be read (left out of the comparison)
+    std::vector<std::string> focused75Types, focused90Types;
+    std::string category, categoryRule;  // see Categorize
+    double seconds = 0;
+};
+
+// The category scheme: first matching rule wins. Returns the category and the id of the rule.
+void Categorize(const Profile& p, std::string* category, std::string* rule);
+// The rules in order: id, category, text.
+struct CategoryRule {
+    const char* id;
+    const char* category;
+    const char* text;
+};
+const std::vector<CategoryRule>& CategoryRules();
+
+class Profiler {
+public:
+    Profiler(const PatternCatalog& catalog, Options opt);
+    ~Profiler();
+    // False with *error when the plugin cannot be read (the profile then holds the error too).
+    bool Run(const std::wstring& path, Profile* out, std::string* error);
+    // Masters found as two different files since the last call, one line each.
+    std::vector<std::string> TakeAmbiguous();
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+// One JSON object for a profile.
+Value ToJson(const Profile& p);
+
+// The tables, written as plugins are added: plugins, types, signatures, masters, owners, tags, evidence, cells (CSV).
+class TableWriter {
+public:
+    // The folder is created; `suffix` (a shard number) is put before ".csv".
+    TableWriter(const std::wstring& dir, const std::string& suffix = "");
+    ~TableWriter();
+    bool ok() const;
+    const std::string& error() const;
+    void Add(const Profile& p, const Options& opt);
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace skqe::edit::profile
