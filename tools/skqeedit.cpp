@@ -2355,7 +2355,7 @@ was not asked to change as it was.
       order is the game's: the five base masters, Skyrim.ccc (beside the Data
       folder), then plugins.txt.
   skqeedit navmesh-world --plugins <list file> --csv <out.csv> [--member N | --all] [--mirrors] [--flip] [--rule ID,..]
-      The navmesh rules (C-NAVM-018 to 048) over a load order given as a list of plugin paths: the findings of the last
+      The navmesh rules (C-NAVM-018 to 049) over a load order given as a list of plugin paths: the findings of the last
       plugin, of plugin N or of every plugin, judged against the winners of the whole list.
   skqeedit navmesh-report <plugin|folder|--list file>... --out <folder> [--data <folder>]... [--shard i/n] [--no-overlap] [--no-rules] [--cap N]
       Tables for many plugins: navmesh connections across cells that do not touch, empty navmeshes, navmeshes in several
