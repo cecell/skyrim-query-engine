@@ -135,9 +135,9 @@ void TestScanInfoMap() {
     CHECK(Rule(p.File(), "C-NAVM-039") == 1);
     p.extraCellC = navfin_tests::Door(0xA00, 0, 3500, 1500, 0);
     CHECK(Rule(p.File(), "C-NAVM-039") == 0);
-    // A door with no teleport data is no door a navmesh can link.
+    // A door with an XNDP and no teleport data is a door the navmesh may link (interior doors that open have no XTEL).
     p.extraCellC = navfin_tests::XndpOnlyRef(0xA00, navfin_tests::Xndp(0x800, 0));
-    CHECK(Rule(p.File(), "C-NAVM-039") == 1);
+    CHECK(Rule(p.File(), "C-NAVM-039") == 0);
     // A portal to itself is no connection to list.
     p = Pair();
     p.c.links.push_back({0, 0x00000800, 1});

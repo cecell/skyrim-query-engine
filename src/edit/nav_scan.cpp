@@ -357,11 +357,11 @@ bool HasLinkTo(const Nav& n, Handle id) {
 }
 }  // namespace
 
-bool NavWorld::DoorIsInvalid(const std::string& key) {
+bool NavWorld::DoorIsDeleted(const std::string& key) {
     if (!doorsDone_) {
         doorsDone_ = true;
         for (NavCache::Loaded* m : members_)
-            for (const navfin::ScanDoor& d : m->scan->doors) doorDeleted_[d.key] = d.deleted || !d.hasXtel;
+            for (const navfin::ScanDoor& d : m->scan->doors) doorDeleted_[d.key] = d.deleted;
     }
     auto it = doorDeleted_.find(key);
     return it != doorDeleted_.end() && it->second;
@@ -458,10 +458,10 @@ void NavWorld::CheckNavs(size_t idx, const Options& opt, std::vector<Finding>* o
         if (opt.Want("C-NAVM-039")) {
             std::set<navfin::Handle> said;
             for (const navfin::DLink& d : nav->doors) {
-                if (!d.door || !said.insert(d.door).second || !DoorIsInvalid(cache_.Text(d.door))) continue;
+                if (!d.door || !said.insert(d.door).second || !DoorIsDeleted(cache_.Text(d.door))) continue;
                 Finding f = fin("C-NAVM-039");
                 f.other = cache_.Proper(d.door);
-                f.what = "the navmesh has a door link to " + f.other + ", but that door reference is deleted or has no teleport data (an invalid door portal)";
+                f.what = "the navmesh has a door link to " + f.other + ", but that door reference is deleted (an invalid door portal)";
                 out->push_back(std::move(f));
             }
         }
