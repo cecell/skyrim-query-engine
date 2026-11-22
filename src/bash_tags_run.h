@@ -11,10 +11,12 @@
 // by path. A name is refused as ambiguous when the same input also lists another file of that name by path.
 #pragma once
 
+#include <functional>
 #include <string>
 #include <vector>
 
 #include "pattern_engine.h"
+#include "profile.h"
 
 namespace skqe::profile {
 
@@ -39,6 +41,19 @@ struct BashTagsResult {
 // none). False with *error when something cannot be resolved or is ambiguous.
 bool ResolveBashTagsInput(const BashTagsRun& run, const std::wstring& data, std::vector<std::wstring>* files, std::wstring* txtLoadOrder,
                           std::string* error);
+
+// One Profile per file, in input order: called once for each file as soon as it and every file before it are done (one call at a time, under a
+// lock, from a worker thread). `ok` is false with `error` set when the plugin could not be read (the profile then holds the error too).
+using ProfileSink = std::function<void(size_t index, Profile& profile, bool ok, const std::string& error)>;
+
+// Profiles `files` with one Profiler per thread (threads 0: one per core, at most 16; always 1 when opt.itm, which uses a process-wide masters
+// folder) and hands the results to `sink` in input order. Returns the masters found as two different files ("name: a (used) and b differ").
+// Both RunBashTags and `skqeedit profile` go through it.
+std::vector<std::string> RunProfiles(const PatternCatalog& catalog, const Options& opt, const std::vector<std::wstring>& files, unsigned threads,
+                                     const ProfileSink& sink);
+
+// The plugin paths of a list file: one per line (a UTF-8 BOM and CR LF dropped, blank lines skipped); nothing is checked or de-duplicated.
+bool ReadPluginList(const std::wstring& listFile, std::vector<std::wstring>* files, std::string* error);
 
 // False with result->error when the run is refused (bad input, no tag table, no Data folder for a load order).
 bool RunBashTags(const PatternCatalog& catalog, const BashTagsRun& run, BashTagsResult* result);

@@ -72,12 +72,13 @@ void PrintProfileText(const skqe::profile::Profile& p, bool tagsKnown) {
 }
 
 // profile <plugin|folder>... [--list file] [--data <folder>]... [--load-order plugins.txt] [--json | --csv] [--out <folder>]
-//         [--bash-tags-csv <file>] [--shard i/n] [--no-itm] [--no-tags] [--tags <bash_tags.csv>] [--itm-masters <folder>] [--evidence N] [--ccc <Skyrim.ccc>]
+//         [--bash-tags-csv <file>] [--shard i/n] [--threads N] [--no-itm] [--no-tags] [--tags <bash_tags.csv>] [--itm-masters <folder>] [--evidence N] [--ccc <Skyrim.ccc>]
 int CmdProfile(const std::vector<std::wstring>& args) {
     std::vector<std::wstring> files, dirs;
     std::wstring out, tagsCsv, loadOrder, tagsFile, itmMasters, ccc, shardText;
     bool json = false, csv = false, noItm = false, noTags = false, orderedLists = false, compat = false;
     int shard = 0, shards = 1;
+    unsigned threads = 0;
     skqe::profile::Options opt;
     for (size_t i = 0; i < args.size(); ++i) {
         const std::wstring& a = args[i];
@@ -182,18 +183,17 @@ int CmdProfile(const std::vector<std::wstring>& args) {
             return 2;
         }
     }
-    skqe::profile::Profiler profiler(cat, opt);
     size_t done = 0, failed = 0, mine = 0;
     const auto t0 = std::chrono::steady_clock::now();
     if (csv) puts("plugin,category,records,new,override,only_overrides,new_refs,top_type,top_type_share,owner_mods,patch_like,tags");
-    for (size_t i = 0; i < files.size(); ++i) {
-        if (static_cast<int>(i % static_cast<size_t>(shards)) != shard) continue;
+    std::vector<std::wstring> mineFiles;
+    for (size_t i = 0; i < files.size(); ++i)
+        if (static_cast<int>(i % static_cast<size_t>(shards)) == shard) mineFiles.push_back(files[i]);
+    const size_t allCount = files.size();
+    const std::vector<std::string> ambiguousMasters = skqe::profile::RunProfiles(cat, opt, mineFiles, threads, [&](size_t i, skqe::profile::Profile& p, bool ok, const std::string& err) {
         ++mine;
-        skqe::profile::Profile p;
-        std::string err;
-        const bool ok = profiler.Run(files[i], &p, &err);
         ok ? ++done : ++failed;
-        if (!ok) fprintf(stderr, "%ls: %s\n", files[i].c_str(), err.c_str());
+        if (!ok) fprintf(stderr, "%ls: %s\n", mineFiles[i].c_str(), err.c_str());
         if (writer) writer->Add(p, opt);
         if (tagsOut) {
             const std::string row = skqe::profile::BashTagsCsvRow(p);
@@ -209,14 +209,14 @@ int CmdProfile(const std::vector<std::wstring>& args) {
             printf("%s,%s,%u,%u,%u,%d,%u,%s,%.3f,%u,%d,%s\n", CsvField(p.name).c_str(), CsvField(p.category).c_str(), p.records, p.added,
                    p.overrides, p.added + p.injected == 0 && p.records > 0, p.newRefs, p.topType.c_str(), p.topTypeShare, p.ownerMods, p.patchLike,
                    CsvField(tags).c_str());
-        } else if (!writer || files.size() <= 3) {
+        } else if (!writer || allCount <= 3) {
             PrintProfileText(p, opt.tags != nullptr);
         }
         if (writer && mine % 100 == 0)
             fprintf(stderr, "%zu plugins done (%.0f s)\n", mine, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
-    }
+    });
     if (tagsOut) fclose(tagsOut);
-    for (const auto& a : profiler.TakeAmbiguous()) fprintf(stderr, "ambiguous master: %s\n", a.c_str());
+    for (const auto& a : ambiguousMasters) fprintf(stderr, "ambiguous master: %s\n", a.c_str());
     if (writer) printf("profile: %zu plugin(s) read, %zu not, tables in %ls\n", done, failed, out.c_str());
     return failed && !done ? 1 : 0;
 }

@@ -210,6 +210,66 @@ bool ResolveBashTagsInput(const BashTagsRun& run, const std::wstring& data, std:
     return true;
 }
 
+bool ReadPluginList(const std::wstring& listFile, std::vector<std::wstring>* files, std::string* error) {
+    std::vector<std::wstring> lines;
+    if (!ReadAllLines(listFile, &lines)) {
+        *error = "cannot read " + Narrow(listFile);
+        return false;
+    }
+    for (const auto& l : lines) {
+        std::wstring t = l;
+        while (!t.empty() && (t.back() == L' ' || t.back() == L'	')) t.pop_back();
+        if (!t.empty()) files->push_back(t);
+    }
+    return true;
+}
+
+std::vector<std::string> RunProfiles(const PatternCatalog& catalog, const Options& opt, const std::vector<std::wstring>& files, unsigned threads,
+                                     const ProfileSink& sink) {
+    if (files.empty()) return {};
+    if (opt.itm) threads = 1;
+    if (!threads) threads = std::min(16u, std::max(1u, std::thread::hardware_concurrency()));
+    threads = std::max(1u, std::min<unsigned>(threads, static_cast<unsigned>(files.size())));
+    std::vector<std::unique_ptr<Profile>> slot(files.size());
+    std::vector<char> done(files.size(), 0), ok(files.size(), 0);
+    std::vector<std::string> errs(files.size());
+    std::atomic<size_t> next{0};
+    size_t emitted = 0;
+    std::mutex mu;
+    std::set<std::string> ambiguous;
+    auto work = [&]() {
+        Profiler profiler(catalog, opt);
+        for (size_t i; (i = next.fetch_add(1)) < files.size();) {
+            auto p = std::make_unique<Profile>();
+            std::string e;
+            bool good = false;
+            try {
+                good = profiler.Run(files[i], p.get(), &e);
+            } catch (const std::exception& ex) {
+                good = false;
+                e = ex.what();
+                p->path = files[i];
+                p->error = e;
+            }
+            std::lock_guard<std::mutex> lock(mu);
+            slot[i] = std::move(p);
+            ok[i] = good, errs[i] = e, done[i] = 1;
+            while (emitted < files.size() && done[emitted]) {
+                sink(emitted, *slot[emitted], ok[emitted] != 0, errs[emitted]);
+                slot[emitted].reset();
+                ++emitted;
+            }
+        }
+        std::lock_guard<std::mutex> lock(mu);
+        for (const auto& a : profiler.TakeAmbiguous()) ambiguous.insert(a);
+    };
+    std::vector<std::thread> pool;
+    for (unsigned t = 1; t < threads; ++t) pool.emplace_back(work);
+    work();
+    for (auto& t : pool) t.join();
+    return {ambiguous.begin(), ambiguous.end()};
+}
+
 bool RunBashTags(const PatternCatalog& catalog, const BashTagsRun& run, BashTagsResult* result) {
     const auto t0 = std::chrono::steady_clock::now();
     std::wstring data = run.data;
@@ -279,37 +339,17 @@ bool RunBashTags(const PatternCatalog& catalog, const BashTagsRun& run, BashTags
         if (fs::exists(guess, ec)) opt.cccPath = guess.wstring();
     }
 
-    unsigned threads = run.threads ? run.threads : std::min(16u, std::max(1u, std::thread::hardware_concurrency()));
-    threads = std::max(1u, std::min<unsigned>(threads, static_cast<unsigned>(files.size())));
     std::vector<std::string> rows(files.size()), problems(files.size());
     std::vector<char> failed(files.size(), 0);
-    std::atomic<size_t> next{0};
-    std::mutex mu;
-    std::set<std::string> ambiguous;
-    auto work = [&]() {
-        Profiler profiler(catalog, opt);
-        for (size_t i; (i = next.fetch_add(1)) < files.size();) {
-            Profile p;
-            std::string e;
-            try {
-                if (profiler.Run(files[i], &p, &e)) {
-                    rows[i] = BashTagsCsvRow(p);
-                } else {
-                    failed[i] = 1;
-                    problems[i] = Narrow(files[i]) + ": " + e;
-                }
-            } catch (const std::exception& ex) {
-                failed[i] = 1;
-                problems[i] = Narrow(files[i]) + ": " + ex.what();
-            }
+    const std::vector<std::string> amb = RunProfiles(catalog, opt, files, run.threads, [&](size_t i, Profile& p, bool ok, const std::string& e) {
+        if (ok) {
+            rows[i] = BashTagsCsvRow(p);
+        } else {
+            failed[i] = 1;
+            problems[i] = Narrow(files[i]) + ": " + e;
         }
-        std::lock_guard<std::mutex> lock(mu);
-        for (const auto& a : profiler.TakeAmbiguous()) ambiguous.insert(a);
-    };
-    std::vector<std::thread> pool;
-    for (unsigned t = 1; t < threads; ++t) pool.emplace_back(work);
-    work();
-    for (auto& t : pool) t.join();
+    });
+    std::set<std::string> ambiguous(amb.begin(), amb.end());
 
     result->csv = BashTagsCsvHeader();
     for (size_t i = 0; i < files.size(); ++i) {

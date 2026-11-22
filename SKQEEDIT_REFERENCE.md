@@ -328,7 +328,7 @@ counting only the records the plugin holds itself:
 
 ## Mod profile and bash tags: `profile`
 
-`skqeedit profile <plugin|folder>... [--list file] [--data <folder>]... [--load-order plugins.txt] [--json | --csv] [--out <folder>] [--bash-tags-csv <file>] [--shard i/n] [--tag-lists ordered|unordered] [--tags-compat analyzer] [--base-copy winning|defining] [--no-itm] [--no-tags] [--tags <csv>] [--itm-masters <folder>] [--evidence N] [--ccc <Skyrim.ccc>]`
+`skqeedit profile <plugin|folder>... [--list file] [--data <folder>]... [--load-order plugins.txt] [--json | --csv] [--out <folder>] [--bash-tags-csv <file>] [--shard i/n] [--threads N] [--tag-lists ordered|unordered] [--tags-compat analyzer] [--base-copy winning|defining] [--no-itm] [--no-tags] [--tags <csv>] [--itm-masters <folder>] [--evidence N] [--ccc <Skyrim.ccc>]`
 is read only (it never writes a plugin or a Data folder). Per plugin it answers, from the records:
 
 1. New records (a FormID that names the plugin itself) against overrides, per record type; how many new records are placed references
@@ -358,6 +358,8 @@ Masters are looked for in the plugin's own folder, then in the `--data` folders.
 reported (`mastersAmbiguous`, `masters.csv` note, stderr); the first is used and the other is never swapped in. `--itm-masters` makes
 the ITM check look for masters in that folder instead of next to the plugin. With `--load-order plugins.txt` and `--data`, and no
 plugin named, every plugin of the game's load order is profiled.
+
+The plugins are profiled by one `Profiler` per thread (`--threads N`, default one per core up to 16, always 1 with ITM) and written in input order, so the tables do not depend on the thread count; `--list` and `bash-tags` share the runner in `src/bash_tags_run.h` (`RunProfiles`, `ReadPluginList`).
 
 `--out <folder>` writes one set of CSV tables (a `.i` before `.csv` with `--shard i/n`): `plugins` (one row per plugin), `types` (per
 plugin and type), `signatures` (per plugin, type and field signature, with `tags`, `uncovered_fields` and `all_uncovered` to join
