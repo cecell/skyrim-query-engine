@@ -124,6 +124,8 @@ void SortValues(std::vector<Value>* v) {
 // Fields that are sets of unrelated entries: order is no change. Positional lists (OBND, destructible stages, DALC, objectives ...) are not.
 bool SetLike(const std::string& field) {
     static const std::set<std::string> k = {"KWDA", "SNAM", "SPLO", "PKID", "XCLR", "INAM", "PRKR", "SPOR", "OCOR", "GWOR", "ECOR"};
+    static const std::set<std::string> members = {"DATA.skill_boosts"};  // a list of (skill, boost) pairs: any order
+    if (members.count(field)) return true;
     for (const auto& a : recdiff::Split(field, '|'))
         for (const auto& b : recdiff::Split(a, ','))
             for (const auto& c : recdiff::Split(b, '+'))

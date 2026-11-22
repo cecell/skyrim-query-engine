@@ -1,9 +1,8 @@
 // Bash tags, computed from the records. A bash tag says that a plugin's changes to some fields should be carried
 // forward when a bashed patch merges the load order ("Names", "Stats", "Delev", "C.Water" ...). The rules live in
-// data/bash_tags.csv: one row per record type and field, with a comparison mode. The table comes from the user's own bash tag
-// configuration (field paths, flag bits, comparison modes, written for an earlier tool), translated to skqe's field names. It is not a
-// copy of Wrye Bash's tag definitions and departs from them in places (the record flag tags, SpellStats ...); a later round rebuilds it
-// from Wrye Bash's documentation and source.
+// data/bash_tags.csv: one row per record type and field, with a comparison mode. It is derived from Wrye Bash's documentation (the v316
+// Advanced Readme) and checked against its behaviour, with skqe's field names. data/bash_tags_analyzer.csv holds the rules of the user's
+// earlier analyzer (--tags-compat analyzer).
 //
 //   tag,record,field,flag_bit,mode
 //
@@ -13,18 +12,22 @@
 //   "SIG.a,SIG.b"                   list_relev only: the tuple members; the first one names the entry
 //   "SIG.a|SIG.b"                   equivalent only: two names of one field
 // mode:
-//   default     the field's values differ from the overridden copy (a missing subrecord against a present one differs)
+//   default     the field's values differ from ANY master's own copy of the record (a missing subrecord against a present one differs)
+//   winner      the field's values differ from the winning copy (spell and AI package lists, R.ChangeSpells)
 //   flag_bits   only bit `flag_bit` (1 = lowest) of the flags field is compared
-//   list_add    an entry of the override's list is not in the master's list, or occurs more often (instances counted)
-//   list_delev  an entry of the master's list is missing from the override's, or occurs less often
+//   entry_add / entry_remove / entry_change
+//               list entries compared whole against the last master's list: equal entries first, then entries with one key
+//               (the first member) are changes, the rest are added (source) or removed (master)
+//   delev       an entry (by its first member) that some master has and the plugin's list lacks
 //   list_relev  entries present in both lists whose tuple of members differs
-//   equivalent  two names of one field: whichever is present in each copy is compared
-//   flag_count  (analyzer compatibility only) how many bits of a flags field are set
+//   list_add / list_delev / equivalent / flag_count   rules of the analyzer table only (data/bash_tags_analyzer.csv)
 //
-// A field may be "<flags>": the record header flags (compression bit left out).
+// A field may be "<flags>" (the record header flags without the compression bit) or "<flags32>" (all 32 bits).
 //
-// The overridden copy is the winning copy among the plugin's own masters (profile.h). New records and deleted
-// records are never tagged.
+// Wrye Bash's behaviour that Evaluate follows: new records are never tagged (the caller passes overrides only), a FormID into a plugin that is not
+// loaded skips the record for the tag, an interior cell's water height is not carried. A table loaded with LoadAnalyzerData compares with the winner only.
+//
+// New records, deleted records and ignored records are never tagged.
 #pragma once
 
 #include <functional>
