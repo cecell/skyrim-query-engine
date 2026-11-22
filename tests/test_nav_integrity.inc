@@ -1,0 +1,286 @@
+// Navmesh integrity checks on plain data (nav_integrity.h): one failing and one passing navmesh per rule, the geometry
+// helpers, and the pair checks between two navmeshes of a cell. The navmeshes are small and drawn by hand.
+//
+// The clean mesh is a 100 x 100 square in the plane z = 0:
+//
+//   v3(0,100)  v2(100,100)
+//   v0(0,0)    v1(100,0)
+//
+// with t0 (v0 v1 v2) and t1 (v0 v2 v3), both counter-clockwise seen from above. Edge 2 of t0 (v2 to v0) and edge 0 of t1
+// (v0 to v2) are the diagonal, linked to each other; every other edge is open.
+
+
+namespace navint_tests {
+
+using ::skqe::edit::navfin::Nav;
+using ::skqe::edit::navfin::Tri;
+using ::skqe::edit::navfin::V3;
+namespace ni = ::skqe::edit::navint;
+
+Nav Square() {
+    Nav n;
+    n.verts = {{0, 0, 0}, {100, 0, 0}, {100, 100, 0}, {0, 100, 0}};
+    Tri a, b;
+    a.v[0] = 0, a.v[1] = 1, a.v[2] = 2;
+    a.slot[2] = 1;
+    b.v[0] = 0, b.v[1] = 2, b.v[2] = 3;
+    b.slot[0] = 0;
+    n.tris = {a, b};
+    return n;
+}
+
+Tri T(uint16_t a, uint16_t b, uint16_t c) {
+    Tri t;
+    t.v[0] = a, t.v[1] = b, t.v[2] = c;
+    return t;
+}
+
+size_t Count(const Nav& n, const char* rule, bool withMirrors = false) {
+    std::vector<ni::Issue> out;
+    ni::CheckMesh(n, &out);
+    size_t c = 0;
+    for (const auto& i : out) c += std::string(i.rule) == rule && (withMirrors || !i.mirror);
+    return c;
+}
+
+size_t CountBetween(const Nav& a, const Nav& b, const char* rule) {
+    std::vector<ni::Issue> out;
+    ni::CheckBetween(a, b, &out);
+    size_t c = 0;
+    for (const auto& i : out) c += std::string(i.rule) == rule;
+    return c;
+}
+
+void TestNavIntClean() {
+    const Nav n = Square();
+    std::vector<ni::Issue> out;
+    ni::CheckMesh(n, &out);
+    CHECK(out.empty());
+}
+
+void TestNavIntDownfacing() {
+    Nav n;
+    n.verts = {{0, 0, 0}, {100, 0, 0}, {0, 100, 0}};
+    n.tris = {T(0, 2, 1)};  // clockwise seen from above
+    CHECK(Count(n, ni::kDownfacing) == 1);
+    n.tris = {T(0, 1, 2)};
+    CHECK(Count(n, ni::kDownfacing) == 0);
+    // No area: never downfacing. A vertical triangle (normal horizontal) is not downfacing either.
+    n.verts = {{0, 0, 0}, {50, 0, 0}, {100, 0, 0}};
+    n.tris = {T(0, 2, 1)};
+    CHECK(Count(n, ni::kDownfacing) == 0);
+    n.verts = {{0, 0, 0}, {100, 0, 0}, {100, 0, 50}};
+    n.tris = {T(0, 1, 2)};
+    CHECK(Count(n, ni::kDownfacing) == 0);
+    // Only the clockwise one of the clean square's triangles is named.
+    n = Square();
+    n.tris[1].v[1] = 3, n.tris[1].v[2] = 2;  // t1 (v0 v3 v2): clockwise
+    CHECK(Count(n, ni::kDownfacing) == 1);
+    std::vector<ni::Issue> out;
+    ni::CheckMesh(n, &out);
+    bool named = false;
+    for (const auto& i : out) named = named || (std::string(i.rule) == ni::kDownfacing && i.tri == 1);
+    CHECK(named);
+}
+
+void TestNavIntWinding() {
+    // t1 wound the other way: the diagonal is run in the same direction by both triangles.
+    Nav n = Square();
+    n.tris[1].v[1] = 3, n.tris[1].v[2] = 2;
+    CHECK(Count(n, ni::kOppositeNormals) == 1);        // one pair
+    CHECK(Count(n, ni::kOppositeNormals, true) == 2);  // a log prints it from both triangles
+    CHECK(Count(Square(), ni::kOppositeNormals, true) == 0);
+}
+
+void TestNavIntShouldBeLinked() {
+    Nav n = Square();
+    n.tris[0].slot[2] = 0xFFFF;
+    n.tris[1].slot[0] = 0xFFFF;
+    CHECK(Count(n, ni::kShouldBeLinked) == 1 && Count(n, ni::kShouldBeLinked, true) == 2);
+    // One side only: the test fails from both triangles (and the one-way link is reported on its own).
+    n = Square();
+    n.tris[0].slot[2] = 0xFFFF;
+    CHECK(Count(n, ni::kShouldBeLinked) == 1);
+    CHECK(Count(n, ni::kLinkNoBack) == 1);
+    // A portal on the edge: not linked.
+    n = Square();
+    n.tris[0].word = 4, n.tris[0].slot[2] = 0;
+    n.links = {{0, 7, 3}};
+    CHECK(Count(n, ni::kShouldBeLinked) >= 1);
+    // Linked properly: nothing.
+    CHECK(Count(Square(), ni::kShouldBeLinked, true) == 0);
+}
+
+void TestNavIntLinkConsistency() {
+    // The back link exists but the edge does not run between the same vertices (a second vertex at the same place).
+    Nav n = Square();
+    n.verts.push_back({0, 0, 0});
+    n.tris[1].v[0] = 4;
+    CHECK(Count(n, ni::kLinkVerticesDiffer) == 2);  // from each triangle
+    CHECK(Count(n, ni::kLinkNoBack) == 0);
+    CHECK(Count(n, ni::kShouldBeLinked, true) == 0);  // they share one vertex index only
+    CHECK(Count(Square(), ni::kLinkVerticesDiffer) == 0);
+    // A link to a triangle that does not link back.
+    n = Square();
+    n.tris[0].slot[2] = 0xFFFF;
+    CHECK(Count(n, ni::kLinkNoBack) == 1);
+    // A link that points past the triangles is the index rules', not this one's.
+    n = Square();
+    n.tris[0].slot[0] = 9;
+    CHECK(Count(n, ni::kLinkNoBack) == 0);
+}
+
+void TestNavIntSameTarget() {
+    Nav n = Square();
+    n.tris[0].slot[0] = 1;  // edges 0 and 2 both name t1
+    CHECK(Count(n, ni::kSameTarget) == 1);
+    CHECK(Count(Square(), ni::kSameTarget) == 0);
+    // Two open edges, or two portals, are not a target.
+    n = Square();
+    n.tris[0].word = 3, n.tris[0].slot[0] = 0, n.tris[0].slot[1] = 0;
+    n.links = {{0, 7, 3}};
+    CHECK(Count(n, ni::kSameTarget) == 0);
+}
+
+void TestNavIntLinkTables() {
+    Nav n = Square();
+    n.tris[0].word = 1, n.tris[0].slot[0] = 5;
+    CHECK(Count(n, ni::kBadEdgeLinkIndex) == 1);
+    n.links = {{0, 7, 3}, {0, 7, 3}, {0, 7, 3}, {0, 7, 3}, {0, 7, 3}, {0, 7, 3}};
+    CHECK(Count(n, ni::kBadEdgeLinkIndex) == 0);
+    n = Square();
+    n.doors = {{9, 3834344435u, 1}};
+    CHECK(Count(n, ni::kDoorLinkTriangle) == 1);
+    n.doors = {{1, 3834344435u, 1}};
+    CHECK(Count(n, ni::kDoorLinkTriangle) == 0);
+}
+
+void TestNavIntDuplicateVertices() {
+    Nav n = Square();
+    n.verts.push_back({0.005f, 0, 0});
+    CHECK(Count(n, ni::kDuplicateVertex) == 1);
+    n = Square();
+    n.verts.push_back({0.02f, 0, 0});
+    CHECK(Count(n, ni::kDuplicateVertex) == 0);
+    n = Square();
+    n.verts.push_back({0, 0, 0.5f});
+    CHECK(Count(n, ni::kDuplicateVertex) == 0);
+    // Three at one place: the second and the third each name the first.
+    n = Square();
+    n.verts.push_back({0, 0, 0});
+    n.verts.push_back({0, 0, 0});
+    CHECK(Count(n, ni::kDuplicateVertex) == 2);
+}
+
+void TestNavIntCoincidentEdges() {
+    // The diagonal made of two vertex pairs that are the same points, no link: two open edges on top of one another.
+    Nav n = Square();
+    n.verts.push_back({0, 0, 0});
+    n.tris[1].v[0] = 4;
+    n.tris[0].slot[2] = 0xFFFF, n.tris[1].slot[0] = 0xFFFF;
+    CHECK(Count(n, ni::kCoincidentTight) == 1 && Count(n, ni::kCoincidentLoose) == 0);
+    n.verts[4] = {0.5f, 0, 0};  // half a unit off: the loose band
+    CHECK(Count(n, ni::kCoincidentTight) == 0 && Count(n, ni::kCoincidentLoose) == 1);
+    n.verts[4] = {5, 0, 0};  // five units off: neither (and not collinear)
+    CHECK(Count(n, ni::kCoincidentTight) == 0 && Count(n, ni::kCoincidentLoose) == 0 && Count(n, ni::kCollinearOverlap) == 0);
+    // The same vertex indices are the should-be-linked rule's, not a coincidence by position.
+    n = Square();
+    n.tris[0].slot[2] = 0xFFFF, n.tris[1].slot[0] = 0xFFFF;
+    CHECK(Count(n, ni::kCoincidentTight) == 0 && Count(n, ni::kShouldBeLinked) == 1);
+    // Linked edges are not open.
+    CHECK(Count(Square(), ni::kCoincidentTight) == 0);
+}
+
+void TestNavIntCollinear() {
+    Nav n;
+    n.verts = {{0, 0, 0}, {100, 0, 0}, {50, 50, 0}, {160, 0, 0}, {60, 0, 0}, {110, -50, 0}};
+    n.tris = {T(0, 1, 2), T(3, 4, 5)};  // edge 0 of t0 runs 0..100, edge 0 of t1 runs 160..60 on the same line
+    CHECK(Count(n, ni::kCollinearOverlap) == 1);
+    n.verts[3] = {250, 0, 0}, n.verts[4] = {150, 0, 0}, n.verts[5] = {200, -50, 0};  // no overlap
+    CHECK(Count(n, ni::kCollinearOverlap) == 0);
+    n.verts = {{0, 0, 0}, {100, 0, 0}, {50, 50, 0}, {160, 0, 5}, {60, 0, 5}, {110, -50, 5}};  // parallel five units above
+    CHECK(Count(n, ni::kCollinearOverlap) == 0);
+    // An edge that lies inside a longer one (a T-junction's short side) overlaps along its whole length.
+    n.verts = {{0, 0, 0}, {100, 0, 0}, {50, 50, 0}, {70, 0, 0}, {30, 0, 0}, {50, -50, 0}};
+    CHECK(Count(n, ni::kCollinearOverlap) == 1);
+}
+
+void TestNavIntFolded() {
+    Nav n;
+    n.verts = {{0, 0, 0}, {100, 0, 0}, {100, 100, 0}, {50, 50, 0}};
+    n.tris = {T(0, 1, 2), T(0, 1, 3)};  // both above the edge v0 v1
+    CHECK(Count(n, ni::kFolded) == 1);
+    n.verts[3] = {50, -50, 0};  // below: a proper neighbour
+    CHECK(Count(n, ni::kFolded) == 0);
+    n.verts[3] = {50, 0, 0};  // on the line: no side, nothing to say here
+    CHECK(Count(n, ni::kFolded) == 0);
+    CHECK(Count(Square(), ni::kFolded) == 0);
+}
+
+void TestNavIntPlanFlat() {
+    Nav n;
+    n.verts = {{0, 0, 0}, {100, 0, 0}, {100, 0, 50}};
+    n.tris = {T(0, 1, 2)};
+    CHECK(Count(n, ni::kPlanFlat) == 1);
+    n.verts[2] = {100, 10, 50};
+    CHECK(Count(n, ni::kPlanFlat) == 0);
+    // A repeated index is C-NAVM-013's.
+    n.tris = {T(0, 1, 1)};
+    CHECK(Count(n, ni::kPlanFlat) == 0);
+}
+
+void TestNavIntBetween() {
+    Nav a, b;
+    a.verts = {{0, 0, 0}, {100, 0, 0}, {50, 50, 0}};
+    a.tris = {T(0, 1, 2)};
+    b.verts = {{100, 0, 0}, {0, 0, 0}, {50, -50, 0}};  // edge 0 of b runs 100,0 to 0,0: the same segment, reversed
+    b.tris = {T(0, 1, 2)};
+    CHECK(CountBetween(a, b, ni::kCoincidentTight) == 1);
+    b.verts[0] = {100, 0.4f, 0}, b.verts[1] = {0, 0.4f, 0};
+    CHECK(CountBetween(a, b, ni::kCoincidentTight) == 0 && CountBetween(a, b, ni::kCoincidentLoose) == 1);
+    b.verts = {{100, 20, 0}, {0, 20, 0}, {50, -50, 0}};
+    CHECK(CountBetween(a, b, ni::kCoincidentLoose) == 0 && CountBetween(a, b, ni::kCollinearOverlap) == 0);
+    b.verts = {{150, 0, 0}, {50, 0, 0}, {100, -50, 0}};  // half on top
+    CHECK(CountBetween(a, b, ni::kCollinearOverlap) == 1);
+}
+
+void TestNavIntGeometry() {
+    const V3 a{0, 0, 0}, b{100, 0, 100}, c{0, 100, 0};
+    CHECK(ni::PointInTriangleXY(10, 10, a, b, c) && ni::PointInTriangleXY(0, 0, a, b, c) && ni::PointInTriangleXY(50, 50, a, b, c));
+    CHECK(!ni::PointInTriangleXY(60, 60, a, b, c) && !ni::PointInTriangleXY(-1, 10, a, b, c));
+    CHECK(!ni::PointInTriangleXY(0, 0, V3{0, 0, 0}, V3{10, 0, 0}, V3{20, 0, 0}));  // no area
+    double z = -1;
+    CHECK(ni::PlaneZ(a, b, c, 50, 25, &z) && std::fabs(z - 50) < 1e-9);
+    CHECK(!ni::PlaneZ(V3{0, 0, 0}, V3{10, 0, 0}, V3{10, 0, 10}, 1, 1, &z));
+    // A centroid share: a triangle inside a larger one, away from it, and under a triangle flagged 0x20.
+    Nav big, small;
+    big.verts = {{-100, -100, 0}, {300, -100, 0}, {-100, 300, 0}};
+    big.tris = {T(0, 1, 2)};
+    small.verts = {{0, 0, 0}, {50, 0, 0}, {0, 50, 0}};
+    small.tris = {T(0, 1, 2)};
+    CHECK(ni::CentroidShare(small, big) == 1.0 && ni::CentroidShare(big, small) == 0.0);
+    big.tris[0].word = 0x20;
+    CHECK(ni::CentroidShare(small, big) == 0.0);
+    const Nav sq = Square();
+    ni::TriGrid g(sq);
+    CHECK(g.Find(80, 20) == 0 && g.Find(20, 80) == 1 && g.Find(150, 50) == -1);
+}
+
+void RunNavIntegrityTests() {
+    TestNavIntClean();
+    TestNavIntDownfacing();
+    TestNavIntWinding();
+    TestNavIntShouldBeLinked();
+    TestNavIntLinkConsistency();
+    TestNavIntSameTarget();
+    TestNavIntLinkTables();
+    TestNavIntDuplicateVertices();
+    TestNavIntCoincidentEdges();
+    TestNavIntCollinear();
+    TestNavIntFolded();
+    TestNavIntPlanFlat();
+    TestNavIntBetween();
+    TestNavIntGeometry();
+}
+
+}  // namespace navint_tests
