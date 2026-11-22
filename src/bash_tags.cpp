@@ -109,6 +109,17 @@ std::map<std::string, std::vector<std::string>> Tuples(const SigMap& m, const st
     return out;
 }
 
+// Set comparison: repeated subrecords and list members in a canonical order.
+void SortValues(std::vector<Value>* v) {
+    auto canon = [](Value* x) {
+        if (x->kind() == Value::Kind::List) {
+            std::stable_sort(x->Items().begin(), x->Items().end(), [](const Value& a, const Value& b) { return Dump(a) < Dump(b); });
+        }
+    };
+    for (auto& x : *v) canon(&x);
+    std::stable_sort(v->begin(), v->end(), [](const Value& a, const Value& b) { return Dump(a) < Dump(b); });
+}
+
 }  // namespace
 
 bool Table::Parse(const std::string& csv, std::string* error) {
@@ -218,6 +229,10 @@ void Evaluate(const Table& table, const std::string& type, const SigMap& over, c
         switch (r.mode) {
             case Mode::Default: {
                 auto o = Pick(over, r.field), b = Pick(base, r.field);
+                if (table.unorderedLists()) {
+                    SortValues(&o);
+                    SortValues(&b);
+                }
                 if (SameValues(o, b)) break;
                 ev.what = b.empty() ? "added" : o.empty() ? "removed" : "changed";
                 ev.oldValue = DumpAll(b), ev.newValue = DumpAll(o);

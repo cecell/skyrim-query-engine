@@ -17,7 +17,7 @@ csv.field_size_limit(1 << 28)
 
 def rows(d, name):
     for p in sorted(glob.glob(os.path.join(d, name + ".csv")) + glob.glob(os.path.join(d, name + ".[0-9]*.csv"))):
-        with open(p, encoding="utf-8", newline="") as f:
+        with open(p, encoding="utf-8", errors="replace", newline="") as f:
             for r in csv.DictReader(f):
                 yield r
 

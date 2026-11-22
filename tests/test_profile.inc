@@ -562,25 +562,36 @@ void TestCategories() {
     e.error = "x";
     CHECK(cat(e) == "R01");
     CHECK(cat(Profile()) == "R02");
-    CHECK(cat(Shape(100, 10, 0, 2, "NPC_")) == "R03");
-    CHECK(cat(Shape(100, 90, 0, 2, "NPC_")) != "R03");           // mostly new: a patch rule needs mostly overrides
-    CHECK(cat(Shape(100, 90, 20, 0, "STAT")) == "R04");
-    CHECK(cat(Shape(100, 90, 0, 0, "ARMO")) == "R05");
-    CHECK(cat(Shape(100, 30, 0, 0, "ARMO")) == "R15");
-    CHECK(cat(Shape(100, 0, 0, 1, "LVLI")) == "R07");
-    CHECK(cat(Shape(100, 0, 0, 1, "CELL")) == "R09");
-    CHECK(cat(Shape(100, 0, 0, 1, "NPC_")) == "R10");
-    CHECK(cat(Shape(100, 0, 0, 1, "WEAP")) == "R11");
-    CHECK(cat(Shape(100, 0, 0, 1, "SPEL")) == "R12");
-    CHECK(cat(Shape(100, 0, 0, 1, "REFR")) == "R13");
-    CHECK(cat(Shape(100, 0, 0, 1, "GMST")) == "R14");
+    CHECK(cat(Shape(100, 10, 0, 2, "NPC_")) == "R03");           // two mods' records, mostly overrides
+    CHECK(cat(Shape(100, 90, 0, 2, "NPC_")) != "R03");           // mostly new: not a patch
+    CHECK(cat(Shape(100, 90, 20, 0, "CELL")) == "R04");          // new cells
+    CHECK(cat(Shape(100, 90, 20, 0, "NPC_")) == "R05");          // placed references, no new cell, new NPC_
+    CHECK(cat(Shape(100, 90, 20, 0, "STAT")) == "R06");
+    CHECK(cat(Shape(100, 90, 0, 0, "ARMO")) == "R07");
+    CHECK(cat(Shape(100, 90, 0, 0, "NPC_")) == "R08");           // (no refs: new actors)
+    CHECK(cat(Shape(100, 90, 0, 0, "QUST")) == "R09");
+    CHECK(cat(Shape(100, 90, 0, 0, "SPEL")) == "R10");
+    CHECK(cat(Shape(100, 90, 0, 0, "STAT")) == "R11");
+    CHECK(cat(Shape(100, 30, 0, 0, "ARMO")) == "R12");
+    CHECK(cat(Shape(100, 0, 0, 1, "LVLI")) == "R14");
+    CHECK(cat(Shape(100, 0, 0, 1, "CELL")) == "R16");
+    CHECK(cat(Shape(100, 0, 0, 1, "NPC_")) == "R17");
+    CHECK(cat(Shape(100, 0, 0, 1, "WEAP")) == "R18");
+    CHECK(cat(Shape(100, 0, 0, 1, "SPEL")) == "R19");
+    CHECK(cat(Shape(100, 0, 0, 1, "REFR")) == "R20");
+    CHECK(cat(Shape(100, 0, 0, 1, "GMST")) == "R21");
     Profile same = Shape(10, 0, 0, 1, "ARMO");
     same.itmKnown = true;
     same.itm = 10;
-    CHECK(cat(same) == "R06");
+    CHECK(cat(same) == "R13");
     Profile text = Shape(10, 0, 0, 1, "ARMO");
     text.types[0].sigs = {{"FULL", 6, 1, 0.6}, {"DATA.value", 4, 1, 0.4}};
-    CHECK(cat(text) == "R08");
+    CHECK(cat(text) == "R15");
+    // Injected records count as new ones.
+    Profile inj = Shape(100, 0, 0, 1, "ARMO");
+    inj.injected = 60;
+    inj.types[0].injected = 60;
+    CHECK(cat(inj) == "R07");
     // Every rule has an id, a category and a text, and the ids are unique.
     std::set<std::string> ids;
     for (const auto& r : CategoryRules()) {

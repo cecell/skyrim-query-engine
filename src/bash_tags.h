@@ -61,10 +61,14 @@ public:
     // the rule names the same subrecord and the same member, a member below it, or the whole subrecord (or the changed path
     // is the whole subrecord). Positional members ("CNTO[0]") count as the whole subrecord.
     bool Covers(const std::string& type, const std::string& changedPath) const;
+    // Default-mode comparison of lists (a list value, repeated subrecords): as sets (the default: the order of keywords, factions, regions ... is no change) or in order.
+    void SetUnorderedLists(bool on) { unordered_ = on; }
+    bool unorderedLists() const { return unordered_; }
 
 private:
     std::vector<Rule> rules_;
     std::map<std::string, std::vector<size_t>> byType_;
+    bool unordered_ = true;
     std::vector<std::string> tags_;
     std::map<std::string, std::vector<std::pair<std::string, std::string>>> cover_;  // type -> (signature, member path or empty)
 };

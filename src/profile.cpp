@@ -346,6 +346,7 @@ bool Profiler::Run(const std::wstring& path, Profile* out, std::string* error) {
         const Record* br = nullptr;
         bool ownerMissing = !mp[idx];
         for (size_t j = M; j-- > 0;) {
+            if (I.opt.baseDefining && j != idx) continue;
             if (!mp[j] || idxIn[j][idx] < 0) continue;
             const Record* c = mp[j]->Find((static_cast<uint32_t>(idxIn[j][idx]) << 24) | (r.formId & 0xFFFFFF));
             if (c) {
@@ -572,19 +573,25 @@ const std::vector<CategoryRule>& CategoryRules() {
     static const std::vector<CategoryRule> r = {
         {"R01", "unreadable", "the plugin could not be read"},
         {"R02", "empty", "no records besides the header"},
-        {"R03", "patch for several mods", "overrides records of two or more non-Bethesda masters (and is mostly overrides)"},
-        {"R04", "adds world content", "adds placed references (REFR, ACHR, ...)"},
-        {"R05", "adds records", "new records only, no placed references (the commonest new type family names the kind)"},
-        {"R06", "identical copies", "every override is identical to its master (nothing changed; a cleaning candidate)"},
-        {"R07", "override-only: leveled lists", "only overrides; leveled lists (LVLI, LVLN, LVSP) are over half the records"},
-        {"R08", "override-only: text and names", "only overrides; the changed fields are names, descriptions or text"},
-        {"R09", "override-only: cell and world settings", "only overrides; cells, worlds, regions, lighting, water or weather are over half the records"},
-        {"R10", "override-only: actors", "only overrides; actors, races, factions, classes or outfits are over half the records"},
-        {"R11", "override-only: items", "only overrides; items are over half the records"},
-        {"R12", "override-only: magic and perks", "only overrides; spells, effects, perks, shouts or projectiles are over half the records"},
-        {"R13", "override-only: placement edits", "only overrides; placed references (REFR, ACHR, ...) are over half the records"},
-        {"R14", "override-only: other", "only overrides; none of the above"},
-        {"R15", "mixed: new and overrides", "adds records and overrides others"},
+        {"R03", "patch for several mods", "overrides records of two or more non-Bethesda masters, and at least half of its records are overrides"},
+        {"R04", "adds a location", "at least half of the records are new, and new CELL or WRLD records (with new placed references)"},
+        {"R05", "adds actors in existing cells", "at least half new; new placed references but no new cell or world; new NPC_ records"},
+        {"R06", "places references in existing cells", "at least half new; new placed references, no new cell or world, no new NPC_"},
+        {"R07", "adds items", "at least half new, no placed references; the commonest new type is an item (ARMO, WEAP, MISC, ALCH, BOOK, ...)"},
+        {"R08", "adds actors and races", "at least half new, no placed references; the commonest new type is NPC_, RACE, HDPT, FACT, OTFT ..."},
+        {"R09", "adds quests and dialogue", "at least half new, no placed references; the commonest new type is QUST, DIAL, INFO, SCEN, PACK ..."},
+        {"R10", "adds magic and perks", "at least half new, no placed references; the commonest new type is SPEL, MGEF, PERK, ENCH, SHOU ..."},
+        {"R11", "adds other records", "at least half new, no placed references; any other commonest new type (statics, sounds, cells settings ...)"},
+        {"R12", "overrides with some new records", "more than half overrides, and some new records or injected ones"},
+        {"R13", "identical copies", "only overrides, and every override is identical to its master (a cleaning candidate)"},
+        {"R14", "override-only: leveled lists", "only overrides; leveled lists (LVLI, LVLN, LVSP) are over half the records"},
+        {"R15", "override-only: text and names", "only overrides; at least half of the changed overrides change only names, descriptions or other text"},
+        {"R16", "override-only: cell and world settings", "only overrides; cells, worlds, regions, lighting, water, weather or navmeshes are over half the records"},
+        {"R17", "override-only: actors", "only overrides; actors, races, factions, classes or outfits are over half the records"},
+        {"R18", "override-only: items", "only overrides; items are over half the records"},
+        {"R19", "override-only: magic and perks", "only overrides; spells, effects, perks, shouts or projectiles are over half the records"},
+        {"R20", "override-only: placement edits", "only overrides; placed references (REFR, ACHR, ...) are over half the records"},
+        {"R21", "override-only: other", "only overrides; none of the above"},
     };
     return r;
 }
@@ -601,19 +608,33 @@ void Categorize(const Profile& p, std::string* category, std::string* rule) {
     if (!p.error.empty()) return set("R01");
     if (p.records == 0) return set("R02");
     const uint32_t fresh = p.added + p.injected;  // new records, and records added under a master's index
-    const bool onlyOverrides = fresh == 0;
-    if (p.patchLike && p.overrides * 2 >= p.records) return set("R03");
-    if (p.newRefs > 0) return set("R04");
-    if (fresh > 0 && (p.overrides - p.injected) * 2 < p.records) return set("R05");
-    if (fresh > 0) return set("R15");
-    // override-only
-    if (onlyOverrides && p.itmKnown && p.overrides > 0 && p.itm == p.overrides) return set("R06");
+    const uint32_t trueOverrides = p.overrides - p.injected;
+    if (p.patchLike && trueOverrides * 2 >= p.records) return set("R03");
+    std::map<std::string, uint32_t> newOf;  // new records by type
+    for (const auto& t : p.types) newOf[t.type] = t.added + t.injected;
+    if (fresh > 0 && fresh * 2 >= p.records) {
+        if (newOf["CELL"] > 0 || newOf["WRLD"] > 0) return set("R04");
+        if (p.newRefs > 0) return set(newOf["NPC_"] > 0 ? "R05" : "R06");
+        std::string top;
+        uint32_t best = 0;
+        for (const auto& e : newOf)
+            if (e.second > best) best = e.second, top = e.first;
+        const std::string f = Family(top);
+        if (f == "items") return set("R07");
+        if (f == "actors") return set("R08");
+        if (f == "quests") return set("R09");
+        if (f == "magic") return set("R10");
+        return set("R11");
+    }
+    if (fresh > 0) return set("R12");
+    // only overrides
+    if (p.itmKnown && p.overrides > 0 && p.itm == p.overrides) return set("R13");
     // The share of the plugin's records in each family.
     std::map<std::string, uint32_t> fam;
     for (const auto& t : p.types) fam[RefTypes().count(t.type) ? "refs" : Family(t.type)] += t.total;
     auto over = [&](const char* f) { return fam[f] * 2 > p.records; };
-    if (over("leveled")) return set("R07");
-    // Text: the changed fields of the dominant types are names and descriptions.
+    if (over("leveled")) return set("R14");
+    // Text: the changed fields are names and descriptions.
     {
         uint32_t textual = 0, changed = 0;
         for (const auto& t : p.types) {
@@ -628,14 +649,14 @@ void Categorize(const Profile& p, std::string* category, std::string* rule) {
                 if (all) textual += s.count;
             }
         }
-        if (changed > 0 && textual * 2 >= changed) return set("R08");
+        if (changed > 0 && textual * 2 >= changed) return set("R15");
     }
-    if (fam["world"] * 2 > p.records) return set("R09");
-    if (over("actors")) return set("R10");
-    if (over("items")) return set("R11");
-    if (over("magic")) return set("R12");
-    if (over("refs")) return set("R13");
-    return set("R14");
+    if (over("world")) return set("R16");
+    if (over("actors")) return set("R17");
+    if (over("items")) return set("R18");
+    if (over("magic")) return set("R19");
+    if (over("refs")) return set("R20");
+    return set("R21");
 }
 
 std::string BashTagsCsvHeader() { return "\"Plugin\",\"Bash Tags\"\r\n"; }
