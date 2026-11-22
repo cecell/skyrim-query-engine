@@ -86,6 +86,24 @@ def main():
     print("uncovered (type, field) by plugins touching it:")
     for (t, fld), e in srt[: a.top]:
         print("  %-5s %-34s plugins %5d records %9d" % (t, fld, e["plugins"], e["records"]))
+    # by uncovered field set (from the signature table)
+    sets = {}
+    for r in rows(d, "signatures"):
+        u = r.get("uncovered_fields", "")
+        if not u or r["signature"].startswith("("):
+            continue
+        k = (r["type"], u)
+        e = sets.setdefault(k, {"plugins": set(), "records": 0, "all": r["all_uncovered"] == "1"})
+        e["plugins"].add(r["path"])
+        e["records"] += int(r["count"])
+    with open(os.path.join(d, "uncovered_sets.csv"), "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(["type", "uncovered_field_set", "plugins", "records"])
+        for (t, u), e in sorted(sets.items(), key=lambda x: (-len(x[1]["plugins"]), -x[1]["records"])):
+            w.writerow([t, u, len(e["plugins"]), e["records"]])
+    print("uncovered field sets (type, set) by plugins:")
+    for (t, u), e in sorted(sets.items(), key=lambda x: (-len(x[1]["plugins"]), -x[1]["records"]))[: a.top]:
+        print("  %-5s %-60s plugins %5d records %9d" % (t, u[:60], len(e["plugins"]), e["records"]))
     tot = sum(int(p["overrides_with_uncovered"] or 0) for p in ok)
     ovr = sum(int(p["override_records"]) for p in ok)
     allu = sum(int(p["overrides_all_uncovered"] or 0) for p in ok)
