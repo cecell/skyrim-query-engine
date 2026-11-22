@@ -208,6 +208,8 @@ bool Table::Parse(const std::string& csv, std::string* error) {
 void Table::Index() {
     byType_.clear();
     cover_.clear();
+    fidMarked_ = false;
+    for (const auto& r : rules_) fidMarked_ = fidMarked_ || r.fid;
     std::set<std::string> tags;
     for (size_t i = 0; i < rules_.size(); ++i) {
         byType_[rules_[i].record].push_back(i);
@@ -238,6 +240,7 @@ Table Table::Subset(const std::set<std::string>& tags) const {
     for (const auto& r : rules_)
         if (tags.count(r.tag)) t.rules_.push_back(r);
     t.Index();
+    t.fidMarked_ = fidMarked_;
     return t;
 }
 
@@ -551,8 +554,7 @@ void Evaluate(const Table& table, const std::string& type, const SigMap& over, c
     // A FormID the record points at, in a plugin that is not loaded, skips the record for the whole tag.
     std::set<std::string> skip;
     if (ctx.active && !ctx.active->empty() && table.anyMaster()) {
-        bool marked = false;
-        for (const auto& r : table.rules()) marked = marked || r.fid;
+        const bool marked = table.fidMarked();
         for (size_t ri : *idx) {
             const Rule& r = table.rules()[ri];
             if (marked ? !r.fid : (r.tag == "Keywords" || r.tag == "Destructible")) continue;

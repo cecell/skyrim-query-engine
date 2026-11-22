@@ -97,6 +97,8 @@ public:
     // the FormID skip and the list rules stay as they are).
     void SetWinnerOnly(bool on) { winnerOnly_ = on; }
     bool winnerOnly() const { return winnerOnly_; }
+    // Some rule carries the fid mark (a Subset keeps what the whole table had).
+    bool fidMarked() const { return fidMarked_; }
     // A table with only the rules of these tags (the other settings are kept).
     Table Subset(const std::set<std::string>& tags) const;
     bool unorderedLists() const { return unordered_; }
@@ -107,6 +109,7 @@ private:
     bool unordered_ = true;
     bool compat_ = false;
     bool winnerOnly_ = false;
+    bool fidMarked_ = false;
     void Index();
     std::vector<std::string> tags_;
     std::map<std::string, std::vector<std::pair<std::string, std::string>>> cover_;  // type -> (signature, member path or empty)
