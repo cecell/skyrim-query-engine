@@ -123,7 +123,7 @@ void SortValues(std::vector<Value>* v) {
 
 // Fields that are sets of unrelated entries: order is no change. Positional lists (OBND, destructible stages, DALC, objectives ...) are not.
 bool SetLike(const std::string& field) {
-    static const std::set<std::string> k = {"KWDA", "SNAM", "SPLO", "PKID", "XCLR", "INAM", "PRKR", "SPOR", "OCOR", "GWOR", "ECOR"};
+    static const std::set<std::string> k = {"KWDA", "SNAM", "SPLO", "PKID", "XCLR", "INAM", "PRKR", "SPOR", "OCOR", "GWOR", "ECOR", "MODS", "MO2S", "MO3S", "MO4S", "MO5S"};
     static const std::set<std::string> members = {"DATA.skill_boosts"};  // a list of (skill, boost) pairs: any order
     if (members.count(field)) return true;
     for (const auto& a : recdiff::Split(field, '|'))
@@ -149,13 +149,14 @@ bool Table::Parse(const std::string& csv, std::string* error) {
         if (line.empty() || line[0] == '#') continue;
         if (line.rfind("tag,", 0) == 0) continue;  // the header line
         auto c = CsvRow(line);
-        if (c.size() != 5) {
-            *error = "bash_tags.csv line " + std::to_string(lineNo) + ": 5 columns expected";
+        if (c.size() != 5 && c.size() != 6) {
+            *error = "bash_tags.csv line " + std::to_string(lineNo) + ": 5 or 6 columns expected";
             return false;
         }
         Rule r;
         r.tag = c[0], r.record = c[1], r.field = c[2];
         if (!c[3].empty()) r.bit = std::atoi(c[3].c_str());
+        if (c.size() == 6) r.fid = c[5] == "1";
         const std::string& m = c[4];
         if (m == "default") r.mode = Mode::Default;
         else if (m == "flag_bits") r.mode = Mode::FlagBits;
@@ -202,6 +203,12 @@ void Table::Index() {
                 for (const auto& c : recdiff::Split(b, '+')) {
                     if (c.size() < 4) continue;
                     std::string path = c.size() > 5 && c[4] == '.' ? c.substr(5) : std::string();
+                    // a list element ("DNAM.skill_values[3]") covers the list's path: a changed field names the list, not its position
+                    while (!path.empty() && path.back() == ']') {
+                        const size_t b = path.rfind('[');
+                        if (b == std::string::npos) break;
+                        path.resize(b);
+                    }
                     cover_[r.record].push_back({c.substr(0, 4), path});
                 }
     tags_.assign(tags.begin(), tags.end());
@@ -530,9 +537,11 @@ void Evaluate(const Table& table, const std::string& type, const SigMap& over, c
     // A FormID the record points at, in a plugin that is not loaded, skips the record for the whole tag.
     std::set<std::string> skip;
     if (ctx.active && !ctx.active->empty() && table.anyMaster()) {
+        bool marked = false;
+        for (const auto& r : table.rules()) marked = marked || r.fid;
         for (size_t ri : *idx) {
             const Rule& r = table.rules()[ri];
-            if (r.tag == "Keywords" || r.tag == "Destructible") continue;
+            if (marked ? !r.fid : (r.tag == "Keywords" || r.tag == "Destructible")) continue;
             if (r.mode != Mode::Default && r.mode != Mode::Equivalent && r.mode != Mode::FlagBits) continue;
             for (const auto& v : Pick(over, recdiff::Split(r.field, '|')[0]))
                 if (PointsOutside(v, *ctx.active)) skip.insert(ImporterOf(r.tag));

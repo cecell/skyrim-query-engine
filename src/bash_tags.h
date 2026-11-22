@@ -4,7 +4,8 @@
 // Advanced Readme) and checked against its behaviour, with skqe's field names. data/bash_tags_analyzer.csv holds the rules of the user's
 // earlier analyzer (--tags-compat analyzer).
 //
-//   tag,record,field,flag_bit,mode
+//   tag,record,field,flag_bit,mode[,fid]
+//   fid: 1 when the field is one of the importer's FormID attributes (see Rule::fid); a table with no such mark skips a record for any FormID field
 //
 // field (skqe field names, see `skqe fields`):
 //   "SIG"  "SIG.member"  "SIG[1]"   a whole subrecord, a member, a positional member
@@ -47,6 +48,9 @@ struct Rule {
     std::string tag, record, field;
     int bit = 0;  // flag_bits: 1 = lowest bit
     Mode mode = Mode::Default;
+    // The importer holds this field among its FormID attributes: a record whose value points into a plugin that is not loaded is skipped for the
+    // whole importer. Only some fields are (a keyword list, a destructible stage, the cell tags' fields and the armor addons list are not).
+    bool fid = false;
 };
 
 struct Evidence {

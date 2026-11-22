@@ -968,6 +968,16 @@ bool SameMultiset(const std::vector<Value>& a, const std::vector<Value>& b) {
     return true;
 }
 
+// Lists Wrye Bash keeps sorted (it sorts them when it reads a record and again before it writes one): the order of their entries is no difference.
+bool WbSorted(const std::string& type, const std::string& field) {
+    return field == "CNTO" || (type == "NPC_" && (field == "SNAM" || field == "PRKR")) || (type == "FACT" && field == "XNAM") ||
+           (type == "OTFT" && field == "INAM");
+}
+
+bool SameList(const std::string& type, const std::string& field, const std::vector<Value>& a, const std::vector<Value>& b) {
+    return WbSorted(type, field) ? SameMultiset(a, b) : recdiff::SameValues(a, b);
+}
+
 std::vector<Value> SortedSpells(std::vector<Value> v, const std::map<std::string, size_t>& lo) {
     auto sortKey = [&](const Value& x) {
         std::string o;
@@ -1113,6 +1123,7 @@ bool ComparePatch(const PatternCatalog& catalog, const bashtags::Table& table, c
         // lists
         if (auto git = groups.find(type); git != groups.end()) {
             for (const auto& g : git->second) {
+                if (cfg.mergers315 && g.importer == "Actors.Factions") continue;  // version 315 has the single tag (a plain rule)
                 const FieldPrediction* pf = nullptr;
                 if (rp)
                     for (const auto& f : rp->fields)
@@ -1124,7 +1135,7 @@ bool ComparePatch(const PatternCatalog& catalog, const bashtags::Table& table, c
                 if (act) {
                     al = bashtags::ListEntries(*act, g.field);
                     if (spells) al = SortedSpells(al, lo);
-                    ac = !recdiff::SameValues(al, wl);
+                    ac = !SameList(type, g.field, al, wl);
                 }
                 if (!pf && !ac) continue;
                 std::string state, note, tag = pf ? pf->tag : g.tag;
@@ -1142,10 +1153,10 @@ bool ComparePatch(const PatternCatalog& catalog, const bashtags::Table& table, c
                 std::vector<Value> pv = pf ? pf->value : wl;
                 if (spells && pf) pv = SortedSpells(pv, lo);
                 if (pf && !act) state = "record_missing";
-                else if (pf && ac) state = recdiff::SameValues(al, pv) ? "match" : SameMultiset(al, pv) ? "order_only" : "differs";
+                else if (pf && ac) state = SameList(type, g.field, al, pv) ? "match" : SameMultiset(al, pv) ? "order_only" : "differs";
                 else if (pf) state = "not_in_patch";
                 else state = "patch_only";
-                row(g.importer, tag, g.field, 0, state, pf ? pf->source : "", Show(wl), pf ? Show(pv) : "", act ? Show(al) : "", "");
+                row(g.importer, tag, g.field, 0, state, pf ? pf->source : "", Show(wl, 6000), pf ? Show(pv, 6000) : "", act ? Show(al, 6000) : "", "");
             }
         }
         // changes no rule covers
