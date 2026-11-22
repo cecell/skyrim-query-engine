@@ -656,7 +656,7 @@ void NavWorld::CheckInfos(size_t idx, const Options& opt, std::vector<Finding>* 
             for (Handle id : which == 0 ? e->edge : e->prefEdge) {
                 // The model the Creation Kit logs fit (both halves are observed on the vanilla NAVI, which has many preferred-only targets): the checks that walk
                 // the entry's connections for a missing info entry or portal (029, 030) walk the edge list only, and the test that a portal is listed (031) takes
-                // either list. A black-box run (doc 359, section 7) settles whether 029 also reads the preferred list.
+                // either list. A black-box run would settle whether 029 also reads the preferred list.
                 listed.insert(id);
                 if (which == 1) continue;  // only the edge list is judged: the preferred list may name connections no edge of the navmesh has
                 const std::string idKey = id ? cache_.Text(id) : std::string();
