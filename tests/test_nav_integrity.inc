@@ -437,6 +437,40 @@ void TestNavIntPlanOverlap() {
     CHECK(ni::SameVertexSet(d, {0, 1}, e2, {0, 1}));
 }
 
+void TestNavIntHugeUnused() {
+    // A beyond-the-bound vertex that a triangle uses is C-NAVM-048 (warning); one no triangle uses is C-NAVM-049 (info).
+    Nav n = Square();
+    n.verts.push_back({1e9f, 0, 0});  // vertex 4, unused
+    CHECK(Count(n, ni::kHugeVertex) == 0 && Count(n, ni::kHugeUnusedVertex) == 1);
+    n.tris.push_back(T(4, 1, 2));
+    CHECK(Count(n, ni::kHugeVertex) == 1 && Count(n, ni::kHugeUnusedVertex) == 0);
+}
+
+void TestNavIntMirrorsPastTheCap() {
+    // 2,100 unlinked diagonals: 2,100 findings and 2,100 mirrors; each list holds 2,000 and a closing row carries the other 100.
+    Nav n;
+    for (int i = 0; i < 2100; ++i) {
+        const float x = static_cast<float>(i * 300);
+        const uint16_t b = static_cast<uint16_t>(n.verts.size());
+        n.verts.push_back({x, 0, 0}), n.verts.push_back({x + 100, 0, 0}), n.verts.push_back({x + 100, 100, 0}), n.verts.push_back({x, 100, 0});
+        n.tris.push_back(T(b, b + 1, b + 2)), n.tris.push_back(T(b, b + 2, b + 3));
+    }
+    std::vector<ni::Issue> out;
+    ni::CheckMesh(n, &out);
+    size_t listed = 0, omitted = 0, mirrorListed = 0, mirrorOmitted = 0;
+    for (const auto& i : out) {
+        if (std::string(i.rule) != ni::kShouldBeLinked) continue;
+        if (i.mirror) {
+            if (i.omitted) mirrorOmitted += i.omitted;
+            else ++mirrorListed;
+        } else {
+            if (i.omitted) omitted += i.omitted;
+            else ++listed;
+        }
+    }
+    CHECK(listed == 2000 && omitted == 100 && mirrorListed == 2000 && mirrorOmitted == 100);
+}
+
 void RunNavIntegrityTests() {
     TestNavIntClean();
     TestNavIntDownfacing();
@@ -459,6 +493,8 @@ void RunNavIntegrityTests() {
     TestNavIntCapIsListOnly();
     TestNavIntRepeatedIndexNotFolded();
     TestNavIntPlanOverlap();
+    TestNavIntHugeUnused();
+    TestNavIntMirrorsPastTheCap();
 }
 
 }  // namespace navint_tests

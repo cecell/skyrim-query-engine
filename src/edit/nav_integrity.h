@@ -45,7 +45,8 @@ inline constexpr const char* kCollinearOverlap = "C-NAVM-044";
 inline constexpr const char* kDuplicateVertex = "C-NAVM-045";
 inline constexpr const char* kFolded = "C-NAVM-046";
 inline constexpr const char* kPlanFlat = "C-NAVM-047";
-inline constexpr const char* kHugeVertex = "C-NAVM-048";
+inline constexpr const char* kHugeVertex = "C-NAVM-048";        // a vertex beyond the bound that a triangle uses
+inline constexpr const char* kHugeUnusedVertex = "C-NAVM-049";  // the same for a vertex no triangle uses (info)
 
 // Coordinates beyond this are not a place in any world (a cell is 4096 units; the largest worlds are a few hundred thousand): a vertex
 // outside it is reported (C-NAVM-048) and left out of every grid and area test.

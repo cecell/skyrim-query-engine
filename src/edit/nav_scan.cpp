@@ -106,7 +106,16 @@ NavCache::Loaded* NavCache::Get(const std::string& name, std::string* why) {
         const std::wstring p = local_ + L"\\" + wn;
         if (GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES) local = p;
     }
-    if (!fixed.empty() && !local.empty() && PathKey(fixed) != PathKey(local)) ambiguous_.insert(name + ": " + Narrow(fixed) + " (used) and " + Narrow(local));
+    if (!fixed.empty() && !local.empty() && PathKey(fixed) != PathKey(local)) {
+        // Two files of one name: ambiguous only when their bytes differ (a copy of the same file is the same plugin).
+        Loaded* f = Open(fixed, nullptr);
+        const std::string lk = PathKey(local);
+        const bool wasThere = impl_->files.count(lk) != 0;
+        Loaded* l2 = Open(local, nullptr);
+        const bool same = f && l2 && SameContent(f, l2);
+        if (!wasThere) ReleaseKey(lk);
+        if (!same) ambiguous_.insert(name + ": " + Narrow(fixed) + " (used) and " + Narrow(local));
+    }
     const std::wstring& use = !fixed.empty() ? fixed : local;
     if (use.empty()) {
         if (why) *why = name + " is in none of the folders";
@@ -164,6 +173,12 @@ NavCache::Loaded* NavCache::OpenBytes(const uint8_t* bytes, size_t size, const s
     return raw;
 }
 
+bool NavCache::SameContent(const Loaded* a, const Loaded* b) const {
+    if (a == b) return true;
+    if (!a || !b || a->plugin->size() != b->plugin->size()) return false;
+    return std::memcmp(a->plugin->bytes(), b->plugin->bytes(), a->plugin->size()) == 0;
+}
+
 void NavCache::ClearLocal() {
     for (const std::string& k : localLoaded_) ReleaseKey(k);
     localLoaded_.clear();
@@ -195,7 +210,9 @@ std::vector<NavCache::Loaded*> NavCache::Chain(Loaded* plugin, std::vector<std::
         if (!walked.insert(LowerKey(l->name)).second) return;
         for (const std::string& m : l->plugin->mastersUtf8()) {
             if (LowerKey(m) == LowerKey(plugin->name) && l != plugin) {
-                ambiguous_.insert(plugin->name + ": a master of " + l->name + " has the file name of the plugin itself");
+                std::string w2;
+                Loaded* same = Get(m, &w2);
+                if (!same || (same != plugin && !SameContent(same, plugin))) ambiguous_.insert(plugin->name + ": a master of " + l->name + " has the file name of the plugin itself");
                 continue;
             }
             if (walked.count(LowerKey(m))) continue;
@@ -278,10 +295,11 @@ NavWorld::NavWorld(NavCache& cache, std::vector<NavCache::Loaded*> members) : ca
     std::vector<std::shared_ptr<FileScan>> scans;
     for (NavCache::Loaded* m : members_) scans.push_back(m->scan);
     view_ = navfin::BuildView(scans);
-    std::map<std::string, std::string> names;
+    std::map<std::string, NavCache::Loaded*> names;
     for (NavCache::Loaded* m : members_) {
-        auto ins = names.emplace(LowerKey(m->name), m->path);
-        if (!ins.second && ambiguity_.empty()) ambiguity_ = m->name + " is in the world twice (" + ins.first->second + " and " + m->path + "): FormIDs name their owner by file name";
+        auto ins = names.emplace(LowerKey(m->name), m);
+        if (!ins.second && ambiguity_.empty() && ins.first->second != m && !cache_.SameContent(ins.first->second, m))
+            ambiguity_ = m->name + " is in the world twice (" + ins.first->second->path + " and " + m->path + "), as two different files: FormIDs name their owner by file name";
     }
 }
 
@@ -306,6 +324,7 @@ const NavWorld::NavRef* NavWorld::Ref(const std::string& key) {
         if (members_[i]->scan.get() == w->second.file) r.file = members_[i], r.fileIdx = i;
     r.cellKey = sn.cellKey;
     r.scratch = sn.cellKey.empty() || (sn.flags & 0x80000000u) != 0;
+    r.flag80 = (sn.flags & 0x80000000u) != 0;
     auto c = view_.cells.find(sn.cellKey);
     if (c != view_.cells.end()) {
         const navfin::ScanCell& sc = view_.Cell(c->second);
@@ -524,12 +543,13 @@ void NavWorld::CheckNavs(size_t idx, const Options& opt, std::vector<Finding>* o
         }
         // Against the other navmeshes of the cell.
         const bool between = opt.Want(navint::kCoincidentTight) || opt.Want(navint::kCoincidentLoose) || opt.Want(navint::kCollinearOverlap);
-        const bool overlap = opt.Want("C-NAVM-035") && (sn.flags & 0x80000000u) == 0;  // the Creation Kit does not test a navmesh it files under the scratch cell
-        if ((between || overlap) && !sn.cellKey.empty() && sn.cellKey != "skyrim.esm:000025") {  // the generation scratch cell holds hundreds of unrelated navmeshes
+        const bool overlap = opt.Want("C-NAVM-035");
+        // A navmesh flagged 0x80000000 is filed under the scratch cell: neither a subject nor a partner of these tests.
+        if ((between || overlap) && !(sn.flags & 0x80000000u) && !sn.cellKey.empty() && sn.cellKey != "skyrim.esm:000025") {  // the generation scratch cell holds hundreds of unrelated navmeshes
             for (const std::string& ok : NavsOfCell(sn.cellKey)) {
                 if (ok == sn.key) continue;
                 const NavRef* oref = Ref(ok);
-                if (!oref || !oref->live) continue;
+                if (!oref || !oref->live || oref->flag80) continue;
                 const Nav* other = NavOf(ok);
                 if (!other) continue;
                 const bool bothOwn = oref->file == me;
@@ -651,20 +671,22 @@ void NavWorld::CheckInfos(size_t idx, const Options& opt, std::vector<Finding>* 
             }
             continue;
         }
-        std::set<Handle> listed;
+        // The model, from the black-box runs of the Creation Kit (the edge list and the preferred list of an entry, a real navmesh and an id with no entry):
+        //  - the "no triangle portal between the two" check (030) walks BOTH lists, and gives the same line for an id with no info entry;
+        //  - the "does not have a portal ... but the navmesh does" check (031) takes a target in either list as listed;
+        //  - "a portal with no navmesh" (029) is not the line for an id with no entry. What is left for it: id 0, and an id whose info entry the map leaves out
+        //    (deleted or empty navmesh, flag 0x08, listed as deleted): 63 of 63 in the zero-triangle and flags runs. Nothing else is known to trigger it.
+        std::set<Handle> listed, said;
         for (int which = 0; which < 2; ++which) {
             for (Handle id : which == 0 ? e->edge : e->prefEdge) {
-                // The model the Creation Kit logs fit (both halves are observed on the vanilla NAVI, which has many preferred-only targets): the checks that walk
-                // the entry's connections for a missing info entry or portal (029, 030) walk the edge list only, and the test that a portal is listed (031) takes
-                // either list. A black-box run would settle whether 029 also reads the preferred list.
                 listed.insert(id);
-                if (which == 1) continue;  // only the edge list is judged: the preferred list may name connections no edge of the navmesh has
+                if (!said.insert(id).second) continue;
                 const std::string idKey = id ? cache_.Text(id) : std::string();
-                if (!id || !view_.nvmi.count(idKey) || dropped_.count(idKey)) {
+                if (!id || dropped_.count(idKey)) {
                     if (opt.Want("C-NAVM-029")) {
                         Finding f = fin("C-NAVM-029");
                         f.other = id ? cache_.Proper(idKey) : "0";
-                        f.what = "the info entry lists a connection to " + (id ? f.other : std::string("navmesh 0")) + ", which has no info entry";
+                        f.what = "the info entry lists a connection to " + (id ? f.other : std::string("navmesh 0")) + (id ? ", which the map leaves out (no navmesh)" : "");
                         out->push_back(std::move(f));
                     }
                     continue;
@@ -672,7 +694,7 @@ void NavWorld::CheckInfos(size_t idx, const Options& opt, std::vector<Finding>* 
                 if (nav && opt.Want("C-NAVM-030") && !HasLinkTo(*nav, id)) {
                     Finding f = fin("C-NAVM-030");
                     f.other = cache_.Proper(idKey);
-                    f.what = "the info entry lists a connection to " + f.other + ", but no triangle edge of the navmesh has a portal to it";
+                    f.what = "the info entry lists a connection to " + f.other + (view_.nvmi.count(idKey) ? "" : " (which has no info entry)") + ", but no triangle edge of the navmesh has a portal to it";
                     out->push_back(std::move(f));
                 }
             }
@@ -782,7 +804,7 @@ void NavWorld::CheckNonParent(size_t idx, const Options& opt, std::vector<Findin
 
 std::vector<std::string> NavIntegrityRuleIds() {
     std::vector<std::string> ids;
-    for (int i = 18; i <= 48; ++i) {
+    for (int i = 18; i <= 49; ++i) {
         char b[16];
         std::snprintf(b, sizeof(b), "C-NAVM-%03d", i);
         ids.push_back(b);

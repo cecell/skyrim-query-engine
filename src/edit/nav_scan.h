@@ -61,6 +61,8 @@ public:
     Loaded* OpenBytes(const uint8_t* bytes, size_t size, const std::string& name, std::string* why);
     // Forgets a plugin and its parsed navmeshes.
     void Release(Loaded* l);
+    // Whether two plugins are the same bytes (a copy of a file in another folder is not another plugin).
+    bool SameContent(const Loaded* a, const Loaded* b) const;
     // The masters found as two different files (a fixed folder and the own folder of the plugin), or that carry the file name of the plugin
     // itself, since the last call: one line each.
     std::vector<std::string> TakeAmbiguous();
@@ -132,6 +134,7 @@ public:
         std::string cellKey, worldKey;     // the cell and its world (empty: interior)
         bool cellKnown = false, exterior = false;
         bool gridKnown = false;  // exterior: the grid position was found in a CELL record of the world (a deleted copy takes it from the master's)
+        bool flag80 = false;     // record flag 0x80000000: not a partner of any overlap or open-edge test
         bool scratch = false;    // no parent cell, or record flag 0x80000000: the Creation Kit files it under its scratch cell (no worldspace)
         int gx = 0, gy = 0;
     };

@@ -15,7 +15,7 @@ namespace {
 constexpr size_t kMaxPerRule = 2000;  // findings listed per rule and call; the rest are counted in one closing issue (omitted)
 
 const char* const kAllRules[] = {kDownfacing, kOppositeNormals, kLinkNoBack, kLinkVerticesDiffer, kShouldBeLinked, kBadEdgeLinkIndex, kSameTarget, kDoorLinkTriangle,
-                                 kDoorTriFlag, kCoincidentTight, kCoincidentLoose, kCollinearOverlap, kDuplicateVertex, kFolded, kPlanFlat, kHugeVertex};
+                                 kDoorTriFlag, kCoincidentTight, kCoincidentLoose, kCollinearOverlap, kDuplicateVertex, kFolded, kPlanFlat, kHugeVertex, kHugeUnusedVertex};
 
 // Lists issues up to a cap per rule and counts every one: the closing issue holds the number not listed. A mirror (the same
 // finding seen from the other triangle) is listed while its own count is under the cap and never counts toward the rule's total.
@@ -31,15 +31,17 @@ struct Sink {
         if (c <= kMaxPerRule) out->push_back(std::move(i));
     }
     void Finish() {
-        for (const auto& [rule, c] : count) {
-            if (c <= kMaxPerRule) continue;
-            Issue i;
-            for (const char* r : kAllRules)
-                if (rule == r) i.rule = r;
-            i.omitted = c - kMaxPerRule;
-            i.what = std::to_string(c - kMaxPerRule) + " more like these were not listed";
-            out->push_back(std::move(i));
-        }
+        for (int m = 0; m < 2; ++m)
+            for (const auto& [rule, c] : m ? mirrors : count) {
+                if (c <= kMaxPerRule) continue;
+                Issue i;
+                for (const char* r : kAllRules)
+                    if (rule == r) i.rule = r;
+                i.omitted = c - kMaxPerRule;
+                i.mirror = m != 0;  // a closing row for the mirrors too: kept with them, dropped with them
+                i.what = std::to_string(c - kMaxPerRule) + " more like these were not listed";
+                out->push_back(std::move(i));
+            }
     }
 };
 
@@ -446,13 +448,17 @@ void CheckMesh(const Nav& n, std::vector<Issue>* out) {
     }
 
     // --- vertices ------------------------------------------------------------------------------------------------------
+    std::vector<char> usedVertex(n.verts.size(), 0);
+    for (const Tri& t : n.tris)
+        for (int k = 0; k < 3; ++k)
+            if (t.v[k] < usedVertex.size()) usedVertex[t.v[k]] = 1;
     for (size_t v = 0; v < n.verts.size(); ++v) {
         const V3& p = n.verts[v];
         if (std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z) && !SaneV(p)) {
             Issue is;
-            is.rule = kHugeVertex;
+            is.rule = usedVertex[v] ? kHugeVertex : kHugeUnusedVertex;
             is.edge = static_cast<int64_t>(v);
-            is.what = "vertex " + std::to_string(v) + " " + Pt(p) + " lies beyond +-1e7 units: it is left out of the position tests";
+            is.what = "vertex " + std::to_string(v) + " " + Pt(p) + " lies beyond +-1e7 units" + (usedVertex[v] ? ": it is left out of the position tests" : " (no triangle uses it)");
             sink.Add(std::move(is));
         }
     }

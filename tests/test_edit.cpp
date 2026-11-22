@@ -7116,6 +7116,7 @@ void TestSyncThenRebuild(const std::wstring& patterns) {
 }  // namespace
 
 int wmain(int argc, wchar_t** argv) {
+    setvbuf(stdout, nullptr, _IONBF, 0);  // a crash in a test must not lose the lines before it
     std::wstring folder = argc > 1 ? std::wstring(argv[1]) + L"\\" : L".\\";
     g_testDataDir = folder;
     if (!MakeTestTemp()) {

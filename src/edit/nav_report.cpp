@@ -226,12 +226,14 @@ struct Report::Impl {
         for (const navfin::ScanNav& sn : me->scan->navs) {
             if (sn.deleted || !sn.hasNvnm) continue;
             const NavWorld::NavRef* r = w.Ref(sn.key);
-            if (!r || !r->live || r->file != me) continue;
+            if (!r || !r->live || r->file != me || r->flag80) continue;  // a navmesh flagged 0x80000000 is no overlap partner
             ownKeys.insert(sn.key);
             if (!r->cellKey.empty()) cells.insert(r->cellKey);
         }
         for (const std::string& cell : cells) {
-            const std::vector<std::string>& keys = w.NavsOfCell(cell);
+            std::vector<std::string> keys;
+            for (const std::string& k : w.NavsOfCell(cell))
+                if (const NavWorld::NavRef* kr = w.Ref(k); kr && !kr->flag80) keys.push_back(k);
             if (keys.size() < 2 || cell == "skyrim.esm:000025") continue;  // 25: the generation scratch cell
             if (keys.size() > cfg.maxNavsPerCell) {
                 Count(per, "i5.cells_skipped_big");
@@ -291,6 +293,10 @@ struct Report::Impl {
     }
 
     bool AddPlugin(const std::wstring& path, std::string* why) {
+        if (!ok) {
+            if (why) *why = "the tables cannot be written";
+            return false;
+        }
         {
             const size_t slash = path.find_last_of(L"\\/");
             cache.SetLocalDir(slash == std::wstring::npos ? std::wstring() : path.substr(0, slash));

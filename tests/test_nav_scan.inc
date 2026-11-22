@@ -84,13 +84,16 @@ void TestScanPortals() {
 }
 
 void TestScanInfoMap() {
-    // A connection to a navmesh with no info entry, or to 0.
+    // A connection to an id with no info entry gives the "no triangle portal" line (030), not 029 (the black-box runs P4 and P4b); only id 0 is 029's.
     Pair p;
     p.nc.edge = {0x801, 0x999};
-    CHECK(Rule(p.File(), "C-NAVM-029") == 1);
+    CHECK(Rule(p.File(), "C-NAVM-030") == 1 && Rule(p.File(), "C-NAVM-029") == 0);
+    p.nc.edge = {0x801};
+    p.nc.pref = {0x999};
+    CHECK(Rule(p.File(), "C-NAVM-030") == 1 && Rule(p.File(), "C-NAVM-029") == 0);
     p = Pair();
     p.nc.edge = {0x801, 0};
-    CHECK(Rule(p.File(), "C-NAVM-029") == 1);
+    CHECK(Rule(p.File(), "C-NAVM-029") == 1 && Rule(p.File(), "C-NAVM-030") == 0);
     // A connection to a navmesh the navmesh has no portal to.
     p = Pair();
     Mesh farMesh = EMesh();
@@ -99,10 +102,13 @@ void TestScanInfoMap() {
     p.moreInC.push_back({0x802, farMesh});
     p.nc.edge = {0x801, 0x802};
     CHECK(Rule(p.File(), "C-NAVM-030") == 1);
-    // Only the edge list is judged: a preferred connection with no portal is not a finding.
+    // Both lists are walked: a preferred connection with no portal is the same finding (the black-box runs P2 and P3).
     p.nc.edge = {0x801};
     p.nc.pref = {0x802};
-    CHECK(Rule(p.File(), "C-NAVM-030") == 0);
+    CHECK(Rule(p.File(), "C-NAVM-030") == 1);
+    // A target in both lists is one finding.
+    p.nc.edge = {0x801, 0x802};
+    CHECK(Rule(p.File(), "C-NAVM-030") == 1);
     // An entry flagged as having no triangles is left out of the map: a connection to it names no navmesh.
     p = Pair();
     p.moreInC.push_back({0x802, farMesh});
@@ -490,6 +496,61 @@ void TestScanCapKeepsCounts() {
     CHECK(Tot(rep.totals(), "rule.C-NAVM-045") == 2501);
 }
 
+void TestScanIdenticalMastersAndNoData() {
+    // Byte-identical copies of a master in two folders are not ambiguous; a different file of the same name is.
+    Sky sky(L"navscan_same");
+    const std::filesystem::path dd = sky.dir / L"data", od = sky.dir / L"other", od2 = sky.dir / L"other2";
+    for (const auto& d : {dd, od, od2}) std::filesystem::create_directories(d);
+    const Bytes m = Plain(1, Wrld({CellDef{0x100, 0, 0, {{0x800, CMesh()}}, {}, {}}}));
+    WriteBytes(dd / L"M.esm", m);
+    WriteBytes(od / L"M.esm", m);
+    WriteBytes(od2 / L"M.esm", Plain(1, Wrld({CellDef{0x100, 0, 0, {{0x800, CMesh()}, {0x802, CMesh()}}, {}, {}}})));
+    WriteBytes(od / L"Y.esp", Plain(0, Bytes{}, {"M.esm"}));
+    WriteBytes(od2 / L"Z.esp", Plain(0, Bytes{}, {"M.esm"}));
+    navscan::NavCache cache(g_catalog, {dd.wstring()});
+    navreport::Config cfg;
+    cfg.outDir = (sky.dir / L"out").wstring();
+    cfg.rules = false;
+    navreport::Report rep(cache, cfg);
+    std::string why;
+    CHECK(rep.AddPlugin((od / L"Y.esp").wstring(), &why));
+    CHECK(Tot(rep.totals(), "plugins_ambiguous") == 0);
+    CHECK(rep.AddPlugin((od2 / L"Z.esp").wstring(), &why));
+    CHECK(Tot(rep.totals(), "plugins_ambiguous") == 1);
+    // Two identical list entries of one name are one file twice, not an ambiguity; two different ones are.
+    navscan::NavCache c2(g_catalog, {});
+    auto* a = c2.Open((dd / L"M.esm").wstring(), &why);
+    auto* b = c2.Open((od / L"M.esm").wstring(), &why);
+    auto* c = c2.Open((od2 / L"M.esm").wstring(), &why);
+    CHECK(navscan::NavWorld(c2, {a, b}).ambiguity().empty() && !navscan::NavWorld(c2, {a, c}).ambiguity().empty());
+    // No fixed folder (no --data): each plugin finds its masters in its own folder only, never in the folder of the first plugin listed.
+    WriteBytes(dd / L"N.esm", m);
+    WriteBytes(dd / L"P.esp", Plain(0, Bytes{}, {"N.esm"}));
+    WriteBytes(od / L"Q.esp", Plain(0, Bytes{}, {"N.esm"}));
+    navscan::NavCache c3(g_catalog, {});
+    navreport::Config cfg3 = cfg;
+    cfg3.outDir = (sky.dir / L"out3").wstring();
+    navreport::Report rep3(c3, cfg3);
+    CHECK(rep3.ok());
+    CHECK(rep3.AddPlugin((dd / L"P.esp").wstring(), &why) && Tot(rep3.totals(), "plugins_with_missing_masters") == 0);
+    CHECK(rep3.AddPlugin((od / L"Q.esp").wstring(), &why) && Tot(rep3.totals(), "plugins_with_missing_masters") == 1);
+}
+
+void TestScanFlaggedNavmeshIsNoPartner() {
+    // A navmesh flagged 0x80000000 is filed under the scratch cell: it is not an overlap or open-edge partner for 035 and 042 to 044.
+    Mesh upper = CMesh();
+    upper.verts = {{3000, 2000, 0}, {4096, 2000, 0}, {4096, 3000, 0}, {3000, 3000, 0}};
+    CellDef plain{0x100, 0, 0, {{0x800, CMesh()}, {0x802, upper}}, {}, {}};
+    CellDef flaggedOther{0x100, 0, 0, {{0x800, CMesh()}}, Rec("NAVM", 0x80000000, 0x802, Sub("NVNM", Nvnm(upper))), {}};
+    CHECK(Rule(Plain(1, Wrld({plain})), "C-NAVM-042") == 1);
+    CHECK(Rule(Plain(1, Wrld({flaggedOther})), "C-NAVM-042") == 0);
+    CellDef flaggedFirst{0x100, 0, 0, {{0x802, upper}}, Rec("NAVM", 0x80000000, 0x800, Sub("NVNM", Nvnm(CMesh()))), {}};
+    CHECK(Rule(Plain(1, Wrld({flaggedFirst})), "C-NAVM-042") == 0);
+    CellDef twin{0x100, 0, 0, {{0x800, CMesh()}}, Rec("NAVM", 0x80000000, 0x802, Sub("NVNM", Nvnm(CMesh()))), {}};
+    CellDef twinPlain{0x100, 0, 0, {{0x800, CMesh()}, {0x802, CMesh()}}, {}, {}};
+    CHECK(Rule(Plain(1, Wrld({twinPlain})), "C-NAVM-035") == 2 && Rule(Plain(1, Wrld({twin})), "C-NAVM-035") == 0);
+}
+
 void RunNavScanTests() {
     TestScanPortals();
     TestScanInfoMap();
@@ -506,6 +567,8 @@ void RunNavScanTests() {
     TestScanReportClasses();
     TestScanOverlapClasses();
     TestScanCapKeepsCounts();
+    TestScanIdenticalMastersAndNoData();
+    TestScanFlaggedNavmeshIsNoPartner();
 }
 
 }  // namespace navscan_tests

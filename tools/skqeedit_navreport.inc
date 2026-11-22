@@ -50,7 +50,7 @@ int CmdNavReport(const std::vector<std::wstring>& args) {
     skqe::PatternCatalog cat;
     if (!LoadCatalogOnly(&cat)) return 2;
     std::sort(files.begin(), files.end());
-    if (dirs.empty()) dirs.push_back(fs::path(files.front()).parent_path().wstring());  // masters are searched in the plugin's own folder too
+    // Without --data there is no fixed folder: every plugin finds its masters in its own folder only (never in the folder of the first plugin listed).
     skqe::edit::navscan::NavCache cache(cat, dirs);
     skqe::edit::navreport::Report report(cache, cfg);
     if (!report.ok()) {
