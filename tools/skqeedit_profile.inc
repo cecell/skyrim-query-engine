@@ -133,6 +133,7 @@ int CmdProfile(const std::vector<std::wstring>& args) {
             fprintf(stderr, "profile: %s\n", err.c_str());
             return 2;
         }
+        opt.loadOrder = ordered;
         if (files.empty())
             for (const auto& n : ordered) files.push_back((fs::path(dirs[0]) / Widen(n)).wstring());
     }

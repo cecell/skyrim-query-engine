@@ -301,6 +301,20 @@ bool Profiler::Run(const std::wstring& path, Profile* out, std::string* error) {
         }
     }
 
+    // The masters in load order (the last one that has a record wins).
+    std::vector<size_t> byLoad(M);
+    {
+        std::map<std::string, size_t> rank;
+        for (size_t k = 0; k < I.opt.loadOrder.size(); ++k) rank.emplace(Lower(I.opt.loadOrder[k]), k + 1);
+        std::vector<size_t> key(M, 0);
+        for (size_t k = 0; k < M; ++k) {
+            auto it = rank.find(Lower(names[k]));
+            key[k] = it == rank.end() ? 0 : it->second;
+            byLoad[k] = k;
+        }
+        std::stable_sort(byLoad.begin(), byLoad.end(), [&](size_t a, size_t b) { return key[a] < key[b]; });
+    }
+
     std::map<std::string, TypeRow> types;
     std::map<std::string, std::map<std::string, uint32_t>> sigCounts;
     std::map<std::string, uint32_t> resolvedOf;  // type -> non-deleted resolved overrides
@@ -345,7 +359,8 @@ bool Profiler::Run(const std::wstring& path, Profile* out, std::string* error) {
         const Plugin* bp = nullptr;
         const Record* br = nullptr;
         bool ownerMissing = !mp[idx];
-        for (size_t j = M; j-- > 0;) {
+        for (size_t oi = M; oi-- > 0;) {
+            const size_t j = byLoad[oi];
             if (I.opt.baseDefining && j != idx) continue;
             if (!mp[j] || idxIn[j][idx] < 0) continue;
             const Record* c = mp[j]->Find((static_cast<uint32_t>(idxIn[j][idx]) << 24) | (r.formId & 0xFFFFFF));

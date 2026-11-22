@@ -45,6 +45,9 @@ struct Options {
     const bashtags::Table* tags = nullptr;  // null: no bash tags
     bool itm = true;                     // count identical-to-master overrides (loads the masters a second time)
     std::wstring itmMastersFolder;       // ITM looks for masters here instead of next to the plugin (empty: next to it)
+    // The game's load order (file names, earlier first). The copy a plugin overrides is the last one in this order among its
+    // masters (master lists are not always in load order); a master not named here counts as loading first. Empty: the master list's order.
+    std::vector<std::string> loadOrder;
     bool baseDefining = false;           // compare with the owner master's own copy instead of the winning copy among the masters
     size_t evidencePerTag = 5;
     size_t maxSignaturesPerType = 30;    // listed per type; the rest become one "(others)" row

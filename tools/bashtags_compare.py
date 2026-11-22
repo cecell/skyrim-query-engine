@@ -21,6 +21,15 @@ def load(path):
     return out
 
 
+def drop_substrings(tags):
+    """The tags in listed order, without one that is a substring of an earlier one ('Stats' after 'Actors.Stats')."""
+    out = []
+    for t in tags:
+        if not any(t in e for e in out):
+            out.append(t)
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--ours", required=True)
@@ -28,8 +37,11 @@ def main():
     ap.add_argument("--plugins")
     ap.add_argument("--out")
     ap.add_argument("--diff")
+    ap.add_argument("--substring-dedupe", action="store_true", help="apply to --ours the reference writer's rule: a tag that is a substring of an earlier tag is dropped")
     a = ap.parse_args()
     ours, theirs = load(a.ours), load(a.theirs)
+    if a.substring_dedupe:
+        ours = {k: drop_substrings(v) for k, v in ours.items()}
     if a.plugins:
         names = [l.strip().lower() for l in open(a.plugins, encoding="utf-8") if l.strip()]
     else:
