@@ -26,7 +26,7 @@
 #include "edit/nav_scan.h"
 #include "edit/ops.h"
 #include "edit/persistence.h"
-#include "edit/profile.h"
+#include "profile.h"
 #include "edit/rebuild.h"
 #include "edit/roundtrip.h"
 #include "edit_menu.h"
@@ -2360,13 +2360,13 @@ was not asked to change as it was.
       plugin, of plugin N or of every plugin, judged against the winners of the whole list.
 )");
     puts(R"(  skqeedit profile <plugin|folder>... [--list file] [--data <folder>]... [--load-order plugins.txt] [--json | --csv] [--out <folder>]
-                   [--shard i/n] [--no-itm] [--no-tags] [--tags <csv>] [--itm-masters <folder>] [--evidence N] [--ccc <Skyrim.ccc>]
+                   [--bash-tags-csv <file>] [--shard i/n] [--no-itm] [--no-tags] [--tags <csv>] [--itm-masters <folder>] [--evidence N] [--ccc <Skyrim.ccc>]
       Read-only: what each plugin does, from its records. New and override records per type, new placed references and
       the cells and worlds they are in, the record type histogram (a type over 50 / 75 / 90 percent), for each overridden
       type the sets of fields the overrides change against the copy they override (the winning copy among the plugin's
       own masters) with their shares and whether one set, or a few fields, covers 75 / 90 percent ("focused"), the masters
       (Bethesda, Creation Club, mod), ITM and deleted records, which mods' records it overrides ("patch-like": two or more
-      non-Bethesda masters), the bash tags (rules in bash_tags.csv beside the exe) with evidence, and a rule-based category.
+      non-Bethesda masters), the bash tags (rules in data/bash_tags.csv; --bash-tags-csv writes them in BashTags.csv's layout) with evidence, and a rule-based category.
       Masters are searched in the plugin's own folder, then in the --data folders; a master found as two different files
       is reported ambiguous (the first is used). Without plugins, --load-order plus --data profiles every plugin of the
       order. --out writes CSV tables (plugins, types, signatures, masters, tags, evidence, cells; one set per --shard).

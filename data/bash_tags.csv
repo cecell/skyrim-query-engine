@@ -109,7 +109,6 @@ Graphics,ALCH,ICON,,default
 Graphics,ALCH,MODL,,default
 Graphics,AMMO,ICON,,default
 Graphics,AMMO,MODL,,default
-Graphics,APPA,ICON,,default
 Graphics,APPA,MODL,,default
 Graphics,ARMA,MOD2,,default
 Graphics,ARMA,MOD3,,default
@@ -154,7 +153,6 @@ Graphics,IPCT,DATA.flags,,default
 Graphics,IPCT,DATA.impact_result,,default
 Graphics,IPCT,DODT,,default
 Graphics,IPCT,DNAM,,default
-Graphics,KEYM,ICON,,default
 Graphics,KEYM,MODL,,default
 Graphics,LIGH,ICON,,default
 Graphics,LIGH,MODL,,default

@@ -1,10 +1,10 @@
-#include "edit/record_diff.h"
+#include "record_diff.h"
 
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
 
-namespace skqe::edit::recdiff {
+namespace skqe::recdiff {
 
 namespace {
 
@@ -149,6 +149,7 @@ std::vector<std::string> Split(const std::string& s, char sep) {
 namespace {
 
 void PickOne(const SigMap& m, const std::string& spec, std::vector<Value>* out) {
+    if (spec.size() < 4) return;
     const std::string sig = spec.substr(0, 4);
     auto it = m.find(sig);
     if (it == m.end()) return;
@@ -175,4 +176,4 @@ std::vector<Value> Pick(const SigMap& m, const std::string& spec) {
     return out;
 }
 
-}  // namespace skqe::edit::recdiff
+}  // namespace skqe::recdiff

@@ -57,6 +57,9 @@ add_library(skqe STATIC
     src/staging_find.cpp
     src/asset_search.cpp
     src/data_files.cpp
+    src/record_diff.cpp
+    src/bash_tags.cpp
+    src/profile.cpp
     src/dbq.cpp)
 target_include_directories(skqe PUBLIC src)
 
@@ -70,7 +73,8 @@ if(SKQE_EMBED_DATA)
         ${CMAKE_CURRENT_SOURCE_DIR}/data/patterns.json
         ${CMAKE_CURRENT_SOURCE_DIR}/data/ut_reference.sql
         ${CMAKE_CURRENT_SOURCE_DIR}/data/search_filters.txt
-        ${CMAKE_CURRENT_SOURCE_DIR}/data/dbq_families.json)
+        ${CMAKE_CURRENT_SOURCE_DIR}/data/dbq_families.json
+        ${CMAKE_CURRENT_SOURCE_DIR}/data/bash_tags.csv)
     add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/embedded_data.cpp
         COMMAND ${CMAKE_COMMAND} -DOUT=${CMAKE_CURRENT_BINARY_DIR}/embedded_data.cpp
                 "-DFILES=${SKQE_DATA_FILES}" -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_data.cmake
@@ -256,9 +260,6 @@ if(SKQE_EDIT)
         src/edit/nav_overlap.cpp
         src/edit/nav_scan.cpp
         src/edit/nav_report.cpp
-        src/edit/record_diff.cpp
-        src/edit/bash_tags.cpp
-        src/edit/profile.cpp
         src/nif/nif_lib.cpp
         src/nif/nif_source.cpp)
     target_link_libraries(skqe_edit PUBLIC skqe PRIVATE skqe_zlib bsa::reader)

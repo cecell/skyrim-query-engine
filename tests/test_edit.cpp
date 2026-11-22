@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "edit/persistence.h"
+#include "profile.h"
 #include "edit/check.h"
 #include "edit/cycles.h"
 #include "edit/eslify.h"
@@ -7112,6 +7113,7 @@ void TestSyncThenRebuild(const std::wstring& patterns) {
 #include "test_nav_integrity.inc"
 #include "test_nav_scan.inc"
 #include "test_nif.inc"
+#include "test_profile.inc"
 
 }  // namespace
 
@@ -7147,6 +7149,13 @@ int wmain(int argc, wchar_t** argv) {
         // Run just the navmesh integrity tests (a quick loop while working on them).
         navint_tests::RunNavIntegrityTests();
         navscan_tests::RunNavScanTests();
+        RemoveTestTemp();
+        printf("%d passed, %d failed\n", g_passed, g_failed);
+        return g_failed ? 1 : 0;
+    }
+    if (_wgetenv(L"SKQE_ONLY_PROFILE")) {
+        // Run just the mod profile tests (a quick loop while working on them).
+        profile_tests::RunProfileTests();
         RemoveTestTemp();
         printf("%d passed, %d failed\n", g_passed, g_failed);
         return g_failed ? 1 : 0;
@@ -7341,6 +7350,7 @@ int wmain(int argc, wchar_t** argv) {
     navfin_tests::RunNavFinalizeTests();
     navint_tests::RunNavIntegrityTests();
     navscan_tests::RunNavScanTests();
+    profile_tests::RunProfileTests();
     nif_tests::RunNifTests();
     RemoveTestTemp();
     printf("%d passed, %d failed\n", g_passed, g_failed);

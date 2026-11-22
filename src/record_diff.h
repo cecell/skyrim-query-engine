@@ -15,7 +15,7 @@
 
 #include "plugin.h"
 
-namespace skqe::edit::recdiff {
+namespace skqe::recdiff {
 
 // A record's decoded subrecords: signature -> every occurrence in file order.
 using SigMap = std::map<std::string, std::vector<Value>>;
@@ -48,4 +48,4 @@ std::vector<Value> Pick(const SigMap& m, const std::string& spec);
 // Splits "a,b,c" (a tuple spec) and "a|b" (alternatives) lists.
 std::vector<std::string> Split(const std::string& s, char sep);
 
-}  // namespace skqe::edit::recdiff
+}  // namespace skqe::recdiff

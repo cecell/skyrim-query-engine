@@ -1,4 +1,6 @@
-#include "edit/bash_tags.h"
+#include "bash_tags.h"
+
+#include "data_files.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -6,7 +8,7 @@
 #include <iterator>
 #include <set>
 
-namespace skqe::edit::bashtags {
+namespace skqe::bashtags {
 
 using recdiff::Dump;
 using recdiff::Pick;
@@ -154,6 +156,14 @@ bool Table::Parse(const std::string& csv, std::string* error) {
         tags.insert(r.tag);
         rules_.push_back(std::move(r));
     }
+    for (const auto& r : rules_)
+        for (const auto& a : recdiff::Split(r.field, '|'))
+            for (const auto& b : recdiff::Split(a, ','))
+                for (const auto& c : recdiff::Split(b, '+')) {
+                    if (c.size() < 4) continue;
+                    std::string path = c.size() > 5 && c[4] == '.' ? c.substr(5) : std::string();
+                    cover_[r.record].push_back({c.substr(0, 4), path});
+                }
     tags_.assign(tags.begin(), tags.end());
     return !rules_.empty() || (*error = "bash_tags.csv has no rules", false);
 }
@@ -166,6 +176,29 @@ bool Table::LoadFile(const std::wstring& path, std::string* error) {
     }
     std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
     return Parse(text, error);
+}
+
+bool Table::LoadData(std::string* error) {
+    std::string text;
+    if (!ReadDataFile(L"bash_tags.csv", &text)) {
+        *error = "bash_tags.csv not found (SKQE_DATA, next to the exe)";
+        return false;
+    }
+    return Parse(text, error);
+}
+
+bool Table::Covers(const std::string& type, const std::string& changed) const {
+    auto it = cover_.find(type);
+    if (it == cover_.end() || changed.size() < 4) return false;
+    const std::string sig = changed.substr(0, 4);
+    const std::string cp = changed.size() > 5 && changed[4] == '.' ? changed.substr(5) : std::string();
+    for (const auto& e : it->second) {
+        if (e.first != sig) continue;
+        if (e.second.empty() || cp.empty() || cp == e.second) return true;
+        if (cp.compare(0, e.second.size() + 1, e.second + ".") == 0) return true;
+        if (e.second.compare(0, cp.size() + 1, cp + ".") == 0) return true;
+    }
+    return false;
 }
 
 const std::vector<size_t>* Table::RulesFor(const std::string& type) const {
@@ -256,4 +289,4 @@ void Evaluate(const Table& table, const std::string& type, const SigMap& over, c
     }
 }
 
-}  // namespace skqe::edit::bashtags
+}  // namespace skqe::bashtags

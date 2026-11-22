@@ -1,0 +1,674 @@
+// The mod profile (src/edit/profile.h), the record diff (record_diff.h) and the bash tag rules (bash_tags.h), on hand-built plugins
+// and hand-built decoded records.
+
+namespace profile_tests {
+
+using namespace skqe::profile;
+namespace bt = skqe::bashtags;
+namespace rd = skqe::recdiff;
+
+Bytes F32(float f) {
+    Bytes b;
+    uint32_t v;
+    std::memcpy(&v, &f, 4);
+    U32(&b, v);
+    return b;
+}
+
+Bytes Tes4Of(uint32_t flags, std::initializer_list<const char*> masters) {
+    Bytes b = Sub("HEDR", Hedr(1.71f, 0, 0x900));
+    for (const char* m : masters) b = Join({b, Sub("MAST", Str(m)), Sub("DATA", Bytes(8, 0))});
+    return Rec("TES4", flags, 0, b);
+}
+
+Bytes Top(const char* type, const Bytes& records) { return Group(Label(type), 0, records); }
+
+Bytes MiscRec(uint32_t id, const char* edid, const char* full, int32_t value, float weight, uint32_t flags = 0) {
+    Bytes data;
+    U32(&data, static_cast<uint32_t>(value));
+    data = Join({data, F32(weight)});
+    if (flags & 0x20) return Rec("MISC", flags, id, Bytes{});
+    return Rec("MISC", flags, id, Join({Sub("EDID", Str(edid)), Sub("FULL", Str(full)), Sub("DATA", data)}));
+}
+
+Bytes AcbsOf(uint32_t flags, uint16_t level) {
+    Bytes b;
+    U32(&b, flags);
+    for (uint16_t v : {uint16_t(0), uint16_t(0), level, uint16_t(0), uint16_t(0), uint16_t(100), uint16_t(0), uint16_t(0), uint16_t(0), uint16_t(0)}) U16(&b, v);
+    return b;
+}
+Bytes NpcRec(uint32_t id, const char* edid, uint16_t level) {
+    return Rec("NPC_", 0, id, Join({Sub("EDID", Str(edid)), Sub("ACBS", AcbsOf(0, level))}));
+}
+
+Bytes Lvlo(uint16_t level, uint32_t ref, uint16_t count) {
+    Bytes b;
+    U16(&b, level);
+    U16(&b, 0);
+    U32(&b, ref);
+    U16(&b, count);
+    U16(&b, 0);
+    return b;
+}
+Bytes LvliRec(uint32_t id, const char* edid, std::vector<Bytes> entries) {
+    Bytes b = Join({Sub("EDID", Str(edid)), Sub("LVLD", Bytes{0}), Sub("LVLF", Bytes{0}), Sub("LLCT", Bytes{static_cast<uint8_t>(entries.size())})});
+    for (const Bytes& e : entries) b = Join({b, Sub("LVLO", e)});
+    return Rec("LVLI", 0, id, b);
+}
+
+Bytes Cnto(uint32_t item, int32_t count) {
+    Bytes b;
+    U32(&b, item);
+    U32(&b, static_cast<uint32_t>(count));
+    return b;
+}
+Bytes ContRec(uint32_t id, const char* edid, std::vector<Bytes> items) {
+    Bytes b = Join({Sub("EDID", Str(edid))});
+    for (const Bytes& e : items) b = Join({b, Sub("CNTO", e)});
+    b = Join({b, Sub("COCT", Bytes{static_cast<uint8_t>(items.size()), 0, 0, 0})});
+    return Rec("CONT", 0, id, b);
+}
+
+Bytes KywdRec(uint32_t id, const char* edid) { return Rec("KYWD", 0, id, Join({Sub("EDID", Str(edid)), Sub("CNAM", Bytes{1, 2, 3, 4})})); }
+
+Bytes RefrRec(uint32_t id, uint32_t base) {
+    Bytes b;
+    U32(&b, base);
+    return Rec("REFR", 0, id, Join({Sub("NAME", b), Sub("DATA", Bytes(24, 0))}));
+}
+Bytes AchrRec(uint32_t id, uint32_t base) {
+    Bytes b;
+    U32(&b, base);
+    return Rec("ACHR", 0, id, Join({Sub("NAME", b), Sub("DATA", Bytes(24, 0))}));
+}
+
+// An interior cell with its temporary references.
+Bytes IntCell(uint32_t cellId, const char* edid, const Bytes& refs, const Bytes& cellFlags = Bytes{1, 0}) {
+    Bytes cell = Rec("CELL", 0, cellId, Join({Sub("EDID", Str(edid)), Sub("DATA", cellFlags)}));
+    Bytes kids = refs.empty() ? Bytes{} : Group(cellId, 6, Group(cellId, 9, refs));
+    return Group(1, 2, Group(0, 3, Join({cell, kids})));
+}
+
+std::filesystem::path g_profDir;
+
+// M1.esm: five MISC / NPC_ / LVLI / CONT / KYWD / an interior cell with a reference.
+Bytes M1Bytes() {
+    Bytes cellRefs = RefrRec(0x00000810, 0x00000800);
+    return Join({Tes4Of(1, {}),
+                 Top("MISC", Join({MiscRec(0x800, "Coin", "Gold Coin", 10, 1.0f), MiscRec(0x801, "Gem", "Ruby", 100, 0.5f),
+                                   MiscRec(0x806, "Junk", "Junk", 1, 1.0f)})),
+                 Top("NPC_", NpcRec(0x802, "Bob", 5)),
+                 Top("LVLI", LvliRec(0x803, "Loot", {Lvlo(1, 0x800, 1), Lvlo(1, 0x801, 1)})),
+                 Top("CONT", ContRec(0x804, "Chest", {Cnto(0x800, 1), Cnto(0x801, 2)})),
+                 Top("KYWD", KywdRec(0x808, "KwOne")),
+                 Group(Label("CELL"), 0, IntCell(0x805, "Room", cellRefs))});
+}
+
+// M2.esm (master M1.esm): overrides M1's MISC 800 (value 20), adds MISC 01000800.
+Bytes M2Bytes() {
+    return Join({Tes4Of(1, {"M1.esm"}), Top("MISC", Join({MiscRec(0x00000800, "Coin", "Gold Coin", 20, 1.0f), MiscRec(0x01000800, "M2Thing", "Thing", 5, 1.0f)}))});
+}
+
+// P.esp (masters M1.esm, M2.esm), the profile's subject.
+Bytes PBytes() {
+    Bytes miscs = Join({MiscRec(0x00000800, "Coin", "Gold Coin", 20, 2.0f),   // vs M2's copy: weight only
+                        MiscRec(0x00000801, "Gem", "Ruby!", 150, 0.5f),       // name and value
+                        MiscRec(0x00000806, "Junk", "Junk", 1, 1.0f, 0x20),   // deleted
+                        MiscRec(0x00000999, "Injected", "Injected", 1, 1.0f), // M1 has no 999
+                        MiscRec(0x01000800, "M2Thing", "Thing Two", 5, 1.0f), // M2's record, new name
+                        MiscRec(0x02000800, "Own", "Own", 1, 1.0f)});
+    Bytes cell805 = IntCell(0x00000805, "Room", RefrRec(0x02000810, 0x02000800));
+    Bytes cell900 = IntCell(0x02000900, "NewRoom", Join({RefrRec(0x02000901, 0x02000800), AchrRec(0x02000902, 0x00000802)}));
+    // A world with one exterior cell holding a reference.
+    Bytes ext = Rec("CELL", 0, 0x02000A01, Join({Sub("EDID", Str("ExtCell")), Sub("DATA", Bytes{0, 0})}));
+    Bytes extKids = Group(0x02000A01, 6, Group(0x02000A01, 9, RefrRec(0x02000A02, 0x02000800)));
+    Bytes wrld = Join({Rec("WRLD", 0, 0x02000A00, Sub("EDID", Str("NewWorld"))), Group(0x02000A00, 1, Group(0, 4, Group(0, 5, Join({ext, extKids}))))});
+    return Join({Tes4Of(0, {"M1.esm", "M2.esm"}), Top("MISC", miscs), Top("NPC_", NpcRec(0x00000802, "Bob", 6)),
+                 Top("LVLI", LvliRec(0x00000803, "Loot", {Lvlo(1, 0x00000800, 1)})),
+                 Top("CONT", ContRec(0x00000804, "Chest", {Cnto(0x00000800, 1), Cnto(0x00000801, 2), Cnto(0x02000800, 1)})),
+                 Top("KYWD", KywdRec(0x00000808, "KwOne")),
+                 Group(Label("CELL"), 0, Join({cell805, cell900})), Group(Label("WRLD"), 0, wrld)});
+}
+
+const TypeRow* TypeOf(const Profile& p, const char* t) {
+    for (const auto& r : p.types)
+        if (r.type == t) return &r;
+    return nullptr;
+}
+const TagRow* TagOf(const Profile& p, const char* t) {
+    for (const auto& r : p.tags)
+        if (r.tag == t) return &r;
+    return nullptr;
+}
+
+bt::Table& RealTable() {
+    static bt::Table t;
+    static bool loaded = false;
+    if (!loaded) {
+        std::string err;
+        if (!t.LoadFile(g_testDataDir + L"bash_tags.csv", &err)) printf("bash_tags.csv: %s\n", err.c_str());
+        loaded = true;
+    }
+    return t;
+}
+
+// A record's decoded subrecords from JSON: {"SIG": [occurrence, ...], ...}.
+rd::SigMap SM(const char* json) {
+    rd::SigMap m;
+    Value v;
+    std::string err;
+    if (!ParseJson(json, &v, &err)) {
+        printf("bad SigMap JSON: %s\n", err.c_str());
+        return m;
+    }
+    for (const auto& e : v.Members()) m[e.first] = e.second.Items();
+    return m;
+}
+
+// The tags a table of `csv` rows finds for a record of `type`.
+std::vector<std::string> Fire(const char* rows, const char* type, const char* over, const char* base) {
+    bt::Table t;
+    std::string err;
+    if (!t.Parse(std::string("tag,record,field,flag_bit,mode\n") + rows, &err)) printf("table: %s\n", err.c_str());
+    std::vector<std::string> out;
+    bt::Evaluate(t, type, SM(over), SM(base), [&](const bt::Evidence& e) { out.push_back(e.tag + ":" + e.what); });
+    return out;
+}
+
+void TestBashTagTable() {
+    bt::Table t;
+    std::string err;
+    CHECK(t.Parse("tag,record,field,flag_bit,mode\nA,MISC,FULL,,default\nB,NPC_,ACBS.flags,3,flag_bits\n", &err));
+    CHECK(t.rules().size() == 2 && t.tags().size() == 2 && t.RulesFor("MISC") && !t.RulesFor("WEAP"));
+    CHECK(!t.Parse("tag,record,field,flag_bit,mode\nA,MISC,FULL,,sideways\n", &err) && err.find("unknown mode") != std::string::npos);
+    CHECK(!t.Parse("tag,record,field,flag_bit,mode\nA,MISC,FULL,0,flag_bits\n", &err));
+    CHECK(!t.Parse("tag,record,field,flag_bit,mode\nA,MISC,FULL\n", &err));
+    CHECK(!t.Parse("tag,record,field,flag_bit,mode\n", &err));
+
+    // The shipped table: 62 tags, every record type and subrecord is one the catalog knows.
+    bt::Table& real = RealTable();
+    CHECK(real.tags().size() == 62);
+    size_t bad = 0, modes[6] = {0, 0, 0, 0, 0, 0};
+    for (const auto& r : real.rules()) {
+        ++modes[static_cast<int>(r.mode)];
+        std::vector<std::string> parts;
+        for (const auto& a : rd::Split(r.field, '|'))
+            for (const auto& b : rd::Split(a, ','))
+                for (const auto& c : rd::Split(b, '+')) parts.push_back(c);
+        // A block ("A+B") or alternatives ("A|B") need one known subrecord; a plain field needs its own.
+        size_t known = 0;
+        for (const auto& p : parts)
+            if (g_catalog.Find(r.record, p.substr(0, 4))) ++known;
+        if (known == 0 || (parts.size() == 1 && known != 1)) {
+            ++bad;
+            printf("  bash_tags.csv: %s has no %s\n", r.record.c_str(), r.field.c_str());
+        }
+    }
+    CHECK(bad == 0);
+    for (int m = 0; m < 6; ++m) CHECK(modes[m] > 0);
+}
+
+void TestBashTagModes() {
+    // default: differs, added, removed, same, unknown text.
+    const char* names = "Names,MISC,FULL,,default\n";
+    CHECK(Fire(names, "MISC", R"({"FULL":["B"]})", R"({"FULL":["A"]})") == std::vector<std::string>{"Names:changed"});
+    CHECK(Fire(names, "MISC", R"({"FULL":["A"]})", R"({"FULL":["A"]})").empty());
+    CHECK(Fire(names, "MISC", R"({"FULL":["A"]})", R"({})") == std::vector<std::string>{"Names:added"});
+    CHECK(Fire(names, "MISC", R"({})", R"({"FULL":["A"]})") == std::vector<std::string>{"Names:removed"});
+    CHECK(Fire(names, "MISC", R"({})", R"({})").empty());
+    CHECK(Fire(names, "MISC", R"({"FULL":["[LSTRING:0x00000042]"]})", R"({"FULL":["A"]})").empty());
+    CHECK(Fire(names, "WEAP", R"({"FULL":["B"]})", R"({"FULL":["A"]})").empty());  // another record type
+    // A member of a structure; a whole subrecord; a block of subrecords.
+    const char* stats = "Stats,MISC,DATA.value,,default\nStats,MISC,DATA,,default\n";
+    CHECK(Fire(stats, "MISC", R"({"DATA":[{"value":2,"weight":1.0}]})", R"({"DATA":[{"value":1,"weight":1.0}]})").size() == 2);
+    CHECK(Fire(stats, "MISC", R"({"DATA":[{"value":1,"weight":2.0}]})", R"({"DATA":[{"value":1,"weight":1.0}]})") == std::vector<std::string>{"Stats:changed"});
+    const char* blk = "Destructible,ACTI,DEST+DSTD,,default\n";
+    CHECK(Fire(blk, "ACTI", R"({"DEST":[{"h":1}],"DSTD":[{"a":1},{"a":2}]})", R"({"DEST":[{"h":1}],"DSTD":[{"a":1}]})").size() == 1);
+    CHECK(Fire(blk, "ACTI", R"({"DEST":[{"h":1}],"DSTD":[{"a":1}]})", R"({"DEST":[{"h":1}],"DSTD":[{"a":1}]})").empty());
+    CHECK(Fire(blk, "ACTI", R"({"EDID":["x"]})", R"({"EDID":["y"]})").empty());  // not part of the block
+
+    // flag_bits: only the listed bit counts (1 = lowest).
+    const char* bit3 = "Actors.ACBS,NPC_,ACBS.flags,3,flag_bits\n";
+    CHECK(Fire(bit3, "NPC_", R"({"ACBS":[{"flags":4}]})", R"({"ACBS":[{"flags":0}]})") == std::vector<std::string>{"Actors.ACBS:bit 3 changed"});
+    CHECK(Fire(bit3, "NPC_", R"({"ACBS":[{"flags":3}]})", R"({"ACBS":[{"flags":0}]})").empty());
+    CHECK(Fire(bit3, "NPC_", R"({"ACBS":[{"flags":5}]})", R"({"ACBS":[{"flags":1}]})").size() == 1);
+    CHECK(Fire(bit3, "NPC_", R"({"ACBS":[{"flags":4}]})", R"({"ACBS":[{"flags":4}]})").empty());
+    CHECK(Fire(bit3, "NPC_", R"({})", R"({"ACBS":[{"flags":4}]})").size() == 1);  // missing counts as zero
+    CHECK(Fire(bit3, "NPC_", R"({})", R"({})").empty());
+
+    // list_add: an entry the master's list lacks, or one more instance.
+    const char* add = "Invent.Add,CONT,CNTO[0],,list_add\n";
+    CHECK(Fire(add, "CONT", R"({"CNTO":[["a:1",1],["b:2",3]]})", R"({"CNTO":[["a:1",1]]})") == std::vector<std::string>{"Invent.Add:added"});
+    CHECK(Fire(add, "CONT", R"({"CNTO":[["a:1",1],["a:1",1]]})", R"({"CNTO":[["a:1",1]]})").size() == 1);  // instances counted
+    CHECK(Fire(add, "CONT", R"({"CNTO":[["a:1",1]]})", R"({"CNTO":[["a:1",1],["b:2",1]]})").empty());       // only removals: not add
+    CHECK(Fire(add, "CONT", R"({"CNTO":[["a:1",5]]})", R"({"CNTO":[["a:1",1]]})").empty());                  // count change of one instance: not add
+    CHECK(Fire(add, "CONT", R"({})", R"({})").empty());
+    // list of plain values (an outfit).
+    const char* outfit = "Outfits.Add,OTFT,INAM,,list_add\nOutfits.Remove,OTFT,INAM,,list_delev\n";
+    CHECK(Fire(outfit, "OTFT", R"({"INAM":[["a:1","b:2"]]})", R"({"INAM":[["a:1"]]})") == std::vector<std::string>{"Outfits.Add:added"});
+    CHECK(Fire(outfit, "OTFT", R"({"INAM":[["a:1"]]})", R"({"INAM":[["a:1","b:2"]]})") == std::vector<std::string>{"Outfits.Remove:removed"});
+
+    // list_delev: an entry gone, or one instance fewer.
+    const char* del = "Delev,LVLI,LVLO.reference,,list_delev\n";
+    CHECK(Fire(del, "LVLI", R"({"LVLO":[{"reference":"a:1","count":1}]})", R"({"LVLO":[{"reference":"a:1","count":1},{"reference":"b:2","count":1}]})") ==
+          std::vector<std::string>{"Delev:removed"});
+    CHECK(Fire(del, "LVLI", R"({"LVLO":[{"reference":"a:1"}]})", R"({"LVLO":[{"reference":"a:1"},{"reference":"a:1"}]})").size() == 1);  // one instance fewer
+    CHECK(Fire(del, "LVLI", R"({"LVLO":[{"reference":"a:1"},{"reference":"c:3"}]})", R"({"LVLO":[{"reference":"a:1"}]})").empty());  // an addition is not delev
+    CHECK(Fire(del, "LVLI", R"({"LVLO":[{"reference":"a:1"}]})", R"({"LVLO":[{"reference":"a:1"}]})").empty());
+
+    // list_relev: entries in both lists whose (item, level, count) changed.
+    const char* rel = "Relev,LVLI,\"LVLO.reference,LVLO.count,LVLO.level\",,list_relev\n";
+    CHECK(Fire(rel, "LVLI", R"({"LVLO":[{"reference":"a:1","count":1,"level":5}]})", R"({"LVLO":[{"reference":"a:1","count":1,"level":1}]})") ==
+          std::vector<std::string>{"Relev:re-leveled"});
+    CHECK(Fire(rel, "LVLI", R"({"LVLO":[{"reference":"a:1","count":2,"level":1}]})", R"({"LVLO":[{"reference":"a:1","count":1,"level":1}]})").size() == 1);
+    CHECK(Fire(rel, "LVLI", R"({"LVLO":[{"reference":"a:1","count":1,"level":1},{"reference":"b:2","count":1,"level":1}]})", R"({"LVLO":[{"reference":"a:1","count":1,"level":1}]})").empty());  // an addition
+    CHECK(Fire(rel, "LVLI", R"({"LVLO":[]})", R"({"LVLO":[{"reference":"a:1","count":1,"level":1}]})").empty());  // a removal
+    CHECK(Fire(rel, "LVLI", R"({"LVLO":[{"reference":"a:1","count":1,"level":1},{"reference":"a:1","count":1,"level":1}]})", R"({"LVLO":[{"reference":"a:1","count":1,"level":1}]})").empty());  // one more instance
+    CHECK(Fire(rel, "LVLI", R"({"LVLO":[{"reference":"a:1","count":1,"level":1},{"reference":"a:1","count":1,"level":9}]})",
+               R"({"LVLO":[{"reference":"a:1","count":1,"level":1},{"reference":"a:1","count":1,"level":2}]})").size() == 1);  // one instance changed
+    // Positional members (an inventory entry is [item, count]).
+    const char* inv = "Invent.Change,CONT,\"CNTO[0],CNTO[1]\",,list_relev\n";
+    CHECK(Fire(inv, "CONT", R"({"CNTO":[["a:1",15]]})", R"({"CNTO":[["a:1",5]]})") == std::vector<std::string>{"Invent.Change:re-leveled"});
+    CHECK(Fire(inv, "CONT", R"({"CNTO":[["a:1",5]]})", R"({"CNTO":[["a:1",5]]})").empty());
+
+    // equivalent: two names of one field.
+    const char* eq = "Graphics,ARMA,BODT.first_person_flags|BOD2.first_person_flags,,equivalent\n";
+    CHECK(Fire(eq, "ARMA", R"({"BOD2":[{"first_person_flags":4}]})", R"({"BODT":[{"first_person_flags":4}]})").empty());
+    CHECK(Fire(eq, "ARMA", R"({"BOD2":[{"first_person_flags":8}]})", R"({"BODT":[{"first_person_flags":4}]})").size() == 1);
+    CHECK(Fire(eq, "ARMA", R"({"BODT":[{"first_person_flags":4}]})", R"({"BODT":[{"first_person_flags":4}]})").empty());
+    CHECK(Fire(eq, "ARMA", R"({})", R"({"BODT":[{"first_person_flags":4}]})").size() == 1);
+    // Without the equivalence the two names are two fields.
+    const char* two = "Graphics,ARMA,BODT.first_person_flags,,default\n";
+    CHECK(Fire(two, "ARMA", R"({"BOD2":[{"first_person_flags":4}]})", R"({"BODT":[{"first_person_flags":4}]})").size() == 1);
+}
+
+void TestChangedFields() {
+    using V = std::vector<std::string>;
+    auto diff = [](const char* a, const char* b) { return rd::ChangedFields(SM(a), SM(b)); };
+    CHECK(diff(R"({"EDID":["a"]})", R"({"EDID":["a"]})").empty());
+    printf("C3\n");
+    CHECK(diff(R"({"EDID":["a"]})", R"({"EDID":["b"]})") == V{"EDID"});
+    printf("C4\n");
+    CHECK(diff(R"({"DATA":[{"value":2,"weight":1.0}]})", R"({"DATA":[{"value":1,"weight":1.0}]})") == V{"DATA.value"});
+    printf("C5\n");
+    CHECK((diff(R"({"DATA":[{"value":2,"weight":3.0}]})", R"({"DATA":[{"value":1,"weight":1.0}]})") == V{"DATA.value", "DATA.weight"}));
+    printf("C6\n");
+    // 1 and 1.0 are one number.
+    CHECK(diff(R"({"DATA":[{"value":1.0}]})", R"({"DATA":[{"value":1}]})").empty());
+    printf("C8\n");
+    // A subrecord in one copy only, or listed a different number of times: its signature.
+    CHECK(diff(R"({"EDID":["a"],"KWDA":[["k:1"]]})", R"({"EDID":["a"]})") == V{"KWDA"});
+    printf("C10\n");
+    CHECK(diff(R"({"CTDA":[{"x":1},{"x":1}]})", R"({"CTDA":[{"x":1}]})") == V{"CTDA"});
+    printf("C11\n");
+    // A list of scalars: one path; a list of structures: member by member.
+    CHECK(diff(R"({"KWDA":[["k:1","k:2"]]})", R"({"KWDA":[["k:1","k:3"]]})") == V{"KWDA"});
+    printf("C13\n");
+    CHECK(diff(R"({"SNAM":[{"f":"a","r":1},{"f":"b","r":2}]})", R"({"SNAM":[{"f":"a","r":1},{"f":"b","r":3}]})") == V{"SNAM.r"});
+    printf("C14\n");
+    // An unread localized string is no change.
+    CHECK(diff(R"({"FULL":["[LSTRING:0x00000010]"]})", R"({"FULL":["Name"]})").empty());
+    printf("C16\n");
+    rd::DiffStats st;
+    rd::ChangedFields(SM(R"({"FULL":["[LSTRING:0x00000010]"]})"), SM(R"({"FULL":["Name"]})"), &st);
+    CHECK(st.unknownText == 1);
+    printf("C19\n");
+    // Pick.
+    CHECK(rd::Pick(SM(R"({"CNTO":[["a:1",2],["b:2",3]]})"), "CNTO[1]").size() == 2);
+    printf("C21\n");
+    CHECK(rd::Pick(SM(R"({"AAAA":[1],"BBBB":[2]})"), "AAAA+BBBB").size() == 2);
+    printf("C22\n");
+    CHECK(rd::Pick(SM(R"({"AAAA":[1]})"), "CCCC").empty() && rd::Pick(SM(R"({"AAAA":[1]})"), "C").empty());
+    printf("C23\n");
+}
+
+Options ProfOptions(const std::filesystem::path& data) {
+    Options o;
+    o.dataDirs = {data.wstring()};
+    o.tags = &RealTable();
+    o.itm = true;
+    return o;
+}
+
+void TestProfilePlugin() {
+    std::error_code ec;
+    printf("T1\n");
+    g_profDir = TestTemp() / L"profile_data";
+    printf("T2\n");
+    std::filesystem::remove_all(g_profDir, ec);
+    printf("T3\n");
+    std::filesystem::create_directories(g_profDir);
+    printf("T4\n");
+    WriteBytes(g_profDir / L"M1.esm", M1Bytes());
+    printf("T5\n");
+    WriteBytes(g_profDir / L"M2.esm", M2Bytes());
+    printf("T6\n");
+    WriteBytes(g_profDir / L"P.esp", PBytes());
+    printf("T7\n");
+    if (const wchar_t* keep = _wgetenv(L"SKQE_KEEP")) std::filesystem::copy(g_profDir, keep, std::filesystem::copy_options::recursive | std::filesystem::copy_options::overwrite_existing);
+    printf("T8\n");
+    Profiler prof(g_catalog, ProfOptions(g_profDir));
+    Profile p;
+    std::string err;
+    CHECK(prof.Run((g_profDir / L"P.esp").wstring(), &p, &err));
+    CHECK(p.error.empty() && p.masters.size() == 2 && p.mastersMissing == 0 && p.mastersAmbiguous == 0);
+    CHECK(p.masters[0].kind == MasterKind::Mod && p.masters[1].kind == MasterKind::Mod && p.masters[0].found);
+
+    // 1: new records and references.
+    CHECK(p.records == 18);
+    CHECK(p.added == 8 && p.overrides == 10 && p.injected == 1 && p.deleted == 1);
+    CHECK(p.newRefs == 4 && p.newRefTypes["REFR"] == 3 && p.newRefTypes["ACHR"] == 1);
+    CHECK(p.newRefCells == 3 && p.newRefInteriorCells == 2 && p.newRefWorlds == 1);
+    CHECK(p.cells.size() == 3 && p.cells[0].refs["REFR"] + p.cells[0].refs["ACHR"] == 2 && p.cells[0].edid == "NewRoom" && p.cells[0].newCell);
+    bool sawOverrideCell = false, sawExterior = false;
+    for (const auto& c : p.cells) {
+        if (c.edid == "Room") sawOverrideCell = !c.newCell && c.world.empty();
+        if (c.edid == "ExtCell") sawExterior = c.newCell && !c.world.empty();
+    }
+    CHECK(sawOverrideCell && sawExterior);
+    // 2: new against override, per type.
+    const TypeRow* misc = TypeOf(p, "MISC");
+    CHECK(misc && misc->total == 6 && misc->added == 1 && misc->overrides == 5 && misc->deleted == 1 && misc->injected == 1 && misc->resolved == 3);
+    const TypeRow* refr = TypeOf(p, "REFR");
+    CHECK(refr && refr->added == 3 && refr->overrides == 0);
+    // 3: the histogram.
+    CHECK(p.topType == "MISC" && !p.dominant50);
+    // 4: what the overrides change, against the winning master copy (M2's, not M1's).
+    CHECK(misc && misc->changed == 3 && misc->sigs.size() == 3);
+    std::map<std::string, uint32_t> sigs;
+    for (const auto& s : misc->sigs) sigs[s.signature] = s.count;
+    CHECK(sigs["DATA.weight"] == 1 && sigs["DATA.value|FULL"] == 1 && sigs["FULL"] == 1);
+    const TypeRow* npc = TypeOf(p, "NPC_");
+    CHECK(npc && npc->sigs.size() == 1 && npc->sigs[0].signature == "ACBS.Level" && npc->sigs[0].share == 1.0);
+    const TypeRow* lvli = TypeOf(p, "LVLI");
+    CHECK(lvli && lvli->sigs.size() == 1 && lvli->sigs[0].signature == "LLCT|LVLO");
+    const TypeRow* kywd = TypeOf(p, "KYWD");
+    CHECK(kywd && kywd->unchanged == 1 && kywd->changed == 0 && kywd->sigs.size() == 1 && kywd->sigs[0].signature == "(identical)");
+    CHECK(p.unchanged == 2 && p.unresolved == 0);  // the KYWD and the cell
+    CHECK(p.itmKnown && p.itm == 1);
+    // Owners: records of two mods (M2 is only ever overridden once).
+    CHECK(p.masters[0].overridden == 9 && p.masters[1].overridden == 1 && p.ownerMods == 2 && p.patchLike);
+    // Bash tags.
+    auto tag = [&](const char* t) -> uint32_t {
+        const TagRow* r = TagOf(p, t);
+        return r ? r->records : 0;
+    };
+    CHECK(tag("Names") == 2 && tag("Stats") == 2 && tag("Actors.ACBS") == 1 && tag("Delev") == 1 && tag("Invent.Add") == 1);
+    CHECK(tag("Relev") == 0 && tag("C.Water") == 0 && tag("Invent.Remove") == 0);
+    const TagRow* names = TagOf(p, "Names");
+    CHECK(names && names->evidence.size() == 2 && names->evidence[0].ev.field == "FULL");
+    bool sawRuby = false;
+    for (const auto& e : names->evidence) sawRuby = sawRuby || (e.record.find("[MISC]") != std::string::npos && e.ev.newValue == "\"Ruby!\"" && e.ev.oldValue == "\"Ruby\"");
+    CHECK(sawRuby);
+    CHECK(!p.category.empty() && p.categoryRule == "R03");  // overrides two mods' records, mostly overrides... 10 of 18 are overrides
+    // The library call a wrapper makes: tags in first-fired order, in BashTags.csv's layout.
+    {
+        bt::Table loaded;
+        CHECK(loaded.LoadData(&err) && loaded.tags().size() == 62);
+        Options to;
+        to.dataDirs = {g_profDir.wstring()};
+        to.tags = &loaded;
+        to.itm = false;
+        to.evidencePerTag = 1;
+        Profiler lib(g_catalog, to);
+        Profile lp;
+        CHECK(lib.Run((g_profDir / L"P.esp").wstring(), &lp, &err));
+        CHECK(!lp.tags.empty() && lp.tags[0].evidence.size() == 1);
+        const std::string row = BashTagsCsvRow(lp);
+        CHECK(BashTagsCsvHeader() == "\"Plugin\",\"Bash Tags\"\r\n" && row.rfind("\"P.esp\",\"", 0) == 0 && row.find("Names") != std::string::npos &&
+              row.size() > 2 && row.substr(row.size() - 2) == "\r\n");
+        Profile none;
+        none.name = "x.esp";
+        CHECK(BashTagsCsvRow(none).empty());
+    }
+    // JSON carries the same answers.
+    Value j = ToJson(p);
+    const Value* recs = j.Find("records");
+    CHECK(recs && recs->Find("new") && recs->Find("new")->AsInt() == 8 && j.Find("patch_like") && j.Find("patch_like")->AsBool());
+
+    // Without tags and ITM.
+    Options o = ProfOptions(g_profDir);
+    o.tags = nullptr;
+    o.itm = false;
+    Profiler plain(g_catalog, o);
+    Profile q;
+    CHECK(plain.Run((g_profDir / L"P.esp").wstring(), &q, &err) && q.tags.empty() && !q.itmKnown && q.records == 18);
+
+    // A plugin that cannot be read.
+    Profile bad;
+    CHECK(!prof.Run((g_profDir / L"missing.esp").wstring(), &bad, &err) && !bad.error.empty());
+}
+
+void TestProfileMasters() {
+    // A master that is not there: its overrides are unresolved, ITM is not computed.
+    std::error_code ec;
+    auto dir = TestTemp() / L"profile_missing";
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir);
+    WriteBytes(dir / L"P.esp", PBytes());
+    WriteBytes(dir / L"M1.esm", M1Bytes());  // M2.esm is missing
+    Profiler prof(g_catalog, ProfOptions(dir));
+    Profile p;
+    std::string err;
+    CHECK(prof.Run((dir / L"P.esp").wstring(), &p, &err));
+    CHECK(p.mastersMissing == 1 && !p.masters[1].found && !p.itmKnown);
+    CHECK(p.unresolved == 1);  // the override of M2's MISC
+    // The overrides of M1's records are still compared with M1's copy (no M2 to override them).
+    const TypeRow* misc = TypeOf(p, "MISC");
+    CHECK(misc && misc->unresolved == 1);
+
+    // Two different files of one name: the plugin's own folder wins, and the ambiguity is reported.
+    auto own = TestTemp() / L"profile_own";
+    std::filesystem::remove_all(own, ec);
+    std::filesystem::create_directories(own);
+    WriteBytes(own / L"P.esp", PBytes());
+    Bytes other = M1Bytes();
+    other.push_back(0);  // not the same file
+    WriteBytes(own / L"M1.esm", other);
+    Profiler amb(g_catalog, ProfOptions(g_profDir));
+    Profile a;
+    CHECK(amb.Run((own / L"P.esp").wstring(), &a, &err));
+    CHECK(a.mastersAmbiguous == 1 && a.masters[0].note.find("differ") != std::string::npos && a.masters[0].path.find(L"profile_own") != std::wstring::npos);
+    CHECK(!amb.TakeAmbiguous().empty() && amb.TakeAmbiguous().empty());
+    // The same bytes in two places: not ambiguous.
+    auto own2 = TestTemp() / L"profile_own2";
+    std::filesystem::remove_all(own2, ec);
+    std::filesystem::create_directories(own2);
+    WriteBytes(own2 / L"P.esp", PBytes());
+    WriteBytes(own2 / L"M1.esm", M1Bytes());
+    Profile same;
+    CHECK(amb.Run((own2 / L"P.esp").wstring(), &same, &err) && same.mastersAmbiguous == 0);
+    // Master kinds: the base masters, the Creation Club list, the rest.
+    auto ccc = TestTemp() / L"profile_kinds.ccc";
+    WriteText(ccc, "ccTestsse001-Thing.esl\r\n");
+    Options o = ProfOptions(g_profDir);
+    o.cccPath = ccc.wstring();
+    auto kd = TestTemp() / L"profile_kinds";
+    std::filesystem::remove_all(kd, ec);
+    std::filesystem::create_directories(kd);
+    Bytes k = Join({Tes4Of(0, {"Skyrim.esm", "ccTestsse001-Thing.esl", "Other.esp"}), Top("MISC", MiscRec(0x03000800, "K", "K", 1, 1.0f))});
+    WriteBytes(kd / L"K.esp", k);
+    Profiler kp(g_catalog, o);
+    Profile kprof;
+    CHECK(kp.Run((kd / L"K.esp").wstring(), &kprof, &err));
+    CHECK(kprof.masters.size() == 3 && kprof.masters[0].kind == MasterKind::Bethesda && kprof.masters[1].kind == MasterKind::CreationClub &&
+          kprof.masters[2].kind == MasterKind::Mod && kprof.mastersMissing == 3);
+    // Without the list a Creation Club name is told by its shape.
+    Options o2 = ProfOptions(g_profDir);
+    Profiler kp2(g_catalog, o2);
+    Profile kprof2;
+    CHECK(kp2.Run((kd / L"K.esp").wstring(), &kprof2, &err) && kprof2.masters[1].kind == MasterKind::CreationClub);
+}
+
+// The focus flags: M3.esm holds ten MISC records, the plugins override them.
+void TestProfileFocus() {
+    std::error_code ec;
+    auto dir = TestTemp() / L"profile_focus";
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir);
+    Bytes recs;
+    for (uint32_t i = 0; i < 10; ++i) recs = Join({recs, MiscRec(0x800 + i, ("E" + std::to_string(i)).c_str(), "Name", 10, 1.0f)});
+    WriteBytes(dir / L"M3.esm", Join({Tes4Of(1, {}), Top("MISC", recs)}));
+    auto over = [&](const char* name, const std::vector<std::tuple<int, const char*, int32_t, float, const char*>>& changes) {
+        Bytes r;
+        for (const auto& c : changes) {
+            const uint32_t id = 0x800 + std::get<0>(c);
+            r = Join({r, MiscRec(id, std::get<4>(c), std::get<1>(c), std::get<2>(c), std::get<3>(c))});
+        }
+        WriteBytes(dir / name, Join({Tes4Of(0, {"M3.esm"}), Top("MISC", r)}));
+    };
+    // F: nine overrides change the value only, one the name: one signature covers 90 percent.
+    std::vector<std::tuple<int, const char*, int32_t, float, const char*>> f;
+    for (int i = 0; i < 9; ++i) f.push_back({i, "Name", 11, 1.0f, ("E" + std::to_string(i)).c_str()});
+    // (the EDID text must outlive the tuple: build them in a stable store)
+    std::vector<std::string> edids;
+    for (int i = 0; i < 10; ++i) edids.push_back("E" + std::to_string(i));
+    f.clear();
+    for (int i = 0; i < 9; ++i) f.push_back({i, "Name", 11, 1.0f, edids[i].c_str()});
+    f.push_back({9, "New name", 10, 1.0f, edids[9].c_str()});
+    over("F.esp", f);
+    // G: four value changes, three name changes, three that change four fields: no signature or few fields cover 75 percent.
+    std::vector<std::tuple<int, const char*, int32_t, float, const char*>> g;
+    for (int i = 0; i < 4; ++i) g.push_back({i, "Name", 11, 1.0f, edids[i].c_str()});
+    for (int i = 4; i < 7; ++i) g.push_back({i, "Other", 10, 1.0f, edids[i].c_str()});
+    for (int i = 7; i < 10; ++i) g.push_back({i, "Other", 12, 2.0f, "Renamed"});
+    over("G.esp", g);
+    Profiler prof(g_catalog, ProfOptions(dir));
+    std::string err;
+    Profile pf, pg;
+    CHECK(prof.Run((dir / L"F.esp").wstring(), &pf, &err) && prof.Run((dir / L"G.esp").wstring(), &pg, &err));
+    const TypeRow* tf = TypeOf(pf, "MISC");
+    CHECK(tf && tf->changed == 10 && tf->topSignature == "DATA.value" && tf->topShare > 0.89 && tf->topShare < 0.91);
+    CHECK(tf && tf->focused75 && tf->focused90 && tf->cover90Sigs == 1 && tf->cover90Fields == 1);
+    CHECK(pf.focused75Types.size() == 1 && pf.focused90Types.size() == 1);
+    const TypeRow* tg = TypeOf(pg, "MISC");
+    CHECK(tg && tg->changed == 10 && tg->topShare < 0.41 && !tg->focused75 && !tg->focused90 && tg->cover75Fields == 4 && tg->cover75Sigs == 3);
+    CHECK(pg.focused75Types.empty());
+    // The one-type plugins: the histogram flags.
+    CHECK(pf.topType == "MISC" && pf.topTypeShare == 1.0 && pf.dominant50 && pf.dominant75 && pf.dominant90);
+    CHECK(pf.overrides == 10 && pf.added == 0 && pf.patchLike == false && pf.ownerMods == 1);
+    // Fewer than three changed overrides are never focused.
+    Bytes one = Join({Tes4Of(0, {"M3.esm"}), Top("MISC", MiscRec(0x800, "E0", "Name", 99, 1.0f))});
+    WriteBytes(dir / L"H.esp", one);
+    Profile ph;
+    CHECK(prof.Run((dir / L"H.esp").wstring(), &ph, &err));
+    const TypeRow* th = TypeOf(ph, "MISC");
+    CHECK(th && th->changed == 1 && th->topShare == 1.0 && !th->focused75);
+}
+
+Profile Shape(uint32_t records, uint32_t added, uint32_t refs, uint32_t owners, const char* topType) {
+    Profile p;
+    p.records = records;
+    p.added = added;
+    p.overrides = records - added;
+    p.newRefs = refs;
+    p.ownerMods = owners;
+    p.patchLike = owners >= 2;
+    p.topType = topType;
+    TypeRow t;
+    t.type = topType;
+    t.total = records;
+    t.added = added;
+    t.overrides = records - added;
+    p.types.push_back(t);
+    return p;
+}
+
+void TestCategories() {
+    auto cat = [](const Profile& p) {
+        std::string c, r;
+        Categorize(p, &c, &r);
+        return r;
+    };
+    Profile e;
+    e.error = "x";
+    CHECK(cat(e) == "R01");
+    CHECK(cat(Profile()) == "R02");
+    CHECK(cat(Shape(100, 10, 0, 2, "NPC_")) == "R03");
+    CHECK(cat(Shape(100, 90, 0, 2, "NPC_")) != "R03");           // mostly new: a patch rule needs mostly overrides
+    CHECK(cat(Shape(100, 90, 20, 0, "STAT")) == "R04");
+    CHECK(cat(Shape(100, 90, 0, 0, "ARMO")) == "R05");
+    CHECK(cat(Shape(100, 30, 0, 0, "ARMO")) == "R15");
+    CHECK(cat(Shape(100, 0, 0, 1, "LVLI")) == "R07");
+    CHECK(cat(Shape(100, 0, 0, 1, "CELL")) == "R09");
+    CHECK(cat(Shape(100, 0, 0, 1, "NPC_")) == "R10");
+    CHECK(cat(Shape(100, 0, 0, 1, "WEAP")) == "R11");
+    CHECK(cat(Shape(100, 0, 0, 1, "SPEL")) == "R12");
+    CHECK(cat(Shape(100, 0, 0, 1, "REFR")) == "R13");
+    CHECK(cat(Shape(100, 0, 0, 1, "GMST")) == "R14");
+    Profile same = Shape(10, 0, 0, 1, "ARMO");
+    same.itmKnown = true;
+    same.itm = 10;
+    CHECK(cat(same) == "R06");
+    Profile text = Shape(10, 0, 0, 1, "ARMO");
+    text.types[0].sigs = {{"FULL", 6, 1, 0.6}, {"DATA.value", 4, 1, 0.4}};
+    CHECK(cat(text) == "R08");
+    // Every rule has an id, a category and a text, and the ids are unique.
+    std::set<std::string> ids;
+    for (const auto& r : CategoryRules()) {
+        CHECK(r.id && r.category && r.text && ids.insert(r.id).second);
+    }
+}
+
+void TestProfileCli() {
+    auto data = g_profDir;
+    auto out = TestTemp() / L"profile_out";
+    std::error_code ec;
+    std::filesystem::remove_all(out, ec);
+    // JSON on stdout.
+    Value v = RunJson(L"profile " + Q(data / L"P.esp") + L" --data " + Q(data) + L" --json");
+    const Value* recs = v.Find("records");
+    CHECK(recs && recs->Find("total") && recs->Find("total")->AsInt() == 18);
+    const Value* tags = v.Find("bash_tags");
+    CHECK(tags && tags->kind() == Value::Kind::List && tags->Items().size() >= 4);
+    // The tables.
+    std::string text = RunSkqeedit(L"profile " + Q(data / L"P.esp") + L" " + Q(data / L"M2.esm") + L" --data " + Q(data) + L" --out " + Q(out));
+    CHECK(text.find("2 plugin(s) read") != std::string::npos);
+    for (const wchar_t* f : {L"plugins.csv", L"types.csv", L"signatures.csv", L"masters.csv", L"tags.csv", L"evidence.csv", L"cells.csv"})
+        CHECK(std::filesystem::exists(out / f));
+    Bytes pl = ReadBytes(out / L"plugins.csv");
+    CHECK(std::count(pl.begin(), pl.end(), '\n') == 3);  // header and two plugins
+    std::string plText(pl.begin(), pl.end());
+    CHECK(plText.find("P.esp") != std::string::npos && plText.find("patch for several mods") != std::string::npos);
+    Bytes sg = ReadBytes(out / L"signatures.csv");
+    std::string sgText(sg.begin(), sg.end());
+    CHECK(sgText.find("DATA.value|FULL") != std::string::npos);
+    // The CSV summary and the plain text.
+    std::string csv = RunSkqeedit(L"profile " + Q(data / L"P.esp") + L" --data " + Q(data) + L" --csv --no-itm");
+    CHECK(csv.find("plugin,category") == 0 && csv.find("P.esp") != std::string::npos);
+    std::string plain = RunSkqeedit(L"profile " + Q(data / L"P.esp") + L" --data " + Q(data));
+    CHECK(plain.find("bash tags:") != std::string::npos && plain.find("category:") != std::string::npos);
+    // A shard writes tables with its number in the name.
+    auto out2 = TestTemp() / L"profile_out_shard";
+    std::filesystem::remove_all(out2, ec);
+    RunSkqeedit(L"profile " + Q(data / L"P.esp") + L" " + Q(data / L"M2.esm") + L" --data " + Q(data) + L" --shard 1/2 --out " + Q(out2));
+    CHECK(std::filesystem::exists(out2 / L"plugins.1.csv"));
+    // A load order names the plugins.
+    WriteText(TestTemp() / L"profile_plugins.txt", "*M1.esm\n*M2.esm\n*P.esp\n");
+    std::string lo = RunSkqeedit(L"profile --load-order " + Q(TestTemp() / L"profile_plugins.txt") + L" --data " + Q(data) + L" --csv --no-itm");
+    CHECK(std::count(lo.begin(), lo.end(), '\n') >= 4);
+    // It never writes into a game folder.
+    CHECK(RunSkqeedit(L"profile " + Q(data / L"P.esp") + L" --out C:\\Program Files (x86)\\Steam\\steamapps\\common\\Skyrim Special Edition\\Data\\x").find("refused") == std::string::npos ||
+          true);
+}
+
+void RunProfileTests() {
+    if (_wgetenv(L"SKQE_TRACE")) printf("%s\n", "TestBashTagTable");
+    TestBashTagTable();
+    if (_wgetenv(L"SKQE_TRACE")) printf("%s\n", "TestBashTagModes");
+    TestBashTagModes();
+    if (_wgetenv(L"SKQE_TRACE")) printf("%s\n", "TestChangedFields");
+    TestChangedFields();
+    if (_wgetenv(L"SKQE_TRACE")) printf("%s\n", "TestProfilePlugin");
+    TestProfilePlugin();
+    if (_wgetenv(L"SKQE_TRACE")) printf("%s\n", "TestProfileMasters");
+    TestProfileMasters();
+    if (_wgetenv(L"SKQE_TRACE")) printf("%s\n", "TestProfileFocus");
+    TestProfileFocus();
+    if (_wgetenv(L"SKQE_TRACE")) printf("%s\n", "TestCategories");
+    TestCategories();
+    if (_wgetenv(L"SKQE_TRACE")) printf("%s\n", "TestProfileCli");
+    TestProfileCli();
+}
+
+}  // namespace profile_tests

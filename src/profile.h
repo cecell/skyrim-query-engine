@@ -12,6 +12,14 @@
 // mods' records the plugin overrides ("patch-like": records of two or more non-Bethesda masters), the bash tags
 // (bash_tags.h) with their evidence, and a rule-based category (profile_category in profile.cpp).
 //
+// The bash tag engine as a library call (linked by skqe and skqeedit): load the tag table once
+// (bashtags::Table::LoadData reads data/bash_tags.csv by the lookup rules of patterns.json), then
+//   Options o; o.dataDirs = {Data}; o.tags = &table; o.itm = false;      // o.evidencePerTag = N for evidence
+//   Profiler prof(catalog, o); Profile p; prof.Run(pluginPath, &p, &err);
+//   p.tags: the tags in the order they first fired, each with its record count and evidence (record, field, old -> new).
+// Masters are found by path (own folder, then dataDirs); two different files of one name are reported by
+// TakeAmbiguous() and Profile::masters[].note, never swapped. BashTagsCsvRow writes the BashTags.csv layout.
+//
 // Masters are looked for in the plugin's own folder first, then in the data folders given (the game's Data). A master
 // found in two places as two different files is ambiguous: the first is used, and the ambiguity is reported.
 #pragma once
@@ -23,10 +31,10 @@
 #include <string>
 #include <vector>
 
-#include "edit/bash_tags.h"
+#include "bash_tags.h"
 #include "pattern_engine.h"
 
-namespace skqe::edit::profile {
+namespace skqe::profile {
 
 enum class MasterKind { Bethesda, CreationClub, Mod };
 const char* KindName(MasterKind k);
@@ -57,7 +65,10 @@ struct SigRow {
     std::string signature;  // changed fields joined by "|", or "(identical)" / "(others)"
     uint32_t count = 0;
     uint32_t fields = 0;
-    double share = 0;       // of the type's changed overrides
+    double share = 0;       // of the type's resolved overrides
+    std::string tags;       // bash tags the records of this signature fire (joined by ;)
+    std::string uncovered;  // the changed fields no bash tag covers (joined by |)
+    bool allUncovered = false;  // every changed field is uncovered
 };
 
 struct TypeRow {
@@ -67,6 +78,7 @@ struct TypeRow {
     uint32_t resolved = 0;       // overrides compared with a master copy (not deleted, copy found)
     uint32_t unchanged = 0;      // overrides with no changed field (the plugin's own comparison)
     uint32_t changed = 0;        // overrides with at least one changed field: the signatures
+    uint32_t withUncovered = 0, allUncovered = 0;  // changed overrides with a change no bash tag covers / only such changes
     uint32_t itm = 0;            // overrides identical to master by the ITM rules
     uint32_t injected = 0;       // overrides of a record that its owner master does not have (the plugin adds it under that master's index)
     uint32_t unresolved = 0;     // overrides whose master copy could not be found (the master is missing, or a record cannot be read)
@@ -84,7 +96,14 @@ struct TagEvidence {
 struct TagRow {
     std::string tag;
     uint32_t records = 0;  // records that fire the tag
+    uint32_t order = 0;    // when the tag first fired in the plugin (record order)
     std::vector<TagEvidence> evidence;
+};
+
+struct UncoveredRow {
+    std::string type, field;
+    uint32_t records = 0;
+    std::string example, oldValue, newValue;
 };
 
 struct CellRow {
@@ -118,6 +137,10 @@ struct Profile {
     uint32_t ownerMods = 0;  // non-Bethesda masters whose records it overrides
     bool patchLike = false;
     std::vector<TagRow> tags;
+    // Changes no bash tag covers (only computed with a tag table).
+    uint32_t withUncovered = 0, allUncovered = 0;  // overrides with at least one uncovered change / only uncovered changes
+    uint32_t changedOverrides = 0;                  // overrides with at least one change
+    std::vector<UncoveredRow> uncovered;            // by type and field, most records first
     std::vector<std::string> unresolvedSamples;  // the first few overrides with no master copy: "owner.esm:xxxxxx [TYPE] why"
     uint32_t unknownText = 0;  // localized strings that could not be read (left out of the comparison)
     std::vector<std::string> focused75Types, focused90Types;
@@ -149,6 +172,11 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
+// BashTags.csv layout: header "Plugin","Bash Tags" and one row per plugin that has tags, CRLF line ends, tags in the order
+// they first fired joined by ", ". The row is empty for a plugin with no tags.
+std::string BashTagsCsvHeader();
+std::string BashTagsCsvRow(const Profile& p);
+
 // One JSON object for a profile.
 Value ToJson(const Profile& p);
 
@@ -167,4 +195,4 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
-}  // namespace skqe::edit::profile
+}  // namespace skqe::profile

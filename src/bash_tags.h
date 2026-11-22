@@ -27,9 +27,9 @@
 #include <string>
 #include <vector>
 
-#include "edit/record_diff.h"
+#include "record_diff.h"
 
-namespace skqe::edit::bashtags {
+namespace skqe::bashtags {
 
 enum class Mode { Default, FlagBits, ListAdd, ListDelev, ListRelev, Equivalent };
 
@@ -51,15 +51,22 @@ public:
     // The CSV text (header line first). False with *error on a bad row.
     bool Parse(const std::string& csv, std::string* error);
     bool LoadFile(const std::wstring& path, std::string* error);
+    // data/bash_tags.csv, found like patterns.json (SKQE_DATA, next to the exe, built in).
+    bool LoadData(std::string* error);
     const std::vector<Rule>& rules() const { return rules_; }
     const std::vector<size_t>* RulesFor(const std::string& type) const;
     // The tags in the table, sorted.
     const std::vector<std::string>& tags() const { return tags_; }
+    // A changed field path (record_diff.h: "ACBS.Level", "KWDA") is covered when some rule of the record type looks at it:
+    // the rule names the same subrecord and the same member, a member below it, or the whole subrecord (or the changed path
+    // is the whole subrecord). Positional members ("CNTO[0]") count as the whole subrecord.
+    bool Covers(const std::string& type, const std::string& changedPath) const;
 
 private:
     std::vector<Rule> rules_;
     std::map<std::string, std::vector<size_t>> byType_;
     std::vector<std::string> tags_;
+    std::map<std::string, std::vector<std::pair<std::string, std::string>>> cover_;  // type -> (signature, member path or empty)
 };
 
 // Applies every rule of `type` to an override and the copy it overrides; `emit` gets one Evidence for each rule that
@@ -67,4 +74,4 @@ private:
 void Evaluate(const Table& table, const std::string& type, const recdiff::SigMap& over, const recdiff::SigMap& base,
               const std::function<void(const Evidence&)>& emit, size_t perRuleCap = 3);
 
-}  // namespace skqe::edit::bashtags
+}  // namespace skqe::bashtags
