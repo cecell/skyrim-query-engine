@@ -326,6 +326,65 @@ counting only the records the plugin holds itself:
   `touching` (counted, not listed: under one square unit of overlap).
 - `findings.csv` and `counts.csv`/`totals.csv`: every rule's findings (at most `--cap` per plugin and rule) and exact counters.
 
+## Mod profile and bash tags: `profile`
+
+`skqeedit profile <plugin|folder>... [--list file] [--data <folder>]... [--load-order plugins.txt] [--json | --csv] [--out <folder>] [--bash-tags-csv <file>] [--shard i/n] [--no-itm] [--no-tags] [--tags <csv>] [--itm-masters <folder>] [--evidence N] [--ccc <Skyrim.ccc>]`
+is read only (it never writes a plugin or a Data folder). Per plugin it answers, from the records:
+
+1. New records (a FormID that names the plugin itself) against overrides, per record type; how many new records are placed references
+   (REFR, ACHR, PGRE, PMIS, PBEA, PFLA, PCON, PBAR, PARW, PHZD), and in which cells (interior or exterior, with the world). An override
+   of a record its owner master does not have (the plugin adds it under that master's index) is `injected`; it counts as a new record
+   for the references and for "only overrides".
+2. Whether it only overrides, with the fractions.
+3. The record type histogram, and whether the commonest type holds more than 50, 75 or 90 percent of the records.
+4. For each overridden type, the set of fields each override changes against the copy it overrides: the winning copy among the plugin's
+   own masters, found through the plugin's master list (a master of a master is reached through the master that lists it). A field is
+   a path such as `ACBS.Level`, `DATA.value`, `KWDA`; FormIDs compare by what they point at; an unread localized string is no change. A
+   subrecord in one copy only or listed a different number of times is one path (its signature); `<flags>` is the record header flags
+   (not the compression bit). The sorted set of paths is the override's signature. Per type: the commonest signatures with their share
+   of the type's resolved overrides, `(identical)` for no change, and the focus flags: a type is focused at N (75 or 90) when it has at
+   least 3 changed overrides and one signature covers N percent of them, or the fewest signatures that cover N percent change at most 3
+   different fields.
+
+Also: the masters with their kind (`bethesda`: the five base masters, or a name that is not in Skyrim.ccc is `mod`; `cc`: listed in
+Skyrim.ccc, found beside the Data folder or given with `--ccc`; without that file a name that starts `cc` and has `sse` and a digit is
+`cc`), ITM by the cleaning rules (`itm`; needs every master) next to the profile's own "identical to the winning copy" count, deleted
+records, how many records of which masters it overrides (`patch_like`: records of two or more non-Bethesda masters), the bash tags and
+a rule-based category (`profile` prints the rules in `CategoryRules()`).
+
+Masters are looked for in the plugin's own folder, then in the `--data` folders. The same file name found as two different files is
+reported (`mastersAmbiguous`, `masters.csv` note, stderr); the first is used and the other is never swapped in. `--itm-masters` makes
+the ITM check look for masters in that folder instead of next to the plugin. With `--load-order plugins.txt` and `--data`, and no
+plugin named, every plugin of the game's load order is profiled.
+
+`--out <folder>` writes one set of CSV tables (a `.i` before `.csv` with `--shard i/n`): `plugins` (one row per plugin), `types` (per
+plugin and type), `signatures` (per plugin, type and field signature, with `tags`, `uncovered_fields` and `all_uncovered` to join
+on), `masters`, `tags` (records per tag with the percentage of all records and of override records), `evidence`, `uncovered`, `cells`.
+`tools/modprofile_summary.py <folder>` aggregates the shards.
+
+### Bash tags
+
+`data/bash_tags.csv` (`tag,record,field,flag_bit,mode`), found like `patterns.json` (`SKQE_DATA`, next to the exe, built in), holds
+the rules, derived from the public Wrye Bash tag definitions (Advanced Readme) with skqe's field names (`skqe fields <plugin> <TYPE>`).
+Modes: `default` (the field differs from the copy it overrides; a missing subrecord against a present one differs), `flag_bits` (only
+bit `flag_bit`, 1 = lowest, of a flags field), `list_add` (an entry the master's list lacks, or one more instance of it),
+`list_delev` (an entry gone or one instance fewer), `list_relev` (entries in both lists whose tuple of members, e.g. item, count,
+level, changed), `equivalent` (`A|B`: two names of one field; whichever is present in each copy is compared). A field is `SIG`,
+`SIG.member`, `SIG[1]` (positional), `A+B` (subrecords compared as one block) or, for `list_relev`, `SIG.a,SIG.b` (the tuple; the
+first member names the entry). Only overrides are tagged; new and deleted records never are. A record counts for a tag when at least
+one of its changes falls under it. Tags are listed in the order they first fired in the plugin.
+
+`--bash-tags-csv <file>` writes `"Plugin","Bash Tags"` rows (CRLF, tags joined by `, `, plugins with no tag left out).
+
+Changes no tag covers: a changed path is covered when some rule of the record type names the same subrecord and member, a member
+below it, or the whole subrecord. `plugins.csv` gives, per plugin, the overrides with at least one uncovered change and those whose
+changes are all uncovered; `uncovered.csv` gives each (type, field) with its record count and an example (record, old, new).
+
+Library (linked by skqe and skqeedit, `src/profile.h`): load the table once with `bashtags::Table::LoadData` (or `LoadFile`), then
+`Options o; o.dataDirs = {Data}; o.tags = &table; o.itm = false; o.evidencePerTag = N; Profiler(catalog, o).Run(path, &profile, &err)`.
+`profile.tags` holds the tags in first-fired order, each with its record count and evidence (record, field, what, old, new);
+`BashTagsCsvHeader()` / `BashTagsCsvRow(profile)` write the BashTags.csv layout; `TakeAmbiguous()` lists masters found as two files.
+
 ## Error codes (the common ones)
 
 | code | meaning |

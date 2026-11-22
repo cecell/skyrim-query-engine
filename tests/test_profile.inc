@@ -286,40 +286,26 @@ void TestChangedFields() {
     using V = std::vector<std::string>;
     auto diff = [](const char* a, const char* b) { return rd::ChangedFields(SM(a), SM(b)); };
     CHECK(diff(R"({"EDID":["a"]})", R"({"EDID":["a"]})").empty());
-    printf("C3\n");
     CHECK(diff(R"({"EDID":["a"]})", R"({"EDID":["b"]})") == V{"EDID"});
-    printf("C4\n");
     CHECK(diff(R"({"DATA":[{"value":2,"weight":1.0}]})", R"({"DATA":[{"value":1,"weight":1.0}]})") == V{"DATA.value"});
-    printf("C5\n");
     CHECK((diff(R"({"DATA":[{"value":2,"weight":3.0}]})", R"({"DATA":[{"value":1,"weight":1.0}]})") == V{"DATA.value", "DATA.weight"}));
-    printf("C6\n");
     // 1 and 1.0 are one number.
     CHECK(diff(R"({"DATA":[{"value":1.0}]})", R"({"DATA":[{"value":1}]})").empty());
-    printf("C8\n");
     // A subrecord in one copy only, or listed a different number of times: its signature.
     CHECK(diff(R"({"EDID":["a"],"KWDA":[["k:1"]]})", R"({"EDID":["a"]})") == V{"KWDA"});
-    printf("C10\n");
     CHECK(diff(R"({"CTDA":[{"x":1},{"x":1}]})", R"({"CTDA":[{"x":1}]})") == V{"CTDA"});
-    printf("C11\n");
     // A list of scalars: one path; a list of structures: member by member.
     CHECK(diff(R"({"KWDA":[["k:1","k:2"]]})", R"({"KWDA":[["k:1","k:3"]]})") == V{"KWDA"});
-    printf("C13\n");
     CHECK(diff(R"({"SNAM":[{"f":"a","r":1},{"f":"b","r":2}]})", R"({"SNAM":[{"f":"a","r":1},{"f":"b","r":3}]})") == V{"SNAM.r"});
-    printf("C14\n");
     // An unread localized string is no change.
     CHECK(diff(R"({"FULL":["[LSTRING:0x00000010]"]})", R"({"FULL":["Name"]})").empty());
-    printf("C16\n");
     rd::DiffStats st;
     rd::ChangedFields(SM(R"({"FULL":["[LSTRING:0x00000010]"]})"), SM(R"({"FULL":["Name"]})"), &st);
     CHECK(st.unknownText == 1);
-    printf("C19\n");
     // Pick.
     CHECK(rd::Pick(SM(R"({"CNTO":[["a:1",2],["b:2",3]]})"), "CNTO[1]").size() == 2);
-    printf("C21\n");
     CHECK(rd::Pick(SM(R"({"AAAA":[1],"BBBB":[2]})"), "AAAA+BBBB").size() == 2);
-    printf("C22\n");
     CHECK(rd::Pick(SM(R"({"AAAA":[1]})"), "CCCC").empty() && rd::Pick(SM(R"({"AAAA":[1]})"), "C").empty());
-    printf("C23\n");
 }
 
 Options ProfOptions(const std::filesystem::path& data) {
@@ -332,21 +318,13 @@ Options ProfOptions(const std::filesystem::path& data) {
 
 void TestProfilePlugin() {
     std::error_code ec;
-    printf("T1\n");
     g_profDir = TestTemp() / L"profile_data";
-    printf("T2\n");
     std::filesystem::remove_all(g_profDir, ec);
-    printf("T3\n");
     std::filesystem::create_directories(g_profDir);
-    printf("T4\n");
     WriteBytes(g_profDir / L"M1.esm", M1Bytes());
-    printf("T5\n");
     WriteBytes(g_profDir / L"M2.esm", M2Bytes());
-    printf("T6\n");
     WriteBytes(g_profDir / L"P.esp", PBytes());
-    printf("T7\n");
     if (const wchar_t* keep = _wgetenv(L"SKQE_KEEP")) std::filesystem::copy(g_profDir, keep, std::filesystem::copy_options::recursive | std::filesystem::copy_options::overwrite_existing);
-    printf("T8\n");
     Profiler prof(g_catalog, ProfOptions(g_profDir));
     Profile p;
     std::string err;
