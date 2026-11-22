@@ -161,7 +161,7 @@ other navmeshes hold into those triangles: in this plugin, in its masters from `
 the plugins before it; without `--data` the masters are not searched and a warning says so), `door_links`, and `navi`
 (the navmesh's NAVI entry; `neighbours` the navmeshes named above; `neighbour_cells` the cells across a border a
 moved vertex lies on within 8 units, at its old or new position). `check` judges broken geometry with the rules
-C-NAVM-002 to 006 and 012 to 017 (more rules: C-NAVM-018 to 047, section Navmesh integrity below) (an NVNM that does not decode, or does not read to its end, is an error: 017; a vertex or edge-link index out of range, a door link triangle out of range, NaN or
+C-NAVM-002 to 006 and 012 to 017 (more rules: C-NAVM-018 to 048, section Navmesh integrity below) (an NVNM that does not decode, or does not read to its end, is an error: 017; a vertex or edge-link index out of range, a door link triangle out of range, NaN or
 infinite vertices, repeated vertices, the grid's cell count, a missing grid, flat triangles); those the game crashes
 on are errors.
 
@@ -240,9 +240,9 @@ argument), `not_decodable` (a navmesh of C does not read), `split_tjunction`, `e
 with `move-vertex`, `move-edge`, `snap-edge-to-cell-border` or `set NVNM` (guarded), and a navmesh is removed with
 `delete-record`.
 
-## Navmesh integrity: `check` rules C-NAVM-018 to 047, `navmesh-report`, `navmesh-world`
+## Navmesh integrity: `check` rules C-NAVM-018 to 048, `navmesh-report`, `navmesh-world`
 
-`check` judges a plugin's navmeshes, navmesh info entries (`NAVI` `NVMI`) and doors that name a navmesh with 30 rules beyond the
+`check` judges a plugin's navmeshes, navmesh info entries (`NAVI` `NVMI`) and doors that name a navmesh with 31 rules beyond the
 geometry rules above. They run with the shipped rules (`--rule "C-NAVM-*"` selects them) on the records the plugin holds
 itself, judged as the plugin and its masters see them (`--data` is the folder with the masters; without it the rules that look
 into the masters are skipped and a line says so). Each finding names the plugin's navmesh (`Owner.esm:XXXXXX`), its cell, and
@@ -282,14 +282,23 @@ entry. Every link test compares vertex indices, never positions.
 | C-NAVM-045 | info | two vertices within 0.01 units of each other |
 | C-NAVM-046 | warning | two triangles that share an edge and lie on the same side of it seen from above (folded over) |
 | C-NAVM-047 | info | a triangle with no area seen from above (twice its x, y area under 0.01; a repeated index is C-NAVM-013's, three points on a line are C-NAVM-016's) |
+| C-NAVM-048 | warning | a vertex beyond 1e7 units from the origin (reported, and left out of every position, grid and area test) |
 
 Open edges are also compared between the navmeshes of one cell (042 to 044, `tri` the first navmesh's triangle). The cell the game
 files an unparented navmesh under (its scratch cell, `Skyrim.esm:000025`) is not paired. A navmesh with no parent cell in the plugin,
-or with record flag 0x80000000, counts as being in no worldspace for C-NAVM-028.
+or with record flag 0x80000000, counts as being in no worldspace for C-NAVM-028, as a source and as a target.
+
+Plugins are identified by their full path, never by file name. A plugin that is listed is always read from its own path; a master is
+found by name in the `--data` folders and then in the plugin's own folder; a master name found as two different files there, or a world
+with two plugins of one file name, is reported (`plugins_ambiguous`, a skipped line in `check`) and not judged. The info map rules (029 to 031, 039,
+040) use the model the Creation Kit logs fit: the checks that walk an entry's connections (029, 030) walk its edge list only, and the test that a
+portal is listed (031) takes the edge or the preferred list (the vanilla NAVI has thousands of preferred-only targets, and the Creation Kit prints nothing for them); an entry the map
+leaves out (flag 0x08, a deleted or empty navmesh, a navmesh listed as deleted by a NAVI) is judged for nothing. A findings list is capped per
+rule and call, and the cap only limits what is listed: the counters in `counts.csv` and the closing row (`N more like these were not listed`) are exact.
 
 `skqeedit navmesh-world --plugins <list file> --csv <out.csv> [--member N | --all] [--mirrors] [--flip] [--rule ID,..]` runs these
 rules over a whole load order given as a list of plugin paths (one per line, load order): the findings of the last plugin, of
-plugin N (0 is the first) or of every plugin, as the plugins before it see them. `--mirrors` keeps a finding that is the same as an
+plugin N (0 is the first) or of every plugin, with every navmesh, cell and info entry taken from the winner in the whole list (only C-NAVM-034 and 036 look at the order of the files). `--mirrors` keeps a finding that is the same as an
 earlier one seen from the other triangle (C-NAVM-019 and 022 are found from both triangles); `--flip` judges the links of the mesh
 as a Creation Kit save leaves it after it turns every clockwise triangle over (first two vertices, slots and link bits trade places).
 
@@ -299,7 +308,7 @@ counting only the records the plugin holds itself:
 
 - `item1_navi_connections.csv`: `NVMI` connections (edge and preferred-edge lists) between navmeshes in cells that do not touch.
   Classes: `adjoining_orth`, `same_cell`, `diagonal`, `dist2plus`, `other_world`, `interior_exterior`, `interior_other_cell`,
-  `unresolved` (the target's cell is in no file read). Only the non-adjoining and unresolved ones are listed; all are counted.
+  `unknown_position` (an exterior cell no CELL record of the world gives a grid position, and the navmesh key and info entry do not either: a deleted copy takes the position of the master's copy), `unresolved` (the target's cell is in no file read). Only the non-adjoining, unknown and unresolved ones are listed; all are counted.
 - `item2_portals.csv`: the same classes for the edge link table of each navmesh's `NVNM`.
 - `item3_empty_navmeshes.csv`: deleted, no `NVNM`, zero vertices, zero triangles, undecodable.
 - `item4_islands.csv`: navmeshes with two or more islands (triangles joined by a shared pair of vertex indices), triangles per island, portals per island,

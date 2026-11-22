@@ -2,8 +2,8 @@
 // navmeshes, doors and navmesh info map (NAVI), and the checks that need more than one navmesh (portals, the info map, doors,
 // overlap, the same navmesh held by two master files). The per-navmesh checks are nav_integrity.h's.
 //
-// Findings are about the records a plugin holds itself (its own navmeshes, its NAVI entries, its doors), judged as the
-// plugins before it in the world and it see them.
+// Findings are about the records a plugin holds itself (its own navmeshes, its NAVI entries, its doors), judged against the winners of the
+// whole list (a later plugin override of a navmesh counts, a deleted record hides one); only C-NAVM-034 and 036 look at the order of the files.
 #pragma once
 
 #include <cstdint>

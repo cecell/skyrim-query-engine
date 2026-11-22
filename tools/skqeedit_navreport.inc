@@ -81,7 +81,7 @@ int CmdNavReport(const std::vector<std::wstring>& args) {
 }
 
 // navmesh-world --plugins <file with one plugin path per line, in load order> [--member N | --all] --csv <file> [--mirrors] [--rule ID,..]
-// The checks of one load order's plugins as the plugins before each one see them (not only its masters): the findings of the
+// The checks of one load order plugins, judged against the winners of the whole list (not only the masters): the findings of the
 // last plugin (default), of plugin number N (0 is the first), or of every plugin, one row each.
 int CmdNavWorld(const std::vector<std::wstring>& args) {
     std::wstring list, csvPath;
@@ -140,6 +140,10 @@ int CmdNavWorld(const std::vector<std::wstring>& args) {
     }
     if (members.empty()) return 2;
     skqe::edit::navscan::NavWorld world(cache, members);
+    if (!world.ambiguity().empty()) {
+        fprintf(stderr, "navmesh-world: %s\n", world.ambiguity().c_str());
+        return 1;
+    }
     skqe::edit::navscan::Options opt;
     opt.keepMirrors = mirrors;
     opt.simulateSaveFlip = flip;

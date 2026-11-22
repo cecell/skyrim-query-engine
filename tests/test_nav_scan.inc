@@ -116,9 +116,7 @@ void TestScanInfoMap() {
     p = Pair();
     p.nc.edge = {};
     CHECK(Rule(p.File(), "C-NAVM-031") == 1);
-    p.nc.pref = {0x801};  // the model: the portal list the checks walk is the edge list; the preferred list is never read
-    CHECK(Rule(p.File(), "C-NAVM-031") == 1);
-    p.nc.edge = {0x801};
+    p.nc.pref = {0x801};  // listed in the preferred list: a portal that is listed (the vanilla NAVI has many such)
     CHECK(Rule(p.File(), "C-NAVM-031") == 0);
     // Door links: in the navmesh and not the info entry, and the other way.
     p = Pair();
