@@ -61,6 +61,7 @@ add_library(skqe STATIC
     src/bash_tags.cpp
     src/profile.cpp
     src/bash_tags_run.cpp
+    src/bashed_patch.cpp
     src/dbq.cpp)
 target_include_directories(skqe PUBLIC src)
 
@@ -76,7 +77,8 @@ if(SKQE_EMBED_DATA)
         ${CMAKE_CURRENT_SOURCE_DIR}/data/search_filters.txt
         ${CMAKE_CURRENT_SOURCE_DIR}/data/dbq_families.json
         ${CMAKE_CURRENT_SOURCE_DIR}/data/bash_tags.csv
-        ${CMAKE_CURRENT_SOURCE_DIR}/data/bash_tags_analyzer.csv)
+        ${CMAKE_CURRENT_SOURCE_DIR}/data/bash_tags_analyzer.csv
+        ${CMAKE_CURRENT_SOURCE_DIR}/data/bash_tags_wb315.csv)
     add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/embedded_data.cpp
         COMMAND ${CMAKE_COMMAND} -DOUT=${CMAKE_CURRENT_BINARY_DIR}/embedded_data.cpp
                 "-DFILES=${SKQE_DATA_FILES}" -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_data.cmake
@@ -119,7 +121,7 @@ add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/dbq_families.json
     DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/data/dbq_families.json)
 add_custom_target(skqe_dbq_families ALL DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/dbq_families.json)
 # skqe bash-tags' tag tables (and skqeedit profile's), next to the exes.
-foreach(f bash_tags.csv bash_tags_analyzer.csv)
+foreach(f bash_tags.csv bash_tags_analyzer.csv bash_tags_wb315.csv)
     add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${f}
         COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_CURRENT_SOURCE_DIR}/data/${f} ${CMAKE_CURRENT_BINARY_DIR}/${f}
         DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/data/${f})

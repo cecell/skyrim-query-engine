@@ -57,6 +57,8 @@ struct Evidence {
     // Not a tag the records call for: a suggestion shown as evidence only (a ForceAdd tag is a user's choice in Wrye Bash; a record flags
     // difference in the compression bit alone is storage, not content).
     bool possible = false;
+    // The rule that fired: one of the table's own (valid while that table lives; a Table::Subset's rules are its own copies).
+    const struct Rule* rule = nullptr;
 };
 
 class Table {
@@ -66,6 +68,8 @@ public:
     bool LoadFile(const std::wstring& path, std::string* error);
     // data/bash_tags.csv, found like patterns.json (SKQE_DATA, next to the exe, built in).
     bool LoadData(std::string* error);
+    // More rules from a data file of the same layout (a version's differences, e.g. data/bash_tags_wb315.csv).
+    bool AppendData(const std::wstring& name, std::string* error);
     const std::vector<Rule>& rules() const { return rules_; }
     const std::vector<size_t>* RulesFor(const std::string& type) const;
     // The tags in the table, sorted.
@@ -83,6 +87,12 @@ public:
     bool LoadAnalyzerData(std::string* error);
     bool analyzerCompat() const { return compat_; }
     bool anyMaster() const { return !compat_; }
+    // Default-mode rules against the winning copy only instead of every master's own copy (a variant for studying Wrye Bash's behaviour;
+    // the FormID skip and the list rules stay as they are).
+    void SetWinnerOnly(bool on) { winnerOnly_ = on; }
+    bool winnerOnly() const { return winnerOnly_; }
+    // A table with only the rules of these tags (the other settings are kept).
+    Table Subset(const std::set<std::string>& tags) const;
     bool unorderedLists() const { return unordered_; }
 
 private:
@@ -90,6 +100,7 @@ private:
     std::map<std::string, std::vector<size_t>> byType_;
     bool unordered_ = true;
     bool compat_ = false;
+    bool winnerOnly_ = false;
     void Index();
     std::vector<std::string> tags_;
     std::map<std::string, std::vector<std::pair<std::string, std::string>>> cover_;  // type -> (signature, member path or empty)
@@ -101,6 +112,21 @@ struct EvalContext {
     const recdiff::SigMap* winner = nullptr;        // the copy the plugin overrides: the last one in load order
     const std::set<std::string>* active = nullptr;  // lower-case names of the plugins loaded (and the plugin itself); null or empty: not checked
 };
+
+// What a rule looks at in a record, in a canonical form for comparing: the picked values (in a fixed order for set-like lists), the one
+// bit of a flags field as Int 0 or 1, or the first present alternative of an "a|b" field. The value a tag carries for that rule.
+std::vector<Value> SlotValues(const Table& table, const Rule& rule, const recdiff::SigMap& m);
+
+// The entries of a list field (each occurrence of a repeated subrecord, or the items of an array of FormIDs) and the first member of an entry
+// (its key); EntryDelta is the merge engine's comparison of a source list with a master list: equal entries are matched first, leftover
+// entries with one key are changes (master entry, source entry), the rest are added (source) or removed (master).
+struct EntryDelta {
+    std::vector<Value> added, removed;
+    std::vector<std::pair<Value, Value>> changed;
+};
+std::vector<Value> ListEntries(const recdiff::SigMap& m, const std::string& field);
+std::string EntryKey(const Value& entry);
+EntryDelta CompareEntries(const std::vector<Value>& src, const std::vector<Value>& master);
 
 // Applies every rule of `type` to an override: with the default table a rule fires when the plugin's value differs from ANY master's
 // own copy (list merges: from the last master's copy; Delev: an entry any master has that the plugin lacks); with an analyzer table

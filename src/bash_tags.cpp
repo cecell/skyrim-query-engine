@@ -207,6 +207,29 @@ void Table::Index() {
     tags_.assign(tags.begin(), tags.end());
 }
 
+Table Table::Subset(const std::set<std::string>& tags) const {
+    Table t;
+    t.compat_ = compat_;
+    t.unordered_ = unordered_;
+    t.winnerOnly_ = winnerOnly_;
+    for (const auto& r : rules_)
+        if (tags.count(r.tag)) t.rules_.push_back(r);
+    t.Index();
+    return t;
+}
+
+std::vector<Value> SlotValues(const Table& table, const Rule& r, const SigMap& m) {
+    switch (r.mode) {
+        case Mode::FlagBits: return {Value::Int((FlagsOf(Pick(m, r.field)) >> (r.bit - 1)) & 1)};
+        case Mode::Equivalent: return PickAlt(m, recdiff::Split(r.field, '|'));
+        default: {
+            auto v = Pick(m, r.field);
+            if (table.unorderedLists() && SetLike(r.field)) SortValues(&v);
+            return v;
+        }
+    }
+}
+
 bool Table::LoadFile(const std::wstring& path, std::string* error) {
     std::ifstream f(path, std::ios::binary);
     if (!f) {
@@ -235,6 +258,19 @@ bool Table::LoadData(std::string* error) {
         return false;
     }
     return Parse(text, error);
+}
+
+bool Table::AppendData(const std::wstring& name, std::string* error) {
+    std::string text;
+    if (!ReadDataFile(name, &text)) {
+        *error = "data file not found (SKQE_DATA, next to the exe)";
+        return false;
+    }
+    Table extra;
+    if (!extra.Parse(text, error)) return false;
+    for (const auto& r : extra.rules_) rules_.push_back(r);
+    Index();
+    return true;
 }
 
 bool Table::Covers(const std::string& type, const std::string& changed) const {
@@ -285,7 +321,9 @@ bool PointsOutside(const Value& v, const std::set<std::string>& active) {
 }
 
 // The entries of a list field: each occurrence is an entry; an occurrence that is a list of FormIDs (an array subrecord) is its items.
-std::vector<Value> EntriesOf(const SigMap& m, const std::string& field) {
+}  // namespace
+
+std::vector<Value> ListEntries(const SigMap& m, const std::string& field) {
     std::vector<Value> out;
     for (auto& v : Pick(m, field)) {
         bool ids = v.kind() == Value::Kind::List && !v.Items().empty();
@@ -301,7 +339,7 @@ std::vector<Value> EntriesOf(const SigMap& m, const std::string& field) {
     return out;
 }
 
-std::string KeyOf(const Value& e) {
+std::string EntryKey(const Value& e) {
     if (e.kind() == Value::Kind::Map && !e.Members().empty()) return Dump(e.Members()[0].second);
     if (e.kind() == Value::Kind::List && !e.Items().empty()) return Dump(e.Items()[0]);
     return Dump(e);
@@ -309,12 +347,7 @@ std::string KeyOf(const Value& e) {
 
 // The merge engine's comparison of a source list with a master list: equal entries are matched first, leftover entries with one key
 // are changes, the rest are added (source) or removed (master).
-struct EntryDelta {
-    std::vector<Value> added, removed;
-    std::vector<std::pair<Value, Value>> changed;  // master entry, source entry
-};
-
-EntryDelta Compare(const std::vector<Value>& src, const std::vector<Value>& master) {
+EntryDelta CompareEntries(const std::vector<Value>& src, const std::vector<Value>& master) {
     EntryDelta d;
     std::vector<bool> usedM(master.size(), false), usedS(src.size(), false);
     for (size_t i = 0; i < src.size(); ++i)
@@ -325,9 +358,9 @@ EntryDelta Compare(const std::vector<Value>& src, const std::vector<Value>& mast
             }
     for (size_t i = 0; i < src.size(); ++i) {
         if (usedS[i]) continue;
-        const std::string k = KeyOf(src[i]);
+        const std::string k = EntryKey(src[i]);
         for (size_t j = 0; j < master.size(); ++j)
-            if (!usedM[j] && KeyOf(master[j]) == k) {
+            if (!usedM[j] && EntryKey(master[j]) == k) {
                 d.changed.push_back({master[j], src[i]});
                 usedM[j] = usedS[i] = true;
                 break;
@@ -340,12 +373,15 @@ EntryDelta Compare(const std::vector<Value>& src, const std::vector<Value>& mast
     return d;
 }
 
+namespace {
+
 // One rule against one master copy; true when it fires (evidence emitted).
 bool EvalRule(const Table& table, const Rule& r, const SigMap& over, const SigMap& base, const std::function<void(const Evidence&)>& emit,
               size_t perRuleCap) {
     Evidence ev;
     ev.tag = r.tag;
     ev.field = r.field;
+    ev.rule = &r;
     switch (r.mode) {
         case Mode::Default:
         case Mode::Winner: {
@@ -396,7 +432,7 @@ bool EvalRule(const Table& table, const Rule& r, const SigMap& over, const SigMa
         case Mode::EntryAdd:
         case Mode::EntryRemove:
         case Mode::EntryChange: {
-            const EntryDelta d = Compare(EntriesOf(over, r.field), EntriesOf(base, r.field));
+            const EntryDelta d = CompareEntries(ListEntries(over, r.field), ListEntries(base, r.field));
             size_t n = 0;
             if (r.mode == Mode::EntryChange) {
                 for (const auto& c : d.changed) {
@@ -511,16 +547,17 @@ void Evaluate(const Table& table, const std::string& type, const SigMap& over, c
         if (r.mode == Mode::Delev) {
             // An entry some master has that the plugin's list lacks.
             std::set<std::string> have;
-            for (const auto& e : EntriesOf(over, r.field)) have.insert(KeyOf(e));
+            for (const auto& e : ListEntries(over, r.field)) have.insert(EntryKey(e));
             Evidence ev;
             ev.tag = r.tag;
             ev.field = r.field;
+            ev.rule = &r;
             size_t n = 0;
             std::set<std::string> done;
             for (const SigMap* b : ctx.bases) {
-                for (const auto& e : EntriesOf(*b, r.field)) {
+                for (const auto& e : ListEntries(*b, r.field)) {
                     if (n >= perRuleCap) break;
-                    const std::string k = KeyOf(e);
+                    const std::string k = EntryKey(e);
                     if (have.count(k) || !done.insert(k).second) continue;
                     ev.what = "removed";
                     ev.oldValue = Short(Dump(e)), ev.newValue = "(absent)";
@@ -535,6 +572,8 @@ void Evaluate(const Table& table, const std::string& type, const SigMap& over, c
             EvalRule(table, r, over, *ctx.winner, emit, perRuleCap);
         } else if (r.mode == Mode::EntryAdd || r.mode == Mode::EntryRemove || r.mode == Mode::EntryChange || r.mode == Mode::PossibleAdd) {
             EvalRule(table, r, over, *ctx.bases.back(), emit, perRuleCap);  // the last master in master order
+        } else if (table.winnerOnly()) {
+            EvalRule(table, r, over, *ctx.winner, emit, perRuleCap);
         } else {
             for (const SigMap* b : ctx.bases)  // differs from any master's own copy
                 if (EvalRule(table, r, over, *b, emit, perRuleCap)) break;

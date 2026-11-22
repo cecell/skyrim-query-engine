@@ -27,6 +27,7 @@
 #include "edit/ops.h"
 #include "edit/persistence.h"
 #include "profile.h"
+#include "bashed_patch.h"
 #include "edit/rebuild.h"
 #include "edit/roundtrip.h"
 #include "edit_menu.h"
@@ -2370,6 +2371,11 @@ was not asked to change as it was.
       Masters are searched in the plugin's own folder, then in the --data folders; a master found as two different files
       is reported ambiguous (the first is used). Without plugins, --load-order plus --data profiles every plugin of the
       order. --out writes CSV tables (plugins, types, signatures, masters, tags, evidence, cells; one set per --shard).
+  skqeedit bashed-patch compare --input <config.json> --patch <patch.esp> --data <Data> --out <folder> [--winner-only] [--no-carry-compression] [--mergers 315|dev] [--threads N]
+      Read-only: predicts a bashed patch from the load order and the bash tags applied to each plugin (config.json: loadOrder,
+      tags per plugin, importers with their sources, excluded plugins), then compares the prediction with the real patch record
+      by record and field by field: slots.csv (one row per record and field where the prediction or the patch differs from the
+      winning copy, with the state match / differs / not_in_patch / patch_only / record_missing) and records.csv.
   skqeedit navmesh-report <plugin|folder|--list file>... --out <folder> [--data <folder>]... [--shard i/n] [--no-overlap] [--no-rules] [--cap N]
       Tables for many plugins: navmesh connections across cells that do not touch, empty navmeshes, navmeshes in several
       pieces, navmeshes lying on one another, and the counts of every navmesh rule.
@@ -2690,6 +2696,7 @@ bool NormalisePathArgs(std::vector<std::wstring>* args) {
 
 #include "skqeedit_navreport.inc"
 #include "skqeedit_profile.inc"
+#include "skqeedit_bashpatch.inc"
 #include "skqeedit_eslify.inc"
 #include "skqeedit_nif.inc"
 
@@ -2723,6 +2730,7 @@ int wmain(int argc, wchar_t** argv) {
     if (cmd == L"navmesh-report") return CmdNavReport(args);
     if (cmd == L"navmesh-world") return CmdNavWorld(args);
     if (cmd == L"profile") return CmdProfile(args);
+    if (cmd == L"bashed-patch") return CmdBashedPatch(args);
     if (cmd == L"rules") return CmdRules(args);
     if (cmd == L"new-plugin") return CmdNewPlugin(args);
     if (cmd == L"placement-proof") return CmdPlacementProof(args);

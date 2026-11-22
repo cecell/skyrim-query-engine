@@ -1,0 +1,4 @@
+# Rules of the Wrye Bash 315 build that the main table (the newer tag set) does not have. tag,record,field,flag_bit,mode
+# The single tag Actors.Factions: the whole faction list is carried when it differs from any master's own copy.
+tag,record,field,flag_bit,mode
+Actors.Factions,NPC_,SNAM,,default
