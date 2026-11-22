@@ -78,6 +78,39 @@ def loot_tags(name, exact, regex, data, active):
     return adds, unresolved
 
 
+# Wrye Bash 315 rewrites old tag names to the current ones when it reads tags, and drops tags the game does not know.
+ALIASES = {
+    "Actors.Perks.Add": ["NPC.Perks.Add"], "Actors.Perks.Change": ["NPC.Perks.Change"], "Actors.Perks.Remove": ["NPC.Perks.Remove"],
+    "C.GridFlags": ["C.ForceHideLand"], "Derel": ["Relations.Remove"], "Factions": ["Actors.Factions"], "Invent": ["Invent.Add", "Invent.Remove"],
+    "InventOnly": ["IIM", "Invent.Add", "Invent.Remove"], "Relations": ["Relations.Add", "Relations.Change"],
+    "Body-Size-F": ["R.Body-Size-F"], "Body-Size-M": ["R.Body-Size-M"], "Voice-F": ["R.Voice-F"], "Voice-M": ["R.Voice-M"],
+}
+REMOVED = {"Merge", "ScriptContents"}
+KNOWN = None
+
+
+def known_tags(csv_path):
+    import csv as _csv
+    tags = {"Actors.Factions", "Deactivate", "Filter", "MustBeActiveIfImported", "NoMerge", "IIM"}
+    for row in _csv.reader(open(csv_path, encoding="utf-8", newline="")):
+        if row and not row[0].startswith("#") and row[0] != "tag":
+            tags.add(row[0])
+    for t in ("Actors.Factions.Add", "Actors.Factions.Change", "Actors.Factions.Remove"):
+        tags.discard(t)
+    return tags
+
+
+def process_tags(tags):
+    out = set(tags) - REMOVED
+    for old, new in ALIASES.items():
+        if old in tags:
+            out.discard(old)
+            out.update(new)
+    if KNOWN:
+        out &= KNOWN
+    return out
+
+
 def split_tags(s):
     return [x.strip() for x in re.split(r"[,\n]", s) if x.strip() and not x.strip().startswith("#")]
 
@@ -121,6 +154,8 @@ def main():
     ask = [s for l, s in sources.items() if l not in have and l not in active]
     if validate:
         ask += [n for n in cfg["loadOrder"] if n.lower() in have]
+    global KNOWN
+    KNOWN = known_tags(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "data", "bash_tags.csv"))
     exact, regex = load_masterlist(ml)
     out = {}
     for name in ask:
@@ -129,7 +164,7 @@ def main():
         d = desc_tags(skqe, data, name) if os.path.exists(os.path.join(data, name)) else set()
         allt = adds | f | d
         rem = {t[1:] for t in allt if t.startswith("-")}
-        tags = sorted(t for t in allt if not t.startswith("-") and t not in rem)
+        tags = sorted(process_tags({t for t in allt if not t.startswith("-") and t not in rem}))
         out[name] = {"tags": tags, "from": {"loot": sorted(adds), "file": sorted(f), "desc": sorted(d)}, "unresolved": unresolved}
     json.dump(out, open(outp, "w", encoding="utf-8"), indent=1)
     if not validate:

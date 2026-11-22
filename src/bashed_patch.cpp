@@ -445,6 +445,7 @@ struct Predictor::Impl {
     Stats stats;
     std::vector<std::string> messages;
     std::set<std::string> activeNames;
+    std::vector<std::string> cand;  // the plugins a record's winning copy may come from, in order: the active ones and the importers' sources
 
     Impl(const PatternCatalog& c, const bashtags::Table& t, Config g) : cat(c), table(t), cfg(std::move(g)) {
         for (size_t i = 0; i < cfg.loadOrder.size(); ++i) lo[Lower(cfg.loadOrder[i])] = i;
@@ -496,14 +497,14 @@ bool Predictor::Winner(const std::string& key, std::string* plugin, SigMap* copy
     Impl& I = *impl_;
     auto it = I.winnerIdx.find(key);
     if (it == I.winnerIdx.end() || it->second < 0) return false;
-    const std::string name = Lower(I.cfg.loadOrder[static_cast<size_t>(it->second)]);
+    const std::string name = I.cand[static_cast<size_t>(it->second)];
     std::shared_ptr<Plugin> p = I.Get(name);
     std::string owner;
     uint32_t id;
     if (!p || !SplitKey(key, &owner, &id)) return false;
     const Record* r = FindByKey(*p, owner, id);
     if (!r || !recdiff::Decode(*p, *r, copy)) return false;
-    *plugin = I.cfg.loadOrder[static_cast<size_t>(it->second)];
+    *plugin = I.cand[static_cast<size_t>(it->second)];
     return true;
 }
 
@@ -772,6 +773,25 @@ bool Predictor::Impl::Scan(std::string* error) {
 }
 
 void Predictor::Impl::FindWinners(const std::set<std::string>& extra) {
+    {
+        // the active plugins and the importers' sources, in the order of the load order file
+        std::set<std::string> isSource;
+        for (const auto& e : cfg.sources)
+            for (const auto& n : e.second) isSource.insert(Lower(n));
+        if (cfg.sources.empty())
+            for (const auto& e : cfg.tags) isSource.insert(e.first);
+        std::set<std::string> placed;
+        cand.clear();
+        for (const auto& n : cfg.allOrder.empty() ? cfg.loadOrder : cfg.allOrder) {
+            const std::string l = Lower(n);
+            if (cfg.excluded.count(l) || !placed.insert(l).second) continue;
+            if (lo.count(l) || isSource.count(l)) cand.push_back(l);
+        }
+        for (const auto& n : cfg.loadOrder) {
+            const std::string l = Lower(n);
+            if (!cfg.excluded.count(l) && placed.insert(l).second) cand.push_back(l);  // an active plugin the order file does not list
+        }
+    }
     // the keys to look for
     std::set<std::string> keys = extra;
     for (const auto& e : acc) keys.insert(e.first);
@@ -797,8 +817,8 @@ void Predictor::Impl::FindWinners(const std::set<std::string>& extra) {
         std::vector<std::pair<std::string, int>> local;
         while (true) {
             const size_t i = next.fetch_add(1);
-            if (i >= cfg.loadOrder.size()) break;
-            const std::string name = Lower(cfg.loadOrder[i]);
+            if (i >= cand.size()) break;
+            const std::string name = cand[i];
             if (cfg.excluded.count(name)) continue;
             std::shared_ptr<Plugin> p;
             {
@@ -835,10 +855,21 @@ void Predictor::Impl::FindWinners(const std::set<std::string>& extra) {
     std::vector<std::thread> th;
     for (unsigned t = 0; t < nt; ++t) th.emplace_back(work);
     for (auto& t : th) t.join();
+    // The last active plugin holding a record. When none does (the record is only in inactive sources), the patch starts from the plugin that
+    // defines it: the mergers copy their sources' own records, and a source that is not loaded does not update them.
+    std::map<std::string, int> definer;
     for (const auto& f : found) {
-        int& w = winnerIdx[f.first];
-        w = std::max(w, f.second);
+        if (lo.count(cand[static_cast<size_t>(f.second)])) {
+            int& w = winnerIdx[f.first];
+            w = std::max(w, f.second);
+        } else {
+            std::string o;
+            uint32_t id;
+            if (SplitKey(f.first, &o, &id) && Lower(cand[static_cast<size_t>(f.second)]) == o) definer[f.first] = f.second;
+        }
     }
+    for (const auto& e : definer)
+        if (winnerIdx[e.first] < 0) winnerIdx[e.first] = e.second;
 }
 
 void Predictor::Impl::Build() {
@@ -850,7 +881,7 @@ void Predictor::Impl::Build() {
         // the predictor's own Winner(): cheaper here, the plugin is open
         auto wi = winnerIdx.find(key);
         if (wi == winnerIdx.end() || wi->second < 0) continue;
-        const std::string name = Lower(cfg.loadOrder[static_cast<size_t>(wi->second)]);
+        const std::string name = cand[static_cast<size_t>(wi->second)];
         std::shared_ptr<Plugin> p = Get(name);
         std::string owner;
         uint32_t id;
@@ -860,7 +891,7 @@ void Predictor::Impl::Build() {
         RecordPrediction rp;
         rp.key = key;
         rp.type = a.type;
-        rp.winnerPlugin = cfg.loadOrder[static_cast<size_t>(wi->second)];
+        rp.winnerPlugin = cand[static_cast<size_t>(wi->second)];
         for (auto& se : a.slots) {
             SlotAcc& s = se.second;
             Rule rule;
@@ -952,6 +983,11 @@ void Predictor::Impl::Build() {
                 f.winner = wl, f.value = v;
                 rp.fields.push_back(std::move(f));
             }
+        }
+        if (!lo.count(name)) {
+            // a record only inactive plugins hold: only the list mergers (they scan the plugins that are not loaded) write it
+            static const std::set<std::string> mergers = {"Inventory", "Actors.Perks", "Relations", "Outfits"};
+            rp.fields.erase(std::remove_if(rp.fields.begin(), rp.fields.end(), [&](const FieldPrediction& f) { return !mergers.count(f.importer); }), rp.fields.end());
         }
         if (!rp.fields.empty()) out[key] = std::move(rp);
     }
