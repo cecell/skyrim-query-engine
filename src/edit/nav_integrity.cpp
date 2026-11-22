@@ -27,7 +27,7 @@ struct Sink {
             if (c <= kMaxPerRule) continue;
             Issue i;
             for (const char* r : {kDownfacing, kOppositeNormals, kLinkNoBack, kLinkVerticesDiffer, kShouldBeLinked, kBadEdgeLinkIndex, kSameTarget, kDoorLinkTriangle,
-                                  kCoincidentTight, kCoincidentLoose, kCollinearOverlap, kDuplicateVertex, kFolded, kPlanFlat})
+                                  kDoorTriFlag, kCoincidentTight, kCoincidentLoose, kCollinearOverlap, kDuplicateVertex, kFolded, kPlanFlat})
                 if (rule == r) i.rule = r;
             i.what = std::to_string(c - kMaxPerRule) + " more like these were not listed";
             out->push_back(std::move(i));
@@ -243,8 +243,7 @@ int64_t TriGrid::Find(double x, double y) const {
     return -1;
 }
 
-double CentroidShare(const Nav& a, const Nav& b) {
-    TriGrid grid(b, true);
+double CentroidShare(const Nav& a, const TriGrid& grid) {
     if (grid.empty()) return 0;
     size_t used = 0, hit = 0;
     for (size_t t = 0; t < a.tris.size(); ++t) {
@@ -257,6 +256,11 @@ double CentroidShare(const Nav& a, const Nav& b) {
         if (grid.Find(cx, cy) >= 0) ++hit;
     }
     return used ? static_cast<double>(hit) / static_cast<double>(used) : 0;
+}
+
+double CentroidShare(const Nav& a, const Nav& b) {
+    TriGrid grid(b, true);
+    return CentroidShare(a, grid);
 }
 
 void CheckMesh(const Nav& n, std::vector<Issue>* out) {
@@ -282,6 +286,12 @@ void CheckMesh(const Nav& n, std::vector<Issue>* out) {
             i.rule = kDoorLinkTriangle;
             i.tri = n.doors[d].tri;
             i.what = "door link " + std::to_string(d) + " names triangle " + std::to_string(n.doors[d].tri) + " but the navmesh has " + std::to_string(nt);
+            sink.Add(std::move(i));
+        } else if ((n.tris[n.doors[d].tri].word & 0x400) == 0) {
+            Issue i;
+            i.rule = kDoorTriFlag;
+            i.tri = n.doors[d].tri;
+            i.what = "door link " + std::to_string(d) + " is on triangle " + std::to_string(n.doors[d].tri) + ", which does not carry the door flag (0x400)";
             sink.Add(std::move(i));
         }
 

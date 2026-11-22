@@ -31,6 +31,7 @@
 #include "edit/nav_finalize.h"
 #include "edit/nav_finalize_view.h"
 #include "edit/nav_integrity.h"
+#include "edit/nav_scan.h"
 #include "edit/ops.h"
 #include "db_build.h"
 #include "edit/roundtrip.h"
@@ -7107,6 +7108,7 @@ void TestSyncThenRebuild(const std::wstring& patterns) {
 #include "test_nav_geometry.inc"
 #include "test_nav_finalize.inc"
 #include "test_nav_integrity.inc"
+#include "test_nav_scan.inc"
 #include "test_nif.inc"
 
 }  // namespace
@@ -7141,6 +7143,7 @@ int wmain(int argc, wchar_t** argv) {
     if (_wgetenv(L"SKQE_ONLY_NAVINT")) {
         // Run just the navmesh integrity tests (a quick loop while working on them).
         navint_tests::RunNavIntegrityTests();
+        navscan_tests::RunNavScanTests();
         RemoveTestTemp();
         printf("%d passed, %d failed\n", g_passed, g_failed);
         return g_failed ? 1 : 0;
@@ -7334,6 +7337,7 @@ int wmain(int argc, wchar_t** argv) {
     navgeom_tests::RunNavGeometryTests();
     navfin_tests::RunNavFinalizeTests();
     navint_tests::RunNavIntegrityTests();
+    navscan_tests::RunNavScanTests();
     nif_tests::RunNifTests();
     RemoveTestTemp();
     printf("%d passed, %d failed\n", g_passed, g_failed);

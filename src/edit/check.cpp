@@ -15,6 +15,7 @@
 #include <unordered_map>
 
 #include "edit/cycles.h"
+#include "edit/nav_scan.h"
 #include "edit/persistence.h"
 #include "edit/record_body.h"
 
@@ -514,6 +515,68 @@ struct Checker {
         return std::memcmp(head, "TES4", 4) == 0 && (U32(head + 8) & 0x200) != 0;
     }
 
+    // The navmesh integrity rules (nav_scan.h): the plugin's navmeshes, info entries and doors, judged with its masters.
+    void NavChecks() {
+        const auto want = [&](const std::string& id) {
+            const ValidationRule* r = opt.validation.rules->Find(id);
+            return r && r->status == "code" && RuleSelected(*r, opt.validation);
+        };
+        bool any = false;
+        for (const std::string& id : navscan::NavIntegrityRuleIds()) any = any || want(id);
+        if (!any) return;
+        static std::mutex navLock;
+        static std::map<std::wstring, std::unique_ptr<navscan::NavCache>> caches;
+        std::lock_guard<std::mutex> guard(navLock);
+        auto& slot = caches[dir];
+        if (!slot) slot = std::make_unique<navscan::NavCache>(*catalog, dir.empty() ? std::vector<std::wstring>() : std::vector<std::wstring>{dir});
+        navscan::NavCache& cache = *slot;
+        std::string why;
+        cache.Release(doc.name());
+        navscan::NavCache::Loaded* me = doc.path().empty() ? cache.OpenBytes(doc.input(), doc.inputSize(), doc.name(), &why) : cache.Open(doc.path(), &why);
+        if (!me) {
+            rep.skipped.push_back("navmesh checks: the plugin could not be read again (" + why + ")");
+            return;
+        }
+        bool relevant = !me->scan->navs.empty() || me->scan->hasNavi;
+        for (const auto& d : me->scan->doors) relevant = relevant || d.hasXndp;
+        if (!relevant) {
+            cache.Release(doc.name());
+            return;
+        }
+        std::vector<std::string> missing;
+        std::vector<navscan::NavCache::Loaded*> chain = cache.Chain(me, &missing);
+        navscan::Options no;
+        no.enabled = [&](const std::string& id) {
+            if (!want(id)) return false;
+            // With a master missing, what points into the masters is not judged.
+            const int n = std::atoi(id.c_str() + 7);
+            return missing.empty() || n < 24 || n == 37 || n == 38 || n >= 41;
+        };
+        if (!missing.empty()) {
+            std::string list;
+            for (const std::string& m : missing) list += (list.empty() ? "" : ", ") + m;
+            rep.skipped.push_back("navmesh checks: " + list + " not found (give --data): portals, navmesh info entries, doors and navmeshes held by two master files were not judged");
+        }
+        std::vector<navscan::Finding> fs;
+        navscan::NavWorld world(cache, chain);
+        world.CheckMember(chain.size() - 1, no, &fs);
+        for (navscan::Finding& f : fs) {
+            const ValidationRule* r = opt.validation.rules->Find(f.rule);
+            if (!r) continue;
+            const int n = std::atoi(f.rule.c_str() + 7);
+            const bool info = n == 29 || n == 30 || n == 31 || n == 32 || n == 34 || n == 39 || n == 40;
+            std::string value;
+            if (f.tri >= 0) value += "triangle " + std::to_string(f.tri);
+            if (f.edge >= 0) value += (value.empty() ? "" : " ") + std::string("edge ") + std::to_string(f.edge);
+            if (f.tri2 >= 0) value += (value.empty() ? "" : " and ") + std::string("triangle ") + std::to_string(f.tri2);
+            if (f.edge2 >= 0) value += " edge " + std::to_string(f.edge2);
+            if (value.empty()) value = f.other.empty() ? "navmesh" : f.other;
+            std::string what = (f.cell.empty() ? std::string() : f.cell + ": ") + f.what;
+            rep.findings.push_back(Finding{r->severity, r->id, f.nav, n == 33 ? "REFR" : info ? "NAVI" : "NAVM", n == 33 ? "XNDP" : info ? "NVMI" : "NVNM", std::move(what), RuleReason(*r), "", std::move(value)});
+        }
+        cache.Release(doc.name());
+    }
+
     // The validation layer: every value a rule rejects, as findings of this check.
     void Validate(const std::vector<RecordAt>& recs) {
         std::vector<const Node*> nodes;
@@ -580,6 +643,7 @@ struct Checker {
                 else rep.findings.push_back(std::move(x));
             }
         }
+        NavChecks();
         for (const RuleIssue& i : opt.validation.rules->issues())
             rep.skipped.push_back("validation rules: line " + std::to_string(i.line) + (i.rule.empty() ? "" : " (" + i.rule + ")") + ": " + i.reason);
         for (size_t i = 0; i < per.size() && i < validationPer.size(); ++i)

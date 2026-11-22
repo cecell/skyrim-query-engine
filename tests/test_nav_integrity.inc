@@ -153,6 +153,10 @@ void TestNavIntLinkTables() {
     CHECK(Count(n, ni::kDoorLinkTriangle) == 1);
     n.doors = {{1, 3834344435u, 1}};
     CHECK(Count(n, ni::kDoorLinkTriangle) == 0);
+    // A door link's triangle should carry flag 0x400.
+    CHECK(Count(n, ni::kDoorTriFlag) == 1);
+    n.tris[1].word = 0x400;
+    CHECK(Count(n, ni::kDoorTriFlag) == 0);
 }
 
 void TestNavIntDuplicateVertices() {

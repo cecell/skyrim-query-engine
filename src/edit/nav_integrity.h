@@ -37,6 +37,7 @@ inline constexpr const char* kShouldBeLinked = "C-NAVM-022";
 inline constexpr const char* kBadEdgeLinkIndex = "C-NAVM-023";
 inline constexpr const char* kSameTarget = "C-NAVM-037";
 inline constexpr const char* kDoorLinkTriangle = "C-NAVM-038";
+inline constexpr const char* kDoorTriFlag = "C-NAVM-041";
 inline constexpr const char* kCoincidentTight = "C-NAVM-042";
 inline constexpr const char* kCoincidentLoose = "C-NAVM-043";
 inline constexpr const char* kCollinearOverlap = "C-NAVM-044";
@@ -91,5 +92,7 @@ private:
 // The share of a's usable triangles whose centroid lies inside one of b's usable triangles in plan view (the border counts;
 // b's triangles flagged 0x20 are left out).
 double CentroidShare(const Nav& a, const Nav& b);
+// The same against a grid built with TriGrid(b, true).
+double CentroidShare(const Nav& a, const TriGrid& b);
 
 }  // namespace skqe::edit::navint

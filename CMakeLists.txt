@@ -253,6 +253,7 @@ if(SKQE_EDIT)
         src/edit/nav_finalize.cpp
         src/edit/nav_finalize_view.cpp
         src/edit/nav_integrity.cpp
+        src/edit/nav_scan.cpp
         src/nif/nif_lib.cpp
         src/nif/nif_source.cpp)
     target_link_libraries(skqe_edit PUBLIC skqe PRIVATE skqe_zlib bsa::reader)
