@@ -456,6 +456,47 @@ int FindTriangleAt(const Nav& n, V3 p) {
     return best;
 }
 
+SplitGate CheckSplitGate(const Nav& n) {
+    SplitGate g;
+    const size_t nt = n.tris.size();
+    std::map<std::pair<uint16_t, uint16_t>, std::vector<uint32_t>> undirected;
+    std::map<std::pair<uint16_t, uint16_t>, uint32_t> directed;
+    for (size_t t = 0; t < nt; ++t)
+        for (int e = 0; e < 3; ++e) {
+            const uint16_t a = n.tris[t].v[e], b = n.tris[t].v[(e + 1) % 3];
+            if (a == b) continue;
+            undirected[{std::min(a, b), std::max(a, b)}].push_back(static_cast<uint32_t>(t));
+            ++directed[{a, b}];
+        }
+    auto add = [&](const char* kind, const char* rule, size_t t, int e, uint64_t* count) {
+        ++*count;
+        if (g.first.size() < 20) g.first.push_back({kind, rule, static_cast<uint32_t>(t), e});
+    };
+    for (size_t t = 0; t < nt; ++t) {
+        const Tri& tr = n.tris[t];
+        for (int e = 0; e < 3; ++e) {
+            const uint16_t a = tr.v[e], b = tr.v[(e + 1) % 3];
+            if (a == b) continue;
+            if (directed[{a, b}] > 1) add("same_direction", "C-NAVM-019", t, e, &g.sameDirection);
+            if (tr.Link(e)) continue;
+            const std::vector<uint32_t>& sharing = undirected[{std::min(a, b), std::max(a, b)}];
+            bool others = false, named = false;
+            for (uint32_t o : sharing) {
+                if (o == t) continue;
+                others = true;
+                named = named || tr.slot[e] == o;
+            }
+            if (tr.slot[e] == 0xFFFF) {
+                if (others) add("open_slot_shared_pair", "C-NAVM-022", t, e, &g.openSlotSharedPair);
+            } else if (tr.slot[e] >= nt || !named) {
+                add("slot_without_pair", "C-NAVM-020", t, e, &g.slotWithoutPair);
+            }
+        }
+    }
+    g.wouldSplit = g.openSlotSharedPair + g.slotWithoutPair + g.sameDirection == 0;
+    return g;
+}
+
 std::vector<std::vector<uint32_t>> Islands(const Nav& n) {
     // Two triangles are one island when they share two vertex indices (an edge). Union-find over the triangles.
     const size_t nt = n.tris.size();
@@ -1073,6 +1114,7 @@ Outcome FinalizeCell(const World& worldIn, Handle cellId, const Options& opt) {
         if (pieces.size() > 1) {
             IslandReport ir;
             ir.nav = h;
+            ir.gate = CheckSplitGate(hn);
             for (size_t pi = 0; pi < pieces.size(); ++pi) {
                 std::vector<uint32_t>& p = pieces[pi];
                 std::vector<uint32_t> vs;

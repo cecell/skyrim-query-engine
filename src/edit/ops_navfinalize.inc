@@ -771,6 +771,26 @@
                 Value m = Value::Map();
                 m.Set("navmesh", Value::Str(navName(ir.nav)));
                 m.Set("pieces", Value::Int(static_cast<int64_t>(ir.pieces.size())));
+                // The Creation Kit splits only a navmesh whose every edge is consistent; one inconsistent edge and it writes the navmesh back as it is.
+                m.Set("ck_would_split", Value::Bool(ir.gate.wouldSplit));
+                if (!ir.gate.wouldSplit) {
+                    Value bc = Value::Map();
+                    bc.Set("open_slot_shared_pair", Value::Int(static_cast<int64_t>(ir.gate.openSlotSharedPair)));
+                    bc.Set("slot_without_pair", Value::Int(static_cast<int64_t>(ir.gate.slotWithoutPair)));
+                    bc.Set("same_direction", Value::Int(static_cast<int64_t>(ir.gate.sameDirection)));
+                    m.Set("blocking_counts", std::move(bc));
+                    Value be = Value::List();
+                    for (const SplitBlocker& b : ir.gate.first) {
+                        Value x = Value::Map();
+                        x.Set("kind", Value::Str(b.kind));
+                        x.Set("rule", Value::Str(b.rule));
+                        x.Set("triangle", Value::Int(b.tri));
+                        x.Set("edge", Value::Int(b.edge));
+                        be.Items().push_back(std::move(x));
+                    }
+                    m.Set("blocking_edges", std::move(be));
+                    m.Set("note", Value::Str("the Creation Kit writes this navmesh back as it is, islands kept, while any of these edges stays; repairing them turns the split on"));
+                }
                 Value stay = Value::Map();
                 stay.Set("triangles", idList(ir.pieces[0]));
                 stay.Set("vertices", idList(ir.vertices[0]));
@@ -852,7 +872,7 @@
         res.counts["doors_changed"] = doorWrites.size();
         res.counts["navi_entries"] = naviWrites.size();
         res.counts["splits"] = out.splits.size();
-        if (!out.islands.empty()) Warn(std::to_string(out.islands.size()) + " navmesh(es) have more than one island: the Creation Kit splits them into new navmeshes when it saves; nothing is split here (see islands)");
+        if (!out.islands.empty()) Warn(std::to_string(out.islands.size()) + " navmesh(es) have more than one island: the Creation Kit splits them into new navmeshes when it saves, but only a navmesh with no inconsistent edge (see islands: ck_would_split, blocking_edges); nothing is split here");
         for (Handle d : out.markerOnNoNav) Warn("the teleport marker of door " + navName(d) + " is not on a navmesh of " + ids.Proper(cellH) + ": it gets no door link (its XNDP goes only when a door link in the cell's navmeshes named the door)");
         for (const std::string& note : out.notes) Warn(note);
         if (!out.clockwise.empty()) {

@@ -138,10 +138,29 @@ struct DoorWanted {
     uint16_t tri = 0;
 };
 
-// What the Creation Kit does with a navmesh that has several islands when it saves: the island holding triangle 0 stays, every
-// other one becomes a new navmesh (in the order of its lowest triangle). Nothing is split here; this says what would be.
+// Whether the Creation Kit would split a navmesh's islands when it saves: only when every edge of the navmesh is consistent. One inconsistent edge anywhere
+// and it writes the whole navmesh back as it is, islands kept. An edge (a to b of a triangle; an edge whose link bit is set is skipped) is inconsistent when
+//   open_slot_shared_pair  its slot is open and another triangle has the same two vertex indices (either way round),
+//   slot_without_pair      its slot names a triangle that does not have both vertex indices (or lies past the triangle count),
+//   same_direction         another triangle runs the same edge in the same direction.
+struct SplitBlocker {
+    const char* kind = "";
+    const char* rule = "";  // the navmesh integrity rule of the same finding
+    uint32_t tri = 0;
+    int edge = 0;
+};
+struct SplitGate {
+    bool wouldSplit = true;
+    uint64_t openSlotSharedPair = 0, slotWithoutPair = 0, sameDirection = 0;  // edges, each counted from the triangle it belongs to
+    std::vector<SplitBlocker> first;                                           // the first few, in triangle order
+};
+SplitGate CheckSplitGate(const Nav& n);
+
+// What the Creation Kit does with a navmesh that has several islands when it saves (if it splits at all, see SplitGate): the island holding triangle 0 stays,
+// every other one becomes a new navmesh (in the order of its lowest triangle). Nothing is split here; this says what would be.
 struct IslandReport {
     Handle nav = 0;
+    SplitGate gate;
     // pieces[0] holds triangle 0 and stays (its triangles in the order the navmesh has after the others are taken out). Each other piece is a new navmesh: its triangles in the order
     // a depth-first walk from its lowest triangle reaches them (neighbour slots in edge order).
     std::vector<std::vector<uint32_t>> pieces;

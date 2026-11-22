@@ -228,7 +228,9 @@ lists a triangle in every cell it touches (a superset: a lookup never misses).
 
 The result's `finalize` lists, for each navmesh changed, `links_added` and `links_removed` (triangle, edge, type, target,
 target triangle), door links, the vertex and triangle counts, whether the grid and cover list changed; `doors_changed`
-(XNDP before and after); `splits`; `islands` (per navmesh with several: `stays` and `new_navmeshes`, each with its triangles and
+(XNDP before and after); `splits`; `islands` (per navmesh with several: `ck_would_split` (the Creation Kit splits only a navmesh with no inconsistent edge: an open slot
+where another triangle shares the vertex pair, a slot naming a triangle that does not share it, or two triangles running a shared edge the same way; otherwise it writes the navmesh back
+as it is, islands kept, and `blocking_counts` and `blocking_edges` (kind, rule, triangle, edge) say why; what follows is what a split would make), `stays` and `new_navmeshes`, each with its triangles and
 vertices as original indices in the order the Creation Kit gives them, and `new_object_id`: the plugin's next object id + 0x5100
 (the jump the Creation Kit makes over the base masters it loads, so it depends on them) + 1 for each further one; the neighbours'
 portals into the moved triangles are removed, not moved); `empty_navmeshes`; `one_way_links_cleaned` (portals into C with none back); `markers_on_no_navmesh`;
@@ -312,7 +314,10 @@ counting only the records the plugin holds itself:
 - `item2_portals.csv`: the same classes for the edge link table of each navmesh's `NVNM`.
 - `item3_empty_navmeshes.csv`: deleted, no `NVNM`, zero vertices, zero triangles, undecodable.
 - `item4_islands.csv`: navmeshes with two or more islands (triangles joined by a shared pair of vertex indices), triangles per island, portals per island,
-  and the number of components when one shared vertex joins.
+  and the number of components when one shared vertex joins, and whether the Creation Kit would split them when it saves (`ck_would_split`: only a navmesh with no
+  inconsistent edge is split; the three kinds of blocking edge are counted: an open slot where another triangle shares the vertex pair, a slot naming a triangle that does not
+  share it, two triangles running a shared edge the same way). The counters `i4.multi_island_ck_would_split` / `_would_not_split`, `i4.multi_island_blocked_<kind>` and
+  `i4.single_island_blocked` carry the totals.
 - `item5_overlaps.csv`: pairs of navmeshes of one cell (at least one held by the plugin) and pairs of islands of one navmesh that lie
   on one another. A vertex screen (count of a's vertices inside one of b's triangles in plan view, and within 1, 2, 8, 16, 64 units of its
   plane) both ways; for a pair with a vertex within 64 units, the exact plan area of a within N units of b and the other way round
