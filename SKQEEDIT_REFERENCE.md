@@ -328,7 +328,7 @@ counting only the records the plugin holds itself:
 
 ## Mod profile and bash tags: `profile`
 
-`skqeedit profile <plugin|folder>... [--list file] [--data <folder>]... [--load-order plugins.txt] [--json | --csv] [--out <folder>] [--bash-tags-csv <file>] [--shard i/n] [--no-itm] [--no-tags] [--tags <csv>] [--itm-masters <folder>] [--evidence N] [--ccc <Skyrim.ccc>]`
+`skqeedit profile <plugin|folder>... [--list file] [--data <folder>]... [--load-order plugins.txt] [--json | --csv] [--out <folder>] [--bash-tags-csv <file>] [--shard i/n] [--tag-lists ordered|unordered] [--base-copy winning|defining] [--no-itm] [--no-tags] [--tags <csv>] [--itm-masters <folder>] [--evidence N] [--ccc <Skyrim.ccc>]`
 is read only (it never writes a plugin or a Data folder). Per plugin it answers, from the records:
 
 1. New records (a FormID that names the plugin itself) against overrides, per record type; how many new records are placed references
@@ -338,7 +338,7 @@ is read only (it never writes a plugin or a Data folder). Per plugin it answers,
 2. Whether it only overrides, with the fractions.
 3. The record type histogram, and whether the commonest type holds more than 50, 75 or 90 percent of the records.
 4. For each overridden type, the set of fields each override changes against the copy it overrides: the winning copy among the plugin's
-   own masters, found through the plugin's master list (a master of a master is reached through the master that lists it). A field is
+   own masters: the last copy in load order (`--load-order plugins.txt`; the master list is not always in load order, and without the option its order is used; a master of a master is reached through the master that lists it). `--base-copy defining` compares with the owner master's own copy instead. A field is
    a path such as `ACBS.Level`, `DATA.value`, `KWDA`; FormIDs compare by what they point at; an unread localized string is no change. A
    subrecord in one copy only or listed a different number of times is one path (its signature); `<flags>` is the record header flags
    (not the compression bit). The sorted set of paths is the override's signature. Per type: the commonest signatures with their share
@@ -371,7 +371,7 @@ bit `flag_bit`, 1 = lowest, of a flags field), `list_add` (an entry the master's
 `list_delev` (an entry gone or one instance fewer), `list_relev` (entries in both lists whose tuple of members, e.g. item, count,
 level, changed), `equivalent` (`A|B`: two names of one field; whichever is present in each copy is compared). A field is `SIG`,
 `SIG.member`, `SIG[1]` (positional), `A+B` (subrecords compared as one block) or, for `list_relev`, `SIG.a,SIG.b` (the tuple; the
-first member names the entry). Only overrides are tagged; new and deleted records never are. A record counts for a tag when at least
+first member names the entry). Lists (keywords, factions, regions, spells, packages ...) compare as sets unless `--tag-lists ordered`. Only overrides are tagged; new and deleted records never are. A record counts for a tag when at least
 one of its changes falls under it. Tags are listed in the order they first fired in the plugin.
 
 `--bash-tags-csv <file>` writes `"Plugin","Bash Tags"` rows (CRLF, tags joined by `, `, plugins with no tag left out).
