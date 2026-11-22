@@ -1077,7 +1077,7 @@ bool SameMultiset(const std::vector<Value>& a, const std::vector<Value>& b) {
 // Lists Wrye Bash keeps sorted (it sorts them when it reads a record and again before it writes one): the order of their entries is no difference.
 bool WbSorted(const std::string& type, const std::string& field) {
     return field == "CNTO" || (type == "NPC_" && (field == "SNAM" || field == "PRKR")) || (type == "FACT" && field == "XNAM") ||
-           (type == "OTFT" && field == "INAM");
+           (type == "OTFT" && field == "INAM") || (type == "RACE" && field == "SPLO");
 }
 
 bool SameList(const std::string& type, const std::string& field, const std::vector<Value>& a, const std::vector<Value>& b) {
@@ -1148,6 +1148,8 @@ bool ComparePatch(const PatternCatalog& catalog, const bashtags::Table& table, c
     std::map<std::string, size_t> lo;
     for (size_t i = 0; i < cfg.loadOrder.size(); ++i) lo[Lower(cfg.loadOrder[i])] = i;
 
+    std::set<std::string> activeSet;
+    for (const auto& n : cfg.loadOrder) activeSet.insert(Lower(n));
     std::set<std::string> all = keys;
     for (const auto& e : pred.records()) all.insert(e.first);
     // list groups of the table by record type
@@ -1223,6 +1225,12 @@ bool ComparePatch(const PatternCatalog& catalog, const bashtags::Table& table, c
                     if (pf && pf->compressionOnly) note = "source differs in the compression bit only";
                     if (ac && x != 0 && (x & ~static_cast<int64_t>(kCompressed)) == 0) note += (note.empty() ? "" : "; ") + std::string("patch differs from the winner in the compression bit only");
                 }
+                if (pf) {
+                    std::string inactive;
+                    for (const auto& n : recdiff::Split(pf->source, ';'))
+                        if (!n.empty() && !activeSet.count(n)) inactive += (inactive.empty() ? "" : ";") + n;
+                    if (!inactive.empty()) note += (note.empty() ? "" : "; ") + std::string("inactive source: ") + inactive;
+                }
                 row(importer, r.tag, r.field, r.bit, state, pf ? pf->source : "", Show(wv), pf ? Show(pf->value) : "", act ? Show(av) : "", note);
             }
         }
@@ -1262,7 +1270,13 @@ bool ComparePatch(const PatternCatalog& catalog, const bashtags::Table& table, c
                 else if (pf && ac) state = SameList(type, g.field, al, pv) ? "match" : SameMultiset(al, pv) ? "order_only" : "differs";
                 else if (pf) state = "not_in_patch";
                 else state = "patch_only";
-                row(g.importer, tag, g.field, 0, state, pf ? pf->source : "", Show(wl, 6000), pf ? Show(pv, 6000) : "", act ? Show(al, 6000) : "", "");
+                if (pf) {
+                    std::string inactive;
+                    for (const auto& n : recdiff::Split(pf->source, ';'))
+                        if (!n.empty() && !activeSet.count(n)) inactive += (inactive.empty() ? "" : ";") + n;
+                    if (!inactive.empty()) note = "inactive source: " + inactive;
+                }
+                row(g.importer, tag, g.field, 0, state, pf ? pf->source : "", Show(wl, 6000), pf ? Show(pv, 6000) : "", act ? Show(al, 6000) : "", note);
             }
         }
         // changes no rule covers

@@ -1252,6 +1252,114 @@ void TestBashTagsCli() {
     CHECK(!std::filesystem::exists(game / L"Data" / L"tags.csv"));
 }
 
+
+// The bashed patch predictor (src/bashed_patch.h) and the table features it relies on.
+void TestBashedPatchTable() {
+    // A list element, a whole struct and a model group.
+    const char* skills = "Actors.Stats,NPC_,DNAM.skill_values[1],,default\n";
+    CHECK(Fire(skills, "NPC_", R"({"DNAM":[{"skill_values":[1,5,3]}]})", R"({"DNAM":[{"skill_values":[1,2,3]}]})").size() == 1);
+    CHECK(Fire(skills, "NPC_", R"({"DNAM":[{"skill_values":[9,2,9]}]})", R"({"DNAM":[{"skill_values":[1,2,3]}]})").empty());
+    bt::Table& real = RealTable();
+    CHECK(real.Covers("NPC_", "DNAM.skill_values") && real.Covers("NPC_", "DNAM.skill_offsets"));
+    const char* model = "Graphics,ARMO,MOD2+MO2S,,default\n";
+    CHECK(Fire(model, "ARMO", R"({"MOD2":["a.nif"],"MO2S":[[["x:1","t:1",1],["x:0","t:0",0]]]})", R"({"MOD2":["a.nif"],"MO2S":[[["x:0","t:0",0],["x:1","t:1",1]]]})").empty());
+    CHECK(Fire(model, "ARMO", R"({"MOD2":["b.nif"],"MO2S":[[["x:0","t:0",0]]]})", R"({"MOD2":["a.nif"],"MO2S":[[["x:0","t:0",0]]]})").size() == 1);
+    // BODT and BOD2 are one field.
+    const char* biped = "Graphics,ARMO,BODT.first_person_flags|BOD2.first_person_flags,,equivalent\n";
+    CHECK(Fire(biped, "ARMO", R"({"BOD2":[{"first_person_flags":128}]})", R"({"BODT":[{"first_person_flags":128}]})").empty());
+    CHECK(Fire(biped, "ARMO", R"({"BOD2":[{"first_person_flags":129}]})", R"({"BODT":[{"first_person_flags":128}]})").size() == 1);
+    // The first occurrence of a repeated subrecord only.
+    const char* desc = "Text,QUST,NNAM@0,,default\n";
+    CHECK(Fire(desc, "QUST", R"({"NNAM":["quest","step 2 changed"]})", R"({"NNAM":["quest","step 2"]})").empty());
+    CHECK(Fire(desc, "QUST", R"({"NNAM":["quest changed","step 2"]})", R"({"NNAM":["quest","step 2"]})").size() == 1);
+    // ObjectBounds is one attribute: a member that did not change still comes with the others.
+    size_t obnd = 0;
+    for (const auto& r : real.rules()) obnd += r.tag == "ObjectBounds" && r.record == "MISC";
+    CHECK(obnd == 1);
+    // The fid mark: only the importer's FormID attributes skip a record whose FormID points into a plugin that is not loaded.
+    bt::Table t;
+    std::string err;
+    CHECK(t.Parse("tag,record,field,flag_bit,mode,fid\nA,MISC,SNAM,,default,1\n", &err));
+    const std::set<std::string> active = {"a.esm"};
+    rd::SigMap over = SM(R"({"SNAM":["gone.esm:000001"]})"), base = SM(R"({"SNAM":["a.esm:000001"]})");
+    bt::EvalContext ctx;
+    ctx.bases = {&base};
+    ctx.winner = &base;
+    ctx.active = &active;
+    std::vector<std::string> fired;
+    bt::Evaluate(t, "MISC", over, ctx, [&](const bt::Evidence& e) { fired.push_back(e.tag); });
+    CHECK(fired.empty());  // a FormID attribute pointing outside: the record is skipped for the importer
+    CHECK(t.Parse("tag,record,field,flag_bit,mode,fid\nA,MISC,SNAM,,default,\nB,MISC,FULL,,default,1\n", &err));
+    fired.clear();
+    bt::Evaluate(t, "MISC", over, ctx, [&](const bt::Evidence& e) { fired.push_back(e.tag); });
+    CHECK(fired.size() == 1);  // the table has a mark, A's field is not marked: it fires even though its FormID points outside
+    // Subset keeps the rules of the tags asked for.
+    bt::Table sub = real.Subset({"Names", "Stats"});
+    CHECK(sub.tags().size() == 2 && sub.RulesFor("WEAP") && !sub.RulesFor("LVLI"));
+    // Slot values: a flag bit.
+    bt::Rule bit;
+    bit.tag = "X", bit.record = "NPC_", bit.field = "ACBS.flags", bit.bit = 3, bit.mode = bt::Mode::FlagBits;
+    auto bv = bt::SlotValues(real, bit, SM(R"({"ACBS":[{"flags":4}]})"));
+    CHECK(bv.size() == 1 && bv[0].AsInt() == 1);
+}
+
+// Builds a small load order in a temp folder and checks what the predictor makes of it.
+void TestBashedPatchPredictor() {
+    namespace bp = skqe::bashpatch;
+    std::error_code ec;
+    auto dir = TestTemp() / L"bashpatch";
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir);
+    auto plug = [&](const wchar_t* name, std::initializer_list<const char*> masters, uint32_t id, const char* full, int32_t value) {
+        WriteBytes(dir / name, Join({Tes4Of(masters.size() ? 0 : 1, masters), Top("MISC", MiscRec(id, "Thing", full, value, 1.0f))}));
+    };
+    plug(L"B0.esm", {}, 0x800, "Thing", 1);
+    plug(L"S1.esp", {"B0.esm"}, 0x800, "Thing", 5);    // value changed (tag Stats)
+    plug(L"S2.esp", {"B0.esm"}, 0x800, "Renamed", 7);  // later source: new name (tag Names) and value 7 (no Stats tag)
+    plug(L"S3.esp", {"B0.esm"}, 0x800, "Thing", 9);    // loads last, not a source: the winner
+    plug(L"S4.esp", {"B0.esm"}, 0x800, "Other", 1);    // a source that is not loaded
+    bt::Table table;
+    std::string err;
+    CHECK(table.Parse("tag,record,field,flag_bit,mode\nStats,MISC,DATA.value,,default\nNames,MISC,FULL,,default\n", &err));
+    bp::Config cfg;
+    cfg.data = dir.wstring();
+    cfg.loadOrder = {"B0.esm", "S1.esp", "S2.esp", "S3.esp"};
+    cfg.allOrder = {"B0.esm", "S1.esp", "S2.esp", "S3.esp", "S4.esp"};
+    cfg.tags["S1.esp"] = {"Stats"};
+    cfg.tags["S2.esp"] = {"Names"};
+    cfg.tags["S4.esp"] = {"Names"};
+    bp::Predictor p(g_catalog, table, cfg);
+    CHECK(p.Run({}, &err));
+    const auto& recs = p.records();
+    auto it = recs.find("b0.esm:000800");
+    CHECK(it != recs.end() && it->second.winnerPlugin == "s3.esp");
+    if (it != recs.end()) {
+        std::string stats, names;
+        for (const auto& f : it->second.fields) {
+            if (f.tag == "Stats") stats = f.source + "=" + std::to_string(f.value[0].AsInt());
+            if (f.tag == "Names") names = f.source + "=" + f.value[0].AsString();
+        }
+        CHECK(stats == "s1.esp=5");      // S2 carries no Stats tag, S3 is the winner but not a source
+        CHECK(names == "s4.esp=Other");  // S4 is later in the load order file than S2: its name replaces S2's (a source that is not loaded still counts)
+    }
+    // The importer list limits the sources.
+    bp::Config c2 = cfg;
+    c2.sources["Stats"] = {"S1.esp"};
+    c2.sources["Names"] = {"S2.esp"};
+    bp::Predictor p2(g_catalog, table, c2);
+    CHECK(p2.Run({}, &err));
+    auto it2 = p2.records().find("b0.esm:000800");
+    CHECK(it2 != p2.records().end());
+    if (it2 != p2.records().end())
+        for (const auto& f : it2->second.fields)
+            if (f.tag == "Names") CHECK(f.source == "s2.esp");
+    // The config file.
+    bp::Config c3;
+    CHECK(bp::LoadConfigJson(R"({"loadOrder":["A.esm","B.esp"],"tags":{"B.esp":["Names"]},"importers":{"Names":{"sources":["B.esp"]},"Stats":{}},"excluded":["X.esp"],"mergers315":false})", &c3, &err));
+    CHECK(c3.loadOrder.size() == 2 && c3.tags.count("b.esp") && c3.sources["Names"].size() == 1 && c3.importers.count("Stats") && !c3.mergers315 && c3.excluded.count("x.esp"));
+    CHECK(bp::ImporterOfTag("Invent.Add") == "Inventory" && bp::ImporterOfTag("Actors.Factions") == "Actors.Factions" && bp::ImporterOfTag("NoMerge").empty());
+}
+
 void RunProfileTests() {
     TestBashTagsInputs();
     TestBashTagsCli();
@@ -1278,6 +1386,8 @@ void RunProfileTests() {
     TestFloatsAndText();
     TestWryeBashSemantics();
     TestLastRound();
+    TestBashedPatchTable();
+    TestBashedPatchPredictor();
 }
 
 }  // namespace profile_tests

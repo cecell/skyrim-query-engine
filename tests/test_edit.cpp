@@ -24,6 +24,7 @@
 
 #include "edit/persistence.h"
 #include "bash_tags_run.h"
+#include "bashed_patch.h"
 #include "profile.h"
 #include "edit/check.h"
 #include "edit/cycles.h"

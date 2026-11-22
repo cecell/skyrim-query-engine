@@ -197,8 +197,19 @@ void PickOne(const SigMap& m, const std::string& spec, std::vector<Value>* out) 
     const std::string sig = header ? spec.substr(0, spec.find('>') + 1) : spec.substr(0, 4);
     auto it = m.find(sig);
     if (it == m.end()) return;
-    const std::string rest = spec.substr(sig.size());
+    std::string rest = spec.substr(sig.size());
+    // "SIG@n": only the n-th occurrence of the subrecord (0 = the first), for a subrecord that is repeated for several uses (a quest's
+    // description and its objectives' texts are all NNAM).
+    size_t only = SIZE_MAX;
+    if (!rest.empty() && rest[0] == '@') {
+        size_t e = 1;
+        while (e < rest.size() && std::isdigit(static_cast<unsigned char>(rest[e]))) ++e;
+        only = static_cast<size_t>(std::strtoul(rest.substr(1, e - 1).c_str(), nullptr, 10));
+        rest = rest.substr(e);
+    }
+    size_t at = 0;
     for (const auto& v : it->second) {
+        if (only != SIZE_MAX && at++ != only) continue;
         if (rest.empty()) out->push_back(v);
         else for (auto& x : Select(v, rest)) out->push_back(std::move(x));
     }

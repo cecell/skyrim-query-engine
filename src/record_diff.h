@@ -46,6 +46,7 @@ std::vector<std::string> ChangedFields(const SigMap& over, const SigMap& base, D
 // The values a field spec names, in record order:
 //   "SIG"            every occurrence of the subrecord
 //   "SIG.a.b", "SIG[1]"  a member of each occurrence (Select's syntax)
+//   "SIG@n"          only the n-th occurrence of the subrecord (0 = the first); may be followed by a member path
 //   "A+B+C"          several subrecords as one ordered block: each value is [signature, value]
 std::vector<Value> Pick(const SigMap& m, const std::string& spec);
 

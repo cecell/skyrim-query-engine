@@ -9,7 +9,9 @@
 //
 // field (skqe field names, see `skqe fields`):
 //   "SIG"  "SIG.member"  "SIG[1]"   a whole subrecord, a member, a positional member
-//   "A+B"                           several subrecords compared as one ordered block
+//   "SIG@0"                         only the first occurrence of a repeated subrecord (SIG@n: the n-th)
+//   "SIG.m[3]"                      one element of a list member
+//   "A+B"                           several subrecords compared as one ordered block (a model group "MODL+MODS": its alternate texture list is a set)
 //   "SIG.a,SIG.b"                   list_relev only: the tuple members; the first one names the entry
 //   "SIG.a|SIG.b"                   equivalent only: two names of one field
 // mode:
