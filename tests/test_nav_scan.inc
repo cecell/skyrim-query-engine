@@ -263,12 +263,24 @@ void TestReportTables() {
     CHECK(std::filesystem::exists(sky.dir / L"out" / L"item5_overlaps.csv") && std::filesystem::exists(sky.dir / L"out" / L"totals.csv"));
 }
 
+void TestScanDeletedTwice() {
+    // The same navmesh in the deleted-navmesh list of two NAVIs: the later plugin is reported, not the master alone.
+    Sky sky(L"navscan_nvsi");
+    WriteBytes(sky.dir / L"Skyrim.esm", Plain(1, Navi({}, true)));
+    Bytes mod = Plain(0, Navi({}, true), {"Skyrim.esm"});
+    CHECK(Rule(mod, "C-NAVM-034", "Mod.esp", sky.dir.wstring()) == 1);
+    Bytes none = Plain(0, Navi({}, false), {"Skyrim.esm"});
+    CHECK(Rule(none, "C-NAVM-034", "Mod.esp", sky.dir.wstring()) == 0);
+    CHECK(Rule(Plain(1, Navi({}, true)), "C-NAVM-034") == 0);
+}
+
 void RunNavScanTests() {
     TestScanPortals();
     TestScanInfoMap();
     TestScanDoors();
     TestScanCellPairs();
     TestScanTwoMasters();
+    TestScanDeletedTwice();
     TestReportTables();
 }
 
