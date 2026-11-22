@@ -202,12 +202,60 @@ void TestScanTwoMasters() {
     CHECK(count({"Skyrim.esm", "A.esm", "C.esm"}, 2) == 0);  // C lists A as its master
 }
 
+void TestReportTables() {
+    // Item 1 and 2: portals and connections between an exterior and an interior navmesh; items 3 to 5: an empty navmesh, a deleted
+    // one, a navmesh of two stacked islands, a copy of a navmesh.
+    Sky sky(L"navreport");
+    Pair p;
+    Mesh in = EMesh();
+    in.world = 0, in.cell = 0x300;
+    p.intCell = IntCell(0x300, {{0x802, in}}, Bytes{});
+    p.c.links[0].navmesh = 0x00000802;
+    p.moreNvmi.push_back(Nvmi(NviSpec{0x802}, in));
+    p.nc.edge = {0x802};
+    Mesh empty = CMesh();
+    empty.verts.clear(), empty.tris.clear(), empty.links.clear(), empty.doors.clear();
+    empty.divisor = 0, empty.cells.clear();
+    Mesh two = CMesh();
+    two.verts = {{3000, 1000, 0}, {4096, 1000, 0}, {3000, 2000, 0}, {3000, 1000, 100}, {4096, 1000, 100}, {3000, 2000, 100}};
+    two.links.clear();
+    two.tris = {{{0, 1, 2}, {kNone, kNone, kNone}, 0}, {{3, 4, 5}, {kNone, kNone, kNone}, 0}};
+    Regrid(two);
+    p.moreInC.push_back({0x803, empty});
+    p.moreInC.push_back({0x804, two});
+    p.moreInC.push_back({0x806, CMesh()});  // a copy of the first one's ground (C-NAVM-035 too)
+    p.extraCellC = Rec("NAVM", 0x20, 0x805, Bytes{});
+    WriteBytes(sky.dir / L"Skyrim.esm", p.File());
+    navscan::NavCache cache(g_catalog, {sky.dir.wstring()});
+    navreport::Config cfg;
+    cfg.outDir = (sky.dir / L"out").wstring();
+    navreport::Report rep(cache, cfg);
+    std::string why;
+    CHECK(rep.ok() && rep.AddPlugin((sky.dir / L"Skyrim.esm").wstring(), &why));
+    rep.Finish();
+    const auto& t = rep.totals();
+    auto get = [&](const char* k) -> uint64_t {
+        auto it = t.find(k);
+        return it == t.end() ? 0 : it->second;
+    };
+    CHECK(get("own.navmeshes") == 7 && get("own.live_navmeshes") == 6);
+    CHECK(get("i1.interior_exterior") == 1 && get("i1.adjoining_orth") == 1);  // C lists the interior one, E lists C
+    CHECK(get("i2.interior_exterior") == 1 && get("i2.adjoining_orth") == 1);
+    CHECK(get("i3.deleted") == 1 && get("i3.zero_vertices") == 1 && get("i3.zero_triangles") == 1);
+    CHECK(get("i4.multi_island") == 1 && get("i4.multi_island_portals0") == 1);
+    CHECK(get("i5.island_pairs_checked") == 1 && get("i5.island_pair.stacked_layer") == 1);
+    CHECK(get("i5.nav_pair.exact_copy") == 1);  // 0x800 and 0x806
+    CHECK(get("rule.C-NAVM-035") >= 2);
+    CHECK(std::filesystem::exists(sky.dir / L"out" / L"item5_overlaps.csv") && std::filesystem::exists(sky.dir / L"out" / L"totals.csv"));
+}
+
 void RunNavScanTests() {
     TestScanPortals();
     TestScanInfoMap();
     TestScanDoors();
     TestScanCellPairs();
     TestScanTwoMasters();
+    TestReportTables();
 }
 
 }  // namespace navscan_tests

@@ -646,7 +646,7 @@ in `src/edit/ops.h`, with undo, redo and structured results).
   `force` passes none). `snap-edge-to-cell-border` only takes an open edge that faces the border. The result's
   `stale` lists the derived data now out of date (triangle grid, edge links and door links on the moved vertices,
   portals other navmeshes hold into those triangles, the neighbour cells of a border, the NAVI entry); nothing is
-  rebuilt. `check` has rules for broken geometry (C-NAVM-002..006, 012..017).
+  rebuilt. `check` has rules for broken geometry (C-NAVM-002..006, 012..017) and for the links, portals, info map, doors and overlap of navmeshes (C-NAVM-018..047; `navmesh-world`, `navmesh-report`).
 - **`finalize-navmesh`** does what the Creation Kit's Finalize Cell does to a cell's navmeshes, from plugin data alone
   (`--cell Owner.esm:XXXXXX --data <Data> --load-order <plugins.txt> [--plugin out.esp]`): the stale portals and door
   links are stripped, the portals along an exterior cell's four borders are made again (a neighbour's vertex that lies

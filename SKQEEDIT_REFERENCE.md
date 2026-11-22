@@ -161,7 +161,7 @@ other navmeshes hold into those triangles: in this plugin, in its masters from `
 the plugins before it; without `--data` the masters are not searched and a warning says so), `door_links`, and `navi`
 (the navmesh's NAVI entry; `neighbours` the navmeshes named above; `neighbour_cells` the cells across a border a
 moved vertex lies on within 8 units, at its old or new position). `check` judges broken geometry with the rules
-C-NAVM-002 to 006 and 012 to 017 (an NVNM that does not decode, or does not read to its end, is an error: 017; a vertex or edge-link index out of range, a door link triangle out of range, NaN or
+C-NAVM-002 to 006 and 012 to 017 (more rules: C-NAVM-018 to 047, section Navmesh integrity below) (an NVNM that does not decode, or does not read to its end, is an error: 017; a vertex or edge-link index out of range, a door link triangle out of range, NaN or
 infinite vertices, repeated vertices, the grid's cell count, a missing grid, flat triangles); those the game crashes
 on are errors.
 
@@ -239,6 +239,78 @@ argument), `not_decodable` (a navmesh of C does not read), `split_tjunction`, `e
 `add-sub` and `remove-sub` of a whole `NAVM` `NVNM` are refused (`navmesh_geometry`) unless `force`: the geometry is changed
 with `move-vertex`, `move-edge`, `snap-edge-to-cell-border` or `set NVNM` (guarded), and a navmesh is removed with
 `delete-record`.
+
+## Navmesh integrity: `check` rules C-NAVM-018 to 047, `navmesh-report`, `navmesh-world`
+
+`check` judges a plugin's navmeshes, navmesh info entries (`NAVI` `NVMI`) and doors that name a navmesh with 30 rules beyond the
+geometry rules above. They run with the shipped rules (`--rule "C-NAVM-*"` selects them) on the records the plugin holds
+itself, judged as the plugin and its masters see them (`--data` is the folder with the masters; without it the rules that look
+into the masters are skipped and a line says so). Each finding names the plugin's navmesh (`Owner.esm:XXXXXX`), its cell, and
+the triangle and edge indices (`triangle 3 edge 1 and triangle 7 edge 2`). An edge `e` of a triangle runs from vertex `e` to
+vertex `(e + 1) % 3`; a neighbour slot holds the neighbouring triangle, 0xFFFF for none, or (link bit `e` set) an edge link table
+entry. Every link test compares vertex indices, never positions.
+
+| Rule | Severity | What it finds |
+|---|---|---|
+| C-NAVM-018 | warning | a triangle that winds clockwise seen from above (its normal points down; a triangle with no area never counts) |
+| C-NAVM-019 | warning | two triangles that run their shared edge in the same direction (inconsistent winding) |
+| C-NAVM-020 | warning | a triangle whose neighbour has no edge pointing back at it |
+| C-NAVM-021 | warning | two triangles that point at each other, but across an edge with different vertex indices |
+| C-NAVM-022 | warning | two triangles that share two vertex indices and do not point at each other (a portal, a third triangle or no link all count as not linked) |
+| C-NAVM-023 | error | an edge marked as an edge link whose slot is past the edge link table |
+| C-NAVM-024 | warning | a portal to navmesh 0, or to a navmesh no info entry names |
+| C-NAVM-025 | warning | a portal whose target triangle is 0xFFFF |
+| C-NAVM-026 | warning | a portal to a navmesh that is deleted, has no geometry or that no plugin of the world holds |
+| C-NAVM-027 | warning | a portal to a triangle past the target navmesh's triangle count |
+| C-NAVM-028 | warning | a portal to a navmesh in another worldspace (interior cells are all one: no worldspace) |
+| C-NAVM-029 | warning | an info entry that lists a connection to navmesh 0 or to one with no info entry |
+| C-NAVM-030 | warning | an info entry that lists a connection its navmesh has no portal for |
+| C-NAVM-031 | warning | a portal to a navmesh in the same or a neighbouring cell that the info entry does not list |
+| C-NAVM-032 | warning | a cell with several info entries of which fewer than all but one carry island bounds ("should be refinalized") |
+| C-NAVM-033 | warning | a door's `XNDP` triangle that has no door link in its navmesh |
+| C-NAVM-034 | warning | a navmesh in the deleted-navmesh list (`NVSI`) of more than one plugin's `NAVI` |
+| C-NAVM-035 | warning | navmeshes of one cell that lie over one another: the share of a navmesh's triangle centres inside another's triangles in plan view (stacked floors count) |
+| C-NAVM-036 | warning | a navmesh held by two master files of which the later one does not list the earlier as its master (needs a load order: `navmesh-world`) |
+| C-NAVM-037 | warning | two edges of one triangle that name the same neighbour |
+| C-NAVM-038 | error | a door link whose triangle is past the triangle count |
+| C-NAVM-039 | warning | the info entry's door list and the navmesh's door links differ |
+| C-NAVM-040 | warning | an info entry whose navmesh is missing, deleted or has no geometry |
+| C-NAVM-041 | info | a door link's triangle without the door flag 0x400 |
+| C-NAVM-042 | info | two open edges (no neighbour, no link) whose ends are within 0.01 units, with different vertex indices: one edge drawn twice |
+| C-NAVM-043 | info | the same within 1 unit (and not within 0.01) |
+| C-NAVM-044 | info | two open edges on one line that overlap (a T-junction without a split) |
+| C-NAVM-045 | info | two vertices within 0.01 units of each other |
+| C-NAVM-046 | warning | two triangles that share an edge and lie on the same side of it seen from above (folded over) |
+| C-NAVM-047 | info | a triangle with no area seen from above (twice its x, y area under 0.01; a repeated index is C-NAVM-013's, three points on a line are C-NAVM-016's) |
+
+Open edges are also compared between the navmeshes of one cell (042 to 044, `tri` the first navmesh's triangle). The cell the game
+files an unparented navmesh under (its scratch cell, `Skyrim.esm:000025`) is not paired. A navmesh with no parent cell in the plugin,
+or with record flag 0x80000000, counts as being in no worldspace for C-NAVM-028.
+
+`skqeedit navmesh-world --plugins <list file> --csv <out.csv> [--member N | --all] [--mirrors] [--flip] [--rule ID,..]` runs these
+rules over a whole load order given as a list of plugin paths (one per line, load order): the findings of the last plugin, of
+plugin N (0 is the first) or of every plugin, as the plugins before it see them. `--mirrors` keeps a finding that is the same as an
+earlier one seen from the other triangle (C-NAVM-019 and 022 are found from both triangles); `--flip` judges the links of the mesh
+as a Creation Kit save leaves it after it turns every clockwise triangle over (first two vertices, slots and link bits trade places).
+
+`skqeedit navmesh-report <plugin|folder|--list file>... --out <folder> [--data <folder>]... [--shard i/n] [--no-overlap] [--no-rules] [--cap N]`
+writes tables for many plugins, each judged with its masters (searched in the `--data` folders, then the plugin's own folder) and
+counting only the records the plugin holds itself:
+
+- `item1_navi_connections.csv`: `NVMI` connections (edge and preferred-edge lists) between navmeshes in cells that do not touch.
+  Classes: `adjoining_orth`, `same_cell`, `diagonal`, `dist2plus`, `other_world`, `interior_exterior`, `interior_other_cell`,
+  `unresolved` (the target's cell is in no file read). Only the non-adjoining and unresolved ones are listed; all are counted.
+- `item2_portals.csv`: the same classes for the edge link table of each navmesh's `NVNM`.
+- `item3_empty_navmeshes.csv`: deleted, no `NVNM`, zero vertices, zero triangles, undecodable.
+- `item4_islands.csv`: navmeshes with two or more islands (triangles joined by a shared pair of vertex indices), triangles per island, portals per island,
+  and the number of components when one shared vertex joins.
+- `item5_overlaps.csv`: pairs of navmeshes of one cell (at least one held by the plugin) and pairs of islands of one navmesh that lie
+  on one another. A vertex screen (count of a's vertices inside one of b's triangles in plan view, and within 1, 2, 8, 16, 64 units of its
+  plane) both ways; for a pair with a vertex within 64 units, the exact plan area of a within N units of b and the other way round
+  (clipping, N = 1, 2, 8, 16, 64), the plan overlap at any height, the mean and largest vertical gap. Class: `exact_copy` (same vertex set within 0.01),
+  `near_duplicate` (90 percent of each within 2 units), `partial_overlap`, `stacked_layer` (overlapping in plan view, nearly nothing within 64 units),
+  `touching` (counted, not listed: under one square unit of overlap).
+- `findings.csv` and `counts.csv`/`totals.csv`: every rule's findings (at most `--cap` per plugin and rule) and exact counters.
 
 ## Error codes (the common ones)
 

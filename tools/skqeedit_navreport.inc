@@ -18,6 +18,7 @@ int CmdNavReport(const std::vector<std::wstring>& args) {
     std::wstring out;
     skqe::edit::navreport::Config cfg;
     int shard = 0, shards = 1;
+    bool verbose = false;
     for (size_t i = 0; i < args.size(); ++i) {
         const std::wstring& a = args[i];
         if (a == L"--out" && i + 1 < args.size()) out = args[++i];
@@ -34,7 +35,8 @@ int CmdNavReport(const std::vector<std::wstring>& args) {
             const size_t s = v.find(L'/');
             if (s == std::wstring::npos) return 2;
             shard = std::stoi(v.substr(0, s)), shards = std::stoi(v.substr(s + 1));
-        } else if (a == L"--no-overlap") cfg.overlap = false;
+        } else if (a == L"--verbose") verbose = true;
+        else if (a == L"--no-overlap") cfg.overlap = false;
         else if (a == L"--no-rules") cfg.rules = false;
         else if (a == L"--cap" && i + 1 < args.size()) cfg.findingCap = static_cast<size_t>(std::stoul(args[++i]));
         else Collect(a, &files);
@@ -48,10 +50,7 @@ int CmdNavReport(const std::vector<std::wstring>& args) {
     skqe::PatternCatalog cat;
     if (!LoadCatalogOnly(&cat)) return 2;
     std::sort(files.begin(), files.end());
-    for (const auto& f : files) {
-        const std::wstring d = fs::path(f).parent_path().wstring();
-        if (std::find(dirs.begin(), dirs.end(), d) == dirs.end()) dirs.push_back(d);
-    }
+    if (dirs.empty()) dirs.push_back(fs::path(files.front()).parent_path().wstring());  // masters are searched in the plugin's own folder too
     skqe::edit::navscan::NavCache cache(cat, dirs);
     skqe::edit::navreport::Report report(cache, cfg);
     if (!report.ok()) {
@@ -63,6 +62,7 @@ int CmdNavReport(const std::vector<std::wstring>& args) {
     for (size_t i = 0; i < files.size(); ++i) {
         if (static_cast<int>(i % shards) != shard) continue;
         ++mine;
+        if (verbose) fprintf(stderr, "[%zu] %ls\n", i, files[i].c_str()), fflush(stderr);
         std::string why;
         const auto t1 = std::chrono::steady_clock::now();
         if (!report.AddPlugin(files[i], &why)) {

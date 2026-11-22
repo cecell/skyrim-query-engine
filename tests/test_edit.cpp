@@ -32,6 +32,7 @@
 #include "edit/nav_finalize_view.h"
 #include "edit/nav_integrity.h"
 #include "edit/nav_overlap.h"
+#include "edit/nav_report.h"
 #include "edit/nav_scan.h"
 #include "edit/ops.h"
 #include "db_build.h"

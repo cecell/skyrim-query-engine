@@ -286,6 +286,10 @@ struct Report::Impl {
     }
 
     bool AddPlugin(const std::wstring& path, std::string* why) {
+        {
+            const size_t slash = path.find_last_of(L"\\/");
+            cache.SetLocalDir(slash == std::wstring::npos ? std::wstring() : path.substr(0, slash));
+        }
         NavCache::Loaded* me = cache.Open(path, why);
         if (!me) return false;
         const std::string plugin = me->name;
@@ -442,6 +446,7 @@ struct Report::Impl {
         for (const auto& [k, v] : per) counts.Row({plugin, k, std::to_string(v)});
         std::fflush(plugins.f), std::fflush(counts.f), std::fflush(findings.f), std::fflush(i1.f), std::fflush(i2.f), std::fflush(i3.f), std::fflush(i4.f), std::fflush(i5.f);
         cache.Release(plugin);
+        cache.ClearLocal();
         return true;
     }
 };

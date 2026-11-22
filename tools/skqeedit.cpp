@@ -2354,6 +2354,12 @@ was not asked to change as it was.
       carry its index: overrides of its records, and injected ones. The load
       order is the game's: the five base masters, Skyrim.ccc (beside the Data
       folder), then plugins.txt.
+  skqeedit navmesh-world --plugins <list file> --csv <out.csv> [--member N | --all] [--mirrors] [--flip] [--rule ID,..]
+      The navmesh rules (C-NAVM-018 to 047) over a load order given as a list of plugin paths: the findings of the last
+      plugin, of plugin N or of every plugin, as the plugins before each one see them.
+  skqeedit navmesh-report <plugin|folder|--list file>... --out <folder> [--data <folder>]... [--shard i/n] [--no-overlap] [--no-rules] [--cap N]
+      Tables for many plugins: navmesh connections across cells that do not touch, empty navmeshes, navmeshes in several
+      pieces, navmeshes lying on one another, and the counts of every navmesh rule.
   skqeedit check <plugin|folder>... [--data <masters folder>] [--json] [--csv out.csv] [--summary]
       Scan and advise: reads each plugin, changes nothing, and lists every
       finding with a code, a severity (error: the game or the Creation Kit

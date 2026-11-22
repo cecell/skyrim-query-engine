@@ -91,6 +91,14 @@ NavCache::Loaded* NavCache::Get(const std::string& name, std::string* why) {
         }
         return nullptr;
     }
+    if (!local_.empty()) {
+        const std::wstring p = local_ + L"\\" + Widen(name);
+        if (GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            Loaded* l = Open(p, why);
+            if (l) localLoaded_.push_back(low);
+            return l;
+        }
+    }
     if (why) *why = name + " is in none of the folders";
     return nullptr;
 }
@@ -137,6 +145,11 @@ NavCache::Loaded* NavCache::OpenBytes(const uint8_t* bytes, size_t size, const s
     Loaded* raw = l.get();
     impl_->files[low] = std::move(l);
     return raw;
+}
+
+void NavCache::ClearLocal() {
+    for (const std::string& n : localLoaded_) Release(n);
+    localLoaded_.clear();
 }
 
 void NavCache::Release(const std::string& name) {

@@ -59,6 +59,10 @@ public:
     Loaded* OpenBytes(const uint8_t* bytes, size_t size, const std::string& name, std::string* why);
     // Forgets a plugin and its parsed navmeshes.
     void Release(const std::string& name);
+    // A folder searched after the fixed ones, for the masters of the plugin being scanned (a mod folder). What is read from it
+    // is forgotten by ClearLocal, so a master of the same name in another mod folder is not mistaken for it.
+    void SetLocalDir(const std::wstring& dir) { local_ = dir; }
+    void ClearLocal();
 
     // The plugins a plugin needs, in load order: its masters (through their own) with the five base masters first, then
     // the rest in the order their dependencies need; the plugin itself last. *missing: masters no folder holds.
@@ -83,6 +87,8 @@ private:
     std::unique_ptr<Impl> impl_;
     const PatternCatalog& catalog_;
     std::vector<std::wstring> dirs_;
+    std::wstring local_;
+    std::vector<std::string> localLoaded_;
     std::vector<std::string> text_{std::string()};
     std::map<std::string, Handle> ids_;
     std::map<std::string, std::string> proper_;
