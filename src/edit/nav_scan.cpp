@@ -357,6 +357,16 @@ bool HasLinkTo(const Nav& n, Handle id) {
 }
 }  // namespace
 
+bool NavWorld::DoorIsDeleted(const std::string& key) {
+    if (!doorsDone_) {
+        doorsDone_ = true;
+        for (NavCache::Loaded* m : members_)
+            for (const navfin::ScanDoor& d : m->scan->doors) doorDeleted_[d.key] = d.deleted;
+    }
+    auto it = doorDeleted_.find(key);
+    return it != doorDeleted_.end() && it->second;
+}
+
 void NavWorld::CheckNavs(size_t idx, const Options& opt, std::vector<Finding>* out) {
     NavCache::Loaded* me = members_[idx];
     std::map<std::string, std::unique_ptr<navint::TriGrid>> grids;
@@ -443,6 +453,17 @@ void NavWorld::CheckNavs(size_t idx, const Options& opt, std::vector<Finding>* o
                         portal("C-NAVM-028", "that navmesh is in " + (tr2->worldKey.empty() ? std::string("an interior cell") : "world " + cache_.Proper(tr2->worldKey)) +
                                                  ", this one in " + (myWorld.empty() ? std::string("an interior cell") : "world " + cache_.Proper(myWorld)));
                 }
+        }
+        // Door links to a door reference that is deleted.
+        if (opt.Want("C-NAVM-039")) {
+            std::set<navfin::Handle> said;
+            for (const navfin::DLink& d : nav->doors) {
+                if (!d.door || !said.insert(d.door).second || !DoorIsDeleted(cache_.Text(d.door))) continue;
+                Finding f = fin("C-NAVM-039");
+                f.other = cache_.Proper(d.door);
+                f.what = "the navmesh has a door link to " + f.other + ", but that door reference is deleted (an invalid door portal)";
+                out->push_back(std::move(f));
+            }
         }
         // Against the other navmeshes of the cell.
         const bool between = opt.Want(navint::kCoincidentTight) || opt.Want(navint::kCoincidentLoose) || opt.Want(navint::kCollinearOverlap);
@@ -581,7 +602,7 @@ void NavWorld::CheckInfos(size_t idx, const Options& opt, std::vector<Finding>* 
         if (nav && opt.Want("C-NAVM-031")) {
             std::set<Handle> said;
             for (const navfin::ELink& L : nav->links) {
-                if (!L.nav || L.tri == 0xFFFF || listed.count(L.nav) || !said.insert(L.nav).second) continue;
+                if (!L.nav || L.tri == 0xFFFF || listed.count(L.nav) || cache_.Text(L.nav) == key || !said.insert(L.nav).second) continue;  // a portal to itself is not a connection
                 const Nvmi* t = InfoOf(cache_.Text(L.nav));
                 if (!t) continue;
                 const bool adjoining = (e->world == 0 && t->world == 0 && e->cell == t->cell) ||

@@ -150,6 +150,9 @@ private:
     std::map<size_t, std::vector<std::string>> nvsi_;
     std::set<size_t> nvsiDone_;
     std::vector<std::string> noNavs_;
+    std::map<std::string, bool> doorDeleted_;  // a door reference key -> its last record in the world is a deleted one (only references the scan holds)
+    bool doorsDone_ = false;
+    bool DoorIsDeleted(const std::string& key);
     bool dropsDone_ = false;
     std::set<std::string> dropped_;                              // keys the info map drops at load (deleted, no navmesh, listed deleted)
     std::map<std::string, std::vector<std::string>> infosOfCell_;  // info cell text -> navmesh keys

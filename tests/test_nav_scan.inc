@@ -114,6 +114,20 @@ void TestScanInfoMap() {
     p = Pair();
     p.nc.doors = {{3834344435u, 0x00000A00}};
     CHECK(Rule(p.File(), "C-NAVM-039") == 1);
+    // A door link to a door reference that is deleted (the door lists agree).
+    p = Pair();
+    p.c.doors = {{0, 3834344435u, 0x00000A00}};
+    p.nc.doors = {{3834344435u, 0x00000A00}};
+    p.extraCellC = Rec("REFR", 0x20, 0xA00, Bytes{});
+    CHECK(Rule(p.File(), "C-NAVM-039") == 1);
+    p.extraCellC = navfin_tests::Door(0xA00, 0, 3500, 1500, 0);
+    CHECK(Rule(p.File(), "C-NAVM-039") == 0);
+    // A portal to itself is no connection to list.
+    p = Pair();
+    p.c.links.push_back({0, 0x00000800, 1});
+    p.c.tris[1].word |= 1, p.c.tris[1].n[0] = 1;
+    p.nc.edge = {0x801};
+    CHECK(Rule(p.File(), "C-NAVM-031") == 0);
     // An info entry with no navmesh.
     p = Pair();
     p.moreNvmi.push_back(Nvmi(NviSpec{0x00000900}, p.e));
