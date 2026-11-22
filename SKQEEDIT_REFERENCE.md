@@ -366,7 +366,7 @@ on), `masters`, `tags` (records per tag with the percentage of all records and o
 
 ### Bash tags
 
-`data/bash_tags.csv` (`tag,record,field,flag_bit,mode`), found like `patterns.json` (`SKQE_DATA`, next to the exe, built in), holds the rules. It is
+`data/bash_tags.csv` (`tag,record,field,flag_bit,mode[,fid]`), found like `patterns.json` (`SKQE_DATA`, next to the exe, built in), holds the rules. It is
 derived from Wrye Bash's documentation (the v316 Advanced Readme, Skyrim / Skyrim SE) and checked against its behaviour: the 70 tags that apply to
 Skyrim SE, the records and subrecords each covers, member by member where skqe decodes the subrecord like Wrye Bash does (otherwise the whole
 subrecord), with the field names of skqe's catalogue. Where the documentation and the behaviour differ the behaviour is followed. Subrecords the
@@ -379,17 +379,20 @@ differs), `winner` (differs from the winning copy: the spell and AI package list
 of a flags field), `entry_add` / `entry_remove` / `entry_change` (list entries compared whole, padding bytes included, against the last master's list
 in master order: equal entries first, then entries with one key (the first member) are changes, the rest are added or removed), `delev` (an entry any
 master has that the plugin's list lacks), `list_relev` (entries in both lists whose tuple of members, e.g. item, count, level, changed). A field is
-`SIG`, `SIG.member`, `SIG[1]` (positional), `A+B` (subrecords compared as one block), `<flags32>` (the record header flags, all 32 bits, which is
+`SIG`, `SIG.member`, `SIG[1]` (positional), `SIG.member[3]` (one element of a list member), `SIG@0` (only the first occurrence of a repeated subrecord, `SIG@n` the n-th), `A+B` (subrecords compared as one block; in a model group `MODL+MODS` the alternate texture list is a set), `A.x|B.x` (mode `equivalent`: two names of one field), `<flags32>` (the record header flags, all 32 bits, which is
 `Actors.RecordFlags` and `C.RecordFlags`) or, for `list_relev`, `SIG.a,SIG.b` (the tuple; the first member names the entry).
 
 Wrye Bash's rules that differ from a plain comparison, and are followed: a record that is new in the plugin never carries a tag; a deleted or
-ignored record is no source; a FormID the record points at in a plugin that is not loaded skips the record for every tag of that importer (the NPC_ tags, the race tags, the cell tags; one
-tag alone for the others; checked with `--load-order`; not for `Keywords` and `Destructible`); an interior cell's water height is not carried; the extra data of an inventory entry (`COED`) is not part of the
+ignored record is no source; a FormID the record points at in a plugin that is not loaded skips the record for every tag of that importer when the field is one of the importer's FormID attributes (the table's `fid` column is 1: the NPC_ and race tags with FormIDs, the effect, enchantment and graphics FormIDs; not `Keywords`, `Destructible`, the cell tags, the armor addons list or a sound list; checked with `--load-order`; a table with no mark at all skips for every FormID field except `Keywords` and `Destructible`); an interior cell's water height is not carried; the extra data of an inventory entry (`COED`) is not part of the
 entry here (skqe decodes it as its own subrecord); `Delev` looks at the entries only and `Relev` at the entries and the whole `LVLF` flags; the chance none, global and model are never compared (the leveled list merge carries them from every plugin, tagged or not). Lists that are sets (`KWDA`, `SNAM`, `SPLO`, `PKID`, `XCLR`, `INAM`, `PRKR`, the package override lists, race skill boosts) compare in any order
 unless `--tag-lists ordered`; positional lists (`OBND`, destructible stages, `DALC`, objectives) always by position. Floats compare as float32: 2 ULP or less apart is the same value, and a value below 1e-30 is 0. A record flags difference in the compression bit alone is storage, not content: it is a `possible` note (below), not a tag (Wrye Bash copies the whole dword, bit included). A record counts for a tag when at least one of its changes falls under it. Tags are listed in the order they first fired.
 
 `possible` evidence: `Profile::possible` (and `evidence.csv` rows with `possible` = 1, `possible_tags` in `plugins.csv`) lists suggestions that are not tags and never reach `BashTagsCsvRow`: the ForceAdd tags (`Actors.SpellsForceAdd`, `Actors.AIPackagesForceAdd`, mode `possible_add`: a user's choice in Wrye Bash, shown when the plugin adds a spell or package) and the compression-bit-only record flags.
 Known false negative: when a master that loads before the copy found is missing, the record is still tagged against the other masters; the missing copy could have made a tag fire.
+
+What Wrye Bash carries as one attribute is one rule (checked against a real Bashed Patch): the object bounds (`OBND`, all six numbers), a model with its alternate textures (`MODL+MODS`, `MOD2+MO2S` ...: a difference in either, and the alternate texture lists are sets), the two biped data subrecords (`BODT.first_person_flags|BOD2.first_person_flags`), a quest's description (`NNAM@0`, not the objectives' texts). What it carries leaf by leaf is one rule per leaf: the 36 skill values and offsets of an NPC (`DNAM.skill_values[0]` ...), the 56 cell lighting members (`XCLL.lighting.fog_max` ...), the five sound descriptor numbers (`BNAM.priority` ...). Still whole subrecords: `EFSH` `DATA`, `WTHR` `DALC` and the destructible stages.
+
+`data/bash_tags_wb315.csv` holds the rules the build the user runs (Wrye Bash 315) has that the main table, which follows the newer tag set, does not: the single tag `Actors.Factions` (the whole faction list when it differs from any master's). `Table::AppendData` adds such a file.
 
 `--tags-compat analyzer` loads `data/bash_tags_analyzer.csv` instead: the rules of the user's earlier analyzer, which compares every rule with the
 winning copy only, never gives EffectStats, Outfits.*, NPC.Perks.*, Relations.* and SpellStats, compares how many subrecord flags are set for the two
@@ -409,6 +412,26 @@ Library (linked by skqe and skqeedit, `src/profile.h`): load the table once with
 `Options::itm` is off by default. One `Profiler` per thread; the catalog and the table may be shared. `profile.tags` holds the tags in first-fired order, each with
 its record count and evidence (record, field, what, old, new); `BashTagsCsvHeader()` / `BashTagsCsvRow(profile)` write the BashTags.csv layout;
 `TakeAmbiguous()` lists masters found as two files.
+
+### Bashed patch: `bashed-patch compare`
+
+`skqeedit bashed-patch compare --input <config.json> --patch <patch.esp> --data <Data> --out <folder> [--winner-only] [--no-carry-compression] [--mergers 315|dev] [--threads N]`
+is read only. It predicts what a Wrye Bash bashed patch holds from the load order and the bash tags applied to each plugin, then compares the prediction with the real patch record by record
+and field by field. `config.json`: `loadOrder` (the active plugins, in order, the patch not included), `allOrder` (every plugin the load order file lists, active or not: the order the sources are
+read in), `tags` (per plugin: the applied tags), `importers` (per importer, `sources`: the plugins the importer was given; an importer without a list takes every plugin carrying one of its tags),
+`excluded` (plugins Wrye Bash skipped), `winnerOnly`, `carryCompression`, `mergers315`. `tools/bashpatch_log.py` writes it from the text log a build leaves, `tools/bashpatch_tags_sources.py` adds the tags of
+the inactive sources the log does not print (LOOT masterlist, `Data\BashTags`, plugin description, with Wrye Bash 315's tag renames) and `tools/bashpatch_fill_tags.py` the detected tags for the rest;
+`tools/bashpatch_report.py` makes the per-importer and per-tag tables from the output. `slots.csv` has one row per record and rule where the prediction or the patch differs from the winning copy
+(`state`: `match`, `differs`, `order_only`, `not_in_patch`, `record_missing`, `patch_only`, `patch_only_uncovered` for a change no rule covers) with the source plugin and the three values; `records.csv` one row per record.
+
+What the predictor models (library `src/bashed_patch.h`, `skqe::bashpatch::Predictor`, read only; a patch builder can be written on it): for each source plugin of each importer, every override
+(not new, deleted or ignored) whose tagged fields differ from any master's own copy contributes its value; a later source in load order replaces an earlier one's value of the same field; a FormID into
+a plugin that is not loaded skips the record for the importer (only the importer's FormID attributes). The patch record is the winning copy: the last active plugin holding the record, or, when only
+inactive sources hold it, the plugin that defines it (the list mergers copy their sources' own records; the other importers write only records an active plugin holds). Lists: inventory, perks, relations and
+outfits as deltas against the effective master list (Wrye Bash 315: by entry key, a change moves to the end, an addition only when the key is absent; `--mergers dev`: by entry and count), actor spells and AI
+packages merged by position, race spells (`R.AddSpells` against the first master, `R.ChangeSpells` whole). Graphics writes a record only when a field differs ignoring case and, for a model, its path alone.
+Leveled lists (`Delev`, `Relev`) are not predicted. Wrye Bash keeps some lists sorted (inventory, factions, relations, perks, outfits, race spells): their order is no difference. It writes text without trailing white
+space, no hash subrecords (`MODT`, `MO2T`-`MO5T`), regenerates counts (`KSIZ`, `COCT`, `SPCT`, `PRKZ`) and does not write an interior cell's water height.
 
 ## Error codes (the common ones)
 
