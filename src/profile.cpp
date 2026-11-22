@@ -320,6 +320,13 @@ bool Profiler::Run(const std::wstring& path, Profile* out, std::string* error) {
         std::stable_sort(byLoad.begin(), byLoad.end(), [&](size_t a, size_t b) { return key[a] < key[b]; });
     }
 
+    // The plugins that are loaded (a FormID into another one skips a record for a tag); empty without a load order.
+    std::set<std::string> activeNames;
+    if (!I.opt.loadOrder.empty()) {
+        for (const auto& n : I.opt.loadOrder) activeNames.insert(Lower(n));
+        activeNames.insert(Lower(P.nameUtf8()));
+    }
+
     std::map<std::string, TypeRow> types;
     std::map<std::string, std::map<std::string, uint32_t>> sigCounts;
     std::map<std::string, uint32_t> resolvedOf;  // type -> non-deleted resolved overrides
@@ -461,10 +468,28 @@ bool Profiler::Run(const std::wstring& path, Profile* out, std::string* error) {
             if (n) ++out->withUncovered, ++uncovPerType[r.type].first;
             if (n == changed.size()) ++out->allUncovered, ++uncovPerType[r.type].second;
         }
-        if (I.opt.tags) {
+        if (I.opt.tags && !(r.flags & 0x1000u) && I.opt.tags->RulesFor(r.type)) {  // an ignored record is no source
             std::set<std::string> fired;
             std::string recText;
-            bashtags::Evaluate(*I.opt.tags, r.type, so, sb, [&](const bashtags::Evidence& ev) {
+            // Every master's own copy of the record, in master list order (the default table asks whether the plugin differs from any).
+            std::vector<SigMap> copies;
+            bashtags::EvalContext ctx;
+            if (I.opt.tags->anyMaster()) {
+                copies.reserve(M);
+                for (size_t j = 0; j < M; ++j) {
+                    if (!mp[j] || idxIn[j][idx] < 0) continue;
+                    const Record* c = mp[j]->Find((static_cast<uint32_t>(idxIn[j][idx]) << 24) | (r.formId & 0xFFFFFF));
+                    if (!c) continue;
+                    copies.emplace_back();
+                    if (j == foundAt) copies.back() = sb;
+                    else if (!recdiff::Decode(*mp[j], *c, &copies.back())) copies.pop_back();
+                }
+                for (const auto& c : copies) ctx.bases.push_back(&c);
+            }
+            if (ctx.bases.empty()) ctx.bases.push_back(&sb);
+            ctx.winner = &sb;
+            ctx.active = activeNames.empty() ? nullptr : &activeNames;
+            bashtags::Evaluate(*I.opt.tags, r.type, so, ctx, [&](const bashtags::Evidence& ev) {
                 TagRow& t = tagRows[ev.tag];
                 if (t.tag.empty()) t.order = static_cast<uint32_t>(tagRows.size());
                 t.tag = ev.tag;

@@ -3,6 +3,7 @@
 #include "data_files.h"
 
 #include <algorithm>
+#include <cctype>
 #include <cstdlib>
 #include <fstream>
 #include <iterator>
@@ -161,6 +162,11 @@ bool Table::Parse(const std::string& csv, std::string* error) {
         else if (m == "list_relev") r.mode = Mode::ListRelev;
         else if (m == "equivalent") r.mode = Mode::Equivalent;
         else if (m == "flag_count") r.mode = Mode::FlagCount;
+        else if (m == "winner") r.mode = Mode::Winner;
+        else if (m == "entry_add") r.mode = Mode::EntryAdd;
+        else if (m == "entry_remove") r.mode = Mode::EntryRemove;
+        else if (m == "entry_change") r.mode = Mode::EntryChange;
+        else if (m == "delev") r.mode = Mode::Delev;
         else {
             *error = "bash_tags.csv line " + std::to_string(lineNo) + ": unknown mode " + m;
             return false;
@@ -198,33 +204,6 @@ void Table::Index() {
     tags_.assign(tags.begin(), tags.end());
 }
 
-// The user's earlier analyzer where it differs from the table (see bash_tags.h).
-void Table::ApplyAnalyzerCompat() {
-    static const std::set<std::string> silent = {"EffectStats", "Outfits.Add", "Outfits.Remove", "NPC.Perks.Add", "NPC.Perks.Remove",
-                                                 "NPC.Perks.Change", "Relations.Add", "Relations.Change", "Relations.Remove", "SpellStats"};
-    std::vector<Rule> out;
-    for (const auto& r : rules_) {
-        if (silent.count(r.tag)) continue;
-        if (r.tag == "Actors.RecordFlags" || r.tag == "C.RecordFlags") continue;
-        if (r.tag == "Graphics" && r.mode == Mode::Equivalent) continue;
-        out.push_back(r);
-    }
-    auto add = [&](const char* tag, const char* rec, const char* field, int bit, Mode m) {
-        Rule r;
-        r.tag = tag, r.record = rec, r.field = field, r.bit = bit, r.mode = m;
-        out.push_back(r);
-    };
-    add("Actors.RecordFlags", "NPC_", "ACBS.flags", 0, Mode::FlagCount);
-    add("C.RecordFlags", "CELL", "DATA.flags", 0, Mode::FlagCount);
-    for (const char* rec : {"ARMO", "ARMA"}) {
-        add("Graphics", rec, "BODT.first_person_flags", 0, Mode::Default);
-        add("Graphics", rec, "BOD2.first_person_flags", 0, Mode::Default);
-    }
-    rules_ = std::move(out);
-    compat_ = true;
-    Index();
-}
-
 bool Table::LoadFile(const std::wstring& path, std::string* error) {
     std::ifstream f(path, std::ios::binary);
     if (!f) {
@@ -233,6 +212,17 @@ bool Table::LoadFile(const std::wstring& path, std::string* error) {
     }
     std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
     return Parse(text, error);
+}
+
+bool Table::LoadAnalyzerData(std::string* error) {
+    std::string text;
+    if (!ReadDataFile(L"bash_tags_analyzer.csv", &text)) {
+        *error = "bash_tags_analyzer.csv not found (SKQE_DATA, next to the exe)";
+        return false;
+    }
+    if (!Parse(text, error)) return false;
+    compat_ = true;
+    return true;
 }
 
 bool Table::LoadData(std::string* error) {
@@ -263,98 +253,266 @@ const std::vector<size_t>* Table::RulesFor(const std::string& type) const {
     return it == byType_.end() ? nullptr : &it->second;
 }
 
+namespace {
+
+bool FormIdText(const std::string& s, std::string* owner) {
+    const size_t c = s.rfind(':');
+    if (c == std::string::npos || c == 0 || s.size() != c + 7) return false;
+    for (size_t i = c + 1; i < s.size(); ++i)
+        if (!std::isxdigit(static_cast<unsigned char>(s[i]))) return false;
+    *owner = s.substr(0, c);
+    return true;
+}
+
+// FormIDs anywhere in a value whose owner is not in `active`.
+bool PointsOutside(const Value& v, const std::set<std::string>& active) {
+    std::string owner;
+    switch (v.kind()) {
+        case Value::Kind::String: return FormIdText(v.AsString(), &owner) && !active.count(owner);
+        case Value::Kind::List:
+            for (const auto& i : v.Items())
+                if (PointsOutside(i, active)) return true;
+            return false;
+        case Value::Kind::Map:
+            for (const auto& m : v.Members())
+                if (PointsOutside(m.second, active)) return true;
+            return false;
+        default: return false;
+    }
+}
+
+// The entries of a list field: each occurrence is an entry; an occurrence that is a list of FormIDs (an array subrecord) is its items.
+std::vector<Value> EntriesOf(const SigMap& m, const std::string& field) {
+    std::vector<Value> out;
+    for (auto& v : Pick(m, field)) {
+        bool ids = v.kind() == Value::Kind::List && !v.Items().empty();
+        std::string o;
+        if (ids)
+            for (const auto& i : v.Items()) ids = ids && i.IsString() && FormIdText(i.AsString(), &o);
+        if (ids) {
+            for (const auto& i : v.Items()) out.push_back(i);
+        } else {
+            out.push_back(v);
+        }
+    }
+    return out;
+}
+
+std::string KeyOf(const Value& e) {
+    if (e.kind() == Value::Kind::Map && !e.Members().empty()) return Dump(e.Members()[0].second);
+    if (e.kind() == Value::Kind::List && !e.Items().empty()) return Dump(e.Items()[0]);
+    return Dump(e);
+}
+
+// The merge engine's comparison of a source list with a master list: equal entries are matched first, leftover entries with one key
+// are changes, the rest are added (source) or removed (master).
+struct EntryDelta {
+    std::vector<Value> added, removed;
+    std::vector<std::pair<Value, Value>> changed;  // master entry, source entry
+};
+
+EntryDelta Compare(const std::vector<Value>& src, const std::vector<Value>& master) {
+    EntryDelta d;
+    std::vector<bool> usedM(master.size(), false), usedS(src.size(), false);
+    for (size_t i = 0; i < src.size(); ++i)
+        for (size_t j = 0; j < master.size(); ++j)
+            if (!usedM[j] && recdiff::SameValue(src[i], master[j])) {
+                usedM[j] = usedS[i] = true;
+                break;
+            }
+    for (size_t i = 0; i < src.size(); ++i) {
+        if (usedS[i]) continue;
+        const std::string k = KeyOf(src[i]);
+        for (size_t j = 0; j < master.size(); ++j)
+            if (!usedM[j] && KeyOf(master[j]) == k) {
+                d.changed.push_back({master[j], src[i]});
+                usedM[j] = usedS[i] = true;
+                break;
+            }
+    }
+    for (size_t i = 0; i < src.size(); ++i)
+        if (!usedS[i]) d.added.push_back(src[i]);
+    for (size_t j = 0; j < master.size(); ++j)
+        if (!usedM[j]) d.removed.push_back(master[j]);
+    return d;
+}
+
+// One rule against one master copy; true when it fires (evidence emitted).
+bool EvalRule(const Table& table, const Rule& r, const SigMap& over, const SigMap& base, const std::function<void(const Evidence&)>& emit,
+              size_t perRuleCap) {
+    Evidence ev;
+    ev.tag = r.tag;
+    ev.field = r.field;
+    switch (r.mode) {
+        case Mode::Default:
+        case Mode::Winner: {
+            auto o = Pick(over, r.field), b = Pick(base, r.field);
+            if (table.unorderedLists() && SetLike(r.field)) {
+                SortValues(&o);
+                SortValues(&b);
+            }
+            if (SameValues(o, b)) return false;
+            ev.what = b.empty() ? "added" : o.empty() ? "removed" : "changed";
+            ev.oldValue = DumpAll(b), ev.newValue = DumpAll(o);
+            emit(ev);
+            return true;
+        }
+        case Mode::Equivalent: {
+            const auto alts = recdiff::Split(r.field, '|');
+            auto o = PickAlt(over, alts), b = PickAlt(base, alts);
+            if (SameValues(o, b)) return false;
+            ev.what = b.empty() ? "added" : o.empty() ? "removed" : "changed";
+            ev.oldValue = DumpAll(b), ev.newValue = DumpAll(o);
+            emit(ev);
+            return true;
+        }
+        case Mode::FlagBits: {
+            const uint64_t mask = 1ull << (r.bit - 1);
+            const uint64_t o = FlagsOf(Pick(over, r.field)), b = FlagsOf(Pick(base, r.field));
+            if ((o & mask) == (b & mask)) return false;
+            ev.what = "bit " + std::to_string(r.bit) + " changed";
+            ev.oldValue = (b & mask) ? "set" : "clear", ev.newValue = (o & mask) ? "set" : "clear";
+            emit(ev);
+            return true;
+        }
+        case Mode::FlagCount: {
+            const auto pop = [](uint64_t v) { int n = 0; for (; v; v &= v - 1) ++n; return n; };
+            const int o = pop(FlagsOf(Pick(over, r.field))), b = pop(FlagsOf(Pick(base, r.field)));
+            if (o == b) return false;
+            ev.what = "flag count changed";
+            ev.oldValue = std::to_string(b), ev.newValue = std::to_string(o);
+            emit(ev);
+            return true;
+        }
+        case Mode::EntryAdd:
+        case Mode::EntryRemove:
+        case Mode::EntryChange: {
+            const EntryDelta d = Compare(EntriesOf(over, r.field), EntriesOf(base, r.field));
+            size_t n = 0;
+            if (r.mode == Mode::EntryChange) {
+                for (const auto& c : d.changed) {
+                    ev.what = "changed";
+                    ev.oldValue = Short(Dump(c.first)), ev.newValue = Short(Dump(c.second));
+                    emit(ev);
+                    if (++n >= perRuleCap) break;
+                }
+            } else {
+                const bool add = r.mode == Mode::EntryAdd;
+                for (const auto& e : add ? d.added : d.removed) {
+                    ev.what = add ? "added" : "removed";
+                    ev.oldValue = add ? "(absent)" : Short(Dump(e)), ev.newValue = add ? Short(Dump(e)) : "(absent)";
+                    emit(ev);
+                    if (++n >= perRuleCap) break;
+                }
+            }
+            return n > 0;
+        }
+        case Mode::ListAdd:
+        case Mode::ListDelev: {
+            const auto co = Count(Entries(Pick(over, r.field))), cb = Count(Entries(Pick(base, r.field)));
+            size_t n = 0;
+            const bool add = r.mode == Mode::ListAdd;
+            const auto& from = add ? co : cb;
+            const auto& against = add ? cb : co;
+            for (const auto& e : from) {
+                auto it = against.find(e.first);
+                const int other = it == against.end() ? 0 : it->second;
+                if (e.second <= other) continue;
+                ev.what = add ? "added" : "removed";
+                ev.oldValue = add ? "(absent)" : e.first + " x" + std::to_string(e.second);
+                ev.newValue = add ? e.first + " x" + std::to_string(e.second) : (other ? "x" + std::to_string(other) : "(absent)");
+                if (add && other) ev.oldValue = "x" + std::to_string(other);
+                emit(ev);
+                if (++n >= perRuleCap) break;
+            }
+            return n > 0;
+        }
+        case Mode::ListRelev: {
+            const auto members = recdiff::Split(r.field, ',');
+            const auto to = Tuples(over, members), tb = Tuples(base, members);
+            size_t n = 0;
+            for (const auto& e : to) {
+                auto it = tb.find(e.first);
+                if (it == tb.end() || it->second == e.second) continue;
+                // Instances only one side has: an entry that gained or lost an instance is add / delev's; one whose
+                // tuple changed has instances on both sides.
+                std::vector<std::string> onlyOver, onlyBase;
+                std::set_difference(e.second.begin(), e.second.end(), it->second.begin(), it->second.end(), std::back_inserter(onlyOver));
+                std::set_difference(it->second.begin(), it->second.end(), e.second.begin(), e.second.end(), std::back_inserter(onlyBase));
+                if (onlyOver.empty() || onlyBase.empty()) continue;
+                ev.what = "re-leveled";
+                std::string a, b;
+                for (const auto& t : onlyBase) a += (a.empty() ? "" : " ") + t;
+                for (const auto& t : onlyOver) b += (b.empty() ? "" : " ") + t;
+                ev.oldValue = Short(a), ev.newValue = Short(b);
+                emit(ev);
+                if (++n >= perRuleCap) break;
+            }
+            return n > 0;
+        }
+        case Mode::Delev: break;  // needs every copy: Evaluate
+    }
+    return false;
+}
+
+}  // namespace
+
 void Evaluate(const Table& table, const std::string& type, const SigMap& over, const SigMap& base,
               const std::function<void(const Evidence&)>& emit, size_t perRuleCap) {
+    EvalContext ctx;
+    ctx.bases = {&base};
+    ctx.winner = &base;
+    Evaluate(table, type, over, ctx, emit, perRuleCap);
+}
+
+void Evaluate(const Table& table, const std::string& type, const SigMap& over, const EvalContext& ctx,
+              const std::function<void(const Evidence&)>& emit, size_t perRuleCap) {
     const auto* idx = table.RulesFor(type);
-    if (!idx) return;
+    if (!idx || ctx.bases.empty() || !ctx.winner) return;
+    // A FormID the record points at, in a plugin that is not loaded, skips the record for the whole tag.
+    std::set<std::string> skip;
+    if (ctx.active && !ctx.active->empty() && table.anyMaster()) {
+        for (size_t ri : *idx) {
+            const Rule& r = table.rules()[ri];
+            if (r.tag == "Keywords" || r.tag == "Destructible") continue;
+            if (r.mode != Mode::Default && r.mode != Mode::Equivalent && r.mode != Mode::FlagBits) continue;
+            for (const auto& v : Pick(over, recdiff::Split(r.field, '|')[0]))
+                if (PointsOutside(v, *ctx.active)) skip.insert(r.tag);
+        }
+    }
     for (size_t ri : *idx) {
         const Rule& r = table.rules()[ri];
-        Evidence ev;
-        ev.tag = r.tag;
-        ev.field = r.field;
-        switch (r.mode) {
-            case Mode::Default: {
-                auto o = Pick(over, r.field), b = Pick(base, r.field);
-                if (table.unorderedLists() && SetLike(r.field)) {
-                    SortValues(&o);
-                    SortValues(&b);
-                }
-                if (SameValues(o, b)) break;
-                ev.what = b.empty() ? "added" : o.empty() ? "removed" : "changed";
-                ev.oldValue = DumpAll(b), ev.newValue = DumpAll(o);
-                emit(ev);
-                break;
-            }
-            case Mode::Equivalent: {
-                const auto alts = recdiff::Split(r.field, '|');
-                auto o = PickAlt(over, alts), b = PickAlt(base, alts);
-                if (SameValues(o, b)) break;
-                ev.what = b.empty() ? "added" : o.empty() ? "removed" : "changed";
-                ev.oldValue = DumpAll(b), ev.newValue = DumpAll(o);
-                emit(ev);
-                break;
-            }
-            case Mode::FlagBits: {
-                const uint64_t mask = 1ull << (r.bit - 1);
-                const uint64_t o = FlagsOf(Pick(over, r.field)), b = FlagsOf(Pick(base, r.field));
-                if ((o & mask) == (b & mask)) break;
-                ev.what = "bit " + std::to_string(r.bit) + " changed";
-                ev.oldValue = (b & mask) ? "set" : "clear", ev.newValue = (o & mask) ? "set" : "clear";
-                emit(ev);
-                break;
-            }
-            case Mode::FlagCount: {
-                const auto pop = [](uint64_t v) { int n = 0; for (; v; v &= v - 1) ++n; return n; };
-                const int o = pop(FlagsOf(Pick(over, r.field))), b = pop(FlagsOf(Pick(base, r.field)));
-                if (o == b) break;
-                ev.what = "flag count changed";
-                ev.oldValue = std::to_string(b), ev.newValue = std::to_string(o);
-                emit(ev);
-                break;
-            }
-            case Mode::ListAdd:
-            case Mode::ListDelev: {
-                const auto co = Count(Entries(Pick(over, r.field))), cb = Count(Entries(Pick(base, r.field)));
-                size_t n = 0;
-                const bool add = r.mode == Mode::ListAdd;
-                const auto& from = add ? co : cb;
-                const auto& against = add ? cb : co;
-                for (const auto& e : from) {
-                    auto it = against.find(e.first);
-                    const int other = it == against.end() ? 0 : it->second;
-                    if (e.second <= other) continue;
-                    ev.what = add ? "added" : "removed";
-                    ev.oldValue = add ? "(absent)" : e.first + " x" + std::to_string(e.second);
-                    ev.newValue = add ? e.first + " x" + std::to_string(e.second) : (other ? "x" + std::to_string(other) : "(absent)");
-                    if (add && other) ev.oldValue = "x" + std::to_string(other);
+        if (skip.count(r.tag)) continue;
+        if (r.tag == "C.Water" && r.field == "XCLW" && table.anyMaster()) {
+            if (FlagsOf(Pick(over, "DATA.flags")) & 1) continue;  // an interior cell: the water height is not carried
+        }
+        if (r.mode == Mode::Delev) {
+            // An entry some master has that the plugin's list lacks.
+            std::set<std::string> have;
+            for (const auto& e : EntriesOf(over, r.field)) have.insert(KeyOf(e));
+            Evidence ev;
+            ev.tag = r.tag;
+            ev.field = r.field;
+            size_t n = 0;
+            std::set<std::string> done;
+            for (const SigMap* b : ctx.bases)
+                for (const auto& e : EntriesOf(*b, r.field)) {
+                    const std::string k = KeyOf(e);
+                    if (have.count(k) || !done.insert(k).second) continue;
+                    ev.what = "removed";
+                    ev.oldValue = Short(Dump(e)), ev.newValue = "(absent)";
                     emit(ev);
                     if (++n >= perRuleCap) break;
                 }
-                break;
-            }
-            case Mode::ListRelev: {
-                const auto members = recdiff::Split(r.field, ',');
-                const auto to = Tuples(over, members), tb = Tuples(base, members);
-                size_t n = 0;
-                for (const auto& e : to) {
-                    auto it = tb.find(e.first);
-                    if (it == tb.end() || it->second == e.second) continue;
-                    // Instances only one side has: an entry that gained or lost an instance is add / delev's; one whose
-                    // tuple changed has instances on both sides.
-                    std::vector<std::string> onlyOver, onlyBase;
-                    std::set_difference(e.second.begin(), e.second.end(), it->second.begin(), it->second.end(), std::back_inserter(onlyOver));
-                    std::set_difference(it->second.begin(), it->second.end(), e.second.begin(), e.second.end(), std::back_inserter(onlyBase));
-                    if (onlyOver.empty() || onlyBase.empty()) continue;
-                    ev.what = "re-leveled";
-                    std::string a, b;
-                    for (const auto& t : onlyBase) a += (a.empty() ? "" : " ") + t;
-                    for (const auto& t : onlyOver) b += (b.empty() ? "" : " ") + t;
-                    ev.oldValue = Short(a), ev.newValue = Short(b);
-                    emit(ev);
-                    if (++n >= perRuleCap) break;
-                }
-                break;
-            }
+            continue;
+        }
+        if (r.mode == Mode::Winner || !table.anyMaster() || r.mode == Mode::ListAdd || r.mode == Mode::ListDelev) {
+            EvalRule(table, r, over, *ctx.winner, emit, perRuleCap);
+        } else if (r.mode == Mode::EntryAdd || r.mode == Mode::EntryRemove || r.mode == Mode::EntryChange) {
+            EvalRule(table, r, over, *ctx.bases.back(), emit, perRuleCap);  // the last master in master order
+        } else {
+            for (const SigMap* b : ctx.bases)  // differs from any master's own copy
+                if (EvalRule(table, r, over, *b, emit, perRuleCap)) break;
         }
     }
 }

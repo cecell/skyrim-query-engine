@@ -185,10 +185,10 @@ void TestBashTagTable() {
     CHECK(!t.Parse("tag,record,field,flag_bit,mode\nA,MISC,FULL\n", &err));
     CHECK(!t.Parse("tag,record,field,flag_bit,mode\n", &err));
 
-    // The shipped table: 62 tags, every record type and subrecord is one the catalog knows.
+    // The shipped table: 70 tags, every record type and subrecord is one the catalog knows, every mode is used.
     bt::Table& real = RealTable();
-    CHECK(real.tags().size() == 62);
-    size_t bad = 0, modes[6] = {0, 0, 0, 0, 0, 0};
+    CHECK(real.tags().size() == 70 && real.anyMaster());
+    size_t bad = 0, modes[16] = {};
     for (const auto& r : real.rules()) {
         ++modes[static_cast<int>(r.mode)];
         std::vector<std::string> parts;
@@ -198,14 +198,26 @@ void TestBashTagTable() {
         // A block ("A+B") or alternatives ("A|B") need one known subrecord; a plain field needs its own.
         size_t known = 0;
         for (const auto& p : parts)
-            if (p == rd::kHeaderFlags || g_catalog.Find(r.record, p.substr(0, 4))) ++known;
+            if (p[0] == '<' || g_catalog.Find(r.record, p.substr(0, 4))) ++known;
         if (known == 0 || (parts.size() == 1 && known != 1)) {
             ++bad;
             printf("  bash_tags.csv: %s has no %s\n", r.record.c_str(), r.field.c_str());
         }
     }
     CHECK(bad == 0);
-    for (int m = 0; m < 6; ++m) CHECK(modes[m] > 0);
+    for (bt::Mode m : {bt::Mode::Default, bt::Mode::FlagBits, bt::Mode::ListRelev, bt::Mode::Winner, bt::Mode::EntryAdd, bt::Mode::EntryRemove,
+                       bt::Mode::EntryChange, bt::Mode::Delev})
+        CHECK(modes[static_cast<int>(m)] > 0);
+    // The analyzer table: 59 tags it gives, compared with the winning copy only.
+    bt::Table an;
+    std::string e;
+    CHECK(an.LoadAnalyzerData(&e) && an.analyzerCompat() && !an.anyMaster() && an.tags().size() >= 50);
+    size_t cnt = 0, fc = 0;
+    for (const auto& r : an.rules()) {
+        cnt += r.mode == bt::Mode::ListAdd || r.mode == bt::Mode::ListDelev || r.mode == bt::Mode::ListRelev;
+        fc += r.mode == bt::Mode::FlagCount;
+    }
+    CHECK(cnt > 0 && fc == 2);
 }
 
 void TestBashTagModes() {
@@ -381,7 +393,7 @@ void TestProfilePlugin() {
     // The library call a wrapper makes: tags in first-fired order, in BashTags.csv's layout.
     {
         bt::Table loaded;
-        CHECK(loaded.LoadData(&err) && loaded.tags().size() == 62);
+        CHECK(loaded.LoadData(&err) && loaded.tags().size() == 70);
         Options to;
         to.dataDirs = {g_profDir.wstring()};
         to.tags = &loaded;
@@ -730,8 +742,8 @@ void TestProfileListModesAndHeaderFlags() {
     CHECK(tag(p, "Outfits.Add") == 1 && tag(p, "Outfits.Remove") == 0);
     CHECK(tag(p, "Relev") == 1 && tag(p, "Delev") == 0);
     CHECK(tag(p, "Invent.Change") == 1 && tag(p, "Invent.Add") == 0 && tag(p, "Invent.Remove") == 0);
-    // The table's record flag tags look at subrecord flags (the NPC_'s header flag changed, its ACBS did not); SpellStats has SCRL rows only.
-    CHECK(tag(p, "Actors.RecordFlags") == 0 && tag(p, "Actors.ACBS") == 0 && tag(p, "SpellStats") == 0);
+    // The record flag tags look at the header flags (the NPC_'s changed, its ACBS did not); SpellStats covers SPEL.
+    CHECK(tag(p, "Actors.RecordFlags") == 1 && tag(p, "Actors.ACBS") == 0 && tag(p, "SpellStats") == 1);
     // A denormal float is no change; permuted bounds are (OBND is positional).
     const TypeRow* misc = TypeOf(p, "MISC");
     CHECK(misc && misc->unchanged == 1 && misc->changed == 1 && misc->sigs.size() == 2 && tag(p, "ObjectBounds") == 1 && tag(p, "Stats") == 0);
@@ -739,8 +751,7 @@ void TestProfileListModesAndHeaderFlags() {
     // The analyzer's rules: record flags as how many subrecord flags are set, no SPEL row, tags it never gives.
     bt::Table compat;
     std::string e2;
-    CHECK(compat.LoadFile(g_testDataDir + L"bash_tags.csv", &e2));
-    compat.ApplyAnalyzerCompat();
+    CHECK(compat.LoadAnalyzerData(&e2));
     CHECK(compat.analyzerCompat());
     Options o = ProfOptions(dir);
     o.tags = &compat;
@@ -879,6 +890,93 @@ void TestFloatsAndText() {
     CHECK(Fire(box, "MISC", R"({"KWDA":[["b:2","a:1"]]})", R"({"KWDA":[["a:1","b:2"]]})").empty());
 }
 
+Bytes IdBytes(uint32_t id) {
+    Bytes b;
+    U32(&b, id);
+    return b;
+}
+
+// Wrye Bash's semantics: a value that differs from ANY master's own copy counts; ignored records, FormIDs into plugins that are not loaded,
+// and interior water heights are left out; the analyzer table compares with the winning copy only.
+void TestWryeBashSemantics() {
+    std::error_code ec;
+    auto dir = TestTemp() / L"profile_wb";
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir);
+    auto plug = [&](const wchar_t* name, std::initializer_list<const char*> masters, int32_t value, uint32_t id, const char* full, uint32_t flags = 0) {
+        WriteBytes(dir / name, Join({Tes4Of(masters.size() ? 0 : 1, masters), Top("MISC", MiscRec(id, "Thing", full, value, 1.0f, flags))}));
+    };
+    plug(L"B0.esm", {}, 1, 0x800, "Thing");
+    plug(L"A.esm", {"B0.esm"}, 2, 0x00000800, "Thing");
+    plug(L"Y.esp", {"B0.esm", "A.esm"}, 2, 0x00000800, "Thing");           // equals the winner A, differs from B0
+    plug(L"W.esp", {"B0.esm", "A.esm"}, 2, 0x00000800, "Renamed", 0x1000);  // an ignored record
+    std::string err;
+    Options o = ProfOptions(dir);
+    o.loadOrder = {"B0.esm", "A.esm", "Y.esp", "W.esp"};
+    Profiler prof(g_catalog, o);
+    Profile y, w;
+    CHECK(prof.Run((dir / L"Y.esp").wstring(), &y, &err) && prof.Run((dir / L"W.esp").wstring(), &w, &err));
+    const TypeRow* ty = TypeOf(y, "MISC");
+    CHECK(ty && ty->unchanged == 1);                         // the profile compares with the winner: nothing changed
+    CHECK(TagOf(y, "Stats") != nullptr);                     // Wrye Bash: differs from B0's copy
+    CHECK(w.tags.empty());                                   // ignored: never a source
+    // The analyzer table: the winning copy only.
+    bt::Table an;
+    std::string e;
+    CHECK(an.LoadAnalyzerData(&e));
+    Options oa = o;
+    oa.tags = &an;
+    Profiler pa(g_catalog, oa);
+    Profile ya;
+    CHECK(pa.Run((dir / L"Y.esp").wstring(), &ya, &err) && ya.tags.empty() && ya.analyzerCompat);
+
+    // A FormID into a plugin that is not loaded skips the record for the tag.
+    plug(L"G.esm", {}, 1, 0x800, "Ghost");
+    Bytes npcBase = Join({Tes4Of(1, {}), Top("NPC_", Rec("NPC_", 0, 0x800, Join({Sub("EDID", Str("N")), Sub("ACBS", AcbsOf(0, 5))})))});
+    WriteBytes(dir / L"N0.esm", npcBase);
+    Bytes npcOver = Join({Tes4Of(0, {"N0.esm", "G.esm"}), Top("NPC_", Rec("NPC_", 0, 0x00000800, Join({Sub("EDID", Str("N")), Sub("ACBS", AcbsOf(0, 5)),
+                                                                                                       Sub("RNAM", IdBytes(0x01000800))})))});
+    WriteBytes(dir / L"Z.esp", npcOver);
+    Options on = ProfOptions(dir);
+    Profiler withoutOrder(g_catalog, on);
+    Profile z0;
+    CHECK(withoutOrder.Run((dir / L"Z.esp").wstring(), &z0, &err) && TagOf(z0, "NPC.Race") != nullptr);  // no load order: not checked
+    on.loadOrder = {"N0.esm", "Z.esp"};                                                                  // G.esm is not loaded
+    Profiler withOrder(g_catalog, on);
+    Profile z1;
+    CHECK(withOrder.Run((dir / L"Z.esp").wstring(), &z1, &err) && TagOf(z1, "NPC.Race") == nullptr);
+    on.loadOrder = {"N0.esm", "G.esm", "Z.esp"};
+    Profiler loaded(g_catalog, on);
+    Profile z2;
+    CHECK(loaded.Run((dir / L"Z.esp").wstring(), &z2, &err) && TagOf(z2, "NPC.Race") != nullptr);
+
+    // An interior cell's water height is not carried.
+    const char* water = "C.Water,CELL,XCLW,,default\n";
+    CHECK(Fire(water, "CELL", R"({"DATA":[{"flags":1}],"XCLW":[1.0]})", R"({"DATA":[{"flags":1}],"XCLW":[2.0]})").empty());
+    CHECK(Fire(water, "CELL", R"({"DATA":[{"flags":0}],"XCLW":[1.0]})", R"({"DATA":[{"flags":0}],"XCLW":[2.0]})").size() == 1);
+
+    // The entry engine: equal entries first, then same key = change, the rest add / remove; padding bytes count.
+    const char* ent = "Perks.Add,NPC_,PRKR,,entry_add\nPerks.Change,NPC_,PRKR,,entry_change\nPerks.Remove,NPC_,PRKR,,entry_remove\n";
+    CHECK(Fire(ent, "NPC_", R"({"PRKR":[{"Perk":"a:000001","Rank":1,"Unused":"000000"}]})", R"({"PRKR":[{"Perk":"a:000001","Rank":1,"Unused":"000000"}]})").empty());
+    CHECK(Fire(ent, "NPC_", R"({"PRKR":[{"Perk":"a:000001","Rank":2,"Unused":"000000"}]})", R"({"PRKR":[{"Perk":"a:000001","Rank":1,"Unused":"000000"}]})") ==
+          std::vector<std::string>{"Perks.Change:changed"});
+    CHECK(Fire(ent, "NPC_", R"({"PRKR":[{"Perk":"a:000001","Rank":1,"Unused":"000001"}]})", R"({"PRKR":[{"Perk":"a:000001","Rank":1,"Unused":"000000"}]})") ==
+          std::vector<std::string>{"Perks.Change:changed"});  // the unused bytes are part of the entry
+    CHECK(Fire(ent, "NPC_", R"({"PRKR":[{"Perk":"a:000002","Rank":1,"Unused":"000000"}]})", R"({"PRKR":[{"Perk":"a:000001","Rank":1,"Unused":"000000"}]})").size() == 2);
+    // Delev: an entry any master has that the plugin lacks.
+    const char* del = "Delev,LVLI,LVLO.reference,,delev\n";
+    bt::Table dt;
+    std::string de;
+    CHECK(dt.Parse(std::string("tag,record,field,flag_bit,mode\n") + del, &de));
+    rd::SigMap over = SM(R"({"LVLO":[{"reference":"a:000001"}]})"), m1 = SM(R"({"LVLO":[{"reference":"a:000001"}]})"), m2 = SM(R"({"LVLO":[{"reference":"a:000002"}]})");
+    bt::EvalContext ctx;
+    ctx.bases = {&m1, &m2};
+    ctx.winner = &m2;
+    int fired = 0;
+    bt::Evaluate(dt, "LVLI", over, ctx, [&](const bt::Evidence&) { ++fired; });
+    CHECK(fired == 1);  // m2's entry is missing, though the winner m2 and m1 together hold it
+}
+
 void RunProfileTests() {
     if (_wgetenv(L"SKQE_TRACE")) printf("%s\n", "TestBashTagTable");
     TestBashTagTable();
@@ -901,6 +999,7 @@ void RunProfileTests() {
     TestProfileBaseUnknown();
     TestProfileGameFolder();
     TestFloatsAndText();
+    TestWryeBashSemantics();
 }
 
 }  // namespace profile_tests

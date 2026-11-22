@@ -158,12 +158,11 @@ int CmdProfile(const std::vector<std::wstring>& args) {
     skqe::bashtags::Table table;
     if (!noTags) {
         std::string err;
-        if (!(tagsFile.empty() ? table.LoadData(&err) : table.LoadFile(tagsFile, &err))) {
+        if (!(tagsFile.empty() ? (compat ? table.LoadAnalyzerData(&err) : table.LoadData(&err)) : table.LoadFile(tagsFile, &err))) {
             fprintf(stderr, "profile: %s\n", err.c_str());
             return 2;
         }
         table.SetUnorderedLists(!orderedLists);
-        if (compat) table.ApplyAnalyzerCompat();
         opt.tags = &table;
     }
     opt.dataDirs = dirs;

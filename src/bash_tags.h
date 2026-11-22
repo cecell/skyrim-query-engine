@@ -28,6 +28,7 @@
 #pragma once
 
 #include <functional>
+#include <set>
 #include <map>
 #include <string>
 #include <vector>
@@ -36,7 +37,7 @@
 
 namespace skqe::bashtags {
 
-enum class Mode { Default, FlagBits, ListAdd, ListDelev, ListRelev, Equivalent, FlagCount };
+enum class Mode { Default, FlagBits, ListAdd, ListDelev, ListRelev, Equivalent, FlagCount, Winner, EntryAdd, EntryRemove, EntryChange, Delev };
 
 struct Rule {
     std::string tag, record, field;
@@ -70,10 +71,11 @@ public:
     // Lists that are sets (KWDA, SNAM, SPLO, PKID, XCLR, INAM, PRKR ... a fixed list in bash_tags.cpp) compare in any order; positional
     // lists (OBND, destructible stages, DALC ...) always compare by position.
     void SetUnorderedLists(bool on) { unordered_ = on; }
-    // Rules as the user's earlier analyzer applies them where they differ from the table (tags it never gives, the two record flag tags
-    // compared by how many subrecord flags are set, BODT and BOD2 as two fields). Call after loading.
-    void ApplyAnalyzerCompat();
+    // data/bash_tags_analyzer.csv: the rules of the user's earlier analyzer (`--tags-compat analyzer`). Such a table compares each rule with
+    // the winning copy only, where the default table compares with every master's own copy.
+    bool LoadAnalyzerData(std::string* error);
     bool analyzerCompat() const { return compat_; }
+    bool anyMaster() const { return !compat_; }
     bool unorderedLists() const { return unordered_; }
 
 private:
@@ -85,6 +87,19 @@ private:
     std::vector<std::string> tags_;
     std::map<std::string, std::vector<std::pair<std::string, std::string>>> cover_;  // type -> (signature, member path or empty)
 };
+
+// What Evaluate needs to know about the record being judged.
+struct EvalContext {
+    std::vector<const recdiff::SigMap*> bases;      // every master's own copy of the record, in master list order (never empty)
+    const recdiff::SigMap* winner = nullptr;        // the copy the plugin overrides: the last one in load order
+    const std::set<std::string>* active = nullptr;  // lower-case names of the plugins loaded (and the plugin itself); null or empty: not checked
+};
+
+// Applies every rule of `type` to an override: with the default table a rule fires when the plugin's value differs from ANY master's
+// own copy (list merges: from the last master's copy; Delev: an entry any master has that the plugin lacks); with an analyzer table
+// from the winning copy only. A FormID pointing at a plugin that is not loaded skips the record for that tag (not Keywords or Destructible).
+void Evaluate(const Table& table, const std::string& type, const recdiff::SigMap& over, const EvalContext& ctx,
+              const std::function<void(const Evidence&)>& emit, size_t perRuleCap = 3);
 
 // Applies every rule of `type` to an override and the copy it overrides; `emit` gets one Evidence for each rule that
 // fires (a rule fires at most once per record; a list rule gives one Evidence per entry, up to `perRuleCap`).

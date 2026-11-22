@@ -137,6 +137,8 @@ bool Decode(const Plugin& plugin, const Record& rec, SigMap* out) {
     for (auto& f : plugin.Fields(rec, &lower)) (*out)[f.sig].push_back(std::move(f.value));
     // The record header flags, without the compression bit, as the pseudo subrecord "<flags>".
     (*out)[kHeaderFlags].push_back(Value::Int(static_cast<int64_t>(rec.flags & ~0x00040000u)));
+    // And all 32 bits, for a tag rule ("<flags32>"); a signature leaves it out (the compression bit alone is no change).
+    (*out)[kHeaderFlags32].push_back(Value::Int(static_cast<int64_t>(rec.flags)));
     return true;
 }
 
@@ -148,6 +150,7 @@ std::vector<std::string> ChangedFields(const SigMap& over, const SigMap& base, D
     for (const auto& e : base) sigs.insert(e.first);
     static const std::vector<Value> kNone;
     for (const auto& sig : sigs) {
+        if (sig == kHeaderFlags32) continue;
         auto io = over.find(sig);
         auto ib = base.find(sig);
         const std::vector<Value>& a = io == over.end() ? kNone : io->second;
@@ -181,8 +184,8 @@ namespace {
 
 void PickOne(const SigMap& m, const std::string& spec, std::vector<Value>* out) {
     if (spec.size() < 4) return;
-    const bool header = spec.compare(0, kHeaderFlags.size(), kHeaderFlags) == 0;
-    const std::string sig = header ? kHeaderFlags : spec.substr(0, 4);
+    const bool header = spec[0] == '<' && spec.find('>') != std::string::npos;
+    const std::string sig = header ? spec.substr(0, spec.find('>') + 1) : spec.substr(0, 4);
     auto it = m.find(sig);
     if (it == m.end()) return;
     const std::string rest = spec.substr(sig.size());

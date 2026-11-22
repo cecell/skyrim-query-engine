@@ -22,6 +22,7 @@ using SigMap = std::map<std::string, std::vector<Value>>;
 
 // The record header flags (without the compression bit) are in a decoded record as this pseudo subrecord.
 const std::string kHeaderFlags = "<flags>";
+const std::string kHeaderFlags32 = "<flags32>";  // all 32 bits, for tag rules; ChangedFields leaves it out
 
 // Decodes a record. FormIDs become lower-case "owner.esm:xxxxxx". False when the record cannot be read.
 bool Decode(const Plugin& plugin, const Record& rec, SigMap* out);
