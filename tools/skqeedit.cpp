@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <ctime>
 #include <cstdio>
 #include <filesystem>
@@ -21,6 +22,8 @@
 #include "edit/cycles.h"
 #include "edit/eslify.h"
 #include "edit/eslmap.h"
+#include "edit/nav_report.h"
+#include "edit/nav_scan.h"
 #include "edit/ops.h"
 #include "edit/persistence.h"
 #include "edit/rebuild.h"
@@ -2666,6 +2669,7 @@ bool NormalisePathArgs(std::vector<std::wstring>* args) {
     return true;
 }
 
+#include "skqeedit_navreport.inc"
 #include "skqeedit_eslify.inc"
 #include "skqeedit_nif.inc"
 
@@ -2696,6 +2700,8 @@ int wmain(int argc, wchar_t** argv) {
     if (cmd == L"list-dependents") return CmdListDependents(args);
     if (cmd == L"eslify") return CmdEslify(args);
     if (cmd == L"check") return CmdCheck(args);
+    if (cmd == L"navmesh-report") return CmdNavReport(args);
+    if (cmd == L"navmesh-world") return CmdNavWorld(args);
     if (cmd == L"rules") return CmdRules(args);
     if (cmd == L"new-plugin") return CmdNewPlugin(args);
     if (cmd == L"placement-proof") return CmdPlacementProof(args);

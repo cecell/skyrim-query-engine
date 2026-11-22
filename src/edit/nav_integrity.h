@@ -77,6 +77,10 @@ class TriGrid {
 public:
     // skipFlag20: leave out triangles with flag 0x20 (the game's grid does not hold them).
     explicit TriGrid(const Nav& n, bool skipFlag20 = false);
+    // Only the triangles in `subset` (indices into n.tris).
+    TriGrid(const Nav& n, const std::vector<uint32_t>& subset, bool skipFlag20 = false);
+    // The triangles whose grid cells touch the box, each once (not yet tested), appended ascending.
+    void NearBox(double x0, double y0, double x1, double y1, std::vector<uint32_t>* out) const;
     // The triangles whose shadow box touches the point's grid cell (not yet tested), appended.
     void Near(double x, double y, std::vector<uint32_t>* out) const;
     // The first triangle whose shadow holds the point; -1 when none.
@@ -85,6 +89,7 @@ public:
 
 private:
     const Nav& n_;
+    void Add(uint32_t t, bool skipFlag20);
     std::unordered_map<int64_t, std::vector<uint32_t>> cells_;
     static int64_t Key(int64_t cx, int64_t cy) { return (cx << 32) ^ (cy & 0xFFFFFFFF); }
 };

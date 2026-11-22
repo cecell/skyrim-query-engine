@@ -418,7 +418,7 @@ void NavWorld::CheckNavs(size_t idx, const Options& opt, std::vector<Finding>* o
         // Against the other navmeshes of the cell.
         const bool between = opt.Want(navint::kCoincidentTight) || opt.Want(navint::kCoincidentLoose) || opt.Want(navint::kCollinearOverlap);
         const bool overlap = opt.Want("C-NAVM-035");
-        if ((between || overlap) && !sn.cellKey.empty()) {
+        if ((between || overlap) && !sn.cellKey.empty() && sn.cellKey != "skyrim.esm:000025") {  // the generation scratch cell holds hundreds of unrelated navmeshes
             for (const std::string& ok : NavsOfCell(sn.cellKey)) {
                 if (ok == sn.key) continue;
                 const NavRef* oref = Ref(ok);

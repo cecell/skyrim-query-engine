@@ -210,22 +210,42 @@ int64_t CellOf(double v) { return static_cast<int64_t>(std::floor(v / kGridCell)
 }  // namespace
 
 TriGrid::TriGrid(const Nav& n, bool skipFlag20) : n_(n) {
-    for (size_t t = 0; t < n.tris.size(); ++t) {
-        if (!UsableTri(n, t) || (skipFlag20 && (n.tris[t].word & 0x20))) continue;
-        const Tri& tr = n.tris[t];
-        double lox = 1e300, hix = -1e300, loy = 1e300, hiy = -1e300;
-        bool fin = true;
-        for (int k = 0; k < 3; ++k) {
-            const V3& v = n.verts[tr.v[k]];
-            fin = fin && std::isfinite(v.x) && std::isfinite(v.y);
-            lox = std::min<double>(lox, v.x), hix = std::max<double>(hix, v.x), loy = std::min<double>(loy, v.y), hiy = std::max<double>(hiy, v.y);
-        }
-        if (!fin) continue;
-        const int64_t x0 = CellOf(lox), x1 = CellOf(hix), y0 = CellOf(loy), y1 = CellOf(hiy);
-        if ((x1 - x0 + 1) * (y1 - y0 + 1) > 1000000) continue;  // absurd coordinates
-        for (int64_t cx = x0; cx <= x1; ++cx)
-            for (int64_t cy = y0; cy <= y1; ++cy) cells_[Key(cx, cy)].push_back(static_cast<uint32_t>(t));
+    for (size_t t = 0; t < n.tris.size(); ++t) Add(static_cast<uint32_t>(t), skipFlag20);
+}
+
+TriGrid::TriGrid(const Nav& n, const std::vector<uint32_t>& subset, bool skipFlag20) : n_(n) {
+    for (uint32_t t : subset) Add(t, skipFlag20);
+}
+
+void TriGrid::Add(uint32_t t, bool skipFlag20) {
+    const Nav& n = n_;
+    if (!UsableTri(n, t) || (skipFlag20 && (n.tris[t].word & 0x20))) return;
+    const Tri& tr = n.tris[t];
+    double lox = 1e300, hix = -1e300, loy = 1e300, hiy = -1e300;
+    bool fin = true;
+    for (int k = 0; k < 3; ++k) {
+        const V3& v = n.verts[tr.v[k]];
+        fin = fin && std::isfinite(v.x) && std::isfinite(v.y);
+        lox = std::min<double>(lox, v.x), hix = std::max<double>(hix, v.x), loy = std::min<double>(loy, v.y), hiy = std::max<double>(hiy, v.y);
     }
+    if (!fin) return;
+    const int64_t x0 = CellOf(lox), x1 = CellOf(hix), y0 = CellOf(loy), y1 = CellOf(hiy);
+    if ((x1 - x0 + 1) * (y1 - y0 + 1) > 1000000) return;  // absurd coordinates
+    for (int64_t cx = x0; cx <= x1; ++cx)
+        for (int64_t cy = y0; cy <= y1; ++cy) cells_[Key(cx, cy)].push_back(t);
+}
+
+void TriGrid::NearBox(double x0, double y0, double x1, double y1, std::vector<uint32_t>* out) const {
+    const size_t start = out->size();
+    const int64_t cx0 = CellOf(x0), cx1 = CellOf(x1), cy0 = CellOf(y0), cy1 = CellOf(y1);
+    if ((cx1 - cx0 + 1) * (cy1 - cy0 + 1) > 1000000) return;
+    for (int64_t cx = cx0; cx <= cx1; ++cx)
+        for (int64_t cy = cy0; cy <= cy1; ++cy) {
+            auto it = cells_.find(Key(cx, cy));
+            if (it != cells_.end()) out->insert(out->end(), it->second.begin(), it->second.end());
+        }
+    std::sort(out->begin() + static_cast<std::ptrdiff_t>(start), out->end());
+    out->erase(std::unique(out->begin() + static_cast<std::ptrdiff_t>(start), out->end()), out->end());
 }
 
 void TriGrid::Near(double x, double y, std::vector<uint32_t>* out) const {

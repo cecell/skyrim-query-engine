@@ -195,7 +195,7 @@ void TestNavIntCoincidentEdges() {
     CHECK(Count(Square(), ni::kCoincidentTight) == 0);
 }
 
-void TestNavIntCollinear() {
+void TestNavIntCollisame() {
     Nav n;
     n.verts = {{0, 0, 0}, {100, 0, 0}, {50, 50, 0}, {160, 0, 0}, {60, 0, 0}, {110, -50, 0}};
     n.tris = {T(0, 1, 2), T(3, 4, 5)};  // edge 0 of t0 runs 0..100, edge 0 of t1 runs 160..60 on the same line
@@ -270,6 +270,45 @@ void TestNavIntGeometry() {
     CHECK(g.Find(80, 20) == 0 && g.Find(20, 80) == 1 && g.Find(150, 50) == -1);
 }
 
+void TestNavIntOverlap() {
+    const Nav a = Square();
+    const std::vector<uint32_t> all = {0, 1};
+    auto same = [](double v, double w) { return std::fabs(v - w) < 1e-6 * std::max(1.0, std::fabs(w)); };
+    // The same square ten units higher: all of it overlaps, within 16 and 64 but not within 8.
+    Nav b = Square();
+    for (auto& v : b.verts) v.z = 10;
+    ni::TriGrid gb(b);
+    ni::Exact e = ni::ExactOverlap(a, all, b, gb);
+    CHECK(same(e.planArea, 10000) && same(e.xyArea, 10000));
+    CHECK(same(e.within[0], 0) && same(e.within[1], 0) && same(e.within[2], 0) && same(e.within[3], 10000) && same(e.within[4], 10000));
+    CHECK(same(e.meanGap, 10) && same(e.maxGap, 10));
+    ni::Screen sc = ni::ScreenVertices(a, all, b, gb);
+    CHECK(sc.vertices == 4 && sc.inXY == 4 && sc.within[2] == 0 && sc.within[3] == 4 && sc.within[4] == 4);
+    // A tilted plane: the gap grows from 0 to 20 along x, so within 8 units is the first 40 percent, within 1 the first 5.
+    for (auto& v : b.verts) v.z = v.x * 0.2f;
+    ni::TriGrid gt(b);
+    e = ni::ExactOverlap(a, all, b, gt);
+    CHECK(std::fabs(e.within[0] - 500) < 0.5 && std::fabs(e.within[1] - 1000) < 0.5 && std::fabs(e.within[2] - 4000) < 0.5 && std::fabs(e.within[3] - 8000) < 0.5 && same(e.within[4], 10000));
+    CHECK(std::fabs(e.meanGap - 10) < 0.01 && std::fabs(e.maxGap - 20) < 1e-6);
+    // Shifted by half: half of the area overlaps; apart: none.
+    b = Square();
+    for (auto& v : b.verts) v.x += 50;
+    ni::TriGrid gs(b);
+    e = ni::ExactOverlap(a, all, b, gs);
+    CHECK(same(e.xyArea, 5000) && same(e.within[0], 5000));
+    for (auto& v : b.verts) v.x += 500;
+    ni::TriGrid gf(b);
+    e = ni::ExactOverlap(a, all, b, gf);
+    CHECK(e.xyArea == 0 && ni::ScreenVertices(a, all, b, gf).inXY == 0);
+    // The same points are the same vertex set, in any order of triangles; one point off is not.
+    Nav c = Square();
+    CHECK(ni::SameVertexSet(a, all, c, {1, 0}));
+    c.verts[2].x += 0.5f;
+    CHECK(!ni::SameVertexSet(a, all, c, all));
+    double x0, y0, x1, y1;
+    CHECK(ni::BoxXY(a, all, &x0, &y0, &x1, &y1) && x0 == 0 && y0 == 0 && x1 == 100 && y1 == 100);
+}
+
 void RunNavIntegrityTests() {
     TestNavIntClean();
     TestNavIntDownfacing();
@@ -280,11 +319,12 @@ void RunNavIntegrityTests() {
     TestNavIntLinkTables();
     TestNavIntDuplicateVertices();
     TestNavIntCoincidentEdges();
-    TestNavIntCollinear();
+    TestNavIntCollisame();
     TestNavIntFolded();
     TestNavIntPlanFlat();
     TestNavIntBetween();
     TestNavIntGeometry();
+    TestNavIntOverlap();
 }
 
 }  // namespace navint_tests
