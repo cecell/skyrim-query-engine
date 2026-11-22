@@ -103,6 +103,7 @@ std::shared_ptr<FileScan> ScanFile(const Plugin& p, const std::string& name) {
             if (r.parent) n.cellKey = LowerKey(p.FormKey(r.parent));
             n.deleted = deleted;
             n.stored = r.formId;
+            n.flags = r.flags;
             n.order = navOrder++;
             if (body)
                 WalkSubs(body, size, [&](const char* sig, const uint8_t*, size_t) {

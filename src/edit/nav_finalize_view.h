@@ -32,7 +32,8 @@ struct ScanNav {
     bool deleted = false;
     bool hasNvnm = false;
     uint32_t stored = 0;  // as the plugin stores it
-    uint32_t order = 0;   // among this plugin's navmeshes
+    uint32_t order = 0;   // among this plugins navmeshes
+    uint32_t flags = 0;   // the record flags
 };
 
 struct ScanDoor {

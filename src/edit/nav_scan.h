@@ -93,6 +93,7 @@ struct Options {
     bool Want(const char* id) const { return !enabled || enabled(id); }
     // Overlap: report a navmesh whose centroids lie in another's triangles from this share on (0 and above: every one).
     double overlapShare = 0.0;
+    bool simulateSaveFlip = false;  // judge the links of the mesh as a Creation Kit save leaves it after turning clockwise triangles over (downfacing findings are the original's)
     bool keepMirrors = false;  // keep a finding that repeats another seen from the other triangle (a log prints both)
 };
 

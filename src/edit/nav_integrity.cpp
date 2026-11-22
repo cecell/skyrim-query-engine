@@ -524,6 +524,26 @@ void CheckMesh(const Nav& n, std::vector<Issue>* out) {
     sink.Finish();
 }
 
+std::vector<uint32_t> FlipDownfacing(Nav* n) {
+    std::vector<uint32_t> out;
+    for (size_t t = 0; t < n->tris.size(); ++t) {
+        if (!UsableTri(*n, t)) continue;
+        Tri& tr = n->tris[t];
+        const V3 &p0 = n->verts[tr.v[0]], &p1 = n->verts[tr.v[1]], &p2 = n->verts[tr.v[2]];
+        const float ax = p1.x - p0.x, ay = p1.y - p0.y, az = p1.z - p0.z;
+        const float bx = p2.x - p0.x, by = p2.y - p0.y, bz = p2.z - p0.z;
+        const float cx = ay * bz - az * by, cy = az * bx - ax * bz, cz = ax * by - ay * bx;
+        const float len = std::sqrt(cx * cx + cy * cy + cz * cz);
+        if (!(len > 1e-6f && cz / len < 0.0f)) continue;
+        std::swap(tr.v[0], tr.v[1]);
+        std::swap(tr.slot[0], tr.slot[1]);
+        const uint32_t b0 = tr.word & 1, b1 = (tr.word >> 1) & 1;
+        tr.word = (tr.word & ~3u) | (b0 << 1) | b1;
+        out.push_back(static_cast<uint32_t>(t));
+    }
+    return out;
+}
+
 void CheckBetween(const Nav& a, const Nav& b, std::vector<Issue>* out) {
     Sink sink{out, {}};
     const std::vector<OpenEdge> ea = OpenEdges(a), eb = OpenEdges(b);

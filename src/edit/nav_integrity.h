@@ -53,6 +53,12 @@ constexpr double kLooseTol = 1.0;   // positions that are almost one point
 // skipped by the geometry checks (the index rules report it). Each pair is reported once, from the lower triangle.
 void CheckMesh(const Nav& n, std::vector<Issue>* out);
 
+// What saving a navmesh in the Creation Kit does to a triangle that winds clockwise: its first two vertices trade places,
+// and so do its first two neighbour slots and the first two link bits (the neighbours' slots are not touched, so the
+// neighbours' links to it then no longer match). Flips every such triangle, in index order; returns their indices.
+// A prediction of the mesh the link tests see on a save, not an edit of data on disk.
+std::vector<uint32_t> FlipDownfacing(Nav* n);
+
 // Open edges of `a` that coincide with open edges of `b` by position (two navmeshes of one cell), reported as
 // coincident (tight or loose) or collinear overlapping. tri is a's triangle and edge, tri2 b's.
 void CheckBetween(const Nav& a, const Nav& b, std::vector<Issue>* out);

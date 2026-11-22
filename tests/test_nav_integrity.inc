@@ -83,6 +83,22 @@ void TestNavIntDownfacing() {
     CHECK(named);
 }
 
+void TestNavIntFlip() {
+    // t1 clockwise (v0 v3 v2) with a link bit on edge 0 and a neighbour on edge 1: flipped, v0 and v1 trade places, and the
+    // first two slots and link bits trade places.
+    Nav n = Square();
+    n.tris[1].v[1] = 3, n.tris[1].v[2] = 2;
+    n.tris[1].slot[0] = 0, n.tris[1].slot[1] = 7, n.tris[1].word = 1;
+    const std::vector<uint32_t> f = ni::FlipDownfacing(&n);
+    CHECK(f.size() == 1 && f[0] == 1);
+    CHECK(n.tris[1].v[0] == 3 && n.tris[1].v[1] == 0 && n.tris[1].v[2] == 2);
+    CHECK(n.tris[1].slot[0] == 7 && n.tris[1].slot[1] == 0 && n.tris[1].word == 2);
+    CHECK(Count(n, ni::kDownfacing) == 0);
+    // Nothing to flip in the clean square.
+    Nav c = Square();
+    CHECK(ni::FlipDownfacing(&c).empty());
+}
+
 void TestNavIntWinding() {
     // t1 wound the other way: the diagonal is run in the same direction by both triangles.
     Nav n = Square();
@@ -312,6 +328,7 @@ void TestNavIntOverlap() {
 void RunNavIntegrityTests() {
     TestNavIntClean();
     TestNavIntDownfacing();
+    TestNavIntFlip();
     TestNavIntWinding();
     TestNavIntShouldBeLinked();
     TestNavIntLinkConsistency();

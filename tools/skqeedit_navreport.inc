@@ -86,7 +86,7 @@ int CmdNavReport(const std::vector<std::wstring>& args) {
 int CmdNavWorld(const std::vector<std::wstring>& args) {
     std::wstring list, csvPath;
     long member = -1;
-    bool all = false, mirrors = false;
+    bool all = false, mirrors = false, flip = false;
     std::set<std::string> only;
     for (size_t i = 0; i < args.size(); ++i) {
         const std::wstring& a = args[i];
@@ -95,6 +95,7 @@ int CmdNavWorld(const std::vector<std::wstring>& args) {
         else if (a == L"--member" && i + 1 < args.size()) member = std::stol(args[++i]);
         else if (a == L"--all") all = true;
         else if (a == L"--mirrors") mirrors = true;
+        else if (a == L"--flip") flip = true;
         else if (a == L"--rule" && i + 1 < args.size()) {
             const std::string v = Narrow(args[++i]);
             size_t p = 0;
@@ -107,7 +108,7 @@ int CmdNavWorld(const std::vector<std::wstring>& args) {
         }
     }
     if (list.empty() || csvPath.empty()) {
-        fprintf(stderr, "usage: skqeedit navmesh-world --plugins <list file> --csv <out.csv> [--member N | --all] [--mirrors] [--rule ID,..]\n");
+        fprintf(stderr, "usage: skqeedit navmesh-world --plugins <list file> --csv <out.csv> [--member N | --all] [--mirrors] [--flip] [--rule ID,..]\n");
         return 2;
     }
     if (!GuardedOutput("navmesh-world --csv", csvPath)) return 2;
@@ -141,6 +142,7 @@ int CmdNavWorld(const std::vector<std::wstring>& args) {
     skqe::edit::navscan::NavWorld world(cache, members);
     skqe::edit::navscan::Options opt;
     opt.keepMirrors = mirrors;
+    opt.simulateSaveFlip = flip;
     opt.enabled = [&](const std::string& id) { return only.empty() || only.count(id) != 0; };
     FILE* csv = nullptr;
     if (_wfopen_s(&csv, csvPath.c_str(), L"wb") != 0 || !csv) {

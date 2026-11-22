@@ -361,6 +361,19 @@ void NavWorld::CheckNavs(size_t idx, const Options& opt, std::vector<Finding>* o
         {
             std::vector<navint::Issue> is;
             navint::CheckMesh(*nav, &is);
+            if (opt.simulateSaveFlip) {
+                Nav flipped = *nav;
+                if (!navint::FlipDownfacing(&flipped).empty()) {
+                    std::vector<navint::Issue> after;
+                    navint::CheckMesh(flipped, &after);
+                    std::vector<navint::Issue> merged;
+                    for (navint::Issue& i : is)
+                        if (std::string(i.rule) == navint::kDownfacing) merged.push_back(std::move(i));
+                    for (navint::Issue& i : after)
+                        if (std::string(i.rule) != navint::kDownfacing) merged.push_back(std::move(i));
+                    is = std::move(merged);
+                }
+            }
             for (const navint::Issue& i : is) {
                 if (!opt.Want(i.rule) || (i.mirror && !opt.keepMirrors)) continue;
                 Finding f = fin(i.rule);
@@ -377,6 +390,9 @@ void NavWorld::CheckNavs(size_t idx, const Options& opt, std::vector<Finding>* o
             std::string myWorld;
             bool myCellKnown = false;
             if (auto c = view_.cells.find(sn.cellKey); c != view_.cells.end()) myCellKnown = true, myWorld = view_.Cell(c->second).worldKey;
+            else if (sn.cellKey.empty()) myCellKnown = true;
+            // A navmesh with flag 0x80000000 (an editor-side deleted mark) is filed under the scratch cell too (observed in the Creation Kit's logs).
+            if (sn.flags & 0x80000000u) myCellKnown = true, myWorld.clear();  // no parent cell in the plugin: the Creation Kit files it under its scratch cell, which has no worldspace
             for (size_t t = 0; t < nav->tris.size(); ++t)
                 for (int e = 0; e < 3; ++e) {
                     const navfin::Tri& tr = nav->tris[t];
