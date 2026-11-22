@@ -263,8 +263,8 @@ entry. Every link test compares vertex indices, never positions.
 | C-NAVM-026 | warning | a portal to a navmesh that is deleted, has no geometry or that no plugin of the world holds |
 | C-NAVM-027 | warning | a portal to a triangle past the target navmesh's triangle count |
 | C-NAVM-028 | warning | a portal to a navmesh in another worldspace (interior cells are all one: no worldspace) |
-| C-NAVM-029 | warning | an info entry that lists a connection to navmesh 0 or to one with no info entry |
-| C-NAVM-030 | warning | an info entry that lists a connection its navmesh has no portal for |
+| C-NAVM-029 | warning | an info entry whose edge list names navmesh 0, a navmesh with no info entry, or one the map leaves out (deleted, no triangles, or flagged 0x08) |
+| C-NAVM-030 | warning | an info entry whose edge list names a navmesh its navmesh has no portal to (the preferred list is not judged) |
 | C-NAVM-031 | warning | a portal to a navmesh in the same or a neighbouring cell that the info entry does not list |
 | C-NAVM-032 | warning | a cell with several info entries of which fewer than all but one carry island bounds ("should be refinalized") |
 | C-NAVM-033 | warning | a door's `XNDP` triangle that has no door link in its navmesh |
@@ -274,7 +274,7 @@ entry. Every link test compares vertex indices, never positions.
 | C-NAVM-037 | warning | two edges of one triangle that name the same neighbour |
 | C-NAVM-038 | error | a door link whose triangle is past the triangle count |
 | C-NAVM-039 | warning | the info entry's door list and the navmesh's door links differ |
-| C-NAVM-040 | warning | an info entry whose navmesh is missing, deleted or has no geometry |
+| C-NAVM-040 | warning | an info entry whose navmesh is missing, deleted, has no geometry or no triangles (nothing else is judged about it) |
 | C-NAVM-041 | info | a door link's triangle without the door flag 0x400 |
 | C-NAVM-042 | info | two open edges (no neighbour, no link) whose ends are within 0.01 units, with different vertex indices: one edge drawn twice |
 | C-NAVM-043 | info | the same within 1 unit (and not within 0.01) |

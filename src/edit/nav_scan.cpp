@@ -528,6 +528,10 @@ void NavWorld::BuildInfoCells() {
         }
         NavCache::Loaded* f = InfoFile(key);
         const Nvmi* e = f ? cache_.NvmiOf(f, w.sub) : nullptr;
+        if (e && (e->flags & 0x08)) {  // flagged as having no triangles: left out of the map
+            dropped_.insert(key);
+            continue;
+        }
         if (e) infosOfCell_[InfoCellKey(*e)].push_back(key);
     }
 }
@@ -555,6 +559,7 @@ void NavWorld::CheckInfos(size_t idx, const Options& opt, std::vector<Finding>* 
         }
     }
     std::set<std::string> boundsCells;
+    BuildInfoCells();
     for (const navfin::ScanNvmi& se : me->scan->nvmi) {
         const Nvmi* e = cache_.NvmiOf(me, se.sub);
         if (!e) continue;
@@ -577,12 +582,21 @@ void NavWorld::CheckInfos(size_t idx, const Options& opt, std::vector<Finding>* 
             continue;
         }
         const Nav* nav = NavOf(key);
+        if (nav && nav->tris.empty()) {  // no triangles: the Creation Kit drops the entry when it saves, and judges nothing about it
+            if (opt.Want("C-NAVM-040")) {
+                Finding f = fin("C-NAVM-040");
+                f.what = "the info entry's navmesh has no triangles";
+                out->push_back(std::move(f));
+            }
+            continue;
+        }
         std::set<Handle> listed;
-        for (const auto* list : {&e->edge, &e->prefEdge}) {
-            for (Handle id : *list) {
+        for (int which = 0; which < 2; ++which) {
+            for (Handle id : which == 0 ? e->edge : e->prefEdge) {
                 listed.insert(id);
+                if (which == 1) continue;  // only the edge list is judged: the preferred list may name connections no edge of the navmesh has
                 const std::string idKey = id ? cache_.Text(id) : std::string();
-                if (!id || !view_.nvmi.count(idKey)) {
+                if (!id || !view_.nvmi.count(idKey) || dropped_.count(idKey)) {
                     if (opt.Want("C-NAVM-029")) {
                         Finding f = fin("C-NAVM-029");
                         f.other = id ? cache_.Proper(idKey) : "0";

@@ -99,7 +99,20 @@ void TestScanInfoMap() {
     p.moreInC.push_back({0x802, farMesh});
     p.nc.edge = {0x801, 0x802};
     CHECK(Rule(p.File(), "C-NAVM-030") == 1);
+    // Only the edge list is judged: a preferred connection with no portal is not a finding.
+    p.nc.edge = {0x801};
+    p.nc.pref = {0x802};
+    CHECK(Rule(p.File(), "C-NAVM-030") == 0);
+    // An entry flagged as having no triangles is left out of the map: a connection to it names no navmesh.
+    p = Pair();
+    p.moreInC.push_back({0x802, farMesh});
+    p.moreNvmi.push_back(Nvmi(NviSpec{0x802, 0x08}, farMesh));
+    p.nc.edge = {0x801, 0x802};
+    CHECK(Rule(p.File(), "C-NAVM-029") == 1);
+    p.moreNvmi.back() = Nvmi(NviSpec{0x802}, farMesh);
+    CHECK(Rule(p.File(), "C-NAVM-029") == 0);
     // A portal the info entry does not list (the cells are neighbours).
+    p = Pair();
     p = Pair();
     p.nc.edge = {};
     CHECK(Rule(p.File(), "C-NAVM-031") == 1);
@@ -132,6 +145,12 @@ void TestScanInfoMap() {
     p = Pair();
     p.moreNvmi.push_back(Nvmi(NviSpec{0x00000900}, p.e));
     CHECK(Rule(p.File(), "C-NAVM-040") == 1);
+    // An info entry whose navmesh has no triangles is dropped by the Creation Kit: reported once, nothing else judged.
+    p = Pair();
+    p.c.tris.clear(), p.c.verts.clear(), p.c.links.clear(), p.c.cells = {}, p.c.divisor = 0;
+    p.nc.doors = {{3834344435u, 0x00000A00}};
+    p.nc.edge = {};
+    CHECK(Rule(p.File(), "C-NAVM-040") == 1 && Rule(p.File(), "C-NAVM-039") == 0 && Rule(p.File(), "C-NAVM-031") == 0);
     // Two navmeshes in a cell, neither with bounds: the cell should be refinalized. One with bounds is enough.
     p = Pair();
     p.moreInC.push_back({0x802, CMesh()});
