@@ -148,6 +148,10 @@ struct Profiler::Impl {
 
     // The file a master name stands for: the plugin's own folder first, then the data folders.
     bool Locate(const std::string& rawName, const std::wstring& ownDir, std::wstring* path, std::string* note) {
+        if (rawName.find_first_of("\\/:") != std::string::npos || rawName.find("..") != std::string::npos) {
+            *note += (note->empty() ? "" : "; ") + std::string("master name with a path: not looked for");
+            return false;
+        }
         const std::wstring w = Widen1252(rawName);
         std::vector<std::wstring> cands;
         std::set<std::wstring> seen;
@@ -165,7 +169,8 @@ struct Profiler::Impl {
         for (size_t i = 1; i < cands.size(); ++i) {
             std::error_code ec;
             const std::wstring key = LowerW(cands[0]) + L"|" + LowerW(cands[i]) + L"|" + std::to_wstring(fs::file_size(cands[0], ec)) + L"|" +
-                                     std::to_wstring(fs::file_size(cands[i], ec)) + L"|" + std::to_wstring(fs::last_write_time(cands[i], ec).time_since_epoch().count());
+                                     std::to_wstring(fs::file_size(cands[i], ec)) + L"|" + std::to_wstring(fs::last_write_time(cands[0], ec).time_since_epoch().count()) + L"|" +
+                                     std::to_wstring(fs::last_write_time(cands[i], ec).time_since_epoch().count());
             auto it = sameCache.find(key);
             if (it == sameCache.end()) it = sameCache.emplace(key, SameBytes(cands[0], cands[i])).first;
             if (!it->second) {
@@ -353,37 +358,68 @@ bool Profiler::Run(const std::wstring& path, Profile* out, std::string* error) {
             continue;
         }
         ++tr.overrides, ++out->overrides;
-        ++ownerCounts[idx];
         if (deleted) continue;  // nothing to compare
-        // The winning copy among the masters.
+        // The winning copy among the masters: the last one in load order. A master that is missing, and loads after the
+        // copy found (or where no copy was found), may have supplied the copy: then the base is unknown, not guessed.
         const Plugin* bp = nullptr;
         const Record* br = nullptr;
-        bool ownerMissing = !mp[idx];
+        size_t foundAt = 0;
+        bool missingLater = false, anyMissing = false;
         for (size_t oi = M; oi-- > 0;) {
             const size_t j = byLoad[oi];
-            if (I.opt.baseDefining && j != idx) continue;
-            if (!mp[j] || idxIn[j][idx] < 0) continue;
-            const Record* c = mp[j]->Find((static_cast<uint32_t>(idxIn[j][idx]) << 24) | (r.formId & 0xFFFFFF));
-            if (c) {
-                bp = mp[j].get(), br = c;
-                break;
-            }
-        }
-        if (!br) {
-            if (!ownerMissing) {
-                // The owner master is here and has no such record: the plugin adds it under that master's index.
-                ++tr.injected, ++out->injected;
-                if (RefTypes().count(r.type) && r.parent) {
-                    ++out->newRefs;
-                    ++out->newRefTypes[r.type];
-                    ++cells[r.parent].refs[r.type];
-                }
+            if (!mp[j]) {
+                if (j != idx) anyMissing = true;
+                if (!br && j != idx) missingLater = true;
                 continue;
             }
-            ++tr.unresolved, ++out->unresolved;
+            if (I.opt.baseDefining && j != idx) continue;
+            if (br || idxIn[j][idx] < 0) continue;
+            if (const Record* c = mp[j]->Find((static_cast<uint32_t>(idxIn[j][idx]) << 24) | (r.formId & 0xFFFFFF))) {
+                bp = mp[j].get(), br = c, foundAt = j;
+            }
+        }
+        auto noteBase = [&](const char* why) {
+            ++tr.baseUnknown, ++out->baseUnknown, ++ownerCounts[idx];
+            if (out->unresolvedSamples.size() < 5) out->unresolvedSamples.push_back(P.FormKey(r.formId) + " [" + r.type + "] " + why);
+        };
+        if (!mp[idx]) {
+            ++tr.unresolved, ++out->unresolved, ++ownerCounts[idx];
             if (out->unresolvedSamples.size() < 5) out->unresolvedSamples.push_back(P.FormKey(r.formId) + " [" + r.type + "] its master was not found");
             continue;
         }
+        if (!br) {
+            // The owner master is here and has no such record. Another master may have it (or a missing one may): the base
+            // is unknown. Only when every master is here and none has it does the plugin add the record under that master's index.
+            bool other = false;
+            if (I.opt.baseDefining)
+                for (size_t j = 0; j < M && !other; ++j)
+                    other = j != idx && mp[j] && idxIn[j][idx] >= 0 &&
+                            mp[j]->Find((static_cast<uint32_t>(idxIn[j][idx]) << 24) | (r.formId & 0xFFFFFF));
+            if (other) {
+                noteBase("another master than the owner has the record");
+                continue;
+            }
+            if (anyMissing && !I.opt.baseDefining) {
+                noteBase("a master that may have supplied the record is missing");
+                continue;
+            }
+            ++tr.injected, ++out->injected;
+            if (RefTypes().count(r.type) && r.parent) {
+                ++out->newRefs;
+                ++out->newRefTypes[r.type];
+                ++cells[r.parent].refs[r.type];
+            }
+            continue;
+        }
+        if (missingLater && !I.opt.baseDefining) {
+            noteBase("a master that loads after the copy found is missing");
+            continue;
+        }
+        if (!out->masters[foundAt].note.empty()) {
+            noteBase("the master with the copy is ambiguous (two different files)");
+            continue;
+        }
+        ++ownerCounts[idx];
         SigMap so, sb;
         if (!recdiff::Decode(P, r, &so) || !recdiff::Decode(*bp, *br, &sb)) {
             ++tr.unresolved, ++out->unresolved;
@@ -391,7 +427,6 @@ bool Profiler::Run(const std::wstring& path, Profile* out, std::string* error) {
             continue;
         }
         std::vector<std::string> changed = recdiff::ChangedFields(so, sb, &stats);
-        if (((r.flags ^ br->flags) & ~0x00040000u) != 0) changed.insert(changed.begin(), "<flags>");
         ++resolvedOf[r.type];
         const std::string sig = changed.empty() ? "(identical)" : Join(changed, "|");
         ++sigCounts[r.type][sig];
@@ -400,7 +435,7 @@ bool Profiler::Run(const std::wstring& path, Profile* out, std::string* error) {
         if (I.opt.tags && !changed.empty()) {
             size_t n = 0;
             for (const auto& c : changed) {
-                if (c != "<flags>" && I.opt.tags->Covers(r.type, c)) continue;
+                if (I.opt.tags->Covers(r.type, c)) continue;
                 ++n;
                 UncoveredRow& u = uncov[{r.type, c}];
                 if (u.records++ == 0) {
@@ -448,6 +483,7 @@ bool Profiler::Run(const std::wstring& path, Profile* out, std::string* error) {
         }
     }
     out->unknownText = stats.unknownText;
+    out->analyzerCompat = I.opt.tags && I.opt.tags->analyzerCompat();
 
     // Owners.
     for (size_t i = 0; i < M; ++i) {
@@ -509,7 +545,7 @@ bool Profiler::Run(const std::wstring& path, Profile* out, std::string* error) {
             if (I.opt.tags && s.first != "(identical)") {
                 std::vector<std::string> un;
                 for (const auto& f : recdiff::Split(s.first, '|'))
-                    if (f == "<flags>" || !I.opt.tags->Covers(e.first, f)) un.push_back(f);
+                    if (!I.opt.tags->Covers(e.first, f)) un.push_back(f);
                 sr.uncovered = Join(un, "|");
                 sr.allUncovered = un.size() == recdiff::Split(s.first, '|').size();
             }
@@ -571,9 +607,18 @@ bool In(const std::string& t, std::initializer_list<const char*> l) {
     return false;
 }
 
+// Fields that hold names, descriptions and other text, by record type (Names, Text and the cell and race name rows of the tag table).
+bool IsTextField(const std::string& type, const std::string& sig) {
+    if (sig == "FULL" || sig == "DESC") return true;
+    static const std::set<std::pair<std::string, std::string>> k = {
+        {"ACTI", "RNAM"}, {"FLOR", "RNAM"}, {"AMMO", "ONAM"}, {"ASTP", "FCHT"}, {"ASTP", "FPRT"}, {"ASTP", "MCHT"}, {"ASTP", "MPRT"},
+        {"AVIF", "ANAM"}, {"BOOK", "CNAM"}, {"MGEF", "DNAM"}, {"NPC_", "SHRT"}, {"QUST", "NNAM"}, {"WOOP", "TNAM"}};
+    return k.count({type, sig}) != 0;
+}
+
 std::string Family(const std::string& t) {
     if (In(t, {"ARMO", "ARMA", "WEAP", "AMMO", "MISC", "ALCH", "INGR", "BOOK", "SCRL", "KEYM", "SLGM", "APPA", "LIGH", "COBJ"})) return "items";
-    if (In(t, {"NPC_", "RACE", "HDPT", "EYES", "CLAS", "FACT", "OTFT", "CSTY", "LCharacter"})) return "actors";
+    if (In(t, {"NPC_", "RACE", "HDPT", "EYES", "CLAS", "FACT", "OTFT", "CSTY"})) return "actors";
     if (In(t, {"QUST", "DIAL", "INFO", "SCEN", "PACK", "DLBR", "DLVW", "IDLE", "ASTP", "AACT", "SMQN", "SMBN", "SMEN"})) return "quests";
     if (In(t, {"SPEL", "MGEF", "PERK", "ENCH", "SHOU", "WOOP", "AVIF", "EXPL", "PROJ", "HAZD", "IPCT", "IPDS"})) return "magic";
     if (In(t, {"LVLI", "LVLN", "LVSP"})) return "leveled";
@@ -588,8 +633,8 @@ const std::vector<CategoryRule>& CategoryRules() {
     static const std::vector<CategoryRule> r = {
         {"R01", "unreadable", "the plugin could not be read"},
         {"R02", "empty", "no records besides the header"},
-        {"R03", "patch for several mods", "overrides records of two or more non-Bethesda masters, and at least half of its records are overrides"},
-        {"R04", "adds a location", "at least half of the records are new, and new CELL or WRLD records (with new placed references)"},
+        {"R03", "patch for several mods", "overrides records of two or more masters that are not the five base masters (mods and Creation Club plugins), and at least half of its records are overrides"},
+        {"R04", "adds a location", "at least half of the records are new, and some are new CELL or WRLD records"},
         {"R05", "adds actors in existing cells", "at least half new; new placed references but no new cell or world; new NPC_ records"},
         {"R06", "places references in existing cells", "at least half new; new placed references, no new cell or world, no new NPC_"},
         {"R07", "adds items", "at least half new, no placed references; the commonest new type is an item (ARMO, WEAP, MISC, ALCH, BOOK, ...)"},
@@ -657,10 +702,7 @@ void Categorize(const Profile& p, std::string* category, std::string* rule) {
                 if (s.signature == "(identical)") continue;
                 changed += s.count;
                 bool all = true;
-                for (const auto& f : recdiff::Split(s.signature, '|')) {
-                    const std::string sig = f.substr(0, 4);
-                    if (!(sig == "FULL" || sig == "DESC" || sig == "SHRT" || sig == "RNAM" || sig == "NNAM" || sig == "CNAM" || sig == "ONAM" || sig == "ITXT" || sig == "NAM1" || sig == "<fla")) all = false;
-                }
+                for (const auto& f : recdiff::Split(s.signature, '|')) all = all && IsTextField(t.type, f.substr(0, 4));
                 if (all) textual += s.count;
             }
         }
@@ -679,7 +721,15 @@ std::string BashTagsCsvHeader() { return "\"Plugin\",\"Bash Tags\"\r\n"; }
 std::string BashTagsCsvRow(const Profile& p) {
     if (p.tags.empty()) return {};
     std::string tags;
-    for (const auto& t : p.tags) tags += (tags.empty() ? "" : ", ") + t.tag;
+    std::vector<std::string> kept;
+    for (const auto& t : p.tags) {
+        bool sub = false;
+        if (p.analyzerCompat)
+            for (const auto& k : kept) sub = sub || k.find(t.tag) != std::string::npos;
+        if (!sub) kept.push_back(t.tag);
+    }
+    for (const auto& t : kept) tags += (tags.empty() ? "" : ", ") + t;
+    if (tags.empty()) return {};
     return "\"" + p.name + "\",\"" + tags + "\"\r\n";
 }
 
@@ -722,6 +772,7 @@ Value ToJson(const Profile& p) {
     rec.Set("identical_by_diff", cnt(p.unchanged));
     rec.Set("itm", p.itmKnown ? cnt(p.itm) : Value());
     rec.Set("unresolved_overrides", cnt(p.unresolved));
+    rec.Set("base_unknown_overrides", cnt(p.baseUnknown));
     rec.Set("bad_owner_index", cnt(p.badOwnerIndex));
     o.Set("records", std::move(rec));
     Value refs = Value::Map();
@@ -769,6 +820,7 @@ Value ToJson(const Profile& p) {
         x.Set("changed", cnt(t.changed));
         x.Set("itm", p.itmKnown ? cnt(t.itm) : Value());
         x.Set("unresolved", cnt(t.unresolved));
+        x.Set("base_unknown", cnt(t.baseUnknown));
         if (t.changed) {
             x.Set("top_signature", Value::Str(t.topSignature));
             x.Set("top_share", num(t.topShare));
@@ -903,12 +955,12 @@ TableWriter::TableWriter(const std::wstring& dir, const std::string& suffix) : i
     };
     open(impl_->plugins, L"plugins",
          "plugin,path,size,esm,esl,localized,error,masters,masters_bethesda,masters_cc,masters_mod,masters_missing,masters_ambiguous,"
-         "records,new_records,override_records,new_pct,override_pct,only_overrides,injected,deleted,identical_by_diff,itm,itm_known,unresolved,"
+         "records,new_records,override_records,new_pct,override_pct,only_overrides,injected,deleted,identical_by_diff,itm,itm_known,unresolved,base_unknown,"
          "bad_owner_index,new_refs,new_ref_cells,new_ref_interior_cells,new_ref_worlds,new_ref_types,top_type,top_type_share,dominant50,"
          "dominant75,dominant90,owner_mods,patch_like,tags,focused75_types,focused90_types,unknown_text,changed_overrides,overrides_with_uncovered,"
          "pct_overrides_with_uncovered,overrides_all_uncovered,pct_overrides_all_uncovered,category,category_rule,seconds");
     open(impl_->types, L"types",
-         "plugin,path,type,total,new,override,injected,resolved,deleted,identical_by_diff,changed,itm,unresolved,top_signature,top_share,cover75_sigs,"
+         "plugin,path,type,total,new,override,injected,resolved,deleted,identical_by_diff,changed,itm,unresolved,base_unknown,top_signature,top_share,cover75_sigs,"
          "cover75_fields,cover90_sigs,cover90_fields,focused75,focused90,with_uncovered,all_uncovered");
     open(impl_->sigs, L"signatures", "plugin,path,type,signature,count,fields,share_of_overrides,tags,uncovered_fields,all_uncovered");
     open(impl_->masters, L"masters", "plugin,path,order,master,kind,found,master_path,overridden,note");
@@ -924,6 +976,7 @@ const std::string& TableWriter::error() const { return impl_->error; }
 
 void TableWriter::Add(const Profile& p, const Options& opt) {
     Impl& w = *impl_;
+    if (!w.error.empty()) return;  // a table could not be opened
     const std::string path = Narrow(p.path);
     uint32_t kinds[3] = {0, 0, 0};
     for (const auto& m : p.masters) ++kinds[static_cast<int>(m.kind)];
@@ -936,7 +989,7 @@ void TableWriter::Add(const Profile& p, const Options& opt) {
     w.plugins.Row({p.name, path, N(p.size), B(p.esm), B(p.esl), B(p.localized), p.error, N(p.masters.size()), N(kinds[0]), N(kinds[1]),
                    N(kinds[2]), N(p.mastersMissing), N(p.mastersAmbiguous), N(p.records), N(p.added), N(p.overrides), Num(nn),
                    Num(oo), B(p.added + p.injected == 0 && p.records > 0), N(p.injected), N(p.deleted), N(p.unchanged), p.itmKnown ? N(p.itm) : "", B(p.itmKnown),
-                   N(p.unresolved), N(p.badOwnerIndex), N(p.newRefs), N(p.newRefCells), N(p.newRefInteriorCells), N(p.newRefWorlds),
+                   N(p.unresolved), N(p.baseUnknown), N(p.badOwnerIndex), N(p.newRefs), N(p.newRefCells), N(p.newRefInteriorCells), N(p.newRefWorlds),
                    Join(nrt, ";"), p.topType, Num(p.topTypeShare), B(p.dominant50), B(p.dominant75), B(p.dominant90), N(p.ownerMods),
                    B(p.patchLike), Join(tagNames, ";"), Join(p.focused75Types, ";"), Join(p.focused90Types, ";"), N(p.unknownText),
                    N(p.changedOverrides), N(p.withUncovered), Num(p.overrides ? 100.0 * p.withUncovered / p.overrides : 0), N(p.allUncovered),
@@ -949,7 +1002,7 @@ void TableWriter::Add(const Profile& p, const Options& opt) {
     }
     for (const auto& t : p.types) {
         w.types.Row({p.name, path, t.type, N(t.total), N(t.added), N(t.overrides), N(t.injected), N(t.resolved), N(t.deleted), N(t.unchanged), N(t.changed),
-                     p.itmKnown ? N(t.itm) : "", N(t.unresolved), t.topSignature, t.changed ? Num(t.topShare) : "", t.changed ? N(t.cover75Sigs) : "",
+                     p.itmKnown ? N(t.itm) : "", N(t.unresolved), N(t.baseUnknown), t.topSignature, t.changed ? Num(t.topShare) : "", t.changed ? N(t.cover75Sigs) : "",
                      t.changed ? N(t.cover75Fields) : "", t.changed ? N(t.cover90Sigs) : "", t.changed ? N(t.cover90Fields) : "",
                      B(t.focused75), B(t.focused90), N(t.withUncovered), N(t.allUncovered)});
         size_t shown = 0;

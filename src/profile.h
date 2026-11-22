@@ -14,7 +14,8 @@
 //
 // The bash tag engine as a library call (linked by skqe and skqeedit): load the tag table once
 // (bashtags::Table::LoadData reads data/bash_tags.csv by the lookup rules of patterns.json), then
-//   Options o; o.dataDirs = {Data}; o.tags = &table; o.itm = false;      // o.evidencePerTag = N for evidence
+//   Options o; o.dataDirs = {Data}; o.tags = &table; o.loadOrder = LoadOrder(...);   // skqe::LoadOrder (db_build.h) for the game's order;
+//   // without it the masters' own list order picks the copy a plugin overrides. o.evidencePerTag = N for evidence; o.itm stays false.
 //   Profiler prof(catalog, o); Profile p; prof.Run(pluginPath, &p, &err);
 //   p.tags: the tags in the order they first fired, each with its record count and evidence (record, field, old -> new).
 // Masters are found by path (own folder, then dataDirs); two different files of one name are reported by
@@ -43,7 +44,8 @@ struct Options {
     std::vector<std::wstring> dataDirs;  // masters are looked for here after the plugin's own folder
     std::wstring cccPath;                // Skyrim.ccc: the Creation Club plugin names (empty: guess from the name)
     const bashtags::Table* tags = nullptr;  // null: no bash tags
-    bool itm = true;                     // count identical-to-master overrides (loads the masters a second time)
+    bool itm = false;                    // count identical-to-master overrides: loads every master a second time, and uses the ITM check's
+                                         // process-wide masters folder (SetItmMastersFolder), so not for several threads at once
     std::wstring itmMastersFolder;       // ITM looks for masters here instead of next to the plugin (empty: next to it)
     // The game's load order (file names, earlier first). The copy a plugin overrides is the last one in this order among its
     // masters (master lists are not always in load order); a master not named here counts as loading first. Empty: the master list's order.
@@ -85,7 +87,8 @@ struct TypeRow {
     uint32_t withUncovered = 0, allUncovered = 0;  // changed overrides with a change no bash tag covers / only such changes
     uint32_t itm = 0;            // overrides identical to master by the ITM rules
     uint32_t injected = 0;       // overrides of a record that its owner master does not have (the plugin adds it under that master's index)
-    uint32_t unresolved = 0;     // overrides whose master copy could not be found (the master is missing, or a record cannot be read)
+    uint32_t baseUnknown = 0;    // overrides whose copy to compare with may be in a missing or ambiguous master: not compared, not tagged
+    uint32_t unresolved = 0;     // overrides whose owner master is missing, or a record that cannot be read
     std::vector<SigRow> sigs;    // changed overrides by signature, most common first
     std::string topSignature;
     double topShare = 0;
@@ -125,7 +128,7 @@ struct Profile {
     bool esm = false, esl = false, localized = false;
     std::vector<MasterRow> masters;
     uint32_t mastersMissing = 0, mastersAmbiguous = 0;
-    uint32_t records = 0, added = 0, overrides = 0, deleted = 0, unchanged = 0, itm = 0, unresolved = 0, injected = 0;
+    uint32_t records = 0, added = 0, overrides = 0, deleted = 0, unchanged = 0, itm = 0, unresolved = 0, injected = 0, baseUnknown = 0;
     uint32_t badOwnerIndex = 0;  // records whose FormID names a master the plugin does not list
     bool itmKnown = false;       // ITM counts could be computed (every master was found)
     std::vector<TypeRow> types;  // by record count, largest first
@@ -149,6 +152,7 @@ struct Profile {
     uint32_t unknownText = 0;  // localized strings that could not be read (left out of the comparison)
     std::vector<std::string> focused75Types, focused90Types;
     std::string category, categoryRule;  // see Categorize
+    bool analyzerCompat = false;         // the tags were computed by a table in analyzer compatibility mode (BashTagsCsvRow drops substring tags)
     double seconds = 0;
 };
 
@@ -162,6 +166,7 @@ struct CategoryRule {
 };
 const std::vector<CategoryRule>& CategoryRules();
 
+// One Profiler per thread (its master cache is not shared safely); the pattern catalog and a bashtags::Table may be shared.
 class Profiler {
 public:
     Profiler(const PatternCatalog& catalog, Options opt);
@@ -179,7 +184,7 @@ private:
 // BashTags.csv layout: header "Plugin","Bash Tags" and one row per plugin that has tags, CRLF line ends, tags in the order
 // they first fired joined by ", ". The row is empty for a plugin with no tags.
 std::string BashTagsCsvHeader();
-std::string BashTagsCsvRow(const Profile& p);
+std::string BashTagsCsvRow(const Profile& p);  // with Profile::analyzerCompat a tag that is a substring of an earlier tag is left out (the analyzer's writer rule)
 
 // One JSON object for a profile.
 Value ToJson(const Profile& p);

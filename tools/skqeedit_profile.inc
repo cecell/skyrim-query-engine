@@ -76,7 +76,7 @@ void PrintProfileText(const skqe::profile::Profile& p, bool tagsKnown) {
 int CmdProfile(const std::vector<std::wstring>& args) {
     std::vector<std::wstring> files, dirs;
     std::wstring out, tagsCsv, loadOrder, tagsFile, itmMasters, ccc, shardText;
-    bool json = false, csv = false, noItm = false, noTags = false, orderedLists = false;
+    bool json = false, csv = false, noItm = false, noTags = false, orderedLists = false, compat = false;
     int shard = 0, shards = 1;
     skqe::profile::Options opt;
     for (size_t i = 0; i < args.size(); ++i) {
@@ -106,6 +106,7 @@ int CmdProfile(const std::vector<std::wstring>& args) {
         } else if (a == L"--json") json = true;
         else if (a == L"--csv") csv = true;
         else if (a == L"--no-itm") noItm = true;
+        else if (a == L"--tags-compat" && more) compat = args[++i] == L"analyzer";
         else if (a == L"--tag-lists" && more) orderedLists = args[++i] == L"ordered";
         else if (a == L"--base-copy" && more) opt.baseDefining = args[++i] == L"defining";
         else if (a == L"--no-tags") noTags = true;
@@ -139,7 +140,7 @@ int CmdProfile(const std::vector<std::wstring>& args) {
     }
     if (files.empty()) {
         fprintf(stderr, "usage: skqeedit profile <plugin|folder>... [--list file] [--data <folder>]... [--load-order plugins.txt] [--json|--csv] [--out <folder>]\n"
-                        "                        [--bash-tags-csv <file>] [--shard i/n] [--tag-lists ordered|unordered] [--base-copy winning|defining] [--no-itm] [--no-tags] [--tags <csv>] [--itm-masters <folder>] [--evidence N] [--ccc <file>]\n");
+                        "                        [--bash-tags-csv <file>] [--shard i/n] [--tag-lists ordered|unordered] [--tags-compat analyzer] [--base-copy winning|defining] [--no-itm] [--no-tags] [--tags <csv>] [--itm-masters <folder>] [--evidence N] [--ccc <file>]\n");
         return 2;
     }
     if (!GuardedOutput("profile --out", out) || !GuardedOutput("profile --bash-tags-csv", tagsCsv)) return 2;
@@ -162,6 +163,7 @@ int CmdProfile(const std::vector<std::wstring>& args) {
             return 2;
         }
         table.SetUnorderedLists(!orderedLists);
+        if (compat) table.ApplyAnalyzerCompat();
         opt.tags = &table;
     }
     opt.dataDirs = dirs;

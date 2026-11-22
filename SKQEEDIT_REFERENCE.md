@@ -328,7 +328,7 @@ counting only the records the plugin holds itself:
 
 ## Mod profile and bash tags: `profile`
 
-`skqeedit profile <plugin|folder>... [--list file] [--data <folder>]... [--load-order plugins.txt] [--json | --csv] [--out <folder>] [--bash-tags-csv <file>] [--shard i/n] [--tag-lists ordered|unordered] [--base-copy winning|defining] [--no-itm] [--no-tags] [--tags <csv>] [--itm-masters <folder>] [--evidence N] [--ccc <Skyrim.ccc>]`
+`skqeedit profile <plugin|folder>... [--list file] [--data <folder>]... [--load-order plugins.txt] [--json | --csv] [--out <folder>] [--bash-tags-csv <file>] [--shard i/n] [--tag-lists ordered|unordered] [--tags-compat analyzer] [--base-copy winning|defining] [--no-itm] [--no-tags] [--tags <csv>] [--itm-masters <folder>] [--evidence N] [--ccc <Skyrim.ccc>]`
 is read only (it never writes a plugin or a Data folder). Per plugin it answers, from the records:
 
 1. New records (a FormID that names the plugin itself) against overrides, per record type; how many new records are placed references
@@ -352,6 +352,8 @@ Skyrim.ccc, found beside the Data folder or given with `--ccc`; without that fil
 records, how many records of which masters it overrides (`patch_like`: records of two or more non-Bethesda masters), the bash tags and
 a rule-based category (`profile` prints the rules in `CategoryRules()`).
 
+An override whose copy to compare with may be in a master that is missing and loads after the copy found (or may have supplied the record), or in an ambiguous master, is `base unknown`: it is counted (`base_unknown`), listed in `unresolvedSamples`, not compared and never tagged. A master name with a path in it is not looked for.
+
 Masters are looked for in the plugin's own folder, then in the `--data` folders. The same file name found as two different files is
 reported (`mastersAmbiguous`, `masters.csv` note, stderr); the first is used and the other is never swapped in. `--itm-masters` makes
 the ITM check look for masters in that folder instead of next to the plugin. With `--load-order plugins.txt` and `--data`, and no
@@ -365,14 +367,18 @@ on), `masters`, `tags` (records per tag with the percentage of all records and o
 ### Bash tags
 
 `data/bash_tags.csv` (`tag,record,field,flag_bit,mode`), found like `patterns.json` (`SKQE_DATA`, next to the exe, built in), holds
-the rules, derived from the public Wrye Bash tag definitions (Advanced Readme) with skqe's field names (`skqe fields <plugin> <TYPE>`).
+the rules. The table comes from the user's own bash tag configuration (field paths, flag bits and comparison modes, written for an earlier tool),
+translated to skqe's field names (`skqe fields <plugin> <TYPE>`). It is not a copy of Wrye Bash's tag definitions and departs from them in places
+(`Actors.RecordFlags` and `C.RecordFlags` are subrecord flags here, record header flags in Wrye Bash; `SpellStats` has no SPEL rows); a later round rebuilds it from Wrye Bash's documentation and source.
 Modes: `default` (the field differs from the copy it overrides; a missing subrecord against a present one differs), `flag_bits` (only
 bit `flag_bit`, 1 = lowest, of a flags field), `list_add` (an entry the master's list lacks, or one more instance of it),
 `list_delev` (an entry gone or one instance fewer), `list_relev` (entries in both lists whose tuple of members, e.g. item, count,
-level, changed), `equivalent` (`A|B`: two names of one field; whichever is present in each copy is compared). A field is `SIG`,
+level, changed), `equivalent` (`A|B`: two names of one field; whichever is present in each copy is compared); `flag_count` (only with `--tags-compat analyzer`). A field `<flags>` is the record header flags (compression bit left out). A field is `SIG`,
 `SIG.member`, `SIG[1]` (positional), `A+B` (subrecords compared as one block) or, for `list_relev`, `SIG.a,SIG.b` (the tuple; the
-first member names the entry). Lists (keywords, factions, regions, spells, packages ...) compare as sets unless `--tag-lists ordered`. Only overrides are tagged; new and deleted records never are. A record counts for a tag when at least
+first member names the entry). Lists that are sets (`KWDA`, `SNAM`, `SPLO`, `PKID`, `XCLR`, `INAM`, `PRKR`, the package override lists) compare in any order unless `--tag-lists ordered`; positional lists (`OBND`, destructible stages, `DALC`, objectives) always by position. Floats compare within a relative 1e-6 and a value below 1e-30 is 0. Only overrides are tagged; new and deleted records never are. A record counts for a tag when at least
 one of its changes falls under it. Tags are listed in the order they first fired in the plugin.
+
+`--tags-compat analyzer` reproduces the user's earlier analyzer where it differs from the documentation: it never gives EffectStats, Outfits.*, NPC.Perks.*, Relations.* and SpellStats; it compares how many subrecord flags are set for Actors.RecordFlags (ACBS flags) and C.RecordFlags (CELL DATA flags) where the table compares the whole value, and treats BODT and BOD2 as two fields; and with `--bash-tags-csv` it leaves out a tag that is a substring of an earlier tag.
 
 `--bash-tags-csv <file>` writes `"Plugin","Bash Tags"` rows (CRLF, tags joined by `, `, plugins with no tag left out).
 
@@ -380,8 +386,9 @@ Changes no tag covers: a changed path is covered when some rule of the record ty
 below it, or the whole subrecord. `plugins.csv` gives, per plugin, the overrides with at least one uncovered change and those whose
 changes are all uncovered; `uncovered.csv` gives each (type, field) with its record count and an example (record, old, new).
 
-Library (linked by skqe and skqeedit, `src/profile.h`): load the table once with `bashtags::Table::LoadData` (or `LoadFile`), then
-`Options o; o.dataDirs = {Data}; o.tags = &table; o.itm = false; o.evidencePerTag = N; Profiler(catalog, o).Run(path, &profile, &err)`.
+Library (linked by skqe and skqeedit, `src/profile.h`): load the table once with `bashtags::Table::LoadData` (or `LoadFile`; `ApplyAnalyzerCompat()` for the analyzer's rules), then
+`Options o; o.dataDirs = {Data}; o.tags = &table; o.loadOrder = LoadOrder(...); o.evidencePerTag = N; Profiler(catalog, o).Run(path, &profile, &err)` (`LoadOrder` is `skqe::LoadOrder`, db_build.h:
+without it the masters' list order picks the copy a plugin overrides). `Options::itm` is off by default. One `Profiler` per thread; the catalog and the table may be shared.
 `profile.tags` holds the tags in first-fired order, each with its record count and evidence (record, field, what, old, new);
 `BashTagsCsvHeader()` / `BashTagsCsvRow(profile)` write the BashTags.csv layout; `TakeAmbiguous()` lists masters found as two files.
 

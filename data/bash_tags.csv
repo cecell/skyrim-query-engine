@@ -1,3 +1,7 @@
+# Bash tag rules: tag,record,field,flag_bit,mode (see src/bash_tags.h).
+# Source: the user's own bash tag configuration (field paths, flag bits and comparison modes, written for an earlier tool), translated to skqe field
+# names. It is not a copy of Wrye Bash's tag definitions; where it differs from them (Actors.RecordFlags and C.RecordFlags are subrecord flags here but
+# record header flags in Wrye Bash, SpellStats has no SPEL rows, ...) a later round rebuilds this table from Wrye Bash's documentation and source.
 tag,record,field,flag_bit,mode
 Actors.ACBS,NPC_,ACBS.Magicka Offset,,default
 Actors.ACBS,NPC_,ACBS.Stamina Offset,,default

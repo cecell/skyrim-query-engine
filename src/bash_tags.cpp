@@ -120,13 +120,22 @@ void SortValues(std::vector<Value>* v) {
     std::stable_sort(v->begin(), v->end(), [](const Value& a, const Value& b) { return Dump(a) < Dump(b); });
 }
 
+// Fields that are sets of unrelated entries: order is no change. Positional lists (OBND, destructible stages, DALC, objectives ...) are not.
+bool SetLike(const std::string& field) {
+    static const std::set<std::string> k = {"KWDA", "SNAM", "SPLO", "PKID", "XCLR", "INAM", "PRKR", "SPOR", "OCOR", "GWOR", "ECOR"};
+    for (const auto& a : recdiff::Split(field, '|'))
+        for (const auto& b : recdiff::Split(a, ','))
+            for (const auto& c : recdiff::Split(b, '+'))
+                if (c.size() < 4 || !k.count(c.substr(0, 4))) return false;
+    return true;
+}
+
 }  // namespace
 
 bool Table::Parse(const std::string& csv, std::string* error) {
     rules_.clear();
     byType_.clear();
     tags_.clear();
-    std::set<std::string> tags;
     size_t at = 0, lineNo = 0;
     while (at < csv.size()) {
         size_t e = csv.find('\n', at);
@@ -135,7 +144,7 @@ bool Table::Parse(const std::string& csv, std::string* error) {
         ++lineNo;
         while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
         if (line.empty() || line[0] == '#') continue;
-        if (lineNo == 1 && line.rfind("tag,", 0) == 0) continue;
+        if (line.rfind("tag,", 0) == 0) continue;  // the header line
         auto c = CsvRow(line);
         if (c.size() != 5) {
             *error = "bash_tags.csv line " + std::to_string(lineNo) + ": 5 columns expected";
@@ -151,6 +160,7 @@ bool Table::Parse(const std::string& csv, std::string* error) {
         else if (m == "list_delev") r.mode = Mode::ListDelev;
         else if (m == "list_relev") r.mode = Mode::ListRelev;
         else if (m == "equivalent") r.mode = Mode::Equivalent;
+        else if (m == "flag_count") r.mode = Mode::FlagCount;
         else {
             *error = "bash_tags.csv line " + std::to_string(lineNo) + ": unknown mode " + m;
             return false;
@@ -163,9 +173,19 @@ bool Table::Parse(const std::string& csv, std::string* error) {
             *error = "bash_tags.csv line " + std::to_string(lineNo) + ": tag, 4-letter record and field expected";
             return false;
         }
-        byType_[r.record].push_back(rules_.size());
-        tags.insert(r.tag);
         rules_.push_back(std::move(r));
+    }
+    Index();
+    return !rules_.empty() || (*error = "bash_tags.csv has no rules", false);
+}
+
+void Table::Index() {
+    byType_.clear();
+    cover_.clear();
+    std::set<std::string> tags;
+    for (size_t i = 0; i < rules_.size(); ++i) {
+        byType_[rules_[i].record].push_back(i);
+        tags.insert(rules_[i].tag);
     }
     for (const auto& r : rules_)
         for (const auto& a : recdiff::Split(r.field, '|'))
@@ -176,7 +196,33 @@ bool Table::Parse(const std::string& csv, std::string* error) {
                     cover_[r.record].push_back({c.substr(0, 4), path});
                 }
     tags_.assign(tags.begin(), tags.end());
-    return !rules_.empty() || (*error = "bash_tags.csv has no rules", false);
+}
+
+// The user's earlier analyzer where it differs from the table (see bash_tags.h).
+void Table::ApplyAnalyzerCompat() {
+    static const std::set<std::string> silent = {"EffectStats", "Outfits.Add", "Outfits.Remove", "NPC.Perks.Add", "NPC.Perks.Remove",
+                                                 "NPC.Perks.Change", "Relations.Add", "Relations.Change", "Relations.Remove", "SpellStats"};
+    std::vector<Rule> out;
+    for (const auto& r : rules_) {
+        if (silent.count(r.tag)) continue;
+        if (r.tag == "Actors.RecordFlags" || r.tag == "C.RecordFlags") continue;
+        if (r.tag == "Graphics" && r.mode == Mode::Equivalent) continue;
+        out.push_back(r);
+    }
+    auto add = [&](const char* tag, const char* rec, const char* field, int bit, Mode m) {
+        Rule r;
+        r.tag = tag, r.record = rec, r.field = field, r.bit = bit, r.mode = m;
+        out.push_back(r);
+    };
+    add("Actors.RecordFlags", "NPC_", "ACBS.flags", 0, Mode::FlagCount);
+    add("C.RecordFlags", "CELL", "DATA.flags", 0, Mode::FlagCount);
+    for (const char* rec : {"ARMO", "ARMA"}) {
+        add("Graphics", rec, "BODT.first_person_flags", 0, Mode::Default);
+        add("Graphics", rec, "BOD2.first_person_flags", 0, Mode::Default);
+    }
+    rules_ = std::move(out);
+    compat_ = true;
+    Index();
 }
 
 bool Table::LoadFile(const std::wstring& path, std::string* error) {
@@ -229,7 +275,7 @@ void Evaluate(const Table& table, const std::string& type, const SigMap& over, c
         switch (r.mode) {
             case Mode::Default: {
                 auto o = Pick(over, r.field), b = Pick(base, r.field);
-                if (table.unorderedLists()) {
+                if (table.unorderedLists() && SetLike(r.field)) {
                     SortValues(&o);
                     SortValues(&b);
                 }
@@ -254,6 +300,15 @@ void Evaluate(const Table& table, const std::string& type, const SigMap& over, c
                 if ((o & mask) == (b & mask)) break;
                 ev.what = "bit " + std::to_string(r.bit) + " changed";
                 ev.oldValue = (b & mask) ? "set" : "clear", ev.newValue = (o & mask) ? "set" : "clear";
+                emit(ev);
+                break;
+            }
+            case Mode::FlagCount: {
+                const auto pop = [](uint64_t v) { int n = 0; for (; v; v &= v - 1) ++n; return n; };
+                const int o = pop(FlagsOf(Pick(over, r.field))), b = pop(FlagsOf(Pick(base, r.field)));
+                if (o == b) break;
+                ev.what = "flag count changed";
+                ev.oldValue = std::to_string(b), ev.newValue = std::to_string(o);
                 emit(ev);
                 break;
             }

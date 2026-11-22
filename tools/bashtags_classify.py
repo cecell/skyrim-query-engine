@@ -1,6 +1,6 @@
 """Sorts the disagreements between our bash tags and a reference run into classes.
 
-  python -I tools/bashtags_classify.py --diff diff.csv --evidence evidence.csv --reference-rows BashTagAnalysis.csv [--silent TAG,TAG..]
+  python -I tools/bashtags_classify.py --diff diff.csv --evidence evidence.csv --reference-rows reference_rows.csv [--silent TAG,TAG..]
 
 diff.csv is bashtags_compare.py's --diff (plugin, ours_only, theirs_only); evidence.csv is `skqeedit profile --out`'s;
 --reference-rows is the reference run's per-tag justification rows (any number of files; several --reference-rows allowed).

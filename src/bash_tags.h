@@ -1,7 +1,9 @@
 // Bash tags, computed from the records. A bash tag says that a plugin's changes to some fields should be carried
 // forward when a bashed patch merges the load order ("Names", "Stats", "Delev", "C.Water" ...). The rules live in
-// data/bash_tags.csv, derived from the public Wrye Bash tag definitions (the Advanced Readme): one row per record
-// type and field, with a comparison mode.
+// data/bash_tags.csv: one row per record type and field, with a comparison mode. The table comes from the user's own bash tag
+// configuration (field paths, flag bits, comparison modes, written for an earlier tool), translated to skqe's field names. It is not a
+// copy of Wrye Bash's tag definitions and departs from them in places (the record flag tags, SpellStats ...); a later round rebuilds it
+// from Wrye Bash's documentation and source.
 //
 //   tag,record,field,flag_bit,mode
 //
@@ -17,6 +19,9 @@
 //   list_delev  an entry of the master's list is missing from the override's, or occurs less often
 //   list_relev  entries present in both lists whose tuple of members differs
 //   equivalent  two names of one field: whichever is present in each copy is compared
+//   flag_count  (analyzer compatibility only) how many bits of a flags field are set
+//
+// A field may be "<flags>": the record header flags (compression bit left out).
 //
 // The overridden copy is the winning copy among the plugin's own masters (profile.h). New records and deleted
 // records are never tagged.
@@ -31,7 +36,7 @@
 
 namespace skqe::bashtags {
 
-enum class Mode { Default, FlagBits, ListAdd, ListDelev, ListRelev, Equivalent };
+enum class Mode { Default, FlagBits, ListAdd, ListDelev, ListRelev, Equivalent, FlagCount };
 
 struct Rule {
     std::string tag, record, field;
@@ -62,13 +67,21 @@ public:
     // is the whole subrecord). Positional members ("CNTO[0]") count as the whole subrecord.
     bool Covers(const std::string& type, const std::string& changedPath) const;
     // Default-mode comparison of lists (a list value, repeated subrecords): as sets (the default: the order of keywords, factions, regions ... is no change) or in order.
+    // Lists that are sets (KWDA, SNAM, SPLO, PKID, XCLR, INAM, PRKR ... a fixed list in bash_tags.cpp) compare in any order; positional
+    // lists (OBND, destructible stages, DALC ...) always compare by position.
     void SetUnorderedLists(bool on) { unordered_ = on; }
+    // Rules as the user's earlier analyzer applies them where they differ from the table (tags it never gives, the two record flag tags
+    // compared by how many subrecord flags are set, BODT and BOD2 as two fields). Call after loading.
+    void ApplyAnalyzerCompat();
+    bool analyzerCompat() const { return compat_; }
     bool unorderedLists() const { return unordered_; }
 
 private:
     std::vector<Rule> rules_;
     std::map<std::string, std::vector<size_t>> byType_;
     bool unordered_ = true;
+    bool compat_ = false;
+    void Index();
     std::vector<std::string> tags_;
     std::map<std::string, std::vector<std::pair<std::string, std::string>>> cover_;  // type -> (signature, member path or empty)
 };

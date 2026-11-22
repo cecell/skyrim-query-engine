@@ -1,4 +1,4 @@
-// The mod profile (src/edit/profile.h), the record diff (record_diff.h) and the bash tag rules (bash_tags.h), on hand-built plugins
+// The mod profile (src/profile.h), the record diff (record_diff.h) and the bash tag rules (bash_tags.h), on hand-built plugins
 // and hand-built decoded records.
 
 namespace profile_tests {
@@ -198,7 +198,7 @@ void TestBashTagTable() {
         // A block ("A+B") or alternatives ("A|B") need one known subrecord; a plain field needs its own.
         size_t known = 0;
         for (const auto& p : parts)
-            if (g_catalog.Find(r.record, p.substr(0, 4))) ++known;
+            if (p == rd::kHeaderFlags || g_catalog.Find(r.record, p.substr(0, 4))) ++known;
         if (known == 0 || (parts.size() == 1 && known != 1)) {
             ++bad;
             printf("  bash_tags.csv: %s has no %s\n", r.record.c_str(), r.field.c_str());
@@ -324,7 +324,6 @@ void TestProfilePlugin() {
     WriteBytes(g_profDir / L"M1.esm", M1Bytes());
     WriteBytes(g_profDir / L"M2.esm", M2Bytes());
     WriteBytes(g_profDir / L"P.esp", PBytes());
-    if (const wchar_t* keep = _wgetenv(L"SKQE_KEEP")) std::filesystem::copy(g_profDir, keep, std::filesystem::copy_options::recursive | std::filesystem::copy_options::overwrite_existing);
     Profiler prof(g_catalog, ProfOptions(g_profDir));
     Profile p;
     std::string err;
@@ -365,7 +364,7 @@ void TestProfilePlugin() {
     CHECK(p.unchanged == 2 && p.unresolved == 0);  // the KYWD and the cell
     CHECK(p.itmKnown && p.itm == 1);
     // Owners: records of two mods (M2 is only ever overridden once).
-    CHECK(p.masters[0].overridden == 9 && p.masters[1].overridden == 1 && p.ownerMods == 2 && p.patchLike);
+    CHECK(p.masters[0].overridden == 7 && p.masters[1].overridden == 1 && p.ownerMods == 2 && p.patchLike);
     // Bash tags.
     auto tag = [&](const char* t) -> uint32_t {
         const TagRow* r = TagOf(p, t);
@@ -430,8 +429,8 @@ void TestProfileMasters() {
     std::string err;
     CHECK(prof.Run((dir / L"P.esp").wstring(), &p, &err));
     CHECK(p.mastersMissing == 1 && !p.masters[1].found && !p.itmKnown);
-    CHECK(p.unresolved == 1);  // the override of M2's MISC
-    // The overrides of M1's records are still compared with M1's copy (no M2 to override them).
+    // The override of M2's record is unresolved; the others may have an M2 copy: see TestProfileBaseUnknown.
+    CHECK(p.unresolved == 1 && p.baseUnknown == 8);
     const TypeRow* misc = TypeOf(p, "MISC");
     CHECK(misc && misc->unresolved == 1);
 
@@ -587,6 +586,13 @@ void TestCategories() {
     Profile text = Shape(10, 0, 0, 1, "ARMO");
     text.types[0].sigs = {{"FULL", 6, 1, 0.6}, {"DATA.value", 4, 1, 0.4}};
     CHECK(cat(text) == "R15");
+    // Text is told by (type, field): RNAM is a race on an NPC_, never text there.
+    Profile npcRace = Shape(10, 0, 0, 1, "NPC_");
+    npcRace.types[0].sigs = {{"RNAM", 10, 1, 1.0}};
+    CHECK(cat(npcRace) == "R17");
+    Profile flagsOnly = Shape(10, 0, 0, 1, "ARMO");
+    flagsOnly.types[0].sigs = {{"<flags>", 10, 1, 1.0}};
+    CHECK(cat(flagsOnly) == "R18");
     // Injected records count as new ones.
     Profile inj = Shape(100, 0, 0, 1, "ARMO");
     inj.injected = 60;
@@ -636,9 +642,241 @@ void TestProfileCli() {
     WriteText(TestTemp() / L"profile_plugins.txt", "*M1.esm\n*M2.esm\n*P.esp\n");
     std::string lo = RunSkqeedit(L"profile --load-order " + Q(TestTemp() / L"profile_plugins.txt") + L" --data " + Q(data) + L" --csv --no-itm");
     CHECK(std::count(lo.begin(), lo.end(), '\n') >= 4);
-    // It never writes into a game folder.
-    CHECK(RunSkqeedit(L"profile " + Q(data / L"P.esp") + L" --out C:\\Program Files (x86)\\Steam\\steamapps\\common\\Skyrim Special Edition\\Data\\x").find("refused") == std::string::npos ||
-          true);
+}
+
+
+// --- review round: load order, defining copy, missing masters, real list modes, header flags, floats, positional lists ---
+
+Bytes Perk(uint32_t perk, uint8_t rank) {
+    Bytes b;
+    U32(&b, perk);
+    b.push_back(rank);
+    b.insert(b.end(), 3, 0);
+    return b;
+}
+Bytes Xnam(uint32_t faction, uint32_t modifier, uint32_t reaction) {
+    Bytes b;
+    U32(&b, faction);
+    U32(&b, modifier);
+    U32(&b, reaction);
+    return b;
+}
+Bytes IdList(std::initializer_list<uint32_t> ids) {
+    Bytes b;
+    for (uint32_t i : ids) U32(&b, i);
+    return b;
+}
+Bytes Obnd(std::initializer_list<int16_t> v) {
+    Bytes b;
+    for (int16_t i : v) U16(&b, static_cast<uint16_t>(i));
+    return b;
+}
+Bytes SpitOf(uint32_t cost) {
+    Bytes b;
+    U32(&b, cost);
+    for (int i = 0; i < 8; ++i) U32(&b, 0);
+    return b;
+}
+
+// L0.esm: an NPC with a perk, a faction with a relation, an outfit, a leveled list, a container, a MISC with a float and a MISC with bounds, a spell.
+Bytes L0Bytes() {
+    Bytes npc = Rec("NPC_", 0, 0x800, Join({Sub("EDID", Str("Npc")), Sub("ACBS", AcbsOf(0, 5)), Sub("PRKR", Perk(0x810, 1))}));
+    Bytes fact = Rec("FACT", 0, 0x801, Join({Sub("EDID", Str("Fact")), Sub("XNAM", Xnam(0x811, 0, 0))}));
+    Bytes otft = Rec("OTFT", 0, 0x802, Join({Sub("EDID", Str("Outfit")), Sub("INAM", IdList({0x812}))}));
+    Bytes misc = Join({MiscRec(0x805, "Flt", "Flt", 1, 0.0f),
+                       Rec("MISC", 0, 0x806, Join({Sub("EDID", Str("Box")), Sub("OBND", Obnd({-10, -30, 0, 10, 30, 5})), Sub("FULL", Str("Box"))}))});
+    Bytes spel = Rec("SPEL", 0, 0x807, Join({Sub("EDID", Str("Spell")), Sub("SPIT", SpitOf(10))}));
+    return Join({Tes4Of(1, {}), Top("NPC_", npc), Top("FACT", fact), Top("OTFT", otft), Top("LVLI", LvliRec(0x803, "Loot", {Lvlo(1, 0x812, 1)})),
+                 Top("CONT", ContRec(0x804, "Chest", {Cnto(0x812, 1)})), Top("MISC", misc), Top("SPEL", spel)});
+}
+
+float Denormal() {
+    uint32_t bits = 100;  // about 1.4e-43
+    float f;
+    std::memcpy(&f, &bits, 4);
+    return f;
+}
+
+Bytes QBytes() {
+    Bytes npc = Rec("NPC_", 0x400, 0x00000800,
+                    Join({Sub("EDID", Str("Npc")), Sub("ACBS", AcbsOf(0, 5)), Sub("PRKR", Perk(0x810, 2)), Sub("PRKR", Perk(0x813, 1))}));
+    Bytes fact = Rec("FACT", 0, 0x00000801, Join({Sub("EDID", Str("Fact")), Sub("XNAM", Xnam(0x811, 5, 0))}));
+    Bytes otft = Rec("OTFT", 0, 0x00000802, Join({Sub("EDID", Str("Outfit")), Sub("INAM", IdList({0x812, 0x814}))}));
+    Bytes misc = Join({MiscRec(0x805, "Flt", "Flt", 1, Denormal()),
+                       Rec("MISC", 0, 0x806, Join({Sub("EDID", Str("Box")), Sub("OBND", Obnd({-30, -10, 0, 30, 10, 5})), Sub("FULL", Str("Box"))}))});
+    Bytes spel = Rec("SPEL", 0, 0x807, Join({Sub("EDID", Str("Spell")), Sub("SPIT", SpitOf(99))}));
+    return Join({Tes4Of(0, {"L0.esm"}), Top("NPC_", npc), Top("FACT", fact), Top("OTFT", otft), Top("LVLI", LvliRec(0x803, "Loot", {Lvlo(5, 0x812, 1)})),
+                 Top("CONT", ContRec(0x804, "Chest", {Cnto(0x812, 4)})), Top("MISC", misc), Top("SPEL", spel)});
+}
+
+void TestProfileListModesAndHeaderFlags() {
+    std::error_code ec;
+    auto dir = TestTemp() / L"profile_modes";
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir);
+    WriteBytes(dir / L"L0.esm", L0Bytes());
+    WriteBytes(dir / L"Q.esp", QBytes());
+    std::string err;
+    Profiler prof(g_catalog, ProfOptions(dir));
+    Profile p;
+    CHECK(prof.Run((dir / L"Q.esp").wstring(), &p, &err) && p.unresolved == 0 && p.baseUnknown == 0);
+    auto tag = [&](const Profile& pr, const char* t) -> uint32_t {
+        const TagRow* r = TagOf(pr, t);
+        return r ? r->records : 0;
+    };
+    // Real decoded shapes, one record each.
+    CHECK(tag(p, "NPC.Perks.Add") == 1 && tag(p, "NPC.Perks.Change") == 1 && tag(p, "NPC.Perks.Remove") == 0);
+    CHECK(tag(p, "Relations.Change") == 1 && tag(p, "Relations.Add") == 0 && tag(p, "Relations.Remove") == 0);
+    CHECK(tag(p, "Outfits.Add") == 1 && tag(p, "Outfits.Remove") == 0);
+    CHECK(tag(p, "Relev") == 1 && tag(p, "Delev") == 0);
+    CHECK(tag(p, "Invent.Change") == 1 && tag(p, "Invent.Add") == 0 && tag(p, "Invent.Remove") == 0);
+    // The table's record flag tags look at subrecord flags (the NPC_'s header flag changed, its ACBS did not); SpellStats has SCRL rows only.
+    CHECK(tag(p, "Actors.RecordFlags") == 0 && tag(p, "Actors.ACBS") == 0 && tag(p, "SpellStats") == 0);
+    // A denormal float is no change; permuted bounds are (OBND is positional).
+    const TypeRow* misc = TypeOf(p, "MISC");
+    CHECK(misc && misc->unchanged == 1 && misc->changed == 1 && misc->sigs.size() == 2 && tag(p, "ObjectBounds") == 1 && tag(p, "Stats") == 0);
+
+    // The analyzer's rules: record flags as how many subrecord flags are set, no SPEL row, tags it never gives.
+    bt::Table compat;
+    std::string e2;
+    CHECK(compat.LoadFile(g_testDataDir + L"bash_tags.csv", &e2));
+    compat.ApplyAnalyzerCompat();
+    CHECK(compat.analyzerCompat());
+    Options o = ProfOptions(dir);
+    o.tags = &compat;
+    Profiler cp(g_catalog, o);
+    Profile c;
+    CHECK(cp.Run((dir / L"Q.esp").wstring(), &c, &err) && c.analyzerCompat);
+    CHECK(tag(c, "NPC.Perks.Add") == 0 && tag(c, "Outfits.Add") == 0 && tag(c, "Relations.Change") == 0);
+    CHECK(tag(c, "Actors.RecordFlags") == 0 && tag(c, "Relev") == 1 && tag(c, "Invent.Change") == 1 && tag(c, "ObjectBounds") == 1);
+    // The analyzer's CSV writer drops a tag that is a substring of an earlier tag.
+    Profile w;
+    w.name = "w.esp";
+    TagRow a, b;
+    a.tag = "Actors.Stats", b.tag = "Stats";
+    w.tags = {a, b};
+    CHECK(BashTagsCsvRow(w).find("\"Actors.Stats, Stats\"") != std::string::npos);
+    w.analyzerCompat = true;
+    CHECK(BashTagsCsvRow(w).find("\"Actors.Stats\"") != std::string::npos && BashTagsCsvRow(w).find("Stats, Stats") == std::string::npos &&
+          BashTagsCsvRow(w).find(", Stats") == std::string::npos);
+}
+
+// The copy a plugin overrides: the last master in load order, not in master list order; the defining copy on request.
+void TestProfileLoadOrder() {
+    std::error_code ec;
+    auto dir = TestTemp() / L"profile_order";
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir);
+    auto plug = [&](const wchar_t* name, std::initializer_list<const char*> masters, int32_t value, uint32_t id, const char* full) {
+        WriteBytes(dir / name, Join({Tes4Of(masters.size() ? 0 : 1, masters), Top("MISC", MiscRec(id, "Thing", full, value, 1.0f))}));
+    };
+    plug(L"B0.esm", {}, 1, 0x800, "Thing");
+    plug(L"A.esm", {"B0.esm"}, 2, 0x00000800, "Thing");
+    plug(L"F.esm", {"B0.esm"}, 3, 0x00000800, "Thing");
+    // X lists its masters F then A, but the load order is A then F.
+    plug(L"X.esp", {"B0.esm", "F.esm", "A.esm"}, 3, 0x00000800, "Renamed");
+    std::string err;
+    auto sigOf = [&](Options o) {
+        Profiler prof(g_catalog, o);
+        Profile p;
+        CHECK(prof.Run((dir / L"X.esp").wstring(), &p, &err));
+        const TypeRow* t = TypeOf(p, "MISC");
+        return t && t->sigs.size() == 1 ? t->sigs[0].signature : std::string("?");
+    };
+    Options plain = ProfOptions(dir);
+    CHECK(sigOf(plain) == "DATA.value|FULL");  // master list order: A is last (value 2)
+    Options ordered = ProfOptions(dir);
+    ordered.loadOrder = {"Skyrim.esm", "B0.esm", "A.esm", "F.esm", "X.esp"};
+    CHECK(sigOf(ordered) == "FULL");           // load order: F is last (value 3)
+    Options reversed = ProfOptions(dir);
+    reversed.loadOrder = {"B0.esm", "F.esm", "A.esm", "X.esp"};
+    CHECK(sigOf(reversed) == "DATA.value|FULL");
+    Options defining = ordered;
+    defining.baseDefining = true;
+    CHECK(sigOf(defining) == "DATA.value|FULL");  // B0's own copy (value 1)
+    // A master the load order does not name counts as loading first.
+    Options partial = ProfOptions(dir);
+    partial.loadOrder = {"A.esm"};
+    CHECK(sigOf(partial) == "DATA.value|FULL");  // A last (value 2)
+}
+
+// A missing master that loads after the copy found, or may have supplied it, makes the base unknown: not compared, not tagged.
+void TestProfileBaseUnknown() {
+    std::error_code ec;
+    auto dir = TestTemp() / L"profile_unknown";
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir);
+    WriteBytes(dir / L"M1.esm", M1Bytes());  // M2.esm is missing
+    WriteBytes(dir / L"P.esp", PBytes());
+    Profiler prof(g_catalog, ProfOptions(dir));
+    Profile p;
+    std::string err;
+    CHECK(prof.Run((dir / L"P.esp").wstring(), &p, &err));
+    CHECK(p.mastersMissing == 1);
+    // M2's own record: owner missing, unresolved. Every other non-deleted override of M1's records may have an M2 copy: base unknown.
+    CHECK(p.unresolved == 1 && p.baseUnknown == 8 && p.injected == 0);
+    const TypeRow* misc = TypeOf(p, "MISC");
+    CHECK(misc && misc->unresolved == 1 && misc->baseUnknown == 3 && misc->resolved == 0 && misc->sigs.empty());
+    CHECK(p.tags.empty() && p.unchanged == 0 && !p.unresolvedSamples.empty());
+    // Only the missing master's position matters: with the load order putting it before M1 nothing is unknown.
+    Options o = ProfOptions(dir);
+    o.loadOrder = {"M2.esm", "M1.esm", "P.esp"};
+    Profiler early(g_catalog, o);
+    Profile q;
+    CHECK(early.Run((dir / L"P.esp").wstring(), &q, &err) && q.baseUnknown == 1 && q.unresolved == 1 && q.injected == 0);  // only the record M1 lacks may be M2's
+    CHECK(TagOf(q, "Actors.ACBS") != nullptr);
+    // An ambiguous master (two different files of one name) that holds the copy: the base is unknown too.
+    auto own = TestTemp() / L"profile_unknown_own";
+    std::filesystem::remove_all(own, ec);
+    std::filesystem::create_directories(own);
+    Bytes other = M1Bytes();
+    other.push_back(0);
+    WriteBytes(own / L"M1.esm", other);
+    WriteBytes(own / L"M2.esm", M2Bytes());
+    WriteBytes(own / L"P.esp", PBytes());
+    Profiler amb(g_catalog, ProfOptions(dir));
+    Profile a;
+    CHECK(amb.Run((own / L"P.esp").wstring(), &a, &err) && a.mastersAmbiguous == 1 && a.baseUnknown > 0 && !TagOf(a, "Actors.ACBS"));
+}
+
+// The game-folder guard of the CLI: a folder with SkyrimSE.exe beside its Data folder is refused, nothing is written.
+void TestProfileGameFolder() {
+    std::error_code ec;
+    auto game = TestTemp() / L"profile_game";
+    std::filesystem::remove_all(game, ec);
+    std::filesystem::create_directories(game / L"Data");
+    WriteText(game / L"SkyrimSE.exe", "x");
+    RunSkqeedit(L"profile " + Q(g_profDir / L"P.esp") + L" --data " + Q(g_profDir) + L" --out " + Q(game / L"Data" / L"tables"));
+    CHECK(!std::filesystem::exists(game / L"Data" / L"tables"));
+    RunSkqeedit(L"profile " + Q(g_profDir / L"P.esp") + L" --data " + Q(g_profDir) + L" --bash-tags-csv " + Q(game / L"Data" / L"tags.csv"));
+    CHECK(!std::filesystem::exists(game / L"Data" / L"tags.csv"));
+    // Outside a game folder the same call writes.
+    auto fine = TestTemp() / L"profile_notgame";
+    std::filesystem::remove_all(fine, ec);
+    std::filesystem::create_directories(fine);
+    RunSkqeedit(L"profile " + Q(g_profDir / L"P.esp") + L" --data " + Q(g_profDir) + L" --bash-tags-csv " + Q(fine / L"tags.csv"));
+    CHECK(std::filesystem::exists(fine / L"tags.csv"));
+}
+
+void TestFloatsAndText() {
+    // Denormal leftovers, -0 and tiny differences are no change; real ones are.
+    CHECK(rd::SameValue(Value::Float(1.96e-44), Value::Float(0.0)));
+    CHECK(rd::SameValue(Value::Float(-0.0), Value::Float(0.0)));
+    CHECK(rd::SameValue(Value::Float(1.0), Value::Float(1.0000001)));
+    CHECK(!rd::SameValue(Value::Float(1.0), Value::Float(1.001)));
+    CHECK(!rd::SameValue(Value::Float(0.0), Value::Float(1e-6)));
+    // A string that could not be read is counted once, however deep it sits.
+    rd::DiffStats st;
+    rd::ChangedFields(SM(R"({"XXXX":[{"a":{"b":"[LSTRING:0x00000010]"}}]})"), SM(R"({"XXXX":[{"a":{"b":"Name"}}]})"), &st);
+    CHECK(st.unknownText == 1);
+    // The header flags are a field of their own ("<flags>", compression bit left out): a table row can name them.
+    const char* hf = "HF,NPC_,<flags>,,default\nHB,NPC_,<flags>,11,flag_bits\n";
+    CHECK(Fire(hf, "NPC_", R"({"<flags>":[1024]})", R"({"<flags>":[0]})").size() == 2);
+    CHECK(Fire(hf, "NPC_", R"({"<flags>":[1024]})", R"({"<flags>":[1024]})").empty());
+    // Positional lists compare by position, sets in any order.
+    const char* box = "ObjectBounds,MISC,OBND,,default\nKeywords,MISC,KWDA,,default\n";
+    CHECK(Fire(box, "MISC", R"({"OBND":[[-30,-10,0,30,10,5]]})", R"({"OBND":[[-10,-30,0,10,30,5]]})").size() == 1);
+    CHECK(Fire(box, "MISC", R"({"KWDA":[["b:2","a:1"]]})", R"({"KWDA":[["a:1","b:2"]]})").empty());
 }
 
 void RunProfileTests() {
@@ -658,6 +896,11 @@ void RunProfileTests() {
     TestCategories();
     if (_wgetenv(L"SKQE_TRACE")) printf("%s\n", "TestProfileCli");
     TestProfileCli();
+    TestProfileListModesAndHeaderFlags();
+    TestProfileLoadOrder();
+    TestProfileBaseUnknown();
+    TestProfileGameFolder();
+    TestFloatsAndText();
 }
 
 }  // namespace profile_tests

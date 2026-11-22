@@ -20,6 +20,9 @@ namespace skqe::recdiff {
 // A record's decoded subrecords: signature -> every occurrence in file order.
 using SigMap = std::map<std::string, std::vector<Value>>;
 
+// The record header flags (without the compression bit) are in a decoded record as this pseudo subrecord.
+const std::string kHeaderFlags = "<flags>";
+
 // Decodes a record. FormIDs become lower-case "owner.esm:xxxxxx". False when the record cannot be read.
 bool Decode(const Plugin& plugin, const Record& rec, SigMap* out);
 

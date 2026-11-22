@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 
 namespace skqe::recdiff {
@@ -11,6 +12,15 @@ namespace {
 std::string Lower(std::string s) {
     for (auto& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     return s;
+}
+
+// Floats compare at the precision the game keeps: |x| below 1e-30 (denormal leftovers, -0) is 0, otherwise equal within a relative 1e-6.
+bool SameFloat(double x, double y) {
+    if (x != x || y != y) return x != x && y != y;
+    if (std::fabs(x) < 1e-30) x = 0;
+    if (std::fabs(y) < 1e-30) y = 0;
+    if (x == y) return true;
+    return std::fabs(x - y) <= 1e-6 * std::max(std::fabs(x), std::fabs(y));
 }
 
 bool UnknownText(const Value& v) { return v.IsString() && v.AsString().rfind("[LSTRING:0x", 0) == 0; }
@@ -27,7 +37,7 @@ bool SameImpl(const Value& a, const Value& b, uint32_t* unknown) {
         if (an && bn) {
             const double x = a.kind() == Value::Kind::Int ? static_cast<double>(a.AsInt()) : a.AsFloat();
             const double y = b.kind() == Value::Kind::Int ? static_cast<double>(b.AsInt()) : b.AsFloat();
-            return x == y;
+            return SameFloat(x, y);
         }
         return false;
     }
@@ -35,7 +45,7 @@ bool SameImpl(const Value& a, const Value& b, uint32_t* unknown) {
         case Value::Kind::Null: return true;
         case Value::Kind::Bool:
         case Value::Kind::Int: return a.AsInt() == b.AsInt();
-        case Value::Kind::Float: return a.AsFloat() == b.AsFloat() || (a.AsFloat() != a.AsFloat() && b.AsFloat() != b.AsFloat());
+        case Value::Kind::Float: return SameFloat(a.AsFloat(), b.AsFloat());
         case Value::Kind::String: return a.AsString() == b.AsString();
         case Value::Kind::List: {
             if (a.Items().size() != b.Items().size()) return false;
@@ -55,9 +65,23 @@ bool SameImpl(const Value& a, const Value& b, uint32_t* unknown) {
     return false;
 }
 
+// Counts the unread localized strings the comparison leaves out, once per leaf.
+void CountUnknown(const Value& a, const Value& b, uint32_t* n) {
+    if (UnknownText(a) || UnknownText(b)) {
+        ++*n;
+        return;
+    }
+    if (a.kind() == Value::Kind::Map && b.kind() == Value::Kind::Map) {
+        for (const auto& m : a.Members())
+            if (const Value* o = b.Find(m.first)) CountUnknown(m.second, *o, n);
+    } else if (a.kind() == Value::Kind::List && b.kind() == Value::Kind::List) {
+        for (size_t i = 0; i < a.Items().size() && i < b.Items().size(); ++i) CountUnknown(a.Items()[i], b.Items()[i], n);
+    }
+}
+
 // Collects the paths where a and b differ below `path`.
 void Walk(const Value& a, const Value& b, const std::string& path, std::set<std::string>* out, uint32_t* unknown) {
-    if (SameImpl(a, b, unknown)) return;
+    if (SameImpl(a, b, nullptr)) return;
     if (a.kind() == Value::Kind::Map && b.kind() == Value::Kind::Map) {
         std::set<std::string> keys;
         for (const auto& m : a.Members()) keys.insert(m.first);
@@ -104,11 +128,15 @@ bool SameValues(const std::vector<Value>& a, const std::vector<Value>& b) {
 bool Decode(const Plugin& plugin, const Record& rec, SigMap* out) {
     out->clear();
     const Plugin::FormIdMap lower = [&plugin](uint32_t id, const std::string&) { return Value::Str(Lower(plugin.FormKey(id))); };
-    std::vector<uint8_t> scratch;
-    const uint8_t* body;
-    size_t size;
-    if (!plugin.Body(rec, &scratch, &body, &size)) return false;
+    if (rec.flags & 0x00040000u) {  // compressed: it must inflate (an uncompressed body is read in place, nothing to check)
+        std::vector<uint8_t> scratch;
+        const uint8_t* body;
+        size_t size;
+        if (!plugin.Body(rec, &scratch, &body, &size)) return false;
+    }
     for (auto& f : plugin.Fields(rec, &lower)) (*out)[f.sig].push_back(std::move(f.value));
+    // The record header flags, without the compression bit, as the pseudo subrecord "<flags>".
+    (*out)[kHeaderFlags].push_back(Value::Int(static_cast<int64_t>(rec.flags & ~0x00040000u)));
     return true;
 }
 
@@ -128,7 +156,10 @@ std::vector<std::string> ChangedFields(const SigMap& over, const SigMap& base, D
             out.insert(sig);
             continue;
         }
-        for (size_t i = 0; i < a.size(); ++i) Walk(a[i], b[i], sig, &out, &unknown);
+        for (size_t i = 0; i < a.size(); ++i) {
+            CountUnknown(a[i], b[i], &unknown);
+            Walk(a[i], b[i], sig, &out, nullptr);
+        }
     }
     if (stats) stats->unknownText += unknown;
     return {out.begin(), out.end()};
@@ -150,10 +181,11 @@ namespace {
 
 void PickOne(const SigMap& m, const std::string& spec, std::vector<Value>* out) {
     if (spec.size() < 4) return;
-    const std::string sig = spec.substr(0, 4);
+    const bool header = spec.compare(0, kHeaderFlags.size(), kHeaderFlags) == 0;
+    const std::string sig = header ? kHeaderFlags : spec.substr(0, 4);
     auto it = m.find(sig);
     if (it == m.end()) return;
-    const std::string rest = spec.substr(4);
+    const std::string rest = spec.substr(sig.size());
     for (const auto& v : it->second) {
         if (rest.empty()) out->push_back(v);
         else for (auto& x : Select(v, rest)) out->push_back(std::move(x));
