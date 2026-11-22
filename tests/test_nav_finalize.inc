@@ -16,6 +16,7 @@
 #include <cmath>
 #include <cstring>
 #include <fstream>
+#include "edit/nav_integrity.h"
 
 namespace navfin_tests {
 
@@ -2187,6 +2188,151 @@ void TestFinBlackbox14bNew() {
     if (FinEnv(L"SKQE_FIN_BB_ITEMS").empty() && FinEnv(L"SKQE_FIN_BB_ONLY").empty()) CHECK(runs == 3 && equal == runs);
 }
 
+// Item 16 of the black-box runs: the Creation Kit splits a navmesh's islands at save only if no edge of the navmesh is inconsistent; otherwise it writes the navmesh
+// back as it is. For every run's input plugin: each navmesh with several islands is predicted (the island report's ck_would_split) and compared with what the Creation Kit
+// did (its triangle count changed: split; the same: kept, and then its vertices and triangles must be byte-equal).
+bool NavmeshOf(const Plugin& p, const Record& r, navfin::Nav* nav) {
+    std::vector<Plugin::RawSub> subs;
+    if (!p.RawSubrecords(r, &subs)) return false;
+    for (const auto& s : subs)
+        if (s.sig == "NVNM") {
+            std::string why;
+            return navfin::ParseNvnm(s.bytes.data(), s.bytes.size(), [](uint32_t v) { return static_cast<navfin::Handle>(v); }, nav, &why);
+        }
+    return false;
+}
+
+void TestFinBlackbox16() {
+    const std::filesystem::path dir = BlackboxItem(L"16-multi-island-navmeshes");
+    if (!FinExists(dir) || !FinExists(kFinGameData)) {
+        printf("  (multi-island runs skipped: SKQE_FIN_BLACKBOX / SKQE_GAME_DATA not set)\n");
+        return;
+    }
+    const std::wstring only = FinEnv(L"SKQE_FIN_BB_ONLY");
+    size_t runs = 0, navs = 0, right = 0, split = 0, kept = 0;
+    std::string firstDiff;
+    for (const BbVariant& v : BbVariants(dir)) {
+        if (v.plainStatus != "OK" || (!only.empty() && std::filesystem::u8path(v.name).wstring().find(only) == std::wstring::npos)) continue;
+        const std::filesystem::path in = dir / L"inputs" / std::filesystem::u8path(v.name + ".esp");
+        const std::filesystem::path ck = dir / L"outputs" / std::filesystem::u8path(v.name + ".plain.esp");
+        if (!FinExists(in) || !FinExists(ck)) continue;
+        Bytes inb = ReadBytes(in), ckb = ReadBytes(ck);
+        Fixture f(inb, (v.name + ".esp").c_str());
+        f.ed->SetDataFolder(kFinGameData);
+        OpResult r = f.ed->Apply(Op((std::string("{\"op\":\"finalize-navmesh\",\"cell\":\"") + v.cell + "\",\"plan\":true,\"split-tjunctions\":\"yes\",\"empty-navmeshes\":\"keep\"}").c_str()));
+        if (!r.ok) {
+            if (firstDiff.empty()) firstDiff = v.name + ": " + r.code;
+            continue;
+        }
+        ++runs;
+        Value rep;
+        std::string err;
+        ParseJson(ResultJson(r), &rep, &err);
+        const Value* isl = rep.Find("finalize") ? rep.Find("finalize")->Find("islands") : nullptr;
+        std::map<std::string, bool> predicted;  // navmesh -> would split
+        if (isl)
+            for (const Value& i : isl->Items()) {
+                std::string nm = i.Find("navmesh")->AsString();
+                for (char& c : nm) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+                predicted[nm] = i.Find("ck_would_split")->AsBool();
+            }
+        auto pi = Plugin::FromMemory(inb.data(), inb.size(), "i.esp", g_catalog, &err);
+        auto pc = Plugin::FromMemory(ckb.data(), ckb.size(), "c.esp", g_catalog, &err);
+        if (!pi || !pc) continue;
+        std::set<std::string> seen;
+        for (const Record& rec : pi->records()) {
+            if (rec.type != "NAVM" || (rec.flags & 0x20)) continue;
+            navfin::Nav a;
+            if (!NavmeshOf(*pi, rec, &a) || navfin::Islands(a).size() < 2) continue;
+            const std::string key = navfin::LowerKey(pi->FormKey(rec.formId));
+            const Record* out = pc->Find(rec.formId);
+            navfin::Nav b;
+            if (!out || !NavmeshOf(*pc, *out, &b)) continue;
+            ++navs;
+            const bool did = b.tris.size() != a.tris.size();  // the Creation Kit split it
+            bool same = true;
+            if (!did) same = a.verts.size() == b.verts.size() && a.tris.size() == b.tris.size() && std::equal(a.verts.begin(), a.verts.end(), b.verts.begin(), [](const navfin::V3& x, const navfin::V3& y) { return x.x == y.x && x.y == y.y && x.z == y.z; });
+            auto p = predicted.find(key);
+            const bool ok = p != predicted.end() && p->second == did && same;
+            right += ok;
+            (did ? split : kept)++;
+            if (!ok && firstDiff.empty()) firstDiff = v.name + " " + key + ": predicted " + (p == predicted.end() ? "not reported" : p->second ? "split" : "kept") + ", the Creation Kit " + (did ? "split it" : "kept it");
+        }
+    }
+    printf("  black box 16 multi-island navmeshes: %zu navmeshes in %zu runs, prediction equal on %zu (the Creation Kit split %zu, kept %zu)%s%s\n", navs, runs, right, split, kept, firstDiff.empty() ? "" : "; first difference: ", firstDiff.c_str());
+    if (only.empty() && FinEnv(L"SKQE_FIN_BB_ITEMS").empty()) CHECK(runs >= 40 && navs >= 40 && right == navs);
+}
+
+// The gate on the Bethesda masters: the 27 vanilla multi-island navmeshes of the black-box scan have the gate counts the scan found (open slot with a shared pair, slot
+// without pair, same direction), every edge counted once from its own triangle; and over every navmesh of the masters the gate fires exactly when the navmesh integrity
+// rules for a shared pair without matching slots (C-NAVM-019, 020, 021, 022) find something.
+void TestFinGateReal() {
+    const std::filesystem::path scan = BlackboxItem(L"16-multi-island-navmeshes") / L"scan.csv";
+    if (!FinExists(kFinMasters) || !FinExists(scan)) {
+        printf("  (gate on the masters skipped: SKQE_FIN_MASTERS / SKQE_FIN_BLACKBOX not set)\n");
+        return;
+    }
+    std::map<std::string, std::unique_ptr<Plugin>> plugins;
+    auto open = [&](const std::string& name) -> Plugin* {
+        auto it = plugins.find(name);
+        if (it == plugins.end()) {
+            std::string err;
+            it = plugins.emplace(name, Plugin::Open(kFinMasters + std::filesystem::u8path(name).wstring(), g_catalog, &err)).first;
+        }
+        return it->second.get();
+    };
+    std::ifstream f(scan);
+    std::string line;
+    std::vector<std::string> head;
+    size_t rows = 0, equal = 0;
+    while (std::getline(f, line)) {
+        std::vector<std::string> c = CsvLine(line);
+        if (head.empty()) {
+            head = c;
+            continue;
+        }
+        auto col = [&](const char* n) -> std::string {
+            for (size_t i = 0; i < head.size() && i < c.size(); ++i)
+                if (head[i] == n) return c[i];
+            return "";
+        };
+        if (col("source") != "vanilla") continue;
+        const std::string form = col("formid");
+        const std::string owner = form.substr(0, form.find(':'));
+        Plugin* p = open(owner);
+        if (!p) continue;
+        const uint32_t id = static_cast<uint32_t>(std::stoul(form.substr(form.find(':') + 1), nullptr, 16));
+        const Record* rec = nullptr;
+        for (const Record& r : p->records())
+            if (r.type == "NAVM" && (r.formId & 0xFFFFFF) == id) rec = &r;
+        navfin::Nav nav;
+        if (!rec || !NavmeshOf(*p, *rec, &nav)) continue;
+        ++rows;
+        const navfin::SplitGate g = navfin::CheckSplitGate(nav);
+        equal += std::to_string(g.openSlotSharedPair) == col("gate_open_pair") && std::to_string(g.slotWithoutPair) == col("gate_slot_nopair") && std::to_string(g.sameDirection) == col("gate_same_dir");
+    }
+    // Every navmesh of the masters: the gate against the integrity rules.
+    uint64_t navs = 0, gated = 0, ruled = 0, agree = 0;
+    for (const char* name : {"Skyrim.esm", "Update.esm", "Dawnguard.esm", "HearthFires.esm", "Dragonborn.esm"}) {
+        Plugin* p = open(name);
+        if (!p) continue;
+        for (const Record& r : p->records()) {
+            navfin::Nav nav;
+            if (r.type != "NAVM" || (r.flags & 0x20) || !NavmeshOf(*p, r, &nav) || nav.tris.empty()) continue;
+            ++navs;
+            const bool g = !navfin::CheckSplitGate(nav).wouldSplit;
+            std::vector<navint::Issue> issues;
+            navint::CheckMesh(nav, &issues);
+            bool rule = false;
+            for (const navint::Issue& i : issues) rule = rule || std::string(i.rule) == "C-NAVM-019" || std::string(i.rule) == "C-NAVM-020" || std::string(i.rule) == "C-NAVM-021" || std::string(i.rule) == "C-NAVM-022";
+            gated += g, ruled += rule, agree += g == rule;
+        }
+    }
+    printf("  split gate on the masters: %zu of %zu vanilla multi-island navmeshes with the scan's gate counts; over %llu navmeshes %llu gated, %llu with a C-NAVM-019..022 finding, the same on %llu\n", equal, rows, U64(navs), U64(gated), U64(ruled),
+           U64(agree));
+    CHECK(rows == 27 && equal == rows);
+}
+
 // Whether the CK's output holds a navmesh the plugin itself made (an island split off): the variants of the save-rules item that do are
 // compared by TestFinBlackboxIslands, not field by field (this op does not split).
 bool CkMadeNavmesh(const std::filesystem::path& ck) {
@@ -2757,6 +2903,52 @@ void TestFinOwnCopyUnchanged() {
     CHECK(changed.first && changed.second > 4650.0f && changed.second < 4700.0f);  // made again: F's own (4666.7)
 }
 
+// Whether the Creation Kit would split: only a navmesh whose every edge is consistent. A quad linked to itself and a lone triangle splits; an unlinked pair, a slot
+// that names a triangle with no shared pair, or two triangles that run a shared edge the same way each keep the islands, and the report names the edge.
+void TestFinSplitGate() {
+    auto report = [&](const char* variant, std::vector<Tri> tris) {
+        Sky sky(L"skqeedit_fin60");
+        Mesh m;
+        m.world = kWorldId, m.gx = 0, m.gy = 0;
+        m.verts = {{100, 100, 0}, {1000, 100, 0}, {1000, 1000, 0}, {100, 1000, 0}, {2000, 100, 0}, {3000, 100, 0}, {3000, 1000, 0}};
+        m.tris = tris;
+        Regrid(m);
+        sky.Master({{0x100, 0, 0, {{0x800, m}}, {}, {}}}, {Nvmi({0x800}, m)});
+        Run run(sky, kRunC);
+        CHECK(run.r.ok);
+        Value rep;
+        std::string err;
+        ParseJson(ResultJson(run.r), &rep, &err);
+        const Value* isl = rep.Find("finalize") ? rep.Find("finalize")->Find("islands") : nullptr;
+        (void)variant;
+        return std::make_pair(rep, isl && isl->Items().size() == 1 ? isl->Items()[0] : Value());
+    };
+    auto counts = [&](const Value& i, const char* k) { return i.Find("blocking_counts") && i.Find("blocking_counts")->Find(k) ? static_cast<int>(Num(i.Find("blocking_counts")->Find(k))) : -1; };
+    const Tri single = {{4, 5, 6}, {kNone, kNone, kNone}, 0};
+    {
+        auto [rep, i] = report("clean", {{{0, 1, 2}, {kNone, kNone, 1}, 0}, {{0, 2, 3}, {0, kNone, kNone}, 0}, single});
+        CHECK(i.Find("ck_would_split") && i.Find("ck_would_split")->AsBool() && !i.Find("blocking_edges"));
+    }
+    {
+        // The quad's two triangles share a vertex pair and their slots are open.
+        auto [rep, i] = report("open", {{{0, 1, 2}, {kNone, kNone, kNone}, 0}, {{0, 2, 3}, {kNone, kNone, kNone}, 0}, single});
+        CHECK(i.Find("ck_would_split") && !i.Find("ck_would_split")->AsBool());
+        CHECK(counts(i, "open_slot_shared_pair") == 2 && counts(i, "slot_without_pair") == 0 && counts(i, "same_direction") == 0);
+        const Value* be = i.Find("blocking_edges");
+        CHECK(be && be->Items().size() == 2 && be->Items()[0].Find("rule") && be->Items()[0].Find("kind")->AsString() == "open_slot_shared_pair" && Num(be->Items()[0].Find("triangle")) == 0 && Num(be->Items()[0].Find("edge")) == 2);
+    }
+    {
+        // The lone triangle's first slot names the quad's triangle, which has no such edge.
+        auto [rep, i] = report("nopair", {{{0, 1, 2}, {kNone, kNone, 1}, 0}, {{0, 2, 3}, {0, kNone, kNone}, 0}, {{4, 5, 6}, {0, kNone, kNone}, 0}});
+        CHECK(i.Find("ck_would_split") && !i.Find("ck_would_split")->AsBool() && counts(i, "slot_without_pair") == 1 && counts(i, "open_slot_shared_pair") == 0);
+    }
+    {
+        // The second triangle runs the shared edge the same way as the first.
+        auto [rep, i] = report("samedir", {{{0, 1, 2}, {kNone, kNone, 1}, 0}, {{0, 3, 2}, {kNone, kNone, 0}, 0}, single});
+        CHECK(i.Find("ck_would_split") && !i.Find("ck_would_split")->AsBool() && counts(i, "same_direction") == 2);
+    }
+}
+
 // A clockwise triangle: listed and left as it is by default; "clockwise":"rewind" turns over the one case the Creation Kit's output shows (only
 // third slot open, no cover bits): the first two vertices swap and so do the first two slots. Any other case stays, with a warning.
 void TestFinRewind() {
@@ -2851,6 +3043,7 @@ void RunNavFinalizeTests() {
     TestFinCliBoth();
     TestFinSplitDedupe();
     TestFinEmpty();
+    TestFinSplitGate();
     TestFinEmptyNew();
     TestFinOwnCopyUnchanged();
     TestFinRewind();
@@ -2860,6 +3053,8 @@ void RunNavFinalizeTests() {
     TestFinBlackbox();
     TestFinBlackbox14a();
     TestFinBlackbox14bNew();
+    TestFinBlackbox16();
+    TestFinGateReal();
     TestFinBlackboxIslands();
     TestFinCorpus();
 }
