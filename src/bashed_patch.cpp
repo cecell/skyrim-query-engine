@@ -998,6 +998,34 @@ std::string Show(const std::vector<Value>& v, size_t cap = 240) {
     return s;
 }
 
+// Wrye Bash writes text without its trailing white space: a string compares with the patch's after that is cut.
+Value TrimmedValue(const Value& v) {
+    switch (v.kind()) {
+        case Value::Kind::String: {
+            std::string t = v.AsString();
+            while (!t.empty() && (t.back() == ' ' || t.back() == '\r' || t.back() == '\n' || t.back() == '\t' || t.back() == '\0')) t.pop_back();
+            return Value::Str(t);
+        }
+        case Value::Kind::List: {
+            Value o = Value::List();
+            for (const auto& i : v.Items()) o.Items().push_back(TrimmedValue(i));
+            return o;
+        }
+        case Value::Kind::Map: {
+            Value o = Value::Map();
+            for (const auto& m : v.Members()) o.Set(m.first, TrimmedValue(m.second));
+            return o;
+        }
+        default: return v;
+    }
+}
+
+std::vector<Value> Trimmed(const std::vector<Value>& v) {
+    std::vector<Value> o;
+    for (const auto& x : v) o.push_back(TrimmedValue(x));
+    return o;
+}
+
 bool SameMultiset(const std::vector<Value>& a, const std::vector<Value>& b) {
     if (a.size() != b.size()) return false;
     std::vector<bool> used(b.size(), false);
@@ -1144,14 +1172,14 @@ bool ComparePatch(const PatternCatalog& catalog, const bashtags::Table& table, c
                 bool ac = false;
                 if (act) {
                     av = bashtags::SlotValues(table, r, *act);
-                    ac = !recdiff::SameValues(av, wv);
+                    ac = !recdiff::SameValues(Trimmed(av), Trimmed(wv));
                 }
                 if (!pf && !ac) continue;
                 std::string state, note;
                 if (pf) predImp.insert(importer);
                 if (ac) patchImp.insert(importer);
                 if (pf && !act) state = "record_missing";
-                else if (pf && ac) state = recdiff::SameValues(av, pf->value) ? "match" : "differs";
+                else if (pf && ac) state = recdiff::SameValues(Trimmed(av), Trimmed(pf->value)) ? "match" : "differs";
                 else if (pf) state = "not_in_patch";
                 else state = "patch_only";
                 if (r.field == recdiff::kHeaderFlags32) {
