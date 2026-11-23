@@ -1217,16 +1217,28 @@ using Clock = std::chrono::steady_clock;
 // Progress lines with the time since the start, as the build prints them.
 struct Log {
     bool quiet = false;
+    std::vector<std::string>* sink = nullptr;  // AssetOptions::phaseLog
     Clock::time_point t0 = Clock::now();
     void operator()(const char* fmt, ...) const {
-        if (quiet) return;
+        if (quiet && !sink) return;
         double s = std::chrono::duration<double>(Clock::now() - t0).count();
-        fprintf(stderr, "[%6.2fs] ", s);
+        char head[32];
+        snprintf(head, sizeof(head), "[%6.2fs] ", s);
         va_list ap;
         va_start(ap, fmt);
-        vfprintf(stderr, fmt, ap);
+        va_list ap2;
+        va_copy(ap2, ap);
+        const int n = vsnprintf(nullptr, 0, fmt, ap);
         va_end(ap);
-        fputc('\n', stderr);
+        std::string body(static_cast<size_t>(n > 0 ? n : 0), '\0');
+        if (n > 0) vsnprintf(body.data(), body.size() + 1, fmt, ap2);
+        va_end(ap2);
+        if (!quiet) fprintf(stderr, "%s%s\n", head, body.c_str());
+        if (sink) {
+            static std::mutex lock;
+            std::lock_guard<std::mutex> g(lock);
+            sink->push_back(head + body);
+        }
     }
 };
 
@@ -1699,6 +1711,7 @@ UPDATE files SET is_winner = 1 WHERE file_id IN (
 int BuildAssets(const AssetOptions& opt, std::string* error) {
     Log say;
     say.quiet = opt.quiet;
+    say.sink = opt.phaseLog;
     Scan s;
     if (int rc = ScanInputs(opt, say, &s, error)) return rc;
     std::vector<Loose>& files = s.files;

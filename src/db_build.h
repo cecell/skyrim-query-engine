@@ -33,6 +33,8 @@ struct BuildOptions {
     // substring index; skqe_meta.build_state = 'early') in seconds, then the full build replaces it.
     bool early = false;
     bool earlyOnly = false;  // stop after the early database
+    // When set, every progress line ("[  1.23s] committed") is also appended here, quiet or not (the stats file's phases).
+    std::vector<std::string>* phaseLog = nullptr;
 };
 
 // Returns 0 on success; prints progress to stderr unless quiet.

@@ -236,22 +236,34 @@ std::string StringsStamp(const PluginInfo& p, const std::string& language) {
 // Progress lines on stderr with the time since start: say("decoding %d", n).
 class Logger {
 public:
-    explicit Logger(bool quiet) : quiet_(quiet), t0_(std::chrono::steady_clock::now()) {}
+    explicit Logger(bool quiet, std::vector<std::string>* sink = nullptr) : quiet_(quiet), sink_(sink), t0_(std::chrono::steady_clock::now()) {}
     void operator()(const char* fmt, ...) const {
-        if (quiet_) return;
+        if (quiet_ && !sink_) return;
         double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0_).count();
-        fprintf(stderr, "[%6.2fs] ", s);
+        char head[32];
+        snprintf(head, sizeof(head), "[%6.2fs] ", s);
         va_list ap;
         va_start(ap, fmt);
-        vfprintf(stderr, fmt, ap);
+        va_list ap2;
+        va_copy(ap2, ap);
+        const int n = vsnprintf(nullptr, 0, fmt, ap);
         va_end(ap);
-        fputc('\n', stderr);
+        std::string body(static_cast<size_t>(n > 0 ? n : 0), '\0');
+        if (n > 0) vsnprintf(body.data(), body.size() + 1, fmt, ap2);
+        va_end(ap2);
+        if (!quiet_) fprintf(stderr, "%s%s\n", head, body.c_str());
+        if (sink_) {
+            static std::mutex lock;
+            std::lock_guard<std::mutex> g(lock);
+            sink_->push_back(head + body);
+        }
     }
     double Seconds() const { return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0_).count(); }
     bool quiet() const { return quiet_; }
 
 private:
     bool quiet_;
+    std::vector<std::string>* sink_;
     std::chrono::steady_clock::time_point t0_;
 };
 
@@ -2659,7 +2671,7 @@ bool BuildEarly(const BuildOptions& opt, const std::wstring& data, const std::ve
 }  // namespace
 
 int BuildDb(const BuildOptions& opt, std::string* error) {
-    const Logger say(opt.quiet);
+    const Logger say(opt.quiet, opt.phaseLog);
     const std::wstring data = WithSlash(opt.data);
 
     // The pattern catalog decodes the fields; the schema is generated from it.

@@ -26,6 +26,8 @@ struct AssetOptions {
     bool hash = false;           // SHA-256 of every file (packed: of its unpacked bytes)
     int threads = 0;             // 0 = one per logical core, minus the writer
     bool quiet = false;
+    // When set, every progress line ("[  1.23s] committed") is also appended here, quiet or not (the stats file's phases).
+    std::vector<std::string>* phaseLog = nullptr;
 };
 
 // Returns 0 on success; prints progress to stderr unless quiet.

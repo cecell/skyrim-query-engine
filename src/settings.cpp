@@ -4,6 +4,8 @@
 #include <shlobj.h>
 
 #include <cstdio>
+#include <cstdlib>
+#include <filesystem>
 #include <mutex>
 
 #include "pattern_value.h"
@@ -12,6 +14,7 @@ namespace skqe {
 namespace {
 
 std::mutex g_lock;
+std::wstring g_override;  // --settings <file>
 
 std::string Utf8(const std::wstring& w) {
     int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
@@ -20,7 +23,25 @@ std::string Utf8(const std::wstring& w) {
     return s;
 }
 
-std::wstring FilePath() { return SettingsDir() + L"\\settings.json"; }
+// The folder of the default settings file (SKQE_SETTINGS_DIR, else %LOCALAPPDATA%\skqe), created when missing.
+std::wstring DefaultDir() {
+    wchar_t env[MAX_PATH];
+    DWORD n = GetEnvironmentVariableW(L"SKQE_SETTINGS_DIR", env, MAX_PATH);
+    if (n > 0 && n < MAX_PATH) {
+        CreateDirectoryW(env, nullptr);
+        return env;
+    }
+    wchar_t* p = nullptr;
+    std::wstring dir;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &p))) dir = p;
+    CoTaskMemFree(p);
+    dir += L"\\skqe";
+    CreateDirectoryW(dir.c_str(), nullptr);
+    return dir;
+}
+
+// The settings file; the caller holds g_lock.
+std::wstring FilePath() { return g_override.empty() ? DefaultDir() + L"\\settings.json" : g_override; }
 
 Value Load() {
     Value v = Value::Map();
@@ -39,19 +60,29 @@ Value Load() {
 }  // namespace
 
 std::wstring SettingsDir() {
-    wchar_t env[MAX_PATH];
-    DWORD n = GetEnvironmentVariableW(L"SKQE_SETTINGS_DIR", env, MAX_PATH);
-    if (n > 0 && n < MAX_PATH) {
-        CreateDirectoryW(env, nullptr);
-        return env;
+    std::lock_guard<std::mutex> g(g_lock);
+    return g_override.empty() ? DefaultDir() : std::filesystem::path(g_override).parent_path().wstring();
+}
+
+std::wstring SettingsFile() {
+    std::lock_guard<std::mutex> g(g_lock);
+    return FilePath();
+}
+
+bool SettingsFileOverridden() {
+    std::lock_guard<std::mutex> g(g_lock);
+    return !g_override.empty();
+}
+
+void SetSettingsFileOverride(const std::wstring& path) {
+    std::lock_guard<std::mutex> g(g_lock);
+    if (path.empty()) {
+        g_override.clear();
+        return;
     }
-    wchar_t* p = nullptr;
-    std::wstring dir;
-    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &p))) dir = p;
-    CoTaskMemFree(p);
-    dir += L"\\skqe";
-    CreateDirectoryW(dir.c_str(), nullptr);
-    return dir;
+    wchar_t buf[MAX_PATH * 2];
+    DWORD n = GetFullPathNameW(path.c_str(), MAX_PATH * 2, buf, nullptr);
+    g_override = n > 0 && n < MAX_PATH * 2 ? std::wstring(buf, n) : path;
 }
 
 std::string GetSetting(const std::string& key) {
@@ -73,6 +104,8 @@ bool SetSetting(const std::string& key, const std::string& value, std::string* e
     text += "\n";
     // Written beside, then moved over: a crash never leaves half a file.
     const std::wstring path = FilePath(), tmp = path + L".tmp";
+    std::error_code ec;
+    std::filesystem::create_directories(std::filesystem::path(path).parent_path(), ec);
     FILE* f = nullptr;
     if (_wfopen_s(&f, tmp.c_str(), L"wb") != 0 || !f) {
         *error = "cannot write " + Utf8(tmp);
@@ -86,5 +119,60 @@ bool SetSetting(const std::string& key, const std::string& value, std::string* e
     }
     return true;
 }
+
+std::vector<std::pair<std::string, std::string>> AllSettings() {
+    std::lock_guard<std::mutex> g(g_lock);
+    std::vector<std::pair<std::string, std::string>> out;
+    Value v = Load();
+    for (const auto& kv : v.Members())
+        if (kv.second.kind() == Value::Kind::String) out.emplace_back(kv.first, kv.second.AsString());
+    return out;
+}
+
+const std::vector<SettingInfo>& KnownSettings() {
+    static const std::vector<SettingInfo> k = {
+        {"watch.mode", "db watch: auto (sync a change at once) or ask (confirm first)"},
+        {"output.dir", "folder builds go to when --out is not given (or names a folder): <stamp>_plugin|assets[_desc].db"},
+        {"output.max_gb", "size limit of that folder in GB (fractions ok; 0 or unset = none); after a build the oldest snapshot sets go to the Recycle Bin"},
+        {"diagnostic", "on | off (default off): write a stats .txt next to each built database"},
+        {"build.data", "default --data of build-db and build-assets (the Data folder)"},
+        {"build.load_order", "default --load-order of build-db and build-assets (a plugins.txt)"},
+        {"build.threads", "default --threads of build-db and build-assets (a number)"},
+        {"build.staging", "default --staging of build-assets (a staging root, or auto)"},
+        {"build.mo2", "default --mo2 of build-assets (an MO2 instance folder)"},
+        {"build.profile", "default --profile of build-assets (an MO2 profile name)"},
+        {"build.manager", "default --manager of build-assets (vortex or mo2)"},
+    };
+    return k;
+}
+
+std::string ValidateSetting(const std::string& key, const std::string& value) {
+    if (value.empty()) return "";
+    if (key == "watch.mode") return value == "auto" || value == "ask" ? "" : "watch.mode is auto or ask";
+    if (key == "diagnostic") return value == "on" || value == "off" ? "" : "diagnostic is on or off";
+    if (key == "build.threads") {
+        char* end = nullptr;
+        long n = strtol(value.c_str(), &end, 10);
+        return end && !*end && n >= 1 && n <= 4096 ? "" : "build.threads is a whole number, 1 or more";
+    }
+    if (key == "output.max_gb") {
+        char* end = nullptr;
+        double d = strtod(value.c_str(), &end);
+        return end && !*end && end != value.c_str() && d >= 0 && d < 1e6 ? "" : "output.max_gb is a number of GB, 0 or more";
+    }
+    if (key == "build.manager") return value == "vortex" || value == "mo2" ? "" : "build.manager is vortex or mo2";
+    return "";
+}
+
+long long OutputMaxBytes() {
+    const std::string v = GetSetting("output.max_gb");
+    if (v.empty()) return 0;
+    char* end = nullptr;
+    const double d = strtod(v.c_str(), &end);
+    if (end == v.c_str() || d <= 0) return 0;
+    return static_cast<long long>(d * 1024.0 * 1024.0 * 1024.0);
+}
+
+bool DiagnosticSetting() { return GetSetting("diagnostic") == "on"; }
 
 }  // namespace skqe

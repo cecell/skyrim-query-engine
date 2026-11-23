@@ -128,6 +128,7 @@ add_library(skqe STATIC
     src/db_compare.cpp
     src/db_watch.cpp
     src/settings.cpp
+    src/snapshot.cpp
     src/itm.cpp
     src/asset_readers.cpp
     src/asset_build.cpp
@@ -186,6 +187,36 @@ set_target_properties(skqe_cli PROPERTIES OUTPUT_NAME skqe)
 target_link_libraries(skqe_cli PRIVATE skqe skqe_console)
 skqe_use_allocator(skqe_cli)
 target_compile_definitions(skqe_cli PRIVATE SKQE_VERSION="${PROJECT_VERSION}")
+# The commit this build comes from, for the stats file (skqe build-db --diagnostic). Read when CMake configures, and again
+# when the branch's HEAD or the checked-out ref moves.
+find_program(SKQE_GIT_EXE git)
+set(SKQE_GIT_COMMIT "unknown")
+if(SKQE_GIT_EXE)
+    execute_process(COMMAND ${SKQE_GIT_EXE} rev-parse --short=10 HEAD WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+        OUTPUT_VARIABLE skqe_git_out RESULT_VARIABLE skqe_git_rc OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+    if(skqe_git_rc EQUAL 0 AND skqe_git_out)
+        set(SKQE_GIT_COMMIT "${skqe_git_out}")
+        foreach(skqe_ref HEAD)
+            execute_process(COMMAND ${SKQE_GIT_EXE} rev-parse --git-path ${skqe_ref} WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+                OUTPUT_VARIABLE skqe_git_path OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+            if(skqe_git_path)
+                get_filename_component(skqe_git_path "${skqe_git_path}" ABSOLUTE BASE_DIR ${CMAKE_CURRENT_SOURCE_DIR})
+                set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${skqe_git_path})
+            endif()
+        endforeach()
+        execute_process(COMMAND ${SKQE_GIT_EXE} symbolic-ref -q HEAD WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+            OUTPUT_VARIABLE skqe_git_symref OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+        if(skqe_git_symref)
+            execute_process(COMMAND ${SKQE_GIT_EXE} rev-parse --git-path ${skqe_git_symref} WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+                OUTPUT_VARIABLE skqe_git_refpath OUTPUT_STRIP_TRAILING_WHITESPACE ERROR_QUIET)
+            get_filename_component(skqe_git_refpath "${skqe_git_refpath}" ABSOLUTE BASE_DIR ${CMAKE_CURRENT_SOURCE_DIR})
+            if(EXISTS "${skqe_git_refpath}")
+                set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${skqe_git_refpath})
+            endif()
+        endif()
+    endif()
+endif()
+target_compile_definitions(skqe_cli PRIVATE SKQE_GIT_COMMIT="${SKQE_GIT_COMMIT}")
 # skqe.exe looks for patterns.json next to itself. Copied whenever the catalog
 # changes, not only when skqe.exe relinks.
 add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/patterns.json
@@ -222,6 +253,7 @@ enable_testing()
 add_executable(skqe_tests tests/test_skqe.cpp)
 target_link_libraries(skqe_tests PRIVATE skqe)
 skqe_use_allocator(skqe_tests)
+add_dependencies(skqe_tests skqe_cli)  # the snapshot tests run skqe.exe
 add_test(NAME unit COMMAND skqe_tests ${CMAKE_CURRENT_SOURCE_DIR}/data/patterns.json)
 
 # The plugin writer: an editable model over a plugin's bytes, field edits, and
