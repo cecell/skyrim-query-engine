@@ -762,7 +762,7 @@ std::string BashTagsCsvRow(const Profile& p) {
     std::vector<std::string> kept;
     for (const auto& t : p.tags) {
         bool sub = false;
-        if (p.analyzerCompat)
+        if (p.analyzerCompat && p.tagSource.empty())
             for (const auto& k : kept) sub = sub || k.find(t.tag) != std::string::npos;
         if (!sub) kept.push_back(t.tag);
     }
@@ -781,6 +781,17 @@ Value ToJson(const Profile& p) {
     o.Set("path", Value::Str(Narrow(p.path)));
     if (!p.error.empty()) {
         o.Set("error", Value::Str(p.error));
+        return o;
+    }
+    if (!p.skipReason.empty()) {
+        o.Set("skipped", Value::Str(p.skipReason));
+        if (!p.tagSource.empty()) {
+            o.Set("tag_source", Value::Str(p.tagSource));
+            Value tl = Value::List();
+            for (const auto& t : p.tags) tl.Items().push_back(Value::Str(t.tag));
+            o.Set("tags", std::move(tl));
+        }
+        if (!p.note.empty()) o.Set("note", Value::Str(p.note));
         return o;
     }
     o.Set("size", cnt(p.size));
@@ -1008,7 +1019,7 @@ TableWriter::TableWriter(const std::wstring& dir, const std::string& suffix) : i
          "records,new_records,override_records,new_pct,override_pct,only_overrides,injected,deleted,identical_by_diff,itm,itm_known,unresolved,base_unknown,"
          "bad_owner_index,new_refs,new_ref_cells,new_ref_interior_cells,new_ref_worlds,new_ref_types,top_type,top_type_share,dominant50,"
          "dominant75,dominant90,owner_mods,patch_like,tags,possible_tags,focused75_types,focused90_types,unknown_text,changed_overrides,overrides_with_uncovered,"
-         "pct_overrides_with_uncovered,overrides_all_uncovered,pct_overrides_all_uncovered,category,category_rule,seconds");
+         "pct_overrides_with_uncovered,overrides_all_uncovered,pct_overrides_all_uncovered,category,category_rule,skipped,tag_source,seconds");
     open(impl_->types, L"types",
          "plugin,path,type,total,new,override,injected,resolved,deleted,identical_by_diff,changed,itm,unresolved,base_unknown,top_signature,top_share,cover75_sigs,"
          "cover75_fields,cover90_sigs,cover90_fields,focused75,focused90,with_uncovered,all_uncovered");
@@ -1044,9 +1055,16 @@ void TableWriter::Add(const Profile& p, const Options& opt) {
                    Join(nrt, ";"), p.topType, Num(p.topTypeShare), B(p.dominant50), B(p.dominant75), B(p.dominant90), N(p.ownerMods),
                    B(p.patchLike), Join(tagNames, ";"), Join(possibleNames, ";"), Join(p.focused75Types, ";"), Join(p.focused90Types, ";"), N(p.unknownText),
                    N(p.changedOverrides), N(p.withUncovered), Num(p.overrides ? 100.0 * p.withUncovered / p.overrides : 0), N(p.allUncovered),
-                   Num(p.overrides ? 100.0 * p.allUncovered / p.overrides : 0), p.category, p.categoryRule, Num(p.seconds)});
+                   Num(p.overrides ? 100.0 * p.allUncovered / p.overrides : 0), p.category, p.categoryRule, p.skipReason, p.tagSource, Num(p.seconds)});
     fflush(w.plugins.f);
     if (!p.error.empty()) return;
+    if (!p.skipReason.empty()) {  // not scanned: the plugins row says why; the author's tags (tags in description) go to the tags and evidence tables
+        for (const auto& t : p.tags) {
+            w.tags.Row({p.name, path, t.tag, "0", "0", "0", "0", "0"});
+            for (const auto& e : t.evidence) w.evidence.Row({p.name, path, t.tag, e.record, e.ev.field, e.ev.what, e.ev.oldValue, e.ev.newValue, "0"});
+        }
+        return;
+    }
     for (size_t i = 0; i < p.masters.size(); ++i) {
         const auto& m = p.masters[i];
         w.masters.Row({p.name, path, N(i), m.name, KindName(m.kind), B(m.found), Narrow(m.path), N(m.overridden), m.note});

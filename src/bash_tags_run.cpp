@@ -10,12 +10,14 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <mutex>
 #include <set>
 #include <thread>
 
 #include "bash_tags.h"
 #include "db_build.h"
+#include "plugin_skip.h"
 #include "profile.h"
 #include "staging_find.h"
 
@@ -123,6 +125,35 @@ bool SameContent(const std::wstring& a, const std::wstring& b) {
         if (fa.gcount() != fb.gcount() || memcmp(x, y, static_cast<size_t>(fa.gcount())) != 0) return false;
     }
     return true;
+}
+
+// The profile of a plugin that is not scanned: its name, path and size, the reason, and for "tags in description" the author's tags.
+void FillSkipped(const std::wstring& path, const SkipInfo& si, const Options& opt, Profile* p) {
+    *p = Profile();
+    p->path = path;
+    p->name = Narrow(fs::path(path).filename().wstring());
+    std::error_code ec;
+    const auto size = fs::file_size(path, ec);
+    p->size = ec ? 0 : static_cast<uint64_t>(size);
+    p->skipReason = si.reason;
+    p->note = si.note;
+    if (si.reason != "tags in description") return;
+    p->tagSource = "description";
+    std::string unknown;
+    std::string block;
+    uint32_t order = 0;
+    for (const auto& t : si.tags) {
+        block += (block.empty() ? "" : ",") + t;
+        TagRow row;
+        row.tag = t;
+        row.order = ++order;
+        row.evidence.push_back({"TES4 description", bashtags::Evidence{t, "SNAM", "author's tag", "", "{{BASH:" + block + "...}}", false, nullptr}});
+        p->tags.push_back(std::move(row));
+        if (opt.tags && !IsSpecialTag(t) && std::find(opt.tags->tags().begin(), opt.tags->tags().end(), t) == opt.tags->tags().end())
+            unknown += (unknown.empty() ? "" : ", ") + t;
+    }
+    for (auto& r : p->tags) r.evidence[0].ev.newValue = "{{BASH:" + block + "}}";
+    if (!unknown.empty()) p->note += std::string(p->note.empty() ? "" : "; ") + "unknown tag(s) in the description block (kept): " + unknown;
 }
 
 }  // namespace
@@ -251,7 +282,14 @@ std::vector<std::string> RunProfiles(const PatternCatalog& catalog, const Option
             std::string e;
             bool good = false;
             try {
-                good = profiler.Run(files[i], p.get(), &e);
+                const SkipInfo si = ClassifyPlugin(files[i], catalog, opt.includeBethesda);
+                if (!si.reason.empty()) {
+                    FillSkipped(files[i], si, opt, p.get());
+                    good = true;
+                } else {
+                    good = profiler.Run(files[i], p.get(), &e);
+                    if (good) p->note = si.note;
+                }
             } catch (const std::exception& ex) {
                 good = false;
                 e = ex.what();
@@ -309,6 +347,7 @@ bool RunBashTags(const PatternCatalog& catalog, const BashTagsRun& run, BashTags
     Options opt;
     opt.tags = &table;
     opt.itm = false;
+    opt.includeBethesda = run.includeBethesda;
     if (!dataKnown) data = fs::path(files[0]).parent_path().wstring();
     opt.dataDirs = {data};
 
@@ -356,9 +395,16 @@ bool RunBashTags(const PatternCatalog& catalog, const BashTagsRun& run, BashTags
 
     std::vector<std::string> rows(files.size()), problems(files.size());
     std::vector<char> failed(files.size(), 0);
+    std::vector<std::string> skipLine(files.size()), notes(files.size());
+    std::map<std::string, size_t> byReason;
     const std::vector<std::string> amb = RunProfiles(catalog, opt, files, run.threads, [&](size_t i, Profile& p, bool ok, const std::string& e) {
         if (ok) {
             rows[i] = BashTagsCsvRow(p);
+            if (!p.skipReason.empty()) {
+                skipLine[i] = p.name + ": " + p.skipReason;
+                ++byReason[p.skipReason];
+            }
+            if (!p.note.empty()) notes[i] = p.name + ": " + p.note;
         } else {
             failed[i] = 1;
             problems[i] = Narrow(files[i]) + ": " + e;
@@ -372,10 +418,16 @@ bool RunBashTags(const PatternCatalog& catalog, const BashTagsRun& run, BashTags
         if (failed[i]) {
             ++result->failed;
             result->messages.push_back(problems[i]);
+        } else if (!skipLine[i].empty()) {
+            ++result->skipped;
+            result->skippedLines.push_back(skipLine[i]);
+            if (skipLine[i].find(": bethesda plugin") == std::string::npos) result->messages.push_back("skipped " + skipLine[i]);
         } else {
             ++result->read;
         }
+        if (!notes[i].empty()) result->messages.push_back(notes[i]);
     }
+    result->skippedByReason.assign(byReason.begin(), byReason.end());
     for (const auto& a : ambiguous) result->messages.push_back("ambiguous master: " + a);
     result->seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
     return true;

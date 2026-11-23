@@ -52,6 +52,7 @@ struct Options {
     std::vector<std::string> loadOrder;
     bool baseDefining = false;           // compare with the owner master's own copy instead of the winning copy among the masters
     size_t evidencePerTag = 5;
+    bool includeBethesda = false;        // scan the Bethesda plugins too (src/plugin_skip.h): off, they are skipped as subjects; a Bashed Patch is never scanned
     size_t maxSignaturesPerType = 30;    // listed per type; the rest become one "(others)" row
     size_t maxCells = 1000;              // cells listed per plugin
     uint32_t focusMinOverrides = 3;      // a type with fewer changed overrides is never "focused"
@@ -157,6 +158,11 @@ struct Profile {
     std::string category, categoryRule;  // see Categorize
     bool analyzerCompat = false;         // the tags were computed by a table in analyzer compatibility mode (BashTagsCsvRow drops substring tags)
     double seconds = 0;
+    // Not scanned (src/plugin_skip.h): "bethesda plugin", "bashed patch" or "tags in description". Only name, path and the fields
+    // below are set; for "tags in description" `tags` holds the author's tags (tagSource "description").
+    std::string skipReason;
+    std::string tagSource;  // "description": the tags are the author's {{BASH:...}} block, not computed from the records
+    std::string note;       // a remark: named like a Bashed Patch but scanned; unknown tag names of a description block
 };
 
 // The category scheme: first matching rule wins. Returns the category and the id of the rule.

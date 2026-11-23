@@ -1,0 +1,54 @@
+// Which plugins a scan (`skqeedit profile`, `skqe bash-tags`) does not read as subjects, and why. Read only.
+//
+//   1. The 80 Bethesda plugins (the 5 base masters and the Creation Club plugins), by file name against the data file
+//      bethesda_plugins.txt (lower case, one per line; looked up like the other data files, see data_files.h). They stay
+//      usable as masters. When the data file is missing the five base masters are the list.
+//   2. A Bashed Patch: the TES4 author is "BASHED PATCH" (any case, surrounding blanks ignored), whatever the file is called.
+//      A plugin merely named "Bashed Patch, N.esp" whose author differs is scanned, and noted (SkipInfo::note).
+//   3. A plugin whose TES4 description holds a Wrye Bash tag block {{BASH:Tag1,Tag2,...}}: the author's tags win, the records
+//      are not read. The block is parsed as Wrye Bash does (the pattern {{ *BASH *: [^}]* }}, case-insensitive; the first
+//      block counts; the text after the colon is split at commas, each tag stripped of blanks, empty names dropped, a name
+//      listed twice kept once, case kept as written). A block that is not closed with }} is no block. There is no removal
+//      prefix in a description (a leading minus belongs to the BashTags files), so a name starting with '-' is an unknown tag.
+//      An empty block {{BASH:}} is the author saying "no tags".
+// Only the TES4 record is read to decide.
+#pragma once
+
+#include <set>
+#include <string>
+#include <vector>
+
+#include "pattern_engine.h"
+
+namespace skqe::profile {
+
+// File names (lower case) of the Bethesda plugins; read once from bethesda_plugins.txt.
+const std::set<std::string>& BethesdaPluginNames();
+bool IsBethesdaPlugin(const std::string& fileName);  // case-insensitive
+// A Bashed Patch by name: "Bashed Patch, <digits>.esp" (any case).
+bool LooksLikeBashedPatchName(const std::string& fileName);
+
+struct DescriptionTags {
+    bool present = false;            // a well-formed block was found
+    std::vector<std::string> tags;   // as written, in order, each once
+};
+DescriptionTags ParseDescriptionTags(const std::string& description);
+
+struct SkipInfo {
+    std::string reason;                 // empty: scan the plugin. Else "bethesda plugin", "bashed patch" or "tags in description"
+    std::vector<std::string> tags;      // "tags in description": the author's tags
+    std::string note;                   // a remark that does not skip (a Bashed Patch by name only)
+};
+
+// Decides for one plugin file (reads only its TES4 record). `includeBethesda`: do not skip the Bethesda plugins (a Bashed Patch
+// and description tags are never scanned either way). A file that cannot be read is not skipped: the scan reports it.
+SkipInfo ClassifyPlugin(const std::wstring& path, const PatternCatalog& catalog, bool includeBethesda);
+
+// True for the Wrye Bash tags that are not about records (Deactivate, Filter, IIM, MustBeActiveIfImported, NoMerge): a name a description may
+// hold that no tag table has.
+bool IsSpecialTag(const std::string& tag);
+
+// The same from a header already read (tests): file name, author and description of the TES4 record.
+SkipInfo ClassifyHeader(const std::string& fileName, const std::string& author, const std::string& description, bool includeBethesda);
+
+}  // namespace skqe::profile

@@ -27,6 +27,7 @@ struct BashTagsRun {
     bool allPlugins = false;     // input .txt: every listed plugin, not only the starred ones
     bool analyzer = false;       // data/bash_tags_analyzer.csv instead of data/bash_tags.csv
     unsigned threads = 0;        // 0: one per core, at most 16
+    bool includeBethesda = false;  // scan the Bethesda plugins too (they are skipped as subjects by default, see plugin_skip.h)
 };
 
 struct BashTagsResult {
@@ -34,6 +35,11 @@ struct BashTagsResult {
     std::string error;                  // set when the run is refused
     std::vector<std::string> messages;  // one line each: plugins that could not be read, masters found as two files
     size_t read = 0, failed = 0;
+    // Plugins not scanned (plugin_skip.h), "name: reason" in input order; read + failed + skipped = the plugins of the input. A plugin
+    // skipped for "bashed patch" or "bethesda plugin" has no row; "tags in description" has one with the author's tags.
+    size_t skipped = 0;
+    std::vector<std::string> skippedLines;
+    std::vector<std::pair<std::string, size_t>> skippedByReason;  // reason, count
     double seconds = 0;
 };
 

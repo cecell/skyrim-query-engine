@@ -3,6 +3,16 @@
 void PrintProfileText(const skqe::profile::Profile& p, bool tagsKnown) {
     using skqe::profile::KindName;
     printf("%s\n", Narrow(p.path).c_str());
+    if (!p.skipReason.empty()) {
+        printf("  skipped: %s\n", p.skipReason.c_str());
+        if (!p.tags.empty()) {
+            printf("  bash tags (%s):", p.tagSource.c_str());
+            for (const auto& t : p.tags) printf(" %s", t.tag.c_str());
+            printf("\n");
+        }
+        if (!p.note.empty()) printf("  note: %s\n", p.note.c_str());
+        return;
+    }
     if (!p.error.empty()) {
         printf("  cannot be read: %s\n", p.error.c_str());
         return;
@@ -77,6 +87,7 @@ int CmdProfile(const std::vector<std::wstring>& args) {
     std::vector<std::wstring> files, dirs;
     std::wstring out, tagsCsv, loadOrder, tagsFile, itmMasters, ccc, shardText;
     bool json = false, csv = false, noItm = false, noTags = false, orderedLists = false, compat = false;
+    std::map<std::string, size_t> skippedBy;
     int shard = 0, shards = 1;
     unsigned threads = 0;
     skqe::profile::Options opt;
@@ -111,6 +122,7 @@ int CmdProfile(const std::vector<std::wstring>& args) {
         else if (a == L"--tag-lists" && more) orderedLists = args[++i] == L"ordered";
         else if (a == L"--base-copy" && more) opt.baseDefining = args[++i] == L"defining";
         else if (a == L"--no-tags") noTags = true;
+        else if (a == L"--include-bethesda") opt.includeBethesda = true;
         else if (a.rfind(L"--", 0) == 0) {
             fprintf(stderr, "profile: unknown option %ls\n", a.c_str());
             return 2;
@@ -192,8 +204,10 @@ int CmdProfile(const std::vector<std::wstring>& args) {
     const size_t allCount = files.size();
     const std::vector<std::string> ambiguousMasters = skqe::profile::RunProfiles(cat, opt, mineFiles, threads, [&](size_t i, skqe::profile::Profile& p, bool ok, const std::string& err) {
         ++mine;
-        ok ? ++done : ++failed;
+        if (ok && !p.skipReason.empty()) ++skippedBy[p.skipReason];
+        else ok ? ++done : ++failed;
         if (!ok) fprintf(stderr, "%ls: %s\n", mineFiles[i].c_str(), err.c_str());
+        if (!p.note.empty() && ok) fprintf(stderr, "%s: %s\n", p.name.c_str(), p.note.c_str());
         if (writer) writer->Add(p, opt);
         if (tagsOut) {
             const std::string row = skqe::profile::BashTagsCsvRow(p);
@@ -217,6 +231,14 @@ int CmdProfile(const std::vector<std::wstring>& args) {
     });
     if (tagsOut) fclose(tagsOut);
     for (const auto& a : ambiguousMasters) fprintf(stderr, "ambiguous master: %s\n", a.c_str());
-    if (writer) printf("profile: %zu plugin(s) read, %zu not, tables in %ls\n", done, failed, out.c_str());
+    size_t skipped = 0;
+    std::string skippedText;
+    for (const auto& r : skippedBy) {
+        skipped += r.second;
+        skippedText += (skippedText.empty() ? " (" : ", ") + r.first + " " + std::to_string(r.second);
+    }
+    if (!skippedText.empty()) skippedText += ")";
+    if (writer) printf("profile: %zu plugin(s) read, %zu not, %zu skipped%s, tables in %ls\n", done, failed, skipped, skippedText.c_str(), out.c_str());
+    else if (skipped) fprintf(stderr, "profile: %zu plugin(s) read, %zu not, %zu skipped%s\n", done, failed, skipped, skippedText.c_str());
     return failed && !done ? 1 : 0;
 }

@@ -2362,7 +2362,7 @@ was not asked to change as it was.
       plugin, of plugin N or of every plugin, judged against the winners of the whole list.
 )");
     puts(R"(  skqeedit profile <plugin|folder>... [--list file] [--data <folder>]... [--load-order plugins.txt] [--json | --csv] [--out <folder>]
-                   [--bash-tags-csv <file>] [--shard i/n] [--threads N] [--tag-lists ordered|unordered] [--tags-compat analyzer] [--base-copy winning|defining] [--no-itm] [--no-tags] [--tags <csv>] [--itm-masters <folder>] [--evidence N] [--ccc <Skyrim.ccc>]
+                   [--bash-tags-csv <file>] [--shard i/n] [--threads N] [--tag-lists ordered|unordered] [--tags-compat analyzer] [--base-copy winning|defining] [--include-bethesda] [--no-itm] [--no-tags] [--tags <csv>] [--itm-masters <folder>] [--evidence N] [--ccc <Skyrim.ccc>]
       Read-only: what each plugin does, from its records. New and override records per type, new placed references and
       the cells and worlds they are in, the record type histogram (a type over 50 / 75 / 90 percent), for each overridden
       type the sets of fields the overrides change against the copy they override (the winning copy among the plugin's
@@ -2372,6 +2372,10 @@ was not asked to change as it was.
       Masters are searched in the plugin's own folder, then in the --data folders; a master found as two different files
       is reported ambiguous (the first is used). Without plugins, --load-order plus --data profiles every plugin of the
       order. --out writes CSV tables (plugins, types, signatures, masters, tags, evidence, cells; one set per --shard).
+      Not scanned, listed as skipped with a reason in the plugins table (columns skipped, tag_source) and counted in the summary:
+      the 80 Bethesda plugins (the base masters and Creation Club plugins, data/bethesda_plugins.txt; --include-bethesda scans
+      them), a Bashed Patch (TES4 author "BASHED PATCH"), and a plugin whose description holds a {{BASH:Tag1,Tag2}} block
+      (the author's tags win; reason "tags in description"). A skipped plugin is still usable as a master.
   skqeedit bashed-patch compare --input <config.json> --patch <patch.esp> --data <Data> --out <folder> [--winner-only] [--no-carry-compression] [--mergers 315|dev] [--threads N]
       Read-only: predicts a bashed patch from the load order and the bash tags applied to each plugin (config.json: loadOrder,
       tags per plugin, importers with their sources, excluded plugins), then compares the prediction with the real patch record

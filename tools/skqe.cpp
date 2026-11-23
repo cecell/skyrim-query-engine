@@ -777,7 +777,18 @@ Options
                         out of the row, as that analyzer's writer does.
   --all-plugins         with a .txt: every plugin it lists, active or not
   --threads N           default: one per core, at most 16
+  --include-bethesda    also scan the Bethesda plugins (see Skipped plugins)
   --patterns <file>     pattern catalog (default: see DATA FILES in skqe help)
+
+Skipped plugins (reported on stderr, never scanned, no row)
+  - the 80 Bethesda plugins (the 5 base masters and the Creation Club plugins, by
+    file name, data/bethesda_plugins.txt); they stay usable as masters;
+  - a Bashed Patch (TES4 author "BASHED PATCH", whatever the file is called); a
+    plugin only named "Bashed Patch, N.esp" with another author is scanned, and
+    noted;
+  - a plugin whose description holds a {{BASH:Tag1,Tag2}} block: the author's tags
+    win, its row is those tags as written (unknown names are kept and reported).
+  The run summary counts them by reason: read + not read + skipped = the input.
 
 Identical-to-master checking is off. Exit status: 0, or 1 when no plugin could
 be read, 2 for a refused command line.
@@ -3366,6 +3377,7 @@ int BashTagsCommand(int argc, wchar_t** argv) {
         else if (a == L"--patterns" && more) patterns = argv[++i];
         else if (a == L"--threads" && more) run.threads = static_cast<unsigned>(std::max(0, _wtoi(argv[++i])));
         else if (a == L"--all-plugins") run.allPlugins = true;
+        else if (a == L"--include-bethesda") run.includeBethesda = true;
         else if (a == L"--tags-compat" && more) {
             const std::wstring v = argv[++i];
             if (v != L"analyzer") {
@@ -3411,7 +3423,10 @@ int BashTagsCommand(int argc, wchar_t** argv) {
         _setmode(_fileno(stdout), _O_BINARY);
         fwrite(res.csv.data(), 1, res.csv.size(), stdout);
     }
-    fprintf(stderr, "bash-tags: %zu plugin(s) read, %zu not, %.1f s\n", res.read, res.failed, res.seconds);
+    std::string skippedText;
+    for (const auto& r : res.skippedByReason) skippedText += (skippedText.empty() ? " (" : ", ") + r.first + " " + std::to_string(r.second);
+    if (!skippedText.empty()) skippedText += ")";
+    fprintf(stderr, "bash-tags: %zu plugin(s) read, %zu not, %zu skipped%s, %.1f s\n", res.read, res.failed, res.skipped, skippedText.c_str(), res.seconds);
     return res.failed && !res.read ? 1 : 0;
 }
 

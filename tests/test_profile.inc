@@ -1654,6 +1654,173 @@ void TestProfileThreadsCli() {
     CHECK(strip(ReadBytes(o1 / L"plugins.csv")) == strip(ReadBytes(o4 / L"plugins.csv")));
 }
 
+// ---- plugins that are not scanned as subjects (src/plugin_skip.h) ----
+
+Bytes Tes4Info(uint32_t flags, const char* author, const char* description) {
+    Bytes b = Sub("HEDR", Hedr(1.71f, 0, 0x900));
+    if (author) b = Join({b, Sub("CNAM", Str(author))});
+    if (description) b = Join({b, Sub("SNAM", Str(description))});
+    return Rec("TES4", flags, 0, b);
+}
+
+void TestSkipClassify() {
+    using namespace skqe::profile;
+    // The data file: exactly the 80 Bethesda plugins, the five base masters among them.
+    CHECK(BethesdaPluginNames().size() == 80);
+    for (const char* n : {"skyrim.esm", "update.esm", "dawnguard.esm", "hearthfires.esm", "dragonborn.esm", "ccbgssse002-exoticarrows.esl", "_resourcepack.esl", "ccafdsse001-dwesanctuary.esm"})
+        CHECK(BethesdaPluginNames().count(n) == 1);
+    CHECK(BethesdaPluginNames().count("ctda_test.esp") == 0);
+    // Every one of them is skipped, in any letter case; the same file under another name is not.
+    for (const auto& n : BethesdaPluginNames()) {
+        CHECK(ClassifyHeader(n, "", "", false).reason == "bethesda plugin");
+        std::string up = n;
+        for (auto& c : up) c = static_cast<char>(toupper(static_cast<unsigned char>(c)));
+        CHECK(ClassifyHeader(up, "Bethesda", "", false).reason == "bethesda plugin");
+        CHECK(ClassifyHeader(n, "", "", true).reason.empty());  // --include-bethesda
+    }
+    CHECK(ClassifyHeader("Skyrim.esm.bak.esp", "", "", false).reason.empty());
+    CHECK(ClassifyHeader("MyMod.esp", "me", "", false).reason.empty());
+    // A Bashed Patch: by author, whatever the name; the name alone only gets a note.
+    CHECK(ClassifyHeader("Renamed Thing.esp", "BASHED PATCH", "", false).reason == "bashed patch");
+    CHECK(ClassifyHeader("Renamed Thing.esp", " bashed patch ", "", false).reason == "bashed patch");
+    CHECK(ClassifyHeader("Bashed Patch, 0.esp", "BASHED PATCH", "", true).reason == "bashed patch");
+    {
+        SkipInfo si = ClassifyHeader("Bashed Patch, 3.esp", "Somebody", "", false);
+        CHECK(si.reason.empty() && si.note.find("Bashed Patch") != std::string::npos && si.note.find("Somebody") != std::string::npos);
+        CHECK(ClassifyHeader("bashed patch, 12.ESP", "x", "", false).note.size() > 0);
+        CHECK(ClassifyHeader("Bashed Patch, x.esp", "x", "", false).note.empty());
+        CHECK(ClassifyHeader("Bashed Patch.esp", "x", "", false).note.empty());
+    }
+    // The description block.
+    auto tags = [](const std::string& d) {
+        DescriptionTags t = ParseDescriptionTags(d);
+        std::string s = t.present ? "<" : "none";
+        for (size_t i = 0; i < t.tags.size(); ++i) s += (i ? "|" : "") + t.tags[i];
+        return t.present ? s + ">" : s;
+    };
+    CHECK(tags("") == "none");
+    CHECK(tags("A mod. No tags here.") == "none");
+    CHECK(tags("Text {{BASH:Graphics,Sound}} more") == "<Graphics|Sound>");
+    CHECK(tags("{{BASH:Names}}") == "<Names>");
+    CHECK(tags("{{ bash : Relev , Delev ,, Relev }}") == "<Relev|Delev>");           // case, blanks, empty names, a repeat
+    CHECK(tags("{{BASH:Actors.ACBS,\n  C.Climate}}") == "<Actors.ACBS|C.Climate>");  // a line break is a blank
+    CHECK(tags("{{BASH:namesx,-Names,Bogus Tag}}") == "<namesx|-Names|Bogus Tag>");  // kept as written: unknown names are kept
+    CHECK(tags("{{BASH:}}") == "<>");  // an empty block: the author says no tags
+    CHECK(tags("{{BASH: , }}") == "<>");
+    CHECK(tags("{{BASH:X}} and {{BASH:Y}}") == "<X>");  // the first block counts
+    CHECK(tags("{{BASH:A,B") == "none");                // not closed
+    CHECK(tags("{{BASH:A,B}") == "none");               // one brace
+    CHECK(tags("{{BASH A,B}}") == "none");              // no colon
+    CHECK(tags("{BASH:A}") == "none");
+    CHECK(tags("{{BASHES:A}}") == "none");
+    CHECK(tags("{{BASH:A {{BASH:B}}") == "<A {{BASH:B>");  // [^}]* runs to the first }
+    CHECK(tags("{{BASH A}} then {{BASH:Z}}") == "<Z>");     // a well-formed block counts after a malformed one
+    {
+        SkipInfo si = ClassifyHeader("T.esp", "me", "x {{BASH:Graphics,Sound}}", false);
+        CHECK(si.reason == "tags in description" && si.tags.size() == 2 && si.tags[0] == "Graphics" && si.tags[1] == "Sound");
+        // a block does not hide a Bashed Patch or a Bethesda name
+        CHECK(ClassifyHeader("T.esp", "BASHED PATCH", "{{BASH:Names}}", false).reason == "bashed patch");
+        CHECK(ClassifyHeader("Skyrim.esm", "", "{{BASH:Names}}", false).reason == "bethesda plugin");
+    }
+}
+
+void TestSkipsEndToEnd() {
+    std::error_code ec;
+    auto dir = TestTemp() / L"skips_e2e";
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir);
+    const Bytes body = Top("MISC", MiscRec(0x800, "Thing", "Thing", 1, 1.0f));
+    // A Bethesda base master name, a CC .esl, a Bashed Patch by author under another name, a patch named like one with another
+    // author, a description with tags (two unknown), a description with a malformed block, an empty block, a plain plugin.
+    WriteBytes(dir / L"Skyrim.esm", Join({Tes4Info(1, "Bethesda", ""), body}));
+    WriteBytes(dir / L"ccbgssse002-exoticarrows.esl", Join({Tes4Info(0x201, "Bethesda", ""), body}));
+    WriteBytes(dir / L"My Bash.esp", Join({Tes4Info(0, "BASHED PATCH", "Bashed patch made by Wrye Bash"), body}));
+    WriteBytes(dir / L"Bashed Patch, 1.esp", Join({Tes4Info(0, "Not Wrye", ""), body}));
+    WriteBytes(dir / L"Described.esp", Join({Tes4Info(0, "me", "Does things. {{BASH:Graphics,Sound,Bogus.Tag,Deactivate}}"), body}));
+    WriteBytes(dir / L"Broken Block.esp", Join({Tes4Info(0, "me", "{{BASH:Graphics"), body}));
+    WriteBytes(dir / L"Empty Block.esp", Join({Tes4Info(0, "me", "{{BASH:}}"), body}));
+    WriteBytes(dir / L"Plain.esp", Join({Tes4Info(0, "me", "nothing"), body}));
+    std::vector<std::wstring> files;
+    for (const wchar_t* n : {L"Plain.esp", L"Skyrim.esm", L"ccbgssse002-exoticarrows.esl", L"My Bash.esp", L"Bashed Patch, 1.esp", L"Described.esp", L"Broken Block.esp", L"Empty Block.esp"})
+        files.push_back((dir / n).wstring());
+    Options o = ProfOptions(dir);
+    o.itm = false;
+    for (unsigned threads : {1u, 4u}) {
+        std::vector<std::string> reasons(files.size());
+        std::vector<std::string> tagText(files.size());
+        std::vector<size_t> order;
+        skqe::profile::RunProfiles(g_catalog, o, files, threads, [&](size_t i, Profile& p, bool ok, const std::string&) {
+            CHECK(ok);
+            order.push_back(i);
+            reasons[i] = p.skipReason;
+            for (const auto& t : p.tags) tagText[i] += t.tag + ";";
+            if (!p.skipReason.empty()) CHECK(p.records == 0 && p.masters.empty());  // not read
+            if (p.name == "Described.esp") {
+                CHECK(p.tagSource == "description" && p.tags.size() == 4 && p.tags[0].evidence.size() == 1 &&
+                      p.tags[0].evidence[0].ev.newValue == "{{BASH:Graphics,Sound,Bogus.Tag,Deactivate}}");
+                CHECK(p.note.find("Bogus.Tag") != std::string::npos && p.note.find("Deactivate") == std::string::npos && p.note.find("Sound") == std::string::npos);
+                CHECK(BashTagsCsvRow(p) == "\"Described.esp\",\"Graphics, Sound, Bogus.Tag, Deactivate\"\r\n");
+            }
+            if (p.name == "Bashed Patch, 1.esp") CHECK(p.skipReason.empty() && p.note.find("Not Wrye") != std::string::npos);
+        });
+        CHECK(order.size() == files.size());
+        for (size_t i = 0; i < order.size(); ++i) CHECK(order[i] == i);
+        CHECK(reasons[0].empty() && reasons[1] == "bethesda plugin" && reasons[2] == "bethesda plugin" && reasons[3] == "bashed patch");
+        CHECK(reasons[4].empty() && reasons[5] == "tags in description" && reasons[6].empty() && reasons[7] == "tags in description");
+        CHECK(tagText[7].empty() && tagText[5] == "Graphics;Sound;Bogus.Tag;Deactivate;");
+    }
+    // --include-bethesda scans the Bethesda names; a Bashed Patch is still skipped.
+    {
+        Options o2 = o;
+        o2.includeBethesda = true;
+        std::vector<std::string> reasons(files.size());
+        skqe::profile::RunProfiles(g_catalog, o2, files, 2, [&](size_t i, Profile& p, bool, const std::string&) {
+            reasons[i] = p.skipReason;
+            if (i == 1) CHECK(p.records == 1);
+        });
+        CHECK(reasons[1].empty() && reasons[2].empty() && reasons[3] == "bashed patch");
+    }
+    // skqe bash-tags: no row for a skipped plugin, the tags of the description as the row of a described one; the counts reconcile.
+    {
+        std::string list;
+        for (const auto& f : files) list += "*" + std::filesystem::path(f).filename().string() + "\r\n";
+        WriteText(dir / L"list.txt", list);
+        BashTagsRun r;
+        r.input = (dir / L"list.txt").wstring();
+        r.data = dir.wstring();
+        r.loadOrderFile = (dir / L"list.txt").wstring();
+        r.threads = 3;
+        BashTagsResult res;
+        CHECK(RunBashTags(g_catalog, r, &res));
+        CHECK(res.csv == BashTagsCsvHeader() + "\"Described.esp\",\"Graphics, Sound, Bogus.Tag, Deactivate\"\r\n");
+        CHECK(res.read == 3 && res.failed == 0 && res.skipped == 5 && res.read + res.failed + res.skipped == files.size());
+        std::map<std::string, size_t> by(res.skippedByReason.begin(), res.skippedByReason.end());
+        CHECK(by["bethesda plugin"] == 2 && by["bashed patch"] == 1 && by["tags in description"] == 2);
+        CHECK(res.skippedLines.size() == 5 && res.skippedLines[0] == "Skyrim.esm: bethesda plugin");
+        std::string msgs;
+        for (const auto& m : res.messages) msgs += m + "\n";
+        CHECK(msgs.find("skipped My Bash.esp: bashed patch") != std::string::npos && msgs.find("Bogus.Tag") != std::string::npos &&
+              msgs.find("Bashed Patch, 1.esp: named like a Bashed Patch") != std::string::npos);
+        CHECK(msgs.find("Skyrim.esm") == std::string::npos);  // the Bethesda plugins are counted, not listed
+        r.includeBethesda = true;
+        BashTagsResult inc;
+        CHECK(RunBashTags(g_catalog, r, &inc) && inc.skipped == 3 && inc.read == 5);
+    }
+    // skqeedit profile --out: the plugins table says why, the tags table has the author's tags, the summary counts them.
+    {
+        auto out = TestTemp() / L"skips_tables";
+        std::filesystem::remove_all(out, ec);
+        std::string text = RunSkqeedit(L"profile " + Q(dir / L"Skyrim.esm") + L" " + Q(dir / L"Described.esp") + L" " + Q(dir / L"Plain.esp") + L" --data " + Q(dir) +
+                                       L" --no-itm --out " + Q(out));
+        CHECK(text.find("1 plugin(s) read, 0 not, 2 skipped (bethesda plugin 1, tags in description 1)") != std::string::npos);
+        Bytes pl = ReadBytes(out / L"plugins.csv"), tg = ReadBytes(out / L"tags.csv");
+        std::string pls(pl.begin(), pl.end()), tgs(tg.begin(), tg.end());
+        CHECK(pls.find(",skipped,tag_source,seconds") != std::string::npos);
+        CHECK(pls.find(",bethesda plugin,") != std::string::npos && pls.find(",tags in description,description") != std::string::npos);
+        CHECK(tgs.find("Described.esp") != std::string::npos && tgs.find("Bogus.Tag") != std::string::npos && tgs.find("Skyrim.esm") == std::string::npos);
+    }
+}
+
 void RunProfileTests() {
     TestBashTagsInputs();
     TestBashTagsCli();
@@ -1685,6 +1852,8 @@ void RunProfileTests() {
     TestBashedPatchModels();
     TestRunProfilesOrder();
     TestProfileThreadsCli();
+    TestSkipClassify();
+    TestSkipsEndToEnd();
 }
 
 }  // namespace profile_tests
