@@ -780,15 +780,18 @@ Options
   --include-bethesda    also scan the Bethesda plugins (see Skipped plugins)
   --patterns <file>     pattern catalog (default: see DATA FILES in skqe help)
 
-Skipped plugins (reported on stderr, never scanned, no row)
+Skipped plugins (never scanned; the summary on stderr counts them by reason, and
+Bashed Patches and described plugins are also named there; read + not read +
+skipped = the input)
   - the 80 Bethesda plugins (the 5 base masters and the Creation Club plugins, by
-    file name, data/bethesda_plugins.txt); they stay usable as masters;
-  - a Bashed Patch (TES4 author "BASHED PATCH", whatever the file is called); a
-    plugin only named "Bashed Patch, N.esp" with another author is scanned, and
-    noted;
+    file name, data/bethesda_plugins.txt): no row; they stay usable as masters;
+  - a Bashed Patch (TES4 author exactly "BASHED PATCH", whatever the file is
+    called): no row; a plugin only named "Bashed Patch, N.esp" with another author
+    is scanned, and noted;
   - a plugin whose description holds a {{BASH:Tag1,Tag2}} block: the author's tags
-    win, its row is those tags as written (unknown names are kept and reported).
-  The run summary counts them by reason: read + not read + skipped = the input.
+    win and its row is those tags, put through what Wrye Bash does with a
+    description (old names such as Invent replaced by their successors, removed
+    and unknown names dropped); what was renamed or dropped is reported on stderr.
 
 Identical-to-master checking is off. Exit status: 0, or 1 when no plugin could
 be read, 2 for a refused command line.

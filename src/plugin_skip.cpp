@@ -68,6 +68,79 @@ bool IsSpecialTag(const std::string& tag) {
     return false;
 }
 
+namespace {
+
+// Wrye Bash's renames of old tag names (the replacements of one name in this order) and the tags it dropped altogether. A description's tags are put
+// through them, and then through the list of tags the game knows, as Wrye Bash does when it reads a description.
+struct Alias {
+    const char* from;
+    std::vector<const char*> to;
+};
+const std::vector<Alias>& Aliases() {
+    static const std::vector<Alias> a = {
+        {"Actors.Factions", {"Actors.Factions.Add", "Actors.Factions.Change", "Actors.Factions.Remove"}},
+        {"Actors.Perks.Add", {"NPC.Perks.Add"}},
+        {"Actors.Perks.Change", {"NPC.Perks.Change"}},
+        {"Actors.Perks.Remove", {"NPC.Perks.Remove"}},
+        {"Body-F", {"R.Body-F"}},
+        {"Body-M", {"R.Body-M"}},
+        {"Body-Size-F", {"R.Body-Size-F"}},
+        {"Body-Size-M", {"R.Body-Size-M"}},
+        {"C.GridFlags", {"C.ForceHideLand"}},
+        {"Derel", {"Relations.Remove"}},
+        {"Eyes", {"R.Eyes"}},
+        {"Eyes-D", {"R.Eyes"}},
+        {"Eyes-E", {"R.Eyes"}},
+        {"Eyes-R", {"R.Eyes"}},
+        {"Factions", {"Actors.Factions.Add", "Actors.Factions.Change", "Actors.Factions.Remove"}},
+        {"Hair", {"R.Hair"}},
+        {"Invent", {"Invent.Add", "Invent.Remove"}},
+        {"InventOnly", {"IIM", "Invent.Add", "Invent.Remove"}},
+        {"Npc.EyesOnly", {"NPC.Eyes"}},
+        {"Npc.HairOnly", {"NPC.Hair"}},
+        {"NpcFaces", {"NPC.Eyes", "NPC.Hair", "NPC.FaceGen"}},
+        {"R.Relations", {"R.Relations.Add", "R.Relations.Change", "R.Relations.Remove"}},
+        {"Relations", {"Relations.Add", "Relations.Change"}},
+        {"Voice-F", {"R.Voice-F"}},
+        {"Voice-M", {"R.Voice-M"}},
+    };
+    return a;
+}
+
+}  // namespace
+
+ResolvedTags ResolveDescriptionTags(const std::vector<std::string>& written, const std::function<bool(const std::string&)>& known) {
+    ResolvedTags out;
+    auto have = [&](const std::string& t) {
+        for (const auto& k : out.kept)
+            if (k.tag == t) return true;
+        return false;
+    };
+    auto keep = [&](const std::string& t, const std::string& from) {
+        if (!have(t)) out.kept.push_back({t, from});
+    };
+    for (const auto& t : written) {
+        if (t == "Merge" || t == "ScriptContents") {
+            out.dropped.push_back({t, "removed by Wrye Bash"});
+            continue;
+        }
+        const Alias* alias = nullptr;
+        for (const auto& a : Aliases())
+            if (t == a.from) alias = &a;
+        if (alias) {
+            for (const char* r : alias->to) {
+                if (known(r)) keep(r, t);
+                else out.dropped.push_back({std::string(r) + " (from " + t + ")", "unknown tag"});
+            }
+        } else if (known(t)) {
+            keep(t, "");
+        } else {
+            out.dropped.push_back({t, "unknown tag"});
+        }
+    }
+    return out;
+}
+
 bool LooksLikeBashedPatchName(const std::string& fileName) {
     const std::string l = LowerA(fileName);
     const std::string head = "bashed patch, ", tail = ".esp";
@@ -93,8 +166,10 @@ DescriptionTags ParseDescriptionTags(const std::string& d) {
             if (p < d.size() && d[p] == ':') {
                 ++p;
                 const size_t close = d.find('}', p);
-                if (close != std::string::npos && close + 1 < d.size() && d[close + 1] == '}') {
+                // one or more characters before the first '}', then another '}' (an empty body is no block)
+                if (close != std::string::npos && close > p && close + 1 < d.size() && d[close + 1] == '}') {
                     out.present = true;
+                    out.block = d.substr(at, close + 2 - at);
                     const std::string body = d.substr(p, close - p);
                     size_t s = 0;
                     while (s <= body.size()) {
@@ -111,7 +186,7 @@ DescriptionTags ParseDescriptionTags(const std::string& d) {
                 }
             }
         }
-        at += 2;
+        at += 1;  // a block may start inside a run of braces: {{{BASH:X}}
     }
     return out;
 }
@@ -122,7 +197,7 @@ SkipInfo ClassifyHeader(const std::string& fileName, const std::string& author, 
         info.reason = "bethesda plugin";
         return info;
     }
-    if (LowerA(Strip(author)) == "bashed patch") {
+    if (author == "BASHED PATCH") {  // exact, as Wrye Bash tests it
         info.reason = "bashed patch";
         return info;
     }
@@ -131,6 +206,7 @@ SkipInfo ClassifyHeader(const std::string& fileName, const std::string& author, 
     if (dt.present) {
         info.reason = "tags in description";
         info.tags = dt.tags;
+        info.block = dt.block;
     }
     return info;
 }

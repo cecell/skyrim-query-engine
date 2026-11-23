@@ -1682,7 +1682,8 @@ void TestSkipClassify() {
     CHECK(ClassifyHeader("MyMod.esp", "me", "", false).reason.empty());
     // A Bashed Patch: by author, whatever the name; the name alone only gets a note.
     CHECK(ClassifyHeader("Renamed Thing.esp", "BASHED PATCH", "", false).reason == "bashed patch");
-    CHECK(ClassifyHeader("Renamed Thing.esp", " bashed patch ", "", false).reason == "bashed patch");
+    CHECK(ClassifyHeader("Renamed Thing.esp", "Bashed Patch", "", false).reason.empty());  // exact, as Wrye Bash tests it
+    CHECK(ClassifyHeader("Renamed Thing.esp", " BASHED PATCH ", "", false).reason.empty());
     CHECK(ClassifyHeader("Bashed Patch, 0.esp", "BASHED PATCH", "", true).reason == "bashed patch");
     {
         SkipInfo si = ClassifyHeader("Bashed Patch, 3.esp", "Somebody", "", false);
@@ -1705,8 +1706,11 @@ void TestSkipClassify() {
     CHECK(tags("{{ bash : Relev , Delev ,, Relev }}") == "<Relev|Delev>");           // case, blanks, empty names, a repeat
     CHECK(tags("{{BASH:Actors.ACBS,\n  C.Climate}}") == "<Actors.ACBS|C.Climate>");  // a line break is a blank
     CHECK(tags("{{BASH:namesx,-Names,Bogus Tag}}") == "<namesx|-Names|Bogus Tag>");  // kept as written: unknown names are kept
-    CHECK(tags("{{BASH:}}") == "<>");  // an empty block: the author says no tags
-    CHECK(tags("{{BASH: , }}") == "<>");
+    CHECK(tags("{{BASH:}}") == "none");  // an empty body is no block
+    CHECK(tags("{{BASH:}} {{BASH:X}}") == "<X>");  // the search goes on to a later block
+    CHECK(tags("{{BASH: , }}") == "<>");  // a body with nothing in it: the author says no tags
+    CHECK(tags("{{{BASH:X}}") == "<X>");  // a block starting inside a run of braces
+    CHECK(ParseDescriptionTags("a {{ Bash :X,Y}} b").block == "{{ Bash :X,Y}}");
     CHECK(tags("{{BASH:X}} and {{BASH:Y}}") == "<X>");  // the first block counts
     CHECK(tags("{{BASH:A,B") == "none");                // not closed
     CHECK(tags("{{BASH:A,B}") == "none");               // one brace
@@ -1724,6 +1728,37 @@ void TestSkipClassify() {
     }
 }
 
+void TestResolveDescriptionTags() {
+    using namespace skqe::profile;
+    const auto known = [](const std::string& t) {
+        const auto& names = RealTable().tags();
+        return IsSpecialTag(t) || std::find(names.begin(), names.end(), t) != names.end();
+    };
+    auto show = [&](std::vector<std::string> w) {
+        const ResolvedTags r = ResolveDescriptionTags(w, known);
+        std::string s;
+        for (const auto& k : r.kept) s += k.tag + (k.from.empty() ? "" : "<" + k.from) + ";";
+        s += "|";
+        for (const auto& d : r.dropped) s += d.name + ":" + d.why + ";";
+        return s;
+    };
+    CHECK(show({"Names", "Graphics"}) == "Names;Graphics;|");
+    CHECK(show({"Invent"}) == "Invent.Add<Invent;Invent.Remove<Invent;|");
+    CHECK(show({"Invent", "Invent.Add"}) == "Invent.Add<Invent;Invent.Remove<Invent;|");  // each once
+    CHECK(show({"Factions"}) == "Actors.Factions.Add<Factions;Actors.Factions.Change<Factions;Actors.Factions.Remove<Factions;|");
+    CHECK(show({"Actors.Factions", "Names"}) == "Actors.Factions.Add<Actors.Factions;Actors.Factions.Change<Actors.Factions;Actors.Factions.Remove<Actors.Factions;Names;|");
+    CHECK(show({"InventOnly"}) == "IIM<InventOnly;Invent.Add<InventOnly;Invent.Remove<InventOnly;|");
+    CHECK(show({"Relations"}).find("Relations.Add<Relations;Relations.Change<Relations;") == 0);
+    CHECK(show({"Derel"}) == "Relations.Remove<Derel;|");
+    CHECK(show({"C.GridFlags"}) == "C.ForceHideLand<C.GridFlags;|");
+    CHECK(show({"Actors.Perks.Add"}) == "NPC.Perks.Add<Actors.Perks.Add;|");
+    CHECK(show({"Merge", "ScriptContents"}) == "|Merge:removed by Wrye Bash;ScriptContents:removed by Wrye Bash;");
+    CHECK(show({"Hair"}) == "|R.Hair (from Hair):unknown tag;");  // the successor is not a Skyrim tag
+    CHECK(show({"Deactivate", "NoMerge", "Filter"}) == "Deactivate;NoMerge;Filter;|");
+    CHECK(show({"invent", "C.Region", "-Names"}) == "|invent:unknown tag;C.Region:unknown tag;-Names:unknown tag;");
+    CHECK(show({}) == "|");
+}
+
 void TestSkipsEndToEnd() {
     std::error_code ec;
     auto dir = TestTemp() / L"skips_e2e";
@@ -1736,9 +1771,9 @@ void TestSkipsEndToEnd() {
     WriteBytes(dir / L"ccbgssse002-exoticarrows.esl", Join({Tes4Info(0x201, "Bethesda", ""), body}));
     WriteBytes(dir / L"My Bash.esp", Join({Tes4Info(0, "BASHED PATCH", "Bashed patch made by Wrye Bash"), body}));
     WriteBytes(dir / L"Bashed Patch, 1.esp", Join({Tes4Info(0, "Not Wrye", ""), body}));
-    WriteBytes(dir / L"Described.esp", Join({Tes4Info(0, "me", "Does things. {{BASH:Graphics,Sound,Bogus.Tag,Deactivate}}"), body}));
+    WriteBytes(dir / L"Described.esp", Join({Tes4Info(0, "me", "Does things. {{BASH:Graphics,Invent,Sound,Bogus.Tag,Deactivate,Merge,Body-F,invent}}"), body}));
     WriteBytes(dir / L"Broken Block.esp", Join({Tes4Info(0, "me", "{{BASH:Graphics"), body}));
-    WriteBytes(dir / L"Empty Block.esp", Join({Tes4Info(0, "me", "{{BASH:}}"), body}));
+    WriteBytes(dir / L"Empty Block.esp", Join({Tes4Info(0, "me", "{{BASH: }}"), body}));
     WriteBytes(dir / L"Plain.esp", Join({Tes4Info(0, "me", "nothing"), body}));
     std::vector<std::wstring> files;
     for (const wchar_t* n : {L"Plain.esp", L"Skyrim.esm", L"ccbgssse002-exoticarrows.esl", L"My Bash.esp", L"Bashed Patch, 1.esp", L"Described.esp", L"Broken Block.esp", L"Empty Block.esp"})
@@ -1756,10 +1791,18 @@ void TestSkipsEndToEnd() {
             for (const auto& t : p.tags) tagText[i] += t.tag + ";";
             if (!p.skipReason.empty()) CHECK(p.records == 0 && p.masters.empty());  // not read
             if (p.name == "Described.esp") {
-                CHECK(p.tagSource == "description" && p.tags.size() == 4 && p.tags[0].evidence.size() == 1 &&
-                      p.tags[0].evidence[0].ev.newValue == "{{BASH:Graphics,Sound,Bogus.Tag,Deactivate}}");
-                CHECK(p.note.find("Bogus.Tag") != std::string::npos && p.note.find("Deactivate") == std::string::npos && p.note.find("Sound") == std::string::npos);
-                CHECK(BashTagsCsvRow(p) == "\"Described.esp\",\"Graphics, Sound, Bogus.Tag, Deactivate\"\r\n");
+                // Wrye Bash's reading: Invent becomes Invent.Add and Invent.Remove, Merge is a removed tag, Body-F becomes R.Body-F which Skyrim has no tag for,
+                // Bogus.Tag and the lower-case invent are unknown: dropped. The evidence keeps the block and says what was renamed or dropped.
+                CHECK(p.tagSource == "description" && p.tags.size() == 5 && p.tags[0].evidence.size() == 1);
+                CHECK(p.tags[1].tag == "Invent.Add" && p.tags[1].evidence[0].ev.what == "renamed from Invent" && p.tags[2].tag == "Invent.Remove");
+                CHECK(p.tags[0].evidence[0].ev.what == "author's tag" && p.tags[0].evidence[0].ev.newValue == "Graphics" &&
+                      p.tags[0].evidence[0].ev.oldValue == "{{BASH:Graphics,Invent,Sound,Bogus.Tag,Deactivate,Merge,Body-F,invent}}");
+                CHECK(p.possible.size() == 4 && p.possible[0].tag == "Bogus.Tag" && p.possible[0].evidence[0].ev.what == "dropped: unknown tag" &&
+                      p.possible[1].tag == "Merge" && p.possible[1].evidence[0].ev.what == "dropped: removed by Wrye Bash" && p.possible[2].tag == "R.Body-F (from Body-F)" &&
+                      p.possible[3].tag == "invent");
+                CHECK(p.note.find("Invent -> Invent.Add") != std::string::npos && p.note.find("Bogus.Tag (unknown tag)") != std::string::npos &&
+                      p.note.find("Merge (removed by Wrye Bash)") != std::string::npos);
+                CHECK(BashTagsCsvRow(p) == "\"Described.esp\",\"Graphics, Invent.Add, Invent.Remove, Sound, Deactivate\"\r\n");
             }
             if (p.name == "Bashed Patch, 1.esp") CHECK(p.skipReason.empty() && p.note.find("Not Wrye") != std::string::npos);
         });
@@ -1767,7 +1810,7 @@ void TestSkipsEndToEnd() {
         for (size_t i = 0; i < order.size(); ++i) CHECK(order[i] == i);
         CHECK(reasons[0].empty() && reasons[1] == "bethesda plugin" && reasons[2] == "bethesda plugin" && reasons[3] == "bashed patch");
         CHECK(reasons[4].empty() && reasons[5] == "tags in description" && reasons[6].empty() && reasons[7] == "tags in description");
-        CHECK(tagText[7].empty() && tagText[5] == "Graphics;Sound;Bogus.Tag;Deactivate;");
+        CHECK(tagText[7].empty() && tagText[5] == "Graphics;Invent.Add;Invent.Remove;Sound;Deactivate;");
     }
     // --include-bethesda scans the Bethesda names; a Bashed Patch is still skipped.
     {
@@ -1792,7 +1835,7 @@ void TestSkipsEndToEnd() {
         r.threads = 3;
         BashTagsResult res;
         CHECK(RunBashTags(g_catalog, r, &res));
-        CHECK(res.csv == BashTagsCsvHeader() + "\"Described.esp\",\"Graphics, Sound, Bogus.Tag, Deactivate\"\r\n");
+        CHECK(res.csv == BashTagsCsvHeader() + "\"Described.esp\",\"Graphics, Invent.Add, Invent.Remove, Sound, Deactivate\"\r\n");
         CHECK(res.read == 3 && res.failed == 0 && res.skipped == 5 && res.read + res.failed + res.skipped == files.size());
         std::map<std::string, size_t> by(res.skippedByReason.begin(), res.skippedByReason.end());
         CHECK(by["bethesda plugin"] == 2 && by["bashed patch"] == 1 && by["tags in description"] == 2);
@@ -1817,7 +1860,10 @@ void TestSkipsEndToEnd() {
         std::string pls(pl.begin(), pl.end()), tgs(tg.begin(), tg.end());
         CHECK(pls.find(",skipped,tag_source,seconds") != std::string::npos);
         CHECK(pls.find(",bethesda plugin,") != std::string::npos && pls.find(",tags in description,description") != std::string::npos);
-        CHECK(tgs.find("Described.esp") != std::string::npos && tgs.find("Bogus.Tag") != std::string::npos && tgs.find("Skyrim.esm") == std::string::npos);
+        CHECK(tgs.find("Described.esp") != std::string::npos && tgs.find("Invent.Add") != std::string::npos && tgs.find("Bogus.Tag") == std::string::npos && tgs.find("Skyrim.esm") == std::string::npos);
+        Bytes ev = ReadBytes(out / L"evidence.csv");
+        std::string evs(ev.begin(), ev.end());
+        CHECK(evs.find("renamed from Invent") != std::string::npos && evs.find("dropped: unknown tag") != std::string::npos && evs.find("dropped: removed by Wrye Bash") != std::string::npos);
     }
 }
 
@@ -1853,12 +1899,21 @@ void TestMasterCache() {
         for (auto& c : up) c = static_cast<wchar_t>(towupper(c));
         CHECK(cache.Get(up, &err).get() == got[0]);
     }
-    // A missing master fails the same way every time, and is tried once.
+    // A file that cannot be opened is not remembered (the next Get tries again, and finds the file once it is there); a file that opens but is
+    // not a plugin fails the same way every time and is remembered.
     {
         skqe::profile::MasterCache cache(g_catalog, 1ull << 30);
         std::string e1, e2;
-        CHECK(!cache.Get((g_profDir / L"NoSuch.esm").wstring(), &e1) && !cache.Get((g_profDir / L"NoSuch.esm").wstring(), &e2) && !e1.empty() && e1 == e2);
-        CHECK(cache.stats().opens == 1);
+        const std::wstring later = (g_profDir / L"Later.esm").wstring();
+        std::filesystem::remove(later);
+        CHECK(!cache.Get(later, &e1) && !cache.Get(later, &e2) && !e1.empty() && e1 == e2);
+        CHECK(cache.stats().opens == 0);
+        std::filesystem::copy_file(m1, later, std::filesystem::copy_options::overwrite_existing);
+        CHECK(cache.Get(later, &e1) && cache.stats().opens == 1);
+        const std::wstring junk = (g_profDir / L"Junk.esm").wstring();
+        WriteText(g_profDir / L"Junk.esm", "this is not a plugin");
+        CHECK(!cache.Get(junk, &e1) && !cache.Get(junk, &e2) && !e1.empty() && e1 == e2);
+        CHECK(cache.stats().opens == 2);  // one more, not two
     }
     // The bound: an entry nobody holds is dropped when the cache is over it; one a thread holds stays valid.
     {
@@ -1931,6 +1986,39 @@ void TestRunProfilesSchedule() {
         for (size_t i = 0; i < order.size(); ++i) CHECK(order[i] == i);
         CHECK(records[0] == 1 && records[699] == 7);
     }
+    // The bound on finished profiles holds when the file the sink waits for is a slow one that is running (the biggest file is first in the
+    // input and starts first, the other 400 finish long before it): the workers wait instead of piling their profiles up.
+    {
+        auto d3 = TestTemp() / L"runprofiles_head";
+        std::filesystem::remove_all(d3, ec);
+        std::filesystem::create_directories(d3);
+        std::vector<std::wstring> many;
+        Bytes huge;
+        for (uint32_t i = 0; i < 60000; ++i) huge = Join({huge, MiscRec(0x800 + i, "Thing", "Thing", 1, 1.0f)});
+        WriteBytes(d3 / L"H0.esp", Join({Tes4Of(0, {}), Top("MISC", huge)}));
+        many.push_back((d3 / L"H0.esp").wstring());
+        for (int i = 1; i < 400; ++i) {
+            std::wstring n = L"H" + std::to_wstring(i) + L".esp";
+            WriteBytes(d3 / n, Join({Tes4Of(0, {}), Top("MISC", MiscRec(0x800, "Thing", "Thing", i, 1.0f))}));
+            many.push_back((d3 / n).wstring());
+        }
+        Options o3 = ProfOptions(d3);
+        o3.itm = false;
+        o3.maxPendingProfiles = 8;
+        for (unsigned threads : {2u, 6u}) {
+            skqe::profile::RunStats st;
+            std::vector<size_t> order;
+            skqe::profile::RunProfiles(g_catalog, o3, many, threads, [&](size_t i, Profile&, bool ok, const std::string&) {
+                CHECK(ok);
+                order.push_back(i);
+            }, nullptr, &st);
+            CHECK(order.size() == many.size());
+            for (size_t i = 0; i < order.size(); ++i) CHECK(order[i] == i);
+            CHECK(st.maxPending <= 8 + threads - 1);  // the files already running when the bound is reached still finish
+            CHECK(st.maxPending >= 8);               // and the bound was reached: the test means something
+            CHECK(st.startOrder.size() == many.size() && st.startOrder[0] == 0);
+        }
+    }
     // The start order: with one thread, the biggest file first, then down; ties keep the input order.
     {
         auto d2 = TestTemp() / L"runprofiles_sched2";
@@ -1985,6 +2073,7 @@ void RunProfileTests() {
     TestRunProfilesOrder();
     TestProfileThreadsCli();
     TestSkipClassify();
+    TestResolveDescriptionTags();
     TestSkipsEndToEnd();
     TestMasterCache();
     TestRunProfilesSchedule();

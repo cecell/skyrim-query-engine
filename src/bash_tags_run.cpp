@@ -127,7 +127,9 @@ bool SameContent(const std::wstring& a, const std::wstring& b) {
     return true;
 }
 
-// The profile of a plugin that is not scanned: its name, path and size, the reason, and for "tags in description" the author's tags.
+// The profile of a plugin that is not scanned: its name, path and size, the reason, and for "tags in description" the author's tags as Wrye
+// Bash resolves them (old names replaced, dropped and unknown names left out). The evidence of a kept tag says what it was written as and
+// shows the block; a dropped name is evidence only (Profile::possible, never a tag).
 void FillSkipped(const std::wstring& path, const SkipInfo& si, const Options& opt, Profile* p) {
     *p = Profile();
     p->path = path;
@@ -139,21 +141,33 @@ void FillSkipped(const std::wstring& path, const SkipInfo& si, const Options& op
     p->note = si.note;
     if (si.reason != "tags in description") return;
     p->tagSource = "description";
-    std::string unknown;
-    std::string block;
+    const auto known = [&](const std::string& t) {
+        if (!opt.tags) return true;  // no tag table: nothing to judge by
+        return IsSpecialTag(t) || std::find(opt.tags->tags().begin(), opt.tags->tags().end(), t) != opt.tags->tags().end();
+    };
+    const ResolvedTags rt = ResolveDescriptionTags(si.tags, known);
     uint32_t order = 0;
-    for (const auto& t : si.tags) {
-        block += (block.empty() ? "" : ",") + t;
+    std::string renamed;
+    for (const auto& k : rt.kept) {
         TagRow row;
-        row.tag = t;
+        row.tag = k.tag;
         row.order = ++order;
-        row.evidence.push_back({"TES4 description", bashtags::Evidence{t, "SNAM", "author's tag", "", "{{BASH:" + block + "...}}", false, nullptr}});
+        row.evidence.push_back({"TES4 description", bashtags::Evidence{k.tag, "SNAM", k.from.empty() ? "author's tag" : "renamed from " + k.from, si.block, k.tag, false, nullptr}});
         p->tags.push_back(std::move(row));
-        if (opt.tags && !IsSpecialTag(t) && std::find(opt.tags->tags().begin(), opt.tags->tags().end(), t) == opt.tags->tags().end())
-            unknown += (unknown.empty() ? "" : ", ") + t;
+        if (!k.from.empty()) renamed += (renamed.empty() ? "" : "; ") + k.from + " -> " + k.tag;
     }
-    for (auto& r : p->tags) r.evidence[0].ev.newValue = "{{BASH:" + block + "}}";
-    if (!unknown.empty()) p->note += std::string(p->note.empty() ? "" : "; ") + "unknown tag(s) in the description block (kept): " + unknown;
+    std::string dropped;
+    for (const auto& d : rt.dropped) {
+        TagRow row;
+        row.tag = d.name;
+        row.evidence.push_back({"TES4 description", bashtags::Evidence{d.name, "SNAM", "dropped: " + d.why, si.block, "", true, nullptr}});
+        p->possible.push_back(std::move(row));
+        dropped += (dropped.empty() ? "" : ", ") + d.name + " (" + d.why + ")";
+    }
+    std::string remark;
+    if (!renamed.empty()) remark += "renamed as Wrye Bash does: " + renamed;
+    if (!dropped.empty()) remark += std::string(remark.empty() ? "" : "; ") + "dropped as Wrye Bash does: " + dropped;
+    if (!remark.empty()) p->note += std::string(p->note.empty() ? "" : "; ") + "description " + si.block + ": " + remark;
 }
 
 }  // namespace
@@ -281,34 +295,52 @@ std::vector<std::string> RunProfiles(const PatternCatalog& catalog, const Option
     std::vector<std::unique_ptr<Profile>> slot(n);
     std::vector<char> done(n, 0), ok(n, 0), started(n, 0);
     std::vector<std::string> errs(n);
-    size_t emitted = 0, pending = 0, cursor = 0, lowest = 0;
+    size_t emitted = 0, pending = 0, maxPending = 0, cursor = 0, lowest = 0;
     std::vector<size_t> startOrder;
     startOrder.reserve(n);
     std::mutex mu;
-    // Finished profiles wait for the ones before them in input order. With the biggest first, the file the sink needs next may come late
-    // in the schedule, so a count window over the input order would deadlock. Instead: once kMaxPending finished profiles wait, the
-    // workers take the lowest-numbered file not started yet (the one that holds the emission back) until they are handed over. At most
-    // kMaxPending + threads profiles are ever held, and no worker ever waits for another.
-    constexpr size_t kMaxPending = 256;
+    std::condition_variable room;
+    // Finished profiles wait for the ones before them in input order (`pending` counts them). The bound is Options::maxPendingProfiles:
+    //   - below it a worker takes the next biggest file;
+    //   - at it, if the file the sink needs next (the head, index `emitted`) is not started, a worker takes that one (with the biggest first
+    //     it can be the last one the schedule reaches, so waiting for it to be reached would never end);
+    //   - at it, with the head started, a worker waits: the head is running (a worker has it, and a running file always finishes), and when it
+    //     is handed over the emission goes on and the wait ends. So no worker waits on a file nobody is running: no deadlock.
+    // At most maxPendingProfiles + threads - 1 profiles are ever held (files already running when the bound is reached still finish).
+    const size_t maxPendingCap = std::max<size_t>(1, opt.maxPendingProfiles);
+    enum class Take { Got, Done, Wait };
     auto take = [&](size_t* out) {  // under mu
         while (cursor < n && started[schedule[cursor]]) ++cursor;
         while (lowest < n && started[lowest]) ++lowest;
-        if (lowest >= n) return false;
-        const size_t i = pending >= kMaxPending ? lowest : schedule[cursor];
+        if (lowest >= n) return Take::Done;
+        size_t i;
+        if (pending < maxPendingCap) i = schedule[cursor];
+        else if (!started[emitted]) i = emitted;
+        else return Take::Wait;
         started[i] = 1;
         startOrder.push_back(i);
         *out = i;
-        return true;
+        return Take::Got;
     };
     std::set<std::string> ambiguous;
     auto work = [&]() {
         Profiler profiler(catalog, shared);
         for (;;) {
-            size_t i;
+            size_t i = 0;
+            bool finished = false;
             {
-                std::lock_guard<std::mutex> lock(mu);
-                if (!take(&i)) break;
+                std::unique_lock<std::mutex> lock(mu);
+                for (;;) {
+                    const Take t = take(&i);
+                    if (t == Take::Got) break;
+                    if (t == Take::Done) {
+                        finished = true;
+                        break;
+                    }
+                    room.wait(lock);
+                }
             }
+            if (finished) break;
             auto p = std::make_unique<Profile>();
             std::string e;
             bool good = false;
@@ -321,9 +353,15 @@ std::vector<std::string> RunProfiles(const PatternCatalog& catalog, const Option
                     good = profiler.Run(files[i], p.get(), &e);
                     if (good) p->note = si.note;
                 }
-            } catch (const std::exception& ex) {
+            } catch (...) {
                 good = false;
-                e = ex.what();
+                try {
+                    throw;
+                } catch (const std::exception& ex) {
+                    e = ex.what();
+                } catch (...) {
+                    e = "unknown error";
+                }
                 p->path = files[i];
                 p->name = Narrow(fs::path(files[i]).filename().wstring());
                 p->error = e;
@@ -332,6 +370,7 @@ std::vector<std::string> RunProfiles(const PatternCatalog& catalog, const Option
             slot[i] = std::move(p);
             ok[i] = good, errs[i] = e, done[i] = 1;
             ++pending;
+            maxPending = std::max(maxPending, pending);
             while (emitted < n && done[emitted]) {
                 try {
                     sink(emitted, *slot[emitted], ok[emitted] != 0, errs[emitted]);
@@ -344,6 +383,7 @@ std::vector<std::string> RunProfiles(const PatternCatalog& catalog, const Option
                 ++emitted;
                 --pending;
             }
+            room.notify_all();
         }
         std::lock_guard<std::mutex> lock(mu);
         for (const auto& a : profiler.TakeAmbiguous()) ambiguous.insert(a);
@@ -356,6 +396,7 @@ std::vector<std::string> RunProfiles(const PatternCatalog& catalog, const Option
         stats->threads = threads;
         stats->masters = shared.masterCache->stats();
         stats->startOrder = std::move(startOrder);
+        stats->maxPending = maxPending;
     }
     return {ambiguous.begin(), ambiguous.end()};
 }

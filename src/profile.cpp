@@ -1055,6 +1055,8 @@ void TableWriter::Add(const Profile& p, const Options& opt) {
             w.tags.Row({p.name, path, t.tag, "0", "0", "0", "0", "0"});
             for (const auto& e : t.evidence) w.evidence.Row({p.name, path, t.tag, e.record, e.ev.field, e.ev.what, e.ev.oldValue, e.ev.newValue, "0"});
         }
+        for (const auto& t : p.possible)  // names Wrye Bash drops from a description: evidence only
+            for (const auto& e : t.evidence) w.evidence.Row({p.name, path, t.tag, e.record, e.ev.field, e.ev.what, e.ev.oldValue, e.ev.newValue, "1"});
         return;
     }
     for (size_t i = 0; i < p.masters.size(); ++i) {

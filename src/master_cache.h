@@ -7,7 +7,11 @@
 //   - The cache is bounded by an estimate of the bytes it holds (the mapped file size plus the record index, plus a flat amount for
 //     the string tables a localized plugin loads). When over the bound the least recently used entries that no thread holds are
 //     dropped; an entry in use stays until its users let go (the bound is soft by what is in use).
-//   - A failed open is remembered, so a missing or damaged master is reported once.
+//   - A plugin that opens but cannot be read is remembered, so a damaged master is reported once; a file that cannot be opened for
+//     reading at all (locked, scanned by another process, missing) is not: the next Get tries again.
+//   - The bound counts an estimate, not measured bytes, and is checked on every Get; entries threads still hold are not dropped.
+//   - The key is the path. A master that changes on disk while a cache lives is not noticed: a cache shared across runs (Options::masterCache)
+//     should not outlive a change of the Data folder.
 // Results do not depend on the cache: a plugin is decoded the same however it was reached.
 #pragma once
 

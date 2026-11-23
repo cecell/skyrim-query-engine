@@ -57,6 +57,7 @@ struct Options {
     // keeps a cache of its own, bounded by masterCacheBytes. RunProfiles makes one shared cache for all its threads when this is null.
     std::shared_ptr<MasterCache> masterCache;
     uint64_t masterCacheBytes = 3ull << 30;
+    size_t maxPendingProfiles = 256;     // RunProfiles: finished profiles held while an earlier file is still running (see bash_tags_run.h)
     bool includeBethesda = false;        // scan the Bethesda plugins too (src/plugin_skip.h): off, they are skipped as subjects; a Bashed Patch is never scanned
     size_t maxSignaturesPerType = 30;    // listed per type; the rest become one "(others)" row
     size_t maxCells = 1000;              // cells listed per plugin

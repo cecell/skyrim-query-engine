@@ -1,6 +1,8 @@
 #include "master_cache.h"
 
 #include <algorithm>
+#include <filesystem>
+#include <fstream>
 #include <cwctype>
 
 namespace skqe::profile {
@@ -25,6 +27,7 @@ MasterCache::MasterCache(const PatternCatalog& catalog, uint64_t maxBytes) : cat
 std::shared_ptr<const Plugin> MasterCache::Get(const std::wstring& path, std::string* error) {
     const std::wstring key = KeyOf(path);
     std::unique_lock<std::mutex> lock(mu_);
+    if (bytes_ > maxBytes_) Trim();  // entries released since the last open can go now
     for (;;) {
         auto it = entries_.find(key);
         if (it == entries_.end()) break;
@@ -49,8 +52,23 @@ std::shared_ptr<const Plugin> MasterCache::Get(const std::wstring& path, std::st
         opened = Plugin::Open(path, catalog_, &err);
     } catch (const std::exception& ex) {
         err = ex.what();
+    } catch (...) {
+        err = "unknown error";
+    }
+    // A file that cannot be opened for reading right now (locked, being scanned) is a transient failure: not remembered, the next asker tries again.
+    // A file that opens but is not a readable plugin fails the same way every time: remembered.
+    bool transient = false;
+    if (!opened) {
+        std::ifstream probe(std::filesystem::path(path), std::ios::binary);
+        transient = !probe.good();
     }
     lock.lock();
+    if (transient) {
+        entries_.erase(key);
+        loaded_.notify_all();
+        if (error) *error = err.empty() ? "cannot be read" : err;
+        return nullptr;
+    }
     Entry& e = entries_[key];
     e.loading = false;
     e.used = ++tick_;
