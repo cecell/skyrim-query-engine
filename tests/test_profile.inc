@@ -1821,6 +1821,86 @@ void TestSkipsEndToEnd() {
     }
 }
 
+// ---- the shared master cache (src/master_cache.h) ----
+
+void TestMasterCache() {
+    const std::wstring m1 = (g_profDir / L"M1.esm").wstring(), m2 = (g_profDir / L"M2.esm").wstring();
+    // Concurrent readers get the one plugin, opened once.
+    {
+        skqe::profile::MasterCache cache(g_catalog, 1ull << 30);
+        std::vector<std::thread> pool;
+        std::vector<const skqe::Plugin*> got(8, nullptr);
+        std::atomic<int> bad{0};
+        for (int t = 0; t < 8; ++t)
+            pool.emplace_back([&, t] {
+                for (int k = 0; k < 40; ++k) {
+                    std::string err;
+                    auto p = cache.Get(m1, &err);
+                    if (!p || p->records().size() < 2) ++bad;
+                    if (k == 0) got[t] = p.get();
+                }
+            });
+        for (auto& t : pool) t.join();
+        CHECK(bad == 0);
+        for (int t = 1; t < 8; ++t) CHECK(got[t] == got[0] && got[0]);
+        auto st = cache.stats();
+        CHECK(st.opens == 1 && st.hits == 8 * 40 - 1 && st.evictions == 0);
+        std::string err;
+        auto again = cache.Get(m1, &err);
+        CHECK(again.get() == got[0]);
+        // The key is the path, case-insensitive.
+        std::wstring up = m1;
+        for (auto& c : up) c = static_cast<wchar_t>(towupper(c));
+        CHECK(cache.Get(up, &err).get() == got[0]);
+    }
+    // A missing master fails the same way every time, and is tried once.
+    {
+        skqe::profile::MasterCache cache(g_catalog, 1ull << 30);
+        std::string e1, e2;
+        CHECK(!cache.Get((g_profDir / L"NoSuch.esm").wstring(), &e1) && !cache.Get((g_profDir / L"NoSuch.esm").wstring(), &e2) && !e1.empty() && e1 == e2);
+        CHECK(cache.stats().opens == 1);
+    }
+    // The bound: an entry nobody holds is dropped when the cache is over it; one a thread holds stays valid.
+    {
+        skqe::profile::MasterCache cache(g_catalog, 1);
+        std::string err;
+        auto a = cache.Get(m1, &err);
+        CHECK(a && cache.stats().evictions == 0);  // held: stays
+        auto b = cache.Get(m2, &err);
+        CHECK(b && a->name() == "M1.esm" && b->name() == "M2.esm");
+        a.reset();
+        b.reset();
+        auto c = cache.Get((g_profDir / L"P.esp").wstring(), &err);  // a load trims the entries nobody holds
+        CHECK(c && cache.stats().evictions == 2 && cache.stats().opens == 3);
+        CHECK(cache.Get(m1, &err) && cache.stats().opens == 4);
+    }
+    // The results do not depend on the cache or the thread count: one thread with the default cache, six threads with a cache that
+    // drops everything it can, the same profiles in the same order.
+    {
+        std::vector<std::wstring> files;
+        for (int k = 0; k < 8; ++k)
+            for (const wchar_t* n : {L"P.esp", L"M2.esm", L"M1.esm"}) files.push_back((g_profDir / n).wstring());
+        auto run = [&](unsigned threads, uint64_t cacheBytes) {
+            Options o = ProfOptions(g_profDir);
+            o.itm = false;
+            o.masterCacheBytes = cacheBytes;
+            std::vector<std::string> out(files.size());
+            skqe::profile::RunStats st;
+            skqe::profile::RunProfiles(g_catalog, o, files, threads, [&](size_t i, Profile& p, bool ok, const std::string&) {
+                CHECK(ok);
+                p.seconds = 0;
+                out[i] = skqe::recdiff::Dump(skqe::profile::ToJson(p));
+            }, nullptr, &st);
+            CHECK(st.threads == std::min<unsigned>(threads, static_cast<unsigned>(files.size())));
+            return out;
+        };
+        const auto one = run(1, 1ull << 30);
+        CHECK(one[0].find("\"records\"") != std::string::npos);
+        CHECK(run(6, 1ull << 30) == one);
+        CHECK(run(6, 1) == one);
+    }
+}
+
 void RunProfileTests() {
     TestBashTagsInputs();
     TestBashTagsCli();
@@ -1854,6 +1934,7 @@ void RunProfileTests() {
     TestProfileThreadsCli();
     TestSkipClassify();
     TestSkipsEndToEnd();
+    TestMasterCache();
 }
 
 }  // namespace profile_tests

@@ -120,11 +120,12 @@ struct Profiler::Impl {
     Options opt;
     std::set<std::string> ccc;
     bool haveCcc = false;
-    std::vector<std::pair<std::wstring, std::shared_ptr<Plugin>>> cache;  // most recent last
+    std::shared_ptr<MasterCache> masters;  // Options::masterCache, else a cache of this Profiler's own
     std::set<std::string> ambiguous;
     std::map<std::wstring, bool> sameCache;
 
     Impl(const PatternCatalog& c, Options o) : cat(c), opt(std::move(o)) {
+        masters = opt.masterCache ? opt.masterCache : std::make_shared<MasterCache>(cat, opt.masterCacheBytes);
         if (!opt.cccPath.empty()) {
             std::ifstream f(opt.cccPath);
             std::string line;
@@ -182,22 +183,7 @@ struct Profiler::Impl {
         return true;
     }
 
-    std::shared_ptr<Plugin> OpenCached(const std::wstring& path, std::string* err) {
-        const std::wstring key = LowerW(path);
-        for (size_t i = 0; i < cache.size(); ++i) {
-            if (cache[i].first == key) {
-                auto hit = cache[i];
-                cache.erase(cache.begin() + static_cast<long>(i));
-                cache.push_back(hit);
-                return hit.second;
-            }
-        }
-        std::shared_ptr<Plugin> p = Plugin::Open(path, cat, err);
-        if (!p) return nullptr;
-        cache.emplace_back(key, p);
-        if (cache.size() > 24) cache.erase(cache.begin());
-        return p;
-    }
+    std::shared_ptr<const Plugin> OpenCached(const std::wstring& path, std::string* err) { return masters->Get(path, err); }
 };
 
 Profiler::Profiler(const PatternCatalog& c, Options o) : impl_(new Impl(c, std::move(o))) {}
@@ -273,7 +259,7 @@ bool Profiler::Run(const std::wstring& path, Profile* out, std::string* error) {
     const auto& rawMasters = P.masters();
     const auto names = P.mastersUtf8();
     const size_t M = rawMasters.size();
-    std::vector<std::shared_ptr<Plugin>> mp(M);
+    std::vector<std::shared_ptr<const Plugin>> mp(M);
     for (size_t i = 0; i < M; ++i) {
         MasterRow row;
         row.name = names[i];

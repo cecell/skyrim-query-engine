@@ -257,11 +257,14 @@ bool ReadPluginList(const std::wstring& listFile, std::vector<std::wstring>* fil
 }
 
 std::vector<std::string> RunProfiles(const PatternCatalog& catalog, const Options& opt, const std::vector<std::wstring>& files, unsigned threads,
-                                     const ProfileSink& sink, std::string* sinkError) {
+                                     const ProfileSink& sink, std::string* sinkError, RunStats* stats) {
     if (files.empty()) return {};
     if (opt.itm) threads = 1;
     if (!threads) threads = std::min(16u, std::max(1u, std::thread::hardware_concurrency()));
     threads = std::max(1u, std::min<unsigned>(threads, static_cast<unsigned>(files.size())));
+    // One master cache for every worker: a master is opened and indexed once (master_cache.h), not once per thread.
+    Options shared = opt;
+    if (!shared.masterCache) shared.masterCache = std::make_shared<MasterCache>(catalog, opt.masterCacheBytes);
     std::vector<std::unique_ptr<Profile>> slot(files.size());
     std::vector<char> done(files.size(), 0), ok(files.size(), 0);
     std::vector<std::string> errs(files.size());
@@ -272,7 +275,7 @@ std::vector<std::string> RunProfiles(const PatternCatalog& catalog, const Option
     constexpr size_t kLookAhead = 64;
     std::set<std::string> ambiguous;
     auto work = [&]() {
-        Profiler profiler(catalog, opt);
+        Profiler profiler(catalog, shared);
         for (size_t i; (i = next.fetch_add(1)) < files.size();) {
             {
                 std::unique_lock<std::mutex> lock(mu);
@@ -320,6 +323,10 @@ std::vector<std::string> RunProfiles(const PatternCatalog& catalog, const Option
     for (unsigned t = 1; t < threads; ++t) pool.emplace_back(work);
     work();
     for (auto& t : pool) t.join();
+    if (stats) {
+        stats->threads = threads;
+        stats->masters = shared.masterCache->stats();
+    }
     return {ambiguous.begin(), ambiguous.end()};
 }
 

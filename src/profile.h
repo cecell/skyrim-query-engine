@@ -33,6 +33,7 @@
 #include <vector>
 
 #include "bash_tags.h"
+#include "master_cache.h"
 #include "pattern_engine.h"
 
 namespace skqe::profile {
@@ -52,6 +53,10 @@ struct Options {
     std::vector<std::string> loadOrder;
     bool baseDefining = false;           // compare with the owner master's own copy instead of the winning copy among the masters
     size_t evidencePerTag = 5;
+    // The masters' plugins (opened once, immutable, shared by every Profiler given the same cache; see master_cache.h). Null: the Profiler
+    // keeps a cache of its own, bounded by masterCacheBytes. RunProfiles makes one shared cache for all its threads when this is null.
+    std::shared_ptr<MasterCache> masterCache;
+    uint64_t masterCacheBytes = 3ull << 30;
     bool includeBethesda = false;        // scan the Bethesda plugins too (src/plugin_skip.h): off, they are skipped as subjects; a Bashed Patch is never scanned
     size_t maxSignaturesPerType = 30;    // listed per type; the rest become one "(others)" row
     size_t maxCells = 1000;              // cells listed per plugin
@@ -175,7 +180,7 @@ struct CategoryRule {
 };
 const std::vector<CategoryRule>& CategoryRules();
 
-// One Profiler per thread (its master cache is not shared safely); the pattern catalog and a bashtags::Table may be shared.
+// One Profiler per thread (a Profiler is not thread safe); the pattern catalog, a bashtags::Table and Options::masterCache may be shared.
 class Profiler {
 public:
     Profiler(const PatternCatalog& catalog, Options opt);

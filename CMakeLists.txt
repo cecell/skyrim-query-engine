@@ -62,6 +62,7 @@ add_library(skqe STATIC
     src/profile.cpp
     src/bash_tags_run.cpp
     src/plugin_skip.cpp
+    src/master_cache.cpp
     src/bashed_patch.cpp
     src/dbq.cpp)
 target_include_directories(skqe PUBLIC src)
