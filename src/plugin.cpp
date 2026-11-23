@@ -321,7 +321,8 @@ bool Plugin::RawSubrecords(const Record& r, std::vector<RawSub>* out) const {
 std::vector<Field> Plugin::Fields(const Record& r, const FormIdMap* formIds, const SigFilter* wanted,
                                   RecordLayout* layout, const FormIdCanon* canon) const {
     std::vector<Field> out;
-    std::vector<uint8_t> inflated;
+    out.reserve(16);
+    static thread_local std::vector<uint8_t> inflated;  // one inflate buffer per thread, reused (nothing returned points into it)
     const uint8_t* body;
     size_t size;
     if (!Body(r, &inflated, &body, &size)) {
@@ -387,7 +388,7 @@ std::vector<Field> Plugin::Fields(const Record& r, const FormIdMap* formIds, con
                 hex.push_back(kHex[data[i] >> 4]);
                 hex.push_back(kHex[data[i] & 15]);
             }
-            f.value = Value::Str(hex);
+            f.value = Value::Str(std::move(hex));
         }
         if (layout) {
             if (!f.decoded) flay.cap = FieldCapture{};

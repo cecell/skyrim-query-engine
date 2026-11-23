@@ -136,9 +136,13 @@ bool SameValues(const std::vector<Value>& a, const std::vector<Value>& b) {
 
 bool Decode(const Plugin& plugin, const Record& rec, SigMap* out) {
     out->clear();
-    const Plugin::FormIdMap lower = [&plugin](uint32_t id, const std::string&) { return Value::Str(Lower(plugin.FormKey(id))); };
+    const Plugin::FormIdMap lower = [&plugin](uint32_t id, const std::string&) {
+        std::string k = plugin.FormKey(id);
+        for (auto& c : k) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        return Value::Str(std::move(k));
+    };
     if (rec.flags & 0x00040000u) {  // compressed: it must inflate (an uncompressed body is read in place, nothing to check)
-        std::vector<uint8_t> scratch;
+        static thread_local std::vector<uint8_t> scratch;  // one buffer per thread, reused
         const uint8_t* body;
         size_t size;
         if (!plugin.Body(rec, &scratch, &body, &size)) return false;
@@ -154,16 +158,27 @@ bool Decode(const Plugin& plugin, const Record& rec, SigMap* out) {
 std::vector<std::string> ChangedFields(const SigMap& over, const SigMap& base, DiffStats* stats) {
     std::set<std::string> out;
     uint32_t unknown = 0;
-    std::set<std::string> sigs;
-    for (const auto& e : over) sigs.insert(e.first);
-    for (const auto& e : base) sigs.insert(e.first);
     static const std::vector<Value> kNone;
-    for (const auto& sig : sigs) {
+    // The union of the two copies' signatures in order: a merge of the two sorted maps, no set built per record.
+    auto io = over.begin(), ib = base.begin();
+    while (io != over.end() || ib != base.end()) {
+        const std::string* sigp;
+        const std::vector<Value>* ap = &kNone;
+        const std::vector<Value>* bp = &kNone;
+        if (ib == base.end() || (io != over.end() && io->first < ib->first)) {
+            sigp = &io->first, ap = &io->second;
+            ++io;
+        } else if (io == over.end() || ib->first < io->first) {
+            sigp = &ib->first, bp = &ib->second;
+            ++ib;
+        } else {
+            sigp = &io->first, ap = &io->second, bp = &ib->second;
+            ++io, ++ib;
+        }
+        const std::string& sig = *sigp;
         if (sig == kHeaderFlags32) continue;
-        auto io = over.find(sig);
-        auto ib = base.find(sig);
-        const std::vector<Value>& a = io == over.end() ? kNone : io->second;
-        const std::vector<Value>& b = ib == base.end() ? kNone : ib->second;
+        const std::vector<Value>& a = *ap;
+        const std::vector<Value>& b = *bp;
         if (a.size() != b.size()) {
             out.insert(sig);
             continue;

@@ -458,19 +458,25 @@ bool Profiler::Run(const std::wstring& path, Profile* out, std::string* error) {
             std::set<std::string> fired;
             std::string recText;
             // Every master's own copy of the record, in master list order (the default table asks whether the plugin differs from any).
+            // The winning copy (sb) is already decoded: it is used where it is, not copied; the other masters' copies are decoded into
+            // `copies` (reserved, so the pointers stay valid).
             std::vector<SigMap> copies;
             bashtags::EvalContext ctx;
             if (I.opt.tags->anyMaster()) {
                 copies.reserve(M);
+                ctx.bases.reserve(M);
                 for (size_t j = 0; j < M; ++j) {
                     if (!mp[j] || idxIn[j][idx] < 0) continue;
                     const Record* c = mp[j]->Find((static_cast<uint32_t>(idxIn[j][idx]) << 24) | (r.formId & 0xFFFFFF));
                     if (!c) continue;
+                    if (j == foundAt) {
+                        ctx.bases.push_back(&sb);
+                        continue;
+                    }
                     copies.emplace_back();
-                    if (j == foundAt) copies.back() = sb;
-                    else if (!recdiff::Decode(*mp[j], *c, &copies.back())) copies.pop_back();
+                    if (recdiff::Decode(*mp[j], *c, &copies.back())) ctx.bases.push_back(&copies.back());
+                    else copies.pop_back();
                 }
-                for (const auto& c : copies) ctx.bases.push_back(&c);
             }
             if (ctx.bases.empty()) ctx.bases.push_back(&sb);
             ctx.winner = &sb;
