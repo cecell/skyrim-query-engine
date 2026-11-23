@@ -375,18 +375,27 @@ Skipped plugins. Three kinds of plugin are not scanned as subjects (`src/plugin_
   `--include-bethesda` scans them). They stay usable as masters, and Creation Club masters keep their kind in the masters table;
 - a Bashed Patch: TES4 author exactly `BASHED PATCH` (as Wrye Bash tests it), whatever the file is called, always (also with `--include-bethesda`). A plugin only named
   `Bashed Patch, N.esp` whose author differs is scanned and noted;
-- a plugin whose TES4 description holds a Wrye Bash block `{{BASH:Tag1,Tag2,...}}`: the author's tags win and the records are not read. The block is found the
+- a plugin whose TES4 description holds a Wrye Bash block `{{BASH:Tag1,Tag2,...}}`: the author's tags win and the records are not read, except for the old names Wrye Bash split (below). The block is found the
   way Wrye Bash finds it (`{{ *BASH *:([^}]+)}}`, any case; the first match counts; an empty body is no block; a block may start inside a run of braces; the text is
-  split at commas, each name stripped of blanks) and its names are put through what Wrye Bash does with them: the removed tags (Merge, ScriptContents) are dropped,
-  old names are replaced by their successors (`Invent` by `Invent.Add` and `Invent.Remove`, `Factions` and `Actors.Factions` by `Actors.Factions.Add/Change/Remove`,
-  `Relations`, `InventOnly`, `NpcFaces`, `Derel`, ... the table in `src/plugin_skip.cpp`), and then only the names Wrye Bash knows for Skyrim SE stay (`data/wrye_bash_sse_tags.txt`: its 74 tags, whatever bash tag table the run uses; IIM is
-  Oblivion's, so it is dropped): others, a successor that is not an SSE tag, and lower-case variants are dropped. There is no removal prefix in a description
-  (a leading minus belongs to the BashTags files). A block with nothing left, such as `{{BASH: }}`, is the author saying "no tags".
-A skipped plugin has no row in the `--bash-tags-csv` / `skqe bash-tags` file, except a described one, whose row is the author's tags as resolved above (in the order written, a replaced name expanded in place). In `--out` the plugins table
-has a row for every plugin with the columns `skipped` (the reason: `bethesda plugin`, `bashed patch`, `tags in description`) and `tag_source` (`description`
-for the author's tags, which are then also in `tags.csv` with zero counts and in `evidence.csv`: one row per kept tag, what `author's tag` or `renamed from <name>`, the old value
-the block as found, the new value the tag; one row per dropped name, `possible` = 1, what `dropped: removed by Wrye Bash` or `dropped: unknown tag`); the other tables get nothing
-for it. `--json` gives `skipped`, `tag_source`, `tags`. The summary counts them by reason, and read + not read + skipped is the number of plugins given.
+  split at commas, each name stripped of blanks). Wrye Bash's code is the oracle for what its names mean; each name is one of:
+  - a current SSE tag (`data/wrye_bash_sse_tags.txt`: its 74 tags, whatever bash tag table the run uses): the author's tag, kept without detection, source `description`;
+  - a deprecated tag, removed by Wrye Bash with no successor (`Merge`, `ScriptContents`): not carried forward, reported;
+  - an old name with one successor (18 of them: `Actors.Perks.*`, `Body-*`, `C.GridFlags`, `Derel`, `Eyes*`, `Hair`, `Npc.EyesOnly`, `Npc.HairOnly`, `Voice-*`): a pure rename, Wrye Bash treats it like any other alias, so the successor is emitted in place
+    (source `description`, evidence `renamed from <name>`) and the rename is reported; a successor that is not an SSE tag (`R.Hair`, `R.Eyes`) is dropped and reported as unknown;
+  - an old name Wrye Bash split into several tags (7: `Invent` -> `Invent.Add`, `Invent.Remove`; `InventOnly` -> `IIM`, `Invent.Add`, `Invent.Remove`; `Factions` and `Actors.Factions` -> `Actors.Factions.Add/Change/Remove`;
+    `Relations` -> `Relations.Add`, `Relations.Change`; `R.Relations` -> `R.Relations.Add/Change/Remove`; `NpcFaces` -> `NPC.Eyes`, `NPC.Hair`, `NPC.FaceGen`): the old name is not carried forward and is reported. The plugin is scanned (the run's bash tag
+    table, rules of the successors that are SSE tags only) and only the successors the scan finds are emitted, in Wrye Bash's order where the old name stood, source `detected (split from X)`; the author's block does not decide them. A successor the author
+    also wrote as a current name stays the author's and is not scanned for. No SSE successor (`NpcFaces`, `R.Relations`) means nothing to scan. Without a bash tag table (`--no-tags`) nothing is scanned and the split name is reported "not scanned". With
+    `--tags-compat analyzer` the scan uses the analyzer table's rules for those successors (its table has no `Actors.Factions.Add/Change/Remove` or `Relations.*`, so those are never found) and its substring writer rule is not applied to a described row;
+  - anything else (unknown, `IIM`, a lower-case `invent`, `-Names`): dropped and reported. There is no removal prefix in a description (a leading minus belongs to the BashTags files).
+  A block with nothing left, such as `{{BASH: }}`, is the author saying "no tags" (a split name still scanned for counts as a name left).
+A skipped plugin has no row in the `--bash-tags-csv` / `skqe bash-tags` file, except a described one, whose row is its tags as resolved above (in the order written, a renamed name in place, a split name's detected successors where it stood; the BashTags.csv layout is unchanged). In `--out` the plugins table
+has a row for every plugin with the columns `skipped` (the reason: `bethesda plugin`, `bashed patch`, `tags in description`), `tag_source` (`description`) and four columns for the description's names, before `seconds`: `deprecated_tags` (removed names, `;` joined),
+`split_tags` (split names, `;` joined), `split_found` (`Old:Succ1|Succ2` per split name, empty after the colon when the scan found none, `(not scanned)` when no scan was possible), `renamed_tags` (`Old>New`). The tags of a described plugin are also in `tags.csv`
+(zero counts for the author's tags; the record count of a scan's tag, with empty percentages) with a new last column `source` (`description` or `detected (split from X)`, empty for a computed tag) and in `evidence.csv`: one row per author's tag (what `author's tag` or `renamed from <name>`,
+old value the block as found, new value the tag), one per tag a scan found (the scan's own evidence), and `possible` = 1 rows for what was not carried: `dropped: removed by Wrye Bash`, `dropped: unknown tag`, and for each split name `split: not carried forward; scanned, found ...` or `scanned, none found`;
+the other tables get nothing for it. `--json` gives `skipped`, `tag_source`, `tags`, `tag_sources`, `deprecated_tags`, `split_tags` (`from`, `looked_for`, `found`, `scanned`), `renamed_tags`. The summary counts skipped plugins by reason (read + not read + skipped is the number of plugins given) and,
+when there are described plugins, adds `description tags:` lines: plugins with a block, with deprecated tags (per name), with split tags and with renamed tags, then per split name how many plugins and which successors the scans found.
 
 `--out <folder>` writes one set of CSV tables (a `.i` before `.csv` with `--shard i/n`): `plugins` (one row per plugin), `types` (per
 plugin and type), `signatures` (per plugin, type and field signature, with `tags`, `uncovered_fields` and `all_uncovered` to join

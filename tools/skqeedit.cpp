@@ -2375,7 +2375,8 @@ was not asked to change as it was.
       Not scanned, listed as skipped with a reason in the plugins table (columns skipped, tag_source) and counted in the summary:
       the 80 Bethesda plugins (the base masters and Creation Club plugins, data/bethesda_plugins.txt; --include-bethesda scans
       them), a Bashed Patch (TES4 author "BASHED PATCH"), and a plugin whose description holds a {{BASH:Tag1,Tag2}} block
-      (the author's tags win; reason "tags in description"). A skipped plugin is still usable as a master.
+      (the author's tags win; reason "tags in description"; removed Wrye Bash tags are dropped, the names it split into several tags are
+      not carried but scanned for: only the successors the plugin's records call for are tags). A skipped plugin is still usable as a master.
   skqeedit bashed-patch compare --input <config.json> --patch <patch.esp> --data <Data> --out <folder> [--winner-only] [--no-carry-compression] [--mergers 315|dev] [--threads N]
       Read-only: predicts a bashed patch from the load order and the bash tags applied to each plugin (config.json: loadOrder,
       tags per plugin, importers with their sources, excluded plugins), then compares the prediction with the real patch record

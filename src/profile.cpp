@@ -772,6 +772,13 @@ size_t StrBytes(const std::string& s) { return s.size() + 32; }
 size_t EstimateBytes(const Profile& p) {
     size_t n = sizeof(Profile) + StrBytes(p.name) + StrBytes(p.error) + StrBytes(p.topType) + StrBytes(p.category) + StrBytes(p.categoryRule) +
                StrBytes(p.skipReason) + StrBytes(p.tagSource) + StrBytes(p.note) + p.path.size() * sizeof(wchar_t) + 32;
+    for (const auto& d : p.deprecatedTags) n += StrBytes(d);
+    for (const auto& r : p.renamedTags) n += StrBytes(r.first) + StrBytes(r.second);
+    for (const auto& sp : p.splits) {
+        n += sizeof(SplitRow) + StrBytes(sp.from);
+        for (const auto& t : sp.successors) n += StrBytes(t);
+        for (const auto& t : sp.found) n += StrBytes(t);
+    }
     for (const auto& m : p.masters) n += sizeof(MasterRow) + StrBytes(m.name) + StrBytes(m.note) + m.path.size() * sizeof(wchar_t);
     for (const auto& t : p.types) {
         n += sizeof(TypeRow) + StrBytes(t.type) + StrBytes(t.topSignature);
@@ -779,7 +786,7 @@ size_t EstimateBytes(const Profile& p) {
     }
     for (const auto* list : {&p.tags, &p.possible})
         for (const auto& t : *list) {
-            n += sizeof(TagRow) + StrBytes(t.tag);
+            n += sizeof(TagRow) + StrBytes(t.tag) + StrBytes(t.source);
             for (const auto& e : t.evidence)
                 n += sizeof(TagEvidence) + StrBytes(e.record) + StrBytes(e.ev.tag) + StrBytes(e.ev.field) + StrBytes(e.ev.what) + StrBytes(e.ev.oldValue) + StrBytes(e.ev.newValue);
         }
@@ -809,6 +816,28 @@ Value ToJson(const Profile& p) {
             Value tl = Value::List();
             for (const auto& t : p.tags) tl.Items().push_back(Value::Str(t.tag));
             o.Set("tags", std::move(tl));
+            Value sl = Value::List();
+            for (const auto& t : p.tags) sl.Items().push_back(Value::Str(t.source));
+            o.Set("tag_sources", std::move(sl));
+            Value dep = Value::List();
+            for (const auto& d : p.deprecatedTags) dep.Items().push_back(Value::Str(d));
+            o.Set("deprecated_tags", std::move(dep));
+            Value spl = Value::List();
+            for (const auto& sp : p.splits) {
+                Value x = Value::Map();
+                x.Set("from", Value::Str(sp.from));
+                Value want = Value::List(), found = Value::List();
+                for (const auto& t : sp.successors) want.Items().push_back(Value::Str(t));
+                for (const auto& t : sp.found) found.Items().push_back(Value::Str(t));
+                x.Set("looked_for", std::move(want));
+                x.Set("found", std::move(found));
+                x.Set("scanned", Value::Bool(sp.scanned));
+                spl.Items().push_back(std::move(x));
+            }
+            o.Set("split_tags", std::move(spl));
+            Value ren = Value::List();
+            for (const auto& r : p.renamedTags) ren.Items().push_back(Value::Str(r.first + ">" + r.second));
+            o.Set("renamed_tags", std::move(ren));
         }
         if (!p.note.empty()) o.Set("note", Value::Str(p.note));
         return o;
@@ -1038,13 +1067,13 @@ TableWriter::TableWriter(const std::wstring& dir, const std::string& suffix) : i
          "records,new_records,override_records,new_pct,override_pct,only_overrides,injected,deleted,identical_by_diff,itm,itm_known,unresolved,base_unknown,"
          "bad_owner_index,new_refs,new_ref_cells,new_ref_interior_cells,new_ref_worlds,new_ref_types,top_type,top_type_share,dominant50,"
          "dominant75,dominant90,owner_mods,patch_like,tags,possible_tags,focused75_types,focused90_types,unknown_text,changed_overrides,overrides_with_uncovered,"
-         "pct_overrides_with_uncovered,overrides_all_uncovered,pct_overrides_all_uncovered,category,category_rule,skipped,tag_source,seconds");
+         "pct_overrides_with_uncovered,overrides_all_uncovered,pct_overrides_all_uncovered,category,category_rule,skipped,tag_source,deprecated_tags,split_tags,split_found,renamed_tags,seconds");
     open(impl_->types, L"types",
          "plugin,path,type,total,new,override,injected,resolved,deleted,identical_by_diff,changed,itm,unresolved,base_unknown,top_signature,top_share,cover75_sigs,"
          "cover75_fields,cover90_sigs,cover90_fields,focused75,focused90,with_uncovered,all_uncovered");
     open(impl_->sigs, L"signatures", "plugin,path,type,signature,count,fields,share_of_overrides,tags,uncovered_fields,all_uncovered");
     open(impl_->masters, L"masters", "plugin,path,order,master,kind,found,master_path,overridden,note");
-    open(impl_->tags, L"tags", "plugin,path,tag,records,pct_of_records,pct_of_overrides,new_records,override_records");
+    open(impl_->tags, L"tags", "plugin,path,tag,records,pct_of_records,pct_of_overrides,new_records,override_records,source");
     open(impl_->uncovered, L"uncovered", "plugin,path,type,field,records,example_record,example_old,example_new");
     open(impl_->evidence, L"evidence", "plugin,path,tag,record,field,what,old,new,possible");
     open(impl_->cells, L"cells", "plugin,path,cell,edid,world,new_cell,refs,refs_by_type");
@@ -1065,6 +1094,12 @@ void TableWriter::Add(const Profile& p, const Options& opt) {
     std::vector<std::string> tagNames, possibleNames;
     for (auto& t : p.tags) tagNames.push_back(t.tag);
     for (auto& t : p.possible) possibleNames.push_back(t.tag + ":" + std::to_string(t.records));
+    std::vector<std::string> splitNames, splitFound, renamedText;
+    for (const auto& sp : p.splits) {
+        splitNames.push_back(sp.from);
+        splitFound.push_back(sp.from + ":" + (sp.scanned ? Join(sp.found, "|") : "(not scanned)"));
+    }
+    for (const auto& r : p.renamedTags) renamedText.push_back(r.first + ">" + r.second);
     const double nn = p.records ? static_cast<double>(p.added) / p.records : 0;
     const double oo = p.records ? static_cast<double>(p.overrides) / p.records : 0;
     w.plugins.Row({p.name, path, N(p.size), B(p.esm), B(p.esl), B(p.localized), p.error, N(p.masters.size()), N(kinds[0]), N(kinds[1]),
@@ -1074,12 +1109,13 @@ void TableWriter::Add(const Profile& p, const Options& opt) {
                    Join(nrt, ";"), p.topType, Num(p.topTypeShare), B(p.dominant50), B(p.dominant75), B(p.dominant90), N(p.ownerMods),
                    B(p.patchLike), Join(tagNames, ";"), Join(possibleNames, ";"), Join(p.focused75Types, ";"), Join(p.focused90Types, ";"), N(p.unknownText),
                    N(p.changedOverrides), N(p.withUncovered), Num(p.overrides ? 100.0 * p.withUncovered / p.overrides : 0), N(p.allUncovered),
-                   Num(p.overrides ? 100.0 * p.allUncovered / p.overrides : 0), p.category, p.categoryRule, p.skipReason, p.tagSource, Num(p.seconds)});
+                   Num(p.overrides ? 100.0 * p.allUncovered / p.overrides : 0), p.category, p.categoryRule, p.skipReason, p.tagSource, Join(p.deprecatedTags, ";"), Join(splitNames, ";"), Join(splitFound, ";"), Join(renamedText, ";"), Num(p.seconds)});
     fflush(w.plugins.f);
     if (!p.error.empty()) return;
     if (!p.skipReason.empty()) {  // not scanned: the plugins row says why; the author's tags (tags in description) go to the tags and evidence tables
         for (const auto& t : p.tags) {
-            w.tags.Row({p.name, path, t.tag, "0", "0", "0", "0", "0"});
+            const char* z = t.source.compare(0, 8, "detected") == 0 ? "" : "0";  // a scan of the successors only: no share of the plugin's records
+            w.tags.Row({p.name, path, t.tag, N(t.records), z, z, z, z, t.source});
             for (const auto& e : t.evidence) w.evidence.Row({p.name, path, t.tag, e.record, e.ev.field, e.ev.what, e.ev.oldValue, e.ev.newValue, "0"});
         }
         for (const auto& t : p.possible)  // names Wrye Bash drops from a description: evidence only
@@ -1109,7 +1145,7 @@ void TableWriter::Add(const Profile& p, const Options& opt) {
         if (others) w.sigs.Row({p.name, path, t.type, "(others: " + std::to_string(otherSigs) + " signatures)", N(others), "", Num(otherShare), "", "", ""});
     }
     for (const auto& t : p.tags) {
-        w.tags.Row({p.name, path, t.tag, N(t.records), Num(p.records ? 100.0 * t.records / p.records : 0), Num(p.overrides ? 100.0 * t.records / p.overrides : 0), N(p.added), N(p.overrides)});
+        w.tags.Row({p.name, path, t.tag, N(t.records), Num(p.records ? 100.0 * t.records / p.records : 0), Num(p.overrides ? 100.0 * t.records / p.overrides : 0), N(p.added), N(p.overrides), t.source});
         for (const auto& e : t.evidence)
             w.evidence.Row({p.name, path, t.tag, e.record, e.ev.field, e.ev.what, e.ev.oldValue, e.ev.newValue, "0"});
     }
@@ -1123,6 +1159,40 @@ void TableWriter::Add(const Profile& p, const Options& opt) {
         for (auto& e : c.refs) by.push_back(e.first + ":" + std::to_string(e.second)), n += e.second;
         w.cells.Row({p.name, path, c.cell, c.edid, c.world, B(c.newCell), N(n), Join(by, ";")});
     }
+}
+
+void DescriptionTagStats::Add(const Profile& p) {
+    if (p.skipReason != "tags in description") return;
+    ++described;
+    if (!p.deprecatedTags.empty()) ++deprecatedPlugins;
+    for (const auto& d : p.deprecatedTags) ++deprecated[d];
+    if (!p.splits.empty()) ++splitPlugins;
+    if (!p.renamedTags.empty()) ++renamedPlugins;
+    for (const auto& sp : p.splits) {
+        Split& s = splits[sp.from];
+        ++s.plugins;
+        if (!sp.scanned) ++s.notScanned;
+        else if (sp.found.empty()) ++s.noneFound;
+        for (const auto& t : sp.found) ++s.found[t];
+    }
+}
+
+std::vector<std::string> DescriptionTagStats::Lines() const {
+    std::vector<std::string> out;
+    if (!described) return out;
+    std::string dep;
+    for (const auto& d : deprecated) dep += (dep.empty() ? " (" : ", ") + d.first + " " + std::to_string(d.second);
+    if (!dep.empty()) dep += ")";
+    out.push_back("description tags: " + std::to_string(described) + " plugin(s) with a block; deprecated tags in " + std::to_string(deprecatedPlugins) + dep +
+                  "; split tags in " + std::to_string(splitPlugins) + "; renamed tags in " + std::to_string(renamedPlugins));
+    for (const auto& sp : splits) {
+        std::string f;
+        for (const auto& t : sp.second.found) f += ", " + t.first + " " + std::to_string(t.second);
+        if (sp.second.noneFound) f += ", none found " + std::to_string(sp.second.noneFound);
+        if (sp.second.notScanned) f += ", not scanned " + std::to_string(sp.second.notScanned);
+        out.push_back("  split " + sp.first + ": " + std::to_string(sp.second.plugins) + " plugin(s); found" + (f.empty() ? "" : ":" + f.substr(1)));
+    }
+    return out;
 }
 
 }  // namespace skqe::profile

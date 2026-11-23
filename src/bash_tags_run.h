@@ -41,6 +41,7 @@ struct BashTagsResult {
     size_t skipped = 0;
     std::vector<std::string> skippedLines;
     std::vector<std::pair<std::string, size_t>> skippedByReason;  // reason, count
+    DescriptionTagStats descTags;  // the deprecated, split and renamed names of the description blocks, and what the scans for the split ones found
     double seconds = 0;
 };
 

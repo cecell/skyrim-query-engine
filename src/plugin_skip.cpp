@@ -126,25 +126,38 @@ ResolvedTags ResolveDescriptionTags(const std::vector<std::string>& written, con
     ResolvedTags out;
     auto have = [&](const std::string& t) {
         for (const auto& k : out.kept)
-            if (k.tag == t) return true;
+            if (!k.split && k.tag == t) return true;
         return false;
     };
     auto keep = [&](const std::string& t, const std::string& from) {
-        if (!have(t)) out.kept.push_back({t, from});
+        if (!have(t)) out.kept.push_back({t, from, false});
     };
     for (const auto& t : written) {
         if (t == "Merge" || t == "ScriptContents") {
             out.dropped.push_back({t, "removed by Wrye Bash"});
+            out.deprecated.push_back(t);
             continue;
         }
         const Alias* alias = nullptr;
         for (const auto& a : Aliases())
             if (t == a.from) alias = &a;
-        if (alias) {
+        if (alias && alias->to.size() > 1) {  // split into several tags: scanned for, not carried forward
+            bool again = false;
+            for (const auto& s : out.splits) again = again || s.from == t;
+            if (again) continue;
+            SplitTag st;
+            st.from = t;
             for (const char* r : alias->to) {
-                if (known(r)) keep(r, t);
+                st.successors.push_back(r);
+                if (known(r)) st.known.push_back(r);
                 else out.dropped.push_back({std::string(r) + " (from " + t + ")", "unknown tag"});
             }
+            out.splits.push_back(st);
+            out.kept.push_back({"", t, true});
+        } else if (alias) {  // one successor: a rename
+            const char* r = alias->to[0];
+            if (known(r)) keep(r, t);
+            else out.dropped.push_back({std::string(r) + " (from " + t + ")", "unknown tag"});
         } else if (known(t)) {
             keep(t, "");
         } else {

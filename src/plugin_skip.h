@@ -9,9 +9,11 @@
 //      are not read. The block is found as Wrye Bash finds it (the pattern {{ *BASH *:([^}]+)}}, case-insensitive; the first
 //      match counts, an empty body is no block, a block may start inside a run of braces; the text after the colon is split at commas,
 //      each name stripped of blanks) and its names are put through what Wrye Bash does with them (ResolveDescriptionTags): the names
-//      it dropped (Merge, ScriptContents) go, old names are replaced by their successors (Invent -> Invent.Add, Invent.Remove; ...),
-//      and names Wrye Bash does not know for SSE (IsWryeBashSseTag) are dropped. There is no removal prefix in a description (a leading minus belongs to the
-//      BashTags files): "-Names" is an unknown name. A block with nothing left (for example {{BASH: }}) is the author saying "no tags".
+//      it dropped (Merge, ScriptContents) go and are reported, old names with one successor are renamed in place, old names it split into
+//      several tags (Invent -> Invent.Add, Invent.Remove; ...) are not carried forward: the plugin is scanned for the successors that
+//      are SSE tags and only what the scan finds is carried (SplitTag; the scan is in bash_tags_run.cpp), and names Wrye Bash does not know
+//      for SSE (IsWryeBashSseTag) are dropped. There is no removal prefix in a description (a leading minus belongs to the BashTags files):
+//      "-Names" is an unknown name. A block with nothing left (for example {{BASH: }}) is the author saying "no tags".
 // Only the TES4 record is read to decide.
 #pragma once
 
@@ -38,19 +40,30 @@ struct DescriptionTags {
 DescriptionTags ParseDescriptionTags(const std::string& description);
 
 struct ResolvedTag {
-    std::string tag;
-    std::string from;  // the name as written when this one replaced it (Invent), else empty
+    std::string tag;   // empty for a split placeholder
+    std::string from;  // the name as written when this one replaced it (Derel -> Relations.Remove), else empty; a split placeholder: the old name
+    bool split = false;  // the place in the order where a split old name stood (see SplitTag); its successors are found by scanning the plugin
+};
+// An old name Wrye Bash replaced by several successors (Invent -> Invent.Add, Invent.Remove). It is not carried forward: the caller scans the plugin
+// for `known` (the successors that are SSE tags) and carries what the scan finds.
+struct SplitTag {
+    std::string from;
+    std::vector<std::string> successors;  // every successor, in Wrye Bash's order
+    std::vector<std::string> known;       // the successors `known` accepts (the SSE tags), in the same order
 };
 struct DroppedTag {
     std::string name;
     std::string why;  // "removed by Wrye Bash" or "unknown tag"
 };
 struct ResolvedTags {
-    std::vector<ResolvedTag> kept;  // in the order written (a replaced name expands in place), each once
+    std::vector<ResolvedTag> kept;  // in the order written, each once: author's tags, one-to-one renames in place, a placeholder where a split name stood
     std::vector<DroppedTag> dropped;
+    std::vector<std::string> deprecated;  // the names Wrye Bash removed with no successor (also in `dropped`, why "removed by Wrye Bash")
+    std::vector<SplitTag> splits;         // the names that became several tags, in the order written, each once (its placeholder is in `kept`)
 };
-// What Wrye Bash makes of the names a description lists: removed names dropped, old names replaced by their successors, then only the
-// names `known` accepts stay (the replacements too: a successor the game has no tag for is dropped).
+// What Wrye Bash makes of the names a description lists, with one change: a name it split into several tags is not expanded (see SplitTag).
+// Removed names are dropped and reported (`deprecated`); an old name with one successor is renamed in place; then only the names `known` accepts
+// stay (the replacements too: a successor the game has no tag for is dropped).
 ResolvedTags ResolveDescriptionTags(const std::vector<std::string>& written, const std::function<bool(const std::string&)>& known);
 
 struct SkipInfo {

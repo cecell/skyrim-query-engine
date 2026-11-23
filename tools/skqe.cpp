@@ -792,8 +792,12 @@ skipped = the input)
     is scanned, and noted;
   - a plugin whose description holds a {{BASH:Tag1,Tag2}} block: the author's tags
     win and its row is those tags, put through what Wrye Bash does with a
-    description (old names such as Invent replaced by their successors, removed
-    and unknown names dropped); what was renamed or dropped is reported on stderr.
+    description: a removed tag (Merge, ScriptContents) and unknown names are
+    dropped; an old name with one successor is renamed; an old name Wrye Bash
+    split into several tags (Invent, Factions, Actors.Factions, Relations, ...) is
+    not carried forward: the plugin is scanned for those successors only and the
+    ones found are the tags. What was renamed, dropped or split, and what the
+    scans found, is reported on stderr and counted in the summary.
 
 Identical-to-master checking is off. Exit status: 0, or 1 when no plugin could
 be read, 2 for a refused command line.
@@ -3433,6 +3437,7 @@ int BashTagsCommand(int argc, wchar_t** argv) {
     for (const auto& r : res.skippedByReason) skippedText += (skippedText.empty() ? " (" : ", ") + r.first + " " + std::to_string(r.second);
     if (!skippedText.empty()) skippedText += ")";
     fprintf(stderr, "bash-tags: %zu plugin(s) read, %zu not, %zu skipped%s, %.1f s\n", res.read, res.failed, res.skipped, skippedText.c_str(), res.seconds);
+    for (const auto& l : res.descTags.Lines()) fprintf(stderr, "bash-tags: %s\n", l.c_str());
     return res.failed && !res.read ? 1 : 0;
 }
 

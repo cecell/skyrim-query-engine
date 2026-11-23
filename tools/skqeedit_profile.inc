@@ -88,6 +88,7 @@ int CmdProfile(const std::vector<std::wstring>& args) {
     std::wstring out, tagsCsv, loadOrder, tagsFile, itmMasters, ccc, shardText;
     bool json = false, csv = false, noItm = false, noTags = false, orderedLists = false, compat = false;
     std::map<std::string, size_t> skippedBy;
+    skqe::profile::DescriptionTagStats descStats;
     int shard = 0, shards = 1;
     unsigned threads = 0;
     skqe::profile::Options opt;
@@ -205,6 +206,7 @@ int CmdProfile(const std::vector<std::wstring>& args) {
     const size_t allCount = files.size();
     const std::vector<std::string> ambiguousMasters = skqe::profile::RunProfiles(cat, opt, mineFiles, threads, [&](size_t i, skqe::profile::Profile& p, bool ok, const std::string& err) {
         ++mine;
+        if (ok) descStats.Add(p);
         if (ok && !p.skipReason.empty()) ++skippedBy[p.skipReason];
         else ok ? ++done : ++failed;
         if (!ok) fprintf(stderr, "%ls: %s\n", mineFiles[i].c_str(), err.c_str());
@@ -241,5 +243,9 @@ int CmdProfile(const std::vector<std::wstring>& args) {
     if (!skippedText.empty()) skippedText += ")";
     if (writer) printf("profile: %zu plugin(s) read, %zu not, %zu skipped%s, tables in %ls\n", done, failed, skipped, skippedText.c_str(), out.c_str());
     else if (skipped) fprintf(stderr, "profile: %zu plugin(s) read, %zu not, %zu skipped%s\n", done, failed, skipped, skippedText.c_str());
+    for (const auto& l : descStats.Lines()) {
+        if (writer) printf("profile: %s\n", l.c_str());
+        else fprintf(stderr, "profile: %s\n", l.c_str());
+    }
     return failed && !done ? 1 : 0;
 }

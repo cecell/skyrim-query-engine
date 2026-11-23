@@ -127,10 +127,15 @@ bool SameContent(const std::wstring& a, const std::wstring& b) {
     return true;
 }
 
+// Scans a plugin for only some tags (the successors of the split old names of a description): fills *found with the tag rows (evidence kept, rule pointers
+// cleared). False with *err when it cannot be done (no tag table, the plugin could not be read).
+using SplitScan = std::function<bool(const std::wstring& path, const std::set<std::string>& tags, std::vector<TagRow>* found, std::string* err)>;
+
 // The profile of a plugin that is not scanned: its name, path and size, the reason, and for "tags in description" the author's tags as Wrye
-// Bash resolves them (old names replaced, dropped and unknown names left out). The evidence of a kept tag says what it was written as and
-// shows the block; a dropped name is evidence only (Profile::possible, never a tag).
-void FillSkipped(const std::wstring& path, const SkipInfo& si, const Options& opt, Profile* p) {
+// Bash resolves them (one-to-one renames applied, removed and unknown names left out) and, for the names Wrye Bash split into several tags, the
+// successors that a scan of the plugin finds (`scan`; those names are not carried forward and the author's description does not decide them).
+// The evidence of a kept tag says what it was written as and shows the block; a dropped name is evidence only (Profile::possible, never a tag).
+void FillSkipped(const std::wstring& path, const SkipInfo& si, const Options& opt, Profile* p, const SplitScan& scan) {
     *p = Profile();
     p->path = path;
     p->name = Narrow(fs::path(path).filename().wstring());
@@ -143,15 +148,66 @@ void FillSkipped(const std::wstring& path, const SkipInfo& si, const Options& op
     p->tagSource = "description";
     // Judged by Wrye Bash's tag list for SSE, not by the table the run uses (an analyzer-mode or missing table changes nothing here).
     const ResolvedTags rt = ResolveDescriptionTags(si.tags, [](const std::string& t) { return IsWryeBashSseTag(t); });
+    // What the scan looks for: the SSE successors of the split names that the author did not write himself (a current name written explicitly stays his).
+    std::set<std::string> authors;
+    for (const auto& k : rt.kept)
+        if (!k.split) authors.insert(k.tag);
+    std::set<std::string> want;
+    for (const auto& st : rt.splits)
+        for (const auto& t : st.known)
+            if (!authors.count(t)) want.insert(t);
+    std::vector<TagRow> foundRows;
+    std::string scanError;
+    bool scanned = true;
+    if (!want.empty()) scanned = scan && scan(path, want, &foundRows, &scanError);
+    if (!want.empty() && !scanned && scanError.empty()) scanError = "no bash tag table";
+    std::map<std::string, const TagRow*> foundBy;
+    for (const auto& r : foundRows) foundBy[r.tag] = &r;
+
+    p->deprecatedTags = rt.deprecated;
     uint32_t order = 0;
     std::string renamed;
+    std::set<std::string> emitted;
     for (const auto& k : rt.kept) {
-        TagRow row;
-        row.tag = k.tag;
-        row.order = ++order;
-        row.evidence.push_back({"TES4 description", bashtags::Evidence{k.tag, "SNAM", k.from.empty() ? "author's tag" : "renamed from " + k.from, si.block, k.tag, false, nullptr}});
-        p->tags.push_back(std::move(row));
-        if (!k.from.empty()) renamed += (renamed.empty() ? "" : "; ") + k.from + " -> " + k.tag;
+        if (!k.split) {
+            TagRow row;
+            row.tag = k.tag;
+            row.order = ++order;
+            row.source = "description";
+            row.evidence.push_back({"TES4 description", bashtags::Evidence{k.tag, "SNAM", k.from.empty() ? "author's tag" : "renamed from " + k.from, si.block, k.tag, false, nullptr}});
+            p->tags.push_back(std::move(row));
+            emitted.insert(k.tag);
+            if (!k.from.empty()) {
+                renamed += (renamed.empty() ? "" : "; ") + k.from + " -> " + k.tag;
+                p->renamedTags.push_back({k.from, k.tag});
+            }
+            continue;
+        }
+        // A split name: the successors the scan found, in Wrye Bash's order, each once. Another split name that lists the same successor shares the row.
+        const SplitTag* st = nullptr;
+        for (const auto& x : rt.splits)
+            if (x.from == k.from) st = &x;
+        SplitRow sr;
+        sr.from = st->from;
+        sr.scanned = scanned;
+        for (const auto& t : st->known) {
+            if (authors.count(t)) continue;
+            sr.successors.push_back(t);
+            auto f = foundBy.find(t);
+            if (f == foundBy.end()) continue;
+            sr.found.push_back(t);
+            if (emitted.count(t)) continue;
+            std::string from = st->from;
+            for (const auto& other : rt.splits)  // every split name that lists this tag
+                if (other.from != st->from && std::find(other.known.begin(), other.known.end(), t) != other.known.end()) from += ", " + other.from;
+            TagRow row = *f->second;
+            row.order = ++order;
+            row.source = "detected (split from " + from + ")";
+            p->tags.push_back(std::move(row));
+            emitted.insert(t);
+        }
+        if (sr.successors.empty()) sr.scanned = true;
+        p->splits.push_back(std::move(sr));
     }
     std::string dropped;
     for (const auto& d : rt.dropped) {
@@ -161,9 +217,28 @@ void FillSkipped(const std::wstring& path, const SkipInfo& si, const Options& op
         p->possible.push_back(std::move(row));
         dropped += (dropped.empty() ? "" : ", ") + d.name + " (" + d.why + ")";
     }
+    std::string splitText;
+    for (const auto& sr : p->splits) {
+        std::string list, found;
+        for (const auto& t : sr.successors) list += (list.empty() ? "" : ", ") + t;
+        for (const auto& t : sr.found) found += (found.empty() ? "" : ", ") + t;
+        const std::string what = sr.successors.empty() ? "nothing to scan" : !sr.scanned ? "not scanned (" + scanError + ")" : (found.empty() ? "scanned, none found" : "scanned, found " + found);
+        splitText += (splitText.empty() ? "" : "; ") + sr.from + " -> " + (list.empty() ? "no SSE tag left to scan" : list) + ": " + what;
+        TagRow row;
+        row.tag = sr.from;
+        row.evidence.push_back({"TES4 description", bashtags::Evidence{sr.from, "SNAM", "split: not carried forward; " + what, si.block, list, true, nullptr}});
+        p->possible.push_back(std::move(row));
+    }
     std::string remark;
-    if (!renamed.empty()) remark += "renamed as Wrye Bash does: " + renamed;
-    if (!dropped.empty()) remark += std::string(remark.empty() ? "" : "; ") + "dropped as Wrye Bash does: " + dropped;
+    auto add = [&](const std::string& t) { remark += (remark.empty() ? "" : "; ") + t; };
+    if (!rt.deprecated.empty()) {
+        std::string d;
+        for (const auto& x : rt.deprecated) d += (d.empty() ? "" : ", ") + x;
+        add("deprecated by Wrye Bash, not carried forward: " + d);
+    }
+    if (!splitText.empty()) add("split by Wrye Bash, not carried forward, the plugin is scanned for the successors: " + splitText);
+    if (!renamed.empty()) add("renamed as Wrye Bash does: " + renamed);
+    if (!dropped.empty()) add("dropped as Wrye Bash does: " + dropped);
     if (!remark.empty()) p->note += std::string(p->note.empty() ? "" : "; ") + "description " + si.block + ": " + remark;
 }
 
@@ -322,8 +397,41 @@ std::vector<std::string> RunProfiles(const PatternCatalog& catalog, const Option
         return Take::Got;
     };
     std::set<std::string> ambiguous;
+    // Tables with only the rules of some tags, for the scans of described plugins (shared by the workers, never freed before the run ends).
+    std::mutex subsetMu;
+    std::map<std::string, std::unique_ptr<bashtags::Table>> subsets;
+    auto subsetFor = [&](const std::set<std::string>& tags) -> const bashtags::Table* {
+        std::string k;
+        for (const auto& t : tags) k += t + ";";
+        std::lock_guard<std::mutex> lock(subsetMu);
+        auto it = subsets.find(k);
+        if (it == subsets.end()) it = subsets.emplace(k, std::make_unique<bashtags::Table>(opt.tags->Subset(tags))).first;
+        return it->second.get();
+    };
     auto work = [&]() {
         Profiler profiler(catalog, shared);
+        std::map<const bashtags::Table*, std::unique_ptr<Profiler>> scanners;  // this worker's, one per subset table
+        const SplitScan scan = [&](const std::wstring& path, const std::set<std::string>& tags, std::vector<TagRow>* found, std::string* err) {
+            if (!opt.tags) return false;
+            const bashtags::Table* t = subsetFor(tags);
+            auto& sp = scanners[t];
+            if (!sp) {
+                Options so = shared;
+                so.tags = t;
+                so.itm = false;
+                sp = std::make_unique<Profiler>(catalog, so);
+            }
+            Profile sub;
+            std::string e;
+            if (!sp->Run(path, &sub, &e)) {
+                *err = e.empty() ? "the plugin could not be scanned" : e;
+                return false;
+            }
+            *found = sub.tags;
+            for (auto& row : *found)
+                for (auto& ev : row.evidence) ev.ev.rule = nullptr;  // the subset table is the run's: its rules must not be referenced afterwards
+            return true;
+        };
         for (;;) {
             size_t i = 0;
             bool finished = false;
@@ -346,7 +454,7 @@ std::vector<std::string> RunProfiles(const PatternCatalog& catalog, const Option
             try {
                 const SkipInfo si = ClassifyPlugin(files[i], catalog, opt.includeBethesda);
                 if (!si.reason.empty()) {
-                    FillSkipped(files[i], si, opt, p.get());
+                    FillSkipped(files[i], si, opt, p.get(), scan);
                     good = true;
                 } else {
                     good = profiler.Run(files[i], p.get(), &e);
@@ -392,6 +500,8 @@ std::vector<std::string> RunProfiles(const PatternCatalog& catalog, const Option
         }
         std::lock_guard<std::mutex> lock(mu);
         for (const auto& a : profiler.TakeAmbiguous()) ambiguous.insert(a);
+        for (auto& sc : scanners)
+            for (const auto& a : sc.second->TakeAmbiguous()) ambiguous.insert(a);
     };
     std::vector<std::thread> pool;
     for (unsigned t = 1; t < threads; ++t) pool.emplace_back(work);
@@ -485,6 +595,7 @@ bool RunBashTags(const PatternCatalog& catalog, const BashTagsRun& run, BashTags
     std::map<std::string, size_t> byReason;
     const std::vector<std::string> amb = RunProfiles(catalog, opt, files, run.threads, [&](size_t i, Profile& p, bool ok, const std::string& e) {
         if (ok) {
+            result->descTags.Add(p);
             rows[i] = BashTagsCsvRow(p);
             if (!p.skipReason.empty()) {
                 skipLine[i] = p.name + ": " + p.skipReason;

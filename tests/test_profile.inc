@@ -1734,28 +1734,46 @@ void TestResolveDescriptionTags() {
         const auto& names = RealTable().tags();
         return IsWryeBashSseTag(t);
     };
+    // kept|dropped|splits. A split name is a placeholder [Name] in the order written and is listed with its SSE successors; deprecated names are in dropped.
     auto show = [&](std::vector<std::string> w) {
         const ResolvedTags r = ResolveDescriptionTags(w, known);
         std::string s;
-        for (const auto& k : r.kept) s += k.tag + (k.from.empty() ? "" : "<" + k.from) + ";";
+        for (const auto& k : r.kept) s += (k.split ? "[" + k.from + "]" : k.tag + (k.from.empty() ? "" : "<" + k.from)) + ";";
         s += "|";
         for (const auto& d : r.dropped) s += d.name + ":" + d.why + ";";
+        s += "|";
+        for (const auto& st : r.splits) {
+            s += st.from + ">";
+            for (size_t i = 0; i < st.known.size(); ++i) s += (i ? "," : "") + st.known[i];
+            s += ";";
+        }
         return s;
     };
-    CHECK(show({"Names", "Graphics"}) == "Names;Graphics;|");
-    CHECK(show({"Invent"}) == "Invent.Add<Invent;Invent.Remove<Invent;|");
-    CHECK(show({"Invent", "Invent.Add"}) == "Invent.Add<Invent;Invent.Remove<Invent;|");  // each once
-    CHECK(show({"Factions"}) == "Actors.Factions.Add<Factions;Actors.Factions.Change<Factions;Actors.Factions.Remove<Factions;|");
-    CHECK(show({"Actors.Factions", "Names"}) == "Actors.Factions.Add<Actors.Factions;Actors.Factions.Change<Actors.Factions;Actors.Factions.Remove<Actors.Factions;Names;|");
-    CHECK(show({"InventOnly"}) == "Invent.Add<InventOnly;Invent.Remove<InventOnly;|IIM (from InventOnly):unknown tag;");  // IIM is Oblivion's tag
-    CHECK(show({"IIM"}) == "|IIM:unknown tag;");
-    CHECK(show({"Relations"}).find("Relations.Add<Relations;Relations.Change<Relations;") == 0);
-    CHECK(show({"Derel"}) == "Relations.Remove<Derel;|");
-    CHECK(show({"C.GridFlags"}) == "C.ForceHideLand<C.GridFlags;|");
-    CHECK(show({"Actors.Perks.Add"}) == "NPC.Perks.Add<Actors.Perks.Add;|");
-    CHECK(show({"Merge", "ScriptContents"}) == "|Merge:removed by Wrye Bash;ScriptContents:removed by Wrye Bash;");
-    CHECK(show({"Hair"}) == "|R.Hair (from Hair):unknown tag;");  // the successor is not a Skyrim tag
-    CHECK(show({"Deactivate", "NoMerge", "Filter", "MustBeActiveIfImported"}) == "Deactivate;NoMerge;Filter;MustBeActiveIfImported;|");
+    CHECK(show({"Names", "Graphics"}) == "Names;Graphics;||");
+    CHECK(show({"Invent"}) == "[Invent];||Invent>Invent.Add,Invent.Remove;");
+    CHECK(show({"Invent", "Invent", "Names"}) == "[Invent];Names;||Invent>Invent.Add,Invent.Remove;");  // each once
+    CHECK(show({"Invent", "Invent.Add"}) == "[Invent];Invent.Add;||Invent>Invent.Add,Invent.Remove;");  // a current name the author wrote stays his
+    CHECK(show({"Factions"}) == "[Factions];||Factions>Actors.Factions.Add,Actors.Factions.Change,Actors.Factions.Remove;");
+    CHECK(show({"Actors.Factions", "Names"}) ==
+          "[Actors.Factions];Names;||Actors.Factions>Actors.Factions.Add,Actors.Factions.Change,Actors.Factions.Remove;");
+    CHECK(show({"InventOnly"}) == "[InventOnly];|IIM (from InventOnly):unknown tag;|InventOnly>Invent.Add,Invent.Remove;");  // IIM is Oblivion's tag
+    CHECK(show({"NpcFaces"}) == "[NpcFaces];|NPC.Eyes (from NpcFaces):unknown tag;NPC.Hair (from NpcFaces):unknown tag;NPC.FaceGen (from NpcFaces):unknown tag;|NpcFaces>;");
+    CHECK(show({"R.Relations"}).find("[R.Relations];|R.Relations.Add (from R.Relations):unknown tag;") == 0);
+    CHECK(show({"IIM"}) == "|IIM:unknown tag;|");
+    CHECK(show({"Relations"}) == "[Relations];||Relations>Relations.Add,Relations.Change;");
+    // one successor: a rename in place
+    CHECK(show({"Derel"}) == "Relations.Remove<Derel;||");
+    CHECK(show({"C.GridFlags"}) == "C.ForceHideLand<C.GridFlags;||");
+    CHECK(show({"Actors.Perks.Add", "Actors.Perks.Change", "Actors.Perks.Remove"}) == "NPC.Perks.Add<Actors.Perks.Add;NPC.Perks.Change<Actors.Perks.Change;NPC.Perks.Remove<Actors.Perks.Remove;||");
+    CHECK(show({"Body-Size-F", "Voice-M", "Names"}) == "R.Body-Size-F<Body-Size-F;R.Voice-M<Voice-M;Names;||");
+    CHECK(show({"Derel", "Relations.Remove"}) == "Relations.Remove<Derel;||");  // the renamed tag and the written one are one
+    CHECK(show({"Merge", "ScriptContents"}) == "|Merge:removed by Wrye Bash;ScriptContents:removed by Wrye Bash;|");
+    {
+        const ResolvedTags r = ResolveDescriptionTags({"Merge", "Names", "ScriptContents", "Merge"}, known);
+        CHECK(r.deprecated.size() == 3 && r.deprecated[0] == "Merge" && r.deprecated[1] == "ScriptContents" && r.deprecated[2] == "Merge");
+    }
+    CHECK(show({"Hair"}) == "|R.Hair (from Hair):unknown tag;|");  // the successor is not a Skyrim tag
+    CHECK(show({"Deactivate", "NoMerge", "Filter", "MustBeActiveIfImported"}) == "Deactivate;NoMerge;Filter;MustBeActiveIfImported;||");
     {  // the list is Wrye Bash's 74 SSE tags and every tag of the table is on it
         size_t n = 0;
         for (const auto& t : RealTable().tags()) {
@@ -1764,8 +1782,8 @@ void TestResolveDescriptionTags() {
         }
         CHECK(n == 70 && !IsWryeBashSseTag("IIM") && IsWryeBashSseTag("Invent.Add") && !IsWryeBashSseTag("invent.add"));
     }
-    CHECK(show({"invent", "C.Region", "-Names"}) == "|invent:unknown tag;C.Region:unknown tag;-Names:unknown tag;");
-    CHECK(show({}) == "|");
+    CHECK(show({"invent", "C.Region", "-Names"}) == "|invent:unknown tag;C.Region:unknown tag;-Names:unknown tag;|");
+    CHECK(show({}) == "||");
 }
 
 void TestSkipsEndToEnd() {
@@ -1800,18 +1818,20 @@ void TestSkipsEndToEnd() {
             for (const auto& t : p.tags) tagText[i] += t.tag + ";";
             if (!p.skipReason.empty()) CHECK(p.records == 0 && p.masters.empty());  // not read
             if (p.name == "Described.esp") {
-                // Wrye Bash's reading: Invent becomes Invent.Add and Invent.Remove, Merge is a removed tag, Body-F becomes R.Body-F which Skyrim has no tag for,
-                // Bogus.Tag and the lower-case invent are unknown: dropped. The evidence keeps the block and says what was renamed or dropped.
-                CHECK(p.tagSource == "description" && p.tags.size() == 5 && p.tags[0].evidence.size() == 1);
-                CHECK(p.tags[1].tag == "Invent.Add" && p.tags[1].evidence[0].ev.what == "renamed from Invent" && p.tags[2].tag == "Invent.Remove");
+                // Wrye Bash's reading: Invent was split (Invent.Add, Invent.Remove): not carried forward, the plugin is scanned for them (this one has no master:
+                // nothing is found); Merge is a removed tag, Body-F becomes R.Body-F which Skyrim has no tag for, Bogus.Tag and the lower-case invent are
+                // unknown: dropped. The evidence keeps the block and says what was dropped or split.
+                CHECK(p.tagSource == "description" && p.tags.size() == 3 && p.tags[0].evidence.size() == 1);
+                CHECK(p.tags[0].tag == "Graphics" && p.tags[1].tag == "Sound" && p.tags[2].tag == "Deactivate" && p.tags[1].source == "description");
                 CHECK(p.tags[0].evidence[0].ev.what == "author's tag" && p.tags[0].evidence[0].ev.newValue == "Graphics" &&
                       p.tags[0].evidence[0].ev.oldValue == "{{BASH:Graphics,Invent,Sound,Bogus.Tag,Deactivate,Merge,Body-F,invent}}");
-                CHECK(p.possible.size() == 4 && p.possible[0].tag == "Bogus.Tag" && p.possible[0].evidence[0].ev.what == "dropped: unknown tag" &&
+                CHECK(p.possible.size() == 5 && p.possible[0].tag == "Bogus.Tag" && p.possible[0].evidence[0].ev.what == "dropped: unknown tag" &&
                       p.possible[1].tag == "Merge" && p.possible[1].evidence[0].ev.what == "dropped: removed by Wrye Bash" && p.possible[2].tag == "R.Body-F (from Body-F)" &&
-                      p.possible[3].tag == "invent");
-                CHECK(p.note.find("Invent -> Invent.Add") != std::string::npos && p.note.find("Bogus.Tag (unknown tag)") != std::string::npos &&
-                      p.note.find("Merge (removed by Wrye Bash)") != std::string::npos);
-                CHECK(BashTagsCsvRow(p) == "\"Described.esp\",\"Graphics, Invent.Add, Invent.Remove, Sound, Deactivate\"\r\n");
+                      p.possible[3].tag == "invent" && p.possible[4].tag == "Invent" && p.possible[4].evidence[0].ev.what == "split: not carried forward; scanned, none found");
+                CHECK(p.deprecatedTags == std::vector<std::string>{"Merge"} && p.splits.size() == 1 && p.splits[0].from == "Invent" && p.splits[0].found.empty() && p.splits[0].scanned);
+                CHECK(p.note.find("Invent -> Invent.Add, Invent.Remove: scanned, none found") != std::string::npos && p.note.find("Bogus.Tag (unknown tag)") != std::string::npos &&
+                      p.note.find("Merge (removed by Wrye Bash)") != std::string::npos && p.note.find("deprecated by Wrye Bash, not carried forward: Merge") != std::string::npos);
+                CHECK(BashTagsCsvRow(p) == "\"Described.esp\",\"Graphics, Sound, Deactivate\"\r\n");
             }
             if (p.name == "Bashed Patch, 1.esp") CHECK(p.skipReason.empty() && p.note.find("Not Wrye") != std::string::npos);
         });
@@ -1819,7 +1839,7 @@ void TestSkipsEndToEnd() {
         for (size_t i = 0; i < order.size(); ++i) CHECK(order[i] == i);
         CHECK(reasons[0].empty() && reasons[1] == "bethesda plugin" && reasons[2] == "bethesda plugin" && reasons[3] == "bashed patch");
         CHECK(reasons[4].empty() && reasons[5] == "tags in description" && reasons[6].empty() && reasons[7] == "tags in description");
-        CHECK(tagText[7].empty() && tagText[5] == "Graphics;Invent.Add;Invent.Remove;Sound;Deactivate;");
+        CHECK(tagText[7].empty() && tagText[5] == "Graphics;Sound;Deactivate;");
     }
     // --include-bethesda scans the Bethesda names; a Bashed Patch is still skipped.
     {
@@ -1850,15 +1870,15 @@ void TestSkipsEndToEnd() {
             ra.analyzer = true;
             BashTagsResult resA;
             CHECK(RunBashTags(g_catalog, ra, &resA));
-            CHECK(resA.csv.find("\"Described.esp\",\"Graphics, Invent.Add, Invent.Remove, Sound, Deactivate\"\r\n") != std::string::npos);
+            CHECK(resA.csv.find("\"Described.esp\",\"Graphics, Sound, Deactivate\"\r\n") != std::string::npos);
             Options none = o;
             none.tags = nullptr;
             std::vector<std::wstring> one = {(dir / L"Described.esp").wstring()};
             skqe::profile::RunProfiles(g_catalog, none, one, 1, [&](size_t, Profile& p, bool, const std::string&) {
-                CHECK(BashTagsCsvRow(p) == "\"Described.esp\",\"Graphics, Invent.Add, Invent.Remove, Sound, Deactivate\"\r\n");
+                CHECK(BashTagsCsvRow(p) == "\"Described.esp\",\"Graphics, Sound, Deactivate\"\r\n");
             });
         }
-        CHECK(res.csv == BashTagsCsvHeader() + "\"Described.esp\",\"Graphics, Invent.Add, Invent.Remove, Sound, Deactivate\"\r\n");
+        CHECK(res.csv == BashTagsCsvHeader() + "\"Described.esp\",\"Graphics, Sound, Deactivate\"\r\n");
         CHECK(res.read == 3 && res.failed == 0 && res.skipped == 5 && res.read + res.failed + res.skipped == files.size());
         std::map<std::string, size_t> by(res.skippedByReason.begin(), res.skippedByReason.end());
         CHECK(by["bethesda plugin"] == 2 && by["bashed patch"] == 1 && by["tags in description"] == 2);
@@ -1881,12 +1901,199 @@ void TestSkipsEndToEnd() {
         CHECK(text.find("1 plugin(s) read, 0 not, 2 skipped (bethesda plugin 1, tags in description 1)") != std::string::npos);
         Bytes pl = ReadBytes(out / L"plugins.csv"), tg = ReadBytes(out / L"tags.csv");
         std::string pls(pl.begin(), pl.end()), tgs(tg.begin(), tg.end());
-        CHECK(pls.find(",skipped,tag_source,seconds") != std::string::npos);
+        CHECK(pls.find(",skipped,tag_source,deprecated_tags,split_tags,split_found,renamed_tags,seconds") != std::string::npos);
         CHECK(pls.find(",bethesda plugin,") != std::string::npos && pls.find(",tags in description,description") != std::string::npos);
-        CHECK(tgs.find("Described.esp") != std::string::npos && tgs.find("Invent.Add") != std::string::npos && tgs.find("Bogus.Tag") == std::string::npos && tgs.find("Skyrim.esm") == std::string::npos);
+        CHECK(tgs.find("Described.esp") != std::string::npos && tgs.find("Graphics") != std::string::npos && tgs.find("Bogus.Tag") == std::string::npos && tgs.find("Skyrim.esm") == std::string::npos);
         Bytes ev = ReadBytes(out / L"evidence.csv");
         std::string evs(ev.begin(), ev.end());
-        CHECK(evs.find("renamed from Invent") != std::string::npos && evs.find("dropped: unknown tag") != std::string::npos && evs.find("dropped: removed by Wrye Bash") != std::string::npos);
+        CHECK(evs.find("split: not carried forward") != std::string::npos && evs.find("dropped: unknown tag") != std::string::npos && evs.find("dropped: removed by Wrye Bash") != std::string::npos);
+    }
+}
+
+
+// ---- description tags: deprecated, split and renamed names (src/plugin_skip.h, bash_tags_run.cpp) ----
+
+Bytes Tes4Desc(const char* description) {
+    Bytes b = Join({Sub("HEDR", Hedr(1.71f, 0, 0x900)), Sub("CNAM", Str("me")), Sub("SNAM", Str(description)), Sub("MAST", Str("M1.esm")), Sub("DATA", Bytes(8, 0))});
+    return Rec("TES4", 0, 0, b);
+}
+
+// The body of the test plugins (master M1.esm). A: the chest gains an item (Invent.Add). B: it gains one and loses one (Invent.Add and Invent.Remove).
+// C: only a coin's value changes (Stats: no Invent tag, no Actors.Factions tag).
+Bytes SplitBody(char variant) {
+    if (variant == 'C') return Top("MISC", MiscRec(0x00000800, "Coin", "Gold Coin", 20, 1.0f));
+    std::vector<Bytes> items = variant == 'A' ? std::vector<Bytes>{Cnto(0x00000800, 1), Cnto(0x00000801, 2), Cnto(0x01000800, 1)} : std::vector<Bytes>{Cnto(0x00000800, 1), Cnto(0x01000800, 1)};
+    return Join({Top("MISC", MiscRec(0x01000800, "Own", "Own", 1, 1.0f)), Top("CONT", ContRec(0x00000804, "Chest", items))});
+}
+
+std::string TagList(const Profile& p) {
+    std::string s;
+    for (const auto& t : p.tags) s += (s.empty() ? "" : ",") + t.tag;
+    return s;
+}
+std::string SourceList(const Profile& p) {
+    std::string s;
+    for (const auto& t : p.tags) s += (s.empty() ? "" : "|") + t.source;
+    return s;
+}
+
+void TestDescriptionSplitTags() {
+    std::error_code ec;
+    auto dir = TestTemp() / L"desc_split";
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir);
+    WriteBytes(dir / L"M1.esm", M1Bytes());
+    struct Item {
+        const wchar_t* file;
+        const char* desc;
+        char variant;
+    };
+    const std::vector<Item> items = {
+        {L"SplitA.esp", "{{BASH:Invent}}", 'A'},                                              // 0 the scan finds Invent.Add
+        {L"SplitB.esp", "{{BASH:Invent}}", 'B'},                                              // 1 both successors
+        {L"SplitC.esp", "{{BASH:Invent}}", 'C'},                                              // 2 none
+        {L"Mix.esp", "{{BASH:Graphics,Merge,Invent,Derel,Body-Size-F,Hair,Sound}}", 'A'},     // 3 normal tags, removed, split, renamed, unknown
+        {L"Explicit.esp", "{{BASH:Invent,Invent.Remove}}", 'A'},                              // 4 a successor written in full stays the author's
+        {L"Explicit2.esp", "{{BASH:Invent,Invent.Remove}}", 'C'},                             // 5
+        {L"Dep.esp", "{{BASH:Merge,ScriptContents,Names}}", 'C'},                             // 6 removed only: no scan
+        {L"Fact.esp", "{{BASH:Factions,Names}}", 'A'},                                         // 7 successors the plugin does not fire
+        {L"Plain.esp", "nothing", 'A'},                                                       // 8 scanned as before
+        {L"Many.esp", "{{BASH:InventOnly,Invent,NpcFaces}}", 'B'},                            // 9 two split names with common successors; NpcFaces has no SSE successor
+    };
+    std::vector<std::wstring> files;
+    for (const auto& it : items) {
+        WriteBytes(dir / it.file, Join({Tes4Desc(it.desc), SplitBody(it.variant)}));
+        files.push_back((dir / it.file).wstring());
+    }
+    auto checks = [&](const std::vector<Profile>& ps, bool scanning) {
+        CHECK(ps.size() == items.size());
+        const Profile& a = ps[0];
+        CHECK(a.skipReason == "tags in description" && a.tagSource == "description");
+        // rule 2: split, scanned, only what is found
+        if (scanning) {
+            CHECK(TagList(a) == "Invent.Add" && SourceList(a) == "detected (split from Invent)" && a.tags[0].records == 1 && !a.tags[0].evidence.empty());
+            CHECK(a.tags[0].evidence[0].ev.rule == nullptr);
+            CHECK(a.splits.size() == 1 && a.splits[0].from == "Invent" && a.splits[0].successors == std::vector<std::string>({"Invent.Add", "Invent.Remove"}) &&
+                  a.splits[0].found == std::vector<std::string>({"Invent.Add"}) && a.splits[0].scanned);
+            CHECK(BashTagsCsvRow(a) == "\"SplitA.esp\",\"Invent.Add\"\r\n");
+            CHECK(a.possible.size() == 1 && a.possible[0].tag == "Invent" && a.possible[0].evidence[0].ev.what == "split: not carried forward; scanned, found Invent.Add");
+            CHECK(a.note.find("Invent -> Invent.Add, Invent.Remove: scanned, found Invent.Add") != std::string::npos);
+            CHECK(a.records == 0 && a.masters.empty());  // still not read as a plugin: only the successors were looked for
+            CHECK(TagList(ps[1]) == "Invent.Add,Invent.Remove" && ps[1].splits[0].found.size() == 2);
+            // none found: no tags
+            CHECK(ps[2].tags.empty() && ps[2].splits.size() == 1 && ps[2].splits[0].found.empty() && ps[2].splits[0].scanned);
+            CHECK(BashTagsCsvRow(ps[2]).empty());
+            // a mix: order as written, a split name's tags in place
+            const Profile& m = ps[3];
+            CHECK(TagList(m) == "Graphics,Invent.Add,Relations.Remove,R.Body-Size-F,Sound");
+            CHECK(SourceList(m) == "description|detected (split from Invent)|description|description|description");
+            CHECK(m.tags[2].evidence[0].ev.what == "renamed from Derel");
+            CHECK(m.deprecatedTags == std::vector<std::string>({"Merge"}));
+            CHECK(m.renamedTags.size() == 2 && m.renamedTags[0] == std::make_pair(std::string("Derel"), std::string("Relations.Remove")));
+            CHECK(BashTagsCsvRow(m) == "\"Mix.esp\",\"Graphics, Invent.Add, Relations.Remove, R.Body-Size-F, Sound\"\r\n");
+            // a successor the author wrote himself is his; the scan looks only for the other
+            const Profile& e = ps[4];
+            CHECK(TagList(e) == "Invent.Add,Invent.Remove" && SourceList(e) == "detected (split from Invent)|description");
+            CHECK(e.splits[0].successors == std::vector<std::string>({"Invent.Add"}));
+            CHECK(TagList(ps[5]) == "Invent.Remove" && SourceList(ps[5]) == "description" && ps[5].splits[0].found.empty());
+            // successors the plugin does not fire
+            CHECK(TagList(ps[7]) == "Names" && ps[7].splits.size() == 1 && ps[7].splits[0].from == "Factions" && ps[7].splits[0].found.empty());
+            // two split names with a common successor: one row; the scan sees each successor once
+            const Profile& many = ps[9];
+            CHECK(TagList(many) == "Invent.Add,Invent.Remove" && many.splits.size() == 3);
+            CHECK(SourceList(many) == "detected (split from InventOnly, Invent)|detected (split from InventOnly, Invent)");
+            CHECK(many.splits[2].from == "NpcFaces" && many.splits[2].successors.empty() && many.splits[2].scanned);
+            CHECK(many.splits[0].found.size() == 2 && many.splits[1].found.size() == 2);
+        } else {
+            for (size_t i : {size_t(0), size_t(1), size_t(2), size_t(7)}) CHECK(ps[i].splits.size() == 1);
+            CHECK(!ps[0].splits[0].scanned && ps[0].tags.empty() && ps[0].note.find("not scanned (no bash tag table)") != std::string::npos);
+            CHECK(TagList(ps[3]) == "Graphics,Relations.Remove,R.Body-Size-F,Sound");
+        }
+        // rule 1: removed names are reported, not carried, and need no scan
+        const Profile& d = ps[6];
+        CHECK(TagList(d) == "Names" && d.deprecatedTags == std::vector<std::string>({"Merge", "ScriptContents"}) && d.splits.empty());
+        CHECK(d.note.find("deprecated by Wrye Bash, not carried forward: Merge, ScriptContents") != std::string::npos);
+        // a plugin with no block is scanned as before
+        if (scanning) CHECK(ps[8].skipReason.empty() && ps[8].records == 2 && TagOf(ps[8], "Invent.Add") && TagOf(ps[8], "Invent.Add")->source.empty());
+        CHECK(ps[8].splits.empty() && ps[8].deprecatedTags.empty());
+    };
+    auto run = [&](const Options& o, unsigned threads) {
+        std::vector<Profile> ps(files.size());
+        skqe::profile::RunProfiles(g_catalog, o, files, threads, [&](size_t i, Profile& p, bool ok, const std::string& e) {
+            CHECK(ok && e.empty());
+            ps[i] = p;
+        });
+        return ps;
+    };
+    Options o = ProfOptions(dir);
+    o.itm = false;
+    for (unsigned threads : {1u, 4u}) checks(run(o, threads), true);
+    // analyzer-compat mode (decision): the scan uses the analyzer table's rules for the successors, its writer rule (a tag that is a substring of an earlier tag is left out)
+    // is not applied to a described plugin's row, and the analyzer table has no Actors.Factions.Add/Change/Remove, so those are never found.
+    {
+        bt::Table compat;
+        std::string e2;
+        CHECK(compat.LoadAnalyzerData(&e2));
+        Options oa = o;
+        oa.tags = &compat;
+        const std::vector<Profile> ps = run(oa, 2);
+        CHECK(TagList(ps[0]) == "Invent.Add" && ps[0].tags[0].source == "detected (split from Invent)");
+        CHECK(TagList(ps[1]) == "Invent.Add,Invent.Remove");
+        CHECK(TagList(ps[7]) == "Names" && ps[7].splits[0].found.empty());
+        CHECK(BashTagsCsvRow(ps[3]) == "\"Mix.esp\",\"Graphics, Invent.Add, Relations.Remove, R.Body-Size-F, Sound\"\r\n");
+    }
+    // no tag table: nothing can be scanned; the split names are reported and not carried
+    {
+        Options on = o;
+        on.tags = nullptr;
+        checks(run(on, 2), false);
+    }
+    // the run summary
+    {
+        const std::vector<Profile> ps = run(o, 3);
+        DescriptionTagStats st;
+        for (const auto& p : ps) st.Add(p);
+        CHECK(st.described == 9 && st.deprecatedPlugins == 2 && st.deprecated["Merge"] == 2 && st.deprecated["ScriptContents"] == 1);
+        CHECK(st.splitPlugins == 8 && st.renamedPlugins == 1);
+        auto& inv = st.splits["Invent"];
+        CHECK(inv.plugins == 7 && inv.noneFound == 2 && inv.found["Invent.Add"] == 5 && inv.found["Invent.Remove"] == 2 && inv.notScanned == 0);
+        CHECK(st.splits["Factions"].plugins == 1 && st.splits["Factions"].noneFound == 1);
+        std::string lines;
+        for (const auto& l : st.Lines()) lines += l + "\n";
+        CHECK(lines.find("9 plugin(s) with a block; deprecated tags in 2 (Merge 2, ScriptContents 1); split tags in 8; renamed tags in 1") != std::string::npos);
+        CHECK(lines.find("split Invent: 7 plugin(s); found: Invent.Add 5, Invent.Remove 2, none found 2") != std::string::npos);
+    }
+    // skqe bash-tags: the rows and the summary
+    {
+        std::string list;
+        for (const auto& f : files) list += "*" + std::filesystem::path(f).filename().string() + "\r\n";
+        WriteText(dir / L"list.txt", list);
+        BashTagsRun r;
+        r.input = (dir / L"list.txt").wstring();
+        r.data = dir.wstring();
+        r.loadOrderFile = (dir / L"list.txt").wstring();
+        r.threads = 3;
+        BashTagsResult res;
+        CHECK(RunBashTags(g_catalog, r, &res));
+        CHECK(res.csv.find("\"SplitA.esp\",\"Invent.Add\"\r\n") != std::string::npos && res.csv.find("\"SplitC.esp\"") == std::string::npos);
+        CHECK(res.csv.find("\"Mix.esp\",\"Graphics, Invent.Add, Relations.Remove, R.Body-Size-F, Sound\"\r\n") != std::string::npos);
+        CHECK(res.csv.find("\"Dep.esp\",\"Names\"\r\n") != std::string::npos);
+        CHECK(res.descTags.splitPlugins == 8 && res.descTags.deprecatedPlugins == 2 && res.descTags.splits["Invent"].found["Invent.Add"] == 5);
+    }
+    // skqeedit profile --out: the new columns, the tag source, the summary
+    {
+        auto out = TestTemp() / L"desc_split_tables";
+        std::filesystem::remove_all(out, ec);
+        std::string text = RunSkqeedit(L"profile " + Q(dir / L"Mix.esp") + L" " + Q(dir / L"SplitB.esp") + L" " + Q(dir / L"Dep.esp") + L" --data " + Q(dir) + L" --no-itm --out " + Q(out));
+        CHECK(text.find("profile: description tags: 3 plugin(s) with a block; deprecated tags in 2 (Merge 2, ScriptContents 1); split tags in 2; renamed tags in 1") != std::string::npos);
+        CHECK(text.find("profile:   split Invent: 2 plugin(s); found: Invent.Add 2, Invent.Remove 1") != std::string::npos);
+        Bytes pl = ReadBytes(out / L"plugins.csv"), tg = ReadBytes(out / L"tags.csv");
+        std::string pls(pl.begin(), pl.end()), tgs(tg.begin(), tg.end());
+        CHECK(pls.find(",skipped,tag_source,deprecated_tags,split_tags,split_found,renamed_tags,seconds") != std::string::npos);
+        CHECK(pls.find(",tags in description,description,Merge,Invent,Invent:Invent.Add,Derel>Relations.Remove;Body-Size-F>R.Body-Size-F,") != std::string::npos);
+        CHECK(pls.find(",tags in description,description,Merge;ScriptContents,,,,") != std::string::npos);
+        CHECK(tgs.find("override_records,source") != std::string::npos && tgs.find("Invent.Remove,1,,,,,detected (split from Invent)") != std::string::npos &&
+              tgs.find("Graphics,0,0,0,0,0,description") != std::string::npos);
     }
 }
 
@@ -2098,6 +2305,7 @@ void RunProfileTests() {
     TestSkipClassify();
     TestResolveDescriptionTags();
     TestSkipsEndToEnd();
+    TestDescriptionSplitTags();
     TestMasterCache();
     TestRunProfilesSchedule();
 }

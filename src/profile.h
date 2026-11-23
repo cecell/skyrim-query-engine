@@ -111,7 +111,20 @@ struct TagRow {
     std::string tag;
     uint32_t records = 0;  // records that fire the tag
     uint32_t order = 0;    // when the tag first fired in the plugin (record order)
+    // Where the tag comes from, set only on a plugin whose description has a {{BASH:...}} block (tagSource "description"): "description" (the author's
+    // tag, or an old name renamed to it) or "detected (split from X)" (found by scanning the plugin for a successor of an old name Wrye Bash split).
+    // Empty on a plugin whose tags are all computed.
+    std::string source;
     std::vector<TagEvidence> evidence;
+};
+
+// An old tag name of a description that Wrye Bash split into several tags (Invent -> Invent.Add, Invent.Remove): the plugin is scanned for the
+// successors that are SSE tags, and only what the scan finds is carried.
+struct SplitRow {
+    std::string from;
+    std::vector<std::string> successors;  // the SSE successors that were looked for (not those the author wrote himself)
+    std::vector<std::string> found;       // the ones the scan found, in `successors` order
+    bool scanned = true;                  // false: no scan was possible (no bash tag table, or the plugin could not be read: see Profile::note)
 };
 
 struct UncoveredRow {
@@ -169,6 +182,25 @@ struct Profile {
     std::string skipReason;
     std::string tagSource;  // "description": the tags are the author's {{BASH:...}} block, not computed from the records
     std::string note;       // a remark: named like a Bashed Patch but scanned; unknown tag names of a description block
+    // "tags in description" (src/plugin_skip.h): the old names of the block that Wrye Bash removed (Merge, ScriptContents: not carried forward), the
+    // names it split into several tags (not carried forward; the plugin is scanned for their successors, `splits`), and the names renamed one to one.
+    std::vector<std::string> deprecatedTags;
+    std::vector<SplitRow> splits;
+    std::vector<std::pair<std::string, std::string>> renamedTags;  // old, new
+};
+
+// What the description blocks of the plugins of a run held: counts of the deprecated, split and renamed names, and what the scans found for each
+// split. Add one Profile at a time (skipped ones with tagSource "description" count; the others are ignored); Lines() is the text for the run summary.
+struct DescriptionTagStats {
+    struct Split {
+        size_t plugins = 0, noneFound = 0, notScanned = 0;
+        std::map<std::string, size_t> found;  // successor -> plugins where the scan found it
+    };
+    size_t described = 0, deprecatedPlugins = 0, splitPlugins = 0, renamedPlugins = 0;
+    std::map<std::string, size_t> deprecated;  // name -> plugins
+    std::map<std::string, Split> splits;       // old name -> what happened
+    void Add(const Profile& p);
+    std::vector<std::string> Lines() const;
 };
 
 // An estimate of the memory a Profile holds (its strings, tables and evidence): what RunProfiles counts against Options::maxPendingBytes.
