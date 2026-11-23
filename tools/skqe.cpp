@@ -778,6 +778,8 @@ Options
   --all-plugins         with a .txt: every plugin it lists, active or not
   --threads N           default: one per core, at most 16
   --include-bethesda    also scan the Bethesda plugins (see Skipped plugins)
+  --pending-mb N        memory bound on finished results waiting for an earlier plugin
+                        (default 1536 MiB; only matters when a slow plugin holds up many)
   --patterns <file>     pattern catalog (default: see DATA FILES in skqe help)
 
 Skipped plugins (never scanned; the summary on stderr counts them by reason, and
@@ -3381,6 +3383,7 @@ int BashTagsCommand(int argc, wchar_t** argv) {
         else if (a == L"--threads" && more) run.threads = static_cast<unsigned>(std::max(0, _wtoi(argv[++i])));
         else if (a == L"--all-plugins") run.allPlugins = true;
         else if (a == L"--include-bethesda") run.includeBethesda = true;
+        else if (a == L"--pending-mb" && more) run.pendingMb = static_cast<unsigned>(std::max(0, _wtoi(argv[++i])));
         else if (a == L"--tags-compat" && more) {
             const std::wstring v = argv[++i];
             if (v != L"analyzer") {

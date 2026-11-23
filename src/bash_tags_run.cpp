@@ -433,6 +433,7 @@ bool RunBashTags(const PatternCatalog& catalog, const BashTagsRun& run, BashTags
     opt.tags = &table;
     opt.itm = false;
     opt.includeBethesda = run.includeBethesda;
+    if (run.pendingMb) opt.maxPendingBytes = static_cast<uint64_t>(run.pendingMb) << 20;
     if (!dataKnown) data = fs::path(files[0]).parent_path().wstring();
     opt.dataDirs = {data};
 

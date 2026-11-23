@@ -2362,7 +2362,7 @@ was not asked to change as it was.
       plugin, of plugin N or of every plugin, judged against the winners of the whole list.
 )");
     puts(R"(  skqeedit profile <plugin|folder>... [--list file] [--data <folder>]... [--load-order plugins.txt] [--json | --csv] [--out <folder>]
-                   [--bash-tags-csv <file>] [--shard i/n] [--threads N] [--tag-lists ordered|unordered] [--tags-compat analyzer] [--base-copy winning|defining] [--include-bethesda] [--no-itm] [--no-tags] [--tags <csv>] [--itm-masters <folder>] [--evidence N] [--ccc <Skyrim.ccc>]
+                   [--bash-tags-csv <file>] [--shard i/n] [--threads N] [--tag-lists ordered|unordered] [--tags-compat analyzer] [--base-copy winning|defining] [--include-bethesda] [--pending-mb N] [--no-itm] [--no-tags] [--tags <csv>] [--itm-masters <folder>] [--evidence N] [--ccc <Skyrim.ccc>]
       Read-only: what each plugin does, from its records. New and override records per type, new placed references and
       the cells and worlds they are in, the record type histogram (a type over 50 / 75 / 90 percent), for each overridden
       type the sets of fields the overrides change against the copy they override (the winning copy among the plugin's

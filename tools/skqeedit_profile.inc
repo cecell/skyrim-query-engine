@@ -123,6 +123,7 @@ int CmdProfile(const std::vector<std::wstring>& args) {
         else if (a == L"--base-copy" && more) opt.baseDefining = args[++i] == L"defining";
         else if (a == L"--no-tags") noTags = true;
         else if (a == L"--include-bethesda") opt.includeBethesda = true;
+        else if (a == L"--pending-mb" && more) opt.maxPendingBytes = static_cast<uint64_t>(std::max(1, _wtoi(args[++i].c_str()))) << 20;
         else if (a.rfind(L"--", 0) == 0) {
             fprintf(stderr, "profile: unknown option %ls\n", a.c_str());
             return 2;

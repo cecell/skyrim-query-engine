@@ -27,6 +27,7 @@ struct BashTagsRun {
     bool allPlugins = false;     // input .txt: every listed plugin, not only the starred ones
     bool analyzer = false;       // data/bash_tags_analyzer.csv instead of data/bash_tags.csv
     unsigned threads = 0;        // 0: one per core, at most 16
+    unsigned pendingMb = 0;      // 0: Options::maxPendingBytes as it is; else the bound on finished profiles waiting for an earlier file, in MiB
     bool includeBethesda = false;  // scan the Bethesda plugins too (they are skipped as subjects by default, see plugin_skip.h)
 };
 
