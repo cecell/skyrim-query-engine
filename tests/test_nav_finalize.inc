@@ -663,7 +663,8 @@ void TestFinDoors() {
     CHECK(xb.size() == 8 && xb[6] == 0 && xb[7] == 0);  // the pad bytes are zero
     CHECK(!XndpOf(out, 0x00000A02).has);
     // The info entry lists the door.
-    const NviRead* ic = NaviOf(ReadNavi(out), 0x800);
+    const auto naviOut = ReadNavi(out);
+    const NviRead* ic = NaviOf(naviOut, 0x800);
     CHECK(ic && ic->doors == 1);
     // A marker that lies on no navmesh: no link, no XNDP, a warning.
     Sky sky2(L"skqeedit_fin7b");
@@ -1273,7 +1274,8 @@ void TestFinMalformed() {
         sky.Master({{0x100, 0, 0, {{0x800, c}}, {}, {}}}, {Nvmi({0x800}, c)});
         Run run(sky, R"({"op":"finalize-navmesh","cell":"Skyrim.esm:000100","empty-navmeshes":"keep"})");
         CHECK(run.r.ok);
-        const NviRead* n = NaviOf(ReadNavi(run.Out()), 0x800);
+        const auto navi = ReadNavi(run.Out());
+        const NviRead* n = NaviOf(navi, 0x800);
         CHECK(!n || (n->flags & 8) == 8);
     }
 }
@@ -2802,7 +2804,8 @@ void TestFinEmpty() {
         auto p = Plugin::FromMemory(out.data(), out.size(), "Out.esp", g_catalog, &err);
         CHECK(p && p->Find(0x800) && (p->Find(0x800)->flags & 0x20));
         CHECK(BytesOf(out, 0x800, "NVNM").empty());
-        CHECK(!NaviOf(ReadNavi(out), 0x800));
+        const auto naviOut = ReadNavi(out);
+        CHECK(!NaviOf(naviOut, 0x800));
         // E no longer links to it: its triangle's slot and link bit are clear and its link table is empty.
         PNav pe = ReadNav(out, 0x801);
         CHECK(pe.found && pe.links.empty() && pe.t.size() == 2 && pe.t[0].n[0] == 0xFFFF && (pe.t[0].flags & 1) == 0);
@@ -2894,7 +2897,8 @@ void TestFinOwnCopyUnchanged() {
         if (change) run.r = run.f->ed->Apply(Op(R"({"op":"move-vertex","form":"Skyrim.esm:000802","index":2,"x":4700,"y":1200,"z":9})"));
         run.r = run.f->ed->Apply(Op(kRunC));
         CHECK(run.r.ok);
-        const NviRead* n = NaviOf(ReadNavi(run.Out()), 0x802);
+        const auto navi = ReadNavi(run.Out());
+        const NviRead* n = NaviOf(navi, 0x802);
         return std::make_pair(n != nullptr, n ? n->approx[0] : 0.0f);
     };
     const auto same = run(false);

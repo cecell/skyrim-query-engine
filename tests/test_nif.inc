@@ -1139,7 +1139,8 @@ std::vector<std::string> PeImports(const std::filesystem::path& file, bool* ok) 
 void TestNoCrtDll() {
     wchar_t self[MAX_PATH];
     GetModuleFileNameW(nullptr, self, MAX_PATH);
-    for (const std::filesystem::path& exe : {SkqeeditExe(), std::filesystem::path(self)}) {
+    // skqeedit.exe, this test exe and skqe.exe (all three link the static CRT and the allocator)
+    for (const std::filesystem::path& exe : {SkqeeditExe(), std::filesystem::path(self), SkqeeditExe().parent_path() / L"skqe.exe"}) {
         bool ok = false;
         CHECK(std::filesystem::exists(exe));
         std::vector<std::string> dlls = PeImports(exe, &ok);
