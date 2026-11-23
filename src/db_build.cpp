@@ -373,6 +373,24 @@ struct FormRow {
     char type[4];
     int64_t parent;  // -1 = none
     std::string edid;
+    bool winner = false;  // forms.is_winner, when the build knows the winners in memory (WinnerSet)
+};
+
+// The winner of each form key, computed in memory from the record headers: its copy in the plugin with the
+// highest load order (the engine's forms lowest), ties by the later record of the same plugin. The early
+// database and the full build both take is_winner from it, so no UPDATE over forms is needed.
+struct WinnerSet {
+    struct Winner {
+        int64_t key;
+        int no;
+        uint32_t index;  // the record's position in its plugin (1-based, 0 = a header); the engine's forms 0..n-1
+    };
+    std::vector<Winner> winners;  // by key
+    size_t copies = 0;            // every form occurrence seen, engine forms included
+    bool IsWinner(int64_t key, int no, uint32_t index) const {
+        auto it = std::lower_bound(winners.begin(), winners.end(), key, [](const Winner& w, int64_t k) { return w.key < k; });
+        return it != winners.end() && it->key == key && it->no == no && it->index == index;
+    }
 };
 
 struct StringRow {
@@ -462,7 +480,7 @@ void FillColumns(const Value& value, const std::vector<ColumnDef>& cols, size_t 
 void DecodePlugin(const PluginInfo& info, const std::vector<PluginInfo>& all,
                   const std::unordered_map<std::string, int>& noByName, const std::string& language,
                   const PatternCatalog& catalog, const Schema& schema, const std::set<std::string>& modules,
-                  bool core, bool rebuild, BatchQueue* queue) {
+                  bool core, bool rebuild, BatchQueue* queue, const WinnerSet* winners = nullptr) {
     Batch batch;
     batch.pluginNo = info.no;
     std::string err;
@@ -798,6 +816,7 @@ void DecodePlugin(const PluginInfo& info, const std::vector<PluginInfo>& all,
         row.formVersion = r.formVersion;
         memcpy(row.type, r.type.data(), 4);
         row.parent = r.parent ? keyOf(r.parent) : -1;
+        row.winner = winners && winners->IsWinner(row.key, info.no, static_cast<uint32_t>(i));
         const uint8_t* body;
         size_t size;
         if (plugin->Body(r, &scratch, &body, &size)) {
@@ -1125,6 +1144,9 @@ struct ExtraContext {
     // occurrences in temp.sync_new (form_key, plugin_no, type); their old rows
     // are already gone.
     bool partial = false;
+    // build-db: the early database (UTF-8 path) holds form_names and fts_names_tri as this build would make them
+    // (same forms, same names); empty when it may not be reused. fts_names copies them instead of recomputing.
+    std::string earlyDb;
 };
 
 const char kSyncDec[] = " AND plugin_no IN (SELECT plugin_no FROM temp.sync_dec)";
@@ -1134,10 +1156,42 @@ std::string SyncNewRows(const TableDef& t) {
     return " AND (form_key, plugin_no) IN (SELECT form_key, plugin_no FROM temp.sync_new WHERE type = '" + t.rt + "')";
 }
 
+// form_names (same ids) and the substring index come from the early database: copied as stored, no join over
+// the type tables and no second index build. False (and nothing changed) when the copy could not be done.
+bool CopyEarlyNames(ExtraContext& c) {
+    Db& db = c.db;
+    std::string ignored;
+    std::string path;
+    for (char ch : c.earlyDb) path += ch == '\'' ? std::string("''") : std::string(1, ch);
+    if (!db.Exec("SAVEPOINT early_names;", &ignored)) return false;
+    bool ok = db.Exec("ATTACH DATABASE '" + path + "' AS early;", &ignored);
+    if (ok) {
+        ok = db.Exec("INSERT INTO form_names(id, form_key, plugin_no, edid, name) "
+                     "SELECT id, form_key, plugin_no, edid, name FROM early.form_names ORDER BY id;"
+                     "INSERT OR REPLACE INTO fts_names_tri_data SELECT * FROM early.fts_names_tri_data;"
+                     "INSERT OR REPLACE INTO fts_names_tri_idx SELECT * FROM early.fts_names_tri_idx;"
+                     "INSERT OR REPLACE INTO fts_names_tri_docsize SELECT * FROM early.fts_names_tri_docsize;"
+                     "INSERT OR REPLACE INTO fts_names_tri_config SELECT * FROM early.fts_names_tri_config;",
+                     &ignored);
+        db.Exec("DETACH DATABASE early;", &ignored);  // before the file is replaced at the end
+    }
+    if (!ok) {
+        db.Exec("ROLLBACK TO early_names;", &ignored);
+        db.Exec("RELEASE early_names;", &ignored);
+        return false;
+    }
+    return db.Exec("RELEASE early_names;", &ignored);
+}
+
 // Fills form_names and both indexes from forms and the type tables' FULL.
 bool BuildFtsNames(ExtraContext& c, std::string* error) {
     Db& db = c.db;
     const Schema& schema = c.schema;
+    if (!c.partial && !c.earlyDb.empty() && CopyEarlyNames(c)) {
+        return db.Exec("CREATE INDEX IF NOT EXISTS form_names_key ON form_names(form_key, plugin_no);\n"
+                       "INSERT INTO fts_names(fts_names) VALUES('rebuild');\n",
+                       error);
+    }
     std::string names;
     for (const auto& t : schema.tables()) {
         if (!t.fs.empty()) continue;
@@ -2218,8 +2272,8 @@ bool DecodeAndWrite(Db& db, RowSink& sink, const std::vector<PluginInfo>& byNo,
                     const std::unordered_map<std::string, int>& noByName, std::vector<int> work,
                     const std::string& language, const PatternCatalog& catalog, const Schema& schema,
                     const std::set<std::string>& modules, bool rebuild, int threadsOpt, const Logger& say,
-                    DecodeRun* run, std::string* error) {
-    Stmt insForm{db.Prepare("INSERT INTO forms VALUES(?,?,?,?,?,?,?,?,0)", error)};
+                    DecodeRun* run, std::string* error, const WinnerSet* winners = nullptr) {
+    Stmt insForm{db.Prepare("INSERT INTO forms VALUES(?,?,?,?,?,?,?,?,?)", error)};
     Stmt insString{db.Prepare("INSERT OR REPLACE INTO strings VALUES(?,?,?,?)", error)};
     Stmt setFacts{db.Prepare("UPDATE plugins SET crc32=?, form_count=?, load_error=NULL WHERE plugin_no=?", error)};
     Stmt setError{db.Prepare("UPDATE plugins SET load_error=? WHERE plugin_no=?", error)};
@@ -2241,7 +2295,7 @@ bool DecodeAndWrite(Db& db, RowSink& sink, const std::vector<PluginInfo>& byNo,
                 // it never takes the build (or the process) down.
                 std::string failure;
                 try {
-                    DecodePlugin(byNo[work[w]], byNo, noByName, language, catalog, schema, modules, true, rebuild, &queue);
+                    DecodePlugin(byNo[work[w]], byNo, noByName, language, catalog, schema, modules, true, rebuild, &queue, winners);
                 } catch (const std::exception& e) {
                     failure = e.what();
                 } catch (...) {
@@ -2270,7 +2324,7 @@ bool DecodeAndWrite(Db& db, RowSink& sink, const std::vector<PluginInfo>& byNo,
             insForm.Int(5, f.flags).Int(6, f.formVersion);
             if (f.parent < 0) insForm.Null(7);
             else insForm.Int(7, f.parent);
-            insForm.Int(8, f.storedId);
+            insForm.Int(8, f.storedId).Int(9, f.winner ? 1 : 0);
             if (!insForm.Run() && firstError.empty()) firstError = db.Message();
         }
         for (const auto& s : b.strings)
@@ -2324,42 +2378,37 @@ void SetBuildState(const std::wstring& db, const char* state) {
     sqlite3_close(h);
 }
 
-bool BuildEarly(const BuildOptions& opt, const std::wstring& data, const std::vector<PluginInfo>& all,
-                const std::unordered_map<std::string, int>& noByName, size_t loaded, int engineNo,
-                const PatternCatalog& catalog, const Schema& schema, const Logger& say, std::string* error) {
-    const std::wstring tmp = opt.out + L".early";
-    if (!DeleteFileW(tmp.c_str()) && GetLastError() == ERROR_SHARING_VIOLATION) {
-        *error = Utf8(tmp) + " is in use";
-        return false;
+// Stored FormID -> key, as DecodePlugin computes it.
+struct EarlyKeys {
+    std::vector<int64_t> base;
+    std::vector<uint32_t> mask;
+    size_t self = 0;
+    int64_t Of(uint32_t stored) const {
+        const size_t i = std::min<size_t>(stored >> 24, self);
+        return base[i] + (stored & mask[i]);
     }
+};
+bool EarlyKeysFor(const std::vector<PluginInfo>& all, const std::unordered_map<std::string, int>& noByName,
+                  const PluginInfo& info, const Plugin& plugin, EarlyKeys* k) {
+    for (const auto& m : plugin.masters()) {
+        auto found = noByName.find(Lower(m));
+        if (found == noByName.end()) return false;  // the full build reports it
+        k->base.push_back(found->second * kKeyShift);
+        k->mask.push_back(all[found->second].light ? 0xFFF : 0xFFFFFF);
+    }
+    k->base.push_back(info.no * kKeyShift);
+    k->mask.push_back(info.light ? 0xFFF : 0xFFFFFF);
+    k->self = k->base.size() - 1;
+    return true;
+}
+
+// Pass A: every record header -> the winner of each key (highest load order, then the later record of the same
+// plugin; the engine's forms lowest). Opens every plugin once (headers only).
+WinnerSet ComputeWinners(const BuildOptions& opt, const std::vector<PluginInfo>& all,
+                         const std::unordered_map<std::string, int>& noByName, size_t loaded, int engineNo,
+                         const PatternCatalog& catalog) {
     int threads = opt.threads > 0 ? opt.threads : std::max(1, static_cast<int>(std::thread::hardware_concurrency()) - 1);
     threads = std::max(1, std::min<int>(threads, static_cast<int>(loaded)));
-
-    // Stored FormID -> key, as DecodePlugin computes it.
-    struct Keys {
-        std::vector<int64_t> base;
-        std::vector<uint32_t> mask;
-        size_t self = 0;
-        int64_t Of(uint32_t stored) const {
-            const size_t i = std::min<size_t>(stored >> 24, self);
-            return base[i] + (stored & mask[i]);
-        }
-    };
-    auto keysFor = [&](const PluginInfo& info, const Plugin& plugin, Keys* k) {
-        for (const auto& m : plugin.masters()) {
-            auto found = noByName.find(Lower(m));
-            if (found == noByName.end()) return false;  // the full build reports it
-            k->base.push_back(found->second * kKeyShift);
-            k->mask.push_back(all[found->second].light ? 0xFFF : 0xFFFFFF);
-        }
-        k->base.push_back(info.no * kKeyShift);
-        k->mask.push_back(info.light ? 0xFFF : 0xFFFFFF);
-        k->self = k->base.size() - 1;
-        return true;
-    };
-
-    // Pass A: every record header -> the winner of each key (highest load order,
-    // then the later record of the same plugin), as kWinners picks it.
     struct Copy {
         int64_t key;
         int64_t rank;  // (load order + 1) << 32 | record index; the engine's forms rank lowest
@@ -2377,8 +2426,8 @@ bool BuildEarly(const BuildOptions& opt, const std::wstring& data, const std::ve
                     try {
                         std::string err;
                         auto plugin = Plugin::Open(info.path, catalog, &err, opt.language);
-                        Keys k;
-                        if (!plugin || !keysFor(info, *plugin, &k)) continue;
+                        EarlyKeys k;
+                        if (!plugin || !EarlyKeysFor(all, noByName, info, *plugin, &k)) continue;
                         const auto& recs = plugin->records();
                         for (size_t r = 1; r < recs.size(); ++r)
                             perThread[t].push_back({k.Of(recs[r].formId),
@@ -2408,21 +2457,30 @@ bool BuildEarly(const BuildOptions& opt, const std::wstring& data, const std::ve
     }
     std::sort(copies.begin(), copies.end(),
               [](const Copy& a, const Copy& b) { return a.key != b.key ? a.key < b.key : a.rank < b.rank; });
-    struct Winner {
-        int64_t key;
-        int no;
-        uint32_t index;
-    };
-    std::vector<Winner> winners;
+    WinnerSet ws;
+    ws.copies = copies.size();
     for (size_t i = 0; i < copies.size(); ++i)
         if (i + 1 == copies.size() || copies[i + 1].key != copies[i].key)
-            winners.push_back({copies[i].key, copies[i].no, copies[i].index});
-    std::vector<Copy>().swap(copies);
-    auto isWinner = [&](int64_t key, int no, uint32_t index) {
-        auto it = std::lower_bound(winners.begin(), winners.end(), key, [](const Winner& w, int64_t k) { return w.key < k; });
-        return it != winners.end() && it->key == key && it->no == no && it->index == index;
+            ws.winners.push_back({copies[i].key, copies[i].no, copies[i].index});
+    return ws;
+}
+
+bool BuildEarly(const BuildOptions& opt, const std::wstring& data, const std::vector<PluginInfo>& all,
+                const std::unordered_map<std::string, int>& noByName, size_t loaded, int engineNo,
+                const PatternCatalog& catalog, const Schema& schema, const WinnerSet& winners, const Logger& say,
+                std::string* error) {
+    const std::wstring tmp = opt.out + L".early";
+    if (!DeleteFileW(tmp.c_str()) && GetLastError() == ERROR_SHARING_VIOLATION) {
+        *error = Utf8(tmp) + " is in use";
+        return false;
+    }
+    int threads = opt.threads > 0 ? opt.threads : std::max(1, static_cast<int>(std::thread::hardware_concurrency()) - 1);
+    threads = std::max(1, std::min<int>(threads, static_cast<int>(loaded)));
+    auto isWinner = [&](int64_t key, int no, uint32_t index) { return winners.IsWinner(key, no, index); };
+    auto keysFor = [&](const PluginInfo& info, const Plugin& plugin, EarlyKeys* k) {
+        return EarlyKeysFor(all, noByName, info, plugin, k);
     };
-    say("early: winners of %zu forms", winners.size());
+    using Keys = EarlyKeys;
     // Record types whose type table has a FULL column: their names go to form_names.
     std::set<std::string> fullTypes;
     for (const auto& t : schema.tables()) {
@@ -2652,10 +2710,15 @@ int BuildDb(const BuildOptions& opt, std::string* error) {
             if (out) SetBuildState(*out, "failed");
         }
     } earlyGuard;
+    // The winner of every form, in memory: the early database and the full build write is_winner from it.
+    const WinnerSet winners = ComputeWinners(opt, all, noByName, loaded, engineNo, catalog);
+    say("winners of %zu forms (in memory)", winners.winners.size());
+    bool earlyBuilt = false;
     if (opt.early || opt.earlyOnly) {
-        if (!BuildEarly(opt, data, all, noByName, loaded, engineNo, catalog, schema, say, error)) return 1;
+        if (!BuildEarly(opt, data, all, noByName, loaded, engineNo, catalog, schema, winners, say, error)) return 1;
         if (opt.earlyOnly) return 0;
         earlyGuard.out = &opt.out;
+        earlyBuilt = true;
     }
 
     // The database, written beside the target and moved over it at the end.
@@ -2677,7 +2740,7 @@ int BuildDb(const BuildOptions& opt, std::string* error) {
         RowSink sink;
         if (!sink.Prepare(db, schema, error)) return 1;
 
-        Stmt insForm{db.Prepare("INSERT INTO forms VALUES(?,?,?,?,?,?,?,?,0)", error)};
+        Stmt insForm{db.Prepare("INSERT INTO forms VALUES(?,?,?,?,?,?,?,?,?)", error)};
         Stmt setFacts{db.Prepare("UPDATE plugins SET crc32=?, form_count=? WHERE plugin_no=?", error)};
         if (!insForm.st || !setFacts.st) return 1;
         {
@@ -2688,9 +2751,11 @@ int BuildDb(const BuildOptions& opt, std::string* error) {
 
         if (engineNo >= 0) {
             const int64_t base = noByName.at("skyrim.esm") * kKeyShift;
+            uint32_t engineIndex = 0;
             for (const auto& e : kEngineForms) {
                 insForm.Int(1, base + e.objectId).Int(2, engineNo).Text(3, e.type).Text(4, e.edid).Int(5, 0)
-                    .Null(6).Null(7).Int(8, e.objectId);
+                    .Null(6).Null(7).Int(8, e.objectId).Int(9, winners.IsWinner(base + e.objectId, engineNo, engineIndex) ? 1 : 0);
+                ++engineIndex;
                 if (!insForm.Run()) {
                     *error = db.Message();
                     return 1;
@@ -2724,7 +2789,7 @@ int BuildDb(const BuildOptions& opt, std::string* error) {
         for (size_t i = 0; i < loaded; ++i) work.push_back(static_cast<int>(i));
         DecodeRun run;
         if (!DecodeAndWrite(db, sink, all, noByName, work, opt.language, catalog, schema, modules, rebuild, opt.threads,
-                            say, &run, error))
+                            say, &run, error, &winners))
             return 1;
         const std::vector<int>& failed = run.failed;
         const int64_t forms = run.forms, strings = run.strings;
@@ -2749,13 +2814,30 @@ int BuildDb(const BuildOptions& opt, std::string* error) {
             static_cast<long long>(forms), static_cast<long long>(sink.rows), static_cast<long long>(sink.refs),
             static_cast<long long>(strings), done);
 
-        if (!db.Exec(kWinners, error)) return 1;
-        say("winners");
+        // is_winner was written with the rows. The SQL computation stays for what the in-memory set can't vouch
+        // for: a plugin that failed (its rows were removed, so the next copy wins), or a row count that differs
+        // from the headers' (a plugin the header pass could not read).
+        const int64_t engineRows = engineNo >= 0 ? static_cast<int64_t>(std::size(kEngineForms)) : 0;
+        int64_t flagged = -1;
+        {
+            Stmt q{db.Prepare("SELECT count(*) FROM forms WHERE is_winner", error)};
+            if (!q.st) return 1;
+            if (sqlite3_step(q.st) == SQLITE_ROW) flagged = sqlite3_column_int64(q.st, 0);
+        }
+        if (!failed.empty() || static_cast<size_t>(forms + engineRows) != winners.copies ||
+            flagged != static_cast<int64_t>(winners.winners.size())) {
+            if (!db.Exec("UPDATE forms SET is_winner = 0 WHERE is_winner;", error) || !db.Exec(kWinners, error)) return 1;
+            say("winners (SQL)");
+        } else {
+            say("winners");
+        }
         if (rebuild) {
             if (!db.Exec("CREATE INDEX rb_nodes_order ON rb_nodes(plugin_no, seq);", error)) return 1;
             say("rebuild data");
         }
         ExtraContext ctx{db, schema, catalog, opt.threads};
+        if (earlyBuilt && failed.empty() && static_cast<size_t>(forms + engineRows) == winners.copies)
+            ctx.earlyDb = Utf8(opt.out);
         if (!BuildExtras(ctx, extras, [&](const char* name) { say("%s", name); }, error)) return 1;
         std::string sql = kViews;
         for (const auto& t : schema.tables()) {
