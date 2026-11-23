@@ -80,6 +80,15 @@ const std::map<std::string, std::string>& TagImporters() {
 
 }  // namespace
 
+bool PatchOmitsField(const std::string& type, const std::string& field, const recdiff::SigMap& record) {
+    if (type != "CELL" || field != "XCLW") return false;
+    for (const auto& v : recdiff::Pick(record, "DATA.flags")) {
+        if (v.kind() == Value::Kind::List && !v.Items().empty()) return v.Items()[0].kind() == Value::Kind::Int && (v.Items()[0].AsInt() & 1);
+        if (v.kind() == Value::Kind::Int || v.kind() == Value::Kind::Bool) return (v.AsInt() & 1) != 0;
+    }
+    return false;
+}
+
 const std::vector<std::string>& ImporterNames() {
     static const std::vector<std::string> v = {"Actors", "Actors.AIPackages", "Actors.Factions", "Actors.Perks", "Actors.Spells", "Cells", "EffectStats",
                                                "EnchantmentStats", "Enchantments", "Graphics", "Inventory", "Keywords", "Names", "ObjectBounds", "Outfits",
@@ -677,9 +686,8 @@ bool Predictor::Impl::Scan(std::string* error) {
                     ctx.active = &activeNames;
                     bashtags::Evaluate(*pl.flat, r.type, so, ctx, [&](const bashtags::Evidence& ev) {
                         if (!ev.rule) return;
-                        if (ev.possible && !(ev.rule->field == recdiff::kHeaderFlags32 && ev.what == "compression bit only")) return;
-                        const bool compOnly = ev.possible;
-                        if (compOnly && !cfg.carryCompression) return;
+                        if (ev.possible) return;
+                        const bool compOnly = false;
                         RecAcc& a = acc[key];
                         a.type = r.type;
                         SlotAcc& s = a.slots[SlotKey(ev.rule->tag, ev.rule->field, ev.rule->bit)];
@@ -1205,7 +1213,8 @@ bool ComparePatch(const PatternCatalog& catalog, const bashtags::Table& table, c
                 if (rp)
                     for (const auto& f : rp->fields)
                         if (!f.list && f.tag == r.tag && f.field == r.field && f.bit == r.bit) pf = &f;
-                const std::vector<Value> wv = bashtags::SlotValues(table, r, win);
+                std::vector<Value> wv = bashtags::SlotValues(table, r, win);
+                if (PatchOmitsField(type, r.field, win)) wv.clear();
                 std::vector<Value> av;
                 bool ac = false;
                 if (act) {

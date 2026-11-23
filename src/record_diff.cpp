@@ -203,8 +203,13 @@ void PickOne(const SigMap& m, const std::string& spec, std::vector<Value>* out) 
     size_t only = SIZE_MAX;
     if (!rest.empty() && rest[0] == '@') {
         size_t e = 1;
-        while (e < rest.size() && std::isdigit(static_cast<unsigned char>(rest[e]))) ++e;
-        only = static_cast<size_t>(std::strtoul(rest.substr(1, e - 1).c_str(), nullptr, 10));
+        if (rest.compare(1, 4, "last") == 0) {
+            only = it->second.empty() ? 0 : it->second.size() - 1;
+            e = 5;
+        } else {
+            while (e < rest.size() && std::isdigit(static_cast<unsigned char>(rest[e]))) ++e;
+            only = static_cast<size_t>(std::strtoul(rest.substr(1, e - 1).c_str(), nullptr, 10));
+        }
         rest = rest.substr(e);
     }
     size_t at = 0;

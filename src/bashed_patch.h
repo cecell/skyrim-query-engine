@@ -70,6 +70,10 @@ struct RecordPrediction {
     std::vector<FieldPrediction> fields;  // only fields whose predicted value differs from the winning copy's
 };
 
+// Wrye Bash does not write some fields of a record it writes: the water height (XCLW) of an interior cell. True when a patch record
+// built from `record` (a copy of the type's decoded record) has no such field, whatever the source says.
+bool PatchOmitsField(const std::string& type, const std::string& field, const recdiff::SigMap& record);
+
 struct Stats {
     size_t sourcePlugins = 0, recordsScanned = 0, recordsWithContribution = 0, skippedUnreadable = 0;
     size_t pluginsOpened = 0;

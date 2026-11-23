@@ -417,11 +417,6 @@ bool EvalRule(const Table& table, const Rule& r, const SigMap& over, const SigMa
             if (SameValues(o, b)) return false;
             ev.what = b.empty() ? "added" : o.empty() ? "removed" : "changed";
             ev.oldValue = DumpAll(b), ev.newValue = DumpAll(o);
-            if (r.field == recdiff::kHeaderFlags32 && o.size() == 1 && b.size() == 1) {
-                // The compression bit is storage state: a record flags difference in that bit alone is no tag, only a note.
-                const uint64_t x = FlagsOf(o) ^ FlagsOf(b);
-                if (x != 0 && (x & ~0x00040000ull) == 0) ev.possible = true, ev.what = "compression bit only";
-            }
             emit(ev);
             return true;
         }

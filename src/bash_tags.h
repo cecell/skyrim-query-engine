@@ -9,7 +9,7 @@
 //
 // field (skqe field names, see `skqe fields`):
 //   "SIG"  "SIG.member"  "SIG[1]"   a whole subrecord, a member, a positional member
-//   "SIG@0"                         only the first occurrence of a repeated subrecord (SIG@n: the n-th)
+//   "SIG@0"                         only one occurrence of a repeated subrecord (SIG@0 the first, SIG@n the n-th, SIG@last the last)
 //   "SIG.m[3]"                      one element of a list member
 //   "A+B"                           several subrecords compared as one ordered block (a model group "MODL+MODS": its alternate texture list is a set)
 //   "SIG.a,SIG.b"                   list_relev only: the tuple members; the first one names the entry
@@ -60,8 +60,7 @@ struct Evidence {
     std::string field;  // the rule's field
     std::string what;   // "changed", "added", "removed", "bit 3 changed", "re-leveled"
     std::string oldValue, newValue;
-    // Not a tag the records call for: a suggestion shown as evidence only (a ForceAdd tag is a user's choice in Wrye Bash; a record flags
-    // difference in the compression bit alone is storage, not content).
+    // Not a tag the records call for: a suggestion shown as evidence only (a ForceAdd tag is a user's choice in Wrye Bash).
     bool possible = false;
     // The rule that fired: one of the table's own (valid while that table lives; a Table::Subset's rules are its own copies).
     const struct Rule* rule = nullptr;

@@ -999,10 +999,10 @@ std::vector<Ev> Run(const char* rows, const char* type, const char* over, const 
 }
 
 void TestLastRound() {
-    // Record flags: a difference in the compression bit alone is a note, not a tag; any other bit is a tag.
+    // Record flags: the whole dword, the compression bit included, is a tag like any other bit (Wrye Bash carries it).
     const char* rf = "Actors.RecordFlags,NPC_,<flags32>,,default\n";
     auto c = Run(rf, "NPC_", R"({"<flags32>":[262144]})", R"({"<flags32>":[0]})");
-    CHECK(c.size() == 1 && c[0].possible && c[0].what == "compression bit only");
+    CHECK(c.size() == 1 && !c[0].possible && c[0].what == "changed");
     auto d = Run(rf, "NPC_", R"({"<flags32>":[262400]})", R"({"<flags32>":[0]})");  // 0x40100: compression and another bit
     CHECK(d.size() == 1 && !d[0].possible);
     auto e = Run(rf, "NPC_", R"({"<flags32>":[1024]})", R"({"<flags32>":[0]})");
@@ -1268,10 +1268,10 @@ void TestBashedPatchTable() {
     const char* biped = "Graphics,ARMO,BODT.first_person_flags|BOD2.first_person_flags,,equivalent\n";
     CHECK(Fire(biped, "ARMO", R"({"BOD2":[{"first_person_flags":128}]})", R"({"BODT":[{"first_person_flags":128}]})").empty());
     CHECK(Fire(biped, "ARMO", R"({"BOD2":[{"first_person_flags":129}]})", R"({"BODT":[{"first_person_flags":128}]})").size() == 1);
-    // The first occurrence of a repeated subrecord only.
-    const char* desc = "Text,QUST,NNAM@0,,default\n";
-    CHECK(Fire(desc, "QUST", R"({"NNAM":["quest","step 2 changed"]})", R"({"NNAM":["quest","step 2"]})").empty());
-    CHECK(Fire(desc, "QUST", R"({"NNAM":["quest changed","step 2"]})", R"({"NNAM":["quest","step 2"]})").size() == 1);
+    // The last occurrence of a repeated subrecord only.
+    const char* desc = "Text,QUST,NNAM@last,,default\n";
+    CHECK(Fire(desc, "QUST", R"({"NNAM":["step 2 changed","quest"]})", R"({"NNAM":["step 2","quest"]})").empty());
+    CHECK(Fire(desc, "QUST", R"({"NNAM":["step 2","quest changed"]})", R"({"NNAM":["step 2","quest"]})").size() == 1);
     // ObjectBounds is one attribute: a member that did not change still comes with the others.
     size_t obnd = 0;
     for (const auto& r : real.rules()) obnd += r.tag == "ObjectBounds" && r.record == "MISC";
@@ -1357,6 +1357,8 @@ void TestBashedPatchPredictor() {
     bp::Config c3;
     CHECK(bp::LoadConfigJson(R"({"loadOrder":["A.esm","B.esp"],"tags":{"B.esp":["Names"]},"importers":{"Names":{"sources":["B.esp"]},"Stats":{}},"excluded":["X.esp"],"mergers315":false})", &c3, &err));
     CHECK(c3.loadOrder.size() == 2 && c3.tags.count("b.esp") && c3.sources["Names"].size() == 1 && c3.importers.count("Stats") && !c3.mergers315 && c3.excluded.count("x.esp"));
+    CHECK(bp::PatchOmitsField("CELL", "XCLW", SM(R"({"DATA":[{"flags":1}]})")) && !bp::PatchOmitsField("CELL", "XCLW", SM(R"({"DATA":[{"flags":0}]})")) &&
+          !bp::PatchOmitsField("CELL", "FULL", SM(R"({"DATA":[{"flags":1}]})")));
     CHECK(bp::ImporterOfTag("Invent.Add") == "Inventory" && bp::ImporterOfTag("Actors.Factions") == "Actors.Factions" && bp::ImporterOfTag("NoMerge").empty());
 }
 
