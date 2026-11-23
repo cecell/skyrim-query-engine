@@ -328,7 +328,7 @@ counting only the records the plugin holds itself:
 
 ## Mod profile and bash tags: `profile`
 
-`skqeedit profile <plugin|folder>... [--list file] [--data <folder>]... [--load-order plugins.txt] [--json | --csv] [--out <folder>] [--bash-tags-csv <file>] [--shard i/n] [--threads N] [--tag-lists ordered|unordered] [--tags-compat analyzer] [--base-copy winning|defining] [--no-itm] [--no-tags] [--tags <csv>] [--itm-masters <folder>] [--evidence N] [--ccc <Skyrim.ccc>]`
+`skqeedit profile <plugin|folder>... [--list file] [--data <folder>]... [--load-order plugins.txt] [--json | --csv] [--out <folder>] [--bash-tags-csv <file>] [--shard i/n] [--threads N] [--tag-lists ordered|unordered] [--tags-compat analyzer] [--base-copy winning|defining] [--include-bethesda] [--no-itm] [--no-tags] [--tags <csv>] [--itm-masters <folder>] [--evidence N] [--ccc <Skyrim.ccc>]`
 is read only (it never writes a plugin or a Data folder). Per plugin it answers, from the records:
 
 1. New records (a FormID that names the plugin itself) against overrides, per record type; how many new records are placed references
@@ -360,6 +360,28 @@ the ITM check look for masters in that folder instead of next to the plugin. Wit
 plugin named, every plugin of the game's load order is profiled.
 
 The plugins are profiled by one `Profiler` per thread (`--threads N`, default one per core up to 16, always 1 with ITM) and written in input order, so the tables do not depend on the thread count; `--list` and `bash-tags` share the runner in `src/bash_tags_run.h` (`RunProfiles`, `ReadPluginList`).
+
+Speed. The workers share one master cache (`src/master_cache.h`): each master is opened and indexed once, every thread reads the same immutable plugin, and
+the cache is bounded (`Options::masterCacheBytes`, 3 GiB; the least recently used master nobody holds goes first). The biggest files (by size on disk) are
+started first so the long plugins do not end the run, while the sink still gets the results in input order: once 256 finished profiles wait for an earlier
+one, the workers take the lowest-numbered file not yet started, so at most 256 + threads profiles are ever held and no worker waits for another. The
+executables allocate with mimalloc (CMake option `SKQE_MIMALLOC`, default ON; it replaces `operator new` / `delete` only, static, no CRT DLL; OFF gives the
+system allocator and the same results).
+
+Skipped plugins. Three kinds of plugin are not scanned as subjects (`src/plugin_skip.h`); the decision reads only the TES4 record:
+- the 80 Bethesda plugins (the five base masters and the Creation Club plugins), by file name against `data/bethesda_plugins.txt` (lower case, one per line;
+  `--include-bethesda` scans them). They stay usable as masters, and Creation Club masters keep their kind in the masters table;
+- a Bashed Patch: TES4 author `BASHED PATCH` (any case), whatever the file is called, always (also with `--include-bethesda`). A plugin only named
+  `Bashed Patch, N.esp` whose author differs is scanned and noted;
+- a plugin whose TES4 description holds a Wrye Bash block `{{BASH:Tag1,Tag2,...}}`: the author's tags win and the records are not read. The block is parsed the
+  way Wrye Bash does (`{{ *BASH *:[^}]*}}`, any case; the first well-formed block counts; split at commas, each name stripped of blanks, empty names dropped, a
+  repeated name kept once, case kept as written; a block not closed with `}}` is no block; there is no removal prefix in a description, a leading minus belongs
+  to the BashTags files). `{{BASH:}}` is the author saying "no tags". Unknown names (not in the tag table and not Deactivate, Filter, IIM,
+  MustBeActiveIfImported, NoMerge) are kept and reported.
+A skipped plugin has no row in the `--bash-tags-csv` / `skqe bash-tags` file, except a described one, whose row is the author's tags as written. In `--out` the plugins table
+has a row for every plugin with the columns `skipped` (the reason: `bethesda plugin`, `bashed patch`, `tags in description`) and `tag_source` (`description`
+for the author's tags, which are then also in `tags.csv` with zero counts and in `evidence.csv` with the block as the new value); the other tables get nothing
+for it. `--json` gives `skipped`, `tag_source`, `tags`. The summary counts them by reason, and read + not read + skipped is the number of plugins given.
 
 `--out <folder>` writes one set of CSV tables (a `.i` before `.csv` with `--shard i/n`): `plugins` (one row per plugin), `types` (per
 plugin and type), `signatures` (per plugin, type and field signature, with `tags`, `uncovered_fields` and `all_uncovered` to join
