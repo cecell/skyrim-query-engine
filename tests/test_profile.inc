@@ -1901,6 +1901,58 @@ void TestMasterCache() {
     }
 }
 
+// The biggest files are started first, the results still come out in input order, and the bound on finished profiles cannot deadlock
+// however the sizes are arranged (the file the sink needs next is the last one the schedule reaches).
+void TestRunProfilesSchedule() {
+    std::error_code ec;
+    auto dir = TestTemp() / L"runprofiles_sched";
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir);
+    // 700 files, sizes falling with the index reversed: file 0 is the smallest, the last the biggest.
+    std::vector<std::wstring> files;
+    for (int i = 0; i < 700; ++i) {
+        Bytes recs;
+        for (int k = 0; k < 1 + i / 100; ++k) recs = Join({recs, MiscRec(0x800 + k, "Thing", "Thing", k, 1.0f)});
+        std::wstring n = L"S" + std::to_wstring(i) + L".esp";
+        WriteBytes(dir / n, Join({Tes4Of(0, {}), Top("MISC", recs)}));
+        files.push_back((dir / n).wstring());
+    }
+    Options o = ProfOptions(dir);
+    o.itm = false;
+    for (unsigned threads : {1u, 3u, 8u}) {
+        std::vector<size_t> order;
+        std::vector<uint32_t> records;
+        skqe::profile::RunProfiles(g_catalog, o, files, threads, [&](size_t i, Profile& p, bool ok, const std::string&) {
+            CHECK(ok);
+            order.push_back(i);
+            records.push_back(p.records);
+        });
+        CHECK(order.size() == files.size());
+        for (size_t i = 0; i < order.size(); ++i) CHECK(order[i] == i);
+        CHECK(records[0] == 1 && records[699] == 7);
+    }
+    // The start order: with one thread, the biggest file first, then down; ties keep the input order.
+    {
+        auto d2 = TestTemp() / L"runprofiles_sched2";
+        std::filesystem::remove_all(d2, ec);
+        std::filesystem::create_directories(d2);
+        std::vector<std::wstring> three;
+        for (const auto& pr : std::vector<std::pair<const wchar_t*, int>>{{L"A.esp", 5}, {L"B.esp", 300}, {L"C.esp", 5}, {L"D.esp", 100}}) {
+            Bytes recs;
+            for (int k = 0; k < pr.second; ++k) recs = Join({recs, MiscRec(0x800 + k, "T", "T", 1, 1.0f)});
+            WriteBytes(d2 / pr.first, Join({Tes4Of(0, {}), Top("MISC", recs)}));
+            three.push_back((d2 / pr.first).wstring());
+        }
+        Options o2 = ProfOptions(d2);
+        o2.itm = false;
+        skqe::profile::RunStats st;
+        std::vector<size_t> order;
+        skqe::profile::RunProfiles(g_catalog, o2, three, 1, [&](size_t i, Profile&, bool, const std::string&) { order.push_back(i); }, nullptr, &st);
+        CHECK((order == std::vector<size_t>{0, 1, 2, 3}));
+        CHECK((st.startOrder == std::vector<size_t>{1, 3, 0, 2}));
+    }
+}
+
 void RunProfileTests() {
     TestBashTagsInputs();
     TestBashTagsCli();
@@ -1935,6 +1987,7 @@ void RunProfileTests() {
     TestSkipClassify();
     TestSkipsEndToEnd();
     TestMasterCache();
+    TestRunProfilesSchedule();
 }
 
 }  // namespace profile_tests

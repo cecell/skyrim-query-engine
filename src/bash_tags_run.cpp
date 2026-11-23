@@ -262,24 +262,52 @@ std::vector<std::string> RunProfiles(const PatternCatalog& catalog, const Option
     if (opt.itm) threads = 1;
     if (!threads) threads = std::min(16u, std::max(1u, std::thread::hardware_concurrency()));
     threads = std::max(1u, std::min<unsigned>(threads, static_cast<unsigned>(files.size())));
+    const size_t n = files.size();
     // One master cache for every worker: a master is opened and indexed once (master_cache.h), not once per thread.
     Options shared = opt;
     if (!shared.masterCache) shared.masterCache = std::make_shared<MasterCache>(catalog, opt.masterCacheBytes);
-    std::vector<std::unique_ptr<Profile>> slot(files.size());
-    std::vector<char> done(files.size(), 0), ok(files.size(), 0);
-    std::vector<std::string> errs(files.size());
-    std::atomic<size_t> next{0};
-    size_t emitted = 0;
+    // The biggest files are started first (they are the long poles of the run); the sink still gets the results in input order.
+    std::vector<size_t> schedule(n);
+    {
+        std::vector<uint64_t> sizes(n, 0);
+        for (size_t i = 0; i < n; ++i) {
+            std::error_code ec;
+            const auto sz = fs::file_size(files[i], ec);
+            if (!ec) sizes[i] = static_cast<uint64_t>(sz);
+            schedule[i] = i;
+        }
+        std::stable_sort(schedule.begin(), schedule.end(), [&](size_t a, size_t b) { return sizes[a] > sizes[b]; });
+    }
+    std::vector<std::unique_ptr<Profile>> slot(n);
+    std::vector<char> done(n, 0), ok(n, 0), started(n, 0);
+    std::vector<std::string> errs(n);
+    size_t emitted = 0, pending = 0, cursor = 0, lowest = 0;
+    std::vector<size_t> startOrder;
+    startOrder.reserve(n);
     std::mutex mu;
-    std::condition_variable room;
-    constexpr size_t kLookAhead = 64;
+    // Finished profiles wait for the ones before them in input order. With the biggest first, the file the sink needs next may come late
+    // in the schedule, so a count window over the input order would deadlock. Instead: once kMaxPending finished profiles wait, the
+    // workers take the lowest-numbered file not started yet (the one that holds the emission back) until they are handed over. At most
+    // kMaxPending + threads profiles are ever held, and no worker ever waits for another.
+    constexpr size_t kMaxPending = 256;
+    auto take = [&](size_t* out) {  // under mu
+        while (cursor < n && started[schedule[cursor]]) ++cursor;
+        while (lowest < n && started[lowest]) ++lowest;
+        if (lowest >= n) return false;
+        const size_t i = pending >= kMaxPending ? lowest : schedule[cursor];
+        started[i] = 1;
+        startOrder.push_back(i);
+        *out = i;
+        return true;
+    };
     std::set<std::string> ambiguous;
     auto work = [&]() {
         Profiler profiler(catalog, shared);
-        for (size_t i; (i = next.fetch_add(1)) < files.size();) {
+        for (;;) {
+            size_t i;
             {
-                std::unique_lock<std::mutex> lock(mu);
-                room.wait(lock, [&] { return i < emitted + kLookAhead; });
+                std::lock_guard<std::mutex> lock(mu);
+                if (!take(&i)) break;
             }
             auto p = std::make_unique<Profile>();
             std::string e;
@@ -303,7 +331,8 @@ std::vector<std::string> RunProfiles(const PatternCatalog& catalog, const Option
             std::lock_guard<std::mutex> lock(mu);
             slot[i] = std::move(p);
             ok[i] = good, errs[i] = e, done[i] = 1;
-            while (emitted < files.size() && done[emitted]) {
+            ++pending;
+            while (emitted < n && done[emitted]) {
                 try {
                     sink(emitted, *slot[emitted], ok[emitted] != 0, errs[emitted]);
                 } catch (const std::exception& ex) {
@@ -313,8 +342,8 @@ std::vector<std::string> RunProfiles(const PatternCatalog& catalog, const Option
                 }
                 slot[emitted].reset();
                 ++emitted;
+                --pending;
             }
-            room.notify_all();
         }
         std::lock_guard<std::mutex> lock(mu);
         for (const auto& a : profiler.TakeAmbiguous()) ambiguous.insert(a);
@@ -326,6 +355,7 @@ std::vector<std::string> RunProfiles(const PatternCatalog& catalog, const Option
     if (stats) {
         stats->threads = threads;
         stats->masters = shared.masterCache->stats();
+        stats->startOrder = std::move(startOrder);
     }
     return {ambiguous.begin(), ambiguous.end()};
 }
