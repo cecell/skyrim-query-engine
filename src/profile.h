@@ -58,6 +58,7 @@ struct Options {
     std::shared_ptr<MasterCache> masterCache;
     uint64_t masterCacheBytes = 3ull << 30;
     size_t maxPendingProfiles = 256;     // RunProfiles: finished profiles held while an earlier file is still running (see bash_tags_run.h)
+    size_t pendingLookahead = 64;        // RunProfiles: at that bound, files this far past the one the sink waits for may still be started
     bool includeBethesda = false;        // scan the Bethesda plugins too (src/plugin_skip.h): off, they are skipped as subjects; a Bashed Patch is never scanned
     size_t maxSignaturesPerType = 30;    // listed per type; the rest become one "(others)" row
     size_t maxCells = 1000;              // cells listed per plugin

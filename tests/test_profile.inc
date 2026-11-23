@@ -2005,6 +2005,7 @@ void TestRunProfilesSchedule() {
         Options o3 = ProfOptions(d3);
         o3.itm = false;
         o3.maxPendingProfiles = 8;
+        o3.pendingLookahead = 16;
         for (unsigned threads : {2u, 6u}) {
             skqe::profile::RunStats st;
             std::vector<size_t> order;
@@ -2014,8 +2015,8 @@ void TestRunProfilesSchedule() {
             }, nullptr, &st);
             CHECK(order.size() == many.size());
             for (size_t i = 0; i < order.size(); ++i) CHECK(order[i] == i);
-            CHECK(st.maxPending <= 8 + threads - 1);  // the files already running when the bound is reached still finish
-            CHECK(st.maxPending >= 8);               // and the bound was reached: the test means something
+            CHECK(st.maxPending <= 8 + 16 + threads);  // the bound, the lookahead, and the files running when the bound is reached
+            CHECK(st.maxPending >= 8);                // and the bound was reached: the test means something (without it: about 399)
             CHECK(st.startOrder.size() == many.size() && st.startOrder[0] == 0);
         }
     }

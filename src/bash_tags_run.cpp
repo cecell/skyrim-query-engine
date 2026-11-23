@@ -300,14 +300,16 @@ std::vector<std::string> RunProfiles(const PatternCatalog& catalog, const Option
     startOrder.reserve(n);
     std::mutex mu;
     std::condition_variable room;
-    // Finished profiles wait for the ones before them in input order (`pending` counts them). The bound is Options::maxPendingProfiles:
+    // Finished profiles wait for the ones before them in input order (`pending` counts them). Options::maxPendingProfiles is the bound:
     //   - below it a worker takes the next biggest file;
-    //   - at it, if the file the sink needs next (the head, index `emitted`) is not started, a worker takes that one (with the biggest first
-    //     it can be the last one the schedule reaches, so waiting for it to be reached would never end);
-    //   - at it, with the head started, a worker waits: the head is running (a worker has it, and a running file always finishes), and when it
-    //     is handed over the emission goes on and the wait ends. So no worker waits on a file nobody is running: no deadlock.
-    // At most maxPendingProfiles + threads - 1 profiles are ever held (files already running when the bound is reached still finish).
+    //   - at it a worker takes only the lowest-numbered file not started, and only while that is within Options::pendingLookahead files of the
+    //     head (the file the sink needs next, index `emitted`): the files at the head are the ones that release the held profiles (with the
+    //     biggest first the head can be the last file the schedule would reach), and a short lookahead keeps the cores busy while the head runs;
+    //   - otherwise a worker waits. Then the whole lookahead is started and the head is one of its files, so the head is running (and a running
+    //     file always finishes); when it is handed over the emission goes on and the wait ends. No worker waits on a file nobody is running.
+    // At most maxPendingProfiles + pendingLookahead + threads profiles are ever held.
     const size_t maxPendingCap = std::max<size_t>(1, opt.maxPendingProfiles);
+    const size_t lookahead = std::max<size_t>(1, opt.pendingLookahead);
     enum class Take { Got, Done, Wait };
     auto take = [&](size_t* out) {  // under mu
         while (cursor < n && started[schedule[cursor]]) ++cursor;
@@ -315,7 +317,7 @@ std::vector<std::string> RunProfiles(const PatternCatalog& catalog, const Option
         if (lowest >= n) return Take::Done;
         size_t i;
         if (pending < maxPendingCap) i = schedule[cursor];
-        else if (!started[emitted]) i = emitted;
+        else if (lowest < emitted + lookahead) i = lowest;
         else return Take::Wait;
         started[i] = 1;
         startOrder.push_back(i);
