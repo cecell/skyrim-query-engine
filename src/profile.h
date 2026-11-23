@@ -57,8 +57,7 @@ struct Options {
     // keeps a cache of its own, bounded by masterCacheBytes. RunProfiles makes one shared cache for all its threads when this is null.
     std::shared_ptr<MasterCache> masterCache;
     uint64_t masterCacheBytes = 3ull << 30;
-    size_t maxPendingProfiles = 256;     // RunProfiles: finished profiles held while an earlier file is still running (see bash_tags_run.h)
-    size_t pendingLookahead = 64;        // RunProfiles: at that bound, files this far past the one the sink waits for may still be started
+    uint64_t maxPendingBytes = 1536ull << 20;  // RunProfiles: estimated bytes (EstimateBytes) of finished profiles held while an earlier file is still running
     bool includeBethesda = false;        // scan the Bethesda plugins too (src/plugin_skip.h): off, they are skipped as subjects; a Bashed Patch is never scanned
     size_t maxSignaturesPerType = 30;    // listed per type; the rest become one "(others)" row
     size_t maxCells = 1000;              // cells listed per plugin
@@ -171,6 +170,9 @@ struct Profile {
     std::string tagSource;  // "description": the tags are the author's {{BASH:...}} block, not computed from the records
     std::string note;       // a remark: named like a Bashed Patch but scanned; unknown tag names of a description block
 };
+
+// An estimate of the memory a Profile holds (its strings, tables and evidence): what RunProfiles counts against Options::maxPendingBytes.
+size_t EstimateBytes(const Profile& p);
 
 // The category scheme: first matching rule wins. Returns the category and the id of the rule.
 void Categorize(const Profile& p, std::string* category, std::string* rule);

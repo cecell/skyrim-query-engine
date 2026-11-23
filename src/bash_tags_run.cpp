@@ -141,11 +141,8 @@ void FillSkipped(const std::wstring& path, const SkipInfo& si, const Options& op
     p->note = si.note;
     if (si.reason != "tags in description") return;
     p->tagSource = "description";
-    const auto known = [&](const std::string& t) {
-        if (!opt.tags) return true;  // no tag table: nothing to judge by
-        return IsSpecialTag(t) || std::find(opt.tags->tags().begin(), opt.tags->tags().end(), t) != opt.tags->tags().end();
-    };
-    const ResolvedTags rt = ResolveDescriptionTags(si.tags, known);
+    // Judged by Wrye Bash's tag list for SSE, not by the table the run uses (an analyzer-mode or missing table changes nothing here).
+    const ResolvedTags rt = ResolveDescriptionTags(si.tags, [](const std::string& t) { return IsWryeBashSseTag(t); });
     uint32_t order = 0;
     std::string renamed;
     for (const auto& k : rt.kept) {
@@ -296,28 +293,28 @@ std::vector<std::string> RunProfiles(const PatternCatalog& catalog, const Option
     std::vector<char> done(n, 0), ok(n, 0), started(n, 0);
     std::vector<std::string> errs(n);
     size_t emitted = 0, pending = 0, maxPending = 0, cursor = 0, lowest = 0;
+    uint64_t pendingBytes = 0, maxPendingBytes = 0, maxProfileBytes = 0;
+    std::vector<uint64_t> bytes(n, 0);
     std::vector<size_t> startOrder;
     startOrder.reserve(n);
     std::mutex mu;
     std::condition_variable room;
-    // Finished profiles wait for the ones before them in input order (`pending` counts them). Options::maxPendingProfiles is the bound:
+    // Finished profiles wait for the ones before them in input order. The bound is bytes: Options::maxPendingBytes, counting EstimateBytes of the
+    // finished profiles not yet handed to the sink (`pendingBytes`):
     //   - below it a worker takes the next biggest file;
-    //   - at it a worker takes only the lowest-numbered file not started, and only while that is within Options::pendingLookahead files of the
-    //     head (the file the sink needs next, index `emitted`): the files at the head are the ones that release the held profiles (with the
-    //     biggest first the head can be the last file the schedule would reach), and a short lookahead keeps the cores busy while the head runs;
-    //   - otherwise a worker waits. Then the whole lookahead is started and the head is one of its files, so the head is running (and a running
-    //     file always finishes); when it is handed over the emission goes on and the wait ends. No worker waits on a file nobody is running.
-    // At most maxPendingProfiles + pendingLookahead + threads profiles are ever held.
-    const size_t maxPendingCap = std::max<size_t>(1, opt.maxPendingProfiles);
-    const size_t lookahead = std::max<size_t>(1, opt.pendingLookahead);
+    //   - at it, if the file the sink needs next (the head, index `emitted`) is not started a worker takes that one (with the biggest first it can be the
+    //     last file the schedule would reach), else the head is running (a running file always finishes) and the worker waits for it to be handed
+    //     over. No worker waits on a file nobody is running: no deadlock.
+    // Held bytes never exceed maxPendingBytes plus what the files already running when it is reached produce. Profiles are small (kilobytes), so the
+    // bound is reached only when a slow file holds up thousands of finished ones, and the cores are not held back by a count.
     enum class Take { Got, Done, Wait };
     auto take = [&](size_t* out) {  // under mu
         while (cursor < n && started[schedule[cursor]]) ++cursor;
         while (lowest < n && started[lowest]) ++lowest;
         if (lowest >= n) return Take::Done;
         size_t i;
-        if (pending < maxPendingCap) i = schedule[cursor];
-        else if (lowest < emitted + lookahead) i = lowest;
+        if (pendingBytes < opt.maxPendingBytes) i = schedule[cursor];
+        else if (!started[emitted]) i = emitted;
         else return Take::Wait;
         started[i] = 1;
         startOrder.push_back(i);
@@ -368,11 +365,16 @@ std::vector<std::string> RunProfiles(const PatternCatalog& catalog, const Option
                 p->name = Narrow(fs::path(files[i]).filename().wstring());
                 p->error = e;
             }
+            const uint64_t mine = EstimateBytes(*p);
             std::lock_guard<std::mutex> lock(mu);
             slot[i] = std::move(p);
             ok[i] = good, errs[i] = e, done[i] = 1;
+            bytes[i] = mine;
             ++pending;
+            pendingBytes += mine;
             maxPending = std::max(maxPending, pending);
+            maxPendingBytes = std::max(maxPendingBytes, pendingBytes);
+            maxProfileBytes = std::max(maxProfileBytes, mine);
             while (emitted < n && done[emitted]) {
                 try {
                     sink(emitted, *slot[emitted], ok[emitted] != 0, errs[emitted]);
@@ -382,6 +384,7 @@ std::vector<std::string> RunProfiles(const PatternCatalog& catalog, const Option
                     if (sinkError && sinkError->empty()) *sinkError = Narrow(files[emitted]) + ": unknown error";
                 }
                 slot[emitted].reset();
+                pendingBytes -= bytes[emitted];
                 ++emitted;
                 --pending;
             }
@@ -399,6 +402,8 @@ std::vector<std::string> RunProfiles(const PatternCatalog& catalog, const Option
         stats->masters = shared.masterCache->stats();
         stats->startOrder = std::move(startOrder);
         stats->maxPending = maxPending;
+        stats->maxPendingBytes = maxPendingBytes;
+        stats->maxProfileBytes = maxProfileBytes;
     }
     return {ambiguous.begin(), ambiguous.end()};
 }

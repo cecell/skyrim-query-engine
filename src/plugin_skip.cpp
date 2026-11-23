@@ -62,10 +62,23 @@ const std::set<std::string>& BethesdaPluginNames() {
 
 bool IsBethesdaPlugin(const std::string& fileName) { return BethesdaPluginNames().count(LowerA(fileName)) != 0; }
 
-bool IsSpecialTag(const std::string& tag) {
-    for (const char* t : {"Deactivate", "Filter", "IIM", "MustBeActiveIfImported", "NoMerge"})
-        if (tag == t) return true;
-    return false;
+bool IsWryeBashSseTag(const std::string& tag) {
+    static const std::set<std::string> names = [] {
+        std::set<std::string> s;
+        std::string text;
+        if (ReadDataFile(L"wrye_bash_sse_tags.txt", &text)) {
+            size_t at = 0;
+            while (at <= text.size()) {
+                size_t e = text.find('\n', at);
+                if (e == std::string::npos) e = text.size();
+                const std::string line = Strip(text.substr(at, e - at));
+                at = e + 1;
+                if (!line.empty() && line[0] != '#') s.insert(line);
+            }
+        }
+        return s;
+    }();
+    return names.empty() || names.count(tag) != 0;
 }
 
 namespace {

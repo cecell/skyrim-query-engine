@@ -54,6 +54,8 @@ struct RunStats {
     MasterCache::Stats masters;     // the shared master cache: files opened, hits, evictions, the largest size held
     std::vector<size_t> startOrder; // the input indexes in the order the workers took them (biggest file first)
     size_t maxPending = 0;          // the most finished profiles that waited for an earlier file at any time
+    uint64_t maxPendingBytes = 0;   // the most estimated bytes (EstimateBytes) they held at any time
+    uint64_t maxProfileBytes = 0;   // the largest single estimate
 };
 
 // One Profile per file, in input order: called once for each file as soon as it and every file before it are done (one call at a time, under a
@@ -63,10 +65,9 @@ using ProfileSink = std::function<void(size_t index, Profile& profile, bool ok, 
 // Profiles `files` with one Profiler per thread (threads 0: one per core, at most 16; always 1 when opt.itm, which uses a process-wide masters
 // folder) and hands the results to `sink` in input order. Returns the masters found as two different files ("name: a (used) and b differ").
 // Both RunBashTags and `skqeedit profile` go through it. The biggest files (by size on disk) are started first, so the long
-// ones do not end up last; the sink still gets the results in input order. Finished profiles wait for the ones before them; at
-// Options::maxPendingProfiles (256) the workers start only the lowest-numbered file not started, and only within Options::pendingLookahead (64)
-// files of the one the sink needs next, and otherwise wait (that file is running, so the wait ends), so at most maxPendingProfiles +
-// pendingLookahead + threads profiles are held (RunStats::maxPending) and no worker waits for a file nobody is running. All workers share one master cache (master_cache.h:
+// ones do not end up last; the sink still gets the results in input order. Finished profiles wait for the ones before them; their estimated
+// bytes (EstimateBytes) are bounded by Options::maxPendingBytes (1.5 GiB): at the bound the workers start only the file the sink needs next (when
+// not started), else wait for it (it is running, so the wait ends); RunStats::maxPendingBytes reports the most held. No worker waits for a file nobody is running. All workers share one master cache (master_cache.h:
 // each master opened once, bounded by Options::masterCacheBytes; pass Options::masterCache to share it across runs). An exception thrown by the sink is caught: the first
 // one's text goes to *sinkError (when given), the remaining files are still profiled and handed over.
 std::vector<std::string> RunProfiles(const PatternCatalog& catalog, const Options& opt, const std::vector<std::wstring>& files, unsigned threads,

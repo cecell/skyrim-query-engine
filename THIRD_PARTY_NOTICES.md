@@ -88,7 +88,7 @@ jloup@gzip.org          madler@alumni.caltech.edu
 ## mimalloc
 
 `skqe.exe` and `skqeedit.exe` are built with mimalloc, by Microsoft Corporation and Daan Leijen, as their `operator new` / `operator delete`
-(CMake option `SKQE_MIMALLOC`, on by default; off builds use the system allocator). The build downloads v2.2.4 from
+(CMake option `SKQE_MIMALLOC`: AUTO by default, which uses it when it can be fetched; OFF builds use the system allocator). The build downloads v2.2.4 from
 <https://github.com/microsoft/mimalloc> and links it statically; its source isn't kept in this repository. MIT licence:
 
 ```

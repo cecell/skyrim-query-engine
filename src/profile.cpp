@@ -765,6 +765,33 @@ std::string BashTagsCsvRow(const Profile& p) {
 
 // ---- JSON ---------------------------------------------------------------------------------------------------------
 
+namespace {
+size_t StrBytes(const std::string& s) { return s.size() + 32; }
+}  // namespace
+
+size_t EstimateBytes(const Profile& p) {
+    size_t n = sizeof(Profile) + StrBytes(p.name) + StrBytes(p.error) + StrBytes(p.topType) + StrBytes(p.category) + StrBytes(p.categoryRule) +
+               StrBytes(p.skipReason) + StrBytes(p.tagSource) + StrBytes(p.note) + p.path.size() * sizeof(wchar_t) + 32;
+    for (const auto& m : p.masters) n += sizeof(MasterRow) + StrBytes(m.name) + StrBytes(m.note) + m.path.size() * sizeof(wchar_t);
+    for (const auto& t : p.types) {
+        n += sizeof(TypeRow) + StrBytes(t.type) + StrBytes(t.topSignature);
+        for (const auto& s : t.sigs) n += sizeof(SigRow) + StrBytes(s.signature) + StrBytes(s.tags) + StrBytes(s.uncovered);
+    }
+    for (const auto* list : {&p.tags, &p.possible})
+        for (const auto& t : *list) {
+            n += sizeof(TagRow) + StrBytes(t.tag);
+            for (const auto& e : t.evidence)
+                n += sizeof(TagEvidence) + StrBytes(e.record) + StrBytes(e.ev.tag) + StrBytes(e.ev.field) + StrBytes(e.ev.what) + StrBytes(e.ev.oldValue) + StrBytes(e.ev.newValue);
+        }
+    for (const auto& c : p.cells) n += sizeof(CellRow) + StrBytes(c.cell) + StrBytes(c.world) + StrBytes(c.edid) + c.refs.size() * 64;
+    for (const auto& u : p.uncovered) n += sizeof(UncoveredRow) + StrBytes(u.type) + StrBytes(u.field) + StrBytes(u.example) + StrBytes(u.oldValue) + StrBytes(u.newValue);
+    for (const auto& s : p.unresolvedSamples) n += StrBytes(s);
+    for (const auto& s : p.focused75Types) n += StrBytes(s);
+    for (const auto& s : p.focused90Types) n += StrBytes(s);
+    n += p.newRefTypes.size() * 64;
+    return n;
+}
+
 Value ToJson(const Profile& p) {
     auto num = [](double d) { return Value::Float(d); };
     auto cnt = [](uint64_t n) { return Value::Int(static_cast<int64_t>(n)); };

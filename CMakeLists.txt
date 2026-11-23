@@ -30,6 +30,13 @@ FetchContent_MakeAvailable(asset_metadata)
 #   SKQE_MIMALLOC=ON            it must work: an unreachable source (or a failed fetch) stops the configure
 #   SKQE_MIMALLOC=OFF           the system allocator (the results are the same, only slower with many threads)
 # The status line "mimalloc: ON" / "mimalloc: OFF (why)" says what this configure did.
+# A build directory configured before this was a three-way option holds SKQE_MIMALLOC as a BOOL: ON there was the old default, so it becomes AUTO
+# (an explicit OFF stays OFF).
+get_property(skqe_mi_type CACHE SKQE_MIMALLOC PROPERTY TYPE)
+if(skqe_mi_type STREQUAL "BOOL" AND SKQE_MIMALLOC)
+    message(STATUS "SKQE_MIMALLOC: the cached BOOL ON becomes AUTO")
+    set(SKQE_MIMALLOC "AUTO" CACHE STRING "mimalloc for operator new / delete in the executables: AUTO, ON or OFF" FORCE)
+endif()
 set(SKQE_MIMALLOC "AUTO" CACHE STRING "mimalloc for operator new / delete in the executables: AUTO, ON or OFF")
 set_property(CACHE SKQE_MIMALLOC PROPERTY STRINGS AUTO ON OFF)
 string(TOUPPER "${SKQE_MIMALLOC}" SKQE_MIMALLOC_MODE)
@@ -152,7 +159,8 @@ if(SKQE_EMBED_DATA)
         ${CMAKE_CURRENT_SOURCE_DIR}/data/bash_tags.csv
         ${CMAKE_CURRENT_SOURCE_DIR}/data/bash_tags_analyzer.csv
         ${CMAKE_CURRENT_SOURCE_DIR}/data/bash_tags_wb315.csv
-        ${CMAKE_CURRENT_SOURCE_DIR}/data/bethesda_plugins.txt)
+        ${CMAKE_CURRENT_SOURCE_DIR}/data/bethesda_plugins.txt
+        ${CMAKE_CURRENT_SOURCE_DIR}/data/wrye_bash_sse_tags.txt)
     add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/embedded_data.cpp
         COMMAND ${CMAKE_COMMAND} -DOUT=${CMAKE_CURRENT_BINARY_DIR}/embedded_data.cpp
                 "-DFILES=${SKQE_DATA_FILES}" -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_data.cmake
@@ -196,7 +204,7 @@ add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/dbq_families.json
     DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/data/dbq_families.json)
 add_custom_target(skqe_dbq_families ALL DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/dbq_families.json)
 # skqe bash-tags' tag tables (and skqeedit profile's), next to the exes.
-foreach(f bash_tags.csv bash_tags_analyzer.csv bash_tags_wb315.csv bethesda_plugins.txt)
+foreach(f bash_tags.csv bash_tags_analyzer.csv bash_tags_wb315.csv bethesda_plugins.txt wrye_bash_sse_tags.txt)
     add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/${f}
         COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_CURRENT_SOURCE_DIR}/data/${f} ${CMAKE_CURRENT_BINARY_DIR}/${f}
         DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/data/${f})

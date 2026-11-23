@@ -10,7 +10,7 @@
 //      match counts, an empty body is no block, a block may start inside a run of braces; the text after the colon is split at commas,
 //      each name stripped of blanks) and its names are put through what Wrye Bash does with them (ResolveDescriptionTags): the names
 //      it dropped (Merge, ScriptContents) go, old names are replaced by their successors (Invent -> Invent.Add, Invent.Remove; ...),
-//      and names the game does not know are dropped. There is no removal prefix in a description (a leading minus belongs to the
+//      and names Wrye Bash does not know for SSE (IsWryeBashSseTag) are dropped. There is no removal prefix in a description (a leading minus belongs to the
 //      BashTags files): "-Names" is an unknown name. A block with nothing left (for example {{BASH: }}) is the author saying "no tags".
 // Only the TES4 record is read to decide.
 #pragma once
@@ -64,9 +64,10 @@ struct SkipInfo {
 // and description tags are never scanned either way). A file that cannot be read is not skipped: the scan reports it.
 SkipInfo ClassifyPlugin(const std::wstring& path, const PatternCatalog& catalog, bool includeBethesda);
 
-// True for the Wrye Bash tags that are not about records (Deactivate, Filter, IIM, MustBeActiveIfImported, NoMerge): a name a description may
-// hold that no tag table has.
-bool IsSpecialTag(const std::string& tag);
+// The 74 tags Wrye Bash knows for Skyrim SE (data/wrye_bash_sse_tags.txt, from its documentation and code: its importer tags plus Deactivate,
+// Filter, MustBeActiveIfImported and NoMerge; IIM is Oblivion's). Exact case. This is the list a description's names are judged by, whatever
+// bash tag table a run uses. When the data file is missing every name counts as known (nothing can be judged).
+bool IsWryeBashSseTag(const std::string& tag);
 
 // The same from a header already read (tests): file name, author and description of the TES4 record.
 SkipInfo ClassifyHeader(const std::string& fileName, const std::string& author, const std::string& description, bool includeBethesda);

@@ -1732,7 +1732,7 @@ void TestResolveDescriptionTags() {
     using namespace skqe::profile;
     const auto known = [](const std::string& t) {
         const auto& names = RealTable().tags();
-        return IsSpecialTag(t) || std::find(names.begin(), names.end(), t) != names.end();
+        return IsWryeBashSseTag(t);
     };
     auto show = [&](std::vector<std::string> w) {
         const ResolvedTags r = ResolveDescriptionTags(w, known);
@@ -1747,14 +1747,23 @@ void TestResolveDescriptionTags() {
     CHECK(show({"Invent", "Invent.Add"}) == "Invent.Add<Invent;Invent.Remove<Invent;|");  // each once
     CHECK(show({"Factions"}) == "Actors.Factions.Add<Factions;Actors.Factions.Change<Factions;Actors.Factions.Remove<Factions;|");
     CHECK(show({"Actors.Factions", "Names"}) == "Actors.Factions.Add<Actors.Factions;Actors.Factions.Change<Actors.Factions;Actors.Factions.Remove<Actors.Factions;Names;|");
-    CHECK(show({"InventOnly"}) == "IIM<InventOnly;Invent.Add<InventOnly;Invent.Remove<InventOnly;|");
+    CHECK(show({"InventOnly"}) == "Invent.Add<InventOnly;Invent.Remove<InventOnly;|IIM (from InventOnly):unknown tag;");  // IIM is Oblivion's tag
+    CHECK(show({"IIM"}) == "|IIM:unknown tag;");
     CHECK(show({"Relations"}).find("Relations.Add<Relations;Relations.Change<Relations;") == 0);
     CHECK(show({"Derel"}) == "Relations.Remove<Derel;|");
     CHECK(show({"C.GridFlags"}) == "C.ForceHideLand<C.GridFlags;|");
     CHECK(show({"Actors.Perks.Add"}) == "NPC.Perks.Add<Actors.Perks.Add;|");
     CHECK(show({"Merge", "ScriptContents"}) == "|Merge:removed by Wrye Bash;ScriptContents:removed by Wrye Bash;");
     CHECK(show({"Hair"}) == "|R.Hair (from Hair):unknown tag;");  // the successor is not a Skyrim tag
-    CHECK(show({"Deactivate", "NoMerge", "Filter"}) == "Deactivate;NoMerge;Filter;|");
+    CHECK(show({"Deactivate", "NoMerge", "Filter", "MustBeActiveIfImported"}) == "Deactivate;NoMerge;Filter;MustBeActiveIfImported;|");
+    {  // the list is Wrye Bash's 74 SSE tags and every tag of the table is on it
+        size_t n = 0;
+        for (const auto& t : RealTable().tags()) {
+            CHECK(IsWryeBashSseTag(t));
+            ++n;
+        }
+        CHECK(n == 70 && !IsWryeBashSseTag("IIM") && IsWryeBashSseTag("Invent.Add") && !IsWryeBashSseTag("invent.add"));
+    }
     CHECK(show({"invent", "C.Region", "-Names"}) == "|invent:unknown tag;C.Region:unknown tag;-Names:unknown tag;");
     CHECK(show({}) == "|");
 }
@@ -1835,6 +1844,20 @@ void TestSkipsEndToEnd() {
         r.threads = 3;
         BashTagsResult res;
         CHECK(RunBashTags(g_catalog, r, &res));
+        // the same row whichever table the run uses (analyzer mode) and with none at all
+        {
+            BashTagsRun ra = r;
+            ra.analyzer = true;
+            BashTagsResult resA;
+            CHECK(RunBashTags(g_catalog, ra, &resA));
+            CHECK(resA.csv.find("\"Described.esp\",\"Graphics, Invent.Add, Invent.Remove, Sound, Deactivate\"\r\n") != std::string::npos);
+            Options none = o;
+            none.tags = nullptr;
+            std::vector<std::wstring> one = {(dir / L"Described.esp").wstring()};
+            skqe::profile::RunProfiles(g_catalog, none, one, 1, [&](size_t, Profile& p, bool, const std::string&) {
+                CHECK(BashTagsCsvRow(p) == "\"Described.esp\",\"Graphics, Invent.Add, Invent.Remove, Sound, Deactivate\"\r\n");
+            });
+        }
         CHECK(res.csv == BashTagsCsvHeader() + "\"Described.esp\",\"Graphics, Invent.Add, Invent.Remove, Sound, Deactivate\"\r\n");
         CHECK(res.read == 3 && res.failed == 0 && res.skipped == 5 && res.read + res.failed + res.skipped == files.size());
         std::map<std::string, size_t> by(res.skippedByReason.begin(), res.skippedByReason.end());
@@ -1986,7 +2009,7 @@ void TestRunProfilesSchedule() {
         for (size_t i = 0; i < order.size(); ++i) CHECK(order[i] == i);
         CHECK(records[0] == 1 && records[699] == 7);
     }
-    // The bound on finished profiles holds when the file the sink waits for is a slow one that is running (the biggest file is first in the
+    // The bound on finished profiles (estimated bytes) holds when the file the sink waits for is a slow one that is running (the biggest file is first in the
     // input and starts first, the other 400 finish long before it): the workers wait instead of piling their profiles up.
     {
         auto d3 = TestTemp() / L"runprofiles_head";
@@ -2004,8 +2027,7 @@ void TestRunProfilesSchedule() {
         }
         Options o3 = ProfOptions(d3);
         o3.itm = false;
-        o3.maxPendingProfiles = 8;
-        o3.pendingLookahead = 16;
+        o3.maxPendingBytes = 8000;  // about six tiny profiles (an estimate is about 1.4 KB each)
         for (unsigned threads : {2u, 6u}) {
             skqe::profile::RunStats st;
             std::vector<size_t> order;
@@ -2015,8 +2037,8 @@ void TestRunProfilesSchedule() {
             }, nullptr, &st);
             CHECK(order.size() == many.size());
             for (size_t i = 0; i < order.size(); ++i) CHECK(order[i] == i);
-            CHECK(st.maxPending <= 8 + 16 + threads);  // the bound, the lookahead, and the files running when the bound is reached
-            CHECK(st.maxPending >= 8);                // and the bound was reached: the test means something (without it: about 399)
+            CHECK(st.maxProfileBytes > 500 && st.maxPendingBytes <= o3.maxPendingBytes + threads * st.maxProfileBytes);  // the bound plus the files running when it is reached
+            CHECK(st.maxPendingBytes >= o3.maxPendingBytes && st.maxPending < 200);  // the bound was reached (the test means something) and held a fraction of the 399
             CHECK(st.startOrder.size() == many.size() && st.startOrder[0] == 0);
         }
     }
