@@ -23,6 +23,57 @@ FetchContent_Declare(asset_metadata
     GIT_TAG 1a9a77786d94aa5188ec28bdbd6da011053d348f)  # v0.4.0
 FetchContent_MakeAvailable(asset_metadata)
 
+# mimalloc (MIT, github.com/microsoft/mimalloc): the executables' operator new / delete, so the worker threads of a scan (skqeedit profile,
+# skqe bash-tags) do not queue on the process heap's lock. Pinned to the commit of tag v2.2.4; built static, for the static CRT (/MT), with
+# no malloc override (only C++ allocations go through it: src/alloc_override.cpp), so the exes still import no CRT DLL.
+#   SKQE_MIMALLOC=ON  (default) use it when it can be fetched (or an installed mimalloc is found); otherwise warn and build without
+#   SKQE_MIMALLOC=OFF           the system allocator (the results are the same, only slower with many threads)
+option(SKQE_MIMALLOC "Use mimalloc for operator new / delete in the executables" ON)
+set(SKQE_MIMALLOC_ON OFF)
+if(SKQE_MIMALLOC)
+    set(SKQE_MIMALLOC_URL https://github.com/microsoft/mimalloc.git)
+    set(SKQE_MIMALLOC_COMMIT fbd8b99c2b828428947d70fdc046bb55609be93e)  # v2.2.4
+    set(SKQE_MIMALLOC_WHY "")
+    if(NOT EXISTS "${FETCHCONTENT_BASE_DIR}/mimalloc-src/CMakeLists.txt" AND NOT FETCHCONTENT_FULLY_DISCONNECTED AND NOT FETCHCONTENT_SOURCE_DIR_MIMALLOC)
+        find_program(SKQE_MIMALLOC_GIT git)
+        if(SKQE_MIMALLOC_GIT)
+            execute_process(COMMAND ${SKQE_MIMALLOC_GIT} ls-remote ${SKQE_MIMALLOC_URL} HEAD TIMEOUT 30
+                RESULT_VARIABLE skqe_mi_rc OUTPUT_QUIET ERROR_QUIET)
+            if(NOT skqe_mi_rc EQUAL 0)
+                set(SKQE_MIMALLOC_WHY "${SKQE_MIMALLOC_URL} cannot be reached")
+            endif()
+        else()
+            set(SKQE_MIMALLOC_WHY "git not found")
+        endif()
+    endif()
+    if(SKQE_MIMALLOC_WHY)
+        message(WARNING "mimalloc not used: ${SKQE_MIMALLOC_WHY} (SKQE_MIMALLOC=OFF silences this)")
+    else()
+        set(MI_BUILD_STATIC ON CACHE BOOL "" FORCE)
+        set(MI_BUILD_SHARED OFF CACHE BOOL "" FORCE)
+        set(MI_BUILD_OBJECT OFF CACHE BOOL "" FORCE)
+        set(MI_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+        set(MI_OVERRIDE OFF CACHE BOOL "" FORCE)
+        set(MI_INSTALL_TOPLEVEL OFF CACHE BOOL "" FORCE)
+        FetchContent_Declare(mimalloc GIT_REPOSITORY ${SKQE_MIMALLOC_URL} GIT_TAG ${SKQE_MIMALLOC_COMMIT})
+        FetchContent_MakeAvailable(mimalloc)
+        if(TARGET mimalloc-static)
+            set(SKQE_MIMALLOC_ON ON)
+        else()
+            message(WARNING "mimalloc not used: the mimalloc-static target was not created")
+        endif()
+    endif()
+endif()
+message(STATUS "mimalloc: ${SKQE_MIMALLOC_ON}")
+# Gives an executable mimalloc's operator new / delete (one translation unit, linked before the CRT's).
+function(skqe_use_allocator target)
+    if(SKQE_MIMALLOC_ON)
+        target_sources(${target} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/alloc_override.cpp)
+        target_link_libraries(${target} PRIVATE mimalloc-static)
+        target_compile_definitions(${target} PRIVATE SKQE_MIMALLOC)
+    endif()
+endfunction()
+
 add_compile_definitions(UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00)
 add_compile_options(/utf-8 "$<$<COMPILE_LANGUAGE:CXX>:/W4;/permissive-;/EHsc>")
 
@@ -105,6 +156,7 @@ if(WIN32)
 endif()
 set_target_properties(skqe_cli PROPERTIES OUTPUT_NAME skqe)
 target_link_libraries(skqe_cli PRIVATE skqe skqe_console)
+skqe_use_allocator(skqe_cli)
 target_compile_definitions(skqe_cli PRIVATE SKQE_VERSION="${PROJECT_VERSION}")
 # skqe.exe looks for patterns.json next to itself. Copied whenever the catalog
 # changes, not only when skqe.exe relinks.
@@ -141,6 +193,7 @@ add_custom_target(skqe_ut_reference ALL DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/ut_r
 enable_testing()
 add_executable(skqe_tests tests/test_skqe.cpp)
 target_link_libraries(skqe_tests PRIVATE skqe)
+skqe_use_allocator(skqe_tests)
 add_test(NAME unit COMMAND skqe_tests ${CMAKE_CURRENT_SOURCE_DIR}/data/patterns.json)
 
 # The plugin writer: an editable model over a plugin's bytes, field edits, and
@@ -287,6 +340,7 @@ if(SKQE_EDIT)
 
     add_executable(skqeedit tools/skqeedit.cpp tools/edit_menu.cpp)
     target_link_libraries(skqeedit PRIVATE skqe_edit skqe_console)
+    skqe_use_allocator(skqeedit)
     target_compile_definitions(skqeedit PRIVATE SKQE_VERSION="${PROJECT_VERSION}")
     add_dependencies(skqeedit skqe_patterns)
     # skqeedit.exe also reads these next to itself.
@@ -301,6 +355,7 @@ if(SKQE_EDIT)
     add_executable(skqeedit_tests tests/test_edit.cpp)
     target_compile_options(skqeedit_tests PRIVATE /bigobj)  # one translation unit holds every test
     target_link_libraries(skqeedit_tests PRIVATE skqe_edit asset::metadata bsa::reader)
+    skqe_use_allocator(skqeedit_tests)
     if(SKQE_NIF_ON)
         target_include_directories(skqeedit_tests PRIVATE ${SKQE_NIF_FFI_CRATE}/include)
         target_compile_definitions(skqeedit_tests PRIVATE SKQE_NIF_FFI)  # the tests call two exports the wrapper does not carry
