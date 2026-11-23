@@ -1183,6 +1183,7 @@ or `Get-FileHash <file>` in PowerShell. The release notes link each file's Virus
 - **puff**, by Mark Adler: the inflate code is altered from it.
 - **SQLite**, by D. Richard Hipp and the SQLite developers: public domain.
 - **zlib**, by Jean-loup Gailly and Mark Adler: `skqeedit`'s compression.
+- **mimalloc**, by Microsoft Corporation and Daan Leijen: the allocator of `skqe.exe` and `skqeedit.exe`. MIT.
 
 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) has the full notices and says which files each one
 covers. The Elder Scrolls and Skyrim are trademarks of ZeniMax Media Inc. or its affiliates; this
@@ -1197,8 +1198,10 @@ their own terms, listed in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
 
 Visual Studio 2026 with the MSVC 14.44 toolset, CMake and Ninja: run
 `build.cmd`. Output: `build\skqe.exe` with its data files next to it. The
-first configure downloads bsa-reader and beth-asset-metadata from GitHub
-(pinned to commits in `CMakeLists.txt`).
+first configure downloads bsa-reader, beth-asset-metadata and mimalloc from GitHub
+(pinned to commits in `CMakeLists.txt`). `SKQE_MIMALLOC=AUTO|ON|OFF` (default AUTO) decides what a
+missing mimalloc means: AUTO builds without it and says so (`mimalloc: OFF (...)`), ON stops the configure,
+OFF uses the system allocator.
 
 Data files: a local build reads `patterns.json`, `ut_reference.sql` and
 `search_filters.txt` from disk, so editing one needs no build. Set `SKQE_DATA`
