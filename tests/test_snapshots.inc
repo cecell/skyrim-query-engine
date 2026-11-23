@@ -1,0 +1,647 @@
+// Snapshots: standard file names and the stamp, the settings file (--settings, keys, precedence), the stats file of diagnostic
+// mode, and pruning the output folder. Everything runs on temp folders, with SKQE_SETTINGS_DIR / --settings pointing at temp
+// files: never the real settings.json or a real output folder. Pruning runs through a fake recycle function, so the real
+// Recycle Bin is never touched. Included by test_skqe.cpp after the byte builders (Bytes, Header, Group, Weapon).
+#include <algorithm>
+
+#include "settings.h"
+#include "snapshot.h"
+
+namespace snaptest {
+
+namespace fs = std::filesystem;
+
+struct ScopedEnv {
+    std::wstring name, old;
+    bool had = false;
+    ScopedEnv(const wchar_t* n, const std::wstring& value, bool set = true) : name(n) {
+        wchar_t buf[2048];
+        DWORD len = GetEnvironmentVariableW(n, buf, 2048);
+        had = len > 0 && len < 2048;
+        if (had) old = buf;
+        SetEnvironmentVariableW(n, set ? value.c_str() : nullptr);
+    }
+    ~ScopedEnv() { SetEnvironmentVariableW(name.c_str(), had ? old.c_str() : nullptr); }
+};
+
+std::string ReadAll(const fs::path& p) {
+    std::ifstream f(p, std::ios::binary);
+    std::stringstream ss;
+    ss << f.rdbuf();
+    return ss.str();
+}
+
+void Touch(const fs::path& p, size_t bytes) {
+    std::ofstream f(p, std::ios::binary);
+    f << std::string(bytes, 'x');
+}
+
+bool Has(const std::string& text, const std::string& what) { return text.find(what) != std::string::npos; }
+
+std::wstring Q(const fs::path& p) { return L"\"" + p.wstring() + L"\""; }
+
+// ---------------------------------------------------------------- names, stamps
+
+void TestNames() {
+    CHECK(skqe::IsValidStamp("2026-11-23_141500"));
+    CHECK(skqe::IsValidStamp("2000-01-01_000000"));
+    CHECK(!skqe::IsValidStamp("2026-11-23_14150"));      // short
+    CHECK(!skqe::IsValidStamp("2026-11-23-141500"));     // wrong separator
+    CHECK(!skqe::IsValidStamp("2026-13-23_141500"));     // month
+    CHECK(!skqe::IsValidStamp("2026-11-32_141500"));     // day
+    CHECK(!skqe::IsValidStamp("2026-11-23_241500"));     // hour
+    CHECK(!skqe::IsValidStamp("2026-11-23_146000"));     // minute
+    CHECK(!skqe::IsValidStamp("2026-11-23_141560"));     // second
+    CHECK(!skqe::IsValidStamp("2026-11-23_14150x"));
+    CHECK(!skqe::IsValidStamp(""));
+    CHECK(skqe::IsValidStamp(skqe::NowStamp()));
+
+    CHECK(skqe::SanitizeDesc("Before Patch") == "before-patch");
+    CHECK(skqe::SanitizeDesc("  A   B!! ") == "a-b");
+    CHECK(skqe::SanitizeDesc("v1.2_final") == "v12final");    // anything outside [a-z0-9-] is dropped
+    CHECK(skqe::SanitizeDesc("\xC3\x84\xC3\x96") == "");       // non-ASCII is dropped
+    CHECK(skqe::SanitizeDesc("---x---") == "x");
+    CHECK(skqe::SanitizeDesc("") == "");
+    const std::string longDesc = skqe::SanitizeDesc(std::string(30, 'a') + " " + std::string(30, 'b'));
+    CHECK(longDesc.size() == 40 && longDesc.substr(0, 30) == std::string(30, 'a') && longDesc[30] == '-');
+    CHECK(skqe::SanitizeDesc(std::string(39, 'a') + " zzz") == std::string(39, 'a'));  // cut at 40 leaves a '-': trimmed
+
+    CHECK(skqe::SnapshotFileName("2026-11-23_141500", "plugin", "") == L"2026-11-23_141500_plugin.db");
+    CHECK(skqe::SnapshotFileName("2026-11-23_141500", "assets", "before-patch") == L"2026-11-23_141500_assets_before-patch.db");
+
+    skqe::ParsedName pn;
+    CHECK(skqe::ParseSnapshotName(L"2026-11-23_141500_plugin.db", &pn) && pn.stamp == "2026-11-23_141500" && pn.kind == "plugin" && pn.desc.empty() && pn.ext == "db");
+    CHECK(skqe::ParseSnapshotName(L"2026-11-23_141500_assets_x-1.txt", &pn) && pn.kind == "assets" && pn.desc == "x-1" && pn.ext == "txt");
+    CHECK(!skqe::ParseSnapshotName(L"2026-11-23_141500_other.db", nullptr));
+    CHECK(!skqe::ParseSnapshotName(L"2026-11-23_141500_plugin.db.building", nullptr));
+    CHECK(!skqe::ParseSnapshotName(L"2026-11-23_141500_plugin_Up.db", nullptr));
+    CHECK(!skqe::ParseSnapshotName(L"2026-11-23_141500_plugin_.db", nullptr));
+    CHECK(!skqe::ParseSnapshotName(L"2026-13-23_141500_plugin.db", nullptr));
+    CHECK(!skqe::ParseSnapshotName(L"skyrim.db", nullptr));
+    CHECK(!skqe::ParseSnapshotName(L"notes.txt", nullptr));
+
+    CHECK(skqe::StatsPath(L"C:\\x\\2026-11-23_141500_plugin.db") == L"C:\\x\\2026-11-23_141500_plugin.txt");
+    CHECK(skqe::StatsPath(L"C:\\x\\a.txt") == L"C:\\x\\a.stats.txt");  // never the database itself
+    CHECK(skqe::StatsPath(L"C:\\x\\a") == L"C:\\x\\a.txt");
+}
+
+void TestStampSource() {
+    std::string stamp, err;
+    ScopedEnv none(L"SKQE_BUILD_STAMP", L"", false);
+    CHECK(skqe::ResolveStamp("", &stamp, &err) && skqe::IsValidStamp(stamp));  // now
+    CHECK(skqe::ResolveStamp("2026-01-02_030405", &stamp, &err) && stamp == "2026-01-02_030405");
+    CHECK(!skqe::ResolveStamp("yesterday", &stamp, &err) && err.find("--stamp") != std::string::npos);
+    {
+        ScopedEnv env(L"SKQE_BUILD_STAMP", L"2026-05-06_070809");
+        CHECK(skqe::ResolveStamp("", &stamp, &err) && stamp == "2026-05-06_070809");
+        CHECK(skqe::ResolveStamp("2026-01-02_030405", &stamp, &err) && stamp == "2026-01-02_030405");  // the flag wins
+    }
+    {
+        ScopedEnv env(L"SKQE_BUILD_STAMP", L"nonsense");
+        CHECK(!skqe::ResolveStamp("", &stamp, &err) && err.find("SKQE_BUILD_STAMP") != std::string::npos);
+    }
+}
+
+void TestOutPath(const fs::path& tmp) {
+    const fs::path dir = tmp / "outpath";
+    fs::create_directories(dir);
+    const std::string stamp = "2026-01-02_030405";
+    std::wstring path;
+    bool standard = false;
+    std::string err;
+    // Omitted: the output.dir folder (created), a standard name.
+    CHECK(skqe::ResolveOutPath(L"", (dir / "newdir").wstring(), "plugin", stamp, "", &path, &standard, &err));
+    CHECK(standard && path == (dir / "newdir" / L"2026-01-02_030405_plugin.db").wstring() && fs::is_directory(dir / "newdir"));
+    // A folder: the same inside it.
+    fs::create_directories(dir / "existing");
+    CHECK(skqe::ResolveOutPath((dir / "existing").wstring(), L"", "assets", stamp, "pre", &path, &standard, &err));
+    CHECK(standard && path == (dir / "existing" / L"2026-01-02_030405_assets_pre.db").wstring());
+    // A folder beats output.dir.
+    CHECK(skqe::ResolveOutPath((dir / "existing").wstring(), (dir / "newdir").wstring(), "assets", stamp, "", &path, &standard, &err));
+    CHECK(path == (dir / "existing" / L"2026-01-02_030405_assets.db").wstring());
+    // A file path (not there yet, or there): as given, as before; output.dir is not used.
+    CHECK(skqe::ResolveOutPath((dir / "x.db").wstring(), (dir / "newdir").wstring(), "plugin", stamp, "d", &path, &standard, &err));
+    CHECK(!standard && path == (dir / "x.db").wstring());
+    Touch(dir / "there.db", 3);
+    CHECK(skqe::ResolveOutPath((dir / "there.db").wstring(), L"", "plugin", stamp, "", &path, &standard, &err));
+    CHECK(!standard && path == (dir / "there.db").wstring());
+    // Neither: no path (the caller says what is missing).
+    CHECK(skqe::ResolveOutPath(L"", L"", "plugin", stamp, "", &path, &standard, &err));
+    CHECK(path.empty() && !standard);
+}
+
+// ---------------------------------------------------------------- settings
+
+void TestSettingsFile(const fs::path& tmp) {
+    const fs::path home = tmp / "settings_home";
+    fs::create_directories(home);
+    ScopedEnv dirEnv(L"SKQE_SETTINGS_DIR", home.wstring());
+    skqe::SetSettingsFileOverride(L"");
+    CHECK(!skqe::SettingsFileOverridden());
+    CHECK(skqe::SettingsFile() == (home / "settings.json").wstring());
+
+    std::string err;
+    CHECK(skqe::SetSetting("output.dir", "D:\\snapshots", &err));
+    CHECK(fs::exists(home / "settings.json"));
+
+    // --settings: another file, in a folder that does not exist yet; the default file is neither read nor written.
+    const fs::path other = tmp / "elsewhere" / "deep" / "mine.json";
+    skqe::SetSettingsFileOverride(other.wstring());
+    CHECK(skqe::SettingsFileOverridden() && skqe::SettingsFile() == other.wstring());
+    CHECK(skqe::GetSetting("output.dir").empty());
+    CHECK(skqe::SetSetting("output.dir", "E:\\other", &err) && skqe::GetSetting("output.dir") == "E:\\other");
+    CHECK(fs::exists(other));
+    CHECK(ReadAll(home / "settings.json").find("D:") != std::string::npos && ReadAll(home / "settings.json").find("E:") == std::string::npos);
+    CHECK(skqe::SetSetting("diagnostic", "on", &err) && skqe::DiagnosticSetting());
+    CHECK(skqe::SetSetting("output.max_gb", "0.5", &err) && skqe::OutputMaxBytes() == 536870912);
+    CHECK(skqe::SetSetting("output.max_gb", "300", &err) && skqe::OutputMaxBytes() == 300ll * 1024 * 1024 * 1024);
+    CHECK(skqe::SetSetting("output.max_gb", "0", &err) && skqe::OutputMaxBytes() == 0);
+    CHECK(skqe::SetSetting("output.max_gb", "", &err) && skqe::GetSetting("output.max_gb").empty() && skqe::OutputMaxBytes() == 0);
+    CHECK(skqe::AllSettings().size() == 2);
+    // A relative override becomes absolute.
+    skqe::SetSettingsFileOverride(L"rel.json");
+    CHECK(skqe::SettingsFile().size() > 8 && skqe::SettingsFile().find(L':') != std::wstring::npos);
+    skqe::SetSettingsFileOverride(L"");
+    CHECK(skqe::GetSetting("output.dir") == "D:\\snapshots" && !skqe::DiagnosticSetting());
+
+    // Values the known keys accept.
+    CHECK(skqe::ValidateSetting("diagnostic", "on").empty() && skqe::ValidateSetting("diagnostic", "off").empty());
+    CHECK(!skqe::ValidateSetting("diagnostic", "yes").empty());
+    CHECK(skqe::ValidateSetting("build.threads", "16").empty() && !skqe::ValidateSetting("build.threads", "0").empty() &&
+          !skqe::ValidateSetting("build.threads", "x").empty());
+    CHECK(skqe::ValidateSetting("output.max_gb", "0.25").empty() && !skqe::ValidateSetting("output.max_gb", "-1").empty() &&
+          !skqe::ValidateSetting("output.max_gb", "big").empty());
+    CHECK(!skqe::ValidateSetting("build.manager", "steam").empty() && skqe::ValidateSetting("build.manager", "mo2").empty());
+    CHECK(skqe::ValidateSetting("anything.else", "x").empty());
+    bool hasAll = true;
+    for (const char* k : {"output.dir", "output.max_gb", "diagnostic", "build.data", "build.load_order", "build.threads", "build.staging", "build.mo2", "build.profile"}) {
+        bool found = false;
+        for (const auto& s : skqe::KnownSettings()) found = found || std::string(s.key) == k;
+        hasAll = hasAll && found;
+    }
+    CHECK(hasAll);
+}
+
+// ---------------------------------------------------------------- pruning (a fake recycle function)
+
+void TestPrune(const fs::path& tmp) {
+    // Three sets of three files (2100 bytes each), and a file that is no snapshot (50 bytes).
+    const char* stamps[3] = {"2026-01-01_000000", "2026-01-02_000000", "2026-01-03_000000"};
+    auto make = [&](const fs::path& dir) {
+        std::error_code ec;
+        fs::remove_all(dir, ec);
+        fs::create_directories(dir / "sub");
+        for (const char* s : stamps) {
+            Touch(dir / (std::string(s) + "_plugin.db"), 1000);
+            Touch(dir / (std::string(s) + "_assets.db"), 1000);
+            Touch(dir / (std::string(s) + "_plugin.txt"), 100);
+        }
+        Touch(dir / "notes.txt", 50);
+        Touch(dir / "sub" / "2026-01-01_000000_plugin.db", 10);  // a subfolder: counted, never removed
+    };
+    std::vector<std::wstring> seen;
+    skqe::RecycleFn fake = [&](const std::wstring& path, std::string*) {
+        seen.push_back(fs::path(path).filename().wstring());
+        std::error_code ec;
+        return fs::remove(path, ec);
+    };
+    const int64_t total = 3 * 2100 + 50 + 10;  // 6360
+    const fs::path dir = tmp / "prune";
+
+    // Under the limit, no limit: nothing.
+    make(dir);
+    auto r = skqe::PruneSnapshots(dir.wstring(), total, stamps[2], fake);
+    CHECK(r.moved.empty() && r.warning.empty() && r.folderBytesBefore == total);
+    r = skqe::PruneSnapshots(dir.wstring(), 0, stamps[2], fake);
+    CHECK(r.moved.empty() && seen.empty());
+
+    // Over by a little: the oldest set goes, all three of its files; the others stay.
+    r = skqe::PruneSnapshots(dir.wstring(), total - 1, stamps[2], fake);
+    CHECK(r.moved.size() == 3 && r.setsMoved == 1 && r.warning.empty());
+    CHECK(r.folderBytesAfter == total - 2100 && r.folderBytesBefore == total);
+    CHECK(seen.size() == 3);
+    for (const auto& n : seen) CHECK(n.rfind(L"2026-01-01_000000", 0) == 0);
+    CHECK(!fs::exists(dir / "2026-01-01_000000_plugin.db") && !fs::exists(dir / "2026-01-01_000000_assets.db") && !fs::exists(dir / "2026-01-01_000000_plugin.txt"));
+    CHECK(fs::exists(dir / "2026-01-02_000000_plugin.db") && fs::exists(dir / "2026-01-03_000000_plugin.db"));
+    CHECK(fs::exists(dir / "notes.txt") && fs::exists(dir / "sub" / "2026-01-01_000000_plugin.db"));
+
+    // Oldest first, and it stops as soon as the folder fits.
+    make(dir);
+    seen.clear();
+    r = skqe::PruneSnapshots(dir.wstring(), 2200, stamps[2], fake);  // needs both older sets gone: 6360 - 4200 = 2160
+    CHECK(r.moved.size() == 6 && r.setsMoved == 2 && r.warning.empty() && r.folderBytesAfter == 2160);
+    CHECK(seen.size() == 6 && seen[0].rfind(L"2026-01-01", 0) == 0 && seen[3].rfind(L"2026-01-02", 0) == 0);
+    CHECK(fs::exists(dir / "2026-01-03_000000_plugin.db"));
+
+    // The set just written is never removed, however small the limit: a warning, the rest is gone.
+    make(dir);
+    seen.clear();
+    r = skqe::PruneSnapshots(dir.wstring(), 1, stamps[2], fake);
+    CHECK(r.moved.size() == 6 && !r.warning.empty());
+    CHECK(fs::exists(dir / "2026-01-03_000000_plugin.db") && fs::exists(dir / "2026-01-03_000000_assets.db") && fs::exists(dir / "2026-01-03_000000_plugin.txt"));
+    CHECK(fs::exists(dir / "notes.txt"));
+
+    // The set being written need not be the newest: it is skipped wherever it stands.
+    make(dir);
+    seen.clear();
+    r = skqe::PruneSnapshots(dir.wstring(), total - 1, stamps[0], fake);
+    CHECK(r.moved.size() == 3 && seen[0].rfind(L"2026-01-02", 0) == 0);
+    CHECK(fs::exists(dir / "2026-01-01_000000_plugin.db") && !fs::exists(dir / "2026-01-02_000000_plugin.db") && fs::exists(dir / "2026-01-03_000000_plugin.db"));
+
+    // A file the bin cannot take: a warning, pruning stops, nothing is deleted any other way.
+    make(dir);
+    int calls = 0;
+    skqe::RecycleFn refuse = [&](const std::wstring&, std::string* why) {
+        ++calls;
+        *why = "it is bigger than the Recycle Bin allows";
+        return false;
+    };
+    r = skqe::PruneSnapshots(dir.wstring(), 100, stamps[2], refuse);
+    CHECK(calls == 1 && r.moved.empty() && r.warning.find("Recycle Bin") != std::string::npos);
+    for (const char* s : stamps) CHECK(fs::exists(dir / (std::string(s) + "_plugin.db")));
+    // Failing in the middle of a set: what went before stays moved and is reported; the rest is untouched.
+    make(dir);
+    seen.clear();
+    int n = 0;
+    skqe::RecycleFn second = [&](const std::wstring& path, std::string* why) {
+        if (++n == 2) {
+            *why = "no";
+            return false;
+        }
+        std::error_code ec;
+        return fs::remove(path, ec);
+    };
+    r = skqe::PruneSnapshots(dir.wstring(), 100, stamps[2], second);
+    CHECK(r.moved.size() == 1 && !r.warning.empty() && n == 2);
+    CHECK(fs::exists(dir / "2026-01-02_000000_plugin.db"));
+
+    // Names that are not snapshots are never touched, even over the limit.
+    const fs::path odd = tmp / "prune_odd";
+    std::error_code ec;
+    fs::remove_all(odd, ec);
+    fs::create_directories(odd);
+    Touch(odd / "skyrim.db", 5000);
+    Touch(odd / "2026-01-01_000000_plugin.db.building", 5000);
+    Touch(odd / "2026-01-02_000000_plugin.db", 10);
+    seen.clear();
+    r = skqe::PruneSnapshots(odd.wstring(), 100, "2026-01-09_000000", fake);
+    CHECK(r.moved.size() == 1 && fs::exists(odd / "skyrim.db") && fs::exists(odd / "2026-01-01_000000_plugin.db.building"));
+
+    // The real recycle function refuses what it cannot judge, before touching anything.
+    std::string why;
+    CHECK(!skqe::RecycleToBin((tmp / "no_such_file.db").wstring(), &why) && !why.empty());
+}
+
+// ---------------------------------------------------------------- the stats file on a tiny load order
+
+struct Tiny {
+    fs::path root, data, plugins;
+};
+
+Tiny MakeTiny(const fs::path& tmp, const char* name) {
+    Tiny t;
+    t.root = tmp / name;
+    std::error_code ec;
+    fs::remove_all(t.root, ec);
+    t.data = t.root / "Data";
+    fs::create_directories(t.data);
+    auto write = [&](const char* file, const Bytes& b) {
+        std::ofstream f(t.data / file, std::ios::binary);
+        f.write(reinterpret_cast<const char*>(b.b.data()), static_cast<std::streamsize>(b.size()));
+    };
+    Bytes skyrim = Header({});
+    skyrim.b[8] = 1;  // ESM
+    write("Skyrim.esm", skyrim);
+    write("X.esp", Header({"Skyrim.esm"}).add(Group("WEAP", 0, Weapon(0x01000801, "XW", 3))));
+    t.plugins = t.root / "plugins.txt";
+    std::ofstream(t.plugins) << "*X.esp\n";
+    return t;
+}
+
+int64_t CountRows(const fs::path& db, const char* sql) {
+    sqlite3* h = nullptr;
+    int64_t n = -1;
+    if (sqlite3_open_v2(db.string().c_str(), &h, SQLITE_OPEN_READONLY, nullptr) == SQLITE_OK) {
+        sqlite3_stmt* st = nullptr;
+        if (sqlite3_prepare_v2(h, sql, -1, &st, nullptr) == SQLITE_OK && sqlite3_step(st) == SQLITE_ROW) n = sqlite3_column_int64(st, 0);
+        if (st) sqlite3_finalize(st);
+    }
+    if (h) sqlite3_close(h);
+    return n;
+}
+
+// The table lines of a stats text: "name rows", between "# tables" and "total rows:".
+std::vector<std::pair<std::string, int64_t>> TableLines(const std::string& text, int64_t* total) {
+    std::vector<std::pair<std::string, int64_t>> out;
+    std::istringstream in(text);
+    std::string line;
+    bool inTables = false;
+    while (std::getline(in, line)) {
+        if (line == "# tables") {
+            inTables = true;
+            continue;
+        }
+        if (line.rfind("total rows: ", 0) == 0) {
+            if (total) *total = atoll(line.c_str() + 12);
+            break;
+        }
+        if (!inTables) continue;
+        const size_t sp = line.rfind(' ');
+        out.emplace_back(line.substr(0, sp), atoll(line.c_str() + sp + 1));
+    }
+    return out;
+}
+
+void CheckStatsText(const std::string& text, const fs::path& db, const char* kind, const char* stamp) {
+    CHECK(Has(text, "file: " + db.filename().string() + "\n"));
+    CHECK(Has(text, std::string("kind: ") + kind + "\n"));
+    CHECK(Has(text, "stamp: ") && (!*stamp || Has(text, std::string("stamp: ") + stamp + "\n")));
+    CHECK(Has(text, "skqe: ") && Has(text, "command line: ") && Has(text, "settings file: ") && Has(text, "threads: ") && Has(text, "build time: "));
+    CHECK(Has(text, "file size: " + std::to_string(fs::file_size(db)) + " bytes"));
+    CHECK(Has(text, "committed"));  // a phase line
+    CHECK(Has(text, "# tables\n") && Has(text, "# indexes\n") && Has(text, "# comments\n"));
+    int64_t total = -1;
+    const auto tables = TableLines(text, &total);
+    CHECK(tables.size() > 5);
+    int64_t sum = 0;
+    bool sorted = true;
+    for (size_t i = 0; i < tables.size(); ++i) {
+        sum += tables[i].second;
+        if (i && !(tables[i - 1].first < tables[i].first)) sorted = false;
+    }
+    CHECK(sum == total && sorted);
+    // The counts come from the finished database.
+    for (const auto& [name, rows] : tables) {
+        const std::string sql = "SELECT count(*) FROM \"" + name + "\"";
+        CHECK(CountRows(db, sql.c_str()) == rows);
+    }
+}
+
+void TestStatsText(const fs::path& tmp) {
+    const Tiny t = MakeTiny(tmp, "stats_text");
+    BuildOptions o;
+    o.out = (t.root / "x.db").wstring();
+    o.data = t.data.wstring();
+    o.loadOrderFile = t.plugins.wstring();
+    o.quiet = true;
+    std::vector<std::string> phases;
+    o.phaseLog = &phases;
+    std::string err;
+    CHECK(BuildDb(o, &err) == 0);
+    CHECK(!phases.empty() && phases.back().find("done:") != std::string::npos);  // the quiet build still logged its phases
+
+    skqe::StatsInput in;
+    in.db = o.out;
+    in.kind = "plugin";
+    in.stamp = "2026-02-03_040506";
+    in.version = "9.9";
+    in.commit = "abc1234";
+    in.commandLine = "build-db --x";
+    in.settingsFile = "C:\\s.json";
+    in.settingsOverridden = true;
+    in.lines = {"data: D"};
+    in.threads = 4;
+    in.seconds = 1.5;
+    in.phases = phases;
+    in.phases.push_back("[  9.99s] warning: something");
+    in.phases.push_back("  detail line");
+    in.comments = {"first", "second"};
+    skqe::PruneResult pr;
+    pr.limitBytes = 1 << 30;
+    pr.folderBytesBefore = 2 << 30;
+    pr.folderBytesAfter = 1 << 29;
+    pr.moved = {L"C:\\o\\2026-01-01_000000_plugin.db", L"C:\\o\\2026-01-01_000000_plugin.txt"};
+    in.pruned = &pr;
+    std::string text;
+    CHECK(skqe::BuildStatsText(in, &text, &err));
+    CheckStatsText(text, fs::path(o.out), "plugin", "2026-02-03_040506");
+    CHECK(Has(text, "skqe: 9.9 (commit abc1234)\n") && Has(text, "command line: build-db --x\n") && Has(text, "settings file: C:\\s.json (--settings)\n"));
+    CHECK(Has(text, "data: D\n") && Has(text, "threads: 4\n") && Has(text, "build time: 1.50 s\n"));
+    CHECK(Has(text, "plugins in the load order: " + std::to_string(CountRows(o.out, "SELECT count(*) FROM plugins WHERE load_order IS NOT NULL")) + "\n"));
+    CHECK(Has(text, "warnings: 1") && !Has(text, "something") && !Has(text, "detail line"));
+    CHECK(Has(text, "# comments\nfirst\nsecond\n"));
+    CHECK(Has(text, "moved to the Recycle Bin: 2026-01-01_000000_plugin.db\n") && Has(text, "moved to the Recycle Bin: 2026-01-01_000000_plugin.txt\n"));
+    in.comments.clear();
+    in.pruned = nullptr;
+    CHECK(skqe::BuildStatsText(in, &text, &err) && Has(text, "# comments\nnone\n") && !Has(text, "Recycle Bin"));
+
+    std::wstring written;
+    CHECK(skqe::WriteStatsFile(in, &written, &err) && written == (t.root / "x.txt").wstring() && fs::exists(written));
+    in.db = (t.root / "missing.db").wstring();
+    CHECK(!skqe::BuildStatsText(in, &text, &err) && !err.empty());
+}
+
+// ---------------------------------------------------------------- the command line (skqe.exe next to the tests)
+
+struct Run {
+    DWORD code = 9999;
+    std::string output;  // stdout and stderr
+};
+
+Run RunSkqe(const fs::path& exe, const std::wstring& args, const fs::path& tmp) {
+    Run r;
+    const fs::path log = tmp / "run.log";
+    SECURITY_ATTRIBUTES sa = {sizeof(sa), nullptr, TRUE};
+    HANDLE h = CreateFileW(log.c_str(), GENERIC_WRITE, FILE_SHARE_READ, &sa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    STARTUPINFOW si = {sizeof(si)};
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdOutput = h;
+    si.hStdError = h;
+    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    PROCESS_INFORMATION pi = {};
+    std::wstring cmd = Q(exe) + L" " + args;
+    if (getenv("SKQE_TEST_TRACE")) fprintf(stderr, "  run: %ls\n", cmd.c_str());
+    if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &si, &pi)) {
+        WaitForSingleObject(pi.hProcess, 600000);
+        GetExitCodeProcess(pi.hProcess, &r.code);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+    CloseHandle(h);
+    r.output = ReadAll(log);
+    r.output.erase(std::remove(r.output.begin(), r.output.end(), '\r'), r.output.end());
+    if (getenv("SKQE_TEST_TRACE")) fprintf(stderr, "  -> %lu %s\n",r.code, r.output.substr(0, 400).c_str());
+    return r;
+}
+
+std::vector<std::string> Names(const fs::path& dir) {
+    std::vector<std::string> v;
+    std::error_code ec;
+    for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) v.push_back(it->path().filename().string());
+    std::sort(v.begin(), v.end());
+    return v;
+}
+
+void TestCli(const fs::path& tmp) {
+    wchar_t exeBuf[MAX_PATH];
+    GetModuleFileNameW(nullptr, exeBuf, MAX_PATH);
+    const fs::path skqe = fs::path(exeBuf).parent_path() / "skqe.exe";
+    if (!fs::exists(skqe)) {
+        fprintf(stderr, "FAIL snapshots: %ls not found (build the skqe target)\n", skqe.c_str());
+        ++g_failed;
+        return;
+    }
+    const fs::path work = tmp / "cli";
+    fs::create_directories(work);
+    // The real settings and a stamp from the outside never leak in.
+    ScopedEnv home(L"SKQE_SETTINGS_DIR", (work / "real_settings_stand_in").wstring());
+    ScopedEnv noStamp(L"SKQE_BUILD_STAMP", L"", false);
+    ScopedEnv local(L"LOCALAPPDATA", (work / "localappdata").wstring());
+    ScopedEnv dbq(L"SKQE_DBQ_STATE", (work / "dbq_state").wstring());
+    const Tiny t = MakeTiny(tmp, "cli_tiny");
+    const std::wstring dl = L"--data " + Q(t.data) + L" --load-order " + Q(t.plugins);
+    const std::string kStamp = "2026-03-04_050607";
+    const std::wstring wStamp = L"2026-03-04_050607";
+
+    // --out as a folder: a standard name; no diagnostic, no stats file.
+    {
+        const fs::path out = work / "o1";
+        fs::create_directories(out);
+        Run r = RunSkqe(skqe, L"build-db " + dl + L" --out " + Q(out) + L" --stamp " + wStamp + L" --quiet", work);
+        CHECK(r.code == 0);
+        CHECK(Names(out) == std::vector<std::string>{kStamp + "_plugin.db"});
+    }
+    // --desc, sanitized.
+    {
+        const fs::path out = work / "o2";
+        fs::create_directories(out);  // an --out that is not an existing folder is a file path
+        Run r = RunSkqe(skqe, L"build-db " + dl + L" --out " + Q(out) + L" --stamp " + wStamp + L" --desc \"Before Patch!\" --quiet", work);
+        CHECK(r.code == 0);
+        CHECK(Names(out) == std::vector<std::string>{kStamp + "_plugin_before-patch.db"});
+    }
+    // --out as a file path: exactly as before (the name given), the stamp is not used; --diagnostic gives a .txt beside it.
+    {
+        const fs::path out = work / "o3";
+        fs::create_directories(out);
+        Run r = RunSkqe(skqe, L"build-db " + dl + L" --out " + Q(out / "mine.db") + L" --diagnostic --desc ignored --quiet", work);
+        CHECK(r.code == 0);
+        CHECK(Names(out) == (std::vector<std::string>{"mine.db", "mine.txt"}));
+        CheckStatsText(ReadAll(out / "mine.txt"), out / "mine.db", "plugin", "");  // the stamp line is whatever "now" was
+    }
+    // No --out: the output.dir setting, in a settings file of --settings (placed before the command, too).
+    const fs::path settings = work / "my settings.json";
+    const fs::path outDir = work / "o4";
+    {
+        Run r = RunSkqe(skqe, L"settings set output.dir " + Q(outDir) + L" --settings " + Q(settings), work);
+        CHECK(r.code == 0 && fs::exists(settings));
+        CHECK(!fs::exists(work / "real_settings_stand_in" / "settings.json"));
+        r = RunSkqe(skqe, L"--settings " + Q(settings) + L" settings set diagnostic on", work);
+        CHECK(r.code == 0);
+        r = RunSkqe(skqe, L"settings set diagnostic maybe --settings " + Q(settings), work);
+        CHECK(r.code == 2 && ReadAll(settings).find("on") != std::string::npos);  // refused, unchanged
+        r = RunSkqe(skqe, L"settings --settings " + Q(settings), work);
+        CHECK(r.code == 0 && Has(r.output, "settings file: " + settings.string()) && Has(r.output, "output.dir") && Has(r.output, "diagnostic ") && Has(r.output, " on\n"));
+        r = RunSkqe(skqe, L"settings get output.dir --settings " + Q(settings), work);
+        CHECK(r.code == 0 && Has(r.output, outDir.string()));
+    }
+    {
+        // Settings drive the build: output.dir, build.data, build.load_order, build.threads and diagnostic on. The command
+        // line is only the build.
+        auto set = [&](const wchar_t* k, const fs::path& v) { return RunSkqe(skqe, std::wstring(L"settings set ") + k + L" " + Q(v) + L" --settings " + Q(settings), work).code; };
+        CHECK(set(L"build.data", t.data) == 0 && set(L"build.load_order", t.plugins) == 0);
+        CHECK(RunSkqe(skqe, L"settings set build.threads 1 --settings " + Q(settings), work).code == 0);
+        Run r = RunSkqe(skqe, L"build-db --stamp " + wStamp + L" --comment \"first note\" --comment second --settings " + Q(settings) + L" --quiet", work);
+        CHECK(r.code == 0);
+        CHECK(Names(outDir) == (std::vector<std::string>{kStamp + "_plugin.db", kStamp + "_plugin.txt"}));
+        const std::string text = ReadAll(outDir / (kStamp + "_plugin.txt"));
+        CheckStatsText(text, outDir / (kStamp + "_plugin.db"), "plugin", kStamp.c_str());
+        CHECK(Has(text, "threads: 1\n"));                                                  // build.threads
+        CHECK(Has(text, "settings file: " + settings.string() + " (--settings)\n"));
+        CHECK(Has(text, "data: " + t.data.string()) && Has(text, "load order file: " + t.plugins.string()));
+        CHECK(Has(text, "command line: build-db --stamp " + kStamp) && Has(text, "--comment \"first note\""));
+        CHECK(Has(text, "# comments\nfirst note\nsecond\n"));
+        CHECK(Has(text, "skqe: ") && !Has(text, "commit unknown"));
+
+        // A flag beats the key: --threads 2 over build.threads 1; --no-diagnostic over diagnostic on.
+        r = RunSkqe(skqe, L"build-db --stamp 2026-03-04_050608 --threads 2 --diagnostic --settings " + Q(settings) + L" --quiet", work);
+        CHECK(r.code == 0 && Has(ReadAll(outDir / "2026-03-04_050608_plugin.txt"), "threads: 2\n"));
+        r = RunSkqe(skqe, L"build-db --stamp 2026-03-04_050609 --no-diagnostic --settings " + Q(settings) + L" --quiet", work);
+        CHECK(r.code == 0 && fs::exists(outDir / "2026-03-04_050609_plugin.db") && !fs::exists(outDir / "2026-03-04_050609_plugin.txt"));
+        // --data on the command line beats build.data (a folder with no plugin of the order: the build still runs, on it).
+        const fs::path emptyData = work / "emptydata";
+        fs::create_directories(emptyData);
+        r = RunSkqe(skqe, L"build-db --stamp 2026-03-04_050610 --data " + Q(emptyData) + L" --plugins none.esp --diagnostic --settings " + Q(settings) + L" --quiet", work);
+        const std::string text2 = ReadAll(outDir / "2026-03-04_050610_plugin.txt");
+        CHECK(Has(text2, "data: " + emptyData.string()) && Has(text2, "load order file: (--plugins)"));  // --plugins also beats build.load_order
+
+        // Output folder limit not reached: the stats file says nothing moved.
+        CHECK(RunSkqe(skqe, L"settings set output.max_gb 300 --settings " + Q(settings), work).code == 0);
+        r = RunSkqe(skqe, L"build-db --stamp 2026-03-04_050611 --settings " + Q(settings) + L" --quiet", work);
+        CHECK(r.code == 0 && Has(ReadAll(outDir / "2026-03-04_050611_plugin.txt"), "moved to the Recycle Bin: none\n"));
+        CHECK(RunSkqe(skqe, L"settings unset output.max_gb --settings " + Q(settings), work).code == 0 && !Has(ReadAll(settings), "max_gb"));
+    }
+
+    // One stamp for a pair: SKQE_BUILD_STAMP, and --stamp over it. The assets database has its own stats file.
+    {
+        const fs::path out = work / "o5";
+        fs::create_directories(out);
+        {
+            ScopedEnv env(L"SKQE_BUILD_STAMP", L"2026-06-07_080910");
+            Run a = RunSkqe(skqe, L"build-db " + dl + L" --out " + Q(out) + L" --quiet", work);
+            Run b = RunSkqe(skqe, L"build-assets --data " + Q(t.data) + L" --out " + Q(out) + L" --diagnostic --desc Full --quiet", work);
+            CHECK(a.code == 0 && b.code == 0);
+            Run c = RunSkqe(skqe, L"build-db " + dl + L" --out " + Q(out) + L" --stamp 2026-06-07_080911 --quiet", work);
+            CHECK(c.code == 0);
+        }
+        CHECK(Names(out) == (std::vector<std::string>{"2026-06-07_080910_assets_full.db", "2026-06-07_080910_assets_full.txt", "2026-06-07_080910_plugin.db",
+                                                      "2026-06-07_080911_plugin.db"}));
+        const std::string text = ReadAll(out / "2026-06-07_080910_assets_full.txt");
+        CheckStatsText(text, out / "2026-06-07_080910_assets_full.db", "assets", "2026-06-07_080910");
+        const fs::path adb = out / "2026-06-07_080910_assets_full.db";
+        CHECK(Has(text, "roots: " + std::to_string(CountRows(adb, "SELECT count(*) FROM roots")) + ", archives: " +
+                            std::to_string(CountRows(adb, "SELECT count(*) FROM archives")) + ", files: " + std::to_string(CountRows(adb, "SELECT count(*) FROM files")) + "\n"));
+        CHECK(Has(text, "skqe: ") && Has(text, "command line: build-assets "));
+    }
+    // A bad stamp is refused, from the flag and from the environment; nothing is written.
+    {
+        const fs::path out = work / "o6";
+        Run r = RunSkqe(skqe, L"build-db " + dl + L" --out " + Q(out) + L" --stamp 2026-99-99_999999 --quiet", work);
+        CHECK(r.code == 2 && Has(r.output, "--stamp") && !fs::exists(out));
+        ScopedEnv env(L"SKQE_BUILD_STAMP", L"soon");
+        r = RunSkqe(skqe, L"build-assets --data " + Q(t.data) + L" --out " + Q(out) + L" --quiet", work);
+        CHECK(r.code == 2 && Has(r.output, "SKQE_BUILD_STAMP") && !fs::exists(out));
+    }
+    // Neither --out nor output.dir: refused with the way out.
+    {
+        const fs::path emptySettings = work / "empty.json";
+        Run r = RunSkqe(skqe, L"build-db " + dl + L" --settings " + Q(emptySettings) + L" --quiet", work);
+        CHECK(r.code == 2 && Has(r.output, "output.dir"));
+    }
+    // Help documents the keys.
+    {
+        Run r = RunSkqe(skqe, L"help settings", work);
+        CHECK(r.code == 0);
+        for (const char* k : {"output.dir", "output.max_gb", "diagnostic", "build.data", "build.load_order", "build.threads", "build.staging", "build.mo2", "--settings"})
+            CHECK(Has(r.output, k));
+        r = RunSkqe(skqe, L"build-db --help", work);
+        CHECK(Has(r.output, "--desc") && Has(r.output, "--stamp") && Has(r.output, "SKQE_BUILD_STAMP") && Has(r.output, "--diagnostic") && Has(r.output, "--comment"));
+    }
+}
+
+void RunAll(const fs::path& tmp) {
+    skqe::SetSettingsFileOverride(L"");
+    const bool trace = getenv("SKQE_TEST_TRACE") != nullptr;
+    auto step = [&](const char* name, auto&& fn) {
+        if (trace) fprintf(stderr, "snapshots: %s\n", name);
+        fn();
+    };
+    step("names", [&] { TestNames(); });
+    step("stamp source", [&] { TestStampSource(); });
+    step("out path", [&] { TestOutPath(tmp); });
+    step("settings file", [&] { TestSettingsFile(tmp); });
+    step("prune", [&] { TestPrune(tmp); });
+    step("stats text", [&] { TestStatsText(tmp); });
+    step("command line", [&] { TestCli(tmp); });
+}
+
+}  // namespace snaptest
+
+void TestSnapshots() {
+    auto tmp = std::filesystem::temp_directory_path() / ("skqe_tests_snap_" + std::to_string(GetCurrentProcessId()));
+    std::error_code ec;
+    std::filesystem::remove_all(tmp, ec);
+    std::filesystem::create_directories(tmp);
+    snaptest::RunAll(tmp);
+    skqe::SetSettingsFileOverride(L"");
+    std::filesystem::remove_all(tmp, ec);
+}

@@ -61,6 +61,8 @@ skqe diff   <copy> <copy>...               what differs between copies of a plug
 skqe bash-tags <input> [--out tags.csv]    Wrye Bash tags of plugins as a BashTags.csv
 skqe staging [--manager vortex|mo2]        where Vortex or MO2 keeps this game's mods
 skqe search <text> [--all]                 files by name in Data and its BSAs; --all adds staging
+skqe settings [set <key> <value>]       skqe's settings: output folder and size limit, diagnostic mode, default build
+                                          flags; `--settings <file>` on any command uses another file
     --type WEAP[,ARMO...]                 only these record types
     --form 00012EB7[,Skyrim.esm:012EB7]   only these forms (as stored, or owner:objectID)
     --fields EDID,FULL,DATA.damage        only these fields; omitted or * = all
@@ -276,6 +278,76 @@ pending" callback and `Sync`) for the dbq console and other hosts. On a
 scratch load order, an edited plugin is reported 0.41 s after the write with a
 0.4 s quiet period and synced in 0.1 s; 3,000 files written over 2.3 s give one
 report 0.9 s after the last.
+
+## Snapshots, settings and the stats file
+
+`build-db` (a *plugin* database) and `build-assets` (an *assets* database) can name their files, share one timestamp
+and keep the folder they write to within a size limit.
+
+### Standard file names
+
+With no `--out` (the file goes to the `output.dir` setting) or an `--out` that is an existing folder, the file is
+named `<stamp>_<kind>[_<desc>].db`:
+
+```
+2026-11-23_141500_plugin.db
+2026-11-23_141500_assets.db
+2026-11-23_141500_plugin_before-patch.db
+```
+
+The stamp is `YYYY-MM-DD_HHMMSS`, local time when the build started; the kind is `plugin` or `assets`; the
+description comes from `--desc <text>` (lowercased, spaces become `-`, only `a-z 0-9 -` kept, at most 40 characters)
+and is left out of a normal build. An `--out` that is a file path works as it always did.
+
+**One stamp for a pair.** `--stamp <YYYY-MM-DD_HHMMSS>` (or the environment variable `SKQE_BUILD_STAMP`; the flag
+wins) uses that stamp instead of the current time. A script that builds the plugin and the assets database gives both
+the same stamp, so the two databases and their stats files sort together. A malformed stamp is refused.
+
+### Diagnostic mode and the stats file
+
+With `diagnostic` on (the setting, or `--diagnostic` for one run; `--no-diagnostic` turns it off for one run) each
+build writes a short text file beside the database, with its name and `.txt`: the file name, kind and stamp; skqe's
+version and git commit; the command line; the settings file used; the Data folder and load order file with the
+plugin count (plugin database) or the roots, archives and files counts (assets database); the threads; the total build
+time and the time of each phase; the file size; `# tables` (every table with its row count, sorted by name, then the
+total); `# indexes`; what was moved to the Recycle Bin; and the comments given with `--comment "<text>"` (repeatable).
+The counts are read from the finished database with one read connection. The plugin and the assets database each get
+their own file. Progress lines still print to stderr as always; there is no other profiling output in the builders.
+
+### Size limit of the output folder
+
+`output.max_gb` limits the size of the `output.dir` folder. After a build, when the folder (all its files) is over the
+limit, the oldest snapshot *sets* are moved to the Recycle Bin until it fits. A set is every file sharing a stamp:
+the plugin database, the assets database and their `.txt` files. The set just written is never removed, and only
+files with a standard name are ever candidates. Removal is the shell's undoable delete, never a permanent one: a file
+the Recycle Bin cannot take (no bin on that drive, the bin set to delete at once, or a file bigger than the bin's
+size limit, which Windows would delete for good) is left alone, a warning is printed and the pruning stops. What was
+moved is reported on stderr and in the stats file.
+
+### Settings: `skqe settings` and `--settings`
+
+```
+skqe settings                       every key, its value and what it means
+skqe settings get <key>
+skqe settings set <key> <value>     a bad value is refused
+skqe settings unset <key>
+skqe <any command> --settings <file>   use that settings file instead of the default
+```
+
+The default file is `%LOCALAPPDATA%\skqe\settings.json` (`SKQE_SETTINGS_DIR`: another folder). A flag on the command
+line always beats a key; a key beats the built-in default.
+
+| key | meaning |
+| --- | --- |
+| `output.dir` | the folder builds go to when `--out` is not given |
+| `output.max_gb` | the size limit of that folder, in GB (fractions ok; 0 or unset: no limit) |
+| `diagnostic` | `on` or `off` (default off): the stats file |
+| `build.data` | `--data` of `build-db` and `build-assets` |
+| `build.load_order` | `--load-order` of both (`--plugins` on the command line leaves it unused) |
+| `build.threads` | `--threads` of both |
+| `build.staging`, `build.mo2` | `--staging`, `--mo2` of `build-assets` (unused when either flag is on the command line) |
+| `build.profile`, `build.manager` | `--profile`, `--manager` of `build-assets` |
+| `watch.mode` | `db watch`: `auto` or `ask` |
 
 ## `skqe bash-tags`: Wrye Bash tags as a CSV
 
@@ -1229,7 +1301,9 @@ workflow builds without it.
 
 ## Testing
 
-- `ctest --test-dir build` (or `build\skqe_tests.exe`): unit tests with
+- `ctest --test-dir build` (or `build\skqe_tests.exe`): the snapshot tests (names, stamps, settings
+  precedence, stats files, pruning through a fake recycle function) run on temp folders and the built `skqe.exe`;
+  unit tests with
   hand-built valid and damaged plugins, strings files and zlib streams, the
   asset readers on synthetic bytes, and build-assets' winners on a fixture
   tree (hardlinks, BSAs, an MO2 instance) written to `%TEMP%\skqe_tests_assets`.
@@ -1257,6 +1331,7 @@ workflow builds without it.
 - `src/inflate.*`: zlib for compressed records, altered from Mark Adler's puff
 - `src/strings.*`: localized strings, from loose files or BSAs
 - `src/db_build.*`: `skqe build-db`
+- `src/snapshot.*`: standard names, stamps, the stats file and the output folder limit; `src/settings.*`: the settings file
 - `src/db_schema.*`: build-db's per-record-type tables, generated from the catalog
 - `src/db_util.h`: SQLite / queue helpers shared by the builders
 - `src/asset_build.*`: `skqe build-assets`

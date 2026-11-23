@@ -55,6 +55,7 @@
 #include "../src/db_build.h"
 #include "../src/db_watch.h"
 #include "../src/settings.h"
+#include "../src/snapshot.h"
 #include "../src/export_request.h"
 #include "../src/data_files.h"
 #include "../src/plugin.h"
@@ -212,6 +213,9 @@ COMMANDS
   skqe diff   <copy> <copy>...     what differs between copies of a plugin (or
                                   --name X.esp --in <folder>: every copy of a name)
   skqe bash-tags <input> [options] Wrye Bash tags of plugins, as a BashTags.csv
+  skqe settings [set <key> <v>]    list or change skqe's settings (output folder and its
+                                  size limit, diagnostic mode, default build flags);
+                                  --settings <file> on any command: another settings file
   skqe build-db [options]          a SQLite database of a whole load order
   skqe db add <module> --db x.db   add an optional module (navmesh, landscape...) later
   skqe db sync --db x.db           bring a database up to date in place (only what
@@ -385,6 +389,40 @@ std::string InfoJson(const Plugin& plugin, const std::map<std::string, size_t>& 
     WriteJson(o, &out);
     return out + "\n";
 }
+
+const char kHelpSettings[] = R"HELP(skqe settings [list] | get <key> | set <key> <value> | unset <key>
+
+skqe's settings live in %LOCALAPPDATA%\skqe\settings.json (the folder
+SKQE_SETTINGS_DIR instead, when that variable is set). The global option
+--settings <file>, accepted by every command, makes skqe read and write that
+file instead.
+
+  skqe settings                 every key with its value and what it means
+  skqe settings get <key>       the value (exit code 1 when not set)
+  skqe settings set <key> <v>   set it (a bad value is refused)
+  skqe settings unset <key>     remove it (the default applies again)
+
+KEYS
+  output.dir        the folder builds go to when --out is not given, and the
+                    folder whose size output.max_gb limits.
+  output.max_gb     the size limit of that folder, in GB (fractions ok; 0 or not
+                    set: no limit). After a build the oldest snapshot sets are
+                    moved to the Recycle Bin until the folder fits.
+  diagnostic        on or off (default off): write a stats .txt next to each
+                    database build-db and build-assets make. --diagnostic /
+                    --no-diagnostic decide for one run.
+  build.data        --data of build-db and build-assets.
+  build.load_order  --load-order of build-db and build-assets.
+  build.threads     --threads of build-db and build-assets.
+  build.staging     --staging of build-assets.
+  build.mo2         --mo2 of build-assets.
+  build.profile     --profile of build-assets.
+  build.manager     --manager of build-assets (vortex or mo2).
+  watch.mode        db watch: auto or ask.
+
+A flag on the command line always beats the key; a key beats the built-in
+default.
+)HELP";
 
 const char kHelpInfo[] = R"HELP(skqe info <plugin> [--json] [--out file]
 
@@ -817,9 +855,12 @@ plugins take about 20 seconds, a 4,883-plugin load order about 85.
 OPTIONS
   --out <file.db>          the database to write. It is built as
                            <file.db>.building and replaces <file.db> only
-                           when the build succeeds.
+                           when the build succeeds. A folder (or no --out, with
+                           the output.dir setting): a standard name is made
+                           (see STANDARD NAMES below).
   --data <folder>          the game's Data folder (plugins, Strings\, BSAs).
-  --load-order <file>      plugins.txt: its active (*) plugins, after the
+                           Default: the build.data setting.
+  --load-order <file>      plugins.txt (default: the build.load_order setting): its active (*) plugins, after the
                            base masters and Skyrim.ccc's Creation Club
                            plugins, which the game loads unlisted.
   --plugins a.esm,b.esp    an explicit load order instead.
@@ -832,7 +873,8 @@ OPTIONS
                            from the database alone (rb_* tables) and builds every
                            module with it.
   --skip e1,e2             leave out extras built by default (see EXTRAS).
-  --threads <n>            decode threads (default: logical cores - 1).
+  --threads <n>            decode threads (default: the build.threads setting,
+                           else logical cores - 1).
   --quiet                  no progress output.
   --early / --no-early     write --out first as an EARLY database in seconds (plugins,
                            every record with its winner, EditorIDs, names and name
@@ -842,6 +884,36 @@ OPTIONS
                            does (the old database stays usable until the new one is
                            done). Readers that find build_state superseded reopen.
   --early-only             stop after the early database.
+
+STANDARD NAMES, ONE STAMP, STATS FILE (shared by build-db and build-assets)
+  With no --out (the file goes to the output.dir setting) or an --out that is an
+  existing folder, the file is named <stamp>_<kind>[_<desc>].db:
+      2026-11-23_141500_plugin.db          2026-11-23_141500_assets.db
+      2026-11-23_141500_plugin_before-patch.db
+  stamp = YYYY-MM-DD_HHMMSS, local time when the build started; kind = plugin
+  (build-db) or assets (build-assets); desc only when --desc is given. A normal
+  build needs no description. An --out that is a file path works as it always did.
+  --desc <text>            the short description: lowercased, spaces become '-',
+                           only [a-z0-9-] kept, at most 40 characters.
+  --stamp <YYYY-MM-DD_HHMMSS>
+                           use this stamp instead of the current time (the
+                           environment variable SKQE_BUILD_STAMP does the same;
+                           the flag wins). Build the plugin and the assets database
+                           of one snapshot with the same stamp and they sort together.
+  --diagnostic / --no-diagnostic
+                           write (or not) the stats file for this run; default: the
+                           diagnostic setting (off). The stats file has the database's
+                           name with .txt, next to it: skqe version and commit, command
+                           line, settings file, inputs, threads, total and per-phase
+                           times, file size, every table with its row count, total
+                           rows, indexes, what was moved to the Recycle Bin, comments.
+  --comment <text>         a line for the stats file's comments (repeatable).
+  After a build, when output.max_gb is set and the output.dir folder is over it,
+  the oldest snapshot sets (all files of one stamp) go to the Recycle Bin until it
+  fits. The set just written, and any file without a standard name, stay. A file the
+  Recycle Bin cannot take is never deleted: a warning, and the pruning stops.
+  Settings (skqe help settings) supply --data, --load-order, --threads and the output
+  folder; a flag on the command line always wins.
 
 WHAT IS IN IT (schema version 17)
   plugins         one row per plugin: plugin_no (its number in this DB),
@@ -1107,7 +1179,9 @@ database and join on paths.path and plugin names.
 OPTIONS
   --out <file.db>          the database to write, built as <file.db>.building
                            and moved over <file.db> when the build succeeds.
-  --data <folder>          the game's Data folder. Always scanned.
+                           A folder, or no --out (output.dir): a standard name.
+  --data <folder>          the game's Data folder. Always scanned. Default: the
+                           build.data setting.
   --staging <root>         a mod staging root (any manager): each immediate
                            subfolder is one mod (roots.kind 'staging'). A
                            Vortex staging folder is recognised (manager).
@@ -1126,8 +1200,44 @@ OPTIONS
   --hash                   SHA-256 of every file (packed: of its unpacked
                            bytes). Off by default: it reads everything.
   --skip e1,e2             leave out extras (see EXTRAS).
-  --threads <n>            read threads (default: logical cores - 1).
+  --threads <n>            read threads (default: the build.threads setting,
+                           else logical cores - 1).
   --quiet                  no progress output.
+  Defaults from the settings (a flag wins): --data build.data, --load-order
+  build.load_order, --staging build.staging, --mo2 build.mo2, --profile
+  build.profile, --manager build.manager. build.staging and build.mo2 are
+  not used when --staging or --mo2 is on the command line.
+
+STANDARD NAMES, ONE STAMP, STATS FILE (shared by build-db and build-assets)
+  With no --out (the file goes to the output.dir setting) or an --out that is an
+  existing folder, the file is named <stamp>_<kind>[_<desc>].db:
+      2026-11-23_141500_plugin.db          2026-11-23_141500_assets.db
+      2026-11-23_141500_plugin_before-patch.db
+  stamp = YYYY-MM-DD_HHMMSS, local time when the build started; kind = plugin
+  (build-db) or assets (build-assets); desc only when --desc is given. A normal
+  build needs no description. An --out that is a file path works as it always did.
+  --desc <text>            the short description: lowercased, spaces become '-',
+                           only [a-z0-9-] kept, at most 40 characters.
+  --stamp <YYYY-MM-DD_HHMMSS>
+                           use this stamp instead of the current time (the
+                           environment variable SKQE_BUILD_STAMP does the same;
+                           the flag wins). Build the plugin and the assets database
+                           of one snapshot with the same stamp and they sort together.
+  --diagnostic / --no-diagnostic
+                           write (or not) the stats file for this run; default: the
+                           diagnostic setting (off). The stats file has the database's
+                           name with .txt, next to it: skqe version and commit, command
+                           line, settings file, inputs, threads, total and per-phase
+                           times, file size, every table with its row count, total
+                           rows, indexes, what was moved to the Recycle Bin, comments.
+  --comment <text>         a line for the stats file's comments (repeatable).
+  After a build, when output.max_gb is set and the output.dir folder is over it,
+  the oldest snapshot sets (all files of one stamp) go to the Recycle Bin until it
+  fits. The set just written, and any file without a standard name, stay. A file the
+  Recycle Bin cannot take is never deleted: a warning, and the pruning stops.
+  Settings (skqe help settings) supply --data, --load-order, --threads and the output
+  folder; a flag on the command line always wins.
+  --out may also be a folder, or omitted (output.dir): see STANDARD NAMES.
 
 WINNERS
   in_data = 1: the game sees this copy in Data. A staging file that is the
@@ -1249,16 +1359,17 @@ int Usage() {
             "  skqe export --load-order <plugins.txt> --data <folder> [--form ID,..] [--form-file <file|->] [--type T,..] [--fields F,..] [--csv|--json] [--out file]\n"
             "  skqe diff <copy> <copy>.. | --name X.esp --in <folder>.. [--type T,..] [--form ID,..] [--fields F,..] [--summary] [--include-unknown] [--raw] [--out file]\n"
             "  skqe bash-tags <plugin | list.txt | a.esp;b.esp> [--data <Data>] [--load-order plugins.txt] [--out f.csv] [--tags-compat analyzer] [--all-plugins] [--threads N]\n"
-            "  skqe build-db --out <db> --data <Data> [--load-order plugins.txt | --plugins a,b,..] [--with m,..] [--skip e,..]\n"
+            "  skqe build-db [--out <db|folder>] [--data <Data>] [--load-order plugins.txt | --plugins a,b,..] [--with m,..] [--skip e,..] [--desc t] [--stamp S] [--diagnostic] [--comment t]\n"
             "  skqe db add <module>[,..] --db <db>\n"
-            "  skqe build-assets --out <db> --data <Data> [--staging <root> | --mo2 <dir> --profile <p>]\n"
+            "  skqe build-assets [--out <db|folder>] [--data <Data>] [--staging <root> | --mo2 <dir> --profile <p>] [--desc t] [--stamp S] [--diagnostic] [--comment t]\n"
+            "  skqe settings [list | get <key> | set <key> <value> | unset <key>]      (any command: --settings <file>)\n"
             "  skqe assets sync --db <db> [--dry-run] [--no-rebuild]\n"
             "  skqe help [command]      (full explanation)\n");
     return 2;
 }
 
 int Help(const std::string& topic) {
-    const char* text = topic == "info" ? kHelpInfo : topic == "fields" ? kHelpFields : topic == "staging" ? kHelpStaging : topic == "search" ? kHelpSearch
+    const char* text = topic == "settings" ? kHelpSettings : topic == "info" ? kHelpInfo : topic == "fields" ? kHelpFields : topic == "staging" ? kHelpStaging : topic == "search" ? kHelpSearch
                      : topic == "bash-tags" || topic == "--bash-tags" ? kHelpBashTags
                      : topic == "export" ? kHelpExport : topic == "diff" ? kHelpDiff : topic == "build-db" ? kHelpBuildDb
                      : topic == "db" ? kHelpDb : topic == "build-assets" ? kHelpBuildAssets
@@ -1321,7 +1432,7 @@ int DbWatchCommand(int argc, wchar_t** argv) {
             fprintf(stderr, "db watch: %s\n", err.c_str());
             return 1;
         }
-        printf("watch.mode = %s (%s)\n", setMode.c_str(), Utf8(SettingsDir() + L"\\settings.json").c_str());
+        printf("watch.mode = %s (%s)\n", setMode.c_str(), Utf8(SettingsFile()).c_str());
         if (dbs.empty()) return 0;
     }
     if (dbs.empty()) {
@@ -1545,8 +1656,114 @@ int DbCommand(int argc, wchar_t** argv) {
     return rc;
 }
 
+// ---------------------------------------------------------------- standard snapshots (src/snapshot.h)
+
+std::string gCommandLine;  // as typed, for the stats file
+
+struct SnapshotFlags {
+    std::string desc, stamp;
+    std::vector<std::string> comments;
+    bool descGiven = false;
+    int diagnostic = -1;  // -1: the diagnostic setting
+};
+
+// --desc, --stamp, --comment, --diagnostic, --no-diagnostic of build-db and build-assets: true when argv[*i] was one of them.
+bool SnapshotFlag(const std::string& a, int argc, wchar_t** argv, int* i, SnapshotFlags* f) {
+    const bool hasNext = *i + 1 < argc;
+    if (a == "--desc" && hasNext) {
+        f->desc = Utf8(argv[++*i]);
+        f->descGiven = true;
+    } else if (a == "--stamp" && hasNext) {
+        f->stamp = Utf8(argv[++*i]);
+    } else if (a == "--comment" && hasNext) {
+        f->comments.push_back(Utf8(argv[++*i]));
+    } else if (a == "--diagnostic") {
+        f->diagnostic = 1;
+    } else if (a == "--no-diagnostic") {
+        f->diagnostic = 0;
+    } else {
+        return false;
+    }
+    return true;
+}
+
+struct SnapshotRun {
+    std::string kind, stamp;
+    bool standardName = false;  // the file name was made from the stamp
+    bool diagnostic = false;
+    std::vector<std::string> phases;
+};
+
+// The stamp, the database path (*out is replaced by it) and the diagnostic mode of one build. 0, or the exit code after a
+// message.
+int BeginSnapshot(const char* cmd, const char* kind, const SnapshotFlags& f, bool quiet, std::wstring* out, SnapshotRun* run) {
+    std::string err;
+    run->kind = kind;
+    if (!ResolveStamp(f.stamp, &run->stamp, &err)) {
+        fprintf(stderr, "%s: %s\n", cmd, err.c_str());
+        return 2;
+    }
+    std::wstring path;
+    if (!ResolveOutPath(*out, WidenUtf8(GetSetting("output.dir")), kind, run->stamp, SanitizeDesc(f.desc), &path, &run->standardName, &err)) {
+        fprintf(stderr, "%s: %s\n", cmd, err.c_str());
+        return 1;
+    }
+    if (path.empty()) {
+        fprintf(stderr, "%s: --out is required (or set the output folder: skqe settings set output.dir <folder>)\n", cmd);
+        return 2;
+    }
+    if (f.descGiven && !run->standardName && !quiet)
+        fprintf(stderr, "%s: --desc names generated files only; --out is a file path here, so it is ignored\n", cmd);
+    *out = path;
+    run->diagnostic = f.diagnostic >= 0 ? f.diagnostic == 1 : DiagnosticSetting();
+    return 0;
+}
+
+// After a successful build: the output folder's size limit, then the stats file in diagnostic mode.
+void FinishSnapshot(const char* cmd, const SnapshotRun& run, const SnapshotFlags& f, const std::wstring& db, const std::vector<std::string>& lines,
+                    int threads, double seconds, bool quiet) {
+    PruneResult pruned;
+    const long long limit = OutputMaxBytes();
+    const std::wstring dir = WidenUtf8(GetSetting("output.dir"));
+    std::error_code ec;
+    if (limit > 0 && !dir.empty() && std::filesystem::equivalent(std::filesystem::path(db).parent_path(), dir, ec)) {
+        pruned = PruneSnapshots(dir, limit, run.stamp, RecycleToBin);
+        for (const auto& m : pruned.moved)
+            fprintf(stderr, "%s: moved to the Recycle Bin: %s\n", cmd, Utf8(std::filesystem::path(m).filename().wstring()).c_str());
+        if (!pruned.warning.empty()) fprintf(stderr, "%s: warning: %s\n", cmd, pruned.warning.c_str());
+    }
+    if (!run.diagnostic) return;
+    StatsInput in;
+    in.db = db;
+    in.kind = run.kind;
+    in.stamp = run.stamp;
+    in.version = SKQE_VERSION;
+#ifdef SKQE_GIT_COMMIT
+    in.commit = SKQE_GIT_COMMIT;
+#endif
+    in.commandLine = gCommandLine;
+    in.settingsFile = Utf8(SettingsFile());
+    in.settingsOverridden = SettingsFileOverridden();
+    in.lines = lines;
+    in.threads = threads;
+    in.seconds = seconds;
+    in.phases = run.phases;
+    in.comments = f.comments;
+    in.pruned = &pruned;
+    std::string err;
+    std::wstring written;
+    if (!WriteStatsFile(in, &written, &err)) fprintf(stderr, "%s: stats file: %s\n", cmd, err.c_str());
+    else if (!quiet) fprintf(stderr, "stats: %s\n", Utf8(written).c_str());
+}
+
+double SecondsSince(std::chrono::steady_clock::time_point t0) {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+}
+
 int BuildDbCommand(int argc, wchar_t** argv) {
     BuildOptions opt;
+    SnapshotFlags snap;
+    bool threadsGiven = false;
     int early = -1;  // -1: on when --out does not exist yet
     for (int i = 2; i < argc; ++i) {
         std::string a = Utf8(argv[i]);
@@ -1562,8 +1779,11 @@ int BuildDbCommand(int argc, wchar_t** argv) {
                 p = c + 1;
             }
         } else if (a == "--language" && hasNext) opt.language = Utf8(argv[++i]);
-        else if (a == "--threads" && hasNext) opt.threads = _wtoi(argv[++i]);
-        else if (a == "--quiet") opt.quiet = true;
+        else if (a == "--threads" && hasNext) {
+            opt.threads = _wtoi(argv[++i]);
+            threadsGiven = true;
+        } else if (a == "--quiet") opt.quiet = true;
+        else if (SnapshotFlag(a, argc, argv, &i, &snap)) {}
         else if (a == "--early") early = 1;
         else if (a == "--no-early") early = 0;
         else if (a == "--early-only") opt.earlyOnly = true;
@@ -1577,16 +1797,32 @@ int BuildDbCommand(int argc, wchar_t** argv) {
             return 2;
         }
     }
-    if (opt.out.empty() || opt.data.empty()) {
-        fprintf(stderr, "build-db: --out and --data are required (skqe build-db --help)\n");
+    // A flag on the command line beats the build.* settings.
+    if (opt.data.empty()) opt.data = WidenUtf8(GetSetting("build.data"));
+    if (opt.loadOrderFile.empty() && opt.plugins.empty()) opt.loadOrderFile = WidenUtf8(GetSetting("build.load_order"));
+    if (!threadsGiven) opt.threads = atoi(GetSetting("build.threads").c_str());
+    if (opt.data.empty() || (opt.out.empty() && GetSetting("output.dir").empty())) {
+        fprintf(stderr, "build-db: --data and --out are required (or the settings build.data and output.dir; skqe build-db --help)\n");
         return 2;
     }
+    SnapshotRun run;
+    if (int rc = BeginSnapshot("build-db", "plugin", snap, opt.quiet, &opt.out, &run)) return rc;
+    if (run.diagnostic) opt.phaseLog = &run.phases;
     // A first build (no --out yet) gets the early database unless --no-early.
     opt.early = early == 1 || (early == -1 && GetFileAttributesW(opt.out.c_str()) == INVALID_FILE_ATTRIBUTES);
     std::string err;
+    const auto t0 = std::chrono::steady_clock::now();
     int rc = BuildDb(opt, &err);
-    if (rc) fprintf(stderr, "build-db: %s\n", err.c_str());
-    return rc;
+    if (rc) {
+        fprintf(stderr, "build-db: %s\n", err.c_str());
+        return rc;
+    }
+    std::vector<std::string> lines = {"data: " + Utf8(opt.data),
+                                      "load order file: " + (!opt.plugins.empty()       ? std::string("(--plugins)")
+                                                             : !opt.loadOrderFile.empty() ? Utf8(opt.loadOrderFile)
+                                                                                          : std::string("(every plugin in the Data folder)"))};
+    FinishSnapshot("build-db", run, snap, opt.out, lines, opt.threads, SecondsSince(t0), opt.quiet);
+    return 0;
 }
 
 int SearchCommand(int argc, wchar_t** argv) {
@@ -1867,6 +2103,8 @@ int StagingCommand(int argc, wchar_t** argv) {
 
 int BuildAssetsCommand(int argc, wchar_t** argv) {
     AssetOptions opt;
+    SnapshotFlags snap;
+    bool threadsGiven = false;
     std::string manager;
     for (int i = 2; i < argc; ++i) {
         std::string a = Utf8(argv[i]);
@@ -1879,8 +2117,11 @@ int BuildAssetsCommand(int argc, wchar_t** argv) {
         else if (a == "--profile" && hasNext) opt.profile = argv[++i];
         else if (a == "--load-order" && hasNext) opt.loadOrderFile = argv[++i];
         else if (a == "--hash") opt.hash = true;
-        else if (a == "--threads" && hasNext) opt.threads = _wtoi(argv[++i]);
-        else if (a == "--quiet") opt.quiet = true;
+        else if (a == "--threads" && hasNext) {
+            opt.threads = _wtoi(argv[++i]);
+            threadsGiven = true;
+        } else if (a == "--quiet") opt.quiet = true;
+        else if (SnapshotFlag(a, argc, argv, &i, &snap)) {}
         else if (a == "--skip" && hasNext) {
             for (const auto& m : SplitList(Utf8(argv[++i]))) opt.skip.push_back(m);
         } else {
@@ -1888,10 +2129,24 @@ int BuildAssetsCommand(int argc, wchar_t** argv) {
             return 2;
         }
     }
-    if (opt.out.empty() || opt.data.empty()) {
-        fprintf(stderr, "build-assets: --out and --data are required (skqe build-assets --help)\n");
+    // A flag on the command line beats the build.* settings. The mod sources (--staging, --mo2) are one choice: a
+    // source on the command line leaves build.staging and build.mo2 unused.
+    if (opt.data.empty()) opt.data = WidenUtf8(GetSetting("build.data"));
+    if (opt.loadOrderFile.empty()) opt.loadOrderFile = WidenUtf8(GetSetting("build.load_order"));
+    if (!threadsGiven) opt.threads = atoi(GetSetting("build.threads").c_str());
+    if (opt.staging.empty() && opt.mo2.empty()) {
+        opt.staging = WidenUtf8(GetSetting("build.staging"));
+        opt.mo2 = WidenUtf8(GetSetting("build.mo2"));
+    }
+    if (opt.profile.empty()) opt.profile = WidenUtf8(GetSetting("build.profile"));
+    if (manager.empty()) manager = GetSetting("build.manager");
+    if (opt.data.empty() || (opt.out.empty() && GetSetting("output.dir").empty())) {
+        fprintf(stderr, "build-assets: --data and --out are required (or the settings build.data and output.dir; skqe build-assets --help)\n");
         return 2;
     }
+    SnapshotRun run;
+    if (int rc = BeginSnapshot("build-assets", "assets", snap, opt.quiet, &opt.out, &run)) return rc;
+    if (run.diagnostic) opt.phaseLog = &run.phases;
     std::string err;
     if (opt.staging == L"auto") {
         StagingResult found;
@@ -1909,9 +2164,18 @@ int BuildAssetsCommand(int argc, wchar_t** argv) {
         if (!opt.quiet)
             fprintf(stderr, "staging: %s, %s\n", found.chosen.manager.c_str(), Utf8(found.chosen.staging).c_str());
     }
+    const auto t0 = std::chrono::steady_clock::now();
     int rc = BuildAssets(opt, &err);
-    if (rc) fprintf(stderr, "build-assets: %s\n", err.c_str());
-    return rc;
+    if (rc) {
+        fprintf(stderr, "build-assets: %s\n", err.c_str());
+        return rc;
+    }
+    std::vector<std::string> lines = {"data: " + Utf8(opt.data)};
+    if (!opt.staging.empty()) lines.push_back("staging: " + Utf8(opt.staging));
+    if (!opt.mo2.empty()) lines.push_back("mo2: " + Utf8(opt.mo2) + ", profile " + Utf8(opt.profile));
+    lines.push_back("load order file: " + (opt.loadOrderFile.empty() ? std::string("(the MO2 profile's, else every plugin in Data)") : Utf8(opt.loadOrderFile)));
+    FinishSnapshot("build-assets", run, snap, opt.out, lines, opt.threads, SecondsSince(t0), opt.quiet);
+    return 0;
 }
 
 // skqe assets sync --db <assets.db> [...]
@@ -1957,6 +2221,61 @@ int AssetsSyncCommand(int argc, wchar_t** argv) {
     int rc = SyncAssets(opt, &err);
     if (rc) fprintf(stderr, "assets sync: %s\n", err.c_str());
     return rc;
+}
+
+// skqe settings [get <key> | set <key> <value> | unset <key>]
+int SettingsCommand(int argc, wchar_t** argv) {
+    const std::string sub = argc > 2 ? Utf8(argv[2]) : "";
+    std::string err;
+    if (sub.empty() || sub == "list") {
+        printf("settings file: %s%s\n", Utf8(SettingsFile()).c_str(), SettingsFileOverridden() ? " (--settings)" : "");
+        std::set<std::string> known;
+        for (const auto& k : KnownSettings()) {
+            known.insert(k.key);
+            const std::string v = GetSetting(k.key);
+            printf("%-18s %s\n    %s\n", k.key, v.empty() ? "(not set)" : v.c_str(), k.what);
+        }
+        for (const auto& kv : AllSettings())
+            if (!known.count(kv.first)) printf("%-18s %s\n    (not a key this skqe knows)\n", kv.first.c_str(), kv.second.c_str());
+        return 0;
+    }
+    if (sub == "get" && argc == 4) {
+        const std::string v = GetSetting(Utf8(argv[3]));
+        if (v.empty()) return 1;
+        printf("%s\n", v.c_str());
+        return 0;
+    }
+    if (sub == "set" && argc == 5) {
+        const std::string key = Utf8(argv[3]), value = Utf8(argv[4]);
+        if (value.empty()) {
+            fprintf(stderr, "settings: an empty value: use skqe settings unset %s\n", key.c_str());
+            return 2;
+        }
+        const std::string why = ValidateSetting(key, value);
+        if (!why.empty()) {
+            fprintf(stderr, "settings: %s\n", why.c_str());
+            return 2;
+        }
+        bool known = false;
+        for (const auto& k : KnownSettings()) known = known || key == k.key;
+        if (!known) fprintf(stderr, "settings: warning: %s is not a key this skqe knows (skqe help settings)\n", key.c_str());
+        if (!SetSetting(key, value, &err)) {
+            fprintf(stderr, "settings: %s\n", err.c_str());
+            return 1;
+        }
+        printf("%s = %s\n", key.c_str(), value.c_str());
+        return 0;
+    }
+    if (sub == "unset" && argc == 4) {
+        if (!SetSetting(Utf8(argv[3]), "", &err)) {
+            fprintf(stderr, "settings: %s\n", err.c_str());
+            return 1;
+        }
+        printf("%s: not set\n", Utf8(argv[3]).c_str());
+        return 0;
+    }
+    fprintf(stderr, "usage: skqe settings [list] | get <key> | set <key> <value> | unset <key>   (skqe help settings)\n");
+    return 2;
 }
 
 }  // namespace
@@ -3442,6 +3761,26 @@ int BashTagsCommand(int argc, wchar_t** argv) {
 }
 
 int wmain(int argc, wchar_t** argv) {
+    // The command line as typed, for the stats file.
+    for (int i = 1; i < argc; ++i) {
+        const std::string a = Utf8(argv[i]);
+        gCommandLine += (i > 1 ? " " : "") + (a.find(' ') != std::string::npos || a.empty() ? "\"" + a + "\"" : a);
+    }
+    // --settings <file>, wherever it stands, for every command: another settings file. Taken out of argv here, so no
+    // command has to know it.
+    for (int i = 1; i < argc;) {
+        if (Utf8(argv[i]) != "--settings") {
+            ++i;
+            continue;
+        }
+        if (i + 1 >= argc) {
+            fprintf(stderr, "--settings needs a file\n");
+            return 2;
+        }
+        SetSettingsFileOverride(argv[i + 1]);
+        for (int j = i; j + 2 <= argc; ++j) argv[j] = argv[j + 2];  // argv[argc] is the terminating null
+        argc -= 2;
+    }
     // skqe help [cmd], skqe --help, skqe <cmd> --help
     std::string arg1 = argc > 1 ? Utf8(argv[1]) : "";
     if (arg1 == "--version" || arg1 == "version") {
@@ -3461,6 +3800,7 @@ int wmain(int argc, wchar_t** argv) {
         if (a == "--help" || a == "-h") return Help(arg1);
     }
     if (arg1 == "bash-tags" || arg1 == "--bash-tags") return BashTagsCommand(argc, argv);
+    if (arg1 == "settings") return SettingsCommand(argc, argv);
     if (arg1 == "build-db") return BuildDbCommand(argc, argv);
     if (arg1 == "db" && argc > 2 && Utf8(argv[2]) == "use") return DbUseCommand(argc, argv);
     if (arg1 == "db") return DbCommand(argc, argv);

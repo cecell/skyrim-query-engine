@@ -1601,6 +1601,8 @@ void TestSchema(const PatternCatalog& cat) {
     CHECK(mismatched == 0);
 }
 
+#include "test_snapshots.inc"
+
 int wmain(int argc, wchar_t** argv) {
     if (argc > 2 && std::wstring(argv[1]) == L"--seeds") return WriteSeeds(argv[2]);
     std::wstring patterns;
@@ -1620,6 +1622,12 @@ int wmain(int argc, wchar_t** argv) {
     if (!cat.Load(ss.str(), &err)) {
         fprintf(stderr, "cannot load patterns: %s\n", err.c_str());
         return 2;
+    }
+    // SKQE_TEST_ONLY=snapshots: just the snapshot tests (the rest takes minutes).
+    if (const char* only = getenv("SKQE_TEST_ONLY"); only && std::string(only) == "snapshots") {
+        TestSnapshots();
+        printf("%d passed, %d failed\n", g_passed, g_failed);
+        return g_failed ? 1 : 0;
     }
     const bool trace = getenv("SKQE_TEST_TRACE") != nullptr;  // which test was running when a run dies
     if (trace) setvbuf(stdout, nullptr, _IONBF, 0);
@@ -1675,6 +1683,8 @@ int wmain(int argc, wchar_t** argv) {
     TestSearch();
     if (trace) fprintf(stderr, "test: %s\n", "TestSearchFilters");
     TestSearchFilters();
+    if (trace) fprintf(stderr, "test: %s\n", "TestSnapshots");
+    TestSnapshots();
     if (!g_fixtureDir.empty()) RemoveFixture(g_fixtureDir);
     printf("%d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;
