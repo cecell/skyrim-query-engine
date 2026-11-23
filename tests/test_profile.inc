@@ -1362,6 +1362,298 @@ void TestBashedPatchPredictor() {
     CHECK(bp::ImporterOfTag("Invent.Add") == "Inventory" && bp::ImporterOfTag("Actors.Factions") == "Actors.Factions" && bp::ImporterOfTag("NoMerge").empty());
 }
 
+// ---- bashed patch predictor: list merges, spells and AI packages, FormID skip, graphics write rule, comparison states, runner order ----
+
+Bytes NpcFull(uint32_t id, std::initializer_list<std::pair<const char*, uint32_t>> ids, uint32_t acbsFlags = 0) {
+    Bytes b = Join({Sub("EDID", Str("Npc")), Sub("ACBS", AcbsOf(acbsFlags, 1))});
+    for (const auto& e : ids) b = Join({b, Sub(e.first, IdBytes(e.second))});
+    return Rec("NPC_", 0, id, b);
+}
+
+void WritePlug(const std::filesystem::path& f, std::initializer_list<const char*> masters, std::vector<std::pair<const char*, Bytes>> tops, bool esm = false) {
+    Bytes b = Tes4Of(esm || masters.size() == 0 ? 1 : 0, masters);
+    for (const auto& t : tops) b = Join({b, Top(t.first, t.second)});
+    WriteBytes(f, b);
+}
+
+std::vector<std::string> SplitCsvLine(const std::string& l) {
+    std::vector<std::string> o;
+    std::string cur;
+    bool q = false;
+    for (char c : l) {
+        if (c == '"') q = !q;
+        else if (c == ',' && !q) o.push_back(cur), cur.clear();
+        else cur += c;
+    }
+    o.push_back(cur);
+    return o;
+}
+
+void TestBashedPatchModels() {
+    namespace bp = skqe::bashpatch;
+    std::error_code ec;
+    auto dir = TestTemp() / L"bashpatch_models";
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir);
+    std::string err;
+    auto predict = [&](const std::string& csv, bp::Config cfg, bp::Predictor** keep = nullptr) {
+        auto* t = new bt::Table();
+        if (!t->Parse(csv, &err)) printf("table: %s\n", err.c_str());
+        cfg.data = dir.wstring();
+        static std::vector<std::unique_ptr<bt::Table>> tables;
+        tables.emplace_back(t);
+        auto* p = new bp::Predictor(g_catalog, *t, cfg);
+        if (!p->Run({}, &err)) printf("run: %s\n", err.c_str());
+        (void)keep;
+        return std::unique_ptr<bp::Predictor>(p);
+    };
+
+    // 1. The version 315 list merge: removal by key, a change goes to the end, an addition only while the key is absent.
+    WritePlug(dir / L"B0.esm", {}, {{"CONT", Join({ContRec(0x800, "Box", {Cnto(0x10, 1), Cnto(0x11, 1), Cnto(0x12, 1)})})}});
+    WritePlug(dir / L"S1.esp", {"B0.esm"}, {{"CONT", ContRec(0x800, "Box", {Cnto(0x11, 1), Cnto(0x12, 2), Cnto(0x13, 1)})}});
+    WritePlug(dir / L"S2.esp", {"B0.esm"}, {{"CONT", ContRec(0x800, "Box", {Cnto(0x10, 1), Cnto(0x11, 1), Cnto(0x12, 1), Cnto(0x13, 1)})}});
+    WritePlug(dir / L"W.esp", {"B0.esm"}, {{"CONT", ContRec(0x800, "Box", {Cnto(0x10, 1), Cnto(0x11, 1), Cnto(0x12, 1)})}});
+    const std::string inv = "tag,record,field,flag_bit,mode\nInvent.Add,CONT,CNTO,,entry_add\nInvent.Remove,CONT,CNTO,,entry_remove\nInvent.Change,CONT,CNTO,,entry_change\n";
+    bp::Config c1;
+    c1.loadOrder = {"B0.esm", "S1.esp", "S2.esp", "W.esp"};
+    c1.tags["S1.esp"] = {"Invent.Add", "Invent.Remove", "Invent.Change"};
+    c1.tags["S2.esp"] = {"Invent.Add"};
+    auto p1 = predict(inv, c1);
+    auto it = p1->records().find("b0.esm:000800");
+    CHECK(it != p1->records().end());
+    if (it != p1->records().end()) {
+        CHECK(it->second.fields.size() == 1 && it->second.fields[0].list);
+        const auto& v = it->second.fields[0].value;
+        // [11, 12 x2, 13]: 10 removed, 12 replaced by its changed entry at the end of the kept ones, 13 added once (S2's addition finds the key)
+        CHECK(v.size() == 3 && v[0].Items()[0].AsString() == "b0.esm:000011" && v[1].Items()[0].AsString() == "b0.esm:000012" && v[1].Items()[1].AsInt() == 2 &&
+              v[2].Items()[0].AsString() == "b0.esm:000013");
+    }
+    // The newer merge (by entry and count) adds the second 13 that S2 brings.
+    bp::Config c1d = c1;
+    c1d.mergers315 = false;
+    auto p1d = predict(inv, c1d);
+    auto itd = p1d->records().find("b0.esm:000800");
+    CHECK(itd != p1d->records().end() && itd->second.fields.size() == 1);
+
+    // 2. Actor spells and AI packages: merged by position, the order of AI packages kept.
+    WritePlug(dir / L"B1.esm", {}, {{"NPC_", Join({NpcFull(0x800, {{"SPLO", 0x20}, {"SPLO", 0x21}, {"PKID", 0x30}, {"PKID", 0x31}})})}});
+    WritePlug(dir / L"T1.esp", {"B1.esm"}, {{"NPC_", NpcFull(0x800, {{"SPLO", 0x20}, {"SPLO", 0x22}, {"PKID", 0x31}, {"PKID", 0x30}, {"PKID", 0x32}})}});
+    WritePlug(dir / L"V.esp", {"B1.esm"}, {{"NPC_", NpcFull(0x800, {{"SPLO", 0x20}, {"SPLO", 0x21}, {"PKID", 0x30}, {"PKID", 0x31}})}});
+    const std::string sp = "tag,record,field,flag_bit,mode\nActors.Spells,NPC_,SPLO,,winner\nActors.AIPackages,NPC_,PKID,,winner\n";
+    bp::Config c2;
+    c2.loadOrder = {"B1.esm", "T1.esp", "V.esp"};
+    c2.tags["T1.esp"] = {"Actors.Spells", "Actors.AIPackages"};
+    auto p2 = predict(sp, c2);
+    auto it2 = p2->records().find("b1.esm:000800");
+    CHECK(it2 != p2->records().end());
+    if (it2 != p2->records().end()) {
+        std::string spells, pkgs;
+        for (const auto& f : it2->second.fields) {
+            std::string& o = f.field == "SPLO" ? spells : pkgs;
+            for (const auto& e : f.value) o += e.AsString().substr(e.AsString().size() - 2) + " ";
+        }
+        CHECK(spells == "20 22 ");        // the source's list: its 22 replaces the master's 21
+        CHECK(pkgs == "31 30 32 ");       // positions of the source kept
+    }
+
+    // 3. The FormID skip: a FormID attribute pointing into a plugin that is not loaded skips the record for the whole importer.
+    WritePlug(dir / L"X.esp", {}, {{"MISC", MiscRec(0x800, "X", "X", 1, 1.0f)}});
+    WritePlug(dir / L"B2.esm", {}, {{"NPC_", Join({NpcFull(0x801, {{"CNAM", 0x40}, {"RNAM", 0x41}}), NpcFull(0x802, {{"CNAM", 0x40}, {"RNAM", 0x41}})})}});
+    WritePlug(dir / L"U1.esp", {"B2.esm", "X.esp"},
+              {{"NPC_", Join({NpcFull(0x801, {{"CNAM", 0x01000050}, {"RNAM", 0x43}}), NpcFull(0x802, {{"CNAM", 0x40}, {"RNAM", 0x43}})})}});
+    WritePlug(dir / L"V2.esp", {"B2.esm"},
+              {{"NPC_", Join({NpcFull(0x801, {{"CNAM", 0x40}, {"RNAM", 0x41}}), NpcFull(0x802, {{"CNAM", 0x40}, {"RNAM", 0x41}})})}});
+    const std::string fid = "tag,record,field,flag_bit,mode,fid\nNPC.Class,NPC_,CNAM,,default,1\nNPC.Race,NPC_,RNAM,,default,\n";
+    bp::Config c3;
+    c3.loadOrder = {"B2.esm", "U1.esp", "V2.esp"};  // X.esp is not loaded
+    c3.tags["U1.esp"] = {"NPC.Class", "NPC.Race"};
+    auto p3 = predict(fid, c3);
+    CHECK(p3->records().count("b2.esm:000801") == 0);  // skipped: CNAM points into X.esp
+    CHECK(p3->records().count("b2.esm:000802") == 1);  // RNAM alone is carried
+
+    // 4. Graphics: a record is written only when a field differs ignoring case.
+    WritePlug(dir / L"B3.esm", {}, {{"MISC", Join({MiscRec(0x800, "A", "Thing", 1, 1.0f), MiscRec(0x801, "B", "Thing", 1, 1.0f)})}});
+    WritePlug(dir / L"G1.esp", {"B3.esm"}, {{"MISC", Join({MiscRec(0x800, "A", "THING", 1, 1.0f), MiscRec(0x801, "B", "Other", 1, 1.0f)})}});
+    WritePlug(dir / L"G2.esp", {"B3.esm"}, {{"MISC", Join({MiscRec(0x800, "A", "Thing", 1, 1.0f), MiscRec(0x801, "B", "Thing", 1, 1.0f)})}});
+    bp::Config c4;
+    c4.loadOrder = {"B3.esm", "G1.esp", "G2.esp"};
+    c4.tags["G1.esp"] = {"Graphics"};
+    auto p4 = predict("tag,record,field,flag_bit,mode\nGraphics,MISC,FULL,,default\n", c4);
+    CHECK(p4->records().count("b3.esm:000800") == 0 && p4->records().count("b3.esm:000801") == 1);
+
+    // 5. Records only inactive plugins hold: only the list mergers write them.
+    WritePlug(dir / L"I1.esp", {}, {{"MISC", MiscRec(0x800, "N", "New", 1, 1.0f)}});
+    WritePlug(dir / L"I2.esp", {"I1.esp"}, {{"MISC", MiscRec(0x800, "N", "New", 9, 1.0f)}});
+    bp::Config c5;
+    c5.loadOrder = {};
+    c5.allOrder = {"I1.esp", "I2.esp"};
+    c5.tags["I2.esp"] = {"Stats"};
+    auto p5 = predict("tag,record,field,flag_bit,mode\nStats,MISC,DATA.value,,default\n", c5);
+    CHECK(p5->records().empty());
+
+    // 6. A source with a master that cannot be read is marked.
+    WritePlug(dir / L"M9.esp", {"Gone.esm"}, {{"MISC", MiscRec(0x00000800, "M", "M", 3, 1.0f)}});
+    bp::Config c6;
+    c6.loadOrder = {"B3.esm", "M9.esp", "G2.esp"};
+    c6.tags["M9.esp"] = {"Graphics"};
+    auto p6 = predict("tag,record,field,flag_bit,mode\nGraphics,MISC,FULL,,default\n", c6);
+    bool anyMsg = false;
+    for (const auto& m : p6->messages()) anyMsg = anyMsg || m.find("m9.esp") != std::string::npos;
+    CHECK(anyMsg);
+
+    // 7. The load order is checked.
+    bp::Config bad;
+    bad.loadOrder = {"S1.esp", "Skyrim.esm"};
+    std::string oerr;
+    CHECK(!bp::ValidateOrder(bad, &oerr) && !oerr.empty());
+    bp::Config bad2;
+    bad2.loadOrder = {"B0.esm", "S1.esp"};
+    bad2.allOrder = {"S1.esp", "B0.esm"};
+    CHECK(!bp::ValidateOrder(bad2, &oerr));
+    bp::Config good;
+    good.loadOrder = {"B0.esm", "S1.esp"};
+    good.allOrder = {"B0.esm", "X.esp", "S1.esp"};
+    CHECK(bp::ValidateOrder(good, &oerr));
+    {
+        bp::Config noSky;
+        noSky.data = dir.wstring();
+        WritePlug(dir / L"Skyrim.esm", {}, {{"MISC", MiscRec(0x800, "S", "S", 1, 1.0f)}});
+        noSky.loadOrder = {"B0.esm"};
+        CHECK(!bp::ValidateOrder(noSky, &oerr));  // the Data folder has Skyrim.esm: a game order starts with it
+        std::filesystem::remove(dir / L"Skyrim.esm");
+    }
+    // LoadOrderFromFiles: the base masters first, then the active lines, the inactive ones in allOrder after the line before them.
+    WritePlug(dir / L"Update.esm", {}, {{"MISC", MiscRec(0x800, "U", "U", 1, 1.0f)}});
+    WritePlug(dir / L"Skyrim.esm", {}, {{"MISC", MiscRec(0x800, "S", "S", 1, 1.0f)}});
+    WriteText(dir / L"plugins.txt", "*B0.esm\nOff.esp\n*S1.esp\n");
+    bp::Config lf;
+    lf.data = dir.wstring();
+    CHECK(bp::LoadOrderFromFiles((dir / L"plugins.txt").wstring(), &lf, &oerr));
+    CHECK(lf.loadOrder.size() >= 3 && lf.loadOrder[0] == "Skyrim.esm");
+    size_t ib = 0, io = 0, is = 0;
+    for (size_t i = 0; i < lf.allOrder.size(); ++i) {
+        if (lf.allOrder[i] == "B0.esm") ib = i;
+        if (lf.allOrder[i] == "Off.esp") io = i;
+        if (lf.allOrder[i] == "S1.esp") is = i;
+    }
+    CHECK(io == ib + 1 && is == io + 1 && bp::ValidateOrder(lf, &oerr));
+    std::filesystem::remove(dir / L"Skyrim.esm");
+    std::filesystem::remove(dir / L"Update.esm");
+
+    // 8. ComparePatch: every state.
+    WritePlug(dir / L"C0.esm", {},
+              {{"MISC", Join({MiscRec(0x800, "A", "A", 1, 1.0f), MiscRec(0x801, "B", "B", 1, 1.0f), MiscRec(0x802, "C", "C", 1, 1.0f), MiscRec(0x803, "D", "D", 1, 1.0f),
+                              MiscRec(0x804, "E", "E", 1, 1.0f)})},
+               {"NPC_", Join({NpcFull(0x900, {}, 0), NpcFull(0x901, {{"PKID", 0x30}, {"PKID", 0x31}})})}});
+    WritePlug(dir / L"C1.esp", {"C0.esm"},
+              {{"MISC", Join({MiscRec(0x800, "A", "A", 5, 1.0f), MiscRec(0x801, "B", "B", 5, 1.0f), MiscRec(0x802, "C", "C", 1, 1.0f), MiscRec(0x803, "D", "D", 5, 1.0f),
+                              MiscRec(0x804, "E", "E", 5, 1.0f)})},
+               {"NPC_", NpcFull(0x901, {{"PKID", 0x31}, {"PKID", 0x30}, {"PKID", 0x32}})}});
+    WritePlug(dir / L"CW.esp", {"C0.esm"},
+              {{"MISC", Join({MiscRec(0x800, "A", "A", 1, 1.0f), MiscRec(0x801, "B", "B", 1, 1.0f), MiscRec(0x802, "C", "C", 1, 1.0f), MiscRec(0x803, "D", "D", 1, 1.0f),
+                              MiscRec(0x804, "E", "E", 1, 1.0f)})},
+               {"NPC_", NpcFull(0x901, {{"PKID", 0x30}, {"PKID", 0x31}})}});
+    WritePlug(dir / L"PATCH.esp", {"C0.esm"},
+              {{"MISC", Join({MiscRec(0x800, "A", "A", 5, 1.0f), MiscRec(0x802, "C", "C", 7, 1.0f), MiscRec(0x803, "D", "D", 6, 1.0f), MiscRec(0x804, "E", "E", 1, 1.0f)})},
+               {"NPC_", Join({NpcFull(0x900, {}, 0x10), NpcFull(0x901, {{"PKID", 0x30}, {"PKID", 0x31}, {"PKID", 0x32}})})}});
+    bt::Table t8;
+    CHECK(t8.Parse("tag,record,field,flag_bit,mode\nStats,MISC,DATA.value,,default\nActors.ACBS,NPC_,ACBS.flags,3,flag_bits\nActors.AIPackages,NPC_,PKID,,winner\n", &err));
+    bp::Config c8;
+    c8.data = dir.wstring();
+    c8.loadOrder = {"C0.esm", "C1.esp", "CW.esp"};
+    c8.tags["C1.esp"] = {"Stats", "Actors.AIPackages"};
+    bp::CompareResult res;
+    auto outDir = TestTemp() / L"bashpatch_models_out";
+    std::filesystem::remove_all(outDir, ec);
+    CHECK(bp::ComparePatch(g_catalog, t8, c8, (dir / L"PATCH.esp").wstring(), outDir.wstring(), &res));
+    Bytes sl = ReadBytes(outDir / L"slots.csv");
+    std::string slText(sl.begin(), sl.end());
+    std::map<std::string, std::string> state;  // key|field -> state
+    {
+        size_t at = 0;
+        while (at < slText.size()) {
+            size_t e = slText.find('\n', at);
+            if (e == std::string::npos) e = slText.size();
+            auto c = SplitCsvLine(slText.substr(at, e - at));
+            if (c.size() > 8) state[c[0] + "|" + c[5]] = c[7];
+            at = e + 1;
+        }
+    }
+    CHECK(state["c0.esm:000800|DATA.value"] == "match");
+    CHECK(state["c0.esm:000801|DATA.value"] == "record_missing");
+    CHECK(state["c0.esm:000802|DATA.value"] == "patch_only");
+    CHECK(state["c0.esm:000803|DATA.value"] == "differs");
+    CHECK(state["c0.esm:000804|DATA.value"] == "not_in_patch");
+    CHECK(state["c0.esm:000901|PKID"] == "order_only");
+    CHECK(state["c0.esm:000900|ACBS.flags"] == "patch_only_uncovered");  // bit 5 of the flags: the rule carries bit 3 only
+    CHECK(slText.find("uncovered member") != std::string::npos);
+}
+
+// RunProfiles hands the results over in input order, a slow first plugin included, and survives a sink that throws.
+void TestRunProfilesOrder() {
+    std::error_code ec;
+    auto dir = TestTemp() / L"runprofiles";
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir);
+    std::vector<std::wstring> files;
+    Bytes big;
+    for (uint32_t i = 0; i < 3000; ++i) big = Join({big, MiscRec(0x800 + i, "Thing", "Thing", 1, 1.0f)});
+    WriteBytes(dir / L"A0.esp", Join({Tes4Of(1, {}), Top("MISC", big)}));
+    files.push_back((dir / L"A0.esp").wstring());
+    for (int i = 1; i < 12; ++i) {
+        std::wstring n = L"A" + std::to_wstring(i) + L".esp";
+        WriteBytes(dir / n, Join({Tes4Of(1, {}), Top("MISC", MiscRec(0x800, "Thing", "Thing", i, 1.0f))}));
+        files.push_back((dir / n).wstring());
+    }
+    Options o = ProfOptions(dir);
+    o.itm = false;
+    std::vector<size_t> order;
+    skqe::profile::RunProfiles(g_catalog, o, files, 4, [&](size_t i, Profile& p, bool ok, const std::string&) {
+        order.push_back(i);
+        if (!ok || p.name.empty()) order.push_back(9999);
+    });
+    CHECK(order.size() == 12);
+    for (size_t i = 0; i < order.size(); ++i) CHECK(order[i] == i);
+    std::string sinkErr;
+    size_t seen = 0;
+    skqe::profile::RunProfiles(g_catalog, o, files, 3, [&](size_t i, Profile&, bool, const std::string&) {
+        ++seen;
+        if (i == 2) throw std::runtime_error("table full");
+    }, &sinkErr);
+    CHECK(seen == 12 && sinkErr.find("table full") != std::string::npos);
+}
+
+// skqeedit profile --threads and --list: the tables do not depend on the thread count.
+void TestProfileThreadsCli() {
+    auto data = g_profDir;
+    std::error_code ec;
+    auto o1 = TestTemp() / L"profile_t1", o4 = TestTemp() / L"profile_t4";
+    std::filesystem::remove_all(o1, ec);
+    std::filesystem::remove_all(o4, ec);
+    WriteText(TestTemp() / L"profile_list.txt", (data / L"P.esp").string() + "\n" + (data / L"M2.esm").string() + "\n" + (data / L"M1.esm").string() + "\n");
+    std::string a = RunSkqeedit(L"profile --list " + Q(TestTemp() / L"profile_list.txt") + L" --data " + Q(data) + L" --no-itm --threads 1 --out " + Q(o1));
+    std::string b = RunSkqeedit(L"profile --list " + Q(TestTemp() / L"profile_list.txt") + L" --data " + Q(data) + L" --no-itm --threads 4 --out " + Q(o4));
+    CHECK(a.find("3 plugin(s) read") != std::string::npos && b.find("3 plugin(s) read") != std::string::npos);
+    for (const wchar_t* f : {L"types.csv", L"signatures.csv", L"masters.csv", L"tags.csv", L"evidence.csv"}) {
+        Bytes x = ReadBytes(o1 / f), y = ReadBytes(o4 / f);
+        CHECK(!x.empty() && x == y);
+    }
+    // plugins.csv: the last column is the time
+    auto strip = [](Bytes bt) {
+        std::string t(bt.begin(), bt.end()), out;
+        size_t at = 0;
+        while (at < t.size()) {
+            size_t e = t.find('\n', at);
+            if (e == std::string::npos) e = t.size();
+            std::string l = t.substr(at, e - at);
+            out += l.substr(0, l.rfind(',')) + "\n";
+            at = e + 1;
+        }
+        return out;
+    };
+    CHECK(strip(ReadBytes(o1 / L"plugins.csv")) == strip(ReadBytes(o4 / L"plugins.csv")));
+}
+
 void RunProfileTests() {
     TestBashTagsInputs();
     TestBashTagsCli();
@@ -1390,6 +1682,9 @@ void RunProfileTests() {
     TestLastRound();
     TestBashedPatchTable();
     TestBashedPatchPredictor();
+    TestBashedPatchModels();
+    TestRunProfilesOrder();
+    TestProfileThreadsCli();
 }
 
 }  // namespace profile_tests

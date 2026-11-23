@@ -61,7 +61,7 @@ struct FieldPrediction {
     bool list = false;
     std::string source;                 // the plugin whose value ends up there; for a list every contributing source, in order, joined by ';'
     std::vector<Value> winner, value;   // the winning copy's values of the field and the predicted ones (a list: its entries in order)
-    bool compressionOnly = false;       // flags field: the source differs from the masters only in the compression bit
+    bool incompleteSource = false;      // a source of the value has a master that could not be read: the copies it was compared with may be incomplete
 };
 
 struct RecordPrediction {
@@ -73,6 +73,15 @@ struct RecordPrediction {
 // Wrye Bash does not write some fields of a record it writes: the water height (XCLW) of an interior cell. True when a patch record
 // built from `record` (a copy of the type's decoded record) has no such field, whatever the source says.
 bool PatchOmitsField(const std::string& type, const std::string& field, const recdiff::SigMap& record);
+
+// Fills cfg->loadOrder and cfg->allOrder the way the game orders plugins (the five base masters, Skyrim.ccc beside the Data folder, then the
+// plugins.txt lines, masters first: skqe::LoadOrder); allOrder also lists the inactive lines of plugins.txt, each after the plugin that precedes
+// it in the file. cfg->data must be set. False with *error when plugins.txt cannot be read.
+bool LoadOrderFromFiles(const std::wstring& pluginsTxt, Config* cfg, std::string* error);
+
+// Whether cfg.loadOrder is a game order: allOrder (when given) lists it as a subsequence and no base master comes after another plugin; with a
+// Data folder holding Skyrim.esm the order must start with it. Run refuses an order that fails this.
+bool ValidateOrder(const Config& cfg, std::string* error);
 
 struct Stats {
     size_t sourcePlugins = 0, recordsScanned = 0, recordsWithContribution = 0, skippedUnreadable = 0;

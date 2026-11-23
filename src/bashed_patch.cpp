@@ -12,6 +12,7 @@
 #include <thread>
 #include <unordered_map>
 
+#include "db_build.h"
 #include "plugin.h"
 #include "pattern_value.h"
 
@@ -150,7 +151,6 @@ struct SlotAcc {
     int bit = 0;
     Mode mode = Mode::Default;
     std::vector<Value> value;
-    bool compOnly = false;
 };
 
 struct DeltaAcc {
@@ -454,6 +454,7 @@ struct Predictor::Impl {
     Stats stats;
     std::vector<std::string> messages;
     std::set<std::string> activeNames;
+    std::set<std::string> incomplete;  // sources with a master that could not be read
     std::vector<std::string> cand;  // the plugins a record's winning copy may come from, in order: the active ones and the importers' sources
 
     Impl(const PatternCatalog& c, const bashtags::Table& t, Config g) : cat(c), table(t), cfg(std::move(g)) {
@@ -617,6 +618,11 @@ bool Predictor::Impl::Scan(std::string* error) {
             if (cfg.excluded.count(Lower(names[i]))) continue;
             mp[i] = Get(Lower(names[i]));
         }
+        for (size_t i = 0; i < M; ++i)
+            if (!mp[i]) {
+                incomplete.insert(pn);
+                messages.push_back("source " + pn + ": master " + names[i] + " could not be read (its predictions are marked)");
+            }
         std::vector<std::vector<int>> idxIn(M, std::vector<int>(M, -1));
         for (size_t j = 0; j < M; ++j) {
             if (!mp[j]) continue;
@@ -687,14 +693,12 @@ bool Predictor::Impl::Scan(std::string* error) {
                     bashtags::Evaluate(*pl.flat, r.type, so, ctx, [&](const bashtags::Evidence& ev) {
                         if (!ev.rule) return;
                         if (ev.possible) return;
-                        const bool compOnly = false;
                         RecAcc& a = acc[key];
                         a.type = r.type;
                         SlotAcc& s = a.slots[SlotKey(ev.rule->tag, ev.rule->field, ev.rule->bit)];
                         s.importer = pl.importer, s.tag = ev.rule->tag, s.field = ev.rule->field, s.bit = ev.rule->bit, s.mode = ev.rule->mode;
                         s.source = pn;
                         s.value = bashtags::SlotValues(table, *ev.rule, so);
-                        s.compOnly = compOnly;
                         contributed = true;
                     });
                 }
@@ -881,6 +885,11 @@ void Predictor::Impl::FindWinners(const std::set<std::string>& extra) {
 }
 
 void Predictor::Impl::Build() {
+    auto SourceIncomplete = [&](const std::string& srcs) {
+        for (const auto& n : recdiff::Split(srcs, ';'))
+            if (incomplete.count(n)) return true;
+        return false;
+    };
     for (auto& e : acc) {
         const std::string& key = e.first;
         RecAcc& a = e.second;
@@ -914,7 +923,7 @@ void Predictor::Impl::Build() {
             f.importer = s.importer, f.tag = s.tag, f.field = s.field, f.bit = s.bit, f.mode = s.mode;
             f.source = s.source;
             f.winner = wv, f.value = pv;
-            f.compressionOnly = s.compOnly;
+            f.incompleteSource = SourceIncomplete(s.source);
             rp.fields.push_back(std::move(f));
         }
         {
@@ -954,6 +963,7 @@ void Predictor::Impl::Build() {
             f.importer = la.importer, f.field = la.field, f.list = true, f.mode = Mode::EntryAdd;
             f.tag = Join(std::vector<std::string>(tags.begin(), tags.end()), "+");
             f.source = Join(srcNames, ";");
+            f.incompleteSource = SourceIncomplete(f.source);
             f.winner = before, f.value = entries;
             rp.fields.push_back(std::move(f));
         }
@@ -977,6 +987,7 @@ void Predictor::Impl::Build() {
             FieldPrediction f;
             f.importer = m.importer, f.tag = m.tag, f.field = m.field, f.list = true, f.mode = Mode::Winner;
             f.source = Join(m.sources, ";");
+            f.incompleteSource = SourceIncomplete(f.source);
             f.winner = wl, f.value = merged;
             rp.fields.push_back(std::move(f));
         }
@@ -988,6 +999,7 @@ void Predictor::Impl::Build() {
                 FieldPrediction f;
                 f.importer = "Races.Spells", f.tag = a.race.hasOverride ? "R.ChangeSpells" : "R.AddSpells", f.field = "SPLO", f.list = true, f.mode = Mode::Winner;
                 f.source = Join(a.race.sources, ";");
+                f.incompleteSource = SourceIncomplete(f.source);
                 f.winner = wl, f.value = v;
                 rp.fields.push_back(std::move(f));
             }
@@ -1001,9 +1013,91 @@ void Predictor::Impl::Build() {
     }
 }
 
+bool ValidateOrder(const Config& cfg, std::string* error) {
+    static const char* kBase[] = {"skyrim.esm", "update.esm", "dawnguard.esm", "hearthfires.esm", "dragonborn.esm"};
+    auto isBase = [&](const std::string& n) {
+        for (const char* b : kBase)
+            if (n == b) return true;
+        return false;
+    };
+    std::vector<std::string> lo;
+    for (const auto& n : cfg.loadOrder) lo.push_back(Lower(n));
+    bool seenOther = false;
+    for (const auto& n : lo) {
+        if (isBase(n)) {
+            if (seenOther) {
+                *error = "the load order lists the base master " + n + " after another plugin: not a game order (use LoadOrderFromFiles)";
+                return false;
+            }
+        } else {
+            seenOther = true;
+        }
+    }
+    if (!cfg.allOrder.empty()) {
+        size_t at = 0;
+        std::set<std::string> excluded = cfg.excluded;
+        for (const auto& n : cfg.allOrder) {
+            if (at < lo.size() && Lower(n) == lo[at]) ++at;
+        }
+        if (at != lo.size()) {
+            *error = "allOrder does not list loadOrder in the same order (first missing or out of order: " + lo[at] + ")";
+            return false;
+        }
+    }
+    if (!lo.empty() && !cfg.data.empty() && lo[0] != "skyrim.esm") {
+        std::error_code ec;
+        std::wstring p = cfg.data;
+        if (!p.empty() && p.back() != L'\\' && p.back() != L'/') p += L'\\';
+        if (fs::exists(p + L"Skyrim.esm", ec)) {
+            *error = "the load order does not start with Skyrim.esm although the Data folder has it: not a game order (use LoadOrderFromFiles)";
+            return false;
+        }
+    }
+    return true;
+}
+
+bool LoadOrderFromFiles(const std::wstring& pluginsTxt, Config* cfg, std::string* error) {
+    BuildOptions bo;
+    bo.data = cfg->data;
+    bo.loadOrderFile = pluginsTxt;
+    std::string err;
+    cfg->loadOrder = LoadOrder(bo, nullptr, &err);
+    if (!err.empty()) {
+        *error = err;
+        return false;
+    }
+    std::ifstream f(pluginsTxt, std::ios::binary);
+    if (!f) {
+        *error = "cannot read plugins.txt";
+        return false;
+    }
+    cfg->allOrder = cfg->loadOrder;
+    std::set<std::string> have;
+    for (const auto& n : cfg->allOrder) have.insert(Lower(n));
+    std::string line, prev;
+    while (std::getline(f, line)) {
+        while (!line.empty() && (line.back() == '\r' || line.back() == '\n' || line.back() == ' ')) line.pop_back();
+        if (line.empty() || line[0] == '#') continue;
+        const bool active = line[0] == '*';
+        if (active) line.erase(0, 1);
+        const std::string l = Lower(line);
+        if (!active && !have.count(l)) {
+            size_t at = 0;
+            if (!prev.empty())
+                for (size_t i = 0; i < cfg->allOrder.size(); ++i)
+                    if (Lower(cfg->allOrder[i]) == prev) at = i + 1;
+            cfg->allOrder.insert(cfg->allOrder.begin() + static_cast<long>(at), line);
+            have.insert(l);
+        }
+        prev = l;
+    }
+    return true;
+}
+
 bool Predictor::Run(const std::set<std::string>& extraKeys, std::string* error) {
     const auto t0 = std::chrono::steady_clock::now();
     Impl& I = *impl_;
+    if (!ValidateOrder(I.cfg, error)) return false;
     if (!I.Scan(error)) return false;
     I.FindWinners(extraKeys);
     I.Build();
@@ -1106,6 +1200,119 @@ std::vector<Value> SortedSpells(std::vector<Value> v, const std::map<std::string
 
 }  // namespace
 
+namespace {
+
+// What the rules of one record type compare, by subrecord and member path: whole fields, single bits, list elements, one occurrence.
+struct Partials {
+    std::set<std::pair<std::string, std::string>> full;
+    std::map<std::pair<std::string, std::string>, uint64_t> bits;
+    std::map<std::pair<std::string, std::string>, std::set<size_t>> elems;
+    std::map<std::string, std::set<size_t>> occ;  // SIZE_MAX: the last occurrence
+};
+
+std::pair<std::string, std::string> SigPath(const std::string& c) {
+    const size_t e = !c.empty() && c[0] == '<' && c.find('>') != std::string::npos ? c.find('>') + 1 : 4;
+    const std::string sig = c.substr(0, std::min(e, c.size()));
+    std::string rest = c.size() > e ? c.substr(e) : std::string();
+    return {sig, rest};
+}
+
+int64_t IntOf(const std::vector<Value>& v) {
+    for (const auto& x : v) {
+        if (x.kind() == Value::Kind::List && !x.Items().empty()) return x.Items()[0].AsInt();
+        if (x.kind() == Value::Kind::Int || x.kind() == Value::Kind::Bool) return x.AsInt();
+    }
+    return 0;
+}
+
+bool UnslottedChange(const Partials& pt, const std::string& c, const SigMap& act, const SigMap& win, std::string* why) {
+    auto [sig, rest] = SigPath(c);
+    const std::string path = !rest.empty() && rest[0] == '.' ? rest.substr(1) : std::string();
+    for (const auto& f : pt.full)
+        if (f.first == sig && (f.second.empty() || path == f.second || path.rfind(f.second + ".", 0) == 0 || f.second.rfind(path + ".", 0) == 0)) return false;
+    const std::string spec = sig + (path.empty() ? "" : "." + path);
+    auto b = pt.bits.find({sig, path});
+    if (b != pt.bits.end()) {
+        const uint64_t x = static_cast<uint64_t>(IntOf(recdiff::Pick(act, spec)) ^ IntOf(recdiff::Pick(win, spec)));
+        if (x & ~b->second) {
+            char buf[64];
+            snprintf(buf, sizeof(buf), "bits 0x%llx of the flags no rule carries", static_cast<unsigned long long>(x & ~b->second));
+            *why = buf;
+            return true;
+        }
+    }
+    auto e = pt.elems.find({sig, path});
+    if (e != pt.elems.end()) {
+        const auto va = recdiff::Pick(act, spec), vw = recdiff::Pick(win, spec);
+        if (!va.empty() && !vw.empty() && va[0].kind() == Value::Kind::List && vw[0].kind() == Value::Kind::List) {
+            const auto& la = va[0].Items();
+            const auto& lw = vw[0].Items();
+            if (la.size() != lw.size()) {
+                *why = "list length";
+                return true;
+            }
+            for (size_t i = 0; i < la.size(); ++i)
+                if (!e->second.count(i) && !recdiff::SameValue(la[i], lw[i])) {
+                    *why = "element " + std::to_string(i) + " is carried by no rule";
+                    return true;
+                }
+        }
+    }
+    auto o = pt.occ.find(sig);
+    if (o != pt.occ.end() && path.empty()) {
+        auto ia = act.find(sig), iw = win.find(sig);
+        static const std::vector<Value> none;
+        const auto& oa = ia == act.end() ? none : ia->second;
+        const auto& ow = iw == win.end() ? none : iw->second;
+        if (oa.size() != ow.size()) {
+            *why = "number of occurrences";
+            return true;
+        }
+        for (size_t i = 0; i < oa.size(); ++i) {
+            bool selected = false;
+            for (size_t k : o->second) selected = selected || k == i || (k == SIZE_MAX && i + 1 == oa.size());
+            if (!selected && !recdiff::SameValue(oa[i], ow[i])) {
+                *why = "occurrence " + std::to_string(i) + " is carried by no rule";
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+Partials BuildPartials(const bashtags::Table& table, const std::string& type) {
+    Partials pt;
+    const auto* idx = table.RulesFor(type);
+    if (!idx) return pt;
+    for (size_t ri : *idx) {
+        const Rule& r = table.rules()[ri];
+        for (const auto& a : recdiff::Split(r.field, '|'))
+            for (const auto& b2 : recdiff::Split(a, ','))
+                for (const auto& p : recdiff::Split(b2, '+')) {
+                    if (p.size() < 4) continue;
+                    auto [sig, rest] = SigPath(p);
+                    if (!rest.empty() && rest[0] == '@') {
+                        size_t k = rest.compare(1, 4, "last") == 0 ? SIZE_MAX : static_cast<size_t>(std::strtoul(rest.c_str() + 1, nullptr, 10));
+                        pt.occ[sig].insert(k);
+                        continue;
+                    }
+                    std::string path = !rest.empty() && rest[0] == '.' ? rest.substr(1) : std::string();
+                    if (!path.empty() && path.back() == ']') {
+                        const size_t o = path.rfind('[');
+                        if (o != std::string::npos) {
+                            pt.elems[{sig, path.substr(0, o)}].insert(static_cast<size_t>(std::strtoul(path.c_str() + o + 1, nullptr, 10)));
+                            continue;
+                        }
+                    }
+                    if (r.mode == Mode::FlagBits) pt.bits[{sig, path}] |= 1ull << (r.bit - 1);
+                    else pt.full.insert({sig, path});
+                }
+    }
+    return pt;
+}
+
+}  // namespace
+
 bool ComparePatch(const PatternCatalog& catalog, const bashtags::Table& table, const Config& cfg, const std::wstring& patchPath, const std::wstring& outDir,
                   CompareResult* res) {
     std::string err;
@@ -1156,6 +1363,12 @@ bool ComparePatch(const PatternCatalog& catalog, const bashtags::Table& table, c
     std::map<std::string, size_t> lo;
     for (size_t i = 0; i < cfg.loadOrder.size(); ++i) lo[Lower(cfg.loadOrder[i])] = i;
 
+    std::map<std::string, Partials> partialCache;
+    auto PartialsOf = [&](const std::string& t) -> const Partials& {
+        auto it = partialCache.find(t);
+        if (it == partialCache.end()) it = partialCache.emplace(t, BuildPartials(table, t)).first;
+        return it->second;
+    };
     std::set<std::string> activeSet;
     for (const auto& n : cfg.loadOrder) activeSet.insert(Lower(n));
     std::set<std::string> all = keys;
@@ -1231,7 +1444,6 @@ bool ComparePatch(const PatternCatalog& catalog, const bashtags::Table& table, c
                 else state = "patch_only";
                 if (r.field == recdiff::kHeaderFlags32) {
                     const int64_t x = (wv.size() == 1 && av.size() == 1) ? (wv[0].AsInt() ^ av[0].AsInt()) : 0;
-                    if (pf && pf->compressionOnly) note = "source differs in the compression bit only";
                     if (ac && x != 0 && (x & ~static_cast<int64_t>(kCompressed)) == 0) note += (note.empty() ? "" : "; ") + std::string("patch differs from the winner in the compression bit only");
                 }
                 if (pf) {
@@ -1239,6 +1451,7 @@ bool ComparePatch(const PatternCatalog& catalog, const bashtags::Table& table, c
                     for (const auto& n : recdiff::Split(pf->source, ';'))
                         if (!n.empty() && !activeSet.count(n)) inactive += (inactive.empty() ? "" : ";") + n;
                     if (!inactive.empty()) note += (note.empty() ? "" : "; ") + std::string("inactive source: ") + inactive;
+                    if (pf->incompleteSource) note += (note.empty() ? "" : "; ") + std::string("source with a master that could not be read");
                 }
                 row(importer, r.tag, r.field, r.bit, state, pf ? pf->source : "", Show(wv), pf ? Show(pf->value) : "", act ? Show(av) : "", note);
             }
@@ -1284,18 +1497,29 @@ bool ComparePatch(const PatternCatalog& catalog, const bashtags::Table& table, c
                     for (const auto& n : recdiff::Split(pf->source, ';'))
                         if (!n.empty() && !activeSet.count(n)) inactive += (inactive.empty() ? "" : ";") + n;
                     if (!inactive.empty()) note = "inactive source: " + inactive;
+                    if (pf->incompleteSource) note += (note.empty() ? "" : "; ") + std::string("source with a master that could not be read");
                 }
                 row(g.importer, tag, g.field, 0, state, pf ? pf->source : "", Show(wl, 6000), pf ? Show(pv, 6000) : "", act ? Show(al, 6000) : "", note);
             }
         }
         // changes no rule covers
         if (act) {
-            for (const auto& c : recdiff::ChangedFields(*act, win))
+            const Partials& pt = PartialsOf(type);
+            for (const auto& c : recdiff::ChangedFields(*act, win)) {
                 if (!table.Covers(type, c)) {
                     const auto a = recdiff::Pick(*act, c), w = recdiff::Pick(win, c);
                     row("(none)", "", c, 0, "patch_only_uncovered", "", Show(w), "", Show(a), "");
                     patchImp.insert("(none)");
+                    continue;
                 }
+                // Covered by a rule that names another bit, element or occurrence of the field: only the rule's part is compared by the slots.
+                std::string why;
+                if (UnslottedChange(pt, c, *act, win, &why)) {
+                    const auto a = recdiff::Pick(*act, c), w = recdiff::Pick(win, c);
+                    row("(none)", "", c, 0, "patch_only_uncovered", "", Show(w), "", Show(a), "uncovered member: " + why);
+                    patchImp.insert("(none)");
+                }
+            }
         }
         recs << Csv(key) << ',' << type << ',' << Csv(edid) << ',' << inPatch << ',' << (rp != nullptr) << ',' << Csv(winPlugin) << ','
              << Csv(Join(std::vector<std::string>(predImp.begin(), predImp.end()), ";")) << ',' << Csv(Join(std::vector<std::string>(patchImp.begin(), patchImp.end()), ";")) << '\n';

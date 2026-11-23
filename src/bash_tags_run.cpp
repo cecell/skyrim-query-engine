@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -225,7 +226,7 @@ bool ReadPluginList(const std::wstring& listFile, std::vector<std::wstring>* fil
 }
 
 std::vector<std::string> RunProfiles(const PatternCatalog& catalog, const Options& opt, const std::vector<std::wstring>& files, unsigned threads,
-                                     const ProfileSink& sink) {
+                                     const ProfileSink& sink, std::string* sinkError) {
     if (files.empty()) return {};
     if (opt.itm) threads = 1;
     if (!threads) threads = std::min(16u, std::max(1u, std::thread::hardware_concurrency()));
@@ -236,10 +237,16 @@ std::vector<std::string> RunProfiles(const PatternCatalog& catalog, const Option
     std::atomic<size_t> next{0};
     size_t emitted = 0;
     std::mutex mu;
+    std::condition_variable room;
+    constexpr size_t kLookAhead = 64;
     std::set<std::string> ambiguous;
     auto work = [&]() {
         Profiler profiler(catalog, opt);
         for (size_t i; (i = next.fetch_add(1)) < files.size();) {
+            {
+                std::unique_lock<std::mutex> lock(mu);
+                room.wait(lock, [&] { return i < emitted + kLookAhead; });
+            }
             auto p = std::make_unique<Profile>();
             std::string e;
             bool good = false;
@@ -249,16 +256,24 @@ std::vector<std::string> RunProfiles(const PatternCatalog& catalog, const Option
                 good = false;
                 e = ex.what();
                 p->path = files[i];
+                p->name = Narrow(fs::path(files[i]).filename().wstring());
                 p->error = e;
             }
             std::lock_guard<std::mutex> lock(mu);
             slot[i] = std::move(p);
             ok[i] = good, errs[i] = e, done[i] = 1;
             while (emitted < files.size() && done[emitted]) {
-                sink(emitted, *slot[emitted], ok[emitted] != 0, errs[emitted]);
+                try {
+                    sink(emitted, *slot[emitted], ok[emitted] != 0, errs[emitted]);
+                } catch (const std::exception& ex) {
+                    if (sinkError && sinkError->empty()) *sinkError = Narrow(files[emitted]) + ": " + ex.what();
+                } catch (...) {
+                    if (sinkError && sinkError->empty()) *sinkError = Narrow(files[emitted]) + ": unknown error";
+                }
                 slot[emitted].reset();
                 ++emitted;
             }
+            room.notify_all();
         }
         std::lock_guard<std::mutex> lock(mu);
         for (const auto& a : profiler.TakeAmbiguous()) ambiguous.insert(a);

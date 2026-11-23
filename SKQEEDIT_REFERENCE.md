@@ -396,6 +396,8 @@ What Wrye Bash carries as one attribute is one rule (checked against a real Bash
 
 `data/bash_tags_wb315.csv` holds the rules the build the user runs (Wrye Bash 315) has that the main table, which follows the newer tag set, does not: the single tag `Actors.Factions` (the whole faction list when it differs from any master's). `Table::AppendData` adds such a file.
 
+A table loaded with `--tags` that has no `fid` column has no FormID marks: it skips a record for every FormID field except `Keywords` and `Destructible` (the older behaviour); the shipped table marks the importers' FormID attributes.
+
 `--tags-compat analyzer` loads `data/bash_tags_analyzer.csv` instead: the rules of the user's earlier analyzer, which compares every rule with the
 winning copy only, never gives EffectStats, Outfits.*, NPC.Perks.*, Relations.* and SpellStats, compares how many subrecord flags are set for the two
 record flag tags (ACBS flags, CELL DATA flags), treats BODT and BOD2 as two fields, and with `--bash-tags-csv` leaves out a tag that is a substring of an
@@ -432,7 +434,7 @@ a plugin that is not loaded skips the record for the importer (only the importer
 inactive sources hold it, the plugin that defines it (the list mergers copy their sources' own records; the other importers write only records an active plugin holds). Lists: inventory, perks, relations and
 outfits as deltas against the effective master list (Wrye Bash 315: by entry key, a change moves to the end, an addition only when the key is absent; `--mergers dev`: by entry and count), actor spells and AI
 packages merged by position, race spells (`R.AddSpells` against the first master, `R.ChangeSpells` whole). Graphics writes a record only when a field differs ignoring case and, for a model, its path alone.
-Leveled lists (`Delev`, `Relev`) are not predicted. Wrye Bash writes no `XCLW` for an interior cell: `PatchOmitsField` says so, and the comparison treats the winner's water height of an interior cell as absent. Wrye Bash keeps some lists sorted (inventory, factions, relations, perks, outfits, race spells): their order is no difference. It writes text without trailing white
+`Predictor::Run` refuses an order that is not a game order (`ValidateOrder`); `LoadOrderFromFiles` builds `loadOrder` and `allOrder` from plugins.txt. The comparison reports a change inside a covered field that no rule carries (another flag bit, list element or occurrence) as `patch_only_uncovered` with the note "uncovered member". Leveled lists (`Delev`, `Relev`) are not predicted. Wrye Bash writes no `XCLW` for an interior cell: `PatchOmitsField` says so, and the comparison treats the winner's water height of an interior cell as absent. Wrye Bash keeps some lists sorted (inventory, factions, relations, perks, outfits, race spells): their order is no difference. It writes text without trailing white
 space, no hash subrecords (`MODT`, `MO2T`-`MO5T`), regenerates counts (`KSIZ`, `COCT`, `SPCT`, `PRKZ`) and does not write an interior cell's water height.
 
 ## Error codes (the common ones)

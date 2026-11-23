@@ -48,9 +48,12 @@ using ProfileSink = std::function<void(size_t index, Profile& profile, bool ok, 
 
 // Profiles `files` with one Profiler per thread (threads 0: one per core, at most 16; always 1 when opt.itm, which uses a process-wide masters
 // folder) and hands the results to `sink` in input order. Returns the masters found as two different files ("name: a (used) and b differ").
-// Both RunBashTags and `skqeedit profile` go through it.
+// Both RunBashTags and `skqeedit profile` go through it. Finished profiles wait for the ones before them: at most 64 more than the first
+// unfinished file are started, so a slow early plugin never holds thousands of profiles in memory. Every worker's Profiler keeps its own master
+// cache (24 plugin indexes): with 16 threads that is 16 copies of Skyrim.esm's index. An exception thrown by the sink is caught: the first
+// one's text goes to *sinkError (when given), the remaining files are still profiled and handed over.
 std::vector<std::string> RunProfiles(const PatternCatalog& catalog, const Options& opt, const std::vector<std::wstring>& files, unsigned threads,
-                                     const ProfileSink& sink);
+                                     const ProfileSink& sink, std::string* sinkError = nullptr);
 
 // The plugin paths of a list file: one per line (a UTF-8 BOM and CR LF dropped, blank lines skipped); nothing is checked or de-duplicated.
 bool ReadPluginList(const std::wstring& listFile, std::vector<std::wstring>* files, std::string* error);

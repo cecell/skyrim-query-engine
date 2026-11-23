@@ -91,12 +91,12 @@ int CmdProfile(const std::vector<std::wstring>& args) {
         else if (a == L"--itm-masters" && more) itmMasters = args[++i];
         else if (a == L"--ccc" && more) ccc = args[++i];
         else if (a == L"--evidence" && more) opt.evidencePerTag = static_cast<size_t>(_wtoi(args[++i].c_str()));
+        else if (a == L"--threads" && more) threads = static_cast<unsigned>(_wtoi(args[++i].c_str()));
         else if (a == L"--list" && more) {
-            std::ifstream f(args[++i]);
-            std::string line;
-            while (std::getline(f, line)) {
-                while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
-                if (!line.empty()) files.push_back(Widen(line));
+            std::string lerr;
+            if (!skqe::profile::ReadPluginList(args[++i], &files, &lerr)) {
+                fprintf(stderr, "profile: %s\n", lerr.c_str());
+                return 2;
             }
         } else if (a == L"--shard" && more) {
             const std::wstring v = args[++i];
