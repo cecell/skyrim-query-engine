@@ -328,7 +328,7 @@ counting only the records the plugin holds itself:
 
 ## Mod profile and bash tags: `profile`
 
-`skqeedit profile <plugin|folder>... [--list file] [--data <folder>]... [--load-order plugins.txt] [--json | --csv] [--out <folder>] [--bash-tags-csv <file>] [--shard i/n] [--threads N] [--tag-lists ordered|unordered] [--tags-compat analyzer] [--base-copy winning|defining] [--include-bethesda] [--no-itm] [--no-tags] [--tags <csv>] [--itm-masters <folder>] [--evidence N] [--ccc <Skyrim.ccc>]`
+`skqeedit profile <plugin|folder>... [--list file] [--data <folder>]... [--load-order plugins.txt] [--json | --csv] [--out <folder>] [--bash-tags-csv <file>] [--shard i/n] [--threads N] [--tag-lists ordered|unordered] [--tags-compat analyzer] [--base-copy winning|defining] [--include-bethesda] [--pending-mb N] [--no-itm] [--no-tags] [--tags <csv>] [--itm-masters <folder>] [--evidence N] [--ccc <Skyrim.ccc>]`
 is read only (it never writes a plugin or a Data folder). Per plugin it answers, from the records:
 
 1. New records (a FormID that names the plugin itself) against overrides, per record type; how many new records are placed references
@@ -364,10 +364,9 @@ The plugins are profiled by one `Profiler` per thread (`--threads N`, default on
 Speed. The workers share one master cache (`src/master_cache.h`): each master is opened and indexed once, every thread reads the same immutable plugin, and
 the cache is bounded by an estimate (`Options::masterCacheBytes`, 3 GiB; the least recently used master nobody holds goes first; a file that cannot be opened is not
 remembered, one that opens but is no readable plugin is; the key is the path, so a cache kept across runs does not notice a master changing on disk). The biggest files (by size on disk) are
-started first so the long plugins do not end the run, while the sink still gets the results in input order: at 256 finished profiles waiting for an earlier
-one (`Options::maxPendingProfiles`) the workers start only the lowest-numbered file not yet started, and only within 64 files (`Options::pendingLookahead`) of the one the sink
-needs next, otherwise they wait for it (it is running, so the wait ends): at most 256 + 64 + threads profiles are ever held (`RunStats::maxPending`) and no worker waits
-for a file nobody is running. The executables allocate with mimalloc (CMake option `SKQE_MIMALLOC`, AUTO by default: on when it can be fetched, off with a
+started first so the long plugins do not end the run, while the sink still gets the results in input order: the finished profiles waiting for an earlier
+one are bounded by their estimated bytes (`Options::maxPendingBytes`, 1.5 GiB of `EstimateBytes`; `RunStats::maxPendingBytes` reports the most held): at the bound the workers start only the
+file the sink needs next (when it is not started), else they wait for it (it is running, so the wait ends); no worker waits for a file nobody is running. The executables allocate with mimalloc (CMake option `SKQE_MIMALLOC`, AUTO by default: on when it can be fetched, off with a
 warning when not; ON fails the configure instead; OFF is the system allocator; it replaces `operator new` / `delete` only, static, no CRT DLL; OFF gives the
 system allocator and the same results).
 
@@ -380,8 +379,8 @@ Skipped plugins. Three kinds of plugin are not scanned as subjects (`src/plugin_
   way Wrye Bash finds it (`{{ *BASH *:([^}]+)}}`, any case; the first match counts; an empty body is no block; a block may start inside a run of braces; the text is
   split at commas, each name stripped of blanks) and its names are put through what Wrye Bash does with them: the removed tags (Merge, ScriptContents) are dropped,
   old names are replaced by their successors (`Invent` by `Invent.Add` and `Invent.Remove`, `Factions` and `Actors.Factions` by `Actors.Factions.Add/Change/Remove`,
-  `Relations`, `InventOnly`, `NpcFaces`, `Derel`, ... the table in `src/plugin_skip.cpp`), and then only the names the game knows (the tag table plus Deactivate, Filter, IIM,
-  MustBeActiveIfImported, NoMerge) stay: others, a successor the game has no tag for, and lower-case variants are dropped. There is no removal prefix in a description
+  `Relations`, `InventOnly`, `NpcFaces`, `Derel`, ... the table in `src/plugin_skip.cpp`), and then only the names Wrye Bash knows for Skyrim SE stay (`data/wrye_bash_sse_tags.txt`: its 74 tags, whatever bash tag table the run uses; IIM is
+  Oblivion's, so it is dropped): others, a successor that is not an SSE tag, and lower-case variants are dropped. There is no removal prefix in a description
   (a leading minus belongs to the BashTags files). A block with nothing left, such as `{{BASH: }}`, is the author saying "no tags".
 A skipped plugin has no row in the `--bash-tags-csv` / `skqe bash-tags` file, except a described one, whose row is the author's tags as resolved above (in the order written, a replaced name expanded in place). In `--out` the plugins table
 has a row for every plugin with the columns `skipped` (the reason: `bethesda plugin`, `bashed patch`, `tags in description`) and `tag_source` (`description`
