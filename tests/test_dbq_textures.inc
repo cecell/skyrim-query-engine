@@ -73,6 +73,7 @@ inline void Run() {
 
     dbq::Engine e;
     CHECK(e.LoadFamilies(&err));
+    CHECK(dbqfields::DropCompatViews(o.out) > 600);  // the questions read the physical tables only
     CHECK(e.Open({o.out, a.out}, &err));
     auto ask = [&](const std::string& q) { return e.Ask(q, nullptr, 0, 0); };
 

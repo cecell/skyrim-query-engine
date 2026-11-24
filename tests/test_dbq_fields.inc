@@ -170,6 +170,31 @@ inline std::string Cell1(const Answer& a, const char* otherPart, size_t col) {
     return "<none>";
 }
 
+// Drops the schema-19 compatibility views (the natural names of the type and child tables, and form_refs) from a
+// plugin database, so a question that still reads one fails instead of answering. The physical t_<name> tables and
+// the derived views stay. Returns how many it dropped.
+inline int DropCompatViews(const std::wstring& path) {
+    sqlite3* h = nullptr;
+    int dropped = 0;
+    CHECK(sqlite3_open16(path.c_str(), &h) == SQLITE_OK);
+    std::vector<std::string> names = {"form_refs"};
+    sqlite3_stmt* st = nullptr;
+    sqlite3_prepare_v2(h, "SELECT table_name FROM st_tables WHERE kind IN ('type','child') AND data_table <> table_name", -1, &st, nullptr);
+    while (st && sqlite3_step(st) == SQLITE_ROW) names.push_back(reinterpret_cast<const char*>(sqlite3_column_text(st, 0)));
+    sqlite3_finalize(st);
+    for (const auto& n : names) {
+        const std::string sql = "DROP VIEW IF EXISTS \"" + n + "\"";
+        CHECK(sqlite3_exec(h, sql.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK);
+        ++dropped;
+    }
+    // none is left (a table of that name would be a layout change)
+    sqlite3_prepare_v2(h, "SELECT count(*) FROM sqlite_master WHERE name IN ('form_refs','weap','npc_','tes4','weap_kwda')", -1, &st, nullptr);
+    CHECK(st && sqlite3_step(st) == SQLITE_ROW && sqlite3_column_int(st, 0) == 0);
+    sqlite3_finalize(st);
+    sqlite3_close(h);
+    return dropped;
+}
+
 inline void Run() {
     auto dir = std::filesystem::temp_directory_path() / ("skqe_tests_dbqf_" + std::to_string(GetCurrentProcessId()));
     std::error_code ec;
@@ -281,6 +306,28 @@ inline void Run() {
     // dbq's own state (taught words, history) goes to the temp folder, never the user's
     SetEnvironmentVariableW(L"SKQE_DBQ_STATE", (dir / "state").c_str());
     SetEnvironmentVariableW(L"LOCALAPPDATA", (dir / "state").c_str());
+
+    // A plugin database of another schema is refused with a pointer to build-db.
+    {
+        const std::wstring old = (dir / "old.db").wstring();
+        std::filesystem::copy_file(o.out, old, std::filesystem::copy_options::overwrite_existing, ec);
+        sqlite3* h = nullptr;
+        CHECK(sqlite3_open16(old.c_str(), &h) == SQLITE_OK);
+        CHECK(sqlite3_exec(h, "UPDATE skqe_meta SET value = '18' WHERE key = 'schema_version'", nullptr, nullptr, nullptr) == SQLITE_OK);
+        sqlite3_close(h);
+        dbq::Engine oe;
+        std::string oerr;
+        CHECK(oe.LoadFamilies(&oerr));
+        CHECK(!oe.Open({old}, &oerr));
+        CHECK(oerr.find("was built by an older skqe (schema 18); rebuild it with skqe build-db") != std::string::npos);
+    }
+    // Every question below reads the physical tables: the compatibility views are gone from this copy.
+    {
+        const std::wstring noViews = (dir / "noviews.db").wstring();
+        std::filesystem::copy_file(o.out, noViews, std::filesystem::copy_options::overwrite_existing, ec);
+        CHECK(DropCompatViews(noViews) > 600);
+        o.out = noViews;
+    }
 
     dbq::Engine e;
     CHECK(e.LoadFamilies(&err));
