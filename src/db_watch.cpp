@@ -136,7 +136,8 @@ bool WatchedDbFor(const std::wstring& db, WatchedDb* out, std::string* error) {
     std::vector<std::string> rootPaths;
     if (!plugins) query("SELECT path FROM roots", &rootPaths);
     const std::string staging = plugins ? std::string() : meta("staging_root");
-    const bool mo2 = !plugins && !meta("mo2_instance").empty();
+    const std::wstring mo2Instance = NoSlash(Widen(meta("mo2_instance")));
+    const bool mo2 = !mo2Instance.empty();
     sqlite3_close(d);
     if (data.empty()) {
         *error = Utf8(db) + " records no Data folder";
@@ -168,8 +169,22 @@ bool WatchedDbFor(const std::wstring& db, WatchedDb* out, std::string* error) {
         WatchFolder lf;
         lf.dir = Parent(lo);
         lf.recursive = false;
-        if (!mo2) lf.onlyFiles.push_back(LowerW(FileName(lo)));
+        if (!mo2) {
+            lf.onlyFiles.push_back(LowerW(FileName(lo)));
+        } else if (plugins) {  // an MO2 plugin database: the profile's load order and mod list
+            lf.onlyFiles.push_back(LowerW(FileName(lo)));
+            lf.onlyFiles.push_back(L"modlist.txt");
+        }
         add(lf);
+    }
+    if (plugins && mo2) {  // the plugins of the virtual Data live in the mod folders and Overwrite
+        for (const wchar_t* sub : {L"\\mods", L"\\overwrite"}) {
+            WatchFolder m;
+            m.dir = mo2Instance + sub;
+            m.recursive = true;
+            m.pluginInputsOnly = true;
+            add(m);
+        }
     }
     WatchFolder game;  // Skyrim.ccc beside the game: Creation Club load order
     game.dir = Parent(data);

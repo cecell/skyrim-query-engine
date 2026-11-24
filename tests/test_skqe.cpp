@@ -1186,6 +1186,95 @@ void TestBuildDbMo2(const std::wstring& patterns) {
     sqlite3_close(db);
 }
 
+// db sync on a build-db --mo2 database: the plugins that live in MO2 mod folders stay (the database records its
+// MO2 source), a new mod plugin is picked up, the result equals a fresh MO2 build, and a vanished instance is an error.
+void TestSyncMo2(const std::wstring& patterns) {
+    const std::wstring root = FixtureDir() + L"mo2sync\\";
+    RemoveFixture(root);
+    const std::wstring data = root + L"Data\\", inst = root + L"instance\\", prof = inst + L"profiles\\Default\\";
+    auto plugin = [](const char* edid) {
+        Bytes b = Header({});
+        b.add(Group("WEAP", 0, Weapon(0x800, edid, 5)));
+        return std::string(b.b.begin(), b.b.end());
+    };
+    WriteFile(inst + L"ModOrganizer.ini", "[General]\r\ngameName=Skyrim Special Edition\r\n");
+    WriteFile(prof + L"modlist.txt", "# order\r\n+ModY\r\n+ModX\r\n-ModZ\r\n");
+    WriteFile(prof + L"plugins.txt", "*A.esp\r\n*X.esp\r\n*O.esp\r\n");
+    WriteFile(data + L"A.esp", plugin("FromData"));
+    WriteFile(inst + L"mods\\ModX\\X.esp", plugin("XFromModX"));
+    WriteFile(inst + L"mods\\ModY\\Y.esp", plugin("FromModY"));
+    WriteFile(inst + L"overwrite\\O.esp", plugin("FromOverwrite"));
+
+    auto mo2Options = [&](const std::wstring& out) {
+        BuildOptions o;
+        o.out = out;
+        o.data = data;
+        o.patterns = patterns;
+        o.quiet = true;
+        o.threads = 2;
+        std::wstring txt;
+        std::string err;
+        const bool ok = Mo2VirtualPlugins(data, inst, L"Default", &o.present, &txt, &err);
+        if (!ok) fprintf(stderr, "sync mo2 fixture: %s\n", err.c_str());
+        CHECK(ok);
+        o.loadOrderFile = txt;
+        o.dataSource = "MO2 " + Utf8(inst) + ", profile Default";
+        o.mo2Instance = inst;
+        o.mo2Profile = L"Default";
+        return o;
+    };
+    BuildOptions b = mo2Options(root + L"mo2.db");
+    std::string err;
+    CHECK(BuildDb(b, &err) == 0);
+
+    auto value = [&](const std::wstring& dbPath, const char* sql) {
+        sqlite3* d = nullptr;
+        sqlite3_open16(dbPath.c_str(), &d);
+        const std::string v = Query(d, sql);
+        sqlite3_close(d);
+        return v;
+    };
+    const char* kLoaded = "SELECT count(*) FROM plugins WHERE load_order >= 0";
+    CHECK(value(b.out, kLoaded) == "3");
+
+    SyncOptions so;
+    so.db = b.out;
+    so.patterns = patterns;
+    so.threads = 2;
+    so.quiet = true;
+    SyncResult r;
+    CHECK(SyncDb(so, &err, &r) == 0);
+    if (r.action != "up to date") fprintf(stderr, "sync mo2 no change: action '%s' (%s)\n", r.action.c_str(), r.reason.c_str());
+    CHECK(r.action == "up to date");
+    CHECK(r.removed == 0);
+    CHECK(value(b.out, kLoaded) == "3");
+    CHECK(value(b.out, "SELECT f.edid FROM forms f JOIN plugins p USING(plugin_no) WHERE p.name = 'X.esp'") == "XFromModX");
+    CHECK(value(b.out, "SELECT value FROM skqe_meta WHERE key = 'data_source'").find("MO2") == 0);
+
+    // A new plugin in an enabled mod folder, listed in the profile's plugins.txt, is picked up.
+    WriteFile(inst + L"mods\\ModY\\N.esp", plugin("NewInMod"));
+    WriteFile(prof + L"plugins.txt", "*A.esp\r\n*X.esp\r\n*O.esp\r\n*N.esp\r\n");
+    r = SyncResult();
+    CHECK(SyncDb(so, &err, &r) == 0);
+    if (r.action != "synced") fprintf(stderr, "sync mo2 new plugin: action '%s' (%s)\n", r.action.c_str(), r.reason.c_str());
+    CHECK(r.action == "synced" && r.added == 1 && r.removed == 0);
+    CHECK(value(b.out, kLoaded) == "4");
+    BuildOptions fresh = mo2Options(root + L"fresh.db");
+    CHECK(BuildDb(fresh, &err) == 0);
+    std::string report;
+    const bool same = CompareDbs(b.out, fresh.out, &report, 2);
+    if (!same) fprintf(stderr, "sync mo2: synced and fresh differ:\n%s", report.c_str());
+    CHECK(same);
+
+    // The instance is gone: an error, never a quiet fall back to the Data folder.
+    MoveFileW((root + L"instance").c_str(), (root + L"instance_away").c_str());
+    err.clear();
+    CHECK(SyncDb(so, &err, &r) != 0);
+    CHECK(err.find("MO2") != std::string::npos);
+    CHECK(value(b.out, kLoaded) == "4");
+    MoveFileW((root + L"instance_away").c_str(), (root + L"instance").c_str());
+}
+
 }  // namespace
 
 // Writes valid hand-built inputs as fuzzing seeds (CI cannot ship real
@@ -1813,6 +1902,13 @@ int wmain(int argc, wchar_t** argv) {
         printf("%d passed, %d failed\n", g_passed, g_failed);
         return g_failed ? 1 : 0;
     }
+    // SKQE_TEST_ONLY=mo2: just the MO2 database tests.
+    if (const char* only = getenv("SKQE_TEST_ONLY"); only && std::string(only) == "mo2") {
+        TestBuildDbMo2(patterns);
+        TestSyncMo2(patterns);
+        printf("%d passed, %d failed\n", g_passed, g_failed);
+        return g_failed ? 1 : 0;
+    }
     const bool trace = getenv("SKQE_TEST_TRACE") != nullptr;  // which test was running when a run dies
     if (trace) setvbuf(stdout, nullptr, _IONBF, 0);
     if (trace) fprintf(stderr, "test: %s\n", "TestTextDecoding");
@@ -1868,6 +1964,8 @@ int wmain(int argc, wchar_t** argv) {
     TestEarlyDb(patterns);
     if (trace) fprintf(stderr, "test: %s\n", "TestBuildDbMo2");
     TestBuildDbMo2(patterns);
+    if (trace) fprintf(stderr, "test: %s\n", "TestSyncMo2");
+    TestSyncMo2(patterns);
     if (trace) fprintf(stderr, "test: %s\n", "TestFindStaging");
     TestFindStaging();
     if (trace) fprintf(stderr, "test: %s\n", "TestSearch");

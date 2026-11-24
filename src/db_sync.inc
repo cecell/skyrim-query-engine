@@ -266,7 +266,7 @@ int SyncDb(const SyncOptions& opt, std::string* error, SyncResult* result) {
     BuildOptions bo;  // for the fresh build when sync can't do it, and for resolving the load order
     std::set<std::string> built;  // skqe_modules
     std::string why;              // non-empty: build fresh instead
-    std::string language, dataDir, source, inputsHash;
+    std::string language, dataDir, source, inputsHash, pluginsList, mo2Instance, mo2Profile, dataSource;
     PatternCatalog catalog;
     Schema schema;
     {
@@ -285,6 +285,10 @@ int SyncDb(const SyncOptions& opt, std::string* error, SyncResult* result) {
         if (language.empty()) language = "english";
         dataDir = MetaValue(db, "data_dir");
         source = MetaValue(db, "load_order_source");
+        pluginsList = MetaValue(db, "plugins_list");
+        mo2Instance = MetaValue(db, "mo2_instance");
+        mo2Profile = MetaValue(db, "mo2_profile");
+        dataSource = MetaValue(db, "data_source");
         inputsHash = MetaValue(db, "inputs_hash");
         // An early database (build-db --early) belongs to the build still writing it.
         const std::string state = MetaValue(db, "build_state");
@@ -319,14 +323,40 @@ int SyncDb(const SyncOptions& opt, std::string* error, SyncResult* result) {
     } else if (!opt.loadOrderFile.empty()) {
         bo.loadOrderFile = opt.loadOrderFile;
     } else if (source == "--plugins") {
-        *error = "the database was built from --plugins: give --plugins or --load-order";
-        return 2;
+        if (pluginsList.empty()) {  // a database from before the list was recorded
+            *error = "the database was built from --plugins: give --plugins or --load-order";
+            return 2;
+        }
+        for (size_t p = 0; p <= pluginsList.size();) {
+            const size_t c = std::min(pluginsList.find(',', p), pluginsList.size());
+            if (c > p) bo.plugins.push_back(pluginsList.substr(p, c - p));
+            p = c + 1;
+        }
     } else if (source != "every plugin in data_dir") {
         bo.loadOrderFile = Widen(source);
     }
     if (bo.data.empty()) {
         *error = "the database records no Data folder: give --data";
         return 2;
+    }
+    // A database built from an MO2 setup (build-db --mo2): its plugins are the profile's virtual Data, not the Data folder's
+    // alone. The load order stays what was recorded (the profile's plugins.txt) unless --load-order or --plugins gave another.
+    if (!mo2Instance.empty()) {
+        const DWORD attr = GetFileAttributesW(Widen(mo2Instance).c_str());
+        if (attr == INVALID_FILE_ATTRIBUTES || !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
+            *error = "the database was built from the MO2 instance " + mo2Instance + " (profile " + mo2Profile +
+                     "), which no longer exists; restore it or rebuild the database";
+            return 2;
+        }
+        std::wstring ignoredTxt;
+        std::string mo2Err;
+        if (!Mo2VirtualPlugins(bo.data, Widen(mo2Instance), Widen(mo2Profile), &bo.present, &ignoredTxt, &mo2Err)) {
+            *error = "the database was built from the MO2 instance " + mo2Instance + " (profile " + mo2Profile + "): " + mo2Err;
+            return 2;
+        }
+        bo.mo2Instance = Widen(mo2Instance);
+        bo.mo2Profile = Widen(mo2Profile);
+        bo.dataSource = dataSource;
     }
     if (built.count("rebuild")) {
         bo.modules.push_back("rebuild");
@@ -855,6 +885,8 @@ int SyncDb(const SyncOptions& opt, std::string* error, SyncResult* result) {
         meta.Text(1, "load_order_source")
             .Text(2, !bo.plugins.empty() ? "--plugins" : !bo.loadOrderFile.empty() ? Utf8(bo.loadOrderFile) : "every plugin in data_dir")
             .Run();
+        if (!bo.plugins.empty()) meta.Text(1, "plugins_list").Text(2, JoinList(bo.plugins)).Run();
+        else if (!db.Exec("DELETE FROM skqe_meta WHERE key = 'plugins_list';", error)) return fail();
         meta.Text(1, "plugins_failed").Text(2, std::to_string(QueryInt(db, "SELECT count(*) FROM plugins WHERE load_error IS NOT NULL", 0))).Run();
         std::string ignored;
         Stmt v{db.Prepare("UPDATE skqe_version SET last_edited_by = ?, last_edited_at = ?", &ignored)};

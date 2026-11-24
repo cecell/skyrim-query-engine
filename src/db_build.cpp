@@ -25,6 +25,7 @@
 
 #include "pattern_value.h"
 #include "db_schema.h"
+#include "asset_build.h"
 #include "asset_readers.h"
 #include "db_util.h"
 #include "itm.h"
@@ -92,6 +93,19 @@ std::string Utf8(const std::wstring& w) {
     std::string s(n, '\0');
     WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), s.data(), n, nullptr, nullptr);
     return s;
+}
+
+// An absolute form of a folder given on the command line (a relative MO2 instance stays valid for a later sync).
+std::wstring FullPathOf(const std::wstring& p) {
+    wchar_t buf[MAX_PATH * 4];
+    const DWORD n = GetFullPathNameW(p.c_str(), static_cast<DWORD>(sizeof(buf) / sizeof(buf[0])), buf, nullptr);
+    return n > 0 && n < sizeof(buf) / sizeof(buf[0]) ? std::wstring(buf, n) : p;
+}
+
+std::string JoinList(const std::vector<std::string>& v) {
+    std::string out;
+    for (const auto& s : v) out += (out.empty() ? "" : ",") + s;
+    return out;
 }
 
 std::wstring WithSlash(std::wstring d) {
@@ -3075,6 +3089,12 @@ int BuildDb(const BuildOptions& opt, std::string* error) {
         putMeta("load_order_source", !opt.plugins.empty()       ? "--plugins"
                                      : !opt.loadOrderFile.empty() ? Utf8(opt.loadOrderFile)
                                                                   : "every plugin in data_dir");
+        // What db sync needs to resolve the same plugins again: an explicit list, an MO2 virtual Data.
+        if (!opt.plugins.empty()) putMeta("plugins_list", JoinList(opt.plugins));
+        if (!opt.mo2Instance.empty()) {
+            putMeta("mo2_instance", Utf8(FullPathOf(opt.mo2Instance)));
+            putMeta("mo2_profile", Utf8(opt.mo2Profile));
+        }
         putMeta("language", opt.language);
         putMeta("inputs_hash", InputsHash(inputsHash));
         putMeta("key_scheme", "form_key = owner plugin_no * 16777216 + object id (12-bit when the owner is light)");

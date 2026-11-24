@@ -27,6 +27,9 @@ struct BuildOptions {
     // (asset_build.h). Replaces the listing of `data`; plugins are read from these files.
     std::vector<std::pair<std::string, std::wstring>> present;
     std::string dataSource;            // for skqe_meta.data_source, e.g. "MO2 <instance>, profile <p>"
+    // The MO2 instance and profile `present` came from. Recorded in skqe_meta (mo2_instance, mo2_profile) so that
+    // db sync can rebuild the virtual Data; empty for a database not built from an MO2 setup.
+    std::wstring mo2Instance, mo2Profile;
     std::wstring patterns;             // the pattern catalog (patterns.json); empty = src/data_files.h's places
     std::vector<std::string> modules;  // optional modules (and off-by-default extras) to build too (--with)
     std::vector<std::string> skip;     // default extras not to build (--skip), e.g. fts_names

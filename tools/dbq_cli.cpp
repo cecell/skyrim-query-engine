@@ -1049,7 +1049,11 @@ int DbBuildCommand(int argc, wchar_t** argv) {
         o.data = in.data;
         o.present = in.present;
         o.loadOrderFile = in.loadOrder;
-        if (!in.mo2.empty()) o.dataSource = "MO2 " + U8(in.mo2) + ", profile " + U8(in.profile);
+        if (!in.mo2.empty()) {
+            o.dataSource = "MO2 " + U8(in.mo2) + ", profile " + U8(in.profile);
+            o.mo2Instance = in.mo2;
+            o.mo2Profile = in.profile;
+        }
         o.threads = threads;
         if (skqe::BuildDb(o, &err) != 0) {
             fprintf(stderr, "db build: %s\n", err.c_str());
