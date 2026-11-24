@@ -840,7 +840,12 @@ void DecodePlugin(const PluginInfo& info, const std::vector<PluginInfo>& all,
 
     for (size_t i = 1; i < recs.size(); ++i) {
         const Record& r = recs[i];
+        // A stray TES4 record past index 0 (malformed plugin) keeps its forms row (below) but no field rows: the
+        // header tables are keyed by plugin_no, so its rows would hold its forms.id, which db sync's cleanup
+        // (header tables deleted by plugin_no) never removes and a re-decode would hit as a PRIMARY KEY conflict.
+        const bool strayHeader = r.type == "TES4";
         if (!core) {  // module subrecords only
+            if (strayHeader) continue;
             if (r.flags & 0x20) continue;  // deleted: no fields
             decodeFields(r, keyOf(r.formId), FormRowId(info.no, static_cast<int64_t>(i)));
             flush();
@@ -866,7 +871,7 @@ void DecodePlugin(const PluginInfo& info, const std::vector<PluginInfo>& all,
         }
         const int64_t key = row.key, id = row.id;
         batch.forms.push_back(std::move(row));
-        decodeFields(r, key, id);
+        if (!strayHeader) decodeFields(r, key, id);
         if (rebuild) addNode(recNodeSeq[i], plugin->nodes()[recNodeSeq[i]], key);
         flush();
     }
@@ -1199,7 +1204,7 @@ std::string FieldRowsSql(const TableDef& t, const std::string& column, const std
                (partial ? " AND t.plugin_no IN (SELECT plugin_no FROM temp.sync_dec)" : "");
     if (partial)
         return "SELECT f.form_key, f.plugin_no, " + cols + " FROM forms f CROSS JOIN " + phys + " t ON t." + t.KeyColumn() +
-               " = f.id WHERE " + cond + " AND f.plugin_no IN (SELECT plugin_no FROM temp.sync_dec)";
+               " = f.id WHERE " + cond + " AND f.plugin_no IN (SELECT plugin_no FROM temp.sync_dec) AND f.type = '" + t.rt + "'";
     return "SELECT f.form_key, f.plugin_no, " + cols + " FROM " + phys + " t CROSS JOIN forms f ON f.id = t." + t.KeyColumn() +
            " WHERE " + cond;
 }
