@@ -717,12 +717,12 @@ private:
     void openSql() {
         if (m_result.sql.empty() || !m_host.invoke) return;
         const std::string sql = m_result.sql;
-        const bool both = m_open.assetSchema > 0 && sql.find("a.") != std::string::npos;
+        const bool both = m_open.assetSchema > 0 && skqe::panel::UsesAssetsDb(sql);
         QJsonObject o;
         o.insert(QStringLiteral("db"), both ? QStringLiteral("both") : QStringLiteral("plugins"));
         o.insert(QStringLiteral("sql"), U(sql));
         o.insert(QStringLiteral("title"), U(m_result.interpreted.empty() ? std::string("Query SQL") : m_result.interpreted));
-        if (both) o.insert(QStringLiteral("assets_alias"), QStringLiteral("a"));
+        if (both) o.insert(QStringLiteral("assets_alias"), QStringLiteral("assets"));
         const QByteArray js = QJsonDocument(o).toJson(QJsonDocument::Compact);
         char reply[256] = {0};
         const int rc = m_host.invoke(m_host.host_ctx, "open_sql", js.constData(), reply, int(sizeof reply));
@@ -901,11 +901,17 @@ private:
         m_showSql->setCheckable(true);
         m_openSql = new QToolButton(resBox);
         name(m_openSql, "skqe.query.open_sql");
+        m_copyAll = new QToolButton(resBox);
+        name(m_copyAll, "skqe.query.copy_all");
+        m_openTable = new QToolButton(resBox);
+        name(m_openTable, "skqe.query.open_table");
         resHead->addWidget(m_resultTitle);
         resHead->addWidget(m_resultCount, 1);
         resHead->addWidget(m_showSql);
         resHead->addWidget(m_openSql);
         resHead->addWidget(m_copyCsv);
+        resHead->addWidget(m_copyAll);
+        resHead->addWidget(m_openTable);
         resHead->addWidget(m_moreButton);
         rl->addLayout(resHead);
         m_choices = new QListWidget(resBox);
@@ -1065,6 +1071,8 @@ private:
         connect(m_showSql, &QToolButton::toggled, this, [this] { renderResult(); });
         connect(m_copyCsv, &QToolButton::clicked, this, &QueryPanel::copyCsv);
         connect(m_openSql, &QToolButton::clicked, this, &QueryPanel::openSql);
+        connect(m_copyAll, &QToolButton::clicked, this, [this] { exportAll(Export::CopyTsv); });
+        connect(m_openTable, &QToolButton::clicked, this, [this] { exportAll(Export::OpenCsv); });
         connect(m_copyForm, &QToolButton::clicked, this, [this] {
             if (m_record.ok && !testMode()) QApplication::clipboard()->setText(U(m_record.form));
         });
@@ -1158,6 +1166,10 @@ private:
         m_moreButton->setAccessibleName(t("panel.skqe.query.a11y.more", "Show the next rows"));
         m_copyCsv->setText(t("panel.skqe.query.result.copy_csv", "Copy CSV"));
         m_copyCsv->setAccessibleName(t("panel.skqe.query.a11y.copy_csv", "Copy the result as CSV"));
+        m_copyAll->setText(t("panel.skqe.query.result.copy_all", "Copy all"));
+        m_copyAll->setAccessibleName(t("panel.skqe.query.a11y.copy_all", "Copy every row of the result as tab-separated text"));
+        m_openTable->setText(t("panel.skqe.query.result.open_table", "Open as table"));
+        m_openTable->setAccessibleName(t("panel.skqe.query.a11y.open_table", "Open every row of the result in a table tab"));
         m_openSql->setText(t("panel.skqe.query.result.open_sql", "SQL console"));
         m_openSql->setAccessibleName(t("panel.skqe.query.a11y.open_sql", "Open the SQL in a read-only SQL console tab"));
         m_showSql->setText(t("panel.skqe.query.result.show_sql", "SQL"));
@@ -1532,6 +1544,77 @@ private:
         status(t("panel.skqe.query.status.copied", "Copied %1 rows as CSV").arg(qlonglong(m_result.rows.size())));
     }
 
+    // "Copy all" and "Open as table": every row of the current result, not only the rows shown. Rows past the
+    // ones loaded are fetched the way "Show more" fetches them, into a copy (the view is left as it is).
+    enum class Export { CopyTsv, OpenCsv };
+    static QString TsvCell(const std::string &s) {
+        QString q = U(s);
+        q.replace(QLatin1Char('\t'), QLatin1Char(' ')).replace(QLatin1String("\r\n"), QLatin1String(" "));
+        q.replace(QLatin1Char('\n'), QLatin1Char(' ')).replace(QLatin1Char('\r'), QLatin1Char(' '));
+        return q;
+    }
+    static QString CsvCell(const std::string &s) {
+        QString q = U(s);
+        if (q.contains(QLatin1Char(',')) || q.contains(QLatin1Char('"')) || q.contains(QLatin1Char('\n')) || q.contains(QLatin1Char('\r')))
+            q = QLatin1Char('"') + q.replace(QLatin1String("\""), QLatin1String("\"\"")) + QLatin1Char('"');
+        return q;
+    }
+    static QString JoinTable(const Result &r, QChar sep, QString (*cell)(const std::string &)) {
+        QString out;
+        for (size_t c = 0; c < r.columns.size(); ++c) out += (c ? QString(sep) : QString()) + cell(r.columns[c]);
+        out += QLatin1Char('\n');
+        for (const auto &row : r.rows) {
+            for (size_t c = 0; c < row.size(); ++c) out += (c ? QString(sep) : QString()) + cell(row[c]);
+            out += QLatin1Char('\n');
+        }
+        return out;
+    }
+    void exportAll(Export kind) {
+        if (m_result.kind != Result::Kind::Rows) return;
+        const int64_t loaded = int64_t(m_result.rows.size());
+        if (loaded >= m_result.total || m_result.source == "record") {
+            exportRows(kind, m_result);
+            return;
+        }
+        const int gen = ++m_exportGen;
+        const std::string text = S(m_bar->text().trimmed());
+        const std::set<int64_t> excluded = m_excluded;
+        const int64_t rest = m_result.total - loaded;
+        Result base = m_result;
+        m_answerLine->setText(t("panel.skqe.query.status.fetching_all", "Fetching every row..."));
+        QPointer<QueryPanel> self(this);
+        m_worker.post([self, gen, text, excluded, loaded, rest, base, kind](QueryData &d) {
+            Result r = d.Ask(text, excluded, loaded, rest);
+            QMetaObject::invokeMethod(qApp, [self, gen, r, base, kind] {
+                if (!self || gen != self->m_exportGen) return;
+                if (r.kind != Result::Kind::Rows) {
+                    self->status(t("panel.skqe.query.status.fetch_failed", "Could not fetch the remaining rows: ") + U(r.message));
+                    return;
+                }
+                Result all = base;
+                all.rows.insert(all.rows.end(), r.rows.begin(), r.rows.end());
+                self->exportRows(kind, all);
+            }, Qt::QueuedConnection);
+        });
+    }
+    void exportRows(Export kind, const Result &r) {
+        const qlonglong n = qlonglong(r.rows.size());
+        if (kind == Export::CopyTsv) {
+            if (!testMode()) QApplication::clipboard()->setText(JoinTable(r, QLatin1Char('\t'), &TsvCell));
+            status(t("panel.skqe.query.status.copied_all", "Copied all %1 rows as tab-separated text").arg(n));
+            return;
+        }
+        if (!m_host.invoke) return;
+        QJsonObject o;
+        o.insert(QStringLiteral("title"), U(r.interpreted.empty() ? std::string("Query result") : r.interpreted));
+        o.insert(QStringLiteral("text"), JoinTable(r, QLatin1Char(','), &CsvCell));
+        o.insert(QStringLiteral("lang"), QStringLiteral("csv"));
+        const QByteArray js = QJsonDocument(o).toJson(QJsonDocument::Compact);
+        char reply[256] = {0};
+        m_host.invoke(m_host.host_ctx, "open_text", js.constData(), reply, int(sizeof reply));
+        status(t("panel.skqe.query.status.opened_table", "Opened all %1 rows as a table").arg(n));
+    }
+
     // ---- the record view ------------------------------------------------------------------
     void showRecord(int64_t key, bool pushHistory) {
         if (!m_open.ok) return;
@@ -1691,6 +1774,8 @@ private:
     std::vector<QByteArray> m_delivered;     // test mode: every payload handed to the host (clearable)
     std::vector<QByteArray> m_allDelivered;  // test mode: the same, never cleared (last 256)
     QToolButton *m_openSql = nullptr;
+    QToolButton *m_copyAll = nullptr, *m_openTable = nullptr;
+    int m_exportGen = 0;
 
     OpenResult m_open;
     bool m_opened = false;
