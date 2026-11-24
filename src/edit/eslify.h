@@ -11,6 +11,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "edit/eslmap.h"
 #include "edit/formid_map.h"
 #include "pattern_engine.h"
 #include "pattern_value.h"
@@ -137,6 +138,38 @@ struct HeaderReport {
 // the named plugins are read from `data`. False (with *error) only when the folder cannot be listed.
 bool CheckHeaders(const std::wstring& data, const std::unordered_set<std::string>* only, const PatternCatalog& catalog, HeaderReport* out,
                   std::string* error);
+
+// ---- the catalog (eslify scan, eslify patch; eslify_catalog.inc) ---------------------------------------------------
+// One compaction map of the catalog: <folder>\ESLification\<plugin>_FormIDMap.txt, in the out folder or in Data (out wins for a plugin).
+struct CatalogMap {
+    std::string plugin;      // as the map names it (!PLUGIN)
+    std::wstring textPath;
+    std::wstring jsonPath;   // <plugin>.json beside it, when there is one (checked against the text when used)
+    bool fromOut = false;
+    EslMap text;
+    std::unordered_map<uint32_t, uint32_t> oldToNew;  // the rows that change (object IDs)
+};
+// Every compaction map of <data>\ESLification and <out>\ESLification (out empty: Data's only), sorted by plugin name; only
+// `onlyPlugin`'s when it is not empty. A map that does not read is named in *problems and left out.
+std::vector<CatalogMap> ListCatalogMaps(const std::wstring& data, const std::wstring& out, const std::string& onlyPlugin, std::vector<std::string>* problems);
+
+struct CatalogFit {
+    enum State { Fits, NotInData, Uncompacted, DoesNotFit, Unreadable } state = NotInData;
+    std::string reason;                          // for a state other than Fits
+    std::wstring compactedPath;                  // the plugin as the out folder, else Data, holds it
+    std::unordered_set<uint32_t> own;            // its own object IDs
+    std::unordered_set<uint32_t> targetIds;      // own + the old IDs: what AnalyseDependent reads as the target's records
+    std::unordered_set<uint32_t> newIds;         // the new IDs of the map
+    std::unordered_map<uint32_t, std::string> types;  // own object ID -> record type
+};
+// Does the map describe the plugin the out folder / Data holds? Fits: no moved old ID is an own record (an ID that is also some row's new
+// ID, a chain, is one), and every moved new ID is.
+CatalogFit CheckCatalogMap(const CatalogMap& m, const std::wstring& data, const std::wstring& out, const PatternCatalog& catalog);
+
+// The map as a document apply-map reads and the outside-files pass uses: the JSON document beside the text map when it holds the same
+// renumbering, else the text map with the types of the compacted plugin's records and a row for every own record that did not move (so
+// a patch's override of an unchanged record is not read as an injection). *source says which.
+bool CatalogDocument(const CatalogMap& m, const CatalogFit& fit, MapDocument* doc, std::string* source, std::string* error);
 
 // SHA-256 of a file (upper-case hex).
 bool FileSha256(const std::wstring& path, std::string* out);

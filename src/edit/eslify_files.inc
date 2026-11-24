@@ -1970,11 +1970,19 @@ bool RunOutsideFiles(const OutsideContext& ctx, OutsideResult* out) {
     }
     if (unplaced > unplacedShown) out->warnings.push_back(std::to_string(unplaced - unplacedShown) + " more NPC_ / INFO records are not placed");
     std::wstring pex;
-    if (!ctx.noScripts && anyMoved) {
+    bool scriptsOn = !ctx.noScripts && anyMoved;
+    if (scriptsOn) {
         pex = FindPexExe(ctx.pexExe, ctx.exeDir);
-        if (pex.empty()) return fail("pex.exe not found (give --pex, put it next to skqeedit.exe or on PATH), or run with --no-scripts");
         std::error_code e2;
-        if (ctx.catalogMapPath.empty() || !fs::is_regular_file(ctx.catalogMapPath, e2)) return fail("the catalog map for pex is missing: " + NarrowOf(ctx.catalogMapPath));
+        if (pex.empty()) {
+            if (!ctx.scanMode) return fail("pex.exe not found (give --pex, put it next to skqeedit.exe or on PATH), or run with --no-scripts");
+            out->notes.push_back("scripts: not checked (pex.exe not found: give --pex, or --no-scripts)");
+            scriptsOn = false;
+        } else if (ctx.catalogMapPath.empty() || !fs::is_regular_file(ctx.catalogMapPath, e2)) {
+            if (!ctx.scanMode) return fail("the catalog map for pex is missing: " + NarrowOf(ctx.catalogMapPath));
+            out->notes.push_back("scripts: not checked (the catalog map for pex is missing)");
+            scriptsOn = false;
+        }
     }
     ConfigFormats formats;
     {
@@ -2023,7 +2031,7 @@ bool RunOutsideFiles(const OutsideContext& ctx, OutsideResult* out) {
     Sink sink{ctx, out};
 
     // -- scripts
-    if (!ctx.noScripts && anyMoved) {
+    if (scriptsOn) {
         PexOptions po;
         po.pexExe = pex;
         po.dataDir = ctx.dataDir;
@@ -2181,7 +2189,7 @@ bool RunOutsideFiles(const OutsideContext& ctx, OutsideResult* out) {
             }
         }
         lines.push_back("SUM|" + std::to_string(filesRead) + " config files name " + plugin + ", " + std::to_string(changedFiles) + " changed");
-        if (!newLedger.empty()) {
+        if (!newLedger.empty() && !ctx.scanMode) {
             std::string text = "# config ledger: file, SHA-256 of the map's id pairs, SHA-256 of the input, SHA-256 of what was written (tab separated)\r\n";
             std::set<std::string> written;
             for (const auto& l : ledger)
@@ -2214,7 +2222,10 @@ bool RunOutsideFiles(const OutsideContext& ctx, OutsideResult* out) {
                 return DirOf(lf.path) + Id8(newId, HasLowerHex(stem)) + old.substr(old.size() - ext.size());
             };
             auto g = geom.find(Id8(oldId, true) + ".nif");
-            if (g != geom.end()) {
+            if (g != geom.end() && ctx.scanMode) {
+                const std::string np = newName(g->second, ".nif");
+                if (!files.Find(np, nullptr)) sink.Emit(OutsideKind::FaceGen, np, g->second.path, g->second.source.Label(), nullptr);
+            } else if (g != geom.end()) {
                 std::vector<uint8_t> bytes, rewritten;
                 std::string why;
                 DataSource src;
@@ -2231,7 +2242,10 @@ bool RunOutsideFiles(const OutsideContext& ctx, OutsideResult* out) {
                 }
             }
             auto t = tint.find(Id8(oldId, true) + ".dds");
-            if (t != tint.end()) {
+            if (t != tint.end() && ctx.scanMode) {
+                const std::string np = newName(t->second, ".dds");
+                if (!files.Find(np, nullptr)) sink.Emit(OutsideKind::FaceGen, np, t->second.path, t->second.source.Label(), nullptr);
+            } else if (t != tint.end()) {
                 std::vector<uint8_t> bytes;
                 std::string why;
                 DataSource src;
@@ -2247,6 +2261,7 @@ bool RunOutsideFiles(const OutsideContext& ctx, OutsideResult* out) {
             const std::string neu = RenamedVoiceFile(FileOf(lf.path), movedInfo);
             if (neu.empty()) continue;
             const std::string np = DirOf(lf.path) + neu;
+            if (ctx.scanMode && files.Find(np, nullptr)) continue;  // the original mod keeps supplying the old-named file, unused: the new-named twin is there
             if (ctx.dryRun) {
                 sink.Emit(OutsideKind::Voice, np, lf.path, lf.source.Label(), nullptr);
                 continue;

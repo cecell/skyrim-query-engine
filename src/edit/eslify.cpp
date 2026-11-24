@@ -748,12 +748,16 @@ VerifyReport VerifyCompacted(const Value& plan, const MapDocument& map, const st
     std::vector<std::pair<std::string, std::string>> untouched;  // plugins that must be byte-identical when present: name, why
     const Value* target = plan.Find("target");
     const std::string targetName = target ? StrOf(*target, "plugin") : std::string();
-    if (!target || targetName.empty()) {
-        FAIL("the plan has no target");
-        return rep;
+    // patch_only: a plan made for a patch (eslify patch): no target, the dependents listed are compared.
+    const bool patchOnly = BoolOfKey(plan, "patch_only", false);
+    if (!patchOnly) {
+        if (!target || targetName.empty()) {
+            FAIL("the plan has no target");
+            return rep;
+        }
+        items.push_back({targetName, static_cast<int>(IntOf(*target, "own_index")), true, true, target->Find("records")});
+        planned.insert(Lower(targetName));
     }
-    items.push_back({targetName, static_cast<int>(IntOf(*target, "own_index")), true, true, target->Find("records")});
-    planned.insert(Lower(targetName));
     if (const Value* deps = plan.Find("dependents"))
         for (const Value& d : deps->Items()) {
             const std::string status = StrOf(d, "status"), name = StrOf(d, "plugin");
@@ -1149,4 +1153,5 @@ std::string PrettyJson(const Value& v) {
 }  // namespace skqe::edit
 
 #include "edit/eslify_headers.inc"
+#include "edit/eslify_catalog.inc"
 #include "eslify_files.inc"
