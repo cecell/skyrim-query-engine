@@ -9898,6 +9898,7 @@ struct Editor::Impl {
 #include "edit/ops_navgeom.inc"
 #include "edit/ops_navfinalize.inc"
 #include "edit/ops_regen.inc"
+#include "edit/ops_regen_loc.inc"
 
     bool Dispatch(const Value& op) {
         if (op.kind() != Value::Kind::Map) return Fail("bad_op", "an op is a JSON object");
@@ -9983,6 +9984,7 @@ struct Editor::Impl {
         if (name == "move-edge") return OpMoveEdge(op);
         if (name == "snap-edge-to-cell-border") return OpSnapEdge(op);
         if (name == "finalize-navmesh") return OpFinalizeNavmesh(op);
+        if (name == "regenerate-locations") return OpRegenerateLocations(op);
         if (name == "undelete-refs") return OpClean(op, true, false);
         if (name == "clean-itm") return OpClean(op, false, true);
         if (name == "clean") return OpClean(op, true, true);
@@ -11734,6 +11736,26 @@ const char* OpHelp() {
       added and removed, the doors' XNDP, the splits, the pieces, the one-way portals removed, door markers on no
       navmesh, and the info entries. Refused: needs_data, not_found (no such cell), bad_op, not_decodable (a navmesh of
       the cell does not read), split_tjunction and empty_navmesh (the questions above).
+)" R"(  {"op":"regenerate-locations"[,"form":L]}
+      The lists the Creation Kit rebuilds on every save, for every location (LCTN) of the plugin, or for L alone. What
+      the location holds now is ignored; the plugin's placed references (REFR, ACHR, deleted ones left out) and cells
+      decide. A location this plugin defines: LCPR = the references whose own XLCN is the location (entry: reference,
+      cell key); LCUN = those of them that are actors whose base NPC_ has the Unique flag (npc, actor, the XLCN of the
+      cell the actor stands in, none when it has none); LCSR = the references with XLRT standing in a cell whose XLCN is
+      the location (type, reference, cell key; the reference gets XLRL = the location); LCEC = the exterior cells whose
+      XLCN is the location (per world). Empty lists are not written. The cell key is the cell for an interior cell, grid
+      32767/32767; in a world it is the world and the grid of the cell the position lies in when the world has that cell
+      (this plugin or a master), else 32767/32767; a persistent reference of a world stands in the cell at its position.
+      An override of a master's location: the location as the masters leave it (the defining master's lists, plus the
+      ACxx and minus the RCxx of the masters after it) is changed by this plugin's references (one whose master copy had
+      its own XLCN on the location and is now deleted or elsewhere leaves PR, UN and SR; one that names the location or
+      has XLRT in a cell on it is entered), and ACxx is what that adds to the defining master's own lists, RCxx
+      what it takes away (RCUN: the base NPCs); enable parents come from the masters' ACEP. The override's LCxx lists
+      are dropped. A reference removed from a location only through its cell, and a changed XLRT's old pair, are not
+      taken out (the Creation Kit does not). Entries are in the order of the cells of the file; the Creation Kit's own
+      order is not reproduced. Only lists whose set of entries changes are rewritten. Needs the masters' files (--data)
+      when the location is an override or a form of a master is looked at (needs_data). Not tested against the Creation
+      Kit: ACEC / RCEC (cells), a reference with several XLRT, LCID / ACID, LCEP.
 )" R"(  Conditions: set CTDA[n].type_flags changing the Use Global bit needs the
       new comparison value in the same op ("comp_value": a GLOB, or a number),
       unless it is zero (force zeroes it); set CTDA[n].run_on clears the
@@ -11830,7 +11852,7 @@ const char* OpHelp() {
       non-persistent placed references, actors included, LAND and NAVM, unless
       deleted; deleted ones and dialogue overrides already listed are kept;
       sorted). Only what differs is written.
-  {"op":"regenerate","what":["world-bounds","cell-fields","info-chain"|"all"][,"drop_rnam_ofst":true][,"data":"<folder>"]}
+  {"op":"regenerate","what":["world-bounds","cell-fields","info-chain","location-lists"|"all"][,"drop_rnam_ofst":true][,"data":"<folder>"]}
       Data the Creation Kit writes again on every save, written the way it does (what may also be a comma
       string: --what world-bounds,info-chain).
       world-bounds: every world's NAM0 / NAM9 = the smallest cell (x, y) and the largest (x + 1, y + 1) of its
@@ -11850,7 +11872,7 @@ const char* OpHelp() {
         topic the plugin overrides and holds no INFO of keeps its TIFC. Needs the masters' files (--data) for a
         topic a master owns: master_missing / needs_data when they can't be read. Changes list each field; counts
         say how many were done (worlds, cells, topics, pnam_changed, tifc_changed, infos_moved, infos_dropped).
-      location-lists is not available yet (bad_op).
+      location-lists: every location's lists (as regenerate-locations, below, does for all of them).
   {"op":"apply-map","map":"X.esp.json"[,"target":"X.esp"][,"target_file":"<path>"]
                       [,"force-identity":true][,"force-possible":true]}
       A FormID map document (.json or .csv: old_id,new_id per record, from a

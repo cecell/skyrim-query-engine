@@ -434,9 +434,9 @@ void TestRegenerateOp() {
         InfosOf(f.Out(), 0x01000810, &tifc);
         CHECK(r.ok && tifc == 1);
     }
-    // Refusals leave the document alone: unknown name, none, location-lists (not there yet), a bad key.
+    // Refusals leave the document alone: unknown name, none, a name among good ones, a bad key.
     for (const char* spec : {R"({"op":"regenerate","what":"nope"})", R"({"op":"regenerate"})", R"({"op":"regenerate","what":[]})",
-                             R"({"op":"regenerate","what":"info-chain,location-lists"})", R"({"op":"regenerate","what":5})",
+                             R"({"op":"regenerate","what":"info-chain,nope"})", R"({"op":"regenerate","what":5})",
                              R"({"op":"regenerate","what":"info-chain","bogus":1})"}) {
         Fixture f(in, "B.esp");
         f.ed->SetDataFolder(dir.wstring());

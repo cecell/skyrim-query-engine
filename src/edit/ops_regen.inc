@@ -23,7 +23,7 @@
     //
     // Refused with master_missing / needs_data when a master the chain or the world's cells need can't be read.
     //
-    // location-lists: not here yet (another change adds it at the marked place in OpRegenerate).
+    // location-lists: ops_regen_loc.inc (also its own op, regenerate-locations, which can do one location).
 
     static constexpr float kRegenFltMax = std::numeric_limits<float>::max();
 
@@ -617,13 +617,11 @@
         std::set<std::string> what;
         for (const std::string& n : names) {
             if (n == "all") {
-                what.insert({"world-bounds", "cell-fields", "info-chain"});
-            } else if (n == "world-bounds" || n == "cell-fields" || n == "info-chain") {
+                what.insert({"world-bounds", "cell-fields", "info-chain", "location-lists"});
+            } else if (n == "world-bounds" || n == "cell-fields" || n == "info-chain" || n == "location-lists") {
                 what.insert(n);
-            } else if (n == "location-lists") {
-                return Fail("bad_op", "regenerate: location-lists is not available yet");
             } else {
-                return Fail("bad_op", "regenerate: no such thing to regenerate: " + n + " (world-bounds, cell-fields, info-chain)");
+                return Fail("bad_op", "regenerate: no such thing to regenerate: " + n + " (world-bounds, cell-fields, info-chain, location-lists)");
             }
         }
         std::wstring dir = DataDir(op);
@@ -632,7 +630,14 @@
         if (what.count("cell-fields") && !RegenCellFields(op)) return false;
         if (what.count("world-bounds") && !RegenWorldBounds()) return false;
         if (what.count("info-chain") && !RegenInfoChain(op)) return false;
-        // location-lists goes here (after the others: it reads the cells' fields as they are saved).
+        // location-lists last: it reads the cells' fields as they are saved.
+        if (what.count("location-lists")) {
+            try {
+                if (!RegenLocationLists(op, true)) return false;
+            } catch (const LocFail& f) {
+                return Fail(f.code.c_str(), f.message);
+            }
+        }
         if (res.changes.size() == before) Changed(doc.name(), "unchanged", "regenerate", "", "");
         return true;
     }
