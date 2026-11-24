@@ -292,11 +292,11 @@
                     }
                 }
                 if (dropRnamOfst) {
-                    for (const char* sig : {"RNAM", "OFST"}) {
-                        size_t i = FindSub(b, sig);
-                        if (i == SIZE_MAX) continue;
-                        b.subs.erase(b.subs.begin() + i);
-                        Changed(form, "regenerate", sig, "dropped", "");
+                    for (const char* sig : {"RNAM", "OFST"}) {  // RNAM repeats, one per cell: every one goes
+                        size_t n = 0;
+                        for (size_t i; (i = FindSub(b, sig)) != SIZE_MAX; ++n) b.subs.erase(b.subs.begin() + i);
+                        if (!n) continue;
+                        Changed(form, "regenerate", sig, std::to_string(n) + " dropped", "");
                         *changed = true;
                     }
                 }

@@ -411,7 +411,7 @@ void TestCellFields() {
     }
     // RNAM and OFST stay unless asked to go.
     {
-        Bytes extra = Join({Sub("RNAM", Bytes(8, 1)), Sub("OFST", Bytes(8, 2))});
+        Bytes extra = Join({Sub("RNAM", Bytes(8, 1)), Sub("RNAM", Bytes(8, 3)), Sub("OFST", Bytes(8, 2))});  // RNAM: one per cell
         Bytes in = PluginWith(one, Group(Label("WRLD"), 0, WorldRec(kWorld, extra)));
         Fixture f(in);
         CHECK(f.ed->Apply(Op(kOp)).ok && Same(f.Out(), in));

@@ -7207,6 +7207,7 @@ Bytes LocTes4(int masters) {
     Bytes b = Sub("HEDR", Hedr(1.71f, 10, 0x900));
     b = Join({b, Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0))});
     if (masters > 1) b = Join({b, Sub("MAST", Str("Update.esm")), Sub("DATA", Bytes(8, 0))});
+    if (masters > 2) b = Join({b, Sub("MAST", Str("Dawnguard.esm")), Sub("DATA", Bytes(8, 0))});
     return Rec("TES4", 0, 0, b);
 }
 void LocWriteTo(const std::filesystem::path& p, const Bytes& b) {
@@ -7226,7 +7227,8 @@ void LocWriteMasters(const std::filesystem::path& temp) {
                         Sub("LCUN", LocWords({0xC00, 0xB00, 0x900})),
                         Sub("LCSR", LocWords({0xE00, 0xB00, 0xA00, NG, 0xE00, 0xB01, 0xA00, NG, 0xE00, 0xB03, 0xA00, NG})),
                         Sub("LCEC", LocWords({0xD00, 0}))});
-    Bytes lctn = Group(Label("LCTN"), 0, LocLctn(0x900, lists, "ML"));
+    Bytes lctn = Group(Label("LCTN"), 0, Join({LocLctn(0x900, lists, "ML"),
+                                                LocLctn(0x901, Join({Sub("LCPR", LocWords({0xB00, 0xA00, NG})), Sub("LCSR", LocWords({0xE00, 0xB01, 0xA00, NG}))}), "ML2")}));
     Bytes refs = Join({LocRefRec("ACHR", 0xB00, 0, 0xC00, 0x900, {0xE00}), LocRefRec("REFR", 0xB01, 0, 0x555, 0, {0xE00}),
                        LocRefRec("REFR", 0xB02, 0, 0x555, 0x900, {}), LocRefRec("ACHR", 0xB03, 0, 0xC01, 0x900, {0xE00})});
     Bytes cells = Group(Label("CELL"), 0, LocInterior(0xA00, LocCellRec(0xA00, 0x900, true), Bytes{}, refs));
@@ -7234,9 +7236,12 @@ void LocWriteMasters(const std::filesystem::path& temp) {
                                                  Group(0xD00, 1, Join({LocCellRec(0xD02, 0, true), Group(0xD02, 6, Group(0xD02, 8, Rec("REFR", 0, 0xD10, Sub("NAME", U32Bytes(0x555))))),
                                                                        Group(0, 4, Group(0, 5, Join({LocCellRec(0xD01, 0x900, false, 0, 0)})))}))}));
     LocWriteTo(temp / L"Skyrim.esm", Join({Rec("TES4", 1, 0, Sub("HEDR", Hedr(1.71f, 10, 0x1000))), npcs, lctn, cells, world}));
-    Bytes upd = Group(Label("LCTN"), 0, Rec("LCTN", 0, 0x900, Join({Sub("EDID", Str("ML")), Sub("RCPR", LocWords({0xB03})),
-                                                                      Sub("ACSR", LocWords({0xE01, 0xB02, 0xA00, NG})),
-                                                                      Sub("ACEP", LocWords({0xB05, 0xB00, 0, 0xB01, 0xB00, 0}))})));
+    Bytes upd = Group(Label("LCTN"), 0, Join({Rec("LCTN", 0, 0x900, Join({Sub("EDID", Str("ML")), Sub("RCPR", LocWords({0xB03})),
+                                                                           Sub("ACSR", LocWords({0xE01, 0xB02, 0xA00, NG})),
+                                                                           Sub("ACEP", LocWords({0xB05, 0xB00, 0, 0xB01, 0xB00, 0}))})),
+                                              Rec("LCTN", 0, 0x901, Join({Sub("EDID", Str("ML2")), Sub("ACPR", LocWords({0xB00, 0xA00, 0x00010001}))}))}));
+    Bytes dg = Group(Label("LCTN"), 0, Rec("LCTN", 0, 0x901, Join({Sub("EDID", Str("ML2")), Sub("ACPR", LocWords({0xB00, 0xA00, 0x00020002}))})));
+    LocWriteTo(temp / L"Dawnguard.esm", Join({Rec("TES4", 1, 0, Join({Sub("HEDR", Hedr(1.71f, 1, 0x900)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0))})), dg}));
     LocWriteTo(temp / L"Update.esm", Join({Rec("TES4", 1, 0, Join({Sub("HEDR", Hedr(1.71f, 2, 0x900)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0))})), upd}));
 }
 
@@ -7472,6 +7477,99 @@ void TestRegenerateLocations() {
             CHECK(again.r.ok && Same(again.out, r.out));
         }
     }
+
+    // --- review findings -------------------------------------------------------------------------------------------
+    {
+        const std::string a = Hx(0xA00);
+        const uint32_t NL = 0x01000800, C1 = 0x01000810, C2 = 0x01000830;
+        // H1: an overridden master reference (own XLCN is the location) moved to another cell: ACPR for the new place, and no
+        // RCPR for it (the removal would drop the new entry too).
+        {
+            Bytes lctn = Group(Label("LCTN"), 0, LocLctn(0x900, Bytes{}));
+            Bytes cell = Group(Label("CELL"), 0, LocInterior(C2, LocCellRec(C2, 0, true), Bytes{}, LocRefRec("REFR", 0xB02, 0, 0x555, 0x900, {})));
+            LocRun r = LocApply(Join({LocTes4(1), lctn, cell}), temp);
+            CHECK(r.r.ok && LocSet(r.out, 0x900, "ACPR") == (SS{Hx(0xB02) + "/" + Hx(C2) + "/" + ng}));
+            CHECK(LocEntries(r.out, 0x900, "RCPR").empty());
+        }
+        // H2: a location no master holds (a FormID the plugin takes): left as it is, with a warning, and its references keep XLRL.
+        {
+            const uint32_t X = 0x00000999;
+            Bytes stale = Sub("LCPR", LocWords({0xB00, 0xA00, NG}));
+            Bytes ref = Rec("REFR", 0, 0x01000850, Join({Sub("NAME", U32Bytes(0x555)), Sub("XLRT", U32Bytes(0xE00)), Sub("XLRL", U32Bytes(X)), Sub("DATA", Bytes(24, 0))}));
+            Bytes cell = Group(Label("CELL"), 0, LocInterior(0xA00, LocCellRec(0xA00, X, true), Bytes{}, ref));
+            Bytes in = Join({LocTes4(1), Group(Label("LCTN"), 0, LocLctn(X, stale)), cell});
+            LocRun r = LocApply(in, temp);
+            CHECK(r.r.ok && HasText(r.r.warnings, "defined in no master's file"));
+            CHECK(SigsOf(r.out, X) == "EDID LCPR FULL" && BytesOf(r.out, X, "LCPR") == BytesOf(in, X, "LCPR"));
+            CHECK(BytesOf(r.out, 0x01000850, "XLRL") == U32Bytes(X));
+        }
+        // M2: no location in the plugin: nothing to do, and the masters are not needed.
+        {
+            const uint32_t NL3 = 0x01000A00;
+            Bytes persM = LocRefRec("REFR", 0x01000A10, 0x400, 0x555, NL3, {0xE00}, 50, 50);
+            Bytes worldM = Group(Label("WRLD"), 0, Join({Rec("WRLD", 0, 0xD00, Sub("EDID", Str("W"))), Group(0xD00, 1, Join({LocCellRec(0xD02, 0, true), LocKids(0xD02, persM, Bytes{})}))}));
+            Bytes in = Join({LocTes4(1), worldM});
+            Fixture f(in);
+            OpResult r = f.ed->Apply(Op(R"({"op":"regenerate-locations"})"));
+            CHECK(r.ok && r.counts["locations"] == 0 && Same(f.Out(), in));
+            // A location of the plugin whose references have neither XLCN nor XLRT: the masters are not asked either.
+            Bytes persN = LocRefRec("REFR", 0x01000A10, 0x400, 0x555, 0, {}, 50, 50);
+            Bytes worldN = Group(Label("WRLD"), 0, Join({Rec("WRLD", 0, 0xD00, Sub("EDID", Str("W"))), Group(0xD00, 1, Join({LocCellRec(0xD02, 0, true), LocKids(0xD02, persN, Bytes{})}))}));
+            Bytes in2 = Join({LocTes4(1), Group(Label("LCTN"), 0, LocLctn(NL, Bytes{})), worldN});
+            Fixture g(in2);
+            OpResult r2 = g.ed->Apply(Op(R"({"op":"regenerate-locations"})"));
+            CHECK(r2.ok && Same(g.Out(), in2));
+        }
+        // M3: two later masters give one reference an entry each: the last one is the one that counts.
+        {
+            Bytes in = Join({LocTes4(3), Group(Label("LCTN"), 0, LocLctn(0x901, Bytes{}, "ML2"))});
+            LocRun r = LocApply(in, temp);
+            CHECK(r.r.ok && LocSet(r.out, 0x901, "ACPR") == (SS{Hx(0xB00) + "/" + a + "/" + Hx(0x00020002)}) && LocEntries(r.out, 0x901, "RCPR").empty());
+        }
+        // L1: a reference in the reference type lists of two locations takes the one of its cell.
+        {
+            LocRun r = LocApply(LocOverridePlugin(1, LocRefRec("REFR", 0xB01, 0, 0x555, 0, {0xE00}), Bytes{}, LocLctn(0x901, Bytes{}, "ML2")), temp);
+            CHECK(r.r.ok && BytesOf(r.out, 0xB01, "XLRL") == U32Bytes(0x900) && !HasText(r.r.warnings, "reference type lists of"));
+        }
+        // L2: the references of a deleted cell are not listed.
+        {
+            Bytes cells = Group(Label("CELL"), 0, Join({LocInterior(C1, LocCellRec(C1, NL, true), Bytes{}, LocRefRec("REFR", 0x01000820, 0, 0x555, NL, {0xE00})),
+                                                        LocInterior(C2, Rec("CELL", 0x20, C2, Bytes{}), Bytes{}, LocRefRec("REFR", 0x01000821, 0, 0x555, NL, {0xE00}))}));
+            LocRun r = LocApply(Join({LocTes4(1), Group(Label("LCTN"), 0, LocLctn(NL, Bytes{})), cells}), temp);
+            CHECK(r.r.ok && LocSet(r.out, NL, "LCPR") == (SS{Hx(0x01000820) + "/" + Hx(C1) + "/" + ng}));
+            CHECK(LocEntries(r.out, NL, "LCSR").size() == 1 && BytesOf(r.out, 0x01000821, "XLRL").empty());
+        }
+        // L3: a grid the two int16 of an entry cannot hold is not listed.
+        {
+            const uint32_t W = 0x01000900;
+            Bytes world = Group(Label("WRLD"), 0, Join({Rec("WRLD", 0, W, Sub("EDID", Str("OwnW"))),
+                                                         Group(W, 1, Join({LocCellRec(0x01000901, 0, true), Group(0, 4, Group(0, 5, Join({LocCellRec(0x01000902, NL, false, 40000, 0), LocCellRec(0x01000903, NL, false, 3, -2)})))}))}));
+            LocRun r = LocApply(Join({LocTes4(1), Group(Label("LCTN"), 0, LocLctn(NL, Bytes{})), world}), temp);
+            CHECK(r.r.ok && LocSet(r.out, NL, "LCEC") == (SS{Hx(W) + "/" + Hx(0x0003FFFE)}));
+        }
+        // L4: a list whose size is not a whole number of entries is rewritten, even when its whole entries are the right ones.
+        {
+            Bytes right = LocWords({0x01000820, C1, NG});
+            Bytes lists = Sub("LCPR", Join({right, Bytes{1, 2}}));
+            Bytes cells = Group(Label("CELL"), 0, LocInterior(C1, LocCellRec(C1, NL, true), Bytes{}, LocRefRec("REFR", 0x01000820, 0, 0x555, NL, {})));
+            LocRun r = LocApply(Join({LocTes4(1), Group(Label("LCTN"), 0, LocLctn(NL, lists)), cells}), temp);
+            CHECK(r.r.ok && BytesOf(r.out, NL, "LCPR") == right);
+        }
+        // L5: a master cell that will not inflate is an error, not "no cell there".
+        {
+            auto bad = TestTemp() / L"regen_loc_bad";
+            std::filesystem::create_directories(bad);
+            WriteBytes(bad / L"Skyrim.esm", PluginWith({}, Group(Label("WRLD"), 0, Join({WorldRec(0xD00), Group(0xD00, 1, ExtCellRec(0, 0, BadRec("CELL", 0xD01)))})), 1));
+            Bytes persM = LocRefRec("REFR", 0x01000A10, 0x400, 0x555, NL, {}, 50, 50);
+            Bytes worldM = Group(Label("WRLD"), 0, Join({Rec("WRLD", 0, 0xD00, Sub("EDID", Str("W"))), Group(0xD00, 1, Join({LocCellRec(0xD02, 0, true), LocKids(0xD02, persM, Bytes{})}))}));
+            Bytes in = Join({LocTes4(1), Group(Label("LCTN"), 0, LocLctn(NL, Bytes{})), worldM});
+            Fixture f(in);
+            f.ed->SetDataFolder(bad.wstring());
+            OpResult r = f.ed->Apply(Op(R"({"op":"regenerate-locations"})"));
+            CHECK(!r.ok && r.code == "opaque_record" && Same(f.Out(), in));
+            std::filesystem::remove_all(bad);
+        }
+            }
     std::filesystem::remove_all(temp);
 }
 
