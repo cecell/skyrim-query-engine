@@ -35,6 +35,7 @@
 #include "edit/eslify.h"
 #include "edit/eslmap.h"
 #include "edit/document.h"
+#include "edit/nav_doormarker.h"
 #include "edit/nav_finalize.h"
 #include "edit/nav_finalize_view.h"
 #include "edit/nav_ops.h"
@@ -7134,6 +7135,7 @@ void TestSyncThenRebuild(const std::wstring& patterns) {
 #include "test_nav_ops.inc"
 #include "test_nav_integrity.inc"
 #include "test_nav_scan.inc"
+#include "test_nav_doormarker.inc"
 #include "test_nif.inc"
 #include "test_profile.inc"
 #include "test_ckregen.inc"
@@ -7794,6 +7796,13 @@ int wmain(int argc, wchar_t** argv) {
         printf("%d passed, %d failed\n", g_passed, g_failed);
         return g_failed ? 1 : 0;
     }
+    if (_wgetenv(L"SKQE_ONLY_DOORMARK")) {
+        // Run just the door marker tests (a quick loop while working on them).
+        navmark_tests::RunDoorMarkerTests();
+        RemoveTestTemp();
+        printf("%d passed, %d failed\n", g_passed, g_failed);
+        return g_failed ? 1 : 0;
+    }
     if (_wgetenv(L"SKQE_ONLY_NAVFINALIZE")) {
         // Run just the finalize-navmesh tests (a quick loop while working on them).
         navfin_tests::RunNavFinalizeTests();
@@ -7987,6 +7996,7 @@ int wmain(int argc, wchar_t** argv) {
     navops_tests::RunNavOpsTests();
     navint_tests::RunNavIntegrityTests();
     navscan_tests::RunNavScanTests();
+    navmark_tests::RunDoorMarkerTests();
     profile_tests::RunProfileTests();
     decisions_tests::RunDecisionTests();
     nif_tests::RunNifTests();

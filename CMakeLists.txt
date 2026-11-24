@@ -392,6 +392,7 @@ if(SKQE_EDIT)
         src/edit/upgrade_le.cpp
         src/edit/nav_geometry.cpp
         src/edit/nav_finalize.cpp
+        src/edit/nav_doormarker.cpp
         src/edit/nav_finalize_view.cpp
         src/edit/nav_ops.cpp
         src/edit/nav_integrity.cpp
