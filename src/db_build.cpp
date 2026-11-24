@@ -1372,26 +1372,29 @@ UPDATE plugin_facts SET missing_masters =
 // a form another form references (removes 95%+ of the noise, LESSONS_LEARNED).
 bool BuildInvalidRefs(ExtraContext& c, std::string* error) {
     return c.db.Exec(std::string(kFactRows) + R"SQL(
--- Keyed temp tables, so this is fast whichever indexes were built.
+-- Keyed temp tables, so this is fast whichever indexes were built. t_form_refs is scanned once without a join; only
+-- the few references to undefined forms (and the references to their holders) are joined to forms.
 CREATE TEMP TABLE defined(form_key INTEGER PRIMARY KEY);
 INSERT OR IGNORE INTO defined SELECT form_key FROM forms;
+CREATE TEMP TABLE bad AS SELECT form_id, ref_key, path_id FROM t_form_refs WHERE ref_key NOT IN temp.defined;
+CREATE TEMP TABLE holders(form_key INTEGER PRIMARY KEY);
+INSERT OR IGNORE INTO holders SELECT f.form_key FROM temp.bad b JOIN forms f ON f.id = b.form_id;
 CREATE TEMP TABLE referenced(form_key INTEGER PRIMARY KEY);
-INSERT OR IGNORE INTO referenced SELECT r.ref_key FROM t_form_refs r JOIN forms f ON f.id = r.form_id WHERE r.ref_key <> f.form_key;
-CREATE TEMP TABLE parented(form_key INTEGER, plugin_no INTEGER, PRIMARY KEY(form_key, plugin_no)) WITHOUT ROWID;
-INSERT OR IGNORE INTO parented SELECT form_key, plugin_no FROM forms WHERE parent_key IS NOT NULL;
+INSERT OR IGNORE INTO referenced SELECT r.ref_key FROM t_form_refs r JOIN forms f ON f.id = r.form_id
+WHERE r.ref_key IN temp.holders AND r.ref_key <> f.form_key;
 DELETE FROM invalid_refs;
 INSERT INTO invalid_refs
-SELECT f.form_key, f.plugin_no, r.ref_key, r.path_id,
+SELECT f.form_key, f.plugin_no, b.ref_key, b.path_id,
        CASE WHEN o.load_order IS NULL THEN 'missing_master' ELSE 'undefined' END,
-       f.form_key IN referenced,
-       EXISTS (SELECT 1 FROM parented h WHERE h.form_key = f.form_key AND h.plugin_no = f.plugin_no)
-FROM t_form_refs r
-JOIN forms f ON f.id = r.form_id
-LEFT JOIN plugins o ON o.plugin_no = r.ref_key >> 24
-WHERE r.ref_key NOT IN defined;
-DROP TABLE defined;
-DROP TABLE referenced;
-DROP TABLE parented;
+       f.form_key IN temp.referenced,
+       EXISTS (SELECT 1 FROM forms h WHERE h.form_key = f.form_key AND h.plugin_no = f.plugin_no AND h.parent_key IS NOT NULL)
+FROM temp.bad b
+JOIN forms f ON f.id = b.form_id
+LEFT JOIN plugins o ON o.plugin_no = b.ref_key >> 24;
+DROP TABLE temp.defined;
+DROP TABLE temp.bad;
+DROP TABLE temp.holders;
+DROP TABLE temp.referenced;
 WITH c AS (SELECT plugin_no, count(*) AS n, sum(holder_referenced) AS kept FROM invalid_refs GROUP BY plugin_no)
 UPDATE plugin_facts SET invalid_refs = coalesce(c.kept, 0), invalid_refs_all = coalesce(c.n, 0)
 FROM (SELECT p.plugin_no, c.n, c.kept FROM plugin_facts p LEFT JOIN c USING (plugin_no)) AS c
