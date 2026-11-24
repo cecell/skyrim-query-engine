@@ -42,7 +42,9 @@ struct DataFilesOptions {
     // Data root. Loose files are always found, whatever the prefixes.
     std::vector<std::string> archivePrefixes;
     bool archiveRootFiles = false;
-    bool archiveEverything = false;  // index every entry of every loaded archive (a format that searches the whole Data tree)
+    // Glob patterns (as a config format's `files`, e.g. "**.json") of files to find in archives anywhere in the Data tree: only
+    // the entries that match one are indexed.
+    std::vector<std::string> archiveGlobs;
     // The folder holding Skyrim.ini / SkyrimCustom.ini for the archive lists (sResourceArchiveList, ...2). Empty: the
     // game's own folder under DocumentsMy Games. Without an ini that sets them, the game's default lists.
     std::wstring iniDir;
@@ -68,15 +70,17 @@ public:
     bool Open(const DataFilesOptions& opt, std::string* error);
 
     // The winning source of `rel` (case-insensitive; slashes of both kinds; a leading "data\" is not special).
-    bool Find(const std::string& rel, DataSource* source) const;
+    // skipOut: look only at Data (loose, then archives), as if the out folder were empty.
+    bool Find(const std::string& rel, DataSource* source, bool skipOut = false) const;
     // Its bytes. False with *error (not found, or unreadable: the reason).
-    bool Read(const std::string& rel, std::vector<uint8_t>* bytes, DataSource* source, std::string* error) const;
+    bool Read(const std::string& rel, std::vector<uint8_t>* bytes, DataSource* source, std::string* error, bool skipOut = false) const;
     // Every file below `prefix` ("" = the Data root; "sound\voice\x.esp\"), each path once with its winning source, sorted
     // by lower-case path. recursive = false: the files directly in it only. Archive entries only below the options'
     // archivePrefixes (or in the root with archiveRootFiles).
     std::vector<ListedFile> List(const std::string& prefix, bool recursive = true) const;
 
     const std::vector<std::string>& Warnings() const { return warnings_; }
+    const std::vector<std::string>& Notes() const { return notes_; }  // e.g. Skyrim.ccc not found
     size_t ArchivesLoaded() const { return archivesLoaded_; }    // archives that count
     size_t ArchivesOpened() const { return archivesOpened_; }
     size_t EntriesIndexed() const { return entries_.size(); }
@@ -90,7 +94,7 @@ private:
         uint32_t archive = 0, entry = 0;
     };
     std::map<std::string, Entry> entries_;  // lower-case path -> the winner (a later archive replaces an earlier one)
-    std::vector<std::string> warnings_;
+    std::vector<std::string> warnings_, notes_;
     size_t archivesLoaded_ = 0, archivesOpened_ = 0;
 };
 
@@ -106,6 +110,9 @@ struct ConfigFormat {
     std::vector<std::string> entries;  // templates: {fid} {hex} {plugin} {q} {sep} {_} and a space (see DefaultConfigFormatsText)
     std::vector<std::string> regexes;  // raw (ECMAScript) regexes with (?P<plugin>..) and (?P<fid>..) or (?P<hfid>..) groups
     bool caseInsensitive = false;      // the templates' literal text
+    // Words that may stand before the plugin name in the text a {plugin} matched, and are not part of the name ("NONE Target.esp").
+    // Only these are trimmed (lower case), and each trim is a WARN; any other text before a name makes it another plugin.
+    std::vector<std::string> prefixTokens = {"none"};
     std::string commentChars;          // characters that start a comment line
 };
 
@@ -238,8 +245,10 @@ bool ParsePexLog(const std::string& text, PexLog* out);
 
 // Which of the files found in the scratch folder (lower-case names, relative to its scripts folder) to keep: the *.pex files
 // the log lists as patched. Every patched script with no file is an error.
+// unchangedLower: patched scripts whose bytes equal the out folder's copy (no error: there is nothing to write). A changed file the
+// log does not list goes to *warnings (when given) and is not kept.
 void CheckPexOutputs(const PexLog& log, const std::vector<std::string>& producedLower, std::vector<std::string>* keepLower,
-                     std::vector<std::string>* errors);
+                     std::vector<std::string>* errors, const std::vector<std::string>& unchangedLower = {}, std::vector<std::string>* warnings = nullptr);
 
 // ---- SEQ ------------------------------------------------------------------------------------------------------------
 

@@ -209,6 +209,7 @@ const char* OutsideKindName(OutsideKind k) {
         case OutsideKind::FaceGen: return "facegen";
         case OutsideKind::Voice: return "voice";
         case OutsideKind::Seq: return "seq";
+        case OutsideKind::Ledger: return "ledger";
     }
     return "";
 }
@@ -240,14 +241,22 @@ DataFiles::~DataFiles() = default;
 
 namespace eslfiles {
 
-// A plugin the game loads before the others: named .esm or .esl, or with the ESM flag in its TES4 header.
-bool IsMasterPlugin(const fs::path& dataDir, const std::wstring& lowerName) {
+bool GlobMatch(const std::string& pat, size_t pi, const std::string& s, size_t si);
+
+// A plugin the game loads before the others: named .esm or .esl, or with the ESM flag in its TES4 header (the copy in the out
+// folder first: it is the one a mod manager deploys over Data's).
+bool IsMasterPlugin(const fs::path& dataDir, const fs::path& outDir, const std::wstring& lowerName) {
     const size_t dot = lowerName.find_last_of(L'.');
     if (dot != std::wstring::npos) {
         const std::wstring ext = lowerName.substr(dot);
         if (ext == L".esm" || ext == L".esl") return true;
     }
-    std::ifstream in(LongPath(dataDir / lowerName), std::ios::binary);
+    std::ifstream in;
+    if (!outDir.empty()) in.open(LongPath(outDir / lowerName), std::ios::binary);
+    if (!in.is_open()) {
+        in.clear();
+        in.open(LongPath(dataDir / lowerName), std::ios::binary);
+    }
     if (!in) return false;
     uint8_t h[12];
     in.read(reinterpret_cast<char*>(h), 12);
@@ -270,7 +279,7 @@ std::vector<std::wstring> SplitList(const std::string& value) {
 
 // The archive names the game's ini files list (sResourceArchiveList, sResourceArchiveList2), in list order. The first folder
 // holding a Skyrim.ini or SkyrimCustom.ini is used, the Custom file overriding; a folder given first, then the game's folder
-// under Documents\My Games. The game's default lists when no ini sets them.
+// under Documents\My Games. Only the keys of the [Archive] section count. A list the ini does not set keeps its default.
 std::vector<std::wstring> IniArchiveLists(const std::wstring& iniDir) {
     std::vector<fs::path> dirs;
     if (!iniDir.empty()) {
@@ -292,8 +301,15 @@ std::vector<std::wstring> IniArchiveLists(const std::wstring& iniDir) {
             if (!fs::is_regular_file(LongPath(d / name), ec) || !ReadAll(d / name, &raw, nullptr)) continue;
             any = true;
             std::stringstream ss(std::string(raw.begin(), raw.end()));
-            std::string line;
+            std::string line, section;
             while (std::getline(ss, line)) {
+                const std::string t = Trim(line);
+                if (!t.empty() && t[0] == '[') {
+                    const size_t close = t.find(']');
+                    section = close == std::string::npos ? std::string() : ToLower(Trim(t.substr(1, close - 1)));
+                    continue;
+                }
+                if (section != "archive") continue;
                 const size_t eq = line.find('=');
                 if (eq == std::string::npos) continue;
                 const std::string key = ToLower(Trim(line.substr(0, eq))), val = Trim(line.substr(eq + 1));
@@ -304,15 +320,14 @@ std::vector<std::wstring> IniArchiveLists(const std::wstring& iniDir) {
         if (any) break;
     }
     std::vector<std::wstring> out;
-    if (set1 || set2) {
-        for (const auto& n : SplitList(list1)) out.push_back(n);
-        for (const auto& n : SplitList(list2)) out.push_back(n);
-        return out;
-    }
-    return {L"Skyrim - Misc.bsa", L"Skyrim - Shaders.bsa", L"Skyrim - Interface.bsa", L"Skyrim - Animations.bsa", L"Skyrim - Meshes0.bsa",
-            L"Skyrim - Meshes1.bsa", L"Skyrim - Sounds.bsa", L"Skyrim - Voices_en0.bsa", L"Skyrim - Textures0.bsa", L"Skyrim - Textures1.bsa",
-            L"Skyrim - Textures2.bsa", L"Skyrim - Textures3.bsa", L"Skyrim - Textures4.bsa", L"Skyrim - Textures5.bsa", L"Skyrim - Textures6.bsa",
-            L"Skyrim - Textures7.bsa", L"Skyrim - Textures8.bsa"};
+    const std::vector<std::wstring> default1 = {L"Skyrim - Misc.bsa", L"Skyrim - Shaders.bsa", L"Skyrim - Interface.bsa", L"Skyrim - Animations.bsa",
+                                                L"Skyrim - Meshes0.bsa", L"Skyrim - Meshes1.bsa", L"Skyrim - Sounds.bsa"};
+    const std::vector<std::wstring> default2 = {L"Skyrim - Voices_en0.bsa", L"Skyrim - Textures0.bsa", L"Skyrim - Textures1.bsa", L"Skyrim - Textures2.bsa",
+                                                L"Skyrim - Textures3.bsa", L"Skyrim - Textures4.bsa", L"Skyrim - Textures5.bsa", L"Skyrim - Textures6.bsa",
+                                                L"Skyrim - Textures7.bsa", L"Skyrim - Textures8.bsa", L"Skyrim - Patch.bsa"};
+    for (const auto& n : set1 ? SplitList(list1) : default1) out.push_back(n);
+    for (const auto& n : set2 ? SplitList(list2) : default2) out.push_back(n);
+    return out;
 }
 
 std::wstring LowerW(std::wstring s) {
@@ -323,8 +338,10 @@ std::wstring LowerW(std::wstring s) {
 // The archives that load, in load order (a later one wins), and the others present. The game's rule: the archives of the
 // ini lists first, then for each plugin `<plugin>.bsa` and `<plugin> - Textures.bsa`, over the load order with every master
 // (ESM flag, .esm, .esl) ahead of the other plugins wherever plugins.txt lists it. The load order is the five base
-// masters, Skyrim.ccc, then plugins.txt (its active lines; every line with allPlugins).
-bool ArchiveLoadOrder(const DataFilesOptions& opt, std::vector<std::wstring>* order, std::vector<std::wstring>* unloaded, std::string* error) {
+// masters, Skyrim.ccc, then plugins.txt (its active lines; every line with allPlugins). A plugin that is in neither Data nor the
+// out folder loads no archive.
+bool ArchiveLoadOrder(const DataFilesOptions& opt, std::vector<std::wstring>* order, std::vector<std::wstring>* unloaded, std::string* error,
+                      std::vector<std::string>* notes) {
     std::error_code ec;
     std::map<std::wstring, std::wstring> present;
     for (fs::directory_iterator it(LongPath(opt.dataDir), ec), end; !ec && it != end; it.increment(ec))
@@ -358,7 +375,11 @@ bool ArchiveLoadOrder(const DataFilesOptions& opt, std::vector<std::wstring>* or
         return true;
     };
     std::vector<std::string> ccc, listed;
-    lines(fs::path(opt.dataDir).parent_path() / L"Skyrim.ccc", false, &ccc);
+    std::wstring dataTrim = opt.dataDir;
+    while (dataTrim.size() > 1 && (dataTrim.back() == L'\\' || dataTrim.back() == L'/')) dataTrim.pop_back();
+    const fs::path cccPath = fs::path(dataTrim).parent_path() / L"Skyrim.ccc";
+    if (fs::is_regular_file(LongPath(cccPath), ec)) lines(cccPath, false, &ccc);
+    else if (notes) notes->push_back("Skyrim.ccc not found next to the Data folder (" + NarrowOf(cccPath.wstring()) + "): the Creation Club archives are not counted");
     for (const auto& l : ccc) plugins.push_back(LowerW(AcpToWide(l)));
     if (!opt.loadOrder.empty() && !lines(fs::path(opt.loadOrder), true, &listed)) return false;
     for (const auto& l : listed) {
@@ -371,9 +392,11 @@ bool ArchiveLoadOrder(const DataFilesOptions& opt, std::vector<std::wstring>* or
     std::vector<std::wstring> unique;
     for (const auto& p : plugins)
         if (seen.insert(p).second) unique.push_back(p);
-    const fs::path data(opt.dataDir);
-    std::stable_partition(unique.begin(), unique.end(), [&](const std::wstring& n) { return IsMasterPlugin(data, n); });
+    const fs::path data(dataTrim), outP(opt.outDir);
+    std::stable_partition(unique.begin(), unique.end(), [&](const std::wstring& n) { return IsMasterPlugin(data, outP, n); });
     for (const auto& p : unique) {
+        std::error_code e3;
+        if (!fs::exists(LongPath(data / p), e3) && (opt.outDir.empty() || !fs::exists(LongPath(outP / p), e3))) continue;  // a plugin that is not there loads nothing
         const std::wstring stem = fs::path(p).stem().wstring();
         add(stem + L".bsa");
         add(stem + L" - textures.bsa");
@@ -391,6 +414,7 @@ bool DataFiles::Open(const DataFilesOptions& opt, std::string* error) {
     opt_ = opt;
     entries_.clear();
     warnings_.clear();
+    notes_.clear();
     impl_.reset(new Impl);
     archivesLoaded_ = archivesOpened_ = 0;
     std::error_code ec;
@@ -400,7 +424,7 @@ bool DataFiles::Open(const DataFilesOptions& opt, std::string* error) {
     }
     std::vector<std::wstring> order, unloaded;
     std::string why;
-    if (!ArchiveLoadOrder(opt, &order, &unloaded, &why)) {
+    if (!ArchiveLoadOrder(opt, &order, &unloaded, &why, &notes_)) {
         if (error) *error = why;
         return false;
     }
@@ -410,7 +434,10 @@ bool DataFiles::Open(const DataFilesOptions& opt, std::string* error) {
         std::string n = NormPrefix(p);
         if (!n.empty()) prefixes.push_back(n);
     }
-    if (prefixes.empty() && !opt.archiveRootFiles && !opt.archiveEverything) return true;
+    std::vector<std::string> globs;
+    for (const auto& g : opt.archiveGlobs)
+        if (!g.empty()) globs.push_back(NormalizeDataPath(g));
+    if (prefixes.empty() && !opt.archiveRootFiles && globs.empty()) return true;
     for (size_t i = 0; i < order.size(); ++i) {
         auto a = std::make_unique<nif::MeshArchive>();
         std::string e;
@@ -437,8 +464,9 @@ bool DataFiles::Open(const DataFilesOptions& opt, std::string* error) {
                 continue;
             }
             std::string lp = ToLower(p);
-            bool match = opt.archiveEverything || (opt.archiveRootFiles && lp.find('\\') == std::string::npos);
+            bool match = opt.archiveRootFiles && lp.find('\\') == std::string::npos;
             for (size_t k = 0; !match && k < prefixes.size(); ++k) match = StartsWith(lp, prefixes[k]);
+            for (size_t k = 0; !match && k < globs.size(); ++k) match = GlobMatch(globs[k], 0, lp, 0);
             if (!match) continue;
             Entry en;
             en.path = p;
@@ -457,12 +485,12 @@ bool DataFiles::Open(const DataFilesOptions& opt, std::string* error) {
     return true;
 }
 
-bool DataFiles::Find(const std::string& rel, DataSource* source) const {
+bool DataFiles::Find(const std::string& rel, DataSource* source, bool skipOut) const {
     using namespace eslfiles;
     const std::string n = NormalizeDataPath(rel);
     if (!IsSafeDataPath(n)) return false;
     std::error_code ec;
-    for (int pass = 0; pass < 2; ++pass) {
+    for (int pass = skipOut ? 1 : 0; pass < 2; ++pass) {
         const std::wstring& root = pass == 0 ? opt_.outDir : opt_.dataDir;
         if (root.empty()) continue;
         fs::path p = LongPath(fs::path(root) / WideOf(n));
@@ -485,11 +513,11 @@ bool DataFiles::Find(const std::string& rel, DataSource* source) const {
     return true;
 }
 
-bool DataFiles::Read(const std::string& rel, std::vector<uint8_t>* bytes, DataSource* source, std::string* error) const {
+bool DataFiles::Read(const std::string& rel, std::vector<uint8_t>* bytes, DataSource* source, std::string* error, bool skipOut) const {
     using namespace eslfiles;
     bytes->clear();
     DataSource s;
-    if (!Find(rel, &s)) {
+    if (!Find(rel, &s, skipOut)) {
         if (error) *error = rel + " is in no source";
         return false;
     }
@@ -548,6 +576,8 @@ const char* DefaultConfigFormatsText() {
         "#            decimal) or (?P<hfid>..) (always hex)\r\n"
         "#   fid      local (the number is the plugin's own object id, no load order byte); the only kind\r\n"
         "#   case     sensitive (default) | insensitive: the template's literal text\r\n"
+        "#   prefix   words (';' separated) that may stand before a plugin name and are not part of it, besides NONE:\r\n"
+        "#            \"NONE Target.esp\" is read as Target.esp (and reported); any other text before a name makes it another plugin\r\n"
         "#   comment  characters that start a comment line; such a line is never reported as not understood (a pair\r\n"
         "#            in it is still renumbered)\r\n"
         "#\r\n"
@@ -673,7 +703,7 @@ bool IsWord(char c) { return isalnum(static_cast<unsigned char>(c)) || c == '_';
 
 // Where a plugin name may start: after a separator, not in the middle of a word.
 bool PluginStartOk(char c) {
-    return isspace(static_cast<unsigned char>(c)) || c == '"' || c == '\'' || c == '|' || c == '=' || c == ',' || c == ';' || c == '~' || c == ':' || c == '@';
+    return isspace(static_cast<unsigned char>(c)) || c == '"' || c == '\'' || c == '|' || c == '=' || c == ',' || c == ';' || c == '~' || c == ':' || c == '@' || c == '[' || c == '(' || c == '{' || c == '>';
 }
 
 bool PluginChar(char c) { return !(c == '"' || c == '\'' || c == '\r' || c == '\n' || c == '|' || c == '=' || c == ',' || c == ';' || c == '~' || c == ':' || c == '<' || c == '>' || c == '*' || c == '?' || c == '/' || c == '\\'); }
@@ -682,7 +712,9 @@ bool PluginChar(char c) { return !(c == '"' || c == '\'' || c == '\r' || c == '\
 struct Pair {
     size_t start = 0, end = 0;      // the whole entry
     size_t idS = 0, idE = 0;        // the number's text
-    size_t plS = 0, plE = 0;        // the plugin name's text (untrimmed)
+    size_t plS = 0, plE = 0;        // the plugin name's text (after a trimmed prefix token)
+    size_t rawS = 0;                // where the text the template matched as the name starts (before the prefix token)
+    bool trimmed = false;           // a prefix token ("NONE") was cut off the name
     bool hexOnly = false;           // {hex}, (?P<hfid>): always hexadecimal
     uint64_t value = 0;
     bool decimal = false;
@@ -693,7 +725,8 @@ struct Matcher {
     const std::string& s;
     bool ci;
     Pair pr;
-    std::string target;  // lower case; when a plugin name ends with it after a space, the name is the target alone
+    std::string target;  // lower case; when the text before it is exactly a prefix token ("NONE Target.esp"), the name is the target alone
+    std::vector<std::string> prefixTokens;  // lower case
 
     bool LitAt(size_t p, const std::string& lit) const {
         if (p + lit.size() > s.size()) return false;
@@ -768,7 +801,9 @@ struct Matcher {
                     break;
                 }
                 case Tok::Plugin: {
-                    if (p > 0 && !PluginStartOk(s[p - 1])) return false;
+                    if (p == 0 && s.compare(0, 3, "\xEF\xBB\xBF") == 0) p = 3;  // a byte order mark starts the file; it is not part of the name
+                    if (p > 0 && !PluginStartOk(s[p - 1]) && !(p == 3 && s.compare(0, 3, "\xEF\xBB\xBF") == 0)) return false;
+                    while (p < n && (s[p] == '(' || s[p] == '[' || s[p] == '{')) ++p;  // an opening bracket before the name is not part of it
                     const size_t plS = p;
                     for (size_t j = p; j < n && j < p + 260; ++j) {
                         if (!PluginChar(s[j])) break;
@@ -782,12 +817,23 @@ struct Matcher {
                         if (e < n && IsWord(s[e])) continue;
                         if (Run(ti + 1, e, endp)) {
                             size_t ps = plS;
+                            pr.trimmed = false;
                             if (!target.empty() && e - plS > target.size()) {
                                 const size_t ts = e - target.size();
                                 bool same = true;
                                 for (size_t q = 0; q < target.size() && same; ++q) same = tolower(static_cast<unsigned char>(s[ts + q])) == static_cast<unsigned char>(target[q]);
-                                if (same && ts > plS && (s[ts - 1] == ' ' || s[ts - 1] == '\t')) ps = ts;
+                                if (same && ts > plS && (s[ts - 1] == ' ' || s[ts - 1] == '\t')) {
+                                    size_t pe = ts;
+                                    while (pe > plS && (s[pe - 1] == ' ' || s[pe - 1] == '\t')) --pe;
+                                    std::string pre = s.substr(plS, pe - plS);
+                                    for (auto& ch : pre) ch = static_cast<char>(tolower(static_cast<unsigned char>(ch)));
+                                    if (std::find(prefixTokens.begin(), prefixTokens.end(), pre) != prefixTokens.end()) {
+                                        ps = ts;
+                                        pr.trimmed = true;
+                                    }
+                                }
                             }
+                            pr.rawS = plS;
                             pr.plS = ps;
                             pr.plE = e;
                             return true;
@@ -948,6 +994,17 @@ bool ParseConfigFormats(const std::string& text, ConfigFormats* out, std::string
             const std::string v = ToLower(val);
             if (v != "sensitive" && v != "insensitive") return fail("case must be sensitive or insensitive");
             cur.caseInsensitive = v == "insensitive";
+        } else if (key == "prefix") {
+            std::string part;
+            for (char c : val + ";") {
+                if (c == ';' || c == ',') {
+                    part = ToLower(Trim(part));
+                    if (!part.empty()) cur.prefixTokens.push_back(part);
+                    part.clear();
+                } else {
+                    part += c;
+                }
+            }
         } else if (key == "comment") {
             for (char c : val)
                 if (c != ' ' && c != '\t') cur.commentChars += c;
@@ -1074,7 +1131,7 @@ ConfigRemap RemapConfig(const ConfigFormat& format, const std::string& bytes, co
         std::string why;
         if (!CompileTemplate(src, &toks, &why)) continue;
         for (size_t pos = 0; pos < bytes.size();) {
-            Matcher m{toks, bytes, format.caseInsensitive, Pair(), target};
+            Matcher m{toks, bytes, format.caseInsensitive, Pair(), target, format.prefixTokens};
             size_t e = 0;
             if (m.Run(0, pos, &e) && e > pos) {
                 m.pr.start = pos;
@@ -1087,6 +1144,8 @@ ConfigRemap RemapConfig(const ConfigFormat& format, const std::string& bytes, co
             ++pos;
         }
     }
+    // Note: std::regex matches recursively, so a user `regex` over a very large file can overflow the stack; keep them simple and
+    // anchored on literal text.
     for (const auto& src : format.regexes) {
         std::string conv, why;
         std::vector<std::string> names;
@@ -1144,6 +1203,10 @@ hinted:
         if (ToLower(Trim(bytes.substr(p.plS, p.plE - p.plS))) != target) continue;
         ++res.pairs;
         const std::string tok = bytes.substr(p.idS, p.idE - p.idS);
+        if (p.trimmed) {
+            ++res.warned;
+            add("WARN", p.idS, "\"" + Trim(bytes.substr(p.rawS, p.plS - p.rawS)) + "\" before " + plugin + " is read as no part of the plugin name (a prefix word of the format)");
+        }
         if (p.value > 0xFFFFFF) {
             ++res.warned;
             add("WARN", p.idS, tok + ": an id above 0xFFFFFF has a load order byte; left as it is");
@@ -1497,16 +1560,48 @@ bool RunProgram(const std::wstring& exe, const std::vector<std::wstring>& args, 
     PROCESS_INFORMATION pi{};
     std::vector<wchar_t> buf(cmd.begin(), cmd.end());
     buf.push_back(0);
-    BOOL ok = CreateProcessW(exe.c_str(), buf.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+    // A job object of our own, set to kill what is in it when closed: the program and whatever it starts end with this call, and
+    // nothing else is touched. Started suspended so it is in the job before it runs.
+    HANDLE job = CreateJobObjectW(nullptr, nullptr);
+    if (job) {
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION li{};
+        li.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, &li, sizeof li)) {
+            CloseHandle(job);
+            job = nullptr;
+        }
+    }
+    BOOL ok = CreateProcessW(exe.c_str(), buf.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW | CREATE_SUSPENDED, nullptr, nullptr, &si, &pi);
     if (!ok) {
         const DWORD le = GetLastError();
         CloseHandle(h);
+        if (job) CloseHandle(job);
         if (error) *error = "cannot start " + NarrowOf(exe) + " (error " + std::to_string(le) + ")";
         return false;
     }
-    if (WaitForSingleObject(pi.hProcess, timeoutMs) == WAIT_TIMEOUT) {
-        TerminateProcess(pi.hProcess, 1);  // the process this call started, by its handle
+    if (job && !AssignProcessToJobObject(job, pi.hProcess)) {
+        CloseHandle(job);
+        job = nullptr;
+    }
+    ResumeThread(pi.hThread);
+    auto stop = [&] {
+        if (job) TerminateJobObject(job, 1);
+        else TerminateProcess(pi.hProcess, 1);  // the process this call started, by its handle
         WaitForSingleObject(pi.hProcess, 10000);
+    };
+    const DWORD waited = WaitForSingleObject(pi.hProcess, timeoutMs);
+    if (waited == WAIT_FAILED) {
+        const DWORD le = GetLastError();
+        stop();
+        CloseHandle(pi.hProcess);
+        CloseHandle(pi.hThread);
+        CloseHandle(h);
+        if (job) CloseHandle(job);
+        if (error) *error = "waiting for " + NarrowOf(exe) + " failed (error " + std::to_string(le) + "); it was stopped";
+        return false;
+    }
+    if (waited == WAIT_TIMEOUT) {
+        stop();
         if (timedOut) *timedOut = true;
     }
     DWORD ec = 0;
@@ -1514,21 +1609,26 @@ bool RunProgram(const std::wstring& exe, const std::vector<std::wstring>& args, 
     CloseHandle(pi.hProcess);
     CloseHandle(pi.hThread);
     CloseHandle(h);
+    if (job) CloseHandle(job);  // kill-on-close: nothing the program left running outlives this call
     *code = static_cast<int>(ec);
     return true;
 }
 
 void CheckPexOutputs(const PexLog& log, const std::vector<std::string>& producedLower, std::vector<std::string>* keepLower,
-                     std::vector<std::string>* errors) {
+                     std::vector<std::string>* errors, const std::vector<std::string>& unchangedLower, std::vector<std::string>* warnings) {
     using namespace eslfiles;
     std::set<std::string> patched, got;
+    const std::set<std::string> same(unchangedLower.begin(), unchangedLower.end());
     for (const auto& p : log.patched) patched.insert(ToLower(p.script));
     for (const auto& n : producedLower) {
         got.insert(n);
         if (EndsWith(n, ".pex") && patched.count(n)) keepLower->push_back(n);
+        else if (warnings) warnings->push_back("pex changed " + n + " in its output folder but its log does not list it as patched: not kept");
     }
-    for (const auto& p : log.patched)
-        if (!got.count(ToLower(p.script))) errors->push_back("pex reports " + p.script + " as patched but wrote no file for it");
+    for (const auto& p : log.patched) {
+        const std::string low = ToLower(p.script);
+        if (!got.count(low) && !same.count(low)) errors->push_back("pex reports " + p.script + " as patched but wrote no file for it");
+    }
 }
 
 bool RunPexPatch(const PexOptions& opt, PexResult* out) {
@@ -1706,7 +1806,7 @@ bool RunPexPatch(const PexOptions& opt, PexResult* out) {
         bool isNew;
     };
     std::vector<Found> found;
-    std::vector<std::string> produced;
+    std::vector<std::string> produced, unchangedNames;
     for (fs::recursive_directory_iterator it(scripts, ec), end; !ec && it != end; it.increment(ec)) {
         std::error_code e2;
         if (!it->is_regular_file(e2)) continue;
@@ -1720,14 +1820,17 @@ bool RunPexPatch(const PexOptions& opt, PexResult* out) {
             continue;
         }
         auto bf = before.find(f.lower);
-        if (bf != before.end() && bf->second == Sha256Of(f.bytes)) continue;  // not changed
+        if (bf != before.end() && bf->second == Sha256Of(f.bytes)) {  // not changed
+            unchangedNames.push_back(f.lower);
+            continue;
+        }
         f.isNew = bf == before.end();
         produced.push_back(f.lower);
         found.push_back(std::move(f));
     }
     if (ec) out->errors.push_back("the scratch folder cannot be listed: " + ec.message());
     std::vector<std::string> keep;
-    CheckPexOutputs(log, produced, &keep, &out->errors);
+    CheckPexOutputs(log, produced, &keep, &out->errors, unchangedNames, &out->warnings);
     const std::set<std::string> keepSet(keep.begin(), keep.end());
     for (auto& f : found) {
         if (!keepSet.count(f.lower)) continue;
@@ -1902,7 +2005,10 @@ bool RunOutsideFiles(const OutsideContext& ctx, OutsideResult* out) {
             Cand c{&fm, std::string(), false};
             PatternFolder(pat, &c.folder, &c.recursive);
             cands.push_back(c);
-            if (c.folder.empty() && c.recursive) dfo.archiveEverything = true;  // a pattern over the whole Data tree: loose files and archives alike
+            if (c.folder.empty() && c.recursive) {  // a pattern over the whole Data tree: loose files and archive entries alike
+                dfo.archiveGlobs.push_back(pat);
+                out->warnings.push_back("config format [" + fm.name + "]: the pattern '" + pat + "' searches the whole Data tree; every archive entry is checked against it");
+            }
             else if (c.folder.empty()) dfo.archiveRootFiles = true;
             else dfo.archivePrefixes.push_back(c.folder);
         }
@@ -1911,6 +2017,7 @@ bool RunOutsideFiles(const OutsideContext& ctx, OutsideResult* out) {
         std::string why;
         if (!files.Open(dfo, &why)) return fail(why);
         for (const auto& w : files.Warnings()) out->warnings.push_back(w);
+        for (const auto& n : files.Notes()) out->notes.push_back(n);
     }
     Sink sink{ctx, out};
 
@@ -1957,11 +2064,27 @@ bool RunOutsideFiles(const OutsideContext& ctx, OutsideResult* out) {
                 if (StartsWith(low, "eslification\\")) continue;  // the catalog is not a config
                 all.emplace(low, lf);
             }
-        // what an earlier run recorded: a file whose current bytes are an output of this very map is not renumbered again
-        const std::string mapSha = Sha256Of(EslMapText(map, ctx.ownIndex));
+        // What an earlier run recorded, one line per file it wrote: "<file>\t<ids>\t<input SHA>\t<output SHA>". <ids> hashes the
+        // old -> new pairs of the map only (no own index, no types), so the same renumbering under another MASTERBYTE is the same
+        // map. An out copy is found by its file and output SHA, whatever map made it.
+        std::string idText;
+        {
+            std::vector<std::pair<uint32_t, uint32_t>> pairsOfMap;
+            for (const auto& r : map.rows)
+                if (r.placed && r.newId != r.oldId) pairsOfMap.push_back({r.oldId & 0xFFFFFF, r.newId & 0xFFFFFF});
+            std::sort(pairsOfMap.begin(), pairsOfMap.end());
+            char b[32];
+            for (const auto& x : pairsOfMap) {
+                snprintf(b, sizeof b, "%06X>%06X\n", x.first, x.second);
+                idText += b;
+            }
+        }
+        const std::string idsSha = Sha256Of(reinterpret_cast<const uint8_t*>(idText.data()), idText.size());
         const std::string ledgerRel = "ESLification\\" + plugin + "_config_ledger.txt";
-        std::vector<std::string> ledgerLines;                           // as recorded: "<file>\t<map sha>\t<output sha>"
-        std::set<std::string> recorded;
+        struct Led {
+            std::string line, file, ids, in, out;
+        };
+        std::vector<Led> ledger;
         if (!ctx.outDir.empty()) {
             std::vector<uint8_t> raw;
             if (ReadAll(fs::path(ctx.outDir) / WideOf(ledgerRel), &raw, nullptr)) {
@@ -1970,12 +2093,23 @@ bool RunOutsideFiles(const OutsideContext& ctx, OutsideResult* out) {
                 while (std::getline(ss, l)) {
                     while (!l.empty() && (l.back() == '\r' || l.back() == '\n')) l.pop_back();
                     if (l.empty() || l[0] == '#') continue;
-                    ledgerLines.push_back(l);
-                    recorded.insert(l);
+                    std::vector<std::string> f;
+                    size_t a0 = 0;
+                    for (;;) {
+                        const size_t t = l.find('\t', a0);
+                        if (t == std::string::npos) {
+                            f.push_back(l.substr(a0));
+                            break;
+                        }
+                        f.push_back(l.substr(a0, t - a0));
+                        a0 = t + 1;
+                    }
+                    if (f.size() == 4) ledger.push_back({l, f[0], f[1], f[2], f[3]});
                 }
             }
         }
         std::vector<std::string> lines, newLedger;
+        std::set<std::string> superseded;  // ledger lines whose output this run replaces
         size_t filesRead = 0, changedFiles = 0;
         for (const auto& kv : all) {
             const ListedFile& lf = kv.second;
@@ -1988,6 +2122,41 @@ bool RunOutsideFiles(const OutsideContext& ctx, OutsideResult* out) {
                 out->errors.push_back("config " + lf.path + ": " + why);
                 continue;
             }
+            std::string inSha = Sha256Of(bytes);
+            // an out copy that is a recorded output is never renumbered itself: its original is
+            const Led* hit = nullptr;
+            if (src.kind == DataSource::Out)
+                for (const auto& l : ledger)
+                    if (l.file == kv.first && l.out == inSha) {
+                        hit = &l;
+                        break;
+                    }
+            bool usedLower = false;
+            if (hit) {
+                std::vector<uint8_t> lower;
+                DataSource lowerSrc;
+                std::string lowerWhy;
+                const bool haveLower = files.Read(lf.path, &lower, &lowerSrc, &lowerWhy, true);
+                const std::string lowerSha = haveLower ? Sha256Of(lower) : std::string();
+                if (hit->ids == idsSha) {
+                    if (!haveLower || lowerSha == hit->in) {
+                        out->notes.push_back("config " + lf.path + ": already renumbered by this map (it is a recorded output); left as it is");
+                        lines.push_back("KEEP|" + lf.path + "|0|already renumbered by this map");
+                        continue;
+                    }
+                    out->warnings.push_back("config " + lf.path + ": the original changed since the copy in the out folder was made (a mod update?); renumbering the new original");
+                    lines.push_back("WARN|" + lf.path + "|0|the original changed since the out copy was made; the new original is renumbered");
+                } else if (!haveLower || lowerSha != hit->in) {
+                    out->errors.push_back("config " + lf.path + ": the copy in the out folder was made under another map, and the original it was made from " +
+                                          (haveLower ? "has changed" : "is not there") + ": it cannot be renumbered again without renumbering its own output");
+                    continue;
+                }
+                bytes = lower;
+                src = lowerSrc;
+                inSha = lowerSha;
+                usedLower = true;
+                superseded.insert(hit->line);
+            }
             if (bytes.size() >= 2 && ((bytes[0] == 0xFF && bytes[1] == 0xFE) || (bytes[0] == 0xFE && bytes[1] == 0xFF))) {
                 const std::string w = "config " + lf.path + ": the file is UTF-16 and is not read; it may name " + plugin;
                 out->warnings.push_back(w);
@@ -1995,13 +2164,7 @@ bool RunOutsideFiles(const OutsideContext& ctx, OutsideResult* out) {
                 continue;
             }
             std::string text(bytes.begin(), bytes.end());
-            if (ToLower(text).find(ToLower(plugin)) == std::string::npos) continue;
-            const std::string curSha = Sha256Of(bytes);
-            if (recorded.count(kv.first + "\t" + mapSha + "\t" + curSha) || recorded.count(lf.path + "\t" + mapSha + "\t" + curSha)) {
-                out->notes.push_back("config " + lf.path + ": already renumbered by this map (it is a recorded output); left as it is");
-                lines.push_back("KEEP|" + lf.path + "|0|already renumbered by this map");
-                continue;
-            }
+            if (!usedLower && ToLower(text).find(ToLower(plugin)) == std::string::npos) continue;
             ++filesRead;
             ConfigRemap r = RemapConfig(*fmt, text, plugin, map);
             lines.push_back("FILE|" + lf.path + "|" + fmt->name + "|" + src.Label() + "|" + std::to_string(r.pairs) + " pairs");
@@ -2009,23 +2172,23 @@ bool RunOutsideFiles(const OutsideContext& ctx, OutsideResult* out) {
                 lines.push_back(f.tag + "|" + lf.path + "|" + std::to_string(f.line) + "|" + f.text);
                 if (f.tag == "WARN" || f.tag == "GAP") out->warnings.push_back("config " + lf.path + ":" + std::to_string(f.line) + ": " + f.text);
             }
-            if (r.changed) {
-                ++changedFiles;
+            if (r.changed || usedLower) {  // a lower copy replaces the stale out copy even when it needs no change
+                if (r.changed) ++changedFiles;
                 std::vector<uint8_t> nb(r.bytes.begin(), r.bytes.end());
                 sink.Emit(OutsideKind::Config, lf.path, std::string(), src.Label(), &nb);
-                newLedger.push_back(kv.first + "\t" + mapSha + "\t" + Sha256Of(nb));
+                newLedger.push_back(kv.first + "\t" + idsSha + "\t" + inSha + "\t" + Sha256Of(nb));
             }
         }
         lines.push_back("SUM|" + std::to_string(filesRead) + " config files name " + plugin + ", " + std::to_string(changedFiles) + " changed");
         if (!newLedger.empty()) {
-            std::string text = "# config ledger: file, map SHA-256, SHA-256 of what was written\r\n";
+            std::string text = "# config ledger: file, SHA-256 of the map's id pairs, SHA-256 of the input, SHA-256 of what was written (tab separated)\r\n";
             std::set<std::string> written;
-            for (const auto& l : ledgerLines)
-                if (written.insert(l).second) text += l + "\r\n";
+            for (const auto& l : ledger)
+                if (!superseded.count(l.line) && written.insert(l.line).second) text += l.line + "\r\n";
             for (const auto& l : newLedger)
                 if (written.insert(l).second) text += l + "\r\n";
             std::vector<uint8_t> lb(text.begin(), text.end());
-            sink.Emit(OutsideKind::Config, ledgerRel, std::string(), "generated", &lb);
+            sink.Emit(OutsideKind::Ledger, ledgerRel, std::string(), "generated", &lb);
         }
         out->configLines = lines;
         if (!ctx.projectDir.empty() && !ctx.dryRun) {

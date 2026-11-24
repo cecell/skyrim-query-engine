@@ -108,7 +108,7 @@ void TestRunOutsideFiles() {
         CHECK(of && StrAt(*of, "status") == "inventoried");
         const Value* counts = of ? of->Find("counts") : nullptr;
         CHECK(counts && counts->Find("facegen") && counts->Find("facegen")->AsInt() == 2 && counts->Find("voice") && counts->Find("voice")->AsInt() == 2);
-        CHECK(counts && counts->Find("config") && counts->Find("config")->AsInt() >= 4);  // Mod_DISTR, a.ini, b.ini and the ledger
+        CHECK(counts && counts->Find("config") && counts->Find("config")->AsInt() == 3 && counts->Find("ledger") && counts->Find("ledger")->AsInt() == 1);  // Mod_DISTR, a.ini, b.ini; the ledger
         const Value* files = of ? of->Find("files") : nullptr;
         bool renamed = false;
         if (files)

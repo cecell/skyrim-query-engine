@@ -804,10 +804,20 @@ Files that name the compacted plugin's records are renumbered into the out folde
 paths; each is read from the out folder first (an earlier run's output wins), then the loose file in Data, then the archive
 the game loads last. Kinds in the manifest: `script` (compiled scripts patched by pex.exe: `--pex <exe>`, else pex.exe next
 to skqeedit.exe, else on PATH; `--no-scripts` skips them), `config` (runtime config files that hold plugin + FormID pairs,
-found with `eslify_config_formats.txt` next to skqeedit.exe or the built-in formats; plus the ledger
-`ESLification\X_config_ledger.txt` that keeps a file from being renumbered twice), `facegen` (FaceGeom meshes and tints of
+found with `eslify_config_formats.txt` next to skqeedit.exe or the built-in formats), `ledger` (`ESLification\X_config_ledger.txt`,
+the record of the configs written: file, SHA-256 of the map's id pairs, SHA-256 of the input, SHA-256 of the output), `facegen` (FaceGeom meshes and tints of
 moved NPCs, renamed to the new ID, the mesh's tint path rewritten), `voice` (voice files of moved INFO records, renamed),
 and `seq` (a SEQ file is only reported as pending: it is not regenerated).
+
+A config copy in the out folder that the ledger lists (found by its file and output SHA-256, whatever map made it) is never
+renumbered itself: with the same id pairs it is left as it is (when the original it was made from is unchanged; if the original
+changed, say a mod update, that is a warning and the new original is renumbered); under another map it is replaced by its
+original renumbered under the new map, and if that original is gone or changed it is an error. A plugin name is read as the
+target only when it is exactly the target; a prefix word listed in the format's `prefix` key (`NONE` by default) before the
+name is trimmed, with a warning. A format whose `files` pattern searches the whole Data tree (`**.x` at the root) is said so
+in a warning, and only the archive entries it matches are read. A plugin that is in neither Data nor the out folder loads no
+archive; archive lists come from the `[Archive]` section of Skyrim.ini / SkyrimCustom.ini (a list the ini does not set keeps its
+default, which ends with `Skyrim - Patch.bsa`); Skyrim.ccc is looked for next to Data and its absence is noted.
 
 The outside files move in with the plugins: a replaced file goes to the backup first, each has a manifest entry with its
 kind, source, SHA-256 and (renamed files) `old_path`. pex's state file `<out>.pexpatch.state` (beside the out folder, not

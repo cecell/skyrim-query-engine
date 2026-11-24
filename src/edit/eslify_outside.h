@@ -18,9 +18,9 @@
 
 namespace skqe::edit {
 
-enum class OutsideKind { Script = 0, Config = 1, FaceGen = 2, Voice = 3, Seq = 4 };
-constexpr size_t kOutsideKinds = 5;
-// "script", "config", "facegen", "voice", "seq".
+enum class OutsideKind { Script = 0, Config = 1, FaceGen = 2, Voice = 3, Seq = 4, Ledger = 5 };
+constexpr size_t kOutsideKinds = 6;
+// "script", "config", "facegen", "voice", "seq", "ledger" (the record of the configs written, which is not a config itself).
 const char* OutsideKindName(OutsideKind k);
 
 // One file the run writes (or, in a dry run, would write) below the staging folder.

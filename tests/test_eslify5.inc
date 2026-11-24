@@ -243,6 +243,7 @@ void TestDataFiles() {
     PutBytes(data / L"PlugC.bsa", MakeBsa({{"a\\c.txt", B("C c")}}));
     PutBytes(data / L"Nothing.bsa", MakeBsa({{"a\\h.txt", B("N h")}, {"a\\z.txt", B("N z")}}));
     PutText(temp / L"plugins.txt", "# comment\n*PlugA.esp\n*PlugB.esp\nPlugC.esp\n");
+    for (const wchar_t* n : {L"PlugA.esp", L"PlugB.esp", L"PlugC.esp"}) PutBytes(data / n, Bytes(24, 0));
 
     DataFilesOptions o;
     o.dataDir = data.wstring();
@@ -475,6 +476,7 @@ void TestConfigPass() {
     PutText(out / L"Over_DISTR.ini", "0x1801~Target.esp\n; from out\n");  // the out copy is the one renumbered
     PutBytes(data / L"Target.bsa", MakeBsa({{"skse\\plugins\\skypatcher\\arch.ini", B("filterByWeapons=Target.esp|2BB6DA\n")}}));
     PutText(temp / L"plugins.txt", "*Target.esp\n");
+    PutBytes(data / L"Target.esp", Bytes(24, 0));
     MapDocument map = Map();
     OutsideContext c;
     c.dataDir = data.wstring(), c.outDir = out.wstring(), c.stagingDir = stage.wstring(), c.projectDir = project.wstring();
@@ -489,13 +491,13 @@ void TestConfigPass() {
     std::map<std::string, const OutsideFile*> by;
     for (const auto& f : r.files)
         if (f.kind == OutsideKind::Config) by[LowerS(f.path)] = &f;
-    CHECK(by.size() == 5);  // four files and the ledger
+    CHECK(by.size() == 4);  // the ledger is a kind of its own
     CHECK(by.count("skse\\plugins\\precision\\p.toml") && by["skse\\plugins\\precision\\p.toml"]->source == "loose");
     CHECK(by.count("mod_kid.ini") && by["mod_kid.ini"]->source == "loose");
     CHECK(by.count("over_distr.ini") && by["over_distr.ini"]->source == "out");
     CHECK(by.count("skse\\plugins\\skypatcher\\arch.ini") && by["skse\\plugins\\skypatcher\\arch.ini"]->source == "archive:Target.bsa");
     CHECK(!by.count("sub\\deep_kid.ini") && !by.count("both_kid.ini") && !by.count("same_kid.ini"));
-    CHECK(r.Count(OutsideKind::Config) == 5);
+    CHECK(r.Count(OutsideKind::Config) == 4 && r.Count(OutsideKind::Ledger) == 1);
     CHECK(TextOf(stage / L"SKSE" / L"Plugins" / L"Precision" / L"p.toml") == "w = { FormID = 0x800, Plugin = \"Target.esp\" }\r\n");
     CHECK(TextOf(stage / L"Over_DISTR.ini") == "0x804~Target.esp\n; from out\n");
     CHECK(TextOf(stage / L"skse" / L"plugins" / L"skypatcher" / L"arch.ini") == "filterByWeapons=Target.esp|800\n");
@@ -508,7 +510,7 @@ void TestConfigPass() {
     c.dryRun = true;
     OutsideResult d;
     CHECK(RunOutsideFiles(c, &d));
-    CHECK(d.Count(OutsideKind::Config) == 5 && !std::filesystem::exists(stage));
+    CHECK(d.Count(OutsideKind::Config) == 4 && !std::filesystem::exists(stage));
     // a formats file next to the exe replaces the built-in text
     auto exe = temp / L"exe";
     PutText(exe / L"eslify_config_formats.txt", "[Only]\nname = only\nfiles = Mod_KID.ini\nentry = {hex}~{plugin}\n");
@@ -516,7 +518,7 @@ void TestConfigPass() {
     c.exeDir = exe.wstring();
     OutsideResult e;
     CHECK(RunOutsideFiles(c, &e));
-    CHECK(e.Count(OutsideKind::Config) == 2);
+    CHECK(e.Count(OutsideKind::Config) == 1);
     PutText(exe / L"eslify_config_formats.txt", "[Broken]\nfiles = x\n");
     OutsideResult f;
     CHECK(!RunOutsideFiles(c, &f) && !f.errors.empty());
@@ -614,6 +616,7 @@ void TestFaceGenAndVoicePass() {
     PutBytes(data / L"sound" / L"voice" / L"Target.esp" / L"maleeven" / L"x_00002001.fuz", B("no number"));
     PutBytes(data / L"sound" / L"voice" / L"Other.esp" / L"maleeven" / L"x_00002001_1.fuz", B("other plugin"));
     PutText(temp / L"plugins.txt", "*Target.esp\n");
+    PutBytes(data / L"Target.esp", Bytes(24, 0));
     MapDocument map = Map();
     OutsideContext c;
     c.dataDir = data.wstring(), c.outDir = out.wstring(), c.stagingDir = stage.wstring();
@@ -867,6 +870,7 @@ void TestConfigListing() {
     auto data = temp / L"Data";
     MapDocument map = Map();
     PutText(temp / L"plugins.txt", "*Target.esp\n");
+    PutBytes(data / L"Target.esp", Bytes(24, 0));
     // H1: a UTF-16 file the patterns match is reported, whether or not its bytes spell the plugin's name
     PutText(data / L"U_KID.ini", Utf16Text("0x1801~Target.esp\n"));
     PutText(data / L"V_KID.ini", Utf16Text("nothing here\n"));
@@ -953,6 +957,7 @@ void TestArchiveOrder() {
     CHECK(g.Read("a\\h.txt", &b, &s, &err) && s.Label() == "archive:ZIni2.bsa");
     // M6: a plugins.txt with a BOM, CRLF and spaces; --all-plugins stars the inactive lines
     PutBytes(data / L"PlugE.bsa", MakeBsa({{"a\\e.txt", B("E")}}));
+    PutBytes(data / L"PlugE.esp", Tes4Header(0));
     PutText(temp / L"plugins2.txt", "\xEF\xBB\xBF*PlugA.esp\r\n  PlugE.esp  \r\n");
     o.loadOrder = (temp / L"plugins2.txt").wstring();
     o.allPlugins = true;
@@ -973,6 +978,7 @@ void TestArchiveOrder() {
     // L8: names in an archive are in the system code page; callers ask in UTF-8
     if (GetACP() == 1252) {
         PutBytes(data / L"PlugF.bsa", MakeBsa({{"a\\caf\xE9.txt", B("cafe")}}));
+        PutBytes(data / L"PlugF.esp", Tes4Header(0));
         PutText(temp / L"plugins3.txt", "*PlugF.esp\n");
         o.loadOrder = (temp / L"plugins3.txt").wstring();
         o.allPlugins = false;
@@ -1000,6 +1006,7 @@ void TestUnsafeNames() {
     auto data = temp / L"Data";
     PutBytes(data / L"Target.bsa", MakeBsa({{"a\\ok.txt", B("ok")}, {"a\\..\\evil.txt", B("1")}, {"a\\.\\dot.txt", B("2")}, {"a\\c:\\x.txt", B("3")}, {"\\a\\lead.txt", B("4")}}));
     PutText(temp / L"plugins.txt", "*Target.esp\n");
+    PutBytes(data / L"Target.esp", Bytes(24, 0));
     DataFilesOptions o;
     o.dataDir = data.wstring();
     o.loadOrder = (temp / L"plugins.txt").wstring();
@@ -1039,6 +1046,7 @@ void TestRunRules() {
     std::filesystem::remove_all(temp, ec);
     auto data = temp / L"Data", out = temp / L"out";
     PutText(temp / L"plugins.txt", "*Target.esp\n");
+    PutBytes(data / L"Target.esp", Bytes(24, 0));
     // a chain: 0x1801 -> 0x804 and the record that was at 0x804 -> 0x805
     MapDocument chain = Map();
     MapRow extra;
@@ -1053,7 +1061,7 @@ void TestRunRules() {
     CHECK(TextOf(temp / L"stage" / L"Mod_KID.ini") == "0x804~Target.esp\n");
     bool ledger = false;
     for (const auto& f : r1.files)
-        if (f.kind == OutsideKind::Config && LowerS(f.path) == "eslification\\target.esp_config_ledger.txt") ledger = true;
+        if (f.kind == OutsideKind::Ledger && LowerS(f.path) == "eslification\\target.esp_config_ledger.txt") ledger = true;
     CHECK(ledger);
     // install the output into the out folder (what the commit does) and run again with the same map
     std::filesystem::copy(temp / L"stage", out, std::filesystem::copy_options::recursive);
@@ -1073,7 +1081,7 @@ void TestRunRules() {
     std::filesystem::remove_all(temp / L"stage", ec);
     OutsideResult r3;
     CHECK(RunOutsideFiles(c2, &r3));
-    CHECK(TextOf(temp / L"stage" / L"Mod_KID.ini") == "0x805~Target.esp\n");
+    CHECK(TextOf(temp / L"stage" / L"Mod_KID.ini") == "0x804~Target.esp\n");  // the original, renumbered under this map (not the out copy again)
     // L3: records that were not placed cannot have their files renamed
     MapDocument unplaced = Map();
     MapRow u;
@@ -1144,6 +1152,7 @@ void TestLongAndProcess() {
     CHECK(!ec);
     std::filesystem::create_directories(temp / L"Data", ec);
     PutText(temp / L"plugins.txt", "*Target.esp\n");
+    PutBytes(temp / L"Data" / L"Target.esp", Bytes(24, 0));
     MapDocument m = Map();
     OutsideContext c = CtxFor(temp, &m);
     OutsideResult r;
@@ -1192,7 +1201,12 @@ void TestLongAndProcess() {
 // M2 (scripts): a second run over its own output must not renumber a literal again
 void TestPexTwice() {
     std::error_code ec;
-    if (!std::filesystem::exists(kPex, ec)) return;
+    std::wstring pexExe = FindPexExe(kPex.wstring(), L"");
+    if (pexExe.empty()) pexExe = FindPexExe(L"", L"");  // on PATH
+    if (pexExe.empty()) {
+        printf("  (pex.exe not found: the pex state test is skipped)\n");
+        return;
+    }
     auto temp = TestTemp() / L"skqeedit_files_review_pex";
     std::filesystem::remove_all(temp, ec);
     auto data = temp / L"Data", out = temp / L"out";
@@ -1209,7 +1223,7 @@ void TestPexTwice() {
     CHECK(WriteEslMap(temp / L"Target.esp_FormIDMap.txt", chain, 0x01, &err));
     OutsideContext c = CtxFor(temp, &chain);
     c.noScripts = false;
-    c.pexExe = kPex.wstring();
+    c.pexExe = pexExe;
     c.catalogMapPath = (temp / L"Target.esp_FormIDMap.txt").wstring();
     OutsideResult r1;
     CHECK(RunOutsideFiles(c, &r1));
@@ -1225,7 +1239,235 @@ void TestPexTwice() {
     CHECK(RunOutsideFiles(c, &r2));
     for (const auto& e : r2.errors) printf("  error: %s\n", e.c_str());
     CHECK(r2.errors.empty() && r2.Count(OutsideKind::Script) == 0);
+    CHECK(r1.scripts.ran && r2.scripts.ran);  // pex really ran both times; the second found the state file and left the script alone
 }
+
+// ---- second review round --------------------------------------------------------------------------------------------------
+
+ConfigRemap RemapAs(const std::string& rel, const std::string& text, const char* plugin) {
+    const ConfigFormat* f = FormatFor(Formats(), rel);
+    ConfigRemap none;
+    none.bytes = text;
+    if (!f) return none;
+    return RemapConfig(*f, text, plugin, Map());
+}
+
+// N1: a name that merely ends with the target is another plugin; only a listed prefix token is trimmed, with a WARN
+void TestPrefixTrim() {
+    const std::string sky = "SKSE\\Plugins\\SkyPatcher\\a.ini";
+    ConfigRemap a = RemapAs("Mod_KID.ini", "0x1801~Heavy Armory Weapons.esp\r\n", "Weapons.esp");
+    CHECK(!a.changed && a.bytes == "0x1801~Heavy Armory Weapons.esp\r\n");
+    ConfigRemap b = RemapAs(sky, "x=Skyrim.esm|NONE My Target.esp|2BB6DA\n", "My.esp");
+    CHECK(!b.changed && b.bytes == "x=Skyrim.esm|NONE My Target.esp|2BB6DA\n");
+    ConfigRemap b2 = RemapAs(sky, "x=Skyrim.esm|NONE My Target.esp|2BB6DA\n", "Target.esp");
+    CHECK(!b2.changed);
+    ConfigRemap c = RemapAs(sky, "x=Skyrim.esm|NONE Target.esp|2BB6DA\n", "Target.esp");
+    CHECK(c.bytes == "x=Skyrim.esm|NONE Target.esp|800\n");
+    CHECK(CountTag(c, "WARN") == 1);  // the trim is reported
+    ConfigRemap d = RemapAs(sky, "x=Skyrim.esm|none  Target.esp|2BB6DA\n", "Target.esp");
+    CHECK(d.changed && CountTag(d, "WARN") == 1);
+    // no trim, no warning
+    ConfigRemap e = RemapAs(sky, "x=Skyrim.esm|Target.esp|2BB6DA\n", "Target.esp");
+    CHECK(e.changed && CountTag(e, "WARN") == 0);
+    // a format's own list: `prefix = ...`
+    ConfigFormats f;
+    std::string err;
+    CHECK(ParseConfigFormats("[Mine]\nfiles = Mine\\*.cfg\nentry = {plugin}={hex}\nprefix = DEFAULT; Any\n", &f, &err));
+    ConfigRemap g = RemapConfig(f.formats[0], "Any Target.esp=2BB6DA\nMy Target.esp=2BB6DA\nNONE Target.esp=2BB6DA\n", "Target.esp", Map());
+    CHECK(g.bytes == "Any Target.esp=800\nMy Target.esp=2BB6DA\nNONE Target.esp=800\n" && CountTag(g, "WARN") == 2);
+}
+
+// N2, N3: the ledger finds an out copy by file and output SHA, whatever the map
+void TestLedgerRules() {
+    auto temp = TestTemp() / L"skqeedit_files_review_ledger";
+    std::error_code ec;
+    std::filesystem::remove_all(temp, ec);
+    auto data = temp / L"Data", out = temp / L"out";
+    PutText(temp / L"plugins.txt", "*Target.esp\n");
+    PutBytes(data / L"Target.esp", Bytes(24, 0));
+    MapDocument chain = Map();
+    MapRow extra;
+    extra.oldId = 0x804;
+    extra.newId = 0x805;
+    extra.type = "WEAP";
+    chain.rows.push_back(extra);
+    PutText(data / L"Mod_KID.ini", "0x1801~Target.esp\n");
+    OutsideContext c = CtxFor(temp, &chain);
+    OutsideResult r1;
+    CHECK(RunOutsideFiles(c, &r1) && r1.errors.empty());
+    auto install = [&] {
+        std::filesystem::copy(temp / L"stage", out, std::filesystem::copy_options::recursive | std::filesystem::copy_options::overwrite_existing);
+        std::filesystem::remove_all(temp / L"stage", ec);
+    };
+    install();
+    // the same ids under another MASTERBYTE: still a recorded output
+    c.ownIndex = 5;
+    OutsideResult r2;
+    CHECK(RunOutsideFiles(c, &r2) && !std::filesystem::exists(temp / L"stage" / L"Mod_KID.ini") && AnyContains(r2.notes, "Mod_KID.ini", "already"));
+    c.ownIndex = 0;
+    // N3: the original changed (a mod update) under the stale out copy: warned, the new source renumbered
+    PutText(data / L"Mod_KID.ini", "0x1801~Target.esp\n;edited\n");
+    OutsideResult r3;
+    CHECK(RunOutsideFiles(c, &r3) && r3.errors.empty());
+    CHECK(TextOf(temp / L"stage" / L"Mod_KID.ini") == "0x804~Target.esp\n;edited\n");
+    CHECK(AnyContains(r3.warnings, "Mod_KID.ini", "changed"));
+    std::filesystem::remove_all(temp / L"stage", ec);
+    // another map, the original as it was: the original is renumbered under that map
+    PutText(data / L"Mod_KID.ini", "0x1801~Target.esp\n");
+    MapDocument other = Map();
+    other.rows.push_back(extra);
+    other.rows.push_back(MapRow());
+    other.rows.back().oldId = 0x3000;
+    other.rows.back().newId = 0x806;
+    other.rows.back().type = "WEAP";
+    OutsideContext c2 = CtxFor(temp, &other);
+    OutsideResult r4;
+    CHECK(RunOutsideFiles(c2, &r4) && r4.errors.empty());
+    CHECK(TextOf(temp / L"stage" / L"Mod_KID.ini") == "0x804~Target.esp\n");
+    std::filesystem::remove_all(temp / L"stage", ec);
+    // another map, the original changed or gone: an error, never a second renumbering of the out copy
+    PutText(data / L"Mod_KID.ini", "0x1801~Target.esp\n;edited\n");
+    OutsideResult r5;
+    CHECK(RunOutsideFiles(c2, &r5) && AnyContains(r5.errors, "Mod_KID.ini") && !std::filesystem::exists(temp / L"stage" / L"Mod_KID.ini"));
+    std::filesystem::remove(data / L"Mod_KID.ini", ec);
+    OutsideResult r6;
+    CHECK(RunOutsideFiles(c2, &r6) && AnyContains(r6.errors, "Mod_KID.ini") && !std::filesystem::exists(temp / L"stage" / L"Mod_KID.ini"));
+    // N8: the ledger is a file of its own kind, not a config
+    size_t configs = 0, ledgers = 0;
+    for (const auto& f : r1.files) {
+        configs += f.kind == OutsideKind::Config;
+        ledgers += f.kind == OutsideKind::Ledger;
+    }
+    CHECK(configs == 1 && ledgers == 1 && r1.Count(OutsideKind::Config) == 1 && r1.Count(OutsideKind::Ledger) == 1);
+}
+
+// N7: a root-recursive pattern indexes only the archive entries it matches, and says it searches everything
+void TestArchiveGlobs() {
+    auto temp = TestTemp() / L"skqeedit_files_review_globs";
+    std::error_code ec;
+    std::filesystem::remove_all(temp, ec);
+    auto data = temp / L"Data";
+    PutBytes(data / L"Plug.bsa", MakeBsa({{"zz\\a.zzcfg", B("a")}, {"zz\\b.dat", B("b")}, {"c.zzcfg", B("c")}}));
+    PutBytes(data / L"Plug.esp", Bytes(24, 0));
+    PutText(temp / L"plugins.txt", "*Plug.esp\n");
+    DataFilesOptions o;
+    o.dataDir = data.wstring();
+    o.loadOrder = (temp / L"plugins.txt").wstring();
+    o.iniDir = (temp / L"noini").wstring();
+    o.archiveGlobs = {"**.zzcfg"};
+    DataFiles f;
+    std::string err;
+    DataSource s;
+    CHECK(f.Open(o, &err) && f.EntriesIndexed() == 2 && f.Find("zz\\a.zzcfg", &s) && f.Find("c.zzcfg", &s) && !f.Find("zz\\b.dat", &s));
+    // the pass says so
+    PutText(temp / L"exe" / L"eslify_config_formats.txt", "[Zz]\nfiles = **.zzcfg\nentry = {plugin}={hex}\n");
+    MapDocument map = Map();
+    OutsideContext c = CtxFor(temp, &map);
+    c.exeDir = (temp / L"exe").wstring();
+    c.dryRun = true;
+    OutsideResult r;
+    CHECK(RunOutsideFiles(c, &r) && AnyContains(r.warnings, "whole Data tree", "**.zzcfg"));
+}
+
+// N4, N5, N6: Skyrim.ccc, the ini lists, which plugins make an archive load
+void TestArchiveRules() {
+    auto temp = TestTemp() / L"skqeedit_files_review_rules2";
+    std::error_code ec;
+    std::filesystem::remove_all(temp, ec);
+    std::string err;
+    DataSource s;
+    // N4: Skyrim.ccc beside Data, found with a trailing separator on Data; a missing one is a note
+    {
+        auto data = temp / L"cc" / L"Data";
+        PutBytes(data / L"CcOne.bsa", MakeBsa({{"a\\cc.txt", B("cc")}}));
+        PutBytes(data / L"CcOne.esm", Tes4Header(1));
+        PutText(temp / L"cc" / L"Skyrim.ccc", "CcOne.esm\n");
+        DataFilesOptions o;
+        o.dataDir = data.wstring() + L"\\";
+        o.archivePrefixes = {"a\\"};
+        o.iniDir = (temp / L"noini").wstring();
+        DataFiles f;
+        CHECK(f.Open(o, &err) && f.Find("a\\cc.txt", &s) && !AnyContains(f.Notes(), "Skyrim.ccc"));
+        std::filesystem::remove(temp / L"cc" / L"Skyrim.ccc", ec);
+        DataFiles g;
+        CHECK(g.Open(o, &err) && !g.Find("a\\cc.txt", &s) && AnyContains(g.Notes(), "Skyrim.ccc"));
+    }
+    // N5: the keys count only in [Archive]; one list set leaves the other at its default (which ends with Skyrim - Patch.bsa)
+    {
+        auto data = temp / L"ini" / L"Data";
+        PutBytes(data / L"Evil.bsa", MakeBsa({{"a\\evil.txt", B("e")}}));
+        PutBytes(data / L"Skyrim - Misc.bsa", MakeBsa({{"a\\misc.txt", B("m")}}));
+        PutBytes(data / L"Skyrim - Patch.bsa", MakeBsa({{"a\\patch.txt", B("p")}}));
+        PutText(temp / L"ini" / L"cfg" / L"Skyrim.ini", "[General]\nsResourceArchiveList=Evil.bsa\n[Archive]\nsResourceArchiveList=Skyrim - Misc.bsa\n");
+        DataFilesOptions o;
+        o.dataDir = data.wstring();
+        o.archivePrefixes = {"a\\"};
+        o.iniDir = (temp / L"ini" / L"cfg").wstring();
+        DataFiles f;
+        CHECK(f.Open(o, &err) && f.Find("a\\misc.txt", &s) && !f.Find("a\\evil.txt", &s) && f.Find("a\\patch.txt", &s));
+        // no ini: the default lists, Patch included
+        o.iniDir = (temp / L"ini" / L"none").wstring();
+        DataFiles g;
+        CHECK(g.Open(o, &err) && g.Find("a\\patch.txt", &s) && g.Find("a\\misc.txt", &s) && !g.Find("a\\evil.txt", &s));
+    }
+    // N6: no archive for a plugin that is not in Data (the out folder counts); the out copy's ESM flag decides the order
+    {
+        auto data = temp / L"miss" / L"Data", out = temp / L"miss" / L"out";
+        PutBytes(data / L"Gone.bsa", MakeBsa({{"a\\gone.txt", B("g")}}));
+        PutBytes(data / L"Here.bsa", MakeBsa({{"a\\here.txt", B("h")}}));
+        PutBytes(data / L"Here.esp", Tes4Header(0));
+        PutBytes(data / L"PlugX.bsa", MakeBsa({{"a\\f.txt", B("X")}}));
+        PutBytes(data / L"PlugY.bsa", MakeBsa({{"a\\f.txt", B("Y")}}));
+        PutBytes(data / L"PlugX.esp", Tes4Header(0));
+        PutBytes(data / L"PlugY.esp", Tes4Header(0));
+        PutText(temp / L"miss" / L"plugins.txt", "*Gone.esp\n*Here.esp\n*PlugY.esp\n*PlugX.esp\n");
+        DataFilesOptions o;
+        o.dataDir = data.wstring();
+        o.outDir = out.wstring();
+        o.loadOrder = (temp / L"miss" / L"plugins.txt").wstring();
+        o.archivePrefixes = {"a\\"};
+        o.iniDir = (temp / L"noini").wstring();
+        DataFiles f;
+        std::vector<uint8_t> b;
+        CHECK(f.Open(o, &err) && !f.Find("a\\gone.txt", &s) && f.Find("a\\here.txt", &s));
+        CHECK(f.Read("a\\f.txt", &b, &s, &err) && s.Label() == "archive:PlugX.bsa");  // X after Y
+        PutBytes(out / L"Gone.esp", Tes4Header(0));
+        PutBytes(out / L"PlugX.esp", Tes4Header(1));  // the out copy is a master: it loads before Y
+        DataFiles g;
+        CHECK(g.Open(o, &err) && g.Find("a\\gone.txt", &s));
+        CHECK(g.Read("a\\f.txt", &b, &s, &err) && s.Label() == "archive:PlugY.bsa");
+    }
+}
+
+// M5: a patched script whose bytes did not change is fine; a changed file the log does not list is a warning
+void TestPexAccounting2() {
+    PexLog log;
+    PexLog::Patched a, b;
+    a.script = "a.pex";
+    b.script = "b.pex";
+    log.patched = {a, b};
+    std::vector<std::string> keep, errors, warnings;
+    CheckPexOutputs(log, {"a.pex", "stray.pex"}, &keep, &errors, {"b.pex"}, &warnings);
+    CHECK(keep.size() == 1 && keep[0] == "a.pex" && errors.empty());
+    CHECK(warnings.size() == 1 && warnings[0].find("stray.pex") != std::string::npos);
+    // a patched script that neither changed nor is unchanged is still an error
+    keep.clear();
+    warnings.clear();
+    CheckPexOutputs(log, {"a.pex"}, &keep, &errors, {}, &warnings);
+    CHECK(errors.size() == 1 && errors[0].find("b.pex") != std::string::npos);
+}
+
+// L: a plugin name may follow ( [ { > and a byte order mark at the start of the file
+void TestPluginStart() {
+    const std::string sky = "SKSE\\Plugins\\SkyPatcher\\a.ini";
+    CHECK(RemapAs(sky, "x=(Target.esp|2BB6DA)\n", "Target.esp").bytes == "x=(Target.esp|800)\n");
+    CHECK(RemapAs(sky, "x=[Target.esp|2BB6DA]\n", "Target.esp").bytes == "x=[Target.esp|800]\n");
+    CHECK(RemapAs(sky, "x={Target.esp|2BB6DA}\n", "Target.esp").bytes == "x={Target.esp|800}\n");
+    CHECK(RemapAs(sky, "x=>Target.esp|2BB6DA\n", "Target.esp").bytes == "x=>Target.esp|800\n");
+    CHECK(RemapAs(sky, "\xEF\xBB\xBFTarget.esp|2BB6DA\n", "Target.esp").bytes == "\xEF\xBB\xBFTarget.esp|800\n");
+    CHECK(!RemapAs(sky, "x=ATarget.esp|2BB6DA\n", "Target.esp").changed);
+}
+
 }  // namespace eslify5
 
 void TestEslifyFilesReal();
@@ -1251,6 +1493,12 @@ void TestEslifyFiles() {
     eslify5::TestFaceGeomAll();
     eslify5::TestLongAndProcess();
     eslify5::TestPexTwice();
+    eslify5::TestPrefixTrim();
+    eslify5::TestLedgerRules();
+    eslify5::TestArchiveGlobs();
+    eslify5::TestArchiveRules();
+    eslify5::TestPexAccounting2();
+    eslify5::TestPluginStart();
     TestEslifyFilesReal();
 }
 
