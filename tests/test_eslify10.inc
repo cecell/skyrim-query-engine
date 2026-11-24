@@ -159,6 +159,24 @@ void TestRunSeqOldFile() {
     std::filesystem::remove_all(temp, ec);
 }
 
+// The SEQ re-read opens the written plugin by its long path: an out folder nested past 260 characters, with a start-game quest.
+void TestRunSeqLongPath() {
+    auto temp = TestTemp() / L"skqeedit_eslify10_longseq";
+    std::error_code ec;
+    std::filesystem::remove_all(std::filesystem::path(L"\\\\?\\" + temp.wstring()), ec);
+    Fixture(temp);
+    std::filesystem::path o = temp / L"out";
+    for (int i = 0; i < 5; ++i) o /= std::wstring(60, static_cast<wchar_t>(L'a' + i));
+    int rc = 0;
+    const std::string text = E4RunBoth(E4Run(temp, o), &rc);
+    if (rc != 0) printf("%s\n", text.c_str());
+    CHECK(rc == 0 && text.find("re-read:") != std::string::npos);
+    const auto seq = o / L"seq" / L"Test.seq";
+    CHECK(seq.wstring().size() > 270 && std::filesystem::exists(std::filesystem::path(L"\\\\?\\" + seq.wstring())));
+    CHECK(text.find("the plugin cannot be read back") == std::string::npos);
+    std::filesystem::remove_all(std::filesystem::path(L"\\\\?\\" + temp.wstring()), ec);
+}
+
 void TestRunNoStartGameQuest() {
     auto temp = TestTemp() / L"skqeedit_eslify10_none";
     std::error_code ec;
@@ -173,14 +191,14 @@ void TestRunNoStartGameQuest() {
     Value mf;
     CHECK(eslify6::Manifest(E4Project(o, false), &mf) == "done");
     CHECK(!AnyHas(ListOf(mf, "notes"), "SEQ:") && ListOf(mf, "pending").empty());
-    // an old file exists: nothing is written, a note says it lists quests that no longer need it
+    // an old file exists: nothing is written, a WARN says it lists quests that no longer need it
     std::filesystem::remove_all(temp, ec);
     Fixture(temp, false);
     PutBytes(data / L"seq" / L"Test.seq", Le({0x01002000}));
     text = E4RunBoth(E4Run(temp, o), &rc);
     CHECK(rc == 0 && !std::filesystem::exists(o / L"seq" / L"Test.seq"));
     CHECK(eslify6::Manifest(E4Project(o, false), &mf) == "done");
-    CHECK(AnyHas(ListOf(mf, "notes"), "no start-game quest") && AnyHas(ListOf(mf, "notes"), "no longer need it"));
+    CHECK(AnyHas(ListOf(mf, "warnings"), "no start-game quest") && AnyHas(ListOf(mf, "warnings"), "no longer need it") && !AnyHas(ListOf(mf, "notes"), "no start-game quest"));
     CHECK(ListOf(mf, "pending").empty());
     CHECK(TextOf(data / L"seq" / L"Test.seq").size() == 4);  // the source file is untouched
     std::filesystem::remove_all(temp, ec);
@@ -266,7 +284,7 @@ void TestRecovery() {
     PutText(o / L"New.txt.skqe-part", "cut short");
     const std::string shaOld = ShaOf(proj / L"backup" / L"Cfg.ini");
     WriteText(proj / L"out_manifest.json",
-              "{\"format\":\"skqeedit-eslify-manifest\",\"state\":\"committing\",\"out\":\"" + JsonPath(o) + "\",\"data\":\"" + JsonPath(data) + "\",\"files\":[" +
+              "{\"format\":\"skqeedit-eslify-manifest\",\"state\":\"committing\",\"out\":\"" + JsonPath(o) + "\",\"project\":\"" + JsonPath(proj) + "\",\"data\":\"" + JsonPath(data) + "\",\"files\":[" +
                   ManifestEntryJson("Cfg.ini", ShaOf(o / L"Cfg.ini"), shaOld) + "," + ManifestEntryJson("New.txt", ShaOf(o / L"New.txt"), "") + "," +
                   ManifestEntryJson("Same.txt", ShaOf(o / L"Same.txt"), ShaOf(o / L"Same.txt")) + "," + ManifestEntryJson("Gone.txt", "00", "") + "]}");
     int rc = 0;
@@ -293,10 +311,28 @@ void TestRecovery() {
     auto proj2 = o / L"ESLification" / L"projects" / L"Old_2";
     std::filesystem::create_directories(proj2);
     WriteText(proj2 / L"out_manifest.json",
-              "{\"format\":\"skqeedit-eslify-manifest\",\"state\":\"committing\",\"out\":\"" + JsonPath(o) + "\",\"data\":\"" + JsonPath(data) + "\",\"files\":[" +
-                  ManifestEntryJson("Same.txt", ShaOf(o / L"Same.txt"), "") + "]}");
+              "{\"format\":\"skqeedit-eslify-manifest\",\"state\":\"committing\",\"out\":\"" + JsonPath(o) + "\",\"project\":\"" + JsonPath(proj2) + "\",\"plan\":\"" + JsonPath(temp / L"plan") +
+                  "\",\"data\":\"" + JsonPath(data) + "\",\"files\":[" + ManifestEntryJson("Same.txt", ShaOf(o / L"Same.txt"), "") + "]}");
+    std::filesystem::create_directories(temp / L"plan");
     out = E4RunBoth(L"eslify finish " + Q(proj2), &rc);
     CHECK(rc == 0 && StrAt(ReadJsonFile(proj2 / L"out_manifest.json"), "state") == "done");
+    CHECK(std::filesystem::exists(temp / L"plan" / L"committed.txt"));  // finish marks the plan the run was given as used
+    // the guards: a project the manifest does not name, a project outside the out folder's projects, a pex state path that is not <out>.pexpatch.state
+    auto proj3 = o / L"ESLification" / L"projects" / L"Old_3";
+    std::filesystem::create_directories(proj3);
+    const std::string head = "{\"format\":\"skqeedit-eslify-manifest\",\"state\":\"committing\",\"out\":\"" + JsonPath(o) + "\",";
+    WriteText(proj3 / L"out_manifest.json", head + "\"project\":\"" + JsonPath(proj2) + "\",\"data\":\"" + JsonPath(data) + "\",\"files\":[]}");
+    out = E4RunBoth(L"eslify rollback " + Q(proj3), &rc);
+    CHECK(rc == 2 && out.find("the manifest names the project") != std::string::npos && out.find("eslify rollback") != std::string::npos);
+    WriteText(proj3 / L"out_manifest.json", head + "\"project\":\"" + JsonPath(proj3) + "\",\"data\":\"" + JsonPath(data) + "\",\"files\":[],\"pex_state\":{\"path\":\"" +
+                                                JsonPath(temp / L"elsewhere.txt") + "\",\"sha256\":\"00\"}}");
+    out = E4RunBoth(L"eslify rollback " + Q(proj3), &rc);
+    CHECK(rc == 2 && out.find("pex_state path") != std::string::npos);
+    auto outside = temp / L"outside_project";
+    std::filesystem::create_directories(outside);
+    WriteText(outside / L"out_manifest.json", head + "\"project\":\"" + JsonPath(outside) + "\",\"data\":\"" + JsonPath(data) + "\",\"files\":[]}");
+    out = E4RunBoth(L"eslify finish " + Q(outside), &rc);
+    CHECK(rc == 2 && out.find("not a project folder under") != std::string::npos && out.find("eslify finish") != std::string::npos);
     std::filesystem::remove_all(temp, ec);
 }
 
@@ -535,6 +571,72 @@ void TestForeignCompaction() {
     std::filesystem::remove_all(temp, ec);
 }
 
+// H1 again, for records without an editor ID: the map document holds a content hash of each (a placed reference's base and position, a
+// navmesh's start, else the subrecord layout); a foreign compaction that swaps same-type records no longer passes. Without a hash or an
+// EDID the check says so.
+void TestForeignCompactionNoEdid() {
+    auto temp = TestTemp() / L"skqeedit_eslify10_foreign_hash";
+    std::error_code ec;
+    std::filesystem::remove_all(temp, ec);
+    eslify8::Fixture(temp);
+    auto data = temp / L"Data";
+    std::string hash803;
+    {
+        std::string err;
+        auto pl = Plugin::Open((data / L"TgtA.esp").wstring(), g_catalog, &err);
+        CHECK(pl != nullptr);
+        if (!pl) return;
+        const Record* rec = pl->Find(0x01000803);
+        CHECK(rec != nullptr);
+        if (rec) hash803 = skqe::edit::RecordIdentityHash(*pl, *rec);
+    }
+    CHECK(hash803.size() == 8);
+    auto writeDoc = [&](bool withHash) {
+        MapDocument md;
+        md.plugin = "TgtA.esp";
+        for (int i = 0; i < 4; ++i) {
+            MapRow r;
+            r.oldId = 0x2000 + i;
+            r.newId = 0x800 + i;
+            r.type = i == 0 ? "NPC_" : i == 1 ? "INFO" : i == 2 ? "DIAL" : "KYWD";
+            if (withHash && i == 3) r.hash = hash803;
+            md.rows.push_back(r);
+        }
+        IdentityOf((data / L"TgtA.esp").wstring(), &md.compacted);
+        std::string err;
+        return WriteMapDocument((data / L"ESLification" / L"TgtA.esp").wstring(), md, &err);
+    };
+    const Bytes real = ReadBytes(data / L"TgtA.esp");
+    auto foreign = [&] {
+        // the same IDs and types; the keyword at 0x803 has another layout
+        const uint32_t self = 0x01000000;
+        Bytes kw = Join({Sub("EDID", Str("K")), Sub("CNAM", Bytes{0, 0, 0, 0}), Sub("FULL", Str("x"))});
+        Bytes npc = Rec("NPC_", 0, self | 0x800, Join({Sub("EDID", Str("Npc"))}));
+        Bytes dial = Rec("DIAL", 0, self | 0x802, Join({Sub("EDID", Str("Topic"))}));
+        Bytes info = Rec("INFO", 0, self | 0x801, Join({Sub("EDID", Str("Line"))}));
+        Bytes tes4 = Join({Sub("HEDR", Hedr(1.71f, 5, 0x1000)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0)), Sub("INTV", Bytes{1, 0, 0, 0})});
+        WriteBytes(data / L"TgtA.esp", Join({Rec("TES4", 0x201, 0, tes4), Group(Label("NPC_"), 0, npc), Group(Label("DIAL"), 0, Join({dial, Group(self | 0x802, 7, info)})),
+                                              Group(Label("KYWD"), 0, Join({Rec("KYWD", 0, self | 0x803, kw), Rec("KYWD", 0, self | 0x900, kw)}))}));
+    };
+    int rc = 0;
+    // with the hash: replaced
+    CHECK(writeDoc(true));
+    foreign();
+    std::string out = E4RunBoth(eslify8::ScanArgs(temp, L""), &rc);
+    CHECK(out.find("replaced since") != std::string::npos);
+    // without: it passes, and the note says the identity is only checked by type
+    WriteBytes(data / L"TgtA.esp", real);
+    CHECK(writeDoc(false));
+    foreign();
+    out = E4RunBoth(eslify8::ScanArgs(temp, L""), &rc);
+    CHECK(out.find("replaced since") == std::string::npos && out.find("identity is not checked beyond the record types") != std::string::npos);
+    // a map document that does not read: not in effect, said
+    PutText(data / L"ESLification" / L"TgtA.esp.json", "{ not json");
+    out = E4RunBoth(eslify8::ScanArgs(temp, L""), &rc);
+    CHECK(out.find("identity not checked") != std::string::npos);
+    std::filesystem::remove_all(temp, ec);
+}
+
 // M6, M7 and the commit of a patch: --master patches one master at a time; a patch that changes while it is being renumbered is refused;
 // a failed move rolls a patch's commit back.
 void TestPatchCommit() {
@@ -545,16 +647,27 @@ void TestPatchCommit() {
     auto data = temp / L"Data";
     auto o = temp / L"out";
     int rc = 0;
-    // M7: the patch changes after it was read
+    // M7: the patch changes after it was read (the hook touches an out copy only: Data's file is never written)
+    std::filesystem::create_directories(o / L"ESLification");
+    std::filesystem::copy_file(data / L"Both.esp", o / L"Both.esp", std::filesystem::copy_options::overwrite_existing, ec);
+    const auto dataTree = E4Tree(data);
     _wputenv_s(L"SKQEEDIT_TEST_HOOKS", L"1");
     _wputenv_s(L"SKQEEDIT_ESLIFY_PATCH_TOUCH", L"1");
     std::string out = E4RunBoth(eslify8::PatchArgs(temp, o, L"Both.esp"), &rc);
     _wputenv_s(L"SKQEEDIT_ESLIFY_PATCH_TOUCH", L"");
     _wputenv_s(L"SKQEEDIT_TEST_HOOKS", L"");
     CHECK(rc == 2 && out.find("changed while it was being renumbered") != std::string::npos);
-    CHECK(!std::filesystem::exists(o / L"Both.esp"));
-    // the touched copy is Data's: put the fixture back
-    eslify8::Fixture(temp);
+    CHECK(E4Tree(data) == dataTree);
+    std::filesystem::remove(o / L"Both.esp", ec);
+    std::filesystem::remove_all(o, ec);
+    // the same hook with Data's copy as the patch: inert, Data untouched
+    _wputenv_s(L"SKQEEDIT_TEST_HOOKS", L"1");
+    _wputenv_s(L"SKQEEDIT_ESLIFY_PATCH_TOUCH", L"1");
+    out = E4RunBoth(eslify8::PatchArgs(temp, o, L"Both.esp", L"--dry-run"), &rc);
+    _wputenv_s(L"SKQEEDIT_ESLIFY_PATCH_TOUCH", L"");
+    _wputenv_s(L"SKQEEDIT_TEST_HOOKS", L"");
+    CHECK(out.find("changed while it was being renumbered") == std::string::npos && E4Tree(data) == dataTree);
+    std::filesystem::remove_all(o, ec);
     // M6: one master at a time
     out = E4RunBoth(eslify8::PatchArgs(temp, o, L"Both.esp", L"--master TgtA.esp"), &rc);
     if (rc != 0) printf("%s\n", out.c_str());
@@ -599,6 +712,7 @@ void TestEslifySeq() {
     eslify10::TestRunWritesSeq();
     eslify10::TestRunSeqOldFile();
     eslify10::TestRunNoStartGameQuest();
+    eslify10::TestRunSeqLongPath();
     eslify10::TestHooksInert();
     eslify10::TestLockOtherError();
     eslify10::TestRecovery();
@@ -608,5 +722,6 @@ void TestEslifySeq() {
     eslify10::TestSharedFace();
     eslify10::TestFitStates();
     eslify10::TestForeignCompaction();
+    eslify10::TestForeignCompactionNoEdid();
     eslify10::TestPatchCommit();
 }

@@ -15,6 +15,7 @@ struct ManifestEntry {
 // 0 = done; otherwise the problems are printed.
 int RecoverProject(bool rollback, const fs::path& project) {
     const char* who = rollback ? "eslify rollback" : "eslify finish";
+    g_who = who;  // the guard messages (WriteTextFile, RunPathOk) name this command
     const fs::path manifest = project / L"out_manifest.json";
     std::string text, err;
     skqe::Value mv;
@@ -33,6 +34,19 @@ int RecoverProject(bool rollback, const fs::path& project) {
         return 2;
     }
     if (const int rc = CheckOutFolder(who, outDir, Widen(StrOf(mv, "data")))) return rc;
+    // The project must be one of this out folder's own, the one the manifest names: a manifest copied or edited to point elsewhere
+    // would otherwise move files around in a folder it was never written for.
+    {
+        const fs::path projects = outDir / L"ESLification" / L"projects";
+        if (!InsideOrSame(project, projects) || SameFolder(project, projects)) {
+            fprintf(stderr, "%s: %ls is not a project folder under %ls: refused\n", who, project.c_str(), projects.c_str());
+            return 2;
+        }
+        if (!SameFolder(project, Widen(StrOf(mv, "project")))) {
+            fprintf(stderr, "%s: the manifest names the project %s, not %ls: refused\n", who, StrOf(mv, "project").c_str(), project.c_str());
+            return 2;
+        }
+    }
     RunLock lock;
     std::error_code ec;
     fs::create_directories(LP(outDir / L"ESLification"), ec);
@@ -59,6 +73,15 @@ int RecoverProject(bool rollback, const fs::path& project) {
     if (const skqe::Value* ps = mv.Find("pex_state")) {
         ManifestEntry e;
         e.dest = Widen(StrOf(*ps, "path"));
+        {
+            // The one place a run writes beside the out folder: <out>.pexpatch.state, nothing else.
+            std::wstring o = outDir.wstring();
+            while (!o.empty() && (o.back() == L'\\' || o.back() == L'/')) o.pop_back();
+            if (!SameFolder(e.dest, fs::path(o + L".pexpatch.state"))) {
+                fprintf(stderr, "%s: the manifest's pex_state path %s is not %ls.pexpatch.state: refused\n", who, StrOf(*ps, "path").c_str(), o.c_str());
+                return 2;
+            }
+        }
         e.rel = Narrow(e.dest.wstring());
         e.backup = project / L"backup" / e.dest.filename().wstring();
         e.sha = StrOf(*ps, "sha256");
@@ -118,6 +141,12 @@ int RecoverProject(bool rollback, const fs::path& project) {
     if (!WriteTextFile(manifest, PrettyJson(mv))) {
         fprintf(stderr, "%s: cannot write %ls\n", who, manifest.c_str());
         return 2;
+    }
+    // A plan folder this run was given is marked as used, as the run itself would have done.
+    if (!rollback) {
+        const std::string plan = StrOf(mv, "plan");
+        if (!plan.empty() && !SameFolder(Widen(plan), project) && fs::is_directory(LP(Widen(plan)), ec))
+            WriteTextFile(fs::path(Widen(plan)) / L"committed.txt", "run into " + Narrow(outDir.wstring()) + ", project " + Narrow(project.wstring()) + ", " + IsoUtcNow() + "\r\n");
     }
     printf("%s: %ls is marked \"%s\"; the next run into %ls is not blocked by it\n", who, manifest.c_str(), rollback ? "rolled_back" : "done", outDir.c_str());
     return 0;

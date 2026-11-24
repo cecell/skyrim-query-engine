@@ -9,3 +9,4 @@ XEDIT_FILTERS.md
 ITM_RULES.md
 build-*/
 work/
+__pycache__/

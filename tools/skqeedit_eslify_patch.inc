@@ -135,6 +135,11 @@ int CmdEslifyPatch(const std::vector<std::wstring>& args) {
             const char* what = st.fit.state == CatalogFit::Overridden ? "out copy not deployed / overridden in Data"
                                : st.fit.state == CatalogFit::Replaced ? "replaced since eslification"
                                                                       : "partly renumbered";
+            // With --master only that master is applied: the others are left for another run and do not stop this one.
+            if (!onlyMaster.empty() && Lower(m) != Lower(Narrow(fs::path(onlyMaster).filename().wstring()))) {
+                notes.push_back(m + ": its catalog map is not in effect [" + what + "]: left for another run (--master " + Narrow(onlyMaster) + " patches one master)");
+                continue;
+            }
             fprintf(stderr, "eslify patch: refused: %s names %s, whose catalog map is not in effect [%s]: %s\n", patchName.c_str(), m.c_str(), what, st.fit.reason.c_str());
             return 2;
         }
@@ -488,7 +493,7 @@ int CmdEslifyPatch(const std::vector<std::wstring>& args) {
     // ---- commit -----------------------------------------------------------------------------------------------------------------
     {
         long touch = 0;
-        if (TestHookNumber(L"SKQEEDIT_ESLIFY_PATCH_TOUCH", &touch) && touch) {  // test-only fault: the patch changes under the run
+        if (TestHookNumber(L"SKQEEDIT_ESLIFY_PATCH_TOUCH", &touch) && touch && InsideOrSame(srcPath, outDir) && RunPathOk(srcPath)) {  // test-only fault: the patch (an out copy only, never Data's) changes under the run
             std::ofstream t(LP(srcPath), std::ios::binary | std::ios::app);
             t.put('\0');
         }

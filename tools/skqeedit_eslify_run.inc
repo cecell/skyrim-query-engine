@@ -135,7 +135,7 @@ std::string WinErrorText(DWORD code) {
     return Narrow(w) + " (error " + std::to_string(code) + ")";
 }
 
-// Test-only fault hooks (SKQEEDIT_ESLIFY_FAIL_MOVE, SKQEEDIT_ESLIFY_PATCH_CORRUPT). They are compiled into every build (the tests run
+// Test-only fault hooks (SKQEEDIT_ESLIFY_FAIL_MOVE, SKQEEDIT_ESLIFY_PATCH_CORRUPT, SKQEEDIT_ESLIFY_PATCH_TOUCH). They are compiled into every build (the tests run
 // the release skqeedit.exe), so they are inert unless SKQEEDIT_TEST_HOOKS is exactly "1", and a hook's own value is read strictly: 1 to 9
 // digits and nothing else, with the return value of GetEnvironmentVariableW checked against the buffer.
 bool TestHookNumber(const wchar_t* name, long* out) {
@@ -790,6 +790,19 @@ int CmdEslifyRun(const std::vector<std::wstring>& args) {
     // ---- the map files, staged beside everything else ---------------------------------------------------------------------------
     {
         IdentityOf((staging / Widen(targetName)).wstring(), &finalDoc.compacted);
+        {
+            // A content hash for the renumbered records that have no editor ID (placed references, navmeshes, ...), read from the compacted
+            // plugin as it will be written: the catalog check compares a replaced copy of the plugin against it.
+            std::string herr;
+            auto stagedPlugin = skqe::Plugin::Open(LP(staging / Widen(targetName)).wstring(), cat, &herr);
+            if (stagedPlugin) {
+                const uint32_t self = static_cast<uint32_t>(stagedPlugin->masters().size());
+                for (auto& row : finalDoc.rows) {
+                    if (!row.placed || row.newId == row.oldId || !row.editorId.empty()) continue;
+                    if (const skqe::Record* rec = stagedPlugin->Find((self << 24) | (row.newId & 0xFFFFFF))) row.hash = skqe::edit::RecordIdentityHash(*stagedPlugin, *rec);
+                }
+            }
+        }
         for (const auto& d : deps) {
             if (d.status != "anomalous") continue;
             AnomalousPatch a;
@@ -868,6 +881,7 @@ int CmdEslifyRun(const std::vector<std::wstring>& args) {
     job.data = data;
     job.files = std::move(files);
     job.stampSha = stampSha;
+    if (!givenPlanDir.empty() && !SameFolder(givenPlanDir, project)) job.givenPlan = givenPlanDir;
     job.outside = &outside;
     job.maps.push_back({targetName, &map});
     job.dropStaging = dropStaging;

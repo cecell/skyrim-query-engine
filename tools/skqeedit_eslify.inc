@@ -733,7 +733,8 @@ int EslifyPlanCore(const PlanRequest& rq) {
         if (!overlay.empty()) {
             Value oc = Value::List();
             for (const std::string& n : {targetName + "_FormIDMap.txt", targetName + ".json"}) {
-                const fs::path p = fs::path(overlay) / L"ESLification" / Widen(n);
+                std::error_code eAbs;
+                const fs::path p = fs::absolute(fs::path(overlay) / L"ESLification" / Widen(n), eAbs);
                 Value v = Value::Map();
                 v.Set("path", S(Narrow(p.wstring())));
                 v.Set("sha256", S(FileSha256(p.wstring(), &sha) ? sha : std::string()));
