@@ -64,7 +64,7 @@ CATEGORIES = [
     ("C21", "locations, regions, encounter zones", "LCTN, REGN, ECZN, LCRT", lambda t, s: t in ("LCTN", "REGN", "ECZN", "LCRT")),
     ("C22", "factions and classes", "FACT, CLAS, OTFT, CSTY, VTYP", lambda t, s: t in ("FACT", "CLAS", "OTFT", "CSTY", "VTYP")),
     ("C23", "packages and idles", "PACK, IDLE", lambda t, s: t in ("PACK", "IDLE")),
-    ("C24", "weather and visuals", "WTHR, CLMT, IMGS, IMAD, LGTM, WATR, SOUN, SNDR, MUSC, MUST, EFSH",
+    ("C24", "weather, sound and visuals", "WTHR, CLMT, IMGS, IMAD, LGTM, WATR, SOUN, SNDR, MUSC, MUST, EFSH",
      lambda t, s: t in ("WTHR", "CLMT", "IMGS", "IMAD", "LGTM", "WATR", "SOUN", "SNDR", "MUSC", "MUST", "EFSH")),
     ("C25", "other", "any other record type", lambda t, s: True),
 ]
