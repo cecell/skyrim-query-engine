@@ -398,6 +398,25 @@ std::vector<std::string> LinesOf(const std::string& text) {
     return out;
 }
 
+// The same file by its resolved path (case-insensitive, junctions and links followed; the file need not exist).
+bool SamePathLoose(const std::wstring& a, const std::wstring& b) {
+    auto parts = [](const std::wstring& p) {
+        std::error_code ec;
+        std::filesystem::path c = std::filesystem::weakly_canonical(std::filesystem::path(p), ec);
+        if (ec) c = std::filesystem::absolute(std::filesystem::path(p), ec);
+        std::vector<std::wstring> v;
+        for (const auto& x : c) {
+            std::wstring w = x.wstring();
+            while (!w.empty() && (w.back() == L'\\' || w.back() == L'/')) w.pop_back();
+            if (w.empty()) continue;
+            for (auto& ch : w) ch = static_cast<wchar_t>(towlower(ch));
+            v.push_back(w);
+        }
+        return v;
+    };
+    return parts(a) == parts(b);
+}
+
 bool ReadText(const std::filesystem::path& p, std::string* out) {
     std::ifstream f(p, std::ios::binary);
     if (!f) return false;
@@ -434,6 +453,17 @@ bool PlanCheck(const Value& plan, const std::wstring& planDir, const std::wstrin
             FileStamp now;
             const std::string stampPath = StrOf(s, "path");
             const std::string where = stampPath.empty() ? std::string("in Data") : "(" + stampPath + ")";
+            // The plan must have read the copy that wins now: a newer copy in the out folder (an earlier run wrote it) would be
+            // missed by a plan that read Data's.
+            {
+                const std::wstring expected = PluginPathIn(data, overlay, name);
+                if (!SamePathLoose(stampPath.empty() ? data + L"\\" + Wide(name) : Wide(stampPath), expected)) {
+                    problems->push_back(name + ": the plan read " + (stampPath.empty() ? "Data's copy" : stampPath) + ", but the file it would read now is " + Narrow(expected) +
+                                        " (a newer copy)");
+                    badStamp.insert(Lower(name));
+                    continue;
+                }
+            }
             if (!StampFile(stampPath.empty() ? data + L"\\" + Wide(name) : Wide(stampPath), &now)) {
                 problems->push_back(name + ": cannot read the original " + where + " (it was there when the plan was made)");
                 badStamp.insert(Lower(name));

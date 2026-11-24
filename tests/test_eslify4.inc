@@ -352,7 +352,11 @@ void TestEslifyRunBackup() {
     WriteText(o / L"ESLification" / L"Test.esp_FormIDMap.txt", "an older map");
     WriteText(o / L"ESLification" / L"Test.esp.json", "{}");
     int rc = 0;
+    // An existing catalog map that is not the new numbering stops the run (M4), unless --replace-catalog-map says to replace it.
     std::string out = E4RunBoth(E4Run(temp, o), &rc);
+    CHECK(rc == 2 && out.find("catalog_map_differs") != std::string::npos && out.find("--replace-catalog-map") != std::string::npos);
+    CHECK(!std::filesystem::exists(o / L"Test.esp"));
+    out = E4RunBoth(E4Run(temp, o, L"--replace-catalog-map"), &rc);
     CHECK(rc == 0);
     const auto proj = E4Project(o, false);
     const std::string oldMap = "an older map", oldJson = "{}";
@@ -448,6 +452,347 @@ void TestEslifyRunOverlay() {
     std::filesystem::remove_all(temp, ec);
 }
 
+// ---- review round: stale and used plans, the commit, locks, junctions, the journal ------------------------------------
+
+// Test.esp, Test2.esp and Dep.esp (a dependent of both) in Data, as the overlay test has them.
+void E4OverlayFixture(const std::filesystem::path& temp) {
+    auto data = temp / L"Data";
+    std::filesystem::create_directories(data);
+    WriteBytes(data / L"Test.esp", EslifyPlugin(1.71f, true, {0x2000, 0x2001}));
+    WriteBytes(data / L"Test2.esp", EslifyPlugin(1.71f, true, {0x3000, 0x3001}));
+    WriteBytes(data / L"Dep.esp", E4DepOfTwo());
+    WriteText(temp / L"lo.txt", "*Test.esp\n*Test2.esp\n*Dep.esp\n");
+}
+
+std::string E4Sha(const std::filesystem::path& p) {
+    std::string sha;
+    FileSha256(p.wstring(), &sha);
+    return sha;
+}
+
+// The out folder's files other than the projects (what a refused or rolled back run must leave as it was).
+std::map<std::string, std::string> E4OutsideProjects(const std::filesystem::path& out) {
+    auto t = E4Tree(out);
+    for (auto it = t.begin(); it != t.end();) {
+        if (it->first.rfind("eslification\\projects\\", 0) == 0) it = t.erase(it);
+        else ++it;
+    }
+    return t;
+}
+
+bool E4Junction(const std::filesystem::path& link, const std::filesystem::path& target) {
+    std::wstring cmd = L"mklink /J \"" + link.wstring() + L"\" \"" + target.wstring() + L"\" >nul";
+    _wsystem((L"cmd /c \"" + cmd + L"\"").c_str());
+    std::error_code ec;
+    return std::filesystem::exists(link, ec);
+}
+
+size_t E4ProjectCount(const std::filesystem::path& out) {
+    size_t n = 0;
+    std::error_code ec;
+    for (const auto& e : std::filesystem::directory_iterator(out / L"ESLification" / L"projects", ec)) n += e.is_directory(ec);
+    return n;
+}
+
+// H1: a dry-run plan that read a plugin from Data is refused once the out folder holds a newer copy of it; a plan that was run
+// is not run again.
+void TestEslifyRunStalePlanAndReuse() {
+    auto temp = TestTemp() / L"skqeedit_eslify4_h1";
+    std::error_code ec;
+    std::filesystem::remove_all(temp, ec);
+    E4OverlayFixture(temp);
+    auto data = temp / L"Data";
+    const auto dataBefore = E4Tree(data);
+    auto o = temp / L"out";
+    int rc = 0;
+    std::string out = E4RunBoth(E4Run(temp, o, L"--dry-run", L"Test2.esp"), &rc);
+    CHECK(rc == 0);
+    const auto dry2 = E4Project(o, true, L"Test2.esp");
+    out = E4RunBoth(E4Run(temp, o), &rc);  // Test.esp: writes out\Dep.esp (the first renumbering)
+    CHECK(rc == 0);
+    const std::string depSha = E4Sha(o / L"Dep.esp");
+    const auto before = E4OutsideProjects(o);
+    out = E4RunBoth(L"eslify plan-check " + Q(dry2), &rc);
+    CHECK(rc == 2 && out.find("Dep.esp") != std::string::npos && out.find("a newer copy") != std::string::npos);
+    out = E4RunBoth(L"eslify run " + Q(dry2) + L" --out " + Q(o), &rc);
+    CHECK(rc == 2 && out.find("stale or refused") != std::string::npos && out.find("a newer copy") != std::string::npos);
+    CHECK(E4Sha(o / L"Dep.esp") == depSha && !std::filesystem::exists(o / L"Test2.esp") && E4OutsideProjects(o) == before);
+    // A plan that was run is not run again.
+    auto o2 = temp / L"out2";
+    out = E4RunBoth(E4Run(temp, o2, L"--dry-run"), &rc);
+    CHECK(rc == 0);
+    const auto dry = E4Project(o2, true);
+    out = E4RunBoth(L"eslify run " + Q(dry) + L" --out " + Q(o2), &rc);
+    CHECK(rc == 0);
+    CHECK(std::filesystem::exists(dry / L"committed.txt"));
+    const size_t projects = E4ProjectCount(o2);
+    const auto after = E4Tree(o2);
+    out = E4RunBoth(L"eslify run " + Q(dry) + L" --out " + Q(o2), &rc);
+    CHECK(rc == 2 && out.find("already run") != std::string::npos);
+    // The committed project itself is no plan to run either.
+    out = E4RunBoth(L"eslify run " + Q(E4Project(o2, false)) + L" --out " + Q(o2), &rc);
+    CHECK(rc == 2 && out.find("already run") != std::string::npos);
+    CHECK(E4Tree(o2) == after && E4ProjectCount(o2) == projects);
+    // L4: a committed project is not verified again (its plan no longer describes what the run read); the refusal says so.
+    out = E4RunBoth(L"eslify verify " + Q(E4Project(o2, false)) + L" --compacted " + Q(o2), &rc);
+    CHECK(rc == 2 && out.find("already wrote into its out folder") != std::string::npos);
+    CHECK(E4Tree(data) == dataBefore);
+    std::filesystem::remove_all(temp, ec);
+}
+
+// H2: an out file that is a hard link of a Data file (a mod manager's deploy) is never written into: moved away, not
+// overwritten; and when it cannot be moved (open in another program) the run stops before touching anything.
+void TestEslifyRunHardlinkedDestination() {
+    auto temp = TestTemp() / L"skqeedit_eslify4_hardlink";
+    std::error_code ec;
+    std::filesystem::remove_all(temp, ec);
+    E4Fixture(temp);
+    auto data = temp / L"Data";
+    auto o = temp / L"out";
+    std::filesystem::create_directories(o / L"ESLification");
+    const bool linked = CreateHardLinkW((o / L"Act.esp").c_str(), (data / L"Act.esp").c_str(), nullptr) != 0;
+    if (!linked) {
+        printf("  (no hard link could be made: H2 not run)\n");
+        std::filesystem::remove_all(temp, ec);
+        return;
+    }
+    const auto dataBefore = E4Tree(data);
+    const auto outBefore = E4OutsideProjects(o);
+    int rc = 0;
+    {
+        HANDLE h = CreateFileW((o / L"Act.esp").c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+        CHECK(h != INVALID_HANDLE_VALUE);
+        std::string out = E4RunBoth(E4Run(temp, o), &rc);
+        CHECK(rc == 2 && out.find("Act.esp") != std::string::npos && out.find("cannot be replaced") != std::string::npos);
+        CHECK(E4Tree(data) == dataBefore && E4OutsideProjects(o) == outBefore);
+        if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+    }
+    const Bytes oldAct = ReadBytes(data / L"Act.esp");
+    std::string out = E4RunBoth(E4Run(temp, o), &rc);
+    CHECK(rc == 0);
+    CHECK(E4Tree(data) == dataBefore);
+    CHECK(ReadBytes(o / L"Act.esp") != oldAct);
+    CHECK(ReadBytes(E4Project(o, false) / L"backup" / L"Act.esp") == oldAct);
+    std::filesystem::remove_all(temp, ec);
+}
+
+// H3: a junction under the out folder that leads into --data: nothing is written there.
+void TestEslifyRunJunctionIntoData() {
+    auto temp = TestTemp() / L"skqeedit_eslify4_junction";
+    std::error_code ec;
+    std::filesystem::remove_all(temp, ec);
+    E4Fixture(temp);
+    auto data = temp / L"Data";
+    const auto dataBefore = E4Tree(data);
+    int rc = 0;
+    for (int layout = 0; layout < 2; ++layout) {
+        auto o = temp / (layout ? L"out_b" : L"out_a");
+        std::filesystem::create_directories(layout ? o / L"ESLification" : o);
+        if (!E4Junction(layout ? o / L"ESLification" / L"projects" : o / L"ESLification", data)) {
+            printf("  (no junction could be made: H3 not run)\n");
+            break;
+        }
+        for (const wchar_t* more : {L"", L"--dry-run"}) {
+            std::string out = E4RunBoth(E4Run(temp, o, more), &rc);
+            CHECK(rc == 2 && out.find("inside Data") != std::string::npos);
+            CHECK(E4Tree(data) == dataBefore);
+        }
+    }
+    std::filesystem::remove_all(temp, ec);
+}
+
+// M1: a file already in the out folder byte for byte is listed as unchanged, with its own hash as the replaced one.
+void TestEslifyRunUnchangedInManifest() {
+    auto temp = TestTemp() / L"skqeedit_eslify4_unchanged";
+    std::error_code ec;
+    std::filesystem::remove_all(temp, ec);
+    E4Fixture(temp);
+    auto o1 = temp / L"out1", o2 = temp / L"out2";
+    int rc = 0;
+    std::string out = E4RunBoth(E4Run(temp, o1), &rc);
+    CHECK(rc == 0);
+    std::filesystem::create_directories(o2 / L"ESLification");
+    std::filesystem::copy_file(o1 / L"ESLification" / L"Test.esp_FormIDMap.txt", o2 / L"ESLification" / L"Test.esp_FormIDMap.txt", ec);
+    const std::string csvSha = E4Sha(o2 / L"ESLification" / L"Test.esp_FormIDMap.txt");
+    out = E4RunBoth(E4Run(temp, o2), &rc);
+    CHECK(rc == 0);
+    const auto proj = E4Project(o2, false);
+    Value mf = ReadJsonFile(proj / L"out_manifest.json");
+    int unchanged = 0, others = 0;
+    if (const Value* files = mf.Find("files"))
+        for (const Value& f : files->Items()) {
+            const Value* u = f.Find("unchanged");
+            if (StrAt(f, "path") == "ESLification\\Test.esp_FormIDMap.txt") {
+                CHECK(u && u->kind() == Value::Kind::Bool && u->AsBool() && StrAt(f, "replaced_sha256") == csvSha && StrAt(f, "sha256") == csvSha);
+                ++unchanged;
+            } else {
+                CHECK(!u && !f.Find("replaced_sha256"));
+                ++others;
+            }
+        }
+    CHECK(unchanged == 1 && others == 6);
+    CHECK(StrAt(mf, "state") == "done");
+    CHECK(!std::filesystem::exists(proj / L"backup" / L"ESLification" / L"Test.esp_FormIDMap.txt"));
+    CHECK(out.find("1 unchanged") != std::string::npos);
+    std::filesystem::remove_all(temp, ec);
+}
+
+// M2 / M5: a run that fails while it commits over files already in the out folder puts them back; a committing manifest of an
+// earlier run that did not finish refuses the next run; a destination that cannot be replaced stops the run before any move.
+void TestEslifyRunJournalAndRollback() {
+    auto temp = TestTemp() / L"skqeedit_eslify4_journal";
+    std::error_code ec;
+    std::filesystem::remove_all(temp, ec);
+    E4Fixture(temp);
+    auto data = temp / L"Data";
+    auto o = temp / L"out";
+    std::filesystem::create_directories(o / L"ESLification");
+    for (const wchar_t* n : {L"Act.esp", L"Miss.esp"}) std::filesystem::copy_file(data / n, o / n, ec);
+    const auto before = E4OutsideProjects(o);
+    int rc = 0;
+    // A failure on the second move: the first replaced file is restored, nothing new is left behind.
+    _wputenv_s(L"SKQEEDIT_ESLIFY_FAIL_MOVE", L"1");
+    std::string out = E4RunBoth(E4Run(temp, o), &rc);
+    _wputenv_s(L"SKQEEDIT_ESLIFY_FAIL_MOVE", L"");
+    CHECK(rc == 2 && out.find("rolled back") != std::string::npos && out.find("nothing was written") == std::string::npos);
+    CHECK(E4OutsideProjects(o) == before);
+    {
+        const auto proj = E4Project(o, false);
+        Value mf = ReadJsonFile(proj / L"out_manifest.json");
+        CHECK(StrAt(mf, "state") == "rolled_back");
+    }
+    // The next run is not blocked by a rolled back one.
+    out = E4RunBoth(E4Run(temp, o), &rc);
+    CHECK(rc == 0 && E4Sha(o / L"Act.esp") != E4Sha(data / L"Act.esp"));
+    {
+        Value mf = ReadJsonFile(E4Project(o, false) / L"out_manifest.json");
+        CHECK(StrAt(mf, "state") == "done");
+    }
+    // A manifest that says "committing" (a run that died) refuses the next one and says how to recover.
+    auto o2 = temp / L"out2";
+    std::filesystem::create_directories(o2 / L"ESLification" / L"projects" / L"Old_1");
+    WriteText(o2 / L"ESLification" / L"projects" / L"Old_1" / L"out_manifest.json", "{\"format\":\"skqeedit-eslify-manifest\",\"state\":\"committing\",\"files\":[]}");
+    const auto before2 = E4Tree(o2);
+    out = E4RunBoth(E4Run(temp, o2), &rc);
+    CHECK(rc == 2 && out.find("committing") != std::string::npos && out.find("Old_1") != std::string::npos && out.find("recover") != std::string::npos);
+    CHECK(E4Tree(o2) == before2);
+    // A destination that is open in another program (no delete sharing) stops the run before the first move.
+    auto o3 = temp / L"out3";
+    std::filesystem::create_directories(o3 / L"ESLification");
+    for (const wchar_t* n : {L"Act.esp", L"Miss.esp"}) std::filesystem::copy_file(data / n, o3 / n, ec);
+    const auto before3 = E4OutsideProjects(o3);
+    HANDLE h = CreateFileW((o3 / L"Miss.esp").c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    CHECK(h != INVALID_HANDLE_VALUE);
+    out = E4RunBoth(E4Run(temp, o3), &rc);
+    CHECK(rc == 2 && out.find("Miss.esp") != std::string::npos && out.find("cannot be replaced") != std::string::npos && out.find("nothing was written") != std::string::npos);
+    CHECK(E4OutsideProjects(o3) == before3);
+    {
+        const auto proj = E4Project(o3, false);
+        CHECK(!std::filesystem::exists(proj / L"backup") || E4Tree(proj / L"backup").empty());
+        CHECK(!std::filesystem::exists(proj / L"out_manifest.json"));  // refused before anything was journalled
+    }
+    if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+    std::filesystem::remove_all(temp, ec);
+}
+
+// M3: one run at a time per out folder; a lock file left by a dead run does not block.
+void TestEslifyRunLock() {
+    auto temp = TestTemp() / L"skqeedit_eslify4_lock";
+    std::error_code ec;
+    std::filesystem::remove_all(temp, ec);
+    E4Fixture(temp);
+    auto o = temp / L"out";
+    std::filesystem::create_directories(o / L"ESLification");
+    int rc = 0;
+    HANDLE h = CreateFileW((o / L"ESLification" / L"run.lock").c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    CHECK(h != INVALID_HANDLE_VALUE);
+    std::string out = E4RunBoth(E4Run(temp, o), &rc);
+    CHECK(rc == 2 && out.find("another eslify run") != std::string::npos);
+    CHECK(E4Tree(o).size() == 1 && E4Tree(o).count("eslification\\run.lock"));
+    if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+    // The leftover file (its process is gone) is no lock; the run removes it when it ends.
+    WriteText(o / L"ESLification" / L"run.lock", "left behind");
+    out = E4RunBoth(E4Run(temp, o), &rc);
+    CHECK(rc == 0);
+    CHECK(!std::filesystem::exists(o / L"ESLification" / L"run.lock"));
+    std::filesystem::remove_all(temp, ec);
+}
+
+// M4: the catalog map of the target is read from the out folder first; a different one stops the plan.
+void TestEslifyRunCatalogMapDiffers() {
+    auto temp = TestTemp() / L"skqeedit_eslify4_catalog";
+    std::error_code ec;
+    std::filesystem::remove_all(temp, ec);
+    E4Fixture(temp);
+    auto o = temp / L"out";
+    std::filesystem::create_directories(o / L"ESLification");
+    auto writeMap = [&](const char* rows) {
+        WriteText(o / L"ESLification" / L"Test.esp_FormIDMap.txt",
+                  std::string("\xEF\xBB\xBF# ESLification FormID Map v1\r\n!PLUGIN=Test.esp\r\n!MASTERBYTE=01\r\n!STAGING=Test.esp|D:\\Mods\\Test\\\r\n") + rows);
+    };
+    int rc = 0;
+    // A map that numbers the records differently.
+    writeMap("01002000|01000801\r\n01002001|01000800\r\n01002002|01000802\r\n01002003|01000803\r\n01002004|01000804\r\n");
+    const auto before = E4OutsideProjects(o);
+    std::string out = E4RunBoth(E4Run(temp, o, L"--dry-run"), &rc);
+    CHECK(rc == 2 && out.find("catalog_map_differs") != std::string::npos);
+    out = E4RunBoth(E4Run(temp, o), &rc);
+    CHECK(rc == 2 && out.find("catalog_map_differs") != std::string::npos);
+    CHECK(E4OutsideProjects(o) == before && !std::filesystem::exists(o / L"Test.esp"));
+    // The same numbering: no stop.
+    writeMap("01002000|01000800\r\n01002001|01000801\r\n01002002|01000802\r\n01002003|01000803\r\n01002004|01000804\r\n");
+    out = E4RunBoth(E4Run(temp, o), &rc);
+    CHECK(rc == 0);
+    std::filesystem::remove_all(temp, ec);
+}
+
+// L1: --out as the last argument, with no value, gets the required sentence. L2: --out in a game folder writes nothing.
+void TestEslifyRunOutArgs() {
+    auto temp = TestTemp() / L"skqeedit_eslify4_outargs";
+    std::error_code ec;
+    std::filesystem::remove_all(temp, ec);
+    E4Fixture(temp);
+    int rc = 0;
+    std::string out = E4RunBoth(L"eslify run --data " + Q(temp / L"Data") + L" --plugin Test.esp --out", &rc);
+    CHECK(rc == 2 && out.find("eslify run: --out is required: ") != std::string::npos && out.find(kE4Sentence) != std::string::npos);
+    auto game = temp / L"fakegame";
+    std::filesystem::create_directories(game / L"Data");
+    WriteText(game / L"SkyrimSE.exe", "x");
+    for (const auto& g : {game / L"Data", game / L"Data" / L"sub", game}) {
+        out = E4RunBoth(E4Run(temp, g), &rc);
+        CHECK(rc == 2);
+        CHECK(FilesIn(game / L"Data") == 0 && !std::filesystem::exists(game / L"ESLification") && !std::filesystem::exists(game / L"Data" / L"ESLification"));
+    }
+    std::filesystem::remove_all(temp, ec);
+}
+
+// A target with the .esl extension and no ESL flag: renumbered, no flag set, the run completes.
+void TestEslifyRunEslTarget() {
+    auto temp = TestTemp() / L"skqeedit_eslify4_esltarget";
+    std::error_code ec;
+    std::filesystem::remove_all(temp, ec);
+    E4Fixture(temp);
+    auto data = temp / L"Data";
+    std::filesystem::rename(data / L"Test.esp", data / L"Test.esl", ec);
+    // The dependent names Test.esl as its master.
+    WriteBytes(data / L"Act.esp", [] {
+        Bytes tes4 = Join({Sub("HEDR", Hedr(1.71f, 1, 0x801)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0)), Sub("MAST", Str("Test.esl")), Sub("DATA", Bytes(8, 0)),
+                           Sub("INTV", Bytes{1, 0, 0, 0})});
+        return Join({Rec("TES4", 0, 0, tes4), EslifyWeapGroup({Rec("WEAP", 0, 0x02000800, Weap("W", {0x01002000, 0x01002001}))})});
+    }());
+    for (const wchar_t* n : {L"Inact.esp", L"Anom.esp", L"Miss.esp", L"Free.esp"}) std::filesystem::remove(data / n, ec);
+    WriteText(temp / L"lo.txt", "*Test.esl\n*Act.esp\n");
+    auto o = temp / L"out";
+    int rc = 0;
+    std::string out = E4RunBoth(E4Run(temp, o, L"", L"Test.esl"), &rc);
+    if (rc != 0) printf("%s\n", out.c_str());
+    CHECK(rc == 0 && out.find("RESULT: PASSED") != std::string::npos);
+    Bytes b = ReadBytes(o / L"Test.esl");
+    CHECK(b.size() > 10 && (b[9] & 0x02) == 0);
+    CHECK(std::filesystem::exists(o / L"Act.esp") && std::filesystem::exists(o / L"ESLification" / L"Test.esl.json"));
+    std::filesystem::remove_all(temp, ec);
+}
+
 void RunEslify4Tests() {
     TestEslifyRunOutRules();
     TestEslifyRunPlugins();
@@ -456,4 +801,13 @@ void RunEslify4Tests() {
     TestEslifyRunStaleAndVerifyFail();
     TestEslifyRunBackup();
     TestEslifyRunOverlay();
+    TestEslifyRunStalePlanAndReuse();
+    TestEslifyRunHardlinkedDestination();
+    TestEslifyRunJunctionIntoData();
+    TestEslifyRunUnchangedInManifest();
+    TestEslifyRunJournalAndRollback();
+    TestEslifyRunLock();
+    TestEslifyRunCatalogMapDiffers();
+    TestEslifyRunOutArgs();
+    TestEslifyRunEslTarget();
 }

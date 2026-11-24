@@ -2561,7 +2561,7 @@ Exit codes: 0 done, 1 an op or check failed, 2 bad usage or unreadable input.)")
       runs): a plugin that is in the folder is read from there instead of Data (the target and the dependents alike;
       the dependents are the plugins of both folders); each stamp in plan.json records the path read, and plan-check,
       verify and run use it.
-  skqeedit eslify run --data <Data> --plugin X.esp --out <folder> [--load-order <plugins.txt>] [--all-plugins] [--dry-run] [--pex <exe>] [--no-scripts]
+  skqeedit eslify run --data <Data> --plugin X.esp --out <folder> [--load-order <plugins.txt>] [--all-plugins] [--dry-run] [--replace-catalog-map] [--pex <exe>] [--no-scripts]
   skqeedit eslify run <plan dir> --out <folder> [--all-plugins] [--dry-run] [--pex <exe>] [--no-scripts]
       Compacts the plugin into <folder>, the out folder, which is a mod of its own: <folder>\X.esp and every dependent
       that needed an update, <folder>\ESLification\X.esp_FormIDMap.txt (the catalog map) and X.esp.json / .csv (the map

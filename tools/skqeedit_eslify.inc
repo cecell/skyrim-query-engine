@@ -125,7 +125,7 @@ bool IsAnomalyCode(const std::string& c) {
 // What `eslify plan` and `eslify run` ask of the planner.
 struct PlanRequest {
     std::wstring data, plugin, loadOrder, outPlan, overlay;
-    bool overwrite = false, loadOrderGiven = false;
+    bool overwrite = false, loadOrderGiven = false, replaceCatalogMap = false;
 };
 
 int EslifyPlanCore(const PlanRequest& rq);
@@ -144,6 +144,7 @@ int CmdEslifyPlan(const std::vector<std::wstring>& args) {
         else if (a == L"--all-plugins") {
             // Every dependent in Data is planned, active or not; accepted for the command line of `eslify run`.
         } else if (a == L"--overwrite") rq.overwrite = true;
+        else if (a == L"--replace-catalog-map") rq.replaceCatalogMap = true;
         else {
             fprintf(stderr, "eslify plan: unknown option %ls\n", a.c_str());
             return 2;
@@ -421,9 +422,14 @@ int EslifyPlanCore(const PlanRequest& rq) {
     std::unordered_set<uint32_t> catalogNew;
     Value catalogInfo = Value::Map();
     {
-        const std::wstring cm = FindCatalogMap(data, targetName);
+        // The out folder's own catalog map first (an earlier run wrote it, and this one would replace it), then Data's.
+        std::wstring cm;
+        bool fromOut = false;
+        if (!overlay.empty()) cm = FindCatalogMap(overlay, targetName), fromOut = !cm.empty();
+        if (cm.empty()) cm = FindCatalogMap(data, targetName);
         if (!cm.empty()) {
             catalogInfo.Set("file", S(Narrow(fs::path(cm).filename().wstring())));
+            catalogInfo.Set("from", S(fromOut ? "out folder" : "Data"));
             EslMap em;
             std::string err;
             if (!ReadEslMap(cm, &em, &err)) {
@@ -453,6 +459,20 @@ int EslifyPlanCore(const PlanRequest& rq) {
                 catalogInfo.Set("only_in_catalog", I(static_cast<int64_t>(onlyCatalog)));
                 catalogInfo.Set("only_in_this_plan", I(static_cast<int64_t>(onlyPlan)));
                 catalogInfo.Set("identical", B(onlyCatalog == 0 && onlyPlan == 0));
+            }
+            // A map in the out folder that is not this numbering would be replaced by the run: stop, unless it is asked for.
+            if (fromOut) {
+                const Value* idv = catalogInfo.Find("identical");
+                const bool same = idv && idv->kind() == Value::Kind::Bool && idv->AsBool();
+                if (!same) {
+                    if (rq.replaceCatalogMap) {
+                        catalogInfo.Set("replace", B(true));
+                    } else {
+                        stops.push_back({"catalog_map_differs", targetName,
+                                         Narrow(cm) + " is in the out folder and is not the numbering this run would write (an unreadable file, another kind of map, or other rows); the run would replace it: "
+                                         "check it, or give --replace-catalog-map to replace it (the old file goes to the project's backup folder)"});
+                    }
+                }
             }
         }
     }
@@ -793,6 +813,23 @@ int CmdEslifyVerify(const std::vector<std::wstring>& args) {
     if (StrOf(plan, "format") != "skqeedit-eslify-plan") {
         fprintf(stderr, "eslify verify: %ls is not an eslify plan\n", planFile.c_str());
         return 2;
+    }
+    // The project of a run that wrote into an out folder cannot be verified again: the plan no longer describes what the run
+    // read (Data's listing now differs and the originals the run replaced are in the project's backup folder).
+    {
+        std::string mt;
+        skqe::Value mv;
+        if (ReadFileText((planDir / L"out_manifest.json").wstring(), &mt) && skqe::ParseJson(mt, &mv, &err)) {
+            const std::string st = StrOf(mv, "state");
+            if (st == "done" || st == "committing") {
+                fprintf(stderr,
+                        "eslify verify: %ls is the project of a run that already wrote into its out folder (out_manifest.json, state %s), so its plan no longer describes what the run read: it cannot "
+                        "be verified again. The run verified the staged plugins before it wrote anything and re-read every written file against the SHA-256 in out_manifest.json; "
+                        "verify a plan made before a run (eslify plan, or the dry-run's project) instead\n",
+                        planDir.c_str(), st.c_str());
+                return 2;
+            }
+        }
     }
     const skqe::Value* mapMember = plan.Find("map");
     MapDocument map;
