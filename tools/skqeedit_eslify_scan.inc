@@ -46,6 +46,7 @@ struct ScanHit {
     bool active = true;
     int overrides = 0, refs = 0;
     int count = 0;                       // injected records / missing references
+    std::string code, message;           // apply-map's refusal
     std::vector<std::string> examples;
 };
 
@@ -56,13 +57,14 @@ struct MapScan {
     std::string reason;
     bool absent = false;                 // the plugin is not in Data
     std::vector<ScanHit> toChange, anomalous, critical, unreadable;
+    std::vector<ScanHit> partly, dangling, refused;  // what `eslify patch` refuses through apply-map (partly renumbered / dangling / other)
     std::vector<std::string> scriptsToPatch, computed, notInMap;
     std::vector<std::pair<std::string, std::string>> facegen, voice;  // old path, new path
     std::vector<std::pair<std::string, int>> configs;                 // Data-relative path, pairs on old IDs
     std::vector<std::string> notes;
     bool Any() const { return Changes() || !unreadable.empty() || !notes.empty(); }  // something to print
     bool Changes() const {
-        return !toChange.empty() || !anomalous.empty() || !critical.empty() || !scriptsToPatch.empty() || !computed.empty() || !facegen.empty() ||
+        return !toChange.empty() || !anomalous.empty() || !partly.empty() || !dangling.empty() || !refused.empty() || !critical.empty() || !scriptsToPatch.empty() || !computed.empty() || !facegen.empty() ||
                !voice.empty() || !configs.empty();
     }
 };
@@ -146,6 +148,7 @@ int CmdEslifyScan(const std::vector<std::wstring>& args) {
     for (const auto& p : problems) Say("  catalog problem: %s\n", p.c_str());
 
     std::vector<MapScan> scans;
+    fs::path scratch;  // the map documents of the patch check
     std::set<std::string> unreadableScripts;
     std::vector<std::string> unreadableScriptsList;
     // The fit of every map first: the sources (archives, config files) are indexed once for all the plugins that are in effect.
@@ -183,6 +186,16 @@ int CmdEslifyScan(const std::vector<std::wstring>& args) {
         }
         ms.inEffect = true;
         if (!fit.note.empty()) ms.notes.push_back(fit.note);
+        // The map as the document `eslify patch` applies; written (to a scratch folder, never Data) when a dependent needs the dry run.
+        MapDocument doc;
+        std::string source, docErr;
+        const bool haveDoc = CatalogDocument(m, fit, &doc, &source, &docErr);
+        std::wstring docJson;
+        bool docWritten = false;
+        std::string docWriteErr;
+        OutputArgs dry;
+        dry.dryRun = true;
+        dry.data = data;
         // plugins
         for (const PluginRef& p : plugins) {
             if (Lower(p.name) == Lower(m.plugin)) continue;
@@ -210,7 +223,55 @@ int CmdEslifyScan(const std::vector<std::wstring>& args) {
                 x.examples = an.injected;
                 ms.anomalous.push_back(std::move(x));
             } else if (!an.visit.empty()) {
-                ms.toChange.push_back(h);
+                // Classified exactly as `eslify patch` does: the same apply-map dry run, with the catalog's map document.
+                std::string code, message;
+                std::vector<std::string> misses;
+                bool refusedHere = false;
+                if (!haveDoc) {
+                    // no map document: the check cannot run; the plugin is still offered
+                } else {
+                    if (!docWritten) {
+                        if (scratch.empty()) {
+                            std::error_code e3;
+                            scratch = fs::temp_directory_path(e3) / (L"skqeedit_scan_" + std::to_wstring(GetCurrentProcessId()));
+                            fs::create_directories(skqe::edit::LongPathOf(scratch), e3);
+                        }
+                        const std::wstring base = (scratch / (L"map" + std::to_wstring(mi))).wstring();
+                        docWritten = WriteMapDocument(base, doc, &docWriteErr);
+                        docJson = base + L".json";
+                    }
+                    if (docWritten) {
+                        skqe::Value op = skqe::Value::Map();
+                        op.Set("op", skqe::Value::Str("apply-map"));
+                        op.Set("map", skqe::Value::Str(Narrow(docJson)));
+                        op.Set("check_target", skqe::Value::Bool(false));
+                        RunResult r;
+                        RunOne(p.path, {op}, dry, &r);
+                        if (!r.ok) {
+                            refusedHere = true;
+                            if (!r.results.empty()) {
+                                code = r.results.back().code;
+                                message = r.results.back().message;
+                                misses = r.results.back().possibleMisses;
+                            }
+                        }
+                    } else if (ms.notes.empty() || ms.notes.back() != "the patch check could not run: " + docWriteErr) {
+                        ms.notes.push_back("the patch check could not run: " + docWriteErr);
+                    }
+                }
+                if (!refusedHere) {
+                    ms.toChange.push_back(h);
+                } else {
+                    ScanHit x = h;
+                    x.count = static_cast<int>(misses.size());
+                    x.code = code;
+                    x.message = message;
+                    for (size_t i = 0; i < misses.size() && i < 5; ++i) x.examples.push_back(misses[i]);
+                    if (code == "injected_records") ms.anomalous.push_back(std::move(x));
+                    else if (code == "new_id_references" || code == "made_for_compacted_copy") ms.partly.push_back(std::move(x));
+                    else if (code == "dangling_references") ms.dangling.push_back(std::move(x));
+                    else ms.refused.push_back(std::move(x));
+                }
             }
             if (an.missingRefs > 0) {
                 ScanHit x = h;
@@ -220,9 +281,8 @@ int CmdEslifyScan(const std::vector<std::wstring>& args) {
             }
         }
         // the files outside the plugins
-        MapDocument doc;
-        std::string source, err;
-        if (!CatalogDocument(m, fit, &doc, &source, &err)) {
+        std::string err = docErr;
+        if (!haveDoc) {
             ms.notes.push_back("the outside files were not checked: " + err);
         } else {
             skqe::edit::OutsideContext c;
@@ -262,6 +322,11 @@ int CmdEslifyScan(const std::vector<std::wstring>& args) {
         scans.push_back(std::move(ms));
     }
 
+    if (!scratch.empty()) {
+        std::error_code e4;
+        fs::remove_all(skqe::edit::LongPathOf(scratch), e4);
+    }
+
     // ---- the text ---------------------------------------------------------------------------------------------------
     size_t inEffect = 0, withSomething = 0, notInEffect = 0, absent = 0, nCritical = 0, nAnomalous = 0;
     std::string rep;  // the --report, tagged lines
@@ -297,6 +362,19 @@ int CmdEslifyScan(const std::vector<std::wstring>& args) {
                 tag("ANOMALOUS|" + ms.plugin + "|" + h.plugin + "|" + std::to_string(h.count) + "|" + ex);
             }
         }
+        auto sayRefused = [&](const std::vector<ScanHit>& v, const char* head, const char* tagName) {
+            if (v.empty()) return;
+            Say("  %s: %zu\n", head, v.size());
+            for (const auto& h : v) {
+                std::string ex;
+                for (size_t i = 0; i < h.examples.size(); ++i) ex += (ex.empty() ? "" : ", ") + h.examples[i];
+                Say("    %s%s: %s%s%s\n", h.plugin.c_str(), h.active ? "" : " (inactive)", h.code.c_str(), ex.empty() ? "" : " e.g. ", ex.c_str());
+                tag(std::string(tagName) + "|" + ms.plugin + "|" + h.plugin + "|" + h.code + "|" + std::to_string(h.count) + "|" + ex);
+            }
+        };
+        sayRefused(ms.partly, "PARTLY RENUMBERED (mix old and new IDs, or were made for a compacted copy: `eslify patch` refuses them, to be replaced)", "PARTLY");
+        sayRefused(ms.dangling, "DANGLING (point at IDs inside the new range that no record of the map holds: `eslify patch` refuses them)", "DANGLING");
+        sayRefused(ms.refused, "REFUSED by `eslify patch`", "REFUSED");
         if (!ms.critical.empty()) {
             Say("  CRITICAL references no record answers: %zu plugin(s)\n", ms.critical.size());
             for (const auto& h : ms.critical) {

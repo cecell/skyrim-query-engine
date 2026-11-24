@@ -448,10 +448,94 @@ void TestScanScripts() {
     std::filesystem::remove_all(temp, ec);
 }
 
+// M2: scan classifies like patch (the same apply-map dry run): a plugin patch refuses is not "to renumber".
+void TestScanClassify() {
+    auto temp = TestTemp() / L"skqeedit_eslify8_scan_m2";
+    std::error_code ec;
+    std::filesystem::remove_all(temp, ec);
+    Fixture(temp);
+    auto data = temp / L"Data";
+    // TgtC: own 0x800, 0x802, 0x900; its map has a gap at 0x801 (inside the range of new IDs)
+    WriteBytes(data / L"TgtC.esp", EslifyPlugin(1.71f, true, {0x800, 0x802, 0x900}, {}, 0x201));
+    PutText(data / L"ESLification" / L"TgtC.esp_FormIDMap.txt",
+            "# ESLification FormID Map v1\r\n!PLUGIN=TgtC.esp\r\n!MASTERBYTE=01\r\n!UPDATEDMASTERINDEX=-1\r\n!UPDATEBYTE=0\r\n!CELLMASTER=\r\n"
+            "01002000|01000800\r\n01002001|01000802\r\n");
+    // old and new IDs of TgtA mixed: partly renumbered
+    WriteBytes(data / L"Partly.esp", Dep({"Skyrim.esm", "TgtA.esp"}, {{0x02000800, "P1", {0x01002000, 0x01000801}}}));
+    // an override of a compacted record (a new ID) beside an old ID: made for another copy
+    WriteBytes(data / L"Slot.esp", Dep({"Skyrim.esm", "TgtA.esp"}, {{0x02000800, "S1", {0x01002000}}, {0x01000802, "SlotOvr", {}}}));
+    WriteBytes(data / L"Gap.esp", Dep({"Skyrim.esm", "TgtC.esp"}, {{0x02000800, "G1", {0x01002000, 0x01000801}}}));
+    WriteBytes(data / L"Clean.esp", Dep({"Skyrim.esm", "TgtC.esp"}, {{0x02000800, "K1", {0x01002001}}}));
+    {
+        Bytes good = Dep({"Skyrim.esm", "TgtA.esp"}, {{0x02000800, "T1", {0x01002000}}, {0x01002001, "T2", {}}});
+        WriteBytes(data / L"Trunc.esp", Bytes(good.begin(), good.end() - 7));
+    }
+    PutText(temp / L"lo.txt", "*TgtA.esp\n*TgtC.esp\n*Stale.esp\n*Partly.esp\n*Slot.esp\n*Gap.esp\n*Clean.esp\n*Trunc.esp\n");
+    const auto dataBefore = E4Tree(data);
+    int rc = -1;
+    std::string out = E4RunBoth(ScanArgs(temp, (L"--report " + Q(temp / L"report.txt")).c_str()), &rc);
+    if (rc != 0) printf("%s\n", out.c_str());
+    CHECK(rc == 0);
+    auto toRenumber = [&](const std::string& sec) {
+        const size_t pr = sec.find("plugins to renumber:");
+        std::string list;
+        if (pr == std::string::npos) return list;
+        size_t pos = sec.find('\n', pr);
+        while (pos != std::string::npos && pos + 5 <= sec.size() && sec.compare(pos + 1, 4, "    ") == 0) {
+            const size_t e = sec.find('\n', pos + 1);
+            list += sec.substr(pos + 1, e == std::string::npos ? std::string::npos : e - pos);
+            pos = e;
+        }
+        return list;
+    };
+    const std::string a = Section(out, "TgtA.esp (4 FormIDs renumbered):");
+    CHECK(!a.empty());
+    const std::string listA = toRenumber(a);
+    CHECK(listA.find("Stale.esp") != std::string::npos);
+    CHECK(listA.find("Partly.esp") == std::string::npos && listA.find("Slot.esp") == std::string::npos);
+    CHECK(Has(a, "PARTLY RENUMBERED") && Has(a, "Partly.esp") && Has(a, "new_id_references"));
+    CHECK(Has(a, "Slot.esp"));  // reported somewhere, not as clean
+    const std::string c = Section(out, "TgtC.esp (2 FormIDs renumbered):");
+    CHECK(!c.empty());
+    const std::string listC = toRenumber(c);
+    CHECK(listC.find("Clean.esp") != std::string::npos && listC.find("Gap.esp") == std::string::npos);
+    CHECK(Has(c, "DANGLING") && Has(c, "Gap.esp") && Has(c, "dangling_references"));
+    // the report
+    const std::string r = TextOf(temp / L"report.txt");
+    CHECK(Has(r, "PARTLY|TgtA.esp|Partly.esp|") && !Has(r, "PLUGIN|TgtA.esp|Partly.esp|") && !Has(r, "PLUGIN|TgtA.esp|Slot.esp|"));
+    CHECK(Has(r, "DANGLING|TgtC.esp|Gap.esp|") && !Has(r, "PLUGIN|TgtC.esp|Gap.esp|") && Has(r, "PLUGIN|TgtC.esp|Clean.esp|"));
+    // the --report UNREAD lines: a plugin that names the master but does not read
+    CHECK(Has(r, "UNREAD|TgtA.esp|Trunc.esp|"));
+    CHECK(Has(a, "not read: Trunc.esp"));
+    CHECK(E4Tree(data) == dataBefore);
+    std::filesystem::remove_all(temp, ec);
+}
+
+// A path into Data while the out folder holds another copy of that patch: refused (the out copy is the newer).
+void TestPatchStalePath() {
+    auto temp = TestTemp() / L"skqeedit_eslify8_patch_stale";
+    std::error_code ec;
+    std::filesystem::remove_all(temp, ec);
+    Fixture(temp);
+    auto data = temp / L"Data";
+    auto o = temp / L"out";
+    std::filesystem::create_directories(o / L"ESLification");
+    WriteBytes(o / L"Both.esp", Dep({"Skyrim.esm", "TgtA.esp", "TgtB.esp"}, {{0x03000800, "B1", {0x01000800, 0x02000800}}}));
+    const auto outBefore = E4Tree(o);
+    int rc = -1;
+    const std::wstring given = Q(data / L"Both.esp");
+    std::string out = E4RunBoth(PatchArgs(temp, o, given.c_str()), &rc);
+    CHECK(rc == 2 && Has(out, "already holds another copy of Both.esp"));
+    CHECK(E4Tree(o) == outBefore);
+    std::filesystem::remove_all(temp, ec);
+}
+
 }  // namespace eslify8
 
 void TestEslifyScanPatch() {
     eslify8::TestScan();
+    eslify8::TestScanClassify();
+    eslify8::TestPatchStalePath();
     eslify8::TestScanErrors();
     eslify8::TestScanScripts();
     eslify8::TestPatch();
