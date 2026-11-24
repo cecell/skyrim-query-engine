@@ -16,6 +16,7 @@ struct StateFile {
 struct CommitJob {
     const char* who = "eslify run";   // the command named in the messages
     fs::path outDir, project, staging, stagedState;
+    fs::path givenPlan;               // the plan folder a run was given (its committed.txt is written when the run, or `finish`, completes)
     std::string plugin;               // the manifest's "plugin"
     std::wstring data;
     std::vector<RunFile> files;       // sha filled; replacedSha / unchanged are set here
@@ -150,6 +151,7 @@ int CommitStaged(CommitJob& job) {
         mf.Set("out", S(Narrow(outDir.wstring())));
         mf.Set("data", S(Narrow(job.data)));
         mf.Set("project", S(Narrow(project.wstring())));
+        if (!job.givenPlan.empty()) mf.Set("plan", S(Narrow(job.givenPlan.wstring())));
         mf.Set("backup", S(Narrow((project / L"backup").wstring())));
         skqe::Value fl = skqe::Value::List();
         for (const auto& f : files) {
@@ -377,7 +379,7 @@ int CommitStaged(CommitJob& job) {
                 if (Lower(Narrow(want)) != Lower(Narrow(fs::path(Widen(f.rel)).filename().wstring()))) {
                     r.result = "failed";
                     r.detail = "cannot tell which plugin the seq file belongs to from its name";
-                } else if (!(doc = skqe::edit::Document::Open((outDir / Widen(job.plugin)).wstring(), &why)) || !skqe::edit::SeqEntriesOf(*doc, &entries, &why)) {
+                } else if (!(doc = skqe::edit::Document::Open(LP(outDir / Widen(job.plugin)).wstring(), &why)) || !skqe::edit::SeqEntriesOf(*doc, &entries, &why)) {
                     r.result = "failed";
                     r.detail = "the plugin cannot be read back to check the seq file: " + why;
                 } else {

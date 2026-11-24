@@ -95,7 +95,14 @@ std::unique_ptr<Plugin> Plugin::Open(const std::wstring& path, const PatternCata
     if (!p->Parse(error)) return nullptr;
     if (p->localized_) {
         std::string base = p->name_.substr(0, p->name_.find_last_of('.'));
-        p->strings_.Load(p->dir_, base, language);
+        // The string tables sit beside the plugin: a long folder name (MAX_PATH less room for the file name) needs the \?\ form as the plugin's own open does.
+        std::wstring dir = p->dir_;
+        if (dir.size() >= MAX_PATH - 40 && dir.size() > 2 && dir[1] == L':' && (dir[2] == L'\\' || dir[2] == L'/') && dir.compare(0, 4, L"\\\\?\\") != 0) {
+            for (auto& c : dir)
+                if (c == L'/') c = L'\\';
+            dir = L"\\\\?\\" + dir;
+        }
+        p->strings_.Load(dir, base, language);
     }
     return p;
 }

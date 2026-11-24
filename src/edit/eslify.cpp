@@ -320,7 +320,13 @@ std::wstring PluginPathIn(const std::wstring& data, const std::wstring& overlay,
     std::error_code ec;
     if (!overlay.empty()) {
         const std::filesystem::path p = std::filesystem::path(overlay) / Wide(name);
-        if (std::filesystem::is_regular_file(p, ec)) return p.wstring();
+        // The long-path form (a path over 260 characters). Only "not there" falls back to Data's copy; any other error
+        // (the overlay's copy exists but cannot be examined) returns the overlay path, so reading it reports the problem.
+        const auto st = std::filesystem::status(LongPathOf(p), ec);
+        // A path near MAX_PATH or past it is returned in the long form, so that every caller can open it.
+        auto result = [&] { return p.wstring().size() >= 240 ? LongPathOf(p).wstring() : p.wstring(); };
+        if (!ec && std::filesystem::is_regular_file(st)) return result();
+        if (ec && ec != std::errc::no_such_file_or_directory && ec != std::errc::not_a_directory) return result();
     }
     return (std::filesystem::path(data) / Wide(name)).wstring();
 }

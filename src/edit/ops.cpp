@@ -10782,9 +10782,16 @@ static bool MoveRetrying(const std::wstring& from, const std::wstring& to, DWORD
     }
 }
 
-bool CommitFiles(const std::vector<std::pair<std::wstring, std::wstring>>& moves, std::string* error, bool* intact) {
+std::filesystem::path LongPathOf(const std::filesystem::path& p);  // eslify.cpp
+
+bool CommitFiles(const std::vector<std::pair<std::wstring, std::wstring>>& movesIn, std::string* error, bool* intact) {
     if (intact) *intact = true;
-    auto narrow = [](const std::wstring& w) {
+    // A path near or past MAX_PATH is used in the \\?\ form for every call below (a long out folder); the others are left as given.
+    auto longForm = [](const std::wstring& w) { return w.size() >= 240 ? LongPathOf(std::filesystem::path(w)).wstring() : w; };
+    std::vector<std::pair<std::wstring, std::wstring>> moves;
+    for (const auto& m : movesIn) moves.emplace_back(longForm(m.first), longForm(m.second));
+    auto narrow = [](const std::wstring& w0) {
+        const std::wstring w = w0.compare(0, 4, L"\\\\?\\") == 0 ? w0.substr(4) : w0;  // messages name the path without the prefix
         int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
         std::string s(static_cast<size_t>(std::max(n, 0)), '\0');
         if (n > 0) WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), s.data(), n, nullptr, nullptr);

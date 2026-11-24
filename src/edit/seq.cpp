@@ -1,3 +1,4 @@
+#include "edit/eslify.h"
 #include "edit/seq.h"
 
 #include <windows.h>
@@ -86,7 +87,7 @@ bool WriteSeqFile(const std::wstring& path, const std::vector<uint32_t>& entries
     }
     std::filesystem::path p(path);
     std::error_code ec;
-    if (p.has_parent_path()) std::filesystem::create_directories(p.parent_path(), ec);
+    if (p.has_parent_path()) std::filesystem::create_directories(LongPathOf(p.parent_path()), ec);  // past MAX_PATH too
     if (ec) {
         if (error) *error = "cannot make the folder of " + Narrow(path);
         return false;
@@ -94,7 +95,7 @@ bool WriteSeqFile(const std::wstring& path, const std::vector<uint32_t>& entries
     const std::wstring temp = path + L".tmp" + std::to_wstring(GetCurrentProcessId());
     const Bytes bytes = SeqBytes(entries);
     {
-        std::ofstream o{std::filesystem::path(temp), std::ios::binary | std::ios::trunc};
+        std::ofstream o{LongPathOf(std::filesystem::path(temp)), std::ios::binary | std::ios::trunc};
         if (!o) {
             if (error) *error = "cannot write " + Narrow(temp);
             return false;
@@ -102,14 +103,14 @@ bool WriteSeqFile(const std::wstring& path, const std::vector<uint32_t>& entries
         o.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
         o.close();
         if (!o) {
-            DeleteFileW(temp.c_str());
+            DeleteFileW(LongPathOf(std::filesystem::path(temp)).c_str());
             if (error) *error = "cannot write " + Narrow(temp);
             return false;
         }
     }
     std::string commitError;
     if (!CommitFiles({{temp, path}}, &commitError)) {
-        DeleteFileW(temp.c_str());
+        DeleteFileW(LongPathOf(std::filesystem::path(temp)).c_str());
         if (error) *error = commitError;
         return false;
     }

@@ -1936,7 +1936,7 @@ void RunSeq(const OutsideContext& ctx, const DataFiles& files, OutsideResult* ou
     }
     if (entries.empty()) {
         if (haveOld)
-            out->notes.push_back("SEQ: " + rel + " (" + oldSrc.Label() + ") exists, but " + plugin + " has no start-game quest: no seq file is written; the old file lists quests that no longer need it");
+            out->warnings.push_back("SEQ: " + rel + " (" + oldSrc.Label() + ") exists, but " + plugin + " has no start-game quest: no seq file is written; the old file lists quests that no longer need it");
         return;
     }
     if (haveOld && !ctx.dryRun && ctx.map) {
@@ -2101,7 +2101,7 @@ bool RunOutsideFiles(const OutsideContext& ctx, OutsideResult* out) {
             if (!ctx.scanMode) return fail("pex.exe not found (give --pex, put it next to skqeedit.exe or on PATH), or run with --no-scripts");
             out->notes.push_back("scripts: not checked (pex.exe not found: give --pex, or --no-scripts)");
             scriptsOn = false;
-        } else if (ctx.catalogMapPath.empty() || !fs::is_regular_file(ctx.catalogMapPath, e2)) {
+        } else if (ctx.catalogMapPath.empty() || !fs::is_regular_file(LongPathOf(fs::path(ctx.catalogMapPath)), e2)) {
             if (!ctx.scanMode) return fail("the catalog map for pex is missing: " + NarrowOf(ctx.catalogMapPath));
             out->notes.push_back("scripts: not checked (the catalog map for pex is missing)");
             scriptsOn = false;

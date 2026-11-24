@@ -69,8 +69,11 @@ void TestLongPaths() {
     const std::filesystem::path face = o / L"Meshes" / L"Actors" / L"Character" / L"FaceGenData" / L"FaceGeom" / L"Test.esp" / L"00000800.nif";
     CHECK(face.wstring().size() > 270 && std::filesystem::exists(std::filesystem::path(L"\\\\?\\" + face.wstring())));
     CHECK((o / L"Test.esp").wstring().size() > 270 && std::filesystem::exists(std::filesystem::path(L"\\\\?\\" + (o / L"Test.esp").wstring())));
+    // the dry run reads the out folder's compacted copy over the long path (not Data's original): it is light already, so nothing to plan
     out = E4RunBoth(E4Run(temp, o, L"--dry-run"), &rc);
-    CHECK(rc == 0 && out.find("cannot") == std::string::npos);
+    CHECK(rc == 2 && out.find("already has the ESL flag") != std::string::npos && out.find("cannot") == std::string::npos);
+    // the out folder's copy past 260 characters is found (not Data's)
+    CHECK(skqe::edit::PluginPathIn((temp / L"Data").wstring(), o.wstring(), "Test.esp") == skqe::edit::LongPathOf(o / L"Test.esp").wstring());
     std::filesystem::remove_all(std::filesystem::path(L"\\\\?\\" + temp.wstring()), ec);
 }
 
