@@ -146,6 +146,7 @@ add_library(skqe STATIC
     src/record_diff.cpp
     src/bash_tags.cpp
     src/profile.cpp
+    src/patch_decisions.cpp
     src/bash_tags_run.cpp
     src/plugin_skip.cpp
     src/master_cache.cpp

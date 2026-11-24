@@ -365,6 +365,10 @@ std::vector<Value> ListEntries(const SigMap& m, const std::string& field) {
     return out;
 }
 
+void SortIfSetLike(const std::string& field, std::vector<Value>* values) {
+    if (SetLike(field)) SortValues(values);
+}
+
 std::string EntryKey(const Value& e) {
     if (e.kind() == Value::Kind::Map && !e.Members().empty()) return Dump(e.Members()[0].second);
     if (e.kind() == Value::Kind::List && !e.Items().empty()) return Dump(e.Items()[0]);
