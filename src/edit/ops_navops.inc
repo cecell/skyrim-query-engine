@@ -89,7 +89,7 @@
             }
             if (!f->scan) f->scan = navfin::ScanFile(*f->plugin, f->name);
             lo->rank[Lower(name)] = lo->files.size();
-            lo->files.push_back({name, f, f->scan});
+            lo->files.push_back({FinProperName(e.dataDir_, name), f, f->scan});
         }
         return true;
     }
@@ -609,7 +609,7 @@
 
         // The masters, in load order, before any record is copied (so none is placed out of order).
         for (const std::string& m : scoped) {
-            if (!AddMaster(m, false, e.dataDir_, true)) return false;
+            if (!AddMaster(m, false, e.dataDir_, true, true)) return false;
         }
         const navfin::View sv = NopViewOf(lo, scoped);
         // The area again by the scoped view (it is what is copied).
