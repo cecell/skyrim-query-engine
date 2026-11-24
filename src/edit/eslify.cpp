@@ -174,7 +174,7 @@ bool OwnIdsOf(const std::wstring& path, const PatternCatalog& catalog, std::unor
 // version (24 bytes), then its subrecords. Only the MAST names are read, so a plugin that is damaged further down still
 // tells whether it depends on the target.
 bool ReadTes4Masters(const std::wstring& path, std::vector<std::string>* masters, std::string* error) {
-    std::ifstream in(std::filesystem::path(path), std::ios::binary);
+    std::ifstream in(LongPathOf(std::filesystem::path(path)), std::ios::binary);
     if (!in) {
         *error = "cannot open the file";
         return false;
@@ -426,9 +426,25 @@ bool ReadText(const std::filesystem::path& p, std::string* out) {
 
 }  // namespace
 
+namespace {
+// A plugin name that goes into a path: a file name, nothing more (no folders, no drive, no "..").
+bool SafePluginName(const std::string& n) { return !n.empty() && n != "." && n != ".." && n.find_first_of("\\/:") == std::string::npos; }
+}  // namespace
+
 bool PlanCheck(const Value& plan, const std::wstring& planDir, const std::wstring& exePath, const std::wstring& patternsPath,
                std::vector<std::string>* problems, std::vector<std::string>* notes) {
     const size_t before = problems->size();
+    // Names read from plan.json become paths: refused before any is built.
+    {
+        std::vector<std::string> names{StrOf(plan, "plugin")};
+        if (const Value* dl = plan.Find("dependents"))
+            for (const Value& d : dl->Items()) names.push_back(StrOf(d, "plugin"));
+        if (const Value* st = plan.Find("stamps"))
+            for (const Value& d : st->Items()) names.push_back(StrOf(d, "plugin"));
+        for (const auto& n : names)
+            if (!SafePluginName(n)) problems->push_back("the plan names a plugin that is not a plain file name (\"" + n + "\"): it would leave its folder; the plan is refused");
+        if (problems->size() != before) return false;
+    }
     const std::wstring data = Wide(StrOf(plan, "data"));
     const std::wstring overlay = Wide(StrOf(plan, "overlay"));
     if (StrOf(plan, "format") != "skqeedit-eslify-plan") problems->push_back("it is not an eslify plan");
@@ -488,6 +504,17 @@ bool PlanCheck(const Value& plan, const std::wstring& planDir, const std::wstrin
     if (const Value* pt = inputs->Find("plugins_txt")) hashIs(Wide(StrOf(*pt, "path")), StrOf(*pt, "sha256"), "plugins.txt (" + StrOf(*pt, "path") + ")");
     if (const Value* files = inputs->Find("files"))
         for (const Value& f : files->Items()) hashIs(planDir + L"\\" + Wide(StrOf(f, "file")), StrOf(f, "sha256"), "the plan's file " + StrOf(f, "file"));
+    // The catalog map and map document in the out folder: as the plan saw them (a file placed there after a dry run would be replaced
+    // by the run unread; an empty hash is "was not there").
+    if (const Value* oc = inputs->Find("out_catalog_files"))
+        for (const Value& f : oc->Items()) {
+            const std::string want = StrOf(f, "sha256"), path = StrOf(f, "path");
+            std::string now;
+            const bool there = FileSha256(Wide(path), &now);
+            if (want.empty() && there) problems->push_back(path + " was not in the out folder when the plan was made and is now: plan again");
+            else if (!want.empty() && !there) problems->push_back(path + " was in the out folder when the plan was made and is gone: plan again");
+            else if (!want.empty() && Lower(now) != Lower(want)) problems->push_back(path + " changed since the plan was made: plan again");
+        }
     // Data's plugin listing (name, size, time). A plugin added or removed, a stamped one whose bytes changed (the stamps
     // above), or an unstamped one that now names the target as a master refuses the plan; a plugin merely touched (a
     // redeploy rewrites times) does not.

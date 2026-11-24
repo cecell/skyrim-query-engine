@@ -260,13 +260,17 @@ void CheckPexOutputs(const PexLog& log, const std::vector<std::string>& produced
 
 // ---- SEQ ------------------------------------------------------------------------------------------------------------
 
-// "SEQ: not regenerated (pending the SEQ generator)" when seq\<plugin base>.seq exists in any source (the DataFiles must
-// index "seq\" in archives to see it there), else "". *path = the seq file's path.
-std::string OutsideSeq(const DataFiles& files, const std::string& plugin, std::string* path = nullptr);
+// The Data-relative path of a plugin's seq file: "seq\<name without the plugin extension>.seq".
+std::string SeqRelPath(const std::string& plugin);
+
+// The old seq file against the list the renumbered plugin gives: every old entry must map through `map` (its object ID to the new
+// one; a row with no new ID keeps its ID) to an entry of `newEntries`, and the new list must hold nothing else. `ownIndex` is the
+// plugin's own index (the byte the entries start with). One text per difference; empty when the two agree (order is not compared).
+std::vector<std::string> SeqDifferences(const std::vector<uint8_t>& oldFile, const std::vector<uint32_t>& newEntries, const MapDocument& map, uint32_t ownIndex);
 
 // ---- The pass -----------------------------------------------------------------------------------------------------------
 
-// Scripts, configs, FaceGen, voice and the SEQ note for ctx.targetPlugin, written below ctx.stagingDir (nothing in a dry
+// Scripts, configs, FaceGen, voice and the SEQ file for ctx.targetPlugin, written below ctx.stagingDir (nothing in a dry
 // run). Files already in staging are overwritten. False only when the pass could not start (no map, pex needed and not
 // found, an unreadable formats file, Data missing); otherwise problems are in out->errors / warnings.
 bool RunOutsideFiles(const OutsideContext& ctx, OutsideResult* out);

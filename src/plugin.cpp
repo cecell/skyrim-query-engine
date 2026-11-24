@@ -65,7 +65,14 @@ std::unique_ptr<Plugin> Plugin::Open(const std::wstring& path, const PatternCata
     p->dir_ = path.substr(0, slash + 1);
     p->name_ = Narrow1252(path.substr(slash + 1));
 
-    p->file_ = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+    // An absolute drive path of MAX_PATH characters or more needs the \\?\ form to open at all (no other path is changed).
+    std::wstring openPath = path;
+    if (path.size() >= MAX_PATH && path.size() > 2 && path[1] == L':' && (path[2] == L'\\' || path[2] == L'/') && path.compare(0, 4, L"\\\\?\\") != 0) {
+        for (auto& c : openPath)
+            if (c == L'/') c = L'\\';
+        openPath = L"\\\\?\\" + openPath;
+    }
+    p->file_ = CreateFileW(openPath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
                            OPEN_EXISTING, 0, nullptr);
     if (p->file_ == INVALID_HANDLE_VALUE) {
         *error = "cannot open the file";

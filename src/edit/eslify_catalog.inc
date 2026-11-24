@@ -27,6 +27,20 @@ std::vector<CatalogMap> ListCatalogMaps(const std::wstring& data, const std::wst
             m.plugin = m.text.Plugin();
             if (!onlyPlugin.empty() && Lower(m.plugin) != Lower(onlyPlugin)) continue;
             m.fromOut = pass == 1;
+            {
+                // two maps for one plugin in the same folder, or an out map that differs from Data's (it replaces it): said, never silent
+                auto prev = byPlugin.find(Lower(m.plugin));
+                if (prev != byPlugin.end() && problems) {
+                    if (prev->second.fromOut == m.fromOut)
+                        problems->push_back(m.plugin + ": two compaction maps in " + Narrow(root) + "\\ESLification (" + Narrow(fs::path(prev->second.textPath).filename().wstring()) + " and " + file + "): the later one is used");
+                    else if (m.fromOut) {
+                        std::unordered_map<uint32_t, uint32_t> mo;
+                        for (const auto& r : m.text.rows)
+                            if (r.oldObj != r.newObj) mo[r.oldObj] = r.newObj;
+                        if (mo != prev->second.oldToNew) problems->push_back(m.plugin + ": the out folder's map differs from Data's: the out folder's is used");
+                    }
+                }
+            }
             for (const auto& r : m.text.rows)
                 if (r.oldObj != r.newObj) m.oldToNew[r.oldObj] = r.newObj;
             const fs::path json = fs::path(root) / L"ESLification" / (Wide(m.plugin) + L".json");
@@ -39,18 +53,14 @@ std::vector<CatalogMap> ListCatalogMaps(const std::wstring& data, const std::wst
     return list;
 }
 
-CatalogFit CheckCatalogMap(const CatalogMap& m, const std::wstring& data, const std::wstring& out, const PatternCatalog& catalog) {
+namespace {
+
+// One copy of the plugin against the map, by IDs.
+CatalogFit CheckCopy(const CatalogMap& m, const std::wstring& path, const PatternCatalog& catalog) {
     CatalogFit fit;
-    const std::wstring path = PluginPathIn(data, out, m.plugin);
-    std::error_code ec;
-    if (!std::filesystem::exists(LongPathOf(std::filesystem::path(path)), ec)) {
-        fit.state = CatalogFit::NotInData;
-        fit.reason = "the plugin is not in Data";
-        return fit;
-    }
     fit.compactedPath = path;
     std::string err;
-    auto pl = Plugin::Open(path, catalog, &err);
+    auto pl = Plugin::Open(LongPathOf(std::filesystem::path(path)).wstring(), catalog, &err);
     if (!pl) {
         fit.state = CatalogFit::Unreadable;
         fit.reason = "the plugin cannot be read (" + err + ")";
@@ -82,15 +92,102 @@ CatalogFit CheckCatalogMap(const CatalogMap& m, const std::wstring& data, const 
         fit.state = CatalogFit::Fits;
         return fit;
     }
-    if (oldOwn > 0 && oldOwn * 2 >= oldTotal) {
+    if (oldOwn > 0 && oldOwn == oldTotal) {
         fit.state = CatalogFit::Uncompacted;
-        fit.reason = "Data has the original, uncompacted plugin";
+        fit.reason = "the plugin is the original, uncompacted one";
+    } else if (oldOwn > 0) {
+        fit.state = CatalogFit::Partly;
+        fit.reason = "the plugin is partly renumbered: " + std::to_string(oldOwn) + " of " + std::to_string(oldTotal) + " old ID(s) of the map are still its records, " + std::to_string(newMissing) +
+                     " new ID(s) are not";
     } else {
         fit.state = CatalogFit::DoesNotFit;
         fit.reason = "the map does not fit the plugin: " + std::to_string(newMissing) + " of " + std::to_string(m.oldToNew.size()) + " new ID(s) are not its records, " +
                      std::to_string(oldOwn) + " old ID(s) still are";
     }
     return fit;
+}
+
+// The copy of the plugin against the identity the JSON map records: a different file is fine only when the records at the new IDs have the
+// type and EDID the map document lists.
+void CheckIdentity(const CatalogMap& m, const std::wstring& path, const PatternCatalog& catalog, CatalogFit* fit) {
+    if (m.jsonPath.empty() || fit->state != CatalogFit::Fits) return;
+    MapDocument j;
+    std::string err;
+    if (!ReadMapDocument(m.jsonPath, &j, &err) || !j.compacted.known) return;
+    FileIdentity now;
+    if (!IdentityOf(path, &now)) return;
+    if (now.size == j.compacted.size && now.crc32 == j.compacted.crc32) return;
+    auto pl = Plugin::Open(LongPathOf(std::filesystem::path(path)).wstring(), catalog, &err);
+    if (!pl) return;
+    const uint32_t self = static_cast<uint32_t>(pl->masters().size());
+    size_t checked = 0;
+    std::string firstBad;
+    for (const auto& r : j.rows) {
+        if (!r.placed || r.newId == r.oldId || (r.type.empty() && r.editorId.empty())) continue;
+        ++checked;
+        const Record* rec = pl->Find((self << 24) | (r.newId & 0xFFFFFF));
+        std::string edid;
+        if (rec) {
+            std::vector<Plugin::RawSub> subs;
+            if (pl->RawSubrecords(*rec, &subs))
+                for (const auto& s : subs)
+                    if (s.sig == "EDID") {
+                        edid.assign(s.bytes.begin(), s.bytes.end());
+                        while (!edid.empty() && edid.back() == '\0') edid.pop_back();
+                        break;
+                    }
+        }
+        if (!rec || (!r.type.empty() && rec->type != r.type) || (!r.editorId.empty() && edid != r.editorId)) {
+            if (firstBad.empty()) firstBad = r.type + " " + Hex6(r.newId) + (r.editorId.empty() ? std::string() : " " + r.editorId);
+        }
+    }
+    if (firstBad.empty()) {
+        fit->note = "the plugin is not the very file that was eslified (size or CRC32 differ from the map document), but its records at the new IDs have the listed types and EDIDs";
+        return;
+    }
+    fit->state = CatalogFit::Replaced;
+    fit->reason = "the plugin was replaced since it was eslified (it is not the file the map document records: size or CRC32 differ) and its records at the new IDs do not match the map's types and EDIDs (first: " +
+                  firstBad + ")";
+}
+
+}  // namespace
+
+CatalogFit CheckCatalogMap(const CatalogMap& m, const std::wstring& data, const std::wstring& out, const PatternCatalog& catalog) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const std::wstring dataPath = (fs::path(data) / Wide(m.plugin)).wstring();
+    const std::wstring outPath = out.empty() ? std::wstring() : (fs::path(out) / Wide(m.plugin)).wstring();
+    const bool haveData = fs::is_regular_file(LongPathOf(fs::path(dataPath)), ec);
+    const bool haveOut = !outPath.empty() && fs::is_regular_file(LongPathOf(fs::path(outPath)), ec);
+    if (!haveData && !haveOut) {
+        CatalogFit fit;
+        fit.state = CatalogFit::NotInData;
+        fit.reason = "the plugin is not in Data or the out folder";
+        return fit;
+    }
+    // The game loads Data's copy; the out folder's copy is what a run wrote there, to be deployed.
+    auto check = [&](const std::wstring& p) {
+        CatalogFit f = CheckCopy(m, p, catalog);
+        CheckIdentity(m, p, catalog, &f);
+        return f;
+    };
+    if (haveData && haveOut) {
+        std::string a, b;
+        if (FileSha256(dataPath, &a) && FileSha256(outPath, &b) && a == b) return check(dataPath);
+        CatalogFit fd = check(dataPath);
+        if (fd.state == CatalogFit::Fits) {
+            fd.note += std::string(fd.note.empty() ? "" : "; ") + "the out folder holds another copy of the plugin than Data: the game loads Data's, which is the one checked";
+            return fd;
+        }
+        CatalogFit fo = check(outPath);
+        if (fo.state == CatalogFit::Fits) {
+            fd.state = CatalogFit::Overridden;
+            fd.reason = "the out folder's copy fits the map, but Data holds another copy that wins in the game and does not (" + fd.reason +
+                        "): the out copy is not deployed, or Data's was reinstalled over it";
+        }
+        return fd;
+    }
+    return check(haveData ? dataPath : outPath);
 }
 
 bool CatalogDocument(const CatalogMap& m, const CatalogFit& fit, MapDocument* doc, std::string* source, std::string* error) {

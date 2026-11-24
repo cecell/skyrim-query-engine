@@ -58,6 +58,13 @@ struct OutsideContext {
     bool scanMode = false;
     // eslify scan: one DataFiles for every plugin scanned (opened with AddArchivePrefixes of each); the pass uses it instead of its own.
     const class DataFiles* sharedFiles = nullptr;
+    // The SEQ file: the plugin to read the start-game quests from. In a real run the RENUMBERED target (the staged copy); in a dry run
+    // the source copy (the list is the same size; no bytes are made). Empty: the target's seq file is not looked at (eslify patch and
+    // scan: the target is not rewritten there).
+    std::wstring seqPluginPath;
+    // Plugins the run rewrites whose own seq file might name the target's quests: (plugin name, the target's index in its master list).
+    // A seq file of one that holds an entry with that index gets a note: it is not renumbered here.
+    std::vector<std::pair<std::string, uint32_t>> seqDependents;
 };
 
 // The scripts part of the result, as pex's log tells it.
@@ -77,7 +84,7 @@ struct OutsideResult {
     std::vector<std::string> warnings;     // things that will not work once the plugin is light, unreadable scripts, ...
     std::vector<std::string> errors;       // a file that could not be produced: the run must not commit
     std::vector<std::string> configLines;  // the config report, tagged lines (MAP, KEEP, WARN, GAP, FILE, ...)
-    std::vector<std::string> pending;      // files this pass cannot regenerate yet ("seq\X.seq")
+    std::vector<std::string> pending;      // files this pass cannot regenerate (none today: the seq file is generated)
     std::wstring pexState;                 // the pex state file a real run kept (stateOut); the commit moves it to <out>.pexpatch.state
     ScriptFindings scripts;
     size_t Count(OutsideKind k) const { return counts[static_cast<size_t>(k)]; }

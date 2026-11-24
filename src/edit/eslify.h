@@ -154,9 +154,15 @@ struct CatalogMap {
 std::vector<CatalogMap> ListCatalogMaps(const std::wstring& data, const std::wstring& out, const std::string& onlyPlugin, std::vector<std::string>* problems);
 
 struct CatalogFit {
-    enum State { Fits, NotInData, Uncompacted, DoesNotFit, Unreadable } state = NotInData;
+    // Fits: the plugin the game loads is the one the map describes. NotInData: no copy in Data or the out folder. Uncompacted: the copy
+    // is the original (every moved old ID is its record). Partly: some moved old IDs are its records and some are not (a plugin renumbered
+    // by hand or by another tool). DoesNotFit: the map names records it does not hold. Overridden: the out folder's copy fits, but Data
+    // holds another one that wins in the game and does not (the out copy is not deployed, or was overridden). Replaced: the copy is not the
+    // file that was eslified (size / CRC32 of the map document differ) and its records at the new IDs differ in type or EDID.
+    enum State { Fits, NotInData, Uncompacted, DoesNotFit, Unreadable, Partly, Overridden, Replaced } state = NotInData;
     std::string reason;                          // for a state other than Fits
-    std::wstring compactedPath;                  // the plugin as the out folder, else Data, holds it
+    std::string note;                            // for Fits: a thing worth saying (the copies differ, or the file is another build of the same compaction)
+    std::wstring compactedPath;                  // the plugin as the game loads it: Data's copy, else the out folder's
     std::unordered_set<uint32_t> own;            // its own object IDs
     std::unordered_set<uint32_t> targetIds;      // own + the old IDs: what AnalyseDependent reads as the target's records
     std::unordered_set<uint32_t> newIds;         // the new IDs of the map

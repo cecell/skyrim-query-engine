@@ -7,7 +7,9 @@
 #include <set>
 
 #include "edit/eslify_files.h"
+#include "edit/document.h"
 #include "edit/eslmap.h"
+#include "edit/seq.h"
 #include "nif/nif_lib.h"
 #include "nif/nif_source.h"
 
@@ -159,7 +161,7 @@ void ListDisk(const std::wstring& root, const std::string& prefix, bool recursiv
     if (root.empty()) return;
     std::error_code ec;
     fs::path dir = LongPath(fs::path(root) / WideOf(prefix));
-    if (!fs::is_directory(dir, ec)) return;
+    if (!fs::is_directory(LongPath(dir), ec)) return;
     const std::wstring base = dir.wstring();
     auto add = [&](const fs::path& p) {
         std::wstring w = p.wstring();
@@ -1155,8 +1157,9 @@ ConfigRemap RemapConfig(const ConfigFormat& format, const std::string& bytes, co
             ++pos;
         }
     }
-    // Note: std::regex matches recursively, so a user `regex` over a very large file can overflow the stack; keep them simple and
-    // anchored on literal text.
+    // Note: a format's `regex` lines (the built-in ones and any in a user's eslify_config_formats.txt) run on std::regex, which matches
+    // recursively: over a large file a pattern with alternation or nested repeats can overflow the stack and end the process. Keep the
+    // patterns simple, anchored on literal text, and avoid `(a|b)*` over whole lines.
     for (const auto& src : format.regexes) {
         std::string conv, why;
         std::vector<std::string> names;
@@ -1697,8 +1700,8 @@ bool RunPexPatch(const PexOptions& opt, PexResult* out) {
         }
     }
     // pex's record of what it already did to the copies in the out folder
-    if (!opt.stateIn.empty() && fs::is_regular_file(opt.stateIn, ec)) {
-        fs::copy_file(opt.stateIn, scratchState, fs::copy_options::overwrite_existing, ec);
+    if (!opt.stateIn.empty() && fs::is_regular_file(LongPath(opt.stateIn), ec)) {
+        fs::copy_file(LongPath(opt.stateIn), LongPath(scratchState), fs::copy_options::overwrite_existing, ec);
         if (ec) {
             out->errors.push_back("cannot copy pex's state file " + NarrowOf(opt.stateIn) + ": " + ec.message());
             return false;
@@ -1853,9 +1856,9 @@ bool RunPexPatch(const PexOptions& opt, PexResult* out) {
         out->files.push_back(std::move(pf));
     }
     std::sort(out->files.begin(), out->files.end(), [](const PexFile& a, const PexFile& b) { return ToLower(a.path) < ToLower(b.path); });
-    if (out->errors.empty() && !opt.stateOut.empty() && fs::is_regular_file(scratchState, ec)) {
+    if (out->errors.empty() && !opt.stateOut.empty() && fs::is_regular_file(LongPath(scratchState), ec)) {
         fs::create_directories(LongPath(fs::path(opt.stateOut).parent_path()), ec);
-        fs::copy_file(scratchState, opt.stateOut, fs::copy_options::overwrite_existing, ec);
+        fs::copy_file(LongPath(scratchState), LongPath(opt.stateOut), fs::copy_options::overwrite_existing, ec);
         if (ec) out->errors.push_back("cannot keep pex's state file at " + NarrowOf(opt.stateOut) + ": " + ec.message());
         else out->statePath = opt.stateOut;
     }
@@ -1864,22 +1867,107 @@ bool RunPexPatch(const PexOptions& opt, PexResult* out) {
 
 // ---- SEQ --------------------------------------------------------------------------------------------------------------
 
-std::string OutsideSeq(const DataFiles& files, const std::string& plugin, std::string* path) {
-    // Not regenerated yet. To wire a generator in later: take the start-game quest FormIDs of the renumbered target plugin
-    // and write them as the seq file into <staging>\seq\<plugin base>.seq (SeqEntriesOf on the renumbered document, then
-    // WriteSeqFile), record it as an OutsideKind::Seq file, and drop the note and the pending entry. This is the one place
-    // that knows a seq file is involved.
-    const size_t dot = plugin.find_last_of('.');
-    const std::string rel = "seq\\" + (dot == std::string::npos ? plugin : plugin.substr(0, dot)) + ".seq";
-    DataSource s;
-    if (!files.Find(rel, &s)) return std::string();
-    if (path) {
-        *path = rel;
-        for (const auto& lf : files.List("seq\\", false))
-            if (eslfiles::ToLower(lf.path) == eslfiles::ToLower(rel)) *path = lf.path;
-    }
-    return "SEQ: not regenerated (pending the SEQ generator)";
+std::string SeqRelPath(const std::string& plugin) {
+    return "seq\\" + eslfiles::NarrowOf(SeqFileNameOf(eslfiles::WideOf(plugin)));
 }
+
+std::vector<std::string> SeqDifferences(const std::vector<uint8_t>& oldFile, const std::vector<uint32_t>& newEntries, const MapDocument& map, uint32_t ownIndex) {
+    std::vector<std::string> out;
+    auto hex8 = [](uint32_t v) { return eslfiles::HexOf(v, 8, false); };
+    std::map<uint32_t, uint32_t> toNew;
+    for (const auto& r : map.rows)
+        if (r.placed) toNew[r.oldId & 0xFFFFFF] = r.newId & 0xFFFFFF;
+    std::set<uint32_t> newSet(newEntries.begin(), newEntries.end()), mappedOld;
+    if (oldFile.size() % 4 != 0) out.push_back("the old seq file's size (" + std::to_string(oldFile.size()) + " bytes) is not a multiple of 4: its last bytes are ignored");
+    for (size_t i = 0; i + 4 <= oldFile.size(); i += 4) {
+        const uint32_t e = oldFile[i] | oldFile[i + 1] << 8 | oldFile[i + 2] << 16 | static_cast<uint32_t>(oldFile[i + 3]) << 24;
+        if ((e >> 24) != ownIndex) {
+            out.push_back("the old seq file lists " + hex8(e) + ", which does not start with the plugin's own index (" + eslfiles::HexOf(ownIndex, 2, false) + "): it is not renumbered");
+            continue;
+        }
+        auto m = toNew.find(e & 0xFFFFFF);
+        const uint32_t now = (ownIndex << 24) | (m == toNew.end() ? (e & 0xFFFFFF) : m->second);
+        mappedOld.insert(now);
+        if (!newSet.count(now)) out.push_back("the old seq file lists " + hex8(e) + " (" + hex8(now) + " after the renumbering), which is not a start-game quest of the plugin now");
+    }
+    for (uint32_t e : newEntries)
+        if (!mappedOld.count(e)) out.push_back("the new seq file lists " + hex8(e) + ", which the old file did not have (once renumbered)");
+    return out;
+}
+
+namespace {
+
+// The seq notes and file of the pass.
+void RunSeq(const OutsideContext& ctx, const DataFiles& files, OutsideResult* out) {
+    using namespace eslfiles;
+    // A rewritten plugin whose own seq file names the target's index: out of scope, said.
+    for (const auto& [dep, index] : ctx.seqDependents) {
+        const std::string rel = SeqRelPath(dep);
+        DataSource src;
+        std::vector<uint8_t> bytes;
+        std::string why;
+        if (!files.Find(rel, &src) || !files.Read(rel, &bytes, &src, &why)) continue;
+        size_t n = 0;
+        for (size_t i = 0; i + 4 <= bytes.size(); i += 4)
+            if (bytes[i + 3] == (index & 0xFF)) ++n;
+        if (n) out->notes.push_back("SEQ: " + rel + " (" + src.Label() + ") of " + dep + " has " + std::to_string(n) + " entr" + (n == 1 ? "y" : "ies") + " that start with " + HexOf(index, 2, false) +
+                                    ", the index of " + ctx.targetPlugin + " in " + dep + ": a dependent's own seq file for the target's quests is not regenerated here; check it");
+    }
+    if (ctx.seqPluginPath.empty()) return;
+    const std::string plugin = ctx.targetPlugin;
+    const std::string rel = SeqRelPath(plugin);
+    std::string why;
+    std::unique_ptr<Document> doc = Document::Open(LongPath(fs::path(ctx.seqPluginPath)).wstring(), &why);
+    if (!doc) {
+        out->errors.push_back("SEQ: cannot read " + plugin + " (" + NarrowOf(ctx.seqPluginPath) + "): " + why);
+        return;
+    }
+    std::vector<uint32_t> entries;
+    if (!SeqEntriesOf(*doc, &entries, &why)) {
+        out->errors.push_back("SEQ: " + plugin + ": " + why);
+        return;
+    }
+    DataSource oldSrc;
+    std::vector<uint8_t> oldBytes;
+    bool haveOld = files.Find(rel, &oldSrc);
+    if (haveOld) {
+        haveOld = files.Read(rel, &oldBytes, &oldSrc, &why);
+        if (!haveOld) out->warnings.push_back("SEQ: the old " + rel + " cannot be read (" + why + "): it is not compared");
+    }
+    if (entries.empty()) {
+        if (haveOld)
+            out->notes.push_back("SEQ: " + rel + " (" + oldSrc.Label() + ") exists, but " + plugin + " has no start-game quest: no seq file is written; the old file lists quests that no longer need it");
+        return;
+    }
+    if (haveOld && !ctx.dryRun && ctx.map) {
+        const auto diff = SeqDifferences(oldBytes, entries, *ctx.map, ctx.ownIndex);
+        for (size_t i = 0; i < diff.size() && i < 20; ++i) out->warnings.push_back("SEQ: " + diff[i]);
+        if (diff.size() > 20) out->warnings.push_back("SEQ: " + std::to_string(diff.size() - 20) + " more differences between the old and the new seq file");
+    }
+    const Bytes bytes = SeqBytes(entries);
+    OutsideFile f;
+    f.path = rel;
+    f.kind = OutsideKind::Seq;
+    f.source = "generated";
+    if (!ctx.dryRun) {
+        const fs::path target = fs::path(ctx.stagingDir) / WideOf(rel);
+        std::string err;
+        if (!IsSafeDataPath(rel) || !Inside(target, fs::path(ctx.stagingDir), false)) {
+            out->errors.push_back("refusing to write " + rel + ": it would not stay inside the staging folder");
+            return;
+        }
+        if (!WriteSeqFile(target.wstring(), entries, true, &err, {ctx.seqPluginPath})) {
+            out->errors.push_back("SEQ: " + err);
+            return;
+        }
+        f.size = bytes.size();
+        f.sha256 = Sha256Of(bytes);
+    }
+    out->files.push_back(f);
+    ++out->counts[static_cast<size_t>(OutsideKind::Seq)];
+}
+
+}  // namespace
 
 // ---- The pass ---------------------------------------------------------------------------------------------------------
 
@@ -1976,7 +2064,7 @@ bool RunOutsideFiles(const OutsideContext& ctx, OutsideResult* out) {
     };
     if (!ctx.map) return fail("no map document given");
     if (ctx.targetPlugin.empty()) return fail("no target plugin given");
-    if (!fs::is_directory(ctx.dataDir, ec)) return fail("the Data folder " + NarrowOf(ctx.dataDir) + " does not exist");
+    if (!fs::is_directory(LongPath(ctx.dataDir), ec)) return fail("the Data folder " + NarrowOf(ctx.dataDir) + " does not exist");
     if (!ctx.dryRun) {
         if (ctx.stagingDir.empty()) return fail("no staging folder given");
         if (Inside(fs::path(ctx.stagingDir), fs::path(ctx.dataDir))) return fail("the staging folder is inside the Data folder; Data is never written");
@@ -2260,11 +2348,22 @@ bool RunOutsideFiles(const OutsideContext& ctx, OutsideResult* out) {
                     out->errors.push_back("FaceGeom " + g->second.path + ": " + why);
                 } else {
                     size_t n = 0;
+                    // Does the mesh name its OWN NPC's old tint? (a face copied from another NPC names that NPC's tint, not this one's)
+                    bool ownTint = false;
+                    {
+                        std::vector<std::string> strs;
+                        std::string w2;
+                        if (NifAllStrings(bytes, &strs, &w2))
+                            for (const auto& s : strs) {
+                                uint32_t tid = 0;
+                                if (TintIdOf(s, plugin, &tid) && tid == oldId) ownTint = true;
+                            }
+                    }
                     if (!RewriteFaceGeomAll(bytes, plugin, movedNpc, &rewritten, &n, &why)) {
                         out->errors.push_back("FaceGeom " + g->second.path + ": " + why);
                     } else {
-                        if (n == 0) out->notes.push_back("FaceGeom " + g->second.path + " names no tint of " + Id8(oldId, false) + "; renamed as it is");
-                        sink.Emit(OutsideKind::FaceGen, newName(g->second, ".nif"), g->second.path, src.Label(), &rewritten, n > 0);
+                        if (!ownTint) out->notes.push_back("FaceGeom " + g->second.path + " names no tint of " + Id8(oldId, false) + (n > 0 ? " (it names the tint of another moved NPC, renumbered)" : "") + "; renamed as it is");
+                        sink.Emit(OutsideKind::FaceGen, newName(g->second, ".nif"), g->second.path, src.Label(), &rewritten, ownTint);
                     }
                 }
             }
@@ -2305,14 +2404,7 @@ bool RunOutsideFiles(const OutsideContext& ctx, OutsideResult* out) {
     }
 
     // -- SEQ
-    {
-        std::string seqPath;
-        const std::string note = OutsideSeq(files, plugin, &seqPath);
-        if (!note.empty()) {
-            out->notes.push_back(note + ": " + seqPath);
-            out->pending.push_back(seqPath);
-        }
-    }
+    RunSeq(ctx, files, out);
     return true;
 }
 
