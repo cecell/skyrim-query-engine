@@ -136,6 +136,7 @@ struct DoorWanted {
     bool has = false;       // false: no XNDP
     Handle nav = 0;
     uint16_t tri = 0;
+    bool zeroPad = false;   // a door whose link stays in a navmesh that was split: written even when it names the place already, with the unused bytes of XNDP zeroed (the Creation Kit does)
 };
 
 // Whether the Creation Kit would split a navmesh's disconnected parts when it saves: only when every edge of the navmesh is consistent. One inconsistent edge anywhere

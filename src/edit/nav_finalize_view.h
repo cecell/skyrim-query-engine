@@ -46,6 +46,7 @@ struct ScanDoor {
     bool hasXndp = false;
     std::string xndpKey;
     uint16_t xndpTri = 0;
+    bool xndpPadSet = false;  // XNDP has a non-zero byte in its two unused bytes
     uint32_t stored = 0;
     uint32_t order = 0;
 };

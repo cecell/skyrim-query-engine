@@ -688,15 +688,21 @@
                     view.navs[sn.key] = w;
                     view.navsOfCell[sn.cellKey].push_back(sn.key);
                 }
+            }
+            // Every split is in out.navs before any neighbour is fixed: the fixes of the navmeshes split in this run are cumulative (a navmesh that is itself
+            // split, or one of its new parts, keeps the portals removed for the splits of the others).
+            for (SplitDone& sd : splitDone) {
+                const Handle h = sd.nav;
                 // Neighbours' portals into the triangles that moved, and into the ones that stay under another index, are removed (none is retargeted: the
                 // Creation Kit removes them, and the triangles' own links the other way stay one-way). A navmesh the plugin does not hold is left as it is
                 // with split-neighbours keep (the plain save of the Creation Kit does not write it): the stale portals are reported.
                 std::vector<Handle> others;
                 for (const auto& kv : world.navs)
-                    if (kv.first != h && !splitNew.count(kv.first)) others.push_back(kv.first);
+                    if (kv.first != h && std::find(sd.newNavs.begin(), sd.newNavs.end(), kv.first) == sd.newNavs.end()) others.push_back(kv.first);
                 for (Handle o : others) {
                     auto vo = view.navs.find(ids.text[o]);
-                    const bool held = vo != view.navs.end() && vo->second.file == selfScan.get();
+                    bool held = (vo != view.navs.end() && vo->second.file == selfScan.get()) || splitNew.count(o) > 0;
+                    for (const SplitDone& other : splitDone) held = held || other.nav == o;  // written anyway: split in this run
                     Nav cur = out.navs.count(o) ? out.navs.at(o) : world.navs.at(o);
                     const navprims::PortalFix fx = navprims::FixPortalsAfterSplit(&cur, h, sd.parts[0].triMap);
                     if (!fx.removed) continue;
@@ -716,12 +722,19 @@
                     for (const DLink& d : sd.parts[k].nav.doors) {
                         if (!d.door) continue;
                         DoorWanted dw;
-                        dw.door = d.door, dw.has = true, dw.nav = at, dw.tri = d.tri;
+                        dw.door = d.door, dw.has = true, dw.nav = at, dw.tri = d.tri, dw.zeroPad = k == 0;
                         if (k == 0 && !splitOnlyKey.empty()) {
                             auto vr = view.refs.find(ids.text[d.door]);
                             if (vr != view.refs.end()) {
                                 const ScanDoor& base = view.Door(vr->second);
-                                if (!(base.hasXndp && ids.Of(base.xndpKey) == at && base.xndpTri == d.tri))
+                                if (base.hasXndp && ids.Of(base.xndpKey) == at && base.xndpTri == d.tri) {
+                                    // Names the place already: the Creation Kit writes the door again, its unused bytes zeroed.
+                                    dw.zeroPad = true;
+                                    bool done = false;
+                                    for (DoorWanted& x : out.doors)
+                                        if (x.door == d.door) x = dw, done = true;
+                                    if (!done) out.doors.push_back(dw);
+                                } else
                                     sd.doorsStale.push_back(navName(d.door) + ": XNDP " + (base.hasXndp ? navName(ids.Of(base.xndpKey)) + " triangle " + std::to_string(base.xndpTri) : std::string("none")) + ", its link is at " + navName(at) + " triangle " + std::to_string(d.tri));
                             }
                             continue;
@@ -986,7 +999,7 @@
             }
             const ScanDoor& base = view.Door(it->second);
             const bool same = base.hasXndp == dw.has && (!dw.has || (ids.Of(base.xndpKey) == dw.nav && base.xndpTri == dw.tri));
-            if (!same) doorWrites.push_back({dw.door, dw, &base});
+            if (!same || (dw.zeroPad && base.xndpPadSet)) doorWrites.push_back({dw.door, dw, &base});
         }
 
         // --- the report ----------------------------------------------------------------------------------------------

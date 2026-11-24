@@ -417,9 +417,9 @@ first, from `--data`). Header: version 12, the key crc 0xA5E9A03C every Bethesda
 (y, x) or the parent cell. Geometry, `grid` (build or empty; `keep` is refused: a new navmesh has no grid to keep) and `cover` as in `set-navmesh-geometry`. FormID, record count and next object ID are add-record's;
 the record is compressed as navmeshes are (`compressed: false` to leave it). With `navi` its info entry (`NVMI`, no island bounds) goes into the plugin's
 `NAVI`. When the plugin has none, the `NAVI` is an override of the one the last of the plugin's masters that has one holds (needs `--data` and
-`--load-order`), cut to its `NVER` and this entry (`NVMI`, `NVSI` and `NVPP` of the master's `NAVI` are not this plugin's). No master is added because of
+`--load-order`), cut to its `NVER`, its path list `NVPP` (kept as the master's `NAVI` has it, as finalize-navmesh keeps it; not recomputed) and this entry (`NVMI` and `NVSI` of the master's `NAVI` are not this plugin's). No master is added because of
 it: a master the copy brought in only for what was cut is taken out again (the change list shows both), a master the record itself needs (the file whose
-`NAVI` it overrides) stays. A plugin none of whose masters has a `NAVI` is refused (`not_found`). Refused: `bad_parent` (the persistent cell,
+`NAVI` it overrides, or a file its `NVPP` names) stays. A plugin none of whose masters has a `NAVI` is refused (`not_found`). Refused: `bad_parent` (the persistent cell,
 or no grid position), `bad_geometry`, `not_found`, `needs_data`. Result: `navmesh` (the new FormID; also `newForm`).
 
 ```
@@ -454,7 +454,7 @@ Creation Kit sets it on all triangles of a navmesh it splits. A neighbour's port
 index now (the Creation Kit fills a hole with the last triangle), is removed, not retargeted; they are taken out in the order of the neighbour's triangles
 (edges 0 to 2), each with the removal rule of the link table (the new navmeshes keep theirs: one-way portals until the cell is finalized; the triangles'
 own links the other way stay). Door links move with their triangles; the XNDP of a door whose link moved to a new navmesh follows. A door whose link stays
-in the navmesh that stays keeps its XNDP as it is in the op (the Creation Kit does not touch it; the stale ones are listed in `doors_xndp_left`);
+in the navmesh that stays: when its XNDP names that place already, the door is written again with the two unused bytes of XNDP zeroed, as the Creation Kit writes it; when it names another place the op leaves it as it is (the stale ones are listed in `doors_xndp_left`);
 `finalize-navmesh` makes every XNDP match. The op reads the navmesh from the plugin or the load order (a master's becomes an override) and writes only what
 changes, as finalize does.
 `split-neighbours` says what happens to a neighbouring navmesh the plugin does not hold (a master's, or another plugin's) when it has such a portal: `keep`

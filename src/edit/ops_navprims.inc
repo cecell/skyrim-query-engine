@@ -685,12 +685,13 @@
     // into the plugin first), with the geometry given (the grid and, unless given, the cover list built), version 12, the key crc every
     // Bethesda navmesh holds, the parent world and grid position, or the parent cell, as the header of a navmesh of that cell holds
     // them. The object ID, the header counts and the record's place are add-record's. With navi, the navmesh's info entry goes into the plugin's NAVI
-    // (when the plugin has none, an override of the NAVI the last of its masters that has one holds, cut to its NVER and this entry: no master is added for
+    // (when the plugin has none, an override of the NAVI the last of its masters that has one holds, cut to its NVER, its path list and this entry: no master is added for
     // it that nothing in the written NAVI points at). grid empty: an empty grid and cover list, as a navmesh the Creation Kit has not saved looks.
 
-    // The NAVI record of this plugin, or (when it has none) an override of the NAVI the last of its masters that has one holds, cut to its NVER: the entries
-    // (NVMI, NVSI) and the path list (NVPP) of that master's NAVI are not this plugin's. No master is added for the copy except what the record itself
-    // needs (its own FormID's file): the masters the copy brought in only because of the entries it carried are taken out again.
+    // The NAVI record of this plugin, or (when it has none) an override of the NAVI the last of its masters that has one holds, cut to its NVER and path list (NVPP): the entries
+    // (NVMI, NVSI) of that master's NAVI are not this plugin's, its NVPP is kept as finalize-navmesh keeps it (copied, not recomputed). No master is added
+    // for the copy except what the record itself needs (its own FormID's file, the forms its NVPP names): the masters the copy brought in only because of
+    // the entries it carried are taken out again.
     bool NpEnsureNavi(Path* np) {
         if (NpFindNavi(np)) return true;
         if (e.dataDir_.empty() || e.loadOrderPath_.empty()) return Fail("needs_data", doc.name() + " has no NAVI record: copy one from the load order (give --data and --load-order), or add the entry another way");
@@ -715,7 +716,7 @@
         OwnedBody b;
         if (!LoadBody(node, &b)) return false;
         for (size_t i = b.subs.size(); i-- > 0;)
-            if (SigIs(b.subs[i].sig, "NVMI") || SigIs(b.subs[i].sig, "NVSI") || SigIs(b.subs[i].sig, "NVPP")) b.subs.erase(b.subs.begin() + static_cast<std::ptrdiff_t>(i));
+            if (SigIs(b.subs[i].sig, "NVMI") || SigIs(b.subs[i].sig, "NVSI")) b.subs.erase(b.subs.begin() + static_cast<std::ptrdiff_t>(i));
         PutRecord(*np, WithBody(node, b));
         // The masters the copy added that nothing points at now.
         for (size_t m = e.masters_.size(); m-- > 0;) {

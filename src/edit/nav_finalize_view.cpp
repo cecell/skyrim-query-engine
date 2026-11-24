@@ -132,6 +132,7 @@ std::shared_ptr<FileScan> ScanFile(const Plugin& p, const std::string& name) {
                         const uint32_t nav = U32At(b);
                         if (nav) d.xndpKey = LowerKey(p.FormKey(nav));
                         d.xndpTri = static_cast<uint16_t>(b[4] | b[5] << 8);
+                        d.xndpPadSet = n >= 8 && (b[6] || b[7]);
                     }
                 });
             // A reference with neither is kept only when it overrides a master's (an earlier copy may have had XTEL or XNDP).

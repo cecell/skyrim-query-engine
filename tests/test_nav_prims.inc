@@ -490,6 +490,8 @@ void TestPrimsOpsTriangles() {
 
 // --- add-navmesh, trim-navi, remove-navi, move-record ---------------------------------------------------------------------
 
+std::vector<std::string> SigsOf(const Bytes& file, uint32_t id);
+
 void TestPrimsAddNavmesh() {
     // An exterior cell with one navmesh and a NAVI in the master; the plugin overrides nothing.
     {
@@ -605,6 +607,39 @@ void TestPrimsAddNavmesh() {
         CHECK(f.ed->masters() == (std::vector<std::string>{"Skyrim.esm"}));
         const std::vector<NviRead> ni = ReadNavi(f.Out());
         CHECK(ni.size() == 1 && ni[0].nav == 0x01000820);
+    }
+    // navi keeps the NVPP of the master's NAVI (a path list naming a form of the master), as finalize-navmesh does; a later finalize keeps it.
+    {
+        Sky sky(L"skqeedit_prims2d");
+        Mesh c = CMesh();
+        Bytes nvpp;
+        U32(&nvpp, 1);
+        U32(&nvpp, 2), U32(&nvpp, 0x800), U32(&nvpp, 0x00000801);
+        U32(&nvpp, 0);
+        Bytes body = Join({Sub("NVER", Bytes{12, 0, 0, 0}), Sub("NVMI", Nvmi({0x800}, c)), Sub("NVPP", nvpp), Sub("NVSI", Bytes{0x8B, 0x2D, 0x03, 0x00})});
+        Bytes groups = Join({Group(Label("NAVI"), 0, Rec("NAVI", 0, 0x00012FB4, body)), Wrld({{0x100, 0, 0, {{0x800, c}}, {}, {}}}, {})});
+        WriteStub(sky.dir / L"Skyrim.esm", 1, {}, groups);
+        {
+            std::ofstream pl(sky.dir / L"plugins.txt");
+            pl << "*Out.esp\n";
+        }
+        Bytes in = PluginWith(0, 0x900, Bytes{});
+        Fixture f(in, "Out.esp");
+        f.ed->SetDataFolder(sky.dir.wstring());
+        f.ed->SetLoadOrderPath((sky.dir / L"plugins.txt").wstring());
+        OpResult r = f.ed->Apply(Op(R"({"op":"add-navmesh","cell":"Skyrim.esm:000100","vertices":[[10,10,0],[900,10,0],[10,900,0]],"triangles":[{"v":[0,1,2]}],"objectId":"0x820","navi":true})"));
+        CHECK(r.ok);
+        if (!r.ok) {
+            printf("  %s: %s\n", r.code.c_str(), r.message.c_str());
+            return;
+        }
+        CHECK(f.ed->masters() == (std::vector<std::string>{"Skyrim.esm"}));
+        CHECK(SigsOf(f.Out(), 0x00012FB4) == (std::vector<std::string>{"NVER", "NVMI", "NVPP"}));
+        CHECK(BytesOf(f.Out(), 0x00012FB4, "NVPP") == nvpp);
+        OpResult fr = f.ed->Apply(Op(R"({"op":"finalize-navmesh","cell":"Skyrim.esm:000100"})"));
+        CHECK(fr.ok);
+        if (!fr.ok) printf("  %s: %s\n", fr.code.c_str(), fr.message.c_str());
+        CHECK(BytesOf(f.Out(), 0x00012FB4, "NVPP") == nvpp);
     }
     // grid empty: divisor 12, the cell's bounds, an empty cover list (what nvnm_tools.blank writes).
     {
@@ -1027,6 +1062,53 @@ void TestPrimsSplitOp() {
         OpResult again = f2.ed->Apply(Op(R"({"op":"finalize-navmesh","cell":"Skyrim.esm:000100","split-disconnected-parts":"yes"})"));
         CHECK(again.ok);
     }
+    // Two navmeshes of one cell, each of two disconnected parts, both split in one run, and a neighbour cell's navmesh with a portal into the moved part
+    // of each: both portals are gone from the neighbour (the fix made for the first split is not lost to the second), and both navmeshes were split.
+    // (Finalize strips every portal of the cell's navmeshes and makes the border portals again, so two navmeshes of one cell cannot hold portals into each
+    // other when the split runs.)
+    {
+        Sky sky(L"skqeedit_split8");
+        Mesh a = TwoQuads(), b = TwoQuads(), n;
+        // The second part of each stands on the east border of cell C (x 4096): a quad of two triangles whose edge 1 (t2) lies on it.
+        for (Mesh* m : {&a, &b}) {
+            m->verts[4] = {3096, 100, 0}, m->verts[5] = {4096, 100, 0}, m->verts[6] = {4096, 1000, 0}, m->verts[7] = {3096, 1000, 0};
+        }
+        for (auto& v : b.verts) v[1] += 2000;
+        Regrid(a), Regrid(b);
+        n.world = kWorldId, n.gx = 1, n.gy = 0;
+        n.verts = {{4096, 1000, 0}, {4096, 100, 0}, {5000, 100, 0}, {5000, 1000, 0}, {4096, 3000, 0}, {4096, 2100, 0}, {5000, 2100, 0}, {5000, 3000, 0}};
+        n.tris = {{{0, 1, 2}, {kNone, kNone, 1}, 0}, {{0, 2, 3}, {0, kNone, kNone}, 0}, {{4, 5, 6}, {kNone, kNone, 3}, 0}, {{4, 6, 7}, {2, kNone, kNone}, 0}};
+        Regrid(n);
+        sky.Master({{0x100, 0, 0, {{0x800, a}, {0x802, b}}, {}, {}}, {0x101, 1, 0, {{0x801, n}}, {}, {}}}, {Nvmi({0x800}, a), Nvmi({0x802}, b), Nvmi({0x801}, n)});
+        Run plain(sky, R"({"op":"finalize-navmesh","cell":"Skyrim.esm:000100","split-disconnected-parts":"no"})");
+        CHECK(plain.r.ok);
+        const PNav before = ReadNav(plain.Out(), 0x00000801);
+        const bool hadPortals = !HasRec(plain.Out(), 0x00000801) || before.links.size() == 2;
+        CHECK(hadPortals);
+        Run run(sky, R"({"op":"finalize-navmesh","cell":"Skyrim.esm:000100","split-disconnected-parts":"yes"})");
+        CHECK(run.r.ok);
+        if (!run.r.ok) {
+            printf("  %s: %s%c", run.r.code.c_str(), run.r.message.c_str(), 10);
+            return;
+        }
+        // The neighbour is split too (two parts), so three navmeshes are split: A and B of cell C, N of cell E, each with its second quad moved to a new navmesh.
+        CHECK(run.r.counts.count("navmeshes_split") && run.r.counts.at("navmeshes_split") == 3 && run.r.counts.at("navmeshes_made") == 3);
+        const Bytes out = run.Out();
+        // The portals A.t2 - N.t0 and B.t2 - N.t2 are made by finalize before the split. All of them point at a moved triangle on one side or the other, except
+        // the one into N.t0 held by A's new part (N.t0 stays): that one stays, the rest are removed on both sides, also from the new parts (the fixes of the
+        // splits made first are not lost when the later ones are made).
+        size_t total = 0, intoStaying = 0;
+        for (uint32_t id : {0x00000800u, 0x00000802u, 0x00000801u, 0x01000900u, 0x01000901u, 0x01000902u}) {
+            const PNav pn = ReadNav(out, id);
+            CHECK(pn.found && pn.t.size() == 2);
+            total += pn.links.size();
+            for (const auto& l : pn.links) {
+                intoStaying += l.nav == "Skyrim.esm:000801" && l.tri == 0 && id >= 0x01000900u;
+            }
+            if (id < 0x01000900u) CHECK(pn.links.empty());
+        }
+        CHECK(total == 1 && intoStaying == 1);
+    }
     // A blocked navmesh in a finalize with split yes: left as it is, said.
     {
         Sky sky(L"skqeedit_split7");
@@ -1054,6 +1136,7 @@ struct SplitStats {
     int vt = 0, links = 0, doors = 0, cover = 0, grid = 0, whole = 0;
     int newNavs = 0, newNavsWhole = 0, splitNavs = 0, splitNavsWhole = 0, touchedNeighbours = 0, touchedNeighboursWhole = 0, ckRuleOnly = 0, oursOnly = 0;
     std::set<std::string> seenKnown;      // the known differences that showed up
+    std::set<std::string> ckRuleOnlyKeys; // run|navmesh of the navmeshes counted in ckRuleOnly
     std::vector<std::string> unexpected;  // what differs and is not in the known list, or a decision that differs, or a navmesh only this wrote
     std::string firstDiff;
 };
@@ -1061,12 +1144,52 @@ struct SplitStats {
 // The differences between this split and the Creation Kit's plain save that are known and explained, by run, navmesh and role (new: a new navmesh of the
 // split, split: the navmesh that was split, touched: a neighbour this wrote). Every other difference of these roles fails the test, and so does one of these
 // that no longer shows up.
+// Each is scoped to the sections it explains (a string of the section names the comparison prints; empty: any): a difference in another section of the same
+// navmesh is a failure.
 const std::map<std::string, const char*>& KnownSplitDiffs() {
     static const std::map<std::string, const char*> k = {
         {"6a8_islands_with_links|in.esp:005900|new", "the made-up type-0 links of the input are dropped by every save of the Creation Kit (06 rule 6); the split itself is equal"},
         {"6a8_islands_with_links|Skyrim.esm:016688|split", "the made-up type-0 links of the input are dropped by every save of the Creation Kit (06 rule 6); the split itself is equal"},
         {"g7_linked_quad_single_dupquad|in.esp:005901|new", "which of two coincident single-triangle parts gets the lower FormID: one observed case numbers them the other way round from the rule here"},
         {"g7_linked_quad_single_dupquad|in.esp:005902|new", "which of two coincident single-triangle parts gets the lower FormID: one observed case numbers them the other way round from the rule here"},
+    };
+    return k;
+}
+
+// The sections each known difference explains: the made-up type-0 link is one edge-link entry and the link bit of its triangle (vertices/triangles section).
+std::string KnownSections(const std::string& key) {
+    if (key.rfind("6a8_islands_with_links|", 0) == 0) return " vertices/triangles edge-links";
+    return "";
+}
+
+// The navmeshes the Creation Kit rewrote for its other save rules (run|navmesh), that this leaves alone: pinned, so that a neighbour fix that stops
+// happening (a navmesh that would move from touched to here) shows as a change in this list.
+const std::set<std::string>& PinnedCkRuleOnly() {
+    static const std::set<std::string> k = {
+        "6a12_vanilla_cut_empty_grid|Skyrim.esm:016688",
+        "6a14_one_island_links_control|Skyrim.esm:016688",
+        "6a5_one_island_control|Skyrim.esm:016688",
+        "g13_degenerate_chain_plus_single|Skyrim.esm:0EA096",
+        "g14_degenerate_chain_alone|Skyrim.esm:0EA096",
+        "g15_thin_chain_plus_single|Skyrim.esm:0EA096",
+        "g1_quad_open_plus_single|Skyrim.esm:0EA096",
+        "g2_linked_quad_unlinked_quad_single|Skyrim.esm:0EA096",
+        "g4_linked_quad_single_slotlink_novertex|Skyrim.esm:0EA096",
+        "g8_open_quad_first_then_linked_quad_single|Skyrim.esm:0EA096",
+        "g9_fan3_open_pair_plus_single|Skyrim.esm:0EA096",
+        "h1_two_navmeshes_one_clean_one_inconsistent|Skyrim.esm:10373F",
+        "m2_v4_compact_vertices|Skyrim.esm:0EA096",
+        "m4_v4_flat_z|Skyrim.esm:0EA096",
+        "m5_v4_small_subset|Skyrim.esm:0EA096",
+        "m6_small_subset_moved|Skyrim.esm:0EA096",
+        "m8_m6_blank_header|Skyrim.esm:0EA096",
+        "sa_real_2_plus_1|Skyrim.esm:0EA096",
+        "sb_real_2_plus_1_rot|Skyrim.esm:0EA096",
+        "sc_real_2_plus_1_flip|Skyrim.esm:0EA096",
+        "x2_v4_no_cover_empty_grid|Skyrim.esm:0EA096",
+        "x3_v4_flags_800_cover0|Skyrim.esm:0EA096",
+        "x4_v4_slots_open|Skyrim.esm:0EA096",
+        "x5_v4_fully_plain|Skyrim.esm:0EA096",
     };
     return k;
 }
@@ -1145,7 +1268,7 @@ void CompareSplitRun(const std::string& variant, const std::string& label, const
         const bool touched = !fresh && mi.at(id).raw != o.raw;  // this changed an own navmesh (a navmesh that was not split is left as it is)
         const char* role = fresh ? "new" : split && touched ? "split" : touched ? "touched" : "";
         if (!*role) {
-            if (!wh) ++t->ckRuleOnly;
+            if (!wh) ++t->ckRuleOnly, t->ckRuleOnlyKeys.insert(key);
             continue;
         }
         (fresh ? t->newNavs : split ? t->splitNavs : t->touchedNeighbours) += 1;
@@ -1157,6 +1280,18 @@ void CompareSplitRun(const std::string& variant, const std::string& label, const
             continue;
         }
         if (known != KnownSplitDiffs().end()) {
+            const std::string allowed = KnownSections(kk), got = sections(o, c);
+            if (!allowed.empty() && !got.empty()) {
+                // Every section that differs must be one the known difference explains.
+                std::istringstream ss(got);
+                std::string w, extra;
+                while (ss >> w)
+                    if (allowed.find(" " + w) == std::string::npos) extra += " " + w;
+                if (!extra.empty()) {
+                    note(std::string(role) + " navmesh " + pc->FormKey(id) + " differs from the Creation Kit's in more than the known difference explains:" + extra);
+                    continue;
+                }
+            }
             t->seenKnown.insert(kk);
             continue;
         }
@@ -1247,12 +1382,26 @@ void TestPrimsBlackboxSplit() {
     RunSplitItem(L"16-multi-island-navmeshes", ".plain.esp", &s16, only.empty() ? nullptr : only.c_str());
     PrintSplitStats("16-multi-island-navmeshes", s16);
     for (const SplitStats* t : {&s6, &s16}) {
+        // The rewritten-by-the-CK-and-left-alone navmeshes are exactly the pinned ones (a full run only).
+        if (only.empty()) {
+            for (const std::string& k : t->ckRuleOnlyKeys)
+                if (!PinnedCkRuleOnly().count(k)) {
+                    printf("    DIFFERENCE: %s is rewritten by the Creation Kit and left alone here, and is not pinned\n", k.c_str());
+                    CHECK(false);
+                }
+        }
         CHECK(t->unexpected.empty());
         CHECK(t->decisionsDiffer == 0 && t->splitByCk == t->splitByUs);
     }
     // Every known difference still shows (a full run only).
-    if (only.empty())
+    if (only.empty()) {
         for (const auto& [k, reason] : KnownSplitDiffs()) CHECK(s6.seenKnown.count(k) || s16.seenKnown.count(k));
+        for (const std::string& k : PinnedCkRuleOnly()) {
+            const bool seen = s6.ckRuleOnlyKeys.count(k) || s16.ckRuleOnlyKeys.count(k);
+            if (!seen) printf("    DIFFERENCE: pinned %s is no longer rewritten by the CK and left alone here\n", k.c_str());
+            CHECK(seen);
+        }
+    }
 }
 
 // set-navmesh-geometry with grid empty and an empty cover list rebuilds the synthetic inputs of the black-box runs (item 06: 6a1 to 6a7) byte for byte
