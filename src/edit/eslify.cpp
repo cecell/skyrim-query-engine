@@ -1,4 +1,5 @@
 #include "edit/eslify.h"
+#include "edit/eslify_outside.h"
 
 #include <windows.h>
 #include <bcrypt.h>
@@ -315,21 +316,34 @@ bool AnalyseDependent(const std::wstring& path, const std::string& name, const s
 
 // ---- the plan still describes Data -------------------------------------------------------------------------------
 
-bool DataListing(const std::wstring& data, std::string* text, std::string* sha256) {
+std::wstring PluginPathIn(const std::wstring& data, const std::wstring& overlay, const std::string& name) {
     std::error_code ec;
-    std::vector<std::pair<std::string, std::string>> lines;  // lower name, line
-    for (const auto& e : std::filesystem::directory_iterator(std::filesystem::path(data), ec)) {
-        std::error_code e2;
-        if (!e.is_regular_file(e2)) continue;
-        const std::string ext = Lower(Narrow(e.path().extension().wstring()));
-        if (ext != ".esp" && ext != ".esm" && ext != ".esl") continue;
-        const std::string name = Narrow(e.path().filename().wstring());
-        const auto size = e.file_size(e2);
-        const auto mtime = std::filesystem::last_write_time(e.path(), e2).time_since_epoch().count();
-        lines.emplace_back(Lower(name), name + "|" + std::to_string(size) + "|" + std::to_string(static_cast<long long>(mtime)));
+    if (!overlay.empty()) {
+        const std::filesystem::path p = std::filesystem::path(overlay) / Wide(name);
+        if (std::filesystem::is_regular_file(p, ec)) return p.wstring();
     }
-    if (ec) return false;
-    std::sort(lines.begin(), lines.end());
+    return (std::filesystem::path(data) / Wide(name)).wstring();
+}
+
+bool DataListing(const std::wstring& data, const std::wstring& overlay, std::string* text, std::string* sha256) {
+    std::map<std::string, std::string> lines;  // lower name -> line
+    auto add = [&](const std::wstring& folder, bool isOverlay) {
+        std::error_code ec;
+        if (folder.empty() || !std::filesystem::is_directory(std::filesystem::path(folder), ec)) return isOverlay;
+        for (const auto& e : std::filesystem::directory_iterator(std::filesystem::path(folder), ec)) {
+            std::error_code e2;
+            if (!e.is_regular_file(e2)) continue;
+            const std::string ext = Lower(Narrow(e.path().extension().wstring()));
+            if (ext != ".esp" && ext != ".esm" && ext != ".esl") continue;
+            const std::string name = Narrow(e.path().filename().wstring());
+            const auto size = e.file_size(e2);
+            const auto mtime = std::filesystem::last_write_time(e.path(), e2).time_since_epoch().count();
+            lines[Lower(name)] = name + "|" + std::to_string(size) + "|" + std::to_string(static_cast<long long>(mtime)) + (isOverlay ? "|overlay" : "");
+        }
+        return !ec;
+    };
+    if (!add(data, false)) return false;
+    add(overlay, true);
     text->clear();
     for (const auto& l : lines) *text += l.second + "\n";
     // SHA-256 of the text through a scratch stamp: hash it in memory.
@@ -350,6 +364,8 @@ bool DataListing(const std::wstring& data, std::string* text, std::string* sha25
     }
     return true;
 }
+
+bool DataListing(const std::wstring& data, std::string* text, std::string* sha256) { return DataListing(data, std::wstring(), text, sha256); }
 
 namespace {
 
@@ -395,6 +411,7 @@ bool PlanCheck(const Value& plan, const std::wstring& planDir, const std::wstrin
                std::vector<std::string>* problems, std::vector<std::string>* notes) {
     const size_t before = problems->size();
     const std::wstring data = Wide(StrOf(plan, "data"));
+    const std::wstring overlay = Wide(StrOf(plan, "overlay"));
     if (StrOf(plan, "format") != "skqeedit-eslify-plan") problems->push_back("it is not an eslify plan");
     // plan.json itself: what verify reads from it (the records, order_free_lists, known_lookalikes) is as the tool wrote it.
     {
@@ -415,11 +432,13 @@ bool PlanCheck(const Value& plan, const std::wstring& planDir, const std::wstrin
             const std::string name = StrOf(s, "plugin");
             stamped.insert(Lower(name));
             FileStamp now;
-            if (!StampFile(data + L"\\" + Wide(name), &now)) {
-                problems->push_back(name + ": cannot read the original in Data (it was there when the plan was made)");
+            const std::string stampPath = StrOf(s, "path");
+            const std::string where = stampPath.empty() ? std::string("in Data") : "(" + stampPath + ")";
+            if (!StampFile(stampPath.empty() ? data + L"\\" + Wide(name) : Wide(stampPath), &now)) {
+                problems->push_back(name + ": cannot read the original " + where + " (it was there when the plan was made)");
                 badStamp.insert(Lower(name));
             } else if (now.size != static_cast<uint64_t>(IntOf(s, "size")) || now.crc32 != StrOf(s, "crc32") || now.sha256 != StrOf(s, "sha256")) {
-                problems->push_back(name + ": the original in Data changed since the plan was made (size, CRC32 or SHA-256 differ from the stamp)");
+                problems->push_back(name + ": the original " + where + " changed since the plan was made (size, CRC32 or SHA-256 differ from the stamp)");
                 badStamp.insert(Lower(name));
             }
         }
@@ -443,7 +462,7 @@ bool PlanCheck(const Value& plan, const std::wstring& planDir, const std::wstrin
     // above), or an unstamped one that now names the target as a master refuses the plan; a plugin merely touched (a
     // redeploy rewrites times) does not.
     std::string text, sha;
-    if (!DataListing(data, &text, &sha)) {
+    if (!DataListing(data, overlay, &text, &sha)) {
         problems->push_back("cannot list the plugins of " + Narrow(data));
     } else if (sha != StrOf(*inputs, "data_listing_sha256")) {
         std::string was;
@@ -473,7 +492,7 @@ bool PlanCheck(const Value& plan, const std::wstring& planDir, const std::wstrin
                     }
                     std::vector<std::string> masters;
                     std::string why;
-                    if (!ReadTes4Masters(data + L"\\" + Wide(nl.first), &masters, &why)) {
+                    if (!ReadTes4Masters(PluginPathIn(data, overlay, nl.first), &masters, &why)) {
                         shown.push_back(nl.first + " (changed, and it does not read)");
                         continue;
                     }
@@ -489,7 +508,7 @@ bool PlanCheck(const Value& plan, const std::wstring& planDir, const std::wstrin
                 std::string detail;
                 for (size_t i = 0; i < shown.size() && i < 8; ++i) detail += (detail.empty() ? ": " : ", ") + shown[i];
                 if (shown.size() > 8) detail += ", ... (" + std::to_string(shown.size()) + " in all)";
-                problems->push_back("the plugins in Data changed since the plan was made" + detail +
+                problems->push_back(std::string(overlay.empty() ? "the plugins in Data" : "the plugins in Data or the out folder") + " changed since the plan was made" + detail +
                                     "; a plugin added, removed or replaced may name the target as a master, so plan again");
             }
         }
@@ -787,7 +806,12 @@ VerifyReport VerifyCompacted(const Value& plan, const MapDocument& map, const st
         }
         std::string err;
         auto saved = Plugin::Open(savedPath.wstring(), catalog, &err);
-        auto orig = Plugin::Open(data + L"\\" + Wide(name), catalog, &err);
+        const std::wstring origPath = [&] {
+            auto st = stampOf.find(Lower(name));
+            const std::string sp = st == stampOf.end() ? std::string() : StrOf(*st->second, "path");
+            return sp.empty() ? data + L"\\" + Wide(name) : Wide(sp);
+        }();
+        auto orig = Plugin::Open(origPath, catalog, &err);
         if (!saved || !orig) {
             FAIL(name + ": cannot open (" + err + ")");
             continue;
@@ -795,7 +819,7 @@ VerifyReport VerifyCompacted(const Value& plan, const MapDocument& map, const st
         if (orig->localized()) {
             // Text must not enter the comparison: both sides read as IDs.
             saved = OpenNoStrings(savedPath.wstring(), catalog, &err);
-            orig = OpenNoStrings(data + L"\\" + Wide(name), catalog, &err);
+            orig = OpenNoStrings(origPath, catalog, &err);
             if (!saved || !orig) {
                 FAIL(name + ": cannot open (" + err + ")");
                 continue;
@@ -1091,5 +1115,13 @@ std::string PrettyJson(const Value& v) {
     out += "}\n";
     return out;
 }
+
+// The outside-files pass (scripts, configs, FaceGen, voice, SEQ): eslify_files.inc provides it when it is part of the
+// tree; without it this default does nothing and a run handles plugins only.
+#if __has_include("edit/eslify_files.inc")
+#include "edit/eslify_files.inc"
+#else
+OutsideResult RunOutsideFiles(const OutsideContext&) { return {}; }
+#endif
 
 }  // namespace skqe::edit

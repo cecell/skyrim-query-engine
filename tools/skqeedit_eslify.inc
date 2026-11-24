@@ -22,10 +22,32 @@ struct Stop {
     std::string code, plugin, message;
 };
 
-Value StampValue(const std::string& plugin, const std::string& role, const FileStamp& s) {
+// Console text: printed, and copied to *g_tee when a command keeps it (eslify run writes it to run.txt).
+std::string* g_tee = nullptr;
+void Say(const char* fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    va_list ap2;
+    va_copy(ap2, ap);
+    vprintf(fmt, ap);
+    if (g_tee) {
+        const int n = vsnprintf(nullptr, 0, fmt, ap2);
+        if (n > 0) {
+            std::string t(static_cast<size_t>(n) + 1, '\0');
+            vsnprintf(t.data(), t.size(), fmt, ap2);
+            t.pop_back();
+            *g_tee += t;
+        }
+    }
+    va_end(ap2);
+    va_end(ap);
+}
+
+Value StampValue(const std::string& plugin, const std::string& role, const FileStamp& s, const std::wstring& path = {}) {
     Value v = Value::Map();
     v.Set("plugin", S(plugin));
     v.Set("role", S(role));
+    if (!path.empty()) v.Set("path", S(Narrow(path)));
     v.Set("size", I(static_cast<int64_t>(s.size)));
     v.Set("crc32", S(s.crc32));
     v.Set("sha256", S(s.sha256));
@@ -66,6 +88,29 @@ bool WritePlanStamp(const fs::path& planJson) {
     return static_cast<bool>(f);
 }
 
+// The text of verify.txt (every line) and the console text (at most 10 FAIL lines per plugin).
+void VerifyTexts(const VerifyReport& rep, const fs::path& planDir, const std::wstring& compacted, std::string* body, std::string* shown) {
+    time_t now = time(nullptr);
+    tm utc;
+    gmtime_s(&utc, &now);
+    char when[32];
+    strftime(when, sizeof when, "%Y-%m-%dT%H:%M:%SZ", &utc);
+    *body = std::string("skqeedit eslify verify  ") + when + "\r\nplan: " + Narrow(planDir.wstring()) + "\r\ncompacted: " + Narrow(compacted) + "\r\n";
+    *shown = *body;
+    std::map<std::string, int> perPlugin;  // the console shows at most 10 FAIL lines per plugin; verify.txt all
+    for (const auto& l : rep.lines) {
+        *body += l + "\r\n";
+        std::string key = l.substr(0, l.find(':'));
+        if (l.rfind("FAIL", 0) != 0 || ++perPlugin[key] <= 10) *shown += l + "\r\n";
+    }
+    for (const auto& [key, n] : perPlugin)
+        if (n > 10) *shown += "      ... " + key.substr(6) + ": " + std::to_string(n - 10) + " more (see verify.txt)\r\n";
+    const std::string tail = rep.fails ? "RESULT: FAILED (" + std::to_string(rep.fails) + " problem(s))\r\n"
+                                       : "RESULT: PASSED" + std::string(rep.warns ? " with " + std::to_string(rep.warns) + " warning(s)" : "") + "\r\n";
+    *body += tail;
+    *shown += tail;
+}
+
 bool BoolOfPlan(const Value& v, const char* key) {
     const Value* x = v.Find(key);
     return x && x->kind() == Value::Kind::Bool && x->AsBool();
@@ -77,29 +122,49 @@ bool IsAnomalyCode(const std::string& c) {
 
 }  // namespace eslify
 
-// skqeedit eslify plan --data <Data> --plugin X.esp [--load-order plugins.txt] [--all-plugins] --out-plan <dir> [--overwrite]
+// What `eslify plan` and `eslify run` ask of the planner.
+struct PlanRequest {
+    std::wstring data, plugin, loadOrder, outPlan, overlay;
+    bool overwrite = false, loadOrderGiven = false;
+};
+
+int EslifyPlanCore(const PlanRequest& rq);
+
+// skqeedit eslify plan --data <Data> --plugin X.esp [--load-order plugins.txt] [--all-plugins] [--overlay <folder>] --out-plan <dir> [--overwrite]
 int CmdEslifyPlan(const std::vector<std::wstring>& args) {
     using namespace eslify;
-    std::wstring data, plugin, loadOrder, outPlan;
-    bool overwrite = false, loadOrderGiven = false;
+    PlanRequest rq;
     for (size_t i = 0; i < args.size(); ++i) {
         const std::wstring& a = args[i];
-        if (a == L"--data" && i + 1 < args.size()) data = args[++i];
-        else if (a == L"--plugin" && i + 1 < args.size()) plugin = args[++i];
-        else if (a == L"--load-order" && i + 1 < args.size()) loadOrder = args[++i], loadOrderGiven = true;
-        else if (a == L"--out-plan" && i + 1 < args.size()) outPlan = args[++i];
+        if (a == L"--data" && i + 1 < args.size()) rq.data = args[++i];
+        else if (a == L"--plugin" && i + 1 < args.size()) rq.plugin = args[++i];
+        else if (a == L"--load-order" && i + 1 < args.size()) rq.loadOrder = args[++i], rq.loadOrderGiven = true;
+        else if (a == L"--out-plan" && i + 1 < args.size()) rq.outPlan = args[++i];
+        else if (a == L"--overlay" && i + 1 < args.size()) rq.overlay = args[++i];
         else if (a == L"--all-plugins") {
             // Every dependent in Data is planned, active or not; accepted for the command line of `eslify run`.
-        } else if (a == L"--overwrite") overwrite = true;
+        } else if (a == L"--overwrite") rq.overwrite = true;
         else {
             fprintf(stderr, "eslify plan: unknown option %ls\n", a.c_str());
             return 2;
         }
     }
-    if (data.empty() || plugin.empty() || outPlan.empty()) {
-        fprintf(stderr, "usage: skqeedit eslify plan --data <Data> --plugin X.esp [--load-order plugins.txt] [--all-plugins] --out-plan <dir> [--overwrite]\n");
+    if (rq.data.empty() || rq.plugin.empty() || rq.outPlan.empty()) {
+        fprintf(stderr, "usage: skqeedit eslify plan --data <Data> --plugin X.esp [--load-order plugins.txt] [--all-plugins] [--overlay <folder>] --out-plan <dir> [--overwrite]\n");
         return 2;
     }
+    return EslifyPlanCore(rq);
+}
+
+int EslifyPlanCore(const PlanRequest& rq) {
+    using namespace eslify;
+    const std::wstring& data = rq.data;
+    const std::wstring& plugin = rq.plugin;
+    std::wstring loadOrder = rq.loadOrder;
+    const std::wstring& outPlan = rq.outPlan;
+    const bool overwrite = rq.overwrite, loadOrderGiven = rq.loadOrderGiven;
+    std::error_code ovEc;
+    const std::wstring overlay = rq.overlay.empty() ? std::wstring() : fs::absolute(rq.overlay, ovEc).wstring();
     // The guard looks at the file plan.json would be (past junctions and \\?\ forms), not at the folder alone.
     if (!GuardedOutput("--out-plan", (fs::path(outPlan) / L"plan.json").wstring())) return 2;
     if (!loadOrderGiven) loadOrder = DefaultPluginsTxt();
@@ -107,14 +172,21 @@ int CmdEslifyPlan(const std::vector<std::wstring>& args) {
     const fs::path dataDir(data);
     std::error_code ec;
     // The name as Data spells it: it goes into plan.json, the map's !PLUGIN line and, later, the catalog and the out folder.
-    for (const auto& e : fs::directory_iterator(dataDir, ec)) {
-        const std::string n = Narrow(e.path().filename().wstring());
-        if (Lower(n) == Lower(targetName)) {
-            targetName = n;
-            break;
+    {
+        bool found = false;
+        for (const std::wstring& folder : {data, overlay}) {
+            if (folder.empty() || found) continue;
+            for (const auto& e : fs::directory_iterator(fs::path(folder), ec)) {
+                const std::string n = Narrow(e.path().filename().wstring());
+                if (Lower(n) == Lower(targetName)) {
+                    targetName = n;
+                    found = true;
+                    break;
+                }
+            }
         }
     }
-    const fs::path targetPath = dataDir / Widen(targetName);
+    const fs::path targetPath = PluginPathIn(data, overlay, targetName);
     const fs::path planJson = fs::path(outPlan) / L"plan.json";
     if (fs::exists(planJson, ec) && !overwrite) {
         fprintf(stderr, "eslify plan: %ls exists (give --overwrite, or another --out-plan)\n", planJson.c_str());
@@ -148,6 +220,7 @@ int CmdEslifyPlan(const std::vector<std::wstring>& args) {
         out.Set("created", S(when));
     }
     out.Set("data", S(Narrow(data)));
+    if (!overlay.empty()) out.Set("overlay", S(Narrow(overlay)));
     out.Set("plugin", S(targetName));
     out.Set("load_order", S(loadOrder.empty() ? std::string("(none: every plugin counts as active)") : Narrow(loadOrder)));
 
@@ -167,8 +240,8 @@ int CmdEslifyPlan(const std::vector<std::wstring>& args) {
         f.write(text.data(), static_cast<std::streamsize>(text.size()));
         f.close();
         WritePlanStamp(planJson);
-        printf("eslify plan: %s\n  NOT ELIGIBLE (nothing planned; %ls records the reasons)\n", summaryHead.c_str(), planJson.c_str());
-        for (const auto& s : stops) printf("  STOP %s%s%s: %s\n", s.code.c_str(), s.plugin.empty() ? "" : " ", s.plugin.c_str(), s.message.c_str());
+        Say("eslify plan: %s\n  NOT ELIGIBLE (nothing planned; %ls records the reasons)\n", summaryHead.c_str(), planJson.c_str());
+        for (const auto& s : stops) Say("  STOP %s%s%s: %s\n", s.code.c_str(), s.plugin.empty() ? "" : " ", s.plugin.c_str(), s.message.c_str());
         return 2;
     };
 
@@ -274,25 +347,33 @@ int CmdEslifyPlan(const std::vector<std::wstring>& args) {
 
     // ---- every plugin of Data that has the target as a master ---------------------------------------------------
     std::vector<std::string> allNames;
-    for (const auto& e : fs::directory_iterator(dataDir, ec)) {
-        if (!e.is_regular_file(ec)) continue;
-        std::string ext = Lower(e.path().extension().string());
-        if (ext != ".esp" && ext != ".esm" && ext != ".esl") continue;
-        allNames.push_back(Narrow(e.path().filename().wstring()));
+    {
+        std::set<std::string> seen;
+        for (const std::wstring& folder : {data, overlay}) {
+            if (folder.empty()) continue;
+            for (const auto& e : fs::directory_iterator(fs::path(folder), ec)) {
+                if (!e.is_regular_file(ec)) continue;
+                std::string ext = Lower(e.path().extension().string());
+                if (ext != ".esp" && ext != ".esm" && ext != ".esl") continue;
+                const std::string n = Narrow(e.path().filename().wstring());
+                if (seen.insert(Lower(n)).second) allNames.push_back(n);
+            }
+        }
     }
     std::vector<std::string> deps, unreadable;
     for (const auto& n : allNames) {
         if (Lower(n) == Lower(targetName)) continue;
         std::string err;
         std::vector<std::string> masters;
-        auto pl = skqe::Plugin::Open((dataDir / Widen(n)).wstring(), cat, &err);
+        const std::wstring nPath = PluginPathIn(data, overlay, n);
+        auto pl = skqe::Plugin::Open(nPath, cat, &err);
         if (pl) {
             masters = pl->mastersUtf8();
         } else {
             // The records don't read: the header alone still tells whether it depends on the target. One that does, or
             // whose header does not read either, stops the plan: a run would leave it on the old IDs.
             std::string why;
-            if (!ReadTes4Masters((dataDir / Widen(n)).wstring(), &masters, &why)) {
+            if (!ReadTes4Masters(nPath, &masters, &why)) {
                 stops.push_back({"dependent_unreadable", n, "it does not read (" + err + "; its TES4 header: " + why + "), so it is not known whether it depends on " + targetName});
                 unreadable.push_back(n + ": " + err);
                 continue;
@@ -396,7 +477,7 @@ int CmdEslifyPlan(const std::vector<std::wstring>& args) {
     const std::wstring mapJson = mapBase.wstring() + L".json";
 
     Value stamps = Value::List();
-    stamps.Items().push_back(StampValue(targetName, "target", targetStamp));
+    stamps.Items().push_back(StampValue(targetName, "target", targetStamp, targetPath.wstring()));
     Value depList = Value::List();
     Value critical = Value::List();
     struct Line {
@@ -410,7 +491,7 @@ int CmdEslifyPlan(const std::vector<std::wstring>& args) {
     std::vector<std::string> oldHeaderLines;
     for (size_t di = 0; di < deps.size(); ++di) {
         const std::string& name = deps[di];
-        const fs::path path = dataDir / Widen(name);
+        const fs::path path = PluginPathIn(data, overlay, name);
         DependentAnalysis& an = analyses[di];
         std::string err;
         const bool isActive = !haveOrder || active.count(Lower(name));
@@ -427,7 +508,7 @@ int CmdEslifyPlan(const std::vector<std::wstring>& args) {
             continue;
         }
         FileStamp st;
-        if (StampFile(path.wstring(), &st)) stamps.Items().push_back(StampValue(name, "dependent", st));
+        if (StampFile(path.wstring(), &st)) stamps.Items().push_back(StampValue(name, "dependent", st, path.wstring()));
         // What apply-map would say about it: the checks of a --dependents run (injections, made for a compacted copy,
         // the header rule). A dry run.
         skqe::Value a = Value::Map();
@@ -586,7 +667,7 @@ int CmdEslifyPlan(const std::vector<std::wstring>& args) {
     {
         // What the plan stands on: phase 3 and verify refuse when any of it changed (PlanCheck).
         std::string listing, listingSha, err;
-        if (!DataListing(data, &listing, &listingSha)) {
+        if (!DataListing(data, overlay, &listing, &listingSha)) {
             fprintf(stderr, "eslify plan: cannot list the plugins of %ls\n", data.c_str());
             return 2;
         }
@@ -633,51 +714,51 @@ int CmdEslifyPlan(const std::vector<std::wstring>& args) {
     }
 
     // ---- the summary --------------------------------------------------------------------------------------------
-    printf("eslify plan: %s\n", targetName.c_str());
-    printf("  data %s; load order %s\n", Narrow(data).c_str(), loadOrder.empty() ? "(none: every plugin counts as active)" : Narrow(loadOrder).c_str());
-    printf("  range %s; %zu own record(s): %zu renumbered, %zu kept; next object ID %s; %s\n", rangeText.c_str(), ownCount, movedCount, ownCount - movedCount,
+    Say("eslify plan: %s\n", targetName.c_str());
+    Say("  data %s; load order %s\n", Narrow(data).c_str(), loadOrder.empty() ? "(none: every plugin counts as active)" : Narrow(loadOrder).c_str());
+    Say("  range %s; %zu own record(s): %zu renumbered, %zu kept; next object ID %s; %s\n", rangeText.c_str(), ownCount, movedCount, ownCount - movedCount,
            HexN(nextObjectId & 0xFFFFFF, 6).c_str(), eslFile ? "an .esl file: no ESL flag is set" : "the ESL flag will be set");
-    printf("  %s itself: %zu record(s) to visit, %d expected change(s)\n", targetName.c_str(), targetAn.visit.size(), targetAn.expected);
+    Say("  %s itself: %zu record(s) to visit, %d expected change(s)\n", targetName.c_str(), targetAn.visit.size(), targetAn.expected);
     if (const Value* cmv = out.Find("catalog_map")) {
-        if (cmv->Find("error")) printf("  catalog map %s: not read (%s)\n", StrOf(*cmv, "file").c_str(), StrOf(*cmv, "error").c_str());
+        if (cmv->Find("error")) Say("  catalog map %s: not read (%s)\n", StrOf(*cmv, "file").c_str(), StrOf(*cmv, "error").c_str());
         else if (cmv->Find("identical")) {
-            printf("  catalog map %s: %s the numbering above (%lld row(s))\n", StrOf(*cmv, "file").c_str(), cmv->Find("identical")->AsBool() ? "identical to" : "DIFFERS from",
+            Say("  catalog map %s: %s the numbering above (%lld row(s))\n", StrOf(*cmv, "file").c_str(), cmv->Find("identical")->AsBool() ? "identical to" : "DIFFERS from",
                    static_cast<long long>(cmv->Find("rows")->AsInt()));
         }
     }
-    printf("  dependents in Data: %zu (%d to update, %d need no change, %d anomalous, %d not active)\n", deps.size(), nUpdate, nNone, nAnomalous, nInactive);
+    Say("  dependents in Data: %zu (%d to update, %d need no change, %d anomalous, %d not active)\n", deps.size(), nUpdate, nNone, nAnomalous, nInactive);
     for (const auto& l : lines) {
         const DependentAnalysis& a = *l.an;
-        printf("\n  %s%s\n", l.name.c_str(), l.active ? "" : "   (not active in plugins.txt)");
+        Say("\n  %s%s\n", l.name.c_str(), l.active ? "" : "   (not active in plugins.txt)");
         if (l.status == "anomalous") {
-            printf("    ANOMALOUS PATCH (%s): %d record(s) injected under %s's index; left as it is, not updated; most likely out of date: replace it\n",
+            Say("    ANOMALOUS PATCH (%s): %d record(s) injected under %s's index; left as it is, not updated; most likely out of date: replace it\n",
                    l.note.c_str(), a.injectedCount, targetName.c_str());
-            for (const auto& s : a.injected) printf("      injects %s\n", s.c_str());
+            for (const auto& s : a.injected) Say("      injects %s\n", s.c_str());
         }
-        printf("    %zu record(s) to visit: %d override(s), %d expected change(s)", a.visit.size(), a.overrides, a.expected);
-        if (a.rawOnly) printf(", %d found only by the raw-byte scan", a.rawOnly);
-        printf("\n");
-        if (l.status == "no_change") printf("    needs no change\n");
+        Say("    %zu record(s) to visit: %d override(s), %d expected change(s)", a.visit.size(), a.overrides, a.expected);
+        if (a.rawOnly) Say(", %d found only by the raw-byte scan", a.rawOnly);
+        Say("\n");
+        if (l.status == "no_change") Say("    needs no change\n");
         if (a.missingRefs) {
-            printf("    CRITICAL: %d reference(s) to %s that no record answers, e.g.\n", a.missingRefs, targetName.c_str());
-            for (const auto& s : a.missingExamples) printf("      %s\n", s.c_str());
+            Say("    CRITICAL: %d reference(s) to %s that no record answers, e.g.\n", a.missingRefs, targetName.c_str());
+            for (const auto& s : a.missingExamples) Say("      %s\n", s.c_str());
             if (a.missingFromCatalogNew == a.missingRefs)
-                printf("    all of them are new IDs of %s's catalog map: made for the compacted %s, but Data holds the original: deploy the compacted copy, or "
+                Say("    all of them are new IDs of %s's catalog map: made for the compacted %s, but Data holds the original: deploy the compacted copy, or "
                        "reinstall a patch built for the original\n", targetName.c_str(), targetName.c_str());
         }
     }
     if (!unreadable.empty()) {
-        printf("\n  %zu plugin(s) of Data do not read (not checked for %s):\n", unreadable.size(), targetName.c_str());
-        for (size_t i = 0; i < unreadable.size() && i < 10; ++i) printf("    %s\n", unreadable[i].c_str());
+        Say("\n  %zu plugin(s) of Data do not read (not checked for %s):\n", unreadable.size(), targetName.c_str());
+        for (size_t i = 0; i < unreadable.size() && i < 10; ++i) Say("    %s\n", unreadable[i].c_str());
     }
-    printf("\n  plan: %ls\n", planJson.c_str());
-    printf("  map: %ls (+ .csv, %s_FormIDMap.txt)\n", mapJson.c_str(), targetName.c_str());
+    Say("\n  plan: %ls\n", planJson.c_str());
+    Say("  map: %ls (+ .csv, %s_FormIDMap.txt)\n", mapJson.c_str(), targetName.c_str());
     if (!stops.empty()) {
-        printf("\n  NOT ELIGIBLE:\n");
-        for (const auto& s : stops) printf("  STOP %s%s%s: %s\n", s.code.c_str(), s.plugin.empty() ? "" : " ", s.plugin.c_str(), s.message.c_str());
+        Say("\n  NOT ELIGIBLE:\n");
+        for (const auto& s : stops) Say("  STOP %s%s%s: %s\n", s.code.c_str(), s.plugin.empty() ? "" : " ", s.plugin.c_str(), s.message.c_str());
         return 2;
     }
-    printf("\n  eligible\n");
+    Say("\n  eligible\n");
     return 0;
 }
 
@@ -752,25 +833,8 @@ int CmdEslifyVerify(const std::vector<std::wstring>& args) {
             rep.lines.insert(rep.lines.begin(), keep.begin(), keep.end());
         }
     }
-    time_t now = time(nullptr);
-    tm utc;
-    gmtime_s(&utc, &now);
-    char when[32];
-    strftime(when, sizeof when, "%Y-%m-%dT%H:%M:%SZ", &utc);
-    std::string body = std::string("skqeedit eslify verify  ") + when + "\r\nplan: " + Narrow(planDir.wstring()) + "\r\ncompacted: " + Narrow(compacted) + "\r\n";
-    std::string shown = body;
-    std::map<std::string, int> perPlugin;  // the console shows at most 10 FAIL lines per plugin; verify.txt all
-    for (const auto& l : rep.lines) {
-        body += l + "\r\n";
-        std::string key = l.substr(0, l.find(':'));
-        if (l.rfind("FAIL", 0) != 0 || ++perPlugin[key] <= 10) shown += l + "\r\n";
-    }
-    for (const auto& [key, n] : perPlugin)
-        if (n > 10) shown += "      ... " + key.substr(6) + ": " + std::to_string(n - 10) + " more (see verify.txt)\r\n";
-    const std::string tail = rep.fails ? "RESULT: FAILED (" + std::to_string(rep.fails) + " problem(s))\r\n"
-                                       : "RESULT: PASSED" + std::string(rep.warns ? " with " + std::to_string(rep.warns) + " warning(s)" : "") + "\r\n";
-    body += tail;
-    shown += tail;
+    std::string body, shown;
+    VerifyTexts(rep, planDir, compacted, &body, &shown);
     fputs(shown.c_str(), stdout);
     const fs::path verifyTxt = planDir / L"verify.txt";
     if (GuardedOutput("verify.txt", verifyTxt.wstring())) {
@@ -816,15 +880,18 @@ int CmdEslifyPlanCheck(const std::vector<std::wstring>& args) {
     return 2;
 }
 
+int CmdEslifyRun(const std::vector<std::wstring>& args);  // skqeedit_eslify_run.inc
+
 int CmdEslify(const std::vector<std::wstring>& args) {
     if (args.empty()) {
-        fprintf(stderr, "usage: skqeedit eslify (plan | verify) ... (try: skqeedit help)\n");
+        fprintf(stderr, "usage: skqeedit eslify (plan | verify | plan-check | run) ... (try: skqeedit help)\n");
         return 2;
     }
     std::vector<std::wstring> rest(args.begin() + 1, args.end());
     if (args[0] == L"plan") return CmdEslifyPlan(rest);
     if (args[0] == L"verify") return CmdEslifyVerify(rest);
     if (args[0] == L"plan-check") return CmdEslifyPlanCheck(rest);
-    fprintf(stderr, "eslify: unknown subcommand %ls (plan, verify; run, scan, patch and check-headers come in later phases)\n", args[0].c_str());
+    if (args[0] == L"run") return CmdEslifyRun(rest);
+    fprintf(stderr, "eslify: unknown subcommand %ls (plan, verify, plan-check, run; scan, patch and check-headers come in later phases)\n", args[0].c_str());
     return 2;
 }

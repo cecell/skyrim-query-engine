@@ -72,7 +72,8 @@ bool ReadTes4Masters(const std::wstring& path, std::vector<std::string>* masters
 //   data, eligible, order_free_lists (field signatures whose list values may be compared as sets; none by default),
 //   known_lookalikes ("Plugin|FORMID|SIG@offset": old-looking bytes in an undecoded subrecord the plan accepts as
 //   not FormIDs; none by default), target{plugin,own_index,esl_flag,next_object_id,records[[form,override,refs,raw]]},
-//   dependents[{plugin,active,status,master_index,records}], stamps[{plugin,size,crc32,sha256}]; `map` is the plan's
+//   dependents[{plugin,active,status,master_index,records}], stamps[{plugin,path,size,crc32,sha256}] (`path`: the file read, in the
+//   overlay folder or Data; a plan without it read Data), `overlay` (the folder a plan was made over); `map` is the plan's
 //   map document. Every plugin the plan stamped is accounted for: the target and the `update` dependents are compared
 //   record by record, the `no_change` and `anomalous` ones, when present in the folder, must be byte-identical to the
 //   original; any other plugin in the folder fails; a Strings file in the folder must equal Data's.
@@ -95,6 +96,13 @@ bool PlanCheck(const Value& plan, const std::wstring& planDir, const std::wstrin
 // The plugin files of a folder as text, one "name|size|mtime" line each (sorted by lower-case name), and the SHA-256
 // of that text.
 bool DataListing(const std::wstring& data, std::string* text, std::string* sha256);
+
+// The same for a plan made with an overlay folder: the union of the plugins of both; a plugin that is in the overlay is
+// listed from there, its line ending "|overlay". An empty or missing overlay folder lists Data alone.
+bool DataListing(const std::wstring& data, const std::wstring& overlay, std::string* text, std::string* sha256);
+
+// Where a plugin is read from: `<overlay>\<name>` when the overlay folder (may be empty) has it, else `<data>\<name>`.
+std::wstring PluginPathIn(const std::wstring& data, const std::wstring& overlay, const std::string& name);
 
 // SHA-256 of a file (upper-case hex).
 bool FileSha256(const std::wstring& path, std::string* out);

@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdarg>
 #include <chrono>
 #include <ctime>
 #include <cstdio>
@@ -21,6 +22,7 @@
 #include "edit/check.h"
 #include "edit/cycles.h"
 #include "edit/eslify.h"
+#include "edit/eslify_outside.h"
 #include "edit/eslmap.h"
 #include "edit/nav_report.h"
 #include "edit/nav_scan.h"
@@ -2543,7 +2545,7 @@ was not asked to change as it was.
 
 Exit codes: 0 done, 1 an op or check failed, 2 bad usage or unreadable input.)");
     puts(R"(
-  skqeedit eslify plan --data <Data> --plugin X.esp [--load-order <plugins.txt>] [--all-plugins] --out-plan <dir> [--overwrite]
+  skqeedit eslify plan --data <Data> --plugin X.esp [--load-order <plugins.txt>] [--all-plugins] [--overlay <folder>] --out-plan <dir> [--overwrite]
       Read-only on Data. Is the plugin eligible for ESL compaction, and what would it touch? Eligibility: not
       already light (already_light), its own records fit a light range (too_many_records: 2,048 or fewer take
       0x800-0xFFF, up to 4,095 need HEDR 1.71 and a master), no record names a master index past its master list
@@ -2555,7 +2557,29 @@ Exit codes: 0 done, 1 an op or check failed, 2 bad usage or unreadable input.)")
       per-dependent lists; a placeholder for the outside files) and the map as X.esp.json, X.esp.csv and
       X.esp_FormIDMap.txt. Text summary on stdout; exit 0 eligible, 2 with the STOP reasons (also dependent_unreadable: a plugin that names the target but does not read). --load-order defaults to
       the game's plugins.txt (none found: every plugin counts as active); every dependent in Data is planned either
-      way, --all-plugins is accepted for the command line of the later `eslify run`.
+      way, --all-plugins is accepted for the command line of `eslify run`. --overlay <folder> (the out folder of earlier
+      runs): a plugin that is in the folder is read from there instead of Data (the target and the dependents alike;
+      the dependents are the plugins of both folders); each stamp in plan.json records the path read, and plan-check,
+      verify and run use it.
+  skqeedit eslify run --data <Data> --plugin X.esp --out <folder> [--load-order <plugins.txt>] [--all-plugins] [--dry-run] [--pex <exe>] [--no-scripts]
+  skqeedit eslify run <plan dir> --out <folder> [--all-plugins] [--dry-run] [--pex <exe>] [--no-scripts]
+      Compacts the plugin into <folder>, the out folder, which is a mod of its own: <folder>\X.esp and every dependent
+      that needed an update, <folder>\ESLification\X.esp_FormIDMap.txt (the catalog map) and X.esp.json / .csv (the map
+      document), and a project folder <folder>\ESLification\projects\X.esp_<yyyymmdd_hhmmss>\ (plan.json, verify.txt,
+      run.txt, out_manifest.json, backup\). --out is required: a folder that does not exist (made), an empty one, or
+      one that has an ESLification\ folder; never a folder inside Data. Data is never written. The plan is made
+      with the out folder as the overlay (a plugin an earlier run left there wins over Data's copy: a dependent of two
+      compacted plugins ends with both renumberings). Not eligible: exit 2, the plan stays in the project folder. The
+      target and every dependent the plan says to update are renumbered into the project's staging folder (apply-map of
+      the plan's map, the ESL flag on the target unless it is an .esl file); anomalous patches are not touched and are
+      listed in an injection report (run.txt and out_manifest.json); plugins that need no change are not written. The
+      staged plugins are verified (as eslify verify): a failure removes staging and leaves the out folder as it was.
+      Then every staged file moves into the out folder; a file it replaces goes to the project's backup\ first; each
+      written file is read back and compared by SHA-256; out_manifest.json lists every file (path, kind, source,
+      SHA-256, and the SHA-256 of what it replaced): undoing a run is putting the backup back. --dry-run: the plan and
+      the inventory of everything a run would write (would_write.txt, plan.json outside_files), nothing outside the
+      project folder. `eslify run <plan dir> --out <folder>` runs the plan a dry run left, after plan-check (a plan
+      made for another out folder is refused). --pex and --no-scripts are for the outside-files pass.
   skqeedit eslify verify <plan dir> --compacted <folder>
       Read-only. First plan-check (below). Then the plugins of <folder> (made with compact-light --esl
       --dependents --out) against the originals the plan stamped in Data: a record twice is a failure; records the
@@ -2704,6 +2728,7 @@ bool NormalisePathArgs(std::vector<std::wstring>* args) {
 #include "skqeedit_profile.inc"
 #include "skqeedit_bashpatch.inc"
 #include "skqeedit_eslify.inc"
+#include "skqeedit_eslify_run.inc"
 #include "skqeedit_nif.inc"
 
 }  // namespace
