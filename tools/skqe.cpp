@@ -926,7 +926,7 @@ STANDARD NAMES, ONE STAMP, STATS FILE (shared by build-db and build-assets)
   Settings (skqe help settings) supply --data, --load-order, --threads and the output
   folder; a flag on the command line always wins.
 
-WHAT IS IN IT (schema version 17)
+WHAT IS IN IT (schema version 19)
   plugins         one row per plugin: plugin_no (its number in this DB),
                   load_order, mod_index (light slot for light plugins),
                   is_light, is_master, header facts, size, mtime, crc32.
@@ -936,8 +936,11 @@ WHAT IS IN IT (schema version 17)
                   is reported, has no rows, and the build carries on.
   plugin_masters  plugin_no, idx, master_no.
   forms           one row per OCCURRENCE of a form: the plugin that owns it
-                  and every plugin that overrides it. form_key identifies
-                  the form, plugin_no where this copy is recorded; type,
+                  and every plugin that overrides it. id identifies the
+                  occurrence (2^40 + plugin_no * 2^24 + the record's index
+                  in its plugin; a form twice in one plugin has two ids);
+                  form_key identifies the form, plugin_no where this copy
+                  is recorded; type,
                   edid, record flags, parent_key (the WRLD / CELL / DIAL it
                   sits in), stored_formid, is_winner (the copy loaded last).
   strings         plugin_no, kind (strings / dlstrings / ilstrings), id, text.
@@ -946,13 +949,19 @@ WHAT IS IN IT (schema version 17)
                   is_deleted.  winning_forms = forms_v of the winners.
   skqe_meta        build settings and versions; skqe_modules = what is built.
 
-  One table per record type (weap, npc_, cell, refr, ...): one row per
+  One view per record type (weap, npc_, cell, refr, ...): one row per
   occurrence (form_key, plugin_no), one column per field of each subrecord
   that occurs once, named subrecord_field: weap.data_damage, npc_.acbs_level,
   weap.full (the name, as text). winning_<type> views hold the winners.
-  Child tables <type>_<subrecord> (form_key, plugin_no, idx): subrecords
+  Child views <type>_<subrecord> (form_key, plugin_no, idx): subrecords
   that repeat in a record (npc__snam factions, lvli_lvlo entries, conditions
   *_ctda) and lists of FormIDs inside one (weap_kwda keywords).
+  The rows live in the physical tables t_<name> (st_tables.data_table):
+  t_<type>(id, columns...) with id = forms.id, t_<type>_<subrecord>(form_id,
+  idx, columns...) WITHOUT ROWID, primary key (form_id, idx); the TES4
+  header (no forms row) is keyed by plugin_no. The views join them to forms,
+  so queries by form_key, plugin_no work as they always did; a query by
+  forms.id can use the physical tables directly. No other index is needed.
   FormID columns hold form_key integers. Other lists, and anything nested
   below them, are JSON text. Bitfield flags are a JSON list of names.
   Raw byte runs are BLOBs: SELECT hex(col) gives the hex text skqe export
@@ -995,15 +1004,17 @@ WHAT IS IN IT (schema version 17)
     idx_forms_key, idx_forms_plugin, idx_forms_type, idx_forms_edid,
     idx_forms_parent, idx_forms_flags (deleted / persistent), idx_plugin_masters,
     idx_leftovers (overflow / raw), idx_refs_to (what references X),
-    idx_refs_from (what X references), idx_table_keys (every type and
-    child table by form_key, plugin_no)
+    idx_refs_from (what X references: t_form_refs is clustered by form, so
+    nothing to build by default)
   skqe_modules lists what is built; st_tables.module says which tables
   belong to which module or extra.
-  form_refs       the xref: one row per FormID inside a record, wherever it
-                  sits (form_key, plugin_no = the occurrence; ref_key = the
-                  form it points at; path_id -> ref_paths: record type and
-                  field path such as "SNAM.Faction" or "KWDA"). Indexed both
-                  ways: what references X, and what X references.
+  form_refs       view: the xref, one row per FormID inside a record,
+                  wherever it sits (form_key, plugin_no = the occurrence;
+                  ref_key = the form it points at; path_id -> ref_paths:
+                  record type and field path such as "SNAM.Faction" or
+                  "KWDA"). Rows are in t_form_refs(form_id, n, ref_key,
+                  path_id), clustered by form_id; indexed by ref_key: what
+                  references X.
                   form_refs_v readable; winning_refs = references made by
                   the winning copies; dangling_refs = references to forms no
                   plugin defines. "Sits in this cell" is forms.parent_key,

@@ -113,19 +113,24 @@ forms, 19 million field rows, 13 million references) in about 85 seconds
 - `plugin_masters`
 - `forms`: one row per occurrence of every form (the owner and each
   override), with type, EDID, flags, the WRLD / CELL / DIAL it sits in, and
-  `is_winner`.
-- One table per record type (`weap`, `npc_`, `refr`, ...) with a column per
+  `is_winner`. `forms.id` (2^40 + plugin_no * 2^24 + the record's index in its
+  plugin) identifies the occurrence, also when a plugin holds the same form twice.
+- One view per record type (`weap`, `npc_`, `refr`, ...) with a column per
   field (`weap.data_damage`, `npc_.acbs_level`, `weap.full` as text), and
-  child tables for repeating subrecords and FormID lists (`npc__snam`,
-  `lvli_lvlo`, `weap_kwda`). Table names keep all 4 characters of the
+  child views for repeating subrecords and FormID lists (`npc__snam`,
+  `lvli_lvlo`, `weap_kwda`); they show `form_key, plugin_no` (and `idx`) as ever.
+  The rows are in the physical tables `t_<name>` (`st_tables.data_table`): a
+  type table is keyed by `forms.id` (`id`), a child table by `(form_id, idx)`
+  (WITHOUT ROWID), the TES4 header by `plugin_no`; nothing else is indexed. Table names keep all 4 characters of the
   record type (`NPC_` is `npc_`). Generated from the pattern catalog, so every
   record type has the same tables in every build. `winning_<type>` views.
   `st_record_types` lists every record type; `skqe_version` says who built
   the database and its `ddl_version` / `dml_version`.
 - `strings`: every localized string of every plugin.
 - `form_refs`: the xref, one row per FormID inside a record wherever it sits
-  (columns, child tables, nested JSON), indexed both ways: what references a
-  form, and what a form references. Views `winning_refs` (references the load
+  (columns, child tables, nested JSON), a view over `t_form_refs(form_id, n,
+  ref_key, path_id)`, which is clustered by form (what a form references) and
+  indexed by `ref_key` (what references a form). Views `winning_refs` (references the load
   order ends up with) and `dangling_refs` (references to forms nobody defines).
   A `COED` whose owner is an `NPC_` (in any plugin of the load order; the last copy in load order decides) adds a
   row for its +4, the Global (path `COED.global_variable_or_rank`), unless +4 is 0 or -1 ("none"); the column
@@ -144,7 +149,7 @@ forms, 19 million field rows, 13 million references) in about 85 seconds
   plugin defines; the plugin count keeps only those held by a form another
   form references, since most others sit in leftovers nothing uses.
 - Every index is optional: each is an extra (`idx_forms_key`,
-  `idx_refs_to`, `idx_table_keys`, ...), on by default, `--skip` to leave it
+  `idx_refs_to`, ...), on by default, `--skip` to leave it
   out and `skqe db add` to build it later. On a 192-plugin load order the
   indexes are 29% of the file (about 320 MB of 1.16 GB) and about 10 s of
   build time; without them a lookup scans its table (about 100 ms instead of
