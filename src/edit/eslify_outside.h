@@ -72,6 +72,7 @@ struct OutsideResult {
     std::vector<std::string> errors;       // a file that could not be produced: the run must not commit
     std::vector<std::string> configLines;  // the config report, tagged lines (MAP, KEEP, WARN, GAP, FILE, ...)
     std::vector<std::string> pending;      // files this pass cannot regenerate yet ("seq\X.seq")
+    std::wstring pexState;                 // the pex state file a real run kept (stateOut); the commit moves it to <out>.pexpatch.state
     ScriptFindings scripts;
     size_t Count(OutsideKind k) const { return counts[static_cast<size_t>(k)]; }
     bool Ok() const { return errors.empty(); }

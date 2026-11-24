@@ -42,6 +42,10 @@ struct DataFilesOptions {
     // Data root. Loose files are always found, whatever the prefixes.
     std::vector<std::string> archivePrefixes;
     bool archiveRootFiles = false;
+    bool archiveEverything = false;  // index every entry of every loaded archive (a format that searches the whole Data tree)
+    // The folder holding Skyrim.ini / SkyrimCustom.ini for the archive lists (sResourceArchiveList, ...2). Empty: the
+    // game's own folder under DocumentsMy Games. Without an ini that sets them, the game's default lists.
+    std::wstring iniDir;
 };
 
 struct ListedFile {
@@ -157,6 +161,16 @@ bool RewriteFaceGeom(const std::vector<uint8_t>& mesh, const std::string& plugin
 // object ID; "" otherwise. `moved`: old object ID -> new object ID.
 std::string RenamedVoiceFile(const std::string& fileName, const std::map<uint32_t, uint32_t>& moved);
 
+// A name from an archive or a config listing that is safe to join to a folder: no "." or ".." component, no drive
+// letter or other colon, not rooted, not empty, no trailing separator. Either slash.
+bool IsSafeDataPath(const std::string& rel);
+
+// RewriteFaceGeom for every moved NPC at once: a string naming the tint of any NPC in `moved` (old object ID -> new)
+// is rewritten to that NPC's new ID. The result is read back (every new tint named, no old one left that is not
+// itself a new name). *tints = strings rewritten.
+bool RewriteFaceGeomAll(const std::vector<uint8_t>& mesh, const std::string& plugin, const std::map<uint32_t, uint32_t>& moved,
+                        std::vector<uint8_t>* out, size_t* tints, std::string* error);
+
 // ---- Scripts (pex) ------------------------------------------------------------------------------------------------
 
 // pex.exe: `explicitPath` when it exists, else pex.exe in exeDir, else on PATH. Empty when not found.
@@ -172,6 +186,9 @@ struct PexOptions {
     std::wstring overlayDir;   // the out folder; its Scripts folder is the starting point (may be empty or missing)
     std::wstring logPath;      // pex's log is written here (kept); empty: a temporary file
     std::wstring tempParent;   // where the scratch folder is made; empty: the system temp folder
+    std::wstring stateIn;      // pex's state file of the out folder (<out>.pexpatch.state); copied beside the scratch folder when it exists
+    std::wstring stateOut;     // where the state file is kept after a real run; empty: not kept
+    uint32_t timeoutMs = 30u * 60u * 1000u;  // pex is stopped (killed) after this long
 };
 
 struct PexFile {
@@ -189,12 +206,18 @@ struct PexResult {
     std::vector<std::string> warnings; // unreadable scripts, ...
     std::vector<std::string> notes;
     std::vector<std::string> errors;   // pex failed for a reason other than unreadable scripts
+    std::wstring statePath;            // pex's state file, kept at PexOptions::stateOut after a real run that had no error
 };
 
 // Runs `pex patch --out <scratch> --map ..`. The scratch folder starts as a copy of <overlayDir>\Scripts, so a copy the
 // out folder already holds is the one pex patches; every file new or changed in it afterwards is returned. A
 // non-zero exit that pex's log explains only by unreadable scripts is a warning; any other is an error.
 bool RunPexPatch(const PexOptions& opt, PexResult* out);
+
+// Runs a program with both output streams in `outFile`. timedOut: it was still running after timeoutMs and was killed (its
+// own process, by handle). False with *error when it cannot start.
+bool RunProgram(const std::wstring& exe, const std::vector<std::wstring>& args, const std::wstring& outFile, uint32_t timeoutMs, int* code,
+                bool* timedOut, std::string* error);
 
 // What pex's log says (the text of the file): patched / would-patch scripts, skipped ones with their reason codes,
 // totals. Exposed for tests.
@@ -212,6 +235,11 @@ struct PexLog {
     std::map<std::string, std::string> totals;
 };
 bool ParsePexLog(const std::string& text, PexLog* out);
+
+// Which of the files found in the scratch folder (lower-case names, relative to its scripts folder) to keep: the *.pex files
+// the log lists as patched. Every patched script with no file is an error.
+void CheckPexOutputs(const PexLog& log, const std::vector<std::string>& producedLower, std::vector<std::string>* keepLower,
+                     std::vector<std::string>* errors);
 
 // ---- SEQ ------------------------------------------------------------------------------------------------------------
 

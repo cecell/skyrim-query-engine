@@ -489,13 +489,13 @@ void TestConfigPass() {
     std::map<std::string, const OutsideFile*> by;
     for (const auto& f : r.files)
         if (f.kind == OutsideKind::Config) by[LowerS(f.path)] = &f;
-    CHECK(by.size() == 4);
+    CHECK(by.size() == 5);  // four files and the ledger
     CHECK(by.count("skse\\plugins\\precision\\p.toml") && by["skse\\plugins\\precision\\p.toml"]->source == "loose");
     CHECK(by.count("mod_kid.ini") && by["mod_kid.ini"]->source == "loose");
     CHECK(by.count("over_distr.ini") && by["over_distr.ini"]->source == "out");
     CHECK(by.count("skse\\plugins\\skypatcher\\arch.ini") && by["skse\\plugins\\skypatcher\\arch.ini"]->source == "archive:Target.bsa");
     CHECK(!by.count("sub\\deep_kid.ini") && !by.count("both_kid.ini") && !by.count("same_kid.ini"));
-    CHECK(r.Count(OutsideKind::Config) == 4);
+    CHECK(r.Count(OutsideKind::Config) == 5);
     CHECK(TextOf(stage / L"SKSE" / L"Plugins" / L"Precision" / L"p.toml") == "w = { FormID = 0x800, Plugin = \"Target.esp\" }\r\n");
     CHECK(TextOf(stage / L"Over_DISTR.ini") == "0x804~Target.esp\n; from out\n");
     CHECK(TextOf(stage / L"skse" / L"plugins" / L"skypatcher" / L"arch.ini") == "filterByWeapons=Target.esp|800\n");
@@ -508,7 +508,7 @@ void TestConfigPass() {
     c.dryRun = true;
     OutsideResult d;
     CHECK(RunOutsideFiles(c, &d));
-    CHECK(d.Count(OutsideKind::Config) == 4 && !std::filesystem::exists(stage));
+    CHECK(d.Count(OutsideKind::Config) == 5 && !std::filesystem::exists(stage));
     // a formats file next to the exe replaces the built-in text
     auto exe = temp / L"exe";
     PutText(exe / L"eslify_config_formats.txt", "[Only]\nname = only\nfiles = Mod_KID.ini\nentry = {hex}~{plugin}\n");
@@ -516,7 +516,7 @@ void TestConfigPass() {
     c.exeDir = exe.wstring();
     OutsideResult e;
     CHECK(RunOutsideFiles(c, &e));
-    CHECK(e.Count(OutsideKind::Config) == 1);
+    CHECK(e.Count(OutsideKind::Config) == 2);
     PutText(exe / L"eslify_config_formats.txt", "[Broken]\nfiles = x\n");
     OutsideResult f;
     CHECK(!RunOutsideFiles(c, &f) && !f.errors.empty());
@@ -810,6 +810,422 @@ void TestSeqHook() {
     CHECK(!RunOutsideFiles(c, &bad) && !bad.errors.empty());
 }
 
+
+// ---- review round -----------------------------------------------------------------------------------------------------
+
+std::wstring Wide8(const std::string& s) {
+    if (s.empty()) return std::wstring();
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    std::wstring w(static_cast<size_t>(n), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), w.data(), n);
+    return w;
+}
+
+// A TES4 record header alone: enough for the flag the archive order reads.
+Bytes Tes4Header(uint32_t flags) {
+    Bytes b = {'T', 'E', 'S', '4', 0, 0, 0, 0};
+    for (int i = 0; i < 4; ++i) b.push_back(static_cast<uint8_t>(flags >> (8 * i)));
+    b.resize(24, 0);
+    return b;
+}
+
+std::string Utf16Text(const std::string& ascii) {
+    std::string s = "\xFF\xFE";
+    for (char c : ascii) {
+        s += c;
+        s += '\0';
+    }
+    return s;
+}
+
+std::filesystem::path LongOf(const std::filesystem::path& p) { return std::filesystem::path(L"\\\\?\\" + p.wstring()); }
+
+OutsideContext CtxFor(const std::filesystem::path& temp, const MapDocument* map) {
+    OutsideContext c;
+    c.dataDir = (temp / L"Data").wstring();
+    c.outDir = (temp / L"out").wstring();
+    c.stagingDir = (temp / L"stage").wstring();
+    c.projectDir = (temp / L"project").wstring();
+    c.loadOrder = (temp / L"plugins.txt").wstring();
+    c.targetPlugin = "Target.esp";
+    c.map = map;
+    c.noScripts = true;
+    return c;
+}
+
+bool AnyContains(const std::vector<std::string>& v, const std::string& a, const std::string& b = std::string()) {
+    for (const auto& s : v)
+        if (s.find(a) != std::string::npos && (b.empty() || s.find(b) != std::string::npos)) return true;
+    return false;
+}
+
+// H1, H2, L10: which files the config pass reads.
+void TestConfigListing() {
+    auto temp = TestTemp() / L"skqeedit_files_review_cfg";
+    std::error_code ec;
+    std::filesystem::remove_all(temp, ec);
+    auto data = temp / L"Data";
+    MapDocument map = Map();
+    PutText(temp / L"plugins.txt", "*Target.esp\n");
+    // H1: a UTF-16 file the patterns match is reported, whether or not its bytes spell the plugin's name
+    PutText(data / L"U_KID.ini", Utf16Text("0x1801~Target.esp\n"));
+    PutText(data / L"V_KID.ini", Utf16Text("nothing here\n"));
+    PutText(data / L"Mod_KID.ini", "0x1801~Target.esp\n");
+    OutsideContext c = CtxFor(temp, &map);
+    OutsideResult r;
+    CHECK(RunOutsideFiles(c, &r));
+    CHECK(AnyContains(r.warnings, "U_KID.ini", "UTF-16") && AnyContains(r.warnings, "V_KID.ini", "UTF-16"));
+    CHECK(AnyContains(r.configLines, "WARN|U_KID.ini"));
+    CHECK(!std::filesystem::exists(temp / L"stage" / L"U_KID.ini") && std::filesystem::exists(temp / L"stage" / L"Mod_KID.ini"));
+    // H2: one format's folder listing holds a file another format reads
+    auto exe = temp / L"exe";
+    PutText(exe / L"eslify_config_formats.txt",
+            "[X]\nfiles = Dir\\*.cfg\nentry = {hex}~{plugin}\n[Y]\nfiles = Dir\\*.ini\nentry = {hex}~{plugin}\n");
+    PutText(data / L"Dir" / L"a.ini", "0x1801~Target.esp\n");
+    PutText(data / L"Dir" / L"b.cfg", "0x1801~Target.esp\n");
+    c.exeDir = exe.wstring();
+    std::filesystem::remove_all(temp / L"stage", ec);
+    OutsideResult o;
+    CHECK(RunOutsideFiles(c, &o));
+    CHECK(TextOf(temp / L"stage" / L"Dir" / L"a.ini") == "0x804~Target.esp\n");
+    CHECK(TextOf(temp / L"stage" / L"Dir" / L"b.cfg") == "0x804~Target.esp\n");
+    // L10: a '**' pattern from the root reads loose files and archive entries alike; the catalog folder is never read
+    PutText(exe / L"eslify_config_formats.txt", "[K]\nfiles = **_KID.ini\nentry = {hex}~{plugin}\n");
+    PutText(data / L"Sub" / L"a_KID.ini", "0x1801~Target.esp\n");
+    PutText(data / L"ESLification" / L"c_KID.ini", "0x1801~Target.esp\n");
+    PutBytes(data / L"Target.bsa", MakeBsa({{"deep\\b_KID.ini", B("0x1802~Target.esp\n")}, {"eslification\\d_KID.ini", B("0x1802~Target.esp\n")}}));
+    std::filesystem::remove_all(temp / L"stage", ec);
+    OutsideResult k;
+    CHECK(RunOutsideFiles(c, &k));
+    std::set<std::string> got;
+    for (const auto& f : k.files) got.insert(LowerS(f.path));
+    CHECK(got.count("sub\\a_kid.ini") && got.count("deep\\b_kid.ini") && got.count("mod_kid.ini"));
+    CHECK(!got.count("eslification\\c_kid.ini") && !got.count("eslification\\d_kid.ini"));
+    CHECK(TextOf(temp / L"stage" / L"deep" / L"b_KID.ini") == "0x805~Target.esp\n");
+}
+
+// L4: a plugin name starts at a token boundary and does not swallow the word before it
+void TestPluginBoundary() {
+    ConfigRemap r = Remap("SKSE\\Plugins\\SkyPatcher\\a.ini", "x=Skyrim.esm|NONE Target.esp|2BB6DA\n");
+    CHECK(r.bytes == "x=Skyrim.esm|NONE Target.esp|800\n");
+    ConfigRemap q = Remap("SKSE\\Plugins\\SkyPatcher\\a.ini", "x=ATarget.esp|2BB6DA y=Target.esp|2BB6DA\n");
+    CHECK(q.bytes == "x=ATarget.esp|2BB6DA y=Target.esp|800\n");
+    ConfigRemap h = Remap("SKSE\\Plugins\\CharGen\\a.jslot", "\"Holiday Gift Hairdos.esp|16BC04\" \"Target.esp|16BC04\"");
+    CHECK(h.bytes == "\"Holiday Gift Hairdos.esp|16BC04\" \"Target.esp|801\"");
+}
+
+// M1, M6, L8: which archive wins
+void TestArchiveOrder() {
+    auto temp = TestTemp() / L"skqeedit_files_review_order";
+    std::error_code ec;
+    std::filesystem::remove_all(temp, ec);
+    auto data = temp / L"Data";
+    PutBytes(data / L"PlugA.bsa", MakeBsa({{"a\\f.txt", B("A f")}, {"a\\g.txt", B("A g")}}));
+    PutBytes(data / L"PlugB.bsa", MakeBsa({{"a\\f.txt", B("B f")}}));
+    PutBytes(data / L"PlugC.bsa", MakeBsa({{"a\\g.txt", B("C g")}}));
+    PutBytes(data / L"PlugD.bsa", MakeBsa({{"a\\g.txt", B("D g")}}));
+    PutBytes(data / L"PlugA.esp", Tes4Header(0));
+    PutBytes(data / L"PlugB.esm", Tes4Header(0));   // a master by its name, listed after the .esp
+    PutBytes(data / L"PlugC.esp", Tes4Header(1));   // a master by its flag
+    PutBytes(data / L"PlugD.esp", Tes4Header(0));
+    PutText(temp / L"plugins.txt", "*PlugA.esp\n*PlugB.esm\n*PlugD.esp\n*PlugC.esp\n");
+    DataFilesOptions o;
+    o.dataDir = data.wstring();
+    o.loadOrder = (temp / L"plugins.txt").wstring();
+    o.archivePrefixes = {"a\\"};
+    o.iniDir = (temp / L"noini").wstring();
+    DataFiles f;
+    std::string err;
+    CHECK(f.Open(o, &err));
+    DataSource s;
+    std::vector<uint8_t> b;
+    // B.esm and C.esp (ESM flag) load before A.esp and D.esp, so A beats B and D beats C
+    CHECK(f.Read("a\\f.txt", &b, &s, &err) && s.Label() == "archive:PlugA.bsa");
+    CHECK(f.Read("a\\g.txt", &b, &s, &err) && s.Label() == "archive:PlugD.bsa");
+    // the ini lists load first, in their order, below every plugin's archive
+    PutBytes(data / L"ZIni1.bsa", MakeBsa({{"a\\g.txt", B("I1 g")}, {"a\\h.txt", B("I1 h")}}));
+    PutBytes(data / L"ZIni2.bsa", MakeBsa({{"a\\h.txt", B("I2 h")}}));
+    PutText(temp / L"ini" / L"Skyrim.ini", "[General]\nx=1\n[Archive]\nsResourceArchiveList=ZIni1.bsa, ZIni2.bsa\n");
+    o.iniDir = (temp / L"ini").wstring();
+    DataFiles g;
+    CHECK(g.Open(o, &err));
+    CHECK(g.Read("a\\g.txt", &b, &s, &err) && s.Label() == "archive:PlugD.bsa");
+    CHECK(g.Read("a\\h.txt", &b, &s, &err) && s.Label() == "archive:ZIni2.bsa");
+    // M6: a plugins.txt with a BOM, CRLF and spaces; --all-plugins stars the inactive lines
+    PutBytes(data / L"PlugE.bsa", MakeBsa({{"a\\e.txt", B("E")}}));
+    PutText(temp / L"plugins2.txt", "\xEF\xBB\xBF*PlugA.esp\r\n  PlugE.esp  \r\n");
+    o.loadOrder = (temp / L"plugins2.txt").wstring();
+    o.allPlugins = true;
+    DataFiles h;
+    CHECK(h.Open(o, &err));
+    CHECK(h.Read("a\\e.txt", &b, &s, &err) && s.Label() == "archive:PlugE.bsa");
+    CHECK(h.Read("a\\f.txt", &b, &s, &err) && s.Label() == "archive:PlugA.bsa");
+    o.allPlugins = false;
+    DataFiles h2;
+    CHECK(h2.Open(o, &err) && !h2.Find("a\\e.txt", &s) && h2.Find("a\\f.txt", &s));  // the BOM does not hide the first line
+    // an unreadable plugins.txt is an error, not an empty load order
+    o.loadOrder = (temp / L"nope.txt").wstring();
+    DataFiles h3;
+    CHECK(!h3.Open(o, &err) && err.find("plugins.txt") != std::string::npos);
+    o.allPlugins = true;
+    DataFiles h4;
+    CHECK(!h4.Open(o, &err));
+    // L8: names in an archive are in the system code page; callers ask in UTF-8
+    if (GetACP() == 1252) {
+        PutBytes(data / L"PlugF.bsa", MakeBsa({{"a\\caf\xE9.txt", B("cafe")}}));
+        PutText(temp / L"plugins3.txt", "*PlugF.esp\n");
+        o.loadOrder = (temp / L"plugins3.txt").wstring();
+        o.allPlugins = false;
+        DataFiles u;
+        CHECK(u.Open(o, &err));
+        CHECK(u.Read("a\\caf\xC3\xA9.txt", &b, &s, &err) && std::string(b.begin(), b.end()) == "cafe");
+        auto list = u.List("a\\");
+        bool listed = false;
+        for (const auto& l : list)
+            if (l.path == "a\\caf\xC3\xA9.txt") listed = true;
+        CHECK(listed);
+    } else {
+        printf("  (system code page is not 1252: the non-ASCII archive name test is skipped)\n");
+    }
+}
+
+// M4: names in an archive that could leave the folder they are written to
+void TestUnsafeNames() {
+    CHECK(IsSafeDataPath("a\\b.txt") && IsSafeDataPath("A/B/c.d"));
+    CHECK(!IsSafeDataPath("") && !IsSafeDataPath("a\\..\\b") && !IsSafeDataPath("..\\a") && !IsSafeDataPath("a\\.\\b") && !IsSafeDataPath(".\\a"));
+    CHECK(!IsSafeDataPath("c:\\a") && !IsSafeDataPath("a\\b:c") && !IsSafeDataPath("\\a\\b") && !IsSafeDataPath("/a/b") && !IsSafeDataPath("a\\b\\"));
+    auto temp = TestTemp() / L"skqeedit_files_review_names";
+    std::error_code ec;
+    std::filesystem::remove_all(temp, ec);
+    auto data = temp / L"Data";
+    PutBytes(data / L"Target.bsa", MakeBsa({{"a\\ok.txt", B("ok")}, {"a\\..\\evil.txt", B("1")}, {"a\\.\\dot.txt", B("2")}, {"a\\c:\\x.txt", B("3")}, {"\\a\\lead.txt", B("4")}}));
+    PutText(temp / L"plugins.txt", "*Target.esp\n");
+    DataFilesOptions o;
+    o.dataDir = data.wstring();
+    o.loadOrder = (temp / L"plugins.txt").wstring();
+    o.archivePrefixes = {"a\\"};
+    o.iniDir = (temp / L"noini").wstring();
+    DataFiles f;
+    std::string err;
+    CHECK(f.Open(o, &err));
+    DataSource s;
+    CHECK(f.Find("a\\ok.txt", &s));
+    CHECK(!f.Find("a\\..\\evil.txt", &s) && !f.Find("a\\.\\dot.txt", &s) && !f.Find("a\\c:\\x.txt", &s));
+    CHECK(f.List("a\\").size() == 1);
+    CHECK(!f.Warnings().empty() && AnyContains(f.Warnings(), "Target.bsa"));
+}
+
+// M5: only the scripts pex reports as patched are staged, and each of those must have a file
+void TestPexAccounting() {
+    PexLog log;
+    PexLog::Patched a, b;
+    a.script = "a.pex";
+    b.script = "B.pex";
+    log.patched = {a, b};
+    std::vector<std::string> keep, errors;
+    CheckPexOutputs(log, {"a.pex", "stray.txt", "c.pex"}, &keep, &errors);
+    CHECK(keep.size() == 1 && keep[0] == "a.pex");
+    CHECK(errors.size() == 1 && errors[0].find("B.pex") != std::string::npos);
+    keep.clear();
+    errors.clear();
+    CheckPexOutputs(log, {"b.pex", "a.pex"}, &keep, &errors);
+    CHECK(keep.size() == 2 && errors.empty());
+}
+
+// M2 (configs), L3, L5: a second run over its own output, rows that cannot be renamed, what a dry run writes
+void TestRunRules() {
+    auto temp = TestTemp() / L"skqeedit_files_review_run";
+    std::error_code ec;
+    std::filesystem::remove_all(temp, ec);
+    auto data = temp / L"Data", out = temp / L"out";
+    PutText(temp / L"plugins.txt", "*Target.esp\n");
+    // a chain: 0x1801 -> 0x804 and the record that was at 0x804 -> 0x805
+    MapDocument chain = Map();
+    MapRow extra;
+    extra.oldId = 0x804;
+    extra.newId = 0x805;
+    extra.type = "WEAP";
+    chain.rows.push_back(extra);
+    PutText(data / L"Mod_KID.ini", "0x1801~Target.esp\n");
+    OutsideContext c = CtxFor(temp, &chain);
+    OutsideResult r1;
+    CHECK(RunOutsideFiles(c, &r1));
+    CHECK(TextOf(temp / L"stage" / L"Mod_KID.ini") == "0x804~Target.esp\n");
+    bool ledger = false;
+    for (const auto& f : r1.files)
+        if (f.kind == OutsideKind::Config && LowerS(f.path) == "eslification\\target.esp_config_ledger.txt") ledger = true;
+    CHECK(ledger);
+    // install the output into the out folder (what the commit does) and run again with the same map
+    std::filesystem::copy(temp / L"stage", out, std::filesystem::copy_options::recursive);
+    std::filesystem::remove_all(temp / L"stage", ec);
+    OutsideResult r2;
+    CHECK(RunOutsideFiles(c, &r2));
+    CHECK(!std::filesystem::exists(temp / L"stage" / L"Mod_KID.ini"));  // 0x804 is the output, not a record to renumber again
+    CHECK(AnyContains(r2.notes, "Mod_KID.ini", "already"));
+    // another map is another matter
+    MapDocument other = Map();
+    other.rows.push_back(extra);
+    other.rows.push_back(MapRow());
+    other.rows.back().oldId = 0x3000;
+    other.rows.back().newId = 0x806;
+    other.rows.back().type = "WEAP";
+    OutsideContext c2 = CtxFor(temp, &other);
+    std::filesystem::remove_all(temp / L"stage", ec);
+    OutsideResult r3;
+    CHECK(RunOutsideFiles(c2, &r3));
+    CHECK(TextOf(temp / L"stage" / L"Mod_KID.ini") == "0x805~Target.esp\n");
+    // L3: records that were not placed cannot have their files renamed
+    MapDocument unplaced = Map();
+    MapRow u;
+    u.oldId = 0x1900;
+    u.type = "NPC_";
+    u.placed = false;
+    unplaced.rows.push_back(u);
+    u.oldId = 0x2900;
+    u.type = "INFO";
+    unplaced.rows.push_back(u);
+    OutsideContext c3 = CtxFor(temp, &unplaced);
+    std::filesystem::remove_all(temp / L"stage", ec);
+    OutsideResult r4;
+    CHECK(RunOutsideFiles(c3, &r4));
+    CHECK(AnyContains(r4.warnings, "NPC_", "not placed") && AnyContains(r4.warnings, "INFO", "not placed"));
+    // L5: a dry run writes no log, and the project folder is not Data
+    auto temp2 = TestTemp() / L"skqeedit_files_review_dry";
+    std::filesystem::remove_all(temp2, ec);
+    PutText(temp2 / L"Data" / L"Mod_KID.ini", "0x1801~Target.esp\n");
+    PutText(temp2 / L"plugins.txt", "*Target.esp\n");
+    MapDocument m = Map();
+    OutsideContext d = CtxFor(temp2, &m);
+    d.dryRun = true;
+    OutsideResult dr;
+    CHECK(RunOutsideFiles(d, &dr));
+    CHECK(!std::filesystem::exists(temp2 / L"project") && !std::filesystem::exists(temp2 / L"stage"));
+    d.dryRun = false;
+    d.projectDir = (temp2 / L"Data" / L"project").wstring();
+    OutsideResult bad;
+    CHECK(!RunOutsideFiles(d, &bad) && AnyContains(bad.errors, "project"));
+}
+
+// L2: a FaceGeom mesh may name the tint of any moved NPC
+void TestFaceGeomAll() {
+    if (!nif::Built()) return;
+    std::map<uint32_t, uint32_t> moved = {{0x1801, 0x804}, {0x1802, 0x805}};
+    Bytes mesh = FaceMesh("textures\\actors\\character\\FaceGenData\\FaceTint\\Target.esp\\00001802.dds");
+    Bytes out;
+    size_t n = 0;
+    std::string err;
+    CHECK(RewriteFaceGeomAll(mesh, "Target.esp", moved, &out, &n, &err) && n == 1);
+    auto s = LowerStrings(out);
+    CHECK(Has(s, "textures\\actors\\character\\facegendata\\facetint\\target.esp\\00000805.dds"));
+    CHECK(!Has(s, "textures\\actors\\character\\facegendata\\facetint\\target.esp\\00001802.dds"));
+    // a chain: the new name of one is the old name of another
+    std::map<uint32_t, uint32_t> chain = {{0x1802, 0x1803}, {0x1803, 0x1804}};
+    Bytes m2 = FaceMesh("textures\\actors\\character\\FaceGenData\\FaceTint\\Target.esp\\00001802.dds");
+    Bytes o2;
+    CHECK(RewriteFaceGeomAll(m2, "Target.esp", chain, &o2, &n, &err) && n == 1);
+    CHECK(Has(LowerStrings(o2), "textures\\actors\\character\\facegendata\\facetint\\target.esp\\00001803.dds"));
+    // the one-NPC form still works
+    Bytes o3;
+    CHECK(RewriteFaceGeom(mesh, "Target.esp", 0x1802, 0x805, &o3, &n, &err) && n == 1);
+}
+
+// L8: a path past the old 260 character limit, M3, L9, M2 (scripts)
+void TestLongAndProcess() {
+    auto temp = TestTemp() / L"skqeedit_files_review_long";
+    std::error_code ec;
+    std::filesystem::remove_all(LongOf(temp), ec);
+    std::wstring deep(200, L'v');
+    auto dir = temp / L"out" / L"sound" / L"voice" / L"Target.esp" / deep;
+    std::filesystem::create_directories(LongOf(dir), ec);
+    {
+        std::ofstream o(LongOf(dir / L"x_00002001_1.fuz"), std::ios::binary);
+        o << "long fuz";
+    }
+    CHECK(!ec);
+    std::filesystem::create_directories(temp / L"Data", ec);
+    PutText(temp / L"plugins.txt", "*Target.esp\n");
+    MapDocument m = Map();
+    OutsideContext c = CtxFor(temp, &m);
+    OutsideResult r;
+    CHECK(RunOutsideFiles(c, &r));
+    for (const auto& e : r.errors) printf("  error: %s\n", e.c_str());
+    CHECK(r.errors.empty() && r.Count(OutsideKind::Voice) == 1);
+    {
+        std::ifstream i(LongOf(temp / L"stage" / L"sound" / L"voice" / L"Target.esp" / deep / L"x_00000807_1.fuz"), std::ios::binary);
+        std::string got((std::istreambuf_iterator<char>(i)), std::istreambuf_iterator<char>());
+        CHECK(got == "long fuz");
+    }
+    std::filesystem::remove_all(LongOf(temp), ec);
+    // L9: a program that runs too long is stopped
+    const std::wstring ping = L"C:\\Windows\\System32\\PING.EXE";
+    if (std::filesystem::exists(ping, ec)) {
+        auto t = TestTemp() / L"skqeedit_files_review_proc";
+        std::filesystem::create_directories(t, ec);
+        int code = 0;
+        bool timedOut = false;
+        std::string err;
+        auto t0 = std::chrono::steady_clock::now();
+        CHECK(RunProgram(ping, {L"127.0.0.1", L"-n", L"30"}, (t / L"out.txt").wstring(), 500, &code, &timedOut, &err));
+        CHECK(timedOut && std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() < 10.0);
+        timedOut = true;
+        CHECK(RunProgram(ping, {L"127.0.0.1", L"-n", L"1"}, (t / L"out2.txt").wstring(), 60000, &code, &timedOut, &err) && !timedOut && code == 0);
+    }
+    // M3: a script that cannot be copied into the scratch folder stops the step
+    std::error_code e2;
+    if (!std::filesystem::exists(kPex, e2)) return;
+    auto t = TestTemp() / L"skqeedit_files_review_copy";
+    std::filesystem::remove_all(t, e2);
+    PutText(t / L"out" / L"Scripts" / L"Locked.pex", "locked");
+    PutText(t / L"map.txt", "!PLUGIN=Target.esp\n");
+    std::filesystem::create_directories(t / L"Data", e2);
+    HANDLE h = CreateFileW((t / L"out" / L"Scripts" / L"Locked.pex").c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    PexOptions po;
+    po.pexExe = kPex.wstring();
+    po.dataDir = (t / L"Data").wstring();
+    po.mapPath = (t / L"map.txt").wstring();
+    po.overlayDir = (t / L"out").wstring();
+    PexResult pr;
+    CHECK(!RunPexPatch(po, &pr) && !pr.errors.empty() && !pr.ran);
+    if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+}
+
+// M2 (scripts): a second run over its own output must not renumber a literal again
+void TestPexTwice() {
+    std::error_code ec;
+    if (!std::filesystem::exists(kPex, ec)) return;
+    auto temp = TestTemp() / L"skqeedit_files_review_pex";
+    std::filesystem::remove_all(temp, ec);
+    auto data = temp / L"Data", out = temp / L"out";
+    PutBytes(data / L"Scripts" / L"ZzTargetTest.pex", ZzScript());
+    PutBytes(data / L"Target.esp", Bytes{0});
+    PutText(temp / L"plugins.txt", "*Target.esp\n");
+    MapDocument chain = Map();  // 0x2BB6DA -> 0x800, and the record that was at 0x800 -> 0x801
+    MapRow extra;
+    extra.oldId = 0x800;
+    extra.newId = 0x801;
+    extra.type = "WEAP";
+    chain.rows.push_back(extra);
+    std::string err;
+    CHECK(WriteEslMap(temp / L"Target.esp_FormIDMap.txt", chain, 0x01, &err));
+    OutsideContext c = CtxFor(temp, &chain);
+    c.noScripts = false;
+    c.pexExe = kPex.wstring();
+    c.catalogMapPath = (temp / L"Target.esp_FormIDMap.txt").wstring();
+    OutsideResult r1;
+    CHECK(RunOutsideFiles(c, &r1));
+    for (const auto& e : r1.errors) printf("  error: %s\n", e.c_str());
+    CHECK(r1.errors.empty() && r1.Count(OutsideKind::Script) == 1);
+    CHECK(!r1.pexState.empty() && std::filesystem::exists(r1.pexState));
+    // the commit: the staged script into the out folder, the state file beside it
+    std::filesystem::create_directories(out / L"Scripts", ec);
+    std::filesystem::copy_file(temp / L"stage" / L"Scripts" / L"ZzTargetTest.pex", out / L"Scripts" / L"ZzTargetTest.pex", std::filesystem::copy_options::overwrite_existing);
+    std::filesystem::copy_file(r1.pexState, out.wstring() + L".pexpatch.state", std::filesystem::copy_options::overwrite_existing);
+    std::filesystem::remove_all(temp / L"stage", ec);
+    OutsideResult r2;
+    CHECK(RunOutsideFiles(c, &r2));
+    for (const auto& e : r2.errors) printf("  error: %s\n", e.c_str());
+    CHECK(r2.errors.empty() && r2.Count(OutsideKind::Script) == 0);
+}
 }  // namespace eslify5
 
 void TestEslifyFilesReal();
@@ -826,6 +1242,15 @@ void TestEslifyFiles() {
     eslify5::TestPexLog();
     eslify5::TestPexPass();
     eslify5::TestSeqHook();
+    eslify5::TestConfigListing();
+    eslify5::TestPluginBoundary();
+    eslify5::TestArchiveOrder();
+    eslify5::TestUnsafeNames();
+    eslify5::TestPexAccounting();
+    eslify5::TestRunRules();
+    eslify5::TestFaceGeomAll();
+    eslify5::TestLongAndProcess();
+    eslify5::TestPexTwice();
     TestEslifyFilesReal();
 }
 
@@ -837,7 +1262,9 @@ void TestEslifyFilesReal() {
     if (!GetEnvironmentVariableW(L"SKQE_ESLIFY5_REAL", sb, 512) || !GetEnvironmentVariableW(L"SKQE_ESLIFY5_PLUGIN", pb, 256)) return;
     const std::filesystem::path scratch = sb;
     const std::wstring plugW = pb;
-    std::string plugin(plugW.begin(), plugW.end());
+    int pn = WideCharToMultiByte(CP_UTF8, 0, plugW.data(), static_cast<int>(plugW.size()), nullptr, 0, nullptr, nullptr);
+    std::string plugin(static_cast<size_t>(pn), 0);
+    WideCharToMultiByte(CP_UTF8, 0, plugW.data(), static_cast<int>(plugW.size()), plugin.data(), pn, nullptr, nullptr);
     const std::wstring stem = plugW.substr(0, plugW.find_last_of(L'.'));
     const std::filesystem::path plan = scratch / (L"plan_" + stem);
     MapDocument map;
@@ -877,7 +1304,7 @@ void TestEslifyFilesReal() {
         // read back every staged file
         size_t bad = 0, nifs = 0;
         for (const auto& f : r.files) {
-                    Bytes b = ReadBytes(std::filesystem::path(c.stagingDir) / std::wstring(f.path.begin(), f.path.end()));
+                    Bytes b = ReadBytes(std::filesystem::path(c.stagingDir) / eslify5::Wide8(f.path));
             if (b.empty() && f.size) ++bad;
             if (f.kind == OutsideKind::FaceGen && f.path.size() > 4 && eslify5::LowerS(f.path.substr(f.path.size() - 4)) == ".nif") {
                 ++nifs;

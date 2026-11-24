@@ -1,10 +1,13 @@
 // ESLification, the files outside the plugins. Included at the end of eslify.cpp (see eslify_files.h).
 
+#include <shlobj.h>
+
 #include <regex>
 #include <sstream>
 #include <set>
 
 #include "edit/eslify_files.h"
+#include "edit/eslmap.h"
 #include "nif/nif_lib.h"
 #include "nif/nif_source.h"
 
@@ -60,9 +63,32 @@ std::string Sha256Of(const uint8_t* d, size_t n) {
 std::string Sha256Of(const std::vector<uint8_t>& v) { return Sha256Of(v.data(), v.size()); }
 std::string Sha256Of(const std::string& v) { return Sha256Of(reinterpret_cast<const uint8_t*>(v.data()), v.size()); }
 
+// A path in the \\?\ form, so that names past 260 characters read and write. A path that cannot be made absolute stays as it is.
+fs::path LongPath(const fs::path& p) {
+    std::error_code ec;
+    fs::path a = fs::absolute(p, ec);
+    if (ec) return p;
+    a = a.lexically_normal();
+    a.make_preferred();
+    const std::wstring w = a.wstring();
+    if (w.rfind(L"\\\\?\\", 0) == 0) return a;
+    if (w.rfind(L"\\\\", 0) == 0) return fs::path(L"\\\\?\\UNC\\" + w.substr(2));
+    return fs::path(L"\\\\?\\" + w);
+}
+
+// Names inside archives and plugins.txt are in the system code page; everything here is UTF-8.
+std::wstring AcpToWide(const std::string& s) {
+    if (s.empty()) return std::wstring();
+    int n = MultiByteToWideChar(CP_ACP, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    if (n <= 0) return std::wstring();
+    std::wstring w(static_cast<size_t>(n), L'\0');
+    MultiByteToWideChar(CP_ACP, 0, s.data(), static_cast<int>(s.size()), w.data(), n);
+    return w;
+}
+
 bool ReadAll(const fs::path& p, std::vector<uint8_t>* out, std::string* error) {
     out->clear();
-    std::ifstream in(p, std::ios::binary);
+    std::ifstream in(LongPath(p), std::ios::binary);
     if (!in) {
         if (error) *error = "cannot open " + NarrowOf(p.wstring());
         return false;
@@ -82,8 +108,8 @@ bool ReadAll(const fs::path& p, std::vector<uint8_t>* out, std::string* error) {
 
 bool WriteAll(const fs::path& p, const uint8_t* d, size_t n, std::string* error) {
     std::error_code ec;
-    fs::create_directories(p.parent_path(), ec);
-    std::ofstream o(p, std::ios::binary | std::ios::trunc);
+    fs::create_directories(LongPath(p.parent_path()), ec);
+    std::ofstream o(LongPath(p), std::ios::binary | std::ios::trunc);
     if (!o) {
         if (error) *error = "cannot write " + NarrowOf(p.wstring());
         return false;
@@ -115,12 +141,15 @@ std::string NormPrefix(const std::string& p) {
     return n;
 }
 
-bool Inside(const fs::path& inner, const fs::path& outer) {
-    std::error_code ec;
-    fs::path a = fs::weakly_canonical(inner, ec), b = fs::weakly_canonical(outer, ec);
+// True when `inner` is `outer` or below it; `onError` when either cannot be resolved (true for a "not inside Data" guard,
+// false for a "stays inside the staging folder" check).
+bool Inside(const fs::path& inner, const fs::path& outer, bool onError = true) {
+    std::error_code ec1, ec2;
+    fs::path a = fs::weakly_canonical(inner, ec1), b = fs::weakly_canonical(outer, ec2);
+    if (ec1 || ec2) return onError;
     std::string x = ToLower(NarrowOf(a.wstring())), y = ToLower(NarrowOf(b.wstring()));
     while (!y.empty() && (y.back() == '\\' || y.back() == '/')) y.pop_back();
-    if (y.empty()) return false;
+    if (y.empty()) return true;
     return x == y || (StartsWith(x, y) && (x[y.size()] == '\\' || x[y.size()] == '/'));
 }
 
@@ -129,7 +158,7 @@ void ListDisk(const std::wstring& root, const std::string& prefix, bool recursiv
               DataSource::Kind kind) {
     if (root.empty()) return;
     std::error_code ec;
-    fs::path dir = fs::path(root) / WideOf(prefix);
+    fs::path dir = LongPath(fs::path(root) / WideOf(prefix));
     if (!fs::is_directory(dir, ec)) return;
     const std::wstring base = dir.wstring();
     auto add = [&](const fs::path& p) {
@@ -158,6 +187,20 @@ void ListDisk(const std::wstring& root, const std::string& prefix, bool recursiv
 }
 
 }  // namespace eslfiles
+
+bool IsSafeDataPath(const std::string& rel) {
+    const std::string n = eslfiles::Backslashes(rel);
+    if (n.empty() || n.front() == '\\' || n.back() == '\\' || n.find(':') != std::string::npos) return false;
+    size_t a = 0;
+    while (a <= n.size()) {
+        size_t b = n.find('\\', a);
+        if (b == std::string::npos) b = n.size();
+        const std::string part = n.substr(a, b - a);
+        if (part.empty() || part == "." || part == "..") return false;
+        a = b + 1;
+    }
+    return true;
+}
 
 const char* OutsideKindName(OutsideKind k) {
     switch (k) {
@@ -195,6 +238,154 @@ struct DataFiles::Impl {
 DataFiles::DataFiles() : impl_(new Impl) {}
 DataFiles::~DataFiles() = default;
 
+namespace eslfiles {
+
+// A plugin the game loads before the others: named .esm or .esl, or with the ESM flag in its TES4 header.
+bool IsMasterPlugin(const fs::path& dataDir, const std::wstring& lowerName) {
+    const size_t dot = lowerName.find_last_of(L'.');
+    if (dot != std::wstring::npos) {
+        const std::wstring ext = lowerName.substr(dot);
+        if (ext == L".esm" || ext == L".esl") return true;
+    }
+    std::ifstream in(LongPath(dataDir / lowerName), std::ios::binary);
+    if (!in) return false;
+    uint8_t h[12];
+    in.read(reinterpret_cast<char*>(h), 12);
+    if (in.gcount() < 12 || memcmp(h, "TES4", 4) != 0) return false;
+    return (h[8] & 1) != 0;
+}
+
+std::vector<std::wstring> SplitList(const std::string& value) {
+    std::vector<std::wstring> out;
+    size_t a = 0;
+    while (a <= value.size()) {
+        size_t b = value.find(',', a);
+        if (b == std::string::npos) b = value.size();
+        std::string part = Trim(value.substr(a, b - a));
+        if (!part.empty()) out.push_back(AcpToWide(part));
+        a = b + 1;
+    }
+    return out;
+}
+
+// The archive names the game's ini files list (sResourceArchiveList, sResourceArchiveList2), in list order. The first folder
+// holding a Skyrim.ini or SkyrimCustom.ini is used, the Custom file overriding; a folder given first, then the game's folder
+// under Documents\My Games. The game's default lists when no ini sets them.
+std::vector<std::wstring> IniArchiveLists(const std::wstring& iniDir) {
+    std::vector<fs::path> dirs;
+    if (!iniDir.empty()) {
+        dirs.push_back(fs::path(iniDir));
+    } else {
+        PWSTR docs = nullptr;
+        if (SHGetKnownFolderPath(FOLDERID_Documents, 0, nullptr, &docs) == S_OK && docs) {
+            dirs.push_back(fs::path(docs) / L"My Games" / L"Skyrim Special Edition");
+            CoTaskMemFree(docs);
+        }
+    }
+    std::string list1, list2;
+    bool set1 = false, set2 = false;
+    for (const auto& d : dirs) {
+        std::error_code ec;
+        bool any = false;
+        for (const wchar_t* name : {L"Skyrim.ini", L"SkyrimCustom.ini"}) {
+            std::vector<uint8_t> raw;
+            if (!fs::is_regular_file(LongPath(d / name), ec) || !ReadAll(d / name, &raw, nullptr)) continue;
+            any = true;
+            std::stringstream ss(std::string(raw.begin(), raw.end()));
+            std::string line;
+            while (std::getline(ss, line)) {
+                const size_t eq = line.find('=');
+                if (eq == std::string::npos) continue;
+                const std::string key = ToLower(Trim(line.substr(0, eq))), val = Trim(line.substr(eq + 1));
+                if (key == "sresourcearchivelist") list1 = val, set1 = true;
+                else if (key == "sresourcearchivelist2") list2 = val, set2 = true;
+            }
+        }
+        if (any) break;
+    }
+    std::vector<std::wstring> out;
+    if (set1 || set2) {
+        for (const auto& n : SplitList(list1)) out.push_back(n);
+        for (const auto& n : SplitList(list2)) out.push_back(n);
+        return out;
+    }
+    return {L"Skyrim - Misc.bsa", L"Skyrim - Shaders.bsa", L"Skyrim - Interface.bsa", L"Skyrim - Animations.bsa", L"Skyrim - Meshes0.bsa",
+            L"Skyrim - Meshes1.bsa", L"Skyrim - Sounds.bsa", L"Skyrim - Voices_en0.bsa", L"Skyrim - Textures0.bsa", L"Skyrim - Textures1.bsa",
+            L"Skyrim - Textures2.bsa", L"Skyrim - Textures3.bsa", L"Skyrim - Textures4.bsa", L"Skyrim - Textures5.bsa", L"Skyrim - Textures6.bsa",
+            L"Skyrim - Textures7.bsa", L"Skyrim - Textures8.bsa"};
+}
+
+std::wstring LowerW(std::wstring s) {
+    for (auto& c : s) c = static_cast<wchar_t>(towlower(c));
+    return s;
+}
+
+// The archives that load, in load order (a later one wins), and the others present. The game's rule: the archives of the
+// ini lists first, then for each plugin `<plugin>.bsa` and `<plugin> - Textures.bsa`, over the load order with every master
+// (ESM flag, .esm, .esl) ahead of the other plugins wherever plugins.txt lists it. The load order is the five base
+// masters, Skyrim.ccc, then plugins.txt (its active lines; every line with allPlugins).
+bool ArchiveLoadOrder(const DataFilesOptions& opt, std::vector<std::wstring>* order, std::vector<std::wstring>* unloaded, std::string* error) {
+    std::error_code ec;
+    std::map<std::wstring, std::wstring> present;
+    for (fs::directory_iterator it(LongPath(opt.dataDir), ec), end; !ec && it != end; it.increment(ec))
+        if (LowerW(it->path().extension().wstring()) == L".bsa") present[LowerW(it->path().filename().wstring())] = it->path().filename().wstring();
+    std::set<std::wstring> used;
+    order->clear();
+    auto add = [&](const std::wstring& lowerName) {
+        auto it = present.find(lowerName);
+        if (it != present.end() && used.insert(lowerName).second) order->push_back(it->second);
+    };
+    for (const auto& n : IniArchiveLists(opt.iniDir)) add(LowerW(n));
+    std::vector<std::wstring> plugins = {L"skyrim.esm", L"update.esm", L"dawnguard.esm", L"hearthfires.esm", L"dragonborn.esm"};
+    auto lines = [&](const fs::path& p, bool must, std::vector<std::string>* out) {
+        std::vector<uint8_t> raw;
+        std::string why;
+        if (!ReadAll(p, &raw, &why)) {
+            if (must) {
+                *error = "plugins.txt cannot be read: " + why;
+                return false;
+            }
+            return true;
+        }
+        std::string text(raw.begin(), raw.end());
+        if (StartsWith(text, "\xEF\xBB\xBF")) text.erase(0, 3);
+        std::stringstream ss(text);
+        std::string line;
+        while (std::getline(ss, line)) {
+            line = Trim(line);
+            if (!line.empty() && line[0] != '#') out->push_back(line);
+        }
+        return true;
+    };
+    std::vector<std::string> ccc, listed;
+    lines(fs::path(opt.dataDir).parent_path() / L"Skyrim.ccc", false, &ccc);
+    for (const auto& l : ccc) plugins.push_back(LowerW(AcpToWide(l)));
+    if (!opt.loadOrder.empty() && !lines(fs::path(opt.loadOrder), true, &listed)) return false;
+    for (const auto& l : listed) {
+        const bool active = l[0] == '*';
+        if (!active && !opt.allPlugins) continue;
+        const std::string name = Trim(active ? l.substr(1) : l);
+        if (!name.empty()) plugins.push_back(LowerW(AcpToWide(name)));
+    }
+    std::set<std::wstring> seen;
+    std::vector<std::wstring> unique;
+    for (const auto& p : plugins)
+        if (seen.insert(p).second) unique.push_back(p);
+    const fs::path data(opt.dataDir);
+    std::stable_partition(unique.begin(), unique.end(), [&](const std::wstring& n) { return IsMasterPlugin(data, n); });
+    for (const auto& p : unique) {
+        const std::wstring stem = fs::path(p).stem().wstring();
+        add(stem + L".bsa");
+        add(stem + L" - textures.bsa");
+    }
+    unloaded->clear();
+    for (const auto& kv : present)
+        if (!used.count(kv.first)) unloaded->push_back(kv.second);
+    return true;
+}
+
+}  // namespace eslfiles
+
 bool DataFiles::Open(const DataFilesOptions& opt, std::string* error) {
     using namespace eslfiles;
     opt_ = opt;
@@ -203,38 +394,24 @@ bool DataFiles::Open(const DataFilesOptions& opt, std::string* error) {
     impl_.reset(new Impl);
     archivesLoaded_ = archivesOpened_ = 0;
     std::error_code ec;
-    if (!fs::is_directory(opt.dataDir, ec)) {
+    if (!fs::is_directory(LongPath(opt.dataDir), ec)) {
         if (error) *error = "the Data folder " + NarrowOf(opt.dataDir) + " does not exist";
         return false;
     }
-    std::wstring lo = opt.loadOrder, tmpLo;
-    if (opt.allPlugins && !lo.empty()) {
-        std::vector<uint8_t> raw;
-        if (ReadAll(fs::path(lo), &raw, nullptr)) {
-            std::string text(raw.begin(), raw.end()), starred, line;
-            std::stringstream ss(text);
-            while (std::getline(ss, line)) {
-                while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
-                if (line.empty() || line[0] == '#') continue;
-                starred += (line[0] == '*' ? line : "*" + line) + "\n";
-            }
-            tmpLo = (fs::temp_directory_path(ec) / (L"skqe_lo_" + std::to_wstring(GetCurrentProcessId()) + L"_" + std::to_wstring(GetTickCount64()) + L".txt")).wstring();
-            if (WriteAll(fs::path(tmpLo), reinterpret_cast<const uint8_t*>(starred.data()), starred.size(), nullptr)) lo = tmpLo;
-            else tmpLo.clear();
-        }
+    std::vector<std::wstring> order, unloaded;
+    std::string why;
+    if (!ArchiveLoadOrder(opt, &order, &unloaded, &why)) {
+        if (error) *error = why;
+        return false;
     }
-    std::vector<std::wstring> unloaded;
-    std::vector<std::wstring> order = nif::GameArchiveOrder(opt.dataDir, lo, &unloaded);
-    if (!tmpLo.empty()) fs::remove(fs::path(tmpLo), ec);
-    const size_t loaded = order.size() >= unloaded.size() ? order.size() - unloaded.size() : 0;
-    archivesLoaded_ = loaded;
+    archivesLoaded_ = order.size();
     std::vector<std::string> prefixes;
     for (const auto& p : opt.archivePrefixes) {
         std::string n = NormPrefix(p);
         if (!n.empty()) prefixes.push_back(n);
     }
-    if (prefixes.empty() && !opt.archiveRootFiles) return true;
-    for (size_t i = 0; i < loaded; ++i) {
+    if (prefixes.empty() && !opt.archiveRootFiles && !opt.archiveEverything) return true;
+    for (size_t i = 0; i < order.size(); ++i) {
         auto a = std::make_unique<nif::MeshArchive>();
         std::string e;
         const std::wstring full = (fs::path(opt.dataDir) / order[i]).wstring();
@@ -246,19 +423,31 @@ bool DataFiles::Open(const DataFilesOptions& opt, std::string* error) {
         const uint32_t idx = static_cast<uint32_t>(impl_->archives.size());
         std::vector<std::pair<std::string, Entry>> hits;
         const uint32_t count = a->Count();
+        size_t unsafe = 0;
+        std::string example;
         for (uint32_t j = 0; j < count; ++j) {
-            std::string p;
-            if (!a->Path(j, &p)) continue;
-            std::string lp = ToLower(Backslashes(p));
-            bool match = opt.archiveRootFiles && lp.find('\\') == std::string::npos;
+            std::string raw;
+            if (!a->Path(j, &raw)) continue;
+            bool ascii = true;
+            for (char c : raw)
+                if (static_cast<unsigned char>(c) >= 0x80) ascii = false;
+            const std::string p = Backslashes(ascii ? raw : NarrowOf(AcpToWide(raw)));
+            if (!IsSafeDataPath(p)) {
+                if (!unsafe++) example = p;
+                continue;
+            }
+            std::string lp = ToLower(p);
+            bool match = opt.archiveEverything || (opt.archiveRootFiles && lp.find('\\') == std::string::npos);
             for (size_t k = 0; !match && k < prefixes.size(); ++k) match = StartsWith(lp, prefixes[k]);
             if (!match) continue;
             Entry en;
-            en.path = Backslashes(p);
+            en.path = p;
             en.archive = idx;
             en.entry = j;
             hits.push_back({lp, en});
         }
+        if (unsafe)
+            warnings_.push_back(NarrowOf(order[i]) + ": " + std::to_string(unsafe) + " entries have names that could leave the folder they are written to (e.g. '" + example + "'); left out");
         if (hits.empty()) continue;
         impl_->archives.push_back(std::move(a));
         impl_->names.push_back(order[i]);
@@ -271,12 +460,12 @@ bool DataFiles::Open(const DataFilesOptions& opt, std::string* error) {
 bool DataFiles::Find(const std::string& rel, DataSource* source) const {
     using namespace eslfiles;
     const std::string n = NormalizeDataPath(rel);
-    if (n.empty()) return false;
+    if (!IsSafeDataPath(n)) return false;
     std::error_code ec;
     for (int pass = 0; pass < 2; ++pass) {
         const std::wstring& root = pass == 0 ? opt_.outDir : opt_.dataDir;
         if (root.empty()) continue;
-        fs::path p = fs::path(root) / WideOf(n);
+        fs::path p = LongPath(fs::path(root) / WideOf(n));
         if (fs::is_regular_file(p, ec)) {
             if (source) {
                 source->kind = pass == 0 ? DataSource::Out : DataSource::Loose;
@@ -482,6 +671,11 @@ bool CompileTemplate(const std::string& src, std::vector<Tok>* out, std::string*
 
 bool IsWord(char c) { return isalnum(static_cast<unsigned char>(c)) || c == '_'; }
 
+// Where a plugin name may start: after a separator, not in the middle of a word.
+bool PluginStartOk(char c) {
+    return isspace(static_cast<unsigned char>(c)) || c == '"' || c == '\'' || c == '|' || c == '=' || c == ',' || c == ';' || c == '~' || c == ':' || c == '@';
+}
+
 bool PluginChar(char c) { return !(c == '"' || c == '\'' || c == '\r' || c == '\n' || c == '|' || c == '=' || c == ',' || c == ';' || c == '~' || c == ':' || c == '<' || c == '>' || c == '*' || c == '?' || c == '/' || c == '\\'); }
 
 // One pair found in a file.
@@ -499,6 +693,7 @@ struct Matcher {
     const std::string& s;
     bool ci;
     Pair pr;
+    std::string target;  // lower case; when a plugin name ends with it after a space, the name is the target alone
 
     bool LitAt(size_t p, const std::string& lit) const {
         if (p + lit.size() > s.size()) return false;
@@ -573,6 +768,7 @@ struct Matcher {
                     break;
                 }
                 case Tok::Plugin: {
+                    if (p > 0 && !PluginStartOk(s[p - 1])) return false;
                     const size_t plS = p;
                     for (size_t j = p; j < n && j < p + 260; ++j) {
                         if (!PluginChar(s[j])) break;
@@ -585,7 +781,14 @@ struct Matcher {
                         if (!(a == 'e' && c == 'p' && b == 's') && !(a == 'e' && b == 's' && (c == 'm' || c == 'l'))) continue;
                         if (e < n && IsWord(s[e])) continue;
                         if (Run(ti + 1, e, endp)) {
-                            pr.plS = plS;
+                            size_t ps = plS;
+                            if (!target.empty() && e - plS > target.size()) {
+                                const size_t ts = e - target.size();
+                                bool same = true;
+                                for (size_t q = 0; q < target.size() && same; ++q) same = tolower(static_cast<unsigned char>(s[ts + q])) == static_cast<unsigned char>(target[q]);
+                                if (same && ts > plS && (s[ts - 1] == ' ' || s[ts - 1] == '\t')) ps = ts;
+                            }
+                            pr.plS = ps;
                             pr.plE = e;
                             return true;
                         }
@@ -871,7 +1074,7 @@ ConfigRemap RemapConfig(const ConfigFormat& format, const std::string& bytes, co
         std::string why;
         if (!CompileTemplate(src, &toks, &why)) continue;
         for (size_t pos = 0; pos < bytes.size();) {
-            Matcher m{toks, bytes, format.caseInsensitive, Pair()};
+            Matcher m{toks, bytes, format.caseInsensitive, Pair(), target};
             size_t e = 0;
             if (m.Run(0, pos, &e) && e > pos) {
                 m.pr.start = pos;
@@ -1053,57 +1256,89 @@ bool NamesTint(const std::string& s, const std::string& tail) {
     if (!EndsWith(n, tail)) return false;
     return n.size() == tail.size() || n[n.size() - tail.size() - 1] == '\\';
 }
+// The tint a string names, when it is `...facetint\<plugin>\<8 hex>.dds` of the plugin with an id of the plugin ("00" and six
+// digits): the object ID, else false.
+bool TintIdOf(const std::string& s, const std::string& plugin, uint32_t* id) {
+    const std::string n = ToLower(Backslashes(s));
+    const std::string mid = "facetint\\" + ToLower(plugin) + "\\";
+    if (n.size() < mid.size() + 12) return false;
+    const size_t at = n.size() - 12 - mid.size();
+    if (n.compare(at, mid.size(), mid) != 0) return false;
+    if (at > 0 && n[at - 1] != '\\') return false;
+    if (n.compare(n.size() - 4, 4, ".dds") != 0) return false;
+    const std::string d = n.substr(n.size() - 12, 8);
+    for (char c : d)
+        if (!isxdigit(static_cast<unsigned char>(c))) return false;
+    if (d[0] != '0' || d[1] != '0') return false;
+    *id = static_cast<uint32_t>(strtoul(d.c_str(), nullptr, 16));
+    return true;
+}
 
 }  // namespace eslfiles
 
-bool RewriteFaceGeom(const std::vector<uint8_t>& mesh, const std::string& plugin, uint32_t oldId, uint32_t newId, std::vector<uint8_t>* out,
-                     size_t* tints, std::string* error) {
+bool RewriteFaceGeomAll(const std::vector<uint8_t>& mesh, const std::string& plugin, const std::map<uint32_t, uint32_t>& moved,
+                        std::vector<uint8_t>* out, size_t* tints, std::string* error) {
     using namespace eslfiles;
     if (tints) *tints = 0;
     std::vector<std::string> strings;
     if (!NifAllStrings(mesh, &strings, error)) return false;
-    const std::string oldTail = TintTail(plugin, oldId), newTail = TintTail(plugin, newId);
     std::vector<std::pair<std::string, std::string>> map;
-    std::set<std::string> seen;
+    std::set<std::string> seen, oldLower, newLower;
     for (const auto& s : strings) {
-        if (!NamesTint(s, oldTail) || !seen.insert(ToLower(s)).second) continue;
+        uint32_t id = 0;
+        if (!TintIdOf(s, plugin, &id)) continue;
+        auto it = moved.find(id);
+        if (it == moved.end() || it->second == id || !seen.insert(ToLower(s)).second) continue;
         std::string neu = s;
         const size_t at = s.size() - 4 - 8;
-        neu.replace(at, 8, Id8(newId, HasLowerHex(s.substr(at, 8))));
+        neu.replace(at, 8, Id8(it->second, HasLowerHex(s.substr(at, 8))));
         map.push_back({s, neu});
+        oldLower.insert(ToLower(Backslashes(s)));
+        newLower.insert(ToLower(Backslashes(neu)));
     }
     if (map.empty()) {
         *out = mesh;
         return true;
     }
     std::vector<uint8_t> result;
-    nif::Error e = nif::NifReplaceStrings(mesh.data(), mesh.size(), map, &result, nullptr);
+    nif::ReplaceReport rep;
+    nif::Error e = nif::NifReplaceStrings(mesh.data(), mesh.size(), map, &result, &rep);
     if (!e.ok()) {
         if (error) *error = "the tint path cannot be rewritten: " + e.Describe();
         return false;
     }
-    // read back: it parses, names the new tint, names no old one
+    if (rep.refused > 0 || rep.skippedBlocks > 0) {
+        if (error) *error = "the library refused " + std::to_string(rep.refused) + " tint paths and could not locate the strings of " + std::to_string(rep.skippedBlocks) + " blocks";
+        return false;
+    }
+    // read back: it parses, every new tint is named, no old one is left (unless it is another's new name)
     std::vector<std::string> back;
     std::string why;
     if (!NifAllStrings(result, &back, &why)) {
         if (error) *error = "the rewritten mesh does not read back: " + why;
         return false;
     }
-    bool gotNew = false;
+    std::set<std::string> found;
     for (const auto& s : back) {
-        if (NamesTint(s, oldTail)) {
+        const std::string l = ToLower(Backslashes(s));
+        if (newLower.count(l)) found.insert(l);
+        else if (oldLower.count(l)) {
             if (error) *error = "the rewritten mesh still names the old tint " + s;
             return false;
         }
-        if (NamesTint(s, newTail)) gotNew = true;
     }
-    if (!gotNew) {
-        if (error) *error = "the rewritten mesh does not name the new tint";
+    if (found.size() != newLower.size()) {
+        if (error) *error = "the rewritten mesh does not name every new tint";
         return false;
     }
     *out = std::move(result);
     if (tints) *tints = map.size();
     return true;
+}
+
+bool RewriteFaceGeom(const std::vector<uint8_t>& mesh, const std::string& plugin, uint32_t oldId, uint32_t newId, std::vector<uint8_t>* out,
+                     size_t* tints, std::string* error) {
+    return RewriteFaceGeomAll(mesh, plugin, {{oldId, newId}}, out, tints, error);
 }
 
 std::string RenamedVoiceFile(const std::string& fileName, const std::map<uint32_t, uint32_t>& moved) {
@@ -1226,8 +1461,25 @@ std::wstring QuoteArg(const std::wstring& a) {
     return r + L"\"";
 }
 
-// Runs a program with its output (both streams) in a file; the exit code. False with *error when it cannot start.
-bool RunToFile(const std::wstring& exe, const std::vector<std::wstring>& args, const std::wstring& outFile, int* code, std::string* error) {
+std::string ScriptPath(const std::string& name) { return "Scripts\\" + name; }
+
+std::string SourceLabel(const std::string& origin, const std::string& source) {
+    if (origin == "loose") return "loose";
+    if (origin == "output") return "out";
+    if (origin == "archive") {
+        size_t c = source.find(".bsa:");
+        if (c == std::string::npos) c = source.find(".BSA:");
+        return "archive:" + (c == std::string::npos ? source : source.substr(0, c + 4));
+    }
+    return origin;
+}
+
+}  // namespace eslfiles
+
+bool RunProgram(const std::wstring& exe, const std::vector<std::wstring>& args, const std::wstring& outFile, uint32_t timeoutMs, int* code,
+                bool* timedOut, std::string* error) {
+    using namespace eslfiles;
+    if (timedOut) *timedOut = false;
     SECURITY_ATTRIBUTES sa{sizeof sa, nullptr, TRUE};
     HANDLE h = CreateFileW(outFile.c_str(), GENERIC_WRITE, FILE_SHARE_READ, &sa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (h == INVALID_HANDLE_VALUE) {
@@ -1252,7 +1504,11 @@ bool RunToFile(const std::wstring& exe, const std::vector<std::wstring>& args, c
         if (error) *error = "cannot start " + NarrowOf(exe) + " (error " + std::to_string(le) + ")";
         return false;
     }
-    WaitForSingleObject(pi.hProcess, INFINITE);
+    if (WaitForSingleObject(pi.hProcess, timeoutMs) == WAIT_TIMEOUT) {
+        TerminateProcess(pi.hProcess, 1);  // the process this call started, by its handle
+        WaitForSingleObject(pi.hProcess, 10000);
+        if (timedOut) *timedOut = true;
+    }
     DWORD ec = 0;
     GetExitCodeProcess(pi.hProcess, &ec);
     CloseHandle(pi.hProcess);
@@ -1262,20 +1518,18 @@ bool RunToFile(const std::wstring& exe, const std::vector<std::wstring>& args, c
     return true;
 }
 
-std::string ScriptPath(const std::string& name) { return "Scripts\\" + name; }
-
-std::string SourceLabel(const std::string& origin, const std::string& source) {
-    if (origin == "loose") return "loose";
-    if (origin == "output") return "out";
-    if (origin == "archive") {
-        size_t c = source.find(".bsa:");
-        if (c == std::string::npos) c = source.find(".BSA:");
-        return "archive:" + (c == std::string::npos ? source : source.substr(0, c + 4));
+void CheckPexOutputs(const PexLog& log, const std::vector<std::string>& producedLower, std::vector<std::string>* keepLower,
+                     std::vector<std::string>* errors) {
+    using namespace eslfiles;
+    std::set<std::string> patched, got;
+    for (const auto& p : log.patched) patched.insert(ToLower(p.script));
+    for (const auto& n : producedLower) {
+        got.insert(n);
+        if (EndsWith(n, ".pex") && patched.count(n)) keepLower->push_back(n);
     }
-    return origin;
+    for (const auto& p : log.patched)
+        if (!got.count(ToLower(p.script))) errors->push_back("pex reports " + p.script + " as patched but wrote no file for it");
 }
-
-}  // namespace eslfiles
 
 bool RunPexPatch(const PexOptions& opt, PexResult* out) {
     using namespace eslfiles;
@@ -1291,41 +1545,56 @@ bool RunPexPatch(const PexOptions& opt, PexResult* out) {
     const std::wstring stem = L"skqe_pex_" + std::to_wstring(GetCurrentProcessId()) + L"_" + std::to_wstring(GetTickCount64()) + L"_" + std::to_wstring(++counter);
     fs::path scratch = parent / stem;
     fs::path scripts = scratch / L"scripts";
+    const fs::path scratchState = parent / (stem + L".pexpatch.state"), stdoutPath = parent / (stem + L".stdout.txt"), tmpLog = parent / (stem + L".log");
+    struct Cleanup {
+        std::vector<fs::path> paths;
+        ~Cleanup() {
+            std::error_code e;
+            for (const auto& p : paths) fs::remove_all(p, e);
+        }
+    } cleanup{{scratch, scratchState, stdoutPath, tmpLog}};
     fs::create_directories(scripts, ec);
     if (ec) {
         out->errors.push_back("cannot make the scratch folder " + NarrowOf(scratch.wstring()));
         return false;
     }
-    struct Cleanup {
-        fs::path a, b;
-        ~Cleanup() {
-            std::error_code e;
-            fs::remove_all(a, e);
-            fs::remove(b, e);
-        }
-    } cleanup{scratch, parent / (stem + L".stdout.txt")};
     // the overlay's scripts are the starting point
     std::map<std::string, std::string> before;  // lower name -> sha256
     if (!opt.overlayDir.empty()) {
         fs::path ov = fs::path(opt.overlayDir) / L"Scripts";
-        if (fs::is_directory(ov, ec)) {
-            for (fs::recursive_directory_iterator it(ov, ec), end; !ec && it != end; it.increment(ec)) {
+        if (fs::is_directory(LongPath(ov), ec)) {
+            for (fs::recursive_directory_iterator it(LongPath(ov), ec), end; !ec && it != end; it.increment(ec)) {
                 std::error_code e2;
                 if (!it->is_regular_file(e2)) continue;
-                std::wstring w = it->path().wstring();
-                std::wstring rel = w.substr(ov.wstring().size());
+                const std::wstring base = LongPath(ov).wstring();
+                std::wstring rel = it->path().wstring().substr(base.size());
                 while (!rel.empty() && (rel[0] == L'\\' || rel[0] == L'/')) rel.erase(0, 1);
                 fs::path dst = scripts / rel;
-                fs::create_directories(dst.parent_path(), e2);
-                fs::copy_file(it->path(), dst, fs::copy_options::overwrite_existing, e2);
+                fs::create_directories(LongPath(dst.parent_path()), e2);
+                if (!e2) fs::copy_file(it->path(), LongPath(dst), fs::copy_options::overwrite_existing, e2);
                 std::vector<uint8_t> b;
-                if (!e2 && ReadAll(dst, &b, nullptr)) before[ToLower(Backslashes(NarrowOf(rel)))] = Sha256Of(b);
+                if (e2 || !ReadAll(dst, &b, nullptr)) {
+                    out->errors.push_back("cannot copy " + NarrowOf(it->path().wstring()) + " into the scratch folder: " + (e2 ? e2.message() : std::string("it cannot be read back")));
+                    return false;
+                }
+                before[ToLower(Backslashes(NarrowOf(rel)))] = Sha256Of(b);
+            }
+            if (ec) {
+                out->errors.push_back("the out folder's Scripts cannot be listed: " + ec.message());
+                return false;
             }
         }
     }
-    const std::wstring logPath = opt.logPath.empty() ? (scratch.wstring() + L".log") : opt.logPath;
-    if (!opt.logPath.empty()) fs::create_directories(fs::path(opt.logPath).parent_path(), ec);
-    const std::wstring stdoutFile = (parent / (stem + L".stdout.txt")).wstring();
+    // pex's record of what it already did to the copies in the out folder
+    if (!opt.stateIn.empty() && fs::is_regular_file(opt.stateIn, ec)) {
+        fs::copy_file(opt.stateIn, scratchState, fs::copy_options::overwrite_existing, ec);
+        if (ec) {
+            out->errors.push_back("cannot copy pex's state file " + NarrowOf(opt.stateIn) + ": " + ec.message());
+            return false;
+        }
+    }
+    const std::wstring logPath = opt.logPath.empty() ? tmpLog.wstring() : opt.logPath;
+    if (!opt.logPath.empty()) fs::create_directories(LongPath(fs::path(opt.logPath).parent_path()), ec);
     std::vector<std::wstring> args = {L"patch", L"--out", scratch.wstring(), L"--map", opt.mapPath, opt.dataDir};
     if (!opt.loadOrder.empty()) {
         args.push_back(L"--load-order");
@@ -1337,7 +1606,8 @@ bool RunPexPatch(const PexOptions& opt, PexResult* out) {
     args.push_back(logPath);
     std::string why;
     int code = 0;
-    if (!RunToFile(opt.pexExe, args, stdoutFile, &code, &why)) {
+    bool timedOut = false;
+    if (!RunProgram(opt.pexExe, args, stdoutPath.wstring(), opt.timeoutMs, &code, &timedOut, &why)) {
         out->errors.push_back(why);
         return false;
     }
@@ -1345,12 +1615,14 @@ bool RunPexPatch(const PexOptions& opt, PexResult* out) {
     out->exitCode = code;
     out->findings.ran = true;
     out->findings.pexExitCode = code;
+    if (timedOut) {
+        out->errors.push_back("pex did not finish within " + std::to_string(opt.timeoutMs / 60000) + " minutes and was stopped");
+        return false;
+    }
     std::vector<uint8_t> raw;
     std::string logText, outText;
     if (ReadAll(fs::path(logPath), &raw, nullptr)) logText.assign(raw.begin(), raw.end());
-    if (ReadAll(fs::path(stdoutFile), &raw, nullptr)) outText.assign(raw.begin(), raw.end());
-    if (!opt.logPath.empty() && !fs::exists(fs::path(opt.logPath), ec)) {
-    }
+    if (ReadAll(stdoutPath, &raw, nullptr)) outText.assign(raw.begin(), raw.end());
     PexLog log;
     const bool haveLog = ParsePexLog(logText, &log);
     // stdout: only the ERR lines matter (it lists every script)
@@ -1428,28 +1700,51 @@ bool RunPexPatch(const PexOptions& opt, PexResult* out) {
         }
         return out->errors.empty();
     }
+    struct Found {
+        std::string name, lower;
+        std::vector<uint8_t> bytes;
+        bool isNew;
+    };
+    std::vector<Found> found;
+    std::vector<std::string> produced;
     for (fs::recursive_directory_iterator it(scripts, ec), end; !ec && it != end; it.increment(ec)) {
         std::error_code e2;
         if (!it->is_regular_file(e2)) continue;
-        std::wstring w = it->path().wstring();
-        std::wstring rel = w.substr(scripts.wstring().size());
+        std::wstring rel = it->path().wstring().substr(scripts.wstring().size());
         while (!rel.empty() && (rel[0] == L'\\' || rel[0] == L'/')) rel.erase(0, 1);
-        const std::string name = Backslashes(NarrowOf(rel)), lower = ToLower(name);
-        std::vector<uint8_t> b;
-        if (!ReadAll(it->path(), &b, nullptr)) {
-            out->errors.push_back("cannot read the patched script " + name);
+        Found f;
+        f.name = Backslashes(NarrowOf(rel));
+        f.lower = ToLower(f.name);
+        if (!ReadAll(it->path(), &f.bytes, nullptr)) {
+            out->errors.push_back("cannot read the patched script " + f.name);
             continue;
         }
-        auto bf = before.find(lower);
-        if (bf != before.end() && bf->second == Sha256Of(b)) continue;  // not changed
-        PexFile f;
-        f.path = ScriptPath(name);
+        auto bf = before.find(f.lower);
+        if (bf != before.end() && bf->second == Sha256Of(f.bytes)) continue;  // not changed
         f.isNew = bf == before.end();
-        f.source = label(lower);
-        f.bytes = std::move(b);
-        out->files.push_back(std::move(f));
+        produced.push_back(f.lower);
+        found.push_back(std::move(f));
+    }
+    if (ec) out->errors.push_back("the scratch folder cannot be listed: " + ec.message());
+    std::vector<std::string> keep;
+    CheckPexOutputs(log, produced, &keep, &out->errors);
+    const std::set<std::string> keepSet(keep.begin(), keep.end());
+    for (auto& f : found) {
+        if (!keepSet.count(f.lower)) continue;
+        PexFile pf;
+        pf.path = ScriptPath(f.name);
+        pf.isNew = f.isNew;
+        pf.source = label(f.lower);
+        pf.bytes = std::move(f.bytes);
+        out->files.push_back(std::move(pf));
     }
     std::sort(out->files.begin(), out->files.end(), [](const PexFile& a, const PexFile& b) { return ToLower(a.path) < ToLower(b.path); });
+    if (out->errors.empty() && !opt.stateOut.empty() && fs::is_regular_file(scratchState, ec)) {
+        fs::create_directories(LongPath(fs::path(opt.stateOut).parent_path()), ec);
+        fs::copy_file(scratchState, opt.stateOut, fs::copy_options::overwrite_existing, ec);
+        if (ec) out->errors.push_back("cannot keep pex's state file at " + NarrowOf(opt.stateOut) + ": " + ec.message());
+        else out->statePath = opt.stateOut;
+    }
     return out->errors.empty();
 }
 
@@ -1492,7 +1787,12 @@ struct Sink {
             f.sha256 = Sha256Of(*bytes);
             if (!ctx.dryRun) {
                 std::string why;
-                if (!WriteAll(fs::path(ctx.stagingDir) / WideOf(path), bytes->data(), bytes->size(), &why)) {
+                const fs::path target = fs::path(ctx.stagingDir) / WideOf(path);
+                if (!IsSafeDataPath(path) || !Inside(target, fs::path(ctx.stagingDir), false)) {
+                    res->errors.push_back("refusing to write " + path + ": it would not stay inside the staging folder");
+                    return;
+                }
+                if (!WriteAll(target, bytes->data(), bytes->size(), &why)) {
                     res->errors.push_back(why);
                     return;
                 }
@@ -1542,6 +1842,7 @@ bool RunOutsideFiles(const OutsideContext& ctx, OutsideResult* out) {
         if (ctx.stagingDir.empty()) return fail("no staging folder given");
         if (Inside(fs::path(ctx.stagingDir), fs::path(ctx.dataDir))) return fail("the staging folder is inside the Data folder; Data is never written");
     }
+    if (!ctx.projectDir.empty() && Inside(fs::path(ctx.projectDir), fs::path(ctx.dataDir))) return fail("the project folder is inside the Data folder; Data is never written");
     const MapDocument& map = *ctx.map;
     const std::string plugin = ctx.targetPlugin;
     // what moved
@@ -1552,8 +1853,18 @@ bool RunOutsideFiles(const OutsideContext& ctx, OutsideResult* out) {
         else if (r.type == "INFO") movedInfo[r.oldId & 0xFFFFFF] = r.newId & 0xFFFFFF;
     }
     bool anyMoved = false;
-    for (const auto& r : map.rows)
+    size_t unplacedShown = 0, unplaced = 0;
+    for (const auto& r : map.rows) {
         if (r.placed && r.newId != r.oldId) anyMoved = true;
+        if (!r.placed && (r.type == "NPC_" || r.type == "INFO")) {
+            ++unplaced;
+            if (unplacedShown < 20) {
+                ++unplacedShown;
+                out->warnings.push_back(r.type + " " + Hex6Id(r.oldId) + " is not placed (it has no new ID): its " + (r.type == "NPC_" ? "FaceGen" : "voice") + " files, if any, cannot be renamed");
+            }
+        }
+    }
+    if (unplaced > unplacedShown) out->warnings.push_back(std::to_string(unplaced - unplacedShown) + " more NPC_ / INFO records are not placed");
     std::wstring pex;
     if (!ctx.noScripts && anyMoved) {
         pex = FindPexExe(ctx.pexExe, ctx.exeDir);
@@ -1591,7 +1902,8 @@ bool RunOutsideFiles(const OutsideContext& ctx, OutsideResult* out) {
             Cand c{&fm, std::string(), false};
             PatternFolder(pat, &c.folder, &c.recursive);
             cands.push_back(c);
-            if (c.folder.empty()) dfo.archiveRootFiles = true;
+            if (c.folder.empty() && c.recursive) dfo.archiveEverything = true;  // a pattern over the whole Data tree: loose files and archives alike
+            else if (c.folder.empty()) dfo.archiveRootFiles = true;
             else dfo.archivePrefixes.push_back(c.folder);
         }
     DataFiles files;
@@ -1612,9 +1924,20 @@ bool RunOutsideFiles(const OutsideContext& ctx, OutsideResult* out) {
         po.dryRun = ctx.dryRun;
         po.mapPath = ctx.catalogMapPath;
         po.overlayDir = ctx.outDir;
-        if (!ctx.projectDir.empty()) po.logPath = (fs::path(ctx.projectDir) / L"pex_out.log").wstring();
+        if (!ctx.projectDir.empty() && !ctx.dryRun) po.logPath = (fs::path(ctx.projectDir) / L"pex_out.log").wstring();
+        if (!ctx.outDir.empty()) {
+            std::wstring o = ctx.outDir;
+            while (!o.empty() && (o.back() == L'\\' || o.back() == L'/')) o.pop_back();
+            po.stateIn = o + L".pexpatch.state";
+        }
+        if (!ctx.dryRun && !ctx.stagingDir.empty()) {
+            std::wstring s = ctx.stagingDir;
+            while (!s.empty() && (s.back() == L'\\' || s.back() == L'/')) s.pop_back();
+            po.stateOut = s + L".pexpatch.state";
+        }
         PexResult pr;
         RunPexPatch(po, &pr);
+        out->pexState = pr.statePath;
         out->scripts = pr.findings;
         for (const auto& w : pr.warnings) out->warnings.push_back(w);
         for (const auto& n : pr.notes) out->notes.push_back(n);
@@ -1626,43 +1949,86 @@ bool RunOutsideFiles(const OutsideContext& ctx, OutsideResult* out) {
 
     // -- configs
     {
-        std::set<std::string> seen;
-        std::vector<std::string> lines;
-        size_t filesRead = 0, changedFiles = 0;
-        for (const auto& c : cands) {
-            for (const auto& lf : files.List(c.folder, c.recursive)) {
+        // every file any format's folder lists, once: the formats decide which of them are read
+        std::map<std::string, ListedFile> all;
+        for (const auto& c : cands)
+            for (auto& lf : files.List(c.folder, c.recursive)) {
                 const std::string low = ToLower(lf.path);
-                if (!seen.insert(low).second) continue;
-                if (FormatFor(formats, lf.path) != c.f && !PathMatches(*c.f, lf.path)) continue;
-                const ConfigFormat* fmt = FormatFor(formats, lf.path);
-                if (!fmt) continue;
-                std::vector<uint8_t> bytes;
-                std::string why;
-                DataSource src;
-                if (!files.Read(lf.path, &bytes, &src, &why)) {
-                    out->errors.push_back("config " + lf.path + ": " + why);
-                    continue;
-                }
-                std::string text(bytes.begin(), bytes.end());
-                if (ToLower(text).find(ToLower(plugin)) == std::string::npos) continue;
-                ++filesRead;
-                ConfigRemap r = RemapConfig(*fmt, text, plugin, map);
-                lines.push_back("FILE|" + lf.path + "|" + fmt->name + "|" + src.Label() + "|" + std::to_string(r.pairs) + " pairs");
-                for (const auto& f : r.findings) {
-                    lines.push_back(f.tag + "|" + lf.path + "|" + std::to_string(f.line) + "|" + f.text);
-                    if (f.tag == "WARN") out->warnings.push_back("config " + lf.path + ":" + std::to_string(f.line) + ": " + f.text);
-                    if (f.tag == "GAP") out->warnings.push_back("config " + lf.path + ":" + std::to_string(f.line) + ": " + f.text);
-                }
-                if (r.changed) {
-                    ++changedFiles;
-                    std::vector<uint8_t> nb(r.bytes.begin(), r.bytes.end());
-                    sink.Emit(OutsideKind::Config, lf.path, std::string(), src.Label(), &nb);
+                if (StartsWith(low, "eslification\\")) continue;  // the catalog is not a config
+                all.emplace(low, lf);
+            }
+        // what an earlier run recorded: a file whose current bytes are an output of this very map is not renumbered again
+        const std::string mapSha = Sha256Of(EslMapText(map, ctx.ownIndex));
+        const std::string ledgerRel = "ESLification\\" + plugin + "_config_ledger.txt";
+        std::vector<std::string> ledgerLines;                           // as recorded: "<file>\t<map sha>\t<output sha>"
+        std::set<std::string> recorded;
+        if (!ctx.outDir.empty()) {
+            std::vector<uint8_t> raw;
+            if (ReadAll(fs::path(ctx.outDir) / WideOf(ledgerRel), &raw, nullptr)) {
+                std::stringstream ss(std::string(raw.begin(), raw.end()));
+                std::string l;
+                while (std::getline(ss, l)) {
+                    while (!l.empty() && (l.back() == '\r' || l.back() == '\n')) l.pop_back();
+                    if (l.empty() || l[0] == '#') continue;
+                    ledgerLines.push_back(l);
+                    recorded.insert(l);
                 }
             }
         }
+        std::vector<std::string> lines, newLedger;
+        size_t filesRead = 0, changedFiles = 0;
+        for (const auto& kv : all) {
+            const ListedFile& lf = kv.second;
+            const ConfigFormat* fmt = FormatFor(formats, lf.path);
+            if (!fmt) continue;
+            std::vector<uint8_t> bytes;
+            std::string why;
+            DataSource src;
+            if (!files.Read(lf.path, &bytes, &src, &why)) {
+                out->errors.push_back("config " + lf.path + ": " + why);
+                continue;
+            }
+            if (bytes.size() >= 2 && ((bytes[0] == 0xFF && bytes[1] == 0xFE) || (bytes[0] == 0xFE && bytes[1] == 0xFF))) {
+                const std::string w = "config " + lf.path + ": the file is UTF-16 and is not read; it may name " + plugin;
+                out->warnings.push_back(w);
+                lines.push_back("WARN|" + lf.path + "|1|the file is UTF-16 and is not read");
+                continue;
+            }
+            std::string text(bytes.begin(), bytes.end());
+            if (ToLower(text).find(ToLower(plugin)) == std::string::npos) continue;
+            const std::string curSha = Sha256Of(bytes);
+            if (recorded.count(kv.first + "\t" + mapSha + "\t" + curSha) || recorded.count(lf.path + "\t" + mapSha + "\t" + curSha)) {
+                out->notes.push_back("config " + lf.path + ": already renumbered by this map (it is a recorded output); left as it is");
+                lines.push_back("KEEP|" + lf.path + "|0|already renumbered by this map");
+                continue;
+            }
+            ++filesRead;
+            ConfigRemap r = RemapConfig(*fmt, text, plugin, map);
+            lines.push_back("FILE|" + lf.path + "|" + fmt->name + "|" + src.Label() + "|" + std::to_string(r.pairs) + " pairs");
+            for (const auto& f : r.findings) {
+                lines.push_back(f.tag + "|" + lf.path + "|" + std::to_string(f.line) + "|" + f.text);
+                if (f.tag == "WARN" || f.tag == "GAP") out->warnings.push_back("config " + lf.path + ":" + std::to_string(f.line) + ": " + f.text);
+            }
+            if (r.changed) {
+                ++changedFiles;
+                std::vector<uint8_t> nb(r.bytes.begin(), r.bytes.end());
+                sink.Emit(OutsideKind::Config, lf.path, std::string(), src.Label(), &nb);
+                newLedger.push_back(kv.first + "\t" + mapSha + "\t" + Sha256Of(nb));
+            }
+        }
         lines.push_back("SUM|" + std::to_string(filesRead) + " config files name " + plugin + ", " + std::to_string(changedFiles) + " changed");
+        if (!newLedger.empty()) {
+            std::string text = "# config ledger: file, map SHA-256, SHA-256 of what was written\r\n";
+            std::set<std::string> written;
+            for (const auto& l : ledgerLines)
+                if (written.insert(l).second) text += l + "\r\n";
+            for (const auto& l : newLedger)
+                if (written.insert(l).second) text += l + "\r\n";
+            std::vector<uint8_t> lb(text.begin(), text.end());
+            sink.Emit(OutsideKind::Config, ledgerRel, std::string(), "generated", &lb);
+        }
         out->configLines = lines;
-        if (!ctx.projectDir.empty()) {
+        if (!ctx.projectDir.empty() && !ctx.dryRun) {
             std::string text;
             for (const auto& l : lines) text += l + "\r\n";
             std::string why;
@@ -1692,7 +2058,7 @@ bool RunOutsideFiles(const OutsideContext& ctx, OutsideResult* out) {
                     out->errors.push_back("FaceGeom " + g->second.path + ": " + why);
                 } else {
                     size_t n = 0;
-                    if (!RewriteFaceGeom(bytes, plugin, oldId, newId, &rewritten, &n, &why)) {
+                    if (!RewriteFaceGeomAll(bytes, plugin, movedNpc, &rewritten, &n, &why)) {
                         out->errors.push_back("FaceGeom " + g->second.path + ": " + why);
                     } else {
                         if (n == 0) out->notes.push_back("FaceGeom " + g->second.path + " names no tint of " + Id8(oldId, false) + "; renamed as it is");
@@ -1743,5 +2109,6 @@ bool RunOutsideFiles(const OutsideContext& ctx, OutsideResult* out) {
     }
     return true;
 }
+
 
 }  // namespace skqe::edit
