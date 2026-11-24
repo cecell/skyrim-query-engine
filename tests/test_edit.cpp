@@ -30,6 +30,7 @@
 #include "edit/check.h"
 #include "edit/cycles.h"
 #include "edit/eslify.h"
+#include "edit/eslify_files.h"
 #include "edit/eslmap.h"
 #include "edit/document.h"
 #include "edit/nav_finalize.h"
@@ -7116,6 +7117,7 @@ void TestSyncThenRebuild(const std::wstring& patterns) {
 #include "test_nav_integrity.inc"
 #include "test_nav_scan.inc"
 #include "test_nif.inc"
+#include "test_eslify5.inc"
 #include "test_profile.inc"
 
 }  // namespace
@@ -7144,6 +7146,13 @@ int wmain(int argc, wchar_t** argv) {
     if (_wgetenv(L"SKQE_ONLY_NIF")) {
         // Run just the NIF library tests (a quick loop while working on them).
         nif_tests::RunNifTests();
+        RemoveTestTemp();
+        printf("%d passed, %d failed\n", g_passed, g_failed);
+        return g_failed ? 1 : 0;
+    }
+    if (_wgetenv(L"SKQE_ONLY_ESLIFY5")) {
+        // Run just the files-outside-the-plugins tests (a quick loop while working on them).
+        TestEslifyFiles();
         RemoveTestTemp();
         printf("%d passed, %d failed\n", g_passed, g_failed);
         return g_failed ? 1 : 0;
@@ -7216,6 +7225,7 @@ int wmain(int argc, wchar_t** argv) {
     TestEslifyMapRows();
     TestEslifyReviewPlan();
     TestEslifyReview();
+    TestEslifyFiles();
     TestCellBlocks();
     TestSortMasters();
     TestCopyAsOverride();

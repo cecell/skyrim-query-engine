@@ -1,0 +1,828 @@
+// ESLification, the files outside the plugins (src/edit/eslify_files.*): where a file comes from (out folder, loose,
+// archive), the config formats and their rules, FaceGen and voice renames, the pex wrapper, the SEQ hook.
+
+namespace eslify5 {
+
+// ---- fixtures -------------------------------------------------------------------------------------------------------
+
+// The map every test here uses: Target.esp's records. Unchanged rows are in it too.
+MapDocument Map() {
+    MapDocument m;
+    m.plugin = "Target.esp";
+    auto add = [&](uint32_t o, uint32_t n, const char* type) {
+        MapRow r;
+        r.oldId = o;
+        r.newId = n;
+        r.type = type;
+        m.rows.push_back(r);
+    };
+    add(0x2BB6DA, 0x800, "WEAP");
+    add(0x16BC04, 0x801, "WEAP");
+    add(0x03481F, 0x802, "WEAP");
+    add(0x00798E, 0x803, "WEAP");
+    add(0x1801, 0x804, "NPC_");
+    add(0x1802, 0x805, "NPC_");
+    add(0x1803, 0x806, "NPC_");
+    add(0x900, 0x900, "WEAP");  // kept
+    add(0xAB0000, 0x80B, "ARMO");
+    add(0x2001, 0x807, "INFO");
+    add(0x20AB, 0x808, "INFO");
+    add(0x2002, 0x809, "INFO");
+    add(0x2003, 0x2003, "INFO");  // not moved
+    return m;
+}
+
+const ConfigFormats& Formats() {
+    static ConfigFormats f;
+    static bool ok = false;
+    if (!ok) {
+        std::string err;
+        ok = ParseConfigFormats(DefaultConfigFormatsText(), &f, &err);
+        if (!ok) printf("default formats: %s\n", err.c_str());
+    }
+    return f;
+}
+
+// One file through the format its path selects.
+ConfigRemap Remap(const std::string& rel, const std::string& text) {
+    const ConfigFormat* f = FormatFor(Formats(), rel);
+    ConfigRemap none;
+    none.bytes = text;
+    if (!f) return none;
+    return RemapConfig(*f, text, "Target.esp", Map());
+}
+
+size_t CountTag(const ConfigRemap& r, const char* tag) {
+    size_t n = 0;
+    for (const auto& f : r.findings)
+        if (f.tag == tag) ++n;
+    return n;
+}
+
+void PutText(const std::filesystem::path& p, const std::string& text) {
+    std::filesystem::create_directories(p.parent_path());
+    std::ofstream o(p, std::ios::binary | std::ios::trunc);
+    o.write(text.data(), static_cast<std::streamsize>(text.size()));
+}
+
+void PutBytes(const std::filesystem::path& p, const Bytes& b) {
+    std::filesystem::create_directories(p.parent_path());
+    WriteBytes(p, b);
+}
+
+std::string TextOf(const std::filesystem::path& p) {
+    Bytes b = ReadBytes(p);
+    return std::string(b.begin(), b.end());
+}
+
+std::string LowerS(std::string s) {
+    for (auto& c : s) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
+Bytes B(const std::string& s) { return Bytes(s.begin(), s.end()); }
+
+// A BSA (version 105, no compression, names included) holding the files. Only for these tests; the hashes are not the
+// game's, which the reader does not need.
+Bytes MakeBsa(const std::vector<std::pair<std::string, Bytes>>& files) {
+    std::map<std::string, std::vector<std::pair<std::string, const Bytes*>>> folders;
+    for (const auto& f : files) {
+        size_t cut = f.first.find_last_of('\\');
+        folders[cut == std::string::npos ? "" : f.first.substr(0, cut)].push_back({f.first.substr(cut == std::string::npos ? 0 : cut + 1), &f.second});
+    }
+    uint32_t totalFolderNames = 0, totalFileNames = 0;
+    for (const auto& fo : folders) {
+        totalFolderNames += static_cast<uint32_t>(fo.first.size() + 1);
+        for (const auto& fi : fo.second) totalFileNames += static_cast<uint32_t>(fi.first.size() + 1);
+    }
+    Bytes out;
+    auto u32 = [&](uint32_t v) {
+        for (int i = 0; i < 4; ++i) out.push_back(static_cast<uint8_t>(v >> (8 * i)));
+    };
+    auto u64 = [&](uint64_t v) {
+        for (int i = 0; i < 8; ++i) out.push_back(static_cast<uint8_t>(v >> (8 * i)));
+    };
+    out.insert(out.end(), {'B', 'S', 'A', 0});
+    u32(105), u32(36), u32(3), u32(static_cast<uint32_t>(folders.size())), u32(static_cast<uint32_t>(files.size()));
+    u32(totalFolderNames), u32(totalFileNames);
+    out.push_back(0), out.push_back(0), out.push_back(0), out.push_back(0);  // file flags, padding
+    const uint32_t blocksStart = 36 + 24 * static_cast<uint32_t>(folders.size());
+    uint32_t cursor = blocksStart;
+    uint64_t hash = 1;
+    for (const auto& fo : folders) {
+        u64(hash++);
+        u32(static_cast<uint32_t>(fo.second.size()));
+        u32(0);
+        u64(static_cast<uint64_t>(cursor) + totalFileNames);
+        cursor += static_cast<uint32_t>(1 + fo.first.size() + 1 + 16 * fo.second.size());
+    }
+    uint32_t dataAt = cursor + totalFileNames;
+    for (const auto& fo : folders) {
+        out.push_back(static_cast<uint8_t>(fo.first.size() + 1));
+        out.insert(out.end(), fo.first.begin(), fo.first.end());
+        out.push_back(0);
+        for (const auto& fi : fo.second) {
+            u64(hash++);
+            u32(static_cast<uint32_t>(fi.second->size()));
+            u32(dataAt);
+            dataAt += static_cast<uint32_t>(fi.second->size());
+        }
+    }
+    for (const auto& fo : folders)
+        for (const auto& fi : fo.second) {
+            out.insert(out.end(), fi.first.begin(), fi.first.end());
+            out.push_back(0);
+        }
+    for (const auto& fo : folders)
+        for (const auto& fi : fo.second) out.insert(out.end(), fi.second->begin(), fi.second->end());
+    return out;
+}
+
+// The FaceGeom mesh of a test: the textured cube with slot 0 renamed to `tint`.
+Bytes FaceMesh(const std::string& tint) {
+    std::vector<uint8_t> mesh = nif_tests::MakeTexturedCube();
+    std::vector<uint8_t> out;
+    nif::Error e = nif::NifReplaceStrings(mesh.data(), mesh.size(), {{"textures\\test\\plate_d.dds", tint}}, &out, nullptr);
+    return e.ok() ? out : Bytes();
+}
+
+std::vector<std::string> LowerStrings(const Bytes& mesh) {
+    std::vector<std::string> s;
+    std::string err;
+    if (!NifAllStrings(mesh, &s, &err)) return {};
+    for (auto& x : s) x = LowerS(x);
+    return s;
+}
+
+bool Has(const std::vector<std::string>& v, const std::string& s) { return std::find(v.begin(), v.end(), s) != v.end(); }
+
+const std::filesystem::path kPex = L"C:\\projects\\skqe-papyrus-decompiler\\build\\pex.exe";
+
+// A compiled script with three FormID calls: GetFormFromFile(0x2BB6DA, "Target.esp"), (0x12345, "Other.esp") and one
+// with a variable id and "Target.esp". Made from a three-function source with our own compiler.
+Bytes ZzScript() {
+    static const uint8_t kBytes[] = {
+    0xfa, 0x57, 0xc0, 0xde, 0x03, 0x02, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+    0x6b, 0x05, 0x3e, 0x66, 0x00, 0x10, 0x5a, 0x7a, 0x54, 0x61, 0x72, 0x67,
+    0x65, 0x74, 0x54, 0x65, 0x73, 0x74, 0x2e, 0x70, 0x73, 0x63, 0x00, 0x04,
+    0x73, 0x6b, 0x71, 0x65, 0x00, 0x07, 0x70, 0x61, 0x70, 0x79, 0x72, 0x75,
+    0x73, 0x00, 0x1e, 0x00, 0x00, 0x00, 0x06, 0x48, 0x69, 0x64, 0x64, 0x65,
+    0x6e, 0x00, 0x0b, 0x43, 0x6f, 0x6e, 0x64, 0x69, 0x74, 0x69, 0x6f, 0x6e,
+    0x61, 0x6c, 0x00, 0x0c, 0x5a, 0x7a, 0x54, 0x61, 0x72, 0x67, 0x65, 0x74,
+    0x54, 0x65, 0x73, 0x74, 0x00, 0x05, 0x51, 0x75, 0x65, 0x73, 0x74, 0x00,
+    0x08, 0x47, 0x65, 0x74, 0x53, 0x74, 0x61, 0x74, 0x65, 0x00, 0x06, 0x53,
+    0x74, 0x72, 0x69, 0x6e, 0x67, 0x00, 0x27, 0x46, 0x75, 0x6e, 0x63, 0x74,
+    0x69, 0x6f, 0x6e, 0x20, 0x74, 0x68, 0x61, 0x74, 0x20, 0x72, 0x65, 0x74,
+    0x75, 0x72, 0x6e, 0x73, 0x20, 0x74, 0x68, 0x65, 0x20, 0x63, 0x75, 0x72,
+    0x72, 0x65, 0x6e, 0x74, 0x20, 0x73, 0x74, 0x61, 0x74, 0x65, 0x00, 0x07,
+    0x3a, 0x3a, 0x53, 0x74, 0x61, 0x74, 0x65, 0x00, 0x09, 0x47, 0x6f, 0x74,
+    0x6f, 0x53, 0x74, 0x61, 0x74, 0x65, 0x00, 0x04, 0x4e, 0x6f, 0x6e, 0x65,
+    0x00, 0x39, 0x46, 0x75, 0x6e, 0x63, 0x74, 0x69, 0x6f, 0x6e, 0x20, 0x74,
+    0x68, 0x61, 0x74, 0x20, 0x73, 0x77, 0x69, 0x74, 0x63, 0x68, 0x65, 0x73,
+    0x20, 0x74, 0x68, 0x69, 0x73, 0x20, 0x6f, 0x62, 0x6a, 0x65, 0x63, 0x74,
+    0x20, 0x74, 0x6f, 0x20, 0x74, 0x68, 0x65, 0x20, 0x73, 0x70, 0x65, 0x63,
+    0x69, 0x66, 0x69, 0x65, 0x64, 0x20, 0x73, 0x74, 0x61, 0x74, 0x65, 0x00,
+    0x08, 0x6e, 0x65, 0x77, 0x53, 0x74, 0x61, 0x74, 0x65, 0x00, 0x09, 0x3a,
+    0x3a, 0x4e, 0x6f, 0x6e, 0x65, 0x56, 0x61, 0x72, 0x00, 0x04, 0x73, 0x65,
+    0x6c, 0x66, 0x00, 0x0a, 0x6f, 0x6e, 0x45, 0x6e, 0x64, 0x53, 0x74, 0x61,
+    0x74, 0x65, 0x00, 0x0c, 0x6f, 0x6e, 0x42, 0x65, 0x67, 0x69, 0x6e, 0x53,
+    0x74, 0x61, 0x74, 0x65, 0x00, 0x05, 0x47, 0x65, 0x74, 0x49, 0x74, 0x00,
+    0x04, 0x46, 0x6f, 0x72, 0x6d, 0x00, 0x0a, 0x54, 0x61, 0x72, 0x67, 0x65,
+    0x74, 0x2e, 0x65, 0x73, 0x70, 0x00, 0x07, 0x3a, 0x3a, 0x74, 0x65, 0x6d,
+    0x70, 0x30, 0x00, 0x04, 0x67, 0x61, 0x6d, 0x65, 0x00, 0x0f, 0x47, 0x65,
+    0x74, 0x46, 0x6f, 0x72, 0x6d, 0x46, 0x72, 0x6f, 0x6d, 0x46, 0x69, 0x6c,
+    0x65, 0x00, 0x08, 0x47, 0x65, 0x74, 0x4f, 0x74, 0x68, 0x65, 0x72, 0x00,
+    0x09, 0x4f, 0x74, 0x68, 0x65, 0x72, 0x2e, 0x65, 0x73, 0x70, 0x00, 0x07,
+    0x3a, 0x3a, 0x74, 0x65, 0x6d, 0x70, 0x31, 0x00, 0x06, 0x47, 0x65, 0x74,
+    0x44, 0x79, 0x6e, 0x00, 0x01, 0x69, 0x00, 0x03, 0x69, 0x6e, 0x74, 0x00,
+    0x07, 0x3a, 0x3a, 0x74, 0x65, 0x6d, 0x70, 0x32, 0x01, 0x00, 0x00, 0x00,
+    0x00, 0x6b, 0x05, 0x3e, 0x3c, 0x00, 0x05, 0x00, 0x03, 0x00, 0x00, 0x00,
+    0x05, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x09, 0x00, 0x00,
+    0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x11, 0x00, 0x00, 0x02, 0x00, 0x04,
+    0x00, 0x04, 0x00, 0x03, 0x00, 0x00, 0x00, 0x17, 0x00, 0x00, 0x02, 0x00,
+    0x08, 0x00, 0x08, 0x00, 0x03, 0x00, 0x00, 0x00, 0x1a, 0x00, 0x00, 0x02,
+    0x00, 0x0c, 0x00, 0x0c, 0x00, 0x02, 0x00, 0x01, 0x00, 0x00, 0x02, 0x01,
+    0x00, 0x01, 0x00, 0x03, 0x00, 0x00, 0x00, 0xfd, 0x00, 0x04, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01,
+    0x00, 0x00, 0x00, 0x05, 0x00, 0x05, 0x00, 0x06, 0x00, 0x07, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x1a, 0x01, 0x00,
+    0x08, 0x00, 0x09, 0x00, 0x0a, 0x00, 0x0b, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x01, 0x00, 0x0c, 0x00, 0x06, 0x00, 0x01, 0x00, 0x0d, 0x00, 0x0a,
+    0x00, 0x03, 0x17, 0x01, 0x00, 0x0f, 0x01, 0x00, 0x0e, 0x01, 0x00, 0x0d,
+    0x03, 0x00, 0x00, 0x00, 0x00, 0x0d, 0x01, 0x00, 0x08, 0x01, 0x00, 0x0c,
+    0x17, 0x01, 0x00, 0x10, 0x01, 0x00, 0x0e, 0x01, 0x00, 0x0d, 0x03, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x11, 0x00, 0x12, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x14, 0x00, 0x12, 0x00, 0x02,
+    0x19, 0x01, 0x00, 0x15, 0x01, 0x00, 0x16, 0x01, 0x00, 0x14, 0x03, 0x00,
+    0x00, 0x00, 0x02, 0x03, 0x00, 0x2b, 0xb6, 0xda, 0x02, 0x00, 0x13, 0x1a,
+    0x01, 0x00, 0x14, 0x00, 0x17, 0x00, 0x12, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x19, 0x00, 0x12, 0x00, 0x02,
+    0x19, 0x01, 0x00, 0x15, 0x01, 0x00, 0x16, 0x01, 0x00, 0x19, 0x03, 0x00,
+    0x00, 0x00, 0x02, 0x03, 0x00, 0x01, 0x23, 0x45, 0x02, 0x00, 0x18, 0x1a,
+    0x01, 0x00, 0x19, 0x00, 0x1a, 0x00, 0x12, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x01, 0x00, 0x1b, 0x00, 0x1c, 0x00, 0x01, 0x00, 0x1d,
+    0x00, 0x12, 0x00, 0x02, 0x19, 0x01, 0x00, 0x15, 0x01, 0x00, 0x16, 0x01,
+    0x00, 0x1d, 0x03, 0x00, 0x00, 0x00, 0x02, 0x01, 0x00, 0x1b, 0x02, 0x00,
+    0x13, 0x1a, 0x01, 0x00, 0x1d
+    };
+    return Bytes(kBytes, kBytes + sizeof kBytes);
+}
+
+// ---- DataFiles ------------------------------------------------------------------------------------------------------
+
+void TestDataFiles() {
+    auto temp = TestTemp() / L"skqeedit_files_sources";
+    std::error_code ec;
+    std::filesystem::remove_all(temp, ec);
+    auto data = temp / L"Data", out = temp / L"out";
+    PutText(data / L"a" / L"f.txt", "loose f");
+    PutText(data / L"a" / L"l.txt", "loose l");
+    PutText(out / L"a" / L"f.txt", "out f");
+    PutBytes(data / L"PlugA.bsa", MakeBsa({{"a\\f.txt", B("A f")}, {"a\\g.txt", B("A g")}, {"a\\h.txt", B("A h")}, {"b\\only.txt", B("A only")}}));
+    PutBytes(data / L"PlugB.bsa", MakeBsa({{"a\\g.txt", B("B g")}}));
+    PutBytes(data / L"PlugC.bsa", MakeBsa({{"a\\c.txt", B("C c")}}));
+    PutBytes(data / L"Nothing.bsa", MakeBsa({{"a\\h.txt", B("N h")}, {"a\\z.txt", B("N z")}}));
+    PutText(temp / L"plugins.txt", "# comment\n*PlugA.esp\n*PlugB.esp\nPlugC.esp\n");
+
+    DataFilesOptions o;
+    o.dataDir = data.wstring();
+    o.outDir = out.wstring();
+    o.loadOrder = (temp / L"plugins.txt").wstring();
+    o.archivePrefixes = {"a\\"};
+    DataFiles files;
+    std::string err;
+    CHECK(files.Open(o, &err));
+    DataSource s;
+    auto read = [&](DataFiles& df, const std::string& rel) {
+        std::string e;
+        DataSource src;
+        std::vector<uint8_t> b;
+        if (!df.Read(rel, &b, &src, &e)) return std::string("<") + e + ">";
+        s = src;
+        return std::string(b.begin(), b.end());
+    };
+    CHECK(read(files, "a\\f.txt") == "out f" && s.Label() == "out");
+    CHECK(read(files, "A/F.TXT") == "out f");  // case and slashes
+    CHECK(read(files, "a\\l.txt") == "loose l" && s.Label() == "loose");
+    CHECK(read(files, "a\\g.txt") == "B g" && s.Label() == "archive:PlugB.bsa");  // the later archive wins
+    CHECK(read(files, "a\\h.txt") == "A h" && s.Label() == "archive:PlugA.bsa");  // Nothing.bsa never loads
+    CHECK(!files.Find("a\\z.txt", &s));
+    CHECK(!files.Find("a\\c.txt", &s));     // PlugC is not active
+    CHECK(!files.Find("b\\only.txt", &s));  // outside the indexed prefixes
+    CHECK(files.ArchivesLoaded() == 2);
+    // out beats loose beats archive, one by one
+    std::error_code ec2;
+    std::filesystem::remove(out / L"a" / L"f.txt", ec2);
+    CHECK(read(files, "a\\f.txt") == "loose f" && s.Label() == "loose");
+    std::filesystem::remove(data / L"a" / L"f.txt", ec2);
+    DataFiles files2;
+    CHECK(files2.Open(o, &err));
+    CHECK(read(files2, "a\\f.txt") == "A f" && s.Label() == "archive:PlugA.bsa");
+    // the listing: every path once, with its winner
+    auto list = files2.List("a\\");
+    std::map<std::string, std::string> got;
+    for (const auto& l : list) got[l.path] = l.source.Label();
+    CHECK(list.size() == 4);  // f g h l
+    CHECK(got["a\\f.txt"] == "archive:PlugA.bsa" && got["a\\g.txt"] == "archive:PlugB.bsa" && got["a\\h.txt"] == "archive:PlugA.bsa" &&
+          got["a\\l.txt"] == "loose");
+    CHECK(files2.List("a\\", false).size() == 4 && files2.List("zz\\").empty());
+    // all plugins: the inactive plugin's archive loads
+    o.allPlugins = true;
+    DataFiles files3;
+    CHECK(files3.Open(o, &err));
+    CHECK(files3.ArchivesLoaded() == 3);
+    CHECK(read(files3, "a\\c.txt") == "C c" && s.Label() == "archive:PlugC.bsa");
+    CHECK(read(files3, "a\\h.txt") == "A h" && s.Label() == "archive:PlugA.bsa");
+    // no load order: only the game's own archives load, none named after a plugin
+    o.allPlugins = false;
+    o.loadOrder.clear();
+    DataFiles files4;
+    CHECK(files4.Open(o, &err));
+    CHECK(files4.ArchivesLoaded() == 0 && !files4.Find("a\\g.txt", &s));
+    // a Data folder that is not
+    DataFilesOptions bad;
+    bad.dataDir = (temp / L"nowhere").wstring();
+    DataFiles files5;
+    CHECK(!files5.Open(bad, &err) && !err.empty());
+    CHECK(NormalizeDataPath("Meshes/X\\Y.NIF") == "meshes\\x\\y.nif");
+    CHECK(NormalizeDataPath("\\A/B") == "a\\b");
+}
+
+// ---- configs ----------------------------------------------------------------------------------------------------------
+
+void TestConfigFormats() {
+    const ConfigFormats& f = Formats();
+    CHECK(f.formats.size() == 7);
+    const char* names[] = {"SKSE\\Plugins\\Precision\\a.toml", "SKSE\\Plugins\\DynamicStringDistributor\\x\\y\\a.json",
+                           "SKSE\\Plugins\\CharGen\\p\\a.jslot", "SKSE\\Plugins\\SkyPatcher\\n\\a.ini", "a_SWAP.ini", "MCM\\Config\\M\\config.json",
+                           "SKSE\\Plugins\\OStim\\v\\a.json"};
+    for (const char* n : names) CHECK(FormatFor(f, n) != nullptr);
+    for (const char* k : {"_SWAP", "_DISTR", "_KID", "_DESC", "_FLM", "_MUS", "_CID", "_CRD"}) CHECK(FormatFor(f, std::string("Mod") + k + ".ini") != nullptr);
+    CHECK(FormatFor(f, "mod_kid.INI") != nullptr);                            // case-insensitive
+    CHECK(FormatFor(f, "Sub\\Mod_KID.ini") == nullptr);                        // the Data root only
+    CHECK(FormatFor(f, "SKSE\\Plugins\\Precision\\sub\\a.toml") == nullptr);   // '*' stops at a backslash
+    CHECK(FormatFor(f, "SKSE\\Plugins\\Precision\\a.json") == nullptr);
+    CHECK(FormatFor(f, "readme.txt") == nullptr);
+    CHECK(FormatFor(f, "skse/plugins/precision/a.toml") != nullptr);           // slashes of either kind
+    // a user's formats file
+    ConfigFormats mine;
+    std::string err;
+    CHECK(ParseConfigFormats("[Mine]\nname = M\nfiles = my\\**.cfg\nentry = id={hex}@{plugin}\ncomment = #\n", &mine, &err) && mine.formats.size() == 1);
+    ConfigRemap r = RemapConfig(mine.formats[0], "id=2BB6DA@Target.esp\n# id=16BC04@Target.esp\nid=2BB6DA@Other.esp\n", "Target.esp", Map());
+    CHECK(r.bytes == "id=800@Target.esp\n# id=801@Target.esp\nid=2BB6DA@Other.esp\n" && r.mapped == 2);
+    // a raw regex entry with named groups
+    ConfigFormats rx;
+    CHECK(ParseConfigFormats("[Rx]\nfiles = r.txt\nregex = (?P<plugin>[A-Za-z]+\\.esp):(?P<hfid>[0-9A-Fa-f]+)\n", &rx, &err) && rx.formats.size() == 1);
+    ConfigRemap rr = RemapConfig(rx.formats[0], "Target.esp:2BB6DA Other.esp:2BB6DA", "Target.esp", Map());
+    CHECK(rr.bytes == "Target.esp:800 Other.esp:2BB6DA" && rr.mapped == 1);
+    // bad files: no entry, no section, an unknown key
+    CHECK(!ParseConfigFormats("[X]\nfiles = a\n", &mine, &err) && !err.empty());
+    CHECK(!ParseConfigFormats("name = no section\n", &mine, &err));
+    CHECK(!ParseConfigFormats("[X]\nfiles = a\nentry = {fid}@{plugin}\nbogus = 1\n", &mine, &err));
+}
+
+void TestConfigPrecision() {
+    const std::string rel = "SKSE\\Plugins\\Precision\\p.toml";
+    const std::string in =
+        "[WeaponOverride]\r\n"
+        "Weapons = [ { FormID = 0x2BB6DA, Plugin = \"Target.esp\" }, { Plugin = \"target.ESP\", FormID = 0x2bb6da },\r\n"
+        "  { FormID = 2864858, Plugin = \"Target.esp\" }, { FormID = 0x2BB6DA, Plugin = \"Other.esp\" } ]\r\n"
+        "Spread = { FormID = 0x00798E,\r\n  Plugin = \"Target.esp\" }\r\n"
+        "# { FormID = 0x16BC04, Plugin = \"Target.esp\" } a comment is renumbered too\r\n"
+        "Keep = { FormID = 0x900, Plugin = \"Target.esp\" }\r\n"
+        "Warn1 = { FormID = 0x5000, Plugin = \"Target.esp\" }\r\n"
+        "Warn2 = { FormID = 0x01000800, Plugin = \"Target.esp\" }\r\n"
+        "Low = { FormID = 0xFF0, Plugin = \"Target.esp\" }\r\n";
+    const std::string want =
+        "[WeaponOverride]\r\n"
+        "Weapons = [ { FormID = 0x800, Plugin = \"Target.esp\" }, { Plugin = \"target.ESP\", FormID = 0x800 },\r\n"
+        "  { FormID = 2048, Plugin = \"Target.esp\" }, { FormID = 0x2BB6DA, Plugin = \"Other.esp\" } ]\r\n"
+        "Spread = { FormID = 0x000803,\r\n  Plugin = \"Target.esp\" }\r\n"
+        "# { FormID = 0x801, Plugin = \"Target.esp\" } a comment is renumbered too\r\n"
+        "Keep = { FormID = 0x900, Plugin = \"Target.esp\" }\r\n"
+        "Warn1 = { FormID = 0x5000, Plugin = \"Target.esp\" }\r\n"
+        "Warn2 = { FormID = 0x01000800, Plugin = \"Target.esp\" }\r\n"
+        "Low = { FormID = 0xFF0, Plugin = \"Target.esp\" }\r\n";
+    ConfigRemap r = Remap(rel, in);
+    CHECK(r.bytes == want);
+    CHECK(r.changed && r.mapped == 5 && r.warned == 2 && r.gaps == 0 && r.pairs == 9);
+    CHECK(CountTag(r, "MAP") == 5 && CountTag(r, "WARN") == 2);
+    bool l8 = false;  // the warning names the line
+    for (const auto& f : r.findings)
+        if (f.tag == "WARN" && f.line == 8) l8 = true;
+    CHECK(l8);
+    // another plugin's pair: a file without the name comes back as it is
+    ConfigRemap none = Remap(rel, "Weapons = [ { FormID = 0x2BB6DA, Plugin = \"Other.esp\" } ]\n");
+    CHECK(!none.changed && none.pairs == 0 && none.findings.empty() && none.bytes == "Weapons = [ { FormID = 0x2BB6DA, Plugin = \"Other.esp\" } ]\n");
+    // a longer name that ends like the plugin is not the plugin
+    ConfigRemap other = Remap(rel, "x = { FormID = 0x2BB6DA, Plugin = \"NotTarget.esp\" }\n");
+    CHECK(!other.changed && other.pairs == 0);
+}
+
+void TestConfigStyles() {
+    const std::string rel = "Mod_KID.ini";
+    // 0x / 0X, digit case, zero padding
+    ConfigRemap r = Remap(rel, "0xab0000~Target.esp\n0XAB0000~Target.esp\n0xAB0000~Target.esp\n");
+    CHECK(r.bytes == "0x80b~Target.esp\n0X80B~Target.esp\n0x80B~Target.esp\n");
+    ConfigRemap pad = Remap(rel, "0x0016BC04~Target.esp\n16BC04~Target.esp\n0016bc04~Target.esp\n");
+    CHECK(pad.bytes == "0x00000801~Target.esp\n801~Target.esp\n00000801~Target.esp\n");
+    // a value above FFFFFF warns even when its low bits are in the map
+    ConfigRemap hi = Remap(rel, "0x012BB6DA~Target.esp\n");
+    CHECK(!hi.changed && hi.warned == 1);
+    // the token is a whole number: letters around it are not a FormID
+    ConfigRemap word = Remap(rel, "x2BB6DA~Target.esp\n");
+    CHECK(!word.changed);
+    // BOM and line ends elsewhere stay byte for byte
+    const std::string in = "\xEF\xBB\xBF; header\r\n0x2BB6DA~Target.esp\r\n\r\nlast line without a line end 0x2BB6DA ~ Target.esp";
+    ConfigRemap bom = Remap(rel, in);
+    CHECK(bom.bytes == "\xEF\xBB\xBF; header\r\n0x800~Target.esp\r\n\r\nlast line without a line end 0x800 ~ Target.esp");
+}
+
+void TestConfigFormatsEach() {
+    // DSD
+    {
+        const std::string in = "\xEF\xBB\xBF{\r\n \"entries\": [ {\"form_id\": \"16BC04|Target.esp\", \"string\": \"x\"},\r\n {\"form_id\":\"0x2BB6DA | Target.esp\"},\r\n"
+                               " {\"form_id\": \"7000|Other.esp\"}, {\"form_id\": \"0x2BB6DA|Target.esp\"} ]}\r\n";
+        ConfigRemap r = Remap("SKSE\\Plugins\\DynamicStringDistributor\\a.json", in);
+        CHECK(r.bytes == "\xEF\xBB\xBF{\r\n \"entries\": [ {\"form_id\": \"801|Target.esp\", \"string\": \"x\"},\r\n {\"form_id\":\"0x800 | Target.esp\"},\r\n"
+                         " {\"form_id\": \"7000|Other.esp\"}, {\"form_id\": \"0x800|Target.esp\"} ]}\r\n");
+        CHECK(r.mapped == 3 && r.gaps == 0);
+    }
+    // JSLOT
+    {
+        ConfigRemap r = Remap("SKSE\\Plugins\\CharGen\\presets\\a.jslot", "{ \"formIdentifier\" : \"Target.esp|16BC04\", \"x\": \"Holiday Gift Hairdos.esp|16BC04\" }");
+        CHECK(r.bytes == "{ \"formIdentifier\" : \"Target.esp|801\", \"x\": \"Holiday Gift Hairdos.esp|16BC04\" }");
+    }
+    // SkyPatcher: several pairs on a line, a comment line is renumbered and not reported
+    {
+        const std::string in = "; Target.esp|2BB6DA a comment\nfilterByWeapons=Skyrim.esm|12EB7,Target.esp|2BB6DA,Other.esp|801:setX=1\n"
+                               "filterByNpcs=Target.esp|0x16BC04 , Target.esp|03481F\nfilterByKeywords=+Target.esp\n";
+        ConfigRemap r = Remap("SKSE\\Plugins\\SkyPatcher\\weapons\\a.ini", in);
+        CHECK(r.bytes == "; Target.esp|800 a comment\nfilterByWeapons=Skyrim.esm|12EB7,Target.esp|800,Other.esp|801:setX=1\n"
+                         "filterByNpcs=Target.esp|0x801 , Target.esp|000802\nfilterByKeywords=+Target.esp\n");
+        CHECK(r.mapped == 4 && r.gaps == 1 && CountTag(r, "GAP") == 1);
+    }
+    // Tilde: the spellings, another plugin, a plugin named with no id (GAP), a comment naming it (no GAP)
+    {
+        const std::string in = "Item = 0x1801~Target.esp|NONE\nSpell = 1801~Target.esp\nSpell = 0x1801 ~ Target.esp\nSpell = 0x1801 ~Target.esp\n"
+                               "Spell = 0x13 ~ Skyrim.esm\nKeyword = +Target.esp\n; +Target.esp is a comment\nItem = 0x1801\n";
+        ConfigRemap r = Remap("Mod_DISTR.ini", in);
+        CHECK(r.bytes == "Item = 0x804~Target.esp|NONE\nSpell = 804~Target.esp\nSpell = 0x804 ~ Target.esp\nSpell = 0x804 ~Target.esp\n"
+                         "Spell = 0x13 ~ Skyrim.esm\nKeyword = +Target.esp\n; +Target.esp is a comment\nItem = 0x1801\n");
+        CHECK(r.mapped == 4 && r.gaps == 1);
+        bool line6 = false;
+        for (const auto& f : r.findings)
+            if (f.tag == "GAP" && f.line == 6) line6 = true;
+        CHECK(line6);
+        // _CRD: a bare 0x<id> has no plugin and is never touched
+        ConfigRemap crd = Remap("Mod_CRD.ini", "Armor = 0x1801\nArmor = 0x1801~Target.esp\n");
+        CHECK(crd.bytes == "Armor = 0x1801\nArmor = 0x804~Target.esp\n" && crd.mapped == 1 && crd.gaps == 0);
+    }
+    // MCM Helper
+    {
+        ConfigRemap r = Remap("MCM\\Config\\Mod\\config.json", "{\"sourceForm\": \"Target.esp|03481F\", \"form\": \"Target.esp|800\"}");
+        CHECK(r.bytes == "{\"sourceForm\": \"Target.esp|000802\", \"form\": \"Target.esp|800\"}" && r.mapped == 1 && r.kept == 1);
+    }
+    // OStim: both key orders, over several lines, keys in any case
+    {
+        const std::string in = "[{ \"mod\": \"Target.esp\", \"formid\": \"0x00798E\", \"comment\": \"x\" },\n{ \"formid\": \"0X2BB6DA\",\n \"mod\": \"target.esp\" },\n"
+                               "{ \"MOD\" : \"Target.esp\",\n   \"FormID\" : \"16bc04\" }]\n";
+        ConfigRemap r = Remap("SKSE\\Plugins\\OStim\\voices\\a.json", in);
+        CHECK(r.bytes == "[{ \"mod\": \"Target.esp\", \"formid\": \"0x000803\", \"comment\": \"x\" },\n{ \"formid\": \"0X800\",\n \"mod\": \"target.esp\" },\n"
+                         "{ \"MOD\" : \"Target.esp\",\n   \"FormID\" : \"801\" }]\n");
+        CHECK(r.mapped == 3);
+    }
+    // UTF-16 is not read
+    {
+        ConfigRemap r = Remap("Mod_KID.ini", std::string("\xFF\xFE") + std::string("0\0x\0" "8\0~\0T\0a\0r\0g\0e\0t\0.\0e\0s\0p\0", 24));
+        CHECK(!r.changed && r.warned == 1);
+    }
+}
+
+// The whole pass: the files a run finds, from the out folder, Data and an archive.
+void TestConfigPass() {
+    auto temp = TestTemp() / L"skqeedit_files_configs";
+    std::error_code ec;
+    std::filesystem::remove_all(temp, ec);
+    auto data = temp / L"Data", out = temp / L"out", stage = temp / L"stage", project = temp / L"project";
+    PutText(data / L"SKSE" / L"Plugins" / L"Precision" / L"p.toml", "w = { FormID = 0x2BB6DA, Plugin = \"Target.esp\" }\r\n");
+    PutText(data / L"Mod_KID.ini", "0x1801~Target.esp\n");
+    PutText(data / L"Sub" / L"Deep_KID.ini", "0x1801~Target.esp\n");  // not the Data root: never read
+    PutText(data / L"Same_KID.ini", "0x13~Skyrim.esm\n");           // no mention: not listed
+    PutText(data / L"Both_KID.ini", "0x1801~Target.esp\n");
+    PutText(out / L"Both_KID.ini", "0x804~Target.esp\n");            // an earlier run's copy wins: nothing left to do
+    PutText(data / L"Over_DISTR.ini", "0x1801~Target.esp\n");
+    PutText(out / L"Over_DISTR.ini", "0x1801~Target.esp\n; from out\n");  // the out copy is the one renumbered
+    PutBytes(data / L"Target.bsa", MakeBsa({{"skse\\plugins\\skypatcher\\arch.ini", B("filterByWeapons=Target.esp|2BB6DA\n")}}));
+    PutText(temp / L"plugins.txt", "*Target.esp\n");
+    MapDocument map = Map();
+    OutsideContext c;
+    c.dataDir = data.wstring(), c.outDir = out.wstring(), c.stagingDir = stage.wstring(), c.projectDir = project.wstring();
+    c.loadOrder = (temp / L"plugins.txt").wstring();
+    c.targetPlugin = "Target.esp";
+    c.map = &map;
+    c.noScripts = true;
+    OutsideResult r;
+    CHECK(RunOutsideFiles(c, &r));
+    for (const auto& e : r.errors) printf("  error: %s\n", e.c_str());
+    CHECK(r.errors.empty());
+    std::map<std::string, const OutsideFile*> by;
+    for (const auto& f : r.files)
+        if (f.kind == OutsideKind::Config) by[LowerS(f.path)] = &f;
+    CHECK(by.size() == 4);
+    CHECK(by.count("skse\\plugins\\precision\\p.toml") && by["skse\\plugins\\precision\\p.toml"]->source == "loose");
+    CHECK(by.count("mod_kid.ini") && by["mod_kid.ini"]->source == "loose");
+    CHECK(by.count("over_distr.ini") && by["over_distr.ini"]->source == "out");
+    CHECK(by.count("skse\\plugins\\skypatcher\\arch.ini") && by["skse\\plugins\\skypatcher\\arch.ini"]->source == "archive:Target.bsa");
+    CHECK(!by.count("sub\\deep_kid.ini") && !by.count("both_kid.ini") && !by.count("same_kid.ini"));
+    CHECK(r.Count(OutsideKind::Config) == 4);
+    CHECK(TextOf(stage / L"SKSE" / L"Plugins" / L"Precision" / L"p.toml") == "w = { FormID = 0x800, Plugin = \"Target.esp\" }\r\n");
+    CHECK(TextOf(stage / L"Over_DISTR.ini") == "0x804~Target.esp\n; from out\n");
+    CHECK(TextOf(stage / L"skse" / L"plugins" / L"skypatcher" / L"arch.ini") == "filterByWeapons=Target.esp|800\n");
+    CHECK(!std::filesystem::exists(stage / L"Sub") && !std::filesystem::exists(stage / L"Both_KID.ini"));
+    CHECK(by.count("mod_kid.ini") && by["mod_kid.ini"]->sha256.size() == 64 && by["mod_kid.ini"]->size == 17);
+    CHECK(!r.configLines.empty() && std::filesystem::exists(project / L"configs.txt"));
+    CHECK(TextOf(data / L"Mod_KID.ini") == "0x1801~Target.esp\n");  // Data is as it was
+    // a dry run lists the same and writes nothing
+    std::filesystem::remove_all(stage, ec);
+    c.dryRun = true;
+    OutsideResult d;
+    CHECK(RunOutsideFiles(c, &d));
+    CHECK(d.Count(OutsideKind::Config) == 4 && !std::filesystem::exists(stage));
+    // a formats file next to the exe replaces the built-in text
+    auto exe = temp / L"exe";
+    PutText(exe / L"eslify_config_formats.txt", "[Only]\nname = only\nfiles = Mod_KID.ini\nentry = {hex}~{plugin}\n");
+    c.dryRun = false;
+    c.exeDir = exe.wstring();
+    OutsideResult e;
+    CHECK(RunOutsideFiles(c, &e));
+    CHECK(e.Count(OutsideKind::Config) == 1);
+    PutText(exe / L"eslify_config_formats.txt", "[Broken]\nfiles = x\n");
+    OutsideResult f;
+    CHECK(!RunOutsideFiles(c, &f) && !f.errors.empty());
+}
+
+// ---- FaceGen and voice ------------------------------------------------------------------------------------------------
+
+void TestVoiceNames() {
+    std::map<uint32_t, uint32_t> moved = {{0x2001, 0x807}, {0x20AB, 0x808}};
+    CHECK(RenamedVoiceFile("Target_Topic_00002001_1.fuz", moved) == "Target_Topic_00000807_1.fuz");
+    CHECK(RenamedVoiceFile("x_000020AB_2.LIP", moved) == "x_00000808_2.LIP");
+    CHECK(RenamedVoiceFile("x_000020ab_12.xwm", moved) == "x_00000808_12.xwm");
+    CHECK(RenamedVoiceFile("a_b_c_00002001_3.wav", moved) == "a_b_c_00000807_3.wav");
+    CHECK(RenamedVoiceFile("x_00002001.fuz", moved).empty());    // no number
+    CHECK(RenamedVoiceFile("x_00002001_1.txt", moved).empty());  // not a voice file
+    CHECK(RenamedVoiceFile("x_00002002_1.fuz", moved).empty());  // not moved
+    CHECK(RenamedVoiceFile("x_01002001_1.fuz", moved).empty());  // not an id of the plugin (top byte)
+    CHECK(RenamedVoiceFile("_00002001_1.fuz", moved).empty());   // nothing before the id
+}
+
+void TestFaceGeom() {
+    if (!nif::Built()) {
+        printf("  (nif support not built: FaceGeom tests skipped)\n");
+        return;
+    }
+    const std::string tint = "textures\\actors\\character\\FaceGenData\\FaceTint\\Target.esp\\00001801.dds";
+    Bytes mesh = FaceMesh(tint);
+    CHECK(!mesh.empty());
+    Bytes out;
+    size_t n = 0;
+    std::string err;
+    CHECK(RewriteFaceGeom(mesh, "Target.esp", 0x1801, 0x804, &out, &n, &err));
+    CHECK(n == 1 && !out.empty() && out != mesh);
+    auto s = LowerStrings(out);
+    CHECK(Has(s, "textures\\actors\\character\\facegendata\\facetint\\target.esp\\00000804.dds"));
+    CHECK(!Has(s, LowerS(tint)));
+    // the case of the string is kept, only the id changes
+    std::vector<std::string> raw;
+    CHECK(NifAllStrings(out, &raw, &err) && Has(raw, "textures\\actors\\character\\FaceGenData\\FaceTint\\Target.esp\\00000804.dds"));
+    // lower-case hex stays lower case; without "textures\" and with forward slashes
+    Bytes m2 = FaceMesh("actors/character/facegendata/facetint/target.esp/000020ab.dds");
+    Bytes o2;
+    CHECK(RewriteFaceGeom(m2, "Target.esp", 0x20AB, 0x808, &o2, &n, &err) && n == 1);
+    CHECK(Has(LowerStrings(o2), "actors/character/facegendata/facetint/target.esp/00000808.dds"));
+    // another NPC's tint, another plugin's: not touched
+    Bytes o3;
+    CHECK(RewriteFaceGeom(mesh, "Target.esp", 0x1802, 0x805, &o3, &n, &err) && n == 0 && o3 == mesh);
+    CHECK(RewriteFaceGeom(mesh, "Other.esp", 0x1801, 0x805, &o3, &n, &err) && n == 0 && o3 == mesh);
+    // not a mesh
+    Bytes junk = {1, 2, 3, 4};
+    CHECK(!RewriteFaceGeom(junk, "Target.esp", 0x1801, 0x804, &o3, &n, &err) && !err.empty());
+    // a real one, when the game's Data has it: the renamed mesh names the new tint and no old one
+    const std::filesystem::path real = L"D:\\SteamLibrary\\steamapps\\common\\Skyrim Special Edition\\Data\\meshes\\actors\\character\\facegendata\\facegeom\\Toccata.esp\\00000D62.NIF";
+    std::error_code ec;
+    if (std::filesystem::exists(real, ec)) {
+        Bytes rb = ReadBytes(real), ro;
+        std::vector<std::string> before;
+        CHECK(NifAllStrings(rb, &before, &err));
+        CHECK(RewriteFaceGeom(rb, "Toccata.esp", 0xD62, 0x806, &ro, &n, &err) && n == 1);
+        auto after = LowerStrings(ro);
+        CHECK(Has(after, "textures\\actors\\character\\facegendata\\facetint\\toccata.esp\\00000806.dds"));
+        CHECK(!Has(after, "textures\\actors\\character\\facegendata\\facetint\\toccata.esp\\00000d62.dds"));
+        CHECK(after.size() == before.size());
+    } else {
+        printf("  (no real FaceGeom mesh in the game's Data: skipped)\n");
+    }
+}
+
+void TestFaceGenAndVoicePass() {
+    auto temp = TestTemp() / L"skqeedit_files_facegen";
+    std::error_code ec;
+    std::filesystem::remove_all(temp, ec);
+    auto data = temp / L"Data", out = temp / L"out", stage = temp / L"stage";
+    const std::string geomDir = "meshes\\actors\\character\\facegendata\\facegeom\\", tintDir = "textures\\actors\\character\\facegendata\\facetint\\";
+    auto geom = [&](const std::filesystem::path& root, const char* plugin, const char* name) { return root / (geomDir + plugin + "\\" + name); };
+    auto tint = [&](const std::filesystem::path& root, const char* plugin, const char* name) { return root / (tintDir + plugin + "\\" + name); };
+    const bool haveNif = nif::Built();
+    Bytes mesh1 = haveNif ? FaceMesh("textures\\actors\\character\\FaceGenData\\FaceTint\\Target.esp\\00001801.dds") : Bytes();
+    Bytes mesh2 = haveNif ? FaceMesh("actors\\character\\facegendata\\facetint\\target.esp\\00001802.dds") : Bytes();
+    Bytes dds1 = B("DDS tint 1801"), dds2 = B("DDS tint 1802");
+    // 1801: loose; 1802: its mesh in an archive, its tint in the out folder; 1803: no files; 900 is not moved
+    PutBytes(geom(data, "Target.esp", "00001801.NIF"), haveNif ? mesh1 : B("not a nif"));
+    PutBytes(tint(data, "Target.esp", "00001801.dds"), dds1);
+    PutBytes(tint(out, "Target.esp", "00001802.dds"), dds2);
+    PutBytes(geom(data, "Target.esp", "00000900.nif"), B("unmoved"));
+    PutBytes(geom(data, "Other.esp", "00001801.nif"), B("another plugin"));
+    PutBytes(data / L"Target.bsa",
+             MakeBsa({{geomDir + "target.esp\\00001802.nif", haveNif ? mesh2 : B("not a nif")},
+                      {"sound\\voice\\target.esp\\femalenord\\y_00002001_1.xwm", B("xwm 2001 archive")}}));
+    // voice: loose files
+    PutBytes(data / L"sound" / L"voice" / L"Target.esp" / L"femalenord" / L"Target_Topic_00002001_1.fuz", B("fuz 2001"));
+    PutBytes(data / L"sound" / L"voice" / L"Target.esp" / L"femalenord" / L"Target_Topic_00002001_1.lip", B("lip 2001"));
+    PutBytes(data / L"sound" / L"voice" / L"Target.esp" / L"maleeven" / L"x_000020ab_2.lip", B("lip 20ab"));
+    PutBytes(data / L"sound" / L"voice" / L"Target.esp" / L"maleeven" / L"x_00002003_1.fuz", B("fuz 2003 not moved"));
+    PutBytes(data / L"sound" / L"voice" / L"Target.esp" / L"maleeven" / L"x_00002001.fuz", B("no number"));
+    PutBytes(data / L"sound" / L"voice" / L"Other.esp" / L"maleeven" / L"x_00002001_1.fuz", B("other plugin"));
+    PutText(temp / L"plugins.txt", "*Target.esp\n");
+    MapDocument map = Map();
+    OutsideContext c;
+    c.dataDir = data.wstring(), c.outDir = out.wstring(), c.stagingDir = stage.wstring();
+    c.loadOrder = (temp / L"plugins.txt").wstring();
+    c.targetPlugin = "Target.esp";
+    c.map = &map;
+    c.noScripts = true;
+    OutsideResult r;
+    CHECK(RunOutsideFiles(c, &r));
+    for (const auto& e : r.errors) printf("  error: %s\n", e.c_str());
+    CHECK(r.errors.empty());
+    std::map<std::string, const OutsideFile*> by;
+    for (const auto& f : r.files) by[LowerS(f.path)] = &f;
+    const std::string g = LowerS(geomDir), t = LowerS(tintDir);
+    CHECK(by.count(g + "target.esp\\00000804.nif") && by[g + "target.esp\\00000804.nif"]->kind == OutsideKind::FaceGen);
+    CHECK(by.count(g + "target.esp\\00000805.nif") && by[g + "target.esp\\00000805.nif"]->source == "archive:Target.bsa");
+    CHECK(by.count(t + "target.esp\\00000804.dds") && by[t + "target.esp\\00000804.dds"]->source == "loose");
+    CHECK(by.count(t + "target.esp\\00000805.dds") && by[t + "target.esp\\00000805.dds"]->source == "out");
+    CHECK(by.count(t + "target.esp\\00000804.dds") && LowerS(by[t + "target.esp\\00000804.dds"]->oldPath) == t + "target.esp\\00001801.dds");
+    CHECK(r.Count(OutsideKind::FaceGen) == 4);
+    CHECK(!by.count(g + "target.esp\\00000806.nif") && !by.count(g + "other.esp\\00000804.nif") && !by.count(g + "target.esp\\00000900.nif"));
+    const std::string v = "sound\\voice\\target.esp\\";
+    CHECK(by.count(v + "femalenord\\target_topic_00000807_1.fuz") && by.count(v + "femalenord\\target_topic_00000807_1.lip"));
+    CHECK(by.count(v + "maleeven\\x_00000808_2.lip"));
+    CHECK(by.count(v + "femalenord\\y_00000807_1.xwm") && by[v + "femalenord\\y_00000807_1.xwm"]->source == "archive:Target.bsa");
+    CHECK(r.Count(OutsideKind::Voice) == 4);
+    CHECK(by.size() == 8);
+    // bytes: tints and voice unchanged, the mesh renamed and its tint path rewritten
+    CHECK(ReadBytes(stage / (tintDir + "Target.esp\\00000804.dds")) == dds1);
+    CHECK(ReadBytes(stage / (tintDir + "Target.esp\\00000805.dds")) == dds2);
+    CHECK(TextOf(stage / L"sound" / L"voice" / L"Target.esp" / L"femalenord" / L"Target_Topic_00000807_1.fuz") == "fuz 2001");
+    CHECK(TextOf(stage / L"sound" / L"voice" / L"Target.esp" / L"maleeven" / L"x_00000808_2.lip") == "lip 20ab");
+    CHECK(TextOf(stage / L"sound" / L"voice" / L"target.esp" / L"femalenord" / L"y_00000807_1.xwm") == "xwm 2001 archive");
+    if (haveNif) {
+        Bytes m = ReadBytes(geom(stage, "Target.esp", "00000804.NIF"));
+        CHECK(!m.empty());
+        auto s = LowerStrings(m);
+        CHECK(Has(s, "textures\\actors\\character\\facegendata\\facetint\\target.esp\\00000804.dds") &&
+              !Has(s, "textures\\actors\\character\\facegendata\\facetint\\target.esp\\00001801.dds"));
+        Bytes m5 = ReadBytes(stage / (geomDir + "target.esp\\00000805.nif"));
+        auto s5 = LowerStrings(m5);
+        CHECK(Has(s5, "actors\\character\\facegendata\\facetint\\target.esp\\00000805.dds") &&
+              !Has(s5, "actors\\character\\facegendata\\facetint\\target.esp\\00001802.dds"));
+        CHECK(by[g + "target.esp\\00000804.nif"]->size == m.size() && by[g + "target.esp\\00000804.nif"]->sha256.size() == 64);
+    }
+    // the old names are not staged and Data is as it was
+    CHECK(!std::filesystem::exists(stage / (tintDir + "Target.esp\\00001801.dds")));
+    CHECK(std::filesystem::exists(tint(data, "Target.esp", "00001801.dds")));
+    // a dry run lists the same names and writes nothing
+    std::filesystem::remove_all(stage, ec);
+    c.dryRun = true;
+    OutsideResult d;
+    CHECK(RunOutsideFiles(c, &d));
+    CHECK(d.Count(OutsideKind::FaceGen) == 4 && d.Count(OutsideKind::Voice) == 4 && !std::filesystem::exists(stage));
+    // a broken mesh is an error, not a staged file
+    std::filesystem::remove_all(stage, ec);
+    if (haveNif) {
+        PutBytes(geom(data, "Target.esp", "00001801.NIF"), B("not a nif at all"));
+        c.dryRun = false;
+        OutsideResult bad;
+        CHECK(RunOutsideFiles(c, &bad));
+        CHECK(!bad.errors.empty() && !bad.Ok());
+        CHECK(!std::filesystem::exists(geom(stage, "Target.esp", "00000804.NIF")));
+        CHECK(std::filesystem::exists(tint(stage, "Target.esp", "00000804.dds")));  // the tint is only renamed
+    }
+}
+
+// ---- scripts ----------------------------------------------------------------------------------------------------------
+
+void TestPexLog() {
+    const std::string log =
+        "pex patch output log v2\nstarted|2026-11-24T07:30:01Z\nmode|write\n\n[output]\n"
+        "patched|a.pex|3|0|00001801->00000804,00001802->00000805|1|2|loose|D:/Data\\Scripts\\a.pex|out\\scripts\\a.pex|new\n"
+        "patched|b.pex|1|0|x|0|0|archive|X.bsa:scripts\\b.pex|out\\scripts\\b.pex|replaced\n\n[skipped]\n"
+        "skipped|c.pex|no-edit|loose|0 not in map, 28 dynamic\nskipped|d.pex|unreadable|Y.bsa:scripts\\d.pex|file ends inside argument count\n\n[totals]\nscripts|10\nskipped|2\n";
+    PexLog l;
+    CHECK(ParsePexLog(log, &l));
+    CHECK(l.patched.size() == 2 && l.patched[0].script == "a.pex" && l.patched[0].edits == 3 && l.patched[0].notInMap == 1 && l.patched[0].dynamic == 2);
+    CHECK(l.patched[0].origin == "loose" && l.patched[1].origin == "archive" && l.patched[1].source == "X.bsa:scripts\\b.pex");
+    CHECK(l.skipped.size() == 2 && l.skipped[0].reason == "no-edit" && l.skipped[0].text == "0 not in map, 28 dynamic" && l.skipped[1].reason == "unreadable");
+    CHECK(l.totals["scripts"] == "10");
+    CHECK(!ParsePexLog("not a pex log\n", &l));
+}
+
+void TestPexPass() {
+    std::error_code ec;
+    if (!std::filesystem::exists(kPex, ec)) {
+        printf("  (pex.exe not built: the script wrapper tests are skipped)\n");
+        return;
+    }
+    CHECK(FindPexExe(kPex.wstring(), L"") == kPex.wstring());
+    CHECK(FindPexExe(L"C:\\no\\such\\pex.exe", L"").empty());  // an explicit path that is not there is not replaced by another
+    auto temp = TestTemp() / L"skqeedit_files_pex";
+    std::filesystem::remove_all(temp, ec);
+    auto data = temp / L"Data", out = temp / L"out", stage = temp / L"stage", project = temp / L"project";
+    Bytes script = ZzScript();
+    PutBytes(data / L"Scripts" / L"ZzTargetTest.pex", script);
+    Bytes bad(script.begin(), script.begin() + 40);
+    PutBytes(data / L"Scripts" / L"Zz_Bad.pex", bad);
+    PutText(temp / L"plugins.txt", "*Target.esp\n");
+    PutBytes(data / L"Target.esp", Bytes{0});  // pex wants the plugins of the load order to exist
+    MapDocument map = Map();
+    std::string err;
+    CHECK(WriteEslMap(temp / L"Target.esp_FormIDMap.txt", map, 0x01, &err));
+    OutsideContext c;
+    c.dataDir = data.wstring(), c.outDir = out.wstring(), c.stagingDir = stage.wstring(), c.projectDir = project.wstring();
+    c.loadOrder = (temp / L"plugins.txt").wstring();
+    c.targetPlugin = "Target.esp";
+    c.map = &map;
+    c.catalogMapPath = (temp / L"Target.esp_FormIDMap.txt").wstring();
+    c.pexExe = kPex.wstring();
+    OutsideResult r;
+    CHECK(RunOutsideFiles(c, &r));
+    for (const auto& e : r.errors) printf("  error: %s\n", e.c_str());
+    CHECK(r.errors.empty());  // the unreadable script (pex exits 1) is a warning
+    CHECK(r.scripts.ran && r.scripts.pexExitCode != 0);
+    CHECK(r.scripts.unreadable.size() == 1 && r.scripts.unreadable[0].find("Zz_Bad.pex") != std::string::npos);
+    CHECK(r.scripts.patched.size() == 1 && r.scripts.patched[0].find("ZzTargetTest") != std::string::npos);
+    CHECK(r.scripts.computed.size() == 1 && r.scripts.computed[0].find("ZzTargetTest") != std::string::npos);
+    CHECK(!r.warnings.empty());
+    CHECK(r.Count(OutsideKind::Script) == 1 && r.files.size() == 1);
+    if (r.files.size() == 1) {
+        CHECK(LowerS(r.files[0].path) == "scripts\\zztargettest.pex" && r.files[0].source == "loose" && r.files[0].sha256.size() == 64);
+        Bytes got = ReadBytes(stage / L"Scripts" / L"ZzTargetTest.pex");
+        CHECK(got.size() == script.size() && got != script);
+        size_t diff = 0;
+        for (size_t i = 0; i < got.size() && i < script.size(); ++i) diff += got[i] != script[i];
+        CHECK(diff >= 1 && diff <= 4);  // only the literal's bytes
+        CHECK(std::filesystem::exists(project / L"pex_out.log"));
+    }
+    CHECK(ReadBytes(data / L"Scripts" / L"ZzTargetTest.pex") == script);  // Data untouched
+    // the overlay: a copy in the out folder is the one patched, whatever Data holds
+    std::filesystem::remove_all(stage, ec);
+    PutBytes(out / L"Scripts" / L"ZzTargetTest.pex", script);
+    PutBytes(data / L"Scripts" / L"ZzTargetTest.pex", Bytes(script.begin(), script.begin() + 40));  // Data's is unreadable now
+    OutsideResult o;
+    CHECK(RunOutsideFiles(c, &o));
+    CHECK(o.Count(OutsideKind::Script) == 1);
+    if (!o.files.empty()) CHECK(o.files[0].source == "out");
+    // a dry run lists what would be written and writes nothing
+    std::filesystem::remove_all(stage, ec);
+    c.dryRun = true;
+    OutsideResult d;
+    CHECK(RunOutsideFiles(c, &d));
+    CHECK(d.Count(OutsideKind::Script) == 1 && d.files.size() == 1 && d.files[0].sha256.empty() && !std::filesystem::exists(stage));
+    CHECK(ReadBytes(out / L"Scripts" / L"ZzTargetTest.pex") == script);  // the out folder is read, never written
+    // pex needed and not found: the pass does not start
+    c.dryRun = false;
+    c.pexExe = L"C:\\no\\such\\pex.exe";
+    OutsideResult n;
+    CHECK(!RunOutsideFiles(c, &n) && !n.errors.empty() && n.files.empty());
+    c.noScripts = true;
+    OutsideResult s;
+    CHECK(RunOutsideFiles(c, &s) && s.Count(OutsideKind::Script) == 0);
+}
+
+void TestSeqHook() {
+    auto temp = TestTemp() / L"skqeedit_files_seq";
+    std::error_code ec;
+    std::filesystem::remove_all(temp, ec);
+    auto data = temp / L"Data";
+    std::filesystem::create_directories(data);
+    DataFilesOptions o;
+    o.dataDir = data.wstring();
+    o.archivePrefixes = {"seq\\"};
+    DataFiles none;
+    std::string err;
+    CHECK(none.Open(o, &err));
+    CHECK(OutsideSeq(none, "Target.esp").empty());
+    PutBytes(data / L"seq" / L"Target.seq", Bytes{1, 2, 3, 4});
+    DataFiles files;
+    CHECK(files.Open(o, &err));
+    std::string path;
+    CHECK(OutsideSeq(files, "Target.esp", &path) == "SEQ: not regenerated (pending the SEQ generator)");
+    CHECK(LowerS(path) == "seq\\target.seq");
+    CHECK(OutsideSeq(files, "Other.esp").empty());
+    // the pass: a note and a pending entry, no file
+    MapDocument map = Map();
+    OutsideContext c;
+    c.dataDir = data.wstring(), c.stagingDir = (temp / L"stage").wstring();
+    c.targetPlugin = "Target.esp";
+    c.map = &map;
+    c.noScripts = true;
+    OutsideResult r;
+    CHECK(RunOutsideFiles(c, &r));
+    CHECK(r.Count(OutsideKind::Seq) == 0 && r.pending.size() == 1 && LowerS(r.pending[0]) == "seq\\target.seq");
+    bool note = false;
+    for (const auto& n : r.notes)
+        if (n.find("SEQ: not regenerated") != std::string::npos) note = true;
+    CHECK(note);
+    // a context without a map does not start
+    c.map = nullptr;
+    OutsideResult bad;
+    CHECK(!RunOutsideFiles(c, &bad) && !bad.errors.empty());
+}
+
+}  // namespace eslify5
+
+void TestEslifyFiles() {
+    eslify5::TestDataFiles();
+    eslify5::TestConfigFormats();
+    eslify5::TestConfigPrecision();
+    eslify5::TestConfigStyles();
+    eslify5::TestConfigFormatsEach();
+    eslify5::TestConfigPass();
+    eslify5::TestVoiceNames();
+    eslify5::TestFaceGeom();
+    eslify5::TestFaceGenAndVoicePass();
+    eslify5::TestPexLog();
+    eslify5::TestPexPass();
+    eslify5::TestSeqHook();
+}
