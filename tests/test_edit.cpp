@@ -76,6 +76,7 @@ int g_failed = 0, g_passed = 0;
 // TMP / TEMP, so skqeedit.exe started by a test keeps its temporary files there too. Removed at the end of the run.
 std::filesystem::path g_testTemp;
 std::wstring g_testDataDir;  // the data folder the tests were given (patterns.json, ...), ending in a backslash
+std::wstring g_realLocalAppData;  // %LOCALAPPDATA% before the tests replaced it (for the opt-in real-data tests only)
 
 std::filesystem::path TestTemp() { return g_testTemp; }
 
@@ -7757,6 +7758,17 @@ int wmain(int argc, wchar_t** argv) {
     if (!MakeTestTemp()) {
         printf("cannot make a temporary folder for the tests\n");
         return 2;
+    }
+    // The tests never see the user's own %LOCALAPPDATA% (the game's plugins.txt that eslify falls back to, skqe's settings
+    // and history): an empty folder of the temp folder stands in for it, for this process and every tool it starts.
+    {
+        wchar_t buf[1024];
+        const DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, 1024);
+        if (n && n < 1024) g_realLocalAppData = buf;
+        const auto local = TestTemp() / L"localappdata";
+        std::error_code lec;
+        std::filesystem::create_directories(local, lec);
+        SetEnvironmentVariableW(L"LOCALAPPDATA", local.c_str());
     }
     std::string text, err;
     {
