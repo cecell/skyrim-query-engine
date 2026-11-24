@@ -165,6 +165,7 @@ struct RunFile {
     std::string source;  // out, loose, archive:<name>, generated
     std::string sha;     // of the staged bytes
     std::string replacedSha;
+    std::string oldPath;     // a renamed file (FaceGen, voice): the path it was renamed from
     bool unchanged = false;  // already in the out folder byte for byte: not written, not backed up
 };
 
@@ -478,23 +479,65 @@ int CmdEslifyRun(const std::vector<std::wstring>& args) {
         c.outDir = outDir.wstring();
         c.stagingDir = (project / L"staging").wstring();
         c.projectDir = project.wstring();
-        c.loadOrderPath = pluginsTxt;
+        c.loadOrder = pluginsTxt;
         c.allPlugins = allPlugins;
         c.dryRun = dry;
-        c.targetName = targetName;
-        c.ownIndex = ownIndex;
+        c.targetPlugin = targetName;
+        c.ownIndex = static_cast<uint32_t>(ownIndex);
         c.map = &map;
         c.catalogMapPath = catalogTxt;
-        c.dependentsWritten = updated;
-        c.pexPath = pex;
+        c.pexExe = pex;
+        c.exeDir = ExeFolder();
         c.noScripts = noScripts;
         return c;
+    };
+    // The pass: false (or errors in the result) means the run must not write anything.
+    auto runOutside = [&](bool dry, skqe::edit::OutsideResult* r) {
+        const bool started = skqe::edit::RunOutsideFiles(outsideContext(dry), r);
+        if (!started && r->errors.empty()) r->errors.push_back("the outside files pass could not start");
+        return started && r->errors.empty();
     };
     auto sayOutside = [&](const skqe::edit::OutsideResult& r) {
         for (const auto& n : r.notes) Say("  note: %s\n", n.c_str());
         for (const auto& w : r.warnings) Say("  WARN: %s\n", w.c_str());
         for (const auto& p : r.pending) Say("  pending: %s\n", p.c_str());
         for (const auto& e : r.errors) Say("  ERROR: %s\n", e.c_str());
+    };
+
+    // What the outside pass found, for plan.json (a dry run) and out_manifest.json.
+    auto strList = [](const std::vector<std::string>& v) {
+        skqe::Value l = skqe::Value::List();
+        for (const auto& x : v) l.Items().push_back(S(x));
+        return l;
+    };
+    auto outsideJson = [&](const skqe::edit::OutsideResult& r) {
+        skqe::Value o = skqe::Value::Map();
+        skqe::Value counts = skqe::Value::Map();
+        for (size_t k = 0; k < skqe::edit::kOutsideKinds; ++k) counts.Set(skqe::edit::OutsideKindName(static_cast<skqe::edit::OutsideKind>(k)), I(static_cast<int64_t>(r.counts[k])));
+        o.Set("counts", counts);
+        skqe::Value fl = skqe::Value::List();
+        for (const auto& f : r.files) {
+            skqe::Value v = skqe::Value::Map();
+            v.Set("kind", S(skqe::edit::OutsideKindName(f.kind)));
+            v.Set("path", S(f.path));
+            if (!f.oldPath.empty()) v.Set("old_path", S(f.oldPath));
+            v.Set("source", S(f.source));
+            fl.Items().push_back(std::move(v));
+        }
+        o.Set("files", fl);
+        o.Set("notes", strList(r.notes));
+        o.Set("warnings", strList(r.warnings));
+        o.Set("errors", strList(r.errors));
+        o.Set("pending", strList(r.pending));
+        skqe::Value sc = skqe::Value::Map();
+        sc.Set("ran", B(r.scripts.ran));
+        sc.Set("pex_exit_code", I(r.scripts.pexExitCode));
+        sc.Set("patched", strList(r.scripts.patched));
+        sc.Set("computed_formids", strList(r.scripts.computed));
+        sc.Set("literals_not_in_map", strList(r.scripts.notInMap));
+        sc.Set("unreadable", strList(r.scripts.unreadable));
+        o.Set("scripts", sc);
+        return o;
     };
 
     // The injection report: anomalous patches (and any plugin the plan leaves alone for a reason) are never touched.
@@ -523,7 +566,8 @@ int CmdEslifyRun(const std::vector<std::wstring>& args) {
 
     // ---- --dry-run: the inventory, nothing else --------------------------------------------------------------------------
     if (dryRun) {
-        skqe::edit::OutsideResult outside = skqe::edit::RunOutsideFiles(outsideContext(true));
+        skqe::edit::OutsideResult outside;
+        const bool outsideOk = runOutside(true, &outside);
         sayOutside(outside);
         std::string w = "# eslify run --dry-run: what a run would write into " + Narrow(outDir.wstring()) + "\r\n";
         skqe::Value would = skqe::Value::List();
@@ -540,33 +584,37 @@ int CmdEslifyRun(const std::vector<std::wstring>& args) {
         line("map", mapTxtRel, "generated", "");
         line("map", mapJsonRel, "generated", "");
         line("map", mapCsvRel, "generated", "");
-        for (const auto& f : outside.files) line(f.kind, Narrow(f.relPath), f.source, "");
+        for (const auto& f : outside.files) line(skqe::edit::OutsideKindName(f.kind), f.path, f.source, f.oldPath.empty() ? std::string() : "renamed from " + f.oldPath);
         w += "\r\n# not touched (anomalous patches, and plugins that need no change)\r\n";
         for (const auto& d : deps)
             if (d.status != "update") w += d.name + "  " + (d.status == "anomalous" ? "anomalous (" + d.code + "): left as it is" : std::string("needs no change: not written")) + "\r\n";
-        for (const auto& p : outside.pending) w += "\r\n# pending: " + p + "\r\n";
+        for (const auto& p : outside.pending) w += "\r\n# pending (not regenerated, left as it is): " + p + "\r\n";
+        if (outside.scripts.ran || !outside.scripts.computed.empty() || !outside.scripts.notInMap.empty() || !outside.scripts.unreadable.empty()) {
+            w += "\r\n# scripts\r\n";
+            for (const auto& x : outside.scripts.patched) w += "patched: " + x + "\r\n";
+            for (const auto& x : outside.scripts.computed) w += "computed at run time: " + x + "\r\n";
+            for (const auto& x : outside.scripts.notInMap) w += "not in the map: " + x + "\r\n";
+            for (const auto& x : outside.scripts.unreadable) w += "unreadable: " + x + "\r\n";
+        }
+        for (const auto& x : outside.warnings) w += "# WARN: " + x + "\r\n";
+        for (const auto& x : outside.errors) w += "# ERROR: " + x + "\r\n";
         if (!WriteTextFile(project / L"would_write.txt", w)) return finish(2);
         {
-            skqe::Value of = skqe::Value::Map();
+            skqe::Value of = outsideJson(outside);
             of.Set("status", S("inventoried"));
             if (const skqe::Value* old = plan.Find("outside_files"))
                 if (const skqe::Value* named = old->Find("files_named_by_ids")) of.Set("files_named_by_ids", *named);
             of.Set("would_write", would);
-            skqe::Value ns = skqe::Value::List();
-            for (const auto& n : outside.notes) ns.Items().push_back(S(n));
-            of.Set("notes", ns);
-            skqe::Value ws = skqe::Value::List();
-            for (const auto& n : outside.warnings) ws.Items().push_back(S(n));
-            of.Set("warnings", ws);
-            skqe::Value ps = skqe::Value::List();
-            for (const auto& n : outside.pending) ps.Items().push_back(S(n));
-            of.Set("pending", ps);
             plan.Set("outside_files", of);
             const std::string text = PrettyJson(plan);
             if (!WriteTextFile(planFile, text) || !WritePlanStamp(planFile)) {
                 Say("eslify run: cannot update the plan\n");
                 return finish(2);
             }
+        }
+        if (!outsideOk) {
+            Say("\neslify run --dry-run: a real run would stop at the outside files (%zu error(s) above); nothing was written outside the project folder\n", outside.errors.size());
+            return finish(2);
         }
         Say("\neslify run --dry-run: %zu file(s) would be written (see %s); nothing was written outside the project folder\n", would.Items().size(),
             Narrow((project / L"would_write.txt").wstring()).c_str());
@@ -576,9 +624,11 @@ int CmdEslifyRun(const std::vector<std::wstring>& args) {
 
     // ---- staging: renumber the target and every dependent the plan says to update ---------------------------------------------
     const fs::path staging = project / L"staging";
+    const fs::path stagedState = project / L"staging.pexpatch.state";  // pex's state file, beside the staging folder
     auto dropStaging = [&] {
         std::error_code e2;
         fs::remove_all(staging, e2);
+        fs::remove(stagedState, e2);
     };
     auto fail = [&](const std::string& why) {
         Say("eslify run: %s\n", why.c_str());
@@ -642,9 +692,10 @@ int CmdEslifyRun(const std::vector<std::wstring>& args) {
     }
 
     // ---- the outside files -------------------------------------------------------------------------------------------------
-    skqe::edit::OutsideResult outside = skqe::edit::RunOutsideFiles(outsideContext(false));
+    skqe::edit::OutsideResult outside;
+    const bool outsideOk = runOutside(false, &outside);
     sayOutside(outside);
-    if (!outside.errors.empty()) return fail("the outside files stopped the run (" + std::to_string(outside.errors.size()) + " error(s) above)");
+    if (!outsideOk) return fail("the outside files stopped the run (" + std::to_string(outside.errors.size()) + " error(s) above)");
 
     // ---- the map files, staged beside everything else ---------------------------------------------------------------------------
     {
@@ -684,10 +735,11 @@ int CmdEslifyRun(const std::vector<std::wstring>& args) {
         add(mapJsonRel, "map", "generated");
         add(mapCsvRel, "map", "generated");
         for (const auto& f : outside.files) {
-            if (!SafeRelative(f.relPath)) return fail("the outside pass returned a path outside the out folder: " + Narrow(f.relPath));
-            const std::string rel = Narrow(fs::path(f.relPath).make_preferred().wstring());
+            if (!SafeRelative(Widen(f.path))) return fail("the outside pass returned a path outside the out folder: " + f.path);
+            const std::string rel = Narrow(fs::path(Widen(f.path)).make_preferred().wstring());
             if (byRel.count(LowerPath(rel))) return fail("the outside pass returned " + rel + ", which the run writes itself");
-            add(rel, f.kind.empty() ? "other" : f.kind, f.source.empty() ? "generated" : f.source);
+            add(rel, skqe::edit::OutsideKindName(f.kind), f.source.empty() ? "generated" : f.source);
+            byRel[LowerPath(rel)].oldPath = f.oldPath;
         }
         std::set<std::string> seen;
         for (auto it = fs::recursive_directory_iterator(staging, ec); !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
@@ -705,7 +757,7 @@ int CmdEslifyRun(const std::vector<std::wstring>& args) {
         }
         // The pass says what it staged: its hashes must be the bytes there.
         for (const auto& f : outside.files) {
-            const std::string rel = Narrow(fs::path(f.relPath).make_preferred().wstring());
+            const std::string rel = Narrow(fs::path(Widen(f.path)).make_preferred().wstring());
             for (const auto& r : files)
                 if (LowerPath(r.rel) == LowerPath(rel) && !f.sha256.empty() && Lower(f.sha256) != Lower(r.sha)) return fail(rel + ": its SHA-256 is not the one the outside pass reported");
         }
@@ -713,6 +765,25 @@ int CmdEslifyRun(const std::vector<std::wstring>& args) {
             const bool pa = a.kind == "plugin", pb = b.kind == "plugin";
             return pa != pb ? pa : LowerPath(a.rel) < LowerPath(b.rel);
         });
+    }
+
+    // The pex state file: the one thing a run writes beside the out folder (<out>.pexpatch.state), staged beside the staging folder.
+    struct StateFile {
+        bool have = false, unchanged = false;
+        fs::path src, dest, backup;
+        std::string sha, replacedSha;
+    } pexState;
+    if (!outside.pexState.empty()) {
+        if (!SameFolder(fs::path(outside.pexState), stagedState)) return fail("the outside pass staged a file outside the staging folder: " + Narrow(outside.pexState));
+        if (Exists(stagedState)) {
+            std::wstring o = outDir.wstring();
+            while (!o.empty() && (o.back() == L'\\' || o.back() == L'/')) o.pop_back();
+            pexState.have = true;
+            pexState.src = stagedState;
+            pexState.dest = o + L".pexpatch.state";
+            pexState.backup = project / L"backup" / (fs::path(o).filename().wstring() + L".pexpatch.state");
+            if (!FileSha256(stagedState.wstring(), &pexState.sha)) return fail("cannot read the staged pex state file");
+        }
     }
 
     // ---- commit: check every destination, journal, backup what is replaced, move the staged files in, re-read them ----------------
@@ -737,6 +808,15 @@ int CmdEslifyRun(const std::vector<std::wstring>& args) {
         if (!CanReplace(dest)) return fail(f.rel + ": cannot be replaced: it is open in another program or read-only; close it and run again");
         if (Exists(backupPath)) return fail(f.rel + ": cannot be backed up: " + Narrow(backupPath.wstring()) + " exists");
     }
+    if (pexState.have) {
+        if (!RunPathOk(pexState.dest) || !RunPathOk(pexState.backup)) return fail("the pex state file: refused: the save guard");
+        if (Exists(pexState.dest)) {
+            if (!fs::is_regular_file(pexState.dest, ec) || !FileSha256(pexState.dest.wstring(), &pexState.replacedSha)) return fail("the pex state file there cannot be replaced: it is not a readable plain file");
+            if (pexState.replacedSha == pexState.sha) pexState.unchanged = true;
+            else if (!CanReplace(pexState.dest)) return fail("the pex state file there cannot be replaced: it is open in another program or read-only");
+            else if (Exists(pexState.backup)) return fail("the pex state file cannot be backed up: " + Narrow(pexState.backup.wstring()) + " exists");
+        }
+    }
     size_t replacedCount = 0, unchangedCount = 0;
     for (const auto& f : files) {
         if (f.unchanged) ++unchangedCount;
@@ -746,6 +826,10 @@ int CmdEslifyRun(const std::vector<std::wstring>& args) {
     // The manifest: written as "committing" before the first move (what is going to be written, the hash of what it replaces),
     // "done" at the end, "rolled_back" when a failed commit was undone.
     std::vector<std::string> notRestored;
+    struct Reread {
+        std::string path, kind, result, detail;
+    };
+    std::vector<Reread> reread;
     auto writeManifest = [&](const std::string& state) {
         skqe::Value mf = skqe::Value::Map();
         mf.Set("format", S("skqeedit-eslify-manifest"));
@@ -766,18 +850,38 @@ int CmdEslifyRun(const std::vector<std::wstring>& args) {
             v.Set("sha256", S(f.sha));
             if (!f.replacedSha.empty()) v.Set("replaced_sha256", S(f.replacedSha));
             if (f.unchanged) v.Set("unchanged", B(true));
+            if (!f.oldPath.empty()) v.Set("old_path", S(f.oldPath));
             fl.Items().push_back(std::move(v));
         }
         mf.Set("files", fl);
+        if (pexState.have) {
+            skqe::Value v = skqe::Value::Map();
+            v.Set("path", S(Narrow(pexState.dest.wstring())));
+            v.Set("sha256", S(pexState.sha));
+            if (!pexState.replacedSha.empty()) v.Set("replaced_sha256", S(pexState.replacedSha));
+            if (pexState.unchanged) v.Set("unchanged", B(true));
+            mf.Set("pex_state", v);
+        }
+        {
+            skqe::Value o = outsideJson(outside);
+            mf.Set("outside", o);
+        }
+        if (!reread.empty()) {
+            skqe::Value rl = skqe::Value::List();
+            for (const auto& r : reread) {
+                skqe::Value v = skqe::Value::Map();
+                v.Set("path", S(r.path));
+                v.Set("kind", S(r.kind));
+                v.Set("result", S(r.result));
+                if (!r.detail.empty()) v.Set("detail", S(r.detail));
+                rl.Items().push_back(std::move(v));
+            }
+            mf.Set("reread", rl);
+        }
         skqe::Value left = skqe::Value::List();
         for (const auto& n : untouched) left.Items().push_back(S(n));
         mf.Set("not_written", left);
         mf.Set("injection_report", injection);
-        auto strList = [](const std::vector<std::string>& v) {
-            skqe::Value l = skqe::Value::List();
-            for (const auto& x : v) l.Items().push_back(S(x));
-            return l;
-        };
         mf.Set("pending", strList(outside.pending));
         mf.Set("warnings", strList(outside.warnings));
         mf.Set("notes", strList(outside.notes));
@@ -846,10 +950,119 @@ int CmdEslifyRun(const std::vector<std::wstring>& args) {
         if (moveNo++ == failMove || !MoveFileTo(src, dest)) return failCommit(f.rel + ": cannot move it into the out folder");
         moved.back().in = true;
     }
-    for (const auto& f : files) {
-        std::string now;
-        if (!FileSha256((outDir / Widen(f.rel)).wstring(), &now) || now != f.sha)
-            return failCommit(f.rel + ": re-read from the out folder, its SHA-256 is not the staged bytes'");
+    if (pexState.have && !pexState.unchanged) {
+        Moved m;
+        m.rel = "(pex state) " + Narrow(pexState.dest.wstring());
+        m.dest = pexState.dest;
+        if (!pexState.replacedSha.empty()) {
+            m.backup = pexState.backup;
+            if (!MoveFileTo(pexState.dest, m.backup)) return failCommit(m.rel + ": cannot move the file it replaces to the backup");
+        }
+        moved.push_back(m);
+        if (moveNo++ == failMove || !MoveFileTo(pexState.src, pexState.dest)) return failCommit(m.rel + ": cannot move it into place");
+        moved.back().in = true;
+    }
+
+    // ---- re-read: every written file is read back from the out folder; a FaceGeom mesh must name the new tint and no old one, a
+    // config must hold no id the map renumbers
+    {
+        skqe::edit::ConfigFormats formats;
+        std::string fmtErr;
+        const bool haveFormats = skqe::edit::LoadConfigFormats(ExeFolder(), &formats, &fmtErr);
+        std::set<uint32_t> newIds;
+        for (const auto& r : map.rows)
+            if (r.placed && r.newId != r.oldId) newIds.insert(r.newId & 0xFFFFFF);
+        MapDocument notChained = map;  // the rows whose old id is not also some row's new id (a chain could renumber twice)
+        notChained.rows.erase(std::remove_if(notChained.rows.begin(), notChained.rows.end(), [&](const MapRow& r) { return newIds.count(r.oldId & 0xFFFFFF) != 0; }), notChained.rows.end());
+        const std::string lowTarget = Lower(targetName);
+        auto stemId = [](const std::string& path, uint32_t* id) {
+            const size_t c = path.find_last_of('\\'), d = path.find_last_of('.');
+            if (d == std::string::npos || d <= (c == std::string::npos ? 0 : c + 1)) return false;
+            const std::string stem = path.substr(c == std::string::npos ? 0 : c + 1, d - (c == std::string::npos ? 0 : c + 1));
+            if (stem.size() != 8) return false;
+            char* end = nullptr;
+            *id = static_cast<uint32_t>(strtoul(stem.c_str(), &end, 16)) & 0xFFFFFF;
+            return end && *end == 0;
+        };
+        size_t bad = 0;
+        for (const auto& f : files) {
+            Reread r;
+            r.path = f.rel;
+            r.kind = f.kind;
+            r.result = "ok";
+            const fs::path at = outDir / Widen(f.rel);
+            std::string now;
+            if (!FileSha256(at.wstring(), &now) || now != f.sha) {
+                r.result = "failed";
+                r.detail = "re-read from the out folder, its SHA-256 is not the staged bytes'";
+            } else if (f.kind == "facegen" && LowerPath(f.rel).size() > 4 && LowerPath(f.rel).compare(LowerPath(f.rel).size() - 4, 4, ".nif") == 0) {
+                uint32_t newId = 0, oldId = 0;
+                std::vector<uint8_t> bytes;
+                std::vector<std::string> strs;
+                std::string err;
+                {
+                    std::ifstream in(at, std::ios::binary);
+                    bytes.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+                }
+                if (!stemId(f.rel, &newId) || f.oldPath.empty() || !stemId(f.oldPath, &oldId)) {
+                    r.result = "failed";
+                    r.detail = "cannot tell which NPC the mesh belongs to from its names";
+                } else if (!skqe::edit::NifAllStrings(bytes, &strs, &err)) {
+                    r.result = "failed";
+                    r.detail = "the mesh cannot be read back: " + err;
+                } else {
+                    char nb[64], ob[64];
+                    snprintf(nb, sizeof nb, "%s00%06x.dds", "", newId);
+                    snprintf(ob, sizeof ob, "%s00%06x.dds", "", oldId);
+                    const std::string tintDir = "facetint\\" + lowTarget + "\\";
+                    bool hasNew = false, hasOld = false;
+                    for (auto x : strs) {
+                        for (auto& c : x) c = c == '/' ? '\\' : static_cast<char>(tolower(static_cast<unsigned char>(c)));
+                        if (x.find(tintDir + nb) != std::string::npos) hasNew = true;
+                        if (x.find(tintDir + ob) != std::string::npos) hasOld = true;
+                    }
+                    if (!hasNew) {
+                        r.result = "failed";
+                        r.detail = "the mesh does not name the new tint (" + std::string(nb) + ")";
+                    } else if (hasOld && !newIds.count(oldId)) {
+                        r.result = "failed";
+                        r.detail = "the mesh still names the old tint (" + std::string(ob) + ")";
+                    }
+                }
+            } else if (f.kind == "config" && haveFormats) {
+                const skqe::edit::ConfigFormat* fmt = skqe::edit::FormatFor(formats, f.rel);
+                if (fmt) {
+                    std::string text;
+                    ReadFileText(at.wstring(), &text);
+                    const skqe::edit::ConfigRemap again = skqe::edit::RemapConfig(*fmt, text, targetName, notChained);
+                    if (again.mapped != 0) {
+                        r.result = "failed";
+                        r.detail = std::to_string(again.mapped) + " id(s) of " + targetName + " in it are still ones the map renumbers";
+                    }
+                }
+            }
+            if (r.result != "ok") {
+                ++bad;
+                Say("  re-read FAILED: %s: %s\n", r.path.c_str(), r.detail.c_str());
+            }
+            reread.push_back(std::move(r));
+        }
+        if (pexState.have) {
+            Reread r;
+            r.path = Narrow(pexState.dest.wstring());
+            r.kind = "pex_state";
+            r.result = "ok";
+            std::string now;
+            if (!FileSha256(pexState.dest.wstring(), &now) || now != pexState.sha) {
+                r.result = "failed";
+                r.detail = "re-read, its SHA-256 is not the staged bytes'";
+                ++bad;
+                Say("  re-read FAILED: %s: %s\n", r.path.c_str(), r.detail.c_str());
+            }
+            reread.push_back(std::move(r));
+        }
+        if (bad) return failCommit("re-read: " + std::to_string(bad) + " written file(s) failed the check");
+        Say("  re-read: %zu file(s) ok (SHA-256 equal to the staged bytes; FaceGeom meshes name the new tint; configs hold no id still to renumber)\n", reread.size());
     }
     dropStaging();
 

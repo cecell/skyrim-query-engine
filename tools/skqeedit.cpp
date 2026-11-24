@@ -22,7 +22,7 @@
 #include "edit/check.h"
 #include "edit/cycles.h"
 #include "edit/eslify.h"
-#include "edit/eslify_outside.h"
+#include "edit/eslify_files.h"
 #include "edit/eslmap.h"
 #include "edit/nav_report.h"
 #include "edit/nav_scan.h"

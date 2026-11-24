@@ -1,4 +1,4 @@
-// ESLification phase 3: `skqeedit eslify run` (plugins only: the outside-files pass is the empty default here), the out
+// ESLification phase 3: `skqeedit eslify run` (plugins only here: --no-scripts, and the fixtures have no outside files; test_eslify6.inc has the outside files), the out
 // folder rules, the project folder, backup, manifest, dry-run and the plan it leaves, the overlay of an earlier run.
 
 std::string E4Narrow(const std::wstring& w) {
@@ -82,7 +82,7 @@ void E4Fixture(const std::filesystem::path& temp) {
 
 std::wstring E4Run(const std::filesystem::path& temp, const std::filesystem::path& out, const wchar_t* more = L"", const wchar_t* plugin = L"Test.esp",
                    const wchar_t* lo = L"lo.txt") {
-    return L"eslify run --data " + Q(temp / L"Data") + L" --plugin " + plugin + L" --load-order " + Q(temp / lo) + L" --out " + Q(out) + L" " + more;
+    return L"eslify run --data " + Q(temp / L"Data") + L" --plugin " + plugin + L" --load-order " + Q(temp / lo) + L" --out " + Q(out) + L" --no-scripts " + more;
 }
 
 const char* const kE4Sentence = "an empty folder, or a folder holding existing eslification projects (it has an ESLification\\ folder)";
@@ -272,7 +272,7 @@ void TestEslifyRunDryAndPlan() {
     // plan-check accepts it (the stamp of plan.json was renewed), then run <plan dir> makes the real run.
     out = E4RunBoth(L"eslify plan-check " + Q(dry), &rc);
     CHECK(rc == 0);
-    out = E4RunBoth(L"eslify run " + Q(dry) + L" --out " + Q(o), &rc);
+    out = E4RunBoth(L"eslify run " + Q(dry) + L" --out " + Q(o) + L" --no-scripts", &rc);
     if (rc != 0) printf("%s\n", out.c_str());
     CHECK(rc == 0 && out.find("RESULT: PASSED") != std::string::npos);
     for (const wchar_t* n : {L"Test.esp", L"Act.esp", L"Inact.esp", L"Miss.esp"}) CHECK(std::filesystem::exists(o / n));
@@ -280,13 +280,13 @@ void TestEslifyRunDryAndPlan() {
     CHECK(E4Tree(data) == dataBefore);
     // A plan made for one out folder is not run into another.
     std::filesystem::create_directories(temp / L"other");
-    out = E4RunBoth(L"eslify run " + Q(dry) + L" --out " + Q(temp / L"other"), &rc);
+    out = E4RunBoth(L"eslify run " + Q(dry) + L" --out " + Q(temp / L"other") + L" --no-scripts", &rc);
     CHECK(rc == 2 && out.find("another out folder") != std::string::npos);
     CHECK(FilesIn(temp / L"other") == 0);
     // A plan of `eslify plan` (no overlay) is not run either.
     out = E4RunBoth(L"eslify plan --data " + Q(data) + L" --plugin Test.esp --load-order " + Q(temp / L"lo.txt") + L" --out-plan " + Q(temp / L"plain"), &rc);
     CHECK(rc == 0);
-    out = E4RunBoth(L"eslify run " + Q(temp / L"plain") + L" --out " + Q(temp / L"other"), &rc);
+    out = E4RunBoth(L"eslify run " + Q(temp / L"plain") + L" --out " + Q(temp / L"other") + L" --no-scripts", &rc);
     CHECK(rc == 2 && out.find("without --overlay") != std::string::npos);
     std::filesystem::remove_all(temp, ec);
 }
@@ -306,14 +306,14 @@ void TestEslifyRunStaleAndVerifyFail() {
         CHECK(rc == 0);
         const auto dry = E4Project(o, true);
         WriteBytes(data / L"Zz New.esp", EslifyDependent(1.71f, EslifyWeapGroup({Rec("WEAP", 0, 0x02000800, Weap("W", {0x01002000}))})));
-        out = E4RunBoth(L"eslify run " + Q(dry) + L" --out " + Q(o), &rc);
+        out = E4RunBoth(L"eslify run " + Q(dry) + L" --out " + Q(o) + L" --no-scripts", &rc);
         CHECK(rc == 2 && out.find("Zz New.esp (added)") != std::string::npos);
         CHECK(!std::filesystem::exists(o / L"Test.esp") && E4Project(o, false).empty());
         for (const auto& [rel, sha] : E4Tree(o)) CHECK(rel.rfind("eslification\\projects\\", 0) == 0);
         std::filesystem::remove(data / L"Zz New.esp");
         // A plugin put into the out folder after the plan is noticed too (the listing covers the overlay).
         WriteBytes(o / L"Yy.esp", EslifyDependent(1.71f, EslifyWeapGroup({Rec("WEAP", 0, 0x02000800, Weap("W", {0x01002000}))})));
-        out = E4RunBoth(L"eslify run " + Q(dry) + L" --out " + Q(o), &rc);
+        out = E4RunBoth(L"eslify run " + Q(dry) + L" --out " + Q(o) + L" --no-scripts", &rc);
         CHECK(rc == 2 && out.find("Yy.esp (added)") != std::string::npos);
         CHECK(!std::filesystem::exists(o / L"Test.esp"));
     }
@@ -332,7 +332,7 @@ void TestEslifyRunStaleAndVerifyFail() {
         std::string sha;
         CHECK(FileSha256((dry / L"plan.json").wstring(), &sha));
         WriteText(dry / L"plan.sha256", sha + "\n");
-        out = E4RunBoth(L"eslify run " + Q(dry) + L" --out " + Q(o), &rc);
+        out = E4RunBoth(L"eslify run " + Q(dry) + L" --out " + Q(o) + L" --no-scripts", &rc);
         CHECK(rc == 2 && out.find("FAIL") != std::string::npos && out.find("RESULT: FAILED") != std::string::npos);
         for (const auto& [rel, s] : E4Tree(o)) CHECK(rel.rfind("eslification\\projects\\", 0) == 0);
         const auto proj = E4Project(o, false);
@@ -514,7 +514,7 @@ void TestEslifyRunStalePlanAndReuse() {
     const auto before = E4OutsideProjects(o);
     out = E4RunBoth(L"eslify plan-check " + Q(dry2), &rc);
     CHECK(rc == 2 && out.find("Dep.esp") != std::string::npos && out.find("a newer copy") != std::string::npos);
-    out = E4RunBoth(L"eslify run " + Q(dry2) + L" --out " + Q(o), &rc);
+    out = E4RunBoth(L"eslify run " + Q(dry2) + L" --out " + Q(o) + L" --no-scripts", &rc);
     CHECK(rc == 2 && out.find("stale or refused") != std::string::npos && out.find("a newer copy") != std::string::npos);
     CHECK(E4Sha(o / L"Dep.esp") == depSha && !std::filesystem::exists(o / L"Test2.esp") && E4OutsideProjects(o) == before);
     // A plan that was run is not run again.
@@ -522,15 +522,15 @@ void TestEslifyRunStalePlanAndReuse() {
     out = E4RunBoth(E4Run(temp, o2, L"--dry-run"), &rc);
     CHECK(rc == 0);
     const auto dry = E4Project(o2, true);
-    out = E4RunBoth(L"eslify run " + Q(dry) + L" --out " + Q(o2), &rc);
+    out = E4RunBoth(L"eslify run " + Q(dry) + L" --out " + Q(o2) + L" --no-scripts", &rc);
     CHECK(rc == 0);
     CHECK(std::filesystem::exists(dry / L"committed.txt"));
     const size_t projects = E4ProjectCount(o2);
     const auto after = E4Tree(o2);
-    out = E4RunBoth(L"eslify run " + Q(dry) + L" --out " + Q(o2), &rc);
+    out = E4RunBoth(L"eslify run " + Q(dry) + L" --out " + Q(o2) + L" --no-scripts", &rc);
     CHECK(rc == 2 && out.find("already run") != std::string::npos);
     // The committed project itself is no plan to run either.
-    out = E4RunBoth(L"eslify run " + Q(E4Project(o2, false)) + L" --out " + Q(o2), &rc);
+    out = E4RunBoth(L"eslify run " + Q(E4Project(o2, false)) + L" --out " + Q(o2) + L" --no-scripts", &rc);
     CHECK(rc == 2 && out.find("already run") != std::string::npos);
     CHECK(E4Tree(o2) == after && E4ProjectCount(o2) == projects);
     // L4: a committed project is not verified again (its plan no longer describes what the run read); the refusal says so.

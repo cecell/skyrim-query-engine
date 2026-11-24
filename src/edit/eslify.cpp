@@ -1146,14 +1146,7 @@ std::string PrettyJson(const Value& v) {
     return out;
 }
 
-// The outside-files pass (scripts, configs, FaceGen, voice, SEQ): eslify_files.inc provides it when it is part of the
-// tree; without it this default does nothing and a run handles plugins only.
-#if __has_include("edit/eslify_files.inc")
-#include "edit/eslify_files.inc"
-#else
-OutsideResult RunOutsideFiles(const OutsideContext&) { return {}; }
-#endif
-
 }  // namespace skqe::edit
 
 #include "edit/eslify_headers.inc"
+#include "eslify_files.inc"
