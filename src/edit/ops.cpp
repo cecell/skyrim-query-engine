@@ -11822,16 +11822,19 @@ const char* OpHelp() {
       triangles and the doors' XNDP.
   {"op":"flip-triangle","form":N,"triangle":i[,"mode":"ck|full"]}
       ck: what the Creation Kit does to a clockwise triangle (entries 0 and 1 trade places); full: every slot stays on its edge.
-  {"op":"set-navmesh-geometry","form":N,"vertices":..,"triangles":..,"edge-links":[{"type":0,"navmesh":F,"triangle":N}..],"door-links":[{"triangle":N,"door":F}..][,"cover":[i..]]}
-  {"op":"add-navmesh","cell":C, ...the same geometry [,"navi":true,"objectId":..]}
-      The geometry replaced wholesale (the header kept, the grid and cover list built); a new NAVM in a cell (its info entry with navi).
+  {"op":"set-navmesh-geometry","form":N,"vertices":..,"triangles":..,"edge-links":[{"type":0,"navmesh":F,"triangle":N}..],"door-links":[{"triangle":N,"door":F}..][,"cover":[i..]][,"grid":"build|empty|keep"]}
+  {"op":"add-navmesh","cell":C, ...the same geometry [,"grid":"build|empty"][,"navi":true,"objectId":..]}
+      The geometry replaced wholesale (the header kept; grid build, empty or keep, cover list built unless given); a new NAVM in a cell (its info entry with navi,
+      the NAVI taken from the last master that has one, cut to its NVER and the entry: no master is added for it).
   {"op":"trim-navi","keep":[N..][,"nvpp":"drop|keep"]}   {"op":"remove-navi"}
   {"op":"move-record","form":F,"before":G | "after":G | "to":"first|last"}
       The plugin's NAVI cut to chosen info entries / removed; a record's place within its group (a cell takes its children).
-  {"op":"split-disconnected-parts","form":N[,"split-formids":"next|ck"]}
+  {"op":"split-disconnected-parts","form":N[,"split-formids":"next|ck"][,"split-neighbours":"keep|write"]}
       A navmesh with several disconnected parts is split as the Creation Kit does when it saves: the part with triangle 0 stays, each other part
-      is a new navmesh of the cell (FormIDs: the next object ID and up, or +0x5100 as the Creation Kit); the neighbours' portals into moved
-      triangles are removed, door links move. Only a navmesh whose every edge is consistent (split_blocked). Needs --data.
+      is a new navmesh of the cell (FormIDs: the next object ID and up, or +0x5100 once per run as the Creation Kit); every triangle of the navmeshes made
+      gets flag 0x800; the neighbours' portals into moved or renumbered triangles are removed (not those of navmeshes the plugin does not hold with
+      split-neighbours keep, the default: they are listed), door links move (a staying door's XNDP is left). Only a navmesh whose every edge is consistent
+      (split_blocked). Needs --data.
 )" R"(  Conditions: set CTDA[n].type_flags changing the Use Global bit needs the
       new comparison value in the same op ("comp_value": a GLOB, or a number),
       unless it is zero (force zeroes it); set CTDA[n].run_on clears the

@@ -203,6 +203,13 @@
                 g->cover.push_back(static_cast<uint16_t>(n));
             }
         }
+        if (const Value* gm = op.Find("grid")) {
+            const std::string m = gm->IsString() ? gm->AsString() : "";
+            if (m == "build") g->grid = navprims::GridMode::Build;
+            else if (m == "empty") g->grid = navprims::GridMode::Empty;
+            else if (m == "keep") g->grid = navprims::GridMode::Keep;
+            else return Fail("bad_op", "grid is build (the Creation Kit's rule, the default), empty (an empty 12 x 12 grid) or keep (the grid the navmesh has: set-navmesh-geometry)");
+        }
         return true;
     }
 
@@ -328,6 +335,18 @@
             }
             stale.Set("door_links", std::move(doors));
         }
+        {
+            Value kl = Value::List();
+            for (const auto& kv : rr.keptLinksOpened) {
+                Value l = Value::Map();
+                l.Set("triangle", Value::Int(kv.first));
+                l.Set("edge", Value::Int(kv.second));
+                l.Set("what", Value::Str("this kept triangle named an edge link entry a removed triangle also named: the entry is gone, and the edge is open"));
+                kl.Items().push_back(std::move(l));
+            }
+            stale.Set("kept_edges_that_lost_their_link", std::move(kl));
+            if (!rr.keptLinksOpened.empty()) Warn(std::to_string(rr.keptLinksOpened.size()) + " edge(s) of kept triangles shared an edge link entry with a removed triangle and lost their link (kept_edges_that_lost_their_link)");
+        }
         stale.Set("navi", NpNaviStale(x));
         res.stale = JsonOf(stale);
         Value rep = Value::Map();
@@ -417,7 +436,10 @@
     }
 
     // --- set-navmesh-geometry ------------------------------------------------------------------------------------------
-    // {"op":"set-navmesh-geometry","form":N,"vertices":[..],"triangles":[..],"edge-links":[..],"door-links":[..],"cover":[..]}
+    // {"op":"set-navmesh-geometry","form":N,"vertices":[..],"triangles":[..],"edge-links":[..],"door-links":[..],"cover":[..],"grid":"build|empty|keep"}
+    // grid: build (default) makes the grid the way the Creation Kit does and, unless cover is given, the cover list; empty writes an empty 12 x 12 grid
+    // (the cell's bounds for an exterior navmesh; the navmesh's own for an interior one) and, unless cover is given, an empty cover list; keep leaves the
+    // grid bytes the navmesh has (they may then name triangles that are not there: for building such inputs).
 
     bool OpSetNavGeometry(const Value& op) {
         NodePtr keepAlive = doc.rootPtr();
@@ -447,6 +469,7 @@
         rep.Set("door_links", Value::Str(std::to_string(x.nav.doors.size()) + " -> " + std::to_string(after.doors.size())));
         rep.Set("cover_triangles", Value::Int(static_cast<int64_t>(after.cover.size())));
         rep.Set("grid_divisor", Value::Int(after.divisor));
+        rep.Set("grid", Value::Str(g.grid == navprims::GridMode::Build ? "build" : g.grid == navprims::GridMode::Empty ? "empty" : "keep"));
         res.navops = JsonOf(rep);
         return true;
     }
@@ -581,6 +604,10 @@
         if (path.size() < 2) return Fail("bad_op", formText + " is not in a group");
         const Path parentPath(path.begin(), path.end() - 1);
         const Node& parent = *doc.At(parentPath);
+        // A world's persistent cell (with its children) is the first thing in its world's children group; the Creation Kit never writes it elsewhere.
+        if (parent.isGroup && parent.groupType() == 1 && SigIs(parent.children[path.back()]->sig(), "CELL"))
+            return Fail("bad_op", formText + " is the persistent cell of its world: it stays the first thing in the world's children (move-record changes the order of other records)");
+
         const auto isKids = [&](size_t i, uint32_t label) {
             return i < parent.children.size() && parent.children[i]->isGroup && parent.children[i]->groupLabel() == label &&
                    (parent.children[i]->groupType() == 1 || parent.children[i]->groupType() == 6 || parent.children[i]->groupType() == 7);
@@ -653,23 +680,31 @@
     }
 
     // --- add-navmesh ---------------------------------------------------------------------------------------------------
-    // {"op":"add-navmesh","cell":C,"vertices":[..],"triangles":[..],"edge-links":[..],"door-links":[..],"cover":[..],"navi":true,"objectId":..}:
+    // {"op":"add-navmesh","cell":C,"vertices":[..],"triangles":[..],"edge-links":[..],"door-links":[..],"cover":[..],"grid":"build|empty","navi":true,"objectId":..}:
     // a new NAVM in the temporary children of the cell C (an interior cell, or an exterior cell with a grid position; a master's cell is copied
     // into the plugin first), with the geometry given (the grid and, unless given, the cover list built), version 12, the key crc every
     // Bethesda navmesh holds, the parent world and grid position, or the parent cell, as the header of a navmesh of that cell holds
     // them. The object ID, the header counts and the record's place are add-record's. With navi, the navmesh's info entry goes into the plugin's NAVI
-    // (copied from the load order's last one when the plugin has none).
+    // (when the plugin has none, an override of the NAVI the last of its masters that has one holds, cut to its NVER and this entry: no master is added for
+    // it that nothing in the written NAVI points at). grid empty: an empty grid and cover list, as a navmesh the Creation Kit has not saved looks.
 
-    // The NAVI record of this plugin, or a copy of the load order's last one with its entries taken out.
+    // The NAVI record of this plugin, or (when it has none) an override of the NAVI the last of its masters that has one holds, cut to its NVER: the entries
+    // (NVMI, NVSI) and the path list (NVPP) of that master's NAVI are not this plugin's. No master is added for the copy except what the record itself
+    // needs (its own FormID's file): the masters the copy brought in only because of the entries it carried are taken out again.
     bool NpEnsureNavi(Path* np) {
         if (NpFindNavi(np)) return true;
         if (e.dataDir_.empty() || e.loadOrderPath_.empty()) return Fail("needs_data", doc.name() + " has no NAVI record: copy one from the load order (give --data and --load-order), or add the entry another way");
         NopLo lo;
         if (!NopReadLoadOrder(&lo)) return false;
         const NopFile* last = nullptr;
-        for (const NopFile& f : lo.files)
-            if (f.scan->hasNavi) last = &f;
-        if (!last) return Fail("not_found", "no plugin of the load order has a NAVI record to copy");
+        for (const NopFile& f : lo.files) {
+            if (!f.scan->hasNavi) continue;
+            bool isMaster = false;
+            for (const std::string& m : e.masters_) isMaster = isMaster || Lower(m) == Lower(f.name);
+            if (isMaster) last = &f;
+        }
+        if (!last) return Fail("not_found", doc.name() + " has no NAVI record, and none of its masters has one to take it from (a master is not added just for that)");
+        const std::vector<std::string> mastersBefore = e.masters_;
         Value cop = Value::Map();
         cop.Set("op", Value::Str("copy-as-override"));
         cop.Set("from", Value::Str(std::filesystem::path(e.dataDir_ + L"\\" + WidenUtf8(last->name)).u8string()));
@@ -680,8 +715,17 @@
         OwnedBody b;
         if (!LoadBody(node, &b)) return false;
         for (size_t i = b.subs.size(); i-- > 0;)
-            if (SigIs(b.subs[i].sig, "NVMI") || SigIs(b.subs[i].sig, "NVSI")) b.subs.erase(b.subs.begin() + static_cast<std::ptrdiff_t>(i));
+            if (SigIs(b.subs[i].sig, "NVMI") || SigIs(b.subs[i].sig, "NVSI") || SigIs(b.subs[i].sig, "NVPP")) b.subs.erase(b.subs.begin() + static_cast<std::ptrdiff_t>(i));
         PutRecord(*np, WithBody(node, b));
+        // The masters the copy added that nothing points at now.
+        for (size_t m = e.masters_.size(); m-- > 0;) {
+            bool had = false;
+            for (const std::string& o : mastersBefore) had = had || Lower(o) == Lower(e.masters_[m]);
+            if (had || MasterUsed(static_cast<uint32_t>(m))) continue;
+            const std::string name = e.masters_[m];
+            if (!RemoveMasterAt(static_cast<uint32_t>(m), false)) return false;
+            Changed(doc.name(), "remove-master", name, std::to_string(m), "unused after the NAVI was cut to its NVER");
+        }
         return true;
     }
 
@@ -724,6 +768,7 @@
         if (!ResolveForm(cellText, &cs)) return false;
         navprims::GeometrySpec g;
         if (!NpGeometry(op, &g)) return false;
+        if (g.grid == navprims::GridMode::Keep) return Fail("bad_op", "add-navmesh: grid keep has no grid to keep in a new navmesh (build or empty)");
         const bool wantNavi = BoolOr(op, "navi", false);
         int64_t crc = 0xA5E9A03Cll;
         if (const Value* c = op.Find("crc"))
@@ -804,6 +849,7 @@
         rep.Set("triangles", Value::Int(static_cast<int64_t>(nav.tris.size())));
         rep.Set("grid_divisor", Value::Int(nav.divisor));
         rep.Set("cover_triangles", Value::Int(static_cast<int64_t>(nav.cover.size())));
+        rep.Set("grid_mode", Value::Str(g.grid == navprims::GridMode::Empty ? "empty" : "build"));
         if (wantNavi) {
             Path np;
             if (!NpEnsureNavi(&np)) return false;
@@ -843,7 +889,7 @@
         fin.Set("op", Value::Str("finalize-navmesh"));
         fin.Set("split-only", Value::Str(form));
         fin.Set("split-disconnected-parts", Value::Str("yes"));
-        for (const char* k : {"split-formids", "plan"})
+        for (const char* k : {"split-formids", "split-neighbours", "plan"})
             if (const Value* v = op.Find(k)) fin.Set(k, *v);
         if (!OpFinalizeNavmesh(fin)) return false;
         Value rep = Value::Map();

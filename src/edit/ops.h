@@ -388,6 +388,7 @@ private:
     struct NavCache;
     std::shared_ptr<NavCache> navCache_;
     std::wstring loadOrderPath_;
+    bool splitCkJumped_ = false;  // split-formids ck: the jump of +0x5100 was made once for this plugin in this run (the Creation Kit makes it once per load)
     std::map<std::string, int> loadRank_;  // lower-case name -> position in the load order
     std::map<std::wstring, std::unique_ptr<Document>> sources_;  // plugins copied from
     // duplicate's naming: the editor IDs of a file of the data folder (ASCII-folded -> as stored), by its path (read once).

@@ -190,6 +190,11 @@
         if (splitParts != "no" && splitParts != "yes" && splitParts != "ask") return Fail("bad_op", "split-disconnected-parts is no, yes or ask");
         const std::string splitIdMode = StrOr(op, "split-formids", "next");
         if (splitIdMode != "next" && splitIdMode != "ck") return Fail("bad_op", "split-formids is next (the plugin's next object ID, then one more for each) or ck (the next object ID + 0x5100, as the Creation Kit gives them)");
+        // split-neighbours: what happens to the navmeshes of the load order the plugin does not hold when a portal of theirs points at a triangle that moved or
+        // got another index. keep (the default of the op split-disconnected-parts: a plain save of the Creation Kit writes only the navmeshes the plugin has) leaves
+        // them as they are and reports the stale portals; write overrides them in the plugin and removes the portals (what finalize-navmesh does).
+        const std::string splitNeighbours = StrOr(op, "split-neighbours", splitOnly.empty() ? "write" : "keep");
+        if (splitNeighbours != "keep" && splitNeighbours != "write") return Fail("bad_op", "split-neighbours is keep (leave the navmeshes the plugin does not hold) or write (override them and remove the stale portals)");
         std::string splitMode = StrOr(op, "split-tjunctions", "");
         if (splitMode.empty()) splitMode = StrOr(op, "splitTjunctions", "ask");
         if (splitMode != "ask" && splitMode != "yes" && splitMode != "no") return Fail("bad_op", "split-tjunctions is ask, yes or no");
@@ -499,9 +504,14 @@
             std::vector<navprims::SplitPart> parts;
             std::vector<Handle> newNavs;
             std::vector<uint32_t> newIds;  // object ids (24 bits)
-            std::vector<std::pair<Handle, size_t>> portalsRemoved;
-            std::vector<std::pair<Handle, size_t>> portalsRetargeted;
+            struct PortalsOut {
+                Handle nav = 0;
+                size_t removed = 0, renumbered = 0;
+            };
+            std::vector<PortalsOut> portalsRemoved;  // in navmeshes the plugin holds (or writes: split-neighbours write)
+            std::vector<PortalsOut> portalsLeft;     // stale portals left in navmeshes the plugin does not hold (split-neighbours keep)
             std::vector<DoorWanted> doorsMoved;
+            std::vector<std::string> doorsStale;     // doors whose link stays in the navmesh that stays and whose XNDP names another place (not touched by the op split-disconnected-parts)
             Handle cell = 0;
         };
         std::vector<SplitDone> splitDone;
@@ -539,13 +549,15 @@
             std::vector<uint32_t> newIds;
             for (size_t k = 0; k < newTotal; ++k) {
                 Value q = Value::Map();
-                if (splitIdMode == "ck" && k == 0) q.Set("objectId", Value::Int((NextObjectId() & 0xFFFFFF) + 0x5100));
+                // The jump of 0x5100 is made once for the plugin in this run: a second split (another op, another finalize) goes on from where the first stopped.
+                if (splitIdMode == "ck" && k == 0 && !e.splitCkJumped_) q.Set("objectId", Value::Int((NextObjectId() & 0xFFFFFF) + 0x5100));
                 else if (k > 0) q.Set("objectId", Value::Int(newIds.back() + 1));
                 uint32_t id = 0;
                 std::optional<uint32_t> nn;
                 if (!AllocateId(q, &id, &nn)) return false;
                 newIds.push_back(id);
             }
+            if (splitIdMode == "ck" && newTotal > 0 && !plan) e.splitCkJumped_ = true;
             size_t nextId = 0;
             // Which cell a navmesh is in (the cells in play).
             auto cellOf = [&](Handle h) -> Handle {
@@ -599,27 +611,44 @@
                     view.navs[sn.key] = w;
                     view.navsOfCell[sn.cellKey].push_back(sn.key);
                 }
-                // Neighbours' portals into the triangles that moved are removed; the ones into triangles that stay follow their new index.
+                // Neighbours' portals into the triangles that moved, and into the ones that stay under another index, are removed (none is retargeted: the
+                // Creation Kit removes them, and the triangles' own links the other way stay one-way). A navmesh the plugin does not hold is left as it is
+                // with split-neighbours keep (the plain save of the Creation Kit does not write it): the stale portals are reported.
                 std::vector<Handle> others;
                 for (const auto& kv : world.navs)
                     if (kv.first != h && !splitNew.count(kv.first)) others.push_back(kv.first);
                 for (Handle o : others) {
+                    auto vo = view.navs.find(ids.text[o]);
+                    const bool held = vo != view.navs.end() && vo->second.file == selfScan.get();
                     Nav cur = out.navs.count(o) ? out.navs.at(o) : world.navs.at(o);
-                    const navprims::PortalFix fx = navprims::FixPortalsAfterSplit(&cur, h, sd.parts[0].triMap, true);
-                    if (!fx.removed && !fx.retargeted) continue;
+                    const navprims::PortalFix fx = navprims::FixPortalsAfterSplit(&cur, h, sd.parts[0].triMap);
+                    if (!fx.removed) continue;
+                    if (!held && splitNeighbours == "keep") {
+                        sd.portalsLeft.push_back({o, fx.removed, fx.renumbered});
+                        continue;
+                    }
                     out.navs[o] = std::move(cur);
                     out.changed.insert(o);
                     out.infoRebuild.insert(o);
-                    if (fx.removed) sd.portalsRemoved.push_back({o, fx.removed});
-                    if (fx.retargeted) sd.portalsRetargeted.push_back({o, fx.retargeted});
+                    sd.portalsRemoved.push_back({o, fx.removed, fx.renumbered});
                 }
-                // The doors whose link moved (or got another triangle number) name the new place in their XNDP.
+                // The doors whose link moved name the new place in their XNDP. The ones whose link stays in the navmesh that stays: finalize-navmesh writes them
+                // (it makes every XNDP match); the op split-disconnected-parts leaves them as they are, as the Creation Kit does, and says which are stale.
                 for (size_t k = 0; k < sd.parts.size(); ++k) {
                     const Handle at = k == 0 ? h : sd.newNavs[k - 1];
                     for (const DLink& d : sd.parts[k].nav.doors) {
                         if (!d.door) continue;
                         DoorWanted dw;
                         dw.door = d.door, dw.has = true, dw.nav = at, dw.tri = d.tri;
+                        if (k == 0 && !splitOnlyKey.empty()) {
+                            auto vr = view.refs.find(ids.text[d.door]);
+                            if (vr != view.refs.end()) {
+                                const ScanDoor& base = view.Door(vr->second);
+                                if (!(base.hasXndp && ids.Of(base.xndpKey) == at && base.xndpTri == d.tri))
+                                    sd.doorsStale.push_back(navName(d.door) + ": XNDP " + (base.hasXndp ? navName(ids.Of(base.xndpKey)) + " triangle " + std::to_string(base.xndpTri) : std::string("none")) + ", its link is at " + navName(at) + " triangle " + std::to_string(d.tri));
+                            }
+                            continue;
+                        }
                         bool done = false;
                         for (DoorWanted& x : out.doors)
                             if (x.door == d.door) x = dw, done = true;
@@ -627,6 +656,16 @@
                         if (k > 0) sd.doorsMoved.push_back(dw);
                     }
                 }
+            }
+            {
+                size_t stale = 0;
+                std::set<Handle> navsStale;
+                for (const SplitDone& sd : splitDone)
+                    for (const auto& r : sd.portalsLeft) stale += r.removed, navsStale.insert(r.nav);
+                if (stale) Warn(std::to_string(stale) + " portal(s) of " + std::to_string(navsStale.size()) + " navmesh(es) that " + doc.name() + " does not hold point at triangles that moved or have another index now: left as they are, as a plain save of the Creation Kit leaves them (split-neighbours write overrides those navmeshes and removes the portals; see neighbours_stale_portals_left)");
+                size_t sdoors = 0;
+                for (const SplitDone& sd : splitDone) sdoors += sd.doorsStale.size();
+                if (sdoors) Warn(std::to_string(sdoors) + " door(s) whose link stays in the navmesh that stays have an XNDP that names another place: left as they are, as the Creation Kit does (finalize-navmesh makes them match; see doors_xndp_left)");
             }
         }
         if (!splitOnlyKey.empty() && out.parts.empty()) {
@@ -1047,6 +1086,8 @@
                 Value un = Value::List();
                 un.Items().push_back(Value::Str("triangles joined only by a neighbour slot, with no shared vertex pair, count as separate disconnected parts: not observed"));
                 un.Items().push_back(Value::Str("the disconnected part split and a clockwise triangle's turning over are not observed together: the vertex order of a new navmesh holding one is not known"));
+                un.Items().push_back(Value::Str("which of two single-triangle parts that coincide gets the lower FormID is not settled: one observed case numbers them the other way round from the rule here (lowest triangle first)"));
+                un.Items().push_back(Value::Str("whether a master's navmesh with a portal into a moved triangle is written by the Creation Kit (split-neighbours write) or left stale (keep) is an open point: a plain save leaves it"));
                 rep.Set("disconnected_parts_unverified", std::move(un));
             }
             rep.Set("disconnected_parts", std::move(isl));
@@ -1055,6 +1096,7 @@
                 Value sp = Value::Map();
                 sp.Set("mode", Value::Str(splitOnlyKey.empty() ? splitParts : std::string("split-disconnected-parts")));
                 sp.Set("formids", Value::Str(splitIdMode));
+                sp.Set("neighbours", Value::Str(splitNeighbours));
                 Value done = Value::List();
                 for (const SplitDone& sd : splitDone) {
                     Value m = Value::Map();
@@ -1079,19 +1121,24 @@
                     Value pr = Value::List();
                     for (const auto& r : sd.portalsRemoved) {
                         Value x = Value::Map();
-                        x.Set("navmesh", Value::Str(navName(r.first)));
-                        x.Set("portals_removed", Value::Int(static_cast<int64_t>(r.second)));
+                        x.Set("navmesh", Value::Str(navName(r.nav)));
+                        x.Set("portals_removed", Value::Int(static_cast<int64_t>(r.removed)));
+                        x.Set("of_which_into_renumbered_triangles", Value::Int(static_cast<int64_t>(r.renumbered)));
                         pr.Items().push_back(std::move(x));
                     }
                     m.Set("neighbours", std::move(pr));
-                    Value rt = Value::List();
-                    for (const auto& r : sd.portalsRetargeted) {
+                    Value pl = Value::List();
+                    for (const auto& r : sd.portalsLeft) {
                         Value x = Value::Map();
-                        x.Set("navmesh", Value::Str(navName(r.first)));
-                        x.Set("portals_retargeted", Value::Int(static_cast<int64_t>(r.second)));
-                        rt.Items().push_back(std::move(x));
+                        x.Set("navmesh", Value::Str(navName(r.nav)));
+                        x.Set("stale_portals", Value::Int(static_cast<int64_t>(r.removed)));
+                        x.Set("of_which_into_renumbered_triangles", Value::Int(static_cast<int64_t>(r.renumbered)));
+                        pl.Items().push_back(std::move(x));
                     }
-                    m.Set("neighbours_retargeted", std::move(rt));
+                    m.Set("neighbours_stale_portals_left", std::move(pl));
+                    Value ds = Value::List();
+                    for (const std::string& t : sd.doorsStale) ds.Items().push_back(Value::Str(t));
+                    m.Set("doors_xndp_left", std::move(ds));
                     Value dm = Value::List();
                     for (const DoorWanted& d : sd.doorsMoved) {
                         Value x = Value::Map();

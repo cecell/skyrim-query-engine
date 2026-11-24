@@ -77,6 +77,12 @@ bool RemoveTriangles(Nav* n, const std::vector<uint32_t>& which, bool pruneVerti
             const Tri& t = w.tris[g];
             if (!t.Link(e) || t.slot[e] >= w.links.size()) continue;
             const ELink l = w.links[t.slot[e]];
+            // A kept triangle that names the same entry loses its link too: said.
+            for (size_t k = 0; k < nt; ++k) {
+                if (isGone[k]) continue;
+                for (int f = 0; f < 3; ++f)
+                    if (w.tris[k].Link(f) && w.tris[k].slot[f] == t.slot[e]) rep.keptLinksOpened.push_back({static_cast<uint32_t>(k), f});
+            }
             RemovedLink r;
             r.tri = g, r.edge = e, r.type = l.type, r.nav = l.nav, r.targetTri = l.tri;
             rep.links.push_back(r);
@@ -203,8 +209,26 @@ bool SetGeometry(Nav* n, const GeometrySpec& g, bool safeGrid, std::string* why)
     for (const NewTriangle& t : g.triangles) n->tris.push_back(ToTri(t));
     n->links = g.edgeLinks;
     n->doors = g.doorLinks;
-    navfin::BuildGrid(n, safeGrid);
-    n->cover = g.hasCover ? g.cover : navfin::CoverList(*n);
+    if (g.grid == GridMode::Build) {
+        navfin::BuildGrid(n, safeGrid);
+    } else if (g.grid == GridMode::Empty) {
+        // An empty 12 x 12 grid; its box is the cell's for an exterior navmesh, in z the vertices' range.
+        float x0 = 0, y0 = 0, x1 = 0, y1 = 0, z0 = 0, z1 = 0;
+        if (!n->verts.empty()) {
+            x0 = x1 = n->verts[0].x, y0 = y1 = n->verts[0].y, z0 = z1 = n->verts[0].z;
+            for (const V3& v : n->verts) x0 = std::min(x0, v.x), x1 = std::max(x1, v.x), y0 = std::min(y0, v.y), y1 = std::max(y1, v.y), z0 = std::min(z0, v.z), z1 = std::max(z1, v.z);
+        }
+        if (n->exterior) x0 = 4096.0f * static_cast<float>(n->gx), y0 = 4096.0f * static_cast<float>(n->gy), x1 = x0 + 4096.0f, y1 = y0 + 4096.0f;
+        n->divisor = 12;
+        n->gsx = (n->exterior ? 4096.0f : x1 - x0) / 12.0f;
+        n->gsy = (n->exterior ? 4096.0f : y1 - y0) / 12.0f;
+        n->bmin = {x0, y0, z0};
+        n->bmax = {x1, y1, z1};
+        n->cells.assign(144, {});
+    }
+    if (g.hasCover) n->cover = g.cover;
+    else if (g.grid == GridMode::Empty) n->cover.clear();
+    else n->cover = navfin::CoverList(*n);
     return true;
 }
 
@@ -272,6 +296,7 @@ bool SplitParts(const Nav& n, const navfin::PartsReport& report, std::vector<Spl
                 if (t.slot[e] == kOpen) continue;
                 t.slot[e] = t.slot[e] < part.triMap.size() && part.triMap[t.slot[e]] >= 0 ? static_cast<uint16_t>(part.triMap[t.slot[e]]) : static_cast<uint16_t>(kOpen);
             }
+            t.word |= 0x800u;  // every triangle of a navmesh the Creation Kit splits has it
             r.tris.push_back(t);
         }
         if (k == 0) {
@@ -311,27 +336,36 @@ bool SplitParts(const Nav& n, const navfin::PartsReport& report, std::vector<Spl
     return true;
 }
 
-PortalFix FixPortalsAfterSplit(Nav* other, Handle target, const std::vector<int64_t>& stayMap, bool retarget) {
+PortalFix FixPortalsAfterSplit(Nav* other, Handle target, const std::vector<int64_t>& stayMap) {
     PortalFix fix;
-    size_t i = 0;
-    while (i < other->links.size()) {
-        ELink& l = other->links[i];
-        if (l.type != 0 || l.nav != target) {
-            ++i;
-            continue;
-        }
-        if (l.tri >= stayMap.size()) {  // names no triangle of the navmesh that was split: not ours to touch
-            ++i;
-            continue;
-        }
-        const int64_t now = stayMap[l.tri];
-        if (now < 0) {
-            navfin::RemoveEdgeLink(*other, i);  // the entry that takes its place is looked at next
+    // Whether the entry is a portal into a triangle of `target` that is not at the same index in the navmesh that stays.
+    auto stale = [&](const ELink& l, bool* renumbered) {
+        if (l.type != 0 || l.nav != target || l.tri >= stayMap.size()) return false;  // a triangle past the navmesh that was split: not ours to touch
+        if (stayMap[l.tri] == static_cast<int64_t>(l.tri)) return false;
+        *renumbered = stayMap[l.tri] >= 0;
+        return true;
+    };
+    // 1. In the order of the neighbour's triangles, edges 0 to 2 (each removal moves the last entry of the table into the hole, so the order matters).
+    for (size_t ti = 0; ti < other->tris.size(); ++ti)
+        for (int e = 0; e < 3; ++e) {
+            const Tri& t = other->tris[ti];
+            if (!t.Link(e) || t.slot[e] >= other->links.size()) continue;
+            bool renum = false;
+            if (!stale(other->links[t.slot[e]], &renum)) continue;
+            navfin::RemoveEdgeLink(*other, t.slot[e]);
             ++fix.removed;
+            if (renum) ++fix.renumbered;
+        }
+    // 2. Entries no triangle edge names: table order.
+    for (size_t i = 0; i < other->links.size();) {
+        bool renum = false;
+        if (!stale(other->links[i], &renum)) {
+            ++i;
             continue;
         }
-        if (retarget && now != l.tri) l.tri = static_cast<uint16_t>(now), ++fix.retargeted;
-        ++i;
+        navfin::RemoveEdgeLink(*other, i);  // the entry that takes its place is looked at next
+        ++fix.removed;
+        if (renum) ++fix.renumbered;
     }
     return fix;
 }

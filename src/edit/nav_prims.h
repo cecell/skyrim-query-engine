@@ -7,6 +7,7 @@
 
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "edit/nav_finalize.h"
@@ -56,6 +57,7 @@ struct RemoveReport {
     size_t slotsOpened = 0;                   // neighbour slots of kept triangles that named a removed one
     size_t verticesRemoved = 0;
     bool coverChanged = false, gridChanged = false;
+    std::vector<std::pair<uint32_t, int>> keptLinksOpened;  // kept triangles (original index) and edges whose link entry was shared with a removed triangle: the link is gone from them too
 };
 
 // Takes the triangles out (a set of original indices; a duplicate or an index past the end is refused). The rest keep their order and are
@@ -81,6 +83,10 @@ bool FlipTriangle(Nav* n, size_t tri, bool full, FlipReport* report, std::string
 
 // --- set-navmesh-geometry -----------------------------------------------------------------------------------------------
 
+// What happens to the grid: build it (the Creation Kit's rule), write an empty one (divisor 12, the cell's bounds for an exterior navmesh, the used bounds for
+// an interior one: what a navmesh the Creation Kit has not saved yet looks like), or keep the one the navmesh has (set-navmesh-geometry only).
+enum class GridMode { Build, Empty, Keep };
+
 struct GeometrySpec {
     std::vector<V3> vertices;
     std::vector<NewTriangle> triangles;
@@ -88,10 +94,11 @@ struct GeometrySpec {
     std::vector<navfin::DLink> doorLinks;
     bool hasCover = false;
     std::vector<uint16_t> cover;  // triangle indices, ascending; when hasCover
+    GridMode grid = GridMode::Build;
 };
 
-// Puts the geometry into *n (vertices, triangles, edge links, door links), rebuilds the grid (navfin::BuildGrid, the Creation Kit's rule; safeGrid:
-// the superset) and, unless given, the cover list. The parts of *n that are not geometry (the key's crc, the grid position) stay. False with *why
+// Puts the geometry into *n (vertices, triangles, edge links, door links), makes the grid as g.grid says (Build: navfin::BuildGrid, the Creation Kit's rule,
+// safeGrid: the superset; Empty; Keep: the grid *n has, as it is) and the cover list: the one given, else rebuilt (Build, Keep) or empty (Empty). The parts of *n that are not geometry (the key's crc, the grid position) stay. False with *why
 // when an index is out of range (vertex, neighbour slot, edge link index of a flagged edge, door link triangle), a count is past 65535, or a given cover triangle is
 // not a triangle.
 bool SetGeometry(Nav* n, const GeometrySpec& g, bool safeGrid, std::string* why);
@@ -113,17 +120,19 @@ struct SplitPart {
     std::vector<int64_t> triMap;  // original triangle -> its index here, -1 when it is not in this part
 };
 
-// Builds the parts from the report: vertices and triangles renumbered, neighbour slots followed (a slot to a triangle of another part cannot be told what to
+// Builds the parts from the report: every triangle of every part gets flag 0x800 (the Creation Kit sets it on all triangles of a navmesh it splits), vertices and triangles renumbered, neighbour slots followed (a slot to a triangle of another part cannot be told what to
 // become: it is open), the edge links and door links of the triangles carried over (the staying navmesh keeps the order of its tables with the links of the
 // moved triangles taken out by the removal rule; a new navmesh lists its links in the order of its triangles and edges, its door links in the order the
 // original had them), the cover list and grid rebuilt for each (BuildGrid, CoverList). Handle of every Nav: the caller's.
 bool SplitParts(const Nav& n, const navfin::PartsReport& report, std::vector<SplitPart>* out, std::string* why);
 
 struct PortalFix {
-    size_t removed = 0, retargeted = 0;
+    size_t removed = 0;     // portals taken out
+    size_t renumbered = 0;  // of those, the ones into a triangle that stays in the navmesh but has another index now (the others name a triangle that moved out)
 };
-// After a split: the edge links of `other` that point at `target`. One at a triangle that is not in the navmesh that stays (stayMap[t] < 0) is removed
-// (the removal rule of navfin::RemoveEdgeLink); with retarget, one at a triangle that stays but has another index now follows it (the others are left).
-PortalFix FixPortalsAfterSplit(Nav* other, Handle target, const std::vector<int64_t>& stayMap, bool retarget);
+// After a split: the portals (type 0 edge links) of `other` into `target`. Every one whose target triangle is not at the same index in the navmesh that stays
+// (stayMap[t] != t: it moved out, or it stays under another index) is removed, as the Creation Kit does; none is retargeted. They are taken out in the order of
+// `other`'s triangles (ascending, edges 0 to 2), each with the removal rule of navfin::RemoveEdgeLink; entries no triangle edge names follow, in table order.
+PortalFix FixPortalsAfterSplit(Nav* other, Handle target, const std::vector<int64_t>& stayMap);
 
 }  // namespace skqe::edit::navprims
