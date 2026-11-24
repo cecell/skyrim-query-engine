@@ -83,6 +83,8 @@ void TestNames() {
     CHECK(skqe::StatsPath(L"C:\\x\\2026-11-23_141500_plugin.db") == L"C:\\x\\2026-11-23_141500_plugin.txt");
     CHECK(skqe::StatsPath(L"C:\\x\\a.txt") == L"C:\\x\\a.stats.txt");  // never the database itself
     CHECK(skqe::StatsPath(L"C:\\x\\a") == L"C:\\x\\a.txt");
+    // Finding 10d: the same file in another case is still the database itself.
+    CHECK(skqe::StatsPath(L"C:\\x\\a.TXT") == L"C:\\x\\a.stats.txt" && skqe::StatsPath(L"C:\\x\\A.Txt") == L"C:\\x\\A.stats.txt");
 }
 
 void TestStampSource() {
@@ -163,6 +165,23 @@ void TestSettingsFile(const fs::path& tmp) {
     CHECK(skqe::SettingsFile().size() > 8 && skqe::SettingsFile().find(L':') != std::wstring::npos);
     skqe::SetSettingsFileOverride(L"");
     CHECK(skqe::GetSetting("output.dir") == "D:\\snapshots" && !skqe::DiagnosticSetting());
+
+    // Finding 10c: numbers and booleans written by hand are read as their text.
+    {
+        const fs::path hand = tmp / "settings_hand.json";
+        std::ofstream(hand, std::ios::binary) << "{\"output.max_gb\": 20, \"diagnostic\": true, \"build.threads\": 8, \"x.f\": 0.5, \"x.off\": false, \"x.n\": null, \"x.l\": [1], \"output.dir\": \"D:\\\\s\"}";
+        skqe::SetSettingsFileOverride(hand.wstring());
+        CHECK(skqe::GetSetting("output.max_gb") == "20" && skqe::OutputMaxBytes() == 20ll * 1024 * 1024 * 1024);
+        CHECK(skqe::GetSetting("diagnostic") == "on" && skqe::DiagnosticSetting());
+        CHECK(skqe::GetSetting("build.threads") == "8" && skqe::GetSetting("x.f") == "0.5" && skqe::GetSetting("x.off") == "off");
+        CHECK(skqe::GetSetting("x.n").empty() && skqe::GetSetting("x.l").empty() && skqe::GetSetting("output.dir") == "D:\\s");
+        CHECK(skqe::AllSettings().size() == 6);
+        std::ofstream(hand, std::ios::binary) << "{\"diagnostic\": false}";
+        CHECK(!skqe::DiagnosticSetting());
+        std::ofstream(hand, std::ios::binary) << "{\"diagnostic\": \"true\"}";
+        CHECK(skqe::DiagnosticSetting());
+        skqe::SetSettingsFileOverride(L"");
+    }
 
     // Values the known keys accept.
     CHECK(skqe::ValidateSetting("diagnostic", "on").empty() && skqe::ValidateSetting("diagnostic", "off").empty());
@@ -283,9 +302,108 @@ void TestPrune(const fs::path& tmp) {
     Touch(odd / "skyrim.db", 5000);
     Touch(odd / "2026-01-01_000000_plugin.db.building", 5000);
     Touch(odd / "2026-01-02_000000_plugin.db", 10);
+    Touch(odd / "2025-12-31_000000_plugin.db", 10);
     seen.clear();
     r = skqe::PruneSnapshots(odd.wstring(), 100, "2026-01-09_000000", fake);
     CHECK(r.moved.size() == 1 && fs::exists(odd / "skyrim.db") && fs::exists(odd / "2026-01-01_000000_plugin.db.building"));
+    CHECK(!fs::exists(odd / "2025-12-31_000000_plugin.db") && fs::exists(odd / "2026-01-02_000000_plugin.db"));  // the newest set stays
+    CHECK(r.orphans.empty() && r.notPrunableBytes >= 10000);  // the fresh .building is not an orphan yet; both count as not prunable
+
+    // Finding 4a: an older --stamp (a rebuild of an old set) than the sets in the folder: the newest set is not recycled.
+    make(dir);
+    seen.clear();
+    r = skqe::PruneSnapshots(dir.wstring(), 100, "2026-01-01_000000", fake);  // the run's stamp is the oldest
+    CHECK(fs::exists(dir / "2026-01-01_000000_plugin.db") && fs::exists(dir / "2026-01-03_000000_plugin.db") && !fs::exists(dir / "2026-01-02_000000_plugin.db"));
+    CHECK(r.moved.size() == 3 && !r.warning.empty());
+
+    // Finding 4b: a non-standard --out inside the folder (and a stamp that no set has): it stays, and the newest standard set
+    // is not a candidate either.
+    make(dir);
+    seen.clear();
+    Touch(dir / "test.db", 4000);
+    skqe::PruneOptions po;
+    po.keepFile = (dir / "test.db").wstring();
+    r = skqe::PruneSnapshots(dir.wstring(), 100, "2026-02-01_000000", fake, po);
+    CHECK(fs::exists(dir / "test.db") && fs::exists(dir / "2026-01-03_000000_plugin.db") && fs::exists(dir / "2026-01-03_000000_assets.db"));
+    CHECK(!fs::exists(dir / "2026-01-01_000000_plugin.db") && !fs::exists(dir / "2026-01-02_000000_plugin.db") && r.moved.size() == 6);
+    // A standard-named keepFile protects its own set, wherever it stands (case of the path does not matter).
+    make(dir);
+    seen.clear();
+    po.keepFile = (dir / "2026-01-01_000000_plugin.db").wstring();
+    r = skqe::PruneSnapshots(dir.wstring(), 100, "2026-02-01_000000", fake, po);
+    CHECK(fs::exists(dir / "2026-01-01_000000_plugin.db") && fs::exists(dir / "2026-01-03_000000_plugin.db") && !fs::exists(dir / "2026-01-02_000000_plugin.db"));
+
+    // Finding 5: orphan temp files of a killed build. An old one (not held open) goes with its set; a fresh one stays.
+    const fs::path orph = tmp / "prune_orphan";
+    fs::remove_all(orph, ec);
+    fs::create_directories(orph);
+    auto age = [&](const fs::path& f, int hours) { fs::last_write_time(f, fs::file_time_type::clock::now() - std::chrono::hours(hours)); };
+    Touch(orph / "2026-01-01_000000_plugin.db", 1000);
+    Touch(orph / "2026-01-01_000000_plugin.db.building", 3000);   // old orphan of the oldest set
+    age(orph / "2026-01-01_000000_plugin.db.building", 2);
+    Touch(orph / "2026-01-02_000000_plugin.db.early", 2000);      // orphan alone in its stamp, old
+    age(orph / "2026-01-02_000000_plugin.db.early", 5);
+    Touch(orph / "2026-01-03_000000_plugin.db.building", 2500);   // fresh: a build may be running
+    Touch(orph / "2026-01-04_000000_plugin.db", 1000);            // the newest set
+    Touch(orph / "2026-01-05_000000_assets.db.building-journal", 700);  // old but held open below: in use
+    age(orph / "2026-01-05_000000_assets.db.building-journal", 3);
+    HANDLE held = CreateFileW((orph / "2026-01-05_000000_assets.db.building-journal").c_str(), GENERIC_READ | GENERIC_WRITE,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    CHECK(held != INVALID_HANDLE_VALUE);
+    seen.clear();
+    r = skqe::PruneSnapshots(orph.wstring(), 1, "2026-02-01_000000", fake);
+    if (held != INVALID_HANDLE_VALUE) CloseHandle(held);
+    CHECK(r.orphans.size() == 2);  // the .building (2 h) and the .early (5 h); not the fresh one, not the one in use
+    CHECK(!fs::exists(orph / "2026-01-01_000000_plugin.db") && !fs::exists(orph / "2026-01-01_000000_plugin.db.building"));
+    CHECK(!fs::exists(orph / "2026-01-02_000000_plugin.db.early"));
+    CHECK(fs::exists(orph / "2026-01-03_000000_plugin.db.building"));  // fresh: not touched
+    CHECK(fs::exists(orph / "2026-01-04_000000_plugin.db"));           // the newest standard set
+    CHECK(fs::exists(orph / "2026-01-05_000000_assets.db.building-journal"));  // held open
+    CHECK(r.moved.size() == 3 && r.notPrunableBytes == 2500 + 700);
+    // The orphan counts toward the limit, so it can make the difference: 1000 + 3000 + 1000 = 5000 over a limit of 4500.
+    const fs::path orph2 = tmp / "prune_orphan2";
+    fs::remove_all(orph2, ec);
+    fs::create_directories(orph2);
+    Touch(orph2 / "2026-01-01_000000_plugin.db", 1000);
+    Touch(orph2 / "2026-01-01_000000_plugin.db.building", 3000);
+    age(orph2 / "2026-01-01_000000_plugin.db.building", 2);
+    Touch(orph2 / "2026-01-02_000000_plugin.db", 1000);
+    r = skqe::PruneSnapshots(orph2.wstring(), 4500, "2026-02-01_000000", fake);
+    CHECK(r.moved.size() == 2 && r.setsMoved == 1 && r.folderBytesAfter == 1000 && fs::exists(orph2 / "2026-01-02_000000_plugin.db"));
+    // The set of this run is never touched, not even its orphan.
+    Touch(orph2 / "2026-01-01_000000_plugin.db.building", 3000);
+    age(orph2 / "2026-01-01_000000_plugin.db.building", 2);
+    r = skqe::PruneSnapshots(orph2.wstring(), 100, "2026-01-01_000000", fake);
+    CHECK(r.moved.empty() && fs::exists(orph2 / "2026-01-01_000000_plugin.db.building"));
+
+    // Finding 6: the pieces of RecycleToBin's checks, with plain values.
+    const uint64_t GB = 1000ull * 1000 * 1000;
+    CHECK(skqe::DefaultRecycleCapacity(0) == 0);
+    CHECK(skqe::DefaultRecycleCapacity(20 * GB) == 2 * GB);                       // 10% below 40 GB
+    CHECK(skqe::DefaultRecycleCapacity(40 * GB) == 4 * GB);
+    CHECK(skqe::DefaultRecycleCapacity(100 * GB) == 4 * GB + 3 * GB);             // 10% of 40 + 5% of 60
+    CHECK(skqe::DefaultRecycleCapacity(100 * GB) < 100 * GB / 10);                // below the old 10% assumption (the review's case)
+    CHECK(skqe::DefaultRecycleCapacity(1000 * GB) == 4 * GB + 48 * GB);
+    CHECK(!skqe::RecycleBlockedByPolicy(-1, -1) && !skqe::RecycleBlockedByPolicy(0, 0) && !skqe::RecycleBlockedByPolicy(0, -1));
+    CHECK(skqe::RecycleBlockedByPolicy(1, -1) && skqe::RecycleBlockedByPolicy(-1, 1) && skqe::RecycleBlockedByPolicy(0, 1) &&
+          skqe::RecycleBlockedByPolicy(1, 0));
+    CHECK(!skqe::PathTooLongForBin(std::wstring(L"C:\\") + std::wstring(100, L'a')));
+    CHECK(skqe::PathTooLongForBin(std::wstring(L"C:\\") + std::wstring(260, L'a')) && skqe::PathTooLongForBin(std::wstring(MAX_PATH, L'a')));
+    {   // a real file under a long folder name: refused with a message, never touched
+        fs::path deep = tmp / "prune_long";
+        for (int i = 0; i < 6; ++i) deep /= std::string(60, static_cast<char>('a' + i));
+        std::error_code e3;
+        fs::create_directories(deep, e3);
+        if (!e3) {
+            const fs::path f = deep / "x.db";
+            const std::wstring ext = L"\\\\?\\" + f.wstring();
+            std::ofstream(ext, std::ios::binary) << "x";
+            std::string w2;
+            CHECK(!skqe::RecycleToBin(f.wstring(), &w2) && w2.find("longer") != std::string::npos);
+            CHECK(fs::exists(ext));
+            fs::remove_all(L"\\\\?\\" + (tmp / "prune_long").wstring(), e3);
+        }
+    }
 
     // The real recycle function refuses what it cannot judge, before touching anything.
     std::string why;
@@ -411,6 +529,8 @@ void TestStatsText(const fs::path& tmp) {
     pr.folderBytesBefore = 2 << 30;
     pr.folderBytesAfter = 1 << 29;
     pr.moved = {L"C:\\o\\2026-01-01_000000_plugin.db", L"C:\\o\\2026-01-01_000000_plugin.txt"};
+    pr.notPrunableBytes = 3 << 20;
+    pr.orphans = {L"C:\\o\\2026-01-01_000000_plugin.db.building"};
     in.pruned = &pr;
     std::string text;
     CHECK(skqe::BuildStatsText(in, &text, &err));
@@ -421,6 +541,7 @@ void TestStatsText(const fs::path& tmp) {
     CHECK(Has(text, "warnings: 1") && !Has(text, "something") && !Has(text, "detail line"));
     CHECK(Has(text, "# comments\nfirst\nsecond\n"));
     CHECK(Has(text, "moved to the Recycle Bin: 2026-01-01_000000_plugin.db\n") && Has(text, "moved to the Recycle Bin: 2026-01-01_000000_plugin.txt\n"));
+    CHECK(Has(text, "not prunable: 3.0 MB") && Has(text, "orphan temp file of an interrupted build: 2026-01-01_000000_plugin.db.building\n"));
     in.comments.clear();
     in.pruned = nullptr;
     CHECK(skqe::BuildStatsText(in, &text, &err) && Has(text, "# comments\nnone\n") && !Has(text, "Recycle Bin"));
@@ -429,6 +550,16 @@ void TestStatsText(const fs::path& tmp) {
     CHECK(skqe::WriteStatsFile(in, &written, &err) && written == (t.root / "x.txt").wstring() && fs::exists(written));
     in.db = (t.root / "missing.db").wstring();
     CHECK(!skqe::BuildStatsText(in, &text, &err) && !err.empty());
+
+    {   // Finding 10d: a database named x.TXT: the stats text goes to x.stats.txt, never over the database
+        const fs::path up = t.root / "casey.TXT";
+        std::error_code ce;
+        fs::copy_file(fs::path(o.out), up, fs::copy_options::overwrite_existing, ce);
+        in.db = up.wstring();
+        const auto before = fs::file_size(up);
+        CHECK(skqe::WriteStatsFile(in, &written, &err) && written == (t.root / "casey.stats.txt").wstring());
+        CHECK(fs::file_size(up) == before && ReadAll(up) != ReadAll(written));
+    }
 }
 
 // ---------------------------------------------------------------- the command line (skqe.exe next to the tests)

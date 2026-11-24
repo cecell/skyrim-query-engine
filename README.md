@@ -331,10 +331,14 @@ their own file. Progress lines still print to stderr as always; there is no othe
 
 `output.max_gb` limits the size of the `output.dir` folder. After a build, when the folder (all its files) is over the
 limit, the oldest snapshot *sets* are moved to the Recycle Bin until it fits. A set is every file sharing a stamp:
-the plugin database, the assets database and their `.txt` files. The set just written is never removed, and only
-files with a standard name are ever candidates. Removal is the shell's undoable delete, never a permanent one: a file
+the plugin database, the assets database and their `.txt` files. The set just written and the newest set in the
+folder are never removed, and only files with a standard name are ever candidates (plus the `<stamp>_*.db.building` /
+`.early` temp files an interrupted build left, once they are over an hour old and not in use: they go with their
+set, and are listed on stderr and in the stats file, which also says how many bytes of the folder skqe never removes:
+other names, subfolders, young temp files). Removal is the shell's undoable delete, never a permanent one: a file
 the Recycle Bin cannot take (no bin on that drive, the bin set to delete at once, or a file bigger than the bin's
-size limit, which Windows would delete for good) is left alone, a warning is printed and the pruning stops. What was
+size limit, which Windows would delete for good; also the `NoRecycleFiles` policy, and a path over about 250
+characters) is left alone, a warning is printed and the pruning stops. What was
 moved is reported on stderr and in the stats file.
 
 ### Settings: `skqe settings` and `--settings`
@@ -347,7 +351,11 @@ skqe settings unset <key>
 skqe <any command> --settings <file>   use that settings file instead of the default
 ```
 
-The default file is `%LOCALAPPDATA%\skqe\settings.json` (`SKQE_SETTINGS_DIR`: another folder). A flag on the command
+The default file is `%LOCALAPPDATA%\skqe\settings.json` (`SKQE_SETTINGS_DIR`: another folder). A number or
+`true` / `false` written by hand is read as its text (`20` as `"20"`, `true` as `on`).
+`--settings` and `SKQE_SETTINGS_DIR` move the settings file only: the dbq state (question history, the databases
+`skqe db use` remembers, `build.log`) is in `%LOCALAPPDATA%\skqe\dbq` or in the folder `SKQE_DBQ_STATE` names, and
+`skqe db build --in local` writes to `%LOCALAPPDATA%\skqe\db`. A flag on the command
 line always beats a key; a key beats the built-in default.
 
 | key | meaning |

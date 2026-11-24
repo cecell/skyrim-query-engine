@@ -61,18 +61,36 @@ using RecycleFn = std::function<bool(const std::wstring& path, std::string* why)
 // a file for good.
 bool RecycleToBin(const std::wstring& path, std::string* why);
 
+// The pieces of RecycleToBin's checks, callable with plain values (tests):
+// Windows' default Recycle Bin size for a volume without a MaxCapacity value: 10% of the first 40 GB plus 5% of the rest
+// (computed a little small on purpose).
+uint64_t DefaultRecycleCapacity(uint64_t volumeBytes);
+// The NoRecycleFiles policy in HKCU / HKLM (the values read, -1 = not present): true when either is set (nonzero).
+bool RecycleBlockedByPolicy(int64_t userValue, int64_t machineValue);
+// Paths the shell's delete cannot recycle (about MAX_PATH): refused, never offered.
+bool PathTooLongForBin(const std::wstring& fullPath);
+
 struct PruneResult {
     std::vector<std::wstring> moved;  // the files sent to the Recycle Bin, oldest set first
     std::string warning;              // why pruning stopped early ("" when it did not)
     int64_t folderBytesBefore = 0, folderBytesAfter = 0, limitBytes = 0;
     int setsMoved = 0;
+    int64_t notPrunableBytes = 0;       // bytes in the folder skqe never removes (other names, subfolders, fresh or in-use temp files)
+    std::vector<std::wstring> orphans;  // <stamp>_*.db.building / .early files older than an hour and not in use (pruned with their set)
+};
+
+struct PruneOptions {
+    std::wstring keepFile;               // the file just written, whatever its name: never moved (nor its stamp's set when standard)
+    int64_t orphanMinAgeSeconds = 3600;  // a .building / .early temp file is an orphan when this old (and not held open)
 };
 
 // When the folder (all files in it, subfolders too) is over `limitBytes`: moves the oldest sets to the Recycle Bin
-// until it fits or only `keepStamp`'s set is left. Only files with a standard snapshot name are ever moved; the
-// set of `keepStamp` never is. A file that cannot go stops the pruning with a warning (nothing is deleted).
+// until it fits or only the protected sets are left: `keepStamp`'s, the one of opt.keepFile, and the newest set in the
+// folder. Only files with a standard snapshot name (and orphan <standard name>.building / .early temp files of an
+// interrupted build, see PruneOptions) are ever moved; opt.keepFile never is. A file that cannot go stops the pruning with a warning (nothing is deleted).
 // limitBytes <= 0: no limit, nothing happens.
-PruneResult PruneSnapshots(const std::wstring& dir, int64_t limitBytes, const std::string& keepStamp, const RecycleFn& recycle);
+PruneResult PruneSnapshots(const std::wstring& dir, int64_t limitBytes, const std::string& keepStamp, const RecycleFn& recycle,
+                           const PruneOptions& opt = {});
 
 // ---------------------------------------------------------------- the stats file
 

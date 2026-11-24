@@ -5,6 +5,8 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
+#include <cstring>
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
@@ -165,11 +167,26 @@ bool ResolveOutPath(const std::wstring& out, const std::wstring& outputDir, cons
     return true;
 }
 
+namespace {
+
+// Whether two paths name the same file as far as text goes: full paths, compared without regard to case.
+bool SamePathText(const std::wstring& a, const std::wstring& b) {
+    std::error_code ec;
+    const std::wstring fa = fs::absolute(fs::path(a), ec).lexically_normal().wstring();
+    const std::wstring fb = fs::absolute(fs::path(b), ec).lexically_normal().wstring();
+    return CompareStringOrdinal(fa.c_str(), static_cast<int>(fa.size()), fb.c_str(), static_cast<int>(fb.size()), TRUE) == CSTR_EQUAL;
+}
+
+}  // namespace
+
 std::wstring StatsPath(const std::wstring& db) {
     fs::path p(db);
     fs::path t = p;
     t.replace_extension(L".txt");
-    if (t == p) t = fs::path(p.wstring().substr(0, p.wstring().size() - 4) + L".stats.txt");
+    if (SamePathText(t.wstring(), p.wstring())) {  // x.txt or x.TXT: never the database itself
+        t = p;
+        t.replace_extension(L".stats.txt");
+    }
     return t.wstring();
 }
 
@@ -189,13 +206,47 @@ bool ReadDword(HKEY root, const std::wstring& key, const wchar_t* name, DWORD* v
 
 }  // namespace
 
+uint64_t DefaultRecycleCapacity(uint64_t volumeBytes) {
+    // Windows' default bin size when the volume has no MaxCapacity value: 10% of the first 40 GB of the volume plus 5% of
+    // the rest. Decimal GB here, which is a little smaller than 40 GiB: wrong on the small side is the safe side.
+    const uint64_t first = 40ull * 1000 * 1000 * 1000;
+    if (volumeBytes <= first) return volumeBytes / 10;
+    return first / 10 + (volumeBytes - first) / 20;
+}
+
+bool RecycleBlockedByPolicy(int64_t userValue, int64_t machineValue) {
+    // Explorer's NoRecycleFiles policy: files are deleted at once. Not present = -1; any value other than 0 counts as set.
+    return (userValue != -1 && userValue != 0) || (machineValue != -1 && machineValue != 0);
+}
+
+bool PathTooLongForBin(const std::wstring& fullPath) {
+    // The shell's delete (and the bin) work with paths shorter than MAX_PATH; a longer one is deleted for good or
+    // refused, depending on the Windows version, so it is never offered. A little margin for the bin's own names.
+    return fullPath.size() >= MAX_PATH - 12;
+}
+
 bool RecycleToBin(const std::wstring& path, std::string* why) {
     std::error_code ec;
     const fs::path full = fs::absolute(path, ec);
+    if (PathTooLongForBin(full.wstring())) {
+        *why = "its path is longer than the " + std::to_string(MAX_PATH - 12) +
+               " characters the shell's Recycle Bin delete handles (Windows would delete it for good); move it by hand";
+        return false;
+    }
     const int64_t size = static_cast<int64_t>(fs::file_size(full, ec));
     if (ec) {
         *why = "cannot read the size of " + Utf8(path);
         return false;
+    }
+    {
+        const wchar_t* pol = L"Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer";
+        DWORD u = 0, m = 0;
+        const int64_t uv = ReadDword(HKEY_CURRENT_USER, pol, L"NoRecycleFiles", &u) ? static_cast<int64_t>(u) : -1;
+        const int64_t mv = ReadDword(HKEY_LOCAL_MACHINE, pol, L"NoRecycleFiles", &m) ? static_cast<int64_t>(m) : -1;
+        if (RecycleBlockedByPolicy(uv, mv)) {
+            *why = "the NoRecycleFiles policy is set: Windows deletes files at once instead of using the Recycle Bin";
+            return false;
+        }
     }
     wchar_t root[MAX_PATH] = {};
     if (!GetVolumePathNameW(full.c_str(), root, MAX_PATH)) {
@@ -206,7 +257,7 @@ bool RecycleToBin(const std::wstring& path, std::string* why) {
         *why = "its drive has no Recycle Bin";
         return false;
     }
-    // The bin's limit on this volume (Explorer's Recycle Bin properties; default 10% of the volume).
+    // The bin's limit on this volume (Explorer's Recycle Bin properties; Windows' default when the volume has none).
     wchar_t guid[MAX_PATH] = {};
     std::wstring key = L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\BitBucket";
     DWORD nuke = 0, maxMb = 0;
@@ -231,7 +282,7 @@ bool RecycleToBin(const std::wstring& path, std::string* why) {
         *why = "cannot read the size of its drive";
         return false;
     }
-    const uint64_t limit = haveMax ? static_cast<uint64_t>(maxMb) * 1024 * 1024 : total.QuadPart / 10;
+    const uint64_t limit = haveMax ? static_cast<uint64_t>(maxMb) * 1024 * 1024 : DefaultRecycleCapacity(total.QuadPart);
     if (static_cast<uint64_t>(size) > limit) {
         *why = "it is bigger than the Recycle Bin allows (" + Human(size) + " > " + Human(static_cast<int64_t>(limit)) + ")";
         return false;
@@ -258,36 +309,94 @@ bool RecycleToBin(const std::wstring& path, std::string* why) {
     return true;
 }
 
-PruneResult PruneSnapshots(const std::wstring& dir, int64_t limitBytes, const std::string& keepStamp, const RecycleFn& recycle) {
+namespace {
+
+// "<standard db name>.building" / ".early" (and SQLite's -journal / -wal / -shm beside them): what an interrupted build leaves.
+bool ParseOrphanName(const std::wstring& fileName, ParsedName* out) {
+    std::string n = Utf8(fileName);
+    for (const char* tail : {"-journal", "-wal", "-shm"}) {
+        const size_t t = std::strlen(tail);
+        if (n.size() > t && n.compare(n.size() - t, t, tail) == 0) {
+            n.resize(n.size() - t);
+            break;
+        }
+    }
+    for (const char* ext : {".building", ".early"}) {
+        const size_t e = std::strlen(ext);
+        if (n.size() > e && n.compare(n.size() - e, e, ext) == 0) {
+            ParsedName pn;
+            if (!ParseSnapshotName(Widen(n.substr(0, n.size() - e)), &pn) || pn.ext != "db") return false;
+            if (out) *out = pn;
+            return true;
+        }
+    }
+    return false;
+}
+
+// Old enough (mtime) and not held open by a running build (an exclusive write open succeeds).
+bool OrphanIsStale(const fs::path& p, int64_t minAgeSeconds) {
+    std::error_code ec;
+    const auto mt = fs::last_write_time(p, ec);
+    if (ec) return false;
+    const auto age = std::chrono::duration_cast<std::chrono::seconds>(fs::file_time_type::clock::now() - mt).count();
+    if (age < minAgeSeconds) return false;
+    HANDLE h = CreateFileW(p.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;  // in use (or not ours to touch): leave it
+    CloseHandle(h);
+    return true;
+}
+
+bool SamePath(const std::wstring& a, const std::wstring& b) { return !a.empty() && !b.empty() && SamePathText(a, b); }
+
+}  // namespace
+
+PruneResult PruneSnapshots(const std::wstring& dir, int64_t limitBytes, const std::string& keepStamp, const RecycleFn& recycle,
+                           const PruneOptions& opt) {
     PruneResult r;
     r.limitBytes = limitBytes;
     if (limitBytes <= 0) return r;
     std::error_code ec;
-    int64_t total = 0;
+    int64_t total = 0, inSets = 0;
     struct Item {
         std::wstring path;
         int64_t size = 0;
     };
     std::map<std::string, std::vector<Item>> sets;  // stamp -> files (a std::map sorts the stamps: oldest first)
+    std::string newest;                              // the newest stamp with a real snapshot file (an orphan alone does not count)
     for (fs::recursive_directory_iterator it(dir, fs::directory_options::skip_permission_denied, ec), end; !ec && it != end; it.increment(ec)) {
         std::error_code e2;
         if (!it->is_regular_file(e2)) continue;
         const int64_t size = static_cast<int64_t>(it->file_size(e2));
         if (e2) continue;
         total += size;
+        if (it.depth() != 0) continue;
         ParsedName pn;
-        if (it.depth() == 0 && ParseSnapshotName(it->path().filename().wstring(), &pn))
+        if (ParseSnapshotName(it->path().filename().wstring(), &pn)) {
             sets[pn.stamp].push_back({it->path().wstring(), size});
+            inSets += size;
+            if (pn.stamp > newest) newest = pn.stamp;
+        } else if (ParseOrphanName(it->path().filename().wstring(), &pn) && !SamePath(it->path().wstring(), opt.keepFile) &&
+                   OrphanIsStale(it->path(), opt.orphanMinAgeSeconds)) {
+            sets[pn.stamp].push_back({it->path().wstring(), size});
+            inSets += size;
+            r.orphans.push_back(it->path().wstring());
+        }
     }
     r.folderBytesBefore = total;
     r.folderBytesAfter = total;
+    r.notPrunableBytes = total - inSets;
     if (total <= limitBytes) return r;
+    // Never touched: this run's set, the set of the file just written, and the newest set in the folder.
+    std::set<std::string> keep = {keepStamp, newest};
+    ParsedName kp;
+    if (!opt.keepFile.empty() && ParseSnapshotName(fs::path(opt.keepFile).filename().wstring(), &kp)) keep.insert(kp.stamp);
     for (auto& [stamp, files] : sets) {
         if (r.folderBytesAfter <= limitBytes) break;
-        if (stamp == keepStamp) continue;
+        if (keep.count(stamp)) continue;
         std::sort(files.begin(), files.end(), [](const Item& a, const Item& b) { return a.path < b.path; });
         bool any = false;
         for (const Item& f : files) {
+            if (SamePath(f.path, opt.keepFile)) continue;
             std::string why;
             if (!recycle(f.path, &why)) {
                 r.warning = "cannot move " + Utf8(fs::path(f.path).filename().wstring()) + " to the Recycle Bin: " + why +
@@ -300,8 +409,10 @@ PruneResult PruneSnapshots(const std::wstring& dir, int64_t limitBytes, const st
         }
         if (any) ++r.setsMoved;
     }
-    if (r.folderBytesAfter > limitBytes)
-        r.warning = "the folder is still over its limit: only the set just written is left to remove, and it is never removed";
+    if (r.folderBytesAfter > limitBytes) {
+        r.warning = "the folder is still over its limit: only the newest set and the set just written are left to remove, and they are never removed";
+        if (r.notPrunableBytes > 0) r.warning += " (" + Human(r.notPrunableBytes) + " of the folder is files and folders skqe never removes)";
+    }
     return r;
 }
 
@@ -431,6 +542,9 @@ bool BuildStatsText(const StatsInput& in, std::string* text, std::string* error)
         line("# output folder");
         line("limit: " + Human(in.pruned->limitBytes) + ", before: " + Human(in.pruned->folderBytesBefore) + ", after: " +
              Human(in.pruned->folderBytesAfter));
+        line("not prunable: " + Human(in.pruned->notPrunableBytes) +
+             " (files and folders skqe never removes: other names, subfolders, temp files of a build in progress or under an hour old)");
+        for (const auto& o : in.pruned->orphans) line("orphan temp file of an interrupted build: " + Utf8(fs::path(o).filename().wstring()));
         if (in.pruned->moved.empty()) line("moved to the Recycle Bin: none");
         for (const auto& m : in.pruned->moved) line("moved to the Recycle Bin: " + Utf8(fs::path(m).filename().wstring()));
         if (!in.pruned->warning.empty()) line("warning: " + in.pruned->warning);
@@ -447,6 +561,10 @@ bool WriteStatsFile(const StatsInput& in, std::wstring* written, std::string* er
     std::string text;
     if (!BuildStatsText(in, &text, error)) return false;
     const std::wstring path = StatsPath(in.db);
+    if (SamePathText(path, in.db)) {
+        *error = "the stats file would be the database itself: " + Utf8(path);
+        return false;
+    }
     FILE* f = nullptr;
     if (_wfopen_s(&f, path.c_str(), L"wb") != 0 || !f) {
         *error = "cannot write " + Utf8(path);

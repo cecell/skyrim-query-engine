@@ -40,6 +40,19 @@ std::wstring DefaultDir() {
     return dir;
 }
 
+// A value's text for the readers: a string as is; a number as its decimal text; a boolean as on / off (what the
+// diagnostic key reads). False for null, lists and maps (ignored).
+bool ScalarText(const Value& v, std::string* out) {
+    char b[64];
+    switch (v.kind()) {
+        case Value::Kind::String: *out = v.AsString(); return true;
+        case Value::Kind::Int: snprintf(b, sizeof(b), "%lld", static_cast<long long>(v.AsInt())); *out = b; return true;
+        case Value::Kind::Float: snprintf(b, sizeof(b), "%.15g", v.AsFloat()); *out = b; return true;
+        case Value::Kind::Bool: *out = v.AsBool() ? "on" : "off"; return true;
+        default: return false;
+    }
+}
+
 // The settings file; the caller holds g_lock.
 std::wstring FilePath() { return g_override.empty() ? DefaultDir() + L"\\settings.json" : g_override; }
 
@@ -89,7 +102,8 @@ std::string GetSetting(const std::string& key) {
     std::lock_guard<std::mutex> g(g_lock);
     Value v = Load();
     const Value* x = v.Find(key);
-    return x && x->kind() == Value::Kind::String ? x->AsString() : std::string();
+    std::string text;
+    return x && ScalarText(*x, &text) ? text : std::string();
 }
 
 bool SetSetting(const std::string& key, const std::string& value, std::string* error) {
@@ -124,8 +138,10 @@ std::vector<std::pair<std::string, std::string>> AllSettings() {
     std::lock_guard<std::mutex> g(g_lock);
     std::vector<std::pair<std::string, std::string>> out;
     Value v = Load();
-    for (const auto& kv : v.Members())
-        if (kv.second.kind() == Value::Kind::String) out.emplace_back(kv.first, kv.second.AsString());
+    for (const auto& kv : v.Members()) {
+        std::string text;
+        if (ScalarText(kv.second, &text)) out.emplace_back(kv.first, text);
+    }
     return out;
 }
 
@@ -173,6 +189,9 @@ long long OutputMaxBytes() {
     return static_cast<long long>(d * 1024.0 * 1024.0 * 1024.0);
 }
 
-bool DiagnosticSetting() { return GetSetting("diagnostic") == "on"; }
+bool DiagnosticSetting() {
+    const std::string v = GetSetting("diagnostic");
+    return v == "on" || v == "true";  // a JSON true reads as "on"; "true" typed as text is accepted too
+}
 
 }  // namespace skqe

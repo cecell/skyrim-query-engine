@@ -396,7 +396,14 @@ const char kHelpSettings[] = R"HELP(skqe settings [list] | get <key> | set <key>
 skqe's settings live in %LOCALAPPDATA%\skqe\settings.json (the folder
 SKQE_SETTINGS_DIR instead, when that variable is set). The global option
 --settings <file>, accepted by every command, makes skqe read and write that
-file instead.
+file instead. Numbers and true / false written by hand in the file are read
+too (20 as "20", true as "on").
+
+Only the settings file moves with --settings / SKQE_SETTINGS_DIR. The dbq
+state (history.jsonl, state.json = the databases `skqe db use` remembers,
+taught.json, build.log) is in %LOCALAPPDATA%\skqe\dbq, or in the folder
+SKQE_DBQ_STATE names; `skqe db build --in local` puts databases in
+%LOCALAPPDATA%\skqe\db. Neither variable nor --settings changes the other's.
 
   skqe settings                 every key with its value and what it means
   skqe settings get <key>       the value (exit code 1 when not set)
@@ -927,8 +934,12 @@ STANDARD NAMES, ONE STAMP, STATS FILE (shared by build-db and build-assets)
   --comment <text>         a line for the stats file's comments (repeatable).
   After a build, when output.max_gb is set and the output.dir folder is over it,
   the oldest snapshot sets (all files of one stamp) go to the Recycle Bin until it
-  fits. The set just written, and any file without a standard name, stay. A file the
-  Recycle Bin cannot take is never deleted: a warning, and the pruning stops.
+  fits. The set just written, the newest set in the folder and any file without a
+  standard name stay. A <stamp>_*.db.building / .early file an interrupted build
+  left (over an hour old, not in use) goes with its set; it is listed on stderr
+  and in the stats file. A file the Recycle Bin cannot take (no bin on the drive,
+  NoRecycleFiles policy, a path over about 250 characters, a file over the bin's
+  size) is never deleted: a warning, and the pruning stops.
   Settings (skqe help settings) supply --data, --load-order, --threads and the output
   folder; a flag on the command line always wins.
 
@@ -1272,8 +1283,12 @@ STANDARD NAMES, ONE STAMP, STATS FILE (shared by build-db and build-assets)
   --comment <text>         a line for the stats file's comments (repeatable).
   After a build, when output.max_gb is set and the output.dir folder is over it,
   the oldest snapshot sets (all files of one stamp) go to the Recycle Bin until it
-  fits. The set just written, and any file without a standard name, stay. A file the
-  Recycle Bin cannot take is never deleted: a warning, and the pruning stops.
+  fits. The set just written, the newest set in the folder and any file without a
+  standard name stay. A <stamp>_*.db.building / .early file an interrupted build
+  left (over an hour old, not in use) goes with its set; it is listed on stderr
+  and in the stats file. A file the Recycle Bin cannot take (no bin on the drive,
+  NoRecycleFiles policy, a path over about 250 characters, a file over the bin's
+  size) is never deleted: a warning, and the pruning stops.
   Settings (skqe help settings) supply --data, --load-order, --threads and the output
   folder; a flag on the command line always wins.
   --out may also be a folder, or omitted (output.dir): see STANDARD NAMES.
@@ -1766,7 +1781,12 @@ void FinishSnapshot(const char* cmd, const SnapshotRun& run, const SnapshotFlags
     const std::wstring dir = WidenUtf8(GetSetting("output.dir"));
     std::error_code ec;
     if (limit > 0 && !dir.empty() && std::filesystem::equivalent(std::filesystem::path(db).parent_path(), dir, ec)) {
-        pruned = PruneSnapshots(dir, limit, run.stamp, RecycleToBin);
+        PruneOptions po;
+        po.keepFile = db;
+        pruned = PruneSnapshots(dir, limit, run.stamp, RecycleToBin, po);
+        for (const auto& o : pruned.orphans)
+            fprintf(stderr, "%s: found %s, left by an interrupted build; it goes with its set when the folder is over its limit\n", cmd,
+                    Utf8(std::filesystem::path(o).filename().wstring()).c_str());
         for (const auto& m : pruned.moved)
             fprintf(stderr, "%s: moved to the Recycle Bin: %s\n", cmd, Utf8(std::filesystem::path(m).filename().wstring()).c_str());
         if (!pruned.warning.empty()) fprintf(stderr, "%s: warning: %s\n", cmd, pruned.warning.c_str());
