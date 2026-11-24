@@ -14,6 +14,9 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <functional>
+#include <iterator>
+#include <stdexcept>
 #include <map>
 #include <mutex>
 #include <set>
@@ -216,6 +219,22 @@ struct CopyInfo {
     const Record* rec = nullptr;
 };
 
+// A field is a list when some source holds it more than once, or once as an array of FormIDs or of structures. A lone tuple of mixed
+// values (an inventory entry [item, count]) is one value, unless the subrecord repeats (the caller says so).
+bool IsListLikeValues(const std::vector<std::vector<Value>>& vals) {
+    for (const auto& v : vals) {
+        if (v.size() > 1) return true;
+        if (v.size() != 1 || v[0].kind() != Value::Kind::List || NumericList(v[0])) continue;
+        bool maps = true, ids = true;
+        for (const auto& i : v[0].Items()) {
+            maps = maps && i.kind() == Value::Kind::Map;
+            ids = ids && i.IsString() && IsFormIdStr(i.AsString());
+        }
+        if (maps || ids) return true;  // (an empty array is both)
+    }
+    return false;
+}
+
 bool IsOwn(const std::string& cls) {
     return cls == "new_value" || cls == "added" || cls == "removed" || cls == "new_entries" || cls == "removed_entries" || cls == "merged_plus_new" ||
            cls == "reordered";
@@ -236,8 +255,11 @@ size_t EntryCount(const SigMap& m, const std::string& sig) {
 // Judges the fields of one record: the patch's SigMap and each copy's. Copies are in load order; the patch is the last map.
 class RecordJudge {
 public:
-    RecordJudge(const Options& opt, const std::vector<CopyInfo>& copies, const std::vector<const SigMap*>& maps, int vanilla, int defining, int base)
-        : opt_(opt), copies_(copies), maps_(maps), n_(static_cast<int>(copies.size())), V_(vanilla), D_(defining), B_(base) {}
+    // `multi` says whether a subrecord repeats (the catalog's word); `order` gives the patch record's subrecords in file order.
+    RecordJudge(const Options& opt, const std::vector<CopyInfo>& copies, const std::vector<const SigMap*>& maps, int vanilla, int defining, int base,
+                std::function<bool(const std::string&)> multi, std::function<const std::vector<std::string>&()> order)
+        : opt_(opt), copies_(copies), maps_(maps), n_(static_cast<int>(copies.size())), V_(vanilla), D_(defining), B_(base), multi_(std::move(multi)),
+          order_(std::move(order)) {}
 
     // False when the patch and every copy agree on the field (nothing was decided: no row).
     bool Judge(const std::string& path, bool multi, FieldRow* out) const {
@@ -274,13 +296,14 @@ public:
         FieldRow row;
         row.field = path;
         {
+            // Only the copies from the base on are edits; the ones before it (a Bethesda copy a later Bethesda copy replaced) are history.
             std::set<int> d;
-            for (int i = 0; i < n; ++i) d.insert(g[i]);
+            for (int i = B_; i < n; ++i) d.insert(g[i]);
             row.nDistinct = static_cast<int>(d.size());
             row.conflict = d.size() > 1;
         }
         // Contested: a copy other than the winner changed the field from the base and the winner does not hold its value.
-        for (int i = 0; i < n - 1; ++i)
+        for (int i = B_ + 1; i < n - 1; ++i)
             if (g[i] != g[B_] && g[i] != g[W]) row.contested = true;
 
         auto fillValues = [&]() {
@@ -393,36 +416,41 @@ private:
             if (v.size() != 1 || v[0].kind() != Value::Kind::Int) return false;
         return true;
     }
-    static bool IsListLike(const std::vector<std::vector<Value>>& vals) {
-        bool any = false;
-        for (const auto& v : vals) {
-            if (v.size() > 1) return true;
-            if (v.size() == 1 && v[0].kind() == Value::Kind::List && !NumericList(v[0])) any = true;
-        }
-        return any;
-    }
+    static bool IsListLike(const std::vector<std::vector<Value>>& vals) { return IsListLikeValues(vals); }
 
-    // A number that is the length of a list in the same record: the known count subrecords, and any whole-subrecord number that equals
-    // the entry count of one other subrecord in the patch and in every copy (the count varying between them).
+    // A number that is the length of a list in the same record: the known count subrecords, or a whole-subrecord number that is the entry
+    // count of the list that follows it in the record (a repeated subrecord, or an array of FormIDs, with two or more entries in some copy)
+    // in the patch and in every copy, the count varying between them. An optional single value that happens to be 0 or 1 is no count.
     bool IsCountOfList(const std::string& path, const std::vector<std::vector<Value>>& vals) const {
         if (path.size() != 4 || !AllSingleInt(vals)) return false;
         if (KnownCountSig(path)) return true;
-        std::set<std::string> sigs;
-        for (const auto& m : maps_)
-            for (const auto& e : *m)
-                if (e.first != path && e.first[0] != '<') sigs.insert(e.first);
-        for (const auto& sig : sigs) {
-            bool all = true, varies = false;
-            size_t first = 0;
-            for (size_t s = 0; s < maps_.size() && all; ++s) {
-                const size_t c = EntryCount(*maps_[s], sig);
-                all = static_cast<int64_t>(c) == vals[s][0].AsInt();
-                if (s == 0) first = c;
-                else if (c != first) varies = true;
+        const std::vector<std::string>& order = order_();
+        size_t at = 0;
+        while (at < order.size() && order[at] != path) ++at;
+        if (at + 1 >= order.size()) return false;
+        const std::string& list = order[at + 1];
+        if (list[0] == '<') return false;
+        bool shape = multi_(list);
+        size_t most = 0;
+        for (const SigMap* m : maps_) {
+            most = std::max(most, EntryCount(*m, list));
+            auto it = m->find(list);
+            if (!shape && it != m->end() && it->second.size() == 1 && it->second[0].kind() == Value::Kind::List && !it->second[0].Items().empty()) {
+                bool ids = true;
+                for (const auto& i : it->second[0].Items()) ids = ids && i.IsString() && IsFormIdStr(i.AsString());
+                shape = ids;
             }
-            if (all && varies) return true;
         }
-        return false;
+        if (!shape || most < 2) return false;
+        bool varies = false;
+        size_t first = 0;
+        for (size_t s = 0; s < maps_.size(); ++s) {
+            const size_t c = EntryCount(*maps_[s], list);
+            if (static_cast<int64_t>(c) != vals[s][0].AsInt()) return false;
+            if (s == 0) first = c;
+            else if (c != first) varies = true;
+        }
+        return varies;
     }
 
     // The multiset a merge of the copies after the base copy gives: base entries minus those a copy removed, plus those a copy added.
@@ -579,6 +607,24 @@ private:
                         if (e.first != "base" && e.first != "new" && e.first != "removed") srcs->push_back(e.first);
                 return d;
             };
+            // Two or more copies after the base changed the list and P is what a merge of them gives (with or without entries nobody has):
+            // a merge, even when one copy happens to hold all of P's entries.
+            {
+                int changers = 0;
+                std::set<std::string> changing;
+                for (int i = bi + 1; i < n; ++i)
+                    if (ent[i].count != B.count) ++changers, changing.insert(name(i));
+                if (changers >= 2) {
+                    const Counts merged = ExpectedMerge(ent);
+                    if ((nNew == 0 && merged == EP.count) || (nNew > 0 && merged == comp)) {
+                        std::vector<std::string> srcs;
+                        Value d = detail(&srcs);
+                        changing.insert(srcs.begin(), srcs.end());
+                        finish(nNew == 0 ? "merged_union" : "merged_plus_new", {changing.begin(), changing.end()}, &d);
+                        return;
+                    }
+                }
+            }
             if (!holders.empty()) {
                 if (nNew == 0) {
                     bool sameSet = false;
@@ -654,6 +700,8 @@ private:
     const std::vector<CopyInfo>& copies_;
     const std::vector<const SigMap*>& maps_;
     int n_, V_, D_, B_;
+    std::function<bool(const std::string&)> multi_;
+    std::function<const std::vector<std::string>&()> order_;
 };
 
 bool Position(const SigMap& m, double* pos, double* rot) {
@@ -700,6 +748,10 @@ double AngleDelta(const double* a, const double* b) {
 
 }  // namespace
 
+namespace testing {
+bool IsListLike(const std::vector<std::vector<Value>>& valuesPerSource) { return IsListLikeValues(valuesPerSource); }
+}  // namespace testing
+
 // ---- the scanner --------------------------------------------------------------------------------------------------------
 
 struct Scanner::Impl {
@@ -709,7 +761,7 @@ struct Scanner::Impl {
     std::set<std::string> ambiguous;
     std::map<std::wstring, bool> sameCache;
 
-    std::set<std::string> ccc;  // Skyrim.ccc: Creation Club plugin names, lower case
+    std::map<std::string, size_t> ccc;  // Skyrim.ccc: Creation Club plugin names, lower case, with their place in the file
 
     Impl(const PatternCatalog& c, Options o) : cat(c), opt(std::move(o)) {
         masters = opt.masterCache ? opt.masterCache : std::make_shared<profile::MasterCache>(cat, opt.masterCacheBytes);
@@ -717,8 +769,8 @@ struct Scanner::Impl {
             std::ifstream f(opt.cccPath);
             std::string line;
             while (std::getline(f, line)) {
-                while (!line.empty() && (line.back() == '' || line.back() == ' ')) line.pop_back();
-                if (!line.empty()) ccc.insert(Lower(line));
+                while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+                if (!line.empty()) ccc.emplace(Lower(line), ccc.size());
             }
         }
     }
@@ -842,27 +894,45 @@ bool Scanner::Run(const std::wstring& path, PluginResult* out, std::string* erro
                     }
         }
     }
-    // The masters in load order (the last one that has a record wins). A master the load order does not name keeps its place in the master
-    // list relative to the ones it does name: it sorts right after the last named master before it (the first place, when none is).
+    // The masters in load order (the last one that has a record wins). The Bethesda masters come first whatever the load order or the master
+    // list says: the five base masters in their fixed order, then the Creation Club plugins in Skyrim.ccc order (those it does not list after
+    // them, by load order). A mod master the load order does not name keeps its master list place relative to the mods it names: it sorts
+    // right after the last named mod before it (the first place, when none is).
     std::vector<size_t> byLoad(M);
     {
+        static const char* const kBase[5] = {"skyrim.esm", "update.esm", "dawnguard.esm", "hearthfires.esm", "dragonborn.esm"};
         std::map<std::string, size_t> rank;
         for (size_t k = 0; k < I.opt.loadOrder.size(); ++k) rank.emplace(Lower(I.opt.loadOrder[k]), k + 1);
-        std::vector<double> key(M, 0);
+        std::vector<std::pair<int, double>> key(M);
         double prev = 0;
         for (size_t k = 0; k < M; ++k) {
-            auto it = rank.find(Lower(names[k]));
-            if (it != rank.end()) prev = static_cast<double>(it->second), key[k] = prev;
-            else key[k] = prev > 0 ? prev + 0.5 : 0;
+            const std::string l = Lower(names[k]);
+            auto it = rank.find(l);
+            int base = -1;
+            for (int j = 0; j < 5; ++j)
+                if (l == kBase[j]) base = j;
+            if (base >= 0) {
+                key[k] = {0, static_cast<double>(base)};
+            } else if (I.IsBethesda(names[k])) {
+                auto ci = I.ccc.find(l);
+                key[k] = {1, ci != I.ccc.end() ? static_cast<double>(ci->second) : 1e6 + (it != rank.end() ? static_cast<double>(it->second) : static_cast<double>(k))};
+            } else if (it != rank.end()) {
+                prev = static_cast<double>(it->second);
+                key[k] = {2, prev};
+            } else {
+                key[k] = {2, prev > 0 ? prev + 0.5 : 0};
+            }
             byLoad[k] = k;
         }
-        std::stable_sort(byLoad.begin(), byLoad.end(), [&](size_t a, size_t b) { return key[a] < key[b]; });
+        std::stable_sort(byLoad.begin(), byLoad.end(), [&](size_t a2, size_t b2) { return key[a2] < key[b2]; });
     }
 
     std::vector<bool> ownerSeen(M, false);
     const auto& recs = P.records();
+    size_t pushed = 0;
     auto push = [&](RecordRow&& rr) {
         out->rows.push_back(std::move(rr));
+        if (I.opt.failAfterRecords && ++pushed >= I.opt.failAfterRecords) throw std::runtime_error("scan stopped (test hook)");
         if (sink && I.opt.batchRecords && out->rows.size() >= I.opt.batchRecords) {
             (*sink)(*out);
             out->rows.clear();
@@ -996,8 +1066,26 @@ bool Scanner::Run(const std::wstring& path, PluginResult* out, std::string* erro
                 uni.insert(list ? sig : p);
             }
         }
+        // A plain structure can show at two levels (XESP when a copy lacks it, XESP.flags where two copies have it): the whole one wins.
+        for (auto it = uni.begin(); it != uni.end();) {
+            bool covered = false;
+            for (size_t d = it->find('.'); d != std::string::npos && !covered; d = it->find('.', d + 1)) covered = uni.count(it->substr(0, d)) > 0;
+            it = covered ? uni.erase(it) : std::next(it);
+        }
         rr.nFields = static_cast<int>(chg[W].size());
-        RecordJudge judge(I.opt, copies, maps, V, D, B);
+        std::vector<std::string> sigOrder;
+        bool haveOrder = false;
+        const std::function<const std::vector<std::string>&()> order = [&]() -> const std::vector<std::string>& {
+            if (!haveOrder) {
+                haveOrder = true;
+                std::vector<Plugin::RawSub> subs;
+                if (P.RawSubrecords(r, &subs))
+                    for (const auto& sub : subs)
+                        if (sigOrder.empty() || sigOrder.back() != sub.sig) sigOrder.push_back(sub.sig);
+            }
+            return sigOrder;
+        };
+        RecordJudge judge(I.opt, copies, maps, V, D, B, [&](const std::string& sig) { return I.cat.IsMulti(r.type, sig); }, order);
         rr.fields.reserve(uni.size());
         for (const auto& path2 : uni) {
             FieldRow f;
@@ -1308,6 +1396,13 @@ public:
                 ok = decision_.Run();
             }
         }
+        if (ok && final && p.status == "error") {
+            // The scan failed after some batches went in: nothing of this plugin stays.
+            char sql[160];
+            snprintf(sql, sizeof(sql), "DELETE FROM decisions WHERE plugin_id=%lld; DELETE FROM records WHERE plugin_id=%lld;", static_cast<long long>(pid),
+                     static_cast<long long>(pid));
+            ok = sqlite3_exec(db_, sql, nullptr, nullptr, nullptr) == SQLITE_OK;
+        }
         if (ok && final) {
             pluginEnd_.Int(1, p.patchLike);
             pluginEnd_.Int(2, p.ownerMods);
@@ -1397,6 +1492,7 @@ bool RunScan(const PatternCatalog& catalog, const RunOptions& opt, const std::ve
         std::string dberr;
         bool dbOk = true;
         std::map<size_t, int64_t> pluginIds;
+        std::map<size_t, uint64_t> fieldsOf;  // fields written so far, per plugin
         for (;;) {
             Job job;
             uint64_t bytes = 0;
@@ -1417,15 +1513,17 @@ bool RunScan(const PatternCatalog& catalog, const RunOptions& opt, const std::ve
                     result->error = "database: " + dberr;
                 }
                 if (wrote) {
-                    for (const auto& r : job.p->rows) result->fields += r.fields.size();
-                    if (job.final) {
+                    for (const auto& r : job.p->rows) result->fields += r.fields.size(), fieldsOf[job.key] += r.fields.size();
+                    if (job.final && job.p->status == "error") {
+                        result->fields -= fieldsOf[job.key];  // its rows were deleted
+                    } else if (job.final) {
                         if (job.p->status == "ok") ++result->scanned, result->records += job.p->scanned;
                         else if (job.p->status == "skipped") ++result->skipped;
                         else if (job.p->status == "not_subject") ++result->notSubject;
                     }
                 }
             }
-            if (job.final) pluginIds.erase(job.key);
+            if (job.final) pluginIds.erase(job.key), fieldsOf.erase(job.key);
             cvWorkers.notify_all();
         }
     });
@@ -1521,7 +1619,7 @@ const char* const kFieldClasses[] = {"kept_winner", "took_master", "reverted_van
 const char* const kRecordClasses[] = {"deleted", "disabled", "moved", "moved_as_master", "identical_winner", "forward_vanilla", "forward_master", "mixed",
                                       "own_edit", "partial"};
 // The rows the rule statistics leave out: derived counts and unread text.
-const char* const kJudged = " class NOT IN ('count_of_list','unknown_text') ";
+const char* const kJudged = " class NOT IN ('count_of_list','unknown_text') AND plugin_id IN (SELECT id FROM plugins WHERE status='ok') ";
 
 using Row = std::vector<std::string>;
 
@@ -1600,8 +1698,8 @@ bool WriteSummaries(const std::wstring& dbPath, const std::wstring& dir, std::st
             return false;
         }
         WriteRow(f, {"kind", "type", "class", "count", "contested"});
-        if (!Query(db, "SELECT 'record', type, record_class, count(*), coalesce(sum(n_contested>0),0) FROM records WHERE status IN ('ok','copies_incomplete') GROUP BY type, record_class ORDER BY type, 4 DESC", &rows, error)) return false;
-        if (!Query(db, "SELECT 'field', type, class, count(*), sum(contested) FROM decisions GROUP BY type, class ORDER BY type, 4 DESC", &rows, error)) return false;
+        if (!Query(db, "SELECT 'record', type, record_class, count(*), coalesce(sum(n_contested>0),0) FROM records WHERE status IN ('ok','copies_incomplete') AND plugin_id IN (SELECT id FROM plugins WHERE status='ok') GROUP BY type, record_class ORDER BY type, 4 DESC", &rows, error)) return false;
+        if (!Query(db, "SELECT 'field', type, class, count(*), sum(contested) FROM decisions WHERE plugin_id IN (SELECT id FROM plugins WHERE status='ok') GROUP BY type, class ORDER BY type, 4 DESC", &rows, error)) return false;
         for (const auto& r : rows) WriteRow(f, r);
     }
     {

@@ -55,6 +55,30 @@ Bytes RefrAt(uint32_t id, float x, float y, float z, float rx, uint32_t flags = 
     return Rec("REFR", flags, id, Join({Sub("NAME", name), Sub("DATA", data)}));
 }
 
+Bytes RefrXesp(uint32_t id, uint32_t parent, uint8_t flags) {
+    Bytes name, x;
+    U32(&name, 0x800);
+    U32(&x, parent);
+    x.push_back(flags);
+    for (int i = 0; i < 3; ++i) x.push_back(0);
+    return Rec("REFR", 0, id, Join({Sub("NAME", name), Sub("DATA", Bytes(24, 0)), Sub("XESP", x)}));
+}
+
+// An NPC with `snam` faction entries and, after them, a number NAM8.
+Bytes NpcNam(uint32_t id, int snam, uint32_t nam8) {
+    Bytes b = Join({Sub("EDID", Str("NamNpc")), Sub("ACBS", profile_tests::AcbsOf(0, 1))});
+    for (int i = 0; i < snam; ++i) {
+        Bytes f;
+        U32(&f, 0x800 + static_cast<uint32_t>(i));
+        f.push_back(0);
+        for (int k = 0; k < 3; ++k) f.push_back(0);
+        b = Join({b, Sub("SNAM", f)});
+    }
+    Bytes n;
+    U32(&n, nam8);
+    return Rec("NPC_", 0, id, Join({b, Sub("NAM8", n)}));
+}
+
 Bytes Tes4Full(uint32_t flags, const char* author, const char* desc, std::initializer_list<const char*> masters) {
     Bytes b = Sub("HEDR", Hedr(1.71f, 0, 0x900));
     if (author) b = Join({b, Sub("CNAM", Str(author))});
@@ -70,15 +94,15 @@ Bytes SkyrimBytes() {
     Bytes misc = Join({Misc(0x800, "N", 1), Misc(0x801, "N", 1), Misc(0x802, "N", 1), Misc(0x803, "N", 1), Misc(0x804, nullptr, 1), Misc(0x805, "x", 1),
                        Misc(0x806, "N", 1), Kw(0x807, k1), Kw(0x808, k1), Kw(0x809, k12), Kw(0x80A, k1), Kw(0x80B, k1), Kw(0x80C, k1), Misc(0x80D, "N", 1),
                        Misc(0x80E, "N", 1), Misc(0x80F, "n", 1), Misc(0x811, "n", 1), Misc(0x812, "N", 1), Misc(0x815, "N", 1), Kw(0x816, k12),
-                       Misc(0x817, "N", 1), Kw(0x818, k12)});
+                       Misc(0x817, "N", 1), Kw(0x818, k12), Kw(0x819, k12), Kw(0x81A, k12)});
     Bytes refs = Join({RefrAt(0xD10, 0, 0, 0, 0), RefrAt(0xD11, 0, 0, 0, 0), RefrAt(0xD12, 0, 0, 0, 0), RefrAt(0xD13, 0, 0, 0, 0), RefrAt(0xD14, 0, 0, 0, 0),
-                       RefrAt(0xD15, 0, 0, 0, 0), RefrAt(0xD16, 0, 0, 0, 0), RefrAt(0xD17, 0, 0, 0, 0), RefrAt(0xD18, 0, 0, 0, 0), RefrAt(0xD19, 100000, 0, 0, 0)});
+                       RefrAt(0xD15, 0, 0, 0, 0), RefrAt(0xD16, 0, 0, 0, 0), RefrAt(0xD17, 0, 0, 0, 0), RefrAt(0xD18, 0, 0, 0, 0), RefrAt(0xD19, 100000, 0, 0, 0), RefrAt(0xD20, 0, 0, 0, 0)});
     using profile_tests::Lvlo;
     using profile_tests::LvliRec;
     Bytes lvli = Join({LvliRec(0xC00, "Loot", {Lvlo(1, 0x800, 1)}), LvliRec(0xC01, "Loot", {Lvlo(1, 0x800, 1)}), LvliRec(0xC02, "Loot", {Lvlo(1, 0x800, 1)}),
                        LvliRec(0xC03, "Loot", {Lvlo(1, 0x800, 1)}), LvliRec(0xC04, "Loot", {Lvlo(1, 0x800, 1), Lvlo(1, 0x802, 1)})});
     Bytes cont = profile_tests::ContRec(0xE00, "Chest", {profile_tests::Cnto(0x800, 1), profile_tests::Cnto(0x801, 2)});
-    return Join({Tes4Full(1, nullptr, nullptr, {}), Top("MISC", misc), Top("NPC_", Join({NpcFlags(0xA00, 0), NpcFlags(0xA01, 0), NpcFlags(0xA02, 0)})),
+    return Join({Tes4Full(1, nullptr, nullptr, {}), Top("MISC", misc), Top("NPC_", Join({NpcFlags(0xA00, 0), NpcFlags(0xA01, 0), NpcFlags(0xA02, 0), NpcNam(0xA10, 1, 1)})),
                  Top("FSTS", Join({Fsts(0xB00, {0, 0, 0, 0, 0}), Fsts(0xB01, {0, 0, 0, 0, 0})})), Top("LVLI", lvli), Top("CONT", cont), RefsCell(0xD00, refs)});
 }
 Bytes UpdateBytes() { return Join({Tes4Full(1, nullptr, nullptr, {"Skyrim.esm"}), Top("MISC", Misc(0x806, "N", 2))}); }
@@ -87,19 +111,19 @@ Bytes ModABytes() {
     Bytes misc = Join({Misc(0x800, "N", 2), Misc(0x801, "N", 2), Misc(0x802, "N", 2), Misc(0x803, "N", 2), Misc(0x806, "N", 3), Kw(0x807, k12), Kw(0x808, k12),
                        Kw(0x809, k123), Kw(0x80A, k12), Kw(0x80B, k12), Kw(0x80C, k12), Misc(0x80D, "N", 1), Misc(0x80E, "N", 2), Misc(0x80F, "a", 1),
                        Misc(0x811, "n", 2), Misc(0x01000800, "N", 4), Misc(0x01000801, "N", 4), Misc(0x812, "N", 1), Kw(0x816, k1v), Kw(0x818, k21),
-                       Misc(0x00000813, "N", 9)});
+                       Misc(0x00000813, "N", 9), Kw(0x819, k1v), Kw(0x81A, k1v)});
     using profile_tests::Lvlo;
     using profile_tests::LvliRec;
     Bytes lvli = Join({LvliRec(0xC00, "Loot", {Lvlo(1, 0x800, 1), Lvlo(1, 0x801, 1)}), LvliRec(0xC01, "Loot", {Lvlo(1, 0x800, 1), Lvlo(1, 0x800, 1)}),
                        LvliRec(0xC02, "Loot", {Lvlo(1, 0x800, 2)}), LvliRec(0xC03, "Loot", {Lvlo(1, 0x800, 1), Lvlo(1, 0x800, 1)})});
     Bytes cont = profile_tests::ContRec(0xE00, "Chest", {profile_tests::Cnto(0x800, 1), profile_tests::Cnto(0x801, 2), profile_tests::Cnto(0x802, 3)});
-    return Join({Tes4Full(1, nullptr, nullptr, {"Skyrim.esm"}), Top("MISC", misc), Top("NPC_", Join({NpcFlags(0xA00, 1), NpcFlags(0xA02, 3)})),
-                 Top("FSTS", Fsts(0xB00, {1, 0, 0, 0, 0})), Top("LVLI", lvli), Top("CONT", cont), RefsCell(0xD00, RefrAt(0xD17, 50, 0, 0, 0))});
+    return Join({Tes4Full(1, nullptr, nullptr, {"Skyrim.esm"}), Top("MISC", misc), Top("NPC_", Join({NpcFlags(0xA00, 1), NpcFlags(0xA02, 3), NpcNam(0xA10, 2, 2)})),
+                 Top("FSTS", Fsts(0xB00, {1, 0, 0, 0, 0})), Top("LVLI", lvli), Top("CONT", cont), RefsCell(0xD00, Join({RefrAt(0xD17, 50, 0, 0, 0), RefrXesp(0xD20, 0x800, 0)}))});
 }
 Bytes ModBBytes() {
-    std::vector<uint32_t> k13{K1, K3};
+    std::vector<uint32_t> k13{K1, K3}, k123b{K1, K2, K3};
     Bytes misc = Join({Misc(0x800, "N", 3), Misc(0x801, "N", 3), Kw(0x807, k13), Kw(0x808, k13), Kw(0x80B, k13), Kw(0x80C, k13), Misc(0x80E, "N", 3),
-                       Misc(0x80F, "n", 3), Misc(0x811, "n", 3), Misc(0x01000800, "N", 5), Misc(0x01000801, "N", 5), Misc(0x02000800, "N", 6), Misc(0x812, "N", 3), Kw(0x816, k13)});
+                       Misc(0x80F, "n", 3), Misc(0x811, "n", 3), Misc(0x01000800, "N", 5), Misc(0x01000801, "N", 5), Misc(0x02000800, "N", 6), Misc(0x812, "N", 3), Kw(0x816, k13), Kw(0x819, k123b), Kw(0x81A, k123b)});
     using profile_tests::Lvlo;
     using profile_tests::LvliRec;
     Bytes lvli = Join({LvliRec(0xC00, "Loot", {Lvlo(1, 0x800, 1), Lvlo(1, 0x802, 1)}), LvliRec(0xC01, "Loot", {Lvlo(1, 0x800, 1), Lvlo(1, 0x802, 1)}),
@@ -110,15 +134,15 @@ Bytes ModBBytes() {
 
 // Patch.esp over Skyrim, Update, ModA, ModB (so ModA's records are 02xxxxxx here and ModB's 03xxxxxx).
 Bytes PatchBytes(const char* author = nullptr, const char* desc = nullptr) {
-    std::vector<uint32_t> k123{K1, K2, K3}, k23{K2, K3}, k13{K1, K3}, k124{K1, K2, K4}, k1234{K1, K2, K3, K4}, k21{K2, K1};
+    std::vector<uint32_t> k123{K1, K2, K3}, k23{K2, K3}, k13{K1, K3}, k124{K1, K2, K4}, k1234{K1, K2, K3, K4}, k21{K2, K1}, k13p{K1, K3}, k134{K1, K3, K4};
     Bytes misc = Join({Misc(0x800, "N", 3), Misc(0x801, "N", 2), Misc(0x802, "N", 1), Misc(0x803, "N", 9), Misc(0x804, "Added", 1), Misc(0x805, nullptr, 1),
                        Misc(0x806, "N", 1), Kw(0x807, k123), Kw(0x808, k23), Kw(0x809, k13), Kw(0x80A, k124), Kw(0x80B, k1234), Kw(0x80C, k13),
                        Misc(0x80D, "N", 1), Misc(0x80E, "N", 2), Misc(0x80F, "a", 3), Misc(0x811, "own", 2), Misc(0x02000800, "N", 4),
                        Misc(0x02000801, "N", 5), Misc(0x03000800, "N", 7), Misc(0x812, "N", 1), Kw(0x816, k123), Misc(0x817, "aaaaaaaaaaaaaa\xC3\xA9", 1),
-                       Kw(0x818, k21), Misc(0x813, "N", 10)});
+                       Kw(0x818, k21), Misc(0x813, "N", 10), Kw(0x819, k13p), Kw(0x81A, k134)});
     Bytes refs = Join({RefrAt(0xD10, 0, 0, 0, 0), RefrAt(0xD11, 100, 0, 0, 0), RefrAt(0xD12, 0, 0, 0, 0.5f), RefrAt(0xD13, 0, 0, 0, 0, 0x800),
                        RefrAt(0xD14, 0, 0, 0, 0, 0x20), RefrAt(0xD15, 0, 0, -30000, 0), RefrAt(0xD16, 0.001f, 0, 0, 0), RefrAt(0xD17, 50, 0, 0, 0),
-                       RefrAt(0xD18, 0, 0, 0, 6.2831855f), RefrAt(0xD19, 100000.05f, 0, 0, 0)});
+                       RefrAt(0xD18, 0, 0, 0, 6.2831855f), RefrAt(0xD19, 100000.05f, 0, 0, 0), RefrXesp(0xD20, 0x800, 1)});
     using profile_tests::Lvlo;
     using profile_tests::LvliRec;
     Bytes lvli = Join({LvliRec(0xC00, "Loot", {Lvlo(1, 0x800, 1), Lvlo(1, 0x801, 1), Lvlo(1, 0x802, 1)}),
@@ -127,7 +151,7 @@ Bytes PatchBytes(const char* author = nullptr, const char* desc = nullptr) {
                        LvliRec(0xC04, "Loot", {Lvlo(1, 0x802, 1), Lvlo(1, 0x800, 1)})});
     Bytes cont = profile_tests::ContRec(0xE00, "Chest", {profile_tests::Cnto(0x802, 3)});
     return Join({Tes4Full(0, author, desc, {"Skyrim.esm", "Update.esm", "ModA.esm", "ModB.esm"}), Top("MISC", misc),
-                 Top("NPC_", Join({NpcFlags(0xA00, 3), NpcFlags(0xA01, 7), NpcFlags(0xA02, 1)})),
+                 Top("NPC_", Join({NpcFlags(0xA00, 3), NpcFlags(0xA01, 7), NpcFlags(0xA02, 1), NpcNam(0xA10, 2, 2)})),
                  Top("FSTS", Join({Fsts(0xB00, {1, 2, 0, 0, 0}), Fsts(0xB01, {1, 2, 7, 0, 0})})), Top("LVLI", lvli), Top("CONT", cont), RefsCell(0xD00, refs)});
 }
 
@@ -570,6 +594,32 @@ void TestDecisionReview() {
     CHECK(ClassOf(r, "skyrim.esm:000d12") == "moved");                                                       // negative: half a radian is
     CHECK(ClassOf(r, "skyrim.esm:000d19") == "own_edit" && *RowOf(r, "skyrim.esm:000d19")->posDelta > 0.01);  // jitter at 100000 units out
 
+    // A merge of two changed lists beats "a copy holds all of P": base {a,b}, ModA {a}, winner ModB {a,b,c}, P {a,c}.
+    CHECK(Is(r, "skyrim.esm:000819", "KWDA", "merged_union"));
+    CHECK(FieldOf(RowOf(r, "skyrim.esm:000819"), "KWDA")->rMerge && FieldOf(RowOf(r, "skyrim.esm:000819"), "KWDA")->source == "ModA.esm+ModB.esm");
+    CHECK(Is(r, "skyrim.esm:00081a", "KWDA", "merged_plus_new"));  // the same with an entry nobody has
+    CHECK(Is(r, "skyrim.esm:000809", "KWDA", "removed_entries"));  // negative: one changed copy only, that copy holds all of P
+    CHECK(Is(r, "skyrim.esm:00080a", "KWDA", "new_entries"));
+
+    // Only the copies from the base on are edits: Skyrim 1, Update 2 (vanilla), ModA 3 is not contested; the copies disagree all the same.
+    {
+        const FieldRow* f = FieldOf(RowOf(r, "skyrim.esm:000806"), "DATA.value");
+        CHECK(f && !f->contested && f->conflict && f->nDistinct == 2);
+        CHECK(FieldOf(RowOf(r, "skyrim.esm:000800"), "DATA.value")->nDistinct == 3);  // negative: all three are after the base
+    }
+
+    // One structure at one level: XESP is absent in one copy and differs in a member in another.
+    {
+        const RecordRow* x = RowOf(r, "skyrim.esm:000d20");
+        CHECK(x && x->fields.size() == 1 && x->fields[0].field == "XESP");
+        CHECK(!FieldOf(x, "XESP.flags") && !FieldOf(x, "XESP.parent_ref"));
+        CHECK(FieldOf(RowOf(r, "skyrim.esm:000d11"), "DATA.pos_x") != nullptr);  // negative: where every copy has it the members stay
+    }
+
+    // A number that merely sits near a list is no count: NAM8 follows the faction list, it does not precede it.
+    CHECK(Is(r, "skyrim.esm:000a10", "NAM8", "kept_winner") && Is(r, "skyrim.esm:000a10", "SNAM", "kept_winner"));
+    CHECK(Is(r, "skyrim.esm:000e00", "COCT", "count_of_list"));  // negative: a known count is one
+
     // Values are cut between characters.
     Options small = ScanOptions(dir);
     small.maxValueBytes = 16;
@@ -620,11 +670,11 @@ void TestDecisionLoadOrderPlacement() {
     CHECK(Is(r, "skyrim.esm:000800", "DATA.value", "kept_winner"));
     // One named before the first named master in the master list stays first; named ones keep their own order.
     Options o2 = ScanOptions(dir);
-    o2.loadOrder = {"ModB.esm", "Skyrim.esm"};
+    o2.loadOrder = {"ModB.esm", "ModA.esm", "Skyrim.esm"};  // the Bethesda master is first all the same
     Scanner sc2(g_catalog, o2);
     PluginResult r2;
     CHECK(sc2.Run((dir / L"Patch.esp").wstring(), &r2, &err));
-    CHECK(RowOf(r2, "skyrim.esm:000800")->copiesJson == R"(["ModB.esm","Skyrim.esm","ModA.esm"])");
+    CHECK(RowOf(r2, "skyrim.esm:000800")->copiesJson == R"(["Skyrim.esm","ModB.esm","ModA.esm"])");
 
     // The Creation Club list: a plugin it names counts as a Bethesda plugin.
     WriteText(dir / L"Skyrim.ccc", "ModA.esm\r\n");
@@ -639,6 +689,84 @@ void TestDecisionLoadOrderPlacement() {
     const std::string text = RunSkqeedit(L"patch-decisions " + Q(dir / L"Patch.esp") + L" --data " + Q(dir) + L" --ccc " + Q(dir / L"Skyrim.ccc") + L" --db " +
                                          Q(TestTemp() / L"decisions_ccc.db"));
     CHECK(text.find("1 not subjects") != std::string::npos);
+}
+
+void TestDecisionListShapes() {
+    using V = std::vector<Value>;
+    auto one = [](Value v) { return std::vector<V>{V{std::move(v)}}; };
+    const Value pair = Value::List({Value::Str("a.esm:000001"), Value::Int(3)});
+    CHECK(!testing::IsListLike(one(pair)));                                                      // a lone [item, count] is one value
+    CHECK(testing::IsListLike({V{pair, pair}}));                                                 // listed twice: a list
+    CHECK(testing::IsListLike(one(Value::List({Value::Str("a.esm:000001"), Value::Str("b.esm:000002")}))));  // an array of FormIDs
+    CHECK(testing::IsListLike(one(Value::List())));                                             // an empty array
+    Value m = Value::Map();
+    m.Set("x", Value::Int(1));
+    CHECK(testing::IsListLike(one(Value::List({m}))));                       // an array of structures
+    CHECK(!testing::IsListLike(one(Value::List({Value::Int(1), Value::Int(2)}))));  // numbers are compared position by position
+    CHECK(!testing::IsListLike(one(m)));                                       // one structure
+    CHECK(!testing::IsListLike(one(Value::List({Value::Str("a.esm:000001"), Value::Str("name")}))));  // a tuple of mixed values
+}
+
+void TestDecisionBethesdaFirst() {
+    auto dir = TestTemp() / L"decisions_data";
+    std::string err;
+    // The Creation Club list puts its plugins ahead of the mods whatever the load order says.
+    WriteText(dir / L"Skyrim.ccc", "ModA.esm\r\n");
+    Options o = ScanOptions(dir);
+    o.all = true;
+    o.cccPath = (dir / L"Skyrim.ccc").wstring();
+    o.loadOrder = {"ModB.esm", "ModA.esm", "Skyrim.esm"};
+    Scanner sc(g_catalog, o);
+    PluginResult r;
+    CHECK(sc.Run((dir / L"Patch.esp").wstring(), &r, &err));
+    CHECK(RowOf(r, "skyrim.esm:000800")->copiesJson == R"(["Skyrim.esm","ModA.esm","ModB.esm"])");
+    CHECK(RowOf(r, "skyrim.esm:000800")->winner == "ModB.esm");
+    // Without the list ModA is a mod and the load order rules it.
+    Options o2 = ScanOptions(dir);
+    o2.loadOrder = o.loadOrder;
+    Scanner sc2(g_catalog, o2);
+    PluginResult r2;
+    CHECK(sc2.Run((dir / L"Patch.esp").wstring(), &r2, &err));
+    CHECK(RowOf(r2, "skyrim.esm:000800")->copiesJson == R"(["Skyrim.esm","ModB.esm","ModA.esm"])");
+    // The five base masters keep their own order even when the load order reverses them.
+    Options o3 = ScanOptions(dir);
+    o3.loadOrder = {"ModA.esm", "Update.esm", "Skyrim.esm"};
+    Scanner sc3(g_catalog, o3);
+    PluginResult r3;
+    CHECK(sc3.Run((dir / L"Patch.esp").wstring(), &r3, &err));
+    CHECK(RowOf(r3, "skyrim.esm:000806")->copiesJson == R"(["Skyrim.esm","Update.esm","ModA.esm"])");
+}
+
+void TestDecisionFailedPlugin() {
+    auto dir = TestTemp() / L"decisions_data";
+    auto out = TestTemp() / L"decisions_fail";
+    std::error_code ec;
+    std::filesystem::remove_all(out, ec);
+    std::filesystem::create_directories(out);
+    WriteBytes(dir / L"Patch5.esp", Join({Tes4Full(0, nullptr, nullptr, {"Skyrim.esm", "ModA.esm", "ModB.esm"}), Top("MISC", Misc(0x803, "Z", 9))}));
+    RunOptions ro;
+    ro.scan = ScanOptions(dir);
+    ro.scan.batchRecords = 2;
+    ro.scan.failAfterRecords = 5;  // Patch.esp breaks after two batches went to the writer; Patch5.esp has one record
+    ro.db = (out / L"f.db").wstring();
+    ro.threads = 1;
+    RunResult rr;
+    CHECK(RunScan(g_catalog, ro, {(dir / L"Patch.esp").wstring(), (dir / L"Patch5.esp").wstring()}, &rr));
+    CHECK(rr.failed == 1 && rr.scanned == 1 && rr.records == 1 && rr.fields == 2);
+    sqlite3* h = nullptr;
+    CHECK(sqlite3_open16(ro.db.c_str(), &h) == SQLITE_OK);
+    auto num = [&](const char* sql) {
+        sqlite3_stmt* st = nullptr;
+        long long v = -1;
+        if (sqlite3_prepare_v2(h, sql, -1, &st, nullptr) == SQLITE_OK && sqlite3_step(st) == SQLITE_ROW) v = sqlite3_column_int64(st, 0);
+        sqlite3_finalize(st);
+        return v;
+    };
+    CHECK(num("SELECT count(*) FROM plugins WHERE name='Patch.esp' AND status='error'") == 1);
+    CHECK(num("SELECT count(*) FROM records r JOIN plugins p ON p.id=r.plugin_id WHERE p.name='Patch.esp'") == 0);
+    CHECK(num("SELECT count(*) FROM decisions d JOIN plugins p ON p.id=d.plugin_id WHERE p.name='Patch.esp'") == 0);
+    CHECK(num("SELECT count(*) FROM decisions d JOIN plugins p ON p.id=d.plugin_id WHERE p.name='Patch5.esp'") == 2);  // negative: the good one stays
+    sqlite3_close(h);
 }
 
 void TestDecisionBatches() {
@@ -705,6 +833,9 @@ void RunDecisionTests() {
     TestDecisionUnknownText();
     TestDecisionLoadOrderPlacement();
     TestDecisionBatches();
+    TestDecisionListShapes();
+    TestDecisionBethesdaFirst();
+    TestDecisionFailedPlugin();
 }
 
 }  // namespace decisions_tests

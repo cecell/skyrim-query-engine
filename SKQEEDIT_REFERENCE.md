@@ -500,8 +500,9 @@ folder, and an existing database is refused unless `--append`.
 
 **Copies.** For an override record (its FormID index names one of the plugin's masters, not deleted) the copies are the records of the
 same form in every master of the plugin's master list that has it, found through each master's own master list and ordered by the
-load order (`--load-order`; without it the plugin's master list order; a master the load order does not name keeps its master list
-place relative to the ones it names). Masters are found in the plugin's own folder, then in
+load order. The Bethesda masters always come first: the five base masters in their fixed order, then the Creation Club plugins in
+`Skyrim.ccc` order. The mod masters follow in `--load-order` order (without it the master list order); a mod master the load order
+does not name keeps its master list place relative to the ones it names. Masters are found in the plugin's own folder, then in
 `--data`; two different files of one name make the records that read them `base_unknown_ambiguous` and are listed on stderr. Names:
 `winner` the last copy; `defining` the owner master's copy; `vanilla` the last copy held by a Bethesda plugin (none for a mod's
 record); `base` is vanilla, else defining, else the first copy. A master that is missing and loads after the last copy found may have
@@ -511,7 +512,8 @@ record is `copies_incomplete`, decided as usual, and its rows have `incomplete` 
 (no decisions). A deleted override has record class `deleted` and no field rows.
 
 **Fields.** The paths of the field diff over the patch and each copy (`ACBS.Level`, `KWDA`, `<flags>`). A field under a repeated
-subrecord, or inside a list of structures, is the whole subrecord (`LVLO`, never `LVLO.count`). A field where the patch and all copies
+subrecord, or inside a list of structures, is the whole subrecord (`LVLO`, never `LVLO.count`); a plain structure that a copy lacks
+is the whole structure (`XESP`, not `XESP.flags` beside it). A field where the patch and all copies
 agree is no row (the order of a set-like list such as `KWDA` is ignored); `records.n_same` counts the subrecords that agree. Values are the field's decoded text; a text over
 `--max-value-bytes` (default 1024) is stored cut with `...` and the row's `value_len` and `value_hash` (FNV-1a, 16 hex digits) are of
 the whole patch text. Equality always uses the whole value (floats within 2 ULP are the same).
@@ -525,21 +527,21 @@ the whole patch text. Equality always uses the whole value (floats within 2 ULP 
 | `kept_defining` | the same for a mod's record, whose base is the defining copy |
 | `took_master` | P equals the copy of a non-Bethesda master that is not the winner (it changed the field from the base); `source` is the last such in load order |
 | `took_bethesda` | P equals a Bethesda copy that is not the vanilla one |
-| `merged_union` | list: entries from several copies, no single copy holds them all, and P is exactly the base entries no copy removed plus every entry a copy added |
+| `merged_union` | list: P is exactly the base entries no copy removed plus every entry a copy added, and two or more copies after the base changed the list (even when one copy happens to hold all of P) |
 | `merged_partial` | the same, but P differs from that |
-| `merged_plus_new` | list: entries from several copies plus entries no copy has |
+| `merged_plus_new` | list: such a merge plus entries no copy has (or entries from several copies plus new ones) |
 | `removed_entries` | list: a smaller set of one copy's entries |
 | `reordered` | list: the entries of a copy in another order (a positional list) |
 | `new_entries` | list: one copy's entries plus entries no copy has |
 | `elementwise_merge` | equal-length arrays (numbers, repeated values, a hex byte block): at each position where the sources differ the element is the base's or some copy's; two or more suppliers (the base counts) |
 | `flag_merge` | a flags value: each differing bit is the base's or some copy's; two or more suppliers (the base counts) |
 | `removed` / `added` | P lacks a value some copy has / P has a value no copy has |
-| `count_of_list` | a number that is the length of a list in the record (`LLCT`, `KSIZ`, `COCT`, `SPCT`, `PRKZ`, or one equal to another subrecord's entry count): not judged, left out of record classes and rule statistics |
+| `count_of_list` | a number that is the length of a list in the record (`LLCT`, `KSIZ`, `COCT`, `SPCT`, `PRKZ`, or the number written right before a repeated subrecord or FormID array that has two or more entries in some copy and as many entries as the number says in every source): not judged, left out of record classes and rule statistics |
 | `unknown_text` | a copy or P holds a localized string that could not be read: not judged |
 | `new_value` | anything else |
 
-List entries are compared whole as multisets (a duplicate entry counts); a single occurrence of an entry that has several parts (an
-inventory entry) is one entry, only an array of FormIDs is taken apart. `detail_json` of a list row
+List entries are compared whole as multisets (a duplicate entry counts). A field is a list when a subrecord repeats, is held more
+than once, or is an array of FormIDs or of structures; a lone tuple of mixed values (an inventory entry [item, count]) is one entry. `detail_json` of a list row
 lists entry -> `base` / master name / `new` / `removed` (at most 200 entries, then `more`) and counts; of an elementwise or flag
 merge, the elements or bits taken from each source.
 
@@ -553,7 +555,8 @@ vanilla copy in every field), `forward_master` (P equals one other non-winner co
 sources), `own_edit` (only own values), `partial` (own values and one source). `sources_json` counts the field rows taken from each master (`(own)` for own values).
 
 **Contested.** `decisions.contested` = 1 when a copy other than the winner changed the field from the base and the winner does not hold
-that value, so that master's edit is lost without a patch; `conflict` only says the copies disagree. `records.n_contested` counts such rows.
+that value, so that master's edit is lost without a patch; `conflict` only says the copies disagree. Both, and `n_distinct`, look only
+at the copies from the base on (a Bethesda copy that a later Bethesda copy replaced is history, not an edit). `records.n_contested` counts such rows.
 
 **Candidate automation rules** (one flag per field row; 0 for `count_of_list` and `unknown_text`): `r_winner` (P is the winner's),
 `r_last_change` (the value of the last copy after the base copy whose value differs from the base's; the base's when none), `r_merge`
@@ -565,7 +568,8 @@ base; other fields: as `r_last_change`), `r_base` (P is the base value).
 rows, conflict rows, contested rows, a count per class, the share of rows each rule reproduces, the best rule and its share; derived
 counts and unread text are left out), `rules_by_class.csv` (the same per type and class), `plugin_summary.csv` (record class counts
 per plugin). Threads: worker threads (one scanner each, one shared master cache) and one writer thread that owns the database. A
-plugin is handed to the writer in batches of 5000 records, one transaction each; the indexes are built after the last insert, and an
+plugin is handed to the writer in batches of 5000 records, one transaction each (a plugin whose scan fails after some batches lost
+its rows again and keeps its plugin row with status `error`; the CSVs use only plugins with status `ok`); the indexes are built after the last insert, and an
 `--append` waits up to a minute for another writer of the same file. `--shard i/n` takes every n-th plugin of the list.
 
 ## Error codes (the common ones)

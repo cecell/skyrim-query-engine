@@ -14,7 +14,9 @@ r_base: the vanilla or defining copy). Shares are given on the contested rows (s
 without a patch) and on the judged rows (every row but own edits). A category or field is automatable when its best
 single rule reproduces at least --min-share of its contested rows and there are at least --min-rows of them.
 
-Writes: categories.csv, category_fields.csv, plugin_categories.csv, aspects.csv, examples.csv.
+Writes: categories.csv, category_fields.csv, plugin_categories.csv, aspects.csv, examples.csv, record_classes.csv.
+contested_rows are the contested rows where the patch took an existing value (the rule shares' base); contested_own_rows
+are contested rows where it wrote a value of its own (no rule can reproduce those).
 """
 import csv
 import os
@@ -71,7 +73,7 @@ CATEGORIES = [
 ASPECTS = [("keywords", {"KWDA", "KSIZ"}), ("scripts", {"VMAD"}), ("conditions", {"CTDA", "CIS1", "CIS2"}),
            ("names and text", {"FULL", "DESC", "NNAM", "RNAM", "ITXT", "SHRT"}), ("models", {"MODL", "MODS", "MODT", "MOD2", "MOD3", "MOD4", "MOD5"})]
 
-OWN = {"new_value", "added", "removed", "new_entries", "merged_plus_new"}
+OWN = {"new_value", "added", "removed", "new_entries", "removed_entries", "merged_plus_new", "reordered"}  # as the scanner's own-edit set
 NOT_JUDGED = {"count_of_list", "unknown_text"}
 RULES = ["r_winner", "r_last_change", "r_merge", "r_base"]
 
@@ -115,15 +117,19 @@ def main():
     names = {cid: name for cid, name, _, _ in CATEGORIES}
 
     # One aggregate pass: plugin, type, field, class, contested -> rows and rule hits.
-    q = ("SELECT plugin_id, type, field, class, %s, count(*), count(DISTINCT record_id), %s FROM decisions GROUP BY 1,2,3,4,5"
-         % (contested, ", ".join("sum(coalesce(%s,0))" % r for r in RULES)))
+    # Only plugins that were read whole, and records whose copies are all known (decisions.incomplete marks a missing master between copies).
+    where = "WHERE plugin_id IN (SELECT id FROM plugins WHERE status = 'ok')"
+    if "incomplete" in dcols:
+        where += " AND coalesce(incomplete, 0) = 0"
+    q = ("SELECT plugin_id, type, field, class, %s, count(*), count(DISTINCT record_id), %s FROM decisions %s GROUP BY 1,2,3,4,5"
+         % (contested, ", ".join("sum(coalesce(%s,0))" % r for r in RULES), where))
     cat = {}          # cid -> stats
     fields = {}       # (cid, type, field) -> stats
     plug = {}         # plugin_id -> cid -> rows
     aspect = {}       # aspect -> stats
 
     def new_stats():
-        return {"rows": 0, "contested": 0, "judged": 0, "own": 0, "classes": {}, "plugins": set(),
+        return {"rows": 0, "contested": 0, "contested_own": 0, "judged": 0, "own": 0, "classes": {}, "plugins": set(),
                 "hit_c": [0] * 4, "hit_j": [0] * 4}
 
     def add(st, pid, cls, con, n, hits):
@@ -134,10 +140,12 @@ def main():
             return
         if cls in OWN:
             st["own"] += n
-        else:
-            st["judged"] += n
-            for i in range(4):
-                st["hit_j"][i] += hits[i]
+            if con:
+                st["contested_own"] += n
+            return
+        st["judged"] += n
+        for i in range(4):
+            st["hit_j"][i] += hits[i]
         if con:
             st["contested"] += n
             for i in range(4):
@@ -177,7 +185,7 @@ def main():
     with open(os.path.join(out, "categories.csv"), "w", newline="", encoding="ascii", errors="replace") as fh:
         w = csv.writer(fh)
         w.writerow(["id", "category", "rule", "plugins_primary", "plugins_member", "plugins_any", "rows", "contested_rows",
-                    "own_rows", "judged_rows", "classes"] + ["%s_contested" % r for r in RULES] + ["best_contested", "best_contested_share"] +
+                    "contested_own_rows", "own_rows", "judged_rows", "classes"] + ["%s_contested" % r for r in RULES] + ["best_contested", "best_contested_share"] +
                    ["%s_judged" % r for r in RULES] + ["best_judged", "best_judged_share", "automatable"])
         for cid, name, rule, _ in CATEGORIES:
             st = cat.get(cid)
@@ -187,19 +195,19 @@ def main():
             bj, bjs = best(st, "hit_j", "judged")
             auto = "yes" if st["contested"] >= min_rows and bcs >= min_share else ("too few" if st["contested"] < min_rows else "no")
             w.writerow([cid, name, rule, sum(1 for p in primary.values() if p == cid), len(member.get(cid, ())), len(st["plugins"]),
-                        st["rows"], st["contested"], st["own"], st["judged"], top_classes(st)] +
+                        st["rows"], st["contested"], st["contested_own"], st["own"], st["judged"], top_classes(st)] +
                        ["%.3f" % (st["hit_c"][i] / st["contested"]) if st["contested"] else "" for i in range(4)] + [bc, "%.3f" % bcs] +
                        ["%.3f" % (st["hit_j"][i] / st["judged"]) if st["judged"] else "" for i in range(4)] + [bj, "%.3f" % bjs, auto])
 
     with open(os.path.join(out, "category_fields.csv"), "w", newline="", encoding="ascii", errors="replace") as fh:
         w = csv.writer(fh)
-        w.writerow(["category", "type", "field", "plugins", "rows", "contested_rows", "own_rows", "classes", "best_contested",
+        w.writerow(["category", "type", "field", "plugins", "rows", "contested_rows", "contested_own_rows", "own_rows", "classes", "best_contested",
                     "best_contested_share", "best_judged", "best_judged_share", "automatable"])
         for (cid, t, f), st in sorted(fields.items(), key=lambda kv: (kv[0][0], -kv[1]["rows"])):
             bc, bcs = best(st, "hit_c", "contested")
             bj, bjs = best(st, "hit_j", "judged")
             auto = "yes" if st["contested"] >= min_rows and bcs >= min_share else ("too few" if st["contested"] < min_rows else "no")
-            w.writerow([names[cid], t, f, len(st["plugins"]), st["rows"], st["contested"], st["own"], top_classes(st, 4), bc,
+            w.writerow([names[cid], t, f, len(st["plugins"]), st["rows"], st["contested"], st["contested_own"], st["own"], top_classes(st, 4), bc,
                         "%.3f" % bcs, bj, "%.3f" % bjs, auto])
 
     with open(os.path.join(out, "aspects.csv"), "w", newline="", encoding="ascii", errors="replace") as fh:
@@ -233,6 +241,18 @@ def main():
                         ex = row
                         break
                 w.writerow([name, pname.get(pid, pid), plug[pid].get(cid, 0)] + list(ex or ["", "", "", "", "", "", "", ""]))
+    # Record classes by category of the record's type (placed references: placement).
+    rc = {}
+    for t, rcl, n in db.execute("SELECT type, record_class, count(*) FROM records WHERE status IN ('ok', 'copies_incomplete') AND "
+                                "plugin_id IN (SELECT id FROM plugins WHERE status = 'ok') GROUP BY 1, 2"):
+        cid = "C01" if t in REF_TYPES else category_of(t, "")
+        rc.setdefault(cid, {})[rcl or "(none)"] = rc.get(cid, {}).get(rcl or "(none)", 0) + n
+    with open(os.path.join(out, "record_classes.csv"), "w", newline="", encoding="ascii", errors="replace") as fh:
+        w = csv.writer(fh)
+        w.writerow(["category", "record_class", "records"])
+        for cid, _, _, _ in CATEGORIES:
+            for k, n in sorted(rc.get(cid, {}).items(), key=lambda kv: -kv[1]):
+                w.writerow([names[cid], k, n])
     print("written to", out)
     return 0
 

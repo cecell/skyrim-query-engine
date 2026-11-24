@@ -20,8 +20,8 @@
 //                      such in load order is the source
 //   took_bethesda      P equals a Bethesda copy that is not the vanilla one
 //   lists (a whole subrecord or a list value; entries compared whole as sets):
-//     merged_union     every entry of P is in some copy, no single copy holds them all, and P is the base entries no copy removed plus
-//                      every entry a copy added
+//     merged_union     P is the base entries no copy removed plus every entry a copy added, and two or more copies after the base changed
+//                      the list (checked before the test that one copy holds all of P)
 //     merged_partial   the same, but an added entry is missing or a base entry is gone
 //     merged_plus_new  entries from several copies plus entries no copy has
 //     removed_entries  P is a smaller set of one copy's entries
@@ -53,6 +53,7 @@
 #pragma once
 
 #include <cstdint>
+#include <stdexcept>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -75,6 +76,7 @@ struct Options {
     std::shared_ptr<profile::MasterCache> masterCache;  // shared by the workers; null: the scanner keeps its own
     uint64_t masterCacheBytes = 3ull << 30;
     std::wstring cccPath;                 // Skyrim.ccc: the Creation Club plugins count as Bethesda plugins
+    size_t failAfterRecords = 0;          // tests: Run throws after this many records (0: never)
     size_t batchRecords = 5000;           // Run hands over rows this often when given a sink
     bool all = false;                     // scan every plugin, not only those with two or more mod masters
     size_t maxValueBytes = 1024;          // a value text over this is stored cut (its hash and length are of the whole text)
@@ -134,6 +136,11 @@ struct PluginResult {
     uint32_t scanned = 0;                 // records decided (status ok or copies_incomplete), in all batches
     double seconds = 0;
 };
+
+// For the tests: whether a field's values (one list per source, patch last) are read as a list.
+namespace testing {
+bool IsListLike(const std::vector<std::vector<Value>>& valuesPerSource);
+}
 
 // One Scanner per thread (not thread safe); the catalog and Options::masterCache may be shared.
 class Scanner {
