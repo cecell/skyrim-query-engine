@@ -724,7 +724,7 @@ void TestPexPass() {
     c.targetPlugin = "Target.esp";
     c.map = &map;
     c.catalogMapPath = (temp / L"Target.esp_FormIDMap.txt").wstring();
-    c.pexExe = kPex.wstring();
+    c.pexExe = eslify5::kPex.wstring();
     OutsideResult r;
     CHECK(RunOutsideFiles(c, &r));
     for (const auto& e : r.errors) printf("  error: %s\n", e.c_str());
@@ -812,6 +812,7 @@ void TestSeqHook() {
 
 }  // namespace eslify5
 
+void TestEslifyFilesReal();
 void TestEslifyFiles() {
     eslify5::TestDataFiles();
     eslify5::TestConfigFormats();
@@ -825,4 +826,67 @@ void TestEslifyFiles() {
     eslify5::TestPexLog();
     eslify5::TestPexPass();
     eslify5::TestSeqHook();
+    TestEslifyFilesReal();
+}
+
+// A real plugin of the game's Data, read only: SKQE_ESLIFY5_REAL names a scratch folder holding the plan of the plugin
+// SKQE_ESLIFY5_PLUGIN (plan_<name without extension>\<plugin>.json and the catalog text map); the pass runs dry and
+// for real into <scratch>\stage_<name>, and every staged file is read back. Prints what it found.
+void TestEslifyFilesReal() {
+    wchar_t sb[512], pb[256];
+    if (!GetEnvironmentVariableW(L"SKQE_ESLIFY5_REAL", sb, 512) || !GetEnvironmentVariableW(L"SKQE_ESLIFY5_PLUGIN", pb, 256)) return;
+    const std::filesystem::path scratch = sb;
+    const std::wstring plugW = pb;
+    std::string plugin(plugW.begin(), plugW.end());
+    const std::wstring stem = plugW.substr(0, plugW.find_last_of(L'.'));
+    const std::filesystem::path plan = scratch / (L"plan_" + stem);
+    MapDocument map;
+    std::string err;
+    CHECK(ReadMapDocument((plan / (plugW + L".json")).wstring(), &map, &err));
+    OutsideContext c;
+    c.dataDir = L"D:/SteamLibrary/steamapps/common/Skyrim Special Edition/Data";
+    wchar_t local[512];
+    GetEnvironmentVariableW(L"LOCALAPPDATA", local, 512);
+    c.loadOrder = (std::filesystem::path(local) / L"Skyrim Special Edition" / L"plugins.txt").wstring();
+    c.outDir = (scratch / (L"out_" + stem)).wstring();
+    c.stagingDir = (scratch / (L"stage_" + stem)).wstring();
+    c.projectDir = (scratch / (L"project_" + stem)).wstring();
+    c.targetPlugin = plugin;
+    c.map = &map;
+    c.catalogMapPath = (plan / (plugW + L"_FormIDMap.txt")).wstring();
+    c.pexExe = eslify5::kPex.wstring();
+    c.exeDir = L"";
+    std::error_code ec;
+    std::filesystem::remove_all(c.stagingDir, ec);
+    for (int pass = 0; pass < 2; ++pass) {
+        c.dryRun = pass == 0;
+        auto t0 = std::chrono::steady_clock::now();
+        OutsideResult r;
+        CHECK(RunOutsideFiles(c, &r));
+        double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        printf("  [%s] %s: %.1fs, %zu files (script %zu, config %zu, facegen %zu, voice %zu, seq %zu), %zu warnings, %zu errors, %zu pending\n",
+               plugin.c_str(), c.dryRun ? "dry run" : "real run", secs, r.files.size(), r.Count(OutsideKind::Script), r.Count(OutsideKind::Config),
+               r.Count(OutsideKind::FaceGen), r.Count(OutsideKind::Voice), r.Count(OutsideKind::Seq), r.warnings.size(), r.errors.size(), r.pending.size());
+        for (const auto& e : r.errors) printf("    error: %s\n", e.c_str());
+        for (size_t i = 0; i < r.warnings.size() && i < 12; ++i) printf("    warning: %s\n", r.warnings[i].c_str());
+        for (const auto& n : r.notes) printf("    note: %s\n", n.c_str());
+        size_t shown = 0;
+        for (const auto& f : r.files)
+            if (shown++ < 12) printf("    %s %s <- %s [%s]\n", OutsideKindName(f.kind), f.path.c_str(), f.oldPath.empty() ? "(changed)" : f.oldPath.c_str(), f.source.c_str());
+        if (c.dryRun) continue;
+        // read back every staged file
+        size_t bad = 0, nifs = 0;
+        for (const auto& f : r.files) {
+                    Bytes b = ReadBytes(std::filesystem::path(c.stagingDir) / std::wstring(f.path.begin(), f.path.end()));
+            if (b.empty() && f.size) ++bad;
+            if (f.kind == OutsideKind::FaceGen && f.path.size() > 4 && eslify5::LowerS(f.path.substr(f.path.size() - 4)) == ".nif") {
+                ++nifs;
+                std::vector<std::string> s;
+                std::string why;
+                if (!NifAllStrings(b, &s, &why)) ++bad;
+            }
+        }
+        printf("    read back: %zu staged files, %zu FaceGeom meshes parsed, %zu problems\n", r.files.size(), nifs, bad);
+        CHECK(bad == 0 && r.errors.empty());
+    }
 }
