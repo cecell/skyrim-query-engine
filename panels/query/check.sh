@@ -12,13 +12,15 @@ export SKQE_TEST_MODE=1
 [ -f "$H" ] || { echo "FAIL: $H not built (SDK build.cmd)"; exit 1; }
 [ -f "$DLL" ] || { echo "FAIL: $DLL not built - run build.cmd first"; exit 1; }
 # ./check.sh --fixtures : also rewrite the results fixtures (incl. texture-*.json) in C:/dbwork/panels/skqe-test-data/results
+# (or in $SKQE_QUERY_FIXTURE_DIR when it is set, a Windows path with forward slashes)
 # from a temp copy of the tiny dbs with hand-injected mesh / texture-reference rows (make_texture_fixture_dbs.py).
 if [ "$1" = "--fixtures" ]; then
   TMPD="$(mktemp -d)"
   python "$HERE/make_texture_fixture_dbs.py" "$(cygpath -w "$TMPD")" > /dev/null || { echo "FAIL: make_texture_fixture_dbs.py"; exit 1; }
   TINY="$(cygpath -m "$TMPD")"
   export SKQE_QUERY_TEXTURES=1
-  export SKQE_QUERY_FIXTURE_DIR='C:/dbwork/panels/skqe-test-data/results'
+  # SKQE_QUERY_FIXTURE_DIR set beforehand (e.g. a temp copy of the results folder) wins over the shared folder.
+  export SKQE_QUERY_FIXTURE_DIR="${SKQE_QUERY_FIXTURE_DIR:-C:/dbwork/panels/skqe-test-data/results}"
 fi
 OUT="$(mktemp)"
 "$H" --selftest --path plugins_db="$TINY/tiny_plugins.db" --path assets_db="$TINY/tiny_assets.db" "$DLL" > "$OUT" 2>&1

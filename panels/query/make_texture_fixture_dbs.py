@@ -13,7 +13,7 @@ import shutil
 import sqlite3
 import sys
 
-TINY = r"C:\dbwork\panels\skqe-test-data\schema17"
+TINY = r"C:\dbwork\panels\skqe-test-data\schema19"
 
 
 def main():
@@ -22,21 +22,34 @@ def main():
     for n in ("tiny_plugins.db", "tiny_assets.db"):
         shutil.copyfile(os.path.join(TINY, n), os.path.join(out, n))
     a = sqlite3.connect(os.path.join(out, "tiny_assets.db"))
-    # paths: 7 = the mesh
-    a.execute("INSERT INTO paths(path_id,path,dir,name,ext,kind) VALUES(7,'meshes\\tiny\\sword.nif','meshes\\tiny','sword.nif','nif','mesh')")
-    a.execute("INSERT INTO files(file_id,path_id,root_id,archive_id,size,mtime,in_data,is_winner) VALUES(8,7,1,NULL,900,1795117078,1,1)")
-    a.execute("INSERT INTO nif_textures(file_id,idx,block,slot,texture,path_id) VALUES(8,0,'BSShaderTextureSet',0,'textures\\tiny\\a.dds',4)")
-    a.execute("INSERT INTO nif_textures(file_id,idx,block,slot,texture,path_id) VALUES(8,1,'BSShaderTextureSet',1,'textures\\tiny\\a_n.dds',NULL)")
+    # The ids of the tiny databases depend on how they were made: look them up by path, then add the new rows
+    # after the highest existing ids.
+    tex = a.execute("SELECT path_id FROM paths WHERE path='textures\\tiny\\a.dds'").fetchone()
+    assert tex, "tiny_assets.db has no textures\\tiny\\a.dds"
+    tex = tex[0]
+    loose = a.execute("SELECT file_id FROM files WHERE path_id=? AND archive_id IS NULL AND root_id=1", (tex,)).fetchone()
+    assert loose, "tiny_assets.db has no loose textures\\tiny\\a.dds in Data"
+    loose = loose[0]
+    mesh_path = a.execute("SELECT max(path_id) + 1 FROM paths").fetchone()[0]
+    mesh_file = a.execute("SELECT max(file_id) + 1 FROM files").fetchone()[0]
+    staged_file = mesh_file + 1
+    stage_root = a.execute("SELECT max(root_id) + 1 FROM roots").fetchone()[0]
+    a.execute("INSERT INTO paths(path_id,path,dir,name,ext,kind) VALUES(?,'meshes\\tiny\\sword.nif','meshes\\tiny','sword.nif','nif','mesh')", (mesh_path,))
+    a.execute("INSERT INTO files(file_id,path_id,root_id,archive_id,size,mtime,in_data,is_winner) VALUES(?,?,1,NULL,900,1795117078,1,1)", (mesh_file, mesh_path))
+    a.execute("INSERT INTO nif_textures(file_id,idx,block,slot,texture,path_id) VALUES(?,0,'BSShaderTextureSet',0,'textures\\tiny\\a.dds',?)", (mesh_file, tex))
+    a.execute("INSERT INTO nif_textures(file_id,idx,block,slot,texture,path_id) VALUES(?,1,'BSShaderTextureSet',1,'textures\\tiny\\a_n.dds',NULL)", (mesh_file,))
     # a staging root (one folder per mod) with its own loose copy of a.dds, winning over the Data copy
-    a.execute("INSERT INTO roots(root_id,kind,name,path,priority,file_count,total_size) VALUES(2,'staging','Tiny Mod A','C:\\stage\\Tiny Mod A\\',1,1,136)")
-    a.execute("UPDATE files SET is_winner=0 WHERE file_id=4")
-    a.execute("INSERT INTO files(file_id,path_id,root_id,archive_id,size,mtime,in_data,is_winner) VALUES(9,4,2,NULL,136,1795117078,0,1)")
+    a.execute("INSERT INTO roots(root_id,kind,name,path,priority,file_count,total_size) VALUES(?,'staging','Tiny Mod A','C:\\stage\\Tiny Mod A\\',1,1,136)", (stage_root,))
+    a.execute("UPDATE files SET is_winner=0 WHERE file_id=?", (loose,))
+    a.execute("INSERT INTO files(file_id,path_id,root_id,archive_id,size,mtime,in_data,is_winner) VALUES(?,?,?,NULL,136,1795117078,0,1)", (staged_file, tex, stage_root))
     a.commit()
     a.close()
     p = sqlite3.connect(os.path.join(out, "tiny_plugins.db"))
     arm = p.execute("SELECT path_id FROM ref_paths WHERE type='ARMO' AND path='ICON'").fetchone()
     wea = p.execute("SELECT path_id FROM ref_paths WHERE type='WEAP' AND path='MODL'").fetchone()
-    assert arm and wea, "ref_paths has no ARMO MOD? / WEAP MODL row"
+    assert arm and wea, "ref_paths has no ARMO ICON / WEAP MODL row"
+    assert p.execute("SELECT 1 FROM forms WHERE form_key=2051 AND plugin_no=0 AND type='ARMO'").fetchone(), "no ARMO TinyCuirass"
+    assert p.execute("SELECT 1 FROM forms WHERE form_key=2049 AND plugin_no=1 AND type='WEAP'").fetchone(), "no WEAP TinySword in TinyPatch"
     p.execute("INSERT INTO asset_refs(form_key,plugin_no,path,path_id) VALUES(2051,0,'textures\\tiny\\a.dds',?)", (arm[0],))
     p.execute("INSERT INTO asset_refs(form_key,plugin_no,path,path_id) VALUES(2049,1,'meshes\\tiny\\sword.nif',?)", (wea[0],))
     p.commit()

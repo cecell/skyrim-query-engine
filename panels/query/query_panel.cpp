@@ -355,7 +355,7 @@ public:
         Result kr;
         kr.kind = Result::Kind::Rows;
         kr.interpreted = "hand-crafted rows with every cell kind";
-        kr.sql = "SELECT 1 FROM a.asset_refs";
+        kr.sql = "SELECT 1 FROM asset_refs r JOIN assets.paths p ON p.path = r.path";   // plugins + attached assets: db both
         kr.columns = {"form", "edid", "name", "plugin", "count", "weight", "chance %", "chain", "keywords", "file", "where", "status", "note"};
         kr.rows = {{"Tiny.esm:000801", "TinySword", "Tiny Sword", "Tiny.esm", "3", "9.5", "16.7", "Tiny.esm:000801 -> TinyPatch.esp:000800",
                     "2 items: TinyKw [KYWD Tiny.esm:000900] | VendorItem", "meshes\\weapons\\tiny.nif", "loose (Data)", "ok", "free text"},
