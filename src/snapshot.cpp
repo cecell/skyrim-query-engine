@@ -416,16 +416,10 @@ bool BuildStatsText(const StatsInput& in, std::string* text, std::string* error)
     }
     line("total rows: " + std::to_string(totalRows));
 
-    // The child tables of a build with SKQE_FK_CHILD=rowid have a <table>_form index each: counted, not listed. The
-    // others, one line per table. (Schema 19 has no <table>_key indexes on the type and child tables.)
+    // One line per table. (Schema 19 has no <table>_key indexes on the type and child tables.)
     line("# indexes");
-    size_t keyIndexes = 0;
-    std::vector<std::pair<std::string, std::string>> others;
-    for (const auto& ix : indexes) {
-        if (ix.second == ix.first + "_form" && ix.first.compare(0, 2, "t_") == 0) ++keyIndexes;
-        else others.push_back(ix);
-    }
-    line("total: " + std::to_string(indexes.size()) + (keyIndexes ? " (" + std::to_string(keyIndexes) + " are <table>_form, not listed)" : std::string()));
+    const auto& others = indexes;
+    line("total: " + std::to_string(indexes.size()));
     for (size_t i = 0; i < others.size();) {
         std::string l = others[i].first + ":";
         const std::string tbl = others[i].first;

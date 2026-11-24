@@ -379,32 +379,6 @@ const EngineForm kEngineForms[] = {
 };
 constexpr char kEngineName[] = "SkyrimSE.exe";
 
-// Build-time switches, for measuring the two layouts of the redesign (schema 19). Unset = the default.
-// A database remembers what it was built with (skqe_meta, and the tables themselves): sync and db add read that.
-bool EnvIs(const char* name, const char* value) {
-    char buf[32];
-    const DWORD n = GetEnvironmentVariableA(name, buf, sizeof(buf));
-    return n > 0 && n < sizeof(buf) && Lower(buf) == value;
-}
-// SKQE_FK_CHILD=rowid: child tables are plain rowid tables with an index on (form_id, idx) built after the decode.
-// Default: WITHOUT ROWID, primary key (form_id, idx).
-bool ChildRowidBuild() {
-    static const bool v = EnvIs("SKQE_FK_CHILD", "rowid");
-    return v;
-}
-// SKQE_FK_FORM_REFS=R: t_form_refs(form_id, ref_key, path_id) plus an index on form_id. Default (C): clustered,
-// t_form_refs(form_id, n, ref_key, path_id) WITHOUT ROWID, primary key (form_id, n).
-bool RefsClusteredBuild() {
-    static const bool v = !EnvIs("SKQE_FK_FORM_REFS", "r");
-    return v;
-}
-// Whether an existing database's t_form_refs is the clustered layout (has the column n).
-bool RefsClustered(Db& db) {
-    std::string e;
-    Stmt q{db.Prepare("SELECT count(*) FROM pragma_table_info('t_form_refs') WHERE name = 'n'", &e)};
-    return q.st && sqlite3_step(q.st) == SQLITE_ROW && sqlite3_column_int(q.st, 0) > 0;
-}
-
 // ---- Rows flowing from the decode workers to the writer ----
 
 struct FormRow {
@@ -1667,13 +1641,6 @@ const Extra kExtras[] = {
      "DROP INDEX IF EXISTS subrecord_overflow_key; DROP INDEX IF EXISTS subrecord_raw_key;"},
     {"idx_refs_to", "index t_form_refs(ref_key): what references a form", true,
      "CREATE INDEX IF NOT EXISTS form_refs_ref ON t_form_refs(ref_key);", "DROP INDEX IF EXISTS form_refs_ref;"},
-    // The clustered t_form_refs (primary key (form_id, n)) already answers "what a form references": nothing to build.
-    // The rowid variant (SKQE_FK_FORM_REFS=R) gets an index on form_id.
-    {"idx_refs_from", "what a form references: the clustered t_form_refs is its own index (index on form_id with SKQE_FK_FORM_REFS=R)",
-     true, nullptr, "DROP INDEX IF EXISTS form_refs_from;",
-     [](ExtraContext& c, std::string* e) {
-         return RefsClustered(c.db) || c.db.Exec("CREATE INDEX IF NOT EXISTS form_refs_from ON t_form_refs(form_id);", e);
-     }},
     // Predesigned (off by default): xEdit filters that need them (XEDIT_FILTERS.md).
     {"idx_persistent_type", "partial index forms(type) of persistent forms: 'only persistent' filters by type",
      false, "CREATE INDEX IF NOT EXISTS forms_persistent_type ON forms(type, plugin_no) WHERE flags & 0x400;",
@@ -1800,8 +1767,7 @@ bool UsableName(const std::string& name) {
 }
 
 // The physical table of a type or child table (the natural name is a view): a type table is keyed by forms.id (id), a
-// child table by (form_id, idx) WITHOUT ROWID; the TES4 header tables (no forms row) by plugin_no. SKQE_FK_CHILD=rowid:
-// child tables are rowid tables, with an index on (form_id, idx) built after the decode (BuildChildIndexes).
+// child table by (form_id, idx) WITHOUT ROWID; the TES4 header tables (no forms row) by plugin_no.
 std::string TableDdl(const TableDef& t) {
     std::string sql = "CREATE TABLE " + Quote(t.PhysicalName()) + "(\n  ";
     const bool child = !t.fs.empty();
@@ -1812,18 +1778,14 @@ std::string TableDdl(const TableDef& t) {
     }
     for (const auto& c : t.columns) sql += ",\n  " + Quote(c.name) + (c.sqlType.empty() ? "" : " " + c.sqlType);
     if (!child) return sql + "\n);\n";
-    if (ChildRowidBuild()) return sql + "\n);\n";
     return sql + ",\n  PRIMARY KEY(" + t.KeyColumn() + ", idx)\n) WITHOUT ROWID;\n";
 }
 
-// t_form_refs: one row per FormID inside a record. Clustered (default): primary key (form_id, n), n = the reference's
-// number within its copy; else a rowid table (index form_refs_from built as the idx_refs_from extra).
+// t_form_refs: one row per FormID inside a record, clustered: primary key (form_id, n), n = the reference's number
+// within its copy.
 std::string FormRefsDdl() {
-    if (RefsClusteredBuild())
-        return "CREATE TABLE t_form_refs(\n  form_id INTEGER NOT NULL,\n  n       INTEGER NOT NULL,\n  ref_key INTEGER NOT NULL,\n"
-               "  path_id INTEGER NOT NULL REFERENCES ref_paths,\n  PRIMARY KEY(form_id, n)\n) WITHOUT ROWID;\n";
-    return "CREATE TABLE t_form_refs(\n  form_id INTEGER NOT NULL,\n  ref_key INTEGER NOT NULL,\n"
-           "  path_id INTEGER NOT NULL REFERENCES ref_paths\n);\n";
+    return "CREATE TABLE t_form_refs(\n  form_id INTEGER NOT NULL,\n  n       INTEGER NOT NULL,\n  ref_key INTEGER NOT NULL,\n"
+           "  path_id INTEGER NOT NULL REFERENCES ref_paths,\n  PRIMARY KEY(form_id, n)\n) WITHOUT ROWID;\n";
 }
 
 // Every physical data table: the type and child tables and t_form_refs.
@@ -1832,16 +1794,6 @@ bool CreateDataTables(Db& db, const Schema& schema, std::string* error) {
     for (const auto& td : schema.tables())
         if (!db.Exec(TableDdl(td), error)) return false;
     return true;
-}
-
-// SKQE_FK_CHILD=rowid: the (form_id, idx) index of every child table.
-bool BuildChildIndexes(Db& db, const Schema& schema, std::string* error) {
-    std::string sql;
-    for (const auto& t : schema.tables())
-        if (!t.fs.empty())
-            sql += "CREATE INDEX " + Quote(t.PhysicalName() + "_form") + " ON " + Quote(t.PhysicalName()) + "(" + t.KeyColumn() +
-                   ", idx);\n";
-    return db.Exec(sql, error);
 }
 
 // The columns a compatibility view shows: form_key, plugin_no, [idx,] the data columns (schema 18's order).
@@ -2012,7 +1964,6 @@ struct RowSink {
     int64_t nextPathId = 1;
     int64_t rows = 0, refs = 0;
     std::vector<std::vector<Cell>> coed;  // kCoedTable rows, for ResolveCoed
-    bool refsClustered = true;            // t_form_refs has the column n (primary key (form_id, n))
 
     bool Prepare(Db& db, const Schema& schema, std::string* error) {
         insTable.resize(schema.tables().size());
@@ -2023,8 +1974,7 @@ struct RowSink {
         }
         insOverflow.st = db.Prepare("INSERT INTO subrecord_overflow VALUES(?,?,?,?,?)", error);
         insRaw.st = db.Prepare("INSERT INTO subrecord_raw VALUES(?,?,?,?,?,?,?)", error);
-        refsClustered = RefsClustered(db);
-        insRef.st = db.Prepare(refsClustered ? "INSERT INTO t_form_refs VALUES(?,?,?,?)" : "INSERT INTO t_form_refs VALUES(?,?,?)", error);
+        insRef.st = db.Prepare("INSERT INTO t_form_refs VALUES(?,?,?,?)", error);
         insPath.st = db.Prepare("INSERT INTO ref_paths VALUES(?,?,?)", error);
         insRbNode.st = db.Prepare("INSERT INTO rb_nodes VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", error);
         insRbLayout.st = db.Prepare("INSERT INTO rb_layouts VALUES(?,?,?)", error);
@@ -2067,8 +2017,7 @@ struct RowSink {
     // One t_form_refs row: the copy (forms.id), the reference's number within it, what it references, the field.
     bool InsertRef(int64_t formId, int64_t n, int64_t refKey, int64_t pathId) {
         insRef.Int(1, formId);
-        if (refsClustered) insRef.Int(2, n).Int(3, refKey).Int(4, pathId);
-        else insRef.Int(2, refKey).Int(3, pathId);
+        insRef.Int(2, n).Int(3, refKey).Int(4, pathId);
         return insRef.Run();
     }
 
@@ -2813,7 +2762,7 @@ bool BuildEarly(const BuildOptions& opt, const std::wstring& data, const std::ve
         putMeta("language", opt.language);
         putMeta("key_scheme", "form_key = owner plugin_no * 16777216 + object id (12-bit when the owner is light)");
         putMeta("id_scheme", "forms.id = 2^40 + plugin_no * 2^24 + the record's index in its plugin");
-        putMeta("child_tables", ChildRowidBuild() ? "rowid" : "without_rowid");
+        putMeta("child_tables", "without_rowid");
         putMeta("build_state", "early");
     }
     if (!db.Exec("COMMIT", error)) return false;
@@ -3005,10 +2954,6 @@ int BuildDb(const BuildOptions& opt, std::string* error) {
             if (!db.Exec("CREATE INDEX rb_nodes_order ON rb_nodes(plugin_no, seq);", error)) return 1;
             say("rebuild data");
         }
-        if (ChildRowidBuild()) {
-            if (!BuildChildIndexes(db, schema, error)) return 1;
-            say("child table indexes");
-        }
         ExtraContext ctx{db, schema, catalog, opt.threads};
         if (earlyBuilt && failed.empty() && static_cast<size_t>(forms + engineRows) == winners.copies)
             ctx.earlyDb = Utf8(opt.out);
@@ -3129,7 +3074,7 @@ int BuildDb(const BuildOptions& opt, std::string* error) {
         putMeta("inputs_hash", InputsHash(inputsHash));
         putMeta("key_scheme", "form_key = owner plugin_no * 16777216 + object id (12-bit when the owner is light)");
         putMeta("id_scheme", "forms.id = 2^40 + plugin_no * 2^24 + the record's index in its plugin");
-        putMeta("child_tables", ChildRowidBuild() ? "rowid" : "without_rowid");
+        putMeta("child_tables", "without_rowid");
         std::string skipped;
         for (const auto& m : Schema::Modules())
             if (!modules.count(m.first)) skipped += (skipped.empty() ? "" : ",") + m.first;

@@ -1003,9 +1003,7 @@ WHAT IS IN IT (schema version 19)
   build time (lookups then scan the table), skqe db add to build later:
     idx_forms_key, idx_forms_plugin, idx_forms_type, idx_forms_edid,
     idx_forms_parent, idx_forms_flags (deleted), idx_plugin_masters,
-    idx_leftovers (overflow / raw), idx_refs_to (what references X),
-    idx_refs_from (what X references: t_form_refs is clustered by form, so
-    nothing to build by default)
+    idx_leftovers (overflow / raw), idx_refs_to (what references X)
   skqe_modules lists what is built; st_tables.module says which tables
   belong to which module or extra.
   form_refs       view: the xref, one row per FormID inside a record,
