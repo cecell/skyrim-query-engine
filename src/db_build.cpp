@@ -3127,11 +3127,9 @@ int BuildDb(const BuildOptions& opt, std::string* error) {
         if (rebuild) mod.Text(1, "rebuild").Text(2, NowIso()).Run();
         if (!db.Exec("COMMIT; ANALYZE main;", error)) return 1;  // main only: never touch the attached early file
         if (ctx.earlyAttached) {
+            // Not fatal: the database is committed, and closing the connection below detaches the early file anyway.
             std::string detachError;
-            if (!db.Exec("DETACH DATABASE early;", &detachError)) {
-                *error = "cannot detach the early database: " + detachError;
-                return 1;
-            }
+            if (!db.Exec("DETACH DATABASE early;", &detachError)) say("warning: cannot detach the early database yet: %s", detachError.c_str());
         }
         say("committed");
     }
