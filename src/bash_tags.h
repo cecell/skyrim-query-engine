@@ -134,6 +134,8 @@ struct EntryDelta {
 };
 std::vector<Value> ListEntries(const recdiff::SigMap& m, const std::string& field);
 std::string EntryKey(const Value& entry);
+// Sorts picked values into the canonical order of a set-like field (KWDA, SNAM, SPLO ...: order is no change); other fields are left alone.
+void SortIfSetLike(const std::string& field, std::vector<Value>* values);
 EntryDelta CompareEntries(const std::vector<Value>& src, const std::vector<Value>& master);
 
 // Applies every rule of `type` to an override: with the default table a rule fires when the plugin's value differs from ANY master's

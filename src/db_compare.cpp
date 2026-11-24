@@ -65,6 +65,8 @@ struct Side {
     std::unordered_map<int64_t, std::string> layout;  // layout_id -> "TYPE|sigs"
     std::map<std::string, std::set<std::string>> formidCols, jsonCols;  // table -> columns
     std::set<std::string> fieldTables;  // type and child tables: a union column can hold a key in an integer
+    std::set<std::string> physical;     // the physical t_<name> tables behind views (compared through the views)
+    std::set<std::string> views;        // the views that stand for tables (type and child tables, form_refs)
 
     std::string Plugin(int64_t no) const {
         auto it = plugin.find(no);
@@ -109,6 +111,14 @@ bool LoadSide(Side* s, std::string* error) {
     });
     s->jsonCols["subrecord_overflow"].insert("value");
     each("SELECT table_name FROM st_tables WHERE kind IN ('type', 'child')", [&](sqlite3_stmt* st) { s->fieldTables.insert(text(st, 0)); });
+    // Schema 19: the rows of a type or child table and of form_refs sit in t_<name> tables that refer to forms by id,
+    // and ids differ between a synced and a fresh database. They are compared through the views of the natural names
+    // (form_key, plugin_no, ...), and forms.id is skipped.
+    each("SELECT table_name, data_table FROM st_tables WHERE data_table IS NOT NULL AND data_table <> table_name",
+         [&](sqlite3_stmt* st) {
+             s->views.insert(text(st, 0));
+             s->physical.insert(text(st, 1));
+         });
     sqlite3_close(db);
     return true;
 }
@@ -199,7 +209,7 @@ void CompareTable(const Side* sides, TableResult* r, bool keep, const std::unord
             else if (col == "layout_id") kinds[c] = r->name == "rb_layouts" ? ColKind::Skip : ColKind::Layout;
             else if (fcols != s.formidCols.end() && fcols->second.count(col)) kinds[c] = ColKind::Key;
             else if (jcols != s.jsonCols.end() && jcols->second.count(col)) kinds[c] = ColKind::Json;
-            if (r->name == "form_names" && col == "id") kinds[c] = ColKind::Skip;
+            if ((r->name == "form_names" || r->name == "forms") && col == "id") kinds[c] = ColKind::Skip;
             if ((r->name == "skqe_modules" && col == "built_at") ||
                 (r->name == "skqe_version" && col != "ddl_version" && col != "dml_version"))
                 kinds[c] = ColKind::Skip;
@@ -366,8 +376,10 @@ bool CompareDbs(const std::wstring& a, const std::wstring& b, std::string* repor
         if (name.compare(0, 7, "sqlite_") == 0) continue;
         if (sql.find("VIRTUAL TABLE") != std::string::npos) continue;  // fts: integrity-check below
         if (name.compare(0, 9, "fts_names") == 0) continue;            // fts shadow tables
+        if (sides[0].physical.count(name)) continue;                    // compared through its view
         tables.push_back(name);
     }
+    for (const auto& v : sides[0].views) tables.push_back(v);  // the views of the type and child tables, form_refs
     std::vector<TableResult> results(tables.size());
     for (size_t i = 0; i < tables.size(); ++i) results[i].name = tables[i];
     // Biggest work first is unknown here; plenty of tables keep the threads busy.

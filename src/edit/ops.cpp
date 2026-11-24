@@ -8,10 +8,13 @@
 
 #include "edit/upgrade_le.h"
 #include "edit/vmad.h"
+#include "edit/nav_doormarker.h"
 #include "edit/nav_geometry.h"
 #include "db_build.h"
 #include "edit/nav_finalize.h"
 #include "edit/nav_finalize_view.h"
+#include "edit/nav_ops.h"
+#include "edit/nav_prims.h"
 #include "data_files.h"
 #include "itm.h"
 #include "plugin.h"
@@ -7278,6 +7281,11 @@ struct Editor::Impl {
         if (fromPath.empty()) return Fail("bad_op", std::string(opName) + " needs from, a plugin path");
         Document* src = Source(fromPath);
         if (!src) return false;
+        // What an earlier copy of the same op set (another source, localized or not) must not leak into this one: an op that copies
+        // from several plugins (drop-navmesh) would otherwise write a plain source's text through a localized source's rules.
+        inlineFrom = nullptr;
+        fromTables = nullptr;
+        localizeInto = false;
         copyMasterDir = DataDir(op);
         if (copyMasterDir.empty()) {
             size_t slash = src->path().find_last_of(L"\\/");
@@ -9899,6 +9907,8 @@ struct Editor::Impl {
 #include "edit/ops_navfinalize.inc"
 #include "edit/ops_regen.inc"
 #include "edit/ops_regen_loc.inc"
+#include "edit/ops_navops.inc"
+#include "edit/ops_navprims.inc"
 
     bool Dispatch(const Value& op) {
         if (op.kind() != Value::Kind::Map) return Fail("bad_op", "an op is a JSON object");
@@ -9985,6 +9995,18 @@ struct Editor::Impl {
         if (name == "snap-edge-to-cell-border") return OpSnapEdge(op);
         if (name == "finalize-navmesh") return OpFinalizeNavmesh(op);
         if (name == "regenerate-locations") return OpRegenerateLocations(op);
+        if (name == "drop-navmesh") return OpDropNavmesh(op, false);
+        if (name == "undelete-navmesh") return OpDropNavmesh(op, true);
+        if (name == "delete-navmesh") return OpDeleteNavmesh(op);
+        if (name == "add-triangles") return OpAddTriangles(op);
+        if (name == "remove-triangles") return OpRemoveTriangles(op);
+        if (name == "flip-triangle") return OpFlipTriangle(op);
+        if (name == "set-navmesh-geometry") return OpSetNavGeometry(op);
+        if (name == "add-navmesh") return OpAddNavmesh(op);
+        if (name == "trim-navi") return OpTrimNavi(op);
+        if (name == "remove-navi") return OpRemoveNavi(op);
+        if (name == "move-record") return OpMoveRecord(op);
+        if (name == "split-disconnected-parts") return OpSplitDisconnectedParts(op);
         if (name == "undelete-refs") return OpClean(op, true, false);
         if (name == "clean-itm") return OpClean(op, false, true);
         if (name == "clean") return OpClean(op, true, true);
@@ -11735,8 +11757,8 @@ const char* OpHelp() {
       filter and touches count, a superset), the doors whose teleport marker lies in the cell get a door link on the
       triangle under it and an XNDP, a changed navmesh gets the save-time rules (its cover list, its grid, door XNDP;
       clockwise triangles are listed ("clockwise":"rewind" turns over the cases the Creation Kit's output shows),
-      islands (triangles joined by shared vertex pairs) are reported with what the Creation Kit would make of them, never split
-      off; a navmesh with no triangles: the empty_navmesh question, "empty-navmeshes" ask by default, delete saves it as a deleted
+      disconnected parts (triangles joined by shared vertex pairs) are reported with what the Creation Kit would make of them, and split off only
+      with "split-disconnected-parts":"yes" (ask refuses with the question split_disconnected_parts; "split-formids" next or ck); a navmesh with no triangles: the empty_navmesh question, "empty-navmeshes" ask by default, delete saves it as a deleted
       record and removes the links to it, as the Creation Kit does, keep leaves it; only an override the output plugin holds is
       deleted: one held by another plugin is left alone with a warning; one the output plugin made is not saved at all, as the Creation Kit
       does, and its info entry goes (in a neighbour cell only with delete; otherwise a warning)), and the navmesh info entries of the cell's and of the
@@ -11779,6 +11801,54 @@ const char* OpHelp() {
       when the location is an override or a form of a master is looked at (needs_data). Not seen in the Creation Kit:
       ACEC / RCEC (cells), RCEP, a master's interior persistent references (listed like the temporary ones), and why
       one delete of a disabled unique actor wrote no RC list.
+)" R"(  {"op":"drop-navmesh","navmesh":N[,"from":"Plugin.esm"][,"patch":"ask|yes|no|explain"][,"scope":"ask|pair|load-order"][,"name":"X.esp"][,"out-dir":D][,"esl":"auto|yes|no"][,"door-markers":"fix|report"][,"door-marker-ignore-box-over":N] + the finalize options}
+  {"op":"undelete-navmesh", ...the same}
+      drop-navmesh moves every vertex of the navmesh N (Owner.esm:XXXXXX) down so the lowest sits at z -29999 (the shape stays),
+      then finalizes its cell. "from" is the plugin that holds the navmesh (the Dropped NAVM Plugin; default: its owner, for
+      undelete the plugin that deletes it). The question navmesh_patch ("patch" ask by default) is: make a patch for the load order
+      if one is needed? patch explain lists every step and writes nothing. patch no: the document is the plugin that holds the
+      navmesh (not written in the data folder): the drop and a finalize of the cell (the plugin and the load order before it).
+      patch yes: the document is a new, empty plugin: the winning navmeshes of the cell and its orthogonal neighbours, the load
+      doors found by position (persistent ones in the world's persistent cell too), their partner doors and the cells they lead
+      to are copied from the plugins in scope, the navmesh from its own plugin; the question patch_scope (scope pair: the Dropped
+      NAVM Plugin, the Override Plugin and their masters; load-order: and every plugin holding a winning record there) is asked
+      only when other plugins hold them. The result's navmesh_op names the patch (patch_name: "<A>-<B> patch.esp" or "<A> LO
+      NAVM patch.esp", 80 characters at most; an existing name asks patch_name_numbered), its scope, masters, the records
+      copied, the finalize report, and doors_needing_marker_fix (door markers that no longer land on a live navmesh). "door-markers"
+      fix (default) moves each such marker in front of its door (up to 300 units; the partner door's XTEL position and heading in the
+      patch; door_markers_moved lists before and after; a door with no place is in doors_for_manual_handling with the reason, a warning,
+      the op still succeeds); report only lists them. "door-marker-ignore-box-over" (default 700): a placed object whose box has a
+      half extent over it in x or y is left out when looking for free ground, since the OBND box of a building is not solid.
+      The patch is cleaned of records identical to the copy its masters give them, of ITMs and of unused masters (a plugin that
+      holds a copy of a record the patch overrides stays a master), and ESL-flagged when it qualifies.
+      undelete-navmesh first fills the deleted navmesh again from its last version among the plugin's masters (none:
+      no_master_copy; the navmesh is new there: delete-navmesh).
+  {"op":"delete-navmesh","navmesh":N[+ the finalize options]}
+      A navmesh the plugin made (an override: not_owned, use drop-navmesh) is removed with every reference in the plugin: edge
+      links to it in its navmeshes, the XNDP of doors that name it, its info entry and the list entries that name it. No record is
+      left, no info entry, and the next object ID stays. Routes of the path list (NVPP) through it ask nvpp_route (they are not
+      re-routed). What other plugins of the load order hold of it is listed (external_references) and not edited. Then the cell is
+      finalized.
+)" R"(  {"op":"add-triangles","form":N,"vertices":[{x,y,z}..],"triangles":[{"v":[a,b,c],"slots":[..],"flags":N,"cover":N}..]}
+  {"op":"remove-triangles","form":N,"triangles":[i..][,"prune-vertices":true]}
+      Triangles appended, or taken out (the others renumbered down, neighbour slots to a removed one open, its edge links and door links gone, the
+      link table's last entry into the hole). The result's stale lists the grid, the cover list, portals other navmeshes hold into renumbered
+      triangles and the doors' XNDP.
+  {"op":"flip-triangle","form":N,"triangle":i[,"mode":"ck|full"]}
+      ck: what the Creation Kit does to a clockwise triangle (entries 0 and 1 trade places); full: every slot stays on its edge.
+  {"op":"set-navmesh-geometry","form":N,"vertices":..,"triangles":..,"edge-links":[{"type":0,"navmesh":F,"triangle":N}..],"door-links":[{"triangle":N,"door":F}..][,"cover":[i..]][,"grid":"build|empty|keep"]}
+  {"op":"add-navmesh","cell":C, ...the same geometry [,"grid":"build|empty"][,"navi":true,"objectId":..]}
+      The geometry replaced wholesale (the header kept; grid build, empty or keep, cover list built unless given); a new NAVM in a cell (its info entry with navi,
+      the NAVI taken from the last master that has one, cut to its NVER, NVPP and the entry: no master is added for it).
+  {"op":"trim-navi","keep":[N..][,"nvpp":"drop|keep"]}   {"op":"remove-navi"}
+  {"op":"move-record","form":F,"before":G | "after":G | "to":"first|last"}
+      The plugin's NAVI cut to chosen info entries / removed; a record's place within its group (a cell takes its children).
+  {"op":"split-disconnected-parts","form":N[,"split-formids":"next|ck"][,"split-neighbours":"keep|write"]}
+      A navmesh with several disconnected parts is split as the Creation Kit does when it saves: the part with triangle 0 stays, each other part
+      is a new navmesh of the cell (FormIDs: the next object ID and up, or +0x5100 once per run as the Creation Kit); every triangle of the navmeshes made
+      gets flag 0x800; the neighbours' portals into moved or renumbered triangles are removed (not those of navmeshes the plugin does not hold with
+      split-neighbours keep, the default: they are listed), door links move (a staying door's XNDP is left). Only a navmesh whose every edge is consistent
+      (split_blocked). Needs --data.
 )" R"(  Conditions: set CTDA[n].type_flags changing the Use Global bit needs the
       new comparison value in the same op ("comp_value": a GLOB, or a number),
       unless it is zero (force zeroes it); set CTDA[n].run_on clears the
@@ -12008,6 +12078,11 @@ const std::vector<ConfirmKind>& ConfirmKinds() {
         {"too_far", "snap-edge-to-cell-border: the edge is more than 64 units from the cell line"},
         {"split_tjunction", "finalize-navmesh: a border edge of the cell would be split where a neighbour's vertex lies along it"},
         {"empty_navmesh", "finalize-navmesh: a navmesh has no triangles: it becomes a deleted record and the links to it are removed"},
+        {"navmesh_patch", "drop-navmesh, undelete-navmesh: make a patch for the load order (patch yes), or change the plugin that holds the navmesh (patch no)"},
+        {"patch_scope", "drop-navmesh, undelete-navmesh: other plugins hold winning navmeshes or load doors in the cells around: a patch for the two plugins only (pair), or for the load order"},
+        {"patch_name_numbered", "drop-navmesh, undelete-navmesh: the suggested patch name exists: add a number to it"},
+        {"split_disconnected_parts", "finalize-navmesh: navmeshes have several disconnected parts that the Creation Kit would split into new navmeshes when it saves: split them (split-disconnected-parts yes) or leave them (no)"},
+        {"nvpp_route", "delete-navmesh: routes of the navmesh path list (NVPP) go through the navmesh; they are left as they are (not re-routed)"},
         {"unknown_area", "an exterior reference's new position is in no cell with land (it leaves the world's known area)"},
         {"persistence_needed", "a placed reference the Creation Kit keeps persistent (it has a reason) loses its Persistent flag (force does not pass it)"},
         {"make_persistent", "a field now points at a temporary placed reference that must be persistent: set its Persistent flag"},
@@ -12065,6 +12140,11 @@ std::string ResultJson(const OpResult& r) {
         Value s;
         std::string err;
         if (ParseJson(r.stale, &s, &err)) v.Set("stale", std::move(s));
+    }
+    if (!r.navops.empty()) {
+        Value s;
+        std::string err;
+        if (ParseJson(r.navops, &s, &err)) v.Set("navmesh_op", std::move(s));
     }
     if (!r.report.empty()) {
         Value s;

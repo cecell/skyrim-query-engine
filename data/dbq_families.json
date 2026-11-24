@@ -1464,6 +1464,92 @@
     }
    ]
   },
+ {
+  "id": "a_mods_with_file",
+  "db": "assets",
+  "group": "Files",
+  "title": "mods that contain {file}",
+  "slots": [
+   {
+    "name": "file",
+    "kind": "file"
+   }
+  ],
+  "options": {
+   "winner_only": "AND f.is_winner AND NOT (f.archive_id IS NOT NULL AND coalesce(a.loaded_by, '') = '')",
+   "losers_only": "AND NOT (f.is_winner AND NOT (f.archive_id IS NOT NULL AND coalesce(a.loaded_by, '') = ''))",
+   "loose_only": "AND f.archive_id IS NULL",
+   "in_bsa_only": "AND f.archive_id IS NOT NULL"
+  },
+  "count": "count(*)",
+  "unit": "copies",
+  "sql": "SELECT CASE WHEN f.archive_id IS NULL THEN CASE WHEN r.kind = 'data' THEN 'loose (' || r.name || ')' ELSE r.name END ELSE ap.path END AS source, CASE WHEN f.archive_id IS NULL THEN '' WHEN a.loaded_by = 'ini' THEN 'Skyrim.ini' WHEN a.loaded_by = 'plugin' THEN coalesce(a.plugin, '') WHEN coalesce(a.loaded_by, '') = '' THEN 'not loaded' ELSE a.loaded_by END AS plugin, CASE WHEN (f.is_winner AND NOT (f.archive_id IS NOT NULL AND coalesce(a.loaded_by, '') = '')) THEN 'Yes' ELSE 'No' END AS winner, f.size, p.path AS file FROM files f JOIN paths p ON p.path_id = f.path_id JOIN roots r ON r.root_id = f.root_id LEFT JOIN files af ON af.file_id = f.archive_id LEFT JOIN paths ap ON ap.path_id = af.path_id LEFT JOIN archives a ON a.file_id = f.archive_id WHERE f.path_id IN (SELECT id FROM s_file) {opts} ORDER BY (f.is_winner AND NOT (f.archive_id IS NOT NULL AND coalesce(a.loaded_by, '') = '')) DESC, CASE WHEN f.archive_id IS NULL THEN 1000000 WHEN coalesce(a.loaded_by, '') = '' THEN -1 ELSE coalesce(a.load_rank, 0) END DESC, source",
+  "note": "Mods are named only when the asset database was built with --staging (one folder per mod); otherwise loose files show as \"loose (Data)\". A BSA shows its archive path and the plugin that loads it. The winning copy comes first.",
+  "wordings": [
+   "mods with file {file}",
+   "mods that contain {file}",
+   "mods containing {file}",
+   "which mods have {file}",
+   "which mods contain {file}",
+   "which mods ship {file}",
+   "what mods have the file {file}",
+   "which mods include {file}",
+   "mods with the texture {file}",
+   "mods with the mesh {file}"
+  ],
+  "tests": [
+   {
+    "q": "mods with file femalehead.dds",
+    "min_rows": 1
+   }
+  ]
+ },
+ {
+  "id": "b_records_using_texture",
+  "db": "both",
+  "group": "Meshes and textures",
+  "title": "records that use the texture {texture}",
+  "slots": [
+   {
+    "name": "texture",
+    "kind": "texture"
+   }
+  ],
+  "defaults": {
+   "winner": "AND f.is_winner"
+  },
+  "options": {
+   "all_copies": {
+    "drop": [
+     "winner"
+    ]
+   },
+   "in_plugin": "AND r.plugin_no IN (SELECT id FROM s_plugin)",
+   "direct_only": "AND r.via = ''",
+   "via_mesh_only": "AND r.via <> ''"
+  },
+  "count": "count(DISTINCT form)",
+  "unit": "records",
+  "sql": "SELECT pl.name AS plugin, o.name || ':' || printf('%06X', r.form_key & 16777215) || CASE WHEN f.edid IS NOT NULL AND f.edid <> '' THEN ' ' || f.edid ELSE '' END AS form, f.type, rp.path AS field, r.via AS via FROM (SELECT a1.form_key, a1.plugin_no, a1.path_id, '' AS via FROM asset_refs a1 WHERE a1.path IN (SELECT txt FROM s_texture) UNION ALL SELECT a2.form_key, a2.plugin_no, a2.path_id, m.mesh || ' [' || m.slot || ']' AS via FROM (SELECT DISTINCT mp.path AS mesh, x.slot FROM nif_textures x JOIN files mf ON mf.file_id = x.file_id JOIN paths mp ON mp.path_id = mf.path_id WHERE x.path_id IN (SELECT id FROM s_texture WHERE id IS NOT NULL) AND mf.is_winner) m JOIN asset_refs a2 ON a2.path = m.mesh) r JOIN forms f ON f.form_key = r.form_key AND f.plugin_no = r.plugin_no JOIN plugins o ON o.plugin_no = r.form_key >> 24 JOIN plugins pl ON pl.plugin_no = r.plugin_no JOIN ref_paths rp ON rp.path_id = r.path_id WHERE 1 {defaults} {opts} ORDER BY (r.via = '') DESC, f.type, f.edid, form",
+  "note": "Direct: the record names the texture itself (a texture set's TX00...). Via: the record names a mesh whose textures include it; the via column gives the mesh and the slot.",
+  "wordings": [
+   "records using texture {texture}",
+   "records that use the texture {texture}",
+   "which records use the texture {texture}",
+   "which forms use the texture {texture}",
+   "forms using texture {texture}",
+   "plugins that reference the texture {texture}",
+   "which plugins use the texture {texture}",
+   "records with texture {texture}",
+   "what records need the texture {texture}"
+  ],
+  "tests": [
+   {
+    "q": "records using texture femalehead.dds",
+    "min_rows": 1
+   }
+  ]
+ },
   {
    "id": "a_textures_of_mesh",
    "db": "assets",
@@ -2650,7 +2736,7 @@
      "kind": "plugin"
     }
    ],
-   "sql": "SELECT p.name AS 'Plugin', coalesce(p.load_order, 'not active') AS 'Load order', CASE WHEN p.load_order IS NULL THEN '' WHEN p.is_light THEN printf('FE %03X', p.mod_index) ELSE printf('%02X', p.mod_index) END AS 'Mod index', printf('%.2f', p.hedr_version) AS 'Header version', t.form_version AS 'Form version', pf.master_forms AS 'Master Form Count', p.num_records AS 'Record count', printf('0x%X', p.header_flags) || ' ' || trim(CASE WHEN p.is_master THEN ' ESM' ELSE '' END || CASE WHEN p.is_light THEN ' ESL' ELSE '' END || CASE WHEN p.is_localized THEN ' Localized' ELSE '' END) AS 'Flags', CASE WHEN p.is_light THEN 'True' ELSE 'False' END AS 'Light', pf.eslable AS 'ESLable', CASE WHEN pf.esl_needs_1130 THEN 'needs game 1.6.1130 or newer' ELSE '' END AS 'ESLable note', p.author AS 'Author - CNAM', p.description AS 'Description - SNAM', (SELECT group_concat('[' || m.idx || '] ' || x.name, char(10)) FROM (SELECT * FROM plugin_masters WHERE plugin_no = p.plugin_no ORDER BY idx) m JOIN plugins x ON x.plugin_no = m.master_no) AS 'Masters', (SELECT count(*) FROM plugin_masters WHERE plugin_no = p.plugin_no) AS '#Masters', coalesce((SELECT group_concat(x.name, char(10)) FROM plugin_masters m JOIN plugins x ON x.plugin_no = m.master_no WHERE m.plugin_no = p.plugin_no AND x.load_order IS NULL AND x.file_exists), 'None') AS 'Deactivated masters', coalesce((SELECT group_concat(x.name, char(10)) FROM plugin_masters m JOIN plugins x ON x.plugin_no = m.master_no WHERE m.plugin_no = p.plugin_no AND NOT x.file_exists), 'None') AS 'Missing masters', CASE WHEN NOT EXISTS(SELECT 1 FROM plugin_masters WHERE plugin_no = p.plugin_no) THEN '' WHEN EXISTS(SELECT 1 FROM plugin_masters m JOIN plugins x ON x.plugin_no = m.master_no WHERE m.plugin_no = p.plugin_no AND NOT x.file_exists) THEN 'Missing' WHEN EXISTS(SELECT 1 FROM plugin_masters m JOIN plugins x ON x.plugin_no = m.master_no WHERE m.plugin_no = p.plugin_no AND x.load_order IS NULL) THEN 'Not active' ELSE 'All active' END AS 'MasterStatus', (SELECT count(*) FROM plugin_masters m WHERE m.master_no = p.plugin_no) AS '#Dependents', pf.deleted_refs AS 'Deleted references', pf.deleted_navm AS 'Deleted Navmeshes', coalesce(pf.itm, 'not built (skqe db add itm)') AS 'ITM records', CASE WHEN pf.deleted_refs > 0 OR pf.itm > 0 THEN 'True' WHEN pf.itm IS NULL THEN '' ELSE 'False' END AS 'Dirty', pf.invalid_refs AS 'Invalid references', p.size AS 'Size', datetime(p.mtime, 'unixepoch') AS 'Modified', p.load_error AS 'Error' FROM plugins p LEFT JOIN plugin_facts pf USING (plugin_no) LEFT JOIN tes4 t ON t.plugin_no = p.plugin_no WHERE p.plugin_no IN (SELECT id FROM s_plugin)",
+   "sql": "SELECT p.name AS 'Plugin', coalesce(p.load_order, 'not active') AS 'Load order', CASE WHEN p.load_order IS NULL THEN '' WHEN p.is_light THEN printf('FE %03X', p.mod_index) ELSE printf('%02X', p.mod_index) END AS 'Mod index', printf('%.2f', p.hedr_version) AS 'Header version', t.form_version AS 'Form version', pf.master_forms AS 'Master Form Count', p.num_records AS 'Record count', printf('0x%X', p.header_flags) || ' ' || trim(CASE WHEN p.is_master THEN ' ESM' ELSE '' END || CASE WHEN p.is_light THEN ' ESL' ELSE '' END || CASE WHEN p.is_localized THEN ' Localized' ELSE '' END) AS 'Flags', CASE WHEN p.is_light THEN 'True' ELSE 'False' END AS 'Light', pf.eslable AS 'ESLable', CASE WHEN pf.esl_needs_1130 THEN 'needs game 1.6.1130 or newer' ELSE '' END AS 'ESLable note', p.author AS 'Author - CNAM', p.description AS 'Description - SNAM', (SELECT group_concat('[' || m.idx || '] ' || x.name, char(10)) FROM (SELECT * FROM plugin_masters WHERE plugin_no = p.plugin_no ORDER BY idx) m JOIN plugins x ON x.plugin_no = m.master_no) AS 'Masters', (SELECT count(*) FROM plugin_masters WHERE plugin_no = p.plugin_no) AS '#Masters', coalesce((SELECT group_concat(x.name, char(10)) FROM plugin_masters m JOIN plugins x ON x.plugin_no = m.master_no WHERE m.plugin_no = p.plugin_no AND x.load_order IS NULL AND x.file_exists), 'None') AS 'Deactivated masters', coalesce((SELECT group_concat(x.name, char(10)) FROM plugin_masters m JOIN plugins x ON x.plugin_no = m.master_no WHERE m.plugin_no = p.plugin_no AND NOT x.file_exists), 'None') AS 'Missing masters', CASE WHEN NOT EXISTS(SELECT 1 FROM plugin_masters WHERE plugin_no = p.plugin_no) THEN '' WHEN EXISTS(SELECT 1 FROM plugin_masters m JOIN plugins x ON x.plugin_no = m.master_no WHERE m.plugin_no = p.plugin_no AND NOT x.file_exists) THEN 'Missing' WHEN EXISTS(SELECT 1 FROM plugin_masters m JOIN plugins x ON x.plugin_no = m.master_no WHERE m.plugin_no = p.plugin_no AND x.load_order IS NULL) THEN 'Not active' ELSE 'All active' END AS 'MasterStatus', (SELECT count(*) FROM plugin_masters m WHERE m.master_no = p.plugin_no) AS '#Dependents', pf.deleted_refs AS 'Deleted references', pf.deleted_navm AS 'Deleted Navmeshes', coalesce(pf.itm, 'not built (skqe db add itm)') AS 'ITM records', CASE WHEN pf.deleted_refs > 0 OR pf.itm > 0 THEN 'True' WHEN pf.itm IS NULL THEN '' ELSE 'False' END AS 'Dirty', pf.invalid_refs AS 'Invalid references', p.size AS 'Size', datetime(p.mtime, 'unixepoch') AS 'Modified', p.load_error AS 'Error' FROM plugins p LEFT JOIN plugin_facts pf USING (plugin_no) LEFT JOIN t_tes4 t ON t.plugin_no = p.plugin_no WHERE p.plugin_no IN (SELECT id FROM s_plugin)",
    "extra": [
     {
      "title": "Record types",
@@ -2959,7 +3045,7 @@
     "active_only": "AND p.load_order IS NOT NULL",
     "inactive_only": "AND p.load_order IS NULL"
    },
-   "sql": "SELECT p.load_order, p.name AS plugin, t.form_version, printf('%.2f', p.hedr_version) AS header_version FROM tes4 t JOIN plugins p ON p.plugin_no = t.plugin_no WHERE t.form_version = :number {opts} ORDER BY p.load_order IS NULL, p.load_order",
+   "sql": "SELECT p.load_order, p.name AS plugin, t.form_version, printf('%.2f', p.hedr_version) AS header_version FROM t_tes4 t JOIN plugins p ON p.plugin_no = t.plugin_no WHERE t.form_version = :number {opts} ORDER BY p.load_order IS NULL, p.load_order",
    "wordings": [
     "plugins with form version {number}",
     "form {number} plugins",
@@ -2986,7 +3072,7 @@
     "active_only": "AND p.load_order IS NOT NULL",
     "inactive_only": "AND p.load_order IS NULL"
    },
-   "sql": "SELECT p.load_order, p.name AS plugin, t.form_version, printf('%.2f', p.hedr_version) AS header_version FROM tes4 t JOIN plugins p ON p.plugin_no = t.plugin_no WHERE t.form_version < 44 {opts} ORDER BY p.load_order IS NULL, p.load_order",
+   "sql": "SELECT p.load_order, p.name AS plugin, t.form_version, printf('%.2f', p.hedr_version) AS header_version FROM t_tes4 t JOIN plugins p ON p.plugin_no = t.plugin_no WHERE t.form_version < 44 {opts} ORDER BY p.load_order IS NULL, p.load_order",
    "wordings": [
     "le plugins",
     "old form plugins",
@@ -3323,14 +3409,14 @@
       "winner"
      ]
     },
-    "in_plugin": "AND r.plugin_no IN (SELECT id FROM s_plugin)",
+    "in_plugin": "AND f.plugin_no IN (SELECT id FROM s_plugin)",
     "by_type": {
-     "sql": "SELECT f.type, count(DISTINCT r.form_key) AS records FROM form_refs r JOIN forms f ON f.form_key = r.form_key AND f.plugin_no = r.plugin_no WHERE r.ref_key IN (SELECT id FROM s_form) {defaults} {opts} GROUP BY f.type ORDER BY records DESC"
+     "sql": "SELECT f.type, count(DISTINCT f.form_key) AS records FROM t_form_refs r JOIN forms f ON f.id = r.form_id WHERE r.ref_key IN (SELECT id FROM s_form) {defaults} {opts} GROUP BY f.type ORDER BY records DESC"
     }
    },
    "count": "count(DISTINCT form)",
    "unit": "records",
-   "sql": "SELECT o.name || ':' || printf('%06X', r.form_key & 16777215) AS form, f.type, f.edid, rp.path AS field, pl.name AS in_plugin FROM form_refs r JOIN forms f ON f.form_key = r.form_key AND f.plugin_no = r.plugin_no JOIN plugins o ON o.plugin_no = r.form_key >> 24 JOIN plugins pl ON pl.plugin_no = r.plugin_no JOIN ref_paths rp ON rp.path_id = r.path_id WHERE r.ref_key IN (SELECT id FROM s_form) {defaults} {opts} ORDER BY f.type, f.edid",
+   "sql": "SELECT o.name || ':' || printf('%06X', f.form_key & 16777215) AS form, f.type, f.edid, rp.path AS field, pl.name AS in_plugin FROM t_form_refs r JOIN forms f ON f.id = r.form_id JOIN plugins o ON o.plugin_no = f.form_key >> 24 JOIN plugins pl ON pl.plugin_no = f.plugin_no JOIN ref_paths rp ON rp.path_id = r.path_id WHERE r.ref_key IN (SELECT id FROM s_form) {defaults} {opts} ORDER BY f.type, f.edid",
    "wordings": [
     "what uses {form}",
     "what references {form}",
@@ -3375,7 +3461,7 @@
      ]
     }
    },
-   "sql": "SELECT rp.path AS field, t.name || ':' || printf('%06X', r.ref_key & 16777215) AS refers_to, (SELECT x.type FROM forms x WHERE x.form_key = r.ref_key AND x.is_winner) AS type, (SELECT x.edid FROM forms x WHERE x.form_key = r.ref_key AND x.is_winner) AS edid, pl.name AS in_plugin FROM form_refs r JOIN forms f ON f.form_key = r.form_key AND f.plugin_no = r.plugin_no JOIN plugins t ON t.plugin_no = r.ref_key >> 24 JOIN plugins pl ON pl.plugin_no = r.plugin_no JOIN ref_paths rp ON rp.path_id = r.path_id WHERE r.form_key IN (SELECT id FROM s_form) {defaults} {opts} ORDER BY rp.path",
+   "sql": "SELECT rp.path AS field, t.name || ':' || printf('%06X', r.ref_key & 16777215) AS refers_to, (SELECT x.type FROM forms x WHERE x.form_key = r.ref_key AND x.is_winner) AS type, (SELECT x.edid FROM forms x WHERE x.form_key = r.ref_key AND x.is_winner) AS edid, pl.name AS in_plugin FROM t_form_refs r JOIN forms f ON f.id = r.form_id JOIN plugins t ON t.plugin_no = r.ref_key >> 24 JOIN plugins pl ON pl.plugin_no = f.plugin_no JOIN ref_paths rp ON rp.path_id = r.path_id WHERE f.form_key IN (SELECT id FROM s_form) {defaults} {opts} ORDER BY rp.path",
    "wordings": [
     "what does {form} use",
     "what does {form} reference",
@@ -4056,6 +4142,199 @@
    ]
   }
  ],
+ "field_words": {
+  "CLAS:DATA.skill_weight_0": ["one handed weight"],
+  "CLAS:DATA.skill_weight_1": ["two handed weight"],
+  "CLAS:DATA.skill_weight_2": ["archery weight"],
+  "CLAS:DATA.skill_weight_3": ["block weight"],
+  "CLAS:DATA.skill_weight_4": ["smithing weight"],
+  "CLAS:DATA.skill_weight_5": ["heavy armor weight"],
+  "CLAS:DATA.skill_weight_6": ["light armor weight"],
+  "CLAS:DATA.skill_weight_7": ["pickpocket weight"],
+  "CLAS:DATA.skill_weight_8": ["lockpicking weight"],
+  "CLAS:DATA.skill_weight_9": ["sneak weight"],
+  "CLAS:DATA.skill_weight_10": ["alchemy weight"],
+  "CLAS:DATA.skill_weight_11": ["speech weight"],
+  "CLAS:DATA.skill_weight_12": ["alteration weight"],
+  "CLAS:DATA.skill_weight_13": ["conjuration weight"],
+  "CLAS:DATA.skill_weight_14": ["destruction weight"],
+  "CLAS:DATA.skill_weight_15": ["illusion weight"],
+  "CLAS:DATA.skill_weight_16": ["restoration weight"],
+  "CLAS:DATA.skill_weight_17": ["enchanting weight"],
+  "BOOK:DATA.teaches": ["teaches", "teach", "skill book", "spell tome"],
+  "RACE:DATA.skill_boosts": ["skill bonuses", "skill boosts"],
+  "INAM": ["outfit items", "outfit pieces"],
+  "LNAM": ["form list entries", "list members"],
+  "ACBS.flags[Essential]": ["essential"],
+  "ACBS.flags[Unique]": ["unique"],
+  "ACBS.flags[Protected]": ["protected"],
+  "ACBS.flags[Respawn]": ["respawning", "respawn"],
+  "ACBS.flags[Summonable]": ["summonable"],
+  "ACBS.flags[Is Ghost]": ["ghost"],
+  "ACBS.flags[Invulnerable]": ["invulnerable"],
+  "ACBS.flags[PC Level Mult]": ["pc level mult", "level multiplier"],
+  "DATA.value": ["value", "price", "worth"],
+  "ENIT.value": ["value", "price", "worth"],
+  "DATA.weight": ["weight", "wt", "weigh"],
+  "ALCH:DATA": ["weight", "wt", "weigh"],
+  "DATA.damage": ["damage", "dmg", "base damage"],
+  "CRDT.damage": ["critical damage", "crit damage"],
+  "DNAM.speed": ["speed"],
+  "DNAM.reach": ["reach"],
+  "DNAM.stagger": ["stagger"],
+  "DNAM.base_vats_chance": ["vats chance", "base vats chance"],
+  "DNAM.skill": ["weapon skill"],
+  "DNAM.attack_animation": ["attack animation"],
+  "DNAM.armor_rating": ["armor rating", "armour rating"],
+  "BOD2.armor_type": ["armor type", "armour type"],
+  "BOD2.first_person_flags": ["slots", "biped slots", "body slots"],
+  "DATA.projectile": ["projectile"],
+  "ENIT.enchantment_cost": ["enchantment cost"],
+  "ENIT.enchantment_amount": ["enchantment amount", "charge"],
+  "ENIT.cast_type": ["cast type", "casting type"],
+  "ENIT.delivery": ["delivery"],
+  "ENIT.charge_time": ["charge time"],
+  "SPIT.base_cost": ["magicka cost", "base cost", "cost"],
+  "SPIT.spell_type": ["spell type"],
+  "SPIT.cast_type": ["cast type", "casting type"],
+  "SPIT.delivery": ["delivery"],
+  "SPIT.cast_duration": ["cast duration", "casting time"],
+  "SPIT.range": ["range"],
+  "SPIT.charge_time": ["charge time"],
+  "DATA.magic_skill": ["school", "magic school"],
+  "DATA.archetype": ["archetype"],
+  "DATA.actor_value": ["actor value"],
+  "DATA.base_cost": ["base cost", "cost"],
+  "DATA.casting_type": ["casting type", "cast type"],
+  "DATA.delivery": ["delivery"],
+  "DATA.resist_value": ["resist", "resistance"],
+  "DATA.min_skill_level": ["minimum skill level", "min skill level"],
+  "DATA.starting_health": ["starting health"],
+  "DATA.starting_magicka": ["starting magicka"],
+  "DATA.starting_stamina": ["starting stamina"],
+  "DATA.male_height": ["male height"],
+  "DATA.female_height": ["female height"],
+  "DATA.base_carry_weight": ["carry weight"],
+  "DATA.unarmed_damage": ["unarmed damage"],
+  "DATA.unarmed_reach": ["unarmed reach"],
+  "DATA.health_regen": ["health regen", "health regeneration"],
+  "DATA.magicka_regen": ["magicka regen", "magicka regeneration"],
+  "DATA.stamina_regen": ["stamina regen", "stamina regeneration"],
+  "DATA.size": ["size"],
+  "LVLD": ["chance none"],
+  "LVLO": ["entries", "list entries", "leveled entries"],
+  "EFID": ["effects", "effect"],
+  "COBJ:CNAM": ["creates", "create", "created object", "result"],
+  "COBJ:BNAM": ["workbench", "crafting station"],
+  "COBJ:NAM1": ["created count"],
+  "CNTO": ["ingredients", "ingredient", "components"],
+  "WBDT.bench_type": ["bench type"],
+  "WBDT.uses_skill": ["crafting skill"],
+  "DATA.radius": ["radius", "light radius"],
+  "DNAM.health": ["health", "hp", "hit points"],
+  "DNAM.magicka": ["magicka", "mana", "mp", "magic points"],
+  "DNAM.stamina": ["stamina"],
+  "NPC_:NAM6": ["height"],
+  "NPC_:NAM7": ["weight"],
+  "NPC_:DOFT": ["default outfit", "outfit"],
+  "NPC_:CNAM": ["class", "combat class"],
+  "NPC_:WNAM": ["skin"],
+  "NPC_:RNAM": ["race"],
+  "NPC_:TPLT": ["template"],
+  "NPC_:VTCK": ["voice type", "voice"],
+  "ACBS.flags": ["flags"],
+  "ACBS.template_flags": ["template flags"],
+  "ACBS.magicka_offset": ["magicka offset"],
+  "ACBS.stamina_offset": ["stamina offset"],
+  "ACBS.health_offset": ["health offset"],
+  "ACBS.level": ["level"],
+  "ACBS.calc_min_level": ["min level", "minimum level", "calc min level"],
+  "ACBS.calc_max_level": ["max level", "maximum level", "calc max level"],
+  "ACBS.speed_multiplier": ["speed multiplier"],
+  "ACBS.flags[Auto-calc stats]": ["auto-calc stats", "auto calc stats"],
+  "inventory": "CNTO",
+  "keywords": "KWDA",
+  "spells": "SPLO",
+  "factions": "SNAM"
+ },
+ "field_arrays": {
+  "DNAM.skill_values": {
+   "words": [
+    "skill",
+    "skills"
+   ],
+   "elements": [
+    [
+     "one handed",
+     "one-handed"
+    ],
+    [
+     "two handed",
+     "two-handed"
+    ],
+    [
+     "archery",
+     "marksman",
+     "marksmanship"
+    ],
+    [
+     "block"
+    ],
+    [
+     "smithing",
+     "blacksmithing"
+    ],
+    [
+     "heavy armor",
+     "heavy-armor"
+    ],
+    [
+     "light armor",
+     "light-armor"
+    ],
+    [
+     "pickpocket"
+    ],
+    [
+     "lockpicking"
+    ],
+    [
+     "sneak"
+    ],
+    [
+     "alchemy"
+    ],
+    [
+     "speech",
+     "speechcraft",
+     "speech craft"
+    ],
+    [
+     "alteration",
+     "alteration magic"
+    ],
+    [
+     "conjuration",
+     "conjuration magic"
+    ],
+    [
+     "destruction",
+     "destruction magic"
+    ],
+    [
+     "illusion",
+     "illusion magic"
+    ],
+    [
+     "restoration",
+     "restoration magic"
+    ],
+    [
+     "enchanting"
+    ]
+   ]
+  }
+ },
  "record_type_names": {
   "AACT": "action",
   "ACHR": "placed npc",

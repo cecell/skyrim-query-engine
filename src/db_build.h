@@ -23,6 +23,10 @@ struct BuildOptions {
     std::wstring data;                 // the Data folder
     std::wstring loadOrderFile;        // plugins.txt; empty = see `plugins`
     std::vector<std::string> plugins;  // explicit load order; both empty = every plugin in `data`
+    // A virtual Data's plugins (file name, the file it is): MO2's, see Mo2VirtualPlugins
+    // (asset_build.h). Replaces the listing of `data`; plugins are read from these files.
+    std::vector<std::pair<std::string, std::wstring>> present;
+    std::string dataSource;            // for skqe_meta.data_source, e.g. "MO2 <instance>, profile <p>"
     std::wstring patterns;             // the pattern catalog (patterns.json); empty = src/data_files.h's places
     std::vector<std::string> modules;  // optional modules (and off-by-default extras) to build too (--with)
     std::vector<std::string> skip;     // default extras not to build (--skip), e.g. fts_names

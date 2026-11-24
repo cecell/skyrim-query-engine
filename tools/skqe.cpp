@@ -13,7 +13,7 @@
 //       --csv | --psv | --json    output format (default json)
 //       --out <file>              write there instead of the console
 //   --patterns <file>             pattern catalog (default: see DATA FILES in the help)
-//   skqe build-db --out <db> --data <Data> [--load-order plugins.txt | --plugins a,b,..]
+//   skqe build-db --out <db> --data <Data> [--load-order plugins.txt | --plugins a,b,..] [--mo2 <instance> --profile <name>]
 //                                               a SQLite database of a whole load order
 //   skqe bash-tags <plugin | list.txt | a.esp;b.esp> [--data <Data>] [--load-order plugins.txt] [--out f.csv]
 //                                               Wrye Bash tags as a BashTags.csv (also: skqe --bash-tags ..)
@@ -67,6 +67,7 @@ using namespace skqe;
 std::wstring WidenUtf8(const std::string& s);
 // tools/dbq_cli.cpp
 int DbUseCommand(int argc, wchar_t** argv);
+int DbBuildCommand(int argc, wchar_t** argv);
 int DbqCommand(int argc, wchar_t** argv);
 extern const char kHelpDbq[];
 
@@ -867,6 +868,16 @@ OPTIONS
                            Neither: every plugin in the Data folder (base
                            masters, Skyrim.ccc order, then by name).
                            Either way masters (ESM flag) load first.
+  --mo2 <instance> --profile <name>
+                           a Mod Organizer 2 setup, as the game sees it when
+                           MO2 starts it: each plugin is read from the
+                           highest of Overwrite, the profile's enabled mods
+                           (modlist.txt, the first line wins) and the real
+                           Data folder; the load order is the profile's
+                           plugins.txt unless --load-order / --plugins is
+                           given. <instance> is the folder with
+                           ModOrganizer.ini. A plugin's strings are read next
+                           to its own file (its mod's Strings\ or BSA).
   --language <name>        strings language (default english).
   --with m1,m2             build optional modules too (see MODULES). rebuild adds
                            what skqeedit rebuild needs to write each plugin back
@@ -915,7 +926,7 @@ STANDARD NAMES, ONE STAMP, STATS FILE (shared by build-db and build-assets)
   Settings (skqe help settings) supply --data, --load-order, --threads and the output
   folder; a flag on the command line always wins.
 
-WHAT IS IN IT (schema version 17)
+WHAT IS IN IT (schema version 19)
   plugins         one row per plugin: plugin_no (its number in this DB),
                   load_order, mod_index (light slot for light plugins),
                   is_light, is_master, header facts, size, mtime, crc32.
@@ -925,8 +936,11 @@ WHAT IS IN IT (schema version 17)
                   is reported, has no rows, and the build carries on.
   plugin_masters  plugin_no, idx, master_no.
   forms           one row per OCCURRENCE of a form: the plugin that owns it
-                  and every plugin that overrides it. form_key identifies
-                  the form, plugin_no where this copy is recorded; type,
+                  and every plugin that overrides it. id identifies the
+                  occurrence (2^40 + plugin_no * 2^24 + the record's index
+                  in its plugin; a form twice in one plugin has two ids);
+                  form_key identifies the form, plugin_no where this copy
+                  is recorded; type,
                   edid, record flags, parent_key (the WRLD / CELL / DIAL it
                   sits in), stored_formid, is_winner (the copy loaded last).
   strings         plugin_no, kind (strings / dlstrings / ilstrings), id, text.
@@ -935,13 +949,19 @@ WHAT IS IN IT (schema version 17)
                   is_deleted.  winning_forms = forms_v of the winners.
   skqe_meta        build settings and versions; skqe_modules = what is built.
 
-  One table per record type (weap, npc_, cell, refr, ...): one row per
+  One view per record type (weap, npc_, cell, refr, ...): one row per
   occurrence (form_key, plugin_no), one column per field of each subrecord
   that occurs once, named subrecord_field: weap.data_damage, npc_.acbs_level,
   weap.full (the name, as text). winning_<type> views hold the winners.
-  Child tables <type>_<subrecord> (form_key, plugin_no, idx): subrecords
+  Child views <type>_<subrecord> (form_key, plugin_no, idx): subrecords
   that repeat in a record (npc__snam factions, lvli_lvlo entries, conditions
   *_ctda) and lists of FormIDs inside one (weap_kwda keywords).
+  The rows live in the physical tables t_<name> (st_tables.data_table):
+  t_<type>(id, columns...) with id = forms.id, t_<type>_<subrecord>(form_id,
+  idx, columns...) WITHOUT ROWID, primary key (form_id, idx); the TES4
+  header (no forms row) is keyed by plugin_no. The views join them to forms,
+  so queries by form_key, plugin_no work as they always did; a query by
+  forms.id can use the physical tables directly. No other index is needed.
   FormID columns hold form_key integers. Other lists, and anything nested
   below them, are JSON text. Bitfield flags are a JSON list of names.
   Raw byte runs are BLOBs: SELECT hex(col) gives the hex text skqe export
@@ -982,17 +1002,17 @@ WHAT IS IN IT (schema version 17)
   INDEXES are extras too, all on by default; --skip any to save disk and
   build time (lookups then scan the table), skqe db add to build later:
     idx_forms_key, idx_forms_plugin, idx_forms_type, idx_forms_edid,
-    idx_forms_parent, idx_forms_flags (deleted / persistent), idx_plugin_masters,
-    idx_leftovers (overflow / raw), idx_refs_to (what references X),
-    idx_refs_from (what X references), idx_table_keys (every type and
-    child table by form_key, plugin_no)
+    idx_forms_parent, idx_forms_flags (deleted), idx_plugin_masters,
+    idx_leftovers (overflow / raw), idx_refs_to (what references X)
   skqe_modules lists what is built; st_tables.module says which tables
   belong to which module or extra.
-  form_refs       the xref: one row per FormID inside a record, wherever it
-                  sits (form_key, plugin_no = the occurrence; ref_key = the
-                  form it points at; path_id -> ref_paths: record type and
-                  field path such as "SNAM.Faction" or "KWDA"). Indexed both
-                  ways: what references X, and what X references.
+  form_refs       view: the xref, one row per FormID inside a record,
+                  wherever it sits (form_key, plugin_no = the occurrence;
+                  ref_key = the form it points at; path_id -> ref_paths:
+                  record type and field path such as "SNAM.Faction" or
+                  "KWDA"). Rows are in t_form_refs(form_id, n, ref_key,
+                  path_id), clustered by form_id; indexed by ref_key: what
+                  references X.
                   form_refs_v readable; winning_refs = references made by
                   the winning copies; dangling_refs = references to forms no
                   plugin defines. "Sits in this cell" is forms.parent_key,
@@ -1028,6 +1048,7 @@ KEYS
 EXAMPLES
   skqe build-db --out skyrim.db --data "C:\Games\Skyrim Special Edition\Data"
   skqe build-db --out lo.db --data D:\Data --load-order "%LOCALAPPDATA%\Skyrim Special Edition\plugins.txt"
+  skqe build-db --out mo2.db --data D:\Skyrim\Data --mo2 D:\MO2 --profile Default
 
   SELECT form, recorded_in FROM forms_v WHERE edid = 'IronSword';
   SELECT recorded_in, count(*) FROM forms_v WHERE is_override GROUP BY 1;
@@ -1042,12 +1063,22 @@ EXAMPLES
     WHERE ref_key = (SELECT form_key FROM winning_forms WHERE edid = 'IronSword');
 )HELP";
 
-const char kHelpDb[] = R"HELP(skqe db use <file.db> [<file.db>]      remember the database(s) skqe dbq asks
+const char kHelpDb[] = R"HELP(skqe db build [--in data|local|<folder>] [--threads n] [--plugins-only|--assets-only]
+skqe db use <file.db> [<file.db>]      remember the database(s) skqe dbq asks
 skqe db add <module>[,<module>] --db <file.db> [--threads n] [--quiet]
 skqe db drop <extra>[,<extra>] --db <file.db>
 skqe db sync --db <file.db>                 bring it up to date in place
 skqe db compare <a.db> <b.db>               the same rows, ids apart?
 skqe db watch --db <file.db> [--auto|--ask]  keep databases current while it runs
+
+BUILD
+Finds this game's Data folder (skqe staging --set-data, else the installed
+game), its mod manager (Vortex's staging folder, or MO2's selected profile
+as the game sees it) and load order (plugins.txt, or the MO2 profile's),
+builds skqe_plugins.db (build-db) and skqe_assets.db (build-assets) in the
+folder, and remembers them for skqe dbq. --in data: in the Data folder;
+local (default): %LOCALAPPDATA%\skqe\db; or any folder. --threads: default
+half the logical cores. skqe dbq offers this when there is no database.
 
 USE
 Remembers one plugin database (build-db) and one asset database
@@ -1359,7 +1390,7 @@ int Usage() {
             "  skqe export --load-order <plugins.txt> --data <folder> [--form ID,..] [--form-file <file|->] [--type T,..] [--fields F,..] [--csv|--json] [--out file]\n"
             "  skqe diff <copy> <copy>.. | --name X.esp --in <folder>.. [--type T,..] [--form ID,..] [--fields F,..] [--summary] [--include-unknown] [--raw] [--out file]\n"
             "  skqe bash-tags <plugin | list.txt | a.esp;b.esp> [--data <Data>] [--load-order plugins.txt] [--out f.csv] [--tags-compat analyzer] [--all-plugins] [--threads N]\n"
-            "  skqe build-db [--out <db|folder>] [--data <Data>] [--load-order plugins.txt | --plugins a,b,..] [--with m,..] [--skip e,..] [--desc t] [--stamp S] [--diagnostic] [--comment t]\n"
+            "  skqe build-db [--out <db|folder>] [--data <Data>] [--load-order plugins.txt | --plugins a,b,..] [--mo2 <dir> --profile <p>] [--with m,..] [--skip e,..] [--desc t] [--stamp S] [--diagnostic] [--comment t]\n"
             "  skqe db add <module>[,..] --db <db>\n"
             "  skqe build-assets [--out <db|folder>] [--data <Data>] [--staging <root> | --mo2 <dir> --profile <p>] [--desc t] [--stamp S] [--diagnostic] [--comment t]\n"
             "  skqe settings [list | get <key> | set <key> <value> | unset <key>]      (any command: --settings <file>)\n"
@@ -1628,7 +1659,7 @@ int DbCommand(int argc, wchar_t** argv) {
     if (sub == "watch") return DbWatchCommand(argc, argv);
     if (sub == "compare") return DbCompareCommand(argc, argv);
     if (sub != "add" && sub != "drop") {
-        fprintf(stderr, "usage: skqe db use <file.db> [<file.db>] | skqe db add|drop <name>[,<name>] --db <file.db> (skqe db --help)\n");
+        fprintf(stderr, "usage: skqe db build | skqe db use <file.db> [<file.db>] | skqe db add|drop <name>[,<name>] --db <file.db> (skqe db --help)\n");
         return 2;
     }
     AddOptions opt;
@@ -1765,12 +1796,15 @@ int BuildDbCommand(int argc, wchar_t** argv) {
     SnapshotFlags snap;
     bool threadsGiven = false;
     int early = -1;  // -1: on when --out does not exist yet
+    std::wstring mo2, profile;
     for (int i = 2; i < argc; ++i) {
         std::string a = Utf8(argv[i]);
         bool hasNext = i + 1 < argc;
         if (a == "--out" && hasNext) opt.out = argv[++i];
         else if (a == "--data" && hasNext) opt.data = argv[++i];
         else if (a == "--load-order" && hasNext) opt.loadOrderFile = argv[++i];
+        else if (a == "--mo2" && hasNext) mo2 = argv[++i];
+        else if (a == "--profile" && hasNext) profile = argv[++i];
         else if (a == "--plugins" && hasNext) {
             std::string list = Utf8(argv[++i]);
             for (size_t p = 0; p <= list.size();) {
@@ -1799,7 +1833,8 @@ int BuildDbCommand(int argc, wchar_t** argv) {
     }
     // A flag on the command line beats the build.* settings.
     if (opt.data.empty()) opt.data = WidenUtf8(GetSetting("build.data"));
-    if (opt.loadOrderFile.empty() && opt.plugins.empty()) opt.loadOrderFile = WidenUtf8(GetSetting("build.load_order"));
+    // With --mo2 the profile's plugins.txt is the load order unless one was given on the command line.
+    if (opt.loadOrderFile.empty() && opt.plugins.empty() && mo2.empty()) opt.loadOrderFile = WidenUtf8(GetSetting("build.load_order"));
     if (!threadsGiven) opt.threads = atoi(GetSetting("build.threads").c_str());
     if (opt.data.empty() || (opt.out.empty() && GetSetting("output.dir").empty())) {
         fprintf(stderr, "build-db: --data and --out are required (or the settings build.data and output.dir; skqe build-db --help)\n");
@@ -1812,6 +1847,19 @@ int BuildDbCommand(int argc, wchar_t** argv) {
     opt.early = early == 1 || (early == -1 && GetFileAttributesW(opt.out.c_str()) == INVALID_FILE_ATTRIBUTES);
     std::string err;
     const auto t0 = std::chrono::steady_clock::now();
+    if (!mo2.empty() || !profile.empty()) {
+        if (mo2.empty() || profile.empty()) {
+            fprintf(stderr, "build-db: --mo2 and --profile go together (skqe build-db --help)\n");
+            return 2;
+        }
+        std::wstring pluginsTxt;
+        if (!Mo2VirtualPlugins(opt.data, mo2, profile, &opt.present, &pluginsTxt, &err)) {
+            fprintf(stderr, "build-db: %s\n", err.c_str());
+            return 1;
+        }
+        if (opt.loadOrderFile.empty() && opt.plugins.empty()) opt.loadOrderFile = pluginsTxt;
+        opt.dataSource = "MO2 " + Utf8(mo2) + ", profile " + Utf8(profile);
+    }
     int rc = BuildDb(opt, &err);
     if (rc) {
         fprintf(stderr, "build-db: %s\n", err.c_str());
@@ -3803,6 +3851,7 @@ int wmain(int argc, wchar_t** argv) {
     if (arg1 == "settings") return SettingsCommand(argc, argv);
     if (arg1 == "build-db") return BuildDbCommand(argc, argv);
     if (arg1 == "db" && argc > 2 && Utf8(argv[2]) == "use") return DbUseCommand(argc, argv);
+    if (arg1 == "db" && argc > 2 && Utf8(argv[2]) == "build") return DbBuildCommand(argc, argv);
     if (arg1 == "db") return DbCommand(argc, argv);
     if (arg1 == "dbq") return DbqCommand(argc, argv);
     if (arg1 == "build-assets") return BuildAssetsCommand(argc, argv);

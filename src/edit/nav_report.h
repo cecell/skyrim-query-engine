@@ -21,7 +21,7 @@ struct Config {
     bool rules = true;         // the rule counts and findings
     size_t findingCap = 200;   // findings written per plugin and rule (the counts are exact)
     size_t maxNavsPerCell = 80;  // a cell with more navmeshes is not paired (counted as skipped)
-    size_t maxIslands = 60;      // a navmesh with more islands is not paired
+    size_t maxParts = 60;      // a navmesh with more disconnected parts is not paired
 };
 
 class Report {

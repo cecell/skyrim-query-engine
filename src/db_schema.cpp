@@ -184,7 +184,7 @@ void Schema::Build(const PatternCatalog& catalog, bool (*isUsableName)(const std
                             (module ? std::string(" Module ") + module + ": empty until that module is built." : "");
             def.table = static_cast<int>(tables_.size());
             tables_.push_back(std::move(t));
-            used.emplace_back(std::set<std::string>{"form_key", "plugin_no", "idx"});
+            used.emplace_back(std::set<std::string>{"form_key", "plugin_no", "idx", "id", "form_id"});
             Columns c{&tables_[def.table].columns, &used[def.table], isUsableName};
             const Shape& row = def.elementRows ? shape.elem[0] : shape;
             std::string path = fs + (def.elementRows ? "[]" : "");
@@ -193,7 +193,7 @@ void Schema::Build(const PatternCatalog& catalog, bool (*isUsableName)(const std
         } else {
             def.table = tt->second;
             auto& cols = tables_[def.table].columns;
-            if (used[def.table].empty()) used[def.table] = {"form_key", "plugin_no"};
+            if (used[def.table].empty()) used[def.table] = {"form_key", "plugin_no", "id", "form_id"};
             def.firstColumn = cols.size();
             Columns c{&cols, &used[def.table], isUsableName};
             c.Flatten(shape, SigName(fs), fs, {});

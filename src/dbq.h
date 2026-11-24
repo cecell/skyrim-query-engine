@@ -40,6 +40,11 @@ struct Table {
     std::vector<bool> numeric;  // per column: right-align
 };
 
+// CSV export: a column whose every non-empty cell is a record ("Plugin.esm:XXXXXX edid \"name\"", the plugin name up to the
+// last ':' before the hex) becomes three columns <col>_formid, <col>_edid, <col>_name; an empty part is an empty field.
+// Other columns, the table view and --json are unchanged.
+Table SplitRecordColumns(const Table& t);
+
 struct Answer {
     enum class Kind { Rows, Detail, Ask, Unknown, Error, Info };
     Kind kind = Kind::Error;
@@ -129,6 +134,8 @@ struct CliState {
     std::string console;  // which console window it belongs to
     int64_t time = 0;
     std::vector<Interpretation> choices;  // the last answer's numbered choices
+    std::string noDb;                     // with no database: "slow" = the user chose to read the plugins per question
+    int64_t buildPid = 0;                 // a background `skqe db build` started from dbq (0 = none)
 };
 bool LoadState(CliState* s);
 bool SaveState(const CliState& s);

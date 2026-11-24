@@ -375,7 +375,8 @@ bool BuildStatsText(const StatsInput& in, std::string* text, std::string* error)
     for (const auto& l : in.lines) line(l);
     int64_t n = 0;
     if (in.kind == "plugin") {
-        if (Scalar(c.db, "SELECT count(*) FROM plugins WHERE load_order IS NOT NULL", &n)) line("plugins in the load order: " + std::to_string(n));
+        // build-db's "load order: N plugins": SkyrimSE.exe (load_order -1) and missing masters (NULL) are not counted.
+        if (Scalar(c.db, "SELECT count(*) FROM plugins WHERE load_order >= 0", &n)) line("plugins in the load order: " + std::to_string(n));
     } else {
         std::string counts;
         int64_t roots = 0, archives = 0, files = 0;
@@ -415,15 +416,10 @@ bool BuildStatsText(const StatsInput& in, std::string* text, std::string* error)
     }
     line("total rows: " + std::to_string(totalRows));
 
-    // Every per-record-type table has a <table>_key index: counted, not listed. The others, one line per table.
+    // One line per table. (Schema 19 has no <table>_key indexes on the type and child tables.)
     line("# indexes");
-    size_t keyIndexes = 0;
-    std::vector<std::pair<std::string, std::string>> others;
-    for (const auto& ix : indexes) {
-        if (ix.second == ix.first + "_key") ++keyIndexes;
-        else others.push_back(ix);
-    }
-    line("total: " + std::to_string(indexes.size()) + (keyIndexes ? " (" + std::to_string(keyIndexes) + " are <table>_key, not listed)" : std::string()));
+    const auto& others = indexes;
+    line("total: " + std::to_string(indexes.size()));
     for (size_t i = 0; i < others.size();) {
         std::string l = others[i].first + ":";
         const std::string tbl = others[i].first;

@@ -197,6 +197,51 @@ struct Fixture {
     }
 };
 
+
+// One text value of a query (first column of the first row; "" for none).
+inline std::string One(sqlite3* db, const std::string& sql) {
+    std::string v;
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare_v2(db, sql.c_str(), -1, &st, nullptr) == SQLITE_OK && sqlite3_step(st) == SQLITE_ROW &&
+        sqlite3_column_text(st, 0))
+        v = reinterpret_cast<const char*>(sqlite3_column_text(st, 0));
+    sqlite3_finalize(st);
+    return v;
+}
+
+// forms.id is 2^40 + plugin_no * 2^24 + the record's index in its file: every form's (plugin name, stored FormID, record
+// index) as text, sorted.
+inline std::string IdsByFile(const fs::path& db) {
+    sqlite3* d = nullptr;
+    std::string r;
+    if (sqlite3_open_v2(db.string().c_str(), &d, SQLITE_OPEN_READONLY, nullptr) == SQLITE_OK)
+        r = One(d, "SELECT group_concat(x, ';') FROM (SELECT p.name || ',' || f.stored_formid || ',' || "
+                   "(f.id - (1099511627776 + f.plugin_no * 16777216)) AS x FROM forms f JOIN plugins p USING(plugin_no) "
+                   "WHERE f.id >= 1099511627776 ORDER BY 1)");
+    sqlite3_close(d);
+    return r;
+}
+
+// Every table with a form_id column: its rows name forms that exist.
+inline int OrphanChildTables(const fs::path& db, std::string* names) {
+    sqlite3* d = nullptr;
+    int bad = 0;
+    if (sqlite3_open_v2(db.string().c_str(), &d, SQLITE_OPEN_READONLY, nullptr) != SQLITE_OK) return -1;
+    std::vector<std::string> tables;
+    sqlite3_stmt* st = nullptr;
+    if (sqlite3_prepare_v2(d, "SELECT m.name FROM sqlite_master m WHERE m.type = 'table' AND EXISTS "
+                              "(SELECT 1 FROM pragma_table_info(m.name) WHERE name = 'form_id')", -1, &st, nullptr) == SQLITE_OK)
+        while (sqlite3_step(st) == SQLITE_ROW) tables.push_back(reinterpret_cast<const char*>(sqlite3_column_text(st, 0)));
+    sqlite3_finalize(st);
+    for (const auto& t : tables)
+        if (One(d, "SELECT count(*) FROM \"" + t + "\" c LEFT JOIN forms f ON f.id = c.form_id WHERE f.id IS NULL") != "0") {
+            ++bad;
+            if (names) *names += t + " ";
+        }
+    sqlite3_close(d);
+    return bad;
+}
+
 // Syncs `synced`, builds `fresh` from the same inputs, and compares them.
 inline void Step(Fixture& fx, const fs::path& synced, const char* name, const char* expect, double maxShare = 1.0,
                  std::wstring patternsPath = L"") {
@@ -221,6 +266,11 @@ inline void Step(Fixture& fx, const fs::path& synced, const char* name, const ch
     const bool same = skqe::CompareDbs(synced.wstring(), fresh.wstring(), &report, 2);
     if (!same) fprintf(stderr, "sync test %s: synced and fresh differ:\n%s", name, report.c_str());
     SYNC_CHECK(same, name);
+    // forms.id follows file order: the same (plugin, form_key, record index) rows in the synced and the fresh database.
+    const std::string idsSynced = IdsByFile(synced), idsFresh = IdsByFile(fresh);
+    SYNC_CHECK(!idsFresh.empty() && idsSynced == idsFresh, name);
+    std::string orphans;
+    SYNC_CHECK(OrphanChildTables(synced, &orphans) == 0, orphans.c_str());
 }
 
 inline std::wstring CopyCatalogChanged(const Fixture& fx) {
@@ -267,7 +317,9 @@ inline void Seed(Fixture& fx) {
     Spec c;
     c.masters = {"Skyrim.esm", "B.esm"};
     c.weapons = {{0x02000800, "CSword", "C Sword", "", {0x01000801}, 4},
-                 {0x01000802, "BSword", "B Sword Plus", "Weapons\\B2.nif", {0x00000801, 0x01000801}, 6}};
+                 {0x01000802, "BSword", "B Sword Plus", "Weapons\\B2.nif", {0x00000801, 0x01000801}, 6},
+                 // The same form again (the later record wins): its keywords differ from the first copy's.
+                 {0x01000802, "BSword", "B Sword Plus again", "Weapons\\B2.nif", {0x01000801, 0x00000801, 0x00000802}, 8}};
     fx.Put("C.esp", c);
     Spec l;
     l.flags = 0x80;
@@ -399,4 +451,48 @@ inline void RunSequence(const std::wstring& patterns, const std::vector<std::str
     fs::remove_all(fx.dir, ec);
 }
 
+
+// skqe db add: a module added to a built database fills child rows under existing forms ids (no orphan form_id), and
+// forms.id is the file-order id a database built with the module has.
+inline void RunAddModule(const std::wstring& patterns) {
+    Fixture fx;
+    wchar_t tmp[MAX_PATH];
+    GetTempPathW(MAX_PATH, tmp);
+    fx.dir = fs::path(tmp) / (L"skqe_tests_sync_" + std::to_wstring(GetCurrentProcessId()) + L"_add");
+    std::error_code ec;
+    fs::remove_all(fx.dir, ec);
+    fx.data = fx.dir / "Data";
+    fx.lo = fx.dir / "plugins.txt";
+    fx.patterns = patterns;
+    fs::create_directories(fx.data);
+    Seed(fx);
+    const fs::path added = fx.dir / "added.db";
+    SYNC_CHECK(fx.Build(added) == 0, "add: base build");
+    skqe::AddOptions ao;
+    ao.db = added.wstring();
+    ao.modules = {"navmesh", "landscape", "wrld_large_refs", "itm"};
+    ao.patterns = patterns;
+    ao.threads = 3;
+    ao.quiet = true;
+    std::string err;
+    const int rc = skqe::AddModules(ao, &err);
+    if (rc) fprintf(stderr, "sync test: db add: %s\n", err.c_str());
+    SYNC_CHECK(rc == 0, "db add");
+    std::string orphans;
+    SYNC_CHECK(OrphanChildTables(added, &orphans) == 0, orphans.c_str());
+    fx.modules = {"navmesh", "landscape", "wrld_large_refs"};
+    const fs::path full = fx.dir / "full.db";
+    SYNC_CHECK(fx.Build(full) == 0, "add: full build");
+    const std::string ids = IdsByFile(added);
+    SYNC_CHECK(!ids.empty() && ids == IdsByFile(full), "db add: forms.id equals a full build's");
+    sqlite3* d = nullptr;
+    if (sqlite3_open_v2(added.string().c_str(), &d, SQLITE_OPEN_READONLY, nullptr) == SQLITE_OK) {
+        // The weapons' keyword child rows (from the base build) and the added tables' rows all name existing forms.
+        SYNC_CHECK(One(d, "SELECT count(*) FROM t_weap_kwda") != "0", "db add: child rows exist");
+        // The duplicated weapon in C.esp: both copies' child rows under their own form ids.
+        SYNC_CHECK(One(d, "SELECT count(*) FROM forms f JOIN plugins p USING(plugin_no) WHERE p.name = 'C.esp' AND f.edid = 'BSword'") == "2",
+                   "db add: duplicated form has two ids");
+    }
+    sqlite3_close(d);
+}
 }  // namespace synctest

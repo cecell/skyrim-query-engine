@@ -19,6 +19,7 @@
 #include <mutex>
 #include <random>
 #include <set>
+#include <sstream>
 #include <string>
 #include <thread>
 #include <tuple>
@@ -28,6 +29,7 @@
 #include "bash_tags_run.h"
 #include "plugin_skip.h"
 #include "bashed_patch.h"
+#include "patch_decisions.h"
 #include "profile.h"
 #include "edit/check.h"
 #include "edit/cycles.h"
@@ -35,8 +37,11 @@
 #include "edit/eslify_files.h"
 #include "edit/eslmap.h"
 #include "edit/document.h"
+#include "edit/nav_doormarker.h"
 #include "edit/nav_finalize.h"
 #include "edit/nav_finalize_view.h"
+#include "edit/nav_ops.h"
+#include "edit/nav_prims.h"
 #include "edit/nav_integrity.h"
 #include "edit/nav_overlap.h"
 #include "edit/nav_report.h"
@@ -7093,6 +7098,19 @@ void TestSyncThenRebuild(const std::wstring& patterns) {
             if (out != original) printf("sync then rebuild: %s differs (%zu vs %zu bytes) %s\n", name, out.size(), original.size(), err.c_str());
             CHECK(out == original);
         }
+        // C.esp holds a form twice, with child rows (keywords) in both copies: the rebuilt bytes above equal the original.
+        // Without the index forms_key (db drop) the rebuilder refuses, naming the way back.
+        const std::filesystem::path noIdx = fx.dir / "no_forms_key.db";
+        std::error_code ec;
+        std::filesystem::copy_file(synced, noIdx, std::filesystem::copy_options::overwrite_existing, ec);
+        sqlite3* d = nullptr;
+        CHECK(sqlite3_open(noIdx.string().c_str(), &d) == SQLITE_OK);
+        CHECK(sqlite3_exec(d, "DROP INDEX forms_key", nullptr, nullptr, nullptr) == SQLITE_OK);
+        sqlite3_close(d);
+        skqe::edit::Rebuilder rb2;
+        std::string err2;
+        CHECK(!rb2.Open(noIdx.wstring(), fx.patterns, &err2));
+        CHECK(err2.find("no index forms_key") != std::string::npos && err2.find("skqe db add idx_forms_key") != std::string::npos);
     });
     g_passed += synctest::passed;
     g_failed += synctest::failed;
@@ -7119,8 +7137,11 @@ void TestSyncThenRebuild(const std::wstring& patterns) {
 #include "test_eslify7.inc"
 #include "test_nav_geometry.inc"
 #include "test_nav_finalize.inc"
+#include "test_nav_ops.inc"
+#include "test_nav_prims.inc"
 #include "test_nav_integrity.inc"
 #include "test_nav_scan.inc"
+#include "test_nav_doormarker.inc"
 #include "test_nif.inc"
 #include "test_eslify5.inc"
 #include "test_eslify6.inc"
@@ -7725,6 +7746,7 @@ void TestRegenerateLocations() {
     }
     std::filesystem::remove_all(temp);
 }
+#include "test_decisions.inc"
 
 }  // namespace
 
@@ -7806,9 +7828,31 @@ int wmain(int argc, wchar_t** argv) {
         printf("%d passed, %d failed\n", g_passed, g_failed);
         return g_failed ? 1 : 0;
     }
+    if (_wgetenv(L"SKQE_ONLY_DECISIONS")) {
+        // Run just the patch decision tests (a quick loop while working on them).
+        decisions_tests::RunDecisionTests();
+        RemoveTestTemp();
+        printf("%d passed, %d failed\n", g_passed, g_failed);
+        return g_failed ? 1 : 0;
+    }
+    if (_wgetenv(L"SKQE_ONLY_DOORMARK")) {
+        // Run just the door marker tests (a quick loop while working on them).
+        navmark_tests::RunDoorMarkerTests();
+        RemoveTestTemp();
+        printf("%d passed, %d failed\n", g_passed, g_failed);
+        return g_failed ? 1 : 0;
+    }
+    if (_wgetenv(L"SKQE_ONLY_NAVPRIMS")) {
+        navprims_tests::RunNavPrimsTests();
+        RemoveTestTemp();
+        printf("%d passed, %d failed\n", g_passed, g_failed);
+        return g_failed ? 1 : 0;
+    }
     if (_wgetenv(L"SKQE_ONLY_NAVFINALIZE")) {
         // Run just the finalize-navmesh tests (a quick loop while working on them).
         navfin_tests::RunNavFinalizeTests();
+        navops_tests::RunNavOpsTests();
+        navprims_tests::RunNavPrimsTests();
         RemoveTestTemp();
         printf("%d passed, %d failed\n", g_passed, g_failed);
         return g_failed ? 1 : 0;
@@ -8002,9 +8046,13 @@ int wmain(int argc, wchar_t** argv) {
     TestRegenerateLocations();
     navgeom_tests::RunNavGeometryTests();
     navfin_tests::RunNavFinalizeTests();
+    navops_tests::RunNavOpsTests();
+    navprims_tests::RunNavPrimsTests();
     navint_tests::RunNavIntegrityTests();
     navscan_tests::RunNavScanTests();
+    navmark_tests::RunDoorMarkerTests();
     profile_tests::RunProfileTests();
+    decisions_tests::RunDecisionTests();
     nif_tests::RunNifTests();
     RunCkRegenTests();
     RemoveTestTemp();

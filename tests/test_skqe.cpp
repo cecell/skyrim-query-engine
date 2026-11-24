@@ -18,10 +18,12 @@
 #include <vector>
 
 #include "asset_build.h"
+#include "db_build.h"
 #include "asset_readers.h"
 #include "asset_search.h"
 #include "db_build.h"
 #include "db_schema.h"
+#include "dbq.h"
 #include "export_request.h"
 #include "inflate.h"
 #include "plugin.h"
@@ -100,6 +102,8 @@ Bytes Weapon(uint32_t formId, const char* edid, uint16_t damage) {
     data.u32(25).f32(9.0f).u16(damage);
     return Rec("WEAP", formId, Sub("EDID", Zstring(edid)).add(Sub("DATA", data)));
 }
+
+#include "test_dbq_fields.inc"
 
 std::unique_ptr<Plugin> Load(const Bytes& b, const PatternCatalog& cat, std::string* err) {
     err->clear();
@@ -1132,11 +1136,134 @@ void TestAssetSyncMo2() {
     CHECK(r.changed == 1);
 }
 
+// build-db --mo2: plugins from the virtual Data (overwrite > mods by modlist.txt > Data).
+void TestBuildDbMo2(const std::wstring& patterns) {
+    const std::wstring root = FixtureDir() + L"mo2db\\";
+    RemoveFixture(root);
+    const std::wstring data = root + L"Data\\", inst = root + L"instance\\";
+    auto plugin = [](const char* edid) {
+        Bytes b = Header({});
+        b.add(Group("WEAP", 0, Weapon(0x800, edid, 5)));
+        return std::string(b.b.begin(), b.b.end());
+    };
+    WriteFile(inst + L"ModOrganizer.ini", "[General]\r\ngameName=Skyrim Special Edition\r\n");
+    WriteFile(inst + L"profiles\\Default\\modlist.txt", "# order\r\n+ModY\r\n+ModX\r\n-ModZ\r\n");
+    WriteFile(inst + L"profiles\\Default\\plugins.txt", "*A.esp\r\n*X.esp\r\n*Z.esp\r\n*O.esp\r\n");
+    WriteFile(data + L"A.esp", plugin("FromData"));
+    WriteFile(data + L"X.esp", plugin("XFromData"));
+    WriteFile(inst + L"mods\\ModX\\X.esp", plugin("XFromModX"));
+    WriteFile(inst + L"mods\\ModY\\X.esp", plugin("XFromModY"));
+    WriteFile(inst + L"mods\\ModZ\\Z.esp", plugin("FromZ"));
+    WriteFile(inst + L"overwrite\\O.esp", plugin("FromOverwrite"));
+
+    BuildOptions opt;
+    opt.out = root + L"mo2.db";
+    opt.data = data;
+    opt.patterns = patterns;
+    opt.quiet = true;
+    opt.threads = 2;
+    std::wstring pluginsTxt;
+    std::string err;
+    CHECK(Mo2VirtualPlugins(data, inst, L"Default", &opt.present, &pluginsTxt, &err));
+    CHECK(pluginsTxt == inst + L"profiles\\Default\\plugins.txt");
+    opt.loadOrderFile = pluginsTxt;
+    opt.dataSource = "MO2 test";
+    int rc = BuildDb(opt, &err);
+    if (rc) fprintf(stderr, "build-db: %s\n", err.c_str());
+    CHECK(rc == 0);
+    sqlite3* db = nullptr;
+    sqlite3_open16(opt.out.c_str(), &db);
+    auto edid = [&](const char* name) {
+        return Query(db, std::string("SELECT f.edid FROM forms f JOIN plugins p USING(plugin_no) WHERE p.name = '") + name + "'");
+    };
+    CHECK(edid("X.esp") == "XFromModY");  // the higher mod in modlist.txt, over ModX and Data
+    CHECK(edid("A.esp") == "FromData");
+    CHECK(edid("O.esp") == "FromOverwrite");
+    // Z.esp's mod is disabled: like a plugins.txt entry with no file, it isn't loaded.
+    CHECK(Query(db, "SELECT count(*) FROM plugins WHERE name = 'Z.esp'") == "0");
+    CHECK(Query(db, "SELECT count(*) FROM plugins") == "3");
+    CHECK(Query(db, "SELECT value FROM skqe_meta WHERE key = 'data_source'") == "MO2 test");
+    sqlite3_close(db);
+}
+
 }  // namespace
 
 // Writes valid hand-built inputs as fuzzing seeds (CI cannot ship real
 // plugins): plain, compressed and nested-group plugins, a strings file and a
 // zlib stream.
+#include "test_dbq_textures.inc"
+
+// skqe_tests --make-tiny <dir> [patterns.json]: a tiny, made-up but self-consistent
+// load order (two plugins, loose files and a BSA) and the two databases built from it,
+// with their DDL. For panel and lookup tests that need a real database of the current
+// schema; regenerate after every schema change.
+int MakeTiny(const std::wstring& dir, const std::wstring& patterns) {
+    const std::wstring root = dir + (dir.empty() || dir.back() == L'\\' ? L"" : L"\\");
+    const std::wstring data = root + L"Data\\";
+    auto save = [&](const std::wstring& path, const Bytes& b) { WriteFile(path, std::string(b.b.begin(), b.b.end())); };
+    auto named = [](const char* sig, uint32_t id, const char* edid, const char* full) {
+        Bytes body = Sub("EDID", Zstring(edid));
+        if (full) body.add(Sub("FULL", Zstring(full)));
+        return Rec(sig, id, body);
+    };
+    // Tiny.esm: a keyword, two weapons, an armor, an NPC
+    Bytes master = Header({});
+    master.b[8] = 1;  // ESM
+    master.add(Group("KYWD", 0, named("KYWD", 0x800, "TinyKeyword", nullptr)))
+        .add(Group("WEAP", 0, Weapon(0x801, "TinySword", 7).add(Weapon(0x802, "TinyAxe", 9))))
+        .add(Group("ARMO", 0, named("ARMO", 0x803, "TinyCuirass", "Tiny Cuirass")))
+        .add(Group("NPC_", 0, named("NPC_", 0x804, "TinyNpc", nullptr)));
+    save(data + L"Tiny.esm", master);
+    // TinyPatch.esp: overrides TinySword (more damage), adds a weapon of its own
+    Bytes patch = Header({"Tiny.esm"});
+    patch.add(Group("WEAP", 0, Weapon(0x00000801, "TinySword", 12).add(Weapon(0x01000800, "TinyDagger", 4))));
+    save(data + L"TinyPatch.esp", patch);
+    // assets: loose textures, and a BSA whose copy of one of them loses to the loose file
+    WriteFile(data + L"textures\\tiny\\a.dds", Dds(4, 4));
+    WriteFile(data + L"textures\\tiny\\b.dds", Dds(8, 8));
+    WriteFile(data + L"Tiny.bsa", Bsa("textures\\tiny", {{"b.dds", Dds(4, 4)}, {"c.dds", Dds(4, 4)}}));
+    WriteFile(root + L"plugins.txt", "*Tiny.esm\r\n*TinyPatch.esp\r\n");
+
+    std::string err;
+    BuildOptions o;
+    o.out = root + L"tiny_plugins.db";
+    o.data = data;
+    o.loadOrderFile = root + L"plugins.txt";
+    o.patterns = patterns;
+    o.quiet = true;
+    if (BuildDb(o, &err) != 0) {
+        fprintf(stderr, "build-db: %s\n", err.c_str());
+        return 1;
+    }
+    AssetOptions a;
+    a.out = root + L"tiny_assets.db";
+    a.data = data;
+    a.loadOrderFile = root + L"plugins.txt";
+    a.quiet = true;
+    if (BuildAssets(a, &err) != 0) {
+        fprintf(stderr, "build-assets: %s\n", err.c_str());
+        return 1;
+    }
+    // the DDL of each, as SQLite stores it
+    for (const auto& [db, sql] : {std::pair<std::wstring, std::wstring>{L"tiny_plugins.db", L"tiny_plugins.ddl.sql"},
+                                  std::pair<std::wstring, std::wstring>{L"tiny_assets.db", L"tiny_assets.ddl.sql"}}) {
+        sqlite3* h = nullptr;
+        if (sqlite3_open16((root + db).c_str(), &h) != SQLITE_OK) return 1;
+        std::string ddl = "-- " + Utf8(db) + ": schema as built by skqe (sqlite_master)\n";
+        sqlite3_stmt* st = nullptr;
+        sqlite3_prepare_v2(h,
+                           "SELECT type, name, sql FROM sqlite_master WHERE sql IS NOT NULL "
+                           "ORDER BY CASE type WHEN 'table' THEN 0 WHEN 'view' THEN 1 WHEN 'index' THEN 2 ELSE 3 END, name",
+                           -1, &st, nullptr);
+        while (st && sqlite3_step(st) == SQLITE_ROW) ddl += std::string(reinterpret_cast<const char*>(sqlite3_column_text(st, 2))) + ";\n\n";
+        if (st) sqlite3_finalize(st);
+        sqlite3_close(h);
+        WriteFile(root + sql, ddl);
+    }
+    printf("wrote %s: Data\\, plugins.txt, tiny_plugins.db, tiny_assets.db and their .ddl.sql\n", Utf8(root).c_str());
+    return 0;
+}
+
 int WriteSeeds(const std::wstring& dir) {
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);  // parents too
@@ -1176,11 +1303,16 @@ void TestEarlyDb(const std::wstring& patterns) {
     const std::wstring root = FixtureDir() + L"early\\";
     RemoveFixture(root);
     const std::wstring data = root + L"Data\\";
-    auto weapon = [](uint32_t id, const char* edid, const char* full, uint32_t flags = 0) {
+    auto weapon = [](uint32_t id, const char* edid, const char* full, uint32_t flags = 0, std::vector<uint32_t> kw = {}) {
         Bytes d;
         d.u32(25).f32(9.0f).u16(7);
         Bytes body = Sub("EDID", Zstring(edid));
         if (full) body.add(Sub("FULL", Zstring(full)));
+        if (!kw.empty()) {
+            Bytes k;
+            for (uint32_t v : kw) k.u32(v);
+            body.add(Sub("KSIZ", Bytes().u32(static_cast<uint32_t>(kw.size())))).add(Sub("KWDA", k));
+        }
         return Rec("WEAP", id, body.add(Sub("DATA", d)), flags);
     };
     auto plugin = [](const Bytes& header, const Bytes& recs) {
@@ -1194,8 +1326,8 @@ void TestEarlyDb(const std::wstring& patterns) {
     Bytes b;  // overrides A's sword with a new name, adds its own dagger
     b.add(weapon(0x000800, "SwordA", "Better Iron")).add(weapon(0x01000800, "DaggerB", "Dagger"));
     WriteFile(data + L"B.esp", plugin(Header({"A.esm"}), b));
-    Bytes c;  // overrides A's axe: the winner
-    c.add(weapon(0x000801, "AxeA", "Axe of C"));
+    Bytes c;  // overrides A's axe: the winner (twice: a form occurring twice in one plugin, the later record wins)
+    c.add(weapon(0x000801, "AxeA", "Axe of C", 0, {0x0A01, 0x0A02})).add(weapon(0x000801, "AxeA", "Axe of C again", 0, {0x0B01, 0x0B02, 0x0B03}));
     WriteFile(data + L"C.esp", plugin(Header({"A.esm"}), c));
     WriteFile(root + L"plugins.txt", "*A.esm\r\n*B.esp\r\n*C.esp\r\n");
 
@@ -1222,7 +1354,7 @@ void TestEarlyDb(const std::wstring& patterns) {
         return Query(db, "SELECT group_concat(r, ';') FROM (" + select + ")");
     };
     const std::string forms =
-        "SELECT form_key || ',' || plugin_no || ',' || type || ',' || coalesce(edid, '-') || ',' || flags || ',' || "
+        "SELECT id || ',' || form_key || ',' || plugin_no || ',' || type || ',' || coalesce(edid, '-') || ',' || flags || ',' || "
         "coalesce(form_version, '-') || ',' || coalesce(parent_key, '-') || ',' || stored_formid || ',' || is_winner AS r "
         "FROM forms ORDER BY form_key, plugin_no";
     const std::string names =
@@ -1247,6 +1379,48 @@ void TestEarlyDb(const std::wstring& patterns) {
           "2");
     CHECK(Query(e, "SELECT value FROM skqe_meta WHERE key = 'build_state'") == "early");
     CHECK(Query(e, "SELECT count(*) FROM weap") == "0");  // the full build's tables are there, empty
+    CHECK(Query(e, "SELECT count(*) FROM t_weap") == "0");
+    // Schema 19: forms.id (2^40 + plugin_no * 2^24 + record index) is the same in the early and the full build; the
+    // type table's view shows what its physical table holds, joined to forms by id.
+    CHECK(Query(f, "SELECT count(*) FROM forms WHERE id < 1099511627776 + plugin_no * 16777216 + 1") == "0");
+    CHECK(Query(f, "SELECT count(DISTINCT id) = count(*) FROM forms") == "1");
+    CHECK(Query(f, "SELECT count(*) FROM weap") == Query(f, "SELECT count(*) FROM t_weap"));
+    CHECK(Query(f, "SELECT count(*) FROM weap") != "0");
+    CHECK(Query(f, "SELECT count(*) FROM t_weap t LEFT JOIN forms f ON f.id = t.id WHERE f.id IS NULL") == "0");
+    // The copy of a form occurring twice in a plugin has an id of its own, and so do its type table rows.
+    CHECK(Query(f, "SELECT count(*) || '|' || count(DISTINCT id) FROM forms WHERE edid = 'AxeA' AND plugin_no = "
+                   "(SELECT plugin_no FROM plugins WHERE name = 'C.esp')") == "2|2");
+    CHECK(Query(f, "SELECT group_concat(\"full\", ';') FROM (SELECT t.\"full\" FROM t_weap t JOIN forms f ON f.id = t.id "
+                   "WHERE f.edid = 'AxeA' AND f.plugin_no = (SELECT plugin_no FROM plugins WHERE name = 'C.esp') ORDER BY t.id)") ==
+          "Axe of C;Axe of C again");
+    CHECK(Query(f, "SELECT t.\"full\" FROM t_weap t JOIN forms f ON f.id = t.id WHERE f.edid = 'AxeA' AND f.is_winner") ==
+          "Axe of C again");
+    // Child rows of the two copies: each sits under its own form_id; ordered by (form_id, idx) the first copy's rows come
+    // first, then the second's (file order); the early build holds no child rows, the full and the early-then-full builds agree.
+    const std::string cCopies =
+        "FROM forms f WHERE f.edid = 'AxeA' AND f.plugin_no = (SELECT plugin_no FROM plugins WHERE name = 'C.esp')";
+    CHECK(Query(f, "SELECT group_concat(n, ';') FROM (SELECT (SELECT count(*) FROM t_weap_kwda k WHERE k.form_id = f.id) AS n " +
+                       cCopies + " ORDER BY f.id)") == "2;3");
+    CHECK(Query(f, "SELECT group_concat(g, ';') FROM (SELECT (SELECT group_concat(k.idx, ',') FROM t_weap_kwda k WHERE k.form_id = f.id) "
+                   "AS g " + cCopies + " ORDER BY f.id)") == "0,1;0,1,2");
+    CHECK(Query(f, "SELECT count(*) FROM t_weap_kwda k JOIN forms f ON f.id = k.form_id WHERE f.edid = 'AxeA' AND f.plugin_no = "
+                   "(SELECT plugin_no FROM plugins WHERE name = 'C.esp')") == "5");
+    CHECK(Query(f, "SELECT group_concat(g, ';') FROM (SELECT (f.id - (SELECT min(id) FROM forms WHERE edid = 'AxeA' AND plugin_no = f.plugin_no)) || ':' || k.idx AS g "
+                   "FROM t_weap_kwda k JOIN forms f ON f.id = k.form_id WHERE f.edid = 'AxeA' AND f.plugin_no = "
+                   "(SELECT plugin_no FROM plugins WHERE name = 'C.esp') ORDER BY k.form_id, k.idx)") == "0:0;0:1;1:0;1:1;1:2");
+    CHECK(Query(f, "SELECT count(*) FROM t_weap_kwda k LEFT JOIN forms f ON f.id = k.form_id WHERE f.id IS NULL") == "0");
+    CHECK(Query(e, "SELECT count(*) FROM t_weap_kwda") == "0");
+    // The keyword column (the first column after form_id, idx): the copies' values agree between the builds.
+    const std::string kwCol = Query(f, "SELECT name FROM pragma_table_info('t_weap_kwda') WHERE cid = 2");
+    CHECK(!kwCol.empty());
+    const std::string kwDump = "SELECT group_concat(g, ';') FROM (SELECT k.form_id || ':' || k.idx || ':' || k.\"" + kwCol +
+                               "\" AS g FROM t_weap_kwda k ORDER BY k.form_id, k.idx)";
+    CHECK(Query(f, kwDump).find(";") != std::string::npos);
+    CHECK(Query(both, kwDump) == Query(f, kwDump));
+    CHECK(Query(f, "SELECT data_table FROM st_tables WHERE table_name = 'weap'") == "t_weap");
+    CHECK(Query(f, "SELECT data_table FROM st_tables WHERE table_name = 'form_refs'") == "t_form_refs");
+    CHECK(Query(f, "SELECT count(*) FROM form_refs") == Query(f, "SELECT count(*) FROM t_form_refs"));
+    CHECK(Query(f, "SELECT count(*) FROM tes4") == Query(f, "SELECT count(*) FROM plugins WHERE load_order >= 0"));  // by plugin_no
     // --early then the full build: an ordinary database in the end.
     CHECK(all(both, forms) == all(f, forms));
     CHECK(Query(both, "SELECT count(*) FROM skqe_meta WHERE key = 'build_state'") == "0");
@@ -1605,6 +1779,16 @@ void TestSchema(const PatternCatalog& cat) {
 
 int wmain(int argc, wchar_t** argv) {
     if (argc > 2 && std::wstring(argv[1]) == L"--seeds") return WriteSeeds(argv[2]);
+    if (argc > 2 && std::wstring(argv[1]) == L"--make-tiny") {
+        std::wstring patterns = argc > 3 ? argv[3] : L"";
+        if (patterns.empty()) {
+            wchar_t exe[MAX_PATH];
+            GetModuleFileNameW(nullptr, exe, MAX_PATH);
+            patterns = exe;
+            patterns = patterns.substr(0, patterns.find_last_of(L"\\/") + 1) + L"patterns.json";
+        }
+        return MakeTiny(argv[2], patterns);
+    }
     std::wstring patterns;
     if (argc > 1) {
         patterns = argv[1];
@@ -1649,11 +1833,16 @@ int wmain(int argc, wchar_t** argv) {
     TestStrings();
     if (trace) fprintf(stderr, "test: %s\n", "TestBuildDbInactiveMasters");
     TestBuildDbInactiveMasters();
+    if (trace) fprintf(stderr, "test: %s\n", "dbqfields::Run");
+    dbqfields::Run();
+    if (trace) fprintf(stderr, "test: %s\n", "dbqtex::Run");
+    dbqtex::Run();
     // db sync: every step equal to a fresh build, with the default extras, and with every module and extra.
     if (trace) fprintf(stderr, "test: %s\n", "synctest::RunSequence");
     synctest::RunSequence(patterns, {}, "default");
     if (trace) fprintf(stderr, "test: %s\n", "synctest::RunSequence");
     synctest::RunSequence(patterns, {"rebuild", "itm", "idx_ref_base", "idx_persistent_type"}, "all");
+    synctest::RunAddModule(patterns);
     watchtest::Run(patterns);  // the database watcher (same counters)
     g_passed += synctest::passed;
     g_failed += synctest::failed;
@@ -1677,6 +1866,8 @@ int wmain(int argc, wchar_t** argv) {
     TestAssetSyncMo2();
     if (trace) fprintf(stderr, "test: %s\n", "TestEarlyDb");
     TestEarlyDb(patterns);
+    if (trace) fprintf(stderr, "test: %s\n", "TestBuildDbMo2");
+    TestBuildDbMo2(patterns);
     if (trace) fprintf(stderr, "test: %s\n", "TestFindStaging");
     TestFindStaging();
     if (trace) fprintf(stderr, "test: %s\n", "TestSearch");

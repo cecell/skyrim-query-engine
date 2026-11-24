@@ -29,6 +29,7 @@
 #include "edit/ops.h"
 #include "edit/persistence.h"
 #include "profile.h"
+#include "patch_decisions.h"
 #include "bashed_patch.h"
 #include "bash_tags_run.h"
 #include "edit/rebuild.h"
@@ -470,6 +471,7 @@ struct OutputArgs {
     std::vector<std::string> acceptInjections;  // --dependents: patches whose injected records the user accepts
     bool allowMissing = false;  // --dependents: go ahead when plugins of the load order are missing from --data or don't read
     std::wstring targetFile;    // apply-map on a dependent: the user's copy of the map's plugin, checked against the map
+    std::wstring outDir;        // drop-navmesh, undelete-navmesh with a patch: the folder the new plugin goes to, under the name the op gives it
 };
 
 // Where the map document goes by default: skqe-ESLification beside the output plugin, named after the map's plugin.
@@ -682,7 +684,8 @@ struct RunResult {
 
 // Opens `plugin`, applies the ops in order (the first failure stops it and nothing is saved), saves, writes the map
 // document. JSON for this plugin into r->json.
-bool RunOne(const std::wstring& plugin, const std::vector<skqe::Value>& ops, const OutputArgs& o, RunResult* r) {
+bool RunOne(const std::wstring& plugin, const std::vector<skqe::Value>& ops, const OutputArgs& oIn, RunResult* r) {
+    OutputArgs o = oIn;
     Session s;
     if (!OpenSession(plugin, &s)) {
         r->status = 2;
@@ -722,6 +725,12 @@ bool RunOne(const std::wstring& plugin, const std::vector<skqe::Value>& ops, con
         }
     }
     json += "]";
+    // A new plugin an op names (a patch): it is saved in --out-dir under that name.
+    if (ok && o.out.empty() && !o.outDir.empty()) {
+        for (const auto& res : r->results)
+            if (!res.outputName.empty()) o.out = (std::filesystem::path(o.outDir) / std::filesystem::u8path(res.outputName)).wstring();
+        if (o.out.empty()) o.dryRun = true;  // an answer or an explanation: nothing was made
+    }
     std::string saveError;
     std::vector<std::wstring> tablesWritten;  // the string tables the save writes
     if (ok && !o.dryRun) {
@@ -1013,7 +1022,7 @@ bool CompactLightMap(const std::wstring& plugin, const skqe::Value& op, const Ou
 }
 
 int RunOps(const std::wstring& plugin, const std::vector<skqe::Value>& ops, const OutputArgs& o) {
-    if (o.out.empty() && !o.dryRun) {
+    if (o.out.empty() && o.outDir.empty() && !o.dryRun) {
         fprintf(stderr, "give --out <file>, or --dry-run\n");
         return 2;
     }
@@ -1489,6 +1498,36 @@ int CmdApply(const std::vector<std::wstring>& args) {
     return RunOps(plugin, list.Items(), o);
 }
 
+// The bytes of an empty plugin with a header as the Creation Kit writes one: TES4 at form version 44, HEDR 1.71 (no records,
+// next object ID 0x800), INTV 1.
+std::vector<uint8_t> EmptyPluginBytes() {
+    std::vector<uint8_t> body;
+    auto put32 = [](std::vector<uint8_t>* b, uint32_t v) {
+        for (int k = 0; k < 4; ++k) b->push_back(static_cast<uint8_t>(v >> (8 * k)));
+    };
+    for (char c : std::string("HEDR")) body.push_back(static_cast<uint8_t>(c));
+    body.push_back(12), body.push_back(0);
+    const float version = 1.71f;
+    uint32_t vbits;
+    std::memcpy(&vbits, &version, 4);
+    put32(&body, vbits);
+    put32(&body, 0);
+    put32(&body, 0x800);
+    for (char c : std::string("INTV")) body.push_back(static_cast<uint8_t>(c));
+    body.push_back(4), body.push_back(0);
+    put32(&body, 1);
+    std::vector<uint8_t> file;
+    for (char c : std::string("TES4")) file.push_back(static_cast<uint8_t>(c));
+    put32(&file, static_cast<uint32_t>(body.size()));
+    put32(&file, 0);
+    put32(&file, 0);
+    put32(&file, 0);
+    file.push_back(44), file.push_back(0);
+    file.push_back(0), file.push_back(0);
+    file.insert(file.end(), body.begin(), body.end());
+    return file;
+}
+
 // skqeedit <op> <plugin> --key value ...: one op built from flags.
 int CmdOneOp(const std::wstring& opName, const std::vector<std::wstring>& args) {
     std::wstring plugin, pluginOpt;
@@ -1522,7 +1561,13 @@ int CmdOneOp(const std::wstring& opName, const std::vector<std::wstring>& args) 
         } else if (a == L"--allow-missing") {
             o.allowMissing = true;
         } else if (a == L"--esl") {
-            op.Set("esl", skqe::Value::Bool(true));  // a switch: never takes the next word as its value
+            // A switch: never takes the next word as its value; the navmesh patch ops take auto, yes or no.
+            const bool navPatchOp = opName == L"drop-navmesh" || opName == L"undelete-navmesh";
+            if (navPatchOp && i + 1 < args.size() && args[i + 1].rfind(L"--", 0) != 0) op.Set("esl", skqe::Value::Str(Narrow(args[++i])));
+            else op.Set("esl", skqe::Value::Bool(true));
+        } else if (a == L"--out-dir" && i + 1 < args.size()) {
+            o.outDir = args[++i];
+            op.Set("out-dir", skqe::Value::Str(Narrow(o.outDir)));
         } else if (a == L"--plugin" && i + 1 < args.size() && opName == L"finalize-navmesh") {
             pluginOpt = args[++i];
         } else if (a == L"--target-file" && i + 1 < args.size()) {
@@ -1565,30 +1610,7 @@ int CmdOneOp(const std::wstring& opName, const std::vector<std::wstring>& args) 
             std::filesystem::path tempDir = std::filesystem::temp_directory_path(ec) / (L"skqeedit-fin" + std::to_wstring(GetCurrentProcessId()));
             std::filesystem::create_directories(tempDir, ec);
             std::filesystem::path temp = tempDir / outFile.filename();
-            std::vector<uint8_t> body;
-            auto put32 = [](std::vector<uint8_t>* b, uint32_t v) {
-                for (int k = 0; k < 4; ++k) b->push_back(static_cast<uint8_t>(v >> (8 * k)));
-            };
-            for (char c : std::string("HEDR")) body.push_back(static_cast<uint8_t>(c));
-            body.push_back(12), body.push_back(0);
-            const float version = 1.71f;
-            uint32_t vbits;
-            std::memcpy(&vbits, &version, 4);
-            put32(&body, vbits);
-            put32(&body, 0);
-            put32(&body, 0x800);
-            for (char c : std::string("INTV")) body.push_back(static_cast<uint8_t>(c));
-            body.push_back(4), body.push_back(0);
-            put32(&body, 1);
-            std::vector<uint8_t> file;
-            for (char c : std::string("TES4")) file.push_back(static_cast<uint8_t>(c));
-            put32(&file, static_cast<uint32_t>(body.size()));
-            put32(&file, 0);
-            put32(&file, 0);
-            put32(&file, 0);
-            file.push_back(44), file.push_back(0);
-            file.push_back(0), file.push_back(0);
-            file.insert(file.end(), body.begin(), body.end());
+            const std::vector<uint8_t> file = EmptyPluginBytes();
             {
                 std::ofstream f(temp, std::ios::binary);
                 f.write(reinterpret_cast<const char*>(file.data()), static_cast<std::streamsize>(file.size()));
@@ -1599,6 +1621,49 @@ int CmdOneOp(const std::wstring& opName, const std::vector<std::wstring>& args) 
             }
             if (o.out.empty() && !pluginOpt.empty()) o.out = outFile.wstring();
             if (o.out.empty() && !o.dryRun) o.dryRun = true;
+            skqe::Value header = skqe::Value::Map();
+            header.Set("op", skqe::Value::Str("set-header"));
+            header.Set("author", skqe::Value::Str("DEFAULT"));
+            const int code = RunOps(temp.wstring(), {header, op}, o);
+            std::filesystem::remove_all(tempDir, ec);
+            return code;
+        }
+    }
+    if ((opName == L"drop-navmesh" || opName == L"undelete-navmesh") && plugin.empty()) {
+        // No plugin given. patch no: the plugin that holds the navmesh, from --data (it is saved with --out, never in the data
+        // folder). Otherwise a new, empty plugin is the document: the op names the patch it makes, and it is saved in --out-dir
+        // under that name (or in --out). An answer or an explanation writes nothing.
+        const skqe::Value* pv = op.Find("patch");
+        const std::string patch = pv && pv->IsString() ? pv->AsString() : "ask";
+        if (patch == "no") {
+            std::string from = StrOf(op, "from");
+            const std::string nav = StrOf(op, "navmesh");
+            if (from.empty() && opName == L"drop-navmesh" && nav.rfind(':') != std::string::npos) from = nav.substr(0, nav.rfind(':'));
+            if (from.empty() || o.data.empty()) {
+                fprintf(stderr, "%ls: patch no changes the plugin that holds the navmesh: give it (positionally, or --from <plugin> with --data)\n", opName.c_str());
+                return 2;
+            }
+            if (o.out.empty() && !o.outDir.empty()) {
+                fprintf(stderr, "%ls: patch no saves the changed plugin under its own name with --out <file>; --out-dir is for a patch\n", opName.c_str());
+                return 2;
+            }
+            plugin = (std::filesystem::path(o.data) / std::filesystem::u8path(from)).wstring();
+        } else {
+            std::error_code ec;
+            std::filesystem::path tempDir = std::filesystem::temp_directory_path(ec) / (L"skqeedit-patch" + std::to_wstring(GetCurrentProcessId()));
+            std::filesystem::create_directories(tempDir, ec);
+            std::filesystem::path temp = tempDir / L"skqeedit-patch.esp";
+            const std::vector<uint8_t> file = EmptyPluginBytes();
+            {
+                std::ofstream f(temp, std::ios::binary);
+                f.write(reinterpret_cast<const char*>(file.data()), static_cast<std::streamsize>(file.size()));
+                if (!f) {
+                    fprintf(stderr, "cannot write %ls\n", temp.c_str());
+                    return 2;
+                }
+            }
+            if (patch != "yes" && o.out.empty()) o.dryRun = true;
+            if (o.out.empty() && o.outDir.empty()) o.dryRun = true;
             skqe::Value header = skqe::Value::Map();
             header.Set("op", skqe::Value::Str("set-header"));
             header.Set("author", skqe::Value::Str("DEFAULT"));
@@ -2423,6 +2488,17 @@ was not asked to change as it was.
       them), a Bashed Patch (TES4 author "BASHED PATCH"), and a plugin whose description holds a {{BASH:Tag1,Tag2}} block
       (the author's tags win; reason "tags in description"; removed Wrye Bash tags are dropped, the names it split into several tags are
       not carried but scanned for: only the successors the plugin's records call for are tags). A skipped plugin is still usable as a master.
+  skqeedit patch-decisions <plugin|folder>... [--list file] --data <Data> [--load-order plugins.txt] [--ccc <Skyrim.ccc>] --db <out.db>
+                   [--csv-dir <folder>] [--slice name] [--all] [--threads N] [--shard i/n] [--max-value-bytes N] [--append]
+      Read-only: for every override record of a patch-like plugin (two or more mod masters; --all: every plugin), per field,
+      what the patch's author decided: kept the winner, took one master's value, went back to the vanilla value, merged lists,
+      merged flags or array elements, or wrote a new value. The copies are the record in every master that has it, in load
+      order. Written to a SQLite database (plugins, records, decisions, meta; one transaction per plugin) and, with --csv-dir,
+      class_by_type.csv, field_rules.csv (how often each candidate rule reproduces the patch), rules_by_class.csv and
+      plugin_summary.csv. Fields where only the order of a set-like list differs are no rows; rows carry contested (a master other than the winner
+      changed the field and the winner does not hold it) and, for records with a missing master, incomplete. The Bethesda plugins (and the
+      Creation Club plugins --ccc / Skyrim.ccc lists) and Bashed Patches are not scanned; a plugin with a {{BASH:}} description
+      is scanned and marked desc_tags. An existing --db is refused unless --append. The output may not be in a game folder.
   skqeedit bashed-patch compare --input <config.json> --patch <patch.esp> --data <Data> --out <folder> [--winner-only] [--no-carry-compression] [--mergers 315|dev] [--threads N]
       Read-only: predicts a bashed patch from the load order and the bash tags applied to each plugin (config.json: loadOrder,
       tags per plugin, importers with their sources, excluded plugins), then compares the prediction with the real patch record
@@ -2560,7 +2636,9 @@ was not asked to change as it was.
       compact-light, renumber, upgrade-le, localize, delocalize, add-condition,
       move-condition, move-sub, move-vertex, move-edge, snap-edge-to-cell-border (navmesh
       geometry; the result says what is left stale), finalize-navmesh (a cell's portals,
-      grids, door links and navmesh info, rebuilt), the vmad-* script ops,
+      grids, door links and navmesh info, rebuilt), drop-navmesh, undelete-navmesh and
+      delete-navmesh (a navmesh dropped to -29999 or removed, its cell finalized, in a patch
+      for the load order or in the plugin), the vmad-* script ops,
       undelete-refs, clean-itm and clean. A damaged header (TES4)
       refuses every op (bad_header).
       --data names the folder with the masters' files: add-master, sort-masters
@@ -2802,6 +2880,7 @@ bool NormalisePathArgs(std::vector<std::wstring>* args) {
 
 #include "skqeedit_navreport.inc"
 #include "skqeedit_profile.inc"
+#include "skqeedit_decisions.inc"
 #include "skqeedit_bashpatch.inc"
 #include "skqeedit_eslify.inc"
 #include "skqeedit_eslify_run.inc"
@@ -2839,6 +2918,7 @@ int wmain(int argc, wchar_t** argv) {
     if (cmd == L"navmesh-report") return CmdNavReport(args);
     if (cmd == L"navmesh-world") return CmdNavWorld(args);
     if (cmd == L"profile") return CmdProfile(args);
+    if (cmd == L"patch-decisions") return CmdPatchDecisions(args);
     if (cmd == L"bashed-patch") return CmdBashedPatch(args);
     if (cmd == L"rules") return CmdRules(args);
     if (cmd == L"new-plugin") return CmdNewPlugin(args);
@@ -2855,7 +2935,7 @@ int wmain(int argc, wchar_t** argv) {
                               L"set-flags", L"move-ref", L"set-form-version", L"set-header", L"apply-map", L"compact-light",
                               L"renumber", L"copy-as-new", L"duplicate", L"change-formid", L"remove-override",
                               L"upgrade-le", L"refresh-header", L"regenerate", L"regenerate-locations", L"localize", L"delocalize", L"convert-text-utf8", L"undelete-refs", L"clean-itm",
-                              L"clean", L"move-sub", L"move-vertex", L"move-edge", L"snap-edge-to-cell-border", L"finalize-navmesh"}) {
+                              L"clean", L"move-sub", L"move-vertex", L"move-edge", L"snap-edge-to-cell-border", L"finalize-navmesh", L"drop-navmesh", L"undelete-navmesh", L"delete-navmesh", L"add-triangles", L"remove-triangles", L"flip-triangle", L"set-navmesh-geometry", L"add-navmesh", L"trim-navi", L"remove-navi", L"move-record", L"split-disconnected-parts"}) {
         if (cmd == op) return CmdOneOp(cmd, args);
     }
     fprintf(stderr, "unknown command: %ls (try: skqeedit help)\n", cmd.c_str());

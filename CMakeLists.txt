@@ -3,7 +3,14 @@ project(SkyrimQueryEngine VERSION 0.97 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
-set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+# skqe.exe links the CRT statically so it stands alone. A Qt panel DLL (panels/) must
+# share the host's dynamic CRT (/MD), so it builds the library with SKQE_DYNAMIC_CRT.
+option(SKQE_DYNAMIC_CRT "Link the dynamic CRT (/MD), for the Qt panels" OFF)
+if(SKQE_DYNAMIC_CRT)
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
+else()
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
 
 # bsa-reader (GPL-3.0, github.com/cecell/bsa-reader): strings packed in BSAs,
 # compressed ones too. Pinned to the commit of tag v0.1.1; library changes go
@@ -139,6 +146,7 @@ add_library(skqe STATIC
     src/record_diff.cpp
     src/bash_tags.cpp
     src/profile.cpp
+    src/patch_decisions.cpp
     src/bash_tags_run.cpp
     src/plugin_skip.cpp
     src/master_cache.cpp
@@ -384,7 +392,10 @@ if(SKQE_EDIT)
         src/edit/upgrade_le.cpp
         src/edit/nav_geometry.cpp
         src/edit/nav_finalize.cpp
+        src/edit/nav_doormarker.cpp
         src/edit/nav_finalize_view.cpp
+        src/edit/nav_ops.cpp
+        src/edit/nav_prims.cpp
         src/edit/nav_integrity.cpp
         src/edit/nav_overlap.cpp
         src/edit/nav_scan.cpp

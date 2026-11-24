@@ -40,9 +40,13 @@ struct ScanDoor {
     std::string key, cellKey, partnerKey;
     bool deleted = false, hasXtel = false;
     V3 pos;                 // XTEL's position
+    bool hasPlace = false;  // DATA present: refPos is where the reference stands
+    V3 refPos;
+    std::string baseKey;    // NAME: the base form, "owner.esm:xxxxxx" in lower case
     bool hasXndp = false;
     std::string xndpKey;
     uint16_t xndpTri = 0;
+    bool xndpPadSet = false;  // XNDP has a non-zero byte in its two unused bytes
     uint32_t stored = 0;
     uint32_t order = 0;
 };

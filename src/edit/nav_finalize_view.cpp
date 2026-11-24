@@ -121,11 +121,18 @@ std::shared_ptr<FileScan> ScanFile(const Plugin& p, const std::string& name) {
                         const uint32_t partner = U32At(b);
                         if (partner) d.partnerKey = LowerKey(p.FormKey(partner));
                         d.pos = {F32At(b + 4), F32At(b + 8), F32At(b + 12)};
+                    } else if (std::memcmp(sig, "NAME", 4) == 0 && n >= 4) {
+                        const uint32_t base = U32At(b);
+                        if (base) d.baseKey = LowerKey(p.FormKey(base));
+                    } else if (std::memcmp(sig, "DATA", 4) == 0 && n >= 12) {
+                        d.hasPlace = true;
+                        d.refPos = {F32At(b), F32At(b + 4), F32At(b + 8)};
                     } else if (std::memcmp(sig, "XNDP", 4) == 0 && n >= 6) {
                         d.hasXndp = true;
                         const uint32_t nav = U32At(b);
                         if (nav) d.xndpKey = LowerKey(p.FormKey(nav));
                         d.xndpTri = static_cast<uint16_t>(b[4] | b[5] << 8);
+                        d.xndpPadSet = n >= 8 && (b[6] || b[7]);
                     }
                 });
             // A reference with neither is kept only when it overrides a master's (an earlier copy may have had XTEL or XNDP).

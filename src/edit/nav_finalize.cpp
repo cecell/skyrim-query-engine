@@ -497,8 +497,8 @@ SplitGate CheckSplitGate(const Nav& n) {
     return g;
 }
 
-std::vector<std::vector<uint32_t>> Islands(const Nav& n) {
-    // Two triangles are one island when they share two vertex indices (an edge). Union-find over the triangles.
+std::vector<std::vector<uint32_t>> DisconnectedParts(const Nav& n) {
+    // Two triangles are one disconnected part when they share two vertex indices (an edge). Union-find over the triangles.
     const size_t nt = n.tris.size();
     std::vector<size_t> parent(nt);
     for (size_t i = 0; i < nt; ++i) parent[i] = i;
@@ -526,11 +526,94 @@ std::vector<std::vector<uint32_t>> Islands(const Nav& n) {
     return out;
 }
 
-// --- finalize -----------------------------------------------------------------------------------------------------------
+bool MakePartsReport(Handle h, const Nav& hn, PartsReport* out) {
+    std::vector<std::vector<uint32_t>> pieces = DisconnectedParts(hn);
+    if (pieces.size() < 2) return false;
+    PartsReport ir;
+    ir.nav = h;
+    ir.gate = CheckSplitGate(hn);
+    for (size_t pi = 0; pi < pieces.size(); ++pi) {
+        std::vector<uint32_t>& p = pieces[pi];
+        std::vector<uint32_t> vs;
+        if (pi == 0) {
+            // The navmesh that stays: disconnected part by disconnected part, the disconnected part's triangles are taken out (from its highest index down, the last
+            // triangle moving into the hole), then every vertex no triangle uses is taken out, the highest first, the last vertex
+            // moving into the hole.
+            std::vector<uint32_t> list(hn.tris.size());
+            for (size_t i = 0; i < list.size(); ++i) list[i] = static_cast<uint32_t>(i);
+            std::vector<uint32_t> refs(hn.verts.size(), 0);
+            for (const Tri& tr : hn.tris)
+                for (int k = 0; k < 3; ++k)
+                    if (tr.v[k] < refs.size()) ++refs[tr.v[k]];
+            vs.resize(hn.verts.size());
+            for (size_t i = 0; i < vs.size(); ++i) vs[i] = static_cast<uint32_t>(i);
+            for (size_t k = 1; k < pieces.size(); ++k) {
+                for (size_t j = pieces[k].size(); j-- > 0;) {
+                    const auto it = std::find(list.begin(), list.end(), pieces[k][j]);
+                    *it = list.back();
+                    list.pop_back();
+                    for (int e = 0; e < 3; ++e) {
+                        const uint32_t v = hn.tris[pieces[k][j]].v[e];
+                        if (v < refs.size() && refs[v] > 0) --refs[v];
+                    }
+                }
+                for (size_t i = vs.size(); i-- > 0;) {
+                    if (refs[vs[i]] != 0) continue;
+                    vs[i] = vs.back();
+                    vs.pop_back();
+                }
+            }
+            p = list;
+        } else {
+            // A new navmesh: its triangles in the order a depth-first walk from its lowest triangle reaches them (neighbour slots in
+            // edge order, a pair of shared vertices where a slot is open), its vertices in order of first use.
+            const std::set<uint32_t> in(p.begin(), p.end());
+            std::map<std::pair<uint16_t, uint16_t>, std::vector<uint32_t>> byEdge;
+            for (uint32_t t : p)
+                for (int e = 0; e < 3; ++e) {
+                    uint16_t x = hn.tris[t].v[e], y = hn.tris[t].v[(e + 1) % 3];
+                    if (x > y) std::swap(x, y);
+                    byEdge[{x, y}].push_back(t);
+                }
+            std::vector<uint32_t> order;
+            std::set<uint32_t> seen;
+            auto neighbour = [&](uint32_t t, int e) -> uint32_t {
+                const Tri& tr = hn.tris[t];
+                if (!tr.Link(e) && tr.slot[e] < hn.tris.size() && in.count(tr.slot[e])) return tr.slot[e];
+                uint16_t x = tr.v[e], y = tr.v[(e + 1) % 3];
+                if (x > y) std::swap(x, y);
+                for (uint32_t c : byEdge[{x, y}])
+                    if (c != t && !seen.count(c)) return c;
+                return 0xFFFFFFFFu;
+            };
+            for (uint32_t start : p) {
+                if (seen.count(start)) continue;
+                std::vector<std::pair<uint32_t, int>> stack;  // a triangle and the next of its edges to look at
+                seen.insert(start), order.push_back(start), stack.push_back({start, 0});
+                while (!stack.empty()) {
+                    auto& top = stack.back();
+                    if (top.second >= 3) {
+                        stack.pop_back();
+                        continue;
+                    }
+                    const uint32_t o = neighbour(top.first, top.second++);
+                    if (o == 0xFFFFFFFFu || seen.count(o)) continue;
+                    seen.insert(o), order.push_back(o), stack.push_back({o, 0});
+                }
+            }
+            p = order;
+            for (uint32_t t : p)
+                for (int k = 0; k < 3; ++k)
+                    if (std::find(vs.begin(), vs.end(), hn.tris[t].v[k]) == vs.end()) vs.push_back(hn.tris[t].v[k]);
+        }
+        ir.vertices.push_back(std::move(vs));
+    }
+    ir.pieces = std::move(pieces);
+    *out = std::move(ir);
+    return true;
+}
 
-namespace {
-
-void RemoveLink(Nav& n, size_t idx) {
+void RemoveEdgeLink(Nav& n, size_t idx) {
     const size_t last = n.links.size() - 1;
     for (Tri& t : n.tris)
         for (int e = 0; e < 3; ++e)
@@ -547,9 +630,10 @@ void RemoveLink(Nav& n, size_t idx) {
     n.links.pop_back();
 }
 
+
 // The cover field of an edge, as the Creation Kit rewrites it when it turns a triangle over: a nibble N (bits 0-3) that stays and a 2-bit S
 // (bits 4-5) whose values 1 and 2 trade places, cleared when N is 0 or 1.
-uint32_t TurnedCoverField(uint32_t f) {
+static uint32_t TurnedCoverField(uint32_t f) {
     const uint32_t n = f & 0xF;
     uint32_t sd = (f >> 4) & 3;
     if (sd == 1) sd = 2;
@@ -557,6 +641,20 @@ uint32_t TurnedCoverField(uint32_t f) {
     if (n <= 1) sd = 0;
     return n | (sd << 4);
 }
+
+void TurnTriangleCk(Tri& t) {
+    std::swap(t.v[0], t.v[1]);
+    std::swap(t.slot[0], t.slot[1]);
+    const uint32_t b0 = t.word & 1u, b1 = (t.word >> 1) & 1u;
+    const uint32_t f0 = (t.word >> 16) & 0x3F, f1 = (t.word >> 22) & 0x3F;
+    t.word = (t.word & ~(3u | 0x0FFF0000u)) | (b0 << 1) | b1 | (TurnedCoverField(f1) << 16) | (TurnedCoverField(f0) << 22);
+}
+
+uint32_t TurnedCover(uint32_t field) { return TurnedCoverField(field); }
+
+// --- finalize -----------------------------------------------------------------------------------------------------------
+
+namespace {
 
 // The Creation Kit turns a clockwise triangle (negative area seen from above) over when it saves, by swapping its entries 0 and 1: the first
 // two vertices, the first two neighbour slots with their link bits, and the cover fields of edge 0 and edge 1 (TurnedCoverField); slot 2 and the
@@ -570,11 +668,7 @@ void ClockwiseTriangles(Handle h, Nav& n, bool turn, Outcome* out) {
         if (!(Cross2(b.x - a.x, b.y - a.y, c.x - a.x, c.y - a.y) < 0)) continue;
         out->clockwise.push_back({h, static_cast<uint32_t>(ti)});
         if (!turn) continue;
-        std::swap(t.v[0], t.v[1]);
-        std::swap(t.slot[0], t.slot[1]);
-        const uint32_t b0 = t.word & 1u, b1 = (t.word >> 1) & 1u;
-        const uint32_t f0 = (t.word >> 16) & 0x3F, f1 = (t.word >> 22) & 0x3F;
-        t.word = (t.word & ~(3u | 0x0FFF0000u)) | (b0 << 1) | b1 | (TurnedCoverField(f1) << 16) | (TurnedCoverField(f0) << 22);
+        TurnTriangleCk(t);
         out->clockwiseTurned.push_back({h, static_cast<uint32_t>(ti)});
     }
 }
@@ -831,7 +925,7 @@ Outcome FinalizeCell(const World& worldIn, Handle cellId, const Options& opt) {
             if (!any) continue;
             Nav& n = w.Get(kv.first);
             for (size_t i = 0; i < n.links.size();) {
-                if (gone.count(n.links[i].nav)) RemoveLink(n, i);
+                if (gone.count(n.links[i].nav)) RemoveEdgeLink(n, i);
                 else ++i;
             }
             out.infoRebuild.insert(kv.first);
@@ -870,7 +964,7 @@ Outcome FinalizeCell(const World& worldIn, Handle cellId, const Options& opt) {
                                 }
                         out.oneWay.push_back(ow);
                     }
-                    RemoveLink(h, i);
+                    RemoveEdgeLink(h, i);
                     out.infoRebuild.insert(hh);
                 } else {
                     ++i;
@@ -882,7 +976,7 @@ Outcome FinalizeCell(const World& worldIn, Handle cellId, const Options& opt) {
         if (cell.exterior) {
             size_t i = 0;
             while (i < n.links.size()) {
-                if (n.links[i].type == 0 && !world.unread.count(n.links[i].nav)) RemoveLink(n, i);
+                if (n.links[i].type == 0 && !world.unread.count(n.links[i].nav)) RemoveEdgeLink(n, i);
                 else ++i;
             }
         }
@@ -1023,6 +1117,45 @@ Outcome FinalizeCell(const World& worldIn, Handle cellId, const Options& opt) {
         }
     }
 
+    // 2b. A link from a navmesh of the cell to another navmesh that has no link back to it is a one-way leftover (observed: the Creation Kit's finalize
+    // removed it in an interior cell's ledge link between two navmeshes of the cell, and in the planted-portal runs). Only a target that was read counts; a link to a navmesh nothing read has is kept as it is.
+    {
+        auto cur = [&](Handle h) -> const Nav& {
+            auto it = w.cur.find(h);
+            return it != w.cur.end() ? it->second : world.navs.at(h);
+        };
+        for (Handle m : cell.navs) {
+            size_t i = 0;
+            while (i < cur(m).links.size()) {
+                const ELink l = cur(m).links[i];
+                bool oneWay = false;
+                if (l.nav != 0 && l.nav != m && world.navs.count(l.nav) && !world.unread.count(l.nav)) {
+                    oneWay = true;
+                    for (const ELink& b : cur(l.nav).links) oneWay = oneWay && b.nav != m;
+                }
+                if (!oneWay) {
+                    ++i;
+                    continue;
+                }
+                Nav& n = w.Get(m);
+                OneWayLink ow;
+                ow.holder = m;
+                ow.target = l.nav;
+                ow.targetTri = l.tri;
+                bool found = false;
+                for (size_t ti = 0; ti < n.tris.size() && !found; ++ti)
+                    for (int e = 0; e < 3 && !found; ++e)
+                        if (n.tris[ti].Link(e) && n.tris[ti].slot[e] == i) {
+                            ow.tri = static_cast<uint32_t>(ti), ow.edge = e;
+                            found = true;
+                        }
+                out.oneWay.push_back(ow);
+                RemoveEdgeLink(n, i);
+                out.infoRebuild.insert(m);
+            }
+        }
+    }
+
     // 3. Grid of every navmesh of the cell.
     for (Handle m : cell.navs) BuildGrid(&w.Get(m), opt.safeGrid);
 
@@ -1109,91 +1242,8 @@ Outcome FinalizeCell(const World& worldIn, Handle cellId, const Options& opt) {
     for (Handle h : out.changed) out.infoRebuild.insert(h);
     for (Handle h : out.cellNavs) out.infoRebuild.insert(h);
     for (Handle h : save) {
-        const Nav& hn = w.Get(h);
-        std::vector<std::vector<uint32_t>> pieces = Islands(hn);
-        if (pieces.size() > 1) {
-            IslandReport ir;
-            ir.nav = h;
-            ir.gate = CheckSplitGate(hn);
-            for (size_t pi = 0; pi < pieces.size(); ++pi) {
-                std::vector<uint32_t>& p = pieces[pi];
-                std::vector<uint32_t> vs;
-                if (pi == 0) {
-                    // The navmesh that stays: island by island, the island's triangles are taken out (from its highest index down, the last
-                    // triangle moving into the hole), then every vertex no triangle uses is taken out, the highest first, the last vertex
-                    // moving into the hole.
-                    std::vector<uint32_t> list(hn.tris.size());
-                    for (size_t i = 0; i < list.size(); ++i) list[i] = static_cast<uint32_t>(i);
-                    std::vector<uint32_t> refs(hn.verts.size(), 0);
-                    for (const Tri& tr : hn.tris)
-                        for (int k = 0; k < 3; ++k)
-                            if (tr.v[k] < refs.size()) ++refs[tr.v[k]];
-                    vs.resize(hn.verts.size());
-                    for (size_t i = 0; i < vs.size(); ++i) vs[i] = static_cast<uint32_t>(i);
-                    for (size_t k = 1; k < pieces.size(); ++k) {
-                        for (size_t j = pieces[k].size(); j-- > 0;) {
-                            const auto it = std::find(list.begin(), list.end(), pieces[k][j]);
-                            *it = list.back();
-                            list.pop_back();
-                            for (int e = 0; e < 3; ++e) {
-                                const uint32_t v = hn.tris[pieces[k][j]].v[e];
-                                if (v < refs.size() && refs[v] > 0) --refs[v];
-                            }
-                        }
-                        for (size_t i = vs.size(); i-- > 0;) {
-                            if (refs[vs[i]] != 0) continue;
-                            vs[i] = vs.back();
-                            vs.pop_back();
-                        }
-                    }
-                    p = list;
-                } else {
-                    // A new navmesh: its triangles in the order a depth-first walk from its lowest triangle reaches them (neighbour slots in
-                    // edge order, a pair of shared vertices where a slot is open), its vertices in order of first use.
-                    const std::set<uint32_t> in(p.begin(), p.end());
-                    std::map<std::pair<uint16_t, uint16_t>, std::vector<uint32_t>> byEdge;
-                    for (uint32_t t : p)
-                        for (int e = 0; e < 3; ++e) {
-                            uint16_t x = hn.tris[t].v[e], y = hn.tris[t].v[(e + 1) % 3];
-                            if (x > y) std::swap(x, y);
-                            byEdge[{x, y}].push_back(t);
-                        }
-                    std::vector<uint32_t> order;
-                    std::set<uint32_t> seen;
-                    auto neighbour = [&](uint32_t t, int e) -> uint32_t {
-                        const Tri& tr = hn.tris[t];
-                        if (!tr.Link(e) && tr.slot[e] < hn.tris.size() && in.count(tr.slot[e])) return tr.slot[e];
-                        uint16_t x = tr.v[e], y = tr.v[(e + 1) % 3];
-                        if (x > y) std::swap(x, y);
-                        for (uint32_t c : byEdge[{x, y}])
-                            if (c != t && !seen.count(c)) return c;
-                        return 0xFFFFFFFFu;
-                    };
-                    for (uint32_t start : p) {
-                        if (seen.count(start)) continue;
-                        std::vector<std::pair<uint32_t, int>> stack;  // a triangle and the next of its edges to look at
-                        seen.insert(start), order.push_back(start), stack.push_back({start, 0});
-                        while (!stack.empty()) {
-                            auto& top = stack.back();
-                            if (top.second >= 3) {
-                                stack.pop_back();
-                                continue;
-                            }
-                            const uint32_t o = neighbour(top.first, top.second++);
-                            if (o == 0xFFFFFFFFu || seen.count(o)) continue;
-                            seen.insert(o), order.push_back(o), stack.push_back({o, 0});
-                        }
-                    }
-                    p = order;
-                    for (uint32_t t : p)
-                        for (int k = 0; k < 3; ++k)
-                            if (std::find(vs.begin(), vs.end(), hn.tris[t].v[k]) == vs.end()) vs.push_back(hn.tris[t].v[k]);
-                }
-                ir.vertices.push_back(std::move(vs));
-            }
-            ir.pieces = std::move(pieces);
-            out.islands.push_back(std::move(ir));
-        }
+        PartsReport ir;
+        if (MakePartsReport(h, w.Get(h), &ir)) out.parts.push_back(std::move(ir));
     }
     for (Handle h : save) {
         const Nav& n = w.Get(h);

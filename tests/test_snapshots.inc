@@ -417,7 +417,7 @@ void TestStatsText(const fs::path& tmp) {
     CheckStatsText(text, fs::path(o.out), "plugin", "2026-02-03_040506");
     CHECK(Has(text, "skqe: 9.9 (commit abc1234)\n") && Has(text, "command line: build-db --x\n") && Has(text, "settings file: C:\\s.json (--settings)\n"));
     CHECK(Has(text, "data: D\n") && Has(text, "threads: 4\n") && Has(text, "build time: 1.50 s\n"));
-    CHECK(Has(text, "plugins in the load order: " + std::to_string(CountRows(o.out, "SELECT count(*) FROM plugins WHERE load_order IS NOT NULL")) + "\n"));
+    CHECK(Has(text, "plugins in the load order: " + std::to_string(CountRows(o.out, "SELECT count(*) FROM plugins WHERE load_order >= 0")) + "\n"));
     CHECK(Has(text, "warnings: 1") && !Has(text, "something") && !Has(text, "detail line"));
     CHECK(Has(text, "# comments\nfirst\nsecond\n"));
     CHECK(Has(text, "moved to the Recycle Bin: 2026-01-01_000000_plugin.db\n") && Has(text, "moved to the Recycle Bin: 2026-01-01_000000_plugin.txt\n"));

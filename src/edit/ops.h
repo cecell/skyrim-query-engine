@@ -119,8 +119,12 @@ struct OpResult {
     // links on those triangles, and the navmesh info entry. Empty: none.
     std::string stale;
     // finalize-navmesh: what it found and did, as JSON (ResultJson writes it under "finalize"): the navmeshes changed with
-    // their links added and removed, the doors, the splits, the islands, the info entries. Empty: none.
+    // their links added and removed, the doors, the splits, the disconnected parts, the info entries. Empty: none.
     std::string report;
+    // drop-navmesh, undelete-navmesh, delete-navmesh: what they found and did, as JSON (ResultJson writes it under "navmesh_op").
+    std::string navops;
+    // drop-navmesh, undelete-navmesh with a patch: the file name the new plugin is to be saved under.
+    std::string outputName;
 };
 
 // Refusals an op passes when its "confirm" list names them ({"op":"set",...,"confirm":["cell_crossing"]}; the CLI:
@@ -384,6 +388,7 @@ private:
     struct NavCache;
     std::shared_ptr<NavCache> navCache_;
     std::wstring loadOrderPath_;
+    bool splitCkJumped_ = false;  // split-formids ck: the jump of +0x5100 was made once for this plugin in this run (the Creation Kit makes it once per load)
     std::map<std::string, int> loadRank_;  // lower-case name -> position in the load order
     std::map<std::wstring, std::unique_ptr<Document>> sources_;  // plugins copied from
     // duplicate's naming: the editor IDs of a file of the data folder (ASCII-folded -> as stored), by its path (read once).

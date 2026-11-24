@@ -49,6 +49,14 @@ skqeedit ops                                                       every op with
 | `move-edge` | `form`, `triangle`, `edge`, `a`, `b` | set both end points (`{"x":..,"y":..,"z":..}`) of a triangle's edge (edge 0: vertex 0 to 1, 1: 1 to 2, 2: 2 to 0) |
 | `snap-edge-to-cell-border` | `form`, `triangle`, `edge` | put an open edge of an exterior navmesh onto the nearest cell line (cells are 4096 units) |
 | `finalize-navmesh` | `cell` (`split-tjunctions`, `empty-navmeshes`, `clockwise`, `grid`, `plan`) | what the Creation Kit's Finalize Cell does to a cell's navmeshes, from plugin data (needs `--data`, `--load-order`): portals along the borders, triangle grids, door links and XNDP, the save-time rules, the NAVI entries and bounds; only changed records are written (section below) |
+| `drop-navmesh`, `undelete-navmesh` | `navmesh` (`from`, `patch`, `scope`, `name`, `esl`, `out-dir`, `door-markers`, `door-marker-ignore-box-over`, the finalize options) | moves a navmesh to z -29999 and finalizes its cell, in a patch for the load order or in its plugin; undelete fills a deleted navmesh from its masters first (section below) |
+| `delete-navmesh` | `navmesh` | removes a navmesh the plugin made and every reference to it in the plugin (section below) |
+| `add-triangles` / `remove-triangles` | `form`, `vertices`, `triangles` / `triangles` (`prune-vertices`) | triangles appended, or taken out with their links and the others renumbered (section "Primitive navmesh ops") |
+| `flip-triangle` | `form`, `triangle` (`mode` ck, full) | reverse a triangle's winding, as the Creation Kit does or with every slot on its edge |
+| `set-navmesh-geometry` / `add-navmesh` | `form` / `cell`, `vertices`, `triangles`, `edge-links`, `door-links` (`grid` build, empty, keep) | replace a navmesh's geometry; a new NAVM in a cell (`navi`) |
+| `trim-navi` / `remove-navi` | `keep` | cut the plugin's NAVI to chosen info entries; remove it |
+| `move-record` | `form`, `before` / `after` / `to` | a record's place within its group |
+| `split-disconnected-parts` | `form` (`split-formids`, `split-neighbours`) | split a navmesh into its disconnected parts as the Creation Kit does when it saves (finalize-navmesh: `split-disconnected-parts no\|yes\|ask`) |
 | `add-condition` / `move-condition` | `form`, `condition` | CTDA conditions, checked as the Creation Kit does |
 | `vmad-*` | `form`, ... | scripts, properties, fragments, aliases (see `skqeedit ops`) |
 | `add-master` / `remove-master` | `name` | masters, placed by the load order rules (`redirect` to move references) |
@@ -203,11 +211,11 @@ for each door link, clockwise triangles listed (`clockwise_triangles`; the Creat
 `--clockwise rewind` does what it does: swaps entries 0 and 1 (vertices, neighbour slots with their link bits, and the edge 0 and edge 1 cover fields,
 whose second part changes: 1 and 2 trade places, cleared when the low nibble is 0 or 1), leaving slot 2 and the other bits; the slots then no longer sit on
 their edges, which is why the default only lists them and warns),
-and its islands counted (triangles joined by a shared pair of vertex indices; a navmesh with several is reported, with what the
-Creation Kit would make of each, and never split into new navmeshes); (6) the `NAVI` entries (`NVMI`) of C's navmeshes and of those that lost or gained a portal are rebuilt, with
-the island bounds of C and its neighbours (**not for a cell whose navmeshes overlap**: the simplified bounds are not
-computed; its entries keep the bounds they had or have none, and a warning names each entry when the cell holds a navmesh with no
-entry or one that changed, `navi.bounds_not_recomputed`); `NVPP` is copied from the last `NAVI` and not recomputed, and no `NVSI`
+and its disconnected parts counted (triangles joined by a shared pair of vertex indices; a navmesh with several is reported, with what the
+Creation Kit would make of each, and split into new navmeshes only with `split-disconnected-parts yes` (section "Primitive navmesh ops")); (6) the `NAVI` entries (`NVMI`) of C's navmeshes and of those that lost or gained a portal are rebuilt, with
+the island bounds of C and its neighbours (**for a cell whose navmeshes overlap the bounds are the box only, and only for the navmeshes the
+caller names** (`drop-navmesh` names the dropped one; see there): the other entries keep the bounds they had or have none, and a warning
+names each entry when the cell holds a navmesh with no entry or one that changed, `navi.bounds_not_recomputed`); `NVPP` is copied from the last `NAVI` and not recomputed, and no `NVSI`
 is written (a normal plugin has none). A portal to a navmesh that no plugin read has is kept as it is, with a warning (give
 `--load-order`). The new vertices of a split edge with several points are numbered from the point farthest from the edge's start,
 as the Creation Kit numbers them; the portals other navmeshes hold into a split triangle, and the door links on it, follow.
@@ -220,6 +228,10 @@ link to it removed from the other navmeshes, and no info entry; one held by anot
 output plugin made is not saved at all by the Creation Kit (no record, not even a deleted one, no info entry, the next object id unchanged): `delete`
 drops it (in a neighbour cell only with `delete`; `ask` warns and carries on), and the doors whose `XNDP` names it are named in a warning: `--empty-navmeshes ask` (default) refuses with the question `empty_navmesh` (nothing is written; `--confirm
 empty_navmesh` passes it), `delete` does that, `keep` leaves such a navmesh as it is.
+A new navmesh the output plugin no longer saves may still be named elsewhere: with `--load-order`, a warning names each later plugin that has a record
+holding its form (a field naming it, or an override of it; they lose their base record), and one for the output plugin's own `NVPP` (path list) if it names it. The entry
+is left as it is. An own copy of a navmesh keeps the info entry the load order has for it only while it is the same navmesh as the copy right before it in the load
+order (compared as parsed navmeshes, links resolved to forms, so another master order does not matter); a deleted or NVNM-less copy before it counts as different, and the entry is made again.
 
 A door whose marker lies on no navmesh keeps its `XNDP` unless a door link in the cell's navmeshes named it (the link and the `XNDP` go together).
 
@@ -235,12 +247,12 @@ lists a triangle in every cell it touches (a superset: a lookup never misses).
 
 The result's `finalize` lists, for each navmesh changed, `links_added` and `links_removed` (triangle, edge, type, target,
 target triangle), door links, the vertex and triangle counts, whether the grid and cover list changed; `doors_changed`
-(XNDP before and after); `splits`; `islands` (per navmesh with several: `ck_would_split` (the Creation Kit splits only a navmesh with no inconsistent edge: an open slot
+(XNDP before and after); `splits`; `disconnected_parts` (per navmesh with several: `ck_would_split` (the Creation Kit splits only a navmesh with no inconsistent edge: an open slot
 where another triangle shares the vertex pair, a slot naming a triangle that does not share it, or two triangles running a shared edge the same way; otherwise it writes the navmesh back
-as it is, islands kept, and `blocking_counts` and `blocking_edges` (kind, rule, triangle, edge) say why; what follows is what a split would make), `stays` and `new_navmeshes`, each with its triangles and
-vertices as original indices in the order the Creation Kit gives them, and `new_object_id`: the plugin's next object id + 0x5100
-(the jump the Creation Kit makes over the base masters it loads, so it depends on them) + 1 for each further one; the neighbours'
-portals into the moved triangles are removed, not moved); `empty_navmeshes`; `one_way_links_cleaned` (portals into C with none back); `markers_on_no_navmesh`;
+as it is, disconnected parts kept, and `blocking_counts` and `blocking_edges` (kind, rule, triangle, edge) say why; what follows is what a split would make), `stays` and `new_navmeshes`, each with its triangles and
+vertices as original indices in the order the Creation Kit gives them, and `new_object_id`: the FormID the split gives it, or without a split the Creation Kit's rule (the plugin's next object id + 0x5100, a jump
+that depends on the base masters it loads, + 1 for each further one); the neighbours'
+portals into the moved triangles are removed, not moved); `split_disconnected_parts` (what a split did); `empty_navmeshes`; `one_way_links_cleaned` (portals into C with none back, and a link from a navmesh of C to another navmesh that has no link back: an interior cell's ledge link, whatever its type); `markers_on_no_navmesh`;
 `doors_without_partner`; `link_order_only_kept_as_was`; and `navi` (the entries written, the cells whose bounds were
 rebuilt, where `NVPP` came from). Refusals: `needs_data`, `not_found` (no such cell), `bad_op` (a persistent cell, a bad
 argument), `not_decodable` (a navmesh of C does not read), `split_tjunction`, `empty_navmesh`.
@@ -248,6 +260,212 @@ argument), `not_decodable` (a navmesh of C does not read), `split_tjunction`, `e
 `add-sub` and `remove-sub` of a whole `NAVM` `NVNM` are refused (`navmesh_geometry`) unless `force`: the geometry is changed
 with `move-vertex`, `move-edge`, `snap-edge-to-cell-border` or `set NVNM` (guarded), and a navmesh is removed with
 `delete-record`.
+
+## Drop, undelete and delete a navmesh: `drop-navmesh`, `undelete-navmesh`, `delete-navmesh`
+
+```
+skqeedit drop-navmesh --navmesh Owner.esm:XXXXXX --data <Data> --load-order <plugins.txt> [--from Plugin.esm] [--patch ask|yes|no|explain] [--scope ask|pair|load-order] [--name X.esp] [--esl auto|yes|no] [--door-markers fix|report] [--door-marker-ignore-box-over N] (--out-dir <folder> | --out <file>)
+skqeedit drop-navmesh Plugin.esm --navmesh .. --patch no --data .. --out Y.esm       the plugin that holds the navmesh is the document
+skqeedit undelete-navmesh --navmesh ..                                                   the same arguments
+skqeedit delete-navmesh Mine.esp --navmesh Mine.esp:000800 --data <Data> [--load-order ..] --out Y.esp
+{"op":"drop-navmesh","navmesh":"Skyrim.esm:000800","patch":"yes","scope":"pair"}
+```
+
+**Drop**: every vertex of the navmesh moves down by one amount so that its lowest vertex sits at z -29999 (the shape stays), and
+the navmesh's cell is finalized (`finalize-navmesh`; its questions `split-tjunctions`, `empty-navmeshes`, `clockwise`, `grid`
+are passed through). `--from` is the plugin that holds the navmesh (the Dropped NAVM Plugin; default the owner of the FormID,
+for `undelete-navmesh` the plugin that deletes it). First question, `navmesh_patch` (`--patch`, default `ask`; confirming it
+answers yes): `explain` lists the steps and writes nothing.
+
+`--patch no`: the document is the Dropped NAVM Plugin (read from the data folder, saved with `--out`, never there): the drop and
+a finalize of the cell with the load order before it. The navmesh info map of that plugin is rebuilt. When another plugin's copy of the navmesh is the one the load order uses, a warning says the change has no effect in the game. `patch no` is saved with `--out` (`--out-dir` alone is refused: it is for a patch). Door markers are not moved with `patch no` (the partner doors are other plugins' records).
+
+`--patch yes`: the document is a new, empty plugin (the CLI makes it; a plugin that has records is refused, `patch_not_empty`),
+saved in `--out-dir` under the name the op chose (`patch_name`, also `--out`). Steps, as built:
+1. The Override Plugin is the plugin that holds the winning later copy of the navmesh (if any). The Compiled Masters are the base
+   masters present, the Dropped NAVM Plugin and the Override Plugin with their masters, in load order.
+2. The Relevant CELLs are the navmesh's cell and, outdoors, the orthogonal neighbours that exist (interior: the cell only). The
+   Necessary Records are the live winning navmeshes in them and the load doors: references whose base is a DOOR and that have a
+   teleport, found by position (a persistent reference stored under the world's persistent cell counts where it stands; so does one
+   whose partner's teleport marker lies in the cells). The whole load order is scanned for the plugins holding them: the plugins that
+   hold a winning navmesh or load door there, and those that win a Relevant CELL or the world record (the context records the patch
+   carries). Only the Dropped NAVM Plugin and the Override Plugin hold them: nothing is asked (`scope_branch` 2.4). Other holders that
+   are all among the Compiled Masters: the same (`2.4-compiled`). Other holders that are not: the question `patch_scope` (`--scope pair`:
+   the Compiled Masters are the Scoped Plugins; `load-order`: and the holders with their masters; confirming answers load-order), 2.5.
+   A pair patch that carries a context cell from an older plugin than the load order's winner names it (`cells_older_than_load_order`,
+   a warning): loaded last, the patch would revert that plugin's cell data.
+3. Masters are added in load order before anything is copied.
+4. The name: `<Dropped>-<Override> patch.esp` (`<Dropped> patch.esp` with no override; `<Dropped> LO NAVM patch.esp` for load-order),
+   80 characters at most with the extension. Longer: camel case with the spaces removed, then every base name loses the same number
+   of characters from its end (`name_camel_cased`, `name_truncated_by`; none left: `patch_name_too_long`). A name that exists in
+   the data folder or `--out-dir` is the question `patch_name_numbered` (adds " 2", " 3"); a given `--name` that exists is `patch_name_exists`.
+   A base name that already ends in " patch" loses it (the name adds its own). `--name` is a file name (a folder in it is `bad_op`; one
+   with no plugin extension gets `.esp`).
+5. The winning versions (among the Scoped Plugins) of the Relevant CELLs are copied as context.
+6. The navmesh itself is copied from the Dropped NAVM Plugin, never from another plugin's copy; then the other winning navmeshes of the cells and the load doors.
+7. Each door's winning partner and the cell the partner stands in are copied (`destination_cells`).
+8. Whatever else the finalize needs, it copies from the Scoped Plugins itself; `step8_added` lists those records.
+9. The drop (every vertex down by one amount, worked in double so the lowest is exactly -29999 and none is below it). Doors whose `XNDP`
+   names the dropped navmesh (whichever plugin's copy wins) are copied into the patch (`doors_naming_dropped_navmesh`). Door markers:
+   a load door whose marker (the partner door's XTEL position) lay on the navmesh, as the load order's winning copy had it or as the
+   Dropped NAVM Plugin's copy had it, and now lies on no other live navmesh of the cell, gets a new one (`door-markers fix`, the default;
+   `door-markers report` only lists such doors in `doors_needing_marker_fix`, with a warning). The new marker comes from the placement
+   procedure: steps of 25 units straight away from the door, at most 12 (300 units), on ground that is free of placed objects, near a
+   live navmesh of the Scoped Plugins and within the door search window finalize uses. The partner door is copied into the patch when it
+   is not there, its XTEL position and heading are written, and each move is reported in `door_markers_moved` (door, partner, before and
+   after position and heading, distance, steps). A door for which no place was found (or whose partner or base cannot be read) is in
+   `doors_for_manual_handling` with the reason, and a warning; the op still succeeds. The navmesh's cell, and the cell a moved marker
+   lies in when that is another, is then finalized in the patch (it reads the Scoped Plugins and the patch only), which links the door
+   and rebuilds the navmesh info. A door whose XNDP still names the dropped navmesh after that (its marker is on no live navmesh) loses
+   the XNDP (`doors_xndp_cleared`). The navmesh info entry of the dropped navmesh keeps the old island data otherwise (it says where the navmesh was), so the island data
+   is made again for it (`island_data_box_only_for`): in a cell whose navmeshes overlap, the island section holds the box of the navmesh's triangle vertices at the new height
+   (the box is the Creation Kit's to the bit) and no outline (0 triangles, 0 vertices); a warning says that the simplified outline of an overlapping cell is not reproduced (box only).
+   The other navmeshes of the cell keep what they hold. A cell whose navmeshes no longer overlap gets the plain box sections, as finalize makes them. Limits of the procedure: placed objects are boxes (OBND, with position, rotation and scale), not
+   real shapes; the OBND box of a building covers its porch and is not solid, so boxes whose half extent in x or y is over
+   `--door-marker-ignore-box-over` (default 700; 0 keeps every box) are left out. A door whose base has no OBND is left for manual handling.
+10. Cleaning: a record the patch holds that is identical to the last copy among the patch's masters (not only to the defining master) is
+   removed (`identical_removed`; a cell that still holds a changed child stays), then the records identical to their defining master
+   (`clean-itm`). A navmesh the cleaning removed takes its navmesh info entry (NVMI) out of the patch's NAVI, as the Creation Kit does when it resaves a cleaned plugin (`navi_entries_dropped`); no entry is ever added by it.
+11. Masters nothing points at are removed (`clean-masters`), after the navmesh info is written, except a plugin that holds a copy of a
+   record the patch genuinely overrides (the Override Plugin, in load-order scope the LO Winning Plugins): the patch patches for it and must load
+   after it. A navmesh or a load door (the Necessary Records the patch changes) counts for every Scoped Plugin that holds a copy; the context records (cells, the world record, the navmesh
+   info map) never keep a master by themselves, since that would only change the sort order. The masters that stay only for
+   this are listed in `masters_kept_for_overrides`; **a plain `clean-masters` on the patch removes them** (nothing in the patch points at them), and the patch would load
+   before the plugins it patches for: do not run it on a patch of this op.
+Then the patch is ESL-flagged when it qualifies (it holds overrides only; `--esl no` leaves it).
+
+The road path list (NVPP) is copied as it was, never recomputed (the Creation Kit takes the navmesh out of the paths and rebuilds the road markers): when the dropped navmesh
+is on a path (or is a road marker) the result says how many (`nvpp_paths_naming_navmesh`, `nvpp_road_markers_naming_navmesh`) and warns.
+A plugin that is in `--load-order` but not in the data folder (the document, when it is a file being edited elsewhere) cuts the load order there: the plugins after it are not read
+by the finalize, and it is not reported as missing. A plugin's name in a master list or a report is the one Skyrim.ccc and plugins.txt spell (the loader gives the file system's spelling, and a Creation Club file can be in lower case on disk while
+Skyrim.ccc has it in mixed case: `ccEEJSSE001-Hstead.esm`); a name neither lists keeps its own spelling when it has a capital letter, else the file system's.
+
+**Differences from the Creation Kit, on purpose**: the Creation Kit's own drop leaves a door's XNDP naming the dropped navmesh when that door was not in the winner's door-link table; here every such XNDP is taken off or relinked (`doors_xndp_cleared`). The Creation Kit never moves teleport markers; the door-marker fix is an addition (`--door-markers report` turns it off).
+
+**Undelete**: the deleted flag goes and the navmesh is filled again, record and all, from the last version before it among the plugin's
+masters (through their masters) that is not deleted (`undeleted_from`; the record header, form version and flags included, is that copy's); a navmesh new in that plugin has none: `no_master_copy`
+(use `delete-navmesh`). `not_deleted` when it is not deleted; drop of a deleted navmesh: `deleted_navmesh`. Then the drop above. Its
+entry is back in the navmesh info map when the cell is finalized (and leaves a plugin's list of deleted navmeshes, NVSI).
+
+**Delete** (a navmesh the plugin made; an override: `not_owned`, use drop): the navmesh's record is removed, with every reference in
+the plugin: edge links to it in the plugin's navmeshes (the last link takes the freed place), the `XNDP` of doors that name it, its
+navmesh info entry and the list entries that name it. No deleted record is left and the next object ID is as it was. Routes in the
+path list (NVPP) through it: the question `nvpp_route` (it names how many paths; they are not re-routed; confirmed, they are left with a warning, and `nvpp_paths_naming_navmesh` says how many). What other plugins of the
+load order hold of it (links from navmeshes in the cells around, `XNDP`s, info entries) is listed in `external_references` and not
+edited. Then the cell is finalized in the plugin.
+
+The result's `navmesh_op` holds the report (all names above), `finalize` the finalize report.
+
+## Primitive navmesh ops: `add-triangles`, `remove-triangles`, `flip-triangle`, `set-navmesh-geometry`, `add-navmesh`, `trim-navi`, `remove-navi`, `move-record`, `split-disconnected-parts`
+
+Small pieces a test input or a repair is built from. Each changes one record (or the `NAVI`), writes only bytes of that record, and says in the result's
+`stale` what is left for `finalize-navmesh` (the grid, the cover list, portals other navmeshes hold into triangles that have another index now, the
+doors' `XNDP`, the navmesh info entry). `navmesh_op` holds the op's own report. A navmesh is named by `form` (`Owner.esm:XXXXXX`). Vertices are
+`{"x":..,"y":..,"z":..}` or `[x, y, z]` (float32). A triangle is `{"v":[a,b,c], "slots":[s0,s1,s2], "flags":N, "cover":N}`: `slots` are neighbour triangle
+indices (`null` or 65535: open); `flags` is the 16-bit flag word, whose bits 0 to 2 say that the slot of that edge is an edge link index (door flag
+0x400, preferred 0x40, ...); `cover` the 16-bit cover word. A refusal changes nothing.
+
+```
+{"op":"add-triangles","form":N,"vertices":[..],"triangles":[..]}
+```
+Appends the vertices, then the triangles. A vertex index may name an existing or a new vertex; a slot may name an existing triangle or one of the new
+ones (its index in the finished navmesh). Reciprocal slots of existing triangles are not set. The grid and the cover list are not touched (stale).
+Refused: `bad_geometry` (an index out of range, a value over 16 bits, more than 65535 vertices or triangles, a link bit whose index is not in the
+link table), `bad_op`. Result: `first_new_vertex`, `first_new_triangle`.
+
+```
+{"op":"remove-triangles","form":N,"triangles":[i..],"prune-vertices":true}
+```
+Takes triangles out; the others keep their order and are renumbered down. A neighbour slot that named a removed triangle is open, the others follow. The
+edge links of a removed triangle go (the table keeps no gap: the last entry takes the place, as finalize removes links), its door links go, the other
+door links follow the renumbering. The cover list and the grid cells keep what they still name, renumbered (bounds and divisor as they were). Vertices
+no triangle uses go only with `prune-vertices` (the others are renumbered down). `navmesh_op`: `triangle_map` (was, now), `vertex_map` (with prune),
+the counts. `stale`: `incoming_links` (portals other navmeshes hold into triangles that are gone or renumbered; masters and load order searched when
+`--data` is given), `door_links` (removed, or renumbered: the door's `XNDP` names the old triangle), `grid`, `cover_list`, `navi`,
+`kept_edges_that_lost_their_link` (an edge of a kept triangle named an edge link entry that a removed triangle named too: the entry goes, so that edge is
+open now; rare, a shared entry is not what the Creation Kit writes; also a warning). Refused: `bad_index` (a triangle that does not exist or is listed
+twice), `bad_op`.
+
+```
+{"op":"flip-triangle","form":N,"triangle":i,"mode":"ck|full"}
+```
+Reverses a triangle's winding. `ck` (default) does what the Creation Kit does when it saves a clockwise triangle: entries 0 and 1 trade places (the first
+two vertices, the first two slots with their link bits, the cover fields of edges 0 and 1, each turned: the 2-bit second part's values 1 and 2 trade
+places, cleared when the low nibble is 0 or 1); slot 2 stays, so the neighbours no longer sit on the edges they belong to. `full` keeps every slot on its
+own edge: vertices (v1, v0, v2), slots (s0, s2, s1), link bits likewise, the cover field of edge 0 turned, the field of edge 1 cleared (the new edge 1
+is the old edge 2, which has no field: `cover_lost` says when a field was dropped). Neighbours' slots name the triangle, not an edge: they need nothing.
+The cover rule of `full` (edge 0's field turned, edge 1's dropped) is inferred from what `ck` does; no Creation Kit output shows a geometry-true flip, so it is
+not verified.
+
+```
+{"op":"set-navmesh-geometry","form":N,"vertices":[..],"triangles":[..],"edge-links":[{"type":0,"navmesh":F,"triangle":N}..],"door-links":[{"triangle":N,"door":F,"crc":N}..],"cover":[i..],"grid":"build|empty|keep"}
+```
+Replaces the NVNM's geometry wholesale and keeps its 16 header bytes (version, crc, parent world, grid or parent cell). `grid` says what becomes of the
+grid: `build` (default) makes it by the Creation Kit's rule (`safe-grid` for the superset) and the cover list too unless `cover` is given; `empty` writes an
+empty 12 x 12 grid (cell size 4096 / 12, the cell's bounds for an exterior navmesh, x and y of the vertices for an interior one, z of the vertices) and an
+empty cover list unless `cover` is given: what a navmesh looks like that the Creation Kit has not saved yet, for test inputs (the grid and the cover list are
+what the Creation Kit rebuilds when it saves); `keep` leaves the grid bytes the navmesh has (they may name triangles that are not there) and rebuilds the
+cover list unless given. A flagged edge's slot is an index into `edge-links`.
+`crc` of a door link defaults to the constant every door link holds. FormIDs of links must name this plugin or a master (`master_missing`). `stale`:
+every portal into the old triangles, the doors' `XNDP`, the info entry.
+
+```
+{"op":"add-navmesh","cell":C,"vertices":..,"triangles":..,"edge-links":..,"door-links":..,"cover":..,"grid":"build|empty","objectId":..,"navi":true,"crc":N,"compressed":true}
+```
+A new NAVM in the temporary children of cell C: an interior cell, or an exterior cell with a grid position (a master's cell is copied in as an override
+first, from `--data`). Header: version 12, the key crc 0xA5E9A03C every Bethesda navmesh holds (`crc` overrides), the parent world and the grid position
+(y, x) or the parent cell. Geometry, `grid` (build or empty; `keep` is refused: a new navmesh has no grid to keep) and `cover` as in `set-navmesh-geometry`. FormID, record count and next object ID are add-record's;
+the record is compressed as navmeshes are (`compressed: false` to leave it). With `navi` its info entry (`NVMI`, no island bounds) goes into the plugin's
+`NAVI`. When the plugin has none, the `NAVI` is an override of the one the last of the plugin's masters that has one holds (needs `--data` and
+`--load-order`), cut to its `NVER`, its path list `NVPP` (kept as the master's `NAVI` has it, as finalize-navmesh keeps it; not recomputed) and this entry (`NVMI` and `NVSI` of the master's `NAVI` are not this plugin's). No master is added because of
+it: a master the copy brought in only for what was cut is taken out again (the change list shows both), a master the record itself needs (the file whose
+`NAVI` it overrides, or a file its `NVPP` names) stays. A plugin none of whose masters has a `NAVI` is refused (`not_found`). Refused: `bad_parent` (the persistent cell,
+or no grid position), `bad_geometry`, `not_found`, `needs_data`. Result: `navmesh` (the new FormID; also `newForm`).
+
+```
+{"op":"trim-navi","keep":[N..],"nvpp":"drop|keep"}     {"op":"remove-navi"}
+```
+`trim-navi` cuts the plugin's `NAVI` to its `NVER` and the info entries of the navmeshes in `keep` (in the order the `NAVI` has them, not the order of `keep`; an empty list keeps none); `NVPP` goes
+unless `nvpp` is `keep`; `NVSI` always goes. Navmeshes in `keep` with no entry are listed (`kept_not_found`). `remove-navi` removes the plugin's `NAVI`
+record (remove-override's rules). Both: `not_found` when the plugin has none.
+
+```
+{"op":"move-record","form":F,"before":G | "after":G | "to":"first|last"}
+```
+Changes a record's place within its group (a top group, a block, a cell's temporary children, ...); a cell, world or topic takes the group of its
+children with it. G must be in the same group (`not_same_group`). Nothing changes when it is there already. A world's persistent cell is refused
+(`bad_op`): it stays the first thing in the world's children, as the Creation Kit writes it. `position_was` / `position_now` count the records of the group,
+not the groups between them.
+
+```
+skqeedit split-disconnected-parts <plugin> --form Owner.esm:XXXXXX --data <Data> [--load-order plugins.txt] [--split-formids next|ck] [--split-neighbours keep|write] [--plan]
+skqeedit finalize-navmesh ... --split-disconnected-parts no|yes|ask [--split-formids next|ck] [--split-neighbours keep|write]
+```
+A group of triangles of one navmesh that shares no edge (no two vertex indices) with the rest is a disconnected part. When the Creation Kit saves a
+navmesh with several, it splits them: the part that holds triangle 0 stays; every other part becomes a new navmesh of the same cell, in the order of its
+lowest triangle, with its triangles and vertices in the order the `disconnected_parts` report of `finalize-navmesh` gives (`stays` and
+`new_navmeshes`). Only a navmesh whose every edge is consistent is split (`ck_would_split`, `blocking_edges`): `split-disconnected-parts` refuses
+a blocked one with `split_blocked`; in finalize it is left as it is, with a warning. New FormIDs: the plugin's next object ID and one more for each
+(`next`), or the next object ID + 0x5100 and one more for each, as the Creation Kit gives them (`ck`; the jump of 0x5100 is made once per plugin and run: a
+second split in the same run, another op or another finalize, goes on from the next object ID, as one Creation Kit save numbers all its new navmeshes on
+from one jump). The new navmesh gets the original's header, its triangles' edge links (in the order of its triangles and edges) and door links, a rebuilt
+grid and cover list, and an info entry. Every triangle of the navmeshes the split makes (the one that stays and the new ones) gets flag 0x800, as the
+Creation Kit sets it on all triangles of a navmesh it splits. A neighbour's portal into a triangle that moved out, or into one that stays but has another
+index now (the Creation Kit fills a hole with the last triangle), is removed, not retargeted; they are taken out in the order of the neighbour's triangles
+(edges 0 to 2), each with the removal rule of the link table (the new navmeshes keep theirs: one-way portals until the cell is finalized; the triangles'
+own links the other way stay). Door links move with their triangles; the XNDP of a door whose link moved to a new navmesh follows. A door whose link stays
+in the navmesh that stays: when its XNDP names that place already, the door is written again with the two unused bytes of XNDP zeroed, as the Creation Kit writes it; when it names another place the op leaves it as it is (the stale ones are listed in `doors_xndp_left`);
+`finalize-navmesh` makes every XNDP match. The op reads the navmesh from the plugin or the load order (a master's becomes an override) and writes only what
+changes, as finalize does.
+`split-neighbours` says what happens to a neighbouring navmesh the plugin does not hold (a master's, or another plugin's) when it has such a portal: `keep`
+(the default of the op) leaves it as it is, as a plain save of the Creation Kit does (it writes the navmeshes the plugin has), and lists the stale portals
+(`neighbours_stale_portals_left`, with a warning); `write` overrides it in the plugin and removes them. `finalize-navmesh` defaults to `write` (it writes the
+neighbours it changes). **Open point for the user:** the Creation Kit's plain save leaves a master's neighbour alone; whether the stale portals are
+acceptable, or `write` should be the default, is the user's call. `finalize-navmesh` with `split-disconnected-parts yes`
+splits after its own work; `ask` refuses with the question `split_disconnected_parts` (`confirm` passes it); default `no`.
+The result lists `split_disconnected_parts`: the navmeshes split, what stays and what is new, the neighbours changed (`portals_removed`, of which into
+renumbered triangles), the stale portals left, the doors moved and the XNDP left. Not observed (`disconnected_parts_unverified`): which of two coincident
+single-triangle parts gets the lower FormID (one case numbers them the other way round from the rule here).
 
 ## Navmesh integrity: `check` rules C-NAVM-018 to 049, `navmesh-report`, `navmesh-world`
 
@@ -320,12 +538,12 @@ counting only the records the plugin holds itself:
   `unknown_position` (an exterior cell no CELL record of the world gives a grid position, and the navmesh key and info entry do not either: a deleted copy takes the position of the master's copy), `unresolved` (the target's cell is in no file read). Only the non-adjoining, unknown and unresolved ones are listed; all are counted.
 - `item2_portals.csv`: the same classes for the edge link table of each navmesh's `NVNM`.
 - `item3_empty_navmeshes.csv`: deleted, no `NVNM`, zero vertices, zero triangles, undecodable.
-- `item4_islands.csv`: navmeshes with two or more islands (triangles joined by a shared pair of vertex indices), triangles per island, portals per island,
+- `item4_disconnected_parts.csv`: navmeshes with two or more disconnected parts (triangles joined by a shared pair of vertex indices), triangles per part, portals per part,
   and the number of components when one shared vertex joins, and whether the Creation Kit would split them when it saves (`ck_would_split`: only a navmesh with no
   inconsistent edge is split; the three kinds of blocking edge are counted: an open slot where another triangle shares the vertex pair, a slot naming a triangle that does not
-  share it, two triangles running a shared edge the same way). The counters `i4.multi_island_ck_would_split` / `_would_not_split`, `i4.multi_island_blocked_<kind>` and
-  `i4.single_island_blocked` carry the totals.
-- `item5_overlaps.csv`: pairs of navmeshes of one cell (at least one held by the plugin) and pairs of islands of one navmesh that lie
+  share it, two triangles running a shared edge the same way). The counters `i4.multi_part_ck_would_split` / `_would_not_split`, `i4.multi_part_blocked_<kind>` and
+  `i4.single_part_blocked` carry the totals.
+- `item5_overlaps.csv`: pairs of navmeshes of one cell (at least one held by the plugin) and pairs of disconnected parts of one navmesh that lie
   on one another. A vertex screen (count of a's vertices inside one of b's triangles in plan view, and within 1, 2, 8, 16, 64 units of its
   plane) both ways; for a pair with a vertex within 64 units, the exact plan area of a within N units of b and the other way round
   (clipping, N = 1, 2, 8, 16, 64), the plan overlap at any height, the mean and largest vertical gap. Class: `exact_copy` (same vertex set within 0.01),
@@ -480,6 +698,98 @@ packages merged by position, race spells (`R.AddSpells` against the first master
 `Predictor::Run` refuses an order that is not a game order (`ValidateOrder`); `LoadOrderFromFiles` builds `loadOrder` and `allOrder` from plugins.txt. The comparison reports a change inside a covered field that no rule carries (another flag bit, list element or occurrence) as `patch_only_uncovered` with the note "uncovered member". Leveled lists (`Delev`, `Relev`) are not predicted. Wrye Bash writes no `XCLW` for an interior cell: `PatchOmitsField` says so, and the comparison treats the winner's water height of an interior cell as absent. Wrye Bash keeps some lists sorted (inventory, factions, relations, perks, outfits, race spells): their order is no difference. It writes text without trailing white
 space, no hash subrecords (`MODT`, `MO2T`-`MO5T`), regenerates counts (`KSIZ`, `COCT`, `SPCT`, `PRKZ`) and does not write an interior cell's water height.
 
+## Patch decisions: `patch-decisions`
+
+Read only. For every override record of a patch-like plugin, per field, what the patch's author decided. Written to a SQLite
+database and, with `--csv-dir`, to summary CSVs.
+
+```
+skqeedit patch-decisions <plugin|folder>... [--list file] --data <Data> [--load-order plugins.txt] [--ccc <Skyrim.ccc>] --db <out.db>
+                         [--csv-dir <folder>] [--slice name] [--all] [--threads N] [--shard i/n] [--max-value-bytes N] [--append]
+```
+
+**Subjects.** A plugin with two or more masters that are not among the 80 Bethesda plugins (the base masters and the Creation Club
+plugins, `data/bethesda_plugins.txt`); `--all` scans every plugin that is not skipped. The Bethesda plugins and Bashed Patches (TES4
+author `BASHED PATCH`) are never subjects. A plugin whose description holds a `{{BASH:...}}` block is scanned (this is not tag
+detection) and marked `desc_tags` = 1. A plugin that is not a subject gets a plugin row with status `not_subject`, a skipped one
+status `skipped` with the reason. The Bethesda plugins are told by name; the Creation Club plugins `--ccc` (default: `Skyrim.ccc` beside the
+Data folder) lists count as Bethesda plugins too. The database must not be inside a game
+folder, and an existing database is refused unless `--append`.
+
+**Copies.** For an override record (its FormID index names one of the plugin's masters, not deleted) the copies are the records of the
+same form in every master of the plugin's master list that has it, found through each master's own master list and ordered by the
+load order. The Bethesda masters always come first: the five base masters in their fixed order, then the Creation Club plugins in
+`Skyrim.ccc` order. The mod masters follow in `--load-order` order (without it the master list order); a mod master the load order
+does not name keeps its master list place relative to the ones it names. Masters are found in the plugin's own folder, then in
+`--data`; two different files of one name make the records that read them `base_unknown_ambiguous` and are listed on stderr. Names:
+`winner` the last copy; `defining` the owner master's copy; `vanilla` the last copy held by a Bethesda plugin (none for a mod's
+record); `base` is vanilla, else defining, else the first copy. A master that is missing and loads after the last copy found may have
+supplied the record: `base_unknown_missing`, no decisions. One that loads before the last copy found may have held a copy too: the
+record is `copies_incomplete`, decided as usual, and its rows have `incomplete` = 1 so they can be filtered. A missing owner is
+`unresolved_owner`; a record no master has is `injected`; a record the owner lacks but another master has is `injected_by_master`
+(no decisions). A deleted override has record class `deleted` and no field rows.
+
+**Fields.** The paths of the field diff over the patch and each copy (`ACBS.Level`, `KWDA`, `<flags>`). A field under a repeated
+subrecord, or inside a list of structures, is the whole subrecord (`LVLO`, never `LVLO.count`); a plain structure that a copy lacks
+is the whole structure (`XESP`, not `XESP.flags` beside it). A field where the patch and all copies
+agree is no row (the order of a set-like list such as `KWDA` is ignored); `records.n_same` counts the subrecords that agree. Values are the field's decoded text; a text over
+`--max-value-bytes` (default 1024) is stored cut with `...` and the row's `value_len` and `value_hash` (FNV-1a, 16 hex digits) are of
+the whole patch text. Equality always uses the whole value (floats within 2 ULP are the same).
+
+**Field classes** (the first that applies; P is the patch's value):
+
+| class | meaning |
+|---|---|
+| `kept_winner` | P equals the winner's (`conflict` = the copies disagreed) |
+| `reverted_vanilla` | P equals the base (vanilla) value and the winner does not; a copy that did not change the field is no source |
+| `kept_defining` | the same for a mod's record, whose base is the defining copy |
+| `took_master` | P equals the copy of a non-Bethesda master that is not the winner (it changed the field from the base); `source` is the last such in load order |
+| `took_bethesda` | P equals a Bethesda copy that is not the vanilla one |
+| `merged_union` | list: P is exactly the base entries no copy removed plus every entry a copy added, and two or more copies after the base changed the list (even when one copy happens to hold all of P) |
+| `merged_partial` | the same, but P differs from that |
+| `merged_plus_new` | list: such a merge plus entries no copy has (or entries from several copies plus new ones) |
+| `removed_entries` | list: a smaller set of one copy's entries |
+| `reordered` | list: the entries of a copy in another order (a positional list) |
+| `new_entries` | list: one copy's entries plus entries no copy has |
+| `elementwise_merge` | equal-length arrays (numbers, repeated values, a hex byte block): at each position where the sources differ the element is the base's or some copy's; two or more suppliers (the base counts) |
+| `flag_merge` | a flags value: each differing bit is the base's or some copy's; two or more suppliers (the base counts) |
+| `removed` / `added` | P lacks a value some copy has / P has a value no copy has |
+| `count_of_list` | a number that is the length of a list in the record (`LLCT`, `KSIZ`, `COCT`, `SPCT`, `PRKZ`, or the number written right before a repeated subrecord or FormID array that has two or more entries in some copy and as many entries as the number says in every source): not judged, left out of record classes and rule statistics |
+| `unknown_text` | a copy or P holds a localized string that could not be read: not judged |
+| `new_value` | anything else |
+
+List entries are compared whole as multisets (a duplicate entry counts). A field is a list when a subrecord repeats, is held more
+than once, or is an array of FormIDs or of structures; a lone tuple of mixed values (an inventory entry [item, count]) is one entry. `detail_json` of a list row
+lists entry -> `base` / master name / `new` / `removed` (at most 200 entries, then `more`) and counts; of an elementwise or flag
+merge, the elements or bits taken from each source.
+
+**Record classes** (`records.record_class`): `deleted`; for placed references (REFR ACHR PGRE PMIS PBEA PFLA PCON PBAR PARW PHZD)
+`disabled` (initially-disabled flag newly set, a player-parent opposite-flag enable parent where the winner has none, or z at or below
+-30000 where the winner's is not), `moved` and `moved_as_master` (the position differs from the winner's by more than 0.01 plus a
+millionth of the coordinates, or the rotation by more than 1e-4 radian, angles taken modulo a full turn; `moved_as_master` when another
+copy has that position and rotation, i.e. a master's placement was forwarded; `pos_delta` against the winner, `pos_delta_base` against
+the base, `rot_delta` the largest axis); else `identical_winner` (no field differs from the winner), `forward_vanilla` (P equals the
+vanilla copy in every field), `forward_master` (P equals one other non-winner copy in every field), `mixed` (fields from two or more
+sources), `own_edit` (only own values), `partial` (own values and one source). `sources_json` counts the field rows taken from each master (`(own)` for own values).
+
+**Contested.** `decisions.contested` = 1 when a copy other than the winner changed the field from the base and the winner does not hold
+that value, so that master's edit is lost without a patch; `conflict` only says the copies disagree. Both, and `n_distinct`, look only
+at the copies from the base on (a Bethesda copy that a later Bethesda copy replaced is history, not an edit). `records.n_contested` counts such rows.
+
+**Candidate automation rules** (one flag per field row; 0 for `count_of_list` and `unknown_text`): `r_winner` (P is the winner's),
+`r_last_change` (the value of the last copy after the base copy whose value differs from the base's; the base's when none), `r_merge`
+(lists: the base multiset minus what any later copy removed plus what any later copy added; flags: the bits the copies changed from the
+base; other fields: as `r_last_change`), `r_base` (P is the base value).
+
+**Tables** (`--db`): `plugins`, `records`, `decisions`, `meta` (command line, build, date, load order hash). **CSV** (`--csv-dir`):
+`class_by_type.csv` (record and field class counts per type, with how many are contested), `field_rules.csv` (per type and field:
+rows, conflict rows, contested rows, a count per class, the share of rows each rule reproduces, the best rule and its share; derived
+counts and unread text are left out), `rules_by_class.csv` (the same per type and class), `plugin_summary.csv` (record class counts
+per plugin). Threads: worker threads (one scanner each, one shared master cache) and one writer thread that owns the database. A
+plugin is handed to the writer in batches of 5000 records, one transaction each (a plugin whose scan fails after some batches lost
+its rows again and keeps its plugin row with status `error`; the CSVs use only plugins with status `ok`); the indexes are built after the last insert, and an
+`--append` waits up to a minute for another writer of the same file. `--shard i/n` takes every n-th plugin of the list.
+
 ## Error codes (the common ones)
 
 | code | meaning |
@@ -491,6 +801,8 @@ space, no hash subrecords (`MODT`, `MO2T`-`MO5T`), regenerates counts (`KSIZ`, `
 | `cell_crossing` | a question: a temporary reference's new position is 2 or more cells away (`confirm`, or `move-ref`) |
 | `split_tjunction` | a question: `finalize-navmesh` would split a border edge where a neighbour's vertex lies along it (`confirm`, or `split-tjunctions yes`) |
 | `empty_navmesh` | a question: `finalize-navmesh` found a navmesh with no triangles (it would become a deleted record; `confirm`, or `empty-navmeshes delete`) |
+| `navmesh_patch`, `patch_scope`, `patch_name_numbered`, `nvpp_route` | questions of `drop-navmesh` / `undelete-navmesh` / `delete-navmesh`: a patch or not (`patch yes\|no`), which scope (`scope pair\|load-order`), a numbered patch name, routes left in the path list |
+| `no_master_copy`, `not_deleted`, `deleted_navmesh`, `not_owned`, `patch_name_exists`, `patch_not_empty` | refusals of those ops (see the section) |
 | `navmesh_geometry` | `add-sub` / `remove-sub` of a NAVM's NVNM (use the geometry ops; `force` writes it) |
 | `unknown_area` | a question: a reference's new position is in no cell with land (`confirm`) |
 | `persistence_needed` | a question: clearing Persistent on a reference that has a reason (`confirm`) |

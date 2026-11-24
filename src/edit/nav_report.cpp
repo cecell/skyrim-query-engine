@@ -107,9 +107,9 @@ struct Report::Impl {
              i1.Open(d / L"item1_navi_connections.csv", "plugin,navmesh,cell,target,target_cell,class,list") &&
              i2.Open(d / L"item2_portals.csv", "plugin,navmesh,cell,target,target_cell,class,link_type,target_triangle") &&
              i3.Open(d / L"item3_empty_navmeshes.csv", "plugin,navmesh,cell,reason,vertices,triangles") &&
-             i4.Open(d / L"item4_islands.csv", "plugin,navmesh,cell,islands,triangles_per_island,portals_per_island,vertex_components,ck_would_split,blocking_open_slot_shared_pair,blocking_slot_without_pair,blocking_same_direction") &&
+             i4.Open(d / L"item4_disconnected_parts.csv", "plugin,navmesh,cell,parts,triangles_per_part,portals_per_part,vertex_components,ck_would_split,blocking_open_slot_shared_pair,blocking_slot_without_pair,blocking_same_direction") &&
              i5.Open(d / L"item5_overlaps.csv",
-                     "plugin,scope,cell,navmesh_a,navmesh_b,island_a,island_b,own_a,own_b,tris_a,tris_b,verts_a,verts_b,"
+                     "plugin,scope,cell,navmesh_a,navmesh_b,part_a,part_b,own_a,own_b,tris_a,tris_b,verts_a,verts_b,"
                      "ab_inxy,ab_w1,ab_w2,ab_w8,ab_w16,ab_w64,ba_inxy,ba_w1,ba_w2,ba_w8,ba_w16,ba_w64,"
                      "a_xy_pct,a_w1_pct,a_w2_pct,a_w8_pct,a_w16_pct,a_w64_pct,b_xy_pct,b_w1_pct,b_w2_pct,b_w8_pct,b_w16_pct,b_w64_pct,"
                      "mean_gap,max_gap,class") &&
@@ -266,14 +266,14 @@ struct Report::Impl {
                     if (c.cls != "touching") WriteOverlapRow(plugin, "navmesh_pair", cellText, cache.Proper(keys[i]), cache.Proper(keys[j]), -1, -1, oa, ob, *a, *b, c);
                 }
         }
-        // Islands of one navmesh against one another.
+        // Disconnected parts of one navmesh against one another.
         for (const std::string& key : ownKeys) {
             const navfin::Nav* n = w.NavOf(key);
             if (!n) continue;
-            const std::vector<std::vector<uint32_t>> isl = navfin::Islands(*n);
+            const std::vector<std::vector<uint32_t>> isl = navfin::DisconnectedParts(*n);
             if (isl.size() < 2) continue;
-            if (isl.size() > cfg.maxIslands) {
-                Count(per, "i5.navmeshes_skipped_many_islands");
+            if (isl.size() > cfg.maxParts) {
+                Count(per, "i5.navmeshes_skipped_many_parts");
                 continue;
             }
             std::vector<Side> sides(isl.size());
@@ -282,12 +282,12 @@ struct Report::Impl {
             const std::string cellText = w.CellText(r->cellKey);
             for (size_t a = 0; a < isl.size(); ++a)
                 for (size_t b = a + 1; b < isl.size(); ++b) {
-                    Count(per, "i5.island_pairs_checked");
+                    Count(per, "i5.part_pairs_checked");
                     const Compared c = Compare(sides[a], sides[b]);
                     if (!c.flagged) continue;
-                    Count(per, "i5.island_pairs_flagged");
-                    Count(per, "i5.island_pair." + c.cls);
-                    if (c.cls != "touching") WriteOverlapRow(plugin, "island_pair", cellText, cache.Proper(key), cache.Proper(key), static_cast<int>(a), static_cast<int>(b), true, true, sides[a], sides[b], c);
+                    Count(per, "i5.part_pairs_flagged");
+                    Count(per, "i5.part_pair." + c.cls);
+                    if (c.cls != "touching") WriteOverlapRow(plugin, "part_pair", cellText, cache.Proper(key), cache.Proper(key), static_cast<int>(a), static_cast<int>(b), true, true, sides[a], sides[b], c);
                 }
         }
     }
@@ -400,9 +400,9 @@ struct Report::Impl {
                 }
                 if (any) Count(&per, "i2.navmeshes_with_nonadjoining");
             }
-            // Item 4: islands.
+            // Item 4: disconnected parts.
             if (!nav->tris.empty()) {
-                const std::vector<std::vector<uint32_t>> isl = navfin::Islands(*nav);
+                const std::vector<std::vector<uint32_t>> isl = navfin::DisconnectedParts(*nav);
                 Count(&per, "i4.navmeshes_with_triangles");
                 // Components by shared vertex (any one vertex joins).
                 std::vector<size_t> parent(nav->verts.size() + 1);
@@ -417,16 +417,16 @@ struct Report::Impl {
                 std::set<size_t> comps;
                 for (const navfin::Tri& t : nav->tris)
                     if (t.v[0] < nav->verts.size()) comps.insert(find(t.v[0]));
-                // The Creation Kit splits islands at save only in a navmesh with no inconsistent edge.
+                // The Creation Kit splits disconnected parts at save only in a navmesh with no inconsistent edge.
                 const navfin::SplitGate gate = navfin::CheckSplitGate(*nav);
-                if (!gate.wouldSplit) Count(&per, isl.size() >= 2 ? "i4.multi_island_blocked" : "i4.single_island_blocked");
-                if (isl.size() < 2) Count(&per, "i4.single_island");
+                if (!gate.wouldSplit) Count(&per, isl.size() >= 2 ? "i4.multi_part_blocked" : "i4.single_part_blocked");
+                if (isl.size() < 2) Count(&per, "i4.single_part");
                 if (isl.size() >= 2) {
-                    Count(&per, "i4.multi_island");
-                    Count(&per, gate.wouldSplit ? "i4.multi_island_ck_would_split" : "i4.multi_island_ck_would_not_split");
-                    if (gate.openSlotSharedPair) Count(&per, "i4.multi_island_blocked_open_slot_shared_pair");
-                    if (gate.slotWithoutPair) Count(&per, "i4.multi_island_blocked_slot_without_pair");
-                    if (gate.sameDirection) Count(&per, "i4.multi_island_blocked_same_direction");
+                    Count(&per, "i4.multi_part");
+                    Count(&per, gate.wouldSplit ? "i4.multi_part_ck_would_split" : "i4.multi_part_ck_would_not_split");
+                    if (gate.openSlotSharedPair) Count(&per, "i4.multi_part_blocked_open_slot_shared_pair");
+                    if (gate.slotWithoutPair) Count(&per, "i4.multi_part_blocked_slot_without_pair");
+                    if (gate.sameDirection) Count(&per, "i4.multi_part_blocked_same_direction");
                     std::string tris, portals;
                     int withPortals = 0;
                     for (size_t k = 0; k < isl.size(); ++k) {
@@ -438,7 +438,7 @@ struct Report::Impl {
                         tris += (k ? ";" : "") + std::to_string(isl[k].size());
                         portals += (k ? ";" : "") + std::to_string(p);
                     }
-                    Count(&per, withPortals == 0 ? "i4.multi_island_portals0" : withPortals == 1 ? "i4.multi_island_portals1" : "i4.multi_island_portals2plus");
+                    Count(&per, withPortals == 0 ? "i4.multi_part_portals0" : withPortals == 1 ? "i4.multi_part_portals1" : "i4.multi_part_portals2plus");
                     i4.Row({plugin, navText, cellText, std::to_string(isl.size()), tris, portals, std::to_string(comps.size()), gate.wouldSplit ? "yes" : "no", std::to_string(gate.openSlotSharedPair), std::to_string(gate.slotWithoutPair), std::to_string(gate.sameDirection)});
                 }
                 if (comps.size() >= 2) Count(&per, "i4.multi_vertex_component");
