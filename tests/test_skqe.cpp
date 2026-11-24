@@ -1522,54 +1522,42 @@ void TestEarlyDb(const std::wstring& patterns) {
     sqlite3_close(both);
     // Finding 2: a reader holding the early file's read lock while the full build finishes (ANALYZE used to scan and
     // write the attached early file and fail with SQLITE_BUSY after the full database was committed).
+    // No timing: the build's test hook opens the read transaction right after the early pass, before the full build starts.
     {
         std::atomic<int> got{0};  // 1 = held the lock on an early database, 2 = it had no sqlite_stat1 when released
         std::atomic<bool> stop{false};
         const std::wstring out = root + L"held.db";
-        std::thread reader([&] {
-            sqlite3* r = nullptr;
-            while (!stop && !got) {
-                if (GetFileAttributesW(out.c_str()) == INVALID_FILE_ATTRIBUTES) {
-                    Sleep(1);
-                    continue;
-                }
-                if (sqlite3_open16(out.c_str(), &r) != SQLITE_OK) {
-                    sqlite3_close(r);
-                    r = nullptr;
-                    Sleep(1);
-                    continue;
-                }
-                sqlite3_busy_timeout(r, 0);
-                if (sqlite3_exec(r, "BEGIN", nullptr, nullptr, nullptr) == SQLITE_OK &&
-                    Query(r, "SELECT count(*) FROM skqe_meta WHERE key = 'build_state' AND value = 'early'") == "1" &&
-                    Query(r, "SELECT count(*) FROM forms") != "0")
-                    got = 1;
-                else {
-                    sqlite3_exec(r, "ROLLBACK", nullptr, nullptr, nullptr);
-                    sqlite3_close(r);
-                    r = nullptr;
-                    Sleep(1);
-                }
-            }
+        sqlite3* r = nullptr;
+        std::thread reader;
+        BuildOptions opt;
+        opt.afterEarlyForTest = [&](const std::wstring& early) {
+            if (sqlite3_open16(early.c_str(), &r) != SQLITE_OK) return;
+            sqlite3_busy_timeout(r, 0);
+            if (sqlite3_exec(r, "BEGIN", nullptr, nullptr, nullptr) == SQLITE_OK &&
+                Query(r, "SELECT count(*) FROM skqe_meta WHERE key = 'build_state' AND value = 'early'") == "1" &&
+                Query(r, "SELECT count(*) FROM forms") != "0")
+                got = 1;
             if (got != 1) return;
             // Hold it until the full build has committed and closed its file (its lock is exclusive until then).
-            const std::string tmp = Utf8(out + L".building");
-            for (int i = 0; i < 20000 && !stop; ++i) {
-                sqlite3* t = nullptr;
-                bool done = false;
-                if (sqlite3_open_v2(tmp.c_str(), &t, SQLITE_OPEN_READONLY, nullptr) == SQLITE_OK) {
-                    sqlite3_busy_timeout(t, 0);
-                    done = Query(t, "SELECT count(*) FROM skqe_meta WHERE key = 'built_by'") == "1";
+            reader = std::thread([&] {
+                const std::string tmp = Utf8(out + L".building");
+                for (int i = 0; i < 120000 && !stop; ++i) {
+                    sqlite3* t = nullptr;
+                    bool done = false;
+                    if (sqlite3_open_v2(tmp.c_str(), &t, SQLITE_OPEN_READONLY, nullptr) == SQLITE_OK) {
+                        sqlite3_busy_timeout(t, 0);
+                        done = Query(t, "SELECT count(*) FROM skqe_meta WHERE key = 'built_by'") == "1";
+                    }
+                    sqlite3_close(t);
+                    if (done) break;
+                    Sleep(1);
                 }
-                sqlite3_close(t);
-                if (done) break;
-                Sleep(1);
-            }
-            if (Query(r, "SELECT count(*) FROM sqlite_master WHERE name = 'sqlite_stat1'") == "0") got = 2;
-            sqlite3_exec(r, "ROLLBACK", nullptr, nullptr, nullptr);
-            sqlite3_close(r);
-        });
-        BuildOptions opt;
+                if (Query(r, "SELECT count(*) FROM sqlite_master WHERE name = 'sqlite_stat1'") == "0") got = 2;
+                sqlite3_exec(r, "ROLLBACK", nullptr, nullptr, nullptr);
+                sqlite3_close(r);
+                r = nullptr;
+            });
+        };
         opt.out = out;
         opt.data = data;
         opt.loadOrderFile = root + L"plugins.txt";
@@ -1580,7 +1568,8 @@ void TestEarlyDb(const std::wstring& patterns) {
         std::string err;
         const int rc = BuildDb(opt, &err);
         stop = true;
-        reader.join();
+        if (reader.joinable()) reader.join();
+        else if (r) sqlite3_close(r);
         if (rc) fprintf(stderr, "build-db (reader held): %s\n", err.c_str());
         CHECK(got == 2);  // the reader did hold an early database, and the early file got no sqlite_stat1
         CHECK(rc == 0);
@@ -1590,32 +1579,23 @@ void TestEarlyDb(const std::wstring& patterns) {
         sqlite3_close(h);
     }
     // Finding 9: an early database that lacks one plugin's forms (a plugin pass B could not read) is not reused:
-    // form_names in the final database is complete. A writer removes B.esp's rows once the early file is in place.
+    // form_names in the final database is complete. The build's test hook removes B.esp's rows from the early file
+    // right after the early pass (deterministic: no thread, no race).
     {
-        std::atomic<bool> cut{false}, stop{false};
+        bool cut = false;
         const std::wstring out = root + L"cut.db";
-        std::thread cutter([&] {
-            while (!stop && !cut) {
-                sqlite3* r = nullptr;
-                if (GetFileAttributesW(out.c_str()) != INVALID_FILE_ATTRIBUTES && sqlite3_open16(out.c_str(), &r) == SQLITE_OK) {
-                    sqlite3_busy_timeout(r, 0);
-                    if (sqlite3_exec(r, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr) == SQLITE_OK) {
-                        if (Query(r, "SELECT count(*) FROM skqe_meta WHERE key = 'build_state' AND value = 'early'") == "1" &&
-                            sqlite3_exec(r,
-                                         "DELETE FROM forms WHERE plugin_no = (SELECT plugin_no FROM plugins WHERE name = 'B.esp');"
-                                         "DELETE FROM form_names WHERE plugin_no = (SELECT plugin_no FROM plugins WHERE name = 'B.esp');"
-                                         "COMMIT",
-                                         nullptr, nullptr, nullptr) == SQLITE_OK)
-                            cut = true;
-                        else
-                            sqlite3_exec(r, "ROLLBACK", nullptr, nullptr, nullptr);
-                    }
-                }
-                sqlite3_close(r);
-                Sleep(1);
-            }
-        });
         BuildOptions opt;
+        opt.afterEarlyForTest = [&](const std::wstring& early) {
+            sqlite3* r = nullptr;
+            if (sqlite3_open16(early.c_str(), &r) == SQLITE_OK &&
+                Query(r, "SELECT count(*) FROM skqe_meta WHERE key = 'build_state' AND value = 'early'") == "1" &&
+                sqlite3_exec(r,
+                             "DELETE FROM forms WHERE plugin_no = (SELECT plugin_no FROM plugins WHERE name = 'B.esp');"
+                             "DELETE FROM form_names WHERE plugin_no = (SELECT plugin_no FROM plugins WHERE name = 'B.esp');",
+                             nullptr, nullptr, nullptr) == SQLITE_OK)
+                cut = true;
+            sqlite3_close(r);
+        };
         opt.out = out;
         opt.data = data;
         opt.loadOrderFile = root + L"plugins.txt";
@@ -1625,11 +1605,9 @@ void TestEarlyDb(const std::wstring& patterns) {
         opt.early = true;
         std::string err;
         const int rc = BuildDb(opt, &err);
-        stop = true;
-        cutter.join();
         if (rc) fprintf(stderr, "build-db (early cut): %s\n", err.c_str());
         CHECK(rc == 0);
-        CHECK(cut);  // the race was won: the early file really lacked B.esp when the full build looked at it
+        CHECK(cut);  // the early file really lacked B.esp when the full build looked at it
         sqlite3 *c = nullptr, *g = nullptr;
         sqlite3_open16(out.c_str(), &c);
         sqlite3_open16((root + L"full.db").c_str(), &g);

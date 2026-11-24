@@ -2864,6 +2864,7 @@ int BuildDb(const BuildOptions& opt, std::string* error) {
         if (opt.earlyOnly) return 0;
         earlyGuard.out = &opt.out;
         earlyBuilt = true;
+        if (opt.afterEarlyForTest) opt.afterEarlyForTest(opt.out);  // test hook, see BuildOptions
     }
 
     // The database, written beside the target and moved over it at the end.

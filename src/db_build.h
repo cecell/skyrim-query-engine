@@ -7,6 +7,7 @@
 // parallel and one writer thread inserts whatever arrives.
 #pragma once
 
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -42,6 +43,10 @@ struct BuildOptions {
     bool earlyOnly = false;  // stop after the early database
     // When set, every progress line ("[  1.23s] committed") is also appended here, quiet or not (the stats file's phases).
     std::vector<std::string>* phaseLog = nullptr;
+    // TEST ONLY. Called once with the early database's path, after the early pass has finished and closed it and before
+    // the full build starts, so a test can change or hold the early file at a fixed point instead of racing the build.
+    // Never set outside the tests.
+    std::function<void(const std::wstring& earlyDb)> afterEarlyForTest;
 };
 
 // Returns 0 on success; prints progress to stderr unless quiet.
