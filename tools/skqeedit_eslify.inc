@@ -6,6 +6,14 @@
 
 namespace eslify {
 
+// An option's value is the next argument, unless that one is itself an option ("--out --dry-run": the value is missing).
+bool HasValue(const std::vector<std::wstring>& args, size_t i) { return i + 1 < args.size() && args[i + 1].rfind(L"--", 0) != 0; }
+bool OneOf(const std::wstring& a, std::initializer_list<const wchar_t*> names) {
+    for (const wchar_t* n : names)
+        if (a == n) return true;
+    return false;
+}
+
 using skqe::Value;
 
 Value S(const std::string& s) { return Value::Str(s); }
@@ -136,11 +144,11 @@ int CmdEslifyPlan(const std::vector<std::wstring>& args) {
     PlanRequest rq;
     for (size_t i = 0; i < args.size(); ++i) {
         const std::wstring& a = args[i];
-        if (a == L"--data" && i + 1 < args.size()) rq.data = args[++i];
-        else if (a == L"--plugin" && i + 1 < args.size()) rq.plugin = args[++i];
-        else if (a == L"--load-order" && i + 1 < args.size()) rq.loadOrder = args[++i], rq.loadOrderGiven = true;
-        else if (a == L"--out-plan" && i + 1 < args.size()) rq.outPlan = args[++i];
-        else if (a == L"--overlay" && i + 1 < args.size()) rq.overlay = args[++i];
+        if (a == L"--data" && HasValue(args, i)) rq.data = args[++i];
+        else if (a == L"--plugin" && HasValue(args, i)) rq.plugin = args[++i];
+        else if (a == L"--load-order" && HasValue(args, i)) rq.loadOrder = args[++i], rq.loadOrderGiven = true;
+        else if (a == L"--out-plan" && HasValue(args, i)) rq.outPlan = args[++i];
+        else if (a == L"--overlay" && HasValue(args, i)) rq.overlay = args[++i];
         else if (a == L"--all-plugins") {
             // Every dependent in Data is planned, active or not; accepted for the command line of `eslify run`.
         } else if (a == L"--overwrite") rq.overwrite = true;
@@ -720,6 +728,19 @@ int EslifyPlanCore(const PlanRequest& rq) {
             files.Items().push_back(std::move(fv));
         }
         in.Set("files", files);
+        // The catalog map and map document an earlier run left in the out folder (what the run would replace): stamped, absent or not,
+        // so that one placed there after this plan is caught by plan-check and by the run.
+        if (!overlay.empty()) {
+            Value oc = Value::List();
+            for (const std::string& n : {targetName + "_FormIDMap.txt", targetName + ".json"}) {
+                const fs::path p = fs::path(overlay) / L"ESLification" / Widen(n);
+                Value v = Value::Map();
+                v.Set("path", S(Narrow(p.wstring())));
+                v.Set("sha256", S(FileSha256(p.wstring(), &sha) ? sha : std::string()));
+                oc.Items().push_back(std::move(v));
+            }
+            in.Set("out_catalog_files", oc);
+        }
         out.Set("inputs", in);
     }
     {
@@ -787,7 +808,7 @@ int CmdEslifyVerify(const std::vector<std::wstring>& args) {
     using namespace eslify;
     std::wstring planArg, compacted;
     for (size_t i = 0; i < args.size(); ++i) {
-        if (args[i] == L"--compacted" && i + 1 < args.size()) compacted = args[++i];
+        if (args[i] == L"--compacted" && HasValue(args, i)) compacted = args[++i];
         else if (args[i].rfind(L"--", 0) == 0) {
             fprintf(stderr, "eslify verify: unknown option %ls\n", args[i].c_str());
             return 2;
@@ -918,13 +939,14 @@ int CmdEslifyPlanCheck(const std::vector<std::wstring>& args) {
 }
 
 int CmdEslifyRun(const std::vector<std::wstring>& args);  // skqeedit_eslify_run.inc
+int CmdEslifyRecover(bool rollback, const std::vector<std::wstring>& args);  // rollback | finish (skqeedit_eslify_run.inc)
 int CmdEslifyScan(const std::vector<std::wstring>& args);  // skqeedit_eslify_scan.inc
 int CmdEslifyPatch(const std::vector<std::wstring>& args);  // skqeedit_eslify_patch.inc
 #include "skqeedit_eslify_headers.inc"
 
 int CmdEslify(const std::vector<std::wstring>& args) {
     if (args.empty()) {
-        fprintf(stderr, "usage: skqeedit eslify (plan | verify | plan-check | run | scan | patch | check-headers) ... (try: skqeedit help)\n");
+        fprintf(stderr, "usage: skqeedit eslify (plan | verify | plan-check | run | scan | patch | check-headers | rollback | finish) ... (try: skqeedit help)\n");
         return 2;
     }
     std::vector<std::wstring> rest(args.begin() + 1, args.end());
@@ -932,6 +954,8 @@ int CmdEslify(const std::vector<std::wstring>& args) {
     if (args[0] == L"verify") return CmdEslifyVerify(rest);
     if (args[0] == L"plan-check") return CmdEslifyPlanCheck(rest);
     if (args[0] == L"run") return CmdEslifyRun(rest);
+    if (args[0] == L"rollback") return CmdEslifyRecover(true, rest);
+    if (args[0] == L"finish") return CmdEslifyRecover(false, rest);
     if (args[0] == L"scan") return CmdEslifyScan(rest);
     if (args[0] == L"patch") return CmdEslifyPatch(rest);
     if (args[0] == L"check-headers") return CmdEslifyCheckHeaders(rest);

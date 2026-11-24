@@ -1,0 +1,124 @@
+// skqeedit eslify rollback <project> / eslify finish <project> (included by skqeedit_eslify_run.inc inside its namespace eslify; the
+// commands are defined at the end of skqeedit_eslify_run.inc). Doc: SKQEEDIT_REFERENCE.md.
+//
+// A run that died while writing leaves out_manifest.json in state "committing", and the next run into that out folder refuses to
+// start. `rollback` finishes the undo from the manifest (every replaced file put back from the project's backup folder, every new file
+// removed, leftover .skqe-part files deleted) and marks the manifest "rolled_back". `finish` is for a run whose files are all in place
+// but whose last manifest write failed: it checks every listed file against the manifest's SHA-256 and marks it "done".
+
+struct ManifestEntry {
+    fs::path dest, backup;
+    std::string rel, sha, replacedSha;
+    bool unchanged = false;
+};
+
+// 0 = done; otherwise the problems are printed.
+int RecoverProject(bool rollback, const fs::path& project) {
+    const char* who = rollback ? "eslify rollback" : "eslify finish";
+    const fs::path manifest = project / L"out_manifest.json";
+    std::string text, err;
+    skqe::Value mv;
+    if (!ReadFileText(manifest.wstring(), &text) || !skqe::ParseJson(text, &mv, &err) || StrOf(mv, "format") != "skqeedit-eslify-manifest") {
+        fprintf(stderr, "%s: cannot read %ls as an eslify manifest%s%s\n", who, manifest.c_str(), err.empty() ? "" : ": ", err.c_str());
+        return 2;
+    }
+    const std::string state = StrOf(mv, "state");
+    if (state != "committing") {
+        fprintf(stderr, "%s: %ls is in state \"%s\", not \"committing\": nothing to do\n", who, manifest.c_str(), state.c_str());
+        return 2;
+    }
+    const fs::path outDir = Widen(StrOf(mv, "out"));
+    if (outDir.empty()) {
+        fprintf(stderr, "%s: the manifest names no out folder\n", who);
+        return 2;
+    }
+    if (const int rc = CheckOutFolder(who, outDir, Widen(StrOf(mv, "data")))) return rc;
+    RunLock lock;
+    std::error_code ec;
+    fs::create_directories(LP(outDir / L"ESLification"), ec);
+    if (!lock.Take(outDir / L"ESLification" / L"run.lock")) {
+        fprintf(stderr, "%s: cannot take the lock of %ls: %s\n", who, outDir.c_str(), lock.error == ERROR_SHARING_VIOLATION ? "another eslify run is using it" : WinErrorText(lock.error).c_str());
+        return 2;
+    }
+    std::vector<ManifestEntry> entries;
+    if (const skqe::Value* fl = mv.Find("files"))
+        for (const skqe::Value& f : fl->Items()) {
+            ManifestEntry e;
+            e.rel = StrOf(f, "path");
+            if (!SafeRelative(Widen(e.rel))) {
+                fprintf(stderr, "%s: the manifest lists %s, which is not a path inside the out folder: refused\n", who, e.rel.c_str());
+                return 2;
+            }
+            e.dest = outDir / Widen(e.rel);
+            e.backup = project / L"backup" / Widen(e.rel);
+            e.sha = StrOf(f, "sha256");
+            e.replacedSha = StrOf(f, "replaced_sha256");
+            e.unchanged = BoolOfPlan(f, "unchanged");
+            entries.push_back(std::move(e));
+        }
+    if (const skqe::Value* ps = mv.Find("pex_state")) {
+        ManifestEntry e;
+        e.dest = Widen(StrOf(*ps, "path"));
+        e.rel = Narrow(e.dest.wstring());
+        e.backup = project / L"backup" / e.dest.filename().wstring();
+        e.sha = StrOf(*ps, "sha256");
+        e.replacedSha = StrOf(*ps, "replaced_sha256");
+        e.unchanged = BoolOfPlan(*ps, "unchanged");
+        entries.push_back(std::move(e));
+    }
+    std::vector<std::string> problems;
+    for (const auto& e : entries) {
+        if (!RunPathOk(e.dest, who)) {
+            problems.push_back(e.rel + ": refused: the save guard");
+            continue;
+        }
+        std::string now;
+        const bool there = Exists(e.dest) && FileSha256(e.dest.wstring(), &now);
+        if (!rollback) {
+            if (!there) problems.push_back(e.rel + ": is not in the out folder");
+            else if (Lower(now) != Lower(e.sha)) problems.push_back(e.rel + ": is not the file the manifest lists (its SHA-256 differs)");
+            continue;
+        }
+        if (e.unchanged) continue;
+        DeleteFileW(LP(fs::path(e.dest.wstring() + L".skqe-part")).c_str());
+        if (!e.replacedSha.empty()) {
+            if (Exists(e.backup)) {
+                if (there) {
+                    if (Lower(now) != Lower(e.sha)) {
+                        problems.push_back(e.rel + ": left alone: it is neither the new file nor missing, and the old one is still in " + Narrow(e.backup.wstring()));
+                        continue;
+                    }
+                    std::error_code e2;
+                    fs::remove(LP(e.dest), e2);
+                    if (Exists(e.dest)) {
+                        problems.push_back(e.rel + ": the new file cannot be removed");
+                        continue;
+                    }
+                }
+                if (!MoveFileTo(e.backup, e.dest)) problems.push_back(e.rel + ": the old file cannot be put back from " + Narrow(e.backup.wstring()));
+            } else if (!there || Lower(now) != Lower(e.replacedSha)) {
+                problems.push_back(e.rel + ": there is no backup and the file there is not the original (its SHA-256 is not replaced_sha256)");
+            }
+        } else if (there) {
+            if (Lower(now) != Lower(e.sha)) {
+                problems.push_back(e.rel + ": not deleted: it is not the new file the manifest lists");
+                continue;
+            }
+            std::error_code e2;
+            fs::remove(LP(e.dest), e2);
+            if (Exists(e.dest)) problems.push_back(e.rel + ": the new file cannot be removed");
+        }
+    }
+    if (!problems.empty()) {
+        fprintf(stderr, "%s: %zu problem(s); the manifest stays in state \"committing\":\n", who, problems.size());
+        for (const auto& p : problems) fprintf(stderr, "  %s\n", p.c_str());
+        return 2;
+    }
+    mv.Set("state", S(rollback ? "rolled_back" : "done"));
+    if (!WriteTextFile(manifest, PrettyJson(mv))) {
+        fprintf(stderr, "%s: cannot write %ls\n", who, manifest.c_str());
+        return 2;
+    }
+    printf("%s: %ls is marked \"%s\"; the next run into %ls is not blocked by it\n", who, manifest.c_str(), rollback ? "rolled_back" : "done", outDir.c_str());
+    return 0;
+}

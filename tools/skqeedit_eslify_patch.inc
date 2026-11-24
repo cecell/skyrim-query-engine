@@ -7,24 +7,29 @@
 // skqeedit eslify patch --data <Data> --plugin <patch.esp> --out <folder> [--load-order plugins.txt] [--all-plugins] [--dry-run] [--pex <exe>] [--no-scripts] [--mod <folder>]
 int CmdEslifyPatch(const std::vector<std::wstring>& args) {
     using namespace eslify;
-    std::wstring data, plugin, loadOrder, out, pex, mod;
+    g_who = "eslify patch";
+    std::wstring data, plugin, loadOrder, out, pex, mod, onlyMaster;
     bool loadOrderGiven = false, allPlugins = false, dryRun = false, noScripts = false, outGiven = false;
     for (size_t i = 0; i < args.size(); ++i) {
         const std::wstring& a = args[i];
-        if (a == L"--data" && i + 1 < args.size()) data = args[++i];
-        else if (a == L"--plugin" && i + 1 < args.size()) plugin = args[++i];
-        else if (a == L"--load-order" && i + 1 < args.size()) loadOrder = args[++i], loadOrderGiven = true;
-        else if (a == L"--out" && i + 1 < args.size()) out = args[++i], outGiven = true;
-        else if (a == L"--pex" && i + 1 < args.size()) pex = args[++i];
-        else if (a == L"--mod" && i + 1 < args.size()) mod = args[++i];
+        if (a == L"--data" && HasValue(args, i)) data = args[++i];
+        else if (a == L"--plugin" && HasValue(args, i)) plugin = args[++i];
+        else if (a == L"--load-order" && HasValue(args, i)) loadOrder = args[++i], loadOrderGiven = true;
+        else if (a == L"--out" && HasValue(args, i)) out = args[++i], outGiven = true;
+        else if (a == L"--pex" && HasValue(args, i)) pex = args[++i];
+        else if (a == L"--mod" && HasValue(args, i)) mod = args[++i];
+        else if (a == L"--master" && HasValue(args, i)) onlyMaster = args[++i];
         else if (a == L"--all-plugins") allPlugins = true;
         else if (a == L"--dry-run") dryRun = true;
         else if (a == L"--no-scripts") noScripts = true;
         else if (a == L"--out") {
             fprintf(stderr, "eslify patch: --out is required: %s\n", kOutSentence);
             return 2;
+        } else if (OneOf(a, {L"--data", L"--plugin", L"--load-order", L"--pex", L"--mod", L"--master"})) {
+            fprintf(stderr, "eslify patch: %ls needs a value\n", a.c_str());
+            return 2;
         } else {
-            fprintf(stderr, "eslify patch: unknown option %ls (or it needs a value)\n", a.c_str());
+            fprintf(stderr, "eslify patch: unknown option %ls\n", a.c_str());
             return 2;
         }
     }
@@ -33,7 +38,7 @@ int CmdEslifyPatch(const std::vector<std::wstring>& args) {
         return 2;
     }
     if (data.empty() || plugin.empty()) {
-        fprintf(stderr, "usage: skqeedit eslify patch --data <Data> --plugin <patch.esp> --out <folder> [--load-order plugins.txt] [--all-plugins] [--dry-run] [--pex <exe>] [--no-scripts] [--mod <folder>]\n");
+        fprintf(stderr, "usage: skqeedit eslify patch --data <Data> --plugin <patch.esp> --out <folder> [--load-order plugins.txt] [--all-plugins] [--dry-run] [--pex <exe>] [--no-scripts] [--mod <folder>] [--master <name>]\n");
         return 2;
     }
     std::error_code ec;
@@ -57,11 +62,27 @@ int CmdEslifyPatch(const std::vector<std::wstring>& args) {
         }
     }
 
+    // One run at a time per out folder: taken before the patch is read, so what is read is what the commit later checks.
+    RunLock lock;
+    if (const int rc = LockOutFolder("eslify patch", outDir, &lock)) return rc;
+
     // ---- the patch ----------------------------------------------------------------------------------------------------
     const fs::path given(plugin);
     const std::string patchName = SpelledIn(outDir.wstring(), SpelledIn(data, Narrow(given.filename().wstring())));
     fs::path srcPath;
-    if (given.has_parent_path() && fs::is_regular_file(LP(given), ec)) srcPath = given;  // an explicit file
+    if (given.has_parent_path() && fs::is_regular_file(LP(given), ec)) {  // an explicit file
+        srcPath = given;
+        // A path to Data's copy while the out folder holds another copy of the same name would patch the stale one.
+        const fs::path inOut = outDir / given.filename();
+        if (!InsideOrSame(srcPath, outDir) && fs::is_regular_file(LP(inOut), ec)) {
+            std::string a, b;
+            if (!FileSha256(srcPath.wstring(), &a) || !FileSha256(inOut.wstring(), &b) || a != b) {
+                fprintf(stderr, "eslify patch: %ls is given as a path, but the out folder already holds another copy of %s (%ls): that one is newer; give --plugin %s (the name only) to patch it, or remove it\n",
+                        srcPath.c_str(), patchName.c_str(), inOut.c_str(), patchName.c_str());
+                return 2;
+            }
+        }
+    }
     else srcPath = PluginPathIn(data, outDir.wstring(), patchName);
     if (!fs::is_regular_file(LP(srcPath), ec)) {
         fprintf(stderr, "eslify patch: %s is not in %ls or the out folder\n", patchName.c_str(), data.c_str());
@@ -78,6 +99,11 @@ int CmdEslifyPatch(const std::vector<std::wstring>& args) {
         masters = pl->mastersUtf8();
     }
     const std::string patchSource = InsideOrSame(srcPath, outDir) ? "out" : "loose";
+    std::string patchReadSha;  // the patch as it was read: compared again right before the commit
+    if (!FileSha256(srcPath.wstring(), &patchReadSha)) {
+        fprintf(stderr, "eslify patch: cannot read %ls\n", srcPath.c_str());
+        return 2;
+    }
 
     // ---- every master with a catalog map in effect, and what the patch still has on old IDs -------------------------------------
     struct Step {
@@ -104,10 +130,19 @@ int CmdEslifyPatch(const std::vector<std::wstring>& args) {
         st.master = cm->plugin;
         st.map = *cm;
         st.fit = CheckCatalogMap(*cm, data, outDir.wstring(), cat);
+        if (st.fit.state == CatalogFit::Overridden || st.fit.state == CatalogFit::Replaced || st.fit.state == CatalogFit::Partly) {
+            // The master the game loads is not the one the map describes: renumbering against it would point the patch at records that are not there.
+            const char* what = st.fit.state == CatalogFit::Overridden ? "out copy not deployed / overridden in Data"
+                               : st.fit.state == CatalogFit::Replaced ? "replaced since eslification"
+                                                                      : "partly renumbered";
+            fprintf(stderr, "eslify patch: refused: %s names %s, whose catalog map is not in effect [%s]: %s\n", patchName.c_str(), m.c_str(), what, st.fit.reason.c_str());
+            return 2;
+        }
         if (st.fit.state != CatalogFit::Fits) {
             notes.push_back(m + ": its catalog map is not in effect (" + st.fit.reason + "): not applied");
             continue;
         }
+        if (!st.fit.note.empty()) notes.push_back(m + ": " + st.fit.note);
         inEffectMasters.push_back(m);
         std::string err;
         if (!AnalyseDependent(srcPath.wstring(), patchName, cm->plugin, cm->oldToNew, cat, false, &st.fit.targetIds, &st.an, &err, &st.fit.newIds)) {
@@ -151,6 +186,23 @@ int CmdEslifyPatch(const std::vector<std::wstring>& args) {
         Say("eslify patch: refused: replace %s with a version made for the current masters\n", patchName.c_str());
         return 2;
     }
+    if (!onlyMaster.empty()) {
+        // One master at a time: the others are left for another run (a patch's own config or script that names two compacted masters cannot be
+        // renumbered for both in one pass).
+        const std::string want = Lower(Narrow(fs::path(onlyMaster).filename().wstring()));
+        std::vector<Step> keep;
+        for (Step& st : steps) {
+            if (Lower(st.master) == want) keep.push_back(std::move(st));
+            else notes.push_back(st.master + ": left for another run (--master " + Narrow(onlyMaster) + " patches one master)");
+        }
+        steps = std::move(keep);
+        bool named = false;
+        for (const auto& m : masters) named = named || Lower(m) == want;
+        if (!named) {
+            fprintf(stderr, "eslify patch: --master %ls: %s does not name that master\n", onlyMaster.c_str(), patchName.c_str());
+            return 2;
+        }
+    }
     if (steps.empty()) {
         Say("eslify patch: %s\n", patchName.c_str());
         if (inEffectMasters.empty()) Say("  nothing to do: %s names no master with a catalog map in effect\n", patchName.c_str());
@@ -164,9 +216,7 @@ int CmdEslifyPatch(const std::vector<std::wstring>& args) {
         return 0;
     }
 
-    // ---- the out folder, the project ---------------------------------------------------------------------------------
-    RunLock lock;
-    if (const int rc = LockOutFolder("eslify patch", outDir, &lock)) return rc;
+    // ---- the project ---------------------------------------------------------------------------------
     fs::path project;
     {
         const fs::path projects = outDir / L"ESLification" / L"projects";
@@ -228,8 +278,8 @@ int CmdEslifyPatch(const std::vector<std::wstring>& args) {
     fs::create_directories(LP(staging), ec);
     bool corrupt = false;
     {
-        wchar_t cv[8];
-        corrupt = GetEnvironmentVariableW(L"SKQEEDIT_ESLIFY_PATCH_CORRUPT", cv, static_cast<DWORD>(std::size(cv))) && cv[0];  // test-only fault
+        long cv = 0;
+        corrupt = TestHookNumber(L"SKQEEDIT_ESLIFY_PATCH_CORRUPT", &cv) && cv != 0;  // test-only fault: inert unless SKQEEDIT_TEST_HOOKS=1
     }
     fs::path current = srcPath;
     std::string verifyBody;
@@ -329,6 +379,7 @@ int CmdEslifyPatch(const std::vector<std::wstring>& args) {
             c.dataDir = mod;
             c.outDir = outDir.wstring();
             c.stagingDir = staging.wstring();
+            c.projectDir = project.wstring();
             c.loadOrder = loadOrder;
             c.allPlugins = allPlugins;
             c.dryRun = dryRun;
@@ -338,12 +389,14 @@ int CmdEslifyPatch(const std::vector<std::wstring>& args) {
             c.pexExe = pex;
             c.exeDir = ExeFolder();
             c.noScripts = noScripts;
+            // The master is not rewritten here, nor are the patch's own quests: no seq file is made; only the patch's own seq file is looked at.
+            c.seqDependents.emplace_back(patchName, static_cast<uint32_t>(st.an.masterIndex));
             skqe::edit::OutsideResult r;
             const bool started = skqe::edit::RunOutsideFiles(c, &r);
             if (!started && r.errors.empty()) r.errors.push_back("the outside files pass could not start");
             for (const auto& f : r.files) {
                 if (!emitted.insert(LowerPath(f.path)).second) {
-                    outside.errors.push_back(f.path + " would be written for two masters (it names more than one of them): it cannot be renumbered for both in one pass; patch the masters one at a time, or fix it by hand");
+                    outside.errors.push_back(f.path + " would be written for two masters (it names more than one of them): it cannot be renumbered for both in one pass; run again with --master <name> for each master in turn (the second run reads the first's result from the out folder), or fix it by hand");
                     continue;
                 }
                 outside.files.push_back(f);
@@ -361,7 +414,7 @@ int CmdEslifyPatch(const std::vector<std::wstring>& args) {
             cat2(outside.scripts.unreadable, r.scripts.unreadable);
             outside.scripts.ran = outside.scripts.ran || r.scripts.ran;
             if (!r.pexState.empty()) {
-                if (!outside.pexState.empty()) outside.errors.push_back("two masters of the patch both produced pex's state file: run with --no-scripts, or patch the masters one at a time");
+                if (!outside.pexState.empty()) outside.errors.push_back("two masters of the patch both produced pex's state file: run with --no-scripts, or patch the masters one at a time with --master <name>");
                 else outside.pexState = r.pexState;
             }
         }
@@ -420,6 +473,12 @@ int CmdEslifyPatch(const std::vector<std::wstring>& args) {
             if (!seen.count(low)) return fail("a listed file was not staged: " + f.rel);
             files.push_back(f);
         }
+        // The pass says what it staged: its hashes must be the bytes there.
+        for (const auto& f : outside.files) {
+            const std::string rel = Narrow(fs::path(Widen(f.path)).make_preferred().wstring());
+            for (const auto& r : files)
+                if (LowerPath(r.rel) == LowerPath(rel) && !f.sha256.empty() && Lower(f.sha256) != Lower(r.sha)) return fail(rel + ": its SHA-256 is not the one the outside pass reported");
+        }
         std::sort(files.begin(), files.end(), [](const RunFile& a, const RunFile& b) {
             const bool pa = a.kind == "plugin", pb = b.kind == "plugin";
             return pa != pb ? pa : LowerPath(a.rel) < LowerPath(b.rel);
@@ -427,6 +486,16 @@ int CmdEslifyPatch(const std::vector<std::wstring>& args) {
     }
 
     // ---- commit -----------------------------------------------------------------------------------------------------------------
+    {
+        long touch = 0;
+        if (TestHookNumber(L"SKQEEDIT_ESLIFY_PATCH_TOUCH", &touch) && touch) {  // test-only fault: the patch changes under the run
+            std::ofstream t(LP(srcPath), std::ios::binary | std::ios::app);
+            t.put('\0');
+        }
+        std::string now;
+        if (!FileSha256(srcPath.wstring(), &now) || Lower(now) != Lower(patchReadSha))
+            return fail(patchName + ": the patch changed while it was being renumbered (" + Narrow(srcPath.wstring()) + "): run again");
+    }
     CommitJob job;
     job.who = "eslify patch";
     job.outDir = outDir;
@@ -436,10 +505,7 @@ int CmdEslifyPatch(const std::vector<std::wstring>& args) {
     job.plugin = patchName;
     job.data = data;
     job.files = std::move(files);
-    if (patchSource == "out") {
-        std::string sha;
-        if (FileSha256(srcPath.wstring(), &sha)) job.stampSha[Lower(patchName)] = sha;
-    }
+    if (patchSource == "out") job.stampSha[Lower(patchName)] = patchReadSha;  // the commit checks the copy in out is the one that was read
     job.outside = &outside;
     for (const Step& st : steps) job.maps.push_back({st.master, &st.doc});
     job.dropStaging = dropStaging;

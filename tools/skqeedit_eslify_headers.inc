@@ -35,9 +35,9 @@ int CmdEslifyCheckHeaders(const std::vector<std::wstring>& args) {
     bool allPlugins = false;
     for (size_t i = 0; i < args.size(); ++i) {
         const std::wstring& a = args[i];
-        if (a == L"--data" && i + 1 < args.size()) data = args[++i];
-        else if (a == L"--load-order" && i + 1 < args.size()) loadOrder = args[++i];
-        else if (a == L"--csv" && i + 1 < args.size()) csvPath = args[++i];
+        if (a == L"--data" && HasValue(args, i)) data = args[++i];
+        else if (a == L"--load-order" && HasValue(args, i)) loadOrder = args[++i];
+        else if (a == L"--csv" && HasValue(args, i)) csvPath = args[++i];
         else if (a == L"--all-plugins") allPlugins = true;
         else {
             fprintf(stderr, "eslify check-headers: unknown option %ls\n", a.c_str());

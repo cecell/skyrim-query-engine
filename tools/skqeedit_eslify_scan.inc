@@ -60,7 +60,8 @@ struct MapScan {
     std::vector<std::pair<std::string, std::string>> facegen, voice;  // old path, new path
     std::vector<std::pair<std::string, int>> configs;                 // Data-relative path, pairs on old IDs
     std::vector<std::string> notes;
-    bool Any() const {
+    bool Any() const { return Changes() || !unreadable.empty() || !notes.empty(); }  // something to print
+    bool Changes() const {
         return !toChange.empty() || !anomalous.empty() || !critical.empty() || !scriptsToPatch.empty() || !computed.empty() || !facegen.empty() ||
                !voice.empty() || !configs.empty();
     }
@@ -75,16 +76,19 @@ int CmdEslifyScan(const std::vector<std::wstring>& args) {
     bool loadOrderGiven = false, allPlugins = false, noScripts = false;
     for (size_t i = 0; i < args.size(); ++i) {
         const std::wstring& a = args[i];
-        if (a == L"--data" && i + 1 < args.size()) data = args[++i];
-        else if (a == L"--plugin" && i + 1 < args.size()) plugin = args[++i];
-        else if (a == L"--load-order" && i + 1 < args.size()) loadOrder = args[++i], loadOrderGiven = true;
-        else if (a == L"--out" && i + 1 < args.size()) out = args[++i];
-        else if (a == L"--report" && i + 1 < args.size()) report = args[++i];
-        else if (a == L"--pex" && i + 1 < args.size()) pex = args[++i];
+        if (a == L"--data" && HasValue(args, i)) data = args[++i];
+        else if (a == L"--plugin" && HasValue(args, i)) plugin = args[++i];
+        else if (a == L"--load-order" && HasValue(args, i)) loadOrder = args[++i], loadOrderGiven = true;
+        else if (a == L"--out" && HasValue(args, i)) out = args[++i];
+        else if (a == L"--report" && HasValue(args, i)) report = args[++i];
+        else if (a == L"--pex" && HasValue(args, i)) pex = args[++i];
         else if (a == L"--all-plugins") allPlugins = true;
         else if (a == L"--no-scripts") noScripts = true;
-        else {
-            fprintf(stderr, "eslify scan: unknown option %ls (or it needs a value)\n", a.c_str());
+        else if (OneOf(a, {L"--data", L"--plugin", L"--load-order", L"--out", L"--report", L"--pex"})) {
+            fprintf(stderr, "eslify scan: %ls needs a value\n", a.c_str());
+            return 2;
+        } else {
+            fprintf(stderr, "eslify scan: unknown option %ls\n", a.c_str());
             return 2;
         }
     }
@@ -178,6 +182,7 @@ int CmdEslifyScan(const std::vector<std::wstring>& args) {
             continue;
         }
         ms.inEffect = true;
+        if (!fit.note.empty()) ms.notes.push_back(fit.note);
         // plugins
         for (const PluginRef& p : plugins) {
             if (Lower(p.name) == Lower(m.plugin)) continue;
@@ -274,7 +279,7 @@ int CmdEslifyScan(const std::vector<std::wstring>& args) {
         tag("MAP|" + ms.plugin + "|" + std::to_string(ms.renumbered) + "|in effect");
         for (const auto& s : ms.notInMap) tag("SCRIPT|" + ms.plugin + "|notinmap|" + s);
         if (!ms.Any()) continue;
-        ++withSomething;
+        if (ms.Changes()) ++withSomething;
         Say("\n%s (%zu FormIDs renumbered):\n", ms.plugin.c_str(), ms.renumbered);
         if (!ms.toChange.empty()) {
             Say("  plugins to renumber: %zu\n", ms.toChange.size());
@@ -362,7 +367,14 @@ int CmdEslifyScan(const std::vector<std::wstring>& args) {
     Say("\nSummary: %zu eslification(s) in effect, %zu with something to change, %zu not in effect.%s %.1f s\n", inEffect, withSomething, notInEffect,
         absent ? (" " + std::to_string(absent) + " more mapped, not in Data.").c_str() : "", secs);
     Say("  CRITICAL references: %zu plugin(s); anomalous patches: %zu\n", nCritical, nAnomalous);
-    if (unreadablePlugins) Say("  %zu plugin(s) of Data and the out folder do not read their header (not checked)\n", unreadablePlugins);
+    if (unreadablePlugins) {
+        Say("  %zu plugin(s) of Data and the out folder do not read their header (not checked):\n", unreadablePlugins);
+        for (const auto& p : plugins)
+            if (!p.readable) {
+                Say("    %s\n", p.name.c_str());
+                tag("UNREADHEADER|" + p.name + "|" + Narrow(p.path));
+            }
+    }
     if (withSomething) Say("Plugins: eslify patch --data <Data> --plugin <the plugin> --out <folder> renumbers one against every compacted master it names.\n");
     if (!unreadableScriptsList.empty()) {
         Say("Scripts that could not be read, so not checked: %zu\n", unreadableScriptsList.size());

@@ -68,7 +68,9 @@ std::string SpelledIn(const std::wstring& folder, const std::string& name) {
 std::wstring g_runData;
 
 // A path the run would write: refused in a game folder, and inside --data once junctions and links are resolved.
-bool RunPathOk(const fs::path& p, const char* what = "eslify run") {
+const char* g_who = "eslify run";  // the command named in the guard messages (eslify patch sets it)
+bool RunPathOk(const fs::path& p, const char* what = nullptr) {
+    if (!what) what = g_who;
     if (!GuardedOutput(what, p.wstring())) return false;
     if (!g_runData.empty() && InsideOrSame(p, fs::path(g_runData))) {
         fprintf(stderr, "%s %ls: refused: it is inside Data (%ls) once junctions and links are resolved: Data is never written\n", what, p.c_str(), g_runData.c_str());
@@ -124,14 +126,43 @@ bool CanReplace(const fs::path& p0) {
     return true;
 }
 
+// The text of a Windows error code.
+std::string WinErrorText(DWORD code) {
+    wchar_t buf[512];
+    const DWORD n = FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, nullptr, code, 0, buf, static_cast<DWORD>(std::size(buf)), nullptr);
+    std::wstring w(buf, n);
+    while (!w.empty() && (w.back() == L'\r' || w.back() == L'\n' || w.back() == L' ' || w.back() == L'.')) w.pop_back();
+    return Narrow(w) + " (error " + std::to_string(code) + ")";
+}
+
+// Test-only fault hooks (SKQEEDIT_ESLIFY_FAIL_MOVE, SKQEEDIT_ESLIFY_PATCH_CORRUPT). They are compiled into every build (the tests run
+// the release skqeedit.exe), so they are inert unless SKQEEDIT_TEST_HOOKS is exactly "1", and a hook's own value is read strictly: 1 to 9
+// digits and nothing else, with the return value of GetEnvironmentVariableW checked against the buffer.
+bool TestHookNumber(const wchar_t* name, long* out) {
+    wchar_t on[4];
+    const DWORD n1 = GetEnvironmentVariableW(L"SKQEEDIT_TEST_HOOKS", on, static_cast<DWORD>(std::size(on)));
+    if (n1 != 1 || on[0] != L'1') return false;
+    wchar_t v[16];
+    const DWORD n = GetEnvironmentVariableW(name, v, static_cast<DWORD>(std::size(v)));
+    if (n == 0 || n >= std::size(v) || n > 9) return false;  // unset, empty, or longer than the buffer
+    for (DWORD i = 0; i < n; ++i)
+        if (v[i] < L'0' || v[i] > L'9') return false;
+    *out = wcstol(v, nullptr, 10);
+    return true;
+}
+
 // One run at a time per out folder: the lock file is held open with no sharing, and is deleted when the handle closes, so a run
 // that dies releases it (a file left behind by a dead process is no lock).
 struct RunLock {
     HANDLE h = INVALID_HANDLE_VALUE;
+    DWORD error = 0;  // GetLastError() of a failed Take
     bool Take(const fs::path& p0) {
         const fs::path p = LP(p0);
         h = CreateFileW(p.c_str(), GENERIC_WRITE | DELETE, 0, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
-        if (h == INVALID_HANDLE_VALUE) return false;
+        if (h == INVALID_HANDLE_VALUE) {
+            error = GetLastError();
+            return false;
+        }
         const std::string who = "eslify run, process " + std::to_string(GetCurrentProcessId()) + "\r\n";
         DWORD n = 0;
         WriteFile(h, who.data(), static_cast<DWORD>(who.size()), &n, nullptr);
@@ -192,10 +223,16 @@ int CheckOutFolder(const char* who, const fs::path& outDir, const std::wstring& 
     for (const wchar_t* sub : {L"x.esp", L"ESLification\\x", L"ESLification\\run.lock", L"ESLification\\projects\\x\\x"})
         if (!RunPathOk(outDir / sub, "--out")) return 2;
     bool fine = false;
-    if (!fs::exists(outDir, ec)) {
+    const bool outExists = fs::exists(LP(outDir), ec);
+    if (ec) {
+        // An error is not "missing": the folder cannot be looked at, so nothing is written there.
+        fprintf(stderr, "%s: --out %ls cannot be examined: %s\n", who, outDir.c_str(), ec.message().c_str());
+        return 2;
+    }
+    if (!outExists) {
         fine = true;
-    } else if (fs::is_directory(outDir, ec)) {
-        fine = fs::is_directory(outDir / L"ESLification", ec) || fs::is_empty(outDir, ec);
+    } else if (fs::is_directory(LP(outDir), ec)) {
+        fine = fs::is_directory(LP(outDir / L"ESLification"), ec) || fs::is_empty(LP(outDir), ec);
     }
     if (!fine) {
         fprintf(stderr, "%s: --out %ls is refused (it exists, is not empty and has no ESLification\\ folder): --out is required: %s\n", who, outDir.c_str(), kOutSentence);
@@ -210,8 +247,11 @@ int LockOutFolder(const char* who, const fs::path& outDir, RunLock* lock) {
     std::error_code ec;
     fs::create_directories(LP(outDir / L"ESLification"), ec);
     if (!lock->Take(outDir / L"ESLification" / L"run.lock")) {
-        fprintf(stderr, "%s: another eslify run is using %ls (%ls is held open by it): wait for it, or if no run is going on, close whatever holds that file\n", who, outDir.c_str(),
-                (outDir / L"ESLification" / L"run.lock").c_str());
+        const fs::path lockPath = outDir / L"ESLification" / L"run.lock";
+        if (lock->error == ERROR_SHARING_VIOLATION)
+            fprintf(stderr, "%s: another eslify run is using %ls (%ls is held open by it): wait for it, or if no run is going on, close whatever holds that file\n", who, outDir.c_str(), lockPath.c_str());
+        else
+            fprintf(stderr, "%s: cannot take the lock file %ls: %s\n", who, lockPath.c_str(), WinErrorText(lock->error).c_str());
         return 2;
     }
     for (auto it = fs::directory_iterator(LP(outDir / L"ESLification" / L"projects"), ec); !ec && it != fs::directory_iterator(); it.increment(ec)) {
@@ -222,13 +262,19 @@ int LockOutFolder(const char* who, const fs::path& outDir, RunLock* lock) {
         if (!skqe::ParseJson(mt, &mv, &e3) || StrOf(mv, "state") != "committing") continue;
         fprintf(stderr,
                 "%s: %ls has an out_manifest.json in state \"committing\": an earlier run stopped while it was writing into %ls, so some files there may be half done.\n"
-                "  to recover: put every file the manifest lists with a replaced_sha256 back from %ls\\backup, delete the listed files that have none, then set \"state\" in that manifest to\n"
-                "  \"recovered\" (or delete the manifest) and run again\n",
-                who, it->path().c_str(), outDir.c_str(), it->path().c_str());
+                "  to recover, either run  skqeedit eslify rollback \"%ls\"  or by hand, for every file the manifest lists:\n"
+                "    - with a replaced_sha256: if %ls\\backup\\<path> exists, put it back over the file in the out folder; if there is no backup, the file there must already\n"
+                "      match replaced_sha256 (the commit never touched it): leave it\n"
+                "    - with no replaced_sha256: it is a new file; delete it from the out folder if it is there\n"
+                "    - delete any leftover <file>.skqe-part beside a destination (a copy across volumes that was cut short)\n"
+                "  then set \"state\" in that manifest to \"rolled_back\" (or delete the manifest) and run again\n",
+                who, it->path().c_str(), outDir.c_str(), it->path().c_str(), it->path().c_str());
         return 2;
     }
     return 0;
 }
+
+#include "skqeedit_eslify_recover.inc"
 
 }  // namespace eslify
 
@@ -239,11 +285,11 @@ int CmdEslifyRun(const std::vector<std::wstring>& args) {
     bool loadOrderGiven = false, allPlugins = false, dryRun = false, noScripts = false, outGiven = false, replaceCatalogMap = false;
     for (size_t i = 0; i < args.size(); ++i) {
         const std::wstring& a = args[i];
-        if (a == L"--data" && i + 1 < args.size()) data = args[++i];
-        else if (a == L"--plugin" && i + 1 < args.size()) plugin = args[++i];
-        else if (a == L"--load-order" && i + 1 < args.size()) loadOrder = args[++i], loadOrderGiven = true;
-        else if (a == L"--out" && i + 1 < args.size()) out = args[++i], outGiven = true;
-        else if (a == L"--pex" && i + 1 < args.size()) pex = args[++i];
+        if (a == L"--data" && HasValue(args, i)) data = args[++i];
+        else if (a == L"--plugin" && HasValue(args, i)) plugin = args[++i];
+        else if (a == L"--load-order" && HasValue(args, i)) loadOrder = args[++i], loadOrderGiven = true;
+        else if (a == L"--out" && HasValue(args, i)) out = args[++i], outGiven = true;
+        else if (a == L"--pex" && HasValue(args, i)) pex = args[++i];
         else if (a == L"--all-plugins") allPlugins = true;
         else if (a == L"--dry-run") dryRun = true;
         else if (a == L"--no-scripts") noScripts = true;
@@ -271,8 +317,13 @@ int CmdEslifyRun(const std::vector<std::wstring>& args) {
         fprintf(stderr, "eslify run: a plan dir carries its own --data, --plugin and --load-order: give the plan dir and --out only\n");
         return 2;
     }
+    if (!planArg.empty() && replaceCatalogMap) {
+        fprintf(stderr, "eslify run: --replace-catalog-map is a planning option and a plan dir is already planned: plan again with --replace-catalog-map "
+                        "(eslify run --data <Data> --plugin X.esp --out <folder> --replace-catalog-map --dry-run), then run that plan dir\n");
+        return 2;
+    }
     if (planArg.empty() && (data.empty() || plugin.empty())) {
-        fprintf(stderr, "usage: skqeedit eslify run --data <Data> --plugin X.esp --out <folder> [--load-order plugins.txt] [--all-plugins] [--dry-run] [--pex <exe>] [--no-scripts]\n"
+        fprintf(stderr, "usage: skqeedit eslify run --data <Data> --plugin X.esp --out <folder> [--load-order plugins.txt] [--all-plugins] [--dry-run] [--pex <exe>] [--no-scripts] [--replace-catalog-map]\n"
                         "       skqeedit eslify run <plan dir> --out <folder> [--all-plugins] [--dry-run] [--pex <exe>] [--no-scripts]\n");
         return 2;
     }
@@ -355,7 +406,13 @@ int CmdEslifyRun(const std::vector<std::wstring>& args) {
         std::vector<std::string> problems, notes;
         wchar_t exe[MAX_PATH * 4];
         GetModuleFileNameW(nullptr, exe, static_cast<DWORD>(std::size(exe)));
-        if (!BoolOfPlan(plan, "eligible")) problems.push_back("the plan says the plugin is not eligible");
+        if (!BoolOfPlan(plan, "eligible")) {
+            problems.push_back("the plan says the plugin is not eligible");
+            if (const skqe::Value* sr = plan.Find("stop_reasons"))
+                for (const skqe::Value& r : sr->Items())
+                    if (StrOf(r, "code") == "catalog_map_differs")
+                        problems.push_back("the plan stopped on catalog_map_differs (a catalog map in the out folder is not the numbering this run would write): plan again with --replace-catalog-map to replace it");
+        }
         PlanCheck(plan, planDir.wstring(), exe, ExeFolder() + L"patterns.json", &problems, &notes);
         if (!problems.empty()) {
             fprintf(stderr, "eslify run: %ls is stale or refused:\n", planFile.c_str());
@@ -407,6 +464,15 @@ int CmdEslifyRun(const std::vector<std::wstring>& args) {
         rq.replaceCatalogMap = replaceCatalogMap;
         const int rc = EslifyPlanCore(rq);
         if (rc != 0) {
+            {
+                std::string t0, e0;
+                skqe::Value pv;
+                if (ReadFileText((project / L"plan.json").wstring(), &t0) && skqe::ParseJson(t0, &pv, &e0))
+                    if (const skqe::Value* sr = pv.Find("stop_reasons"))
+                        for (const skqe::Value& r : sr->Items())
+                            if (StrOf(r, "code") == "catalog_map_differs")
+                                Say("eslify run: the plan stopped on catalog_map_differs: run again with --replace-catalog-map to replace the catalog map in the out folder (the old one goes to the project's backup)\n");
+            }
             Say("eslify run: not eligible: nothing was staged, nothing was written outside %s\n", Narrow(project.wstring()).c_str());
             return finish(2);
         }
@@ -470,6 +536,7 @@ int CmdEslifyRun(const std::vector<std::wstring>& args) {
         std::string name, status, code, message;
         std::vector<std::string> injected;
         int injectedCount = 0;
+        int masterIndex = -1;  // the target's index in this dependent's master list (the plan's master_index)
     };
     std::vector<Dep> deps;
     if (const skqe::Value* dl = plan.Find("dependents"))
@@ -482,6 +549,7 @@ int CmdEslifyRun(const std::vector<std::wstring>& args) {
             if (const skqe::Value* inj = d.Find("injected_records"))
                 for (const skqe::Value& v : inj->Items()) x.injected.push_back(v.AsString());
             x.injectedCount = static_cast<int>(d.Find("injected_count") ? d.Find("injected_count")->AsInt() : 0);
+            if (const skqe::Value* mi = d.Find("master_index")) x.masterIndex = static_cast<int>(mi->AsInt());
             deps.push_back(std::move(x));
         }
     std::vector<std::string> updated, untouched;
@@ -509,6 +577,15 @@ int CmdEslifyRun(const std::vector<std::wstring>& args) {
         c.pexExe = pex;
         c.exeDir = ExeFolder();
         c.noScripts = noScripts;
+        // The seq file comes from the renumbered target: the staged copy (a dry run has none: the source copy tells the same list size).
+        if (dry) {
+            auto src = readFrom.find(Lower(targetName));
+            if (src != readFrom.end()) c.seqPluginPath = src->second;
+        } else {
+            c.seqPluginPath = (project / L"staging" / Widen(targetName)).wstring();
+        }
+        for (const auto& d : deps)
+            if (d.status == "update" && d.masterIndex >= 0) c.seqDependents.emplace_back(d.name, static_cast<uint32_t>(d.masterIndex));
         return c;
     };
     // The pass: false (or errors in the result) means the run must not write anything.
@@ -607,6 +684,8 @@ int CmdEslifyRun(const std::vector<std::wstring>& args) {
             for (const auto& x : outside.scripts.notInMap) w += "not in the map: " + x + "\r\n";
             for (const auto& x : outside.scripts.unreadable) w += "unreadable: " + x + "\r\n";
         }
+        for (const auto& x : outside.notes)
+            if (x.rfind("SEQ:", 0) == 0) w += "# NOTE: " + x + "\r\n";
         for (const auto& x : outside.warnings) w += "# WARN: " + x + "\r\n";
         for (const auto& x : outside.errors) w += "# ERROR: " + x + "\r\n";
         if (!WriteTextFile(project / L"would_write.txt", w)) return finish(2);
@@ -805,4 +884,13 @@ int CmdEslifyRun(const std::vector<std::wstring>& args) {
         Narrow(outDir.wstring()).c_str(), replacedCount, unchangedCount, Narrow((project / L"backup").wstring()).c_str());
     Say("  manifest %s\n", Narrow((project / L"out_manifest.json").wstring()).c_str());
     return finish(0);
+}
+
+// skqeedit eslify rollback <project>  |  eslify finish <project>
+int CmdEslifyRecover(bool rollback, const std::vector<std::wstring>& args) {
+    if (args.size() != 1 || args[0].rfind(L"--", 0) == 0) {
+        fprintf(stderr, "usage: skqeedit eslify %s <project folder>   (the folder of a run whose out_manifest.json says \"committing\")\n", rollback ? "rollback" : "finish");
+        return 2;
+    }
+    return eslify::RecoverProject(rollback, fs::path(args[0]));
 }

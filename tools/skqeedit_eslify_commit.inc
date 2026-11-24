@@ -218,10 +218,13 @@ int CommitStaged(CommitJob& job) {
         Say("%s: %s\n", who.c_str(), why.c_str());
         rollback();
         if (notRestored.empty()) {
-            writeManifest("rolled_back");
+            const bool marked = writeManifest("rolled_back");
             job.dropStaging();
             Say("%s: FAILED while writing into %s: the commit was rolled back (every file there is as it was; the project folder keeps the plan and this log)\n", who.c_str(),
                 Narrow(outDir.wstring()).c_str());
+            if (!marked)
+                Say("%s: BUT out_manifest.json could not be marked \"rolled_back\": it still says \"committing\", so the NEXT RUN INTO THIS OUT FOLDER WILL REFUSE TO START. The files are as they were: "
+                    "clear it with  skqeedit eslify rollback \"%s\"  (or set \"state\" in that manifest to \"rolled_back\" by hand)\n", who.c_str(), Narrow(project.wstring()).c_str());
         } else {
             writeManifest("committing");
             Say("%s: FAILED while writing into %s and the commit could NOT be fully rolled back:\n", who.c_str(), Narrow(outDir.wstring()).c_str());
@@ -230,12 +233,9 @@ int CommitStaged(CommitJob& job) {
         }
         return 2;
     };
-    // A test-only fault: SKQEEDIT_ESLIFY_FAIL_MOVE=<n> makes the n-th move (0-based) of a staged file fail.
+    // A test-only fault: SKQEEDIT_TEST_HOOKS=1 and SKQEEDIT_ESLIFY_FAIL_MOVE=<n> make the n-th move (0-based) of a staged file fail.
     long failMove = -1;
-    {
-        wchar_t fm[32];
-        if (GetEnvironmentVariableW(L"SKQEEDIT_ESLIFY_FAIL_MOVE", fm, static_cast<DWORD>(std::size(fm))) && fm[0]) failMove = _wtol(fm);
-    }
+    TestHookNumber(L"SKQEEDIT_ESLIFY_FAIL_MOVE", &failMove);  // inert unless SKQEEDIT_TEST_HOOKS=1
     long moveNo = 0;
     for (auto& f : files) {
         const fs::path dest = outDir / Widen(f.rel), src = staging / Widen(f.rel);
@@ -276,7 +276,7 @@ int CommitStaged(CommitJob& job) {
         // Per map: the new IDs, and the map without the rows whose old id is also some row's new id (a chain could renumber twice).
         struct PerMap {
             std::string plugin, lower;
-            std::set<uint32_t> newIds;
+            std::set<uint32_t> newIds, oldIds;  // the rows that move: their new IDs, their old IDs
             MapDocument notChained;
         };
         std::vector<PerMap> perMap;
@@ -285,7 +285,7 @@ int CommitStaged(CommitJob& job) {
             pm.plugin = name;
             pm.lower = Lower(name);
             for (const auto& r : mp->rows)
-                if (r.placed && r.newId != r.oldId) pm.newIds.insert(r.newId & 0xFFFFFF);
+                if (r.placed && r.newId != r.oldId) pm.newIds.insert(r.newId & 0xFFFFFF), pm.oldIds.insert(r.oldId & 0xFFFFFF);
             pm.notChained = *mp;
             pm.notChained.rows.erase(std::remove_if(pm.notChained.rows.begin(), pm.notChained.rows.end(), [&](const MapRow& r) { return pm.newIds.count(r.oldId & 0xFFFFFF) != 0; }),
                                      pm.notChained.rows.end());
@@ -344,19 +344,49 @@ int CommitStaged(CommitJob& job) {
                     snprintf(nb, sizeof nb, "%s00%06x.dds", "", newId);
                     snprintf(ob, sizeof ob, "%s00%06x.dds", "", oldId);
                     const std::string tintDir = "facetint\\" + pm->lower + "\\";
-                    bool hasNew = false, hasOld = false;
+                    bool hasNew = false;
+                    std::string stillOld;
                     for (auto x : strs) {
                         for (auto& c : x) c = c == '/' ? '\\' : static_cast<char>(tolower(static_cast<unsigned char>(c)));
+                        const size_t at = x.find(tintDir);
+                        if (at == std::string::npos) continue;
                         if (x.find(tintDir + nb) != std::string::npos) hasNew = true;
-                        if (x.find(tintDir + ob) != std::string::npos) hasOld = true;
+                        // any tint of this plugin whose ID is an old ID of a moved record (and not also some record's new ID) is one left behind
+                        const std::string tail = x.substr(at + tintDir.size());
+                        if (tail.size() >= 12 && tail.compare(8, 4, ".dds") == 0) {
+                            char* end = nullptr;
+                            const uint32_t tid = static_cast<uint32_t>(strtoul(tail.substr(0, 8).c_str(), &end, 16)) & 0xFFFFFF;
+                            if (end && *end == 0 && pm->oldIds.count(tid) && !pm->newIds.count(tid) && stillOld.empty()) stillOld = tail.substr(0, 12);
+                        }
                     }
-                    // The mesh must name the new tint only if its source named the old one (a copied face names another plugin's tint).
+                    // The mesh must name its own NPC's new tint only if its source named the old one (a copied face names another NPC's tint).
                     if (f.namedOldTint && !hasNew) {
                         r.result = "failed";
                         r.detail = "the mesh does not name the new tint (" + std::string(nb) + ")";
-                    } else if (hasOld && !pm->newIds.count(oldId)) {
+                    } else if (!stillOld.empty()) {
                         r.result = "failed";
-                        r.detail = "the mesh still names the old tint (" + std::string(ob) + ")";
+                        r.detail = "the mesh still names the old tint " + stillOld + " of a moved NPC";
+                    }
+                }
+            } else if (f.kind == "seq") {
+                // The file must be the start-game quests of the plugin as it is now in the out folder.
+                std::string why;
+                std::unique_ptr<skqe::edit::Document> doc;
+                std::vector<uint32_t> entries;
+                const std::wstring want = skqe::edit::SeqFileNameOf(Widen(job.plugin));
+                if (Lower(Narrow(want)) != Lower(Narrow(fs::path(Widen(f.rel)).filename().wstring()))) {
+                    r.result = "failed";
+                    r.detail = "cannot tell which plugin the seq file belongs to from its name";
+                } else if (!(doc = skqe::edit::Document::Open((outDir / Widen(job.plugin)).wstring(), &why)) || !skqe::edit::SeqEntriesOf(*doc, &entries, &why)) {
+                    r.result = "failed";
+                    r.detail = "the plugin cannot be read back to check the seq file: " + why;
+                } else {
+                    const skqe::edit::Bytes expect = skqe::edit::SeqBytes(entries);
+                    std::ifstream in(LP(at), std::ios::binary);
+                    const std::string got((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+                    if (got.size() != expect.size() || !std::equal(got.begin(), got.end(), expect.begin(), [](char a, uint8_t b) { return static_cast<uint8_t>(a) == b; })) {
+                        r.result = "failed";
+                        r.detail = "the seq file is not the start-game quests of the written " + job.plugin;
                     }
                 }
             } else if (f.kind == "config" && haveFormats) {
@@ -401,7 +431,9 @@ int CommitStaged(CommitJob& job) {
 
     // ---- the manifest, final
     if (!writeManifest("done")) {
-        Say("%s: the files are in the out folder, but out_manifest.json cannot be written\n", who.c_str());
+        Say("%s: the files ARE written into the out folder and read back correctly, but out_manifest.json could not be marked \"done\" (it still says \"committing\"). Do NOT restore the backups. "
+            "The NEXT RUN INTO THIS OUT FOLDER WILL REFUSE TO START until it is cleared: run  skqeedit eslify finish \"%s\"  (it checks every listed file and marks the project done), "
+            "or set \"state\" in that manifest to \"done\" by hand\n", who.c_str(), Narrow(project.wstring()).c_str());
         return 2;
     }
     return 0;
