@@ -17,6 +17,7 @@
 #include "edit/nav_finalize.h"
 #include "edit/nav_finalize_view.h"
 #include "edit/nav_integrity.h"
+#include "edit/nav_nvpp.h"
 #include "plugin.h"
 
 namespace skqe::edit::navscan {
@@ -182,6 +183,10 @@ private:
     void CheckInfos(size_t idx, const Options& opt, std::vector<Finding>* out);
     void CheckDoors(size_t idx, const Options& opt, std::vector<Finding>* out);
     void CheckNonParent(size_t idx, const Options& opt, std::vector<Finding>* out);
+    void CheckPaths(size_t idx, const Options& opt, std::vector<Finding>* out);
+    std::unique_ptr<navnvpp::ViewGraph> pathGraph_;
+    size_t nvppOwner_ = 0;  // the last member that holds a path list (the one the game uses); members_.size() when none
+    bool nvppOwnerDone_ = false;
     Finding Base(const char* rule, size_t idx, const std::string& navKey);
 };
 

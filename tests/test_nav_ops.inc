@@ -1574,20 +1574,22 @@ void TestNavOpsNvppNote() {
     so.nvpp = true;
     WriteSky(w, so);
     w.LoadOrder({});
-    NopRun run(w, kDrop);
+    // The dropped navmesh is a road marker with a path through it and a neighbour: a question (nvpp_route); confirmed, the marker and its path go.
+    NopRun ask(w, kDrop);
+    CHECK(!ask.r.ok && ask.r.code == "nvpp_route" && ask.r.confirm == "nvpp_route");
+    NopRun run(w, R"({"op":"drop-navmesh","navmesh":"Skyrim.esm:000800","patch":"yes","confirm":["nvpp_route"]})");
     CHECK(run.r.ok);
     if (!run.r.ok) printf("  %s: %s\n", run.r.code.c_str(), run.r.message.c_str());
     if (!run.r.ok) return;
     CHECK(run.Get("nvpp_paths_naming_navmesh") && run.Get("nvpp_paths_naming_navmesh")->AsInt() == 1);
     CHECK(run.Get("nvpp_road_markers_naming_navmesh") && run.Get("nvpp_road_markers_naming_navmesh")->AsInt() == 1);
-    CHECK(ResultJson(run.r).find("is on 1 path(s) of the road path list") != std::string::npos);
+    CHECK(ResultJson(run.r).find("road marker(s) and 1 path(s) removed") != std::string::npos);
     // A navmesh that is on no path: no warning.
     NopsWorld w2(L"skqeedit_nops_b3h");
     WriteSky(w2);
     w2.LoadOrder({});
     NopRun quiet(w2, kDrop);
     CHECK(quiet.r.ok && quiet.Get("nvpp_paths_naming_navmesh") && quiet.Get("nvpp_paths_naming_navmesh")->AsInt() == 0);
-    CHECK(ResultJson(quiet.r).find("is on 0 path") == std::string::npos);
 }
 
 // --- against the Creation Kit's runs (17-navmesh-ops), on the real data ----------------------------------------------------------

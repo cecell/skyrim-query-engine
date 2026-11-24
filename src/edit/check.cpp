@@ -554,7 +554,7 @@ struct Checker {
             if (!want(id)) return false;
             // With a master missing, what points into the masters is not judged.
             const int n = std::atoi(id.c_str() + 7);
-            return missing.empty() || n < 24 || n == 37 || n == 38 || n >= 41;
+            return missing.empty() || n < 24 || n == 37 || n == 38 || (n >= 41 && n < 50);
         };
         if (!missing.empty()) {
             std::string list;
@@ -573,7 +573,7 @@ struct Checker {
             const ValidationRule* r = opt.validation.rules->Find(f.rule);
             if (!r) continue;
             const int n = std::atoi(f.rule.c_str() + 7);
-            const bool info = n == 29 || n == 30 || n == 31 || n == 32 || n == 34 || n == 39 || n == 40;
+            const bool info = n == 29 || n == 30 || n == 31 || n == 32 || n == 34 || n == 39 || n == 40 || (n >= 50 && n <= 53);
             std::string value;
             if (f.tri >= 0) value += "triangle " + std::to_string(f.tri);
             if (f.edge >= 0) value += (value.empty() ? "" : " ") + std::string("edge ") + std::to_string(f.edge);
@@ -581,7 +581,7 @@ struct Checker {
             if (f.edge2 >= 0) value += " edge " + std::to_string(f.edge2);
             if (value.empty()) value = f.other.empty() ? "navmesh" : f.other;
             std::string what = (f.cell.empty() ? std::string() : f.cell + ": ") + f.what;
-            rep.findings.push_back(Finding{r->severity, r->id, n == 33 && !f.other.empty() ? f.other : f.nav, n == 33 ? "REFR" : info ? "NAVI" : "NAVM", n == 33 ? "XNDP" : info ? "NVMI" : "NVNM", std::move(what), RuleReason(*r), "", std::move(value)});
+            rep.findings.push_back(Finding{r->severity, r->id, n == 33 && !f.other.empty() ? f.other : f.nav, n == 33 ? "REFR" : info ? "NAVI" : "NAVM", n == 33 ? "XNDP" : n >= 50 ? "NVPP" : info ? "NVMI" : "NVNM", std::move(what), RuleReason(*r), "", std::move(value)});
         }
         cache.Release(me);
     }

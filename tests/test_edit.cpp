@@ -40,6 +40,7 @@
 #include "edit/nav_doormarker.h"
 #include "edit/nav_finalize.h"
 #include "edit/nav_finalize_view.h"
+#include "edit/nav_nvpp.h"
 #include "edit/nav_ops.h"
 #include "edit/nav_prims.h"
 #include "edit/nav_integrity.h"
@@ -7142,6 +7143,7 @@ void TestSyncThenRebuild(const std::wstring& patterns) {
 #include "test_nav_prims.inc"
 #include "test_nav_integrity.inc"
 #include "test_nav_scan.inc"
+#include "test_nav_nvpp.inc"
 #include "test_nav_doormarker.inc"
 #include "test_nif.inc"
 #include "test_eslify5.inc"
@@ -7818,6 +7820,12 @@ int wmain(int argc, wchar_t** argv) {
         printf("%d passed, %d failed\n", g_passed, g_failed);
         return g_failed ? 1 : 0;
     }
+    if (_wgetenv(L"SKQE_ONLY_NAVNVPP")) {
+        navnvpp_tests::RunNavNvppTests();
+        RemoveTestTemp();
+        printf("%d passed, %d failed\n", g_passed, g_failed);
+        return g_failed ? 1 : 0;
+    }
     if (_wgetenv(L"SKQE_ONLY_NAVINT")) {
         // Run just the navmesh integrity tests (a quick loop while working on them).
         navint_tests::RunNavIntegrityTests();
@@ -8062,6 +8070,7 @@ int wmain(int argc, wchar_t** argv) {
     navprims_tests::RunNavPrimsTests();
     navint_tests::RunNavIntegrityTests();
     navscan_tests::RunNavScanTests();
+    navnvpp_tests::RunNavNvppTests();
     navmark_tests::RunDoorMarkerTests();
     profile_tests::RunProfileTests();
     decisions_tests::RunDecisionTests();

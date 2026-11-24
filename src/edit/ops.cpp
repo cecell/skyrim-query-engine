@@ -13,6 +13,7 @@
 #include "db_build.h"
 #include "edit/nav_finalize.h"
 #include "edit/nav_finalize_view.h"
+#include "edit/nav_nvpp.h"
 #include "edit/nav_ops.h"
 #include "edit/nav_prims.h"
 #include "data_files.h"
@@ -9998,6 +9999,7 @@ struct Editor::Impl {
         if (name == "drop-navmesh") return OpDropNavmesh(op, false);
         if (name == "undelete-navmesh") return OpDropNavmesh(op, true);
         if (name == "delete-navmesh") return OpDeleteNavmesh(op);
+        if (name == "repair-nvpp") return OpRepairNvpp(op);
         if (name == "add-triangles") return OpAddTriangles(op);
         if (name == "remove-triangles") return OpRemoveTriangles(op);
         if (name == "flip-triangle") return OpFlipTriangle(op);
@@ -11762,7 +11764,7 @@ const char* OpHelp() {
       record and removes the links to it, as the Creation Kit does, keep leaves it; only an override the output plugin holds is
       deleted: one held by another plugin is left alone with a warning; one the output plugin made is not saved at all, as the Creation Kit
       does, and its info entry goes (in a neighbour cell only with delete; otherwise a warning)), and the navmesh info entries of the cell's and of the
-      changed navmeshes, with the island bounds of the cell and its neighbours, are rebuilt in NAVI (NVPP is copied).
+      changed navmeshes, with the island bounds of the cell and its neighbours, are rebuilt in NAVI (NVPP is copied; the paths through a navmesh it deletes are re-routed, see drop-navmesh).
       Needs --data and, for the plugins after the masters, --load-order (plugins.txt: the starred lines, Skyrim.ccc and the
       masters first, as the game loads them): that load order cut at this plugin (all of it when it is not in it), the
       plugin's masters and this plugin are read; the island bounds of overlapping navmeshes are not computed (a warning
@@ -11823,11 +11825,22 @@ const char* OpHelp() {
       holds a copy of a record the patch overrides stays a master), and ESL-flagged when it qualifies.
       undelete-navmesh first fills the deleted navmesh again from its last version among the plugin's masters (none:
       no_master_copy; the navmesh is new there: delete-navmesh).
+      Road paths (NAVI.NVPP): every path that runs through the navmesh is re-routed in the plugin's NAVI (one is made when the plugin
+      has none): a window of up to 3 steps either side of it is replaced by the shortest chain (up to 5) of usable navmeshes that
+      leads from the step before to the step after along edge links (the shortest resulting path wins, then the smallest window,
+      then the navmeshes the dropped one was linked to, then the most road, then the shortest); nothing found: the whole path is
+      searched again between its markers. navmesh_op.nvpp lists each change (path, markers, old steps, new steps, why).
+      A road marker on the navmesh, or a path no usable navmesh bridges, is the question nvpp_route (confirm: the marker and its
+      paths are removed, the other markers' indices close up; the unbridged paths are left and said in the warnings).
+  {"op":"repair-nvpp"[,"navmesh":N|[N..]]}
+      The road path list (NAVI.NVPP) that wins (the plugin's own, else the last one of the load order) is mended for every navmesh it names that is deleted, dropped to the
+      bottom, has no edge links, is not a navmesh or is not there (the rules C-NAVM-050 to 053), or only for the navmeshes given: the paths through them are re-routed in
+      the plugin's NAVI as drop-navmesh does it. Needs --data and --load-order. A road marker on one, or a path no usable navmesh bridges: the question nvpp_route.
   {"op":"delete-navmesh","navmesh":N[+ the finalize options]}
       A navmesh the plugin made (an override: not_owned, use drop-navmesh) is removed with every reference in the plugin: edge
       links to it in its navmeshes, the XNDP of doors that name it, its info entry and the list entries that name it. No record is
-      left, no info entry, and the next object ID stays. Routes of the path list (NVPP) through it ask nvpp_route (they are not
-      re-routed). What other plugins of the load order hold of it is listed (external_references) and not edited. Then the cell is
+      left, no info entry, and the next object ID stays. The paths of the path list (NVPP) through it are re-routed (see drop-navmesh;
+      a road marker on it, or a path no navmesh bridges, asks nvpp_route). What other plugins of the load order hold of it is listed (external_references) and not edited. Then the cell is
       finalized.
 )" R"(  {"op":"add-triangles","form":N,"vertices":[{x,y,z}..],"triangles":[{"v":[a,b,c],"slots":[..],"flags":N,"cover":N}..]}
   {"op":"remove-triangles","form":N,"triangles":[i..][,"prune-vertices":true]}
@@ -12082,7 +12095,7 @@ const std::vector<ConfirmKind>& ConfirmKinds() {
         {"patch_scope", "drop-navmesh, undelete-navmesh: other plugins hold winning navmeshes or load doors in the cells around: a patch for the two plugins only (pair), or for the load order"},
         {"patch_name_numbered", "drop-navmesh, undelete-navmesh: the suggested patch name exists: add a number to it"},
         {"split_disconnected_parts", "finalize-navmesh: navmeshes have several disconnected parts that the Creation Kit would split into new navmeshes when it saves: split them (split-disconnected-parts yes) or leave them (no)"},
-        {"nvpp_route", "delete-navmesh: routes of the navmesh path list (NVPP) go through the navmesh; they are left as they are (not re-routed)"},
+        {"nvpp_route", "drop-navmesh, undelete-navmesh, delete-navmesh, finalize-navmesh (a navmesh it deletes): a road marker of the navmesh path list (NVPP) is on a navmesh that is put out of use (the marker and its paths would go), or paths through it could not be re-routed (no usable navmesh bridges them): confirm to write the rest and leave those paths as they are"},
         {"unknown_area", "an exterior reference's new position is in no cell with land (it leaves the world's known area)"},
         {"persistence_needed", "a placed reference the Creation Kit keeps persistent (it has a reason) loses its Persistent flag (force does not pass it)"},
         {"make_persistent", "a field now points at a temporary placed reference that must be persistent: set its Persistent flag"},

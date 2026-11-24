@@ -692,17 +692,23 @@
     // (NVMI, NVSI) of that master's NAVI are not this plugin's, its NVPP is kept as finalize-navmesh keeps it (copied, not recomputed). No master is added
     // for the copy except what the record itself needs (its own FormID's file, the forms its NVPP names): the masters the copy brought in only because of
     // the entries it carried are taken out again.
-    bool NpEnsureNavi(Path* np) {
+    // fromFile: take it from that plugin of the load order instead of the last master that has one (the plugin has no master with a NAVI yet).
+    bool NpEnsureNavi(Path* np, const std::string* fromFile = nullptr) {
         if (NpFindNavi(np)) return true;
         if (e.dataDir_.empty() || e.loadOrderPath_.empty()) return Fail("needs_data", doc.name() + " has no NAVI record: copy one from the load order (give --data and --load-order), or add the entry another way");
         NopLo lo;
         if (!NopReadLoadOrder(&lo)) return false;
         const NopFile* last = nullptr;
-        for (const NopFile& f : lo.files) {
-            if (!f.scan->hasNavi) continue;
-            bool isMaster = false;
-            for (const std::string& m : e.masters_) isMaster = isMaster || Lower(m) == Lower(f.name);
-            if (isMaster) last = &f;
+        if (fromFile) {
+            last = lo.Find(*fromFile);
+            if (last && !last->scan->hasNavi) last = nullptr;
+        } else {
+            for (const NopFile& f : lo.files) {
+                if (!f.scan->hasNavi) continue;
+                bool isMaster = false;
+                for (const std::string& m : e.masters_) isMaster = isMaster || Lower(m) == Lower(f.name);
+                if (isMaster) last = &f;
+            }
         }
         if (!last) return Fail("not_found", doc.name() + " has no NAVI record, and none of its masters has one to take it from (a master is not added just for that)");
         const std::vector<std::string> mastersBefore = e.masters_;

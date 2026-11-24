@@ -418,6 +418,7 @@ void NavWorld::CheckMember(size_t idx, const Options& opt, std::vector<Finding>*
     CheckInfos(idx, opt, out);
     CheckDoors(idx, opt, out);
     CheckNonParent(idx, opt, out);
+    CheckPaths(idx, opt, out);
 }
 
 namespace {
@@ -802,9 +803,58 @@ void NavWorld::CheckNonParent(size_t idx, const Options& opt, std::vector<Findin
     }
 }
 
+// The road paths (NVPP) a plugin's NAVI holds: each navmesh a path or marker names that no path can use (one finding per navmesh and rule).
+void NavWorld::CheckPaths(size_t idx, const Options& opt, std::vector<Finding>* out) {
+    if (!opt.Want("C-NAVM-050") && !opt.Want("C-NAVM-051") && !opt.Want("C-NAVM-052") && !opt.Want("C-NAVM-053")) return;
+    NavCache::Loaded* me = members_[idx];
+    if (!me->scan->hasNavi) return;
+    // The game takes the path list of the last plugin that holds one: an earlier one is replaced whole, and judged for nothing.
+    if (!nvppOwnerDone_) {
+        nvppOwnerDone_ = true;
+        nvppOwner_ = members_.size();
+        for (size_t i = 0; i < members_.size(); ++i)
+            for (const auto& s : members_[i]->scan->naviSubs)
+                if (s.sig == "NVPP") nvppOwner_ = i;
+    }
+    if (idx != nvppOwner_) return;
+    for (const auto& sub : me->scan->naviSubs) {
+        if (sub.sig != "NVPP") continue;
+        navnvpp::Nvpp list;
+        std::string why;
+        const Plugin* pl = me->plugin.get();
+        if (!navnvpp::Parse(sub.bytes.data(), sub.bytes.size(), [&](uint32_t st) { return navnvpp::ViewGraph::KeyIn(*pl, st); }, &list, &why)) continue;
+        if (!pathGraph_) {
+            std::vector<std::shared_ptr<FileScan>> scans;
+            for (NavCache::Loaded* m : members_) scans.push_back(m->scan);
+            pathGraph_ = std::make_unique<navnvpp::ViewGraph>(view_, std::move(scans));
+        }
+        for (const navnvpp::Problem& p : navnvpp::Problems(list, *pathGraph_)) {
+            const char* rule = p.use == navnvpp::Use::Deleted ? "C-NAVM-050"
+                               : p.use == navnvpp::Use::Dropped ? "C-NAVM-051"
+                               : (p.use == navnvpp::Use::NoLinks || p.use == navnvpp::Use::NoGeometry) ? "C-NAVM-052"
+                                                                                                       : "C-NAVM-053";
+            if (!opt.Want(rule)) continue;
+            Finding f = Base(rule, idx, p.key);
+            if (const NavRef* r = p.key.empty() ? nullptr : Ref(p.key)) f.cell = CellText(r->cellKey);
+            const std::string name = p.key.empty() ? std::string("the null reference") : cache_.Proper(p.key);
+            std::string what = std::string("the navmesh path list names ") + name + ", which is " + navnvpp::UseText(p.use);
+            if (!p.paths.empty()) {
+                std::string from, to;
+                navnvpp::PathEnds(list, p.paths[0], &from, &to);
+                what += ": path " + std::to_string(p.paths[0]) + (from.empty() ? std::string() : " (" + cache_.Proper(from) + " to " + cache_.Proper(to) + ")");
+                if (p.paths.size() > 1) what += " and " + std::to_string(p.paths.size() - 1) + " more path(s)";
+            }
+            if (p.marker) what += p.paths.empty() ? " (it is a road marker)" : ", and it is a road marker";
+            f.what = what;
+            f.other = p.paths.empty() ? std::string() : std::to_string(p.paths.size()) + " path(s)";
+            out->push_back(std::move(f));
+        }
+    }
+}
+
 std::vector<std::string> NavIntegrityRuleIds() {
     std::vector<std::string> ids;
-    for (int i = 18; i <= 49; ++i) {
+    for (int i = 18; i <= 53; ++i) {
         char b[16];
         std::snprintf(b, sizeof(b), "C-NAVM-%03d", i);
         ids.push_back(b);
