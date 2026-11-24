@@ -689,6 +689,8 @@
                 return Fail("bad_op", "regenerate: no key called " + k + " (what, keep_rnam_ofst, data)");
             }
         }
+        if (const Value* kv = op.Find("keep_rnam_ofst"); kv && kv->kind() != Value::Kind::Bool)
+            return Fail("bad_op", "regenerate: keep_rnam_ofst is true or false");
         if (const Value* old = op.Find("drop_rnam_ofst")) {
             // The old key: dropping is the default now, so true is a no-op alias; false would mean "keep".
             if (old->kind() != Value::Kind::Bool || !old->AsBool() || BoolOr(op, "keep_rnam_ofst", false))

@@ -481,31 +481,45 @@
         }
     }
 
-    // The references a cell holds after the masters in load order (a later master's copy replaces an earlier one, a
-    // deleted one takes the reference out), from master `from` on. `where` finds the cell record in a master's file.
-    // Fills *out by reference ID (this plugin's FormIDs).
+    // The references a cell holds after the masters in load order, from master `from` on. `where` finds the cell record
+    // in a master's file. Every reference any master's copy of the cell lists is a candidate; each is decided by its last
+    // master copy: kept only when that copy is not deleted and stands in this cell's child group (a reference a later
+    // master moved to another cell is dropped; one it moved in is read from the later copy). Fills *out by reference ID
+    // (this plugin's FormIDs). The cost is one lookup per candidate, not per location.
     void LocMasterRefsOf(uint32_t from, const std::function<bool(Document&, const std::vector<std::string>&, Path*)>& where, std::map<uint32_t, LocRef>* out) {
+        std::set<uint32_t> cand;
+        uint32_t cellOurs = UINT32_MAX;
         for (uint32_t m = from; m < SelfIndex(); ++m) {
             Document* d = MasterDocument(m);
             if (!d) LocNeedsData("a master's cells");
             const std::vector<std::string> dm = MastersOf(*d);
             Path cp;
             if (!where(*d, dm, &cp)) continue;
-            const std::function<uint32_t(uint32_t)> conv = [&](uint32_t v) { return OursFrom(*d, dm, v); };
+            if (cellOurs == UINT32_MAX) cellOurs = OursFrom(*d, dm, d->At(cp)->formId());
             LocEachCellRef(*d, cp, [&](const Node& n) {
                 const uint32_t id = OursFrom(*d, dm, n.formId());
-                if (id == UINT32_MAX) return;
-                if (n.flags() & kFlagDeleted) {
-                    out->erase(id);
-                    return;
-                }
-                LocRef r;
-                r.id = id;
-                r.fromMaster = true;
-                r.actor = SigIs(n.sig(), "ACHR");
-                LocReadRef(n, &r.f, &conv);
-                (*out)[id] = std::move(r);
+                if (id != UINT32_MAX) cand.insert(id);
             });
+        }
+        if (cellOurs == UINT32_MAX) return;
+        for (uint32_t id : cand) {
+            MasterHit hit;
+            const int fr = FindInMasters(id, &hit);
+            if (fr < 0) LocNeedsData("the reference " + FormKey(id));
+            if (fr != 1 || hit.path.size() < 3) continue;
+            const Node& n = *hit.d->At(hit.path);
+            if ((n.flags() & kFlagDeleted) || !(SigIs(n.sig(), "REFR") || SigIs(n.sig(), "ACHR"))) continue;
+            const Node& sub = *hit.d->At(Path(hit.path.begin(), hit.path.end() - 1));
+            const Node& kids = *hit.d->At(Path(hit.path.begin(), hit.path.end() - 2));
+            if (!sub.isGroup || (sub.groupType() != 8 && sub.groupType() != 9) || !kids.isGroup || kids.groupType() != 6) continue;
+            if (OursFrom(*hit.d, hit.masters, kids.groupLabel()) != cellOurs) continue;
+            const std::function<uint32_t(uint32_t)> conv = [&](uint32_t v) { return OursFrom(*hit.d, hit.masters, v); };
+            LocRef r;
+            r.id = id;
+            r.fromMaster = true;
+            r.actor = SigIs(n.sig(), "ACHR");
+            LocReadRef(n, &r.f, &conv);
+            (*out)[id] = std::move(r);
         }
     }
 
@@ -694,13 +708,14 @@
         }
 
         // A reference with several XLRT keeps the last one: the Creation Kit reads the field as one value and writes
-        // that back. For one location (form) only the references that are in its lists.
+        // that back. For one location (form) only the references whose cell has that location (those feed its LCSR), not
+        // those that merely have it as their XLCN.
         size_t xlrtCut = 0;
         {
             const uint32_t only = !inRegenerate && targets.size() == 1 && op.Find("form") ? targets[0].first : 0;
             for (LocRef& r : scan.refs) {
                 if (r.deleted || r.f.xlrt.size() < 2) continue;
-                if (only && r.f.xlcn != only && !(scan.cells.count(r.cell) && LocCellLocationOf(scan, r) == only)) continue;
+                if (only && !(scan.cells.count(r.cell) && LocCellLocationOf(scan, r) == only)) continue;
                 const Node& node = *doc.At(r.path);
                 OwnedBody b;
                 if (!LoadBody(node, &b)) return false;

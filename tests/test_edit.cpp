@@ -7672,6 +7672,48 @@ void TestRegenerateLocations() {
             LocRun again = LocApply(r.out, temp);
             CHECK(again.r.ok && Same(again.out, r.out));
         }
+        // A form run cuts several XLRT only on references whose cell has that location (they feed its LCSR), not on one that
+        // merely has it as XLCN; a run over every location cuts both.
+        {
+            Bytes lctn = Group(Label("LCTN"), 0, LocLctn(NL, Bytes{}));
+            Bytes cells = Group(Label("CELL"), 0, Join({LocInterior(C1, LocCellRec(C1, NL, true), Bytes{}, LocRefRec("REFR", 0x01000825, 0, 0x555, 0, {0xE00, 0xE01})),
+                                                         LocInterior(0x01000811, LocCellRec(0x01000811, 0, true), Bytes{}, LocRefRec("REFR", 0x01000826, 0, 0x555, NL, {0xE00, 0xE01}))}));
+            Bytes in = Join({LocTes4(1), lctn, cells});
+            auto xlrts = [](const Bytes& out, uint32_t id) {
+                int n = 0;
+                for (const auto& sub : SubsOf(out, id)) n += sub.first == "XLRT";
+                return n;
+            };
+            LocRun one = LocApply(in, temp, R"({"op":"regenerate-locations","form":"Test.esp:000800"})");
+            CHECK(one.r.ok && xlrts(one.out, 0x01000825) == 1 && xlrts(one.out, 0x01000826) == 2 && one.r.counts["xlrt_cut"] == 1);
+            LocRun all = LocApply(in, temp);
+            CHECK(all.r.ok && xlrts(all.out, 0x01000825) == 1 && xlrts(all.out, 0x01000826) == 1 && all.r.counts["xlrt_cut"] == 2);
+        }
+    }
+    // A master reference a later master moved to another cell is not listed from the earlier master's copy of the old cell;
+    // one a later master moved into the cell is.
+    {
+        auto dir = TestTemp() / L"skqeedit_tests_regenloc2";
+        std::filesystem::create_directories(dir);
+        auto stub = [](int idx) {
+            Bytes h = Sub("HEDR", Hedr(1.71f, 1, 0x900));
+            if (idx) h = Join({h, Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0))});
+            return h;
+        };
+        Bytes sky = Group(Label("CELL"), 0, Join({LocInterior(0xA00, LocCellRec(0xA00, 0, true), Bytes{}, Join({LocRefRec("REFR", 0xB00, 0, 0x555, 0, {0xE00}), LocRefRec("REFR", 0xB03, 0, 0x555, 0, {0xE00})})),
+                                                    LocInterior(0xA20, LocCellRec(0xA20, 0, true), Bytes{}, LocRefRec("REFR", 0xB04, 0, 0x555, 0, {0xE00}))}));
+        LocWriteTo(dir / L"Skyrim.esm", Join({Rec("TES4", 1, 0, stub(0)), sky}));
+        LocWriteTo(dir / L"Update.esm", Join({Rec("TES4", 1, 0, stub(1))}));
+        // Dawnguard: B04 into A00, B03 out to its own new cell.
+        Bytes dg = Group(Label("CELL"), 0, Join({LocInterior(0xA00, LocCellRec(0xA00, 0, true), Bytes{}, LocRefRec("REFR", 0xB04, 0, 0x555, 0, {0xE00})),
+                                                  LocInterior(0x01000A10, LocCellRec(0x01000A10, 0, true), Bytes{}, LocRefRec("REFR", 0xB03, 0, 0x555, 0, {0xE00}))}));
+        LocWriteTo(dir / L"Dawnguard.esm", Join({Rec("TES4", 1, 0, stub(1)), dg}));
+        Bytes lctn = Group(Label("LCTN"), 0, LocLctn(0x03000800, Bytes{}));
+        Bytes cell = Group(Label("CELL"), 0, LocInterior(0xA00, LocCellRec(0xA00, 0x03000800, true), Bytes{}, Bytes{}));
+        LocRun r = LocApply(Join({LocTes4(3), lctn, cell}), dir);
+        const std::string a = Hx(0xA00);
+        CHECK(r.r.ok && LocSet(r.out, 0x03000800, "LCSR") == (SS{Hx(0xE00) + "/" + Hx(0xB00) + "/" + a + "/" + ng, Hx(0xE00) + "/" + Hx(0xB04) + "/" + a + "/" + ng}));
+        std::filesystem::remove_all(dir);
     }
     std::filesystem::remove_all(temp);
 }

@@ -469,6 +469,9 @@ void TestCellFields() {
         CHECK(r.ok && SigsOf(f.Out(), kWorld) == "EDID");
         Fixture k(in);
         CHECK(k.ed->Apply(Op(R"({"op":"regenerate","what":"cell-fields","keep_rnam_ofst":true})")).ok && Same(k.Out(), in));
+        Fixture nb(in);
+        OpResult nbr = nb.ed->Apply(Op(R"({"op":"regenerate","what":"cell-fields","keep_rnam_ofst":"yes"})"));
+        CHECK(!nbr.ok && nbr.code == "bad_op" && Same(nb.Out(), in));
         Fixture o(in);
         CHECK(o.ed->Apply(Op(R"({"op":"regenerate","what":"cell-fields","drop_rnam_ofst":true})")).ok && SigsOf(o.Out(), kWorld) == "EDID");
         Fixture n(in);

@@ -10,7 +10,7 @@ A difference with a known explanation is printed as EXPLAINED and counted apart.
 Each CK input is run through skqeedit, the result is read with skqe and compared with the CK's output record by
 record, two-way: a record or field only one side writes is a mismatch. Prints one line per variant and a total.
 """
-import argparse, json, os, shutil, subprocess, sys
+import argparse, json, os, re, shutil, subprocess, sys
 
 
 def run(cmd):
@@ -57,6 +57,13 @@ def active_plugin(skqe, d):
             if any(o.lower() in names for o in ps if o != f):
                 return f
     return ps[-1]
+
+
+def master_count(skqe, plugin):
+    rc, txt = run([skqe, "info", plugin, "--json"])
+    if rc:
+        raise RuntimeError("skqe info %s: %s" % (plugin, txt[:400]))
+    return len(json.loads(txt[txt.find("{"):])["masters"])
 
 
 def seq_variants(folder, skqe="skqe"):
@@ -113,11 +120,18 @@ def cmp_seq(a, folder):
         if x == y:
             res.append((stem, True, "%d entries" % (len(x) // 4)))
         elif stem in FILE_TIME_ARTIFACT or stem.startswith(FILE_TIME_ARTIFACT_PREFIX):
-            # explained only if the CK's entries are ours one index lower (plus overrides of the master's quests)
+            # explained only if every entry of ours carries the plugin's own index (its number of masters, read from the header),
+            # the CK's entries that do not carry the MASTER's index (the same number: the CK counts the newer master file after
+            # the plugin) are exactly ours one index lower, in the same order, and the others (the master's overrides) carry the
+            # master's index. Ours empty is then fine only when the CK lists nothing but the master's overrides.
             ox, oy = ids(x), ids(y)
-            lower = ["%02X%s" % (int(i[:2], 16) - 1, i[2:]) for i in ox]
-            rest = [i for i in oy if i not in lower]
-            if all(i in oy for i in lower) and all(int(i[:2], 16) == int(ox[0][:2], 16) if ox else True for i in rest):
+            own = "%02X" % master_count(a.skqe, plugin)
+            ok = all(i[:2] == own for i in ox)
+            if ok:
+                lower = ["%02X%s" % (int(i[:2], 16) - 1, i[2:]) for i in ox]
+                core = [i for i in oy if i[:2] != own]
+                ok = core == lower
+            if ok:
                 res.append((stem, "explained", "file-time artifact of the CK's tool: ours %s, ck %s" % (ox, oy)))
             else:
                 res.append((stem, False, "ours %s ck %s (file-time run, but not the predicted shape)" % (ox, oy)))
@@ -187,8 +201,25 @@ def regen(a, plugin, what, stem, name):
 # ---------------------------------------------------------------- 11 / 19: WRLD / CELL
 # Known, deliberate: a cell inside a world whose DATA has the interior bit is taken out of the world by the Creation Kit (it comes
 # out as an interior cell with no XCLC); skqeedit leaves it where it is and warns.
+# Each entry: the explanation and regular expressions for the difference lines it accounts for; any other line is a mismatch.
+def split_expected(diffs, patterns):
+    """(the lines an expected pattern matches, the other lines)."""
+    known, rest = [], []
+    for d in diffs:
+        (known if any(re.match(p + r"\Z", d) for p in patterns) else rest).append(d)
+    return known, rest
+
+
+_P = r"d5_cell_flags\.plain\.esp:"
 WORLD_EXPLAINED = {
-    "d5_cell_flags": "a cell with the interior bit inside a world: the CK turns it into an interior cell; skqeedit leaves it and warns",
+    "d5_cell_flags": ("a cell with the interior bit inside a world: the CK turns it into an interior cell; skqeedit leaves it and warns", [
+        r"CELL " + _P + r"00081[19] parent ours=" + _P + r"000801 ck=None",
+        r"CELL " + _P + r'000811 DATA ours=\[\{"flags": 3\}\] ck=\[\{"flags": 1\}\]',
+        r"CELL " + _P + r'000811 XCLC ours=\{"x": 1, "y": 0, "land_flags": 0\} ck=null',
+        r"CELL " + _P + r'000819 XCLC ours=\{"x": 9, "y": 0, "land_flags": 0\} ck=null',
+        r"CELL " + _P + r'00081[19] XCLL ours=null ck=\{"ambient_red": 0.*',
+        r"WRLD " + _P + r'000801 NAM9 ours=\{"x": 10\.0, "y": 1\.0\} ck=\{"x": 9\.0, "y": 1\.0\}',
+    ]),
 }
 def cmp_world(a, folder):
     res = []
@@ -212,7 +243,11 @@ def cmp_world(a, folder):
         d = cmp_records(export(a.skqe, ours, types), export(a.skqe, ck, types),
                         drop_fields=set(a.ignore), drop_keys={"unused"}, field_ok=xclr_sorted)
         if d and stem in WORLD_EXPLAINED:
-            res.append((stem, "explained", WORLD_EXPLAINED[stem]))
+            known, rest = split_expected(d, WORLD_EXPLAINED[stem][1])
+            if rest:
+                res.append((stem, False, "; ".join(rest)))
+            else:
+                res.append((stem, "explained", WORLD_EXPLAINED[stem][0]))
         else:
             res.append((stem, not d, "; ".join(d) if d else "match"))
     return res
@@ -222,8 +257,25 @@ def cmp_world(a, folder):
 # Variants the Creation Kit's session explains and skqeedit does not do: it adds a plugin that was only LOADED (not a master) to the
 # master list of the plugin it saves, and chains behind that plugin's INFOs (folder 17, B2 with B1 loaded).
 INFO_EXPLAINED = {
-    "a2_van_b2_with_b1": "B1 was loaded with B2: the CK chains B2 behind B1's INFOs and adds B1 to B2's masters (a load-order case skqeedit does not do)",
+    "a2_van_b2_with_b1": ("B1 was loaded with B2: the CK chains B2 behind B1's INFOs and adds B1 to B2's masters (a load-order case skqeedit does not do)", [
+        r"DIAL Skyrim\.esm:0142AE TIFC ours=7 ck=8",
+        r'INFO bb17_a2_van_b2\.esp:000800 PNAM ours="bb17_a2_van\.esp:000801" ck="bb17_a2_van_b1\.esp:000800"',
+    ]),
 }
+
+
+# One-parameter condition functions: the CK writes whatever is in its memory in param2 (folder 17: function 629).
+ONE_PARAM_FUNCS = {629}
+
+
+def drop_noise_param2(recs):
+    for r in recs:
+        c = r.get("fields", {}).get("CTDA")
+        if isinstance(c, list):
+            for e in c:
+                if isinstance(e, dict) and e.get("func_idx") in ONE_PARAM_FUNCS:
+                    e.pop("param2", None)
+    return recs
 
 
 INFO_BODY_NOISE = {"a4_branch_b", "a4_branch_two_new"}
@@ -247,13 +299,22 @@ def cmp_info(a, folder):
             continue
         # the variant's own masters (plugin A of the b variants) sit beside it: --data must be a folder that has
         # them next to the base masters (skqeedit looks masters up in --data only)
-        added = []
+        added, clash = [], None
         for f in os.listdir(vin):
             if f != plug and f.lower().endswith((".esp", ".esm")):
                 dst = os.path.join(a.data, f)
-                if not os.path.exists(dst) or open(dst, "rb").read() != open(os.path.join(vin, f), "rb").read():
-                    shutil.copyfile(os.path.join(vin, f), dst)
+                if os.path.exists(dst):
+                    # never overwrite, or later delete, a file the script did not copy
+                    if open(dst, "rb").read() != open(os.path.join(vin, f), "rb").read():
+                        clash = f
+                    continue
+                shutil.copyfile(os.path.join(vin, f), dst)
                 added.append(dst)
+        if clash:
+            for dst in added:
+                os.remove(dst)
+            res.append((v, False, "--data already has a different %s: use a scratch data folder" % clash))
+            continue
         try:
             ours, txt = regen(a, src, "info-chain", v, plug)
         finally:
@@ -265,18 +326,11 @@ def cmp_info(a, folder):
         if not ours:
             res.append((v, False, "skqeedit failed: " + txt.strip()[:300]))
             continue
-        ra, rb = export(a.skqe, ours, ["DIAL", "INFO"]), export(a.skqe, ck, ["DIAL", "INFO"])
         # the CK also zeroes a condition's unused padding (CTDA unused_1 / unused_2) on save: not this item's data
-        # (param2 too: for a function with one parameter the CK writes whatever is in its memory there, folder 17)
-        d = cmp_records(ra, rb, drop_keys={"unused_1", "unused_2", "param2"})
-        if v in INFO_BODY_NOISE:
-            # the CK rewrites the body of a vanilla INFO copied into a branch topic (DATA becomes ENAM, QNAM / SCHR go): not chain data
-            rest = [x for x in d if not any((" %s ours" % f) in x for f in ("DATA", "ENAM", "QNAM", "SCHR"))]
-            if len(rest) < len(d):
-                if not rest:
-                    res.append((v, "explained", "the CK normalises the body of a vanilla INFO in a branch topic (DATA / ENAM / QNAM / SCHR); the chain matches"))
-                    continue
-                d = rest
+        # (param2 too, for a one-parameter function: see drop_noise_param2)
+        ra = drop_noise_param2(export(a.skqe, ours, ["DIAL", "INFO"]))
+        rb = drop_noise_param2(export(a.skqe, ck, ["DIAL", "INFO"]))
+        d = cmp_records(ra, rb, drop_keys={"unused_1", "unused_2"})
 
         def seq(rs):  # INFO file order per topic, with deleted flags
             s = {}
@@ -288,8 +342,20 @@ def cmp_info(a, folder):
         for t in sorted(set(sa) | set(sb), key=str):
             if sa.get(t) != sb.get(t):
                 d.append("topic %s order ours=%s ck=%s" % (t, sa.get(t), sb.get(t)))
+        if d and v in INFO_BODY_NOISE:
+            # the CK rewrites the body of a vanilla INFO copied into a branch topic (DATA becomes ENAM, QNAM / SCHR go): not
+            # chain data. Only those four fields of the plugin's own (copied) INFOs; the order was checked above.
+            known, rest = split_expected(d, [r"INFO %s:[0-9A-F]+ (DATA|ENAM|QNAM|SCHR) ours=.*" % re.escape(plug)])
+            if known and not rest:
+                res.append((v, "explained", "the CK normalises the body of a vanilla INFO in a branch topic (DATA / ENAM / QNAM / SCHR); the chain matches"))
+                continue
+            d = rest
         if d and v in INFO_EXPLAINED:
-            res.append((v, "explained", INFO_EXPLAINED[v] + " | " + "; ".join(d)[:400]))
+            known, rest = split_expected(d, INFO_EXPLAINED[v][1])
+            if rest:
+                res.append((v, False, "; ".join(rest)))
+            else:
+                res.append((v, "explained", INFO_EXPLAINED[v][0] + " | " + "; ".join(known)[:400]))
         else:
             res.append((v, not d, "; ".join(d) if d else "match"))
     return res

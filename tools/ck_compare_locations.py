@@ -26,9 +26,13 @@ SKQE = os.environ.get("SKQE_EXE", "C:/projects/spf-flags/build/skqe.exe")
 LISTS = ["LCPR", "ACPR", "RCPR", "LCUN", "ACUN", "RCUN", "LCSR", "ACSR", "RCSR", "ACEC", "RCEC", "LCEC", "LCEP", "ACEP", "LCID", "ACID", "RCID"]
 MULTI = ("LCEP", "ACEP", "LCID", "ACID", "RCID")
 # A difference the Creation Kit session left unexplained: nobody knows why the CK wrote no RC list there.
+# Each entry: the explanation and the exact difference lines it accounts for; any other line is a mismatch.
 KNOWN = {
-    "b6b_override_delete_vanilla_disabled_actor": "the Creation Kit wrote no RC list for the delete of vanilla ACHR 0EA26D (unexplained by the CK session; "
-                                                  "four similar deletes gave RCPR / RCUN); no special case here",
+    "b6b_override_delete_vanilla_disabled_actor": ("the Creation Kit wrote no RC list for the delete of vanilla ACHR 0EA26D (unexplained by the CK session; "
+                                                   "four similar deletes gave RCPR / RCUN); no special case here", [
+        "Skyrim.esm:0EE3FE RCPR: only ours ['Skyrim.esm:0EA26D']; only CK []",
+        "Skyrim.esm:0EE3FE RCUN: only ours ['Skyrim.esm:0E16CD']; only CK []",
+    ]),
 }
 
 
@@ -155,9 +159,9 @@ def main(argv):
         except Exception as ex:  # noqa: BLE001
             print("%-28s MISMATCH  %s" % (v, ex))
             continue
-        if diffs and v in KNOWN and not strict:
+        if diffs and v in KNOWN and not strict and all(d in KNOWN[v][1] for d in diffs):
             known += 1
-            print("%-28s known difference: %s" % (v, KNOWN[v]))
+            print("%-28s known difference: %s" % (v, KNOWN[v][0]))
             for d in diffs:
                 print("    " + d)
         elif diffs:
