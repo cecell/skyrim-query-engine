@@ -42,6 +42,7 @@
 #include "edit/ops.h"
 #include "db_build.h"
 #include "edit/roundtrip.h"
+#include "edit/seq.h"
 #include "edit/vmad.h"
 #include "edit/rebuild.h"
 #include "asset_readers.h"
@@ -7118,6 +7119,7 @@ void TestSyncThenRebuild(const std::wstring& patterns) {
 #include "test_nav_scan.inc"
 #include "test_nif.inc"
 #include "test_profile.inc"
+#include "test_ckregen.inc"
 
 }  // namespace
 
@@ -7160,6 +7162,7 @@ int wmain(int argc, wchar_t** argv) {
     if (_wgetenv(L"SKQE_ONLY_PROFILE")) {
         // Run just the mod profile tests (a quick loop while working on them).
         profile_tests::RunProfileTests();
+    RunCkRegenTests();
         RemoveTestTemp();
         printf("%d passed, %d failed\n", g_passed, g_failed);
         return g_failed ? 1 : 0;
