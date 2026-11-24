@@ -650,6 +650,46 @@
         return true;
     }
 
+    // Every door of the document whose XNDP still names the dropped navmesh loses the XNDP (finalize removes it only from the doors a
+    // door link of the navmesh named; a door the navmesh's copy never linked, e.g. one the undeleted master copy does not know, keeps it).
+    bool NopClearXndpNaming(const std::string& key, Value* rep) {
+        std::vector<std::string> cleared;
+        std::vector<std::pair<Path, std::string>> naming;
+        uint32_t droppedStored = 0;
+        if (ResolveForm(key, &droppedStored, true)) {
+            std::function<void(const Node&, Path&)> walk = [&](const Node& n, Path& at) {
+                for (uint32_t i = 0; i < n.children.size(); ++i) {
+                    const Node& c = *n.children[i];
+                    at.push_back(i);
+                    if (c.isGroup) {
+                        walk(c, at);
+                    } else if (!SigIs(c.sig(), "TES4") && TypeOf(c) == "REFR") {
+                        OwnedBody b;
+                        if (LoadBody(c, &b)) {
+                            const size_t sub = FindSub(b, "XNDP");
+                            if (sub != SIZE_MAX && b.subs[sub].size >= 4 && U32(b.subs[sub].data) == droppedStored) naming.push_back({at, FormKey(c.formId())});
+                        }
+                    }
+                    at.pop_back();
+                }
+            };
+            Path at;
+            walk(doc.root(), at);
+        }
+        for (const auto& [p, form] : naming) {
+            const Node& node = *doc.At(p);
+            OwnedBody b;
+            if (!LoadBody(node, &b)) return false;
+            const size_t sub = FindSub(b, "XNDP");
+            b.subs.erase(b.subs.begin() + static_cast<std::ptrdiff_t>(sub));
+            PutRecord(p, WithBody(node, b));
+            Changed(form, "drop-navmesh", "XNDP", key, "removed");
+            cleared.push_back(form);
+        }
+        rep->Set("doors_xndp_cleared", NopStrList(cleared));
+        return true;
+    }
+
     // --- the ops -----------------------------------------------------------------------------------------------------------
 
     bool OpDropNavmesh(const Value& op, bool undelete) {
@@ -784,6 +824,8 @@
             Value fv;
             std::string perr;
             if (ParseJson(finRep, &fv, &perr)) rep.Set("finalize", std::move(fv));
+            // The plugin's own doors whose XNDP still names the dropped navmesh lose it, as in a patch.
+            if (!NopClearXndpNaming(key, &rep)) return false;
             NopNvppNote(key, &rep);
             res.navops = JsonOf(rep);
             return true;
@@ -1191,42 +1233,7 @@
         NopNvppNote(key, &rep);
         // A door whose XNDP still names the dropped navmesh (finalize found its marker on no live navmesh and no door link named it):
         // the navmesh is at the bottom of the world, so the XNDP goes.
-        {
-            std::vector<std::string> cleared;
-            std::vector<std::pair<Path, std::string>> naming;
-            uint32_t droppedStored = 0;
-            if (ResolveForm(key, &droppedStored, true)) {
-                std::function<void(const Node&, Path&)> walk = [&](const Node& n, Path& at) {
-                    for (uint32_t i = 0; i < n.children.size(); ++i) {
-                        const Node& c = *n.children[i];
-                        at.push_back(i);
-                        if (c.isGroup) {
-                            walk(c, at);
-                        } else if (!SigIs(c.sig(), "TES4") && TypeOf(c) == "REFR") {
-                            OwnedBody b;
-                            if (LoadBody(c, &b)) {
-                                const size_t sub = FindSub(b, "XNDP");
-                                if (sub != SIZE_MAX && b.subs[sub].size >= 4 && U32(b.subs[sub].data) == droppedStored) naming.push_back({at, FormKey(c.formId())});
-                            }
-                        }
-                        at.pop_back();
-                    }
-                };
-                Path at;
-                walk(doc.root(), at);
-            }
-            for (const auto& [p, form] : naming) {
-                const Node& node = *doc.At(p);
-                OwnedBody b;
-                if (!LoadBody(node, &b)) return false;
-                const size_t sub = FindSub(b, "XNDP");
-                b.subs.erase(b.subs.begin() + static_cast<std::ptrdiff_t>(sub));
-                PutRecord(p, WithBody(node, b));
-                Changed(form, "drop-navmesh", "XNDP", key, "removed");
-                cleared.push_back(form);
-            }
-            rep.Set("doors_xndp_cleared", NopStrList(cleared));
-        }
+        if (!NopClearXndpNaming(key, &rep)) return false;
         // 10. cleaning: records identical to the copy the patch's masters give them, then the ITMs (identical to the defining master).
         {
             std::vector<std::string> gone, stays;

@@ -1313,6 +1313,58 @@ void TestNavOpsUndeleteNvsi() {
     CHECK(r && (r->flags & 0x20) == 0);
 }
 
+// undelete, patch no: the plugin's own door names the navmesh in its XNDP, but the master copy the navmesh is filled from has no door
+// link for it (the door is the plugin's). After the drop and the finalize no door of the plugin names the dropped navmesh.
+void TestNavOpsUndeleteOwnDoorXndp() {
+    NopsWorld w(L"skqeedit_nops31");
+    SkyOpts so;
+    so.noDoorLink = true;
+    WriteSky(w, so);
+    {
+        Bytes cell = Join({Sub("EDID", Str("Cell")), Sub("DATA", Bytes{0, 0}), Sub("XCLC", navfin_tests::Xclc(0, 0))});
+        Bytes c = Join({Rec("CELL", 0, 0x100, cell), Group(0x100, 6, Group(0x100, 9, DeletedNavm(0x800)))});
+        Bytes pc = Rec("CELL", 0x400, 0x200, Join({Sub("EDID", Str("Persistent")), Sub("DATA", Bytes{0, 0}), Sub("XCLC", navfin_tests::Xclc(0, 0))}));
+        pc = Join({pc, Group(0x200, 6, Group(0x200, 8, DoorAt(0x500, 0x501, 100, 100, 0, 3400, 1500, 0, Xndp(0x800, 1), 0x400)))});
+        Bytes world = Group(Label("WRLD"), 0, Join({Rec("WRLD", 0, kWorldId, Sub("EDID", Str("Tamriel"))), Group(kWorldId, 1, Join({pc, Group(0, 4, Group(0, 5, c))}))}));
+        WriteStub(w.dir / L"Update.esm", 1, {"Skyrim.esm"}, world);
+    }
+    w.LoadOrder({});
+    Bytes upd;
+    {
+        std::ifstream in(w.dir / L"Update.esm", std::ios::binary);
+        upd.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+    CHECK(XndpOf(upd, 0x500).has);
+    NopRun no(w, R"({"op":"undelete-navmesh","navmesh":"Skyrim.esm:000800","patch":"no","door-markers":"report"})", upd, "Update.esm");
+    CHECK(no.r.ok);
+    if (!no.r.ok) printf("  %s: %s\n", no.r.code.c_str(), no.r.message.c_str());
+    if (!no.r.ok) return;
+    const Bytes out = no.Out();
+    PNav g = ReadNav(out, 0x800, "Update.esm");
+    CHECK(g.found && MinZ(g) == -29999.0f && g.doors.empty());
+    CHECK(HasRec(out, 0x500) && !XndpOf(out, 0x500).has);
+    CHECK(Has(no.List("doors_xndp_cleared"), "Skyrim.esm:000500"));
+    // A plain drop (patch no) of a navmesh that is not deleted does the same.
+    {
+        NopsWorld w2(L"skqeedit_nops31b");
+        WriteSky(w2, so);
+        Bytes persist = DoorAt(0x500, 0x501, 100, 100, 0, 3400, 1500, 0, Xndp(0x800, 1), 0x400);
+        WriteStub(w2.dir / L"Update.esm", 1, {"Skyrim.esm"}, Wrld({{0x100, 0, 0, {{0x800, MeshC()}}, {}, {}}}, persist));
+        w2.LoadOrder({});
+        Bytes upd2;
+        {
+            std::ifstream in(w2.dir / L"Update.esm", std::ios::binary);
+            upd2.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+        }
+        NopRun d(w2, R"({"op":"drop-navmesh","navmesh":"Skyrim.esm:000800","patch":"no","door-markers":"report"})", upd2, "Update.esm");
+        CHECK(d.r.ok);
+        if (d.r.ok) {
+            CHECK(!XndpOf(d.Out(), 0x500).has);
+            CHECK(Has(d.List("doors_xndp_cleared"), "Skyrim.esm:000500"));
+        }
+    }
+}
+
 // patch no changes the copy of the plugin it is run on: when a later plugin's copy wins, the result says so.
 void TestNavOpsNoPatchNotWinner() {
     NopsWorld w(L"skqeedit_nops23");
@@ -1658,8 +1710,22 @@ void TestNavOpsBlackbox17() {
         CHECK(run.r.ok);
         if (!run.r.ok) printf("  %s: %s\n", run.r.code.c_str(), run.r.message.c_str());
         if (run.r.ok) {
-            const IslandRead a = IslandByKey(run.Out(), "Skyrim.esm:102F39");
+            const Bytes out = run.Out();
+            const IslandRead a = IslandByKey(out, "Skyrim.esm:102F39");
             CHECK(a.has && a.box[2] == -29999.0f);
+            // The plugin's own door U1.esp:00FAF1 named triangle 31 of the navmesh; the USSEP copy it is filled from has no door link for it.
+            // After the drop no door of the plugin names the navmesh (as the Creation Kit's output: the XNDP is gone).
+            CHECK(Has(run.List("doors_xndp_cleared"), "U1.esp:00FAF1"));
+            std::string err;
+            auto p = Plugin::FromMemory(out.data(), out.size(), "U1.esp", g_catalog, &err);
+            bool names = false;
+            if (p)
+                for (const Record& r : p->records()) {
+                    if (r.type != "REFR") continue;
+                    for (const auto& sub : SubsOf(out, r.formId))
+                        if (sub.first == "XNDP" && sub.second.size() >= 4 && (static_cast<uint32_t>(sub.second[0]) | static_cast<uint32_t>(sub.second[1]) << 8 | static_cast<uint32_t>(sub.second[2]) << 16 | static_cast<uint32_t>(sub.second[3]) << 24) == 0x00102F39u) names = true;
+                }
+            CHECK(p && !names);
         }
     }
     // Y1: a patch with the CC Tundra patch's copy of the navmesh. It used to fail now and then with a bad allocation; the masters are spelled as
@@ -1681,6 +1747,12 @@ void TestNavOpsBlackbox17() {
         }
         CHECK(failed == 0);
         CHECK(Has(masters, "ccEEJSSE001-Hstead.esm") && !Has(masters, "cceejsse001-hstead.esm"));
+        // The plugins whose copies of the patched navmeshes the patch's links were made against stay masters (the patch patches for them):
+        // without them a check that reads the masters only sees Skyrim.esm's neighbours, whose triangle counts the links do not fit.
+        // Update.esm stays for the door Update.esm:002F3C whose XNDP the patch removes; the other DLC masters go.
+        CHECK(Has(masters, "RynsWhiterunCityLimits.esp") && Has(masters, "JKs Ryns Whiterun Exterior.esp") &&
+              Has(masters, "JKs Ryns Whiterun Exterior - CC Tundra Homestead patch.esp") && Has(masters, "Update.esm"));
+        CHECK(!Has(masters, "Dawnguard.esm") && !Has(masters, "HearthFires.esm") && !Has(masters, "Dragonborn.esm"));
     }
 }
 
@@ -1705,6 +1777,7 @@ void RunNavOpsTests() {
     TestNavOpsLocalizedSources();
     TestNavOpsCopyRefusalNamesSource();
     TestNavOpsUndeleteNvsi();
+    TestNavOpsUndeleteOwnDoorXndp();
     TestNavOpsNoPatchNotWinner();
     TestNavOpsIslandPure();
     TestNavOpsIslandAfterDrop();

@@ -278,7 +278,7 @@ for `undelete-navmesh` the plugin that deletes it). First question, `navmesh_pat
 answers yes): `explain` lists the steps and writes nothing.
 
 `--patch no`: the document is the Dropped NAVM Plugin (read from the data folder, saved with `--out`, never there): the drop and
-a finalize of the cell with the load order before it. The navmesh info map of that plugin is rebuilt. When another plugin's copy of the navmesh is the one the load order uses, a warning says the change has no effect in the game. `patch no` is saved with `--out` (`--out-dir` alone is refused: it is for a patch). Door markers are not moved with `patch no` (the partner doors are other plugins' records).
+a finalize of the cell with the load order before it. The navmesh info map of that plugin is rebuilt. When another plugin's copy of the navmesh is the one the load order uses, a warning says the change has no effect in the game. `patch no` is saved with `--out` (`--out-dir` alone is refused: it is for a patch). Door markers are not moved with `patch no` (the partner doors are other plugins' records). A door of the plugin whose `XNDP` still names the dropped navmesh after the finalize (no door link of the navmesh named it, e.g. the plugin's own door when the undeleted master copy has no link for it) loses the `XNDP` (`doors_xndp_cleared`), as in a patch.
 
 `--patch yes`: the document is a new, empty plugin (the CLI makes it; a plugin that has records is refused, `patch_not_empty`),
 saved in `--out-dir` under the name the op chose (`patch_name`, also `--out`). Steps, as built:
