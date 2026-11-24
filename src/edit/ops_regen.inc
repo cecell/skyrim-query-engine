@@ -12,14 +12,18 @@
     // DATA flags (a DATA is added when missing: the Creation Kit stops on saving such a cell without one). A cell the
     // plugin OWNS (a new record, not an override) also gets an XCLW of FLT_MAX ("no water") and an LTMP of none when it
     // has none, and a persistent one an XCLC of (0, 0) when it has none; an override gets none of those three. A world
-    // the plugin owns gets the fields a new world is saved with when it lacks them. RNAM and OFST of a world stay as they are, unless "drop_rnam_ofst" is true.
+    // the plugin owns gets the fields a new world is saved with when it lacks them. Every world the plugin holds (its own
+    // and overrides) loses its RNAM (all of them) and OFST: the Creation Kit writes neither, with or without its
+    // extension, whatever the input had. "keep_rnam_ofst": true leaves them. The old key "drop_rnam_ofst": true is
+    // accepted and changes nothing (dropping is the default now); "drop_rnam_ofst": false is refused (say keep_rnam_ofst).
     //
     // info-chain: a topic's INFOs form one chain, the masters' (in load order) and then the plugin's; PNAM names the
     // INFO before it and the DIAL's TIFC counts the chain. For every topic the plugin has INFOs of, the plugin's INFOs
     // are written in chain order with their PNAM and the topic's TIFC is set. How the chain is built: each file in
     // turn puts its INFOs of the topic in the chain, in file order: a PNAM of 0 puts it first, a PNAM naming an INFO
-    // of the chain puts it right after that one, any other (or none) at the end; an INFO the chain holds already
-    // moves. A deleted INFO the chain holds stays where it is and keeps no PNAM; the plugin's own new INFO that is
+    // of the chain puts it right after that one, none at all puts it at the end; a PNAM naming an INFO that is not in
+    // the chain (yet: a later INFO of the plugin, an INFO of another topic, a form that does not exist, the INFO
+    // itself) puts it FIRST, like a PNAM of 0; an INFO the chain holds already moves. A deleted INFO the chain holds stays where it is and keeps no PNAM; the plugin's own new INFO that is
     // deleted is dropped from the file. A topic the plugin only overrides and holds no INFO of keeps its TIFC.
     //
     // Refused with master_missing / needs_data when a master the chain or the world's cells need can't be read;
@@ -254,7 +258,7 @@
 
     // --- cell-fields ---------------------------------------------------------------------
 
-    bool RegenWorldDefaults(const Path& path, uint32_t id, bool dropRnamOfst) {
+    bool RegenWorldDefaults(const Path& path, uint32_t id, bool keepRnamOfst) {
         const std::string form = FormKey(id);
         int skyrim = -1;
         for (size_t i = 0; i < e.masters_.size(); ++i)
@@ -284,14 +288,33 @@
                     fields.push_back({"ONAM", RegenFloats({1.0f, 0.0f, 0.0f, 0.0f})});
                     fields.push_back({"NAMA", RegenFloats({1.0f})});
                     fields.push_back({"DATA", Bytes{0x01}});  // Small World
+                    // A child world (WNAM) that takes its parent's data (the PNAM use bits) is not given that data: Use Land Data
+                    // leaves out DNAM (seen on its own); with the land, LOD, map and water bits all set the Creation Kit wrote
+                    // none of DNAM, NAM4, MNAM, NAM2 and NAM3 (seen); the split of the other three bits over those fields
+                    // (0x02 NAM4, 0x04 MNAM, 0x08 NAM2 and NAM3) is read from the field names.
+                    uint32_t use = 0;
+                    {
+                        Bytes wn, pn;
+                        if (FindSub(b, "WNAM") != SIZE_MAX) {
+                            const size_t w = FindSub(b, "WNAM"), pi = FindSub(b, "PNAM");
+                            wn.assign(b.subs[w].data, b.subs[w].data + b.subs[w].size);
+                            if (pi != SIZE_MAX && b.subs[pi].size >= 1) use = b.subs[pi].data[0] | (b.subs[pi].size >= 2 ? b.subs[pi].data[1] << 8 : 0);
+                            if (wn.size() < 4 || U32(wn.data()) == 0) use = 0;
+                        }
+                    }
+                    auto taken = [&](const std::string& sig) {
+                        return ((use & 0x01) && sig == "DNAM") || ((use & 0x02) && sig == "NAM4") || ((use & 0x04) && sig == "MNAM") ||
+                               ((use & 0x08) && (sig == "NAM2" || sig == "NAM3"));
+                    };
                     for (Field& f : fields) {
+                        if (taken(f.sig)) continue;
                         if (FindSub(b, f.sig) != SIZE_MAX) continue;
                         if (!RegenAddSub("WRLD", b, f.sig, std::move(f.bytes))) return false;
                         Changed(form, "regenerate", f.sig, "", "added");
                         *changed = true;
                     }
                 }
-                if (dropRnamOfst) {
+                if (!keepRnamOfst) {
                     for (const char* sig : {"RNAM", "OFST"}) {  // RNAM repeats, one per cell: every one goes
                         size_t n = 0;
                         for (size_t i; (i = FindSub(b, sig)) != SIZE_MAX; ++n) b.subs.erase(b.subs.begin() + i);
@@ -309,9 +332,9 @@
     }
 
     bool RegenCellFields(const Value& op) {
-        const bool dropRnamOfst = BoolOr(op, "drop_rnam_ofst", false);
+        const bool keepRnamOfst = BoolOr(op, "keep_rnam_ofst", false);
         for (const auto& [path, id] : RegenWorlds())
-            if (!RegenWorldDefaults(path, id, dropRnamOfst)) return false;
+            if (!RegenWorldDefaults(path, id, keepRnamOfst)) return false;
         std::vector<std::pair<Path, bool>> cells;
         RegenEachWorldCell(doc, [&](uint32_t, const Node& c, const Path& p, bool persistent) {
             if (!(c.flags() & kFlagDeleted)) cells.push_back({p, persistent});
@@ -431,10 +454,9 @@
         }
         if (in.hasPnam) {
             auto after = std::find(chain->begin(), chain->end(), in.pnam);
-            if (after != chain->end()) {
-                chain->insert(after + 1, in.id);
-                return;
-            }
+            // A PNAM naming nothing the chain holds (yet) counts as "no previous": the INFO goes first.
+            chain->insert(after == chain->end() ? chain->begin() : after + 1, in.id);
+            return;
         }
         chain->push_back(in.id);
     }
@@ -660,12 +682,17 @@
     // --- the op --------------------------------------------------------------------------
 
     bool OpRegenerate(const Value& op) {
-        static const char* const kKeys[] = {"op", "what", "drop_rnam_ofst", "data", "force", "confirm"};
+        static const char* const kKeys[] = {"op", "what", "keep_rnam_ofst", "drop_rnam_ofst", "data", "force", "confirm"};
         for (const auto& kv : op.Members()) {
             const std::string& k = kv.first;
             if (!std::any_of(std::begin(kKeys), std::end(kKeys), [&](const char* x) { return k == x; })) {
-                return Fail("bad_op", "regenerate: no key called " + k + " (what, drop_rnam_ofst, data)");
+                return Fail("bad_op", "regenerate: no key called " + k + " (what, keep_rnam_ofst, data)");
             }
+        }
+        if (const Value* old = op.Find("drop_rnam_ofst")) {
+            // The old key: dropping is the default now, so true is a no-op alias; false would mean "keep".
+            if (old->kind() != Value::Kind::Bool || !old->AsBool() || BoolOr(op, "keep_rnam_ofst", false))
+                return Fail("bad_op", "regenerate: drop_rnam_ofst is gone (RNAM and OFST are always dropped); use keep_rnam_ofst: true to keep them");
         }
         const Value* w = op.Find("what");
         if (!w) return Fail("bad_op", "regenerate needs what: world-bounds, cell-fields, info-chain (a list, a comma string, or \"all\")");

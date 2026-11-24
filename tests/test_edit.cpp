@@ -7145,7 +7145,7 @@ std::vector<std::string> LocEntries(const Bytes& file, uint32_t id, const char* 
     std::vector<std::string> out;
     const std::string s = sig;
     const bool ec = s == "LCEC" || s == "ACEC" || s == "RCEC";
-    const size_t sz = s == "LCSR" || s == "ACSR" ? 16 : (s == "RCPR" || s == "RCUN" || s == "RCSR") ? 4 : 12;
+    const size_t sz = s == "LCSR" || s == "ACSR" ? 16 : (s == "RCPR" || s == "RCUN" || s == "RCSR" || s == "LCID" || s == "ACID" || s == "RCID") ? 4 : 12;
     for (const auto& sub : SubsOf(file, id)) {
         if (sub.first != s) continue;
         const Bytes& b = sub.second;
@@ -7167,7 +7167,8 @@ SS LocSet(const Bytes& file, uint32_t id, const char* sig) {
     return SS(v.begin(), v.end());
 }
 
-Bytes LocRefRec(const char* type, uint32_t id, uint32_t flags, uint32_t base, uint32_t xlcn, std::initializer_list<uint32_t> xlrt, float x = 0, float y = 0) {
+Bytes LocRefRec(const char* type, uint32_t id, uint32_t flags, uint32_t base, uint32_t xlcn, std::initializer_list<uint32_t> xlrt, float x = 0, float y = 0,
+                uint32_t xesp = 0, uint8_t xespFlags = 0) {
     if (flags & 0x20) return Rec(type, flags, id, Bytes{});
     Bytes data;
     for (float f : {x, y, 0.0f, 0.0f, 0.0f, 0.0f}) {
@@ -7178,6 +7179,7 @@ Bytes LocRefRec(const char* type, uint32_t id, uint32_t flags, uint32_t base, ui
     Bytes body = Sub("NAME", U32Bytes(base));
     for (uint32_t t : xlrt) body = Join({body, Sub("XLRT", U32Bytes(t))});
     if (xlcn) body = Join({body, Sub("XLCN", U32Bytes(xlcn))});
+    if (xesp) body = Join({body, Sub("XESP", Join({U32Bytes(xesp), Bytes{xespFlags, 0xAB, 0xCD, 0xEF}}))});
     return Rec(type, flags, id, Join({body, Sub("DATA", data)}));
 }
 Bytes LocCellRec(uint32_t id, uint32_t xlcn, bool interior, int gx = 0, int gy = 0) {
@@ -7230,15 +7232,17 @@ void LocWriteMasters(const std::filesystem::path& temp) {
     Bytes lctn = Group(Label("LCTN"), 0, Join({LocLctn(0x900, lists, "ML"),
                                                 LocLctn(0x901, Join({Sub("LCPR", LocWords({0xB00, 0xA00, NG})), Sub("LCSR", LocWords({0xE00, 0xB01, 0xA00, NG}))}), "ML2")}));
     Bytes refs = Join({LocRefRec("ACHR", 0xB00, 0, 0xC00, 0x900, {0xE00}), LocRefRec("REFR", 0xB01, 0, 0x555, 0, {0xE00}),
-                       LocRefRec("REFR", 0xB02, 0, 0x555, 0x900, {}), LocRefRec("ACHR", 0xB03, 0, 0xC01, 0x900, {0xE00})});
+                       LocRefRec("REFR", 0xB02, 0, 0x555, 0x900, {}, 0, 0, 0xB00, 1), LocRefRec("ACHR", 0xB03, 0, 0xC01, 0x900, {0xE00})});
     Bytes cells = Group(Label("CELL"), 0, LocInterior(0xA00, LocCellRec(0xA00, 0x900, true), Bytes{}, refs));
     Bytes world = Group(Label("WRLD"), 0, Join({Rec("WRLD", 0, 0xD00, Sub("EDID", Str("W"))),
-                                                 Group(0xD00, 1, Join({LocCellRec(0xD02, 0, true), Group(0xD02, 6, Group(0xD02, 8, Rec("REFR", 0, 0xD10, Sub("NAME", U32Bytes(0x555))))),
+                                                 Group(0xD00, 1, Join({LocCellRec(0xD02, 0, true), Group(0xD02, 6, Group(0xD02, 8, Join({Rec("REFR", 0, 0xD10, Sub("NAME", U32Bytes(0x555))),
+                                                                                                                                  LocRefRec("REFR", 0xD11, 0x400, 0x555, 0, {0xE00}, 100, 100),
+                                                                                                                                  LocRefRec("REFR", 0xD12, 0x400, 0x555, 0, {0xE00}, 5000, 100)}))),
                                                                        Group(0, 4, Group(0, 5, Join({LocCellRec(0xD01, 0x900, false, 0, 0)})))}))}));
     LocWriteTo(temp / L"Skyrim.esm", Join({Rec("TES4", 1, 0, Sub("HEDR", Hedr(1.71f, 10, 0x1000))), npcs, lctn, cells, world}));
     Bytes upd = Group(Label("LCTN"), 0, Join({Rec("LCTN", 0, 0x900, Join({Sub("EDID", Str("ML")), Sub("RCPR", LocWords({0xB03})),
                                                                            Sub("ACSR", LocWords({0xE01, 0xB02, 0xA00, NG})),
-                                                                           Sub("ACEP", LocWords({0xB05, 0xB00, 0, 0xB01, 0xB00, 0}))})),
+                                                                           Sub("ACEP", LocWords({0xB02, 0xB00, 1}))})),
                                               Rec("LCTN", 0, 0x901, Join({Sub("EDID", Str("ML2")), Sub("ACPR", LocWords({0xB00, 0xA00, 0x00010001}))}))}));
     Bytes dg = Group(Label("LCTN"), 0, Rec("LCTN", 0, 0x901, Join({Sub("EDID", Str("ML2")), Sub("ACPR", LocWords({0xB00, 0xA00, 0x00020002}))})));
     LocWriteTo(temp / L"Dawnguard.esm", Join({Rec("TES4", 1, 0, Join({Sub("HEDR", Hedr(1.71f, 1, 0x900)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0))})), dg}));
@@ -7470,8 +7474,8 @@ void TestRegenerateLocations() {
             Bytes in = LocOverridePlugin(2, LocRefRec("REFR", 0xB01, 0, 0x555, 0, {0xE00}), Bytes{});
             LocRun r = LocApply(in, temp);
             CHECK(r.r.ok && LocSet(r.out, 0x900, "ACSR") == (SS{Hx(0xE01) + "/" + Hx(0xB02) + "/" + a + "/" + ng}));
-            // B01 is in the defining master's own lists: its enable parent is not repeated.
-            CHECK(LocSet(r.out, 0x900, "ACEP") == (SS{Hx(0xB05) + "/" + Hx(0xB00) + "/" + Hx(0)}) && LocSet(r.out, 0x900, "RCPR") == (SS{Hx(0xB03)}));
+            // B02 has an enable parent (its XESP): it comes into the reference type list through Update.esm, so its ACEP entry too.
+            CHECK(LocSet(r.out, 0x900, "ACEP") == (SS{Hx(0xB02) + "/" + Hx(0xB00) + "/" + Hx(1)}) && LocSet(r.out, 0x900, "RCPR") == (SS{Hx(0xB03)}));
             CHECK(LocEntries(r.out, 0x900, "ACPR").empty() && LocEntries(r.out, 0x900, "RCSR").empty());
             LocRun again = LocApply(r.out, temp);
             CHECK(again.r.ok && Same(again.out, r.out));
@@ -7570,6 +7574,105 @@ void TestRegenerateLocations() {
             std::filesystem::remove_all(bad);
         }
             }
+
+    // --- the Creation Kit's rules for LCID / LCEP / several XLRT / a master cell given a location ------------------------
+    {
+        const uint32_t NL = 0x01000800, C1 = 0x01000810, P = 0x01000830;
+        const std::string c1 = Hx(C1);
+        auto sorted = [](std::vector<std::string> v) {
+            std::sort(v.begin(), v.end());
+            return v;
+        };
+        // A new location: every list entry of an Initially Disabled reference without XESP is an LCID entry; every list
+        // entry of a reference with XESP is an LCEP entry {ref, parent, flag byte} (unused bytes zero); a reference with
+        // several XLRT keeps the last one.
+        {
+            Bytes refs = Join({LocRefRec("REFR", 0x01000820, 0x800, 0x555, NL, {}),                                   // LCPR, LCID
+                               LocRefRec("REFR", 0x01000821, 0x800, 0x555, NL, {0xE00}),                               // LCPR, LCSR: LCID twice
+                               LocRefRec("REFR", 0x01000822, 0, 0x555, NL, {0xE00}, 0, 0, P, 1),                       // LCPR, LCSR: LCEP twice
+                               LocRefRec("REFR", 0x01000823, 0x800, 0x555, NL, {}, 0, 0, P, 0),                        // disabled with XESP: LCEP only
+                               LocRefRec("ACHR", 0x01000824, 0x800, 0xC00, NL, {0xE01}),                               // unique: LCPR, LCUN, LCSR: LCID x3
+                               LocRefRec("REFR", 0x01000825, 0, 0x555, 0, {0xE00, 0xE01}),                             // two XLRT: the last
+                               LocRefRec("REFR", 0x01000826, 0x800, 0x555, 0, {})});                                   // in no list: nowhere
+            Bytes cells = Group(Label("CELL"), 0, LocInterior(C1, LocCellRec(C1, NL, true), Bytes{}, refs));
+            Bytes stale = Sub("LCEP", LocWords({0x01000899, P, 0xFFFFFF00}));
+            Bytes in = Join({LocTes4(1), Group(Label("LCTN"), 0, LocLctn(NL, stale)), cells});
+            LocRun r = LocApply(in, temp);
+            CHECK(r.r.ok);
+            const std::string id = Hx(0x01000820), id1 = Hx(0x01000821), id4 = Hx(0x01000824);
+            CHECK(sorted(LocEntries(r.out, NL, "LCID")) == sorted({id, id1, id1, id4, id4, id4}));
+            const std::string p = Hx(P);
+            CHECK(sorted(LocEntries(r.out, NL, "LCEP")) ==
+                  sorted({Hx(0x01000822) + "/" + p + "/" + Hx(1), Hx(0x01000822) + "/" + p + "/" + Hx(1), Hx(0x01000823) + "/" + p + "/" + Hx(0)}));
+            CHECK(LocSet(r.out, NL, "LCSR") == (SS{Hx(0xE00) + "/" + id1 + "/" + c1 + "/" + ng, Hx(0xE00) + "/" + Hx(0x01000822) + "/" + c1 + "/" + ng,
+                                                    Hx(0xE01) + "/" + id4 + "/" + c1 + "/" + ng, Hx(0xE01) + "/" + Hx(0x01000825) + "/" + c1 + "/" + ng}));
+            CHECK(LocEntries(r.out, NL, "LCPR").size() == 5 && LocEntries(r.out, NL, "LCUN").size() == 1);
+            // The reference with two XLRT is written back with the last one, and has XLRL.
+            int n = 0;
+            for (const auto& sub : SubsOf(r.out, 0x01000825)) n += sub.first == "XLRT";
+            CHECK(n == 1 && BytesOf(r.out, 0x01000825, "XLRT") == U32Bytes(0xE01) && BytesOf(r.out, 0x01000825, "XLRL") == U32Bytes(NL));
+            CHECK(r.r.counts["xlrt_cut"] == 1);
+            LocRun again = LocApply(r.out, temp);
+            CHECK(again.r.ok && Same(again.out, r.out));
+        }
+        // An override: what the plugin adds is an ACID / ACEP entry per added list entry; RCID never.
+        {
+            const uint32_t X = 0x01000810, Y = 0x01000811, Z = 0x01000812;
+            Bytes t = Join({LocRefRec("REFR", X, 0x800, 0x555, 0x900, {}), LocRefRec("REFR", Y, 0, 0x555, 0, {0xE01, 0xE02}, 0, 0, 0xB00, 0),
+                            LocRefRec("REFR", Z, 0x800, 0x555, 0x900, {}, 0, 0, 0xB00, 1)});
+            LocRun r = LocApply(LocOverridePlugin(1, t, Bytes{}), temp);
+            const std::string a = Hx(0xA00);
+            CHECK(r.r.ok && LocSet(r.out, 0x900, "ACPR") == (SS{Hx(X) + "/" + a + "/" + ng, Hx(Z) + "/" + a + "/" + ng}));
+            CHECK(LocSet(r.out, 0x900, "ACSR") == (SS{Hx(0xE02) + "/" + Hx(Y) + "/" + a + "/" + ng}));
+            CHECK(LocSet(r.out, 0x900, "ACID") == (SS{Hx(X)}) && LocEntries(r.out, 0x900, "RCID").empty());
+            CHECK(sorted(LocEntries(r.out, 0x900, "ACEP")) == sorted({Hx(Y) + "/" + Hx(0xB00) + "/" + Hx(0), Hx(Z) + "/" + Hx(0xB00) + "/" + Hx(1)}));
+            CHECK(r.r.counts["xlrt_cut"] == 1);
+            LocRun again = LocApply(r.out, temp);
+            CHECK(again.r.ok && Same(again.out, r.out));
+        }
+        // A parent location gets nothing from its child: the child's references are in the child's lists only.
+        {
+            Bytes lctns = Group(Label("LCTN"), 0, Join({LocLctn(0x01000800, Bytes{}, "Parent"), Rec("LCTN", 0, 0x01000801, Join({Sub("EDID", Str("Child")), Sub("PNAM", U32Bytes(0x01000800))}))}));
+            Bytes cells = Group(Label("CELL"), 0, LocInterior(C1, LocCellRec(C1, 0x01000801, true), Bytes{}, Join({LocRefRec("REFR", 0x01000820, 0, 0x555, 0x01000801, {}),
+                                                                                                                 LocRefRec("REFR", 0x01000821, 0, 0x555, 0, {0xE00})})));
+            LocRun r = LocApply(Join({LocTes4(1), lctns, cells}), temp);
+            CHECK(r.r.ok && LocEntries(r.out, 0x01000800, "LCPR").empty() && LocEntries(r.out, 0x01000800, "LCSR").empty());
+            CHECK(LocEntries(r.out, 0x01000801, "LCPR").size() == 1 && LocEntries(r.out, 0x01000801, "LCSR").size() == 1);
+        }
+        // A master's interior cell given a location of the plugin: the cell's master references with XLRT are in LCSR
+        // (B00, B01, B03; B02 has an XLCN, not an XLRT), whether or not the plugin overrides them; none of them is written.
+        {
+            Bytes lctn = Group(Label("LCTN"), 0, LocLctn(NL, Bytes{}));
+            Bytes cell = Group(Label("CELL"), 0, LocInterior(0xA00, LocCellRec(0xA00, NL, true), Bytes{}, Bytes{}));
+            const std::string a = Hx(0xA00);
+            LocRun r = LocApply(Join({LocTes4(1), lctn, cell}), temp);
+            CHECK(r.r.ok && LocSet(r.out, NL, "LCSR") == (SS{Hx(0xE00) + "/" + Hx(0xB00) + "/" + a + "/" + ng, Hx(0xE00) + "/" + Hx(0xB01) + "/" + a + "/" + ng,
+                                                              Hx(0xE00) + "/" + Hx(0xB03) + "/" + a + "/" + ng}));
+            CHECK(LocEntries(r.out, NL, "LCPR").empty() && SubsOf(r.out, 0xB00).empty() && SubsOf(r.out, 0xB01).empty());
+            LocRun again = LocApply(r.out, temp);
+            CHECK(again.r.ok && Same(again.out, r.out));
+            // One of them overridden unchanged: the same lists (and its XLRL).
+            Bytes cell2 = Group(Label("CELL"), 0, LocInterior(0xA00, LocCellRec(0xA00, NL, true), Bytes{}, LocRefRec("ACHR", 0xB00, 0, 0xC00, 0x900, {0xE00})));
+            LocRun o = LocApply(Join({LocTes4(1), lctn, cell2}), temp);
+            CHECK(o.r.ok && LocSet(o.out, NL, "LCSR") == LocSet(r.out, NL, "LCSR") && BytesOf(o.out, 0xB00, "XLRL") == U32Bytes(NL));
+            // The cell keeps the location it had: nothing is added for it.
+            Bytes same = Group(Label("CELL"), 0, LocInterior(0xA00, LocCellRec(0xA00, 0x900, true), Bytes{}, Bytes{}));
+            LocRun k = LocApply(Join({LocTes4(1), Group(Label("LCTN"), 0, LocLctn(0x900, Bytes{})), same}), temp);
+            CHECK(k.r.ok && LocEntries(k.out, 0x900, "ACSR").empty());
+        }
+        // A master's exterior cell given a location: its temporary references, the world's persistent references that lie in
+        // the cell (D11; D12 is in the next cell) and the cell in LCEC.
+        {
+            Bytes lctn = Group(Label("LCTN"), 0, LocLctn(NL, Bytes{}));
+            Bytes world = Group(Label("WRLD"), 0, Join({Rec("WRLD", 0, 0xD00, Sub("EDID", Str("W"))), Group(0xD00, 1, Group(0, 4, Group(0, 5, LocCellRec(0xD01, NL, false, 0, 0))))}));
+            LocRun r = LocApply(Join({LocTes4(1), lctn, world}), temp);
+            const std::string w = Hx(0xD00);
+            CHECK(r.r.ok && LocSet(r.out, NL, "LCSR") == (SS{Hx(0xE00) + "/" + Hx(0xD11) + "/" + w + "/" + Hx(0)}));
+            CHECK(LocSet(r.out, NL, "LCEC") == (SS{w + "/" + Hx(0)}));
+            LocRun again = LocApply(r.out, temp);
+            CHECK(again.r.ok && Same(again.out, r.out));
+        }
+    }
     std::filesystem::remove_all(temp);
 }
 

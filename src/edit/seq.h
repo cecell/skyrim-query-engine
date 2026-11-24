@@ -6,6 +6,11 @@
 //   stores it: (number of masters << 24) | object ID. The file is those values as little-endian u32, back to back,
 //   with no header; no entry at all is a file of 0 bytes.
 //
+// The index is the plugin's own place in its master list (the number of its masters), a light (ESL) plugin included, and an
+// override of any master's quest is never listed. Creation Kit runs saw other numbers only when a non-base master's file
+// was newer than the file the tool treats as the active plugin (the plugin then got one index lower and the master's
+// overrides were listed): an artifact of that run, which the same files lose when the master was saved earlier. Not copied.
+//
 // Pure over a Document, so a tool that rewrites a plugin's FormIDs (renumbering, light conversion) can make the list
 // for the result and write it.
 #pragma once

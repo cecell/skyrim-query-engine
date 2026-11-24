@@ -11750,12 +11750,21 @@ const char* OpHelp() {
       ACxx and minus the RCxx of the masters after it) is changed by this plugin's references (one whose master copy had
       its own XLCN on the location and is now deleted or elsewhere leaves PR, UN and SR; one that names the location or
       has XLRT in a cell on it is entered), and ACxx is what that adds to the defining master's own lists, RCxx
-      what it takes away (RCUN: the base NPCs); enable parents come from the masters' ACEP. The override's LCxx lists
-      are dropped. A reference removed from a location only through its cell, and a changed XLRT's old pair, are not
+      what it takes away (RCUN: the base NPCs). The override's LCxx lists are dropped. LCID / ACID: every list entry
+      (LCPR, LCUN, LCSR; ACxx for an override) of a reference that is Initially Disabled (record flag 0x800) and has no
+      XESP gives an entry (the reference); a reference that is in two or three lists is there that many times; RCID is
+      never written. LCEP / ACEP: every such list entry of a reference with an XESP gives {reference, enable parent,
+      flags}; the unused bytes are written zero. A reference with several XLRT counts with the last one only, and the
+      earlier XLRT are taken out of it (for one location: of the references in its lists). A parent location gets
+      nothing from its child. When this plugin gives a master's exterior or interior cell a location of its own that
+      the cell did not have, the cell's master references (temporary; for an exterior cell also the persistent ones of
+      the world whose position lies in the cell) that the plugin does not hold are listed in LCSR (those with XLRT; own
+      XLCN on the location too) and the cell in LCEC; those references are never written (no XLRL). A reference removed from a location only through its cell, and a changed XLRT's old pair, are not
       taken out (the Creation Kit does not). Entries are in the order of the cells of the file; the Creation Kit's own
       order is not reproduced. Only lists whose set of entries changes are rewritten. Needs the masters' files (--data)
-      when the location is an override or a form of a master is looked at (needs_data). Not tested against the Creation
-      Kit: ACEC / RCEC (cells), a reference with several XLRT, LCID / ACID, LCEP.
+      when the location is an override or a form of a master is looked at (needs_data). Not seen in the Creation Kit:
+      ACEC / RCEC (cells), RCEP, a master's interior persistent references (listed like the temporary ones), and why
+      one delete of a disabled unique actor wrote no RC list.
 )" R"(  Conditions: set CTDA[n].type_flags changing the Use Global bit needs the
       new comparison value in the same op ("comp_value": a GLOB, or a number),
       unless it is zero (force zeroes it); set CTDA[n].run_on clears the
@@ -11852,7 +11861,7 @@ const char* OpHelp() {
       non-persistent placed references, actors included, LAND and NAVM, unless
       deleted; deleted ones and dialogue overrides already listed are kept;
       sorted). Only what differs is written.
-)" R"(  {"op":"regenerate","what":["world-bounds","cell-fields","info-chain","location-lists"|"all"][,"drop_rnam_ofst":true][,"data":"<folder>"]}
+)" R"(  {"op":"regenerate","what":["world-bounds","cell-fields","info-chain","location-lists"|"all"][,"keep_rnam_ofst":true][,"data":"<folder>"]}
       Data the Creation Kit writes again on every save, written the way it does (what may also be a comma
       string: --what world-bounds,info-chain).
       world-bounds: every world's NAM0 / NAM9 = the smallest cell (x, y) and the largest (x + 1, y + 1) of its
@@ -11864,11 +11873,13 @@ const char* OpHelp() {
         OWNS (a new record) also gets XCLW = FLT_MAX and LTMP none when absent, and a persistent one XCLC (0, 0) when
         absent; an override gets none of those three. A world the plugin owns
         gets what a new world is saved with where it lacks it (NAM2 / NAM3 Skyrim.esm:000018, NAM4, DNAM, MNAM, ONAM,
-        NAMA, DATA Small World). RNAM / OFST stay unless drop_rnam_ofst (the Creation Kit has been seen writing
-        neither). XCLC's unused bytes and XCLR's order, which the Creation Kit scrambles, are not touched.
+        NAMA, DATA Small World). Every world the plugin holds (own or an override) loses its RNAM and OFST: the
+        Creation Kit writes neither, with or without its extension; keep_rnam_ofst: true keeps them
+        (the old drop_rnam_ofst: true is accepted and does nothing). XCLC's unused bytes and XCLR's order, which the Creation Kit scrambles, are not touched.
       info-chain: for every topic the plugin holds INFOs of, one chain: each file in load order puts its INFOs of
         the topic in the chain in file order (PNAM 0: first; PNAM naming an INFO of the chain: right after it;
-        else last; one the chain holds moves; a deleted one the chain holds stays where it is). The plugin's INFOs
+        a PNAM naming one that is not in the chain yet (a later INFO, another topic's, a missing form, itself): first;
+        no PNAM: last; one the chain holds moves; a deleted one the chain holds stays where it is). The plugin's INFOs
         are written in chain order, each live one with PNAM = the INFO before it in the chain (0 when first), a
         deleted one with none; the DIAL's TIFC = the chain's length. The plugin's own deleted INFO is dropped. A
         topic the plugin overrides and holds no INFO of keeps its TIFC. Needs the masters' files (--data) for a

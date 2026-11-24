@@ -79,7 +79,7 @@ struct InfoCase {
 
 void TestInfoChain() {
     const auto dir = MakeInfoData();
-    const uint32_t N1 = 0x01000800, N2 = 0x01000801;  // the plugin's own new INFOs (one master), or A's (A is master 1)
+    const uint32_t N1 = 0x01000800, N2 = 0x01000801, N3x = 0x01000802;  // the plugin's own new INFOs (one master), or A's (A is master 1)
     const uint32_t NT = 0x01000810, I1 = 0x01000811, I2 = 0x01000812, I3 = 0x01000813;
     const uint32_t M1 = 0x02000800, M2 = 0x02000801;  // B's own, on top of A
     const std::vector<std::string> one{"Skyrim.esm"}, onA{"Skyrim.esm", "A.esp"}, onA5{"Skyrim.esm", "A5.esp"};
@@ -100,6 +100,17 @@ void TestInfoChain() {
         {"a13 V2 deleted goes first", one, kTopic, 3, {{kV1, -1, false}, {kV2, -1, true}, {kV3, -1, false}}, 3, {{kV2, -1, true}, {kV1, kV2, false}, {kV3, kV1, false}}},
         {"a14 V2 alone follows the last", one, kTopic, 3, {{kV2, -1, false}}, 3, {{kV2, kV3, false}}},
         {"a15 planted PNAM into the master's chain", one, kTopic, 3, {{N1, kV1, false}}, 4, {{N1, kV1, false}}},
+        // A PNAM naming an INFO that is not in the chain (yet) puts the INFO first, like a PNAM of 0.
+        {"a16 PNAM to a later own INFO", one, kTopic, 3, {{N1, N3x, false}, {N2, N3x, false}, {N3x, -1, false}}, 6,
+         {{N2, 0, false}, {N1, N2, false}, {N3x, kV3, false}}},
+        {"a17 chain of forward PNAMs", one, kTopic, 3, {{N1, N2, false}, {N2, N3x, false}, {N3x, -1, false}}, 6,
+         {{N2, 0, false}, {N1, N2, false}, {N3x, kV3, false}}},
+        {"a18 PNAM to a form that does not exist", one, kTopic, 3, {{N1, 0x01000FF0, false}, {N2, 0x00FFFFF0, false}, {N3x, -1, false}}, 6,
+         {{N2, 0, false}, {N1, N2, false}, {N3x, kV3, false}}},
+        {"a19 PNAM to itself", one, kTopic, 3, {{N1, N1, false}, {N2, -1, false}, {N3x, -1, false}}, 6, {{N1, 0, false}, {N2, kV3, false}, {N3x, N2, false}}},
+        {"a20 PNAM to a later INFO that names a master INFO", one, kTopic, 3, {{N1, N2, false}, {N2, kV1, false}, {N3x, -1, false}}, 6,
+         {{N1, 0, false}, {N2, kV1, false}, {N3x, kV3, false}}},
+        {"a21 PNAM to an INFO of another topic", one, kTopic, 3, {{N1, kV1 + 0x100, false}, {N2, -1, false}}, 5, {{N1, 0, false}, {N2, kV3, false}}},
         // A plugin on top of A.
         {"b01 override of the topic only", onA, kTopic, 5, {}, 5, {}},
         {"b02 one new INFO", onA, kTopic, 5, {{M1, -1, false}}, 6, {{M1, N2, false}}},
@@ -325,6 +336,27 @@ void TestWorldBounds() {
         OpResult gr = g.ed->Apply(Op(kOp));
         CHECK(gr.ok);
     }
+    // A child world (WNAM, whatever its PNAM use bits): its own cells only, not the parent's box (a child with no cells of its
+    // own gets the empty values); a child of a master's world likewise.
+    {
+        const uint32_t W2 = 0x01000810, W3 = 0x01000811, W4 = 0x01000812;
+        auto child = [&](uint32_t id, uint32_t parent, uint8_t use, const Bytes& cells) {
+            return Join({WorldRec(id, Join({Sub("WNAM", U32Bytes(parent)), Sub("PNAM", Bytes{use, 0})})), cells.empty() ? Bytes{} : Group(id, 1, cells)});
+        };
+        Bytes parent = Join({WorldRec(W), Group(W, 1, Join({ExtCell(0x01000801, 0, 0, ExtCellBody(2, true, 0, 0)), ExtCell(0x01000802, 10, 10, ExtCellBody(2, true, 10, 10))}))});
+        Bytes kids = Join({child(W2, W, 1, Join({ExtCell(0x01000821, 50, 50, ExtCellBody(2, true, 50, 50)), ExtCell(0x01000822, 51, 52, ExtCellBody(2, true, 51, 52))})),
+                           child(W3, W, 0x13, {}),
+                           child(W4, kWorld, 0, ExtCell(0x01000823, 5, 5, ExtCellBody(2, true, 5, 5)))});
+        Bytes in = PluginWith(one, Group(Label("WRLD"), 0, Join({parent, kids})));
+        auto p = run(in, W);
+        CHECK(p.ok && p.lo == std::make_pair(0.0f, 0.0f) && p.hi == std::make_pair(11 * 4096.0f, 11 * 4096.0f));
+        auto a = run(in, W2);
+        CHECK(a.lo == std::make_pair(50 * 4096.0f, 50 * 4096.0f) && a.hi == std::make_pair(52 * 4096.0f, 53 * 4096.0f));
+        auto b = run(in, W3);
+        CHECK(b.lo == std::make_pair(kFltMax, kFltMax) && b.hi == std::make_pair(-kFltMax, -kFltMax));
+        auto c = run(in, W4);
+        CHECK(c.lo == std::make_pair(5 * 4096.0f, 5 * 4096.0f) && c.hi == std::make_pair(6 * 4096.0f, 6 * 4096.0f));
+    }
     std::filesystem::remove_all(dir);
 }
 
@@ -409,14 +441,43 @@ void TestCellFields() {
         OpResult hr = h.ed->Apply(Op(kOp));
         CHECK(hr.ok && Same(h.Out(), ov));
     }
-    // RNAM and OFST stay unless asked to go.
+    // A child world's defaults: what it takes from its parent (the PNAM use bits) is not added.
+    {
+        auto sigsOf = [&](const Bytes& extra) {
+            Fixture f(plugin(extra, {}));
+            CHECK(f.ed->Apply(Op(kOp)).ok);
+            return " " + SigsOf(f.Out(), W) + " ";
+        };
+        const Bytes wnam = Sub("WNAM", U32Bytes(0x00000D3C));
+        auto has = [](const std::string& s, const char* sig) { return s.find(std::string(" ") + sig + " ") != std::string::npos; };
+        std::string land = sigsOf(Join({wnam, Sub("PNAM", Bytes{1, 0})}));
+        CHECK(!has(land, "DNAM") && has(land, "NAM4") && has(land, "MNAM") && has(land, "NAM2") && has(land, "NAM3") && has(land, "ONAM") && has(land, "DATA"));
+        std::string none = sigsOf(Join({wnam, Sub("PNAM", Bytes{0, 0})}));
+        CHECK(has(none, "DNAM") && has(none, "NAM4") && has(none, "MNAM") && has(none, "NAM2"));
+        std::string all = sigsOf(Join({wnam, Sub("PNAM", Bytes{0x1F, 0})}));
+        CHECK(!has(all, "DNAM") && !has(all, "NAM4") && !has(all, "MNAM") && !has(all, "NAM2") && !has(all, "NAM3") && has(all, "ONAM") && has(all, "NAMA") && has(all, "DATA"));
+        // A world with no WNAM (or a null one) has no parent to take from.
+        std::string orphan = sigsOf(Sub("PNAM", Bytes{1, 0}));
+        CHECK(has(orphan, "DNAM"));
+    }
+    // RNAM and OFST go (every RNAM), unless keep_rnam_ofst; the old key drop_rnam_ofst: true is a no-op alias.
     {
         Bytes extra = Join({Sub("RNAM", Bytes(8, 1)), Sub("RNAM", Bytes(8, 3)), Sub("OFST", Bytes(8, 2))});  // RNAM: one per cell
         Bytes in = PluginWith(one, Group(Label("WRLD"), 0, WorldRec(kWorld, extra)));
         Fixture f(in);
-        CHECK(f.ed->Apply(Op(kOp)).ok && Same(f.Out(), in));
-        OpResult r = f.ed->Apply(Op(R"({"op":"regenerate","what":"cell-fields","drop_rnam_ofst":true})"));
+        OpResult r = f.ed->Apply(Op(kOp));
         CHECK(r.ok && SigsOf(f.Out(), kWorld) == "EDID");
+        Fixture k(in);
+        CHECK(k.ed->Apply(Op(R"({"op":"regenerate","what":"cell-fields","keep_rnam_ofst":true})")).ok && Same(k.Out(), in));
+        Fixture o(in);
+        CHECK(o.ed->Apply(Op(R"({"op":"regenerate","what":"cell-fields","drop_rnam_ofst":true})")).ok && SigsOf(o.Out(), kWorld) == "EDID");
+        Fixture n(in);
+        OpResult nr = n.ed->Apply(Op(R"({"op":"regenerate","what":"cell-fields","drop_rnam_ofst":false})"));
+        CHECK(!nr.ok && nr.code == "bad_op" && Same(n.Out(), in));
+        // An override of a master's world loses them too.
+        Bytes ov = PluginWith(one, Group(Label("WRLD"), 0, WorldRec(kWorld, extra)));
+        Fixture w(ov);
+        CHECK(w.ed->Apply(Op(kOp)).ok && SigsOf(w.Out(), kWorld) == "EDID");
     }
 }
 
@@ -594,9 +655,9 @@ void TestInfoChainCompressed() {
     CHECK(r.ok);
     int64_t tifc = -2;
     auto got = InfosOf(f.Out(), kTopic, &tifc);
-    // chain: V1 V2 V3 (the master's), N1 at the end; V2 stays where the master has it.
+    // chain: V1 V2 V3 (the master's); N1's PNAM names no INFO of the chain: N1 goes first; V2 has no PNAM: it moves to the end.
     CHECK(tifc == 4);
-    CHECK((got == std::vector<InfoOut>{{N1, kV3, false}, {kV2, N1, false}}));
+    CHECK((got == std::vector<InfoOut>{{N1, 0, false}, {kV2, kV3, false}}));
     // A master INFO that will not inflate is refused, nothing changes.
     Bytes minfosBad = Join({CompRec("INFO", kV1, infoBody(-1)), BadRec("INFO", kV2)});
     // (Skyrim.esm is shared by path across editors, so the broken copy goes in a folder of its own.)

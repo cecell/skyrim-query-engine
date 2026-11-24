@@ -19,7 +19,7 @@
     using LocList = std::vector<LocEnt>;
     using LocLists = std::map<std::string, LocList>;
 
-    enum LocKind { kLocPr, kLocUn, kLocSr, kLocRc, kLocEc, kLocEp, kLocNone };
+    enum LocKind { kLocPr, kLocUn, kLocSr, kLocRc, kLocEc, kLocEp, kLocId, kLocNone };
 
     static LocKind LocKindOf(const std::string& sig) {
         if (sig == "LCPR" || sig == "ACPR") return kLocPr;
@@ -28,6 +28,7 @@
         if (sig == "RCPR" || sig == "RCUN" || sig == "RCSR") return kLocRc;
         if (sig == "LCEC" || sig == "ACEC" || sig == "RCEC") return kLocEc;
         if (sig == "LCEP" || sig == "ACEP") return kLocEp;
+        if (sig == "LCID" || sig == "ACID" || sig == "RCID") return kLocId;
         return kLocNone;
     }
 
@@ -43,6 +44,7 @@
             case kLocRc: return {0};
             case kLocEc: return {0};
             case kLocEp: return {0, 1};
+            case kLocId: return {0};
             default: return {};
         }
     }
@@ -69,14 +71,16 @@
             for (size_t p = 4; p + 4 <= n; p += 4) put({world, U32(d + p), 0, 0});
             return n % 4 == 0;
         }
-        const size_t sz = k == kLocSr ? 16 : k == kLocRc ? 4 : 12;
+        const size_t sz = k == kLocSr ? 16 : (k == kLocRc || k == kLocId) ? 4 : 12;
         for (size_t p = 0; p + sz <= n; p += sz) {
             switch (k) {
                 case kLocPr: put({U32(d + p), U32(d + p + 4), U32(d + p + 8), 0}); break;
                 case kLocUn: put({U32(d + p), U32(d + p + 4), U32(d + p + 8), 0}); break;
                 case kLocSr: put({U32(d + p), U32(d + p + 4), U32(d + p + 8), U32(d + p + 12)}); break;
-                case kLocRc: put({U32(d + p), 0, 0, 0}); break;
-                case kLocEp: put({U32(d + p), U32(d + p + 4), U32(d + p + 8), 0}); break;
+                case kLocRc:
+                case kLocId: put({U32(d + p), 0, 0, 0}); break;
+                // The flag byte only: the three bytes after it are unused (the Creation Kit writes whatever is in memory).
+                case kLocEp: put({U32(d + p), U32(d + p + 4), U32(d + p + 8) & 0xFF, 0}); break;
                 default: break;
             }
         }
@@ -111,7 +115,8 @@
                 case kLocUn:
                 case kLocEp: u32(&b, e[0]), u32(&b, e[1]), u32(&b, e[2]); break;
                 case kLocSr: u32(&b, e[0]), u32(&b, e[1]), u32(&b, e[2]), u32(&b, e[3]); break;
-                case kLocRc: u32(&b, e[0]); break;
+                case kLocRc:
+                case kLocId: u32(&b, e[0]); break;
                 default: break;
             }
         }
@@ -121,7 +126,7 @@
 
     static const std::vector<std::string>& LocAllSigs() {
         static const std::vector<std::string> s = {"LCPR", "ACPR", "RCPR", "LCUN", "ACUN", "RCUN", "LCSR", "ACSR",
-                                                   "RCSR", "ACEC", "RCEC", "LCEC", "LCEP", "ACEP"};
+                                                   "RCSR", "ACEC", "RCEC", "LCEC", "LCEP", "ACEP", "LCID", "ACID", "RCID"};
         return s;
     }
 
@@ -153,6 +158,12 @@
         b.erase(std::unique(b.begin(), b.end()), b.end());
         return a == b;
     }
+    // As multisets: the enable parent and initially disabled lists hold an entry per list entry of a reference, equal ones too.
+    static bool LocSameMulti(LocList a, LocList b) {
+        std::sort(a.begin(), a.end());
+        std::sort(b.begin(), b.end());
+        return a == b;
+    }
     static bool LocHas(const LocList& l, const LocEnt& e) { return std::find(l.begin(), l.end(), e) != l.end(); }
     // Entries of l not in other, in l's order.
     static LocList LocMinus(const LocList& l, const LocList& other) {
@@ -165,11 +176,18 @@
     // What a placed reference holds that the lists are made from.
     struct LocRefFacts {
         uint32_t base = 0, xlcn = 0, xlrl = 0;
-        std::vector<uint32_t> xlrt;
+        std::vector<uint32_t> xlrt;  // as the record holds them; only the last counts
         bool hasPos = false;
         float pos[3] = {0, 0, 0};
+        bool disabled = false;  // record flag 0x800 (Initially Disabled)
+        bool hasXesp = false;
+        uint32_t xespRef = 0, xespFlags = 0;  // the enable parent and its flag byte
+        uint32_t LastXlrt() const { return xlrt.empty() ? 0 : xlrt.back(); }
     };
-    void LocReadRef(const Node& n, LocRefFacts* f) {
+    // conv (when given) turns the file's FormIDs into this plugin's (a master's reference); UINT32_MAX: no owner.
+    void LocReadRef(const Node& n, LocRefFacts* f, const std::function<uint32_t(uint32_t)>* conv = nullptr) {
+        auto cv = [&](uint32_t v) { return conv && v ? (*conv)(v) : v; };
+        f->disabled = (n.flags() & 0x800) != 0;
         Bytes scratch;
         const uint8_t* body;
         size_t size;
@@ -177,11 +195,15 @@
         ParsedBody p = ParseBody(body, size);
         if (p.issue != BodyIssue::None) throw LocFail{"opaque_record", FormKey(n.formId()) + ": the body cannot be split exactly"};
         for (const SubView& s : p.subs) {
-            if (SigIs(s.sig, "NAME") && s.size >= 4) f->base = U32(s.data);
-            else if (SigIs(s.sig, "XLCN") && s.size >= 4) f->xlcn = U32(s.data);
-            else if (SigIs(s.sig, "XLRL") && s.size >= 4) f->xlrl = U32(s.data);
-            else if (SigIs(s.sig, "XLRT") && s.size >= 4) f->xlrt.push_back(U32(s.data));
-            else if (SigIs(s.sig, "DATA") && s.size >= 12) {
+            if (SigIs(s.sig, "NAME") && s.size >= 4) f->base = cv(U32(s.data));
+            else if (SigIs(s.sig, "XLCN") && s.size >= 4) f->xlcn = cv(U32(s.data));
+            else if (SigIs(s.sig, "XLRL") && s.size >= 4) f->xlrl = cv(U32(s.data));
+            else if (SigIs(s.sig, "XLRT") && s.size >= 4) f->xlrt.push_back(cv(U32(s.data)));
+            else if (SigIs(s.sig, "XESP") && s.size >= 8 && !f->hasXesp) {
+                f->hasXesp = true;
+                f->xespRef = cv(U32(s.data));
+                f->xespFlags = s.data[4];
+            } else if (SigIs(s.sig, "DATA") && s.size >= 12) {
                 f->hasPos = true;
                 std::memcpy(f->pos, s.data, 12);
             }
@@ -262,6 +284,7 @@
         uint32_t id = 0;
         Path path;
         bool actor = false, deleted = false;
+        bool fromMaster = false;  // a master's reference the plugin does not hold (listed, never written)
         uint32_t cell = 0;
         LocRefFacts f;
     };
@@ -269,6 +292,7 @@
         std::vector<LocRef> refs;
         std::map<uint32_t, LocCell> cells;
         std::vector<std::pair<uint32_t, Path>> lctns;
+        std::map<uint32_t, size_t> byId;  // reference -> index in refs (filled once the master references are added)
     };
 
     void LocWalk(const Node& g, Path& path, uint32_t world, int gtype, uint32_t cell, LocScan* s) {
@@ -321,6 +345,9 @@
         std::map<std::tuple<uint32_t, int32_t, int32_t>, std::pair<bool, uint32_t>> grid;
         std::map<uint32_t, uint32_t> cellXlcn;  // master cells
         std::map<uint32_t, bool> unique;
+        std::map<uint32_t, std::pair<bool, LocRefFacts>> refFacts;                   // references the plugin does not hold
+        std::map<uint32_t, std::map<std::pair<int32_t, int32_t>, std::vector<size_t>>> persistent;  // world -> grid -> index in persistentRefs
+        std::vector<struct LocRef> persistentRefs;
     };
     LocCache locCache_;
 
@@ -395,6 +422,155 @@
         return u;
     }
 
+
+    // A reference's record as the plugin leaves it, else as the last master holding it (null: none holds it).
+    const LocRefFacts* LocFactsOf(const LocScan& s, uint32_t id) {
+        if (auto it = s.byId.find(id); it != s.byId.end()) return &s.refs[it->second].f;
+        if (auto it = locCache_.refFacts.find(id); it != locCache_.refFacts.end()) return it->second.first ? &it->second.second : nullptr;
+        bool found = false;
+        LocRefFacts f;
+        if (id >> 24 < SelfIndex()) {
+            MasterHit hit;
+            int r = FindInMasters(id, &hit);
+            if (r < 0) LocNeedsData("the reference " + FormKey(id));
+            if (r == 1) {
+                const std::function<uint32_t(uint32_t)> conv = [&](uint32_t v) { return OursFrom(*hit.d, hit.masters, v); };
+                LocReadRef(*hit.d->At(hit.path), &f, &conv);
+                found = true;
+            }
+        }
+        auto& slot = locCache_.refFacts[id];
+        slot = {found, f};
+        return found ? &slot.second : nullptr;
+    }
+
+    // The initially disabled and enable parent lists the entries of the other lists bring: one entry for every entry a
+    // reference has in the persistent, unique actor and reference type lists. A reference with an enable parent (XESP)
+    // gets {ref, parent, flag byte} in the enable parent list; one that is Initially Disabled (0x800) and has no XESP gets
+    // its ID in the initially disabled list.
+    void LocDerive(const LocScan& s, const LocList& pr, const LocList& un, const LocList& sr, LocList* ep, LocList* idl, size_t* dropped) {
+        auto one = [&](uint32_t ref) {
+            const LocRefFacts* f = LocFactsOf(s, ref);
+            if (!f) return;
+            if (f->hasXesp) {
+                if (f->xespRef == UINT32_MAX) ++*dropped;
+                else ep->push_back({ref, f->xespRef, f->xespFlags, 0});
+            } else if (f->disabled) {
+                idl->push_back({ref, 0, 0, 0});
+            }
+        };
+        for (const LocEnt& e : pr) one(e[0]);
+        for (const LocEnt& e : un) one(e[1]);
+        for (const LocEnt& e : sr) one(e[1]);
+    }
+
+    // The placed references (REFR, ACHR) in the persistent and temporary child groups of a cell record of d.
+    static void LocEachCellRef(const Document& d, const Path& cellPath, const std::function<void(const Node&)>& fn) {
+        if (cellPath.empty()) return;
+        const uint32_t local = d.At(cellPath)->formId();
+        Path up(cellPath.begin(), cellPath.end() - 1);
+        const Node& parent = *d.At(up);
+        const size_t k = cellPath.back() + 1;
+        if (k >= parent.children.size()) return;
+        const Node& g = *parent.children[k];
+        if (!g.isGroup || g.groupType() != 6 || g.groupLabel() != local) return;
+        for (const NodePtr& sub : g.children) {
+            if (!sub->isGroup || (sub->groupType() != 8 && sub->groupType() != 9)) continue;
+            for (const NodePtr& r : sub->children)
+                if (!r->isGroup && (SigIs(r->sig(), "REFR") || SigIs(r->sig(), "ACHR"))) fn(*r);
+        }
+    }
+
+    // The references a cell holds after the masters in load order (a later master's copy replaces an earlier one, a
+    // deleted one takes the reference out), from master `from` on. `where` finds the cell record in a master's file.
+    // Fills *out by reference ID (this plugin's FormIDs).
+    void LocMasterRefsOf(uint32_t from, const std::function<bool(Document&, const std::vector<std::string>&, Path*)>& where, std::map<uint32_t, LocRef>* out) {
+        for (uint32_t m = from; m < SelfIndex(); ++m) {
+            Document* d = MasterDocument(m);
+            if (!d) LocNeedsData("a master's cells");
+            const std::vector<std::string> dm = MastersOf(*d);
+            Path cp;
+            if (!where(*d, dm, &cp)) continue;
+            const std::function<uint32_t(uint32_t)> conv = [&](uint32_t v) { return OursFrom(*d, dm, v); };
+            LocEachCellRef(*d, cp, [&](const Node& n) {
+                const uint32_t id = OursFrom(*d, dm, n.formId());
+                if (id == UINT32_MAX) return;
+                if (n.flags() & kFlagDeleted) {
+                    out->erase(id);
+                    return;
+                }
+                LocRef r;
+                r.id = id;
+                r.fromMaster = true;
+                r.actor = SigIs(n.sig(), "ACHR");
+                LocReadRef(n, &r.f, &conv);
+                (*out)[id] = std::move(r);
+            });
+        }
+    }
+
+    // A world's persistent references the masters leave that have a location field, by the grid cell they stand in
+    // (indexes into locCache_.persistentRefs). Read once for the run.
+    const std::map<std::pair<int32_t, int32_t>, std::vector<size_t>>& LocPersistentOf(uint32_t world) {
+        if (auto it = locCache_.persistent.find(world); it != locCache_.persistent.end()) return it->second;
+        std::map<uint32_t, LocRef> state;
+        LocMasterRefsOf(world >> 24, [&](Document& d, const std::vector<std::string>& dm, Path* cp) {
+            const uint32_t local = TheirsOf(d, dm, world);
+            return local != UINT32_MAX && PersistentCellIn(d, local, cp);
+        }, &state);
+        auto& grids = locCache_.persistent[world];
+        for (auto& [id, r] : state) {
+            if ((!r.f.xlcn && !r.f.LastXlrt()) || !r.f.hasPos) continue;
+            grids[{GridAt(r.f.pos[0]), GridAt(r.f.pos[1])}].push_back(locCache_.persistentRefs.size());
+            locCache_.persistentRefs.push_back(r);
+        }
+        return grids;
+    }
+
+    // The Creation Kit lists a master's references too when this plugin gives the master's cell a (new) location L: the
+    // cell's temporary references and, for an exterior cell, the persistent references of its world that lie in the cell.
+    // They join the scan (flagged fromMaster: listed, never written) unless the plugin holds the reference itself.
+    // Only cells whose location the plugin changed count: a cell it overrides with the location it already had adds nothing.
+    void LocAddMasterRefs(LocScan* s, const std::set<uint32_t>& targets) {
+        std::set<uint32_t> held;
+        for (const LocRef& r : s->refs) held.insert(r.id);
+        std::vector<LocRef> extra;
+        for (const auto& [cid, c] : s->cells) {
+            if (c.deleted || c.kind == 2 || !c.xlcn || !targets.count(c.xlcn) || cid >> 24 >= SelfIndex()) continue;
+            if (c.kind == 1 && !c.hasGrid) continue;
+            MasterHit hit;
+            const int fr = FindInMasters(cid, &hit);
+            if (fr < 0) LocNeedsData("the cell " + FormKey(cid));
+            if (fr != 1) continue;
+            uint32_t mx = LocReadCellXlcn(*hit.d->At(hit.path));
+            if (mx) {
+                mx = OursFrom(*hit.d, hit.masters, mx);
+                if (mx == UINT32_MAX) mx = 0;
+            }
+            if (mx == c.xlcn) continue;
+            std::map<uint32_t, LocRef> st;
+            LocMasterRefsOf(cid >> 24, [&](Document& d, const std::vector<std::string>& dm, Path* cp) {
+                const uint32_t local = TheirsOf(d, dm, cid);
+                const auto* f = local == UINT32_MAX ? nullptr : d.Find(local);
+                if (!f || f->empty()) return false;
+                *cp = (*f)[0];
+                return true;
+            }, &st);
+            if (c.kind == 1) {
+                const auto& grids = LocPersistentOf(c.world);
+                if (auto it = grids.find({c.gx, c.gy}); it != grids.end())
+                    for (size_t i : it->second) st[locCache_.persistentRefs[i].id] = locCache_.persistentRefs[i];
+            }
+            for (auto& [id, r] : st) {
+                if (held.count(id) || (!r.f.xlcn && !r.f.LastXlrt())) continue;
+                r.cell = cid;
+                held.insert(id);
+                extra.push_back(r);
+            }
+        }
+        for (LocRef& r : extra) s->refs.push_back(std::move(r));
+    }
+
     // The cell key of a reference's entries: world or cell, grid, and the cell's place in the file (for the order).
     struct LocKey {
         uint32_t wc = 0, grid = kLocNoGrid;
@@ -444,7 +620,7 @@
             const LocRef& r = s.refs[ix];
             if (r.deleted) continue;
             const bool own = r.f.xlcn == L;
-            const bool sr = !r.f.xlrt.empty();
+            const bool sr = r.f.LastXlrt() != 0 && r.f.LastXlrt() != UINT32_MAX;
             if (!own && !sr) continue;
             const uint32_t loc = LocCellLocationOf(s, r);
             const bool inSr = sr && loc == L;
@@ -452,10 +628,10 @@
             const LocKey k = LocKeyOf(s, r);
             if (own) {
                 LocAddUnique(&m.pr, {r.id, k.wc, k.grid, 0});
-                if (r.actor && LocUnique(r.f.base)) LocAddUnique(&m.un, {r.f.base, r.id, loc, 0});
+                if (r.actor && r.f.base != UINT32_MAX && LocUnique(r.f.base)) LocAddUnique(&m.un, {r.f.base, r.id, loc, 0});
             }
             if (inSr) {
-                for (uint32_t t : r.f.xlrt) LocAddUnique(&m.sr, {t, r.id, k.wc, k.grid});
+                LocAddUnique(&m.sr, {r.f.LastXlrt(), r.id, k.wc, k.grid});  // several XLRT: the last one counts
                 m.xlrlRefs.push_back(r.id);
             }
         }
@@ -500,6 +676,7 @@
             if (k == "op" || k == "form" || k == "confirm" || k == "force") continue;
             return Fail("bad_op", "regenerate-locations has no key " + k + " (it takes form, to do one location)");
         }
+        locCache_ = LocCache{};
         LocScan scan;
         {
             Path path;
@@ -516,14 +693,46 @@
             return Fail("bad_op", "form: Owner.esm:XXXXXX");
         }
 
+        // A reference with several XLRT keeps the last one: the Creation Kit reads the field as one value and writes
+        // that back. For one location (form) only the references that are in its lists.
+        size_t xlrtCut = 0;
+        {
+            const uint32_t only = !inRegenerate && targets.size() == 1 && op.Find("form") ? targets[0].first : 0;
+            for (LocRef& r : scan.refs) {
+                if (r.deleted || r.f.xlrt.size() < 2) continue;
+                if (only && r.f.xlcn != only && !(scan.cells.count(r.cell) && LocCellLocationOf(scan, r) == only)) continue;
+                const Node& node = *doc.At(r.path);
+                OwnedBody b;
+                if (!LoadBody(node, &b)) return false;
+                std::vector<size_t> at;
+                for (size_t i = 0; i < b.subs.size(); ++i)
+                    if (SigText(b.subs[i].sig) == "XLRT") at.push_back(i);
+                if (at.size() < 2) continue;
+                for (size_t k = at.size() - 1; k-- > 0;) b.subs.erase(b.subs.begin() + at[k]);
+                Changed(FormKey(r.id), "regenerate-locations", "XLRT", std::to_string(at.size()) + " entries", "1 (the last)");
+                PutRecord(r.path, WithBody(node, b));
+                r.f.xlrt = {r.f.xlrt.back()};
+                ++xlrtCut;
+            }
+        }
+        res.counts["xlrt_cut"] = xlrtCut;
+
         // No location: nothing to rebuild (and the masters are not looked at).
         if (targets.empty()) {
             res.counts["locations"] = 0;
             res.counts["locations_changed"] = 0;
             res.counts["lists_written"] = 0;
             res.counts["xlrl_set"] = 0;
-            if (!inRegenerate) Changed(doc.name(), "unchanged", "location-lists", "", "");
+            if (!inRegenerate && !xlrtCut) Changed(doc.name(), "unchanged", "location-lists", "", "");
             return true;
+        }
+
+        // A master's cell given a location of this plugin: the master's references in it are listed too.
+        {
+            std::set<uint32_t> ids;
+            for (const auto& t : targets) ids.insert(t.first);
+            LocAddMasterRefs(&scan, ids);
+            for (size_t i = 0; i < scan.refs.size(); ++i) scan.byId[scan.refs[i].id] = i;
         }
 
         // The references that can be in a list (an XLCN or an XLRT), in the order of their cells, file order inside a cell.
@@ -557,14 +766,15 @@
                 want["LCUN"] = made.un;
                 want["LCSR"] = made.sr;
                 want["LCEC"] = made.ec;
-                managed = {"LCPR", "ACPR", "RCPR", "LCUN", "ACUN", "RCUN", "LCSR", "ACSR", "RCSR", "ACEC", "RCEC", "LCEC"};
+                LocDerive(scan, made.pr, made.un, made.sr, &want["LCEP"], &want["LCID"], &dropped);
+                managed = {"LCPR", "ACPR", "RCPR", "LCUN", "ACUN", "RCUN", "LCSR", "ACSR", "RCSR", "ACEC", "RCEC", "LCEC", "LCEP", "ACEP", "LCID", "ACID", "RCID"};
             } else {
                 made.xlrlRefs.clear();
                 if (!LocOverrideLists(scan, order, lid, &masterRead, &want, &dropped, &made.xlrlRefs)) {
                     Warn("the location " + FormKey(lid) + " is defined in no master's file (a FormID this plugin takes, or the owner's copy is missing): left untouched");
                     continue;
                 }
-                managed = {"LCPR", "ACPR", "RCPR", "LCUN", "ACUN", "RCUN", "LCSR", "ACSR", "RCSR", "ACEC", "RCEC", "LCEC", "LCEP", "ACEP"};
+                managed = {"LCPR", "ACPR", "RCPR", "LCUN", "ACUN", "RCUN", "LCSR", "ACSR", "RCSR", "ACEC", "RCEC", "LCEC", "LCEP", "ACEP", "LCID", "ACID", "RCID"};
             }
             for (uint32_t r : made.xlrlRefs) xlrlCand[r].push_back(lid);
             regenerated.insert(lid);
@@ -579,7 +789,8 @@
                 const LocList empty;
                 const LocList& w = want.count(sig) ? want[sig] : empty;
                 const LocList& h = have.count(sig) ? have[sig] : empty;
-                if (LocSameSet(w, h) && !badSize.count(sig)) continue;
+                const LocKind kind = LocKindOf(sig);
+                if ((kind == kLocEp || kind == kLocId ? LocSameMulti(w, h) : LocSameSet(w, h)) && !badSize.count(sig)) continue;
                 // Remove what is there, write the new list in the Creation Kit's place for it.
                 for (size_t i = b.subs.size(); i-- > 0;)
                     if (SigText(b.subs[i].sig) == sig) b.subs.erase(b.subs.begin() + i);
@@ -626,7 +837,7 @@
         size_t xlrlSet = 0;
         for (const LocRef& r : scan.refs) {
             auto it = xlrlWanted.find(r.id);
-            if (r.deleted) continue;
+            if (r.deleted || r.fromMaster) continue;
             if (it == xlrlWanted.end()) {
                 // Not in any list now: an XLRL naming a location this run made the lists of goes.
                 if (!r.f.xlrl || !regenerated.count(r.f.xlrl)) continue;
@@ -665,7 +876,7 @@
         res.counts["locations_changed"] = changedLocations;
         res.counts["lists_written"] = changedLists;
         res.counts["xlrl_set"] = xlrlSet;
-        if (!changedLists && !xlrlSet && !inRegenerate) Changed(doc.name(), "unchanged", "location-lists", "", "");
+        if (!changedLists && !xlrlSet && !xlrtCut && !inRegenerate) Changed(doc.name(), "unchanged", "location-lists", "", "");
         return true;
     }
 
@@ -681,7 +892,7 @@
     void LocReadMasterFacts(const LocScan& s, LocMasterRead* m) {
         if (m->ready) return;
         for (const LocRef& r : s.refs) {
-            if (r.id >> 24 >= SelfIndex()) continue;
+            if (r.id >> 24 >= SelfIndex() || r.fromMaster) continue;
             MasterHit hit;
             int fr = FindInMasters(r.id, &hit);
             if (fr < 0) LocNeedsData("the reference " + FormKey(r.id));
@@ -713,8 +924,8 @@
                           std::vector<uint32_t>* xlrlRefs) {
         xlrlRefs->clear();
         const uint32_t owner = L >> 24;
-        LocList basePr, baseUn, baseSr, baseEc, baseEp;  // the defining master's LC lists
-        LocList pr, un, sr, ec, ep;                       // the location as the masters leave it
+        LocList basePr, baseUn, baseSr, baseEc;  // the defining master's LC lists
+        LocList pr, un, sr, ec;                  // the location as the masters leave it
         bool defined = false;
         // A later master's entry replaces the one with the same key (the same entry stays where it is).
         auto putBy = [](LocList* l, const LocEnt& x, const std::function<bool(const LocEnt&, const LocEnt&)>& same) {
@@ -739,18 +950,12 @@
                 baseUn = un = ls["LCUN"];
                 baseSr = sr = ls["LCSR"];
                 baseEc = ec = ls["LCEC"];
-                baseEp = ep = ls["LCEP"];
                 continue;
             }
             for (const LocEnt& x : ls["ACPR"]) putBy(&pr, x, [](const LocEnt& y, const LocEnt& z) { return y[0] == z[0]; });
             for (const LocEnt& x : ls["ACUN"]) putBy(&un, x, [](const LocEnt& y, const LocEnt& z) { return y[1] == z[1]; });
             for (const LocEnt& x : ls["ACSR"]) putBy(&sr, x, [](const LocEnt& y, const LocEnt& z) { return y[0] == z[0] && y[1] == z[1]; });
             for (const LocEnt& x : ls["ACEC"]) LocAddUnique(&ec, x);
-            for (const LocEnt& x : ls["ACEP"]) {
-                bool have = false;
-                for (const LocEnt& y : ep) have = have || y[0] == x[0];
-                if (!have) ep.push_back(x);
-            }
             for (const LocEnt& x : ls["RCPR"]) pr.erase(std::remove_if(pr.begin(), pr.end(), [&](const LocEnt& y) { return y[0] == x[0]; }), pr.end());
             for (const LocEnt& x : ls["RCUN"]) un.erase(std::remove_if(un.begin(), un.end(), [&](const LocEnt& y) { return y[0] == x[0]; }), un.end());
             for (const LocEnt& x : ls["RCSR"]) sr.erase(std::remove_if(sr.begin(), sr.end(), [&](const LocEnt& y) { return y[1] == x[0]; }), sr.end());
@@ -764,6 +969,7 @@
         {
             std::set<uint32_t> gone;
             for (const LocRef& r : s.refs) {
+                if (r.fromMaster) continue;
                 auto it = mr->refs.find(r.id);
                 if (it == mr->refs.end()) continue;
                 const bool wasHere = !it->second.deleted && it->second.xlcn == L;
@@ -808,16 +1014,8 @@
         (*want)["ACUN"] = LocMinus(un, baseUn);
         (*want)["ACSR"] = LocMinus(sr, baseSr);
         (*want)["ACEC"] = LocMinus(ec, baseEc);
-        {
-            // Enable parents come through for the references that belong to the location through a later master;
-            // those the defining master's lists already hold are not repeated.
-            LocList inBase;
-            for (const LocEnt& x : basePr) inBase.push_back({x[0], 0, 0, 0});
-            for (const LocEnt& x : baseUn) inBase.push_back({x[1], 0, 0, 0});
-            for (const LocEnt& x : baseSr) inBase.push_back({x[1], 0, 0, 0});
-            for (const LocEnt& x : LocMinus(ep, baseEp))
-                if (!LocHas(inBase, {x[0], 0, 0, 0})) (*want)["ACEP"].push_back(x);
-        }
+        // Enable parents and initially disabled references: one entry per entry the added lists give a reference.
+        LocDerive(s, (*want)["ACPR"], (*want)["ACUN"], (*want)["ACSR"], &(*want)["ACEP"], &(*want)["ACID"], dropped);
         // What the final lists still name, by the key an RCxx entry removes by: the reference (RCPR, RCSR), the NPC (RCUN).
         std::set<uint32_t> prRefs, unNpcs, srRefs;
         for (const LocEnt& y : pr) prRefs.insert(y[0]);
