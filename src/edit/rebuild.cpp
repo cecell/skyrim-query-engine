@@ -277,6 +277,11 @@ struct Rebuilder::Impl {
                          ": build the database again with this version's skqe build-db";
                 return false;
             }
+            if (one("SELECT 1 FROM sqlite_master WHERE type='index' AND name='forms_key'").empty()) {
+                *error = "the database has no index forms_key (dropped with skqe db drop?); rebuild needs it: skqe db add idx_forms_key --db " +
+                         Narrow(path);
+                return false;
+            }
         }
         nodes.st = db.Prepare(
             "SELECT depth, kind, sig, a, b, c, d, layout_id, form_key, dup_no, field_count, deflate_hdr, extras, tail, raw_body "

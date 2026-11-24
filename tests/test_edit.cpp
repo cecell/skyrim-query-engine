@@ -7092,6 +7092,19 @@ void TestSyncThenRebuild(const std::wstring& patterns) {
             if (out != original) printf("sync then rebuild: %s differs (%zu vs %zu bytes) %s\n", name, out.size(), original.size(), err.c_str());
             CHECK(out == original);
         }
+        // C.esp holds a form twice, with child rows (keywords) in both copies: the rebuilt bytes above equal the original.
+        // Without the index forms_key (db drop) the rebuilder refuses, naming the way back.
+        const std::filesystem::path noIdx = fx.dir / "no_forms_key.db";
+        std::error_code ec;
+        std::filesystem::copy_file(synced, noIdx, std::filesystem::copy_options::overwrite_existing, ec);
+        sqlite3* d = nullptr;
+        CHECK(sqlite3_open(noIdx.string().c_str(), &d) == SQLITE_OK);
+        CHECK(sqlite3_exec(d, "DROP INDEX forms_key", nullptr, nullptr, nullptr) == SQLITE_OK);
+        sqlite3_close(d);
+        skqe::edit::Rebuilder rb2;
+        std::string err2;
+        CHECK(!rb2.Open(noIdx.wstring(), fx.patterns, &err2));
+        CHECK(err2.find("no index forms_key") != std::string::npos && err2.find("skqe db add idx_forms_key") != std::string::npos);
     });
     g_passed += synctest::passed;
     g_failed += synctest::failed;

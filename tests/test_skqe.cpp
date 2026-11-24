@@ -1303,11 +1303,16 @@ void TestEarlyDb(const std::wstring& patterns) {
     const std::wstring root = FixtureDir() + L"early\\";
     RemoveFixture(root);
     const std::wstring data = root + L"Data\\";
-    auto weapon = [](uint32_t id, const char* edid, const char* full, uint32_t flags = 0) {
+    auto weapon = [](uint32_t id, const char* edid, const char* full, uint32_t flags = 0, std::vector<uint32_t> kw = {}) {
         Bytes d;
         d.u32(25).f32(9.0f).u16(7);
         Bytes body = Sub("EDID", Zstring(edid));
         if (full) body.add(Sub("FULL", Zstring(full)));
+        if (!kw.empty()) {
+            Bytes k;
+            for (uint32_t v : kw) k.u32(v);
+            body.add(Sub("KSIZ", Bytes().u32(static_cast<uint32_t>(kw.size())))).add(Sub("KWDA", k));
+        }
         return Rec("WEAP", id, body.add(Sub("DATA", d)), flags);
     };
     auto plugin = [](const Bytes& header, const Bytes& recs) {
@@ -1322,7 +1327,7 @@ void TestEarlyDb(const std::wstring& patterns) {
     b.add(weapon(0x000800, "SwordA", "Better Iron")).add(weapon(0x01000800, "DaggerB", "Dagger"));
     WriteFile(data + L"B.esp", plugin(Header({"A.esm"}), b));
     Bytes c;  // overrides A's axe: the winner (twice: a form occurring twice in one plugin, the later record wins)
-    c.add(weapon(0x000801, "AxeA", "Axe of C")).add(weapon(0x000801, "AxeA", "Axe of C again"));
+    c.add(weapon(0x000801, "AxeA", "Axe of C", 0, {0x0A01, 0x0A02})).add(weapon(0x000801, "AxeA", "Axe of C again", 0, {0x0B01, 0x0B02, 0x0B03}));
     WriteFile(data + L"C.esp", plugin(Header({"A.esm"}), c));
     WriteFile(root + L"plugins.txt", "*A.esm\r\n*B.esp\r\n*C.esp\r\n");
 
@@ -1390,6 +1395,28 @@ void TestEarlyDb(const std::wstring& patterns) {
           "Axe of C;Axe of C again");
     CHECK(Query(f, "SELECT t.\"full\" FROM t_weap t JOIN forms f ON f.id = t.id WHERE f.edid = 'AxeA' AND f.is_winner") ==
           "Axe of C again");
+    // Child rows of the two copies: each sits under its own form_id; ordered by (form_id, idx) the first copy's rows come
+    // first, then the second's (file order); the early build holds no child rows, the full and the early-then-full builds agree.
+    const std::string cCopies =
+        "FROM forms f WHERE f.edid = 'AxeA' AND f.plugin_no = (SELECT plugin_no FROM plugins WHERE name = 'C.esp')";
+    CHECK(Query(f, "SELECT group_concat(n, ';') FROM (SELECT (SELECT count(*) FROM t_weap_kwda k WHERE k.form_id = f.id) AS n " +
+                       cCopies + " ORDER BY f.id)") == "2;3");
+    CHECK(Query(f, "SELECT group_concat(g, ';') FROM (SELECT (SELECT group_concat(k.idx, ',') FROM t_weap_kwda k WHERE k.form_id = f.id) "
+                   "AS g " + cCopies + " ORDER BY f.id)") == "0,1;0,1,2");
+    CHECK(Query(f, "SELECT count(*) FROM t_weap_kwda k JOIN forms f ON f.id = k.form_id WHERE f.edid = 'AxeA' AND f.plugin_no = "
+                   "(SELECT plugin_no FROM plugins WHERE name = 'C.esp')") == "5");
+    CHECK(Query(f, "SELECT group_concat(g, ';') FROM (SELECT (f.id - (SELECT min(id) FROM forms WHERE edid = 'AxeA' AND plugin_no = f.plugin_no)) || ':' || k.idx AS g "
+                   "FROM t_weap_kwda k JOIN forms f ON f.id = k.form_id WHERE f.edid = 'AxeA' AND f.plugin_no = "
+                   "(SELECT plugin_no FROM plugins WHERE name = 'C.esp') ORDER BY k.form_id, k.idx)") == "0:0;0:1;1:0;1:1;1:2");
+    CHECK(Query(f, "SELECT count(*) FROM t_weap_kwda k LEFT JOIN forms f ON f.id = k.form_id WHERE f.id IS NULL") == "0");
+    CHECK(Query(e, "SELECT count(*) FROM t_weap_kwda") == "0");
+    // The keyword column (the first column after form_id, idx): the copies' values agree between the builds.
+    const std::string kwCol = Query(f, "SELECT name FROM pragma_table_info('t_weap_kwda') WHERE cid = 2");
+    CHECK(!kwCol.empty());
+    const std::string kwDump = "SELECT group_concat(g, ';') FROM (SELECT k.form_id || ':' || k.idx || ':' || k.\"" + kwCol +
+                               "\" AS g FROM t_weap_kwda k ORDER BY k.form_id, k.idx)";
+    CHECK(Query(f, kwDump).find(";") != std::string::npos);
+    CHECK(Query(both, kwDump) == Query(f, kwDump));
     CHECK(Query(f, "SELECT data_table FROM st_tables WHERE table_name = 'weap'") == "t_weap");
     CHECK(Query(f, "SELECT data_table FROM st_tables WHERE table_name = 'form_refs'") == "t_form_refs");
     CHECK(Query(f, "SELECT count(*) FROM form_refs") == Query(f, "SELECT count(*) FROM t_form_refs"));
@@ -1815,6 +1842,7 @@ int wmain(int argc, wchar_t** argv) {
     synctest::RunSequence(patterns, {}, "default");
     if (trace) fprintf(stderr, "test: %s\n", "synctest::RunSequence");
     synctest::RunSequence(patterns, {"rebuild", "itm", "idx_ref_base", "idx_persistent_type"}, "all");
+    synctest::RunAddModule(patterns);
     watchtest::Run(patterns);  // the database watcher (same counters)
     g_passed += synctest::passed;
     g_failed += synctest::failed;
