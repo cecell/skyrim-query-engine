@@ -666,12 +666,14 @@ a question with a line naming it: `cell_crossing 1`. Files: `edit_history.jsonl`
 `edit_settings.json` (kept answers) in `%LOCALAPPDATA%\skqe\dbq` (`SKQE_DBQ_STATE` overrides). Exit code 0: saved
 or quit; anything else is an error, on stderr.
 
-## ESLification plan and verify: `eslify`
+## ESLification plan, verify and run: `eslify`
 
 ```
-skqeedit eslify plan   --data <Data> --plugin X.esp [--load-order plugins.txt] [--all-plugins] --out-plan <dir> [--overwrite]
+skqeedit eslify plan   --data <Data> --plugin X.esp [--load-order plugins.txt] [--all-plugins] [--overlay <folder>] --out-plan <dir> [--overwrite]
 skqeedit eslify verify <plan dir> --compacted <folder>
 skqeedit eslify plan-check <plan dir>
+skqeedit eslify run    --data <Data> --plugin X.esp --out <folder> [--load-order plugins.txt] [--all-plugins] [--dry-run] [--pex <exe>] [--no-scripts]
+skqeedit eslify run    <plan dir> --out <folder> [--all-plugins] [--dry-run] [--pex <exe>] [--no-scripts]
 ```
 
 `plan` is read only on Data (it refuses to write into a game Data folder). It decides whether the plugin can be
@@ -693,8 +695,14 @@ and `known_lookalikes` (both empty), an `outside_files` placeholder with only th
 files the map implies) and the map as `X.esp.json`, `X.esp.csv` and `X.esp_FormIDMap.txt`. Exit 0 eligible, 2 with the STOP
 reasons (plan.json is still written, `eligible: false`).
 
+`--overlay <folder>` (the out folder of earlier `eslify run`s): a plugin that is in the overlay folder is read from there
+instead of Data, the target and the dependents alike; the dependents are the plugins named in either folder. Each stamp
+in plan.json records the `path` it read, `overlay` records the folder, and plan-check, verify and run read the plugins
+from those paths (a plan without `path` reads Data). The listing that plan-check compares covers the overlay folder's
+plugins too, so a plugin added to either folder since the plan is noticed.
+
 `plan-check` says whether the plan still describes Data (what `eslify run`, phase 3, calls first): every stamped
-plugin, the listing of Data's plugins (name, size, time: a plugin added since may name the target as a master),
+plugin, the listing of Data's plugins (and of the overlay folder's: name, size, time; a plugin added since may name the target as a master),
 plugins.txt, patterns.json, the exe and the plan's own map files must be as planned; exit 0 yes, 2 with what changed.
 
 `verify` runs plan-check, then compares a folder of compacted plugins (made with `compact-light --esl --dependents
@@ -713,6 +721,47 @@ that needs no change or is an anomalous patch must be byte-identical when it is 
 that the plan does not name fails; a missing active dependent fails, a missing inactive one warns; a Strings file in
 the folder must be Data's. Localized plugins are compared without their text (the tables are compared as files).
 Writes `<plan dir>\verify.txt`; exit 0 passed, 2 failed.
+
+### `eslify run`
+
+Compacts one plugin into an out folder, which is a mod of its own (a mod manager deploys it into Data):
+
+```
+<out>\X.esp                          the target (ESL flag set, unless it is an .esl file) and every dependent that needed an update
+<out>\ESLification\X.esp_FormIDMap.txt   the catalog map (the old route's text format)
+<out>\ESLification\X.esp.json, .csv      the map document: the numbering, the file before and after, each updated dependent
+<out>\ESLification\projects\X.esp_<yyyymmdd_hhmmss>[_dry-run]\
+        plan.json, plan.sha256, data_listing.txt, the plan's map files, verify.txt, run.txt (the console text),
+        out_manifest.json, would_write.txt (dry run), backup\ (every file of <out> the run replaced, at its path)
+```
+
+`--out` is required: a folder that does not exist (it is made), an empty folder, or a folder that has an `ESLification\`
+folder; any other folder is refused (`--out is required: an empty folder, or a folder holding existing eslification
+projects (it has an ESLification\ folder)`). An out folder inside Data, or Data itself, is refused, and every file is
+written through the save guard: Data is never written.
+
+With `--data` and `--plugin` the plan is made first (as `eslify plan`, with the out folder as `--overlay`: an earlier
+run's output wins over Data's copy, so a dependent of two compacted plugins, compacted one after the other, ends with
+both renumberings). With a plan dir, that plan is checked first (plan-check, and it must have been made for this out
+folder: `eslify run --dry-run`, or `eslify plan --overlay <out>`); a stale plan, or one made for another folder, is refused
+with nothing written. A plan that is not eligible: exit 2, the plan stays in the project folder, nothing else is written.
+
+The run: the target and every dependent the plan marks `update` (active or not) are renumbered into
+`<project>\staging` (apply-map of the plan's map); a dependent marked `anomalous` is not touched and goes into the
+injection report (`run.txt` and `out_manifest.json`: plugin, code, the records it injects); one marked `no_change` is
+not written. The staged plugins are verified as `eslify verify` does; a failure removes staging, exits 2 and leaves
+the out folder as it was (the project folder keeps plan.json, verify.txt and run.txt). The outside files (scripts,
+configs, FaceGen, voice, SEQ) are then staged by their own pass (none in a build without it). Only then does anything
+move into the out folder: a file it replaces first goes to `<project>\backup\<relative path>`, every written file is
+read back and compared with the staged bytes by SHA-256 (a mismatch undoes the move), then `out_manifest.json` lists
+each file: path relative to the out folder, `kind` (plugin, map, script, config, facegen, voice, seq), `source`
+(`out`, `loose`, `archive:<name>`, `generated`), `sha256` and, for a file that replaced one, `replaced_sha256`.
+Undoing a run is putting its backup folder back over the out folder and deleting the manifest's other files.
+
+`--dry-run` makes the plan and the inventory of everything a real run would write: `would_write.txt`, and plan.json's
+`outside_files`; nothing is written outside the project folder. `eslify run <that folder> --out <out>` then makes the
+real run from it. `--all-plugins` (archives of inactive plugins count too), `--pex <exe>` and `--no-scripts` belong to the
+outside-files pass. Exit 0 done, 2 refused or failed.
 
 The catalog map text (`<Data>\ESLification\X.esp_FormIDMap.txt`: `!KEY=value` header lines, rows `OLD|NEW`) is read by
 `apply-map --map` like a JSON or CSV map document; merge, version and rename maps are read, not applied. A line that
