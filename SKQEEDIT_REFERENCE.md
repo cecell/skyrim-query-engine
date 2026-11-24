@@ -337,8 +337,8 @@ Then the patch is ESL-flagged when it qualifies (it holds overrides only; `--esl
 The road path list (NVPP) is copied as it was, never recomputed (the Creation Kit takes the navmesh out of the paths and rebuilds the road markers): when the dropped navmesh
 is on a path (or is a road marker) the result says how many (`nvpp_paths_naming_navmesh`, `nvpp_road_markers_naming_navmesh`) and warns.
 A plugin that is in `--load-order` but not in the data folder (the document, when it is a file being edited elsewhere) cuts the load order there: the plugins after it are not read
-by the finalize, and it is not reported as missing. A plugin's name in a master list or a report is the one the load order spells (the name in the file system only when the
-load order's has no capital letter).
+by the finalize, and it is not reported as missing. A plugin's name in a master list or a report is the one Skyrim.ccc and plugins.txt spell (the loader gives the file system's spelling, and a Creation Club file can be in lower case on disk while
+Skyrim.ccc has it in mixed case: `ccEEJSSE001-Hstead.esm`); a name neither lists keeps its own spelling when it has a capital letter, else the file system's.
 
 **Differences from the Creation Kit, on purpose**: the Creation Kit's own drop leaves a door's XNDP naming the dropped navmesh when that door was not in the winner's door-link table; here every such XNDP is taken off or relinked (`doors_xndp_cleared`). The Creation Kit never moves teleport markers; the door-marker fix is an addition (`--door-markers report` turns it off).
 
