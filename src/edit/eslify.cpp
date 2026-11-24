@@ -198,13 +198,26 @@ bool ReadTes4Masters(const std::wstring& path, std::vector<std::string>* masters
         return false;
     }
     masters->clear();
+    uint32_t big = 0;  // an XXXX subrecord gives the next subrecord's size (an ONAM list past 65535 bytes)
+    bool haveBig = false;
     for (size_t q = 0; q + 6 <= body.size();) {
-        const size_t len = static_cast<uint16_t>(body[q + 4] | (body[q + 5] << 8));
+        size_t len = static_cast<uint16_t>(body[q + 4] | (body[q + 5] << 8));
         const bool mast = memcmp(&body[q], "MAST", 4) == 0;
+        const bool xxxx = memcmp(&body[q], "XXXX", 4) == 0;
         q += 6;
+        if (haveBig) {
+            len = big;
+            haveBig = false;
+        }
         if (q + len > body.size()) {
             *error = "a subrecord of the TES4 header runs past its end";
             return false;
+        }
+        if (xxxx && len == 4) {
+            memcpy(&big, &body[q], 4);
+            haveBig = true;
+            q += len;
+            continue;
         }
         if (mast) {
             size_t n = 0;

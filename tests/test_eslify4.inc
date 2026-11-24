@@ -795,7 +795,41 @@ void TestEslifyRunEslTarget() {
     std::filesystem::remove_all(temp, ec);
 }
 
+// The masters of a TES4 header whose ONAM list is past 65535 bytes (stored after an XXXX size subrecord), as a big patch has.
+void TestEslifyHeaderMastersXxxx() {
+    Bytes hedr = F32Bytes(1.71f);
+    U32(&hedr, 1);
+    U32(&hedr, 0x800);
+    Bytes onam(70000, 0);
+    Bytes big;
+    U32(&big, static_cast<uint32_t>(onam.size()));
+    Bytes onamSub = {'O', 'N', 'A', 'M', 0, 0};  // size 0: the XXXX before it holds the real size
+    onamSub.insert(onamSub.end(), onam.begin(), onam.end());
+    Bytes intv;
+    U32(&intv, 1);
+    const Bytes body = Join({Sub("HEDR", hedr), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0)), Sub("MAST", Str("Update.esm")),
+                             Sub("DATA", Bytes(8, 0)), Sub("XXXX", big), onamSub, Sub("INTV", intv)});
+    Bytes file = {'T', 'E', 'S', '4'};
+    U32(&file, static_cast<uint32_t>(body.size()));
+    U32(&file, 1);
+    U32(&file, 0);
+    U32(&file, 0);
+    U32(&file, 44);
+    file = Join({file, body});
+    const auto path = TestTemp() / L"xxxx_header.esm";
+    WriteBytes(path, file);
+    std::vector<std::string> ms;
+    std::string why;
+    CHECK(skqe::edit::ReadTes4Masters(path.wstring(), &ms, &why));
+    CHECK(ms == (std::vector<std::string>{"Skyrim.esm", "Update.esm"}));
+    // negative: the ONAM cut short is still refused.
+    file.resize(file.size() - 5000);
+    WriteBytes(path, file);
+    CHECK(!skqe::edit::ReadTes4Masters(path.wstring(), &ms, &why) && !why.empty());
+}
+
 void RunEslify4Tests() {
+    TestEslifyHeaderMastersXxxx();
     TestEslifyRunOutRules();
     TestEslifyRunPlugins();
     TestEslifyRunNotEligible();
