@@ -29,6 +29,33 @@
 #include "pattern_value.h"
 
 namespace skqe {
+
+// Vortex's own bookkeeping, not game files: deployment manifests (one per mod
+// type, plus leftover temp copies) and the folder markers.
+bool IsVortexBookkeeping(const std::wstring& name) {
+    std::wstring n = name;
+    for (auto& c : n)
+        if (c >= L'A' && c <= L'Z') c = static_cast<wchar_t>(c - L'A' + L'a');
+    if (n == L"__folder_managed_by_vortex") return true;
+    static const std::wstring kPrefix = L"vortex.deployment";
+    if (n.compare(0, kPrefix.size(), kPrefix) != 0) return false;
+    const std::wstring rest = n.substr(kPrefix.size());
+    auto endsWith = [&](const wchar_t* suffix) {
+        const std::wstring t = suffix;
+        return rest.size() >= t.size() && rest.compare(rest.size() - t.size(), t.size(), t) == 0;
+    };
+    if (rest == L".json") return true;
+    if (rest.size() > 6 && rest[0] == L'.' && endsWith(L".json")) return true;  // vortex.deployment.<type>.json
+    if (endsWith(L".tmp")) {  // vortex.deployment*.json.<random>.tmp
+        const size_t pos = rest.rfind(L".json.");
+        if (pos == std::wstring::npos) return false;
+        const size_t from = pos + 6, to = rest.size() - 4;  // the random part between ".json." and ".tmp"
+        if (from >= to) return false;
+        return rest.find(L'.', from) >= to;
+    }
+    return false;
+}
+
 namespace {
 
 constexpr int kAssetSchemaVersion = 6;  // 5: skqe_version; 6: files.file_ref, write_time, meta load_order_option
@@ -178,6 +205,7 @@ struct Root {
     int64_t priority = 0;
     bool hasPriority = false;
     int64_t fileCount = 0, totalSize = 0, maxMtime = 0;
+    int64_t skippedFiles = 0, skippedSize = 0;  // Vortex bookkeeping, not stored
     uint32_t volume = 0;
     std::string walkError;
 };
@@ -197,6 +225,7 @@ struct Loose {
 // Per-root totals one walk thread gathered.
 struct RootTally {
     int64_t files = 0, size = 0, maxMtime = 0;
+    int64_t skippedFiles = 0, skippedSize = 0;
 };
 
 // One folder of a root, from its directory listing (FileIdBothDirectoryInfo):
@@ -224,6 +253,9 @@ bool WalkDir(Root* root, int rootIndex, const std::wstring& rel, std::vector<uin
                 if (e->FileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
                     if (e->FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) ++*reparse;
                     else dirs->push_back(rel + name + L"\\");
+                } else if (IsVortexBookkeeping(name)) {
+                    ++tally->skippedFiles;
+                    tally->skippedSize += e->EndOfFile.QuadPart;
                 } else {
                     Loose f;
                     f.path = assets::NormalizePath(Utf8(rel + name));
@@ -304,6 +336,8 @@ void WalkRoots(std::vector<Root>* roots, int threads, std::vector<std::vector<Lo
             root.fileCount += tallies[t][r].files;
             root.totalSize += tallies[t][r].size;
             root.maxMtime = std::max(root.maxMtime, tallies[t][r].maxMtime);
+            root.skippedFiles += tallies[t][r].skippedFiles;
+            root.skippedSize += tallies[t][r].skippedSize;
         }
         auto& out = (*walked)[r];
         out.reserve(total);
@@ -1403,6 +1437,14 @@ int ScanInputs(const AssetOptions& opt, const Log& say, Scan* s, std::string* er
         for (const auto& w : walked) total += static_cast<int64_t>(w.size());
         say("walked %zu roots: %lld files%s", roots.size(), static_cast<long long>(total),
             reparse ? (", " + std::to_string(reparse.load()) + " linked folders not followed").c_str() : "");
+        int64_t skipped = 0, skippedSize = 0;
+        for (const auto& r : roots) {
+            skipped += r.skippedFiles;
+            skippedSize += r.skippedSize;
+        }
+        if (skipped)
+            say("skipped vortex bookkeeping: %lld files (%.1f MB)", static_cast<long long>(skipped),
+                static_cast<double>(skippedSize) / 1048576.0);
         if (!roots[0].walkError.empty()) {
             *error = "cannot read the Data folder";
             return 1;

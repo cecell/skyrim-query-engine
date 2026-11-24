@@ -14,6 +14,7 @@ Draft for the next release (version number not set yet). Field types corrected a
 
 ## Changed
 
+- **build-assets and db sync skip Vortex bookkeeping:** `vortex.deployment.json`, `vortex.deployment.<type>.json`, their `.json.<random>.tmp` leftovers and the `__folder_managed_by_vortex` folder markers (any depth, any root) are not game files and are no longer indexed. The build prints and logs how many it skipped and their size; `db sync` removes them from an older database.
 - **Field types corrected:** many fields now have their right size and signedness (for example enums that are signed 32-bit, values that read as large numbers before and now read as -1), padding is shown as bytes, repeating fields are child tables, and value and flag lists have better names and cover more fields. Decoded values change accordingly.
 - **Booleans keep their number:** a boolean byte that holds something other than 0 or 1 now shows that number instead of `true`, so two copies that differ there no longer compare equal.
 - **VMAD names:** script and property status and property types use the names the Creation Kit shows (`Added locally`, `Inherited from parent`, `Object[]` ...). skqeedit still accepts the old names as input.

@@ -15,6 +15,11 @@
 
 namespace skqe {
 
+// True for Vortex's own bookkeeping files, which the asset walk skips (case-
+// insensitive, bare file name): vortex.deployment.json, vortex.deployment.<x>.json,
+// vortex.deployment*.json.<random>.tmp and __folder_managed_by_vortex.
+bool IsVortexBookkeeping(const std::wstring& name);
+
 struct AssetOptions {
     std::wstring out;            // the .db to write (replaced when the build succeeds)
     std::wstring data;           // the game's Data folder (always scanned)

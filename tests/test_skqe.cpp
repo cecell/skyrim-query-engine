@@ -1283,6 +1283,7 @@ void TestSyncMo2(const std::wstring& patterns) {
 // plugins): plain, compressed and nested-group plugins, a strings file and a
 // zlib stream.
 #include "test_dbq_textures.inc"
+#include "test_vortex_skip.inc"
 
 // skqe_tests --make-tiny <dir> [patterns.json]: a tiny, made-up but self-consistent
 // load order (two plugins, loose files and a BSA) and the two databases built from it,
@@ -2099,6 +2100,11 @@ int wmain(int argc, wchar_t** argv) {
         printf("%d passed, %d failed\n", g_passed, g_failed);
         return g_failed ? 1 : 0;
     }
+    if (const char* only = getenv("SKQE_TEST_ONLY"); only && std::string(only) == "vortexskip") {
+        vortexskip::Run();
+        printf("%d passed, %d failed\n", g_passed, g_failed);
+        return g_failed ? 1 : 0;
+    }
     // SKQE_TEST_ONLY=mo2: just the MO2 database tests.
     if (const char* only = getenv("SKQE_TEST_ONLY"); only && std::string(only) == "mo2") {
         TestBuildDbMo2(patterns);
@@ -2140,6 +2146,8 @@ int wmain(int argc, wchar_t** argv) {
     dbqfields::Run();
     if (trace) fprintf(stderr, "test: %s\n", "dbqtex::Run");
     dbqtex::Run();
+    if (trace) fprintf(stderr, "test: %s\n", "vortexskip::Run");
+    vortexskip::Run();
     // db sync: every step equal to a fresh build, with the default extras, and with every module and extra.
     if (trace) fprintf(stderr, "test: %s\n", "synctest::RunSequence");
     synctest::RunSequence(patterns, {}, "default");
