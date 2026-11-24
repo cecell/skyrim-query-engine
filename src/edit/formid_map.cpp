@@ -235,6 +235,7 @@ bool ReadJson(const std::string& text, MapDocument* out, std::string* error) {
         r.type = Str(item, "type");
         r.editorId = EditorIdText(Str(item, "editor_id"));
         r.how = Str(item, "how");
+        r.hash = Str(item, "hash");
         out->rows.push_back(std::move(r));
     }
     if (const Value* deps = v.Find("dependents"); deps && deps->kind() == Value::Kind::List) {
@@ -495,6 +496,7 @@ bool WriteMapDocument(const std::wstring& path, const MapDocument& doc, std::str
         rv.Set("type", Value::Str(r.type));
         rv.Set("editor_id", Value::Str(r.editorId));
         rv.Set("how", Value::Str(r.how));
+        if (!r.hash.empty()) rv.Set("hash", Value::Str(r.hash));
         rows.Items().push_back(std::move(rv));
     }
     v.Set("map", std::move(rows));

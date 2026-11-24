@@ -29,6 +29,7 @@ struct MapRow {
     uint32_t newId = 0;
     bool placed = true;      // false: "not placed" (the renumbering's new ID for it is unknown)
     std::string type, editorId, how;
+    std::string hash;        // optional: an 8-digit hex identity hash of the record at its new ID (for a record with no editor ID; see RecordIdentityHash)
 };
 
 struct MiniRow {

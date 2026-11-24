@@ -15,6 +15,7 @@
 #include "edit/formid_map.h"
 #include "pattern_engine.h"
 #include "pattern_value.h"
+#include "plugin.h"
 
 namespace skqe::edit {
 
@@ -176,6 +177,11 @@ CatalogFit CheckCatalogMap(const CatalogMap& m, const std::wstring& data, const 
 // renumbering, else the text map with the types of the compacted plugin's records and a row for every own record that did not move (so
 // a patch's override of an unchanged record is not read as an injection). *source says which.
 bool CatalogDocument(const CatalogMap& m, const CatalogFit& fit, MapDocument* doc, std::string* source, std::string* error);
+
+// An 8-digit hex hash of what identifies a record that has no editor ID, as the plugin holds it now: for a placed reference (REFR, ACHR, ...)
+// its base object (NAME) and position (DATA), for a navmesh the start of its NVNM (version, parent worldspace and cell), for any other type
+// the sequence of its subrecord signatures and sizes. `eslify run` stores it in the map document; the catalog check compares it.
+std::string RecordIdentityHash(const Plugin& plugin, const Record& record);
 
 // SHA-256 of a file (upper-case hex).
 bool FileSha256(const std::wstring& path, std::string* out);

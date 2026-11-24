@@ -53,6 +53,33 @@ std::vector<CatalogMap> ListCatalogMaps(const std::wstring& data, const std::wst
     return list;
 }
 
+std::string RecordIdentityHash(const Plugin& plugin, const Record& record) {
+    std::vector<Plugin::RawSub> subs;
+    if (!plugin.RawSubrecords(record, &subs)) return std::string();
+    uint32_t crc = 0xFFFFFFFFu;
+    auto feed = [&](const void* p, size_t n) { crc = Crc32Update(crc, static_cast<const uint8_t*>(p), n); };
+    feed(record.type.data(), record.type.size());
+    const std::string& t = record.type;
+    const bool placed = t == "REFR" || t == "ACHR" || t == "ACRE" || t == "PGRE" || t == "PMIS" || t == "PHZD" || t == "PARW" || t == "PBAR" || t == "PBEA" ||
+                        t == "PCON" || t == "PFLA";
+    for (const auto& s : subs) {
+        if (placed) {
+            if (s.sig != "NAME" && s.sig != "DATA") continue;
+            feed(s.sig.data(), s.sig.size());
+            feed(s.bytes.data(), s.bytes.size());
+        } else if (t == "NAVM") {
+            if (s.sig != "NVNM") continue;
+            feed(s.sig.data(), s.sig.size());
+            feed(s.bytes.data(), std::min<size_t>(s.bytes.size(), 16));
+        } else {
+            const uint32_t n = static_cast<uint32_t>(s.bytes.size());
+            feed(s.sig.data(), s.sig.size());
+            feed(&n, sizeof n);
+        }
+    }
+    return Hex8(~crc);
+}
+
 namespace {
 
 // One copy of the plugin against the map, by IDs.
@@ -111,20 +138,29 @@ CatalogFit CheckCopy(const CatalogMap& m, const std::wstring& path, const Patter
 // type and EDID the map document lists.
 void CheckIdentity(const CatalogMap& m, const std::wstring& path, const PatternCatalog& catalog, CatalogFit* fit) {
     if (m.jsonPath.empty() || fit->state != CatalogFit::Fits) return;
+    // Whatever cannot be read leaves the state as "not checked", never a silent Fits.
+    auto cannot = [&](const std::string& what) {
+        fit->state = CatalogFit::Unreadable;
+        fit->reason = "identity not checked: " + what;
+        fit->note.clear();
+    };
     MapDocument j;
     std::string err;
-    if (!ReadMapDocument(m.jsonPath, &j, &err) || !j.compacted.known) return;
+    if (!ReadMapDocument(m.jsonPath, &j, &err)) return cannot("the map document " + Narrow(m.jsonPath) + " cannot be read (" + err + ")");
+    if (!j.compacted.known) {
+        fit->note = "identity not checked: the map document records no identity of the compacted file";
+        return;
+    }
     FileIdentity now;
-    if (!IdentityOf(path, &now)) return;
+    if (!IdentityOf(path, &now)) return cannot("the plugin " + Narrow(path) + " cannot be read to compare it with the map document");
     if (now.size == j.compacted.size && now.crc32 == j.compacted.crc32) return;
     auto pl = Plugin::Open(LongPathOf(std::filesystem::path(path)).wstring(), catalog, &err);
-    if (!pl) return;
+    if (!pl) return cannot("the plugin cannot be read (" + err + ")");
     const uint32_t self = static_cast<uint32_t>(pl->masters().size());
-    size_t checked = 0;
+    size_t strong = 0, weak = 0;  // rows compared by editor ID / content hash, and by type alone
     std::string firstBad;
     for (const auto& r : j.rows) {
-        if (!r.placed || r.newId == r.oldId || (r.type.empty() && r.editorId.empty())) continue;
-        ++checked;
+        if (!r.placed || r.newId == r.oldId || (r.type.empty() && r.editorId.empty() && r.hash.empty())) continue;
         const Record* rec = pl->Find((self << 24) | (r.newId & 0xFFFFFF));
         std::string edid;
         if (rec) {
@@ -137,16 +173,23 @@ void CheckIdentity(const CatalogMap& m, const std::wstring& path, const PatternC
                         break;
                     }
         }
-        if (!rec || (!r.type.empty() && rec->type != r.type) || (!r.editorId.empty() && edid != r.editorId)) {
-            if (firstBad.empty()) firstBad = r.type + " " + Hex6(r.newId) + (r.editorId.empty() ? std::string() : " " + r.editorId);
-        }
+        if (!r.editorId.empty() || !r.hash.empty()) ++strong;
+        else ++weak;
+        bool bad = !rec || (!r.type.empty() && rec->type != r.type) || (!r.editorId.empty() && edid != r.editorId);
+        if (!bad && !r.hash.empty() && RecordIdentityHash(*pl, *rec) != r.hash) bad = true;
+        if (bad && firstBad.empty()) firstBad = r.type + " " + Hex6(r.newId) + (r.editorId.empty() ? std::string() : " " + r.editorId) + (r.hash.empty() || !rec ? std::string() : " (content differs)");
     }
     if (firstBad.empty()) {
-        fit->note = "the plugin is not the very file that was eslified (size or CRC32 differ from the map document), but its records at the new IDs have the listed types and EDIDs";
+        const std::string head = "the plugin is not the very file that was eslified (size or CRC32 differ from the map document)";
+        if (strong == 0)
+            fit->note = head + ", and identity is not checked beyond the record types (" + std::to_string(weak) + " record(s) listed with no editor ID or content hash)";
+        else
+            fit->note = head + ", but its records at the new IDs have the listed types, EDIDs and content hashes" +
+                        (weak ? "; " + std::to_string(weak) + " record(s) with no editor ID or hash were compared by type only" : std::string());
         return;
     }
     fit->state = CatalogFit::Replaced;
-    fit->reason = "the plugin was replaced since it was eslified (it is not the file the map document records: size or CRC32 differ) and its records at the new IDs do not match the map's types and EDIDs (first: " +
+    fit->reason = "the plugin was replaced since it was eslified (it is not the file the map document records: size or CRC32 differ) and its records at the new IDs do not match the map's types, EDIDs and content hashes (first: " +
                   firstBad + ")";
 }
 
