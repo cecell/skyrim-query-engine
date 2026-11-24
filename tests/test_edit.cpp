@@ -7113,6 +7113,7 @@ void TestSyncThenRebuild(const std::wstring& patterns) {
 #include "test_eslify2.inc"
 #include "test_eslify3.inc"
 #include "test_eslify4.inc"
+#include "test_eslify7.inc"
 #include "test_nav_geometry.inc"
 #include "test_nav_finalize.inc"
 #include "test_nav_integrity.inc"
@@ -7226,6 +7227,7 @@ int wmain(int argc, wchar_t** argv) {
     TestEslifyReviewPlan();
     TestEslifyReview();
     RunEslify4Tests();
+    TestEslifyCheckHeaders();
     TestCellBlocks();
     TestSortMasters();
     TestCopyAsOverride();
