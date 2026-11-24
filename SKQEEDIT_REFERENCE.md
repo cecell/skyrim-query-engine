@@ -680,9 +680,11 @@ skqeedit eslify plan   --data <Data> --plugin X.esp [--load-order plugins.txt] [
 skqeedit eslify verify <plan dir> --compacted <folder>
 skqeedit eslify plan-check <plan dir>
 skqeedit eslify run    --data <Data> --plugin X.esp --out <folder> [--load-order plugins.txt] [--all-plugins] [--dry-run] [--replace-catalog-map] [--pex <exe>] [--no-scripts]
+skqeedit eslify rollback <project folder>
+skqeedit eslify finish   <project folder>
 skqeedit eslify run    <plan dir> --out <folder> [--all-plugins] [--dry-run] [--pex <exe>] [--no-scripts]
 skqeedit eslify scan   --data <Data> [--plugin X.esp] [--load-order plugins.txt] [--all-plugins] [--out <folder>] [--report <file>] [--pex <exe>] [--no-scripts]
-skqeedit eslify patch  --data <Data> --plugin <patch.esp> --out <folder> [--load-order plugins.txt] [--all-plugins] [--dry-run] [--pex <exe>] [--no-scripts] [--mod <folder>]
+skqeedit eslify patch  --data <Data> --plugin <patch.esp> --out <folder> [--load-order plugins.txt] [--all-plugins] [--dry-run] [--pex <exe>] [--no-scripts] [--mod <folder>] [--master <name>]
 ```
 
 `plan` is read only on Data (it refuses to write into a game Data folder). It decides whether the plugin can be
@@ -752,8 +754,8 @@ anything is made, and again for every file the run writes (the project folder, s
 path is resolved past junctions and links and refused when it lies inside `--data` or a game folder (an `ESLification\`
 junction in the out folder that leads into Data is refused). One run at a time per out folder: `<out>\ESLification\run.lock`
 is held open with no sharing for the whole run and goes away with it (a file left by a dead process is no lock; a second
-run says `another eslify run is using ...`). A project whose `out_manifest.json` says `"state": "committing"` (a run that
-died while it wrote) refuses the next run and says how to recover.
+run says `another eslify run is using ...` only when the file is held open; any other failure gives the Windows error text and the path). A project whose `out_manifest.json` says `"state": "committing"` (a run that
+died while it wrote) refuses the next run and says how to recover: `skqeedit eslify rollback <project>` finishes the undo from the manifest (a replaced file is put back from `backup\` only if a backup exists, else the file there must already match `replaced_sha256`; a new file is removed; `.skqe-part` leftovers are deleted) and marks it `rolled_back`; `skqeedit eslify finish <project>` checks that every listed file is in place with its SHA-256 and marks it `done` (for a run whose last manifest write failed).
 
 With `--data` and `--plugin` the plan is made first (as `eslify plan`, with the out folder as `--overlay`: an earlier
 run's output wins over Data's copy, so a dependent of two compacted plugins, compacted one after the other, ends with
@@ -816,7 +818,9 @@ to skqeedit.exe, else on PATH; `--no-scripts` skips them), `config` (runtime con
 found with `eslify_config_formats.txt` next to skqeedit.exe or the built-in formats), `ledger` (`ESLification\X_config_ledger.txt`,
 the record of the configs written: file, SHA-256 of the map's id pairs, SHA-256 of the input, SHA-256 of the output), `facegen` (FaceGeom meshes and tints of
 moved NPCs, renamed to the new ID, the mesh's tint path rewritten), `voice` (voice files of moved INFO records, renamed),
-and `seq` (a SEQ file is only reported as pending: it is not regenerated).
+and `seq` (the target's `seq\<plugin without extension>.seq`, made from the RENUMBERED target with the same generator as `generate-seq`: written when the target has start-game quests; when it has none and an old file exists in out, Data or an archive, nothing is written and a note says the old file lists quests that no longer need it. An old file is compared through the map and every difference is a warning. The re-read after the commit checks the file equals `SeqBytes` of the written plugin. `eslify patch` does not rewrite the master or the patch's own quests, so it makes no seq file. A seq file of a rewritten dependent that has an entry starting with the target's index in that dependent gets a note: it is not regenerated).
+
+Note on user formats: a `regex` line in `eslify_config_formats.txt` is run by `std::regex` (ECMAScript), which matches recursively. On a large config file a pattern with alternation or nested repeats (for example `(a|b)*`) can overflow the stack and end skqeedit. Keep user regexes simple and anchored on literal text.
 
 A config copy in the out folder that the ledger lists (found by its file and output SHA-256, whatever map made it) is never
 renumbered itself: with the same id pairs it is left as it is (when the original it was made from is unchanged; if the original
@@ -909,3 +913,9 @@ the root node's own transform excluded (`aabb`), the variant with it (`aabb_root
 without hidden shapes (`aabb_visible_only`); no rounding. The library is built from a pinned source checkout
 (`SKQE_NIF_FFI_DIR`, `SKQE_NIF=AUTO|ON|OFF`); a build without it works and skips every NIF feature and test (a
 failure when `SKQE_NIF=ON` or `SKQE_REQUIRE_NIF=1`).
+
+Test-only fault hooks: `SKQEEDIT_ESLIFY_FAIL_MOVE=<n>` (the n-th move of a commit fails) and `SKQEEDIT_ESLIFY_PATCH_CORRUPT=1` are compiled into every build, because the tests run the release skqeedit.exe; they do nothing unless `SKQEEDIT_TEST_HOOKS` is exactly `1`, and their value must be 1 to 9 digits and nothing else.
+An option whose value starts with `--` (`--out --dry-run`) is refused as missing its value. `eslify run <plan dir> --replace-catalog-map` is refused (plan again with it). Plugin names in plan.json must be plain file names. The plan stamps the catalog map and map document in the out folder (present or absent); one placed or changed after the plan refuses the run.
+
+Which copy of a compacted master counts (scan and patch): the game loads Data's copy, so that is the one checked; the out folder's copy is what a run wrote there, to be deployed. When both exist and differ, Data's must fit the map, else the state is `out copy not deployed / overridden in Data` (the out copy fits but Data's does not). A copy that is not the file the JSON map document records (size, CRC32) is accepted only when the records at the new IDs have the listed types and EDIDs, else `replaced since eslification`. A copy where some of the map's old IDs are still its records and some are not is `partly renumbered`; `uncompacted` means every moved old ID is its record. `eslify patch` refuses the three states above (exit 2) and `eslify scan` lists them under "Not in effect". `eslify patch --master <name>` patches one master at a time (for a config or script that names two compacted masters; the second run reads the first's result from the out folder).
+Test hooks also include `SKQEEDIT_ESLIFY_PATCH_TOUCH=1` (the patch file changes between reading and the commit). A plugin path of 260 characters or more is opened through the extended-length form (a leading backslash-backslash-question-backslash).

@@ -651,9 +651,11 @@ void TestEslifyRunJournalAndRollback() {
     const auto before = E4OutsideProjects(o);
     int rc = 0;
     // A failure on the second move: the first replaced file is restored, nothing new is left behind.
+    _wputenv_s(L"SKQEEDIT_TEST_HOOKS", L"1");
     _wputenv_s(L"SKQEEDIT_ESLIFY_FAIL_MOVE", L"1");
     std::string out = E4RunBoth(E4Run(temp, o), &rc);
     _wputenv_s(L"SKQEEDIT_ESLIFY_FAIL_MOVE", L"");
+    _wputenv_s(L"SKQEEDIT_TEST_HOOKS", L"");
     CHECK(rc == 2 && out.find("rolled back") != std::string::npos && out.find("nothing was written") == std::string::npos);
     CHECK(E4OutsideProjects(o) == before);
     {

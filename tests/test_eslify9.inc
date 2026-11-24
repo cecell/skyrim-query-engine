@@ -61,15 +61,16 @@ void TestLongPaths() {
     std::filesystem::remove_all(temp, ec);
     eslify6::Fixture(temp);
     std::filesystem::path o = temp / L"out";
-    for (int i = 0; i < 2; ++i) o /= std::wstring(60, static_cast<wchar_t>(L'a' + i));
+    for (int i = 0; i < 5; ++i) o /= std::wstring(60, static_cast<wchar_t>(L'a' + i));  // the plugin and the project paths are past 260 too
     int rc = -1;
     std::string out = E4RunBoth(E4Run(temp, o), &rc);
     if (rc != 0) printf("%s\n", out.c_str());
     CHECK(rc == 0 && Has(out, "re-read:"));
     const std::filesystem::path face = o / L"Meshes" / L"Actors" / L"Character" / L"FaceGenData" / L"FaceGeom" / L"Test.esp" / L"00000800.nif";
     CHECK(face.wstring().size() > 270 && std::filesystem::exists(std::filesystem::path(L"\\\\?\\" + face.wstring())));
+    CHECK((o / L"Test.esp").wstring().size() > 270 && std::filesystem::exists(std::filesystem::path(L"\\\\?\\" + (o / L"Test.esp").wstring())));
     out = E4RunBoth(E4Run(temp, o, L"--dry-run"), &rc);
-    CHECK(out.find("cannot") == std::string::npos);
+    CHECK(rc == 0 && out.find("cannot") == std::string::npos);
     std::filesystem::remove_all(std::filesystem::path(L"\\\\?\\" + temp.wstring()), ec);
 }
 

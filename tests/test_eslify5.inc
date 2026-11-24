@@ -774,26 +774,14 @@ void TestPexPass() {
 }
 
 void TestSeqHook() {
+    // the seq file's path, and a pass given no plugin to read: it does not look at the target's seq file (eslify patch, scan)
+    CHECK(SeqRelPath("Target.esp") == "seq\\Target.seq");
     auto temp = TestTemp() / L"skqeedit_files_seq";
     std::error_code ec;
     std::filesystem::remove_all(temp, ec);
     auto data = temp / L"Data";
     std::filesystem::create_directories(data);
-    DataFilesOptions o;
-    o.dataDir = data.wstring();
-    o.archivePrefixes = {"seq\\"};
-    DataFiles none;
-    std::string err;
-    CHECK(none.Open(o, &err));
-    CHECK(OutsideSeq(none, "Target.esp").empty());
     PutBytes(data / L"seq" / L"Target.seq", Bytes{1, 2, 3, 4});
-    DataFiles files;
-    CHECK(files.Open(o, &err));
-    std::string path;
-    CHECK(OutsideSeq(files, "Target.esp", &path) == "SEQ: not regenerated (pending the SEQ generator)");
-    CHECK(LowerS(path) == "seq\\target.seq");
-    CHECK(OutsideSeq(files, "Other.esp").empty());
-    // the pass: a note and a pending entry, no file
     MapDocument map = Map();
     OutsideContext c;
     c.dataDir = data.wstring(), c.stagingDir = (temp / L"stage").wstring();
@@ -802,11 +790,13 @@ void TestSeqHook() {
     c.noScripts = true;
     OutsideResult r;
     CHECK(RunOutsideFiles(c, &r));
-    CHECK(r.Count(OutsideKind::Seq) == 0 && r.pending.size() == 1 && LowerS(r.pending[0]) == "seq\\target.seq");
-    bool note = false;
-    for (const auto& n : r.notes)
-        if (n.find("SEQ: not regenerated") != std::string::npos) note = true;
-    CHECK(note);
+    CHECK(r.Count(OutsideKind::Seq) == 0 && r.pending.empty());
+    for (const auto& n : r.notes) CHECK(n.find("SEQ") == std::string::npos);
+    // a plugin that cannot be read is an error
+    c.seqPluginPath = (temp / L"missing.esp").wstring();
+    OutsideResult bad0;
+    CHECK(RunOutsideFiles(c, &bad0) && !bad0.errors.empty() && bad0.errors[0].find("SEQ:") == 0);
+    c.seqPluginPath.clear();
     // a context without a map does not start
     c.map = nullptr;
     OutsideResult bad;

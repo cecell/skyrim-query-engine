@@ -133,7 +133,21 @@ void TestScan() {
     CHECK(!Has(a, "Updated.esp") && !Has(a, "Fresh.esp") && !Has(a, "Inact.esp"));  // updated, nothing to do, inactive
     CHECK(Has(a, "ANOMALOUS") && Has(a, "    Inject.esp: 1 injected record(s)") && Has(a, "WEAP 005555"));
     CHECK(Has(a, "CRITICAL") && Has(a, "    Crit.esp: 1 reference(s)") && Has(a, "01009999"));
-    CHECK(!Has(a, "to renumber: 2\n    Inject.esp"));  // an anomalous patch is not offered for renumbering
+    {
+        // an anomalous patch is not offered for renumbering: the lines of the "plugins to renumber" list do not hold it
+        const size_t pr = a.find("plugins to renumber:");
+        CHECK(pr != std::string::npos);
+        std::string list;
+        if (pr != std::string::npos) {
+            size_t pos = a.find('\n', pr);
+            while (pos != std::string::npos && pos + 5 <= a.size() && a.compare(pos + 1, 4, "    ") == 0) {
+                const size_t e = a.find('\n', pos + 1);
+                list += a.substr(pos + 1, e == std::string::npos ? std::string::npos : e - pos);
+                pos = e;
+            }
+        }
+        CHECK(list.find("Stale.esp") != std::string::npos && list.find("Inject.esp") == std::string::npos);
+    }
     // old-named FaceGen and voice files with no new-named twin; the twin's file is not reported
     CHECK(Has(a, "FaceGen") && Has(a, "00002000.nif") && Has(a, "00000800.nif") && Has(a, "00002000.dds"));
     CHECK(Has(a, "voice") && Has(a, "Test_Topic_00002001_1.fuz") && Has(a, "Test_Topic_00000801_1.fuz"));
@@ -142,7 +156,7 @@ void TestScan() {
     const std::string b = Section(out, "TgtB.esp (2 FormIDs renumbered):");
     CHECK(!b.empty() && Has(b, "    Both.esp: 1 override(s), 1 reference(s)") && Has(b, "    InjB.esp") && Has(b, "ANOMALOUS"));
     CHECK(Has(out, "Not in effect, so not scanned:"));
-    CHECK(Has(out, "Orig.esp: Data has the original, uncompacted plugin"));
+    CHECK(Has(out, "Orig.esp: the plugin is the original, uncompacted one"));
     CHECK(Has(out, "Odd.esp: the map does not fit"));
     CHECK(Has(out, "Gone.esp") && Has(out, "not in Data"));
     CHECK(!Has(out, "Orig.esp (") && !Has(out, "Odd.esp ("));  // not scanned: no section
@@ -254,9 +268,11 @@ void TestPatch() {
 
     // verify fails (a test-only fault restores the unpatched bytes into the staged patch): nothing is written
     {
+        _wputenv_s(L"SKQEEDIT_TEST_HOOKS", L"1");
         _wputenv_s(L"SKQEEDIT_ESLIFY_PATCH_CORRUPT", L"1");
         out = E4RunBoth(PatchArgs(temp, o, L"Both.esp"), &rc);
         _wputenv_s(L"SKQEEDIT_ESLIFY_PATCH_CORRUPT", L"");
+    _wputenv_s(L"SKQEEDIT_TEST_HOOKS", L"");
         CHECK(rc == 2 && Has(out, "FAIL") && Has(out, "FAILED: nothing was written"));
         CHECK(!std::filesystem::exists(o / L"Both.esp"));
         for (const auto& [rel, sha] : E4Tree(o)) CHECK(rel.rfind("eslification\\projects\\", 0) == 0 || rel == "eslification\\run.lock");
@@ -376,6 +392,11 @@ void TestPatchAfterRun() {
     WriteBytes(data / L"Late.esp", EslifyDependent(1.71f, EslifyWeapGroup({Rec("WEAP", 0, 0x02000800, Weap("L", {0x01002000, 0x01002004})),
                                                                           Rec("WEAP", 0, 0x01002001, Weap("LOvr", {}))})));
     WriteText(temp / L"lo.txt", "*Test.esp\n*Act.esp\n*Anom.esp\n*Miss.esp\n*Free.esp\n*Late.esp\n");
+    // Not deployed yet: Data still holds the original Test.esp, which is the one the game loads: patch refuses, scan says why
+    out = E4RunBoth(L"eslify patch --data " + Q(data) + L" --plugin Late.esp --load-order " + Q(temp / L"lo.txt") + L" --out " + Q(o) + L" --no-scripts", &rc);
+    CHECK(rc == 2 && Has(out, "refused") && Has(out, "overridden in Data") && !std::filesystem::exists(o / L"Late.esp"));
+    // deploy it (what a mod manager does with the out folder's files)
+    std::filesystem::copy_file(o / L"Test.esp", data / L"Test.esp", std::filesystem::copy_options::overwrite_existing, ec);
     const auto dataBefore = E4Tree(data);
     out = E4RunBoth(L"eslify scan --data " + Q(data) + L" --load-order " + Q(temp / L"lo.txt") + L" --out " + Q(o) + L" --no-scripts", &rc);
     CHECK(rc == 0 && Has(out, "Late.esp: 1 override(s), 2 reference(s)"));
