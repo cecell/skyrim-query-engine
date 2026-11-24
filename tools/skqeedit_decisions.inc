@@ -84,7 +84,12 @@ int CmdPatchDecisions(const std::vector<std::wstring>& args) {
     ro.slice = slice;
     ro.threads = threads;
     ro.commandLine = cmdLine;
-    (void)ccc;  // the Bethesda plugins are told by name (data/bethesda_plugins.txt); the Creation Club list is not needed here
+    if (ccc.empty() && !dirs.empty()) {
+        const fs::path guess = fs::path(dirs[0]).parent_path() / L"Skyrim.ccc";
+        std::error_code ec;
+        if (fs::exists(guess, ec)) ccc = guess.wstring();
+    }
+    ro.scan.cccPath = ccc;  // the Creation Club plugins it lists count as Bethesda plugins, with the 80 named in data/bethesda_plugins.txt
     skqe::decisions::RunResult rr;
     const auto t0 = std::chrono::steady_clock::now();
     const bool ok = skqe::decisions::RunScan(cat, ro, mine, &rr);

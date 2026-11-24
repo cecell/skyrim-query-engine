@@ -2429,7 +2429,9 @@ was not asked to change as it was.
       merged flags or array elements, or wrote a new value. The copies are the record in every master that has it, in load
       order. Written to a SQLite database (plugins, records, decisions, meta; one transaction per plugin) and, with --csv-dir,
       class_by_type.csv, field_rules.csv (how often each candidate rule reproduces the patch), rules_by_class.csv and
-      plugin_summary.csv. The Bethesda plugins and Bashed Patches are not scanned; a plugin with a {{BASH:}} description
+      plugin_summary.csv. Fields where only the order of a set-like list differs are no rows; rows carry contested (a master other than the winner
+      changed the field and the winner does not hold it) and, for records with a missing master, incomplete. The Bethesda plugins (and the
+      Creation Club plugins --ccc / Skyrim.ccc lists) and Bashed Patches are not scanned; a plugin with a {{BASH:}} description
       is scanned and marked desc_tags. An existing --db is refused unless --append. The output may not be in a game folder.
   skqeedit bashed-patch compare --input <config.json> --patch <patch.esp> --data <Data> --out <folder> [--winner-only] [--no-carry-compression] [--mergers 315|dev] [--threads N]
       Read-only: predicts a bashed patch from the load order and the bash tags applied to each plugin (config.json: loadOrder,

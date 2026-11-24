@@ -69,46 +69,66 @@ Bytes SkyrimBytes() {
     std::vector<uint32_t> k1{K1}, k12{K1, K2};
     Bytes misc = Join({Misc(0x800, "N", 1), Misc(0x801, "N", 1), Misc(0x802, "N", 1), Misc(0x803, "N", 1), Misc(0x804, nullptr, 1), Misc(0x805, "x", 1),
                        Misc(0x806, "N", 1), Kw(0x807, k1), Kw(0x808, k1), Kw(0x809, k12), Kw(0x80A, k1), Kw(0x80B, k1), Kw(0x80C, k1), Misc(0x80D, "N", 1),
-                       Misc(0x80E, "N", 1), Misc(0x80F, "n", 1), Misc(0x811, "n", 1)});
+                       Misc(0x80E, "N", 1), Misc(0x80F, "n", 1), Misc(0x811, "n", 1), Misc(0x812, "N", 1), Misc(0x815, "N", 1), Kw(0x816, k12),
+                       Misc(0x817, "N", 1), Kw(0x818, k12)});
     Bytes refs = Join({RefrAt(0xD10, 0, 0, 0, 0), RefrAt(0xD11, 0, 0, 0, 0), RefrAt(0xD12, 0, 0, 0, 0), RefrAt(0xD13, 0, 0, 0, 0), RefrAt(0xD14, 0, 0, 0, 0),
-                       RefrAt(0xD15, 0, 0, 0, 0), RefrAt(0xD16, 0, 0, 0, 0)});
-    return Join({Tes4Full(1, nullptr, nullptr, {}), Top("MISC", misc), Top("NPC_", Join({NpcFlags(0xA00, 0), NpcFlags(0xA01, 0)})),
-                 Top("FSTS", Join({Fsts(0xB00, {0, 0, 0, 0, 0}), Fsts(0xB01, {0, 0, 0, 0, 0})})),
-                 Top("LVLI", profile_tests::LvliRec(0xC00, "Loot", {profile_tests::Lvlo(1, 0x800, 1)})), RefsCell(0xD00, refs)});
+                       RefrAt(0xD15, 0, 0, 0, 0), RefrAt(0xD16, 0, 0, 0, 0), RefrAt(0xD17, 0, 0, 0, 0), RefrAt(0xD18, 0, 0, 0, 0), RefrAt(0xD19, 100000, 0, 0, 0)});
+    using profile_tests::Lvlo;
+    using profile_tests::LvliRec;
+    Bytes lvli = Join({LvliRec(0xC00, "Loot", {Lvlo(1, 0x800, 1)}), LvliRec(0xC01, "Loot", {Lvlo(1, 0x800, 1)}), LvliRec(0xC02, "Loot", {Lvlo(1, 0x800, 1)}),
+                       LvliRec(0xC03, "Loot", {Lvlo(1, 0x800, 1)}), LvliRec(0xC04, "Loot", {Lvlo(1, 0x800, 1), Lvlo(1, 0x802, 1)})});
+    Bytes cont = profile_tests::ContRec(0xE00, "Chest", {profile_tests::Cnto(0x800, 1), profile_tests::Cnto(0x801, 2)});
+    return Join({Tes4Full(1, nullptr, nullptr, {}), Top("MISC", misc), Top("NPC_", Join({NpcFlags(0xA00, 0), NpcFlags(0xA01, 0), NpcFlags(0xA02, 0)})),
+                 Top("FSTS", Join({Fsts(0xB00, {0, 0, 0, 0, 0}), Fsts(0xB01, {0, 0, 0, 0, 0})})), Top("LVLI", lvli), Top("CONT", cont), RefsCell(0xD00, refs)});
 }
 Bytes UpdateBytes() { return Join({Tes4Full(1, nullptr, nullptr, {"Skyrim.esm"}), Top("MISC", Misc(0x806, "N", 2))}); }
 Bytes ModABytes() {
-    std::vector<uint32_t> k12{K1, K2}, k123{K1, K2, K3};
+    std::vector<uint32_t> k12{K1, K2}, k123{K1, K2, K3}, k1v{K1}, k21{K2, K1};
     Bytes misc = Join({Misc(0x800, "N", 2), Misc(0x801, "N", 2), Misc(0x802, "N", 2), Misc(0x803, "N", 2), Misc(0x806, "N", 3), Kw(0x807, k12), Kw(0x808, k12),
                        Kw(0x809, k123), Kw(0x80A, k12), Kw(0x80B, k12), Kw(0x80C, k12), Misc(0x80D, "N", 1), Misc(0x80E, "N", 2), Misc(0x80F, "a", 1),
-                       Misc(0x811, "n", 2), Misc(0x01000800, "N", 4), Misc(0x01000801, "N", 4)});
-    return Join({Tes4Full(1, nullptr, nullptr, {"Skyrim.esm"}), Top("MISC", misc), Top("NPC_", NpcFlags(0xA00, 1)),
-                 Top("FSTS", Fsts(0xB00, {1, 0, 0, 0, 0})),
-                 Top("LVLI", profile_tests::LvliRec(0xC00, "Loot", {profile_tests::Lvlo(1, 0x800, 1), profile_tests::Lvlo(1, 0x801, 1)}))});
+                       Misc(0x811, "n", 2), Misc(0x01000800, "N", 4), Misc(0x01000801, "N", 4), Misc(0x812, "N", 1), Kw(0x816, k1v), Kw(0x818, k21),
+                       Misc(0x00000813, "N", 9)});
+    using profile_tests::Lvlo;
+    using profile_tests::LvliRec;
+    Bytes lvli = Join({LvliRec(0xC00, "Loot", {Lvlo(1, 0x800, 1), Lvlo(1, 0x801, 1)}), LvliRec(0xC01, "Loot", {Lvlo(1, 0x800, 1), Lvlo(1, 0x800, 1)}),
+                       LvliRec(0xC02, "Loot", {Lvlo(1, 0x800, 2)}), LvliRec(0xC03, "Loot", {Lvlo(1, 0x800, 1), Lvlo(1, 0x800, 1)})});
+    Bytes cont = profile_tests::ContRec(0xE00, "Chest", {profile_tests::Cnto(0x800, 1), profile_tests::Cnto(0x801, 2), profile_tests::Cnto(0x802, 3)});
+    return Join({Tes4Full(1, nullptr, nullptr, {"Skyrim.esm"}), Top("MISC", misc), Top("NPC_", Join({NpcFlags(0xA00, 1), NpcFlags(0xA02, 3)})),
+                 Top("FSTS", Fsts(0xB00, {1, 0, 0, 0, 0})), Top("LVLI", lvli), Top("CONT", cont), RefsCell(0xD00, RefrAt(0xD17, 50, 0, 0, 0))});
 }
 Bytes ModBBytes() {
     std::vector<uint32_t> k13{K1, K3};
     Bytes misc = Join({Misc(0x800, "N", 3), Misc(0x801, "N", 3), Kw(0x807, k13), Kw(0x808, k13), Kw(0x80B, k13), Kw(0x80C, k13), Misc(0x80E, "N", 3),
-                       Misc(0x80F, "n", 3), Misc(0x811, "n", 3), Misc(0x01000800, "N", 5), Misc(0x01000801, "N", 5), Misc(0x02000800, "N", 6)});
-    return Join({Tes4Full(1, nullptr, nullptr, {"Skyrim.esm", "ModA.esm"}), Top("MISC", misc), Top("NPC_", NpcFlags(0xA00, 2)),
-                 Top("FSTS", Fsts(0xB00, {0, 2, 0, 0, 0})),
-                 Top("LVLI", profile_tests::LvliRec(0xC00, "Loot", {profile_tests::Lvlo(1, 0x800, 1), profile_tests::Lvlo(1, 0x802, 1)}))});
+                       Misc(0x80F, "n", 3), Misc(0x811, "n", 3), Misc(0x01000800, "N", 5), Misc(0x01000801, "N", 5), Misc(0x02000800, "N", 6), Misc(0x812, "N", 3), Kw(0x816, k13)});
+    using profile_tests::Lvlo;
+    using profile_tests::LvliRec;
+    Bytes lvli = Join({LvliRec(0xC00, "Loot", {Lvlo(1, 0x800, 1), Lvlo(1, 0x802, 1)}), LvliRec(0xC01, "Loot", {Lvlo(1, 0x800, 1), Lvlo(1, 0x802, 1)}),
+                       LvliRec(0xC03, "Loot", {Lvlo(1, 0x800, 1), Lvlo(1, 0x802, 1)})});
+    return Join({Tes4Full(1, nullptr, nullptr, {"Skyrim.esm", "ModA.esm"}), Top("MISC", misc), Top("NPC_", Join({NpcFlags(0xA00, 2), NpcFlags(0xA02, 4)})),
+                 Top("FSTS", Fsts(0xB00, {0, 2, 0, 0, 0})), Top("LVLI", lvli), RefsCell(0xD00, RefrAt(0xD17, 70, 0, 0, 0))});
 }
 
 // Patch.esp over Skyrim, Update, ModA, ModB (so ModA's records are 02xxxxxx here and ModB's 03xxxxxx).
 Bytes PatchBytes(const char* author = nullptr, const char* desc = nullptr) {
-    std::vector<uint32_t> k123{K1, K2, K3}, k23{K2, K3}, k13{K1, K3}, k124{K1, K2, K4}, k1234{K1, K2, K3, K4};
+    std::vector<uint32_t> k123{K1, K2, K3}, k23{K2, K3}, k13{K1, K3}, k124{K1, K2, K4}, k1234{K1, K2, K3, K4}, k21{K2, K1};
     Bytes misc = Join({Misc(0x800, "N", 3), Misc(0x801, "N", 2), Misc(0x802, "N", 1), Misc(0x803, "N", 9), Misc(0x804, "Added", 1), Misc(0x805, nullptr, 1),
                        Misc(0x806, "N", 1), Kw(0x807, k123), Kw(0x808, k23), Kw(0x809, k13), Kw(0x80A, k124), Kw(0x80B, k1234), Kw(0x80C, k13),
                        Misc(0x80D, "N", 1), Misc(0x80E, "N", 2), Misc(0x80F, "a", 3), Misc(0x811, "own", 2), Misc(0x02000800, "N", 4),
-                       Misc(0x02000801, "N", 5), Misc(0x03000800, "N", 7)});
+                       Misc(0x02000801, "N", 5), Misc(0x03000800, "N", 7), Misc(0x812, "N", 1), Kw(0x816, k123), Misc(0x817, "aaaaaaaaaaaaaa\xC3\xA9", 1),
+                       Kw(0x818, k21), Misc(0x813, "N", 10)});
     Bytes refs = Join({RefrAt(0xD10, 0, 0, 0, 0), RefrAt(0xD11, 100, 0, 0, 0), RefrAt(0xD12, 0, 0, 0, 0.5f), RefrAt(0xD13, 0, 0, 0, 0, 0x800),
-                       RefrAt(0xD14, 0, 0, 0, 0, 0x20), RefrAt(0xD15, 0, 0, -30000, 0), RefrAt(0xD16, 0.001f, 0, 0, 0)});
+                       RefrAt(0xD14, 0, 0, 0, 0, 0x20), RefrAt(0xD15, 0, 0, -30000, 0), RefrAt(0xD16, 0.001f, 0, 0, 0), RefrAt(0xD17, 50, 0, 0, 0),
+                       RefrAt(0xD18, 0, 0, 0, 6.2831855f), RefrAt(0xD19, 100000.05f, 0, 0, 0)});
+    using profile_tests::Lvlo;
+    using profile_tests::LvliRec;
+    Bytes lvli = Join({LvliRec(0xC00, "Loot", {Lvlo(1, 0x800, 1), Lvlo(1, 0x801, 1), Lvlo(1, 0x802, 1)}),
+                       LvliRec(0xC01, "Loot", {Lvlo(1, 0x800, 1), Lvlo(1, 0x800, 1), Lvlo(1, 0x802, 1)}), LvliRec(0xC02, "Loot", {Lvlo(1, 0x800, 2)}),
+                       LvliRec(0xC03, "Loot", {Lvlo(1, 0x800, 1), Lvlo(1, 0x802, 1), Lvlo(1, 0x802, 1)}),
+                       LvliRec(0xC04, "Loot", {Lvlo(1, 0x802, 1), Lvlo(1, 0x800, 1)})});
+    Bytes cont = profile_tests::ContRec(0xE00, "Chest", {profile_tests::Cnto(0x802, 3)});
     return Join({Tes4Full(0, author, desc, {"Skyrim.esm", "Update.esm", "ModA.esm", "ModB.esm"}), Top("MISC", misc),
-                 Top("NPC_", Join({NpcFlags(0xA00, 3), NpcFlags(0xA01, 7)})),
-                 Top("FSTS", Join({Fsts(0xB00, {1, 2, 0, 0, 0}), Fsts(0xB01, {1, 2, 7, 0, 0})})),
-                 Top("LVLI", profile_tests::LvliRec(0xC00, "Loot", {profile_tests::Lvlo(1, 0x800, 1), profile_tests::Lvlo(1, 0x801, 1), profile_tests::Lvlo(1, 0x802, 1)})),
-                 RefsCell(0xD00, refs)});
+                 Top("NPC_", Join({NpcFlags(0xA00, 3), NpcFlags(0xA01, 7), NpcFlags(0xA02, 1)})),
+                 Top("FSTS", Join({Fsts(0xB00, {1, 2, 0, 0, 0}), Fsts(0xB01, {1, 2, 7, 0, 0})})), Top("LVLI", lvli), Top("CONT", cont), RefsCell(0xD00, refs)});
 }
 
 const RecordRow* RowOf(const PluginResult& r, const char* key) {
@@ -219,13 +239,13 @@ void TestDecisionFields() {
     }
     CHECK(Is(r, "skyrim.esm:000c00", "LVLO", "merged_union"));
     CHECK(FieldOf(RowOf(r, "skyrim.esm:000c00"), "LVLO") && FieldOf(RowOf(r, "skyrim.esm:000c00"), "LVLO")->rMerge);
-    CHECK(Is(r, "skyrim.esm:000c00", "LLCT", "new_value"));
+    CHECK(Is(r, "skyrim.esm:000c00", "LLCT", "count_of_list"));
 
     // Elements and flags.
     CHECK(Is(r, "skyrim.esm:000b00", "XCNT", "elementwise_merge"));
     {
         const FieldRow* f = FieldOf(RowOf(r, "skyrim.esm:000b00"), "XCNT");
-        CHECK(f && f->detailJson == R"({"ModA.esm":1,"ModB.esm":1,"base":3})" && f->source == "ModA.esm+ModB.esm" && !f->rMerge && !f->rLastChange);
+        CHECK(f && f->detailJson == R"({"ModA.esm":1,"ModB.esm":1})" && f->source == "ModA.esm+ModB.esm" && !f->rMerge && !f->rLastChange);
     }
     CHECK(Is(r, "skyrim.esm:000b01", "XCNT", "new_value"));
     CHECK(Is(r, "skyrim.esm:000a00", "ACBS.flags", "flag_merge"));
@@ -316,7 +336,17 @@ void TestDecisionBaseUnknown() {
     Scanner first(g_catalog, o);
     PluginResult q;
     CHECK(first.Run((dir / L"Patch2.esp").wstring(), &q, &err));
-    CHECK(RowOf(q, "skyrim.esm:000800") && RowOf(q, "skyrim.esm:000800")->status == "ok" && Is(q, "skyrim.esm:000800", "DATA.value", "kept_winner"));
+    // (a missing master that loads before the last copy may have held a copy too: decided, marked incomplete)
+    CHECK(RowOf(q, "skyrim.esm:000800") && RowOf(q, "skyrim.esm:000800")->status == "copies_incomplete" && Is(q, "skyrim.esm:000800", "DATA.value", "kept_winner"));
+    CHECK(FieldOf(RowOf(q, "skyrim.esm:000800"), "DATA.value")->incomplete && q.scanned >= 2);
+    Options mid = ScanOptions(dir);
+    mid.loadOrder = {"Skyrim.esm", "Gone.esm", "ModA.esm", "ModB.esm"};  // between two copies
+    Scanner between(g_catalog, mid);
+    PluginResult qm;
+    CHECK(between.Run((dir / L"Patch2.esp").wstring(), &qm, &err) && RowOf(qm, "skyrim.esm:000800")->status == "copies_incomplete");
+    PluginResult qp;
+    Scanner whole(g_catalog, ScanOptions(dir));
+    CHECK(whole.Run((dir / L"Patch.esp").wstring(), &qp, &err) && RowOf(qp, "skyrim.esm:000800")->status == "ok" && !FieldOf(RowOf(qp, "skyrim.esm:000800"), "DATA.value")->incomplete);
     // An injected record: the owner has no such record and no other master does.
     Bytes inj = Join({Tes4Full(0, nullptr, nullptr, {"Skyrim.esm", "ModA.esm"}), Top("MISC", Misc(0x999, "N", 1))});
     WriteBytes(dir / L"Inj.esp", inj);
@@ -426,7 +456,7 @@ void TestDecisionBd() {
     {
         std::ifstream f(out / L"csv" / L"field_rules.csv", std::ios::binary);
         std::string t((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-        CHECK(t.rfind("type,field,rows,conflict_rows,kept_winner", 0) == 0 && t.find("\r\nMISC,DATA.value,") != std::string::npos && t.find("best_rule") != std::string::npos);
+        CHECK(t.rfind("type,field,rows,conflict_rows,contested_rows,kept_winner", 0) == 0 && t.find("\r\nMISC,DATA.value,") != std::string::npos && t.find("best_rule") != std::string::npos);
         std::ifstream g(out / L"csv" / L"plugin_summary.csv", std::ios::binary);
         std::string u((std::istreambuf_iterator<char>(g)), std::istreambuf_iterator<char>());
         CHECK(u.find("Patch.esp,test,ok,1,0,") != std::string::npos && u.find("Dawnguard.esm,test,skipped") != std::string::npos);
@@ -463,6 +493,207 @@ void TestDecisionCli() {
     CHECK(help.find("skqeedit patch-decisions") != std::string::npos && help.find("--max-value-bytes") != std::string::npos);
 }
 
+// The review round: multisets, the base rule, derived counts, unread text, placements, statuses, batches.
+void TestDecisionReview() {
+    auto dir = TestTemp() / L"decisions_data";
+    Scanner sc(g_catalog, ScanOptions(dir));
+    PluginResult r;
+    std::string err;
+    CHECK(sc.Run((dir / L"Patch.esp").wstring(), &r, &err));
+
+    // A copy is a source only when it changed the field from the base: ModA's copy equals the vanilla one, so going back is a revert.
+    CHECK(Is(r, "skyrim.esm:000812", "DATA.value", "reverted_vanilla"));
+    CHECK(FieldOf(RowOf(r, "skyrim.esm:000812"), "DATA.value")->source == "Skyrim.esm");
+    CHECK(ClassOf(r, "skyrim.esm:000812") == "forward_vanilla");
+    CHECK(ClassOf(r, "skyrim.esm:00080e") == "forward_master");  // negative: a changed copy forwarded whole is still forward_master
+    CHECK(Is(r, "skyrim.esm:000801", "DATA.value", "took_master"));  // negative: ModA changed the field
+
+    // One field at one level: a list of structures is the whole subrecord, never "LVLO.count".
+    CHECK(Is(r, "skyrim.esm:000c02", "LVLO", "kept_winner") && !FieldOf(RowOf(r, "skyrim.esm:000c02"), "LVLO.count"));
+    CHECK(RowOf(r, "skyrim.esm:000c02")->fields.size() == 1);  // the count LLCT does not differ
+    CHECK(FieldOf(RowOf(r, "skyrim.esm:000d11"), "DATA.pos_x") != nullptr);  // negative: a plain structure keeps its members
+
+    // Entries are multisets: duplicates count.
+    CHECK(Is(r, "skyrim.esm:000c01", "LVLO", "merged_union"));
+    CHECK(FieldOf(RowOf(r, "skyrim.esm:000c01"), "LVLO")->rMerge);
+    CHECK(Is(r, "skyrim.esm:000c03", "LVLO", "new_entries"));  // P has the second e2 that no copy has
+    CHECK(!FieldOf(RowOf(r, "skyrim.esm:000c03"), "LVLO")->rMerge);
+    // The same entries in another order: reordered (a positional list), not an unchanged field.
+    CHECK(Is(r, "skyrim.esm:000c04", "LVLO", "reordered"));
+    // A set-like list that differs only in order is no row, and is counted as agreeing.
+    CHECK(RowOf(r, "skyrim.esm:000818") && RowOf(r, "skyrim.esm:000818")->fields.empty() && RowOf(r, "skyrim.esm:000818")->nSame >= 3);
+    CHECK(ClassOf(r, "skyrim.esm:000818") == "identical_winner");
+
+    // A single occurrence of an inventory entry [item, count] is one entry, not an array of its two members.
+    CHECK(Is(r, "skyrim.esm:000e00", "CNTO", "removed_entries"));
+    {
+        const FieldRow* f = FieldOf(RowOf(r, "skyrim.esm:000e00"), "CNTO");
+        CHECK(f && f->detailJson.find("\"counts\":{\"ModA.esm\":1,\"removed\":2}") != std::string::npos && f->detailJson.find("000802") != std::string::npos);
+    }
+
+    // merged_union keeps only the base entries no copy removed.
+    CHECK(Is(r, "skyrim.esm:000816", "KWDA", "merged_partial"));  // P keeps k2, which both copies dropped
+    CHECK(Is(r, "skyrim.esm:000807", "KWDA", "merged_union"));    // negative
+
+    // Derived counts are not judged, and do not make a record an own edit.
+    CHECK(Is(r, "skyrim.esm:000e00", "COCT", "count_of_list") && Is(r, "skyrim.esm:000c00", "LLCT", "count_of_list"));
+    CHECK(Is(r, "skyrim.esm:000800", "DATA.value", "kept_winner"));  // negative: a plain number is judged
+    {
+        const FieldRow* f = FieldOf(RowOf(r, "skyrim.esm:000c00"), "LLCT");
+        CHECK(f && !f->rWinner && !f->rLastChange && !f->rMerge && !f->rBase);
+    }
+    CHECK(ClassOf(r, "skyrim.esm:000c00") == "mixed");
+
+    // Flags with the base as a supplier: base 000, A 011, B 100, P 001.
+    CHECK(Is(r, "skyrim.esm:000a02", "ACBS.flags", "flag_merge"));
+    {
+        const FieldRow* f = FieldOf(RowOf(r, "skyrim.esm:000a02"), "ACBS.flags");
+        CHECK(f && f->detailJson == R"({"ModA.esm":1,"base":2})" && f->source == "ModA.esm+Skyrim.esm");
+    }
+
+    // Contested: a copy other than the winner holds an edit the winner does not.
+    CHECK(FieldOf(RowOf(r, "skyrim.esm:000800"), "DATA.value")->contested && RowOf(r, "skyrim.esm:000800")->nContested == 1);
+    CHECK(!FieldOf(RowOf(r, "skyrim.esm:000802"), "DATA.value")->contested && RowOf(r, "skyrim.esm:000802")->nContested == 0);  // only the winner differs
+    CHECK(FieldOf(RowOf(r, "skyrim.esm:000802"), "DATA.value")->conflict);                                                          // conflict is its own question
+
+    // A record the owner lacks and another master has is not decided.
+    {
+        const RecordRow* x = RowOf(r, "skyrim.esm:000813");
+        CHECK(x && x->status == "injected_by_master" && x->fields.empty());
+        CHECK(RowOf(r, "skyrim.esm:000800")->status == "ok");  // negative
+    }
+
+    // Placed references: a master's own placement, a full turn, float jitter.
+    CHECK(ClassOf(r, "skyrim.esm:000d17") == "moved_as_master");
+    CHECK(ClassOf(r, "skyrim.esm:000d11") == "moved");  // negative: no copy has this position
+    CHECK(ClassOf(r, "skyrim.esm:000d18") == "own_edit" && *RowOf(r, "skyrim.esm:000d18")->rotDelta < 1e-3);  // 2 pi is no rotation
+    CHECK(ClassOf(r, "skyrim.esm:000d12") == "moved");                                                       // negative: half a radian is
+    CHECK(ClassOf(r, "skyrim.esm:000d19") == "own_edit" && *RowOf(r, "skyrim.esm:000d19")->posDelta > 0.01);  // jitter at 100000 units out
+
+    // Values are cut between characters.
+    Options small = ScanOptions(dir);
+    small.maxValueBytes = 16;
+    Scanner cut(g_catalog, small);
+    PluginResult rc;
+    CHECK(cut.Run((dir / L"Patch.esp").wstring(), &rc, &err));
+    {
+        const FieldRow* f = FieldOf(RowOf(rc, "skyrim.esm:000817"), "FULL");
+        CHECK(f && f->patch == "\"aaaaaaaaaaaaaa..." && f->valueLen == 18);
+    }
+    CHECK(FieldOf(RowOf(r, "skyrim.esm:000817"), "FULL")->patch == "\"aaaaaaaaaaaaaa\xC3\xA9\"");  // negative: not cut when it fits
+}
+
+void TestDecisionUnknownText() {
+    auto dir = TestTemp() / L"decisions_data";
+    Bytes data;
+    U32(&data, 1);
+    data = Join({data, F32(1.0f)});
+    Bytes five;
+    U32(&five, 5);
+    WriteBytes(dir / L"ModLoc.esm", Join({Tes4Full(0x81, nullptr, nullptr, {"Skyrim.esm"}),
+                                          Top("MISC", Rec("MISC", 0, 0x815, Join({Sub("EDID", Str("E815")), Sub("FULL", five), Sub("DATA", data)})))}));
+    WriteBytes(dir / L"Patch4.esp", Join({Tes4Full(0, nullptr, nullptr, {"Skyrim.esm", "ModLoc.esm", "ModB.esm"}), Top("MISC", Misc(0x815, "Z", 1))}));
+    Scanner sc(g_catalog, ScanOptions(dir));
+    PluginResult r;
+    std::string err;
+    CHECK(sc.Run((dir / L"Patch4.esp").wstring(), &r, &err));
+    // A localized string whose text could not be read is not judged: not kept_winner, not new_value.
+    CHECK(Is(r, "skyrim.esm:000815", "FULL", "unknown_text"));
+    const FieldRow* f = FieldOf(RowOf(r, "skyrim.esm:000815"), "FULL");
+    CHECK(f && !f->rWinner && !f->rLastChange && !f->rMerge && !f->rBase && f->source.empty());
+    // negative: the same record with readable text is judged.
+    WriteBytes(dir / L"Patch5.esp", Join({Tes4Full(0, nullptr, nullptr, {"Skyrim.esm", "ModA.esm", "ModB.esm"}), Top("MISC", Misc(0x803, "Z", 9))}));
+    PluginResult q;
+    CHECK(sc.Run((dir / L"Patch5.esp").wstring(), &q, &err) && Is(q, "skyrim.esm:000803", "FULL", "new_value"));
+}
+
+void TestDecisionLoadOrderPlacement() {
+    auto dir = TestTemp() / L"decisions_data";
+    std::string err;
+    // Masters the load order does not name keep their master list place relative to the ones it names.
+    Options o = ScanOptions(dir);
+    o.loadOrder = {"Skyrim.esm", "ModB.esm"};
+    Scanner sc(g_catalog, o);
+    PluginResult r;
+    CHECK(sc.Run((dir / L"Patch.esp").wstring(), &r, &err));
+    CHECK(RowOf(r, "skyrim.esm:000800")->copiesJson == R"(["Skyrim.esm","ModA.esm","ModB.esm"])");  // not ModA first
+    CHECK(Is(r, "skyrim.esm:000800", "DATA.value", "kept_winner"));
+    // One named before the first named master in the master list stays first; named ones keep their own order.
+    Options o2 = ScanOptions(dir);
+    o2.loadOrder = {"ModB.esm", "Skyrim.esm"};
+    Scanner sc2(g_catalog, o2);
+    PluginResult r2;
+    CHECK(sc2.Run((dir / L"Patch.esp").wstring(), &r2, &err));
+    CHECK(RowOf(r2, "skyrim.esm:000800")->copiesJson == R"(["ModB.esm","Skyrim.esm","ModA.esm"])");
+
+    // The Creation Club list: a plugin it names counts as a Bethesda plugin.
+    WriteText(dir / L"Skyrim.ccc", "ModA.esm\r\n");
+    Options oc = ScanOptions(dir);
+    oc.cccPath = (dir / L"Skyrim.ccc").wstring();
+    Scanner scc(g_catalog, oc);
+    PluginResult rc;
+    CHECK(scc.Run((dir / L"Patch.esp").wstring(), &rc, &err) && rc.status == "not_subject" && rc.modMasters == 1 && rc.masters[2].bethesda);
+    Scanner scn(g_catalog, ScanOptions(dir));
+    PluginResult rn;
+    CHECK(scn.Run((dir / L"Patch.esp").wstring(), &rn, &err) && rn.status == "ok" && !rn.masters[2].bethesda);  // negative: no list, a mod
+    const std::string text = RunSkqeedit(L"patch-decisions " + Q(dir / L"Patch.esp") + L" --data " + Q(dir) + L" --ccc " + Q(dir / L"Skyrim.ccc") + L" --db " +
+                                         Q(TestTemp() / L"decisions_ccc.db"));
+    CHECK(text.find("1 not subjects") != std::string::npos);
+}
+
+void TestDecisionBatches() {
+    auto dir = TestTemp() / L"decisions_data";
+    auto out = TestTemp() / L"decisions_batch";
+    std::error_code ec;
+    std::filesystem::remove_all(out, ec);
+    std::filesystem::create_directories(out);
+    auto count = [&](const std::wstring& db, const char* sql) {
+        sqlite3* h = nullptr;
+        long long v = -1;
+        if (sqlite3_open16(db.c_str(), &h) == SQLITE_OK) {
+            sqlite3_stmt* s = nullptr;
+            if (sqlite3_prepare_v2(h, sql, -1, &s, nullptr) == SQLITE_OK && sqlite3_step(s) == SQLITE_ROW) v = sqlite3_column_int64(s, 0);
+            sqlite3_finalize(s);
+        }
+        sqlite3_close(h);
+        return v;
+    };
+    RunOptions a;
+    a.scan = ScanOptions(dir);
+    a.db = (out / L"whole.db").wstring();
+    a.threads = 2;
+    a.scan.batchRecords = 0;  // no batches: one hand-over per plugin
+    RunResult ra;
+    CHECK(RunScan(g_catalog, a, {(dir / L"Patch.esp").wstring(), (dir / L"Patch2.esp").wstring()}, &ra));
+    RunOptions b = a;
+    b.db = (out / L"batched.db").wstring();
+    b.scan.batchRecords = 4;  // many small hand-overs, one transaction each
+    RunResult rb;
+    CHECK(RunScan(g_catalog, b, {(dir / L"Patch.esp").wstring(), (dir / L"Patch2.esp").wstring()}, &rb));
+    CHECK(ra.scanned == 2 && rb.scanned == 2);
+    CHECK(ra.fields == rb.fields);
+    CHECK(ra.records == rb.records);
+    CHECK(rb.fields > 20);
+    for (const char* sql : {"SELECT count(*) FROM records", "SELECT count(*) FROM decisions", "SELECT count(*) FROM plugins",
+                            "SELECT scanned_records FROM plugins WHERE name='Patch.esp'", "SELECT overrides FROM plugins WHERE name='Patch.esp'",
+                            "SELECT count(*) FROM decisions WHERE contested=1"})
+        CHECK(count(a.db, sql) == count(b.db, sql) && count(a.db, sql) > 0);
+    CHECK(count(b.db, "SELECT count(*) FROM plugins WHERE name='Patch.esp'") == 1);  // one plugin row however many batches
+    CHECK(count(b.db, "SELECT count(*) FROM sqlite_master WHERE type='index' AND name='decisions_type_field'") == 1);  // built after the inserts
+    CHECK(count(b.db, "SELECT count(*) FROM records WHERE status='copies_incomplete'") == 0);
+    CHECK(count(b.db, "SELECT count(*) FROM records WHERE n_contested>0") > 0);
+    // The CSV: contested columns.
+    std::string serr;
+    CHECK(WriteSummaries(b.db, (out / L"csv").wstring(), &serr));
+    std::ifstream f(out / L"csv" / L"class_by_type.csv", std::ios::binary);
+    std::string t((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    CHECK(t.rfind("kind,type,class,count,contested", 0) == 0);
+    std::ifstream g(out / L"csv" / L"field_rules.csv", std::ios::binary);
+    std::string u((std::istreambuf_iterator<char>(g)), std::istreambuf_iterator<char>());
+    CHECK(u.find("count_of_list") == std::string::npos);  // the rule statistics leave derived counts out
+    CHECK(t.find("count_of_list") != std::string::npos);  // the class counts show them
+}
+
 void RunDecisionTests() {
     TestDecisionFields();
     TestDecisionLoadOrder();
@@ -470,6 +701,10 @@ void RunDecisionTests() {
     TestDecisionSkipRules();
     TestDecisionBd();
     TestDecisionCli();
+    TestDecisionReview();
+    TestDecisionUnknownText();
+    TestDecisionLoadOrderPlacement();
+    TestDecisionBatches();
 }
 
 }  // namespace decisions_tests

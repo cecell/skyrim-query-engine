@@ -132,7 +132,37 @@ bool FlagsPath(const std::string& path) {
     return Lower(path.substr(dot + 1)).find("flags") != std::string::npos;
 }
 
-std::string Cut(const std::string& s, size_t max) { return s.size() > max ? s.substr(0, max) + "..." : s; }
+// Cuts a text at max bytes (not inside a UTF-8 character) and marks the cut.
+std::string Cut(const std::string& s, size_t max) {
+    if (s.size() <= max) return s;
+    size_t n = max;
+    while (n > 0 && (static_cast<unsigned char>(s[n]) & 0xC0) == 0x80) --n;
+    return s.substr(0, n) + "...";
+}
+
+bool IsFormIdStr(const std::string& s) {
+    const size_t c = s.rfind(':');
+    if (c == std::string::npos || c == 0 || s.size() != c + 7) return false;
+    for (size_t i = c + 1; i < s.size(); ++i)
+        if (!std::isxdigit(static_cast<unsigned char>(s[i]))) return false;
+    return true;
+}
+
+// A text the plugin's string tables could not give (a localized string that was not read).
+bool HasUnknown(const Value& v) {
+    switch (v.kind()) {
+        case Value::Kind::String: return v.AsString().rfind("[LSTRING:0x", 0) == 0;
+        case Value::Kind::List:
+            for (const auto& i : v.Items())
+                if (HasUnknown(i)) return true;
+            return false;
+        case Value::Kind::Map:
+            for (const auto& m : v.Members())
+                if (HasUnknown(m.second)) return true;
+            return false;
+        default: return false;
+    }
+}
 
 // An array of elements to compare position by position: a list of numbers, repeated values, or a block of bytes (hex text).
 struct ElemView {
@@ -145,22 +175,37 @@ bool ElemEq(const ElemView& a, size_t i, const ElemView& b, size_t j) {
     return SameValue((*a.items)[i], (*b.items)[j]);
 }
 
-// A list field's entries: the entry texts (the whole entry, as written), and the set of them.
+// A list field's entries as a multiset: the entry texts in order, and how many times each text occurs. Each occurrence of a repeated
+// subrecord is one entry, and so is a single occurrence that is a value of several parts (an inventory entry [item, count]); only an
+// array of FormIDs (KWDA) is taken apart into its items.
+using Counts = std::unordered_map<std::string, int>;
 struct EntryList {
     std::vector<Value> items;
     std::vector<std::string> dumps;
-    std::unordered_set<std::string> set;
+    Counts count;
+    size_t total = 0;
 };
 EntryList EntriesOf(const std::vector<Value>& v) {
     EntryList e;
-    if (v.size() == 1 && v[0].kind() == Value::Kind::List) e.items = v[0].Items();
-    else e.items = v;
+    if (v.size() == 1 && v[0].kind() == Value::Kind::List) {
+        bool ids = true;
+        for (const auto& i : v[0].Items()) ids = ids && i.IsString() && IsFormIdStr(i.AsString());
+        if (ids) e.items = v[0].Items();  // an array of FormIDs, or an empty array
+        else e.items = v;
+    } else {
+        e.items = v;
+    }
     e.dumps.reserve(e.items.size());
     for (const auto& i : e.items) {
         e.dumps.push_back(Dump(i));
-        e.set.insert(e.dumps.back());
+        ++e.count[e.dumps.back()];
     }
+    e.total = e.dumps.size();
     return e;
+}
+int CountOf(const Counts& c, const std::string& d) {
+    auto it = c.find(d);
+    return it == c.end() ? 0 : it->second;
 }
 
 struct CopyInfo {
@@ -172,22 +217,36 @@ struct CopyInfo {
 };
 
 bool IsOwn(const std::string& cls) {
-    return cls == "new_value" || cls == "added" || cls == "removed" || cls == "new_entries" || cls == "removed_entries" || cls == "merged_plus_new";
+    return cls == "new_value" || cls == "added" || cls == "removed" || cls == "new_entries" || cls == "removed_entries" || cls == "merged_plus_new" ||
+           cls == "reordered";
+}
+// A row the record class and the rule statistics leave out.
+bool IsDerived(const std::string& cls) { return cls == "count_of_list" || cls == "unknown_text"; }
+
+// The subrecords that hold the length of a list.
+bool KnownCountSig(const std::string& sig) { return sig == "LLCT" || sig == "KSIZ" || sig == "COCT" || sig == "SPCT" || sig == "PRKZ"; }
+
+// How many entries a subrecord holds in a record: its occurrences, or the items of one array of FormIDs.
+size_t EntryCount(const SigMap& m, const std::string& sig) {
+    auto it = m.find(sig);
+    if (it == m.end()) return 0;
+    return EntriesOf(it->second).items.size();
 }
 
-// Judges the fields of one record: the patch's SigMap and each copy's.
+// Judges the fields of one record: the patch's SigMap and each copy's. Copies are in load order; the patch is the last map.
 class RecordJudge {
 public:
     RecordJudge(const Options& opt, const std::vector<CopyInfo>& copies, const std::vector<const SigMap*>& maps, int vanilla, int defining, int base)
         : opt_(opt), copies_(copies), maps_(maps), n_(static_cast<int>(copies.size())), V_(vanilla), D_(defining), B_(base) {}
 
-    FieldRow Judge(const std::string& path) const {
+    // False when the patch and every copy agree on the field (nothing was decided: no row).
+    bool Judge(const std::string& path, bool multi, FieldRow* out) const {
         const int n = n_, P = n_, W = n_ - 1;
         const bool whole = path.find_first_of(".[@") == std::string::npos;
         std::vector<std::vector<Value>> vals(static_cast<size_t>(n) + 1);
         for (int s = 0; s <= n; ++s) {
             vals[s] = Pick(*maps_[s], path);
-            if (whole) bashtags::SortIfSetLike(path, &vals[s]);
+            if (whole) bashtags::SortIfSetLike(path, &vals[s]);  // the order of a set-like list is no change
         }
         // Equal values are one group (the comparison is the diff's: floats within 2 ULP are the same).
         std::vector<int> g(static_cast<size_t>(n) + 1, -1);
@@ -200,6 +259,11 @@ public:
                 reps.push_back(s);
             }
         }
+        if (reps.size() == 1) return false;
+        bool unknown = false;
+        for (const auto& v : vals)
+            for (const auto& x : v) unknown = unknown || HasUnknown(x);
+
         std::vector<std::string> gtext(reps.size());
         std::vector<char> gdone(reps.size(), 0);
         auto text = [&](int grp) -> const std::string& {
@@ -215,6 +279,46 @@ public:
             row.nDistinct = static_cast<int>(d.size());
             row.conflict = d.size() > 1;
         }
+        // Contested: a copy other than the winner changed the field from the base and the winner does not hold its value.
+        for (int i = 0; i < n - 1; ++i)
+            if (g[i] != g[B_] && g[i] != g[W]) row.contested = true;
+
+        auto fillValues = [&]() {
+            const size_t mx = opt_.maxValueBytes;
+            const std::string& pt = text(g[P]);
+            row.valueLen = pt.size();
+            row.valueHash = Fnv1a(pt);
+            row.patch = Cut(pt, mx);
+            row.winner = Cut(text(g[W]), mx);
+            if (V_ >= 0) row.vanilla = Cut(text(g[V_]), mx);
+            if (D_ >= 0) row.defining = Cut(text(g[D_]), mx);
+            Value mj = Value::Map();
+            for (int i = 0; i < n; ++i) {
+                std::string label;
+                if (g[i] == g[W]) label = "=winner";
+                else if (V_ >= 0 && g[i] == g[V_]) label = "=vanilla";
+                else if (D_ >= 0 && g[i] == g[D_]) label = "=defining";
+                else if (g[i] == g[P]) label = "=patch";
+                else label = Cut(text(g[i]), mx);
+                mj.Set(copies_[i].name, Value::Str(label));
+            }
+            row.mastersJson = JsonOf(mj);
+        };
+
+        // Unread text and derived counts are not judged.
+        if (unknown) {
+            row.cls = "unknown_text";
+            fillValues();
+            *out = std::move(row);
+            return true;
+        }
+        if (whole && IsCountOfList(path, vals)) {
+            row.cls = "count_of_list";
+            fillValues();
+            *out = std::move(row);
+            return true;
+        }
+
         // The candidate rules. The copies that count are the ones after the base copy in load order.
         row.rWinner = g[P] == g[W];
         row.rBase = g[P] == g[B_];
@@ -227,8 +331,7 @@ public:
         row.rLastChange = g[P] == g[lc];
         row.rMerge = row.rLastChange;
 
-        const bool listLike = whole && IsListLike(vals);
-        // Entries of the list fields, computed once when needed.
+        const bool listLike = whole && (multi || IsListLike(vals));
         std::vector<EntryList> ent;
         auto entries = [&]() -> std::vector<EntryList>& {
             if (ent.empty()) {
@@ -238,9 +341,9 @@ public:
             return ent;
         };
         const bool flagsField = FlagsPath(path) && AllSingleInt(vals);
-
         if (listLike) {
-            row.rMerge = ListMerge(entries());
+            std::vector<EntryList>& all = entries();
+            row.rMerge = ExpectedMerge(all) == all[P].count;
         } else if (flagsField) {
             uint64_t b = static_cast<uint64_t>(vals[B_][0].AsInt()), setAny = 0, clearAny = 0;
             for (int i = B_ + 1; i < n; ++i) {
@@ -251,62 +354,37 @@ public:
             row.rMerge = static_cast<uint64_t>(vals[P][0].AsInt()) == ((b | setAny) & ~clearAny);
         }
 
-        // ---- the class
+        // The class. A copy is a source only when its value differs from the base's: a patch that goes back to the base value reverted.
         if (g[P] == g[W]) {
             row.cls = "kept_winner";
             row.source = copies_[W].name;
-            row.sources = {copies_[W].name};
-        } else if (D_ >= 0 && !copies_[D_].beth && g[P] == g[D_]) {
-            row.cls = "kept_defining";
-            row.source = copies_[D_].name;
+            row.sources = {row.source};
+        } else if (g[P] == g[B_]) {
+            row.cls = V_ >= 0 ? "reverted_vanilla" : "kept_defining";
+            row.source = copies_[B_].name;
             row.sources = {row.source};
         } else {
             int took = -1;
             for (int i = n - 2; i >= 0 && took < 0; --i)
                 if (!copies_[i].beth && g[i] == g[P]) took = i;
+            int beth = -1;
+            for (int i = n - 1; i >= 0 && beth < 0 && took < 0; --i)
+                if (copies_[i].beth && g[i] == g[P]) beth = i;
             if (took >= 0) {
                 row.cls = "took_master";
                 row.source = copies_[took].name;
                 row.sources = {row.source};
-            } else if (V_ >= 0 && g[P] == g[V_]) {
-                row.cls = "reverted_vanilla";
-                row.source = copies_[V_].name;
+            } else if (beth >= 0) {
+                row.cls = "took_bethesda";
+                row.source = copies_[beth].name;
                 row.sources = {row.source};
             } else {
-                int beth = -1;
-                for (int i = n - 1; i >= 0 && beth < 0; --i)
-                    if (copies_[i].beth && g[i] == g[P]) beth = i;
-                if (beth >= 0) {
-                    row.cls = "took_bethesda";
-                    row.source = copies_[beth].name;
-                    row.sources = {row.source};
-                } else {
-                    Structural(path, whole, listLike, flagsField, vals, g, entries, &row);
-                }
+                Structural(whole, listLike, flagsField, vals, entries, &row);
             }
         }
-
-        // ---- the values
-        const size_t mx = opt_.maxValueBytes;
-        const std::string& pt = text(g[P]);
-        row.valueLen = pt.size();
-        row.valueHash = Fnv1a(pt);
-        row.patch = Cut(pt, mx);
-        row.winner = Cut(text(g[W]), mx);
-        if (V_ >= 0) row.vanilla = Cut(text(g[V_]), mx);
-        if (D_ >= 0) row.defining = Cut(text(g[D_]), mx);
-        Value mj = Value::Map();
-        for (int i = 0; i < n; ++i) {
-            std::string label;
-            if (g[i] == g[W]) label = "=winner";
-            else if (V_ >= 0 && g[i] == g[V_]) label = "=vanilla";
-            else if (D_ >= 0 && g[i] == g[D_]) label = "=defining";
-            else if (g[i] == g[P]) label = "=patch";
-            else label = Cut(text(g[i]), mx);
-            mj.Set(copies_[i].name, Value::Str(label));
-        }
-        row.mastersJson = JsonOf(mj);
-        return row;
+        fillValues();
+        *out = std::move(row);
+        return true;
     }
 
 private:
@@ -324,56 +402,55 @@ private:
         return any;
     }
 
-    // r_merge of a list: base entries, plus entries the copies after the base added, minus entries they removed (as sets). When every list
-    // holds each entry key once, a key a copy changed takes that copy's entry (the last one's).
-    bool ListMerge(std::vector<EntryList>& ent) const {
-        const int n = n_, P = n_;
+    // A number that is the length of a list in the same record: the known count subrecords, and any whole-subrecord number that equals
+    // the entry count of one other subrecord in the patch and in every copy (the count varying between them).
+    bool IsCountOfList(const std::string& path, const std::vector<std::vector<Value>>& vals) const {
+        if (path.size() != 4 || !AllSingleInt(vals)) return false;
+        if (KnownCountSig(path)) return true;
+        std::set<std::string> sigs;
+        for (const auto& m : maps_)
+            for (const auto& e : *m)
+                if (e.first != path && e.first[0] != '<') sigs.insert(e.first);
+        for (const auto& sig : sigs) {
+            bool all = true, varies = false;
+            size_t first = 0;
+            for (size_t s = 0; s < maps_.size() && all; ++s) {
+                const size_t c = EntryCount(*maps_[s], sig);
+                all = static_cast<int64_t>(c) == vals[s][0].AsInt();
+                if (s == 0) first = c;
+                else if (c != first) varies = true;
+            }
+            if (all && varies) return true;
+        }
+        return false;
+    }
+
+    // The multiset a merge of the copies after the base copy gives: base entries minus those a copy removed, plus those a copy added.
+    Counts ExpectedMerge(const std::vector<EntryList>& ent) const {
         const EntryList& B = ent[B_];
-        bool unique = true;
-        auto keysUnique = [&](const EntryList& e) {
-            std::unordered_set<std::string> k;
-            for (const auto& i : e.items)
-                if (!k.insert(bashtags::EntryKey(i)).second) return false;
-            return true;
-        };
-        if (n - 1 > B_) {
-            unique = keysUnique(B);
-            for (int i = B_ + 1; i < n && unique; ++i) unique = keysUnique(ent[i]);
-        }
-        std::unordered_set<std::string> result;
-        if (unique) {
-            std::map<std::string, std::string> byKey;
-            for (size_t k = 0; k < B.items.size(); ++k) byKey[bashtags::EntryKey(B.items[k])] = B.dumps[k];
-            for (int i = B_ + 1; i < n; ++i) {
-                const EntryList& E = ent[i];
-                std::unordered_set<std::string> keys;
-                for (size_t k = 0; k < E.items.size(); ++k) keys.insert(bashtags::EntryKey(E.items[k]));
-                for (const auto& bi : B.items) {
-                    const std::string bk = bashtags::EntryKey(bi);
-                    if (!keys.count(bk)) byKey.erase(bk);  // a base entry this copy dropped
-                }
-                for (size_t k = 0; k < E.items.size(); ++k)
-                    if (!B.set.count(E.dumps[k])) byKey[bashtags::EntryKey(E.items[k])] = E.dumps[k];
+        Counts rem, add;
+        for (int i = B_ + 1; i < n_; ++i) {
+            for (const auto& e : B.count) {
+                const int c = CountOf(ent[i].count, e.first);
+                if (e.second > c) rem[e.first] = std::max(rem[e.first], e.second - c);
             }
-            for (const auto& e : byKey) result.insert(e.second);
-        } else {
-            std::unordered_set<std::string> removed, added;
-            for (int i = B_ + 1; i < n; ++i) {
-                for (const auto& d : B.dumps)
-                    if (!ent[i].set.count(d)) removed.insert(d);
-                for (const auto& d : ent[i].dumps)
-                    if (!B.set.count(d)) added.insert(d);
+            for (const auto& e : ent[i].count) {
+                const int b = CountOf(B.count, e.first);
+                if (e.second > b) add[e.first] = std::max(add[e.first], e.second - b);
             }
-            for (const auto& d : B.dumps)
-                if (!removed.count(d)) result.insert(d);
-            for (const auto& d : added) result.insert(d);
         }
-        return result == ent[P].set;
+        Counts r;
+        for (const auto& e : B.count) {
+            const int v = std::max(0, e.second - CountOf(rem, e.first)) + CountOf(add, e.first);
+            if (v > 0) r[e.first] = v;
+        }
+        for (const auto& e : add)
+            if (!B.count.count(e.first)) r[e.first] = e.second;
+        return r;
     }
 
     template <class EntriesFn>
-    void Structural(const std::string& path, bool whole, bool listLike, bool flagsField, const std::vector<std::vector<Value>>& vals,
-                    const std::vector<int>& g, EntriesFn& entries, FieldRow* row) const {
+    void Structural(bool whole, bool listLike, bool flagsField, const std::vector<std::vector<Value>>& vals, EntriesFn& entries, FieldRow* row) const {
         const int n = n_, P = n_;
         const int bi = B_;
         auto name = [&](int i) { return copies_[i].name; };
@@ -387,7 +464,8 @@ private:
         bool anyCopy = false;
         for (int i = 0; i < n; ++i) anyCopy = anyCopy || !vals[i].empty();
 
-        // Arrays compared position by position.
+        // Arrays compared position by position. Positions where every source agrees say nothing; at the others an element equal to the
+        // base's is the base's, else the last copy with the element supplied it. Two or more suppliers (the base counts) make a merge.
         {
             std::vector<ElemView> views(static_cast<size_t>(n) + 1);
             bool ok = true, hex = false, items = false;
@@ -403,29 +481,34 @@ private:
                 for (int s = 1; s <= n; ++s) same = same && views[s].size() == views[0].size();
                 if (same && views[0].size() > 0) {
                     std::map<std::string, size_t> share;
-                    size_t bad = 0;
+                    bool bad = false, baseUsed = false;
                     std::set<int> contrib;
-                    for (size_t k = 0; k < views[P].size(); ++k) {
+                    for (size_t k = 0; k < views[P].size() && !bad; ++k) {
+                        bool agree = true;
+                        for (int s = 0; s < n && agree; ++s) agree = ElemEq(views[s], k, views[P], k);
+                        if (agree) continue;
                         if (ElemEq(views[bi], k, views[P], k)) {
                             ++share["base"];
+                            baseUsed = true;
                             continue;
                         }
                         int from = -1;
                         for (int i = n - 1; i >= 0 && from < 0; --i)
                             if (ElemEq(views[i], k, views[P], k)) from = i;
                         if (from < 0) {
-                            ++bad;
+                            bad = true;
                             break;
                         }
                         ++share[name(from)];
                         contrib.insert(from);
                     }
-                    if (!bad && contrib.size() >= 2) {
+                    if (!bad && contrib.size() + (baseUsed ? 1 : 0) >= 2) {
                         Value d = Value::Map();
                         for (const auto& e : share) d.Set(e.first, Value::Int(static_cast<int64_t>(e.second)));
-                        std::vector<std::string> src;
-                        for (int c : contrib) src.push_back(name(c));
-                        finish("elementwise_merge", src, &d);
+                        std::set<std::string> src;
+                        for (int c : contrib) src.insert(name(c));
+                        if (baseUsed) src.insert(name(bi));
+                        finish("elementwise_merge", {src.begin(), src.end()}, &d);
                         return;
                     }
                 }
@@ -437,31 +520,33 @@ private:
         if (listLike) {
             std::vector<EntryList>& ent = entries();
             const EntryList& EP = ent[P];
-            std::unordered_set<std::string> anySet;
-            for (int i = 0; i < n; ++i) anySet.insert(ent[i].set.begin(), ent[i].set.end());
+            // The most any copy holds of each entry; P's entries beyond that are new.
+            Counts maxC;
+            for (int i = 0; i < n; ++i)
+                for (const auto& e : ent[i].count) maxC[e.first] = std::max(maxC[e.first], e.second);
             size_t nNew = 0;
-            std::unordered_set<std::string> comp;
-            for (const auto& d : EP.set) {
-                if (anySet.count(d)) comp.insert(d);
-                else ++nNew;
+            Counts comp;  // P's entries some copy has
+            for (const auto& e : EP.count) {
+                const int have = std::min(e.second, CountOf(maxC, e.first));
+                if (have > 0) comp[e.first] = have;
+                nNew += static_cast<size_t>(e.second - have);
             }
             // The copies that hold every entry of P that some copy has.
             std::vector<int> holders;
             for (int i = 0; i < n; ++i) {
                 bool all = true;
-                for (const auto& d : comp)
-                    if (!ent[i].set.count(d)) {
+                for (const auto& e : comp)
+                    if (CountOf(ent[i].count, e.first) < e.second) {
                         all = false;
                         break;
                     }
                 if (all) holders.push_back(i);
             }
             const EntryList& B = ent[bi];
-            // Labels of the entries, for the detail.
             auto label = [&](const std::string& d) -> std::string {
-                if (B.set.count(d)) return "base";
+                if (CountOf(B.count, d) > 0) return "base";
                 for (int i = n - 1; i >= 0; --i)
-                    if (ent[i].set.count(d)) return name(i);
+                    if (CountOf(ent[i].count, d) > 0) return name(i);
                 return "new";
             };
             auto detail = [&](std::vector<std::string>* srcs) {
@@ -483,7 +568,7 @@ private:
                     if (seen.insert(dump).second) add(dump, label(dump));
                 for (int i = 0; i < n; ++i)
                     for (const auto& dump : ent[i].dumps)
-                        if (!EP.set.count(dump) && seen.insert(dump).second) add(dump, "removed");
+                        if (!EP.count.count(dump) && seen.insert(dump).second) add(dump, "removed");
                 d.Set("entries", std::move(list));
                 d.Set("more", Value::Int(static_cast<int64_t>(more)));
                 Value c = Value::Map();
@@ -497,9 +582,9 @@ private:
             if (!holders.empty()) {
                 if (nNew == 0) {
                     bool sameSet = false;
-                    for (int h : holders) sameSet = sameSet || ent[h].set.size() == EP.set.size();
+                    for (int h : holders) sameSet = sameSet || ent[h].total == EP.total;
                     if (sameSet) {
-                        finish("new_value", {}, nullptr);  // the same entries in another order (or listed another number of times)
+                        finish("reordered", {}, nullptr);  // the same entries as a copy has, in another order
                     } else {
                         Value d = detail(nullptr);
                         finish("removed_entries", {}, &d);
@@ -517,36 +602,25 @@ private:
                 finish("merged_plus_new", srcs, &d);
                 return;
             }
-            bool keepAll = true;
-            for (const auto& x : B.set)
-                if (!EP.set.count(x)) {
-                    keepAll = false;
-                    break;
-                }
-            for (int i = 0; i < n && keepAll; ++i) {
-                if (i == bi) continue;
-                for (const auto& x : ent[i].dumps)
-                    if (!B.set.count(x) && !EP.set.count(x)) {
-                        keepAll = false;
-                        break;
-                    }
-            }
-            finish(keepAll ? "merged_union" : "merged_partial", srcs, &d);
+            // A union keeps the base entries no copy removed and every entry a copy added, and nothing else.
+            finish(ExpectedMerge(ent) == EP.count ? "merged_union" : "merged_partial", srcs, &d);
             return;
         }
 
         if (flagsField) {
             const uint64_t pv = static_cast<uint64_t>(vals[P][0].AsInt());
+            const uint64_t bv = static_cast<uint64_t>(vals[bi][0].AsInt());
             std::map<std::string, int64_t> share;
             std::set<int> contrib;
-            bool ok = true;
+            bool ok = true, baseUsed = false;
             for (int b = 0; b < 64 && ok; ++b) {
                 const uint64_t m = 1ull << b;
-                bool differs = (pv & m) != (static_cast<uint64_t>(vals[bi][0].AsInt()) & m);
-                for (int i = 0; i < n && !differs; ++i) differs = (static_cast<uint64_t>(vals[i][0].AsInt()) & m) != (static_cast<uint64_t>(vals[bi][0].AsInt()) & m);
+                bool differs = (pv & m) != (bv & m);
+                for (int i = 0; i < n && !differs; ++i) differs = (static_cast<uint64_t>(vals[i][0].AsInt()) & m) != (bv & m);
                 if (!differs) continue;
-                if ((pv & m) == (static_cast<uint64_t>(vals[bi][0].AsInt()) & m)) {
+                if ((pv & m) == (bv & m)) {
                     ++share["base"];
+                    baseUsed = true;
                     continue;
                 }
                 int from = -1;
@@ -559,22 +633,21 @@ private:
                 ++share[name(from)];
                 contrib.insert(from);
             }
-            if (ok && contrib.size() >= 2) {
+            if (ok && contrib.size() + (baseUsed ? 1 : 0) >= 2) {
                 Value d = Value::Map();
                 for (const auto& e : share) d.Set(e.first, Value::Int(e.second));
-                std::vector<std::string> src;
-                for (int c : contrib) src.push_back(name(c));
-                finish("flag_merge", src, &d);
+                std::set<std::string> src;
+                for (int c : contrib) src.insert(name(c));
+                if (baseUsed) src.insert(name(bi));
+                finish("flag_merge", {src.begin(), src.end()}, &d);
                 return;
             }
             finish("new_value", {}, nullptr);
             return;
         }
-        (void)path;
         if (vals[P].empty() && anyCopy) finish("removed", {}, nullptr);
         else if (!vals[P].empty() && !anyCopy) finish("added", {}, nullptr);
         else finish("new_value", {}, nullptr);
-        (void)g;
     }
 
     const Options& opt_;
@@ -605,6 +678,26 @@ bool Disabled(const SigMap& m) {
     return !p.empty() && p[0].IsString() && p[0].AsString() == "skyrim.esm:000014" && !f.empty() && (f[0].kind() == Value::Kind::Int) && (f[0].AsInt() & 1);
 }
 
+double Dist(const double* a, const double* b) {
+    return std::sqrt((a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1]) + (a[2] - b[2]) * (a[2] - b[2]));
+}
+// Positions are floats: the difference that is jitter grows with the size of the coordinates.
+double PosTol(const double* a, const double* b) {
+    double m = 0;
+    for (int i = 0; i < 3; ++i) m = std::max(m, std::max(std::fabs(a[i]), std::fabs(b[i])));
+    return 0.01 + 1e-6 * m;
+}
+// The largest difference of the three rotation angles, each taken modulo a full turn.
+double AngleDelta(const double* a, const double* b) {
+    const double tp = 6.283185307179586;
+    double m = 0;
+    for (int i = 0; i < 3; ++i) {
+        const double d = std::fmod(std::fabs(a[i] - b[i]), tp);
+        m = std::max(m, std::min(d, tp - d));
+    }
+    return m;
+}
+
 }  // namespace
 
 // ---- the scanner --------------------------------------------------------------------------------------------------------
@@ -616,9 +709,22 @@ struct Scanner::Impl {
     std::set<std::string> ambiguous;
     std::map<std::wstring, bool> sameCache;
 
+    std::set<std::string> ccc;  // Skyrim.ccc: Creation Club plugin names, lower case
+
     Impl(const PatternCatalog& c, Options o) : cat(c), opt(std::move(o)) {
         masters = opt.masterCache ? opt.masterCache : std::make_shared<profile::MasterCache>(cat, opt.masterCacheBytes);
+        if (!opt.cccPath.empty()) {
+            std::ifstream f(opt.cccPath);
+            std::string line;
+            while (std::getline(f, line)) {
+                while (!line.empty() && (line.back() == '' || line.back() == ' ')) line.pop_back();
+                if (!line.empty()) ccc.insert(Lower(line));
+            }
+        }
     }
+
+    // One of the 80 Bethesda plugins (by name), or a Creation Club plugin the Skyrim.ccc lists.
+    bool IsBethesda(const std::string& name) const { return profile::IsBethesdaPlugin(name) || ccc.count(Lower(name)) > 0; }
 
     // The file a master name stands for: the plugin's own folder first, then the data folders; two different files of one name are
     // reported ambiguous (the first is used).
@@ -668,7 +774,7 @@ std::vector<std::string> Scanner::TakeAmbiguous() {
     return out;
 }
 
-bool Scanner::Run(const std::wstring& path, PluginResult* out, std::string* error) {
+bool Scanner::Run(const std::wstring& path, PluginResult* out, std::string* error, const BatchSink* sink) {
     const auto t0 = std::chrono::steady_clock::now();
     *out = PluginResult();
     out->path = path;
@@ -703,7 +809,7 @@ bool Scanner::Run(const std::wstring& path, PluginResult* out, std::string* erro
     for (size_t i = 0; i < M; ++i) {
         MasterInfo mi;
         mi.name = names[i];
-        mi.bethesda = profile::IsBethesdaPlugin(names[i]);
+        mi.bethesda = I.IsBethesda(names[i]);
         if (!mi.bethesda) ++out->modMasters;
         std::wstring mpath;
         if (I.Locate(rawMasters[i], ownDir, &mpath, &mi.note)) {
@@ -736,15 +842,18 @@ bool Scanner::Run(const std::wstring& path, PluginResult* out, std::string* erro
                     }
         }
     }
-    // The masters in load order (the last one that has a record wins); a master the load order does not name loads first.
+    // The masters in load order (the last one that has a record wins). A master the load order does not name keeps its place in the master
+    // list relative to the ones it does name: it sorts right after the last named master before it (the first place, when none is).
     std::vector<size_t> byLoad(M);
     {
         std::map<std::string, size_t> rank;
         for (size_t k = 0; k < I.opt.loadOrder.size(); ++k) rank.emplace(Lower(I.opt.loadOrder[k]), k + 1);
-        std::vector<size_t> key(M, 0);
+        std::vector<double> key(M, 0);
+        double prev = 0;
         for (size_t k = 0; k < M; ++k) {
             auto it = rank.find(Lower(names[k]));
-            key[k] = it == rank.end() ? 0 : it->second;
+            if (it != rank.end()) prev = static_cast<double>(it->second), key[k] = prev;
+            else key[k] = prev > 0 ? prev + 0.5 : 0;
             byLoad[k] = k;
         }
         std::stable_sort(byLoad.begin(), byLoad.end(), [&](size_t a, size_t b) { return key[a] < key[b]; });
@@ -752,6 +861,13 @@ bool Scanner::Run(const std::wstring& path, PluginResult* out, std::string* erro
 
     std::vector<bool> ownerSeen(M, false);
     const auto& recs = P.records();
+    auto push = [&](RecordRow&& rr) {
+        out->rows.push_back(std::move(rr));
+        if (sink && I.opt.batchRecords && out->rows.size() >= I.opt.batchRecords) {
+            (*sink)(*out);
+            out->rows.clear();
+        }
+    };
     for (size_t ri = 1; ri < recs.size(); ++ri) {
         const Record& r = recs[ri];
         ++out->records;
@@ -759,32 +875,28 @@ bool Scanner::Run(const std::wstring& path, PluginResult* out, std::string* erro
         if (idx >= M) continue;
         ++out->overrides;
         RecordRow rr;
-        {
-            std::string k = P.FormKey(r.formId);
-            rr.formKey = Lower(k);
-        }
+        rr.formKey = Lower(P.FormKey(r.formId));
         rr.type = r.type;
         if (r.flags & 0x20) {
             rr.status = "ok";
             rr.recordClass = "deleted";
-            out->rows.push_back(std::move(rr));
             ++out->scanned;
+            push(std::move(rr));
             continue;
         }
         if (!mp[idx]) {
             rr.status = "unresolved_owner";
-            out->rows.push_back(std::move(rr));
+            push(std::move(rr));
             continue;
         }
         // The copies, in load order.
         std::vector<CopyInfo> copies;
-        bool anyMissing = false;
         size_t lastFoundPos = 0;
         std::vector<size_t> missingPos;
         for (size_t oi = 0; oi < M; ++oi) {
             const size_t j = byLoad[oi];
             if (!mp[j]) {
-                if (j != idx) anyMissing = true, missingPos.push_back(oi);
+                if (j != idx) missingPos.push_back(oi);
                 continue;
             }
             if (idxIn[j][idx] < 0) continue;
@@ -800,24 +912,38 @@ bool Scanner::Run(const std::wstring& path, PluginResult* out, std::string* erro
             }
         }
         if (copies.empty()) {
-            rr.status = anyMissing ? "base_unknown_missing" : "injected";
-            out->rows.push_back(std::move(rr));
+            rr.status = missingPos.empty() ? "injected" : "base_unknown_missing";
+            push(std::move(rr));
             continue;
         }
+        // A missing master that loads after the last copy found may have supplied the record: nothing is decided. One that loads earlier
+        // may have held a copy too: the decisions are written, marked incomplete.
         bool missingAfter = false;
         for (size_t p : missingPos) missingAfter = missingAfter || p > lastFoundPos;
         if (missingAfter) {
             rr.status = "base_unknown_missing";
-            out->rows.push_back(std::move(rr));
+            push(std::move(rr));
             continue;
         }
         bool amb = false;
         for (const auto& c : copies) amb = amb || !out->masters[c.master].note.empty();
         if (amb) {
             rr.status = "base_unknown_ambiguous";
-            out->rows.push_back(std::move(rr));
+            push(std::move(rr));
             continue;
         }
+        int V = -1, D = -1;
+        for (int i = 0; i < static_cast<int>(copies.size()); ++i) {
+            if (copies[i].beth) V = i;
+            if (copies[i].master == idx) D = i;
+        }
+        // The owner has no such record, another master does: the record is injected by that master; its defining copy does not exist.
+        if (D < 0) {
+            rr.status = "injected_by_master";
+            push(std::move(rr));
+            continue;
+        }
+        const bool incomplete = !missingPos.empty();
         // Decode the patch and each copy once.
         const int n = static_cast<int>(copies.size());
         std::vector<SigMap> decoded(static_cast<size_t>(n) + 1);
@@ -825,20 +951,15 @@ bool Scanner::Run(const std::wstring& path, PluginResult* out, std::string* erro
         for (int i = 0; i < n && readable; ++i) readable = recdiff::Decode(*copies[i].pl, *copies[i].rec, &decoded[i]);
         if (!readable) {
             rr.status = "unreadable";
-            out->rows.push_back(std::move(rr));
+            push(std::move(rr));
             continue;
         }
         std::vector<const SigMap*> maps(static_cast<size_t>(n) + 1);
         for (int i = 0; i <= n; ++i) maps[i] = &decoded[i];
-        rr.status = "ok";
+        rr.status = incomplete ? "copies_incomplete" : "ok";
         if (auto e = decoded[n].find("EDID"); e != decoded[n].end() && !e->second.empty() && e->second[0].IsString()) rr.edid = e->second[0].AsString();
 
-        int V = -1, D = -1;
-        for (int i = 0; i < n; ++i) {
-            if (copies[i].beth) V = i;
-            if (copies[i].master == idx) D = i;
-        }
-        const int B = V >= 0 ? V : D >= 0 ? D : 0;
+        const int B = V >= 0 ? V : D;
         const int W = n - 1;
         rr.nCopies = n;
         {
@@ -847,35 +968,62 @@ bool Scanner::Run(const std::wstring& path, PluginResult* out, std::string* erro
             rr.copiesJson = JsonOf(cj);
         }
         rr.winner = copies[W].name;
-        if (D >= 0) rr.defining = copies[D].name;
+        rr.defining = copies[D].name;
         if (!out->masters[idx].bethesda) ownerSeen[idx] = true;
 
-        // The fields: those the patch and some copy disagree on.
+        // The fields: those the patch and some copy disagree on. A field under a repeated subrecord, or inside a list of structures, is the
+        // whole subrecord: a list is judged as one list whatever its length in each copy.
         std::vector<std::vector<std::string>> chg(static_cast<size_t>(n));
         std::set<std::string> uni;
         for (int i = 0; i < n; ++i) {
             chg[i] = recdiff::ChangedFields(decoded[n], decoded[i]);
-            uni.insert(chg[i].begin(), chg[i].end());
+            for (const auto& p : chg[i]) {
+                const size_t dot = p.find('.');
+                if (p[0] == '<' || dot == std::string::npos) {
+                    uni.insert(p);
+                    continue;
+                }
+                const std::string sig = p.substr(0, 4);
+                bool list = I.cat.IsMulti(r.type, sig);
+                for (const SigMap* m : maps) {
+                    auto it = m->find(sig);
+                    if (it == m->end()) continue;
+                    if (it->second.size() > 1) list = true;
+                    if (it->second.size() == 1 && it->second[0].kind() == Value::Kind::List && !it->second[0].Items().empty() &&
+                        it->second[0].Items()[0].kind() == Value::Kind::Map)
+                        list = true;
+                }
+                uni.insert(list ? sig : p);
+            }
         }
         rr.nFields = static_cast<int>(chg[W].size());
+        RecordJudge judge(I.opt, copies, maps, V, D, B);
+        rr.fields.reserve(uni.size());
+        for (const auto& path2 : uni) {
+            FieldRow f;
+            const bool multi = path2[0] != '<' && path2.find('.') == std::string::npos && I.cat.IsMulti(r.type, path2.substr(0, 4));
+            if (judge.Judge(path2, multi, &f)) {
+                f.incomplete = incomplete;
+                rr.fields.push_back(std::move(f));
+            }
+        }
         {
             std::set<std::string> allSigs, changedSigs;
             for (const auto& m : maps)
                 for (const auto& e : *m)
                     if (e.first != recdiff::kHeaderFlags32) allSigs.insert(e.first);
-            for (const auto& p : uni) changedSigs.insert(p[0] == '<' ? p : p.substr(0, 4));
+            for (const auto& f : rr.fields) changedSigs.insert(f.field[0] == '<' ? f.field : f.field.substr(0, 4));
             rr.nSame = static_cast<int>(allSigs.size() - std::min(allSigs.size(), changedSigs.size()));
         }
-        RecordJudge judge(I.opt, copies, maps, V, D, B);
-        rr.fields.reserve(uni.size());
-        for (const auto& path2 : uni) rr.fields.push_back(judge.Judge(path2));
 
-        // The record: its sources, and its class.
+        // The record: its sources, and its class. Derived counts and unread text are left out.
         std::map<std::string, int> srcCount;
-        int own = 0, fromSource = 0, winnerKept = 0;
+        int own = 0, winnerKept = 0;
         std::set<std::string> distinct;
         for (const auto& f : rr.fields) {
             if (f.conflict) ++rr.nConflict;
+            if (f.contested) ++rr.nContested;
+            if (IsDerived(f.cls)) continue;
             if (IsOwn(f.cls)) {
                 ++own;
                 ++srcCount["(own)"];
@@ -883,7 +1031,6 @@ bool Scanner::Run(const std::wstring& path, PluginResult* out, std::string* erro
                 ++winnerKept;
                 ++srcCount[f.source];
             } else {
-                ++fromSource;
                 for (const auto& s : f.sources) {
                     ++srcCount[s];
                     distinct.insert(s);
@@ -895,39 +1042,46 @@ bool Scanner::Run(const std::wstring& path, PluginResult* out, std::string* erro
             for (const auto& e : srcCount) sj.Set(e.first, Value::Int(e.second));
             rr.sourcesJson = JsonOf(sj);
         }
-        bool equalsOther = false;
-        for (int i = 0; i < n - 1 && !equalsOther; ++i) equalsOther = chg[i].empty();
+        bool equalsVanilla = V >= 0 && V != W && chg[V].empty(), equalsOther = false;
+        for (int i = 0; i < n - 1 && !equalsOther; ++i) equalsOther = i != V && chg[i].empty();
         if (chg[W].empty()) rr.recordClass = "identical_winner";
+        else if (equalsVanilla) rr.recordClass = "forward_vanilla";
         else if (equalsOther) rr.recordClass = "forward_master";
-        else if (own > 0 && fromSource == 0) rr.recordClass = "own_edit";
+        else if (own > 0 && distinct.empty() && winnerKept == 0) rr.recordClass = "own_edit";
+        else if (own > 0 && distinct.empty()) rr.recordClass = "own_edit";
+        else if (own > 0 && distinct.size() + (winnerKept ? 1 : 0) < 2) rr.recordClass = "partial";
         else if (distinct.size() + (winnerKept ? 1 : 0) >= 2) rr.recordClass = "mixed";
-        else if (own > 0) rr.recordClass = "partial";
-        else rr.recordClass = "mixed";
+        else if (distinct.empty()) rr.recordClass = "identical_winner";  // only derived counts differ from the winner
+        else if (V >= 0 && *distinct.begin() == copies[V].name) rr.recordClass = "forward_vanilla";  // one source and no own values
+        else rr.recordClass = "forward_master";
 
         if (RefTypes().count(r.type)) {
             double pp[3], pr[3], wp[3], wr[3], bp[3], br[3];
             const bool havePos = Position(decoded[n], pp, pr);
             const bool haveW = havePos && Position(decoded[W], wp, wr);
             const bool haveB = havePos && Position(decoded[B], bp, br);
-            auto dist = [](const double* a, const double* b) {
-                return std::sqrt((a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1]) + (a[2] - b[2]) * (a[2] - b[2]));
-            };
             if (haveW) {
-                rr.posDelta = dist(pp, wp);
-                double m = 0;
-                for (int i = 0; i < 3; ++i) m = std::max(m, std::fabs(pr[i] - wr[i]));
-                rr.rotDelta = m;
+                rr.posDelta = Dist(pp, wp);
+                rr.rotDelta = AngleDelta(pr, wr);
             }
-            if (haveB) rr.posDeltaBase = dist(pp, bp);
-            const Record* wrec = copies[W].rec;
-            bool disabled = (r.flags & 0x800u) && !(wrec->flags & 0x800u);
+            if (haveB) rr.posDeltaBase = Dist(pp, bp);
+            bool disabled = (r.flags & 0x800u) && !(copies[W].rec->flags & 0x800u);
             if (!disabled && Disabled(decoded[n]) && !Disabled(decoded[W])) disabled = true;
             if (!disabled && havePos && pp[2] <= -30000.0 && !(haveW && wp[2] <= -30000.0)) disabled = true;
-            if (disabled) rr.recordClass = "disabled";
-            else if ((rr.posDelta && *rr.posDelta > 0.01) || (rr.rotDelta && *rr.rotDelta > 1e-4)) rr.recordClass = "moved";
+            if (disabled) {
+                rr.recordClass = "disabled";
+            } else if (haveW && (*rr.posDelta > PosTol(pp, wp) || *rr.rotDelta > 1e-4)) {
+                // The placement is a master's own when some other copy has this position and rotation.
+                bool asMaster = false;
+                for (int i = 0; i < n - 1 && !asMaster; ++i) {
+                    double cp[3], cr[3];
+                    asMaster = Position(decoded[i], cp, cr) && Dist(pp, cp) <= PosTol(pp, cp) && AngleDelta(pr, cr) <= 1e-4;
+                }
+                rr.recordClass = asMaster ? "moved_as_master" : "moved";
+            }
         }
         ++out->scanned;
-        out->rows.push_back(std::move(rr));
+        push(std::move(rr));
     }
     for (size_t i = 0; i < M; ++i)
         if (ownerSeen[i]) ++out->ownerMods;
@@ -936,24 +1090,34 @@ bool Scanner::Run(const std::wstring& path, PluginResult* out, std::string* erro
     return true;
 }
 
-
 // ---- the database -------------------------------------------------------------------------------------------------------
 
-const char* SchemaSql() {
+namespace {
+const char* TablesSql() {
     return R"(
 CREATE TABLE IF NOT EXISTS plugins(id INTEGER PRIMARY KEY, slice TEXT, name TEXT, path TEXT, mod_masters INTEGER, masters_json TEXT,
   patch_like INTEGER, owner_mods INTEGER, desc_tags INTEGER, records INTEGER, overrides INTEGER, scanned_records INTEGER, status TEXT, error TEXT);
 CREATE TABLE IF NOT EXISTS records(id INTEGER PRIMARY KEY, plugin_id INTEGER, form_key TEXT, type TEXT, edid TEXT, status TEXT, record_class TEXT,
-  n_copies INTEGER, copies_json TEXT, winner TEXT, defining TEXT, n_fields INTEGER, n_conflict INTEGER, n_same INTEGER, sources_json TEXT,
-  pos_delta REAL, pos_delta_base REAL, rot_delta REAL);
+  n_copies INTEGER, copies_json TEXT, winner TEXT, defining TEXT, n_fields INTEGER, n_conflict INTEGER, n_contested INTEGER, n_same INTEGER,
+  sources_json TEXT, pos_delta REAL, pos_delta_base REAL, rot_delta REAL);
 CREATE TABLE IF NOT EXISTS decisions(id INTEGER PRIMARY KEY, record_id INTEGER, plugin_id INTEGER, type TEXT, field TEXT, class TEXT, source TEXT,
-  conflict INTEGER, n_distinct INTEGER, r_winner INTEGER, r_last_change INTEGER, r_merge INTEGER, r_base INTEGER, vanilla TEXT, defining TEXT,
-  winner TEXT, masters_json TEXT, patch TEXT, value_len INTEGER, value_hash TEXT, detail_json TEXT);
+  conflict INTEGER, contested INTEGER, incomplete INTEGER, n_distinct INTEGER, r_winner INTEGER, r_last_change INTEGER, r_merge INTEGER, r_base INTEGER,
+  vanilla TEXT, defining TEXT, winner TEXT, masters_json TEXT, patch TEXT, value_len INTEGER, value_hash TEXT, detail_json TEXT);
 CREATE TABLE IF NOT EXISTS meta(key TEXT, value TEXT);
+)";
+}
+const char* IndexesSql() {
+    return R"(
 CREATE INDEX IF NOT EXISTS decisions_type_field ON decisions(type, field);
 CREATE INDEX IF NOT EXISTS decisions_class ON decisions(class);
 CREATE INDEX IF NOT EXISTS records_plugin ON records(plugin_id);
 )";
+}
+}  // namespace
+
+const char* SchemaSql() {
+    static const std::string all = std::string(TablesSql()) + IndexesSql();
+    return all.c_str();
 }
 
 namespace {
@@ -1018,16 +1182,18 @@ public:
             *error = "cannot open " + Narrow(path) + ": " + (db_ ? sqlite3_errmsg(db_) : "out of memory");
             return false;
         }
+        sqlite3_busy_timeout(db_, 60000);  // another run appending to the same file: wait for it
         sqlite3_exec(db_, "PRAGMA journal_mode=MEMORY; PRAGMA synchronous=OFF;", nullptr, nullptr, nullptr);
         char* msg = nullptr;
-        if (sqlite3_exec(db_, SchemaSql(), nullptr, nullptr, &msg) != SQLITE_OK) {
+        if (sqlite3_exec(db_, TablesSql(), nullptr, nullptr, &msg) != SQLITE_OK) {
             *error = std::string("schema: ") + (msg ? msg : "?");
             sqlite3_free(msg);
             return false;
         }
         if (!plugin_.Prepare(db_, "INSERT INTO plugins(slice,name,path,mod_masters,masters_json,patch_like,owner_mods,desc_tags,records,overrides,scanned_records,status,error) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)") ||
-            !record_.Prepare(db_, "INSERT INTO records(plugin_id,form_key,type,edid,status,record_class,n_copies,copies_json,winner,defining,n_fields,n_conflict,n_same,sources_json,pos_delta,pos_delta_base,rot_delta) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)") ||
-            !decision_.Prepare(db_, "INSERT INTO decisions(record_id,plugin_id,type,field,class,source,conflict,n_distinct,r_winner,r_last_change,r_merge,r_base,vanilla,defining,winner,masters_json,patch,value_len,value_hash,detail_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")) {
+            !pluginEnd_.Prepare(db_, "UPDATE plugins SET patch_like=?, owner_mods=?, records=?, overrides=?, scanned_records=?, status=?, error=? WHERE id=?") ||
+            !record_.Prepare(db_, "INSERT INTO records(plugin_id,form_key,type,edid,status,record_class,n_copies,copies_json,winner,defining,n_fields,n_conflict,n_contested,n_same,sources_json,pos_delta,pos_delta_base,rot_delta) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)") ||
+            !decision_.Prepare(db_, "INSERT INTO decisions(record_id,plugin_id,type,field,class,source,conflict,contested,incomplete,n_distinct,r_winner,r_last_change,r_merge,r_base,vanilla,defining,winner,masters_json,patch,value_len,value_hash,detail_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")) {
             *error = std::string("prepare: ") + sqlite3_errmsg(db_);
             return false;
         }
@@ -1035,10 +1201,21 @@ public:
     }
     void Close() {
         plugin_.Reset();
+        pluginEnd_.Reset();
         record_.Reset();
         decision_.Reset();
         if (db_) sqlite3_close(db_);
         db_ = nullptr;
+    }
+    // After the bulk inserts: building an index once is much cheaper than keeping it while rows go in.
+    bool CreateIndexes(std::string* error) {
+        char* msg = nullptr;
+        if (sqlite3_exec(db_, IndexesSql(), nullptr, nullptr, &msg) != SQLITE_OK) {
+            *error = std::string("indexes: ") + (msg ? msg : "?");
+            sqlite3_free(msg);
+            return false;
+        }
+        return true;
     }
     bool Meta(const std::string& k, const std::string& v) {
         Stmt s;
@@ -1047,37 +1224,41 @@ public:
         s.Text(2, v);
         return s.Run();
     }
-    // One transaction for one plugin.
-    bool Write(const std::string& slice, const PluginResult& p, std::string* error) {
+    // One transaction for one batch of a plugin's records. The first batch inserts the plugin's row (*pluginId 0); the last one (`final`)
+    // brings its counts and status up to date.
+    bool Write(const std::string& slice, const PluginResult& p, int64_t* pluginId, bool final, std::string* error) {
         if (sqlite3_exec(db_, "BEGIN", nullptr, nullptr, nullptr) != SQLITE_OK) {
             *error = sqlite3_errmsg(db_);
             return false;
         }
         bool ok = true;
-        Value mj = Value::List();
-        for (const auto& m : p.masters) {
-            Value e = Value::Map();
-            e.Set("name", Value::Str(m.name));
-            e.Set("kind", Value::Str(m.bethesda ? "bethesda" : "mod"));
-            e.Set("found", Value::Int(m.found ? 1 : 0));
-            if (!m.note.empty()) e.Set("note", Value::Str(m.note));
-            mj.Items().push_back(std::move(e));
+        if (!*pluginId) {
+            Value mj = Value::List();
+            for (const auto& m : p.masters) {
+                Value e = Value::Map();
+                e.Set("name", Value::Str(m.name));
+                e.Set("kind", Value::Str(m.bethesda ? "bethesda" : "mod"));
+                e.Set("found", Value::Int(m.found ? 1 : 0));
+                if (!m.note.empty()) e.Set("note", Value::Str(m.note));
+                mj.Items().push_back(std::move(e));
+            }
+            plugin_.Text(1, slice);
+            plugin_.Text(2, p.name);
+            plugin_.Text(3, Narrow(p.path));
+            plugin_.Int(4, p.modMasters);
+            plugin_.Text(5, JsonOf(mj));
+            plugin_.Int(6, p.patchLike);
+            plugin_.Int(7, p.ownerMods);
+            plugin_.Int(8, p.descTags);
+            plugin_.Int(9, p.records);
+            plugin_.Int(10, p.overrides);
+            plugin_.Int(11, p.scanned);
+            plugin_.Text(12, p.status);
+            plugin_.Text(13, p.reason);
+            ok = plugin_.Run();
+            *pluginId = sqlite3_last_insert_rowid(db_);
         }
-        plugin_.Text(1, slice);
-        plugin_.Text(2, p.name);
-        plugin_.Text(3, Narrow(p.path));
-        plugin_.Int(4, p.modMasters);
-        plugin_.Text(5, JsonOf(mj));
-        plugin_.Int(6, p.patchLike);
-        plugin_.Int(7, p.ownerMods);
-        plugin_.Int(8, p.descTags);
-        plugin_.Int(9, p.records);
-        plugin_.Int(10, p.overrides);
-        plugin_.Int(11, p.scanned);
-        plugin_.Text(12, p.status);
-        plugin_.Text(13, p.reason);
-        ok = plugin_.Run();
-        const int64_t pid = sqlite3_last_insert_rowid(db_);
+        const int64_t pid = *pluginId;
         for (const auto& r : p.rows) {
             if (!ok) break;
             record_.Int(1, pid);
@@ -1092,11 +1273,12 @@ public:
             record_.Text(10, r.defining);
             record_.Int(11, r.nFields);
             record_.Int(12, r.nConflict);
-            record_.Int(13, r.nSame);
-            record_.Text(14, r.sourcesJson);
-            record_.Real(15, r.posDelta);
-            record_.Real(16, r.posDeltaBase);
-            record_.Real(17, r.rotDelta);
+            record_.Int(13, r.nContested);
+            record_.Int(14, r.nSame);
+            record_.Text(15, r.sourcesJson);
+            record_.Real(16, r.posDelta);
+            record_.Real(17, r.posDeltaBase);
+            record_.Real(18, r.rotDelta);
             ok = record_.Run();
             const int64_t rid = sqlite3_last_insert_rowid(db_);
             for (const auto& f : r.fields) {
@@ -1108,21 +1290,34 @@ public:
                 decision_.Text(5, f.cls);
                 decision_.Text(6, f.source);
                 decision_.Int(7, f.conflict);
-                decision_.Int(8, f.nDistinct);
-                decision_.Int(9, f.rWinner);
-                decision_.Int(10, f.rLastChange);
-                decision_.Int(11, f.rMerge);
-                decision_.Int(12, f.rBase);
-                decision_.Text(13, f.vanilla);
-                decision_.Text(14, f.defining);
-                decision_.Text(15, f.winner);
-                decision_.Text(16, f.mastersJson);
-                decision_.Text(17, f.patch);
-                decision_.Int(18, static_cast<int64_t>(f.valueLen));
-                decision_.Text(19, Hex16(f.valueHash));
-                decision_.Text(20, f.detailJson);
+                decision_.Int(8, f.contested);
+                decision_.Int(9, f.incomplete);
+                decision_.Int(10, f.nDistinct);
+                decision_.Int(11, f.rWinner);
+                decision_.Int(12, f.rLastChange);
+                decision_.Int(13, f.rMerge);
+                decision_.Int(14, f.rBase);
+                decision_.Text(15, f.vanilla);
+                decision_.Text(16, f.defining);
+                decision_.Text(17, f.winner);
+                decision_.Text(18, f.mastersJson);
+                decision_.Text(19, f.patch);
+                decision_.Int(20, static_cast<int64_t>(f.valueLen));
+                decision_.Text(21, Hex16(f.valueHash));
+                decision_.Text(22, f.detailJson);
                 ok = decision_.Run();
             }
+        }
+        if (ok && final) {
+            pluginEnd_.Int(1, p.patchLike);
+            pluginEnd_.Int(2, p.ownerMods);
+            pluginEnd_.Int(3, p.records);
+            pluginEnd_.Int(4, p.overrides);
+            pluginEnd_.Int(5, p.scanned);
+            pluginEnd_.Text(6, p.status);
+            pluginEnd_.Text(7, p.reason);
+            pluginEnd_.Int(8, pid);
+            ok = pluginEnd_.Run();
         }
         if (!ok) *error = sqlite3_errmsg(db_);
         sqlite3_exec(db_, ok ? "COMMIT" : "ROLLBACK", nullptr, nullptr, nullptr);
@@ -1131,7 +1326,13 @@ public:
 
 private:
     sqlite3* db_ = nullptr;
-    Stmt plugin_, record_, decision_;
+    Stmt plugin_, pluginEnd_, record_, decision_;
+};
+
+struct Job {
+    size_t key = 0;
+    std::unique_ptr<PluginResult> p;
+    bool final = false;
 };
 
 }  // namespace
@@ -1186,7 +1387,7 @@ bool RunScan(const PatternCatalog& catalog, const RunOptions& opt, const std::ve
 
     std::mutex mu;
     std::condition_variable cvWriter, cvWorkers;
-    std::deque<std::unique_ptr<PluginResult>> queue;
+    std::deque<Job> queue;
     uint64_t pendingBytes = 0;
     bool producersDone = false;
     std::atomic<size_t> cursor{0};
@@ -1195,33 +1396,49 @@ bool RunScan(const PatternCatalog& catalog, const RunOptions& opt, const std::ve
     std::thread writer([&] {
         std::string dberr;
         bool dbOk = true;
+        std::map<size_t, int64_t> pluginIds;
         for (;;) {
-            std::unique_ptr<PluginResult> p;
+            Job job;
             uint64_t bytes = 0;
             {
                 std::unique_lock<std::mutex> lock(mu);
                 cvWriter.wait(lock, [&] { return !queue.empty() || producersDone; });
                 if (queue.empty()) return;
-                p = std::move(queue.front());
+                job = std::move(queue.front());
                 queue.pop_front();
-                bytes = EstimateBytes(*p);
+                bytes = EstimateBytes(*job.p);
             }
-            if (dbOk && !db.Write(opt.slice, *p, &dberr)) {
-                dbOk = false;
-                std::lock_guard<std::mutex> lock(mu);
-                result->error = "database: " + dberr;
-            }
+            const bool wrote = dbOk && db.Write(opt.slice, *job.p, &pluginIds[job.key], job.final, &dberr);
             {
                 std::lock_guard<std::mutex> lock(mu);
                 pendingBytes -= std::min<uint64_t>(pendingBytes, bytes);
-                if (p->status == "ok") ++result->scanned, result->records += p->scanned;
-                else if (p->status == "skipped") ++result->skipped;
-                else if (p->status == "not_subject") ++result->notSubject;
-                for (const auto& r : p->rows) result->fields += r.fields.size();
+                if (dbOk && !wrote) {
+                    dbOk = false;
+                    result->error = "database: " + dberr;
+                }
+                if (wrote) {
+                    for (const auto& r : job.p->rows) result->fields += r.fields.size();
+                    if (job.final) {
+                        if (job.p->status == "ok") ++result->scanned, result->records += job.p->scanned;
+                        else if (job.p->status == "skipped") ++result->skipped;
+                        else if (job.p->status == "not_subject") ++result->notSubject;
+                    }
+                }
             }
+            if (job.final) pluginIds.erase(job.key);
             cvWorkers.notify_all();
         }
     });
+
+    // Hands a job to the writer; waits while much is waiting for it (never when nothing is: a batch bigger than the bound still goes in).
+    auto submit = [&](Job&& j) {
+        const uint64_t bytes = EstimateBytes(*j.p);
+        std::unique_lock<std::mutex> lock(mu);
+        cvWorkers.wait(lock, [&] { return pendingBytes <= opt.maxPendingBytes || queue.empty(); });
+        pendingBytes += bytes;
+        queue.push_back(std::move(j));
+        cvWriter.notify_one();
+    };
 
     auto work = [&] {
         Scanner scanner(catalog, shared);
@@ -1232,8 +1449,17 @@ bool RunScan(const PatternCatalog& catalog, const RunOptions& opt, const std::ve
             auto p = std::make_unique<PluginResult>();
             std::string e;
             bool good = false;
+            const BatchSink sink = [&](PluginResult& part) {
+                std::vector<RecordRow> rows = std::move(part.rows);
+                part.rows.clear();
+                Job j;
+                j.key = i;
+                j.p = std::make_unique<PluginResult>(part);
+                j.p->rows = std::move(rows);
+                submit(std::move(j));
+            };
             try {
-                good = scanner.Run(files[i], p.get(), &e);
+                good = scanner.Run(files[i], p.get(), &e, &sink);
             } catch (const std::exception& ex) {
                 e = ex.what();
             } catch (...) {
@@ -1245,18 +1471,15 @@ bool RunScan(const PatternCatalog& catalog, const RunOptions& opt, const std::ve
                 p->status = "error";
                 p->reason = e;
                 p->rows.clear();
-            }
-            const uint64_t bytes = EstimateBytes(*p);
-            std::unique_lock<std::mutex> lock(mu);
-            if (!good) {
+                std::lock_guard<std::mutex> lock(mu);
                 ++result->failed;
                 result->errors.push_back(Narrow(files[i]) + ": " + e);
             }
-            // Wait for the writer when much is waiting for it (never when nothing is: a plugin bigger than the bound still goes in).
-            cvWorkers.wait(lock, [&] { return pendingBytes <= opt.maxPendingBytes || queue.empty(); });
-            pendingBytes += bytes;
-            queue.push_back(std::move(p));
-            cvWriter.notify_one();
+            Job j;
+            j.key = i;
+            j.p = std::move(p);
+            j.final = true;
+            submit(std::move(j));
         }
         std::lock_guard<std::mutex> lock(mu);
         for (const auto& a : scanner.TakeAmbiguous()) ambiguous.insert(a);
@@ -1272,6 +1495,8 @@ bool RunScan(const PatternCatalog& catalog, const RunOptions& opt, const std::ve
     cvWriter.notify_all();
     writer.join();
     result->ambiguous.assign(ambiguous.begin(), ambiguous.end());
+    std::string ierr;
+    if (result->error.empty() && !db.CreateIndexes(&ierr)) result->error = ierr;
     db.Close();
     return result->error.empty();
 }
@@ -1291,8 +1516,12 @@ std::string CsvCell(const std::string& s) {
 }
 
 const char* const kFieldClasses[] = {"kept_winner", "took_master", "reverted_vanilla", "kept_defining", "took_bethesda", "merged_union", "merged_partial",
-                                     "merged_plus_new", "removed_entries", "new_entries", "elementwise_merge", "flag_merge", "removed", "added", "new_value"};
-const char* const kRecordClasses[] = {"deleted", "disabled", "moved", "identical_winner", "forward_master", "mixed", "own_edit", "partial"};
+                                     "merged_plus_new", "removed_entries", "new_entries", "reordered", "elementwise_merge", "flag_merge", "removed", "added",
+                                     "new_value"};
+const char* const kRecordClasses[] = {"deleted", "disabled", "moved", "moved_as_master", "identical_winner", "forward_vanilla", "forward_master", "mixed",
+                                      "own_edit", "partial"};
+// The rows the rule statistics leave out: derived counts and unread text.
+const char* const kJudged = " class NOT IN ('count_of_list','unknown_text') ";
 
 using Row = std::vector<std::string>;
 
@@ -1370,26 +1599,26 @@ bool WriteSummaries(const std::wstring& dbPath, const std::wstring& dir, std::st
             *error = "cannot write into " + Narrow(dir);
             return false;
         }
-        WriteRow(f, {"kind", "type", "class", "count"});
-        if (!Query(db, "SELECT 'record', type, record_class, count(*) FROM records WHERE status='ok' GROUP BY type, record_class ORDER BY type, 4 DESC", &rows, error)) return false;
-        if (!Query(db, "SELECT 'field', type, class, count(*) FROM decisions GROUP BY type, class ORDER BY type, 4 DESC", &rows, error)) return false;
+        WriteRow(f, {"kind", "type", "class", "count", "contested"});
+        if (!Query(db, "SELECT 'record', type, record_class, count(*), coalesce(sum(n_contested>0),0) FROM records WHERE status IN ('ok','copies_incomplete') GROUP BY type, record_class ORDER BY type, 4 DESC", &rows, error)) return false;
+        if (!Query(db, "SELECT 'field', type, class, count(*), sum(contested) FROM decisions GROUP BY type, class ORDER BY type, 4 DESC", &rows, error)) return false;
         for (const auto& r : rows) WriteRow(f, r);
     }
     {
         auto f = out(L"field_rules.csv");
-        Row head = {"type", "field", "rows", "conflict_rows"};
+        Row head = {"type", "field", "rows", "conflict_rows", "contested_rows"};
         for (const char* c : kFieldClasses) head.push_back(c);
         for (const char* r : {"share_r_winner", "share_r_last_change", "share_r_merge", "share_r_base", "best_rule", "best_share"}) head.push_back(r);
         WriteRow(f, head);
         rows.clear();
-        if (!Query(db, "SELECT type, field, count(*), sum(conflict)" + ClassSums() +
-                           ", sum(r_winner), sum(r_last_change), sum(r_merge), sum(r_base) FROM decisions GROUP BY type, field ORDER BY type, 3 DESC",
+        if (!Query(db, "SELECT type, field, count(*), sum(conflict), sum(contested)" + ClassSums() +
+                           ", sum(r_winner), sum(r_last_change), sum(r_merge), sum(r_base) FROM decisions WHERE" + kJudged + "GROUP BY type, field ORDER BY type, 3 DESC",
                    &rows, error))
             return false;
         const size_t nc = sizeof(kFieldClasses) / sizeof(kFieldClasses[0]);
         for (const auto& r : rows) {
-            Row o(r.begin(), r.begin() + static_cast<std::ptrdiff_t>(4 + nc));
-            RuleColumns(r, 4 + nc, std::atof(r[2].c_str()), &o);
+            Row o(r.begin(), r.begin() + static_cast<std::ptrdiff_t>(5 + nc));
+            RuleColumns(r, 5 + nc, std::atof(r[2].c_str()), &o);
             WriteRow(f, o);
         }
     }
@@ -1397,7 +1626,7 @@ bool WriteSummaries(const std::wstring& dbPath, const std::wstring& dir, std::st
         auto f = out(L"rules_by_class.csv");
         WriteRow(f, {"type", "class", "rows", "share_r_winner", "share_r_last_change", "share_r_merge", "share_r_base", "best_rule", "best_share"});
         rows.clear();
-        if (!Query(db, "SELECT type, class, count(*), sum(r_winner), sum(r_last_change), sum(r_merge), sum(r_base) FROM decisions GROUP BY type, class ORDER BY type, 3 DESC", &rows, error))
+        if (!Query(db, "SELECT type, class, count(*), sum(r_winner), sum(r_last_change), sum(r_merge), sum(r_base) FROM decisions WHERE" + std::string(kJudged) + "GROUP BY type, class ORDER BY type, 3 DESC", &rows, error))
             return false;
         for (const auto& r : rows) {
             Row o = {r[0], r[1], r[2]};
@@ -1412,10 +1641,10 @@ bool WriteSummaries(const std::wstring& dbPath, const std::wstring& dir, std::st
         head.push_back("not_ok");
         WriteRow(f, head);
         std::string sums;
-        for (const char* c : kRecordClasses) sums += std::string(", coalesce(sum(r.record_class='") + c + "' AND r.status='ok'),0)";
+        for (const char* c : kRecordClasses) sums += std::string(", coalesce(sum(r.record_class='") + c + "' AND r.status IN ('ok','copies_incomplete')),0)";
         rows.clear();
         if (!Query(db, "SELECT p.name, p.slice, p.status, p.patch_like, p.desc_tags, p.records, p.overrides, p.scanned_records" + sums +
-                           ", coalesce(sum(r.status<>'ok'),0) FROM plugins p LEFT JOIN records r ON r.plugin_id=p.id GROUP BY p.id ORDER BY p.name",
+                           ", coalesce(sum(r.status NOT IN ('ok','copies_incomplete')),0) FROM plugins p LEFT JOIN records r ON r.plugin_id=p.id GROUP BY p.id ORDER BY p.name",
                    &rows, error))
             return false;
         for (const auto& r : rows) WriteRow(f, r);
