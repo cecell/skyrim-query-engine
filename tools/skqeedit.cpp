@@ -27,6 +27,7 @@
 #include "edit/ops.h"
 #include "edit/persistence.h"
 #include "profile.h"
+#include "patch_decisions.h"
 #include "bashed_patch.h"
 #include "bash_tags_run.h"
 #include "edit/rebuild.h"
@@ -2421,6 +2422,15 @@ was not asked to change as it was.
       them), a Bashed Patch (TES4 author "BASHED PATCH"), and a plugin whose description holds a {{BASH:Tag1,Tag2}} block
       (the author's tags win; reason "tags in description"; removed Wrye Bash tags are dropped, the names it split into several tags are
       not carried but scanned for: only the successors the plugin's records call for are tags). A skipped plugin is still usable as a master.
+  skqeedit patch-decisions <plugin|folder>... [--list file] --data <Data> [--load-order plugins.txt] [--ccc <Skyrim.ccc>] --db <out.db>
+                   [--csv-dir <folder>] [--slice name] [--all] [--threads N] [--shard i/n] [--max-value-bytes N] [--append]
+      Read-only: for every override record of a patch-like plugin (two or more mod masters; --all: every plugin), per field,
+      what the patch's author decided: kept the winner, took one master's value, went back to the vanilla value, merged lists,
+      merged flags or array elements, or wrote a new value. The copies are the record in every master that has it, in load
+      order. Written to a SQLite database (plugins, records, decisions, meta; one transaction per plugin) and, with --csv-dir,
+      class_by_type.csv, field_rules.csv (how often each candidate rule reproduces the patch), rules_by_class.csv and
+      plugin_summary.csv. The Bethesda plugins and Bashed Patches are not scanned; a plugin with a {{BASH:}} description
+      is scanned and marked desc_tags. An existing --db is refused unless --append. The output may not be in a game folder.
   skqeedit bashed-patch compare --input <config.json> --patch <patch.esp> --data <Data> --out <folder> [--winner-only] [--no-carry-compression] [--mergers 315|dev] [--threads N]
       Read-only: predicts a bashed patch from the load order and the bash tags applied to each plugin (config.json: loadOrder,
       tags per plugin, importers with their sources, excluded plugins), then compares the prediction with the real patch record
@@ -2746,6 +2756,7 @@ bool NormalisePathArgs(std::vector<std::wstring>* args) {
 
 #include "skqeedit_navreport.inc"
 #include "skqeedit_profile.inc"
+#include "skqeedit_decisions.inc"
 #include "skqeedit_bashpatch.inc"
 #include "skqeedit_eslify.inc"
 #include "skqeedit_nif.inc"
@@ -2780,6 +2791,7 @@ int wmain(int argc, wchar_t** argv) {
     if (cmd == L"navmesh-report") return CmdNavReport(args);
     if (cmd == L"navmesh-world") return CmdNavWorld(args);
     if (cmd == L"profile") return CmdProfile(args);
+    if (cmd == L"patch-decisions") return CmdPatchDecisions(args);
     if (cmd == L"bashed-patch") return CmdBashedPatch(args);
     if (cmd == L"rules") return CmdRules(args);
     if (cmd == L"new-plugin") return CmdNewPlugin(args);

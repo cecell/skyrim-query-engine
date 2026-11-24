@@ -480,6 +480,78 @@ packages merged by position, race spells (`R.AddSpells` against the first master
 `Predictor::Run` refuses an order that is not a game order (`ValidateOrder`); `LoadOrderFromFiles` builds `loadOrder` and `allOrder` from plugins.txt. The comparison reports a change inside a covered field that no rule carries (another flag bit, list element or occurrence) as `patch_only_uncovered` with the note "uncovered member". Leveled lists (`Delev`, `Relev`) are not predicted. Wrye Bash writes no `XCLW` for an interior cell: `PatchOmitsField` says so, and the comparison treats the winner's water height of an interior cell as absent. Wrye Bash keeps some lists sorted (inventory, factions, relations, perks, outfits, race spells): their order is no difference. It writes text without trailing white
 space, no hash subrecords (`MODT`, `MO2T`-`MO5T`), regenerates counts (`KSIZ`, `COCT`, `SPCT`, `PRKZ`) and does not write an interior cell's water height.
 
+## Patch decisions: `patch-decisions`
+
+Read only. For every override record of a patch-like plugin, per field, what the patch's author decided. Written to a SQLite
+database and, with `--csv-dir`, to summary CSVs.
+
+```
+skqeedit patch-decisions <plugin|folder>... [--list file] --data <Data> [--load-order plugins.txt] [--ccc <Skyrim.ccc>] --db <out.db>
+                         [--csv-dir <folder>] [--slice name] [--all] [--threads N] [--shard i/n] [--max-value-bytes N] [--append]
+```
+
+**Subjects.** A plugin with two or more masters that are not among the 80 Bethesda plugins (the base masters and the Creation Club
+plugins, `data/bethesda_plugins.txt`); `--all` scans every plugin that is not skipped. The Bethesda plugins and Bashed Patches (TES4
+author `BASHED PATCH`) are never subjects. A plugin whose description holds a `{{BASH:...}}` block is scanned (this is not tag
+detection) and marked `desc_tags` = 1. A plugin that is not a subject gets a plugin row with status `not_subject`, a skipped one
+status `skipped` with the reason. `--ccc` is accepted; the Bethesda plugins are told by name. The database must not be inside a game
+folder, and an existing database is refused unless `--append`.
+
+**Copies.** For an override record (its FormID index names one of the plugin's masters, not deleted) the copies are the records of the
+same form in every master of the plugin's master list that has it, found through each master's own master list and ordered by the
+load order (`--load-order`; without it the plugin's master list order). Masters are found in the plugin's own folder, then in
+`--data`; two different files of one name make the records that read them `base_unknown_ambiguous` and are listed on stderr. Names:
+`winner` the last copy; `defining` the owner master's copy; `vanilla` the last copy held by a Bethesda plugin (none for a mod's
+record); `base` is vanilla, else defining, else the first copy. A master that is missing and loads after the last copy found may have
+supplied the record: `base_unknown_missing`, no decisions. A missing owner is `unresolved_owner`; a record no master has is
+`injected`. A deleted override has record class `deleted` and no field rows.
+
+**Fields.** The paths of the field diff over the patch and each copy (`ACBS.Level`, `KWDA`, `<flags>`). A field where the patch and
+all copies agree is no row; `records.n_same` counts the subrecords that agree. Values are the field's decoded text; a text over
+`--max-value-bytes` (default 1024) is stored cut with `...` and the row's `value_len` and `value_hash` (FNV-1a, 16 hex digits) are of
+the whole patch text. Equality always uses the whole value (floats within 2 ULP are the same).
+
+**Field classes** (the first that applies; P is the patch's value):
+
+| class | meaning |
+|---|---|
+| `kept_winner` | P equals the winner's (`conflict` = the copies disagreed) |
+| `kept_defining` | a mod's record, P equals the defining copy's and the winner differs (checked before `took_master`) |
+| `took_master` | P equals the copy of a non-Bethesda master that is not the winner; `source` is the last such in load order |
+| `reverted_vanilla` | P equals the vanilla value and the winner does not |
+| `took_bethesda` | P equals a Bethesda copy that is not the vanilla one |
+| `merged_union` | list: entries from several copies, no single copy holds them all, every base entry and every entry a copy added is kept |
+| `merged_partial` | the same, but an added entry is missing or a base entry is gone |
+| `merged_plus_new` | list: entries from several copies plus entries no copy has |
+| `removed_entries` | list: a smaller set of one copy's entries |
+| `new_entries` | list: one copy's entries plus entries no copy has |
+| `elementwise_merge` | equal-length arrays (numbers, repeated values, a hex byte block): each element is some copy's at that position, two or more copies contribute |
+| `flag_merge` | a flags value: each bit is some copy's, two or more copies contribute |
+| `removed` / `added` | P lacks a value some copy has / P has a value no copy has |
+| `new_value` | anything else |
+
+List entries are compared whole as sets (the order of a set-like list such as `KWDA` is no change). `detail_json` of a list row
+lists entry -> `base` / master name / `new` / `removed` (at most 200 entries, then `more`) and counts; of an elementwise or flag
+merge, the elements or bits taken from each source.
+
+**Record classes** (`records.record_class`): `deleted`; for placed references (REFR ACHR PGRE PMIS PBEA PFLA PCON PBAR PARW PHZD)
+`disabled` (initially-disabled flag newly set, a player-parent opposite-flag enable parent where the winner has none, or z at or below
+-30000 where the winner's is not) and `moved` (position delta over 0.01 or rotation delta over 1e-4; `pos_delta` against the winner,
+`pos_delta_base` against the base, `rot_delta` the largest axis in radians); else `identical_winner` (no field differs from the
+winner), `forward_master` (P equals one non-winner copy in every field), `mixed` (fields from two or more sources), `own_edit` (only
+own values), `partial` (own values and one source). `sources_json` counts the field rows taken from each master (`(own)` for own values).
+
+**Candidate automation rules** (one flag per field row): `r_winner` (P is the winner's), `r_last_change` (the value of the last copy
+after the base copy whose value differs from the base's; the base's when none), `r_merge` (lists: base entries plus entries any later
+copy added minus entries any removed, as sets, with the last copy's entry when every list holds each entry key once; flags: the bits
+the copies changed from the base; other fields: as `r_last_change`), `r_base` (P is the base value).
+
+**Tables** (`--db`): `plugins`, `records`, `decisions`, `meta` (command line, build, date, load order hash). **CSV** (`--csv-dir`):
+`class_by_type.csv` (record and field class counts per type), `field_rules.csv` (per type and field: rows, conflict rows, a count
+per class, the share of rows each rule reproduces, the best rule and its share), `rules_by_class.csv` (the same per type and
+class), `plugin_summary.csv` (record class counts per plugin). Threads: worker threads (one scanner each, one shared master
+cache) and one writer thread that owns the database (one transaction per plugin). `--shard i/n` takes every n-th plugin of the list.
+
 ## Error codes (the common ones)
 
 | code | meaning |

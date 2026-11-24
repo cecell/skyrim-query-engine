@@ -28,6 +28,7 @@
 #include "bash_tags_run.h"
 #include "plugin_skip.h"
 #include "bashed_patch.h"
+#include "patch_decisions.h"
 #include "profile.h"
 #include "edit/check.h"
 #include "edit/cycles.h"
@@ -7730,6 +7731,7 @@ void TestRegenerateLocations() {
     }
     std::filesystem::remove_all(temp);
 }
+#include "test_decisions.inc"
 
 }  // namespace
 
@@ -7779,6 +7781,13 @@ int wmain(int argc, wchar_t** argv) {
     if (_wgetenv(L"SKQE_ONLY_CKREGEN")) {
         // Run just the regenerated-data tests (seq, regenerate): a quick loop while working on them.
         RunCkRegenTests();
+        RemoveTestTemp();
+        printf("%d passed, %d failed\n", g_passed, g_failed);
+        return g_failed ? 1 : 0;
+    }
+    if (_wgetenv(L"SKQE_ONLY_DECISIONS")) {
+        // Run just the patch decision tests (a quick loop while working on them).
+        decisions_tests::RunDecisionTests();
         RemoveTestTemp();
         printf("%d passed, %d failed\n", g_passed, g_failed);
         return g_failed ? 1 : 0;
@@ -7975,6 +7984,7 @@ int wmain(int argc, wchar_t** argv) {
     navint_tests::RunNavIntegrityTests();
     navscan_tests::RunNavScanTests();
     profile_tests::RunProfileTests();
+    decisions_tests::RunDecisionTests();
     nif_tests::RunNifTests();
     RunCkRegenTests();
     RemoveTestTemp();
