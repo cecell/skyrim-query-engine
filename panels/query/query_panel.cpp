@@ -12,6 +12,7 @@
 #include "skqe_panel_t.h"
 #include "query_data.h"
 #include "query_results.h"
+#include "sqlite3.h"
 
 #include <QAbstractButton>
 #include <QAbstractItemView>
@@ -45,6 +46,7 @@
 #include <QSplitter>
 #include <QStandardItemModel>
 #include <QStringList>
+#include <QTemporaryDir>
 #include <QTabWidget>
 #include <QTableView>
 #include <QTimer>
@@ -450,6 +452,34 @@ public:
                 const QJsonObject rc0 = texRecords.value(QLatin1String("rows")).toArray()[0].toArray()[1].toObject();
                 if (rc0.value(QLatin1String("formid")).toString() != QLatin1String("Tiny.esm:000803") || rc0.value(QLatin1String("edid")).toString() != QLatin1String("TinyCuirass"))
                     return "records using texture: the form cell has no edid";
+            }
+            // The inspector's Files tab asks the attached asset database (alias "assets"): a file that is in it is "ok",
+            // not "missing" (a copy of the plugin db gets paths on TinySword: one in the asset db, one not).
+            {
+                QTemporaryDir td;
+                if (!td.isValid()) return "no temp folder for the inspector check";
+                const QString copy = td.filePath(QStringLiteral("plugins_copy.db"));
+                if (!QFile::copy(hostPath("plugins_db"), copy)) return "could not copy the plugin db for the inspector check";
+                QFile::setPermissions(copy, QFile::ReadOwner | QFile::WriteOwner);
+                sqlite3 *w = nullptr;
+                if (sqlite3_open(S(copy).c_str(), &w) != SQLITE_OK) return "could not open the plugin db copy";
+                const int urc = sqlite3_exec(w, "UPDATE t_weap SET modl='textures\\tiny\\a.dds', mod3='textures\\tiny\\zzz_nothere.dds' WHERE edid='TinySword'", nullptr, nullptr, nullptr);
+                const int changed = sqlite3_changes(w);
+                sqlite3_close(w);
+                if (urc != SQLITE_OK || changed < 1) return "could not put file paths on TinySword in the db copy";
+                QueryData both;
+                const OpenResult bo = both.Open(S(copy), S(hostPath("assets_db")));
+                if (!bo.ok) return "could not open the plugin db copy with the asset db: " + bo.error;
+                Result ir = both.Ask("TinySword", {}, 0, 5);
+                if (ir.openKey < 0) return "inspector check: TinySword was not found";
+                const Inspect ii = both.InspectRecord(ir.openKey);
+                bool present = false, missing = false;
+                for (const auto &f : ii.files) {
+                    if (f[0].find("textures\\tiny\\a.dds") != std::string::npos && f[2] == "ok") present = true;
+                    if (f[0].find("zzz_nothere.dds") != std::string::npos && f[2] == "missing") missing = true;
+                }
+                if (!present) return "inspector: a file that exists in the attached asset db is not reported ok";
+                if (!missing) return "inspector: a file that is not in the asset db is not reported missing";
             }
             // a missing asset database: error.kind no_database, the message names it. (A second connection to the plugin db only.)
             {

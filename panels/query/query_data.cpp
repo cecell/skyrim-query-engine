@@ -1319,7 +1319,7 @@ Inspect QueryData::InspectRecord(int64_t key) {
                 if (!seen.insert(p).second) continue;
                 std::string where = "-", status = in.haveAssets ? "missing" : "no asset database";
                 if (in.haveAssets) {
-                    Stmt s(d_->db, "SELECT root, archive FROM a.winning_files WHERE path=? LIMIT 1");
+                    Stmt s(d_->db, "SELECT root, archive FROM assets.winning_files WHERE path=? LIMIT 1");
                     s.bind(1, p);
                     if (s.step()) {
                         where = s.isNull(1) ? s.text(0) + " (loose)" : s.text(1);
