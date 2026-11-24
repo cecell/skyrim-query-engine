@@ -1321,8 +1321,8 @@ void TestEarlyDb(const std::wstring& patterns) {
     Bytes b;  // overrides A's sword with a new name, adds its own dagger
     b.add(weapon(0x000800, "SwordA", "Better Iron")).add(weapon(0x01000800, "DaggerB", "Dagger"));
     WriteFile(data + L"B.esp", plugin(Header({"A.esm"}), b));
-    Bytes c;  // overrides A's axe: the winner
-    c.add(weapon(0x000801, "AxeA", "Axe of C"));
+    Bytes c;  // overrides A's axe: the winner (twice: a form occurring twice in one plugin, the later record wins)
+    c.add(weapon(0x000801, "AxeA", "Axe of C")).add(weapon(0x000801, "AxeA", "Axe of C again"));
     WriteFile(data + L"C.esp", plugin(Header({"A.esm"}), c));
     WriteFile(root + L"plugins.txt", "*A.esm\r\n*B.esp\r\n*C.esp\r\n");
 
@@ -1349,7 +1349,7 @@ void TestEarlyDb(const std::wstring& patterns) {
         return Query(db, "SELECT group_concat(r, ';') FROM (" + select + ")");
     };
     const std::string forms =
-        "SELECT form_key || ',' || plugin_no || ',' || type || ',' || coalesce(edid, '-') || ',' || flags || ',' || "
+        "SELECT id || ',' || form_key || ',' || plugin_no || ',' || type || ',' || coalesce(edid, '-') || ',' || flags || ',' || "
         "coalesce(form_version, '-') || ',' || coalesce(parent_key, '-') || ',' || stored_formid || ',' || is_winner AS r "
         "FROM forms ORDER BY form_key, plugin_no";
     const std::string names =
@@ -1374,6 +1374,26 @@ void TestEarlyDb(const std::wstring& patterns) {
           "2");
     CHECK(Query(e, "SELECT value FROM skqe_meta WHERE key = 'build_state'") == "early");
     CHECK(Query(e, "SELECT count(*) FROM weap") == "0");  // the full build's tables are there, empty
+    CHECK(Query(e, "SELECT count(*) FROM t_weap") == "0");
+    // Schema 19: forms.id (2^40 + plugin_no * 2^24 + record index) is the same in the early and the full build; the
+    // type table's view shows what its physical table holds, joined to forms by id.
+    CHECK(Query(f, "SELECT count(*) FROM forms WHERE id < 1099511627776 + plugin_no * 16777216 + 1") == "0");
+    CHECK(Query(f, "SELECT count(DISTINCT id) = count(*) FROM forms") == "1");
+    CHECK(Query(f, "SELECT count(*) FROM weap") == Query(f, "SELECT count(*) FROM t_weap"));
+    CHECK(Query(f, "SELECT count(*) FROM weap") != "0");
+    CHECK(Query(f, "SELECT count(*) FROM t_weap t LEFT JOIN forms f ON f.id = t.id WHERE f.id IS NULL") == "0");
+    // The copy of a form occurring twice in a plugin has an id of its own, and so do its type table rows.
+    CHECK(Query(f, "SELECT count(*) || '|' || count(DISTINCT id) FROM forms WHERE edid = 'AxeA' AND plugin_no = "
+                   "(SELECT plugin_no FROM plugins WHERE name = 'C.esp')") == "2|2");
+    CHECK(Query(f, "SELECT group_concat(\"full\", ';') FROM (SELECT t.\"full\" FROM t_weap t JOIN forms f ON f.id = t.id "
+                   "WHERE f.edid = 'AxeA' AND f.plugin_no = (SELECT plugin_no FROM plugins WHERE name = 'C.esp') ORDER BY t.id)") ==
+          "Axe of C;Axe of C again");
+    CHECK(Query(f, "SELECT t.\"full\" FROM t_weap t JOIN forms f ON f.id = t.id WHERE f.edid = 'AxeA' AND f.is_winner") ==
+          "Axe of C again");
+    CHECK(Query(f, "SELECT data_table FROM st_tables WHERE table_name = 'weap'") == "t_weap");
+    CHECK(Query(f, "SELECT data_table FROM st_tables WHERE table_name = 'form_refs'") == "t_form_refs");
+    CHECK(Query(f, "SELECT count(*) FROM form_refs") == Query(f, "SELECT count(*) FROM t_form_refs"));
+    CHECK(Query(f, "SELECT count(*) FROM tes4") == Query(f, "SELECT count(*) FROM plugins WHERE load_order >= 0"));  // by plugin_no
     // --early then the full build: an ordinary database in the end.
     CHECK(all(both, forms) == all(f, forms));
     CHECK(Query(both, "SELECT count(*) FROM skqe_meta WHERE key = 'build_state'") == "0");

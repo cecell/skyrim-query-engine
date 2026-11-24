@@ -307,7 +307,7 @@ int SyncDb(const SyncOptions& opt, std::string* error, SyncResult* result) {
                 if (!HasObject(db, "index", ix)) why = std::string("index ") + ix + " is not built";
             if (!RefsClustered(db) && !HasObject(db, "index", "form_refs_from")) why = "index form_refs_from is not built";
             if (MetaValue(db, "child_tables") == "rowid" &&
-                QueryInt(db, "SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name LIKE 't\_%\_form' ESCAPE '\'", 0) == 0)
+                QueryInt(db, "SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name GLOB 't_*_form'", 0) == 0)
                 why = "the child table indexes are not built";
             if (built.count("fts_names") && !HasObject(db, "index", "form_names_key")) why = "index form_names_key is not built";
         }
