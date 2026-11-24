@@ -574,8 +574,9 @@ bool DbLaterWinner(const std::wstring& dbPath, const std::string& owner, uint32_
     bool later = false;
     sqlite3_stmt* st = nullptr;
     const char* q =
-        "SELECT w.load_order, s.load_order FROM forms f JOIN plugins o ON o.plugin_no = f.form_key >> 24 JOIN plugins w ON w.plugin_no = "
-        "f.plugin_no LEFT JOIN plugins s ON s.name = ? WHERE o.name = ? AND (f.form_key & 16777215) = ? AND f.is_winner";
+        // A form key is the owner's plugin_no * 2^24 + the object id, so the key is computed and index forms_key finds the form.
+        "SELECT w.load_order, s.load_order FROM plugins o JOIN forms f ON f.form_key = (o.plugin_no << 24) + ?3 JOIN plugins w ON "
+        "w.plugin_no = f.plugin_no LEFT JOIN plugins s ON s.name = ?1 WHERE o.name = ?2 AND f.is_winner";
     if (sqlite3_prepare_v2(db, q, -1, &st, nullptr) == SQLITE_OK) {
         sqlite3_bind_text(st, 1, pluginName.c_str(), -1, SQLITE_TRANSIENT);
         sqlite3_bind_text(st, 2, owner.c_str(), -1, SQLITE_TRANSIENT);
