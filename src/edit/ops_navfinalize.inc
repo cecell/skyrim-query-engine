@@ -55,6 +55,72 @@
         return s;
     }
 
+    // A plugin's name as it is written into a master list or a report: as the load order's own files spell it (Skyrim.ccc beside the Data folder's parent,
+    // then plugins.txt, the starred or not lines), because that is the spelling the Creation Kit and new-plugin write: the loader returns the file system's
+    // spelling, and a Creation Club file may be in lower case on disk while Skyrim.ccc has it in mixed case. A name neither file lists keeps its own spelling when it
+    // has a capital letter, otherwise the file system's.
+    std::map<std::string, std::string> finSpelling_;
+    bool finSpellingRead_ = false;
+    void FinReadSpelling() {
+        if (finSpellingRead_) return;
+        finSpellingRead_ = true;
+        auto readFile = [&](const std::wstring& path) {
+            std::ifstream in(path.c_str(), std::ios::binary);
+            std::string line;
+            while (in && std::getline(in, line)) {
+                while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t')) line.pop_back();
+                size_t b = 0;
+                while (b < line.size() && (line[b] == ' ' || line[b] == '\t')) ++b;
+                line.erase(0, b);
+                if (line.size() >= 3 && static_cast<unsigned char>(line[0]) == 0xEF && static_cast<unsigned char>(line[1]) == 0xBB && static_cast<unsigned char>(line[2]) == 0xBF) line.erase(0, 3);
+                if (line.empty() || line[0] == '#') continue;
+                if (line[0] == '*') line.erase(0, 1);
+                if (!line.empty()) finSpelling_.insert({LowerKey(line), line});  // the first listing of a name decides
+            }
+        };
+        if (!e.dataDir_.empty()) readFile(e.dataDir_ + L"\\..\\Skyrim.ccc");
+        if (!e.loadOrderPath_.empty()) readFile(e.loadOrderPath_);
+    }
+    std::string FinListedName(const std::wstring& dir, const std::string& name) {
+        FinReadSpelling();
+        auto it = finSpelling_.find(LowerKey(name));
+        if (it != finSpelling_.end()) return it->second;
+        for (char c : name)
+            if (c >= 'A' && c <= 'Z') return name;
+        return FinProperName(dir, name);
+    }
+
+    // The names plugins.txt lists after this plugin's own line (starred or not), lower case; empty when it does not list it.
+    std::set<std::string> FinListedAfterDoc() const {
+        std::set<std::string> after;
+        std::ifstream in(e.loadOrderPath_.c_str(), std::ios::binary);
+        if (!in) return after;
+        std::string line;
+        bool seen = false;
+        while (std::getline(in, line)) {
+            while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t')) line.pop_back();
+            size_t b = 0;
+            while (b < line.size() && (line[b] == ' ' || line[b] == '\t')) ++b;
+            line.erase(0, b);
+            if (line.size() >= 3 && static_cast<unsigned char>(line[0]) == 0xEF && static_cast<unsigned char>(line[1]) == 0xBB && static_cast<unsigned char>(line[2]) == 0xBF) line.erase(0, 3);
+            if (line.empty() || line[0] == '#') continue;
+            if (line[0] == '*') line.erase(0, 1);
+            const std::string k = LowerKey(line);
+            if (seen) after.insert(k);
+            else if (k == LowerKey(doc.name())) seen = true;
+        }
+        if (!seen) after.clear();
+        return after;
+    }
+
+    // Whether a plugin of the data folder sits in the masters group (.esm, .esl or the ESM flag): such a plugin loads before the others.
+    bool FinIsMasterGroup(const std::string& name) {
+        bool mg = false;
+        std::vector<std::string> sub;
+        std::string why;
+        return e.MasterFactsOf(name, e.dataDir_, &mg, &sub, &why) && mg;
+    }
+
     // The plugins to read, in load order: the five base masters, this plugin's masters (through their own), and with a plugins.txt
     // (SetLoadOrderPath) the game's load order as skqe::LoadOrder builds it (the base masters, Skyrim.ccc, the starred lines,
     // masters before the rest), cut at this plugin. Without one: the masters only. *problems: what could not be settled.
@@ -98,14 +164,18 @@
                 for (const std::string& m : missing) {
                     bool base = false;
                     for (const char* b : kBase) base = base || LowerKey(b) == LowerKey(m);
-                    if (!base) problems->push_back(m + " is in the load order but not in the data folder: its navmeshes and doors were not read");
+                    if (!base && LowerKey(m) != LowerKey(doc.name())) problems->push_back(m + " is in the load order but not in the data folder: its navmeshes and doors were not read");
                 }
                 std::set<std::string> inOrder;
                 for (const std::string& n : order) inOrder.insert(LowerKey(n));
                 for (const std::string& m : masters)
                     if (!inOrder.count(LowerKey(m))) add(m);
+                // This plugin may be in plugins.txt but not in the data folder (a file being edited elsewhere): the order does not hold it,
+                // so it is cut where the file lists it: what the file lists after it, and is not a master, is not read.
+                const std::set<std::string> afterDoc = inOrder.count(LowerKey(doc.name())) ? std::set<std::string>() : FinListedAfterDoc();
                 for (const std::string& n : order) {
                     if (LowerKey(n) == LowerKey(doc.name())) break;
+                    if (afterDoc.count(LowerKey(n)) && !FinIsMasterGroup(n)) break;
                     add(n);
                 }
                 return names;
@@ -127,9 +197,14 @@
         const std::vector<std::string> order = skqe::LoadOrder(bo, nullptr, &err, &missing);
         if (!err.empty()) return later;
         bool after = false;
+        std::set<std::string> inOrder;
+        for (const std::string& n : order) inOrder.insert(LowerKey(n));
+        // A plugin that is in plugins.txt but not in the data folder is not in the order: what the file lists after it counts as later.
+        const std::set<std::string> afterDoc = inOrder.count(LowerKey(doc.name())) ? std::set<std::string>() : FinListedAfterDoc();
         for (const std::string& n : order) {
             if (after) later.push_back(n);
             else if (LowerKey(n) == LowerKey(doc.name())) after = true;
+            else if (afterDoc.count(LowerKey(n)) && !FinIsMasterGroup(n)) later.push_back(n);
         }
         return later;
     }
@@ -222,7 +297,7 @@
                 continue;
             }
             if (!f->scan) f->scan = ScanFile(*f->plugin, f->name);
-            ids.proper[LowerKey(f->name)] = FinProperName(e.dataDir_, f->name);
+            ids.proper[LowerKey(f->name)] = FinListedName(e.dataDir_, f->name);
             scans.push_back(f->scan);
         }
         ids.proper[LowerKey(doc.name())] = doc.name();
@@ -265,7 +340,9 @@
         auto handleOfIn = [&](const Plugin* pl) {
             return [&ids, pl](uint32_t st) -> Handle { return st ? ids.Of(pl->FormKey(st)) : 0; };
         };
-        auto loadNav = [&](const std::string& navKey, std::string* why) -> bool {
+        // navKey is taken by value: a caller may hand it an element of ids.text, and parsing the navmesh names forms (ids.Of), which can reallocate that vector
+        // under a reference (an intermittent bad allocation, with a heap that reuses the freed block).
+        auto loadNav = [&](const std::string navKey, std::string* why) -> bool {
             if (loadedNavs.count(navKey)) return true;
             const View::NavW& w = view.navs.at(navKey);
             const ScanNav& sn = view.Nav(w);
@@ -332,7 +409,7 @@
             return true;
         }
         // Navmeshes that hold a portal into the cell's navmeshes by their info entries but are not in the cells above.
-        auto baselineOf = [&](const std::string& navKey, Nvmi* out) -> bool {
+        auto baselineOf = [&](const std::string navKey, Nvmi* out) -> bool {
             auto it = view.nvmi.find(navKey);
             if (it == view.nvmi.end()) return false;
             const Plugin* pl = it->second.file->plugin;
@@ -708,7 +785,7 @@
             }
             return false;
         };
-        auto ownNvnmDiffers = [&](const std::string& key) {
+        auto ownNvnmDiffers = [&](const std::string key) {
             Nav mine, before;
             bool present = false;
             if (!navOf(*selfScan, key, &mine, &present)) return true;
@@ -745,6 +822,9 @@
             // Bounds per cell.
             std::map<Handle, BoundsResult> bounds;
             std::set<Handle> overlapKept;
+            // Island data after a drop (finIslandKeys_): where the cell's navmeshes overlap, the navmeshes the caller names (their stored
+            // island is stale) get the box of their triangle vertices only; the simplified outline is not reproduced.
+            std::map<Handle, Bytes> boxOnly;
             for (Handle ch : cellsForBounds) {
                 const CellInfo& ci = world.cells.at(ch);
                 std::vector<const Nav*> ns;
@@ -754,6 +834,12 @@
                 const std::vector<BoundsResult> br = ComputeBounds(ns);
                 boundsCells.push_back(ids.Proper(ch));
                 for (size_t i = 0; i < live.size(); ++i) bounds[live[i]] = br[i];
+                if (finIslandKeys_.empty()) continue;
+                for (size_t i = 0; i < live.size(); ++i) {
+                    if (br[i].kind != BoundsResult::Overlap || !finIslandKeys_.count(ids.text[live[i]])) continue;
+                    V3 lo, hi;
+                    if (navops::TriangleBox(*ns[i], &lo, &hi)) boxOnly[live[i]] = BoxIsland(lo, hi);
+                }
             }
             auto entryFor = [&](Handle h, bool inSet, Nvmi* result, bool* hadBase) {
                 Nvmi base;
@@ -798,8 +884,12 @@
                         e2.hasIsland = false;
                         e2.island.clear();
                         e2.flags &= ~0x20u;
+                    } else if (boxOnly.count(h)) {
+                        e2.hasIsland = true;
+                        e2.island = boxOnly.at(h);
+                        e2.flags |= 0x20u;
                     } else if (have) {
-                        // The navmeshes of the cell overlap: the simplified bounds are not computed. What the info held stays
+                        // The navmeshes of the cell overlap: the outline is not computed. What the info held stays
                         // when the cell's geometry did not change.
                         e2.hasIsland = base.hasIsland;
                         e2.island = base.island;
@@ -850,8 +940,7 @@
                     naviWrites.push_back(std::move(nw));
                 }
             }
-            // The navmeshes of a cell that overlap: their simplified island bounds are not computed here (the mesh simplification of
-            // the navmesh info map description is not given in enough detail to port). When the cell holds a navmesh with no info entry, or one whose geometry
+            // The navmeshes of a cell that overlap: their island outline is not computed here. When the cell holds a navmesh with no info entry, or one whose geometry
             // changed, every entry of the cell is out of date: each is named, in a warning and in navi.bounds_not_recomputed.
             for (Handle ch : cellsForBounds) {
                 const CellInfo& ci = world.cells.at(ch);
@@ -874,8 +963,9 @@
                 }
                 if (why.empty()) continue;
                 for (Handle h : ci.navs) {
+                    if (boxOnly.count(h)) continue;
                     boundsNotRecomputed.push_back(h);
-                    Warn(ids.Proper(h) + ": the navmeshes of " + ids.Proper(ch) + " overlap and the simplified island bounds are not computed (" + why +
+                    Warn(ids.Proper(h) + ": the navmeshes of " + ids.Proper(ch) + " overlap and the island outline is not computed (" + why +
                          "): its info entry keeps the bounds it had, or has none; the Creation Kit makes them when it saves the cell");
                 }
             }

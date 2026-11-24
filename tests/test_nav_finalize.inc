@@ -1053,7 +1053,7 @@ void TestFinNvsi() {
     CHECK(BytesOf(out, 0x12FB4, "NVSI").empty());
 }
 
-// M3: navmeshes of a cell overlap, so their simplified bounds are not computed: each entry that is affected says so.
+// M3: navmeshes of a cell overlap, so their island outline is not computed: each entry that is affected says so.
 void TestFinOverlapBounds() {
     Sky sky(L"skqeedit_fin26");
     Mesh c = CMesh(), e = EMesh();

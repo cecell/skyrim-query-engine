@@ -1117,6 +1117,45 @@ Outcome FinalizeCell(const World& worldIn, Handle cellId, const Options& opt) {
         }
     }
 
+    // 2b. A link from a navmesh of the cell to another navmesh that has no link back to it is a one-way leftover (observed: the Creation Kit's finalize
+    // removed it in an interior cell's ledge link between two navmeshes of the cell, and in the planted-portal runs). Only a target that was read counts; a link to a navmesh nothing read has is kept as it is.
+    {
+        auto cur = [&](Handle h) -> const Nav& {
+            auto it = w.cur.find(h);
+            return it != w.cur.end() ? it->second : world.navs.at(h);
+        };
+        for (Handle m : cell.navs) {
+            size_t i = 0;
+            while (i < cur(m).links.size()) {
+                const ELink l = cur(m).links[i];
+                bool oneWay = false;
+                if (l.nav != 0 && l.nav != m && world.navs.count(l.nav) && !world.unread.count(l.nav)) {
+                    oneWay = true;
+                    for (const ELink& b : cur(l.nav).links) oneWay = oneWay && b.nav != m;
+                }
+                if (!oneWay) {
+                    ++i;
+                    continue;
+                }
+                Nav& n = w.Get(m);
+                OneWayLink ow;
+                ow.holder = m;
+                ow.target = l.nav;
+                ow.targetTri = l.tri;
+                bool found = false;
+                for (size_t ti = 0; ti < n.tris.size() && !found; ++ti)
+                    for (int e = 0; e < 3 && !found; ++e)
+                        if (n.tris[ti].Link(e) && n.tris[ti].slot[e] == i) {
+                            ow.tri = static_cast<uint32_t>(ti), ow.edge = e;
+                            found = true;
+                        }
+                out.oneWay.push_back(ow);
+                RemoveEdgeLink(n, i);
+                out.infoRebuild.insert(m);
+            }
+        }
+    }
+
     // 3. Grid of every navmesh of the cell.
     for (Handle m : cell.navs) BuildGrid(&w.Get(m), opt.safeGrid);
 

@@ -46,6 +46,12 @@ size_t RemoveLinksTo(navfin::Nav* n, navfin::Handle target);
 
 // Whether a NVPP subrecord (path list) names the FormID (as the plugin stores it) in a path or as a road marker.
 bool NvppNames(const uint8_t* d, size_t n, uint32_t stored);
+// How a NVPP subrecord uses the FormID (as the plugin stores it): in how many of its paths (a path counts once) and as how many road markers.
+struct NvppUse {
+    size_t paths = 0;
+    size_t roadMarkers = 0;
+};
+NvppUse NvppPathsNaming(const uint8_t* d, size_t n, uint32_t stored);
 
 // --- door markers ------------------------------------------------------------------------------------------------------
 
@@ -58,5 +64,10 @@ struct MarkerDoor {
 // other live navmeshes, as they are now): a door link needs a triangle within -64 < dz <= 180 of the marker (FindTriangleAt).
 std::vector<MarkerDoor> MarkersLeftOnNothing(const std::vector<MarkerDoor>& doors, const navfin::Nav& droppedBefore,
                                              const std::vector<const navfin::Nav*>& live);
+
+// --- the box of a navmesh ------------------------------------------------------------------------------------------------
+
+// The box (min xyz, max xyz) of the vertices the triangles of `n` use. False: the navmesh has no triangles.
+bool TriangleBox(const navfin::Nav& n, navfin::V3* lo, navfin::V3* hi);
 
 }  // namespace skqe::edit::navops

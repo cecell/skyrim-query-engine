@@ -237,6 +237,7 @@ struct SkyOpts {
     bool navi = true;
     bool noDoorLink = false;      // C's navmesh has no door link for the persistent door (its XNDP still names the navmesh)
     bool originalAway = false;    // Skyrim.esm's copy of C's navmesh lies far from the door marker (a later plugin's copy covers it)
+    bool nvpp = false;            // the navmesh info map's path list has one path through 000800 and 000801, and 000800 is a road marker
     bool markerFix = false;       // what the door-marker procedure needs: a box on the door base, land in C, a navmesh 000803 east of the marker
 };
 
@@ -305,7 +306,18 @@ void WriteSky(NopsWorld& w, const SkyOpts& o = {}) {
     Bytes doorBody = Sub("EDID", Str("TestDoor"));
     if (o.markerFix) doorBody = Join({doorBody, Sub("OBND", ObndBytes(-5, -50, 0, 5, 50, 200))});
     Bytes door = Group(Label("DOOR"), 0, Rec("DOOR", 0, 0x900, doorBody));
-    Bytes groups = Join({door, o.navi ? Navi(nvmi, false) : Bytes{}, Wrld(cells, persist), interior});
+    Bytes navi = o.navi ? Navi(nvmi, false) : Bytes{};
+    if (o.navi && o.nvpp) {
+        Bytes body = Sub("NVER", Bytes{12, 0, 0, 0});
+        for (const Bytes& en : nvmi) body = Join({body, Sub("NVMI", en)});
+        Bytes paths;
+        U32(&paths, 1);
+        U32(&paths, 2), U32(&paths, 0x800), U32(&paths, 0x801);
+        U32(&paths, 1);
+        U32(&paths, 0x800), U32(&paths, 0);
+        navi = Group(Label("NAVI"), 0, Rec("NAVI", 0, 0x00012FB4, Join({body, Sub("NVPP", paths)})));
+    }
+    Bytes groups = Join({door, navi, Wrld(cells, persist), interior});
     WriteStub(w.dir / L"Skyrim.esm", 1, {}, groups);
 }
 
@@ -1318,6 +1330,360 @@ void TestNavOpsNoPatchNotWinner() {
 }
 
 
+// --- after the black-box comparison with the Creation Kit -------------------------------------------------------------------
+
+// The island section of one navmesh's info entry: whether it has one, the box (min xyz, max xyz) and the triangle and vertex counts.
+struct IslandRead {
+    bool found = false, has = false;
+    float box[6] = {0, 0, 0, 0, 0, 0};
+    uint32_t tris = 0, verts = 0;
+};
+
+IslandRead IslandOf(const Bytes& file, uint32_t nav) {
+    IslandRead r;
+    auto u32 = [](const Bytes& b, size_t p) { return static_cast<uint32_t>(b[p] | b[p + 1] << 8 | b[p + 2] << 16 | static_cast<uint32_t>(b[p + 3]) << 24); };
+    for (const auto& sub : SubsOf(file, 0x00012FB4)) {
+        if (sub.first != "NVMI") continue;
+        const Bytes& b = sub.second;
+        if (u32(b, 0) != nav) continue;
+        r.found = true;
+        size_t p = 24;
+        p += 4 + 4 * u32(b, p);
+        p += 4 + 4 * u32(b, p);
+        p += 4 + 8 * u32(b, p);
+        r.has = b[p] != 0;
+        if (r.has) {
+            ++p;
+            for (int k = 0; k < 6; ++k) {
+                const uint32_t u = u32(b, p + 4 * static_cast<size_t>(k));
+                std::memcpy(&r.box[k], &u, 4);
+            }
+            p += 24;
+            r.tris = u32(b, p);
+            r.verts = u32(b, p + 4 + 6 * r.tris);
+        }
+    }
+    return r;
+}
+
+// The path list of the info map (pure): how many paths name a navmesh.
+void TestNavOpsIslandPure() {
+    // The path list of the info map: how many paths name a navmesh, and as how many road markers.
+    Bytes p;
+    U32(&p, 2);
+    U32(&p, 3), U32(&p, 0x801), U32(&p, 0x802), U32(&p, 0x801);
+    U32(&p, 1), U32(&p, 0x803);
+    U32(&p, 1);
+    U32(&p, 0x801), U32(&p, 0);
+    const navops::NvppUse u1 = navops::NvppPathsNaming(p.data(), p.size(), 0x801), u3 = navops::NvppPathsNaming(p.data(), p.size(), 0x803), u9 = navops::NvppPathsNaming(p.data(), p.size(), 0x809);
+    CHECK(u1.paths == 1 && u1.roadMarkers == 1);
+    CHECK(u3.paths == 1 && u3.roadMarkers == 0);
+    CHECK(u9.paths == 0 && u9.roadMarkers == 0);
+}
+
+// The drop makes the island data of the dropped navmesh stale (it says where the navmesh was): finalize computes it again from the navmesh at the
+// bottom of the world. The cell here has two navmeshes that overlap, so the island section is a real one.
+void TestNavOpsIslandAfterDrop() {
+    NopsWorld w(L"skqeedit_nops_b3a");
+    SkyOpts so;
+    so.replacement = true;  // a second navmesh 000802 in the same cell, over the first
+    so.markerFix = true;    // and a third, 000803, over the second: the two still overlap when the first is gone, so the island sections are real ones
+    WriteSky(w, so);
+    w.LoadOrder({});
+    NopRun run(w, R"({"op":"drop-navmesh","navmesh":"Skyrim.esm:000800","patch":"yes","door-markers":"report"})");
+    CHECK(run.r.ok);
+    if (!run.r.ok) printf("  %s: %s\n", run.r.code.c_str(), run.r.message.c_str());
+    if (!run.r.ok) return;
+    const IslandRead d = IslandOf(run.Out(), 0x800);
+    CHECK(d.found && d.has);
+    if (d.found && d.has) {
+        CHECK(d.box[2] == -29999.0f && d.box[5] == -29899.0f);  // the navmesh's own box at the new height (its vertex 3 is 100 above the rest)
+        CHECK(d.box[0] == 3000.0f && d.box[3] == 4096.0f);
+        CHECK(d.tris == 0 && d.verts == 0);  // the box only: the outline is not reproduced
+    }
+    CHECK(Has(run.List("island_data_box_only_for"), "skyrim.esm:000800"));
+    bool boxWarned = false;
+    for (const std::string& m : run.r.warnings) boxWarned = boxWarned || m.find("box only") != std::string::npos;
+    CHECK(boxWarned);
+    // The other navmesh of the cell kept what it had (nothing).
+    const IslandRead o = IslandOf(run.Out(), 0x802);
+    CHECK(!o.has);
+}
+
+// A link from one navmesh of an interior cell to another navmesh that has no link back is a one-way leftover; finalize removes it whatever its
+// type (removed by the Creation Kit's finalize in the interior case and the planted-portal runs that were observed). One the other navmesh answers stays.
+void TestNavOpsOneWayLedge() {
+    auto build = [&](bool back, const wchar_t* dir) {
+        Sky sky(dir);
+        Mesh a, b;
+        for (Mesh* m : {&a, &b}) {
+            m->world = 0;
+            m->cell = 0x300;
+            m->verts = {{0, 0, 5}, {1000, 0, 5}, {1000, 1000, 5}, {0, 1000, 5}};
+            m->tris = {{{0, 1, 2}, {kNone, kNone, 1}, 0}, {{0, 2, 3}, {0, kNone, kNone}, 0}};
+            Regrid(*m);
+        }
+        for (auto& v : b.verts) v[0] += 2000;
+        a.tris[0].n[0] = 0, a.tris[0].word |= 1;
+        a.links.push_back({1, 0x811, 0});
+        if (back) b.tris[0].n[0] = 0, b.tris[0].word |= 1, b.links.push_back({2, 0x810, 0});
+        sky.Master({{0x100, 0, 0, {}, {}, {}}}, {}, IntCell(0x300, {{0x810, a}, {0x811, b}}, {}), {}, true);
+        Run run(sky, R"({"op":"finalize-navmesh","cell":"Skyrim.esm:000300"})");
+        CHECK(run.r.ok);
+        if (!run.r.ok) printf("  %s: %s\n", run.r.code.c_str(), run.r.message.c_str());
+        const PNav out = run.r.ok ? ReadNav(run.Out(), 0x810) : PNav();
+        return std::make_pair(run.r.ok ? ResultJson(run.r) : std::string(), out);
+    };
+    {
+        auto [json, nav] = build(false, L"skqeedit_nops_b3b");
+        CHECK(json.find("one_way_links_cleaned\":[{") != std::string::npos);
+        CHECK(nav.found && nav.links.empty());
+        CHECK(nav.found && nav.t.size() == 2 && nav.t[0].n[0] == 0xFFFF && (nav.t[0].flags & 1) == 0);
+    }
+    {
+        auto [json, nav] = build(true, L"skqeedit_nops_b3c");
+        CHECK(json.find("one_way_links_cleaned\":[]") != std::string::npos);
+        CHECK(!nav.found || nav.links.size() == 1);  // unchanged: the navmesh is not even written
+    }
+}
+
+// Masters: a plugin that only holds a copy of the world, the navmesh info map or a cell is not kept; the one that holds a navmesh the patch
+// copied is, and the result says it is kept for that (masters_kept_for_overrides).
+void TestNavOpsMastersKept() {
+    NopsWorld w(L"skqeedit_nops_b3d");
+    WriteSky(w);
+    // Base.esp holds the world and cell C (no navmesh); Over.esp, which has it as a master, overrides the navmesh and wins the cell.
+    WriteOverride(w, L"Base.esp", 0, {"Skyrim.esm"}, {{0x100, 0, 0, {}, {}, {}}});
+    WriteOverride(w, L"Over.esp", 0, {"Skyrim.esm", "Base.esp"}, {{0x100, 0, 0, {{0x800, Flat(50, 5)}}, {}, {}}});
+    // CellOnly.esp wins the cell but holds no navmesh the patch changes: a context cell keeps no master (that would only sort the patch later).
+    WriteOverride(w, L"CellOnly.esp", 0, {"Skyrim.esm"}, {{0x100, 0, 0, {}, {}, {}}});
+    w.LoadOrder({"Base.esp", "Over.esp", "CellOnly.esp"});
+    NopRun run(w, R"({"op":"drop-navmesh","navmesh":"Skyrim.esm:000800","patch":"yes","scope":"load-order"})");
+    CHECK(run.r.ok);
+    if (!run.r.ok) printf("  %s: %s\n", run.r.code.c_str(), run.r.message.c_str());
+    if (!run.r.ok) return;
+    const std::vector<std::string> masters = MastersOfBytes(run.Out());
+    CHECK(Has(masters, "Skyrim.esm") && Has(masters, "Over.esp"));
+    CHECK(!Has(masters, "Base.esp") && !Has(masters, "CellOnly.esp"));
+    CHECK(Has(run.List("masters_removed"), "Base.esp"));
+    // Over.esp stays only because the patch patches for it: nothing in the patch points at it.
+    CHECK(Has(run.List("masters_kept_for_overrides"), "Over.esp") && !Has(run.List("masters_kept_for_overrides"), "Skyrim.esm"));
+}
+
+// A master is written as the load order spells it, not as the file system does (the file here is in lower case).
+void TestNavOpsMasterCase() {
+    NopsWorld w(L"skqeedit_nops_b3e");
+    WriteSky(w);
+    WriteOverride(w, L"mod.esp", 0, {"Skyrim.esm"}, {{0x100, 0, 0, {{0x800, Flat(50, 5)}}, {}, {}}});
+    w.LoadOrder({"Mod.esp"});
+    NopRun run(w, R"({"op":"drop-navmesh","navmesh":"Skyrim.esm:000800","patch":"yes"})");
+    CHECK(run.r.ok);
+    if (!run.r.ok) printf("  %s: %s\n", run.r.code.c_str(), run.r.message.c_str());
+    if (!run.r.ok) return;
+    const std::vector<std::string> masters = MastersOfBytes(run.Out());
+    CHECK(Has(masters, "Mod.esp") && !Has(masters, "mod.esp"));
+}
+
+// A plugin that is in plugins.txt but not in the data folder (the one being edited): the load order is cut at it, and it is not reported as missing.
+void TestNavOpsDocNotInData() {
+    NopsWorld w(L"skqeedit_nops_b3f");
+    SkyOpts so;
+    so.navi = true;
+    WriteSky(w, so);
+    // Later.esp comes after Doc.esp in plugins.txt and holds a navmesh info map of its own.
+    {
+        Mesh c = MeshC();
+        WriteStub(w.dir / L"Later.esp", 0, {"Skyrim.esm"}, Join({Navi({Nvmi({0x800}, c)}, false), Wrld({{0x100, 0, 0, {{0x800, Flat(9)}}, {}, {}}})}));
+    }
+    // Doc.esp is written, read, and removed from the folder.
+    WriteOverride(w, L"Doc.esp", 0, {"Skyrim.esm"}, {{0x100, 0, 0, {{0x800, Flat(7)}}, {}, {}}});
+    Bytes doc;
+    {
+        std::ifstream in(w.dir / L"Doc.esp", std::ios::binary);
+        doc.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+    std::error_code ec;
+    fs::remove(w.dir / L"Doc.esp", ec);
+    w.LoadOrder({"Doc.esp", "Later.esp"});
+    NopRun no(w, R"({"op":"drop-navmesh","navmesh":"Skyrim.esm:000800","patch":"no"})", doc, "Doc.esp");
+    CHECK(no.r.ok);
+    if (!no.r.ok) printf("  %s: %s\n", no.r.code.c_str(), no.r.message.c_str());
+    if (!no.r.ok) return;
+    const std::string json = ResultJson(no.r);
+    CHECK(json.find("Doc.esp is in the load order but not in the data folder") == std::string::npos);
+    // The path list is copied from the last navmesh info map the plugin's own load order has: Skyrim.esm's, not Later.esp's.
+    CHECK(json.find("copied from Later.esp") == std::string::npos);
+}
+
+// The path list is copied as it was; the result says how many paths the dropped navmesh is on and warns.
+void TestNavOpsNvppNote() {
+    NopsWorld w(L"skqeedit_nops_b3g");
+    SkyOpts so;
+    so.nvpp = true;
+    WriteSky(w, so);
+    w.LoadOrder({});
+    NopRun run(w, kDrop);
+    CHECK(run.r.ok);
+    if (!run.r.ok) printf("  %s: %s\n", run.r.code.c_str(), run.r.message.c_str());
+    if (!run.r.ok) return;
+    CHECK(run.Get("nvpp_paths_naming_navmesh") && run.Get("nvpp_paths_naming_navmesh")->AsInt() == 1);
+    CHECK(run.Get("nvpp_road_markers_naming_navmesh") && run.Get("nvpp_road_markers_naming_navmesh")->AsInt() == 1);
+    CHECK(ResultJson(run.r).find("is on 1 path(s) of the road path list") != std::string::npos);
+    // A navmesh that is on no path: no warning.
+    NopsWorld w2(L"skqeedit_nops_b3h");
+    WriteSky(w2);
+    w2.LoadOrder({});
+    NopRun quiet(w2, kDrop);
+    CHECK(quiet.r.ok && quiet.Get("nvpp_paths_naming_navmesh") && quiet.Get("nvpp_paths_naming_navmesh")->AsInt() == 0);
+    CHECK(ResultJson(quiet.r).find("is on 0 path") == std::string::npos);
+}
+
+// --- against the Creation Kit's runs (17-navmesh-ops), on the real data ----------------------------------------------------------
+// SKQE_NAVOPS_BLACKBOX names the 17-navmesh-ops folder (inputs\, outputs\, skqeedit\lo\) and SKQE_GAME_DATA the Data folder of the load order
+// they ran on; without them these tests are skipped.
+
+const Record* RecByKey(const Plugin& p, const std::string& key) {
+    for (const Record& r : p.records())
+        if (r.type != "TES4" && p.FormKey(r.formId) == key) return &r;
+    return nullptr;
+}
+
+PNav NavByKey(const Bytes& file, const std::string& key) {
+    std::string err;
+    auto p = Plugin::FromMemory(file.data(), file.size(), "x.esp", g_catalog, &err);
+    if (!p) return PNav();
+    const Record* r = RecByKey(*p, key);
+    return r ? ReadNavRec(*p, *r) : PNav();
+}
+
+// The island section of the info entry of `key` (Owner:XXXXXX) in a plugin whose NAVI names it by its own master list.
+IslandRead IslandByKey(const Bytes& file, const std::string& key) {
+    IslandRead r;
+    std::string err;
+    auto p = Plugin::FromMemory(file.data(), file.size(), "x.esp", g_catalog, &err);
+    if (!p) return r;
+    uint32_t want = 0;
+    bool have = false;
+    const std::vector<std::string> ms = p->mastersUtf8();
+    const size_t colon = key.rfind(':');
+    for (size_t i = 0; i < ms.size() && !have; ++i)
+        if (navfin::LowerKey(ms[i]) == navfin::LowerKey(key.substr(0, colon))) want = static_cast<uint32_t>(i) << 24 | (static_cast<uint32_t>(strtoul(key.c_str() + colon + 1, nullptr, 16)) & 0xFFFFFF), have = true;
+    if (!have) return r;
+    return IslandOf(file, want);
+}
+
+bool SameNavData(const PNav& a, const PNav& b) {
+    if (!a.found || !b.found || a.v != b.v || a.t.size() != b.t.size() || a.links.size() != b.links.size() || a.doors.size() != b.doors.size()) return false;
+    for (size_t i = 0; i < a.t.size(); ++i) {
+        if (a.t[i].flags != b.t[i].flags) return false;
+        for (int k = 0; k < 3; ++k)
+            if (a.t[i].v[k] != b.t[i].v[k] || a.t[i].n[k] != b.t[i].n[k]) return false;
+    }
+    for (size_t i = 0; i < a.links.size(); ++i)
+        if (a.links[i].type != b.links[i].type || navfin::LowerKey(a.links[i].nav) != navfin::LowerKey(b.links[i].nav) || a.links[i].tri != b.links[i].tri) return false;
+    for (size_t i = 0; i < a.doors.size(); ++i)
+        if (a.doors[i].tri != b.doors[i].tri || navfin::LowerKey(a.doors[i].door) != navfin::LowerKey(b.doors[i].door)) return false;
+    return a.cover == b.cover && a.divisor == b.divisor && a.cells == b.cells;
+}
+
+struct RealRun {
+    std::unique_ptr<Fixture> f;
+    OpResult r;
+    Value rep;
+    RealRun(const std::wstring& data, const fs::path& lo, const std::string& opJson, const Bytes& in, const char* docName) {
+        f = std::make_unique<Fixture>(in, docName);
+        f->ed->SetDataFolder(data);
+        f->ed->SetLoadOrderPath(lo.wstring());
+        r = f->ed->Apply(Op(opJson.c_str()));
+        std::string err;
+        Value all;
+        if (ParseJson(ResultJson(r), &all, &err))
+            if (const Value* v = all.Find("navmesh_op")) rep = *v;
+    }
+    Bytes Out() { return f->Out(); }
+    std::vector<std::string> List(const char* key) const {
+        std::vector<std::string> out;
+        if (const Value* v = rep.Find(key))
+            if (v->kind() == Value::Kind::List)
+                for (const Value& x : v->Items())
+                    if (x.IsString()) out.push_back(x.AsString());
+        return out;
+    }
+};
+
+Bytes ReadAll(const fs::path& p) {
+    std::ifstream in(p, std::ios::binary);
+    return Bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+}
+
+void TestNavOpsBlackbox17() {
+    const std::wstring dataEnv = navfin_tests::FinEnv(L"SKQE_GAME_DATA"), bbEnv = navfin_tests::FinEnv(L"SKQE_NAVOPS_BLACKBOX");
+    if (dataEnv.empty() || bbEnv.empty() || !navfin_tests::FinExists(bbEnv) || !navfin_tests::FinExists(dataEnv)) {
+        printf("  (drop / delete / undelete against the Creation Kit skipped: SKQE_NAVOPS_BLACKBOX / SKQE_GAME_DATA not set)\n");
+        return;
+    }
+    const fs::path bb(bbEnv), data(dataEnv), lo = bb / L"skqeedit" / L"lo";
+    // N1: Penitus_Oculatus.esp, 102F39 dropped in place (patch no).
+    {
+        const Bytes in = ReadAll(data / L"Penitus_Oculatus.esp");
+        const Bytes ck = ReadAll(bb / L"outputs" / L"N1" / L"Penitus_Oculatus.esp");
+        RealRun run(dataEnv, lo / L"N1.plugins.txt", R"({"op":"drop-navmesh","navmesh":"Skyrim.esm:102F39","patch":"no","door-markers":"report"})", in, "Penitus_Oculatus.esp");
+        CHECK(run.r.ok);
+        if (!run.r.ok) printf("  %s: %s\n", run.r.code.c_str(), run.r.message.c_str());
+        if (run.r.ok && !ck.empty()) {
+            const Bytes ours = run.Out();
+            // The dropped navmesh and its four neighbours are the Creation Kit's, field by field.
+            for (const char* k : {"Skyrim.esm:102F39", "Skyrim.esm:101D1D", "Skyrim.esm:101D1E", "Skyrim.esm:102F40", "Skyrim.esm:102F53"}) CHECK(SameNavData(NavByKey(ours, k), NavByKey(ck, k)));
+            // Its info entry: the island data is made again from the navmesh at the bottom of the world: the box is the Creation Kit's to the bit;
+            // only the box is written (the outline is not reproduced).
+            const IslandRead a = IslandByKey(ours, "Skyrim.esm:102F39"), c = IslandByKey(ck, "Skyrim.esm:102F39");
+            CHECK(a.has && c.has && a.box[2] == -29999.0f && a.box[2] == c.box[2] && a.box[5] == c.box[5]);
+            CHECK(a.tris == 0 && a.verts == 0);
+        }
+    }
+    // N2: the one-way link of an interior cell that the Creation Kit's Finalize removes (no drop needed).
+    {
+        const Bytes in = ReadAll(data / L"Landscape and Water Fixes.esp");
+        const Bytes ck = ReadAll(bb / L"outputs" / L"N2b" / L"Landscape and Water Fixes.esp");
+        RealRun run(dataEnv, lo / L"N2.plugins.txt", R"({"op":"finalize-navmesh","cell":"Skyrim.esm:0152A7"})", in, "Landscape and Water Fixes.esp");
+        CHECK(run.r.ok);
+        if (run.r.ok && !ck.empty()) {
+            CHECK(SameNavData(NavByKey(run.Out(), "Skyrim.esm:06B0C5"), NavByKey(ck, "Skyrim.esm:06B0C5")));
+        }
+    }
+    // U1: the plugin is in plugins.txt but not in the data folder; the load order is cut at it, so the finalize does not see the plugins after it.
+    {
+        const Bytes in = ReadAll(bb / L"inputs" / L"U1.esp");
+        RealRun run(dataEnv, lo / L"U1.real.plugins.txt", R"({"op":"undelete-navmesh","navmesh":"Skyrim.esm:102F39","patch":"no","door-markers":"report"})", in, "U1.esp");
+        CHECK(run.r.ok);
+        if (!run.r.ok) printf("  %s: %s\n", run.r.code.c_str(), run.r.message.c_str());
+        if (run.r.ok) {
+            const IslandRead a = IslandByKey(run.Out(), "Skyrim.esm:102F39");
+            CHECK(a.has && a.box[2] == -29999.0f);
+        }
+    }
+    // Y1: a patch with the CC Tundra patch's copy of the navmesh. It used to fail now and then with a bad allocation; the masters are spelled as
+    // the load order spells them; a plugin that only holds the navmesh info map, the world or a cell the patch took from another plugin is not kept.
+    {
+        const Bytes in = EmptyPatch();
+        size_t failed = 0;
+        std::vector<std::string> masters;
+        for (int i = 0; i < 12; ++i) {
+            RealRun run(dataEnv, lo / L"Y1.plugins.txt",
+                        R"({"op":"drop-navmesh","navmesh":"Skyrim.esm:0E8687","from":"JKs Ryns Whiterun Exterior - CC Tundra Homestead patch.esp","patch":"yes","scope":"pair","door-markers":"report","esl":"no","name":"NavDropPatchY1.esp"})",
+                        in, "skqeedit-patch.esp");
+            if (!run.r.ok) {
+                ++failed;
+                printf("  Y1 run %d: %s: %s\n", i, run.r.code.c_str(), run.r.message.c_str());
+                continue;
+            }
+            if (masters.empty()) masters = MastersOfBytes(run.Out());
+        }
+        CHECK(failed == 0);
+        CHECK(Has(masters, "ccEEJSSE001-Hstead.esm") && !Has(masters, "cceejsse001-hstead.esm"));
+    }
+}
+
 void RunNavOpsTests() {
     TestNavOpsName();
     TestNavOpsPure();
@@ -1340,6 +1706,14 @@ void RunNavOpsTests() {
     TestNavOpsCopyRefusalNamesSource();
     TestNavOpsUndeleteNvsi();
     TestNavOpsNoPatchNotWinner();
+    TestNavOpsIslandPure();
+    TestNavOpsIslandAfterDrop();
+    TestNavOpsOneWayLedge();
+    TestNavOpsMastersKept();
+    TestNavOpsMasterCase();
+    TestNavOpsDocNotInData();
+    TestNavOpsNvppNote();
+    TestNavOpsBlackbox17();
 }
 
 }  // namespace navops_tests

@@ -213,9 +213,9 @@ whose second part changes: 1 and 2 trade places, cleared when the low nibble is 
 their edges, which is why the default only lists them and warns),
 and its disconnected parts counted (triangles joined by a shared pair of vertex indices; a navmesh with several is reported, with what the
 Creation Kit would make of each, and split into new navmeshes only with `split-disconnected-parts yes` (section "Primitive navmesh ops")); (6) the `NAVI` entries (`NVMI`) of C's navmeshes and of those that lost or gained a portal are rebuilt, with
-the island bounds of C and its neighbours (**not for a cell whose navmeshes overlap**: the simplified bounds are not
-computed; its entries keep the bounds they had or have none, and a warning names each entry when the cell holds a navmesh with no
-entry or one that changed, `navi.bounds_not_recomputed`); `NVPP` is copied from the last `NAVI` and not recomputed, and no `NVSI`
+the island bounds of C and its neighbours (**for a cell whose navmeshes overlap the bounds are the box only, and only for the navmeshes the
+caller names** (`drop-navmesh` names the dropped one; see there): the other entries keep the bounds they had or have none, and a warning
+names each entry when the cell holds a navmesh with no entry or one that changed, `navi.bounds_not_recomputed`); `NVPP` is copied from the last `NAVI` and not recomputed, and no `NVSI`
 is written (a normal plugin has none). A portal to a navmesh that no plugin read has is kept as it is, with a warning (give
 `--load-order`). The new vertices of a split edge with several points are numbered from the point farthest from the edge's start,
 as the Creation Kit numbers them; the portals other navmeshes hold into a split triangle, and the door links on it, follow.
@@ -252,7 +252,7 @@ where another triangle shares the vertex pair, a slot naming a triangle that doe
 as it is, disconnected parts kept, and `blocking_counts` and `blocking_edges` (kind, rule, triangle, edge) say why; what follows is what a split would make), `stays` and `new_navmeshes`, each with its triangles and
 vertices as original indices in the order the Creation Kit gives them, and `new_object_id`: the FormID the split gives it, or without a split the Creation Kit's rule (the plugin's next object id + 0x5100, a jump
 that depends on the base masters it loads, + 1 for each further one); the neighbours'
-portals into the moved triangles are removed, not moved); `split_disconnected_parts` (what a split did); `empty_navmeshes`; `one_way_links_cleaned` (portals into C with none back); `markers_on_no_navmesh`;
+portals into the moved triangles are removed, not moved); `split_disconnected_parts` (what a split did); `empty_navmeshes`; `one_way_links_cleaned` (portals into C with none back, and a link from a navmesh of C to another navmesh that has no link back: an interior cell's ledge link, whatever its type); `markers_on_no_navmesh`;
 `doors_without_partner`; `link_order_only_kept_as_was`; and `navi` (the entries written, the cells whose bounds were
 rebuilt, where `NVPP` came from). Refusals: `needs_data`, `not_found` (no such cell), `bad_op` (a persistent cell, a bad
 argument), `not_decodable` (a navmesh of C does not read), `split_tjunction`, `empty_navmesh`.
@@ -317,16 +317,28 @@ saved in `--out-dir` under the name the op chose (`patch_name`, also `--out`). S
    `doors_for_manual_handling` with the reason, and a warning; the op still succeeds. The navmesh's cell, and the cell a moved marker
    lies in when that is another, is then finalized in the patch (it reads the Scoped Plugins and the patch only), which links the door
    and rebuilds the navmesh info. A door whose XNDP still names the dropped navmesh after that (its marker is on no live navmesh) loses
-   the XNDP (`doors_xndp_cleared`). Limits of the procedure: placed objects are boxes (OBND, with position, rotation and scale), not
+   the XNDP (`doors_xndp_cleared`). The navmesh info entry of the dropped navmesh keeps the old island data otherwise (it says where the navmesh was), so the island data
+   is made again for it (`island_data_box_only_for`): in a cell whose navmeshes overlap, the island section holds the box of the navmesh's triangle vertices at the new height
+   (the box is the Creation Kit's to the bit) and no outline (0 triangles, 0 vertices); a warning says that the simplified outline of an overlapping cell is not reproduced (box only).
+   The other navmeshes of the cell keep what they hold. A cell whose navmeshes no longer overlap gets the plain box sections, as finalize makes them. Limits of the procedure: placed objects are boxes (OBND, with position, rotation and scale), not
    real shapes; the OBND box of a building covers its porch and is not solid, so boxes whose half extent in x or y is over
    `--door-marker-ignore-box-over` (default 700; 0 keeps every box) are left out. A door whose base has no OBND is left for manual handling.
 10. Cleaning: a record the patch holds that is identical to the last copy among the patch's masters (not only to the defining master) is
    removed (`identical_removed`; a cell that still holds a changed child stays), then the records identical to their defining master
    (`clean-itm`). A navmesh the cleaning removed takes its navmesh info entry (NVMI) out of the patch's NAVI, as the Creation Kit does when it resaves a cleaned plugin (`navi_entries_dropped`); no entry is ever added by it.
 11. Masters nothing points at are removed (`clean-masters`), after the navmesh info is written, except a plugin that holds a copy of a
-   record the patch overrides (the Override Plugin, in load-order scope the LO Winning Plugins): the patch patches for it and must load
-   after it.
+   record the patch genuinely overrides (the Override Plugin, in load-order scope the LO Winning Plugins): the patch patches for it and must load
+   after it. A navmesh or a load door (the Necessary Records the patch changes) counts for every Scoped Plugin that holds a copy; the context records (cells, the world record, the navmesh
+   info map) never keep a master by themselves, since that would only change the sort order. The masters that stay only for
+   this are listed in `masters_kept_for_overrides`; **a plain `clean-masters` on the patch removes them** (nothing in the patch points at them), and the patch would load
+   before the plugins it patches for: do not run it on a patch of this op.
 Then the patch is ESL-flagged when it qualifies (it holds overrides only; `--esl no` leaves it).
+
+The road path list (NVPP) is copied as it was, never recomputed (the Creation Kit takes the navmesh out of the paths and rebuilds the road markers): when the dropped navmesh
+is on a path (or is a road marker) the result says how many (`nvpp_paths_naming_navmesh`, `nvpp_road_markers_naming_navmesh`) and warns.
+A plugin that is in `--load-order` but not in the data folder (the document, when it is a file being edited elsewhere) cuts the load order there: the plugins after it are not read
+by the finalize, and it is not reported as missing. A plugin's name in a master list or a report is the one the load order spells (the name in the file system only when the
+load order's has no capital letter).
 
 **Differences from the Creation Kit, on purpose**: the Creation Kit's own drop leaves a door's XNDP naming the dropped navmesh when that door was not in the winner's door-link table; here every such XNDP is taken off or relinked (`doors_xndp_cleared`). The Creation Kit never moves teleport markers; the door-marker fix is an addition (`--door-markers report` turns it off).
 
@@ -338,7 +350,7 @@ entry is back in the navmesh info map when the cell is finalized (and leaves a p
 **Delete** (a navmesh the plugin made; an override: `not_owned`, use drop): the navmesh's record is removed, with every reference in
 the plugin: edge links to it in the plugin's navmeshes (the last link takes the freed place), the `XNDP` of doors that name it, its
 navmesh info entry and the list entries that name it. No deleted record is left and the next object ID is as it was. Routes in the
-path list (NVPP) through it: the question `nvpp_route` (they are not re-routed; confirmed, they are left). What other plugins of the
+path list (NVPP) through it: the question `nvpp_route` (it names how many paths; they are not re-routed; confirmed, they are left with a warning, and `nvpp_paths_naming_navmesh` says how many). What other plugins of the
 load order hold of it (links from navmeshes in the cells around, `XNDP`s, info entries) is listed in `external_references` and not
 edited. Then the cell is finalized in the plugin.
 

@@ -1,9 +1,12 @@
 #include "edit/nav_ops.h"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cmath>
 #include <cstring>
+#include <set>
+#include <map>
 
 namespace skqe::edit::navops {
 
@@ -150,28 +153,35 @@ size_t RemoveLinksTo(navfin::Nav* n, navfin::Handle target) {
     return removed;
 }
 
-bool NvppNames(const uint8_t* d, size_t n, uint32_t stored) {
+NvppUse NvppPathsNaming(const uint8_t* d, size_t n, uint32_t stored) {
+    NvppUse use;
     auto u32 = [&](size_t p) { return static_cast<uint32_t>(d[p] | d[p + 1] << 8 | d[p + 2] << 16 | static_cast<uint32_t>(d[p + 3]) << 24); };
     size_t p = 0;
-    if (n < 4) return false;
+    if (n < 4) return use;
     const uint32_t paths = u32(p);
     p += 4;
     for (uint32_t i = 0; i < paths; ++i) {
-        if (p + 4 > n) return false;
+        if (p + 4 > n) return use;
         const uint32_t c = u32(p);
         p += 4;
-        if (p + static_cast<uint64_t>(c) * 4 > n) return false;
-        for (uint32_t k = 0; k < c; ++k, p += 4)
-            if (u32(p) == stored) return true;
+        if (p + static_cast<uint64_t>(c) * 4 > n) return use;
+        bool named = false;
+        for (uint32_t k = 0; k < c; ++k, p += 4) named = named || u32(p) == stored;
+        if (named) ++use.paths;
     }
-    if (p + 4 > n) return false;
+    if (p + 4 > n) return use;
     const uint32_t markers = u32(p);
     p += 4;
     for (uint32_t i = 0; i < markers; ++i, p += 8) {
-        if (p + 8 > n) return false;
-        if (u32(p) == stored) return true;
+        if (p + 8 > n) return use;
+        if (u32(p) == stored) ++use.roadMarkers;
     }
-    return false;
+    return use;
+}
+
+bool NvppNames(const uint8_t* d, size_t n, uint32_t stored) {
+    const NvppUse use = NvppPathsNaming(d, n, stored);
+    return use.paths != 0 || use.roadMarkers != 0;
 }
 
 std::vector<MarkerDoor> MarkersLeftOnNothing(const std::vector<MarkerDoor>& doors, const navfin::Nav& droppedBefore,
@@ -184,6 +194,25 @@ std::vector<MarkerDoor> MarkersLeftOnNothing(const std::vector<MarkerDoor>& door
         if (!onLive) out.push_back(d);
     }
     return out;
+}
+
+// --- the box of a navmesh --------------------------------------------------------------------------------------------------------
+
+bool TriangleBox(const navfin::Nav& n, navfin::V3* lo, navfin::V3* hi) {
+    bool any = false;
+    for (const navfin::Tri& t : n.tris)
+        for (int k = 0; k < 3; ++k) {
+            if (t.v[k] >= n.verts.size()) continue;
+            const navfin::V3& v = n.verts[t.v[k]];
+            if (!any) {
+                *lo = *hi = v;
+                any = true;
+                continue;
+            }
+            lo->x = std::min(lo->x, v.x), lo->y = std::min(lo->y, v.y), lo->z = std::min(lo->z, v.z);
+            hi->x = std::max(hi->x, v.x), hi->y = std::max(hi->y, v.y), hi->z = std::max(hi->z, v.z);
+        }
+    return any;
 }
 
 }  // namespace skqe::edit::navops

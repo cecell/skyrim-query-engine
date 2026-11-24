@@ -35,6 +35,8 @@
 
     // Files forced as finalize's input (finalize in a patch reads the patch's scope, not the load order up to it).
     std::vector<std::string> finForced_;
+    // Navmeshes (lower-case keys) whose island data finalize computes again where the cell's navmeshes overlap: the ops that move one say which.
+    std::set<std::string> finIslandKeys_;
 
     static Value NopStrList(const std::vector<std::string>& v) {
         Value l = Value::List();
@@ -78,7 +80,7 @@
         for (const std::string& m : missing) {
             bool base = false;
             for (const char* b : kBase) base = base || Lower(b) == Lower(m);
-            if (!base) Warn(m + " is in the load order but not in the data folder: it was not read");
+            if (!base && Lower(m) != Lower(doc.name())) Warn(m + " is in the load order but not in the data folder: it was not read");
         }
         Editor::NavCache& cache = NavIndex();
         for (const std::string& name : order) {
@@ -89,7 +91,7 @@
             }
             if (!f->scan) f->scan = navfin::ScanFile(*f->plugin, f->name);
             lo->rank[Lower(name)] = lo->files.size();
-            lo->files.push_back({FinProperName(e.dataDir_, name), f, f->scan});
+            lo->files.push_back({FinListedName(e.dataDir_, name), f, f->scan});
         }
         return true;
     }
@@ -213,6 +215,41 @@
         };
         walk(doc.root());
         return out;
+    }
+
+    // How the road path list (NVPP) of the document's navmesh info map uses a navmesh: in how many paths, as how many road markers.
+    navops::NvppUse NopNvppUseOf(const std::string& key) {
+        navops::NvppUse use;
+        uint32_t st = 0;
+        if (!ResolveForm(key, &st, true)) return use;
+        std::function<void(const Node&)> walk = [&](const Node& n) {
+            for (const auto& c : n.children) {
+                if (c->isGroup) {
+                    walk(*c);
+                } else if (!SigIs(c->sig(), "TES4") && TypeOf(*c) == "NAVI") {
+                    OwnedBody b;
+                    if (!LoadBody(*c, &b)) continue;
+                    for (const SubView& sv : b.subs)
+                        if (SigIs(sv.sig, "NVPP")) {
+                            const navops::NvppUse u = navops::NvppPathsNaming(sv.data, sv.size, st);
+                            use.paths += u.paths;
+                            use.roadMarkers += u.roadMarkers;
+                        }
+                }
+            }
+        };
+        walk(doc.root());
+        return use;
+    }
+
+    // The warning and the report fields for a navmesh that is on road paths (NVPP is copied as it was, never recomputed).
+    void NopNvppNote(const std::string& key, Value* rep) {
+        const navops::NvppUse use = NopNvppUseOf(key);
+        rep->Set("nvpp_paths_naming_navmesh", Value::Int(static_cast<int64_t>(use.paths)));
+        rep->Set("nvpp_road_markers_naming_navmesh", Value::Int(static_cast<int64_t>(use.roadMarkers)));
+        if (use.paths || use.roadMarkers)
+            Warn(key + " is on " + std::to_string(use.paths) + " path(s) of the road path list (NVPP)" + (use.roadMarkers ? " and is a road marker" : "") +
+                 ": the list is kept as it was, so those paths still run through the dropped navmesh (the Creation Kit rebuilds them when it saves)");
     }
 
     size_t NopRecordCount() {
@@ -619,6 +656,10 @@
         NodePtr keepAlive = doc.rootPtr();
         using namespace navfin;
         const char* opName = undelete ? "undelete-navmesh" : "drop-navmesh";
+        struct ClearIslandKeys {
+            std::set<std::string>* s;
+            ~ClearIslandKeys() { s->clear(); }
+        } clearIslandKeys{&finIslandKeys_};
         std::string text = StrOr(op, "navmesh", "");
         if (text.empty()) text = StrOr(op, "form", "");
         if (text.empty()) return Fail("bad_op", std::string(opName) + " needs navmesh: the NAVM as Owner.esm:XXXXXX");
@@ -727,13 +768,23 @@
             fin.Set("cell", Value::Str(cellKey));
             rep.Set("cell", Value::Str(cellKey));
             finForced_.clear();
+            // Island data: the dropped navmesh's gets the box of its vertices (box only).
+            finIslandKeys_.clear();
+            finIslandKeys_.insert(navfin::LowerKey(key));
+            {
+                std::vector<std::string> isl(finIslandKeys_.begin(), finIslandKeys_.end());
+                rep.Set("island_data_box_only_for", NopStrList(isl));
+                Warn("if the cell's navmeshes overlap, the simplified island outline is not reproduced for " + key + " (box only)");
+            }
             const bool ok = OpFinalizeNavmesh(fin);
+            finIslandKeys_.clear();
             std::string finRep = res.report;
             res.report.clear();
             if (!ok) return false;
             Value fv;
             std::string perr;
             if (ParseJson(finRep, &fv, &perr)) rep.Set("finalize", std::move(fv));
+            NopNvppNote(key, &rep);
             res.navops = JsonOf(rep);
             return true;
         }
@@ -1078,6 +1129,14 @@
         const std::set<std::string> formsBefore = NopDocForms();
         float shift = 0, lowest = 0;
         size_t verts = 0;
+        // Island data: the dropped navmesh's gets the box of its vertices (box only).
+        finIslandKeys_.clear();
+        finIslandKeys_.insert(navfin::LowerKey(key));
+        {
+            std::vector<std::string> isl(finIslandKeys_.begin(), finIslandKeys_.end());
+            rep.Set("island_data_box_only_for", NopStrList(isl));
+            Warn("if the cell's navmeshes overlap, the simplified island outline is not reproduced for " + key + " (box only)");
+        }
         if (!NopDropRecord(key, &shift, &lowest, &verts)) return false;
         {
             Value dr = Value::Map();
@@ -1111,6 +1170,7 @@
                 finForced_ = scoped;
                 const bool finOk = OpFinalizeNavmesh(fin);
                 finForced_.clear();
+                if (fi + 1 == finCells.size()) finIslandKeys_.clear();
                 std::string finRep = res.report;
                 res.report.clear();
                 if (!finOk) return false;
@@ -1128,6 +1188,7 @@
                 if (!formsBefore.count(f)) added.push_back(f);
             rep.Set("step8_added", NopStrList(added));
         }
+        NopNvppNote(key, &rep);
         // A door whose XNDP still names the dropped navmesh (finalize found its marker on no live navmesh and no door link named it):
         // the navmesh is at the bottom of the world, so the XNDP goes.
         {
@@ -1188,12 +1249,16 @@
             rep.Set("navi_entries_dropped", Value::Int(static_cast<int64_t>(entriesGone)));
             rep.Set("navi_lists_fixed", Value::Int(static_cast<int64_t>(listsFixed)));
         }
-        // 11. masters: one nothing points at stays when its plugin holds a copy of a record the patch overrides (the patch patches for it).
+        // 11. masters: one nothing points at stays when its plugin holds a copy of a record the patch genuinely changes (the patch patches
+        // for it): a navmesh or a load door (the Necessary Records) counts for every scoped plugin that holds a copy. Context records (the
+        // cells, the world record, the navmesh info map) never keep a master by themselves: that would only change the sort order.
         {
             const std::vector<std::string> mastersBefore = e.masters_;
             std::set<std::string> keepLow;
             for (const std::string& form : NopDocForms()) {
+                const std::string type = form.substr(0, form.find(' '));
                 const std::string fkey = navfin::LowerKey(form.substr(form.find(' ') + 1));
+                if (type == "NAVI" || type == "WRLD" || type == "CELL") continue;
                 for (const std::string& sname : scoped) {
                     const NopFile* f = lo.Find(sname);
                     if (f && NopRecordIn(*f->nf->plugin, fkey)) keepLow.insert(Lower(sname));
@@ -1202,8 +1267,16 @@
             Value cm = Value::Map();
             cm.Set("op", Value::Str("clean-masters"));
             Value keepList = Value::List();
-            for (const std::string& m : mastersBefore)
-                if (keepLow.count(Lower(m))) keepList.Items().push_back(Value::Str(m));
+            // The masters that stay only because of that rule (nothing in the patch points at them): clean-masters on the patch alone would
+            // remove them, and the patch would load before the plugins it patches for.
+            std::vector<std::string> keptForOverrides;
+            for (size_t mi = 0; mi < mastersBefore.size(); ++mi) {
+                const std::string& m = mastersBefore[mi];
+                if (!keepLow.count(Lower(m))) continue;
+                keepList.Items().push_back(Value::Str(m));
+                if (!MasterUsed(static_cast<uint32_t>(mi))) keptForOverrides.push_back(m);
+            }
+            rep.Set("masters_kept_for_overrides", NopStrList(keptForOverrides));
             cm.Set("keep", std::move(keepList));
             if (!OpCleanMasters(cm)) return false;
             std::vector<std::string> removed;
@@ -1341,19 +1414,27 @@
         if (!res.code.empty()) return false;
         // The path list.
         std::vector<std::string> nvppNaming;
+        size_t nvppPaths = 0, nvppMarkers = 0;
         for (const Path& np : naviPaths) {
             OwnedBody b;
             if (!LoadBody(*doc.At(np), &b)) return false;
             for (const SubView& s : b.subs)
-                if (SigIs(s.sig, "NVPP") && navops::NvppNames(s.data, s.size, stored)) nvppNaming.push_back(FormKey(doc.At(np)->formId()));
+                if (SigIs(s.sig, "NVPP")) {
+                    const navops::NvppUse u = navops::NvppPathsNaming(s.data, s.size, stored);
+                    if (u.paths || u.roadMarkers) nvppNaming.push_back(FormKey(doc.At(np)->formId()));
+                    nvppPaths += u.paths;
+                    nvppMarkers += u.roadMarkers;
+                }
         }
         if (!nvppNaming.empty() && !confirmed_.count("nvpp_route")) {
-            Fail("nvpp_route", "the navmesh path list (NVPP) of " + nvppNaming[0] + " has routes through " + key +
+            Fail("nvpp_route", "the navmesh path list (NVPP) of " + nvppNaming[0] + " has " + std::to_string(nvppPaths) + " path(s) through " + key + (nvppMarkers ? " (it is a road marker)" : "") +
                                    ". They are not re-routed here (the Creation Kit recomputes them when it saves): the routes through it would name a record that is gone (confirm nvpp_route to go on and leave them). Nothing was written");
             res.confirm = "nvpp_route";
             return false;
         }
-        if (!nvppNaming.empty()) Warn("routes in the path list (NVPP) of " + nvppNaming[0] + " still name " + key + " (confirmed: they are not re-routed)");
+        if (!nvppNaming.empty())
+            Warn(key + " is on " + std::to_string(nvppPaths) + " path(s) of the road path list (NVPP)" + (nvppMarkers ? " and is a road marker" : "") + ": the routes in " + nvppNaming[0] +
+                 " still name it (confirmed: they are not re-routed; the Creation Kit rebuilds them when it saves)");
 
         // 2. what other plugins of the load order hold of it (listed, not edited).
         std::vector<std::string> external;
@@ -1496,6 +1577,8 @@
         }
         rep.Set("navi_entries_changed", Value::Int(static_cast<int64_t>(naviChanged)));
         rep.Set("nvpp_routes_left", Value::Bool(!nvppNaming.empty()));
+        rep.Set("nvpp_paths_naming_navmesh", Value::Int(static_cast<int64_t>(nvppPaths)));
+        rep.Set("nvpp_road_markers_naming_navmesh", Value::Int(static_cast<int64_t>(nvppMarkers)));
         rep.Set("external_references", NopStrList(external));
         if (!cellKey.empty()) {
             Value fin = Value::Map();

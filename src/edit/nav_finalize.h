@@ -254,7 +254,7 @@ bool SerializeNvmi(const Nvmi& e, const std::function<bool(Handle, uint32_t*)>& 
 
 // Island bounds of the navmeshes of one cell, in array order.
 struct BoundsResult {
-    enum Kind { None, Box, Overlap } kind = None;  // Overlap: the navmeshes overlap: the simplified bounds are not computed
+    enum Kind { None, Box, Overlap } kind = None;  // Overlap: the navmeshes overlap: the island outline is not computed
     V3 lo, hi;
 };
 std::vector<BoundsResult> ComputeBounds(const std::vector<const Nav*>& cellNavs);
