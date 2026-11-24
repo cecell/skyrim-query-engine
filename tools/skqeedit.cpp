@@ -33,6 +33,7 @@
 #include "bash_tags_run.h"
 #include "edit/rebuild.h"
 #include "edit/roundtrip.h"
+#include "edit/seq.h"
 #include "edit_menu.h"
 #include "nif/nif_lib.h"
 #include "nif/nif_source.h"
@@ -1613,6 +1614,44 @@ int CmdOneOp(const std::wstring& opName, const std::vector<std::wstring>& args) 
     return RunOps(plugin, {op}, o);
 }
 
+// skqeedit generate-seq <plugin> (--out <file.seq> | --out-dir <folder>) [--overwrite]: the plugin's .seq file (its
+// Start Game Enabled quests, see edit/seq.h). --out-dir writes <folder>\seq\<plugin name without extension>.seq.
+int CmdGenerateSeq(const std::vector<std::wstring>& args) {
+    std::wstring plugin, out, outDir;
+    bool overwrite = false;
+    for (size_t i = 0; i < args.size(); ++i) {
+        if (args[i] == L"--out" && i + 1 < args.size()) out = args[++i];
+        else if (args[i] == L"--out-dir" && i + 1 < args.size()) outDir = args[++i];
+        else if (args[i] == L"--overwrite") overwrite = true;
+        else if (args[i].rfind(L"--", 0) == 0) {
+            fprintf(stderr, "generate-seq: unknown option %ls\n", args[i].c_str());
+            return 2;
+        } else plugin = args[i];
+    }
+    if (plugin.empty() || (out.empty() == outDir.empty())) {
+        fprintf(stderr, "usage: skqeedit generate-seq <plugin> (--out <file.seq> | --out-dir <folder>) [--overwrite]\n");
+        return 2;
+    }
+    std::string err;
+    auto doc = Document::Open(plugin, &err);
+    if (!doc) {
+        fprintf(stderr, "generate-seq %ls: %s\n", plugin.c_str(), err.c_str());
+        return 2;
+    }
+    std::vector<uint32_t> entries;
+    if (!SeqEntriesOf(*doc, &entries, &err)) {
+        fprintf(stderr, "generate-seq %ls: %s\n", plugin.c_str(), err.c_str());
+        return 2;
+    }
+    if (out.empty()) out = outDir + L"\\seq\\" + skqe::edit::SeqFileNameOf(Widen(doc->name()));
+    if (!skqe::edit::WriteSeqFile(out, entries, overwrite, &err, {plugin})) {
+        fprintf(stderr, "generate-seq: %s\n", err.c_str());
+        return 2;
+    }
+    printf("%zu entr%s written to %ls\n", entries.size(), entries.size() == 1 ? "y" : "ies", out.c_str());
+    return 0;
+}
+
 // skqeedit new-plugin <file>: a new, empty plugin with a header as the Creation Kit writes one: TES4 at form version
 // 44, HEDR (1.71, or 1.70 with --version 1.70; record count 0; next object ID 0x800, or 0x001 for a light plugin with
 // HEDR 1.71 and a master), CNAM (the author, else "DEFAULT" as the CK writes) / SNAM when given (UTF-8), the masters with their DATA, INTV 1. Flags: --esm, --esl,
@@ -2318,6 +2357,11 @@ void Help() {
 Data folder or the game's folder itself (beside SkyrimSE.exe), never replaces its input, and leaves every byte it
 was not asked to change as it was.
 
+  skqeedit generate-seq <plugin> (--out <file.seq> | --out-dir <folder>) [--overwrite]
+      The plugin's .seq file: the FormIDs (as the plugin stores them, (masters << 24) | object ID, u32 little-endian,
+      no header) of its own new quests with Start Game Enabled (DNAM bit 0x1), not deleted, in the order the plugin
+      holds them; overrides of a master's quests are never listed; no such quest: a 0-byte file. --out-dir writes
+      <folder>\seq\<plugin without extension>.seq (Ambriel.esp -> seq\Ambriel.seq). Never into a game Data folder; an existing file is kept unless --overwrite.
   skqeedit apply <plugin> --ops ops.json [--data <folder>] [--load-order <plugins.txt>] (--out <file> | --dry-run) [--overwrite]
       Run a list of ops. The first failure stops it and nothing is saved.
   skqeedit <op> <plugin> --key value ... [--data <folder>] [--load-order <plugins.txt>] (--out <file> | --dry-run) [--overwrite] [--map-doc <file>]
@@ -2798,6 +2842,7 @@ int wmain(int argc, wchar_t** argv) {
     if (cmd == L"bashed-patch") return CmdBashedPatch(args);
     if (cmd == L"rules") return CmdRules(args);
     if (cmd == L"new-plugin") return CmdNewPlugin(args);
+    if (cmd == L"generate-seq") return CmdGenerateSeq(args);
     if (cmd == L"placement-proof") return CmdPlacementProof(args);
     if (cmd == L"nif") return CmdNif(args);
     if (cmd == L"ops") {
@@ -2809,7 +2854,7 @@ int wmain(int argc, wchar_t** argv) {
                               L"rebuild-onam",
                               L"set-flags", L"move-ref", L"set-form-version", L"set-header", L"apply-map", L"compact-light",
                               L"renumber", L"copy-as-new", L"duplicate", L"change-formid", L"remove-override",
-                              L"upgrade-le", L"refresh-header", L"localize", L"delocalize", L"convert-text-utf8", L"undelete-refs", L"clean-itm",
+                              L"upgrade-le", L"refresh-header", L"regenerate", L"regenerate-locations", L"localize", L"delocalize", L"convert-text-utf8", L"undelete-refs", L"clean-itm",
                               L"clean", L"move-sub", L"move-vertex", L"move-edge", L"snap-edge-to-cell-border", L"finalize-navmesh"}) {
         if (cmd == op) return CmdOneOp(cmd, args);
     }
