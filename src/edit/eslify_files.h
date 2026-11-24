@@ -48,6 +48,9 @@ struct DataFilesOptions {
     // The folder holding Skyrim.ini / SkyrimCustom.ini for the archive lists (sResourceArchiveList, ...2). Empty: the
     // game's own folder under DocumentsMy Games. Without an ini that sets them, the game's default lists.
     std::wstring iniDir;
+    // Keep the bytes of the files read (up to 4 MB each) so that a second Read of the same path does not touch the disk: for a scan
+    // that looks at the same config files for every plugin.
+    bool cacheReads = false;
 };
 
 struct ListedFile {
@@ -93,6 +96,7 @@ private:
         std::string path;  // as stored
         uint32_t archive = 0, entry = 0;
     };
+    mutable std::map<std::string, std::vector<uint8_t>> cache_;  // cacheReads: lower-case path (+ "|d" for skipOut) -> bytes
     std::map<std::string, Entry> entries_;  // lower-case path -> the winner (a later archive replaces an earlier one)
     std::vector<std::string> warnings_, notes_;
     size_t archivesLoaded_ = 0, archivesOpened_ = 0;
@@ -130,6 +134,10 @@ bool ParseConfigFormats(const std::string& text, ConfigFormats* out, std::string
 bool LoadConfigFormats(const std::wstring& exeDir, ConfigFormats* out, std::string* error);
 // The first format whose file patterns match the Data-relative path, or null.
 const ConfigFormat* FormatFor(const ConfigFormats& f, const std::string& rel);
+
+// Adds to `dfo` what the pass needs from the archives for `plugin`: seq, FaceGeom, FaceTint, the voice folder, and the folders of every
+// config format. A pattern that searches the whole Data tree adds a glob and a line to *warnings (when given).
+void AddArchivePrefixes(const std::string& plugin, const ConfigFormats& formats, DataFilesOptions* dfo, std::vector<std::string>* warnings);
 
 struct ConfigFinding {
     std::string tag;   // MAP (an id renumbered), KEEP (a pair of the plugin left as it is), WARN, GAP (the plugin is named where no entry matched)

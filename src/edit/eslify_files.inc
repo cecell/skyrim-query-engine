@@ -522,6 +522,14 @@ bool DataFiles::Read(const std::string& rel, std::vector<uint8_t>* bytes, DataSo
         return false;
     }
     if (source) *source = s;
+    const std::string cacheKey = NormalizeDataPath(rel) + (skipOut ? "|d" : "");
+    if (opt_.cacheReads) {
+        auto c = cache_.find(cacheKey);
+        if (c != cache_.end()) {
+            *bytes = c->second;
+            return true;
+        }
+    }
     if (s.kind == DataSource::Archive) {
         auto it = entries_.find(NormalizeDataPath(rel));
         std::string e;
@@ -529,9 +537,12 @@ bool DataFiles::Read(const std::string& rel, std::vector<uint8_t>* bytes, DataSo
             if (error) *error = rel + " in " + NarrowOf(s.archive) + " cannot be read: " + e;
             return false;
         }
+        if (opt_.cacheReads && bytes->size() <= (4u << 20)) cache_[cacheKey] = *bytes;
         return true;
     }
-    return ReadAll(fs::path(s.path), bytes, error);
+    if (!ReadAll(fs::path(s.path), bytes, error)) return false;
+    if (opt_.cacheReads && bytes->size() <= (4u << 20)) cache_[cacheKey] = *bytes;
+    return true;
 }
 
 std::vector<ListedFile> DataFiles::List(const std::string& prefix, bool recursive) const {
@@ -1931,6 +1942,30 @@ void PatternFolder(const std::string& pattern, std::string* folder, bool* recurs
 
 }  // namespace eslfiles
 
+void AddArchivePrefixes(const std::string& plugin, const ConfigFormats& formats, DataFilesOptions* dfo, std::vector<std::string>* warnings) {
+    using namespace eslfiles;
+    dfo->archivePrefixes.push_back("seq\\");
+    dfo->archivePrefixes.push_back("meshes\\actors\\character\\facegendata\\facegeom\\" + plugin + "\\");
+    dfo->archivePrefixes.push_back("textures\\actors\\character\\facegendata\\facetint\\" + plugin + "\\");
+    dfo->archivePrefixes.push_back("sound\\voice\\" + plugin + "\\");
+    for (const auto& fm : formats.formats)
+        for (const auto& pat : fm.files) {
+            std::string folder;
+            bool recursive = false;
+            PatternFolder(pat, &folder, &recursive);
+            if (folder.empty() && recursive) {  // a pattern over the whole Data tree: loose files and archive entries alike
+                if (std::find(dfo->archiveGlobs.begin(), dfo->archiveGlobs.end(), pat) == dfo->archiveGlobs.end()) {
+                    dfo->archiveGlobs.push_back(pat);
+                    if (warnings) warnings->push_back("config format [" + fm.name + "]: the pattern '" + pat + "' searches the whole Data tree; every archive entry is checked against it");
+                }
+            } else if (folder.empty()) {
+                dfo->archiveRootFiles = true;
+            } else {
+                dfo->archivePrefixes.push_back(folder);
+            }
+        }
+}
+
 bool RunOutsideFiles(const OutsideContext& ctx, OutsideResult* out) {
     using namespace eslfiles;
     *out = OutsideResult();
@@ -1991,18 +2026,9 @@ bool RunOutsideFiles(const OutsideContext& ctx, OutsideResult* out) {
         out->notes.push_back("config formats: " + formats.origin);
     }
     // the archives' index: only what the pass looks for
-    DataFilesOptions dfo;
-    dfo.dataDir = ctx.dataDir;
-    dfo.outDir = ctx.outDir;
-    dfo.loadOrder = ctx.loadOrder;
-    dfo.allPlugins = ctx.allPlugins;
-    dfo.archivePrefixes = {"seq\\"};
     const std::string geomDir = "meshes\\actors\\character\\facegendata\\facegeom\\" + plugin + "\\";
     const std::string tintDir = "textures\\actors\\character\\facegendata\\facetint\\" + plugin + "\\";
     const std::string voiceDir = "sound\\voice\\" + plugin + "\\";
-    dfo.archivePrefixes.push_back(geomDir);
-    dfo.archivePrefixes.push_back(tintDir);
-    dfo.archivePrefixes.push_back(voiceDir);
     struct Cand {
         const ConfigFormat* f;
         std::string folder;
@@ -2014,20 +2040,21 @@ bool RunOutsideFiles(const OutsideContext& ctx, OutsideResult* out) {
             Cand c{&fm, std::string(), false};
             PatternFolder(pat, &c.folder, &c.recursive);
             cands.push_back(c);
-            if (c.folder.empty() && c.recursive) {  // a pattern over the whole Data tree: loose files and archive entries alike
-                dfo.archiveGlobs.push_back(pat);
-                out->warnings.push_back("config format [" + fm.name + "]: the pattern '" + pat + "' searches the whole Data tree; every archive entry is checked against it");
-            }
-            else if (c.folder.empty()) dfo.archiveRootFiles = true;
-            else dfo.archivePrefixes.push_back(c.folder);
         }
-    DataFiles files;
-    {
+    DataFiles ownFiles;
+    if (!ctx.sharedFiles) {
+        DataFilesOptions dfo;
+        dfo.dataDir = ctx.dataDir;
+        dfo.outDir = ctx.outDir;
+        dfo.loadOrder = ctx.loadOrder;
+        dfo.allPlugins = ctx.allPlugins;
+        AddArchivePrefixes(plugin, formats, &dfo, &out->warnings);
         std::string why;
-        if (!files.Open(dfo, &why)) return fail(why);
-        for (const auto& w : files.Warnings()) out->warnings.push_back(w);
-        for (const auto& n : files.Notes()) out->notes.push_back(n);
+        if (!ownFiles.Open(dfo, &why)) return fail(why);
+        for (const auto& w : ownFiles.Warnings()) out->warnings.push_back(w);
+        for (const auto& n : ownFiles.Notes()) out->notes.push_back(n);
     }
+    const DataFiles& files = ctx.sharedFiles ? *ctx.sharedFiles : ownFiles;
     Sink sink{ctx, out};
 
     // -- scripts

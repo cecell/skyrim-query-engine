@@ -400,11 +400,39 @@ void TestPatchAfterRun() {
     std::filesystem::remove_all(temp, ec);
 }
 
+
+// Scripts: pex patch --dry-run with the catalog map (needs pex.exe; skipped when it is not built).
+void TestScanScripts() {
+    std::error_code ec;
+    if (!std::filesystem::exists(eslify5::kPex, ec)) {
+        printf("  (pex.exe not built: the scan script test is skipped)\n");
+        return;
+    }
+    auto temp = TestTemp() / L"skqeedit_eslify8_scan_pex";
+    std::filesystem::remove_all(temp, ec);
+    auto data = temp / L"Data";
+    PutBytes(data / L"Target.esp", EslifyPlugin(1.71f, true, {0x800, 0x801}, {}, 0x201));
+    PutBytes(data / L"Scripts" / L"ZzTargetTest.pex", eslify5::ZzScript());
+    PutText(data / L"ESLification" / L"Target.esp_FormIDMap.txt",
+            "# ESLification FormID Map v1\r\n!PLUGIN=Target.esp\r\n!MASTERBYTE=01\r\n!UPDATEDMASTERINDEX=-1\r\n!UPDATEBYTE=0\r\n!CELLMASTER=\r\n"
+            "012BB6DA|01000800\r\n0116BC04|01000801\r\n");
+    PutText(temp / L"lo.txt", "*Target.esp\n");
+    const auto before = E4Tree(data);
+    int rc = -1;
+    std::string out = E4RunBoth(L"eslify scan --data " + Q(data) + L" --load-order " + Q(temp / L"lo.txt") + L" --pex " + Q(eslify5::kPex), &rc);
+    if (rc != 0) printf("%s\n", out.c_str());
+    CHECK(rc == 0 && Has(out, "Target.esp (2 FormIDs renumbered):") && Has(out, "script to patch: ZzTargetTest.pex") && Has(out, "computed at run time"));
+    CHECK(Has(out, "Summary: 1 eslification(s) in effect, 1 with something to change, 0 not in effect"));
+    CHECK(E4Tree(data) == before);
+    std::filesystem::remove_all(temp, ec);
+}
+
 }  // namespace eslify8
 
 void TestEslifyScanPatch() {
     eslify8::TestScan();
     eslify8::TestScanErrors();
+    eslify8::TestScanScripts();
     eslify8::TestPatch();
     eslify8::TestPatchOutsideFiles();
     eslify8::TestPatchAfterRun();

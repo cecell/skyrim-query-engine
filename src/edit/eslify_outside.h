@@ -56,6 +56,8 @@ struct OutsideContext {
     // eslify scan (implies dryRun): a pex.exe or catalog map that is missing is a note, not an error; FaceGen and voice files are listed
     // only when no file with the new name exists in any source; no ledger is made. Nothing is read to be rewritten.
     bool scanMode = false;
+    // eslify scan: one DataFiles for every plugin scanned (opened with AddArchivePrefixes of each); the pass uses it instead of its own.
+    const class DataFiles* sharedFiles = nullptr;
 };
 
 // The scripts part of the result, as pex's log tells it.

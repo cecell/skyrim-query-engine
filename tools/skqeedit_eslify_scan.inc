@@ -61,7 +61,7 @@ struct MapScan {
     std::vector<std::pair<std::string, int>> configs;                 // Data-relative path, pairs on old IDs
     std::vector<std::string> notes;
     bool Any() const {
-        return !toChange.empty() || !anomalous.empty() || !critical.empty() || !scriptsToPatch.empty() || !computed.empty() || !notInMap.empty() || !facegen.empty() ||
+        return !toChange.empty() || !anomalous.empty() || !critical.empty() || !scriptsToPatch.empty() || !computed.empty() || !facegen.empty() ||
                !voice.empty() || !configs.empty();
     }
 };
@@ -144,11 +144,33 @@ int CmdEslifyScan(const std::vector<std::wstring>& args) {
     std::vector<MapScan> scans;
     std::set<std::string> unreadableScripts;
     std::vector<std::string> unreadableScriptsList;
-    for (const CatalogMap& m : maps) {
+    // The fit of every map first: the sources (archives, config files) are indexed once for all the plugins that are in effect.
+    std::vector<CatalogFit> fits;
+    for (const CatalogMap& m : maps) fits.push_back(CheckCatalogMap(m, data, outDir, cat));
+    skqe::edit::DataFiles shared;
+    std::string sharedErr;
+    bool haveShared = false;
+    {
+        skqe::edit::ConfigFormats formats;
+        std::string fmtErr;
+        if (skqe::edit::LoadConfigFormats(ExeFolder(), &formats, &fmtErr)) {
+            skqe::edit::DataFilesOptions dfo;
+            dfo.dataDir = data;
+            dfo.outDir = outDir;
+            dfo.loadOrder = loadOrder;
+            dfo.allPlugins = allPlugins;
+            dfo.cacheReads = true;
+            for (size_t i = 0; i < maps.size(); ++i)
+                if (fits[i].state == CatalogFit::Fits) skqe::edit::AddArchivePrefixes(maps[i].plugin, formats, &dfo, nullptr);
+            haveShared = shared.Open(dfo, &sharedErr);
+        }
+    }
+    for (size_t mi = 0; mi < maps.size(); ++mi) {
+        const CatalogMap& m = maps[mi];
         MapScan ms;
         ms.plugin = m.plugin;
         ms.renumbered = m.oldToNew.size();
-        CatalogFit fit = CheckCatalogMap(m, data, outDir, cat);
+        CatalogFit& fit = fits[mi];
         if (fit.state != CatalogFit::Fits) {
             ms.reason = fit.reason;
             ms.absent = fit.state == CatalogFit::NotInData;
@@ -211,6 +233,7 @@ int CmdEslifyScan(const std::vector<std::wstring>& args) {
             c.pexExe = pex;
             c.exeDir = ExeFolder();
             c.noScripts = noScripts;
+            if (haveShared) c.sharedFiles = &shared;
             skqe::edit::OutsideResult res;
             RunOutsideFiles(c, &res);
             for (const auto& e : res.errors) ms.notes.push_back("outside files: " + e);
@@ -249,6 +272,7 @@ int CmdEslifyScan(const std::vector<std::wstring>& args) {
         nCritical += ms.critical.size();
         nAnomalous += ms.anomalous.size();
         tag("MAP|" + ms.plugin + "|" + std::to_string(ms.renumbered) + "|in effect");
+        for (const auto& s : ms.notInMap) tag("SCRIPT|" + ms.plugin + "|notinmap|" + s);
         if (!ms.Any()) continue;
         ++withSomething;
         Say("\n%s (%zu FormIDs renumbered):\n", ms.plugin.c_str(), ms.renumbered);
@@ -289,8 +313,7 @@ int CmdEslifyScan(const std::vector<std::wstring>& args) {
             Say("  scripts: %d FormID(s) computed at run time, cannot be patched (%zu script(s))\n", total, ms.computed.size());
         }
         if (!ms.notInMap.empty()) {
-            Say("  scripts: %zu script(s) name %s with an ID the map does not list\n", ms.notInMap.size(), ms.plugin.c_str());
-            for (const auto& s : ms.notInMap) tag("SCRIPT|" + ms.plugin + "|notinmap|" + s);
+            Say("  scripts: %zu script(s) name %s with an ID the map does not list (a warning, not counted as something to change)\n", ms.notInMap.size(), ms.plugin.c_str());
         }
         if (!ms.facegen.empty()) {
             Say("  FaceGen files with the old name and no new-named twin: %zu\n", ms.facegen.size());
