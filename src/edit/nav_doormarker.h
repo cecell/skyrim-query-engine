@@ -7,6 +7,12 @@
 // the placed objects (one raise of 50 allowed); and would finalize's door search (nav_finalize.h FindTriangleAt)
 // register a triangle for it.
 //
+// Interiors have no landscape. There the floor at each XY of the walk is found by starting at the door's z and going DOWN:
+// the first placed reference with collision that is met is the floor, and the marker goes on top of it (the free-space and
+// intersection checks then run relative to that floor). Collision comes from the NIF library's collision objects of the
+// reference's mesh where a mesh reader is given (GatherOptions::collision); a reference whose mesh has no solid collision
+// does not count; where no mesh can be read the base's OBND box stands in. Every box says which one it is (Obb::nifCollision).
+//
 // Three layers:
 //   1. Pure geometry on plain data: a landscape height field, placed objects as oriented boxes, cylinder against
 //      box, the Highest Z Pos search.
@@ -24,7 +30,9 @@
 //     does not intersect it).
 #pragma once
 
+#include <array>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <string>
 #include <utility>
@@ -46,8 +54,13 @@ struct Params {
     double navDz = 150.0;           // step 2: the triangle's plane within this of the Highest Z Pos
     double jumpLimit = 150.0;       // step 3: Highest Z Pos against the previous one
     double raise = 50.0;            // step 5
-    double interiorBelow = 150.0;   // no landscape: the search starts this far below the door's base z
-    // The cylinder the Highest Z Pos search uses; negative: the marker's own (radius, height). A smaller one (a point)
+    // No landscape (an interior): the floor search starts at the door's z (its reference position; its base z when the scene
+    // has none) plus this much, so a floor whose top is a little above the door's origin still counts, and goes down.
+    double floorSearchUp = 20.0;
+    double floorProbeRadius = 2.0;  // the floor search looks at a column this wide
+    // PlaceForDoor: use the provider's mesh collision for exterior doors too. Off: exteriors use OBND boxes (the collision objects'
+    // bounds of a building or a cliff are no better than its OBND there, measured: 2 of 6 Whiterun doors placed against 4).
+    bool meshCollisionExterior = false;    // The cylinder the Highest Z Pos search uses; negative: the marker's own (radius, height). A smaller one (a point)
     // is what makes step 5 able to fire: with the marker's own cylinder, the Highest Z Pos is by definition free of
     // objects, so nothing intersects at step 5.
     double searchRadius = -1.0;
@@ -88,6 +101,7 @@ struct Obb {
     double ax[3][3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};  // ax[k] is the world direction of local axis k
     double h[3] = {0, 0, 0};
     std::string ref;  // the reference it came from (Owner.esm:XXXXXX), for reports
+    bool nifCollision = false;  // the box is a solid collision object's bounds from the mesh (else the base's OBND)
 
     void Corners(double out[8][3]) const;
     double MinZ() const;
@@ -98,6 +112,8 @@ struct Obb {
 void RotationMatrix(V3 rot, double m[3][3]);
 // OBND is {x1, y1, z1, x2, y2, z2}. The box scaled by `scale`, turned by `rot`, moved to `pos`.
 Obb MakeObb(const int16_t obnd[6], V3 pos, V3 rot, double scale, const std::string& ref = std::string());
+// The same for a box given as doubles {x1, y1, z1, x2, y2, z2} in the mesh's own space (a collision object's bounds).
+Obb MakeObbBox(const double box[6], V3 pos, V3 rot, double scale, const std::string& ref = std::string());
 
 // The z range over which the box meets the infinite vertical cylinder of radius r around (cx, cy): lo..hi, the box's
 // z extent inside the cylinder's footprint. False when they do not meet (touching is not meeting).
@@ -110,8 +126,20 @@ double LowestFreeZ(double x, double y, double start, double radius, double heigh
 
 // --- the scene and the procedure --------------------------------------------------------------------------------------
 
+// The floor an interior step stands on: the first box met going down from the door's z at (x, y).
+struct Floor {
+    bool found = false;
+    double z = 0;               // the top of that box
+    std::string ref;            // its reference
+    bool nifCollision = false;  // its box is from the mesh's collision (else OBND)
+};
+// The highest top, at the column of the given radius around (x, y), that is at or below startZ.
+Floor FindFloor(const std::vector<Obb>& objects, double x, double y, double startZ, double probeRadius);
+
 struct Scene {
     const HeightField* land = nullptr;  // null: an interior (no landscape)
+    double doorZ = 0;                   // interior: where the floor search starts (the door's z); used when hasDoorZ
+    bool hasDoorZ = false;
     std::vector<Obb> objects;           // placed objects near the door (not the door itself, no markers)
 };
 
@@ -124,8 +152,9 @@ struct DoorFrame {
     double nx = 0, ny = 0;      // unit horizontal direction away from the door's visible side
     bool sideFromMarker = false;  // the side came from the existing marker (else from the door's local +Y)
 };
-// The plane normal is the door's horizontal local axis with the smallest extent; the visible side is the one the
-// existing marker is on (the door's local +Y when the marker sits on the plane or there is none).
+// The plane normal is the door's horizontal local axis with the smallest extent. The visible side is THE side the existing
+// marker is on (the marker is very reliable). Only when the marker lies on the plane (within 1 unit) or there is none does
+// the door's local +Y decide (the fallback; sideFromMarker is false then).
 DoorFrame ComputeDoorFrame(const Obb& door, const V3* existingMarker);
 
 struct StepTrace {
@@ -133,7 +162,9 @@ struct StepTrace {
     double x = 0, y = 0;
     bool hasZ = false;
     double highestZ = 0;
-    std::string outcome;  // no_land, no_navmesh, jump, blocked, no_door_triangle, placed
+    std::string outcome;  // no_land, no_floor, no_navmesh, jump, blocked, no_door_triangle, placed
+    std::string floorRef;     // interior: the reference whose collision is the floor at this step
+    std::string floorSource;  // interior: nif (collision of the mesh) or obnd (the base's box)
 };
 
 struct Result {
@@ -145,6 +176,7 @@ struct Result {
     // Not placed: why (manual_door_plane, no_step_qualified).
     std::string reason, detail;
     DoorFrame frame;
+    std::string floorRef, floorSource;  // interior, when placed: the floor under the marker and where its box came from
     std::vector<StepTrace> trace;
 };
 
@@ -166,7 +198,27 @@ struct GatherArea {
     double x0 = 0, y0 = 0, x1 = 0, y1 = 0;  // the rectangle that matters (objects whose box reaches it are kept)
 };
 
+// What the mesh of a model says about collision. Unavailable: the mesh could not be read (the OBND box stands in).
+// NoCollision: it was read and has no solid collision object (the reference does not count). Boxes: the bounds of each
+// solid collision object, {x1, y1, z1, x2, y2, z2} in the mesh's own space, game units.
+struct MeshCollision {
+    enum Status { Unavailable, NoCollision, Boxes } status = Unavailable;
+    std::vector<std::array<double, 6>> boxes;
+};
+// The collision of a model (the MODL path as the record has it, relative to Meshes).
+using CollisionProvider = std::function<MeshCollision(const std::string& modelPath)>;
+
+// The boxes of the "collision" section of the NIF library's inspect JSON (the whole result or the section itself):
+// the bounds of every object it calls solid. A mesh with no solid object is NoCollision.
+MeshCollision CollisionFromInspect(const Value& inspect);
+// A provider that reads meshes from the Data folder (loose files, else the game's archives; the archive the game loads
+// last wins) and asks the NIF library. Caches per model. Returns an empty function when this build has no NIF support.
+CollisionProvider MakeNifCollisionProvider(const std::wstring& dataDir, const std::wstring& loadOrder);
+
 struct GatherOptions {
+    // Where a reference's shape comes from. Set: its mesh's solid collision objects (a base with no model or no solid
+    // collision does not count; an unreadable mesh falls back to OBND). Unset: OBND only.
+    CollisionProvider collision;
     std::string ignoreRef;                  // a reference left out (the door itself), Owner.esm:XXXXXX
     std::vector<std::string> excludeNavs;   // navmeshes left out (the dropped one), Owner.esm:XXXXXX
     // A box whose half extent in x or y exceeds this is left out (0: none left out). An OBND says nothing about what is solid inside it: a building's box
@@ -191,6 +243,11 @@ struct GatherStats {
     uint64_t outsideArea = 0;       // box does not reach the area
     uint64_t noBase = 0;            // base record not found
     uint64_t noObnd = 0;            // base without OBND, or a zero box
+    uint64_t noCollision = 0;       // mesh without solid collision (or base without a model): not counted
+    std::map<std::string, uint64_t> noCollisionModels;  // the same by model path ("" = base without a model), for reports
+    uint64_t nifBoxes = 0;          // kept boxes from the mesh's collision
+    uint64_t obndBoxes = 0;         // kept boxes from OBND (no mesh reader, or the mesh could not be read)
+    uint64_t meshesUnreadable = 0;  // references whose mesh could not be read
     uint64_t markers = 0;           // marker bases (XMarker, furniture and door markers, ...)
     uint64_t notSolid = 0;          // base types that are not solid (lights, sounds, ...)
     uint64_t disabledOrDeleted = 0; // initially disabled or deleted
@@ -211,7 +268,7 @@ struct Gathered {
 };
 
 // order: the opened plugins, earlier first, the whole load order the answer should hold for. The winners (last plugin
-// holding a record) decide every record. Shapes: OBND only (the NIF library is not used).
+// holding a record) decide every record. Shapes: see GatherOptions::collision.
 bool Gather(const std::vector<const Plugin*>& order, const GatherArea& area, const GatherOptions& opt, Gathered* out, std::string* err);
 
 // A load door by its reference (Owner.esm:XXXXXX): the door's box, its cell and world, the existing marker (the XTEL
@@ -230,6 +287,7 @@ struct DoorPlacement {
     std::vector<std::string> problems;
 };
 DoorPlacement PlaceForDoor(const std::vector<const Plugin*>& order, const std::string& doorRef, const std::vector<std::string>& droppedNavs,
-                           const Params& params = Params(), double ignoreBoxHalfOver = 0, const std::vector<std::string>& navPlugins = {});
+                           const Params& params = Params(), double ignoreBoxHalfOver = 0, const std::vector<std::string>& navPlugins = {},
+                           const CollisionProvider& collision = CollisionProvider());
 
 }  // namespace skqe::edit::navmark

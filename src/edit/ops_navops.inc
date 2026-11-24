@@ -522,6 +522,7 @@
     struct NopMarkerWork {
         std::string mode = "fix";
         double ignoreBoxOver = 700.0;
+        std::string collision = "auto";               // where placed objects' shapes come from: auto (interiors: the meshes' collision objects; exteriors: OBND), mesh (both) or obnd (neither)
         std::string droppedKey;
         std::vector<std::string> navPlugins;           // the scoped plugins: the navmeshes finalize in the patch can see
         std::set<std::string>* extraCells = nullptr;  // cells a new marker lies in, other than the dropped navmesh's own
@@ -564,6 +565,11 @@
         Value need = Value::List(), moved = Value::List(), manual = Value::List();
         std::vector<const Plugin*> order;
         for (const NopFile& f : lo.files) order.push_back(f.nf->plugin.get());
+        navmark::CollisionProvider collision;
+        if (work.mode == "fix" && work.collision != "obnd") {
+            collision = navmark::MakeNifCollisionProvider(e.dataDir_, e.loadOrderPath_);
+            if (!collision) Warn("this build has no NIF support: the door markers' placed objects use the OBND boxes of their bases");
+        }
         for (const navops::MarkerDoor& d : needing) {
             Value m = Value::Map();
             m.Set("door", Value::Str(d.door));
@@ -583,7 +589,8 @@
             };
             navmark::Params params;
             params.stopIfFine = false;  // the marker is known to be on no live navmesh of the cell
-            const navmark::DoorPlacement dp = navmark::PlaceForDoor(order, d.door, {work.droppedKey}, params, work.ignoreBoxOver, work.navPlugins);
+            params.meshCollisionExterior = work.collision == "mesh";
+            const navmark::DoorPlacement dp = navmark::PlaceForDoor(order, d.door, {work.droppedKey}, params, work.ignoreBoxOver, work.navPlugins, collision);
             if (!dp.found) {
                 toManual(dp.why.empty() ? "the door could not be read" : dp.why);
                 continue;
@@ -596,7 +603,9 @@
                 std::string tr;
                 for (const auto& [k, n] : outcomes) tr += (tr.empty() ? "" : ", ") + k + " x" + std::to_string(n);
                 if (!tr.empty()) why += "; the steps ended as: " + tr;
-                why += "; read " + std::to_string(dp.navsConsidered) + " live navmesh(es), " + std::to_string(dp.stats.objects) + " object box(es), " + std::to_string(dp.stats.bigBoxes) + " box(es) over the size limit left out";
+                why += "; read " + std::to_string(dp.navsConsidered) + " live navmesh(es), " + std::to_string(dp.stats.objects) + " object box(es), " + std::to_string(dp.stats.bigBoxes) + " box(es) over the size limit left out" +
+                       (dp.world.empty() ? "; interior: floors by collision, " + std::to_string(dp.stats.nifBoxes) + " box(es) from meshes, " + std::to_string(dp.stats.obndBoxes) + " from OBND, " +
+                                               std::to_string(dp.stats.noCollision) + " reference(s) without collision" : std::string());
                 toManual(why);
                 continue;
             }
@@ -634,6 +643,10 @@
             mv.Set("after", std::move(af));
             mv.Set("distance", Value::Float(dist));
             mv.Set("steps", Value::Int(dp.result.steps));
+            if (dp.world.empty()) {
+                mv.Set("floor", Value::Str(dp.result.floorRef));
+                mv.Set("floor_source", Value::Str(dp.result.floorSource));  // nif (collision of the mesh) or obnd
+            }
             moved.Items().push_back(std::move(mv));
             if (area.exterior) {
                 const int gx = navops::GridOf(dp.result.pos.x), gy = navops::GridOf(dp.result.pos.y);
@@ -723,6 +736,10 @@
             else if (v->kind() == Value::Kind::Float) markerWork.ignoreBoxOver = v->AsFloat();
             else return Fail("bad_op", "door-marker-ignore-box-over is a number (a box whose half extent in x or y is over it is left out; 0 leaves none out)");
             if (!(markerWork.ignoreBoxOver >= 0)) return Fail("bad_op", "door-marker-ignore-box-over is 0 or more");
+        }
+        if (const Value* v = op.Find("door-marker-collision")) {
+            if (!v->IsString() || (v->AsString() != "auto" && v->AsString() != "mesh" && v->AsString() != "obnd")) return Fail("bad_op", "door-marker-collision is auto, mesh or obnd");
+            markerWork.collision = v->AsString();
         }
         for (const char* k : {"split-tjunctions", "empty-navmeshes", "clockwise", "grid"}) {
             const Value* v = op.Find(k);

@@ -423,7 +423,7 @@ void TestProcedureCellAndInterior() {
         nm::Result r = e.Run({MakeNav(500, 500, 2000, 1500, 0)});
         CHECK(!r.placed && r.trace.size() == 12 && r.trace[0].outcome == "no_land");
     }
-    // Interior: no landscape. The search starts 150 below the door's base z (0): a floor slab -200 .. 0 lifts it to 0.
+    // Interior: no landscape. The floor is the first box met going down from the door's z (here its base z, 0): a slab -200 .. 0.
     {
         Env e;
         e.scene.land = nullptr;
@@ -431,11 +431,10 @@ void TestProcedureCellAndInterior() {
         e.scene.objects.push_back(Box(500, 500, -200, 2000, 1500, 0));
         nm::Result r = e.Run({MakeNav(500, 500, 2000, 1500, 0, false)});
         CHECK(r.placed && r.steps == 1 && Near(r.pos.z, 0) && Near(r.trace[0].highestZ, 0));
-        // Without a floor object the search sits 150 below: the navmesh at 0 is exactly 150 away (passes step 2), the jump is 150 (passes),
-        // the marker (z -150) is 150 below the navmesh: dz = -150 <= -64: no door triangle.
+        // Without any floor box there is no floor (the old "150 below the door" is gone): every step says no_floor.
         e.scene.objects.clear();
         r = e.Run({MakeNav(500, 500, 2000, 1500, 0, false)});
-        CHECK(!r.placed && r.trace[0].outcome == "no_door_triangle" && Near(r.trace[0].highestZ, -150));
+        CHECK(!r.placed && r.trace.size() == 12 && r.trace[0].outcome == "no_floor" && r.reason == "no_step_qualified");
     }
     // A door whose own plane is unclear is the one case with a reason of its own: here a marker present and a navmesh
     // that registers it: nothing to do and no frame needed.
@@ -689,6 +688,286 @@ void TestPlaceForDoorSynthetic() {
     CHECK(!dp.found && !dp.why.empty());
 }
 
+// --- interiors: the floor by collision, the side by the marker ----------------------------------------------------------
+
+nm::Obb Solid(double x0, double y0, double z0, double x1, double y1, double z1, const char* ref, bool nif = true) {
+    nm::Obb b = Box(x0, y0, z0, x1, y1, z1);
+    b.ref = ref;
+    b.nifCollision = nif;
+    return b;
+}
+
+// An interior door at (1000, 1000) facing east (marker at 1100), its origin at z `doorZ`, the walk starting at doorZ going down.
+struct InEnv {
+    nm::Scene scene;
+    nm::Obb door;
+    V3 marker;
+    nm::Params params;
+    InEnv(double doorZ = 0) {
+        door = nm::MakeObb(kDoorBox, {1000, 1000, static_cast<float>(doorZ)}, {0, 0, 0}, 1.0, "Skyrim.esm:000A00");
+        marker = {1100, 1000, static_cast<float>(doorZ)};
+        scene.hasDoorZ = true;
+        scene.doorZ = doorZ;
+        params.stopIfFine = false;
+    }
+    nm::Result Run(const std::vector<navfin::Nav>& navs) { return nm::PlaceDoorMarker(door, &marker, scene, navs, params); }
+};
+
+void TestInteriorFloor() {
+    // A floor static under the door: its top (z 0) is the floor, the marker stands on it, and the report names it.
+    {
+        InEnv e;
+        e.scene.objects = {Solid(500, 500, -30, 2000, 1500, 0, "Skyrim.esm:000F01")};
+        nm::Result r = e.Run({MakeNav(500, 500, 2000, 1500, 0, false)});
+        CHECK(r.placed && r.steps == 1 && Near(r.pos.x, 1025) && Near(r.pos.z, 0));
+        CHECK(r.floorRef == "Skyrim.esm:000F01" && r.floorSource == "nif" && r.trace[0].floorRef == "Skyrim.esm:000F01");
+        // The same slab with an OBND box says so.
+        e.scene.objects = {Solid(500, 500, -30, 2000, 1500, 0, "Skyrim.esm:000F01", false)};
+        r = e.Run({MakeNav(500, 500, 2000, 1500, 0, false)});
+        CHECK(r.placed && r.floorSource == "obnd");
+    }
+    // Nothing to stand on: no_floor at every step.
+    {
+        InEnv e;
+        nm::Result r = e.Run({MakeNav(500, 500, 2000, 1500, 0, false)});
+        CHECK(!r.placed && r.trace.size() == 12);
+        for (const nm::StepTrace& t : r.trace) CHECK(t.outcome == "no_floor");
+    }
+    // The search goes DOWN from the door's z: a floor above it (a ceiling slab at 280..300, a mezzanine at 40..60) is not a floor.
+    {
+        InEnv e;
+        e.scene.objects = {Solid(500, 500, 280, 2000, 1500, 300, "Skyrim.esm:000F02"), Solid(500, 500, 40, 2000, 1500, 60, "Skyrim.esm:000F03")};
+        nm::Result r = e.Run({MakeNav(500, 500, 2000, 1500, 0, false)});
+        CHECK(!r.placed && r.trace[0].outcome == "no_floor");
+    }
+    // Stacked floors: the first one met going down wins. Door at z 0: the slab with top 0 beats the one with top -300.
+    {
+        InEnv e;
+        e.scene.objects = {Solid(500, 500, -330, 2000, 1500, -300, "Skyrim.esm:000F04"), Solid(500, 500, -20, 2000, 1500, 0, "Skyrim.esm:000F05")};
+        nm::Result r = e.Run({MakeNav(500, 500, 2000, 1500, 0, false), MakeNav(500, 500, 2000, 1500, -300, false)});
+        CHECK(r.placed && Near(r.pos.z, 0) && r.floorRef == "Skyrim.esm:000F05");
+    }
+    // The door on the upper of two floors (z 300): the upper slab (top 300) is met first, the lower (top 0) is not.
+    {
+        InEnv e(300);
+        e.scene.objects = {Solid(500, 500, -30, 2000, 1500, 0, "Skyrim.esm:000F06"), Solid(500, 500, 280, 2000, 1500, 300, "Skyrim.esm:000F07")};
+        nm::Result r = e.Run({MakeNav(500, 500, 2000, 1500, 300, false), MakeNav(500, 500, 2000, 1500, 0, false)});
+        CHECK(r.placed && Near(r.pos.z, 300) && r.floorRef == "Skyrim.esm:000F07");
+    }
+    // A floor top a little above the door's origin (the door sunk into the floor by 8 units) still counts (tolerance 20); one 40
+    // above does not.
+    {
+        InEnv e;
+        e.scene.objects = {Solid(500, 500, -30, 2000, 1500, 8, "Skyrim.esm:000F08")};
+        nm::Result r = e.Run({MakeNav(500, 500, 2000, 1500, 8, false)});
+        CHECK(r.placed && Near(r.pos.z, 8));
+        e.scene.objects = {Solid(500, 500, -30, 2000, 1500, 40, "Skyrim.esm:000F08")};
+        r = e.Run({MakeNav(500, 500, 2000, 1500, 40, false)});
+        CHECK(!r.placed && r.trace[0].outcome == "no_floor");
+    }
+    // A table between: the first reference met going down is the floor wherever it is. A low table (top 16, within the start) at step 1
+    // is the floor there: the marker stands on it (z 16), and the floor is the table. A tall table (top 80) at step 1 is not met going
+    // down (its top is above the start): the slab below is the floor and the table is an obstacle the marker is lifted over, as an
+    // exterior's objects are.
+    {
+        InEnv e;
+        e.scene.objects = {Solid(500, 500, -30, 2000, 1500, 0, "Skyrim.esm:000F01"), Solid(1015, 985, 0, 1035, 1015, 16, "Skyrim.esm:000F09")};
+        nm::Result r = e.Run({MakeNav(500, 500, 2000, 1500, 0, false)});
+        CHECK(r.placed && r.steps == 1 && Near(r.pos.z, 16) && r.floorRef == "Skyrim.esm:000F09");
+        e.scene.objects = {Solid(500, 500, -30, 2000, 1500, 0, "Skyrim.esm:000F01"), Solid(1015, 985, 0, 1035, 1015, 80, "Skyrim.esm:000F0A")};
+        r = e.Run({MakeNav(500, 500, 2000, 1500, 0, false)});
+        CHECK(r.trace[0].floorRef == "Skyrim.esm:000F01" && Near(r.trace[0].highestZ, 80));
+    }
+    // The free-space check is relative to the floor: a pillar over the floor at step 1 (0..300) makes the free z 300 there, a jump over
+    // 150 from the previous (0), so step 1 fails and step 2, clear of it, places the marker.
+    {
+        InEnv e;
+        e.scene.objects = {Solid(500, 500, -30, 2000, 1500, 0, "Skyrim.esm:000F01"), Solid(1000, 990, 0, 1040, 1010, 300, "Skyrim.esm:000F0B")};
+        nm::Result r = e.Run({MakeNav(500, 500, 2000, 1500, 0, false)});
+        CHECK(!r.trace.empty() && r.trace[0].outcome != "placed");
+    }
+    // A slanted floor under the footprint: the highest top under the probe column counts (a ramp piece rising to 12 at the column).
+    {
+        InEnv e;
+        e.scene.objects = {Solid(500, 500, -30, 2000, 1500, 0, "Skyrim.esm:000F01"), Solid(1000, 990, 0, 1100, 1010, 12, "Skyrim.esm:000F0C")};
+        nm::Result r = e.Run({MakeNav(500, 500, 2000, 1500, 0, false)});
+        CHECK(r.placed && r.floorRef == "Skyrim.esm:000F0C" && Near(r.pos.z, 12));
+    }
+    // FindFloor on its own.
+    {
+        std::vector<nm::Obb> o = {Solid(0, 0, -50, 100, 100, -10, "A"), Solid(0, 0, -10, 100, 100, 6, "B"), Solid(0, 0, 100, 100, 100, 120, "C")};
+        nm::Floor f = nm::FindFloor(o, 50, 50, 20, 2);
+        CHECK(f.found && f.ref == "B" && Near(f.z, 6));
+        f = nm::FindFloor(o, 50, 50, 0, 2);
+        CHECK(f.found && f.ref == "A" && Near(f.z, -10));   // B's top (6) is above the start 0
+        f = nm::FindFloor(o, 500, 50, 20, 2);
+        CHECK(!f.found);
+    }
+}
+
+// The side the door shows is the side the existing marker is on; only a marker on the plane (or none) leaves it to the door's own axis.
+void TestVisibleSide() {
+    const double pi = 3.14159265358979323846;
+    // A door turned half way round: its local +x points west.
+    nm::Obb dw = nm::MakeObb(kDoorBox, {1000, 1000, 0}, {0, 0, static_cast<float>(pi)}, 1.0);
+    V3 east{1100, 1000, 0}, west{900, 1000, 0}, nearEast{1001.5f, 1000, 0}, onPlane{1000.5f, 1000, 0};
+    nm::DoorFrame f = nm::ComputeDoorFrame(dw, &east);
+    CHECK(f.ok && f.sideFromMarker && Near(f.nx, 1));            // the marker wins over the local axis (which points west)
+    f = nm::ComputeDoorFrame(dw, &west);
+    CHECK(f.ok && f.sideFromMarker && Near(f.nx, -1));
+    f = nm::ComputeDoorFrame(dw, &nearEast);                     // 1.5 off the plane is a side
+    CHECK(f.ok && f.sideFromMarker && Near(f.nx, 1));
+    f = nm::ComputeDoorFrame(dw, &onPlane);                      // 0.5 off the plane: the fallback, the local axis (west)
+    CHECK(f.ok && !f.sideFromMarker && Near(f.nx, -1));
+    f = nm::ComputeDoorFrame(dw, nullptr);
+    CHECK(f.ok && !f.sideFromMarker && Near(f.nx, -1));
+    // The marker's side rules the walk and the heading: a door whose axis points west, its marker east: the marker walks east.
+    {
+        InEnv e;
+        e.door = dw;
+        e.marker = east;
+        e.scene.objects = {Solid(500, 500, -30, 2000, 1500, 0, "Skyrim.esm:000F01")};
+        nm::Result r = e.Run({MakeNav(500, 500, 2000, 1500, 0, false)});
+        CHECK(r.placed && Near(r.pos.x, 1025) && Near(r.rotZ, pi / 2));
+        e.marker = west;
+        r = e.Run({MakeNav(500, 500, 2000, 1500, 0, false)});
+        CHECK(r.placed && Near(r.pos.x, 975) && Near(r.rotZ, -pi / 2));
+    }
+    // A door at 45 degrees: the side is still the marker's (the normal is the local x axis turned 45 degrees).
+    {
+        nm::Obb d45 = nm::MakeObb(kDoorBox, {1000, 1000, 0}, {0, 0, static_cast<float>(-pi / 4)}, 1.0);  // local +x toward north-east
+        V3 sw{930, 930, 0}, ne{1070, 1070, 0};
+        f = nm::ComputeDoorFrame(d45, &sw);
+        CHECK(f.ok && f.sideFromMarker && f.nx < 0 && f.ny < 0);
+        f = nm::ComputeDoorFrame(d45, &ne);
+        CHECK(f.ok && f.sideFromMarker && f.nx > 0 && f.ny > 0);
+    }
+}
+
+// The collision section of the NIF library's JSON: the solid objects' bounds, nothing else.
+void TestCollisionFromInspect() {
+    Value v;
+    std::string err;
+    const char* js = R"({"collision":{"objects":[
+        {"solid":true,"aabb":{"min":[-10,-20,0],"max":[10,20,60]}},
+        {"solid":false,"aabb":{"min":[-100,-100,-100],"max":[100,100,100]}},
+        {"solid":true,"aabb":null},
+        {"solid":true,"aabb":{"min":[0,0,0],"max":[5,5,5]}}]}})";
+    CHECK(ParseJson(js, &v, &err));
+    nm::MeshCollision mc = nm::CollisionFromInspect(v);
+    CHECK(mc.status == nm::MeshCollision::Boxes && mc.boxes.size() == 2);
+    if (mc.boxes.size() == 2) CHECK(Near(mc.boxes[0][1], -20) && Near(mc.boxes[0][5], 60) && Near(mc.boxes[1][3], 5));
+    // No solid object (only a trigger-like one), or no objects: the mesh has no collision.
+    Value v2;
+    CHECK(ParseJson(R"({"collision":{"objects":[{"solid":false,"aabb":{"min":[0,0,0],"max":[1,1,1]}}]}})", &v2, &err));
+    CHECK(nm::CollisionFromInspect(v2).status == nm::MeshCollision::NoCollision);
+    Value v3;
+    CHECK(ParseJson(R"({"collision":{"objects":[]}})", &v3, &err));
+    CHECK(nm::CollisionFromInspect(v3).status == nm::MeshCollision::NoCollision);
+    // The section on its own works too.
+    Value v4;
+    CHECK(ParseJson(R"({"objects":[{"solid":true,"aabb":{"min":[0,0,0],"max":[5,5,5]}}]})", &v4, &err));
+    CHECK(nm::CollisionFromInspect(v4).status == nm::MeshCollision::Boxes);
+}
+
+Bytes StatM(uint32_t id, const char* edid, const Bytes& obnd, const char* model, const char* type = "STAT") {
+    Bytes body = Sub("EDID", Str(edid));
+    if (!obnd.empty()) body = Join({body, Sub("OBND", obnd)});
+    if (model) body = Join({body, Sub("MODL", Str(model))});
+    return Rec(type, 0, id, body);
+}
+
+// An interior of a synthetic plugin: a door, a floor, a table, a decoration without collision, a thing whose mesh cannot be read.
+void TestInteriorGather() {
+    // Bases and what their meshes say (the provider stands in for the NIF library). Every OBND is wrong on purpose.
+    //   floor.nif: one solid object, x 500..1500 y 500..1500 z -10..0   (OBND says -400..400)
+    //   table.nif: one solid object, 40 x 40 x 80                       (OBND says 0..200)
+    //   decor.nif: no solid collision                                   (OBND says 100 x 100 x 100)
+    //   odd.nif:   unreadable: the OBND box (-10..10, 0..30) stands in
+    Bytes bases = Join({Group(Label("STAT"), 0, Join({StatM(0x000910, "TestFloor", Obnd(-500, -500, -400, 500, 500, 400), "floor.nif"), StatM(0x000911, "TestTable", Obnd(-20, -20, 0, 20, 20, 200), "table.nif"),
+                                                    StatM(0x000912, "TestDecor", Obnd(-50, -50, 0, 50, 50, 100), "decor.nif"), StatM(0x000913, "TestOdd", Obnd(-10, -10, 0, 10, 10, 30), "odd.nif"),
+                                                    StatM(0x000914, "TestNoModel", Obnd(-10, -10, 0, 10, 10, 30), nullptr)})),
+                        Group(Label("DOOR"), 0, StatM(0x000900, "TestDoor", Obnd(-5, -50, 0, 5, 50, 200), "door.nif", "DOOR"))});
+    auto provider = [](const std::string& model) {
+        nm::MeshCollision mc;
+        if (model == "floor.nif") mc.status = nm::MeshCollision::Boxes, mc.boxes = {{-500, -500, -10, 500, 500, 0}};
+        else if (model == "table.nif") mc.status = nm::MeshCollision::Boxes, mc.boxes = {{-20, -20, 0, 20, 20, 80}};
+        else if (model == "decor.nif" || model == "door.nif") mc.status = nm::MeshCollision::NoCollision;
+        return mc;   // odd.nif: Unavailable
+    };
+    // The interior 0x801: the door D (A01) at (1000,1000), the floor centred on (1000,1000), a table at 1200, the decoration at 1025,
+    // the odd thing and the no-model thing at 1300.
+    Bytes xtelD, xtelP;
+    for (int w = 0; w < 2; ++w) {
+        Bytes& x = w ? xtelP : xtelD;
+        U32(&x, w ? 0x000A01 : 0x000B01);
+        for (float f : {w ? 1100.0f : 0.0f, w ? 1000.0f : 0.0f, 0.0f, 0.0f, 0.0f, 0.0f}) F32(&x, f);
+        U32(&x, 0);
+    }
+    Bytes doorRef, partner;
+    {
+        Bytes name, data;
+        U32(&name, 0x000900);
+        for (float f : {1000.0f, 1000.0f, 0.0f, 0.0f, 0.0f, 0.0f}) F32(&data, f);
+        doorRef = Rec("REFR", 0, 0x000A01, Join({Sub("NAME", name), Sub("XTEL", xtelD), Sub("DATA", data)}));
+        Bytes data2;
+        for (float f : {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f}) F32(&data2, f);
+        partner = Rec("REFR", 0, 0x000B01, Join({Sub("NAME", name), Sub("XTEL", xtelP), Sub("DATA", data2)}));
+    }
+    Mesh nav = QuadMesh(900, 900, 1600, 1100, 0);
+    nav.world = 0;
+    nav.cell = 0x000801;
+    Bytes refs = Join({doorRef, RefrB(0x000A02, 0x910, 1000, 1000, 0), RefrB(0x000A03, 0x911, 1200, 1000, 0), RefrB(0x000A04, 0x912, 1025, 1000, 0),
+                       RefrB(0x000A05, 0x913, 1300, 1000, 0), RefrB(0x000A06, 0x914, 1300, 1050, 0)});
+    Bytes interior = IntCell(0x000801, {{0x000800, nav}}, refs);
+    CellDef ext;   // the exterior side: the partner door, persistent
+    ext.id = 0x000100, ext.x = 0, ext.y = 0;
+    auto sky = Open(PluginBytes(nullptr, Join({bases, Wrld({ext}, partner), interior})), "Skyrim.esm");
+    CHECK(sky != nullptr);
+    if (!sky) return;
+
+    nm::GatherArea a;
+    a.interior = true;
+    a.cellKey = "Skyrim.esm:000801";
+    a.x0 = 0, a.y0 = 0, a.x1 = 2000, a.y1 = 2000;
+    nm::GatherOptions opt;
+    opt.ignoreRef = "Skyrim.esm:000A01";
+    opt.collision = provider;
+    nm::Gathered g;
+    std::string err;
+    CHECK(nm::Gather({sky.get()}, a, opt, &g, &err));
+    // Floor and table from their meshes; the decoration (no collision) and the no-model thing do not count; the unreadable one
+    // falls back to its OBND box.
+    CHECK(g.stats.nifBoxes == 2 && g.stats.obndBoxes == 1 && g.stats.noCollision == 2 && g.stats.meshesUnreadable == 1 && g.stats.objects == 3);
+    for (const nm::Obb& o : g.objects) {
+        if (o.ref == "Skyrim.esm:000A02") CHECK(o.nifCollision && Near(o.MaxZ(), 0) && Near(o.MinZ(), -10) && Near(o.h[0], 500));
+        if (o.ref == "Skyrim.esm:000A03") CHECK(o.nifCollision && Near(o.MaxZ(), 80) && Near(o.c[0], 1200));
+        if (o.ref == "Skyrim.esm:000A05") CHECK(!o.nifCollision && Near(o.MaxZ(), 30));
+        CHECK(o.ref != "Skyrim.esm:000A04" && o.ref != "Skyrim.esm:000A06");
+    }
+    // Without a reader: OBND only (the previous behaviour): the five boxes, the floor's OBND reaching 400 up.
+    nm::GatherOptions plain = opt;
+    plain.collision = nullptr;
+    nm::Gathered g2;
+    CHECK(nm::Gather({sky.get()}, a, plain, &g2, &err) && g2.stats.nifBoxes == 0 && g2.stats.obndBoxes == 5 && g2.stats.noCollision == 0);
+
+    // The whole procedure on the door: the marker (1100, 1000) is east, the floor top 0 (nif) is met going down, the decoration at
+    // 1025 does not block step 1 (its OBND would), the navmesh covers it: placed at step 1 on the floor.
+    nm::DoorPlacement dp = nm::PlaceForDoor({sky.get()}, "Skyrim.esm:000A01", {}, nm::Params(), 0, {}, provider);
+    if (!dp.found) printf("  dbg: found %d (%s) placed %d reason %s\n", dp.found, dp.why.c_str(), dp.result.placed, dp.result.reason.c_str());
+    CHECK(dp.found && dp.world.empty() && dp.hasMarker);
+    CHECK(dp.result.placed || dp.result.alreadyFine);
+    nm::Params force;
+    force.stopIfFine = false;
+    dp = nm::PlaceForDoor({sky.get()}, "Skyrim.esm:000A01", {}, force, 0, {}, provider);
+    CHECK(dp.found && dp.result.placed && dp.result.steps == 1 && Near(dp.result.pos.x, 1025) && Near(dp.result.pos.z, 0));
+    CHECK(dp.result.floorRef == "Skyrim.esm:000A02" && dp.result.floorSource == "nif");
+    CHECK(dp.stats.nifBoxes == 2 && dp.stats.noCollision == 2);
+    // With OBND only the floor box (top 400) is not a floor under a door at z 0 and the decoration's box lifts the marker: not placed at 1.
+    dp = nm::PlaceForDoor({sky.get()}, "Skyrim.esm:000A01", {}, force);
+    CHECK(dp.found && !dp.result.placed && dp.result.trace[0].outcome == "no_floor");
+}
+
 // --- the real data -----------------------------------------------------------------------------------------------------
 
 std::wstring MarkMasters() {
@@ -754,6 +1033,141 @@ void TestRealDoors() {
     CHECK(worst <= 120);
 }
 
+// Interior load doors of the vanilla game, the vanilla navmesh kept live: where the procedure (floor by collision, side by the existing
+// marker) puts the marker against where the game has it. Needs SKQE_GAME_DATA (the Data folder, with the NIF library built in).
+void TestRealInteriorDoors() {
+    if (kFinGameData.empty() || !FinExists(kFinGameData + L"\\Skyrim.esm")) {
+        printf("  (door marker interiors skipped: SKQE_GAME_DATA not set)\n");
+        return;
+    }
+    std::vector<std::unique_ptr<Plugin>> owned;
+    std::vector<const Plugin*> order;
+    for (const wchar_t* name : {L"Skyrim.esm", L"Update.esm", L"Dawnguard.esm", L"HearthFires.esm", L"Dragonborn.esm"}) {
+        std::string err;
+        auto p = Plugin::Open(kFinGameData + L"\\" + name, g_catalog, &err);
+        if (!p) {
+            printf("  (door marker interiors skipped: %ls: %s)\n", name, err.c_str());
+            return;
+        }
+        order.push_back(p.get());
+        owned.push_back(std::move(p));
+    }
+    nm::CollisionProvider provider = nm::MakeNifCollisionProvider(kFinGameData, std::wstring());
+    if (!provider) {
+        printf("  (door marker interiors skipped: no NIF support in this build)\n");
+        return;
+    }
+    // The load doors whose markers lie in the cell Skyrim.esm:03B698 (the navmesh 0A3DBF's cell).
+    const char* const kDoors[] = {"Skyrim.esm:0A1E20", "Skyrim.esm:0A3DE1", "Skyrim.esm:105CE4", "Update.esm:002FC9",
+                                  // the inside doors of the Whiterun doors used above: floors are separate statics there
+                                  "Skyrim.esm:016617", "Skyrim.esm:056F98", "Skyrim.esm:0165C7", "Skyrim.esm:02E712", "Skyrim.esm:01DB63"};
+    int placed = 0, near100 = 0, total = 0, housePlaced = 0, houseNear = 0;
+    double worst = 0, houseWorst = 0;
+    size_t doorNo = 0;
+    for (const char* ref : kDoors) {
+        const bool house = doorNo++ >= 4;
+        nm::Params prm;
+        prm.stopIfFine = false;   // the vanilla navmesh is live: run the walk anyway
+        nm::DoorPlacement dp = nm::PlaceForDoor(order, ref, {}, prm, g_dmBig, {}, provider);
+        ++total;
+        if (!dp.found) {
+            printf("  door %s: %s\n", ref, dp.why.c_str());
+            continue;
+        }
+        const double dist = dp.result.placed ? std::sqrt(std::pow(dp.result.pos.x - dp.marker.x, 2) + std::pow(dp.result.pos.y - dp.marker.y, 2) + std::pow(dp.result.pos.z - dp.marker.z, 2)) : -1.0;
+        printf("  door %s (cell %s): vanilla marker (%.0f, %.0f, %.0f); ", ref, dp.cell.c_str(), dp.marker.x, dp.marker.y, dp.marker.z);
+        if (dp.result.placed) printf("placed at step %d (%.1f, %.1f, %.1f), %.1f units from it, floor %s (%s)", dp.result.steps, dp.result.pos.x, dp.result.pos.y, dp.result.pos.z, dist, dp.result.floorRef.c_str(), dp.result.floorSource.c_str());
+        else printf("%s", dp.result.reason.c_str());
+        printf("; boxes nif %llu obnd %llu, no collision %llu, big left out %llu, unreadable %llu, navmeshes %zu\n", U64c(dp.stats.nifBoxes), U64c(dp.stats.obndBoxes), U64c(dp.stats.noCollision),
+               U64c(dp.stats.bigBoxes), U64c(dp.stats.meshesUnreadable), dp.navsConsidered);
+        if (getenv("SKQE_DM_VERBOSE") && dp.world.empty()) {
+            nm::GatherArea ga;
+            ga.interior = true;
+            ga.cellKey = dp.cell;
+            ga.x0 = dp.doorPos.x - 400, ga.x1 = dp.doorPos.x + 400, ga.y0 = dp.doorPos.y - 400, ga.y1 = dp.doorPos.y + 400;
+            nm::GatherOptions go;
+            go.ignoreRef = dp.door;
+            go.collision = provider;
+            go.wantNavs = false;
+            nm::Gathered g;
+            std::string gerr;
+            nm::Gather(order, ga, go, &g, &gerr);
+            printf("    door at (%.0f, %.0f, %.0f); objects near it:\n", dp.doorPos.x, dp.doorPos.y, dp.doorPos.z);
+            for (const nm::Obb& o : g.objects) printf("      %s %s z %.0f..%.0f centre (%.0f, %.0f) half (%.0f, %.0f, %.0f)\n", o.ref.c_str(), o.nifCollision ? "nif" : "obnd", o.MinZ(), o.MaxZ(), o.c[0], o.c[1], o.h[0], o.h[1], o.h[2]);
+        }
+        if (getenv("SKQE_DM_VERBOSE")) {
+            std::vector<std::pair<uint64_t, std::string>> top;
+            for (const auto& [m, n] : dp.stats.noCollisionModels) top.push_back({n, m});
+            std::sort(top.rbegin(), top.rend());
+            for (size_t i = 0; i < top.size() && i < 25; ++i) printf("      no collision x%llu: %s\n", U64c(top[i].first), top[i].second.c_str());
+        }
+        if (dp.result.placed) {
+            ++placed;
+            worst = std::max(worst, dist);
+            if (dist <= 100) ++near100;
+            if (house) {
+                ++housePlaced;
+                houseWorst = std::max(houseWorst, dist);
+                if (dist <= 100) ++houseNear;
+                CHECK(std::fabs(dp.result.pos.z - dp.marker.z) <= 30);   // the same floor level as the game's marker
+            }
+        } else {
+            for (const nm::StepTrace& st : dp.result.trace) printf("    step %d (%.0f, %.0f) %s%s%s\n", st.step, st.x, st.y, st.outcome.c_str(), st.floorRef.empty() ? "" : " floor ", st.floorRef.c_str());
+        }
+    }
+    printf("  interior door markers: %d of %d placed, %d within 100 units of the vanilla marker, worst %.1f\n", placed, total, near100, worst);
+    // The houses' floors are separate statics with collision: the floor is found for most of them and the marker lands within
+    // two steps of the game's. The mine's pieces (one collision object per room section, floor and walls together) give no floor.
+    CHECK(housePlaced >= 4 && houseNear >= 4 && houseWorst <= 100);
+}
+
+// The Whiterun doors again with the objects' shapes from the meshes' collision, against the boxes of their bases, and with the large-box filter
+// at different values. Printed only (the numbers go in the documentation); needs SKQE_GAME_DATA.
+void TestRealExteriorCollision() {
+    if (kFinGameData.empty() || !FinExists(kFinGameData + L"\\Skyrim.esm")) return;
+    std::vector<std::unique_ptr<Plugin>> owned;
+    std::vector<const Plugin*> order;
+    for (const wchar_t* name : {L"Skyrim.esm", L"Update.esm", L"Dawnguard.esm", L"HearthFires.esm", L"Dragonborn.esm"}) {
+        std::string err;
+        auto p = Plugin::Open(kFinGameData + L"\\" + name, g_catalog, &err);
+        if (!p) return;
+        order.push_back(p.get());
+        owned.push_back(std::move(p));
+    }
+    nm::CollisionProvider provider = nm::MakeNifCollisionProvider(kFinGameData, std::wstring());
+    if (!provider) return;
+    const char* const kDoors[] = {"Skyrim.esm:01A6FF", "Skyrim.esm:0506F9", "Skyrim.esm:01B1F1", "Skyrim.esm:01A6F7", "Skyrim.esm:0252CB", "Skyrim.esm:01DB52"};
+    struct Mode {
+        const char* name;
+        bool mesh;
+        double big;
+    };
+    for (const Mode& m : {Mode{"OBND, big box filter 700", false, 700}, Mode{"mesh collision, big box filter 700", true, 700}, Mode{"mesh collision, big box filter 1400", true, 1400},
+                          Mode{"mesh collision, no big box filter", true, 0}}) {
+        int placed = 0, near60 = 0;
+        double worst = 0;
+        std::string line;
+        for (const char* ref : kDoors) {
+            nm::Params prm;
+            prm.stopIfFine = false;
+            prm.meshCollisionExterior = m.mesh;
+            nm::DoorPlacement dp = nm::PlaceForDoor(order, ref, {}, prm, m.big, {}, provider);
+            if (!dp.found || !dp.result.placed) {
+                line += " -";
+                continue;
+            }
+            const double dist = std::hypot(dp.result.pos.x - dp.marker.x, dp.result.pos.y - dp.marker.y);
+            ++placed;
+            worst = std::max(worst, dist);
+            if (dist <= 60) ++near60;
+            char b[32];
+            std::snprintf(b, sizeof b, " %.0f", dist);
+            line += b;
+        }
+        printf("  exterior, %s: %d of 6 placed, %d within 60 units; distances:%s\n", m.name, placed, near60, line.c_str());
+    }
+}
+
 void RunDoorMarkerTests() {
     if (_wgetenv(L"SKQE_DM_BIG")) g_dmBig = _wtof(_wgetenv(L"SKQE_DM_BIG"));
     printf("door marker tests\n");
@@ -768,7 +1182,13 @@ void RunDoorMarkerTests() {
     TestGather();
     TestGatherInterior();
     TestPlaceForDoorSynthetic();
+    TestInteriorFloor();
+    TestVisibleSide();
+    TestCollisionFromInspect();
+    TestInteriorGather();
     TestRealDoors();
+    TestRealInteriorDoors();
+    TestRealExteriorCollision();
 }
 
 }  // namespace navmark_tests
