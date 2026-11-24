@@ -375,7 +375,8 @@ bool BuildStatsText(const StatsInput& in, std::string* text, std::string* error)
     for (const auto& l : in.lines) line(l);
     int64_t n = 0;
     if (in.kind == "plugin") {
-        if (Scalar(c.db, "SELECT count(*) FROM plugins WHERE load_order IS NOT NULL", &n)) line("plugins in the load order: " + std::to_string(n));
+        // build-db's "load order: N plugins": SkyrimSE.exe (load_order -1) and missing masters (NULL) are not counted.
+        if (Scalar(c.db, "SELECT count(*) FROM plugins WHERE load_order >= 0", &n)) line("plugins in the load order: " + std::to_string(n));
     } else {
         std::string counts;
         int64_t roots = 0, archives = 0, files = 0;
