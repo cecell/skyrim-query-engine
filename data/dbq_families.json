@@ -2736,7 +2736,7 @@
      "kind": "plugin"
     }
    ],
-   "sql": "SELECT p.name AS 'Plugin', coalesce(p.load_order, 'not active') AS 'Load order', CASE WHEN p.load_order IS NULL THEN '' WHEN p.is_light THEN printf('FE %03X', p.mod_index) ELSE printf('%02X', p.mod_index) END AS 'Mod index', printf('%.2f', p.hedr_version) AS 'Header version', t.form_version AS 'Form version', pf.master_forms AS 'Master Form Count', p.num_records AS 'Record count', printf('0x%X', p.header_flags) || ' ' || trim(CASE WHEN p.is_master THEN ' ESM' ELSE '' END || CASE WHEN p.is_light THEN ' ESL' ELSE '' END || CASE WHEN p.is_localized THEN ' Localized' ELSE '' END) AS 'Flags', CASE WHEN p.is_light THEN 'True' ELSE 'False' END AS 'Light', pf.eslable AS 'ESLable', CASE WHEN pf.esl_needs_1130 THEN 'needs game 1.6.1130 or newer' ELSE '' END AS 'ESLable note', p.author AS 'Author - CNAM', p.description AS 'Description - SNAM', (SELECT group_concat('[' || m.idx || '] ' || x.name, char(10)) FROM (SELECT * FROM plugin_masters WHERE plugin_no = p.plugin_no ORDER BY idx) m JOIN plugins x ON x.plugin_no = m.master_no) AS 'Masters', (SELECT count(*) FROM plugin_masters WHERE plugin_no = p.plugin_no) AS '#Masters', coalesce((SELECT group_concat(x.name, char(10)) FROM plugin_masters m JOIN plugins x ON x.plugin_no = m.master_no WHERE m.plugin_no = p.plugin_no AND x.load_order IS NULL AND x.file_exists), 'None') AS 'Deactivated masters', coalesce((SELECT group_concat(x.name, char(10)) FROM plugin_masters m JOIN plugins x ON x.plugin_no = m.master_no WHERE m.plugin_no = p.plugin_no AND NOT x.file_exists), 'None') AS 'Missing masters', CASE WHEN NOT EXISTS(SELECT 1 FROM plugin_masters WHERE plugin_no = p.plugin_no) THEN '' WHEN EXISTS(SELECT 1 FROM plugin_masters m JOIN plugins x ON x.plugin_no = m.master_no WHERE m.plugin_no = p.plugin_no AND NOT x.file_exists) THEN 'Missing' WHEN EXISTS(SELECT 1 FROM plugin_masters m JOIN plugins x ON x.plugin_no = m.master_no WHERE m.plugin_no = p.plugin_no AND x.load_order IS NULL) THEN 'Not active' ELSE 'All active' END AS 'MasterStatus', (SELECT count(*) FROM plugin_masters m WHERE m.master_no = p.plugin_no) AS '#Dependents', pf.deleted_refs AS 'Deleted references', pf.deleted_navm AS 'Deleted Navmeshes', coalesce(pf.itm, 'not built (skqe db add itm)') AS 'ITM records', CASE WHEN pf.deleted_refs > 0 OR pf.itm > 0 THEN 'True' WHEN pf.itm IS NULL THEN '' ELSE 'False' END AS 'Dirty', pf.invalid_refs AS 'Invalid references', p.size AS 'Size', datetime(p.mtime, 'unixepoch') AS 'Modified', p.load_error AS 'Error' FROM plugins p LEFT JOIN plugin_facts pf USING (plugin_no) LEFT JOIN tes4 t ON t.plugin_no = p.plugin_no WHERE p.plugin_no IN (SELECT id FROM s_plugin)",
+   "sql": "SELECT p.name AS 'Plugin', coalesce(p.load_order, 'not active') AS 'Load order', CASE WHEN p.load_order IS NULL THEN '' WHEN p.is_light THEN printf('FE %03X', p.mod_index) ELSE printf('%02X', p.mod_index) END AS 'Mod index', printf('%.2f', p.hedr_version) AS 'Header version', t.form_version AS 'Form version', pf.master_forms AS 'Master Form Count', p.num_records AS 'Record count', printf('0x%X', p.header_flags) || ' ' || trim(CASE WHEN p.is_master THEN ' ESM' ELSE '' END || CASE WHEN p.is_light THEN ' ESL' ELSE '' END || CASE WHEN p.is_localized THEN ' Localized' ELSE '' END) AS 'Flags', CASE WHEN p.is_light THEN 'True' ELSE 'False' END AS 'Light', pf.eslable AS 'ESLable', CASE WHEN pf.esl_needs_1130 THEN 'needs game 1.6.1130 or newer' ELSE '' END AS 'ESLable note', p.author AS 'Author - CNAM', p.description AS 'Description - SNAM', (SELECT group_concat('[' || m.idx || '] ' || x.name, char(10)) FROM (SELECT * FROM plugin_masters WHERE plugin_no = p.plugin_no ORDER BY idx) m JOIN plugins x ON x.plugin_no = m.master_no) AS 'Masters', (SELECT count(*) FROM plugin_masters WHERE plugin_no = p.plugin_no) AS '#Masters', coalesce((SELECT group_concat(x.name, char(10)) FROM plugin_masters m JOIN plugins x ON x.plugin_no = m.master_no WHERE m.plugin_no = p.plugin_no AND x.load_order IS NULL AND x.file_exists), 'None') AS 'Deactivated masters', coalesce((SELECT group_concat(x.name, char(10)) FROM plugin_masters m JOIN plugins x ON x.plugin_no = m.master_no WHERE m.plugin_no = p.plugin_no AND NOT x.file_exists), 'None') AS 'Missing masters', CASE WHEN NOT EXISTS(SELECT 1 FROM plugin_masters WHERE plugin_no = p.plugin_no) THEN '' WHEN EXISTS(SELECT 1 FROM plugin_masters m JOIN plugins x ON x.plugin_no = m.master_no WHERE m.plugin_no = p.plugin_no AND NOT x.file_exists) THEN 'Missing' WHEN EXISTS(SELECT 1 FROM plugin_masters m JOIN plugins x ON x.plugin_no = m.master_no WHERE m.plugin_no = p.plugin_no AND x.load_order IS NULL) THEN 'Not active' ELSE 'All active' END AS 'MasterStatus', (SELECT count(*) FROM plugin_masters m WHERE m.master_no = p.plugin_no) AS '#Dependents', pf.deleted_refs AS 'Deleted references', pf.deleted_navm AS 'Deleted Navmeshes', coalesce(pf.itm, 'not built (skqe db add itm)') AS 'ITM records', CASE WHEN pf.deleted_refs > 0 OR pf.itm > 0 THEN 'True' WHEN pf.itm IS NULL THEN '' ELSE 'False' END AS 'Dirty', pf.invalid_refs AS 'Invalid references', p.size AS 'Size', datetime(p.mtime, 'unixepoch') AS 'Modified', p.load_error AS 'Error' FROM plugins p LEFT JOIN plugin_facts pf USING (plugin_no) LEFT JOIN t_tes4 t ON t.plugin_no = p.plugin_no WHERE p.plugin_no IN (SELECT id FROM s_plugin)",
    "extra": [
     {
      "title": "Record types",
@@ -3045,7 +3045,7 @@
     "active_only": "AND p.load_order IS NOT NULL",
     "inactive_only": "AND p.load_order IS NULL"
    },
-   "sql": "SELECT p.load_order, p.name AS plugin, t.form_version, printf('%.2f', p.hedr_version) AS header_version FROM tes4 t JOIN plugins p ON p.plugin_no = t.plugin_no WHERE t.form_version = :number {opts} ORDER BY p.load_order IS NULL, p.load_order",
+   "sql": "SELECT p.load_order, p.name AS plugin, t.form_version, printf('%.2f', p.hedr_version) AS header_version FROM t_tes4 t JOIN plugins p ON p.plugin_no = t.plugin_no WHERE t.form_version = :number {opts} ORDER BY p.load_order IS NULL, p.load_order",
    "wordings": [
     "plugins with form version {number}",
     "form {number} plugins",
@@ -3072,7 +3072,7 @@
     "active_only": "AND p.load_order IS NOT NULL",
     "inactive_only": "AND p.load_order IS NULL"
    },
-   "sql": "SELECT p.load_order, p.name AS plugin, t.form_version, printf('%.2f', p.hedr_version) AS header_version FROM tes4 t JOIN plugins p ON p.plugin_no = t.plugin_no WHERE t.form_version < 44 {opts} ORDER BY p.load_order IS NULL, p.load_order",
+   "sql": "SELECT p.load_order, p.name AS plugin, t.form_version, printf('%.2f', p.hedr_version) AS header_version FROM t_tes4 t JOIN plugins p ON p.plugin_no = t.plugin_no WHERE t.form_version < 44 {opts} ORDER BY p.load_order IS NULL, p.load_order",
    "wordings": [
     "le plugins",
     "old form plugins",
@@ -3409,14 +3409,14 @@
       "winner"
      ]
     },
-    "in_plugin": "AND r.plugin_no IN (SELECT id FROM s_plugin)",
+    "in_plugin": "AND f.plugin_no IN (SELECT id FROM s_plugin)",
     "by_type": {
-     "sql": "SELECT f.type, count(DISTINCT r.form_key) AS records FROM form_refs r JOIN forms f ON f.form_key = r.form_key AND f.plugin_no = r.plugin_no WHERE r.ref_key IN (SELECT id FROM s_form) {defaults} {opts} GROUP BY f.type ORDER BY records DESC"
+     "sql": "SELECT f.type, count(DISTINCT f.form_key) AS records FROM t_form_refs r JOIN forms f ON f.id = r.form_id WHERE r.ref_key IN (SELECT id FROM s_form) {defaults} {opts} GROUP BY f.type ORDER BY records DESC"
     }
    },
    "count": "count(DISTINCT form)",
    "unit": "records",
-   "sql": "SELECT o.name || ':' || printf('%06X', r.form_key & 16777215) AS form, f.type, f.edid, rp.path AS field, pl.name AS in_plugin FROM form_refs r JOIN forms f ON f.form_key = r.form_key AND f.plugin_no = r.plugin_no JOIN plugins o ON o.plugin_no = r.form_key >> 24 JOIN plugins pl ON pl.plugin_no = r.plugin_no JOIN ref_paths rp ON rp.path_id = r.path_id WHERE r.ref_key IN (SELECT id FROM s_form) {defaults} {opts} ORDER BY f.type, f.edid",
+   "sql": "SELECT o.name || ':' || printf('%06X', f.form_key & 16777215) AS form, f.type, f.edid, rp.path AS field, pl.name AS in_plugin FROM t_form_refs r JOIN forms f ON f.id = r.form_id JOIN plugins o ON o.plugin_no = f.form_key >> 24 JOIN plugins pl ON pl.plugin_no = f.plugin_no JOIN ref_paths rp ON rp.path_id = r.path_id WHERE r.ref_key IN (SELECT id FROM s_form) {defaults} {opts} ORDER BY f.type, f.edid",
    "wordings": [
     "what uses {form}",
     "what references {form}",
@@ -3461,7 +3461,7 @@
      ]
     }
    },
-   "sql": "SELECT rp.path AS field, t.name || ':' || printf('%06X', r.ref_key & 16777215) AS refers_to, (SELECT x.type FROM forms x WHERE x.form_key = r.ref_key AND x.is_winner) AS type, (SELECT x.edid FROM forms x WHERE x.form_key = r.ref_key AND x.is_winner) AS edid, pl.name AS in_plugin FROM form_refs r JOIN forms f ON f.form_key = r.form_key AND f.plugin_no = r.plugin_no JOIN plugins t ON t.plugin_no = r.ref_key >> 24 JOIN plugins pl ON pl.plugin_no = r.plugin_no JOIN ref_paths rp ON rp.path_id = r.path_id WHERE r.form_key IN (SELECT id FROM s_form) {defaults} {opts} ORDER BY rp.path",
+   "sql": "SELECT rp.path AS field, t.name || ':' || printf('%06X', r.ref_key & 16777215) AS refers_to, (SELECT x.type FROM forms x WHERE x.form_key = r.ref_key AND x.is_winner) AS type, (SELECT x.edid FROM forms x WHERE x.form_key = r.ref_key AND x.is_winner) AS edid, pl.name AS in_plugin FROM t_form_refs r JOIN forms f ON f.id = r.form_id JOIN plugins t ON t.plugin_no = r.ref_key >> 24 JOIN plugins pl ON pl.plugin_no = f.plugin_no JOIN ref_paths rp ON rp.path_id = r.path_id WHERE f.form_key IN (SELECT id FROM s_form) {defaults} {opts} ORDER BY rp.path",
    "wordings": [
     "what does {form} use",
     "what does {form} reference",

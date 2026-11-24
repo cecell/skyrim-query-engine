@@ -216,6 +216,7 @@ struct Resolved {
     std::vector<std::string> keywords;                  // type slots: keyword editor IDs that narrow the type
     Noun noun;                                          // type slots: the parsed noun phrase
 };
+constexpr int kPluginSchema = 19;  // the plugin database layout dbq reads (forms.id, t_<name> physical tables)
 constexpr int64_t kNullId = INT64_MIN;
 
 struct Candidate {
@@ -273,7 +274,7 @@ struct Engine::Impl {
     bool hasPlugins = false, hasAssets = false;
     std::set<std::string> recordCodes;
     bool hasNameIndex = true;      // form_names(form_key, plugin_no); older build-db databases lack it
-    std::string npcTable = "npc";  // the NPC_ type table: npc_ from schema 11
+    std::string npcTable = "t_npc_";  // the NPC_ type table (physical name; keyed by forms.id)
 
     // Without the index a form's name is a scan of form_names per row: leave it out.
     std::string FixNames(const std::string& sql) const {
@@ -592,8 +593,8 @@ struct Engine::Impl {
         races.clear();
         materials.clear();
         if (!hasPlugins) return;
-        for (const auto& r : Rows("SELECT f.form_key, coalesce(f.edid, ''), coalesce(r.full, '') FROM forms f JOIN race r ON "
-                                  "r.form_key = f.form_key AND r.plugin_no = f.plugin_no WHERE f.type = 'RACE' AND f.is_winner", {}))
+        for (const auto& r : Rows("SELECT f.form_key, coalesce(f.edid, ''), coalesce(r.full, '') FROM forms f JOIN t_race r ON "
+                                  "r.id = f.id WHERE f.type = 'RACE' AND f.is_winner", {}))
             races.push_back({_atoi64(r[0].c_str()), r[1], r[2], Lower(r[1]), Squash(r[2])});
         // materials: the user's rule (2026-11-13): every KYWD with WeapMaterial / ArmorMaterial
         // (DLC1/DLC2 and mod prefixes too), the rest of the name split at its capitals
@@ -1519,7 +1520,11 @@ struct Engine::Impl {
     std::vector<std::vector<std::string>> Rows(const std::string& sql, const std::vector<std::string>& args, int limit = 100000) {
         std::vector<std::vector<std::string>> out;
         sqlite3_stmt* st = nullptr;
-        if (sqlite3_prepare_v2(db, FixNames(sql).c_str(), -1, &st, nullptr) != SQLITE_OK) return out;
+        if (sqlite3_prepare_v2(db, FixNames(sql).c_str(), -1, &st, nullptr) != SQLITE_OK) {
+            if (GetEnvironmentVariableW(L"SKQE_DBQ_DEBUG", nullptr, 0))
+                fprintf(stderr, "dbq: cannot prepare (%s): %.300s\n", sqlite3_errmsg(db), sql.c_str());
+            return out;
+        }
         for (size_t i = 0; i < args.size(); ++i)
             sqlite3_bind_text(st, static_cast<int>(i + 1), args[i].c_str(), -1, SQLITE_TRANSIENT);
         while (static_cast<int>(out.size()) < limit && sqlite3_step(st) == SQLITE_ROW) {
@@ -1613,6 +1618,13 @@ struct Engine::Impl {
                 return false;
             }
             if (info.builtBy.find("build-db") != std::string::npos) {
+                // The plugin database's physical layout (forms.id, t_<name> tables) is schema 19; the questions read it directly.
+                if (info.schema != kPluginSchema) {
+                    *error = ToUtf8(p) + (info.schema < kPluginSchema ? " was built by an older skqe" : " was built by a newer skqe") +
+                             " (schema " + std::to_string(info.schema) + "); " +
+                             (info.schema < kPluginSchema ? "rebuild it with skqe build-db" : "this skqe reads schema " + std::to_string(kPluginSchema));
+                    return false;
+                }
                 info.ok = true;
                 pinfo = info;
             } else if (info.builtBy.find("build-assets") != std::string::npos) {
@@ -1659,8 +1671,8 @@ struct Engine::Impl {
             assetIndexes = !Scalar("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'paths_name'", {}).empty() ||
                            !Scalar("SELECT 1 FROM assets.sqlite_master WHERE type = 'index' AND name = 'paths_name'", {}).empty();
         recordCodes.clear();
-        npcTable = hasPlugins ? Scalar("SELECT table_name FROM st_tables WHERE record_type = 'NPC_' AND kind = 'type'", {}) : "";
-        if (npcTable.empty()) npcTable = "npc";
+        npcTable = hasPlugins ? Scalar("SELECT coalesce(data_table, table_name) FROM st_tables WHERE record_type = 'NPC_' AND kind = 'type'", {}) : "";
+        if (npcTable.empty()) npcTable = "t_npc_";
         LoadNounData();
         hasNameIndex = !hasPlugins || !Scalar("SELECT 1 FROM sqlite_master WHERE type = 'index' AND tbl_name = 'form_names' AND "
                                                "sql LIKE '%form_key%'", {}).empty();
@@ -2538,18 +2550,18 @@ struct Engine::Impl {
                     sqlite3_finalize(st);
                 }
             }
-            typeFilter += " AND EXISTS(SELECT 1 FROM form_refs kr WHERE kr.form_key = f.form_key AND kr.plugin_no = f.plugin_no AND "
+            typeFilter += " AND EXISTS(SELECT 1 FROM t_form_refs kr WHERE kr.form_id = f.id AND "
                           "kr.ref_key IN (SELECT id FROM s_kw WHERE txt = '" + grp + "'))";
         }
         for (size_t g = 0; g < noun.raceGroups.size(); ++g) {
             std::string grp = "r" + std::to_string(g);
             for (int64_t id : noun.raceGroups[g]) Exec("INSERT INTO s_race VALUES(" + std::to_string(id) + ", '" + grp + "')");
-            typeFilter += " AND EXISTS(SELECT 1 FROM \"" + npcTable + "\" rn WHERE rn.form_key = f.form_key AND rn.plugin_no = f.plugin_no AND "
+            typeFilter += " AND EXISTS(SELECT 1 FROM \"" + npcTable + "\" rn WHERE rn.id = f.id AND "
                           "rn.rnam IN (SELECT id FROM s_race WHERE txt = '" + grp + "'))";
         }
         if (!noun.sex.empty()) {
             Exec("INSERT INTO s_sex VALUES(" + std::to_string(atoi(noun.sex.c_str())) + ", NULL)");
-            typeFilter += " AND EXISTS(SELECT 1 FROM \"" + npcTable + "\" sx WHERE sx.form_key = f.form_key AND sx.plugin_no = f.plugin_no AND "
+            typeFilter += " AND EXISTS(SELECT 1 FROM \"" + npcTable + "\" sx WHERE sx.id = f.id AND "
                           "(sx.acbs_flags & 1) = (SELECT id FROM s_sex))";
         }
         if (!noun.names.empty()) {
@@ -2580,10 +2592,10 @@ struct Engine::Impl {
                 conds.push_back("(f.type = '" + rt + "' AND (f.flags & " + std::to_string(1LL << atoi(m[0].c_str())) + ") <> 0)");
                 where.push_back(rt + " record header flag bit " + m[0]);
             }
-            auto fields = Rows("SELECT t.table_name, t.kind, c.column_name, c.path, 'flag', v.bit FROM st_tables t JOIN st_columns c ON "
+            auto fields = Rows("SELECT coalesce(t.data_table, t.table_name), t.kind, c.column_name, c.path, 'flag', v.bit FROM st_tables t JOIN st_columns c ON "
                                "c.table_name = t.table_name JOIN ut_flag_kinds k ON k.kind_name = c.flag_kind JOIN ut_flag_values v ON "
                                "v.fk_kind = k.id WHERE t.record_type = ?1 AND v.label = ?2 COLLATE NOCASE UNION ALL "
-                               "SELECT t.table_name, t.kind, c.column_name, c.path, 'enum', v.position FROM st_tables t JOIN st_columns c ON "
+                               "SELECT coalesce(t.data_table, t.table_name), t.kind, c.column_name, c.path, 'enum', v.position FROM st_tables t JOIN st_columns c ON "
                                "c.table_name = t.table_name JOIN ut_enum_kinds k ON k.kind_name = c.enum_kind JOIN ut_enum_values v ON "
                                "v.fk_kind = k.id WHERE t.record_type = ?1 AND v.label = ?2 COLLATE NOCASE",
                                {rt, v});
@@ -2591,8 +2603,7 @@ struct Engine::Impl {
                 std::string col = "x.\"" + fld[2] + "\"";
                 std::string test = fld[4] == "flag" ? "(" + col + " & " + std::to_string(1LL << atoi(fld[5].c_str())) + ") <> 0"
                                                     : col + " = " + fld[5];
-                conds.push_back("(f.type = '" + rt + "' AND EXISTS(SELECT 1 FROM \"" + fld[0] + "\" x WHERE x.form_key = f.form_key AND "
-                                "x.plugin_no = f.plugin_no AND " + test + "))");
+                conds.push_back("(f.type = '" + rt + "' AND EXISTS(SELECT 1 FROM \"" + fld[0] + "\" x WHERE x." + (fld[1] == "child" ? "form_id" : "id") + " = f.id AND " + test + "))");
                 where.push_back(fld[3] + (fld[4] == "flag" ? " flag bit " : " = ") + fld[5]);
             }
         }
@@ -2910,16 +2921,18 @@ struct Engine::Impl {
 
     struct Col {
         std::string table, name, path, kind, desc;
+        std::string phys;    // the physical table (st_tables.data_table) that holds the rows
+        bool child = false;  // a child table: keyed by (form_id, idx); a type table by id
     };
     std::vector<Col> ColumnsOf(const std::string& type, bool children) {
         std::vector<Col> out;
-        auto rows = Rows("SELECT c.table_name, c.column_name, coalesce(c.path, ''), coalesce(c.kind, ''), coalesce(c.description, ''), t.kind "
-                         "FROM st_tables t JOIN st_columns c ON c.table_name = t.table_name WHERE t.record_type = ?1 AND t.kind IN "
+        auto rows = Rows("SELECT c.table_name, c.column_name, coalesce(c.path, ''), coalesce(c.kind, ''), coalesce(c.description, ''), t.kind, "
+                         "coalesce(t.data_table, t.table_name) FROM st_tables t JOIN st_columns c ON c.table_name = t.table_name WHERE t.record_type = ?1 AND t.kind IN "
                          "('type', 'child') ORDER BY t.kind = 'child', t.table_name, c.position",
                          {type});
         for (const auto& r : rows) {
             if (!children && r[5] == "child") continue;
-            out.push_back({r[0], r[1], r[2], r[3], r[4]});
+            out.push_back({r[0], r[1], r[2], r[3], r[4], r[6], r[5] == "child"});
         }
         return out;
     }
@@ -2959,7 +2972,7 @@ struct Engine::Impl {
     }
 
     // property -> value for one copy of a record (type table + child tables)
-    std::vector<std::pair<std::string, std::string>> CopyFields(const std::string& type, int64_t key, int64_t plugin) {
+    std::vector<std::pair<std::string, std::string>> CopyFields(const std::string& type, int64_t id) {
         std::vector<std::pair<std::string, std::string>> out;
         auto cols = ColumnsOf(type, true);
         std::map<std::string, std::vector<Col>> byTable;
@@ -2971,14 +2984,13 @@ struct Engine::Impl {
         bool first = true;
         for (const auto& t : order) {
             const auto& tc = byTable[t];
-            std::string sql = "SELECT * FROM \"" + t + "\" WHERE form_key = ?1 AND plugin_no = ?2";
             bool child = !first;
+            std::string sql = "SELECT * FROM \"" + tc[0].phys + "\" WHERE " + (child ? "form_id" : "id") + " = ?1";
             if (child) sql += " ORDER BY idx";
             first = false;
             sqlite3_stmt* st = nullptr;
             if (sqlite3_prepare_v2(db, sql.c_str(), -1, &st, nullptr) != SQLITE_OK) continue;
-            sqlite3_bind_int64(st, 1, key);
-            sqlite3_bind_int64(st, 2, plugin);
+            sqlite3_bind_int64(st, 1, id);
             std::map<std::string, Col> colByName;
             for (const auto& c : tc) colByName[c.name] = c;
             int row = 0;
@@ -2986,7 +2998,7 @@ struct Engine::Impl {
                 std::vector<std::string> parts;
                 for (int i = 0; i < sqlite3_column_count(st); ++i) {
                     std::string nm = sqlite3_column_name(st, i);
-                    if (nm == "form_key" || nm == "plugin_no" || nm == "idx") continue;
+                    if (nm == "form_key" || nm == "plugin_no" || nm == "idx" || nm == "id" || nm == "form_id") continue;
                     Col c = colByName.count(nm) ? colByName[nm] : Col{t, nm, nm, "", ""};
                     std::string v = Display(c, st, i);
                     if (v.empty()) continue;
@@ -3034,8 +3046,8 @@ struct Engine::Impl {
         }
         int64_t key = res["form"].rows.empty() ? 0 : res["form"].rows[0].first;
         std::string type = Scalar("SELECT type FROM forms WHERE form_key = ?1 LIMIT 1", {std::to_string(key)});
-        auto copies = Rows("SELECT f.plugin_no, p.name, f.is_winner FROM forms f JOIN plugins p ON p.plugin_no = f.plugin_no WHERE "
-                           "f.form_key = ?1 ORDER BY p.load_order IS NULL, p.load_order",
+        auto copies = Rows("SELECT f.plugin_no, p.name, f.is_winner, f.id FROM forms f JOIN plugins p ON p.plugin_no = f.plugin_no WHERE "
+                           "f.form_key = ?1 ORDER BY p.load_order IS NULL, p.load_order, f.id",
                            {std::to_string(key)});
         if (copies.empty()) {
             a->kind = Answer::Kind::Unknown;
@@ -3043,17 +3055,17 @@ struct Engine::Impl {
             return;
         }
         if (f.handler == "record_detail") {
-            int64_t winner = _atoi64(copies.back()[0].c_str());
+            int64_t winner = _atoi64(copies.back()[3].c_str());
             std::string winnerName = copies.back()[1];
             for (const auto& c : copies)
-                if (c[2] == "1") winner = _atoi64(c[0].c_str()), winnerName = c[1];
+                if (c[2] == "1") winner = _atoi64(c[3].c_str()), winnerName = c[1];
             a->kind = Answer::Kind::Detail;
             a->table.columns = {"Field", "Value"};
             a->table.rows.push_back({"Form", FormName(key)});
             a->table.rows.push_back({"Type", type});
             a->table.rows.push_back({"Winning copy", winnerName});
             a->table.rows.push_back({"Copies", std::to_string(copies.size())});
-            for (auto& [k, v] : CopyFields(type, key, winner)) a->table.rows.push_back({k, v});
+            for (auto& [k, v] : CopyFields(type, winner)) a->table.rows.push_back({k, v});
             a->table.numeric = {false, false};
             a->total = static_cast<int64_t>(a->table.rows.size());
             return;
@@ -3069,7 +3081,7 @@ struct Engine::Impl {
             std::set<std::string> seen;
             for (const auto& c : copies) {
                 std::map<std::string, std::string> m;
-                for (auto& [k, v] : CopyFields(type, key, _atoi64(c[0].c_str()))) {
+                for (auto& [k, v] : CopyFields(type, _atoi64(c[3].c_str()))) {
                     m[k] = v;
                     if (seen.insert(k).second) props.push_back(k);
                 }
@@ -3137,13 +3149,12 @@ struct Engine::Impl {
             if (best.size() > 4) best.resize(4);
             a->table.columns = {"plugin", "wins", "field", "value"};
             for (const auto& c : copies) {
-                int64_t pno = _atoi64(c[0].c_str());
+                int64_t fid = _atoi64(c[3].c_str());
                 for (const auto& col : best) {
-                    std::string sql = "SELECT \"" + col.name + "\" FROM \"" + col.table + "\" WHERE form_key = ?1 AND plugin_no = ?2";
+                    std::string sql = "SELECT \"" + col.name + "\" FROM \"" + col.phys + "\" WHERE " + (col.child ? "form_id" : "id") + " = ?1";
                     sqlite3_stmt* st = nullptr;
                     if (sqlite3_prepare_v2(db, sql.c_str(), -1, &st, nullptr) != SQLITE_OK) continue;
-                    sqlite3_bind_int64(st, 1, key);
-                    sqlite3_bind_int64(st, 2, pno);
+                    sqlite3_bind_int64(st, 1, fid);
                     std::vector<std::string> vals;
                     while (sqlite3_step(st) == SQLITE_ROW) vals.push_back(Display(col, st, 0));
                     sqlite3_finalize(st);
@@ -3234,6 +3245,7 @@ struct Engine::Impl {
         std::string table, entryCol, qtyCol;
         std::vector<std::string> extra;  // the entry's other int columns (a faction's rank)
         std::string sibling;             // an effect's EFIT table: magnitude, area, duration of the same idx
+        std::string phys, sibPhys;       // the physical tables (st_tables.data_table) of table and sibling
     };
     std::map<std::string, std::pair<bool, FieldTable>> fieldTableCache;
     bool FieldTableFor(const std::string& type, const std::string& code, FieldTable* out) {
@@ -3242,17 +3254,20 @@ struct Engine::Impl {
         if (it == fieldTableCache.end()) {
             FieldTable ft;
             bool ok = false;
-            auto t = Rows("SELECT table_name FROM st_tables WHERE kind = 'child' AND record_type = ?1 AND subrecord = ?2", {type, code});
+            auto t = Rows("SELECT table_name, coalesce(data_table, table_name) FROM st_tables WHERE kind = 'child' AND record_type = ?1 AND subrecord = ?2", {type, code});
             if (!t.empty()) {
                 ft.table = t[0][0];
+                ft.phys = t[0][1];
                 for (const auto& c : Rows("SELECT column_name, kind FROM st_columns WHERE table_name = ?1 ORDER BY position", {ft.table})) {
                     if (c[1] == "formid" && ft.entryCol.empty()) ft.entryCol = c[0];
                     if (c[1] == "int" && Lower(c[0]) == "count") ft.qtyCol = c[0];
                     else if (c[1] == "int" && c[0] != "idx") ft.extra.push_back(c[0]);
                 }
                 ok = !ft.entryCol.empty();
-                if (ok && EndsWith(ft.table, "_efid") && !Scalar("SELECT 1 FROM st_tables WHERE table_name = ?1", {ft.table.substr(0, ft.table.size() - 5) + "_efit"}).empty())
-                    ft.sibling = ft.table.substr(0, ft.table.size() - 5) + "_efit";
+                if (ok && EndsWith(ft.table, "_efid")) {
+                    ft.sibPhys = Scalar("SELECT coalesce(data_table, table_name) FROM st_tables WHERE table_name = ?1", {ft.table.substr(0, ft.table.size() - 5) + "_efit"});
+                    if (!ft.sibPhys.empty()) ft.sibling = ft.table.substr(0, ft.table.size() - 5) + "_efit";
+                }
             }
             it = fieldTableCache.insert({key, {ok, ft}}).first;
         }
@@ -3268,14 +3283,15 @@ struct Engine::Impl {
     struct ItemInfo {
         std::string type;
         int64_t plugin = 0;
+        int64_t id = 0;  // forms.id of the winning copy: the key of its rows in the physical tables
     };
     std::map<int64_t, ItemInfo> itemCache;
     const ItemInfo& Item(int64_t key) {
         auto it = itemCache.find(key);
         if (it != itemCache.end()) return it->second;
         ItemInfo ii;
-        auto r = Rows("SELECT type, plugin_no FROM forms WHERE form_key = ?1 AND is_winner", {std::to_string(key)});
-        if (!r.empty()) ii.type = r[0][0], ii.plugin = _atoi64(r[0][1].c_str());
+        auto r = Rows("SELECT type, plugin_no, id FROM forms WHERE form_key = ?1 AND is_winner", {std::to_string(key)});
+        if (!r.empty()) ii.type = r[0][0], ii.plugin = _atoi64(r[0][1].c_str()), ii.id = _atoi64(r[0][2].c_str());
         return itemCache.insert({key, ii}).first->second;
     }
 
@@ -3297,19 +3313,19 @@ struct Engine::Impl {
         const ItemInfo ii = Item(key);
         if (IsLeveledType(ii.type)) {
             const std::string lt = Lower(ii.type);  // lvli / lvln / lvsp share one layout
-            const std::string k = std::to_string(key), p = std::to_string(ii.plugin);
-            auto h = Rows("SELECT lvld, lvlf, lvlg FROM " + lt + " WHERE form_key = ?1 AND plugin_no = ?2", {k, p});
+            const std::string k = std::to_string(ii.id);
+            auto h = Rows("SELECT lvld, lvlf, lvlg FROM t_" + lt + " WHERE id = ?1", {k});
             if (!h.empty()) {
                 L.ok = true;
                 L.none = std::min(100.0, std::max(0.0, atof(h[0][0].c_str())));
                 L.flags = _atoi64(h[0][1].c_str());
                 if (!h[0][2].empty() && h[0][2] != "0") {
-                    auto g = Rows("SELECT g.fltv FROM glob g JOIN forms f ON f.form_key = g.form_key AND f.plugin_no = g.plugin_no AND f.is_winner "
-                                  "WHERE g.form_key = ?1",
+                    auto g = Rows("SELECT g.fltv FROM t_glob g JOIN forms f ON f.id = g.id AND f.is_winner "
+                                  "WHERE f.form_key = ?1",
                                   {h[0][2]});
                     if (!g.empty() && !g[0][0].empty()) L.none = std::min(100.0, std::max(0.0, atof(g[0][0].c_str())));
                 }
-                for (const auto& e : Rows("SELECT level, reference, count FROM " + lt + "_lvlo WHERE form_key = ?1 AND plugin_no = ?2 ORDER BY idx", {k, p}))
+                for (const auto& e : Rows("SELECT level, reference, count FROM t_" + lt + "_lvlo WHERE form_id = ?1 ORDER BY idx", {k}))
                     if (!e[1].empty() && e[1] != "0")
                         L.entries.push_back({_atoi64(e[0].c_str()), _atoi64(e[1].c_str()), std::max<int64_t>(1, _atoi64(e[2].c_str()))});
             }
@@ -3398,13 +3414,13 @@ struct Engine::Impl {
         const ItemInfo ii = Item(key);
         bool ok = ii.type != "";
         if (ok && !f.types.empty()) ok = std::find(f.types.begin(), f.types.end(), ii.type) != f.types.end();
-        const std::string k = std::to_string(key), p = std::to_string(ii.plugin);
+        const std::string k = std::to_string(key), p = std::to_string(ii.plugin), fid = std::to_string(ii.id);
         for (const auto& g : f.kwGroups) {
             if (!ok) break;
             std::string list;
             for (const auto& kw : g) list += (list.empty() ? "'" : ",'") + ReplaceAll(kw, "'", "''") + "'";
-            ok = !Scalar("SELECT 1 FROM form_refs WHERE form_key = ?1 AND plugin_no = ?2 AND ref_key IN (SELECT form_key FROM forms WHERE "
-                         "type = 'KYWD' AND is_winner AND edid IN (" + list + ")) LIMIT 1", {k, p}).empty();
+            ok = !Scalar("SELECT 1 FROM t_form_refs WHERE form_id = ?1 AND ref_key IN (SELECT form_key FROM forms WHERE "
+                         "type = 'KYWD' AND is_winner AND edid IN (" + list + ")) LIMIT 1", {fid}).empty();
         }
         if (ok && !f.names.empty()) {
             bool any = false;
@@ -3465,19 +3481,19 @@ struct Engine::Impl {
         std::string extra;         // a direct entry's other columns ("rank 1")
     };
     std::map<std::tuple<int64_t, int64_t, int64_t>, std::vector<Reach>> filtCache;
-    std::map<int64_t, ItemAgg> RecordItems(const FieldTable& ft, int64_t key, int64_t plugin, int64_t level, const ItemFilter& filter) {
+    std::map<int64_t, ItemAgg> RecordItems(const FieldTable& ft, int64_t id, int64_t level, const ItemFilter& filter) {
         std::map<int64_t, ItemAgg> agg;
         std::string extraCols;
         for (const auto& x : ft.extra) extraCols += ", \"" + x + "\"";
-        std::string sql = "SELECT \"" + ft.entryCol + "\", " + (ft.qtyCol.empty() ? "1" : "\"" + ft.qtyCol + "\"") + extraCols + " FROM \"" + ft.table +
-                          "\" WHERE form_key = ?1 AND plugin_no = ?2 ORDER BY idx";
+        std::string sql = "SELECT \"" + ft.entryCol + "\", " + (ft.qtyCol.empty() ? "1" : "\"" + ft.qtyCol + "\"") + extraCols + " FROM \"" + ft.phys +
+                          "\" WHERE form_id = ?1 ORDER BY idx";
         std::map<std::string, std::string> efit;  // idx -> "magnitude 25, area 0, duration 30"
         if (!ft.sibling.empty()) {
             sql = ReplaceAll(sql, " FROM ", ", idx FROM ");
-            for (const auto& r : Rows("SELECT idx, magnitude, area, duration FROM \"" + ft.sibling + "\" WHERE form_key = ?1 AND plugin_no = ?2", {std::to_string(key), std::to_string(plugin)}))
+            for (const auto& r : Rows("SELECT idx, magnitude, area, duration FROM \"" + ft.sibPhys + "\" WHERE form_id = ?1", {std::to_string(id)}))
                 efit[r[0]] = "magnitude " + Num(atof(r[1].c_str())) + ", area " + r[2] + ", duration " + r[3];
         }
-        for (const auto& e : Rows(sql, {std::to_string(key), std::to_string(plugin)})) {
+        for (const auto& e : Rows(sql, {std::to_string(id)})) {
             if (e[0].empty() || e[0] == "0") continue;
             const int64_t item = _atoi64(e[0].c_str());
             const int64_t cnt = e[1].empty() ? 1 : _atoi64(e[1].c_str());
@@ -3636,7 +3652,7 @@ struct Engine::Impl {
         const std::string fieldWord = Join(std::vector<std::string>(w.begin() + fi, w.begin() + fi + flen), " ");
 
         struct Subject {
-            int64_t key, plugin;
+            int64_t key, id;  // id = forms.id of the winning copy
             std::string type;
         };
         std::vector<Subject> subjects;
@@ -3668,7 +3684,7 @@ struct Engine::Impl {
             if (!r.ok) return false;
             for (const auto& row : r.rows) {
                 const ItemInfo ii = Item(row.first);
-                if (allowed.count(ii.type) && subjects.size() < 12) subjects.push_back({row.first, ii.plugin, ii.type});
+                if (allowed.count(ii.type) && subjects.size() < 12) subjects.push_back({row.first, ii.id, ii.type});
             }
             if (subjects.empty()) return false;
             headSubject = owner;
@@ -3713,7 +3729,7 @@ struct Engine::Impl {
             typeFilter.clear();
             for (const auto& c : codes) Exec("INSERT INTO s_type VALUES(NULL, '" + c + "')");
             FillNoun(noun);
-            std::string sql = "SELECT f.form_key, f.plugin_no, f.type FROM forms f WHERE f.is_winner AND " + typeFilter;
+            std::string sql = "SELECT f.form_key, f.id, f.type FROM forms f WHERE f.is_winner AND " + typeFilter;
             if (!pno.empty()) {
                 bool from = pluginWord == "from" || pluginWord == "by" || pluginWord == "added by";
                 sql += from ? " AND (f.form_key >> 24) = " + pno
@@ -3738,7 +3754,7 @@ struct Engine::Impl {
         for (const auto& sub : subjects) {
             FieldTable ft;
             if (!FieldTableFor(sub.type, code, &ft)) continue;
-            auto agg = RecordItems(ft, sub.key, sub.plugin, level, filter);
+            auto agg = RecordItems(ft, sub.id, level, filter);
             if (agg.empty()) continue;
             ++qualify;
             bool hasDirect = false;
@@ -3849,7 +3865,7 @@ struct Engine::Impl {
 
     struct ColSpec {
         bool ok = false, array = false;
-        std::string type, table, col, kind, flagKind, enumKind, bitName;
+        std::string type, table, col, kind, flagKind, enumKind, bitName;  // table: the physical type table
         int idx = -1;
     };
     std::map<std::string, ColSpec> colSpecCache;
@@ -3872,13 +3888,14 @@ struct Engine::Impl {
         }
         std::string colName = Lower(ReplaceAll(base, ".", "_"));
         if (prefixOk) {
-            std::string table = Scalar("SELECT table_name FROM st_tables WHERE kind = 'type' AND record_type = ?1", {type});
+            auto tr = Rows("SELECT table_name, coalesce(data_table, table_name) FROM st_tables WHERE kind = 'type' AND record_type = ?1", {type});
+            std::string table = tr.empty() ? "" : tr[0][0];
             auto r = table.empty() ? std::vector<std::vector<std::string>>() :
                                      Rows("SELECT kind, coalesce(flag_kind, ''), coalesce(enum_kind, '') FROM st_columns WHERE table_name = ?1 AND column_name = ?2",
                                           {table, colName});
             if (!r.empty() && r[0][0] != "key") {
                 s.ok = true;
-                s.type = type, s.table = table, s.col = colName, s.kind = r[0][0], s.flagKind = r[0][1], s.enumKind = r[0][2];
+                s.type = type, s.table = tr[0][1], s.col = colName, s.kind = r[0][0], s.flagKind = r[0][1], s.enumKind = r[0][2];
                 s.array = s.kind == "json";
                 if (!br.empty()) {
                     if (isdigit(static_cast<unsigned char>(br[0]))) s.idx = atoi(br.c_str());
@@ -4117,8 +4134,8 @@ struct Engine::Impl {
             if (subs.empty()) return false;
             for (const auto& [k, sp] : subs) {
                 const ItemInfo ii = Item(k);
-                auto rows = Rows("SELECT n.\"" + sp.col + "\"" + cavCols(sp) + " FROM \"" + sp.table + "\" n WHERE n.form_key = ?1 AND n.plugin_no = ?2",
-                                 {std::to_string(k), std::to_string(ii.plugin)});
+                auto rows = Rows("SELECT n.\"" + sp.col + "\"" + cavCols(sp) + " FROM \"" + sp.table + "\" n WHERE n.id = ?1",
+                                 {std::to_string(ii.id)});
                 if (rows.empty()) continue;
                 ++subjectsN;
                 const std::vector<std::string> cav(rows[0].begin() + 1, rows[0].end());
@@ -4287,7 +4304,7 @@ struct Engine::Impl {
                     valueText = valuePhrase;
                 }
                 std::string sql = "SELECT f.form_key, " + val + " AS v" + cavCols(sp) + " FROM forms f JOIN \"" + sp.table +
-                                  "\" n ON n.form_key = f.form_key AND n.plugin_no = f.plugin_no WHERE f.is_winner AND " + typeFilter + " AND " + val + " IS NOT NULL" + cond;
+                                  "\" n ON n.id = f.id WHERE f.is_winner AND " + typeFilter + " AND " + val + " IS NOT NULL" + cond;
                 if (!pno.empty()) {
                     bool from = pluginWord == "from" || pluginWord == "by" || pluginWord == "added by";
                     sql += from ? " AND (f.form_key >> 24) = " + pno : " AND EXISTS(SELECT 1 FROM forms x WHERE x.form_key = f.form_key AND x.plugin_no = " + pno + ")";
@@ -4409,8 +4426,8 @@ struct Engine::Impl {
         std::string list, extraCols;
         for (int64_t k : keys) list += (list.empty() ? "" : ",") + std::to_string(k);
         for (const auto& x : ft.extra) extraCols += ", c.\"" + x + "\"";
-        std::string sql = "SELECT f.form_key, c.\"" + ft.entryCol + "\"" + extraCols + " FROM forms f JOIN \"" + ft.table +
-                          "\" c ON c.form_key = f.form_key AND c.plugin_no = f.plugin_no WHERE f.is_winner AND " + typeFilter + " AND c.\"" + ft.entryCol + "\" IN (" + list + ")";
+        std::string sql = "SELECT f.form_key, c.\"" + ft.entryCol + "\"" + extraCols + " FROM forms f JOIN \"" + ft.phys +
+                          "\" c ON c.form_id = f.id WHERE f.is_winner AND " + typeFilter + " AND c.\"" + ft.entryCol + "\" IN (" + list + ")";
         std::string scopeText;
         if (!pno.empty()) {
             bool from = pluginWord == "from" || pluginWord == "by" || pluginWord == "added by";
@@ -4502,10 +4519,10 @@ struct Engine::Impl {
     }
     std::string SpellSchool(int64_t spell) {
         const ItemInfo ii = Item(spell);
-        auto e = Rows("SELECT efid FROM spel_efid WHERE form_key = ?1 AND plugin_no = ?2 ORDER BY idx LIMIT 1", {std::to_string(spell), std::to_string(ii.plugin)});
+        auto e = Rows("SELECT efid FROM t_spel_efid WHERE form_id = ?1 ORDER BY idx LIMIT 1", {std::to_string(ii.id)});
         if (e.empty() || e[0][0].empty()) return "";
         const int64_t mg = _atoi64(e[0][0].c_str());
-        auto m = Rows("SELECT data_magic_skill FROM mgef WHERE form_key = ?1 AND plugin_no = ?2", {std::to_string(mg), std::to_string(Item(mg).plugin)});
+        auto m = Rows("SELECT data_magic_skill FROM t_mgef WHERE id = ?1", {std::to_string(Item(mg).id)});
         return m.empty() || m[0][0].empty() ? "" : SkillNameOfAv(_atoi64(m[0][0].c_str()));
     }
     void FinishRows(Answer* a, const std::string& q, int64_t offset, int64_t page, const std::string& headline) {
@@ -4529,7 +4546,7 @@ struct Engine::Impl {
     }
 
     bool BookQuestion(const std::string& question, int64_t offset, int64_t page, Answer* a) {
-        if (!hasPlugins || Scalar("SELECT 1 FROM st_tables WHERE table_name = 'book'", {}).empty()) return false;
+        if (!hasPlugins || Scalar("SELECT 1 FROM st_tables WHERE data_table = 't_book'", {}).empty()) return false;
         std::string s = Lower(question);
         for (char& c : s)
             if (c == '?' || c == '!' || c == ',' || c == ';' || c == '"' || c == '-') c = ' ';
@@ -4593,7 +4610,7 @@ struct Engine::Impl {
             for (int64_t k : bookKeys) l += (l.empty() ? "" : ",") + std::to_string(k);
             cond = "f.form_key IN (" + l + ") AND (b.data_flags & 5) <> 0";
         }
-        auto rows = Rows("SELECT f.form_key, b.data_flags, b.data_teaches FROM forms f JOIN book b ON b.form_key = f.form_key AND b.plugin_no = f.plugin_no "
+        auto rows = Rows("SELECT f.form_key, b.data_flags, b.data_teaches FROM forms f JOIN t_book b ON b.id = f.id "
                          "WHERE f.is_winner AND f.type = 'BOOK' AND " + cond + " ORDER BY b.data_flags & 1 DESC, b.data_teaches, f.form_key",
                          {});
         if (rows.empty() && !bookKeys.empty()) {
@@ -4677,7 +4694,7 @@ struct Engine::Impl {
             for (int64_t k : FormsNamed(owner, "RACE")) keys.push_back(k);
             if (keys.empty()) return false;
             for (int64_t k : keys) {
-                auto r = Rows("SELECT data_skill_boosts FROM race WHERE form_key = ?1 AND plugin_no = ?2", {std::to_string(k), std::to_string(Item(k).plugin)});
+                auto r = Rows("SELECT data_skill_boosts FROM t_race WHERE id = ?1", {std::to_string(Item(k).id)});
                 if (r.empty()) continue;
                 Value v;
                 std::string err;
@@ -4692,8 +4709,7 @@ struct Engine::Impl {
             head = "Skill bonuses of " + (keys.size() == 1 ? Label(keys[0]) : owner);
         } else {
             std::string cond = hasSkill ? " AND json_extract(j.value, '$.skill') = " + std::to_string(sIdx + 6) : " AND json_extract(j.value, '$.skill') BETWEEN 6 AND 23";
-            auto rows = Rows("SELECT f.form_key, json_extract(j.value, '$.skill'), json_extract(j.value, '$.boost') FROM forms f JOIN race r ON r.form_key = f.form_key "
-                             "AND r.plugin_no = f.plugin_no, json_each(r.data_skill_boosts) j WHERE f.is_winner AND f.type = 'RACE' AND json_extract(j.value, '$.boost') <> 0" + cond +
+            auto rows = Rows("SELECT f.form_key, json_extract(j.value, '$.skill'), json_extract(j.value, '$.boost') FROM forms f JOIN t_race r ON r.id = f.id, json_each(r.data_skill_boosts) j WHERE f.is_winner AND f.type = 'RACE' AND json_extract(j.value, '$.boost') <> 0" + cond +
                              " ORDER BY json_extract(j.value, '$.boost') DESC, f.form_key", {});
             for (const auto& r : rows) {
                 const int64_t bo = _atoi64(r[2].c_str());
@@ -4756,11 +4772,11 @@ struct Engine::Impl {
             return perkCache[pk] = tier;
         };
         auto rows = Rows("SELECT f.form_key, s.spit_half_cost_perk, s.spit_spell_type, e.idx, t.magnitude, t.duration, m.data_base_cost, m.data_min_skill_level, m.data_magic_skill "
-                         "FROM forms f JOIN spel s ON s.form_key = f.form_key AND s.plugin_no = f.plugin_no "
-                         "LEFT JOIN spel_efid e ON e.form_key = f.form_key AND e.plugin_no = f.plugin_no "
-                         "LEFT JOIN spel_efit t ON t.form_key = e.form_key AND t.plugin_no = e.plugin_no AND t.idx = e.idx "
+                         "FROM forms f JOIN t_spel s ON s.id = f.id "
+                         "LEFT JOIN t_spel_efid e ON e.form_id = f.id "
+                         "LEFT JOIN t_spel_efit t ON t.form_id = e.form_id AND t.idx = e.idx "
                          "LEFT JOIN forms mf ON mf.form_key = e.efid AND mf.is_winner "
-                         "LEFT JOIN mgef m ON m.form_key = mf.form_key AND m.plugin_no = mf.plugin_no "
+                         "LEFT JOIN t_mgef m ON m.id = mf.id "
                          "WHERE f.is_winner AND f.type = 'SPEL' ORDER BY f.form_key, e.idx",
                          {});
         int64_t cur = -1;
@@ -4832,7 +4848,7 @@ struct Engine::Impl {
     }
 
     bool SpellTierQuestion(const std::string& question, int64_t offset, int64_t page, Answer* a) {
-        if (!hasPlugins || Scalar("SELECT 1 FROM st_tables WHERE table_name = 'spel_efid'", {}).empty()) return false;
+        if (!hasPlugins || Scalar("SELECT 1 FROM st_tables WHERE data_table = 't_spel_efid'", {}).empty()) return false;
         std::string s = Lower(question);
         for (char& c : s)
             if (c == '?' || c == '!' || c == ',' || c == ';' || c == '"' || c == '-') c = ' ';
@@ -4910,7 +4926,7 @@ struct Engine::Impl {
             for (const auto& t : spellTiers) bySpell[t.key] = &t;
             a->table.columns = {"book", "teaches", "tier", "school"};
             a->table.numeric = {false, false, false, false};
-            for (const auto& r : Rows("SELECT f.form_key, b.data_teaches FROM forms f JOIN book b ON b.form_key = f.form_key AND b.plugin_no = f.plugin_no "
+            for (const auto& r : Rows("SELECT f.form_key, b.data_teaches FROM forms f JOIN t_book b ON b.id = f.id "
                                       "WHERE f.is_winner AND f.type = 'BOOK' AND (b.data_flags & 4) <> 0 ORDER BY f.form_key", {})) {
                 auto it = bySpell.find(_atoi64(r[1].c_str()));
                 if (it == bySpell.end() || it->second->tier != tierWord || !schoolOk(*it->second)) continue;
@@ -4950,7 +4966,7 @@ struct Engine::Impl {
     void BuildPlaces() {
         if (placesBuilt) return;
         placesBuilt = true;
-        for (const auto& r : Rows("SELECT f.form_key, coalesce(f.edid, ''), coalesce(l.pnam, 0) FROM forms f JOIN lctn l ON l.form_key = f.form_key AND l.plugin_no = f.plugin_no "
+        for (const auto& r : Rows("SELECT f.form_key, coalesce(f.edid, ''), coalesce(l.pnam, 0) FROM forms f JOIN t_lctn l ON l.id = f.id "
                                   "WHERE f.is_winner AND f.type = 'LCTN'", {}))
             placeMap[_atoi64(r[0].c_str())] = {r[1], _atoi64(r[2].c_str())};
     }
@@ -5006,7 +5022,7 @@ struct Engine::Impl {
         for (int64_t k : tree) list += (list.empty() ? "" : ",") + std::to_string(k);
         std::vector<PlaceCell> cells;
         std::set<int64_t> seen;
-        for (const auto& r : Rows("SELECT f.form_key, c.data_flags, c.xlcn FROM forms f JOIN cell c ON c.form_key = f.form_key AND c.plugin_no = f.plugin_no "
+        for (const auto& r : Rows("SELECT f.form_key, c.data_flags, c.xlcn FROM forms f JOIN t_cell c ON c.id = f.id "
                                   "WHERE f.is_winner AND f.type = 'CELL' AND c.xlcn IN (" + list + ") ORDER BY f.form_key", {})) {
             cells.push_back({_atoi64(r[0].c_str()), (_atoi64(r[1].c_str()) & 1) != 0, _atoi64(r[2].c_str()), 0});
             seen.insert(cells.back().key);
@@ -5017,13 +5033,13 @@ struct Engine::Impl {
         for (const auto& c : cells) queue.push_back(c.key);
         for (size_t qi = 0; qi < queue.size() && queue.size() < 5000; ++qi) {
             const int64_t from = queue[qi];
-            for (const auto& d : Rows("SELECT dd.parent_key FROM forms f JOIN refr r ON r.form_key = f.form_key AND r.plugin_no = f.plugin_no "
+            for (const auto& d : Rows("SELECT dd.parent_key FROM forms f JOIN t_refr r ON r.id = f.id "
                                       "JOIN forms b ON b.form_key = r.name AND b.is_winner AND b.type = 'DOOR' JOIN forms dd ON dd.form_key = r.xtel_door AND dd.is_winner "
                                       "WHERE f.parent_key = ?1 AND f.is_winner AND f.type = 'REFR' AND r.xtel_door IS NOT NULL", {std::to_string(from)})) {
                 if (d[0].empty()) continue;
                 const int64_t to = _atoi64(d[0].c_str());
                 if (seen.count(to)) continue;
-                auto cr = Rows("SELECT data_flags, xlcn FROM cell WHERE form_key = ?1 AND plugin_no = ?2", {std::to_string(to), std::to_string(Item(to).plugin)});
+                auto cr = Rows("SELECT data_flags, xlcn FROM t_cell WHERE id = ?1", {std::to_string(Item(to).id)});
                 if (cr.empty()) continue;
                 const bool inter = (_atoi64(cr[0][0].c_str()) & 1) != 0;
                 const int64_t xl = cr[0][1].empty() ? 0 : _atoi64(cr[0][1].c_str());
@@ -5039,7 +5055,7 @@ struct Engine::Impl {
     }
 
     bool PlaceQuestion(const std::string& question, int64_t offset, int64_t page, Answer* a) {
-        if (!hasPlugins || Scalar("SELECT 1 FROM st_tables WHERE table_name = 'lctn'", {}).empty()) return false;
+        if (!hasPlugins || Scalar("SELECT 1 FROM st_tables WHERE data_table = 't_lctn'", {}).empty()) return false;
         std::string s = Lower(question);
         for (char& c : s)
             if (c == '?' || c == '!' || c == ',' || c == ';' || c == '"') c = ' ';
@@ -5070,14 +5086,14 @@ struct Engine::Impl {
             a->table.numeric = {false, false, false, false};
             for (int64_t k : keys) {
                 if (a->table.rows.size() >= 20) break;
-                auto r = Rows("SELECT xlcn FROM cell WHERE form_key = ?1 AND plugin_no = ?2", {std::to_string(k), std::to_string(Item(k).plugin)});
+                auto r = Rows("SELECT xlcn FROM t_cell WHERE id = ?1", {std::to_string(Item(k).id)});
                 int64_t loc = r.empty() || r[0][0].empty() ? 0 : _atoi64(r[0][0].c_str());
                 std::string via;
                 if (!loc) {  // a load door back to a cell that has one: the partner door's cell
-                    for (const auto& d : Rows("SELECT sp.parent_key FROM forms d JOIN refr r ON r.form_key = d.form_key AND r.plugin_no = d.plugin_no JOIN forms sp ON sp.form_key = r.xtel_door AND sp.is_winner "
+                    for (const auto& d : Rows("SELECT sp.parent_key FROM forms d JOIN t_refr r ON r.id = d.id JOIN forms sp ON sp.form_key = r.xtel_door AND sp.is_winner "
                                               "WHERE d.parent_key = ?1 AND d.is_winner AND d.type = 'REFR' AND r.xtel_door IS NOT NULL LIMIT 20", {std::to_string(k)})) {
                         const int64_t src = _atoi64(d[0].c_str());
-                        auto sr = Rows("SELECT xlcn FROM cell WHERE form_key = ?1 AND plugin_no = ?2", {std::to_string(src), std::to_string(Item(src).plugin)});
+                        auto sr = Rows("SELECT xlcn FROM t_cell WHERE id = ?1", {std::to_string(Item(src).id)});
                         if (!sr.empty() && !sr[0][0].empty() && _atoi64(sr[0][0].c_str())) {
                             loc = _atoi64(sr[0][0].c_str());
                             via = "load door from " + Label(src);
@@ -5172,14 +5188,14 @@ struct Engine::Impl {
         if (astpBuilt) return;
         astpBuilt = true;
         for (const auto& r : Rows("SELECT f.form_key, coalesce(a.edid, ''), coalesce(a.mprt, ''), coalesce(a.fprt, ''), coalesce(a.mcht, ''), coalesce(a.fcht, ''), coalesce(a.data_flags, 0) "
-                                  "FROM forms f JOIN astp a ON a.form_key = f.form_key AND a.plugin_no = f.plugin_no WHERE f.is_winner AND f.type = 'ASTP'", {}))
+                                  "FROM forms f JOIN t_astp a ON a.id = f.id WHERE f.is_winner AND f.type = 'ASTP'", {}))
             astpMap[_atoi64(r[0].c_str())] = {r[1], r[2], r[3], r[4], r[5], (_atoi64(r[6].c_str()) & 1) != 0};
     }
     std::map<int64_t, int> femaleCache;
     bool IsFemale(int64_t npc) {
         auto it = femaleCache.find(npc);
         if (it != femaleCache.end()) return it->second != 0;
-        auto r = Rows("SELECT acbs_flags FROM \"" + npcTable + "\" WHERE form_key = ?1 AND plugin_no = ?2", {std::to_string(npc), std::to_string(Item(npc).plugin)});
+        auto r = Rows("SELECT acbs_flags FROM \"" + npcTable + "\" WHERE id = ?1", {std::to_string(Item(npc).id)});
         const bool f = !r.empty() && (_atoi64(r[0][0].c_str()) & 1);
         femaleCache[npc] = f ? 1 : 0;
         return f;
@@ -5197,7 +5213,7 @@ struct Engine::Impl {
     };
 
     bool RelationQuestion(const std::string& question, int64_t offset, int64_t page, Answer* a) {
-        if (!hasPlugins || Scalar("SELECT 1 FROM st_tables WHERE table_name = 'rela'", {}).empty()) return false;
+        if (!hasPlugins || Scalar("SELECT 1 FROM st_tables WHERE data_table = 't_rela'", {}).empty()) return false;
         std::string s = Lower(question);
         for (char& c : s)
             if (c == '?' || c == '!' || c == ',' || c == ';' || c == '"') c = ' ';
@@ -5267,8 +5283,8 @@ struct Engine::Impl {
         }
         // ---- the relationships
         std::vector<RelaRow> rows;
-        std::string sql = "SELECT r.data_parent, r.data_child, coalesce(r.data_association_type, 0), coalesce(r.data_rank, -1), coalesce(r.data_secret, 0) FROM forms f JOIN rela r ON r.form_key = f.form_key "
-                          "AND r.plugin_no = f.plugin_no WHERE f.is_winner AND f.type = 'RELA'";
+        std::string sql = "SELECT r.data_parent, r.data_child, coalesce(r.data_association_type, 0), coalesce(r.data_rank, -1), coalesce(r.data_secret, 0) FROM forms f JOIN t_rela r ON r.id = f.id "
+                          "WHERE f.is_winner AND f.type = 'RELA'";
         if (rel.kind == "secret") sql += " AND r.data_secret = 1";
         for (const auto& r : Rows(sql, {})) rows.push_back({_atoi64(r[0].c_str()), _atoi64(r[1].c_str()), _atoi64(r[2].c_str()), atoi(r[3].c_str()), r[4] == "1"});
         a->table = Table{};
@@ -5323,7 +5339,7 @@ struct Engine::Impl {
 
     // potential spouse / follower / bandit: members of a faction, with optional sex, place and plugin
     bool FactionShortcutQuestion(const std::string& question, int64_t offset, int64_t page, Answer* a) {
-        if (!hasPlugins || Scalar("SELECT 1 FROM st_tables WHERE table_name = 'npc__snam'", {}).empty()) return false;
+        if (!hasPlugins || Scalar("SELECT 1 FROM st_tables WHERE data_table = 't_npc__snam'", {}).empty()) return false;
         std::string s = Lower(question);
         for (char& c : s)
             if (c == '?' || c == '!' || c == ',' || c == ';' || c == '"') c = ' ';
@@ -5412,8 +5428,8 @@ struct Engine::Impl {
         }
         std::string flist;
         for (int64_t k : fkeys) flist += (flist.empty() ? "" : ",") + std::to_string(k);
-        std::string sql = "SELECT DISTINCT f.form_key, n.tplt, n.acbs_flags FROM forms f JOIN \"" + npcTable + "\" n ON n.form_key = f.form_key AND n.plugin_no = f.plugin_no "
-                          "JOIN npc__snam c ON c.form_key = f.form_key AND c.plugin_no = f.plugin_no WHERE f.is_winner AND f.type = 'NPC_' AND c.faction IN (" + flist + ")";
+        std::string sql = "SELECT DISTINCT f.form_key, n.tplt, n.acbs_flags FROM forms f JOIN \"" + npcTable + "\" n ON n.id = f.id "
+                          "JOIN t_npc__snam c ON c.form_id = f.id WHERE f.is_winner AND f.type = 'NPC_' AND c.faction IN (" + flist + ")";
         if (!sex.empty()) sql += std::string(" AND (n.acbs_flags & 1) = ") + (atoi(sex.c_str()) ? "1" : "0");
         std::string scopeText;
         if (!pno.empty()) {
@@ -5427,7 +5443,7 @@ struct Engine::Impl {
             std::string cl;
             for (int64_t c : placeCellSet) cl += (cl.empty() ? "" : ",") + std::to_string(c);
             if (!cl.empty())
-                for (const auto& r : Rows("SELECT DISTINCT r.name FROM forms f JOIN achr r ON r.form_key = f.form_key AND r.plugin_no = f.plugin_no WHERE f.is_winner AND f.type = 'ACHR' AND f.parent_key IN (" + cl + ")", {}))
+                for (const auto& r : Rows("SELECT DISTINCT r.name FROM forms f JOIN t_achr r ON r.id = f.id WHERE f.is_winner AND f.type = 'ACHR' AND f.parent_key IN (" + cl + ")", {}))
                     placed.insert(_atoi64(r[0].c_str()));
         }
         a->table = Table{};
@@ -5472,11 +5488,11 @@ struct Engine::Impl {
         std::string cl;
         for (int64_t c : cells) cl += (cl.empty() ? "" : ",") + std::to_string(c);
         for (const auto& r : Rows("SELECT f.form_key, f.parent_key, b.form_key, coalesce(b.edid, ''), coalesce(r.xown, 0), r.xrnk, coalesce(c.xown, 0), c.xrnk "
-                                  "FROM forms f JOIN refr r ON r.form_key = f.form_key AND r.plugin_no = f.plugin_no "
+                                  "FROM forms f JOIN t_refr r ON r.id = f.id "
                                   "JOIN forms b ON b.form_key = r.name AND b.is_winner AND b.type = 'FURN' "
-                                  "JOIN furn u ON u.form_key = b.form_key AND u.plugin_no = b.plugin_no AND (u.mnam_active_markers & 2147483648) <> 0 "
+                                  "JOIN t_furn u ON u.id = b.id AND (u.mnam_active_markers & 2147483648) <> 0 "
                                   "JOIN forms cf ON cf.form_key = f.parent_key AND cf.is_winner AND cf.type = 'CELL' "
-                                  "JOIN cell c ON c.form_key = cf.form_key AND c.plugin_no = cf.plugin_no "
+                                  "JOIN t_cell c ON c.id = cf.id "
                                   "WHERE f.parent_key IN (" + cl + ") AND f.is_winner AND f.type = 'REFR' ORDER BY f.parent_key, f.form_key", {})) {
             Bed b;
             b.ref = _atoi64(r[0].c_str());
@@ -5498,7 +5514,7 @@ struct Engine::Impl {
         auto it = factionMemberCache.find(key);
         if (it != factionMemberCache.end()) return it->second;
         std::vector<int64_t> v;
-        std::string sql = "SELECT DISTINCT f.form_key FROM forms f JOIN npc__snam s ON s.form_key = f.form_key AND s.plugin_no = f.plugin_no "
+        std::string sql = "SELECT DISTINCT f.form_key FROM forms f JOIN t_npc__snam s ON s.form_id = f.id "
                           "WHERE f.is_winner AND f.type = 'NPC_' AND s.faction = ?1";
         if (hasRank) sql += " AND s.rank >= " + std::to_string(minRank);
         for (const auto& r : Rows(sql + " ORDER BY f.form_key", {std::to_string(faction)})) v.push_back(_atoi64(r[0].c_str()));
@@ -5542,7 +5558,7 @@ struct Engine::Impl {
         if (cells.empty()) return out;
         std::string cl;
         for (int64_t c : cells) cl += (cl.empty() ? "" : ",") + std::to_string(c);
-        for (const auto& r : Rows("SELECT DISTINCT r.name FROM forms f JOIN achr r ON r.form_key = f.form_key AND r.plugin_no = f.plugin_no WHERE f.is_winner AND f.type = 'ACHR' AND f.parent_key IN (" + cl + ")", {}))
+        for (const auto& r : Rows("SELECT DISTINCT r.name FROM forms f JOIN t_achr r ON r.id = f.id WHERE f.is_winner AND f.type = 'ACHR' AND f.parent_key IN (" + cl + ")", {}))
             if (!r[0].empty()) out.insert(_atoi64(r[0].c_str()));
         return out;
     }
@@ -5578,14 +5594,14 @@ struct Engine::Impl {
             if (!npc) return false;
             // her beds: owned by her, or by a faction she belongs to (rank high enough); beds of a cell she owns
             std::vector<std::pair<int64_t, int64_t>> factions;  // faction, rank
-            for (const auto& f : Rows("SELECT faction, rank FROM npc__snam WHERE form_key = ?1 AND plugin_no = ?2", {std::to_string(npc), std::to_string(Item(npc).plugin)}))
+            for (const auto& f : Rows("SELECT faction, rank FROM t_npc__snam WHERE form_id = ?1", {std::to_string(Item(npc).id)}))
                 factions.push_back({_atoi64(f[0].c_str()), f[1].empty() ? 0 : _atoi64(f[1].c_str())});
             std::string owners = std::to_string(npc);
             for (const auto& [f, rk] : factions) owners += "," + std::to_string(f);
             std::set<int64_t> cells;
-            for (const auto& c : Rows("SELECT DISTINCT f.parent_key, r.xown, r.xrnk FROM forms f JOIN refr r ON r.form_key = f.form_key AND r.plugin_no = f.plugin_no "
+            for (const auto& c : Rows("SELECT DISTINCT f.parent_key, r.xown, r.xrnk FROM forms f JOIN t_refr r ON r.id = f.id "
                                       "JOIN forms b ON b.form_key = r.name AND b.is_winner AND b.type = 'FURN' "
-                                      "JOIN furn u ON u.form_key = b.form_key AND u.plugin_no = b.plugin_no AND (u.mnam_active_markers & 2147483648) <> 0 "
+                                      "JOIN t_furn u ON u.id = b.id AND (u.mnam_active_markers & 2147483648) <> 0 "
                                       "WHERE f.is_winner AND f.type = 'REFR' AND r.xown IN (" + owners + ")", {})) {
                 const int64_t own = _atoi64(c[1].c_str());
                 bool mine = own == npc;
@@ -5593,11 +5609,11 @@ struct Engine::Impl {
                     if (own == f && (c[2].empty() || rk >= _atoi64(c[2].c_str()))) mine = true;
                 if (mine) cells.insert(_atoi64(c[0].c_str()));
             }
-            for (const auto& c : Rows("SELECT f.form_key FROM forms f JOIN cell c ON c.form_key = f.form_key AND c.plugin_no = f.plugin_no WHERE f.is_winner AND f.type = 'CELL' AND c.xown IN (" + owners + ")", {}))
+            for (const auto& c : Rows("SELECT f.form_key FROM forms f JOIN t_cell c ON c.id = f.id WHERE f.is_winner AND f.type = 'CELL' AND c.xown IN (" + owners + ")", {}))
                 cells.insert(_atoi64(c[0].c_str()));
             // a faction's beds are many (every inn of the innkeepers): keep the cells where this NPC is placed, when there are any
             std::set<int64_t> placedCells;
-            for (const auto& c : Rows("SELECT DISTINCT f.parent_key FROM forms f JOIN achr r ON r.form_key = f.form_key AND r.plugin_no = f.plugin_no WHERE f.is_winner AND f.type = 'ACHR' AND r.name = ?1", {std::to_string(npc)}))
+            for (const auto& c : Rows("SELECT DISTINCT f.parent_key FROM forms f JOIN t_achr r ON r.id = f.id WHERE f.is_winner AND f.type = 'ACHR' AND r.name = ?1", {std::to_string(npc)}))
                 if (!c[0].empty()) placedCells.insert(_atoi64(c[0].c_str()));
             std::set<int64_t> both;
             for (int64_t c : cells)
@@ -5672,7 +5688,7 @@ struct Engine::Impl {
         return false;
     }
     bool FormListQuestion(const std::string& question, int64_t offset, int64_t page, Answer* a) {
-        if (!hasPlugins || Scalar("SELECT 1 FROM st_tables WHERE table_name = 'flst_lnam'", {}).empty()) return false;
+        if (!hasPlugins || Scalar("SELECT 1 FROM st_tables WHERE data_table = 't_flst_lnam'", {}).empty()) return false;
         std::string s = Lower(question);
         for (char& c : s)
             if (c == '?' || c == '!' || c == ',' || c == ';' || c == '"') c = ' ';
@@ -5696,7 +5712,7 @@ struct Engine::Impl {
         a->table.columns = {"#", "entry", "type"};
         a->table.numeric = {true, false, false};
         int64_t nForms = 0, nNested = 0, idx = 0;
-        for (const auto& r : Rows("SELECT lnam FROM flst_lnam WHERE form_key = ?1 AND plugin_no = ?2 ORDER BY idx", {std::to_string(list), std::to_string(Item(list).plugin)})) {
+        for (const auto& r : Rows("SELECT lnam FROM t_flst_lnam WHERE form_id = ?1 ORDER BY idx", {std::to_string(Item(list).id)})) {
             if (r[0].empty() || r[0] == "0") continue;
             const int64_t e = _atoi64(r[0].c_str());
             const std::string t = Item(e).type;
