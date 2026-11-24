@@ -301,6 +301,8 @@ int SyncDb(const SyncOptions& opt, std::string* error, SyncResult* result) {
         if (version != std::to_string(kSchemaVersion))
             why = "the database has schema " + (version.empty() ? std::string("?") : version) + ", this skqe writes " +
                   std::to_string(kSchemaVersion);
+        if (why.empty() && version == "19" && MetaValue(db, "child_tables") != "without_rowid")  // 19 once had layout variants
+            why = "the database has an older schema 19 table layout (child_tables = " + MetaValue(db, "child_tables") + ")";
         const int64_t dml = QueryInt(db, "SELECT dml_version FROM skqe_version");
         if (why.empty() && dml != kDmlVersion)
             why = "the database has dml " + std::to_string(dml) + ", this skqe writes " + std::to_string(kDmlVersion);

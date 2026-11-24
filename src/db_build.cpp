@@ -1203,6 +1203,7 @@ struct ExtraContext {
     // build-db: the early database (UTF-8 path) holds form_names and fts_names_tri as this build would make them
     // (same forms, same names); empty when it may not be reused. fts_names copies them instead of recomputing.
     std::string earlyDb;
+    bool earlyAttached = false;  // CopyEarlyNames attached it as 'early'; detach after the transaction ends
 };
 
 const char kSyncDec[] = " AND plugin_no IN (SELECT plugin_no FROM temp.sync_dec)";
@@ -1230,24 +1231,30 @@ bool CopyEarlyNames(ExtraContext& c) {
     std::string ignored;
     std::string path;
     for (char ch : c.earlyDb) path += ch == '\'' ? std::string("''") : std::string(1, ch);
-    if (!db.Exec("SAVEPOINT early_names;", &ignored)) return false;
-    bool ok = db.Exec("ATTACH DATABASE '" + path + "' AS early;", &ignored);
-    if (ok) {
-        ok = db.Exec("INSERT INTO form_names(id, form_key, plugin_no, edid, name) "
-                     "SELECT id, form_key, plugin_no, edid, name FROM early.form_names ORDER BY id;"
-                     "INSERT OR REPLACE INTO fts_names_tri_data SELECT * FROM early.fts_names_tri_data;"
-                     "INSERT OR REPLACE INTO fts_names_tri_idx SELECT * FROM early.fts_names_tri_idx;"
-                     "INSERT OR REPLACE INTO fts_names_tri_docsize SELECT * FROM early.fts_names_tri_docsize;"
-                     "INSERT OR REPLACE INTO fts_names_tri_config SELECT * FROM early.fts_names_tri_config;",
-                     &ignored);
-        db.Exec("DETACH DATABASE early;", &ignored);  // before the file is replaced at the end
+    // The early file stays attached until the build's transaction is over (DETACH fails while this transaction
+    // has read it); BuildDb detaches it right after COMMIT (c.earlyAttached). No savepoint: under journal_mode=OFF
+    // a rollback is not reliable, so a failed copy is repaired by the caller's from-scratch path instead
+    // (DELETE FROM form_names here, and its 'rebuild' of both indexes).
+    if (!db.Exec("ATTACH DATABASE '" + path + "' AS early;", &ignored)) return false;
+    c.earlyAttached = true;
+    // The early database comes from a third read of the files and can lack a plugin the full pass decoded: reuse
+    // its names only when it holds exactly as many forms.
+    int64_t early = -1, full = -2;
+    for (int i = 0; i < 2; ++i) {
+        Stmt q{db.Prepare(i == 0 ? "SELECT count(*) FROM early.forms" : "SELECT count(*) FROM main.forms", &ignored)};
+        if (!q.st || sqlite3_step(q.st) != SQLITE_ROW) return false;
+        (i == 0 ? early : full) = sqlite3_column_int64(q.st, 0);
     }
-    if (!ok) {
-        db.Exec("ROLLBACK TO early_names;", &ignored);
-        db.Exec("RELEASE early_names;", &ignored);
-        return false;
-    }
-    return db.Exec("RELEASE early_names;", &ignored);
+    if (early != full) return false;
+    const bool ok = db.Exec("INSERT INTO form_names(id, form_key, plugin_no, edid, name) "
+                            "SELECT id, form_key, plugin_no, edid, name FROM early.form_names ORDER BY id;"
+                            "INSERT OR REPLACE INTO fts_names_tri_data SELECT * FROM early.fts_names_tri_data;"
+                            "INSERT OR REPLACE INTO fts_names_tri_idx SELECT * FROM early.fts_names_tri_idx;"
+                            "INSERT OR REPLACE INTO fts_names_tri_docsize SELECT * FROM early.fts_names_tri_docsize;"
+                            "INSERT OR REPLACE INTO fts_names_tri_config SELECT * FROM early.fts_names_tri_config;",
+                            &ignored);
+    if (!ok) db.Exec("DELETE FROM form_names;", &ignored);  // partial copy: the caller rebuilds everything
+    return ok;
 }
 
 // Fills form_names and both indexes from forms and the type tables' FULL.
@@ -3118,7 +3125,14 @@ int BuildDb(const BuildOptions& opt, std::string* error) {
         for (const auto& m : modules) mod.Text(1, m).Text(2, NowIso()).Run();
         for (const auto& e : extras) mod.Text(1, e).Text(2, NowIso()).Run();
         if (rebuild) mod.Text(1, "rebuild").Text(2, NowIso()).Run();
-        if (!db.Exec("COMMIT; ANALYZE;", error)) return 1;
+        if (!db.Exec("COMMIT; ANALYZE main;", error)) return 1;  // main only: never touch the attached early file
+        if (ctx.earlyAttached) {
+            std::string detachError;
+            if (!db.Exec("DETACH DATABASE early;", &detachError)) {
+                *error = "cannot detach the early database: " + detachError;
+                return 1;
+            }
+        }
         say("committed");
     }
     if (earlyGuard.out) {
@@ -3188,6 +3202,36 @@ std::vector<std::string> LoadOrder(const BuildOptions& opt, const std::vector<st
 
 // skqe db drop: removes extras (an index, a fact table's rows) so they can be
 // rebuilt later with db add; skqe_modules and modules_not_built follow.
+// db add / db drop: a database they may change. An early (or superseded) database belongs to the build still writing
+// it, a failed one is not complete, and a schema-19 database written while 19 had layout variants (child tables as
+// rowid tables, a three-column t_form_refs) lacks what their SQL needs. Same wording as db sync's.
+bool CheckEditable(Db& db, const std::wstring& path, std::string* error) {
+    auto meta = [&](const char* key) {
+        std::string v, e;
+        Stmt q{db.Prepare("SELECT value FROM skqe_meta WHERE key=?", &e)};
+        if (!q.st) return v;
+        q.Text(1, key);
+        if (sqlite3_step(q.st) == SQLITE_ROW && sqlite3_column_text(q.st, 0)) v = reinterpret_cast<const char*>(sqlite3_column_text(q.st, 0));
+        return v;
+    };
+    const std::string state = meta("build_state");
+    if (state == "early" || state == "superseded") {
+        *error = Utf8(path) + " is still being built (an early database); change it when that build-db finishes";
+        return false;
+    }
+    if (state == "failed") {
+        *error = Utf8(path) + ": its build did not finish: rebuild it with build-db";
+        return false;
+    }
+    const std::string layout = meta("child_tables");
+    if (meta("schema_version") == "19" && layout != "without_rowid") {
+        *error = "the database has an older schema 19 table layout (child_tables = " + (layout.empty() ? std::string("?") : layout) +
+                 "): rebuild it with build-db";
+        return false;
+    }
+    return true;
+}
+
 int DropExtras(const AddOptions& opt, std::string* error) {
     Db db;
     if (GetFileAttributesW(opt.db.c_str()) == INVALID_FILE_ATTRIBUTES) {
@@ -3210,6 +3254,7 @@ int DropExtras(const AddOptions& opt, std::string* error) {
             return 1;
         }
     }
+    if (!CheckEditable(db, opt.db, error)) return 1;
     PatternCatalog catalog;
     if (!LoadCatalog(opt.patterns, &catalog, error)) return 2;
     Schema schema;
@@ -3302,6 +3347,7 @@ int AddModules(const AddOptions& opt, std::string* error) {
                  ", this skqe writes " + std::to_string(kSchemaVersion) + ": rebuild it with build-db";
         return 1;
     }
+    if (!CheckEditable(db, opt.db, error)) return 1;
 
     PatternCatalog catalog;
     if (!LoadCatalog(opt.patterns, &catalog, error)) return 2;
