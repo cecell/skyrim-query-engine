@@ -139,8 +139,8 @@ const std::vector<SettingInfo>& KnownSettings() {
         {"build.load_order", "default --load-order of build-db and build-assets (a plugins.txt)"},
         {"build.threads", "default --threads of build-db and build-assets (a number)"},
         {"build.staging", "default --staging of build-assets (a staging root, or auto)"},
-        {"build.mo2", "default --mo2 of build-assets (an MO2 instance folder)"},
-        {"build.profile", "default --profile of build-assets (an MO2 profile name)"},
+        {"build.mo2", "default --mo2 of build-db and build-assets (an MO2 instance folder)"},
+        {"build.profile", "default --profile of build-db and build-assets (an MO2 profile name)"},
         {"build.manager", "default --manager of build-assets (vortex or mo2)"},
     };
     return k;

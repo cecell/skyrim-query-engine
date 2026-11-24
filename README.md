@@ -100,7 +100,8 @@ With `--mo2` it builds what the game sees when Mod Organizer 2 starts it,
 without MO2 running: each plugin is read from the highest of Overwrite, the
 profile's enabled mods (`modlist.txt`, the first line wins) and the real Data
 folder, and the load order is the profile's `plugins.txt`. `skqe_meta.data_source`
-records it. `build-assets --mo2` does the same for every asset file.
+records it, and `mo2_instance` / `mo2_profile` let `db sync` and `db watch` resolve the
+same virtual Data again. `build-assets --mo2` does the same for every asset file.
 
 Plugins are decoded in parallel and one thread writes. The Bethesda plugins
 build in about 20 seconds (640 MB); a 4,883-plugin load order (5.6 million
@@ -357,8 +358,8 @@ line always beats a key; a key beats the built-in default.
 | `build.data` | `--data` of `build-db` and `build-assets` |
 | `build.load_order` | `--load-order` of both (`--plugins` on the command line leaves it unused) |
 | `build.threads` | `--threads` of both |
-| `build.staging`, `build.mo2` | `--staging`, `--mo2` of `build-assets` (unused when either flag is on the command line) |
-| `build.profile`, `build.manager` | `--profile`, `--manager` of `build-assets` |
+| `build.mo2`, `build.profile` | `--mo2`, `--profile` of both. `build-db` leaves them unused when `--mo2`, `--profile`, `--load-order` or `--plugins` is on the command line, `build-assets` when `--staging` or `--mo2` is; with `--mo2` on the command line the profile's `plugins.txt` beats `build.load_order` in both |
+| `build.staging`, `build.manager` | `--staging`, `--manager` of `build-assets` |
 | `watch.mode` | `db watch`: `auto` or `ask` |
 
 ## `skqe bash-tags`: Wrye Bash tags as a CSV

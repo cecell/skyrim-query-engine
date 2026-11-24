@@ -416,8 +416,12 @@ KEYS
   build.load_order  --load-order of build-db and build-assets.
   build.threads     --threads of build-db and build-assets.
   build.staging     --staging of build-assets.
-  build.mo2         --mo2 of build-assets.
-  build.profile     --profile of build-assets.
+  build.mo2         --mo2 of build-db and build-assets (build-db: not used when
+                    --mo2, --profile, --load-order or --plugins is on the
+                    command line; build-assets: not used when --staging or
+                    --mo2 is).
+  build.profile     --profile of build-db and build-assets (needs build.mo2
+                    for build-db).
   build.manager     --manager of build-assets (vortex or mo2).
   watch.mode        db watch: auto or ask.
 
@@ -878,6 +882,8 @@ OPTIONS
                            given. <instance> is the folder with
                            ModOrganizer.ini. A plugin's strings are read next
                            to its own file (its mod's Strings\ or BSA).
+                           Default: the build.mo2 and build.profile settings,
+                           unless --load-order or --plugins is given.
   --language <name>        strings language (default english).
   --with m1,m2             build optional modules too (see MODULES). rebuild adds
                            what skqeedit rebuild needs to write each plugin back
@@ -1127,8 +1133,10 @@ one, so after a sync plugin_no order is not load order (plugins.load_order
 is). An asset database (build-assets) is synced as skqe assets sync does it.
 
 Default inputs are what the database recorded at build time (skqe_meta:
-data_dir, load_order_source); --load-order or --plugins gives another load
-order, and the database then records that one.
+data_dir, load_order_source, plugins_list, and for a database built with --mo2
+the instance and profile: mo2_instance, mo2_profile, so plugins in MO2 mod
+folders stay; a vanished instance is an error); --load-order or --plugins
+gives another load order, and the database then records that one.
 
 What it looks at: every plugin's size and write time, and for localized
 plugins their strings files (loose or in a BSA). A plugin whose write time
@@ -1832,9 +1840,17 @@ int BuildDbCommand(int argc, wchar_t** argv) {
         }
     }
     // A flag on the command line beats the build.* settings.
+    const bool mo2OnCommandLine = !mo2.empty() || !profile.empty();
+    const bool orderOnCommandLine = !opt.loadOrderFile.empty() || !opt.plugins.empty();
     if (opt.data.empty()) opt.data = WidenUtf8(GetSetting("build.data"));
     // With --mo2 the profile's plugins.txt is the load order unless one was given on the command line.
-    if (opt.loadOrderFile.empty() && opt.plugins.empty() && mo2.empty()) opt.loadOrderFile = WidenUtf8(GetSetting("build.load_order"));
+    if (opt.loadOrderFile.empty() && opt.plugins.empty() && !mo2OnCommandLine) opt.loadOrderFile = WidenUtf8(GetSetting("build.load_order"));
+    // build.mo2 and build.profile (the MO2 setup build-assets reads too) apply unless the command line named an MO2 setup
+    // or its own load order.
+    if (!mo2OnCommandLine && !orderOnCommandLine) {
+        mo2 = WidenUtf8(GetSetting("build.mo2"));
+        if (!mo2.empty()) profile = WidenUtf8(GetSetting("build.profile"));
+    }
     if (!threadsGiven) opt.threads = atoi(GetSetting("build.threads").c_str());
     if (opt.data.empty() || (opt.out.empty() && GetSetting("output.dir").empty())) {
         fprintf(stderr, "build-db: --data and --out are required (or the settings build.data and output.dir; skqe build-db --help)\n");
@@ -1859,6 +1875,8 @@ int BuildDbCommand(int argc, wchar_t** argv) {
         }
         if (opt.loadOrderFile.empty() && opt.plugins.empty()) opt.loadOrderFile = pluginsTxt;
         opt.dataSource = "MO2 " + Utf8(mo2) + ", profile " + Utf8(profile);
+        opt.mo2Instance = mo2;
+        opt.mo2Profile = profile;
     }
     int rc = BuildDb(opt, &err);
     if (rc) {
@@ -2180,7 +2198,8 @@ int BuildAssetsCommand(int argc, wchar_t** argv) {
     // A flag on the command line beats the build.* settings. The mod sources (--staging, --mo2) are one choice: a
     // source on the command line leaves build.staging and build.mo2 unused.
     if (opt.data.empty()) opt.data = WidenUtf8(GetSetting("build.data"));
-    if (opt.loadOrderFile.empty()) opt.loadOrderFile = WidenUtf8(GetSetting("build.load_order"));
+    // With --mo2 on the command line the profile's plugins.txt is the load order (as in build-db), not build.load_order.
+    if (opt.loadOrderFile.empty() && opt.mo2.empty()) opt.loadOrderFile = WidenUtf8(GetSetting("build.load_order"));
     if (!threadsGiven) opt.threads = atoi(GetSetting("build.threads").c_str());
     if (opt.staging.empty() && opt.mo2.empty()) {
         opt.staging = WidenUtf8(GetSetting("build.staging"));

@@ -11,7 +11,8 @@
 //   build.data        the Data folder   } defaults of build-db and build-assets;
 //   build.load_order  the plugins.txt   } a flag on the command line always wins
 //   build.threads     worker threads    }
-//   build.staging, build.mo2, build.profile, build.manager   build-assets' mod sources
+//   build.mo2, build.profile   the MO2 setup of build-db and build-assets
+//   build.staging, build.manager   build-assets' mod sources
 #pragma once
 
 #include <string>
