@@ -314,6 +314,14 @@ OpenResult QueryData::Open(const std::string& pluginsDb, const std::string& asse
         }
         r.schema = d_->schema = (int)std::atoi(s.text(0).c_str());
     }
+    // Schema 19: forms.id and the physical t_<name> tables the queries below read.
+    if (d_->schema != 19) {
+        r.error = pluginsDb + (d_->schema < 19 ? " was built by an older skqe" : " was built by a newer skqe") + " (schema " +
+                  std::to_string(d_->schema) + "); " +
+                  (d_->schema < 19 ? "rebuild it with skqe build-db" : "this panel reads schema 19");
+        Close();
+        return r;
+    }
     {
         Stmt s(db, "SELECT value FROM skqe_meta WHERE key='built_by'");
         if (s.step() && s.text(0).find("build-db") == std::string::npos) {
@@ -907,13 +915,13 @@ RecordView QueryData::Record(int64_t key) {
         return v;
     }
     d_->live = d_->db;
-    struct Copy { int64_t plugin; int64_t lo; int64_t flags; bool winner; std::string edid, type; int64_t stored; };
+    struct Copy { int64_t plugin; int64_t lo; int64_t flags; bool winner; std::string edid, type; int64_t stored; int64_t id; };
     std::vector<Copy> copies;
     {
         Stmt s(d_->db, "SELECT f.plugin_no, coalesce(p.load_order, 1000000+f.plugin_no), f.flags, f.is_winner, f.edid, f.type,"
-                       " f.stored_formid FROM forms f JOIN plugins p USING(plugin_no) WHERE f.form_key=? ORDER BY 2");
+                       " f.stored_formid, f.id FROM forms f JOIN plugins p USING(plugin_no) WHERE f.form_key=? ORDER BY 2, f.id");
         s.bind(1, key);
-        while (s.step()) copies.push_back({s.i64(0), s.i64(1), s.i64(2), s.i64(3) != 0, s.text(4), s.text(5), s.i64(6)});
+        while (s.step()) copies.push_back({s.i64(0), s.i64(1), s.i64(2), s.i64(3) != 0, s.text(4), s.text(5), s.i64(6), s.i64(7)});
     }
     if (copies.empty()) {
         v.error = "No record " + d_->Form(key) + " in this database.";
@@ -1032,7 +1040,9 @@ RecordView QueryData::Record(int64_t key) {
         s.bind(1, t);
         while (s.step()) {
             ColInfo ci{s.text(0), s.text(1), s.text(2), s.text(3)};
-            if (ci.kind == "key" || ci.name == "form_key" || ci.name == "plugin_no" || ci.name == "idx") continue;
+            if (ci.kind == "key" || ci.name == "form_key" || ci.name == "plugin_no" || ci.name == "idx" || ci.name == "id" ||
+                ci.name == "form_id")
+                continue;
             cols.push_back(ci);
         }
         return cols;
@@ -1056,6 +1066,13 @@ RecordView QueryData::Record(int64_t key) {
         }
     };
 
+    std::string idList;
+    for (const auto& c : copies) idList += (idList.empty() ? "" : ",") + std::to_string(c.id);
+    auto physOf = [&](const std::string& natural) {
+        Stmt s(d_->db, "SELECT coalesce(data_table, table_name) FROM st_tables WHERE table_name=?");
+        s.bind(1, natural);
+        return s.step() ? s.text(0) : "t_" + natural;
+    };
     const auto cols = fromFiles ? std::vector<ColInfo>() : columnsOf(table);
     if (!cols.empty()) {
         std::string sel;
@@ -1067,14 +1084,14 @@ RecordView QueryData::Record(int64_t key) {
             rows[i].description = cols[i].desc;
             rows[i].perCopy.assign(nc, "");
         }
-        Stmt s(d_->db, "SELECT plugin_no, " + sel + " FROM \"" + table + "\" WHERE form_key=?");
+        // The physical table (schema 19: t_<name>, keyed by forms.id); each copy has its own row.
+        Stmt s(d_->db, "SELECT id, " + sel + " FROM \"" + physOf(table) + "\" WHERE id IN (" + idList + ")");
         if (s.ok()) {
-            s.bind(1, key);
             while (s.step()) {
                 const int64_t p = s.i64(0);
                 size_t ci = 0;
                 for (; ci < nc; ++ci)
-                    if (copies[ci].plugin == p) break;
+                    if (copies[ci].id == p) break;
                 if (ci == nc) continue;
                 for (size_t i = 0; i < cols.size(); ++i) rows[i].perCopy[ci] = render(s, (int)i + 1, cols[i].kind, &refs[i][ci]);
             }
@@ -1086,26 +1103,25 @@ RecordView QueryData::Record(int64_t key) {
     }
     // Child tables: lists and repeated structures, one field each.
     if (!fromFiles) {
-        Stmt s(d_->db, "SELECT table_name, coalesce(subrecord,''), coalesce(description,'') FROM st_tables"
+        Stmt s(d_->db, "SELECT table_name, coalesce(subrecord,''), coalesce(description,''), coalesce(data_table, table_name) FROM st_tables"
                        " WHERE kind='child' AND record_type=? ORDER BY table_name");
         s.bind(1, v.type);
-        std::vector<std::array<std::string, 3>> kids;
-        while (s.step()) kids.push_back({s.text(0), s.text(1), s.text(2)});
+        std::vector<std::array<std::string, 4>> kids;
+        while (s.step()) kids.push_back({s.text(0), s.text(1), s.text(2), s.text(3)});
         for (const auto& k : kids) {
             const auto ccols = columnsOf(k[0]);
             if (ccols.empty()) continue;
             std::string sel;
             for (size_t i = 0; i < ccols.size(); ++i) sel += (i ? ", " : "") + std::string("\"") + ccols[i].name + "\"";
-            Stmt q(d_->db, "SELECT plugin_no, " + sel + " FROM \"" + k[0] + "\" WHERE form_key=? ORDER BY plugin_no, idx");
+            Stmt q(d_->db, "SELECT form_id, " + sel + " FROM \"" + k[3] + "\" WHERE form_id IN (" + idList + ") ORDER BY form_id, idx");
             if (!q.ok()) continue;
-            q.bind(1, key);
             std::vector<std::vector<std::string>> items(nc);
             bool any = false;
             while (q.step()) {
                 const int64_t p = q.i64(0);
                 size_t ci = 0;
                 for (; ci < nc; ++ci)
-                    if (copies[ci].plugin == p) break;
+                    if (copies[ci].id == p) break;
                 if (ci == nc) continue;
                 std::string item;
                 for (size_t i = 0; i < ccols.size(); ++i) {
@@ -1236,17 +1252,16 @@ Inspect QueryData::InspectRecord(int64_t key) {
     Inspect in;
     if (!d_->db) return in;
     d_->live = d_->db;
-    int64_t winnerPlugin = -1;
+    int64_t winnerId = -1;  // forms.id of the winning copy
     {
-        Stmt s(d_->db, "SELECT plugin_no FROM forms WHERE form_key=? ORDER BY is_winner DESC LIMIT 1");
+        Stmt s(d_->db, "SELECT id FROM forms WHERE form_key=? ORDER BY is_winner DESC LIMIT 1");
         s.bind(1, key);
-        if (s.step()) winnerPlugin = s.i64(0);
+        if (s.step()) winnerId = s.i64(0);
     }
     // Refs: what the winning copy uses, grouped by type; what uses it (any copy), grouped by type.
-    auto group = [&](const std::string& sql, std::vector<InspectGroup>* out, int64_t* total) {
+    auto group = [&](const std::string& sql, int64_t arg, std::vector<InspectGroup>* out, int64_t* total) {
         Stmt s(d_->db, sql);
-        s.bind(1, key);
-        if (winnerPlugin >= 0 && sql.find("?2") != std::string::npos) s.bind(2, winnerPlugin);
+        s.bind(1, arg);
         std::map<std::string, InspectGroup> byType;
         while (s.step()) {
             const int64_t k = s.i64(0);
@@ -1263,14 +1278,14 @@ Inspect QueryData::InspectRecord(int64_t key) {
         std::sort(gs.begin(), gs.end(), [](const InspectGroup& a, const InspectGroup& b) { return a.items.size() > b.items.size(); });
         *out = std::move(gs);
     };
-    group("SELECT DISTINCT r.ref_key, t.type, t.edid FROM form_refs r"
+    group("SELECT DISTINCT r.ref_key, t.type, t.edid FROM t_form_refs r"
           " LEFT JOIN forms t ON t.form_key=r.ref_key AND t.is_winner"
-          " WHERE r.form_key=?1 AND r.plugin_no=?2",
-          &in.refsUses, &in.usesTotal);
-    group("SELECT DISTINCT r.form_key, t.type, t.edid FROM form_refs r"
-          " LEFT JOIN forms t ON t.form_key=r.form_key AND t.is_winner"
+          " WHERE r.form_id=?1",
+          winnerId, &in.refsUses, &in.usesTotal);
+    group("SELECT DISTINCT f.form_key, t.type, t.edid FROM t_form_refs r JOIN forms f ON f.id=r.form_id"
+          " LEFT JOIN forms t ON t.form_key=f.form_key AND t.is_winner"
           " WHERE r.ref_key=?1 LIMIT 5000",
-          &in.refsUsedBy, &in.usedByTotal);
+          key, &in.refsUsedBy, &in.usedByTotal);
 
     // Files: every text value of the winning copy that looks like an asset path.
     in.haveAssets = d_->haveAssets;

@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # check.sh -- run from Git Bash AFTER build.cmd. Runs the SDK harness --selftest on the query panel DLL
-# against the tiny schema-17 databases. Prints the PASS/FAIL lines; exit 0 on pass, 1 on failure.
+# against the tiny schema-19 databases. Prints the PASS/FAIL lines; exit 0 on pass, 1 on failure.
 # SKQE_QUERY_FIXTURE_DIR=<dir> (optional, Windows path) also rewrites the results fixtures there.
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -W)"
 SDK="C:/projects/skqe-panel-sdk"
-TINY="C:/dbwork/panels/skqe-test-data/schema17"
+TINY="C:/dbwork/panels/skqe-test-data/schema19"
 H="$SDK/.build/bin/panel-harness.exe"
 DLL="$HERE/.build/bin/skqe_panel_query.dll"
 export QT_QPA_PLATFORM=offscreen

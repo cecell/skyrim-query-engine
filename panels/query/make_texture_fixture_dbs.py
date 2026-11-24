@@ -1,4 +1,4 @@
-"""Makes temp copies of the tiny schema-17 databases with a few HAND-INJECTED rows so the three texture
+"""Makes temp copies of the tiny schema-19 databases with a few HAND-INJECTED rows so the three texture
 questions have something to answer (the tiny Data folder has no mesh and no record that names a texture):
 
   assets:  a loose mesh meshes\\tiny\\sword.nif whose textures are textures\\tiny\\a.dds (slot 0) and a

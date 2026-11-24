@@ -127,7 +127,7 @@
   "panel.skqe.query.status.opened_table": "Opened all %1 rows as a table",
   "panel.skqe.query.status.opening": "Opening the database...",
   "panel.skqe.query.status.ready": "Ready: %1 plugins, %2 records.",
-  "panel.skqe.query.status.schema": "This database is schema %1; this panel needs %2-%3. Rebuild it with skqe build-db.",
+  "panel.skqe.query.status.schema": "This database was built by an older skqe (schema %1); this panel needs schema %2. Rebuild it with skqe build-db.",
   "panel.skqe.query.status.swapping": "The full database is replacing the early one...",
   "panel.skqe.query.views.deleted": "Deleted",
   "panel.skqe.query.views.injected": "Injected",
