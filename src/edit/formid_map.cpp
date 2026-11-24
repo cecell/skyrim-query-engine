@@ -1,4 +1,5 @@
 #include "edit/formid_map.h"
+#include "edit/eslify.h"
 #include "edit/eslmap.h"
 #include "edit/ops.h"
 
@@ -341,7 +342,7 @@ std::vector<FileNamedById> FilesNamedByIds(const std::string& plugin, const std:
 }
 
 bool IdentityOf(const std::wstring& path, FileIdentity* out) {
-    std::ifstream in(std::filesystem::path(path), std::ios::binary);
+    std::ifstream in(LongPathOf(std::filesystem::path(path)), std::ios::binary);
     if (!in) return false;
     uint32_t crc = 0;
     uint64_t size = 0;
@@ -383,7 +384,7 @@ bool ReadMapDocument(const std::wstring& path, MapDocument* out, std::string* er
         if (!ReadEslMap(path, &m, error)) return false;
         return EslMapToDocument(m, out, error);
     }
-    std::ifstream in(std::filesystem::path(path), std::ios::binary);
+    std::ifstream in(LongPathOf(std::filesystem::path(path)), std::ios::binary);
     if (!in) {
         *error = "cannot read " + Narrow(path);
         return false;
@@ -538,7 +539,7 @@ bool WriteMapDocument(const std::wstring& path, const MapDocument& doc, std::str
         for (const auto& r : a.records) csv += "# injected record: " + r + "\n";
     }
     for (const auto& [p, text] : {std::pair{jsonPath, &json}, std::pair{csvPath, &csv}}) {
-        std::ofstream o(p, std::ios::binary | std::ios::trunc);
+        std::ofstream o(LongPathOf(p), std::ios::binary | std::ios::trunc);
         o << *text;
         if (!o) {
             *error = "cannot write " + Narrow(p.wstring());

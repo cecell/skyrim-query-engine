@@ -31,6 +31,7 @@ struct OutsideFile {
     std::string sha256;     // of the bytes written, 64 upper-case hex digits; empty when the bytes were not produced
                             // (a dry run of scripts and voice files)
     std::string oldPath;    // for a rename (FaceGen, voice): the Data-relative path it was renamed from; else empty
+    bool namedOldTint = false;  // FaceGen mesh: the source mesh named the old tint of its NPC (so the written one must name the new)
     uint64_t size = 0;      // bytes written, 0 when not produced
 };
 

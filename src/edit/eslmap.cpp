@@ -1,4 +1,5 @@
 #include "edit/eslmap.h"
+#include "edit/eslify.h"
 
 #include <windows.h>
 
@@ -72,7 +73,7 @@ std::string EslMap::Kind() const {
 }
 
 bool ReadEslMap(const std::wstring& path, EslMap* out, std::string* error) {
-    std::ifstream in(std::filesystem::path(path), std::ios::binary);
+    std::ifstream in(LongPathOf(std::filesystem::path(path)), std::ios::binary);
     if (!in) {
         *error = "cannot read the map " + Narrow(path);
         return false;
@@ -190,7 +191,7 @@ bool WriteEslMap(const std::wstring& path, const MapDocument& doc, uint32_t ownI
         *error = std::string("refused: ") + kGameFolderRefusal;
         return false;
     }
-    std::ofstream out(std::filesystem::path(path), std::ios::binary | std::ios::trunc);
+    std::ofstream out(LongPathOf(std::filesystem::path(path)), std::ios::binary | std::ios::trunc);
     if (!out) {
         *error = "cannot write " + Narrow(path);
         return false;

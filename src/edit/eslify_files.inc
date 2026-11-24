@@ -1879,8 +1879,9 @@ struct Sink {
     OutsideResult* res;
 
     // Stages (or, in a dry run, lists) one file. `bytes` may be null when the bytes are not produced (dry run, voice).
-    void Emit(OutsideKind kind, const std::string& path, const std::string& oldPath, const std::string& source, const std::vector<uint8_t>* bytes) {
+    void Emit(OutsideKind kind, const std::string& path, const std::string& oldPath, const std::string& source, const std::vector<uint8_t>* bytes, bool namedOldTint = false) {
         OutsideFile f;
+        f.namedOldTint = namedOldTint;
         f.path = path;
         f.kind = kind;
         f.source = source;
@@ -2225,7 +2226,7 @@ bool RunOutsideFiles(const OutsideContext& ctx, OutsideResult* out) {
                         out->errors.push_back("FaceGeom " + g->second.path + ": " + why);
                     } else {
                         if (n == 0) out->notes.push_back("FaceGeom " + g->second.path + " names no tint of " + Id8(oldId, false) + "; renamed as it is");
-                        sink.Emit(OutsideKind::FaceGen, newName(g->second, ".nif"), g->second.path, src.Label(), &rewritten);
+                        sink.Emit(OutsideKind::FaceGen, newName(g->second, ".nif"), g->second.path, src.Label(), &rewritten, n > 0);
                     }
                 }
             }
@@ -2273,5 +2274,7 @@ bool RunOutsideFiles(const OutsideContext& ctx, OutsideResult* out) {
     return true;
 }
 
+
+std::filesystem::path LongPathOf(const std::filesystem::path& p) { return eslfiles::LongPath(p); }
 
 }  // namespace skqe::edit

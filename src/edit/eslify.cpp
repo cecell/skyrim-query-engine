@@ -119,7 +119,7 @@ bool FileSha256(const std::wstring& path, std::string* out) {
 }
 
 bool StampFile(const std::wstring& path, FileStamp* out) {
-    std::ifstream in(std::filesystem::path(path), std::ios::binary);
+    std::ifstream in(LongPathOf(std::filesystem::path(path)), std::ios::binary);
     if (!in) return false;
     BCRYPT_ALG_HANDLE alg = nullptr;
     BCRYPT_HASH_HANDLE h = nullptr;
@@ -717,7 +717,7 @@ VerifyReport VerifyCompacted(const Value& plan, const MapDocument& map, const st
     auto NOTE = [&](const std::string& s) { rep.lines.push_back("note  " + s); };
 
     const std::wstring data = Wide(StrOf(plan, "data"));
-    const std::filesystem::path compacted(compactedDir);
+    const std::filesystem::path compacted = LongPathOf(std::filesystem::path(compactedDir));
     if (!BoolOfKey(plan, "eligible", false)) {
         FAIL("the plan says the plugin is not eligible: there is nothing to verify");
         return rep;

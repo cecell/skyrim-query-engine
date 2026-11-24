@@ -10639,6 +10639,13 @@ std::wstring FullPath(const std::wstring& p) {
     return out;
 }
 
+// A full path in the \?\ form when it is long (names past MAX_PATH only work so); shorter ones stay as they are.
+std::wstring LongForm(const std::wstring& full) {
+    if (full.size() < 240 || full.rfind(L"\\\\?\\", 0) == 0) return full;
+    if (full.rfind(L"\\\\", 0) == 0) return L"\\\\?\\UNC\\" + full.substr(2);
+    return L"\\\\?\\" + full;
+}
+
 // Where a folder really is, past junctions and symlinks.
 std::wstring FinalPath(const std::wstring& p) {
     HANDLE h = CreateFileW(p.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
@@ -10881,7 +10888,7 @@ bool Editor::Save(const std::wstring& path, const SaveOptions& opt, std::string*
         return false;
     }
     BY_HANDLE_FILE_INFORMATION out{};
-    if (FileIdOf(full, &out)) {
+    if (FileIdOf(LongForm(full), &out)) {
         if (!opt.overwrite) {
             *error = "refused: the output exists (overwrite to replace it)";
             return false;
@@ -10983,13 +10990,13 @@ bool Editor::Save(const std::wstring& path, const SaveOptions& opt, std::string*
     };
     // Per process: two runs never share a temp name.
     const std::wstring tmpTag = L".skqeedit.tmp" + std::to_wstring(GetCurrentProcessId());
-    std::wstring temp = full + tmpTag;
+    std::wstring temp = LongForm(full) + tmpTag;
     std::vector<std::wstring> temps;
     auto dropTemps = [&] {
         for (const auto& t : temps) DeleteFileW(t.c_str());
     };
     for (const TableOut& t : tables) {
-        temps.push_back(t.path + tmpTag);
+        temps.push_back(LongForm(t.path) + tmpTag);
         if (!writeTemp(temps.back(), t.bytes)) {
             dropTemps();
             return false;
@@ -11022,8 +11029,8 @@ bool Editor::Save(const std::wstring& path, const SaveOptions& opt, std::string*
     // replaced here rather than written through into Data. The tables and the
     // plugin move as one (CommitFiles): all of them, or none.
     std::vector<std::pair<std::wstring, std::wstring>> moves;
-    for (size_t i = 0; i < tables.size(); ++i) moves.emplace_back(temps[i], tables[i].path);
-    moves.emplace_back(temp, full);
+    for (size_t i = 0; i < tables.size(); ++i) moves.emplace_back(temps[i], LongForm(tables[i].path));
+    moves.emplace_back(temp, LongForm(full));
     if (!CommitFiles(moves, error)) return false;
     madeFolder.keep = true;
     original_ = doc_->rootPtr();

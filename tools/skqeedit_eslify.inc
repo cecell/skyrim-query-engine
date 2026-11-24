@@ -83,7 +83,7 @@ bool WritePlanStamp(const fs::path& planJson) {
     fs::path side = planJson;
     side.replace_filename(L"plan.sha256");
     if (!GuardedOutput("plan.sha256", side.wstring())) return false;
-    std::ofstream f(side, std::ios::binary | std::ios::trunc);
+    std::ofstream f(skqe::edit::LongPathOf(side), std::ios::binary | std::ios::trunc);
     f << sha << "\n";
     return static_cast<bool>(f);
 }
@@ -193,8 +193,8 @@ int EslifyPlanCore(const PlanRequest& rq) {
         fprintf(stderr, "eslify plan: %ls exists (give --overwrite, or another --out-plan)\n", planJson.c_str());
         return 2;
     }
-    fs::create_directories(outPlan, ec);
-    if (ec || !fs::is_directory(outPlan, ec)) {
+    fs::create_directories(skqe::edit::LongPathOf(outPlan), ec);
+    if (ec || !fs::is_directory(skqe::edit::LongPathOf(outPlan), ec)) {
         fprintf(stderr, "eslify plan: cannot make %ls\n", outPlan.c_str());
         return 2;
     }
@@ -236,7 +236,7 @@ int EslifyPlanCore(const PlanRequest& rq) {
         }
         out.Set("eligible", B(false));
         out.Set("stop_reasons", sl);
-        std::ofstream f(planJson, std::ios::binary | std::ios::trunc);
+        std::ofstream f(skqe::edit::LongPathOf(planJson), std::ios::binary | std::ios::trunc);
         const std::string text = PrettyJson(out);
         f.write(text.data(), static_cast<std::streamsize>(text.size()));
         f.close();
@@ -694,7 +694,7 @@ int EslifyPlanCore(const PlanRequest& rq) {
         const fs::path listingFile = fs::path(outPlan) / L"data_listing.txt";
         if (!GuardedOutput("data_listing.txt", listingFile.wstring())) return 2;
         {
-            std::ofstream f(listingFile, std::ios::binary | std::ios::trunc);
+            std::ofstream f(skqe::edit::LongPathOf(listingFile), std::ios::binary | std::ios::trunc);
             f.write(listing.data(), static_cast<std::streamsize>(listing.size()));
         }
         Value in = Value::Map();
@@ -723,7 +723,7 @@ int EslifyPlanCore(const PlanRequest& rq) {
         out.Set("inputs", in);
     }
     {
-        std::ofstream f(planJson, std::ios::binary | std::ios::trunc);
+        std::ofstream f(skqe::edit::LongPathOf(planJson), std::ios::binary | std::ios::trunc);
         const std::string text = PrettyJson(out);
         f.write(text.data(), static_cast<std::streamsize>(text.size()));
         f.close();
@@ -875,7 +875,7 @@ int CmdEslifyVerify(const std::vector<std::wstring>& args) {
     fputs(shown.c_str(), stdout);
     const fs::path verifyTxt = planDir / L"verify.txt";
     if (GuardedOutput("verify.txt", verifyTxt.wstring())) {
-        std::ofstream f(verifyTxt, std::ios::binary | std::ios::trunc);
+        std::ofstream f(skqe::edit::LongPathOf(verifyTxt), std::ios::binary | std::ios::trunc);
         f.write(body.data(), static_cast<std::streamsize>(body.size()));
     }
     return rep.fails ? 2 : 0;

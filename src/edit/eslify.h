@@ -5,6 +5,7 @@
 #pragma once
 
 #include <cstdint>
+#include <filesystem>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -23,6 +24,9 @@ struct FileStamp {
     std::string sha256;  // 64 upper-case hex digits
 };
 bool StampFile(const std::wstring& path, FileStamp* out);
+
+// A path in the \?\ form (absolute, normalised), so that names past 260 characters read, write and list. Idempotent.
+std::filesystem::path LongPathOf(const std::filesystem::path& p);
 
 // One record a renumbering touches in one plugin.
 struct RecordVisit {

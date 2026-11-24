@@ -425,7 +425,7 @@ std::wstring Widen(const std::string& s) {
 }
 
 bool ReadFileText(const std::wstring& path, std::string* out) {
-    std::ifstream f(fs::path(path), std::ios::binary);
+    std::ifstream f(skqe::edit::LongPathOf(fs::path(path)), std::ios::binary);
     if (!f) return false;
     out->assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
     return true;
