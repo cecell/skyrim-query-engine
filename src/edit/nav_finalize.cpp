@@ -959,7 +959,7 @@ Outcome FinalizeCell(const World& worldIn, Handle cellId, const Options& opt) {
                         for (size_t ti = 0; ti < h.tris.size() && !found; ++ti)
                             for (int e = 0; e < 3 && !found; ++e)
                                 if (h.tris[ti].Link(e) && h.tris[ti].slot[e] == i) {
-                                    ow.tri = static_cast<uint32_t>(ti), ow.edge = e;
+                                    ow.tri = static_cast<uint32_t>(ti), ow.edge = e, ow.hasTri = true;
                                     found = true;
                                 }
                         out.oneWay.push_back(ow);
@@ -1146,7 +1146,7 @@ Outcome FinalizeCell(const World& worldIn, Handle cellId, const Options& opt) {
                 for (size_t ti = 0; ti < n.tris.size() && !found; ++ti)
                     for (int e = 0; e < 3 && !found; ++e)
                         if (n.tris[ti].Link(e) && n.tris[ti].slot[e] == i) {
-                            ow.tri = static_cast<uint32_t>(ti), ow.edge = e;
+                            ow.tri = static_cast<uint32_t>(ti), ow.edge = e, ow.hasTri = true;
                             found = true;
                         }
                 out.oneWay.push_back(ow);

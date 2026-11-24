@@ -173,9 +173,22 @@
                 // This plugin may be in plugins.txt but not in the data folder (a file being edited elsewhere): the order does not hold it,
                 // so it is cut where the file lists it: what the file lists after it, and is not a master, is not read.
                 const std::set<std::string> afterDoc = inOrder.count(LowerKey(doc.name())) ? std::set<std::string>() : FinListedAfterDoc();
+                // What loads after it is not read, except its own masters (a mis-ordered plugins.txt can list them after it).
+                auto isMaster = [&](const std::string& n) {
+                    for (const std::string& m : masters)
+                        if (LowerKey(m) == LowerKey(n)) return true;
+                    return false;
+                };
+                bool pastDoc = false;
                 for (const std::string& n : order) {
-                    if (LowerKey(n) == LowerKey(doc.name())) break;
-                    if (afterDoc.count(LowerKey(n)) && !FinIsMasterGroup(n)) break;
+                    if (LowerKey(n) == LowerKey(doc.name())) {
+                        pastDoc = true;
+                        continue;
+                    }
+                    if (pastDoc || (afterDoc.count(LowerKey(n)) && !FinIsMasterGroup(n))) {
+                        if (isMaster(n)) add(n);
+                        continue;
+                    }
                     add(n);
                 }
                 return names;
@@ -1273,8 +1286,8 @@
             for (const OneWayLink& l : out.oneWay) {
                 Value m = Value::Map();
                 m.Set("holder", Value::Str(navName(l.holder)));
-                m.Set("triangle", Value::Int(l.tri));
-                m.Set("edge", Value::Int(l.edge));
+                m.Set("triangle", l.hasTri ? Value::Int(l.tri) : Value());  // null: no triangle edge used the entry
+                m.Set("edge", l.hasTri ? Value::Int(l.edge) : Value());
                 m.Set("target", Value::Str(navName(l.target)));
                 m.Set("target_triangle", Value::Int(l.targetTri));
                 ow.Items().push_back(std::move(m));

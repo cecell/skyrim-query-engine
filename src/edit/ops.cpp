@@ -11839,7 +11839,7 @@ const char* OpHelp() {
   {"op":"set-navmesh-geometry","form":N,"vertices":..,"triangles":..,"edge-links":[{"type":0,"navmesh":F,"triangle":N}..],"door-links":[{"triangle":N,"door":F}..][,"cover":[i..]][,"grid":"build|empty|keep"]}
   {"op":"add-navmesh","cell":C, ...the same geometry [,"grid":"build|empty"][,"navi":true,"objectId":..]}
       The geometry replaced wholesale (the header kept; grid build, empty or keep, cover list built unless given); a new NAVM in a cell (its info entry with navi,
-      the NAVI taken from the last master that has one, cut to its NVER, NVPP and the entry: no master is added for it).
+      the NAVI taken from the last master that has one, cut to its NVER, NVPP and the entry; the masters its NVPP names stay).
   {"op":"trim-navi","keep":[N..][,"nvpp":"drop|keep"]}   {"op":"remove-navi"}
   {"op":"move-record","form":F,"before":G | "after":G | "to":"first|last"}
       The plugin's NAVI cut to chosen info entries / removed; a record's place within its group (a cell takes its children).

@@ -127,6 +127,7 @@ struct OneWayLink {
     Handle holder = 0;
     uint32_t tri = 0;
     int edge = 0;
+    bool hasTri = false;  // a triangle edge used the link entry (else tri and edge mean nothing)
     Handle target = 0;
     uint16_t targetTri = 0;
 };
