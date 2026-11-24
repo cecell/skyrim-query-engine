@@ -137,7 +137,6 @@ std::shared_ptr<FileScan> ScanFile(const Plugin& p, const std::string& name) {
             // A reference with neither is kept only when it overrides a master's (an earlier copy may have had XTEL or XNDP).
             if (!d.hasXtel && !d.hasXndp && !deleted && (r.formId >> 24) >= p.masters().size()) continue;
             d.key = LowerKey(p.FormKey(r.formId));
-            d.persistentRef = (r.flags & 0x400) != 0;
             if (r.parent) d.cellKey = LowerKey(p.FormKey(r.parent));
             d.stored = r.formId;
             d.order = doorOrder;

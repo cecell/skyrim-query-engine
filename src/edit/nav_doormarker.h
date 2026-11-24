@@ -172,6 +172,9 @@ struct GatherOptions {
     // A box whose half extent in x or y exceeds this is left out (0: none left out). An OBND says nothing about what is solid inside it: a building's box
     // covers its porch and a cliff's box the air in front of it. Off by default.
     double ignoreBoxHalfOver = 0;
+    // Navmeshes: the winner among these plugins only (names, any case); empty: among all. What a patch's finalize can link to is
+    // the scoped plugins' navmeshes, which can be fewer than the load order's. Land and placed objects always read the whole order.
+    std::vector<std::string> navPlugins;
     bool wantNavs = true;
     bool wantLand = true;
 };
@@ -227,6 +230,6 @@ struct DoorPlacement {
     std::vector<std::string> problems;
 };
 DoorPlacement PlaceForDoor(const std::vector<const Plugin*>& order, const std::string& doorRef, const std::vector<std::string>& droppedNavs,
-                           const Params& params = Params(), double ignoreBoxHalfOver = 0);
+                           const Params& params = Params(), double ignoreBoxHalfOver = 0, const std::vector<std::string>& navPlugins = {});
 
 }  // namespace skqe::edit::navmark

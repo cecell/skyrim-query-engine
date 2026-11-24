@@ -5,7 +5,7 @@
     // is kept), then finalizes the navmesh's cell (finalize-navmesh does the work: portals, door links, grids, the navmesh info
     // map). Without a patch ("patch":"no") the document is the plugin that holds the navmesh. With one ("patch":"yes") the
     // document is a new, empty plugin: it gets the overrides the finalize needs and nothing else (see NopSteps), is cleaned of
-    // records that match the load order's and of masters nothing points at, and is named by the result ("patch_name").
+    // records identical to the copy its masters give them and of masters nothing needs, and is named by the result ("patch_name").
     // undelete-navmesh first takes the deleted flag off the navmesh and fills it again from the version before it in the
     // plugin's masters, then drops it. delete-navmesh removes a navmesh the plugin made, and every reference to it.
 
@@ -49,16 +49,16 @@
         s.push_back("No: the plugin that holds the navmesh (read from the data folder, never written there) gets the drop and a finalize of the navmesh's cell (scope 1: the plugin itself, with the load order before it), which also rebuilds its navmesh info; it is saved with --out.");
         if (undelete) s.push_back("Undelete first: the deleted flag goes and the navmesh is filled again from the last version of it among the plugin's masters (none: refused, delete-navmesh is the way). Then the same as below.");
         s.push_back("Yes, 1: if the navmesh is overridden later in the load order, the Compiled Masters are listed: the five base masters, the plugin that holds the navmesh (Dropped NAVM Plugin) and its masters, the Override Plugin and its masters, in load order.");
-        s.push_back("Yes, 2: scope. The patch holds the Necessary Records of the Relevant CELLs (the navmesh's cell and, outdoors, its existing orthogonal neighbours): their winning navmeshes, and the load doors (a door reference with a teleport) found by position, persistent ones stored under the world's persistent cell included. The whole load order is scanned for the plugins that hold winning Necessary Records (LO Winning Plugins). Only the Dropped NAVM Plugin and the Override Plugin (or plugins already among the Compiled Masters): the Compiled Masters are the Scoped Plugins and nothing is asked. Otherwise patch_scope is asked: pair (only the Dropped NAVM Plugin and the Override Plugin) or load-order (every plugin and record found).");
-        s.push_back("Yes, 3: masters, in load order: pair: the Compiled Masters; load-order: those plus the LO Winning Plugins and their masters. Masters nothing points at are taken out at the end.");
+        s.push_back("Yes, 2: scope. The patch holds the Necessary Records of the Relevant CELLs (the navmesh's cell and, outdoors, its existing orthogonal neighbours): their winning navmeshes, and the load doors (a door reference with a teleport) found by position, persistent ones stored under the world's persistent cell included. The whole load order is scanned for the plugins that hold winning Necessary Records (LO Winning Plugins). A plugin counts as LO Winning Plugin when it holds a winning navmesh or load door there, or wins a Relevant CELL or the world record. Only the Dropped NAVM Plugin and the Override Plugin (or plugins already among the Compiled Masters): the Compiled Masters are the Scoped Plugins and nothing is asked. Otherwise patch_scope is asked: pair (only the Dropped NAVM Plugin and the Override Plugin) or load-order (every plugin and record found).");
+        s.push_back("Yes, 3: masters, in load order: pair: the Compiled Masters; load-order: those plus the LO Winning Plugins and their masters. At the end the masters that neither a FormID points at nor hold a copy of a record the patch overrides are taken out.");
         s.push_back("Yes, 4: the name, at most 80 characters with the extension: '<Dropped> LO NAVM patch.esp' (load-order), '<Dropped>-<Override> patch.esp' (pair; '<Dropped> patch.esp' with no override). Too long: camel case without spaces, then every base name cut by the same number of characters. A name that exists (in the data folder or the output folder) is refused (patch_name_exists; name sets one, patch_name_numbered adds a number). The patch is ESL-flagged when it qualifies (esl auto).");
         s.push_back("Yes, 5: the winning versions of the Relevant CELLs, as context, from the Scoped Plugins.");
         s.push_back("Yes, 6: the original navmesh from the Dropped NAVM Plugin (never another plugin's copy), then every other winning navmesh of the Relevant CELLs and the winning load doors in them, from the Scoped Plugins.");
         s.push_back("Yes, 7: for every load door: its winning partner door and the winning cell it leads to (as context).");
         s.push_back("Yes, 8: whatever else the finalize of the cell has to write is copied by it from the Scoped Plugins and listed (step8_added).");
-        s.push_back("Yes, 9: the navmesh is dropped (every vertex down so the lowest is at -29999); the door markers that no longer land on a live navmesh are found (doors_needing_marker_fix; moving them is not done here); the navmesh's cell is finalized in the patch, which rebuilds the navmesh info (NAVI).");
-        s.push_back("Yes, 10: records equal to the load order's are removed (clean-itm), except cells that hold changed children.");
-        s.push_back("Yes, 11: masters nothing points at are removed (clean-masters), last, after the navmesh info.");
+        s.push_back("Yes, 9: the navmesh is dropped (every vertex down so the lowest is at -29999). Door markers: each load door whose teleport marker lay on the navmesh (as the load order's winning copy or the Dropped NAVM Plugin's had it) and now lies on no other live navmesh of the cell gets a new marker in front of it (door-markers fix, the default; door-markers report only lists them): the partner door's XTEL position and heading are written in the patch, up to 300 units from the door; a door with no place is listed in doors_for_manual_handling with the reason. Doors whose XNDP names the dropped navmesh are in the patch. Then the navmesh's cell (and the cell a moved marker lies in) is finalized in the patch, which rebuilds the navmesh info (NAVI); an XNDP that still names the dropped navmesh is taken off.");
+        s.push_back("Yes, 10: records identical to the copy their masters give them (the last copy among the patch's masters) are removed, cells that hold changed children stay; then records identical to their defining master (clean-itm).");
+        s.push_back("Yes, 11: masters nothing points at are removed (clean-masters), last, after the navmesh info; a plugin that holds a copy of a record the patch overrides stays (the patch patches for it).");
         Value l = Value::List();
         for (const std::string& x : s) l.Items().push_back(Value::Str(x));
         return l;
@@ -196,7 +196,10 @@
         cop.Set("op", Value::Str("copy-as-override"));
         cop.Set("from", Value::Str(std::filesystem::path(NopPathOf(file)).u8string()));
         cop.Set("form", Value::Str(key));
-        return OpCopy(cop);
+        if (OpCopy(cop)) return true;
+        // Whoever reads the refusal needs the plugin and the form: the copy op names neither.
+        if (!res.code.empty() && res.message.find(key) == std::string::npos) res.message = "copying " + key + " from " + file + ": " + res.message;
+        return false;
     }
 
     // Every record of the document as "TYPE Owner:XXXXXX".
@@ -330,25 +333,284 @@
         return true;
     }
 
+    // --- helpers on the plugins of the load order ---------------------------------------------------------------------------
+    // The stored FormID a plugin gives a key ("owner.esm:xxxxxx", any case): the index of the master, or its own.
+    static bool NopStoredIn(const Plugin& p, const std::string& key, uint32_t* out) {
+        const size_t colon = key.rfind(':');
+        if (colon == std::string::npos) return false;
+        const std::string owner = Lower(key.substr(0, colon));
+        const uint32_t id = static_cast<uint32_t>(strtoul(key.c_str() + colon + 1, nullptr, 16)) & 0xFFFFFF;
+        const std::vector<std::string> masters = p.mastersUtf8();
+        for (size_t i = 0; i < masters.size(); ++i)
+            if (Lower(masters[i]) == owner) {
+                *out = static_cast<uint32_t>(i) << 24 | id;
+                return true;
+            }
+        if (Lower(p.nameUtf8()) != owner) return false;
+        *out = static_cast<uint32_t>(masters.size()) << 24 | id;
+        return true;
+    }
+    static const Record* NopRecordIn(const Plugin& p, const std::string& key) {
+        uint32_t st = 0;
+        return NopStoredIn(p, key, &st) ? p.Find(st) : nullptr;
+    }
+
+    // The navmesh a plugin holds under `key`, read for its geometry (links named by handle 0).
+    bool NopNavIn(const NopFile& f, const std::string& key, navfin::Nav* out) {
+        const Record* rec = NopRecordIn(*f.nf->plugin, key);
+        if (!rec || rec->type != "NAVM" || (rec->flags & 0x20)) return false;
+        std::vector<Plugin::RawSub> subs;
+        if (!f.nf->plugin->RawSubrecords(*rec, &subs)) return false;
+        for (const Plugin::RawSub& sub : subs) {
+            if (sub.sig != "NVNM") continue;
+            std::string why;
+            return navfin::ParseNvnm(sub.bytes.data(), sub.bytes.size(), [](uint32_t) { return navfin::Handle(0); }, out, &why);
+        }
+        return false;
+    }
+
+    // Whether two records say the same: the same type, flags (the compression bit aside) and decoded fields. A field the catalog
+    // cannot decode compares as the bytes it is, so one with a FormID in it that the two plugins number differently counts as a
+    // difference: the record stays.
+    static bool NopSameRecord(const Plugin& a, const Record& ra, const Plugin& b, const Record& rb) {
+        if (ra.type != rb.type || ((ra.flags ^ rb.flags) & ~0x00040000u) != 0) return false;
+        const std::vector<Field> fa = a.Fields(ra), fb = b.Fields(rb);
+        if (fa.size() != fb.size()) return false;
+        for (size_t i = 0; i < fa.size(); ++i)
+            if (fa[i].sig != fb[i].sig || JsonOf(fa[i].value) != JsonOf(fb[i].value)) return false;
+        return true;
+    }
+
+    // Records of the patch that are the very copy the patch's masters give them (the last copy among `scoped`) go; a record that
+    // still has children in the patch stays (a context cell with changed references). Returns false only on a failure.
+    bool NopCleanIdentical(const NopLo& lo, const std::vector<std::string>& scoped, std::vector<std::string>* removedList, std::vector<std::string>* keptList) {
+        std::string err;
+        Bytes selfBytes;
+        if (!doc.Serialize(&selfBytes, WriteOptions(), &err)) return Fail("internal", "the plugin does not serialize: " + err);
+        std::unique_ptr<Plugin> self = Plugin::FromMemory(selfBytes.data(), selfBytes.size(), doc.name(), cat, &err);
+        if (!self) return Fail("internal", "the plugin does not read back: " + err);
+        std::vector<const Record*> recs;
+        for (const Record& r : self->records())
+            if (r.type != "TES4") recs.push_back(&r);
+        for (size_t i = recs.size(); i-- > 0;) {  // children before their parents
+            const Record& r = *recs[i];
+            const std::string key = navfin::LowerKey(self->FormKey(r.formId));
+            const Plugin* last = nullptr;
+            const Record* lastRec = nullptr;
+            for (size_t k = scoped.size(); k-- > 0 && !lastRec;) {
+                const NopFile* f = lo.Find(scoped[k]);
+                if (!f) continue;
+                lastRec = NopRecordIn(*f->nf->plugin, key);
+                if (lastRec) last = f->nf->plugin.get();
+            }
+            if (!lastRec || !NopSameRecord(*self, r, *last, *lastRec)) continue;
+            const auto* paths = doc.Find(r.formId);
+            if (!paths || paths->size() != 1) continue;
+            std::string why;
+            if (!RemoveCleaned((*paths)[0], &why)) return false;
+            const std::string form = r.type + " " + key;
+            if (!why.empty()) {
+                keptList->push_back(form + ": " + why);
+                continue;
+            }
+            removedList->push_back(form);
+            Changed(self->FormKey(r.formId), "remove-identical", r.type, "", "identical to the last copy among the masters");
+        }
+        if (!removedList->empty() && !RefreshHedr()) return false;
+        return true;
+    }
+
+    // The cleaning took navmeshes out of the patch: as the Creation Kit does on a resave, their entries leave the navmesh info map (NAVI)
+    // and the lists of the other entries lose them (an entry is never added). Returns how many entries went.
+    bool NopDropNaviEntries(const std::set<std::string>& removedKeys, size_t* entriesGone, size_t* listsFixed) {
+        using namespace navfin;
+        *entriesGone = *listsFixed = 0;
+        if (removedKeys.empty()) return true;
+        FinIds ids;
+        ids.proper[LowerKey(doc.name())] = doc.name();
+        for (const std::string& m : e.masters_) ids.proper[LowerKey(m)] = m;
+        std::set<Handle> gone;
+        for (const std::string& k : removedKeys) gone.insert(ids.Of(k));
+        const std::function<Handle(uint32_t)> handleOf = [&](uint32_t st) -> Handle { return st ? ids.Of(FormKey(st)) : 0; };
+        const std::function<bool(Handle, uint32_t*)> storedFn = [&](Handle h, uint32_t* st) {
+            if (h == 0) {
+                *st = 0;
+                return true;
+            }
+            return ResolveForm(ids.Proper(h), st, true);
+        };
+        std::vector<Path> naviPaths;
+        std::function<void(const Node&, Path&)> walk = [&](const Node& n, Path& at) {
+            for (uint32_t i = 0; i < n.children.size(); ++i) {
+                const Node& c = *n.children[i];
+                at.push_back(i);
+                if (c.isGroup) walk(c, at);
+                else if (!SigIs(c.sig(), "TES4") && TypeOf(c) == "NAVI") naviPaths.push_back(at);
+                at.pop_back();
+            }
+        };
+        Path at;
+        walk(doc.root(), at);
+        for (const Path& np : naviPaths) {
+            const Node& node = *doc.At(np);
+            OwnedBody b;
+            if (!LoadBody(node, &b)) return false;
+            bool any = false;
+            for (size_t i = b.subs.size(); i-- > 0;) {
+                if (!SigIs(b.subs[i].sig, "NVMI") || b.subs[i].size < 4) continue;
+                Nvmi en;
+                std::string why;
+                if (!ParseNvmi(b.subs[i].data, b.subs[i].size, handleOf, &en, &why)) continue;
+                if (gone.count(en.nav)) {
+                    b.subs.erase(b.subs.begin() + static_cast<std::ptrdiff_t>(i));
+                    any = true;
+                    ++*entriesGone;
+                    Changed(ids.Proper(en.nav), "drop-navmesh", "NAVI.NVMI", "set", "removed (its navmesh left the patch)");
+                    continue;
+                }
+                // The other entries' edge lists are left as they are: the navmesh still exists in the masters, so those links are not stale.
+                (void)storedFn;
+            }
+            if (any) PutRecord(np, WithBody(node, b));
+        }
+        return true;
+    }
+
     // --- the door-marker step --------------------------------------------------------------------------------------------
-    // The one place that moves door markers. Door markers that no longer land on a live navmesh once the navmesh is dropped need
-    // to be moved in front of their door (see the door-marker procedure); that library is not here yet, so this reports the
-    // doors that need it and moves nothing: `needing` is the result's doors_needing_marker_fix.
-    void NopFixDoorMarkers(const std::vector<navops::MarkerDoor>& needing, Value* report) {
-        Value list = Value::List();
+    // Door markers that no longer land on a live navmesh once the navmesh is dropped need to be moved in front of their door. A
+    // door whose marker has to move is found by navops::MarkersLeftOnNothing; here each one gets a new marker from the door-marker
+    // library (navmark::PlaceForDoor, read from the whole load order) written into the PARTNER door's XTEL in the patch (the partner
+    // is copied into the patch first when it is not there), before finalize links the door. A door the library finds no place for
+    // goes into doors_for_manual_handling with the reason. door-markers report only lists the doors (doors_needing_marker_fix).
+    struct NopMarkerWork {
+        std::string mode = "fix";
+        double ignoreBoxOver = 700.0;
+        std::string droppedKey;
+        std::vector<std::string> navPlugins;           // the scoped plugins: the navmeshes finalize in the patch can see
+        std::set<std::string>* extraCells = nullptr;  // cells a new marker lies in, other than the dropped navmesh's own
+    };
+
+    static Value NopV3(const navfin::V3& v) {
+        Value l = Value::List();
+        l.Items().push_back(Value::Float(v.x));
+        l.Items().push_back(Value::Float(v.y));
+        l.Items().push_back(Value::Float(v.z));
+        return l;
+    }
+
+    // Writes a position and heading into the XTEL of the document's door `partnerKey`; *beforePos and *beforeRot get the old ones.
+    bool NopWriteMarker(const std::string& partnerKey, const navfin::V3& pos, float rotZ, navfin::V3* beforePos, float* beforeRot) {
+        uint32_t st = 0;
+        if (!ResolveForm(partnerKey, &st, true) || !doc.Find(st) || doc.Find(st)->empty()) return Fail("not_found", partnerKey + " is not in " + doc.name());
+        const Path p = (*doc.Find(st))[0];
+        const Node& node = *doc.At(p);
+        OwnedBody b;
+        if (!LoadBody(node, &b)) return false;
+        const size_t sub = FindSub(b, "XTEL");
+        if (sub == SIZE_MAX || b.subs[sub].size < 28) return Fail("not_decodable", partnerKey + " has no XTEL (a teleport of 28 bytes or more)");
+        Bytes x(b.subs[sub].data, b.subs[sub].data + b.subs[sub].size);
+        std::memcpy(&beforePos->x, x.data() + 4, 4);
+        std::memcpy(&beforePos->y, x.data() + 8, 4);
+        std::memcpy(&beforePos->z, x.data() + 12, 4);
+        std::memcpy(beforeRot, x.data() + 24, 4);
+        std::memcpy(x.data() + 4, &pos.x, 4);
+        std::memcpy(x.data() + 8, &pos.y, 4);
+        std::memcpy(x.data() + 12, &pos.z, 4);
+        std::memcpy(x.data() + 24, &rotZ, 4);
+        b.Replace(sub, std::move(x));
+        PutRecord(p, WithBody(node, b));
+        return true;
+    }
+
+    bool NopFixDoorMarkers(const NopMarkerWork& work, const std::vector<navops::MarkerDoor>& needing, const NopLo& lo, const navfin::View& sv,
+                           const NopArea& area, Value* report) {
+        Value need = Value::List(), moved = Value::List(), manual = Value::List();
+        std::vector<const Plugin*> order;
+        for (const NopFile& f : lo.files) order.push_back(f.nf->plugin.get());
         for (const navops::MarkerDoor& d : needing) {
             Value m = Value::Map();
             m.Set("door", Value::Str(d.door));
             m.Set("partner", Value::Str(d.partner));
-            Value pos = Value::List();
-            pos.Items().push_back(Value::Float(d.marker.x));
-            pos.Items().push_back(Value::Float(d.marker.y));
-            pos.Items().push_back(Value::Float(d.marker.z));
-            m.Set("marker", std::move(pos));
-            list.Items().push_back(std::move(m));
-            Warn("door " + d.door + ": its teleport marker (held by " + d.partner + ") no longer lands on a live navmesh after the drop; it has to be moved in front of the door by hand (moving markers is not done yet)");
+            m.Set("marker", NopV3(d.marker));
+            need.Items().push_back(m);
+            if (work.mode == "report") {
+                Warn("door " + d.door + ": its teleport marker (held by " + d.partner + ") no longer lands on a live navmesh after the drop; it has to be moved in front of the door (door-markers fix does it)");
+                continue;
+            }
+            auto toManual = [&](const std::string& why) {
+                Value x = m;
+                x.Set("reason", Value::Str(why));
+                manual.Items().push_back(std::move(x));
+                Warn("door " + d.door + ": its teleport marker (held by " + d.partner + ", at " + std::to_string(d.marker.x) + " " + std::to_string(d.marker.y) + " " + std::to_string(d.marker.z) +
+                     ") no longer lands on a live navmesh after the drop and no place for a new one was found: " + why + ". Place it by hand");
+            };
+            navmark::Params params;
+            params.stopIfFine = false;  // the marker is known to be on no live navmesh of the cell
+            const navmark::DoorPlacement dp = navmark::PlaceForDoor(order, d.door, {work.droppedKey}, params, work.ignoreBoxOver, work.navPlugins);
+            if (!dp.found) {
+                toManual(dp.why.empty() ? "the door could not be read" : dp.why);
+                continue;
+            }
+            if (!dp.result.placed) {
+                std::string why = dp.result.reason.empty() ? std::string("no place qualified") : dp.result.reason;
+                if (!dp.result.detail.empty()) why += " (" + dp.result.detail + ")";
+                std::map<std::string, int> outcomes;
+                for (const navmark::StepTrace& t : dp.result.trace) ++outcomes[t.outcome];
+                std::string tr;
+                for (const auto& [k, n] : outcomes) tr += (tr.empty() ? "" : ", ") + k + " x" + std::to_string(n);
+                if (!tr.empty()) why += "; the steps ended as: " + tr;
+                why += "; read " + std::to_string(dp.navsConsidered) + " live navmesh(es), " + std::to_string(dp.stats.objects) + " object box(es), " + std::to_string(dp.stats.bigBoxes) + " box(es) over the size limit left out";
+                toManual(why);
+                continue;
+            }
+            // The partner door is in the patch as an override: the winning one from the scoped plugins when it is not there yet.
+            const std::string partnerKey = navfin::LowerKey(d.partner);
+            {
+                uint32_t st = 0;
+                if (!(ResolveForm(partnerKey, &st, true) && doc.Find(st))) {
+                    auto pw = sv.refs.find(partnerKey);
+                    if (pw == sv.refs.end()) {
+                        toManual("the partner door " + d.partner + " is in none of the scoped plugins, so it cannot be changed in the patch");
+                        continue;
+                    }
+                    if (!NopCopyFrom(pw->second.file->name, partnerKey)) return false;
+                }
+            }
+            navfin::V3 beforePos{};
+            float beforeRot = 0;
+            if (!NopWriteMarker(partnerKey, dp.result.pos, dp.result.rotZ, &beforePos, &beforeRot)) return false;
+            const double dx = dp.result.pos.x - beforePos.x, dy = dp.result.pos.y - beforePos.y, dz = dp.result.pos.z - beforePos.z;
+            const double dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+            Changed(d.partner, "drop-navmesh", "XTEL",
+                    "marker " + std::to_string(beforePos.x) + " " + std::to_string(beforePos.y) + " " + std::to_string(beforePos.z) + " heading " + std::to_string(beforeRot),
+                    "marker " + std::to_string(dp.result.pos.x) + " " + std::to_string(dp.result.pos.y) + " " + std::to_string(dp.result.pos.z) + " heading " + std::to_string(dp.result.rotZ));
+            Value mv = Value::Map();
+            mv.Set("door", Value::Str(d.door));
+            mv.Set("partner", Value::Str(d.partner));
+            Value bf = Value::Map();
+            bf.Set("pos", NopV3(beforePos));
+            bf.Set("heading", Value::Float(beforeRot));
+            Value af = Value::Map();
+            af.Set("pos", NopV3(dp.result.pos));
+            af.Set("heading", Value::Float(dp.result.rotZ));
+            mv.Set("before", std::move(bf));
+            mv.Set("after", std::move(af));
+            mv.Set("distance", Value::Float(dist));
+            mv.Set("steps", Value::Int(dp.result.steps));
+            moved.Items().push_back(std::move(mv));
+            if (area.exterior) {
+                const int gx = navops::GridOf(dp.result.pos.x), gy = navops::GridOf(dp.result.pos.y);
+                if (gx != area.gx || gy != area.gy) {
+                    auto g = sv.grid.find(std::make_tuple(area.world, gx, gy));
+                    if (g != sv.grid.end()) work.extraCells->insert(g->second);
+                    else Warn("the new marker of " + d.door + " lies in grid cell " + std::to_string(gx) + " " + std::to_string(gy) + ", which no scoped plugin has: its door link cannot be made");
+                }
+            }
         }
-        report->Set("doors_needing_marker_fix", std::move(list));
+        report->Set("doors_needing_marker_fix", std::move(need));
+        report->Set("door_markers_moved", std::move(moved));
+        report->Set("doors_for_manual_handling", std::move(manual));
+        return true;
     }
 
     // --- the ops -----------------------------------------------------------------------------------------------------------
@@ -372,6 +634,15 @@
             else if (v->IsString()) eslMode = v->AsString();
         }
         if (eslMode != "auto" && eslMode != "yes" && eslMode != "no") return Fail("bad_op", "esl is auto, yes or no");
+        NopMarkerWork markerWork;
+        markerWork.mode = StrOr(op, "door-markers", "fix");
+        if (markerWork.mode != "fix" && markerWork.mode != "report") return Fail("bad_op", "door-markers is fix or report");
+        if (const Value* v = op.Find("door-marker-ignore-box-over")) {
+            if (v->kind() == Value::Kind::Int) markerWork.ignoreBoxOver = static_cast<double>(v->AsInt());
+            else if (v->kind() == Value::Kind::Float) markerWork.ignoreBoxOver = v->AsFloat();
+            else return Fail("bad_op", "door-marker-ignore-box-over is a number (a box whose half extent in x or y is over it is left out; 0 leaves none out)");
+            if (!(markerWork.ignoreBoxOver >= 0)) return Fail("bad_op", "door-marker-ignore-box-over is 0 or more");
+        }
         for (const char* k : {"split-tjunctions", "empty-navmeshes", "clockwise", "grid"}) {
             const Value* v = op.Find(k);
             if (v && !v->IsString()) return Fail("bad_op", std::string(k) + " is text");
@@ -411,6 +682,23 @@
             uint32_t stored = 0;
             if (!ResolveForm(key, &stored, true) || !doc.Find(stored)) return Fail("not_found", key + " is not in " + doc.name() + ": with patch no the document is the plugin that holds the navmesh");
             const Node& node = *doc.At((*doc.Find(stored))[0]);
+            // The change only counts in the game when this plugin's copy is the one that wins.
+            if (!wantLo && !e.loadOrderPath_.empty() && !e.dataDir_.empty()) {
+                NopLo wlo;
+                const OpResult keepRes = res;
+                if (NopReadLoadOrder(&wlo)) {
+                    std::vector<std::string> names;
+                    for (const NopFile& f : wlo.files) names.push_back(f.name);
+                    const navfin::View wv = NopViewOf(wlo, names);
+                    auto w = wv.navs.find(key);
+                    if (w != wv.navs.end() && Lower(w->second.file->name) != Lower(doc.name()) && wlo.Find(doc.name()))
+                        Warn(w->second.file->name + "'s copy of " + key + " is the one the load order uses, not " + doc.name() + "'s: dropping " + doc.name() + "'s copy changes nothing in the game (use --from " + w->second.file->name + ", or a patch)");
+                } else {
+                    const std::string why2 = res.message;
+                    res = keepRes;
+                    Warn("the load order could not be read, so it is not known whether " + doc.name() + "'s copy of " + key + " is the one that wins: " + why2);
+                }
+            }
             if (undelete) {
                 if (!(node.flags() & 0x20)) return Fail("not_deleted", key + " is not a deleted record in " + doc.name());
                 std::string from;
@@ -529,6 +817,19 @@
                 for (const std::string& nk : nl->second) holders.insert(all.navs.at(nk).file->name);
         }
         for (const std::string& dk : doorsOf(all)) holders.insert(all.doors.at(dk).file->name);
+        // The winners of the Relevant CELLs and of the world record count too: they are what the patch's context records stand for.
+        for (const std::string& c : area.cells) {
+            auto cw = all.cells.find(c);
+            if (cw != all.cells.end()) holders.insert(cw->second.file->name);
+        }
+        if (area.exterior) {
+            const NopFile* wf = nullptr;
+            for (const NopFile& f : lo.files) {
+                const Record* wr = NopRecordIn(*f.nf->plugin, area.world);
+                if (wr && wr->type == "WRLD") wf = &f;
+            }
+            if (wf) holders.insert(wf->name);
+        }
         std::vector<std::string> loWinning;
         std::vector<std::string> others;  // LO Winning Plugins that are not Compiled Masters
         for (const std::string& h : holders) {
@@ -543,7 +844,7 @@
             branch = "2.4";
             scope = "pair";
         } else if (others.empty()) {
-            branch = "2.6";
+            branch = "2.4-compiled";  // other plugins hold records, all of them Compiled Masters already: the same as 2.4
             scope = "pair";
         } else {
             branch = "2.5";
@@ -572,7 +873,12 @@
             std::string given = StrOr(op, "name", "");
             if (!given.empty()) {
                 patchName = given;
-                if (patchName.find('.') == std::string::npos) patchName += ".esp";
+                if (patchName.find_first_of("\\/:") != std::string::npos) return Fail("bad_op", "name is a plugin's file name, with no folder (" + patchName + "): the folder is --out-dir");
+                {
+                    const std::string low = Lower(patchName);
+                    auto ends = [&](const char* x) { const size_t n = strlen(x); return low.size() >= n && low.compare(low.size() - n, n, x) == 0; };
+                    if (!ends(".esp") && !ends(".esm") && !ends(".esl")) patchName += ".esp";
+                }
                 if (patchName.size() > navops::kMaxPatchName) return Fail("patch_name_too_long", patchName + " is longer than " + std::to_string(navops::kMaxPatchName) + " characters");
             } else {
                 const navops::PatchNameResult pn = navops::PatchName(navops::BaseName(dName), navops::BaseName(oName), scope == "load-order");
@@ -612,7 +918,19 @@
             if (!AddMaster(m, false, e.dataDir_, true, true)) return false;
         }
         const navfin::View sv = NopViewOf(lo, scoped);
-        // The area again by the scoped view (it is what is copied).
+        // The cells the patch carries as context come from the Scoped Plugins: where a plugin outside them wins the cell, the patch's copy
+        // is older than the load order's and a patch loaded last would revert that plugin's cell data.
+        {
+            std::vector<std::string> older;
+            for (const std::string& c : area.cells) {
+                auto sw = sv.cells.find(c);
+                auto aw = all.cells.find(c);
+                if (sw != sv.cells.end() && aw != all.cells.end() && sw->second.file != aw->second.file)
+                    older.push_back(proper(c) + ": the patch takes " + sw->second.file->name + "'s, the load order uses " + aw->second.file->name + "'s");
+            }
+            if (!older.empty()) Warn("the patch's context cells are older than the load order's for " + std::to_string(older.size()) + " cell(s) (cells_older_than_load_order): scope load-order takes the winners");
+            rep.Set("cells_older_than_load_order", NopStrList(older));
+        }
         // 5. the winning cells, as context.
         {
             Value cl = Value::List();
@@ -694,9 +1012,40 @@
             rep.Set("necessary_records", std::move(nr));
             rep.Set("destination_cells", NopStrList(destCells));
         }
-        // 9. the door markers that the drop leaves on no live navmesh (before the drop is written: the dropped navmesh as it was).
-        navfin::Nav before;
-        const bool haveBefore = NopDocNav(key, &before);
+        // The doors whose XNDP names the dropped navmesh (whichever plugin's copy wins): they are in the patch, so that nothing is left
+        // pointing at a triangle of a navmesh that is gone from the cell. Finalize decides their XNDP; what it leaves is taken off below.
+        std::vector<std::string> doorsNamingDropped;
+        {
+            for (const auto& [rk, rw] : sv.refs) {
+                const ScanDoor& d = sv.Door(rw);
+                if (d.deleted || !d.hasXndp || d.xndpKey != key) continue;
+                uint32_t st = 0;
+                if (!(ResolveForm(rk, &st, true) && doc.Find(st))) {
+                    if (!NopCopyFrom(rw.file->name, rk)) return false;
+                }
+                doorsNamingDropped.push_back(rk);
+            }
+            for (const auto& [rk, rw] : all.refs) {
+                const ScanDoor& d = all.Door(rw);
+                if (d.deleted || !d.hasXndp || d.xndpKey != key) continue;
+                auto sw = sv.refs.find(rk);
+                if (sw == sv.refs.end() || sw->second.file != rw.file)
+                    Warn("door " + proper(rk) + " in " + rw.file->name + " names " + key + " in its XNDP, and " + rw.file->name + " is not among the scoped plugins: the patch cannot fix that XNDP (scope load-order includes it)");
+            }
+            rep.Set("doors_naming_dropped_navmesh", NopStrList(doorsNamingDropped));
+        }
+        // 9. the door markers that the drop leaves on no live navmesh. Judged against the navmesh as the game used it before the drop:
+        // the winning copy of the load order, and the Dropped NAVM Plugin's copy (the one the patch holds).
+        std::vector<navfin::Nav> befores;
+        {
+            navfin::Nav b;
+            auto w = all.navs.find(key);
+            if (w != all.navs.end())
+                if (const NopFile* wf = lo.Find(w->second.file->name))
+                    if (NopNavIn(*wf, key, &b)) befores.push_back(std::move(b));
+            navfin::Nav b2;
+            if (NopDocNav(key, &b2)) befores.push_back(std::move(b2));
+        }
         std::vector<navops::MarkerDoor> markerDoors;
         {
             for (const std::string& dk : doorKeys) {
@@ -737,24 +1086,41 @@
             dr.Set("vertices", Value::Int(static_cast<int64_t>(verts)));
             rep.Set("drop", std::move(dr));
         }
+        std::set<std::string> extraCells;
         {
             std::vector<const navfin::Nav*> live;
             for (const navfin::Nav& n : liveNavs) live.push_back(&n);
-            const std::vector<navops::MarkerDoor> needing = haveBefore ? navops::MarkersLeftOnNothing(markerDoors, before, live) : std::vector<navops::MarkerDoor>();
-            NopFixDoorMarkers(needing, &rep);
+            std::vector<navops::MarkerDoor> needing;
+            for (const navfin::Nav& b : befores)
+                for (const navops::MarkerDoor& d : navops::MarkersLeftOnNothing(markerDoors, b, live))
+                    if (std::none_of(needing.begin(), needing.end(), [&](const navops::MarkerDoor& x) { return x.door == d.door; })) needing.push_back(d);
+            markerWork.droppedKey = key;
+            markerWork.navPlugins = scoped;
+            markerWork.extraCells = &extraCells;
+            if (!NopFixDoorMarkers(markerWork, needing, lo, sv, area, &rep)) return false;
+            rep.Set("door_markers", Value::Str(markerWork.mode));
+            rep.Set("door_marker_ignore_box_over", Value::Float(markerWork.ignoreBoxOver));
         }
-        // Finalize the cell in the patch: it reads the scoped plugins and the patch.
-        fin.Set("cell", Value::Str(area.cellKey));
-        finForced_ = scoped;
-        const bool finOk = OpFinalizeNavmesh(fin);
-        finForced_.clear();
-        std::string finRep = res.report;
-        res.report.clear();
-        if (!finOk) return false;
+        // Finalize the cell in the patch (and the cell a moved marker lies in): it reads the scoped plugins and the patch.
+        std::vector<std::string> finCells{area.cellKey};
+        for (const std::string& c : extraCells) finCells.push_back(c);
         {
-            Value fv;
-            std::string perr;
-            if (ParseJson(finRep, &fv, &perr)) rep.Set("finalize", std::move(fv));
+            Value fvList = Value::List();
+            for (size_t fi = 0; fi < finCells.size(); ++fi) {
+                fin.Set("cell", Value::Str(finCells[fi]));
+                finForced_ = scoped;
+                const bool finOk = OpFinalizeNavmesh(fin);
+                finForced_.clear();
+                std::string finRep = res.report;
+                res.report.clear();
+                if (!finOk) return false;
+                Value fv;
+                std::string perr;
+                if (!ParseJson(finRep, &fv, &perr)) continue;
+                if (fi == 0) rep.Set("finalize", std::move(fv));
+                else fvList.Items().push_back(std::move(fv));
+            }
+            if (!fvList.Items().empty()) rep.Set("finalize_other_cells", std::move(fvList));
         }
         {
             std::vector<std::string> added;
@@ -762,19 +1128,83 @@
                 if (!formsBefore.count(f)) added.push_back(f);
             rep.Set("step8_added", NopStrList(added));
         }
-        // 10. ITMs, 11. masters.
+        // A door whose XNDP still names the dropped navmesh (finalize found its marker on no live navmesh and no door link named it):
+        // the navmesh is at the bottom of the world, so the XNDP goes.
         {
-            const size_t skippedBefore = res.skipped.size();
+            std::vector<std::string> cleared;
+            std::vector<std::pair<Path, std::string>> naming;
+            uint32_t droppedStored = 0;
+            if (ResolveForm(key, &droppedStored, true)) {
+                std::function<void(const Node&, Path&)> walk = [&](const Node& n, Path& at) {
+                    for (uint32_t i = 0; i < n.children.size(); ++i) {
+                        const Node& c = *n.children[i];
+                        at.push_back(i);
+                        if (c.isGroup) {
+                            walk(c, at);
+                        } else if (!SigIs(c.sig(), "TES4") && TypeOf(c) == "REFR") {
+                            OwnedBody b;
+                            if (LoadBody(c, &b)) {
+                                const size_t sub = FindSub(b, "XNDP");
+                                if (sub != SIZE_MAX && b.subs[sub].size >= 4 && U32(b.subs[sub].data) == droppedStored) naming.push_back({at, FormKey(c.formId())});
+                            }
+                        }
+                        at.pop_back();
+                    }
+                };
+                Path at;
+                walk(doc.root(), at);
+            }
+            for (const auto& [p, form] : naming) {
+                const Node& node = *doc.At(p);
+                OwnedBody b;
+                if (!LoadBody(node, &b)) return false;
+                const size_t sub = FindSub(b, "XNDP");
+                b.subs.erase(b.subs.begin() + static_cast<std::ptrdiff_t>(sub));
+                PutRecord(p, WithBody(node, b));
+                Changed(form, "drop-navmesh", "XNDP", key, "removed");
+                cleared.push_back(form);
+            }
+            rep.Set("doors_xndp_cleared", NopStrList(cleared));
+        }
+        // 10. cleaning: records identical to the copy the patch's masters give them, then the ITMs (identical to the defining master).
+        {
+            std::vector<std::string> gone, stays;
+            const std::set<std::string> formsBefore2 = NopDocForms();
+            if (!NopCleanIdentical(lo, scoped, &gone, &stays)) return false;
+            rep.Set("identical_removed", NopStrList(gone));
+            rep.Set("identical_kept_with_children", NopStrList(stays));
             Value clean = Value::Map();
             clean.Set("op", Value::Str("clean-itm"));
             if (!OpClean(clean, false, true)) return false;
             rep.Set("itm_removed", Value::Int(static_cast<int64_t>(res.counts["itm_removed"])));
-            (void)skippedBefore;
+            // Navmeshes the cleaning removed take their info entries with them (the Creation Kit's resave does the same).
+            std::set<std::string> removedNavs;
+            {
+                const std::set<std::string> formsPost = NopDocForms();
+                for (const std::string& f : formsBefore2) if (f.rfind("NAVM ", 0) == 0 && !formsPost.count(f)) removedNavs.insert(navfin::LowerKey(f.substr(5)));
+            }
+            size_t entriesGone = 0, listsFixed = 0;
+            if (!NopDropNaviEntries(removedNavs, &entriesGone, &listsFixed)) return false;
+            rep.Set("navi_entries_dropped", Value::Int(static_cast<int64_t>(entriesGone)));
+            rep.Set("navi_lists_fixed", Value::Int(static_cast<int64_t>(listsFixed)));
         }
+        // 11. masters: one nothing points at stays when its plugin holds a copy of a record the patch overrides (the patch patches for it).
         {
             const std::vector<std::string> mastersBefore = e.masters_;
+            std::set<std::string> keepLow;
+            for (const std::string& form : NopDocForms()) {
+                const std::string fkey = navfin::LowerKey(form.substr(form.find(' ') + 1));
+                for (const std::string& sname : scoped) {
+                    const NopFile* f = lo.Find(sname);
+                    if (f && NopRecordIn(*f->nf->plugin, fkey)) keepLow.insert(Lower(sname));
+                }
+            }
             Value cm = Value::Map();
             cm.Set("op", Value::Str("clean-masters"));
+            Value keepList = Value::List();
+            for (const std::string& m : mastersBefore)
+                if (keepLow.count(Lower(m))) keepList.Items().push_back(Value::Str(m));
+            cm.Set("keep", std::move(keepList));
             if (!OpCleanMasters(cm)) return false;
             std::vector<std::string> removed;
             for (const std::string& m : mastersBefore)
@@ -929,7 +1359,14 @@
         std::vector<std::string> external;
         if (!e.loadOrderPath_.empty() && !cellKey.empty()) {
             NopLo lo;
-            if (NopReadLoadOrder(&lo)) {
+            const OpResult keepRes = res;
+            bool readLo = NopReadLoadOrder(&lo);
+            if (!readLo) {
+                const std::string why2 = res.message;
+                res = keepRes;
+                Warn("the load order could not be read, so what other plugins hold of " + key + " was not looked for: " + why2);
+            }
+            if (readLo) {
                 const View all = NopViewOf(lo, [&] {
                     std::vector<std::string> n;
                     for (const NopFile& f : lo.files) n.push_back(f.name);

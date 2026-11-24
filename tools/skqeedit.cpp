@@ -1641,6 +1641,10 @@ int CmdOneOp(const std::wstring& opName, const std::vector<std::wstring>& args) 
                 fprintf(stderr, "%ls: patch no changes the plugin that holds the navmesh: give it (positionally, or --from <plugin> with --data)\n", opName.c_str());
                 return 2;
             }
+            if (o.out.empty() && !o.outDir.empty()) {
+                fprintf(stderr, "%ls: patch no saves the changed plugin under its own name with --out <file>; --out-dir is for a patch\n", opName.c_str());
+                return 2;
+            }
             plugin = (std::filesystem::path(o.data) / std::filesystem::u8path(from)).wstring();
         } else {
             std::error_code ec;

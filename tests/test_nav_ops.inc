@@ -9,6 +9,7 @@
 //   persistent door 000502 stands in cell (3, 3) and leads to door 000503 in the same interior cell; door 000504 in E leads to 000505
 //   in the interior cell 000301. Door 000501's teleport marker, at (3500, 1500, 0), is on C's navmesh.
 
+
 namespace navops_tests {
 
 using namespace navfin_tests;
@@ -59,6 +60,10 @@ void TestNavOpsName() {
         const auto r = PatchName(std::string(70, 'q'), "ignored", true);  // 88; camel 85: 5 off
         CHECK(r.ok && r.camelCased && r.truncatedBy == 5 && r.name == "Q" + std::string(64, 'q') + "LONAVMPatch.esp" && r.name.size() == 80);
     }
+    // A base name that already ends in " patch" does not say it twice.
+    CHECK(PatchName("Skyrim", "JKs Ryns - CC Tundra patch", false).name == "Skyrim-JKs Ryns - CC Tundra patch.esp");
+    CHECK(PatchName("A Patch", "B patch", false).name == "A-B patch.esp");
+    CHECK(PatchName("X patch", "", false).name == "X patch.esp" && PatchName("patch", "", false).name == "patch patch.esp");
     // Nothing left of a base name: refused.
     {
         const auto r = PatchName(std::string(200, 'z'), "x", false);
@@ -95,6 +100,43 @@ void TestNavOpsPure() {
         std::memcpy(&z0, raw.data() + 20 + 8, 4);
         std::memcpy(&z3, raw.data() + 20 + 3 * 12 + 8, 4);
         CHECK(z0 == kDropZ && z3 == kDropZ + 100.0f);
+    }
+    // The arithmetic is done in double and rounded once: the lowest vertex is exactly -29999 and none is below it, even for heights a float
+    // shift would round under (a z a few ulps above the lowest).
+    {
+        uint32_t seed = 12345;
+        auto rnd = [&seed]() {
+            seed = seed * 1664525u + 1013904223u;
+            return seed >> 8;
+        };
+        bool exact = true, noneBelow = true;
+        for (int i = 0; i < 20000; ++i) {
+            const float lo = 100.0f + static_cast<float>(rnd() % 90000) / 10.0f + static_cast<float>(rnd() % 1000) / 1000.0f;
+            float z1 = lo, z2 = lo;
+            for (unsigned k = 0, n = 1 + rnd() % 40; k < n; ++k) z1 = std::nextafter(z1, 1e9f);
+            for (unsigned k = 0, n = 1 + rnd() % 4000; k < n; ++k) z2 = std::nextafter(z2, 1e9f);
+            Nav m;
+            m.verts = {{0, 0, z1}, {1, 0, lo}, {2, 0, z2}, {3, 0, lo + 20000.0f}};
+            float sh = 0, lw = 0;
+            DropToFloor(&m, &sh, &lw);
+            exact = exact && m.verts[1].z == kDropZ;
+            for (const auto& v : m.verts) noneBelow = noneBelow && v.z >= kDropZ;
+            // Monotonic: a higher vertex never ends lower.
+            noneBelow = noneBelow && (z1 > z2 || m.verts[0].z <= m.verts[2].z) && m.verts[2].z <= m.verts[3].z;
+            // The byte form gives the same numbers.
+            Mesh mm = CMesh();
+            mm.verts[0][2] = z1, mm.verts[1][2] = lo, mm.verts[2][2] = z2, mm.verts[3][2] = lo + 20000.0f;
+            Bytes raw = Nvnm(mm);
+            size_t cnt = 0;
+            float sh2 = 0, lw2 = 0;
+            DropNvnmBytes(&raw, &sh2, &lw2, &cnt);
+            for (int v = 0; v < 4; ++v) {
+                float zb;
+                std::memcpy(&zb, raw.data() + 20 + v * 12 + 8, 4);
+                exact = exact && zb == m.verts[static_cast<size_t>(v)].z;
+            }
+        }
+        CHECK(exact && noneBelow);
     }
     // Grid cells.
     CHECK(GridOf(0) == 0 && GridOf(4095.9f) == 0 && GridOf(4096) == 1 && GridOf(-0.5f) == -1 && GridOf(-4096) == -1 && GridOf(-4097) == -2);
@@ -193,16 +235,49 @@ struct SkyOpts {
     bool noDoors = false;
     bool replacement = false;     // a second navmesh 000802 in C that covers the door marker
     bool navi = true;
+    bool noDoorLink = false;      // C's navmesh has no door link for the persistent door (its XNDP still names the navmesh)
+    bool originalAway = false;    // Skyrim.esm's copy of C's navmesh lies far from the door marker (a later plugin's copy covers it)
+    bool markerFix = false;       // what the door-marker procedure needs: a box on the door base, land in C, a navmesh 000803 east of the marker
 };
+
+Mesh Flat(float z, float dx = 0) {
+    Mesh m = CMesh();
+    for (auto& v : m.verts) v[2] = z, v[0] += dx;
+    Regrid(m);
+    return m;
+}
+
+// East of the door marker (3500, 1500): x 3600..4000.
+Mesh EastMesh() {
+    Mesh g = CMesh();
+    g.verts = {{3600, 1000, 0}, {4000, 1000, 0}, {4000, 2000, 0}, {3600, 2000, 0}};
+    Regrid(g);
+    return g;
+}
+
+Bytes LandRec(uint32_t id) {
+    Bytes v;
+    F32(&v, 0.0f);
+    v.insert(v.end(), 33 * 33 + 3, 0);
+    return Rec("LAND", 0, id, Sub("VHGT", v));
+}
+
+Bytes ObndBytes(int x1, int y1, int z1, int x2, int y2, int z2) {
+    Bytes b;
+    for (int v : {x1, y1, z1, x2, y2, z2}) U16(&b, static_cast<uint16_t>(static_cast<int16_t>(v)));
+    return b;
+}
 
 // Skyrim.esm: the world above.
 void WriteSky(NopsWorld& w, const SkyOpts& o = {}) {
-    Mesh c = MeshC(), e = EMesh();
-    if (!o.noDoors) c.doors.push_back({1, 3834344435u, 0x500}), c.tris[1].word |= 0x400;
+    Mesh c = o.originalAway ? Flat(0, -2500) : MeshC(), e = EMesh();
+    if (!o.noDoors && !o.noDoorLink && !o.originalAway) c.doors.push_back({1, 3834344435u, 0x500}), c.tris[1].word |= 0x400;
     std::vector<CellDef> cells;
     CellDef cc{0x100, 0, 0, {{0x800, c}}, {}, {}};
     Mesh g = CMesh();  // the replacement: flat, same place
     if (o.replacement) cc.navs.push_back({0x802, g});
+    const Mesh east = EastMesh();
+    if (o.markerFix) cc.navs.push_back({0x803, east}), cc.refs = LandRec(0x150);
     CellDef ce{0x101, 1, 0, {{0x801, e}}, {}, {}};
     if (!o.noDoors) ce.refs = DoorAt(0x504, 0x505, 5200, 1500, 0, 4500, 1500, 0);
     cells.push_back(cc);
@@ -226,7 +301,10 @@ void WriteSky(NopsWorld& w, const SkyOpts& o = {}) {
     // The first Group(Label("CELL")) is a top group: two of them are written; the second holds the other interior cell.
     std::vector<Bytes> nvmi{Nvmi({0x800}, c), Nvmi({0x801}, e)};
     if (o.replacement) nvmi.push_back(Nvmi({0x802}, g));
-    Bytes door = Group(Label("DOOR"), 0, Rec("DOOR", 0, 0x900, Sub("EDID", Str("TestDoor"))));
+    if (o.markerFix) nvmi.push_back(Nvmi({0x803}, east));
+    Bytes doorBody = Sub("EDID", Str("TestDoor"));
+    if (o.markerFix) doorBody = Join({doorBody, Sub("OBND", ObndBytes(-5, -50, 0, 5, 50, 200))});
+    Bytes door = Group(Label("DOOR"), 0, Rec("DOOR", 0, 0x900, doorBody));
     Bytes groups = Join({door, o.navi ? Navi(nvmi, false) : Bytes{}, Wrld(cells, persist), interior});
     WriteStub(w.dir / L"Skyrim.esm", 1, {}, groups);
 }
@@ -234,13 +312,6 @@ void WriteSky(NopsWorld& w, const SkyOpts& o = {}) {
 // A plugin that overrides the navmeshes given (cell id, grid position, navmesh id, mesh) of the master's world.
 void WriteOverride(NopsWorld& w, const wchar_t* file, uint32_t flags, std::initializer_list<const char*> masters, const std::vector<CellDef>& cells, const Bytes& extra = {}) {
     WriteStub(w.dir / file, flags, masters, Join({Wrld(cells), extra}));
-}
-
-Mesh Flat(float z, float dx = 0) {
-    Mesh m = CMesh();
-    for (auto& v : m.verts) v[2] = z, v[0] += dx;
-    Regrid(m);
-    return m;
 }
 
 // The empty patch the op fills: a plugin with a header only.
@@ -344,6 +415,14 @@ void TestNavOpsQuestions() {
         CHECK(!e3.r.ok && e3.r.code == "patch_name_exists");
         NopRun e4(w, R"({"op":"drop-navmesh","navmesh":"Skyrim.esm:000800","patch":"yes","name":"My Patch"})");
         CHECK(e4.r.ok && e4.Str("patch_name") == "My Patch.esp");
+        NopRun e4b(w, R"({"op":"drop-navmesh","navmesh":"Skyrim.esm:000800","patch":"yes","name":"Mine.v2"})");
+        CHECK(e4b.r.ok && e4b.Str("patch_name") == "Mine.v2.esp");
+        NopRun e4c(w, R"({"op":"drop-navmesh","navmesh":"Skyrim.esm:000800","patch":"yes","name":"Mine.ESM"})");
+        CHECK(e4c.r.ok && e4c.Str("patch_name") == "Mine.ESM");
+        NopRun e4d(w, R"({"op":"drop-navmesh","navmesh":"Skyrim.esm:000800","patch":"yes","name":"..\\Mine.esp"})");
+        CHECK(!e4d.r.ok && e4d.r.code == "bad_op");
+        NopRun e4e(w, R"({"op":"drop-navmesh","navmesh":"Skyrim.esm:000800","patch":"yes","name":"sub/Mine.esp"})");
+        CHECK(!e4e.r.ok && e4e.r.code == "bad_op");
         NopRun e5(w, std::string(R"({"op":"drop-navmesh","navmesh":"Skyrim.esm:000800","patch":"yes","name":")") + std::string(90, 'n') + R"(.esp"})");
         CHECK(!e5.r.ok && e5.r.code == "patch_name_too_long");
         // The output folder counts too.
@@ -428,7 +507,8 @@ void TestNavOpsDropPatch() {
     if (!HasRec(out, 0x500)) puts(("DBG " + ResultJson(run.r)).c_str());
     CHECK(HasRec(out, 0x500));
     CHECK(!XndpOf(out, 0x500).has);
-    // Doors whose marker lies in the dropped navmesh's cell and now land on no live navmesh are reported, not moved.
+    // Doors whose marker lies in the dropped navmesh's cell and now land on no live navmesh: the procedure runs for them; this world's
+    // door base has no box, so there is no place to put a marker and the door goes to manual handling, with the reason.
     {
         const Value* d = run.Get("doors_needing_marker_fix");
         CHECK(d && d->kind() == Value::Kind::List && d->Items().size() == 1);
@@ -438,17 +518,49 @@ void TestNavOpsDropPatch() {
             const Value* m = x.Find("marker");
             CHECK(m && m->Items().size() == 3 && m->Items()[0].AsFloat() == 3500.0 && m->Items()[1].AsFloat() == 1500.0 && m->Items()[2].AsFloat() == 0.0);
         }
+        const Value* man = run.Get("doors_for_manual_handling");
+        CHECK(man && man->Items().size() == 1);
+        if (man && man->Items().size() == 1) {
+            const Value* why = man->Items()[0].Find("reason");
+            CHECK(why && why->AsString().find("OBND") != std::string::npos);
+            CHECK(man->Items()[0].Find("door") && man->Items()[0].Find("door")->AsString() == "Skyrim.esm:000500");
+        }
+        const Value* mv = run.Get("door_markers_moved");
+        CHECK(mv && mv->Items().empty());
         bool warned = false;
-        for (const std::string& s : run.r.warnings) warned = warned || (s.find("teleport marker") != std::string::npos && s.find("no longer lands") != std::string::npos);
+        for (const std::string& s : run.r.warnings) warned = warned || (s.find("teleport marker") != std::string::npos && s.find("no place for a new one") != std::string::npos);
         CHECK(warned);
+        // door-markers report: the doors are listed and left alone.
+        NopRun rp(w, R"({"op":"drop-navmesh","navmesh":"Skyrim.esm:000800","patch":"yes","door-markers":"report"})");
+        CHECK(rp.r.ok);
+        const Value* d2 = rp.Get("doors_needing_marker_fix");
+        CHECK(d2 && d2->Items().size() == 1);
+        const Value* man2 = rp.Get("doors_for_manual_handling");
+        CHECK(man2 && man2->Items().empty());
+        bool warned2 = false;
+        for (const std::string& s : rp.r.warnings) warned2 = warned2 || (s.find("no longer lands") != std::string::npos);
+        CHECK(warned2);
+        NopRun bad(w, R"({"op":"drop-navmesh","navmesh":"Skyrim.esm:000800","patch":"yes","door-markers":"move"})");
+        CHECK(!bad.r.ok && bad.r.code == "bad_op");
+        NopRun bad2(w, R"({"op":"drop-navmesh","navmesh":"Skyrim.esm:000800","patch":"yes","door-marker-ignore-box-over":-1})");
+        CHECK(!bad2.r.ok && bad2.r.code == "bad_op");
+        NopRun ok2(w, R"({"op":"drop-navmesh","navmesh":"Skyrim.esm:000800","patch":"yes","door-marker-ignore-box-over":0})");
+        CHECK(ok2.r.ok);
     }
     // Clean: the records that equal the load order's are gone, masters nothing points at are gone.
     CHECK(!HasRec(out, 0x801));  // E's navmesh: unchanged by the finalize (nothing links to it any more)
+    // Its info entry left with it (the Creation Kit's resave drops the entry of a navmesh the cleaning removed; it never adds one).
+    {
+        std::vector<NviRead> navi = ReadNavi(out);
+        CHECK(NaviOf(navi, 0x801) == nullptr);
+        CHECK(run.Get("navi_entries_dropped") && run.Get("navi_entries_dropped")->AsInt() >= 0);
+    }
     CHECK(!HasRec(out, 0x501) && !HasRec(out, 0x300));  // the partner door and the interior cell: context only
+    // The Override Plugin stays a master: its records here are Skyrim.esm's FormIDs, so nothing points at it, but the patch overrides its
+    // winning copy of the navmesh, which is patching for it (a sorter must not put the patch before it).
     auto masters = MastersOfBytes(out);
-    CHECK(!masters.empty() && masters[0] == "Skyrim.esm");
-    CHECK(std::find(masters.begin(), masters.end(), "Update.esm") == masters.end());
-    CHECK(!run.List("masters_removed").empty());
+    CHECK((masters == std::vector<std::string>{"Skyrim.esm", "Update.esm"}));
+    CHECK(!Has(run.List("masters_removed"), "Update.esm"));
     // ESL-flagged: the patch holds overrides only.
     CHECK(run.Get("esl_flagged") && run.Get("esl_flagged")->AsBool());
     {
@@ -465,7 +577,7 @@ void TestNavOpsDropPatch() {
         auto p = Plugin::FromMemory(o2.data(), o2.size(), "x.esp", g_catalog, &err);
         CHECK(p && !p->info().esl);
     }
-    // Run again on its own result: nothing more to do (the navmesh is dropped already).
+    // The same inputs give the same patch.
     {
         const Bytes first = out;
         NopRun again(w, kDrop);
@@ -496,10 +608,10 @@ void TestNavOpsReplacement() {
     CHECK(g.found && g.doors.size() == 1);
 }
 
-// Scopes: only Update.esm / Skyrim.esm hold records (2.4); a plugin that is a Compiled Master holds one (2.6, nothing asked);
+// Scopes: only Update.esm / Skyrim.esm hold records (2.4); a plugin that is a Compiled Master holds one (2.4-compiled, nothing asked);
 // another plugin holds one (2.5: asked, pair and load-order).
 void TestNavOpsScope() {
-    // 2.6: Update.esm (a base master: among the Compiled Masters) holds E's navmesh; Skyrim.esm holds F and ModC.esp overrides it.
+    // 2.4-compiled: Update.esm (a base master: among the Compiled Masters) holds E's navmesh; Skyrim.esm holds F and ModC.esp overrides it.
     {
         NopsWorld w(L"skqeedit_nops4");
         WriteSky(w);
@@ -509,7 +621,9 @@ void TestNavOpsScope() {
         NopRun run(w, kDrop);
         CHECK(run.r.ok);
         if (!run.r.ok) printf("  %s: %s\n", run.r.code.c_str(), run.r.message.c_str());
-        CHECK(run.Str("scope_branch") == "2.6" && run.Str("scope") == "pair" && Has(run.List("lo_winning_plugins"), "Update.esm"));
+        CHECK(run.Str("scope_branch") == "2.4-compiled" && run.Str("scope") == "pair" && Has(run.List("lo_winning_plugins"), "Update.esm"));
+        // ModC.esp (not a base master) is the Override Plugin: it stays a master of the patch.
+        CHECK(Has(MastersOfBytes(run.Out()), "ModC.esp") && Has(MastersOfBytes(run.Out()), "Skyrim.esm"));
         CHECK(run.Str("patch_name") == "Skyrim-ModC patch.esp");
         // The Compiled Masters, in load order: Skyrim, Update (a base master), ModC.
         CHECK((run.List("compiled_masters") == std::vector<std::string>{"Skyrim.esm", "Update.esm", "ModC.esp"}));
@@ -837,20 +951,23 @@ void TestNavOpsDelete() {
     SkyOpts so;
     so.replacement = true;
     WriteSky(w, so);
-    // Ext.esp (master Mine.esp) has a door that names X in its XNDP: another plugin's reference, only listed.
+    // Ext.esp (masters Skyrim.esm and Mine.esp) holds what points at X from outside: a door whose XNDP names it, an override of C's navmesh
+    // with an edge link to it, and a navmesh info entry that lists it. It is in the load order, so the op finds and lists each.
     {
-        Bytes door = DoorAt(0x01000500, 0, 0, 0, 0, 100, 100, 0, Xndp(0x00000800, 0));
-        Bytes tes4 = Join({Sub("HEDR", Hedr(1.71f, 0, 0x801)), Sub("MAST", Str("Mine.esp")), Sub("DATA", Bytes(8, 0)), Sub("INTV", Bytes{1, 0, 0, 0})});
-        Bytes file = Join({Rec("TES4", 0, 0, tes4)});
-        std::ofstream o(w.dir / L"Ext.esp", std::ios::binary);
-        o.write(reinterpret_cast<const char*>(file.data()), static_cast<std::streamsize>(file.size()));
+        Mesh cl = MeshC();
+        cl.tris[0].n[1] = 0;
+        cl.tris[0].word |= 2;
+        cl.links.push_back({0, 0x01000800, 0});
+        Bytes door = DoorAt(0x02000500, 0, 0, 0, 0, 100, 100, 0, Xndp(0x01000800, 0), 0x400);
+        Bytes groups = Join({Navi({Nvmi({0x800, 0, {0x01000800}}, cl)}, false), Wrld({{0x100, 0, 0, {{0x800, cl}}, {}, {}}}, door)});
+        WriteStub(w.dir / L"Ext.esp", 0, {"Skyrim.esm", "Mine.esp"}, groups);
     }
     const Bytes mine = MineBytes({});
     {
         std::ofstream o(w.dir / L"Mine.esp", std::ios::binary);
         o.write(reinterpret_cast<const char*>(mine.data()), static_cast<std::streamsize>(mine.size()));
     }
-    w.LoadOrder({"Mine.esp"});
+    w.LoadOrder({"Mine.esp", "Ext.esp"});
     const std::string del = R"({"op":"delete-navmesh","navmesh":"Mine.esp:000800"})";
     NopRun run(w, del, mine, "Mine.esp");
     CHECK(run.r.ok);
@@ -879,12 +996,21 @@ void TestNavOpsDelete() {
         CHECK(ic && std::find(ic->edge.begin(), ic->edge.end(), 0x01000800u) == ic->edge.end());
         CHECK(run.Get("links_removed") && run.Get("links_removed")->AsInt() == 1);
     }
-    // What another plugin holds is listed, not edited.
+    // What another plugin holds is listed, not edited: the door's XNDP, the edge link in C's navmesh, the info entry that lists it.
     {
         auto ext = run.List("external_references");
-        bool door = false;
-        for (const std::string& s : ext) door = door || (s.find("Ext.esp") != std::string::npos && s.find("XNDP") != std::string::npos);
-        CHECK(door || ext.empty());
+        bool door = false, link = false, info = false;
+        for (const std::string& line : ext) {
+            door = door || (line.find("ext.esp:000500") != std::string::npos && line.find("XNDP names it") != std::string::npos);
+            link = link || (line.find("navmesh skyrim.esm:000800 in Ext.esp") != std::string::npos && line.find("1 edge link(s) to it") != std::string::npos);
+            info = info || (line.find("Ext.esp") != std::string::npos && line.find("lists it") != std::string::npos);
+        }
+        CHECK(door && link && info);
+        if (!(door && link && info)) {
+            printf("  external_references (%zu):\n", ext.size());
+            for (const std::string& line : ext) printf("    %s\n", line.c_str());
+        }
+        CHECK(ext.size() == 3);
     }
     // An override of a master's navmesh is not deleted: drop-navmesh is the way.
     NopRun ov(w, R"({"op":"delete-navmesh","navmesh":"Skyrim.esm:000800"})", mine, "Mine.esp");
@@ -905,6 +1031,293 @@ void TestNavOpsDelete() {
     }
 }
 
+// --- the review's findings ----------------------------------------------------------------------------------------------------
+
+float FloatAt(const Bytes& b, size_t at) {
+    float f = 0;
+    if (at + 4 <= b.size()) std::memcpy(&f, b.data() + at, 4);
+    return f;
+}
+
+bool Warned(const OpResult& r, const char* a, const char* b = "") {
+    for (const std::string& w : r.warnings)
+        if (w.find(a) != std::string::npos && w.find(b) != std::string::npos) return true;
+    return false;
+}
+
+// The door-marker procedure: the door's marker (3500, 1500) lay on the navmesh that is dropped; the live navmesh 000803 starts at x 3600.
+// The partner door's XTEL moves to the first step on it (3400 + 8 x 25 = 3600), facing away from the door (east), the door links to 000803.
+void TestNavOpsDoorMarkerFix() {
+    NopsWorld w(L"skqeedit_nops15");
+    SkyOpts so;
+    so.markerFix = true;
+    WriteSky(w, so);
+    w.LoadOrder({});
+    NopRun run(w, kDrop);
+    CHECK(run.r.ok);
+    if (!run.r.ok) printf("  %s: %s\n", run.r.code.c_str(), run.r.message.c_str());
+    if (!run.r.ok) return;
+    const Value* need = run.Get("doors_needing_marker_fix");
+    CHECK(need && need->Items().size() == 1);
+    const Value* mv = run.Get("door_markers_moved");
+    CHECK(mv && mv->Items().size() == 1);
+    const Value* man = run.Get("doors_for_manual_handling");
+    CHECK(man && man->Items().empty());
+    if (mv && mv->Items().size() == 1) {
+        const Value& m = mv->Items()[0];
+        CHECK(m.Find("door")->AsString() == "Skyrim.esm:000500" && m.Find("partner")->AsString() == "Skyrim.esm:000501");
+        const Value* b = m.Find("before");
+        const Value* a = m.Find("after");
+        CHECK(b && a && b->Find("pos")->Items()[0].AsFloat() == 3500.0 && b->Find("pos")->Items()[1].AsFloat() == 1500.0);
+        CHECK(a && std::fabs(a->Find("pos")->Items()[0].AsFloat() - 3600.0) < 1e-3 && std::fabs(a->Find("pos")->Items()[1].AsFloat() - 1500.0) < 1e-3);
+        CHECK(a && std::fabs(a->Find("heading")->AsFloat() - 1.5707963) < 1e-4);
+        CHECK(std::fabs(m.Find("distance")->AsFloat() - 100.0) < 1e-2 && m.Find("steps")->AsInt() == 8);
+    }
+    const Bytes out = run.Out();
+    // The partner door is in the patch with the new marker; the door links to the live navmesh.
+    const Bytes xtel = BytesOf(out, 0x501, "XTEL");
+    CHECK(xtel.size() >= 28 && std::fabs(FloatAt(xtel, 4) - 3600.0f) < 1e-3 && std::fabs(FloatAt(xtel, 8) - 1500.0f) < 1e-3);
+    CHECK(xtel.size() >= 28 && std::fabs(FloatAt(xtel, 24) - 1.5707963f) < 1e-4);
+    const XndpRead x = XndpOf(out, 0x500);
+    CHECK(x.has && x.nav == 0x803);
+    PNav g = ReadNav(out, 0x803);
+    CHECK(g.found && g.doors.size() == 1);
+    PNav f = ReadNav(out, 0x800);
+    CHECK(f.found && MinZ(f) == -29999.0f);
+    CHECK(Warned(run.r, "no longer lands") == false);
+    CHECK(run.r.warnings.empty() || !Warned(run.r, "Place it by hand"));
+    // report: the same world, nothing moved.
+    NopRun rp(w, R"({"op":"drop-navmesh","navmesh":"Skyrim.esm:000800","patch":"yes","door-markers":"report"})");
+    CHECK(rp.r.ok);
+    CHECK(rp.Get("door_markers_moved") && rp.Get("door_markers_moved")->Items().empty());
+    CHECK(rp.Get("doors_needing_marker_fix") && rp.Get("doors_needing_marker_fix")->Items().size() == 1);
+    CHECK(!HasRec(rp.Out(), 0x501) || FloatAt(BytesOf(rp.Out(), 0x501, "XTEL"), 4) == 3500.0f);
+    // A box over the limit is left out: a big box on the way blocks the first free step unless "door-marker-ignore-box-over" skips it.
+    // (Nothing big stands in this world: the same answer with the limit off.)
+    NopRun lim(w, R"({"op":"drop-navmesh","navmesh":"Skyrim.esm:000800","patch":"yes","door-marker-ignore-box-over":0})");
+    CHECK(lim.r.ok && lim.Get("door_markers_moved") && lim.Get("door_markers_moved")->Items().size() == 1);
+}
+
+// A door whose XNDP names the dropped navmesh keeps no pointer at it: the original navmesh has no door link for it, the Override
+// Plugin's winning copy of the door does name it, and the patch takes the winner.
+void TestNavOpsStaleXndp() {
+    NopsWorld w(L"skqeedit_nops16");
+    SkyOpts so;
+    so.noDoorLink = true;
+    WriteSky(w, so);
+    Mesh c2 = Flat(50, 5);
+    c2.doors.push_back({1, 3834344435u, 0x500}), c2.tris[1].word |= 0x400;
+    // Update.esm: its navmesh holds the door link, and its copy of the door names triangle 0 of it.
+    {
+        Bytes persist = DoorAt(0x500, 0x501, 100, 100, 0, 3400, 1500, 0, Xndp(0x800, 0), 0x400);
+        WriteStub(w.dir / L"Update.esm", 1, {"Skyrim.esm"}, Wrld({{0x100, 0, 0, {{0x800, c2}}, {}, {}}}, persist));
+    }
+    w.LoadOrder({});
+    NopRun run(w, kDrop);
+    CHECK(run.r.ok);
+    if (!run.r.ok) printf("  %s: %s\n", run.r.code.c_str(), run.r.message.c_str());
+    if (!run.r.ok) return;
+    CHECK(Has(run.List("doors_naming_dropped_navmesh"), "skyrim.esm:000500"));
+    const Bytes out = run.Out();
+    CHECK(HasRec(out, 0x500) && !XndpOf(out, 0x500).has);
+    CHECK(Has(run.List("doors_xndp_cleared"), "Skyrim.esm:000500"));
+    // No door in the patch names the dropped navmesh.
+    {
+        std::string err;
+        auto p = Plugin::FromMemory(out.data(), out.size(), "Out.esp", g_catalog, &err);
+        bool names = false;
+        if (p)
+            for (const Record& r : p->records()) {
+                if (r.type != "REFR") continue;
+                for (const auto& sub : SubsOf(out, r.formId))
+                    if (sub.first == "XNDP" && sub.second.size() >= 4 && (sub.second[0] | sub.second[1] << 8) == 0x800) names = true;
+            }
+        CHECK(p && !names);
+    }
+    CHECK(Has(MastersOfBytes(out), "Update.esm"));
+}
+
+// The winner of a Relevant CELL is an LO Winning Plugin: it is asked about, and a pair patch says its cells are older.
+void TestNavOpsCellWinners() {
+    NopsWorld w(L"skqeedit_nops17");
+    SkyOpts so;
+    so.neighbours = true;
+    WriteSky(w, so);
+    WriteOverride(w, L"Cellr.esp", 0, {"Skyrim.esm"}, {{0x100, 0, 0, {}, {}, {}}});
+    w.LoadOrder({"Cellr.esp"});
+    NopRun ask(w, kDrop);
+    CHECK(!ask.r.ok && ask.r.code == "patch_scope" && ask.r.message.find("Cellr.esp") != std::string::npos);
+    NopRun pair(w, R"({"op":"drop-navmesh","navmesh":"Skyrim.esm:000800","patch":"yes","scope":"pair"})");
+    CHECK(pair.r.ok && Has(pair.List("lo_winning_plugins"), "Cellr.esp"));
+    bool older = false;
+    for (const std::string& l : pair.List("cells_older_than_load_order")) older = older || (l.find("Skyrim.esm:000100") != std::string::npos && l.find("Cellr.esp") != std::string::npos);
+    CHECK(older && Warned(pair.r, "older than the load order"));
+    NopRun lo(w, R"({"op":"drop-navmesh","navmesh":"Skyrim.esm:000800","patch":"yes","scope":"load-order"})");
+    CHECK(lo.r.ok && Has(lo.List("scoped_plugins"), "Cellr.esp") && lo.List("cells_older_than_load_order").empty());
+}
+
+// The door-marker check judges against the copy the game uses (the winner), not the Dropped NAVM Plugin's.
+void TestNavOpsWinningCopy() {
+    NopsWorld w(L"skqeedit_nops18");
+    SkyOpts so;
+    so.originalAway = true;
+    WriteSky(w, so);
+    WriteOverride(w, L"Update.esm", 1, {"Skyrim.esm"}, {{0x100, 0, 0, {{0x800, MeshC()}}, {}, {}}});
+    w.LoadOrder({});
+    NopRun run(w, R"({"op":"drop-navmesh","navmesh":"Skyrim.esm:000800","patch":"yes","door-markers":"report"})");
+    CHECK(run.r.ok);
+    if (!run.r.ok) printf("  %s: %s\n", run.r.code.c_str(), run.r.message.c_str());
+    const Value* d = run.Get("doors_needing_marker_fix");
+    CHECK(d && d->Items().size() == 1);
+}
+
+// A record the patch holds that is the very copy its masters give it goes, even when that copy is not the defining master's.
+void TestNavOpsIdentical() {
+    NopsWorld w(L"skqeedit_nops19");
+    WriteSky(w);
+    // Update.esm moves door 000504's marker: the winning copy differs from Skyrim.esm's, so it is no ITM of its master.
+    WriteOverride(w, L"Update.esm", 1, {"Skyrim.esm"}, {{0x101, 1, 0, {}, DoorAt(0x504, 0x505, 5300, 1500, 0, 4500, 1500, 0), {}}});
+    w.LoadOrder({});
+    NopRun run(w, kDrop);
+    CHECK(run.r.ok);
+    if (!run.r.ok) printf("  %s: %s\n", run.r.code.c_str(), run.r.message.c_str());
+    if (!run.r.ok) return;
+    const Value* nr = run.Get("necessary_records");
+    bool copied = false;
+    if (nr)
+        for (const Value& x : nr->Find("load_doors")->Items()) copied = copied || x.AsString() == "skyrim.esm:000504";
+    CHECK(copied);
+    CHECK(!HasRec(run.Out(), 0x504));
+    CHECK(Has(run.List("identical_removed"), "REFR skyrim.esm:000504"));
+}
+
+// A localized source followed by a plain one in the same op: the plain one's text is copied as it is (the text rules of the first source
+// must not carry over).
+Bytes StringsTable(uint32_t id, const std::string& text) {
+    Bytes b;
+    U32(&b, 1);
+    U32(&b, static_cast<uint32_t>(text.size() + 1));
+    U32(&b, id);
+    U32(&b, 0);
+    b.insert(b.end(), text.begin(), text.end());
+    b.push_back(0);
+    return b;
+}
+
+Bytes InteriorCellWith(uint32_t id, const Bytes& full) {
+    Bytes cell = Join({Sub("EDID", Str("Inside")), Sub("FULL", full), Sub("DATA", Bytes{1, 0})});
+    return Group(Label("CELL"), 0, Group(0, 2, Group(0, 3, Rec("CELL", 0, id, cell))));
+}
+
+void TestNavOpsLocalizedSources() {
+    NopsWorld w(L"skqeedit_nops20");
+    fs::create_directories(w.dir / L"Strings");
+    {
+        Bytes t = StringsTable(1, "Lunar Hall");
+        std::ofstream o(w.dir / L"Strings" / L"Loc_english.STRINGS", std::ios::binary);
+        o.write(reinterpret_cast<const char*>(t.data()), static_cast<std::streamsize>(t.size()));
+    }
+    WriteStub(w.dir / L"Loc.esm", 0x81, {}, InteriorCellWith(0x800, Bytes{1, 0, 0, 0}));
+    WriteStub(w.dir / L"Plain.esp", 0, {}, InteriorCellWith(0x800, Str("Plain Hall")));
+    Fixture f(EmptyPatch(), "P.esp");
+    f.ed->SetDataFolder(w.dir.wstring());
+    const std::string a = R"({"op":"copy-as-override","from":")" + JsonPath(w.dir / L"Loc.esm") + R"(","form":"Loc.esm:000800"})";
+    const std::string b = R"({"op":"copy-as-override","from":")" + JsonPath(w.dir / L"Plain.esp") + R"(","form":"Plain.esp:000800"})";
+    OpResult r1 = f.ed->Apply(Op(a.c_str()));
+    CHECK(r1.ok);
+    if (!r1.ok) printf("  %s: %s\n", r1.code.c_str(), r1.message.c_str());
+    OpResult r2 = f.ed->Apply(Op(b.c_str()));
+    CHECK(r2.ok);
+    if (!r2.ok) printf("  %s: %s\n", r2.code.c_str(), r2.message.c_str());
+    const Bytes out = f.Out();
+    std::string err;
+    auto p = Plugin::FromMemory(out.data(), out.size(), "P.esp", g_catalog, &err);
+    CHECK(p != nullptr);
+    if (!p) return;
+    auto fullOf = [&](uint32_t id) {
+        const Record* r = p->Find(id);
+        if (!r) return std::string("(no record)");
+        for (const Field& fl : p->Fields(*r))
+            if (fl.sig == "FULL" && fl.value.IsString()) return fl.value.AsString();
+        return std::string("(no FULL)");
+    };
+    CHECK(fullOf(0x00000800) == "Lunar Hall");
+    CHECK(fullOf(0x01000800) == "Plain Hall");
+}
+
+// A failed copy names the plugin and the form.
+void TestNavOpsCopyRefusalNamesSource() {
+    NopsWorld w(L"skqeedit_nops21");
+    WriteSky(w);
+    // A localized plugin whose cell text is inline (damage): the op's refusal says which plugin and form.
+    // A localized, string-less source cannot give its text: strings_missing, naming the source.
+    NopsWorld w2(L"skqeedit_nops21b");
+    WriteSky(w2);
+    {
+        // Update.esm flagged localized, with a cell that has a 4-byte text: no strings table beside it.
+        Bytes cell = Join({Sub("EDID", Str("C")), Sub("FULL", Bytes{7, 0, 0, 0}), Sub("DATA", Bytes{0, 0}), Sub("XCLC", navfin_tests::Xclc(0, 0))});
+        Bytes c = Join({Rec("CELL", 0, 0x100, cell), Group(0x100, 6, Group(0x100, 9, Navm(0x800, Flat(30))))});
+        Bytes pc = Rec("CELL", 0x400, 0x200, Join({Sub("EDID", Str("Persistent")), Sub("DATA", Bytes{0, 0}), Sub("XCLC", navfin_tests::Xclc(0, 0))}));
+        Bytes world = Group(Label("WRLD"), 0, Join({Rec("WRLD", 0, kWorldId, Sub("EDID", Str("Tamriel"))), Group(kWorldId, 1, Join({pc, Group(0, 4, Group(0, 5, c))}))}));
+        WriteStub(w2.dir / L"Update.esm", 0x81, {"Skyrim.esm"}, world);
+    }
+    w2.LoadOrder({});
+    NopRun bad(w2, kDrop);
+    CHECK(!bad.r.ok);
+    CHECK(bad.r.message.find("Update.esm") != std::string::npos && bad.r.message.find("copying") != std::string::npos);
+}
+
+// undelete: the plugin's list of deleted navmeshes (NVSI) loses the entry; the record comes back as the master has it.
+void TestNavOpsUndeleteNvsi() {
+    NopsWorld w(L"skqeedit_nops22");
+    WriteSky(w);
+    {
+        Bytes cell = Join({Sub("EDID", Str("Cell")), Sub("DATA", Bytes{0, 0}), Sub("XCLC", navfin_tests::Xclc(0, 0))});
+        Bytes c = Join({Rec("CELL", 0, 0x100, cell), Group(0x100, 6, Group(0x100, 9, DeletedNavm(0x800)))});
+        Bytes pc = Rec("CELL", 0x400, 0x200, Join({Sub("EDID", Str("Persistent")), Sub("DATA", Bytes{0, 0}), Sub("XCLC", navfin_tests::Xclc(0, 0))}));
+        Bytes world = Group(Label("WRLD"), 0, Join({Rec("WRLD", 0, kWorldId, Sub("EDID", Str("Tamriel"))), Group(kWorldId, 1, Join({pc, Group(0, 4, Group(0, 5, c))}))}));
+        Bytes body = Join({Sub("NVER", Bytes{12, 0, 0, 0}), Sub("NVPP", Bytes(8, 0)), Sub("NVSI", Bytes{0x00, 0x08, 0x00, 0x00, 0x77, 0x07, 0x00, 0x00})});
+        Bytes navi = Group(Label("NAVI"), 0, Rec("NAVI", 0, 0x00012FB4, body));
+        WriteStub(w.dir / L"Update.esm", 1, {"Skyrim.esm"}, Join({navi, world}));
+    }
+    w.LoadOrder({});
+    Bytes upd;
+    {
+        std::ifstream in(w.dir / L"Update.esm", std::ios::binary);
+        upd.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+    CHECK(BytesOf(upd, 0x12FB4, "NVSI").size() == 8);
+    NopRun no(w, R"({"op":"undelete-navmesh","navmesh":"Skyrim.esm:000800","patch":"no"})", upd, "Update.esm");
+    CHECK(no.r.ok);
+    if (!no.r.ok) printf("  %s: %s\n", no.r.code.c_str(), no.r.message.c_str());
+    if (!no.r.ok) return;
+    const Bytes nvsi = BytesOf(no.Out(), 0x12FB4, "NVSI");
+    // 0x800 (this navmesh) is off the list; the other entry stays.
+    CHECK(nvsi.size() == 4 && nvsi[0] == 0x77 && nvsi[1] == 0x07);
+    std::string err;
+    Bytes o2 = no.Out();
+    auto p = Plugin::FromMemory(o2.data(), o2.size(), "Update.esm", g_catalog, &err);
+    const Record* r = p ? p->Find(0x800) : nullptr;
+    CHECK(r && (r->flags & 0x20) == 0);
+}
+
+// patch no changes the copy of the plugin it is run on: when a later plugin's copy wins, the result says so.
+void TestNavOpsNoPatchNotWinner() {
+    NopsWorld w(L"skqeedit_nops23");
+    WriteSky(w);
+    WriteOverride(w, L"Update.esm", 1, {"Skyrim.esm"}, {{0x100, 0, 0, {{0x800, Flat(7)}}, {}, {}}});
+    w.LoadOrder({});
+    Bytes sky;
+    {
+        std::ifstream in(w.dir / L"Skyrim.esm", std::ios::binary);
+        sky.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+    NopRun no(w, R"({"op":"drop-navmesh","navmesh":"Skyrim.esm:000800","patch":"no"})", sky, "Skyrim.esm");
+    CHECK(no.r.ok);
+    CHECK(Warned(no.r, "Update.esm's copy", "changes nothing in the game"));
+}
+
+
 void RunNavOpsTests() {
     TestNavOpsName();
     TestNavOpsPure();
@@ -918,6 +1331,15 @@ void RunNavOpsTests() {
     TestNavOpsUndelete();
     TestNavOpsNoPatch();
     TestNavOpsDelete();
+    TestNavOpsDoorMarkerFix();
+    TestNavOpsStaleXndp();
+    TestNavOpsCellWinners();
+    TestNavOpsWinningCopy();
+    TestNavOpsIdentical();
+    TestNavOpsLocalizedSources();
+    TestNavOpsCopyRefusalNamesSource();
+    TestNavOpsUndeleteNvsi();
+    TestNavOpsNoPatchNotWinner();
 }
 
 }  // namespace navops_tests

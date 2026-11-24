@@ -49,7 +49,7 @@ skqeedit ops                                                       every op with
 | `move-edge` | `form`, `triangle`, `edge`, `a`, `b` | set both end points (`{"x":..,"y":..,"z":..}`) of a triangle's edge (edge 0: vertex 0 to 1, 1: 1 to 2, 2: 2 to 0) |
 | `snap-edge-to-cell-border` | `form`, `triangle`, `edge` | put an open edge of an exterior navmesh onto the nearest cell line (cells are 4096 units) |
 | `finalize-navmesh` | `cell` (`split-tjunctions`, `empty-navmeshes`, `clockwise`, `grid`, `plan`) | what the Creation Kit's Finalize Cell does to a cell's navmeshes, from plugin data (needs `--data`, `--load-order`): portals along the borders, triangle grids, door links and XNDP, the save-time rules, the NAVI entries and bounds; only changed records are written (section below) |
-| `drop-navmesh`, `undelete-navmesh` | `navmesh` (`from`, `patch`, `scope`, `name`, `esl`, `out-dir`, the finalize options) | moves a navmesh to z -29999 and finalizes its cell, in a patch for the load order or in its plugin; undelete fills a deleted navmesh from its masters first (section below) |
+| `drop-navmesh`, `undelete-navmesh` | `navmesh` (`from`, `patch`, `scope`, `name`, `esl`, `out-dir`, `door-markers`, `door-marker-ignore-box-over`, the finalize options) | moves a navmesh to z -29999 and finalizes its cell, in a patch for the load order or in its plugin; undelete fills a deleted navmesh from its masters first (section below) |
 | `delete-navmesh` | `navmesh` | removes a navmesh the plugin made and every reference to it in the plugin (section below) |
 | `add-triangles` / `remove-triangles` | `form`, `vertices`, `triangles` / `triangles` (`prune-vertices`) | triangles appended, or taken out with their links and the others renumbered (section "Primitive navmesh ops") |
 | `flip-triangle` | `form`, `triangle` (`mode` ck, full) | reverse a triangle's winding, as the Creation Kit does or with every slot on its edge |
@@ -260,7 +260,7 @@ with `move-vertex`, `move-edge`, `snap-edge-to-cell-border` or `set NVNM` (guard
 ## Drop, undelete and delete a navmesh: `drop-navmesh`, `undelete-navmesh`, `delete-navmesh`
 
 ```
-skqeedit drop-navmesh --navmesh Owner.esm:XXXXXX --data <Data> --load-order <plugins.txt> [--from Plugin.esm] [--patch ask|yes|no|explain] [--scope ask|pair|load-order] [--name X.esp] [--esl auto|yes|no] (--out-dir <folder> | --out <file>)
+skqeedit drop-navmesh --navmesh Owner.esm:XXXXXX --data <Data> --load-order <plugins.txt> [--from Plugin.esm] [--patch ask|yes|no|explain] [--scope ask|pair|load-order] [--name X.esp] [--esl auto|yes|no] [--door-markers fix|report] [--door-marker-ignore-box-over N] (--out-dir <folder> | --out <file>)
 skqeedit drop-navmesh Plugin.esm --navmesh .. --patch no --data .. --out Y.esm       the plugin that holds the navmesh is the document
 skqeedit undelete-navmesh --navmesh ..                                                   the same arguments
 skqeedit delete-navmesh Mine.esp --navmesh Mine.esp:000800 --data <Data> [--load-order ..] --out Y.esp
@@ -274,7 +274,7 @@ for `undelete-navmesh` the plugin that deletes it). First question, `navmesh_pat
 answers yes): `explain` lists the steps and writes nothing.
 
 `--patch no`: the document is the Dropped NAVM Plugin (read from the data folder, saved with `--out`, never there): the drop and
-a finalize of the cell with the load order before it. The navmesh info map of that plugin is rebuilt.
+a finalize of the cell with the load order before it. The navmesh info map of that plugin is rebuilt. When another plugin's copy of the navmesh is the one the load order uses, a warning says the change has no effect in the game. `patch no` is saved with `--out` (`--out-dir` alone is refused: it is for a patch). Door markers are not moved with `patch no` (the partner doors are other plugins' records).
 
 `--patch yes`: the document is a new, empty plugin (the CLI makes it; a plugin that has records is refused, `patch_not_empty`),
 saved in `--out-dir` under the name the op chose (`patch_name`, also `--out`). Steps, as built:
@@ -283,28 +283,51 @@ saved in `--out-dir` under the name the op chose (`patch_name`, also `--out`). S
 2. The Relevant CELLs are the navmesh's cell and, outdoors, the orthogonal neighbours that exist (interior: the cell only). The
    Necessary Records are the live winning navmeshes in them and the load doors: references whose base is a DOOR and that have a
    teleport, found by position (a persistent reference stored under the world's persistent cell counts where it stands; so does one
-   whose partner's teleport marker lies in the cells). The whole load order is scanned for the plugins holding them. Only the
-   Dropped NAVM Plugin and the Override Plugin hold them: nothing is asked (`scope_branch` 2.4). Other holders that are all among
-   the Compiled Masters: the same, 2.6. Other holders that are not: the question `patch_scope` (`--scope pair`: the Compiled Masters
-   are the Scoped Plugins; `load-order`: and the holders with their masters; confirming answers load-order), 2.5.
+   whose partner's teleport marker lies in the cells). The whole load order is scanned for the plugins holding them: the plugins that
+   hold a winning navmesh or load door there, and those that win a Relevant CELL or the world record (the context records the patch
+   carries). Only the Dropped NAVM Plugin and the Override Plugin hold them: nothing is asked (`scope_branch` 2.4). Other holders that
+   are all among the Compiled Masters: the same (`2.4-compiled`). Other holders that are not: the question `patch_scope` (`--scope pair`:
+   the Compiled Masters are the Scoped Plugins; `load-order`: and the holders with their masters; confirming answers load-order), 2.5.
+   A pair patch that carries a context cell from an older plugin than the load order's winner names it (`cells_older_than_load_order`,
+   a warning): loaded last, the patch would revert that plugin's cell data.
 3. Masters are added in load order before anything is copied.
 4. The name: `<Dropped>-<Override> patch.esp` (`<Dropped> patch.esp` with no override; `<Dropped> LO NAVM patch.esp` for load-order),
    80 characters at most with the extension. Longer: camel case with the spaces removed, then every base name loses the same number
    of characters from its end (`name_camel_cased`, `name_truncated_by`; none left: `patch_name_too_long`). A name that exists in
    the data folder or `--out-dir` is the question `patch_name_numbered` (adds " 2", " 3"); a given `--name` that exists is `patch_name_exists`.
+   A base name that already ends in " patch" loses it (the name adds its own). `--name` is a file name (a folder in it is `bad_op`; one
+   with no plugin extension gets `.esp`).
 5. The winning versions (among the Scoped Plugins) of the Relevant CELLs are copied as context.
 6. The navmesh itself is copied from the Dropped NAVM Plugin, never from another plugin's copy; then the other winning navmeshes of the cells and the load doors.
 7. Each door's winning partner and the cell the partner stands in are copied (`destination_cells`).
 8. Whatever else the finalize needs, it copies from the Scoped Plugins itself; `step8_added` lists those records.
-9. The drop; the door-marker check; the finalize, which reads the Scoped Plugins and the patch only. A door whose marker lay on the
-   dropped navmesh and now lies on no other live navmesh of the cell is listed in `doors_needing_marker_fix` (door, partner, marker)
-   with a warning. Moving the marker is not done yet: the step is one function and nothing is moved.
-10. Records equal to the load order's are removed (`clean-itm`), cells that hold changed children stay.
-11. Masters nothing points at are removed (`clean-masters`), after the navmesh info is written.
+9. The drop (every vertex down by one amount, worked in double so the lowest is exactly -29999 and none is below it). Doors whose `XNDP`
+   names the dropped navmesh (whichever plugin's copy wins) are copied into the patch (`doors_naming_dropped_navmesh`). Door markers:
+   a load door whose marker (the partner door's XTEL position) lay on the navmesh, as the load order's winning copy had it or as the
+   Dropped NAVM Plugin's copy had it, and now lies on no other live navmesh of the cell, gets a new one (`door-markers fix`, the default;
+   `door-markers report` only lists such doors in `doors_needing_marker_fix`, with a warning). The new marker comes from the placement
+   procedure: steps of 25 units straight away from the door, at most 12 (300 units), on ground that is free of placed objects, near a
+   live navmesh of the Scoped Plugins and within the door search window finalize uses. The partner door is copied into the patch when it
+   is not there, its XTEL position and heading are written, and each move is reported in `door_markers_moved` (door, partner, before and
+   after position and heading, distance, steps). A door for which no place was found (or whose partner or base cannot be read) is in
+   `doors_for_manual_handling` with the reason, and a warning; the op still succeeds. The navmesh's cell, and the cell a moved marker
+   lies in when that is another, is then finalized in the patch (it reads the Scoped Plugins and the patch only), which links the door
+   and rebuilds the navmesh info. A door whose XNDP still names the dropped navmesh after that (its marker is on no live navmesh) loses
+   the XNDP (`doors_xndp_cleared`). Limits of the procedure: placed objects are boxes (OBND, with position, rotation and scale), not
+   real shapes; the OBND box of a building covers its porch and is not solid, so boxes whose half extent in x or y is over
+   `--door-marker-ignore-box-over` (default 700; 0 keeps every box) are left out. A door whose base has no OBND is left for manual handling.
+10. Cleaning: a record the patch holds that is identical to the last copy among the patch's masters (not only to the defining master) is
+   removed (`identical_removed`; a cell that still holds a changed child stays), then the records identical to their defining master
+   (`clean-itm`). A navmesh the cleaning removed takes its navmesh info entry (NVMI) out of the patch's NAVI, as the Creation Kit does when it resaves a cleaned plugin (`navi_entries_dropped`); no entry is ever added by it.
+11. Masters nothing points at are removed (`clean-masters`), after the navmesh info is written, except a plugin that holds a copy of a
+   record the patch overrides (the Override Plugin, in load-order scope the LO Winning Plugins): the patch patches for it and must load
+   after it.
 Then the patch is ESL-flagged when it qualifies (it holds overrides only; `--esl no` leaves it).
 
+**Differences from the Creation Kit, on purpose**: the Creation Kit's own drop leaves a door's XNDP naming the dropped navmesh when that door was not in the winner's door-link table; here every such XNDP is taken off or relinked (`doors_xndp_cleared`). The Creation Kit never moves teleport markers; the door-marker fix is an addition (`--door-markers report` turns it off).
+
 **Undelete**: the deleted flag goes and the navmesh is filled again, record and all, from the last version before it among the plugin's
-masters (through their masters) that is not deleted (`undeleted_from`); a navmesh new in that plugin has none: `no_master_copy`
+masters (through their masters) that is not deleted (`undeleted_from`; the record header, form version and flags included, is that copy's); a navmesh new in that plugin has none: `no_master_copy`
 (use `delete-navmesh`). `not_deleted` when it is not deleted; drop of a deleted navmesh: `deleted_navmesh`. Then the drop above. Its
 entry is back in the navmesh info map when the cell is finalized (and leaves a plugin's list of deleted navmeshes, NVSI).
 

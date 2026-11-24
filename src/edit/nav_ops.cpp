@@ -31,8 +31,21 @@ std::string CamelNoSpaces(const std::string& s) {
 
 }  // namespace
 
-PatchNameResult PatchName(const std::string& droppedBase, const std::string& overrideBase, bool loadOrderScope) {
+namespace {
+// "Some Mod patch" -> "Some Mod": the name adds " patch" itself, so a base name that ends in it would say it twice.
+std::string WithoutPatchSuffix(const std::string& base) {
+    static const char kSuffix[] = " patch";
+    const size_t n = sizeof(kSuffix) - 1;
+    if (base.size() <= n) return base;
+    for (size_t i = 0; i < n; ++i)
+        if (std::tolower(static_cast<unsigned char>(base[base.size() - n + i])) != kSuffix[i]) return base;
+    return base.substr(0, base.size() - n);
+}
+}  // namespace
+
+PatchNameResult PatchName(const std::string& droppedBaseIn, const std::string& overrideBaseIn, bool loadOrderScope) {
     PatchNameResult r;
+    const std::string droppedBase = WithoutPatchSuffix(droppedBaseIn), overrideBase = WithoutPatchSuffix(overrideBaseIn);
     const bool two = !loadOrderScope && !overrideBase.empty();
     auto build = [&](const std::string& d, const std::string& o, bool camel) {
         const std::string tail = loadOrderScope ? " LO NAVM patch" : " patch";
@@ -63,6 +76,10 @@ PatchNameResult PatchName(const std::string& droppedBase, const std::string& ove
     return r;
 }
 
+// One vertex height after the drop. Worked in double and rounded once: z - lo is exact there, so the lowest vertex lands on kDropZ
+// exactly and none lands below it (a float shift added to a float z can round under it).
+static float DroppedZ(float z, float lo) { return z == lo ? kDropZ : static_cast<float>(static_cast<double>(z) - static_cast<double>(lo) + static_cast<double>(kDropZ)); }
+
 bool DropToFloor(navfin::Nav* n, float* shift, float* lowestBefore) {
     if (n->verts.empty()) return false;
     float lo = n->verts[0].z;
@@ -72,9 +89,8 @@ bool DropToFloor(navfin::Nav* n, float* shift, float* lowestBefore) {
         *shift = 0.0f;
         return true;
     }
-    const float delta = kDropZ - lo;
-    *shift = delta;
-    for (navfin::V3& v : n->verts) v.z = v.z == lo ? kDropZ : v.z + delta;
+    *shift = kDropZ - lo;
+    for (navfin::V3& v : n->verts) v.z = DroppedZ(v.z, lo);
     return true;
 }
 
@@ -96,11 +112,10 @@ bool DropNvnmBytes(std::vector<uint8_t>* nvnm, float* shift, float* lowestBefore
         *shift = 0.0f;
         return true;
     }
-    const float delta = kDropZ - lo;
-    *shift = delta;
+    *shift = kDropZ - lo;
     for (uint32_t i = 0; i < count; ++i) {
         const float z = zAt(i);
-        const float nz = z == lo ? kDropZ : z + delta;
+        const float nz = DroppedZ(z, lo);
         std::memcpy(nvnm->data() + 20 + static_cast<size_t>(i) * 12 + 8, &nz, 4);
     }
     return true;

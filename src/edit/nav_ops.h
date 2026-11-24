@@ -28,6 +28,7 @@ struct PatchNameResult {
 // "<dropped> patch.esp"); scope load order: "<dropped> LO NAVM patch.esp". More than kMaxPatchName characters: camel case with the
 // spaces removed (each word's first letter capital, the rest as it is); still too long: every base name loses the same number of
 // characters from its end until it fits (a name left with no character: refused).
+// A base name that already ends in " patch" loses it (the name adds its own).
 PatchNameResult PatchName(const std::string& droppedBase, const std::string& overrideBase, bool loadOrderScope);
 
 // Shifts every vertex down by the same amount so the lowest one sits at kDropZ exactly. The shape is kept. Returns false when

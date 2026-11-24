@@ -849,9 +849,12 @@ bool Gather(const std::vector<const Plugin*>& order, const GatherArea& area, con
                 if (cf.grid && cf.gx >= lx0 - 1 && cf.gx <= lx1 + 1 && cf.gy >= ly0 - 1 && cf.gy <= ly1 + 1) navCells.insert(key);
         }
         const std::vector<std::set<uint32_t>> sets = parentSets(navCells);
+        std::set<std::string> navAllowed;
+        for (const std::string& n : opt.navPlugins) navAllowed.insert(Lower(n));
         std::map<std::string, Won> navs;
         for (size_t i = 0; i < infos.size(); ++i) {
             if (sets[i].empty()) continue;
+            if (!navAllowed.empty() && !navAllowed.count(infos[i].nameLow)) continue;
             for (const Record& r : infos[i].p->records()) {
                 if (r.type != "NAVM" || !sets[i].count(r.parent)) continue;
                 navs[Lower(infos[i].p->FormKey(r.formId))] = {i, &r};
@@ -882,7 +885,8 @@ bool Gather(const std::vector<const Plugin*>& order, const GatherArea& area, con
     return true;
 }
 
-DoorPlacement PlaceForDoor(const std::vector<const Plugin*>& order, const std::string& doorRef, const std::vector<std::string>& droppedNavs, const Params& params, double ignoreBoxHalfOver) {
+DoorPlacement PlaceForDoor(const std::vector<const Plugin*>& order, const std::string& doorRef, const std::vector<std::string>& droppedNavs, const Params& params, double ignoreBoxHalfOver,
+                           const std::vector<std::string>& navPlugins) {
     DoorPlacement dp;
     const std::vector<PlugInfo> infos = Infos(order);
     const Key dk = ParseKey(doorRef);
@@ -961,6 +965,7 @@ DoorPlacement PlaceForDoor(const std::vector<const Plugin*>& order, const std::s
     go.ignoreRef = dp.door;
     go.excludeNavs = droppedNavs;
     go.ignoreBoxHalfOver = ignoreBoxHalfOver;
+    go.navPlugins = navPlugins;
     Gathered g;
     std::string err;
     if (!Gather(order, ga, go, &g, &err)) {
