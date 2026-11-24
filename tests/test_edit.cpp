@@ -21,6 +21,7 @@
 #include <set>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 #include "edit/persistence.h"
@@ -7120,6 +7121,7 @@ void TestSyncThenRebuild(const std::wstring& patterns) {
 #include "test_nif.inc"
 #include "test_profile.inc"
 #include "test_ckregen.inc"
+#include "test_ckregen_regen.inc"
 
 }  // namespace
 
@@ -7162,7 +7164,13 @@ int wmain(int argc, wchar_t** argv) {
     if (_wgetenv(L"SKQE_ONLY_PROFILE")) {
         // Run just the mod profile tests (a quick loop while working on them).
         profile_tests::RunProfileTests();
-    RunCkRegenTests();
+        RemoveTestTemp();
+        printf("%d passed, %d failed\n", g_passed, g_failed);
+        return g_failed ? 1 : 0;
+    }
+    if (_wgetenv(L"SKQE_ONLY_CKREGEN")) {
+        // Run just the regenerated-data tests (seq, regenerate): a quick loop while working on them.
+        RunCkRegenTests();
         RemoveTestTemp();
         printf("%d passed, %d failed\n", g_passed, g_failed);
         return g_failed ? 1 : 0;
@@ -7359,6 +7367,7 @@ int wmain(int argc, wchar_t** argv) {
     navscan_tests::RunNavScanTests();
     profile_tests::RunProfileTests();
     nif_tests::RunNifTests();
+    RunCkRegenTests();
     RemoveTestTemp();
     printf("%d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;

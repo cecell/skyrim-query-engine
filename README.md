@@ -615,7 +615,7 @@ reference's last section.
 
 Ops: `set`, `add-sub`, `remove-sub`, `add-item`, `remove-item`, `add-record`,
 `copy-as-override`, `copy-as-new`, `duplicate`, `change-formid`, `delete-record`, `remove-override`, `add-master`,
-`remove-master`, `clean-masters`, `sort-masters`, `set-flags`, `move-ref`, `set-header`, `refresh-header`, `rebuild-onam`,
+`remove-master`, `clean-masters`, `sort-masters`, `set-flags`, `move-ref`, `set-header`, `refresh-header`, `regenerate`, `rebuild-onam`,
 `apply-map`, `compact-light`, `renumber`, `upgrade-le`, `localize`, `delocalize`, `add-condition`, `move-condition`, `move-sub`,
 `move-vertex`, `move-edge`, `snap-edge-to-cell-border`, `finalize-navmesh`,
 `undelete-refs`, `clean-itm`, `clean`, and the script ops

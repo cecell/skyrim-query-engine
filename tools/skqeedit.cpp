@@ -2795,7 +2795,7 @@ int wmain(int argc, wchar_t** argv) {
                               L"rebuild-onam",
                               L"set-flags", L"move-ref", L"set-form-version", L"set-header", L"apply-map", L"compact-light",
                               L"renumber", L"copy-as-new", L"duplicate", L"change-formid", L"remove-override",
-                              L"upgrade-le", L"refresh-header", L"localize", L"delocalize", L"convert-text-utf8", L"undelete-refs", L"clean-itm",
+                              L"upgrade-le", L"refresh-header", L"regenerate", L"localize", L"delocalize", L"convert-text-utf8", L"undelete-refs", L"clean-itm",
                               L"clean", L"move-sub", L"move-vertex", L"move-edge", L"snap-edge-to-cell-border", L"finalize-navmesh"}) {
         if (cmd == op) return CmdOneOp(cmd, args);
     }

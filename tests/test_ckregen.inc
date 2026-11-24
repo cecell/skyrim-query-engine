@@ -109,9 +109,3 @@ void TestSeqWrite() {
     for (const auto& ent : std::filesystem::directory_iterator(temp / L"sub")) CHECK(ent.path().extension() == L".seq");
     std::filesystem::remove_all(temp, ec);
 }
-
-void RunCkRegenTests() {
-    TestSeqEntries();
-    TestSeqWrite();
-}
-

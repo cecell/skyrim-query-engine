@@ -5355,6 +5355,15 @@ struct Editor::Impl {
             }
         }
 
+        // The Creation Kit stops on saving an exterior or persistent cell that has no DATA: such a cell is written with
+        // the flags it is saved with (0x02, "has water"); an interior cell is written as given.
+        if (t == "CELL" && !StrOr(op, "parent", "").empty() && FindSub(b, "DATA") == SIZE_MAX) {
+            Value spec = Value::Map();
+            spec.Set("sig", Value::Str("DATA"));
+            spec.Set("raw", Value::Str("0200"));
+            if (!addSub(spec)) return false;
+        }
+
         // A leveled list is written sorted by level, as add-sub keeps it (each entry with its COED).
         {
             bool moved = false;
@@ -9888,6 +9897,7 @@ struct Editor::Impl {
 #include "edit/ops_cycles.inc"
 #include "edit/ops_navgeom.inc"
 #include "edit/ops_navfinalize.inc"
+#include "edit/ops_regen.inc"
 
     bool Dispatch(const Value& op) {
         if (op.kind() != Value::Kind::Map) return Fail("bad_op", "an op is a JSON object");
@@ -9965,6 +9975,7 @@ struct Editor::Impl {
         if (name == "remove-override") return OpRemoveOverride(op);
         if (name == "upgrade-le") return OpUpgradeLe(op);
         if (name == "refresh-header") return OpRefreshHeader(op);
+        if (name == "regenerate") return OpRegenerate(op);
         if (name == "add-condition") return OpAddCondition(op);
         if (name == "move-condition") return OpMoveCondition(op);
         if (name == "move-sub") return OpMoveSub(op);
@@ -11819,6 +11830,27 @@ const char* OpHelp() {
       non-persistent placed references, actors included, LAND and NAVM, unless
       deleted; deleted ones and dialogue overrides already listed are kept;
       sorted). Only what differs is written.
+  {"op":"regenerate","what":["world-bounds","cell-fields","info-chain"|"all"][,"drop_rnam_ofst":true][,"data":"<folder>"]}
+      Data the Creation Kit writes again on every save, written the way it does (what may also be a comma
+      string: --what world-bounds,info-chain).
+      world-bounds: every world's NAM0 / NAM9 = the smallest cell (x, y) and the largest (x + 1, y + 1) of its
+        exterior cells, x 4096, as floats. The cells are the masters' and the plugin's merged in load order (a
+        deleted override takes its cell out); the persistent cell does not count; no cell: NAM0 (+FLT_MAX, +FLT_MAX),
+        NAM9 (-FLT_MAX, -FLT_MAX). A world a master owns needs the masters' files (--data).
+      cell-fields: every exterior cell and persistent cell gets 0x02 in DATA's flags (DATA added when missing), XCLW =
+        FLT_MAX when absent, LTMP none when absent; a persistent cell XCLC (0, 0) when absent. A world the plugin owns
+        gets what a new world is saved with where it lacks it (NAM2 / NAM3 Skyrim.esm:000018, NAM4, DNAM, MNAM, ONAM,
+        NAMA, DATA Small World). RNAM / OFST stay unless drop_rnam_ofst (the Creation Kit has been seen writing
+        neither). XCLC's unused bytes and XCLR's order, which the Creation Kit scrambles, are not touched.
+      info-chain: for every topic the plugin holds INFOs of, one chain: each file in load order puts its INFOs of
+        the topic in the chain in file order (PNAM 0: first; PNAM naming an INFO of the chain: right after it;
+        else last; one the chain holds moves; a deleted one the chain holds stays where it is). The plugin's INFOs
+        are written in chain order, each live one with PNAM = the INFO before it in the chain (0 when first), a
+        deleted one with none; the DIAL's TIFC = the chain's length. The plugin's own deleted INFO is dropped. A
+        topic the plugin overrides and holds no INFO of keeps its TIFC. Needs the masters' files (--data) for a
+        topic a master owns: master_missing / needs_data when they can't be read. Changes list each field; counts
+        say how many were done (worlds, cells, topics, pnam_changed, tifc_changed, infos_moved, infos_dropped).
+      location-lists is not available yet (bad_op).
   {"op":"apply-map","map":"X.esp.json"[,"target":"X.esp"][,"target_file":"<path>"]
                       [,"force-identity":true][,"force-possible":true]}
       A FormID map document (.json or .csv: old_id,new_id per record, from a
