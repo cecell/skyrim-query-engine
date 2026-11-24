@@ -201,12 +201,16 @@ bool ReadHeader(PluginInfo* p) {
     p->master = (p->flags & 1) || HasExt(p->name, ".esm") || HasExt(p->name, ".esl");
     p->light = (p->flags & 0x200) || HasExt(p->name, ".esl");
     p->localized = (p->flags & 0x80) != 0;
+    size_t bigSize = 0;  // from XXXX: the real size of the next subrecord (a large ONAM), whose own size field is 0
     for (size_t q = 0; q + 6 <= body.size();) {
-        size_t n = U16(body.data() + q + 4);
+        size_t n = bigSize ? bigSize : U16(body.data() + q + 4);
+        bigSize = 0;
         const uint8_t* d = body.data() + q + 6;
         if (q + 6 + n > body.size()) break;
         auto text = [&] { return TextToUtf8(d, strnlen(reinterpret_cast<const char*>(d), n)); };
-        if (memcmp(body.data() + q, "HEDR", 4) == 0 && n >= 12) {
+        if (memcmp(body.data() + q, "XXXX", 4) == 0 && n == 4) {
+            bigSize = U32(d);
+        } else if (memcmp(body.data() + q, "HEDR", 4) == 0 && n >= 12) {
             memcpy(&p->hedrVersion, d, 4);
             p->numRecords = U32(d + 4);
             p->nextObjectId = U32(d + 8);

@@ -1390,6 +1390,61 @@ int WriteSeeds(const std::wstring& dir) {
 
 // build-db --early: the early database's forms (winners too), form_names and plugins rows equal a full
 // build's; a full build with --early ends as an ordinary database; sync and dbq refuse an early one.
+// A TES4 header whose large ONAM is stored as XXXX + a subrecord of size 0 (like Unofficial Skyrim Special Edition
+// Patch.esp): the header reader must take the ONAM's size from XXXX, not walk its data as subrecords. The ONAM data
+// here holds bytes that read as a MAST and a CNAM subrecord.
+void TestHeaderXxxx(const std::wstring& patterns) {
+    const std::wstring root = FixtureDir() + L"hdrxxxx\\";
+    RemoveFixture(root);
+    const std::wstring data = root + L"Data\\";
+    Bytes m;
+    m.add(Weapon(0x800, "SwordM", 5));
+    {
+        Bytes b = Header({});
+        b.add(Group("WEAP", 0, m));
+        WriteFile(data + L"M.esm", std::string(b.b.begin(), b.b.end()));
+    }
+    Bytes onam;
+    onam.sig("MAST").u16(5).raw("Evil ", 5).sig("CNAM").u16(4).raw("Bad ", 4);
+    while (onam.size() < 70000) onam.u32(0x00000801);
+    Bytes hedr;
+    hedr.f32(1.71f).u32(123).u32(0x900);
+    Bytes body = Sub("HEDR", hedr);
+    body.add(Sub("CNAM", Zstring("RealAuthor"))).add(Sub("SNAM", Zstring("Real description")));
+    body.add(Sub("MAST", Zstring("M.esm"))).add(Sub("DATA", Bytes().u32(0).u32(0)));
+    body.add(Sub("XXXX", Bytes().u32(static_cast<uint32_t>(onam.size()))));
+    body.sig("ONAM").u16(0).add(onam);
+    body.add(Sub("INTV", Bytes().u32(1))).add(Sub("INCC", Bytes().u32(2)));
+    {
+        Bytes b = Rec("TES4", 0, body);
+        Bytes recs;
+        recs.add(Weapon(0x01000800, "SwordX", 6));
+        b.add(Group("WEAP", 0, recs));
+        WriteFile(data + L"X.esp", std::string(b.b.begin(), b.b.end()));
+    }
+    WriteFile(root + L"plugins.txt", "*M.esm\r\n*X.esp\r\n");
+    BuildOptions opt;
+    opt.out = root + L"x.db";
+    opt.data = data;
+    opt.loadOrderFile = root + L"plugins.txt";
+    opt.patterns = patterns;
+    opt.quiet = true;
+    opt.threads = 2;
+    std::string err;
+    const int rc = BuildDb(opt, &err);
+    if (rc) fprintf(stderr, "build-db (XXXX header): %s\n", err.c_str());
+    CHECK(rc == 0);
+    sqlite3* db = nullptr;
+    sqlite3_open16(opt.out.c_str(), &db);
+    CHECK(Query(db, "SELECT author FROM plugins WHERE name = 'X.esp'") == "RealAuthor");
+    CHECK(Query(db, "SELECT description FROM plugins WHERE name = 'X.esp'") == "Real description");
+    CHECK(Query(db, "SELECT num_records FROM plugins WHERE name = 'X.esp'") == "123");
+    CHECK(Query(db, "SELECT count(*) FROM plugin_masters WHERE plugin_no = (SELECT plugin_no FROM plugins WHERE name = 'X.esp')") == "1");
+    CHECK(Query(db, "SELECT p.name FROM plugin_masters k JOIN plugins p ON p.plugin_no = k.master_no "
+                    "WHERE k.plugin_no = (SELECT plugin_no FROM plugins WHERE name = 'X.esp')") == "M.esm");
+    sqlite3_close(db);
+}
+
 void TestEarlyDb(const std::wstring& patterns) {
     const std::wstring root = FixtureDir() + L"early\\";
     RemoveFixture(root);
@@ -2051,6 +2106,11 @@ int wmain(int argc, wchar_t** argv) {
         printf("%d passed, %d failed\n", g_passed, g_failed);
         return g_failed ? 1 : 0;
     }
+    if (const char* only = getenv("SKQE_TEST_ONLY"); only && std::string(only) == "header") {  // the TES4 header reader test
+        TestHeaderXxxx(patterns);
+        printf("%d passed, %d failed\n", g_passed, g_failed);
+        return g_failed ? 1 : 0;
+    }
     if (const char* only = getenv("SKQE_TEST_ONLY"); only && std::string(only) == "early") {  // the early database tests
         TestEarlyDb(patterns);
         printf("%d passed, %d failed\n", g_passed, g_failed);
@@ -2108,6 +2168,7 @@ int wmain(int argc, wchar_t** argv) {
     if (trace) fprintf(stderr, "test: %s\n", "TestAssetSyncMo2");
     TestAssetSyncMo2();
     if (trace) fprintf(stderr, "test: %s\n", "TestEarlyDb");
+    TestHeaderXxxx(patterns);
     TestEarlyDb(patterns);
     if (trace) fprintf(stderr, "test: %s\n", "TestBuildDbMo2");
     TestBuildDbMo2(patterns);
