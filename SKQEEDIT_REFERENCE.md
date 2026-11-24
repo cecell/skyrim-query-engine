@@ -672,7 +672,7 @@ or quit; anything else is an error, on stderr.
 skqeedit eslify plan   --data <Data> --plugin X.esp [--load-order plugins.txt] [--all-plugins] [--overlay <folder>] --out-plan <dir> [--overwrite]
 skqeedit eslify verify <plan dir> --compacted <folder>
 skqeedit eslify plan-check <plan dir>
-skqeedit eslify run    --data <Data> --plugin X.esp --out <folder> [--load-order plugins.txt] [--all-plugins] [--dry-run] [--pex <exe>] [--no-scripts]
+skqeedit eslify run    --data <Data> --plugin X.esp --out <folder> [--load-order plugins.txt] [--all-plugins] [--dry-run] [--replace-catalog-map] [--pex <exe>] [--no-scripts]
 skqeedit eslify run    <plan dir> --out <folder> [--all-plugins] [--dry-run] [--pex <exe>] [--no-scripts]
 ```
 
@@ -737,14 +737,27 @@ Compacts one plugin into an out folder, which is a mod of its own (a mod manager
 
 `--out` is required: a folder that does not exist (it is made), an empty folder, or a folder that has an `ESLification\`
 folder; any other folder is refused (`--out is required: an empty folder, or a folder holding existing eslification
-projects (it has an ESLification\ folder)`). An out folder inside Data, or Data itself, is refused, and every file is
-written through the save guard: Data is never written.
+projects (it has an ESLification\ folder)`; also when `--out` is the last argument with no value). An out folder inside
+Data, or Data itself, is refused, and every file is written through the save guard. Data is never written: before
+anything is made, and again for every file the run writes (the project folder, staging, backup, each destination), the
+path is resolved past junctions and links and refused when it lies inside `--data` or a game folder (an `ESLification\`
+junction in the out folder that leads into Data is refused). One run at a time per out folder: `<out>\ESLification\run.lock`
+is held open with no sharing for the whole run and goes away with it (a file left by a dead process is no lock; a second
+run says `another eslify run is using ...`). A project whose `out_manifest.json` says `"state": "committing"` (a run that
+died while it wrote) refuses the next run and says how to recover.
 
 With `--data` and `--plugin` the plan is made first (as `eslify plan`, with the out folder as `--overlay`: an earlier
 run's output wins over Data's copy, so a dependent of two compacted plugins, compacted one after the other, ends with
 both renumberings). With a plan dir, that plan is checked first (plan-check, and it must have been made for this out
 folder: `eslify run --dry-run`, or `eslify plan --overlay <out>`); a stale plan, or one made for another folder, is refused
-with nothing written. A plan that is not eligible: exit 2, the plan stays in the project folder, nothing else is written.
+with nothing written. Stale includes a plan that read a plugin from Data while the out folder now holds a newer copy of
+it (the stamp's path must be the file the plan would read now), and a plan that was run: after a commit the plan dir gets
+a `committed.txt`, and a plan dir, or a project, that has been run is refused (`was already run`). A plan that is not
+eligible: exit 2, the plan stays in the project folder, nothing else is written. The target's catalog map is read from
+`<out>\ESLification` first, then Data's. A map in the out folder that is not the numbering the plan makes (a different
+numbering, another kind of map, an unreadable file) stops the plan with `catalog_map_differs`, because the run would replace
+it; `--replace-catalog-map` says to replace it (the old file goes to the backup like any replaced file). A catalog map in Data
+is only reported.
 
 The run: the target and every dependent the plan marks `update` (active or not) are renumbered into
 `<project>\staging` (apply-map of the plan's map); a dependent marked `anomalous` is not touched and goes into the
@@ -752,11 +765,27 @@ injection report (`run.txt` and `out_manifest.json`: plugin, code, the records i
 not written. The staged plugins are verified as `eslify verify` does; a failure removes staging, exits 2 and leaves
 the out folder as it was (the project folder keeps plan.json, verify.txt and run.txt). The outside files (scripts,
 configs, FaceGen, voice, SEQ) are then staged by their own pass (none in a build without it). Only then does anything
-move into the out folder: a file it replaces first goes to `<project>\backup\<relative path>`, every written file is
-read back and compared with the staged bytes by SHA-256 (a mismatch undoes the move), then `out_manifest.json` lists
-each file: path relative to the out folder, `kind` (plugin, map, script, config, facegen, voice, seq), `source`
-(`out`, `loose`, `archive:<name>`, `generated`), `sha256` and, for a file that replaced one, `replaced_sha256`.
-Undoing a run is putting its backup folder back over the out folder and deleting the manifest's other files.
+move into the out folder, in three steps. First every destination is checked and nothing is touched: the save guard, not
+inside Data once links are resolved, nothing but a plain file in the way, a file there that can be renamed (nobody holds it
+open without delete sharing; else `cannot be replaced`), and for a plugin that the copy there is the one the plan read.
+Then `out_manifest.json` is written with `"state": "committing"` (every file, its new `sha256`, the `replaced_sha256` of the
+file it replaces). Then each file that is replaced goes to `<project>\backup\<relative path>` (a rename, never a copy over
+the destination: an out file that is a hard link of a Data file is moved away, not written into) and the staged file is
+moved in; across volumes the bytes are copied beside the destination under a temporary name and renamed. Every written file
+is read back and compared with the staged bytes by SHA-256. A failure puts every file back (`rolled back`; the manifest
+says `"state": "rolled_back"`); a file that cannot be put back is named, and the manifest stays `committing`. At the end the
+manifest says `"state": "done"`. It lists each file: path relative to the out folder, `kind` (plugin, map, script, config,
+facegen, voice, seq), `source` (`out`, `loose`, `archive:<name>`, `generated`), `sha256` and, for a file that replaced one,
+`replaced_sha256`. A file that was already in the out folder byte for byte is not written and not backed up: its entry has
+`"unchanged": true` (and `replaced_sha256` equal to `sha256`), the console counts it apart, and undoing must leave it alone.
+Undoing a run is putting its backup folder back over the out folder and deleting the manifest's other files that are not
+`unchanged`.
+
+A project that has been run is not verified again: `eslify verify <project>` on one (its `out_manifest.json` says `done` or
+`committing`) refuses and says so, because its plan describes Data as it was before the run (the plugin listing and the
+originals the run replaced, which are now in `backup\`, no longer match). What a run checks is checked in the run: the staged
+plugins by verify before anything moves, every written file against its SHA-256 after. To verify later, verify a plan made
+before the run (`eslify plan`, or the dry run's project folder, before it is run).
 
 `--dry-run` makes the plan and the inventory of everything a real run would write: `would_write.txt`, and plan.json's
 `outside_files`; nothing is written outside the project folder. `eslify run <that folder> --out <out>` then makes the
