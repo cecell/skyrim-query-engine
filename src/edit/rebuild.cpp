@@ -295,15 +295,25 @@ struct Rebuilder::Impl {
         if (!tableStmts[t]) {
             const TableDef& td = schema.tables()[t];
             std::string sql = "SELECT ";
-            if (!td.fs.empty()) sql += "idx";
+            if (!td.fs.empty()) sql += "t.idx";
             bool first = td.fs.empty();
             for (const auto& c : td.columns) {
                 if (!first) sql += ",";
                 first = false;
-                sql += "\"" + c.name + "\"";
+                sql += "t.\"" + c.name + "\"";
             }
             if (td.columns.empty() && td.fs.empty()) sql += "1";
-            sql += " FROM \"" + td.name + "\" WHERE form_key = ? AND plugin_no = ? ORDER BY rowid";
+            // The physical table (schema 19), joined to forms by id; file order = id order (a type table) or
+            // (form_id, idx) (a child table); a form occurring twice in a plugin has two ids, so its copies stay apart
+            // in file order. The header tables have no forms row: keyed by plugin_no (?1 is the form key, unused).
+            sql += " FROM \"" + td.PhysicalName() + "\" t";
+            if (td.IsHeader()) {
+                sql += " WHERE ?1 = 0 AND t.plugin_no = ?2";
+                if (!td.fs.empty()) sql += " ORDER BY t.idx";
+            } else {
+                sql += " JOIN forms f ON f.id = t." + std::string(td.KeyColumn()) + " WHERE f.form_key = ?1 AND f.plugin_no = ?2 ORDER BY t." +
+                       td.KeyColumn() + (td.fs.empty() ? "" : ", t.idx");
+            }
             auto s = std::make_unique<Stmt>();
             s->st = db.Prepare(sql.c_str(), error);
             if (!s->st) return nullptr;

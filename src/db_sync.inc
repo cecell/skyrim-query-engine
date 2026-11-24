@@ -11,9 +11,9 @@
 // - plugin_no is stable per plugin name (a new plugin gets the next free
 //   number), so a reorder or an added plugin re-keys nothing. Load order is
 //   plugins.load_order.
-// - A plugin's rows are removed through the (form_key, plugin_no) indexes,
-//   driven by its forms (forms_plugin index), never by scanning a table for
-//   plugin_no: a 1.3 M-row plugin goes in ~3 s instead of ~1 min.
+// - A plugin's rows are removed by its forms.id range (kFormIdBase + plugin_no
+//   * 2^24 ...): a primary key range in each physical type and child table and
+//   in t_form_refs, never a scan for plugin_no.
 // - Derived data is recomputed only where it can change: winners of the form
 //   keys whose occurrences changed or whose plugins moved relative to each
 //   other; fts_names, asset_refs, eslable, deleted of the decoded plugins;
@@ -110,11 +110,12 @@ std::string JoinNames(const std::vector<std::string>& names, size_t max = 8) {
     return s;
 }
 
-// Removes every row of the plugins in temp table `planTable` (plugin_no),
-// driven by their forms, through the key indexes. Their occurrences are kept
-// in `captureTable` (form_key, plugin_no, type) first; the TES4 header is
-// (0, plugin_no, 'TES4'). Extras' rows go too; fts entries are deleted before
-// their form_names rows.
+// Removes every row of the plugins in temp table `planTable` (plugin_no):
+// each one's forms.id range in the physical type and child tables and
+// t_form_refs (the types come from its forms), the TES4 header tables by
+// plugin_no. Their occurrences are kept in `captureTable` (form_key,
+// plugin_no, type) first; the TES4 header is (0, plugin_no, 'TES4'). Extras'
+// rows go too; fts entries are deleted before their form_names rows.
 bool DeletePluginRows(Db& db, const Schema& schema, const std::set<std::string>& built, const std::string& planTable,
                       const std::string& captureTable, std::string* error) {
     const std::string inPlan = " IN (SELECT plugin_no FROM temp." + planTable + ")";
@@ -123,21 +124,56 @@ bool DeletePluginRows(Db& db, const Schema& schema, const std::set<std::string>&
                      ";INSERT INTO temp." + captureTable + " SELECT 0, plugin_no, 'TES4' FROM temp." + planTable + ";",
                  error))
         return false;
-    std::vector<std::string> types;
+    std::vector<int> nos;
+    std::vector<std::pair<int, std::string>> kinds;  // (plugin_no, record type) of its forms
     {
-        Stmt q{db.Prepare(("SELECT DISTINCT type FROM temp." + captureTable).c_str(), error)};
+        Stmt q{db.Prepare(("SELECT plugin_no FROM temp." + planTable).c_str(), error)};
         if (!q.st) return false;
-        while (sqlite3_step(q.st) == SQLITE_ROW) types.push_back(reinterpret_cast<const char*>(sqlite3_column_text(q.st, 0)));
+        while (sqlite3_step(q.st) == SQLITE_ROW) nos.push_back(sqlite3_column_int(q.st, 0));
     }
-    std::string sql;
-    for (const auto& rt : types) {
-        for (const auto& t : schema.tables()) {
-            if (t.rt != rt) continue;
-            sql += "DELETE FROM " + Quote(t.name) + " WHERE (form_key, plugin_no) IN (SELECT form_key, plugin_no FROM temp." +
-                   captureTable + " WHERE type = '" + rt + "');\n";
+    {
+        Stmt q{db.Prepare(("SELECT DISTINCT plugin_no, type FROM temp." + captureTable + " WHERE type <> 'TES4'").c_str(), error)};
+        if (!q.st) return false;
+        while (sqlite3_step(q.st) == SQLITE_ROW)
+            kinds.emplace_back(sqlite3_column_int(q.st, 0), reinterpret_cast<const char*>(sqlite3_column_text(q.st, 1)));
+    }
+    std::vector<std::unique_ptr<Stmt>> byRange(schema.tables().size());
+    auto rangeStmt = [&](size_t t) -> Stmt* {
+        if (!byRange[t]) {
+            const TableDef& td = schema.tables()[t];
+            auto st = std::make_unique<Stmt>();
+            st->st = db.Prepare(("DELETE FROM " + Quote(td.PhysicalName()) + " WHERE " + td.KeyColumn() + " BETWEEN ?1 AND ?2").c_str(), error);
+            if (!st->st) return nullptr;
+            byRange[t] = std::move(st);
+        }
+        return byRange[t].get();
+    };
+    auto range = [&](Stmt* st, int no) {
+        return st->Int(1, FormRowId(no, 0)).Int(2, FormRowId(no, kFormIdSpan - 1)).Run();
+    };
+    for (const auto& k : kinds) {
+        for (size_t t = 0; t < schema.tables().size(); ++t) {
+            const TableDef& td = schema.tables()[t];
+            if (td.rt != k.second || td.IsHeader()) continue;
+            Stmt* st = rangeStmt(t);
+            if (!st || !range(st, k.first)) {
+                if (st) *error = db.Message();
+                return false;
+            }
         }
     }
-    sql += "DELETE FROM form_refs WHERE " + occ + ";\n";
+    {
+        Stmt refs{db.Prepare("DELETE FROM t_form_refs WHERE form_id BETWEEN ?1 AND ?2", error)};
+        if (!refs.st) return false;
+        for (int no : nos)
+            if (!range(&refs, no)) {
+                *error = db.Message();
+                return false;
+            }
+    }
+    std::string sql;
+    for (const auto& t : schema.tables())
+        if (t.IsHeader()) sql += "DELETE FROM " + Quote(t.PhysicalName()) + " WHERE plugin_no" + inPlan + ";\n";
     sql += "DELETE FROM subrecord_overflow WHERE " + occ + ";\n";
     sql += "DELETE FROM subrecord_raw WHERE " + occ + ";\n";
     if (built.count("fts_names")) {
@@ -168,18 +204,21 @@ INSERT OR IGNORE INTO sync_def SELECT form_key FROM temp.sync_old WHERE form_key
 INSERT OR IGNORE INTO sync_def SELECT form_key FROM temp.sync_new WHERE form_key <> 0;
 DELETE FROM invalid_refs WHERE ref_key IN (SELECT form_key FROM temp.sync_def);
 INSERT INTO invalid_refs
-SELECT r.form_key, r.plugin_no, r.ref_key, r.path_id, '', 0, 0 FROM temp.sync_def d
-JOIN form_refs r ON r.ref_key = d.form_key
+SELECT h.form_key, h.plugin_no, r.ref_key, r.path_id, '', 0, 0 FROM temp.sync_def d
+CROSS JOIN t_form_refs r ON r.ref_key = d.form_key
+CROSS JOIN forms h ON h.id = r.form_id
 WHERE NOT EXISTS (SELECT 1 FROM forms f WHERE f.form_key = r.ref_key);
 INSERT INTO invalid_refs
-SELECT r.form_key, r.plugin_no, r.ref_key, r.path_id, '', 0, 0 FROM form_refs r
-WHERE (r.form_key, r.plugin_no) IN (SELECT form_key, plugin_no FROM temp.sync_new)
+SELECT h.form_key, h.plugin_no, r.ref_key, r.path_id, '', 0, 0 FROM forms h
+CROSS JOIN t_form_refs r ON r.form_id = h.id
+WHERE h.plugin_no IN (SELECT plugin_no FROM temp.sync_dec)
   AND r.ref_key NOT IN (SELECT form_key FROM temp.sync_def)
   AND NOT EXISTS (SELECT 1 FROM forms f WHERE f.form_key = r.ref_key);
 UPDATE invalid_refs SET
   reason = CASE WHEN (SELECT o.load_order FROM plugins o WHERE o.plugin_no = invalid_refs.ref_key >> 24) IS NULL
                 THEN 'missing_master' ELSE 'undefined' END,
-  holder_referenced = EXISTS (SELECT 1 FROM form_refs x WHERE x.ref_key = invalid_refs.form_key AND x.form_key <> x.ref_key),
+  holder_referenced = EXISTS (SELECT 1 FROM t_form_refs x JOIN forms xf ON xf.id = x.form_id
+                              WHERE x.ref_key = invalid_refs.form_key AND xf.form_key <> x.ref_key),
   holder_parent = EXISTS (SELECT 1 FROM forms h WHERE h.form_key = invalid_refs.form_key
                           AND h.plugin_no = invalid_refs.plugin_no AND h.parent_key IS NOT NULL);
 DROP TABLE temp.sync_def;
@@ -261,12 +300,16 @@ int SyncDb(const SyncOptions& opt, std::string* error, SyncResult* result) {
         const int64_t dml = QueryInt(db, "SELECT dml_version FROM skqe_version");
         if (why.empty() && dml != kDmlVersion)
             why = "the database has dml " + std::to_string(dml) + ", this skqe writes " + std::to_string(kDmlVersion);
-        // The indexes sync's deletes and lookups go through.
+        // The indexes sync's deletes and lookups go through. The physical tables' primary keys serve the id ranges; the
+        // rowid variants (SKQE_FK_FORM_REFS=R, SKQE_FK_CHILD=rowid) have indexes of their own.
         if (why.empty()) {
-            for (const char* ix : {"forms_key", "forms_plugin", "form_refs_key", "form_refs_ref"})
+            for (const char* ix : {"forms_key", "forms_plugin", "form_refs_ref"})
                 if (!HasObject(db, "index", ix)) why = std::string("index ") + ix + " is not built";
+            if (!RefsClustered(db) && !HasObject(db, "index", "form_refs_from")) why = "index form_refs_from is not built";
+            if (MetaValue(db, "child_tables") == "rowid" &&
+                QueryInt(db, "SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name LIKE 't\_%\_form' ESCAPE '\'", 0) == 0)
+                why = "the child table indexes are not built";
             if (built.count("fts_names") && !HasObject(db, "index", "form_names_key")) why = "index form_names_key is not built";
-            if (!built.count("idx_table_keys")) why = "idx_table_keys is not built";
         }
     }
     // Inputs: given ones, else what the build recorded.
@@ -580,9 +623,8 @@ int SyncDb(const SyncOptions& opt, std::string* error, SyncResult* result) {
     }
     say("removing the old rows");
     // The paths the removed references used: unused ones go at the end, as a fresh build never has them.
-    if (!db.Exec("INSERT OR IGNORE INTO temp.sync_paths SELECT DISTINCT path_id FROM form_refs WHERE plugin_no IN "
-                 "(SELECT plugin_no FROM temp.sync_del) AND (form_key, plugin_no) IN (SELECT form_key, plugin_no FROM forms "
-                 "WHERE plugin_no IN (SELECT plugin_no FROM temp.sync_del));",
+    if (!db.Exec("INSERT OR IGNORE INTO temp.sync_paths SELECT DISTINCT r.path_id FROM forms f "
+                 "CROSS JOIN t_form_refs r ON r.form_id = f.id WHERE f.plugin_no IN (SELECT plugin_no FROM temp.sync_del);",
                  error) ||
         !DeletePluginRows(db, schema, built, "sync_del", "sync_old", error))
         return fail();
@@ -641,8 +683,8 @@ int SyncDb(const SyncOptions& opt, std::string* error, SyncResult* result) {
     if (!ResolveCoed(db, sink, run.failed, error)) return fail();
     say("wrote %lld forms, %lld field rows, %lld references from %zu plugins", static_cast<long long>(run.forms),
         static_cast<long long>(sink.rows), static_cast<long long>(sink.refs), run.done);
-    if (HasObject(db, "table", "tes4") && QueryInt(db, "SELECT count(*) FROM pragma_table_info('tes4') WHERE name = 'form_version'") > 0) {
-        Stmt up{db.Prepare("UPDATE tes4 SET form_version = ? WHERE plugin_no = ?", error)};
+    if (HasObject(db, "table", "t_tes4") && QueryInt(db, "SELECT count(*) FROM pragma_table_info('t_tes4') WHERE name = 'form_version'") > 0) {
+        Stmt up{db.Prepare("UPDATE t_tes4 SET form_version = ? WHERE plugin_no = ?", error)};
         if (!up.st) return fail();
         for (int no : run.decoded)
             if (byNo[static_cast<size_t>(no)].hasFormVersion) up.Int(1, byNo[static_cast<size_t>(no)].formVersion).Int(2, no).Run();
@@ -661,10 +703,10 @@ int SyncDb(const SyncOptions& opt, std::string* error, SyncResult* result) {
         if (!mv.st) return fail();
         for (int no : movedNos) mv.Int(1, no).Run();
         if (!db.Exec("UPDATE forms SET is_winner = 0 WHERE form_key IN (SELECT form_key FROM temp.sync_keys) AND is_winner;"
-                     "UPDATE forms SET is_winner = 1 WHERE rowid IN ("
+                     "UPDATE forms SET is_winner = 1 WHERE id IN ("
                      "  SELECT rid FROM ("
-                     "    SELECT f.rowid AS rid,"
-                     "           ROW_NUMBER() OVER (PARTITION BY f.form_key ORDER BY p.load_order DESC, f.rowid DESC) AS rn"
+                     "    SELECT f.id AS rid,"
+                     "           ROW_NUMBER() OVER (PARTITION BY f.form_key ORDER BY p.load_order DESC, f.id DESC) AS rn"
                      "    FROM temp.sync_keys k JOIN forms f ON f.form_key = k.form_key JOIN plugins p ON p.plugin_no = f.plugin_no"
                      "    WHERE p.load_order IS NOT NULL)"
                      "  WHERE rn = 1);",
@@ -680,10 +722,11 @@ int SyncDb(const SyncOptions& opt, std::string* error, SyncResult* result) {
         for (const auto& kv : old) oldLo[kv.second.no] = kv.second.loadOrder;
         std::vector<int64_t> owners;
         {
-            // CROSS JOIN: from the touched keys into form_refs(ref_key), never a scan of form_refs.
-            Stmt q{db.Prepare("SELECT DISTINCT r.ref_key FROM temp.sync_keys k CROSS JOIN form_refs r ON r.ref_key = k.form_key "
+            // CROSS JOIN: from the touched keys into t_form_refs(ref_key), never a scan of t_form_refs.
+            Stmt q{db.Prepare("SELECT DISTINCT r.ref_key FROM temp.sync_keys k CROSS JOIN t_form_refs r ON r.ref_key = k.form_key "
+                              "JOIN forms h ON h.id = r.form_id "
                               "WHERE r.path_id IN (SELECT path_id FROM ref_paths WHERE path = 'COED.owner') "
-                              "AND r.plugin_no NOT IN (SELECT plugin_no FROM temp.sync_dec)",
+                              "AND h.plugin_no NOT IN (SELECT plugin_no FROM temp.sync_dec)",
                               error)};
             if (!q.st) return fail();
             while (sqlite3_step(q.st) == SQLITE_ROW) owners.push_back(sqlite3_column_int64(q.st, 0));
@@ -779,7 +822,7 @@ int SyncDb(const SyncOptions& opt, std::string* error, SyncResult* result) {
                 candidates.emplace_back(id, reinterpret_cast<const char*>(sqlite3_column_text(q.st, 1)));
             }
         }
-        // form_refs has no path_id index. Most candidates are common paths: a sample of the table settles them;
+        // t_form_refs has no path_id index. Most candidates are common paths: a sample of the table settles them;
         // one scan settles the rest.
         std::set<int64_t> open;
         for (const auto& c : candidates)
@@ -793,8 +836,8 @@ int SyncDb(const SyncOptions& opt, std::string* error, SyncResult* result) {
                 for (int64_t id : open) ins.Int(1, id).Run();
             }
             for (const char* sql :
-                 {"DELETE FROM temp.sync_open WHERE path_id IN (SELECT path_id FROM (SELECT path_id FROM form_refs LIMIT 300000));",
-                  "DELETE FROM temp.sync_open WHERE path_id IN (SELECT path_id FROM form_refs WHERE path_id IN "
+                 {"DELETE FROM temp.sync_open WHERE path_id IN (SELECT path_id FROM (SELECT path_id FROM t_form_refs LIMIT 300000));",
+                  "DELETE FROM temp.sync_open WHERE path_id IN (SELECT path_id FROM t_form_refs WHERE path_id IN "
                   "(SELECT path_id FROM temp.sync_open));"}) {
                 if (QueryInt(db, "SELECT count(*) FROM temp.sync_open", 0) == 0) break;
                 if (!db.Exec(sql, error)) return fail();

@@ -34,7 +34,10 @@
 namespace skqe {
 namespace {
 
-constexpr int kSchemaVersion = 18;  // 18: plugin_inputs (what db sync compares); skqe_meta.inputs_hash
+constexpr int kSchemaVersion = 19;  // 19: forms.id (kFormIdBase + plugin_no * 2^24 + record index); type and child tables are
+                                    // views over the physical t_<name> tables keyed by forms.id (see db_schema.h);
+                                    // form_refs is a view over t_form_refs; no <table>_key indexes; st_tables.data_table
+                                    // 18: plugin_inputs (what db sync compares); skqe_meta.inputs_hash
                                     // 17: audit 314: qust_alca alias any, proj _unnamed_bits, stat direction material by form version
                                     // 16: 16: uint64 columns: kind uint64, 20-digit text with leading zeros (sorts and compares as numbers)
                                     // 15: 15: _unnamed_bits columns of packed integers, uint64 columns as TEXT
@@ -376,9 +379,36 @@ const EngineForm kEngineForms[] = {
 };
 constexpr char kEngineName[] = "SkyrimSE.exe";
 
+// Build-time switches, for measuring the two layouts of the redesign (schema 19). Unset = the default.
+// A database remembers what it was built with (skqe_meta, and the tables themselves): sync and db add read that.
+bool EnvIs(const char* name, const char* value) {
+    char buf[32];
+    const DWORD n = GetEnvironmentVariableA(name, buf, sizeof(buf));
+    return n > 0 && n < sizeof(buf) && Lower(buf) == value;
+}
+// SKQE_FK_CHILD=rowid: child tables are plain rowid tables with an index on (form_id, idx) built after the decode.
+// Default: WITHOUT ROWID, primary key (form_id, idx).
+bool ChildRowidBuild() {
+    static const bool v = EnvIs("SKQE_FK_CHILD", "rowid");
+    return v;
+}
+// SKQE_FK_FORM_REFS=R: t_form_refs(form_id, ref_key, path_id) plus an index on form_id. Default (C): clustered,
+// t_form_refs(form_id, n, ref_key, path_id) WITHOUT ROWID, primary key (form_id, n).
+bool RefsClusteredBuild() {
+    static const bool v = !EnvIs("SKQE_FK_FORM_REFS", "r");
+    return v;
+}
+// Whether an existing database's t_form_refs is the clustered layout (has the column n).
+bool RefsClustered(Db& db) {
+    std::string e;
+    Stmt q{db.Prepare("SELECT count(*) FROM pragma_table_info('t_form_refs') WHERE name = 'n'", &e)};
+    return q.st && sqlite3_step(q.st) == SQLITE_ROW && sqlite3_column_int(q.st, 0) > 0;
+}
+
 // ---- Rows flowing from the decode workers to the writer ----
 
 struct FormRow {
+    int64_t id;   // forms.id: FormRowId(plugin_no, record index)
     int64_t key;
     uint32_t storedId, flags;
     uint16_t formVersion;
@@ -415,8 +445,8 @@ struct StringRow {
 constexpr int kOverflowTable = -1, kRawTable = -2, kRefsTable = -3;
 // Rows for rebuilding a plugin from the database (--with rebuild).
 constexpr int kRbNodeTable = -4, kRbFileTable = -5, kRbStatTable = -6;
-// A COED whose +4 is not "none" (0 or -1) (form_key, plugin_no, owner key, +4 read as a key, record type, +4 as
-// stored): an xref row once the owner turns out to be an NPC_ (ResolveCoed).
+// A COED whose +4 is not "none" (0 or -1) (forms.id, plugin_no, owner key, +4 read as a key, record type, +4 as
+// stored, the xref row's n): an xref row once the owner turns out to be an NPC_ (ResolveCoed).
 constexpr int kCoedTable = -7;
 
 struct TableRow {
@@ -503,6 +533,12 @@ void DecodePlugin(const PluginInfo& info, const std::vector<PluginInfo>& all,
         queue->Push(std::move(batch));
         return;
     }
+    if (static_cast<int64_t>(plugin->records().size()) > kFormIdSpan) {  // forms.id leaves 24 bits for the record's index
+        batch.last = true;
+        batch.error = "too many records for a forms.id (" + std::to_string(plugin->records().size()) + ")";
+        queue->Push(std::move(batch));
+        return;
+    }
     // Stored FormID -> key: the high byte picks a master (or this plugin).
     std::vector<int64_t> ownerBase;
     std::vector<uint32_t> objMask;
@@ -544,14 +580,28 @@ void DecodePlugin(const PluginInfo& info, const std::vector<PluginInfo>& all,
     };
 
     std::string rt;      // the record being decoded
-    int64_t curKey = 0;  // and its form_key
+    int64_t curId = 0;   // and its forms.id
     bool refsOn = true;  // off for the TES4 header
+    // A copy's references are numbered n = refBase, refBase + 1, ... in the order they are emitted (the key of the
+    // clustered form_refs). db add of a module (core = false) adds to copies that already have theirs: its numbers start
+    // at a base of its own (2^24 per module slot), so they cannot meet the core's or another module run's.
+    int64_t refBase = 0, refN = 0;
+    if (!core) {
+        int64_t slot = 0;
+        for (const auto& m : Schema::Modules()) {
+            ++slot;
+            if (modules.count(m.first)) {
+                refBase = slot << 24;
+                break;
+            }
+        }
+    }
     // Every FormID becomes a key, and a form_refs row (the xref).
     const Plugin::FormIdMap formIds = [&](uint32_t stored, const std::string& path) {
         const int64_t ref = keyOf(stored);
         if (refsOn) {
             batch.rows.push_back(
-                {kRefsTable, {Cell::Int(curKey), Cell::Int(info.no), Cell::Int(ref), Cell::Text(rt), Cell::Text(path)}});
+                {kRefsTable, {Cell::Int(curId), Cell::Int(refN++), Cell::Int(ref), Cell::Text(rt), Cell::Text(path)}});
         }
         return Value::Int(ref);
     };
@@ -589,9 +639,11 @@ void DecodePlugin(const PluginInfo& info, const std::vector<PluginInfo>& all,
     // A record's fields -> its type table row, child rows, and rows for what
     // does not fit (overflow, raw).
     RecordLayout layout;
-    auto decodeFields = [&](const Record& r, int64_t key) {
+    // `id`: the record's forms.id (the TES4 header: its plugin_no, which keys the header tables).
+    auto decodeFields = [&](const Record& r, int64_t key, int64_t id) {
         rt = r.type;
-        curKey = key;
+        curId = id;
+        refN = refBase;
         if (rebuild) layout = RecordLayout{};
         std::vector<Field> fields =
             plugin->Fields(r, &formIds, &wanted, rebuild ? &layout : nullptr, rebuild ? &canon : nullptr);
@@ -599,9 +651,8 @@ void DecodePlugin(const PluginInfo& info, const std::vector<PluginInfo>& all,
         TableRow main;
         if (tt >= 0) {
             main.table = tt;
-            main.cells.resize(2 + tables[tt].columns.size());
-            main.cells[0] = Cell::Int(key);
-            main.cells[1] = Cell::Int(info.no);
+            main.cells.resize(1 + tables[tt].columns.size());
+            main.cells[0] = Cell::Int(id);
         }
         seen.clear();
         childIdx.clear();
@@ -630,11 +681,10 @@ void DecodePlugin(const PluginInfo& info, const std::vector<PluginInfo>& all,
                 for (size_t e = 0; e < n; ++e) {
                     TableRow child;
                     child.table = def->table;
-                    child.cells.resize(3 + t.columns.size());
-                    child.cells[0] = Cell::Int(key);
-                    child.cells[1] = Cell::Int(info.no);
-                    child.cells[2] = Cell::Int(childIdx[def->table]++);
-                    FillColumns(list ? f.value.Items()[e] : f.value, t.columns, 0, t.columns.size(), &child.cells, 3);
+                    child.cells.resize(2 + t.columns.size());
+                    child.cells[0] = Cell::Int(id);
+                    child.cells[1] = Cell::Int(childIdx[def->table]++);
+                    FillColumns(list ? f.value.Items()[e] : f.value, t.columns, 0, t.columns.size(), &child.cells, 2);
                     batch.rows.push_back(std::move(child));
                 }
             } else if (std::find(seen.begin(), seen.end(), def) != seen.end()) {
@@ -645,12 +695,13 @@ void DecodePlugin(const PluginInfo& info, const std::vector<PluginInfo>& all,
                                        Cell::Text(std::move(json))}});
             } else {
                 seen.push_back(def);
-                FillColumns(f.value, t.columns, def->firstColumn, def->columnCount, &main.cells, 2 + def->firstColumn);
+                FillColumns(f.value, t.columns, def->firstColumn, def->columnCount, &main.cells, 1 + def->firstColumn);
             }
         }
         if (tt >= 0) batch.rows.push_back(std::move(main));
         // COED +4 is a Global's FormID when the owner is an NPC_, else a rank: kept for ResolveCoed, which knows
         // every plugin's forms. The column keeps the number as stored. 0 and -1 are "none", never a FormID.
+        // Its row: (forms.id, plugin_no, owner key, +4 as a key, record type, +4 as stored, the xref's n).
         if (refsOn && core) {
             for (const Field& f : fields) {
                 if (f.sig != "COED" || !f.decoded || f.value.kind() != Value::Kind::Map) continue;
@@ -661,8 +712,8 @@ void DecodePlugin(const PluginInfo& info, const std::vector<PluginInfo>& all,
                 const uint32_t raw = static_cast<uint32_t>(v);
                 if (ownerKey % kKeyShift == 0 || CoedSecondIsNone(raw)) continue;
                 batch.rows.push_back({kCoedTable,
-                                      {Cell::Int(key), Cell::Int(info.no), Cell::Int(ownerKey), Cell::Int(keyOf(raw)), Cell::Text(rt),
-                                       Cell::Int(raw)}});
+                                      {Cell::Int(id), Cell::Int(info.no), Cell::Int(ownerKey), Cell::Int(keyOf(raw)), Cell::Text(rt),
+                                       Cell::Int(raw), Cell::Int(refN++)}});
             }
         }
     };
@@ -808,7 +859,7 @@ void DecodePlugin(const PluginInfo& info, const std::vector<PluginInfo>& all,
     // form, so no forms row and no xref rows.
     if (core) {
         refsOn = false;
-        decodeFields(recs.front(), 0);
+        decodeFields(recs.front(), 0, info.no);
         refsOn = true;
         if (rebuild) addNode(0, plugin->nodes().front(), 0);
     }
@@ -817,11 +868,12 @@ void DecodePlugin(const PluginInfo& info, const std::vector<PluginInfo>& all,
         const Record& r = recs[i];
         if (!core) {  // module subrecords only
             if (r.flags & 0x20) continue;  // deleted: no fields
-            decodeFields(r, keyOf(r.formId));
+            decodeFields(r, keyOf(r.formId), FormRowId(info.no, static_cast<int64_t>(i)));
             flush();
             continue;
         }
         FormRow row;
+        row.id = FormRowId(info.no, static_cast<int64_t>(i));
         row.key = keyOf(r.formId);
         row.storedId = r.formId;
         row.flags = r.flags;
@@ -838,9 +890,9 @@ void DecodePlugin(const PluginInfo& info, const std::vector<PluginInfo>& all,
                 row.edid = TextToUtf8(body + 6, strnlen(reinterpret_cast<const char*>(body + 6), n));
             }
         }
-        const int64_t key = row.key;
+        const int64_t key = row.key, id = row.id;
         batch.forms.push_back(std::move(row));
-        decodeFields(r, key);
+        decodeFields(r, key, id);
         if (rebuild) addNode(recNodeSeq[i], plugin->nodes()[recNodeSeq[i]], key);
         flush();
     }
@@ -935,7 +987,10 @@ CREATE TABLE plugin_masters(
 
 -- One row per occurrence of a form: the plugin that owns it and every plugin
 -- that overrides it. form_key = owner plugin_no * 16777216 + object ID.
+-- id = 2^40 + plugin_no * 2^24 + the record's index in its plugin (the type and
+-- child tables' physical t_<name> tables and t_form_refs refer to it).
 CREATE TABLE forms(
+  id            INTEGER PRIMARY KEY,
   form_key      INTEGER NOT NULL,
   plugin_no     INTEGER NOT NULL REFERENCES plugins,
   type          TEXT NOT NULL,
@@ -1029,12 +1084,7 @@ CREATE TABLE ref_paths(
   UNIQUE(type, path)
 );
 
-CREATE TABLE form_refs(
-  form_key  INTEGER NOT NULL,
-  plugin_no INTEGER NOT NULL REFERENCES plugins,
-  ref_key   INTEGER NOT NULL,
-  path_id   INTEGER NOT NULL REFERENCES ref_paths
-);
+-- form_refs is a view over t_form_refs (FormRefsDdl).
 
 -- The data dictionary: every table and column of this database.
 CREATE TABLE st_tables(
@@ -1043,7 +1093,8 @@ CREATE TABLE st_tables(
   record_type TEXT,
   subrecord   TEXT,
   module      TEXT,
-  description TEXT
+  description TEXT,
+  data_table  TEXT   -- the table that holds the rows: table_name, or t_<table_name> when table_name is a view
 ) WITHOUT ROWID;
 
 CREATE TABLE st_columns(
@@ -1163,9 +1214,20 @@ struct ExtraContext {
 
 const char kSyncDec[] = " AND plugin_no IN (SELECT plugin_no FROM temp.sync_dec)";
 
-// db sync: the rows of one type or child table that belong to temp.sync_new.
-std::string SyncNewRows(const TableDef& t) {
-    return " AND (form_key, plugin_no) IN (SELECT form_key, plugin_no FROM temp.sync_new WHERE type = '" + t.rt + "')";
+// "SELECT form_key, plugin_no, <column>" over the rows of one type or child table where `cond` (written on t.) holds;
+// reads the physical table joined to forms by id. `partial` (db sync): only the rows of the plugins in temp.sync_dec,
+// driven from forms. The TES4 header tables have no forms row: form_key 0.
+std::string FieldRowsSql(const TableDef& t, const std::string& column, const std::string& cond, bool partial) {
+    const std::string phys = Quote(t.PhysicalName());
+    const std::string cols = "t." + Quote(column);
+    if (t.IsHeader())
+        return "SELECT 0, t.plugin_no, " + cols + " FROM " + phys + " t WHERE " + cond +
+               (partial ? " AND t.plugin_no IN (SELECT plugin_no FROM temp.sync_dec)" : "");
+    if (partial)
+        return "SELECT f.form_key, f.plugin_no, " + cols + " FROM forms f CROSS JOIN " + phys + " t ON t." + t.KeyColumn() +
+               " = f.id WHERE " + cond + " AND f.plugin_no IN (SELECT plugin_no FROM temp.sync_dec)";
+    return "SELECT f.form_key, f.plugin_no, " + cols + " FROM " + phys + " t CROSS JOIN forms f ON f.id = t." + t.KeyColumn() +
+           " WHERE " + cond;
 }
 
 // form_names (same ids) and the substring index come from the early database: copied as stored, no join over
@@ -1209,10 +1271,9 @@ bool BuildFtsNames(ExtraContext& c, std::string* error) {
         if (!t.fs.empty()) continue;
         for (const auto& col : t.columns)
             if (col.path == "FULL")
-                names += (names.empty() ? "" : " UNION ALL ") + std::string("SELECT form_key, plugin_no, ") +
-                         Quote(col.name) + " FROM " + Quote(t.name) + " WHERE " + Quote(col.name) +
-                         " NOT LIKE '[LSTRING:%'" +  // unresolved (no strings file): not text to search
-                         (c.partial ? SyncNewRows(t) : std::string());
+                names += (names.empty() ? "" : " UNION ALL ") +
+                         FieldRowsSql(t, col.name, "t." + Quote(col.name) + " NOT LIKE '[LSTRING:%'",  // unresolved (no strings file): not text to search
+                                      c.partial);
     }
     std::string sql =
         "CREATE TEMP TABLE full_names(form_key INTEGER, plugin_no INTEGER, name TEXT, PRIMARY KEY(form_key, plugin_no)) "
@@ -1224,7 +1285,7 @@ bool BuildFtsNames(ExtraContext& c, std::string* error) {
                "SELECT f.form_key, f.plugin_no, f.edid, n.name FROM forms f "
                "LEFT JOIN full_names n ON n.form_key = f.form_key AND n.plugin_no = f.plugin_no "
                "WHERE (f.edid IS NOT NULL OR n.name IS NOT NULL) AND f.plugin_no IN (SELECT plugin_no FROM temp.sync_dec) "
-               "ORDER BY f.form_key, f.plugin_no;\n"
+               "ORDER BY f.form_key, f.plugin_no, f.id;\n"
                "DROP TABLE full_names;\n"
                "INSERT INTO fts_names(rowid, edid, name) SELECT id, edid, name FROM form_names WHERE id > (SELECT m FROM fn_max);\n"
                "INSERT INTO fts_names_tri(rowid, edid, name) SELECT id, edid, name FROM form_names WHERE id > (SELECT m FROM fn_max);\n"
@@ -1235,7 +1296,7 @@ bool BuildFtsNames(ExtraContext& c, std::string* error) {
            "INSERT INTO form_names(form_key, plugin_no, edid, name) "
            "SELECT f.form_key, f.plugin_no, f.edid, n.name FROM forms f "
            "LEFT JOIN full_names n ON n.form_key = f.form_key AND n.plugin_no = f.plugin_no "
-           "WHERE f.edid IS NOT NULL OR n.name IS NOT NULL ORDER BY f.form_key, f.plugin_no;\n"
+           "WHERE f.edid IS NOT NULL OR n.name IS NOT NULL ORDER BY f.form_key, f.plugin_no, f.id;\n"
            "DROP TABLE full_names;\n"
            "CREATE INDEX IF NOT EXISTS form_names_key ON form_names(form_key, plugin_no);\n"  // a form's name (skqe dbq)
            "INSERT INTO fts_names(fts_names) VALUES('rebuild');\n"
@@ -1315,16 +1376,17 @@ bool BuildInvalidRefs(ExtraContext& c, std::string* error) {
 CREATE TEMP TABLE defined(form_key INTEGER PRIMARY KEY);
 INSERT OR IGNORE INTO defined SELECT form_key FROM forms;
 CREATE TEMP TABLE referenced(form_key INTEGER PRIMARY KEY);
-INSERT OR IGNORE INTO referenced SELECT ref_key FROM form_refs WHERE ref_key <> form_key;
+INSERT OR IGNORE INTO referenced SELECT r.ref_key FROM t_form_refs r JOIN forms f ON f.id = r.form_id WHERE r.ref_key <> f.form_key;
 CREATE TEMP TABLE parented(form_key INTEGER, plugin_no INTEGER, PRIMARY KEY(form_key, plugin_no)) WITHOUT ROWID;
 INSERT OR IGNORE INTO parented SELECT form_key, plugin_no FROM forms WHERE parent_key IS NOT NULL;
 DELETE FROM invalid_refs;
 INSERT INTO invalid_refs
-SELECT r.form_key, r.plugin_no, r.ref_key, r.path_id,
+SELECT f.form_key, f.plugin_no, r.ref_key, r.path_id,
        CASE WHEN o.load_order IS NULL THEN 'missing_master' ELSE 'undefined' END,
-       r.form_key IN referenced,
-       EXISTS (SELECT 1 FROM parented h WHERE h.form_key = r.form_key AND h.plugin_no = r.plugin_no)
-FROM form_refs r
+       f.form_key IN referenced,
+       EXISTS (SELECT 1 FROM parented h WHERE h.form_key = f.form_key AND h.plugin_no = f.plugin_no)
+FROM t_form_refs r
+JOIN forms f ON f.id = r.form_id
 LEFT JOIN plugins o ON o.plugin_no = r.ref_key >> 24
 WHERE r.ref_key NOT IN defined;
 DROP TABLE defined;
@@ -1508,9 +1570,7 @@ bool BuildAssetRefs(ExtraContext& c, std::string* error) {
             getPath.Text(1, t.rt).Text(2, field);
             int64_t pathId = sqlite3_step(getPath.st) == SQLITE_ROW ? sqlite3_column_int64(getPath.st, 0) : 0;
             sqlite3_reset(getPath.st);
-            const std::string sql = "SELECT form_key, plugin_no, " + Quote(col.name) + " FROM " + Quote(t.name) +
-                                    " WHERE " + Quote(col.name) + " IS NOT NULL" +
-                                    (c.partial ? SyncNewRows(t) : std::string());
+            const std::string sql = FieldRowsSql(t, col.name, "t." + Quote(col.name) + " IS NOT NULL", c.partial);
             Stmt q{c.db.Prepare(sql.c_str(), error)};
             if (!q.st) return false;
             std::vector<std::string> names;
@@ -1542,19 +1602,10 @@ bool BuildAssetRefs(ExtraContext& c, std::string* error) {
     return true;
 }
 
-bool BuildTableKeys(ExtraContext& c, std::string* error) {
-    std::string sql;
-    for (const auto& t : c.schema.tables())
-        sql += "CREATE INDEX IF NOT EXISTS " + Quote(t.name + "_key") + " ON " + Quote(t.name) + "(form_key, plugin_no);\n";
-    return c.db.Exec(sql, error);
-}
-
 // Extras: built after the core tables (from the database; itm also reads the
 // plugins), so they can be skipped at build time and added later with db add.
 // Built in this order.
-// Index groups whose tables come from the schema: (form_key, plugin_no) of
-// every type and child table, and the base object (NAME) of every placed
-// object.
+// Index groups whose tables come from the schema: the base object (NAME) of every placed object.
 const std::set<std::string> kPlacedTypes = {"ACHR", "REFR", "PARW", "PBAR", "PBEA", "PCON", "PFLA", "PGRE", "PHZD", "PMIS"};
 
 std::string RefBaseIndexes(const Schema& schema, bool drop) {
@@ -1564,7 +1615,7 @@ std::string RefBaseIndexes(const Schema& schema, bool drop) {
         for (const auto& col : t.columns) {
             if (col.path != "NAME" || col.kind != "formid") continue;
             sql += drop ? "DROP INDEX IF EXISTS " + Quote(t.name + "_base") + ";\n"
-                        : "CREATE INDEX IF NOT EXISTS " + Quote(t.name + "_base") + " ON " + Quote(t.name) + "(" +
+                        : "CREATE INDEX IF NOT EXISTS " + Quote(t.name + "_base") + " ON " + Quote(t.PhysicalName()) + "(" +
                               Quote(col.name) + ");\n";
         }
     }
@@ -1609,17 +1660,14 @@ const Extra kExtras[] = {
      "CREATE INDEX IF NOT EXISTS subrecord_overflow_key ON subrecord_overflow(form_key, plugin_no);"
      "CREATE INDEX IF NOT EXISTS subrecord_raw_key ON subrecord_raw(form_key, plugin_no);",
      "DROP INDEX IF EXISTS subrecord_overflow_key; DROP INDEX IF EXISTS subrecord_raw_key;"},
-    {"idx_refs_to", "index form_refs(ref_key): what references a form", true,
-     "CREATE INDEX IF NOT EXISTS form_refs_ref ON form_refs(ref_key);", "DROP INDEX IF EXISTS form_refs_ref;"},
-    {"idx_refs_from", "index form_refs(form_key, plugin_no): what a form references", true,
-     "CREATE INDEX IF NOT EXISTS form_refs_key ON form_refs(form_key, plugin_no);",
-     "DROP INDEX IF EXISTS form_refs_key;"},
-    {"idx_table_keys", "index every type and child table by (form_key, plugin_no)", true, nullptr, nullptr,
-     BuildTableKeys,
+    {"idx_refs_to", "index t_form_refs(ref_key): what references a form", true,
+     "CREATE INDEX IF NOT EXISTS form_refs_ref ON t_form_refs(ref_key);", "DROP INDEX IF EXISTS form_refs_ref;"},
+    // The clustered t_form_refs (primary key (form_id, n)) already answers "what a form references": nothing to build.
+    // The rowid variant (SKQE_FK_FORM_REFS=R) gets an index on form_id.
+    {"idx_refs_from", "what a form references: the clustered t_form_refs is its own index (index on form_id with SKQE_FK_FORM_REFS=R)",
+     true, nullptr, "DROP INDEX IF EXISTS form_refs_from;",
      [](ExtraContext& c, std::string* e) {
-         std::string sql;
-         for (const auto& t : c.schema.tables()) sql += "DROP INDEX IF EXISTS " + Quote(t.name + "_key") + ";\n";
-         return c.db.Exec(sql, e);
+         return RefsClustered(c.db) || c.db.Exec("CREATE INDEX IF NOT EXISTS form_refs_from ON t_form_refs(form_id);", e);
      }},
     // Predesigned (off by default): xEdit filters that need them (XEDIT_FILTERS.md).
     {"idx_persistent_type", "partial index forms(type) of persistent forms: 'only persistent' filters by type",
@@ -1685,7 +1733,7 @@ const char* kCoreTables[][2] = {
     {"plugins", "Every plugin in the load order, plus masters it lacks (load_order NULL) and SkyrimSE.exe (load_order -1, the engine's own forms). load_error: why a plugin could not be read (it then has no rows)."},
     {"plugin_masters", "Each plugin's masters, in order."},
     {"plugin_inputs", "Per plugin of the load order, what skqe db sync compares to see whether it changed: the file's write time (100 ns) and its strings files' sizes and times (localized plugins)."},
-    {"forms", "One row per occurrence of a form: the plugin that owns it and every plugin that overrides it."},
+    {"forms", "One row per occurrence of a form: the plugin that owns it and every plugin that overrides it. id = 2^40 + plugin_no * 2^24 + the record's index in its plugin: what the physical type and child tables (t_<table>) and t_form_refs refer to."},
     {"strings", "Every localized string of every plugin."},
     {"subrecord_overflow", "Extra occurrences of subrecords the catalog says occur once per record."},
     {"subrecord_raw", "Subrecords with no pattern, or whose bytes did not fit it."},
@@ -1693,7 +1741,7 @@ const char* kCoreTables[][2] = {
     {"rb_layouts", "Rebuild data: each distinct record type and field signature sequence."},
     {"rb_files", "Rebuild data: bytes after a plugin's last group or record."},
     {"rb_stats", "Rebuild data: per plugin, counts of each kind of residual."},
-    {"form_refs", "The xref: one row per FormID inside a record (this occurrence of form_key references ref_key). Index on ref_key: what references a form."},
+    {"form_refs", "View: the xref, one row per FormID inside a record (this occurrence of form_key references ref_key). Rows are in t_form_refs (form_id = forms.id, n, ref_key, path_id); index on ref_key: what references a form."},
     {"ref_paths", "The field a form_refs row comes from: record type and path in the subrecord (\"SNAM.Faction\", \"KWDA\")."},
     {"skqe_meta", "Build settings and versions."},
     {"skqe_modules", "What is built: core and the optional modules."},
@@ -1746,31 +1794,125 @@ bool UsableName(const std::string& name) {
     return ok;
 }
 
+// The physical table of a type or child table (the natural name is a view): a type table is keyed by forms.id (id), a
+// child table by (form_id, idx) WITHOUT ROWID; the TES4 header tables (no forms row) by plugin_no. SKQE_FK_CHILD=rowid:
+// child tables are rowid tables, with an index on (form_id, idx) built after the decode (BuildChildIndexes).
 std::string TableDdl(const TableDef& t) {
-    std::string sql = "CREATE TABLE " + Quote(t.name) + "(\n  form_key INTEGER NOT NULL,\n  plugin_no INTEGER NOT NULL";
-    if (!t.fs.empty()) sql += ",\n  idx INTEGER NOT NULL";
+    std::string sql = "CREATE TABLE " + Quote(t.PhysicalName()) + "(\n  ";
+    const bool child = !t.fs.empty();
+    if (!child) {
+        sql += std::string(t.KeyColumn()) + " INTEGER PRIMARY KEY";
+    } else {
+        sql += std::string(t.KeyColumn()) + " INTEGER NOT NULL,\n  idx INTEGER NOT NULL";
+    }
     for (const auto& c : t.columns) sql += ",\n  " + Quote(c.name) + (c.sqlType.empty() ? "" : " " + c.sqlType);
-    return sql + "\n);\n";
+    if (!child) return sql + "\n);\n";
+    if (ChildRowidBuild()) return sql + "\n);\n";
+    return sql + ",\n  PRIMARY KEY(" + t.KeyColumn() + ", idx)\n) WITHOUT ROWID;\n";
+}
+
+// t_form_refs: one row per FormID inside a record. Clustered (default): primary key (form_id, n), n = the reference's
+// number within its copy; else a rowid table (index form_refs_from built as the idx_refs_from extra).
+std::string FormRefsDdl() {
+    if (RefsClusteredBuild())
+        return "CREATE TABLE t_form_refs(\n  form_id INTEGER NOT NULL,\n  n       INTEGER NOT NULL,\n  ref_key INTEGER NOT NULL,\n"
+               "  path_id INTEGER NOT NULL REFERENCES ref_paths,\n  PRIMARY KEY(form_id, n)\n) WITHOUT ROWID;\n";
+    return "CREATE TABLE t_form_refs(\n  form_id INTEGER NOT NULL,\n  ref_key INTEGER NOT NULL,\n"
+           "  path_id INTEGER NOT NULL REFERENCES ref_paths\n);\n";
+}
+
+// Every physical data table: the type and child tables and t_form_refs.
+bool CreateDataTables(Db& db, const Schema& schema, std::string* error) {
+    if (!db.Exec(FormRefsDdl(), error)) return false;
+    for (const auto& td : schema.tables())
+        if (!db.Exec(TableDdl(td), error)) return false;
+    return true;
+}
+
+// SKQE_FK_CHILD=rowid: the (form_id, idx) index of every child table.
+bool BuildChildIndexes(Db& db, const Schema& schema, std::string* error) {
+    std::string sql;
+    for (const auto& t : schema.tables())
+        if (!t.fs.empty())
+            sql += "CREATE INDEX " + Quote(t.PhysicalName() + "_form") + " ON " + Quote(t.PhysicalName()) + "(" + t.KeyColumn() +
+                   ", idx);\n";
+    return db.Exec(sql, error);
+}
+
+// The columns a compatibility view shows: form_key, plugin_no, [idx,] the data columns (schema 18's order).
+std::string ViewColumns(const TableDef& t, bool tes4FormVersion) {
+    std::string sql = t.IsHeader() ? "0 AS form_key, t.plugin_no" : "f.form_key, f.plugin_no";
+    if (!t.fs.empty()) sql += ", t.idx";
+    for (const auto& c : t.columns) sql += ", t." + Quote(c.name);
+    if (tes4FormVersion && t.name == "tes4") sql += ", t.form_version";
+    return sql;
+}
+
+// FROM clause of a view over a physical table, joined to forms by id (the header tables have no forms row).
+std::string ViewFrom(const TableDef& t) {
+    std::string sql = " FROM " + Quote(t.PhysicalName()) + " t";
+    if (!t.IsHeader()) sql += " JOIN forms f ON f.id = t." + std::string(t.KeyColumn());
+    return sql;
+}
+
+// The compatibility views: every type and child table under its natural name with schema 18's columns, and form_refs.
+// `tes4FormVersion`: t_tes4 has its extra column form_version.
+std::string CompatViews(const Schema& schema, bool tes4FormVersion) {
+    std::string sql;
+    for (const auto& t : schema.tables())
+        sql += "CREATE VIEW " + Quote(t.name) + " AS SELECT " + ViewColumns(t, tes4FormVersion) + ViewFrom(t) + ";\n";
+    sql += "CREATE VIEW form_refs AS SELECT f.form_key, f.plugin_no, r.ref_key, r.path_id "
+           "FROM t_form_refs r JOIN forms f ON f.id = r.form_id;\n";
+    return sql;
 }
 
 // Names the columns, so a table that got a column after its pattern columns
-// (tes4.form_version) still takes rows (db sync).
+// (t_tes4.form_version) still takes rows (db sync).
 std::string InsertSql(const TableDef& t) {
-    std::string sql = "INSERT INTO " + Quote(t.name) + "(form_key, plugin_no";
+    std::string sql = "INSERT INTO " + Quote(t.PhysicalName()) + "(" + t.KeyColumn();
     if (!t.fs.empty()) sql += ", idx";
     for (const auto& c : t.columns) sql += ", " + Quote(c.name);
     sql += ") VALUES(";
-    for (size_t i = 0; i < (t.fs.empty() ? 2 : 3) + t.columns.size(); ++i) sql += i ? ",?" : "?";
+    for (size_t i = 0; i < (t.fs.empty() ? 1 : 2) + t.columns.size(); ++i) sql += i ? ",?" : "?";
     return sql + ")";
+}
+
+// forms row: positional, in the table's column order.
+bool InsertForm(Stmt& st, int64_t id, int64_t key, int plugin, const char* type4, const std::string& edid, uint32_t flags,
+                int64_t formVersion /* -1: NULL */, int64_t parent /* -1: NULL */, uint32_t stored, bool winner) {
+    st.Int(1, id).Int(2, key).Int(3, plugin).Text(4, std::string(type4, 4));
+    if (edid.empty()) st.Null(5);
+    else st.Text(5, edid);
+    st.Int(6, flags);
+    if (formVersion < 0) st.Null(7);
+    else st.Int(7, formVersion);
+    if (parent < 0) st.Null(8);
+    else st.Int(8, parent);
+    st.Int(9, stored).Int(10, winner ? 1 : 0);
+    return st.Run();
+}
+
+// The rows of one plugin in the physical type and child tables and t_form_refs, removed by their id range (the header
+// tables by plugin_no). A plugin that failed part-way (build-db).
+std::string DeleteDataRows(const Schema& schema, int no) {
+    const int64_t lo = FormRowId(no, 0), hi = FormRowId(no, kFormIdSpan - 1);
+    std::string sql = "DELETE FROM t_form_refs WHERE form_id BETWEEN " + std::to_string(lo) + " AND " + std::to_string(hi) + ";";
+    for (const auto& t : schema.tables()) {
+        sql += "DELETE FROM " + Quote(t.PhysicalName()) + " WHERE ";
+        sql += t.IsHeader() ? "plugin_no = " + std::to_string(no)
+                            : std::string(t.KeyColumn()) + " BETWEEN " + std::to_string(lo) + " AND " + std::to_string(hi);
+        sql += ";";
+    }
+    return sql;
 }
 
 
 // The winner of each form: its occurrence in the plugin loaded last.
 const char kWinners[] = R"SQL(
-UPDATE forms SET is_winner = 1 WHERE rowid IN (
+UPDATE forms SET is_winner = 1 WHERE id IN (
   SELECT rid FROM (
-    SELECT f.rowid AS rid,
-           ROW_NUMBER() OVER (PARTITION BY f.form_key ORDER BY p.load_order DESC, f.rowid DESC) AS rn
+    SELECT f.id AS rid,
+           ROW_NUMBER() OVER (PARTITION BY f.form_key ORDER BY p.load_order DESC, f.id DESC) AS rn
     FROM forms f JOIN plugins p USING (plugin_no)
     WHERE p.load_order IS NOT NULL)
   WHERE rn = 1);
@@ -1789,7 +1931,7 @@ SELECT f.form_key,
        f.flags & 32 <> 0 AS is_deleted,
        f.plugin_no <> o.plugin_no AND r.load_order >= 0 AS is_override,
        f.is_winner, f.parent_key, f.form_version, f.plugin_no,
-       o.plugin_no AS owner_no
+       o.plugin_no AS owner_no, f.id
 FROM forms f
 JOIN plugins o ON o.plugin_no = f.form_key >> 24
 JOIN plugins r ON r.plugin_no = f.plugin_no;
@@ -1798,21 +1940,22 @@ CREATE VIEW winning_forms AS SELECT * FROM forms_v WHERE is_winner;
 
 -- The xref, readable: who references what, from which field.
 CREATE VIEW form_refs_v AS
-SELECT s.name || ':' || printf('%06X', r.form_key & 16777215) AS form,
+SELECT s.name || ':' || printf('%06X', f.form_key & 16777215) AS form,
        c.name AS recorded_in,
        p.type, p.path,
        t.name || ':' || printf('%06X', r.ref_key & 16777215) AS ref,
-       r.form_key, r.plugin_no, r.ref_key
-FROM form_refs r
+       f.form_key, f.plugin_no, r.ref_key, r.form_id
+FROM t_form_refs r
+JOIN forms f ON f.id = r.form_id
 JOIN ref_paths p USING (path_id)
-JOIN plugins s ON s.plugin_no = r.form_key >> 24
+JOIN plugins s ON s.plugin_no = f.form_key >> 24
 JOIN plugins t ON t.plugin_no = r.ref_key >> 24
-JOIN plugins c ON c.plugin_no = r.plugin_no;
+JOIN plugins c ON c.plugin_no = f.plugin_no;
 
 -- References made by the winning copy of each form: the load order's result.
 CREATE VIEW winning_refs AS
 SELECT v.* FROM form_refs_v v
-JOIN forms f ON f.form_key = v.form_key AND f.plugin_no = v.plugin_no
+JOIN forms f ON f.id = v.form_id
 WHERE f.is_winner;
 
 -- References to forms that exist in no plugin of this database.
@@ -1837,7 +1980,7 @@ JOIN ut_flag_values v ON v.fk_kind = k.id
 JOIN st_tables t ON t.kind = 'type' AND lower(t.record_type) = substr(k.kind_name, 1, 4)
 WHERE k.kind_name GLOB '????_head';
 CREATE VIEW form_flag_names_v AS
-SELECT f.form_key, f.plugin_no, f.type, r.bit, r.label
+SELECT f.form_key, f.plugin_no, f.type, r.bit, r.label, f.id AS form_id
 FROM forms f JOIN record_flags_v r ON r.record_type = f.type
 WHERE f.flags & (1 << r.bit);
 
@@ -1864,6 +2007,7 @@ struct RowSink {
     int64_t nextPathId = 1;
     int64_t rows = 0, refs = 0;
     std::vector<std::vector<Cell>> coed;  // kCoedTable rows, for ResolveCoed
+    bool refsClustered = true;            // t_form_refs has the column n (primary key (form_id, n))
 
     bool Prepare(Db& db, const Schema& schema, std::string* error) {
         insTable.resize(schema.tables().size());
@@ -1874,7 +2018,8 @@ struct RowSink {
         }
         insOverflow.st = db.Prepare("INSERT INTO subrecord_overflow VALUES(?,?,?,?,?)", error);
         insRaw.st = db.Prepare("INSERT INTO subrecord_raw VALUES(?,?,?,?,?,?,?)", error);
-        insRef.st = db.Prepare("INSERT INTO form_refs VALUES(?,?,?,?)", error);
+        refsClustered = RefsClustered(db);
+        insRef.st = db.Prepare(refsClustered ? "INSERT INTO t_form_refs VALUES(?,?,?,?)" : "INSERT INTO t_form_refs VALUES(?,?,?)", error);
         insPath.st = db.Prepare("INSERT INTO ref_paths VALUES(?,?,?)", error);
         insRbNode.st = db.Prepare("INSERT INTO rb_nodes VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", error);
         insRbLayout.st = db.Prepare("INSERT INTO rb_layouts VALUES(?,?,?)", error);
@@ -1914,6 +2059,14 @@ struct RowSink {
 
     std::vector<uint8_t> usedPaths;  // [path_id] = 1: handed out by this sink (db sync keeps those)
 
+    // One t_form_refs row: the copy (forms.id), the reference's number within it, what it references, the field.
+    bool InsertRef(int64_t formId, int64_t n, int64_t refKey, int64_t pathId) {
+        insRef.Int(1, formId);
+        if (refsClustered) insRef.Int(2, n).Int(3, refKey).Int(4, pathId);
+        else insRef.Int(2, refKey).Int(3, pathId);
+        return insRef.Run();
+    }
+
     int64_t PathId(const std::string& type, const std::string& path) {
         std::string key = type + ' ' + path;
         auto it = pathIds.find(key);
@@ -1929,10 +2082,9 @@ struct RowSink {
 
     void Write(Db& db, const std::vector<TableRow>& batchRows, std::string* firstError) {
         for (const auto& r : batchRows) {
-            if (r.table == kRefsTable) {  // form_key, plugin_no, ref_key, type, path
-                insRef.Int(1, r.cells[0].i).Int(2, r.cells[1].i).Int(3, r.cells[2].i)
-                    .Int(4, PathId(r.cells[3].s, r.cells[4].s));
-                if (!insRef.Run() && firstError->empty()) *firstError = db.Message();
+            if (r.table == kRefsTable) {  // forms.id, n, ref_key, type, path
+                if (!InsertRef(r.cells[0].i, r.cells[1].i, r.cells[2].i, PathId(r.cells[3].s, r.cells[4].s)) && firstError->empty())
+                    *firstError = db.Message();
                 ++refs;
                 continue;
             }
@@ -1996,8 +2148,7 @@ bool ResolveCoed(Db& db, RowSink& sink, const std::vector<int>& failed, std::str
         const uint32_t owner = static_cast<uint32_t>(c[2].i & 0xFFFFFF) | 1;  // non-zero: an owner is there
         const uint32_t second = static_cast<uint32_t>(c[5].i);
         if (CoedSecondKind(owner, it == types.end() ? std::string() : it->second, second) != CoedSecond::Global) continue;
-        sink.insRef.Int(1, c[0].i).Int(2, c[1].i).Int(3, c[3].i).Int(4, sink.PathId(c[4].s, kCoedGlobalOrRankPath));
-        if (!sink.insRef.Run()) {
+        if (!sink.InsertRef(c[0].i, c[6].i, c[3].i, sink.PathId(c[4].s, kCoedGlobalOrRankPath))) {
             *error = db.Message();
             return false;
         }
@@ -2295,7 +2446,7 @@ bool DecodeAndWrite(Db& db, RowSink& sink, const std::vector<PluginInfo>& byNo,
                     const std::string& language, const PatternCatalog& catalog, const Schema& schema,
                     const std::set<std::string>& modules, bool rebuild, int threadsOpt, const Logger& say,
                     DecodeRun* run, std::string* error, const WinnerSet* winners = nullptr) {
-    Stmt insForm{db.Prepare("INSERT INTO forms VALUES(?,?,?,?,?,?,?,?,?)", error)};
+    Stmt insForm{db.Prepare("INSERT INTO forms VALUES(?,?,?,?,?,?,?,?,?,?)", error)};
     Stmt insString{db.Prepare("INSERT OR REPLACE INTO strings VALUES(?,?,?,?)", error)};
     Stmt setFacts{db.Prepare("UPDATE plugins SET crc32=?, form_count=?, load_error=NULL WHERE plugin_no=?", error)};
     Stmt setError{db.Prepare("UPDATE plugins SET load_error=? WHERE plugin_no=?", error)};
@@ -2339,16 +2490,10 @@ bool DecodeAndWrite(Db& db, RowSink& sink, const std::vector<PluginInfo>& byNo,
     std::string firstError;
     Batch b;
     while (queue.Pop(&b)) {
-        for (const auto& f : b.forms) {
-            insForm.Int(1, f.key).Int(2, b.pluginNo).Text(3, std::string(f.type, 4));
-            if (f.edid.empty()) insForm.Null(4);
-            else insForm.Text(4, f.edid);
-            insForm.Int(5, f.flags).Int(6, f.formVersion);
-            if (f.parent < 0) insForm.Null(7);
-            else insForm.Int(7, f.parent);
-            insForm.Int(8, f.storedId).Int(9, f.winner ? 1 : 0);
-            if (!insForm.Run() && firstError.empty()) firstError = db.Message();
-        }
+        for (const auto& f : b.forms)
+            if (!InsertForm(insForm, f.id, f.key, b.pluginNo, f.type, f.edid, f.flags, f.formVersion, f.parent, f.storedId, f.winner) &&
+                firstError.empty())
+                firstError = db.Message();
         for (const auto& s : b.strings)
             insString.Int(1, b.pluginNo).Text(2, kKinds[s.kind]).Int(3, s.id).Text(4, s.text).Run();
         sink.Write(db, b.rows, &firstError);
@@ -2451,6 +2596,7 @@ WinnerSet ComputeWinners(const BuildOptions& opt, const std::vector<PluginInfo>&
                         EarlyKeys k;
                         if (!plugin || !EarlyKeysFor(all, noByName, info, *plugin, &k)) continue;
                         const auto& recs = plugin->records();
+                        if (static_cast<int64_t>(recs.size()) > kFormIdSpan) continue;  // the full build reports it
                         for (size_t r = 1; r < recs.size(); ++r)
                             perThread[t].push_back({k.Of(recs[r].formId),
                                                     ((static_cast<int64_t>(info.loadOrder) + 1) << 32) | static_cast<int64_t>(r),
@@ -2518,8 +2664,7 @@ bool BuildEarly(const BuildOptions& opt, const std::wstring& data, const std::ve
                  error) ||
         !db.Exec(kSchema, error) || !db.Exec("BEGIN", error))
         return false;
-    for (const auto& td : schema.tables())
-        if (!db.Exec(TableDdl(td), error)) return false;
+    if (!CreateDataTables(db, schema, error)) return false;
     {
         std::vector<const PluginInfo*> rows;
         for (const auto& p : all) rows.push_back(&p);
@@ -2530,20 +2675,19 @@ bool BuildEarly(const BuildOptions& opt, const std::wstring& data, const std::ve
                  error))
         return false;
     {
-        Stmt insForm{db.Prepare("INSERT INTO forms VALUES(?,?,?,?,?,?,?,?,?)", error)};
+        Stmt insForm{db.Prepare("INSERT INTO forms VALUES(?,?,?,?,?,?,?,?,?,?)", error)};
         Stmt insName{db.Prepare("INSERT OR IGNORE INTO temp.full_names VALUES(?,?,?)", error)};
         if (!insForm.st || !insName.st) return false;
         if (engineNo >= 0) {
             const int64_t base = noByName.at("skyrim.esm") * kKeyShift;
             uint32_t i = 0;
             for (const auto& e : kEngineForms) {
-                insForm.Int(1, base + e.objectId).Int(2, engineNo).Text(3, e.type).Text(4, e.edid).Int(5, 0).Null(6).Null(7)
-                    .Int(8, e.objectId).Int(9, isWinner(base + e.objectId, engineNo, i) ? 1 : 0);
-                ++i;
-                if (!insForm.Run()) {
+                if (!InsertForm(insForm, FormRowId(engineNo, i + 1), base + e.objectId, engineNo, e.type, e.edid, 0, -1, -1,
+                                e.objectId, isWinner(base + e.objectId, engineNo, i))) {
                     *error = db.Message();
                     return false;
                 }
+                ++i;
             }
         }
 
@@ -2565,11 +2709,12 @@ bool BuildEarly(const BuildOptions& opt, const std::wstring& data, const std::ve
                         std::string err;
                         auto plugin = Plugin::Open(info.path, catalog, &err, opt.language);
                         Keys k;
-                        if (plugin && keysFor(info, *plugin, &k)) {
+                        if (plugin && keysFor(info, *plugin, &k) && static_cast<int64_t>(plugin->records().size()) <= kFormIdSpan) {
                             const auto& recs = plugin->records();
                             for (size_t r = 1; r < recs.size(); ++r) {
                                 const Record& rec = recs[r];
                                 FormRow row;
+                                row.id = FormRowId(info.no, static_cast<int64_t>(r));
                                 row.key = k.Of(rec.formId);
                                 row.storedId = rec.formId;
                                 row.flags = rec.flags;
@@ -2614,14 +2759,10 @@ bool BuildEarly(const BuildOptions& opt, const std::wstring& data, const std::ve
         while (queue.Pop(&b)) {
             for (size_t i = 0; i < b.forms.size(); ++i) {
                 const FormRow& f = b.forms[i];
-                insForm.Int(1, f.key).Int(2, b.no).Text(3, std::string(f.type, 4));
-                if (f.edid.empty()) insForm.Null(4);
-                else insForm.Text(4, f.edid);
-                insForm.Int(5, f.flags).Int(6, f.formVersion);
-                if (f.parent < 0) insForm.Null(7);
-                else insForm.Int(7, f.parent);
-                insForm.Int(8, f.storedId).Int(9, b.winner[i]);
-                if (!insForm.Run() && firstError.empty()) firstError = db.Message();
+                if (!InsertForm(insForm, f.id, f.key, b.no, f.type, f.edid, f.flags, f.formVersion, f.parent, f.storedId,
+                                b.winner[i] != 0) &&
+                    firstError.empty())
+                    firstError = db.Message();
             }
             for (const auto& n : b.names) insName.Int(1, n.first).Int(2, b.no).Text(3, n.second).Run();
             forms += static_cast<int64_t>(b.forms.size());
@@ -2639,7 +2780,7 @@ bool BuildEarly(const BuildOptions& opt, const std::wstring& data, const std::ve
         {"form_names", "INSERT INTO form_names(form_key, plugin_no, edid, name) "
                        "SELECT f.form_key, f.plugin_no, f.edid, n.name FROM forms f "
                        "LEFT JOIN temp.full_names n ON n.form_key = f.form_key AND n.plugin_no = f.plugin_no "
-                       "WHERE f.edid IS NOT NULL OR n.name IS NOT NULL ORDER BY f.form_key, f.plugin_no;"
+                       "WHERE f.edid IS NOT NULL OR n.name IS NOT NULL ORDER BY f.form_key, f.plugin_no, f.id;"
                        "DROP TABLE temp.full_names;"},
         {"form_names_key", "CREATE INDEX form_names_key ON form_names(form_key, plugin_no);"},
         // Only the forms that have one (about 1 in 7): an equality lookup still uses it. The full build has the
@@ -2652,7 +2793,7 @@ bool BuildEarly(const BuildOptions& opt, const std::wstring& data, const std::ve
     }
     if (!db.Exec("INSERT INTO fts_names_tri(fts_names_tri) VALUES('rebuild');", error)) return false;
     say("early: name search");
-    if (!db.Exec(kViews, error)) return false;
+    if (!db.Exec(kViews, error) || !db.Exec(CompatViews(schema, false), error)) return false;
     {
         Stmt meta{db.Prepare("INSERT INTO skqe_meta VALUES(?,?)", error)};
         if (!meta.st) return false;
@@ -2666,6 +2807,8 @@ bool BuildEarly(const BuildOptions& opt, const std::wstring& data, const std::ve
                                                                   : "every plugin in data_dir");
         putMeta("language", opt.language);
         putMeta("key_scheme", "form_key = owner plugin_no * 16777216 + object id (12-bit when the owner is light)");
+        putMeta("id_scheme", "forms.id = 2^40 + plugin_no * 2^24 + the record's index in its plugin");
+        putMeta("child_tables", ChildRowidBuild() ? "rowid" : "without_rowid");
         putMeta("build_state", "early");
     }
     if (!db.Exec("COMMIT", error)) return false;
@@ -2757,12 +2900,11 @@ int BuildDb(const BuildOptions& opt, std::string* error) {
                      error) ||
             !db.Exec(kSchema, error) || !db.Exec("BEGIN", error) || !LoadReference(db, opt.patterns, error, &inputsHash))
             return 1;
-        for (const auto& td : schema.tables())
-            if (!db.Exec(TableDdl(td), error)) return 1;
+        if (!CreateDataTables(db, schema, error)) return 1;
         RowSink sink;
         if (!sink.Prepare(db, schema, error)) return 1;
 
-        Stmt insForm{db.Prepare("INSERT INTO forms VALUES(?,?,?,?,?,?,?,?,?)", error)};
+        Stmt insForm{db.Prepare("INSERT INTO forms VALUES(?,?,?,?,?,?,?,?,?,?)", error)};
         Stmt setFacts{db.Prepare("UPDATE plugins SET crc32=?, form_count=? WHERE plugin_no=?", error)};
         if (!insForm.st || !setFacts.st) return 1;
         {
@@ -2775,35 +2917,38 @@ int BuildDb(const BuildOptions& opt, std::string* error) {
             const int64_t base = noByName.at("skyrim.esm") * kKeyShift;
             uint32_t engineIndex = 0;
             for (const auto& e : kEngineForms) {
-                insForm.Int(1, base + e.objectId).Int(2, engineNo).Text(3, e.type).Text(4, e.edid).Int(5, 0)
-                    .Null(6).Null(7).Int(8, e.objectId).Int(9, winners.IsWinner(base + e.objectId, engineNo, engineIndex) ? 1 : 0);
-                ++engineIndex;
-                if (!insForm.Run()) {
+                if (!InsertForm(insForm, FormRowId(engineNo, engineIndex + 1), base + e.objectId, engineNo, e.type, e.edid, 0, -1, -1,
+                                e.objectId, winners.IsWinner(base + e.objectId, engineNo, engineIndex))) {
                     *error = db.Message();
                     return 1;
                 }
+                ++engineIndex;
             }
             setFacts.Null(1).Int(2, static_cast<int64_t>(std::size(kEngineForms))).Int(3, engineNo).Run();
             // Their type table rows: the EDID, and PlayerRef's link to the
             // Player NPC_ (Skyrim.esm 000007), also as an xref row.
+            int64_t engineOrdinal = 0;
             for (const auto& e : kEngineForms) {
+                ++engineOrdinal;
                 int tt = schema.TypeTable(e.type);
                 if (tt < 0) continue;
                 const TableDef& t = schema.tables()[tt];
-                std::vector<Cell> cells(2 + t.columns.size());
-                cells[0] = Cell::Int(base + e.objectId);
-                cells[1] = Cell::Int(engineNo);
+                std::vector<Cell> cells(1 + t.columns.size());
+                cells[0] = Cell::Int(FormRowId(engineNo, engineOrdinal));
                 for (size_t c = 0; c < t.columns.size(); ++c) {
-                    if (t.columns[c].name == "edid") cells[2 + c] = Cell::Text(e.edid);
-                    if (t.columns[c].name == "plyr" && std::string(e.type) == "PLYR") cells[2 + c] = Cell::Int(base + 7);
+                    if (t.columns[c].name == "edid") cells[1 + c] = Cell::Text(e.edid);
+                    if (t.columns[c].name == "plyr" && std::string(e.type) == "PLYR") cells[1 + c] = Cell::Int(base + 7);
                 }
                 if (!BindRun(sink.insTable[tt].st, cells)) {
                     *error = db.Message();
                     return 1;
                 }
+                if (std::string(e.type) == "PLYR" && !sink.InsertRef(FormRowId(engineNo, engineOrdinal), 0, base + 7, sink.PathId("PLYR", "PLYR"))) {
+                    *error = db.Message();
+                    return 1;
+                }
+                if (std::string(e.type) == "PLYR") ++sink.refs;
             }
-            sink.insRef.Int(1, base + 0x14).Int(2, engineNo).Int(3, base + 7).Int(4, sink.PathId("PLYR", "PLYR")).Run();
-            ++sink.refs;
         }
 
         // Phase 2: decode workers (biggest plugin first) -> this thread writes.
@@ -2821,14 +2966,12 @@ int BuildDb(const BuildOptions& opt, std::string* error) {
         for (int no : failed) {
             std::string del = "DELETE FROM forms WHERE plugin_no=" + std::to_string(no) + ";" +
                               "DELETE FROM strings WHERE plugin_no=" + std::to_string(no) + ";" +
-                              "DELETE FROM form_refs WHERE plugin_no=" + std::to_string(no) + ";" +
+                              DeleteDataRows(schema, no) +
                               "DELETE FROM subrecord_overflow WHERE plugin_no=" + std::to_string(no) + ";" +
                               "DELETE FROM subrecord_raw WHERE plugin_no=" + std::to_string(no) + ";" +
                               "DELETE FROM rb_nodes WHERE plugin_no=" + std::to_string(no) + ";" +
                               "DELETE FROM rb_files WHERE plugin_no=" + std::to_string(no) + ";" +
                               "DELETE FROM rb_stats WHERE plugin_no=" + std::to_string(no) + ";";
-            for (const auto& t : schema.tables())
-                del += "DELETE FROM " + Quote(t.name) + " WHERE plugin_no=" + std::to_string(no) + ";";
             if (!db.Exec(del, error)) return 1;
         }
         if (!ResolveCoed(db, sink, failed, error)) return 1;
@@ -2857,15 +3000,29 @@ int BuildDb(const BuildOptions& opt, std::string* error) {
             if (!db.Exec("CREATE INDEX rb_nodes_order ON rb_nodes(plugin_no, seq);", error)) return 1;
             say("rebuild data");
         }
+        if (ChildRowidBuild()) {
+            if (!BuildChildIndexes(db, schema, error)) return 1;
+            say("child table indexes");
+        }
         ExtraContext ctx{db, schema, catalog, opt.threads};
         if (earlyBuilt && failed.empty() && static_cast<size_t>(forms + engineRows) == winners.copies)
             ctx.earlyDb = Utf8(opt.out);
         if (!BuildExtras(ctx, extras, [&](const char* name) { say("%s", name); }, error)) return 1;
-        std::string sql = kViews;
+        // The TES4 record header's form version: not a subrecord, so no pattern
+        // column has it. Added after the pattern columns, so their positions stay.
+        const bool tes4FormVersion = schema.TypeTable("TES4") >= 0;
+        if (tes4FormVersion) {
+            if (!db.Exec("ALTER TABLE t_tes4 ADD COLUMN form_version INTEGER", error)) return 1;
+            Stmt up{db.Prepare("UPDATE t_tes4 SET form_version = ? WHERE plugin_no = ?", error)};
+            if (!up.st) return 1;
+            for (const auto& p : all)
+                if (p.hasFormVersion) up.Int(1, p.formVersion).Int(2, p.no).Run();
+        }
+        std::string sql = kViews + CompatViews(schema, tes4FormVersion);
         for (const auto& t : schema.tables()) {
             if (!t.fs.empty()) continue;
-            sql += "CREATE VIEW " + Quote("winning_" + t.name) + " AS SELECT t.* FROM " + Quote(t.name) +
-                   " t JOIN forms f ON f.form_key = t.form_key AND f.plugin_no = t.plugin_no WHERE f.is_winner;\n";
+            sql += "CREATE VIEW " + Quote("winning_" + t.name) + " AS SELECT " + ViewColumns(t, tes4FormVersion) + " FROM " +
+                   Quote(t.PhysicalName()) + " t JOIN forms f ON f.id = t." + std::string(t.KeyColumn()) + " WHERE f.is_winner;\n";
         }
         // Every condition of every record type in one view, with the
         // function's name (ut_ctda_functions).
@@ -2875,38 +3032,29 @@ int BuildDb(const BuildOptions& opt, std::string* error) {
             std::set<std::string> have;
             for (const auto& c : t.columns) have.insert(c.name);
             auto col = [&](const char* name) { return have.count(name) ? Quote(name) : std::string("NULL"); };
-            conditions += std::string(conditions.empty() ? "" : "UNION ALL ") + "SELECT c.form_key, c.plugin_no, '" +
+            conditions += std::string(conditions.empty() ? "" : "UNION ALL ") + "SELECT f.form_key, f.plugin_no, '" +
                           t.rt + "' AS type, c.idx, " + col("type_flags") + " AS type_flags, " + col("func_idx") +
                           " AS func_idx, " + col("comp_value") + " AS comp_value, " + col("param1") + " AS param1, " +
                           col("param2") + " AS param2, " + col("run_on") + " AS run_on, " + col("reference") +
-                          " AS reference FROM " + Quote(t.name) + " c\n";
+                          " AS reference, c.form_id FROM " + Quote(t.PhysicalName()) + " c JOIN forms f ON f.id = c.form_id\n";
         }
         if (!conditions.empty())
-            sql += "CREATE VIEW conditions_v AS SELECT x.*, u.name AS function, u.param1_fmt, u.param2_fmt FROM (\n" +
+            sql += "CREATE VIEW conditions_v AS SELECT x.form_key, x.plugin_no, x.type, x.idx, x.type_flags, x.func_idx, "
+                   "x.comp_value, x.param1, x.param2, x.run_on, x.reference, u.name AS function, u.param1_fmt, u.param2_fmt, "
+                   "x.form_id FROM (\n" +
                    conditions + ") x LEFT JOIN ut_ctda_functions u ON u.func_index = x.func_idx;\n";
         if (!db.Exec(sql, error)) return 1;
 
-        // The TES4 record header's form version: not a subrecord, so no pattern
-        // column has it. Added after the pattern columns, so their positions stay.
-        const bool tes4FormVersion = schema.TypeTable("TES4") >= 0;
-        if (tes4FormVersion) {
-            if (!db.Exec("ALTER TABLE tes4 ADD COLUMN form_version INTEGER", error)) return 1;
-            Stmt up{db.Prepare("UPDATE tes4 SET form_version = ? WHERE plugin_no = ?", error)};
-            if (!up.st) return 1;
-            for (const auto& p : all)
-                if (p.hasFormVersion) up.Int(1, p.formVersion).Int(2, p.no).Run();
-        }
-
         // The data dictionary.
-        Stmt insT{db.Prepare("INSERT INTO st_tables VALUES(?,?,?,?,?,?)", error)};
+        Stmt insT{db.Prepare("INSERT INTO st_tables VALUES(?,?,?,?,?,?,?)", error)};
         Stmt insC{db.Prepare("INSERT INTO st_columns VALUES(?,?,?,?,?,?,?,?,?,?,NULL,NULL,?)", error)};
         if (!insT.st || !insC.st) return 1;
         for (const auto& ct : kCoreTables)
-            insT.Text(1, ct[0]).Text(2, "core").Null(3).Null(4).Null(5).Text(6, ct[1]).Run();
+            insT.Text(1, ct[0]).Text(2, "core").Null(3).Null(4).Null(5).Text(6, ct[1]).Text(7, std::string(ct[0]) == "form_refs" ? "t_form_refs" : ct[0]).Run();
         for (const auto& et : kExtraTables)
-            insT.Text(1, et[0]).Text(2, "extra").Null(3).Null(4).Text(5, et[1]).Text(6, et[2]).Run();
+            insT.Text(1, et[0]).Text(2, "extra").Null(3).Null(4).Text(5, et[1]).Text(6, et[2]).Text(7, et[0]).Run();
         for (const auto& rt : kReferenceTables)
-            insT.Text(1, rt[0]).Text(2, "reference").Null(3).Null(4).Null(5).Text(6, rt[1]).Run();
+            insT.Text(1, rt[0]).Text(2, "reference").Null(3).Null(4).Null(5).Text(6, rt[1]).Text(7, rt[0]).Run();
         if (!db.Exec("INSERT INTO st_columns SELECT m.table_name, p.name, p.cid, p.type, NULL, NULL, NULL, NULL, NULL, NULL, "
                      "NULL, NULL, NULL "
                      "FROM st_tables m, pragma_table_info(m.table_name) p;"
@@ -2920,7 +3068,7 @@ int BuildDb(const BuildOptions& opt, std::string* error) {
             else insT.Text(4, t.fs);
             if (t.module.empty()) insT.Null(5);
             else insT.Text(5, t.module);
-            insT.Text(6, t.description).Run();
+            insT.Text(6, t.description).Text(7, t.PhysicalName()).Run();
             int pos = 0;
             auto key = [&](const char* name, const char* refers, const char* desc) {
                 insC.Text(1, t.name).Text(2, name).Int(3, pos++).Text(4, "INTEGER").Text(5, "key").Null(6).Null(7);
@@ -2975,6 +3123,8 @@ int BuildDb(const BuildOptions& opt, std::string* error) {
         putMeta("language", opt.language);
         putMeta("inputs_hash", InputsHash(inputsHash));
         putMeta("key_scheme", "form_key = owner plugin_no * 16777216 + object id (12-bit when the owner is light)");
+        putMeta("id_scheme", "forms.id = 2^40 + plugin_no * 2^24 + the record's index in its plugin");
+        putMeta("child_tables", ChildRowidBuild() ? "rowid" : "without_rowid");
         std::string skipped;
         for (const auto& m : Schema::Modules())
             if (!modules.count(m.first)) skipped += (skipped.empty() ? "" : ",") + m.first;
