@@ -764,7 +764,9 @@ The run: the target and every dependent the plan marks `update` (active or not) 
 injection report (`run.txt` and `out_manifest.json`: plugin, code, the records it injects); one marked `no_change` is
 not written. The staged plugins are verified as `eslify verify` does; a failure removes staging, exits 2 and leaves
 the out folder as it was (the project folder keeps plan.json, verify.txt and run.txt). The outside files (scripts,
-configs, FaceGen, voice, SEQ) are then staged by their own pass (none in a build without it). Only then does anything
+configs, FaceGen, voice, SEQ) are then staged below `staging\` at the paths they get in the out folder (see "Outside files"
+below). An error from that pass stops the run like a failed verify: staging is removed, the out folder is untouched, and the
+project folder keeps run.txt with the reasons. Only then does anything
 move into the out folder, in three steps. First every destination is checked and nothing is touched: the save guard, not
 inside Data once links are resolved, nothing but a plain file in the way, a file there that can be renamed (nobody holds it
 open without delete sharing; else `cannot be replaced`), and for a plugin that the copy there is the one the plan read.
@@ -787,10 +789,36 @@ originals the run replaced, which are now in `backup\`, no longer match). What a
 plugins by verify before anything moves, every written file against its SHA-256 after. To verify later, verify a plan made
 before the run (`eslify plan`, or the dry run's project folder, before it is run).
 
-`--dry-run` makes the plan and the inventory of everything a real run would write: `would_write.txt`, and plan.json's
-`outside_files`; nothing is written outside the project folder. `eslify run <that folder> --out <out>` then makes the
-real run from it. `--all-plugins` (archives of inactive plugins count too), `--pex <exe>` and `--no-scripts` belong to the
-outside-files pass. Exit 0 done, 2 refused or failed.
+`--dry-run` makes the plan and the inventory of everything a real run would write: `would_write.txt` (each file with its
+source, a renamed one with the path it was renamed from, the pending files, the script findings, the warnings), and plan.json's
+`outside_files` (`counts` per kind, `files` with `old_path` and `source`, `notes`, `warnings`, `errors`, `pending`, and
+`scripts`: the patched scripts, the FormIDs computed at run time, the literals that name the plugin but are not in the map,
+the unreadable scripts); nothing is written outside the project folder. When the outside pass would fail (pex.exe not
+found without `--no-scripts`, an unreadable file), the dry run says so and exits 2. `eslify run <that folder> --out <out>`
+then makes the real run from it. `--all-plugins` (archives of inactive plugins count too), `--pex <exe>` and `--no-scripts`
+belong to the outside-files pass. Exit 0 done, 2 refused or failed.
+
+#### Outside files
+
+Files that name the compacted plugin's records are renumbered into the out folder with the plugins, at their Data-relative
+paths; each is read from the out folder first (an earlier run's output wins), then the loose file in Data, then the archive
+the game loads last. Kinds in the manifest: `script` (compiled scripts patched by pex.exe: `--pex <exe>`, else pex.exe next
+to skqeedit.exe, else on PATH; `--no-scripts` skips them), `config` (runtime config files that hold plugin + FormID pairs,
+found with `eslify_config_formats.txt` next to skqeedit.exe or the built-in formats; plus the ledger
+`ESLification\X_config_ledger.txt` that keeps a file from being renumbered twice), `facegen` (FaceGeom meshes and tints of
+moved NPCs, renamed to the new ID, the mesh's tint path rewritten), `voice` (voice files of moved INFO records, renamed),
+and `seq` (a SEQ file is only reported as pending: it is not regenerated).
+
+The outside files move in with the plugins: a replaced file goes to the backup first, each has a manifest entry with its
+kind, source, SHA-256 and (renamed files) `old_path`. pex's state file `<out>.pexpatch.state` (beside the out folder, not
+in it) is staged beside the staging folder and moved the same way (the old one goes to `<project>\backup`); the manifest has
+it as `pex_state`. A file staged anywhere but under the staging folder is refused. The manifest also has `outside` (counts,
+files, notes, warnings, pending, script findings) and `reread`.
+
+After the commit every written file is read back (`reread` in the manifest and a line in run.txt, `ok` or `failed` per
+file): its SHA-256 must equal the staged bytes'; a FaceGeom `.nif` is parsed and must name the new tint and not the old one;
+a config is read again with its format and must hold no id of the plugin that the map still renumbers (ids that are also
+another row's new id are left out of this check). A failed re-read rolls the commit back.
 
 The catalog map text (`<Data>\ESLification\X.esp_FormIDMap.txt`: `!KEY=value` header lines, rows `OLD|NEW`) is read by
 `apply-map --map` like a JSON or CSV map document; merge, version and rename maps are read, not applied. A line that
