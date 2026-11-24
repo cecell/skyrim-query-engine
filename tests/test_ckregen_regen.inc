@@ -475,6 +475,232 @@ void TestAddRecordCellData() {
     CHECK(SigsOf(f.Out(), 0x01000802) == "EDID DATA XCLC LTMP XCLW");
 }
 
+// --- review fixes: master lists in another order, opaque bodies, unnamed owners, split INFO groups ---------------------
+
+Bytes CompRec(const char* type, uint32_t id, const Bytes& plain, uint32_t extraFlags = 0) {
+    Bytes z;
+    ZlibDeflate(plain.data(), plain.size(), &z);
+    Bytes body = U32Bytes(static_cast<uint32_t>(plain.size()));
+    body.insert(body.end(), z.begin(), z.end());
+    return Rec(type, kFlagCompressed | extraFlags, id, body);
+}
+// A compressed record whose body will not inflate.
+Bytes BadRec(const char* type, uint32_t id) { return Rec(type, kFlagCompressed, id, Join({U32Bytes(64), Bytes(12, 0xAB)})); }
+
+Bytes ExtCellRec(int x, int y, const Bytes& rec) { return Group(Packed(x, y, 5), 4, Group(Packed(x, y, 3), 5, rec)); }
+
+void TestInfoChainMasterLists() {
+    auto dir = MakeInfoData();
+    WriteBytes(dir / L"X.esp", PluginWith({"Skyrim.esm"}, {}));
+    // B lists A.esp as master 2 (A lists only Skyrim.esm; A's own INFOs are 01 in A, 02 in B): A's INFOs are remapped.
+    const std::vector<std::string> bm{"Skyrim.esm", "X.esp", "A.esp"};
+    const uint32_t AN1 = 0x02000800, AN2 = 0x02000801, BN = 0x03000800;
+    {
+        Bytes in = DialPlugin(bm, DialTopic(kTopic, 9, {{AN2, -1, false}, {BN, -1, false}}));
+        Fixture f(in, "B.esp");
+        f.ed->SetDataFolder(dir.wstring());
+        OpResult r = f.ed->Apply(Op(R"({"op":"regenerate","what":"info-chain"})"));
+        int64_t tifc = -2;
+        auto got = InfosOf(f.Out(), kTopic, &tifc);
+        CHECK(r.ok);
+        CHECK(tifc == 6);
+        CHECK((got == std::vector<InfoOut>{{AN2, AN1, false}, {BN, AN2, false}}));
+        // An INFO of A's chain that B overrides with a PNAM of 0 goes first.
+        Bytes in2 = DialPlugin(bm, DialTopic(kTopic, 9, {{AN1, 0, false}}));
+        Fixture g(in2, "B.esp");
+        g.ed->SetDataFolder(dir.wstring());
+        CHECK(g.ed->Apply(Op(R"({"op":"regenerate","what":"info-chain"})")).ok);
+        got = InfosOf(g.Out(), kTopic, &tifc);
+        CHECK((got == std::vector<InfoOut>{{AN1, 0, false}}) && tifc == 5);
+    }
+    std::filesystem::remove_all(dir);
+}
+
+void TestInfoChainUnnamedAndSplit() {
+    auto dir = MakeInfoData();
+    // M.esp lists Z.esp as its master 1; Z's INFO is 01000800 in M, M's own is 02000800.
+    const uint32_t ZI = 0x01000800, MI = 0x02000800;
+    WriteBytes(dir / L"M.esp", DialPlugin({"Skyrim.esm", "Z.esp"}, DialTopic(kTopic, 4, {{ZI, kV3, false}, {MI, ZI, false}})));
+    WriteBytes(dir / L"M2.esp", DialPlugin({"Skyrim.esm", "Z.esp"}, DialTopic(kTopic, 4, {{MI, ZI, false}})));  // PNAM names Z's INFO
+    const std::vector<std::string> onM{"Skyrim.esm", "M.esp"}, onM2{"Skyrim.esm", "M2.esp"};
+    const uint32_t BI = 0x02000900;
+    for (const auto& masters : {onM, onM2}) {
+        Bytes in = DialPlugin(masters, DialTopic(kTopic, 3, {{BI, -1, false}}));
+        Fixture f(in, "B.esp");
+        f.ed->SetDataFolder(dir.wstring());
+        OpResult r = f.ed->Apply(Op(R"({"op":"regenerate","what":"info-chain"})"));
+        CHECK(!r.ok && r.code == "unnamed_form" && r.message.find("Z.esp") != std::string::npos);
+        CHECK(Same(f.Out(), in));
+        // Through "all" as well: nothing of the run stays.
+        Fixture g(in, "B.esp");
+        g.ed->SetDataFolder(dir.wstring());
+        r = g.ed->Apply(Op(R"({"op":"regenerate","what":"all"})"));
+        CHECK(!r.ok && r.code == "unnamed_form" && Same(g.Out(), in));
+    }
+    // A topic the plugin holds no INFO of needs no chain: nothing is refused.
+    {
+        Bytes in = DialPlugin(onM, DialTopic(kTopic, 4, {}));
+        Fixture f(in, "B.esp");
+        f.ed->SetDataFolder(dir.wstring());
+        CHECK(f.ed->Apply(Op(R"({"op":"regenerate","what":"info-chain"})")).ok);
+    }
+    // INFOs of a topic in two groups, or in a group away from its DIAL: refused, the document unchanged.
+    {
+        const uint32_t T = 0x01000810, T2 = 0x01000820;
+        const std::vector<std::string> one{"Skyrim.esm"};
+        Bytes d1 = Rec("DIAL", 0, T, Join({Sub("EDID", Str("T")), Sub("TIFC", U32Bytes(1))}));
+        Bytes d2 = Rec("DIAL", 0, T2, Join({Sub("EDID", Str("T2")), Sub("TIFC", U32Bytes(1))}));
+        Bytes two = DialPlugin(one, Join({d1, Group(T, 7, InfoRecs({{0x01000811, -1, false}})), Group(T, 7, InfoRecs({{0x01000812, -1, false}}))}));
+        Bytes away = DialPlugin(one, Join({d1, d2, Group(T, 7, InfoRecs({{0x01000811, -1, false}}))}));
+        for (const Bytes& in : {two, away}) {
+            Fixture f(in, "B.esp");
+            f.ed->SetDataFolder(dir.wstring());
+            OpResult r = f.ed->Apply(Op(R"({"op":"regenerate","what":"info-chain"})"));
+            CHECK(!r.ok && r.code == "split_info_group" && Same(f.Out(), in));
+            Fixture g(in, "B.esp");
+            g.ed->SetDataFolder(dir.wstring());
+            r = g.ed->Apply(Op(R"({"op":"regenerate","what":"all"})"));
+            CHECK(!r.ok && r.code == "split_info_group" && Same(g.Out(), in));
+        }
+        // An empty extra group holds nothing to lose: fine.
+        Bytes empty = DialPlugin(one, Join({d1, Group(T, 7, InfoRecs({{0x01000811, -1, false}})), d2, Group(T2, 7, {})}));
+        Fixture h(empty, "B.esp");
+        h.ed->SetDataFolder(dir.wstring());
+        CHECK(h.ed->Apply(Op(R"({"op":"regenerate","what":"info-chain"})")).ok);
+    }
+    std::filesystem::remove_all(dir);
+}
+
+void TestInfoChainCompressed() {
+    auto dir = TestTemp() / L"regen_info_comp";
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir);
+    auto infoBody = [](int64_t pnam) {
+        Bytes b = Sub("EDID", Str("I"));
+        if (pnam >= 0) b = Join({b, Sub("PNAM", U32Bytes(static_cast<uint32_t>(pnam)))});
+        return b;
+    };
+    // The master's INFOs are compressed; V2 and V3 carry a PNAM.
+    Bytes minfos = Join({CompRec("INFO", kV1, infoBody(-1)), CompRec("INFO", kV2, infoBody(kV1)), CompRec("INFO", kV3, infoBody(kV2))});
+    WriteBytes(dir / L"Skyrim.esm", PluginWith({}, Group(Label("DIAL"), 0, Join({Rec("DIAL", 0, kTopic, Join({Sub("EDID", Str("T")), Sub("TIFC", U32Bytes(3))})), Group(kTopic, 7, minfos)})), 1));
+    // The plugin's own INFOs are compressed too: a new one, then V2; both end up chained.
+    const uint32_t N1 = 0x01000800;
+    Bytes in = DialPlugin({"Skyrim.esm"}, Join({Rec("DIAL", 0, kTopic, Join({Sub("EDID", Str("T")), Sub("TIFC", U32Bytes(9))})),
+                                                 Group(kTopic, 7, Join({CompRec("INFO", N1, infoBody(0x12345)), CompRec("INFO", kV2, infoBody(-1))}))}));
+    Fixture f(in, "B.esp");
+    f.ed->SetDataFolder(dir.wstring());
+    OpResult r = f.ed->Apply(Op(R"({"op":"regenerate","what":"info-chain"})"));
+    CHECK(r.ok);
+    int64_t tifc = -2;
+    auto got = InfosOf(f.Out(), kTopic, &tifc);
+    // chain: V1 V2 V3 (the master's), N1 at the end; V2 stays where the master has it.
+    CHECK(tifc == 4);
+    CHECK((got == std::vector<InfoOut>{{N1, kV3, false}, {kV2, N1, false}}));
+    // A master INFO that will not inflate is refused, nothing changes.
+    Bytes minfosBad = Join({CompRec("INFO", kV1, infoBody(-1)), BadRec("INFO", kV2)});
+    // (Skyrim.esm is shared by path across editors, so the broken copy goes in a folder of its own.)
+    auto bad = TestTemp() / L"regen_info_comp_bad";
+    std::filesystem::create_directories(bad);
+    WriteBytes(bad / L"Skyrim.esm", PluginWith({}, Group(Label("DIAL"), 0, Join({Rec("DIAL", 0, kTopic, Sub("EDID", Str("T"))), Group(kTopic, 7, minfosBad)})), 1));
+    Fixture g(in, "B.esp");
+    g.ed->SetDataFolder(bad.wstring());
+    r = g.ed->Apply(Op(R"({"op":"regenerate","what":"info-chain"})"));
+    CHECK(!r.ok && r.code == "opaque_record" && Same(g.Out(), in));
+    std::filesystem::remove_all(bad);
+    std::filesystem::remove_all(dir);
+}
+
+void TestWorldBoundsMasterListsAndCompressed() {
+    auto dir = TestTemp() / L"regen_world_lists";
+    std::error_code ec;
+    std::filesystem::remove_all(dir, ec);
+    std::filesystem::create_directories(dir);
+    const Bytes skyrimCells = Join({ExtCell(0x00000901, -3, -3, ExtCellBody(2, true, -3, -3)), ExtCell(0x00000902, 2, 2, ExtCellBody(2, true, 2, 2)),
+                                    ExtCell(0x00000903, 0, 0, ExtCellBody(2, true, 0, 0))});
+    WriteBytes(dir / L"Skyrim.esm", PluginWith({}, Group(Label("WRLD"), 0, Join({WorldRec(kWorld), Group(kWorld, 1, skyrimCells)})), 1));
+    // M.esp lists its masters the other way round (Other.esp, Skyrim.esm): Skyrim is 01 there. It adds the cell
+    // (9,9) as 02000900 and deletes Skyrim's (2,2).
+    Bytes mcells = Join({ExtCell(0x02000900, 9, 9, ExtCellBody(2, true, 9, 9)), ExtCell(0x01000902, 2, 2, {}, kFlagDeleted)});
+    WriteBytes(dir / L"M.esp", PluginWith({"Other.esp", "Skyrim.esm"}, Group(Label("WRLD"), 0, Join({WorldRec(0x01000D3C), Group(0x01000D3C, 1, mcells)}))));
+    const std::vector<std::string> bm{"Skyrim.esm", "M.esp"};  // here Skyrim is 00 and M is 01; B is 02
+    const char* kOp = R"({"op":"regenerate","what":"world-bounds"})";
+    auto run = [&](const Bytes& cells) {
+        Bytes in = PluginWith(bm, Group(Label("WRLD"), 0, Join({WorldRec(kWorld), Group(kWorld, 1, cells)})));
+        Fixture f(in);
+        f.ed->SetDataFolder(dir.wstring());
+        OpResult r = f.ed->Apply(Op(kOp));
+        Bytes out = f.Out();
+        return std::make_tuple(r.ok, Pair(BytesOf(out, kWorld, "NAM0")), Pair(BytesOf(out, kWorld, "NAM9")));
+    };
+    const float S = 4096.0f;
+    {
+        // The cell deleted in M (a later master) is gone; M's new cell counts; B's own too.
+        auto [ok, lo, hi] = run(ExtCell(0x02000901, -5, 1, ExtCellBody(2, true, -5, 1)));
+        CHECK(ok && lo == std::make_pair(-5 * S, -3 * S) && hi == std::make_pair(10 * S, 10 * S));
+        // B deletes M's cell, written as B names it (01000900): the master lists differ, the cell is still found.
+        auto [ok2, lo2, hi2] = run(Join({ExtCell(0x02000901, -5, 1, ExtCellBody(2, true, -5, 1)), ExtCell(0x01000900, 9, 9, {}, kFlagDeleted)}));
+        CHECK(ok2 && lo2 == std::make_pair(-5 * S, -3 * S) && hi2 == std::make_pair(1 * S, 2 * S));
+        // B brings Skyrim's (2,2) back (an override that M deleted).
+        auto [ok3, lo3, hi3] = run(ExtCell(0x00000902, 2, 2, ExtCellBody(2, true, 2, 2)));
+        CHECK(ok3 && hi3 == std::make_pair(10 * S, 10 * S));
+    }
+    // Compressed CELLs: in a master, and in the plugin itself.
+    {
+        WriteBytes(dir / L"Skyrim.esm", PluginWith({}, Group(Label("WRLD"), 0, Join({WorldRec(kWorld),
+                                                  Group(kWorld, 1, ExtCellRec(10, 10, CompRec("CELL", 0x00000901, ExtCellBody(2, true, 10, 10))))})), 1));
+        WriteBytes(dir / L"M.esp", PluginWith({"Skyrim.esm"}, {}));
+        Bytes own = ExtCellRec(12, 3, CompRec("CELL", 0x02000901, ExtCellBody(0, true, 12, 3)));
+        Bytes in = PluginWith(bm, Group(Label("WRLD"), 0, Join({WorldRec(kWorld), Group(kWorld, 1, own)})));
+        Fixture f(in);
+        f.ed->SetDataFolder(dir.wstring());
+        OpResult r = f.ed->Apply(Op(R"({"op":"regenerate","what":["world-bounds","cell-fields"]})"));
+        CHECK(r.ok);
+        CHECK(Pair(BytesOf(f.Out(), kWorld, "NAM0")) == std::make_pair(10 * S, 3 * S));
+        CHECK(Pair(BytesOf(f.Out(), kWorld, "NAM9")) == std::make_pair(13 * S, 11 * S));
+        // The compressed own cell was edited: DATA got its bit, LTMP and XCLW were added.
+        CHECK(BytesOf(f.Out(), 0x02000901, "DATA") == (Bytes{2, 0}));
+        CHECK(SigsOf(f.Out(), 0x02000901) == "DATA XCLC LTMP XCLW");
+        // A master cell that will not inflate: refused, nothing changes.
+        auto bad = TestTemp() / L"regen_world_lists_bad";
+        std::filesystem::create_directories(bad);
+        WriteBytes(bad / L"Skyrim.esm", PluginWith({}, Group(Label("WRLD"), 0, Join({WorldRec(kWorld), Group(kWorld, 1, ExtCellRec(10, 10, BadRec("CELL", 0x00000901)))})), 1));
+        WriteBytes(bad / L"M.esp", PluginWith({"Skyrim.esm"}, {}));
+        Fixture g(in);
+        g.ed->SetDataFolder(bad.wstring());
+        r = g.ed->Apply(Op(R"({"op":"regenerate","what":"world-bounds"})"));
+        CHECK(!r.ok && r.code == "opaque_record" && Same(g.Out(), in));
+        std::filesystem::remove_all(bad);
+    }
+    std::filesystem::remove_all(dir);
+}
+
+void TestCellFieldsOwnership() {
+    const std::vector<std::string> one{"Skyrim.esm"};
+    const char* kOp = R"({"op":"regenerate","what":"cell-fields"})";
+    // An override (a master's cell) gets DATA 0x02 and nothing else; a new cell gets the lot.
+    Bytes cells = Join({ExtCell(0x00000901, 0, 0, ExtCellBody(0, true, 0, 0)), ExtCell(0x00000902, 1, 0, ExtCellBody(-1, true, 1, 0)),
+                        PersistentCell(0x00000D74, Sub("EDID", Str("P"))), ExtCell(0x01000801, 2, 0, ExtCellBody(-1, true, 2, 0))});
+    Bytes in = PluginWith(one, Group(Label("WRLD"), 0, Join({WorldRec(kWorld), Group(kWorld, 1, cells)})));
+    Fixture f(in);
+    OpResult r = f.ed->Apply(Op(kOp));
+    CHECK(r.ok);
+    Bytes out = f.Out();
+    CHECK(SigsOf(out, 0x00000901) == "DATA XCLC" && BytesOf(out, 0x00000901, "DATA") == (Bytes{2, 0}));
+    CHECK(SigsOf(out, 0x00000902) == "DATA XCLC" && BytesOf(out, 0x00000902, "DATA") == (Bytes{2, 0}));
+    CHECK(SigsOf(out, 0x00000D74) == "EDID DATA" && BytesOf(out, 0x00000D74, "DATA") == (Bytes{2, 0}));
+    CHECK(SigsOf(out, 0x01000801) == "DATA XCLC LTMP XCLW");
+    CHECK(r.counts["cells"] == 4 && r.counts["cells_changed"] == 4);
+    // worlds_changed counts a world once, though two parts of the op changed it.
+    Bytes own = PluginWith(one, Group(Label("WRLD"), 0, Join({WorldRec(0x01000800), Group(0x01000800, 1, ExtCell(0x01000801, 1, 1, ExtCellBody(2, true, 1, 1)))})));
+    Fixture g(own);
+    OpResult gr = g.ed->Apply(Op(R"({"op":"regenerate","what":["cell-fields","world-bounds"]})"));
+    CHECK(gr.ok && gr.counts["worlds_changed"] == 1);
+    Fixture h(own);
+    gr = h.ed->Apply(Op(R"({"op":"regenerate","what":["world-bounds"]})"));
+    CHECK(gr.ok && gr.counts["worlds_changed"] == 1);
+}
+
 void RunCkRegenTests() {
     TestSeqEntries();
     TestSeqWrite();
@@ -483,4 +709,9 @@ void RunCkRegenTests() {
     TestCellFields();
     TestRegenerateOp();
     TestAddRecordCellData();
+    TestInfoChainMasterLists();
+    TestInfoChainUnnamedAndSplit();
+    TestInfoChainCompressed();
+    TestWorldBoundsMasterListsAndCompressed();
+    TestCellFieldsOwnership();
 }

@@ -927,7 +927,7 @@ in `src/edit/ops.h`, with undo, redo and structured results).
 - **Duplicate FormIDs are refused:** a plugin with two records of one FormID (`duplicate_formids`) is not renumbered
   by `apply-map` or `compact-light`: both would take one new ID.
 - **Files named by FormIDs are not renamed:** renumbered NPC_ (FaceGen `.nif`/`.dds` under `facegendata`), INFO (voice
-  files under `sound\voice\<plugin>`) and QUST (`seq\<plugin>.seq`) records leave those files on the old IDs. The
+  files under `sound\voice\<plugin>`) and QUST (`seq\<plugin without extension>.seq`) records leave those files on the old IDs. The
   result (`files_to_rename`, a warning) and the map document list them, old and new path; renaming them, and
   regenerating the seq file, is up to you. A dependent that overrides a renumbered NPC_ or INFO is told the same.
 - **Compacting into the light range (`compact-light`):** skqeedit renumbers the plugin's own records itself and

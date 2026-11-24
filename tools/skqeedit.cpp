@@ -1613,7 +1613,7 @@ int CmdOneOp(const std::wstring& opName, const std::vector<std::wstring>& args) 
 }
 
 // skqeedit generate-seq <plugin> (--out <file.seq> | --out-dir <folder>) [--overwrite]: the plugin's .seq file (its
-// Start Game Enabled quests, see edit/seq.h). --out-dir writes <folder>\seq\<plugin name>.seq.
+// Start Game Enabled quests, see edit/seq.h). --out-dir writes <folder>\seq\<plugin name without extension>.seq.
 int CmdGenerateSeq(const std::vector<std::wstring>& args) {
     std::wstring plugin, out, outDir;
     bool overwrite = false;
@@ -1641,8 +1641,8 @@ int CmdGenerateSeq(const std::vector<std::wstring>& args) {
         fprintf(stderr, "generate-seq %ls: %s\n", plugin.c_str(), err.c_str());
         return 2;
     }
-    if (out.empty()) out = outDir + L"\\seq\\" + Widen(doc->name()) + L".seq";
-    if (!skqe::edit::WriteSeqFile(out, entries, overwrite, &err)) {
+    if (out.empty()) out = outDir + L"\\seq\\" + skqe::edit::SeqFileNameOf(Widen(doc->name()));
+    if (!skqe::edit::WriteSeqFile(out, entries, overwrite, &err, {plugin})) {
         fprintf(stderr, "generate-seq: %s\n", err.c_str());
         return 2;
     }
@@ -2359,7 +2359,7 @@ was not asked to change as it was.
       The plugin's .seq file: the FormIDs (as the plugin stores them, (masters << 24) | object ID, u32 little-endian,
       no header) of its own new quests with Start Game Enabled (DNAM bit 0x1), not deleted, in the order the plugin
       holds them; overrides of a master's quests are never listed; no such quest: a 0-byte file. --out-dir writes
-      <folder>\seq\<plugin>.seq. Never into a game Data folder; an existing file is kept unless --overwrite.
+      <folder>\seq\<plugin without extension>.seq (Ambriel.esp -> seq\Ambriel.seq). Never into a game Data folder; an existing file is kept unless --overwrite.
   skqeedit apply <plugin> --ops ops.json [--data <folder>] [--load-order <plugins.txt>] (--out <file> | --dry-run) [--overwrite]
       Run a list of ops. The first failure stops it and nothing is saved.
   skqeedit <op> <plugin> --key value ... [--data <folder>] [--load-order <plugins.txt>] (--out <file> | --dry-run) [--overwrite] [--map-doc <file>]
@@ -2795,7 +2795,7 @@ int wmain(int argc, wchar_t** argv) {
                               L"rebuild-onam",
                               L"set-flags", L"move-ref", L"set-form-version", L"set-header", L"apply-map", L"compact-light",
                               L"renumber", L"copy-as-new", L"duplicate", L"change-formid", L"remove-override",
-                              L"upgrade-le", L"refresh-header", L"regenerate", L"localize", L"delocalize", L"convert-text-utf8", L"undelete-refs", L"clean-itm",
+                              L"upgrade-le", L"refresh-header", L"regenerate", L"regenerate-locations", L"localize", L"delocalize", L"convert-text-utf8", L"undelete-refs", L"clean-itm",
                               L"clean", L"move-sub", L"move-vertex", L"move-edge", L"snap-edge-to-cell-border", L"finalize-navmesh"}) {
         if (cmd == op) return CmdOneOp(cmd, args);
     }

@@ -11852,15 +11852,17 @@ const char* OpHelp() {
       non-persistent placed references, actors included, LAND and NAVM, unless
       deleted; deleted ones and dialogue overrides already listed are kept;
       sorted). Only what differs is written.
-  {"op":"regenerate","what":["world-bounds","cell-fields","info-chain","location-lists"|"all"][,"drop_rnam_ofst":true][,"data":"<folder>"]}
+)" R"(  {"op":"regenerate","what":["world-bounds","cell-fields","info-chain","location-lists"|"all"][,"drop_rnam_ofst":true][,"data":"<folder>"]}
       Data the Creation Kit writes again on every save, written the way it does (what may also be a comma
       string: --what world-bounds,info-chain).
       world-bounds: every world's NAM0 / NAM9 = the smallest cell (x, y) and the largest (x + 1, y + 1) of its
         exterior cells, x 4096, as floats. The cells are the masters' and the plugin's merged in load order (a
         deleted override takes its cell out); the persistent cell does not count; no cell: NAM0 (+FLT_MAX, +FLT_MAX),
         NAM9 (-FLT_MAX, -FLT_MAX). A world a master owns needs the masters' files (--data).
-      cell-fields: every exterior cell and persistent cell gets 0x02 in DATA's flags (DATA added when missing), XCLW =
-        FLT_MAX when absent, LTMP none when absent; a persistent cell XCLC (0, 0) when absent. A world the plugin owns
+      cell-fields: every exterior cell and persistent cell, new or an override of a master's, gets 0x02 in DATA's
+        flags (DATA added when missing: the Creation Kit stops on saving such a cell without one). A cell the plugin
+        OWNS (a new record) also gets XCLW = FLT_MAX and LTMP none when absent, and a persistent one XCLC (0, 0) when
+        absent; an override gets none of those three. A world the plugin owns
         gets what a new world is saved with where it lacks it (NAM2 / NAM3 Skyrim.esm:000018, NAM4, DNAM, MNAM, ONAM,
         NAMA, DATA Small World). RNAM / OFST stay unless drop_rnam_ofst (the Creation Kit has been seen writing
         neither). XCLC's unused bytes and XCLR's order, which the Creation Kit scrambles, are not touched.
@@ -11870,7 +11872,10 @@ const char* OpHelp() {
         are written in chain order, each live one with PNAM = the INFO before it in the chain (0 when first), a
         deleted one with none; the DIAL's TIFC = the chain's length. The plugin's own deleted INFO is dropped. A
         topic the plugin overrides and holds no INFO of keeps its TIFC. Needs the masters' files (--data) for a
-        topic a master owns: master_missing / needs_data when they can't be read. Changes list each field; counts
+        topic a master owns: master_missing / needs_data when they can't be read. Refused, nothing changed: unnamed_form
+        (an INFO of the chain, or its PNAM, belongs to a file this plugin has no master entry for: the PNAM could not be
+        written), split_info_group (a topic's INFOs in more than one group, or in a group not right after its DIAL),
+        opaque_record (a record read will not inflate). Changes list each field; counts
         say how many were done (worlds, cells, topics, pnam_changed, tifc_changed, infos_moved, infos_dropped).
       location-lists: every location's lists (as regenerate-locations, below, does for all of them).
   {"op":"apply-map","map":"X.esp.json"[,"target":"X.esp"][,"target_file":"<path>"]

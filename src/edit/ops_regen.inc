@@ -8,10 +8,11 @@
     // takes its cell out); the world's persistent cell does not count. A world with no exterior cell gets NAM0
     // (+FLT_MAX, +FLT_MAX) and NAM9 (-FLT_MAX, -FLT_MAX). Needs the masters (data folder) for a world a master owns.
     //
-    // cell-fields: an exterior cell (and a world's persistent cell) gets 0x02 in its DATA flags (a DATA is added when
-    // missing), an XCLW of FLT_MAX ("no water") when it has none and an LTMP of none when it has none; a persistent
-    // cell also an XCLC of (0, 0) when it has none. A world the plugin owns gets the fields a new world is saved with
-    // when it lacks them. RNAM and OFST of a world stay as they are, unless "drop_rnam_ofst" is true.
+    // cell-fields: an exterior cell (and a world's persistent cell), the plugin's own or an override, gets 0x02 in its
+    // DATA flags (a DATA is added when missing: the Creation Kit stops on saving such a cell without one). A cell the
+    // plugin OWNS (a new record, not an override) also gets an XCLW of FLT_MAX ("no water") and an LTMP of none when it
+    // has none, and a persistent one an XCLC of (0, 0) when it has none; an override gets none of those three. A world
+    // the plugin owns gets the fields a new world is saved with when it lacks them. RNAM and OFST of a world stay as they are, unless "drop_rnam_ofst" is true.
     //
     // info-chain: a topic's INFOs form one chain, the masters' (in load order) and then the plugin's; PNAM names the
     // INFO before it and the DIAL's TIFC counts the chain. For every topic the plugin has INFOs of, the plugin's INFOs
@@ -21,7 +22,10 @@
     // moves. A deleted INFO the chain holds stays where it is and keeps no PNAM; the plugin's own new INFO that is
     // deleted is dropped from the file. A topic the plugin only overrides and holds no INFO of keeps its TIFC.
     //
-    // Refused with master_missing / needs_data when a master the chain or the world's cells need can't be read.
+    // Refused with master_missing / needs_data when a master the chain or the world's cells need can't be read;
+    // with opaque_record when a record read for it will not inflate; info-chain with unnamed_form when an INFO of the
+    // chain belongs to a file this plugin has no master for (its PNAM could not be written), and with split_info_group
+    // when a topic's INFOs are in more than one group or in a group that does not follow the topic's DIAL.
     //
     // location-lists: ops_regen_loc.inc (also its own op, regenerate-locations, which can do one location).
 
@@ -78,6 +82,30 @@
             }
         }
     }
+
+    // A subrecord's bytes (the first of its signature); true when found. *opaque is set (and false returned) when the
+    // record's compressed body will not inflate: never read as empty.
+    static bool RegenSub(const Node& n, const char* sig, Bytes* out, bool* opaque) {
+        Bytes scratch;
+        const uint8_t* body;
+        size_t size;
+        if (n.isGroup) return false;
+        if (!Document::PlainBody(n, &scratch, &body, &size)) {
+            *opaque = true;
+            return false;
+        }
+        ParsedBody p = ParseBody(body, size);
+        for (const SubView& s : p.subs) {
+            if (SigIs(s.sig, sig)) {
+                out->assign(s.data, s.data + s.size);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Worlds that got a change from this run (each counted once, whichever part changed it).
+    std::set<uint32_t> regenWorldsChanged_;
 
     // A new subrecord at the Creation Kit's place for it.
     bool RegenAddSub(const std::string& rt, OwnedBody& b, const char* sig, Bytes bytes) {
@@ -151,6 +179,7 @@
         // The cells that are there, by world (this plugin's FormIDs), merged file by file in load order.
         std::map<uint32_t, std::map<uint32_t, std::pair<int32_t, int32_t>>> live;
         std::map<uint32_t, std::pair<int32_t, int32_t>> grids;
+        std::string opaque;  // the first record that will not inflate
         auto scan = [&](const Document& d, const std::vector<std::string>& dm) {
             RegenEachWorldCell(d, [&](uint32_t label, const Node& c, const Path&, bool persistent) {
                 if (persistent) return;
@@ -164,7 +193,10 @@
                     return;
                 }
                 Bytes x;
-                if (SubOf(c, "XCLC", &x) && x.size() >= 8) grids[cell] = {static_cast<int32_t>(U32(x.data())), static_cast<int32_t>(U32(x.data() + 4))};
+                bool bad = false;
+                const bool found = RegenSub(c, "XCLC", &x, &bad);
+                if (bad && opaque.empty()) opaque = FormKeyIn(d, dm, c.formId());
+                if (found && x.size() >= 8) grids[cell] = {static_cast<int32_t>(U32(x.data())), static_cast<int32_t>(U32(x.data() + 4))};
                 auto g = grids.find(cell);
                 if (g != grids.end()) cells[cell] = g->second;
             });
@@ -176,6 +208,7 @@
             }
         }
         scan(doc, e.masters_);
+        if (!opaque.empty()) return Fail("opaque_record", opaque + ": the compressed body will not inflate; the world's bounds can't be worked out");
         for (const auto& [path, id] : worlds) {
             int64_t minX = INT64_MAX, minY = INT64_MAX, maxX = INT64_MIN, maxY = INT64_MIN;
             for (const auto& [cell, g] : live[id]) {
@@ -214,7 +247,7 @@
                     return true;
                 }))
                 return false;
-            if (any) ++res.counts["worlds_changed"];
+            if (any) regenWorldsChanged_.insert(id);
         }
         return true;
     }
@@ -271,7 +304,7 @@
                 return true;
             }))
             return false;
-        if (any) ++res.counts["worlds_changed"];
+        if (any) regenWorldsChanged_.insert(id);
         return true;
     }
 
@@ -286,6 +319,7 @@
         for (const auto& [path, persistent] : cells) {
             const uint32_t id = doc.At(path)->formId();
             const std::string form = FormKey(id);
+            const bool own = (id >> 24) >= SelfIndex();
             ++res.counts["cells"];
             bool any = false;
             if (!RegenEditRecord(path, [&](OwnedBody& b, bool* changed) {
@@ -306,6 +340,11 @@
                             Changed(form, "regenerate", "DATA", "flags " + Hex2(first), "flags " + Hex2(first | 0x02));
                             *changed = true;
                         }
+                    }
+                    // An override keeps what the master has: only the plugin's own cells get the three fields below.
+                    if (!own) {
+                        any = *changed;
+                        return true;
                     }
                     if (persistent && FindSub(b, "XCLC") == SIZE_MAX) {
                         if (!RegenAddSub("CELL", b, "XCLC", Bytes(12, 0))) return false;
@@ -345,13 +384,15 @@
         uint32_t pnam = 0;  // UINT32_MAX: names a form this plugin can't name
         bool deleted = false;
         bool isNew = false;  // defined by the file it is read from
+        std::string unnamed;  // the file that owns the INFO or its PNAM's form, when this plugin can't name it
     };
 
     // A file's INFOs of the topics asked for (this plugin's FormIDs), in file order.
-    void RegenInfosOf(const Document& d, const std::vector<std::string>& dm, const std::set<uint32_t>& topics,
+    bool RegenInfosOf(const Document& d, const std::vector<std::string>& dm, const std::set<uint32_t>& topics,
                       std::map<uint32_t, std::vector<RegenInfo>>* out) {
         const Node* top = RegenTopGroup(d, "DIAL");
-        if (!top) return;
+        if (!top) return true;
+        auto ownerOf = [&](uint32_t v) { return (v >> 24) < dm.size() ? dm[v >> 24] : d.name(); };
         for (const NodePtr& g : top->children) {
             if (!g->isGroup || g->groupType() != 7) continue;
             const uint32_t topic = OursFrom(d, dm, g->groupLabel());
@@ -363,14 +404,20 @@
                 in.id = OursFrom(d, dm, r->formId());
                 in.deleted = (r->flags() & kFlagDeleted) != 0;
                 in.isNew = (r->formId() >> 24) >= dm.size();
+                if (in.id == UINT32_MAX) in.unnamed = ownerOf(r->formId());
                 Bytes p;
-                if (SubOf(*r, "PNAM", &p) && p.size() >= 4) {
+                bool bad = false;
+                const bool found = RegenSub(*r, "PNAM", &p, &bad);
+                if (bad) return Fail("opaque_record", FormKeyIn(d, dm, r->formId()) + ": the compressed body will not inflate; the topic's chain can't be worked out");
+                if (found && p.size() >= 4) {
                     in.hasPnam = true;
                     in.pnam = U32(p.data()) == 0 ? 0 : OursFrom(d, dm, U32(p.data()));
+                    if (in.pnam == UINT32_MAX && in.unnamed.empty()) in.unnamed = ownerOf(U32(p.data()));
                 }
                 list.push_back(in);
             }
         }
+        return true;
     }
 
     // One INFO of a file into the topic's chain (see the top of this file).
@@ -427,25 +474,57 @@
             }
         }
         if (topics.empty()) return true;
+        // The INFOs of a topic of the plugin must be in the one group right after its DIAL: the chain is written back
+        // into that group.
+        auto infosIn = [](const Node& g) {
+            return std::any_of(g.children.begin(), g.children.end(), [](const NodePtr& r) { return !r->isGroup && SigIs(r->sig(), "INFO"); });
+        };
+        for (uint32_t j = 0; j < top->children.size(); ++j) {
+            const Node& g = *top->children[j];
+            if (!g.isGroup || g.groupType() != 7 || !ids.count(g.groupLabel()) || !infosIn(g)) continue;
+            const bool right = j > 0 && !top->children[j - 1]->isGroup && top->children[j - 1]->formId() == g.groupLabel();
+            bool first = true;
+            for (uint32_t k = 0; k < j; ++k) {
+                const Node& o = *top->children[k];
+                if (o.isGroup && o.groupType() == 7 && o.groupLabel() == g.groupLabel() && infosIn(o)) first = false;
+            }
+            if (!right || !first) {
+                return Fail("split_info_group", FormKey(g.groupLabel()) + ": the topic's INFOs are in more than one group, or in a group that does not follow the topic's DIAL; "
+                                                    "the chain can't be written back safely. Nothing was done");
+            }
+        }
         if (minOwner != UINT32_MAX && !RegenMastersFrom(minOwner, "info-chain")) return false;
         std::map<uint32_t, std::vector<uint32_t>> chains;
+        std::map<uint32_t, std::string> unnamed;  // topic -> a file of its chain this plugin can't name
         if (minOwner != UINT32_MAX) {
             for (uint32_t h = minOwner; h < SelfIndex(); ++h) {
                 Document* m = MasterDocument(h);
                 std::map<uint32_t, std::vector<RegenInfo>> theirs;
-                RegenInfosOf(*m, MastersOf(*m), ids, &theirs);
+                if (!RegenInfosOf(*m, MastersOf(*m), ids, &theirs)) return false;
                 for (const auto& [topic, infos] : theirs)
-                    for (const RegenInfo& in : infos) RegenChainPut(&chains[topic], in);
+                    for (const RegenInfo& in : infos) {
+                        if (!in.unnamed.empty() && !in.deleted) unnamed[topic] = in.unnamed;
+                        RegenChainPut(&chains[topic], in);
+                    }
             }
         }
         std::map<uint32_t, std::vector<RegenInfo>> own;
-        RegenInfosOf(doc, e.masters_, ids, &own);
+        if (!RegenInfosOf(doc, e.masters_, ids, &own)) return false;
         for (const auto& [topic, infos] : own)
             for (const RegenInfo& in : infos) {
                 // The plugin's own new INFO that is deleted never enters the chain (and leaves the file).
                 if (in.deleted && in.isNew) continue;
+                if (!in.unnamed.empty() && !in.deleted) unnamed[topic] = in.unnamed;
                 RegenChainPut(&chains[topic], in);
             }
+        // A chain this plugin writes must be nameable: a PNAM is never written as FFFFFFFF, nor INFOs of a file the
+        // plugin can't name folded into one entry.
+        for (const auto& [topic, file] : unnamed) {
+            if (own.count(topic) && !own[topic].empty()) {
+                return Fail("unnamed_form", FormKey(topic) + ": an INFO of the chain belongs to " + file + ", which this plugin does not name (it is not among its masters); "
+                                                "its PNAM can't be written. Add " + file + " as a master. Nothing was done");
+            }
+        }
         // Written from the last topic to the first: a group that empties leaves its place without moving the others.
         bool droppedAny = false;
         for (size_t ti = topics.size(); ti-- > 0;) {
@@ -627,9 +706,11 @@
         std::wstring dir = DataDir(op);
         DataDirScope scope(e.dataDir_, dir);
         const size_t before = res.changes.size();
+        regenWorldsChanged_.clear();
         if (what.count("cell-fields") && !RegenCellFields(op)) return false;
         if (what.count("world-bounds") && !RegenWorldBounds()) return false;
         if (what.count("info-chain") && !RegenInfoChain(op)) return false;
+        if (!regenWorldsChanged_.empty()) res.counts["worlds_changed"] += regenWorldsChanged_.size();
         // location-lists last: it reads the cells' fields as they are saved.
         if (what.count("location-lists")) {
             try {

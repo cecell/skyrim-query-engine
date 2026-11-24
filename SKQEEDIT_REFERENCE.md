@@ -56,7 +56,7 @@ skqeedit ops                                                       every op with
 | `set-header` | any of `author`, `description`, `version`, `esm`, `esl`, `nextObjectId` | the TES4 header |
 | `set-form-version` | `form`, `version` | a record's form version |
 | `refresh-header` / `rebuild-onam` | | record count, next object ID, ONAM |
-| `regenerate` | `what` (`world-bounds`, `cell-fields`, `info-chain`, or `all`; a list or a comma string), `drop_rnam_ofst` | data the Creation Kit rewrites on every save: a world's NAM0 / NAM9 from its cells (masters' included), exterior and persistent cells' DATA 0x02 / XCLW / LTMP, new-world defaults, and each topic's INFO order, PNAM chain and TIFC. Masters needed for worlds and topics they own (`--data`; `needs_data` / `master_missing`). `skqeedit regenerate X.esp --what world-bounds,info-chain --data D --out Y.esp`. `location-lists` is not available yet (`bad_op`) |
+| `regenerate` | `what` (`world-bounds`, `cell-fields`, `info-chain`, or `all`; a list or a comma string), `drop_rnam_ofst` | data the Creation Kit rewrites on every save: a world's NAM0 / NAM9 from its cells (masters' included), exterior and persistent cells' DATA 0x02 (overrides too) and, for the plugin's own new cells only, XCLW / LTMP / persistent XCLC, new-world defaults, and each topic's INFO order, PNAM chain and TIFC. Masters needed for worlds and topics they own (`--data`; `needs_data` / `master_missing`). `skqeedit regenerate X.esp --what world-bounds,info-chain --data D --out Y.esp`. `location-lists` (also the op `regenerate-locations`). Refusals leave the plugin unchanged: `unnamed_form`, `split_info_group` (info-chain), `opaque_record`. `skqeedit regenerate-locations X.esp --data D --out Y.esp` works as a command too |
 | `localize` / `delocalize` / `convert-text-utf8` | | text into / out of string tables; text to UTF-8 |
 | `undelete-refs` / `clean-itm` / `clean` | | undelete and disable deleted references; drop identical-to-master records |
 | `upgrade-le` | | a Skyrim LE plugin to SE form |
@@ -65,8 +65,8 @@ skqeedit ops                                                       every op with
 `generate-seq <plugin> (--out <file.seq> | --out-dir <folder>) [--overwrite]` writes the plugin's .seq file: the FormIDs
 ((master count << 24) | object ID, u32 little-endian, no header) of its own new, non-deleted quests whose DNAM flags have
 bit 0x1 (Start Game Enabled), in file order; overrides of a master's quests are never listed; no such quest gives a
-0-byte file. `--out-dir` writes `<folder>\seq\<plugin>.seq`. Never into a game Data folder (the same guard as every
-file); library: `src/edit/seq.h` (`SeqEntriesOf`, `SeqBytes`, `WriteSeqFile`).
+0-byte file. `--out-dir` writes `<folder>\seq\<plugin without extension>.seq` (`Ambriel.esp` -> `seq\Ambriel.seq`); `--out` naming the plugin itself is refused. Never into a game Data folder (the same guard as every
+file); library: `src/edit/seq.h` (`SeqEntriesOf`, `SeqBytes`, `WriteSeqFile`, `SeqFileNameOf`).
 
 Read-only commands: `describe`, `show` (bytes and offsets), `tree`, `check`, `list-dependents`, `selfcheck`,
 `roundtrip`.

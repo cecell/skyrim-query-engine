@@ -7305,6 +7305,13 @@ void TestRegenerateLocations() {
         // Run again: nothing to do, the bytes stay.
         LocRun again = LocApply(run.out, temp);
         CHECK(again.r.ok && Same(again.out, run.out) && again.r.counts["lists_written"] == 0 && again.r.counts["xlrl_set"] == 0);
+        // regenerate with what "location-lists" gives the same file as regenerate-locations; "all" includes it.
+        LocRun viaWhat = LocApply(in, temp, R"({"op":"regenerate","what":"location-lists"})");
+        CHECK(viaWhat.r.ok && Same(viaWhat.out, run.out));
+        LocRun viaAll = LocApply(in, temp, R"({"op":"regenerate","what":"all"})");
+        CHECK(viaAll.r.ok && Same(viaAll.out, run.out));
+        LocRun viaList = LocApply(in, temp, R"({"op":"regenerate","what":["info-chain","location-lists"]})");
+        CHECK(viaList.r.ok && Same(viaList.out, run.out));
         // One location: the other is left as it was.
         LocRun one = LocApply(in, temp, R"({"op":"regenerate-locations","form":"Test.esp:000800"})");
         CHECK(one.r.ok && SigsOf(one.out, 0x01000801) == SigsOf(in, 0x01000801) && SigsOf(one.out, NL) == "EDID LCPR LCUN LCSR FULL");

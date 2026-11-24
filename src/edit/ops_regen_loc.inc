@@ -184,11 +184,18 @@
             }
         }
     }
+    // A subrecord of a record, or false; a body that will not inflate is never read as empty.
+    bool LocSub(const Node& n, const char* sig, Bytes* out) {
+        bool opaque = false;
+        const bool found = RegenSub(n, sig, out, &opaque);
+        if (opaque) throw LocFail{"opaque_record", FormKey(n.formId()) + ": the compressed body will not inflate"};
+        return found;
+    }
     // A cell's XLCN (0: none), as its file stores it.
     uint32_t LocReadCellXlcn(const Node& n) {
         if (n.flags() & kFlagDeleted) return 0;
         Bytes x;
-        if (SubOf(n, "XLCN", &x) && x.size() >= 4) return U32(x.data());
+        if (LocSub(n, "XLCN", &x) && x.size() >= 4) return U32(x.data());
         return 0;
     }
 
@@ -320,7 +327,7 @@
         bool u = false;
         auto flagsOf = [&](const Node& n) {
             Bytes acbs;
-            return SubOf(n, "ACBS", &acbs) && acbs.size() >= 4 && (U32(acbs.data()) & 0x20) != 0;
+            return LocSub(n, "ACBS", &acbs) && acbs.size() >= 4 && (U32(acbs.data()) & 0x20) != 0;
         };
         if (const auto* f = doc.Find(npc); f && !f->empty()) {
             u = flagsOf(*doc.At((*f)[0]));

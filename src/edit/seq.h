@@ -18,6 +18,9 @@
 
 namespace skqe::edit {
 
+// Deleted quests are not listed. That is inferred, not stated by any file: Creation Kit runs that removed a quest
+// record gave a .seq without it.
+//
 // The entries of `doc` (FormIDs as the plugin stores them). False with *error when a quest's body can't be read.
 bool SeqEntriesOf(const Document& doc, std::vector<uint32_t>* out, std::string* error);
 
@@ -26,7 +29,13 @@ Bytes SeqBytes(const std::vector<uint32_t>& entries);
 
 // Writes the file at `path` (its folder is made when missing). The same guard as every file written: refused in the
 // game's folder or a game Data folder, over an existing file unless `overwrite`, and where the folder can't be made.
-// The bytes are written to a temp file beside it and moved into place.
-bool WriteSeqFile(const std::wstring& path, const std::vector<uint32_t>& entries, bool overwrite, std::string* error);
+// The bytes are written to a temp file beside it and moved into place. `inputs` are the files the list was made from
+// (the plugin): `path` is refused when it is one of them, even with `overwrite`.
+bool WriteSeqFile(const std::wstring& path, const std::vector<uint32_t>& entries, bool overwrite, std::string* error,
+                  const std::vector<std::wstring>& inputs = {});
+
+// The file name of a plugin's .seq: its name WITHOUT the plugin extension ("Ambriel.esp" -> "Ambriel.seq"), as the game
+// and the Creation Kit name it.
+std::wstring SeqFileNameOf(const std::wstring& pluginName);
 
 }  // namespace skqe::edit

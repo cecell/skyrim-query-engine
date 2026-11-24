@@ -69,13 +69,18 @@ Bytes SeqBytes(const std::vector<uint32_t>& entries) {
     return b;
 }
 
-bool WriteSeqFile(const std::wstring& path, const std::vector<uint32_t>& entries, bool overwrite, std::string* error) {
+std::wstring SeqFileNameOf(const std::wstring& pluginName) {
+    return std::filesystem::path(pluginName).stem().wstring() + L".seq";
+}
+
+bool WriteSeqFile(const std::wstring& path, const std::vector<uint32_t>& entries, bool overwrite, std::string* error,
+                  const std::vector<std::wstring>& inputs) {
     std::string why;
     if (InGameFolder(path)) {
         if (error) *error = std::string("refused: ") + kGameFolderRefusal;
         return false;
     }
-    if (!CanWriteOutput(path, overwrite, {}, &why)) {
+    if (!CanWriteOutput(path, overwrite, inputs, &why)) {
         if (error) *error = Narrow(path) + ": " + why;
         return false;
     }

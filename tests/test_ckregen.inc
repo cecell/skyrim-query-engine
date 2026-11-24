@@ -107,5 +107,19 @@ void TestSeqWrite() {
     CHECK(!err.empty());
     CHECK(!std::filesystem::exists(data / L"X.seq"));
     for (const auto& ent : std::filesystem::directory_iterator(temp / L"sub")) CHECK(ent.path().extension() == L".seq");
+    // The plugin itself is never the output, even with overwrite; it stays as it was.
+    auto plug = temp / L"Ambriel.esp";
+    WriteBytes(plug, PluginWith(BaseMasters(), {}));
+    const Bytes before = read(plug);
+    CHECK(!WriteSeqFile(plug.wstring(), e, true, &err, {plug.wstring()}));
+    CHECK(err.find("input") != std::string::npos || !err.empty());
+    CHECK(Same(read(plug), before));
+    // Another path with the plugin as input is fine.
+    CHECK(WriteSeqFile((temp / L"seq" / L"Ambriel.seq").wstring(), e, true, &err, {plug.wstring()}));
+    // The name: the plugin's name without its extension.
+    CHECK(SeqFileNameOf(L"Ambriel.esp") == L"Ambriel.seq");
+    CHECK(SeqFileNameOf(L"Ambriel.esm") == L"Ambriel.seq");
+    CHECK(SeqFileNameOf(L"Ambriel.esl") == L"Ambriel.seq");
+    CHECK(SeqFileNameOf(L"My.Mod v1.esp") == L"My.Mod v1.seq");
     std::filesystem::remove_all(temp, ec);
 }
