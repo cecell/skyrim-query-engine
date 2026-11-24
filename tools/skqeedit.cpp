@@ -2580,6 +2580,30 @@ Exit codes: 0 done, 1 an op or check failed, 2 bad usage or unreadable input.)")
       the inventory of everything a run would write (would_write.txt, plan.json outside_files), nothing outside the
       project folder. `eslify run <plan dir> --out <folder>` runs the plan a dry run left, after plan-check (a plan
       made for another out folder is refused). --pex and --no-scripts are for the outside-files pass.
+  skqeedit eslify scan --data <Data> [--plugin X.esp] [--load-order <plugins.txt>] [--all-plugins] [--out <folder>] [--report <file>] [--pex <exe>] [--no-scripts]
+      Read-only. For every compaction map of the catalog (<Data>\ESLification\*_FormIDMap.txt, and the out folder's; the
+      out folder's map wins for a plugin) or only --plugin's: does it fit the compacted plugin the out folder / Data holds?
+      Fits: no moved old ID is an own record of it, and every moved new ID is. Not fitting maps are listed with the reason
+      (the original uncompacted plugin is in Data, the map does not fit, the plugin is not in Data) and not scanned. For a
+      fitting map: every active plugin that names it as a master (--all-plugins: every plugin, inactive ones marked) is
+      checked against the target's own IDs read from the compacted plugin: records still on old IDs (overrides and
+      references), CRITICAL references no record answers, and injecting patches (ANOMALOUS: records under the target's index
+      it does not have); scripts (pex patch --dry-run: to patch, computed IDs, unreadable); FaceGen and voice files with an old
+      name and no new-named twin; config files with pairs still on old IDs. --out is an overlay (its plugins and maps count,
+      its files win). --report: the same as tagged lines (MAP, PLUGIN, ANOMALOUS, CRITICAL, SCRIPT, FACEGEN, VOICE, CONFIG,
+      NOTEFFECT, ABSENT, UNREADABLE, SUMMARY). Exit 0 always, 2 when it cannot run.
+  skqeedit eslify patch --data <Data> --plugin <patch.esp> --out <folder> [--load-order <plugins.txt>] [--all-plugins] [--dry-run] [--pex <exe>] [--no-scripts] [--mod <folder>]
+      A patch installed later. Every master of the patch that has a catalog map in effect and on which the patch still has
+      old IDs is applied in one run, in master order (apply-map per master from the JSON map document beside the catalog
+      map when it holds the same renumbering, else the text map with the compacted plugin's own records, so overrides of
+      unchanged records are not injections); each step is staged and verified. A patch that injects records under any of
+      those masters is refused as ANOMALOUS (exit 2, untouched, reported); one with no old ID: "nothing to do". The patch is
+      read from the out folder first. Written into the out folder as eslify run does (staging, lock, commit, backup\,
+      out_manifest.json, re-read), project folder <out>\ESLification\projects\<patch>_patch_<stamp>. Verified before the commit:
+      the staged patch has no old ID of any applied map, no record added or lost, records the maps do not touch are
+      byte-identical. --mod <folder>: the patch mod's own folder; its FaceGen, voice, config and script files for those
+      masters' forms are renumbered too (the same pass as eslify run, with that folder as the source). --dry-run does
+      everything but the commit.
   skqeedit eslify verify <plan dir> --compacted <folder>
       Read-only. First plan-check (below). Then the plugins of <folder> (made with compact-light --esl
       --dependents --out) against the originals the plan stamped in Data: a record twice is a failure; records the
@@ -2737,6 +2761,8 @@ bool NormalisePathArgs(std::vector<std::wstring>* args) {
 #include "skqeedit_bashpatch.inc"
 #include "skqeedit_eslify.inc"
 #include "skqeedit_eslify_run.inc"
+#include "skqeedit_eslify_scan.inc"
+#include "skqeedit_eslify_patch.inc"
 #include "skqeedit_nif.inc"
 
 }  // namespace

@@ -44,7 +44,7 @@ void TestFaceGenForeignTint() {
     eslify6::Fixture(temp);
     auto data = temp / L"Data";
     const auto geom = data / L"Meshes" / L"Actors" / L"Character" / L"FaceGenData" / L"FaceGeom" / L"Test.esp" / L"00002000.nif";
-    PutBytes(geom, eslify5::FaceMesh("textures\actors\character\facegendata\facetint\skyrim.esm\0001d4b7.dds"));
+    PutBytes(geom, eslify5::FaceMesh("textures\\actors\\character\\facegendata\\facetint\\skyrim.esm\\0001d4b7.dds"));
     auto o = temp / L"out";
     int rc = -1;
     std::string out = E4RunBoth(E4Run(temp, o), &rc);

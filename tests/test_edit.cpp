@@ -7122,6 +7122,7 @@ void TestSyncThenRebuild(const std::wstring& patterns) {
 #include "test_nif.inc"
 #include "test_eslify5.inc"
 #include "test_eslify6.inc"
+#include "test_eslify8.inc"
 #include "test_eslify9.inc"
 #include "test_profile.inc"
 
@@ -7177,6 +7178,7 @@ int wmain(int argc, wchar_t** argv) {
     }
     if (_wgetenv(L"SKQE_ONLY_ESLIFY8")) {
         TestEslifyFixes();
+        TestEslifyScanPatch();
         RemoveTestTemp();
         printf("%d passed, %d failed\n", g_passed, g_failed);
         return g_failed ? 1 : 0;
@@ -7254,6 +7256,7 @@ int wmain(int argc, wchar_t** argv) {
     TestEslifyFiles();
     TestEslifyRunOutside();
     TestEslifyFixes();
+    TestEslifyScanPatch();
     TestCellBlocks();
     TestSortMasters();
     TestCopyAsOverride();

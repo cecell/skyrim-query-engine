@@ -918,11 +918,13 @@ int CmdEslifyPlanCheck(const std::vector<std::wstring>& args) {
 }
 
 int CmdEslifyRun(const std::vector<std::wstring>& args);  // skqeedit_eslify_run.inc
+int CmdEslifyScan(const std::vector<std::wstring>& args);  // skqeedit_eslify_scan.inc
+int CmdEslifyPatch(const std::vector<std::wstring>& args);  // skqeedit_eslify_patch.inc
 #include "skqeedit_eslify_headers.inc"
 
 int CmdEslify(const std::vector<std::wstring>& args) {
     if (args.empty()) {
-        fprintf(stderr, "usage: skqeedit eslify (plan | verify | plan-check | run | check-headers) ... (try: skqeedit help)\n");
+        fprintf(stderr, "usage: skqeedit eslify (plan | verify | plan-check | run | scan | patch | check-headers) ... (try: skqeedit help)\n");
         return 2;
     }
     std::vector<std::wstring> rest(args.begin() + 1, args.end());
@@ -930,7 +932,9 @@ int CmdEslify(const std::vector<std::wstring>& args) {
     if (args[0] == L"verify") return CmdEslifyVerify(rest);
     if (args[0] == L"plan-check") return CmdEslifyPlanCheck(rest);
     if (args[0] == L"run") return CmdEslifyRun(rest);
+    if (args[0] == L"scan") return CmdEslifyScan(rest);
+    if (args[0] == L"patch") return CmdEslifyPatch(rest);
     if (args[0] == L"check-headers") return CmdEslifyCheckHeaders(rest);
-    fprintf(stderr, "eslify: unknown subcommand %ls (plan, verify, plan-check, run, check-headers; scan and patch come later)\n", args[0].c_str());
+    fprintf(stderr, "eslify: unknown subcommand %ls (plan, verify, plan-check, run, scan, patch, check-headers)\n", args[0].c_str());
     return 2;
 }

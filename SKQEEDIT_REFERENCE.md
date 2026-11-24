@@ -674,6 +674,8 @@ skqeedit eslify verify <plan dir> --compacted <folder>
 skqeedit eslify plan-check <plan dir>
 skqeedit eslify run    --data <Data> --plugin X.esp --out <folder> [--load-order plugins.txt] [--all-plugins] [--dry-run] [--replace-catalog-map] [--pex <exe>] [--no-scripts]
 skqeedit eslify run    <plan dir> --out <folder> [--all-plugins] [--dry-run] [--pex <exe>] [--no-scripts]
+skqeedit eslify scan   --data <Data> [--plugin X.esp] [--load-order plugins.txt] [--all-plugins] [--out <folder>] [--report <file>] [--pex <exe>] [--no-scripts]
+skqeedit eslify patch  --data <Data> --plugin <patch.esp> --out <folder> [--load-order plugins.txt] [--all-plugins] [--dry-run] [--pex <exe>] [--no-scripts] [--mod <folder>]
 ```
 
 `plan` is read only on Data (it refuses to write into a game Data folder). It decides whether the plugin can be
@@ -835,6 +837,54 @@ The catalog map text (`<Data>\ESLification\X.esp_FormIDMap.txt`: `!KEY=value` he
 is not a valid row (bad hex, `;` for `|`, a `0x` prefix, one field or more than five) is an error naming the line.
 Repeated header lines (`!STAGING`, `!PATCH`) are kept in order. A map text holds only the records that change: a
 dependent overriding an unchanged record of the target is read as injecting it (use the JSON/CSV map document).
+
+### `eslify scan`
+
+```
+skqeedit eslify scan --data <Data> [--plugin X.esp] [--load-order plugins.txt] [--all-plugins] [--out <folder>] [--report <file>] [--pex <exe>] [--no-scripts]
+```
+
+Read only; exit 0 always, 2 when it cannot run. What still uses the old IDs of the compacted plugins in the catalog. The maps are
+every `*_FormIDMap.txt` compaction map of `<Data>\ESLification` and `<out>\ESLification` (the out folder's wins for a plugin), or
+the one of `--plugin`. A map **fits** when the compacted plugin (the out folder's copy, else Data's) holds every moved new ID as an
+own record and no moved old ID (an old ID that is also some row's new ID, a chain, does not count). Else it is listed under "Not in
+effect" with the reason (`Data has the original, uncompacted plugin`, `the map does not fit the plugin`) and not scanned; a mapped
+plugin that is not in Data is listed apart and not counted. For a fitting map: every active plugin naming it as master
+(`--all-plugins`: every plugin, inactive ones marked `(inactive)`) is read with `AnalyseDependent`, the target's own IDs being the
+compacted plugin's own records plus the old IDs (the text map holds only the rows that change, so an override of an unchanged record
+is not an injection): `plugins to renumber` (overrides, references on old IDs), `ANOMALOUS` (records under the target's index that
+are none of its records; such a patch is not offered for renumbering), `CRITICAL` (references no record answers). The outside files go
+through the same library pass as `eslify run --dry-run` in scan mode: scripts (pex `--dry-run` with the catalog map: to patch, computed
+IDs, not in the map; unreadable scripts are listed once at the end; pex not found is a note), FaceGen and voice files with the old
+name and no file with the new name in any source, configs with pairs still on old IDs. A map with nothing to report prints no section.
+The summary line is `N eslification(s) in effect, M with something to change, K not in effect`. `--report <file>` writes tagged lines
+(`MAP`, `PLUGIN`, `ANOMALOUS`, `CRITICAL`, `SCRIPT`, `FACEGEN`, `VOICE`, `CONFIG`, `NOTEFFECT`, `ABSENT`, `UNREADABLE`, `SUMMARY`).
+
+### `eslify patch`
+
+```
+skqeedit eslify patch --data <Data> --plugin <patch.esp> --out <folder> [--load-order plugins.txt] [--all-plugins] [--dry-run] [--pex <exe>] [--no-scripts] [--mod <folder>]
+```
+
+A patch installed after its masters were compacted. The patch is read from the out folder first, then Data (or the file given as a
+path). Every master with a catalog map in effect on which the patch still has old IDs is applied in one run, in master order: one
+apply-map per master (the map document is the JSON document beside the catalog map when it holds the same renumbering, else the text
+map plus the compacted plugin's own records as unchanged rows), each step staged under the project folder and verified (the verify
+rules of `eslify verify` for a dependent: only the listed records changed, no record added or lost, the rest byte-identical). A patch
+that injects records under any of those masters is refused as ANOMALOUS (exit 2, nothing written, injection report); a patch with no
+old ID is "nothing to do" (exit 0, nothing written, not even a project folder). After the chain, the staged patch is analysed again
+against every applied map: no old ID left. Then the commit of `eslify run` (shared code): lock, backup of replaced files, manifest
+(`out_manifest.json`, `command: patch`, `masters_applied`, `critical_missing_references`), re-read. The project folder is
+`<out>\ESLification\projects\<patch>_patch_<stamp>[_dry-run]`. With `--mod <folder>` (the patch mod's own folder) its FaceGen, voice,
+config and script files for those masters' forms are renumbered with the outside-files pass of `eslify run`; a file that names two of
+the masters is refused (it cannot be renumbered for both in one pass). Without it the patch's own files are not looked at.
+`--dry-run`: stages and verifies, writes `would_write.txt`, then drops staging.
+
+`eslify run` prints, in run.txt and the console, an `INJECTION REPORT` (anomalous patches) and `CRITICAL MISSING REFERENCES`
+(references no record answers); out_manifest.json has `injection_report` and `critical_missing_references`; plan.json has
+`critical_missing_records`. A FaceGeom mesh is accepted by the re-read when it parses and names no old tint of its plugin; it must name
+the new tint only when its source named the old one. Every file operation of run, patch and the editor's save uses the `\\?\` long path
+form, so staged paths past 260 characters work.
 
 ## Meshes: `nif inspect`
 
