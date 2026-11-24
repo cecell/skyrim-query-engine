@@ -323,16 +323,16 @@ OpenResult QueryData::Open(const std::string& pluginsDb, const std::string& asse
         }
     }
     if (!assetsDb.empty()) {
-        const std::string sql = "ATTACH DATABASE " + SqlQuote(assetsDb) + " AS a";
+        const std::string sql = "ATTACH DATABASE " + SqlQuote(assetsDb) + " AS assets";
         char* err = nullptr;
         if (sqlite3_exec(db, sql.c_str(), nullptr, nullptr, &err) == SQLITE_OK) {
-            Stmt s(db, "SELECT value FROM a.skqe_meta WHERE key='schema_version'");
+            Stmt s(db, "SELECT value FROM assets.skqe_meta WHERE key='schema_version'");
             if (s.ok() && s.step()) {
                 r.assetSchema = std::atoi(s.text(0).c_str());
                 d_->haveAssets = true;
             } else {
                 r.assetError = "not a skqe asset database";
-                sqlite3_exec(db, "DETACH DATABASE a", nullptr, nullptr, nullptr);
+                sqlite3_exec(db, "DETACH DATABASE assets", nullptr, nullptr, nullptr);
             }
         } else {
             r.assetError = err ? err : "cannot attach";

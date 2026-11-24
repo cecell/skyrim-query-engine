@@ -1639,7 +1639,7 @@ struct Engine::Impl {
         sqlite3_limit(db, SQLITE_LIMIT_LENGTH, 64 * 1024 * 1024);
         if (hasPlugins && hasAssets) {
             sqlite3_stmt* st = nullptr;
-            sqlite3_prepare_v2(db, "ATTACH DATABASE ?1 AS a", -1, &st, nullptr);
+            sqlite3_prepare_v2(db, "ATTACH DATABASE ?1 AS assets", -1, &st, nullptr);
             std::string uri = UriFor(ainfo.path);
             sqlite3_bind_text(st, 1, uri.c_str(), -1, SQLITE_TRANSIENT);
             int rc = sqlite3_step(st);
@@ -1650,14 +1650,14 @@ struct Engine::Impl {
             }
         }
         Exec("PRAGMA temp_store = MEMORY; PRAGMA cache_size = -262144;");
-        if (hasPlugins && hasAssets) Exec("PRAGMA a.cache_size = -262144;");
+        if (hasPlugins && hasAssets) Exec("PRAGMA assets.cache_size = -262144;");
         resolveCache.clear();
         existsCache.clear();
         nameCache.clear();
         for (const auto& t : tempTables) Exec("CREATE TEMP TABLE IF NOT EXISTS " + t + "(id INTEGER, txt TEXT)");
         if (hasAssets)
             assetIndexes = !Scalar("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'paths_name'", {}).empty() ||
-                           !Scalar("SELECT 1 FROM a.sqlite_master WHERE type = 'index' AND name = 'paths_name'", {}).empty();
+                           !Scalar("SELECT 1 FROM assets.sqlite_master WHERE type = 'index' AND name = 'paths_name'", {}).empty();
         recordCodes.clear();
         npcTable = hasPlugins ? Scalar("SELECT table_name FROM st_tables WHERE record_type = 'NPC_' AND kind = 'type'", {}) : "";
         if (npcTable.empty()) npcTable = "npc";

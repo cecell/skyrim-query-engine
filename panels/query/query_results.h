@@ -14,7 +14,7 @@ namespace skqe::panel {
 
 struct ResultEnv {
     std::string requestId, question;
-    bool assetsAttached = false;        // an asset database is attached (as "a")
+    bool assetsAttached = false;        // an asset database is attached (as "assets")
     std::string buildState;             // skqe_meta.build_state: "" complete, "early", ...
     std::vector<std::string> notes;     // extra banner notes
 };
@@ -41,5 +41,8 @@ QByteArray ToPayload(const QJsonObject& o);
 
 // Checks a result object against the contract; returns "" when valid, else the first problem.
 std::string ValidateResultJson(const QJsonObject& o);
+
+// True when the SQL reads the attached asset database (attached as "assets").
+bool UsesAssetsDb(const std::string& sql);
 
 }  // namespace skqe::panel

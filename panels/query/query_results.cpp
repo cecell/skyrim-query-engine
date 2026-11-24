@@ -235,10 +235,18 @@ void ApplyEarly(QJsonObject* o, const ResultEnv& env) {
     if (env.buildState == "early") o->insert(QStringLiteral("partial"), true);
 }
 
-bool UsesAssetsAlias(const std::string& sql) {
-    static const QRegularExpression re(QStringLiteral(R"(\ba\.[A-Za-z_])"));
-    return re.match(U(sql)).hasMatch();
+}  // namespace
+
+// True when the SQL reads the attached asset database: a table qualified with "assets." or one of the asset
+// database's own tables after FROM or JOIN. The plugin database has none of these names.
+bool UsesAssetsDb(const std::string& sql) {
+    static const QRegularExpression re(QStringLiteral(
+        R"(\bassets\.[A-Za-z_]|\b(?:FROM|JOIN)\s+(?:archives|audio|conflicts|dds|facegen|files|hkx|hkx_names|lip|nif|nif_textures|paths|pex|roots|tga|tri|tri_morphs|voice|winning_files)\b)"),
+        QRegularExpression::CaseInsensitiveOption);
+    return re.match(QString::fromUtf8(sql.data(), int(sql.size()))).hasMatch();
 }
+
+namespace {
 
 QString Understood(const Result& r) {
     QString s = U(r.interpreted);
@@ -255,9 +263,9 @@ QJsonObject ListResultJson(const Result& r, const ResultEnv& env, int64_t offset
     QJsonObject o = Base(env, "list");
     o.insert(QStringLiteral("understood"), Understood(r));
     o.insert(QStringLiteral("sql"), r.sql.empty() ? QStringLiteral("-- no SQL ran: answered from the plugin database directly") : U(r.sql));
-    if (env.assetsAttached && UsesAssetsAlias(r.sql)) {
+    if (env.assetsAttached && UsesAssetsDb(r.sql)) {
         o.insert(QStringLiteral("db"), QStringLiteral("both"));
-        o.insert(QStringLiteral("assets_alias"), QStringLiteral("a"));
+        o.insert(QStringLiteral("assets_alias"), QStringLiteral("assets"));
     }
     const int edidCol = FindColumn(r.columns, {"edid"}), nameCol = FindColumn(r.columns, {"name"});
     const int whereCol = FindColumn(r.columns, {"where", "mesh_from", "found in", "loaded_from", "location", "source", "archive"});
