@@ -228,6 +228,10 @@ link to it removed from the other navmeshes, and no info entry; one held by anot
 output plugin made is not saved at all by the Creation Kit (no record, not even a deleted one, no info entry, the next object id unchanged): `delete`
 drops it (in a neighbour cell only with `delete`; `ask` warns and carries on), and the doors whose `XNDP` names it are named in a warning: `--empty-navmeshes ask` (default) refuses with the question `empty_navmesh` (nothing is written; `--confirm
 empty_navmesh` passes it), `delete` does that, `keep` leaves such a navmesh as it is.
+A new navmesh the output plugin no longer saves may still be named elsewhere: with `--load-order`, a warning names each later plugin that has a record
+holding its form (a field naming it, or an override of it; they lose their base record), and one for the output plugin's own `NVPP` (path list) if it names it. The entry
+is left as it is. An own copy of a navmesh keeps the info entry the load order has for it only while it is the same navmesh as the copy right before it in the load
+order (compared as parsed navmeshes, links resolved to forms, so another master order does not matter); a deleted or NVNM-less copy before it counts as different, and the entry is made again.
 
 A door whose marker lies on no navmesh keeps its `XNDP` unless a door link in the cell's navmeshes named it (the link and the `XNDP` go together).
 

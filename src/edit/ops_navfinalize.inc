@@ -115,6 +115,51 @@
         return names;
     }
 
+    // The plugins after this one in the load order (SetLoadOrderPath); empty without one, or when this plugin is not in it.
+    std::vector<std::string> FinLaterNames() {
+        std::vector<std::string> later;
+        if (e.loadOrderPath_.empty()) return later;
+        skqe::BuildOptions bo;
+        bo.data = e.dataDir_;
+        bo.loadOrderFile = e.loadOrderPath_;
+        std::string err;
+        std::vector<std::string> missing;
+        const std::vector<std::string> order = skqe::LoadOrder(bo, nullptr, &err, &missing);
+        if (!err.empty()) return later;
+        bool after = false;
+        for (const std::string& n : order) {
+            if (after) later.push_back(n);
+            else if (LowerKey(n) == LowerKey(doc.name())) after = true;
+        }
+        return later;
+    }
+
+    // Records of `pl` that hold the form `id` (a FormID of the plugin named `owner`) as a 32-bit word: its own record (an override), or a field naming it.
+    // A raw word search: a float that happens to equal the FormID would count too, so callers word the finding as "names".
+    static std::vector<std::string> FinNamesOf(const Plugin& pl, const std::string& owner, uint32_t id) {
+        std::vector<std::string> hits;
+        const std::vector<std::string> ms = pl.mastersUtf8();
+        uint32_t idx = UINT32_MAX;
+        for (size_t i = 0; i < ms.size(); ++i)
+            if (LowerKey(ms[i]) == LowerKey(owner)) idx = static_cast<uint32_t>(i);
+        if (idx == UINT32_MAX) return hits;  // this plugin does not have the owner as a master: it cannot name the form
+        const uint32_t want = idx << 24 | id;
+        for (const Record& r : pl.records()) {
+            if (r.type == "TES4") continue;
+            bool hit = r.formId == want;
+            std::vector<Plugin::RawSub> subs;
+            if (!hit && pl.RawSubrecords(r, &subs))
+                for (const auto& s : subs) {
+                    for (size_t o = 0; !hit && o + 4 <= s.bytes.size(); o += 4)
+                        hit = (static_cast<uint32_t>(s.bytes[o]) | static_cast<uint32_t>(s.bytes[o + 1]) << 8 | static_cast<uint32_t>(s.bytes[o + 2]) << 16 | static_cast<uint32_t>(s.bytes[o + 3]) << 24) == want;
+                    if (hit) break;
+                }
+            if (hit) hits.push_back(r.type + " " + pl.FormKey(r.formId));
+            if (hits.size() >= 5) break;
+        }
+        return hits;
+    }
+
     static Value FinV3(const navfin::V3& v) {
         Value l = Value::List();
         l.Items().push_back(Value::Float(v.x));
@@ -602,29 +647,38 @@
             auto it = out.navs.find(h);
             return it != out.navs.end() ? it->second : world.navs.at(h);
         };
-        // Whether this plugin's copy of a navmesh has an NVNM other than the copy before it in the load order (an own navmesh has none before it: it differs).
-        // Only then is the entry the masters have for it stale; a copy with the same bytes keeps its entry and is not rewritten.
-        auto nvnmOf = [](const FileScan& f, const std::string& key, Bytes* out) {
+        // Whether this plugin's copy of a navmesh has an NVNM other than the copy right before it in the load order (an own navmesh has none before it: it differs).
+        // Only then is the entry the masters have for it stale; a copy with the same navmesh keeps its entry and is not rewritten.
+        // The nearest earlier copy decides: one that is deleted or has no NVNM counts as different (the entry is made again). The two are
+        // compared as parsed navmeshes with their links resolved to forms, because stored bytes name forms by each file's own master list.
+        auto navOf = [&](const FileScan& f, const std::string& key, Nav* out, bool* present) {
+            *present = false;
             for (const ScanNav& sn : f.navs) {
                 if (sn.key != key) continue;
+                *present = true;
+                if (sn.deleted) return false;
                 const Record* rec = f.plugin->Find(sn.stored);
                 std::vector<Plugin::RawSub> subs;
                 if (!rec || !f.plugin->RawSubrecords(*rec, &subs)) return false;
-                for (const auto& sub : subs)
-                    if (sub.sig == "NVNM") {
-                        *out = sub.bytes;
-                        return true;
-                    }
+                for (const auto& sub : subs) {
+                    if (sub.sig != "NVNM") continue;
+                    std::string why;
+                    return ParseNvnm(sub.bytes.data(), sub.bytes.size(), handleOfIn(f.plugin), out, &why);
+                }
                 return false;
             }
             return false;
         };
         auto ownNvnmDiffers = [&](const std::string& key) {
-            Bytes mine, before;
-            if (!nvnmOf(*selfScan, key, &mine)) return true;
+            Nav mine, before;
+            bool present = false;
+            if (!navOf(*selfScan, key, &mine, &present)) return true;
             for (size_t i = scans.size(); i-- > 0;) {
                 if (scans[i].get() == selfScan.get()) continue;
-                if (nvnmOf(*scans[i], key, &before)) return before != mine;
+                bool had = false;
+                const bool ok = navOf(*scans[i], key, &before, &had);
+                if (!had) continue;  // this plugin does not hold the navmesh: look at the one before
+                return !ok || !SameIgnoringTableOrder(before, mine);
             }
             return true;
         };
@@ -1305,6 +1359,30 @@
             for (const auto& [rk, rw] : view.refs) {
                 const ScanDoor& d = view.Door(rw);
                 if (d.hasXndp && d.xndpKey == ids.text[h]) Warn("door " + ids.Proper(ids.Of(rk)) + "'s XNDP names " + ids.Proper(h) + ", which is deleted: the XNDP is left as it is");
+            }
+            // A navmesh this plugin made and no longer saves: what else may still name it.
+            if (LowerKey(ids.Owner(h)) == LowerKey(doc.name())) {
+                const uint32_t objId = static_cast<uint32_t>(std::strtoul(ids.text[h].substr(ids.text[h].rfind(':') + 1).c_str(), nullptr, 16)) & 0xFFFFFF;
+                const uint32_t selfWord = SelfIndex() << 24 | objId;
+                for (const auto& s : selfScan->naviSubs) {
+                    if (s.sig != "NVPP") continue;
+                    bool hit = false;
+                    for (size_t o = 0; !hit && o + 4 <= s.bytes.size(); o += 4)
+                        hit = (static_cast<uint32_t>(s.bytes[o]) | static_cast<uint32_t>(s.bytes[o + 1]) << 8 | static_cast<uint32_t>(s.bytes[o + 2]) << 16 | static_cast<uint32_t>(s.bytes[o + 3]) << 24) == selfWord;
+                    if (hit) {
+                        Warn(navName(h) + " is named by the NVPP (preferred path list) of " + doc.name() + "'s NAVI: the entry is left as it is");
+                        break;
+                    }
+                }
+                for (const std::string& lname : FinLaterNames()) {
+                    NavFile* lf = NavOpenFile(cache, lname);
+                    if (!lf->plugin) continue;
+                    const std::vector<std::string> names = FinNamesOf(*lf->plugin, doc.name(), objId);
+                    if (names.empty()) continue;
+                    std::string list;
+                    for (const std::string& n : names) list += (list.empty() ? "" : ", ") + n;
+                    Warn(lname + " comes later in the load order and names " + navName(h) + " (" + list + "): the navmesh is no longer saved, so those records lose their base record");
+                }
             }
             Value del = Value::Map();
             del.Set("op", Value::Str("delete-record"));
