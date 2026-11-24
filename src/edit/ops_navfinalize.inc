@@ -59,14 +59,18 @@
     // (SetLoadOrderPath) the game's load order as skqe::LoadOrder builds it (the base masters, Skyrim.ccc, the starred lines,
     // masters before the rest), cut at this plugin. Without one: the masters only. *problems: what could not be settled.
     std::vector<std::string> FinFileNames(std::vector<std::string>* problems) {
+        // The navmesh ops that build a patch read the patch's scope (the plugins they copied from), not the load order.
+        if (!finForced_.empty()) return finForced_;
         std::vector<std::string> names;
         std::set<std::string> seen;
         auto add = [&](const std::string& n) {
             if (seen.insert(LowerKey(n)).second) names.push_back(n);
         };
         static const char* const kBase[] = {"Skyrim.esm", "Update.esm", "Dawnguard.esm", "HearthFires.esm", "Dragonborn.esm"};
-        for (const char* b : kBase)
+        for (const char* b : kBase) {
+            if (LowerKey(b) == LowerKey(doc.name())) break;  // a base master is read after the ones before it only
             if (GetFileAttributesW((e.dataDir_ + L"\\" + WidenUtf8(b)).c_str()) != INVALID_FILE_ATTRIBUTES) add(b);
+        }
         std::vector<std::string> masters;
         {
             std::set<std::string> walked;

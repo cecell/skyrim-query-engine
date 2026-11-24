@@ -393,6 +393,7 @@ if(SKQE_EDIT)
         src/edit/nav_geometry.cpp
         src/edit/nav_finalize.cpp
         src/edit/nav_finalize_view.cpp
+        src/edit/nav_ops.cpp
         src/edit/nav_integrity.cpp
         src/edit/nav_overlap.cpp
         src/edit/nav_scan.cpp

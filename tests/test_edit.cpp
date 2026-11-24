@@ -37,6 +37,7 @@
 #include "edit/document.h"
 #include "edit/nav_finalize.h"
 #include "edit/nav_finalize_view.h"
+#include "edit/nav_ops.h"
 #include "edit/nav_integrity.h"
 #include "edit/nav_overlap.h"
 #include "edit/nav_report.h"
@@ -7130,6 +7131,7 @@ void TestSyncThenRebuild(const std::wstring& patterns) {
 #include "test_eslify3.inc"
 #include "test_nav_geometry.inc"
 #include "test_nav_finalize.inc"
+#include "test_nav_ops.inc"
 #include "test_nav_integrity.inc"
 #include "test_nav_scan.inc"
 #include "test_nif.inc"
@@ -7795,6 +7797,7 @@ int wmain(int argc, wchar_t** argv) {
     if (_wgetenv(L"SKQE_ONLY_NAVFINALIZE")) {
         // Run just the finalize-navmesh tests (a quick loop while working on them).
         navfin_tests::RunNavFinalizeTests();
+        navops_tests::RunNavOpsTests();
         RemoveTestTemp();
         printf("%d passed, %d failed\n", g_passed, g_failed);
         return g_failed ? 1 : 0;
@@ -7981,6 +7984,7 @@ int wmain(int argc, wchar_t** argv) {
     TestRegenerateLocations();
     navgeom_tests::RunNavGeometryTests();
     navfin_tests::RunNavFinalizeTests();
+    navops_tests::RunNavOpsTests();
     navint_tests::RunNavIntegrityTests();
     navscan_tests::RunNavScanTests();
     profile_tests::RunProfileTests();

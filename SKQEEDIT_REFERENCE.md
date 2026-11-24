@@ -49,6 +49,8 @@ skqeedit ops                                                       every op with
 | `move-edge` | `form`, `triangle`, `edge`, `a`, `b` | set both end points (`{"x":..,"y":..,"z":..}`) of a triangle's edge (edge 0: vertex 0 to 1, 1: 1 to 2, 2: 2 to 0) |
 | `snap-edge-to-cell-border` | `form`, `triangle`, `edge` | put an open edge of an exterior navmesh onto the nearest cell line (cells are 4096 units) |
 | `finalize-navmesh` | `cell` (`split-tjunctions`, `empty-navmeshes`, `clockwise`, `grid`, `plan`) | what the Creation Kit's Finalize Cell does to a cell's navmeshes, from plugin data (needs `--data`, `--load-order`): portals along the borders, triangle grids, door links and XNDP, the save-time rules, the NAVI entries and bounds; only changed records are written (section below) |
+| `drop-navmesh`, `undelete-navmesh` | `navmesh` (`from`, `patch`, `scope`, `name`, `esl`, `out-dir`, the finalize options) | moves a navmesh to z -29999 and finalizes its cell, in a patch for the load order or in its plugin; undelete fills a deleted navmesh from its masters first (section below) |
+| `delete-navmesh` | `navmesh` | removes a navmesh the plugin made and every reference to it in the plugin (section below) |
 | `add-condition` / `move-condition` | `form`, `condition` | CTDA conditions, checked as the Creation Kit does |
 | `vmad-*` | `form`, ... | scripts, properties, fragments, aliases (see `skqeedit ops`) |
 | `add-master` / `remove-master` | `name` | masters, placed by the load order rules (`redirect` to move references) |
@@ -248,6 +250,66 @@ argument), `not_decodable` (a navmesh of C does not read), `split_tjunction`, `e
 `add-sub` and `remove-sub` of a whole `NAVM` `NVNM` are refused (`navmesh_geometry`) unless `force`: the geometry is changed
 with `move-vertex`, `move-edge`, `snap-edge-to-cell-border` or `set NVNM` (guarded), and a navmesh is removed with
 `delete-record`.
+
+## Drop, undelete and delete a navmesh: `drop-navmesh`, `undelete-navmesh`, `delete-navmesh`
+
+```
+skqeedit drop-navmesh --navmesh Owner.esm:XXXXXX --data <Data> --load-order <plugins.txt> [--from Plugin.esm] [--patch ask|yes|no|explain] [--scope ask|pair|load-order] [--name X.esp] [--esl auto|yes|no] (--out-dir <folder> | --out <file>)
+skqeedit drop-navmesh Plugin.esm --navmesh .. --patch no --data .. --out Y.esm       the plugin that holds the navmesh is the document
+skqeedit undelete-navmesh --navmesh ..                                                   the same arguments
+skqeedit delete-navmesh Mine.esp --navmesh Mine.esp:000800 --data <Data> [--load-order ..] --out Y.esp
+{"op":"drop-navmesh","navmesh":"Skyrim.esm:000800","patch":"yes","scope":"pair"}
+```
+
+**Drop**: every vertex of the navmesh moves down by one amount so that its lowest vertex sits at z -29999 (the shape stays), and
+the navmesh's cell is finalized (`finalize-navmesh`; its questions `split-tjunctions`, `empty-navmeshes`, `clockwise`, `grid`
+are passed through). `--from` is the plugin that holds the navmesh (the Dropped NAVM Plugin; default the owner of the FormID,
+for `undelete-navmesh` the plugin that deletes it). First question, `navmesh_patch` (`--patch`, default `ask`; confirming it
+answers yes): `explain` lists the steps and writes nothing.
+
+`--patch no`: the document is the Dropped NAVM Plugin (read from the data folder, saved with `--out`, never there): the drop and
+a finalize of the cell with the load order before it. The navmesh info map of that plugin is rebuilt.
+
+`--patch yes`: the document is a new, empty plugin (the CLI makes it; a plugin that has records is refused, `patch_not_empty`),
+saved in `--out-dir` under the name the op chose (`patch_name`, also `--out`). Steps, as built:
+1. The Override Plugin is the plugin that holds the winning later copy of the navmesh (if any). The Compiled Masters are the base
+   masters present, the Dropped NAVM Plugin and the Override Plugin with their masters, in load order.
+2. The Relevant CELLs are the navmesh's cell and, outdoors, the orthogonal neighbours that exist (interior: the cell only). The
+   Necessary Records are the live winning navmeshes in them and the load doors: references whose base is a DOOR and that have a
+   teleport, found by position (a persistent reference stored under the world's persistent cell counts where it stands; so does one
+   whose partner's teleport marker lies in the cells). The whole load order is scanned for the plugins holding them. Only the
+   Dropped NAVM Plugin and the Override Plugin hold them: nothing is asked (`scope_branch` 2.4). Other holders that are all among
+   the Compiled Masters: the same, 2.6. Other holders that are not: the question `patch_scope` (`--scope pair`: the Compiled Masters
+   are the Scoped Plugins; `load-order`: and the holders with their masters; confirming answers load-order), 2.5.
+3. Masters are added in load order before anything is copied.
+4. The name: `<Dropped>-<Override> patch.esp` (`<Dropped> patch.esp` with no override; `<Dropped> LO NAVM patch.esp` for load-order),
+   80 characters at most with the extension. Longer: camel case with the spaces removed, then every base name loses the same number
+   of characters from its end (`name_camel_cased`, `name_truncated_by`; none left: `patch_name_too_long`). A name that exists in
+   the data folder or `--out-dir` is the question `patch_name_numbered` (adds " 2", " 3"); a given `--name` that exists is `patch_name_exists`.
+5. The winning versions (among the Scoped Plugins) of the Relevant CELLs are copied as context.
+6. The navmesh itself is copied from the Dropped NAVM Plugin, never from another plugin's copy; then the other winning navmeshes of the cells and the load doors.
+7. Each door's winning partner and the cell the partner stands in are copied (`destination_cells`).
+8. Whatever else the finalize needs, it copies from the Scoped Plugins itself; `step8_added` lists those records.
+9. The drop; the door-marker check; the finalize, which reads the Scoped Plugins and the patch only. A door whose marker lay on the
+   dropped navmesh and now lies on no other live navmesh of the cell is listed in `doors_needing_marker_fix` (door, partner, marker)
+   with a warning. Moving the marker is not done yet: the step is one function and nothing is moved.
+10. Records equal to the load order's are removed (`clean-itm`), cells that hold changed children stay.
+11. Masters nothing points at are removed (`clean-masters`), after the navmesh info is written.
+Then the patch is ESL-flagged when it qualifies (it holds overrides only; `--esl no` leaves it).
+
+**Undelete**: the deleted flag goes and the navmesh is filled again, record and all, from the last version before it among the plugin's
+masters (through their masters) that is not deleted (`undeleted_from`); a navmesh new in that plugin has none: `no_master_copy`
+(use `delete-navmesh`). `not_deleted` when it is not deleted; drop of a deleted navmesh: `deleted_navmesh`. Then the drop above. Its
+entry is back in the navmesh info map when the cell is finalized (and leaves a plugin's list of deleted navmeshes, NVSI).
+
+**Delete** (a navmesh the plugin made; an override: `not_owned`, use drop): the navmesh's record is removed, with every reference in
+the plugin: edge links to it in the plugin's navmeshes (the last link takes the freed place), the `XNDP` of doors that name it, its
+navmesh info entry and the list entries that name it. No deleted record is left and the next object ID is as it was. Routes in the
+path list (NVPP) through it: the question `nvpp_route` (they are not re-routed; confirmed, they are left). What other plugins of the
+load order hold of it (links from navmeshes in the cells around, `XNDP`s, info entries) is listed in `external_references` and not
+edited. Then the cell is finalized in the plugin.
+
+The result's `navmesh_op` holds the report (all names above), `finalize` the finalize report.
 
 ## Navmesh integrity: `check` rules C-NAVM-018 to 049, `navmesh-report`, `navmesh-world`
 
@@ -583,6 +645,8 @@ its rows again and keeps its plugin row with status `error`; the CSVs use only p
 | `cell_crossing` | a question: a temporary reference's new position is 2 or more cells away (`confirm`, or `move-ref`) |
 | `split_tjunction` | a question: `finalize-navmesh` would split a border edge where a neighbour's vertex lies along it (`confirm`, or `split-tjunctions yes`) |
 | `empty_navmesh` | a question: `finalize-navmesh` found a navmesh with no triangles (it would become a deleted record; `confirm`, or `empty-navmeshes delete`) |
+| `navmesh_patch`, `patch_scope`, `patch_name_numbered`, `nvpp_route` | questions of `drop-navmesh` / `undelete-navmesh` / `delete-navmesh`: a patch or not (`patch yes\|no`), which scope (`scope pair\|load-order`), a numbered patch name, routes left in the path list |
+| `no_master_copy`, `not_deleted`, `deleted_navmesh`, `not_owned`, `patch_name_exists`, `patch_not_empty` | refusals of those ops (see the section) |
 | `navmesh_geometry` | `add-sub` / `remove-sub` of a NAVM's NVNM (use the geometry ops; `force` writes it) |
 | `unknown_area` | a question: a reference's new position is in no cell with land (`confirm`) |
 | `persistence_needed` | a question: clearing Persistent on a reference that has a reason (`confirm`) |

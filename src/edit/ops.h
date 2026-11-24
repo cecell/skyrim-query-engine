@@ -121,6 +121,10 @@ struct OpResult {
     // finalize-navmesh: what it found and did, as JSON (ResultJson writes it under "finalize"): the navmeshes changed with
     // their links added and removed, the doors, the splits, the islands, the info entries. Empty: none.
     std::string report;
+    // drop-navmesh, undelete-navmesh, delete-navmesh: what they found and did, as JSON (ResultJson writes it under "navmesh_op").
+    std::string navops;
+    // drop-navmesh, undelete-navmesh with a patch: the file name the new plugin is to be saved under.
+    std::string outputName;
 };
 
 // Refusals an op passes when its "confirm" list names them ({"op":"set",...,"confirm":["cell_crossing"]}; the CLI:

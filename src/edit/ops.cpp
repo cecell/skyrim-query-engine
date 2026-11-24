@@ -12,6 +12,7 @@
 #include "db_build.h"
 #include "edit/nav_finalize.h"
 #include "edit/nav_finalize_view.h"
+#include "edit/nav_ops.h"
 #include "data_files.h"
 #include "itm.h"
 #include "plugin.h"
@@ -9899,6 +9900,7 @@ struct Editor::Impl {
 #include "edit/ops_navfinalize.inc"
 #include "edit/ops_regen.inc"
 #include "edit/ops_regen_loc.inc"
+#include "edit/ops_navops.inc"
 
     bool Dispatch(const Value& op) {
         if (op.kind() != Value::Kind::Map) return Fail("bad_op", "an op is a JSON object");
@@ -9985,6 +9987,9 @@ struct Editor::Impl {
         if (name == "snap-edge-to-cell-border") return OpSnapEdge(op);
         if (name == "finalize-navmesh") return OpFinalizeNavmesh(op);
         if (name == "regenerate-locations") return OpRegenerateLocations(op);
+        if (name == "drop-navmesh") return OpDropNavmesh(op, false);
+        if (name == "undelete-navmesh") return OpDropNavmesh(op, true);
+        if (name == "delete-navmesh") return OpDeleteNavmesh(op);
         if (name == "undelete-refs") return OpClean(op, true, false);
         if (name == "clean-itm") return OpClean(op, false, true);
         if (name == "clean") return OpClean(op, true, true);
@@ -11765,6 +11770,29 @@ const char* OpHelp() {
       when the location is an override or a form of a master is looked at (needs_data). Not seen in the Creation Kit:
       ACEC / RCEC (cells), RCEP, a master's interior persistent references (listed like the temporary ones), and why
       one delete of a disabled unique actor wrote no RC list.
+)" R"(  {"op":"drop-navmesh","navmesh":N[,"from":"Plugin.esm"][,"patch":"ask|yes|no|explain"][,"scope":"ask|pair|load-order"][,"name":"X.esp"][,"out-dir":D][,"esl":"auto|yes|no"] + the finalize options}
+  {"op":"undelete-navmesh", ...the same}
+      drop-navmesh moves every vertex of the navmesh N (Owner.esm:XXXXXX) down so the lowest sits at z -29999 (the shape stays),
+      then finalizes its cell. "from" is the plugin that holds the navmesh (the Dropped NAVM Plugin; default: its owner, for
+      undelete the plugin that deletes it). The question navmesh_patch ("patch" ask by default) is: make a patch for the load order
+      if one is needed? patch explain lists every step and writes nothing. patch no: the document is the plugin that holds the
+      navmesh (not written in the data folder): the drop and a finalize of the cell (the plugin and the load order before it).
+      patch yes: the document is a new, empty plugin: the winning navmeshes of the cell and its orthogonal neighbours, the load
+      doors found by position (persistent ones in the world's persistent cell too), their partner doors and the cells they lead
+      to are copied from the plugins in scope, the navmesh from its own plugin; the question patch_scope (scope pair: the Dropped
+      NAVM Plugin, the Override Plugin and their masters; load-order: and every plugin holding a winning record there) is asked
+      only when other plugins hold them. The result's navmesh_op names the patch (patch_name: "<A>-<B> patch.esp" or "<A> LO
+      NAVM patch.esp", 80 characters at most; an existing name asks patch_name_numbered), its scope, masters, the records
+      copied, the finalize report, and doors_needing_marker_fix (door markers that no longer land on a live navmesh; they are
+      reported, not moved). The patch is cleaned of ITMs and of unused masters, and ESL-flagged when it qualifies.
+      undelete-navmesh first fills the deleted navmesh again from its last version among the plugin's masters (none:
+      no_master_copy; the navmesh is new there: delete-navmesh).
+  {"op":"delete-navmesh","navmesh":N[+ the finalize options]}
+      A navmesh the plugin made (an override: not_owned, use drop-navmesh) is removed with every reference in the plugin: edge
+      links to it in its navmeshes, the XNDP of doors that name it, its info entry and the list entries that name it. No record is
+      left, no info entry, and the next object ID stays. Routes of the path list (NVPP) through it ask nvpp_route (they are not
+      re-routed). What other plugins of the load order hold of it is listed (external_references) and not edited. Then the cell is
+      finalized.
 )" R"(  Conditions: set CTDA[n].type_flags changing the Use Global bit needs the
       new comparison value in the same op ("comp_value": a GLOB, or a number),
       unless it is zero (force zeroes it); set CTDA[n].run_on clears the
@@ -11994,6 +12022,10 @@ const std::vector<ConfirmKind>& ConfirmKinds() {
         {"too_far", "snap-edge-to-cell-border: the edge is more than 64 units from the cell line"},
         {"split_tjunction", "finalize-navmesh: a border edge of the cell would be split where a neighbour's vertex lies along it"},
         {"empty_navmesh", "finalize-navmesh: a navmesh has no triangles: it becomes a deleted record and the links to it are removed"},
+        {"navmesh_patch", "drop-navmesh, undelete-navmesh: make a patch for the load order (patch yes), or change the plugin that holds the navmesh (patch no)"},
+        {"patch_scope", "drop-navmesh, undelete-navmesh: other plugins hold winning navmeshes or load doors in the cells around: a patch for the two plugins only (pair), or for the load order"},
+        {"patch_name_numbered", "drop-navmesh, undelete-navmesh: the suggested patch name exists: add a number to it"},
+        {"nvpp_route", "delete-navmesh: routes of the navmesh path list (NVPP) go through the navmesh; they are left as they are (not re-routed)"},
         {"unknown_area", "an exterior reference's new position is in no cell with land (it leaves the world's known area)"},
         {"persistence_needed", "a placed reference the Creation Kit keeps persistent (it has a reason) loses its Persistent flag (force does not pass it)"},
         {"make_persistent", "a field now points at a temporary placed reference that must be persistent: set its Persistent flag"},
@@ -12051,6 +12083,11 @@ std::string ResultJson(const OpResult& r) {
         Value s;
         std::string err;
         if (ParseJson(r.stale, &s, &err)) v.Set("stale", std::move(s));
+    }
+    if (!r.navops.empty()) {
+        Value s;
+        std::string err;
+        if (ParseJson(r.navops, &s, &err)) v.Set("navmesh_op", std::move(s));
     }
     if (!r.report.empty()) {
         Value s;

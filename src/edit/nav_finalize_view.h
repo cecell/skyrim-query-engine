@@ -40,6 +40,10 @@ struct ScanDoor {
     std::string key, cellKey, partnerKey;
     bool deleted = false, hasXtel = false;
     V3 pos;                 // XTEL's position
+    bool hasPlace = false;  // DATA present: refPos is where the reference stands
+    V3 refPos;
+    std::string baseKey;    // NAME: the base form, "owner.esm:xxxxxx" in lower case
+    bool persistentRef = false;  // the reference's own Persistent flag
     bool hasXndp = false;
     std::string xndpKey;
     uint16_t xndpTri = 0;
