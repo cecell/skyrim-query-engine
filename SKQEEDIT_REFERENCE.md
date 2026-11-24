@@ -756,6 +756,7 @@ the whole patch text. Equality always uses the whole value (floats within 2 ULP 
 | `removed` / `added` | P lacks a value some copy has / P has a value no copy has |
 | `count_of_list` | a number that is the length of a list in the record (`LLCT`, `KSIZ`, `COCT`, `SPCT`, `PRKZ`, or the number written right before a repeated subrecord or FormID array that has two or more entries in some copy and as many entries as the number says in every source): not judged, left out of record classes and rule statistics |
 | `unknown_text` | a copy or P holds a localized string that could not be read: not judged |
+| `unused_field` | a field the catalog names unused (padding a resave rewrites): not judged |
 | `new_value` | anything else |
 
 List entries are compared whole as multisets (a duplicate entry counts). A field is a list when a subrecord repeats, is held more
@@ -776,7 +777,7 @@ sources), `own_edit` (only own values), `partial` (own values and one source). `
 that value, so that master's edit is lost without a patch; `conflict` only says the copies disagree. Both, and `n_distinct`, look only
 at the copies from the base on (a Bethesda copy that a later Bethesda copy replaced is history, not an edit). `records.n_contested` counts such rows.
 
-**Candidate automation rules** (one flag per field row; 0 for `count_of_list` and `unknown_text`): `r_winner` (P is the winner's),
+**Candidate automation rules** (one flag per field row; 0 for `count_of_list`, `unknown_text` and `unused_field`): `r_winner` (P is the winner's),
 `r_last_change` (the value of the last copy after the base copy whose value differs from the base's; the base's when none), `r_merge`
 (lists: the base multiset minus what any later copy removed plus what any later copy added; flags: the bits the copies changed from the
 base; other fields: as `r_last_change`), `r_base` (P is the base value).

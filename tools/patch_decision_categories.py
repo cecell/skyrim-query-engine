@@ -74,7 +74,7 @@ ASPECTS = [("keywords", {"KWDA", "KSIZ"}), ("scripts", {"VMAD"}), ("conditions",
            ("names and text", {"FULL", "DESC", "NNAM", "RNAM", "ITXT", "SHRT"}), ("models", {"MODL", "MODS", "MODT", "MOD2", "MOD3", "MOD4", "MOD5"})]
 
 OWN = {"new_value", "added", "removed", "new_entries", "removed_entries", "merged_plus_new", "reordered"}  # as the scanner's own-edit set
-NOT_JUDGED = {"count_of_list", "unknown_text"}
+NOT_JUDGED = {"count_of_list", "unknown_text", "unused_field"}
 RULES = ["r_winner", "r_last_change", "r_merge", "r_base"]
 
 

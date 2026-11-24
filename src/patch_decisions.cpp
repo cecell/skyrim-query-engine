@@ -240,7 +240,14 @@ bool IsOwn(const std::string& cls) {
            cls == "reordered";
 }
 // A row the record class and the rule statistics leave out.
-bool IsDerived(const std::string& cls) { return cls == "count_of_list" || cls == "unknown_text"; }
+bool IsDerived(const std::string& cls) { return cls == "count_of_list" || cls == "unknown_text" || cls == "unused_field"; }
+
+// A field the catalog names unused (padding: its last part starts with "unused"); a resave rewrites it, nobody decides it.
+bool IsUnusedPath(const std::string& path) {
+    size_t b = path.find_last_of(".@");
+    b = b == std::string::npos ? 0 : b + 1;
+    return path.compare(b, 6, "unused") == 0;
+}
 
 // The subrecords that hold the length of a list.
 bool KnownCountSig(const std::string& sig) { return sig == "LLCT" || sig == "KSIZ" || sig == "COCT" || sig == "SPCT" || sig == "PRKZ"; }
@@ -331,6 +338,12 @@ public:
         // Unread text and derived counts are not judged.
         if (unknown) {
             row.cls = "unknown_text";
+            fillValues();
+            *out = std::move(row);
+            return true;
+        }
+        if (IsUnusedPath(path)) {
+            row.cls = "unused_field";
             fillValues();
             *out = std::move(row);
             return true;
@@ -1619,7 +1632,7 @@ const char* const kFieldClasses[] = {"kept_winner", "took_master", "reverted_van
 const char* const kRecordClasses[] = {"deleted", "disabled", "moved", "moved_as_master", "identical_winner", "forward_vanilla", "forward_master", "mixed",
                                       "own_edit", "partial"};
 // The rows the rule statistics leave out: derived counts and unread text.
-const char* const kJudged = " class NOT IN ('count_of_list','unknown_text') AND plugin_id IN (SELECT id FROM plugins WHERE status='ok') ";
+const char* const kJudged = " class NOT IN ('count_of_list','unknown_text','unused_field') AND plugin_id IN (SELECT id FROM plugins WHERE status='ok') ";
 
 using Row = std::vector<std::string>;
 

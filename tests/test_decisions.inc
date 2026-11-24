@@ -55,12 +55,12 @@ Bytes RefrAt(uint32_t id, float x, float y, float z, float rx, uint32_t flags = 
     return Rec("REFR", flags, id, Join({Sub("NAME", name), Sub("DATA", data)}));
 }
 
-Bytes RefrXesp(uint32_t id, uint32_t parent, uint8_t flags) {
+Bytes RefrXesp(uint32_t id, uint32_t parent, uint8_t flags, uint8_t pad = 0) {
     Bytes name, x;
     U32(&name, 0x800);
     U32(&x, parent);
     x.push_back(flags);
-    for (int i = 0; i < 3; ++i) x.push_back(0);
+    for (int i = 0; i < 3; ++i) x.push_back(pad);
     return Rec("REFR", 0, id, Join({Sub("NAME", name), Sub("DATA", Bytes(24, 0)), Sub("XESP", x)}));
 }
 
@@ -657,6 +657,41 @@ void TestDecisionUnknownText() {
     CHECK(sc.Run((dir / L"Patch5.esp").wstring(), &q, &err) && Is(q, "skyrim.esm:000803", "FULL", "new_value"));
 }
 
+void TestDecisionUnusedField() {
+    // Every copy has the reference's XESP; the patch changes only its padding (as a resave can leave it): that row is not judged.
+    auto dir = TestTemp() / L"decisions_unused";
+    std::filesystem::create_directories(dir);
+    WriteBytes(dir / L"Skyrim.esm", Join({Tes4Full(1, nullptr, nullptr, {}), RefsCell(0xD00, RefrXesp(0xD20, 0x800, 0))}));
+    WriteBytes(dir / L"ModA.esm", Join({Tes4Full(1, nullptr, nullptr, {"Skyrim.esm"}), RefsCell(0xD00, RefrXesp(0xD20, 0x801, 0))}));
+    WriteBytes(dir / L"ModB.esm", Join({Tes4Full(1, nullptr, nullptr, {"Skyrim.esm"}), RefsCell(0xD00, RefrXesp(0xD20, 0x800, 1))}));
+    auto run = [&](const wchar_t* name, const Bytes& refr, PluginResult* r) {
+        WriteBytes(dir / name, Join({Tes4Full(0, nullptr, nullptr, {"Skyrim.esm", "ModA.esm", "ModB.esm"}), RefsCell(0xD00, refr)}));
+        Scanner sc(g_catalog, ScanOptions(dir));
+        std::string err;
+        CHECK(sc.Run((dir / name).wstring(), r, &err));
+        const RecordRow* rec = RowOf(*r, "skyrim.esm:000d20");
+        if (getenv("SKQE_DEC_DEBUG") && rec)
+            for (const auto& f : rec->fields) printf("  [%s] %s\n", f.field.c_str(), f.cls.c_str());
+        return rec;
+    };
+    PluginResult r;
+    const RecordRow* rec = run(L"PatchU.esp", RefrXesp(0xD20, 0x801, 1, 7), &r);
+    CHECK(rec != nullptr);
+    int unused = 0, judgedUnused = 0;
+    if (rec)
+        for (const auto& f : rec->fields) {
+            if (f.cls == "unused_field") {
+                ++unused;
+                CHECK(f.field.find("unused") != std::string::npos && !f.rWinner && !f.rLastChange && !f.rMerge && !f.rBase);
+            } else if (f.field.find("unused") != std::string::npos) {
+                ++judgedUnused;
+            }
+        }
+    CHECK(unused == 1 && judgedUnused == 0);
+    // negative: the parent and flags rows of the same subrecord are judged as usual (the patch merged ModA's parent and ModB's flags).
+    CHECK(rec && FieldOf(rec, "XESP.parent_ref") && FieldOf(rec, "XESP.parent_ref")->cls == "took_master");
+}
+
 void TestDecisionLoadOrderPlacement() {
     auto dir = TestTemp() / L"decisions_data";
     std::string err;
@@ -831,6 +866,7 @@ void RunDecisionTests() {
     TestDecisionCli();
     TestDecisionReview();
     TestDecisionUnknownText();
+    TestDecisionUnusedField();
     TestDecisionLoadOrderPlacement();
     TestDecisionBatches();
     TestDecisionListShapes();

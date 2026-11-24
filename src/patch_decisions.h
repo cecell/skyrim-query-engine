@@ -32,6 +32,7 @@
 //   flag_merge         a flags value: every bit is the one of some copy, and at least two copies contribute
 //   count_of_list      a number that is the length of a list in the record (LLCT, KSIZ, COCT, SPCT, PRKZ, ...): not judged
 //   unknown_text       a copy or P holds a localized string that could not be read: not judged
+//   unused_field       a field the catalog names unused (padding a resave rewrites): not judged
 //   removed            P lacks the value and some copy has it
 //   added              P has the value and no copy has it
 //   new_value          anything else
