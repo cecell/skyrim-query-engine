@@ -1647,14 +1647,16 @@ const Extra kExtras[] = {
      "CREATE INDEX IF NOT EXISTS forms_plugin ON forms(plugin_no, type);", "DROP INDEX IF EXISTS forms_plugin;"},
     {"idx_forms_type", "index forms(type)", true, "CREATE INDEX IF NOT EXISTS forms_type ON forms(type);",
      "DROP INDEX IF EXISTS forms_type;"},
-    {"idx_forms_edid", "index forms(edid): look up editor IDs", true,
-     "CREATE INDEX IF NOT EXISTS forms_edid ON forms(edid);", "DROP INDEX IF EXISTS forms_edid;"},
+    // Partial: 86% of forms (placed objects mostly) have no editor ID; edid = ? and edid IN (..) still use it.
+    {"idx_forms_edid", "partial index forms(edid) of the forms that have one: look up editor IDs", true,
+     "CREATE INDEX IF NOT EXISTS forms_edid ON forms(edid) WHERE edid IS NOT NULL;", "DROP INDEX IF EXISTS forms_edid;"},
     {"idx_forms_parent", "index forms(parent_key): what sits in a CELL / WRLD / DIAL", true,
      "CREATE INDEX IF NOT EXISTS forms_parent ON forms(parent_key) WHERE parent_key IS NOT NULL;",
      "DROP INDEX IF EXISTS forms_parent;"},
-    {"idx_forms_flags", "partial indexes of deleted and persistent forms per plugin", true,
-     "CREATE INDEX IF NOT EXISTS forms_deleted ON forms(plugin_no) WHERE flags & 0x20;"
-     "CREATE INDEX IF NOT EXISTS forms_persistent ON forms(plugin_no) WHERE flags & 0x400;",
+    // forms_persistent (plugin_no WHERE flags & 0x400) is gone in schema 19: no reader used it (persistent filters
+    // go by type and winner; idx_persistent_type serves the per-type case). The drop SQL still removes it.
+    {"idx_forms_flags", "partial index of deleted forms per plugin", true,
+     "CREATE INDEX IF NOT EXISTS forms_deleted ON forms(plugin_no) WHERE flags & 0x20;",
      "DROP INDEX IF EXISTS forms_deleted; DROP INDEX IF EXISTS forms_persistent;"},
     {"idx_plugin_masters", "index plugin_masters(master_no): a plugin's dependents", true,
      "CREATE INDEX IF NOT EXISTS plugin_masters_master ON plugin_masters(master_no);",
