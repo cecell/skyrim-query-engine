@@ -444,10 +444,12 @@ std::vector<std::string> RunProfiles(const PatternCatalog& catalog, const Option
                         finished = true;
                         break;
                     }
+                    if (opt.testOnWait) opt.testOnWait();
                     room.wait(lock);
                 }
             }
             if (finished) break;
+            if (opt.testBeforeFile) opt.testBeforeFile(i);
             auto p = std::make_unique<Profile>();
             std::string e;
             bool good = false;

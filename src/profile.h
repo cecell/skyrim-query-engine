@@ -29,6 +29,7 @@
 #include <map>
 #include <memory>
 #include <set>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -58,6 +59,10 @@ struct Options {
     std::shared_ptr<MasterCache> masterCache;
     uint64_t masterCacheBytes = 3ull << 30;
     uint64_t maxPendingBytes = 1536ull << 20;  // RunProfiles: estimated bytes (EstimateBytes) of finished profiles held while an earlier file is still running
+    // Tests only (empty in real runs): RunProfiles calls testBeforeFile(i) in the worker that took input i, before it profiles it, and testOnWait()
+    // (under its lock: keep it short) each time a worker waits because the bound on finished profiles is reached.
+    std::function<void(size_t)> testBeforeFile;
+    std::function<void()> testOnWait;
     bool includeBethesda = false;        // scan the Bethesda plugins too (src/plugin_skip.h): off, they are skipped as subjects; a Bashed Patch is never scanned
     size_t maxSignaturesPerType = 30;    // listed per type; the rest become one "(others)" row
     size_t maxCells = 1000;              // cells listed per plugin

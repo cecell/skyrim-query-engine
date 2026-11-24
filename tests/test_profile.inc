@@ -2236,6 +2236,21 @@ void TestRunProfilesSchedule() {
         o3.itm = false;
         o3.maxPendingBytes = 8000;  // about six tiny profiles (an estimate is about 1.4 KB each)
         for (unsigned threads : {2u, 6u}) {
+            // The big file waits until a worker has waited at the bound, so the bound is reached however the machine schedules the threads (a cap of
+            // 60 s keeps a broken run from hanging the suite).
+            std::mutex hm;
+            std::condition_variable hcv;
+            bool waited = false;
+            o3.testOnWait = [&]() {
+                std::lock_guard<std::mutex> l(hm);
+                waited = true;
+                hcv.notify_all();
+            };
+            o3.testBeforeFile = [&](size_t i) {
+                if (i != 0) return;
+                std::unique_lock<std::mutex> l(hm);
+                hcv.wait_for(l, std::chrono::seconds(60), [&] { return waited; });
+            };
             skqe::profile::RunStats st;
             std::vector<size_t> order;
             skqe::profile::RunProfiles(g_catalog, o3, many, threads, [&](size_t i, Profile&, bool ok, const std::string&) {
@@ -2247,6 +2262,7 @@ void TestRunProfilesSchedule() {
             CHECK(st.maxProfileBytes > 500 && st.maxPendingBytes <= o3.maxPendingBytes + threads * st.maxProfileBytes);  // the bound plus the files running when it is reached
             CHECK(st.maxPendingBytes >= o3.maxPendingBytes && st.maxPending < 200);  // the bound was reached (the test means something) and held a fraction of the 399
             CHECK(st.startOrder.size() == many.size() && st.startOrder[0] == 0);
+            CHECK(waited);
         }
     }
     // The start order: with one thread, the biggest file first, then down; ties keep the input order.
