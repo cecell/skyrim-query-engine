@@ -51,6 +51,12 @@ skqeedit ops                                                       every op with
 | `finalize-navmesh` | `cell` (`split-tjunctions`, `empty-navmeshes`, `clockwise`, `grid`, `plan`) | what the Creation Kit's Finalize Cell does to a cell's navmeshes, from plugin data (needs `--data`, `--load-order`): portals along the borders, triangle grids, door links and XNDP, the save-time rules, the NAVI entries and bounds; only changed records are written (section below) |
 | `drop-navmesh`, `undelete-navmesh` | `navmesh` (`from`, `patch`, `scope`, `name`, `esl`, `out-dir`, the finalize options) | moves a navmesh to z -29999 and finalizes its cell, in a patch for the load order or in its plugin; undelete fills a deleted navmesh from its masters first (section below) |
 | `delete-navmesh` | `navmesh` | removes a navmesh the plugin made and every reference to it in the plugin (section below) |
+| `add-triangles` / `remove-triangles` | `form`, `vertices`, `triangles` / `triangles` (`prune-vertices`) | triangles appended, or taken out with their links and the others renumbered (section "Primitive navmesh ops") |
+| `flip-triangle` | `form`, `triangle` (`mode` ck, full) | reverse a triangle's winding, as the Creation Kit does or with every slot on its edge |
+| `set-navmesh-geometry` / `add-navmesh` | `form` / `cell`, `vertices`, `triangles`, `edge-links`, `door-links` | replace a navmesh's geometry; a new NAVM in a cell (`navi`) |
+| `trim-navi` / `remove-navi` | `keep` | cut the plugin's NAVI to chosen info entries; remove it |
+| `move-record` | `form`, `before` / `after` / `to` | a record's place within its group |
+| `split-disconnected-parts` | `form` (`split-formids`) | split a navmesh into its disconnected parts as the Creation Kit does when it saves (finalize-navmesh: `split-disconnected-parts no\|yes\|ask`) |
 | `add-condition` / `move-condition` | `form`, `condition` | CTDA conditions, checked as the Creation Kit does |
 | `vmad-*` | `form`, ... | scripts, properties, fragments, aliases (see `skqeedit ops`) |
 | `add-master` / `remove-master` | `name` | masters, placed by the load order rules (`redirect` to move references) |
@@ -205,8 +211,8 @@ for each door link, clockwise triangles listed (`clockwise_triangles`; the Creat
 `--clockwise rewind` does what it does: swaps entries 0 and 1 (vertices, neighbour slots with their link bits, and the edge 0 and edge 1 cover fields,
 whose second part changes: 1 and 2 trade places, cleared when the low nibble is 0 or 1), leaving slot 2 and the other bits; the slots then no longer sit on
 their edges, which is why the default only lists them and warns),
-and its islands counted (triangles joined by a shared pair of vertex indices; a navmesh with several is reported, with what the
-Creation Kit would make of each, and never split into new navmeshes); (6) the `NAVI` entries (`NVMI`) of C's navmeshes and of those that lost or gained a portal are rebuilt, with
+and its disconnected parts counted (triangles joined by a shared pair of vertex indices; a navmesh with several is reported, with what the
+Creation Kit would make of each, and split into new navmeshes only with `split-disconnected-parts yes` (section "Primitive navmesh ops")); (6) the `NAVI` entries (`NVMI`) of C's navmeshes and of those that lost or gained a portal are rebuilt, with
 the island bounds of C and its neighbours (**not for a cell whose navmeshes overlap**: the simplified bounds are not
 computed; its entries keep the bounds they had or have none, and a warning names each entry when the cell holds a navmesh with no
 entry or one that changed, `navi.bounds_not_recomputed`); `NVPP` is copied from the last `NAVI` and not recomputed, and no `NVSI`
@@ -237,12 +243,12 @@ lists a triangle in every cell it touches (a superset: a lookup never misses).
 
 The result's `finalize` lists, for each navmesh changed, `links_added` and `links_removed` (triangle, edge, type, target,
 target triangle), door links, the vertex and triangle counts, whether the grid and cover list changed; `doors_changed`
-(XNDP before and after); `splits`; `islands` (per navmesh with several: `ck_would_split` (the Creation Kit splits only a navmesh with no inconsistent edge: an open slot
+(XNDP before and after); `splits`; `disconnected_parts` (per navmesh with several: `ck_would_split` (the Creation Kit splits only a navmesh with no inconsistent edge: an open slot
 where another triangle shares the vertex pair, a slot naming a triangle that does not share it, or two triangles running a shared edge the same way; otherwise it writes the navmesh back
-as it is, islands kept, and `blocking_counts` and `blocking_edges` (kind, rule, triangle, edge) say why; what follows is what a split would make), `stays` and `new_navmeshes`, each with its triangles and
-vertices as original indices in the order the Creation Kit gives them, and `new_object_id`: the plugin's next object id + 0x5100
-(the jump the Creation Kit makes over the base masters it loads, so it depends on them) + 1 for each further one; the neighbours'
-portals into the moved triangles are removed, not moved); `empty_navmeshes`; `one_way_links_cleaned` (portals into C with none back); `markers_on_no_navmesh`;
+as it is, disconnected parts kept, and `blocking_counts` and `blocking_edges` (kind, rule, triangle, edge) say why; what follows is what a split would make), `stays` and `new_navmeshes`, each with its triangles and
+vertices as original indices in the order the Creation Kit gives them, and `new_object_id`: the FormID the split gives it, or without a split the Creation Kit's rule (the plugin's next object id + 0x5100, a jump
+that depends on the base masters it loads, + 1 for each further one); the neighbours'
+portals into the moved triangles are removed, not moved); `split_disconnected_parts` (what a split did); `empty_navmeshes`; `one_way_links_cleaned` (portals into C with none back); `markers_on_no_navmesh`;
 `doors_without_partner`; `link_order_only_kept_as_was`; and `navi` (the entries written, the cells whose bounds were
 rebuilt, where `NVPP` came from). Refusals: `needs_data`, `not_found` (no such cell), `bad_op` (a persistent cell, a bad
 argument), `not_decodable` (a navmesh of C does not read), `split_tjunction`, `empty_navmesh`.
@@ -310,6 +316,91 @@ load order hold of it (links from navmeshes in the cells around, `XNDP`s, info e
 edited. Then the cell is finalized in the plugin.
 
 The result's `navmesh_op` holds the report (all names above), `finalize` the finalize report.
+
+## Primitive navmesh ops: `add-triangles`, `remove-triangles`, `flip-triangle`, `set-navmesh-geometry`, `add-navmesh`, `trim-navi`, `remove-navi`, `move-record`, `split-disconnected-parts`
+
+Small pieces a test input or a repair is built from. Each changes one record (or the `NAVI`), writes only bytes of that record, and says in the result's
+`stale` what is left for `finalize-navmesh` (the grid, the cover list, portals other navmeshes hold into triangles that have another index now, the
+doors' `XNDP`, the navmesh info entry). `navmesh_op` holds the op's own report. A navmesh is named by `form` (`Owner.esm:XXXXXX`). Vertices are
+`{"x":..,"y":..,"z":..}` or `[x, y, z]` (float32). A triangle is `{"v":[a,b,c], "slots":[s0,s1,s2], "flags":N, "cover":N}`: `slots` are neighbour triangle
+indices (`null` or 65535: open); `flags` is the 16-bit flag word, whose bits 0 to 2 say that the slot of that edge is an edge link index (door flag
+0x400, preferred 0x40, ...); `cover` the 16-bit cover word. A refusal changes nothing.
+
+```
+{"op":"add-triangles","form":N,"vertices":[..],"triangles":[..]}
+```
+Appends the vertices, then the triangles. A vertex index may name an existing or a new vertex; a slot may name an existing triangle or one of the new
+ones (its index in the finished navmesh). Reciprocal slots of existing triangles are not set. The grid and the cover list are not touched (stale).
+Refused: `bad_geometry` (an index out of range, a value over 16 bits, more than 65535 vertices or triangles, a link bit whose index is not in the
+link table), `bad_op`. Result: `first_new_vertex`, `first_new_triangle`.
+
+```
+{"op":"remove-triangles","form":N,"triangles":[i..],"prune-vertices":true}
+```
+Takes triangles out; the others keep their order and are renumbered down. A neighbour slot that named a removed triangle is open, the others follow. The
+edge links of a removed triangle go (the table keeps no gap: the last entry takes the place, as finalize removes links), its door links go, the other
+door links follow the renumbering. The cover list and the grid cells keep what they still name, renumbered (bounds and divisor as they were). Vertices
+no triangle uses go only with `prune-vertices` (the others are renumbered down). `navmesh_op`: `triangle_map` (was, now), `vertex_map` (with prune),
+the counts. `stale`: `incoming_links` (portals other navmeshes hold into triangles that are gone or renumbered; masters and load order searched when
+`--data` is given), `door_links` (removed, or renumbered: the door's `XNDP` names the old triangle), `grid`, `cover_list`, `navi`. Refused: `bad_index`
+(a triangle that does not exist or is listed twice), `bad_op`.
+
+```
+{"op":"flip-triangle","form":N,"triangle":i,"mode":"ck|full"}
+```
+Reverses a triangle's winding. `ck` (default) does what the Creation Kit does when it saves a clockwise triangle: entries 0 and 1 trade places (the first
+two vertices, the first two slots with their link bits, the cover fields of edges 0 and 1, each turned: the 2-bit second part's values 1 and 2 trade
+places, cleared when the low nibble is 0 or 1); slot 2 stays, so the neighbours no longer sit on the edges they belong to. `full` keeps every slot on its
+own edge: vertices (v1, v0, v2), slots (s0, s2, s1), link bits likewise, the cover field of edge 0 turned, the field of edge 1 cleared (the new edge 1
+is the old edge 2, which has no field: `cover_lost` says when a field was dropped). Neighbours' slots name the triangle, not an edge: they need nothing.
+
+```
+{"op":"set-navmesh-geometry","form":N,"vertices":[..],"triangles":[..],"edge-links":[{"type":0,"navmesh":F,"triangle":N}..],"door-links":[{"triangle":N,"door":F,"crc":N}..],"cover":[i..]}
+```
+Replaces the NVNM's geometry wholesale and keeps its 16 header bytes (version, crc, parent world, grid or parent cell). The grid is built (the
+Creation Kit's rule; `safe-grid` for the superset) and the cover list too unless `cover` is given. A flagged edge's slot is an index into `edge-links`.
+`crc` of a door link defaults to the constant every door link holds. FormIDs of links must name this plugin or a master (`master_missing`). `stale`:
+every portal into the old triangles, the doors' `XNDP`, the info entry.
+
+```
+{"op":"add-navmesh","cell":C,"vertices":..,"triangles":..,"edge-links":..,"door-links":..,"cover":..,"objectId":..,"navi":true,"crc":N,"compressed":true}
+```
+A new NAVM in the temporary children of cell C: an interior cell, or an exterior cell with a grid position (a master's cell is copied in as an override
+first, from `--data`). Header: version 12, the key crc 0xA5E9A03C every Bethesda navmesh holds (`crc` overrides), the parent world and the grid position
+(y, x) or the parent cell. Geometry as in `set-navmesh-geometry`, grid and cover list built. FormID, record count and next object ID are add-record's;
+the record is compressed as navmeshes are (`compressed: false` to leave it). With `navi` its info entry (`NVMI`, no island bounds) goes into the plugin's
+`NAVI` (copied from the load order's last one when the plugin has none: needs `--data` and `--load-order`). Refused: `bad_parent` (the persistent cell,
+or no grid position), `bad_geometry`, `not_found`, `needs_data`. Result: `navmesh` (the new FormID; also `newForm`).
+
+```
+{"op":"trim-navi","keep":[N..],"nvpp":"drop|keep"}     {"op":"remove-navi"}
+```
+`trim-navi` cuts the plugin's `NAVI` to its `NVER` and the info entries of the navmeshes in `keep` (in their order; an empty list keeps none); `NVPP` goes
+unless `nvpp` is `keep`; `NVSI` always goes. Navmeshes in `keep` with no entry are listed (`kept_not_found`). `remove-navi` removes the plugin's `NAVI`
+record (remove-override's rules). Both: `not_found` when the plugin has none.
+
+```
+{"op":"move-record","form":F,"before":G | "after":G | "to":"first|last"}
+```
+Changes a record's place within its group (a top group, a block, a cell's temporary children, ...); a cell, world or topic takes the group of its
+children with it. G must be in the same group (`not_same_group`). Nothing changes when it is there already.
+
+```
+skqeedit split-disconnected-parts <plugin> --form Owner.esm:XXXXXX --data <Data> [--load-order plugins.txt] [--split-formids next|ck] [--plan]
+skqeedit finalize-navmesh ... --split-disconnected-parts no|yes|ask [--split-formids next|ck]
+```
+A group of triangles of one navmesh that shares no edge (no two vertex indices) with the rest is a disconnected part. When the Creation Kit saves a
+navmesh with several, it splits them: the part that holds triangle 0 stays; every other part becomes a new navmesh of the same cell, in the order of its
+lowest triangle, with its triangles and vertices in the order the `disconnected_parts` report of `finalize-navmesh` gives (`stays` and
+`new_navmeshes`). Only a navmesh whose every edge is consistent is split (`ck_would_split`, `blocking_edges`): `split-disconnected-parts` refuses
+a blocked one with `split_blocked`; in finalize it is left as it is, with a warning. New FormIDs: the plugin's next object ID and one more for each
+(`next`), or the next object ID + 0x5100 and one more for each, as the Creation Kit gives them (`ck`). The new navmesh gets the original's header, its
+triangles' edge links (in the order of its triangles and edges) and door links, a rebuilt grid and cover list, and an info entry. The neighbours'
+portals into triangles that moved are removed (the new navmeshes keep theirs: one-way portals until the cell is finalized); a portal into a triangle
+that stays but has another index follows it. Door links move with their triangles and the doors' `XNDP` follow. The op reads the navmesh from the plugin
+or the load order (a master's becomes an override) and writes only what changes, as finalize does. `finalize-navmesh` with `split-disconnected-parts yes`
+splits after its own work; `ask` refuses with the question `split_disconnected_parts` (`confirm` passes it); default `no`.
+The result lists `split_disconnected_parts`: the navmeshes split, what stays and what is new, the neighbours changed, the doors moved.
 
 ## Navmesh integrity: `check` rules C-NAVM-018 to 049, `navmesh-report`, `navmesh-world`
 
@@ -382,12 +473,12 @@ counting only the records the plugin holds itself:
   `unknown_position` (an exterior cell no CELL record of the world gives a grid position, and the navmesh key and info entry do not either: a deleted copy takes the position of the master's copy), `unresolved` (the target's cell is in no file read). Only the non-adjoining, unknown and unresolved ones are listed; all are counted.
 - `item2_portals.csv`: the same classes for the edge link table of each navmesh's `NVNM`.
 - `item3_empty_navmeshes.csv`: deleted, no `NVNM`, zero vertices, zero triangles, undecodable.
-- `item4_islands.csv`: navmeshes with two or more islands (triangles joined by a shared pair of vertex indices), triangles per island, portals per island,
+- `item4_disconnected_parts.csv`: navmeshes with two or more disconnected parts (triangles joined by a shared pair of vertex indices), triangles per part, portals per part,
   and the number of components when one shared vertex joins, and whether the Creation Kit would split them when it saves (`ck_would_split`: only a navmesh with no
   inconsistent edge is split; the three kinds of blocking edge are counted: an open slot where another triangle shares the vertex pair, a slot naming a triangle that does not
-  share it, two triangles running a shared edge the same way). The counters `i4.multi_island_ck_would_split` / `_would_not_split`, `i4.multi_island_blocked_<kind>` and
-  `i4.single_island_blocked` carry the totals.
-- `item5_overlaps.csv`: pairs of navmeshes of one cell (at least one held by the plugin) and pairs of islands of one navmesh that lie
+  share it, two triangles running a shared edge the same way). The counters `i4.multi_part_ck_would_split` / `_would_not_split`, `i4.multi_part_blocked_<kind>` and
+  `i4.single_part_blocked` carry the totals.
+- `item5_overlaps.csv`: pairs of navmeshes of one cell (at least one held by the plugin) and pairs of disconnected parts of one navmesh that lie
   on one another. A vertex screen (count of a's vertices inside one of b's triangles in plan view, and within 1, 2, 8, 16, 64 units of its
   plane) both ways; for a pair with a vertex within 64 units, the exact plan area of a within N units of b and the other way round
   (clipping, N = 1, 2, 8, 16, 64), the plan overlap at any height, the mean and largest vertical gap. Class: `exact_copy` (same vertex set within 0.01),

@@ -119,7 +119,7 @@ struct OpResult {
     // links on those triangles, and the navmesh info entry. Empty: none.
     std::string stale;
     // finalize-navmesh: what it found and did, as JSON (ResultJson writes it under "finalize"): the navmeshes changed with
-    // their links added and removed, the doors, the splits, the islands, the info entries. Empty: none.
+    // their links added and removed, the doors, the splits, the disconnected parts, the info entries. Empty: none.
     std::string report;
     // drop-navmesh, undelete-navmesh, delete-navmesh: what they found and did, as JSON (ResultJson writes it under "navmesh_op").
     std::string navops;

@@ -246,7 +246,7 @@ void TestScanTwoMasters() {
 
 void TestReportTables() {
     // Item 1 and 2: portals and connections between an exterior and an interior navmesh; items 3 to 5: an empty navmesh, a deleted
-    // one, a navmesh of two stacked islands, a copy of a navmesh.
+    // one, a navmesh of two stacked disconnected parts, a copy of a navmesh.
     Sky sky(L"navreport");
     Pair p;
     Mesh in = EMesh();
@@ -284,9 +284,9 @@ void TestReportTables() {
     CHECK(get("i1.interior_exterior") == 1 && get("i1.adjoining_orth") == 1);  // C lists the interior one, E lists C
     CHECK(get("i2.interior_exterior") == 1 && get("i2.adjoining_orth") == 1);
     CHECK(get("i3.deleted") == 1 && get("i3.zero_vertices") == 1 && get("i3.zero_triangles") == 1);
-    CHECK(get("i4.multi_island") == 1 && get("i4.multi_island_portals0") == 1);
-    CHECK(get("i4.multi_island_ck_would_split") == 1 && get("i4.multi_island_ck_would_not_split") == 0 && get("i4.single_island_blocked") == 0);
-    CHECK(get("i5.island_pairs_checked") == 1 && get("i5.island_pair.stacked_layer") == 1);
+    CHECK(get("i4.multi_part") == 1 && get("i4.multi_part_portals0") == 1);
+    CHECK(get("i4.multi_part_ck_would_split") == 1 && get("i4.multi_part_ck_would_not_split") == 0 && get("i4.single_part_blocked") == 0);
+    CHECK(get("i5.part_pairs_checked") == 1 && get("i5.part_pair.stacked_layer") == 1);
     CHECK(get("i5.nav_pair.exact_copy") == 1);  // 0x800 and 0x806
     CHECK(get("rule.C-NAVM-035") >= 2);
     CHECK(std::filesystem::exists(sky.dir / L"out" / L"item5_overlaps.csv") && std::filesystem::exists(sky.dir / L"out" / L"totals.csv"));

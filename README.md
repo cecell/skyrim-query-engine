@@ -764,7 +764,7 @@ in `src/edit/ops.h`, with undo, redo and structured results).
   a changed navmesh gets the cover list and the door `XNDP` saving gives it, and the cell's `NAVI` entries and island
   bounds are rebuilt (`NVPP` is copied, no `NVSI` is written; overlapping navmeshes' simplified bounds are not computed and a
   warning names them). The load order is the game's (`--load-order` plugins.txt: starred lines, Skyrim.ccc, masters first). It writes only the records whose bytes change, as overrides of what the load
-  order has, and reports islands (with what the Creation Kit would split off) and one-way portals instead of acting on them; a
+  order has, and reports disconnected parts (with what the Creation Kit would split off) and one-way portals instead of acting on them; a
   navmesh with no triangles is the `empty_navmesh` question (`--empty-navmeshes ask|delete|keep`; only an override the plugin holds is deleted; a new empty navmesh is dropped, as the Creation Kit does not save it); clockwise triangles are listed (`--clockwise rewind` turns over the observed cases). `plan` reports without writing.
   `add-sub` and `remove-sub` of a whole navmesh `NVNM` are refused (`navmesh_geometry`) unless `force`.
 - **`move-ref`** moves a placed reference to another cell: one named (`"cell"`), or the one holding a new position
