@@ -7112,6 +7112,7 @@ void TestSyncThenRebuild(const std::wstring& patterns) {
 #include "test_cycles.inc"
 #include "test_eslify2.inc"
 #include "test_eslify3.inc"
+#include "test_eslify4.inc"
 #include "test_nav_geometry.inc"
 #include "test_nav_finalize.inc"
 #include "test_nav_integrity.inc"
@@ -7141,6 +7142,13 @@ int wmain(int argc, wchar_t** argv) {
     if (!LoadEditData(folder, &g_catalog, &g_data, &err)) {
         printf("%s\n", err.c_str());
         return 2;
+    }
+    if (_wgetenv(L"SKQE_ONLY_ESLIFY4")) {
+        // Run just the eslify run tests (a quick loop while working on them).
+        RunEslify4Tests();
+        RemoveTestTemp();
+        printf("%d passed, %d failed\n", g_passed, g_failed);
+        return g_failed ? 1 : 0;
     }
     if (_wgetenv(L"SKQE_ONLY_NIF")) {
         // Run just the NIF library tests (a quick loop while working on them).
@@ -7217,6 +7225,7 @@ int wmain(int argc, wchar_t** argv) {
     TestEslifyMapRows();
     TestEslifyReviewPlan();
     TestEslifyReview();
+    RunEslify4Tests();
     TestCellBlocks();
     TestSortMasters();
     TestCopyAsOverride();
