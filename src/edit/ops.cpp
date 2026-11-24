@@ -8,6 +8,7 @@
 
 #include "edit/upgrade_le.h"
 #include "edit/vmad.h"
+#include "edit/nav_doormarker.h"
 #include "edit/nav_geometry.h"
 #include "db_build.h"
 #include "edit/nav_finalize.h"
@@ -7280,6 +7281,11 @@ struct Editor::Impl {
         if (fromPath.empty()) return Fail("bad_op", std::string(opName) + " needs from, a plugin path");
         Document* src = Source(fromPath);
         if (!src) return false;
+        // What an earlier copy of the same op set (another source, localized or not) must not leak into this one: an op that copies
+        // from several plugins (drop-navmesh) would otherwise write a plain source's text through a localized source's rules.
+        inlineFrom = nullptr;
+        fromTables = nullptr;
+        localizeInto = false;
         copyMasterDir = DataDir(op);
         if (copyMasterDir.empty()) {
             size_t slash = src->path().find_last_of(L"\\/");
@@ -11781,7 +11787,7 @@ const char* OpHelp() {
       when the location is an override or a form of a master is looked at (needs_data). Not seen in the Creation Kit:
       ACEC / RCEC (cells), RCEP, a master's interior persistent references (listed like the temporary ones), and why
       one delete of a disabled unique actor wrote no RC list.
-)" R"(  {"op":"drop-navmesh","navmesh":N[,"from":"Plugin.esm"][,"patch":"ask|yes|no|explain"][,"scope":"ask|pair|load-order"][,"name":"X.esp"][,"out-dir":D][,"esl":"auto|yes|no"] + the finalize options}
+)" R"(  {"op":"drop-navmesh","navmesh":N[,"from":"Plugin.esm"][,"patch":"ask|yes|no|explain"][,"scope":"ask|pair|load-order"][,"name":"X.esp"][,"out-dir":D][,"esl":"auto|yes|no"][,"door-markers":"fix|report"][,"door-marker-ignore-box-over":N] + the finalize options}
   {"op":"undelete-navmesh", ...the same}
       drop-navmesh moves every vertex of the navmesh N (Owner.esm:XXXXXX) down so the lowest sits at z -29999 (the shape stays),
       then finalizes its cell. "from" is the plugin that holds the navmesh (the Dropped NAVM Plugin; default: its owner, for
@@ -11794,8 +11800,13 @@ const char* OpHelp() {
       NAVM Plugin, the Override Plugin and their masters; load-order: and every plugin holding a winning record there) is asked
       only when other plugins hold them. The result's navmesh_op names the patch (patch_name: "<A>-<B> patch.esp" or "<A> LO
       NAVM patch.esp", 80 characters at most; an existing name asks patch_name_numbered), its scope, masters, the records
-      copied, the finalize report, and doors_needing_marker_fix (door markers that no longer land on a live navmesh; they are
-      reported, not moved). The patch is cleaned of ITMs and of unused masters, and ESL-flagged when it qualifies.
+      copied, the finalize report, and doors_needing_marker_fix (door markers that no longer land on a live navmesh). "door-markers"
+      fix (default) moves each such marker in front of its door (up to 300 units; the partner door's XTEL position and heading in the
+      patch; door_markers_moved lists before and after; a door with no place is in doors_for_manual_handling with the reason, a warning,
+      the op still succeeds); report only lists them. "door-marker-ignore-box-over" (default 700): a placed object whose box has a
+      half extent over it in x or y is left out when looking for free ground, since the OBND box of a building is not solid.
+      The patch is cleaned of records identical to the copy its masters give them, of ITMs and of unused masters (a plugin that
+      holds a copy of a record the patch overrides stays a master), and ESL-flagged when it qualifies.
       undelete-navmesh first fills the deleted navmesh again from its last version among the plugin's masters (none:
       no_master_copy; the navmesh is new there: delete-navmesh).
   {"op":"delete-navmesh","navmesh":N[+ the finalize options]}
