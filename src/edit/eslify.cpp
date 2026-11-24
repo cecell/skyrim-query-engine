@@ -1125,3 +1125,5 @@ OutsideResult RunOutsideFiles(const OutsideContext&) { return {}; }
 #endif
 
 }  // namespace skqe::edit
+
+#include "edit/eslify_headers.inc"

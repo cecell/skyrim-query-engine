@@ -104,6 +104,36 @@ bool DataListing(const std::wstring& data, const std::wstring& overlay, std::str
 // Where a plugin is read from: `<overlay>\<name>` when the overlay folder (may be empty) has it, else `<data>\<name>`.
 std::wstring PluginPathIn(const std::wstring& data, const std::wstring& overlay, const std::string& name);
 
+// ---- check-headers (eslify_headers.inc) --------------------------------------------------------------------------
+// A plugin with HEDR below 1.709 reads every object ID below 0x800 as a Skyrim.esm form, whatever index it carries.
+// One FormID value of such a plugin that carries an index other than Skyrim.esm's.
+struct HeaderValue {
+    uint32_t recordForm = 0;  // the record holding it, as stored
+    std::string recordType;
+    std::string fieldPath;    // "(record FormID)" for the record's own FormID
+    uint32_t value = 0;       // as stored
+    std::string named;        // the plugin the index names (a master, or the plugin itself), as Data spells it when present
+    bool namedPresent = false;  // the named plugin is in Data
+    float namedHedr = 0;
+    enum Status { Broken, Nothing, AsSkyrim } status = Nothing;
+    std::string skyrimType, skyrimEdid;  // AsSkyrim: the Skyrim.esm record it reads as
+};
+struct HeaderPlugin {
+    std::string name;
+    float hedr = 0;
+    std::vector<HeaderValue> values;
+};
+struct HeaderReport {
+    std::vector<HeaderPlugin> plugins;  // only those holding such values, by lower-case name
+    size_t read = 0;                    // plugins read
+    size_t older = 0;                   // of them with HEDR below 1.709
+    std::vector<std::string> problems;  // plugins that did not read
+};
+// `data`: the folder. `only`: lower-case file names to check (null: every plugin file of the folder). Skyrim.esm and
+// the named plugins are read from `data`. False (with *error) only when the folder cannot be listed.
+bool CheckHeaders(const std::wstring& data, const std::unordered_set<std::string>* only, const PatternCatalog& catalog, HeaderReport* out,
+                  std::string* error);
+
 // SHA-256 of a file (upper-case hex).
 bool FileSha256(const std::wstring& path, std::string* out);
 

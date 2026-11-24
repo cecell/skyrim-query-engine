@@ -62,7 +62,7 @@ void TestEslifyCheckHeaders() {
     WriteBytes(data / L"Fine.esp", EslifyHdrPlugin(1.71f, {"Skyrim.esm", "New.esm", "Old.esm"}, {{0x03000900, "FineOwn", {0x01000123, 0x02000123}}}));
     // 1.70, not in plugins.txt as active.
     WriteBytes(data / L"Inactive.esp", EslifyHdrPlugin(1.70f, {"Skyrim.esm", "New.esm"}, {{0x02000900, "InOwn", {0x01000123}}}));
-    // No master: its own record below 0x800 is read as Skyrim.esm's.
+    // No master: it cannot name another plugin (its 0x14 is the player): not listed.
     WriteBytes(data / L"Lonely.esp", EslifyHdrPlugin(1.70f, {}, {{0x00000007, "Lonely7", {}}}));
     WriteText(temp / L"plugins.txt", "*New.esm\r\n*Old.esm\r\n*Low.esp\r\n*Fine.esp\r\nInactive.esp\r\n*Lonely.esp\r\n");
 
@@ -71,10 +71,11 @@ void TestEslifyCheckHeaders() {
     CHECK(rc == 0);
     CHECK(out.find("BROKEN Low.esp") != std::string::npos);
     CHECK(out.find("Low.esp  (header 1.70): 4 value(s), 4 distinct ID(s), 1 BROKEN") != std::string::npos);
-    CHECK(out.find("Lonely.esp  (header 1.70): 1 value(s), 1 distinct ID(s), 0 BROKEN") != std::string::npos);
+    CHECK(out.find("Lonely.esp") == std::string::npos);
     CHECK(out.find("Fine.esp") == std::string::npos);
     CHECK(out.find("Inactive.esp") == std::string::npos);
-    CHECK(out.find("Old.esm  (header") == std::string::npos && out.find("New.esm  (header") == std::string::npos);
+    // Old.esm (1.70) holds a record of its own below 0x800 (listed); New.esm is 1.71 (not).
+    CHECK(out.find("Old.esm  (header 1.70): 1 value(s)") != std::string::npos && out.find("New.esm  (header") == std::string::npos);
     CHECK(out.find("2 plugin(s) hold such values; 1 with BROKEN references (1 value(s))") != std::string::npos);
 
     // All plugins: the inactive one comes in, with its BROKEN value.
@@ -90,7 +91,7 @@ void TestEslifyCheckHeaders() {
     out = RunSkqeeditRc(L"eslify check-headers --data " + Q(data) + L" --load-order " + Q(temp / L"plugins.txt") + L" --csv " + Q(csv), &rc);
     CHECK(rc == 0 && std::filesystem::exists(csv));
     std::vector<std::string> rows = CsvLinesOf(csv);
-    CHECK(rows.size() == 1 + 4 + 1);  // the header, Low.esp's four values, Lonely.esp's one
+    CHECK(rows.size() == 1 + 4 + 1);  // the header, Low.esp's four values, Old.esm's one
     CHECK(!rows.empty() && rows[0] == "plugin,record_form_id,record_type,field_path,value,named_plugin,named_header,status");
     auto rowWith = [&](const char* plugin, const char* value) -> std::string {
         for (const auto& r : rows)
@@ -106,7 +107,6 @@ void TestEslifyCheckHeaders() {
     std::string own = rowWith("Low.esp", "03000005");
     CHECK(own.find("03000005,WEAP,(record FormID),03000005,Low.esp,1.70,points at nothing either way") != std::string::npos);
     CHECK(rowWith("Low.esp", "01000805").empty() && rowWith("Low.esp", "00000123").empty());
-    CHECK(!rowWith("Lonely.esp", "00000007").empty());
 
     // Usage errors.
     out = RunSkqeeditRc(L"eslify check-headers", &rc);

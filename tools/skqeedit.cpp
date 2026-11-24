@@ -2596,6 +2596,14 @@ Exit codes: 0 done, 1 an op or check failed, 2 bad usage or unreadable input.)")
       Read-only. Does the plan still describe Data? Every stamped plugin, the listing of Data's plugins (a plugin
       added since may name the target as a master), plugins.txt, patterns.json, this exe and the plan's own map
       files are checked against the plan; exit 0 yes, 2 with what changed. `eslify run` (phase 3) calls it first.
+  skqeedit eslify check-headers --data <Data> [--load-order <plugins.txt>] [--all-plugins] [--csv <file>]
+      Read-only. Every plugin whose HEDR is below 1.709 reads each object ID below 0x800 as a Skyrim.esm form, whatever
+      index the FormID carries. Lists those plugins' FormID values (record FormIDs and decoded fields) that are below
+      0x800 under an index other than Skyrim.esm's (another master, or the plugin itself), grouped per plugin with the
+      count, the distinct IDs and examples. BROKEN: the index names a plugin with HEDR 1.709 or higher that has a
+      record of its own at that ID (the value was meant for it and lands on Skyrim.esm). Else "reads as Skyrim.esm's
+      TYPE EDID" when Skyrim.esm has that ID, or "points at nothing either way". With --load-order only the active
+      plugins are checked (--all-plugins: every plugin of Data); with neither, every plugin. A plugin with no master is not checked. --csv: one row per value.
   skqeedit apply-map also reads the catalog's own map text (<plugin>_FormIDMap.txt, with the !PLUGIN header lines
       and OLD|NEW rows): --map X.esp_FormIDMap.txt. Merge, version and rename maps are read, not applied.)");
 }
