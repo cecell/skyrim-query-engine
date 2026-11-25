@@ -568,11 +568,11 @@ void TestNavOpsDropPatch() {
         CHECK(run.Get("navi_entries_dropped") && run.Get("navi_entries_dropped")->AsInt() >= 0);
     }
     CHECK(!HasRec(out, 0x501) && !HasRec(out, 0x300));  // the partner door and the interior cell: context only
-    // The Override Plugin stays a master: its records here are Skyrim.esm's FormIDs, so nothing points at it, but the patch overrides its
-    // winning copy of the navmesh, which is patching for it (a sorter must not put the patch before it).
+    // The Override Plugin (named Update.esm here) holds a different copy of the navmesh the patch overrides, but a base master's order is forced
+    // (it loads first whatever the list says), so rule 2 keeps nothing for it: it goes.
     auto masters = MastersOfBytes(out);
-    CHECK((masters == std::vector<std::string>{"Skyrim.esm", "Update.esm"}));
-    CHECK(!Has(run.List("masters_removed"), "Update.esm"));
+    CHECK((masters == std::vector<std::string>{"Skyrim.esm"}));
+    CHECK(Has(run.List("masters_removed"), "Update.esm"));
     // ESL-flagged: the patch holds overrides only.
     CHECK(run.Get("esl_flagged") && run.Get("esl_flagged")->AsBool());
     {
@@ -1146,7 +1146,7 @@ void TestNavOpsStaleXndp() {
             }
         CHECK(p && !names);
     }
-    CHECK(Has(MastersOfBytes(out), "Update.esm"));
+    CHECK(!Has(MastersOfBytes(out), "Update.esm"));  // a base master: its order is forced, rule 2 keeps it for nothing
 }
 
 // The winner of a Relevant CELL is an LO Winning Plugin: it is asked about, and a pair patch says its cells are older.
@@ -1643,8 +1643,9 @@ void TestCleanMastersWinners() {
         w5.LoadOrder({"A.esp", "B.esp"});
         auto patchOf = [&](const char* edid) { return PluginWith(0, 0x800, misc(edid), {"Skyrim.esm", "A.esp", "B.esp"}); };
         for (bool lo : {true, false}) {
+            // Equal to B's copy while A changed the record and B does not load after A: the plugin reverts A, so A stays (B adds nothing).
             McResult m = McClean(w5, patchOf("FromB"), true, lo);
-            CHECK(m.r.ok && m.masters == (V{"Skyrim.esm"}));
+            CHECK(m.r.ok && m.masters == (V{"Skyrim.esm", "A.esp"}));
             // A copy of its own differs from both: both stay.
             McResult both = McClean(w5, patchOf("FromC"), true, lo);
             CHECK(both.r.ok && both.masters == (V{"Skyrim.esm", "A.esp", "B.esp"}));
@@ -1654,6 +1655,15 @@ void TestCleanMastersWinners() {
         WriteStub(w5.dir / L"B.esp", 0, {"Skyrim.esm"}, misc("FromA"));
         McResult none = McClean(w5, patchOf("FromA"), true, true);
         CHECK(none.r.ok && none.masters == (V{"Skyrim.esm"}));
+        // B loads after A (A is B's master): a copy equal to B's is context taken from B, A is covered.
+        WriteStub(w5.dir / L"B.esp", 0, {"Skyrim.esm", "A.esp"}, misc("FromB"));
+        McResult covered = McClean(w5, patchOf("FromB"), true, true);
+        CHECK(covered.r.ok && covered.masters == (V{"Skyrim.esm"}));
+        // The five base masters are never kept by rule 2 (they load first anyway): Update.esm holds a different copy, the patch's own differs from it.
+        WriteStub(w5.dir / L"Update.esm", 0, {"Skyrim.esm"}, misc("FromU"));
+        w5.LoadOrder({"A.esp", "B.esp"});
+        McResult base = McClean(w5, PluginWith(0, 0x800, misc("FromC"), {"Skyrim.esm", "Update.esm"}), true, true);
+        CHECK(base.r.ok && base.masters == (V{"Skyrim.esm"}));
     }
     // A master whose file is not in the data folder cannot be judged: kept with a warning.
     {
