@@ -753,7 +753,7 @@ void TestInteriorFloor() {
         r = e.Run({MakeNav(500, 500, 1010, 1500, 0, false)});
         CHECK(!r.placed && r.trace[0].outcome == "no_floor");
     }
-    // NavFloorAt: the highest triangle plane at or below the start.
+    // NavFloorAt: the plane nearest the reference z within maxDist (above or below).
     {
         double z = 0;
         CHECK(nm::NavFloorAt({MakeNav(0, 0, 100, 100, 0, false), MakeNav(0, 0, 100, 100, 300, false), MakeNav(0, 0, 100, 100, -300, false)}, 50, 50, 10, 150, &z) && Near(z, 0));

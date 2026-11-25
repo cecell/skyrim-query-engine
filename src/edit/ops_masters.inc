@@ -65,6 +65,65 @@
         return s;
     }
 
+    // Whether two decoded values say the same for the master rules: unused and padding members and the OFST field are left out, a FormID
+    // text ("Owner.esm:XXXXXX") compares without regard to the case of the owner's name, and where one plugin is localized a text against
+    // its string ID (the other form of the same string) counts as equal.
+    static bool MasterSameValue(const Value& a, const Value& b, bool localized) {
+        auto isFormText = [](const std::string& s) {
+            const size_t c = s.rfind(':');
+            return c != std::string::npos && c > 4 && s.size() - c - 1 == 6;
+        };
+        if (a.kind() != b.kind()) {
+            if (localized && (a.IsString() || b.IsString())) return true;
+            int64_t x, y;
+            return a.ToInt(&x) && b.ToInt(&y) && x == y;
+        }
+        switch (a.kind()) {
+            case Value::Kind::Map: {
+                auto skip = [](const std::string& k) { return k == "unused" || k == "padding" || k == "pad" || k.rfind("unused_", 0) == 0; };
+                size_t na = 0, nb = 0;
+                for (const auto& [k, v] : a.Members()) {
+                    if (skip(k)) continue;
+                    ++na;
+                    const Value* o = b.Find(k);
+                    if (!o || !MasterSameValue(v, *o, localized)) return false;
+                }
+                for (const auto& [k, v] : b.Members())
+                    if (!skip(k)) ++nb;
+                return na == nb;
+            }
+            case Value::Kind::List: {
+                if (a.Items().size() != b.Items().size()) return false;
+                for (size_t i = 0; i < a.Items().size(); ++i)
+                    if (!MasterSameValue(a.Items()[i], b.Items()[i], localized)) return false;
+                return true;
+            }
+            case Value::Kind::String:
+                if (a.AsString() == b.AsString()) return true;
+                return isFormText(a.AsString()) && isFormText(b.AsString()) && Lower(a.AsString()) == Lower(b.AsString());
+            default:
+                return JsonOf(a) == JsonOf(b);
+        }
+    }
+    // Two records for rule 2: the same type, flags (the compression bit aside) and decoded fields, without the noise a rewrite adds (see
+    // MasterSameValue; a missing or different OFST, the world's cell offset table, is left out).
+    static bool MasterSameRecord(const Plugin& a, const Record& ra, const Plugin& b, const Record& rb) {
+        if (ra.type != rb.type || ((ra.flags ^ rb.flags) & ~0x00040000u) != 0) return false;
+        const bool localized = a.localized() != b.localized();
+        auto strip = [](const std::vector<Field>& in) {
+            std::vector<const Field*> out;
+            for (const Field& f : in)
+                if (f.sig != "OFST") out.push_back(&f);
+            return out;
+        };
+        const std::vector<Field> fa = a.Fields(ra), fb = b.Fields(rb);
+        const std::vector<const Field*> sa = strip(fa), sb = strip(fb);
+        if (sa.size() != sb.size()) return false;
+        for (size_t i = 0; i < sa.size(); ++i)
+            if (sa[i]->sig != sb[i]->sig || !MasterSameValue(sa[i]->value, sb[i]->value, localized)) return false;
+        return true;
+    }
+
     // Which of the masters `candidates` (indexes) the plugin still needs by rules 2 and 3. *kept: master index -> note. *unjudged:
     // master index -> why it could not be judged (those stay too). Nothing is read when nothing could depend on a master's copy.
     bool MasterWinnerNeeds(const Value& op, const std::set<size_t>& candidates, std::map<size_t, MasterKeepNote>* kept,
@@ -165,6 +224,7 @@
         // Every plugin opened once, with its masters as a lookup (a record is found by its owner's name, not by walking the master list).
         struct Opened {
             const Plugin* p = nullptr;
+            std::string name;
             std::unordered_map<std::string, uint32_t> ownerIndex;  // lower-case master name (and its own) -> index
         };
         std::map<std::string, std::unique_ptr<Plugin>> local;
@@ -189,6 +249,7 @@
             if (it != infos.end()) return it->second;
             Opened o;
             o.p = p;
+            o.name = p->nameUtf8();
             const std::vector<std::string> pm = p->mastersUtf8();
             for (size_t i = 0; i < pm.size(); ++i) o.ownerIndex.emplace(Lower(pm[i]), static_cast<uint32_t>(i));
             o.ownerIndex.emplace(Lower(p->nameUtf8()), static_cast<uint32_t>(pm.size()));
@@ -206,6 +267,32 @@
             if (!p) (*unjudged)[m] = masters[m] + " could not be read from the data folder";
             else cand[m] = &infoOf(p);
         }
+        // Masters whose order the engine forces for rule 2: the five base masters, and an ESM-flagged master of a plugin that is not ESM-flagged.
+        const bool selfEsm = (self->header().flags & 1) != 0;
+        auto forcedFirst = [&](size_t m) {
+            const std::string low = Lower(masters[m]);
+            if (low == "skyrim.esm" || low == "update.esm" || low == "dawnguard.esm" || low == "hearthfires.esm" || low == "dragonborn.esm") return true;
+            auto c = cand.find(m);
+            return !selfEsm && c != cand.end() && (c->second->p->header().flags & 1) != 0;
+        };
+        // Whether master K loads after the master named `low` (lower case): it is one of K's masters, directly or through theirs.
+        std::map<const Plugin*, std::set<std::string>> closures;
+        auto loadsAfter = [&](const Opened* k, const std::string& low) {
+            auto it = closures.find(k->p);
+            if (it == closures.end()) {
+                std::set<std::string>& out = closures[k->p];
+                std::vector<std::string> todo = k->p->mastersUtf8();
+                while (!todo.empty()) {
+                    const std::string n = Lower(todo.back());
+                    todo.pop_back();
+                    if (!out.insert(n).second) continue;
+                    if (const Plugin* p = openPlugin(n))
+                        for (const std::string& mm : p->mastersUtf8()) todo.push_back(mm);
+                }
+                it = closures.find(k->p);
+            }
+            return it->second.count(low) != 0;
+        };
         auto keepNote = [&](size_t m, int rule, const MasterDep& d, const std::string& how) {
             MasterKeepNote n;
             n.master = masters[m];
@@ -226,10 +313,11 @@
                 std::vector<size_t> differing;
                 for (const auto& [m, o] : cand) {
                     if (kept->count(m)) continue;
+                    if (forcedFirst(m)) continue;  // loads first whatever the list says: keeping it would only be for sorting
                     const Record* theirs = recordOf(*o, d.owner, d.id);
                     if (!theirs) continue;
                     if (!mine) mine = self->Find(d.stored);
-                    if (mine && NopSameRecord(*self, *mine, *o->p, *theirs)) continue;  // the very copy it has already: no dependency
+                    if (mine && MasterSameRecord(*self, *mine, *o->p, *theirs)) continue;  // the very copy it has already: no dependency
                     differing.push_back(m);
                 }
                 if (differing.empty() || !mine) continue;
@@ -238,16 +326,20 @@
                     for (const std::string& mn : masters)
                         if (const Plugin* p = openPlugin(mn)) everyMaster.push_back(&infoOf(p));
                 }
-                bool context = false;
+                // The plugin's copy equal to master K's copy is context taken from K (or a revert to K's version): the differing masters K
+                // itself loads after (its masters, transitively) are covered; any other differing master changed the record and the plugin
+                // has to load after it.
+                std::vector<const Opened*> equalTo;
                 for (const Opened* o : everyMaster) {
                     const Record* theirs = recordOf(*o, d.owner, d.id);
-                    if (theirs && NopSameRecord(*self, *mine, *o->p, *theirs)) {
-                        context = true;
-                        break;
-                    }
+                    if (theirs && MasterSameRecord(*self, *mine, *o->p, *theirs)) equalTo.push_back(o);
                 }
-                if (context) continue;
-                for (size_t m : differing) keepNote(m, 2, d, "differs from its copy in " + masters[m] + " and from every other master's");
+                for (size_t m : differing) {
+                    bool covered = false;
+                    for (const Opened* k : equalTo) covered = covered || loadsAfter(k, Lower(masters[m]));
+                    if (!covered) keepNote(m, 2, d, equalTo.empty() ? "differs from its copy in " + masters[m] + " and from every other master's"
+                                                                    : "differs from its copy in " + masters[m] + ", which " + equalTo.front()->name + " (whose copy it equals) does not load after");
+                }
             } else {
                 for (const auto& [m, o] : cand)
                     if (recordOf(*o, d.owner, d.id)) {
