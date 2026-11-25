@@ -837,7 +837,7 @@
             mv.Set("steps", Value::Int(dp.result.steps));
             if (dp.world.empty()) {
                 mv.Set("floor", Value::Str(dp.result.floorRef));
-                mv.Set("floor_source", Value::Str(dp.result.floorSource));  // nif (collision of the mesh) or obnd
+                mv.Set("floor_source", Value::Str(dp.result.floorSource));  // nif (collision of the mesh), obnd or navmesh (floor and floor reference empty then)
             }
             moved.Items().push_back(std::move(mv));
             if (area.exterior) {
@@ -1466,7 +1466,7 @@
             rep.Set("navi_lists_fixed", Value::Int(static_cast<int64_t>(listsFixed)));
         }
         // 11. masters, after the cleaning and the navmesh info are final: a master stays when a record that is left points at it (1), overrides
-        // a record whose winning copy before the patch is its (2), or has edge links or path steps into a navmesh whose winner is its (3).
+        // a record it holds a different copy of (2), or has edge links or path steps into a navmesh whose winner is its (3).
         // Records the cleaning removed need nothing. (OpCleanMasters has the rule.)
         {
             const std::vector<std::string> mastersBefore = e.masters_;

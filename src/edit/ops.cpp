@@ -11646,13 +11646,16 @@ const char* OpHelp() {
   {"op":"clean-masters"[,"keep":["Skyrim.esm"]][,"force":true][,"winners":false]}
       Every master the plugin does not need is removed and the indexes above it
       move down; masters named in keep stay. A master is needed when a FormID
-      points at it, when the plugin overrides a record whose winning copy before
-      the plugin is that master's (unless the copy is the same record), or when
-      a navmesh of the plugin has edge links, or its navmesh info map path steps,
-      into a navmesh whose winner is that master's (triangle indexes). The
-      winners are read from the data folder (the load order up to the plugin
-      with --load-order, else the masters); without data such masters stay with
-      a warning. "winners":false skips that check. With HEDR below
+      points at it, when the plugin overrides a record that master also holds a
+      copy of and the plugin's copy differs from it (the plugin patches for that
+      master; a copy identical to the master's adds nothing), or when a navmesh
+      of the plugin has edge links, or its navmesh info map path steps, into a
+      navmesh whose winner is that master's (triangle indexes; the winner is
+      read from the load order up to the plugin with --load-order, else from the
+      masters). The masters' files come from the data folder: a plugin where
+      that could matter and no --data is refused (needs_data); a master whose
+      file cannot be read stays with a warning. "winners":false judges by
+      FormIDs only (no data needed). With HEDR below
       1.71 an object ID below 0x800 reads as Skyrim.esm's under any index, so
       it keeps Skyrim.esm as well. Values that look
       like FormIDs of this plugin the catalog doesn't mark refuse it unless force.
