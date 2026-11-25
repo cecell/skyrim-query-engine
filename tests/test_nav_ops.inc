@@ -1520,6 +1520,169 @@ void TestNavOpsMastersKept() {
     CHECK(Has(run.List("masters_removed"), "Base.esp"));
     // Over.esp stays only because the patch patches for it: nothing in the patch points at it.
     CHECK(Has(run.List("masters_kept_for_overrides"), "Over.esp") && !Has(run.List("masters_kept_for_overrides"), "Skyrim.esm"));
+    // The report says which rule kept it: the patch's navmesh overrides one whose winning copy before it is Over.esp's (rule 2).
+    {
+        bool rule2 = false;
+        if (const Value* kept = run.Get("masters_kept"))
+            for (const Value& k : kept->Items())
+                if (k.Find("master") && k.Find("master")->AsString() == "Over.esp") rule2 = k.Find("rule")->AsInt() == 2 && !k.Find("example")->AsString().empty();
+        CHECK(rule2);
+    }
+    // A plain clean-masters on the patch keeps it too: it cannot break the patch.
+    {
+        Fixture f(run.Out(), "skqeedit-patch.esp");
+        f.ed->SetDataFolder(w.dir.wstring());
+        f.ed->SetLoadOrderPath((w.dir / L"plugins.txt").wstring());
+        OpResult r = f.ed->Apply(Op(R"({"op":"clean-masters"})"));
+        CHECK(r.ok && MastersOfBytes(f.Out()) == masters);
+    }
+}
+
+// --- clean-masters: the masters a plugin needs without a FormID pointing at them ------------------------------------------------
+// Skyrim.esm has the world above; A.esp overrides C's navmesh 000800 (flat at 50) and is loaded after it. A patch with masters
+// Skyrim.esm and A.esp holds the records given. Rule 1: a FormID of the master; 2: an override whose winning copy before the patch is the
+// master's; 3: edge links or path steps into a navmesh whose winner is the master's.
+struct McResult {
+    OpResult r;
+    std::vector<std::string> masters;
+};
+
+McResult McClean(NopsWorld& w, const Bytes& patch, bool data, bool lo, const char* opJson = R"({"op":"clean-masters"})") {
+    Fixture f(patch, "skqeedit-patch.esp");
+    if (data) f.ed->SetDataFolder(w.dir.wstring());
+    if (data && lo) f.ed->SetLoadOrderPath((w.dir / L"plugins.txt").wstring());
+    McResult m;
+    m.r = f.ed->Apply(Op(opJson));
+    m.masters = MastersOfBytes(f.Out());
+    return m;
+}
+
+bool McNote(const OpResult& r, const char* a, const char* b) {
+    for (const std::string& n : r.notes)
+        if (n.find(a) != std::string::npos && n.find(b) != std::string::npos) return true;
+    return false;
+}
+
+Bytes McPatch(const Bytes& groups) { return PluginWith(0, 0x800, groups, {"Skyrim.esm", "A.esp"}); }
+
+// E's navmesh 000801 with an edge link into C's 000800 (triangle 0), as the patch holds it.
+Bytes McPatchEdgeLink(bool link) {
+    Mesh e = EMesh();
+    if (link) {
+        e.tris[0].n[0] = 0;
+        e.tris[0].word |= 1;
+        e.links.push_back({0, 0x00000800, 0});
+    }
+    return McPatch(Wrld({{0x101, 1, 0, {{0x801, e}}, {}, {}}}));
+}
+
+void TestCleanMastersWinners() {
+    using V = std::vector<std::string>;
+    NopsWorld w(L"skqeedit_mcw");
+    WriteSky(w);
+    WriteOverride(w, L"A.esp", 0, {"Skyrim.esm"}, {{0x100, 0, 0, {{0x800, Flat(50, 5)}}, {}, {}}});
+    w.LoadOrder({"A.esp"});
+    // Rule 3: the patch's navmesh links into 000800 (triangle indexes of the copy A.esp wins with): A.esp stays, nothing points at it.
+    {
+        McResult m = McClean(w, McPatchEdgeLink(true), true, true);
+        CHECK(m.r.ok && m.masters == (V{"Skyrim.esm", "A.esp"}));
+        CHECK(McNote(m.r, "A.esp", "rule 3"));
+        // Without the link nothing depends on it: A.esp goes (the world, cell and persistent cell copies are the same as A.esp's, so they do not keep it).
+        McResult n = McClean(w, McPatchEdgeLink(false), true, true);
+        CHECK(n.r.ok && n.masters == (V{"Skyrim.esm"}));
+        // Masters only (no load order): the same answers.
+        McResult m2 = McClean(w, McPatchEdgeLink(true), true, false);
+        CHECK(m2.r.ok && m2.masters == (V{"Skyrim.esm", "A.esp"}));
+        McResult n2 = McClean(w, McPatchEdgeLink(false), true, false);
+        CHECK(n2.r.ok && n2.masters == (V{"Skyrim.esm"}));
+    }
+    // Rule 2: the patch overrides 000800 with its own geometry; A.esp holds the winning copy before it.
+    {
+        McResult m = McClean(w, McPatch(Wrld({{0x100, 0, 0, {{0x800, Flat(60, 5)}}, {}, {}}})), true, true);
+        CHECK(m.r.ok && m.masters == (V{"Skyrim.esm", "A.esp"}));
+        CHECK(McNote(m.r, "A.esp", "rule 2"));
+        // The very copy A.esp wins with: nothing to patch over.
+        McResult same = McClean(w, McPatch(Wrld({{0x100, 0, 0, {{0x800, Flat(50, 5)}}, {}, {}}})), true, true);
+        CHECK(same.r.ok && same.masters == (V{"Skyrim.esm"}));
+    }
+    // Rule 3, a path list step: the patch's NAVI has a path through 000800.
+    {
+        Bytes paths;
+        U32(&paths, 1);
+        U32(&paths, 1), U32(&paths, 0x800);
+        U32(&paths, 0);
+        Bytes navi = Group(Label("NAVI"), 0, Rec("NAVI", 0, 0x00012FB4, Join({Sub("NVER", Bytes{12, 0, 0, 0}), Sub("NVPP", paths)})));
+        McResult m = McClean(w, McPatch(navi), true, true);
+        CHECK(m.r.ok && m.masters == (V{"Skyrim.esm", "A.esp"}));
+        CHECK(McNote(m.r, "A.esp", "rule 3"));
+        Bytes none = Group(Label("NAVI"), 0, Rec("NAVI", 0, 0x00012FB4, Join({Sub("NVER", Bytes{12, 0, 0, 0}), Sub("NVPP", Bytes(8, 0))})));
+        McResult n = McClean(w, McPatch(none), true, true);
+        CHECK(n.r.ok && n.masters == (V{"Skyrim.esm"}));
+    }
+    // No data: what could be needed stays, with a warning; a plugin with nothing to judge is cleaned as before; "winners":false cleans anyway.
+    {
+        McResult m = McClean(w, McPatchEdgeLink(true), false, false);
+        CHECK(m.r.ok && m.masters == (V{"Skyrim.esm", "A.esp"}));
+        CHECK(HasWarning(m.r, "A.esp is kept") && HasWarning(m.r, "no data folder"));
+        McResult off = McClean(w, McPatchEdgeLink(true), false, false, R"({"op":"clean-masters","winners":false})");
+        CHECK(off.r.ok && off.masters == (V{"Skyrim.esm"}));
+        McResult plain = McClean(w, McPatch(Group(Label("WEAP"), 0, Rec("WEAP", 0, 0x02000800, Sub("EDID", Str("W"))))), false, false);
+        CHECK(plain.r.ok && plain.masters.empty() && plain.r.warnings.empty());
+    }
+    // A master whose file is not in the data folder cannot be judged: kept with a warning.
+    {
+        NopsWorld w2(L"skqeedit_mcw2");
+        WriteSky(w2);
+        w2.LoadOrder({});
+        McResult m = McClean(w2, McPatchEdgeLink(false), true, true);
+        CHECK(m.r.ok && Has(m.masters, "A.esp") && HasWarning(m.r, "A.esp is kept"));
+    }
+    // A master only an identical-to-master (ITM) record needed goes once the ITMs are gone: A.esp's MISC 01000800, copied unchanged.
+    {
+        NopsWorld w3(L"skqeedit_mcw3");
+        WriteSky(w3);
+        Bytes misc = Group(Label("MISC"), 0, Rec("MISC", 0, 0x01000800, Sub("EDID", Str("Thing"))));
+        WriteStub(w3.dir / L"A.esp", 0, {"Skyrim.esm"}, misc);
+        w3.LoadOrder({"A.esp"});
+        Bytes patch = McPatch(Group(Label("MISC"), 0, Rec("MISC", 0, 0x01000800, Sub("EDID", Str("Thing")))));
+        Fixture f(patch, "skqeedit-patch.esp");
+        f.ed->SetDataFolder(w3.dir.wstring());
+        f.ed->SetLoadOrderPath((w3.dir / L"plugins.txt").wstring());
+        // Before the cleaning the record points at A.esp (rule 1).
+        OpResult r1 = f.ed->Apply(Op(R"({"op":"clean-masters"})"));
+        CHECK(r1.ok && MastersOfBytes(f.Out()) == (V{"A.esp"}));
+        OpResult r2 = f.ed->Apply(Op(R"({"op":"clean-itm"})"));
+        CHECK(r2.ok);
+        OpResult r3 = f.ed->Apply(Op(R"({"op":"clean-masters"})"));
+        CHECK(r3.ok && MastersOfBytes(f.Out()).empty());
+    }
+    // A path list the patch copied as the winning one has it depends on nothing the patch added: A.esp (the winner of 000800) is not kept for it.
+    {
+        NopsWorld w4(L"skqeedit_mcw4");
+        SkyOpts o;
+        o.nvpp = true;
+        WriteSky(w4, o);
+        WriteOverride(w4, L"A.esp", 0, {"Skyrim.esm"}, {{0x100, 0, 0, {{0x800, Flat(50, 5)}}, {}, {}}});
+        w4.LoadOrder({"A.esp"});
+        Bytes paths;
+        U32(&paths, 1);
+        U32(&paths, 2), U32(&paths, 0x800), U32(&paths, 0x801);
+        U32(&paths, 1);
+        U32(&paths, 0x800), U32(&paths, 0);
+        Bytes navi = Group(Label("NAVI"), 0, Rec("NAVI", 0, 0x00012FB4, Join({Sub("NVER", Bytes{12, 0, 0, 0}), Sub("NVPP", paths)})));
+        McResult same = McClean(w4, McPatch(navi), true, true);
+        CHECK(same.r.ok && same.masters == (V{"Skyrim.esm"}));
+        // One path more than the winner's: its steps count.
+        Bytes more;
+        U32(&more, 2);
+        U32(&more, 2), U32(&more, 0x800), U32(&more, 0x801);
+        U32(&more, 1), U32(&more, 0x800);
+        U32(&more, 1);
+        U32(&more, 0x800), U32(&more, 0);
+        Bytes navi2 = Group(Label("NAVI"), 0, Rec("NAVI", 0, 0x00012FB4, Join({Sub("NVER", Bytes{12, 0, 0, 0}), Sub("NVPP", more)})));
+        McResult add = McClean(w4, McPatch(navi2), true, true);
+        CHECK(add.r.ok && add.masters == (V{"Skyrim.esm", "A.esp"}) && McNote(add.r, "A.esp", "rule 3"));
+    }
 }
 
 // A master is written as the load order spells it, not as the file system does (the file here is in lower case).
@@ -1783,6 +1946,7 @@ void RunNavOpsTests() {
     TestNavOpsIslandAfterDrop();
     TestNavOpsOneWayLedge();
     TestNavOpsMastersKept();
+    TestCleanMastersWinners();
     TestNavOpsMasterCase();
     TestNavOpsDocNotInData();
     TestNavOpsNvppNote();
