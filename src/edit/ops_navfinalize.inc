@@ -1,7 +1,7 @@
     // --- finalize-navmesh ----------------------------------------------------------------------------------------------
     // Included inside Editor::Impl (ops.cpp). finalize-navmesh runs what the Creation Kit's Finalize Cell does to a
     // cell's navmeshes, from plugin data alone (nav_finalize.h has the rules): the stale portals and door links are
-    // stripped, the cell-border portals are made again (T-junctions split first, after the finalize_split question),
+    // stripped, the cell-border portals are made again (T-junctions split first, after the split_tjunction question),
     // the triangle grids are rebuilt, the doors whose teleport marker lies in the cell are linked (XNDP), a changed
     // navmesh gets the save-time rules (cover list, grid, door XNDP), and the navmesh info map entries of the cell and
     // of the navmeshes that changed, with the bounds of the cell and its neighbours, are rebuilt in NAVI (its path
@@ -121,6 +121,15 @@
         return e.MasterFactsOf(name, e.dataDir_, &mg, &sub, &why) && mg;
     }
 
+    // Whether a plugin of the order loads after the document when the document is not in the order (a file being edited outside the data folder). A
+    // document of the masters group loads after the masters-group plugins plugins.txt lists before it and before those it lists after it; every plugin outside that group loads
+    // after it. A document outside the group loads after the plugins outside the group that plugins.txt lists after it; the masters-group plugins load before it.
+    bool FinLoadsAfterDoc(const std::string& n, const std::set<std::string>& afterDoc, bool docMasterGroup) {
+        const bool mg = FinIsMasterGroup(n);
+        const bool listedAfter = afterDoc.count(LowerKey(n)) > 0;
+        return docMasterGroup ? (!mg || listedAfter) : (!mg && listedAfter);
+    }
+
     // The plugins to read, in load order: the five base masters, this plugin's masters (through their own), and with a plugins.txt
     // (SetLoadOrderPath) the game's load order as skqe::LoadOrder builds it (the base masters, Skyrim.ccc, the starred lines,
     // masters before the rest), cut at this plugin. Without one: the masters only. *problems: what could not be settled.
@@ -185,7 +194,7 @@
                         pastDoc = true;
                         continue;
                     }
-                    if (pastDoc || (afterDoc.count(LowerKey(n)) && !FinIsMasterGroup(n))) {
+                    if (pastDoc || (!inOrder.count(LowerKey(doc.name())) && FinLoadsAfterDoc(n, afterDoc, InMastersGroup()))) {
                         if (isMaster(n)) add(n);
                         continue;
                     }
@@ -217,7 +226,7 @@
         for (const std::string& n : order) {
             if (after) later.push_back(n);
             else if (LowerKey(n) == LowerKey(doc.name())) after = true;
-            else if (afterDoc.count(LowerKey(n)) && !FinIsMasterGroup(n)) later.push_back(n);
+            else if (!inOrder.count(LowerKey(doc.name())) && FinLoadsAfterDoc(n, afterDoc, InMastersGroup())) later.push_back(n);
         }
         return later;
     }
@@ -265,24 +274,18 @@
         return m;
     }
 
+    // The refusal for a navmesh whose disconnected parts the Creation Kit would split (every edge consistent): skqeedit does not do that split.
+    static std::string CleanPartsSentence(const std::string& nav, size_t parts) {
+        return "navmesh " + nav + " has " + std::to_string(parts) + " disconnected parts whose edges are all consistent; the Creation Kit would split it into separate navmeshes with new FormIDs on its next save; skqeedit does not do that split.";
+    }
+
     bool OpFinalizeNavmesh(const Value& op) {
         NodePtr keepAlive = doc.rootPtr();
         using namespace navfin;
-        // split-only: the navmesh split-disconnected-parts names: the cell is its own, and nothing but the split is done.
-        const std::string splitOnly = StrOr(op, "split-only", "");
-        std::string cellText = StrOr(op, "cell", "");
-        if (cellText.empty() && splitOnly.empty()) return Fail("bad_op", "finalize-navmesh needs cell: the CELL as Owner.esm:XXXXXX");
-        std::string cellKey = NormalKey(cellText);
-        if (cellKey.empty() && splitOnly.empty()) return Fail("bad_op", "cell: expected Owner.esm:XXXXXX, got " + cellText);
-        const std::string splitParts = StrOr(op, "split-disconnected-parts", "no");
-        if (splitParts != "no" && splitParts != "yes" && splitParts != "ask") return Fail("bad_op", "split-disconnected-parts is no, yes or ask");
-        const std::string splitIdMode = StrOr(op, "split-formids", "next");
-        if (splitIdMode != "next" && splitIdMode != "ck") return Fail("bad_op", "split-formids is next (the plugin's next object ID, then one more for each) or ck (the next object ID + 0x5100, as the Creation Kit gives them)");
-        // split-neighbours: what happens to the navmeshes of the load order the plugin does not hold when a portal of theirs points at a triangle that moved or
-        // got another index. keep (the default of the op split-disconnected-parts: a plain save of the Creation Kit writes only the navmeshes the plugin has) leaves
-        // them as they are and reports the stale portals; write overrides them in the plugin and removes the portals (what finalize-navmesh does).
-        const std::string splitNeighbours = StrOr(op, "split-neighbours", splitOnly.empty() ? "write" : "keep");
-        if (splitNeighbours != "keep" && splitNeighbours != "write") return Fail("bad_op", "split-neighbours is keep (leave the navmeshes the plugin does not hold) or write (override them and remove the stale portals)");
+        const std::string cellText = StrOr(op, "cell", "");
+        if (cellText.empty()) return Fail("bad_op", "finalize-navmesh needs cell: the CELL as Owner.esm:XXXXXX");
+        const std::string cellKey = NormalKey(cellText);
+        if (cellKey.empty()) return Fail("bad_op", "cell: expected Owner.esm:XXXXXX, got " + cellText);
         std::string splitMode = StrOr(op, "split-tjunctions", "");
         if (splitMode.empty()) splitMode = StrOr(op, "splitTjunctions", "ask");
         if (splitMode != "ask" && splitMode != "yes" && splitMode != "no") return Fail("bad_op", "split-tjunctions is ask, yes or no");
@@ -329,17 +332,6 @@
             if (!ids.proper.count(low)) ids.proper[low] = m;
         }
         View view = BuildView(scans);
-        std::string splitOnlyKey;
-        if (!splitOnly.empty()) {
-            splitOnlyKey = NormalKey(splitOnly);
-            if (splitOnlyKey.empty()) return Fail("bad_op", "form: expected Owner.esm:XXXXXX, got " + splitOnly);
-            auto nv = view.navs.find(splitOnlyKey);
-            if (nv == view.navs.end() || view.Nav(nv->second).deleted || !view.Nav(nv->second).hasNvnm)
-                return Fail("not_found", splitOnly + " is not a navmesh of this load order (the masters, the plugins before " + doc.name() + ", and " + doc.name() + ")");
-            cellKey = view.Nav(nv->second).cellKey;
-            cellText = cellKey;
-        }
-
         auto cellIt = view.cells.find(cellKey);
         if (cellIt == view.cells.end() || view.Cell(cellIt->second).deleted)
             return Fail("not_found", cellText + " is not a cell of this load order (the masters, the plugins before " + doc.name() + ", and " + doc.name() + ")");
@@ -523,17 +515,28 @@
             const bool inCell = std::find(cellInfo.navs.begin(), cellInfo.navs.end(), kv.first) != cellInfo.navs.end();
             if (!own || inCell || fo.emptyNavs == 1) world.deletable.insert(kv.first);
         }
-        Outcome out;
-        if (splitOnlyKey.empty()) {
-            out = FinalizeCell(world, cellH, fo);
-        } else {
-            // Only the split: no strip, no portals, no grids. The cell's navmeshes are in play; the one named is looked at.
-            const Handle target = ids.Of(splitOnlyKey);
-            if (std::find(cellInfo.navs.begin(), cellInfo.navs.end(), target) == cellInfo.navs.end()) return Fail("not_found", splitOnly + " is not one of the live navmeshes of its cell");
-            for (Handle h : cellInfo.navs) out.cellNavs.insert(h);
-            PartsReport pr;
-            if (MakePartsReport(target, world.navs.at(target), &pr)) out.parts.push_back(std::move(pr));
+        Outcome out = FinalizeCell(world, cellH, fo);
+        // --- disconnected parts the Creation Kit would split ------------------------------------------------------------
+        // A navmesh with several disconnected parts and every edge consistent (the gate, PartsReport::gate) is split into separate navmeshes with new
+        // FormIDs by the Creation Kit at its next save. skqeedit does not do that split: a run that writes such a navmesh (one it changes, or one the
+        // plugin already holds) is refused, the plugin untouched. A navmesh whose gate is blocked by an inconsistent edge is written as it is.
+        {
+            std::string said;
+            size_t count = 0;
+            for (const PartsReport& pr : out.parts) {
+                if (!pr.gate.wouldSplit) continue;
+                auto vn = view.navs.find(ids.text[pr.nav]);
+                const bool held = vn != view.navs.end() && vn->second.file == selfScan.get();
+                if (!held && !out.changed.count(pr.nav)) continue;
+                said += (said.empty() ? "" : " ") + CleanPartsSentence(ids.Proper(pr.nav), pr.pieces.size());
+                ++count;
+            }
+            if (count) {
+                Fail("clean_disconnected_parts", said + " Nothing was written");
+                return false;
+            }
         }
+
         {
             std::set<Handle> said;
             for (Handle h : out.emptyElsewhere) {
@@ -582,200 +585,6 @@
         for (const SplitPoint& sp : out.splits) Warn(std::string(1, sp.side) + " border: " + navName(sp.nav) + " triangle " + std::to_string(sp.tri) + " edge " + std::to_string(sp.edge) + " " + (fo.split == 0 ? "has" : "split at") + " " +
                                                       std::to_string(sp.points.size()) + " point(s) where a neighbour's vertex lies along it" + (fo.split == 0 ? " (not split: split-tjunctions no)" : ""));
 
-        // --- splitting the disconnected parts ---------------------------------------------------------------------------
-        // What the Creation Kit does when it saves a navmesh with several disconnected parts, behind split-disconnected-parts (and as the op
-        // of that name): the part that holds triangle 0 stays, every other part becomes a new navmesh of the same cell (the order of its lowest
-        // triangle), the neighbours' portals into the triangles that moved are removed, the door links move with their triangles. Only a navmesh
-        // whose every edge is consistent (the gate: PartsReport::gate) is split. The new navmeshes are made at write time; here the outcome is
-        // changed so the rest of the run (info entries, doors, the report) sees them.
-        struct SplitDone {
-            Handle nav = 0;
-            PartsReport report;
-            std::vector<navprims::SplitPart> parts;
-            std::vector<Handle> newNavs;
-            std::vector<uint32_t> newIds;  // object ids (24 bits)
-            struct PortalsOut {
-                Handle nav = 0;
-                size_t removed = 0, renumbered = 0;
-            };
-            std::vector<PortalsOut> portalsRemoved;  // in navmeshes the plugin holds (or writes: split-neighbours write)
-            std::vector<PortalsOut> portalsLeft;     // stale portals left in navmeshes the plugin does not hold (split-neighbours keep)
-            std::vector<DoorWanted> doorsMoved;
-            std::vector<std::string> doorsStale;     // doors whose link stays in the navmesh that stays and whose XNDP names another place (not touched by the op split-disconnected-parts)
-            Handle cell = 0;
-        };
-        std::vector<SplitDone> splitDone;
-        std::vector<std::string> splitBlocked;
-        std::set<Handle> splitNew;
-        const bool splitWanted = splitParts != "no" || !splitOnlyKey.empty();
-        if (splitWanted && !out.parts.empty()) {
-            std::vector<size_t> cand;
-            for (size_t i = 0; i < out.parts.size(); ++i) {
-                if (out.parts[i].gate.wouldSplit) {
-                    cand.push_back(i);
-                    continue;
-                }
-                std::string why;
-                for (const SplitBlocker& b : out.parts[i].gate.first) {
-                    if (why.size() > 160) break;
-                    why += (why.empty() ? "" : "; ") + std::string(b.kind) + " at triangle " + std::to_string(b.tri) + " edge " + std::to_string(b.edge);
-                }
-                splitBlocked.push_back(navName(out.parts[i].nav) + " (" + why + ")");
-            }
-            if (cand.empty() && !splitOnlyKey.empty())
-                return Fail("split_blocked", splitOnly + " has " + std::to_string(out.parts[0].pieces.size()) + " disconnected parts, and the Creation Kit splits a navmesh only when every edge of it is consistent: " + splitBlocked[0] +
-                                                 ". Repair those edges (see the blocking edges of the report of finalize-navmesh) and split again. Nothing was written");
-            if (!cand.empty() && splitParts == "ask" && splitOnlyKey.empty() && !plan && !confirmed_.count("split_disconnected_parts")) {
-                std::string list;
-                for (size_t i : cand) list += (list.empty() ? "" : ", ") + navName(out.parts[i].nav) + " (" + std::to_string(out.parts[i].pieces.size()) + " parts)";
-                Fail("split_disconnected_parts", std::to_string(cand.size()) + " navmesh(es) of " + ids.Proper(cellH) + " have more than one disconnected part and the Creation Kit would split them into new navmeshes when it saves: " + list +
-                                                    ". The part with triangle 0 stays, every other part becomes a new navmesh of the same cell; the neighbours' portals into the moved triangles are removed (confirm split_disconnected_parts, or split-disconnected-parts yes, to do the same; "
-                                                    "split-disconnected-parts no leaves them as they are). Nothing was written");
-                res.confirm = "split_disconnected_parts";
-                return false;
-            }
-            size_t newTotal = 0;
-            for (size_t i : cand) newTotal += out.parts[i].pieces.size() - 1;
-            std::vector<uint32_t> newIds;
-            for (size_t k = 0; k < newTotal; ++k) {
-                Value q = Value::Map();
-                // The jump of 0x5100 is made once for the plugin in this run: a second split (another op, another finalize) goes on from where the first stopped.
-                if (splitIdMode == "ck" && k == 0 && !e.splitCkJumped_) q.Set("objectId", Value::Int((NextObjectId() & 0xFFFFFF) + 0x5100));
-                else if (k > 0) q.Set("objectId", Value::Int(newIds.back() + 1));
-                uint32_t id = 0;
-                std::optional<uint32_t> nn;
-                if (!AllocateId(q, &id, &nn)) return false;
-                newIds.push_back(id);
-            }
-            if (splitIdMode == "ck" && newTotal > 0 && !plan) e.splitCkJumped_ = true;
-            size_t nextId = 0;
-            // Which cell a navmesh is in (the cells in play).
-            auto cellOf = [&](Handle h) -> Handle {
-                for (const auto& kv : world.cells)
-                    if (std::find(kv.second.navs.begin(), kv.second.navs.end(), h) != kv.second.navs.end()) return kv.first;
-                return 0;
-            };
-            for (size_t i : cand) {
-                SplitDone sd;
-                sd.nav = out.parts[i].nav;
-                sd.report = out.parts[i];
-                const Nav& src = out.navs.count(sd.nav) ? out.navs.at(sd.nav) : world.navs.at(sd.nav);
-                std::string why;
-                if (!navprims::SplitParts(src, sd.report, &sd.parts, &why)) return Fail("internal", navName(sd.nav) + ": " + why);
-                sd.cell = cellOf(sd.nav);
-                if (!sd.cell) return Fail("internal", navName(sd.nav) + " is in no cell in play");
-                for (size_t k = 1; k < sd.parts.size(); ++k) {
-                    const uint32_t id = newIds[nextId++];
-                    sd.newIds.push_back(id);
-                    sd.newNavs.push_back(ids.Of(FormKey(SelfIndex() << 24 | id)));
-                }
-                splitDone.push_back(std::move(sd));
-            }
-            for (SplitDone& sd : splitDone) {
-                const Handle h = sd.nav;
-                out.navs[h] = sd.parts[0].nav;
-                out.changed.insert(h);
-                out.infoRebuild.insert(h);
-                for (size_t k = 1; k < sd.parts.size(); ++k) {
-                    const Handle nh = sd.newNavs[k - 1];
-                    out.navs[nh] = sd.parts[k].nav;
-                    out.changed.insert(nh);
-                    out.infoRebuild.insert(nh);
-                    if (out.cellNavs.count(h)) out.cellNavs.insert(nh);
-                    world.navs[nh] = Nav();
-                    world.cells.at(sd.cell).navs.push_back(nh);
-                    splitNew.insert(nh);
-                    // The scan of this plugin and the view learn the new navmesh (its cell is the original's).
-                    ScanNav sn;
-                    sn.key = ids.text[nh];
-                    sn.cellKey = view.Nav(view.navs.at(ids.text[h])).cellKey;
-                    sn.hasNvnm = true;
-                    sn.stored = SelfIndex() << 24 | sd.newIds[k - 1];
-                    sn.order = static_cast<uint32_t>(selfScan->navs.size());
-                    selfScan->navs.push_back(sn);
-                    View::NavW w;
-                    w.file = selfScan.get();
-                    w.idx = selfScan->navs.size() - 1;
-                    w.firstFile = scans.size() - 1;
-                    w.firstOrder = sn.order;
-                    view.navs[sn.key] = w;
-                    view.navsOfCell[sn.cellKey].push_back(sn.key);
-                }
-            }
-            // Every split is in out.navs before any neighbour is fixed: the fixes of the navmeshes split in this run are cumulative (a navmesh that is itself
-            // split, or one of its new parts, keeps the portals removed for the splits of the others).
-            for (SplitDone& sd : splitDone) {
-                const Handle h = sd.nav;
-                // Neighbours' portals into the triangles that moved, and into the ones that stay under another index, are removed (none is retargeted: the
-                // Creation Kit removes them, and the triangles' own links the other way stay one-way). A navmesh the plugin does not hold is left as it is
-                // with split-neighbours keep (the plain save of the Creation Kit does not write it): the stale portals are reported.
-                std::vector<Handle> others;
-                for (const auto& kv : world.navs)
-                    if (kv.first != h && std::find(sd.newNavs.begin(), sd.newNavs.end(), kv.first) == sd.newNavs.end()) others.push_back(kv.first);
-                for (Handle o : others) {
-                    auto vo = view.navs.find(ids.text[o]);
-                    bool held = (vo != view.navs.end() && vo->second.file == selfScan.get()) || splitNew.count(o) > 0;
-                    for (const SplitDone& other : splitDone) held = held || other.nav == o;  // written anyway: split in this run
-                    Nav cur = out.navs.count(o) ? out.navs.at(o) : world.navs.at(o);
-                    const navprims::PortalFix fx = navprims::FixPortalsAfterSplit(&cur, h, sd.parts[0].triMap);
-                    if (!fx.removed) continue;
-                    if (!held && splitNeighbours == "keep") {
-                        sd.portalsLeft.push_back({o, fx.removed, fx.renumbered});
-                        continue;
-                    }
-                    out.navs[o] = std::move(cur);
-                    out.changed.insert(o);
-                    out.infoRebuild.insert(o);
-                    sd.portalsRemoved.push_back({o, fx.removed, fx.renumbered});
-                }
-                // The doors whose link moved name the new place in their XNDP. The ones whose link stays in the navmesh that stays: finalize-navmesh writes them
-                // (it makes every XNDP match); the op split-disconnected-parts leaves them as they are, as the Creation Kit does, and says which are stale.
-                for (size_t k = 0; k < sd.parts.size(); ++k) {
-                    const Handle at = k == 0 ? h : sd.newNavs[k - 1];
-                    for (const DLink& d : sd.parts[k].nav.doors) {
-                        if (!d.door) continue;
-                        DoorWanted dw;
-                        dw.door = d.door, dw.has = true, dw.nav = at, dw.tri = d.tri, dw.zeroPad = k == 0;
-                        if (k == 0 && !splitOnlyKey.empty()) {
-                            auto vr = view.refs.find(ids.text[d.door]);
-                            if (vr != view.refs.end()) {
-                                const ScanDoor& base = view.Door(vr->second);
-                                if (base.hasXndp && ids.Of(base.xndpKey) == at && base.xndpTri == d.tri) {
-                                    // Names the place already: the Creation Kit writes the door again, its unused bytes zeroed.
-                                    dw.zeroPad = true;
-                                    bool done = false;
-                                    for (DoorWanted& x : out.doors)
-                                        if (x.door == d.door) x = dw, done = true;
-                                    if (!done) out.doors.push_back(dw);
-                                } else
-                                    sd.doorsStale.push_back(navName(d.door) + ": XNDP " + (base.hasXndp ? navName(ids.Of(base.xndpKey)) + " triangle " + std::to_string(base.xndpTri) : std::string("none")) + ", its link is at " + navName(at) + " triangle " + std::to_string(d.tri));
-                            }
-                            continue;
-                        }
-                        bool done = false;
-                        for (DoorWanted& x : out.doors)
-                            if (x.door == d.door) x = dw, done = true;
-                        if (!done) out.doors.push_back(dw);
-                        if (k > 0) sd.doorsMoved.push_back(dw);
-                    }
-                }
-            }
-            {
-                size_t stale = 0;
-                std::set<Handle> navsStale;
-                for (const SplitDone& sd : splitDone)
-                    for (const auto& r : sd.portalsLeft) stale += r.removed, navsStale.insert(r.nav);
-                if (stale) Warn(std::to_string(stale) + " portal(s) of " + std::to_string(navsStale.size()) + " navmesh(es) that " + doc.name() + " does not hold point at triangles that moved or have another index now: left as they are, as a plain save of the Creation Kit leaves them (split-neighbours write overrides those navmeshes and removes the portals; see neighbours_stale_portals_left)");
-                size_t sdoors = 0;
-                for (const SplitDone& sd : splitDone) sdoors += sd.doorsStale.size();
-                if (sdoors) Warn(std::to_string(sdoors) + " door(s) whose link stays in the navmesh that stays have an XNDP that names another place: left as they are, as the Creation Kit does (finalize-navmesh makes them match; see doors_xndp_left)");
-            }
-        }
-        if (!splitOnlyKey.empty() && out.parts.empty()) {
-            res.report = "{\"navmesh\":" + JsonText(splitOnly) + ",\"disconnected_parts\":1,\"note\":\"the navmesh has one disconnected part: nothing to split\"}";
-            Warn(splitOnly + " has one disconnected part: nothing was done");
-            return true;
-        }
 
         // --- what to write -------------------------------------------------------------------------------------------
         NviContext nctx;
@@ -835,6 +644,7 @@
         std::set<Handle> naviSeen;
         std::vector<std::string> boundsCells;
         std::vector<Handle> boundsNotRecomputed;
+        std::vector<Handle> boxOnlyUsed;  // the navmeshes whose island section took the box-only path (finIslandKeys_ and overlapping navmeshes)
         {
             std::set<Handle> s8(out.infoRebuild.begin(), out.infoRebuild.end());
             std::set<Handle> cellsForBounds = {cellH};
@@ -913,6 +723,7 @@
                     } else if (boxOnly.count(h)) {
                         e2.hasIsland = true;
                         e2.island = boxOnly.at(h);
+                        if (std::find(boxOnlyUsed.begin(), boxOnlyUsed.end(), h) == boxOnlyUsed.end()) boxOnlyUsed.push_back(h);
                         e2.flags |= 0x20u;
                     } else if (have) {
                         // The navmeshes of the cell overlap: the outline is not computed. What the info held stays
@@ -937,8 +748,7 @@
             };
             std::vector<Handle> order;
             for (Handle ch : cellsForBounds)
-                if (splitOnlyKey.empty())
-                    for (Handle h : world.cells.at(ch).navs) order.push_back(h);
+                for (Handle h : world.cells.at(ch).navs) order.push_back(h);
             for (Handle h : s8)
                 if (std::find(order.begin(), order.end(), h) == order.end()) order.push_back(h);
             for (Handle h : order) {
@@ -1012,7 +822,7 @@
             }
             const ScanDoor& base = view.Door(it->second);
             const bool same = base.hasXndp == dw.has && (!dw.has || (ids.Of(base.xndpKey) == dw.nav && base.xndpTri == dw.tri));
-            if (!same || (dw.zeroPad && base.xndpPadSet)) doorWrites.push_back({dw.door, dw, &base});
+            if (!same) doorWrites.push_back({dw.door, dw, &base});
         }
 
         // --- the report ----------------------------------------------------------------------------------------------
@@ -1143,13 +953,9 @@
             }
             rep.Set("splits", std::move(sp));
             Value isl = Value::List();
-            // What the Creation Kit makes of each navmesh with several disconnected parts when it saves (it does so at every save of a plugin that
-            // holds the navmesh, finalize or not): the disconnected part with triangle 0 stays; each other disconnected part becomes a new navmesh, in the
-            // order of its lowest triangle, with its triangles in the order of a depth-first walk over their neighbour slots and the
-            // vertices they use renumbered in order of first use (the navmesh that stays loses the vertices no triangle uses). The new navmeshes' object ids are the plugin's next object id (HEDR) plus 0x5100, then +1 each (0x5100 is the
-            // Creation Kit's jump over the base masters it loads: it depends on the loaded masters); the neighbours' portals into the
-            // moved triangles are removed, not moved. Nothing of this is done here.
-            uint32_t newCount = 0;
+            // The disconnected parts of the navmeshes written (analysis only: a navmesh whose parts the Creation Kit would split is refused before this, see the check
+            // above; skqeedit does not split). What each part holds: the part with triangle 0, and the others in the order of their lowest triangle.
+            uint32_t newCount = 0;  // what the Creation Kit would number the parts it splits off (reported for the analysis only)
             auto idList = [](const std::vector<uint32_t>& v) {
                 Value l = Value::List();
                 for (uint32_t i : v) l.Items().push_back(Value::Int(i));
@@ -1177,7 +983,7 @@
                         be.Items().push_back(std::move(x));
                     }
                     m.Set("blocking_edges", std::move(be));
-                    m.Set("note", Value::Str("the Creation Kit writes this navmesh back as it is, disconnected parts kept, while any of these edges stays; repairing them turns the split on"));
+                    m.Set("note", Value::Str("the Creation Kit writes this navmesh back as it is, disconnected parts kept, while any of these edges stays; skqeedit never splits"));
                 }
                 Value stay = Value::Map();
                 stay.Set("triangles", idList(ir.pieces[0]));
@@ -1188,11 +994,7 @@
                     Value x = Value::Map();
                     x.Set("triangles", idList(ir.pieces[k]));
                     x.Set("vertices", idList(ir.vertices[k]));
-                    const SplitDone* sdone = nullptr;
-                    for (const SplitDone& sd : splitDone)
-                        if (sd.nav == ir.nav) sdone = &sd;
-                    if (sdone) x.Set("new_object_id", Value::Str(ids.Proper(sdone->newNavs[k - 1])));
-                    else x.Set("new_object_id", Value::Str("HEDR next object id + 0x5100 + " + std::to_string(newCount++)));
+                    x.Set("new_object_id", Value::Str("HEDR next object id + 0x5100 + " + std::to_string(newCount++)));
                     nn.Items().push_back(std::move(x));
                 }
                 m.Set("new_navmeshes", std::move(nn));
@@ -1203,75 +1005,9 @@
                 un.Items().push_back(Value::Str("triangles joined only by a neighbour slot, with no shared vertex pair, count as separate disconnected parts: not observed"));
                 un.Items().push_back(Value::Str("the disconnected part split and a clockwise triangle's turning over are not observed together: the vertex order of a new navmesh holding one is not known"));
                 un.Items().push_back(Value::Str("which of two single-triangle parts that coincide gets the lower FormID is not settled: one observed case numbers them the other way round from the rule here (lowest triangle first)"));
-                un.Items().push_back(Value::Str("whether a master's navmesh with a portal into a moved triangle is written by the Creation Kit (split-neighbours write) or left stale (keep) is an open point: a plain save leaves it"));
                 rep.Set("disconnected_parts_unverified", std::move(un));
             }
             rep.Set("disconnected_parts", std::move(isl));
-            {
-                // What was split (or would be, in a plan): the new navmeshes, the portals taken out of the neighbours, the doors that moved.
-                Value sp = Value::Map();
-                sp.Set("mode", Value::Str(splitOnlyKey.empty() ? splitParts : std::string("split-disconnected-parts")));
-                sp.Set("formids", Value::Str(splitIdMode));
-                sp.Set("neighbours", Value::Str(splitNeighbours));
-                Value done = Value::List();
-                for (const SplitDone& sd : splitDone) {
-                    Value m = Value::Map();
-                    m.Set("navmesh", Value::Str(navName(sd.nav)));
-                    Value st = Value::Map();
-                    st.Set("triangles", Value::Int(static_cast<int64_t>(sd.parts[0].nav.tris.size())));
-                    st.Set("vertices", Value::Int(static_cast<int64_t>(sd.parts[0].nav.verts.size())));
-                    st.Set("edge_links", Value::Int(static_cast<int64_t>(sd.parts[0].nav.links.size())));
-                    st.Set("door_links", Value::Int(static_cast<int64_t>(sd.parts[0].nav.doors.size())));
-                    m.Set("stays", std::move(st));
-                    Value nn = Value::List();
-                    for (size_t k = 1; k < sd.parts.size(); ++k) {
-                        Value x = Value::Map();
-                        x.Set("navmesh", Value::Str(navName(sd.newNavs[k - 1])));
-                        x.Set("triangles", Value::Int(static_cast<int64_t>(sd.parts[k].nav.tris.size())));
-                        x.Set("vertices", Value::Int(static_cast<int64_t>(sd.parts[k].nav.verts.size())));
-                        x.Set("edge_links", Value::Int(static_cast<int64_t>(sd.parts[k].nav.links.size())));
-                        x.Set("door_links", Value::Int(static_cast<int64_t>(sd.parts[k].nav.doors.size())));
-                        nn.Items().push_back(std::move(x));
-                    }
-                    m.Set("new_navmeshes", std::move(nn));
-                    Value pr = Value::List();
-                    for (const auto& r : sd.portalsRemoved) {
-                        Value x = Value::Map();
-                        x.Set("navmesh", Value::Str(navName(r.nav)));
-                        x.Set("portals_removed", Value::Int(static_cast<int64_t>(r.removed)));
-                        x.Set("of_which_into_renumbered_triangles", Value::Int(static_cast<int64_t>(r.renumbered)));
-                        pr.Items().push_back(std::move(x));
-                    }
-                    m.Set("neighbours", std::move(pr));
-                    Value pl = Value::List();
-                    for (const auto& r : sd.portalsLeft) {
-                        Value x = Value::Map();
-                        x.Set("navmesh", Value::Str(navName(r.nav)));
-                        x.Set("stale_portals", Value::Int(static_cast<int64_t>(r.removed)));
-                        x.Set("of_which_into_renumbered_triangles", Value::Int(static_cast<int64_t>(r.renumbered)));
-                        pl.Items().push_back(std::move(x));
-                    }
-                    m.Set("neighbours_stale_portals_left", std::move(pl));
-                    Value ds = Value::List();
-                    for (const std::string& t : sd.doorsStale) ds.Items().push_back(Value::Str(t));
-                    m.Set("doors_xndp_left", std::move(ds));
-                    Value dm = Value::List();
-                    for (const DoorWanted& d : sd.doorsMoved) {
-                        Value x = Value::Map();
-                        x.Set("door", Value::Str(navName(d.door)));
-                        x.Set("navmesh", Value::Str(navName(d.nav)));
-                        x.Set("triangle", Value::Int(d.tri));
-                        dm.Items().push_back(std::move(x));
-                    }
-                    m.Set("doors_moved", std::move(dm));
-                    done.Items().push_back(std::move(m));
-                }
-                sp.Set("split", std::move(done));
-                Value bl = Value::List();
-                for (const std::string& b : splitBlocked) bl.Items().push_back(Value::Str(b));
-                sp.Set("not_split_gate", std::move(bl));
-                rep.Set("split_disconnected_parts", std::move(sp));
-            }
             Value cw = Value::List();
             for (const auto& [h, ti] : out.clockwise) {
                 Value m = Value::Map();
@@ -1323,6 +1059,12 @@
             Value bn = Value::List();
             for (Handle h : boundsNotRecomputed) bn.Items().push_back(Value::Str(navName(h)));
             ni.Set("bounds_not_recomputed", std::move(bn));
+            Value bo = Value::List();
+            for (Handle h : boxOnlyUsed) {
+                bo.Items().push_back(Value::Str(navName(h)));
+                finBoxOnlyDone_.push_back(navName(h));
+            }
+            ni.Set("island_box_only", std::move(bo));
             ni.Set("bounds_cells", std::move(bc));
             ni.Set("nvpp", Value::Str(view.lastNavi ? "copied from " + view.lastNavi->name + " (not recomputed)" : std::string("no NAVI in the load order")));
             rep.Set("navi", std::move(ni));
@@ -1331,16 +1073,7 @@
         res.counts["doors_changed"] = doorWrites.size();
         res.counts["navi_entries"] = naviWrites.size();
         res.counts["splits"] = out.splits.size();
-        if (!out.parts.empty() && splitDone.empty()) Warn(std::to_string(out.parts.size()) + " navmesh(es) have more than one disconnected part: the Creation Kit splits them into new navmeshes when it saves, but only a navmesh with no inconsistent edge (see disconnected_parts: ck_would_split, blocking_edges); " +
-                                                          (splitWanted ? "none of them could be split" : "nothing is split here (split-disconnected-parts yes does it)"));
-        if (!splitDone.empty()) {
-            size_t made = 0;
-            for (const SplitDone& sd : splitDone) made += sd.newNavs.size();
-            res.counts["navmeshes_split"] = splitDone.size();
-            res.counts["navmeshes_made"] = made;
-            Warn(std::to_string(splitDone.size()) + " navmesh(es) split into " + std::to_string(splitDone.size() + made) + (plan ? " (plan: nothing written)" : "") + ": the part with triangle 0 stays, the others are new navmeshes; the neighbours' portals into the triangles that moved were removed");
-        }
-        for (const std::string& b : splitBlocked) Warn(b + " has several disconnected parts and an inconsistent edge: the Creation Kit does not split it, nor does this");
+        if (!out.parts.empty()) Warn(std::to_string(out.parts.size()) + " navmesh(es) have more than one disconnected part (see disconnected_parts: ck_would_split, blocking_edges); none that is written here would be split by the Creation Kit (an inconsistent edge stops it), and nothing is split here");
         for (Handle d : out.markerOnNoNav) Warn("the teleport marker of door " + navName(d) + " is not on a navmesh of " + ids.Proper(cellH) + ": it gets no door link (its XNDP goes only when a door link in the cell's navmeshes named the door)");
         for (const std::string& note : out.notes) Warn(note);
         if (!out.clockwise.empty()) {
@@ -1430,64 +1163,11 @@
             *path = (*f)[0];
             return true;
         };
-        // 1. The overrides (a navmesh the split makes comes after the one it is made from).
+        // 1. The overrides.
         for (Handle h : out.changed) {
-            if (gone.count(h) || splitNew.count(h)) continue;
+            if (gone.count(h)) continue;
             Path p;
             if (!ensure(h, "NAVM", &p)) return false;
-        }
-        // 1b. The new navmeshes of a split: records of the same cell, with the header of the navmesh they come from (the geometry is written below).
-        for (const SplitDone& sd : splitDone) {
-            uint32_t os = 0;
-            if (!ResolveForm(ids.Proper(sd.nav), &os, true) || !doc.Find(os)) return Fail("internal", ids.Proper(sd.nav) + " is not in " + doc.name());
-            const Path op0 = (*doc.Find(os))[0];
-            OwnedBody ob;
-            if (!LoadBody(*doc.At(op0), &ob)) return false;
-            const size_t osub = FindSub(ob, "NVNM");
-            if (osub == SIZE_MAX || ob.subs[osub].size < 16) return Fail("internal", ids.Proper(sd.nav) + " has no NVNM header to copy");
-            uint8_t header[16];
-            std::memcpy(header, ob.subs[osub].data, 16);
-            const uint32_t origFlags = doc.At(op0)->flags();
-            uint32_t cs = 0;
-            if (!ResolveForm(ids.Proper(sd.cell), &cs, true)) return Fail("internal", ids.Proper(sd.cell) + " cannot be named in " + doc.name());
-            if (!doc.Find(cs)) {
-                auto vc = view.cells.find(ids.text[sd.cell]);
-                if (vc == view.cells.end()) return Fail("internal", ids.Proper(sd.cell) + " is in no plugin read");
-                Value cop = Value::Map();
-                cop.Set("op", Value::Str("copy-as-override"));
-                cop.Set("from", Value::Str(std::filesystem::path(e.dataDir_ + L"\\" + WidenUtf8(vc->second.file->name)).u8string()));
-                cop.Set("form", Value::Str(ids.Proper(sd.cell)));
-                if (!OpCopy(cop)) return false;
-            }
-            for (size_t k = 1; k < sd.parts.size(); ++k) {
-                Bytes nvnm;
-                std::string why;
-                if (!SerializeNvnm(Nav(), header, storedFn, &nvnm, &why)) return Fail("internal", why);
-                std::string hex;
-                const char* const digits = "0123456789ABCDEF";
-                for (uint8_t c : nvnm) hex += digits[c >> 4], hex += digits[c & 15];
-                Value sub = Value::Map();
-                sub.Set("sig", Value::Str("NVNM"));
-                sub.Set("raw", Value::Str(hex));
-                Value subs = Value::List();
-                subs.Items().push_back(std::move(sub));
-                Value add = Value::Map();
-                add.Set("op", Value::Str("add-record"));
-                add.Set("type", Value::Str("NAVM"));
-                add.Set("parent", Value::Str(FormKey(cs)));
-                add.Set("subs", std::move(subs));
-                add.Set("objectId", Value::Int(sd.newIds[k - 1]));
-                if (!OpAddRecord(add)) return false;
-                uint32_t ns = 0;
-                if (!ResolveForm(res.newForm, &ns, true) || !doc.Find(ns)) return Fail("internal", res.newForm + " was added but cannot be found");
-                if (origFlags & kFlagCompressed) {
-                    const Path np = (*doc.Find(ns))[0];
-                    auto c = std::make_shared<Node>(*doc.At(np));
-                    SetU32(c.get(), 8, c->flags() | kFlagCompressed);
-                    PutRecord(np, c);
-                }
-                Changed(res.newForm, "finalize-navmesh", "NAVM", "", "new: disconnected part " + std::to_string(k) + " of " + navName(sd.nav));
-            }
         }
         for (const DoorWrite& d : doorWrites) {
             Path p;

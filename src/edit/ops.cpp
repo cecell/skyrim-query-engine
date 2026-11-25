@@ -10049,7 +10049,6 @@ struct Editor::Impl {
         if (name == "trim-navi") return OpTrimNavi(op);
         if (name == "remove-navi") return OpRemoveNavi(op);
         if (name == "move-record") return OpMoveRecord(op);
-        if (name == "split-disconnected-parts") return OpSplitDisconnectedParts(op);
         if (name == "undelete-refs") return OpClean(op, true, false);
         if (name == "clean-itm") return OpClean(op, false, true);
         if (name == "clean") return OpClean(op, true, true);
@@ -11647,8 +11646,9 @@ const char* OpHelp() {
       Every master the plugin does not need is removed and the indexes above it
       move down; masters named in keep stay. A master is needed when a FormID
       points at it, when the plugin overrides a record that master also holds a
-      copy of and the plugin's copy differs from it (the plugin patches for that
-      master; a copy identical to the master's adds nothing), or when a navmesh
+      copy of and the plugin's copy differs from it (the plugin carries that
+      master's changes and has to load after it, whether or not that master's copy was the one winning before the
+      plugin: a patch between two mods that only touches vanilla records keeps both; a copy identical to the master's adds nothing), or when a navmesh
       of the plugin has edge links, or its navmesh info map path steps, into a
       navmesh whose winner is that master's (triangle indexes; the winner is
       read from the load order up to the plugin with --load-order, else from the
@@ -11812,8 +11812,7 @@ const char* OpHelp() {
       filter and touches count, a superset), the doors whose teleport marker lies in the cell get a door link on the
       triangle under it and an XNDP, a changed navmesh gets the save-time rules (its cover list, its grid, door XNDP;
       clockwise triangles are listed ("clockwise":"rewind" turns over the cases the Creation Kit's output shows),
-      disconnected parts (triangles joined by shared vertex pairs) are reported with what the Creation Kit would make of them, and split off only
-      with "split-disconnected-parts":"yes" (ask refuses with the question split_disconnected_parts; "split-formids" next or ck); a navmesh with no triangles: the empty_navmesh question, "empty-navmeshes" ask by default, delete saves it as a deleted
+      disconnected parts (triangles joined by shared vertex pairs) are reported with what the Creation Kit would make of them; skqeedit never splits them: a navmesh it writes whose disconnected parts have every edge consistent (the Creation Kit would split it into separate navmeshes with new FormIDs on its next save) is refused (clean_disconnected_parts), the plugin untouched, and one with an inconsistent edge is written as it is; a navmesh with no triangles: the empty_navmesh question, "empty-navmeshes" ask by default, delete saves it as a deleted
       record and removes the links to it, as the Creation Kit does, keep leaves it; only an override the output plugin holds is
       deleted: one held by another plugin is left alone with a warning; one the output plugin made is not saved at all, as the Creation Kit
       does, and its info entry goes (in a neighbour cell only with delete; otherwise a warning)), and the navmesh info entries of the cell's and of the
@@ -11916,12 +11915,6 @@ const char* OpHelp() {
   {"op":"trim-navi","keep":[N..][,"nvpp":"drop|keep"]}   {"op":"remove-navi"}
   {"op":"move-record","form":F,"before":G | "after":G | "to":"first|last"}
       The plugin's NAVI cut to chosen info entries / removed; a record's place within its group (a cell takes its children).
-  {"op":"split-disconnected-parts","form":N[,"split-formids":"next|ck"][,"split-neighbours":"keep|write"]}
-      A navmesh with several disconnected parts is split as the Creation Kit does when it saves: the part with triangle 0 stays, each other part
-      is a new navmesh of the cell (FormIDs: the next object ID and up, or +0x5100 once per run as the Creation Kit); every triangle of the navmeshes made
-      gets flag 0x800; the neighbours' portals into moved or renumbered triangles are removed (not those of navmeshes the plugin does not hold with
-      split-neighbours keep, the default: they are listed), door links move (a staying door's XNDP is left). Only a navmesh whose every edge is consistent
-      (split_blocked). Needs --data.
 )" R"(  Conditions: set CTDA[n].type_flags changing the Use Global bit needs the
       new comparison value in the same op ("comp_value": a GLOB, or a number),
       unless it is zero (force zeroes it); set CTDA[n].run_on clears the
@@ -12154,7 +12147,6 @@ const std::vector<ConfirmKind>& ConfirmKinds() {
         {"navmesh_patch", "drop-navmesh, undelete-navmesh: make a patch for the load order (patch yes), or change the plugin that holds the navmesh (patch no)"},
         {"patch_scope", "drop-navmesh, undelete-navmesh: other plugins hold winning navmeshes or load doors in the cells around: a patch for the two plugins only (pair), or for the load order"},
         {"patch_name_numbered", "drop-navmesh, undelete-navmesh: the suggested patch name exists: add a number to it"},
-        {"split_disconnected_parts", "finalize-navmesh: navmeshes have several disconnected parts that the Creation Kit would split into new navmeshes when it saves: split them (split-disconnected-parts yes) or leave them (no)"},
         {"nvpp_route", "drop-navmesh, undelete-navmesh, delete-navmesh, finalize-navmesh (a navmesh it deletes): a road marker of the navmesh path list (NVPP) is on a navmesh that is put out of use (the marker and its paths would go), or paths through it could not be re-routed (no usable navmesh bridges them): confirm to write the rest and leave those paths as they are"},
         {"unknown_area", "an exterior reference's new position is in no cell with land (it leaves the world's known area)"},
         {"persistence_needed", "a placed reference the Creation Kit keeps persistent (it has a reason) loses its Persistent flag (force does not pass it)"},

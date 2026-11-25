@@ -437,7 +437,18 @@ void TestProcedureCellAndInterior() {
         CHECK(r.placed && r.steps == 1 && Near(r.pos.z, 0) && r.floorSource == "navmesh" && r.floorRef.empty());
         // With nothing below the start at all (the navmesh lies above the door) there is no floor (the old "150 below the door" is gone): every step says no_floor.
         r = e.Run({MakeNav(500, 500, 2000, 1500, 300, false)});
-        CHECK(!r.placed && r.trace.size() == 12 && r.trace[0].outcome == "no_floor" && r.reason == "no_step_qualified");
+        CHECK(!r.placed && r.trace.size() == 12 && r.trace[0].outcome == "no_floor" && r.reason == "no_floor_in_range" && r.detail.find("no floor within 300 units in front of the door") != std::string::npos);
+        // The range is the search's own, step x maxSteps, computed from Params (not a separate number): 10 x 5 names 50.
+        e.params.step = 10;
+        e.params.maxSteps = 5;
+        r = e.Run({MakeNav(500, 500, 2000, 1500, 300, false)});
+        CHECK(!r.placed && r.trace.size() == 5 && r.reason == "no_floor_in_range" && r.detail.find("no floor within 50 units in front of the door") != std::string::npos);
+        CHECK(nm::RangeText(e.params) == "50");
+        // A floor on one step only (a navmesh under the last step) is not "no floor": that step is judged and the others do not make the reason.
+        e.params = nm::Params();
+        e.params.stopIfFine = false;
+        r = e.Run({MakeNav(1290, 500, 2000, 1500, 0, false)});
+        CHECK(r.reason != "no_floor_in_range");
     }
     // A door whose own plane is unclear is the one case with a reason of its own: here a marker present and a navmesh
     // that registers it: nothing to do and no frame needed.
@@ -1085,6 +1096,42 @@ void TestRealInteriorDoors() {
         order.push_back(p.get());
         owned.push_back(std::move(p));
     }
+    // Further plugins after the masters, for the real-data check of one door against a bigger load order: SKQE_DM_EXTRA is either file names of the Data folder
+    // separated by ';', or '@' and the path of a list file with one plugin path per line (the five masters in it are skipped). Update.esm:002FC9 leads to a
+    // Creation Club test cell (ccEEJSSE003-Hollow.esl).
+    if (const wchar_t* ex = _wgetenv(L"SKQE_DM_EXTRA")) {
+        std::wstring all = ex;
+        std::vector<std::wstring> paths;
+        if (!all.empty() && all[0] == L'@') {
+            std::ifstream in(std::filesystem::path(all.substr(1)));
+            std::string line;
+            while (std::getline(in, line)) {
+                while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
+                if (!line.empty()) paths.push_back(std::filesystem::u8path(line).wstring());
+            }
+        } else {
+            for (size_t at = 0; at < all.size();) {
+                size_t semi = all.find(L';', at);
+                if (semi == std::wstring::npos) semi = all.size();
+                if (semi > at) paths.push_back(kFinGameData + L"\\" + all.substr(at, semi - at));
+                at = semi + 1;
+            }
+        }
+        for (const std::wstring& path : paths) {
+            const std::wstring base = std::filesystem::path(path).filename().wstring();
+            bool isMaster = false;
+            for (const wchar_t* name : {L"Skyrim.esm", L"Update.esm", L"Dawnguard.esm", L"HearthFires.esm", L"Dragonborn.esm"}) isMaster = isMaster || _wcsicmp(base.c_str(), name) == 0;
+            if (isMaster) continue;
+            std::string err;
+            auto p = Plugin::Open(path, g_catalog, &err);
+            if (!p) {
+                printf("  (extra plugin %ls: %s)\n", path.c_str(), err.c_str());
+                continue;
+            }
+            order.push_back(p.get());
+            owned.push_back(std::move(p));
+        }
+    }
     nm::CollisionProvider provider = nm::MakeNifCollisionProvider(kFinGameData, std::wstring());
     if (!provider) {
         printf("  (door marker interiors skipped: no NIF support in this build)\n");
@@ -1147,6 +1194,30 @@ void TestRealInteriorDoors() {
         } else {
             for (const nm::StepTrace& st : dp.result.trace) printf("    step %d (%.0f, %.0f) %s%s%s\n", st.step, st.x, st.y, st.outcome.c_str(), st.floorRef.empty() ? "" : " floor ", st.floorRef.c_str());
         }
+    }
+    // Update.esm:002FC9 with the cell's one navmesh dropped (Skyrim.esm:0A3DBF, so no live navmesh to stand on) and no collision floor in front of the door (the mine's pieces
+    // are one collision object each, floor and walls together; the volume Update.esm:002FCE stands in front of it): no floor within the search's range of 300 units, so the
+    // door is refused, not placed.
+    {
+        nm::Params prm;
+        prm.stopIfFine = false;
+        const nm::DoorPlacement nf = nm::PlaceForDoor(order, "Update.esm:002FC9", {"Skyrim.esm:0A3DBF"}, prm, g_dmBig, {}, provider);
+        printf("  door Update.esm:002FC9, navmesh Skyrim.esm:0A3DBF dropped: %s (%s)\n", nf.found ? (nf.result.placed ? "placed" : nf.result.reason.c_str()) : nf.why.c_str(), nf.result.detail.c_str());
+        std::map<std::string, int> outcomes;
+        for (const nm::StepTrace& st : nf.result.trace) ++outcomes[st.outcome];
+        for (const auto& [k, c] : outcomes) printf("    %s x%d\n", k.c_str(), c);
+        CHECK(nf.found && !nf.result.placed && nf.result.reason == "no_floor_in_range");
+    }
+    // The door in the Creation Club test cell (ccEEJSSE003-Hollow.esl's cell Update.esm:002F98) that Update.esm:002FC9 leads to: with that plugin in the order (SKQE_DM_EXTRA) its
+    // partner's marker lies in the test cell, in front of a collision blocker with no floor or live navmesh in range. Printed, and the reason checked when the plugin is there.
+    if (_wgetenv(L"SKQE_DM_EXTRA")) {
+        nm::Params prm;
+        prm.stopIfFine = false;
+        const nm::DoorPlacement cc = nm::PlaceForDoor(order, "Update.esm:002FCC", {}, prm, g_dmBig, {}, provider);
+        printf("  door Update.esm:002FCC (cell %s): %s%s%s\n", cc.cell.c_str(), cc.found ? (cc.result.placed ? "placed" : cc.result.reason.c_str()) : "not found: ", cc.found ? "" : cc.why.c_str(),
+               cc.result.detail.empty() ? "" : (std::string(" (") + cc.result.detail + ")").c_str());
+        for (const nm::StepTrace& st : cc.result.trace) printf("    step %d (%.0f, %.0f) %s\n", st.step, st.x, st.y, st.outcome.c_str());
+        CHECK(cc.found);
     }
     printf("  interior door markers: %d of %d placed, %d within 100 units of the vanilla marker, worst %.1f\n", placed, total, near100, worst);
     // The houses' floors are separate statics with collision: the floor is found for most of them and the marker lands within

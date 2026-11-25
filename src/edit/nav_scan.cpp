@@ -479,6 +479,15 @@ void NavWorld::CheckNavs(size_t idx, const Options& opt, std::vector<Finding>* o
                 out->push_back(std::move(f));
             }
         }
+        // Disconnected parts the Creation Kit would split at its next save (every edge consistent): the navmesh ops refuse to write such a navmesh.
+        if (opt.Want("C-NAVM-055") && nav->tris.size() >= 2) {
+            const std::vector<std::vector<uint32_t>> parts = navfin::DisconnectedParts(*nav);
+            if (parts.size() >= 2 && navfin::CheckSplitGate(*nav).wouldSplit) {
+                Finding f = fin("C-NAVM-055");
+                f.what = "this navmesh has " + std::to_string(parts.size()) + " disconnected parts whose edges are all consistent: the Creation Kit would split it into separate navmeshes with new FormIDs on its next save (skqeedit does not split; its navmesh ops refuse to write it)";
+                out->push_back(std::move(f));
+            }
+        }
         // Portals.
         const bool portals = opt.Want("C-NAVM-024") || opt.Want("C-NAVM-025") || opt.Want("C-NAVM-026") || opt.Want("C-NAVM-027") || opt.Want("C-NAVM-028");
         if (portals) {
@@ -876,7 +885,7 @@ void NavWorld::CheckPaths(size_t idx, const Options& opt, std::vector<Finding>* 
 
 std::vector<std::string> NavIntegrityRuleIds() {
     std::vector<std::string> ids;
-    for (int i = 18; i <= 54; ++i) {
+    for (int i = 18; i <= 55; ++i) {
         char b[16];
         std::snprintf(b, sizeof(b), "C-NAVM-%03d", i);
         ids.push_back(b);

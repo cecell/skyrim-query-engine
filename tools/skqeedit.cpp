@@ -2473,7 +2473,7 @@ was not asked to change as it was.
       order is the game's: the five base masters, Skyrim.ccc (beside the Data
       folder), then plugins.txt.
   skqeedit navmesh-world --plugins <list file> --csv <out.csv> [--member N | --all] [--mirrors] [--flip] [--rule ID,..]
-      The navmesh rules (C-NAVM-018 to 053) over a load order given as a list of plugin paths: the findings of the last
+      The navmesh rules (C-NAVM-018 to 055) over a load order given as a list of plugin paths: the findings of the last
       plugin, of plugin N or of every plugin, judged against the winners of the whole list.
 )");
     puts(R"(  skqeedit profile <plugin|folder>... [--list file] [--data <folder>]... [--load-order plugins.txt] [--json | --csv] [--out <folder>]
@@ -2939,7 +2939,7 @@ int wmain(int argc, wchar_t** argv) {
                               L"set-flags", L"move-ref", L"set-form-version", L"set-header", L"apply-map", L"compact-light",
                               L"renumber", L"copy-as-new", L"duplicate", L"change-formid", L"remove-override",
                               L"upgrade-le", L"refresh-header", L"regenerate", L"regenerate-locations", L"localize", L"delocalize", L"convert-text-utf8", L"undelete-refs", L"clean-itm",
-                              L"clean", L"move-sub", L"move-vertex", L"move-edge", L"snap-edge-to-cell-border", L"finalize-navmesh", L"drop-navmesh", L"undelete-navmesh", L"delete-navmesh", L"repair-nvpp", L"add-triangles", L"remove-triangles", L"flip-triangle", L"set-navmesh-geometry", L"add-navmesh", L"trim-navi", L"remove-navi", L"move-record", L"split-disconnected-parts"}) {
+                              L"clean", L"move-sub", L"move-vertex", L"move-edge", L"snap-edge-to-cell-border", L"finalize-navmesh", L"drop-navmesh", L"undelete-navmesh", L"delete-navmesh", L"repair-nvpp", L"add-triangles", L"remove-triangles", L"flip-triangle", L"set-navmesh-geometry", L"add-navmesh", L"trim-navi", L"remove-navi", L"move-record"}) {
         if (cmd == op) return CmdOneOp(cmd, args);
     }
     fprintf(stderr, "unknown command: %ls (try: skqeedit help)\n", cmd.c_str());

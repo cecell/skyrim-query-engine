@@ -179,7 +179,7 @@ struct Result {
     float rotZ = 0;           // its heading: facing away from the door
     int steps = 0;            // the step that placed it (1..maxSteps)
     bool alreadyFine = false; // the existing marker already registers on a live navmesh: nothing to do (pos is it)
-    // Not placed: why (manual_door_plane, no_step_qualified).
+    // Not placed: why (manual_door_plane, no_floor_in_range, no_step_qualified).
     std::string reason, detail;
     DoorFrame frame;
     std::string floorRef, floorSource;  // interior, when placed: the floor under the marker (empty for navmesh) and where it came from (nif, obnd, navmesh)
@@ -189,6 +189,9 @@ struct Result {
 // Whether finalize's door search (the marker's cell's navmeshes, the grid, -64 < dz <= 180) would register a triangle
 // for a marker at p. navs: the live navmeshes (not the dropped one).
 bool RegistersOnLiveNav(const std::vector<navfin::Nav>& navs, V3 p);
+
+// The search range, step x maxSteps, as text (300 with the defaults): the number the no_floor_in_range reason names.
+std::string RangeText(const Params& pr);
 
 // The procedure. navs: the live navmeshes around the door other than the dropped one (their grids are built here when
 // they have none). existingMarker may be null.

@@ -1,5 +1,5 @@
 // Primitive navmesh edits on a navmesh read into plain data (navfin::Nav): triangles added and removed, a triangle turned over,
-// a whole geometry built from numbers, the header of a new navmesh, and a navmesh split into its disconnected parts.
+// a whole geometry built from numbers, the header of a new navmesh (and nothing that splits a navmesh: skqeedit does not do that).
 // Nothing here reads a plugin or an op: ops_navprims.inc reads the NVNM, calls these and writes the bytes back.
 //
 // A navmesh, a cell and a door are named by a navfin::Handle, as in nav_finalize.h.
@@ -108,31 +108,5 @@ bool SetGeometry(Nav* n, const GeometrySpec& g, bool safeGrid, std::string* why)
 // The 16 header bytes of a navmesh's NVNM: version 12, the key's crc, the parent world (stored FormID; 0 for an interior cell), then for a world the grid
 // position (y then x, 16 bits each) or for an interior cell its stored FormID.
 void NvnmHeader(uint32_t crc, uint32_t world, int16_t gx, int16_t gy, uint32_t cell, uint8_t out[16]);
-
-// --- splitting ----------------------------------------------------------------------------------------------------------
-
-// What a split makes of one navmesh with several disconnected parts: parts[0] is the navmesh that stays (the part with triangle 0), the others are the new
-// navmeshes in the order of their lowest triangle. tris and verts are the original indices of the triangles and vertices each holds, in the
-// order they have there (navfin::MakePartsReport).
-struct SplitPart {
-    Nav nav;
-    std::vector<uint32_t> tris, verts;
-    std::vector<int64_t> triMap;  // original triangle -> its index here, -1 when it is not in this part
-};
-
-// Builds the parts from the report: every triangle of every part gets flag 0x800 (the Creation Kit sets it on all triangles of a navmesh it splits), vertices and triangles renumbered, neighbour slots followed (a slot to a triangle of another part cannot be told what to
-// become: it is open), the edge links and door links of the triangles carried over (the staying navmesh keeps the order of its tables with the links of the
-// moved triangles taken out by the removal rule; a new navmesh lists its links in the order of its triangles and edges, its door links in the order the
-// original had them), the cover list and grid rebuilt for each (BuildGrid, CoverList). Handle of every Nav: the caller's.
-bool SplitParts(const Nav& n, const navfin::PartsReport& report, std::vector<SplitPart>* out, std::string* why);
-
-struct PortalFix {
-    size_t removed = 0;     // portals taken out
-    size_t renumbered = 0;  // of those, the ones into a triangle that stays in the navmesh but has another index now (the others name a triangle that moved out)
-};
-// After a split: the portals (type 0 edge links) of `other` into `target`. Every one whose target triangle is not at the same index in the navmesh that stays
-// (stayMap[t] != t: it moved out, or it stays under another index) is removed, as the Creation Kit does; none is retargeted. They are taken out in the order of
-// `other`'s triangles (ascending, edges 0 to 2), each with the removal rule of navfin::RemoveEdgeLink; entries no triangle edge names follow, in table order.
-PortalFix FixPortalsAfterSplit(Nav* other, Handle target, const std::vector<int64_t>& stayMap);
 
 }  // namespace skqe::edit::navprims

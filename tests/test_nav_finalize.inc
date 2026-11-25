@@ -978,6 +978,36 @@ void TestFinLoadOrder() {
     }
 }
 
+// The document is in the masters group (an .esm, here outside the data folder and listed in plugins.txt). Every plugin outside the group loads after it, whatever
+// line plugins.txt gives it; a masters-group plugin loads after it only when listed after it. What loads after it is not read.
+void TestFinLoadOrderMasterGroupDoc() {
+    Sky sky(L"skqeedit_fin20mg\\Data");
+    Mesh c = CMesh(), e = EMesh();
+    sky.Master({{0x100, 0, 0, {{0x800, c}}, {}, {}}, {0x101, 1, 0, {{0x801, e}}, {}, {}}}, {Nvmi({0x800}, c), Nvmi({0x801}, e)});
+    Mesh moved = EMesh();
+    for (auto& v : moved.verts) v[2] += 100;  // 100 up: no portal fits against it
+    Regrid(moved);
+    WriteBytes(sky.dir / L"Early.esp", ModFile(0, {{0x101, 1, 0, Navm(0x801, moved), {}}}));
+    WriteBytes(sky.dir / L"EarlyMg.esm", ModFile(1, {{0x101, 1, 0, Navm(0x801, moved), {}}}));
+    WriteBytes(sky.dir / L"LateMg.esm", ModFile(1, {{0x101, 1, 0, Navm(0x801, moved), {}}}));
+    // Whether C's portal to E was made (E's navmesh was the one Skyrim.esm holds) for a plugins.txt.
+    auto portalMade = [&](const std::string& plugins) {
+        WriteText(sky.dir / L"plugins.txt", plugins);
+        const Bytes in = PluginWith(1, 0x900, Bytes{});
+        Fixture f(in, "Doc.esm");
+        f.ed->SetDataFolder(sky.dir.wstring());
+        f.ed->SetLoadOrderPath((sky.dir / L"plugins.txt").wstring());
+        OpResult r = f.ed->Apply(Op(kRunC));
+        CHECK(r.ok);
+        const PNav pc = ReadNav(f.Out(), 0x800);
+        return r.ok && pc.found && pc.links.size() == 1;
+    };
+    CHECK(portalMade("*Doc.esm\r\n*Early.esp\r\n"));      // an esp listed after: loads after
+    CHECK(portalMade("*Early.esp\r\n*Doc.esm\r\n"));      // an esp listed before still loads after a masters-group document: not read
+    CHECK(portalMade("*Doc.esm\r\n*LateMg.esm\r\n"));     // a masters-group plugin listed after: loads after
+    CHECK(!portalMade("*EarlyMg.esm\r\n*Doc.esm\r\n"));   // a masters-group plugin listed before: read, its navmesh wins, no portal fits
+}
+
 // Door world: C's navmesh holds door A00 (marker from partner A01 in E's cell); Mod.esp overrides a door record.
 void DoorWorld(Sky& sky) {
     Mesh c = CMesh(), e = EMesh();
@@ -1227,7 +1257,7 @@ void TestFinDoorStop() {
         c.verts.push_back({3000, 1000, upperZ});
         c.verts.push_back({4096, 1000, upperZ});
         c.verts.push_back({4096, 2000, upperZ});
-        c.tris.push_back({{4, 5, 6}, {kNone, kNone, kNone}, 0});
+        c.tris.push_back({{4, 5, 6}, {kNone, kNone, 0}, 0});  // slot 2 names triangle 0 with no shared pair: an inconsistent edge, so the several disconnected parts are not refused
         Regrid(c);
         const Bytes d = Door(0x00000A00, 0x00000A01, 50000, 50000, 0);
         const Bytes p = Door(0x00000A01, 0x00000A00, 3900, 1200, markerZ);
@@ -2058,6 +2088,19 @@ std::vector<BbResult> RunBbItem(CkRunner& runner, const wchar_t* item, bool plai
         const std::string nm = v.name;
         CkCase c = {nm.c_str(), cell.c_str()};
         const std::filesystem::path in = dir / L"inputs" / std::filesystem::u8path(v.name + ".esp");
+        // A save-rules run in which the Creation Kit split disconnected parts off: skqeedit does not split; the run is refused (clean_disconnected_parts), the plugin untouched.
+        // (The analysis of what the Creation Kit made of them is compared by TestFinBlackboxParts.)
+        if (!r.t.skipKey.empty()) {
+            const Bytes input = ReadBytes(in);
+            Fixture f(input, (v.name + ".esp").c_str());
+            f.ed->SetDataFolder(kFinGameData);
+            OpResult o = f.ed->Apply(Op((std::string("{\"op\":\"finalize-navmesh\",\"cell\":\"") + v.cell + "\"" + opExtra + "}").c_str()));
+            r.ran = true;
+            r.match = !o.ok && o.code == "clean_disconnected_parts" && Same(f.Out(), input);
+            if (!r.match) r.diff = o.ok ? std::string("not refused: the Creation Kit split a navmesh here") : o.code + ": " + o.message;
+            res.push_back(r);
+            continue;
+        }
         uint64_t ran = 0, refused = 0;
         runner.firstDiff.clear();
         r.ran = runner.Run(c, in, out, true, &r.t, &ran, &refused, nullptr, nullptr, opExtra);
@@ -2233,7 +2276,7 @@ void TestFinBlackbox14bNew() {
 }
 
 // Item 16 of the black-box runs: the Creation Kit splits a navmesh's disconnected parts at save only if no edge of the navmesh is inconsistent; otherwise it writes the navmesh
-// back as it is. For every run's input plugin: each navmesh with several disconnected parts is predicted (the disconnected part report's ck_would_split) and compared with what the Creation Kit
+// back as it is. For every run's input plugin: each navmesh with several disconnected parts is predicted (the gate, navfin::CheckSplitGate: analysis only) and compared with what the Creation Kit
 // did (its triangle count changed: split; the same: kept, and then its vertices and triangles must be byte-equal).
 bool NavmeshOf(const Plugin& p, const Record& r, navfin::Nav* nav) {
     std::vector<Plugin::RawSub> subs;
@@ -2261,25 +2304,8 @@ void TestFinBlackbox16() {
         const std::filesystem::path ck = dir / L"outputs" / std::filesystem::u8path(v.name + ".plain.esp");
         if (!FinExists(in) || !FinExists(ck)) continue;
         Bytes inb = ReadBytes(in), ckb = ReadBytes(ck);
-        Fixture f(inb, (v.name + ".esp").c_str());
-        f.ed->SetDataFolder(kFinGameData);
-        OpResult r = f.ed->Apply(Op((std::string("{\"op\":\"finalize-navmesh\",\"cell\":\"") + v.cell + "\",\"plan\":true,\"split-tjunctions\":\"yes\",\"empty-navmeshes\":\"keep\"}").c_str()));
-        if (!r.ok) {
-            if (firstDiff.empty()) firstDiff = v.name + ": " + r.code;
-            continue;
-        }
         ++runs;
-        Value rep;
         std::string err;
-        ParseJson(ResultJson(r), &rep, &err);
-        const Value* isl = rep.Find("finalize") ? rep.Find("finalize")->Find("disconnected_parts") : nullptr;
-        std::map<std::string, bool> predicted;  // navmesh -> would split
-        if (isl)
-            for (const Value& i : isl->Items()) {
-                std::string nm = i.Find("navmesh")->AsString();
-                for (char& c : nm) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-                predicted[nm] = i.Find("ck_would_split")->AsBool();
-            }
         auto pi = Plugin::FromMemory(inb.data(), inb.size(), "i.esp", g_catalog, &err);
         auto pc = Plugin::FromMemory(ckb.data(), ckb.size(), "c.esp", g_catalog, &err);
         if (!pi || !pc) continue;
@@ -2296,11 +2322,11 @@ void TestFinBlackbox16() {
             const bool did = b.tris.size() != a.tris.size();  // the Creation Kit split it
             bool same = true;
             if (!did) same = a.verts.size() == b.verts.size() && a.tris.size() == b.tris.size() && std::equal(a.verts.begin(), a.verts.end(), b.verts.begin(), [](const navfin::V3& x, const navfin::V3& y) { return x.x == y.x && x.y == y.y && x.z == y.z; });
-            auto p = predicted.find(key);
-            const bool ok = p != predicted.end() && p->second == did && same;
+            const bool predictedSplit = navfin::CheckSplitGate(a).wouldSplit;  // the analysis alone (the gate): skqeedit does not split
+            const bool ok = predictedSplit == did && same;
             right += ok;
             (did ? split : kept)++;
-            if (!ok && firstDiff.empty()) firstDiff = v.name + " " + key + ": predicted " + (p == predicted.end() ? "not reported" : p->second ? "split" : "kept") + ", the Creation Kit " + (did ? "split it" : "kept it");
+            if (!ok && firstDiff.empty()) firstDiff = v.name + " " + key + ": predicted " + (predictedSplit ? "split" : "kept") + ", the Creation Kit " + (did ? "split it" : "kept it");
         }
     }
     printf("  black box 16 multi-part navmeshes: %zu navmeshes in %zu runs, prediction equal on %zu (the Creation Kit split %zu, kept %zu)%s%s\n", navs, runs, right, split, kept, firstDiff.empty() ? "" : "; first difference: ", firstDiff.c_str());
@@ -2411,7 +2437,7 @@ void TestFinBlackbox() {
         size_t n = 0, m = 0;
         size_t allowed = 0;  // runs equal only after the one allowed difference (the neighbours' links into moved triangles) is taken out
         for (const BbResult& x : r) ++n, m += x.match, allowed += x.match && !x.t.scrubbed.empty();
-        printf("  black box %ls: %zu of %zu runs equal to the CK, both ways (%zu strictly, %zu with the one allowed difference)%s\n", item, m, n, m - allowed, allowed, save ? " (the disconnected-part split runs without the navmesh that was split; it is compared by its report)" : "");
+        printf("  black box %ls: %zu of %zu runs equal to the CK, both ways (%zu strictly, %zu with the one allowed difference)%s\n", item, m, n, m - allowed, allowed, save ? " (the runs in which the CK split disconnected parts are refused here, the plugin untouched)" : "");
         for (const BbResult& x : r)
             if (!x.match) printf("    %s: %s\n", x.name.c_str(), x.diff.c_str());
         fflush(stdout);
@@ -2423,8 +2449,8 @@ void TestFinBlackbox() {
     }
 }
 
-// The disconnected part variants of the save-rules item: the Creation Kit splits a navmesh with several disconnected parts into new navmeshes at every save. This op does not
-// split; its report says what would be made. The report is compared with the navmeshes the Creation Kit wrote: how many new ones, the triangles of
+// The disconnected part variants of the save-rules item: the Creation Kit splits a navmesh with several disconnected parts into new navmeshes at every save. Nothing here does
+// split; the analysis (navfin::MakePartsReport) says what would be made. It is compared with the navmeshes the Creation Kit wrote: how many new ones, the triangles of
 // each (the same vertex coordinates, in the order the report gives), the vertices in order of first use, and the object ids.
 struct PartTotals {
     int variants = 0, matched = 0, controls = 0, controlsOk = 0, newNavs = 0, newNavsOk = 0;
@@ -2432,25 +2458,28 @@ struct PartTotals {
 };
 
 void CompareParts(const std::string& variant, const std::filesystem::path& in, const std::filesystem::path& ck, const std::string& cell, PartTotals* t) {
+    (void)cell;
     Bytes inBytes = ReadBytes(in);
-    Fixture f(inBytes, (variant + ".esp").c_str());
-    f.ed->SetDataFolder(kFinGameData);
-    OpResult r = f.ed->Apply(Op((std::string("{\"op\":\"finalize-navmesh\",\"cell\":\"") + cell + "\",\"plan\":true,\"split-tjunctions\":\"yes\",\"empty-navmeshes\":\"keep\"}").c_str()));
     std::string err;
     auto pin = Plugin::FromMemory(inBytes.data(), inBytes.size(), variant + ".esp", g_catalog, &err);
     Bytes ckBytes = ReadBytes(ck);
     auto pck = Plugin::FromMemory(ckBytes.data(), ckBytes.size(), variant + ".esp", g_catalog, &err);
-    if (!r.ok || !pin || !pck) {
+    if (!pin || !pck) {
         ++t->variants;
-        if (t->firstDiff.empty()) t->firstDiff = variant + ": the op or a plugin did not load";
+        if (t->firstDiff.empty()) t->firstDiff = variant + ": a plugin did not load";
         return;
+    }
+    // The input's navmeshes with several disconnected parts, by the analysis alone (navfin::MakePartsReport).
+    std::vector<std::pair<uint32_t, navfin::PartsReport>> reports;
+    for (const Record& rec : pin->records()) {
+        if (rec.type != "NAVM" || (rec.flags & 0x20)) continue;
+        navfin::Nav a;
+        navfin::PartsReport pr;
+        if (NavmeshOf(*pin, rec, &a) && navfin::MakePartsReport(rec.formId, a, &pr)) reports.push_back({rec.formId & 0xFFFFFF, std::move(pr)});
     }
     // The navmeshes the CK wrote that the input does not hold, by id.
     std::vector<std::pair<uint32_t, PNav>> fresh;
     std::map<uint32_t, PNav> ckNav;
-    std::set<uint32_t> inIds;
-    for (const Record& rec : pin->records())
-        if (rec.type == "NAVM") inIds.insert(rec.formId & 0xFFFFFF);
     for (const Record& rec : pck->records()) {
         if (rec.type != "NAVM" || (rec.flags & 0x20)) continue;
         const bool own = (rec.formId >> 24) >= pck->mastersUtf8().size();  // a record the plugin itself makes, not an override
@@ -2458,38 +2487,32 @@ void CompareParts(const std::string& variant, const std::filesystem::path& in, c
         else ckNav[rec.formId & 0xFFFFFF] = ReadNavRec(*pck, rec);
     }
     std::sort(fresh.begin(), fresh.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
-    Value rep;
-    ParseJson(ResultJson(r), &rep, &err);
-    const Value* isl = rep.Find("finalize") ? rep.Find("finalize")->Find("disconnected_parts") : nullptr;
-    const size_t reported = isl ? isl->Items().size() : 0;
+    const size_t reported = reports.size();
     if (fresh.empty()) {
         ++t->controls;
-        if (reported == 0) ++t->controlsOk;
-        else if (t->firstDiff.empty()) t->firstDiff = variant + ": disconnected parts reported, the CK made no new navmesh";
+        if (reported == 0 || !reports[0].second.gate.wouldSplit) ++t->controlsOk;
+        else if (t->firstDiff.empty()) t->firstDiff = variant + ": disconnected parts that the gate lets through, the CK made no new navmesh";
         return;
     }
     ++t->variants;
-    // The input navmesh that was split: the one the report names.
-    bool ok = reported == 1;
+    // The input navmesh that was split: the one the analysis names.
+    bool ok = reported == 1 && reports[0].second.gate.wouldSplit;
     if (ok) {
-        const Value& i0 = isl->Items()[0];
-        const std::string name = i0.Find("navmesh")->AsString();  // Owner.esm:XXXXXX
-        const uint32_t id = static_cast<uint32_t>(std::stoul(name.substr(name.rfind(':') + 1), nullptr, 16));
+        const navfin::PartsReport& i0 = reports[0].second;
+        const uint32_t id = reports[0].first;
         const Record* orig = nullptr;
         for (const Record& rec : pin->records())
             if (rec.type == "NAVM" && (rec.formId & 0xFFFFFF) == id) orig = &rec;
         PNav origNav = orig ? ReadNavRec(*pin, *orig) : PNav();
-        const Value* stays = i0.Find("stays");
-        const Value* nn = i0.Find("new_navmeshes");
-        ok = orig && stays && nn && nn->Items().size() == fresh.size() && ckNav.count(id) && ckNav[id].t.size() == stays->Find("triangles")->Items().size();
+        ok = orig && i0.pieces.size() - 1 == fresh.size() && ckNav.count(id) && ckNav[id].t.size() == i0.pieces[0].size();
         auto coords = [](const PNav& n, int v) { return n.v[static_cast<size_t>(v)]; };
         // The CK's navmesh `c` is the triangles `tris` of `origNav` with the vertices `verts`.
-        auto same = [&](const PNav& c, const Value* tris, const Value* verts) {
-            if (!tris || !verts || c.t.size() != tris->Items().size() || c.v.size() != verts->Items().size()) return false;
+        auto same = [&](const PNav& c, const std::vector<uint32_t>& tris, const std::vector<uint32_t>& verts) {
+            if (c.t.size() != tris.size() || c.v.size() != verts.size()) return false;
             for (size_t j = 0; j < c.v.size(); ++j)
-                if (c.v[j] != coords(origNav, static_cast<int>(Num(&verts->Items()[j])))) return false;
+                if (c.v[j] != coords(origNav, static_cast<int>(verts[j]))) return false;
             for (size_t j = 0; j < c.t.size(); ++j) {
-                const int ti = static_cast<int>(Num(&tris->Items()[j]));
+                const int ti = static_cast<int>(tris[j]);
                 for (int k = 0; k < 3; ++k)
                     if (c.v[static_cast<size_t>(c.t[j].v[k])] != coords(origNav, origNav.t[static_cast<size_t>(ti)].v[k])) return false;
                 if ((c.t[j].flags & 0x400) != (origNav.t[static_cast<size_t>(ti)].flags & 0x400)) return false;
@@ -2497,15 +2520,14 @@ void CompareParts(const std::string& variant, const std::filesystem::path& in, c
             return true;
         };
         if (!ok && t->firstDiff.empty())
-            t->firstDiff = variant + ": counts: orig " + std::to_string(orig != nullptr) + " new " + std::to_string(nn ? nn->Items().size() : 0) + " of " + std::to_string(fresh.size()) + ", CK stay triangles " +
-                           std::to_string(ckNav.count(id) ? ckNav[id].t.size() : 0) + " against " + std::to_string(stays ? stays->Find("triangles")->Items().size() : 0);
-        if (ok) ok = same(ckNav[id], stays->Find("triangles"), stays->Find("vertices"));
-        if (!ok && t->firstDiff.empty()) t->firstDiff = variant + ": the navmesh that stays differs (vertices " + std::to_string(ckNav[id].v.size()) + " against " + std::to_string(stays->Find("vertices")->Items().size()) + ")";
+            t->firstDiff = variant + ": counts: orig " + std::to_string(orig != nullptr) + " new " + std::to_string(i0.pieces.size() - 1) + " of " + std::to_string(fresh.size()) + ", CK stay triangles " +
+                           std::to_string(ckNav.count(id) ? ckNav[id].t.size() : 0) + " against " + std::to_string(i0.pieces[0].size());
+        if (ok) ok = same(ckNav[id], i0.pieces[0], i0.vertices[0]);
+        if (!ok && t->firstDiff.empty()) t->firstDiff = variant + ": the navmesh that stays differs (vertices " + std::to_string(ckNav[id].v.size()) + " against " + std::to_string(i0.vertices[0].size()) + ")";
         for (size_t k = 0; ok && k < fresh.size(); ++k) {
-            const Value& x = nn->Items()[k];
-            const bool geo = same(fresh[k].second, x.Find("triangles"), x.Find("vertices"));
-            // The id: the input's next object id + 0x5100 + k (the report says the rule).
-            const bool idOk = fresh[k].first == (pin->info().nextObjectId & 0xFFFFFF) + 0x5100 + k && x.Find("new_object_id")->AsString().find("0x5100") != std::string::npos;
+            const bool geo = same(fresh[k].second, i0.pieces[k + 1], i0.vertices[k + 1]);
+            // The id: the input's next object id + 0x5100 + k.
+            const bool idOk = fresh[k].first == (pin->info().nextObjectId & 0xFFFFFF) + 0x5100 + k;
             ++t->newNavs;
             t->newNavsOk += geo && idOk;
             if (!(geo && idOk)) {
@@ -2775,7 +2797,7 @@ void TestFinSplitDedupe() {
         e.world = kWorldId, e.gx = 1, e.gy = 0;
         if (coincident) {
             e.verts = {{4096, 2000, 0}, {4096, 1500, 0}, {4096, 1000, 0}, {5000, 1500, 0}, {4096, 1500, 0}};
-            e.tris = {{{0, 1, 3}, {kNone, kNone, kNone}, 0}, {{4, 2, 3}, {kNone, kNone, kNone}, 0}};
+            e.tris = {{{0, 1, 3}, {kNone, kNone, 1}, 0}, {{4, 2, 3}, {kNone, kNone, kNone}, 0}};  // slot 2 names triangle 1, which does not share the pair: an inconsistent edge, so the two parts are not refused
         } else {
             e.verts = {{4096, 2000, 0}, {4096, 1500, 0}, {4096, 1000, 0}, {5000, 1500, 0}};
             e.tris = {{{0, 1, 3}, {kNone, 1, kNone}, 0}, {{1, 2, 3}, {kNone, kNone, 0}, 0}};
@@ -3131,7 +3153,7 @@ void TestFinSplitOnce() {
     // One long border edge w0 -> w1 (y 2000 to 1000), and a short one p -> p2 (1500 to 1450) beside it. p and p2 split C's edge; the two new
     // vertices of C then lie along w0 -> w1, which a second look at the borders would split.
     e.verts = {{4096, 2000, 0}, {4096, 1000, 0}, {5000, 1500, 0}, {4096, 1500, 0}, {4096, 1450, 0}, {5000, 1450, 0}};
-    e.tris = {{{0, 1, 2}, {kNone, kNone, kNone}, 0}, {{3, 4, 5}, {kNone, kNone, kNone}, 0}};
+    e.tris = {{{0, 1, 2}, {kNone, kNone, 1}, 0}, {{3, 4, 5}, {kNone, kNone, kNone}, 0}};  // slot 2 names triangle 1 with no shared pair: an inconsistent edge, so the two parts are not refused
     Regrid(e);
     sky.Master({{0x100, 0, 0, {{0x800, c}}, {}, {}}, {0x101, 1, 0, {{0x801, e}}, {}, {}}}, {Nvmi({0x800}, c), Nvmi({0x801}, e)});
     Run run(sky, R"({"op":"finalize-navmesh","cell":"Skyrim.esm:000100","split-tjunctions":"yes"})");
@@ -3163,6 +3185,7 @@ void RunNavFinalizeTests() {
     TestFinListed();
     TestFinCli();
     TestFinLoadOrder();
+    TestFinLoadOrderMasterGroupDoc();
     TestFinDoorOverrides();
     TestFinNvsi();
     TestFinOverlapBounds();

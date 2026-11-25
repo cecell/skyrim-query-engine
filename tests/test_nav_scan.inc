@@ -552,6 +552,27 @@ void TestScanFlaggedNavmeshIsNoPartner() {
     CHECK(Rule(Plain(1, Wrld({twinPlain})), "C-NAVM-035") == 2 && Rule(Plain(1, Wrld({twin})), "C-NAVM-035") == 0);
 }
 
+// C-NAVM-055: a navmesh of several disconnected parts with every edge consistent is one the Creation Kit would split at its next save.
+void TestScanCleanParts() {
+    auto parts = [&](bool blocked, bool oneQuad) {
+        Mesh m = CMesh();
+        m.verts = {{100, 100, 0}, {1000, 100, 0}, {1000, 1000, 0}, {100, 1000, 0}, {1500, 100, 0}, {2500, 100, 0}, {2500, 1000, 0}, {1500, 1000, 0}};
+        m.tris = {{{0, 1, 2}, {kNone, kNone, 1}, 0}, {{0, 2, 3}, {0, kNone, kNone}, 0}, {{4, 5, 6}, {kNone, kNone, 3}, 0}, {{4, 6, 7}, {2, kNone, kNone}, 0}};
+        if (oneQuad) m.tris = {m.tris[0], m.tris[1]}, m.verts.resize(4);
+        if (blocked) m.tris[0].n[0] = 1;  // a slot naming a triangle that does not have edge 0's vertices: an inconsistent edge
+        Regrid(m);
+        Pair p;
+        p.moreInC.push_back({0x802, m});
+        p.moreNvmi.push_back(Nvmi({0x802}, m));
+        return p.File();
+    };
+    CHECK(Rule(parts(false, false), "C-NAVM-055") == 1);
+    CHECK(Rule(parts(true, false), "C-NAVM-055") == 0);   // an inconsistent edge: the Creation Kit does not split it
+    CHECK(Rule(parts(false, true), "C-NAVM-055") == 0);   // one disconnected part
+    Pair none;
+    CHECK(Rule(none.File(), "C-NAVM-055") == 0);
+}
+
 void RunNavScanTests() {
     TestScanPortals();
     TestScanInfoMap();
@@ -570,6 +591,7 @@ void RunNavScanTests() {
     TestScanCapKeepsCounts();
     TestScanIdenticalMastersAndNoData();
     TestScanFlaggedNavmeshIsNoPartner();
+    TestScanCleanParts();
 }
 
 }  // namespace navscan_tests

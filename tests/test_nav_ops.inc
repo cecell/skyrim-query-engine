@@ -240,6 +240,8 @@ struct SkyOpts {
     bool nvpp = false;            // the navmesh info map's path list has one path through 000800 and 000801, and 000800 is a road marker
     bool markerFix = false;       // what the door-marker procedure needs: a box on the door base, land in C, a navmesh 000803 east of the marker
     bool portalDoor = false;      // the door base is a walk-into (portal-type) door: the Automatic Door flag and an AutoLoadMarker model
+    bool noLand = false;          // with markerFix: no LAND record in C, so no step has ground (every step of the marker search ends no_land)
+    bool cleanParts = false;      // a navmesh 000804 in C of two disconnected parts, every edge consistent, with a stale portal into E (so finalize changes it)
 };
 
 Mesh Flat(float z, float dx = 0) {
@@ -270,6 +272,19 @@ Bytes ObndBytes(int x1, int y1, int z1, int x2, int y2, int z2) {
     return b;
 }
 
+// Two quads that share nothing (two disconnected parts, every edge consistent), in cell C away from the other navmeshes, and a portal of the first into E's
+// navmesh 000801 that nothing answers: the finalize of the cell strips it, so the navmesh is one the run writes.
+Mesh PartsMesh() {
+    Mesh m = CMesh();
+    m.verts = {{100, 100, 0}, {1000, 100, 0}, {1000, 1000, 0}, {100, 1000, 0}, {1500, 100, 0}, {2500, 100, 0}, {2500, 1000, 0}, {1500, 1000, 0}};
+    m.tris = {{{0, 1, 2}, {0, 0xFFFF, 1}, 0}, {{0, 2, 3}, {0, 0xFFFF, 0xFFFF}, 0}, {{4, 5, 6}, {0xFFFF, 0xFFFF, 3}, 0}, {{4, 6, 7}, {2, 0xFFFF, 0xFFFF}, 0}};
+    m.links = {{0, 0x801, 0}};
+    m.tris[0].word |= 1;
+    m.doors.clear();
+    Regrid(m);
+    return m;
+}
+
 // Skyrim.esm: the world above.
 void WriteSky(NopsWorld& w, const SkyOpts& o = {}) {
     Mesh c = o.originalAway ? Flat(0, -2500) : MeshC(), e = EMesh();
@@ -279,7 +294,11 @@ void WriteSky(NopsWorld& w, const SkyOpts& o = {}) {
     Mesh g = CMesh();  // the replacement: flat, same place
     if (o.replacement) cc.navs.push_back({0x802, g});
     const Mesh east = EastMesh();
-    if (o.markerFix) cc.navs.push_back({0x803, east}), cc.refs = LandRec(0x150);
+    if (o.markerFix) {
+        cc.navs.push_back({0x803, east});
+        if (!o.noLand) cc.refs = LandRec(0x150);
+    }
+    if (o.cleanParts) cc.navs.push_back({0x804, PartsMesh()});
     CellDef ce{0x101, 1, 0, {{0x801, e}}, {}, {}};
     if (!o.noDoors) ce.refs = DoorAt(0x504, 0x505, 5200, 1500, 0, 4500, 1500, 0);
     cells.push_back(cc);
@@ -304,6 +323,7 @@ void WriteSky(NopsWorld& w, const SkyOpts& o = {}) {
     std::vector<Bytes> nvmi{Nvmi({0x800}, c), Nvmi({0x801}, e)};
     if (o.replacement) nvmi.push_back(Nvmi({0x802}, g));
     if (o.markerFix) nvmi.push_back(Nvmi({0x803}, east));
+    if (o.cleanParts) nvmi.push_back(Nvmi({0x804}, PartsMesh()));
     Bytes doorBody = Sub("EDID", Str("TestDoor"));
     if (o.markerFix) doorBody = Join({doorBody, Sub("OBND", ObndBytes(-5, -50, 0, 5, 50, 200))});
     if (o.portalDoor) doorBody = Join({doorBody, Sub("MODL", Str("AutoLoadMarker01.nif")), Sub("FNAM", Bytes{2})});
@@ -1140,6 +1160,71 @@ void TestNavOpsPortalDoor() {
     CHECK(!HasRec(run.Out(), 0x501) || FloatAt(BytesOf(run.Out(), 0x501, "XTEL"), 4) == 3500.0f);
 }
 
+// A door with no ground in front of it: no step of the marker search (12 steps of 25 units, 300 units out from the door) has a floor, so no marker is placed and the
+// door is refused with the range named, in doors_for_manual_handling with the reason no_floor_in_range. The op itself succeeds; the partner door is not touched.
+void TestNavOpsNoFloorInRange() {
+    NopsWorld w(L"skqeedit_nops15n");
+    SkyOpts so;
+    so.markerFix = true;
+    so.noLand = true;
+    WriteSky(w, so);
+    w.LoadOrder({});
+    NopRun run(w, kDrop);
+    CHECK(run.r.ok);
+    if (!run.r.ok) {
+        printf("  %s: %s\n", run.r.code.c_str(), run.r.message.c_str());
+        return;
+    }
+    CHECK(run.Get("doors_needing_marker_fix") && run.Get("doors_needing_marker_fix")->Items().size() == 1);
+    CHECK(run.Get("door_markers_moved") && run.Get("door_markers_moved")->Items().empty());
+    const Value* man = run.Get("doors_for_manual_handling");
+    CHECK(man && man->Items().size() == 1);
+    if (man && man->Items().size() == 1) {
+        const Value& m = man->Items()[0];
+        CHECK(m.Find("reason") && m.Find("reason")->AsString() == "no_floor_in_range");
+        CHECK(m.Find("door") && m.Find("door")->AsString() == "Skyrim.esm:000500");
+        CHECK(m.Find("detail") && m.Find("detail")->AsString().find("no floor within 300 units in front of the door") != std::string::npos);
+        CHECK(m.Find("range_units") && std::fabs(m.Find("range_units")->AsFloat() - 300.0) < 1e-3);
+    }
+    CHECK(Warned(run.r, "no floor within 300 units in front of the door", "Place it by hand"));
+    CHECK(!HasRec(run.Out(), 0x501) || FloatAt(BytesOf(run.Out(), 0x501, "XTEL"), 4) == 3500.0f);
+}
+
+// island_data_box_only_for and the box-only warning name only the navmeshes whose island section finalize wrote as a box only: a drop in a cell where nothing
+// overlaps (here the cell's only other navmesh is far away) says nothing of the kind.
+void TestNavOpsBoxOnlyOnlyWhenTaken() {
+    NopsWorld w(L"skqeedit_nops_l2");
+    WriteSky(w);
+    w.LoadOrder({});
+    NopRun run(w, kDrop);
+    CHECK(run.r.ok);
+    if (!run.r.ok) {
+        printf("  %s: %s\n", run.r.code.c_str(), run.r.message.c_str());
+        return;
+    }
+    CHECK(run.Get("island_data_box_only_for") == nullptr);
+    bool boxWarned = false;
+    for (const std::string& m : run.r.warnings) boxWarned = boxWarned || m.find("box only") != std::string::npos;
+    CHECK(!boxWarned);
+    // finalize's own report lists the navmeshes that took the path (none here).
+    const Value* fin = run.Get("finalize");
+    const Value* navi = fin ? fin->Find("navi") : nullptr;
+    CHECK(navi && navi->Find("island_box_only") && navi->Find("island_box_only")->Items().empty());
+}
+
+// A cell holding a navmesh of two disconnected parts with every edge consistent (the Creation Kit would split it into separate navmeshes with new FormIDs on its next
+// save) that the finalize of the drop would write: the op is refused with the plain explanation, and the plugin is not touched. skqeedit does not split.
+void TestNavOpsRefusesCleanParts() {
+    NopsWorld w(L"skqeedit_nops_cp");
+    SkyOpts so;
+    so.cleanParts = true;
+    WriteSky(w, so);
+    w.LoadOrder({});
+    NopRun run(w, kDrop);
+    CHECK(!run.r.ok && run.r.code == "clean_disconnected_parts");
+    CHECK(run.r.message.find("navmesh Skyrim.esm:000804 has 2 disconnected parts whose edges are all consistent; the Creation Kit would split it into separate navmeshes with new FormIDs on its next save; skqeedit does not do that split.") != std::string::npos);
+}
+
 // A door whose XNDP names the dropped navmesh keeps no pointer at it: the original navmesh has no door link for it, the Override
 // Plugin's winning copy of the door does name it, and the patch takes the winner.
 void TestNavOpsStaleXndp() {
@@ -1483,7 +1568,12 @@ void TestNavOpsIslandAfterDrop() {
         CHECK(d.box[0] == 3000.0f && d.box[3] == 4096.0f);
         CHECK(d.tris == 0 && d.verts == 0);  // the box only: the outline is not reproduced
     }
-    CHECK(Has(run.List("island_data_box_only_for"), "skyrim.esm:000800"));
+    CHECK(Has(run.List("island_data_box_only_for"), "Skyrim.esm:000800"));
+    {
+        const Value* fin = run.Get("finalize");
+        const Value* nv = fin ? fin->Find("navi") : nullptr;
+        CHECK(nv && nv->Find("island_box_only") && nv->Find("island_box_only")->Items().size() == 1 && nv->Find("island_box_only")->Items()[0].AsString() == "Skyrim.esm:000800");
+    }
     bool boxWarned = false;
     for (const std::string& m : run.r.warnings) boxWarned = boxWarned || m.find("box only") != std::string::npos;
     CHECK(boxWarned);
@@ -2004,6 +2094,9 @@ void RunNavOpsTests() {
     TestNavOpsDelete();
     TestNavOpsDoorMarkerFix();
     TestNavOpsPortalDoor();
+    TestNavOpsNoFloorInRange();
+    TestNavOpsBoxOnlyOnlyWhenTaken();
+    TestNavOpsRefusesCleanParts();
     TestNavOpsStaleXndp();
     TestNavOpsCellWinners();
     TestNavOpsWinningCopy();

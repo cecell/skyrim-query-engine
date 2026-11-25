@@ -372,6 +372,12 @@ bool RegistersOnLiveNav(const std::vector<navfin::Nav>& navs, V3 p) {
     return false;
 }
 
+std::string RangeText(const Params& pr) {
+    char b[48];
+    std::snprintf(b, sizeof(b), "%g", pr.step * pr.maxSteps);
+    return b;
+}
+
 Result PlaceDoorMarker(const Obb& door, const V3* existingMarker, const Scene& scene, const std::vector<navfin::Nav>& navsIn, const Params& pr) {
     Result R;
     R.frame = ComputeDoorFrame(door, existingMarker);
@@ -503,6 +509,19 @@ Result PlaceDoorMarker(const Obb& door, const V3* existingMarker, const Scene& s
         R.rotZ = static_cast<float>(std::atan2(f.nx, f.ny));  // facing away from the door: heading 0 faces +y, +90 degrees faces +x
         R.steps = k;
         return R;
+    }
+    // No floor anywhere in the search's range: not one step found a collision object or a live navmesh to stand on (or, outside, any land). A marker is not
+    // placed and the door is refused with the range named; the range is the search's own, step x maxSteps measured out from the door's front.
+    {
+        size_t noFloor = 0;
+        for (const StepTrace& t : R.trace)
+            if (t.outcome == "no_floor" || t.outcome == "no_land") ++noFloor;
+        if (pr.maxSteps > 0 && noFloor == R.trace.size() && static_cast<int>(R.trace.size()) == pr.maxSteps) {
+            R.reason = "no_floor_in_range";
+            R.detail = "no floor within " + RangeText(pr) + " units in front of the door: no collision object and no live navmesh to stand on in any of the " + std::to_string(pr.maxSteps) + " steps of " +
+                       std::to_string(static_cast<int>(pr.step)) + " units, so no marker is placed";
+            return R;
+        }
     }
     R.reason = "no_step_qualified";
     R.detail = "none of the " + std::to_string(pr.maxSteps) + " steps (" + std::to_string(static_cast<int>(pr.step * pr.maxSteps)) + " units) qualified";

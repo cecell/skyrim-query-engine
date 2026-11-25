@@ -1,7 +1,8 @@
     // --- clean-masters: masters a plugin still needs without a FormID pointing at them ------------------------------------------
     // Included inside Editor::Impl (ops.cpp). A master nothing points at (rule 1: a FormID of it) still stays when
     //   rule 2: the plugin overrides a record that master also holds a copy of, and the plugin's copy differs from that master's
-    //           (the plugin patches for it and has to load after it, whether or not that copy is the one winning before the plugin);
+    //           (the plugin carries that master's changes and has to load after it, whether or not that copy is the one winning before the
+    //           plugin: a patch between two mods that only touches vanilla records keeps both; this is the rule, accepted by the user);
     //           a copy identical to the master's adds no dependency;
     //   rule 3: a navmesh of the plugin has an edge link, or a path list (NVPP) of its navmesh info map has a step, into a navmesh whose
     //           winning copy before the plugin is that master's: the triangle indexes are that version's.

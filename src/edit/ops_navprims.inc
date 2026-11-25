@@ -876,36 +876,3 @@
         res.navops = JsonOf(rep);
         return true;
     }
-
-    // --- split-disconnected-parts --------------------------------------------------------------------------------------
-    // {"op":"split-disconnected-parts","form":N,"split-formids":"next|ck"}: what the Creation Kit does to a navmesh with several disconnected parts when it
-    // saves, and nothing else (finalize-navmesh does it too, with split-disconnected-parts yes). The part with triangle 0 stays; each other part
-    // becomes a new navmesh in the same cell, in the order of its lowest triangle, with its triangles and vertices in the order the report of
-    // finalize-navmesh gives (disconnected_parts). New FormIDs: the plugin's next object ID and one more for each (split-formids next), or the next object ID +
-    // 0x5100 and one more for each, as the Creation Kit gives them (ck). The neighbours' portals into triangles that moved are removed (the new
-    // navmeshes keep theirs: one-way portals until the cell is finalized); a portal into a triangle that stays but has another index follows it. The door
-    // links move with their triangles and the doors' XNDP follow. The new navmeshes get info entries, and the entries of the navmeshes changed are made
-    // again. Only when every edge of the navmesh is consistent (split_blocked otherwise). The navmesh is looked for in the plugin and the load order
-    // (--data, --load-order); a master's navmesh becomes an override.
-
-    bool OpSplitDisconnectedParts(const Value& op) {
-        std::string form = StrOr(op, "form", "");
-        if (form.empty()) form = StrOr(op, "navmesh", "");
-        if (form.empty()) return Fail("bad_op", "split-disconnected-parts needs form: the NAVM as Owner.esm:XXXXXX");
-        Value fin = Value::Map();
-        fin.Set("op", Value::Str("finalize-navmesh"));
-        fin.Set("split-only", Value::Str(form));
-        fin.Set("split-disconnected-parts", Value::Str("yes"));
-        for (const char* k : {"split-formids", "split-neighbours", "plan"})
-            if (const Value* v = op.Find(k)) fin.Set(k, *v);
-        if (!OpFinalizeNavmesh(fin)) return false;
-        Value rep = Value::Map();
-        rep.Set("op", Value::Str("split-disconnected-parts"));
-        rep.Set("navmesh", Value::Str(form));
-        Value fv;
-        std::string perr;
-        if (!res.report.empty() && ParseJson(res.report, &fv, &perr))
-            if (const Value* sp = fv.Find("split_disconnected_parts")) rep.Set("split", *sp);
-        res.navops = JsonOf(rep);
-        return true;
-    }

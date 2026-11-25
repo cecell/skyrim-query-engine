@@ -37,6 +37,19 @@
     std::vector<std::string> finForced_;
     // Navmeshes (lower-case keys) whose island data finalize computes again where the cell's navmeshes overlap: the ops that move one say which.
     std::set<std::string> finIslandKeys_;
+    // The navmeshes (proper names) whose island section a finalize run wrote as a box only; the ops that set finIslandKeys_ read it after finalize and report it.
+    std::vector<std::string> finBoxOnlyDone_;
+    void NopReportBoxOnly(Value* rep) {
+        std::vector<std::string> done;
+        for (const std::string& n : finBoxOnlyDone_)
+            if (std::find(done.begin(), done.end(), n) == done.end()) done.push_back(n);
+        finBoxOnlyDone_.clear();
+        if (done.empty()) return;
+        rep->Set("island_data_box_only_for", NopStrList(done));
+        std::string list;
+        for (const std::string& n : done) list += (list.empty() ? "" : ", ") + n;
+        Warn("the cell's navmeshes overlap: the simplified island outline is not reproduced for " + list + " (box only)");
+    }
 
     static Value NopStrList(const std::vector<std::string>& v) {
         Value l = Value::List();
@@ -1029,6 +1042,16 @@
                 Warn("door " + d.door + ": a portal-type (walk-into) load door; its teleport marker (held by " + d.partner + ") no longer lands on a live navmesh after the drop and was not placed (the rule for these doors is not decided yet): " + dp.result.detail + ". Place it by hand");
                 continue;
             }
+            if (!dp.result.placed && dp.result.reason == "no_floor_in_range") {
+                // Nothing to stand on anywhere in the search's range in front of the door: refused for this door, the range named.
+                Value x = m;
+                x.Set("reason", Value::Str("no_floor_in_range"));
+                x.Set("detail", Value::Str(dp.result.detail));
+                x.Set("range_units", Value::Float(static_cast<float>(params.step * params.maxSteps)));
+                manual.Items().push_back(std::move(x));
+                Warn("door " + d.door + ": its teleport marker (held by " + d.partner + ") no longer lands on a live navmesh after the drop; no marker was placed: " + dp.result.detail + ". Place it by hand");
+                continue;
+            }
             if (!dp.result.placed) {
                 std::string why = dp.result.reason.empty() ? std::string("no place qualified") : dp.result.reason;
                 if (!dp.result.detail.empty()) why += " (" + dp.result.detail + ")";
@@ -1263,13 +1286,10 @@
             // Island data: the dropped navmesh's gets the box of its vertices (box only).
             finIslandKeys_.clear();
             finIslandKeys_.insert(navfin::LowerKey(key));
-            {
-                std::vector<std::string> isl(finIslandKeys_.begin(), finIslandKeys_.end());
-                rep.Set("island_data_box_only_for", NopStrList(isl));
-                Warn("if the cell's navmeshes overlap, the simplified island outline is not reproduced for " + key + " (box only)");
-            }
+            finBoxOnlyDone_.clear();
             const bool ok = OpFinalizeNavmesh(fin);
             finIslandKeys_.clear();
+            if (ok) NopReportBoxOnly(&rep);
             std::string finRep = res.report;
             res.report.clear();
             if (!ok) return false;
@@ -1626,11 +1646,7 @@
         // Island data: the dropped navmesh's gets the box of its vertices (box only).
         finIslandKeys_.clear();
         finIslandKeys_.insert(navfin::LowerKey(key));
-        {
-            std::vector<std::string> isl(finIslandKeys_.begin(), finIslandKeys_.end());
-            rep.Set("island_data_box_only_for", NopStrList(isl));
-            Warn("if the cell's navmeshes overlap, the simplified island outline is not reproduced for " + key + " (box only)");
-        }
+        finBoxOnlyDone_.clear();
         if (!NopDropRecord(key, &shift, &lowest, &verts)) return false;
         {
             Value dr = Value::Map();
@@ -1675,6 +1691,7 @@
                 else fvList.Items().push_back(std::move(fv));
             }
             if (!fvList.Items().empty()) rep.Set("finalize_other_cells", std::move(fvList));
+            NopReportBoxOnly(&rep);
         }
         {
             std::vector<std::string> added;
