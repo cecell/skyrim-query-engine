@@ -60,7 +60,7 @@ skqeedit ops                                                       every op with
 | `add-condition` / `move-condition` | `form`, `condition` | CTDA conditions, checked as the Creation Kit does |
 | `vmad-*` | `form`, ... | scripts, properties, fragments, aliases (see `skqeedit ops`) |
 | `add-master` / `remove-master` | `name` | masters, placed by the load order rules (`redirect` to move references) |
-| `sort-masters` / `clean-masters` | | order masters by load order / drop unused ones |
+| `sort-masters` / `clean-masters` | | order masters by load order / drop unneeded ones (rules 1 to 3 below, step 11) |
 | `set-header` | any of `author`, `description`, `version`, `esm`, `esl`, `nextObjectId` | the TES4 header |
 | `set-form-version` | `form`, `version` | a record's form version |
 | `refresh-header` / `rebuild-onam` | | record count, next object ID, ONAM |
@@ -326,12 +326,8 @@ saved in `--out-dir` under the name the op chose (`patch_name`, also `--out`). S
 10. Cleaning: a record the patch holds that is identical to the last copy among the patch's masters (not only to the defining master) is
    removed (`identical_removed`; a cell that still holds a changed child stays), then the records identical to their defining master
    (`clean-itm`). A navmesh the cleaning removed takes its navmesh info entry (NVMI) out of the patch's NAVI, as the Creation Kit does when it resaves a cleaned plugin (`navi_entries_dropped`); no entry is ever added by it.
-11. Masters nothing points at are removed (`clean-masters`), after the navmesh info is written, except a plugin that holds a copy of a
-   record the patch genuinely overrides (the Override Plugin, in load-order scope the LO Winning Plugins): the patch patches for it and must load
-   after it. A navmesh or a load door (the Necessary Records the patch changes) counts for every Scoped Plugin that holds a copy; the context records (cells, the world record, the navmesh
-   info map) never keep a master by themselves, since that would only change the sort order. The masters that stay only for
-   this are listed in `masters_kept_for_overrides`; **a plain `clean-masters` on the patch removes them** (nothing in the patch points at them), and the patch would load
-   before the plugins it patches for: do not run it on a patch of this op.
+11. Masters (`clean-masters`, after the ITMs are cleaned and the navmesh info is written, so a master only a removed record needed goes): a master stays when a record that is left (1) holds a FormID of it, (2) overrides a record whose winning copy before the plugin is the master's (the load order up to the plugin; with no load order, the plugin's masters in list order), unless the plugin's copy is the very same record, or (3) is a navmesh with edge links, or a navmesh info map (NAVI) with path steps, into a navmesh whose winning copy before the plugin is the master's (the triangle indexes are that version's). Context copies identical to the winner's (cells, the world record) keep nothing; the navmesh info map, which the op rewrites, does. The result lists each kept master in `masters_kept` (`master`, `rule` 1/2/3, an `example` record);
+   `masters_kept_for_overrides` is the part kept by rule 2 or 3 only (nothing in the patch points at it). A plain `clean-masters` on the patch (with `--data`, and `--load-order` if the patch is placed in one) applies the same rules and keeps them.
 Then the patch is ESL-flagged when it qualifies (it holds overrides only; `--esl no` leaves it).
 
 The road path list (NVPP) is copied as it was, never recomputed (the Creation Kit takes the navmesh out of the paths and rebuilds the road markers): when the dropped navmesh

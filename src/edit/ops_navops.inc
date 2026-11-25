@@ -52,7 +52,7 @@
         if (undelete) s.push_back("Undelete first: the deleted flag goes and the navmesh is filled again from the last version of it among the plugin's masters (none: refused, delete-navmesh is the way). Then the same as below.");
         s.push_back("Yes, 1: if the navmesh is overridden later in the load order, the Compiled Masters are listed: the five base masters, the plugin that holds the navmesh (Dropped NAVM Plugin) and its masters, the Override Plugin and its masters, in load order.");
         s.push_back("Yes, 2: scope. The patch holds the Necessary Records of the Relevant CELLs (the navmesh's cell and, outdoors, its existing orthogonal neighbours): their winning navmeshes, and the load doors (a door reference with a teleport) found by position, persistent ones stored under the world's persistent cell included. The whole load order is scanned for the plugins that hold winning Necessary Records (LO Winning Plugins). A plugin counts as LO Winning Plugin when it holds a winning navmesh or load door there, or wins a Relevant CELL or the world record. Only the Dropped NAVM Plugin and the Override Plugin (or plugins already among the Compiled Masters): the Compiled Masters are the Scoped Plugins and nothing is asked. Otherwise patch_scope is asked: pair (only the Dropped NAVM Plugin and the Override Plugin) or load-order (every plugin and record found).");
-        s.push_back("Yes, 3: masters, in load order: pair: the Compiled Masters; load-order: those plus the LO Winning Plugins and their masters. At the end the masters that neither a FormID points at nor hold a copy of a record the patch overrides are taken out.");
+        s.push_back("Yes, 3: masters, in load order: pair: the Compiled Masters; load-order: those plus the LO Winning Plugins and their masters. At the end the masters the patch does not need (see step 11) are taken out.");
         s.push_back("Yes, 4: the name, at most 80 characters with the extension: '<Dropped> LO NAVM patch.esp' (load-order), '<Dropped>-<Override> patch.esp' (pair; '<Dropped> patch.esp' with no override). Too long: camel case without spaces, then every base name cut by the same number of characters. A name that exists (in the data folder or the output folder) is refused (patch_name_exists; name sets one, patch_name_numbered adds a number). The patch is ESL-flagged when it qualifies (esl auto).");
         s.push_back("Yes, 5: the winning versions of the Relevant CELLs, as context, from the Scoped Plugins.");
         s.push_back("Yes, 6: the original navmesh from the Dropped NAVM Plugin (never another plugin's copy), then every other winning navmesh of the Relevant CELLs and the winning load doors in them, from the Scoped Plugins.");
@@ -60,7 +60,7 @@
         s.push_back("Yes, 8: whatever else the finalize of the cell has to write is copied by it from the Scoped Plugins and listed (step8_added).");
         s.push_back("Yes, 9: the navmesh is dropped (every vertex down so the lowest is at -29999). Door markers: each load door whose teleport marker lay on the navmesh (as the load order's winning copy or the Dropped NAVM Plugin's had it) and now lies on no other live navmesh of the cell gets a new marker in front of it (door-markers fix, the default; door-markers report only lists them): the partner door's XTEL position and heading are written in the patch, up to 300 units from the door; a door with no place is listed in doors_for_manual_handling with the reason. Doors whose XNDP names the dropped navmesh are in the patch. Then the navmesh's cell (and the cell a moved marker lies in) is finalized in the patch, which rebuilds the navmesh info (NAVI); an XNDP that still names the dropped navmesh is taken off.");
         s.push_back("Yes, 10: records identical to the copy their masters give them (the last copy among the patch's masters) are removed, cells that hold changed children stay; then records identical to their defining master (clean-itm).");
-        s.push_back("Yes, 11: masters nothing points at are removed (clean-masters), last, after the navmesh info; a plugin that holds a copy of a record the patch overrides stays (the patch patches for it).");
+        s.push_back("Yes, 11: masters, last, after the cleaning and the navmesh info: a master stays when (1) a record left in the patch has a FormID of it, (2) a record left overrides a record whose winning copy before the patch (the load order up to it) is that master's (unless the patch's copy is the same record), or (3) a navmesh left has edge links, or the navmesh info map path steps, into a navmesh whose winning copy before the patch is that master's (the triangle indexes are that version's). The others are removed (clean-masters). masters_kept says which rule kept each and an example.");
         Value l = Value::List();
         for (const std::string& x : s) l.Items().push_back(Value::Str(x));
         return l;
@@ -1256,36 +1256,28 @@
             rep.Set("navi_entries_dropped", Value::Int(static_cast<int64_t>(entriesGone)));
             rep.Set("navi_lists_fixed", Value::Int(static_cast<int64_t>(listsFixed)));
         }
-        // 11. masters: one nothing points at stays when its plugin holds a copy of a record the patch genuinely changes (the patch patches
-        // for it): a navmesh or a load door (the Necessary Records) counts for every scoped plugin that holds a copy. Context records (the
-        // cells, the world record, the navmesh info map) never keep a master by themselves: that would only change the sort order.
+        // 11. masters, after the cleaning and the navmesh info are final: a master stays when a record that is left points at it (1), overrides
+        // a record whose winning copy before the patch is its (2), or has edge links or path steps into a navmesh whose winner is its (3).
+        // Records the cleaning removed need nothing. (OpCleanMasters has the rule.)
         {
             const std::vector<std::string> mastersBefore = e.masters_;
-            std::set<std::string> keepLow;
-            for (const std::string& form : NopDocForms()) {
-                const std::string type = form.substr(0, form.find(' '));
-                const std::string fkey = navfin::LowerKey(form.substr(form.find(' ') + 1));
-                if (type == "NAVI" || type == "WRLD" || type == "CELL") continue;
-                for (const std::string& sname : scoped) {
-                    const NopFile* f = lo.Find(sname);
-                    if (f && NopRecordIn(*f->nf->plugin, fkey)) keepLow.insert(Lower(sname));
-                }
-            }
             Value cm = Value::Map();
             cm.Set("op", Value::Str("clean-masters"));
-            Value keepList = Value::List();
-            // The masters that stay only because of that rule (nothing in the patch points at them): clean-masters on the patch alone would
-            // remove them, and the patch would load before the plugins it patches for.
-            std::vector<std::string> keptForOverrides;
-            for (size_t mi = 0; mi < mastersBefore.size(); ++mi) {
-                const std::string& m = mastersBefore[mi];
-                if (!keepLow.count(Lower(m))) continue;
-                keepList.Items().push_back(Value::Str(m));
-                if (!MasterUsed(static_cast<uint32_t>(mi))) keptForOverrides.push_back(m);
-            }
-            rep.Set("masters_kept_for_overrides", NopStrList(keptForOverrides));
-            cm.Set("keep", std::move(keepList));
+            cm.Set("report", Value::Bool(true));
             if (!OpCleanMasters(cm)) return false;
+            std::vector<std::string> keptOther;
+            Value keptList = Value::List();
+            for (const MasterKeepNote& k : masterKeeps_) {
+                Value kv = Value::Map();
+                kv.Set("master", Value::Str(k.master));
+                kv.Set("rule", Value::Int(k.rule));
+                kv.Set("example", Value::Str(k.example));
+                keptList.Items().push_back(std::move(kv));
+                if (k.rule != 1) keptOther.push_back(k.master);
+            }
+            rep.Set("masters_kept", std::move(keptList));
+            // Kept by the winner rules only (nothing in the patch points at them).
+            rep.Set("masters_kept_for_overrides", NopStrList(keptOther));
             std::vector<std::string> removed;
             for (const std::string& m : mastersBefore)
                 if (std::find_if(e.masters_.begin(), e.masters_.end(), [&](const std::string& x) { return Lower(x) == Lower(m); }) == e.masters_.end()) removed.push_back(m);

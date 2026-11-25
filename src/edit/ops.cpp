@@ -6382,11 +6382,51 @@ struct Editor::Impl {
                 keep.insert(Lower(name.AsString()));
             }
         }
+        // Masters nothing points at that the plugin still needs: by the winners of what it overrides or links into (ops_masters.inc).
+        const bool report = BoolOr(op, "report", false);
+        masterKeeps_.clear();
+        std::map<size_t, MasterKeepNote> needed;
+        std::map<size_t, std::string> unjudged;
+        std::map<size_t, std::string> byPointer;  // report: the first use of a master a FormID points at
+        {
+            std::set<size_t> candidates;
+            for (size_t m = 0; m < e.masters_.size(); ++m) {
+                if (keep.count(Lower(e.masters_[m]))) continue;
+                if (MasterUsed(static_cast<uint32_t>(m))) {
+                    if (report) {
+                        std::vector<std::string> first;
+                        UsesOf(static_cast<uint32_t>(m), &first, 1);
+                        byPointer[m] = first.empty() ? std::string() : first.front();
+                    }
+                    continue;
+                }
+                candidates.insert(m);
+            }
+            if (BoolOr(op, "winners", true)) {
+                if (!MasterWinnerNeeds(op, candidates, &needed, &unjudged)) return false;
+            }
+        }
+        if (report) {
+            for (size_t m = 0; m < e.masters_.size(); ++m) {
+                if (byPointer.count(m)) masterKeeps_.push_back({e.masters_[m], 1, byPointer[m]});
+                else if (needed.count(m)) masterKeeps_.push_back(needed[m]);
+            }
+        }
         std::vector<std::string> removed;
+        // Removing from the end keeps the lower indexes the ones judged above.
         for (int m = static_cast<int>(e.masters_.size()) - 1; m >= 0; --m) {
             uint32_t mm = static_cast<uint32_t>(m);
             if (keep.count(Lower(e.masters_[mm]))) continue;
             if (MasterUsed(mm)) continue;
+            if (auto n = needed.find(mm); n != needed.end()) {
+                res.notes.push_back(e.masters_[mm] + " is kept although nothing points at it (rule " + std::to_string(n->second.rule) + "): " + n->second.example);
+                continue;
+            }
+            if (auto u = unjudged.find(mm); u != unjudged.end()) {
+                Warn(e.masters_[mm] + " is kept although nothing points at it: " + u->second +
+                     "; give --data (and --load-order) so it can be judged, name it in keep, or take it out with remove-master");
+                continue;
+            }
             std::string name = e.masters_[m];
             std::string low;
             if (e.masters_.size() == 1 && !(low = OwnLowIdUse()).empty()) {
@@ -9908,6 +9948,7 @@ struct Editor::Impl {
 #include "edit/ops_regen.inc"
 #include "edit/ops_regen_loc.inc"
 #include "edit/ops_navops.inc"
+#include "edit/ops_masters.inc"
 #include "edit/ops_navprims.inc"
 
     bool Dispatch(const Value& op) {
@@ -11600,9 +11641,16 @@ const char* OpHelp() {
       the current order). FormIDs pointing at moved masters are rewritten.
       Masters in a circle (through their own masters, this plugin included):
       refused (master_order).
-  {"op":"clean-masters"[,"keep":["Skyrim.esm"]][,"force":true]}
-      Every master nothing points at is removed and the
-      indexes above it move down; masters named in keep stay. With HEDR below
+  {"op":"clean-masters"[,"keep":["Skyrim.esm"]][,"force":true][,"winners":false]}
+      Every master the plugin does not need is removed and the indexes above it
+      move down; masters named in keep stay. A master is needed when a FormID
+      points at it, when the plugin overrides a record whose winning copy before
+      the plugin is that master's (unless the copy is the same record), or when
+      a navmesh of the plugin has edge links, or its navmesh info map path steps,
+      into a navmesh whose winner is that master's (triangle indexes). The
+      winners are read from the data folder (the load order up to the plugin
+      with --load-order, else the masters); without data such masters stay with
+      a warning. "winners":false skips that check. With HEDR below
       1.71 an object ID below 0x800 reads as Skyrim.esm's under any index, so
       it keeps Skyrim.esm as well. Values that look
       like FormIDs of this plugin the catalog doesn't mark refuse it unless force.
