@@ -395,6 +395,7 @@ if(SKQE_EDIT)
         src/edit/nav_doormarker.cpp
         src/edit/nav_finalize_view.cpp
         src/edit/nav_ops.cpp
+        src/edit/nav_nvpp.cpp
         src/edit/nav_prims.cpp
         src/edit/nav_integrity.cpp
         src/edit/nav_overlap.cpp

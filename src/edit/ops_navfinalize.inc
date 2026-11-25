@@ -1349,7 +1349,7 @@
                  "so that the neighbours no longer sit on the edges they belong to; " + std::to_string(turned) + " turned over here (clockwise rewind does what the Creation Kit does; the default only lists them: write counter-clockwise triangles instead)");
         }
         if (!out.oneWay.empty()) Warn(std::to_string(out.oneWay.size()) + " one-way portal(s) into the cell's navmeshes (no portal back) were removed");
-        if (view.lastNavi && !naviWrites.empty()) Warn("NVPP (the road path list) is copied as the last NAVI has it, not recomputed");
+        if (view.lastNavi && !naviWrites.empty()) Warn("NVPP (the road path list) is copied as the last NAVI has it, not recomputed (paths through a navmesh this run deletes are re-routed)");
         if (!view.lastNavi && !naviWrites.empty()) Warn("no plugin of the load order has a NAVI record: the navmesh info entries were not written");
 
         {
@@ -1526,17 +1526,6 @@
             // A navmesh this plugin made and no longer saves: what else may still name it.
             if (LowerKey(ids.Owner(h)) == LowerKey(doc.name())) {
                 const uint32_t objId = static_cast<uint32_t>(std::strtoul(ids.text[h].substr(ids.text[h].rfind(':') + 1).c_str(), nullptr, 16)) & 0xFFFFFF;
-                const uint32_t selfWord = SelfIndex() << 24 | objId;
-                for (const auto& s : selfScan->naviSubs) {
-                    if (s.sig != "NVPP") continue;
-                    bool hit = false;
-                    for (size_t o = 0; !hit && o + 4 <= s.bytes.size(); o += 4)
-                        hit = (static_cast<uint32_t>(s.bytes[o]) | static_cast<uint32_t>(s.bytes[o + 1]) << 8 | static_cast<uint32_t>(s.bytes[o + 2]) << 16 | static_cast<uint32_t>(s.bytes[o + 3]) << 24) == selfWord;
-                    if (hit) {
-                        Warn(navName(h) + " is named by the NVPP (preferred path list) of " + doc.name() + "'s NAVI: the entry is left as it is");
-                        break;
-                    }
-                }
                 for (const std::string& lname : FinLaterNames()) {
                     NavFile* lf = NavOpenFile(cache, lname);
                     if (!lf->plugin) continue;
@@ -1682,6 +1671,12 @@
             const std::string name = e.masters_[k];
             if (RemoveMasterAt(static_cast<uint32_t>(k), false)) Changed(doc.name(), "remove-master", name, std::to_string(k), "");
             else res = keep;
+        }
+        // The road paths that ran through a navmesh this run deleted are re-routed (nav_nvpp.h).
+        if (!gone.empty()) {
+            std::map<std::string, navnvpp::Use> assume;
+            for (Handle h : gone) assume[ids.text[h]] = navnvpp::Use::Deleted;
+            if (!NopNvppRepair(assume, &rep, BoolOr(op, "force", false))) return false;
         }
         if (!RefreshHedr()) return false;
         res.report = JsonOf(rep);
