@@ -6,10 +6,13 @@
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <memory>
 #include <set>
 #include <unordered_map>
 
 #include "edit/nav_integrity.h"
+#include "nif/nif_lib.h"
+#include "nif/nif_source.h"
 #include "pattern_value.h"
 
 namespace skqe::edit::navmark {
@@ -114,13 +117,19 @@ void RotationMatrix(V3 rot, double m[3][3]) {
 }
 
 Obb MakeObb(const int16_t obnd[6], V3 pos, V3 rot, double scale, const std::string& ref) {
+    const double box[6] = {static_cast<double>(obnd[0]), static_cast<double>(obnd[1]), static_cast<double>(obnd[2]),
+                           static_cast<double>(obnd[3]), static_cast<double>(obnd[4]), static_cast<double>(obnd[5])};
+    return MakeObbBox(box, pos, rot, scale, ref);
+}
+
+Obb MakeObbBox(const double box[6], V3 pos, V3 rot, double scale, const std::string& ref) {
     Obb b;
     b.ref = ref;
     double m[3][3];
     RotationMatrix(rot, m);
     double lc[3];
     for (int a = 0; a < 3; ++a) {
-        const double lo = obnd[a], hi = obnd[a + 3];
+        const double lo = box[a], hi = box[a + 3];
         lc[a] = (lo + hi) * 0.5 * scale;
         b.h[a] = std::fabs(hi - lo) * 0.5 * std::fabs(scale);
     }
@@ -269,6 +278,25 @@ double LowestFreeZ(double x, double y, double start, double radius, double heigh
     return z;
 }
 
+// The floor of an interior: from startZ going down, the first box met. A box is met going down when its top (over the
+// probe column) is at or below startZ; the highest such top is the first one met. A box that spans startZ (a wall, a
+// table taller than the start) has its top above it and is not a floor.
+Floor FindFloor(const std::vector<Obb>& objects, double x, double y, double startZ, double probeRadius) {
+    Floor f;
+    for (const Obb& o : objects) {
+        double lo, hi;
+        if (!ZRangeInPrism(o, x, y, probeRadius, &lo, &hi)) continue;
+        if (hi > startZ + kEps) continue;
+        if (!f.found || hi > f.z) {
+            f.found = true;
+            f.z = hi;
+            f.ref = o.ref;
+            f.nifCollision = o.nifCollision;
+        }
+    }
+    return f;
+}
+
 // ============================================================================================================
 // The procedure
 // ============================================================================================================
@@ -353,6 +381,7 @@ Result PlaceDoorMarker(const Obb& door, const V3* existingMarker, const Scene& s
         t.y = f.cy + f.ny * pr.step * k;
         // 1. The Highest Z Pos at the new position.
         double start;
+        Floor floor;
         if (scene.land) {
             if (!scene.land->HeightAt(t.x, t.y, &start)) {
                 t.outcome = "no_land";
@@ -360,7 +389,17 @@ Result PlaceDoorMarker(const Obb& door, const V3* existingMarker, const Scene& s
                 continue;
             }
         } else {
-            start = f.baseZ - pr.interiorBelow;
+            // An interior: no landscape. From the door's z going down, the first placed reference with collision is the floor.
+            const double doorZ = scene.hasDoorZ ? scene.doorZ : f.baseZ;
+            floor = FindFloor(scene.objects, t.x, t.y, doorZ + pr.floorSearchUp, pr.floorProbeRadius);
+            if (!floor.found) {
+                t.outcome = "no_floor";
+                R.trace.push_back(t);
+                continue;
+            }
+            start = floor.z;
+            t.floorRef = floor.ref;
+            t.floorSource = floor.nifCollision ? "nif" : "obnd";
         }
         const double H = LowestFreeZ(t.x, t.y, start, pr.searchRadius >= 0 ? pr.searchRadius : pr.radius, pr.searchHeight >= 0 ? pr.searchHeight : pr.height, scene.objects);
         t.hasZ = true;
@@ -420,6 +459,8 @@ Result PlaceDoorMarker(const Obb& door, const V3* existingMarker, const Scene& s
         R.trace.push_back(t);
         R.placed = true;
         R.pos = at;
+        R.floorRef = t.floorRef;
+        R.floorSource = t.floorSource;
         R.rotZ = static_cast<float>(std::atan2(f.nx, f.ny));  // facing away from the door: heading 0 faces +y, +90 degrees faces +x
         R.steps = k;
         return R;
@@ -577,6 +618,7 @@ bool MarkerEdid(const std::string& edidLow) {
 struct BaseFacts {
     bool found = false, solid = false, marker = false, zeroBox = false;
     int16_t obnd[6] = {0, 0, 0, 0, 0, 0};
+    std::string model;  // MODL: relative to Meshes
 };
 
 // The landscape of the cells gx0..gx1 x gy0..gy1 of a world into out->land. A cell the world has no LAND for takes the
@@ -768,8 +810,9 @@ bool Gather(const std::vector<const Plugin*>& order, const GatherArea& area, con
             if (k.ok && Winner(infos, k, &w) && !(w.rec->flags & 0x20)) {
                 bf.found = true;
                 bf.solid = SolidType(w.rec->type);
-                const std::vector<Field> fs = FieldsOf(*infos[w.plugin].p, *w.rec, {"EDID", "OBND"});
+                const std::vector<Field> fs = FieldsOf(*infos[w.plugin].p, *w.rec, {"EDID", "OBND", "MODL"});
                 const Value* e = FieldValue(fs, "EDID");
+                if (const Value* ml = FieldValue(fs, "MODL")) bf.model = ml->IsString() ? ml->AsString() : std::string();
                 bf.marker = e && e->IsString() && MarkerEdid(Lower(e->AsString()));
                 const Value* ob = FieldValue(fs, "OBND");
                 bool zero = true;
@@ -813,29 +856,61 @@ bool Gather(const std::vector<const Plugin*>& order, const GatherArea& area, con
                 ++out->stats.notSolid;
                 continue;
             }
-            if (bf.zeroBox) {
-                ++out->stats.noObnd;
-                continue;
+            // The shapes: the mesh's solid collision objects where a mesh reader is given, else (or when the mesh cannot be
+            // read) the base's OBND box.
+            std::vector<std::array<double, 6>> shapes;
+            bool fromNif = false;
+            if (opt.collision) {
+                if (bf.model.empty()) {
+                    ++out->stats.noCollision;
+                    ++out->stats.noCollisionModels[""];
+                    continue;
+                }
+                const MeshCollision mc = opt.collision(bf.model);
+                if (mc.status == MeshCollision::NoCollision) {
+                    ++out->stats.noCollision;
+                    ++out->stats.noCollisionModels[bf.model];
+                    continue;
+                }
+                if (mc.status == MeshCollision::Boxes) {
+                    shapes = mc.boxes;
+                    fromNif = true;
+                } else {
+                    ++out->stats.meshesUnreadable;
+                }
+            }
+            if (!fromNif) {
+                if (bf.zeroBox) {
+                    ++out->stats.noObnd;
+                    continue;
+                }
+                shapes.push_back({static_cast<double>(bf.obnd[0]), static_cast<double>(bf.obnd[1]), static_cast<double>(bf.obnd[2]),
+                                  static_cast<double>(bf.obnd[3]), static_cast<double>(bf.obnd[4]), static_cast<double>(bf.obnd[5])});
             }
             const V3 pos{static_cast<float>(Num(data->Find("pos_x"))), static_cast<float>(Num(data->Find("pos_y"))), static_cast<float>(Num(data->Find("pos_z")))};
             const V3 rot{static_cast<float>(Num(data->Find("rot_x"))), static_cast<float>(Num(data->Find("rot_y"))), static_cast<float>(Num(data->Find("rot_z")))};
             const Value* xs = FieldValue(fs, "XSCL");
             double scale = xs ? Num(xs, 1.0) : 1.0;
             if (!(scale > 0)) scale = 1.0;
-            Obb box = MakeObb(bf.obnd, pos, rot, scale, infos[w.plugin].p->FormKey(w.rec->formId));
-            // Keep a box that reaches the area (its x, y bounds).
-            const double ex = std::fabs(box.ax[0][0]) * box.h[0] + std::fabs(box.ax[1][0]) * box.h[1] + std::fabs(box.ax[2][0]) * box.h[2];
-            const double ey = std::fabs(box.ax[0][1]) * box.h[0] + std::fabs(box.ax[1][1]) * box.h[1] + std::fabs(box.ax[2][1]) * box.h[2];
-            if (box.c[0] + ex < area.x0 || box.c[0] - ex > area.x1 || box.c[1] + ey < area.y0 || box.c[1] - ey > area.y1) {
-                ++out->stats.outsideArea;
-                continue;
+            const std::string refKey = infos[w.plugin].p->FormKey(w.rec->formId);
+            for (const std::array<double, 6>& sh : shapes) {
+                Obb box = MakeObbBox(sh.data(), pos, rot, scale, refKey);
+                box.nifCollision = fromNif;
+                // Keep a box that reaches the area (its x, y bounds).
+                const double ex = std::fabs(box.ax[0][0]) * box.h[0] + std::fabs(box.ax[1][0]) * box.h[1] + std::fabs(box.ax[2][0]) * box.h[2];
+                const double ey = std::fabs(box.ax[0][1]) * box.h[0] + std::fabs(box.ax[1][1]) * box.h[1] + std::fabs(box.ax[2][1]) * box.h[2];
+                if (box.c[0] + ex < area.x0 || box.c[0] - ex > area.x1 || box.c[1] + ey < area.y0 || box.c[1] - ey > area.y1) {
+                    ++out->stats.outsideArea;
+                    continue;
+                }
+                if (opt.ignoreBoxHalfOver > 0 && (std::max(ex, ey) > opt.ignoreBoxHalfOver)) {
+                    ++out->stats.bigBoxes;
+                    continue;
+                }
+                out->objects.push_back(std::move(box));
+                ++out->stats.objects;
+                ++(fromNif ? out->stats.nifBoxes : out->stats.obndBoxes);
             }
-            if (opt.ignoreBoxHalfOver > 0 && (std::max(ex, ey) > opt.ignoreBoxHalfOver)) {
-                ++out->stats.bigBoxes;
-                continue;
-            }
-            out->objects.push_back(std::move(box));
-            ++out->stats.objects;
         }
     }
 
@@ -885,8 +960,92 @@ bool Gather(const std::vector<const Plugin*>& order, const GatherArea& area, con
     return true;
 }
 
+MeshCollision CollisionFromInspect(const Value& inspect) {
+    MeshCollision mc;
+    mc.status = MeshCollision::NoCollision;
+    const Value* sec = inspect.kind() == Value::Kind::Map ? inspect.Find("collision") : nullptr;
+    if (!sec) sec = &inspect;
+    const Value* objs = sec->kind() == Value::Kind::Map ? sec->Find("objects") : nullptr;
+    if (!objs || objs->kind() != Value::Kind::List) return mc;
+    for (const Value& o : objs->Items()) {
+        if (o.kind() != Value::Kind::Map) continue;
+        const Value* solid = o.Find("solid");
+        if (!solid || solid->kind() != Value::Kind::Bool || !solid->AsBool()) continue;
+        nif::Box b;
+        if (!nif::BoxFromJson(o.Find("aabb"), &b)) continue;
+        mc.boxes.push_back({b.min[0], b.min[1], b.min[2], b.max[0], b.max[1], b.max[2]});
+    }
+    if (!mc.boxes.empty()) mc.status = MeshCollision::Boxes;
+    return mc;
+}
+
+namespace {
+
+// The meshes of a Data folder, read the way the game would: the loose file, else the archive the game loads last that holds it.
+// The archives are opened once (their indexes are large), on the first mesh asked for.
+struct MeshReader {
+    std::wstring dataDir, loadOrder;
+    bool opened = false;
+    std::vector<std::unique_ptr<nif::MeshArchive>> loaded;    // game order, earliest first
+    std::vector<std::unique_ptr<nif::MeshArchive>> unloaded;  // archives nothing loads by name: last resort
+    std::unordered_map<std::string, MeshCollision> cache;
+
+    void Open() {
+        opened = true;
+        std::vector<std::wstring> unloadedNames;
+        const std::vector<std::wstring> order = nif::GameArchiveOrder(dataDir, loadOrder, &unloadedNames);
+        const std::set<std::wstring> un(unloadedNames.begin(), unloadedNames.end());
+        auto open = [&](const std::wstring& name, std::vector<std::unique_ptr<nif::MeshArchive>>* into) {
+            auto a = std::make_unique<nif::MeshArchive>();
+            std::string err;
+            if (a->Open(dataDir + L"\\" + name, &err)) into->push_back(std::move(a));
+        };
+        for (const std::wstring& n : order)
+            if (!un.count(n)) open(n, &loaded);
+        for (const std::wstring& n : unloadedNames) open(n, &unloaded);
+    }
+
+    bool Read(const std::string& inner, std::vector<uint8_t>* bytes) {
+        std::wstring loose = dataDir + L"\\";
+        for (unsigned char c : inner) loose.push_back(static_cast<wchar_t>(c));
+        std::string err;
+        if (nif::ReadWholeFile(loose, bytes, &err)) return true;
+        if (!opened) Open();
+        for (size_t k = loaded.size(); k-- > 0;)
+            if (loaded[k]->Find(inner, bytes, &err) == nif::FindStatus::Found) return true;
+        for (size_t k = unloaded.size(); k-- > 0;)
+            if (unloaded[k]->Find(inner, bytes, &err) == nif::FindStatus::Found) return true;
+        return false;
+    }
+
+    MeshCollision Collision(const std::string& model) {
+        const std::string key = nif::NormalizeMeshPath("meshes\\" + model);
+        auto it = cache.find(key);
+        if (it != cache.end()) return it->second;
+        MeshCollision mc;  // Unavailable until a read and parse succeed
+        std::vector<uint8_t> bytes;
+        if (Read(key, &bytes)) {
+            Value v;
+            const nif::Error e = nif::InspectValue(bytes.data(), bytes.size(), nif::kWhatCollision, &v);
+            if (e.ok()) mc = CollisionFromInspect(v);
+        }
+        cache.emplace(key, mc);
+        return mc;
+    }
+};
+
+}  // namespace
+
+CollisionProvider MakeNifCollisionProvider(const std::wstring& dataDir, const std::wstring& loadOrder) {
+    if (!nif::Built()) return CollisionProvider();
+    auto reader = std::make_shared<MeshReader>();
+    reader->dataDir = dataDir;
+    reader->loadOrder = loadOrder;
+    return [reader](const std::string& model) { return reader->Collision(model); };
+}
+
 DoorPlacement PlaceForDoor(const std::vector<const Plugin*>& order, const std::string& doorRef, const std::vector<std::string>& droppedNavs, const Params& params, double ignoreBoxHalfOver,
-                           const std::vector<std::string>& navPlugins) {
+                           const std::vector<std::string>& navPlugins, const CollisionProvider& collision) {
     DoorPlacement dp;
     const std::vector<PlugInfo> infos = Infos(order);
     const Key dk = ParseKey(doorRef);
@@ -966,6 +1125,7 @@ DoorPlacement PlaceForDoor(const std::vector<const Plugin*>& order, const std::s
     go.excludeNavs = droppedNavs;
     go.ignoreBoxHalfOver = ignoreBoxHalfOver;
     go.navPlugins = navPlugins;
+    if (ga.interior || params.meshCollisionExterior) go.collision = collision;
     Gathered g;
     std::string err;
     if (!Gather(order, ga, go, &g, &err)) {
@@ -980,6 +1140,8 @@ DoorPlacement PlaceForDoor(const std::vector<const Plugin*>& order, const std::s
     dp.navsConsidered = navs.size();
     Scene scene;
     if (!ga.interior) scene.land = &g.land;
+    scene.doorZ = dp.doorPos.z;
+    scene.hasDoorZ = true;
     scene.objects = std::move(g.objects);
     dp.result = PlaceDoorMarker(door, dp.hasMarker ? &dp.marker : nullptr, scene, navs, params);
     return dp;

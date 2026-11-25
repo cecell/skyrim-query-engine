@@ -49,7 +49,7 @@ skqeedit ops                                                       every op with
 | `move-edge` | `form`, `triangle`, `edge`, `a`, `b` | set both end points (`{"x":..,"y":..,"z":..}`) of a triangle's edge (edge 0: vertex 0 to 1, 1: 1 to 2, 2: 2 to 0) |
 | `snap-edge-to-cell-border` | `form`, `triangle`, `edge` | put an open edge of an exterior navmesh onto the nearest cell line (cells are 4096 units) |
 | `finalize-navmesh` | `cell` (`split-tjunctions`, `empty-navmeshes`, `clockwise`, `grid`, `plan`) | what the Creation Kit's Finalize Cell does to a cell's navmeshes, from plugin data (needs `--data`, `--load-order`): portals along the borders, triangle grids, door links and XNDP, the save-time rules, the NAVI entries and bounds; only changed records are written (section below) |
-| `drop-navmesh`, `undelete-navmesh` | `navmesh` (`from`, `patch`, `scope`, `name`, `esl`, `out-dir`, `door-markers`, `door-marker-ignore-box-over`, the finalize options) | moves a navmesh to z -29999 and finalizes its cell, in a patch for the load order or in its plugin; undelete fills a deleted navmesh from its masters first (section below) |
+| `drop-navmesh`, `undelete-navmesh` | `navmesh` (`from`, `patch`, `scope`, `name`, `esl`, `out-dir`, `door-markers`, `door-marker-ignore-box-over`, `door-marker-collision`, the finalize options) | moves a navmesh to z -29999 and finalizes its cell, in a patch for the load order or in its plugin; undelete fills a deleted navmesh from its masters first (section below) |
 | `delete-navmesh` | `navmesh` | removes a navmesh the plugin made and every reference to it in the plugin (section below) |
 | `add-triangles` / `remove-triangles` | `form`, `vertices`, `triangles` / `triangles` (`prune-vertices`) | triangles appended, or taken out with their links and the others renumbered (section "Primitive navmesh ops") |
 | `flip-triangle` | `form`, `triangle` (`mode` ck, full) | reverse a triangle's winding, as the Creation Kit does or with every slot on its edge |
@@ -264,7 +264,7 @@ with `move-vertex`, `move-edge`, `snap-edge-to-cell-border` or `set NVNM` (guard
 ## Drop, undelete and delete a navmesh: `drop-navmesh`, `undelete-navmesh`, `delete-navmesh`
 
 ```
-skqeedit drop-navmesh --navmesh Owner.esm:XXXXXX --data <Data> --load-order <plugins.txt> [--from Plugin.esm] [--patch ask|yes|no|explain] [--scope ask|pair|load-order] [--name X.esp] [--esl auto|yes|no] [--door-markers fix|report] [--door-marker-ignore-box-over N] (--out-dir <folder> | --out <file>)
+skqeedit drop-navmesh --navmesh Owner.esm:XXXXXX --data <Data> --load-order <plugins.txt> [--from Plugin.esm] [--patch ask|yes|no|explain] [--scope ask|pair|load-order] [--name X.esp] [--esl auto|yes|no] [--door-markers fix|report] [--door-marker-ignore-box-over N] [--door-marker-collision auto|mesh|obnd] (--out-dir <folder> | --out <file>)
 skqeedit drop-navmesh Plugin.esm --navmesh .. --patch no --data .. --out Y.esm       the plugin that holds the navmesh is the document
 skqeedit undelete-navmesh --navmesh ..                                                   the same arguments
 skqeedit delete-navmesh Mine.esp --navmesh Mine.esp:000800 --data <Data> [--load-order ..] --out Y.esp
@@ -320,9 +320,24 @@ saved in `--out-dir` under the name the op chose (`patch_name`, also `--out`). S
    the XNDP (`doors_xndp_cleared`). The navmesh info entry of the dropped navmesh keeps the old island data otherwise (it says where the navmesh was), so the island data
    is made again for it (`island_data_box_only_for`): in a cell whose navmeshes overlap, the island section holds the box of the navmesh's triangle vertices at the new height
    (the box is the Creation Kit's to the bit) and no outline (0 triangles, 0 vertices); a warning says that the simplified outline of an overlapping cell is not reproduced (box only).
-   The other navmeshes of the cell keep what they hold. A cell whose navmeshes no longer overlap gets the plain box sections, as finalize makes them. Limits of the procedure: placed objects are boxes (OBND, with position, rotation and scale), not
-   real shapes; the OBND box of a building covers its porch and is not solid, so boxes whose half extent in x or y is over
-   `--door-marker-ignore-box-over` (default 700; 0 keeps every box) are left out. A door whose base has no OBND is left for manual handling.
+   The other navmeshes of the cell keep what they hold. A cell whose navmeshes no longer overlap gets the plain box sections, as finalize makes them.
+   Which side of the door the walk goes to: THE side the door's existing marker is on (the marker is very reliable: the side of the door's plane it lies
+   on, more than 1 unit off the plane). Only when the marker lies on the plane or is missing does the door's own local +Y decide (fallback).
+   Outdoors the first step's ground is the landscape (LAND heights). Indoors there is no landscape and no fixed offset below the door: at each step
+   the search starts at the door's z (its reference position, plus 20 units for a floor whose top is a little above the origin) and goes DOWN; the first
+   placed reference with collision that is met is the floor, and the marker stands on top of it (the free-space, raise and door-triangle checks run
+   from that floor). A step with no such floor is `no_floor`. A reference counts as having collision when its mesh has a solid collision object
+   (the NIF library's collision section: `--door-marker-collision auto`, the default, uses it indoors); a base with no model or whose mesh has no
+   solid collision object (lights, clutter with dynamic collision, effects, markers) does not count; a mesh that cannot be read falls back to the
+   base's OBND box. Each moved indoor marker reports its floor reference and `floor_source` (`nif` or `obnd`). Limits of the procedure: the NIF library
+   gives the BOUNDS of each solid collision object, not its triangles, so a mesh whose collision is one object for floor and walls together (cave and
+   mine kit pieces) has a box that reaches over the room: no floor is found there and the door goes to manual handling (measured: Skyrim.esm cell
+   03B698, 0 of 4 doors; houses and halls whose floors are separate statics, 5 of 5 within 66 units of the game's marker, same floor level). An
+   exact floor needs the library to export the collision triangles (the library has them; it has no accessor for them yet). Outdoors the placed objects
+   stay OBND boxes by default (`--door-marker-collision mesh` uses the collision bounds there too: measured on six Whiterun doors, 2 placed against 4 with OBND,
+   so it is not the default); the OBND box of a building covers its porch and is not solid, so boxes whose half extent in x or y is over
+   `--door-marker-ignore-box-over` (default 700; 0 keeps every box) are left out (collision bounds do not make this filter unnecessary: with them and no
+   filter 1 of 6 doors was placed). A door whose base has no OBND is left for manual handling when no mesh collision is used for it.
 10. Cleaning: a record the patch holds that is identical to the last copy among the patch's masters (not only to the defining master) is
    removed (`identical_removed`; a cell that still holds a changed child stays), then the records identical to their defining master
    (`clean-itm`). A navmesh the cleaning removed takes its navmesh info entry (NVMI) out of the patch's NAVI, as the Creation Kit does when it resaves a cleaned plugin (`navi_entries_dropped`); no entry is ever added by it.
