@@ -83,7 +83,7 @@
         for (const Record& r : self->records()) {
             if (r.type == "TES4") continue;
             const std::string key = LowerKey(self->FormKey(r.formId));
-            if ((r.formId >> 24) < masters.size()) {
+            if ((r.formId >> 24) < masters.size() && r.type != "NAVI") {  // the navmesh info map is one record every navmesh plugin overrides: its dependencies are rule 3's
                 MasterDep d;
                 d.rule = 2, d.key = key, d.stored = r.formId;
                 d.example = r.type + " " + self->FormKey(r.formId) + " (an override)";
@@ -214,20 +214,40 @@
             (*kept)[m] = std::move(n);
         };
 
-        // Rule 2: a record the plugin overrides that a candidate master also holds a copy of, differing from the plugin's. Only the
-        // candidates are asked, and the load order plays no part. Rule 3 keys no candidate holds are dropped here.
+        // Rule 2: a record the plugin overrides that a candidate master also holds a copy of, differing from the plugin's. A copy that is
+        // the very copy of some master (any of them) is context taken from it and adds no dependency on the others. Only the candidates
+        // are asked first, and the load order plays no part. Rule 3 keys no candidate holds are dropped here.
         std::vector<const MasterDep*> toWalk;
+        std::vector<const Opened*> everyMaster;  // read lazily, only when a candidate's copy differs
+        bool everyRead = false;
         for (const MasterDep& d : deps) {
             if (d.rule == 2) {
                 const Record* mine = nullptr;
+                std::vector<size_t> differing;
                 for (const auto& [m, o] : cand) {
                     if (kept->count(m)) continue;
                     const Record* theirs = recordOf(*o, d.owner, d.id);
                     if (!theirs) continue;
                     if (!mine) mine = self->Find(d.stored);
                     if (mine && NopSameRecord(*self, *mine, *o->p, *theirs)) continue;  // the very copy it has already: no dependency
-                    keepNote(m, 2, d, "differs from its copy in " + masters[m]);
+                    differing.push_back(m);
                 }
+                if (differing.empty() || !mine) continue;
+                if (!everyRead) {
+                    everyRead = true;
+                    for (const std::string& mn : masters)
+                        if (const Plugin* p = openPlugin(mn)) everyMaster.push_back(&infoOf(p));
+                }
+                bool context = false;
+                for (const Opened* o : everyMaster) {
+                    const Record* theirs = recordOf(*o, d.owner, d.id);
+                    if (theirs && NopSameRecord(*self, *mine, *o->p, *theirs)) {
+                        context = true;
+                        break;
+                    }
+                }
+                if (context) continue;
+                for (size_t m : differing) keepNote(m, 2, d, "differs from its copy in " + masters[m] + " and from every other master's");
             } else {
                 for (const auto& [m, o] : cand)
                     if (recordOf(*o, d.owner, d.id)) {

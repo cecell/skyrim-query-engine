@@ -1102,6 +1102,9 @@ std::vector<Value> FixOps(const CheckReport& report, const std::set<std::string>
         Value keep = Value::List();
         keep.Items().push_back(Value::Str("Skyrim.esm"));
         v.Set("keep", std::move(keep));
+        // The masters' copies and navmesh winners need the data folder; without it the FormID-only rule is the honest one.
+        if (dataDir.empty()) v.Set("winners", Value::Bool(false));
+        else v.Set("data", Value::Str(Narrow(dataDir)));
         ops.push_back(std::move(v));
     }
     if (fixes.count("sort-masters")) {

@@ -1631,8 +1631,9 @@ void TestCleanMastersWinners() {
         McResult plain = McClean(w, McPatch(Group(Label("WEAP"), 0, Rec("WEAP", 0, 0x02000800, Sub("EDID", Str("W"))))), false, false);
         CHECK(plain.r.ok && plain.masters.empty() && plain.r.warnings.empty());
     }
-    // A conflict patch keeps the master it patches for whether or not that master's copy is the one winning before the patch: Skyrim.esm's
-    // MISC 000800 has copies in A.esp and B.esp (B loads later); the patch holds B's copy exactly, so B adds nothing, but A's copy differs.
+    // A conflict patch keeps the masters it patches for whether or not their copy is the one winning before the patch: Skyrim.esm's
+    // MISC 000800 has copies in A.esp and B.esp (B loads later). A patch copy that is the very copy of one of them is context taken from it
+    // (nothing is kept for the other); a merged copy equal to none of them keeps both.
     {
         NopsWorld w5(L"skqeedit_mcw5");
         WriteSky(w5);
@@ -1643,11 +1644,11 @@ void TestCleanMastersWinners() {
         auto patchOf = [&](const char* edid) { return PluginWith(0, 0x800, misc(edid), {"Skyrim.esm", "A.esp", "B.esp"}); };
         for (bool lo : {true, false}) {
             McResult m = McClean(w5, patchOf("FromB"), true, lo);
-            CHECK(m.r.ok && m.masters == (V{"Skyrim.esm", "A.esp"}));
-            CHECK(McNote(m.r, "A.esp", "rule 2") && McNote(m.r, "A.esp", "differs"));
+            CHECK(m.r.ok && m.masters == (V{"Skyrim.esm"}));
             // A copy of its own differs from both: both stay.
             McResult both = McClean(w5, patchOf("FromC"), true, lo);
             CHECK(both.r.ok && both.masters == (V{"Skyrim.esm", "A.esp", "B.esp"}));
+            CHECK(McNote(both.r, "A.esp", "rule 2") && McNote(both.r, "A.esp", "differs"));
             // The very copy of A.esp and of B.esp (they are the same record here): neither stays.
         }
         WriteStub(w5.dir / L"B.esp", 0, {"Skyrim.esm"}, misc("FromA"));
@@ -1939,12 +1940,12 @@ void TestNavOpsBlackbox17() {
         CHECK(Has(masters, "ccEEJSSE001-Hstead.esm") && !Has(masters, "cceejsse001-hstead.esm"));
         // The plugins whose copies of the patched navmeshes the patch's links were made against stay masters (the patch patches for them):
         // without them a check that reads the masters only sees Skyrim.esm's neighbours, whose triangle counts the links do not fit.
-        // Update.esm stays for the door Update.esm:002F3C whose XNDP the patch removes. Every other master that holds a copy of the navmesh info map
-        // (NAVI 012FB4) stays too (rule 2: the patch's merged copy differs from each of theirs, wherever the load order puts the winner), the DLC
-        // masters and JK's Whiterun's Outskirts included.
+        // Update.esm stays for the door Update.esm:002F3C whose XNDP the patch removes. The navmesh info map (NAVI) never counts for rule 2; the
+        // re-routed paths of its NVPP have steps on navmeshes that Dawnguard.esm and JK's Whiterun's Outskirts win before the patch (rule 3), so those
+        // stay; HearthFires.esm and Dragonborn.esm go.
         CHECK(Has(masters, "RynsWhiterunCityLimits.esp") && Has(masters, "JKs Ryns Whiterun Exterior.esp") &&
               Has(masters, "JKs Ryns Whiterun Exterior - CC Tundra Homestead patch.esp") && Has(masters, "Update.esm"));
-        CHECK(Has(masters, "Dawnguard.esm") && Has(masters, "HearthFires.esm") && Has(masters, "Dragonborn.esm") && Has(masters, "JK's Whiterun's Outskirts.esp"));
+        CHECK(Has(masters, "Dawnguard.esm") && Has(masters, "JK's Whiterun's Outskirts.esp") && !Has(masters, "HearthFires.esm") && !Has(masters, "Dragonborn.esm"));
     }
 }
 
