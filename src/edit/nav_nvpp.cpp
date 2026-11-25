@@ -239,15 +239,13 @@ namespace {
 
 struct Whole {
     std::vector<std::string> path;  // empty: none
-    bool capped = false, blocked = false;
+    bool capped = false;
     size_t looked = 0;
 };
 
 struct Ctx {
     Graph& g;
     const RepairOptions& opt;
-    bool allowNew;               // a step may name a navmesh that needs a new master (changed for a look-ahead only)
-    bool sawBlock = false;       // a search skipped a navmesh because it needs a master that may not be added
     std::map<std::string, Use> uses;
     std::map<std::string, Graph::Name> names;
     // Interned navmeshes for the searches over the whole graph.
@@ -261,7 +259,7 @@ struct Ctx {
     std::unordered_map<std::string, int> ids;
     std::vector<Node> nodes;
     std::map<std::tuple<std::string, std::string, bool>, Whole> wholes;
-    Ctx(Graph& gr, const RepairOptions& o) : g(gr), opt(o), allowNew(o.allowNewMasters) {}
+    Ctx(Graph& gr, const RepairOptions& o) : g(gr), opt(o) {}
 
     Use U(const std::string& k) {
         auto it = uses.find(k);
@@ -276,11 +274,7 @@ struct Ctx {
     bool Nameable(const std::string& k) {
         const Graph::Name n = N(k);
         if (n == Graph::Name::Now) return true;
-        if (n == Graph::Name::Master) {
-            if (allowNew) return true;
-            sawBlock = true;
-        }
-        return false;
+        return false;  // Master / No: a re-route never names a navmesh the plugin cannot already refer to (no master is added for it)
     }
     bool Selected(const std::string& k) const { return !opt.only || opt.only->count(k) != 0; }
     // An unusable step the run has to deal with. A navmesh with no edge links on a path of one step is a marker with nowhere to go: not a step to re-route.
@@ -394,15 +388,10 @@ bool Shortest(Ctx& c, const std::string& a, const std::string& b, const std::set
 
 // The whole path from a to b (both included): the fewest steps over usable navmeshes. Remembered per pair.
 const Whole& SearchWhole(Ctx& c, const std::string& a, const std::string& b) {
-    const auto key = std::make_tuple(a, b, c.allowNew);
+    const auto key = std::make_tuple(a, b, false);
     auto it = c.wholes.find(key);
-    if (it != c.wholes.end()) {
-        if (it->second.blocked) c.sawBlock = true;
-        return it->second;
-    }
+    if (it != c.wholes.end()) return it->second;
     Whole w;
-    const bool before = c.sawBlock;
-    c.sawBlock = false;
     if (c.opt.searchLimit != 0) {
         std::vector<std::string> chain;
         if (Shortest(c, a, b, nullptr, &chain, &w.capped, &w.looked)) {
@@ -411,14 +400,12 @@ const Whole& SearchWhole(Ctx& c, const std::string& a, const std::string& b) {
             w.path.push_back(b);
         }
     }
-    w.blocked = c.sawBlock;
-    c.sawBlock = before || c.sawBlock;
     return c.wholes.emplace(key, std::move(w)).first->second;
 }
 
 struct Cand {
     bool have = false;
-    size_t total = 0, newMasters = 0, window = 0, lw = 0;  // newMasters: steps that name a navmesh whose owner would have to become a master
+    size_t total = 0, window = 0, lw = 0;
     long score = 0;
     double road = 0, length = 0;
     size_t ia = 0, ib = 0;
@@ -428,7 +415,6 @@ struct Cand {
 bool Better(const Cand& x, const Cand& best, bool windowLast) {
     if (!best.have) return true;
     if (x.total != best.total) return x.total < best.total;
-    if (x.newMasters != best.newMasters) return x.newMasters < best.newMasters;
     if (!windowLast) {
         if (x.window != best.window) return x.window < best.window;
         if (x.lw != best.lw) return x.lw < best.lw;
@@ -490,7 +476,6 @@ Plan FindFix(Ctx& c, const std::vector<Step>& path, bool hop, size_t at, const s
         x.have = true;
         x.total = n - (ib - ia - 1) + ch.size();
         x.window = static_cast<size_t>(lw + rw), x.lw = static_cast<size_t>(lw), x.ia = ia, x.ib = ib, x.chain = ch;
-        for (const std::string& k : ch) x.newMasters += c.N(k) == Graph::Name::Master;
         ScoreChain(c, hints, path[ia].key, ch, path[ib].key, &x);
         if (Better(x, best, c.opt.windowLast)) best = std::move(x);
     };
@@ -624,7 +609,6 @@ RepairResult Repair(Nvpp* v, Graph& g, const RepairOptions& opt) {
         const std::string from = grid ? fromOf[oi] : std::string(), to = grid ? toOf[oi] : std::string();
         struct GaveUp {
             std::string why;
-            std::vector<std::string> needs;
             bool capped = false;
         };
         std::map<std::string, GaveUp> gave;  // "s:key" a step, "h:a>b" a hop
@@ -654,44 +638,23 @@ RepairResult Repair(Nvpp* v, Graph& g, const RepairOptions& opt) {
             const std::string id = hop ? hopId(bad, bad2) : stepId(bad);
             const std::string what = hop ? "the hop from " + bad + " to " + bad2 + " has no edge link" : bad + " is " + UseText(use);
             if (!hop && path.size() == 1) {
-                gave[id] = {"the path is a marker's own and the marker is on a navmesh that is " + std::string(UseText(use)), {}, false};
+                gave[id] = {"the path is a marker's own and the marker is on a navmesh that is " + std::string(UseText(use)), false};
                 continue;
             }
             if (!hop && (k == 0 || k + 1 == path.size())) {
-                gave[id] = {std::string("the path ") + (k == 0 ? "starts" : "ends") + " on it and it is " + UseText(use) + " (a road marker's navmesh: the marker has to go, or the navmesh stay)", {}, false};
+                gave[id] = {std::string("the path ") + (k == 0 ? "starts" : "ends") + " on it and it is " + UseText(use) + " (a road marker's navmesh: the marker has to go, or the navmesh stay)", false};
                 continue;
             }
             std::set<std::string> hints;
             if (!hop)
                 for (const std::string& h : g.WasLinkedTo(bad)) hints.insert(h);
-            c.sawBlock = false;
             const Plan plan = FindFix(c, path, hop, k, hints);
             if (!plan.ok) {
                 GaveUp gu;
                 gu.capped = plan.capped;
                 std::string why = plan.capped ? "no route was found within the search limit of " + std::to_string(opt.searchLimit) + " navmeshes (the search stopped there: a route may exist)"
-                                              : "no route exists: no chain of linked usable navmeshes joins the steps around it (within " + std::to_string(opt.maxExtra) +
+                                              : "no route exists among the navmeshes of the plugin and its masters (no master is added for a route): no chain of linked usable navmeshes joins the steps around it (within " + std::to_string(opt.maxExtra) +
                                                     " steps either side), and none joins the path's two ends (" + std::to_string(plan.looked) + " navmeshes searched)";
-                if (!opt.allowNewMasters && c.sawBlock) {
-                    c.allowNew = true;
-                    const Plan look = FindFix(c, path, hop, k, hints);
-                    c.allowNew = false;
-                    if (look.ok) {
-                        std::set<std::string> owners;
-                        auto note = [&](const std::string& key) {
-                            if (c.N(key) == Graph::Name::Master && key.rfind(':') != std::string::npos) owners.insert(key.substr(0, key.rfind(':')));
-                        };
-                        if (look.whole)
-                            for (const std::string& key : look.path) note(key);
-                        else
-                            for (const std::string& key : look.cand.chain) note(key);
-                        gu.needs.assign(owners.begin(), owners.end());
-                        std::string list;
-                        for (const std::string& o : gu.needs) list += (list.empty() ? "" : ", ") + o;
-                        why = "a route exists through navmeshes of " + list + ", which " + (gu.needs.size() == 1 ? "is" : "are") +
-                              " not a master of the plugin and is not added unless asked (allow-new-masters); without it: " + why;
-                    }
-                }
                 gu.why = what + ": " + why;
                 gave[id] = std::move(gu);
                 continue;
@@ -743,16 +706,12 @@ RepairResult Repair(Nvpp* v, Graph& g, const RepairOptions& opt) {
                 x.path = oi, x.from = from, x.to = to, x.key = path[i].key;
                 if (kind == 1) x.key2 = path[i + 1].key;
                 x.use = kind == 0 ? c.U(path[i].key) : Use::Usable;
-                x.why = gi->second.why, x.needsMasters = gi->second.needs, x.capped = gi->second.capped;
+                x.why = gi->second.why, x.capped = gi->second.capped;
                 r.unresolved.push_back(std::move(x));
             }
         }
     }
     r.pathsChanged = changedPaths.size();
-    // The masters a route needs: from the final list (a step a later change dropped needs none).
-    for (const auto& path : v->paths)
-        for (const Step& st : path)
-            if (st.added && c.N(st.key) == Graph::Name::Master && st.key.rfind(':') != std::string::npos) r.mastersUsed.insert(st.key.substr(0, st.key.rfind(':')));
     return r;
 }
 

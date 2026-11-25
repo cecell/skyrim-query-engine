@@ -1083,6 +1083,15 @@ CollisionProvider MakeNifCollisionProvider(const std::wstring& dataDir, const st
     return [reader](const std::string& model) { return reader->Collision(model); };
 }
 
+bool IsPortalDoorBase(uint32_t fnamFlags, const std::string& model) {
+    if (fnamFlags & 0x02u) return true;  // the "Automatic Door" flag
+    std::string base = model;
+    const size_t cut = base.find_last_of(std::string(1, static_cast<char>(92)) + "/");
+    if (cut != std::string::npos) base = base.substr(cut + 1);
+    for (char& c : base) c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+    return base.rfind("autoloadmarker", 0) == 0;
+}
+
 DoorPlacement PlaceForDoor(const std::vector<const Plugin*>& order, const std::string& doorRef, const std::vector<std::string>& droppedNavs, const Params& params, double ignoreBoxHalfOver,
                            const std::vector<std::string>& navPlugins, const CollisionProvider& collision) {
     DoorPlacement dp;
@@ -1110,6 +1119,9 @@ DoorPlacement PlaceForDoor(const std::vector<const Plugin*>& order, const std::s
     if (!(scale > 0)) scale = 1.0;
     // The door's base box.
     int16_t obnd[6] = {0, 0, 0, 0, 0, 0};
+    bool portal = false;
+    uint32_t portalFlags = 0;
+    std::string portalBase, portalModel;
     {
         Won bw;
         const Key bk = ParseKey(name->AsString());
@@ -1117,7 +1129,17 @@ DoorPlacement PlaceForDoor(const std::vector<const Plugin*>& order, const std::s
             dp.why = "the base of " + dp.door + " (" + name->AsString() + ") is not in the load order";
             return dp;
         }
-        const std::vector<Field> bf = FieldsOf(*infos[bw.plugin].p, *bw.rec, {"OBND"});
+        const std::vector<Field> bf = FieldsOf(*infos[bw.plugin].p, *bw.rec, {"OBND", "FNAM", "MODL"});
+        {
+            const Value* fn = FieldValue(bf, "FNAM");
+            const Value* ml = FieldValue(bf, "MODL");
+            const Value* fl = fn && fn->kind() == Value::Kind::Map ? fn->Find("flags") : nullptr;
+            const uint32_t flags = fl ? static_cast<uint32_t>(Num(fl)) : 0u;
+            portal = IsPortalDoorBase(flags, ml && ml->IsString() ? ml->AsString() : std::string());
+            portalBase = infos[bw.plugin].p->FormKey(bw.rec->formId);
+            portalFlags = flags;
+            portalModel = ml && ml->IsString() ? ml->AsString() : std::string();
+        }
         const Value* ob = FieldValue(bf, "OBND");
         if (!ob || ob->kind() != Value::Kind::List || ob->Items().size() < 6) {
             dp.why = "the base of " + dp.door + " has no OBND";
@@ -1148,6 +1170,14 @@ DoorPlacement PlaceForDoor(const std::vector<const Plugin*>& order, const std::s
         }
     }
     dp.found = true;
+    if (portal) {
+        // Not placed: the rule for this class of door is not known yet (the user has not given it): the door is reported for manual handling.
+        dp.result.placed = false;
+        dp.result.reason = "portal_door";
+        dp.result.detail = "a walk-into load door (base " + portalBase + ", " + (portalModel.empty() ? std::string("no model") : portalModel) + ", flags " + std::to_string(portalFlags) +
+                           "): its marker does not follow the rule of an ordinary load door, and the rule for this class is not decided yet";
+        return dp;
+    }
 
     const Obb door = MakeObb(obnd, dp.doorPos, dp.doorRot, scale, dp.door);
     const double reach = params.step * params.maxSteps + params.radius + params.height + 100.0;

@@ -17,7 +17,8 @@
 // length cap (the shortest chain per window), and then the whole path between its two markers (fewest steps). Nothing found either: the step is reported and the
 // path is gone on with: every unusable step of a path is dealt with or reported, never one dropped for another.
 // A hop whose first navmesh has no edge link to the second is a problem of the same kind (rule C-NAVM-054) and is re-routed the same way.
-// A step may name a navmesh the written plugin cannot refer to yet (its owner is not a master): that is allowed only with allowNewMasters, and said.
+// A re-route never adds a master: a step made here may only name a navmesh the written plugin can already refer to (Graph::NameOf is Now). The graph handed in
+// should be built from the winners among the plugin and its masters only (a plugin's NAVI is built with what is present).
 //
 // Nothing here reads a plugin except ViewGraph, which reads the winners of a nav_finalize_view.h View.
 #pragma once
@@ -95,7 +96,7 @@ public:
     // The navmeshes the edge links of a usable navmesh lead to (keys, link table order, each once, itself left out). Empty for anything else.
     virtual const std::vector<std::string>& Out(const std::string& key) = 0;
     // Whether a step made here may name this navmesh (the plugin written must be able to refer to it).
-    enum class Name { Now, Master, No };  // Now: the plugin refers to it as it is. Master: only after its owner is added as a master. No: never.
+    enum class Name { Now, Master, No };  // Now: the plugin refers to it as it is. Master / No: not (a re-route never adds a master).
     virtual Name NameOf(const std::string&) { return Name::Now; }
     // What the navmesh info map holds of a navmesh: the share of its triangles that lie on a road (preferred) and its approximate position; known false when it has no entry.
     struct Info {
@@ -124,7 +125,6 @@ struct RepairOptions {
     int maxExtra = 3;          // steps either side of the unusable one that may be replaced with it
     int maxChain = 5;          // navmeshes a chain of the first (all shortest chains) search may hold; longer detours are found by the second search
     size_t searchLimit = SIZE_MAX;  // navmeshes each detour / whole-path search may look at (SIZE_MAX: all of them; 0: no search beyond maxChain)
-    bool allowNewMasters = false;   // a step may name a navmesh whose owner is not yet a master of the plugin (the caller adds it)
     bool fixHops = false;           // also re-route a hop whose first navmesh has no edge link to the second
     const std::set<std::string>* hopsOnly = nullptr;  // with fixHops: only hops that touch one of these navmeshes (null: every hop)
     bool windowLast = false;        // tie-break: the smallest window after the road and length (an experiment against the Creation Kit's runs)
@@ -146,7 +146,6 @@ struct Unresolved {
     std::string key2;          // a hop: the second navmesh (key is the first; use is Usable)
     Use use = Use::Usable;
     std::string why;
-    std::vector<std::string> needsMasters;  // owners (lower case file names) whose navmeshes would give a route (not masters yet, allowNewMasters off)
     bool capped = false;       // the search stopped at searchLimit
 };
 struct RepairResult {
@@ -155,7 +154,6 @@ struct RepairResult {
     std::vector<std::string> markersRemoved;  // their navmeshes
     size_t pathsRemoved = 0;                  // paths taken out with the markers
     size_t pathsChanged = 0;                  // distinct paths that got a change
-    std::set<std::string> mastersUsed;        // owners (lower case) of the navmeshes a new step names that the plugin cannot name yet (allowNewMasters)
     bool Changed() const { return !changes.empty() || !markersRemoved.empty(); }
 };
 // Re-routes every path that runs through an unusable navmesh (see the header). *v is changed in place.

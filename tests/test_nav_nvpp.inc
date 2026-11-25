@@ -502,7 +502,7 @@ void TestNvppRepairHops() {
     CHECK(r2.unresolved.size() == 1 && r2.unresolved[0].path == 1 && r2.unresolved[0].key == "x" && r2.unresolved[0].key2 == "c" && Keys(u.paths[1]) == SV({"a", "x", "c"}));
 }
 
-// A route through a navmesh of a plugin that is not a master yet: only with allowNewMasters; otherwise reported with the plugin that would open it.
+// A re-route never names a navmesh of a plugin that is not a master yet (no master is added for a route): reported, whatever else the graph holds.
 void TestNvppRepairMasters() {
     TGM g;
     g.Link("sky:a", "sky:b");
@@ -521,45 +521,15 @@ void TestNvppRepairMasters() {
     };
     nn::Nvpp v = make();
     nn::RepairResult r = nn::Repair(&v, g, nn::RepairOptions());
-    CHECK(!r.Changed() && r.unresolved.size() == 2 && r.mastersUsed.empty());
-    CHECK(r.unresolved[0].needsMasters == SV({"mod.esp"}) && r.unresolved[0].why.find("allow-new-masters") != std::string::npos && r.unresolved[0].why.find("mod.esp") != std::string::npos);
-    nn::Nvpp w = make();
-    nn::RepairOptions o;
-    o.allowNewMasters = true;
-    r = nn::Repair(&w, g, o);
-    CHECK(r.unresolved.empty() && r.changes.size() == 2 && Keys(w.paths[1]) == SV({"sky:a", "mod.esp:d", "sky:c"}) && r.mastersUsed == std::set<std::string>({"mod.esp"}));
-    // A route through the masters own navmeshes needs none, and is preferred when it is as short.
+    CHECK(!r.Changed() && r.unresolved.size() == 2);
+    CHECK(r.unresolved[0].why.find("no master is added") != std::string::npos && Keys(v.paths[1]) == SV({"sky:a", "sky:b", "sky:c"}));
+    // A route through the masters' own navmeshes is taken.
     g.Link("sky:a", "sky:e");
     g.Link("sky:e", "sky:c");
     nn::Nvpp x = make();
-    r = nn::Repair(&x, g, o);
-    CHECK(r.mastersUsed.empty() && Keys(x.paths[1]) == SV({"sky:a", "sky:e", "sky:c"}));
-    // An early change routes through mod.esp, a later whole-path search drops that step: the final list names nothing of mod.esp, so no master is needed.
-    TGM d;
-    d.out["sky:a"] = {"sky:x", "mod.esp:d", "sky:c"};
-    d.out["sky:x"] = {"sky:m"};
-    d.out["mod.esp:d"] = {"sky:m"};
-    d.out["sky:m"] = {"sky:y"};
-    d.out["sky:y"] = {"sky:c"};
-    d.out["sky:c"] = {"sky:a"};
-    d.use["sky:x"] = nn::Use::Deleted;
-    d.use["sky:y"] = nn::Use::Deleted;
-    d.needMaster = {"mod.esp"};
-    nn::Nvpp dv;
-    {
-        nn::Marker m0, m1;
-        m0.nav = St("sky:a"), m0.index = 0, m1.nav = St("sky:c"), m1.index = 1;
-        dv.markers = {m0, m1};
-        dv.paths = {Path({"sky:a"}), Path({"sky:a", "sky:x", "sky:m", "sky:y", "sky:c"}), Path({"sky:c"}), Path({"sky:c"})};
-    }
-    nn::RepairOptions o1;
-    o1.allowNewMasters = true;
-    o1.maxExtra = 1;
-    r = nn::Repair(&dv, d, o1);
-    bool viaMod = false;
-    for (const auto& ch : r.changes) viaMod = viaMod || (ch.path == 1 && ch.newSteps == SV({"mod.esp:d"}));
-    CHECK(viaMod && r.changes.size() == 2 && Keys(dv.paths[1]) == SV({"sky:a", "sky:c"}) && r.mastersUsed.empty());
-    // Never nameable: not used, even when masters may be added.
+    r = nn::Repair(&x, g, nn::RepairOptions());
+    CHECK(r.unresolved.empty() && Keys(x.paths[1]) == SV({"sky:a", "sky:e", "sky:c"}));
+    // Never nameable: not used.
     struct NoD : TG {
         Name NameOf(const std::string& k) override { return k == "d" ? Name::No : Name::Now; }
     } nd;
@@ -569,8 +539,8 @@ void TestNvppRepairMasters() {
     nd.Link("d", "c");
     nd.use["b"] = nn::Use::Deleted;
     nn::Nvpp y = TwoMarkers({"a", "b", "c"});
-    r = nn::Repair(&y, nd, o);
-    CHECK(!r.Changed() && r.unresolved.size() == 2 && r.unresolved[0].needsMasters.empty());
+    r = nn::Repair(&y, nd, nn::RepairOptions());
+    CHECK(!r.Changed() && r.unresolved.size() == 2);
 }
 
 // --- the worlds ---------------------------------------------------------------------------------------------------------------
@@ -813,6 +783,9 @@ void TestNvppFinalizeEmpty() {
     CHECK(Report(r).find("around 1 unusable") != std::string::npos);
 }
 
+// An empty plugin whose masters are the ones given: a plugin judges and repairs its road paths among itself and its masters only.
+Bytes OnMasters(std::initializer_list<const char*> masters = {"Skyrim.esm"}) { return PluginWith(0, 0x800, Bytes{}, masters); }
+
 // repair-nvpp mends a list that already names navmeshes nothing can walk on (what the check rules say): no edge links (3), no such record (4); the same op with a navmesh given
 // leaves the others.
 void TestNvppRepairOp() {
@@ -823,7 +796,7 @@ void TestNvppRepairOp() {
     road.paths = {{0x800}, {0x800, 0x801, 0x803}, {0x803, 0x999, 0x800}, {0x803}};
     road.Write(w);
     // Both: B (no links) on the first path, 0999 (no record) on the second.
-    navops_tests::NopRun both(w, R"({"op":"repair-nvpp"})");
+    navops_tests::NopRun both(w, R"({"op":"repair-nvpp"})", OnMasters());
     CHECK(both.r.ok);
     if (!both.r.ok) {
         printf("  %s: %s\n", both.r.code.c_str(), both.r.message.c_str());
@@ -834,7 +807,7 @@ void TestNvppRepairOp() {
     if (pl.ok && pl.paths.size() == 4) CHECK(pl.paths[1] == IdList({0x800, 0x802, 0x803}) && pl.paths[2] == IdList({0x803, 0x802, 0x800}) && pl.paths[0] == IdList({0x800}));
     CHECK(both.Get("nvpp_paths_naming_navmesh") && both.Get("nvpp_paths_naming_navmesh")->AsInt() == 2);
     // Only the navmesh given: the other path is left as it is.
-    navops_tests::NopRun one(w, R"({"op":"repair-nvpp","navmesh":"Skyrim.esm:000999"})");
+    navops_tests::NopRun one(w, R"({"op":"repair-nvpp","navmesh":"Skyrim.esm:000999"})", OnMasters());
     CHECK(one.r.ok);
     if (one.r.ok) {
         const PathList p1 = ReadPaths(one.Out());
@@ -846,7 +819,7 @@ void TestNvppRepairOp() {
     ok.markers = {{0x800, 0}, {0x803, 1}};
     ok.paths = {{0x800}, {0x800, 0x801, 0x803}, {0x803, 0x801, 0x800}, {0x803}};
     ok.Write(w2);
-    navops_tests::NopRun none(w2, R"({"op":"repair-nvpp"})");
+    navops_tests::NopRun none(w2, R"({"op":"repair-nvpp"})", OnMasters());
     CHECK(none.r.ok && none.r.changes.empty() && none.Get("nvpp_paths_naming_navmesh") && none.Get("nvpp_paths_naming_navmesh")->AsInt() == 0);
     CHECK(!ReadPaths(none.Out()).ok);
 }
@@ -943,7 +916,7 @@ void TestNvppRepairDeletedOp() {
     road.Write(w);
     WriteDeleter(w, L"Del.esp", 0x101, 1, 0, 0x801);
     w.LoadOrder({"Del.esp"});
-    navops_tests::NopRun run(w, R"({"op":"repair-nvpp"})");
+    navops_tests::NopRun run(w, R"({"op":"repair-nvpp"})", OnMasters({"Skyrim.esm", "Del.esp"}));
     CHECK(run.r.ok);
     if (!run.r.ok) {
         printf("  %s: %s\n", run.r.code.c_str(), run.r.message.c_str());
@@ -967,7 +940,7 @@ void TestNvppRepairHopOp() {
     road.markers = {{0x800, 0}, {0x802, 1}};
     road.paths = {{0x800}, {0x800, 0x802}, {0x802, 0x800}, {0x802}};  // A and C are not neighbours: A - C has no edge link
     road.Write(w);
-    navops_tests::NopRun run(w, R"({"op":"repair-nvpp"})");
+    navops_tests::NopRun run(w, R"({"op":"repair-nvpp"})", OnMasters());
     CHECK(run.r.ok);
     if (!run.r.ok) {
         printf("  %s: %s\n", run.r.code.c_str(), run.r.message.c_str());
@@ -1012,38 +985,36 @@ void WriteMasterRouteWorld(navops_tests::NopsWorld& w, Road* roadOut = nullptr) 
 void TestNvppRepairMasterRoute() {
     navops_tests::NopsWorld w(L"skqeedit_nvpp_master_route");
     WriteMasterRouteWorld(w);
-    // Without allow-new-masters: only the plugin's masters and itself are used; the route through Other.esp is said, not taken, and nothing is written.
-    navops_tests::NopRun no(w, R"({"op":"repair-nvpp"})");
-    CHECK(!no.r.ok && no.r.code == "nvpp_route" && no.r.message.find("other.esp") != std::string::npos && no.r.message.find("allow-new-masters") != std::string::npos);
-    // Confirmed, the path is left as it is and the plugin gets no new master; the report names the plugin that would open a route.
-    navops_tests::NopRun left(w, R"({"op":"repair-nvpp","confirm":["nvpp_route"]})");
+    // Other.esp is not a master of the patch: the route through it is never taken and no master is added for it. The question says the path cannot be re-routed and names no plugin.
+    navops_tests::NopRun no(w, R"({"op":"repair-nvpp"})", OnMasters());
+    CHECK(!no.r.ok && no.r.code == "nvpp_route" && no.r.message.find("could not be re-routed") != std::string::npos && no.r.message.find("allow-new-masters") == std::string::npos);
+    // Confirmed, the path is left as it is and the plugin gets no new master; the report has no master hints.
+    navops_tests::NopRun left(w, R"({"op":"repair-nvpp","confirm":["nvpp_route"]})", OnMasters());
     const Value* nv = left.Get("nvpp");
-    bool said = false;
-    if (nv && nv->Find("unresolved") && !nv->Find("unresolved")->Items().empty()) {
-        const Value* nm = nv->Find("unresolved")->Items()[0].Find("needs_masters");
-        said = nm && nm->Items().size() == 1 && nm->Items()[0].AsString() == "Other.esp";
-    }
-    CHECK(said);
-    CHECK(nv && nv->Find("masters_that_would_open_routes") && nv->Find("masters_that_would_open_routes")->Items().size() == 1);
-    CHECK(left.r.ok);
+    CHECK(nv && nv->Find("unresolved") && nv->Find("unresolved")->Items().size() == 2);
+    CHECK(nv && !nv->Find("masters_that_would_open_routes") && nv->Find("unresolved") && !nv->Find("unresolved")->Items()[0].Find("needs_masters"));
+    CHECK(nv && nv->Find("note") && nv->Find("note")->AsString().find("per-plugin NAVI") != std::string::npos);
+    CHECK(left.r.ok && !left.Get("masters_added_for_routes"));
     if (left.r.ok) {
         const std::vector<std::string> ms = MastersOf(left.Out());
         CHECK(std::find(ms.begin(), ms.end(), "Other.esp") == ms.end());
     }
-    // With it: the plugin becomes a master of the patch and the path runs through its navmesh.
-    navops_tests::NopRun yes(w, R"({"op":"repair-nvpp","allow-new-masters":true})");
+    // The option is gone: allow-new-masters changes nothing.
+    navops_tests::NopRun opt(w, R"({"op":"repair-nvpp","allow-new-masters":true})", OnMasters());
+    CHECK(!opt.r.ok && opt.r.code == "nvpp_route");
+    // With Other.esp already a master of the plugin (as the scope step of a patch has it): the route runs through its navmesh, and no master is added.
+    navops_tests::NopRun yes(w, R"({"op":"repair-nvpp"})", OnMasters({"Skyrim.esm", "Other.esp"}));
     CHECK(yes.r.ok);
     if (!yes.r.ok) {
         printf("  %s: %s\n", yes.r.code.c_str(), yes.r.message.c_str());
         return;
     }
     const Bytes out = yes.Out();
-    const std::vector<std::string> ms = MastersOf(out);
-    CHECK(ms == std::vector<std::string>({"Skyrim.esm", "Other.esp"}));
+    CHECK(MastersOf(out) == std::vector<std::string>({"Skyrim.esm", "Other.esp"}));
     const PathList pl = ReadPaths(out);
     CHECK(pl.ok && pl.paths.size() == 4);
     if (pl.ok && pl.paths.size() == 4) CHECK(pl.paths[1] == IdList({0x800, 0x01000800, 0x803}) && pl.paths[2] == IdList({0x803, 0x01000800, 0x800}) && pl.paths[0] == IdList({0x800}));
-    CHECK(yes.List("masters_added_for_routes") == std::vector<std::string>({"Other.esp"}));
+    CHECK(yes.List("masters_added_for_copied_list").empty());
     // The master stays when the plugin's masters are cleaned (a path step names it).
     const OpResult cm = yes.f->ed->Apply(Op(R"({"op":"clean-masters"})"));
     CHECK(cm.ok);
@@ -1063,7 +1034,7 @@ void TestNvppLaterList() {
     WriteStub(w.dir / L"Later.esp", 0, {"Skyrim.esm"}, later);
     w.LoadOrder({"Mid.esp", "Later.esp"});
     // Mid.esp has no list of its own: none is made (the game uses Later.esp's), and the warning names Later.esp.
-    navops_tests::NopRun run(w, R"({"op":"repair-nvpp"})", navops_tests::EmptyPatch(), "Mid.esp");
+    navops_tests::NopRun run(w, R"({"op":"repair-nvpp"})", OnMasters(), "Mid.esp");
     CHECK(run.r.ok);
     if (!run.r.ok) {
         printf("  %s: %s\n", run.r.code.c_str(), run.r.message.c_str());
@@ -1074,7 +1045,7 @@ void TestNvppLaterList() {
     CHECK(!ReadPaths(run.Out()).ok);
     // A plugin that is last in the order does not have the problem.
     w.LoadOrder({"Later.esp"});
-    navops_tests::NopRun last(w, R"({"op":"repair-nvpp"})");
+    navops_tests::NopRun last(w, R"({"op":"repair-nvpp"})", OnMasters());
     CHECK(last.r.ok && Report(last.r).find("loads after") == std::string::npos);
 }
 

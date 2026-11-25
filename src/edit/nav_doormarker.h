@@ -277,6 +277,13 @@ struct Gathered {
 // holding a record) decide every record. Shapes: see GatherOptions::collision.
 bool Gather(const std::vector<const Plugin*>& order, const GatherArea& area, const GatherOptions& opt, Gathered* out, std::string* err);
 
+// Portal-type load doors: the walk-into doors at cave mouths and the like (non-interactive; the Creation Kit shows them as large spheres, root at the centre).
+// PROVISIONAL criterion, from the vanilla masters only (pending the user's own description): the DOOR base has the Automatic Door flag (FNAM flags bit 0x02), or its model is
+// an AutoLoadMarker mesh. In the five masters that is exactly three bases (AutoLoadDoor01, AutoLoadDoorMinUse01, AutoLoadDoorHiddenMinUse01: flag 2 or more, model
+// AutoLoadMarker01.nif, OBND 1200 x 1200 x 256), 315 load door references, whose marker lies a median 653 units from its partner door (ordinary load doors: 64).
+// Such a door is never placed by PlaceDoorMarker: PlaceForDoor returns found with result.reason "portal_door".
+bool IsPortalDoorBase(uint32_t fnamFlags, const std::string& model);
+
 // A load door by its reference (Owner.esm:XXXXXX): the door's box, its cell and world, the existing marker (the XTEL
 // of its partner, the door its own XTEL names), and then Gather around it and PlaceDoorMarker.
 struct DoorPlacement {

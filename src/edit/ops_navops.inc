@@ -227,13 +227,11 @@
     // `assume`: navmeshes (lower-case keys) to treat as unusable whatever the files say (use Deleted or Dropped).
     // `all`: instead of assuming anything, every navmesh the path list names that is unusable in the files as they are (repair-nvpp); `assume` then names the ones to leave out of
     // the work when `only` is given (keys), or is empty for every one.
-    // allow-new-masters (also allowNewMasters): whether a route may run through a navmesh of a plugin that is not a master of this one yet (it becomes one). `def`: the default (a patch: yes).
-    static bool NopAllowMasters(const Value& op, bool def) { return BoolOr(op, "allow-new-masters", BoolOr(op, "allowNewMasters", def)); }
-
-    // `allowMasters`: a new step may name a navmesh of a plugin that is not a master of this one yet; the plugin is added as a master (a real reference: the path list names it).
-    // Without it only the navmeshes of the plugin's masters and of itself are used, and a route that would need another plugin is said (nvpp.unresolved[].needs_masters).
+    // A re-route never adds a master (user's decision, 2026-11-25: the NAVI of a plugin is built with what is present). The graph the routes are searched in is made of the winning copies
+    // among the plugin itself and its masters (through their own), not of the whole load order; a path no navmesh of those bridges is reported (nvpp.unresolved), never mended with another plugin's.
+    // Findings and repairs are per plugin: the NAVI that wins among those files, not the runtime merge of the NAVI records of every plugin the game loads.
     // `forced` is not used: the graph is the whole load order (a patch is last in it), not only the files a finalize reads.
-    bool NopNvppRepair(const std::map<std::string, navnvpp::Use>& assume, Value* rep, bool force, const std::vector<std::string>* forced = nullptr, bool all = false, bool allowMasters = false) {
+    bool NopNvppRepair(const std::map<std::string, navnvpp::Use>& assume, Value* rep, bool force, const std::vector<std::string>* forced = nullptr, bool all = false) {
         using namespace navfin;
         (void)forced;
         if (assume.empty() && !all) return true;
@@ -247,8 +245,22 @@
         std::vector<std::string> problems;
         const std::vector<std::string> fileNames = FinFileNames(&problems);
         Editor::NavCache& cache = NavIndex();
+        // The plugin's masters (through their own): the only files the routes are searched in.
+        std::set<std::string> presentFiles;
+        {
+            std::function<void(const std::string&)> walk = [&](const std::string& name) {
+                if (!presentFiles.insert(LowerKey(name)).second) return;
+                bool mg = false;
+                std::vector<std::string> sub;
+                std::string mwhy;
+                if (e.MasterFactsOf(name, e.dataDir_, &mg, &sub, &mwhy))
+                    for (const std::string& m : sub) walk(m);
+            };
+            for (const std::string& m : e.masters_) walk(m);
+        }
         std::vector<std::shared_ptr<FileScan>> scans;
         for (const std::string& name : fileNames) {
+            if (!presentFiles.count(LowerKey(name))) continue;
             NavFile* f = NavOpenFile(cache, name);
             if (!f->plugin) continue;
             if (!f->scan) f->scan = ScanFile(*f->plugin, f->name);
@@ -426,7 +438,6 @@
         navnvpp::RepairOptions ro;
         ro.only = &only;
         ro.removeMarkers = markersNaming != 0 && (confirmed_.count("nvpp_route") || force);
-        ro.allowNewMasters = allowMasters;
         ro.fixHops = hops;
         ro.hopsOnly = hopKeys.empty() ? nullptr : &hopKeys;
         navnvpp::Nvpp work = list;
@@ -476,7 +487,6 @@
         nv.Set("rerouted", std::move(chg));
         nv.Set("paths_rerouted", Value::Int(static_cast<int64_t>(rr.pathsChanged)));
         Value un = Value::List();
-        std::set<std::string> wouldOpen;
         std::set<size_t> unresolvedPaths;
         for (const navnvpp::Unresolved& u : rr.unresolved) {
             Value m = Value::Map();
@@ -484,24 +494,14 @@
             m.Set("navmesh", Value::Str(proper(u.key)));
             if (!u.key2.empty()) m.Set("next_navmesh", Value::Str(proper(u.key2)));
             m.Set("why", Value::Str(u.why));
-            if (!u.needsMasters.empty()) {
-                std::vector<std::string> o;
-                for (const std::string& k : u.needsMasters) {
-                    std::string nm = k;
-                    for (const std::shared_ptr<FileScan>& sc : scans)
-                        if (Lower(sc->name) == k) nm = sc->name;
-                    o.push_back(nm);
-                    wouldOpen.insert(nm);
-                }
-                m.Set("needs_masters", NopStrList(o));
-            }
             if (u.capped) m.Set("search_limit_reached", Value::Bool(true));
             unresolvedPaths.insert(u.path);
             un.Items().push_back(std::move(m));
         }
         nv.Set("unresolved", std::move(un));
         nv.Set("paths_unresolved", Value::Int(static_cast<int64_t>(unresolvedPaths.size())));
-        nv.Set("masters_that_would_open_routes", NopStrList(std::vector<std::string>(wouldOpen.begin(), wouldOpen.end())));
+        nv.Set("note", Value::Str("per-plugin NAVI: what the winning NAVI record of " + doc.name() + " and its masters holds, not the runtime merge of the NAVI records of every plugin; "
+                                  "routes use only navmeshes of the plugin and its masters (no master is added for a route)"));
         nv.Set("markers_removed", NopStrList(properList(rr.markersRemoved)));
         nv.Set("paths_removed_with_markers", Value::Int(static_cast<int64_t>(rr.pathsRemoved)));
         rep->Set("nvpp", std::move(nv));
@@ -531,9 +531,8 @@
                 for (navnvpp::Step& st : path) st.added = true;
             for (navnvpp::Marker& m : work.markers) m.nav.added = true;
         }
-        // The plugins whose navmeshes a step names and this one cannot refer to yet become masters (a real reference, not sorting): the ones the new steps use, and for a list
-        // copied from another plugin every owner it names.
-        std::set<std::string> owners = rr.mastersUsed;
+        // A list copied from another plugin names its owners: they become masters (a real reference: the copy names them). No master is ever added for a re-route.
+        std::set<std::string> owners;
         if (!srcIsSelf)
             for (const auto& path : work.paths)
                 for (const navnvpp::Step& st : path)
@@ -556,7 +555,7 @@
                 for (navnvpp::Step& st : path) st.added = true;
             for (navnvpp::Marker& m : work.markers) m.nav.added = true;
         }
-        rep->Set("masters_added_for_routes", NopStrList(mastersAdded));
+        rep->Set("masters_added_for_copied_list", NopStrList(mastersAdded));
         {
             const Node& node = *doc.At(np);
             OwnedBody b;
@@ -581,7 +580,7 @@
         Warn(std::to_string(rr.changes.size()) + " change(s) re-routed " + std::to_string(rr.pathsChanged) + " path(s) of the road path list (NVPP) around " + std::to_string(only.size()) + " unusable navmesh(es)" +
              (unlinked ? " and " + std::to_string(unlinked) + " hop(s) no edge link joins" : std::string()) +
              (rr.markersRemoved.empty() ? std::string() : "; " + std::to_string(rr.markersRemoved.size()) + " road marker(s) and " + std::to_string(rr.pathsRemoved) + " path(s) removed (the other markers' indices close up)") +
-             (mastersAdded.empty() ? std::string() : "; " + std::to_string(mastersAdded.size()) + " master(s) added because a route runs through their navmeshes") + " (see nvpp.rerouted)");
+             (mastersAdded.empty() ? std::string() : "; " + std::to_string(mastersAdded.size()) + " master(s) added because the path list copied from " + srcScan->name + " names their navmeshes") + " (see nvpp.rerouted)");
         warnLater(only);
         return true;
     }
@@ -609,7 +608,7 @@
         if (e.dataDir_.empty()) return Fail("needs_data", "repair-nvpp reads the load order's plugins: give --data (and --load-order)");
         Value rep = Value::Map();
         rep.Set("op", Value::Str("repair-nvpp"));
-        if (!NopNvppRepair(only, &rep, BoolOr(op, "force", false), nullptr, true, NopAllowMasters(op, false))) return false;
+        if (!NopNvppRepair(only, &rep, BoolOr(op, "force", false), nullptr, true)) return false;
         res.navops = JsonOf(rep);
         return true;
     }
@@ -958,6 +957,15 @@
                 toManual(dp.why.empty() ? "the door could not be read" : dp.why);
                 continue;
             }
+            if (!dp.result.placed && dp.result.reason == "portal_door") {
+                // A walk-into (portal-type) load door: never placed by the procedure; the user's rule for these is pending.
+                Value x = m;
+                x.Set("reason", Value::Str("portal_door"));
+                x.Set("detail", Value::Str(dp.result.detail));
+                manual.Items().push_back(std::move(x));
+                Warn("door " + d.door + ": a portal-type (walk-into) load door; its teleport marker (held by " + d.partner + ") no longer lands on a live navmesh after the drop and was not placed (the rule for these doors is not decided yet): " + dp.result.detail + ". Place it by hand");
+                continue;
+            }
             if (!dp.result.placed) {
                 std::string why = dp.result.reason.empty() ? std::string("no place qualified") : dp.result.reason;
                 if (!dp.result.detail.empty()) why += " (" + dp.result.detail + ")";
@@ -1206,7 +1214,7 @@
             if (ParseJson(finRep, &fv, &perr)) rep.Set("finalize", std::move(fv));
             // The plugin's own doors whose XNDP still names the dropped navmesh lose it, as in a patch.
             if (!NopClearXndpNaming(key, &rep)) return false;
-            if (!NopNvppRepair({{LowerKey(key), navnvpp::Use::Dropped}}, &rep, BoolOr(op, "force", false), nullptr, false, NopAllowMasters(op, false))) return false;
+            if (!NopNvppRepair({{LowerKey(key), navnvpp::Use::Dropped}}, &rep, BoolOr(op, "force", false), nullptr, false)) return false;
             res.navops = JsonOf(rep);
             return true;
         }
@@ -1610,7 +1618,7 @@
                 if (!formsBefore.count(f)) added.push_back(f);
             rep.Set("step8_added", NopStrList(added));
         }
-        if (!NopNvppRepair({{LowerKey(key), navnvpp::Use::Dropped}}, &rep, BoolOr(op, "force", false), &scoped, false, NopAllowMasters(op, true))) return false;
+        if (!NopNvppRepair({{LowerKey(key), navnvpp::Use::Dropped}}, &rep, BoolOr(op, "force", false), &scoped, false)) return false;
         // A door whose XNDP still names the dropped navmesh (finalize found its marker on no live navmesh and no door link named it):
         // the navmesh is at the bottom of the world, so the XNDP goes.
         if (!NopClearXndpNaming(key, &rep)) return false;
@@ -1740,7 +1748,7 @@
         }
         // The road path list: the paths through it are re-routed (a road marker on it is a question), before anything else is touched.
         Value nvppRep = Value::Map();
-        if (!NopNvppRepair({{LowerKey(key), navnvpp::Use::Deleted}}, &nvppRep, BoolOr(op, "force", false), nullptr, false, NopAllowMasters(op, false))) return false;
+        if (!NopNvppRepair({{LowerKey(key), navnvpp::Use::Deleted}}, &nvppRep, BoolOr(op, "force", false), nullptr, false)) return false;
 
         // 1. what in the plugin points at it.
         struct Holder {

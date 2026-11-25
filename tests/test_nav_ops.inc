@@ -239,6 +239,7 @@ struct SkyOpts {
     bool originalAway = false;    // Skyrim.esm's copy of C's navmesh lies far from the door marker (a later plugin's copy covers it)
     bool nvpp = false;            // the navmesh info map's path list has one path through 000800 and 000801, and 000800 is a road marker
     bool markerFix = false;       // what the door-marker procedure needs: a box on the door base, land in C, a navmesh 000803 east of the marker
+    bool portalDoor = false;      // the door base is a walk-into (portal-type) door: the Automatic Door flag and an AutoLoadMarker model
 };
 
 Mesh Flat(float z, float dx = 0) {
@@ -305,6 +306,7 @@ void WriteSky(NopsWorld& w, const SkyOpts& o = {}) {
     if (o.markerFix) nvmi.push_back(Nvmi({0x803}, east));
     Bytes doorBody = Sub("EDID", Str("TestDoor"));
     if (o.markerFix) doorBody = Join({doorBody, Sub("OBND", ObndBytes(-5, -50, 0, 5, 50, 200))});
+    if (o.portalDoor) doorBody = Join({doorBody, Sub("MODL", Str("AutoLoadMarker01.nif")), Sub("FNAM", Bytes{2})});
     Bytes door = Group(Label("DOOR"), 0, Rec("DOOR", 0, 0x900, doorBody));
     Bytes navi = o.navi ? Navi(nvmi, false) : Bytes{};
     if (o.navi && o.nvpp) {
@@ -1108,6 +1110,34 @@ void TestNavOpsDoorMarkerFix() {
     // (Nothing big stands in this world: the same answer with the limit off.)
     NopRun lim(w, R"({"op":"drop-navmesh","navmesh":"Skyrim.esm:000800","patch":"yes","door-marker-ignore-box-over":0})");
     CHECK(lim.r.ok && lim.Get("door_markers_moved") && lim.Get("door_markers_moved")->Items().size() == 1);
+}
+
+// A portal-type (walk-into) load door is never placed by the procedure: it is reported in doors_for_manual_handling with the reason portal_door (the user's rule for these is pending).
+void TestNavOpsPortalDoor() {
+    NopsWorld w(L"skqeedit_nops15p");
+    SkyOpts so;
+    so.markerFix = true;
+    so.portalDoor = true;
+    WriteSky(w, so);
+    w.LoadOrder({});
+    NopRun run(w, kDrop);
+    CHECK(run.r.ok);
+    if (!run.r.ok) {
+        printf("  %s: %s\n", run.r.code.c_str(), run.r.message.c_str());
+        return;
+    }
+    CHECK(run.Get("doors_needing_marker_fix") && run.Get("doors_needing_marker_fix")->Items().size() == 1);
+    CHECK(run.Get("door_markers_moved") && run.Get("door_markers_moved")->Items().empty());
+    const Value* man = run.Get("doors_for_manual_handling");
+    CHECK(man && man->Items().size() == 1);
+    if (man && man->Items().size() == 1) {
+        CHECK(man->Items()[0].Find("reason") && man->Items()[0].Find("reason")->AsString() == "portal_door");
+        CHECK(man->Items()[0].Find("door") && man->Items()[0].Find("door")->AsString() == "Skyrim.esm:000500");
+        CHECK(man->Items()[0].Find("detail") && man->Items()[0].Find("detail")->AsString().find("walk-into") != std::string::npos);
+    }
+    CHECK(Warned(run.r, "portal-type", "Place it by hand"));
+    // The partner door's marker was not touched.
+    CHECK(!HasRec(run.Out(), 0x501) || FloatAt(BytesOf(run.Out(), 0x501, "XTEL"), 4) == 3500.0f);
 }
 
 // A door whose XNDP names the dropped navmesh keeps no pointer at it: the original navmesh has no door link for it, the Override
@@ -1973,6 +2003,7 @@ void RunNavOpsTests() {
     TestNavOpsNoPatch();
     TestNavOpsDelete();
     TestNavOpsDoorMarkerFix();
+    TestNavOpsPortalDoor();
     TestNavOpsStaleXndp();
     TestNavOpsCellWinners();
     TestNavOpsWinningCopy();

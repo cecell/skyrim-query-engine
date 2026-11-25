@@ -1676,7 +1676,7 @@
         if (!gone.empty()) {
             std::map<std::string, navnvpp::Use> assume;
             for (Handle h : gone) assume[ids.text[h]] = navnvpp::Use::Deleted;
-            if (!NopNvppRepair(assume, &rep, BoolOr(op, "force", false), nullptr, false, NopAllowMasters(op, false))) return false;
+            if (!NopNvppRepair(assume, &rep, BoolOr(op, "force", false), nullptr, false)) return false;
         }
         if (!RefreshHedr()) return false;
         res.report = JsonOf(rep);

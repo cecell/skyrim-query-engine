@@ -1201,6 +1201,50 @@ void TestRealExteriorCollision() {
     }
 }
 
+// The provisional criterion for a portal-type (walk-into) load door: the Automatic Door flag, or an AutoLoadMarker model.
+void TestPortalDoorBase() {
+    CHECK(nm::IsPortalDoorBase(2, "AutoLoadMarker01.nif"));
+    CHECK(nm::IsPortalDoorBase(10, ""));                       // Automatic + Minimal use
+    CHECK(nm::IsPortalDoorBase(14, "Markers/anything.nif"));   // Automatic whatever the model
+    CHECK(nm::IsPortalDoorBase(0, "Meshes/AutoLoadMarker02.NIF"));  // the model alone
+    CHECK(!nm::IsPortalDoorBase(0, "Architecture/WhiteRun/WRDoor01.nif"));
+    CHECK(!nm::IsPortalDoorBase(8, "Architecture/Solitude/Doors/SHouseDoor01.nif"));  // Minimal use alone is an ordinary door
+    CHECK(!nm::IsPortalDoorBase(4, ""));
+    CHECK(!nm::IsPortalDoorBase(0, ""));
+}
+
+// The vanilla masters: the walk-into doors (AutoLoadDoor01 and its two variants) come out as portal_door, an ordinary load door does not.
+void TestRealPortalDoors() {
+    const std::wstring dir = MarkMasters();
+    if (!FinExists(dir + L"Skyrim.esm")) {
+        printf("  (portal door real data skipped: %ls not found)\n", dir.c_str());
+        return;
+    }
+    std::vector<std::unique_ptr<Plugin>> owned;
+    std::vector<const Plugin*> order;
+    for (const wchar_t* name : {L"Skyrim.esm", L"Update.esm", L"Dawnguard.esm", L"HearthFires.esm", L"Dragonborn.esm"}) {
+        std::string err;
+        auto p = Plugin::Open(dir + name, g_catalog, &err);
+        if (!p) {
+            printf("  (portal door real data skipped: %ls: %s)\n", name, err.c_str());
+            return;
+        }
+        order.push_back(p.get());
+        owned.push_back(std::move(p));
+    }
+    // AutoLoadDoor01 (025094), AutoLoadDoorMinUse01 (05253F), AutoLoadDoorHiddenMinUse01 (02609A); and Whiterun's ordinary 01A6FF.
+    for (const char* ref : {"Skyrim.esm:025094", "Skyrim.esm:05253F", "Skyrim.esm:02609A"}) {
+        nm::Params prm;
+        prm.stopIfFine = false;
+        const nm::DoorPlacement dp = nm::PlaceForDoor(order, ref, {}, prm, g_dmBig);
+        CHECK(dp.found && !dp.result.placed && dp.result.reason == "portal_door" && dp.result.detail.find("AutoLoadMarker01.nif") != std::string::npos);
+    }
+    nm::Params prm;
+    prm.stopIfFine = false;
+    const nm::DoorPlacement ord = nm::PlaceForDoor(order, "Skyrim.esm:01A6FF", {}, prm, g_dmBig);
+    CHECK(ord.found && ord.result.reason != "portal_door");
+}
+
 void RunDoorMarkerTests() {
     if (_wgetenv(L"SKQE_DM_BIG")) g_dmBig = _wtof(_wgetenv(L"SKQE_DM_BIG"));
     printf("door marker tests\n");
@@ -1220,6 +1264,8 @@ void RunDoorMarkerTests() {
     TestCollisionFromInspect();
     TestInteriorGather();
     TestRealDoors();
+    TestPortalDoorBase();
+    TestRealPortalDoors();
     TestRealInteriorDoors();
     TestRealExteriorCollision();
 }
