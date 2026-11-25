@@ -727,8 +727,6 @@ RepairResult Repair(Nvpp* v, Graph& g, const RepairOptions& opt) {
                 np.insert(np.end(), path.begin() + static_cast<std::ptrdiff_t>(cd.ib), path.end());
                 path = std::move(np);
             }
-            for (const std::string& x : ch.newSteps)
-                if (c.N(x) == Graph::Name::Master && x.rfind(':') != std::string::npos) r.mastersUsed.insert(x.substr(0, x.rfind(':')));
             changedPaths.insert(oi);
             r.changes.push_back(std::move(ch));
         }
@@ -751,6 +749,10 @@ RepairResult Repair(Nvpp* v, Graph& g, const RepairOptions& opt) {
         }
     }
     r.pathsChanged = changedPaths.size();
+    // The masters a route needs: from the final list (a step a later change dropped needs none).
+    for (const auto& path : v->paths)
+        for (const Step& st : path)
+            if (st.added && c.N(st.key) == Graph::Name::Master && st.key.rfind(':') != std::string::npos) r.mastersUsed.insert(st.key.substr(0, st.key.rfind(':')));
     return r;
 }
 

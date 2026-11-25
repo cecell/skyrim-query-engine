@@ -534,6 +534,31 @@ void TestNvppRepairMasters() {
     nn::Nvpp x = make();
     r = nn::Repair(&x, g, o);
     CHECK(r.mastersUsed.empty() && Keys(x.paths[1]) == SV({"sky:a", "sky:e", "sky:c"}));
+    // An early change routes through mod.esp, a later whole-path search drops that step: the final list names nothing of mod.esp, so no master is needed.
+    TGM d;
+    d.out["sky:a"] = {"sky:x", "mod.esp:d", "sky:c"};
+    d.out["sky:x"] = {"sky:m"};
+    d.out["mod.esp:d"] = {"sky:m"};
+    d.out["sky:m"] = {"sky:y"};
+    d.out["sky:y"] = {"sky:c"};
+    d.out["sky:c"] = {"sky:a"};
+    d.use["sky:x"] = nn::Use::Deleted;
+    d.use["sky:y"] = nn::Use::Deleted;
+    d.needMaster = {"mod.esp"};
+    nn::Nvpp dv;
+    {
+        nn::Marker m0, m1;
+        m0.nav = St("sky:a"), m0.index = 0, m1.nav = St("sky:c"), m1.index = 1;
+        dv.markers = {m0, m1};
+        dv.paths = {Path({"sky:a"}), Path({"sky:a", "sky:x", "sky:m", "sky:y", "sky:c"}), Path({"sky:c"}), Path({"sky:c"})};
+    }
+    nn::RepairOptions o1;
+    o1.allowNewMasters = true;
+    o1.maxExtra = 1;
+    r = nn::Repair(&dv, d, o1);
+    bool viaMod = false;
+    for (const auto& ch : r.changes) viaMod = viaMod || (ch.path == 1 && ch.newSteps == SV({"mod.esp:d"}));
+    CHECK(viaMod && r.changes.size() == 2 && Keys(dv.paths[1]) == SV({"sky:a", "sky:c"}) && r.mastersUsed.empty());
     // Never nameable: not used, even when masters may be added.
     struct NoD : TG {
         Name NameOf(const std::string& k) override { return k == "d" ? Name::No : Name::Now; }
@@ -956,9 +981,11 @@ void TestNvppRepairHopOp() {
     CHECK(nv && nv->Find("rerouted") && nv->Find("rerouted")->Items().size() == 2 && nv->Find("rerouted")->Items()[0].Find("why")->AsString().find("has no edge link") != std::string::npos);
     // A drop does not touch a hop that was already broken: only the paths through the navmesh it drops.
     navops_tests::NopRun drop(w, DropOp(0x801));
+    CHECK(drop.r.ok);
     if (drop.r.ok) {
         const PathList p2 = ReadPaths(drop.Out());
         CHECK(!p2.ok || p2.paths[1] == IdList({0x800, 0x802}));
+        CHECK(drop.Get("nvpp_paths_naming_navmesh") && drop.Get("nvpp_paths_naming_navmesh")->AsInt() == 0);
     }
 }
 
