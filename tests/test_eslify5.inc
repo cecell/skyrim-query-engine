@@ -571,7 +571,7 @@ void TestFaceGeom() {
     Bytes junk = {1, 2, 3, 4};
     CHECK(!RewriteFaceGeom(junk, "Target.esp", 0x1801, 0x804, &o3, &n, &err) && !err.empty());
     // a real one, when the game's Data has it: the renamed mesh names the new tint and no old one
-    const std::filesystem::path real = L"D:\\SteamLibrary\\steamapps\\common\\Skyrim Special Edition\\Data\\meshes\\actors\\character\\facegendata\\facegeom\\Toccata.esp\\00000D62.NIF";
+    const std::filesystem::path real = L"D:\\SteamLibrary\\steamapps\\common\\play-Skyrim Special Edition\\Data\\meshes\\actors\\character\\facegendata\\facegeom\\Toccata.esp\\00000D62.NIF";
     std::error_code ec;
     if (std::filesystem::exists(real, ec)) {
         Bytes rb = ReadBytes(real), ro;
@@ -1509,7 +1509,7 @@ void TestEslifyFilesReal() {
     std::string err;
     CHECK(ReadMapDocument((plan / (plugW + L".json")).wstring(), &map, &err));
     OutsideContext c;
-    c.dataDir = L"D:/SteamLibrary/steamapps/common/Skyrim Special Edition/Data";
+    c.dataDir = L"D:/SteamLibrary/steamapps/common/play-Skyrim Special Edition/Data";
     c.loadOrder = (std::filesystem::path(g_realLocalAppData) / L"Skyrim Special Edition" / L"plugins.txt").wstring();
     c.outDir = (scratch / (L"out_" + stem)).wstring();
     c.stagingDir = (scratch / (L"stage_" + stem)).wstring();
