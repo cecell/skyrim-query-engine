@@ -176,7 +176,7 @@ other navmeshes hold into those triangles: in this plugin, in its masters from `
 the plugins before it; without `--data` the masters are not searched and a warning says so), `door_links`, and `navi`
 (the navmesh's NAVI entry; `neighbours` the navmeshes named above; `neighbour_cells` the cells across a border a
 moved vertex lies on within 8 units, at its old or new position). `check` judges broken geometry with the rules
-C-NAVM-002 to 006 and 012 to 017 (more rules: C-NAVM-018 to 053, section Navmesh integrity below) (an NVNM that does not decode, or does not read to its end, is an error: 017; a vertex or edge-link index out of range, a door link triangle out of range, NaN or
+C-NAVM-002 to 006 and 012 to 017 (more rules: C-NAVM-018 to 054, section Navmesh integrity below) (an NVNM that does not decode, or does not read to its end, is an error: 017; a vertex or edge-link index out of range, a door link triangle out of range, NaN or
 infinite vertices, repeated vertices, the grid's cell count, a missing grid, flat triangles); those the game crashes
 on are errors.
 
@@ -346,7 +346,7 @@ saved in `--out-dir` under the name the op chose (`patch_name`, also `--out`). S
 Then the patch is ESL-flagged when it qualifies (it holds overrides only; `--esl no` leaves it).
 
 The road path list (NVPP) is re-routed around the dropped navmesh (section "Road paths (NVPP)" below): every path through it is mended in the plugin's `NAVI` (one is made when the
-plugin has none), and `navmesh_op.nvpp` lists each change. A road marker on the dropped navmesh, or a path no usable navmesh bridges, is the question `nvpp_route`.
+plugin has none), and `navmesh_op.nvpp` lists each change. A road marker on the dropped navmesh, or a path for which no route exists, is the question `nvpp_route`.
 A plugin that is in `--load-order` but not in the data folder (the document, when it is a file being edited elsewhere) cuts the load order there: the plugins after it are not read
 by the finalize, and it is not reported as missing. A plugin's name in a master list or a report is the one Skyrim.ccc and plugins.txt spell (the loader gives the file system's spelling, and a Creation Club file can be in lower case on disk while
 Skyrim.ccc has it in mixed case: `ccEEJSSE001-Hstead.esm`); a name neither lists keeps its own spelling when it has a capital letter, else the file system's.
@@ -491,22 +491,30 @@ and the new path is the old one with a window around the navmesh replaced (a win
 became 145). Deleting a road marker's navmesh takes the marker and its 19 paths out and closes the indices up.
 
 **The rule** (`navnvpp::Repair`, `src/edit/nav_nvpp.cpp`). Unusable steps: a navmesh that is deleted (winning record), a record that is not a navmesh, no record at all (or the null reference),
-a navmesh with no `NVNM`, one dropped to the bottom (lowest vertex at or below z -29999), one with no edge links on a path of two or more steps. A run repairs only the navmeshes it
+a navmesh with no `NVNM`, one dropped to the bottom (the lowest vertex a triangle uses at or below z -29999: a vertex no triangle uses, such as the sentinels some master navmeshes hold, does not count), one with no edge links on a path of two or more steps. A run repairs only the navmeshes it
 made unusable (`drop-navmesh`, `undelete-navmesh` and `delete-navmesh`: the navmesh; `finalize-navmesh`: those it deletes with `empty-navmeshes delete`); what was unusable before is
-left to the check.
+left to the check. `repair-nvpp` repairs every unusable navmesh the winning list names and also every hop no edge link joins (a hop: two consecutive usable steps whose first navmesh has no edge link to the second; C-NAVM-054).
 1. A road marker on an unusable navmesh: the question `nvpp_route`; confirmed, the marker and the paths from and to it go and the other markers' indices close up (what the Creation Kit does).
-2. Every other path through an unusable step `b` (not at its ends) is mended around the first one. For each window (`b` and up to 3 steps either side of it; the steps outside stay) take the step just before it, `a`, and the
-   step just after it, `c`, and find every chain of the fewest usable navmeshes (0 to 5) that leads from `a` to `c` along edge links (each step's edge link table names the next; a chain does not use a navmesh the path keeps outside the window,
-   and only a navmesh the written plugin can name). Of all windows and chains the one that leaves the **shortest path** wins, then the **smallest window**, then the smaller left part of it, then the chain with the
+2. Every other path is mended problem by problem, from its start, until no problem is left that can be mended: a problem that cannot be mended is set aside (and reported) and the path goes on with the next one, so a later bridgeable step
+   is never left because an earlier one was not. For an unusable step `b` (not at the path's ends) or a hop: each window (`b`, or the hop, and up to 3 steps either side of it; the steps outside stay) has the step just before it, `a`, and the
+   step just after it, `c`; find every chain of the fewest usable navmeshes (0 to 5) that leads from `a` to `c` along edge links (each step's edge link table names the next; a chain does not use a navmesh the path keeps outside the window,
+   and only a navmesh the written plugin can name, see below). Of all windows and chains the one that leaves the **shortest path** wins, then the chain that needs the fewest new masters, then the **smallest window**, then the smaller left part of it, then the chain with the
    **most navmeshes `b` was linked to** (its edge links before the run), then the **most road** (the sum of the `preferred_pct` of the info entries), then the **shortest** (approximate positions), then the smaller FormIDs.
-   A chain of none (`a` links `c` directly) is allowed. Several unusable steps in one path are mended one after the other.
-3. No window has a chain: the whole path is searched again between its markers (fewest steps over usable navmeshes, at most 4,000 navmeshes looked at).
-4. Nothing found: the path is left, the step is reported (`nvpp.unresolved`: path, navmesh, why) and the op asks `nvpp_route` ("could not be re-routed"); confirmed (or `force`), the rest is written and each path still
-   through an unusable navmesh is a warning. Nothing is ever left silently.
+   This order was fitted to three Creation Kit runs (below): do not read it as a measured accuracy. A chain of none (`a` links `c` directly) is allowed.
+3. No chain of up to 5: for each window the shortest chain of any length is searched over the edge links (a breadth-first search, no length cap), and the whole path is searched again between its markers (fewest steps over usable navmeshes,
+   no cap on the navmeshes looked at); the shorter result wins, the detour on a tie.
+4. Nothing found: the path is gone on with and every problem left on it is reported (`nvpp.unresolved`: path, navmesh, why, and for a hop the next navmesh) and the op asks `nvpp_route` ("could not be re-routed"); confirmed (or `force`),
+   the rest is written and each problem left is a warning. Nothing is ever left silently. A report only says "no route exists" when the search over the whole graph found none; with a limit (`searchLimit`, a test option) it says "within the search limit".
 
-The markers, their indices and the path count stay as they were (except in 1); each path keeps its first and last step. New steps are written as the plugin names them (the plugin must have the owner as a master: no master
-is added for a step); old steps are written as they were. Every change is a result `changes` entry (`nvpp-reroute`: path and markers, old steps, new steps) and an entry of `navmesh_op.nvpp.rerouted`: `path`, `from_marker`,
-`to_marker`, `at_step`, `how` (`splice` or `search`), `old_steps`, `new_steps`, `why`. `nvpp_paths_naming_navmesh` and `nvpp_road_markers_naming_navmesh` count the paths and markers that named the navmesh before.
+Masters: a new step may name a navmesh of the plugin's masters or of the plugin itself. A navmesh of another plugin of the load order needs that plugin as a master. In a drop / undelete patch (`patch yes`) that is allowed and the plugin is added as a master (a
+real reference, `masters_added_for_routes`; the patch's master clean-up keeps it: a path step names it). In `patch no`, `delete-navmesh`, `finalize-navmesh` and `repair-nvpp` it is not, unless the op says `"allow-new-masters": true` (`false` turns it off in a patch);
+then only the masters' and the plugin's own navmeshes are used and a route that would need another plugin is reported with its owners (`nvpp.unresolved[].needs_masters`, `nvpp.masters_that_would_open_routes`). A list copied from another plugin brings the masters it names.
+
+The graph is the whole load order (the patch is last in it), not only the plugins a finalize read. When the edited plugin sits inside the load order and a later plugin holds the path list the game uses, that list is not changed: a warning names it and what it still names,
+and no list is made in a plugin that has none (it would not be used). The markers, their indices and the path count stay as they were (except in 1); each path keeps its first and last step. New steps are written as the plugin names them; old steps are written as they were.
+Every change is a result `changes` entry (`nvpp-reroute`: path and markers, old steps, new steps) and an entry of `navmesh_op.nvpp.rerouted`: `path`, `from_marker`,
+`to_marker`, `at_step`, `how` (`splice` or `search`), `old_steps`, `new_steps`, `why`; `paths_rerouted` counts the paths (a path can have several changes), `paths_unresolved` and `hops_not_linked` the others.
+`nvpp_paths_naming_navmesh` and `nvpp_road_markers_naming_navmesh` count the paths and markers that named the navmesh before. The question `nvpp_route` also removes a road marker on the navmesh when one is affected.
 
 **Against the Creation Kit's own re-routes** (test `TestNvppAgainstCk`; `SKQE_FIN_BLACKBOX` and `SKQE_GAME_DATA`): the rule changes the same paths as the Creation Kit (every path it changed, no other) and gives its new path exactly in 39 of the 44:
 
@@ -517,17 +525,17 @@ is added for a step); old steps are written as they were. Every change is a resu
 | `17-navmesh-ops` Y1 (0E8687 dropped) | 12 | 12 | 12 |
 
 The five that differ: one path the Creation Kit searched again whole (a 145-step route; the rule keeps the old path but for a window of two); four where the Creation Kit replaced four steps with four (its cost favours roads) and the rule
-took the shortest chain. Its pick among equal detours (0B87DC against 0B87CA) is the "most road" tie-break. Not tried: a path through two deleted navmeshes; whether a new navmesh that shortcuts a route makes the Creation Kit search every path again (untested, see `08-nvpp`).
+took the shortest chain. Moving "smallest window" after "most road" and "shortest" in the tie-break (option `windowLast`, `SKQE_NVPP_WINDOW_LAST=1` in the test) changes none of the 44: the same 39 match, so the order is kept. Its pick among equal detours (0B87DC against 0B87CA) is the "most road" tie-break. Not tried: a path through two deleted navmeshes; whether a new navmesh that shortcuts a route makes the Creation Kit search every path again (untested, see `08-nvpp`).
 
-**The checks** (`check`, `navmesh-report`, `navmesh-world`): C-NAVM-050 (deleted, error), 051 (dropped, warning), 052 (no edge links, warning), 053 (no such record or not a navmesh, error). One finding per navmesh and rule: the
+**The checks** (`check`, `navmesh-report`, `navmesh-world`): C-NAVM-050 (deleted, error), 051 (dropped, warning), 052 (no edge links, warning), 053 (no such record or not a navmesh, or a list that does not read, error), 054 (a hop no edge link joins, warning). One finding per navmesh and rule (054: per pair of navmeshes): the
 first path (and the markers it runs between), how many more, whether it is a marker. Only the path list that wins is judged: the last plugin of the world that holds one; an earlier plugin's list is replaced whole and gets no finding
-(so `navmesh-world --member N` of an earlier plugin lists none). The five masters: no finding. The user's load order (2,769 plugins): 11 findings, all in the winning list (8 dropped, 1 deleted, 2 with no edge links); `repair-nvpp` re-routes 26 of the 38 affected paths there and reports the other 12 (dropped navmeshes side by side).
+(so `navmesh-world --member N` of an earlier plugin lists none). The five masters: no finding (6,302 steps, every hop linked). The user's load order (2,769 plugins, read only): 21 findings, all in the winning list (1 deleted, 8 dropped, 2 with no edge links, 10 hops no edge link joins); `repair-nvpp` on that plugin re-routes 58 of its 100 paths (89 changes, 73 splices and 16 whole-path searches, no new master needed) and leaves none: with the repaired plugin in its place the five rules find nothing.
 
-`repair-nvpp` (`{"op":"repair-nvpp"[,"navmesh":N|[N..]]}`, needs `--data` and `--load-order`) applies the rule to every unusable navmesh the winning list names (or only those given), writing the result into the plugin's `NAVI`; the question `nvpp_route` is as above.
+`repair-nvpp` (`{"op":"repair-nvpp"[,"navmesh":N|[N..]][,"allow-new-masters":true]}`, needs `--data` and `--load-order`) applies the rule to every unusable navmesh the winning list names and every hop no edge link joins (or only those that touch the navmeshes given), writing the result into the plugin's `NAVI`; the question `nvpp_route` is as above.
 
-## Navmesh integrity: `check` rules C-NAVM-018 to 053, `navmesh-report`, `navmesh-world`
+## Navmesh integrity: `check` rules C-NAVM-018 to 054, `navmesh-report`, `navmesh-world`
 
-`check` judges a plugin's navmeshes, navmesh info entries (`NAVI` `NVMI`), the road path list (`NAVI` `NVPP`) and doors that name a navmesh with 36 rules beyond the
+`check` judges a plugin's navmeshes, navmesh info entries (`NAVI` `NVMI`), the road path list (`NAVI` `NVPP`) and doors that name a navmesh with 37 rules beyond the
 geometry rules above. They run with the shipped rules (`--rule "C-NAVM-*"` selects them) on the records the plugin holds
 itself, judged as the plugin and its masters see them (`--data` is the folder with the masters; without it the rules that look
 into the masters are skipped and a line says so). Each finding names the plugin's navmesh (`Owner.esm:XXXXXX`), its cell, and
@@ -572,7 +580,8 @@ entry. Every link test compares vertex indices, never positions.
 | C-NAVM-050 | error | the road path list (`NVPP`) of the plugin's `NAVI` has a path (or a road marker) on a navmesh whose winning record is deleted (the game follows the path into a record that is gone and crashes) |
 | C-NAVM-051 | warning | the same for a navmesh dropped to the bottom of the world (its lowest vertex at or below z -29999; the drop also cuts its edge links, so only this rule says so) |
 | C-NAVM-052 | warning | the same for a navmesh with no edge links (or no geometry) on a path of two or more steps (a marker's own one-step path is not judged) |
-| C-NAVM-053 | error | the same for a reference to nothing: the null reference, a FormID no record of the load order has, or a record that is not a navmesh |
+| C-NAVM-053 | error | the same for a reference to nothing: the null reference, a FormID no record of the load order has, or a record that is not a navmesh (and a path list that does not read) |
+| C-NAVM-054 | warning | two consecutive steps of a path, both usable, where no edge link of the first navmesh leads to the second (one finding per pair; `repair-nvpp` re-routes it) |
 
 Open edges are also compared between the navmeshes of one cell (042 to 044, `tri` the first navmesh's triangle). The cell the game
 files an unparented navmesh under (its scratch cell, `Skyrim.esm:000025`) is not paired. A navmesh with no parent cell in the plugin,

@@ -11879,14 +11879,17 @@ const char* OpHelp() {
       Road paths (NAVI.NVPP): every path that runs through the navmesh is re-routed in the plugin's NAVI (one is made when the plugin
       has none): a window of up to 3 steps either side of it is replaced by the shortest chain (up to 5) of usable navmeshes that
       leads from the step before to the step after along edge links (the shortest resulting path wins, then the smallest window,
-      then the navmeshes the dropped one was linked to, then the most road, then the shortest); nothing found: the whole path is
-      searched again between its markers. navmesh_op.nvpp lists each change (path, markers, old steps, new steps, why).
-      A road marker on the navmesh, or a path no usable navmesh bridges, is the question nvpp_route (confirm: the marker and its
-      paths are removed, the other markers' indices close up; the unbridged paths are left and said in the warnings).
-  {"op":"repair-nvpp"[,"navmesh":N|[N..]]}
+      then the navmeshes the dropped one was linked to, then the most road, then the shortest); nothing found: the shortest chain of
+      any length per window, then the whole path searched again between its markers (no cap). Every bad step of a path is dealt with.
+      navmesh_op.nvpp lists each change (path, markers, old steps, new steps, why). A route through a navmesh of a plugin that is not a
+      master yet adds it as a master in a patch (patch yes; masters_added_for_routes); elsewhere only with "allow-new-masters":true
+      (else the owners are named in nvpp.unresolved[].needs_masters). A later plugin's path list that still names the navmesh is warned.
+      A road marker on the navmesh, or a path for which no route exists, is the question nvpp_route (confirm: the marker and its
+      paths are removed, the other markers' indices close up; the paths with no route are left and said in the warnings).
+  {"op":"repair-nvpp"[,"navmesh":N|[N..]][,"allow-new-masters":true]}
       The road path list (NAVI.NVPP) that wins (the plugin's own, else the last one of the load order) is mended for every navmesh it names that is deleted, dropped to the
-      bottom, has no edge links, is not a navmesh or is not there (the rules C-NAVM-050 to 053), or only for the navmeshes given: the paths through them are re-routed in
-      the plugin's NAVI as drop-navmesh does it. Needs --data and --load-order. A road marker on one, or a path no usable navmesh bridges: the question nvpp_route.
+      bottom, has no edge links, is not a navmesh or is not there (the rules C-NAVM-050 to 053), and every hop no edge link joins (C-NAVM-054), or only for the navmeshes given: the paths through them are re-routed in
+      the plugin's NAVI as drop-navmesh does it. Needs --data and --load-order. A road marker on one, or a path for which no route exists: the question nvpp_route.
   {"op":"delete-navmesh","navmesh":N[+ the finalize options]}
       A navmesh the plugin made (an override: not_owned, use drop-navmesh) is removed with every reference in the plugin: edge
       links to it in its navmeshes, the XNDP of doors that name it, its info entry and the list entries that name it. No record is
