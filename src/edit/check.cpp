@@ -573,7 +573,7 @@ struct Checker {
             const ValidationRule* r = opt.validation.rules->Find(f.rule);
             if (!r) continue;
             const int n = std::atoi(f.rule.c_str() + 7);
-            const bool info = n == 29 || n == 30 || n == 31 || n == 32 || n == 34 || n == 39 || n == 40 || (n >= 50 && n <= 53);
+            const bool info = n == 29 || n == 30 || n == 31 || n == 32 || n == 34 || n == 39 || n == 40 || (n >= 50 && n <= 54);
             std::string value;
             if (f.tri >= 0) value += "triangle " + std::to_string(f.tri);
             if (f.edge >= 0) value += (value.empty() ? "" : " ") + std::string("edge ") + std::to_string(f.edge);

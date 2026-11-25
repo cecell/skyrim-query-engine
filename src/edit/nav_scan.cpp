@@ -805,7 +805,7 @@ void NavWorld::CheckNonParent(size_t idx, const Options& opt, std::vector<Findin
 
 // The road paths (NVPP) a plugin's NAVI holds: each navmesh a path or marker names that no path can use (one finding per navmesh and rule).
 void NavWorld::CheckPaths(size_t idx, const Options& opt, std::vector<Finding>* out) {
-    if (!opt.Want("C-NAVM-050") && !opt.Want("C-NAVM-051") && !opt.Want("C-NAVM-052") && !opt.Want("C-NAVM-053")) return;
+    if (!opt.Want("C-NAVM-050") && !opt.Want("C-NAVM-051") && !opt.Want("C-NAVM-052") && !opt.Want("C-NAVM-053") && !opt.Want("C-NAVM-054")) return;
     NavCache::Loaded* me = members_[idx];
     if (!me->scan->hasNavi) return;
     // The game takes the path list of the last plugin that holds one: an earlier one is replaced whole, and judged for nothing.
@@ -822,7 +822,15 @@ void NavWorld::CheckPaths(size_t idx, const Options& opt, std::vector<Finding>* 
         navnvpp::Nvpp list;
         std::string why;
         const Plugin* pl = me->plugin.get();
-        if (!navnvpp::Parse(sub.bytes.data(), sub.bytes.size(), [&](uint32_t st) { return navnvpp::ViewGraph::KeyIn(*pl, st); }, &list, &why)) continue;
+        if (!navnvpp::Parse(sub.bytes.data(), sub.bytes.size(), [&](uint32_t st) { return navnvpp::ViewGraph::KeyIn(*pl, st); }, &list, &why)) {
+            // A list that does not read is said, not skipped (it is under the rule that says a path names nothing the game can follow).
+            if (opt.Want("C-NAVM-053")) {
+                Finding f = Base("C-NAVM-053", idx, std::string());
+                f.what = "the navmesh path list (NVPP) does not read (" + why + "): none of its paths could be judged";
+                out->push_back(std::move(f));
+            }
+            continue;
+        }
         if (!pathGraph_) {
             std::vector<std::shared_ptr<FileScan>> scans;
             for (NavCache::Loaded* m : members_) scans.push_back(m->scan);
@@ -849,12 +857,26 @@ void NavWorld::CheckPaths(size_t idx, const Options& opt, std::vector<Finding>* 
             f.other = p.paths.empty() ? std::string() : std::to_string(p.paths.size()) + " path(s)";
             out->push_back(std::move(f));
         }
+        if (opt.Want("C-NAVM-054")) {
+            for (const navnvpp::Hop& h : navnvpp::UnlinkedHops(list, *pathGraph_)) {
+                Finding f = Base("C-NAVM-054", idx, h.a);
+                if (const NavRef* r = Ref(h.a)) f.cell = CellText(r->cellKey);
+                std::string from, to;
+                navnvpp::PathEnds(list, h.paths[0], &from, &to);
+                std::string what = "the navmesh path list goes from " + cache_.Proper(h.a) + " to " + cache_.Proper(h.b) + ", but no edge link of the first leads to the second: path " + std::to_string(h.paths[0]) +
+                                   (from.empty() ? std::string() : " (" + cache_.Proper(from) + " to " + cache_.Proper(to) + ")");
+                if (h.paths.size() > 1) what += " and " + std::to_string(h.paths.size() - 1) + " more path(s)";
+                f.what = what;
+                f.other = std::to_string(h.paths.size()) + " path(s)";
+                out->push_back(std::move(f));
+            }
+        }
     }
 }
 
 std::vector<std::string> NavIntegrityRuleIds() {
     std::vector<std::string> ids;
-    for (int i = 18; i <= 53; ++i) {
+    for (int i = 18; i <= 54; ++i) {
         char b[16];
         std::snprintf(b, sizeof(b), "C-NAVM-%03d", i);
         ids.push_back(b);
