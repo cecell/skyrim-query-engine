@@ -11652,7 +11652,9 @@ const char* OpHelp() {
       of the plugin has edge links, or its navmesh info map path steps, into a
       navmesh whose winner is that master's (triangle indexes; the winner is
       read from the load order up to the plugin with --load-order, else from the
-      masters). The masters' files come from the data folder: a plugin where
+      masters; a master whose copy wins among the plugin's own masters stays too,
+      the view navmesh re-routes are built from; "winners_among_masters":true
+      judges by that view alone, as the navmesh ops do). The masters' files come from the data folder: a plugin where
       that could matter and no --data is refused (needs_data); a master whose
       file cannot be read stays with a warning. "winners":false judges by
       FormIDs only (no data needed). With HEDR below
@@ -11891,9 +11893,9 @@ const char* OpHelp() {
       A road marker on the navmesh, or a path for which no route exists, is the question nvpp_route (confirm: the marker and its
       paths are removed, the other markers' indices close up; the paths with no route are left and said in the warnings).
   {"op":"repair-nvpp"[,"navmesh":N|[N..]]}
-      The road path list (NAVI.NVPP) that wins (the plugin's own, else the last one of the load order) is mended for every navmesh it names that is deleted, dropped to the
+      The road path list (NAVI.NVPP) that wins (the plugin's own, else the last one among its masters) is mended for every navmesh it names that is deleted, dropped to the
       bottom, has no edge links, is not a navmesh or is not there (the rules C-NAVM-050 to 053), and every hop no edge link joins (C-NAVM-054), or only for the navmeshes given: the paths through them are re-routed in
-      the plugin's NAVI as drop-navmesh does it. Needs --data and --load-order. Per-plugin NAVI (the winning record among the plugin and its masters), not the runtime merge of every plugin's NAVI; no master is added. A road marker on one, or a path for which no route exists: the question nvpp_route.
+      the plugin's NAVI as drop-navmesh does it. Needs --data and --load-order. Per-plugin NAVI (the winning record among the plugin and its masters), not the runtime merge of every plugin's NAVI (navmesh-world judges the last path list of a whole load order against that load order's winners, so it can report what this does not: a warning says so when nothing is found or a later plugin's list is the one the game uses); no master is added for a route. A road marker on one, or a path for which no route exists: the question nvpp_route.
   {"op":"delete-navmesh","navmesh":N[+ the finalize options]}
       A navmesh the plugin made (an override: not_owned, use drop-navmesh) is removed with every reference in the plugin: edge
       links to it in its navmeshes, the XNDP of doors that name it, its info entry and the list entries that name it. No record is

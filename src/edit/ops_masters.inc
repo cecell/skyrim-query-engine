@@ -8,6 +8,8 @@
     // Rule 2 reads the masters' files only. "Before the plugin" (rule 3) is the load order up to it (--load-order with --data; the plugin
     // not being in it: the whole list), else the plugin's own masters in list order (--data only). Rules 2 and 3 need the data folder:
     // a plugin where they could matter and no data folder is refused (needs_data); "winners":false judges by FormIDs only.
+// Rule 3 also keeps a master whose copy wins among the plugin's own masters (through theirs): that is the view a navmesh re-route is built
+// from. "winners_among_masters":true (the navmesh ops' master step) judges by that view alone.
 
     struct MasterKeepNote {
         std::string master;
@@ -393,34 +395,55 @@
         std::map<std::string, size_t> masterIdx;
         for (size_t i = 0; i < masters.size(); ++i) masterIdx[Lower(masters[i])] = i;
         std::set<std::string> unreadable;  // plugins of the order that cannot be opened: a winner may be misjudged
-        std::map<std::string, std::pair<const Opened*, std::string>> winners;  // key -> the last copy before this plugin
-        auto winnerOf = [&](const std::string& key) -> std::pair<const Opened*, std::string> {
-            auto it = winners.find(key);
-            if (it != winners.end()) return it->second;
+        // Two views of "before this plugin": the load order up to it, and the plugin's masters (through their own) only, which is where a navmesh
+        // re-route is searched (the NAVI of a plugin is built with what is present). The navmesh ops judge by the second alone: a master a route
+        // step was built on is never dropped because a plugin the patch does not have as a master overrides the same navmesh. clean-masters
+        // keeps both: a master is also kept when its copy is the winner among the plugin's masters.
+        const bool mastersOnly = BoolOr(op, "winners_among_masters", false);
+        struct Judge {
+            std::vector<std::string> ord;
+            std::map<std::string, std::pair<const Opened*, std::string>> winners;  // key -> the last copy before this plugin
+            std::map<std::string, std::set<std::string>> naviSigs;  // a NAVI -> the paths (and markers) its winner before this plugin has
+        };
+        Judge jAll, jM;
+        jAll.ord = order;
+        {
+            std::set<std::string> present;
+            std::function<void(const std::string&)> walkM = [&](const std::string& name) {
+                if (!present.insert(Lower(name)).second) return;
+                if (const Plugin* p = openPlugin(name))
+                    for (const std::string& mm : p->mastersUtf8()) walkM(mm);
+            };
+            for (const std::string& m : masters) walkM(m);
+            for (const std::string& n : order)
+                if (present.count(Lower(n))) jM.ord.push_back(n);
+        }
+        auto winnerOf = [&](Judge& j, const std::string& key) -> std::pair<const Opened*, std::string> {
+            auto it = j.winners.find(key);
+            if (it != j.winners.end()) return it->second;
             std::string owner;
             uint32_t id = 0;
             splitKey(key, &owner, &id);
             std::pair<const Opened*, std::string> w{nullptr, std::string()};
-            for (size_t k = order.size(); k-- > 0;) {
-                const Plugin* p = openPlugin(order[k]);
+            for (size_t k = j.ord.size(); k-- > 0;) {
+                const Plugin* p = openPlugin(j.ord[k]);
                 if (!p) {
-                    unreadable.insert(order[k]);
+                    unreadable.insert(j.ord[k]);
                     continue;
                 }
                 const Opened& o = infoOf(p);
                 if (recordOf(o, owner, id)) {
-                    w = {&o, order[k]};
+                    w = {&o, j.ord[k]};
                     break;
                 }
             }
-            return winners[key] = w;
+            return j.winners[key] = w;
         };
-        std::map<std::string, std::set<std::string>> naviSigs;  // a NAVI -> the paths (and markers) its winner before this plugin has
-        auto sigsOf = [&](const std::string& naviKey) -> const std::set<std::string>& {
-            auto it = naviSigs.find(naviKey);
-            if (it != naviSigs.end()) return it->second;
-            std::set<std::string>& out = naviSigs[naviKey];
-            auto nw = winnerOf(naviKey);
+        auto sigsOf = [&](Judge& j, const std::string& naviKey) -> const std::set<std::string>& {
+            auto it = j.naviSigs.find(naviKey);
+            if (it != j.naviSigs.end()) return it->second;
+            std::set<std::string>& out = j.naviSigs[naviKey];
+            auto nw = winnerOf(j, naviKey);
             if (!nw.first) return out;
             std::string owner;
             uint32_t id = 0;
@@ -438,14 +461,18 @@
         };
         for (const MasterDep* dp : toWalk) {
             const MasterDep& d = *dp;
-            if (!d.naviKey.empty() && sigsOf(d.naviKey).count(d.sig)) continue;  // a path the patch copied as it was
-            auto w = winnerOf(d.key);
-            if (!w.first) continue;
-            auto mi = masterIdx.find(Lower(w.second));
-            if (mi == masterIdx.end() || !candidates.count(mi->second)) continue;
-            auto have = kept->find(mi->second);
-            if (have != kept->end() && have->second.rule <= d.rule) continue;
-            keepNote(mi->second, 3, d, "its winning copy before this plugin is in " + w.second);
+            auto judge = [&](Judge& j, const char* view) {
+                if (!d.naviKey.empty() && sigsOf(j, d.naviKey).count(d.sig)) return;  // a path the patch copied as it was
+                auto w = winnerOf(j, d.key);
+                if (!w.first) return;
+                auto mi = masterIdx.find(Lower(w.second));
+                if (mi == masterIdx.end() || !candidates.count(mi->second)) return;
+                auto have = kept->find(mi->second);
+                if (have != kept->end() && have->second.rule <= d.rule) return;
+                keepNote(mi->second, 3, d, std::string("its winning copy ") + view + " is in " + w.second);
+            };
+            if (!mastersOnly) judge(jAll, "before this plugin");
+            if (mastersOnly || !e.loadOrderPath_.empty()) judge(jM, "among this plugin's masters");
         }
         if (!unreadable.empty())
             unjudgeAll(std::to_string(unreadable.size()) + " plugin(s) of the load order could not be read (" + *unreadable.begin() + (unreadable.size() > 1 ? ", ..." : "") +

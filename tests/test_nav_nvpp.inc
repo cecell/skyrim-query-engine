@@ -999,9 +999,9 @@ void TestNvppRepairMasterRoute() {
         const std::vector<std::string> ms = MastersOf(left.Out());
         CHECK(std::find(ms.begin(), ms.end(), "Other.esp") == ms.end());
     }
-    // The option is gone: allow-new-masters changes nothing.
+    // The option is gone: allow-new-masters is refused, saying a route never adds a master.
     navops_tests::NopRun opt(w, R"({"op":"repair-nvpp","allow-new-masters":true})", OnMasters());
-    CHECK(!opt.r.ok && opt.r.code == "nvpp_route");
+    CHECK(!opt.r.ok && opt.r.code == "bad_op" && opt.r.message.find("never adds a master") != std::string::npos);
     // With Other.esp already a master of the plugin (as the scope step of a patch has it): the route runs through its navmesh, and no master is added.
     navops_tests::NopRun yes(w, R"({"op":"repair-nvpp"})", OnMasters({"Skyrim.esm", "Other.esp"}));
     CHECK(yes.r.ok);
@@ -1020,6 +1020,74 @@ void TestNvppRepairMasterRoute() {
     CHECK(cm.ok);
     const std::vector<std::string> after = MastersOf(yes.Out());
     CHECK(std::find(after.begin(), after.end(), "Other.esp") != after.end());
+}
+
+// A master a route step was built on is kept when the masters are cleaned, whatever a plugin that is not a master holds. Skyrim.esm: the 2 x 2 road with B (1,0) and
+// D (0,1) bare (no edge links of their own), the path A - B - C. M.esp (a master of the patch) overrides A, C and D with full links: the route A - D - C exists
+// only in M's copies. P.esp (not a master, loads after M) overrides the same three navmeshes: the whole load order's winner of each is P's.
+void TestNvppMasterKeptForRoute() {
+    navops_tests::NopsWorld w(L"skqeedit_nvpp_master_kept");
+    Road road(2, 2);
+    road.bare.insert({1, 0});
+    road.bare.insert({0, 1});
+    road.markers = {{0x800, 0}, {0x803, 1}};
+    road.paths = {{0x800}, {0x800, 0x801, 0x803}, {0x803, 0x801, 0x800}, {0x803}};
+    road.Write(w);
+    const std::set<std::pair<int, int>> cells = {{0, 0}, {0, 1}, {1, 1}, {1, 0}};
+    Mesh a = RoadMesh(0, 0, cells, 2, 2), c = RoadMesh(1, 1, cells, 2, 2), d = RoadMesh(0, 1, cells, 2, 2);
+    CellDef ca{0x100, 0, 0, {{0x800, a}}, {}, {}}, cd{0x102, 0, 1, {{0x802, d}}, {}, {}}, cc{0x103, 1, 1, {{0x803, c}}, {}, {}};
+    WriteStub(w.dir / L"M.esp", 0, {"Skyrim.esm"}, Wrld({ca, cd, cc}));
+    WriteStub(w.dir / L"P.esp", 0, {"Skyrim.esm"}, Wrld({ca, cd, cc}));
+    w.LoadOrder({"M.esp", "P.esp"});
+    navops_tests::NopRun run(w, R"({"op":"repair-nvpp"})", OnMasters({"Skyrim.esm", "M.esp"}));
+    CHECK(run.r.ok);
+    if (!run.r.ok) {
+        printf("  %s: %s\n", run.r.code.c_str(), run.r.message.c_str());
+        return;
+    }
+    const PathList pl = ReadPaths(run.Out());
+    CHECK(pl.ok && pl.paths.size() == 4);
+    if (pl.ok && pl.paths.size() == 4) CHECK(pl.paths[1] == IdList({0x800, 0x802, 0x803}));
+    CHECK(MastersOf(run.Out()) == std::vector<std::string>({"Skyrim.esm", "M.esp"}));
+    // The plain clean-masters (the load order given) keeps M.esp: its copies are the winners among the patch's masters, where the route was built.
+    const OpResult cm = run.f->ed->Apply(Op(R"({"op":"clean-masters","report":true})"));
+    CHECK(cm.ok);
+    CHECK(MastersOf(run.Out()) == std::vector<std::string>({"Skyrim.esm", "M.esp"}));
+}
+
+// The copied path list (a master's) names X.esp only through the step that is unusable (a deleted navmesh of X.esp); X.esp holds the only way round, and is a master of M.esp, not of the
+// patch. The route never goes through it (and so never makes X.esp a master): the path is reported, not re-routed.
+void TestNvppCopiedListNoRouteMaster() {
+    navops_tests::NopsWorld w(L"skqeedit_nvpp_copied_route");
+    Road road(2, 2);
+    road.cells.erase({0, 1});
+    road.bare.insert({1, 0});
+    road.Write(w);
+    const std::set<std::pair<int, int>> cells = {{0, 0}, {0, 1}, {1, 1}, {1, 0}};
+    Mesh a = RoadMesh(0, 0, cells, 2, 2), c = RoadMesh(1, 1, cells, 2, 2), x = RoadMesh(0, 1, cells, 2, 2);
+    for (Mesh* m : {&a, &c})
+        for (Link& l : m->links)
+            if (l.navmesh == 0x802) l.navmesh = 0x01000801;
+    CellDef ca{0x100, 0, 0, {{0x800, a}}, {}, {}}, cx{0x102, 0, 1, {{0x01000801, x}}, {}, {}}, cc{0x103, 1, 1, {{0x803, c}}, {}, {}};
+    cx.refs = Rec("NAVM", 0x20, 0x01000800, Bytes{});  // X.esp's own navmesh on the path is deleted
+    WriteStub(w.dir / L"X.esp", 0, {"Skyrim.esm"}, Wrld({ca, cx, cc}));
+    Road list(2, 2);
+    list.markers = {{0x800, 0}, {0x803, 1}};
+    list.paths = {{0x800}, {0x800, 0x01000800, 0x803}, {0x803, 0x01000800, 0x800}, {0x803}};
+    WriteStub(w.dir / L"M.esp", 0, {"Skyrim.esm", "X.esp"}, Group(Label("NAVI"), 0, Rec("NAVI", 0, 0x00012FB4, Join({Sub("NVER", Bytes{12, 0, 0, 0}), Sub("NVPP", list.NvppBytes())}))));
+    w.LoadOrder({"X.esp", "M.esp"});
+    navops_tests::NopRun no(w, R"({"op":"repair-nvpp"})", OnMasters({"Skyrim.esm", "M.esp"}));
+    CHECK(!no.r.ok && no.r.code == "nvpp_route");
+    navops_tests::NopRun left(w, R"({"op":"repair-nvpp","confirm":["nvpp_route"]})", OnMasters({"Skyrim.esm", "M.esp"}));
+    const Value* nv = left.Get("nvpp");
+    CHECK(nv && nv->Find("unresolved") && nv->Find("unresolved")->Items().size() == 2);
+    CHECK(left.r.ok);
+    if (!left.r.ok) printf("  %s: %s\n", left.r.code.c_str(), left.r.message.c_str());
+    if (left.r.ok) {
+        // Nothing was re-routed, so nothing was written: no list is copied and no master (X.esp) is added for a route.
+        CHECK(!ReadPaths(left.Out()).ok);
+        CHECK(MastersOf(left.Out()) == std::vector<std::string>({"Skyrim.esm", "M.esp"}));
+    }
 }
 
 // The path list the game uses can be a later plugin's: it is said when it still names the navmesh, and no list is made in a plugin that loads before it.
@@ -1043,10 +1111,13 @@ void TestNvppLaterList() {
     const std::string rep = Report(run.r);
     CHECK(rep.find("Later.esp") != std::string::npos && rep.find("loads after Mid.esp") != std::string::npos && rep.find("still names") != std::string::npos);
     CHECK(!ReadPaths(run.Out()).ok);
-    // A plugin that is last in the order does not have the problem.
+    // repair-nvpp says what it judged against, and that navmesh-world judges the runtime winner differently.
+    CHECK(rep.find("navmesh-world judges the runtime view") != std::string::npos && rep.find("judged the road path list against the navmeshes of Mid.esp and its masters") != std::string::npos);
+    // A plugin that is last in the order does not have the problem (but a run that finds nothing says what it judged).
     w.LoadOrder({"Later.esp"});
     navops_tests::NopRun last(w, R"({"op":"repair-nvpp"})", OnMasters());
     CHECK(last.r.ok && Report(last.r).find("loads after") == std::string::npos);
+    CHECK(Report(last.r).find("and found nothing to mend") != std::string::npos || Report(last.r).find("re-routed") != std::string::npos);
 }
 
 // --- the integrity rules ---------------------------------------------------------------------------------------------------------
@@ -1375,6 +1446,8 @@ void RunNavNvppTests() {
     TestNvppRepairDeletedOp();
     TestNvppRepairHopOp();
     TestNvppRepairMasterRoute();
+    TestNvppMasterKeptForRoute();
+    TestNvppCopiedListNoRouteMaster();
     TestNvppLaterList();
     TestNvppRealMasters();
     TestNvppAgainstCk();

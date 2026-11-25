@@ -60,7 +60,7 @@
         s.push_back("Yes, 8: whatever else the finalize of the cell has to write is copied by it from the Scoped Plugins and listed (step8_added).");
         s.push_back("Yes, 9: the navmesh is dropped (every vertex down so the lowest is at -29999). Door markers: each load door whose teleport marker lay on the navmesh (as the load order's winning copy or the Dropped NAVM Plugin's had it) and now lies on no other live navmesh of the cell gets a new marker in front of it (door-markers fix, the default; door-markers report only lists them): the partner door's XTEL position and heading are written in the patch, up to 300 units from the door; a door with no place is listed in doors_for_manual_handling with the reason. Doors whose XNDP names the dropped navmesh are in the patch. Then the navmesh's cell (and the cell a moved marker lies in) is finalized in the patch, which rebuilds the navmesh info (NAVI); an XNDP that still names the dropped navmesh is taken off.");
         s.push_back("Yes, 10: records identical to the copy their masters give them (the last copy among the patch's masters) are removed, cells that hold changed children stay; then records identical to their defining master (clean-itm).");
-        s.push_back("Yes, 11: masters, last, after the cleaning and the navmesh info: a master stays when (1) a record left in the patch has a FormID of it, (2) a record left overrides a record whose winning copy before the patch (the load order up to it) is that master's (unless the patch's copy is the same record), or (3) a navmesh left has edge links, or the navmesh info map path steps, into a navmesh whose winning copy before the patch is that master's (the triangle indexes are that version's). The others are removed (clean-masters). masters_kept says which rule kept each and an example.");
+        s.push_back("Yes, 11: masters, last, after the cleaning and the navmesh info: a master stays when (1) a record left in the patch has a FormID of it, (2) a record left overrides a record whose winning copy before the patch (the load order up to it) is that master's (unless the patch's copy is the same record), or (3) a navmesh left has edge links, or the navmesh info map path steps, into a navmesh whose winning copy among the patch's masters (through their own; what is present, and where the re-routes were built) is that master's (the triangle indexes are that version's). The others are removed (clean-masters). masters_kept says which rule kept each and an example.");
         Value l = Value::List();
         for (const std::string& x : s) l.Items().push_back(Value::Str(x));
         return l;
@@ -219,7 +219,7 @@
 
     // --- the road path list (NVPP) after an op -------------------------------------------------------------------------------
     // The paths that run through a navmesh the op made unusable (deleted, dropped to the bottom of the world, emptied) are re-routed in the plugin's
-    // NAVI (nav_nvpp.h has the rule). The NVPP that wins is read from the load order as the op's scope sees it (the plugin itself first); when the plugin has
+    // NAVI (nav_nvpp.h has the rule). The NVPP that wins is the last one among the plugin itself and its masters (the plugin's own first); when the plugin has
     // no NAVI one is made as every info-map write makes it (a copy of the last master's, cut to its NVER and path list).
     // Questions: a road marker on one of the navmeshes (its paths go with it, as the Creation Kit does when it deletes the navmesh), or a path no
     // usable navmesh bridges, is nvpp_route: confirm it (or force) to write the rest and leave those as they are, said in the warnings.
@@ -230,7 +230,7 @@
     // A re-route never adds a master (user's decision, 2026-11-25: the NAVI of a plugin is built with what is present). The graph the routes are searched in is made of the winning copies
     // among the plugin itself and its masters (through their own), not of the whole load order; a path no navmesh of those bridges is reported (nvpp.unresolved), never mended with another plugin's.
     // Findings and repairs are per plugin: the NAVI that wins among those files, not the runtime merge of the NAVI records of every plugin the game loads.
-    // `forced` is not used: the graph is the whole load order (a patch is last in it), not only the files a finalize reads.
+    // `forced` is not used: the graph is the plugin and its masters (through their own), not only the files a finalize reads.
     bool NopNvppRepair(const std::map<std::string, navnvpp::Use>& assume, Value* rep, bool force, const std::vector<std::string>* forced = nullptr, bool all = false) {
         using namespace navfin;
         (void)forced;
@@ -334,6 +334,17 @@
                  std::to_string(markers) + " road marker(s)): this run did not change it (mend it with repair-nvpp in a plugin that loads after it)");
         };
 
+        // repair-nvpp judges the plugin's path list against the plugin and its masters; navmesh-world judges the last path list of a whole load order against that load order's winners.
+        // Said once per run, when a user comparing the two could be surprised (nothing found here, or the game uses a later plugin's list).
+        bool viewSaid = false;
+        auto warnView = [&](const std::string& why) {
+            if (!all || viewSaid) return;
+            viewSaid = true;
+            Warn("repair-nvpp judged the road path list against the navmeshes of " + doc.name() + " and its masters (through their own), as check and navmesh-report do, " + why +
+                 ". navmesh-world judges the runtime view instead: the last path list of the whole load order against that load order's winning navmeshes, so a navmesh a plugin that is not a master of " +
+                 doc.name() + " overrides or deletes is seen there and not here (nothing of the kind was judged by this run)");
+        };
+
         // The NVPP that wins among the files up to the plugin: the last file with one.
         const FileScan* srcScan = nullptr;
         Bytes nvppBytes;
@@ -379,6 +390,7 @@
                 return true;
             }
         }
+        std::set<std::string> barredOwners;  // owners a route would have made a master of only through a new step (see the route loop below)
         std::set<std::string> loaded;  // the plugins of the load order up to this one (lower-case names)
         for (const std::shared_ptr<FileScan>& sc : scans) loaded.insert(Lower(sc->name));
         const View viewAfter = BuildView(scans);
@@ -389,7 +401,7 @@
             const size_t colon = key.rfind(':');
             if (colon == std::string::npos) return navnvpp::Graph::Name::No;
             const std::string owner = key.substr(0, colon);
-            if (!srcIsSelf && listOwners.count(owner) != 0) return navnvpp::Graph::Name::Now;
+            if (!srcIsSelf && listOwners.count(owner) != 0 && barredOwners.count(owner) == 0) return navnvpp::Graph::Name::Now;
             if (owner != Lower(doc.name()) && loaded.count(owner)) return navnvpp::Graph::Name::Master;
             return navnvpp::Graph::Name::No;
         });
@@ -427,21 +439,62 @@
                 if (hopKeys.empty() || hopKeys.count(h.a) || hopKeys.count(h.b)) ++unlinked;
         if (pathsNaming == 0 && markersNaming == 0 && unlinked == 0) {
             warnLater(only);
+            if (all) {
+                Value nv0 = Value::Map();
+                nv0.Set("source", Value::Str(srcScan->name));
+                nv0.Set("note", Value::Str("per-plugin NAVI: what the winning NAVI record of " + doc.name() + " and its masters holds, not the runtime merge of the NAVI records of every plugin (navmesh-world judges the last path list of a whole load order against that load order's winners)"));
+                rep->Set("nvpp", std::move(nv0));
+            }
+            warnView(std::string("and found nothing to mend") + (later.name.empty() ? std::string() : "; the game uses the list of " + later.name + ", which loads after " + doc.name()));
             return true;
         }
         // A list that is not the one the game uses (a later plugin's wins) is not made in a plugin that has none: said instead.
         if (!srcIsSelf && !later.name.empty()) {
             warnLater(only);
+            warnView("; the game uses the list of " + later.name + ", which loads after " + doc.name());
             Warn("the road path list (NVPP) the game uses is " + later.name + "'s, which loads after " + doc.name() + ": no list was made in " + doc.name() + " (it would not be used)");
             return true;
+        }
+        // A copied list names its owners, and they become masters (the copy needs them): but only the owners the copy still names once the unusable steps are gone, never one a
+        // route step alone would name. Start from the owners of the steps that stay; a route that still ends up naming an owner only through a new step bars that owner and is searched again.
+        if (!srcIsSelf) {
+            std::set<std::string> stay;
+            auto ownerOf = [](const std::string& key) { return key.rfind(':') == std::string::npos ? std::string() : key.substr(0, key.rfind(':')); };
+            for (const auto& path : list.paths)
+                for (const navnvpp::Step& st : path)
+                    if (only.count(st.key) == 0 && !ownerOf(st.key).empty()) stay.insert(ownerOf(st.key));
+            for (const navnvpp::Marker& m : list.markers)
+                if (!ownerOf(m.nav.key).empty()) stay.insert(ownerOf(m.nav.key));
+            listOwners = stay;
         }
         navnvpp::RepairOptions ro;
         ro.only = &only;
         ro.removeMarkers = markersNaming != 0 && (confirmed_.count("nvpp_route") || force);
         ro.fixHops = hops;
         ro.hopsOnly = hopKeys.empty() ? nullptr : &hopKeys;
-        navnvpp::Nvpp work = list;
-        const navnvpp::RepairResult rr = navnvpp::Repair(&work, graph, ro);
+        navnvpp::Nvpp work;
+        navnvpp::RepairResult rr;
+        for (int pass = 0;; ++pass) {
+            work = list;
+            rr = navnvpp::Repair(&work, graph, ro);
+            if (srcIsSelf || pass >= 8) break;
+            std::set<std::string> oldOwners, newOwners;
+            auto note = [&](const std::string& key, bool added) {
+                const size_t c = key.rfind(':');
+                if (c != std::string::npos) (added ? newOwners : oldOwners).insert(key.substr(0, c));
+            };
+            for (const auto& path : work.paths)
+                for (const navnvpp::Step& st : path) note(st.key, st.added);
+            for (const navnvpp::Marker& m : work.markers) note(m.nav.key, m.nav.added);
+            bool again = false;
+            for (const std::string& o : newOwners) {
+                uint32_t probe = 0;
+                if (oldOwners.count(o) || ResolveForm(o + ":000000", &probe, true)) continue;
+                barredOwners.insert(o);
+                again = true;
+            }
+            if (!again) break;
+        }
         auto proper = [&](const std::string& key) {
             const size_t colon = key.rfind(':');
             if (colon == std::string::npos) return key;
@@ -500,7 +553,7 @@
         }
         nv.Set("unresolved", std::move(un));
         nv.Set("paths_unresolved", Value::Int(static_cast<int64_t>(unresolvedPaths.size())));
-        nv.Set("note", Value::Str("per-plugin NAVI: what the winning NAVI record of " + doc.name() + " and its masters holds, not the runtime merge of the NAVI records of every plugin; "
+        nv.Set("note", Value::Str("per-plugin NAVI: what the winning NAVI record of " + doc.name() + " and its masters holds, not the runtime merge of the NAVI records of every plugin (navmesh-world judges the last path list of a whole load order against that load order's winners); "
                                   "routes use only navmeshes of the plugin and its masters (no master is added for a route)"));
         nv.Set("markers_removed", NopStrList(properList(rr.markersRemoved)));
         nv.Set("paths_removed_with_markers", Value::Int(static_cast<int64_t>(rr.pathsRemoved)));
@@ -521,6 +574,7 @@
                  (u.key2.empty() ? " still runs through " + proper(u.key) : " still has the hop " + proper(u.key) + " to " + proper(u.key2) + ", which no edge link joins") + ": " + u.why + " (left as it is: confirmed)");
         if (!rr.Changed()) {
             warnLater(only);
+            warnView(std::string("and changed nothing") + (later.name.empty() ? std::string() : "; the game uses the list of " + later.name + ", which loads after " + doc.name()));
             return true;
         }
         // Written into the plugin's NAVI. A list read from another plugin has its FormIDs in that plugin's numbering: every step is named again.
@@ -582,13 +636,22 @@
              (rr.markersRemoved.empty() ? std::string() : "; " + std::to_string(rr.markersRemoved.size()) + " road marker(s) and " + std::to_string(rr.pathsRemoved) + " path(s) removed (the other markers' indices close up)") +
              (mastersAdded.empty() ? std::string() : "; " + std::to_string(mastersAdded.size()) + " master(s) added because the path list copied from " + srcScan->name + " names their navmeshes") + " (see nvpp.rerouted)");
         warnLater(only);
+        if (!later.name.empty()) warnView("; the game uses the list of " + later.name + ", which loads after " + doc.name());
         return true;
     }
 
-    // repair-nvpp: the road path list that wins (the plugin's own, else the last one of the load order) is mended for every unusable navmesh it names (the integrity rules
+    // The option the first version of the re-route had: refused, so a script written for it is told that a route never adds a master.
+    bool NopRefuseMasterOption(const Value& op) {
+        for (const char* k : {"allow-new-masters", "allow_new_masters", "allowNewMasters"})
+            if (op.Find(k)) return Fail("bad_op", std::string(k) + " is not an option: a navmesh re-route never adds a master (the NAVI of a plugin is built with what is present)");
+        return true;
+    }
+
+    // repair-nvpp: the road path list that wins (the plugin's own, else the last one among its masters) is mended for every unusable navmesh it names (the integrity rules
     // C-NAVM-050 to 053: deleted, dropped to the bottom, no edge links, not a navmesh or not there): the paths through them are re-routed in the plugin's NAVI (nav_nvpp.h).
     // {"op":"repair-nvpp"[,"navmesh":N or [N..]]}: only the navmeshes given. A road marker on one, or a path no usable navmesh bridges, is the question nvpp_route.
     bool OpRepairNvpp(const Value& op) {
+        if (!NopRefuseMasterOption(op)) return false;
         NodePtr keepAlive = doc.rootPtr();
         std::map<std::string, navnvpp::Use> only;
         if (const Value* v = op.Find("navmesh")) {
@@ -1084,6 +1147,7 @@
             std::set<std::string>* s;
             ~ClearIslandKeys() { s->clear(); }
         } clearIslandKeys{&finIslandKeys_};
+        if (!NopRefuseMasterOption(op)) return false;
         std::string text = StrOr(op, "navmesh", "");
         if (text.empty()) text = StrOr(op, "form", "");
         if (text.empty()) return Fail("bad_op", std::string(opName) + " needs navmesh: the NAVM as Owner.esm:XXXXXX");
@@ -1652,6 +1716,7 @@
             Value cm = Value::Map();
             cm.Set("op", Value::Str("clean-masters"));
             cm.Set("report", Value::Bool(true));
+            cm.Set("winners_among_masters", Value::Bool(true));  // what is present: the view the re-routes were built from
             if (!OpCleanMasters(cm)) return false;
             std::vector<std::string> keptOther;
             Value keptList = Value::List();
@@ -1710,6 +1775,7 @@
     bool OpDeleteNavmesh(const Value& op) {
         NodePtr keepAlive = doc.rootPtr();
         using namespace navfin;
+        if (!NopRefuseMasterOption(op)) return false;
         std::string text = StrOr(op, "navmesh", "");
         if (text.empty()) text = StrOr(op, "form", "");
         if (text.empty()) return Fail("bad_op", "delete-navmesh needs navmesh: the NAVM as Owner.esm:XXXXXX");
