@@ -1510,7 +1510,7 @@ void TestEslifyFilesReal() {
     CHECK(ReadMapDocument((plan / (plugW + L".json")).wstring(), &map, &err));
     OutsideContext c;
     c.dataDir = L"D:/SteamLibrary/steamapps/common/play-Skyrim Special Edition/Data";
-    c.loadOrder = (std::filesystem::path(g_realLocalAppData) / L"Skyrim Special Edition" / L"plugins.txt").wstring();
+    c.loadOrder = (std::filesystem::path(g_realLocalAppData) / L"play-Skyrim Special Edition" / L"plugins.txt").wstring();
     c.outDir = (scratch / (L"out_" + stem)).wstring();
     c.stagingDir = (scratch / (L"stage_" + stem)).wstring();
     c.projectDir = (scratch / (L"project_" + stem)).wstring();
