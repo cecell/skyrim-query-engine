@@ -174,7 +174,7 @@ void TestNvppRepairChains() {
     nn::RepairOptions o;
     nn::RepairResult r = nn::Repair(&v, g, o);
     CHECK(r.changes.size() == 2 && Keys(v.paths[1]) == SV({"a", "d", "e", "c"}));
-    // A chain longer than maxChain is not a splice: the whole path is searched again (fewest steps).
+    // A chain longer than maxChain is not found by the first search: the search of the links finds it (a splice of three).
     TG wide;
     wide.Link("a", "b");
     wide.Link("b", "c");
@@ -186,8 +186,8 @@ void TestNvppRepairChains() {
     nn::Nvpp w = TwoMarkers({"a", "b", "c"});
     o.maxChain = 2;
     r = nn::Repair(&w, wide, o);
-    CHECK(r.changes.size() == 2 && r.changes[0].how == "search" && Keys(w.paths[1]) == SV({"a", "d", "e", "f", "c"}) && r.unresolved.empty());
-    // With the whole-path search off, that is unresolved and the path is left as it was.
+    CHECK(r.changes.size() == 2 && r.changes[0].how == "splice" && Keys(w.paths[1]) == SV({"a", "d", "e", "f", "c"}) && r.unresolved.empty());
+    // With the search beyond maxChain off, that is unresolved and the path is left as it was.
     nn::Nvpp x = TwoMarkers({"a", "b", "c"});
     o.searchLimit = 0;
     r = nn::Repair(&x, wide, o);
@@ -205,7 +205,7 @@ void TestNvppRepairNoBridge() {
     const nn::RepairResult r = nn::Repair(&v, g, nn::RepairOptions());
     CHECK(!r.Changed() && r.unresolved.size() == 2);
     CHECK(Keys(v.paths[1]) == SV({"a", "b", "c"}) && Keys(v.paths[2]) == SV({"c", "b", "a"}));
-    CHECK(r.unresolved[0].path == 1 && r.unresolved[0].from == "a" && r.unresolved[0].to == "c" && r.unresolved[0].why.find("no usable navmesh bridges") != std::string::npos);
+    CHECK(r.unresolved[0].path == 1 && r.unresolved[0].from == "a" && r.unresolved[0].to == "c" && r.unresolved[0].why.find("no route exists") != std::string::npos);
     // The links are one way: d leads from a to c but not back, so the way back has no splice and is searched again (a - d - c is the way there only).
     TG one;
     one.Link("a", "b");
@@ -343,6 +343,209 @@ void TestNvppRepairOnly() {
     w.paths[0] = Path({"a", "zz", "b"});
     const auto problems = nn::Problems(w, h);
     CHECK(problems.size() == 2 && problems[0].key == "zz" && problems[0].use == nn::Use::Invalid && problems[1].key == "b" && problems[1].paths.size() == 3);
+}
+
+// A graph whose navmeshes of some owners need a new master to be named.
+struct TGM : TG {
+    std::set<std::string> needMaster;  // owners (lower case) that are not masters of the plugin yet
+    Name NameOf(const std::string& k) override {
+        const size_t c = k.rfind(':');
+        return c != std::string::npos && needMaster.count(k.substr(0, c)) ? Name::Master : Name::Now;
+    }
+};
+
+// Every unusable step of a path is mended or reported: the first one that cannot be bridged does not stop the others (a deleted one included).
+void TestNvppRepairEveryStep() {
+    // a - X - b - D - c: X (deleted) has no bridge (a leads only to X), D (deleted) is bridged by d (b - d - c).
+    TG g;
+    g.Link("a", "x");
+    g.Link("x", "b");
+    g.Link("b", "dd");
+    g.Link("dd", "c");
+    g.Link("b", "d");
+    g.Link("d", "c");
+    g.use["x"] = nn::Use::Deleted;
+    g.use["dd"] = nn::Use::Deleted;
+    nn::Nvpp v = TwoMarkers({"a", "x", "b", "dd", "c"});
+    nn::RepairResult r = nn::Repair(&v, g, nn::RepairOptions());
+    CHECK(Keys(v.paths[1]) == SV({"a", "x", "b", "d", "c"}));
+    // The way back: D first, then X.
+    CHECK(Keys(v.paths[2]) == SV({"c", "d", "b", "x", "a"}));
+    CHECK(r.changes.size() == 2 && r.pathsChanged == 2);
+    CHECK(r.unresolved.size() == 2 && r.unresolved[0].key == "x" && r.unresolved[1].key == "x" && r.unresolved[0].path == 1 && r.unresolved[1].path == 2);
+    CHECK(r.unresolved[0].why.find("no route exists") != std::string::npos);
+    // Two steps with no bridge on one path: both are reported (each once), by name.
+    TG h;
+    h.Link("a", "x1");
+    h.Link("x1", "b");
+    h.Link("b", "x2");
+    h.Link("x2", "c");
+    h.use["x1"] = nn::Use::Deleted;
+    h.use["x2"] = nn::Use::Dropped;
+    nn::Nvpp w = TwoMarkers({"a", "x1", "b", "x2", "c"});
+    r = nn::Repair(&w, h, nn::RepairOptions());
+    CHECK(!r.Changed() && r.unresolved.size() == 4);
+    size_t onPath1 = 0;
+    std::set<std::string> named;
+    for (const auto& u : r.unresolved)
+        if (u.path == 1) ++onPath1, named.insert(u.key);
+    CHECK(onPath1 == 2 && named == std::set<std::string>({"x1", "x2"}));
+    CHECK(Keys(w.paths[1]) == SV({"a", "x1", "b", "x2", "c"}));
+}
+
+// No route is given up while one exists: detours of any length, and a whole-path search that needs far more than 4,000 navmeshes.
+void TestNvppRepairFindsRoutes() {
+    // A detour of six navmeshes (more than maxChain = 5): found by the search of the links, as a splice.
+    TG g;
+    g.Link("a", "b");
+    g.Link("b", "c");
+    g.use["b"] = nn::Use::Deleted;
+    const char* ring[] = {"a", "r1", "r2", "r3", "r4", "r5", "r6", "c"};
+    for (int i = 0; i + 1 < 8; ++i) g.Link(ring[i], ring[i + 1]);
+    nn::Nvpp v = TwoMarkers({"a", "b", "c"});
+    nn::RepairResult r = nn::Repair(&v, g, nn::RepairOptions());
+    CHECK(r.unresolved.empty() && r.changes.size() == 2 && Keys(v.paths[1]) == SV({"a", "r1", "r2", "r3", "r4", "r5", "r6", "c"}));
+    CHECK(r.changes[0].how == "splice" && r.changes[0].why.find("more than 5") != std::string::npos);
+    // With the search beyond maxChain off, the same is unresolved (and says it).
+    nn::Nvpp v0 = TwoMarkers({"a", "b", "c"});
+    nn::RepairOptions off;
+    off.searchLimit = 0;
+    r = nn::Repair(&v0, g, off);
+    CHECK(!r.Changed() && r.unresolved.size() == 2);
+    // A detour of 4,500 navmeshes: nothing caps it.
+    TG big;
+    big.Link("a", "b");
+    big.Link("b", "c");
+    big.use["b"] = nn::Use::Deleted;
+    std::string prev = "a";
+    for (int i = 0; i < 4500; ++i) {
+        const std::string k = "n" + std::to_string(i);
+        big.Link(prev, k);
+        prev = k;
+    }
+    big.Link(prev, "c");
+    nn::Nvpp vb = TwoMarkers({"a", "b", "c"});
+    r = nn::Repair(&vb, big, nn::RepairOptions());
+    CHECK(r.unresolved.empty() && vb.paths[1].size() == 4502 && vb.paths[1].front().key == "a" && vb.paths[1].back().key == "c");
+    bool linked = vb.paths[1].size() == 4502;
+    for (size_t i = 0; linked && i + 1 < vb.paths[1].size(); ++i) {
+        const auto& o = big.out[vb.paths[1][i].key];
+        linked = std::find(o.begin(), o.end(), vb.paths[1][i + 1].key) != o.end();
+    }
+    CHECK(linked);
+    // The whole path searched again after local detours fail (the bad step is far from both ends), through more than 4,000 navmeshes that lead nowhere first.
+    TG farG;
+    const char* road[] = {"a", "s1", "s2", "s3", "s4", "b", "t1", "t2", "t3", "t4", "c"};
+    for (int i = 0; i + 1 < 11; ++i) farG.Link(road[i], road[i + 1]);
+    farG.use["b"] = nn::Use::Deleted;
+    for (int i = 0; i < 5000; ++i) {
+        const std::string f = "f" + std::to_string(i);
+        farG.out["a"].push_back(f);
+        farG.out[f].push_back("g" + std::to_string(i));
+        farG.out["g" + std::to_string(i)].push_back("a");
+    }
+    farG.Link("a", "q");
+    farG.Link("q", "c");
+    nn::Nvpp vf = TwoMarkers({"a", "s1", "s2", "s3", "s4", "b", "t1", "t2", "t3", "t4", "c"});
+    r = nn::Repair(&vf, farG, nn::RepairOptions());
+    CHECK(r.unresolved.empty() && r.changes.size() == 2 && r.changes[0].how == "search" && Keys(vf.paths[1]) == SV({"a", "q", "c"}) && Keys(vf.paths[2]) == SV({"c", "q", "a"}));
+    // A limit that stops the search says so: "within the search limit", and the route may still exist.
+    nn::Nvpp vl = TwoMarkers({"a", "s1", "s2", "s3", "s4", "b", "t1", "t2", "t3", "t4", "c"});
+    nn::RepairOptions lim;
+    lim.searchLimit = 100;
+    r = nn::Repair(&vl, farG, lim);
+    CHECK(!r.unresolved.empty() && r.unresolved[0].capped && Keys(vl.paths[1]) == SV({"a", "s1", "s2", "s3", "s4", "b", "t1", "t2", "t3", "t4", "c"}) && r.unresolved[0].why.find("within the search limit of 100") != std::string::npos);
+    // No route at all: said as such, with the number of navmeshes looked at.
+    TG none;
+    none.Link("a", "b");
+    none.Link("b", "c");
+    none.use["b"] = nn::Use::Deleted;
+    nn::Nvpp vn = TwoMarkers({"a", "b", "c"});
+    r = nn::Repair(&vn, none, nn::RepairOptions());
+    CHECK(r.unresolved.size() == 2 && !r.unresolved[0].capped && r.unresolved[0].why.find("no route exists") != std::string::npos);
+}
+
+// A hop whose first navmesh has no edge link to the second (rule C-NAVM-054) is found, and re-routed when asked.
+void TestNvppRepairHops() {
+    // a - x and a - d - c; x leads back to a only: the hop x -> c has no link.
+    TG g;
+    g.out["a"] = {"x", "d"};
+    g.out["x"] = {"a"};
+    g.out["d"] = {"c", "a"};
+    g.out["c"] = {"d"};
+    nn::Nvpp v = TwoMarkers({"a", "x", "c"});
+    CHECK(nn::Problems(v, g).empty());
+    const auto hops = nn::UnlinkedHops(v, g);
+    CHECK(hops.size() == 2 && hops[0].a == "x" && hops[0].b == "c" && hops[0].paths == std::vector<size_t>({1}) && hops[1].a == "c" && hops[1].b == "x");
+    // Not asked: untouched.
+    nn::Nvpp same = v;
+    CHECK(!nn::Repair(&same, g, nn::RepairOptions()).Changed());
+    nn::RepairOptions o;
+    o.fixHops = true;
+    const nn::RepairResult r = nn::Repair(&v, g, o);
+    CHECK(r.unresolved.empty() && r.changes.size() == 2 && Keys(v.paths[1]) == SV({"a", "d", "c"}) && Keys(v.paths[2]) == SV({"c", "d", "a"}));
+    CHECK(nn::UnlinkedHops(v, g).empty());
+    CHECK(r.changes[0].why.find("has no edge link") != std::string::npos);
+    // Only the hops that touch the navmeshes given.
+    nn::Nvpp w = TwoMarkers({"a", "x", "c"});
+    const std::set<std::string> touch = {"zz"};
+    o.hopsOnly = &touch;
+    CHECK(!nn::Repair(&w, g, o).Changed());
+    // A hop with no route: reported once, the path left.
+    TG bad;
+    bad.out["a"] = {"x"};
+    bad.out["x"] = {"a"};
+    bad.out["c"] = {"x"};
+    nn::Nvpp u = TwoMarkers({"a", "x", "c"});
+    o.hopsOnly = nullptr;
+    const nn::RepairResult r2 = nn::Repair(&u, bad, o);
+    CHECK(r2.unresolved.size() == 1 && r2.unresolved[0].path == 1 && r2.unresolved[0].key == "x" && r2.unresolved[0].key2 == "c" && Keys(u.paths[1]) == SV({"a", "x", "c"}));
+}
+
+// A route through a navmesh of a plugin that is not a master yet: only with allowNewMasters; otherwise reported with the plugin that would open it.
+void TestNvppRepairMasters() {
+    TGM g;
+    g.Link("sky:a", "sky:b");
+    g.Link("sky:b", "sky:c");
+    g.Link("sky:a", "mod.esp:d");
+    g.Link("mod.esp:d", "sky:c");
+    g.use["sky:b"] = nn::Use::Deleted;
+    g.needMaster = {"mod.esp"};
+    auto make = [&] {
+        nn::Nvpp v;
+        nn::Marker m0, m1;
+        m0.nav = St("sky:a"), m0.index = 0, m1.nav = St("sky:c"), m1.index = 1;
+        v.markers = {m0, m1};
+        v.paths = {Path({"sky:a"}), Path({"sky:a", "sky:b", "sky:c"}), Path({"sky:c", "sky:b", "sky:a"}), Path({"sky:c"})};
+        return v;
+    };
+    nn::Nvpp v = make();
+    nn::RepairResult r = nn::Repair(&v, g, nn::RepairOptions());
+    CHECK(!r.Changed() && r.unresolved.size() == 2 && r.mastersUsed.empty());
+    CHECK(r.unresolved[0].needsMasters == SV({"mod.esp"}) && r.unresolved[0].why.find("allow-new-masters") != std::string::npos && r.unresolved[0].why.find("mod.esp") != std::string::npos);
+    nn::Nvpp w = make();
+    nn::RepairOptions o;
+    o.allowNewMasters = true;
+    r = nn::Repair(&w, g, o);
+    CHECK(r.unresolved.empty() && r.changes.size() == 2 && Keys(w.paths[1]) == SV({"sky:a", "mod.esp:d", "sky:c"}) && r.mastersUsed == std::set<std::string>({"mod.esp"}));
+    // A route through the masters own navmeshes needs none, and is preferred when it is as short.
+    g.Link("sky:a", "sky:e");
+    g.Link("sky:e", "sky:c");
+    nn::Nvpp x = make();
+    r = nn::Repair(&x, g, o);
+    CHECK(r.mastersUsed.empty() && Keys(x.paths[1]) == SV({"sky:a", "sky:e", "sky:c"}));
+    // Never nameable: not used, even when masters may be added.
+    struct NoD : TG {
+        Name NameOf(const std::string& k) override { return k == "d" ? Name::No : Name::Now; }
+    } nd;
+    nd.Link("a", "b");
+    nd.Link("b", "c");
+    nd.Link("a", "d");
+    nd.Link("d", "c");
+    nd.use["b"] = nn::Use::Deleted;
+    nn::Nvpp y = TwoMarkers({"a", "b", "c"});
+    r = nn::Repair(&y, nd, o);
+    CHECK(!r.Changed() && r.unresolved.size() == 2 && r.unresolved[0].needsMasters.empty());
 }
 
 // --- the worlds ---------------------------------------------------------------------------------------------------------------
@@ -528,7 +731,7 @@ void TestNvppDropNoBridge() {
     road.Write(w);
     navops_tests::NopRun q(w, DropOp(0x801));
     CHECK(!q.r.ok && q.r.code == "nvpp_route" && q.r.confirm == "nvpp_route");
-    CHECK(q.r.message.find("could not be re-routed") != std::string::npos && q.r.message.find("no usable navmesh bridges") != std::string::npos);
+    CHECK(q.r.message.find("could not be re-routed") != std::string::npos && q.r.message.find("no route exists") != std::string::npos);
     navops_tests::NopRun yes(w, DropOp(0x801, R"(,"confirm":["nvpp_route"])"));
     CHECK(yes.r.ok);
     if (!yes.r.ok) return;
@@ -582,7 +785,7 @@ void TestNvppFinalizeEmpty() {
     const PathList pl = ReadPaths(f.Out());
     CHECK(pl.ok && pl.paths.size() == 4);
     if (pl.ok && pl.paths.size() == 4) CHECK(pl.paths[1] == IdList({0x800, 0x802, 0x803}) && pl.paths[2] == IdList({0x803, 0x802, 0x800}));
-    CHECK(Report(r).find("re-routed around 1 unusable") != std::string::npos);
+    CHECK(Report(r).find("around 1 unusable") != std::string::npos);
 }
 
 // repair-nvpp mends a list that already names navmeshes nothing can walk on (what the check rules say): no edge links (3), no such record (4); the same op with a navmesh given
@@ -683,6 +886,171 @@ void TestNvppDeleteReroutes() {
     CHECK(run.Get("nvpp_paths_naming_navmesh") && run.Get("nvpp_paths_naming_navmesh")->AsInt() == 2);
 }
 
+// The masters (MAST names) a plugin file lists.
+std::vector<std::string> MastersOf(const Bytes& f) {
+    std::vector<std::string> out;
+    if (f.size() < 24) return out;
+    const uint32_t sz = f[4] | f[5] << 8 | f[6] << 16 | static_cast<uint32_t>(f[7]) << 24;
+    size_t p = 24;
+    const size_t end = std::min<size_t>(f.size(), 24 + sz);
+    while (p + 6 <= end) {
+        const std::string sig(reinterpret_cast<const char*>(&f[p]), 4);
+        const size_t n = f[p + 4] | f[p + 5] << 8;
+        p += 6;
+        if (sig == "MAST" && p + n <= end) out.push_back(std::string(reinterpret_cast<const char*>(&f[p]), n ? n - 1 : 0));
+        p += n;
+    }
+    return out;
+}
+
+// Writes Skyrim.esm = the road (2 x 2 grid) and a plugin that deletes the navmesh `id` of the cell (cx, cy) (cell record `cellId`).
+void WriteDeleter(navops_tests::NopsWorld& w, const wchar_t* file, uint32_t cellId, int cx, int cy, uint32_t id) {
+    CellDef c{cellId, cx, cy, {}, Rec("NAVM", 0x20, id, Bytes{}), {}};
+    WriteStub(w.dir / file, 0, {"Skyrim.esm"}, Wrld({c}));
+}
+
+// repair-nvpp mends a navmesh that is deleted in the load order (a plugin deletes it), not only the ones the op itself drops or empties.
+void TestNvppRepairDeletedOp() {
+    navops_tests::NopsWorld w(L"skqeedit_nvpp_repair_del");
+    Road road(2, 2);
+    road.markers = {{0x800, 0}, {0x803, 1}};
+    road.paths = {{0x800}, {0x800, 0x801, 0x803}, {0x803, 0x801, 0x800}, {0x803}};
+    road.Write(w);
+    WriteDeleter(w, L"Del.esp", 0x101, 1, 0, 0x801);
+    w.LoadOrder({"Del.esp"});
+    navops_tests::NopRun run(w, R"({"op":"repair-nvpp"})");
+    CHECK(run.r.ok);
+    if (!run.r.ok) {
+        printf("  %s: %s\n", run.r.code.c_str(), run.r.message.c_str());
+        return;
+    }
+    const PathList pl = ReadPaths(run.Out());
+    CHECK(pl.ok && pl.paths.size() == 4);
+    if (pl.ok && pl.paths.size() == 4) CHECK(pl.paths[1] == IdList({0x800, 0x802, 0x803}) && pl.paths[2] == IdList({0x803, 0x802, 0x800}));
+    const Value* nv = run.Get("nvpp");
+    CHECK(nv && nv->Find("rerouted") && nv->Find("rerouted")->Items().size() == 2 && nv->Find("paths_rerouted") && nv->Find("paths_rerouted")->AsInt() == 2);
+    CHECK(nv && nv->Find("rerouted")->Items()[0].Find("why")->AsString().find("deleted") != std::string::npos);
+    CHECK(run.Get("nvpp_routes_left") && !run.Get("nvpp_routes_left")->AsBool());
+    // The rules agree: the list as it was has the error 050, the repaired plugin has none.
+    CHECK(run.List("masters_added_for_routes").empty());
+}
+
+// repair-nvpp also re-routes a hop no edge link joins (rule C-NAVM-054).
+void TestNvppRepairHopOp() {
+    navops_tests::NopsWorld w(L"skqeedit_nvpp_repair_hop");
+    Road road(3, 1);
+    road.markers = {{0x800, 0}, {0x802, 1}};
+    road.paths = {{0x800}, {0x800, 0x802}, {0x802, 0x800}, {0x802}};  // A and C are not neighbours: A - C has no edge link
+    road.Write(w);
+    navops_tests::NopRun run(w, R"({"op":"repair-nvpp"})");
+    CHECK(run.r.ok);
+    if (!run.r.ok) {
+        printf("  %s: %s\n", run.r.code.c_str(), run.r.message.c_str());
+        return;
+    }
+    const PathList pl = ReadPaths(run.Out());
+    CHECK(pl.ok && pl.paths.size() == 4);
+    if (pl.ok && pl.paths.size() == 4) CHECK(pl.paths[1] == IdList({0x800, 0x801, 0x802}) && pl.paths[2] == IdList({0x802, 0x801, 0x800}));
+    const Value* nv = run.Get("nvpp");
+    CHECK(nv && nv->Find("hops_not_linked") && nv->Find("hops_not_linked")->AsInt() == 2);
+    CHECK(nv && nv->Find("rerouted") && nv->Find("rerouted")->Items().size() == 2 && nv->Find("rerouted")->Items()[0].Find("why")->AsString().find("has no edge link") != std::string::npos);
+    // A drop does not touch a hop that was already broken: only the paths through the navmesh it drops.
+    navops_tests::NopRun drop(w, DropOp(0x801));
+    if (drop.r.ok) {
+        const PathList p2 = ReadPaths(drop.Out());
+        CHECK(!p2.ok || p2.paths[1] == IdList({0x800, 0x802}));
+    }
+}
+
+// Skyrim.esm: the 2 x 2 road without D (0,1), B (1,0) with no edge links, the path A - B - C. Other.esp (master Skyrim.esm) holds the navmesh X (01000800) in the empty
+// cell (0,1) and overrides A and C with links to it: the only way round B is through a navmesh of a plugin that is not a master of the patch.
+void WriteMasterRouteWorld(navops_tests::NopsWorld& w, Road* roadOut = nullptr) {
+    Road road(2, 2);
+    road.cells.erase({0, 1});
+    road.bare.insert({1, 0});
+    road.markers = {{0x800, 0}, {0x803, 1}};
+    road.paths = {{0x800}, {0x800, 0x801, 0x803}, {0x803, 0x801, 0x800}, {0x803}};
+    road.Write(w);
+    const std::set<std::pair<int, int>> cells = {{0, 0}, {0, 1}, {1, 1}, {1, 0}};
+    Mesh a = RoadMesh(0, 0, cells, 2, 2), c = RoadMesh(1, 1, cells, 2, 2), x = RoadMesh(0, 1, cells, 2, 2);
+    for (Mesh* m : {&a, &c})
+        for (Link& l : m->links)
+            if (l.navmesh == 0x802) l.navmesh = 0x01000800;
+    CellDef ca{0x100, 0, 0, {{0x800, a}}, {}, {}}, cx{0x102, 0, 1, {{0x01000800, x}}, {}, {}}, cc{0x103, 1, 1, {{0x803, c}}, {}, {}};
+    WriteStub(w.dir / L"Other.esp", 0, {"Skyrim.esm"}, Wrld({ca, cx, cc}));
+    w.LoadOrder({"Other.esp"});
+    if (roadOut) *roadOut = road;
+}
+
+void TestNvppRepairMasterRoute() {
+    navops_tests::NopsWorld w(L"skqeedit_nvpp_master_route");
+    WriteMasterRouteWorld(w);
+    // Without allow-new-masters: only the plugin's masters and itself are used; the route through Other.esp is said, not taken, and nothing is written.
+    navops_tests::NopRun no(w, R"({"op":"repair-nvpp"})");
+    CHECK(!no.r.ok && no.r.code == "nvpp_route" && no.r.message.find("other.esp") != std::string::npos && no.r.message.find("allow-new-masters") != std::string::npos);
+    // Confirmed, the path is left as it is and the plugin gets no new master; the report names the plugin that would open a route.
+    navops_tests::NopRun left(w, R"({"op":"repair-nvpp","confirm":["nvpp_route"]})");
+    const Value* nv = left.Get("nvpp");
+    bool said = false;
+    if (nv && nv->Find("unresolved") && !nv->Find("unresolved")->Items().empty()) {
+        const Value* nm = nv->Find("unresolved")->Items()[0].Find("needs_masters");
+        said = nm && nm->Items().size() == 1 && nm->Items()[0].AsString() == "Other.esp";
+    }
+    CHECK(said);
+    CHECK(nv && nv->Find("masters_that_would_open_routes") && nv->Find("masters_that_would_open_routes")->Items().size() == 1);
+    CHECK(left.r.ok);
+    if (left.r.ok) {
+        const std::vector<std::string> ms = MastersOf(left.Out());
+        CHECK(std::find(ms.begin(), ms.end(), "Other.esp") == ms.end());
+    }
+    // With it: the plugin becomes a master of the patch and the path runs through its navmesh.
+    navops_tests::NopRun yes(w, R"({"op":"repair-nvpp","allow-new-masters":true})");
+    CHECK(yes.r.ok);
+    if (!yes.r.ok) {
+        printf("  %s: %s\n", yes.r.code.c_str(), yes.r.message.c_str());
+        return;
+    }
+    const Bytes out = yes.Out();
+    const std::vector<std::string> ms = MastersOf(out);
+    CHECK(ms == std::vector<std::string>({"Skyrim.esm", "Other.esp"}));
+    const PathList pl = ReadPaths(out);
+    CHECK(pl.ok && pl.paths.size() == 4);
+    if (pl.ok && pl.paths.size() == 4) CHECK(pl.paths[1] == IdList({0x800, 0x01000800, 0x803}) && pl.paths[2] == IdList({0x803, 0x01000800, 0x800}) && pl.paths[0] == IdList({0x800}));
+    CHECK(yes.List("masters_added_for_routes") == std::vector<std::string>({"Other.esp"}));
+    // The master stays when the plugin's masters are cleaned (a path step names it).
+    const OpResult cm = yes.f->ed->Apply(Op(R"({"op":"clean-masters"})"));
+    CHECK(cm.ok);
+    const std::vector<std::string> after = MastersOf(yes.Out());
+    CHECK(std::find(after.begin(), after.end(), "Other.esp") != after.end());
+}
+
+// The path list the game uses can be a later plugin's: it is said when it still names the navmesh, and no list is made in a plugin that loads before it.
+void TestNvppLaterList() {
+    navops_tests::NopsWorld w(L"skqeedit_nvpp_later");
+    Road road(2, 2);
+    road.bare.insert({1, 0});
+    road.markers = {{0x800, 0}, {0x803, 1}};
+    road.paths = {{0x800}, {0x800, 0x801, 0x803}, {0x803, 0x801, 0x800}, {0x803}};
+    road.Write(w);
+    const Bytes later = Group(Label("NAVI"), 0, Rec("NAVI", 0, 0x00012FB4, Join({Sub("NVER", Bytes{12, 0, 0, 0}), Sub("NVPP", road.NvppBytes())})));
+    WriteStub(w.dir / L"Later.esp", 0, {"Skyrim.esm"}, later);
+    w.LoadOrder({"Mid.esp", "Later.esp"});
+    // Mid.esp has no list of its own: none is made (the game uses Later.esp's), and the warning names Later.esp.
+    navops_tests::NopRun run(w, R"({"op":"repair-nvpp"})", navops_tests::EmptyPatch(), "Mid.esp");
+    CHECK(run.r.ok);
+    if (!run.r.ok) {
+        printf("  %s: %s\n", run.r.code.c_str(), run.r.message.c_str());
+        return;
+    }
+    const std::string rep = Report(run.r);
+    CHECK(rep.find("Later.esp") != std::string::npos && rep.find("loads after Mid.esp") != std::string::npos && rep.find("still names") != std::string::npos);
+    CHECK(!ReadPaths(run.Out()).ok);
+    // A plugin that is last in the order does not have the problem.
+    w.LoadOrder({"Later.esp"});
+    navops_tests::NopRun last(w, R"({"op":"repair-nvpp"})");
+    CHECK(last.r.ok && Report(last.r).find("loads after") == std::string::npos);
+}
+
 // --- the integrity rules ---------------------------------------------------------------------------------------------------------
 
 // A file (named Skyrim.esm, no masters) with the road cells A 800 (0,0), X 801 (1,0), C 802 (2,0), the path A - X - C and A, C as markers; `x` is the cell
@@ -732,6 +1100,16 @@ void TestNvppRules() {
     Mesh dropped = good;
     for (auto& v : dropped.verts) v[2] -= 29999.0f;
     CHECK(counts(RuleFile(&dropped, false, 0x801)) == A4({0, 1, 0, 0}));
+    // Mods drop by other amounts: far below the bottom is dropped too; just above it is not; a vertex no triangle uses (a sentinel) does not make a navmesh dropped.
+    Mesh deep = good;
+    for (auto& v : deep.verts) v[2] -= 88097.0f;
+    CHECK(counts(RuleFile(&deep, false, 0x801)) == A4({0, 1, 0, 0}));
+    Mesh justAbove = good;
+    for (auto& v : justAbove.verts) v[2] = -29998.9f;
+    CHECK(counts(RuleFile(&justAbove, false, 0x801)) == A4({0, 0, 0, 0}));
+    Mesh sentinel = good;
+    sentinel.verts.push_back({0.0f, 0.0f, -107374176.0f});
+    CHECK(counts(RuleFile(&sentinel, false, 0x801)) == A4({0, 0, 0, 0}));
     // A navmesh high up but not at the bottom is fine.
     Mesh high = good;
     for (auto& v : high.verts) v[2] = -5000.0f;
@@ -748,6 +1126,19 @@ void TestNvppRules() {
     CHECK(counts(RuleFile(&good, false, 0x999)) == A4({0, 0, 0, 1}));
     CHECK(counts(RuleFile(&good, false, 0)) == A4({0, 0, 0, 1}));
     CHECK(counts(RuleFile(&good, false, 0x900)) == A4({0, 0, 0, 1}));
+    // (5) a hop no edge link joins (054): A - C with the navmesh between left out of the path; A - X - C as it should be is fine.
+    CHECK(navscan_tests::Rule(RuleFile(&good, false, 0x801), "C-NAVM-054") == 0);
+    CHECK(navscan_tests::Rule(RuleFile(&good, false, 0x802), "C-NAVM-054") == 2);
+    {
+        const auto rep = validation_tests::Validate(RuleFile(&good, false, 0x802), {"C-NAVM-054"}, "Skyrim.esm", L"");
+        bool said = false;
+        for (const auto& f : rep.findings)
+        for (const auto& f : rep.findings)
+            if (f.code == "C-NAVM-054") said = said || f.severity == "warning" && f.what.find("no edge link") != std::string::npos && f.what.find("path 1") != std::string::npos;
+        CHECK(said);
+    }
+    // A hop from or to a navmesh that is not usable is that navmesh's finding (050-053), not a hop.
+    CHECK(navscan_tests::Rule(RuleFile(nullptr, true, 0x801), "C-NAVM-054") == 0);
     // The finding says where: the navmesh, the path (the markers it runs between) and how many.
     {
         const auto rep = validation_tests::Validate(RuleFile(nullptr, true, 0x801), {"C-NAVM-050"}, "Skyrim.esm", L"");
@@ -846,6 +1237,7 @@ CkMatch CompareWithCk(const std::wstring& data, const std::wstring& ckOutput, co
     const std::set<std::string> only = {assumeKey};
     ro.only = &only;
     ro.removeMarkers = removeMarkers;
+    ro.windowLast = _wgetenv(L"SKQE_NVPP_WINDOW_LAST") != nullptr;  // the experiment: the smallest window after road and length
     const nn::RepairResult rr = nn::Repair(&ours, g, ro);
     const auto b = ByEnds(before), k = ByEnds(ck), o = ByEnds(ours);
     r.ran = true;
@@ -914,7 +1306,7 @@ void TestNvppRealMasters() {
         }
     printf("  the masters' path list: %zu steps, %zu unusable or not linked to the next\n", steps, unlinked);
     CHECK(steps > 6000 && unlinked == 0);
-    CHECK(nn::Problems(v, g).empty());
+    CHECK(nn::Problems(v, g).empty() && nn::UnlinkedHops(v, g).empty());
     // Parsing and writing it again gives the same bytes.
     for (size_t i = rg.scans.size(); i-- > 0;) {
         bool done = false;
@@ -934,10 +1326,10 @@ void TestNvppRealMasters() {
     {
         navscan::NavWorld w(rg.cache, rg.chain);
         navscan::Options o;
-        o.enabled = [](const std::string& id) { return id >= "C-NAVM-050" && id <= "C-NAVM-053"; };
+        o.enabled = [](const std::string& id) { return id >= "C-NAVM-050" && id <= "C-NAVM-054"; };
         std::vector<navscan::Finding> out;
         for (size_t i = 0; i < rg.chain.size(); ++i) w.CheckMember(i, o, &out);
-        printf("  rules 050-053 over the five masters: %zu findings\n", out.size());
+        printf("  rules 050-054 over the five masters: %zu findings\n", out.size());
         for (const auto& f : out) printf("    %s %s %s\n", f.rule.c_str(), f.plugin.c_str(), f.what.c_str());
         CHECK(out.empty());
     }
@@ -970,6 +1362,10 @@ void RunNavNvppTests() {
     TestNvppRepairWindow();
     TestNvppRepairMarkers();
     TestNvppRepairOnly();
+    TestNvppRepairEveryStep();
+    TestNvppRepairFindsRoutes();
+    TestNvppRepairHops();
+    TestNvppRepairMasters();
     TestNvppRules();
     TestNvppDropReroutes();
     TestNvppDropChain();
@@ -978,6 +1374,10 @@ void RunNavNvppTests() {
     TestNvppDeleteReroutes();
     TestNvppFinalizeEmpty();
     TestNvppRepairOp();
+    TestNvppRepairDeletedOp();
+    TestNvppRepairHopOp();
+    TestNvppRepairMasterRoute();
+    TestNvppLaterList();
     TestNvppRealMasters();
     TestNvppAgainstCk();
 }
