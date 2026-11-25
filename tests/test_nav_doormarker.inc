@@ -431,9 +431,12 @@ void TestProcedureCellAndInterior() {
         e.scene.objects.push_back(Box(500, 500, -200, 2000, 1500, 0));
         nm::Result r = e.Run({MakeNav(500, 500, 2000, 1500, 0, false)});
         CHECK(r.placed && r.steps == 1 && Near(r.pos.z, 0) && Near(r.trace[0].highestZ, 0));
-        // Without any floor box there is no floor (the old "150 below the door" is gone): every step says no_floor.
+        // Without any floor box the live navmesh under the step is the floor (kit pieces whose one collision object holds floor and walls).
         e.scene.objects.clear();
         r = e.Run({MakeNav(500, 500, 2000, 1500, 0, false)});
+        CHECK(r.placed && r.steps == 1 && Near(r.pos.z, 0) && r.floorSource == "navmesh" && r.floorRef.empty());
+        // With nothing below the start at all (the navmesh lies above the door) there is no floor (the old "150 below the door" is gone): every step says no_floor.
+        r = e.Run({MakeNav(500, 500, 2000, 1500, 300, false)});
         CHECK(!r.placed && r.trace.size() == 12 && r.trace[0].outcome == "no_floor" && r.reason == "no_step_qualified");
     }
     // A door whose own plane is unclear is the one case with a reason of its own: here a marker present and a navmesh
@@ -726,18 +729,43 @@ void TestInteriorFloor() {
         r = e.Run({MakeNav(500, 500, 2000, 1500, 0, false)});
         CHECK(r.placed && r.floorSource == "obnd");
     }
-    // Nothing to stand on: no_floor at every step.
+    // Nothing to stand on (no box, and the navmesh is far above the door): no_floor at every step.
     {
         InEnv e;
-        nm::Result r = e.Run({MakeNav(500, 500, 2000, 1500, 0, false)});
+        nm::Result r = e.Run({MakeNav(500, 500, 2000, 1500, 300, false)});
         CHECK(!r.placed && r.trace.size() == 12);
         for (const nm::StepTrace& t : r.trace) CHECK(t.outcome == "no_floor");
+    }
+    // A mesh whose one collision object holds floor, walls and ceiling (cave and mine kit pieces): its box reaches from below the floor to the
+    // ceiling, so no box is "met going down"; the live navmesh's surface under the step is the floor, and that piece does not block or lift the marker.
+    {
+        InEnv e;
+        e.scene.objects = {Solid(500, 500, -30, 2000, 1500, 400, "Skyrim.esm:000F20")};
+        nm::Result r = e.Run({MakeNav(500, 500, 2000, 1500, 0, false)});
+        CHECK(r.placed && r.steps == 1 && Near(r.pos.x, 1025) && Near(r.pos.z, 0));
+        CHECK(r.floorSource == "navmesh" && r.floorRef.empty() && r.trace[0].floorSource == "navmesh");
+        // A prop standing on that floor (a pillar over step 1) still counts: step 1 fails, step 2 (clear of it) places the marker.
+        e.scene.objects.push_back(Solid(1000, 990, 0, 1040, 1010, 300, "Skyrim.esm:000F21"));
+        r = e.Run({MakeNav(500, 500, 2000, 1500, 0, false)});
+        CHECK(r.placed && r.steps > 1 && r.floorSource == "navmesh");
+        // No navmesh under the step: no floor, even with the box there.
+        e.scene.objects = {Solid(500, 500, -30, 2000, 1500, 400, "Skyrim.esm:000F20")};
+        r = e.Run({MakeNav(500, 500, 1010, 1500, 0, false)});
+        CHECK(!r.placed && r.trace[0].outcome == "no_floor");
+    }
+    // NavFloorAt: the highest triangle plane at or below the start.
+    {
+        double z = 0;
+        CHECK(nm::NavFloorAt({MakeNav(0, 0, 100, 100, 0, false), MakeNav(0, 0, 100, 100, 300, false), MakeNav(0, 0, 100, 100, -300, false)}, 50, 50, 10, 150, &z) && Near(z, 0));
+        CHECK(nm::NavFloorAt({MakeNav(0, 0, 100, 100, 60, false), MakeNav(0, 0, 100, 100, -100, false)}, 50, 50, 10, 150, &z) && Near(z, 60));  // a door below its floor
+        CHECK(!nm::NavFloorAt({MakeNav(0, 0, 100, 100, 300, false)}, 50, 50, 10, 150, &z));
+        CHECK(!nm::NavFloorAt({MakeNav(0, 0, 100, 100, 0, false)}, 500, 500, 10, 150, &z));
     }
     // The search goes DOWN from the door's z: a floor above it (a ceiling slab at 280..300, a mezzanine at 40..60) is not a floor.
     {
         InEnv e;
         e.scene.objects = {Solid(500, 500, 280, 2000, 1500, 300, "Skyrim.esm:000F02"), Solid(500, 500, 40, 2000, 1500, 60, "Skyrim.esm:000F03")};
-        nm::Result r = e.Run({MakeNav(500, 500, 2000, 1500, 0, false)});
+        nm::Result r = e.Run({MakeNav(500, 500, 2000, 1500, 300, false)});
         CHECK(!r.placed && r.trace[0].outcome == "no_floor");
     }
     // Stacked floors: the first one met going down wins. Door at z 0: the slab with top 0 beats the one with top -300.
@@ -754,26 +782,29 @@ void TestInteriorFloor() {
         nm::Result r = e.Run({MakeNav(500, 500, 2000, 1500, 300, false), MakeNav(500, 500, 2000, 1500, 0, false)});
         CHECK(r.placed && Near(r.pos.z, 300) && r.floorRef == "Skyrim.esm:000F07");
     }
-    // A floor top a little above the door's origin (the door sunk into the floor by 8 units) still counts (tolerance 20); one 40
-    // above does not.
+    // The search starts exactly at the door's z (the rule as stated): a floor whose top is above it is not met going down. The start can be
+    // raised (floorSearchUp, 0 by default): with 20 a floor 8 above the door's origin counts, one 40 above still does not.
     {
         InEnv e;
         e.scene.objects = {Solid(500, 500, -30, 2000, 1500, 8, "Skyrim.esm:000F08")};
         nm::Result r = e.Run({MakeNav(500, 500, 2000, 1500, 8, false)});
-        CHECK(r.placed && Near(r.pos.z, 8));
+        CHECK(r.placed && r.trace[0].floorSource == "navmesh" && Near(r.pos.z, 8));  // the box is not met going down: the navmesh is the floor
+        r = e.Run({MakeNav(500, 500, 2000, 1500, 300, false)});
+        CHECK(!r.placed && r.trace[0].outcome == "no_floor");
+        e.params.floorSearchUp = 20.0;
+        r = e.Run({MakeNav(500, 500, 2000, 1500, 8, false)});
+        CHECK(r.placed && r.trace[0].floorSource == "nif" && Near(r.pos.z, 8));
         e.scene.objects = {Solid(500, 500, -30, 2000, 1500, 40, "Skyrim.esm:000F08")};
         r = e.Run({MakeNav(500, 500, 2000, 1500, 40, false)});
-        CHECK(!r.placed && r.trace[0].outcome == "no_floor");
+        CHECK(r.trace[0].floorSource == "navmesh");  // 40 above is not met going down from 20
     }
-    // A table between: the first reference met going down is the floor wherever it is. A low table (top 16, within the start) at step 1
-    // is the floor there: the marker stands on it (z 16), and the floor is the table. A tall table (top 80) at step 1 is not met going
-    // down (its top is above the start): the slab below is the floor and the table is an obstacle the marker is lifted over, as an
-    // exterior's objects are.
+    // A table between: the first reference met going down from the door's z is the floor. A table whose top is above that (16, 80) is not
+    // met going down: the slab below is the floor and the table is an obstacle the marker is lifted over, as an exterior's objects are.
     {
         InEnv e;
         e.scene.objects = {Solid(500, 500, -30, 2000, 1500, 0, "Skyrim.esm:000F01"), Solid(1015, 985, 0, 1035, 1015, 16, "Skyrim.esm:000F09")};
         nm::Result r = e.Run({MakeNav(500, 500, 2000, 1500, 0, false)});
-        CHECK(r.placed && r.steps == 1 && Near(r.pos.z, 16) && r.floorRef == "Skyrim.esm:000F09");
+        CHECK(r.placed && r.steps == 1 && Near(r.pos.z, 16) && r.floorRef == "Skyrim.esm:000F01");
         e.scene.objects = {Solid(500, 500, -30, 2000, 1500, 0, "Skyrim.esm:000F01"), Solid(1015, 985, 0, 1035, 1015, 80, "Skyrim.esm:000F0A")};
         r = e.Run({MakeNav(500, 500, 2000, 1500, 0, false)});
         CHECK(r.trace[0].floorRef == "Skyrim.esm:000F01" && Near(r.trace[0].highestZ, 80));
@@ -786,12 +817,12 @@ void TestInteriorFloor() {
         nm::Result r = e.Run({MakeNav(500, 500, 2000, 1500, 0, false)});
         CHECK(!r.trace.empty() && r.trace[0].outcome != "placed");
     }
-    // A slanted floor under the footprint: the highest top under the probe column counts (a ramp piece rising to 12 at the column).
+    // A ramp piece rising to 12 at the column is above the start (the door's z): not a floor, an obstacle the marker is lifted over.
     {
         InEnv e;
         e.scene.objects = {Solid(500, 500, -30, 2000, 1500, 0, "Skyrim.esm:000F01"), Solid(1000, 990, 0, 1100, 1010, 12, "Skyrim.esm:000F0C")};
         nm::Result r = e.Run({MakeNav(500, 500, 2000, 1500, 0, false)});
-        CHECK(r.placed && r.floorRef == "Skyrim.esm:000F0C" && Near(r.pos.z, 12));
+        CHECK(r.placed && r.floorRef == "Skyrim.esm:000F01" && Near(r.pos.z, 12));
     }
     // FindFloor on its own.
     {
@@ -963,9 +994,11 @@ void TestInteriorGather() {
     CHECK(dp.found && dp.result.placed && dp.result.steps == 1 && Near(dp.result.pos.x, 1025) && Near(dp.result.pos.z, 0));
     CHECK(dp.result.floorRef == "Skyrim.esm:000A02" && dp.result.floorSource == "nif");
     CHECK(dp.stats.nifBoxes == 2 && dp.stats.noCollision == 2);
-    // With OBND only the floor box (top 400) is not a floor under a door at z 0 and the decoration's box lifts the marker: not placed at 1.
+    // With OBND only the floor box (top 400) is not met going down from a door at z 0: the live navmesh is the floor (it is the floor piece's own box
+    // that reaches over the room, so it does not count as an obstacle), and the decoration's box lifts the marker.
     dp = nm::PlaceForDoor({sky.get()}, "Skyrim.esm:000A01", {}, force);
-    CHECK(dp.found && !dp.result.placed && dp.result.trace[0].outcome == "no_floor");
+    CHECK(dp.found && dp.result.trace[0].floorSource == "navmesh");
+    if (getenv("SKQE_DM_VERBOSE")) printf("  obnd-only trace: %s placed %d z %.1f\n", dp.result.trace.empty() ? "" : dp.result.trace[0].outcome.c_str(), dp.result.placed, dp.result.pos.z);
 }
 
 // --- the real data -----------------------------------------------------------------------------------------------------

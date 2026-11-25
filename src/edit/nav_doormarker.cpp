@@ -297,6 +297,22 @@ Floor FindFloor(const std::vector<Obb>& objects, double x, double y, double star
     return f;
 }
 
+bool NavFloorAt(const std::vector<navfin::Nav>& navs, double x, double y, double refZ, double maxDist, double* z) {
+    bool found = false;
+    for (const navfin::Nav& n : navs)
+        for (const navfin::Tri& tr : n.tris) {
+            if (tr.v[0] >= n.verts.size() || tr.v[1] >= n.verts.size() || tr.v[2] >= n.verts.size()) continue;
+            const V3 &a = n.verts[tr.v[0]], &b = n.verts[tr.v[1]], &c = n.verts[tr.v[2]];
+            if (!navint::PointInTriangleXY(x, y, a, b, c)) continue;
+            double pz;
+            if (!navint::PlaneZ(a, b, c, x, y, &pz) || std::fabs(pz - refZ) > maxDist) continue;
+            const double d = std::fabs(pz - refZ);
+            if (!found || d < std::fabs(*z - refZ) - kEps || (d < std::fabs(*z - refZ) + kEps && pz < *z)) *z = pz;
+            found = true;
+        }
+    return found;
+}
+
 // ============================================================================================================
 // The procedure
 // ============================================================================================================
@@ -382,6 +398,7 @@ Result PlaceDoorMarker(const Obb& door, const V3* existingMarker, const Scene& s
         // 1. The Highest Z Pos at the new position.
         double start;
         Floor floor;
+        bool floorFromNav = false;
         if (scene.land) {
             if (!scene.land->HeightAt(t.x, t.y, &start)) {
                 t.outcome = "no_land";
@@ -393,15 +410,37 @@ Result PlaceDoorMarker(const Obb& door, const V3* existingMarker, const Scene& s
             const double doorZ = scene.hasDoorZ ? scene.doorZ : f.baseZ;
             floor = FindFloor(scene.objects, t.x, t.y, doorZ + pr.floorSearchUp, pr.floorProbeRadius);
             if (!floor.found) {
+                // No collision box is met going down. A mesh whose one collision object holds floor and walls together (cave, mine and ruin
+                // kit pieces) has a box that reaches over the room, so it is never "met": the live navmesh is the walkable surface there.
+                double nz;
+                if (NavFloorAt(navs, t.x, t.y, doorZ, pr.navDz, &nz)) {
+                    floor.found = true;
+                    floor.z = nz;
+                    floorFromNav = true;
+                }
+            }
+            if (!floor.found) {
                 t.outcome = "no_floor";
                 R.trace.push_back(t);
                 continue;
             }
             start = floor.z;
             t.floorRef = floor.ref;
-            t.floorSource = floor.nifCollision ? "nif" : "obnd";
+            t.floorSource = floorFromNav ? "navmesh" : floor.nifCollision ? "nif" : "obnd";
         }
-        const double H = LowestFreeZ(t.x, t.y, start, pr.searchRadius >= 0 ? pr.searchRadius : pr.radius, pr.searchHeight >= 0 ? pr.searchHeight : pr.height, scene.objects);
+        // With the floor from the navmesh, a box that contains the floor surface (reaches below it and above it over the marker's
+        // footprint) is the floor piece itself, one object for floor, walls and ceiling: it neither lifts the marker nor blocks it.
+        const std::vector<Obb>* objs = &scene.objects;
+        std::vector<Obb> others;
+        if (floorFromNav) {
+            for (const Obb& o : scene.objects) {
+                double lo, hi;
+                if (ZRangeInPrism(o, t.x, t.y, pr.radius, &lo, &hi) && lo < floor.z - 2.0 && hi > floor.z + kEps) continue;
+                others.push_back(o);
+            }
+            objs = &others;
+        }
+        const double H = LowestFreeZ(t.x, t.y, start, pr.searchRadius >= 0 ? pr.searchRadius : pr.radius, pr.searchHeight >= 0 ? pr.searchHeight : pr.height, *objs);
         t.hasZ = true;
         t.highestZ = H;
         const double prev = prevH;
@@ -436,7 +475,7 @@ Result PlaceDoorMarker(const Obb& door, const V3* existingMarker, const Scene& s
         // 4. The marker on top of the Highest Z Pos; 5. one raise when something intersects.
         double z = H;
         auto blocked = [&](double zz) {
-            for (const Obb& o : scene.objects)
+            for (const Obb& o : *objs)
                 if (CylinderIntersectsObb(t.x, t.y, zz, pr.radius, pr.height, o)) return true;
             return false;
         };

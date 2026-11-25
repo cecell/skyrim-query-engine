@@ -5691,6 +5691,12 @@ void TestCheckFixDefault() {
     std::vector<std::string> notFixed;
     std::vector<Value> ops = FixOps(r, {"MASTER_UNUSED"}, L"", &notFixed);
     CHECK(ops.size() == 1 && HasOp(ops, "clean-masters"));
+    // No data folder: the masters' copies cannot be read, so the fix says FormIDs only (winners:false); with one it names it.
+    CHECK(ops[0].Find("winners") && !ops[0].Find("winners")->AsBool() && !ops[0].Find("data"));
+    {
+        std::vector<Value> withData = FixOps(r, {"MASTER_UNUSED"}, L"C:\somewhere");
+        CHECK(withData.size() == 1 && !withData[0].Find("winners") && withData[0].Find("data") && withData[0].Find("data")->AsString() == "C:\somewhere");
+    }
     CHECK(notFixed.size() == 1 && notFixed[0].find("Skyrim.esm") != std::string::npos);
     Fixture f(file);
     for (const auto& op : ops) CHECK(f.ed->Apply(op).ok);

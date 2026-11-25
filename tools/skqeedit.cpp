@@ -2161,8 +2161,8 @@ int CmdCheck(const std::vector<std::wstring>& args) {
     // --load-order: the cycles are judged across every active plugin of the order (the last copy of a form wins).
     std::unique_ptr<skqe::edit::LoadOrderGraph> orderGraph;
     if (!loadOrderPath.empty()) {
-        if (copt.data.empty() || fix) {
-            fprintf(stderr, "--load-order needs --data (the folder with the plugins' files) and takes no --fix\n");
+        if (copt.data.empty()) {
+            fprintf(stderr, "--load-order needs --data (the folder with the plugins' files)\n");
             return 2;
         }
         std::vector<std::string> names;
@@ -2227,6 +2227,9 @@ int CmdCheck(const std::vector<std::wstring>& args) {
         std::vector<std::string> notFixed;
         std::vector<skqe::Value> ops = FixOps(rep, codes, copt.data, &notFixed);
         for (const auto& line : notFixed) puts(("fix: not fixed: " + line).c_str());
+        for (const auto& op : ops)
+            if (const skqe::Value* w = op.Find("winners"); w && w->kind() == skqe::Value::Kind::Bool && !w->AsBool())
+                puts("fix: note: clean-masters judged by FormIDs only (no --data: what the masters hold and the navmesh winners were not checked; give --data and --load-order for that)");
         if (ops.empty()) {
             puts(notFixed.empty() ? "fix: nothing to fix" : "fix: nothing to fix that can be fixed safely, nothing saved");
             return anyError || !notFixed.empty() ? 1 : 0;
@@ -2239,6 +2242,7 @@ int CmdCheck(const std::vector<std::wstring>& args) {
         }
         Editor ed(doc.get(), &data);
         if (!copt.data.empty()) ed.SetDataFolder(copt.data);
+        if (!loadOrderPath.empty()) ed.SetLoadOrderPath(loadOrderPath);
         bool ok = true;
         for (const auto& op : ops) {
             OpResult r = ed.Apply(op);

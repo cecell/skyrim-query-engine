@@ -55,12 +55,14 @@ struct Params {
     double jumpLimit = 150.0;       // step 3: Highest Z Pos against the previous one
     double raise = 50.0;            // step 5
     // No landscape (an interior): the floor search starts at the door's z (its reference position; its base z when the scene
-    // has none) plus this much, so a floor whose top is a little above the door's origin still counts, and goes down.
-    double floorSearchUp = 20.0;
+    // has none) plus this much and goes down. 0: exactly the door's z (the rule as stated; the vanilla interiors measured need
+    // no more: their floors lie 0 to 2 units from the marker).
+    double floorSearchUp = 0.0;
     double floorProbeRadius = 2.0;  // the floor search looks at a column this wide
     // PlaceForDoor: use the provider's mesh collision for exterior doors too. Off: exteriors use OBND boxes (the collision objects'
     // bounds of a building or a cliff are no better than its OBND there, measured: 2 of 6 Whiterun doors placed against 4).
-    bool meshCollisionExterior = false;    // The cylinder the Highest Z Pos search uses; negative: the marker's own (radius, height). A smaller one (a point)
+    bool meshCollisionExterior = false;
+    // The cylinder the Highest Z Pos search uses; negative: the marker's own (radius, height). A smaller one (a point)
     // is what makes step 5 able to fire: with the marker's own cylinder, the Highest Z Pos is by definition free of
     // objects, so nothing intersects at step 5.
     double searchRadius = -1.0;
@@ -135,6 +137,10 @@ struct Floor {
 };
 // The highest top, at the column of the given radius around (x, y), that is at or below startZ.
 Floor FindFloor(const std::vector<Obb>& objects, double x, double y, double startZ, double probeRadius);
+// The surface of the live navmesh at (x, y): of the triangles over or under the point, the plane nearest to refZ, within maxDist of it.
+// False when there is none. (The walkable floor where the collision boxes cannot say: a mesh whose one collision object holds floor and
+// walls together. A door's origin can lie below the floor it opens onto, so a plane a little above refZ counts.)
+bool NavFloorAt(const std::vector<navfin::Nav>& navs, double x, double y, double refZ, double maxDist, double* z);
 
 struct Scene {
     const HeightField* land = nullptr;  // null: an interior (no landscape)
@@ -164,7 +170,7 @@ struct StepTrace {
     double highestZ = 0;
     std::string outcome;  // no_land, no_floor, no_navmesh, jump, blocked, no_door_triangle, placed
     std::string floorRef;     // interior: the reference whose collision is the floor at this step
-    std::string floorSource;  // interior: nif (collision of the mesh) or obnd (the base's box)
+    std::string floorSource;  // interior: nif (collision of the mesh), obnd (the base's box) or navmesh (no collision floor found: the live navmesh's surface)
 };
 
 struct Result {
@@ -176,7 +182,7 @@ struct Result {
     // Not placed: why (manual_door_plane, no_step_qualified).
     std::string reason, detail;
     DoorFrame frame;
-    std::string floorRef, floorSource;  // interior, when placed: the floor under the marker and where its box came from
+    std::string floorRef, floorSource;  // interior, when placed: the floor under the marker (empty for navmesh) and where it came from (nif, obnd, navmesh)
     std::vector<StepTrace> trace;
 };
 

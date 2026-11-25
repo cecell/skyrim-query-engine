@@ -1,11 +1,13 @@
     // --- clean-masters: masters a plugin still needs without a FormID pointing at them ------------------------------------------
     // Included inside Editor::Impl (ops.cpp). A master nothing points at (rule 1: a FormID of it) still stays when
-    //   rule 2: a record the plugin overrides had, before the plugin, a winning copy held by that master (the plugin has to load
-    //           after it to keep winning), unless the plugin's copy is the very same record as that winning copy;
+    //   rule 2: the plugin overrides a record that master also holds a copy of, and the plugin's copy differs from that master's
+    //           (the plugin patches for it and has to load after it, whether or not that copy is the one winning before the plugin);
+    //           a copy identical to the master's adds no dependency;
     //   rule 3: a navmesh of the plugin has an edge link, or a path list (NVPP) of its navmesh info map has a step, into a navmesh whose
     //           winning copy before the plugin is that master's: the triangle indexes are that version's.
-    // "Before the plugin" is the load order up to it (--load-order with --data; the plugin not being in it: the whole list), else the
-    // plugin's own masters in list order (--data only). With no data the masters that could be needed are kept and a warning says so.
+    // Rule 2 reads the masters' files only. "Before the plugin" (rule 3) is the load order up to it (--load-order with --data; the plugin
+    // not being in it: the whole list), else the plugin's own masters in list order (--data only). Rules 2 and 3 need the data folder:
+    // a plugin where they could matter and no data folder is refused (needs_data); "winners":false judges by FormIDs only.
 
     struct MasterKeepNote {
         std::string master;
@@ -20,6 +22,8 @@
     struct MasterDep {
         int rule = 0;
         std::string key;      // the record whose winner matters (lower-case Owner.esm:XXXXXX)
+        std::string owner;    // its owner (lower case) and object ID, split once
+        uint32_t id = 0;
         std::string example;  // what in the plugin depends on it
         uint32_t stored = 0;  // rule 2: the plugin's own record
         std::string naviKey, sig;  // rule 3 from a path list: the NAVI, and the path (or "M:" + marker) the step is on
@@ -62,7 +66,7 @@
     }
 
     // Which of the masters `candidates` (indexes) the plugin still needs by rules 2 and 3. *kept: master index -> note. *unjudged:
-    // master index -> why it could not be judged (those stay too). Nothing is read when nothing could depend on a winner.
+    // master index -> why it could not be judged (those stay too). Nothing is read when nothing could depend on a master's copy.
     bool MasterWinnerNeeds(const Value& op, const std::set<size_t>& candidates, std::map<size_t, MasterKeepNote>* kept,
                            std::map<size_t, std::string>* unjudged) {
         if (candidates.empty()) return true;
@@ -79,7 +83,7 @@
         for (const Record& r : self->records()) {
             if (r.type == "TES4") continue;
             const std::string key = LowerKey(self->FormKey(r.formId));
-            if ((r.formId >> 24) < masters.size()) {
+            if ((r.formId >> 24) < masters.size() && r.type != "NAVI") {  // the navmesh info map is one record every navmesh plugin overrides: its dependencies are rule 3's
                 MasterDep d;
                 d.rule = 2, d.key = key, d.stored = r.formId;
                 d.example = r.type + " " + self->FormKey(r.formId) + " (an override)";
@@ -146,30 +150,26 @@
         if (deps.empty()) return true;
 
         const std::wstring dir = DataDir(op);
-        auto unjudge = [&](const std::string& why) {
+        if (dir.empty())
+            return Fail("needs_data", doc.name() + " overrides records of its masters or has navmesh links, and which masters it still needs depends on what those masters hold: give --data (and --load-order), or \"winners\":false to judge by FormIDs only");
+        auto unjudgeAll = [&](const std::string& why) {
             for (size_t m : candidates) (*unjudged)[m] = why;
-            return true;
         };
-        if (dir.empty()) return unjudge("it may be where an overridden record or a linked navmesh is won: no data folder was given, so the winners could not be read");
-        // The plugins that count as before this one, in order.
-        std::vector<std::string> order;
-        if (!e.loadOrderPath_.empty()) {
-            skqe::BuildOptions bo;
-            bo.data = dir;
-            bo.loadOrderFile = e.loadOrderPath_;
-            std::string lerr;
-            std::vector<std::string> missing;
-            const std::vector<std::string> all = skqe::LoadOrder(bo, nullptr, &lerr, &missing);
-            if (!lerr.empty()) return unjudge("the load order could not be built (" + lerr + ")");
-            for (const std::string& n : all) {
-                if (Lower(n) == Lower(doc.name())) break;
-                order.push_back(n);
-            }
-        } else {
-            order = masters;
-        }
+        auto splitKey = [](const std::string& key, std::string* owner, uint32_t* id) {
+            const size_t colon = key.rfind(':');
+            *owner = key.substr(0, colon);
+            *id = static_cast<uint32_t>(strtoul(key.c_str() + colon + 1, nullptr, 16)) & 0xFFFFFF;
+        };
+        for (MasterDep& d : deps) splitKey(d.key, &d.owner, &d.id);
+
+        // Every plugin opened once, with its masters as a lookup (a record is found by its owner's name, not by walking the master list).
+        struct Opened {
+            const Plugin* p = nullptr;
+            std::unordered_map<std::string, uint32_t> ownerIndex;  // lower-case master name (and its own) -> index
+        };
         std::map<std::string, std::unique_ptr<Plugin>> local;
-        auto open = [&](const std::string& name) -> const Plugin* {
+        std::map<const Plugin*, Opened> infos;
+        auto openPlugin = [&](const std::string& name) -> const Plugin* {
             if (dir == e.dataDir_) {
                 NavFile* f = NavOpenFile(NavIndex(), name);
                 return f->plugin.get();
@@ -184,25 +184,140 @@
             std::unique_ptr<Plugin> pl = GetFileAttributesW(p.c_str()) == INVALID_FILE_ATTRIBUTES ? nullptr : Plugin::Open(p, cat, &oerr);
             return (local[low] = std::move(pl)).get();
         };
+        auto infoOf = [&](const Plugin* p) -> const Opened& {
+            auto it = infos.find(p);
+            if (it != infos.end()) return it->second;
+            Opened o;
+            o.p = p;
+            const std::vector<std::string> pm = p->mastersUtf8();
+            for (size_t i = 0; i < pm.size(); ++i) o.ownerIndex.emplace(Lower(pm[i]), static_cast<uint32_t>(i));
+            o.ownerIndex.emplace(Lower(p->nameUtf8()), static_cast<uint32_t>(pm.size()));
+            return infos.emplace(p, std::move(o)).first->second;
+        };
+        auto recordOf = [&](const Opened& o, const std::string& owner, uint32_t id) -> const Record* {
+            auto it = o.ownerIndex.find(owner);
+            return it == o.ownerIndex.end() ? nullptr : o.p->Find((it->second << 24) | id);
+        };
+
+        // The masters that could be kept, as opened plugins. One whose file cannot be read stays with a warning.
+        std::map<size_t, const Opened*> cand;
+        for (size_t m : candidates) {
+            const Plugin* p = openPlugin(masters[m]);
+            if (!p) (*unjudged)[m] = masters[m] + " could not be read from the data folder";
+            else cand[m] = &infoOf(p);
+        }
+        auto keepNote = [&](size_t m, int rule, const MasterDep& d, const std::string& how) {
+            MasterKeepNote n;
+            n.master = masters[m];
+            n.rule = rule;
+            n.example = d.example + ": " + how;
+            (*kept)[m] = std::move(n);
+        };
+
+        // Rule 2: a record the plugin overrides that a candidate master also holds a copy of, differing from the plugin's. A copy that is
+        // the very copy of some master (any of them) is context taken from it and adds no dependency on the others. Only the candidates
+        // are asked first, and the load order plays no part. Rule 3 keys no candidate holds are dropped here.
+        std::vector<const MasterDep*> toWalk;
+        std::vector<const Opened*> everyMaster;  // read lazily, only when a candidate's copy differs
+        bool everyRead = false;
+        for (const MasterDep& d : deps) {
+            if (d.rule == 2) {
+                const Record* mine = nullptr;
+                std::vector<size_t> differing;
+                for (const auto& [m, o] : cand) {
+                    if (kept->count(m)) continue;
+                    const Record* theirs = recordOf(*o, d.owner, d.id);
+                    if (!theirs) continue;
+                    if (!mine) mine = self->Find(d.stored);
+                    if (mine && NopSameRecord(*self, *mine, *o->p, *theirs)) continue;  // the very copy it has already: no dependency
+                    differing.push_back(m);
+                }
+                if (differing.empty() || !mine) continue;
+                if (!everyRead) {
+                    everyRead = true;
+                    for (const std::string& mn : masters)
+                        if (const Plugin* p = openPlugin(mn)) everyMaster.push_back(&infoOf(p));
+                }
+                bool context = false;
+                for (const Opened* o : everyMaster) {
+                    const Record* theirs = recordOf(*o, d.owner, d.id);
+                    if (theirs && NopSameRecord(*self, *mine, *o->p, *theirs)) {
+                        context = true;
+                        break;
+                    }
+                }
+                if (context) continue;
+                for (size_t m : differing) keepNote(m, 2, d, "differs from its copy in " + masters[m] + " and from every other master's");
+            } else {
+                for (const auto& [m, o] : cand)
+                    if (recordOf(*o, d.owner, d.id)) {
+                        toWalk.push_back(&d);
+                        break;
+                    }
+            }
+        }
+        bool open3 = false;  // a candidate rule 3 could still keep
+        for (const auto& [m, o] : cand) open3 = open3 || !kept->count(m);
+        if (!open3 || toWalk.empty()) return true;
+
+        // Rule 3: the plugins that count as before this one, in order.
+        std::vector<std::string> order;
+        if (!e.loadOrderPath_.empty()) {
+            skqe::BuildOptions bo;
+            bo.data = dir;
+            bo.loadOrderFile = e.loadOrderPath_;
+            std::string lerr;
+            std::vector<std::string> missing;
+            const std::vector<std::string> all = skqe::LoadOrder(bo, nullptr, &lerr, &missing);
+            if (!lerr.empty()) {
+                unjudgeAll("the load order could not be built (" + lerr + ")");
+                return true;
+            }
+            bool found = false;
+            for (const std::string& n : all) {
+                if (Lower(n) == Lower(doc.name())) {
+                    found = true;
+                    break;
+                }
+                order.push_back(n);
+            }
+            if (!found) res.notes.push_back(doc.name() + " is not in the load order: every plugin of the list counts as before it");
+        } else {
+            order = masters;
+        }
         // Every master's own file has to be there and be in the list, or a winner could be misjudged.
         for (const std::string& m : masters) {
             bool inOrder = false;
             for (const std::string& n : order) inOrder = inOrder || Lower(n) == Lower(m);
-            if (!inOrder) return unjudge(m + " is not in the load order before this plugin");
-            if (!open(m)) return unjudge(m + " could not be read from the data folder");
+            if (!inOrder) {
+                unjudgeAll(m + " is not in the load order before this plugin");
+                return true;
+            }
+            if (!openPlugin(m)) {
+                unjudgeAll(m + " could not be read from the data folder");
+                return true;
+            }
         }
         std::map<std::string, size_t> masterIdx;
         for (size_t i = 0; i < masters.size(); ++i) masterIdx[Lower(masters[i])] = i;
-        std::map<std::string, std::pair<const Plugin*, std::string>> winners;  // key -> the last copy before this plugin
-        auto winnerOf = [&](const std::string& key) -> std::pair<const Plugin*, std::string> {
+        std::set<std::string> unreadable;  // plugins of the order that cannot be opened: a winner may be misjudged
+        std::map<std::string, std::pair<const Opened*, std::string>> winners;  // key -> the last copy before this plugin
+        auto winnerOf = [&](const std::string& key) -> std::pair<const Opened*, std::string> {
             auto it = winners.find(key);
             if (it != winners.end()) return it->second;
-            std::pair<const Plugin*, std::string> w{nullptr, std::string()};
+            std::string owner;
+            uint32_t id = 0;
+            splitKey(key, &owner, &id);
+            std::pair<const Opened*, std::string> w{nullptr, std::string()};
             for (size_t k = order.size(); k-- > 0;) {
-                const Plugin* p = open(order[k]);
-                if (!p) continue;
-                if (NopRecordIn(*p, key)) {
-                    w = {p, order[k]};
+                const Plugin* p = openPlugin(order[k]);
+                if (!p) {
+                    unreadable.insert(order[k]);
+                    continue;
+                }
+                const Opened& o = infoOf(p);
+                if (recordOf(o, owner, id)) {
+                    w = {&o, order[k]};
                     break;
                 }
             }
@@ -215,18 +330,22 @@
             std::set<std::string>& out = naviSigs[naviKey];
             auto nw = winnerOf(naviKey);
             if (!nw.first) return out;
-            const Record* nr = NopRecordIn(*nw.first, naviKey);
+            std::string owner;
+            uint32_t id = 0;
+            splitKey(naviKey, &owner, &id);
+            const Record* nr = recordOf(*nw.first, owner, id);
             std::vector<Plugin::RawSub> subs;
-            if (nr && nw.first->RawSubrecords(*nr, &subs))
+            if (nr && nw.first->p->RawSubrecords(*nr, &subs))
                 for (const Plugin::RawSub& sub : subs) {
                     if (sub.sig != "NVPP") continue;
-                    const MasterNvpp np = MasterNvppOf(*nw.first, sub.bytes.data(), sub.bytes.size());
+                    const MasterNvpp np = MasterNvppOf(*nw.first->p, sub.bytes.data(), sub.bytes.size());
                     for (const auto& path : np.paths) out.insert(MasterPathSig(path));
                     for (const std::string& k : np.markers) out.insert("M:" + k);
                 }
             return out;
         };
-        for (const MasterDep& d : deps) {
+        for (const MasterDep* dp : toWalk) {
+            const MasterDep& d = *dp;
             if (!d.naviKey.empty() && sigsOf(d.naviKey).count(d.sig)) continue;  // a path the patch copied as it was
             auto w = winnerOf(d.key);
             if (!w.first) continue;
@@ -234,16 +353,10 @@
             if (mi == masterIdx.end() || !candidates.count(mi->second)) continue;
             auto have = kept->find(mi->second);
             if (have != kept->end() && have->second.rule <= d.rule) continue;
-            if (d.rule == 2) {
-                const Record* mine = self->Find(d.stored);
-                const Record* theirs = NopRecordIn(*w.first, d.key);
-                if (mine && theirs && NopSameRecord(*self, *mine, *w.first, *theirs)) continue;  // the very copy it wins with already
-            }
-            MasterKeepNote n;
-            n.master = masters[mi->second];
-            n.rule = d.rule;
-            n.example = d.example + ": its winning copy before this plugin is in " + w.second;
-            (*kept)[mi->second] = std::move(n);
+            keepNote(mi->second, 3, d, "its winning copy before this plugin is in " + w.second);
         }
+        if (!unreadable.empty())
+            unjudgeAll(std::to_string(unreadable.size()) + " plugin(s) of the load order could not be read (" + *unreadable.begin() + (unreadable.size() > 1 ? ", ..." : "") +
+                       "), so a winner may be misjudged");
         return true;
     }
