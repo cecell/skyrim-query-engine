@@ -144,6 +144,17 @@ number or as text; `type_flags` takes a number as a number or as text (`"0x41"`)
 - Run on Reference needs `reference` in the op; Quest Alias, Package Data and Event Data need their index as `param3`. Leaving them clears
   the reference (a warning) and puts parameter 3 back to -1.
 
+## Counts
+
+A count that says how many entries a list holds (KSIZ, COCT, SPCT, LLCT, CITC, PRKZ, IDLC, QNAM, MGEF's counter effects, DEST.count, PKCU / PRCB,
+XRMR and XWCN, IMAD's key array counts, the counts and length prefixes inside a subrecord such as VMAD, MODT, NVNM) always equals the list:
+
+- `add-sub`, `remove-sub`, `add-item`, `remove-item`, `add-record` and `set` with `raw` of a list update the count; the condition, VMAD and navmesh ops write it.
+- `set` of a count field is refused (`linked_subrecord`) unless `force`; `describe` shows it read-only.
+- After every op, a record it changed that has a count wrong which it did not have before is refused (`count_mismatch`); `force` passes this.
+- `save` refuses, writing nothing, while a changed record (or HEDR / INCC after a structure change) has a count that disagrees with its list. Records
+  the session did not change are not judged, and neither is a count that was already wrong in the input.
+
 ## Navmesh geometry: `move-vertex`, `move-edge`, `snap-edge-to-cell-border`
 
 A NAVM's NVNM decodes with its vertices as `{x, y, z}` floats, cover triangles and grid cell entries as numbers.
