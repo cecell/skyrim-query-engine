@@ -230,6 +230,22 @@ LeafFacts FactsOfLeaf(const Pattern& leaf);
 // arm's (the first one for a path two arms share). In pattern order.
 void StaticLeaves(const Pattern& pattern, std::vector<std::pair<std::string, const Pattern*>>* out);
 
+// The counts a subrecord keeps for its own lists: the leaves whose value says how many elements a repeat of the same
+// pattern reads ("n":"$var"; `names` the leaf's id), and whether a repeat carries a count prefix of its own. A subrecord
+// whose pattern has either reads to its end exactly when its counts match its lists.
+struct PatternCounts {
+    std::vector<const Pattern*> leaves;
+    std::vector<std::string> names;
+    bool prefixed = false;
+    bool any() const { return !leaves.empty() || prefixed; }
+    bool IsCountLeaf(const Pattern* leaf) const {
+        for (const Pattern* p : leaves)
+            if (p == leaf) return true;
+        return false;
+    }
+};
+PatternCounts CountsOfPattern(const Pattern& pattern);
+
 // The shape of what a pattern decodes to, worked out from the pattern alone
 // (the decoder's output rules applied statically). build-db generates its
 // tables from it.

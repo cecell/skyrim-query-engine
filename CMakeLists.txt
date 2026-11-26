@@ -384,6 +384,7 @@ if(SKQE_EDIT)
         src/edit/eslify.cpp
         src/edit/check.cpp
         src/edit/cycles.cpp
+        src/edit/counts.cpp
         src/edit/validation.cpp
         src/edit/persistence.cpp
         src/edit/ops.cpp

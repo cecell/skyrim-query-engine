@@ -1,0 +1,110 @@
+// Counts that say how many entries a list holds: every one must equal the list's actual length.
+//
+//   class A  a count inside a subrecord that a repeat of the same subrecord reads ("n":"$var", or a count prefix):
+//            found from the catalog (CountsOfPattern); the subrecord reads to its end exactly when they agree.
+//   class B  a count in another subrecord (KSIZ for KWDA, COCT for CNTO, ...): kCounted, kCountedInField.
+//   class C  fields the catalog names like a count and does not link, that do count a list (DEST.count for DSTD, ...):
+//            DerivedCounts in counts.cpp, kDerivedLeaves here.
+//   file     HEDR's record count and INCC's interior cell count.
+//
+// Ops keep the counts true (SyncCounts in ops.cpp) or refuse; this module only judges them.
+#pragma once
+
+#include <cstdint>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#include "edit/document.h"
+#include "edit/record_body.h"
+#include "pattern_engine.h"
+
+namespace skqe::edit {
+
+// A list and the subrecord holding its length. rt null: in every record type.
+struct CountedList {
+    const char* rt;
+    const char* list;
+    const char* count;
+    int width;
+    bool bytes4;      // count = size / 4 of one subrecord, not occurrences
+    bool required;    // the count must exist while the list does
+    bool keepZero;    // an empty list keeps its count at 0 (the Creation Kit always writes it)
+};
+inline const CountedList kCounted[] = {{nullptr, "KWDA", "KSIZ", 4, true, true, false},
+                                       {nullptr, "CNTO", "COCT", 4, false, true, false},
+                                       {nullptr, "SPLO", "SPCT", 4, false, true, false},
+                                       {nullptr, "LVLO", "LLCT", 1, false, true, false},
+                                       {nullptr, "CTDA", "CITC", 4, false, false, false},
+                                       {"NPC_", "PRKR", "PRKZ", 4, false, true, false},
+                                       {nullptr, "IDLA", "IDLC", 1, true, true, false},
+                                       {"SMQN", "NNAM", "QNAM", 4, false, true, true}};
+
+// A list whose length sits in a value of another subrecord, not in a subrecord of its own. Every MGEF of the 80
+// Bethesda plugins and of the corpus holds as many ESCE as DATA.counter_effect_count says.
+struct CountInField {
+    const char* rt;
+    const char* list;    // counted by occurrences
+    const char* holder;  // the subrecord holding the count
+    size_t offset;
+    int width;
+    const char* field;   // the count's name in the catalog
+};
+inline const CountInField kCountedInField[] = {{"MGEF", "ESCE", "DATA", 0x14, 2, "counter_effect_count"}};
+
+// rt null: every type; else one type or several separated by '|'.
+inline bool CountAppliesTo(const char* rt, const std::string& type) {
+    if (!rt) return true;
+    for (const char* p = rt;;) {
+        const char* bar = std::strchr(p, '|');
+        size_t n = bar ? static_cast<size_t>(bar - p) : std::strlen(p);
+        if (type.size() == n && std::memcmp(p, type.data(), n) == 0) return true;
+        if (!bar) return false;
+        p = bar + 1;
+    }
+}
+
+// Class C: a leaf that holds the length of a list the catalog does not link to it. `path` is the leaf's path in the
+// subrecord's decoded value. rt null: every type.
+struct DerivedLeaf {
+    const char* rt;
+    const char* sig;
+    const char* path;
+    const char* list;  // what it counts, as set tells it
+};
+// The list a leaf counts when it is a class C count (IMAD's counts are found by DerivedLeafOf, they are many).
+const char* DerivedLeafOf(const std::string& rt, const std::string& sig, const std::string& path);
+
+// IMAD: DNAM with the count of the key array `changedSig` set to that array's length (`out` empty when nothing changes).
+// False when DNAM or the array does not decode.
+bool ImadSyncedDnam(const std::string& rt, uint16_t formVersion, bool localized, const std::vector<SubView>& subs, const PatternCatalog& cat,
+                    const std::string& changedSig, Bytes* out);
+
+// One count that disagrees with its list. `key` names the disagreement (field, stored, actual), so a later check can
+// tell a count that was already wrong from one an edit made wrong.
+struct CountMismatch {
+    std::string field;  // "KSIZ", "DEST.count", "MODT (texture_count / addon_count)"
+    std::string key;
+    std::string what;   // for a message: "KSIZ is 2, the record holds 3 KWDA entries"
+};
+
+// Every structural count of a record (classes A, B and C) that disagrees with its list.
+std::vector<CountMismatch> CountMismatches(const std::string& rt, uint16_t formVersion, bool localized, const std::vector<SubView>& subs,
+                                           const PatternCatalog& cat);
+
+// The same names as CountMismatches finds in `now` and not in `before` (the record as it was; null: a record with none).
+std::vector<CountMismatch> NewCountMismatches(const std::vector<CountMismatch>& now, const std::vector<CountMismatch>* before);
+
+// HEDR's record count and INCC's interior cell count of a tree, against what it holds; `stored*` false: none.
+struct FileCounts {
+    uint32_t records = 0;        // records and groups below the root, TES4 not counted
+    uint32_t interiorCells = 0;  // CELL records in interior blocks
+    bool hasHedr = false, hasIncc = false;
+    uint32_t hedr = 0, incc = 0;
+};
+FileCounts FileCountsOf(const Node& root);
+// The file counts that are wrong in `now` and were right in `before`: a change of structure that left HEDR or INCC
+// behind. Empty when `before` was already wrong (such a plugin is not judged).
+std::vector<CountMismatch> FileCountMismatches(const FileCounts& now, const FileCounts& before);
+
+}  // namespace skqe::edit

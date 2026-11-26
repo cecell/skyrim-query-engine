@@ -2655,6 +2655,48 @@ void StaticLeaves(const Pattern& pattern, std::vector<std::pair<std::string, con
     StaticWalk(pattern, out);
 }
 
+namespace {
+
+// A repeat's count variable: "n":"$name" (a name the pattern binds earlier), not a $_... / $@... reader.
+bool CountVarOf(const Pattern& p, std::string* name) {
+    if (p.type != PType::Repeat || !p.n || !p.n->IsString()) return false;
+    const std::string& t = p.n->AsString();
+    if (t.size() < 2 || t[0] != '$' || t[1] == '_' || t[1] == '@') return false;
+    *name = t.substr(1);
+    return true;
+}
+
+void CountWalk(const Pattern& p, const std::string& id, std::set<std::string>* vars,
+               std::vector<std::pair<const Pattern*, std::string>>* bound, bool* prefixed) {
+    if (p.type == PType::Prim && p.bindAs) bound->push_back({&p, id.empty() ? *p.bindAs : id});
+    std::string var;
+    if (CountVarOf(p, &var)) vars->insert(var);
+    if (p.type == PType::Repeat && p.nPfx) *prefixed = true;
+    for (const auto& item : p.items)
+        if (item.first) CountWalk(*item.first, item.second ? *item.second : std::string(), vars, bound, prefixed);
+    if (p.body) CountWalk(*p.body, "", vars, bound, prefixed);
+    for (const auto& c : p.cases)
+        if (c.second) CountWalk(*c.second, "", vars, bound, prefixed);
+    for (const auto& r : p.ranges)
+        if (std::get<2>(r)) CountWalk(*std::get<2>(r), "", vars, bound, prefixed);
+    if (p.deflt) CountWalk(*p.deflt, "", vars, bound, prefixed);
+}
+
+}  // namespace
+
+PatternCounts CountsOfPattern(const Pattern& pattern) {
+    std::set<std::string> vars;
+    std::vector<std::pair<const Pattern*, std::string>> bound;
+    PatternCounts out;
+    CountWalk(pattern, "", &vars, &bound, &out.prefixed);
+    for (const auto& b : bound) {
+        if (!b.first->bindAs || !vars.count(*b.first->bindAs)) continue;
+        out.leaves.push_back(b.first);
+        out.names.push_back(b.second);
+    }
+    return out;
+}
+
 bool ValidDisplay(const std::string& disp, std::string* why) {
     Pattern p;
     return ParseDisplay(disp, &p.dispSteps, &p.dispIfField, &p.dispIf, why);

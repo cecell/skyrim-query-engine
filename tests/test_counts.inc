@@ -23,6 +23,338 @@ void TestSelfSelectingUnionWrite() {
     }
 }
 
+// ---- the counts: every class, every op kind, the direct set, the save --------------------------------------------------
+
+// The structural counts of record 0x01000800 of a written file that disagree with their lists.
+std::vector<CountMismatch> MismatchesOfFile(const Bytes& file, const char* rt, uint32_t id = 0x01000800) {
+    std::string err;
+    auto d = Document::FromMemory(file.data(), file.size(), "Test.esp", &err);
+    if (!d) return {{"unreadable", "unreadable", err}};
+    const auto* found = d->Find(id);
+    if (!found || found->empty()) return {{"missing", "missing", "no record"}};
+    const Node* n = d->At((*found)[0]);
+    Bytes scratch;
+    const uint8_t* body;
+    size_t size;
+    if (!Document::PlainBody(*n, &scratch, &body, &size)) return {{"body", "body", "no body"}};
+    ParsedBody p = ParseBody(body, size);
+    return CountMismatches(rt, n->formVersion(), false, p.subs, *g_data.catalog);
+}
+
+std::string MismatchText(const std::vector<CountMismatch>& m) {
+    std::string s;
+    for (const auto& x : m) s += (s.empty() ? "" : "; ") + x.what;
+    return s;
+}
+
+// One op, ok, and the record's counts all true afterwards.
+bool Holds(Fixture& f, const char* rt, const std::string& op) {
+    OpResult r = f.ed->Apply(Op(op.c_str()));
+    if (!r.ok) {
+        printf("  op refused: %s -> %s %s\n", op.c_str(), r.code.c_str(), r.message.c_str());
+        return false;
+    }
+    auto m = MismatchesOfFile(f.Out(), rt);
+    if (!m.empty()) printf("  after %s: %s\n", op.c_str(), MismatchText(m).c_str());
+    return m.empty() && f.ed->CountProblems().empty();
+}
+
+std::string Form() { return R"("form":"Test.esp:000800")"; }
+
+// Class B: a list grown and shrunk by add-item / add-sub and remove-item / remove-sub keeps its count (KSIZ, COCT, SPCT,
+// LLCT, CITC, PRKZ, IDLC, QNAM, MGEF's ESCE count).
+void TestClassBLists() {
+    const std::string F = Form();
+    {  // KWDA / KSIZ by add-item and remove-item
+        Fixture f(OneRecord("ACTI", Join({Sub("EDID", Str("A")), Sub("KSIZ", U32Bytes(1)), Sub("KWDA", U32Bytes(0x00012345))})));
+        CHECK(Holds(f, "ACTI", "{\"op\":\"add-item\"," + F + ",\"sig\":\"KWDA\",\"item\":\"Skyrim.esm:012346\"}"));
+        CHECK(NumOf(f.Out(), 0x01000800, "KSIZ") == 2);
+        CHECK(Holds(f, "ACTI", "{\"op\":\"remove-item\"," + F + ",\"sig\":\"KWDA\",\"item\":\"Skyrim.esm:012345\"}"));
+        CHECK(NumOf(f.Out(), 0x01000800, "KSIZ") == 1);
+        CHECK(Holds(f, "ACTI", "{\"op\":\"remove-item\"," + F + ",\"sig\":\"KWDA\",\"item\":\"Skyrim.esm:012346\"}"));
+        CHECK(SigsOf(f.Out(), 0x01000800) == "EDID");
+        // whole subrecord by raw: the count follows
+        Fixture g(OneRecord("ACTI", Join({Sub("EDID", Str("A")), Sub("KSIZ", U32Bytes(1)), Sub("KWDA", U32Bytes(0x00012345))})));
+        CHECK(Holds(g, "ACTI", "{\"op\":\"set\"," + F + ",\"field\":\"KWDA\",\"raw\":\"4523010046230100\"}"));
+        CHECK(NumOf(g.Out(), 0x01000800, "KSIZ") == 2);
+    }
+    {  // CNTO / COCT
+        Fixture f(OneRecord("CONT", Join({Sub("EDID", Str("C")), Sub("COCT", U32Bytes(1)), Sub("CNTO", Join({U32Bytes(0x00012345), U32Bytes(1)}))})));
+        CHECK(Holds(f, "CONT", "{\"op\":\"add-sub\"," + F + ",\"sig\":\"CNTO\",\"raw\":\"4623010002000000\"}"));
+        CHECK(NumOf(f.Out(), 0x01000800, "COCT") == 2);
+        CHECK(Holds(f, "CONT", "{\"op\":\"remove-sub\"," + F + ",\"sig\":\"CNTO\",\"occurrence\":0}"));
+        CHECK(NumOf(f.Out(), 0x01000800, "COCT") == 1);
+    }
+    {  // SPLO / SPCT (an NPC_)
+        Fixture f(OneRecord("NPC_", Join({Sub("EDID", Str("N")), Sub("SPCT", U32Bytes(1)), Sub("SPLO", U32Bytes(0x00012345))})));
+        CHECK(Holds(f, "NPC_", "{\"op\":\"add-sub\"," + F + ",\"sig\":\"SPLO\",\"raw\":\"46230100\"}"));
+        CHECK(NumOf(f.Out(), 0x01000800, "SPCT") == 2);
+        CHECK(Holds(f, "NPC_", "{\"op\":\"remove-sub\"," + F + ",\"sig\":\"SPLO\",\"occurrence\":0}"));
+        CHECK(NumOf(f.Out(), 0x01000800, "SPCT") == 1);
+    }
+    {  // PRKR / PRKZ
+        Fixture f(OneRecord("NPC_", Join({Sub("EDID", Str("N")), Sub("PRKZ", U32Bytes(1)), Sub("PRKR", Bytes{1, 0, 0, 0, 0x45, 0x23, 0x01, 0})})));
+        CHECK(Holds(f, "NPC_", "{\"op\":\"add-sub\"," + F + ",\"sig\":\"PRKR\",\"raw\":\"0100000046230100\"}"));
+        CHECK(NumOf(f.Out(), 0x01000800, "PRKZ") == 2);
+        CHECK(Holds(f, "NPC_", "{\"op\":\"remove-sub\"," + F + ",\"sig\":\"PRKR\",\"occurrence\":1}"));
+        CHECK(NumOf(f.Out(), 0x01000800, "PRKZ") == 1);
+    }
+    {  // LVLO / LLCT (one byte)
+        Fixture f(OneRecord("LVLI", Join({Sub("EDID", Str("L")), Sub("LVLD", Bytes{0}), Sub("LVLF", Bytes{1}), Sub("LLCT", Bytes{1}),
+                                          Sub("LVLO", Join({Bytes{1, 0, 0, 0}, U32Bytes(0x00012345), Bytes{1, 0, 0, 0}}))})));
+        CHECK(Holds(f, "LVLI", "{\"op\":\"add-sub\"," + F + ",\"sig\":\"LVLO\",\"raw\":\"010000004623010001000000\"}"));
+        CHECK(NumOf(f.Out(), 0x01000800, "LLCT") == 2);
+        CHECK(Holds(f, "LVLI", "{\"op\":\"remove-sub\"," + F + ",\"sig\":\"LVLO\",\"occurrence\":0}"));
+        CHECK(NumOf(f.Out(), 0x01000800, "LLCT") == 1);
+    }
+    {  // IDLA / IDLC: the list is one subrecord, the count its length / 4
+        Fixture f(OneRecord("IDLM", Join({Sub("EDID", Str("M")), Sub("IDLF", Bytes{0}), Sub("IDLC", Bytes{1}), Sub("IDLT", U32Bytes(0)), Sub("IDLA", U32Bytes(0x00012345))})));
+        CHECK(Holds(f, "IDLM", "{\"op\":\"add-item\"," + F + ",\"sig\":\"IDLA\",\"item\":\"Skyrim.esm:012346\"}"));
+        CHECK(NumOf(f.Out(), 0x01000800, "IDLC") == 2);
+        CHECK(Holds(f, "IDLM", "{\"op\":\"remove-item\"," + F + ",\"sig\":\"IDLA\",\"item\":\"Skyrim.esm:012345\"}"));
+        CHECK(NumOf(f.Out(), 0x01000800, "IDLC") == 1);
+    }
+    {  // NNAM / QNAM
+        Fixture f(OneRecord("SMQN", Join({Sub("EDID", Str("S")), Sub("QNAM", U32Bytes(1)), Sub("NNAM", U32Bytes(0x00012345))})));
+        CHECK(Holds(f, "SMQN", "{\"op\":\"add-sub\"," + F + ",\"sig\":\"NNAM\",\"raw\":\"46230100\"}"));
+        CHECK(NumOf(f.Out(), 0x01000800, "QNAM") == 2);
+        CHECK(Holds(f, "SMQN", "{\"op\":\"remove-sub\"," + F + ",\"sig\":\"NNAM\",\"occurrence\":1}"));
+        CHECK(NumOf(f.Out(), 0x01000800, "QNAM") == 1);
+    }
+    {  // MGEF: ESCE counted in DATA
+        Bytes data(0x98, 0);
+        data[0x14] = 1;
+        Fixture f(OneRecord("MGEF", Join({Sub("EDID", Str("E")), Sub("DATA", data), Sub("ESCE", U32Bytes(0x00012345))})));
+        CHECK(Holds(f, "MGEF", "{\"op\":\"add-sub\"," + F + ",\"sig\":\"ESCE\",\"raw\":\"46230100\"}"));
+        CHECK(BytesOf(f.Out(), 0x01000800, "DATA")[0x14] == 2);
+        CHECK(Holds(f, "MGEF", "{\"op\":\"remove-sub\"," + F + ",\"sig\":\"ESCE\",\"occurrence\":1}"));
+        CHECK(BytesOf(f.Out(), 0x01000800, "DATA")[0x14] == 1);
+    }
+    {  // CITC / CTDA (a faction)
+        Fixture f(OneRecord("FACT", Join({Sub("EDID", Str("F")), Sub("DATA", Bytes(4, 0)), Sub("CITC", U32Bytes(1)), Sub("CTDA", Ctda(0, kOne, 72, 7))})));
+        CHECK(Holds(f, "FACT", "{\"op\":\"add-sub\"," + F + ",\"sig\":\"CTDA\",\"raw\":\"000000000000803F4800000007000000000000000000000000000000FFFFFFFF\"}"));
+        CHECK(NumOf(f.Out(), 0x01000800, "CITC") == 2);
+        CHECK(Holds(f, "FACT", "{\"op\":\"remove-sub\"," + F + ",\"sig\":\"CTDA\",\"occurrence\":0}"));
+        CHECK(NumOf(f.Out(), 0x01000800, "CITC") == 1);
+    }
+}
+
+// Class C: counts the catalog does not link, that count a list.
+void TestClassCLists() {
+    const std::string F = Form();
+    {  // DEST.count counts the DSTD stages
+        Bytes dest = Join({U32Bytes(100), Bytes{1, 0, 0, 0}});
+        Bytes dstd(20, 0);
+        Fixture f(OneRecord("ACTI", Join({Sub("EDID", Str("A")), Sub("DEST", dest), Sub("DSTD", dstd)})));
+        CHECK(MismatchesOfFile(f.Out(), "ACTI").empty());
+        CHECK(Holds(f, "ACTI", "{\"op\":\"add-sub\"," + F + ",\"sig\":\"DSTD\",\"raw\":\"3200010000000000000000000000000000000000\"}"));
+        CHECK(BytesOf(f.Out(), 0x01000800, "DEST")[4] == 2);
+        CHECK(Holds(f, "ACTI", "{\"op\":\"remove-sub\"," + F + ",\"sig\":\"DSTD\",\"occurrence\":1}"));
+        CHECK(BytesOf(f.Out(), 0x01000800, "DEST")[4] == 1);
+        // The count alone: set refuses it; raw would leave it wrong: refused.
+        OpResult r = f.ed->Apply(Op(("{\"op\":\"set\"," + F + ",\"field\":\"DEST.count\",\"value\":3}").c_str()));
+        CHECK(!r.ok && r.code == "linked_subrecord");
+        r = f.ed->Apply(Op(("{\"op\":\"set\"," + F + ",\"field\":\"DEST\",\"raw\":\"6400000003000000\"}").c_str()));
+        CHECK(!r.ok && r.code == "count_mismatch" && r.message.find("DEST.count") != std::string::npos);
+        // force writes it; the save refuses it; the count put right lets it through.
+        r = f.ed->Apply(Op(("{\"op\":\"set\"," + F + ",\"field\":\"DEST.count\",\"value\":3,\"force\":true}").c_str()));
+        CHECK(r.ok);
+        CHECK(f.ed->CountProblems().size() == 1 && f.ed->CountProblems()[0].find("DEST.count") != std::string::npos);
+        SaveOptions so;
+        so.overwrite = true;
+        std::string why;
+        const std::filesystem::path out = TestTemp() / L"counts_dest.esp";
+        std::filesystem::remove(out);
+        CHECK(!f.ed->Save(out.wstring(), so, &why) && why.find("DEST.count") != std::string::npos && !std::filesystem::exists(out));
+        r = f.ed->Apply(Op(("{\"op\":\"set\"," + F + ",\"field\":\"DEST.count\",\"value\":1,\"force\":true}").c_str()));
+        CHECK(r.ok && f.ed->CountProblems().empty());
+        CHECK(f.ed->Save(out.wstring(), so, &why) && std::filesystem::exists(out));
+        std::filesystem::remove(out);
+    }
+    {  // XRMR's linked rooms: one XLRM each (the low 14 bits of its first 16)
+        Fixture f(OneRecord("CELL", Join({Sub("EDID", Str("C")), Sub("DATA", Bytes{1, 0}), Sub("XRMR", Bytes{1, 0xC0, 0, 0}), Sub("XLRM", U32Bytes(0x00012345))})));
+        CHECK(MismatchesOfFile(f.Out(), "CELL").empty());
+        CHECK(Holds(f, "CELL", "{\"op\":\"add-sub\"," + F + ",\"sig\":\"XLRM\",\"raw\":\"46230100\"}"));
+        CHECK(BytesOf(f.Out(), 0x01000800, "XRMR")[0] == 2 && BytesOf(f.Out(), 0x01000800, "XRMR")[1] == 0xC0);  // the flag bits stay
+        CHECK(Holds(f, "CELL", "{\"op\":\"remove-sub\"," + F + ",\"sig\":\"XLRM\",\"occurrence\":0}"));
+        CHECK(BytesOf(f.Out(), 0x01000800, "XRMR")[0] == 1);
+        OpResult r = f.ed->Apply(Op(("{\"op\":\"set\"," + F + ",\"field\":\"XRMR.linked_rooms_count\",\"value\":4}").c_str()));
+        CHECK(!r.ok);  // a CELL has no pattern for XRMR
+    }
+    {  // XWCN: the velocities of XWCU, 16 bytes each
+        Fixture f(OneRecord("CELL", Join({Sub("EDID", Str("C")), Sub("DATA", Bytes{1, 0}), Sub("XWCN", U32Bytes(3)), Sub("XWCU", Bytes(48, 0))})));
+        CHECK(MismatchesOfFile(f.Out(), "CELL").empty());
+        CHECK(Holds(f, "CELL", "{\"op\":\"set\"," + F + ",\"field\":\"XWCU\",\"raw\":\"" + std::string(128, '0') + "\"}"));
+        CHECK(NumOf(f.Out(), 0x01000800, "XWCN") == 4);
+        CHECK(Holds(f, "CELL", "{\"op\":\"set\"," + F + ",\"field\":\"XWCU\",\"raw\":\"" + std::string(96, '0') + "\"}"));
+        CHECK(NumOf(f.Out(), 0x01000800, "XWCN") == 3);
+        OpResult r = f.ed->Apply(Op(("{\"op\":\"set\"," + F + ",\"field\":\"XWCN\",\"value\":[5]}").c_str()));
+        CHECK(!r.ok);
+    }
+    {  // PKCU's data inputs and PRCB's branches
+        Fixture f(OneRecord("PACK", PackBody()));
+        CHECK(MismatchesOfFile(f.Out(), "PACK").empty());
+        CHECK(Holds(f, "PACK", "{\"op\":\"remove-sub\"," + F + ",\"sig\":\"ANAM\",\"occurrence\":0}"));
+        CHECK(NumOf(f.Out(), kItemId, "PKCU") == 2);
+        CHECK(Holds(f, "PACK", "{\"op\":\"remove-sub\"," + F + ",\"sig\":\"ANAM\",\"occurrence\":4}"));
+        CHECK(NumOf(f.Out(), kItemId, "PRCB") == 1);
+        OpResult r = f.ed->Apply(Op(("{\"op\":\"set\"," + F + ",\"field\":\"PKCU.data_input_count\",\"value\":7}").c_str()));
+        CHECK(!r.ok && r.code == "linked_subrecord");
+        r = f.ed->Apply(Op(("{\"op\":\"set\"," + F + ",\"field\":\"PRCB.branch_count\",\"value\":5}").c_str()));
+        CHECK(!r.ok && r.code == "linked_subrecord");
+        // A branch added without its parent counting it leaves the tree off its counts: refused.
+        r = f.ed->Apply(Op(("{\"op\":\"add-sub\"," + F + ",\"sig\":\"PRCB\",\"raw\":\"0300000000000000\",\"after\":\"PRCB\"}").c_str()));
+        CHECK(!r.ok);
+    }
+    {  // IMAD: DNAM's counts are the lengths of the key arrays
+        Bytes dnam(244, 0);
+        dnam[180] = 2;  // blur_radius: BNAM holds 2
+        Bytes bnam2 = Join({F32Bytes(0), F32Bytes(1), F32Bytes(1), F32Bytes(0)});
+        Fixture f(OneRecord("IMAD", Join({Sub("EDID", Str("I")), Sub("DNAM", dnam), Sub("BNAM", bnam2)})));
+        CHECK(MismatchesOfFile(f.Out(), "IMAD").empty());
+        Bytes bnam3 = Join({bnam2, F32Bytes(2), F32Bytes(0)});
+        std::string hex;
+        for (uint8_t b : bnam3) {
+            char two[3];
+            snprintf(two, sizeof(two), "%02X", b);
+            hex += two;
+        }
+        CHECK(Holds(f, "IMAD", "{\"op\":\"set\"," + F + ",\"field\":\"BNAM\",\"raw\":\"" + hex + "\"}"));
+        CHECK(BytesOf(f.Out(), 0x01000800, "DNAM")[180] == 3);
+        OpResult r = f.ed->Apply(Op(("{\"op\":\"set\"," + F + ",\"field\":\"DNAM.blur_radius\",\"value\":9}").c_str()));
+        CHECK(!r.ok && r.code == "linked_subrecord");
+    }
+}
+
+// Class A: counts inside a subrecord that its own repeats read.
+void TestClassAInSubrecord() {
+    const std::string F = Form();
+    {  // MODT (texture hashes, addon indices) of an ACTI
+        Bytes modt = Join({U32Bytes(2), U32Bytes(1), U32Bytes(0), Bytes(12, 7)});
+        Fixture f(OneRecord("ACTI", Join({Sub("EDID", Str("A")), Sub("MODL", Str("a.nif")), Sub("MODT", modt)})));
+        CHECK(MismatchesOfFile(f.Out(), "ACTI").empty());
+        auto hex = [](const Bytes& b) {
+            std::string h;
+            for (uint8_t x : b) {
+                char two[3];
+                snprintf(two, sizeof(two), "%02X", x);
+                h += two;
+            }
+            return h;
+        };
+        // Two textures, counted two: ok. Counted one with two entries, or three with one: refused (both ways).
+        Bytes two = Join({U32Bytes(2), U32Bytes(2), U32Bytes(0), Bytes(24, 7)});
+        CHECK(Holds(f, "ACTI", "{\"op\":\"set\"," + F + ",\"field\":\"MODT\",\"raw\":\"" + hex(two) + "\"}"));
+        Bytes tail = Join({U32Bytes(2), U32Bytes(1), U32Bytes(0), Bytes(24, 7)});
+        Bytes cut = Join({U32Bytes(2), U32Bytes(3), U32Bytes(0), Bytes(12, 7)});
+        for (const Bytes& bad : {tail, cut}) {
+            OpResult r = f.ed->Apply(Op(("{\"op\":\"set\"," + F + ",\"field\":\"MODT\",\"raw\":\"" + hex(bad) + "\"}").c_str()));
+            CHECK(!r.ok && r.code == "count_mismatch" && r.message.find("MODT") != std::string::npos);
+        }
+        CHECK(Same(f.Out(), Fixture(OneRecord("ACTI", Join({Sub("EDID", Str("A")), Sub("MODL", Str("a.nif")), Sub("MODT", two)}))).Out()));
+        // The count alone is derived.
+        OpResult r = f.ed->Apply(Op(("{\"op\":\"set\"," + F + ",\"field\":\"MODT.texture_count\",\"value\":1}").c_str()));
+        CHECK(!r.ok && r.code == "linked_subrecord");
+        // force writes it; the save refuses it.
+        r = f.ed->Apply(Op(("{\"op\":\"set\"," + F + ",\"field\":\"MODT\",\"raw\":\"" + hex(tail) + "\",\"force\":true}").c_str()));
+        CHECK(r.ok && !f.ed->CountProblems().empty());
+        SaveOptions so;
+        so.overwrite = true;
+        std::string why;
+        const std::filesystem::path out = TestTemp() / L"counts_modt.esp";
+        std::filesystem::remove(out);
+        CHECK(!f.ed->Save(out.wstring(), so, &why) && why.find("MODT") != std::string::npos && !std::filesystem::exists(out));
+        // A plugin that already had it wrong is not judged for it: only what an edit makes wrong.
+        Fixture bad(OneRecord("ACTI", Join({Sub("EDID", Str("A")), Sub("MODL", Str("a.nif")), Sub("MODT", tail)})));
+        CHECK(bad.ed->Apply(Op(("{\"op\":\"set\"," + F + ",\"field\":\"EDID\",\"value\":\"B\"}").c_str())).ok);
+        CHECK(bad.ed->CountProblems().empty());
+        CHECK(bad.ed->Save(out.wstring(), so, &why));
+        std::filesystem::remove(out);
+    }
+    {  // VMAD's script count: the script ops keep it; a count with no scripts behind it is refused
+        const uint32_t id = 0x01000800;
+        Bytes int5 = U32Bytes(5);
+        Bytes vm = Join({VmadHead(2), ScriptBytes("A", 0, 1, PropBytes("P", 3, int5)), ScriptBytes("B", 1, 0)});
+        Fixture f(OneRecord("ACTI", Join({Sub("EDID", Str("Act")), Sub("VMAD", vm), Sub("FULL", Str("x"))})));
+        CHECK(MismatchesOfFile(f.Out(), "ACTI").empty());
+        CHECK(Holds(f, "ACTI", "{\"op\":\"vmad-add-script\"," + F + ",\"script\":\"zz_Test\"}"));
+        CHECK(Holds(f, "ACTI", "{\"op\":\"vmad-remove-script\"," + F + ",\"script\":\"A\"}"));
+        CHECK(Holds(f, "ACTI", "{\"op\":\"vmad-add-property\"," + F + ",\"script\":\"B\",\"property\":\"Q\",\"type\":\"Int\",\"value\":5}"));
+        (void)id;
+        Bytes lie = Join({VmadHead(3), ScriptBytes("A", 0, 0)});
+        std::string h;
+        for (uint8_t x : lie) {
+            char two[3];
+            snprintf(two, sizeof(two), "%02X", x);
+            h += two;
+        }
+        OpResult r = f.ed->Apply(Op(("{\"op\":\"set\"," + F + ",\"field\":\"VMAD\",\"raw\":\"" + h + "\"}").c_str()));
+        CHECK(!r.ok && r.code == "count_mismatch");
+    }
+    {  // NAVM: the geometry ops write the counts of what they build
+        const Bytes in = navgeom_tests::FileOf(navgeom_tests::Grid());
+        Fixture f(in);
+        CHECK(MismatchesOfFile(in, "NAVM").empty());
+        CHECK(Holds(f, "NAVM", R"({"op":"add-triangles","form":"Test.esp:000800","vertices":[{"x":3000,"y":0,"z":5},[3000,1000,5]],"triangles":[{"v":[2,6,5],"slots":[null,null,2]},{"v":[5,6,7],"slots":[1,null,null],"flags":1024,"cover":3}]})"));
+        CHECK(Holds(f, "NAVM", R"({"op":"remove-triangles","form":"Test.esp:000800","triangles":[4,5],"prune-vertices":true})"));
+        CHECK(Holds(f, "NAVM", R"({"op":"move-vertex","form":"Test.esp:000800","index":4,"x":1000,"y":1000,"z":10})"));
+        // The count alone: set refuses it.
+        OpResult r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"NVNM.triangle_count","value":9})"));
+        CHECK(!r.ok);
+    }
+}
+
+// The file's HEDR record count and INCC interior cell count follow the structure ops; a save judges them.
+void TestFileCounts() {
+    Fixture f(OneRecord("GLOB", Join({Sub("EDID", Str("G")), Sub("FNAM", Bytes{'f'}), Sub("FLTV", F32Bytes(1))})));
+    CHECK(f.ed->CountProblems().empty());
+    const FileCounts before = FileCountsOf(f.doc->root());
+    OpResult r = f.ed->Apply(Op(R"({"op":"add-record","type":"GLOB","edid":"MyGlobal","subs":[{"sig":"FNAM","raw":"66"},{"sig":"FLTV","raw":"0000803F"}]})"));
+    CHECK(r.ok);
+    FileCounts now = FileCountsOf(f.doc->root());
+    CHECK(now.records == before.records + 1 && f.ed->CountProblems().empty());
+    r = f.ed->Apply(Op(R"({"op":"delete-record","form":"Test.esp:000801"})"));
+    CHECK(r.ok && f.ed->CountProblems().empty());
+    // A header count left behind by a structure change is a problem (the judge itself).
+    FileCounts was = before, wrong = now;
+    was.hasHedr = wrong.hasHedr = true;
+    was.hedr = was.records;
+    wrong.hedr = now.records - 1;
+    CHECK(FileCountMismatches(wrong, was).size() == 1);
+    CHECK(FileCountMismatches(wrong, wrong).empty());  // one that was wrong already is not judged
+    was.hasIncc = wrong.hasIncc = true;
+    was.incc = was.interiorCells = 2;
+    wrong.incc = 2;
+    wrong.interiorCells = 3;
+    wrong.hedr = wrong.records;
+    CHECK(FileCountMismatches(wrong, was).size() == 1);
+}
+
+// The catalog's own counts: what the walker finds is what the inventory lists (class A).
+void TestCatalogCounts() {
+    size_t subrecords = 0;
+    for (const std::string& key : g_data.catalog->Keys()) {
+        const size_t dot = key.find('.');
+        const Pattern* p = g_data.catalog->Find(key.substr(0, dot), key.substr(dot + 1));
+        if (p && CountsOfPattern(*p).any()) ++subrecords;
+    }
+    if (subrecords < 106) printf("  counted subrecords: %zu\n", subrecords);
+    CHECK(subrecords >= 106);  // the 106 subrecords of the inventory, and those with a count prefix
+    const Pattern* modt = g_data.catalog->Find("ACTI", "MODT");
+    bool texture = false, counter = false;
+    if (modt)
+        for (const std::string& n : CountsOfPattern(*modt).names) {
+            texture = texture || n == "texture_count";
+            counter = counter || n == "counter_count";
+        }
+    CHECK(texture && !counter);  // counter_count is the format's tag, not a count
+}
+
 void RunCountTests() {
     TestSelfSelectingUnionWrite();
+    TestClassBLists();
+    TestClassCLists();
+    TestClassAInSubrecord();
+    TestFileCounts();
+    TestCatalogCounts();
 }

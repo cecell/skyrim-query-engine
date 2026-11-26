@@ -1,0 +1,419 @@
+#include "edit/counts.h"
+
+#include <algorithm>
+#include <cstring>
+#include <functional>
+#include <map>
+#include <set>
+
+namespace skqe::edit {
+namespace {
+
+uint64_t LE(const uint8_t* p, size_t n) {
+    uint64_t v = 0;
+    for (size_t i = 0; i < n && i < 8; ++i) v |= static_cast<uint64_t>(p[i]) << (8 * i);
+    return v;
+}
+
+bool Is(const Sig& s, const char* t) { return std::memcmp(s.data(), t, 4) == 0; }
+
+void Add(std::vector<CountMismatch>* out, const std::string& field, const std::string& stored, const std::string& actual, const std::string& what) {
+    out->push_back({field, field + "|" + stored + "|" + actual, what});
+}
+
+std::string Num(uint64_t v) { return std::to_string(v); }
+
+size_t Occurrences(const std::vector<SubView>& subs, const char* sig) {
+    size_t n = 0;
+    for (const SubView& s : subs) n += Is(s.sig, sig);
+    return n;
+}
+
+size_t First(const std::vector<SubView>& subs, const char* sig) {
+    for (size_t i = 0; i < subs.size(); ++i)
+        if (Is(subs[i].sig, sig)) return i;
+    return SIZE_MAX;
+}
+
+// ---- class B: a list's length in a subrecord of its own ---------------------------------------------------------------
+
+uint64_t ListLength(const std::vector<SubView>& subs, size_t from, size_t to, const CountedList& c) {
+    uint64_t n = 0;
+    for (size_t i = from; i < to; ++i)
+        if (Is(subs[i].sig, c.list)) n += c.bytes4 ? subs[i].size / 4 : 1;
+    return n;
+}
+
+void ListCounts(const std::string& rt, const std::vector<SubView>& subs, std::vector<CountMismatch>* out) {
+    for (const CountedList& c : kCounted) {
+        if (!CountAppliesTo(c.rt, rt) || Is(MakeSig(c.list), "CTDA")) continue;
+        std::vector<size_t> counts;
+        for (size_t i = 0; i < subs.size(); ++i)
+            if (Is(subs[i].sig, c.count)) counts.push_back(i);
+        const std::string field = c.count;
+        if (counts.empty()) {
+            const uint64_t n = ListLength(subs, 0, subs.size(), c);
+            if (n && c.required) Add(out, field, "none", Num(n), field + " is missing, the record holds " + Num(n) + " " + c.list);
+            continue;
+        }
+        // One count: the whole record's list. Several (a quest's aliases each count their own items): the run of the list
+        // (and its COED followers) right after each.
+        for (size_t k = 0; k < counts.size(); ++k) {
+            const SubView& cs = subs[counts[k]];
+            uint64_t n;
+            if (counts.size() == 1) {
+                n = ListLength(subs, 0, subs.size(), c);
+            } else {
+                size_t end = counts[k] + 1;
+                while (end < subs.size() && (Is(subs[end].sig, c.list) || Is(subs[end].sig, "COED"))) ++end;
+                n = ListLength(subs, counts[k] + 1, end, c);
+            }
+            if (cs.size < static_cast<size_t>(c.width)) {
+                Add(out, field, "short", Num(n), field + " is " + Num(cs.size) + " bytes, " + Num(static_cast<uint64_t>(c.width)) + " needed");
+                continue;
+            }
+            const uint64_t v = LE(cs.data, static_cast<size_t>(c.width));
+            if (v != n) Add(out, field, Num(v), Num(n), field + " is " + Num(v) + ", the record holds " + Num(n) + " " + c.list);
+        }
+    }
+    for (const CountInField& c : kCountedInField) {
+        if (!CountAppliesTo(c.rt, rt)) continue;
+        const size_t h = First(subs, c.holder);
+        if (h == SIZE_MAX || Occurrences(subs, c.holder) != 1 || subs[h].size < c.offset + static_cast<size_t>(c.width)) continue;
+        const uint64_t v = LE(subs[h].data + c.offset, static_cast<size_t>(c.width));
+        const uint64_t n = Occurrences(subs, c.list);
+        const std::string field = std::string(c.holder) + "." + c.field;
+        if (v != n) Add(out, field, Num(v), Num(n), field + " is " + Num(v) + ", the record holds " + Num(n) + " " + c.list);
+    }
+}
+
+// CITC counts the conditions (CTDA, each with its CIS1 / CIS2) right after it. FACT, MUST, SMBN, SMEN and SMQN hold
+// one while they have conditions (and SMBN, SMEN, SMQN always); a package's belong to its procedure branches.
+void ConditionCounts(const std::string& rt, const std::vector<SubView>& subs, std::vector<CountMismatch>* out) {
+    const bool made = rt == "FACT" || rt == "MUST" || rt == "SMBN" || rt == "SMEN" || rt == "SMQN";
+    if (!made && rt != "PACK") return;
+    auto isCond = [](const Sig& s) { return Is(s, "CTDA") || Is(s, "CIS1") || Is(s, "CIS2"); };
+    bool any = false;
+    for (size_t i = 0; i < subs.size(); ++i) {
+        if (!Is(subs[i].sig, "CITC")) continue;
+        any = true;
+        uint64_t n = 0;
+        for (size_t j = i + 1; j < subs.size() && isCond(subs[j].sig); ++j) n += Is(subs[j].sig, "CTDA");
+        if (subs[i].size < 4) {
+            Add(out, "CITC", "short", Num(n), "CITC is " + Num(subs[i].size) + " bytes, 4 needed");
+            continue;
+        }
+        const uint64_t v = LE(subs[i].data, 4);
+        if (v != n) Add(out, "CITC", Num(v), Num(n), "CITC is " + Num(v) + ", " + Num(n) + " CTDA follow it");
+    }
+    if (any || !made) return;
+    const size_t c = First(subs, "CTDA");
+    if (c != SIZE_MAX) {
+        uint64_t n = 0;
+        for (size_t j = c; j < subs.size() && isCond(subs[j].sig); ++j) n += Is(subs[j].sig, "CTDA");
+        Add(out, "CITC", "none", Num(n), "CITC is missing, " + Num(n) + " CTDA are there");
+    }
+}
+
+// ---- class C ------------------------------------------------------------------------------------------------------------
+
+// The package's procedure tree: branches (ANAM and what follows it) in pre-order from the first ANAM after XNAM, each
+// branch's PRCB the number of branches directly below it.
+bool PackageTreeFollowsCounts(const std::vector<SubView>& subs, size_t xnam) {
+    static const char* const kMembers[] = {"CNAM", "PLDT", "PTDA", "PDTO", "TPIC", "CITC", "CTDA", "CIS1", "CIS2", "PRCB", "PNAM", "FNAM", "PKC2", "PFO2", "PFOR"};
+    struct Branch {
+        size_t prcb;
+    };
+    std::vector<Branch> tree;
+    for (size_t j = xnam + 1; j < subs.size() && Is(subs[j].sig, "ANAM");) {
+        Branch br{SIZE_MAX};
+        size_t k = j + 1;
+        while (k < subs.size()) {
+            bool member = false;
+            for (const char* m : kMembers) member = member || Is(subs[k].sig, m);
+            if (!member) break;
+            if (Is(subs[k].sig, "PRCB") && subs[k].size >= 4) br.prcb = k;
+            ++k;
+        }
+        tree.push_back(br);
+        j = k;
+    }
+    if (tree.empty()) return true;
+    size_t pos = 0;
+    bool ok = true;
+    std::function<void()> walk = [&]() {
+        if (!ok || pos >= tree.size()) {
+            ok = false;
+            return;
+        }
+        const size_t me = pos++;
+        if (tree[me].prcb != SIZE_MAX)
+            for (uint64_t c = LE(subs[tree[me].prcb].data, 4); c-- > 0 && ok;) walk();
+    };
+    walk();
+    return ok && pos == tree.size();
+}
+
+struct ImadArray {
+    const char* count;  // DNAM leaf
+    const char* sig;
+};
+const ImadArray kImadNamed[] = {{"tint_color", "TNAM"},           {"blur_radius", "BNAM"},           {"double_vision_strength", "VNAM"},
+                                {"radial_blur_strength", "RNAM"}, {"radial_blur_ramp_up", "SNAM"},   {"radial_blur_start", "UNAM"},
+                                {"radial_blur_ramp_down", "NAM1"}, {"radial_blur_down_start", "NAM2"}, {"fade_color", "NAM3"},
+                                {"dof_strength", "WNAM"},         {"dof_distance", "XNAM"},          {"dof_range", "YNAM"},
+                                {"motion_blur_strength", "NAM4"}};
+const char* const kImadPairs[] = {"hdr_eye_adapt_speed",   "hdr_bloom_blur_radius", "hdr_bloom_threshold",  "hdr_scale",           "hdr_target_lum_min",
+                                  "hdr_target_lum_max",    "hdr_sunlight_scale",    "hdr_sky_scale",        "hdr_unused_1",        "hdr_unused_2",
+                                  "hdr_unused_3",          "hdr_unused_4",          "hdr_unused_5",         "hdr_unused_6",        "hdr_unused_7",
+                                  "hdr_unused_8",          "hdr_unused_9",          "cinematic_saturation", "cinematic_brightness", "cinematic_contrast",
+                                  "cinematic_unused"};
+
+// IMAD: DNAM's counts are the entries of the key arrays: the 42 "?IAD" arrays (mult, add; for each of 21 values, the
+// signature's first byte 0..20 for mult and '@' + n for add) and the 13 named ones.
+void ImadCounts(const std::string& rt, uint16_t formVersion, bool localized, const std::vector<SubView>& subs, const PatternCatalog& cat,
+                std::vector<CountMismatch>* out) {
+    const size_t d = First(subs, "DNAM");
+    if (d == SIZE_MAX || Occurrences(subs, "DNAM") != 1) return;
+    const Pattern* dp = cat.Find(rt, "DNAM");
+    if (!dp) return;
+    RecordContext rc(rt, formVersion, localized);
+    Value dnam;
+    std::map<std::string, uint64_t> entries;  // by the signature's text
+    for (size_t i = 0; i < subs.size(); ++i) {
+        const std::string fs = SigText(subs[i].sig);
+        const DecodeContext& ctx = rc.Next(fs, subs[i].data, subs[i].size);
+        if (i == d) {
+            try {
+                dnam = DecodeSubrecord(*dp, subs[i].data, subs[i].size, ctx);
+            } catch (const std::exception&) {
+                return;  // DNAM does not decode: nothing to compare
+            }
+            continue;
+        }
+        const Pattern* p = cat.Find(rt, fs);
+        if (!p) continue;
+        if (fs.size() == 4 && fs.compare(1, 3, "IAD") != 0 && fs != "TNAM" && fs != "BNAM" && fs != "VNAM" && fs != "RNAM" && fs != "SNAM" && fs != "UNAM" &&
+            fs != "NAM1" && fs != "NAM2" && fs != "NAM3" && fs != "WNAM" && fs != "XNAM" && fs != "YNAM" && fs != "NAM4")
+            continue;
+        try {
+            Value v = DecodeSubrecord(*p, subs[i].data, subs[i].size, ctx);
+            if (v.kind() == Value::Kind::List) entries[fs] += v.Items().size();
+        } catch (const std::exception&) {
+            entries[fs] += 0;
+        }
+    }
+    if (dnam.kind() != Value::Kind::Map) return;
+    auto check = [&](const std::string& leaf, const std::string& sig) {
+        const Value* cv = dnam.Find(leaf);
+        int64_t stored;
+        if (!cv || !cv->ToInt(&stored)) return;
+        auto it = entries.find(sig);
+        const uint64_t n = it == entries.end() ? 0 : it->second;
+        if (static_cast<uint64_t>(stored) != n) {
+            const std::string name = "DNAM." + leaf;
+            Add(out, name, Num(static_cast<uint64_t>(stored)), Num(n), name + " is " + Num(static_cast<uint64_t>(stored)) + ", the array " + (sig.size() == 4 && sig.compare(1, 3, "IAD") == 0 ? std::string("(IAD)") : sig) + " holds " + Num(n));
+        }
+    };
+    for (size_t k = 0; k < sizeof(kImadPairs) / sizeof(kImadPairs[0]); ++k) {
+        std::string mult(4, 'I'), add(4, 'I');
+        mult = std::string(1, static_cast<char>(k)) + "IAD";
+        add = std::string(1, static_cast<char>('@' + k)) + "IAD";
+        check(std::string(kImadPairs[k]) + "_mult_count", mult);
+        check(std::string(kImadPairs[k]) + "_add_count", add);
+    }
+    for (const ImadArray& a : kImadNamed) check(a.count, a.sig);
+}
+
+void DerivedCounts(const std::string& rt, uint16_t formVersion, bool localized, const std::vector<SubView>& subs, const PatternCatalog& cat,
+                   std::vector<CountMismatch>* out) {
+    // DEST: its stage count, one DSTD per stage.
+    if (size_t d = First(subs, "DEST"); d != SIZE_MAX && Occurrences(subs, "DEST") == 1 && subs[d].size >= 5) {
+        const uint64_t v = subs[d].data[4], n = Occurrences(subs, "DSTD");
+        if (v != n) Add(out, "DEST.count", Num(v), Num(n), "DEST.count is " + Num(v) + ", the record holds " + Num(n) + " DSTD");
+    }
+    // XRMR: the rooms linked, one XLRM each (bits 0-13 of its first 16 bits).
+    if (size_t r = First(subs, "XRMR"); r != SIZE_MAX && Occurrences(subs, "XRMR") == 1 && subs[r].size >= 2) {
+        const uint64_t v = LE(subs[r].data, 2) & 0x3FFF, n = Occurrences(subs, "XLRM");
+        if (v != n) Add(out, "XRMR.linked_rooms_count", Num(v), Num(n), "XRMR.linked_rooms_count is " + Num(v) + ", the record holds " + Num(n) + " XLRM");
+    }
+    // XWCN: the water current's velocities, 16 bytes each in XWCU.
+    if (size_t w = First(subs, "XWCN"); w != SIZE_MAX && Occurrences(subs, "XWCN") == 1 && subs[w].size >= 4) {
+        const size_t u = First(subs, "XWCU");
+        const uint64_t v = LE(subs[w].data, 4), n = u == SIZE_MAX ? 0 : subs[u].size / 16;
+        if (v != n) Add(out, "XWCN", Num(v), Num(n), "XWCN is " + Num(v) + ", XWCU holds " + Num(n) + " velocities");
+    }
+    if (rt == "PACK") {
+        const size_t xnam = First(subs, "XNAM"), pkcu = First(subs, "PKCU");
+        if (xnam != SIZE_MAX) {
+            if (pkcu != SIZE_MAX && subs[pkcu].size == 12) {
+                uint64_t n = 0;
+                for (size_t i = 0; i < xnam; ++i) n += Is(subs[i].sig, "ANAM");
+                const uint64_t v = LE(subs[pkcu].data, 4);
+                if (v != n) Add(out, "PKCU.data_input_count", Num(v), Num(n), "PKCU.data_input_count is " + Num(v) + ", the package holds " + Num(n) + " data inputs (ANAM before XNAM)");
+            }
+            if (!PackageTreeFollowsCounts(subs, xnam)) Add(out, "PRCB.branch_count", "tree", "tree", "the procedure tree does not follow the branch counts (PRCB.branch_count)");
+        }
+    }
+    if (rt == "IMAD") ImadCounts(rt, formVersion, localized, subs, cat, out);
+}
+
+// ---- class A: counts inside a subrecord ----------------------------------------------------------------------------------
+
+void InSubrecordCounts(const std::string& rt, uint16_t formVersion, bool localized, const std::vector<SubView>& subs, const PatternCatalog& cat,
+                       std::vector<CountMismatch>* out) {
+    RecordContext rc(rt, formVersion, localized);
+    for (const SubView& s : subs) {
+        const std::string fs = SigText(s.sig);
+        const DecodeContext& ctx = rc.Next(fs, s.data, s.size);
+        const Pattern* p = cat.Find(rt, fs);
+        if (!p) continue;
+        const PatternCounts pc = CountsOfPattern(*p);
+        if (!pc.any()) continue;
+        std::string names;
+        for (const std::string& n : pc.names) names += (names.empty() ? "" : " / ") + n;
+        if (pc.prefixed) names += (names.empty() ? "" : " / ") + std::string("list length");
+        const std::string field = fs + " (" + names + ")";
+        FieldCapture cap;
+        try {
+            CaptureSubrecord(*p, s.data, s.size, ctx, [](uint32_t) { return true; }, &cap);
+        } catch (const std::exception&) {
+            Add(out, field, "short", "short", fs + " is shorter than its counts need (" + names + ")");
+            continue;
+        }
+        if (!cap.tail.empty()) {
+            Add(out, field, "tail", Num(cap.tail.size()), fs + " has " + Num(cap.tail.size()) + " byte(s) past the entries its counts name (" + names + ")");
+        }
+    }
+}
+
+const DerivedLeaf kDerivedLeaves[] = {{nullptr, "DEST", "count", "DSTD"},
+                                      {"PACK", "PKCU", "data_input_count", "its data inputs (the ANAM before XNAM)"},
+                                      {"PACK", "PRCB", "branch_count", "the branches below it"},
+                                      {"REFR|ACHR|PGRE|PHZD|PMIS|PARW|PBEA|PFLA|PCON|PBAR|CELL", "XRMR", "linked_rooms_count", "XLRM"},
+                                      {nullptr, "XWCN", "[0]", "the velocities of XWCU"}};
+
+}  // namespace
+
+bool ImadSyncedDnam(const std::string& rt, uint16_t formVersion, bool localized, const std::vector<SubView>& subs, const PatternCatalog& cat,
+                    const std::string& changedSig, Bytes* out) {
+    out->clear();
+    const size_t d = First(subs, "DNAM");
+    const Pattern* dp = cat.Find(rt, "DNAM");
+    if (d == SIZE_MAX || !dp) return false;
+    RecordContext rc(rt, formVersion, localized);
+    std::vector<TraceLeaf> leaves;
+    std::map<std::string, uint64_t> entries;
+    for (size_t i = 0; i < subs.size(); ++i) {
+        const std::string fs = SigText(subs[i].sig);
+        const DecodeContext& ctx = rc.Next(fs, subs[i].data, subs[i].size);
+        const Pattern* p = cat.Find(rt, fs);
+        if (!p) continue;
+        try {
+            if (i == d) {
+                TraceSubrecord(*p, subs[i].data, subs[i].size, ctx, &leaves);
+            } else if (fs == changedSig) {
+                Value v = DecodeSubrecord(*p, subs[i].data, subs[i].size, ctx);
+                if (v.kind() == Value::Kind::List) entries[fs] += v.Items().size();
+            }
+        } catch (const std::exception&) {
+            return false;
+        }
+    }
+    Bytes dnam(subs[d].data, subs[d].data + subs[d].size);
+    bool any = false;
+    auto put = [&](const std::string& leaf, const std::string& sig) {
+        if (sig != changedSig) return;
+        for (const TraceLeaf& l : leaves) {
+            if (l.path != leaf || l.size != 4 || l.offset + 4 > dnam.size()) continue;
+            const uint32_t n = static_cast<uint32_t>(entries.count(sig) ? entries[sig] : 0);
+            for (int k = 0; k < 4; ++k) dnam[l.offset + static_cast<size_t>(k)] = static_cast<uint8_t>(n >> (8 * k));
+            any = true;
+        }
+    };
+    for (size_t k = 0; k < sizeof(kImadPairs) / sizeof(kImadPairs[0]); ++k) {
+        put(std::string(kImadPairs[k]) + "_mult_count", std::string(1, static_cast<char>(k)) + "IAD");
+        put(std::string(kImadPairs[k]) + "_add_count", std::string(1, static_cast<char>('@' + k)) + "IAD");
+    }
+    for (const ImadArray& a : kImadNamed) put(a.count, a.sig);
+    if (any && dnam != Bytes(subs[d].data, subs[d].data + subs[d].size)) *out = std::move(dnam);
+    return any;
+}
+
+const char* DerivedLeafOf(const std::string& rt, const std::string& sig, const std::string& path) {
+    for (const DerivedLeaf& d : kDerivedLeaves)
+        if (CountAppliesTo(d.rt, rt) && sig == d.sig && path == d.path) return d.list;
+    if (rt == "IMAD" && sig == "DNAM") {
+        for (const char* p : kImadPairs)
+            if (path == std::string(p) + "_mult_count" || path == std::string(p) + "_add_count") return "its key array (the IAD subrecords)";
+        for (const ImadArray& a : kImadNamed)
+            if (path == a.count) return "its key array";
+    }
+    return nullptr;
+}
+
+std::vector<CountMismatch> CountMismatches(const std::string& rt, uint16_t formVersion, bool localized, const std::vector<SubView>& subs,
+                                           const PatternCatalog& cat) {
+    std::vector<CountMismatch> out;
+    ListCounts(rt, subs, &out);
+    ConditionCounts(rt, subs, &out);
+    DerivedCounts(rt, formVersion, localized, subs, cat, &out);
+    InSubrecordCounts(rt, formVersion, localized, subs, cat, &out);
+    return out;
+}
+
+std::vector<CountMismatch> NewCountMismatches(const std::vector<CountMismatch>& now, const std::vector<CountMismatch>* before) {
+    std::set<std::string> was;
+    if (before)
+        for (const CountMismatch& m : *before) was.insert(m.key);
+    std::vector<CountMismatch> out;
+    for (const CountMismatch& m : now)
+        if (!was.count(m.key)) out.push_back(m);
+    return out;
+}
+
+FileCounts FileCountsOf(const Node& root) {
+    FileCounts fc;
+    std::function<uint32_t(const Node&, bool)> walk = [&](const Node& n, bool interior) -> uint32_t {
+        uint32_t count = 0;
+        for (const auto& c : n.children) {
+            ++count;
+            if (c->isGroup) {
+                count += walk(*c, interior || c->groupType() == 2 || c->groupType() == 3);
+            } else if (interior && Is(c->sig(), "CELL")) {
+                ++fc.interiorCells;
+            }
+        }
+        return count;
+    };
+    fc.records = walk(root, false);
+    if (fc.records) --fc.records;  // TES4
+    if (root.children.empty() || root.children.front()->isGroup) return fc;
+    Bytes scratch;
+    const uint8_t* body;
+    size_t size;
+    if (!Document::PlainBody(*root.children.front(), &scratch, &body, &size)) return fc;
+    for (const SubView& s : ParseBody(body, size).subs) {
+        if (Is(s.sig, "HEDR") && s.size >= 8 && !fc.hasHedr) {
+            fc.hasHedr = true;
+            fc.hedr = static_cast<uint32_t>(LE(s.data + 4, 4));
+        } else if (Is(s.sig, "INCC") && s.size >= 4 && !fc.hasIncc) {
+            fc.hasIncc = true;
+            fc.incc = static_cast<uint32_t>(LE(s.data, 4));
+        }
+    }
+    return fc;
+}
+
+std::vector<CountMismatch> FileCountMismatches(const FileCounts& now, const FileCounts& before) {
+    std::vector<CountMismatch> out;
+    if (now.hasHedr && before.hasHedr && before.hedr == before.records && now.hedr != now.records) {
+        Add(&out, "HEDR.num_records", Num(now.hedr), Num(now.records), "HEDR.num_records is " + Num(now.hedr) + ", the plugin holds " + Num(now.records) + " records and groups");
+    }
+    if (now.hasIncc && before.hasIncc && before.incc == before.interiorCells && now.incc != now.interiorCells) {
+        Add(&out, "INCC.interior_cell_count", Num(now.incc), Num(now.interiorCells), "INCC is " + Num(now.incc) + ", the plugin holds " + Num(now.interiorCells) + " interior cells");
+    }
+    return out;
+}
+
+}  // namespace skqe::edit

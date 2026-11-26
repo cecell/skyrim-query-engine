@@ -31,6 +31,7 @@
 #include "bashed_patch.h"
 #include "patch_decisions.h"
 #include "profile.h"
+#include "edit/counts.h"
 #include "edit/check.h"
 #include "edit/cycles.h"
 #include "edit/eslify.h"
