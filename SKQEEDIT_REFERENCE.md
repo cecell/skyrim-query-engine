@@ -211,7 +211,7 @@ for each door link, clockwise triangles listed (`clockwise_triangles`; the Creat
 whose second part changes: 1 and 2 trade places, cleared when the low nibble is 0 or 1), leaving slot 2 and the other bits; the slots then no longer sit on
 their edges, which is why the default only lists them and warns),
 and its disconnected parts counted (triangles joined by a shared pair of vertex indices; a navmesh with several is reported, with what the
-Creation Kit would make of each; skqeedit never splits them, and refuses to write a navmesh whose parts the Creation Kit would split: section "Disconnected parts" below); (6) the `NAVI` entries (`NVMI`) of C's navmeshes and of those that lost or gained a portal are rebuilt, with
+Creation Kit would make of each; skqeedit never splits them and ignores them in the ops (no refusal, no warning): section "Disconnected parts" below); (6) the `NAVI` entries (`NVMI`) of C's navmeshes and of those that lost or gained a portal are rebuilt, with
 the island bounds of C and its neighbours (**for a cell whose navmeshes overlap the bounds are the box only, and only for the navmeshes the
 caller names** (`drop-navmesh` names the dropped one; see there): the other entries keep the bounds they had or have none, and a warning
 names each entry when the cell holds a navmesh with no entry or one that changed, `navi.bounds_not_recomputed`); `NVPP` is copied from the last `NAVI` (the paths through a navmesh the run deletes, `empty-navmeshes delete`, are re-routed: section "Road paths (NVPP)"), and no `NVSI`
@@ -253,7 +253,7 @@ vertices as original indices in the order the Creation Kit gives them, and `new_
 that depends on the base masters it loads, + 1 for each further one)); `empty_navmeshes`; `one_way_links_cleaned` (portals into C with none back, and a link from a navmesh of C to another navmesh that has no link back: an interior cell's ledge link, whatever its type); `markers_on_no_navmesh`;
 `doors_without_partner`; `link_order_only_kept_as_was`; and `navi` (the entries written, the cells whose bounds were
 rebuilt, where `NVPP` came from). Refusals: `needs_data`, `not_found` (no such cell), `bad_op` (a persistent cell, a bad
-argument), `not_decodable` (a navmesh of C does not read), `split_tjunction`, `empty_navmesh`, `clean_disconnected_parts` (a navmesh the run writes has disconnected parts the Creation Kit would split).
+argument), `not_decodable` (a navmesh of C does not read), `split_tjunction`, `empty_navmesh`.
 
 `add-sub` and `remove-sub` of a whole `NAVM` `NVNM` are refused (`navmesh_geometry`) unless `force`: the geometry is changed
 with `move-vertex`, `move-edge`, `snap-edge-to-cell-border` or `set NVNM` (guarded), and a navmesh is removed with
@@ -463,17 +463,12 @@ not the groups between them.
 
 **Disconnected parts: skqeedit never splits them.** A group of triangles of one navmesh that shares no edge (no two vertex indices) with the rest is a disconnected
 part. When the Creation Kit saves a navmesh with several, and every edge of the navmesh is consistent, it splits them into separate navmeshes with new FormIDs.
-skqeedit does not do that split (there is no `split-disconnected-parts` op and no option for it in `finalize-navmesh`). A run that writes such a navmesh (one it
-changes, or one the plugin already holds) is refused with `clean_disconnected_parts`, the plugin untouched: "navmesh X has N disconnected parts whose edges are
-all consistent; the Creation Kit would split it into separate navmeshes with new FormIDs on its next save; skqeedit does not do that split." This covers
-`finalize-navmesh` and the ops that finalize a cell (`drop-navmesh`, `undelete-navmesh`, `delete-navmesh`). **The navmesh being dropped is exempt** (DECISION for the user to confirm): `drop-navmesh` (and `undelete-navmesh`, which drops) moves it to the bottom of the world
-to neutralise it, and a split by the Creation Kit would only make more navmeshes down there, so the drop is not refused for it. It is reported
-(`dropped_navmesh_has_clean_disconnected_parts`: navmesh and `disconnected_parts` count, at the top of the op's report and in the cell's `finalize` report) and warned about: the Creation Kit
-would split it into separate navmeshes with new FormIDs, all at the bottom of the world, at its next save of the plugin. Every other navmesh the run writes (a changed neighbour whose
-portals into the dropped navmesh were stripped, say) still refuses. A navmesh with an inconsistent edge (`ck_would_split`
-false, `blocking_counts` and `blocking_edges` with kind, rule, triangle and edge) is not split by the Creation Kit either, and is written as it is, with a warning.
-The check rule C-NAVM-055 reports the clean multi-part navmeshes (`check`, `navmesh-report`, `navmesh-world`). The `disconnected_parts` report of finalize stays
-as analysis: `pieces`, `ck_would_split`, and what the Creation Kit would make of each part (`stays`, `new_navmeshes` with their triangles and vertices as original
+skqeedit does not do that split (there is no `split-disconnected-parts` op and no option for it in `finalize-navmesh`), and it **ignores multi-part navmeshes in
+the ops, clean and dirty alike** (user decision: they exist in the wild with no known side effects, and the split happens only if someone later re-saves in the Creation Kit, so it is not a clear
+and present danger): `finalize-navmesh`, `drop-navmesh`, `undelete-navmesh` and `delete-navmesh` write every navmesh they write as it is, with no refusal and no warning about
+disconnected parts, for the navmesh being dropped and for every neighbour alike. (The earlier `clean_disconnected_parts` refusal and the multi-part warnings are gone.)
+The check rule C-NAVM-055 reports the clean multi-part navmeshes as information only (severity info; `check`, `navmesh-report`, `navmesh-world`). The `disconnected_parts` report of finalize stays
+as data (kept, since it costs nothing and says what the Creation Kit would do): `pieces`, `ck_would_split`, and what the Creation Kit would make of each part (`stays`, `new_navmeshes` with their triangles and vertices as original
 indices and the Creation Kit's FormID rule, the plugin's next object id + 0x5100). Not observed (`disconnected_parts_unverified`): which of two coincident
 single-triangle parts gets the lower FormID (one case numbers them the other way round from the rule here).
 
@@ -585,7 +580,7 @@ entry. Every link test compares vertex indices, never positions.
 | C-NAVM-052 | warning | the same for a navmesh with no edge links (or no geometry) on a path of two or more steps (a marker's own one-step path is not judged) (`check` and `navmesh-report`: the winning `NAVI` record among the plugin checked and its masters, not the runtime merge of the `NAVI` records of every plugin the game loads; `navmesh-world`: the last path list of the whole list given, judged against that list's winning navmeshes) |
 | C-NAVM-053 | error | the same for a reference to nothing: the null reference, a FormID no record of the load order has, or a record that is not a navmesh (and a path list that does not read) (`check` and `navmesh-report`: the winning `NAVI` record among the plugin checked and its masters, not the runtime merge of the `NAVI` records of every plugin the game loads; `navmesh-world`: the last path list of the whole list given, judged against that list's winning navmeshes) |
 | C-NAVM-054 | warning | two consecutive steps of a path, both usable, where no edge link of the first navmesh leads to the second (one finding per pair; `repair-nvpp` re-routes it) (`check` and `navmesh-report`: the winning `NAVI` record among the plugin checked and its masters, not the runtime merge of the `NAVI` records of every plugin the game loads; `navmesh-world`: the last path list of the whole list given, judged against that list's winning navmeshes) |
-| C-NAVM-055 | warning | a navmesh with several disconnected parts and every edge consistent: the Creation Kit would split it into separate navmeshes with new FormIDs on its next save, and skqeedit's navmesh ops refuse to write it (`check`, `navmesh-report`, `navmesh-world`; one finding per navmesh; a navmesh with an inconsistent edge is not reported: the Creation Kit does not split it) |
+| C-NAVM-055 | info | a navmesh with several disconnected parts and every edge consistent: the Creation Kit would split it into separate navmeshes with new FormIDs if someone re-saves it there; information only, the navmesh ops write it like any other (`check`, `navmesh-report`, `navmesh-world`; one finding per navmesh; a navmesh with an inconsistent edge is not reported: the Creation Kit does not split it) |
 
 Open edges are also compared between the navmeshes of one cell (042 to 044, `tri` the first navmesh's triangle). The cell the game
 files an unparented navmesh under (its scratch cell, `Skyrim.esm:000025`) is not paired. A navmesh with no parent cell in the plugin,

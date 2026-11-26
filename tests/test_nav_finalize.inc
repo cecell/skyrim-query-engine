@@ -802,7 +802,7 @@ void TestFinParts() {
     CHECK(isl && isl->Items().size() == 1 && isl->Items()[0].Find("pieces") && Num(isl->Items()[0].Find("pieces")) == 2);
     bool warned = false;
     for (const auto& w : run.r.warnings) warned = warned || w.find("more than one disconnected part") != std::string::npos;
-    CHECK(warned);
+    CHECK(!warned);  // multi-part navmeshes are ignored by the ops: data in the report, no warning
     // The report says what the Creation Kit makes of the second piece: a new navmesh with its triangles (original indices, in order)
     // and the vertices they use in order of first use; the first piece (the one with triangle 0) stays.
     const Value& i0 = isl->Items()[0];
@@ -2088,16 +2088,18 @@ std::vector<BbResult> RunBbItem(CkRunner& runner, const wchar_t* item, bool plai
         const std::string nm = v.name;
         CkCase c = {nm.c_str(), cell.c_str()};
         const std::filesystem::path in = dir / L"inputs" / std::filesystem::u8path(v.name + ".esp");
-        // A save-rules run in which the Creation Kit split disconnected parts off: skqeedit does not split; the run is refused (clean_disconnected_parts), the plugin untouched.
-        // (The analysis of what the Creation Kit made of them is compared by TestFinBlackboxParts.)
+        // A save-rules run in which the Creation Kit split disconnected parts off: skqeedit does not split and ignores multi-part navmeshes: the run succeeds, with no
+        // refusal and no multi-part warning. (The analysis of what the Creation Kit made of them is compared by TestFinBlackboxParts.)
         if (!r.t.skipKey.empty()) {
             const Bytes input = ReadBytes(in);
             Fixture f(input, (v.name + ".esp").c_str());
             f.ed->SetDataFolder(kFinGameData);
             OpResult o = f.ed->Apply(Op((std::string("{\"op\":\"finalize-navmesh\",\"cell\":\"") + v.cell + "\"" + opExtra + "}").c_str()));
             r.ran = true;
-            r.match = !o.ok && o.code == "clean_disconnected_parts" && Same(f.Out(), input);
-            if (!r.match) r.diff = o.ok ? std::string("not refused: the Creation Kit split a navmesh here") : o.code + ": " + o.message;
+            bool warned = false;
+            for (const auto& w : o.warnings) warned = warned || w.find("disconnected part") != std::string::npos;
+            r.match = o.ok && !warned;
+            if (!r.match) r.diff = o.ok ? std::string("a multi-part warning was given") : o.code + ": " + o.message;
             res.push_back(r);
             continue;
         }

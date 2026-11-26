@@ -479,12 +479,12 @@ void NavWorld::CheckNavs(size_t idx, const Options& opt, std::vector<Finding>* o
                 out->push_back(std::move(f));
             }
         }
-        // Disconnected parts the Creation Kit would split at its next save (every edge consistent): the navmesh ops refuse to write such a navmesh.
+        // Disconnected parts the Creation Kit would split at its next save (every edge consistent): information only (the navmesh ops write such a navmesh like any other).
         if (opt.Want("C-NAVM-055") && nav->tris.size() >= 2) {
             const std::vector<std::vector<uint32_t>> parts = navfin::DisconnectedParts(*nav);
             if (parts.size() >= 2 && navfin::CheckSplitGate(*nav).wouldSplit) {
                 Finding f = fin("C-NAVM-055");
-                f.what = "this navmesh has " + std::to_string(parts.size()) + " disconnected parts whose edges are all consistent: the Creation Kit would split it into separate navmeshes with new FormIDs on its next save (skqeedit does not split; its navmesh ops refuse to write it)";
+                f.what = "this navmesh has " + std::to_string(parts.size()) + " disconnected parts whose edges are all consistent: the Creation Kit would split it into separate navmeshes with new FormIDs on its next save (information only: skqeedit does not split, and its navmesh ops write it like any other)";
                 out->push_back(std::move(f));
             }
         }

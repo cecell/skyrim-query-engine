@@ -242,6 +242,7 @@ struct SkyOpts {
     bool portalDoor = false;      // the door base is a walk-into (portal-type) door: the Automatic Door flag and an AutoLoadMarker model
     bool noLand = false;          // with markerFix: no LAND record in C, so no step has ground (every step of the marker search ends no_land)
     bool noLiveNav = false;       // with markerFix: no navmesh 000803 east of the marker (the land is there, but no live navmesh in the search's range)
+    bool dirtyParts = false;      // with cleanParts: the navmesh 000804 has an inconsistent edge instead (the Creation Kit would not split it)
     bool cleanParts = false;      // a navmesh 000804 in C of two disconnected parts, every edge consistent, with a stale portal into E (so finalize changes it)
 };
 
@@ -275,12 +276,13 @@ Bytes ObndBytes(int x1, int y1, int z1, int x2, int y2, int z2) {
 
 // Two quads that share nothing (two disconnected parts, every edge consistent), in cell C away from the other navmeshes, and a portal of the first into E's
 // navmesh 000801 that nothing answers: the finalize of the cell strips it, so the navmesh is one the run writes.
-Mesh PartsMesh() {
+Mesh PartsMesh(bool dirty = false) {
     Mesh m = CMesh();
     m.verts = {{100, 100, 0}, {1000, 100, 0}, {1000, 1000, 0}, {100, 1000, 0}, {1500, 100, 0}, {2500, 100, 0}, {2500, 1000, 0}, {1500, 1000, 0}};
     m.tris = {{{0, 1, 2}, {0, 0xFFFF, 1}, 0}, {{0, 2, 3}, {0, 0xFFFF, 0xFFFF}, 0}, {{4, 5, 6}, {0xFFFF, 0xFFFF, 3}, 0}, {{4, 6, 7}, {2, 0xFFFF, 0xFFFF}, 0}};
     m.links = {{0, 0x801, 0}};
     m.tris[0].word |= 1;
+    if (dirty) m.tris[1].n[0] = 0xFFFF;  // an inconsistent edge: triangle 0 names triangle 1 across an edge that triangle 1 does not name back
     m.doors.clear();
     Regrid(m);
     return m;
@@ -299,7 +301,7 @@ void WriteSky(NopsWorld& w, const SkyOpts& o = {}) {
         if (!o.noLiveNav) cc.navs.push_back({0x803, east});
         if (!o.noLand) cc.refs = LandRec(0x150);
     }
-    if (o.cleanParts) cc.navs.push_back({0x804, PartsMesh()});
+    if (o.cleanParts) cc.navs.push_back({0x804, PartsMesh(o.dirtyParts)});
     CellDef ce{0x101, 1, 0, {{0x801, e}}, {}, {}};
     if (!o.noDoors) ce.refs = DoorAt(0x504, 0x505, 5200, 1500, 0, 4500, 1500, 0);
     cells.push_back(cc);
@@ -324,7 +326,7 @@ void WriteSky(NopsWorld& w, const SkyOpts& o = {}) {
     std::vector<Bytes> nvmi{Nvmi({0x800}, c), Nvmi({0x801}, e)};
     if (o.replacement) nvmi.push_back(Nvmi({0x802}, g));
     if (o.markerFix && !o.noLiveNav) nvmi.push_back(Nvmi({0x803}, east));
-    if (o.cleanParts) nvmi.push_back(Nvmi({0x804}, PartsMesh()));
+    if (o.cleanParts) nvmi.push_back(Nvmi({0x804}, PartsMesh(o.dirtyParts)));
     Bytes doorBody = Sub("EDID", Str("TestDoor"));
     if (o.markerFix) doorBody = Join({doorBody, Sub("OBND", ObndBytes(-5, -50, 0, 5, 50, 200))});
     if (o.portalDoor) doorBody = Join({doorBody, Sub("MODL", Str("AutoLoadMarker01.nif")), Sub("FNAM", Bytes{2})});
@@ -1241,24 +1243,32 @@ void TestNavOpsBoxOnlyOnlyWhenTaken() {
     CHECK(navi && navi->Find("island_box_only") && navi->Find("island_box_only")->Items().empty());
 }
 
-// A cell holding a navmesh of two disconnected parts with every edge consistent (the Creation Kit would split it into separate navmeshes with new FormIDs on its next
-// save) that the finalize of the drop would write: the op is refused with the plain explanation, and the plugin is not touched. skqeedit does not split.
-void TestNavOpsRefusesCleanParts() {
-    NopsWorld w(L"skqeedit_nops_cp");
-    SkyOpts so;
-    so.cleanParts = true;
-    WriteSky(w, so);
-    w.LoadOrder({});
-    NopRun run(w, kDrop);
-    CHECK(!run.r.ok && run.r.code == "clean_disconnected_parts");
-    CHECK(run.r.message.find("navmesh Skyrim.esm:000804 has 2 disconnected parts whose edges are all consistent; the Creation Kit would split it into separate navmeshes with new FormIDs on its next save; skqeedit does not do that split.") != std::string::npos);
-    // The refusal writes nothing: the empty patch comes back byte for byte.
-    CHECK(Same(run.Out(), EmptyPatch()));
-    // Patch no (the plugin itself is the document, here Update.esm with an override of C's navmesh): the same refusal, the document untouched.
-    {
-        NopsWorld w2(L"skqeedit_nops_cp2");
+// A cell holding a navmesh of two disconnected parts (every edge consistent, or with an inconsistent edge) that the finalize of the drop would write: multi-part navmeshes
+// are ignored by the ops (user decision), so the drop succeeds with no refusal and no multi-part warning, the neighbour 000804 written as it is. skqeedit does not split.
+void TestNavOpsIgnoresMultiPart() {
+    for (int dirty = 0; dirty < 2; ++dirty) {
+        const std::wstring tag = dirty ? L"d" : L"c";
+        NopsWorld w((L"skqeedit_nops_cp" + tag).c_str());
+        SkyOpts so;
+        so.cleanParts = true;
+        so.dirtyParts = dirty != 0;
+        WriteSky(w, so);
+        w.LoadOrder({});
+        NopRun run(w, kDrop);
+        CHECK(run.r.ok);
+        if (!run.r.ok) {
+            printf("  %s: %s\n", run.r.code.c_str(), run.r.message.c_str());
+            continue;
+        }
+        CHECK(!Warned(run.r, "disconnected part") && run.Get("dropped_navmesh_has_clean_disconnected_parts") == nullptr);
+        // The changed neighbour is in the patch, both parts together, not split.
+        PNav n4 = ReadNav(run.Out(), 0x804);
+        CHECK(n4.found && n4.t.size() == 4);
+        // Patch no (the plugin itself is the document, here Update.esm with an override of C's navmesh): the same.
+        NopsWorld w2((L"skqeedit_nops_cp2" + tag).c_str());
         SkyOpts so2;
         so2.cleanParts = true;
+        so2.dirtyParts = dirty != 0;
         WriteSky(w2, so2);
         WriteOverride(w2, L"Update.esm", 1, {"Skyrim.esm"}, {{0x100, 0, 0, {{0x800, Flat(7)}}, {}, {}}});
         w2.LoadOrder({});
@@ -1268,14 +1278,13 @@ void TestNavOpsRefusesCleanParts() {
             upd.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
         }
         NopRun no(w2, R"({"op":"drop-navmesh","navmesh":"Skyrim.esm:000800","patch":"no"})", upd, "Update.esm");
-        CHECK(!no.r.ok && no.r.code == "clean_disconnected_parts");
-        CHECK(Same(no.Out(), upd));
-    }
-    // undelete-navmesh goes through the same finalize: Update.esm deletes C's navmesh, the undelete (a drop of it) writes 000804 (its stale portal), refused, untouched.
-    {
-        NopsWorld w3(L"skqeedit_nops_cp3");
+        CHECK(no.r.ok && !Warned(no.r, "disconnected part"));
+        if (!no.r.ok) printf("  %s: %s\n", no.r.code.c_str(), no.r.message.c_str());
+        // undelete-navmesh goes through the same finalize: Update.esm deletes C's navmesh, the undelete (a drop of it) writes 000804 (its stale portal).
+        NopsWorld w3((L"skqeedit_nops_cp3" + tag).c_str());
         SkyOpts so3;
         so3.cleanParts = true;
+        so3.dirtyParts = dirty != 0;
         WriteSky(w3, so3);
         {
             Bytes cell = Join({Sub("EDID", Str("Cell")), Sub("DATA", Bytes{0, 0}), Sub("XCLC", navfin_tests::Xclc(0, 0))});
@@ -1286,48 +1295,34 @@ void TestNavOpsRefusesCleanParts() {
         }
         w3.LoadOrder({});
         NopRun un(w3, R"({"op":"undelete-navmesh","navmesh":"Skyrim.esm:000800","patch":"yes"})");
-        CHECK(!un.r.ok && un.r.code == "clean_disconnected_parts");
-        CHECK(Same(un.Out(), EmptyPatch()));
-    }
-}
-
-// The navmesh a drop moves to the bottom of the world is exempt from that refusal: its parts all go down with it, and a split would only make more navmeshes there. The drop of
-// the clean multi-part navmesh 000804 itself succeeds, with a warning and the report field; the plugin does hold it at z -29999.
-void TestNavOpsDropsCleanPartsNavmesh() {
-    NopsWorld w(L"skqeedit_nops_cp4");
-    SkyOpts so;
-    so.cleanParts = true;
-    WriteSky(w, so);
-    w.LoadOrder({});
-    NopRun run(w, R"({"op":"drop-navmesh","navmesh":"Skyrim.esm:000804","patch":"yes","door-markers":"report"})");
-    CHECK(run.r.ok);
-    if (!run.r.ok) {
-        printf("  %s: %s\n", run.r.code.c_str(), run.r.message.c_str());
-        return;
-    }
-    const Value* dc = run.Get("dropped_navmesh_has_clean_disconnected_parts");
-    CHECK(dc && dc->Items().size() == 1);
-    if (dc && dc->Items().size() == 1) {
-        CHECK(dc->Items()[0].Find("navmesh") && dc->Items()[0].Find("navmesh")->AsString() == "Skyrim.esm:000804");
-        CHECK(dc->Items()[0].Find("disconnected_parts") && dc->Items()[0].Find("disconnected_parts")->AsInt() == 2);
-    }
-    CHECK(Warned(run.r, "the dropped navmesh Skyrim.esm:000804 has 2 disconnected parts", "split it into separate navmeshes"));
-    // The multi-part note says it is the dropped navmesh, not an inconsistent edge.
-    CHECK(Warned(run.r, "the dropped navmesh (see dropped_navmesh_has_clean_disconnected_parts)") && !Warned(run.r, "an inconsistent edge"));
-    PNav f = ReadNav(run.Out(), 0x804);
-    CHECK(f.found && MinZ(f) <= -29000.0f);
-    // The same drop with patch no (Update.esm holds an override of the navmesh and is the document): the same exemption.
-    {
-        WriteOverride(w, L"Update.esm", 1, {"Skyrim.esm"}, {{0x100, 0, 0, {{0x804, PartsMesh()}}, {}, {}}});
-        Bytes upd;
-        {
-            std::ifstream in(w.dir / L"Update.esm", std::ios::binary);
-            upd.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+        CHECK(un.r.ok && !Warned(un.r, "disconnected part"));
+        if (!un.r.ok) printf("  %s: %s\n", un.r.code.c_str(), un.r.message.c_str());
+        // The dropped navmesh itself, multi-part: ignored the same way (it goes to the bottom of the world with all its parts).
+        NopsWorld w4((L"skqeedit_nops_cp4" + tag).c_str());
+        SkyOpts so4;
+        so4.cleanParts = true;
+        so4.dirtyParts = dirty != 0;
+        WriteSky(w4, so4);
+        w4.LoadOrder({});
+        NopRun dr(w4, R"({"op":"drop-navmesh","navmesh":"Skyrim.esm:000804","patch":"yes","door-markers":"report"})");
+        CHECK(dr.r.ok);
+        if (!dr.r.ok) {
+            printf("  %s: %s\n", dr.r.code.c_str(), dr.r.message.c_str());
+            continue;
         }
-        NopRun no(w, R"({"op":"drop-navmesh","navmesh":"Skyrim.esm:000804","patch":"no","door-markers":"report"})", upd, "Update.esm");
-        CHECK(no.r.ok);
-        if (!no.r.ok) printf("  %s: %s\n", no.r.code.c_str(), no.r.message.c_str());
-        else CHECK(no.Get("dropped_navmesh_has_clean_disconnected_parts") != nullptr);
+        CHECK(!Warned(dr.r, "disconnected part") && dr.Get("dropped_navmesh_has_clean_disconnected_parts") == nullptr);
+        PNav f = ReadNav(dr.Out(), 0x804);
+        CHECK(f.found && MinZ(f) <= -29000.0f);
+        // The same drop with patch no (Update.esm holds an override of the navmesh and is the document).
+        WriteOverride(w4, L"Update.esm", 1, {"Skyrim.esm"}, {{0x100, 0, 0, {{0x804, PartsMesh(dirty != 0)}}, {}, {}}});
+        Bytes upd4;
+        {
+            std::ifstream in(w4.dir / L"Update.esm", std::ios::binary);
+            upd4.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+        }
+        NopRun no4(w4, R"({"op":"drop-navmesh","navmesh":"Skyrim.esm:000804","patch":"no","door-markers":"report"})", upd4, "Update.esm");
+        CHECK(no4.r.ok && !Warned(no4.r, "disconnected part"));
+        if (!no4.r.ok) printf("  %s: %s\n", no4.r.code.c_str(), no4.r.message.c_str());
     }
 }
 
@@ -2203,8 +2198,7 @@ void RunNavOpsTests() {
     TestNavOpsNoFloorInRange();
     TestNavOpsNoLiveNavmeshInRange();
     TestNavOpsBoxOnlyOnlyWhenTaken();
-    TestNavOpsRefusesCleanParts();
-    TestNavOpsDropsCleanPartsNavmesh();
+    TestNavOpsIgnoresMultiPart();
     TestNavOpsStaleXndp();
     TestNavOpsCellWinners();
     TestNavOpsWinningCopy();

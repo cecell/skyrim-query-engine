@@ -782,7 +782,7 @@ void TestPrimsMoveRecord() {
     }
 }
 
-// --- finalize-navmesh refuses a navmesh the Creation Kit would split ------------------------------------------------------------
+// --- finalize-navmesh ignores a multi-part navmesh ------------------------------------------------------------
 
 // Cell C (0, 0) holds the two quads of TwoQuads() as one navmesh 000800; cell E (1, 0) holds 000801 with a portal into triangle 0 and one into
 // triangle 2 of it.
@@ -807,8 +807,16 @@ struct SplitWorld {
 
 bool Said(const OpResult& r, const char* what) { return r.message.find(what) != std::string::npos; }
 
-void TestPrimsCleanPartsRefused() {
-    // Held by the plugin and clean (every edge consistent): refused with the plain explanation, the plugin untouched.
+bool WarnedParts(const OpResult& r) {
+    for (const auto& w : r.warnings)
+        if (w.find("disconnected part") != std::string::npos) return true;
+    return false;
+}
+
+// Multi-part navmeshes are ignored by the ops (user decision): clean or with an inconsistent edge, held by the plugin or changed by the run, the op succeeds with no
+// refusal and no multi-part warning; the parts stay in the report as data.
+void TestPrimsMultiPartIgnored() {
+    // Held by the plugin and clean (every edge consistent): written, no refusal, no warning.
     {
         Sky sky(L"skqeedit_split1");
         SplitWorld w;
@@ -817,25 +825,27 @@ void TestPrimsCleanPartsRefused() {
         Run own(sky, ("{\"op\":\"copy-as-override\",\"from\":\"" + from + "\",\"form\":\"Skyrim.esm:000800\"}").c_str());
         CHECK(own.r.ok);
         if (own.r.ok) {
-            const Bytes before = own.Out();
             OpResult r = own.f->ed->Apply(Op(R"({"op":"finalize-navmesh","cell":"Skyrim.esm:000100"})"));
-            CHECK(!r.ok && r.code == "clean_disconnected_parts");
-            CHECK(Said(r, "navmesh Skyrim.esm:000800 has 2 disconnected parts whose edges are all consistent; the Creation Kit would split it into separate navmeshes with new FormIDs on its next save; skqeedit does not do that split."));
-            CHECK(Same(own.Out(), before));
+            CHECK(r.ok && !WarnedParts(r));
+            if (!r.ok) printf("  %s: %s\n", r.code.c_str(), r.message.c_str());
             OpResult p = own.f->ed->Apply(Op(R"({"op":"finalize-navmesh","cell":"Skyrim.esm:000100","plan":true})"));
-            CHECK(!p.ok && p.code == "clean_disconnected_parts" && Same(own.Out(), before));
+            CHECK(p.ok && !WarnedParts(p));
         }
     }
-    // A navmesh the run changes (a stale portal is stripped) is written too: refused. The ops that finalize a cell refuse the same way.
+    // A clean navmesh the run changes (a stale portal is stripped) is written too, without a refusal or warning.
     {
         Sky sky(L"skqeedit_split2");
         SplitWorld w;
         w.StalePortal();
         w.Build(sky);
         Run run(sky, R"({"op":"finalize-navmesh","cell":"Skyrim.esm:000100"})");
-        CHECK(!run.r.ok && run.r.code == "clean_disconnected_parts" && Said(run.r, "has 2 disconnected parts") && Same(run.Out(), run.in));
+        CHECK(run.r.ok && !WarnedParts(run.r));
+        if (run.r.ok) {
+            const PNav c = ReadNav(run.Out(), 0x00000800);
+            CHECK(c.found && c.t.size() == 4 && !HasRec(run.Out(), 0x01000900));
+        }
     }
-    // Not written by the run (unchanged, not in the plugin): nothing to refuse; the parts are only reported.
+    // Not written by the run (unchanged, not in the plugin): the parts are only reported.
     {
         Sky sky(L"skqeedit_split3");
         SplitWorld w;
@@ -848,7 +858,7 @@ void TestPrimsCleanPartsRefused() {
         const Value* dp = rep.Find("finalize") ? rep.Find("finalize")->Find("disconnected_parts") : nullptr;
         CHECK(dp && dp->Items().size() == 1 && dp->Items()[0].Find("ck_would_split")->AsBool());
     }
-    // One part: nothing to refuse.
+    // One part.
     {
         Sky sky(L"skqeedit_split4");
         SplitWorld w;
@@ -858,7 +868,7 @@ void TestPrimsCleanPartsRefused() {
         Run run(sky, R"({"op":"finalize-navmesh","cell":"Skyrim.esm:000100"})");
         CHECK(run.r.ok);
     }
-    // An inconsistent edge stops the Creation Kit's split: the navmesh is written back as it is, said, not refused.
+    // An inconsistent edge stops the Creation Kit's split: the navmesh is written back as it is, with no refusal and no warning either.
     {
         Sky sky(L"skqeedit_split5");
         SplitWorld w;
@@ -870,9 +880,7 @@ void TestPrimsCleanPartsRefused() {
         if (run.r.ok) {
             const PNav c = ReadNav(run.Out(), 0x00000800);
             CHECK(c.found && c.t.size() == 4 && !HasRec(run.Out(), 0x01000900));
-            bool said = false;
-            for (const auto& wn : run.r.warnings) said = said || wn.find("inconsistent edge") != std::string::npos;
-            CHECK(said);
+            CHECK(!WarnedParts(run.r));
         }
     }
     // The options of the split are gone: the op and its arguments are unknown / ignored.
@@ -951,7 +959,7 @@ void RunNavPrimsTests() {
     TestPrimsAddNavmesh();
     TestPrimsNavi();
     TestPrimsMoveRecord();
-    TestPrimsCleanPartsRefused();
+    TestPrimsMultiPartIgnored();
     TestPrimsRebuildInputs();
 }
 

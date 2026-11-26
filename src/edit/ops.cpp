@@ -11812,7 +11812,7 @@ const char* OpHelp() {
       filter and touches count, a superset), the doors whose teleport marker lies in the cell get a door link on the
       triangle under it and an XNDP, a changed navmesh gets the save-time rules (its cover list, its grid, door XNDP;
       clockwise triangles are listed ("clockwise":"rewind" turns over the cases the Creation Kit's output shows),
-      disconnected parts (triangles joined by shared vertex pairs) are reported with what the Creation Kit would make of them; skqeedit never splits them: a navmesh it writes whose disconnected parts have every edge consistent (the Creation Kit would split it into separate navmeshes with new FormIDs on its next save) is refused (clean_disconnected_parts), the plugin untouched, and one with an inconsistent edge is written as it is; a navmesh with no triangles: the empty_navmesh question, "empty-navmeshes" ask by default, delete saves it as a deleted
+      disconnected parts (triangles joined by shared vertex pairs) are reported with what the Creation Kit would make of them; skqeedit never splits them and never refuses or warns about a multi-part navmesh: it is written as it is, clean or not (the data stays in the report); a navmesh with no triangles: the empty_navmesh question, "empty-navmeshes" ask by default, delete saves it as a deleted
       record and removes the links to it, as the Creation Kit does, keep leaves it; only an override the output plugin holds is
       deleted: one held by another plugin is left alone with a warning; one the output plugin made is not saved at all, as the Creation Kit
       does, and its info entry goes (in a neighbour cell only with delete; otherwise a warning)), and the navmesh info entries of the cell's and of the

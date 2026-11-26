@@ -1296,7 +1296,6 @@
             Value fv;
             std::string perr;
             if (ParseJson(finRep, &fv, &perr)) {
-                if (const Value* dc = fv.Find("dropped_navmesh_has_clean_disconnected_parts")) rep.Set("dropped_navmesh_has_clean_disconnected_parts", *dc);
                 rep.Set("finalize", std::move(fv));
             }
             // The plugin's own doors whose XNDP still names the dropped navmesh lose it, as in a patch.
@@ -1691,7 +1690,6 @@
                 std::string perr;
                 if (!ParseJson(finRep, &fv, &perr)) continue;
                 if (fi == 0) {
-                    if (const Value* dc = fv.Find("dropped_navmesh_has_clean_disconnected_parts")) rep.Set("dropped_navmesh_has_clean_disconnected_parts", *dc);
                     rep.Set("finalize", std::move(fv));
                 }
                 else fvList.Items().push_back(std::move(fv));

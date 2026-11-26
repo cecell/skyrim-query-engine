@@ -569,6 +569,23 @@ void TestScanCleanParts() {
     CHECK(Rule(parts(false, false), "C-NAVM-055") == 1);
     CHECK(Rule(parts(true, false), "C-NAVM-055") == 0);   // an inconsistent edge: the Creation Kit does not split it
     CHECK(Rule(parts(false, true), "C-NAVM-055") == 0);   // one disconnected part
+    // The rule is information only (severity info), never a warning or an error.
+    {
+        const CheckReport rep = validation_tests::Validate(parts(false, false), {"C-NAVM-055"}, "Skyrim.esm");
+        size_t n = 0;
+        for (const auto& f : rep.findings)
+            if (f.code == "C-NAVM-055") {
+                ++n;
+                CHECK(f.severity == "info");
+            }
+        CHECK(n == 1);
+        CheckOptions o;
+        o.validation.rules = &validation_tests::ShippedRules();
+        o.validation.lowest = 1;  // the default: warnings and errors only
+        o.validation.only = {"C-NAVM-055"};
+        const Bytes f = parts(false, false);
+        CHECK(CountCode(CheckBytes(f.data(), f.size(), "Skyrim.esm", g_data, o), "C-NAVM-055") == 0);
+    }
     Pair none;
     CHECK(Rule(none.File(), "C-NAVM-055") == 0);
 }
