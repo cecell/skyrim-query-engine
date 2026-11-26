@@ -189,11 +189,17 @@ void TestConditionUseGlobal() {
     r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000804","field":"CTDA[0].type_flags","value":0,"comp_value":2.5})"));
     CHECK(r.ok);
     CHECK(BytesOf(f.Out(), id, "CTDA") == Ctda(0, 0x40200000, 72, 0x01000803));
-    // force zeroes it (the value is lost, said in a warning).
+    // force does not zero it on the side: the zero is written knowingly, as the comp_value of the same op.
     Fixture h(in);
     r = h.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000804","field":"CTDA[0].type_flags","value":4,"force":true})"));
-    CHECK(r.ok && HasWarning(r, "zeroed"));
+    CHECK(!r.ok && r.code == "needs_value");
+    CHECK(Same(h.Out(), in));
+    r = h.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000804","field":"CTDA[0].type_flags","value":4,"comp_value":"","force":true})"));
+    CHECK(r.ok);
     CHECK(BytesOf(h.Out(), id, "CTDA") == Ctda(0x04, 0, 72, 0x01000803));
+    r = h.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000804","field":"CTDA[0].type_flags","value":0,"comp_value":0})"));
+    CHECK(r.ok);
+    CHECK(BytesOf(h.Out(), id, "CTDA") == Ctda(0, 0, 72, 0x01000803));
     // A zero value stays zero (0.0 and NULL are the same bytes) when the bit goes off.
     Fixture k(ConditionPlugin("INFO", Join({Sub("ENAM", Bytes(4, 0)), Sub("CTDA", Ctda(0x04, 0, 72, 0x01000803))})));
     r = k.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000804","field":"CTDA[0].type_flags","value":0})"));
@@ -735,7 +741,47 @@ void TestVmadCorpus() {
     CHECK(differ == 0);
 }
 
+// A condition's enum and integer members read their input as every other value does: labels in any case, numbers as
+// text, hex text; true / false is for a bool only.
+void TestConditionKeyKinds() {
+    const uint32_t id = 0x01000804;
+    Bytes in = ConditionPlugin("INFO", Join({Sub("ENAM", Bytes(4, 0)), Sub("CTDA", Ctda(0, kOne, 72, 0x01000803, 0, 2, 0x00000014))}));
+    const char* head = R"({"op":"set","form":"Test.esp:000804","field":"CTDA[0].)";
+    auto op = [&](const std::string& tail) { return Op((std::string(head) + tail).c_str()); };
+    Fixture f(in);
+    OpResult r = f.ed->Apply(op(R"(run_on","value":"Subject"})"));
+    CHECK(r.ok);
+    CHECK(BytesOf(f.Out(), id, "CTDA") == Ctda(0, kOne, 72, 0x01000803, 0, 0, 0));
+    r = f.ed->Apply(op(R"(run_on","value":"quest alias","param3":3})"));
+    CHECK(r.ok);
+    CHECK(BytesOf(f.Out(), id, "CTDA") == Ctda(0, kOne, 72, 0x01000803, 0, 5, 0, 3));
+    r = f.ed->Apply(op(R"(run_on","value":"Reference","reference":"Skyrim.esm:000014"})"));
+    CHECK(r.ok);
+    CHECK(BytesOf(f.Out(), id, "CTDA") == Ctda(0, kOne, 72, 0x01000803, 0, 2, 0x14));
+    // The number as text; a label that is none; true / false; a fraction.
+    r = f.ed->Apply(op(R"(run_on","value":"0"})"));
+    CHECK(r.ok && BytesOf(f.Out(), id, "CTDA") == Ctda(0, kOne, 72, 0x01000803, 0, 0, 0));
+    Bytes before = f.Out();
+    r = f.ed->Apply(op(R"(run_on","value":"Nobody"})"));
+    CHECK(!r.ok && r.code == "bad_value" && r.message.find("Subject") != std::string::npos);
+    r = f.ed->Apply(op(R"(run_on","value":true})"));
+    CHECK(!r.ok && r.code == "bad_value");
+    r = f.ed->Apply(op(R"(run_on","value":1.5})"));
+    CHECK(!r.ok && r.code == "bad_value");
+    r = f.ed->Apply(op(R"(type_flags","value":true})"));
+    CHECK(!r.ok && r.code == "bad_value");
+    r = f.ed->Apply(op(R"(type_flags","value":false})"));
+    CHECK(!r.ok && r.code == "bad_value");
+    CHECK(Same(f.Out(), before));
+    // type_flags as text, decimal and hex.
+    r = f.ed->Apply(op(R"(type_flags","value":"0x41"})"));
+    CHECK(r.ok && BytesOf(f.Out(), id, "CTDA")[0] == 0x41);
+    r = f.ed->Apply(op(R"(type_flags","value":"32"})"));
+    CHECK(r.ok && BytesOf(f.Out(), id, "CTDA")[0] == 0x20);
+}
+
 void RunVmadCtdaTests() {
+    TestConditionKeyKinds();
     TestConditionAppends();
     TestConditionCounts();
     TestConditionFormTypes();

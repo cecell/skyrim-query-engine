@@ -1083,6 +1083,18 @@ void TestNavSetTriangle() {
     Value nv = NvnmOf(f.Out());
     const Value* tris = nv.Find("triangles");
     CHECK(tris && tris->Items().size() == 4 && Num(tris->Items()[0].Find("v0")) == 3);
+    // A number as text, decimal or hex, is read as a JSON number is; text that is no number is not.
+    Fixture t(in);
+    r = t.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"NVNM.triangles[0].v0","value":"3"})"));
+    CHECK(r.ok);
+    CHECK(Num(NvnmOf(t.Out()).Find("triangles")->Items()[0].Find("v0")) == 3);
+    Fixture u(in);
+    r = u.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"NVNM.triangles[0].v0","value":"0x3"})"));
+    CHECK(r.ok);
+    CHECK(Num(NvnmOf(u.Out()).Find("triangles")->Items()[0].Find("v0")) == 3);
+    CHECK(Refused(in, R"({"op":"set","form":"Test.esp:000800","field":"NVNM.triangles[0].v0","value":"abc"})", "bad_value"));
+    CHECK(Refused(in, R"({"op":"set","form":"Test.esp:000800","field":"NVNM.triangles[0].v0","value":"0x10000"})", "bad_value"));
+    CHECK(Refused(in, R"({"op":"set","form":"Test.esp:000800","field":"NVNM.triangles[0].v0","value":true})", "bad_value"));
     // The other fields of a triangle are plain values still.
     r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"NVNM.triangles[1].n12","value":65535})"));
     CHECK(r.ok);

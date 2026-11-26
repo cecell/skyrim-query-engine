@@ -7160,6 +7160,7 @@ void TestSyncThenRebuild(const std::wstring& patterns) {
 #include "test_profile.inc"
 #include "test_ckregen.inc"
 #include "test_ckregen_regen.inc"
+#include "test_counts.inc"
 
 // --- regenerate-locations -------------------------------------------------------------------------------------------
 
@@ -7868,6 +7869,15 @@ int wmain(int argc, wchar_t** argv) {
         printf("%d passed, %d failed\n", g_passed, g_failed);
         return g_failed ? 1 : 0;
     }
+    if (_wgetenv(L"SKQE_ONLY_COUNTS")) {
+        // Run just the count and condition tests (a quick loop while working on them).
+        RunVmadCtdaTests();
+        RunCountTests();
+        navgeom_tests::RunNavGeometryTests();
+        RemoveTestTemp();
+        printf("%d passed, %d failed\n", g_passed, g_failed);
+        return g_failed ? 1 : 0;
+    }
     if (_wgetenv(L"SKQE_ONLY_NAVPRIMS")) {
         navprims_tests::RunNavPrimsTests();
         RemoveTestTemp();
@@ -8082,6 +8092,7 @@ int wmain(int argc, wchar_t** argv) {
     decisions_tests::RunDecisionTests();
     nif_tests::RunNifTests();
     RunCkRegenTests();
+    RunCountTests();
     RemoveTestTemp();
     printf("%d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;

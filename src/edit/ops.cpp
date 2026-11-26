@@ -3749,6 +3749,9 @@ struct Editor::Impl {
     // flag input is written as asked and shows as its own spelling.
     static bool ReadsBackAs(const Value& shown, const Value& input, const Value& asked) {
         if (input.IsString() && input.AsString().rfind("raw:", 0) == 0) return true;
+        // A number given as text ("0x5555", "12") is judged as the number it was read as: a value the catalogue then reads
+        // as another type (a union that picks its arm by the value) is not what was asked.
+        if (IsNum(shown) && IsNum(input) && asked.IsString()) return ReadsBackAs(shown, input, input);
         if (IsNum(shown) && IsNum(asked)) {
             double a = Num(shown), b = Num(asked);
             double tolerance = std::max(1e-5, std::abs(b) * 1e-5);
@@ -11917,7 +11920,9 @@ const char* OpHelp() {
       The plugin's NAVI cut to chosen info entries / removed; a record's place within its group (a cell takes its children).
 )" R"(  Conditions: set CTDA[n].type_flags changing the Use Global bit needs the
       new comparison value in the same op ("comp_value": a GLOB, or a number),
-      unless it is zero (force zeroes it); set CTDA[n].run_on clears the
+      unless it is zero (comp_value 0 writes a zero; force does not pass this);
+      set CTDA[n].run_on and type_flags read labels, numbers and text as every
+      enum and integer does (true / false are refused); set CTDA[n].run_on clears the
       reference when the new run on has none; Reference (2) needs "reference"
       (a placed reference); Quest Alias (5), Package Data (6) and Event Data
       (7) need their index as "param3" (parameter 3; the reference stays 0, as

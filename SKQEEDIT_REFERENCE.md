@@ -132,6 +132,18 @@ references are exempt.
   (here or in any master). A world whose PNAM has Use Land Data (the city worlds) shows its parent's land: the
   parent world's cell at the same grid counts. Asked after `cell_crossing`.
 
+## Conditions: `set` of `CTDA[n].type_flags` and `CTDA[n].run_on`
+
+Both read their input as their kind does (see Value kinds): `run_on` takes its labels in any case (`"Subject"`, `"quest alias"`), its number as a
+number or as text; `type_flags` takes a number as a number or as text (`"0x41"`); `true` / `false` are refused (`bad_value`).
+
+- Changing the Use Global bit (0x04) changes what the comparison value holds (a float, or a GLOB FormID). The new value must come in the same op as
+  `comp_value` (a GLOB when the bit goes on, a number when it goes off); `0` (or `""` for a global) writes a zero on purpose. Without it the op is
+  refused (`needs_value`), and `force` does not pass this: a comparison value is never zeroed or reinterpreted on the side.
+- `comp_value` without a change of the Use Global bit is `bad_op`: set `CTDA[n].comp_value` on its own.
+- Run on Reference needs `reference` in the op; Quest Alias, Package Data and Event Data need their index as `param3`. Leaving them clears
+  the reference (a warning) and puts parameter 3 back to -1.
+
 ## Navmesh geometry: `move-vertex`, `move-edge`, `snap-edge-to-cell-border`
 
 A NAVM's NVNM decodes with its vertices as `{x, y, z}` floats, cover triangles and grid cell entries as numbers.

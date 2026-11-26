@@ -79,7 +79,7 @@
 
     // set CTDA[n].type_flags / CTDA[n].run_on: values later bytes depend on. A change of the Use Global bit changes what
     // the comparison value holds (a float or a GLOB): the new one comes with it ("comp_value" in the op), a zero one
-    // stays zero, any other is refused (force: zeroed). A run on away from Reference clears the reference; to it, it
+    // stays zero, any other is refused (force does not pass it; comp_value 0 writes the zero). A run on away from Reference clears the reference; to it, it
     // needs "reference" in the op. To quest alias / package data / event data it needs the index as "param3"; away
     // from those, parameter 3 goes back to -1. Other type bits that change how the parameters read (0x02, 0x08) need
     // force, as before.
@@ -88,8 +88,23 @@
         if (b.subs[target].size < 32) return Fail("not_decodable", fieldText + ": the condition is shorter than 32 bytes; use raw");
         Bytes c(b.subs[target].data, b.subs[target].data + b.subs[target].size);
         const Bytes before = c;
-        int64_t n;
-        if (!val.ToInt(&n) || val.kind() == Value::Kind::Float) return Fail("bad_value", fieldText + ": expected a number");
+        int64_t n = 0;
+        {
+            // The input is read by its kind's one syntax, as every other value is (an enum takes its labels, an
+            // integer takes text, true / false is for a bool only).
+            auto trace = TraceSubs(rt, node.formVersion(), e.localized_, b.subs, cat);
+            const TraceLeaf* leaf = nullptr;
+            for (const TraceLeaf& l : trace[target].leaves)
+                if (l.path == key) leaf = &l;
+            if (!leaf || !leaf->pattern) return Fail("not_decodable", fieldText + ": the condition does not decode; use raw");
+            const LeafSpec spec = SpecFor(rt, b.subs, target, *leaf, path);
+            Value input;
+            std::string why;
+            if (!ParseLeafInput(spec, val, b.subs[target].data + leaf->offset, leaf->size, &input, &why)) {
+                return Fail("bad_value", fieldText + ": " + why);
+            }
+            if (!input.ToInt(&n)) return Fail("bad_value", fieldText + ": expected a number");
+        }
         const std::string base = fieldText.substr(0, fieldText.rfind('.'));
         if (key == "type_flags") {
             if (n < 0 || n > 255) return Fail("bad_value", fieldText + ": a byte, 0 to 255");
@@ -116,13 +131,12 @@
                         std::memcpy(&bits, &f, 4);
                     }
                 } else if (U32At(c.data(), 4) != 0 || global) {
-                    // A float can't become a global, nor a global a float.
-                    if (!force) {
-                        return Fail("needs_value", fieldText + ": Use Global " + (global ? "on" : "off") +
-                                                       " changes what the comparison value holds; give comp_value in the same op (" +
-                                                       (global ? "a GLOB" : "a number") + "), or force to zero it");
-                    }
-                    Warn(base + ".comp_value: zeroed (Use Global changed, force)");
+                    // A float can't become a global, nor a global a float, and a value is never zeroed on the side:
+                    // force does not pass this. comp_value 0 (or "" for a global) in the op writes the zero knowingly.
+                    return Fail("needs_value", fieldText + ": Use Global " + (global ? "on" : "off") +
+                                                   " changes what the comparison value holds; give comp_value in the same op (" +
+                                                   (global ? "a GLOB, or 0 / \"\" for none" : "a number, 0 for zero") +
+                                                   "); force does not zero it");
                 }
                 PutU32(c.data() + 4, bits);
             } else if (cv) {

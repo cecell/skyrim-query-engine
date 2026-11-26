@@ -668,7 +668,14 @@
         if (index >= t.mesh.triangles.size())
             return Fail("bad_index", t.formText + ": triangle " + std::to_string(index) + " does not exist (the navmesh has " + std::to_string(t.mesh.triangles.size()) + ")");
         int64_t v;
-        if (val->kind() == Value::Kind::Bool || !val->ToInt(&v) || v < 0 || v > 0xFFFF) return Fail("bad_value", "NVNM." + inner + " is a whole number from 0 to 65535");
+        // A whole number, as JSON or as text ("16", "0x10": every integer reads text alike).
+        bool number = false;
+        if (val->IsString()) {
+            number = !val->AsString().empty() && NumberTextOf(val->AsString(), &v);
+        } else {
+            number = val->kind() != Value::Kind::Bool && val->ToInt(&v);
+        }
+        if (!number || v < 0 || v > 0xFFFF) return Fail("bad_value", "NVNM." + inner + " is a whole number from 0 to 65535");
         if (static_cast<size_t>(v) >= t.mesh.vertices.size())
             return Fail("bad_geometry", t.formText + ": vertex " + std::to_string(v) + " does not exist (the navmesh has " + std::to_string(t.mesh.vertices.size()) + ")");
         if (t.mesh.triangles[index].v[corner] == static_cast<uint32_t>(v)) {
