@@ -17,6 +17,7 @@
 //                                               a SQLite database of a whole load order
 //   skqe bash-tags <plugin | list.txt | a.esp;b.esp> [--data <Data>] [--load-order plugins.txt] [--out f.csv]
 //                                               Wrye Bash tags as a BashTags.csv (also: skqe --bash-tags ..)
+//   skqe invalid-refs [plugin..] [--db x.db] [--json|--csv] [--summary]   references to forms that don't exist
 //   skqe staging [--data <Data>] [--manager vortex|mo2] [--json]   where Vortex or MO2 keeps the mods
 //   skqe search <text or wildcard> [--all] [--json]   files by name in Data and its BSAs, and staging with --all
 //   skqe build-assets --out <db> --data <Data> [--staging <root>|auto | --mo2 <instance> --profile <name>]
@@ -52,6 +53,7 @@
 #include "../src/asset_build.h"
 #include "../src/asset_search.h"
 #include "../src/bash_tags_run.h"
+#include "../src/invalid_refs.h"
 #include "../src/db_build.h"
 #include "../src/db_watch.h"
 #include "../src/settings.h"
@@ -214,6 +216,8 @@ COMMANDS
   skqe diff   <copy> <copy>...     what differs between copies of a plugin (or
                                   --name X.esp --in <folder>: every copy of a name)
   skqe bash-tags <input> [options] Wrye Bash tags of plugins, as a BashTags.csv
+  skqe invalid-refs [plugin..]     every reference to a form that doesn't exist, in the
+                                  whole load order or some plugins (--json, --csv)
   skqe settings [set <key> <v>]    list or change skqe's settings (output folder and its
                                   size limit, diagnostic mode, default build flags);
                                   --settings <file> on any command: another settings file
@@ -781,6 +785,47 @@ What counts
 Examples
   skqe diff "D:\Mods\A\X.esp" "D:\Mods\B\X.esp" --summary
   skqe diff --name X.esp --in D:\Mods\Staging --in D:\OtherMods --out x_diff.json
+)HELP";
+
+const char kHelpInvalidRefs[] = R"HELP(skqe invalid-refs [plugin..] [--plugin a.esp;b.esp] [--db <plugins.db>] [--json | --csv] [options]
+
+Every reference to a form that doesn't exist: a FormID in a record that names
+no form of the load order. For the whole load order, or only the references
+held by records of the plugins named (as arguments, with --plugin, or both;
+';' separates several in one). Read only.
+
+  reason missing_master   the FormID's plugin is a master that isn't loaded
+  reason undefined        that plugin is loaded but has no record with that ID
+                          (and no other plugin adds one)
+
+It reads a plugin database (build-db's invalid_refs module, built by default):
+--db, else the one skqe dbq remembers (skqe db use), else the newest plugin
+snapshot in the output folder (skqe settings output.dir). It says which one it
+read, and when the load order changed after that build (skqe db sync brings
+the database up to date).
+
+  --json             one JSON object: database, built_at, stale, plugin_filter,
+                     total, plugins (count per plugin), refs (plugin, form, type,
+                     edid, field, points_to, target_plugin, reason, holder_used,
+                     holder_in_cell)
+  --csv              one row per reference (or per plugin with --summary)
+  --summary          only the count per plugin
+  --used-only        only references held by records something else references
+                     (the count plugin_facts.invalid_refs keeps); the rest are
+                     leftovers nothing uses
+  --include-engine-ids
+                     keep references to Skyrim.esm object IDs below 000800, the
+                     engine's own forms (left out by default: not errors)
+  --out <file>       write there instead of the console
+
+Exit code 0 (also when references are found), 1 refused (no database, a plugin
+not in it), 2 usage.
+
+Examples:
+  skqe invalid-refs
+  skqe invalid-refs "Lynn.esp" --json
+  skqe invalid-refs --plugin "a.esp;b.esp" --csv --out refs.csv
+  skqe invalid-refs --db D:\dbs\plugins.db --summary
 )HELP";
 
 const char kHelpBashTags[] = R"HELP(skqe bash-tags <input> [--data <Data>] [--load-order <plugins.txt>] [--out <file.csv>] [options]
@@ -1413,6 +1458,7 @@ int Usage() {
             "  skqe export --load-order <plugins.txt> --data <folder> [--form ID,..] [--form-file <file|->] [--type T,..] [--fields F,..] [--csv|--json] [--out file]\n"
             "  skqe diff <copy> <copy>.. | --name X.esp --in <folder>.. [--type T,..] [--form ID,..] [--fields F,..] [--summary] [--include-unknown] [--raw] [--out file]\n"
             "  skqe bash-tags <plugin | list.txt | a.esp;b.esp> [--data <Data>] [--load-order plugins.txt] [--out f.csv] [--tags-compat analyzer] [--all-plugins] [--threads N]\n"
+            "  skqe invalid-refs [plugin..] [--plugin a;b] [--db <db>] [--json|--csv] [--summary] [--used-only] [--include-engine-ids] [--out file]\n"
             "  skqe build-db [--out <db|folder>] [--data <Data>] [--load-order plugins.txt | --plugins a,b,..] [--mo2 <dir> --profile <p>] [--with m,..] [--skip e,..] [--desc t] [--stamp S] [--diagnostic] [--comment t]\n"
             "  skqe db add <module>[,..] --db <db>\n"
             "  skqe build-assets [--out <db|folder>] [--data <Data>] [--staging <root> | --mo2 <dir> --profile <p>] [--desc t] [--stamp S] [--diagnostic] [--comment t]\n"
@@ -1425,6 +1471,7 @@ int Usage() {
 int Help(const std::string& topic) {
     const char* text = topic == "settings" ? kHelpSettings : topic == "info" ? kHelpInfo : topic == "fields" ? kHelpFields : topic == "staging" ? kHelpStaging : topic == "search" ? kHelpSearch
                      : topic == "bash-tags" || topic == "--bash-tags" ? kHelpBashTags
+                     : topic == "invalid-refs" ? kHelpInvalidRefs
                      : topic == "export" ? kHelpExport : topic == "diff" ? kHelpDiff : topic == "build-db" ? kHelpBuildDb
                      : topic == "db" ? kHelpDb : topic == "build-assets" ? kHelpBuildAssets
                      : topic == "assets" ? kHelpAssetsSync
@@ -3778,6 +3825,70 @@ bool InGameFolderPath(const std::wstring& path) {
     return false;
 }
 
+// skqe invalid-refs [plugin..] [options]: references to forms that don't exist, from a plugin database (src/invalid_refs.h).
+int InvalidRefsCommand(int argc, wchar_t** argv) {
+    InvalidRefsOptions opt;
+    std::wstring out;
+    bool json = false, csv = false, summary = false;
+    auto addPlugins = [&](const std::string& list) {
+        size_t s = 0;
+        while (s <= list.size()) {
+            size_t e = list.find(';', s);
+            if (e == std::string::npos) e = list.size();
+            std::string one = list.substr(s, e - s);
+            while (!one.empty() && (one.back() == ' ' || one.back() == '\t')) one.pop_back();
+            while (!one.empty() && (one.front() == ' ' || one.front() == '\t')) one.erase(0, 1);
+            if (!one.empty()) opt.plugins.push_back(one);
+            s = e + 1;
+        }
+    };
+    for (int i = 2; i < argc; ++i) {
+        const std::wstring a = argv[i];
+        const bool more = i + 1 < argc;
+        if (a == L"--db" && more) opt.db = argv[++i];
+        else if (a == L"--plugin" && more) addPlugins(Utf8(argv[++i]));
+        else if (a == L"--out" && more) out = argv[++i];
+        else if (a == L"--json") json = true;
+        else if (a == L"--csv") csv = true;
+        else if (a == L"--summary") summary = true;
+        else if (a == L"--used-only") opt.usedOnly = true;
+        else if (a == L"--include-engine-ids") opt.includeEngineIds = true;
+        else if (a.rfind(L"--", 0) == 0) {
+            fprintf(stderr, "invalid-refs: unknown option %s (skqe invalid-refs --help)\n", Utf8(a).c_str());
+            return 2;
+        } else addPlugins(Utf8(a));
+    }
+    if (json && csv) {
+        fprintf(stderr, "invalid-refs: --json or --csv, not both\n");
+        return 2;
+    }
+    if (!out.empty() && InGameFolderPath(out)) {
+        fprintf(stderr, "invalid-refs --out %s: refused: never writes into the game folder (beside SkyrimSE.exe) or a game Data folder\n", Utf8(out).c_str());
+        return 2;
+    }
+    const InvalidRefsResult r = FindInvalidRefs(opt);
+    if (!r.error.empty()) {
+        fprintf(stderr, "invalid-refs: %s\n", r.error.c_str());
+        return 1;
+    }
+    const std::string text = json ? InvalidRefsJson(r, summary) : csv ? InvalidRefsCsv(r, summary) : InvalidRefsText(r, summary);
+    if (!out.empty()) {
+        std::ofstream f(std::filesystem::path(out), std::ios::binary);
+        f << text;
+        if (!f) {
+            fprintf(stderr, "invalid-refs: cannot write %s\n", Utf8(out).c_str());
+            return 1;
+        }
+        fprintf(stderr, "invalid-refs: %zu reference(s) in %zu plugin(s) -> %s\n", r.refs.size(), r.perPlugin.size(), Utf8(out).c_str());
+    } else {
+        _setmode(_fileno(stdout), _O_BINARY);
+        fwrite(text.data(), 1, text.size(), stdout);
+    }
+    if ((json || csv) && r.stale)
+        fprintf(stderr, "invalid-refs: note: the load order changed after this database was built (skqe db sync)\n");
+    return 0;
+}
+
 // skqe bash-tags <input> [options]: the bash tag engine of the profile (src/profile.h) as a BashTags.csv. Read only.
 int BashTagsCommand(int argc, wchar_t** argv) {
     profile::BashTagsRun run;
@@ -3887,6 +3998,7 @@ int wmain(int argc, wchar_t** argv) {
         if (a == "--help" || a == "-h") return Help(arg1);
     }
     if (arg1 == "bash-tags" || arg1 == "--bash-tags") return BashTagsCommand(argc, argv);
+    if (arg1 == "invalid-refs") return InvalidRefsCommand(argc, argv);
     if (arg1 == "settings") return SettingsCommand(argc, argv);
     if (arg1 == "build-db") return BuildDbCommand(argc, argv);
     if (arg1 == "db" && argc > 2 && Utf8(argv[2]) == "use") return DbUseCommand(argc, argv);

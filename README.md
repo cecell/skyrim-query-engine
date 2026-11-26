@@ -59,6 +59,8 @@ skqe export <plugin> [options]             chosen fields of chosen forms, as JSO
                                           what conflicts: `skqe help export`
 skqe diff   <copy> <copy>...               what differs between copies of a plugin, as JSON
 skqe bash-tags <input> [--out tags.csv]    Wrye Bash tags of plugins as a BashTags.csv
+skqe invalid-refs [plugin..] [--json]      every reference to a form that doesn't exist, whole load order or
+                                          some plugins (from a plugin database)
 skqe staging [--manager vortex|mo2]        where Vortex or MO2 keeps this game's mods
 skqe search <text> [--all]                 files by name in Data and its BSAs; --all adds staging
 skqe settings [set <key> <value>]       skqe's settings: output folder and size limit, diagnostic mode, default build
@@ -393,6 +395,29 @@ path; a name that the same input also lists by path as another file is refused a
 folders are never written (`--out` is refused in a game folder). `--tags-compat analyzer` uses the rules
 of the earlier analyzer (`data/bash_tags_analyzer.csv`) instead. `skqe bash-tags --help` has the details;
 `skqe --bash-tags ...` is the same command.
+
+## `skqe invalid-refs`: references to forms that don't exist
+
+```
+skqe invalid-refs [plugin..] [--plugin a.esp;b.esp] [--db <plugins.db>] [--json | --csv] [--summary]
+                  [--used-only] [--include-engine-ids] [--out <file>]
+```
+
+Lists every reference to a form that doesn't exist: a FormID in a record that names no form of the load
+order. Each one has the plugin and record holding it (`Owner.esm:XXXXXX`, type, editor ID), the field, the
+FormID it names, and why it is invalid: `missing_master` (that FormID's plugin is a master that isn't
+loaded) or `undefined` (the plugin is loaded but has no record with that ID, and no other plugin adds
+one). With no plugins named it covers the whole load order; plugins given as arguments or with
+`--plugin` (`;` separates several) keep only the references their records hold.
+
+It reads a plugin database (the `invalid_refs` module of `build-db`, built by default): `--db`, else the
+one `skqe dbq` remembers (`skqe db use`), else the newest plugin snapshot in the output folder. It says
+which one, and notes when the load order changed after that build (`skqe db sync` brings it up to
+date). `--json` writes one object (`database`, `built_at`, `stale`, `plugin_filter`, `total`, `plugins`
+with a count each, `refs`); `--csv` one row per reference; `--summary` only the counts per plugin.
+`--used-only` keeps the references held by records something else references (the number
+`plugin_facts.invalid_refs` keeps; the rest are leftovers nothing uses). References to Skyrim.esm object
+IDs below `000800`, the engine's own forms, are left out unless `--include-engine-ids`. It only reads.
 
 ## `skqe staging`: where the mods are
 
