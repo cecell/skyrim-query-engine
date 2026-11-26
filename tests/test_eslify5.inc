@@ -1222,8 +1222,8 @@ void TestPexTwice() {
     CHECK(!r1.pexState.empty() && std::filesystem::exists(r1.pexState));
     // the commit: the staged script into the out folder, the state file beside it
     std::filesystem::create_directories(out / L"Scripts", ec);
-    std::filesystem::copy_file(temp / L"stage" / L"Scripts" / L"ZzTargetTest.pex", out / L"Scripts" / L"ZzTargetTest.pex", std::filesystem::copy_options::overwrite_existing);
-    std::filesystem::copy_file(r1.pexState, out.wstring() + L".pexpatch.state", std::filesystem::copy_options::overwrite_existing);
+    std::filesystem::copy_file(temp / L"stage" / L"Scripts" / L"ZzTargetTest.pex", out / L"Scripts" / L"ZzTargetTest.pex", std::filesystem::copy_options::overwrite_existing, ec);
+    std::filesystem::copy_file(r1.pexState, out.wstring() + L".pexpatch.state", std::filesystem::copy_options::overwrite_existing, ec);
     std::filesystem::remove_all(temp / L"stage", ec);
     OutsideResult r2;
     CHECK(RunOutsideFiles(c, &r2));
