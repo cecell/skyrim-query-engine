@@ -175,7 +175,7 @@ other navmeshes hold into those triangles: in this plugin, in its masters from `
 the plugins before it; without `--data` the masters are not searched and a warning says so), `door_links`, and `navi`
 (the navmesh's NAVI entry; `neighbours` the navmeshes named above; `neighbour_cells` the cells across a border a
 moved vertex lies on within 8 units, at its old or new position). `check` judges broken geometry with the rules
-C-NAVM-002 to 006 and 012 to 017 (more rules: C-NAVM-018 to 054, section Navmesh integrity below) (an NVNM that does not decode, or does not read to its end, is an error: 017; a vertex or edge-link index out of range, a door link triangle out of range, NaN or
+C-NAVM-002 to 006 and 012 to 017 (more rules: C-NAVM-018 to 055, section Navmesh integrity below) (an NVNM that does not decode, or does not read to its end, is an error: 017; a vertex or edge-link index out of range, a door link triangle out of range, NaN or
 infinite vertices, repeated vertices, the grid's cell count, a missing grid, flat triangles); those the game crashes
 on are errors.
 
@@ -312,7 +312,7 @@ saved in `--out-dir` under the name the op chose (`patch_name`, also `--out`). S
    live navmesh of the Scoped Plugins and within the door search window finalize uses. The partner door is copied into the patch when it
    is not there, its XTEL position and heading are written, and each move is reported in `door_markers_moved` (door, partner, before and
    after position and heading, distance, steps). A door for which no place was found (or whose partner or base cannot be read) is in
-   `doors_for_manual_handling` with the reason, and a warning; the op still succeeds. A door with no floor anywhere in the search's range (not one of the 12 steps of 25 units, 300 units out from the door's front, finds a collision object or a live navmesh to stand on, or outdoors any land) gets no marker and is refused with the range named: reason `no_floor_in_range`, `detail` "no floor within 300 units in front of the door ...", `range_units` 300 (the number is the search's own step times its maximum steps, not a separate setting). A portal-type load door (a walk-into door: see below) is never placed: it is in
+   `doors_for_manual_handling` with the reason, and a warning; the op still succeeds. A door with no marker place in the search's range (12 steps of 25 units, 300 units out from the door's front) gets no marker and is refused with the range named, for one of two reasons: `no_floor_in_range` when NO step has a floor (no collision object over the point that reaches below the search's start, no live navmesh surface at the door's height, outdoors no land), `detail` "no floor within 300 units in front of the door ..."; `no_live_navmesh_in_range` when floors exist but no step has a live navmesh (the dropped one is not live) under the point at the floor's height, `detail` "no live navmesh within 300 units in front of the door: there is a floor, but ..." (a kit-piece cave or mine cell whose only navmesh is dropped is this case, not "no floor"); `range_units` 300 in both (the number is the search's own step times its maximum steps, not a separate setting). A portal-type load door (a walk-into door: see below) is never placed: it is in
    `doors_for_manual_handling` with the reason `portal_door` (and a `detail`). The navmesh's cell, and the cell a moved marker
    lies in when that is another, is then finalized in the patch (it reads the Scoped Plugins and the patch only), which links the door
    and rebuilds the navmesh info. A door whose XNDP still names the dropped navmesh after that (its marker is on no live navmesh) loses
@@ -329,14 +329,13 @@ saved in `--out-dir` under the name the op chose (`patch_name`, also `--out`). S
    the door's z, within 150 units; a door's origin can lie below the floor it opens onto), reported as `floor_source` `navmesh` (no floor reference);
    DEVIATION from "going down from the door's z", for the user to confirm: this fallback also looks ABOVE the door's z (the nearest plane wins, so an upper level 100
    above can beat a floor 120 below); the three placed mine doors use a plane 2 to 16 units above the door's origin; a box that reaches below and above that surface over the marker's footprint is the floor piece itself (one collision object for floor, walls and
-   ceiling) and neither lifts nor blocks the marker. A step with neither is `no_floor`. A reference counts as having collision when its mesh has a solid collision object
+   ceiling) and neither lifts nor blocks the marker. A step with neither a floor box nor a live navmesh surface, and no collision object over the point either, is `no_floor`; a step with a collision object over the point (a kit piece) but no live navmesh at the floor is `no_navmesh`. A reference counts as having collision when its mesh has a solid collision object
    (the NIF library's collision section: `--door-marker-collision auto`, the default, uses it indoors); a base with no model or whose mesh has no
    solid collision object (lights, clutter with dynamic collision, effects, markers) does not count; a mesh that cannot be read falls back to the
    base's OBND box. Each moved indoor marker reports its floor reference and `floor_source` (`nif`, `obnd` or `navmesh`). Limits of the procedure: the NIF library
    gives the BOUNDS of each solid collision object, not its triangles, so a mesh whose collision is one object for floor and walls together (cave and
    mine kit pieces) has a box that reaches over the room and no box is "met going down": the navmesh stands in for the floor there (measured: Skyrim.esm cell
-   03B698, 3 of 4 doors placed, 42 to 52 units from the game's marker; the fourth, Update.esm:002FC9, whose existing marker lies 40 units to the side of the door
-   and only 5 in front of it, has no collision floor on the side that offset names (the five masters alone: no place qualifies; with the Creation Club test cell it leads to in the order, the navmesh floor places it). With the cell's one navmesh (Skyrim.esm:0A3DBF) dropped it has no floor of any kind in the 300 units in front of it (12 steps, all `no_floor`) and is refused with `no_floor_in_range`;  houses and halls whose floors are separate statics, 5 of 5 within 66 units of the game's
+   03B698, 4 of 4 doors placed, 15 to 52 units from the game's marker. The fourth, Update.esm:002FC9, is a door whose base has an all-zero OBND: with no thickness to compare, the plane normal is the door's local Y (the way it faces, here heading 4.82, toward -x), and the visible side is the one its existing marker is on (40.0 units along the heading, 0.1 to the side); the walk goes that way, away from the door, and the live navmesh under the door (Skyrim.esm:0A3DBF) places it at step 1, 15 units from the game's marker. Before this the tie chose local x, so the steps ran along the wall (+y), perpendicular to the marker's direction, and found nothing. With ccEEJSSE003-Hollow.esl in the order its override of the partner Update.esm:002FCC moves that marker to the far side of the NavCut volume Update.esm:002FCE (294.7 units out; the volume is an XPRM primitive, skipped like every primitive, so it plays no part) and the marker is placed on the door's side of it. With the cell's one navmesh (Skyrim.esm:0A3DBF) dropped the mine's kit pieces are still a floor in front of the door (12 steps: 9 `no_navmesh`, 3 `no_floor` past the cell's pieces), no live navmesh is left, and the door is refused with `no_live_navmesh_in_range`; houses and halls whose floors are separate statics, 5 of 5 within 66 units of the game's
    marker, same floor level, the same numbers without the old +20 offset). An
    exact floor needs the library to export the collision triangles (the library has them; it has no accessor for them yet). Outdoors the placed objects
    stay OBND boxes by default (`--door-marker-collision mesh` uses the collision bounds there too: measured on six Whiterun doors, 2 placed against 4 with OBND,
@@ -467,7 +466,11 @@ part. When the Creation Kit saves a navmesh with several, and every edge of the 
 skqeedit does not do that split (there is no `split-disconnected-parts` op and no option for it in `finalize-navmesh`). A run that writes such a navmesh (one it
 changes, or one the plugin already holds) is refused with `clean_disconnected_parts`, the plugin untouched: "navmesh X has N disconnected parts whose edges are
 all consistent; the Creation Kit would split it into separate navmeshes with new FormIDs on its next save; skqeedit does not do that split." This covers
-`finalize-navmesh` and the ops that finalize a cell (`drop-navmesh`, `undelete-navmesh`, `delete-navmesh`). A navmesh with an inconsistent edge (`ck_would_split`
+`finalize-navmesh` and the ops that finalize a cell (`drop-navmesh`, `undelete-navmesh`, `delete-navmesh`). **The navmesh being dropped is exempt** (DECISION for the user to confirm): `drop-navmesh` (and `undelete-navmesh`, which drops) moves it to the bottom of the world
+to neutralise it, and a split by the Creation Kit would only make more navmeshes down there, so the drop is not refused for it. It is reported
+(`dropped_navmesh_has_clean_disconnected_parts`: navmesh and `disconnected_parts` count, at the top of the op's report and in the cell's `finalize` report) and warned about: the Creation Kit
+would split it into separate navmeshes with new FormIDs, all at the bottom of the world, at its next save of the plugin. Every other navmesh the run writes (a changed neighbour whose
+portals into the dropped navmesh were stripped, say) still refuses. A navmesh with an inconsistent edge (`ck_would_split`
 false, `blocking_counts` and `blocking_edges` with kind, rule, triangle and edge) is not split by the Creation Kit either, and is written as it is, with a warning.
 The check rule C-NAVM-055 reports the clean multi-part navmeshes (`check`, `navmesh-report`, `navmesh-world`). The `disconnected_parts` report of finalize stays
 as analysis: `pieces`, `ck_would_split`, and what the Creation Kit would make of each part (`stays`, `new_navmeshes` with their triangles and vertices as original
@@ -533,7 +536,7 @@ first path (and the markers it runs between), how many more, whether it is a mar
 
 `repair-nvpp` (`{"op":"repair-nvpp"[,"navmesh":N|[N..]]}`, needs `--data` and `--load-order`) applies the rule to every unusable navmesh the winning list names and every hop no edge link joins (or only those that touch the navmeshes given), writing the result into the plugin's `NAVI`; the question `nvpp_route` is as above.
 
-## Navmesh integrity: `check` rules C-NAVM-018 to 054, `navmesh-report`, `navmesh-world`
+## Navmesh integrity: `check` rules C-NAVM-018 to 055, `navmesh-report`, `navmesh-world`
 
 `check` judges a plugin's navmeshes, navmesh info entries (`NAVI` `NVMI`), the road path list (`NAVI` `NVPP`) and doors that name a navmesh with 37 rules beyond the
 geometry rules above. They run with the shipped rules (`--rule "C-NAVM-*"` selects them) on the records the plugin holds

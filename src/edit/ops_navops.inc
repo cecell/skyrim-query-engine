@@ -1042,10 +1042,10 @@
                 Warn("door " + d.door + ": a portal-type (walk-into) load door; its teleport marker (held by " + d.partner + ") no longer lands on a live navmesh after the drop and was not placed (the rule for these doors is not decided yet): " + dp.result.detail + ". Place it by hand");
                 continue;
             }
-            if (!dp.result.placed && dp.result.reason == "no_floor_in_range") {
-                // Nothing to stand on anywhere in the search's range in front of the door: refused for this door, the range named.
+            if (!dp.result.placed && (dp.result.reason == "no_floor_in_range" || dp.result.reason == "no_live_navmesh_in_range")) {
+                // No floor, or no live navmesh over the floor, anywhere in the search's range in front of the door: refused for this door, the range named.
                 Value x = m;
-                x.Set("reason", Value::Str("no_floor_in_range"));
+                x.Set("reason", Value::Str(dp.result.reason));
                 x.Set("detail", Value::Str(dp.result.detail));
                 x.Set("range_units", Value::Float(static_cast<float>(params.step * params.maxSteps)));
                 manual.Items().push_back(std::move(x));
@@ -1295,7 +1295,10 @@
             if (!ok) return false;
             Value fv;
             std::string perr;
-            if (ParseJson(finRep, &fv, &perr)) rep.Set("finalize", std::move(fv));
+            if (ParseJson(finRep, &fv, &perr)) {
+                if (const Value* dc = fv.Find("dropped_navmesh_has_clean_disconnected_parts")) rep.Set("dropped_navmesh_has_clean_disconnected_parts", *dc);
+                rep.Set("finalize", std::move(fv));
+            }
             // The plugin's own doors whose XNDP still names the dropped navmesh lose it, as in a patch.
             if (!NopClearXndpNaming(key, &rep)) return false;
             if (!NopNvppRepair({{LowerKey(key), navnvpp::Use::Dropped}}, &rep, BoolOr(op, "force", false), nullptr, false)) return false;
@@ -1687,7 +1690,10 @@
                 Value fv;
                 std::string perr;
                 if (!ParseJson(finRep, &fv, &perr)) continue;
-                if (fi == 0) rep.Set("finalize", std::move(fv));
+                if (fi == 0) {
+                    if (const Value* dc = fv.Find("dropped_navmesh_has_clean_disconnected_parts")) rep.Set("dropped_navmesh_has_clean_disconnected_parts", *dc);
+                    rep.Set("finalize", std::move(fv));
+                }
                 else fvList.Items().push_back(std::move(fv));
             }
             if (!fvList.Items().empty()) rep.Set("finalize_other_cells", std::move(fvList));

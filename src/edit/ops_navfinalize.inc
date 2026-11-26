@@ -520,6 +520,9 @@
         // A navmesh with several disconnected parts and every edge consistent (the gate, PartsReport::gate) is split into separate navmeshes with new
         // FormIDs by the Creation Kit at its next save. skqeedit does not do that split: a run that writes such a navmesh (one it changes, or one the
         // plugin already holds) is refused, the plugin untouched. A navmesh whose gate is blocked by an inconsistent edge is written as it is.
+        // The navmesh a drop moves to the bottom of the world is exempt (finIslandKeys_ holds it): the drop's purpose is to neutralise it, and a split
+        // would only make more navmeshes down there; it is reported (droppedCleanParts) and warned about.
+        std::vector<std::pair<std::string, size_t>> droppedCleanParts;
         {
             std::string said;
             size_t count = 0;
@@ -528,6 +531,10 @@
                 auto vn = view.navs.find(ids.text[pr.nav]);
                 const bool held = vn != view.navs.end() && vn->second.file == selfScan.get();
                 if (!held && !out.changed.count(pr.nav)) continue;
+                if (finIslandKeys_.count(ids.text[pr.nav])) {
+                    droppedCleanParts.push_back({ids.Proper(pr.nav), pr.pieces.size()});
+                    continue;
+                }
                 said += (said.empty() ? "" : " ") + CleanPartsSentence(ids.Proper(pr.nav), pr.pieces.size());
                 ++count;
             }
@@ -1073,7 +1080,33 @@
         res.counts["doors_changed"] = doorWrites.size();
         res.counts["navi_entries"] = naviWrites.size();
         res.counts["splits"] = out.splits.size();
-        if (!out.parts.empty()) Warn(std::to_string(out.parts.size()) + " navmesh(es) have more than one disconnected part (see disconnected_parts: ck_would_split, blocking_edges); none that is written here would be split by the Creation Kit (an inconsistent edge stops it), and nothing is split here");
+        if (!out.parts.empty()) {
+            // Per navmesh: blocked by an inconsistent edge (the Creation Kit does not split it; written as it is), or clean (the Creation Kit would split it)
+            // but not written by this run (not changed, not held), or the dropped navmesh.
+            size_t blocked = 0, notWritten = 0;
+            for (const PartsReport& pr : out.parts) {
+                if (!pr.gate.wouldSplit) ++blocked;
+                else if (!finIslandKeys_.count(ids.text[pr.nav])) ++notWritten;
+            }
+            std::string w = std::to_string(out.parts.size()) + " navmesh(es) have more than one disconnected part (see disconnected_parts: ck_would_split, blocking_edges): ";
+            std::vector<std::string> bits;
+            if (blocked) bits.push_back(std::to_string(blocked) + " with an inconsistent edge (the Creation Kit does not split it; written as it is)");
+            if (notWritten) bits.push_back(std::to_string(notWritten) + " the Creation Kit would split but this run does not write (see C-NAVM-055)");
+            if (!droppedCleanParts.empty()) bits.push_back(std::to_string(droppedCleanParts.size()) + " the dropped navmesh (see dropped_navmesh_has_clean_disconnected_parts)");
+            for (size_t i = 0; i < bits.size(); ++i) w += (i ? "; " : "") + bits[i];
+            Warn(w + "; nothing is split here");
+        }
+        if (!droppedCleanParts.empty()) {
+            Value dl = Value::List();
+            for (const auto& d : droppedCleanParts) {
+                Value e = Value::Map();
+                e.Set("navmesh", Value::Str(d.first));
+                e.Set("disconnected_parts", Value::Int(static_cast<int64_t>(d.second)));
+                dl.Items().push_back(std::move(e));
+                Warn("the dropped navmesh " + d.first + " has " + std::to_string(d.second) + " disconnected parts whose edges are all consistent: the Creation Kit would split it into separate navmeshes with new FormIDs at its next save of this plugin (all of them at the bottom of the world with the dropped one); skqeedit does not split it, and the drop is not refused for it");
+            }
+            rep.Set("dropped_navmesh_has_clean_disconnected_parts", std::move(dl));
+        }
         for (Handle d : out.markerOnNoNav) Warn("the teleport marker of door " + navName(d) + " is not on a navmesh of " + ids.Proper(cellH) + ": it gets no door link (its XNDP goes only when a door link in the cell's navmeshes named the door)");
         for (const std::string& note : out.notes) Warn(note);
         if (!out.clockwise.empty()) {

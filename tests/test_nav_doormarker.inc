@@ -203,6 +203,21 @@ void TestDoorFrame() {
     nm::Obb d2 = nm::MakeObb(ob2, {1000, 1000, 100}, {0, 0, 0}, 1.0);
     f = nm::ComputeDoorFrame(d2, nullptr);
     CHECK(f.ok && Near(f.cx, 1014.5) && Near(f.cy, 1003) && Near(f.baseZ, 24));
+    // A base with all-zero bounds has no thickness: the extents tie and local Y (the way the door faces) is the plane normal, not local x. Heading 4.82 (the
+    // Update.esm:002FC9 case): local Y points (sin, cos) = about (-0.99, 0.10); with a marker 40 units along it the walk goes that way, not sideways.
+    {
+        const int16_t zero[6] = {0, 0, 0, 0, 0, 0};
+        nm::Obb dz = nm::MakeObb(zero, {2199.77f, -5316.39f, 13.37f}, {0, 0, 4.81966f}, 1.0);
+        V3 mk{2160, -5312, 16};
+        f = nm::ComputeDoorFrame(dz, &mk);
+        CHECK(f.ok && f.sideFromMarker && Near(f.nx, std::sin(4.81966)) && Near(f.ny, std::cos(4.81966)));
+        f = nm::ComputeDoorFrame(dz, nullptr);
+        CHECK(f.ok && !f.sideFromMarker && Near(f.nx, std::sin(4.81966)) && Near(f.ny, std::cos(4.81966)));
+        // Unturned: local Y is +y.
+        nm::Obb dz0 = nm::MakeObb(zero, {0, 0, 0}, {0, 0, 0}, 1.0);
+        f = nm::ComputeDoorFrame(dz0, nullptr);
+        CHECK(f.ok && Near(f.nx, 0) && Near(f.ny, 1));
+    }
     // A door of scale 2 doubles every extent.
     nm::Obb d3 = nm::MakeObb(ob, {1000, 1000, 10}, {0, 0, 0}, 2.0);
     CHECK(Near(d3.h[0], 10) && Near(d3.h[1], 100) && Near(d3.MaxZ(), 410));
@@ -274,13 +289,13 @@ void TestProcedure() {
         Env e;
         e.marker = {1600, 1000, 0};
         nm::Result r = e.Run({MakeNav(1301, 900, 1500, 1100, 0)});
-        CHECK(!r.placed && r.reason == "no_step_qualified" && r.trace.size() == 12 && Near(r.trace.back().x, 1300));
+        CHECK(!r.placed && r.reason == "no_live_navmesh_in_range" && r.trace.size() == 12 && Near(r.trace.back().x, 1300));
         // ... and at 1300 exactly it is the 12th step.
         r = e.Run({MakeNav(1300, 900, 1500, 1100, 0)});
         CHECK(r.placed && r.steps == 12 && Near(r.pos.x, 1300));
         // No navmesh at all.
         r = e.Run({});
-        CHECK(!r.placed && r.reason == "no_step_qualified");
+        CHECK(!r.placed && r.reason == "no_live_navmesh_in_range" && r.detail.find("no live navmesh within 300 units in front of the door") != std::string::npos);
     }
     // Step 2: the triangle's plane within 150 of the Highest Z Pos. A navmesh at 150 passes step 2 (and fails the
     // finalize window: the marker is 150 above it? no: 150 below it, dz = -150 <= -64); at 60 it passes both.
@@ -759,10 +774,16 @@ void TestInteriorFloor() {
         e.scene.objects.push_back(Solid(1000, 990, 0, 1040, 1010, 300, "Skyrim.esm:000F21"));
         r = e.Run({MakeNav(500, 500, 2000, 1500, 0, false)});
         CHECK(r.placed && r.steps > 1 && r.floorSource == "navmesh");
-        // No navmesh under the step: no floor, even with the box there.
+        // No navmesh under the step: the kit piece is a floor there, with no live navmesh on it. That is "no_navmesh", not "no_floor", and the refusal says which: a floor
+        // exists in the range, a live navmesh does not.
         e.scene.objects = {Solid(500, 500, -30, 2000, 1500, 400, "Skyrim.esm:000F20")};
         r = e.Run({MakeNav(500, 500, 1010, 1500, 0, false)});
-        CHECK(!r.placed && r.trace[0].outcome == "no_floor");
+        CHECK(!r.placed && r.trace[0].outcome == "no_navmesh" && r.reason == "no_live_navmesh_in_range");
+        CHECK(r.detail.find("no live navmesh within 300 units in front of the door: there is a floor") != std::string::npos);
+        // With nothing over the column at all (the piece ends before the first step) the step is "no_floor" and the whole range "no_floor_in_range".
+        e.scene.objects = {Solid(500, 500, -30, 1010, 1500, 400, "Skyrim.esm:000F20")};
+        r = e.Run({MakeNav(500, 500, 1010, 1500, 0, false)});
+        CHECK(!r.placed && r.trace[0].outcome == "no_floor" && r.reason == "no_floor_in_range");
     }
     // NavFloorAt: the plane nearest the reference z within maxDist (above or below).
     {
@@ -801,7 +822,7 @@ void TestInteriorFloor() {
         nm::Result r = e.Run({MakeNav(500, 500, 2000, 1500, 8, false)});
         CHECK(r.placed && r.trace[0].floorSource == "navmesh" && Near(r.pos.z, 8));  // the box is not met going down: the navmesh is the floor
         r = e.Run({MakeNav(500, 500, 2000, 1500, 300, false)});
-        CHECK(!r.placed && r.trace[0].outcome == "no_floor");
+        CHECK(!r.placed && r.trace[0].outcome == "no_navmesh");  // the piece is over the column (a floor there), the navmesh is 300 up: no live navmesh at the floor
         e.params.floorSearchUp = 20.0;
         r = e.Run({MakeNav(500, 500, 2000, 1500, 8, false)});
         CHECK(r.placed && r.trace[0].floorSource == "nif" && Near(r.pos.z, 8));
@@ -1195,9 +1216,26 @@ void TestRealInteriorDoors() {
             for (const nm::StepTrace& st : dp.result.trace) printf("    step %d (%.0f, %.0f) %s%s%s\n", st.step, st.x, st.y, st.outcome.c_str(), st.floorRef.empty() ? "" : " floor ", st.floorRef.c_str());
         }
     }
-    // Update.esm:002FC9 with the cell's one navmesh dropped (Skyrim.esm:0A3DBF, so no live navmesh to stand on) and no collision floor in front of the door (the mine's pieces
-    // are one collision object each, floor and walls together; the volume Update.esm:002FCE stands in front of it): no floor within the search's range of 300 units, so the
-    // door is refused, not placed.
+    // Update.esm:002FC9 (a door of the mine cell Skyrim.esm:03B698 with an all-zero OBND on its base, so the plane normal is the door's heading) with the five masters alone and
+    // nothing dropped, the walk run anyway: its existing marker lies 40 units along the heading, so the visible side is the heading's and the steps go that way (-x, away
+    // from the door), not along the wall. The mine's navmesh Skyrim.esm:0A3DBF is under the door and is the floor: placed at step 1.
+    {
+        nm::Params prm;
+        prm.stopIfFine = false;
+        const nm::DoorPlacement pl = nm::PlaceForDoor(order, "Update.esm:002FC9", {}, prm, g_dmBig, {}, provider);
+        const double dx = pl.result.pos.x - pl.doorPos.x, dy = pl.result.pos.y - pl.doorPos.y;
+        printf("  door Update.esm:002FC9, nothing dropped: placed %d at step %d (%.1f, %.1f), %.1f units from the door's position, frame (%.3f, %.3f) from the marker %d\n", pl.result.placed, pl.result.steps, pl.result.pos.x, pl.result.pos.y,
+               std::sqrt(dx * dx + dy * dy), pl.result.frame.nx, pl.result.frame.ny, pl.result.frame.sideFromMarker);
+        CHECK(pl.found && pl.result.placed && pl.result.frame.sideFromMarker);
+        // The heading (rot_z 4.82) points to (sin, cos) = (-0.99, 0.10): the frame, and every step, follows it.
+        CHECK(pl.result.frame.nx < -0.9 && std::fabs(pl.result.frame.ny) < 0.3);
+        for (const nm::StepTrace& st : pl.result.trace) CHECK((st.x - pl.doorPos.x) * pl.result.frame.nx + (st.y - pl.doorPos.y) * pl.result.frame.ny > 0);
+        // (with the Creation Club plugin in the order the marker is not the master's: see below)
+        if (!_wgetenv(L"SKQE_DM_EXTRA")) CHECK(pl.result.placed && std::sqrt(std::pow(pl.result.pos.x - pl.marker.x, 2) + std::pow(pl.result.pos.y - pl.marker.y, 2)) <= 30);
+    }
+    // The same door with the cell's one navmesh dropped (Skyrim.esm:0A3DBF, so no live navmesh to stand on): the mine's pieces are one collision object each, floor and walls
+    // together, so there IS a floor in front of the door, and the refusal says what is missing: no_live_navmesh_in_range (not no_floor_in_range), the range named. (The volume
+    // Update.esm:002FCE across the passage is a primitive, skipped like every primitive: it plays no part.)
     {
         nm::Params prm;
         prm.stopIfFine = false;
@@ -1206,18 +1244,27 @@ void TestRealInteriorDoors() {
         std::map<std::string, int> outcomes;
         for (const nm::StepTrace& st : nf.result.trace) ++outcomes[st.outcome];
         for (const auto& [k, c] : outcomes) printf("    %s x%d\n", k.c_str(), c);
-        CHECK(nf.found && !nf.result.placed && nf.result.reason == "no_floor_in_range");
+        CHECK(nf.found && !nf.result.placed && nf.result.reason == "no_live_navmesh_in_range");
+        CHECK(nf.result.detail.find("no live navmesh within 300 units in front of the door: there is a floor") != std::string::npos);
+        CHECK(outcomes["no_navmesh"] > 0 && outcomes.count("placed") == 0);
     }
-    // The door in the Creation Club test cell (ccEEJSSE003-Hollow.esl's cell Update.esm:002F98) that Update.esm:002FC9 leads to: with that plugin in the order (SKQE_DM_EXTRA) its
-    // partner's marker lies in the test cell, in front of a collision blocker with no floor or live navmesh in range. Printed, and the reason checked when the plugin is there.
+    // With ccEEJSSE003-Hollow.esl in the order (SKQE_DM_EXTRA) the test cell Update.esm:002F98 is the one Update.esm:002FC9 leads to, and that plugin's override of the partner
+    // door Update.esm:002FCC moves its marker to the far side of the passage's blocker (Update.esm:002FCE, 294.7 units out). The procedure for 002FC9 follows that marker: its
+    // frame is the heading and the marker is placed on the door's side of the blocker; for 002FCC itself the result is printed and a placement or a refusal reason is required.
     if (_wgetenv(L"SKQE_DM_EXTRA")) {
         nm::Params prm;
         prm.stopIfFine = false;
+        const nm::DoorPlacement d9 = nm::PlaceForDoor(order, "Update.esm:002FC9", {}, prm, g_dmBig, {}, provider);
+        printf("  door Update.esm:002FC9 with the extra plugins: %s at step %d (%.0f, %.0f), marker (%.0f, %.0f)\n", d9.found ? (d9.result.placed ? "placed" : d9.result.reason.c_str()) : "not found", d9.result.steps, d9.result.pos.x,
+               d9.result.pos.y, d9.marker.x, d9.marker.y);
+        CHECK(d9.found && d9.result.placed);
+        // On the door's side of the blocker (294.7 units out along the heading): 100 units from the door.
+        CHECK(d9.result.placed && std::sqrt(std::pow(d9.result.pos.x - d9.doorPos.x, 2) + std::pow(d9.result.pos.y - d9.doorPos.y, 2)) < 250);
         const nm::DoorPlacement cc = nm::PlaceForDoor(order, "Update.esm:002FCC", {}, prm, g_dmBig, {}, provider);
         printf("  door Update.esm:002FCC (cell %s): %s%s%s\n", cc.cell.c_str(), cc.found ? (cc.result.placed ? "placed" : cc.result.reason.c_str()) : "not found: ", cc.found ? "" : cc.why.c_str(),
                cc.result.detail.empty() ? "" : (std::string(" (") + cc.result.detail + ")").c_str());
         for (const nm::StepTrace& st : cc.result.trace) printf("    step %d (%.0f, %.0f) %s\n", st.step, st.x, st.y, st.outcome.c_str());
-        CHECK(cc.found);
+        CHECK(cc.found && (cc.result.placed || !cc.result.reason.empty()));
     }
     printf("  interior door markers: %d of %d placed, %d within 100 units of the vanilla marker, worst %.1f\n", placed, total, near100, worst);
     // The houses' floors are separate statics with collision: the floor is found for most of them and the marker lands within

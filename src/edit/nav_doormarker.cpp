@@ -323,9 +323,11 @@ DoorFrame ComputeDoorFrame(const Obb& door, const V3* existingMarker) {
     f.cy = door.c[1];
     f.baseZ = door.MinZ();
     int axis = -1;
-    for (int k = 0; k < 3; ++k) {
+    // Local Y first: a door faces along its local Y, so when the extents tie (a base whose bounds are all zero has no thickness to compare) the plane normal is
+    // local Y, not whichever axis comes first.
+    for (int k : {1, 0, 2}) {
         if (Hypot(door.ax[k][0], door.ax[k][1]) < 0.5) continue;  // an axis that points mostly up or down is not a plane normal
-        if (axis < 0 || door.h[k] < door.h[axis]) axis = k;
+        if (axis < 0 || door.h[k] < door.h[axis] - kEps) axis = k;
     }
     if (axis < 0) {
         f.why = "the door has no vertical plane (every local axis of its box points up or down)";
@@ -426,7 +428,18 @@ Result PlaceDoorMarker(const Obb& door, const V3* existingMarker, const Scene& s
                 }
             }
             if (!floor.found) {
-                t.outcome = "no_floor";
+                // A collision object whose footprint holds the point and reaches below the search's start (a kit piece: floor, walls and ceiling in one
+                // object) is a floor there even though no box is "met" going down: the step has a floor and no live navmesh on it. Only a column with
+                // nothing over it at all is "no_floor".
+                bool covered = false;
+                for (const Obb& o : scene.objects) {
+                    double lo, hi;
+                    if (ZRangeInPrism(o, t.x, t.y, pr.floorProbeRadius, &lo, &hi) && lo < doorZ + pr.floorSearchUp - kEps) {
+                        covered = true;
+                        break;
+                    }
+                }
+                t.outcome = covered ? "no_navmesh" : "no_floor";
                 R.trace.push_back(t);
                 continue;
             }
@@ -510,16 +523,25 @@ Result PlaceDoorMarker(const Obb& door, const V3* existingMarker, const Scene& s
         R.steps = k;
         return R;
     }
-    // No floor anywhere in the search's range: not one step found a collision object or a live navmesh to stand on (or, outside, any land). A marker is not
-    // placed and the door is refused with the range named; the range is the search's own, step x maxSteps measured out from the door's front.
-    {
-        size_t noFloor = 0;
-        for (const StepTrace& t : R.trace)
+    // The range is the search's own, step x maxSteps measured out from the door's front. Two refusals name it, and they differ in what was missing:
+    //  - no_floor_in_range: not one step has a floor (no collision object over the point, no live navmesh surface at the door's height, outside no land);
+    //  - no_live_navmesh_in_range: floors exist, but not one step has a live navmesh (the dropped one is not live) under the point at the floor's height.
+    if (pr.maxSteps > 0 && static_cast<int>(R.trace.size()) == pr.maxSteps) {
+        size_t noFloor = 0, noNav = 0;
+        for (const StepTrace& t : R.trace) {
             if (t.outcome == "no_floor" || t.outcome == "no_land") ++noFloor;
-        if (pr.maxSteps > 0 && noFloor == R.trace.size() && static_cast<int>(R.trace.size()) == pr.maxSteps) {
+            else if (t.outcome == "no_navmesh") ++noNav;
+        }
+        const std::string steps = std::to_string(pr.maxSteps) + " steps of " + std::to_string(static_cast<int>(pr.step)) + " units";
+        if (noFloor == R.trace.size()) {
             R.reason = "no_floor_in_range";
-            R.detail = "no floor within " + RangeText(pr) + " units in front of the door: no collision object and no live navmesh to stand on in any of the " + std::to_string(pr.maxSteps) + " steps of " +
-                       std::to_string(static_cast<int>(pr.step)) + " units, so no marker is placed";
+            R.detail = "no floor within " + RangeText(pr) + " units in front of the door: no collision object over the point and no live navmesh surface at the door's height (outside, no land) in any of the " + steps +
+                       ", so no marker is placed";
+            return R;
+        }
+        if (noFloor + noNav == R.trace.size()) {
+            R.reason = "no_live_navmesh_in_range";
+            R.detail = "no live navmesh within " + RangeText(pr) + " units in front of the door: there is a floor, but in none of the " + steps + " does a live navmesh (not the dropped one) lie under the point at the floor's height, so no marker is placed";
             return R;
         }
     }

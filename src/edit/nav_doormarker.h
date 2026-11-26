@@ -161,6 +161,7 @@ struct DoorFrame {
 // The plane normal is the door's horizontal local axis with the smallest extent. The visible side is THE side the existing
 // marker is on (the marker is very reliable). Only when the marker lies on the plane (within 1 unit) or there is none does
 // the door's local +Y decide (the fallback; sideFromMarker is false then).
+// Equal extents (a base with all-zero bounds has no thickness) are a tie that local Y wins: a door faces along its local Y.
 DoorFrame ComputeDoorFrame(const Obb& door, const V3* existingMarker);
 
 struct StepTrace {
@@ -179,7 +180,7 @@ struct Result {
     float rotZ = 0;           // its heading: facing away from the door
     int steps = 0;            // the step that placed it (1..maxSteps)
     bool alreadyFine = false; // the existing marker already registers on a live navmesh: nothing to do (pos is it)
-    // Not placed: why (manual_door_plane, no_floor_in_range, no_step_qualified).
+    // Not placed: why (manual_door_plane, no_floor_in_range, no_live_navmesh_in_range, no_step_qualified).
     std::string reason, detail;
     DoorFrame frame;
     std::string floorRef, floorSource;  // interior, when placed: the floor under the marker (empty for navmesh) and where it came from (nif, obnd, navmesh)
@@ -190,7 +191,7 @@ struct Result {
 // for a marker at p. navs: the live navmeshes (not the dropped one).
 bool RegistersOnLiveNav(const std::vector<navfin::Nav>& navs, V3 p);
 
-// The search range, step x maxSteps, as text (300 with the defaults): the number the no_floor_in_range reason names.
+// The search range, step x maxSteps, as text (300 with the defaults): the number the no_floor_in_range and no_live_navmesh_in_range reasons name.
 std::string RangeText(const Params& pr);
 
 // The procedure. navs: the live navmeshes around the door other than the dropped one (their grids are built here when

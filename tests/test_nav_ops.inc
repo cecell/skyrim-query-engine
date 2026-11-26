@@ -241,6 +241,7 @@ struct SkyOpts {
     bool markerFix = false;       // what the door-marker procedure needs: a box on the door base, land in C, a navmesh 000803 east of the marker
     bool portalDoor = false;      // the door base is a walk-into (portal-type) door: the Automatic Door flag and an AutoLoadMarker model
     bool noLand = false;          // with markerFix: no LAND record in C, so no step has ground (every step of the marker search ends no_land)
+    bool noLiveNav = false;       // with markerFix: no navmesh 000803 east of the marker (the land is there, but no live navmesh in the search's range)
     bool cleanParts = false;      // a navmesh 000804 in C of two disconnected parts, every edge consistent, with a stale portal into E (so finalize changes it)
 };
 
@@ -295,7 +296,7 @@ void WriteSky(NopsWorld& w, const SkyOpts& o = {}) {
     if (o.replacement) cc.navs.push_back({0x802, g});
     const Mesh east = EastMesh();
     if (o.markerFix) {
-        cc.navs.push_back({0x803, east});
+        if (!o.noLiveNav) cc.navs.push_back({0x803, east});
         if (!o.noLand) cc.refs = LandRec(0x150);
     }
     if (o.cleanParts) cc.navs.push_back({0x804, PartsMesh()});
@@ -322,7 +323,7 @@ void WriteSky(NopsWorld& w, const SkyOpts& o = {}) {
     // The first Group(Label("CELL")) is a top group: two of them are written; the second holds the other interior cell.
     std::vector<Bytes> nvmi{Nvmi({0x800}, c), Nvmi({0x801}, e)};
     if (o.replacement) nvmi.push_back(Nvmi({0x802}, g));
-    if (o.markerFix) nvmi.push_back(Nvmi({0x803}, east));
+    if (o.markerFix && !o.noLiveNav) nvmi.push_back(Nvmi({0x803}, east));
     if (o.cleanParts) nvmi.push_back(Nvmi({0x804}, PartsMesh()));
     Bytes doorBody = Sub("EDID", Str("TestDoor"));
     if (o.markerFix) doorBody = Join({doorBody, Sub("OBND", ObndBytes(-5, -50, 0, 5, 50, 200))});
@@ -1190,6 +1191,34 @@ void TestNavOpsNoFloorInRange() {
     CHECK(!HasRec(run.Out(), 0x501) || FloatAt(BytesOf(run.Out(), 0x501, "XTEL"), 4) == 3500.0f);
 }
 
+// Land in front of the door but no live navmesh anywhere in the search's range: not "no floor" (there is ground) but no_live_navmesh_in_range, the range named; refused for
+// this door, listed in doors_for_manual_handling with range_units, the partner door untouched.
+void TestNavOpsNoLiveNavmeshInRange() {
+    NopsWorld w(L"skqeedit_nops15m");
+    SkyOpts so;
+    so.markerFix = true;
+    so.noLiveNav = true;
+    WriteSky(w, so);
+    w.LoadOrder({});
+    NopRun run(w, kDrop);
+    CHECK(run.r.ok);
+    if (!run.r.ok) {
+        printf("  %s: %s\n", run.r.code.c_str(), run.r.message.c_str());
+        return;
+    }
+    CHECK(run.Get("door_markers_moved") && run.Get("door_markers_moved")->Items().empty());
+    const Value* man = run.Get("doors_for_manual_handling");
+    CHECK(man && man->Items().size() == 1);
+    if (man && man->Items().size() == 1) {
+        const Value& m = man->Items()[0];
+        CHECK(m.Find("reason") && m.Find("reason")->AsString() == "no_live_navmesh_in_range");
+        CHECK(m.Find("detail") && m.Find("detail")->AsString().find("no live navmesh within 300 units in front of the door: there is a floor") != std::string::npos);
+        CHECK(m.Find("range_units") && std::fabs(m.Find("range_units")->AsFloat() - 300.0) < 1e-3);
+    }
+    CHECK(Warned(run.r, "no live navmesh within 300 units in front of the door", "Place it by hand"));
+    CHECK(!HasRec(run.Out(), 0x501) || FloatAt(BytesOf(run.Out(), 0x501, "XTEL"), 4) == 3500.0f);
+}
+
 // island_data_box_only_for and the box-only warning name only the navmeshes whose island section finalize wrote as a box only: a drop in a cell where nothing
 // overlaps (here the cell's only other navmesh is far away) says nothing of the kind.
 void TestNavOpsBoxOnlyOnlyWhenTaken() {
@@ -1223,6 +1252,83 @@ void TestNavOpsRefusesCleanParts() {
     NopRun run(w, kDrop);
     CHECK(!run.r.ok && run.r.code == "clean_disconnected_parts");
     CHECK(run.r.message.find("navmesh Skyrim.esm:000804 has 2 disconnected parts whose edges are all consistent; the Creation Kit would split it into separate navmeshes with new FormIDs on its next save; skqeedit does not do that split.") != std::string::npos);
+    // The refusal writes nothing: the empty patch comes back byte for byte.
+    CHECK(Same(run.Out(), EmptyPatch()));
+    // Patch no (the plugin itself is the document, here Update.esm with an override of C's navmesh): the same refusal, the document untouched.
+    {
+        NopsWorld w2(L"skqeedit_nops_cp2");
+        SkyOpts so2;
+        so2.cleanParts = true;
+        WriteSky(w2, so2);
+        WriteOverride(w2, L"Update.esm", 1, {"Skyrim.esm"}, {{0x100, 0, 0, {{0x800, Flat(7)}}, {}, {}}});
+        w2.LoadOrder({});
+        Bytes upd;
+        {
+            std::ifstream in(w2.dir / L"Update.esm", std::ios::binary);
+            upd.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+        }
+        NopRun no(w2, R"({"op":"drop-navmesh","navmesh":"Skyrim.esm:000800","patch":"no"})", upd, "Update.esm");
+        CHECK(!no.r.ok && no.r.code == "clean_disconnected_parts");
+        CHECK(Same(no.Out(), upd));
+    }
+    // undelete-navmesh goes through the same finalize: Update.esm deletes C's navmesh, the undelete (a drop of it) writes 000804 (its stale portal), refused, untouched.
+    {
+        NopsWorld w3(L"skqeedit_nops_cp3");
+        SkyOpts so3;
+        so3.cleanParts = true;
+        WriteSky(w3, so3);
+        {
+            Bytes cell = Join({Sub("EDID", Str("Cell")), Sub("DATA", Bytes{0, 0}), Sub("XCLC", navfin_tests::Xclc(0, 0))});
+            Bytes c = Join({Rec("CELL", 0, 0x100, cell), Group(0x100, 6, Group(0x100, 9, DeletedNavm(0x800)))});
+            Bytes pc = Rec("CELL", 0x400, 0x200, Join({Sub("EDID", Str("Persistent")), Sub("DATA", Bytes{0, 0}), Sub("XCLC", navfin_tests::Xclc(0, 0))}));
+            Bytes world = Group(Label("WRLD"), 0, Join({Rec("WRLD", 0, kWorldId, Sub("EDID", Str("Tamriel"))), Group(kWorldId, 1, Join({pc, Group(0, 4, Group(0, 5, c))}))}));
+            WriteStub(w3.dir / L"Update.esm", 1, {"Skyrim.esm"}, world);
+        }
+        w3.LoadOrder({});
+        NopRun un(w3, R"({"op":"undelete-navmesh","navmesh":"Skyrim.esm:000800","patch":"yes"})");
+        CHECK(!un.r.ok && un.r.code == "clean_disconnected_parts");
+        CHECK(Same(un.Out(), EmptyPatch()));
+    }
+}
+
+// The navmesh a drop moves to the bottom of the world is exempt from that refusal: its parts all go down with it, and a split would only make more navmeshes there. The drop of
+// the clean multi-part navmesh 000804 itself succeeds, with a warning and the report field; the plugin does hold it at z -29999.
+void TestNavOpsDropsCleanPartsNavmesh() {
+    NopsWorld w(L"skqeedit_nops_cp4");
+    SkyOpts so;
+    so.cleanParts = true;
+    WriteSky(w, so);
+    w.LoadOrder({});
+    NopRun run(w, R"({"op":"drop-navmesh","navmesh":"Skyrim.esm:000804","patch":"yes","door-markers":"report"})");
+    CHECK(run.r.ok);
+    if (!run.r.ok) {
+        printf("  %s: %s\n", run.r.code.c_str(), run.r.message.c_str());
+        return;
+    }
+    const Value* dc = run.Get("dropped_navmesh_has_clean_disconnected_parts");
+    CHECK(dc && dc->Items().size() == 1);
+    if (dc && dc->Items().size() == 1) {
+        CHECK(dc->Items()[0].Find("navmesh") && dc->Items()[0].Find("navmesh")->AsString() == "Skyrim.esm:000804");
+        CHECK(dc->Items()[0].Find("disconnected_parts") && dc->Items()[0].Find("disconnected_parts")->AsInt() == 2);
+    }
+    CHECK(Warned(run.r, "the dropped navmesh Skyrim.esm:000804 has 2 disconnected parts", "split it into separate navmeshes"));
+    // The multi-part note says it is the dropped navmesh, not an inconsistent edge.
+    CHECK(Warned(run.r, "the dropped navmesh (see dropped_navmesh_has_clean_disconnected_parts)") && !Warned(run.r, "an inconsistent edge"));
+    PNav f = ReadNav(run.Out(), 0x804);
+    CHECK(f.found && MinZ(f) <= -29000.0f);
+    // The same drop with patch no (Update.esm holds an override of the navmesh and is the document): the same exemption.
+    {
+        WriteOverride(w, L"Update.esm", 1, {"Skyrim.esm"}, {{0x100, 0, 0, {{0x804, PartsMesh()}}, {}, {}}});
+        Bytes upd;
+        {
+            std::ifstream in(w.dir / L"Update.esm", std::ios::binary);
+            upd.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+        }
+        NopRun no(w, R"({"op":"drop-navmesh","navmesh":"Skyrim.esm:000804","patch":"no","door-markers":"report"})", upd, "Update.esm");
+        CHECK(no.r.ok);
+        if (!no.r.ok) printf("  %s: %s\n", no.r.code.c_str(), no.r.message.c_str());
+        else CHECK(no.Get("dropped_navmesh_has_clean_disconnected_parts") != nullptr);
+    }
 }
 
 // A door whose XNDP names the dropped navmesh keeps no pointer at it: the original navmesh has no door link for it, the Override
@@ -2095,8 +2201,10 @@ void RunNavOpsTests() {
     TestNavOpsDoorMarkerFix();
     TestNavOpsPortalDoor();
     TestNavOpsNoFloorInRange();
+    TestNavOpsNoLiveNavmeshInRange();
     TestNavOpsBoxOnlyOnlyWhenTaken();
     TestNavOpsRefusesCleanParts();
+    TestNavOpsDropsCleanPartsNavmesh();
     TestNavOpsStaleXndp();
     TestNavOpsCellWinners();
     TestNavOpsWinningCopy();
