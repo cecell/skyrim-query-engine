@@ -292,10 +292,11 @@ inline void Run() {
         Bytes so;
         so.add(CellWithRefs(0x1A010, "TsRefCell", false, 0, Rec("REFR", 0x1A110, Sub("NAME", Bytes().u32(0xC00)))));
         so.add(CellWithRefs(0x1A011, "TsEmptyCell", false, 0, Bytes()));
-        Bytes gg = CellWithRefs(0x1A020, "TgRefCell", false, 0, Rec("REFR", 0x1A120, Sub("NAME", Bytes().u32(0xC00))));
+        Bytes gg = CellWithRefs(0x1A020, "TgRefCell", false, 0, Rec("REFR", 0x1A120, Sub("NAME", Bytes().u32(0xC00))).add(BedRef(0x1A121, 0xF20, 0xE00, -1)));
         skyrim.add(Group("WRLD", 0, Wrld(0x01691D, "WindhelmWorld", wh).add(Wrld(0x037EDF, "RenamedSolitudeWorld", so)).add(Wrld(0x0204C7, "FallowstoneCaveWorldEnd", gg))));
         skyrim.add(Group("LCTN", 0, Lctn(0xD10, "WindhelmLocation", 0)));
-        skyrim.add(Group("CELL", 0, CellWithRefs(0x1A030, "TwInnInterior", true, 0xD10, Bytes())));
+        // the location's home: RelSon's bed and RelMom (a potential spouse) are indoors, where no worldspace reaches
+        skyrim.add(Group("CELL", 0, CellWithRefs(0x1A030, "TwInnInterior", true, 0xD10, BedRef(0x1A130, 0xF20, 0xE02, -1).add(Rec("ACHR", 0x1A131, Sub("NAME", Bytes().u32(0xE01)))))));
     }
     // a female Skyrim.esm NPC with a sword: Mod.esp overrides it
     // its DEST differs from the override's only in the bytes named unknown, which "conflicts of" leaves out
@@ -658,10 +659,19 @@ inline void Run() {
     CHECK(a.resolved.find("4 placed records") != std::string::npos && a.table.rows.size() == 4);  // a door, a bed, an NPC, a navmesh
     a = ask("navmeshes in Windhelm");
     CHECK(a.table.rows.size() == 1 && a.table.rows[0][1].find("TwNavmCell") != std::string::npos);
-    a = ask("who lives in Windhelm city");
-    CHECK(a.resolved.find("beds owned by an NPC 1") != std::string::npos && a.interpreted.find("WindhelmWorld") != std::string::npos);
-    a = ask("potential spouses in Windhelm");  // RelDad is placed in a cell with a REFR; RelMom's cell has none
-    CHECK(a.table.rows.size() == 1 && a.table.rows[0][0].find("RelDad") != std::string::npos && a.note.find("2 of its 4 cells") != std::string::npos);
+    // homes are interiors: "who lives in" and the faction shortcuts keep the location of the name, every phrasing
+    for (const char* q : {"who lives in Windhelm", "who lives in Windhelm city", "who lives in the city of Windhelm"}) {
+        a = ask(q);
+        CHECK(a.resolved.find("beds owned by an NPC 1") != std::string::npos && Cell5(a, "TwInnInterior", 3).find("RelSon") != std::string::npos);
+        CHECK(a.interpreted.find("WindhelmLocation") != std::string::npos && a.interpreted.find("not the worldspace") != std::string::npos);
+        CHECK(Cell5(a, "TwRefCell", 0) == "<none>");  // RelDad's bed in the world is not the location's
+    }
+    a = ask("who lives in Giant's Grove");  // no location of that name: the world's occupied cells
+    CHECK(a.resolved.find("beds owned by an NPC 1") != std::string::npos && a.interpreted.find("FallowstoneCaveWorldEnd") != std::string::npos);
+    a = ask("potential spouses in Windhelm city");  // RelMom stands in the location's interior
+    CHECK(a.table.rows.size() == 1 && a.table.rows[0][0].find("RelMom") != std::string::npos && a.interpreted.find("not the worldspace") != std::string::npos);
+    a = ask("beds in Windhelm");  // a compound type word (CONT, FURN, STAT named bed): not the world handler
+    CHECK(a.resolved.find("worldspace") == std::string::npos);
     // the FormID is the key: Solitude's EditorID is renamed in this plugin; the table's EditorID and the current one work too
     a = ask("cells of the city of solitude");
     CHECK(a.table.rows.size() == 2 && a.resolved.find("RenamedSolitudeWorld") != std::string::npos);
@@ -675,7 +685,7 @@ inline void Run() {
     a = ask("cells in Giant's Grove");
     CHECK(a.table.rows.size() == 1 && a.resolved.find("FallowstoneCaveWorldEnd") != std::string::npos);
     a = ask("what is in the giants grove");
-    CHECK(a.resolved.find("1 placed records") != std::string::npos);
+    CHECK(a.resolved.find("2 placed records") != std::string::npos);
     a = ask("doors in the Giant\u2019s Grove");
     CHECK(a.table.rows.size() == 1);
     a = ask("cells in giants grove city");  // not a city: no world reading

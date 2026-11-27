@@ -5252,7 +5252,9 @@ struct Engine::Impl {
         std::string type;
         if (!head.empty()) {
             type = TypeLookup(Join(head, " "));
-            if (type.empty()) return false;
+            // a compound type word (bed = CONT,FURN,STAT named bed, chest...) is not one record type: those are mostly
+            // interiors and keep the other readings
+            if (type.empty() || type.find_first_of(",|") != std::string::npos) return false;
         }
         const std::vector<int64_t> cells = WorldCells(h.key, true);
         const int64_t all = WorldCellCount(h.key);
@@ -5675,13 +5677,18 @@ struct Engine::Impl {
         std::string placeLabel;
         std::string worldNote, worldInterp;
         WorldHit wh;
-        if (!placeName.empty() && FindWorld(QWords(placeName), &wh)) {  // a world: its cells that hold a placed REFR or NAVM
+        // these NPCs mostly stand indoors (homes, inns), which a worldspace never holds: the location of the name wins
+        // ("Riften city" too); a world name with no such location reads the world's occupied cells
+        const bool world = !placeName.empty() && FindWorld(QWords(placeName), &wh);
+        if (world) placeName = wh.core;
+        if (world && FindPlaces(placeName).empty()) {
             const std::vector<int64_t> wc = WorldCells(wh.key, true);
             placeCellSet.insert(wc.begin(), wc.end());
             placeLabel = WorldLabel(wh);
             worldNote = WorldThingsNote(wc.size(), WorldCellCount(wh.key));
             worldInterp = WorldInterp(wh, label + " placed in");
         } else if (!placeName.empty()) {
+            if (world) worldNote = "\"" + wh.w->name + "\" also names a worldspace; the location was used because its interiors hold most of these NPCs.";
             std::vector<int64_t> places = FindPlaces(placeName);
             if (places.empty()) return false;
             if (places.size() > 1) {
@@ -5704,6 +5711,7 @@ struct Engine::Impl {
             std::vector<PlaceCell> cells = CellsOfPlace(places[0], nullptr, nullptr);
             for (const auto& c : cells) placeCellSet.insert(c.key);
             placeLabel = Label(places[0]);
+            if (world) worldInterp = label + " placed in the location " + placeLabel + "; the location was used, not the worldspace " + WorldLabel(wh) + ", because these NPCs are mostly in interior cells";
         }
         std::string pno;
         if (!pluginName.empty()) {
@@ -5757,7 +5765,8 @@ struct Engine::Impl {
         FinishRows(a, question, offset, page, head);
         a->note = "Members of " + factionEdid + " (NPC_ SNAM, winning copy)" + (placeName.empty() ? "" : "; placed = an ACHR of the NPC sits in a cell of the place (its cells by location, plus load-door interiors)") +
                   ". " + std::to_string(withTpl) + " of them have a template NPC (TPLT), " + std::to_string(lvlnTpl) + " of those a leveled NPC (LVLN) whose NPCs come from the list.";
-        if (!worldNote.empty()) a->note += " " + worldNote, a->interpreted = worldInterp;
+        if (!worldNote.empty()) a->note += " " + worldNote;
+        if (!worldInterp.empty()) a->interpreted = worldInterp;
         a->sql = "(faction shortcut)";
         return true;
     }
@@ -5922,15 +5931,21 @@ struct Engine::Impl {
             std::string where;
             WorldHit wh;
             std::vector<int64_t> places;
-            if (FindWorld(nm, &wh)) {  // a world: its cells that hold a placed REFR or NAVM
+            // homes are interiors, which a worldspace never holds: the location of the name wins here ("Riften city"
+            // and "the city of Riften" too); a world name with no such location reads the world's occupied cells
+            const bool world = FindWorld(nm, &wh);
+            places = FindPlaces(world ? wh.core : name);
+            if (world && !places.empty()) {
+                worldInterp = "who lives in the location " + Label(places.size() == 1 ? places[0] : places[static_cast<size_t>(std::clamp(forcedPick, 0, static_cast<int>(places.size()) - 1))]) +
+                              "; the location was used, not the worldspace " + WorldLabel(wh) + ", because homes are interior cells and a worldspace has none";
+                worldNote = "\"" + wh.w->name + "\" also names a worldspace; the location was used because its interiors hold the homes.";
+            } else if (world) {
                 const std::vector<int64_t> wc = WorldCells(wh.key, true);
                 cells.insert(wc.begin(), wc.end());
                 where = WorldLabel(wh);
                 worldNote = WorldThingsNote(wc.size(), WorldCellCount(wh.key));
                 worldInterp = WorldInterp(wh, "who lives in");
                 if (cells.empty()) cells.insert(-1);
-            } else {
-                places = FindPlaces(name);
             }
             if (!places.empty()) {
                 if (places.size() > 1) {
@@ -5964,7 +5979,8 @@ struct Engine::Impl {
         FinishRows(a, question, offset, page, head);
         a->note = "A bed is a placed ref whose base furniture has the Sleep Marker flag (so bedrolls and hammocks count). The owner is the ref's own, else the cell's; a faction owner lists the members "
                   "(rank >= the ref's minimum rank when set) that have a placed ref (ACHR) in these cells; if none is placed here, one row says \"N members, none placed here\".";
-        if (!worldNote.empty()) a->note += " " + worldNote, a->interpreted = worldInterp;
+        if (!worldNote.empty()) a->note += " " + worldNote;
+        if (!worldInterp.empty()) a->interpreted = worldInterp;
         a->sql = "(who lives)";
         return true;
     }
