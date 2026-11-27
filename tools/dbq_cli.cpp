@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <map>
 #include <regex>
 #include <string>
 #include <thread>
@@ -266,21 +267,32 @@ std::string DbLine(const skqe::dbq::DbInfo& d, const char* label) {
     if (!d.ok) return "";
     std::string name = U8(d.path);
     size_t s = name.find_last_of("\\/");
-    std::string at = d.builtAt.substr(0, 16);
-    for (auto& c : at)
-        if (c == 'T') c = ' ';
+    const std::string at = skqe::dbq::LocalTimeText(d.builtAt);  // local time, with its offset from UTC
     return std::string(label) + (s == std::string::npos ? name : name.substr(s + 1)) + "  (built " + at + ")";
 }
 
+// Every family under its group (groups in the order they first appear): its first wording, and a filled-in
+// example question (its first self-test) when it has one.
 void PrintFamilies(Engine& e, const std::string& filter) {
-    std::string group;
+    std::vector<std::string> groups;
+    std::map<std::string, std::vector<Engine::FamilyInfo>> byGroup;
     for (const auto& f : e.Families()) {
         if (!filter.empty() && f.group.find(filter) == std::string::npos && f.id.find(filter) == std::string::npos) continue;
-        if (f.group != group) {
-            group = f.group;
-            Out(std::string("\n  ") + BOLD + group + RESET + "\n");
+        if (!byGroup.count(f.group)) groups.push_back(f.group);
+        byGroup[f.group].push_back(f);
+    }
+    for (const auto& g : groups) {
+        Out(std::string("\n  ") + BOLD + g + RESET + "\n");
+        for (const auto& f : byGroup[g]) {
+            std::string line = std::string("   ") + (f.available ? "" : DIM) + f.example;
+            if (!f.sample.empty() && f.sample != f.example) {
+                if (f.example.size() < 36) line += std::string(36 - f.example.size(), ' ');
+                line += std::string(f.available ? DIM : "") + "  e.g. " + f.sample;
+            }
+            line += RESET;
+            if (!f.available) line += std::string(DIM) + "  (needs the " + f.db + " db)" + RESET;
+            Out(line + "\n");
         }
-        Out(std::string("   ") + (f.available ? "" : DIM) + f.example + RESET + (f.available ? "" : std::string(DIM) + "  (needs the " + f.db + " db)" + RESET) + "\n");
     }
     Out("\n");
 }
@@ -928,7 +940,8 @@ or answers each question by reading the plugins it needs, which is slow.
   skqe dbq --next | --prev | --page N | --all     page through the last answer
   skqe dbq "only missing"        narrow the last question (follow-ups work here too)
   skqe dbq 2                     pick choice 2 of the last answer
-  skqe dbq --list [word]         every question it knows, with an example of each
+  skqe dbq --list [word]         every question it knows: its first wording, and an
+                                 example (e.g. ...); word: only the groups / ids with it
   skqe dbq --what <word>         what a word means to it (type, keywords, synonym, value...)
 
   --db <file.db>                 use this database for this question (repeat for both)

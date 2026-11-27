@@ -10,6 +10,7 @@
 #include <sstream>
 
 #include "pattern_value.h"
+#include "settings.h"
 
 namespace skqe {
 namespace {
@@ -300,7 +301,7 @@ StagingEnv CurrentStagingEnv() {
     e.appData = EnvVar(L"APPDATA");
     e.localAppData = EnvVar(L"LOCALAPPDATA");
     e.programData = EnvVar(L"PROGRAMDATA");
-    if (!e.localAppData.empty()) e.settingsFile = e.localAppData + L"\\skqe\\settings.json";
+    e.settingsFile = SettingsFile();  // the settings module's file: follows --settings and SKQE_SETTINGS_DIR
     e.mo2CurrentInstance = Utf8(RegString(HKEY_CURRENT_USER, L"Software\\Mod Organizer Team\\Mod Organizer", L"CurrentInstance"));
     return e;
 }
@@ -321,28 +322,8 @@ bool SaveStagingSettings(const StagingEnv& env, const StagingSettings& settings,
         *error = "nowhere to save settings: LOCALAPPDATA isn't set";
         return false;
     }
-    Value v = Value::Map();
-    if (!settings.data.empty()) v.Set("data", Value::Str(Utf8(settings.data)));
-    if (!settings.staging.empty()) v.Set("staging", Value::Str(Utf8(settings.staging)));
-    std::string text;
-    WriteJson(v, &text);
-    text += "\n";
-    size_t slash = env.settingsFile.find_last_of(L'\\');
-    if (slash != std::wstring::npos) CreateDirectoryW(env.settingsFile.substr(0, slash).c_str(), nullptr);
-    const std::wstring temp = env.settingsFile + L".tmp";
-    {
-        std::ofstream f(temp, std::ios::binary);
-        f << text;
-        if (!f.good()) {
-            *error = "cannot write " + Utf8(temp);
-            return false;
-        }
-    }
-    if (!MoveFileExW(temp.c_str(), env.settingsFile.c_str(), MOVEFILE_REPLACE_EXISTING)) {
-        *error = "cannot write " + Utf8(env.settingsFile);
-        return false;
-    }
-    return true;
+    // Only these two keys change; every other setting in the file is kept.
+    return SetSettings({{"data", Utf8(settings.data)}, {"staging", Utf8(settings.staging)}}, error, env.settingsFile);
 }
 
 bool ResolveDataFolder(const std::wstring& dataIn, const StagingEnv& env, std::wstring* out, std::string* error) {

@@ -34,6 +34,7 @@
 
 namespace skqe {
 namespace {
+constexpr int kBuildBusyMs = 10000;  // how long a build waits out another connection's lock on the file it writes
 
 constexpr int kSchemaVersion = 19;  // 19: forms.id (kFormIdBase + plugin_no * 2^24 + record index); type and child tables are
                                     // views over the physical t_<name> tables keyed by forms.id (see db_schema.h);
@@ -2643,6 +2644,7 @@ bool BuildEarly(const BuildOptions& opt, const std::wstring& data, const std::ve
 
     Db db;
     if (!db.Open(tmp, error)) return false;
+    sqlite3_busy_timeout(db.raw(), kBuildBusyMs);  // a reader peeking at the file must not fail the build (see BuildDb)
     if (!db.Exec("PRAGMA page_size=8192; PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF;"
                  "PRAGMA locking_mode=EXCLUSIVE; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-262144; PRAGMA threads=8;",
                  error) ||
@@ -2880,6 +2882,10 @@ int BuildDb(const BuildOptions& opt, std::string* error) {
     {
         Db db;
         if (!db.Open(tmp, error)) return 1;
+        // Until its first write takes the exclusive lock (locking_mode=EXCLUSIVE keeps it from then on), another
+        // program reading the new file (a status check, a tool polling X.db.building) can hold a shared lock for an
+        // instant; without a wait the schema write failed with "database is locked" and the whole build with it.
+        sqlite3_busy_timeout(db.raw(), kBuildBusyMs);
         if (!db.Exec("PRAGMA page_size=8192; PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF;"
                      "PRAGMA locking_mode=EXCLUSIVE; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-262144; PRAGMA threads=8;",
                      error) ||

@@ -2943,13 +2943,13 @@
    "options": {
     "active_only": "",
     "inactive_only": {
-     "sql": "SELECT p.name AS plugin, CASE WHEN p.file_exists THEN 'not active' ELSE 'missing' END AS status, p.num_records AS records FROM plugins p WHERE p.load_order IS NULL {opts} ORDER BY p.name"
+     "sql": "SELECT p.name AS plugin, CASE WHEN p.file_exists THEN 'not active' ELSE 'missing' END AS status, p.num_records AS header_records FROM plugins p WHERE p.load_order IS NULL {opts} ORDER BY p.name"
     },
     "largest_first": {
-     "order": "ORDER BY p.num_records DESC"
+     "order": "ORDER BY p.form_count DESC"
     }
    },
-   "sql": "SELECT p.load_order, CASE WHEN p.is_light THEN printf('FE %03X', p.mod_index) ELSE printf('%02X', p.mod_index) END AS mod_index, p.name AS plugin, trim(CASE WHEN p.is_master THEN 'ESM ' ELSE '' END || CASE WHEN p.is_light THEN 'ESL' ELSE '' END) AS flags, p.num_records AS records, (SELECT count(*) FROM plugin_masters WHERE plugin_no = p.plugin_no) AS masters FROM plugins p WHERE p.load_order IS NOT NULL {opts} {order}",
+   "sql": "SELECT p.load_order, CASE WHEN p.is_light THEN printf('FE %03X', p.mod_index) ELSE printf('%02X', p.mod_index) END AS mod_index, p.name AS plugin, trim(CASE WHEN p.is_master THEN 'ESM ' ELSE '' END || CASE WHEN p.is_light THEN 'ESL' ELSE '' END) AS flags, p.form_count AS records, (SELECT count(*) FROM plugin_masters WHERE plugin_no = p.plugin_no) AS masters FROM plugins p WHERE p.load_order >= 0 {opts} {order}",
    "order": "ORDER BY p.load_order",
    "wordings": [
     "load order",
@@ -3597,6 +3597,7 @@
    },
    "sql": "SELECT o.name || ':' || printf('%06X', a.form_key & 16777215) AS form, a.type, a.edid, (SELECT r.name FROM forms w JOIN plugins r ON r.plugin_no = w.plugin_no WHERE w.form_key = a.form_key AND w.is_winner) AS winner FROM forms a JOIN forms b ON b.form_key = a.form_key JOIN plugins o ON o.plugin_no = a.form_key >> 24 WHERE a.plugin_no IN (SELECT id FROM s_plugin) AND b.plugin_no IN (SELECT id FROM s_plugin2) {opts} ORDER BY a.type, a.edid",
    "note": "Both plugins have a copy of these records; use 'conflicts of <record>' to see which fields differ.",
+   "note_none": "The two plugins share no records, so they can't conflict.",
    "wordings": [
     "do {plugin} and {plugin2} conflict",
     "conflicts between {plugin} and {plugin2}",

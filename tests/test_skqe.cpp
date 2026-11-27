@@ -31,6 +31,7 @@
 #include "plugin.h"
 #include "sqlite3.h"
 #include "staging_find.h"
+#include "settings.h"
 #include "strings.h"
 #include "test_db_sync.inc"
 #include "test_db_watch.inc"
@@ -1597,6 +1598,9 @@ void TestEarlyDb(const std::wstring& patterns) {
                 got = 1;
             if (got != 1) return;
             // Hold it until the full build has committed and closed its file (its lock is exclusive until then).
+            // Polling X.db.building takes a shared lock on it every millisecond, so this also checks that a reader
+            // peeking at the new file can't fail the build: before the build waited out such a lock, its schema
+            // write failed with "database is locked" whenever a poll landed on it (about 1 run in 4).
             reader = std::thread([&] {
                 const std::string tmp = Utf8(out + L".building");
                 for (int i = 0; i < 120000 && !stop; ++i) {
@@ -1936,6 +1940,29 @@ void TestSearch() {
     saved.staging = staging;
     CHECK(SaveStagingSettings(env, saved, &err));
     CHECK(LoadStagingSettings(env).staging == staging);
+    {
+        // Saving the folders keeps every other setting in the file (it once rewrote the file with only these two).
+        std::ofstream o(env.settingsFile, std::ios::binary);
+        o << "{\"output.dir\": \"D:/out\", \"diagnostic\": true, \"data\": \"x\"}\n";
+    }
+    CHECK(SaveStagingSettings(env, saved, &err));
+    {
+        std::ifstream i(env.settingsFile, std::ios::binary);
+        const std::string text((std::istreambuf_iterator<char>(i)), std::istreambuf_iterator<char>());
+        CHECK(text.find("output.dir") != std::string::npos && text.find("diagnostic") != std::string::npos);
+    }
+    CHECK(LoadStagingSettings(env).data == data && LoadStagingSettings(env).staging == staging);
+    CHECK(SaveStagingSettings(env, StagingSettings(), &err));  // --clear: only data and staging go
+    {
+        std::ifstream i(env.settingsFile, std::ios::binary);
+        const std::string text((std::istreambuf_iterator<char>(i)), std::istreambuf_iterator<char>());
+        CHECK(text.find("output.dir") != std::string::npos && text.find("\"data\"") == std::string::npos &&
+              text.find("\"staging\"") == std::string::npos);
+    }
+    CHECK(SaveStagingSettings(env, saved, &err));
+    int knowsBoth = 0;
+    for (const auto& k : KnownSettings()) knowsBoth += std::string(k.key) == "data" || std::string(k.key) == "staging";
+    CHECK(knowsBoth == 2);
     StagingResult found;
     CHECK(FindStaging(L"", "", env, &found, &err) && found.chosen.manager == "manual" && found.chosen.staging == staging && found.data == data);
     CHECK(!FindStaging(L"", "vortex", env, &found, &err));  // asking for a manager skips the saved folder
@@ -1943,6 +1970,53 @@ void TestSearch() {
     CHECK(SaveStagingSettings(env, saved, &err));
     found = StagingResult();
     CHECK(!FindStaging(L"", "", env, &found, &err) && err.find("saved staging") != std::string::npos);
+}
+
+// Field paths of skqe export --fields: [n] on a repeating subrecord picks an occurrence, [n] on a list value
+// indexes inside it, and a sub-field name in the wrong case still finds the field.
+void TestGatherField() {
+    auto cond = [](int64_t func) {
+        Value v = Value::Map();
+        v.Set("func_idx", Value::Int(func));
+        v.Set("Faction", Value::Str("Skyrim.esm:0F1ABC"));
+        return v;
+    };
+    std::vector<Field> fields;
+    auto add = [&](const char* sig, Value v) {
+        Field f;
+        f.sig = sig;
+        f.value = std::move(v);
+        f.decoded = true;
+        fields.push_back(std::move(f));
+    };
+    add("EDID", Value::Str("X"));
+    add("CTDA", cond(58));
+    add("CTDA", cond(629));
+    add("KWDA", Value::List({Value::Str("a"), Value::Str("b")}));
+    add("CNTO", Value::List({Value::Str("item1"), Value::Int(3)}));
+    add("CNTO", Value::List({Value::Str("item2"), Value::Int(1)}));
+    add("SNAM", cond(1));
+    CHECK(GatherField(fields, "CTDA", "[0].func_idx").AsInt() == 58);
+    CHECK(GatherField(fields, "CTDA", "[1].func_idx").AsInt() == 629);
+    CHECK(GatherField(fields, "CTDA", "[1]").kind() == Value::Kind::Map);
+    CHECK(GatherField(fields, "CTDA", "[2]").IsNull());
+    CHECK(GatherField(fields, "CTDA", "[x]").IsNull());
+    CHECK(GatherField(fields, "CTDA", ".func_idx").Items().size() == 2);  // a name applies to every occurrence
+    CHECK(GatherField(fields, "ctda", "[0].func_idx").AsInt() == 58);
+    CHECK(GatherField(fields, "SNAM", "[0].func_idx").AsInt() == 1);      // a single occurrence is occurrence 0
+    CHECK(GatherField(fields, "KWDA", "[1]").AsString() == "b");          // inside the value, as before
+    const Value first = GatherField(fields, "CNTO", "[0]");               // list values: inside each, as before
+    CHECK(first.kind() == Value::Kind::List && first.Items().size() == 2 && first.Items()[1].AsString() == "item2");
+    CHECK(GatherField(fields, "SNAM", ".Faction").AsString() == "Skyrim.esm:0F1ABC");
+    CHECK(GatherField(fields, "SNAM", ".faction").AsString() == "Skyrim.esm:0F1ABC");  // any case
+    CHECK(GatherField(fields, "CTDA", "[0].FUNC_IDX").AsInt() == 58);
+    CHECK(GatherField(fields, "SNAM", ".nope").IsNull());
+    CHECK(GatherField(fields, "EDID", "").AsString() == "X");
+    Value exact = Value::Map();  // an exact match wins over one in another case
+    exact.Set("Rank", Value::Int(1));
+    exact.Set("rank", Value::Int(2));
+    CHECK(Select(exact, "rank").size() == 1 && Select(exact, "rank")[0].AsInt() == 2);
+    CHECK(Select(exact, "RANK").size() == 1 && Select(exact, "RANK")[0].AsInt() == 1);
 }
 
 void TestSearchFilters() {
@@ -2126,6 +2200,11 @@ int wmain(int argc, wchar_t** argv) {
         printf("%d passed, %d failed\n", g_passed, g_failed);
         return g_failed ? 1 : 0;
     }
+    if (const char* only = getenv("SKQE_TEST_ONLY"); only && std::string(only) == "dbqfields") {  // the dbq question tests
+        dbqfields::Run();
+        printf("%d passed, %d failed\n", g_passed, g_failed);
+        return g_failed ? 1 : 0;
+    }
     if (const char* only = getenv("SKQE_TEST_ONLY"); only && std::string(only) == "early") {  // the early database tests
         TestEarlyDb(patterns);
         printf("%d passed, %d failed\n", g_passed, g_failed);
@@ -2199,6 +2278,7 @@ int wmain(int argc, wchar_t** argv) {
     TestSearch();
     if (trace) fprintf(stderr, "test: %s\n", "TestSearchFilters");
     TestSearchFilters();
+    TestGatherField();
     if (trace) fprintf(stderr, "test: %s\n", "TestSnapshots");
     TestSnapshots();
     if (!g_fixtureDir.empty()) RemoveFixture(g_fixtureDir);

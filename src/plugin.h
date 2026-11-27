@@ -168,9 +168,17 @@ private:
 };
 
 // Walks a decoded value by a dotted path: "damage", "scripts.name",
-// "entries[2].level". A name applied to a list applies to every element.
+// "entries[2].level". A name applied to a list applies to every element. A
+// name matches a member exactly, else the member of that name in any case.
 // Returns every value found.
 std::vector<Value> Select(const Value& v, const std::string& path);
+
+// A field path's value in one record (skqe export --fields): every occurrence
+// of subrecord `sig` (any case), narrowed by `path` ("", ".damage", "[0].func_idx").
+// One value, a list for several, null for none. A leading [n] indexes inside the
+// value when an occurrence's value is a list (KWDA[0], CNTO[0]); otherwise it
+// picks the n-th occurrence (CTDA[0], LVLO[2], SNAM[1]).
+Value GatherField(const std::vector<Field>& fields, const std::string& sig, const std::string& path);
 
 // COED (an item's extra data in a container, leveled list, recipe, NPC or
 // quest): the owner's FormID at +0, then at +4 a Global's FormID when the owner

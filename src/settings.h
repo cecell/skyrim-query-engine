@@ -13,6 +13,7 @@
 //   build.threads     worker threads    }
 //   build.mo2, build.profile   the MO2 setup of build-db and build-assets
 //   build.staging, build.manager   build-assets' mod sources
+//   data, staging     the folders `skqe staging --set-data / --set-staging` saved
 #pragma once
 
 #include <string>
@@ -40,6 +41,11 @@ std::string GetSetting(const std::string& key);
 
 // Sets (empty value: removes) a setting. False when the file can't be written.
 bool SetSetting(const std::string& key, const std::string& value, std::string* error);
+
+// Sets (empty value: removes) several keys in one write, keeping every other
+// key. `file` empty: the settings file in use; else that file (tests).
+bool SetSettings(const std::vector<std::pair<std::string, std::string>>& changes, std::string* error,
+                 const std::wstring& file = std::wstring());
 
 // Every key in the file, in file order.
 std::vector<std::pair<std::string, std::string>> AllSettings();

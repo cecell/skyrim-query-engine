@@ -271,7 +271,8 @@ inline void Run() {
     }
     skyrim.add(Group("FACT", 0, Rec("FACT", 0x820, Sub("EDID", Zstring("TestGuildFaction")))));
     // a female Skyrim.esm NPC with a sword: Mod.esp overrides it
-    skyrim.add(Group("NPC_", 0, Npc(0xA00, "SkFemaleSword", true, {Cnto(kSword, 1)})));
+    // its DEST differs from the override's only in the bytes named unknown, which "conflicts of" leaves out
+    skyrim.add(Group("NPC_", 0, Npc(0xA00, "SkFemaleSword", true, {Cnto(kSword, 1), Sub("DEST", Bytes().u32(50).u8(1).u8(1).u8(0).u8(0))})));
     write("Skyrim.esm", skyrim);
 
     // Mod.esp (index 1): its own NPCs 0x01000800.., and the override of 0xA00
@@ -292,7 +293,7 @@ inline void Run() {
     npcs.add(NpcSkills(0x01000813, "SkillD", 1, 2, 0x01000800, {{0, 55}}));
     npcs.add(Npc(0x01000820, "GuildMember", false, {Sub("SNAM", Bytes().u32(0x820).u8(2).u8(0).u8(0).u8(0))}));
     npcs.add(NpcSkills(0x01000814, "SkillE", 2, 0, 0, {{0, 20}}));  // male, essential (flag 2)
-    npcs.add(Npc(0x00000A00, "SkFemaleSword", true, {Cnto(kSword, 1), Cnto(kArrow, 1)}));
+    npcs.add(Npc(0x00000A00, "SkFemaleSword", true, {Cnto(kSword, 1), Cnto(kArrow, 1), Sub("DEST", Bytes().u32(50).u8(1).u8(1).u8(7).u8(9))}));
     mod.add(Group("NPC_", 0, npcs));
     write("Mod.esp", mod);
 
@@ -698,6 +699,68 @@ inline void Run() {
         plain.rows = {{"Skyrim.esm:013475 Alvor", "text"}, {"not a record", "text"}};  // one non-record cell: the column is not split
         const dbq::Table p2 = dbq::SplitRecordColumns(plain);
         CHECK(p2.columns.size() == 2 && p2.rows[0][0] == "Skyrim.esm:013475 Alvor");
+    }
+
+    // "load order": the plugins only (not the game's own forms at -1), and the records each holds
+    a = ask("load order");
+    CHECK(a.kind == Answer::Kind::Rows && a.total == 2);
+    {
+        size_t plugin = 99, records = 99;
+        for (size_t i = 0; i < a.table.columns.size(); ++i) {
+            if (a.table.columns[i] == "plugin") plugin = i;
+            if (a.table.columns[i] == "records") records = i;
+        }
+        CHECK(plugin != 99 && records != 99);
+        bool mod = false;
+        for (const auto& r : a.table.rows) {
+            CHECK(r[plugin] != "SkyrimSE.exe");
+            if (r[plugin] == "Mod.esp") mod = r[records] == "15";
+        }
+        CHECK(mod);
+    }
+
+    // build times: local time, with the offset from UTC
+    CHECK(dbq::LocalTimeText("not a time") == "not a time");
+    {
+        const std::string t = dbq::LocalTimeText("2026-07-01T12:00:00Z");
+        CHECK(t.size() >= 20 && t.find(" UTC") == 16);
+        SYSTEMTIME u{}, l{};
+        u.wYear = 2026, u.wMonth = 7, u.wDay = 1, u.wHour = 12;
+        CHECK(SystemTimeToTzSpecificLocalTime(nullptr, &u, &l));
+        char want[8];
+        snprintf(want, sizeof(want), "%02u:%02u", l.wHour, l.wMinute);
+        CHECK(t.substr(11, 5) == want);
+    }
+
+    // "conflicts of" compares what export --conflicts compares: the CNTO differs, DEST.unknown is left out
+    a = ask("conflicts of Skyrim.esm:000A00");
+    CHECK(a.kind == Answer::Kind::Rows && a.total >= 1);
+    {
+        bool cnto = false, unknown = false;
+        for (const auto& r : a.table.rows) {
+            cnto = cnto || r[0].rfind("CNTO", 0) == 0;
+            unknown = unknown || r[0].find("unknown") != std::string::npos || r[0].find("DEST") != std::string::npos;
+        }
+        CHECK(cnto && !unknown);
+        if (!cnto || unknown)
+            for (const auto& r : a.table.rows) fprintf(stderr, "  conflicts of row: %s | %s\n", r[0].c_str(), r.size() > 1 ? r[1].c_str() : "");
+    }
+    // two plugins with no records in common: no "both have a copy" note
+    a = ask("do Skyrim.esm and Mod.esp conflict");
+    CHECK(a.kind == Answer::Kind::Rows && a.total >= 1 && a.note.find("Both plugins") != std::string::npos);
+    {
+        Bytes lone = Header({"Skyrim.esm"});
+        lone.add(Group("FACT", 0, Rec("FACT", 0x01000900, Sub("EDID", Zstring("LoneFaction")))));
+        write("Lone.esp", lone);
+        BuildOptions lo = o;
+        lo.out = (dir / "lone.db").wstring();
+        lo.plugins = {"Skyrim.esm", "Mod.esp", "Lone.esp"};
+        CHECK(BuildDb(lo, &err) == 0);
+        dbq::Engine le;
+        CHECK(le.LoadFamilies(&err) && le.Open({lo.out}, &err));
+        Answer n = le.Ask("do Mod.esp and Lone.esp conflict", nullptr, 0, 0);
+        CHECK(n.kind == Answer::Kind::Rows && n.total == 0 && n.note.find("share no records") != std::string::npos &&
+              n.note.find("Both plugins") == std::string::npos);
     }
 
     // paging an x_field answer through Run

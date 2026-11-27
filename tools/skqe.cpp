@@ -138,19 +138,8 @@ std::vector<FieldSpec> ParseFields(const std::string& s) {
     return out;
 }
 
-// Every occurrence of the field in a record, narrowed by the path; one value,
-// a list for several, null for none.
-Value Gather(const std::vector<Field>& fields, const FieldSpec& spec) {
-    std::vector<Value> found;
-    for (const auto& f : fields) {
-        if (_stricmp(f.sig.c_str(), spec.sig.c_str()) != 0) continue;
-        if (spec.path.empty()) found.push_back(f.value);
-        else for (auto& v : Select(f.value, spec.path)) found.push_back(std::move(v));
-    }
-    if (found.empty()) return Value();
-    if (found.size() == 1) return std::move(found[0]);
-    return Value::List(std::move(found));
-}
+// Every occurrence of the field in a record, narrowed by the path (GatherField, src/plugin.h).
+Value Gather(const std::vector<Field>& fields, const FieldSpec& spec) { return GatherField(fields, spec.sig, spec.path); }
 
 // All fields of a record as one object; repeated subrecords become lists.
 Value AllFields(const std::vector<Field>& fields) {
@@ -248,7 +237,7 @@ DATA MODEL
          -> fields = subrecords (EDID, FULL, DATA, ...), each decoded into a
             value: text, number, list, or an object of named sub-fields
   A field path is the 4-letter subrecord signature, then a dotted path inside
-  its value: EDID   DATA.damage   SNAM.faction   CTDA[0].func_idx
+  its value: EDID   DATA.damage   SNAM.Faction   CTDA[0].func_idx
 
 READING THE OUTPUT
   form      "Owner.esm:XXXXXX" - the plugin that owns the form and its 6-digit
@@ -435,6 +424,10 @@ KEYS
                     for build-db).
   build.manager     --manager of build-assets (vortex or mo2).
   watch.mode        db watch: auto or ask.
+  data              the Data folder `skqe staging --set-data` saved; beats
+                    the game folder from the registry.
+  staging           the staging folder `skqe staging --set-staging` saved;
+                    beats detection.
 
 A flag on the command line always beats the key; a key beats the built-in
 default.
@@ -540,7 +533,9 @@ Finds where the user's mod manager keeps its mods for this game. It only reads.
 
 To set the folders yourself, --set-data and --set-staging save them for every
 later command, and they beat detection. --clear forgets them, and --show lists
-them. --data and --staging on a single command beat the saved folders. A
+them. They are the settings data and staging (skqe help settings), kept in the
+settings file with every other setting; --set-* and --clear change only those
+two. --data and --staging on a single command beat the saved folders. A
 --manager asks for detection of that manager, ignoring a saved staging folder.
 
   --data <folder>   the game's Data folder. Default: the installed game, from
@@ -710,10 +705,16 @@ is one list, and each row also says "plugin" (a leading plugin column in CSV).
 Field paths
   EDID              the whole value of that subrecord
   DATA.damage       a named sub-field
-  CTDA[0]           the first element of a list
-  SNAM.faction      a name applied to a list applies to every element, so
+  CTDA[0]           the first occurrence of a subrecord that repeats (CTDA,
+                    LVLO, SNAM); CTDA[0].func_idx narrows it
+  KWDA[0]           the first element of a value that is a list. When the
+                    subrecord's value is itself a list (KWDA, CNTO), [n] indexes
+                    inside it, in every occurrence: CNTO[0] is each entry's item
+  SNAM.Faction      a name applied to a list applies to every element, so
                     this gives the faction of every SNAM occurrence
   A subrecord that repeats gives a list; a path that matches nothing gives null.
+  Sub-field names are as `skqe fields` lists them; another case finds the same
+  field (SNAM.faction = SNAM.Faction) when there is no exact match.
 
 Examples
   skqe export Skyrim.esm --type WEAP --fields EDID,FULL,DATA.damage,DATA.value --csv
@@ -1352,7 +1353,7 @@ WINNERS
   <Plugin>.bsa and <Plugin> - Textures.bsa of active plugins, in load
   order. Paths the game does not see have no winner.
 
-WHAT IS IN IT (schema version 1)
+WHAT IS IN IT (schema version 6)
   roots      where files come from: data | staging | overwrite; manager,
              enabled, priority; file_count / total_size / max_mtime.
   paths      every normalized relative path once (lower case, backslashes,

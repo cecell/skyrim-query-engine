@@ -73,9 +73,12 @@ skqe settings [set <key> <value>]       skqe's settings: output folder and size 
 ```
 
 A field is a subrecord signature, optionally followed by a dotted path into
-its decoded value (`DATA.damage`, `SNAM.faction`, `CTDA[0].func_idx`).
+its decoded value (`DATA.damage`, `SNAM.Faction`, `CTDA[0].func_idx`).
 Subrecords that repeat in a record (factions, leveled list entries,
-conditions) come out as a list of their occurrences.
+conditions) come out as a list of their occurrences; `[n]` picks one
+(`CTDA[0]`), except where the subrecord's value is itself a list (`KWDA[0]`,
+`CNTO[0]`), where it indexes inside the value. Sub-field names are as
+`skqe fields` lists them; another case finds the same field.
 
 In the output:
 - FormIDs are `Plugin.esm:XXXXXX`: the plugin that owns the form and its

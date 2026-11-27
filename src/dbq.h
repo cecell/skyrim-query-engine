@@ -103,8 +103,9 @@ public:
     Answer Run(const Interpretation& in, int64_t offset, int64_t pageSize);
     // Every family: id, group, title, first wording, and whether the open dbs can answer it.
     struct FamilyInfo {
-        std::string id, group, title, example, db;
+        std::string id, group, title, example, db;  // example: the family's first wording, "find {file}"
         bool available = false;
+        std::string sample;  // a filled-in question (its first self-test), "find femalehead.dds"; "" when none
     };
     std::vector<FamilyInfo> Families() const;
     // Runs every family's tests. Returns lines of results; *failures counts fails.
@@ -117,6 +118,10 @@ public:
 private:
     std::unique_ptr<Impl> impl_;
 };
+
+// A stored UTC time ("2026-11-26T22:10:05Z", built_at) as local time with its
+// offset: "2026-11-26 16:10 UTC-6". Text that isn't such a time comes back as is.
+std::string LocalTimeText(const std::string& isoUtc);
 
 // Local history of every question (%LOCALAPPDATA%\skqe\dbq\history.jsonl).
 std::wstring StateDir();

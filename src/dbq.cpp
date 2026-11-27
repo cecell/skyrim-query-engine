@@ -180,6 +180,7 @@ struct Test {
 };
 struct Family {
     std::string id, db, group, title, sql, order, count = "count(*)", unit, handler, note;
+    std::string noteNone;  // "note_none": the note instead of `note` when the answer has no rows
     std::string requiresSql, requiresMsg;
     bool detail = false;
     std::vector<SlotDef> slots;
@@ -370,6 +371,7 @@ struct Engine::Impl {
             f.unit = str(fv.Find("unit"));
             f.handler = str(fv.Find("handler"));
             f.note = str(fv.Find("note"));
+            f.noteNone = str(fv.Find("note_none"));
             if (const Value* d = fv.Find("detail")) f.detail = d->AsBool();
             if (const Value* r = fv.Find("requires")) {
                 f.requiresSql = str(r->Find("sql"));
@@ -2774,7 +2776,15 @@ struct Engine::Impl {
         return true;
     }
 
+    // A family's note describes its rows; with none, its note_none (when it has one) says what that means instead.
     Answer RunInterp(const Interpretation& in, int64_t offset, int64_t page) {
+        Answer a = RunInterpRows(in, offset, page);
+        if (a.kind == Answer::Kind::Rows && a.total == 0)
+            if (const Family* f = Find(in.family); f && !f->noteNone.empty()) a.note = f->noteNone;
+        return a;
+    }
+
+    Answer RunInterpRows(const Interpretation& in, int64_t offset, int64_t page) {
         Answer a;
         a.interp = in;
         int64_t t0 = NowMs();
@@ -2972,7 +2982,14 @@ struct Engine::Impl {
     }
 
     // property -> value for one copy of a record (type table + child tables)
-    std::vector<std::pair<std::string, std::string>> CopyFields(const std::string& type, int64_t id) {
+    // A record copy's fields as (label, shown value). compared: only what `skqe export --conflicts` compares, so
+    // a sub-field named unknown or unused (CRDT.unknown1) is left out.
+    std::vector<std::pair<std::string, std::string>> CopyFields(const std::string& type, int64_t id, bool compared = false) {
+        auto unknownName = [](const std::string& label) {
+            const size_t sep = label.find_first_of(".[");  // the signature itself is never such a name
+            const std::string n = Lower(sep == std::string::npos ? std::string() : label.substr(sep));
+            return n.find("unknown") != std::string::npos || n.find("unused") != std::string::npos;
+        };
         std::vector<std::pair<std::string, std::string>> out;
         auto cols = ColumnsOf(type, true);
         std::map<std::string, std::vector<Col>> byTable;
@@ -3003,6 +3020,7 @@ struct Engine::Impl {
                     std::string v = Display(c, st, i);
                     if (v.empty()) continue;
                     std::string label = c.path.empty() ? c.name : c.path;
+                    if (compared && unknownName(label.find_first_of(".[") == std::string::npos ? "." + label : label)) continue;
                     if (!child) out.push_back({label, v});
                     else {
                         size_t dot = label.find('.');
@@ -3081,7 +3099,7 @@ struct Engine::Impl {
             std::set<std::string> seen;
             for (const auto& c : copies) {
                 std::map<std::string, std::string> m;
-                for (auto& [k, v] : CopyFields(type, _atoi64(c[3].c_str()))) {
+                for (auto& [k, v] : CopyFields(type, _atoi64(c[3].c_str()), true)) {
                     m[k] = v;
                     if (seen.insert(k).second) props.push_back(k);
                 }
@@ -3094,7 +3112,7 @@ struct Engine::Impl {
                 std::set<std::string> distinct;
                 for (auto& m : vals) distinct.insert(m.count(p) ? m[p] : "");
                 if (distinct.size() < 2) continue;
-                if (n >= offset && n < offset + page) {
+                if (n >= offset && (page <= 0 || n < offset + page)) {  // page 0: every row, as the SQL families
                     std::vector<std::string> row = {p};
                     for (auto& m : vals) row.push_back(m.count(p) ? m[p] : "");
                     a->table.rows.push_back(row);
@@ -6085,7 +6103,7 @@ std::vector<Engine::FamilyInfo> Engine::Families() const {
     std::vector<FamilyInfo> out;
     for (const auto& f : impl_->families) {
         std::string ex = f.wordings.empty() ? "" : f.wordings[0];
-        out.push_back({f.id, f.group, f.title, ex, f.db, impl_->Available(f)});
+        out.push_back({f.id, f.group, f.title, ex, f.db, impl_->Available(f), f.tests.empty() ? "" : f.tests[0].q});
     }
     return out;
 }
@@ -6156,6 +6174,34 @@ std::vector<std::string> Engine::SelfTest(int* failures, int* run) {
 }
 
 // ================================================================== state & log
+
+std::string LocalTimeText(const std::string& isoUtc) {
+    SYSTEMTIME utc{}, local{};
+    unsigned y, mo, d, h, mi, s = 0;
+    if (sscanf_s(isoUtc.c_str(), "%4u-%2u-%2uT%2u:%2u:%2u", &y, &mo, &d, &h, &mi, &s) < 5) return isoUtc;
+    utc.wYear = static_cast<WORD>(y);
+    utc.wMonth = static_cast<WORD>(mo);
+    utc.wDay = static_cast<WORD>(d);
+    utc.wHour = static_cast<WORD>(h);
+    utc.wMinute = static_cast<WORD>(mi);
+    utc.wSecond = static_cast<WORD>(s);
+    FILETIME fu, fl;
+    if (!SystemTimeToFileTime(&utc, &fu) || !SystemTimeToTzSpecificLocalTime(nullptr, &utc, &local) ||
+        !SystemTimeToFileTime(&local, &fl))
+        return isoUtc;
+    auto ticks = [](const FILETIME& f) { return (static_cast<long long>(f.dwHighDateTime) << 32) | f.dwLowDateTime; };
+    const long long minutes = (ticks(fl) - ticks(fu)) / 600000000LL;  // the offset that applied then (summer time included)
+    char zone[24] = "UTC";
+    if (minutes != 0) {
+        const long long a = minutes < 0 ? -minutes : minutes;
+        if (a % 60) snprintf(zone, sizeof(zone), "UTC%c%lld:%02lld", minutes < 0 ? '-' : '+', a / 60, a % 60);
+        else snprintf(zone, sizeof(zone), "UTC%c%lld", minutes < 0 ? '-' : '+', a / 60);
+    }
+    char buf[64];
+    snprintf(buf, sizeof(buf), "%04u-%02u-%02u %02u:%02u %s", local.wYear, local.wMonth, local.wDay, local.wHour, local.wMinute,
+             zone);
+    return buf;
+}
 
 std::wstring StateDir() {
     // SKQE_DBQ_STATE: another folder, so tests don't write into the real history

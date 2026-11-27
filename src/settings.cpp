@@ -56,10 +56,10 @@ bool ScalarText(const Value& v, std::string* out) {
 // The settings file; the caller holds g_lock.
 std::wstring FilePath() { return g_override.empty() ? DefaultDir() + L"\\settings.json" : g_override; }
 
-Value Load() {
+Value Load(const std::wstring& path) {
     Value v = Value::Map();
     FILE* f = nullptr;
-    if (_wfopen_s(&f, FilePath().c_str(), L"rb") != 0 || !f) return v;
+    if (_wfopen_s(&f, path.c_str(), L"rb") != 0 || !f) return v;
     std::string text;
     char buf[4096];
     for (size_t n; (n = fread(buf, 1, sizeof(buf), f)) > 0;) text.append(buf, n);
@@ -68,6 +68,40 @@ Value Load() {
     std::string err;
     if (ParseJson(text, &parsed, &err) && parsed.kind() == Value::Kind::Map) v = parsed;
     return v;
+}
+
+Value Load() { return Load(FilePath()); }
+
+// Sets (empty value: removes) each key in `path`, keeping every other key; the caller holds g_lock.
+bool Update(const std::wstring& path, const std::vector<std::pair<std::string, std::string>>& changes, std::string* error) {
+    Value v = Load(path);
+    Value out = Value::Map();  // the other keys as they were, in file order
+    for (const auto& kv : v.Members()) {
+        bool changed = false;
+        for (const auto& c : changes) changed = changed || c.first == kv.first;
+        if (!changed) out.Set(kv.first, kv.second);
+    }
+    for (const auto& c : changes)
+        if (!c.second.empty()) out.Set(c.first, Value::Str(c.second));
+    std::string text;
+    WriteJson(out, &text);
+    text += "\n";
+    // Written beside, then moved over: a crash never leaves half a file.
+    const std::wstring tmp = path + L".tmp";
+    std::error_code ec;
+    std::filesystem::create_directories(std::filesystem::path(path).parent_path(), ec);
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, tmp.c_str(), L"wb") != 0 || !f) {
+        *error = "cannot write " + Utf8(tmp);
+        return false;
+    }
+    const bool ok = fwrite(text.data(), 1, text.size(), f) == text.size();
+    fclose(f);
+    if (!ok || !MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+        *error = "cannot write " + Utf8(path);
+        return false;
+    }
+    return true;
 }
 
 }  // namespace
@@ -108,30 +142,12 @@ std::string GetSetting(const std::string& key) {
 
 bool SetSetting(const std::string& key, const std::string& value, std::string* error) {
     std::lock_guard<std::mutex> g(g_lock);
-    Value v = Load();
-    Value out = Value::Map();  // rewritten without the key when the value is empty
-    for (const auto& kv : v.Members())
-        if (kv.first != key) out.Set(kv.first, kv.second);
-    if (!value.empty()) out.Set(key, Value::Str(value));
-    std::string text;
-    WriteJson(out, &text);
-    text += "\n";
-    // Written beside, then moved over: a crash never leaves half a file.
-    const std::wstring path = FilePath(), tmp = path + L".tmp";
-    std::error_code ec;
-    std::filesystem::create_directories(std::filesystem::path(path).parent_path(), ec);
-    FILE* f = nullptr;
-    if (_wfopen_s(&f, tmp.c_str(), L"wb") != 0 || !f) {
-        *error = "cannot write " + Utf8(tmp);
-        return false;
-    }
-    const bool ok = fwrite(text.data(), 1, text.size(), f) == text.size();
-    fclose(f);
-    if (!ok || !MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) {
-        *error = "cannot write " + Utf8(path);
-        return false;
-    }
-    return true;
+    return Update(FilePath(), {{key, value}}, error);
+}
+
+bool SetSettings(const std::vector<std::pair<std::string, std::string>>& changes, std::string* error, const std::wstring& file) {
+    std::lock_guard<std::mutex> g(g_lock);
+    return Update(file.empty() ? FilePath() : file, changes, error);
 }
 
 std::vector<std::pair<std::string, std::string>> AllSettings() {
@@ -147,6 +163,8 @@ std::vector<std::pair<std::string, std::string>> AllSettings() {
 
 const std::vector<SettingInfo>& KnownSettings() {
     static const std::vector<SettingInfo> k = {
+        {"data", "the Data folder skqe staging --set-data saved (beats the registry's game folder)"},
+        {"staging", "the staging folder skqe staging --set-staging saved (beats detection)"},
         {"watch.mode", "db watch: auto (sync a change at once) or ask (confirm first)"},
         {"output.dir", "folder builds go to when --out is not given (or names a folder): <stamp>_plugin|assets[_desc].db"},
         {"output.max_gb", "size limit of that folder in GB (fractions ok; 0 or unset = none); after a build the oldest snapshot sets go to the Recycle Bin"},

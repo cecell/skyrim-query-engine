@@ -442,7 +442,14 @@ std::vector<Value> Select(const Value& v, const std::string& path) {
                 const Value* c = stack.back();
                 stack.pop_back();
                 if (c->kind() == Value::Kind::Map) {
-                    if (const Value* m = c->Find(name)) next.push_back(*m);
+                    const Value* m = c->Find(name);
+                    if (!m)  // no exact match: the same name in another case (SNAM.faction finds SNAM.Faction)
+                        for (const auto& kv : c->Members())
+                            if (_stricmp(kv.first.c_str(), name.c_str()) == 0) {
+                                m = &kv.second;
+                                break;
+                            }
+                    if (m) next.push_back(*m);
                 } else if (c->kind() == Value::Kind::List) {
                     for (auto it = c->Items().rbegin(); it != c->Items().rend(); ++it) stack.push_back(&*it);
                 }
@@ -451,6 +458,42 @@ std::vector<Value> Select(const Value& v, const std::string& path) {
         cur = std::move(next);
     }
     return cur;
+}
+
+// Every occurrence of the field in a record, narrowed by the path; one value,
+// a list for several, null for none.
+//
+// A leading [n] indexes inside the value when the subrecord's value is a list
+// (KWDA[0]: the first keyword). When no occurrence is a list (CTDA, LVLO, SNAM:
+// each occurrence is one object), [n] picks the n-th occurrence instead, and
+// the rest of the path applies to it: CTDA[0].func_idx. ([n] gave nothing there
+// before, so no path that worked changes.)
+Value GatherField(const std::vector<Field>& fields, const std::string& sig, const std::string& path) {
+    std::vector<Value> found;
+    std::vector<const Field*> occurrences;
+    for (const auto& f : fields)
+        if (_stricmp(f.sig.c_str(), sig.c_str()) == 0) occurrences.push_back(&f);
+    bool anyList = false;
+    for (const Field* f : occurrences) anyList = anyList || f->value.kind() == Value::Kind::List;
+    if (!path.empty() && path[0] == '[' && !anyList) {
+        const size_t close = path.find(']');
+        if (close == std::string::npos) return Value();
+        const std::string digits = path.substr(1, close - 1);
+        if (digits.empty() || digits.find_first_not_of("0123456789") != std::string::npos) return Value();
+        const size_t idx = static_cast<size_t>(strtoull(digits.c_str(), nullptr, 10));
+        if (idx >= occurrences.size()) return Value();
+        const std::string rest = path.substr(close + 1);
+        if (rest.empty()) return occurrences[idx]->value;
+        for (auto& v : Select(occurrences[idx]->value, rest)) found.push_back(std::move(v));
+        occurrences.clear();
+    }
+    for (const Field* f : occurrences) {
+        if (path.empty()) found.push_back(f->value);
+        else for (auto& v : Select(f->value, path)) found.push_back(std::move(v));
+    }
+    if (found.empty()) return Value();
+    if (found.size() == 1) return std::move(found[0]);
+    return Value::List(std::move(found));
 }
 
 CoedSecond CoedSecondKind(uint32_t owner, const std::string& ownerType, uint32_t second) {
