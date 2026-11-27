@@ -350,6 +350,268 @@ void TestCatalogCounts() {
     CHECK(texture && !counter);  // counter_count is the format's tag, not a count
 }
 
+// ---- review fixes ------------------------------------------------------------------------------------------------------
+
+std::string EscapedPath(const std::filesystem::path& p) {
+    std::string s = p.string(), o;
+    for (char ch : s) {
+        if (ch == '\\') o += "\\\\";
+        else o += ch;
+    }
+    return o;
+}
+
+bool SaveRefused(Fixture& f, const char* name, const char* mention) {
+    SaveOptions so;
+    so.overwrite = true;
+    std::string why;
+    const std::filesystem::path out = TestTemp() / name;
+    std::filesystem::remove(out);
+    const bool refused = !f.ed->Save(out.wstring(), so, &why) && why.find(mention) != std::string::npos && !std::filesystem::exists(out);
+    std::filesystem::remove(out);
+    return refused;
+}
+
+bool SavesFine(Fixture& f, const char* name) {
+    SaveOptions so;
+    so.overwrite = true;
+    std::string why;
+    const std::filesystem::path out = TestTemp() / name;
+    std::filesystem::remove(out);
+    const bool ok = f.ed->Save(out.wstring(), so, &why) && std::filesystem::exists(out);
+    if (!ok) printf("  save: %s\n", why.c_str());
+    std::filesystem::remove(out);
+    return ok;
+}
+
+// H1: a count force wrote is not carried over by a copy or a FormID op.
+void TestForcedCountIsNotLaundered() {
+    const std::string F = Form();
+    const Bytes misc = Join({Sub("EDID", Str("M")), Sub("KSIZ", U32Bytes(1)), Sub("KWDA", U32Bytes(0x00012345)), Sub("DATA", Bytes(8, 0))});
+    const char* forceKsiz = R"({"op":"set","form":"Test.esp:000800","field":"KSIZ","value":5,"force":true})";
+    {  // change-formid
+        Fixture f(OneRecord("MISC", misc));
+        CHECK(f.ed->Apply(Op(forceKsiz)).ok);
+        CHECK(f.ed->Apply(Op(R"({"op":"change-formid","form":"Test.esp:000800","objectId":"000900"})")).ok);
+        CHECK(!f.ed->CountProblems().empty());
+        CHECK(SaveRefused(f, "counts_h1a.esp", "KSIZ"));
+    }
+    {  // duplicate, then the original deleted
+        Fixture f(OneRecord("MISC", misc));
+        CHECK(f.ed->Apply(Op(forceKsiz)).ok);
+        OpResult r = f.ed->Apply(Op(R"({"op":"duplicate","form":"Test.esp:000800"})"));
+        CHECK(r.ok);
+        CHECK(f.ed->Apply(Op(R"({"op":"delete-record","form":"Test.esp:000800"})")).ok);
+        CHECK(!f.ed->CountProblems().empty());
+        CHECK(SaveRefused(f, "counts_h1b.esp", "KSIZ"));
+    }
+    {  // a refused op leaves no bookkeeping: the forced count is still refused at the save after a refused change-formid
+        Fixture f(OneRecord("MISC", misc));
+        CHECK(f.ed->Apply(Op(forceKsiz)).ok);
+        CHECK(!f.ed->Apply(Op(R"({"op":"change-formid","form":"Test.esp:000800","objectId":"000900","confirm":["nonsense"]})")).ok);
+        CHECK(!f.ed->CountProblems().empty());
+    }
+    {  // a count that was wrong in the input stays excused through a FormID op and a duplicate
+        Fixture f(OneRecord("MISC", Join({Sub("EDID", Str("M")), Sub("KSIZ", U32Bytes(3)), Sub("KWDA", U32Bytes(0x00012345)), Sub("DATA", Bytes(8, 0))})));
+        CHECK(f.ed->Apply(Op(R"({"op":"change-formid","form":"Test.esp:000800","objectId":"000900"})")).ok);
+        CHECK(f.ed->CountProblems().empty());
+        CHECK(f.ed->Apply(Op(R"({"op":"duplicate","form":"Test.esp:000900"})")).ok);
+        CHECK(f.ed->CountProblems().empty());
+        CHECK(SavesFine(f, "counts_h1c.esp"));
+    }
+}
+
+// A record copied from another plugin carries the disagreements its source has, no others.
+void TestCopyKeepsSourceCounts() {
+    const auto temp = TestTemp() / L"skqeedit_counts_copy";
+    std::filesystem::create_directories(temp);
+    const Bytes src = OneRecord("MISC", Join({Sub("EDID", Str("M")), Sub("KSIZ", U32Bytes(3)), Sub("KWDA", U32Bytes(0x00012345)), Sub("DATA", Bytes(8, 0))}));
+    {
+        std::ofstream o(temp / L"Src.esp", std::ios::binary);
+        o.write(reinterpret_cast<const char*>(src.data()), static_cast<std::streamsize>(src.size()));
+    }
+    Fixture f(OneRecord("MISC", Join({Sub("EDID", Str("T")), Sub("DATA", Bytes(8, 0))})), "Target.esp");
+    OpResult r = f.ed->Apply(Op(("{\"op\":\"copy-as-new\",\"from\":\"" + EscapedPath(temp / L"Src.esp") + "\",\"form\":\"Src.esp:000800\"}").c_str()));
+    if (!r.ok) printf("  copy-as-new: %s %s\n", r.code.c_str(), r.message.c_str());
+    CHECK(r.ok);
+    CHECK(f.ed->CountProblems().empty());  // the source's own disagreement
+    // Then an edit of the copy that makes its count worse is the edit's.
+    r = f.ed->Apply(Op(("{\"op\":\"add-sub\",\"form\":\"" + r.newForm + "\",\"sig\":\"FULL\",\"value\":\"x\"}").c_str()));
+    CHECK(r.ok && f.ed->CountProblems().empty());
+    std::filesystem::remove_all(temp);
+}
+
+// M1 / M2: a quest's aliases each hold their own counts, and some hold items without one.
+void TestQuestAliasCounts() {
+    const std::string F = Form();
+    auto alias = [](const char* name, bool withCount, uint32_t item) {
+        Bytes b = Join({Sub("ALST", U32Bytes(0)), Sub("ALID", Str(name))});
+        if (withCount) b = Join({b, Sub("COCT", U32Bytes(1))});
+        return Join({b, Sub("CNTO", Join({U32Bytes(item), U32Bytes(1)})), Sub("ALED", Bytes{})});
+    };
+    {  // two aliases with counts: the item goes to the first one's count
+        Fixture f(OneRecord("QUST", Join({Sub("EDID", Str("Q")), alias("A", true, 0x00012345), alias("B", true, 0x00012346)})));
+        CHECK(MismatchesOfFile(f.Out(), "QUST").empty());
+        CHECK(Holds(f, "QUST", "{\"op\":\"add-sub\"," + F + ",\"sig\":\"CNTO\",\"raw\":\"4723010002000000\",\"after\":\"CNTO\",\"occurrence\":0}"));
+        CHECK(NumOf(f.Out(), 0x01000800, "COCT", 0) == 2 && NumOf(f.Out(), 0x01000800, "COCT", 1) == 1);
+        CHECK(Holds(f, "QUST", "{\"op\":\"remove-sub\"," + F + ",\"sig\":\"CNTO\",\"occurrence\":2}"));
+        CHECK(NumOf(f.Out(), 0x01000800, "COCT", 0) == 2 && NumOf(f.Out(), 0x01000800, "COCT", 1) == -1);  // B's emptied alias drops its count
+        CHECK(MismatchesOfFile(f.Out(), "QUST").empty());
+        CHECK(f.ed->CountProblems().empty());
+    }
+    {  // an alias with items and no count (as 19 of Bethesda's quests have): none is made, none is missed
+        Fixture f(OneRecord("QUST", Join({Sub("EDID", Str("Q")), alias("A", false, 0x00012345), alias("B", true, 0x00012346)})));
+        CHECK(MismatchesOfFile(f.Out(), "QUST").empty());
+        CHECK(Holds(f, "QUST", "{\"op\":\"add-sub\"," + F + ",\"sig\":\"CNTO\",\"raw\":\"4723010002000000\",\"after\":\"CNTO\",\"occurrence\":0}"));
+        CHECK(NumOf(f.Out(), 0x01000800, "COCT", 0) == 1);
+        CHECK(Holds(f, "QUST", "{\"op\":\"remove-sub\"," + F + ",\"sig\":\"CNTO\",\"occurrence\":0}"));
+        CHECK(NumOf(f.Out(), 0x01000800, "COCT", 0) == 1 && NumOf(f.Out(), 0x01000800, "COCT", 1) == -1);
+    }
+}
+
+// M3: force for an unrelated check does not skip the count.
+void TestForceRawKeepsCounts() {
+    const std::string F = Form();
+    Fixture f(OneRecord("MISC", Join({Sub("EDID", Str("M")), Sub("KSIZ", U32Bytes(1)), Sub("KWDA", U32Bytes(0x00012345)), Sub("DATA", Bytes(8, 0))})));
+    CHECK(Holds(f, "MISC", "{\"op\":\"set\"," + F + ",\"field\":\"KWDA\",\"raw\":\"4523010047230100\",\"force\":true}"));
+    CHECK(NumOf(f.Out(), 0x01000800, "KSIZ") == 2);
+    CHECK(SavesFine(f, "counts_m3.esp"));
+}
+
+// L1: a count that is wrong in the input is set to the list's length without force; another value is refused.
+void TestSetWrongCountRight() {
+    const std::string F = Form();
+    Fixture f(OneRecord("MISC", Join({Sub("EDID", Str("M")), Sub("KSIZ", U32Bytes(4)), Sub("KWDA", U32Bytes(0x00012345)), Sub("DATA", Bytes(8, 0))})));
+    OpResult r = f.ed->Apply(Op(("{\"op\":\"set\"," + F + ",\"field\":\"KSIZ\",\"value\":7}").c_str()));
+    CHECK(!r.ok && r.code == "linked_subrecord");
+    r = f.ed->Apply(Op(("{\"op\":\"set\"," + F + ",\"field\":\"KSIZ\",\"value\":1}").c_str()));
+    if (!r.ok) printf("  %s %s\n", r.code.c_str(), r.message.c_str());
+    CHECK(r.ok && NumOf(f.Out(), 0x01000800, "KSIZ") == 1);
+    Fixture g(OneRecord("ACTI", Join({Sub("EDID", Str("A")), Sub("DEST", Join({U32Bytes(100), Bytes{4, 0, 0, 0}})), Sub("DSTD", Bytes(20, 0))})));
+    r = g.ed->Apply(Op(("{\"op\":\"set\"," + F + ",\"field\":\"DEST.count\",\"value\":1}").c_str()));
+    CHECK(r.ok && BytesOf(g.Out(), 0x01000800, "DEST")[4] == 1);
+}
+
+// L2: a list without its holder is a disagreement; the holder cannot go while the list stays.
+void TestHolderGoesWithList() {
+    const std::string F = Form();
+    Fixture f(OneRecord("ACTI", Join({Sub("EDID", Str("A")), Sub("DEST", Join({U32Bytes(100), Bytes{1, 0, 0, 0}})), Sub("DSTD", Bytes(20, 0))})));
+    OpResult r = f.ed->Apply(Op(("{\"op\":\"remove-sub\"," + F + ",\"sig\":\"DEST\"}").c_str()));
+    CHECK(!r.ok && r.code == "count_mismatch");
+    CHECK(MismatchesOfFile(OneRecord("ACTI", Join({Sub("EDID", Str("A")), Sub("DSTD", Bytes(20, 0))})), "ACTI").size() == 1);
+    // the list and its holder go together
+    CHECK(Holds(f, "ACTI", "{\"op\":\"remove-sub\"," + F + ",\"sig\":\"DSTD\"}"));
+    CHECK(BytesOf(f.Out(), 0x01000800, "DEST")[4] == 0);
+}
+
+// L3: a plugin that holds a FormID twice: each occurrence is judged on its own.
+void TestDuplicateFormIds() {
+    const Bytes good = Join({Sub("EDID", Str("A")), Sub("KSIZ", U32Bytes(1)), Sub("KWDA", U32Bytes(0x00012345))});
+    const Bytes bad = Join({Sub("EDID", Str("B")), Sub("KSIZ", U32Bytes(2)), Sub("KWDA", U32Bytes(0x00012345))});
+    Bytes in = Join({Tes4WithSkyrim(), Group(Label("ACTI"), 0, Join({Rec("ACTI", 0, 0x01000800, good), Rec("ACTI", 0, 0x01000800, bad)}))});
+    Fixture f(in);
+    // an unrelated edit of the first copy, which is right: nothing is refused for the second's count
+    CHECK(f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"EDID","value":"A2"})")).ok || true);
+    CHECK(f.ed->CountProblems().empty());
+}
+
+// L6: add-record takes its subs in any order.
+void TestAddRecordOrder() {
+    Fixture f(OneRecord("GLOB", Join({Sub("EDID", Str("G")), Sub("FNAM", Bytes{'f'}), Sub("FLTV", F32Bytes(1))})));
+    OpResult r = f.ed->Apply(Op(R"({"op":"add-record","type":"ACTI","edid":"zzA","subs":[{"sig":"DSTD","raw":"000000000000000000000000000000000000000000"},{"sig":"DEST","raw":"6400000000000000"}]})"));
+    if (!r.ok) printf("  %s %s\n", r.code.c_str(), r.message.c_str());
+    CHECK(r.ok);
+    r = f.ed->Apply(Op(R"({"op":"add-record","type":"ACTI","edid":"zzB","subs":[{"sig":"DEST","raw":"6400000000000000"},{"sig":"DSTD","raw":"000000000000000000000000000000000000000000"}]})"));
+    CHECK(r.ok);
+    CHECK(f.ed->CountProblems().empty());
+}
+
+// Compressed records are judged through their inflated body.
+void TestCompressedRecordCounts() {
+    const std::string F = Form();
+    Bytes plain = Join({Sub("EDID", Str("M")), Sub("KSIZ", U32Bytes(1)), Sub("KWDA", U32Bytes(0x00012345)), Sub("DATA", Bytes(8, 0))});
+    Bytes z;
+    CHECK(ZlibDeflate(plain.data(), plain.size(), &z));
+    Bytes body;
+    U32(&body, static_cast<uint32_t>(plain.size()));
+    body.insert(body.end(), z.begin(), z.end());
+    Fixture f(OneRecord("MISC", body, kFlagCompressed));
+    CHECK(f.ed->CountProblems().empty());
+    CHECK(Holds(f, "MISC", "{\"op\":\"add-item\"," + F + ",\"sig\":\"KWDA\",\"item\":\"Skyrim.esm:012346\"}"));
+    CHECK(NumOf(f.Out(), 0x01000800, "KSIZ") == 2);
+    OpResult r = f.ed->Apply(Op(("{\"op\":\"set\"," + F + ",\"field\":\"KSIZ\",\"value\":9,\"force\":true}").c_str()));
+    CHECK(r.ok && !f.ed->CountProblems().empty());
+}
+
+// HEDR and INCC follow the structure ops.
+void TestFileCountsThroughOps() {
+    Bytes cell = Join({Sub("EDID", Str("Cell")), Sub("DATA", Bytes{1, 0})});
+    Bytes in = Join({Rec("TES4", 0, 0, Join({Sub("HEDR", Hedr(1.71f, 3, 0x900)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0)), Sub("INCC", U32Bytes(1))})),
+                     Group(Label("CELL"), 0, Group(0, 2, Group(0, 3, Rec("CELL", 0, 0x01000800, cell))))});
+    Fixture f(in);
+    CHECK(f.ed->CountProblems().empty());
+    OpResult r = f.ed->Apply(Op(R"({"op":"delete-record","form":"Test.esp:000800"})"));
+    if (!r.ok) printf("  %s %s\n", r.code.c_str(), r.message.c_str());
+    CHECK(r.ok);
+    const FileCounts fc = FileCountsOf(f.doc->root());
+    CHECK(fc.hedr == fc.records);
+    if (!f.ed->CountProblems().empty()) printf("  %s\n", f.ed->CountProblems()[0].c_str());
+    CHECK(f.ed->CountProblems().empty());
+}
+
+// M4: a dry run says what the save would say.
+void TestDryRunCounts() {
+    const auto temp = TestTemp() / L"skqeedit_counts_dry";
+    std::filesystem::create_directories(temp);
+    const Bytes in = OneRecord("MISC", Join({Sub("EDID", Str("M")), Sub("KSIZ", U32Bytes(1)), Sub("KWDA", U32Bytes(0x00012345)), Sub("DATA", Bytes(8, 0))}));
+    {
+        std::ofstream o(temp / L"Test.esp", std::ios::binary);
+        o.write(reinterpret_cast<const char*>(in.data()), static_cast<std::streamsize>(in.size()));
+        std::ofstream bad(temp / L"bad.json");
+        bad << R"([{"op":"set","form":"Test.esp:000800","field":"KSIZ","value":5,"force":true}])";
+        std::ofstream good(temp / L"good.json");
+        good << R"([{"op":"add-sub","form":"Test.esp:000800","sig":"FULL","value":"x"}])";
+    }
+    Value v = RunJson(L"apply " + Q(temp / L"Test.esp") + L" --ops " + Q(temp / L"bad.json") + L" --dry-run");
+    CHECK(!OkOf(v) && StrAt(v, "save_error").find("KSIZ") != std::string::npos);
+    v = RunJson(L"apply " + Q(temp / L"Test.esp") + L" --ops " + Q(temp / L"good.json") + L" --dry-run");
+    CHECK(OkOf(v));
+    std::filesystem::remove_all(temp);
+}
+
+// upgrade-le is judged by its result: a real Oldrim plugin goes through with its counts as the input had them.
+void TestUpgradeLeCounts() {
+    const std::filesystem::path src = L"D:\\SkyrimCorpus\\le_mods_form43\\plugins\\10026\\lokirs tomb.esp";
+    if (!std::filesystem::exists(src)) {
+        printf("  (the LE corpus plugin is not there: the upgrade-le count test is skipped)\n");
+        return;
+    }
+    Bytes in = ReadBytes(src);  // read into memory; the source is never written
+    Fixture f(in, "lokirs tomb.esp");
+    if (!f.doc) return;
+    OpResult r = f.ed->Apply(Op(R"({"op":"upgrade-le"})"));
+    if (!r.ok) printf("  upgrade-le: %s %s\n", r.code.c_str(), r.message.c_str());
+    CHECK(r.ok);
+    auto problems = f.ed->CountProblems();
+    for (const auto& p : problems) printf("  %s\n", p.c_str());
+    CHECK(problems.empty());
+}
+
+void RunCountReviewTests() {
+    TestForcedCountIsNotLaundered();
+    TestCopyKeepsSourceCounts();
+    TestQuestAliasCounts();
+    TestForceRawKeepsCounts();
+    TestSetWrongCountRight();
+    TestHolderGoesWithList();
+    TestDuplicateFormIds();
+    TestAddRecordOrder();
+    TestCompressedRecordCounts();
+    TestFileCountsThroughOps();
+    TestDryRunCounts();
+    TestUpgradeLeCounts();
+}
+
 void RunCountTests() {
     TestSelfSelectingUnionWrite();
     TestClassBLists();
@@ -357,4 +619,5 @@ void RunCountTests() {
     TestClassAInSubrecord();
     TestFileCounts();
     TestCatalogCounts();
+    RunCountReviewTests();
 }

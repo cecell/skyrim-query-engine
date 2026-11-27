@@ -96,14 +96,18 @@
             const TraceLeaf* leaf = nullptr;
             for (const TraceLeaf& l : trace[target].leaves)
                 if (l.path == key) leaf = &l;
-            if (!leaf || !leaf->pattern) return Fail("not_decodable", fieldText + ": the condition does not decode; use raw");
-            const LeafSpec spec = SpecFor(rt, b.subs, target, *leaf, path);
-            Value input;
-            std::string why;
-            if (!ParseLeafInput(spec, val, b.subs[target].data + leaf->offset, leaf->size, &input, &why)) {
-                return Fail("bad_value", fieldText + ": " + why);
+            if (!leaf || !leaf->pattern) {
+                // A condition that does not decode: the number as before (a whole number, not true / false).
+                if (!val.ToInt(&n) || val.kind() == Value::Kind::Float || val.kind() == Value::Kind::Bool) return Fail("bad_value", fieldText + ": expected a number");
+            } else {
+                const LeafSpec spec = SpecFor(rt, b.subs, target, *leaf, path);
+                Value input;
+                std::string why;
+                if (!ParseLeafInput(spec, val, b.subs[target].data + leaf->offset, leaf->size, &input, &why)) {
+                    return Fail("bad_value", fieldText + ": " + why);
+                }
+                if (!input.ToInt(&n)) return Fail("bad_value", fieldText + ": expected a number");
             }
-            if (!input.ToInt(&n)) return Fail("bad_value", fieldText + ": expected a number");
         }
         const std::string base = fieldText.substr(0, fieldText.rfind('.'));
         if (key == "type_flags") {

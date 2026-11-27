@@ -1396,9 +1396,30 @@ struct Editor::Impl {
             size_t countAt = FindSub(b, c.count);
             int countSubs = 0;
             for (const SubView& s : b.subs) countSubs += SigIs(s.sig, c.count);
-            if (countSubs > 1) {
-                Warn(SigText(MakeSig(c.count)) + " occurs several times in this " + rt + ": not updated");
-                return true;
+            if (countSubs > 1 || (rt == "QUST" && countSubs == 1)) {
+                // Several counts (a quest's aliases each count their own items): each count follows the run of the list (and its
+                // COED) right after it. No count is made or needed where an alias holds none (Bethesda's quests have items
+                // without one).
+                for (size_t i = b.subs.size(); i-- > 0;) {
+                    if (!SigIs(b.subs[i].sig, c.count)) continue;
+                    size_t end = i + 1;
+                    while (end < b.subs.size() && (SigIs(b.subs[end].sig, c.list) || SigIs(b.subs[end].sig, "COED"))) ++end;
+                    uint64_t run = 0;
+                    for (size_t k = i + 1; k < end; ++k)
+                        if (SigIs(b.subs[k].sig, c.list)) run += c.bytes4 ? b.subs[k].size / 4 : 1;
+                    if (c.width < 8 && run >> (8 * c.width)) {
+                        return Fail("count_overflow", rt + " " + c.list + ": " + std::to_string(run) + " items do not fit " + c.count);
+                    }
+                    if (run == 0 && !c.keepZero) {
+                        b.subs.erase(b.subs.begin() + static_cast<std::ptrdiff_t>(i));
+                        continue;
+                    }
+                    Bytes raw(static_cast<size_t>(c.width));
+                    if (b.subs[i].size > raw.size()) raw.assign(b.subs[i].data, b.subs[i].data + b.subs[i].size);
+                    for (int k = 0; k < c.width; ++k) raw[static_cast<size_t>(k)] = static_cast<uint8_t>(run >> (8 * k));
+                    if (raw.size() != b.subs[i].size || std::memcmp(raw.data(), b.subs[i].data, raw.size()) != 0) b.Replace(i, std::move(raw));
+                }
+                continue;
             }
             if (c.width < 8 && n >> (8 * c.width)) {
                 return Fail("count_overflow", rt + " " + c.list + ": " + std::to_string(n) + " items do not fit " + c.count + " (" +
@@ -2574,6 +2595,18 @@ struct Editor::Impl {
 
     // The spec of one traced leaf of a record of this plugin: the pattern's facts, the value, editability and the
     // rules that apply.
+    // Whether writing `data` as the target subrecord puts a count right that was wrong: the record then holds fewer count
+    // disagreements than now and no new one. (Setting a count to the length of its list needs no force.)
+    bool CountSetFixes(const std::string& rt, const Node& node, const std::vector<SubView>& subs, size_t target, const Bytes& data) {
+        std::vector<SubView> after = subs;
+        after[target].data = data.data();
+        after[target].size = data.size();
+        std::vector<CountMismatch> was = CountMismatches(rt, node.formVersion(), e.localized_, subs, cat);
+        if (was.empty()) return false;
+        std::vector<CountMismatch> now = CountMismatches(rt, node.formVersion(), e.localized_, after, cat);
+        return now.size() < was.size() && NewCountMismatches(now, &was).empty();
+    }
+
     // What a leaf counts when it is a structural count (counts.h): the catalog's own (a repeat of the subrecord reads it) or
     // one of class C. Empty: it is no count. The counts in another subrecord (KSIZ, COCT, ...) are kCounted.
     std::string DerivedCountOf(const std::string& rt, const std::string& sigText, const TraceLeaf& l) {
@@ -2729,56 +2762,120 @@ struct Editor::Impl {
         if (pb.issue != BodyIssue::None) return {};
         return CountMismatches(SigText(rec.sig()), rec.formVersion(), localized, pb.subs, cat);
     }
-    static void IndexById(const Node& root, std::unordered_map<uint32_t, const Node*>* out) {
+    using NodesById = std::unordered_map<uint32_t, std::vector<const Node*>>;
+    static void IndexById(const Node& root, NodesById* out) {
         std::function<void(const Node&, bool)> index = [&](const Node& n, bool top) {
             for (size_t i = 0; i < n.children.size(); ++i) {
                 const Node* c = n.children[i].get();
                 if (c->isGroup) index(*c, false);
-                else if (!(top && i == 0)) out->emplace(c->formId(), c);
+                else if (!(top && i == 0)) (*out)[c->formId()].push_back(c);
             }
         };
         index(root, true);
     }
+    // Every record of a tree in file order (TES4 and groups left out).
+    static void AllRecords(const Node& root, std::vector<const Node*>* out) {
+        std::function<void(const Node&, bool)> walk = [&](const Node& n, bool top) {
+            for (size_t i = 0; i < n.children.size(); ++i) {
+                const Node* c = n.children[i].get();
+                if (c->isGroup) walk(*c, false);
+                else if (!(top && i == 0)) out->push_back(c);
+            }
+        };
+        walk(root, true);
+    }
+    // What a record held in a tree: the disagreements of every copy of its FormID (a plugin can hold one twice), judged by
+    // the record occurrence, plus what the session inherited for it.
+    static std::vector<CountMismatch> BaselineOf(bool localized, const PatternCatalog& cat, const NodesById& index, const Node& rec,
+                                                 const std::map<uint32_t, std::set<std::string>>& inherited) {
+        std::vector<CountMismatch> old;
+        if (auto it = index.find(rec.formId()); it != index.end())
+            for (const Node* o : it->second)
+                if (o->sig() == rec.sig())
+                    for (CountMismatch& m : MismatchesOf(localized, cat, *o)) old.push_back(std::move(m));
+        if (auto inh = inherited.find(rec.formId()); inh != inherited.end())
+            for (const std::string& k : inh->second) old.push_back({"", k, ""});
+        return old;
+    }
 
     // Every structural count (counts.h) of a record this op changed must equal its list when the op is done: refused
-    // (the op is undone) with the first count the op made wrong; force passes it (the save refuses it, CountProblems).
-    // A disagreement the record already had is not the op's: an existing plugin can have bad counts. Ops that copy a
-    // record whole, or change only FormIDs, hand their records' disagreements on as they are.
-    bool CheckCounts(const NodePtr& before, const std::string& opName, bool force) {
+    // (the op is undone) with the first count the op made wrong; force passes it, and the save refuses it (CountProblems).
+    // A disagreement the record already had is not the op's: an existing plugin can have bad counts. A copy keeps the
+    // disagreements its source had; an op that only changes FormIDs keeps the ones the record had under its old FormID.
+    // What force wrote is never carried over (countsForced_), so no op launders it. (The caller undoes the bookkeeping
+    // when the op is refused.)
+    bool CheckCounts(const NodePtr& before, const Value& op, bool force) {
+        const std::string opName = StrOr(op, "op", "");
         if (!before || before.get() == &doc.root()) return true;
         std::vector<const Node*> now, was;
         EditedRecords(doc.root(), &now);
         EditedRecords(*before, &was);
         if (now.empty()) return true;
         std::set<const Node*> wasSet(was.begin(), was.end());
-        const bool hands = opName == "copy-as-new" || opName == "copy-as-override" || opName == "duplicate" || opName == "renumber" ||
-                           opName == "compact-light" || opName == "change-formid" || opName == "apply-map" || opName == "upgrade-le" ||
-                           opName == "add-master" || opName == "remove-master" || opName == "sort-masters" || opName == "clean-masters";
-        std::unordered_map<uint32_t, const Node*> oldById;
-        bool oldIndexed = false;
+        const bool copiesOut = opName == "copy-as-new" || opName == "copy-as-override";
+        const bool idsOnly = opName == "renumber" || opName == "compact-light" || opName == "change-formid" || opName == "apply-map" ||
+                             opName == "add-master" || opName == "remove-master" || opName == "sort-masters" || opName == "clean-masters";
+        NodesById oldById;
+        IndexById(*before, &oldById);
+        // An op that only changes FormIDs leaves the tree's shape: the record at a place is the same record.
+        std::vector<const Node*> oldAll, newAll;
+        if (idsOnly) {
+            AllRecords(*before, &oldAll);
+            AllRecords(doc.root(), &newAll);
+        }
+        std::map<const Node*, const Node*> counterpart;
+        if (idsOnly && oldAll.size() == newAll.size())
+            for (size_t i = 0; i < newAll.size(); ++i)
+                if (newAll[i]->sig() == oldAll[i]->sig()) counterpart[newAll[i]] = oldAll[i];
+        uint32_t dupSource = 0;
+        bool haveDupSource = false;
+        if (opName == "duplicate") {
+            Path sp;
+            if (FindUnique(StrOr(op, "form", ""), op, &sp, &dupSource)) haveDupSource = true;
+            else {
+                res.code.clear();
+                res.message.clear();
+            }
+        }
         for (const Node* rec : now) {
             if (wasSet.count(rec)) continue;
             std::vector<CountMismatch> m = MismatchesOf(e.localized_, cat, *rec);
             if (m.empty()) continue;
-            if (hands) {
-                for (const CountMismatch& x : m) e.countsInherited_[rec->formId()].insert(x.key);
+            const uint32_t id = rec->formId();
+            if (copiesOut) {
+                // The source's own disagreements: what the copy carries.
+                for (const CountMismatch& x : m) e.countsInherited_[id].insert(x.key);
                 continue;
             }
-            if (force) continue;
-            if (!oldIndexed) {
-                oldIndexed = true;
-                IndexById(*before, &oldById);
+            if (opName == "duplicate" && !oldById.count(id)) {
+                const std::set<std::string> forcedKeys = haveDupSource && e.countsForced_.count(dupSource) ? e.countsForced_[dupSource] : std::set<std::string>();
+                for (const CountMismatch& x : m) {
+                    if (forcedKeys.count(x.key)) e.countsForced_[id].insert(x.key);
+                    else e.countsInherited_[id].insert(x.key);
+                }
+                continue;
             }
-            auto it = oldById.find(rec->formId());
-            std::vector<CountMismatch> old;
-            if (it != oldById.end() && it->second->sig() == rec->sig()) old = MismatchesOf(e.localized_, cat, *it->second);
-            if (auto inh = e.countsInherited_.find(rec->formId()); inh != e.countsInherited_.end())
-                for (const std::string& k : inh->second) old.push_back({"", k, ""});
+            if (idsOnly) {
+                auto cp = counterpart.find(rec);
+                if (cp == counterpart.end()) continue;  // no old record to speak for it: judged at the save as it stands
+                const uint32_t oid = cp->second->formId();
+                const std::set<std::string> forcedKeys = e.countsForced_.count(oid) ? e.countsForced_[oid] : std::set<std::string>();
+                for (const CountMismatch& x : m) {
+                    if (forcedKeys.count(x.key)) e.countsForced_[id].insert(x.key);
+                    else e.countsInherited_[id].insert(x.key);
+                }
+                continue;
+            }
+            std::vector<CountMismatch> old = BaselineOf(e.localized_, cat, oldById, *rec, e.countsInherited_);
             std::vector<CountMismatch> fresh = NewCountMismatches(m, &old);
             if (fresh.empty()) continue;
+            if (force) {
+                for (const CountMismatch& x : fresh) e.countsForced_[id].insert(x.key);
+                continue;
+            }
             std::string all;
             for (const CountMismatch& x : fresh) all += (all.empty() ? "" : "; ") + x.what;
-            return Fail("count_mismatch", FormKey(rec->formId()) + " " + SigText(rec->sig()) + ": the " + opName +
+            return Fail("count_mismatch", FormKey(id) + " " + SigText(rec->sig()) + ": the " + opName +
                                               " would leave a count that does not match its list: " + all +
                                               " (force writes it; saving is refused until it holds)");
         }
@@ -3602,7 +3699,7 @@ struct Editor::Impl {
                     Changed(formText, "unchanged", fieldText, before, before);
                     return true;
                 }
-                if (!linkedCount()) return false;
+                if (!CountSetFixes(rt, node, b.subs, target, bytes) && !linkedCount()) return false;
             }
             std::vector<SubView> oldSubs = b.subs;
             b.Replace(target, std::move(bytes));
@@ -3633,7 +3730,7 @@ struct Editor::Impl {
             if (!KeepsCountInField(rt, oldSubs, b, target, force)) return false;
             if (!LvloStaysSorted(rt, fp.sig, oldSubs, b.subs, force)) return false;
             // A list that changed its length: the count that holds it follows (not when the subrecord is a count itself).
-            if (linkedList.empty() && !force && !SyncCounts(rt, b, fp.sig)) return false;
+            if (linkedList.empty() && !SyncCounts(rt, b, fp.sig)) return false;
             PutRecord(path, WithBody(node, b));
             Changed(formText, "set", fieldText, before, after);
             return true;
@@ -3781,13 +3878,6 @@ struct Editor::Impl {
             Changed(formText, "unchanged", fieldText, JsonOf(leaf->value), JsonOf(leaf->value));
             return true;
         }
-        if (const std::string counted = DerivedCountOf(rt, sigText, *leaf); !counted.empty()) {
-            if (!force) {
-                return Fail("linked_subrecord", fieldText + " holds how many " + counted + ", which other data depends on: edit the list, or force");
-            }
-            Warn(fieldText + " now disagrees with " + counted + " (force)");
-        }
-        if (!linkedCount()) return false;
         std::string beforeJson = JsonOf(leaf->value);
         std::string leafPath = leaf->path;
         size_t leafOffset = leaf->offset, leafSize = leaf->size;
@@ -3797,6 +3887,16 @@ struct Editor::Impl {
         newSub.insert(newSub.end(), oldSub.data, oldSub.data + leafOffset);
         newSub.insert(newSub.end(), encoded.begin(), encoded.end());
         newSub.insert(newSub.end(), oldSub.data + leafOffset + leafSize, oldSub.data + oldSub.size);
+        // A count is derived: set refuses it, unless the value it writes is the list's length where it was wrong.
+        if (!CountSetFixes(rt, node, b.subs, target, newSub)) {
+            if (const std::string counted = DerivedCountOf(rt, sigText, *leaf); !counted.empty()) {
+                if (!force) {
+                    return Fail("linked_subrecord", fieldText + " holds how many " + counted + ", which other data depends on: edit the list, or force");
+                }
+                Warn(fieldText + " now disagrees with " + counted + " (force)");
+            }
+            if (!linkedCount()) return false;
+        }
         std::vector<SubView> oldSubs = b.subs;
         b.Replace(target, std::move(newSub));
 
@@ -5436,6 +5536,7 @@ struct Editor::Impl {
         // Subrecords in order; add-sub's placing rules apply.
         OwnedBody b;
         const std::string newText = doc.name() + ":" + Hex6(formId);
+        std::vector<Sig> placedSigs;  // the counts follow once every sub is in, whatever order they were given in
         auto addSub = [&](const Value& given) {
             Sig sig;
             if (!SigFrom(given.Find("sig"), &sig)) return Fail("bad_op", "each sub needs sig, four characters");
@@ -5449,7 +5550,8 @@ struct Editor::Impl {
             size_t at = b.subs.size();
             if (e.data_->order.Of(t) && !PlaceNew(t, b, sig, spec, &at)) return false;
             b.Insert(at, sig, std::move(bytes));
-            return SyncCounts(t, b, sig);
+            if (std::find(placedSigs.begin(), placedSigs.end(), sig) == placedSigs.end()) placedSigs.push_back(sig);
+            return true;
         };
         if (edidValue) {
             Value spec = Value::Map();
@@ -5492,6 +5594,8 @@ struct Editor::Impl {
             if (!addSub(spec)) return false;
         }
 
+        for (const Sig& placed : placedSigs)
+            if (!SyncCounts(t, b, placed)) return false;
         // A leveled list is written sorted by level, as add-sub keeps it (each entry with its COED).
         {
             bool moved = false;
@@ -10524,11 +10628,13 @@ OpResult Editor::Apply(const Value& op) {
     NodePtr before = doc_->rootPtr();
     StringsState stringsBefore = strings_;
     SessionFacts factsBefore = facts_;
+    const auto inheritedBefore = countsInherited_;
+    const auto forcedBefore = countsForced_;
     Impl impl(*this);
     bool ok = false;
     try {
         ok = impl.Dispatch(op) && impl.CheckCycles(before, StrOr(op, "op", ""), BoolOr(op, "force", false)) &&
-             impl.CheckCounts(before, StrOr(op, "op", ""), BoolOr(op, "force", false)) &&
+             impl.CheckCounts(before, op, BoolOr(op, "force", false)) &&
              impl.CheckPlacedRefs(before, StrOr(op, "op", ""), BoolOr(op, "force", false)) &&
              impl.CheckPersistenceRules(before, StrOr(op, "op", ""), BoolOr(op, "force", false));
     } catch (const std::exception& ex) {
@@ -10539,6 +10645,8 @@ OpResult Editor::Apply(const Value& op) {
         doc_->SetRoot(before);  // nothing happened
         strings_ = stringsBefore;
         facts_ = factsBefore;
+        countsInherited_ = inheritedBefore;
+        countsForced_ = forcedBefore;
         LoadHeaderFacts();
         impl.res.changes.clear();
         return impl.res;
@@ -11080,7 +11188,7 @@ std::vector<std::string> Editor::CountProblems() const {
     if (doc_->rootPtr() == original_) return out;
     std::vector<const Node*> now;
     Impl::EditedRecords(doc_->root(), &now);
-    std::unordered_map<uint32_t, const Node*> oldById;
+    Impl::NodesById oldById;
     bool indexed = false;
     for (const Node* rec : now) {
         std::vector<CountMismatch> m = Impl::MismatchesOf(localized_, *data_->catalog, *rec);
@@ -11089,11 +11197,7 @@ std::vector<std::string> Editor::CountProblems() const {
             indexed = true;
             Impl::IndexById(*original_, &oldById);
         }
-        auto it = oldById.find(rec->formId());
-        std::vector<CountMismatch> old;
-        if (it != oldById.end() && it->second->sig() == rec->sig()) old = Impl::MismatchesOf(localized_, *data_->catalog, *it->second);
-        if (auto inh = countsInherited_.find(rec->formId()); inh != countsInherited_.end())
-            for (const std::string& k : inh->second) old.push_back({"", k, ""});
+        std::vector<CountMismatch> old = Impl::BaselineOf(localized_, *data_->catalog, oldById, *rec, countsInherited_);
         for (const CountMismatch& x : NewCountMismatches(m, &old)) {
             char id[16];
             snprintf(id, sizeof(id), "%08X", rec->formId());
@@ -11102,6 +11206,14 @@ std::vector<std::string> Editor::CountProblems() const {
     }
     for (const CountMismatch& x : FileCountMismatches(FileCountsOf(doc_->root()), FileCountsOf(*original_))) out.push_back("TES4: " + x.what);
     return out;
+}
+
+std::string Editor::CountRefusal() const {
+    std::vector<std::string> bad = CountProblems();
+    if (bad.empty()) return "";
+    std::string all;
+    for (size_t i = 0; i < bad.size() && i < 5; ++i) all += (all.empty() ? "" : "; ") + bad[i];
+    return "refused: " + std::to_string(bad.size()) + " count(s) do not match their lists, nothing was written: " + all + (bad.size() > 5 ? "; ..." : "");
 }
 
 bool Editor::Save(const std::wstring& path, const SaveOptions& opt, std::string* error) {
@@ -11119,15 +11231,9 @@ bool Editor::Save(const std::wstring& path, const SaveOptions& opt, std::string*
         }
     } madeFolder;
     // A count that does not match its list is never written.
-    {
-        std::vector<std::string> bad = CountProblems();
-        if (!bad.empty()) {
-            std::string all;
-            for (size_t i = 0; i < bad.size() && i < 5; ++i) all += (all.empty() ? "" : "; ") + bad[i];
-            *error = "refused: " + std::to_string(bad.size()) + " count(s) do not match their lists, nothing was written: " + all +
-                     (bad.size() > 5 ? "; ..." : "");
-            return false;
-        }
+    if (std::string bad = CountRefusal(); !bad.empty()) {
+        *error = bad;
+        return false;
     }
     std::wstring full = FullPath(path);
     size_t slash = full.find_last_of(L"\\/");

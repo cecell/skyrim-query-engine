@@ -733,6 +733,11 @@ bool RunOne(const std::wstring& plugin, const std::vector<skqe::Value>& ops, con
     }
     std::string saveError;
     std::vector<std::wstring> tablesWritten;  // the string tables the save writes
+    // A dry run answers whether the real run would go through: the save's count refusal too.
+    if (ok && o.dryRun) {
+        saveError = s.editor->CountRefusal();
+        if (!saveError.empty()) ok = false;
+    }
     if (ok && !o.dryRun) {
         SaveOptions so;
         so.overwrite = o.overwrite;

@@ -53,15 +53,16 @@ void ListCounts(const std::string& rt, const std::vector<SubView>& subs, std::ve
         const std::string field = c.count;
         if (counts.empty()) {
             const uint64_t n = ListLength(subs, 0, subs.size(), c);
-            if (n && c.required) Add(out, field, "none", Num(n), field + " is missing, the record holds " + Num(n) + " " + c.list);
+            if (n && c.required && rt != "QUST") Add(out, field, "none", Num(n), field + " is missing, the record holds " + Num(n) + " " + c.list);
             continue;
         }
         // One count: the whole record's list. Several (a quest's aliases each count their own items): the run of the list
         // (and its COED followers) right after each.
+        const bool perRun = counts.size() > 1 || rt == "QUST";
         for (size_t k = 0; k < counts.size(); ++k) {
             const SubView& cs = subs[counts[k]];
             uint64_t n;
-            if (counts.size() == 1) {
+            if (!perRun) {
                 n = ListLength(subs, 0, subs.size(), c);
             } else {
                 size_t end = counts[k] + 1;
@@ -232,6 +233,13 @@ void DerivedCounts(const std::string& rt, uint16_t formVersion, bool localized, 
         const uint64_t v = subs[d].data[4], n = Occurrences(subs, "DSTD");
         if (v != n) Add(out, "DEST.count", Num(v), Num(n), "DEST.count is " + Num(v) + ", the record holds " + Num(n) + " DSTD");
     }
+    // A list without its holder: the game reads the list through the holder's count.
+    if (First(subs, "DEST") == SIZE_MAX && Occurrences(subs, "DSTD"))
+        Add(out, "DEST.count", "none", Num(Occurrences(subs, "DSTD")), "DEST is missing, the record holds " + Num(Occurrences(subs, "DSTD")) + " DSTD");
+    if (First(subs, "XRMR") == SIZE_MAX && Occurrences(subs, "XLRM"))
+        Add(out, "XRMR.linked_rooms_count", "none", Num(Occurrences(subs, "XLRM")), "XRMR is missing, the record holds " + Num(Occurrences(subs, "XLRM")) + " XLRM");
+    if (First(subs, "XWCN") == SIZE_MAX && First(subs, "XWCU") != SIZE_MAX)
+        Add(out, "XWCN", "none", "list", "XWCN is missing, XWCU holds velocities");
     // XRMR: the rooms linked, one XLRM each (bits 0-13 of its first 16 bits).
     if (size_t r = First(subs, "XRMR"); r != SIZE_MAX && Occurrences(subs, "XRMR") == 1 && subs[r].size >= 2) {
         const uint64_t v = LE(subs[r].data, 2) & 0x3FFF, n = Occurrences(subs, "XLRM");

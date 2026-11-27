@@ -201,6 +201,8 @@ public:
     // file's HEDR and INCC counts when the structure changed: empty when they hold, else what is wrong (a count the
     // input already had wrong is not listed). Save refuses on any.
     std::vector<std::string> CountProblems() const;
+    // The refusal Save gives for them ("" when none), for a dry run to say the same.
+    std::string CountRefusal() const;
     // The record types read from masters for COED owners are kept for the run (every editor); a caller that
     // rewrites a plugin file itself drops them with this (a Save does it on its own).
     static void ForgetFileTypes();
@@ -383,6 +385,8 @@ private:
     // Count disagreements a record already had when it came into this session (a copy of a record that held them, a
     // record whose FormID an op changed), by FormID: not judged as the session's own (counts.h, CheckCounts).
     std::map<uint32_t, std::set<std::string>> countsInherited_;
+    // What `force` wrote (by FormID): never handed on as inherited.
+    std::map<uint32_t, std::set<std::string>> countsForced_;
     NodePtr indexedRoot_;  // the tree index_ was made from
     LstringIndex index_;
     bool languagesScanned_ = false;
