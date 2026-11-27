@@ -267,6 +267,14 @@ struct Engine::Impl {
     std::vector<Scope> scopes;
     std::vector<std::vector<std::string>> refineMarkers;
     std::vector<Family> families;
+    // "worlds": worldspace names (the form is the key, resolved through the database); "handler_tests": self-tests of
+    // questions the handlers answer (family x_field)
+    struct WorldName {
+        std::string name, form, edid;
+        bool city = false;
+    };
+    std::vector<WorldName> worldNames;
+    std::vector<Test> handlerTests;
     std::set<std::string> tempTables;
 
     // databases
@@ -352,6 +360,23 @@ struct Engine::Impl {
             }
         if (const Value* r = root.Find("refine_markers"))
             for (const auto& m : r->Items()) refineMarkers.push_back(SplitWs(CleanWords(m.AsString())));
+        if (const Value* wv = root.Find("worlds"))
+            if (const Value* names = wv->Find("names"))
+                for (const auto& x : names->Items()) {
+                    WorldName wn;
+                    wn.name = str(x.Find("name"));
+                    wn.form = str(x.Find("form"));
+                    wn.edid = str(x.Find("edid"));
+                    if (const Value* c = x.Find("city")) wn.city = c->AsBool();
+                    if (!wn.name.empty() && !wn.form.empty()) worldNames.push_back(wn);
+                }
+        if (const Value* ht = root.Find("handler_tests"))
+            for (const auto& x : ht->Items()) {
+                Test tt;
+                tt.q = str(x.Find("q"));
+                if (const Value* m = x.Find("min_rows")) m->ToInt(&tt.minRows);
+                handlerTests.push_back(tt);
+            }
 
         const Value* fams = root.Find("families");
         if (!fams) {
@@ -4529,7 +4554,7 @@ struct Engine::Impl {
         return false;
     }
     bool AnyFieldQuestion(const std::string& q, int64_t offset, int64_t page, Answer* a) {
-        return LivesQuestion(q, offset, page, a) || FormListQuestion(q, offset, page, a) || LeveledListQuestion(q, offset, page, a) || SpellTierQuestion(q, offset, page, a) || FactionShortcutQuestion(q, offset, page, a) || PlaceQuestion(q, offset, page, a) || RelationQuestion(q, offset, page, a) || BookQuestion(q, offset, page, a) || RaceBonusQuestion(q, offset, page, a) || ColumnQuestion(q, offset, page, a) ||
+        return LivesQuestion(q, offset, page, a) || FormListQuestion(q, offset, page, a) || LeveledListQuestion(q, offset, page, a) || SpellTierQuestion(q, offset, page, a) || FactionShortcutQuestion(q, offset, page, a) || PlaceQuestion(q, offset, page, a) || WorldThingsQuestion(q, offset, page, a) || RelationQuestion(q, offset, page, a) || BookQuestion(q, offset, page, a) || RaceBonusQuestion(q, offset, page, a) || ColumnQuestion(q, offset, page, a) ||
                FieldQuestion(q, offset, page, a) || MemberQuestion(q, offset, page, a);
     }
 
@@ -5096,6 +5121,195 @@ struct Engine::Impl {
         return cells;
     }
 
+    // ------------------------------------------------------------ worlds: cells of a worldspace by its name
+    // The "worlds" table of dbq_families.json maps a display name to a worldspace FormID (Plugin.esm:XXXXXX); the
+    // FormID is resolved through the database, so a mod that renames the EditorID changes nothing. A name matches
+    // case-insensitively, ignoring apostrophes, commas and a leading "the"; the table's EditorID and the record's
+    // current one work too. A city also takes "the city of X" and "X city". The cells of a worldspace are the winning
+    // CELLs whose parent is the WRLD (all exterior). Asked for the cells themselves, every one of them counts; asked for
+    // things in the world, only the cells that hold a placed REFR or a NAVM (most are empty). Interiors have no
+    // worldspace and are never included.
+    struct WorldHit {
+        int64_t key = 0;
+        const WorldName* w = nullptr;
+        std::string core;  // the place name as asked, without "the", "city of", "city"
+        bool cityPhrase = false;
+    };
+    static std::string WorldNorm(const std::string& s) {
+        std::string o;
+        const std::string l = Lower(s);
+        for (size_t i = 0; i < l.size(); ++i) {
+            const unsigned char c = static_cast<unsigned char>(l[i]);
+            if (c == '\'' || c == ',' || c == '`') continue;
+            if (c == 0xE2 && i + 2 < l.size() && static_cast<unsigned char>(l[i + 1]) == 0x80 &&
+                (static_cast<unsigned char>(l[i + 2]) == 0x98 || static_cast<unsigned char>(l[i + 2]) == 0x99)) {
+                i += 2;  // a curly apostrophe
+                continue;
+            }
+            o += isspace(c) ? ' ' : static_cast<char>(c);
+        }
+        std::vector<std::string> w = SplitWs(o);
+        while (!w.empty() && w[0] == "the") w.erase(w.begin());
+        return Join(w, " ");
+    }
+    std::map<std::string, int64_t> worldKeyCache;  // form text -> winning WRLD form key (0 = not in this database)
+    int64_t WorldKey(const WorldName& wn) {
+        auto it = worldKeyCache.find(wn.form);
+        if (it != worldKeyCache.end()) return it->second;
+        int64_t key = 0;
+        static const std::regex formRe("^(.+\\.(?:esm|esp|esl)):(?:0x)?([0-9a-fA-F]{1,8})$", std::regex::icase);
+        std::smatch m;
+        if (hasPlugins && std::regex_match(wn.form, m, formRe)) {
+            auto pl = Rows("SELECT plugin_no, is_light FROM plugins WHERE name = ?1 COLLATE NOCASE", {m[1].str()});
+            if (!pl.empty()) {
+                const int64_t no = _atoi64(pl[0][0].c_str());
+                const int64_t id = std::stoll(m[2].str(), nullptr, 16) & (pl[0][1] == "1" ? 0xFFF : 0xFFFFFF);
+                const int64_t k = (no << 24) + id;
+                if (!Scalar("SELECT 1 FROM forms WHERE form_key = ?1 AND is_winner AND type = 'WRLD'", {std::to_string(k)}).empty()) key = k;
+            }
+        }
+        return worldKeyCache[wn.form] = key;
+    }
+    std::map<int64_t, std::string> worldEdidCache;
+    const std::string& WorldEdidNow(int64_t key) {
+        auto it = worldEdidCache.find(key);
+        if (it != worldEdidCache.end()) return it->second;
+        return worldEdidCache[key] = Scalar("SELECT coalesce(edid, '') FROM forms WHERE form_key = ?1 AND is_winner", {std::to_string(key)});
+    }
+    // the world a place phrase names ("the city of windhelm", "riften city", "giants grove", "WindhelmWorld")
+    bool FindWorld(const std::vector<std::string>& words, WorldHit* out) {
+        if (worldNames.empty() || words.empty()) return false;
+        std::vector<std::string> w;
+        for (const auto& x : words) w.push_back(WorldNorm(x));
+        w.erase(std::remove(w.begin(), w.end(), std::string()), w.end());
+        while (!w.empty() && w[0] == "the") w.erase(w.begin());
+        bool cityPhrase = false;
+        if (w.size() > 2 && w[0] == "city" && w[1] == "of") w.erase(w.begin(), w.begin() + 2), cityPhrase = true;
+        else if (w.size() > 1 && w.back() == "city") w.pop_back(), cityPhrase = true;
+        const std::string p = WorldNorm(Join(w, " "));
+        if (p.empty()) return false;
+        for (const auto& wn : worldNames) {
+            if (cityPhrase && !wn.city) continue;
+            const bool named = WorldNorm(wn.name) == p || Lower(wn.edid) == p;
+            const int64_t key = WorldKey(wn);
+            if (!key) continue;  // not in this database: the location reading may still fit
+            if (!named && Lower(WorldEdidNow(key)) != p) continue;  // the record's EditorID now (a mod may have renamed it)
+            out->key = key;
+            out->w = &wn;
+            out->core = p;
+            out->cityPhrase = cityPhrase;
+            return true;
+        }
+        return false;
+    }
+    std::string WorldLabel(const WorldHit& h) {
+        const std::string edid = WorldEdidNow(h.key);
+        return h.w->name + " (worldspace " + (edid.empty() ? "" : edid + " ") + ShortForm(h.key) + ")";
+    }
+    // the interpretation line: which reading was used, and the location it was preferred over
+    std::string WorldInterp(const WorldHit& h, const std::string& what) {
+        std::string s = what + " " + WorldLabel(h);
+        std::vector<int64_t> locs = FindPlaces(h.core);
+        if (!locs.empty()) s += "; the world was used, not the location " + Label(locs[0]) + (locs.size() > 1 ? " (or " + std::to_string(locs.size() - 1) + " more)" : "");
+        return s;
+    }
+    std::vector<int64_t> WorldCells(int64_t wrld, bool occupied) {
+        std::string sql = "SELECT f.form_key FROM forms f WHERE f.is_winner AND f.type = 'CELL' AND f.parent_key = ?1";
+        if (occupied) sql += " AND EXISTS(SELECT 1 FROM forms r WHERE r.parent_key = f.form_key AND r.is_winner AND r.type IN ('REFR', 'NAVM'))";
+        std::vector<int64_t> out;
+        for (const auto& r : Rows(sql + " ORDER BY f.form_key", {std::to_string(wrld)})) out.push_back(_atoi64(r[0].c_str()));
+        return out;
+    }
+    int64_t WorldCellCount(int64_t wrld) {
+        return _atoi64(Scalar("SELECT count(*) FROM forms f WHERE f.is_winner AND f.type = 'CELL' AND f.parent_key = ?1", {std::to_string(wrld)}).c_str());
+    }
+    static std::string WorldThingsNote(size_t used, int64_t all) {
+        return "Things in a worldspace are searched in its cells that hold at least one placed REFR or a NAVM: " + std::to_string(used) + " of its " + std::to_string(all) +
+               " cells (the empty ones are skipped). Interior cells have no worldspace and are not included (\"cells of <location>\" lists a location's cells, interiors included).";
+    }
+
+    // things placed in a world: "npcs in Solitude", "doors inside Whiterun", "what is placed in the city of Markarth",
+    // "what is in Blackreach". A type word lists those refs; none lists what is placed, by base record type.
+    bool WorldThingsQuestion(const std::string& question, int64_t offset, int64_t page, Answer* a) {
+        if (!hasPlugins || worldNames.empty()) return false;
+        std::vector<std::string> w = QWords(question);
+        WorldHit h;
+        size_t at = w.size();
+        for (size_t i = 0; i + 1 < w.size() && at == w.size(); ++i)
+            if (In(w[i], {"in", "inside", "within", "at", "of"}) && FindWorld(std::vector<std::string>(w.begin() + static_cast<std::ptrdiff_t>(i) + 1, w.end()), &h)) at = i;
+        if (at == w.size()) return false;
+        bool many = false;
+        std::vector<std::string> head;
+        for (size_t i = 0; i < at; ++i) {
+            const std::string& x = w[i];
+            if (In(Singular(x), {"cell", "interior", "exterior"})) return false;  // the cells themselves: PlaceQuestion
+            if (x == "many" || x == "count" || x == "number") many = true;
+            if (In(x, {"what", "whats", "what's", "which", "who", "list", "show", "me", "all", "the", "are", "is", "there", "how", "many", "count", "number", "of", "placed", "place",
+                       "everything", "every", "any", "find", "give", "do", "does", "have", "has", "a", "an", "stands", "stand", "sits", "located", "found", "exist", "exists", "thing", "things"}))
+                continue;
+            head.push_back(x);
+        }
+        std::string type;
+        if (!head.empty()) {
+            type = TypeLookup(Join(head, " "));
+            if (type.empty()) return false;
+        }
+        const std::vector<int64_t> cells = WorldCells(h.key, true);
+        const int64_t all = WorldCellCount(h.key);
+        std::string cl;
+        for (int64_t c : cells) cl += (cl.empty() ? "" : ",") + std::to_string(c);
+        if (cl.empty()) cl = "-1";
+        a->table = Table{};
+        const std::string where = WorldLabel(h);
+        if (type.empty()) {
+            a->table.columns = {"placed", "base type", "refs", "distinct bases"};
+            a->table.numeric = {false, false, true, true};
+            int64_t total = 0;
+            for (const auto& r : Rows("SELECT f.type, coalesce(b.type, '') AS bt, count(*) AS n, count(DISTINCT coalesce(r.name, x.name)) FROM forms f "
+                                      "LEFT JOIN t_refr r ON r.id = f.id AND f.type = 'REFR' LEFT JOIN t_achr x ON x.id = f.id AND f.type = 'ACHR' "
+                                      "LEFT JOIN forms b ON b.form_key = coalesce(r.name, x.name) AND b.is_winner "
+                                      "WHERE f.is_winner AND f.parent_key IN (" + cl + ") GROUP BY f.type, bt ORDER BY n DESC, f.type, bt", {})) {
+                total += _atoi64(r[2].c_str());
+                const bool ref = r[0] == "REFR" || r[0] == "ACHR";
+                a->table.rows.push_back({r[0], ref ? r[1] : "", r[2], ref ? r[3] : ""});
+            }
+            FinishRows(a, question, offset, page, std::to_string(total) + " placed records in " + where + ", by type");
+            if (many) a->countValue = total;
+        } else if (type == "NPC_" || type == "ACHR") {
+            a->table.columns = {"npc", "placed ref", "cell"};
+            a->table.numeric = {false, false, false};
+            for (const auto& r : Rows("SELECT x.name, f.form_key, f.parent_key FROM forms f JOIN t_achr x ON x.id = f.id WHERE f.is_winner AND f.type = 'ACHR' AND f.parent_key IN (" + cl +
+                                      ") ORDER BY x.name, f.form_key", {}))
+                a->table.rows.push_back({r[0].empty() ? "" : Label(_atoi64(r[0].c_str())), ShortForm(_atoi64(r[1].c_str())), Label(_atoi64(r[2].c_str()))});
+            FinishRows(a, question, offset, page, std::to_string(a->table.rows.size()) + " NPCs placed in " + where);
+        } else if (type == "NAVM") {
+            a->table.columns = {"navmesh", "cell"};
+            a->table.numeric = {false, false};
+            for (const auto& r : Rows("SELECT f.form_key, f.parent_key FROM forms f WHERE f.is_winner AND f.type = 'NAVM' AND f.parent_key IN (" + cl + ") ORDER BY f.parent_key, f.form_key", {}))
+                a->table.rows.push_back({ShortForm(_atoi64(r[0].c_str())), Label(_atoi64(r[1].c_str()))});
+            FinishRows(a, question, offset, page, std::to_string(a->table.rows.size()) + " navmeshes in " + where);
+        } else {
+            const bool anyRef = type == "REFR";
+            a->table.columns = {"base", "placed ref", "cell"};
+            if (anyRef) a->table.columns.push_back("base type");
+            a->table.numeric.assign(a->table.columns.size(), false);
+            std::string sql = "SELECT r.name, f.form_key, f.parent_key, coalesce(b.type, '') FROM forms f JOIN t_refr r ON r.id = f.id LEFT JOIN forms b ON b.form_key = r.name AND b.is_winner "
+                              "WHERE f.is_winner AND f.type = 'REFR' AND f.parent_key IN (" + cl + ")";
+            if (!anyRef) sql += " AND b.type = ?1";
+            for (const auto& r : Rows(sql + " ORDER BY r.name, f.form_key", anyRef ? std::vector<std::string>{} : std::vector<std::string>{type})) {
+                std::vector<std::string> row = {r[0].empty() ? "" : Label(_atoi64(r[0].c_str())), ShortForm(_atoi64(r[1].c_str())), Label(_atoi64(r[2].c_str()))};
+                if (anyRef) row.push_back(r[3]);
+                a->table.rows.push_back(row);
+            }
+            FinishRows(a, question, offset, page, std::to_string(a->table.rows.size()) + " placed " + (anyRef ? std::string("references") : type + " refs") + " in " + where);
+        }
+        a->interpreted = WorldInterp(h, type.empty() ? "what is placed in" : (type == "NPC_" || type == "ACHR") ? "NPCs placed in" : anyRefWord(type));
+        a->note = WorldThingsNote(cells.size(), all);
+        a->sql = "(things in a worldspace)";
+        return true;
+    }
+    static std::string anyRefWord(const std::string& type) { return type == "REFR" ? "references placed in" : type + " refs placed in"; }
+
     bool PlaceQuestion(const std::string& question, int64_t offset, int64_t page, Answer* a) {
         if (!hasPlugins || Scalar("SELECT 1 FROM st_tables WHERE data_table = 't_lctn'", {}).empty()) return false;
         std::string s = Lower(question);
@@ -5164,11 +5378,32 @@ struct Engine::Impl {
                 break;
             }
         if (at >= w.size() - 1) return false;
+        // a world name: every cell of the worldspace, empty ones included (asked for the cells themselves)
+        WorldHit wh;
+        const bool world = FindWorld(std::vector<std::string>(w.begin() + static_cast<std::ptrdiff_t>(at) + 1, w.end()), &wh);
+        if (world && !interior) {
+            a->table.columns = {"cell", "grid", "location", "placed REFR + NAVM"};
+            a->table.numeric = {false, false, false, true};
+            int64_t empty = 0;
+            for (const auto& r : Rows("SELECT f.form_key, c.xclc_x, c.xclc_y, coalesce(c.xlcn, 0), "
+                                      "(SELECT count(*) FROM forms x WHERE x.parent_key = f.form_key AND x.is_winner AND x.type IN ('REFR', 'NAVM')) "
+                                      "FROM forms f JOIN t_cell c ON c.id = f.id WHERE f.is_winner AND f.type = 'CELL' AND f.parent_key = ?1 ORDER BY f.form_key", {std::to_string(wh.key)})) {
+                const int64_t loc = _atoi64(r[3].c_str());
+                if (r[4] == "0") ++empty;
+                a->table.rows.push_back({Label(_atoi64(r[0].c_str())), r[1].empty() ? "(no grid)" : r[1] + ", " + r[2], loc ? Label(loc) : "", r[4]});
+            }
+            FinishRows(a, question, offset, page, std::to_string(a->table.rows.size()) + " cells of " + WorldLabel(wh) + ": every cell of the worldspace; " + std::to_string(empty) + " of them hold no placed REFR or NAVM");
+            a->interpreted = WorldInterp(wh, "cells of");
+            a->note = "A worldspace's cells are the CELLs whose parent is the WRLD (all exterior); asked for the cells themselves, every one is listed, empty ones included. "
+                      "Interior cells have no worldspace and are not included (\"interior cells of <place>\" reads the location's cells).";
+            a->sql = "(cells of a worldspace)";
+            return true;
+        }
         std::vector<std::string> nm(w.begin() + at + 1, w.end());
         while (!nm.empty() && In(nm[0], {"the"})) nm.erase(nm.begin());
         while (!nm.empty() && In(nm.back(), {"location", "place", "town", "city", "hold", "village"}) && nm.size() > 1) nm.pop_back();
         if (nm.empty()) return false;
-        const std::string name = Join(nm, " ");
+        const std::string name = world ? wh.core : Join(nm, " ");
         if (name.find(".es") != std::string::npos) return false;
         std::vector<int64_t> places = FindPlaces(name);
         if (GetEnvironmentVariableW(L"SKQE_DBQ_DEBUG", nullptr, 0)) fprintf(stderr, "place %s: %zu candidates, %zu locations known\n", name.c_str(), places.size(), placeMap.size());
@@ -5210,6 +5445,10 @@ struct Engine::Impl {
         FinishRows(a, question, offset, page, head);
         a->note = "A cell belongs to a place when its location (XLCN) is the place or one of its child locations. An interior with no location is placed through a load door "
                   "(a door whose partner door sits in one of the place's cells), following door chains; those rows say so.";
+        if (world) {  // interiors asked of a world name: a worldspace has none, so the location was read
+            a->interpreted = "interior cells of the location " + Label(place) + "; the worldspace " + WorldLabel(wh) + " has no interior cells";
+            a->note += " A worldspace has no interior cells, so the location of that name was used.";
+        }
         a->sql = "(cells of a place)";
         return true;
     }
@@ -5434,7 +5673,15 @@ struct Engine::Impl {
         }
         std::set<int64_t> placeCellSet;
         std::string placeLabel;
-        if (!placeName.empty()) {
+        std::string worldNote, worldInterp;
+        WorldHit wh;
+        if (!placeName.empty() && FindWorld(QWords(placeName), &wh)) {  // a world: its cells that hold a placed REFR or NAVM
+            const std::vector<int64_t> wc = WorldCells(wh.key, true);
+            placeCellSet.insert(wc.begin(), wc.end());
+            placeLabel = WorldLabel(wh);
+            worldNote = WorldThingsNote(wc.size(), WorldCellCount(wh.key));
+            worldInterp = WorldInterp(wh, label + " placed in");
+        } else if (!placeName.empty()) {
             std::vector<int64_t> places = FindPlaces(placeName);
             if (places.empty()) return false;
             if (places.size() > 1) {
@@ -5510,6 +5757,7 @@ struct Engine::Impl {
         FinishRows(a, question, offset, page, head);
         a->note = "Members of " + factionEdid + " (NPC_ SNAM, winning copy)" + (placeName.empty() ? "" : "; placed = an ACHR of the NPC sits in a cell of the place (its cells by location, plus load-door interiors)") +
                   ". " + std::to_string(withTpl) + " of them have a template NPC (TPLT), " + std::to_string(lvlnTpl) + " of those a leveled NPC (LVLN) whose NPCs come from the list.";
+        if (!worldNote.empty()) a->note += " " + worldNote, a->interpreted = worldInterp;
         a->sql = "(faction shortcut)";
         return true;
     }
@@ -5623,7 +5871,7 @@ struct Engine::Impl {
         a->table.columns = {"cell", "bed", "owner", "who lives there"};
         a->table.numeric = {false, false, false, false};
         int64_t nNpc = 0, nFaction = 0, nMembers = 0, nUnowned = 0;
-        std::string head;
+        std::string head, worldNote, worldInterp;
         if (with) {
             Resolved r = ResolveForm(name, true);
             if (!r.ok) return false;
@@ -5672,7 +5920,18 @@ struct Engine::Impl {
         } else {
             std::set<int64_t> cells;
             std::string where;
-            std::vector<int64_t> places = FindPlaces(name);
+            WorldHit wh;
+            std::vector<int64_t> places;
+            if (FindWorld(nm, &wh)) {  // a world: its cells that hold a placed REFR or NAVM
+                const std::vector<int64_t> wc = WorldCells(wh.key, true);
+                cells.insert(wc.begin(), wc.end());
+                where = WorldLabel(wh);
+                worldNote = WorldThingsNote(wc.size(), WorldCellCount(wh.key));
+                worldInterp = WorldInterp(wh, "who lives in");
+                if (cells.empty()) cells.insert(-1);
+            } else {
+                places = FindPlaces(name);
+            }
             if (!places.empty()) {
                 if (places.size() > 1) {
                     int pick = forcedPick;
@@ -5693,7 +5952,7 @@ struct Engine::Impl {
                 }
                 for (const auto& c : CellsOfPlace(places[0], nullptr, nullptr)) cells.insert(c.key);
                 where = Label(places[0]);
-            } else {
+            } else if (where.empty()) {
                 for (int64_t k : FormsNamed(name, "CELL")) cells.insert(k);
                 where = name;
             }
@@ -5705,6 +5964,7 @@ struct Engine::Impl {
         FinishRows(a, question, offset, page, head);
         a->note = "A bed is a placed ref whose base furniture has the Sleep Marker flag (so bedrolls and hammocks count). The owner is the ref's own, else the cell's; a faction owner lists the members "
                   "(rank >= the ref's minimum rank when set) that have a placed ref (ACHR) in these cells; if none is placed here, one row says \"N members, none placed here\".";
+        if (!worldNote.empty()) a->note += " " + worldNote, a->interpreted = worldInterp;
         a->sql = "(who lives)";
         return true;
     }
@@ -6192,6 +6452,21 @@ std::vector<std::string> Engine::SelfTest(int* failures, int* run) {
             } else {
                 seenPat[key] = f.id;
             }
+        }
+    if (impl_->hasPlugins)  // questions the handlers answer (family x_field)
+        for (const auto& t : impl_->handlerTests) {
+            ++*run;
+            Answer a = impl_->AskQ(t.q, nullptr, 0, 10);
+            const bool ok = a.interp.family == "x_field" && a.kind == Answer::Kind::Rows && a.total >= t.minRows;
+            char buf[64];
+            snprintf(buf, sizeof buf, "%6.0f ms", a.ms);
+            std::string line = std::string(ok ? "ok    " : "FAIL  ") + buf + "  x_field  \"" + t.q + "\"";
+            if (!ok) {
+                line += "  -> " + (a.interp.family == "x_field" ? std::string() : "got " + (a.interp.family.empty() ? std::string("(none)") : a.interp.family) + ", ") +
+                        (a.message.empty() ? std::to_string(a.total) + " rows" : a.message);
+                ++*failures;
+            }
+            out.push_back(line);
         }
     for (const auto& f : impl_->families) {
         if (!impl_->Available(f)) continue;

@@ -113,6 +113,14 @@ inline Bytes CellWithRefs(uint32_t id, const char* edid, bool interior, uint32_t
     if (refs.size()) out.add(Group(label, 6, Group(label, 9, refs)));
     return out;
 }
+// A worldspace with its children group (type 1), one exterior block (4) and sub-block (5) holding the cells.
+inline Bytes Wrld(uint32_t id, const char* edid, const Bytes& cells) {
+    char label[4];
+    memcpy(label, &id, 4);
+    Bytes out = Rec("WRLD", id, Sub("EDID", Zstring(edid)));
+    out.add(Group(label, 1, Group("\0\0\0\0", 4, Group("\0\0\0\0", 5, cells))));
+    return out;
+}
 inline Bytes Astp(uint32_t id, const char* edid, const char* mprt, const char* fprt, const char* mcht, const char* fcht, uint32_t flags) {
     Bytes b = Sub("EDID", Zstring(edid));
     b.add(Sub("MPRT", Zstring(mprt))).add(Sub("FPRT", Zstring(fprt))).add(Sub("MCHT", Zstring(mcht))).add(Sub("FCHT", Zstring(fcht))).add(Sub("DATA", Bytes().u32(flags)));
@@ -270,6 +278,25 @@ inline void Run() {
                                         .add(Rela(0xE13, 0xE00, 0xE01, 0, false, kSp)).add(Rela(0xE14, 0xE02, 0xE04, 3, false, 0)).add(Rela(0xE15, 0xE03, 0xE04, 0, true, kCo))));
     }
     skyrim.add(Group("FACT", 0, Rec("FACT", 0x820, Sub("EDID", Zstring("TestGuildFaction")))));
+    // Worlds (dbq_families.json "worlds"): Windhelm = Skyrim.esm:01691D, Solitude = 037EDF (its EditorID renamed here:
+    // the FormID is the key), Giant's Grove = 0204C7. Windhelm's cells: a REFR (a door, RelDad's bed) and RelDad's ACHR;
+    // an empty cell; a NAVM only; an ACHR only (RelMom: no REFR or NAVM, so not searched for things). WindhelmLocation
+    // (also "Windhelm") has an interior: "cells in Windhelm" takes the world, "interior cells of Windhelm" the location.
+    {
+        Bytes wh;
+        wh.add(CellWithRefs(0x1A000, "TwRefCell", false, 0, Rec("REFR", 0x1A100, Sub("NAME", Bytes().u32(0xC00))).add(BedRef(0x1A102, 0xF20, 0xE00, -1))
+                                                              .add(Rec("ACHR", 0x1A101, Sub("NAME", Bytes().u32(0xE00))))));
+        wh.add(CellWithRefs(0x1A001, "TwEmptyCell", false, 0, Bytes()));
+        wh.add(CellWithRefs(0x1A002, "TwNavmCell", false, 0, Rec("NAVM", 0x1A103, Bytes())));
+        wh.add(CellWithRefs(0x1A003, "TwAchrOnly", false, 0, Rec("ACHR", 0x1A104, Sub("NAME", Bytes().u32(0xE01)))));
+        Bytes so;
+        so.add(CellWithRefs(0x1A010, "TsRefCell", false, 0, Rec("REFR", 0x1A110, Sub("NAME", Bytes().u32(0xC00)))));
+        so.add(CellWithRefs(0x1A011, "TsEmptyCell", false, 0, Bytes()));
+        Bytes gg = CellWithRefs(0x1A020, "TgRefCell", false, 0, Rec("REFR", 0x1A120, Sub("NAME", Bytes().u32(0xC00))));
+        skyrim.add(Group("WRLD", 0, Wrld(0x01691D, "WindhelmWorld", wh).add(Wrld(0x037EDF, "RenamedSolitudeWorld", so)).add(Wrld(0x0204C7, "FallowstoneCaveWorldEnd", gg))));
+        skyrim.add(Group("LCTN", 0, Lctn(0xD10, "WindhelmLocation", 0)));
+        skyrim.add(Group("CELL", 0, CellWithRefs(0x1A030, "TwInnInterior", true, 0xD10, Bytes())));
+    }
     // a female Skyrim.esm NPC with a sword: Mod.esp overrides it
     // its DEST differs from the override's only in the bytes named unknown, which "conflicts of" leaves out
     skyrim.add(Group("NPC_", 0, Npc(0xA00, "SkFemaleSword", true, {Cnto(kSword, 1), Sub("DEST", Bytes().u32(50).u8(1).u8(1).u8(0).u8(0))})));
@@ -606,6 +633,53 @@ inline void Run() {
     CHECK(a.kind == Answer::Kind::Ask && a.choices.size() == 2 && a.choiceInterps.size() == 2);
     Answer chosen = e.Run(a.choiceInterps[1], 0, 0);
     CHECK(chosen.kind == Answer::Kind::Rows && chosen.table.rows.empty());
+
+    // ---- worlds: a world name means its worldspace's cells; the cells themselves = all, things in it = cells with a REFR or NAVM
+    a = ask("cells in Windhelm");
+    CHECK(a.kind == Answer::Kind::Rows && a.table.rows.size() == 4);  // empty ones included
+    CHECK(a.interpreted.find("WindhelmWorld") != std::string::npos && a.interpreted.find("not the location") != std::string::npos &&
+          a.interpreted.find("WindhelmLocation") != std::string::npos);
+    CHECK(a.resolved.find("2 of them hold no placed REFR or NAVM") != std::string::npos && a.note.find("Interior cells have no worldspace") != std::string::npos);
+    CHECK(Cell5(a, "TwEmptyCell", 3) == "0" && Cell5(a, "TwAchrOnly", 3) == "0" && Cell5(a, "TwRefCell", 3) == "2" && Cell5(a, "TwInnInterior", 0) == "<none>");
+    a = ask("list the CELL records in the city of Windhelm");
+    CHECK(a.table.rows.size() == 4);
+    a = ask("how many cells are in the city of Windhelm");
+    CHECK(a.countValue == 4);
+    a = ask("cells inside windhelm city");
+    CHECK(a.table.rows.size() == 4);
+    a = ask("interior cells of Windhelm");  // a worldspace has no interiors: the location of that name
+    CHECK(a.table.rows.size() == 1 && Cell5(a, "TwInnInterior", 1) == "interior" && a.interpreted.find("has no interior cells") != std::string::npos);
+    a = ask("npcs in Windhelm");  // RelMom's cell holds no REFR or NAVM
+    CHECK(a.kind == Answer::Kind::Rows && a.table.rows.size() == 1 && a.table.rows[0][0].find("RelDad") != std::string::npos);
+    CHECK(a.note.find("2 of its 4 cells") != std::string::npos && a.note.find("Interior cells have no worldspace") != std::string::npos);
+    a = ask("doors inside the city of Windhelm");
+    CHECK(a.table.rows.size() == 1 && a.table.rows[0][1].find("01A100") != std::string::npos);
+    a = ask("what is placed in the city of Windhelm");
+    CHECK(a.resolved.find("4 placed records") != std::string::npos && a.table.rows.size() == 4);  // a door, a bed, an NPC, a navmesh
+    a = ask("navmeshes in Windhelm");
+    CHECK(a.table.rows.size() == 1 && a.table.rows[0][1].find("TwNavmCell") != std::string::npos);
+    a = ask("who lives in Windhelm city");
+    CHECK(a.resolved.find("beds owned by an NPC 1") != std::string::npos && a.interpreted.find("WindhelmWorld") != std::string::npos);
+    a = ask("potential spouses in Windhelm");  // RelDad is placed in a cell with a REFR; RelMom's cell has none
+    CHECK(a.table.rows.size() == 1 && a.table.rows[0][0].find("RelDad") != std::string::npos && a.note.find("2 of its 4 cells") != std::string::npos);
+    // the FormID is the key: Solitude's EditorID is renamed in this plugin; the table's EditorID and the current one work too
+    a = ask("cells of the city of solitude");
+    CHECK(a.table.rows.size() == 2 && a.resolved.find("RenamedSolitudeWorld") != std::string::npos);
+    a = ask("what is in Solitude");
+    CHECK(a.resolved.find("1 placed records") != std::string::npos);
+    a = ask("cells in SolitudeWorld");
+    CHECK(a.table.rows.size() == 2);
+    a = ask("cells in RenamedSolitudeWorld");
+    CHECK(a.table.rows.size() == 2);
+    // apostrophes and "the"
+    a = ask("cells in Giant's Grove");
+    CHECK(a.table.rows.size() == 1 && a.resolved.find("FallowstoneCaveWorldEnd") != std::string::npos);
+    a = ask("what is in the giants grove");
+    CHECK(a.resolved.find("1 placed records") != std::string::npos);
+    a = ask("doors in the Giant\u2019s Grove");
+    CHECK(a.table.rows.size() == 1);
+    a = ask("cells in giants grove city");  // not a city: no world reading
+    CHECK(a.resolved.find("worldspace") == std::string::npos);
 
     // ---- relationships (RELA / ASTP) and faction shortcuts
     a = ask("RelSon's parents");
