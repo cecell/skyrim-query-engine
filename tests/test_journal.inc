@@ -144,6 +144,12 @@ bool GroupsWhole(const std::vector<std::string>& lines, size_t* groups) {
             Value e;
             if (i >= lines.size() || !ParseJson(lines[i], &e, &err) || StrAt(e, "line") != "entry" || StrAt(e, "op_id") != id) return false;
         }
+        // the commit line
+        Value end;
+        if (i >= lines.size() || !ParseJson(lines[i], &end, &err) || StrAt(end, "line") != "end" || StrAt(end, "op_id") != id || !end.Find("entries") ||
+            end.Find("entries")->AsInt() != n->AsInt())
+            return false;
+        ++i;
         ++*groups;
     }
     return true;
@@ -482,7 +488,7 @@ void TestJournalFilters() {
           Query(dir, {L"--cause", L"maybe"}).rc == 2 && Query(dir, {L"--json", L"--csv"}).rc == 2);
 
     // a time range: two groups of January, written into the journal with their own time
-    {
+    for (const char* when : {"2026-01-15T12:00:00.000Z", "2026-01-20T08:30:00.000Z"}) {
         Fixture f(in);
         f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"FULL","value":"Old"})"));
         JournalSaveInfo ji;
@@ -492,12 +498,7 @@ void TestJournalFilters() {
         ji.outputSha = "00";
         auto groups = BuildJournalGroups(*f.ed, ji);
         CHECK(groups.size() == 1);
-        groups[0].header.Set("time", Value::Str("2026-01-15T12:00:00.000Z"));
-        groups[0].opId = StrAt(groups[0].header, "op_id");
-        CHECK(WriteJournalGroups(groups).empty());
-        groups[0].header.Set("time", Value::Str("2026-01-20T08:30:00.000Z"));
-        groups[0].header.Set("op_id", Value::Str("old-two"));
-        groups[0].opId = "old-two";
+        groups[0].header.Set("time", Value::Str(when));
         CHECK(WriteJournalGroups(groups).empty());
     }
     CHECK(Count(dir, {}) == 6);
@@ -672,6 +673,7 @@ void TestJournalConcurrentAppends() {
         if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) procs.push_back(pi);
     }
     CHECK(procs.size() == 2);
+    JournalConfig().folder = JournalOf(dir);  // before any thread reads it
     // two threads in this process write big groups meanwhile
     std::vector<std::thread> threads;
     std::atomic<int> threadProblems{0};
@@ -680,24 +682,30 @@ void TestJournalConcurrentAppends() {
             for (int k = 0; k < 6; ++k) {
                 JournalGroup g;
                 g.opId = "thread-" + std::to_string(t) + "-" + std::to_string(k);
+                // a group past the append chunk (16 MB) in one of them: the lock is what keeps it whole
+                if (k == 0) {
+                    Value big = Value::Map();
+                    big.Set("kind", Value::Str("value"));
+                    big.Set("before", Value::Str(std::string(18u << 20, 'z')));
+                    JournalGroupAdd(&g, big);
+                }
                 Value h = Value::Map();
                 h.Set("line", Value::Str("op"));
                 h.Set("op_id", Value::Str(g.opId));
                 h.Set("time", Value::Str("2026-02-03T04:05:06.007Z"));
-                h.Set("entries", Value::Int(300));
+                h.Set("entries", Value::Int(300 + (k == 0 ? 1 : 0)));
                 g.header = h;
                 for (int i = 0; i < 300; ++i) {
                     Value e = Value::Map();
                     e.Set("kind", Value::Str("value"));
                     e.Set("field", Value::Str("X" + std::to_string(i)));
                     e.Set("before", Value::Str(std::string(200, 'a' + t)));
-                    g.entries.push_back(e);
+                    JournalGroupAdd(&g, e);
                 }
                 if (!WriteJournalGroups({g}).empty()) ++threadProblems;
             }
         });
     }
-    JournalConfig().folder = JournalOf(dir);
     for (auto& t : threads) t.join();
     for (auto& p : procs) {
         WaitForSingleObject(p.hProcess, 120000);
@@ -830,17 +838,3 @@ void TestJournalLeftByOtherTests() {
     CHECK(ops.count("apply-map"));
 }
 
-void RunJournalTests() {
-    // The journal folder of the tests is their own, never the user's.
-    SetEnvironmentVariableW(L"SKQEEDIT_JOURNAL", nullptr);
-    TestJournalRipple();
-    TestJournalCountSync();
-    TestJournalAddDelete();
-    TestJournalBatch();
-    TestJournalNothingWritten();
-    TestJournalFilters();
-    TestJournalRollbackRoundTrip();
-    TestJournalConcurrentAppends();
-    TestJournalEntryPoints();
-    if (!_wgetenv(L"SKQE_ONLY_JOURNAL")) TestJournalLeftByOtherTests();
-}

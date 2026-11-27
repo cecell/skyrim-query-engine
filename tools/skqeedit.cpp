@@ -2299,6 +2299,14 @@ int CmdCheck(const std::vector<std::wstring>& args) {
             return 1;
         }
         printf("fix: saved %s\n", Narrow(out).c_str());
+        {
+            skqe::edit::JournalSaveInfo ji;
+            ji.how = "check --fix";
+            ji.input = file;
+            ji.output = out;
+            const std::string jw = skqe::edit::JournalSaved(ed, ji);
+            if (!jw.empty()) fprintf(stderr, "warning: %s\n", jw.c_str());
+        }
         CheckReport after = CheckFile(out, data, copt);
         fputs(("after: " + CheckLog(after)).c_str(), stdout);
         // Saved, but errors are left: the exit code says so (1), as a check with errors does.
@@ -2480,7 +2488,11 @@ was not asked to change as it was.
       bytes of the selected ops back, last first; it is never applied by itself. `skqeedit log --help` has the rest.
       The journal is in %LOCALAPPDATA%\skqeedit\journal (one file a month); SKQEEDIT_JOURNAL or --journal <folder>
       name another; --no-journal (on any command that saves) writes nothing for that call. A journal that cannot be
-      written is a warning in the result, never a failed save.
+      written is a warning in the result, never a failed save. An op that changes more than 2000 records
+      (--journal-records N, SKQEEDIT_JOURNAL_RECORDS) is kept record by record with a snapshot of the file before it.
+      A group without its commit line (a crash) is listed as torn and never planned; a plan is made only for the latest
+      ops of a file, on the file as they left it (SHA-256), unless --force. rebuild, generate-seq and bashed-patch write
+      no edited plugin and are not journaled.
   skqeedit <op> <plugin> --key value ... [--data <folder>] [--load-order <plugins.txt>] (--out <file> | --dry-run) [--overwrite] [--map-doc <file>]
       One op from flags: skqeedit set X.esp --form X.esp:000800 --field DATA.damage
       --value 9 --out Y.esp. Every op that apply accepts works so (skqeedit ops
@@ -2972,11 +2984,16 @@ int wmain(int argc, wchar_t** argv) {
         auto& jc = skqe::edit::JournalConfig();
         jc.version = SKQE_VERSION;
         jc.commit = SKQE_GIT_COMMIT;
+        wchar_t envRecords[32];
+        if (GetEnvironmentVariableW(L"SKQEEDIT_JOURNAL_RECORDS", envRecords, 32) && envRecords[0]) jc.recordLevelAbove = static_cast<size_t>(_wtoi64(envRecords));
+        // A journal option is an option, not the value of a flag that takes any text (--author --no-journal).
+        static const std::set<std::wstring> kTextFlags = {L"--value", L"--text", L"--author", L"--description", L"--name", L"--edid", L"--item", L"--raw", L"--condition", L"--master"};
         std::vector<std::wstring> rest;
         for (size_t i = 0; i < args.size(); ++i) {
-            if (args[i] == L"--no-journal") {
+            const bool isValue = i > 0 && kTextFlags.count(args[i - 1]) && (rest.empty() || rest.back() == args[i - 1]);
+            if (!isValue && args[i] == L"--no-journal") {
                 jc.enabled = false;
-            } else if (args[i] == L"--journal") {
+            } else if (!isValue && args[i] == L"--journal") {
                 if (i + 1 >= args.size()) {
                     fprintf(stderr, "--journal needs a folder\n");
                     return 2;
@@ -2984,11 +3001,29 @@ int wmain(int argc, wchar_t** argv) {
                 std::wstring f = args[++i];
                 while (f.size() > 1 && (f.back() == L'\\' || f.back() == L'/')) f.pop_back();
                 jc.folder = f;
+            } else if (!isValue && args[i] == L"--journal-records") {
+                if (i + 1 >= args.size() || args[i + 1].empty() || args[i + 1].find_first_not_of(L"0123456789") != std::wstring::npos) {
+                    fprintf(stderr, "--journal-records needs a number of records\n");
+                    return 2;
+                }
+                jc.recordLevelAbove = static_cast<size_t>(_wtoi64(args[++i].c_str()));
             } else {
                 rest.push_back(args[i]);
             }
         }
         args = rest;
+        // Never into a game Data folder, as for every other file it writes.
+        if (jc.enabled && !jc.folder.empty() && skqe::edit::InGameFolder(jc.folder)) {
+            fprintf(stderr, "--journal: %s\n", skqe::edit::kGameFolderRefusal);
+            return 2;
+        }
+        if (jc.enabled && jc.folder.empty() && cmd != L"log") {
+            const std::wstring f = skqe::edit::JournalFolder();
+            if (!f.empty() && skqe::edit::InGameFolder(f)) {
+                fprintf(stderr, "SKQEEDIT_JOURNAL: %s\n", skqe::edit::kGameFolderRefusal);
+                return 2;
+            }
+        }
     }
     if (!NormalisePathArgs(&args)) return 2;
     if (cmd == L"roundtrip") return CmdRoundTrip(args);

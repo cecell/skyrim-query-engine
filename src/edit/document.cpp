@@ -336,6 +336,19 @@ bool Document::Serialize(Bytes* out, const WriteOptions& opt, std::string* error
     return w.ok;
 }
 
+bool Document::SerializeRoot(const Node& root, Bytes* out, std::string* error) const {
+    std::vector<const Node*> pending;
+    for (const auto& c : root.children) CollectPlain(*c, &pending);
+    std::map<const Node*, Deflated> deflated;
+    if (!pending.empty()) DeflateAll(pending, &deflated);
+    out->clear();
+    out->reserve(size_ + 64 * 1024);
+    Writer w{out, WriteOptions{}, &deflated, error};
+    for (const auto& c : root.children) w.Write(*c);
+    w.Append(trailing_, trailingSize_);
+    return w.ok;
+}
+
 bool Document::NodeBytes(const Node& n, Bytes* out, std::string* error) {
     std::vector<const Node*> pending;
     CollectPlain(n, &pending);

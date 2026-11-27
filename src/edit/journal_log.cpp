@@ -8,7 +8,9 @@
 #include <map>
 #include <set>
 #include <sstream>
+#include <unordered_map>
 
+#include "edit/eslify.h"
 #include "edit/journal.h"
 
 namespace skqe::edit {
@@ -51,14 +53,26 @@ std::string StrOf(const Value& v, const char* key) {
     return {};
 }
 
+bool BoolOf(const Value& v, const char* key) {
+    const Value* x = v.Find(key);
+    return x && x->kind() == Value::Kind::Bool && x->AsBool();
+}
+
 struct Group {
     Value header;
-    std::vector<Value> entries;
+    std::vector<Value> entries;  // parsed only for the groups the op filters let through
+    bool keep = false;
+    bool skipEntries = false;  // a plan of a record-level op restores its snapshot: its entries are not read
+    size_t lines = 0;      // entry lines seen
+    bool ended = false;    // its commit line was read
+    int64_t committed = -1;  // the entry count its commit line names
+    bool torn = false;     // no commit line, or fewer entries than it names: a write was cut short
 };
 
 struct Filters {
     std::vector<std::string> forms, edids, plugins, types, ops, fields, causes, opIds, batches;
     size_t last = 0;
+    bool planMode = false;
     std::string since, until;  // UTC, as the journal writes times: compared as text
     bool EntryFilters() const { return !forms.empty() || !edids.empty() || !types.empty() || !fields.empty() || !causes.empty(); }
 };
@@ -70,28 +84,42 @@ bool AnyEq(const std::vector<std::string>& want, const std::string& have) {
     return false;
 }
 
+bool HasSeparator(const std::string& s) { return s.find_first_of("\\/") != std::string::npos; }
+
 std::string NameOf(const std::string& path) {
     const size_t k = path.find_last_of("\\/");
     return k == std::string::npos ? path : path.substr(k + 1);
 }
 
-bool SamePath(const std::string& a, const std::string& b) {
+// A path as one spelling: made absolute against the current folder, normalised, lower case.
+std::string Canon(const std::string& p) {
     std::error_code ec;
-    return Lower(fs::path(WideOf(a)).lexically_normal().string()) == Lower(fs::path(WideOf(b)).lexically_normal().string()) || Lower(a) == Lower(b);
+    fs::path a = fs::absolute(fs::path(WideOf(p)), ec);
+    return Lower(Utf8Of((ec ? fs::path(WideOf(p)) : a).lexically_normal().wstring()));
 }
 
-bool HeaderMatches(const Group& g, const Filters& f) {
-    const Value& h = g.header;
+bool SamePath(const std::string& a, const std::string& b) { return !a.empty() && !b.empty() && Canon(a) == Canon(b); }
+
+// The files of a header that a bare name names (input, output, or the plugin the ops ran on, which is the input's name).
+void FilesNamed(const Value& h, const std::string& name, std::set<std::string>* out) {
+    const std::string n = Lower(name);
+    if (Lower(NameOf(StrOf(h, "input"))) == n || Lower(StrOf(h, "plugin")) == n) out->insert(Canon(StrOf(h, "input")));
+    if (Lower(NameOf(StrOf(h, "output"))) == n) out->insert(Canon(StrOf(h, "output")));
+}
+
+bool HeaderMatches(const Value& h, const Filters& f) {
     if (!f.opIds.empty() && !AnyEq(f.opIds, StrOf(h, "op_id"))) return false;
     if (!f.batches.empty() && !AnyEq(f.batches, StrOf(h, "batch"))) return false;
     if (!f.ops.empty() && !AnyEq(f.ops, StrOf(h, "op_name"))) return false;
     if (!f.plugins.empty()) {
         bool any = false;
         for (const std::string& p : f.plugins) {
-            if (p.find_first_of("\\/") != std::string::npos) {
+            if (HasSeparator(p)) {
                 any = any || SamePath(p, StrOf(h, "output")) || SamePath(p, StrOf(h, "input"));
             } else {
-                any = any || Lower(p) == Lower(StrOf(h, "plugin")) || Lower(p) == Lower(NameOf(StrOf(h, "output"))) || Lower(p) == Lower(NameOf(StrOf(h, "input")));
+                std::set<std::string> files;
+                FilesNamed(h, p, &files);
+                any = any || !files.empty();
             }
         }
         if (!any) return false;
@@ -102,13 +130,23 @@ bool HeaderMatches(const Group& g, const Filters& f) {
     return true;
 }
 
-bool EntryMatches(const Value& e, const Filters& f) {
+bool FormMatches(const std::string& want, const std::string& have, const Value& header) {
+    if (Lower(want) == Lower(have)) return true;
+    // the same form under the output's own name: the ops ran on one file name and wrote another
+    const size_t a = want.rfind(':'), b = have.rfind(':');
+    if (a == std::string::npos || b == std::string::npos || Lower(want.substr(a)) != Lower(have.substr(b))) return false;
+    const std::string wo = Lower(want.substr(0, a)), ho = Lower(have.substr(0, b));
+    const std::string plugin = Lower(StrOf(header, "plugin")), outName = Lower(StrOf(header, "output_name"));
+    return (wo == outName && ho == plugin) || (wo == plugin && ho == outName);
+}
+
+bool EntryMatches(const Value& e, const Value& header, const Filters& f) {
     if (!f.forms.empty()) {
         bool any = false;
         for (const std::string& w : f.forms) {
-            if (Lower(w) == Lower(StrOf(e, "form"))) any = true;
+            if (FormMatches(w, StrOf(e, "form"), header)) any = true;
             if (const Value* l = e.Find("forms"))
-                for (const Value& x : l->Items()) any = any || (x.IsString() && Lower(x.AsString()) == Lower(w));
+                for (const Value& x : l->Items()) any = any || (x.IsString() && FormMatches(w, x.AsString(), header));
         }
         if (!any) return false;
     }
@@ -118,7 +156,12 @@ bool EntryMatches(const Value& e, const Filters& f) {
     if (!f.fields.empty()) {
         const std::string field = StrOf(e, "field");
         bool any = false;
-        for (const std::string& w : f.fields) any = any || (!field.empty() && JournalFieldsOverlap(w, field));
+        for (const std::string& w : f.fields) {
+            any = any || (!field.empty() && JournalFieldsOverlap(w, field));
+            // a record that came or went with its group: the signatures it holds
+            if (const Value* subs = e.Find("subs"))
+                for (const Value& s : subs->Items()) any = any || (s.IsString() && w.size() == 4 && Lower(w) == Lower(s.AsString()));
+        }
         if (!any) return false;
     }
     return true;
@@ -126,54 +169,64 @@ bool EntryMatches(const Value& e, const Filters& f) {
 
 // ---- times ----------------------------------------------------------------------------------------------------------------
 
-// "2026-11-27", "2026-11-27 15:30", "2026-11-27T15:30:01", "...Z" (UTC); anything without Z is local time. Out: UTC in the
-// journal's form. *dateOnly: no time part was given.
-bool ParseTime(const std::string& textIn, std::string* out, bool* dateOnly) {
+// "2026-11-27", "2026-11-27 15:30[:05[.25]]", "2026-11-27T15:30:00Z" ("Z": UTC; else local time). Out: UTC in the journal's form.
+// A date alone for --until is the start of the next day (local midnight, so a day of 23 or 25 hours is right).
+bool ParseTime(const std::string& textIn, bool until, std::string* out) {
     std::string t = textIn;
     bool utc = false;
     if (!t.empty() && (t.back() == 'Z' || t.back() == 'z')) {
         utc = true;
         t.pop_back();
     }
-    int Y = 0, M = 0, D = 0, h = 0, m = 0, s = 0, ms = 0;
-    int n = 0;
-    char sep = 0;
+    int Y = 0, M = 0, D = 0, h = 0, m = 0, s = 0, ms = 0, n = 0;
     if (sscanf_s(t.c_str(), "%d-%d-%d%n", &Y, &M, &D, &n) < 3) return false;
-    *dateOnly = true;
-    if (static_cast<size_t>(n) < t.size()) {
-        sep = t[n];
-        if (sep != 'T' && sep != ' ' && sep != 't') return false;
-        const char* rest = t.c_str() + n + 1;
-        int got = sscanf_s(rest, "%d:%d:%d.%d", &h, &m, &s, &ms);
-        if (got < 2) return false;
-        *dateOnly = false;
+    bool dateOnly = true;
+    size_t at = static_cast<size_t>(n);
+    if (at < t.size()) {
+        if (t[at] != 'T' && t[at] != ' ' && t[at] != 't') return false;
+        ++at;
+        dateOnly = false;
+        int nn = 0;
+        if (sscanf_s(t.c_str() + at, "%d:%d%n", &h, &m, &nn) < 2) return false;
+        at += static_cast<size_t>(nn);
+        if (at < t.size() && t[at] == ':') {
+            if (sscanf_s(t.c_str() + at, ":%d%n", &s, &nn) < 1) return false;
+            at += static_cast<size_t>(nn);
+            if (at < t.size() && t[at] == '.') {
+                size_t k = at + 1;
+                int digits = 0, v = 0;
+                while (k < t.size() && std::isdigit(static_cast<unsigned char>(t[k]))) {
+                    if (digits < 3) v = v * 10 + (t[k] - '0'), ++digits;
+                    ++k;
+                }
+                if (k == at + 1) return false;
+                while (digits++ < 3) v *= 10;  // ".5" is 500 ms
+                ms = v;
+                at = k;
+            }
+        }
+        if (at != t.size()) return false;  // trailing text
     }
     if (M < 1 || M > 12 || D < 1 || D > 31 || h > 23 || m > 59 || s > 59) return false;
     SYSTEMTIME st{};
     st.wYear = static_cast<WORD>(Y), st.wMonth = static_cast<WORD>(M), st.wDay = static_cast<WORD>(D);
     st.wHour = static_cast<WORD>(h), st.wMinute = static_cast<WORD>(m), st.wSecond = static_cast<WORD>(s), st.wMilliseconds = static_cast<WORD>(ms);
+    if (dateOnly && until) {
+        // the next calendar day, in the zone the date is in
+        FILETIME ft;
+        if (!SystemTimeToFileTime(&st, &ft)) return false;
+        ULARGE_INTEGER u;
+        u.LowPart = ft.dwLowDateTime, u.HighPart = ft.dwHighDateTime;
+        u.QuadPart += 24ull * 3600 * 10000000ull;
+        ft.dwLowDateTime = u.LowPart, ft.dwHighDateTime = u.HighPart;
+        if (!FileTimeToSystemTime(&ft, &st)) return false;
+    }
     SYSTEMTIME u = st;
     if (!utc && !TzSpecificLocalTimeToSystemTime(nullptr, &st, &u)) return false;
     char b[48];
     snprintf(b, sizeof(b), "%04d-%02d-%02dT%02d:%02d:%02d.%03dZ", u.wYear, u.wMonth, u.wDay, u.wHour, u.wMinute, u.wSecond, u.wMilliseconds);
     *out = b;
     return true;
-}
-
-std::string AddDay(const std::string& utcIso) {
-    SYSTEMTIME st{};
-    int ms = 0;
-    sscanf_s(utcIso.c_str(), "%hd-%hd-%hdT%hd:%hd:%hd.%d", &st.wYear, &st.wMonth, &st.wDay, &st.wHour, &st.wMinute, &st.wSecond, &ms);
-    FILETIME ft;
-    SystemTimeToFileTime(&st, &ft);
-    ULARGE_INTEGER u;
-    u.LowPart = ft.dwLowDateTime, u.HighPart = ft.dwHighDateTime;
-    u.QuadPart += 24ull * 3600 * 10000000ull;
-    ft.dwLowDateTime = u.LowPart, ft.dwHighDateTime = u.HighPart;
-    FileTimeToSystemTime(&ft, &st);
-    char b[48];
-    snprintf(b, sizeof(b), "%04d-%02d-%02dT%02d:%02d:%02d.%03dZ", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, ms);
-    return b;
 }
 
 // A journal time as local time, for the text view.
@@ -189,7 +242,17 @@ std::string LocalText(const std::string& utcIso) {
 
 // ---- reading --------------------------------------------------------------------------------------------------------------
 
-bool ReadGroups(const std::wstring& folder, std::vector<Group>* out, std::string* err, std::vector<std::string>* skipped) {
+// The op id of an entry or end line, without parsing it: the writer puts "line" and "op_id" first.
+bool QuickId(const std::string& line, const char* prefix, std::string* id) {
+    const size_t pl = std::strlen(prefix);
+    if (line.compare(0, pl, prefix) != 0) return false;
+    const size_t q = line.find('"', pl);
+    if (q == std::string::npos) return false;
+    *id = line.substr(pl, q - pl);
+    return true;
+}
+
+bool ReadGroups(const std::wstring& folder, const Filters& f, std::vector<Group>* out, std::string* err, std::vector<std::string>* skipped) {
     std::error_code ec;
     if (!fs::is_directory(folder, ec)) {
         *err = "no journal folder " + Utf8Of(folder) + " (nothing has been journaled there)";
@@ -201,30 +264,63 @@ bool ReadGroups(const std::wstring& folder, std::vector<Group>* out, std::string
         if (n.rfind(L"journal-", 0) == 0 && de.path().extension() == L".jsonl") files.push_back(de.path());
     }
     std::sort(files.begin(), files.end());
-    std::map<std::string, size_t> byId;
-    for (const fs::path& f : files) {
-        std::ifstream in(f, std::ios::binary);
+    std::unordered_map<std::string, size_t> byId;
+    for (const fs::path& file : files) {
+        std::ifstream in(file, std::ios::binary);
         std::string line;
         size_t lineNo = 0;
+        size_t open = SIZE_MAX;  // the group whose commit line has not come
         while (std::getline(in, line)) {
             ++lineNo;
             if (!line.empty() && line.back() == '\r') line.pop_back();
             if (line.empty()) continue;
+            std::string id;
+            if (QuickId(line, "{\"line\":\"entry\",\"op_id\":\"", &id)) {
+                auto it = byId.find(id);
+                if (it == byId.end()) continue;  // the lines of a group whose header is lost
+                Group& g = out->at(it->second);
+                ++g.lines;
+                if (g.keep && !g.skipEntries) {
+                    Value v;
+                    std::string perr;
+                    if (ParseJson(line, &v, &perr) && v.kind() == Value::Kind::Map) g.entries.push_back(std::move(v));
+                    else g.torn = true;
+                }
+                continue;
+            }
             Value v;
             std::string perr;
             if (!ParseJson(line, &v, &perr) || v.kind() != Value::Kind::Map) {
-                if (skipped) skipped->push_back(Utf8Of(f.filename().wstring()) + " line " + std::to_string(lineNo) + ": not JSON (a torn write?), skipped");
+                if (skipped) skipped->push_back(Utf8Of(file.filename().wstring()) + " line " + std::to_string(lineNo) + ": not JSON (a write cut short), skipped");
+                if (open != SIZE_MAX) out->at(open).torn = true;
                 continue;
             }
-            const std::string kind = StrOf(v, "line"), id = StrOf(v, "op_id");
+            const std::string kind = StrOf(v, "line");
+            id = StrOf(v, "op_id");
             if (kind == "op") {
+                if (open != SIZE_MAX) out->at(open).torn = true;  // the next header came before the commit line
+                Group g;
+                g.keep = HeaderMatches(v, f);
+                g.skipEntries = f.planMode && !f.EntryFilters() && StrOf(v, "mode") == "records";
+                g.header = std::move(v);
                 byId[id] = out->size();
-                out->push_back({std::move(v), {}});
-            } else if (kind == "entry") {
+                open = out->size();
+                out->push_back(std::move(g));
+            } else if (kind == "end") {
                 auto it = byId.find(id);
-                if (it != byId.end()) out->at(it->second).entries.push_back(std::move(v));
+                if (it == byId.end()) continue;
+                Group& g = out->at(it->second);
+                g.ended = true;
+                const Value* n = v.Find("entries");
+                g.committed = n && n->kind() == Value::Kind::Int ? n->AsInt() : -1;
+                if (open == it->second) open = SIZE_MAX;
             }
         }
+    }
+    for (Group& g : *out) {
+        const Value* n = g.header.Find("entries");
+        const int64_t declared = n && n->kind() == Value::Kind::Int ? n->AsInt() : -1;
+        if (!g.ended || declared != static_cast<int64_t>(g.lines) || g.committed != declared) g.torn = true;
     }
     return true;
 }
@@ -239,6 +335,13 @@ std::string ValueText(const Value* v) {
     return JsonOf(*v);
 }
 
+std::string ListText(const Value* v) {
+    std::string s;
+    if (!v) return s;
+    for (const Value& x : v->Items()) s += (s.empty() ? "" : ",") + (x.IsString() ? x.AsString() : JsonOf(x));
+    return s;
+}
+
 std::string EntryLine(const Value& e, bool raw) {
     const std::string kind = StrOf(e, "kind"), cause = StrOf(e, "cause");
     std::string s = "  [" + cause + (cause == "asked" ? " " : "") + "] ";
@@ -251,24 +354,34 @@ std::string EntryLine(const Value& e, bool raw) {
     const std::string why = StrOf(e, "why").empty() ? std::string() : "  (" + StrOf(e, "why") + ")";
     if (kind == "value") {
         s += who() + "  " + StrOf(e, "field") + ": " + Short(ValueText(e.Find("before"))) + " -> " + Short(ValueText(e.Find("after"))) + why;
+        if (BoolOf(e, "moved")) s += "  (the record moved)";
     } else if (kind == "sub") {
         s += who() + "  subrecord " + StrOf(e, "field") + " " + StrOf(e, "change") + why;
         if (raw) s += "\n        before " + Short(StrOf(e, "before_hex"), 400) + "\n        after  " + Short(StrOf(e, "after_hex"), 400);
     } else if (kind == "record") {
-        s += who() + "  record " + StrOf(e, "change") + why;
+        s += who() + "  record " + StrOf(e, "change");
+        if (!ListText(e.Find("subs")).empty()) s += " [" + ListText(e.Find("subs")) + "]";
+        if (e.Find("within")) s += " with its group";
+        s += why;
         if (raw && !StrOf(e, "before_hex").empty()) s += "\n        before " + Short(StrOf(e, "before_hex"), 400);
     } else if (kind == "group") {
-        s += "group " + StrOf(e, "key") + " " + StrOf(e, "change") + " (" + StrOf(e, "records") + " record(s)";
-        if (const Value* forms = e.Find("forms")) {
-            size_t k = 0;
-            for (const Value& x : forms->Items()) s += (k++ ? ", " : ": ") + x.AsString();
+        s += "group " + StrOf(e, "key") + " " + StrOf(e, "change");
+        if (StrOf(e, "change") != "header") {
+            s += " (" + StrOf(e, "records") + " record(s)";
+            if (const Value* forms = e.Find("forms")) {
+                size_t k = 0;
+                for (const Value& x : forms->Items()) s += (k++ ? ", " : ": ") + x.AsString();
+            }
+            s += ")";
         }
-        s += ")" + why;
+        s += why;
+    } else if (kind == "order") {
+        s += "group " + ListText(e.Find("parent")) + ": " + StrOf(e, "records") + " children in another order" + why;
     } else if (kind == "masters") {
         s += "masters: " + JsonOf(*e.Find("before")) + " -> " + JsonOf(*e.Find("after")) + why;
     } else if (kind == "string") {
         s += "string " + StrOf(e, "language") + " " + StrOf(e, "table") + " " + StrOf(e, "string_id") + ": " + Short(ValueText(e.Find("before"))) + " -> " +
-             Short(ValueText(e.Find("after"))) + why;
+             Short(ValueText(e.Find("after"))) + why + "  (not restorable)";
     } else {
         s += kind;
     }
@@ -284,73 +397,127 @@ std::string CsvField(const std::string& s) {
 
 // ---- the rollback plan ----------------------------------------------------------------------------------------------------
 
-Value PlanOpOf(const Group& g) {
-    Value actions = Value::List();
-    std::vector<std::string> notes;
-    // records put back whole (the bytes from before the op), then what the op added goes, then what it removed comes back
-    for (const Value& e : g.entries) {
-        if (StrOf(e, "kind") != "record" || StrOf(e, "change") != "changed" || e.Find("within")) continue;
-        if (StrOf(e, "before_hex").empty()) {
-            notes.push_back(StrOf(e, "form") + ": the journal holds no bytes of it (not restored)");
-            continue;
-        }
-        Value a = Value::Map();
-        a.Set("do", Value::Str("replace-record"));
-        a.Set("id", Value::Str(StrOf(e, "id")));
-        a.Set("form", Value::Str(StrOf(e, "form")));
-        a.Set("hex", Value::Str(StrOf(e, "before_hex")));
-        actions.Items().push_back(std::move(a));
-    }
-    for (const Value& e : g.entries) {
-        const std::string kind = StrOf(e, "kind");
-        if ((kind != "record" && kind != "group") || StrOf(e, "change") != "added" || e.Find("within")) continue;
-        Value a = Value::Map();
-        a.Set("do", Value::Str("remove-node"));
-        if (const Value* p = e.Find("parent")) a.Set("parent", *p);
-        a.Set("key", Value::Str(StrOf(e, "key")));
-        if (!StrOf(e, "form").empty()) a.Set("form", Value::Str(StrOf(e, "form")));
-        actions.Items().push_back(std::move(a));
-    }
-    std::vector<const Value*> removed;
-    for (const Value& e : g.entries) {
-        const std::string kind = StrOf(e, "kind");
-        if ((kind == "record" || kind == "group") && StrOf(e, "change") == "removed" && !e.Find("within")) removed.push_back(&e);
-    }
-    std::stable_sort(removed.begin(), removed.end(), [](const Value* x, const Value* y) {
-        const std::string px = x->Find("parent") ? JsonOf(*x->Find("parent")) : std::string(), py = y->Find("parent") ? JsonOf(*y->Find("parent")) : std::string();
-        if (px != py) return px < py;
-        const Value* ax = x->Find("at");
-        const Value* ay = y->Find("at");
-        return (ax ? ax->AsInt() : 0) < (ay ? ay->AsInt() : 0);
-    });
-    for (const Value* e : removed) {
-        if (StrOf(*e, "before_hex").empty()) {
-            notes.push_back(StrOf(*e, "key") + ": the journal holds no bytes of it (not restored)");
-            continue;
-        }
-        Value a = Value::Map();
-        a.Set("do", Value::Str("insert-node"));
-        if (const Value* p = e->Find("parent")) a.Set("parent", *p);
-        a.Set("at", Value::Int(e->Find("at") ? e->Find("at")->AsInt() : 0));
-        a.Set("hex", Value::Str(StrOf(*e, "before_hex")));
-        if (!StrOf(*e, "form").empty()) a.Set("form", Value::Str(StrOf(*e, "form")));
-        actions.Items().push_back(std::move(a));
-    }
-    for (const Value& e : g.entries)
-        if (StrOf(e, "kind") == "string") {
-            notes.push_back("string table entries changed by this op are not restored (the tables are files beside the plugin)");
-            break;
-        }
-    std::string note = "rolls back " + StrOf(g.header, "op_id") + " (" + StrOf(g.header, "op_name") + " at " + StrOf(g.header, "time") + ") of " +
-                       StrOf(g.header, "output") + ", which held SHA-256 " + StrOf(g.header, "output_sha256") + " after it; the input of that op had SHA-256 " +
-                       StrOf(g.header, "input_sha256") + " (the file as it was before the ops of its call).";
-    for (const std::string& n : notes) note += " " + n + ".";
+// One journaled op as a restore op. `snapshotFolder`: where the snapshots are (the journal folder). *why: it cannot be.
+bool PlanOpOf(const Group& g, const std::wstring& snapshotFolder, bool force, Value* out, std::string* why) {
     Value op = Value::Map();
     op.Set("op", Value::Str("restore"));
+    std::vector<std::string> notes;
+    bool strings = false;
+    for (const Value& e : g.entries) strings = strings || StrOf(e, "kind") == "string";
+    if (strings) notes.push_back("string table entries changed by this op are not restored (the tables are files beside the plugin)");
+    const std::string head = "rolls back " + StrOf(g.header, "op_id") + " (" + StrOf(g.header, "op_name") + " at " + StrOf(g.header, "time") + ") of " +
+                             StrOf(g.header, "output") + ", which held SHA-256 " + StrOf(g.header, "output_sha256") + " after it";
+    Value actions = Value::List();
+    if (!StrOf(g.header, "snapshot").empty()) {
+        // an op that changed many records: its snapshot of the file as it was
+        const std::string rel = StrOf(g.header, "snapshot");
+        op.Set("snapshot", Value::Str(Utf8Of((fs::path(snapshotFolder) / fs::u8path(rel)).wstring())));
+        op.Set("snapshot_sha256", Value::Str(StrOf(g.header, "snapshot_sha256")));
+    } else if (!StrOf(g.header, "snapshot_error").empty() || StrOf(g.header, "mode") == "records") {
+        *why = StrOf(g.header, "op_id") + ": a record-level group without a snapshot (" + StrOf(g.header, "snapshot_error") + "): it cannot be rolled back";
+        return false;
+    } else {
+        // records put back whole (the bytes from before the op), then what the op added goes, then what it removed comes back,
+        // then the order and the group headers
+        for (const Value& e : g.entries) {
+            if (StrOf(e, "kind") != "record" || StrOf(e, "change") != "changed" || e.Find("within")) continue;
+            if (StrOf(e, "before_hex").empty()) {
+                notes.push_back(StrOf(e, "form") + ": the journal holds no bytes of it (not restored)");
+                continue;
+            }
+            Value a = Value::Map();
+            a.Set("do", Value::Str("replace-record"));
+            a.Set("id", Value::Str(StrOf(e, "id")));
+            a.Set("form", Value::Str(StrOf(e, "form")));
+            if (!StrOf(e, "before_id").empty()) a.Set("before_id", Value::Str(StrOf(e, "before_id")));
+            if (!StrOf(e, "after_sha256").empty()) a.Set("expect_sha256", Value::Str(StrOf(e, "after_sha256")));
+            a.Set("hex", Value::Str(StrOf(e, "before_hex")));
+            actions.Items().push_back(std::move(a));
+        }
+        for (const Value& e : g.entries) {
+            const std::string kind = StrOf(e, "kind");
+            if ((kind != "record" && kind != "group") || StrOf(e, "change") != "added" || e.Find("within")) continue;
+            Value a = Value::Map();
+            a.Set("do", Value::Str("remove-node"));
+            if (const Value* p = e.Find("parent")) a.Set("parent", *p);
+            a.Set("key", Value::Str(StrOf(e, "key")));
+            if (!StrOf(e, "form").empty()) a.Set("form", Value::Str(StrOf(e, "form")));
+            if (!StrOf(e, "after_sha256").empty()) a.Set("expect_sha256", Value::Str(StrOf(e, "after_sha256")));
+            actions.Items().push_back(std::move(a));
+        }
+        std::vector<const Value*> removed;
+        for (const Value& e : g.entries) {
+            const std::string kind = StrOf(e, "kind");
+            if ((kind == "record" || kind == "group") && StrOf(e, "change") == "removed" && !e.Find("within")) removed.push_back(&e);
+        }
+        std::stable_sort(removed.begin(), removed.end(), [](const Value* x, const Value* y) {
+            const std::string px = x->Find("parent") ? JsonOf(*x->Find("parent")) : std::string(), py = y->Find("parent") ? JsonOf(*y->Find("parent")) : std::string();
+            if (px != py) return px < py;
+            const Value* ax = x->Find("at");
+            const Value* ay = y->Find("at");
+            return (ax ? ax->AsInt() : 0) < (ay ? ay->AsInt() : 0);
+        });
+        for (const Value* e : removed) {
+            if (StrOf(*e, "before_hex").empty()) {
+                notes.push_back(StrOf(*e, "key") + ": the journal holds no bytes of it (not restored)");
+                continue;
+            }
+            Value a = Value::Map();
+            a.Set("do", Value::Str("insert-node"));
+            if (const Value* p = e->Find("parent")) a.Set("parent", *p);
+            a.Set("at", Value::Int(e->Find("at") ? e->Find("at")->AsInt() : 0));
+            a.Set("hex", Value::Str(StrOf(*e, "before_hex")));
+            if (!StrOf(*e, "form").empty()) a.Set("form", Value::Str(StrOf(*e, "form")));
+            actions.Items().push_back(std::move(a));
+        }
+        for (const Value& e : g.entries) {
+            if (StrOf(e, "kind") != "order") continue;
+            const Value* before = e.Find("before");
+            if (!before) {
+                notes.push_back("an order of children is not restored (the journal holds no list of it)");
+                continue;
+            }
+            Value a = Value::Map();
+            a.Set("do", Value::Str("set-order"));
+            if (const Value* p = e.Find("parent")) a.Set("parent", *p);
+            a.Set("keys", *before);
+            if (const Value* after = e.Find("after")) a.Set("expect_keys", *after);
+            actions.Items().push_back(std::move(a));
+        }
+        // group headers, the deepest first (a parent is found by its label until its own header is put back)
+        std::vector<const Value*> headers;
+        for (const Value& e : g.entries)
+            if (StrOf(e, "kind") == "group" && StrOf(e, "change") == "header" && !StrOf(e, "before_hex").empty()) headers.push_back(&e);
+        std::stable_sort(headers.begin(), headers.end(), [](const Value* x, const Value* y) {
+            return (x->Find("parent") ? x->Find("parent")->Items().size() : 0) > (y->Find("parent") ? y->Find("parent")->Items().size() : 0);
+        });
+        for (const Value* e : headers) {
+            Value a = Value::Map();
+            a.Set("do", Value::Str("set-group-header"));
+            if (const Value* p = e->Find("parent")) a.Set("parent", *p);
+            a.Set("key", Value::Str(StrOf(*e, "key")));
+            a.Set("hex", Value::Str(StrOf(*e, "before_hex")));
+            a.Set("expect_hex", Value::Str(StrOf(*e, "after_hex")));
+            actions.Items().push_back(std::move(a));
+        }
+        if (actions.Items().empty() && strings) {
+            *why = StrOf(g.header, "op_id") + ": only string tables changed, and they cannot be restored from the journal: no plan for it";
+            return false;
+        }
+        op.Set("actions", std::move(actions));
+    }
+    std::string note = head + "; the input of that op had SHA-256 " + StrOf(g.header, "input_sha256") + " (the file as it was before the ops of its call).";
+    for (const std::string& n : notes) note += " " + n + ".";
     op.Set("note", Value::Str(note));
     op.Set("journal_op_id", Value::Str(StrOf(g.header, "op_id")));
-    op.Set("actions", std::move(actions));
-    return op;
+    if (strings) {
+        Value nr = Value::List();
+        nr.Items().push_back(Value::Str("string tables"));
+        op.Set("not_restored", nr);
+    }
+    if (force) op.Set("force", Value::Bool(true));
+    *out = std::move(op);
+    return true;
 }
 
 }  // namespace
@@ -363,16 +530,21 @@ group per op: the op as given, the files with SHA-256, and one entry per changed
 takes it), the value before and after, "cause" asked (the field the op named) or ripple (anything else it changed: a count
 kept in sync, a reference cleared, ONAM, header counts, FormIDs renumbered...) and the raw bytes of every changed subrecord and
 record. Entries are computed by comparing the bytes before and after the op, so a ripple an op never reported is still there.
+An op that changes more than 2000 records (--journal-records N) is kept record by record (which subrecords changed, asked or
+ripple) with a compressed snapshot of the file before it, in <journal>\blobs.
 Files: JSON Lines, one per month, in %LOCALAPPDATA%\skqeedit\journal (or SKQEEDIT_JOURNAL, or --journal <folder>). Every
-skqeedit command that saves takes --journal <folder> and --no-journal.
+skqeedit command that saves takes --journal <folder> and --no-journal. Every group ends with a commit line: one without it
+(a crash in the middle of the write) is listed as TORN, and never planned.
 
 Filters (combinable: all of them must hold; a filter given twice takes either value):
   --last N              only the last N ops (after the other filters)
-  --since T  --until T  a time range: 2026-11-27, "2026-11-27 15:30", 2026-11-27T15:30:00Z (no Z: local time; a date alone
+  --since T  --until T  a time range: 2026-11-27, "2026-11-27 15:30", 2026-11-27T15:30:00.5Z (no Z: local time; a date alone
                         for --until takes the whole day). Times are shown in local time
   --op set              the op's name           --op-id ID     one op        --batch ID   the ops of one call
-  --plugin X.esp        the plugin (name, or the path of its input or output)
-  --form Owner.esm:XXXXXX   --edid X   --type NPC_   --field DATA.value (DATA matches DATA.value too)
+  --plugin X.esp        the plugin: a path (relative to the current folder, or absolute) of its input or output, or a bare
+                        name; a name that names files in more than one folder is refused, with the paths listed
+  --form Owner.esm:XXXXXX   --edid X   --type NPC_   --field DATA.value (DATA matches DATA.value too; a record that came or
+                        went with its group has the signatures it holds)
   --cause asked|ripple
 An op is listed when it passes the op filters and has an entry passing the entry filters (form, edid, type, field, cause); with
 entry filters only the entries that pass are shown.
@@ -383,18 +555,22 @@ Output:
   --csv                 one row per op
   --entries             one row per entry (with --json: a list of entries, with their op's id, time and name)
   --raw                 text: the bytes of subrecords and records too
-  --rollback-plan [--out F [--overwrite]]
+  --rollback-plan [--out F [--overwrite]] [--force]
                         an `apply` ops file that puts back the before bytes of the selected ops, last first: one `restore` op
-                        per journaled op (changed records back whole, added ones removed, removed ones inserted again). Run it
-                        by hand: skqeedit apply <the output> --ops plan.json --out <restored>. It is never applied
-                        automatically. The ops must have written one file, and it must be as they left it.
+                        per journaled op (changed records back whole, added ones removed, removed ones inserted again, the
+                        order of children and group headers back; or the snapshot of an op that changed many records). It is
+                        never applied by itself: run it by hand: skqeedit apply <the output> --ops plan.json --out <restored>.
+                        It is refused unless the output file is the one the last selected op wrote (SHA-256), the selected ops
+                        are the latest of that file in the journal with no other op between them, none is torn, and they
+                        wrote one file. The plan carries the SHA-256s too: `apply` refuses a file that is not as the journal
+                        left it. --force (and "force":true in an op) makes each of these a warning.
 Exit 0 when something was found, 1 when nothing was, 2 for a usage problem.
 )";
 }
 
 int JournalLogCommand(const std::vector<std::wstring>& args, std::string* out, std::string* err) {
     Filters f;
-    bool json = false, csv = false, entriesOnly = false, raw = false, plan = false, overwrite = false;
+    bool json = false, csv = false, entriesOnly = false, raw = false, plan = false, overwrite = false, force = false;
     std::wstring folder = JournalFolder(), planOut;
     auto bad = [&](const std::string& m) {
         *err += "log: " + m + " (skqeedit log --help)\n";
@@ -417,6 +593,7 @@ int JournalLogCommand(const std::vector<std::wstring>& args, std::string* out, s
         else if (a == L"--raw") raw = true;
         else if (a == L"--rollback-plan") plan = true;
         else if (a == L"--overwrite") overwrite = true;
+        else if (a == L"--force") force = true;
         else if (a == L"--out") {
             if (i + 1 >= args.size()) return bad("--out needs a file");
             planOut = args[++i];
@@ -429,10 +606,8 @@ int JournalLogCommand(const std::vector<std::wstring>& args, std::string* out, s
         } else if (a == L"--since" || a == L"--until") {
             if (!val(&v)) return bad(Utf8Of(a) + " needs a time");
             std::string t;
-            bool dateOnly = false;
-            if (!ParseTime(v, &t, &dateOnly)) return bad(Utf8Of(a) + ": not a time: " + v + " (2026-11-27, \"2026-11-27 15:30\", 2026-11-27T15:30:00Z)");
-            if (a == L"--since") f.since = t;
-            else f.until = dateOnly ? AddDay(t) : t;
+            if (!ParseTime(v, a == L"--until", &t)) return bad(Utf8Of(a) + ": not a time: " + v + " (2026-11-27, \"2026-11-27 15:30\", 2026-11-27T15:30:00Z)");
+            (a == L"--since" ? f.since : f.until) = t;
         } else if (a == L"--form" || a == L"--edid" || a == L"--plugin" || a == L"--type" || a == L"--op" || a == L"--field" || a == L"--cause" || a == L"--op-id" || a == L"--batch") {
             if (!val(&v)) return bad(Utf8Of(a) + " needs a value");
             if (a == L"--form") f.forms.push_back(v);
@@ -457,23 +632,44 @@ int JournalLogCommand(const std::vector<std::wstring>& args, std::string* out, s
     std::vector<Group> all;
     std::vector<std::string> skipped;
     std::string rerr;
-    if (!ReadGroups(folder, &all, &rerr, &skipped)) {
+    f.planMode = plan;
+    if (!ReadGroups(folder, f, &all, &rerr, &skipped)) {
         *err += "log: " + rerr + "\n";
         return 1;
     }
     for (const std::string& s : skipped) *err += "log: " + s + "\n";
+    // a bare plugin name that names files in more than one folder is not a choice
+    for (const std::string& p : f.plugins) {
+        if (HasSeparator(p)) continue;
+        std::set<std::string> files;
+        for (const Group& g : all) FilesNamed(g.header, p, &files);
+        if (files.size() > 1) {
+            std::string list;
+            for (const std::string& x : files) list += "\n  " + x;
+            return bad("--plugin " + p + " names files in more than one folder (" + std::to_string(files.size()) + "); give the path of the one meant:" + list);
+        }
+    }
     // the selected ops, in the order they were written
     std::vector<size_t> pick;
     for (size_t i = 0; i < all.size(); ++i) {
-        if (!HeaderMatches(all[i], f)) continue;
+        const Group& g = all[i];
+        if (!g.keep) continue;
         if (f.EntryFilters()) {
             bool any = false;
-            for (const Value& e : all[i].entries) any = any || EntryMatches(e, f);
+            for (const Value& e : g.entries) any = any || EntryMatches(e, g.header, f);
             if (!any) continue;
         }
         pick.push_back(i);
     }
     if (f.last && pick.size() > f.last) pick.erase(pick.begin(), pick.end() - static_cast<std::ptrdiff_t>(f.last));
+    size_t tornSelected = 0;
+    for (size_t i : pick) tornSelected += all[i].torn;
+    if (tornSelected) {
+        std::string ids;
+        for (size_t i : pick)
+            if (all[i].torn) ids += (ids.empty() ? "" : ", ") + StrOf(all[i].header, "op_id");
+        *err += "log: " + std::to_string(tornSelected) + " torn group(s) (a write was cut short: no commit line, or fewer entries than it names): " + ids + "\n";
+    }
     if (pick.empty()) {
         *err += "log: no op in the journal matches\n";
         if (json && !entriesOnly) *out += "[]\n";
@@ -482,23 +678,84 @@ int JournalLogCommand(const std::vector<std::wstring>& args, std::string* out, s
     auto shown = [&](const Group& g) {
         std::vector<const Value*> v;
         for (const Value& e : g.entries)
-            if (!f.EntryFilters() || EntryMatches(e, f)) v.push_back(&e);
+            if (!f.EntryFilters() || EntryMatches(e, g.header, f)) v.push_back(&e);
         return v;
+    };
+    auto headerOf = [&](const Group& g) {
+        Value h = g.header;
+        if (g.torn) h.Set("torn", Value::Bool(true));
+        return h;
     };
 
     if (plan) {
+        if (tornSelected) return bad("a torn group cannot be rolled back (its entries are not all in the journal)");
         std::set<std::string> outputs;
-        for (size_t i : pick) outputs.insert(Lower(StrOf(all[i].header, "output")));
+        for (size_t i : pick) outputs.insert(Canon(StrOf(all[i].header, "output")));
         if (outputs.size() > 1) {
             std::string list;
             for (const std::string& o : outputs) list += (list.empty() ? "" : ", ") + o;
             return bad("the selected ops wrote " + std::to_string(outputs.size()) + " different files (" + list + "): a plan restores one file; narrow with --plugin, --op-id or --batch");
         }
+        const std::string output = StrOf(all[pick.front()].header, "output");
+        const size_t first = pick.front(), lastIdx = pick.back();
+        std::vector<std::string> warnings;
+        auto refuse = [&](const std::string& why) -> bool {
+            if (force) {
+                warnings.push_back(why + " (forced)");
+                return false;
+            }
+            *err += "log: " + why + " (--force plans it anyway; skqeedit log --help)\n";
+            return true;
+        };
+        // the ops selected are the latest of that file in the journal, with none of its other ops between them
+        std::set<size_t> selected(pick.begin(), pick.end());
+        for (size_t i = 0; i < all.size(); ++i) {
+            if (selected.count(i) || !SamePath(StrOf(all[i].header, "output"), output)) continue;
+            if (i > lastIdx) {
+                if (refuse("not the latest ops of " + output + ": op " + StrOf(all[i].header, "op_id") + " (" + StrOf(all[i].header, "op_name") + " at " +
+                           StrOf(all[i].header, "time") + ") wrote that file after them; a plan restores the file as its last selected op left it, so it would undo that op too, "
+                           "or fail: select the latest ops of the file"))
+                    return 2;
+                break;
+            }
+            if (i > first) {
+                if (refuse("the ops selected are not one run of " + output + ": op " + StrOf(all[i].header, "op_id") + " (" + StrOf(all[i].header, "op_name") + ") wrote it between them")) return 2;
+                break;
+            }
+        }
+        // the file on disk is the one the last selected op wrote
+        const std::string wantSha = StrOf(all[lastIdx].header, "output_sha256");
+        std::string haveSha;
+        if (!FileSha256(WideOf(output), &haveSha)) {
+            if (refuse("cannot read " + output + " to check it against the journal")) return 2;
+        } else if (Lower(haveSha) != Lower(wantSha)) {
+            if (refuse(output + " is not as the journal left it (its SHA-256 is " + haveSha + ", the last selected op left " + wantSha + "): a plan restores the file its ops wrote, and only that"))
+                return 2;
+        }
         Value ops = Value::List();
-        for (auto it = pick.rbegin(); it != pick.rend(); ++it) ops.Items().push_back(PlanOpOf(all[*it]));
+        for (auto it = pick.rbegin(); it != pick.rend(); ++it) {
+            Value op;
+            std::string why;
+            if (!PlanOpOf(all[*it], folder, force, &op, &why)) return bad(why);
+            ops.Items().push_back(std::move(op));
+        }
+        if (!ops.Items().empty()) {
+            // the file it is run on, and the file it makes
+            Value& firstOp = ops.Items().front();
+            if (!wantSha.empty()) firstOp.Set("expect_sha256", Value::Str(wantSha));
+            Value& lastOp = ops.Items().back();
+            const Group& earliest = all[first];
+            if (StrOf(earliest.header, "seq") == "1" && !StrOf(earliest.header, "input_sha256").empty()) lastOp.Set("result_sha256", Value::Str(StrOf(earliest.header, "input_sha256")));
+        }
+        for (const std::string& w : warnings) *err += "log: warning: " + w + "\n";
         std::string text = "[";
         for (size_t i = 0; i < ops.Items().size(); ++i) text += std::string(i ? "," : "") + "\n  " + JsonOf(ops.Items()[i]);
         text += "\n]\n";
+        for (size_t i : pick) {
+            bool any = false;
+            for (const Value& e : all[i].entries) any = any || StrOf(e, "kind") == "string";
+            if (any) *err += "log: warning: string table entries changed by " + StrOf(all[i].header, "op_id") + " are not restored by the plan\n";
+        }
         if (planOut.empty()) {
             *out += text;
         } else {
@@ -509,7 +766,7 @@ int JournalLogCommand(const std::vector<std::wstring>& args, std::string* out, s
             o.write(text.data(), static_cast<std::streamsize>(text.size()));
             if (!o) return bad("cannot write " + Utf8Of(planOut));
             *err += "log: rollback plan of " + std::to_string(ops.Items().size()) + " op(s), last first, written to " + Utf8Of(planOut) +
-                    "; it is not applied. Run it on " + StrOf(all[pick.front()].header, "output") + ".\n";
+                    "; it is not applied. Run it on " + output + ".\n";
         }
         return 0;
     }
@@ -533,7 +790,7 @@ int JournalLogCommand(const std::vector<std::wstring>& args, std::string* out, s
                 }
             } else {
                 Value one = Value::Map();
-                one.Set("op", g.header);
+                one.Set("op", headerOf(g));
                 Value es = Value::List();
                 for (const Value* e : shown(g)) es.Items().push_back(*e);
                 one.Set("entries", es);
@@ -567,13 +824,13 @@ int JournalLogCommand(const std::vector<std::wstring>& args, std::string* out, s
                 }
             }
         } else {
-            *out += "op_id,time,op,plugin,how,batch,seq,entries,asked,ripple,input,output,input_sha256,output_sha256\n";
+            *out += "op_id,time,op,plugin,how,batch,seq,entries,asked,ripple,input,output,input_sha256,output_sha256,torn\n";
             for (size_t i : pick) {
                 const Value& h = all[i].header;
                 *out += CsvField(StrOf(h, "op_id")) + "," + CsvField(StrOf(h, "time")) + "," + CsvField(StrOf(h, "op_name")) + "," + CsvField(StrOf(h, "plugin")) + "," +
                         CsvField(StrOf(h, "how")) + "," + CsvField(StrOf(h, "batch")) + "," + CsvField(StrOf(h, "seq")) + "," + CsvField(StrOf(h, "entries")) + "," +
                         CsvField(StrOf(h, "asked")) + "," + CsvField(StrOf(h, "ripple")) + "," + CsvField(StrOf(h, "input")) + "," + CsvField(StrOf(h, "output")) + "," +
-                        CsvField(StrOf(h, "input_sha256")) + "," + CsvField(StrOf(h, "output_sha256")) + "\n";
+                        CsvField(StrOf(h, "input_sha256")) + "," + CsvField(StrOf(h, "output_sha256")) + "," + (all[i].torn ? "torn" : "") + "\n";
             }
         }
         return 0;
@@ -588,10 +845,12 @@ int JournalLogCommand(const std::vector<std::wstring>& args, std::string* out, s
             continue;
         }
         *out += "op " + StrOf(h, "op_id") + "  " + LocalText(StrOf(h, "time")) + "  " + StrOf(h, "op_name") + "  [" + StrOf(h, "how") + "]  batch " + StrOf(h, "batch") + " #" +
-                StrOf(h, "seq") + "\n";
+                StrOf(h, "seq") + (g.torn ? "  [TORN]" : "") + "\n";
         *out += "  plugin " + StrOf(h, "plugin") + ": " + StrOf(h, "input") + "  ->  " + StrOf(h, "output") + "\n";
-        *out += "  op " + JsonOf(*h.Find("op")) + "\n";
+        *out += "  op " + Short(JsonOf(*h.Find("op")), 300) + "\n";
         *out += "  " + StrOf(h, "entries") + " entr" + (StrOf(h, "entries") == "1" ? "y" : "ies") + ": " + StrOf(h, "asked") + " asked, " + StrOf(h, "ripple") + " ripple";
+        if (StrOf(h, "mode") == "records") *out += "  (record level: a snapshot of the file before it is in the journal's blobs folder)";
+        if (g.torn) *out += "  (" + std::to_string(g.lines) + " in the file: a write was cut short)";
         if (f.EntryFilters()) *out += " (showing " + std::to_string(shown(g).size()) + ")";
         *out += "\n";
         if (const Value* w = h.Find("warnings"))

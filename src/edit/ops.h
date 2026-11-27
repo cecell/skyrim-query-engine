@@ -199,6 +199,9 @@ struct JournalCapture {
     std::vector<Ripple> ripples;
     std::string newForm;
     std::vector<std::string> warnings;
+    std::string opId;        // the id the journal gives the op (set when it is applied)
+    bool journaled = false;  // a save has written it to the journal
+    const JournalCapture* undoOf = nullptr;  // an undo / redo capture: the op it undoes or redoes
 };
 
 class Editor {
@@ -210,7 +213,9 @@ public:
     // The ops applied and not undone, for the journal: those after the ones a save already journaled. MarkJournaled
     // says the pending ones were written (an undo past them starts the count again from what is left).
     std::vector<const JournalCapture*> JournalPending() const;
-    void MarkJournaled() { journalBase_ = journal_.size(); }
+    void MarkJournaled();
+    // The tree as the input had it (for a snapshot of the input).
+    NodePtr OriginalRoot() const { return original_; }
 
     bool CanUndo() const { return !undo_.empty(); }
     bool CanRedo() const { return !redo_.empty(); }
@@ -398,6 +403,7 @@ private:
         NodePtr root;
         StringsState strings;
         SessionFacts facts;
+        std::shared_ptr<JournalCapture> cap;  // the op this step undoes (the journal record of it)
     };
     SessionFacts facts_;
     void RecordRenumbering(const MapApplied& m);
@@ -405,8 +411,11 @@ private:
     const EditData* data_;
     NodePtr original_;
     std::vector<Snapshot> undo_, redo_;
-    std::vector<JournalCapture> journal_, redoJournal_;  // in step with undo_ / redo_
-    size_t journalBase_ = 0;
+    // What the journal has not written yet, in the order it happened: the ops applied, and the undos and redos of ops that
+    // were journaled already (an op undone before any save never reaches the journal).
+    std::vector<std::shared_ptr<JournalCapture>> pending_;
+    bool restoreWhole_ = false;  // a restore op put back a state it vouched for (its result SHA-256): the count guard stands aside
+    bool otherOps_ = false;      // an op other than restore was applied
     StringsState strings_, savedStrings_;  // the edited plugin's tables, by language (loaded when an op needs them)
     // Read once: lstring subrecords of the input that are not a 4-byte ID under the flag (text written inline).
     bool damageScanned_ = false;

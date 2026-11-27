@@ -7760,6 +7760,7 @@ void TestRegenerateLocations() {
 }
 #include "test_decisions.inc"
 #include "test_journal.inc"
+#include "test_journal2.inc"
 
 }  // namespace
 
@@ -7781,6 +7782,9 @@ int wmain(int argc, wchar_t** argv) {
         std::error_code lec;
         std::filesystem::create_directories(local, lec);
         SetEnvironmentVariableW(L"LOCALAPPDATA", local.c_str());
+        // ... nor a journal the user's shell names: no test writes into a real journal
+        SetEnvironmentVariableW(L"SKQEEDIT_JOURNAL", nullptr);
+        SetEnvironmentVariableW(L"SKQEEDIT_JOURNAL_RECORDS", nullptr);
     }
     std::string text, err;
     {

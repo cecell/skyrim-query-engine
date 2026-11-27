@@ -141,6 +141,10 @@ public:
     // are not exactly one record or one group.
     static NodePtr ParseNode(const uint8_t* data, size_t size, std::string* error);
 
+    // The file as it would be written for another root (an earlier or later tree of this document, kept for undo): the same
+    // bytes at the end, this document's trailing bytes included. False only if deflate fails.
+    bool SerializeRoot(const Node& root, Bytes* out, std::string* error = nullptr) const;
+
     // Node at a path, and the nodes on the way (root first, the node last).
     const Node* At(const Path& p, std::vector<const Node*>* chain = nullptr) const;
 

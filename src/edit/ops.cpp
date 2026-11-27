@@ -3,6 +3,8 @@
 #include "edit/counts.h"
 #include "edit/cycles.h"
 #include "edit/field_model.h"
+#include "edit/journal.h"
+#include "inflate.h"
 #include "edit/persistence.h"
 
 #include <windows.h>
@@ -10665,10 +10667,14 @@ OpResult Editor::Apply(const Value& op) {
     Impl impl(*this);
     bool ok = false;
     try {
-        ok = impl.Dispatch(op) && impl.CheckCycles(before, StrOr(op, "op", ""), BoolOr(op, "force", false)) &&
-             impl.CheckCounts(before, op, BoolOr(op, "force", false)) &&
-             impl.CheckPlacedRefs(before, StrOr(op, "op", ""), BoolOr(op, "force", false)) &&
-             impl.CheckPersistenceRules(before, StrOr(op, "op", ""), BoolOr(op, "force", false));
+        // A restore puts back bytes of a state that was whole once: none of an edit rules is checked (the op checks the file, the
+        // record types and what it restores to).
+        const bool isRestore = StrOr(op, "op", "") == "restore";
+        ok = impl.Dispatch(op) &&
+             (isRestore || (impl.CheckCycles(before, StrOr(op, "op", ""), BoolOr(op, "force", false)) &&
+                            impl.CheckCounts(before, op, BoolOr(op, "force", false)) &&
+                            impl.CheckPlacedRefs(before, StrOr(op, "op", ""), BoolOr(op, "force", false)) &&
+                            impl.CheckPersistenceRules(before, StrOr(op, "op", ""), BoolOr(op, "force", false))));
     } catch (const std::exception& ex) {
         impl.Fail("internal", ex.what());
     }
@@ -10685,26 +10691,27 @@ OpResult Editor::Apply(const Value& op) {
         return impl.res;
     }
     if (impl.res.mapApplied) RecordRenumbering(*impl.res.mapApplied);
+    if (StrOr(op, "op", "") != "restore") otherOps_ = true;
     if (doc_->rootPtr() != before || !impl.writable_.empty()) {
-        undo_.push_back({before, stringsBefore, factsBefore});
+        // The journal record of the op: the trees before and after it, and what the op itself reported.
+        auto jc = std::make_shared<JournalCapture>();
+        jc->op = op;
+        jc->before = before;
+        jc->after = doc_->rootPtr();
+        jc->mastersBefore = mastersBefore;
+        jc->mastersAfter = masters_;
+        jc->stringsBefore = stringsBefore;
+        jc->stringsAfter = strings_;
+        jc->localizedBefore = localizedBefore;
+        jc->localizedAfter = localized_;
+        jc->changes = impl.res.changes;
+        jc->ripples = impl.res.ripples;
+        jc->newForm = impl.res.newForm;
+        jc->warnings = impl.res.warnings;
+        jc->opId = JournalNewId();
+        undo_.push_back({before, stringsBefore, factsBefore, jc});
         redo_.clear();
-        // The journal's record of the op: the trees before and after it, and what the op itself reported.
-        JournalCapture jc;
-        jc.op = op;
-        jc.before = before;
-        jc.after = doc_->rootPtr();
-        jc.mastersBefore = mastersBefore;
-        jc.mastersAfter = masters_;
-        jc.stringsBefore = stringsBefore;
-        jc.stringsAfter = strings_;
-        jc.localizedBefore = localizedBefore;
-        jc.localizedAfter = localized_;
-        jc.changes = impl.res.changes;
-        jc.ripples = impl.res.ripples;
-        jc.newForm = impl.res.newForm;
-        jc.warnings = impl.res.warnings;
-        journal_.push_back(std::move(jc));
-        redoJournal_.clear();
+        pending_.push_back(std::move(jc));
     }
     return impl.res;
 }
@@ -10743,41 +10750,88 @@ size_t Editor::PlacementOf(const std::string& rt, const std::vector<Sig>& sigs, 
     return at;
 }
 
+namespace {
+// The capture of an undo or a redo: what the journal needs when the op it takes back was written already.
+std::shared_ptr<JournalCapture> StepCapture(const char* what, const JournalCapture& of, NodePtr before, NodePtr after, const std::vector<std::string>& mastersBefore,
+                                            const std::vector<std::string>& mastersAfter, const StringsState& stringsBefore, const StringsState& stringsAfter,
+                                            bool locBefore, bool locAfter) {
+    auto c = std::make_shared<JournalCapture>();
+    Value op = Value::Map();
+    op.Set("op", Value::Str(what));
+    op.Set("undone", Value::Str(of.opId));
+    if (const Value* name = of.op.Find("op")) op.Set("undone_op", *name);
+    c->op = op;
+    c->before = std::move(before);
+    c->after = std::move(after);
+    c->mastersBefore = mastersBefore;
+    c->mastersAfter = mastersAfter;
+    c->stringsBefore = stringsBefore;
+    c->stringsAfter = stringsAfter;
+    c->localizedBefore = locBefore;
+    c->localizedAfter = locAfter;
+    c->opId = JournalNewId();
+    c->undoOf = &of;
+    return c;
+}
+}  // namespace
+
 bool Editor::Undo() {
     if (undo_.empty()) return false;
-    redo_.push_back({doc_->rootPtr(), strings_, facts_});
+    const NodePtr rootBefore = doc_->rootPtr();
+    const std::vector<std::string> mastersBefore = masters_;
+    const StringsState stringsBefore = strings_;
+    const bool locBefore = localized_;
+    const std::shared_ptr<JournalCapture> cap = undo_.back().cap;
+    redo_.push_back({doc_->rootPtr(), strings_, facts_, cap});
     doc_->SetRoot(undo_.back().root);
     strings_ = undo_.back().strings;
     facts_ = undo_.back().facts;
     undo_.pop_back();
-    if (!journal_.empty()) {
-        redoJournal_.push_back(std::move(journal_.back()));
-        journal_.pop_back();
-        if (journalBase_ > journal_.size()) journalBase_ = journal_.size();
-    }
     LoadHeaderFacts();
+    if (cap) {
+        if (!cap->journaled && !pending_.empty() && pending_.back() == cap) {
+            pending_.pop_back();  // never written: as if it had not happened
+        } else {
+            pending_.push_back(StepCapture("undo", *cap, rootBefore, doc_->rootPtr(), mastersBefore, masters_, stringsBefore, strings_, locBefore, localized_));
+        }
+    }
     return true;
 }
 
 bool Editor::Redo() {
     if (redo_.empty()) return false;
-    undo_.push_back({doc_->rootPtr(), strings_, facts_});
+    const NodePtr rootBefore = doc_->rootPtr();
+    const std::vector<std::string> mastersBefore = masters_;
+    const StringsState stringsBefore = strings_;
+    const bool locBefore = localized_;
+    const std::shared_ptr<JournalCapture> cap = redo_.back().cap;
+    undo_.push_back({doc_->rootPtr(), strings_, facts_, cap});
     doc_->SetRoot(redo_.back().root);
     strings_ = redo_.back().strings;
     facts_ = redo_.back().facts;
     redo_.pop_back();
-    if (!redoJournal_.empty()) {
-        journal_.push_back(std::move(redoJournal_.back()));
-        redoJournal_.pop_back();
-    }
     LoadHeaderFacts();
+    if (cap) {
+        if (!pending_.empty() && pending_.back()->undoOf == cap.get()) {
+            pending_.pop_back();  // the undo had not been written: both go
+        } else if (!cap->journaled && std::find(pending_.begin(), pending_.end(), cap) == pending_.end()) {
+            pending_.push_back(cap);  // it was dropped by its undo before any save: it is back
+        } else {
+            pending_.push_back(StepCapture("redo", *cap, rootBefore, doc_->rootPtr(), mastersBefore, masters_, stringsBefore, strings_, locBefore, localized_));
+        }
+    }
     return true;
 }
 
 std::vector<const JournalCapture*> Editor::JournalPending() const {
     std::vector<const JournalCapture*> out;
-    for (size_t i = journalBase_; i < journal_.size(); ++i) out.push_back(&journal_[i]);
+    for (const auto& c : pending_) out.push_back(c.get());
     return out;
+}
+
+void Editor::MarkJournaled() {
+    for (auto& c : pending_) c->journaled = true;
+    pending_.clear();
 }
 
 bool Editor::Dirty() const {
@@ -11251,6 +11305,7 @@ bool CommitFiles(const std::vector<std::pair<std::wstring, std::wstring>>& moves
 std::vector<std::string> Editor::CountProblems() const {
     std::vector<std::string> out;
     if (doc_->rootPtr() == original_) return out;
+    if (restoreWhole_ && !otherOps_) return out;  // a rollback to a state it vouched for: judged as a whole
     std::vector<const Node*> now;
     Impl::EditedRecords(doc_->root(), &now);
     Impl::NodesById oldById;

@@ -14,13 +14,20 @@
 //       value    one decoded value: form, type, edid, field (as `set` takes it), before, after, cause, why
 //       sub      one subrecord: change (changed / added / removed), sig, occurrence, before_hex, after_hex
 //       record   one record: change (changed / added / removed), id, before_hex (the whole record as the file stores it, for a
-//                changed or removed one), parent chain and place
-//       group    a group added or removed with everything below it (same members as record, and the forms in it)
+//                changed or removed one), after_sha256, subs (the signatures that changed), parent chain and place
+//       group    a group added or removed with everything below it, or a group whose header changed (change: header)
+//       order    the children of a group in another order: before and after, as keys
 //       masters  the master list, before and after
-//       string   one string table entry of a localized plugin
+//       string   one string table entry of a localized plugin (not restorable)
+//   {"line":"end", "op_id":..,"entries":N}   the commit line: a group without it, or with fewer entries than it says, was cut
+//                          short (a crash) and is torn: `log` lists it as such and never plans it
+// An op that changes more records than JournalSettings::recordLevelAbove is journaled record by record (mode "records": form,
+// type, editor ID, the signatures that changed, asked or ripple; no decoded values, no bytes), with a compressed snapshot of the
+// file as it was before the op in <journal>\blobs\<op_id>.zlib: the rollback plan of such an op restores the snapshot.
 // `log` (JournalLogCommand) reads it back, and writes a rollback plan: an `apply` ops file of `restore` ops.
 #pragma once
 
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -33,6 +40,7 @@ struct JournalSettings {
     std::wstring folder;  // empty: SKQEEDIT_JOURNAL, else %LOCALAPPDATA%\skqeedit\journal
     bool enabled = true;  // --no-journal
     std::string version, commit;  // of skqeedit, written into every group
+    size_t recordLevelAbove = 2000;  // an op that changes more records than this is journaled record by record (see above)
 };
 JournalSettings& JournalConfig();
 
@@ -45,13 +53,35 @@ bool JournalFieldsOverlap(const std::string& a, const std::string& b);
 
 // One id for everything this process journals (every group of one call carries it).
 std::string JournalBatchId();
+// A new id for an op: UTC time, process, counter, random.
+std::string JournalNewId();
 
-// One op's group: the header and its entries, as Values (written as one append by WriteJournalGroups).
+// The entry lines of one group: in memory while they are few, in a temp file past that (a whole-plugin op makes millions), and
+// the snapshot file a record-level group has. Both files go with the object unless the group was written.
+struct JournalSpool {
+    std::string mem;
+    std::wstring file;
+    void* handle = nullptr;
+    uint64_t bytes = 0;
+    size_t count = 0;
+    std::wstring blob;  // the snapshot made for the group
+    bool keep = false;  // the group was written: the snapshot stays
+    JournalSpool() = default;
+    JournalSpool(const JournalSpool&) = delete;
+    JournalSpool& operator=(const JournalSpool&) = delete;
+    ~JournalSpool();
+    void Append(const std::string& line);
+    void Close();
+};
+
+// One op's group: the header and its entry lines (written as one append by WriteJournalGroups, a commit line after them).
 struct JournalGroup {
     std::string opId;
     Value header;
-    std::vector<Value> entries;
+    std::shared_ptr<JournalSpool> body = std::make_shared<JournalSpool>();
 };
+// Adds an entry (a map; the line, op_id and n members are added to it).
+void JournalGroupAdd(JournalGroup* g, const Value& entry);
 
 struct JournalSaveInfo {
     std::string how;      // "apply", "flag", "edit menu", ...
@@ -63,11 +93,13 @@ struct JournalSaveInfo {
 // SHA-256 of bytes (upper-case hex); empty when the system's hash is not available.
 std::string JournalSha256(const uint8_t* p, size_t n);
 
-// The groups of the ops the editor holds that no save has journaled yet, in the order applied. Nothing is written.
-std::vector<JournalGroup> BuildJournalGroups(const Editor& ed, const JournalSaveInfo& info);
+// The groups of the ops the editor holds that no save has journaled yet, in the order applied. Nothing is written (the entries
+// are spooled, and snapshots of the input made, in the journal folder). *warning: why a snapshot could not be made.
+std::vector<JournalGroup> BuildJournalGroups(const Editor& ed, const JournalSaveInfo& info, std::string* warning = nullptr);
 
-// Appends the groups (each in one write, under a lock file, flushed) to the month's file. "" when all were written, else
-// why not (the plugin is saved all the same: the caller says it as a warning).
+// Appends the groups (each under a lock file, ending with its commit line, flushed) to the month's file, a newline first when
+// the file does not end with one (a torn line then stays one bad line). "" when all were written, else why not and which op ids
+// were not (the plugin is saved all the same: the caller says it as a warning).
 std::string WriteJournalGroups(const std::vector<JournalGroup>& groups);
 
 // Build and write for a save that succeeded; the editor's pending ops are then marked journaled. Returns "" or a warning.
