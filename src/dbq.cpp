@@ -5866,8 +5866,14 @@ struct Engine::Impl {
         freeFitsCache.clear();  // words can be taught between questions
         std::vector<Tok> toks = Tokenize(q);
         std::vector<Candidate> cands;
+        Candidate missingBest;  // the best family whose database is not loaded: it may fit far better than any that is
+        double missingScore = 0;
         for (const auto& f : families) {
-            if (!Available(f)) continue;
+            if (!Available(f)) {
+                Candidate c = Score(f, toks);
+                if (c.score > missingScore) missingScore = c.score, missingBest = c;
+                continue;
+            }
             Candidate c = Score(f, toks);
             if (c.score > 0.05) cands.push_back(c);
         }
@@ -5983,6 +5989,18 @@ struct Engine::Impl {
         }
         std::sort(cands.begin(), cands.end(), [](const Candidate& x, const Candidate& y) { return x.score > y.score; });
         top = cands.empty() ? 0 : cands[0].score;
+        // A question for the database that isn't loaded ("how many female npcs in skyrim.esm" with only the asset
+        // database): say which database it needs instead of answering a weaker match from the other one.
+        if (missingBest.fam && missingScore >= 0.5 && missingScore > top + 0.05) {
+            a.kind = Answer::Kind::Unknown;
+            const std::string& db = missingBest.fam->db;
+            a.message = std::string(db == "assets"    ? "That needs an asset database: skqe build-assets, then skqe db use <assets.db>."
+                                    : db == "plugins" ? "That needs a plugin database: skqe build-db, then skqe db use <plugins.db>."
+                                                      : "That needs both databases: skqe db use <plugins.db> <assets.db>.") +
+                        " (It reads as: " + missingBest.fam->title + ".)";
+            a.ms = static_cast<double>(NowMs() - t0);
+            return a;
+        }
         auto interpOf = [](const Candidate& c) {
             Interpretation in;
             in.family = c.fam->id;

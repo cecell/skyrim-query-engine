@@ -152,6 +152,21 @@ inline void Run() {
         CHECK(n.kind != Answer::Kind::Rows);
         CHECK(n.message.find("asset database") != std::string::npos || n.message.find("both databases") != std::string::npos);
     }
+    // A free-text question for the database that isn't loaded says which one it needs, instead of answering a weaker
+    // reading from the other database ("how many female npcs in skyrim.esm" with only assets once answered FaceGen files).
+    {
+        dbq::Engine ae;
+        CHECK(ae.LoadFamilies(&err));
+        CHECK(ae.Open({a.out}, &err));
+        for (const char* q : {"how many female npcs are in skyrim.esm", "female npcs", "who wins IronSword"}) {
+            Answer n = ae.Ask(q, nullptr, 0, 0);
+            if (n.kind == Answer::Kind::Rows || n.message.find("plugin database") == std::string::npos)
+                fprintf(stderr, "dbqtex: \"%s\" without a plugin db: %s\n", q, n.message.c_str());
+            CHECK(n.kind != Answer::Kind::Rows && n.message.find("plugin database") != std::string::npos);
+        }
+        Answer f = ae.Ask("which meshes use b.dds", nullptr, 0, 0);  // an asset question still answers
+        CHECK(f.message.find("plugin database") == std::string::npos);
+    }
     std::filesystem::remove_all(dir, ec);
 }
 
