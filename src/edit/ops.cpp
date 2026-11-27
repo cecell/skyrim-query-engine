@@ -594,6 +594,27 @@ struct Editor::NavCache {
     uint64_t filesOpened = 0, recordsRead = 0;
 };
 
+// Every op the editor accepts, in apply and in the command line's flag form. Dispatch refuses a name that is not here, so
+// a new op that is not listed answers unknown_op everywhere.
+const std::vector<std::string>& EditOpNames() {
+    static const std::vector<std::string> names = {
+        "set", "add-sub", "remove-sub", "add-item", "remove-item", "add-record", "copy-as-override",
+        "delete-record", "add-master", "remove-master", "clean-masters", "sort-masters", "rebuild-onam",
+        "set-flags", "move-ref", "set-form-version", "set-header", "apply-map", "compact-light", "renumber",
+        "copy-as-new", "duplicate", "change-formid", "remove-override", "upgrade-le", "refresh-header",
+        "regenerate", "regenerate-locations", "localize", "delocalize", "convert-text-utf8", "undelete-refs",
+        "clean-itm", "clean", "add-condition", "move-condition", "move-sub", "move-vertex", "move-edge",
+        "snap-edge-to-cell-border", "finalize-navmesh", "drop-navmesh", "undelete-navmesh", "delete-navmesh",
+        "repair-nvpp", "add-triangles", "remove-triangles", "flip-triangle", "set-navmesh-geometry",
+        "add-navmesh", "trim-navi", "remove-navi", "move-record", "vmad-add-alias", "vmad-add-fragment",
+        "vmad-add-property", "vmad-add-script", "vmad-array-add", "vmad-array-move", "vmad-array-remove",
+        "vmad-array-set", "vmad-move-property", "vmad-move-script", "vmad-remove-alias",
+        "vmad-remove-fragment", "vmad-remove-property", "vmad-remove-script", "vmad-set-fragment-file",
+        "vmad-set-property", "vmad-set-script",
+    };
+    return names;
+}
+
 struct Editor::Impl {
     Editor& e;
     Document& doc;
@@ -6510,7 +6531,7 @@ struct Editor::Impl {
         size_t at = oldSelf;
         if (!atEnd) {
             if (dir.empty()) {
-                return Fail("no_data", "add-master needs the folder that holds the masters (data, or --data) to place " + name +
+                return Fail("needs_data", "add-master needs the folder that holds the masters (data, or --data) to place " + name +
                                            " by the load order rules; at:\"end\" appends without checking");
             }
             if (!PlaceMaster(name, dir, &at)) return false;
@@ -7019,7 +7040,7 @@ struct Editor::Impl {
     // they are in now. Every FormID pointing at a master that moves is rewritten.
     bool OpSortMasters(const Value& op) {
         std::wstring dir = DataDir(op);
-        if (dir.empty()) return Fail("no_data", "sort-masters needs the folder that holds the masters (data, or --data)");
+        if (dir.empty()) return Fail("needs_data", "sort-masters needs the folder that holds the masters (data, or --data)");
         size_t n = e.masters_.size();
         std::vector<MasterFacts> facts(n);
         std::vector<std::string> missing;
@@ -10225,6 +10246,10 @@ struct Editor::Impl {
                 return Fail("bad_header", doc.name() + ": the header (TES4) is damaged: " + list +
                                               ". What the game makes of it is not known and no op can keep it straight: nothing was done");
             }
+        }
+        {
+            const auto& known = EditOpNames();
+            if (std::find(known.begin(), known.end(), name) == known.end()) return Fail("unknown_op", "no op named " + name);
         }
         if (!DamageGate(op, name)) return false;
         if (name == "localize") return OpLocalize(op);

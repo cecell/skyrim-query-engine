@@ -13,6 +13,9 @@ skqeedit ops                                                       every op with
 ```
 
 - `--key value` becomes the op's `"key": value`; values parse as JSON (numbers, lists, objects), else text.
+  Every op that `apply` accepts also works in this flag form (`skqeedit ops` lists them), the `vmad-*` ops and
+  `add-condition` / `move-condition` included. A nested value (a condition, a property value, a position such as
+  `{"after":"NEXT"}`) is JSON text after the flag, e.g. `--condition '{"type_flags":0,"comp_value":1,"func_idx":72}'`.
   `form`, `field`, `sig` and similar keys are always text. `--text T` gives a value that is text even if it
   looks like a number. In bash, quote JSON in single quotes: `--value '{"remove":["Unique"]}'`.
 - `F` below is a form as `Owner.esm:XXXXXX` (the owner's name and the object ID).

@@ -780,6 +780,97 @@ void TestConditionKeyKinds() {
     CHECK(r.ok && BytesOf(f.Out(), id, "CTDA")[0] == 0x20);
 }
 
+// ---- the flag form reaches every op the editor knows ---------------------------------------------------------
+
+// skqeedit.exe (next to this test exe) with `args`: its exit code and what it printed (stdout and stderr), -1 if it did not start.
+int RunToolCapture(const std::wstring& args, std::string* text) {
+    wchar_t self[MAX_PATH];
+    GetModuleFileNameW(nullptr, self, MAX_PATH);
+    const std::filesystem::path capture = TestTemp() / L"flagform_out.txt";
+    std::wstring cmd = L"\"" + (std::filesystem::path(self).parent_path() / L"skqeedit.exe").wstring() + L"\" " + args;
+    SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
+    HANDLE out = CreateFileW(capture.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, CREATE_ALWAYS, 0, nullptr);
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdOutput = si.hStdError = out;
+    PROCESS_INFORMATION pi{};
+    DWORD code = static_cast<DWORD>(-1);
+    if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &si, &pi)) {
+        WaitForSingleObject(pi.hProcess, INFINITE);
+        GetExitCodeProcess(pi.hProcess, &code);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+    CloseHandle(out);
+    std::ifstream in(capture, std::ios::binary);
+    text->assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    return static_cast<int>(code);
+}
+
+Bytes ReadAll(const std::filesystem::path& p) {
+    std::ifstream in(p, std::ios::binary);
+    return Bytes(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+}
+
+void TestFlagFormEveryOp() {
+    auto temp = TestTemp() / L"flagform";
+    std::error_code ec;
+    std::filesystem::remove_all(temp, ec);
+    std::filesystem::create_directories(temp);
+    auto q = [](const std::filesystem::path& p) { return L"\"" + p.wstring() + L"\""; };
+    std::filesystem::create_directories(temp / L"acti");
+    std::filesystem::create_directories(temp / L"quest");
+    auto write = [&](const wchar_t* name, const Bytes& b) {
+        std::ofstream o(temp / name, std::ios::binary);
+        o.write(reinterpret_cast<const char*>(b.data()), static_cast<std::streamsize>(b.size()));
+    };
+    Bytes vm = Join({VmadHead(1), ScriptBytes("A", 0, 0)});
+    write(L"acti/Test.esp", ConditionPlugin("ACTI", Join({Sub("EDID", Str("Act")), Sub("VMAD", vm)})));
+    Bytes qust = Join({Sub("EDID", Str("Q2")), Sub("DNAM", Bytes(12, 0)), Sub("CTDA", Ctda(0, kOne, 72, 7)), Sub("NEXT", Bytes{})});
+    write(L"quest/Test.esp", ConditionPlugin("QUST", qust));
+    // Every name of the editor's list reaches the op (whatever the op then says about the arguments).
+    CHECK(EditOpNames().size() > 60);
+    for (const std::string& name : EditOpNames()) {
+        std::string text;
+        const int code = RunToolCapture(std::wstring(name.begin(), name.end()) + L" " + q(temp / L"acti/Test.esp") + L" --dry-run", &text);
+        CHECK(code != -1);
+        CHECK(text.find("unknown command") == std::string::npos);
+        CHECK(text.find("unknown_op") == std::string::npos);
+        if (text.find("unknown command") != std::string::npos || text.find("unknown_op") != std::string::npos)
+            printf("  flag form of %s: %s\n", name.c_str(), text.c_str());
+    }
+    {  // a name that is not an op is still refused
+        std::string text;
+        CHECK(RunToolCapture(L"no-such-op " + q(temp / L"acti/Test.esp") + L" --dry-run", &text) == 2);
+        CHECK(text.find("unknown command") != std::string::npos);
+    }
+    // vmad-add-script: flags against apply.
+    {
+        std::ofstream o(temp / L"ops1.json", std::ios::binary);
+        o << R"([{"op":"vmad-add-script","form":"Test.esp:000804","script":"zz_Test","flags":"Inherited and edited locally"}])";
+    }
+    std::string text;
+    int a = RunToolCapture(L"vmad-add-script " + q(temp / L"acti/Test.esp") + L" --form Test.esp:000804 --script zz_Test --flags \"Inherited and edited locally\" --out " + q(temp / L"F1.esp"), &text);
+    int b = RunToolCapture(L"apply " + q(temp / L"acti/Test.esp") + L" --ops " + q(temp / L"ops1.json") + L" --out " + q(temp / L"A1.esp"), &text);
+    CHECK(a == 0 && b == 0);
+    if (a != 0 || b != 0) printf("  flags %d, apply %d: %s\n", a, b, text.c_str());
+    CHECK(!ReadAll(temp / L"F1.esp").empty() && ReadAll(temp / L"F1.esp") == ReadAll(temp / L"A1.esp"));
+    CHECK(ReadAll(temp / L"F1.esp") != ReadAll(temp / L"acti/Test.esp"));
+    // add-condition: a nested object and a list given as JSON text after the flag.
+    {
+        std::ofstream o(temp / L"ops2.json", std::ios::binary);
+        o << R"([{"op":"add-condition","form":"Test.esp:000804","list":{"after":"NEXT"},"condition":{"type_flags":0,"comp_value":1,"func_idx":72,"param1":"Test.esp:000803"}}])";
+    }
+    a = RunToolCapture(L"add-condition " + q(temp / L"quest/Test.esp") + L" --form Test.esp:000804 --list \"{\\\"after\\\":\\\"NEXT\\\"}\" --condition \"{\\\"type_flags\\\":0,\\\"comp_value\\\":1,\\\"func_idx\\\":72,\\\"param1\\\":\\\"Test.esp:000803\\\"}\" --out " + q(temp / L"F2.esp"), &text);
+    b = RunToolCapture(L"apply " + q(temp / L"quest/Test.esp") + L" --ops " + q(temp / L"ops2.json") + L" --out " + q(temp / L"A2.esp"), &text);
+    CHECK(a == 0 && b == 0);
+    if (a != 0 || b != 0) printf("  flags %d, apply %d: %s\n", a, b, text.c_str());
+    CHECK(!ReadAll(temp / L"F2.esp").empty() && ReadAll(temp / L"F2.esp") == ReadAll(temp / L"A2.esp"));
+    CHECK(ReadAll(temp / L"F2.esp") != ReadAll(temp / L"quest/Test.esp"));
+    std::filesystem::remove_all(temp, ec);
+}
+
 void RunVmadCtdaTests() {
     TestConditionKeyKinds();
     TestConditionAppends();
@@ -790,6 +881,7 @@ void RunVmadCtdaTests() {
     TestConditionRunOn();
     TestAddConditionNested();
     TestAddConditionChecks();
+    TestFlagFormEveryOp();
     TestVmadScripts();
     TestVmadProperties();
     TestVmadFragments();

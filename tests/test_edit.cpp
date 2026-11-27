@@ -603,7 +603,7 @@ void TestAddMaster() {
     Bytes in = SamplePlugin();
     Fixture f(in);
     OpResult r = f.ed->Apply(Op(R"({"op":"add-master","name":"Dawnguard.esm"})"));
-    CHECK(!r.ok && r.code == "no_data");  // placing it needs the masters' files
+    CHECK(!r.ok && r.code == "needs_data");  // placing it needs the masters' files
     r = f.ed->Apply(Op(R"({"op":"add-master","name":"Dawnguard.esm","at":"end"})"));
     CHECK(r.ok);
     Bytes out = f.Out();
@@ -1871,7 +1871,7 @@ void TestMasterOrder() {
     r = f.ed->Apply(Op(op.c_str()));
     CHECK(!r.ok && r.code == "master_not_found");
     r = f.ed->Apply(Op(R"({"op":"add-master","name":"Nowhere.esp"})"));
-    CHECK(!r.ok && r.code == "no_data");
+    CHECK(!r.ok && r.code == "needs_data");
     // A non-master with no dependents goes last.
     WriteStub(temp / L"Last.esp", 0, {"Skyrim.esm"});
     op = R"({"op":"add-master","name":"Last.esp","data":")" + dir + R"("})";

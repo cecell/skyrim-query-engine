@@ -465,6 +465,9 @@ SelfCheck RunSelfCheck(const std::wstring& path, const PatternCatalog& catalog);
 // (a MAST without DATA, a DATA not of 8 bytes, a second DATA after a master's, CNAM / SNAM without NUL).
 std::vector<std::string> HeaderDamageOf(const Document& doc, bool leRepairs = false);
 
+// The names of all ops the editor accepts (the one list: apply, the flag form and the help all follow it).
+const std::vector<std::string>& EditOpNames();
+
 const char* OpHelp();
 
 // One result as JSON.

@@ -2440,8 +2440,10 @@ was not asked to change as it was.
       Run a list of ops. The first failure stops it and nothing is saved.
   skqeedit <op> <plugin> --key value ... [--data <folder>] [--load-order <plugins.txt>] (--out <file> | --dry-run) [--overwrite] [--map-doc <file>]
       One op from flags: skqeedit set X.esp --form X.esp:000800 --field DATA.damage
-      --value 9 --out Y.esp. --text gives a value that is text even if it looks
-      like a number. Numbers and JSON parse as JSON. A refusal that is a
+      --value 9 --out Y.esp. Every op that apply accepts works so (skqeedit ops
+      lists them). --text gives a value that is text even if it looks like a
+      number. Numbers and JSON parse as JSON: a nested value (a condition, a
+      property value) is JSON text after the flag: --condition '{"func_idx":72,...}'. A refusal that is a
       question (cell_crossing: an exterior reference moved 2 or more cells;
       an adjoining cell is not asked, the reference goes into it; unknown_area:
       to a position with no land; persistence_needed: clearing Persistent on
@@ -2938,14 +2940,9 @@ int wmain(int argc, wchar_t** argv) {
         puts(OpHelp());
         return 0;
     }
-    for (const wchar_t* op : {L"set", L"add-sub", L"remove-sub", L"add-item", L"remove-item", L"add-record",
-                              L"copy-as-override", L"delete-record", L"add-master", L"remove-master", L"clean-masters", L"sort-masters",
-                              L"rebuild-onam",
-                              L"set-flags", L"move-ref", L"set-form-version", L"set-header", L"apply-map", L"compact-light",
-                              L"renumber", L"copy-as-new", L"duplicate", L"change-formid", L"remove-override",
-                              L"upgrade-le", L"refresh-header", L"regenerate", L"regenerate-locations", L"localize", L"delocalize", L"convert-text-utf8", L"undelete-refs", L"clean-itm",
-                              L"clean", L"move-sub", L"move-vertex", L"move-edge", L"snap-edge-to-cell-border", L"finalize-navmesh", L"drop-navmesh", L"undelete-navmesh", L"delete-navmesh", L"repair-nvpp", L"add-triangles", L"remove-triangles", L"flip-triangle", L"set-navmesh-geometry", L"add-navmesh", L"trim-navi", L"remove-navi", L"move-record"}) {
-        if (cmd == op) return CmdOneOp(cmd, args);
+    // Every op the editor knows (its own list) takes the flag form; the editor refuses a name it does not know.
+    for (const std::string& op : skqe::edit::EditOpNames()) {
+        if (cmd == Widen(op)) return CmdOneOp(cmd, args);
     }
     fprintf(stderr, "unknown command: %ls (try: skqeedit help)\n", cmd.c_str());
     return 2;
