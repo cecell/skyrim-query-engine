@@ -347,9 +347,23 @@ inline void Run() {
     CHECK(a.countValue == 6);
     CHECK(a.resolved.find("6 of 10 ") != std::string::npos);
     CHECK(a.resolved.find("1 directly, 5 only through leveled lists") != std::string::npos);
-    CHECK(a.resolved.find("every level") != std::string::npos);  // no player level unless the question says so
+    CHECK(a.resolved.find("player level") == std::string::npos);  // no player level unless the question says so
+    // many records: one row per record that qualifies (record, items, how, example), not every leveled-list path
+    CHECK(a.unit == "records" && a.total == 6 && a.table.columns.size() == 4 && a.table.columns[2] == "how");
+    {
+        auto row = [&](const char* rec) -> const std::vector<std::string>* {
+            for (const auto& r : a.table.rows)
+                if (r[0].find(rec) != std::string::npos) return &r;
+            return nullptr;
+        };
+        CHECK(row("F1Direct") && (*row("F1Direct"))[2] == "directly" && (*row("F1Direct"))[3].find("W2Dagger") != std::string::npos);
+        CHECK(row("F2Tower") && (*row("F2Tower"))[2] == "only through leveled lists" && (*row("F2Tower"))[1] == "4");
+        CHECK(!row("F3NoWeapon") && !row("M1Male"));
+    }
     const std::string kL0 = "Skyrim.esm:000900", kL1 = "Skyrim.esm:000901", kL2 = "Skyrim.esm:000902";
-    // every path with its own level and chance
+    // one record: every path with its own level and chance
+    a = ask("what's in F2Tower's inventory");
+    CHECK(a.unit == "entries");
     CHECK(Cell(a, "F2Tower", "W4Axe", ("40% chance via LVL " + kL0 + " -> " + kL1).c_str(), 4) == "40%");
     CHECK(Cell(a, "F2Tower", "W4Axe", (kL1 + " -> " + kL2).c_str(), 4) == "10%");
     CHECK(Cell(a, "F2Tower", "W4Axe", (kL1 + " -> " + kL2).c_str(), 3) == "1");
@@ -361,13 +375,16 @@ inline void Run() {
     CHECK(Cell(a, "F2Tower", "W1Sword", kL2.c_str(), 3) == "60");
     CHECK(Cell(a, "F2Tower", "W1Sword", kL2.c_str(), 4) == "5%");
     CHECK(Cell(a, "F2Tower", "W1Sword", "total of 2", 4) == "85%");
+    a = ask("what's in F4TwoRolls's inventory");
     CHECK(Cell(a, "F4TwoRolls", "W1Sword", "chance via", 4) == "75%");  // N = 2 rolls
+    a = ask("what's in F5Each's inventory");
     CHECK(Cell(a, "F5Each", "W1Sword", "chance via", 4) == "87.5%");    // 3 rolls of LA
+    a = ask("what's in F7Sum's inventory");
     CHECK(Cell(a, "F7Sum", "W1Sword", "total of 3", 4) == "150%");      // not capped
+    a = ask("what's in F1Direct's inventory");
     CHECK(Cell(a, "F1Direct", "W2Dagger", "directly", 4) == "100%");
+    a = ask("what's in F6Cycle's inventory");
     CHECK(Cell(a, "F6Cycle", "W2Dagger", "Skyrim.esm:000905", 4) == "100%");  // use all, cycle cut
-    CHECK(Cell(a, "F3NoWeapon", "", "", 0) == "<none>");
-    CHECK(Cell(a, "M1Male", "", "", 0) == "<none>");
 
     // "in Mod.esp" also counts the override of a Skyrim.esm NPC
     a = ask("how many female npcs in Mod.esp have a weapon in their inventory");
@@ -377,12 +394,13 @@ inline void Run() {
     a = ask("how many female npcs from Mod.esp have a weapon in their inventory at level 10");
     CHECK(a.countValue == 6);
     CHECK(a.resolved.find("player level 10") != std::string::npos);
+    a = ask("what's in F2Tower's inventory at level 10");
     CHECK(Cell(a, "F2Tower", "W4Axe", "total of 2", 4) == "50%");
     CHECK(Cell(a, "F2Tower", "W3Mace", kL2.c_str(), 4) == "10%");
     CHECK(Cell(a, "F2Tower", "W5Bow", "", 4) == "<none>");
     CHECK(Cell(a, "F2Tower", "W1Sword", "", 4) == "<none>");
     // at level 50: Axe 0.4 + 1/15 = 46.7%
-    a = ask("how many female npcs from Mod.esp have a weapon in their inventory at level 50");
+    a = ask("what's in F2Tower's inventory at level 50");
     CHECK(Cell(a, "F2Tower", "W4Axe", "total of 2", 4) == "46.7%");
     CHECK(Cell(a, "F2Tower", "W5Bow", kL2.c_str(), 4) == "6.7%");
     CHECK(Cell(a, "F2Tower", "W1Sword", "", 4) == "<none>");

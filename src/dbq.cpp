@@ -3765,8 +3765,16 @@ struct Engine::Impl {
         lvFilter = &filter;
         const int64_t dbgT0 = NowMs();
         a->table = Table{};
-        a->table.columns = {"record", "item", sumMode ? "count" : "in field", "from level", "chance", "via"};
-        a->table.numeric = {false, false, true, true, true, false};
+        // Many records ("how many / which female npcs have a weapon"): one row per record that qualifies. One owner
+        // ("what's in Nazeem's inventory"): one row per entry and leveled-list path.
+        const bool perRecord = !ownerMode;
+        if (perRecord) {
+            a->table.columns = {"record", "items", "how", "example"};
+            a->table.numeric = {false, true, false, false};
+        } else {
+            a->table.columns = {"record", "item", sumMode ? "count" : "in field", "from level", "chance", "via"};
+            a->table.numeric = {false, false, true, true, true, false};
+        }
         int64_t qualify = 0, direct = 0, viaOnly = 0;
         double sumDirect = 0, sumExpected = 0;
         for (const auto& sub : subjects) {
@@ -3779,6 +3787,18 @@ struct Engine::Impl {
             for (const auto& [item, ia] : agg) hasDirect = hasDirect || ia.isDirect;
             direct += hasDirect ? 1 : 0;
             viaOnly += hasDirect ? 0 : 1;
+            if (perRecord) {
+                // the example: a direct item first, else the item most likely through leveled lists
+                int64_t best = 0;
+                double bestP = -1;
+                for (const auto& [item, ia] : agg) {
+                    const double pr = ia.isDirect ? 2.0 : Total(ia);
+                    if (pr > bestP) bestP = pr, best = item;
+                }
+                a->table.rows.push_back({Label(sub.key), std::to_string(agg.size()), hasDirect ? "directly" : "only through leveled lists",
+                                         best ? Label(best) : ""});
+                continue;
+            }
             for (const auto& [item, ia] : agg) {
                 const std::string rec = Label(sub.key), itm = Label(item);
                 double expected = 0;
@@ -3806,7 +3826,7 @@ struct Engine::Impl {
             fprintf(stderr, "field question: %zu subjects, loop %lld ms, items %zu, lists cached %zu, rows %zu\n", subjects.size(), static_cast<long long>(NowMs() - dbgT0), itemCache.size(), lvMemo.size(), a->table.rows.size());
         const std::string levelText = level >= 0 ? " (chances at player level " + std::to_string(level) + ")" : " (every level; each line says from which level)";
         a->kind = Answer::Kind::Rows;
-        a->unit = "entries";
+        a->unit = perRecord ? "records" : "entries";
         const std::string field = code == "CNTO" ? "inventory" : fieldWord;
         if (ownerMode) {
             std::string who = headSubject;
@@ -3825,7 +3845,7 @@ struct Engine::Impl {
             a->countValue = qualify;
             std::string what = filter.any ? "something" : "a " + itemLabel;
             a->resolved = std::to_string(qualify) + " of " + std::to_string(subjects.size()) + " " + headSubject + scopeText + " have " + what + (code == "CNTO" ? " in their " : " ") +
-                          field + levelText + ": " + std::to_string(direct) + " directly, " + std::to_string(viaOnly) + " only through leveled lists";
+                          field + (level >= 0 ? levelText : std::string()) + ": " + std::to_string(direct) + " directly, " + std::to_string(viaOnly) + " only through leveled lists";
         }
         a->total = static_cast<int64_t>(a->table.rows.size());
         a->offset = std::min<int64_t>(offset, a->total);
@@ -3834,9 +3854,13 @@ struct Engine::Impl {
             for (int64_t i = a->offset; i < a->total && (page <= 0 || i < a->offset + page); ++i) rows.push_back(a->table.rows[static_cast<size_t>(i)]);
             a->table.rows = rows;
         }
-        a->note = "Leveled lists are followed: each line is one path, with the player level it first appears at (the highest list level on the way) "
-                  "and its chance there (chance none, flags all levels / each in count / use all, N rolls). The chances of one item are added "
-                  "(it can pass 100%: across rolls the sum is the expected number). Say \"at level N\" for the chances at that player level.";
+        a->note = perRecord
+                      ? "One row per record that qualifies: how many matching items it can have, whether any is in the " + field +
+                            " directly or only through leveled lists, and an example. Ask about one record (\"what's in <name>'s " + field +
+                            "\") for every entry and leveled-list path with its chance; say \"at level N\" for one player level."
+                      : "Leveled lists are followed: each line is one path, with the player level it first appears at (the highest list level on the way) "
+                        "and its chance there (chance none, flags all levels / each in count / use all, N rolls). The chances of one item are added "
+                        "(it can pass 100%: across rolls the sum is the expected number). Say \"at level N\" for the chances at that player level.";
         a->interpreted = question;
         a->sql = "(field question: " + code + ")";
         Interpretation in;
