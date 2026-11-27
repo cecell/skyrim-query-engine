@@ -80,6 +80,14 @@ struct Change {
     std::string before, after;  // JSON values, when they mean something
 };
 
+// A change an op made beyond the field it was asked to change, and why (run on clearing the condition's reference): the
+// journal (journal.h) tags it as a ripple with this reason.
+struct Ripple {
+    std::string form;   // Owner.esm:XXXXXX
+    std::string field;  // "CTDA[2].reference"
+    std::string why;
+};
+
 // apply-map: what the op did, for writing the map document after the save.
 struct MapApplied {
     std::wstring mapPath;    // the map it read
@@ -97,6 +105,7 @@ struct OpResult {
     std::vector<std::string> warnings;
     std::vector<std::string> notes;  // what an op did beyond what was asked, nothing to worry about (a reference re-homed)
     std::vector<Change> changes;
+    std::vector<Ripple> ripples;  // changes the op made beyond what it was asked, with the reason (the journal's `why`)
     std::string newForm;  // add-record, copy-as-new, duplicate, change-formid: the form it made
     // duplicate: the copy's editor ID ("" when it has none), written as newEditorId when reportEditorId is set.
     bool reportEditorId = false;
@@ -179,11 +188,29 @@ struct LstringIndex {
     bool any = false;    // any ID other than 0
 };
 
+// What the journal needs of one applied op (journal.h computes its entries from the two trees when the plugin is saved).
+struct JournalCapture {
+    Value op;  // exactly as given
+    NodePtr before, after;
+    std::vector<std::string> mastersBefore, mastersAfter;
+    StringsState stringsBefore, stringsAfter;
+    bool localizedBefore = false, localizedAfter = false;
+    std::vector<Change> changes;
+    std::vector<Ripple> ripples;
+    std::string newForm;
+    std::vector<std::string> warnings;
+};
+
 class Editor {
 public:
     Editor(Document* doc, const EditData* data);
 
     OpResult Apply(const Value& op);
+
+    // The ops applied and not undone, for the journal: those after the ones a save already journaled. MarkJournaled
+    // says the pending ones were written (an undo past them starts the count again from what is left).
+    std::vector<const JournalCapture*> JournalPending() const;
+    void MarkJournaled() { journalBase_ = journal_.size(); }
 
     bool CanUndo() const { return !undo_.empty(); }
     bool CanRedo() const { return !redo_.empty(); }
@@ -378,6 +405,8 @@ private:
     const EditData* data_;
     NodePtr original_;
     std::vector<Snapshot> undo_, redo_;
+    std::vector<JournalCapture> journal_, redoJournal_;  // in step with undo_ / redo_
+    size_t journalBase_ = 0;
     StringsState strings_, savedStrings_;  // the edited plugin's tables, by language (loaded when an op needs them)
     // Read once: lstring subrecords of the input that are not a 4-byte ID under the flag (text written inline).
     bool damageScanned_ = false;

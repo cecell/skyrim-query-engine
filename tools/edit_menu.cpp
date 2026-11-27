@@ -29,6 +29,7 @@
 #include "dbq.h"
 #include "edit/check.h"
 #include "edit/document.h"
+#include "edit/journal.h"
 #include "edit/ops.h"
 #include "pattern_engine.h"
 #include "pattern_value.h"
@@ -960,6 +961,15 @@ void Menu::Save(const std::string& arg, bool* eof) {
         }
         MarkSaved();
         Good("saved " + N(out.wstring()));
+        {
+            // The ops of this session that this save holds go into the journal.
+            skqe::edit::JournalSaveInfo ji;
+            ji.how = "edit menu";
+            ji.input = o_.plugin;
+            ji.output = out.wstring();
+            const std::string jw = skqe::edit::JournalSaved(*editor_, ji);
+            if (!jw.empty()) Note("warning: " + jw);
+        }
         return;
     }
     // Onto the input: written beside it, the input released (it is mapped), then replaced. Either way the session
@@ -974,6 +984,16 @@ void Menu::Save(const std::string& arg, bool* eof) {
     if (!editor_->Save(temp, so, &why)) {
         Refuse("not saved: " + why, eof);
         return;
+    }
+    // The journal groups wait until the input is replaced (the save went to a temp file beside it).
+    std::vector<skqe::edit::JournalGroup> journalGroups;
+    {
+        skqe::edit::JournalSaveInfo ji;
+        ji.how = "edit menu";
+        ji.input = o_.plugin;
+        ji.output = temp;
+        const std::string jw = skqe::edit::JournalSaved(*editor_, ji, &journalGroups);
+        if (!jw.empty()) Note("warning: " + jw);
     }
     editor_.reset();
     doc_.reset();
@@ -997,6 +1017,8 @@ void Menu::Save(const std::string& arg, bool* eof) {
         return;
     }
     Good("saved onto the input " + N(out.wstring()) + "; undo and /ops start again from it");
+    for (auto& g : journalGroups) skqe::edit::SetJournalOutput(&g, out.wstring());
+    if (const std::string jw = skqe::edit::WriteJournalGroups(journalGroups); !jw.empty()) Note("warning: " + jw);
     log_.clear();
     MarkSaved();
     if (!Open(&err) || !Load(form_, &err)) {

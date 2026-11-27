@@ -135,6 +135,12 @@ public:
     // Whole file. False only if deflate fails.
     bool Serialize(Bytes* out, const WriteOptions& opt = {}, std::string* error = nullptr) const;
 
+    // A node (a record, or a group with everything below it) as the file would store it. False only if deflate fails.
+    static bool NodeBytes(const Node& n, Bytes* out, std::string* error = nullptr);
+    // The reverse: a node from its stored bytes. The bytes are copied: the node owns them. Null with *error when they
+    // are not exactly one record or one group.
+    static NodePtr ParseNode(const uint8_t* data, size_t size, std::string* error);
+
     // Node at a path, and the nodes on the way (root first, the node last).
     const Node* At(const Path& p, std::vector<const Node*>* chain = nullptr) const;
 

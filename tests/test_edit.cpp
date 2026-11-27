@@ -35,6 +35,7 @@
 #include "edit/check.h"
 #include "edit/cycles.h"
 #include "edit/eslify.h"
+#include "edit/journal.h"
 #include "edit/eslify_files.h"
 #include "edit/eslmap.h"
 #include "edit/document.h"
@@ -7758,6 +7759,7 @@ void TestRegenerateLocations() {
     std::filesystem::remove_all(temp);
 }
 #include "test_decisions.inc"
+#include "test_journal.inc"
 
 }  // namespace
 
@@ -7796,6 +7798,13 @@ int wmain(int argc, wchar_t** argv) {
     if (_wgetenv(L"SKQE_ONLY_ESLIFY4")) {
         // Run just the eslify run tests (a quick loop while working on them).
         RunEslify4Tests();
+        RemoveTestTemp();
+        printf("%d passed, %d failed\n", g_passed, g_failed);
+        return g_failed ? 1 : 0;
+    }
+    if (_wgetenv(L"SKQE_ONLY_JOURNAL")) {
+        // Run just the journal tests (a quick loop while working on them).
+        RunJournalTests();
         RemoveTestTemp();
         printf("%d passed, %d failed\n", g_passed, g_failed);
         return g_failed ? 1 : 0;
@@ -8094,6 +8103,7 @@ int wmain(int argc, wchar_t** argv) {
     nif_tests::RunNifTests();
     RunCkRegenTests();
     RunCountTests();
+    RunJournalTests();
     RemoveTestTemp();
     printf("%d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;

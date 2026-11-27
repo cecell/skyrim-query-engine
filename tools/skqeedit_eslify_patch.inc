@@ -51,6 +51,7 @@ int CmdEslifyPatch(const std::vector<std::wstring>& args) {
         return 2;
     }
     const fs::path outDir = fs::absolute(fs::path(out), ec);
+    std::vector<skqe::edit::JournalGroup> journalGroups;  // the saves into the staging folder, journaled once the files are in the out folder
     if (const int rc = CheckOutFolder("eslify patch", outDir, data)) return rc;
     if (!loadOrderGiven) loadOrder = DefaultPluginsTxt();
     skqe::PatternCatalog cat;
@@ -309,6 +310,8 @@ int CmdEslifyPatch(const std::vector<std::wstring>& args) {
         o.data = data;
         o.overwrite = true;
         o.noMapDoc = true;
+        o.how = "eslify patch";
+        o.journalDefer = &journalGroups;
         RunResult r;
         RunOne(current.wstring(), {op}, o, &r);
         if (!r.ok) {
@@ -534,6 +537,7 @@ int CmdEslifyPatch(const std::vector<std::wstring>& args) {
         job.extra.Set("critical_missing_references", critical);
     }
     if (const int rc = CommitStaged(job)) return finish(rc);
+    FlushDeferredJournal(&journalGroups, outDir);
     Say("\neslify patch: %s done: %zu file(s) written into %s (%zu replaced, %zu unchanged; the replaced files are in %s)\n", patchName.c_str(), job.files.size() - job.unchangedCount,
         Narrow(outDir.wstring()).c_str(), job.replacedCount, job.unchangedCount, Narrow((project / L"backup").wstring()).c_str());
     Say("  manifest %s\n", Narrow((project / L"out_manifest.json").wstring()).c_str());

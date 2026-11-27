@@ -336,6 +336,68 @@ bool Document::Serialize(Bytes* out, const WriteOptions& opt, std::string* error
     return w.ok;
 }
 
+bool Document::NodeBytes(const Node& n, Bytes* out, std::string* error) {
+    std::vector<const Node*> pending;
+    CollectPlain(n, &pending);
+    std::map<const Node*, Deflated> deflated;
+    if (!pending.empty()) DeflateAll(pending, &deflated);
+    out->clear();
+    Writer w{out, WriteOptions{}, &deflated, error};
+    w.Write(n);
+    return w.ok;
+}
+
+namespace {
+
+NodePtr ParseNodeAt(const uint8_t* data, size_t size, size_t depth, std::string* error) {
+    if (size < kHeaderSize) {
+        *error = "fewer than 24 bytes";
+        return nullptr;
+    }
+    auto n = std::make_shared<Node>();
+    std::memcpy(n->header.data(), data, kHeaderSize);
+    const size_t len = U32(data + 4);
+    if (std::memcmp(data, "GRUP", 4) == 0) {
+        if (len != size || depth >= kMaxGroupDepth) {
+            *error = "a group whose size is not its bytes' (or nested too deep)";
+            return nullptr;
+        }
+        n->isGroup = true;
+        size_t q = kHeaderSize;
+        while (q < size) {
+            if (size - q < kHeaderSize) {
+                *error = "bytes left over in a group";
+                return nullptr;
+            }
+            const size_t csize = std::memcmp(data + q, "GRUP", 4) == 0 ? U32(data + q + 4) : kHeaderSize + size_t(U32(data + q + 4));
+            if (csize < kHeaderSize || csize > size - q) {
+                *error = "a child that runs past its group";
+                return nullptr;
+            }
+            NodePtr c = ParseNodeAt(data + q, csize, depth + 1, error);
+            if (!c) return nullptr;
+            n->children.push_back(std::move(c));
+            q += csize;
+        }
+        return n;
+    }
+    if (kHeaderSize + len != size) {
+        *error = "a record whose size is not its bytes'";
+        return nullptr;
+    }
+    auto body = std::make_shared<Bytes>(data + kHeaderSize, data + size);
+    n->owned = body;
+    n->stored = body->data();
+    n->storedSize = body->size();
+    return n;
+}
+
+}  // namespace
+
+NodePtr Document::ParseNode(const uint8_t* data, size_t size, std::string* error) {
+    return ParseNodeAt(data, size, 0, error);
+}
+
 const Node* Document::At(const Path& p, std::vector<const Node*>* chain) const {
     const Node* n = root_.get();
     if (chain) {

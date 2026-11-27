@@ -177,16 +177,25 @@
                         return Fail("needs_value", fieldText + ": run on " + std::to_string(now) +
                                                        " needs its index (alias ID, package data input or event member) as \"param3\" in the same op");
                     }
-                    if (ref) Warn(base + ".reference: cleared (it belonged to run on " + std::to_string(old) + ")");
+                    if (ref) {
+                        Warn(base + ".reference: cleared (it belonged to run on " + std::to_string(old) + ")");
+                        Rippled(formText, base + ".reference", "cleared: it belonged to run on " + std::to_string(old));
+                    }
                     ref = 0;
                     p3 = static_cast<uint32_t>(idx);
                 } else if (now <= 7) {
                     if (rv || pv) return Fail("bad_op", fieldText + ": run on " + std::to_string(now) + " has no reference and no index");
-                    if (ref) Warn(base + ".reference: cleared (it belonged to run on " + std::to_string(old) + ")");
+                    if (ref) {
+                        Warn(base + ".reference: cleared (it belonged to run on " + std::to_string(old) + ")");
+                        Rippled(formText, base + ".reference", "cleared: it belonged to run on " + std::to_string(old));
+                    }
                     ref = 0;
                 }
                 if (indexed(old) && !indexed(now)) {
-                    if (p3 != 0xFFFFFFFF) Warn(base + ".param3: back to -1 (it held index " + std::to_string(static_cast<int32_t>(p3)) + " of run on " + std::to_string(old) + ")");
+                    if (p3 != 0xFFFFFFFF) {
+                        Warn(base + ".param3: back to -1 (it held index " + std::to_string(static_cast<int32_t>(p3)) + " of run on " + std::to_string(old) + ")");
+                        Rippled(formText, base + ".param3", "back to -1: it held the index of run on " + std::to_string(old));
+                    }
                     p3 = 0xFFFFFFFF;
                 }
             } else if (rv || pv) {

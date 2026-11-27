@@ -63,6 +63,7 @@ skqeedit ops                                                       every op with
 | `vmad-*` | `form`, ... | scripts, properties, fragments, aliases (see `skqeedit ops`) |
 | `add-master` / `remove-master` | `name` | masters, placed by the load order rules (`redirect` to move references) |
 | `sort-masters` / `clean-masters` | | order masters by load order / drop unneeded ones (rules 1 to 3 below, step 11) |
+| `restore` | `actions` | puts records and groups back as their bytes were (what `log --rollback-plan` writes; see the journal section) |
 | `set-header` | any of `author`, `description`, `version`, `esm`, `esl`, `nextObjectId` | the TES4 header |
 | `set-form-version` | `form`, `version` | a record's form version |
 | `refresh-header` / `rebuild-onam` | | record count, next object ID, ONAM |
@@ -77,6 +78,9 @@ skqeedit ops                                                       every op with
 bit 0x1 (Start Game Enabled), in file order; overrides of a master's quests are never listed; no such quest gives a
 0-byte file. The index is the plugin's own place in its master list, whatever its light flag; it does not copy the odd numbering the Creation Kit gave in a test session whose non-base master file was newer than the plugin's (see `seq.h`). `--out-dir` writes `<folder>\seq\<plugin without extension>.seq` (`Ambriel.esp` -> `seq\Ambriel.seq`); `--out` naming the plugin itself is refused. Never into a game Data folder (the same guard as every
 file); library: `src/edit/seq.h` (`SeqEntriesOf`, `SeqBytes`, `WriteSeqFile`, `SeqFileNameOf`).
+
+Every op that saves is journaled (`skqeedit log`, section "The operation journal"); the journal's rollback plan is made of
+`restore` ops, which are not meant to be written by hand.
 
 Read-only commands: `describe`, `show` (bytes and offsets), `tree`, `check`, `list-dependents`, `selfcheck`,
 `roundtrip`.
@@ -886,6 +890,86 @@ per plugin). Threads: worker threads (one scanner each, one shared master cache)
 plugin is handed to the writer in batches of 5000 records, one transaction each (a plugin whose scan fails after some batches lost
 its rows again and keeps its plugin row with status `error`; the CSVs use only plugins with status `ok`); the indexes are built after the last insert, and an
 `--append` waits up to a minute for another writer of the same file. `--shard i/n` takes every n-th plugin of the list.
+
+## The operation journal: `log`
+
+```
+skqeedit log [filters] [--json | --csv | --entries | --raw | --rollback-plan [--out F [--overwrite]]]
+skqeedit <any command that saves> ... [--journal <folder>] [--no-journal]
+```
+
+Every op that changed a saved plugin is journaled, once the save that holds it has succeeded. A dry run, a refused op and a
+refused save write nothing. One op is one group with a unique `op_id`; an `apply --ops` file of several ops gives each its own
+group, in order, all with the same `batch` id (every group written by one process carries that process's batch id, so a
+command that writes several plugins, `--dependents` or `eslify run`, links its groups by it). The group is written in one
+append under a lock file and flushed, so two processes never cut each other's groups. A journal that cannot be written is
+a warning in the result (`journal_warning`; the plugin is saved all the same), never silent and never a failed save.
+
+Where: JSON Lines, one file per month (UTC), `journal-YYYY-MM.jsonl`, in `%LOCALAPPDATA%\skqeedit\journal`; `SKQEEDIT_JOURNAL`
+or `--journal <folder>` name another (the option wins); `--no-journal` writes nothing for that call.
+
+Every entry point that saves is covered: `apply`, the flag form of every op (`set X.esp ...`, `regenerate`, `upgrade-le`,
+`finalize-navmesh`, `drop-navmesh` / `undelete-navmesh` that write a patch, `compact-light`, `renumber`, `apply-map` with
+`--dependents`, ...), `new-plugin`, `check --fix`, the edit menu (`/save`), and `eslify run` / `eslify patch` (their saves go
+to a staging folder: the groups are written once the files are in the out folder, naming the file written there). Not
+journaled: commands that write no edited plugin (`rebuild`, `generate-seq`, `bashed-patch`, reports).
+
+A group's header line (`"line":"op"`): `op_id`, `batch`, `seq` (the op's place in its call), `time` (UTC, ms), `skqeedit`
+and `commit`, `how` (`apply`, `flag`, `new-plugin`, `check --fix`, `edit menu`, `eslify run`, `eslify patch`), `op_name`, `op`
+(exactly as given), `plugin`, `input` and `input_sha256` (the plugin the call started from), `output` and `output_sha256` (the
+file written; in a batch every op carries the batch's input and output), `entries`, `asked`, `ripple`, `warnings`.
+
+An entry line (`"line":"entry"`) carries the `op_id` and `n`, and a `kind`:
+
+| kind | members |
+|---|---|
+| `value` | `form` (`Owner.esm:XXXXXX`, or `TES4`), `id` (the stored FormID, 8 hex digits), `type`, `edid`, `field` (as `set` takes it: `CTDA[2].run_on` when the record holds several CTDA, else `CTDA.run_on`; the record header's own values are `record.flags`, `record.formid`, `record.vc_info`, `record.form_version`), `before`, `after` (decoded with the catalog, FormIDs as the plugin stores them; none for a value that was not there), `cause`, `why` |
+| `sub` | one subrecord: `change` (`changed`, `added`, `removed`), `sig`, `field`, `occurrence`, `index_before`, `index_after`, `before_hex`, `after_hex` (its raw bytes), `cause` |
+| `record` | one record: `change` (`changed`, `added`, `removed`), `key`, `id`, `type`, `edid`; `before_hex` is the whole record as the file stores it (changed and removed), `size` the added one's; a removed or added one carries `parent` (the group chain, `"<type>:<label>"`) and `at` (its place among the children); `within` marks a record inside a group that came or went (no bytes of its own) |
+| `group` | a group added or removed with everything below it: `key`, `parent`, `at`, `records`, `forms`, `before_hex` (removed) |
+| `masters` | the master list, `before` and `after` |
+| `string` | one string table entry of a localized plugin: `language`, `table`, `string_id`, `before`, `after` |
+
+The entries are not what the op reports: they are computed by comparing every record the op touched, byte for byte, before
+and after it, and decoding each changed subrecord with the catalog. So a change an op made without saying so (a count kept
+in sync, a reference cleared, ONAM, header counts, FormIDs renumbered, a group made or emptied) is in the journal as well.
+`cause` is `asked` for what the op named (its form and field, what it reports in `changes`, the record it adds or deletes) and
+`ripple` for anything else, with a short `why` ("count kept in sync with its list", "cleared: it belonged to run on 2",
+"header record count (HEDR) kept in sync", "FormIDs follow the master list", "side effect of <op>"). An op that knows the
+reason says it (`set CTDA.run_on` away from Reference: the cleared reference and the parameter-3 index). The order is the
+tree's, not the order the op wrote. A change of one value comes out as a `value` entry and, with its raw bytes, a `sub`
+entry and the `record` entry that holds them.
+
+Filters, all combinable (a group is listed when it passes every filter given; a filter given twice takes either value):
+
+| filter | selects |
+|---|---|
+| `--last N` | the last N ops (after the other filters) |
+| `--since T`, `--until T` | a time range: `2026-11-27`, `"2026-11-27 15:30"`, `2026-11-27T15:30:00Z`; no `Z` means local time; a date alone for `--until` takes that whole day; times are shown in local time, kept in UTC |
+| `--op NAME`, `--op-id ID`, `--batch ID` | the op's name, one op, the ops of one call |
+| `--plugin X.esp` | a plugin by name, or by the path of its input or output |
+| `--form Owner.esm:XXXXXX`, `--edid X`, `--type NPC_` | an entry of that record (a record inside a removed or added group counts) |
+| `--field DATA.value` | an entry of that field (`DATA` selects `DATA.value` too; `CTDA[0].run_on` is `CTDA.run_on`) |
+| `--cause asked` / `ripple` | entries of that cause |
+
+The op filters (`--op`, `--op-id`, `--batch`, `--plugin`, time) select groups; the entry filters (`--form`, `--edid`,
+`--type`, `--field`, `--cause`) must all hold for one entry, and a group is listed when it has such an entry (only those
+entries are shown). Output: text grouped by op (header, then its entries; `--raw` adds bytes), `--json` (a list of
+`{"op":header,"entries":[..]}`), `--csv` (one row per op), `--entries` (one row per entry; with `--json` a list of entries
+carrying their op's id, time and name). Exit code 0 when something was found, 1 when nothing was, 2 for a usage problem.
+
+`--rollback-plan` writes an `apply` ops file that restores the before bytes of the selected ops (whole groups, last first):
+one `restore` op per journaled op, with a `note` that names the op and the SHA-256 the file held after it. It is never
+applied automatically; read it, then `skqeedit apply <the output> --ops plan.json --out <restored>`. The ops selected must
+have written one file, and it must be as they left it (a later change to the same records is overwritten). `restore` is the
+op the plan is made of: `{"op":"restore","actions":[..]}` with actions `{"do":"replace-record","id":"0A001234" | "TES4","hex":..}`
+(the record as the journal kept it, byte for byte; a compressed record comes back with its stored bytes),
+`{"do":"remove-node","parent":[..],"key":"r:0A001234" | "g:6:0A001234"}` (what the op added) and
+`{"do":"insert-node","parent":[..],"at":N,"hex":..}` (a record or group it removed). It follows no count and runs none of the
+checks of an edit: the journal restores a state that was whole once. A raw `set` or `add-sub` could not put back a count, a
+header and a removed group in one step, which is why the plan uses it. String tables an op changed are not restored (the
+plan's `note` says so). The journal holds the whole bytes of every changed record, so a large op (a renumbering of thousands
+of records) makes a large group.
 
 ## Error codes (the common ones)
 

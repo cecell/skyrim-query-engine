@@ -24,6 +24,7 @@
 #include "edit/eslify.h"
 #include "edit/eslify_files.h"
 #include "edit/eslmap.h"
+#include "edit/journal.h"
 #include "edit/nav_report.h"
 #include "edit/nav_scan.h"
 #include "edit/ops.h"
@@ -472,6 +473,8 @@ struct OutputArgs {
     bool allowMissing = false;  // --dependents: go ahead when plugins of the load order are missing from --data or don't read
     std::wstring targetFile;    // apply-map on a dependent: the user's copy of the map's plugin, checked against the map
     std::wstring outDir;        // drop-navmesh, undelete-navmesh with a patch: the folder the new plugin goes to, under the name the op gives it
+    std::string how = "apply";  // for the journal: how this run was started (apply, flag, new-plugin, eslify run, ...)
+    std::vector<skqe::edit::JournalGroup>* journalDefer = nullptr;  // a save into a staging folder: the journal groups wait here until the files are in place
 };
 
 // Where the map document goes by default: skqe-ESLification beside the output plugin, named after the map's plugin.
@@ -678,6 +681,7 @@ struct RunResult {
     bool ok = false;
     int status = 0;    // exit code
     std::wstring mapDoc;  // the map document written, if any
+    std::vector<std::string> journalOps;  // the op ids the journal got for this save
     std::vector<OpResult> results;
     float hedrVersion = 0;  // the plugin's header version (HEDR), once it opened
 };
@@ -711,13 +715,12 @@ bool RunOne(const std::wstring& plugin, const std::vector<skqe::Value>& ops, con
         json += quoted;
     }
     json += ",\"results\":[";
+    const size_t resultsAt = json.size();  // the results are written here once the save and the journal have had their say
     bool ok = true;
     for (size_t i = 0; i < ops.size(); ++i) {
         skqe::Value op = ops[i];
         if (!o.targetFile.empty() && StrOf(op, "op") == "apply-map" && !op.Find("target_file")) op.Set("target_file", skqe::Value::Str(Narrow(o.targetFile)));
         OpResult res = s.editor->Apply(op);
-        if (i) json += ",";
-        json += ResultJson(res);
         r->results.push_back(res);
         if (!res.ok) {
             ok = false;
@@ -804,12 +807,36 @@ bool RunOne(const std::wstring& plugin, const std::vector<skqe::Value>& ops, con
         }
         if (!ok) RemoveMadeFolders(madeFolders);
     }
-    json += ",\"ok\":" + std::string(ok ? "true" : "false");
     auto str = [](const std::string& v) {
         std::string q;
         skqe::WriteJson(skqe::Value::Str(v), &q);
         return q;
     };
+    // The saved plugin goes into the journal (a journal that cannot be written is a warning: the plugin is saved all the same).
+    if (ok && !o.dryRun) {
+        skqe::edit::JournalSaveInfo ji;
+        ji.how = o.how;
+        ji.input = plugin;
+        ji.output = o.out;
+        const std::string jw = skqe::edit::JournalSaved(*s.editor, ji, o.journalDefer, &r->journalOps);
+        if (!jw.empty()) {
+            fprintf(stderr, "warning: %s\n", jw.c_str());
+            if (!r->results.empty()) r->results.back().warnings.push_back(jw);
+            json += ",\"journal_warning\":" + str(jw);
+        }
+        if (!r->journalOps.empty()) {
+            json += ",\"journal_ops\":[";
+            for (size_t i = 0; i < r->journalOps.size(); ++i) json += (i ? "," : "") + str(r->journalOps[i]);
+            json += "]";
+        }
+    }
+    {
+        // The results, as the ops (and then the journal) left them.
+        std::string joined;
+        for (size_t i = 0; i < r->results.size(); ++i) joined += (i ? "," : "") + ResultJson(r->results[i]);
+        json.insert(resultsAt, joined);
+    }
+    json += ",\"ok\":" + std::string(ok ? "true" : "false");
     if (!saveError.empty()) json += ",\"save_error\":" + str(saveError);
     if (ok && !o.dryRun) json += ",\"saved\":" + str(Narrow(o.out));
     if (ok && !o.dryRun && s.editor->localized()) {
@@ -1475,6 +1502,7 @@ int RunOps(const std::wstring& plugin, const std::vector<skqe::Value>& ops, cons
 int CmdApply(const std::vector<std::wstring>& args) {
     std::wstring plugin, opsPath;
     OutputArgs o;
+    o.how = "apply";
     for (size_t i = 0; i < args.size(); ++i) {
         if (args[i] == L"--ops" && i + 1 < args.size()) opsPath = args[++i];
         else if (args[i] == L"--out" && i + 1 < args.size()) o.out = args[++i];
@@ -1537,6 +1565,7 @@ std::vector<uint8_t> EmptyPluginBytes() {
 int CmdOneOp(const std::wstring& opName, const std::vector<std::wstring>& args) {
     std::wstring plugin, pluginOpt;
     OutputArgs o;
+    o.how = "flag";
     skqe::Value op = skqe::Value::Map();
     op.Set("op", skqe::Value::Str(Narrow(opName)));
     // These are never numbers, whatever they look like.
@@ -1730,6 +1759,7 @@ int CmdGenerateSeq(const std::vector<std::wstring>& args) {
 // (or --force).
 int CmdNewPlugin(const std::vector<std::wstring>& args) {
     OutputArgs o;
+    o.how = "new-plugin";
     std::vector<std::string> masters;
     std::string author, description;
     bool haveAuthor = false, haveDescription = false, esm = false, esl = false, localized = false;
@@ -2438,6 +2468,19 @@ was not asked to change as it was.
       <folder>\seq\<plugin without extension>.seq (Ambriel.esp -> seq\Ambriel.seq). Never into a game Data folder; an existing file is kept unless --overwrite.
   skqeedit apply <plugin> --ops ops.json [--data <folder>] [--load-order <plugins.txt>] (--out <file> | --dry-run) [--overwrite]
       Run a list of ops. The first failure stops it and nothing is saved.
+  skqeedit log [--last N] [--since T] [--until T] [--op NAME] [--op-id ID] [--batch ID] [--plugin P] [--form F] [--edid E]
+               [--type T] [--field F] [--cause asked|ripple] [--json | --csv] [--entries] [--raw] [--rollback-plan [--out <file>]]
+      The operation journal. Every op that changed a plugin is written down once its save has succeeded (not a dry run,
+      not a refused op or save): one group per op, with the op as given, the files with their SHA-256, and an entry per
+      changed value (form, type, editor ID, field as set takes it, before and after, and the raw bytes of every changed
+      subrecord and record). Entries are found by comparing the bytes before and after the op, so a change the op made
+      without saying so is there too, tagged ripple (a count kept in sync, a reference cleared, ONAM, header counts,
+      FormIDs renumbered); what the op was asked to change is asked. Filters combine (all must hold; one given twice
+      takes either value); times are shown in local time. --rollback-plan writes an apply ops file that puts the before
+      bytes of the selected ops back, last first; it is never applied by itself. `skqeedit log --help` has the rest.
+      The journal is in %LOCALAPPDATA%\skqeedit\journal (one file a month); SKQEEDIT_JOURNAL or --journal <folder>
+      name another; --no-journal (on any command that saves) writes nothing for that call. A journal that cannot be
+      written is a warning in the result, never a failed save.
   skqeedit <op> <plugin> --key value ... [--data <folder>] [--load-order <plugins.txt>] (--out <file> | --dry-run) [--overwrite] [--map-doc <file>]
       One op from flags: skqeedit set X.esp --form X.esp:000800 --field DATA.damage
       --value 9 --out Y.esp. Every op that apply accepts works so (skqeedit ops
@@ -2889,6 +2932,18 @@ bool NormalisePathArgs(std::vector<std::wstring>* args) {
     return true;
 }
 
+// A run that saves into a staging folder and moves the files into place later (eslify run / patch) hands the journal groups of its
+// saves here once the files are in place: each names the file it was moved to, in `outDir`. A warning is said, never fatal.
+void FlushDeferredJournal(std::vector<skqe::edit::JournalGroup>* groups, const fs::path& outDir) {
+    for (auto& g : *groups) {
+        const skqe::Value* out = g.header.Find("output");
+        if (out && out->IsString()) skqe::edit::SetJournalOutput(&g, (outDir / fs::u8path(out->AsString()).filename()).wstring());
+    }
+    const std::string jw = skqe::edit::WriteJournalGroups(*groups);
+    if (!jw.empty()) fprintf(stderr, "warning: %s\n", jw.c_str());
+    groups->clear();
+}
+
 #include "skqeedit_navreport.inc"
 #include "skqeedit_profile.inc"
 #include "skqeedit_decisions.inc"
@@ -2912,6 +2967,29 @@ int wmain(int argc, wchar_t** argv) {
         return 0;
     }
     std::vector<std::wstring> args(argv + 2, argv + argc);
+    // The journal's own options, for every command that saves: --journal <folder>, --no-journal.
+    {
+        auto& jc = skqe::edit::JournalConfig();
+        jc.version = SKQE_VERSION;
+        jc.commit = SKQE_GIT_COMMIT;
+        std::vector<std::wstring> rest;
+        for (size_t i = 0; i < args.size(); ++i) {
+            if (args[i] == L"--no-journal") {
+                jc.enabled = false;
+            } else if (args[i] == L"--journal") {
+                if (i + 1 >= args.size()) {
+                    fprintf(stderr, "--journal needs a folder\n");
+                    return 2;
+                }
+                std::wstring f = args[++i];
+                while (f.size() > 1 && (f.back() == L'\\' || f.back() == L'/')) f.pop_back();
+                jc.folder = f;
+            } else {
+                rest.push_back(args[i]);
+            }
+        }
+        args = rest;
+    }
     if (!NormalisePathArgs(&args)) return 2;
     if (cmd == L"roundtrip") return CmdRoundTrip(args);
     if (cmd == L"selfcheck") return CmdSelfCheck(args);
@@ -2932,6 +3010,13 @@ int wmain(int argc, wchar_t** argv) {
     if (cmd == L"patch-decisions") return CmdPatchDecisions(args);
     if (cmd == L"bashed-patch") return CmdBashedPatch(args);
     if (cmd == L"rules") return CmdRules(args);
+    if (cmd == L"log") {
+        std::string out, err;
+        const int rc = skqe::edit::JournalLogCommand(args, &out, &err);
+        fwrite(out.data(), 1, out.size(), stdout);
+        fputs(err.c_str(), stderr);
+        return rc;
+    }
     if (cmd == L"new-plugin") return CmdNewPlugin(args);
     if (cmd == L"generate-seq") return CmdGenerateSeq(args);
     if (cmd == L"placement-proof") return CmdPlacementProof(args);

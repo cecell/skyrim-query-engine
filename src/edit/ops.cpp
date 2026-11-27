@@ -610,7 +610,7 @@ const std::vector<std::string>& EditOpNames() {
         "vmad-add-property", "vmad-add-script", "vmad-array-add", "vmad-array-move", "vmad-array-remove",
         "vmad-array-set", "vmad-move-property", "vmad-move-script", "vmad-remove-alias",
         "vmad-remove-fragment", "vmad-remove-property", "vmad-remove-script", "vmad-set-fragment-file",
-        "vmad-set-property", "vmad-set-script",
+        "vmad-set-property", "vmad-set-script", "restore",
     };
     return names;
 }
@@ -652,6 +652,9 @@ struct Editor::Impl {
                  std::string after = {}) {
         res.changes.push_back({form, what, field, std::move(before), std::move(after)});
     }
+
+    // A change made beyond what was asked, with the reason (the journal tags it as a ripple).
+    void Rippled(const std::string& form, const std::string& field, std::string why) { res.ripples.push_back({form, field, std::move(why)}); }
 
     // --- facts -------------------------------------------------------------
 
@@ -10200,6 +10203,7 @@ struct Editor::Impl {
 #include "edit/ops_navops.inc"
 #include "edit/ops_masters.inc"
 #include "edit/ops_navprims.inc"
+#include "edit/ops_restore.inc"
 
     bool Dispatch(const Value& op) {
         if (op.kind() != Value::Kind::Map) return Fail("bad_op", "an op is a JSON object");
@@ -10280,6 +10284,7 @@ struct Editor::Impl {
         if (name == "change-formid") return OpChangeFormId(op);
         if (name == "remove-override") return OpRemoveOverride(op);
         if (name == "upgrade-le") return OpUpgradeLe(op);
+        if (name == "restore") return OpRestore(op);
         if (name == "refresh-header") return OpRefreshHeader(op);
         if (name == "regenerate") return OpRegenerate(op);
         if (name == "add-condition") return OpAddCondition(op);
@@ -10651,6 +10656,8 @@ void Editor::RecordRenumbering(const MapApplied& m) {
 
 OpResult Editor::Apply(const Value& op) {
     NodePtr before = doc_->rootPtr();
+    const std::vector<std::string> mastersBefore = masters_;
+    const bool localizedBefore = localized_;
     StringsState stringsBefore = strings_;
     SessionFacts factsBefore = facts_;
     const auto inheritedBefore = countsInherited_;
@@ -10674,12 +10681,30 @@ OpResult Editor::Apply(const Value& op) {
         countsForced_ = forcedBefore;
         LoadHeaderFacts();
         impl.res.changes.clear();
+        impl.res.ripples.clear();
         return impl.res;
     }
     if (impl.res.mapApplied) RecordRenumbering(*impl.res.mapApplied);
     if (doc_->rootPtr() != before || !impl.writable_.empty()) {
         undo_.push_back({before, stringsBefore, factsBefore});
         redo_.clear();
+        // The journal's record of the op: the trees before and after it, and what the op itself reported.
+        JournalCapture jc;
+        jc.op = op;
+        jc.before = before;
+        jc.after = doc_->rootPtr();
+        jc.mastersBefore = mastersBefore;
+        jc.mastersAfter = masters_;
+        jc.stringsBefore = stringsBefore;
+        jc.stringsAfter = strings_;
+        jc.localizedBefore = localizedBefore;
+        jc.localizedAfter = localized_;
+        jc.changes = impl.res.changes;
+        jc.ripples = impl.res.ripples;
+        jc.newForm = impl.res.newForm;
+        jc.warnings = impl.res.warnings;
+        journal_.push_back(std::move(jc));
+        redoJournal_.clear();
     }
     return impl.res;
 }
@@ -10725,6 +10750,11 @@ bool Editor::Undo() {
     strings_ = undo_.back().strings;
     facts_ = undo_.back().facts;
     undo_.pop_back();
+    if (!journal_.empty()) {
+        redoJournal_.push_back(std::move(journal_.back()));
+        journal_.pop_back();
+        if (journalBase_ > journal_.size()) journalBase_ = journal_.size();
+    }
     LoadHeaderFacts();
     return true;
 }
@@ -10736,8 +10766,18 @@ bool Editor::Redo() {
     strings_ = redo_.back().strings;
     facts_ = redo_.back().facts;
     redo_.pop_back();
+    if (!redoJournal_.empty()) {
+        journal_.push_back(std::move(redoJournal_.back()));
+        redoJournal_.pop_back();
+    }
     LoadHeaderFacts();
     return true;
+}
+
+std::vector<const JournalCapture*> Editor::JournalPending() const {
+    std::vector<const JournalCapture*> out;
+    for (size_t i = journalBase_; i < journal_.size(); ++i) out.push_back(&journal_[i]);
+    return out;
 }
 
 bool Editor::Dirty() const {
@@ -12265,6 +12305,11 @@ const char* OpHelp() {
       the VMAD's). Script and property ops take "alias" to work on its scripts.
   {"op":"set-form-version","form":F,"version":43}
       The record header's form version only, for tests; the body is not converted.
+  {"op":"restore","actions":[{"do":"replace-record","id":"0A001234","hex":".."},{"do":"remove-node","parent":["0:57454150"],"key":"r:0A001234"},
+                             {"do":"insert-node","parent":["0:57454150"],"at":0,"hex":".."}]}
+      What `skqeedit log --rollback-plan` writes, one op for each journaled op: records (and groups) put back as the
+      journal kept their bytes, what the op added taken out, what it removed inserted again. Nothing follows (no
+      count, no header), and no edit rule is checked: it restores a state that was whole once. Not for writing by hand.
   {"op":"set-header","author":"..","description":"..","version":1.71,"esm":true,"esl":true,"nextObjectId":"0x000900"}
       esm/esl: true sets the flag, false clears it. esl:true is refused while an
       object ID is past 0xFFF (compact first), or below 0x800 with HEDR 1.70

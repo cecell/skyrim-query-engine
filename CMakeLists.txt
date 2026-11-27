@@ -388,6 +388,8 @@ if(SKQE_EDIT)
         src/edit/validation.cpp
         src/edit/persistence.cpp
         src/edit/ops.cpp
+        src/edit/journal.cpp
+        src/edit/journal_log.cpp
         src/edit/field_model.cpp
         src/edit/vmad.cpp
         src/edit/seq.cpp
@@ -406,6 +408,7 @@ if(SKQE_EDIT)
         src/nif/nif_lib.cpp
         src/nif/nif_source.cpp)
     target_link_libraries(skqe_edit PUBLIC skqe PRIVATE skqe_zlib bsa::reader)
+    target_compile_options(skqe_edit PRIVATE /bigobj)  # ops.cpp is one translation unit with every op
     if(SKQE_NIF_ON)
         # nif_ffi.lib and the system libraries a Rust static library needs.
         target_include_directories(skqe_edit PRIVATE ${SKQE_NIF_FFI_CRATE}/include)
@@ -416,7 +419,7 @@ if(SKQE_EDIT)
     add_executable(skqeedit tools/skqeedit.cpp tools/edit_menu.cpp)
     target_link_libraries(skqeedit PRIVATE skqe_edit skqe_console)
     skqe_use_allocator(skqeedit)
-    target_compile_definitions(skqeedit PRIVATE SKQE_VERSION="${PROJECT_VERSION}")
+    target_compile_definitions(skqeedit PRIVATE SKQE_VERSION="${PROJECT_VERSION}" SKQE_GIT_COMMIT="${SKQE_GIT_COMMIT}")
     add_dependencies(skqeedit skqe_patterns)
     # skqeedit.exe also reads these next to itself.
     foreach(f field_order.csv catalog_open.csv validation_rules.csv persistence_reasons.csv)

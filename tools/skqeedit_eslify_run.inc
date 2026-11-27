@@ -330,6 +330,7 @@ int CmdEslifyRun(const std::vector<std::wstring>& args) {
 
     std::error_code ec;
     const fs::path outDir = fs::absolute(fs::path(out), ec);
+    std::vector<skqe::edit::JournalGroup> journalGroups;  // the saves into the staging folder, journaled once the files are in the out folder
 
     // ---- the plan, when one is given: read before anything is made ------------------------------------------------
     fs::path planDir, planFile, givenPlanDir;
@@ -750,6 +751,8 @@ int CmdEslifyRun(const std::vector<std::wstring>& args) {
             o.data = data;
             o.overwrite = true;
             o.noMapDoc = true;
+            o.how = "eslify run";
+            o.journalDefer = &journalGroups;
             RunResult r;
             RunOne(from->second, {op}, o, &r);
             if (!r.ok) {
@@ -889,6 +892,7 @@ int CmdEslifyRun(const std::vector<std::wstring>& args) {
     job.extra.Set("injection_report", injection);
     job.extra.Set("critical_missing_references", critical);
     if (const int rc = CommitStaged(job)) return finish(rc);
+    FlushDeferredJournal(&journalGroups, outDir);
     const size_t replacedCount = job.replacedCount, unchangedCount = job.unchangedCount;
 
     // ---- the manifest, final; the plan this run was given is marked as used -------------------------------------------------------------
