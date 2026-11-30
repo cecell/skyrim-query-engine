@@ -685,14 +685,14 @@
     // into the plugin first), with the geometry given (the grid and, unless given, the cover list built), version 12, the key crc every
     // Bethesda navmesh holds, the parent world and grid position, or the parent cell, as the header of a navmesh of that cell holds
     // them. The object ID, the header counts and the record's place are add-record's. With navi, the navmesh's info entry goes into the plugin's NAVI
-    // (when the plugin has none, an override of the NAVI the last of its masters that has one holds, cut to its NVER, its path list and this entry: no master is added for
+    // (when the plugin has none, an override of the NAVI that wins among its masters, through their own, holds, cut to its NVER, its path list and this entry: no master is added for
     // it that nothing in the written NAVI points at). grid empty: an empty grid and cover list, as a navmesh the Creation Kit has not saved looks.
 
-    // The NAVI record of this plugin, or (when it has none) an override of the NAVI the last of its masters that has one holds, cut to its NVER and path list (NVPP): the entries
+    // The NAVI record of this plugin, or (when it has none) an override of the NAVI that wins among its masters (through their own; as finalize-navmesh takes it) holds, cut to its NVER and path list (NVPP): the entries
     // (NVMI, NVSI) of that master's NAVI are not this plugin's, its NVPP is kept as finalize-navmesh keeps it (copied, not recomputed). No master is added
     // for the copy except what the record itself needs (its own FormID's file, the forms its NVPP names): the masters the copy brought in only because of
     // the entries it carried are taken out again.
-    // fromFile: take it from that plugin of the load order instead of the last master that has one (the plugin has no master with a NAVI yet).
+    // fromFile: take it from that plugin of the load order instead of the winner among its masters (the plugin has no master with a NAVI yet).
     bool NpEnsureNavi(Path* np, const std::string* fromFile = nullptr) {
         if (NpFindNavi(np)) return true;
         if (e.dataDir_.empty() || e.loadOrderPath_.empty()) return Fail("needs_data", doc.name() + " has no NAVI record: copy one from the load order (give --data and --load-order), or add the entry another way");
@@ -703,11 +703,11 @@
             last = lo.Find(*fromFile);
             if (last && !last->scan->hasNavi) last = nullptr;
         } else {
+            // The NAVI that wins among the plugin's masters through their own (as finalize-navmesh and repair-nvpp take it): the last one in load order.
+            const std::set<std::string> present = FinMasterClosure();
             for (const NopFile& f : lo.files) {
                 if (!f.scan->hasNavi) continue;
-                bool isMaster = false;
-                for (const std::string& m : e.masters_) isMaster = isMaster || Lower(m) == Lower(f.name);
-                if (isMaster) last = &f;
+                if (present.count(navfin::LowerKey(f.name))) last = &f;
             }
         }
         if (!last) return Fail("not_found", doc.name() + " has no NAVI record, and none of its masters has one to take it from (a master is not added just for that)");

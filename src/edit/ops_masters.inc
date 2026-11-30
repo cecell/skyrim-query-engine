@@ -442,7 +442,7 @@
         if (list.paths.empty() && list.markers.empty()) return true;
         const std::wstring dir = DataDir(op);
         if (dir.empty())
-            return Fail("needs_data", doc.name() + " has a road path list (NVPP), and which masters it still needs for it depends on what those masters hold: give --data (and --load-order), or \"winners\":false to judge by FormIDs only");
+            return Fail("needs_data", doc.name() + " has a road path list (NVPP) of its own, and whether a route in it needs a master that nothing points at depends on the navmeshes that master holds, so the master's file has to be read: give --data (and --load-order), or \"winners\":false to judge by FormIDs only (the route is then not looked at)");
         const std::vector<std::string> masters = self->mastersUtf8();
         auto unjudgeAll = [&](const std::string& m) {
             for (size_t i : removable) (*unjudged)[i] = m;
@@ -513,11 +513,35 @@
             }
         }
         {
-            // What the list does not place goes after the placed plugins, in master order.
+            // A plugin the list does not place (not active, or not listed) goes where the masters put it: before the first plugin that has it as a master (the plugin's own master
+            // list decides, as finalize's closure does), never after every listed plugin. Dependents first, so a dependent that is not placed either is already in `order`.
             std::set<std::string> have;
             for (const std::string& n : order) have.insert(Lower(n));
-            for (const std::string& n : dfs)
-                if (have.insert(Lower(n)).second) order.push_back(n);
+            for (size_t k = dfs.size(); k-- > 0;) {
+                if (have.count(Lower(dfs[k]))) continue;
+                // Where the plugin's own master list puts it: before a later master of the plugin; and before any plugin that has it as a master.
+                auto listPos = [&](const std::string& n) {
+                    for (size_t i = 0; i < masters.size(); ++i)
+                        if (Lower(masters[i]) == Lower(n)) return static_cast<int>(i);
+                    return -1;
+                };
+                const int mine = listPos(dfs[k]);
+                size_t at = order.size();
+                for (size_t j = 0; j < order.size() && at == order.size(); ++j) {
+                    if (mine >= 0 && listPos(order[j]) > mine) {
+                        at = j;
+                        break;
+                    }
+                    if (const Plugin* p = openPlugin(order[j]))
+                        for (const std::string& mm : p->mastersUtf8())
+                            if (Lower(mm) == Lower(dfs[k])) {
+                                at = j;
+                                break;
+                            }
+                }
+                order.insert(order.begin() + static_cast<std::ptrdiff_t>(at), dfs[k]);
+                have.insert(Lower(dfs[k]));
+            }
         }
         // The plugins present when the masters `idx` are the plugin's masters: those masters and theirs.
         auto closure = [&](const std::set<size_t>& idx) {
@@ -566,11 +590,20 @@
         };
         if (worse(stay, nullptr) == 0) return true;
         // Put back what is missing: start from all of the masters (nothing worse), then let go of every master the view does without.
+        // The judgement is not monotone (a master that overrides a step's navmesh can add problems as well as remove them), so one pass is not enough: repeat until no master
+        // can be let go, so that each master left was needed against the set it is left with, and its reason below is never empty.
         std::set<size_t> cur = all;
-        for (size_t i : removable) {
-            std::set<size_t> without = cur;
-            without.erase(i);
-            if (worse(without, nullptr) == 0) cur = without;
+        for (bool again = true; again;) {
+            again = false;
+            for (size_t i : removable) {
+                if (!cur.count(i)) continue;
+                std::set<size_t> without = cur;
+                without.erase(i);
+                if (worse(without, nullptr) == 0) {
+                    cur = without;
+                    again = true;
+                }
+            }
         }
         for (size_t i : removable) {
             if (!cur.count(i)) continue;

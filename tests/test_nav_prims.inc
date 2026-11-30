@@ -584,6 +584,39 @@ void TestPrimsAddNavmesh() {
         if (!fr.ok) printf("  %s: %s\n", fr.code.c_str(), fr.message.c_str());
         CHECK(BytesOf(f.Out(), 0x00012FB4, "NVPP") == nvpp);
     }
+    // navi takes the NAVI that wins among the plugin's masters through their own (as finalize-navmesh does), not only among its direct masters: Out.esp has Skyrim.esm and X.esp
+    // as masters, X.esp has Y.esp (which holds a NAVI with its own path list) as a master, and Y.esp loads after Skyrim.esm.
+    {
+        Sky sky(L"skqeedit_prims2e");
+        Mesh c = CMesh();
+        Mesh inner;
+        inner.world = 0, inner.cell = 0x00000300;
+        inner.verts = {{0, 0, 0}, {1000, 0, 0}, {0, 1000, 0}};
+        inner.tris = {{{0, 1, 2}, {kNone, kNone, kNone}, 0}};
+        Regrid(inner);
+        sky.Master({{0x100, 0, 0, {{0x800, c}}, {}, {}}}, {Nvmi({0x800}, c)}, IntCell(0x300, {{0x801, inner}}, {}));
+        Bytes nvpp;
+        U32(&nvpp, 1);
+        U32(&nvpp, 2), U32(&nvpp, 0x800), U32(&nvpp, 0x00000801);
+        U32(&nvpp, 0);
+        WriteStub(sky.dir / L"Y.esp", 0, {"Skyrim.esm"}, Group(Label("NAVI"), 0, Rec("NAVI", 0, 0x00012FB4, Join({Sub("NVER", Bytes{12, 0, 0, 0}), Sub("NVPP", nvpp)}))));
+        WriteStub(sky.dir / L"X.esp", 0, {"Skyrim.esm", "Y.esp"});
+        {
+            std::ofstream pl(sky.dir / L"plugins.txt");
+            pl << "*Y.esp" << std::endl << "*X.esp" << std::endl << "*Out.esp" << std::endl;
+        }
+        Bytes in = PluginWith(0, 0x900, Bytes{}, {"Skyrim.esm", "X.esp"});
+        Fixture f(in, "Out.esp");
+        f.ed->SetDataFolder(sky.dir.wstring());
+        f.ed->SetLoadOrderPath((sky.dir / L"plugins.txt").wstring());
+        OpResult r = f.ed->Apply(Op(R"({"op":"add-navmesh","cell":"Skyrim.esm:000300","vertices":[[10,10,0],[900,10,0],[10,900,0]],"triangles":[{"v":[0,1,2]}],"objectId":"0x820","navi":true})"));
+        CHECK(r.ok);
+        if (!r.ok) {
+            printf("  %s: %s\n", r.code.c_str(), r.message.c_str());
+            return;
+        }
+        CHECK(BytesOf(f.Out(), 0x00012FB4, "NVPP") == nvpp);
+    }
     // grid empty: divisor 12, the cell's bounds, an empty cover list (what nvnm_tools.blank writes).
     {
         Sky sky(L"skqeedit_prims2c");

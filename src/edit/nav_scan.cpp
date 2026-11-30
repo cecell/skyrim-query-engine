@@ -830,6 +830,8 @@ std::set<size_t> NavWorld::PathScope(size_t idx, std::string* missing) const {
 }
 
 std::string NavWorld::PathsNotJudged(size_t idx) const {
+    // Only a member the rules could apply to: it has a NAVI or holds a navmesh.
+    if (!members_[idx]->scan->hasNavi && members_[idx]->scan->navs.empty()) return std::string();
     std::string missing;
     PathScope(idx, &missing);
     return missing.empty() ? std::string() : missing + " is not in the list before " + members_[idx]->name;

@@ -1085,12 +1085,50 @@ void TestNvppMasterKeptForRoute() {
         CHECK(MastersOf(bad.Out()) == std::vector<std::string>({"Skyrim.esm"}));
         CHECK(PathFindings(w, bad.Out(), "PatchBad.esp", {"Skyrim.esm"}) > 0);
     }
+    // Without --data the refusal says why: the plugin has a path list of its own, the master's file has to be read, and winners:false judges by FormIDs only.
+    {
+        Fixture g(run.Out(), "Patch.esp");
+        const OpResult nd = g.ed->Apply(Op(R"({"op":"clean-masters"})"));
+        CHECK(!nd.ok && nd.code == "needs_data");
+        CHECK(nd.message.find("path list") != std::string::npos && nd.message.find("winners") != std::string::npos && nd.message.find("--data") != std::string::npos &&
+              nd.message.find("route") != std::string::npos);
+    }
     // The navmesh ops' master step judges by the plugin's masters alone (winners_among_masters): the route master stays there too.
     navops_tests::NopRun step(w, R"({"op":"repair-nvpp"})", OnMasters({"Skyrim.esm", "M.esp"}));
     CHECK(step.r.ok);
     const OpResult cs = step.f->ed->Apply(Op(R"({"op":"clean-masters","report":true,"winners_among_masters":true})"));
     CHECK(cs.ok);
     CHECK(MastersOf(step.Out()) == std::vector<std::string>({"Skyrim.esm", "M.esp"}));
+}
+
+// A master the load order does not list (not active) is ordered where the plugin's master list puts it, not after every listed plugin: M.esp (not in plugins.txt) comes before Q.esp in the
+// patch's masters, so Q.esp's bare copy of D wins in the view, the route A - D - C is invalid with every master as it is without them, and M.esp is not kept for it.
+void TestNvppMasterRouteUnlistedMaster() {
+    navops_tests::NopsWorld w(L"skqeedit_nvpp_master_unlisted");
+    Road road(2, 2);
+    road.bare.insert({1, 0});
+    road.bare.insert({0, 1});
+    road.markers = {{0x800, 0}, {0x803, 1}};
+    road.paths = {{0x800}, {0x800, 0x802, 0x803}, {0x803, 0x802, 0x800}, {0x803}};
+    road.Write(w);
+    const std::set<std::pair<int, int>> cells = {{0, 0}, {0, 1}, {1, 1}, {1, 0}};
+    Mesh a = RoadMesh(0, 0, cells, 2, 2), c = RoadMesh(1, 1, cells, 2, 2), d = RoadMesh(0, 1, cells, 2, 2), bare = RoadMesh(0, 1, cells, 2, 2);
+    bare.links.clear();
+    for (auto& t : bare.tris) t.word = 0, t.n[0] = t.n[1] = kNone16;
+    bare.tris[0].n[2] = 1, bare.tris[1].n[0] = 0, bare.tris[1].n[1] = bare.tris[1].n[2] = kNone16;
+    CellDef ca{0x100, 0, 0, {{0x800, a}}, {}, {}}, cd{0x102, 0, 1, {{0x802, d}}, {}, {}}, cc{0x103, 1, 1, {{0x803, c}}, {}, {}};
+    CellDef qd{0x102, 0, 1, {{0x802, bare}}, {}, {}};
+    WriteStub(w.dir / L"M.esp", 0, {"Skyrim.esm"}, Wrld({ca, cd, cc}));
+    WriteStub(w.dir / L"Q.esp", 0, {"Skyrim.esm"}, Wrld({qd}));
+    w.LoadOrder({"Q.esp"});  // M.esp is not listed
+    const Bytes navi = Group(Label("NAVI"), 0, Rec("NAVI", 0, 0x00012FB4, Join({Sub("NVER", Bytes{12, 0, 0, 0}), Sub("NVPP", road.NvppBytes())})));
+    navops_tests::NopRun run(w, R"({"op":"clean-masters","report":true})", PluginWith(0, 0x800, navi, {"Skyrim.esm", "M.esp", "Q.esp"}));
+    CHECK(run.r.ok);
+    if (!run.r.ok) {
+        printf("  %s: %s\n", run.r.code.c_str(), run.r.message.c_str());
+        return;
+    }
+    CHECK(MastersOf(run.Out()) == std::vector<std::string>({"Skyrim.esm"}));
 }
 
 // The master a route was built on is present anyway when it is a master of a master the plugin keeps (Y1's two masters): then it goes. N.esp (named in keep) has M.esp as its master.
@@ -1375,6 +1413,10 @@ void TestNvppWorldOwnNavi() {
         std::vector<navscan::NavCache::Loaded*> alone{c2.Get("Early.esp", &why2)};
         navscan::NavWorld w2(c2, alone);
         CHECK(w2.PathsNotJudged(0).find("Skyrim.esm") != std::string::npos);
+        // A member with no NAVI and no navmesh has nothing these rules could judge: nothing is said for it although its master is missing.
+        std::vector<navscan::NavCache::Loaded*> plainAlone{c2.Get("Plain.esp", &why2)};
+        navscan::NavWorld w3(c2, plainAlone);
+        CHECK(w3.PathsNotJudged(0).empty());
     }
     // The same answers for a member alone with its masters (what check judges).
     CHECK(count({"Skyrim.esm", "Early.esp"}, 1, "C-NAVM-053") == 1);
@@ -1608,6 +1650,7 @@ void RunNavNvppTests() {
     TestNvppRepairMasterRoute();
     TestNvppMasterKeptForRoute();
     TestNvppMasterRouteTransitive();
+    TestNvppMasterRouteUnlistedMaster();
     TestNvppCopiedListNoRouteMaster();
     TestNvppLaterListNotConsulted();
     TestNvppWorldOwnNavi();

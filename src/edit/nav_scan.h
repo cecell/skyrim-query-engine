@@ -124,7 +124,7 @@ public:
 
     // Every finding for the records members()[idx] holds.
     void CheckMember(size_t idx, const Options& opt, std::vector<Finding>* out);
-    // Empty when the road path rules (C-NAVM-050 to 054) are judged for members()[idx]; else why not: a master of it (or of its masters) is not a member before it, so the view
+    // Empty when the road path rules (C-NAVM-050 to 054) are judged for members()[idx] (or have nothing to judge there: no NAVI and no navmesh); else why not: a master of it (or of its masters) is not a member before it, so the view
     // its path list is judged in would be smaller than the one the game has (check turns the rules off the same way).
     std::string PathsNotJudged(size_t idx) const;
 
