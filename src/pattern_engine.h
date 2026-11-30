@@ -181,11 +181,15 @@ bool EncodeSubrecord(const Pattern& pattern, const Value& value, const DecodeCon
 // for exact bytes. False with *err when the value does not fit. A FormID is the
 // stored number: resolving Owner.esm:XXXXXX is the caller's.
 // Text keeps the encoding the old text shows (Windows-1252 where every
-// character has a place there, else UTF-8); with utf8Text every text leaf (lstring, zstring, str8/16/32) is UTF-8
-// (what the editor writes: the game reads text as UTF-8), except that text the field already holds and that reads as
-// the input keeps its stored bytes.
+// character has a place there, else UTF-8). With utf8Text (the editing ops), as the Creation Kit's editors split it:
+// translatable text (an lstring leaf) and counted strings (a VMAD String value) are UTF-8; every other text (a zstring:
+// file paths, identifiers, condition strings, the header's author) is Windows-1252, refused when a character has no code
+// there; input that is no UTF-8, or holds a NUL, is refused. Text the field already holds and that reads as the input
+// keeps its stored bytes.
 bool EncodeLeaf(const Pattern& leaf, const Value& input, const uint8_t* cur, size_t curSize, bool localized,
                 std::vector<uint8_t>* out, std::string* err, bool utf8Text = false);
+// UTF-8 text as Windows-1252 (every character must have a code there: no best fit, no '?'); false with *why otherwise.
+bool TextTo1252(const std::string& utf8, std::string* out, std::string* why);
 bool LeafIsFormId(const Pattern& leaf);
 bool LeafIsByteRun(const Pattern& leaf);
 // The input names one of an enum leaf's "aliases" (an earlier name it still takes), not one of its names.

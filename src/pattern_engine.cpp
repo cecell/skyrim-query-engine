@@ -1617,22 +1617,29 @@ std::string TextToFile(const std::string& utf8, const uint8_t* old, size_t oldSi
     return out;
 }
 
-// The bytes of new text, UTF-8 (what the editor writes and the game reads), except that text the field already holds
-// keeps its stored bytes: when `cur` (a length prefix of `prefix` bytes, the text, a NUL when `nul`) reads as `utf8`
-// (stored as Windows-1252 or UTF-8), those bytes are returned, so setting a field to what it shows changes nothing.
-std::string StoredOrUtf8(const std::string& utf8, const uint8_t* cur, size_t curSize, size_t prefix, bool nul) {
-    if (!cur || curSize < prefix) return utf8;
+// The stored text of a field (a length prefix of `prefix` bytes, the text, a NUL when `nul`) when it reads as `utf8`
+// (stored as Windows-1252 or UTF-8): setting a field to what it shows keeps its bytes.
+bool StoredReads(const std::string& utf8, const uint8_t* cur, size_t curSize, size_t prefix, bool nul, std::string* kept) {
+    if (!cur || curSize < prefix) return false;
     size_t len = curSize - prefix;
     if (nul && len > 0 && cur[curSize - 1] == 0) --len;
     const uint8_t* text = cur + prefix;
-    if (std::find(text, text + len, uint8_t{0}) != text + len) return utf8;
+    if (std::find(text, text + len, uint8_t{0}) != text + len) return false;
     if (prefix) {
         size_t declared = 0;
         for (size_t k = 0; k < prefix; ++k) declared |= static_cast<size_t>(cur[k]) << (8 * k);
-        if (declared != len) return utf8;
+        if (declared != len) return false;
     }
-    if (TextToUtf8(text, len) == utf8) return std::string(reinterpret_cast<const char*>(text), len);
-    return utf8;
+    if (TextToUtf8(text, len) != utf8) return false;
+    kept->assign(reinterpret_cast<const char*>(text), len);
+    return true;
+}
+
+// Input text that is no UTF-8 (an ops file saved in an ANSI code page) or holds a NUL is refused, never written as it is.
+bool CheckInputText(const std::string& in, std::string* err) {
+    if (in.find('\0') != std::string::npos) return Fail(err, "text holds a NUL character, which would end it there");
+    if (!IsValidUtf8(reinterpret_cast<const uint8_t*>(in.data()), in.size())) return Fail(err, "not UTF-8 text (save the ops file as UTF-8)");
+    return true;
 }
 
 bool FromHex(const std::string& s, std::vector<uint8_t>* out) {
@@ -1649,6 +1656,33 @@ bool FromHex(const std::string& s, std::vector<uint8_t>* out) {
 }
 
 }  // namespace
+
+bool TextTo1252(const std::string& utf8, std::string* out, std::string* why) {
+    out->clear();
+    for (size_t i = 0; i < utf8.size();) {
+        unsigned char c = static_cast<unsigned char>(utf8[i]);
+        size_t n = c < 0x80 ? 1 : c >> 5 == 6 ? 2 : c >> 4 == 14 ? 3 : c >> 3 == 30 ? 4 : 0;
+        if (!n || i + n > utf8.size()) return Fail(why, "not UTF-8 text (save the ops file as UTF-8)");
+        uint32_t cp = n == 1 ? c : n == 2 ? c & 0x1Fu : n == 3 ? c & 0x0Fu : c & 0x07u;
+        for (size_t k = 1; k < n; ++k) cp = (cp << 6) | (static_cast<unsigned char>(utf8[i + k]) & 0x3Fu);
+        i += n;
+        if (cp < 0x80 || (cp >= 0xA0 && cp <= 0xFF)) {
+            out->push_back(static_cast<char>(cp));
+            continue;
+        }
+        size_t slot = 32;
+        for (size_t k = 0; k < 32; ++k)
+            if (kCp1252High[k] == cp && cp != 0x81 && cp != 0x8D && cp != 0x8F && cp != 0x90 && cp != 0x9D) slot = k;
+        if (slot == 32) {
+            char hex[16];
+            snprintf(hex, sizeof(hex), "U+%04X", cp);
+            return Fail(why, std::string("a character (") + hex + ") has no Windows-1252 code: this text is read in the system code page, not as UTF-8");
+        }
+        out->push_back(static_cast<char>(0x80 + slot));
+    }
+    if (out->find('\0') != std::string::npos) return Fail(why, "text holds a NUL character, which would end it there");
+    return true;
+}
 
 bool EncodeLeaf(const Pattern& p, const Value& in, const uint8_t* cur, size_t curSize, bool localized,
                 std::vector<uint8_t>* out, std::string* err, bool utf8Text) {
@@ -1773,7 +1807,18 @@ bool EncodeLeaf(const Pattern& p, const Value& in, const uint8_t* cur, size_t cu
     auto needNumber = [&]() { return ToDouble(in, &d) || Fail(err, "expected a number"); };
     auto putText = [&](bool zero) {
         if (!in.IsString()) return Fail(err, "expected text");
-        std::string t = utf8Text ? StoredOrUtf8(in.AsString(), cur, curSize, 0, zero) : TextToFile(in.AsString(), cur, curSize);
+        std::string t;
+        if (!utf8Text) {
+            t = TextToFile(in.AsString(), cur, curSize);
+        } else if (!CheckInputText(in.AsString(), err)) {
+            return false;
+        } else if (StoredReads(in.AsString(), cur, curSize, 0, zero, &t)) {
+            // the text it already shows: its bytes stay
+        } else if (p.prim == Prim::Lstring) {
+            t = in.AsString();  // translatable text: UTF-8
+        } else if (!TextTo1252(in.AsString(), &t, err)) {
+            return false;  // a path, an identifier or another zstring: Windows-1252, as xEdit writes it
+        }
         out->insert(out->end(), t.begin(), t.end());
         if (zero) out->push_back(0);
         return true;
@@ -1916,8 +1961,14 @@ bool EncodeLeaf(const Pattern& p, const Value& in, const uint8_t* cur, size_t cu
         case Prim::Str32: {
             if (!in.IsString()) return Fail(err, "expected text");
             int width = p.prim == Prim::Str8 ? 1 : p.prim == Prim::Str16 ? 2 : 4;
-            std::string t = utf8Text ? StoredOrUtf8(in.AsString(), cur, curSize, static_cast<size_t>(width), false)
-                                     : TextToFile(in.AsString(), cur, curSize);
+            std::string t;
+            if (!utf8Text) {
+                t = TextToFile(in.AsString(), cur, curSize);
+            } else if (!CheckInputText(in.AsString(), err)) {
+                return false;
+            } else if (!StoredReads(in.AsString(), cur, curSize, static_cast<size_t>(width), false, &t)) {
+                t = in.AsString();  // a counted string is a VMAD String value: UTF-8
+            }
             if (width < 4 && t.size() >= (size_t{1} << (width * 8))) return Fail(err, "text too long for its length prefix");
             PutLE(t.size(), width, out);
             out->insert(out->end(), t.begin(), t.end());

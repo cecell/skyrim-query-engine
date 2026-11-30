@@ -7472,8 +7472,16 @@ struct Editor::Impl {
                 if (const std::string* found = inlineFrom->FindOwn(id, cls)) text = *found;
                 else if (!MissingSourceText(*inlineFrom, where, std::max(StringsClassIndex(cls), 0), id)) return false;
             }
+            // The table's bytes as they are (a Windows-1252 entry too), then the NUL.
+            std::string hex = "raw:";
+            for (unsigned char ch : text) {
+                char two[3];
+                snprintf(two, sizeof(two), "%02X", ch);
+                hex += two;
+            }
+            hex += "00";
             std::string err;
-            if (!EncodeLeaf(*l->pattern, Value::Str(text), nullptr, 0, false, out, &err, true)) return Fail("bad_value", err);
+            if (!EncodeLeaf(*l->pattern, Value::Str(hex), nullptr, 0, false, out, &err, true)) return Fail("bad_value", err);
             return true;
         });
     }
@@ -8791,8 +8799,23 @@ struct Editor::Impl {
             std::string t = v->AsString();
             return EditTes4([&](OwnedBody& b) {
                 size_t i = FindSub(b, sig);
-                Bytes raw(t.begin(), t.end());
+                // The author and description are zstrings, not translatable text: Windows-1252, a character with no code
+                // there refused; the text the header already shows keeps its stored bytes.
+                std::string enc;
+                if (i != SIZE_MAX) {
+                    const std::string stored(reinterpret_cast<const char*>(b.subs[i].data), strnlen(reinterpret_cast<const char*>(b.subs[i].data), b.subs[i].size));
+                    if (!stored.empty() && TextToUtf8(reinterpret_cast<const uint8_t*>(stored.data()), stored.size()) == t) enc = stored;
+                }
+                if (enc.empty() && !t.empty()) {
+                    std::string why;
+                    if (!TextTo1252(t, &enc, &why)) return Fail("bad_value", std::string(key) + ": " + why);
+                }
+                Bytes raw(enc.begin(), enc.end());
                 raw.push_back(0);
+                if (i != SIZE_MAX && !t.empty() && b.subs[i].size == raw.size() && std::memcmp(b.subs[i].data, raw.data(), raw.size()) == 0) {
+                    Changed(self, "unchanged", sig);
+                    return true;
+                }
                 if (t.empty()) {
                     if (i != SIZE_MAX) b.subs.erase(b.subs.begin() + i);
                 } else if (i != SIZE_MAX) {
@@ -12095,8 +12118,12 @@ const char* OpHelp() {
       converted text is listed with its bytes before and after. A byte the
       code page leaves undefined refuses it (bad_text): nothing changes.
   New text is always written as UTF-8, in tables and inline, in every text
-  field (lstring, zstring, strings with a length prefix, file paths, CIS1 /
-  CIS2, VMAD names and String values); text not
+  field as xEdit splits it: translatable text (the catalog's lstring fields:
+  FULL, DESC, ...) and VMAD String values are UTF-8; every other text is
+  Windows-1252 (file paths MODL / ICON / TX0n, VMAD script, fragment file and
+  property names, CIS1 / CIS2, the header's author and description), and a
+  character with no Windows-1252 code is refused. Text that is not UTF-8
+  (an ops file saved as ANSI) or holds a NUL is refused (bad_value); text not
   touched keeps its bytes: asking for the text a field shows changes nothing,
   a copy keeps its source's bytes. A table that holds entries that are not
   UTF-8 gets a warning with their count (convert-text-utf8 converts them).

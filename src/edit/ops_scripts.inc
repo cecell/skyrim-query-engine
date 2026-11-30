@@ -69,7 +69,7 @@
     }
 
     // A script or property name: letters, digits and _ (a Papyrus identifier), unique in its list (case does not
-    // count, as in Papyrus). force accepts any UTF-8 text but never an empty one.
+    // count, as in Papyrus). force accepts any text with a Windows-1252 code but never an empty one.
     bool VmadName(const Value* v, const std::string& what, bool force, const std::vector<std::string>& others, std::string* out) {
         if (!v || !v->IsString()) return Fail("bad_op", what + ": a name (text)");
         const std::string& s = v->AsString();
@@ -80,10 +80,10 @@
             if (!force) return Fail("bad_value", what + ": " + s + " is not a Papyrus name (letters, digits, _); force to write it");
             Warn(what + ": " + s + " is not a Papyrus name (force)");
         }
-        if (!ToCondText(s, what, out)) return false;
+        if (!ToCp1252(s, what, out)) return false;
         if (out->size() > 0xFFFF) return Fail("bad_value", what + ": longer than 65,535 bytes");
         for (const auto& o : others) {
-            if (Lower(o) != Lower(*out)) continue;
+            if (Lower(TextToUtf8(reinterpret_cast<const uint8_t*>(o.data()), o.size())) != Lower(TextToUtf8(reinterpret_cast<const uint8_t*>(out->data()), out->size()))) continue;
             if (!force) return Fail("duplicate_name", what + ": " + s + " is already in this list; force to write a second one");
             Warn(what + ": a second " + s + " in this list (force)");
         }
@@ -261,7 +261,7 @@
             case vmad::kString: {
                 if (!v.IsString()) return Fail("bad_value", name + ": text");
                 std::string s;
-                if (!ToCondText(v.AsString(), name, &s)) return false;
+                if (!ToUtf8Text(v.AsString(), name, &s)) return false;
                 if (s.size() > 0xFFFF) return Fail("bad_value", name + ": longer than 65,535 bytes (its length prefix is 16 bits)");
                 *out = vmad::Str16(s);
                 return true;

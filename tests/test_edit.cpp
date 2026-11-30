@@ -5406,7 +5406,8 @@ void TestCheckFile() {
 
     // The sample plugin with its count made true has nothing to report; the master checks are skipped without a folder.
     r = CheckOf(TrueCount(SamplePlugin()));
-    CHECK(r.opened && r.findings.empty());
+// (the sample's REFR DATA holds 4 spare bytes: SUBRECORD_UNDECODABLE says so, nothing else)
+    CHECK(r.opened && r.findings.size() == 1 && r.findings[0].code == "SUBRECORD_UNDECODABLE");
     CHECK(r.skipped.size() == 1);
     // Its stated count (10) is not what it holds.
     r = CheckOf(SamplePlugin());
@@ -5773,7 +5774,7 @@ void TestCheckTopGroupLabel() {
     CHECK(CountCode(r, "TOP_GROUP_LABEL") == 0);
     // CELL, WRLD and DIAL top groups hold their records' children in sub-groups: only direct records count.
     r = CheckOf(TrueCount(SamplePlugin()));
-    CHECK(r.findings.empty());
+    CHECK(r.findings.size() == 1 && r.findings[0].code == "SUBRECORD_UNDECODABLE");
 }
 
 // Record flag 0x4000 is Partial Form on CELL, WRLD and DIAL only; on other types (a REFR here) it has no name.

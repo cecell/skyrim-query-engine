@@ -35,10 +35,10 @@ CountMismatch& Add(std::vector<CountMismatch>* out, const std::string& field, co
 
 uint64_t WidthMax(int width) { return width >= 8 ? ~uint64_t{0} : (uint64_t{1} << (8 * width)) - 1; }
 
-// The counts that size an array held in one subrecord (KSIZ, IDLC) or the leveled list (LLCT, why a list stops at 255);
-// the other lists are separate subrecords that the game can also find by their signature (a quest alias's items run
-// without COCT).
-bool CountWalks(const std::string& field) { return field == "KSIZ" || field == "LLCT" || field == "IDLC"; }
+// The one count the game cannot do without: a leveled list's entries are read by LLCT (which is why a list stops at 255).
+// Every other count here counts entries that are separate subrecords the game also finds by their signature, or an array
+// whose own length gives the count (KWDA, IDLA, XWCU, the IMAD key arrays): a warning.
+bool CountWalks(const std::string& field) { return field == "LLCT"; }
 
 std::string Num(uint64_t v) { return std::to_string(v); }
 
@@ -104,7 +104,7 @@ void ListCounts(const std::string& rt, const std::vector<SubView>& subs, std::ve
         const uint64_t v = LE(subs[h].data + c.offset, static_cast<size_t>(c.width));
         const uint64_t n = Occurrences(subs, c.list);
         const std::string field = std::string(c.holder) + "." + c.field;
-        if (v != n) Add(out, field, Num(v), Num(n), field + " is " + Num(v) + ", the record holds " + Num(n) + " " + c.list, false, field, n, WidthMax(c.width));
+        if (v != n) Add(out, field, Num(v), Num(n), field + " is " + Num(v) + ", the record holds " + Num(n) + " " + c.list, false, field, n, c.width == 2 ? 0x7FFF : WidthMax(c.width));  // MGEF's count is a signed 16-bit number
     }
 }
 
@@ -237,7 +237,7 @@ void ImadCounts(const std::string& rt, uint16_t formVersion, bool localized, con
         const uint64_t n = it == entries.end() ? 0 : it->second;
         if (static_cast<uint64_t>(stored) != n) {
             const std::string name = "DNAM." + leaf;
-            Add(out, name, Num(static_cast<uint64_t>(stored)), Num(n), name + " is " + Num(static_cast<uint64_t>(stored)) + ", the array " + (sig.size() == 4 && sig.compare(1, 3, "IAD") == 0 ? std::string("(IAD)") : sig) + " holds " + Num(n), true, name, n, 0xFFFFFFFFull);
+            Add(out, name, Num(static_cast<uint64_t>(stored)), Num(n), name + " is " + Num(static_cast<uint64_t>(stored)) + ", the array " + (sig.size() == 4 && sig.compare(1, 3, "IAD") == 0 ? std::string("(IAD)") : sig) + " holds " + Num(n), false, name, n, 0xFFFFFFFFull);
         }
     };
     for (size_t k = 0; k < sizeof(kImadPairs) / sizeof(kImadPairs[0]); ++k) {
@@ -255,21 +255,21 @@ void DerivedCounts(const std::string& rt, uint16_t formVersion, bool localized, 
     // DEST: its stage count, one DSTD per stage.
     if (size_t d = First(subs, "DEST"); d != SIZE_MAX && Occurrences(subs, "DEST") == 1 && subs[d].size >= 5) {
         const uint64_t v = subs[d].data[4], n = Occurrences(subs, "DSTD");
-        if (v != n) Add(out, "DEST.count", Num(v), Num(n), "DEST.count is " + Num(v) + ", the record holds " + Num(n) + " DSTD", true, "DEST.count", n, 0xFF);
+        if (v != n) Add(out, "DEST.count", Num(v), Num(n), "DEST.count is " + Num(v) + ", the record holds " + Num(n) + " DSTD", false, "DEST.count", n, 0xFF);
     }
     // A list without its holder: the game reads the list through the holder's count.
     if (First(subs, "DEST") == SIZE_MAX && Occurrences(subs, "DSTD"))
-        Add(out, "DEST.count", "none", Num(Occurrences(subs, "DSTD")), "DEST is missing, the record holds " + Num(Occurrences(subs, "DSTD")) + " DSTD", true);
+        Add(out, "DEST.count", "none", Num(Occurrences(subs, "DSTD")), "DEST is missing, the record holds " + Num(Occurrences(subs, "DSTD")) + " DSTD", false);
     if (First(subs, "XRMR") == SIZE_MAX && Occurrences(subs, "XLRM"))
-        Add(out, "XRMR.linked_rooms_count", "none", Num(Occurrences(subs, "XLRM")), "XRMR is missing, the record holds " + Num(Occurrences(subs, "XLRM")) + " XLRM", true);
+        Add(out, "XRMR.linked_rooms_count", "none", Num(Occurrences(subs, "XLRM")), "XRMR is missing, the record holds " + Num(Occurrences(subs, "XLRM")) + " XLRM", false);
     // The velocity count is XWCN, or XWCS in the older cells and references (Skyrim.esm's cells at form version 34).
     if (First(subs, "XWCN") == SIZE_MAX && First(subs, "XWCS") == SIZE_MAX && First(subs, "XWCU") != SIZE_MAX)
-        Add(out, "XWCN", "none", "list", "XWCN is missing, XWCU holds velocities", true);
+        Add(out, "XWCN", "none", "list", "XWCN is missing, XWCU holds velocities", false);
     // XRMR: the rooms linked, one XLRM each (bits 0-13 of its first 16 bits).
     if (size_t r = First(subs, "XRMR"); r != SIZE_MAX && Occurrences(subs, "XRMR") == 1 && subs[r].size >= 2) {
         const uint64_t v = LE(subs[r].data, 2) & 0x3FFF, n = Occurrences(subs, "XLRM");
-        if (v != n) Add(out, "XRMR.linked_rooms_count", Num(v), Num(n), "XRMR.linked_rooms_count is " + Num(v) + ", the record holds " + Num(n) + " XLRM", true,
-                                              "XRMR.linked_rooms_count", n, 0x3FFF);
+        if (v != n) Add(out, "XRMR.linked_rooms_count", Num(v), Num(n), "XRMR.linked_rooms_count is " + Num(v) + ", the record holds " + Num(n) + " XLRM", false,
+                                              cat.Find(rt, "XRMR") ? "XRMR.linked_rooms_count" : "", n, 0x3FFF);
     }
     // XWCN / XWCS: the water current's velocities, 16 bytes each in XWCU.
     for (const char* holder : {"XWCN", "XWCS"}) {
@@ -277,7 +277,7 @@ void DerivedCounts(const std::string& rt, uint16_t formVersion, bool localized, 
             const size_t u = First(subs, "XWCU");
             const uint64_t v = LE(subs[w].data, 4), n = u == SIZE_MAX ? 0 : subs[u].size / 16;
             const std::string h = holder;
-            if (v != n) Add(out, h, Num(v), Num(n), h + " is " + Num(v) + ", XWCU holds " + Num(n) + " velocities", true, h, n, 0xFFFFFFFFull);
+            if (v != n) Add(out, h, Num(v), Num(n), h + " is " + Num(v) + ", XWCU holds " + Num(n) + " velocities", false, h == "XWCN" ? "XWCN[0]" : h, n, 0xFFFFFFFFull);
         }
     }
     if (rt == "PACK") {
@@ -287,10 +287,10 @@ void DerivedCounts(const std::string& rt, uint16_t formVersion, bool localized, 
                 uint64_t n = 0;
                 for (size_t i = 0; i < xnam; ++i) n += Is(subs[i].sig, "ANAM");
                 const uint64_t v = LE(subs[pkcu].data, 4);
-                if (v != n) Add(out, "PKCU.data_input_count", Num(v), Num(n), "PKCU.data_input_count is " + Num(v) + ", the package holds " + Num(n) + " data inputs (ANAM before XNAM)", true,
+                if (v != n) Add(out, "PKCU.data_input_count", Num(v), Num(n), "PKCU.data_input_count is " + Num(v) + ", the package holds " + Num(n) + " data inputs (ANAM before XNAM)", false,
                                                   "PKCU.data_input_count", n, 0xFFFFFFFFull);
             }
-            if (!PackageTreeFollowsCounts(subs, xnam)) Add(out, "PRCB.branch_count", "tree", "tree", "the procedure tree does not follow the branch counts (PRCB.branch_count)", true);
+            if (!PackageTreeFollowsCounts(subs, xnam)) Add(out, "PRCB.branch_count", "tree", "tree", "the procedure tree does not follow the branch counts (PRCB.branch_count)", false);
         }
     }
     if (rt == "IMAD") ImadCounts(rt, formVersion, localized, subs, cat, out);

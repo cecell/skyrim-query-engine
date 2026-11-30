@@ -21,7 +21,7 @@ const char* TypeName(uint8_t type);  // "Object", "Int", "Int[]", ...; null for 
 bool TypeFromName(const std::string& name, uint8_t* type);
 
 struct Property {
-    std::string name;  // as stored (UTF-8 for new text; older plugins hold Windows-1252)
+    std::string name;  // as stored (Windows-1252: a name is no display text)
     uint8_t type = 0;
     bool hasStatus = false;
     uint8_t status = 1;

@@ -492,9 +492,9 @@ void TestNewPlugin() {
                 CHECK(sc.refused.empty() && sc.traceDiffers == 0 && sc.tableProblem.empty());
                 RoundTripResult rt = RoundTrip((temp / name).wstring(), RoundTripOptions{});
                 CHECK(rt.opened && rt.l0 && rt.l1 && rt.l2 && rt.hedrCountMatches);
-                // The Creation Kit's header: TES4 form version 44, HEDR first, INTV 1, the author as UTF-8.
+                // The Creation Kit's header: TES4 form version 44, HEDR first, INTV 1, the author in Windows-1252 (not translatable text).
                 CHECK(out.size() > 24 && out[20] == 44 && std::string(out.begin() + 24, out.begin() + 28) == "HEDR");
-                CHECK(Tes4Sub(out, "INTV") == U32Bytes(1) && Tes4Sub(out, "CNAM") == Bytes({'C', 'a', 'f', 0xC3, 0xA9, 0}));
+                CHECK(Tes4Sub(out, "INTV") == U32Bytes(1) && Tes4Sub(out, "CNAM") == Bytes({'C', 'a', 'f', 0xE9, 0}));
                 std::string err;
                 auto p = Plugin::FromMemory(out.data(), out.size(), nm, g_catalog, &err);
                 CHECK(p && p->info().nextObjectId == (esl && !version && masters ? 0x001u : 0x800u));
@@ -722,14 +722,21 @@ void TestAddSubEmptyText() {
     CHECK(r.ok && BytesOf(out, 0x00000802, "FULL") == Bytes(4, 0));
 }
 
-// ---- New text is UTF-8 in every text field, as the editor writes it ------------------------------------------------------
+// ---- Text encodings, as xEdit splits them: translatable text and VMAD String values are UTF-8, every other text is
+// Windows-1252 (xEdit: a string def that is not translatable is read and written in the general code page, 1252 by default;
+// only VMAD String values are UTF-8). A character with no Windows-1252 code is refused there; input that is no UTF-8, or
+// holds a NUL, is refused everywhere. -------------------------------------------------------------------------------------
 
-// The bytes EncodeLeaf (as the ops call it) gives a text leaf of `type` for `utf8`, the leaf holding `cur` now.
-Bytes TextLeafBytes(const char* type, const std::string& utf8, const Bytes& cur = {}) {
+// The bytes EncodeLeaf (as the ops call it) gives a text leaf of `type` for `utf8`, the leaf holding `cur` now; {0xEE x3}
+// when it is refused.
+Bytes TextLeafBytes(const char* type, const std::string& utf8, const Bytes& cur = {}, std::string* why = nullptr) {
     auto p = PatternOf((std::string("{\"t\":\"") + type + "\"}").c_str());
     Bytes enc;
     std::string err;
-    if (!EncodeLeaf(*p, Value::Str(utf8), cur.empty() ? nullptr : cur.data(), cur.size(), false, &enc, &err, true)) return {0xEE, 0xEE, 0xEE};
+    if (!EncodeLeaf(*p, Value::Str(utf8), cur.empty() ? nullptr : cur.data(), cur.size(), false, &enc, &err, true)) {
+        if (why) *why = err;
+        return {0xEE, 0xEE, 0xEE};
+    }
     return enc;
 }
 
@@ -752,34 +759,50 @@ Bytes MiscWithModl(const std::string& modl) {
 }
 
 void TestUtf8EveryTextField() {
-    // Every text type, every sample: UTF-8, whatever the field held (nothing, ASCII, Windows-1252 of another text).
+    // Translatable text (lstring): UTF-8, whatever the field held.
     struct Sample {
         const char* name;
         std::string text;
         Bytes utf8;
+        Bytes cp1252;  // empty: no Windows-1252 code
     };
     const std::vector<Sample> samples = {
-        {"e-acute", "caf\xC3\xA9", {'c', 'a', 'f', 0xC3, 0xA9}},
-        {"euro", "\xE2\x82\xAC" "5", {0xE2, 0x82, 0xAC, '5'}},  // 0x80 in Windows-1252
-        {"curly quote", "\xE2\x80\x99quote", {0xE2, 0x80, 0x99, 'q', 'u', 'o', 't', 'e'}},  // 0x92 in Windows-1252
-        {"cyrillic", "\xD0\x9F\xD1\x80\xD0\xB8\xD0\xB2\xD0\xB5\xD1\x82", {0xD0, 0x9F, 0xD1, 0x80, 0xD0, 0xB8, 0xD0, 0xB2, 0xD0, 0xB5, 0xD1, 0x82}},
-        {"cjk", "\xE6\x97\xA5\xE6\x9C\xAC", {0xE6, 0x97, 0xA5, 0xE6, 0x9C, 0xAC}},
-        {"ascii", "plain", {'p', 'l', 'a', 'i', 'n'}},
+        {"e-acute", "caf\xC3\xA9", {'c', 'a', 'f', 0xC3, 0xA9}, {'c', 'a', 'f', 0xE9}},
+        {"euro", "\xE2\x82\xAC" "5", {0xE2, 0x82, 0xAC, '5'}, {0x80, '5'}},  // 0x80 in Windows-1252
+        {"curly quote", "\xE2\x80\x99quote", {0xE2, 0x80, 0x99, 'q', 'u', 'o', 't', 'e'}, {0x92, 'q', 'u', 'o', 't', 'e'}},  // 0x92
+        {"cyrillic", "\xD0\x9F\xD1\x80\xD0\xB8", {0xD0, 0x9F, 0xD1, 0x80, 0xD0, 0xB8}, {}},
+        {"cjk", "\xE6\x97\xA5\xE6\x9C\xAC", {0xE6, 0x97, 0xA5, 0xE6, 0x9C, 0xAC}, {}},
+        {"ascii", "plain", {'p', 'l', 'a', 'i', 'n'}, {'p', 'l', 'a', 'i', 'n'}},
     };
     for (const Sample& s : samples) {
-        for (const char* type : {"zstring", "lstring"}) {
-            Bytes want = s.utf8;
-            want.push_back(0);
-            CHECK(TextLeafBytes(type, s.text) == want);
-            CHECK(TextLeafBytes(type, s.text, {'o', 'l', 'd', 0xE9, 0}) == want);  // old text in Windows-1252: still UTF-8
+        Bytes u = s.utf8;
+        u.push_back(0);
+        CHECK(TextLeafBytes("lstring", s.text) == u);
+        CHECK(TextLeafBytes("lstring", s.text, {'o', 'l', 'd', 0xE9, 0}) == u);
+        // Everything else (a zstring: a file path, an identifier, a condition string): Windows-1252, or refused.
+        std::string why;
+        Bytes z = TextLeafBytes("zstring", s.text, {}, &why);
+        if (s.cp1252.empty()) {
+            CHECK(z == Bytes({0xEE, 0xEE, 0xEE}) && why.find("Windows-1252") != std::string::npos);
+        } else {
+            Bytes w = s.cp1252;
+            w.push_back(0);
+            CHECK(z == w);
+            CHECK(TextLeafBytes("zstring", s.text, {'o', 'l', 'd', 0xC3, 0xA9, 0}) == w);  // old UTF-8 bytes: the new text is still Windows-1252
         }
+        // A counted string (a VMAD String value): UTF-8.
         for (const auto& [type, width] : {std::pair<const char*, int>{"str8", 1}, {"str16", 2}, {"str32", 4}}) {
-            if (std::string(type) == "str8" && s.utf8.size() > 255) continue;
             Bytes want;
             for (int k = 0; k < width; ++k) want.push_back(static_cast<uint8_t>(s.utf8.size() >> (8 * k)));
             want.insert(want.end(), s.utf8.begin(), s.utf8.end());
             CHECK(TextLeafBytes(type, s.text) == want);
         }
+    }
+    // Input that is no UTF-8 (an ops file saved as ANSI) or holds a NUL: refused, never written as it is.
+    for (const char* type : {"lstring", "zstring", "str16"}) {
+        std::string why;
+        CHECK(TextLeafBytes(type, "caf\xE9", {}, &why) == Bytes({0xEE, 0xEE, 0xEE}) && why.find("UTF-8") != std::string::npos);
+        CHECK(TextLeafBytes(type, std::string("ab\0cd", 5), {}, &why) == Bytes({0xEE, 0xEE, 0xEE}) && why.find("NUL") != std::string::npos);
     }
     // The rebuild path (EncodeSubrecord's, for a database) is not changed: it keeps the canonical Windows-1252 it verified.
     {
@@ -788,28 +811,50 @@ void TestUtf8EveryTextField() {
         std::string err;
         CHECK(EncodeLeaf(*p, Value::Str("caf\xC3\xA9"), nullptr, 0, false, &enc, &err) && enc == Bytes({'c', 'a', 'f', 0xE9, 0}));
     }
-    // Text the field already holds keeps its stored bytes (Windows-1252 here); other text is UTF-8.
+    // Text the field already holds keeps its stored bytes, in either encoding; other text is written by the rule of its kind.
     CHECK(TextLeafBytes("zstring", "caf\xC3\xA9", {'c', 'a', 'f', 0xE9, 0}) == Bytes({'c', 'a', 'f', 0xE9, 0}));
+    CHECK(TextLeafBytes("zstring", "caf\xC3\xA9", {'c', 'a', 'f', 0xC3, 0xA9, 0}) == Bytes({'c', 'a', 'f', 0xC3, 0xA9, 0}));
     CHECK(TextLeafBytes("lstring", "\xE2\x82\xAC" "5", {0x80, '5', 0}) == Bytes({0x80, '5', 0}));
     CHECK(TextLeafBytes("str16", "caf\xC3\xA9", {4, 0, 'c', 'a', 'f', 0xE9}) == Bytes({4, 0, 'c', 'a', 'f', 0xE9}));
-    CHECK(TextLeafBytes("zstring", "caf\xC3\xA9s", {'c', 'a', 'f', 0xE9, 0}) == Bytes({'c', 'a', 'f', 0xC3, 0xA9, 's', 0}));
+    CHECK(TextLeafBytes("zstring", "caf\xC3\xA9s", {'c', 'a', 'f', 0xE9, 0}) == Bytes({'c', 'a', 'f', 0xE9, 's', 0}));
+    CHECK(TextLeafBytes("lstring", "caf\xC3\xA9s", {'c', 'a', 'f', 0xE9, 0}) == Bytes({'c', 'a', 'f', 0xC3, 0xA9, 's', 0}));
 }
 
-// Through the ops: set, add-sub, add-record, add-condition.
+// Through the ops: set, add-sub, add-record, add-condition, set-header.
 void TestUtf8Ops() {
     const std::string F = R"("form":"Test.esp:000800")";
-    {  // set of a zstring (MODL) and an lstring (FULL): UTF-8; the same text again changes nothing; old Windows-1252 text kept
+    {  // a path (MODL) is Windows-1252, display text (FULL) UTF-8; the same text again changes nothing
         Fixture f(MiscWithModl("old"));
-        OpResult r = f.ed->Apply(Op(("{\"op\":\"set\"," + F + ",\"field\":\"MODL\",\"value\":\"caf\\u00e9 \\u20ac \\u0416 \\u65e5\"}").c_str()));
+        OpResult r = f.ed->Apply(Op(("{\"op\":\"set\"," + F + ",\"field\":\"MODL\",\"value\":\"caf\\u00e9 \\u20ac \\u2019\"}").c_str()));
         CHECK(r.ok);
-        CHECK(BytesOf(f.Out(), 0x01000800, "MODL") == Bytes({'c', 'a', 'f', 0xC3, 0xA9, ' ', 0xE2, 0x82, 0xAC, ' ', 0xD0, 0x96, ' ', 0xE6, 0x97, 0xA5, 0}));
-        r = f.ed->Apply(Op(("{\"op\":\"set\"," + F + ",\"field\":\"MODL\",\"value\":\"caf\\u00e9 \\u20ac \\u0416 \\u65e5\"}").c_str()));
+        CHECK(BytesOf(f.Out(), 0x01000800, "MODL") == Bytes({'c', 'a', 'f', 0xE9, ' ', 0x80, ' ', 0x92, 0}));
+        r = f.ed->Apply(Op(("{\"op\":\"set\"," + F + ",\"field\":\"MODL\",\"value\":\"caf\\u00e9 \\u20ac \\u2019\"}").c_str()));
         CHECK(r.ok && r.changes.size() == 1 && r.changes[0].what == "unchanged");
-        r = f.ed->Apply(Op(("{\"op\":\"set\"," + F + ",\"field\":\"FULL\",\"value\":\"\\u2019quote\"}").c_str()));
+        r = f.ed->Apply(Op(("{\"op\":\"set\"," + F + ",\"field\":\"FULL\",\"value\":\"\\u2019quote \\u0416 \\u65e5\"}").c_str()));
         CHECK(r.ok);
-        CHECK(BytesOf(f.Out(), 0x01000800, "FULL") == Bytes({0xE2, 0x80, 0x99, 'q', 'u', 'o', 't', 'e', 0}));
+        CHECK(BytesOf(f.Out(), 0x01000800, "FULL") == Bytes({0xE2, 0x80, 0x99, 'q', 'u', 'o', 't', 'e', ' ', 0xD0, 0x96, ' ', 0xE6, 0x97, 0xA5, 0}));
+        // A path with a character that has no Windows-1252 code is refused, nothing changes.
+        const Bytes before = f.Out();
+        r = f.ed->Apply(Op(("{\"op\":\"set\"," + F + ",\"field\":\"MODL\",\"value\":\"\\u0416.nif\"}").c_str()));
+        CHECK(!r.ok && r.code == "bad_value" && r.message.find("Windows-1252") != std::string::npos);
+        CHECK(Same(f.Out(), before));
+        // A NUL in a path: refused by set, add-sub and add-record alike.
+        r = f.ed->Apply(Op(("{\"op\":\"set\"," + F + ",\"field\":\"MODL\",\"value\":\"ab\\u0000cd.nif\"}").c_str()));
+        CHECK(!r.ok && r.code == "bad_value");
+        r = f.ed->Apply(Op(R"({"op":"add-record","type":"MISC","edid":"Nul","subs":[{"sig":"MODL","value":"ab\u0000cd.nif"}]})"));
+        CHECK(!r.ok && r.code == "bad_value");
+        CHECK(Same(f.Out(), before));
     }
-    {  // old text in Windows-1252: setting the text it shows keeps its bytes, another text is UTF-8
+    {  // text that is no UTF-8 (an ops file saved in an ANSI code page): refused, never written as it is
+        Fixture f(MiscWithModl("old"));
+        OpResult r = f.ed->Apply(Op("{\"op\":\"set\",\"form\":\"Test.esp:000800\",\"field\":\"MODL\",\"value\":\"caf\xE9.nif\"}"));
+        CHECK(!r.ok && r.code == "bad_value");
+        r = f.ed->Apply(Op("{\"op\":\"set\",\"form\":\"Test.esp:000800\",\"field\":\"FULL\",\"value\":\"caf\xE9\"}"));
+        CHECK(!r.ok && r.code == "bad_value");
+        r = f.ed->Apply(Op("{\"op\":\"add-record\",\"type\":\"MISC\",\"edid\":\"Ansi\",\"subs\":[{\"sig\":\"MODL\",\"value\":\"caf\xE9.nif\"}]}"));
+        CHECK(!r.ok && r.code == "bad_value");
+    }
+    {  // old Windows-1252 text: setting the text it shows keeps its bytes (a path and a name alike)
         Bytes in = MiscWithModl("caf\xE9");
         Fixture f(in);
         OpResult r = f.ed->Apply(Op(("{\"op\":\"set\"," + F + ",\"field\":\"MODL\",\"value\":\"caf\\u00e9\"}").c_str()));
@@ -817,81 +862,91 @@ void TestUtf8Ops() {
         CHECK(Same(f.Out(), in));
         r = f.ed->Apply(Op(("{\"op\":\"set\"," + F + ",\"field\":\"MODL\",\"value\":\"caf\\u00e9s\"}").c_str()));
         CHECK(r.ok);
-        CHECK(BytesOf(f.Out(), 0x01000800, "MODL") == Bytes({'c', 'a', 'f', 0xC3, 0xA9, 's', 0}));
+        CHECK(BytesOf(f.Out(), 0x01000800, "MODL") == Bytes({'c', 'a', 'f', 0xE9, 's', 0}));
     }
-    {  // add-sub of a text field, and add-record with a text sub
+    {  // add-sub of a path, and add-record with a path sub
         Fixture f(OneRecord("MISC", Join({Sub("EDID", Str("A")), Sub("DATA", Bytes{1, 0, 0, 0, 0, 0, 0, 0x3F})})));
         OpResult r = f.ed->Apply(Op(("{\"op\":\"add-sub\"," + F + ",\"sig\":\"MODL\",\"value\":\"\\u20ac5\"}").c_str()));
         CHECK(r.ok);
-        CHECK(BytesOf(f.Out(), 0x01000800, "MODL") == Bytes({0xE2, 0x82, 0xAC, '5', 0}));
-        r = f.ed->Apply(Op(R"({"op":"add-record","type":"MISC","edid":"B","subs":[{"sig":"MODL","value":"\u00e9"},{"sig":"DATA","raw":"0100000000000000"}]})"));
+        CHECK(BytesOf(f.Out(), 0x01000800, "MODL") == Bytes({0x80, '5', 0}));
+        r = f.ed->Apply(Op(R"({"op":"add-record","type":"MISC","edid":"B","subs":[{"sig":"MODL","value":"\u00e9"},{"sig":"FULL","value":"\u00e9"},{"sig":"DATA","raw":"0100000000000000"}]})"));
         CHECK(r.ok);
         bool found = false;
-        for (uint32_t id = 0x01000801; id < 0x01000810 && !found; ++id) {
-            if (BytesOf(f.Out(), id, "MODL") == Bytes({0xC3, 0xA9, 0})) found = true;
-        }
+        for (uint32_t id = 0x01000801; id < 0x01000810 && !found; ++id)
+            found = BytesOf(f.Out(), id, "MODL") == Bytes({0xE9, 0}) && BytesOf(f.Out(), id, "FULL") == Bytes({0xC3, 0xA9, 0});
         CHECK(found);
     }
-    {  // add-condition: CIS1 text is UTF-8 too
+    {  // add-condition: CIS1 text is Windows-1252 too (not display text); a character with no code there is refused
         Fixture f(ConditionPlugin("INFO", Join({Sub("ENAM", Bytes(4, 0))})));
         OpResult r = f.ed->Apply(Op(R"({"op":"add-condition","form":"Test.esp:000804","condition":{"type_flags":0,"comp_value":1,"func_idx":256},"cis1":"caf\u00e9"})"));
-        if (!r.ok) printf("  add-condition cis1: %s %s\n", r.code.c_str(), r.message.c_str());
         CHECK(r.ok);
-        CHECK(BytesOf(f.Out(), 0x01000804, "CIS1") == Bytes({'c', 'a', 'f', 0xC3, 0xA9, 0}));
+        CHECK(BytesOf(f.Out(), 0x01000804, "CIS1") == Bytes({'c', 'a', 'f', 0xE9, 0}));
+        Fixture g(ConditionPlugin("INFO", Join({Sub("ENAM", Bytes(4, 0))})));
+        r = g.ed->Apply(Op(R"({"op":"add-condition","form":"Test.esp:000804","condition":{"type_flags":0,"comp_value":1,"func_idx":256},"cis1":"\u0416"})"));
+        CHECK(!r.ok && r.code == "bad_value");
     }
-    {  // convert-text-utf8 and the new default agree: the same bytes for the same text
+    {  // convert-text-utf8 and the new default agree for display text: the same bytes for the same text
         Fixture conv(PlainTextPlugin("caf\xE9 \x80 \x92", "x"));
         CHECK(conv.ed->Apply(Op(R"({"op":"convert-text-utf8"})")).ok);
-        Fixture set(MiscWithModl("old"));
-        CHECK(set.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"MODL","value":"caf\u00e9 \u20ac \u2019"})")).ok);
-        CHECK(BytesOf(conv.Out(), 0x01000800, "FULL") == BytesOf(set.Out(), 0x01000800, "MODL"));
+        Fixture set(PlainTextPlugin("old", "x"));
+        CHECK(set.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"FULL","value":"caf\u00e9 \u20ac \u2019"})")).ok);
+        CHECK(BytesOf(conv.Out(), 0x01000800, "FULL") == BytesOf(set.Out(), 0x01000800, "FULL"));
+    }
+    {  // set-header: the author is a zstring (Windows-1252), the same text again keeps its bytes, Cyrillic is refused
+        Fixture f(Tes4WithSkyrim());
+        OpResult r = f.ed->Apply(Op(R"({"op":"set-header","author":"Ren\u00e9"})"));
+        CHECK(r.ok);
+        CHECK(Tes4Sub(f.Out(), "CNAM") == Bytes({'R', 'e', 'n', 0xE9, 0}));
+        r = f.ed->Apply(Op(R"({"op":"set-header","author":"Ren\u00e9"})"));
+        CHECK(r.ok && r.changes.size() == 1 && r.changes[0].what == "unchanged");
+        r = f.ed->Apply(Op(R"({"op":"set-header","author":"\u0416"})"));
+        CHECK(!r.ok && r.code == "bad_value");
+        r = f.ed->Apply(Op("{\"op\":\"set-header\",\"description\":\"caf\xE9\"}"));
+        CHECK(!r.ok && r.code == "bad_value");
     }
 }
 
-// xEdit's own bytes (a plain plugin with FULL set to three texts): ours match byte for byte. The literal bytes are always
-// checked; when SKQE_XEDIT_CORPUS names the Data folder that holds the plugins xEdit wrote (cx_503_0009 to 0011), they are read too.
+// What xEdit does, from its source: a string that is not translatable is written in the general code page (1252 by
+// default), only translatable text (here: an lstring left inline) and VMAD String values in UTF-8. Our FULL matches the
+// bytes xEdit wrote in a plain plugin (cx_503_0009 to 0011, a setting in which translatable text is UTF-8); a MODL is the
+// Windows-1252 text. When SKQE_XEDIT_CORPUS names the Data folder that holds those plugins, they are read too.
 void TestUtf8MatchesXedit() {
     const wchar_t* corpus = _wgetenv(L"SKQE_XEDIT_CORPUS");
     const std::filesystem::path dir = corpus ? corpus : L"";
     struct Case {
         const wchar_t* file;
         const char* json;
-        Bytes want;  // what xEdit's plugin holds
+        Bytes want;     // what xEdit's plugin holds (FULL)
+        Bytes wantModl; // the same text as a path: Windows-1252
     };
     const std::vector<Case> cases = {
-        {L"cx_503_0009.esp", "caf\\u00e9", {'C', 'a', 'f', 0xC3, 0xA9, 0}},
-        {L"cx_503_0010.esp", "\\u2019quote", {0xE2, 0x80, 0x99, 'q', 'u', 'o', 't', 'e', 0}},
-        {L"cx_503_0011.esp", "\\u20ac5", {0xE2, 0x82, 0xAC, '5', 0}},
+        {L"cx_503_0009.esp", "Caf\\u00e9", {'C', 'a', 'f', 0xC3, 0xA9, 0}, {'C', 'a', 'f', 0xE9, 0}},
+        {L"cx_503_0010.esp", "\\u2019quote", {0xE2, 0x80, 0x99, 'q', 'u', 'o', 't', 'e', 0}, {0x92, 'q', 'u', 'o', 't', 'e', 0}},
+        {L"cx_503_0011.esp", "\\u20ac5", {0xE2, 0x82, 0xAC, '5', 0}, {0x80, '5', 0}},
     };
     for (const Case& c : cases) {
-        std::string value = c.json;
-        if (value == "caf\\u00e9") value = "Caf\\u00e9";
+        const std::string value = c.json;
         Fixture f(MiscWithModl("x"));
         const std::string op = "{\"op\":\"set\",\"form\":\"Test.esp:000800\",\"field\":\"FULL\",\"value\":\"" + value + "\"}";
         CHECK(f.ed->Apply(Op(op.c_str())).ok);
         CHECK(BytesOf(f.Out(), 0x01000800, "FULL") == c.want);
-        // The same text through a zstring field gives the same bytes.
-        Fixture g(MiscWithModl("x"));
         const std::string op2 = "{\"op\":\"set\",\"form\":\"Test.esp:000800\",\"field\":\"MODL\",\"value\":\"" + value + "\"}";
-        CHECK(g.ed->Apply(Op(op2.c_str())).ok);
-        CHECK(BytesOf(g.Out(), 0x01000800, "MODL") == c.want);
-        // And the plugin xEdit wrote (when it is on this machine).
+        CHECK(f.ed->Apply(Op(op2.c_str())).ok);
+        CHECK(BytesOf(f.Out(), 0x01000800, "MODL") == c.wantModl);
         Bytes xedit;
         std::error_code ec;
         if (corpus && std::filesystem::exists(dir / c.file, ec)) {
             CHECK(FullBytesOf(dir / c.file, &xedit));
             CHECK(xedit == c.want);
             CHECK(BytesOf(f.Out(), 0x01000800, "FULL") == xedit);
-            CHECK(BytesOf(g.Out(), 0x01000800, "MODL") == xedit);
         }
     }
 }
 
-// VMAD script names, property names and String values are UTF-8 as well; untouched ones, and a string set to the text it
-// shows, keep their bytes (an older plugin's Windows-1252 still reads).
+// VMAD: String property values are UTF-8 (xEdit's VMAD encoding); script, fragment file and property names are Windows-1252
+// like any identifier; untouched ones, and a value set to the text it shows, keep their bytes.
 void TestUtf8Vmad() {
     const uint32_t id = 0x01000800;
-    // A String property "S" holding "caf" + E9 (Windows-1252) in script A.
     Bytes old = Join({Bytes{4, 0}, Bytes{'c', 'a', 'f', 0xE9}});
     Bytes vm = Join({VmadHead(1), ScriptBytes("A", 0, 1, PropBytes("S", 2, old))});
     Fixture f(OneRecord("ACTI", Join({Sub("EDID", Str("Act")), Sub("VMAD", vm)})));
@@ -901,7 +956,6 @@ void TestUtf8Vmad() {
     r = f.ed->Apply(Op(R"({"op":"vmad-set-property","form":"Test.esp:000800","script":"A","property":"S","value":"caf\u00e9s"})"));
     CHECK(r.ok);
     CHECK(BytesOf(f.Out(), id, "VMAD") == Join({VmadHead(1), ScriptBytes("A", 0, 1, PropBytes("S", 2, Join({Bytes{6, 0}, Bytes{'c', 'a', 'f', 0xC3, 0xA9, 's'}})))}));
-    // New values of each kind of text, and a name, as UTF-8.
     struct Sample {
         const char* json;
         Bytes utf8;
@@ -917,17 +971,32 @@ void TestUtf8Vmad() {
         Fixture g(OneRecord("ACTI", Join({Sub("EDID", Str("Act")), Sub("VMAD", plain)})));
         const std::string add = std::string(R"({"op":"vmad-add-property","form":"Test.esp:000800","script":"A","property":"S","type":"String","value":")") + s.json + "\"}";
         OpResult a = g.ed->Apply(Op(add.c_str()));
-        if (!a.ok) printf("  vmad utf8: %s %s\n", a.code.c_str(), a.message.c_str());
         CHECK(a.ok);
         Bytes want = Join({Bytes{static_cast<uint8_t>(s.utf8.size()), 0}, s.utf8});
         CHECK(BytesOf(g.Out(), id, "VMAD") == Join({VmadHead(1), ScriptBytes("A", 0, 1, PropBytes("S", 2, want))}));
-        // A script renamed with force (not a Papyrus identifier): UTF-8.
-        const std::string ren = std::string(R"({"op":"vmad-set-script","form":"Test.esp:000800","script":"A","name":")") + s.json + R"(","force":true})";
-        OpResult rr = g.ed->Apply(Op(ren.c_str()));
-        CHECK(rr.ok);
-        Bytes name = Join({Bytes{static_cast<uint8_t>(s.utf8.size()), 0}, s.utf8});
+    }
+    {  // names: Windows-1252 (forced, as they are not Papyrus names); no code for the character: refused
+        Bytes plain = Join({VmadHead(1), ScriptBytes("A", 0, 0, Bytes{})});
+        Fixture g(OneRecord("ACTI", Join({Sub("EDID", Str("Act")), Sub("VMAD", plain)})));
+        OpResult a = g.ed->Apply(Op(R"({"op":"vmad-set-script","form":"Test.esp:000800","script":"A","name":"\u00e9","force":true})"));
+        CHECK(a.ok);
         Bytes got = BytesOf(g.Out(), id, "VMAD");
+        const Bytes name = {1, 0, 0xE9};
         CHECK(std::search(got.begin(), got.end(), name.begin(), name.end()) != got.end());
+        a = g.ed->Apply(Op(R"({"op":"vmad-set-script","form":"Test.esp:000800","script":0,"name":"\u0416","force":true})"));
+        CHECK(!a.ok && a.code == "bad_value");
+        a = g.ed->Apply(Op(R"({"op":"vmad-add-property","form":"Test.esp:000800","script":0,"property":"\u65e5","type":"Int","value":1,"force":true})"));
+        CHECK(!a.ok && a.code == "bad_value");
+    }
+    {  // uniqueness compares the names as text: Caf + e acute (stored 1252) and the forced UTF-8 input are the same name
+        Bytes two = Join({VmadHead(1), ScriptBytes("Caf\xE9", 0, 0, Bytes{})});
+        Fixture g(OneRecord("ACTI", Join({Sub("EDID", Str("Act")), Sub("VMAD", two)})));
+        OpResult a = g.ed->Apply(Op(R"({"op":"vmad-add-script","form":"Test.esp:000800","script":"Caf\u00e9"})"));
+        CHECK(!a.ok);  // not a Papyrus name: force
+        a = g.ed->Apply(Op(R"({"op":"vmad-add-script","form":"Test.esp:000800","script":"Caf\u00e9","force":true})"));
+        bool second = false;
+        for (const std::string& w : a.warnings) second = second || w.find("a second") != std::string::npos;
+        CHECK(a.ok && second);
     }
 }
 

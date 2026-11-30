@@ -78,7 +78,20 @@ const char* const kCodes[] = {"NOT_A_PLUGIN", "DAMAGED_STRUCTURE", "DAMAGED_RECO
                               "MASTER_ORDER", "MASTER_GROUP_ORDER", "ONAM_MISSING", "ONAM_EXTRA", "TOP_GROUP_LABEL", "INVALID_REF",
                               "WRONG_TYPE", "LEVELED_CYCLE", "TEMPLATE_CYCLE", "WORLD_PARENT_CYCLE", "LOCATION_PARENT_CYCLE",
                               "PERK_CHAIN_CYCLE", "HEADER_DAMAGED", "LOCALIZED_DAMAGE", "MEMBER_OUTSIDE_ITEM",
-                              "ITEM_NOT_CLOSED", "COUNT_MISMATCH"};
+                              "ITEM_NOT_CLOSED", "COUNT_MISMATCH", "SUBRECORD_UNDECODABLE"};
+
+// The validation rules that only say a count equals (or does not exceed) its list: COUNT_MISMATCH is their one judge.
+bool IsCountRule(const std::string& id) {
+    static const char* const kIds[] = {"A-CELL-021", "C-LVLI-003", "E-SMQN-001", "E-SMQN-002", "G-MGEF-004", "S-SHARED-040", "S-SHARED-100",
+                                       "S-SHARED-103", "S-SHARED-104", "S-SHARED-110", "S-SHARED-111", "S-SHARED-121"};
+    for (const char* k : kIds)
+        if (id == k) return true;
+    if (id.rfind("B-IMAD-", 0) == 0) {
+        const int n = std::atoi(id.c_str() + 7);
+        return n >= 2 && n <= 56;
+    }
+    return false;
+}
 
 bool IsPlaced(const std::string& t) {
     return t == "REFR" || t == "ACHR" || t == "PGRE" || t == "PMIS" || t == "PARW" || t == "PBEA" || t == "PFLA" ||
@@ -388,8 +401,8 @@ struct Checker {
                         // is for it (the ops still refuse to make one).
                         if (m.decode) continue;
                         Finding f = Make(m.walks ? "error" : "warning", "COUNT_MISMATCH", form, type, m.field, m.what,
-                                         m.walks ? "the game reads this count to size the list it walks: entries past it are lost, or the data after it is read out of place"
-                                                 : "the count and the list disagree: the Creation Kit rewrites the count from the list on a save; the game may read either",
+                                         m.walks ? "the game reads this list through its count: entries past it are lost"
+                                                 : "the count and the list disagree: the Creation Kit rewrites the count from the list on a save; the game finds the entries by their signature or the array's length",
                                          "");
                         if (!m.setPath.empty()) {
                             if (m.limit && m.actual > m.limit) {
@@ -401,7 +414,32 @@ struct Checker {
                                 f.fixValue = std::to_string(m.actual);
                             }
                         }
+                        if (m.setPath.empty()) f.noFix = m.field + ": no automatic fix (add or remove the count by hand: add-sub / remove-sub)";
                         out.push_back(std::move(f));
+                    }
+                    // A subrecord that does not decode with the catalogue, or has bytes left past its layout.
+                    if (type != "NVNM") {  // (navmeshes: C-NAVM-017)
+                        RecordContext rc(type, n.formVersion(), localizedPlugin);
+                        for (const SubView& sv : parsed.subs) {
+                            const std::string fs = SigText(sv.sig);
+                            const DecodeContext& dctx = rc.Next(fs, sv.data, sv.size);
+                            const Pattern* pat = catalog->Find(type, fs);
+                            if (!pat || fs == "NVNM") continue;
+                            std::string problem;
+                            try {
+                                FieldCapture cap;
+                                CaptureSubrecord(*pat, sv.data, sv.size, dctx, [](uint32_t) { return true; }, &cap);
+                                if (!cap.tail.empty()) problem = fs + " has " + std::to_string(cap.tail.size()) + " byte(s) left over past its layout (" + std::to_string(sv.size) + " bytes, " +
+                                                                 std::to_string(sv.size - cap.tail.size()) + " read)";
+                            } catch (const std::exception& ex) {
+                                problem = fs + " (" + std::to_string(sv.size) + " bytes) does not decode: " + ex.what();
+                            }
+                            if (!problem.empty())
+                                out.push_back(Make("warning", "SUBRECORD_UNDECODABLE", form, type, fs, problem,
+                                                   "the game reads the field by its layout: bytes past it are not read, and a field too short for it reads wrong or not at all; "
+                                                   "or the catalogue does not know this layout",
+                                                   ""));
+                        }
                     }
                 }
                 for (const CrashField& c : kCrashFields) {
@@ -523,9 +561,17 @@ struct Checker {
         MasterChecks(used, notScanned);
         OnamChecks(hdr);
         for (size_t i = 0; i < per.size(); ++i) {
+            // One finding per count: where COUNT_MISMATCH reports a record's count, the validation rule that says the
+            // same of it (the equality rules of counts) is left out.
+            bool counted = false;
+            for (const Finding& f : per[i]) counted = counted || f.code == "COUNT_MISMATCH";
             for (auto& f : per[i]) rep.findings.push_back(std::move(f));
-            if (i < validationPer.size())
-                for (auto& f : validationPer[i]) rep.findings.push_back(std::move(f));
+            if (i < validationPer.size()) {
+                for (auto& f : validationPer[i]) {
+                    if (counted && IsCountRule(f.code)) continue;
+                    rep.findings.push_back(std::move(f));
+                }
+            }
         }
         CycleChecks(recs);
     }
@@ -1165,6 +1211,27 @@ std::vector<Value> FixOps(const CheckReport& report, const std::set<std::string>
         ops.push_back(std::move(v));
     }
     return ops;
+}
+
+bool ApplyFixes(Editor& ed, const std::vector<Value>& ops, std::vector<std::string>* notFixed, std::vector<std::string>* log,
+                size_t* countsNotFixed) {
+    for (const Value& op : ops) {
+        OpResult r = ed.Apply(op);
+        if (log) log->push_back(ResultJson(r));
+        if (r.ok) continue;
+        const Value* name = op.Find("op");
+        if (name && name->IsString() && name->AsString() == "set") {
+            const Value* form = op.Find("form");
+            const Value* field = op.Find("field");
+            if (notFixed)
+                notFixed->push_back("COUNT_MISMATCH " + (form && form->IsString() ? form->AsString() : std::string()) + " " +
+                                    (field && field->IsString() ? field->AsString() : std::string()) + ": " + r.code + " " + r.message);
+            if (countsNotFixed) ++*countsNotFixed;
+            continue;
+        }
+        return false;
+    }
+    return true;
 }
 
 std::vector<std::string> UnknownCheckCodes(const std::set<std::string>& codes) {

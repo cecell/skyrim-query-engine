@@ -161,16 +161,20 @@ XRMR and XWCN, IMAD's key array counts, the counts and length prefixes inside a 
 - After every op, a record it changed that has a count wrong which it did not have before is refused (`count_mismatch`); `force` passes this.
 - `save` refuses, writing nothing, while a changed record (or HEDR / INCC after a structure change) has a count that disagrees with its list. Records
   the session did not change are not judged, and neither is a count that was already wrong in the input.
-- `check` judges every record, changed or not: `COUNT_MISMATCH`, one finding per record and count field, naming both numbers. A quest alias's CNTO
-  with no COCT is by design and not a finding. The severity, with its reason (by how the format reads the count, not a test of the game for each):
-  - error, KSIZ and IDLC: the list is one array in one subrecord, read to its count.
-  - error, LLCT: a leveled list ends at its one-byte count, which is why a list stops at 255 entries.
-  - error, DEST.count, XRMR, XWCN / XWCS, PKCU, PRCB, IMAD's key array counts: the structure is read through the count, and a list without its holder reads as empty.
-  - warning, COCT, SPCT, PRKZ, QNAM, CITC: the entries are separate subrecords the game also finds by their signature (a quest alias's items run with no COCT).
-  - warning, MGEF's counter effect count: the ESCE entries are separate subrecords found by their signature.
-  - not reported: the counts inside a subrecord (VMAD, MODT, NVNM, ...): a subrecord too short for its own counts, or with bytes left past them, is a decode matter, not a count against a list (ops still refuse to make one).
-  `check --fix` sets the count to the list's length (a `set`, journaled, no `force`): errors when no code is named, warnings when `COUNT_MISMATCH` is; a
-  list longer than its field holds (a one-byte LLCT over 255) is listed as not fixable.
+- `check` judges every record, changed or not: `COUNT_MISMATCH`, one finding per record and count field, naming both numbers. A count is reported
+  once: the validation rules that only say the same (S-SHARED-040 / 100 / 103 / 104 / 110 / 111 / 121, C-LVLI-003, A-CELL-021, E-SMQN-001 / 002, G-MGEF-004,
+  B-IMAD-002..056) are left out where COUNT_MISMATCH reports the record, and their rows carry the same severity. One rule decides it: an error where
+  the count is the only way to find the list's end, a warning where the entries can be found another way.
+  - error, LLCT: the entries are read by the count, which is why a leveled list stops at 255 (C-LVLI-004 reports a list over 255 on its own).
+  - warning, COCT, SPCT, PRKZ, QNAM, CITC, DEST.count, XRMR, PKCU, PRCB, MGEF's counter effect count: the entries are separate subrecords the game also
+    finds by their signature (a quest alias's items run with no COCT).
+  - warning, KSIZ, IDLC, XWCN / XWCS, IMAD's key array counts: the list is one array whose own length gives the count.
+  - not reported here: the counts inside a subrecord (VMAD, MODT, NVNM, ...): a subrecord too short for its own counts, or with bytes left past them, is
+    `SUBRECORD_UNDECODABLE` (a warning naming the subrecord and the bytes left over or why it does not read; NVNM is `C-NAVM-017`).
+  - a quest's counts are exempt as a whole when a count is missing (its aliases keep their items without COCT, KSIZ ...).
+  `check --fix` sets the count to the list's length (a `set`, journaled, no `force`), each fix as its own op: errors when no code is named, warnings when
+  `COUNT_MISMATCH` is. One that is refused is listed as not fixed and the other fixes are saved (any other fix that is refused stops the run and nothing is
+  saved). Not fixed, with the reason: a list longer than its field holds (a one-byte LLCT over 255), a missing count, a count the catalog has no field for.
 
 ## Navmesh geometry: `move-vertex`, `move-edge`, `snap-edge-to-cell-border`
 

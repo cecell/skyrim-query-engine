@@ -2260,6 +2260,7 @@ int CmdCheck(const std::vector<std::wstring>& args) {
         if (!fix) continue;
         // The fixes, on a fresh copy of the document.
         std::vector<std::string> notFixed;
+        size_t countsNotFixed = 0;
         std::vector<skqe::Value> ops = FixOps(rep, codes, copt.data, &notFixed);
         for (const auto& line : notFixed) puts(("fix: not fixed: " + line).c_str());
         for (const auto& op : ops)
@@ -2278,15 +2279,11 @@ int CmdCheck(const std::vector<std::wstring>& args) {
         Editor ed(doc.get(), &data);
         if (!copt.data.empty()) ed.SetDataFolder(copt.data);
         if (!loadOrderPath.empty()) ed.SetLoadOrderPath(loadOrderPath);
-        bool ok = true;
-        for (const auto& op : ops) {
-            OpResult r = ed.Apply(op);
-            puts(("fix: " + ResultJson(r)).c_str());
-            if (!r.ok) {
-                ok = false;
-                break;
-            }
-        }
+        std::vector<std::string> applyLog, applyNotFixed;
+        const bool ok = ApplyFixes(ed, ops, &applyNotFixed, &applyLog, &countsNotFixed);
+        for (const auto& line : applyLog) puts(("fix: " + line).c_str());
+        for (const auto& line : applyNotFixed) puts(("fix: not fixed: " + line).c_str());
+        if (countsNotFixed) printf("fix: %zu count(s) not fixed, the other fixes are saved\n", countsNotFixed);
         if (!ok) {
             puts("fix: refused, nothing saved");
             return 1;
@@ -2628,7 +2625,8 @@ was not asked to change as it was.
       Skyrim.esm is never removed, HEDR 0.94 never gets a 1.71 stamp, a count
       whose field is too narrow for its list is left (COUNT_MISMATCH: a
       one-byte LLCT with over 255 entries); COUNT_MISMATCH sets a count to
-      its list's length. A code
+      its list's length, each as its own op: one that is refused is listed as
+      not fixed and the other fixes are still saved. A code
       no check has is refused (exit code 2, nothing done). Exit code 1 when
       errors are left in the saved result.
   skqeedit show <plugin> [--form F]

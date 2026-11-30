@@ -225,12 +225,21 @@
         return true;
     }
 
-    // Text for CIS1 / CIS2 and VMAD names and strings: UTF-8, as it is (what the editor writes); refused when it is not
-    // UTF-8 or holds a NUL. Text `out` already holds that reads as the same text keeps its stored bytes (Windows-1252 or UTF-8).
-    bool ToCondText(const std::string& utf8, const std::string& what, std::string* out) {
-        if (utf8.find('\0') != std::string::npos) return Fail("bad_value", what + ": a NUL character would end the text there");
-        if (!IsValidUtf8(reinterpret_cast<const uint8_t*>(utf8.data()), utf8.size())) return Fail("bad_value", what + ": not UTF-8 text");
+    // Text that is no display text: CIS1 / CIS2 and VMAD script, fragment file and property names. Windows-1252, as the
+    // Creation Kit's editors write it (the game reads it in the system code page); a character with no code there is
+    // refused, never written as UTF-8 or '?'. Text `out` already holds that reads as the same text keeps its stored bytes.
+    bool ToCp1252(const std::string& utf8, const std::string& what, std::string* out) {
         if (!out->empty() && TextToUtf8(reinterpret_cast<const uint8_t*>(out->data()), out->size()) == utf8) return true;
+        std::string text, why;
+        if (!TextTo1252(utf8, &text, &why)) return Fail("bad_value", what + ": " + why);
+        *out = std::move(text);
+        return true;
+    }
+
+    // A VMAD String value: UTF-8 (xEdit's VMAD encoding); refused when it is not UTF-8 or holds a NUL.
+    bool ToUtf8Text(const std::string& utf8, const std::string& what, std::string* out) {
+        if (utf8.find('\0') != std::string::npos) return Fail("bad_value", what + ": a NUL character would end the text there");
+        if (!IsValidUtf8(reinterpret_cast<const uint8_t*>(utf8.data()), utf8.size())) return Fail("bad_value", what + ": not UTF-8 text (save the ops file as UTF-8)");
         *out = utf8;
         return true;
     }
@@ -463,7 +472,7 @@
                 Warn(std::string(key) + ": function " + std::to_string(func) + " takes no text there (force)");
             }
             std::string s;
-            if (!ToCondText(t->AsString(), key, &s)) return false;
+            if (!ToCp1252(t->AsString(), key, &s)) return false;
             Bytes z(s.begin(), s.end());
             z.push_back(0);
             parts.push_back({MakeSig(k ? "CIS2" : "CIS1"), z});

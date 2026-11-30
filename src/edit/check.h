@@ -84,6 +84,13 @@ CheckReport CheckBytes(const uint8_t* bytes, size_t size, const std::string& nam
 std::vector<Value> FixOps(const CheckReport& report, const std::set<std::string>& codes, const std::wstring& dataDir,
                           std::vector<std::string>* notFixed = nullptr);
 
+// Applies the ops FixOps made to `ed`, one by one. `log` gets one line per op (the result as JSON). A `set` (a count fix)
+// that is refused changed nothing: it is added to *notFixed with its reason and the other fixes still go on, so one count
+// that cannot be set never throws the rest away. Any other fix that is refused stops here and the result is false (the
+// caller saves nothing, as before). *countsNotFixed counts the refused count fixes.
+bool ApplyFixes(Editor& ed, const std::vector<Value>& ops, std::vector<std::string>* notFixed, std::vector<std::string>* log,
+                size_t* countsNotFixed = nullptr);
+
 // The codes in `codes` that no check has (compared as given: codes are upper case), in order.
 std::vector<std::string> UnknownCheckCodes(const std::set<std::string>& codes);
 
