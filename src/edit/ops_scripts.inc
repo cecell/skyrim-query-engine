@@ -69,7 +69,7 @@
     }
 
     // A script or property name: letters, digits and _ (a Papyrus identifier), unique in its list (case does not
-    // count, as in Papyrus). force accepts any Windows-1252 text but never an empty one.
+    // count, as in Papyrus). force accepts any UTF-8 text but never an empty one.
     bool VmadName(const Value* v, const std::string& what, bool force, const std::vector<std::string>& others, std::string* out) {
         if (!v || !v->IsString()) return Fail("bad_op", what + ": a name (text)");
         const std::string& s = v->AsString();
@@ -80,7 +80,7 @@
             if (!force) return Fail("bad_value", what + ": " + s + " is not a Papyrus name (letters, digits, _); force to write it");
             Warn(what + ": " + s + " is not a Papyrus name (force)");
         }
-        if (!ToCp1252(s, what, out)) return false;
+        if (!ToCondText(s, what, out)) return false;
         if (out->size() > 0xFFFF) return Fail("bad_value", what + ": longer than 65,535 bytes");
         for (const auto& o : others) {
             if (Lower(o) != Lower(*out)) continue;
@@ -261,7 +261,7 @@
             case vmad::kString: {
                 if (!v.IsString()) return Fail("bad_value", name + ": text");
                 std::string s;
-                if (!ToCp1252(v.AsString(), name, &s)) return false;
+                if (!ToCondText(v.AsString(), name, &s)) return false;
                 if (s.size() > 0xFFFF) return Fail("bad_value", name + ": longer than 65,535 bytes (its length prefix is 16 bits)");
                 *out = vmad::Str16(s);
                 return true;
@@ -317,6 +317,19 @@
             Bytes b;
             if (!VmadValue(p->type, v, format, force, name, &b)) return false;
             items.push_back(std::move(b));
+        }
+        // A string that reads as the text it already holds keeps its stored bytes (Windows-1252 or UTF-8).
+        const uint8_t et = vmad::IsArray(p->type) ? vmad::ElementType(p->type) : p->type;
+        if (et == vmad::kString) {
+            auto text = [](const Bytes& b, std::string* t) {
+                if (b.size() < 2 || static_cast<size_t>(b[0] | b[1] << 8) != b.size() - 2) return false;
+                *t = TextToUtf8(b.data() + 2, b.size() - 2);
+                return true;
+            };
+            for (size_t i = 0; i < items.size() && i < p->items.size(); ++i) {
+                std::string oldText, newText;
+                if (text(p->items[i], &oldText) && text(items[i], &newText) && oldText == newText) items[i] = p->items[i];
+            }
         }
         p->items = std::move(items);
         p->hasValue = true;

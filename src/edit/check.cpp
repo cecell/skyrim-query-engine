@@ -383,6 +383,10 @@ struct Checker {
                 // A structural count that disagrees with its list, in every record, changed or not (counts.h).
                 if (catalog) {
                     for (const CountMismatch& m : CountMismatches(type, n.formVersion(), localizedPlugin, parsed.subs, *catalog)) {
+                        // A subrecord that is too short for its own counts or has bytes left past them is not a count
+                        // against a list: it may be damage or a layout the catalogue does not know, and no check code
+                        // is for it (the ops still refuse to make one).
+                        if (m.decode) continue;
                         Finding f = Make(m.walks ? "error" : "warning", "COUNT_MISMATCH", form, type, m.field, m.what,
                                          m.walks ? "the game reads this count to size the list it walks: entries past it are lost, or the data after it is read out of place"
                                                  : "the count and the list disagree: the Creation Kit rewrites the count from the list on a save; the game may read either",

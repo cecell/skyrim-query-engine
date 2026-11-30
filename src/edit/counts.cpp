@@ -316,11 +316,11 @@ void InSubrecordCounts(const std::string& rt, uint16_t formVersion, bool localiz
         try {
             CaptureSubrecord(*p, s.data, s.size, ctx, [](uint32_t) { return true; }, &cap);
         } catch (const std::exception&) {
-            Add(out, field, "short", "short", fs + " is shorter than its counts need (" + names + ")", true);
+            Add(out, field, "short", "short", fs + " is shorter than its counts need (" + names + ")", true).decode = true;
             continue;
         }
         if (!cap.tail.empty()) {
-            Add(out, field, "tail", Num(cap.tail.size()), fs + " has " + Num(cap.tail.size()) + " byte(s) past the entries its counts name (" + names + ")", true);
+            Add(out, field, "tail", Num(cap.tail.size()), fs + " has " + Num(cap.tail.size()) + " byte(s) past the entries its counts name (" + names + ")", true).decode = true;
         }
     }
 }

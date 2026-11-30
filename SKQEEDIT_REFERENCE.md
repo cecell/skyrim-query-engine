@@ -161,11 +161,16 @@ XRMR and XWCN, IMAD's key array counts, the counts and length prefixes inside a 
 - After every op, a record it changed that has a count wrong which it did not have before is refused (`count_mismatch`); `force` passes this.
 - `save` refuses, writing nothing, while a changed record (or HEDR / INCC after a structure change) has a count that disagrees with its list. Records
   the session did not change are not judged, and neither is a count that was already wrong in the input.
-- `check` judges every record, changed or not: `COUNT_MISMATCH`, one finding per record and count field, naming both numbers. An error where the
-  game reads the count to size the list it walks (counts inside a subrecord, KSIZ, IDLC, LLCT, DEST.count, XRMR, XWCN, PKCU, PRCB, IMAD's key arrays),
-  a warning where the list is separate subrecords found by their signature too (COCT, SPCT, PRKZ, QNAM, CITC, MGEF's counter effects). A quest
-  alias's CNTO with no COCT is by design and not a finding. `check --fix` sets the count to the list's length (a `set`, journaled, no `force`): errors
-  when no code is named, warnings when `COUNT_MISMATCH` is; a list longer than its field holds (a one-byte LLCT over 255) is listed as not fixable.
+- `check` judges every record, changed or not: `COUNT_MISMATCH`, one finding per record and count field, naming both numbers. A quest alias's CNTO
+  with no COCT is by design and not a finding. The severity, with its reason (by how the format reads the count, not a test of the game for each):
+  - error, KSIZ and IDLC: the list is one array in one subrecord, read to its count.
+  - error, LLCT: a leveled list ends at its one-byte count, which is why a list stops at 255 entries.
+  - error, DEST.count, XRMR, XWCN / XWCS, PKCU, PRCB, IMAD's key array counts: the structure is read through the count, and a list without its holder reads as empty.
+  - warning, COCT, SPCT, PRKZ, QNAM, CITC: the entries are separate subrecords the game also finds by their signature (a quest alias's items run with no COCT).
+  - warning, MGEF's counter effect count: the ESCE entries are separate subrecords found by their signature.
+  - not reported: the counts inside a subrecord (VMAD, MODT, NVNM, ...): a subrecord too short for its own counts, or with bytes left past them, is a decode matter, not a count against a list (ops still refuse to make one).
+  `check --fix` sets the count to the list's length (a `set`, journaled, no `force`): errors when no code is named, warnings when `COUNT_MISMATCH` is; a
+  list longer than its field holds (a one-byte LLCT over 255) is listed as not fixable.
 
 ## Navmesh geometry: `move-vertex`, `move-edge`, `snap-edge-to-cell-border`
 

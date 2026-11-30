@@ -12096,7 +12096,7 @@ const char* OpHelp() {
       code page leaves undefined refuses it (bad_text): nothing changes.
   New text is always written as UTF-8, in tables and inline, in every text
   field (lstring, zstring, strings with a length prefix, file paths, CIS1 /
-  CIS2; a VMAD's names and String values stay Windows-1252); text not
+  CIS2, VMAD names and String values); text not
   touched keeps its bytes: asking for the text a field shows changes nothing,
   a copy keeps its source's bytes. A table that holds entries that are not
   UTF-8 gets a warning with their count (convert-text-utf8 converts them).
@@ -12346,7 +12346,7 @@ const char* OpHelp() {
   {"op":"vmad-remove-script"|"vmad-move-script","form":F,"script":name|i[,"to":i|"up"|"down"][,"alias":id]}
   {"op":"vmad-add-property","form":F,"script":S,"property":"P","type":"Int","value":5[,"status":"Inherited and cleared locally"][,"at":i]}
       Types: Object ("Owner.esm:XXXXXX", "" NULL, or {"form":..,"alias":n}:
-      an alias names a quest that has it), String (Windows-1252 text, up to
+      an alias names a quest that has it), String (UTF-8 text, up to
       65,535 bytes), Int, Float (a number or "raw:XXXXXXXX"), Bool (true /
       false), and an array of each: Object[] .. Bool[] (a list; not in version 4).
       Script flags: Added locally, Inherited and edited locally, Inherited

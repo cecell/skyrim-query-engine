@@ -758,6 +758,12 @@ void TestCheckCountMismatch() {
         std::vector<Finding> nf = CountFindings(CheckOf(TrueCount(none)));
         CHECK(nf.size() == 1 && nf[0].fix.empty());
     }
+    {  // a subrecord with bytes left past its own counts (a MODT of 24 bytes for 0 textures) is not a count against a list: no finding
+        Bytes modt = Join({U32Bytes(2), U32Bytes(0), U32Bytes(0), Bytes(12, 0)});
+        Bytes in = OneRecord("ACTI", Join({Sub("EDID", Str("A")), Sub("MODL", Str("a.nif")), Sub("MODT", modt)}));
+        CHECK(CountFindings(CheckOf(TrueCount(in))).empty());
+        CHECK(!MismatchesOfFile(in, "ACTI").empty());  // the ops' judge still sees it
+    }
     {  // a record an op never touched is judged too, and the same text appears in the check log
         Bytes bad = OneRecord("MISC", Join({Sub("EDID", Str("M")), Sub("KSIZ", U32Bytes(2)), kwda, Sub("DATA", Bytes(8, 0))}));
         CheckReport r = CheckOf(TrueCount(bad));

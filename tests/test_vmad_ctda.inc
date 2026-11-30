@@ -465,7 +465,7 @@ void TestVmadProperties() {
     };
     Bytes obj = Join({Bytes{0, 0, 0xFF, 0xFF}, U32Bytes(0x00012EB7)});
     Bytes floatBits = U32Bytes(0x3DCCCCCD);
-    Bytes strE = Join({Bytes{1, 0}, Bytes{0xE9}});
+    Bytes strE = Join({Bytes{2, 0}, Bytes{0xC3, 0xA9}});  // UTF-8
     std::vector<Case> cases = {
         {R"({"op":"vmad-add-property","form":"Test.esp:000800","script":"A","property":"O","type":"Object","value":"Skyrim.esm:012EB7"})", PropBytes("O", 1, obj)},
         {R"({"op":"vmad-add-property","form":"Test.esp:000800","script":"A","property":"S","type":"String","value":"\u00e9"})", PropBytes("S", 2, strE)},
@@ -497,7 +497,6 @@ void TestVmadProperties() {
              R"({"op":"vmad-add-property","form":"Test.esp:000800","script":"A","property":"X","type":"Int32","value":2147483648})",
              R"({"op":"vmad-add-property","form":"Test.esp:000800","script":"A","property":"X","type":"Int32","value":1.5})",
              R"({"op":"vmad-add-property","form":"Test.esp:000800","script":"A","property":"X","type":"Bool","value":1})",
-             R"({"op":"vmad-add-property","form":"Test.esp:000800","script":"A","property":"X","type":"String","value":"\u0416"})",
              R"({"op":"vmad-add-property","form":"Test.esp:000800","script":"A","property":"X","type":"Struct","value":1})",
              R"({"op":"vmad-add-property","form":"Test.esp:000800","script":"A","property":"X","type":"Int32"})",
              R"({"op":"vmad-add-property","form":"Test.esp:000800","script":"A","property":"p","type":"Int32","value":1})",

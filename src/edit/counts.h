@@ -91,6 +91,7 @@ struct CountMismatch {
     std::string setPath;      // the `set` field path that writes the list's length ("COCT", "COCT[1]", "DEST.count"); empty: no automatic fix
     uint64_t actual = 0;      // the list's real length (the value setPath writes)
     uint64_t limit = 0;       // the largest value the count's field holds; 0: not known
+    bool decode = false;      // the subrecord does not read to its end under its own counts (too short, bytes left): a decode finding, not a count against a list
 };
 
 // Every structural count of a record (classes A, B and C) that disagrees with its list.

@@ -887,7 +887,52 @@ void TestUtf8MatchesXedit() {
     }
 }
 
+// VMAD script names, property names and String values are UTF-8 as well; untouched ones, and a string set to the text it
+// shows, keep their bytes (an older plugin's Windows-1252 still reads).
+void TestUtf8Vmad() {
+    const uint32_t id = 0x01000800;
+    // A String property "S" holding "caf" + E9 (Windows-1252) in script A.
+    Bytes old = Join({Bytes{4, 0}, Bytes{'c', 'a', 'f', 0xE9}});
+    Bytes vm = Join({VmadHead(1), ScriptBytes("A", 0, 1, PropBytes("S", 2, old))});
+    Fixture f(OneRecord("ACTI", Join({Sub("EDID", Str("Act")), Sub("VMAD", vm)})));
+    OpResult r = f.ed->Apply(Op(R"({"op":"vmad-set-property","form":"Test.esp:000800","script":"A","property":"S","value":"caf\u00e9"})"));
+    CHECK(r.ok);
+    CHECK(BytesOf(f.Out(), id, "VMAD") == vm);  // the same text: its bytes stay
+    r = f.ed->Apply(Op(R"({"op":"vmad-set-property","form":"Test.esp:000800","script":"A","property":"S","value":"caf\u00e9s"})"));
+    CHECK(r.ok);
+    CHECK(BytesOf(f.Out(), id, "VMAD") == Join({VmadHead(1), ScriptBytes("A", 0, 1, PropBytes("S", 2, Join({Bytes{6, 0}, Bytes{'c', 'a', 'f', 0xC3, 0xA9, 's'}})))}));
+    // New values of each kind of text, and a name, as UTF-8.
+    struct Sample {
+        const char* json;
+        Bytes utf8;
+    };
+    const std::vector<Sample> samples = {
+        {"\\u20ac5", {0xE2, 0x82, 0xAC, '5'}},
+        {"\\u0416", {0xD0, 0x96}},
+        {"\\u65e5\\u672c", {0xE6, 0x97, 0xA5, 0xE6, 0x9C, 0xAC}},
+        {"\\u2019q", {0xE2, 0x80, 0x99, 'q'}},
+    };
+    for (const Sample& s : samples) {
+        Bytes plain = Join({VmadHead(1), ScriptBytes("A", 0, 0, Bytes{})});
+        Fixture g(OneRecord("ACTI", Join({Sub("EDID", Str("Act")), Sub("VMAD", plain)})));
+        const std::string add = std::string(R"({"op":"vmad-add-property","form":"Test.esp:000800","script":"A","property":"S","type":"String","value":")") + s.json + "\"}";
+        OpResult a = g.ed->Apply(Op(add.c_str()));
+        if (!a.ok) printf("  vmad utf8: %s %s\n", a.code.c_str(), a.message.c_str());
+        CHECK(a.ok);
+        Bytes want = Join({Bytes{static_cast<uint8_t>(s.utf8.size()), 0}, s.utf8});
+        CHECK(BytesOf(g.Out(), id, "VMAD") == Join({VmadHead(1), ScriptBytes("A", 0, 1, PropBytes("S", 2, want))}));
+        // A script renamed with force (not a Papyrus identifier): UTF-8.
+        const std::string ren = std::string(R"({"op":"vmad-set-script","form":"Test.esp:000800","script":"A","name":")") + s.json + R"(","force":true})";
+        OpResult rr = g.ed->Apply(Op(ren.c_str()));
+        CHECK(rr.ok);
+        Bytes name = Join({Bytes{static_cast<uint8_t>(s.utf8.size()), 0}, s.utf8});
+        Bytes got = BytesOf(g.Out(), id, "VMAD");
+        CHECK(std::search(got.begin(), got.end(), name.begin(), name.end()) != got.end());
+    }
+}
+
 void RunUtf8TextTests() {
+    TestUtf8Vmad();
     TestUtf8EveryTextField();
     TestUtf8Ops();
     TestUtf8MatchesXedit();

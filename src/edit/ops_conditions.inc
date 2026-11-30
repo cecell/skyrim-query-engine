@@ -225,28 +225,12 @@
         return true;
     }
 
-    // Text for VMAD names and strings: UTF-8 in, Windows-1252 out; refused when a character has no code there.
-    bool ToCp1252(const std::string& utf8, const std::string& what, std::string* out) {
-        if (std::all_of(utf8.begin(), utf8.end(), [](char ch) { return static_cast<unsigned char>(ch) < 0x80; })) {
-            *out = utf8;
-            return true;
-        }
-        int wn = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
-        if (wn <= 0) return Fail("bad_value", what + ": not UTF-8 text");
-        std::wstring w(static_cast<size_t>(wn), L'\0');
-        MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), w.data(), wn);
-        BOOL usedDefault = FALSE;
-        int n = WideCharToMultiByte(1252, WC_NO_BEST_FIT_CHARS, w.data(), wn, nullptr, 0, nullptr, &usedDefault);
-        if (n <= 0 || usedDefault) return Fail("bad_value", what + ": a character has no Windows-1252 code (the game reads this text as Windows-1252)");
-        out->assign(static_cast<size_t>(n), '\0');
-        WideCharToMultiByte(1252, WC_NO_BEST_FIT_CHARS, w.data(), wn, out->data(), n, nullptr, &usedDefault);
-        return true;
-    }
-
-    // Text for CIS1 / CIS2: UTF-8, as it is (what the editor writes); refused when it is not UTF-8 or holds a NUL.
+    // Text for CIS1 / CIS2 and VMAD names and strings: UTF-8, as it is (what the editor writes); refused when it is not
+    // UTF-8 or holds a NUL. Text `out` already holds that reads as the same text keeps its stored bytes (Windows-1252 or UTF-8).
     bool ToCondText(const std::string& utf8, const std::string& what, std::string* out) {
         if (utf8.find('\0') != std::string::npos) return Fail("bad_value", what + ": a NUL character would end the text there");
         if (!IsValidUtf8(reinterpret_cast<const uint8_t*>(utf8.data()), utf8.size())) return Fail("bad_value", what + ": not UTF-8 text");
+        if (!out->empty() && TextToUtf8(reinterpret_cast<const uint8_t*>(out->data()), out->size()) == utf8) return true;
         *out = utf8;
         return true;
     }
