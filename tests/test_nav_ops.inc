@@ -1826,7 +1826,8 @@ void TestCleanMastersWinners() {
         McResult same = McClean(w, McPatch(Wrld({{0x100, 0, 0, {{0x800, Flat(50, 5)}}, {}, {}}})), true, true);
         CHECK(same.r.ok && same.masters == (V{"Skyrim.esm"}));
     }
-    // Rule 3, a path list step: the patch's NAVI has a path through 000800.
+    // A path list step is not rule 3 (user's decision, 2026-11-30; the catalogue's NVPP has navmesh FormIDs and marker numbers, no triangle index): the patch's NAVI has a path
+    // through 000800, which A.esp wins, and a road marker on it; nothing of A.esp is named by FormID, so A.esp goes (the step keeps Skyrim.esm by rule 1 only).
     {
         Bytes paths;
         U32(&paths, 1);
@@ -1834,8 +1835,8 @@ void TestCleanMastersWinners() {
         U32(&paths, 0);
         Bytes navi = Group(Label("NAVI"), 0, Rec("NAVI", 0, 0x00012FB4, Join({Sub("NVER", Bytes{12, 0, 0, 0}), Sub("NVPP", paths)})));
         McResult m = McClean(w, McPatch(navi), true, true);
-        CHECK(m.r.ok && m.masters == (V{"Skyrim.esm", "A.esp"}));
-        CHECK(McNote(m.r, "A.esp", "rule 3"));
+        CHECK(m.r.ok && m.masters == (V{"Skyrim.esm"}));
+        CHECK(!McNote(m.r, "A.esp", "rule 3"));
         Bytes none = Group(Label("NAVI"), 0, Rec("NAVI", 0, 0x00012FB4, Join({Sub("NVER", Bytes{12, 0, 0, 0}), Sub("NVPP", Bytes(8, 0))})));
         McResult n = McClean(w, McPatch(none), true, true);
         CHECK(n.r.ok && n.masters == (V{"Skyrim.esm"}));
@@ -1913,7 +1914,7 @@ void TestCleanMastersWinners() {
         OpResult r3 = f.ed->Apply(Op(R"({"op":"clean-masters"})"));
         CHECK(r3.ok && MastersOfBytes(f.Out()).empty());
     }
-    // A path list the patch copied as the winning one has it depends on nothing the patch added: A.esp (the winner of 000800) is not kept for it.
+    // A path list, copied as the winning one has it or with one path more, keeps no master by rule 3: A.esp (the winner of 000800) is not kept for it either way.
     {
         NopsWorld w4(L"skqeedit_mcw4");
         SkyOpts o;
@@ -1929,7 +1930,7 @@ void TestCleanMastersWinners() {
         Bytes navi = Group(Label("NAVI"), 0, Rec("NAVI", 0, 0x00012FB4, Join({Sub("NVER", Bytes{12, 0, 0, 0}), Sub("NVPP", paths)})));
         McResult same = McClean(w4, McPatch(navi), true, true);
         CHECK(same.r.ok && same.masters == (V{"Skyrim.esm"}));
-        // One path more than the winner's: its steps count.
+        // One path more than the winner's: still no rule 3 (a step holds no triangle index).
         Bytes more;
         U32(&more, 2);
         U32(&more, 2), U32(&more, 0x800), U32(&more, 0x801);
@@ -1938,7 +1939,7 @@ void TestCleanMastersWinners() {
         U32(&more, 0x800), U32(&more, 0);
         Bytes navi2 = Group(Label("NAVI"), 0, Rec("NAVI", 0, 0x00012FB4, Join({Sub("NVER", Bytes{12, 0, 0, 0}), Sub("NVPP", more)})));
         McResult add = McClean(w4, McPatch(navi2), true, true);
-        CHECK(add.r.ok && add.masters == (V{"Skyrim.esm", "A.esp"}) && McNote(add.r, "A.esp", "rule 3"));
+        CHECK(add.r.ok && add.masters == (V{"Skyrim.esm"}) && !McNote(add.r, "A.esp", "rule 3"));
     }
 }
 
@@ -2172,11 +2173,12 @@ void TestNavOpsBlackbox17() {
         // The plugins whose copies of the patched navmeshes the patch's links were made against stay masters (the patch patches for them):
         // without them a check that reads the masters only sees Skyrim.esm's neighbours, whose triangle counts the links do not fit.
         // Update.esm stays for the door Update.esm:002F3C whose XNDP the patch removes. The navmesh info map (NAVI) never counts for rule 2; the
-        // re-routed paths of its NVPP have steps on navmeshes that Dawnguard.esm and JK's Whiterun's Outskirts win before the patch (rule 3), so those
-        // stay; HearthFires.esm and Dragonborn.esm go.
+        // re-routed paths of its NVPP have steps on navmeshes that Dawnguard.esm and JK's Whiterun's Outskirts win, but an NVPP step holds no triangle
+        // index, so it keeps no master by rule 3 (user's decision, 2026-11-30: only a FormID the master owns does); Dawnguard.esm, JK's Whiterun's Outskirts.esp, HearthFires.esm
+        // and Dragonborn.esm go.
         CHECK(Has(masters, "RynsWhiterunCityLimits.esp") && Has(masters, "JKs Ryns Whiterun Exterior.esp") &&
               Has(masters, "JKs Ryns Whiterun Exterior - CC Tundra Homestead patch.esp") && Has(masters, "Update.esm"));
-        CHECK(Has(masters, "Dawnguard.esm") && Has(masters, "JK's Whiterun's Outskirts.esp") && !Has(masters, "HearthFires.esm") && !Has(masters, "Dragonborn.esm"));
+        CHECK(!Has(masters, "Dawnguard.esm") && !Has(masters, "JK's Whiterun's Outskirts.esp") && !Has(masters, "HearthFires.esm") && !Has(masters, "Dragonborn.esm"));
     }
 }
 

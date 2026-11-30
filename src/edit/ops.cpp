@@ -12040,8 +12040,9 @@ const char* OpHelp() {
       copy of and the plugin's copy differs from it (the plugin carries that
       master's changes and has to load after it, whether or not that master's copy was the one winning before the
       plugin: a patch between two mods that only touches vanilla records keeps both; a copy identical to the master's adds nothing), or when a navmesh
-      of the plugin has edge links, or its navmesh info map path steps, into a
-      navmesh whose winner is that master's (triangle indexes; the winner is
+      of the plugin has edge links into a
+      navmesh whose winner is that master's (triangle indexes; path list (NVPP) steps hold none, so they keep a master only
+      through a FormID it owns; the winner is
       read from the load order up to the plugin with --load-order, else from the
       masters; a master whose copy wins among the plugin's own masters stays too,
       the view navmesh re-routes are built from; "winners_among_masters":true
@@ -12278,14 +12279,14 @@ const char* OpHelp() {
       any length per window, then the whole path searched again between its markers (no cap). Every bad step of a path is dealt with.
       navmesh_op.nvpp lists each change (path, markers, old steps, new steps, why). A route only runs through navmeshes of the plugin and its masters (the winning
       copies among them; a patch: the masters it already has from the scope step): no master is ever added for a route, and a path
-      they cannot bridge is in nvpp.unresolved. The NAVI judged and repaired is the plugin's own (the winning NAVI record), not the
-      runtime merge of the NAVI records of every plugin the game loads. A later plugin's path list that still names the navmesh is warned.
+      they cannot bridge is in nvpp.unresolved. NAVI is judged on the active plugin (the winning NAVI record among the plugin and its masters); a
+      later plugin's NAVI is never consulted, and a full load-order NAVI is not supported.
       A road marker on the navmesh, or a path for which no route exists, is the question nvpp_route (confirm: the marker and its
       paths are removed, the other markers' indices close up; the paths with no route are left and said in the warnings).
   {"op":"repair-nvpp"[,"navmesh":N|[N..]]}
       The road path list (NAVI.NVPP) that wins (the plugin's own, else the last one among its masters) is mended for every navmesh it names that is deleted, dropped to the
       bottom, has no edge links, is not a navmesh or is not there (the rules C-NAVM-050 to 053), and every hop no edge link joins (C-NAVM-054), or only for the navmeshes given: the paths through them are re-routed in
-      the plugin's NAVI as drop-navmesh does it. Needs --data and --load-order. Per-plugin NAVI (the winning record among the plugin and its masters), not the runtime merge of every plugin's NAVI (navmesh-world judges the last path list of a whole load order against that load order's winners, so it can report what this does not: a warning says so when nothing is found or a later plugin's list is the one the game uses); no master is added for a route. A road marker on one, or a path for which no route exists: the question nvpp_route.
+      the plugin's NAVI as drop-navmesh does it. Needs --data and --load-order. NAVI is judged on the active plugin (the winning record among the plugin and its masters); a later plugin's NAVI is never consulted and a full load-order NAVI is not supported; no master is added for a route. A road marker on one, or a path for which no route exists: the question nvpp_route.
   {"op":"delete-navmesh","navmesh":N[+ the finalize options]}
       A navmesh the plugin made (an override: not_owned, use drop-navmesh) is removed with every reference in the plugin: edge
       links to it in its navmeshes, the XNDP of doors that name it, its info entry and the list entries that name it. No record is

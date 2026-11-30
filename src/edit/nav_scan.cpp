@@ -812,20 +812,43 @@ void NavWorld::CheckNonParent(size_t idx, const Options& opt, std::vector<Findin
     }
 }
 
+// The graph member idx's path list is judged in: the winners among the member and its masters (through their own), in load order.
+navnvpp::ViewGraph* NavWorld::PathGraphOf(size_t idx) {
+    auto it = pathGraphs_.find(idx);
+    if (it != pathGraphs_.end()) return it->second.graph.get();
+    std::set<size_t> in{idx};
+    std::function<void(size_t)> walk = [&](size_t i) {
+        for (const std::string& m : members_[i]->plugin->mastersUtf8())
+            for (size_t j = 0; j < i; ++j)
+                if (LowerKey(members_[j]->name) == LowerKey(m) && in.insert(j).second) walk(j);
+    };
+    walk(idx);
+    PathWorld pw;
+    std::vector<std::shared_ptr<FileScan>> scans;
+    for (size_t j : in) scans.push_back(members_[j]->scan);
+    const View* view = &view_;
+    if (in.size() != members_.size()) {
+        pw.view = std::make_unique<View>(navfin::BuildView(scans));
+        view = pw.view.get();
+    }
+    pw.graph = std::make_unique<navnvpp::ViewGraph>(*view, std::move(scans));
+    navnvpp::ViewGraph* g = pw.graph.get();
+    pathGraphs_[idx] = std::move(pw);
+    return g;
+}
+
 // The road paths (NVPP) a plugin's NAVI holds: each navmesh a path or marker names that no path can use (one finding per navmesh and rule).
 void NavWorld::CheckPaths(size_t idx, const Options& opt, std::vector<Finding>* out) {
     if (!opt.Want("C-NAVM-050") && !opt.Want("C-NAVM-051") && !opt.Want("C-NAVM-052") && !opt.Want("C-NAVM-053") && !opt.Want("C-NAVM-054")) return;
     NavCache::Loaded* me = members_[idx];
     if (!me->scan->hasNavi) return;
-    // The game takes the path list of the last plugin that holds one: an earlier one is replaced whole, and judged for nothing.
-    if (!nvppOwnerDone_) {
-        nvppOwnerDone_ = true;
-        nvppOwner_ = members_.size();
-        for (size_t i = 0; i < members_.size(); ++i)
-            for (const auto& s : members_[i]->scan->naviSubs)
-                if (s.sig == "NVPP") nvppOwner_ = i;
-    }
-    if (idx != nvppOwner_) return;
+    // NAVI is judged on the member itself (user's decision, 2026-11-30): its own path list against the navmeshes of the member and its masters (through their
+    // own), never against a later plugin's records or NAVI. A full load-order NAVI is not supported. A member with no path list of its own is not judged.
+    bool hasOwn = false;
+    for (const auto& s : me->scan->naviSubs) hasOwn = hasOwn || s.sig == "NVPP";
+    if (!hasOwn) return;
+    navnvpp::ViewGraph* graph = PathGraphOf(idx);
+    if (!graph) return;
     for (const auto& sub : me->scan->naviSubs) {
         if (sub.sig != "NVPP") continue;
         navnvpp::Nvpp list;
@@ -840,12 +863,7 @@ void NavWorld::CheckPaths(size_t idx, const Options& opt, std::vector<Finding>* 
             }
             continue;
         }
-        if (!pathGraph_) {
-            std::vector<std::shared_ptr<FileScan>> scans;
-            for (NavCache::Loaded* m : members_) scans.push_back(m->scan);
-            pathGraph_ = std::make_unique<navnvpp::ViewGraph>(view_, std::move(scans));
-        }
-        for (const navnvpp::Problem& p : navnvpp::Problems(list, *pathGraph_)) {
+        for (const navnvpp::Problem& p : navnvpp::Problems(list, *graph)) {
             const char* rule = p.use == navnvpp::Use::Deleted ? "C-NAVM-050"
                                : p.use == navnvpp::Use::Dropped ? "C-NAVM-051"
                                : (p.use == navnvpp::Use::NoLinks || p.use == navnvpp::Use::NoGeometry) ? "C-NAVM-052"
@@ -867,7 +885,7 @@ void NavWorld::CheckPaths(size_t idx, const Options& opt, std::vector<Finding>* 
             out->push_back(std::move(f));
         }
         if (opt.Want("C-NAVM-054")) {
-            for (const navnvpp::Hop& h : navnvpp::UnlinkedHops(list, *pathGraph_)) {
+            for (const navnvpp::Hop& h : navnvpp::UnlinkedHops(list, *graph)) {
                 Finding f = Base("C-NAVM-054", idx, h.a);
                 if (const NavRef* r = Ref(h.a)) f.cell = CellText(r->cellKey);
                 std::string from, to;

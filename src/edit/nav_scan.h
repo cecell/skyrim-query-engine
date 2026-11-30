@@ -184,9 +184,12 @@ private:
     void CheckDoors(size_t idx, const Options& opt, std::vector<Finding>* out);
     void CheckNonParent(size_t idx, const Options& opt, std::vector<Finding>* out);
     void CheckPaths(size_t idx, const Options& opt, std::vector<Finding>* out);
-    std::unique_ptr<navnvpp::ViewGraph> pathGraph_;
-    size_t nvppOwner_ = 0;  // the last member that holds a path list (the one the game uses); members_.size() when none
-    bool nvppOwnerDone_ = false;
+    struct PathWorld {
+        std::unique_ptr<View> view;  // null: the world's own view (the member and its masters are every member)
+        std::unique_ptr<navnvpp::ViewGraph> graph;
+    };
+    std::map<size_t, PathWorld> pathGraphs_;  // per member: the graph its own path list is judged in
+    navnvpp::ViewGraph* PathGraphOf(size_t idx);
     Finding Base(const char* rule, size_t idx, const std::string& navKey);
 };
 

@@ -4,8 +4,11 @@
     //           (the plugin carries that master's changes and has to load after it, whether or not that copy is the one winning before the
     //           plugin: a patch between two mods that only touches vanilla records keeps both; this is the rule, accepted by the user);
     //           a copy identical to the master's adds no dependency;
-    //   rule 3: a navmesh of the plugin has an edge link, or a path list (NVPP) of its navmesh info map has a step, into a navmesh whose
-    //           winning copy before the plugin is that master's: the triangle indexes are that version's.
+    //   rule 3: a navmesh of the plugin has an edge link into a navmesh whose winning copy before the plugin is that master's: the
+    //           triangle indexes are that version's. A step of a path list (NVPP) of the navmesh info map is no such case: a step is a FormID
+    //           (a navmesh), a road marker is a FormID and the index of the marker (0 to the marker count less 1), and no step holds a triangle
+    //           index (catalogue: NAVI.NVPP paths.navmeshes, road_markers.navmesh and .index). NVPP steps keep a master by rule 1 only
+    //           (a FormID it owns).
     // Rule 2 reads the masters' files only. "Before the plugin" (rule 3) is the load order up to it (--load-order with --data; the plugin
     // not being in it: the whole list), else the plugin's own masters in list order (--data only). Rules 2 and 3 need the data folder:
     // a plugin where they could matter and no data folder is refused (needs_data); "winners":false judges by FormIDs only.
@@ -21,7 +24,7 @@
     std::vector<MasterKeepNote> masterKeeps_;
 
     // A dependency of the plugin on the winner of some record held by a master: a record it overrides (rule 2), or a navmesh
-    // or path list step it names with triangle indexes (rule 3).
+    // it has an edge link into, with triangle indexes (rule 3).
     struct MasterDep {
         int rule = 0;
         std::string key;      // the record whose winner matters (lower-case Owner.esm:XXXXXX)
@@ -29,44 +32,7 @@
         uint32_t id = 0;
         std::string example;  // what in the plugin depends on it
         uint32_t stored = 0;  // rule 2: the plugin's own record
-        std::string naviKey, sig;  // rule 3 from a path list: the NAVI, and the path (or "M:" + marker) the step is on
     };
-
-    // A path list (NVPP) read as keys: each path as its steps (lower-case Owner.esm:XXXXXX), and the road markers.
-    struct MasterNvpp {
-        std::vector<std::vector<std::string>> paths;
-        std::vector<std::string> markers;
-    };
-    MasterNvpp MasterNvppOf(const Plugin& pl, const uint8_t* d, size_t n) const {
-        MasterNvpp out;
-        auto u32 = [&](size_t p) { return static_cast<uint32_t>(d[p] | d[p + 1] << 8 | d[p + 2] << 16 | static_cast<uint32_t>(d[p + 3]) << 24); };
-        size_t p = 0;
-        if (n < 4) return out;
-        const uint32_t paths = u32(p);
-        p += 4;
-        for (uint32_t i = 0; i < paths; ++i) {
-            if (p + 4 > n) return out;
-            const uint32_t c = u32(p);
-            p += 4;
-            if (p + static_cast<uint64_t>(c) * 4 > n) return out;
-            std::vector<std::string> path;
-            for (uint32_t k = 0; k < c; ++k, p += 4) path.push_back(LowerKey(pl.FormKey(u32(p))));
-            out.paths.push_back(std::move(path));
-        }
-        if (p + 4 > n) return out;
-        const uint32_t markers = u32(p);
-        p += 4;
-        for (uint32_t i = 0; i < markers; ++i, p += 8) {
-            if (p + 8 > n) return out;
-            out.markers.push_back(LowerKey(pl.FormKey(u32(p))));
-        }
-        return out;
-    }
-    static std::string MasterPathSig(const std::vector<std::string>& path) {
-        std::string s;
-        for (const std::string& k : path) s += k + ">";
-        return s;
-    }
 
     // Whether two decoded values say the same for the master rules: unused and padding members and the OFST field are left out, a FormID
     // text ("Owner.esm:XXXXXX") compares without regard to the case of the owner's name, and where one plugin is localized a text against
@@ -145,7 +111,7 @@
         for (const Record& r : self->records()) {
             if (r.type == "TES4") continue;
             const std::string key = LowerKey(self->FormKey(r.formId));
-            if ((r.formId >> 24) < masters.size() && r.type != "NAVI") {  // the navmesh info map is one record every navmesh plugin overrides: its dependencies are rule 3's
+            if ((r.formId >> 24) < masters.size() && r.type != "NAVI") {  // the navmesh info map is one record every navmesh plugin overrides: it keeps a master by rule 1 only (a FormID it owns)
                 MasterDep d;
                 d.rule = 2, d.key = key, d.stored = r.formId;
                 d.example = r.type + " " + self->FormKey(r.formId) + " (an override)";
@@ -153,14 +119,14 @@
             }
             if ((r.flags & 0x20) != 0) continue;
             std::vector<Plugin::RawSub> subs;
-            if (r.type != "NAVM" && r.type != "NAVI") continue;
+            if (r.type != "NAVM") continue;
             if (!self->RawSubrecords(r, &subs)) continue;
-            auto addTarget = [&](uint32_t stored, const std::string& what, const std::string& naviKey = {}, const std::string& sig = {}) {
+            auto addTarget = [&](uint32_t stored, const std::string& what) {
                 if (stored == 0) return;
                 const std::string tk = LowerKey(self->FormKey(stored));
                 if (held.count(tk)) return;  // the plugin holds its own copy: the indexes are its own
                 MasterDep d;
-                d.rule = 3, d.key = tk, d.naviKey = naviKey, d.sig = sig;
+                d.rule = 3, d.key = tk;
                 d.example = what + " " + self->FormKey(stored);
                 deps.push_back(std::move(d));
             };
@@ -185,27 +151,6 @@
                         if (l.nav == 0 || l.nav > ids.size() || !seen.insert(l.nav).second) continue;
                         addTarget(ids[l.nav - 1], "NAVM " + self->FormKey(r.formId) + ": edge link (triangle " + std::to_string(l.tri) + ") into");
                     }
-                }
-            } else {
-                for (const Plugin::RawSub& sub : subs) {
-                    if (sub.sig != "NVPP") continue;
-                    // A step is a dependency of the patch only on a path the patch changed: the paths the winning NAVI before the patch already
-                    // has were copied, and their steps depend on nothing the patch added (the filter is below, where the winners are known).
-                    const MasterNvpp np = MasterNvppOf(*self, sub.bytes.data(), sub.bytes.size());
-                    const std::string nk = LowerKey(self->FormKey(r.formId));
-                    auto addKey = [&](const std::string& tk, const std::string& sig) {
-                        if (held.count(tk)) return;
-                        MasterDep d;
-                        d.rule = 3, d.key = tk, d.naviKey = nk, d.sig = sig;
-                        d.example = "NAVI " + self->FormKey(r.formId) + ": path step on " + tk;
-                        deps.push_back(std::move(d));
-                    };
-                    for (const auto& path : np.paths) {
-                        std::set<std::string> seen;
-                        for (const std::string& k : path)
-                            if (seen.insert(k).second) addKey(k, MasterPathSig(path));
-                    }
-                    for (const std::string& k : np.markers) addKey(k, "M:" + k);
                 }
             }
         }
@@ -404,7 +349,6 @@
         struct Judge {
             std::vector<std::string> ord;
             std::map<std::string, std::pair<const Opened*, std::string>> winners;  // key -> the last copy before this plugin
-            std::map<std::string, std::set<std::string>> naviSigs;  // a NAVI -> the paths (and markers) its winner before this plugin has
         };
         Judge jAll, jM;
         jAll.ord = order;
@@ -440,30 +384,9 @@
             }
             return j.winners[key] = w;
         };
-        auto sigsOf = [&](Judge& j, const std::string& naviKey) -> const std::set<std::string>& {
-            auto it = j.naviSigs.find(naviKey);
-            if (it != j.naviSigs.end()) return it->second;
-            std::set<std::string>& out = j.naviSigs[naviKey];
-            auto nw = winnerOf(j, naviKey);
-            if (!nw.first) return out;
-            std::string owner;
-            uint32_t id = 0;
-            splitKey(naviKey, &owner, &id);
-            const Record* nr = recordOf(*nw.first, owner, id);
-            std::vector<Plugin::RawSub> subs;
-            if (nr && nw.first->p->RawSubrecords(*nr, &subs))
-                for (const Plugin::RawSub& sub : subs) {
-                    if (sub.sig != "NVPP") continue;
-                    const MasterNvpp np = MasterNvppOf(*nw.first->p, sub.bytes.data(), sub.bytes.size());
-                    for (const auto& path : np.paths) out.insert(MasterPathSig(path));
-                    for (const std::string& k : np.markers) out.insert("M:" + k);
-                }
-            return out;
-        };
         for (const MasterDep* dp : toWalk) {
             const MasterDep& d = *dp;
             auto judge = [&](Judge& j, const char* view) {
-                if (!d.naviKey.empty() && sigsOf(j, d.naviKey).count(d.sig)) return;  // a path the patch copied as it was
                 auto w = winnerOf(j, d.key);
                 if (!w.first) return;
                 auto mi = masterIdx.find(Lower(w.second));

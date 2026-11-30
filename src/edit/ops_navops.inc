@@ -242,7 +242,7 @@
     // the work when `only` is given (keys), or is empty for every one.
     // A re-route never adds a master (user's decision, 2026-11-25: the NAVI of a plugin is built with what is present). The graph the routes are searched in is made of the winning copies
     // among the plugin itself and its masters (through their own), not of the whole load order; a path no navmesh of those bridges is reported (nvpp.unresolved), never mended with another plugin's.
-    // Findings and repairs are per plugin: the NAVI that wins among those files, not the runtime merge of the NAVI records of every plugin the game loads.
+    // NAVI is judged on the active plugin (user's decision, 2026-11-30): the NAVI that wins among the plugin and its masters. A later plugin's NAVI is never consulted; a full load-order NAVI is not supported.
     // `forced` is not used: the graph is the plugin and its masters (through their own), not only the files a finalize reads.
     bool NopNvppRepair(const std::map<std::string, navnvpp::Use>& assume, Value* rep, bool force, const std::vector<std::string>* forced = nullptr, bool all = false) {
         using namespace navfin;
@@ -288,76 +288,6 @@
         const std::vector<std::shared_ptr<FileScan>> before = scans;
         scans.push_back(selfScan);
 
-        // The path list the game uses can be a later plugin's, when the plugin sits inside the load order: that one is not changed here, and is said.
-        struct Later {
-            std::string name;
-            std::shared_ptr<FileScan> scan;
-            Bytes bytes;
-        };
-        Later later;
-        if (!e.dataDir_.empty() && !e.loadOrderPath_.empty()) {
-            skqe::BuildOptions bo;
-            bo.data = e.dataDir_;
-            bo.loadOrderFile = e.loadOrderPath_;
-            std::string lerr;
-            std::vector<std::string> missing;
-            const std::vector<std::string> order = skqe::LoadOrder(bo, nullptr, &lerr, &missing);
-            if (lerr.empty()) {
-                bool after = false;
-                bool docInOrder = false;
-                for (const std::string& n : order) docInOrder = docInOrder || LowerKey(n) == LowerKey(doc.name());
-                // A document that is in plugins.txt but not in the data folder is cut where the file lists it.
-                const std::set<std::string> afterDoc = docInOrder ? std::set<std::string>() : FinListedAfterDoc();
-                for (const std::string& n : order) {
-                    if (after || afterDoc.count(LowerKey(n))) {
-                        NavFile* f = NavOpenFile(cache, n);
-                        if (!f->plugin) continue;
-                        if (!f->scan) f->scan = ScanFile(*f->plugin, f->name);
-                        for (const auto& sub : f->scan->naviSubs)
-                            if (sub.sig == "NVPP") later = {f->name, f->scan, sub.bytes};
-                    }
-                    if (LowerKey(n) == LowerKey(doc.name())) after = true;
-                }
-            }
-        }
-        // Whether the later plugin's list still names one of these navmeshes: said as a warning (nothing of it is changed).
-        auto warnLater = [&](const std::set<std::string>& keys) {
-            if (later.name.empty() || keys.empty()) return;
-            navnvpp::Nvpp ll;
-            std::string lwhy;
-            const Plugin* lp = later.scan->plugin;
-            if (!navnvpp::Parse(later.bytes.data(), later.bytes.size(), [&](uint32_t st) { return navnvpp::ViewGraph::KeyIn(*lp, st); }, &ll, &lwhy)) {
-                Warn("the road path list (NVPP) of " + later.name + " (it loads after " + doc.name() + ", so the game uses it) does not read (" + lwhy + "): it was not looked at");
-                return;
-            }
-            std::set<std::string> named;
-            size_t paths = 0, markers = 0;
-            for (const auto& path : ll.paths) {
-                bool hit = false;
-                for (const navnvpp::Step& st : path)
-                    if (keys.count(st.key)) hit = true, named.insert(st.key);
-                paths += hit;
-            }
-            for (const navnvpp::Marker& m : ll.markers)
-                if (keys.count(m.nav.key)) ++markers, named.insert(m.nav.key);
-            if (paths == 0 && markers == 0) return;
-            std::string list;
-            for (const std::string& k : named) list += (list.empty() ? "" : ", ") + k;
-            Warn("the road path list (NVPP) of " + later.name + " loads after " + doc.name() + ", so the game uses it, and it still names " + list + " (" + std::to_string(paths) + " path(s), " +
-                 std::to_string(markers) + " road marker(s)): this run did not change it (mend it with repair-nvpp in a plugin that loads after it)");
-        };
-
-        // repair-nvpp judges the plugin's path list against the plugin and its masters; navmesh-world judges the last path list of a whole load order against that load order's winners.
-        // Said once per run, when a user comparing the two could be surprised (nothing found here, or the game uses a later plugin's list).
-        bool viewSaid = false;
-        auto warnView = [&](const std::string& why) {
-            if (!all || viewSaid) return;
-            viewSaid = true;
-            Warn("repair-nvpp judged the road path list against the navmeshes of " + doc.name() + " and its masters (through their own), as check and navmesh-report do, " + why +
-                 ". navmesh-world judges the runtime view instead: the last path list of the whole load order against that load order's winning navmeshes, so a navmesh a plugin that is not a master of " +
-                 doc.name() + " overrides or deletes is seen there and not here (nothing of the kind was judged by this run)");
-        };
-
         // The NVPP that wins among the files up to the plugin: the last file with one.
         const FileScan* srcScan = nullptr;
         Bytes nvppBytes;
@@ -371,7 +301,6 @@
         std::set<std::string> assumeKeys;
         for (const auto& kv : assume) assumeKeys.insert(kv.first);
         if (!srcScan) {
-            warnLater(assumeKeys);
             return true;
         }
         navnvpp::Nvpp list;
@@ -399,7 +328,6 @@
             if (pathsNaming == 0 && markersNaming == 0) {
                 rep->Set("nvpp_paths_naming_navmesh", Value::Int(0));
                 rep->Set("nvpp_road_markers_naming_navmesh", Value::Int(0));
-                warnLater(assumeKeys);
                 return true;
             }
         }
@@ -451,21 +379,12 @@
             for (const navnvpp::Hop& h : navnvpp::UnlinkedHops(list, graph))
                 if (hopKeys.empty() || hopKeys.count(h.a) || hopKeys.count(h.b)) ++unlinked;
         if (pathsNaming == 0 && markersNaming == 0 && unlinked == 0) {
-            warnLater(only);
             if (all) {
                 Value nv0 = Value::Map();
                 nv0.Set("source", Value::Str(srcScan->name));
-                nv0.Set("note", Value::Str("per-plugin NAVI: what the winning NAVI record of " + doc.name() + " and its masters holds, not the runtime merge of the NAVI records of every plugin (navmesh-world judges the last path list of a whole load order against that load order's winners)"));
+                nv0.Set("note", Value::Str("NAVI is judged on the active plugin: the winning NAVI record among " + doc.name() + " and its masters (a full load-order NAVI is not supported)"));
                 rep->Set("nvpp", std::move(nv0));
             }
-            warnView(std::string("and found nothing to mend") + (later.name.empty() ? std::string() : "; the game uses the list of " + later.name + ", which loads after " + doc.name()));
-            return true;
-        }
-        // A list that is not the one the game uses (a later plugin's wins) is not made in a plugin that has none: said instead.
-        if (!srcIsSelf && !later.name.empty()) {
-            warnLater(only);
-            warnView("; the game uses the list of " + later.name + ", which loads after " + doc.name());
-            Warn("the road path list (NVPP) the game uses is " + later.name + "'s, which loads after " + doc.name() + ": no list was made in " + doc.name() + " (it would not be used)");
             return true;
         }
         // A copied list names its owners, and they become masters (the copy needs them): but only the owners the copy still names once the unusable steps are gone, never one a
@@ -566,7 +485,7 @@
         }
         nv.Set("unresolved", std::move(un));
         nv.Set("paths_unresolved", Value::Int(static_cast<int64_t>(unresolvedPaths.size())));
-        nv.Set("note", Value::Str("per-plugin NAVI: what the winning NAVI record of " + doc.name() + " and its masters holds, not the runtime merge of the NAVI records of every plugin (navmesh-world judges the last path list of a whole load order against that load order's winners); "
+        nv.Set("note", Value::Str("NAVI is judged on the active plugin: the winning NAVI record among " + doc.name() + " and its masters (a full load-order NAVI is not supported); "
                                   "routes use only navmeshes of the plugin and its masters (no master is added for a route)"));
         nv.Set("markers_removed", NopStrList(properList(rr.markersRemoved)));
         nv.Set("paths_removed_with_markers", Value::Int(static_cast<int64_t>(rr.pathsRemoved)));
@@ -586,8 +505,6 @@
             Warn("NVPP path " + std::to_string(u.path) + (u.from.empty() ? std::string() : " (" + proper(u.from) + " to " + proper(u.to) + ")") +
                  (u.key2.empty() ? " still runs through " + proper(u.key) : " still has the hop " + proper(u.key) + " to " + proper(u.key2) + ", which no edge link joins") + ": " + u.why + " (left as it is: confirmed)");
         if (!rr.Changed()) {
-            warnLater(only);
-            warnView(std::string("and changed nothing") + (later.name.empty() ? std::string() : "; the game uses the list of " + later.name + ", which loads after " + doc.name()));
             return true;
         }
         // Written into the plugin's NAVI. A list read from another plugin has its FormIDs in that plugin's numbering: every step is named again.
@@ -648,8 +565,6 @@
              (unlinked ? " and " + std::to_string(unlinked) + " hop(s) no edge link joins" : std::string()) +
              (rr.markersRemoved.empty() ? std::string() : "; " + std::to_string(rr.markersRemoved.size()) + " road marker(s) and " + std::to_string(rr.pathsRemoved) + " path(s) removed (the other markers' indices close up)") +
              (mastersAdded.empty() ? std::string() : "; " + std::to_string(mastersAdded.size()) + " master(s) added because the path list copied from " + srcScan->name + " names their navmeshes") + " (see nvpp.rerouted)");
-        warnLater(only);
-        if (!later.name.empty()) warnView("; the game uses the list of " + later.name + ", which loads after " + doc.name());
         return true;
     }
 
