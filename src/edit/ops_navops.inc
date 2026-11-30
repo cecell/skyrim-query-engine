@@ -73,7 +73,7 @@
         s.push_back("Yes, 8: whatever else the finalize of the cell has to write is copied by it from the Scoped Plugins and listed (step8_added).");
         s.push_back("Yes, 9: the navmesh is dropped (every vertex down so the lowest is at -29999). Door markers: each load door whose teleport marker lay on the navmesh (as the load order's winning copy or the Dropped NAVM Plugin's had it) and now lies on no other live navmesh of the cell gets a new marker in front of it (door-markers fix, the default; door-markers report only lists them): the partner door's XTEL position and heading are written in the patch, up to 300 units from the door; a door with no place is listed in doors_for_manual_handling with the reason. Doors whose XNDP names the dropped navmesh are in the patch. Then the navmesh's cell (and the cell a moved marker lies in) is finalized in the patch, which rebuilds the navmesh info (NAVI); an XNDP that still names the dropped navmesh is taken off.");
         s.push_back("Yes, 10: records identical to the copy their masters give them (the last copy among the patch's masters) are removed, cells that hold changed children stay; then records identical to their defining master (clean-itm).");
-        s.push_back("Yes, 11: masters, last, after the cleaning and the navmesh info: a master stays when (1) a record left in the patch has a FormID of it, (2) a record left overrides a record whose winning copy before the patch (the load order up to it) is that master's (unless the patch's copy is the same record), or (3) a navmesh left has edge links, or the navmesh info map path steps, into a navmesh whose winning copy among the patch's masters (through their own; what is present, and where the re-routes were built) is that master's (the triangle indexes are that version's). The others are removed (clean-masters). masters_kept says which rule kept each and an example.");
+        s.push_back("Yes, 11: masters, last, after the cleaning and the navmesh info: a master stays when (1) a record left in the patch has a FormID of it, (2) a record left overrides a record whose winning copy before the patch (the load order up to it) is that master's (unless the patch's copy is the same record), or (3) a navmesh left has edge links into a navmesh whose winning copy among the patch's masters (through their own; what is present) is that master's (the triangle indexes are that version's). A step of the navmesh info map's path list holds no triangle index, so it is not rule 3; the patch's own path list keeps a master for a reason of its own (nvpp_route): when without it the list (judged as check judges it, C-NAVM-050 to 054) gets worse than with all the masters, the masters that fix it stay, unless they are present anyway as masters of a master that stays. The others are removed (clean-masters). masters_kept says which rule or reason kept each and an example.");
         Value l = Value::List();
         for (const std::string& x : s) l.Items().push_back(Value::Str(x));
         return l;
@@ -259,18 +259,7 @@
         const std::vector<std::string> fileNames = FinFileNames(&problems);
         Editor::NavCache& cache = NavIndex();
         // The plugin's masters (through their own): the only files the routes are searched in.
-        std::set<std::string> presentFiles;
-        {
-            std::function<void(const std::string&)> walk = [&](const std::string& name) {
-                if (!presentFiles.insert(LowerKey(name)).second) return;
-                bool mg = false;
-                std::vector<std::string> sub;
-                std::string mwhy;
-                if (e.MasterFactsOf(name, e.dataDir_, &mg, &sub, &mwhy))
-                    for (const std::string& m : sub) walk(m);
-            };
-            for (const std::string& m : e.masters_) walk(m);
-        }
+        const std::set<std::string> presentFiles = FinMasterClosure();
         std::vector<std::shared_ptr<FileScan>> scans;
         for (const std::string& name : fileNames) {
             if (!presentFiles.count(LowerKey(name))) continue;
@@ -1645,14 +1634,14 @@
             rep.Set("navi_lists_fixed", Value::Int(static_cast<int64_t>(listsFixed)));
         }
         // 11. masters, after the cleaning and the navmesh info are final: a master stays when a record that is left points at it (1), overrides
-        // a record it holds a different copy of (2), or has edge links or path steps into a navmesh whose winner is its (3).
-        // Records the cleaning removed need nothing. (OpCleanMasters has the rule.)
+        // a record it holds a different copy of (2), has edge links into a navmesh whose winner is its (3), or the plugin's own path list is valid only with its
+        // copies (nvpp_route). Records the cleaning removed need nothing. (OpCleanMasters has the rule.)
         {
             const std::vector<std::string> mastersBefore = e.masters_;
             Value cm = Value::Map();
             cm.Set("op", Value::Str("clean-masters"));
             cm.Set("report", Value::Bool(true));
-            cm.Set("winners_among_masters", Value::Bool(true));  // what is present: the view the re-routes were built from
+            cm.Set("winners_among_masters", Value::Bool(true));  // what is present: the plugin and its masters, through their own
             if (!OpCleanMasters(cm)) return false;
             std::vector<std::string> keptOther;
             Value keptList = Value::List();
@@ -1660,6 +1649,7 @@
                 Value kv = Value::Map();
                 kv.Set("master", Value::Str(k.master));
                 kv.Set("rule", Value::Int(k.rule));
+                if (!k.reason.empty()) kv.Set("reason", Value::Str(k.reason));
                 kv.Set("example", Value::Str(k.example));
                 keptList.Items().push_back(std::move(kv));
                 if (k.rule != 1) keptOther.push_back(k.master);

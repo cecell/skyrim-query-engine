@@ -1988,6 +1988,43 @@ void TestNavOpsDocNotInData() {
     CHECK(json.find("copied from Later.esp") == std::string::npos);
 }
 
+// NAVI is judged on the active plugin: a plugin with no NAVI of its own takes the path list (and the info entries it compares with) from the winner among its masters, never
+// from a plugin that is not its master, even when that plugin loads before it (U.esp stands for a patch like the unofficial one: it holds a NAVI, and Doc.esp does not have it as a master).
+void TestNavOpsNaviNotFromNonMaster() {
+    NopsWorld w(L"skqeedit_nops_h2");
+    SkyOpts so;
+    so.navi = true;
+    so.nvpp = true;
+    WriteSky(w, so);
+    {
+        // U.esp: master Skyrim.esm, a NAVI whose path list is one path through 000801 only (it differs from Skyrim.esm's), and an info entry for 000801.
+        Bytes body = Sub("NVER", Bytes{12, 0, 0, 0});
+        body = Join({body, Sub("NVMI", Nvmi({0x801}, EMesh()))});
+        Bytes paths;
+        U32(&paths, 1);
+        U32(&paths, 1), U32(&paths, 0x801);
+        U32(&paths, 0);
+        body = Join({body, Sub("NVPP", paths)});
+        WriteStub(w.dir / L"U.esp", 0, {"Skyrim.esm"}, Group(Label("NAVI"), 0, Rec("NAVI", 0, 0x00012FB4, body)));
+    }
+    WriteOverride(w, L"Doc.esp", 0, {"Skyrim.esm"}, {{0x100, 0, 0, {{0x800, Flat(7)}}, {}, {}}});
+    Bytes doc;
+    {
+        std::ifstream in(w.dir / L"Doc.esp", std::ios::binary);
+        doc.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+    w.LoadOrder({"U.esp", "Doc.esp"});
+    NopRun no(w, R"({"op":"drop-navmesh","navmesh":"Skyrim.esm:000800","patch":"no","confirm":["nvpp_route"]})", doc, "Doc.esp");
+    CHECK(no.r.ok);
+    if (!no.r.ok) printf("  %s: %s\n", no.r.code.c_str(), no.r.message.c_str());
+    if (!no.r.ok) return;
+    const std::string json = ResultJson(no.r);
+    CHECK(json.find("copied from U.esp") == std::string::npos);
+    CHECK(json.find("copied from Skyrim.esm") != std::string::npos);
+    // The masters stay what the plugin had: U.esp is not added by a copy of its NAVI.
+    CHECK(MastersOfBytes(no.Out()) == std::vector<std::string>({"Skyrim.esm"}));
+}
+
 // The path list is copied as it was; the result says how many paths the dropped navmesh is on and warns.
 void TestNavOpsNvppNote() {
     NopsWorld w(L"skqeedit_nops_b3g");
@@ -2156,7 +2193,8 @@ void TestNavOpsBlackbox17() {
     {
         const Bytes in = EmptyPatch();
         size_t failed = 0;
-        std::vector<std::string> masters;
+        std::vector<std::string> masters, kept;
+        bool routeKept = false;
         for (int i = 0; i < 12; ++i) {
             RealRun run(dataEnv, lo / L"Y1.plugins.txt",
                         R"({"op":"drop-navmesh","navmesh":"Skyrim.esm:0E8687","from":"JKs Ryns Whiterun Exterior - CC Tundra Homestead patch.esp","patch":"yes","scope":"pair","door-markers":"report","esl":"no","name":"NavDropPatchY1.esp"})",
@@ -2166,16 +2204,28 @@ void TestNavOpsBlackbox17() {
                 printf("  Y1 run %d: %s: %s\n", i, run.r.code.c_str(), run.r.message.c_str());
                 continue;
             }
-            if (masters.empty()) masters = MastersOfBytes(run.Out());
+            if (masters.empty()) {
+                masters = MastersOfBytes(run.Out());
+                if (const Value* mk = run.rep.Find("masters_kept"))
+                    for (const Value& k : mk->Items()) {
+                        const Value* rule = k.Find("rule");
+                        const Value* why = k.Find("reason");
+                        kept.push_back(k.Find("master")->AsString() + " (rule " + std::to_string(rule ? rule->AsInt() : 0) + (why ? ", " + why->AsString() : std::string()) + ")");
+                        if (why && why->AsString() == "nvpp_route") routeKept = true;
+                    }
+            }
         }
         CHECK(failed == 0);
+        for (const std::string& k : kept) printf("  Y1 kept: %s\n", k.c_str());
+        CHECK(!routeKept && masters.size() == 6);  // the path list's route needs no master here: the two that go are masters of masters the patch keeps
         CHECK(Has(masters, "ccEEJSSE001-Hstead.esm") && !Has(masters, "cceejsse001-hstead.esm"));
         // The plugins whose copies of the patched navmeshes the patch's links were made against stay masters (the patch patches for them):
         // without them a check that reads the masters only sees Skyrim.esm's neighbours, whose triangle counts the links do not fit.
         // Update.esm stays for the door Update.esm:002F3C whose XNDP the patch removes. The navmesh info map (NAVI) never counts for rule 2; the
         // re-routed paths of its NVPP have steps on navmeshes that Dawnguard.esm and JK's Whiterun's Outskirts win, but an NVPP step holds no triangle
-        // index, so it keeps no master by rule 3 (user's decision, 2026-11-30: only a FormID the master owns does); Dawnguard.esm, JK's Whiterun's Outskirts.esp, HearthFires.esm
-        // and Dragonborn.esm go.
+        // index, so it keeps no master by rule 3 (user's decision, 2026-11-30: only a FormID the master owns does). Dawnguard.esm and JK's Whiterun's Outskirts.esp go because they are
+        // masters of masters the patch keeps (Dawnguard.esm of ccEEJSSE001-Hstead.esm, RynsWhiterunCityLimits.esp and both JKs plugins; JK's Whiterun's Outskirts.esp of
+        // JKs Ryns Whiterun Exterior.esp), so the view the route was built in is the same without them (no nvpp_route keep); HearthFires.esm and Dragonborn.esm go as before.
         CHECK(Has(masters, "RynsWhiterunCityLimits.esp") && Has(masters, "JKs Ryns Whiterun Exterior.esp") &&
               Has(masters, "JKs Ryns Whiterun Exterior - CC Tundra Homestead patch.esp") && Has(masters, "Update.esm"));
         CHECK(!Has(masters, "Dawnguard.esm") && !Has(masters, "JK's Whiterun's Outskirts.esp") && !Has(masters, "HearthFires.esm") && !Has(masters, "Dragonborn.esm"));
@@ -2217,6 +2267,7 @@ void RunNavOpsTests() {
     TestCleanMastersWinners();
     TestNavOpsMasterCase();
     TestNavOpsDocNotInData();
+    TestNavOpsNaviNotFromNonMaster();
     TestNavOpsNvppNote();
     TestNavOpsBlackbox17();
 }

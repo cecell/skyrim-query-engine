@@ -6659,6 +6659,11 @@ struct Editor::Impl {
             }
             if (BoolOr(op, "winners", true)) {
                 if (!MasterWinnerNeeds(op, candidates, &needed, &unjudged)) return false;
+                // The masters left to take out may hold the copies the plugin's own road path list was routed over (nvpp_route).
+                std::set<size_t> removable;
+                for (size_t m : candidates)
+                    if (!needed.count(m) && !unjudged.count(m)) removable.insert(m);
+                if (!MasterRouteNeeds(op, removable, &needed, &unjudged)) return false;
             }
         }
         if (report) {
@@ -6674,7 +6679,7 @@ struct Editor::Impl {
             if (keep.count(Lower(e.masters_[mm]))) continue;
             if (MasterUsed(mm)) continue;
             if (auto n = needed.find(mm); n != needed.end()) {
-                res.notes.push_back(e.masters_[mm] + " is kept although nothing points at it (rule " + std::to_string(n->second.rule) + "): " + n->second.example);
+                res.notes.push_back(e.masters_[mm] + " is kept although nothing points at it (" + (n->second.reason.empty() ? "rule " + std::to_string(n->second.rule) : n->second.reason) + "): " + n->second.example);
                 continue;
             }
             if (auto u = unjudged.find(mm); u != unjudged.end()) {
@@ -12046,7 +12051,13 @@ const char* OpHelp() {
       read from the load order up to the plugin with --load-order, else from the
       masters; a master whose copy wins among the plugin's own masters stays too,
       the view navmesh re-routes are built from; "winners_among_masters":true
-      judges by that view alone, as the navmesh ops do). The masters' files come from the data folder: a plugin where
+      judges by that view alone, as the navmesh ops do). A plugin's own road path list
+      (NVPP) keeps a master for a reason of its own (nvpp_route, not a rule 3): the list is
+      judged as check does (C-NAVM-050 to 054) against the plugin and its masters through
+      their own, and a master that would be taken out stays when without it the judgement
+      is worse than with all of them (a route built over that master's copy of a navmesh);
+      a master still present as a master of a kept master is not needed for this, and
+      an irredundant set that fixes the judgement stays. The masters' files come from the data folder: a plugin where
       that could matter and no --data is refused (needs_data); a master whose
       file cannot be read stays with a warning. "winners":false judges by
       FormIDs only (no data needed). With HEDR below

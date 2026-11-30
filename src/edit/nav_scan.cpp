@@ -812,17 +812,31 @@ void NavWorld::CheckNonParent(size_t idx, const Options& opt, std::vector<Findin
     }
 }
 
-// The graph member idx's path list is judged in: the winners among the member and its masters (through their own), in load order.
-navnvpp::ViewGraph* NavWorld::PathGraphOf(size_t idx) {
-    auto it = pathGraphs_.find(idx);
-    if (it != pathGraphs_.end()) return it->second.graph.get();
+std::set<size_t> NavWorld::PathScope(size_t idx, std::string* missing) const {
     std::set<size_t> in{idx};
     std::function<void(size_t)> walk = [&](size_t i) {
-        for (const std::string& m : members_[i]->plugin->mastersUtf8())
+        for (const std::string& m : members_[i]->plugin->mastersUtf8()) {
+            bool found = false;
             for (size_t j = 0; j < i; ++j)
-                if (LowerKey(members_[j]->name) == LowerKey(m) && in.insert(j).second) walk(j);
+                if (LowerKey(members_[j]->name) == LowerKey(m)) {
+                    found = true;
+                    if (in.insert(j).second) walk(j);
+                }
+            if (!found && missing && missing->empty()) *missing = m;
+        }
     };
     walk(idx);
+    return in;
+}
+
+std::string NavWorld::PathsNotJudged(size_t idx) const {
+    std::string missing;
+    PathScope(idx, &missing);
+    return missing.empty() ? std::string() : missing + " is not in the list before " + members_[idx]->name;
+}
+
+// The graph the path list is judged in: the winners among the members `in` (the member and its masters, through their own), in load order.
+NavWorld::PathWorld NavWorld::PathGraphOf(const std::set<size_t>& in) {
     PathWorld pw;
     std::vector<std::shared_ptr<FileScan>> scans;
     for (size_t j : in) scans.push_back(members_[j]->scan);
@@ -832,31 +846,43 @@ navnvpp::ViewGraph* NavWorld::PathGraphOf(size_t idx) {
         view = pw.view.get();
     }
     pw.graph = std::make_unique<navnvpp::ViewGraph>(*view, std::move(scans));
-    navnvpp::ViewGraph* g = pw.graph.get();
-    pathGraphs_[idx] = std::move(pw);
-    return g;
+    return pw;
 }
 
-// The road paths (NVPP) a plugin's NAVI holds: each navmesh a path or marker names that no path can use (one finding per navmesh and rule).
+// The road paths (NVPP) the active plugin's NAVI has: each navmesh a path or marker names that no path can use (one finding per navmesh and rule). NAVI is judged on the
+// member itself (user's decision, 2026-11-30): its own path list against the navmeshes of the member and its masters (through their own), never against a later plugin's
+// records or NAVI. A full load-order NAVI is not supported. A member with no path list of its own is judged as repair-nvpp acts on it: the list that wins among it and its
+// masters, for the navmeshes the member itself holds a record of (it deletes or drops one the list names, or leaves it with no links). A member whose masters are not all
+// among the members before it is not judged (PathsNotJudged).
 void NavWorld::CheckPaths(size_t idx, const Options& opt, std::vector<Finding>* out) {
     if (!opt.Want("C-NAVM-050") && !opt.Want("C-NAVM-051") && !opt.Want("C-NAVM-052") && !opt.Want("C-NAVM-053") && !opt.Want("C-NAVM-054")) return;
     NavCache::Loaded* me = members_[idx];
-    if (!me->scan->hasNavi) return;
-    // NAVI is judged on the member itself (user's decision, 2026-11-30): its own path list against the navmeshes of the member and its masters (through their
-    // own), never against a later plugin's records or NAVI. A full load-order NAVI is not supported. A member with no path list of its own is not judged.
-    bool hasOwn = false;
-    for (const auto& s : me->scan->naviSubs) hasOwn = hasOwn || s.sig == "NVPP";
-    if (!hasOwn) return;
-    navnvpp::ViewGraph* graph = PathGraphOf(idx);
-    if (!graph) return;
-    for (const auto& sub : me->scan->naviSubs) {
+    std::string missing;
+    const std::set<size_t> in = PathScope(idx, &missing);
+    if (!missing.empty()) return;
+    // The path list: the member's own, else the one that wins among it and its masters (the last member of the scope that has one).
+    size_t src = SIZE_MAX;
+    for (size_t j : in)
+        for (const auto& s : members_[j]->scan->naviSubs)
+            if (s.sig == "NVPP") src = j;
+    if (src == SIZE_MAX) return;
+    const bool own = src == idx;
+    std::set<std::string> mine;  // not the member's own list: the navmeshes the member holds a record of
+    if (!own) {
+        for (const navfin::ScanNav& sn : me->scan->navs) mine.insert(sn.key);
+        if (mine.empty()) return;
+    }
+    const PathWorld pw = PathGraphOf(in);
+    navnvpp::ViewGraph* graph = pw.graph.get();
+    const std::string srcNote = own ? std::string() : " (the path list of " + members_[src]->name + ", which wins among " + me->name + " and its masters: " + me->name + " has none of its own)";
+    for (const auto& sub : members_[src]->scan->naviSubs) {
         if (sub.sig != "NVPP") continue;
         navnvpp::Nvpp list;
         std::string why;
-        const Plugin* pl = me->plugin.get();
+        const Plugin* pl = members_[src]->plugin.get();
         if (!navnvpp::Parse(sub.bytes.data(), sub.bytes.size(), [&](uint32_t st) { return navnvpp::ViewGraph::KeyIn(*pl, st); }, &list, &why)) {
-            // A list that does not read is said, not skipped (it is under the rule that says a path names nothing the game can follow).
-            if (opt.Want("C-NAVM-053")) {
+            // A list that does not read is said, not skipped (it is under the rule that says a path names nothing the game can follow). Another plugin's list is its own finding.
+            if (own && opt.Want("C-NAVM-053")) {
                 Finding f = Base("C-NAVM-053", idx, std::string());
                 f.what = "the navmesh path list (NVPP) does not read (" + why + "): none of its paths could be judged";
                 out->push_back(std::move(f));
@@ -864,6 +890,7 @@ void NavWorld::CheckPaths(size_t idx, const Options& opt, std::vector<Finding>* 
             continue;
         }
         for (const navnvpp::Problem& p : navnvpp::Problems(list, *graph)) {
+            if (!own && (p.key.empty() || !mine.count(p.key))) continue;
             const char* rule = p.use == navnvpp::Use::Deleted ? "C-NAVM-050"
                                : p.use == navnvpp::Use::Dropped ? "C-NAVM-051"
                                : (p.use == navnvpp::Use::NoLinks || p.use == navnvpp::Use::NoGeometry) ? "C-NAVM-052"
@@ -880,12 +907,13 @@ void NavWorld::CheckPaths(size_t idx, const Options& opt, std::vector<Finding>* 
                 if (p.paths.size() > 1) what += " and " + std::to_string(p.paths.size() - 1) + " more path(s)";
             }
             if (p.marker) what += p.paths.empty() ? " (it is a road marker)" : ", and it is a road marker";
-            f.what = what;
+            f.what = what + srcNote;
             f.other = p.paths.empty() ? std::string() : std::to_string(p.paths.size()) + " path(s)";
             out->push_back(std::move(f));
         }
         if (opt.Want("C-NAVM-054")) {
             for (const navnvpp::Hop& h : navnvpp::UnlinkedHops(list, *graph)) {
+                if (!own && !mine.count(h.a) && !mine.count(h.b)) continue;
                 Finding f = Base("C-NAVM-054", idx, h.a);
                 if (const NavRef* r = Ref(h.a)) f.cell = CellText(r->cellKey);
                 std::string from, to;
@@ -893,7 +921,7 @@ void NavWorld::CheckPaths(size_t idx, const Options& opt, std::vector<Finding>* 
                 std::string what = "the navmesh path list goes from " + cache_.Proper(h.a) + " to " + cache_.Proper(h.b) + ", but no edge link of the first leads to the second: path " + std::to_string(h.paths[0]) +
                                    (from.empty() ? std::string() : " (" + cache_.Proper(from) + " to " + cache_.Proper(to) + ")");
                 if (h.paths.size() > 1) what += " and " + std::to_string(h.paths.size() - 1) + " more path(s)";
-                f.what = what;
+                f.what = what + srcNote;
                 f.other = std::to_string(h.paths.size()) + " path(s)";
                 out->push_back(std::move(f));
             }

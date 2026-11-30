@@ -81,8 +81,9 @@ int CmdNavReport(const std::vector<std::wstring>& args) {
 }
 
 // navmesh-world --plugins <file with one plugin path per line, in load order> [--member N | --all] --csv <file> [--mirrors] [--rule ID,..]
-// The checks of one load order plugins, judged against the winners of the whole list (not only the masters): the findings of the
-// last plugin (default), of plugin number N (0 is the first), or of every plugin, one row each.
+// The checks of one load order plugins, judged against the winners of the whole list (not only the masters; the road path rules C-NAVM-050 to 054 are the
+// exception: each plugin's own NAVI against it and its masters): the findings of the last plugin (default), of plugin number N (0 is the first), or of every
+// plugin, one row each.
 int CmdNavWorld(const std::vector<std::wstring>& args) {
     std::wstring list, csvPath;
     long member = -1;
@@ -158,6 +159,9 @@ int CmdNavWorld(const std::vector<std::wstring>& args) {
     for (size_t idx = 0; idx < members.size(); ++idx) {
         if (!all && idx != (member >= 0 ? static_cast<size_t>(member) : members.size() - 1)) continue;
         std::vector<skqe::edit::navscan::Finding> fs2;
+        if (const std::string np = world.PathsNotJudged(idx); !np.empty() && (only.empty() || only.count("C-NAVM-050") || only.count("C-NAVM-051") || only.count("C-NAVM-052") ||
+                                                                          only.count("C-NAVM-053") || only.count("C-NAVM-054")))
+            printf("navmesh-world: %s: the road path rules (C-NAVM-050 to 054) were not judged: %s\n", Narrow(fs::path(paths[idx]).filename().wstring()).c_str(), np.c_str());
         world.CheckMember(idx, opt, &fs2);
         for (const auto& f : fs2) {
             fprintf(csv, "%s,%s,%s,%s,%lld,%lld,%lld,%lld,%s,%d,%s\n", CsvField(f.plugin).c_str(), f.rule.c_str(), f.nav.c_str(), CsvField(f.cell).c_str(), static_cast<long long>(f.tri),

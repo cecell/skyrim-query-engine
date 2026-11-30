@@ -2536,7 +2536,10 @@ was not asked to change as it was.
       folder), then plugins.txt.
   skqeedit navmesh-world --plugins <list file> --csv <out.csv> [--member N | --all] [--mirrors] [--flip] [--rule ID,..]
       The navmesh rules (C-NAVM-018 to 055) over a load order given as a list of plugin paths: the findings of the last
-      plugin, of plugin N or of every plugin, judged against the winners of the whole list.
+      plugin, of plugin N or of every plugin, judged against the winners of the whole list (the road path rules
+      C-NAVM-050 to 054: each plugin's own NAVI against it and its masters, through their own; a plugin with no
+      path list of its own is judged for the navmeshes it holds a record of, against the list that wins among it
+      and its masters; one whose master is not in the list before it is not judged for these rules, and it is said).
 )");
     puts(R"(  skqeedit profile <plugin|folder>... [--list file] [--data <folder>]... [--load-order plugins.txt] [--json | --csv] [--out <folder>]
                    [--bash-tags-csv <file>] [--shard i/n] [--threads N] [--tag-lists ordered|unordered] [--tags-compat analyzer] [--base-copy winning|defining] [--include-bethesda] [--pending-mb N] [--no-itm] [--no-tags] [--tags <csv>] [--itm-masters <folder>] [--evidence N] [--ccc <Skyrim.ccc>]

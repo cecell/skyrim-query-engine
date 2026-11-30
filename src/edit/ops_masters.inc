@@ -8,17 +8,23 @@
     //           triangle indexes are that version's. A step of a path list (NVPP) of the navmesh info map is no such case: a step is a FormID
     //           (a navmesh), a road marker is a FormID and the index of the marker (0 to the marker count less 1), and no step holds a triangle
     //           index (catalogue: NAVI.NVPP paths.navmeshes, road_markers.navmesh and .index). NVPP steps keep a master by rule 1 only
-    //           (a FormID it owns).
+    //           (a FormID it owns);
+    //   nvpp_route (a reason of its own, not a rule 3): the plugin's own path list is judged (C-NAVM-050 to 054, as check does) against the
+    //           navmeshes of the plugin and its masters, through their own. A master the choices above would take out stays when without it
+    //           that judgement gets worse than against all the masters: a route built over its copy of a navmesh is valid only while that copy
+    //           wins in the view. An irredundant set of such masters is put back; a master that is still present as a master of a master the
+    //           plugin keeps is not needed for this. "winners":false does not look at it.
     // Rule 2 reads the masters' files only. "Before the plugin" (rule 3) is the load order up to it (--load-order with --data; the plugin
     // not being in it: the whole list), else the plugin's own masters in list order (--data only). Rules 2 and 3 need the data folder:
     // a plugin where they could matter and no data folder is refused (needs_data); "winners":false judges by FormIDs only.
-// Rule 3 also keeps a master whose copy wins among the plugin's own masters (through theirs): that is the view a navmesh re-route is built
-// from. "winners_among_masters":true (the navmesh ops' master step) judges by that view alone.
+// Rule 3 also keeps a master whose copy wins among the plugin's own masters (through theirs): the plugin and what it has present (the NAVI of a
+// plugin is built with what is present). "winners_among_masters":true (the navmesh ops' master step) judges by that view alone.
 
     struct MasterKeepNote {
         std::string master;
-        int rule = 0;  // 1, 2 or 3
+        int rule = 0;  // 1, 2 or 3; 4: the route of the plugin's own path list (reason "nvpp_route")
         std::string example;
+        std::string reason;  // rule 4: "nvpp_route"
     };
     // What OpCleanMasters kept, one entry per master that stayed (filled when the op says "report").
     std::vector<MasterKeepNote> masterKeeps_;
@@ -341,10 +347,10 @@
         std::map<std::string, size_t> masterIdx;
         for (size_t i = 0; i < masters.size(); ++i) masterIdx[Lower(masters[i])] = i;
         std::set<std::string> unreadable;  // plugins of the order that cannot be opened: a winner may be misjudged
-        // Two views of "before this plugin": the load order up to it, and the plugin's masters (through their own) only, which is where a navmesh
-        // re-route is searched (the NAVI of a plugin is built with what is present). The navmesh ops judge by the second alone: a master a route
-        // step was built on is never dropped because a plugin the patch does not have as a master overrides the same navmesh. clean-masters
-        // keeps both: a master is also kept when its copy is the winner among the plugin's masters.
+        // Two views of "before this plugin": the load order up to it, and the plugin's masters (through their own) only, which is what the plugin has
+        // present. The navmesh ops judge by the second alone: a master is not kept because a plugin the patch does not have as a master overrides
+        // the same navmesh. clean-masters keeps both: a master is also kept when its copy is the winner among the plugin's masters. (The route
+        // of the plugin's own path list is not judged here: MasterRouteNeeds does it, in both modes.)
         const bool mastersOnly = BoolOr(op, "winners_among_masters", false);
         struct Judge {
             std::vector<std::string> ord;
@@ -401,5 +407,183 @@
         if (!unreadable.empty())
             unjudgeAll(std::to_string(unreadable.size()) + " plugin(s) of the load order could not be read (" + *unreadable.begin() + (unreadable.size() > 1 ? ", ..." : "") +
                        "), so a winner may be misjudged");
+        return true;
+    }
+
+    // The rule id a path list problem is shown with (the one check gives it).
+    static const char* MasterRouteRule(navnvpp::Use u) {
+        return u == navnvpp::Use::Deleted ? "C-NAVM-050"
+               : u == navnvpp::Use::Dropped ? "C-NAVM-051"
+               : (u == navnvpp::Use::NoLinks || u == navnvpp::Use::NoGeometry) ? "C-NAVM-052"
+                                                                               : "C-NAVM-053";
+    }
+
+    // nvpp_route: which of the masters `removable` (indexes: the ones the other rules would take out) the plugin's own path list still needs. The list is judged
+    // (rules C-NAVM-050 to 054, as check judges it) against the winners among the plugin and its masters (through their own), once with every master (what the route was built
+    // in) and once without the removable ones; a problem the second view has and the first has not is a route that master's copies made valid. The masters put back are an
+    // irredundant set that brings the second view to the first's answer; a master still present as a master of a master that stays is never one of them (it is in the view anyway).
+    // *kept: master index -> note (rule 4). A plugin with no path list of its own, or no master to take out, reads nothing.
+    bool MasterRouteNeeds(const Value& op, const std::set<size_t>& removable, std::map<size_t, MasterKeepNote>* kept, std::map<size_t, std::string>* unjudged) {
+        using namespace navfin;
+        if (removable.empty()) return true;
+        std::string err;
+        Bytes selfBytes;
+        if (!doc.Serialize(&selfBytes, WriteOptions(), &err)) return Fail("internal", "the plugin does not serialize: " + err);
+        std::unique_ptr<Plugin> self = Plugin::FromMemory(selfBytes.data(), selfBytes.size(), doc.name(), cat, &err);
+        if (!self) return Fail("internal", "the plugin does not read back: " + err);
+        std::shared_ptr<FileScan> selfScan = ScanFile(*self, doc.name());
+        const Plugin::RawSub* ownSub = nullptr;
+        for (const auto& sub : selfScan->naviSubs)
+            if (sub.sig == "NVPP") ownSub = &sub;
+        if (!ownSub) return true;
+        navnvpp::Nvpp list;
+        std::string why;
+        if (!navnvpp::Parse(ownSub->bytes.data(), ownSub->bytes.size(), [&](uint32_t st) { return navnvpp::ViewGraph::KeyIn(*self, st); }, &list, &why)) return true;  // a list that does not read is check's to say
+        if (list.paths.empty() && list.markers.empty()) return true;
+        const std::wstring dir = DataDir(op);
+        if (dir.empty())
+            return Fail("needs_data", doc.name() + " has a road path list (NVPP), and which masters it still needs for it depends on what those masters hold: give --data (and --load-order), or \"winners\":false to judge by FormIDs only");
+        const std::vector<std::string> masters = self->mastersUtf8();
+        auto unjudgeAll = [&](const std::string& m) {
+            for (size_t i : removable) (*unjudged)[i] = m;
+        };
+        std::map<std::string, std::unique_ptr<Plugin>> local;
+        std::map<std::string, std::shared_ptr<FileScan>> localScans;
+        auto openPlugin = [&](const std::string& name) -> const Plugin* {
+            if (dir == e.dataDir_) {
+                NavFile* f = NavOpenFile(NavIndex(), name);
+                return f->plugin.get();
+            }
+            const std::string low = Lower(name);
+            auto it = local.find(low);
+            if (it != local.end()) return it->second.get();
+            std::string oerr;
+            std::wstring p = dir;
+            if (!p.empty() && p.back() != L'\\' && p.back() != L'/') p += L'\\';
+            p += WidenUtf8(name);
+            std::unique_ptr<Plugin> pl = GetFileAttributesW(p.c_str()) == INVALID_FILE_ATTRIBUTES ? nullptr : Plugin::Open(p, cat, &oerr);
+            return (local[low] = std::move(pl)).get();
+        };
+        auto scanOf = [&](const std::string& name) -> std::shared_ptr<FileScan> {
+            if (dir == e.dataDir_) {
+                NavFile* f = NavOpenFile(NavIndex(), name);
+                if (!f->plugin) return nullptr;
+                if (!f->scan) f->scan = ScanFile(*f->plugin, f->name);
+                return f->scan;
+            }
+            const Plugin* p = openPlugin(name);
+            if (!p) return nullptr;
+            auto it = localScans.find(Lower(name));
+            if (it == localScans.end()) it = localScans.emplace(Lower(name), ScanFile(*p, name)).first;
+            return it->second;
+        };
+        // Every plugin the masters bring (through their own), a master before the plugins that have it; the load order places them when there is one.
+        std::vector<std::string> dfs;
+        std::set<std::string> seen;
+        bool unreadable = false;
+        std::function<void(const std::string&)> walk = [&](const std::string& name) {
+            if (!seen.insert(Lower(name)).second) return;
+            const Plugin* p = openPlugin(name);
+            if (!p) {
+                unreadable = true;
+                return;
+            }
+            for (const std::string& mm : p->mastersUtf8()) walk(mm);
+            dfs.push_back(name);
+        };
+        for (const std::string& m : masters) walk(m);
+        if (unreadable) {
+            unjudgeAll("a master (or one of their masters) could not be read from the data folder, so the plugin's road path list could not be judged without it");
+            return true;
+        }
+        std::vector<std::string> order;
+        if (!e.loadOrderPath_.empty()) {
+            skqe::BuildOptions bo;
+            bo.data = dir;
+            bo.loadOrderFile = e.loadOrderPath_;
+            std::string lerr;
+            std::vector<std::string> missing;
+            const std::vector<std::string> all = skqe::LoadOrder(bo, nullptr, &lerr, &missing);
+            if (lerr.empty()) {
+                std::set<std::string> have;
+                for (const std::string& n : all) {
+                    if (Lower(n) == Lower(doc.name())) break;
+                    if (seen.count(Lower(n)) && have.insert(Lower(n)).second) order.push_back(n);
+                }
+            }
+        }
+        {
+            // What the list does not place goes after the placed plugins, in master order.
+            std::set<std::string> have;
+            for (const std::string& n : order) have.insert(Lower(n));
+            for (const std::string& n : dfs)
+                if (have.insert(Lower(n)).second) order.push_back(n);
+        }
+        // The plugins present when the masters `idx` are the plugin's masters: those masters and theirs.
+        auto closure = [&](const std::set<size_t>& idx) {
+            std::set<std::string> in;
+            std::function<void(const std::string&)> add = [&](const std::string& name) {
+                if (!in.insert(Lower(name)).second) return;
+                if (const Plugin* p = openPlugin(name))
+                    for (const std::string& mm : p->mastersUtf8()) add(mm);
+            };
+            for (size_t i : idx) add(masters[i]);
+            return in;
+        };
+        // What the plugin's own list gets from check against those plugins: one entry per problem (signature -> text).
+        auto judge = [&](const std::set<std::string>& present) {
+            std::vector<std::shared_ptr<FileScan>> scans;
+            for (const std::string& n : order)
+                if (present.count(Lower(n)))
+                    if (std::shared_ptr<FileScan> sc = scanOf(n)) scans.push_back(sc);
+            scans.push_back(selfScan);
+            View view = BuildView(scans);
+            navnvpp::ViewGraph graph(view, scans);
+            std::map<std::string, std::string> out;
+            for (const navnvpp::Problem& p : navnvpp::Problems(list, graph)) {
+                const std::string name = p.key.empty() ? std::string("the null reference") : p.key;
+                out[std::string("P|") + MasterRouteRule(p.use) + "|" + p.key] = std::string(MasterRouteRule(p.use)) + " on " + name + " (" + navnvpp::UseText(p.use) + ")";
+            }
+            for (const navnvpp::Hop& h : navnvpp::UnlinkedHops(list, graph)) out["H|" + h.a + "|" + h.b] = "C-NAVM-054 from " + h.a + " to " + h.b + " (no edge link joins them)";
+            return out;
+        };
+        std::set<size_t> all;
+        for (size_t i = 0; i < masters.size(); ++i) all.insert(i);
+        const std::map<std::string, std::string> baseline = judge(closure(all));
+        std::set<size_t> stay;  // the masters that stay whatever the route says
+        for (size_t i = 0; i < masters.size(); ++i)
+            if (!removable.count(i)) stay.insert(i);
+        // How many problems the view of the masters `keptSet` has that the view of all of them has not (first: the first of them, as text).
+        auto worse = [&](const std::set<size_t>& keptSet, std::string* first) {
+            const std::map<std::string, std::string> now = judge(closure(keptSet));
+            size_t n = 0;
+            for (const auto& [sig, text] : now)
+                if (!baseline.count(sig)) {
+                    if (first && n == 0) *first = text;
+                    ++n;
+                }
+            return n;
+        };
+        if (worse(stay, nullptr) == 0) return true;
+        // Put back what is missing: start from all of the masters (nothing worse), then let go of every master the view does without.
+        std::set<size_t> cur = all;
+        for (size_t i : removable) {
+            std::set<size_t> without = cur;
+            without.erase(i);
+            if (worse(without, nullptr) == 0) cur = without;
+        }
+        for (size_t i : removable) {
+            if (!cur.count(i)) continue;
+            std::set<size_t> without = cur;
+            without.erase(i);
+            std::string first;
+            worse(without, &first);
+            MasterKeepNote n;
+            n.master = masters[i];
+            n.rule = 4;
+            n.reason = "nvpp_route";
+            n.example = "the road path list (NVPP) of " + doc.name() + " is valid only with " + masters[i] + "'s copies of navmeshes in the view: without it check would find " + first;
+            (*kept)[i] = std::move(n);
+        }
         return true;
     }

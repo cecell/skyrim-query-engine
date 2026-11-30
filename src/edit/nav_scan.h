@@ -124,6 +124,9 @@ public:
 
     // Every finding for the records members()[idx] holds.
     void CheckMember(size_t idx, const Options& opt, std::vector<Finding>* out);
+    // Empty when the road path rules (C-NAVM-050 to 054) are judged for members()[idx]; else why not: a master of it (or of its masters) is not a member before it, so the view
+    // its path list is judged in would be smaller than the one the game has (check turns the rules off the same way).
+    std::string PathsNotJudged(size_t idx) const;
 
     // --- what the report reads ------------------------------------------------------------------------------------------
     struct NavRef {
@@ -188,8 +191,11 @@ private:
         std::unique_ptr<View> view;  // null: the world's own view (the member and its masters are every member)
         std::unique_ptr<navnvpp::ViewGraph> graph;
     };
-    std::map<size_t, PathWorld> pathGraphs_;  // per member: the graph its own path list is judged in
-    navnvpp::ViewGraph* PathGraphOf(size_t idx);
+    // The members a path list of member idx is judged with: itself and its masters (through their own) among the members before it. *missing: the first master (by name)
+    // of those that is not a member before it (empty: none).
+    std::set<size_t> PathScope(size_t idx, std::string* missing) const;
+    // The graph over the members `in` (kept only while one member is judged: nothing is cached, so a large load order does not hold a view per plugin).
+    PathWorld PathGraphOf(const std::set<size_t>& in);
     Finding Base(const char* rule, size_t idx, const std::string& navKey);
 };
 

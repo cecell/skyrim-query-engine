@@ -207,6 +207,23 @@
         return names;
     }
 
+    // The plugins this plugin has present: its masters and theirs (lower-case names). The navmesh info map (NAVI) of a plugin is built from these only (user's decision,
+    // 2026-11-25 and 2026-11-30: the NAVI of a plugin is built with what is present, on the active plugin; a plugin that is not a master is never a source, whatever the
+    // load order says).
+    std::set<std::string> FinMasterClosure() {
+        std::set<std::string> present;
+        std::function<void(const std::string&)> walk = [&](const std::string& name) {
+            if (!present.insert(LowerKey(name)).second) return;
+            bool mg = false;
+            std::vector<std::string> sub;
+            std::string mwhy;
+            if (e.MasterFactsOf(name, e.dataDir_, &mg, &sub, &mwhy))
+                for (const std::string& m : sub) walk(m);
+        };
+        for (const std::string& m : e.masters_) walk(m);
+        return present;
+    }
+
     // The plugins after this one in the load order (SetLoadOrderPath); empty without one, or when this plugin is not in it.
     std::vector<std::string> FinLaterNames() {
         std::vector<std::string> later;
@@ -327,6 +344,15 @@
             if (!ids.proper.count(low)) ids.proper[low] = m;
         }
         View view = BuildView(scans);
+        // The navmesh info map (the path list and the info entries compared with) comes from the plugin itself, else from the winner among its masters (through their own):
+        // never from a plugin that is not a master, though the finalize reads the wider load order for the navmeshes and doors.
+        std::vector<std::shared_ptr<FileScan>> naviScans;
+        {
+            const std::set<std::string> present = FinMasterClosure();
+            for (const std::shared_ptr<FileScan>& sc : scans)
+                if (sc == selfScan || present.count(LowerKey(sc->name))) naviScans.push_back(sc);
+        }
+        const View naviView = BuildView(naviScans);
         auto cellIt = view.cells.find(cellKey);
         if (cellIt == view.cells.end() || view.Cell(cellIt->second).deleted)
             return Fail("not_found", cellText + " is not a cell of this load order (the masters, the plugins before " + doc.name() + ", and " + doc.name() + ")");
@@ -410,8 +436,8 @@
         }
         // Navmeshes that hold a portal into the cell's navmeshes by their info entries but are not in the cells above.
         auto baselineOf = [&](const std::string navKey, Nvmi* out) -> bool {
-            auto it = view.nvmi.find(navKey);
-            if (it == view.nvmi.end()) return false;
+            auto it = naviView.nvmi.find(navKey);
+            if (it == naviView.nvmi.end()) return false;
             const Plugin* pl = it->second.file->plugin;
             std::string why;
             return ParseNvmi(it->second.file->naviSubs[it->second.sub].bytes.data(), it->second.file->naviSubs[it->second.sub].bytes.size(), handleOfIn(pl), out, &why);
@@ -1040,7 +1066,7 @@
             }
             ni.Set("island_box_only", std::move(bo));
             ni.Set("bounds_cells", std::move(bc));
-            ni.Set("nvpp", Value::Str(view.lastNavi ? "copied from " + view.lastNavi->name + " (not recomputed)" : std::string("no NAVI in the load order")));
+            ni.Set("nvpp", Value::Str(naviView.lastNavi ? "copied from " + naviView.lastNavi->name + " (not recomputed)" : std::string("no NAVI in " + doc.name() + " or its masters")));
             rep.Set("navi", std::move(ni));
         }
         res.counts["navmeshes_changed"] = out.changed.size();
@@ -1055,8 +1081,8 @@
                  "so that the neighbours no longer sit on the edges they belong to; " + std::to_string(turned) + " turned over here (clockwise rewind does what the Creation Kit does; the default only lists them: write counter-clockwise triangles instead)");
         }
         if (!out.oneWay.empty()) Warn(std::to_string(out.oneWay.size()) + " one-way portal(s) into the cell's navmeshes (no portal back) were removed");
-        if (view.lastNavi && !naviWrites.empty()) Warn("NVPP (the road path list) is copied as the last NAVI has it, not recomputed (paths through a navmesh this run deletes are re-routed)");
-        if (!view.lastNavi && !naviWrites.empty()) Warn("no plugin of the load order has a NAVI record: the navmesh info entries were not written");
+        if (naviView.lastNavi && !naviWrites.empty()) Warn("NVPP (the road path list) is copied as the NAVI that wins among " + doc.name() + " and its masters has it, not recomputed (paths through a navmesh this run deletes are re-routed)");
+        if (!naviView.lastNavi && !naviWrites.empty()) Warn("neither " + doc.name() + " nor its masters have a NAVI record: the navmesh info entries were not written");
 
         {
             Value em = Value::List();
@@ -1235,8 +1261,8 @@
             Changed(navName(d.door), "finalize-navmesh", "XNDP", d.base->hasXndp ? "set" : "none", navName(d.want.nav) + " triangle " + std::to_string(d.want.tri));
         }
         // 4. The navmesh info map.
-        if (!naviWrites.empty() && view.lastNavi) {
-            const FileScan* src = view.lastNavi;
+        if (!naviWrites.empty() && naviView.lastNavi) {
+            const FileScan* src = naviView.lastNavi;
             Path np;
             bool fresh = false;
             {

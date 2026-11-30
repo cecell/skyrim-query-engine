@@ -660,6 +660,23 @@ std::string DropOp(uint32_t id, const char* extra = "") {
 
 std::string Report(const OpResult& r) { return ResultJson(r); }
 
+// The C-NAVM-050..054 findings the plugin `out` gets from check (its own path list against it and its masters): written next to its masters under `name`, judged
+// as the member after `before` (the plugins of the load order up to it).
+size_t PathFindings(navops_tests::NopsWorld& w, const Bytes& out, const char* name, std::vector<const char*> before) {
+    WriteBytes(w.dir / name, out);
+    navscan::NavCache cache(g_catalog, {w.dir.wstring()});
+    std::string why;
+    std::vector<navscan::NavCache::Loaded*> members;
+    before.push_back(name);
+    for (const char* n : before) members.push_back(cache.Get(n, &why));
+    navscan::NavWorld world(cache, members);
+    navscan::Options o;
+    o.enabled = [](const std::string& id) { return id >= "C-NAVM-050" && id <= "C-NAVM-054"; };
+    std::vector<navscan::Finding> found;
+    world.CheckMember(members.size() - 1, o, &found);
+    return found.size();
+}
+
 void TestNvppDropReroutes() {
     // 2 x 2: A 800 (0,0), B 801 (1,0), D 802 (0,1), C 803 (1,1). Roads A - B - C; the way round is A - D - C.
     navops_tests::NopsWorld w(L"skqeedit_nvpp_drop");
@@ -1049,11 +1066,61 @@ void TestNvppMasterKeptForRoute() {
     CHECK(pl.ok && pl.paths.size() == 4);
     if (pl.ok && pl.paths.size() == 4) CHECK(pl.paths[1] == IdList({0x800, 0x802, 0x803}));
     CHECK(MastersOf(run.Out()) == std::vector<std::string>({"Skyrim.esm", "M.esp"}));
-    // The plain clean-masters (the load order given) no longer keeps M.esp (user's decision, 2026-11-30): the steps of the route are FormIDs of Skyrim.esm and hold no
-    // triangle index, so M.esp, whose copies the route was built on, is kept by no rule (its FormIDs are not named, and the patch overrides nothing it holds).
+    // The plain clean-masters (the load order given) keeps M.esp for its own reason: NVPP steps are no master rule 3 (they hold no triangle index), but the route
+    // A - D - C is valid only in M's copies, and without M.esp the patch's own check gets C-NAVM-052 on D (nvpp_route).
+    CHECK(PathFindings(w, run.Out(), "PatchPre.esp", {"Skyrim.esm", "M.esp"}) == 0);
     const OpResult cm = run.f->ed->Apply(Op(R"({"op":"clean-masters","report":true})"));
     CHECK(cm.ok);
-    CHECK(MastersOf(run.Out()) == std::vector<std::string>({"Skyrim.esm"}));
+    CHECK(MastersOf(run.Out()) == std::vector<std::string>({"Skyrim.esm", "M.esp"}));
+    CHECK(PathFindings(w, run.Out(), "PatchClean.esp", {"Skyrim.esm", "M.esp"}) == 0);
+    bool named = false;
+    for (const std::string& n : cm.notes) named = named || (n.find("M.esp") != std::string::npos && n.find("nvpp_route") != std::string::npos);
+    CHECK(named);
+    // Without the master the same patch would be judged worse: its own check against Skyrim.esm alone finds the route broken (what the keep prevents).
+    {
+        navops_tests::NopRun bad(w, R"({"op":"repair-nvpp"})", OnMasters({"Skyrim.esm", "M.esp"}));
+        CHECK(bad.r.ok);
+        const OpResult cmNoRoute = bad.f->ed->Apply(Op(R"({"op":"clean-masters","winners":false})"));
+        CHECK(cmNoRoute.ok);
+        CHECK(MastersOf(bad.Out()) == std::vector<std::string>({"Skyrim.esm"}));
+        CHECK(PathFindings(w, bad.Out(), "PatchBad.esp", {"Skyrim.esm"}) > 0);
+    }
+    // The navmesh ops' master step judges by the plugin's masters alone (winners_among_masters): the route master stays there too.
+    navops_tests::NopRun step(w, R"({"op":"repair-nvpp"})", OnMasters({"Skyrim.esm", "M.esp"}));
+    CHECK(step.r.ok);
+    const OpResult cs = step.f->ed->Apply(Op(R"({"op":"clean-masters","report":true,"winners_among_masters":true})"));
+    CHECK(cs.ok);
+    CHECK(MastersOf(step.Out()) == std::vector<std::string>({"Skyrim.esm", "M.esp"}));
+}
+
+// The master a route was built on is present anyway when it is a master of a master the plugin keeps (Y1's two masters): then it goes. N.esp (named in keep) has M.esp as its master.
+void TestNvppMasterRouteTransitive() {
+    navops_tests::NopsWorld w(L"skqeedit_nvpp_master_trans");
+    Road road(2, 2);
+    road.bare.insert({1, 0});
+    road.bare.insert({0, 1});
+    road.markers = {{0x800, 0}, {0x803, 1}};
+    road.paths = {{0x800}, {0x800, 0x801, 0x803}, {0x803, 0x801, 0x800}, {0x803}};
+    road.Write(w);
+    const std::set<std::pair<int, int>> cells = {{0, 0}, {0, 1}, {1, 1}, {1, 0}};
+    Mesh a = RoadMesh(0, 0, cells, 2, 2), c = RoadMesh(1, 1, cells, 2, 2), d = RoadMesh(0, 1, cells, 2, 2);
+    CellDef ca{0x100, 0, 0, {{0x800, a}}, {}, {}}, cd{0x102, 0, 1, {{0x802, d}}, {}, {}}, cc{0x103, 1, 1, {{0x803, c}}, {}, {}};
+    WriteStub(w.dir / L"M.esp", 0, {"Skyrim.esm"}, Wrld({ca, cd, cc}));
+    WriteStub(w.dir / L"N.esp", 0, {"Skyrim.esm", "M.esp"});
+    w.LoadOrder({"M.esp", "N.esp"});
+    navops_tests::NopRun run(w, R"({"op":"repair-nvpp"})", OnMasters({"Skyrim.esm", "M.esp", "N.esp"}));
+    CHECK(run.r.ok);
+    if (!run.r.ok) {
+        printf("  %s: %s\n", run.r.code.c_str(), run.r.message.c_str());
+        return;
+    }
+    const PathList pl = ReadPaths(run.Out());
+    CHECK(pl.ok && pl.paths.size() == 4);
+    if (pl.ok && pl.paths.size() == 4) CHECK(pl.paths[1] == IdList({0x800, 0x802, 0x803}));
+    const OpResult cm = run.f->ed->Apply(Op(R"({"op":"clean-masters","report":true,"keep":["N.esp"]})"));
+    CHECK(cm.ok);
+    CHECK(MastersOf(run.Out()) == std::vector<std::string>({"Skyrim.esm", "N.esp"}));
+    CHECK(PathFindings(w, run.Out(), "PatchTrans.esp", {"Skyrim.esm", "M.esp", "N.esp"}) == 0);
 }
 
 // The copied path list (a master's) names X.esp only through the step that is unusable (a deleted navmesh of X.esp); X.esp holds the only way round, and is a master of M.esp, not of the
@@ -1147,10 +1214,13 @@ void TestNvppMasterRule3NoSteps() {
     const PathList pl = ReadPaths(run.Out());
     CHECK(pl.ok && pl.paths.size() == 4);
     if (pl.ok && pl.paths.size() == 4) CHECK(pl.paths[1] == IdList({0x800, 0x802, 0x803}));
+    const size_t pathsBefore = PathFindings(w, run.Out(), "PatchRule3Pre.esp", {"Skyrim.esm", "M.esp"});
     const OpResult cm = run.f->ed->Apply(Op(R"({"op":"clean-masters","report":true})"));
     CHECK(cm.ok);
-    // Nothing in the patch points at M.esp (rule 1), it overrides nothing M.esp holds (rule 2) and has no edge link of its own (rule 3): M.esp goes.
+    // Nothing in the patch points at M.esp (rule 1), it overrides nothing M.esp holds (rule 2) and has no edge link of its own (rule 3), and the route A - D - C exists in
+    // Skyrim.esm's own copies as well (the judgement of the patch's own path list is the same without M.esp): M.esp goes.
     CHECK(MastersOf(run.Out()) == std::vector<std::string>({"Skyrim.esm"}));
+    CHECK(pathsBefore == 0 && PathFindings(w, run.Out(), "PatchRule3.esp", {"Skyrim.esm"}) == pathsBefore);
 }
 
 // --- the integrity rules ---------------------------------------------------------------------------------------------------------
@@ -1291,9 +1361,21 @@ void TestNvppWorldOwnNavi() {
     CHECK(count({"Skyrim.esm", "Early.esp", "Later.esp"}, 1, "C-NAVM-053") == 1);
     // Later.esp: its own list is judged against it and its masters (it deletes the navmesh itself).
     CHECK(count({"Skyrim.esm", "Early.esp", "Later.esp"}, 2, "C-NAVM-050") == 1);
-    // A member with no list of its own (Del.esp) gets no finding from these rules, and Early.esp's list is not judged against Later.esp's deletion.
-    CHECK(count({"Skyrim.esm", "Del.esp"}, 1, "C-NAVM-050") == 0);
+    // A member with no list of its own (Del.esp) is judged as repair-nvpp acts on it: the list that wins among it and its masters (Skyrim.esm's), for the navmesh Del.esp
+    // itself deletes (check finds what repair-nvpp repairs). Early.esp's own list is not judged against Later.esp's deletion.
+    CHECK(count({"Skyrim.esm", "Del.esp"}, 1, "C-NAVM-050") == 1);
     CHECK(count({"Skyrim.esm", "Early.esp", "Later.esp"}, 1, "C-NAVM-050") == 0);
+    // A member that holds no navmesh and no list gets nothing; a member whose masters are not all in the list before it is not judged, and says why.
+    WriteStub(sky.dir / L"Plain.esp", 0, {"Skyrim.esm"});
+    CHECK(count({"Skyrim.esm", "Plain.esp"}, 1, "C-NAVM-050") == 0);
+    CHECK(count({"Early.esp"}, 0, "C-NAVM-053") == 0);
+    {
+        navscan::NavCache c2(g_catalog, {sky.dir.wstring()});
+        std::string why2;
+        std::vector<navscan::NavCache::Loaded*> alone{c2.Get("Early.esp", &why2)};
+        navscan::NavWorld w2(c2, alone);
+        CHECK(w2.PathsNotJudged(0).find("Skyrim.esm") != std::string::npos);
+    }
     // The same answers for a member alone with its masters (what check judges).
     CHECK(count({"Skyrim.esm", "Early.esp"}, 1, "C-NAVM-053") == 1);
 }
@@ -1525,6 +1607,7 @@ void RunNavNvppTests() {
     TestNvppRepairHopOp();
     TestNvppRepairMasterRoute();
     TestNvppMasterKeptForRoute();
+    TestNvppMasterRouteTransitive();
     TestNvppCopiedListNoRouteMaster();
     TestNvppLaterListNotConsulted();
     TestNvppWorldOwnNavi();
