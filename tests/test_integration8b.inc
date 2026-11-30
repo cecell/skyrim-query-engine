@@ -145,12 +145,12 @@ void TestLightSkipsBrokenReferences() {
     }
 }
 
-// Lows: L1 a path keeps the old encoding (only text fields are UTF-8); L6 bytes after a text's NUL stay; L7
+// Lows: L1 a path is UTF-8 too, as xEdit writes it; L6 bytes after a text's NUL stay; L7
 // new-plugin writes CNAM DEFAULT without an author.
 void TestReview311Lows() {
     Fixture f(PlainTextPlugin("Ring", "Book"));
     CHECK(f.ed->Apply(Op(R"({"op":"add-sub","form":"Test.esp:000800","sig":"MODL","value":"caf\u00e9.nif"})")).ok);
-    CHECK(BytesOf(f.Out(), 0x01000800, "MODL") == Bytes({'c', 'a', 'f', 0xE9, '.', 'n', 'i', 'f', 0}));
+    CHECK(BytesOf(f.Out(), 0x01000800, "MODL") == Bytes({'c', 'a', 'f', 0xC3, 0xA9, '.', 'n', 'i', 'f', 0}));
     // L6: a converted name keeps the bytes after its NUL (a malformed field) as they were.
     Fixture g(PlainTextPlugin(std::string("caf\xE9\0xy", 7), "Book"));
     OpResult r = g.ed->Apply(Op(R"({"op":"convert-text-utf8"})"));

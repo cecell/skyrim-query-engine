@@ -161,6 +161,11 @@ XRMR and XWCN, IMAD's key array counts, the counts and length prefixes inside a 
 - After every op, a record it changed that has a count wrong which it did not have before is refused (`count_mismatch`); `force` passes this.
 - `save` refuses, writing nothing, while a changed record (or HEDR / INCC after a structure change) has a count that disagrees with its list. Records
   the session did not change are not judged, and neither is a count that was already wrong in the input.
+- `check` judges every record, changed or not: `COUNT_MISMATCH`, one finding per record and count field, naming both numbers. An error where the
+  game reads the count to size the list it walks (counts inside a subrecord, KSIZ, IDLC, LLCT, DEST.count, XRMR, XWCN, PKCU, PRCB, IMAD's key arrays),
+  a warning where the list is separate subrecords found by their signature too (COCT, SPCT, PRKZ, QNAM, CITC, MGEF's counter effects). A quest
+  alias's CNTO with no COCT is by design and not a finding. `check --fix` sets the count to the list's length (a `set`, journaled, no `force`): errors
+  when no code is named, warnings when `COUNT_MISMATCH` is; a list longer than its field holds (a one-byte LLCT over 255) is listed as not fixable.
 
 ## Navmesh geometry: `move-vertex`, `move-edge`, `snap-edge-to-cell-border`
 

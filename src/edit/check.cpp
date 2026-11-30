@@ -14,6 +14,7 @@
 #include <thread>
 #include <unordered_map>
 
+#include "edit/counts.h"
 #include "edit/cycles.h"
 #include "edit/nav_scan.h"
 #include "edit/persistence.h"
@@ -77,7 +78,7 @@ const char* const kCodes[] = {"NOT_A_PLUGIN", "DAMAGED_STRUCTURE", "DAMAGED_RECO
                               "MASTER_ORDER", "MASTER_GROUP_ORDER", "ONAM_MISSING", "ONAM_EXTRA", "TOP_GROUP_LABEL", "INVALID_REF",
                               "WRONG_TYPE", "LEVELED_CYCLE", "TEMPLATE_CYCLE", "WORLD_PARENT_CYCLE", "LOCATION_PARENT_CYCLE",
                               "PERK_CHAIN_CYCLE", "HEADER_DAMAGED", "LOCALIZED_DAMAGE", "MEMBER_OUTSIDE_ITEM",
-                              "ITEM_NOT_CLOSED"};
+                              "ITEM_NOT_CLOSED", "COUNT_MISMATCH"};
 
 bool IsPlaced(const std::string& t) {
     return t == "REFR" || t == "ACHR" || t == "PGRE" || t == "PMIS" || t == "PARW" || t == "PBEA" || t == "PFLA" ||
@@ -216,6 +217,7 @@ struct Checker {
     std::wstring dir;  // the masters' folder, or empty
     std::set<uint32_t> danglingOwn;  // own object IDs that references name and no record holds
     const PatternCatalog* catalog = nullptr;
+    bool localizedPlugin = false;
     std::vector<std::vector<Finding>> validationPer;  // the validation layer's findings, per record
 
     std::string FormKey(uint32_t stored) const {
@@ -257,6 +259,7 @@ struct Checker {
 
     void Run() {
         masters = MastersOfDocument(doc);
+        localizedPlugin = (doc.tes4()->flags() & 0x80) != 0;
         self = static_cast<uint32_t>(masters.size());
         dir = opt.data;
         if (dir.empty() && !rep.path.empty()) dir = std::filesystem::path(rep.path).parent_path().wstring();
@@ -376,6 +379,26 @@ struct Checker {
                     out.push_back(Make("warning", "ITEM_NOT_CLOSED", form, type, sig,
                                        sig + " (subrecord " + std::to_string(k) + ") opens an item whose end marker never comes (another item opens first, or the record ends)",
                                        "the fields after it are read as the next item's, or the item runs on", ""));
+                }
+                // A structural count that disagrees with its list, in every record, changed or not (counts.h).
+                if (catalog) {
+                    for (const CountMismatch& m : CountMismatches(type, n.formVersion(), localizedPlugin, parsed.subs, *catalog)) {
+                        Finding f = Make(m.walks ? "error" : "warning", "COUNT_MISMATCH", form, type, m.field, m.what,
+                                         m.walks ? "the game reads this count to size the list it walks: entries past it are lost, or the data after it is read out of place"
+                                                 : "the count and the list disagree: the Creation Kit rewrites the count from the list on a save; the game may read either",
+                                         "");
+                        if (!m.setPath.empty()) {
+                            if (m.limit && m.actual > m.limit) {
+                                f.noFix = m.field + " holds at most " + std::to_string(m.limit) + " and the list has " + std::to_string(m.actual) +
+                                          " entries: not fixable (the list is too long for its count; shorten the list)";
+                            } else {
+                                f.fix = "set-count";
+                                f.fixField = m.setPath;
+                                f.fixValue = std::to_string(m.actual);
+                            }
+                        }
+                        out.push_back(std::move(f));
+                    }
                 }
                 for (const CrashField& c : kCrashFields) {
                     if (type != c.type) continue;
@@ -1068,6 +1091,7 @@ std::vector<Value> FixOps(const CheckReport& report, const std::set<std::string>
     for (const Finding& f : report.findings) le = le || f.code == "HEDR_094";
     const std::string leRefusal = ": refused: HEDR 0.94 (a plugin for the 2011 game) needs its records converted to the SE layout, not a 1.71 header stamp";
     std::set<std::string> fixes;
+    std::map<std::pair<std::string, std::string>, std::string> countFixes;  // (form, field) -> the list's length
     std::set<std::string> said;
     auto skip = [&](const std::string& line) {
         if (notFixed && said.insert(line).second) notFixed->push_back(line);
@@ -1080,8 +1104,16 @@ std::vector<Value> FixOps(const CheckReport& report, const std::set<std::string>
             skip(f.code + leRefusal);
             continue;
         }
+        if (f.fix.empty() && !f.noFix.empty()) {
+            skip(where + " " + f.field + ": " + f.noFix);
+            continue;
+        }
         if (f.fix.empty()) {
             if (!codes.empty()) skip(where + ": no automatic fix");
+            continue;
+        }
+        if (f.fix == "set-count") {
+            countFixes.emplace(std::make_pair(f.form, f.fixField), f.fixValue);
             continue;
         }
         if (f.code == "MASTER_UNUSED" && Lower(f.field) == "skyrim.esm") {
@@ -1120,6 +1152,14 @@ std::vector<Value> FixOps(const CheckReport& report, const std::set<std::string>
         ops.push_back(std::move(v));
     }
     if (fixes.count("refresh-header")) ops.push_back(op("refresh-header"));
+    // A count set to its list's length (a set that puts a wrong count right needs no force).
+    for (const auto& [key, value] : countFixes) {
+        Value v = op("set");
+        v.Set("form", Value::Str(key.first));
+        v.Set("field", Value::Str(key.second));
+        v.Set("value", Value::Int(static_cast<int64_t>(std::stoull(value))));
+        ops.push_back(std::move(v));
+    }
     return ops;
 }
 

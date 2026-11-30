@@ -38,6 +38,11 @@ struct Finding {
     std::string fix;       // the fix that resolves it (see FixOps), or empty: none
     std::string value;     // validation findings: the value the rule rejects
     std::string rule;      // a structural finding that a validation rule of the same name selects (X-LVLI-CYCLE); or empty
+    // COUNT_MISMATCH: the automatic fix is a `set` of fixField to fixValue (the list's length); noFix says why there is none
+    // when the count cannot hold the length (a one-byte LLCT with more than 255 entries).
+    std::string fixField;
+    std::string fixValue;
+    std::string noFix;
 };
 
 struct CheckOptions {

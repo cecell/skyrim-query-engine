@@ -225,7 +225,7 @@
         return true;
     }
 
-    // Text for CIS1 / CIS2 / VMAD names: UTF-8 in, Windows-1252 out; refused when a character has no code there.
+    // Text for VMAD names and strings: UTF-8 in, Windows-1252 out; refused when a character has no code there.
     bool ToCp1252(const std::string& utf8, const std::string& what, std::string* out) {
         if (std::all_of(utf8.begin(), utf8.end(), [](char ch) { return static_cast<unsigned char>(ch) < 0x80; })) {
             *out = utf8;
@@ -240,6 +240,14 @@
         if (n <= 0 || usedDefault) return Fail("bad_value", what + ": a character has no Windows-1252 code (the game reads this text as Windows-1252)");
         out->assign(static_cast<size_t>(n), '\0');
         WideCharToMultiByte(1252, WC_NO_BEST_FIT_CHARS, w.data(), wn, out->data(), n, nullptr, &usedDefault);
+        return true;
+    }
+
+    // Text for CIS1 / CIS2: UTF-8, as it is (what the editor writes); refused when it is not UTF-8 or holds a NUL.
+    bool ToCondText(const std::string& utf8, const std::string& what, std::string* out) {
+        if (utf8.find('\0') != std::string::npos) return Fail("bad_value", what + ": a NUL character would end the text there");
+        if (!IsValidUtf8(reinterpret_cast<const uint8_t*>(utf8.data()), utf8.size())) return Fail("bad_value", what + ": not UTF-8 text");
+        *out = utf8;
         return true;
     }
 
@@ -471,7 +479,7 @@
                 Warn(std::string(key) + ": function " + std::to_string(func) + " takes no text there (force)");
             }
             std::string s;
-            if (!ToCp1252(t->AsString(), key, &s)) return false;
+            if (!ToCondText(t->AsString(), key, &s)) return false;
             Bytes z(s.begin(), s.end());
             z.push_back(0);
             parts.push_back({MakeSig(k ? "CIS2" : "CIS1"), z});

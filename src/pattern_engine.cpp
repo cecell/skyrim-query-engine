@@ -1617,6 +1617,24 @@ std::string TextToFile(const std::string& utf8, const uint8_t* old, size_t oldSi
     return out;
 }
 
+// The bytes of new text, UTF-8 (what the editor writes and the game reads), except that text the field already holds
+// keeps its stored bytes: when `cur` (a length prefix of `prefix` bytes, the text, a NUL when `nul`) reads as `utf8`
+// (stored as Windows-1252 or UTF-8), those bytes are returned, so setting a field to what it shows changes nothing.
+std::string StoredOrUtf8(const std::string& utf8, const uint8_t* cur, size_t curSize, size_t prefix, bool nul) {
+    if (!cur || curSize < prefix) return utf8;
+    size_t len = curSize - prefix;
+    if (nul && len > 0 && cur[curSize - 1] == 0) --len;
+    const uint8_t* text = cur + prefix;
+    if (std::find(text, text + len, uint8_t{0}) != text + len) return utf8;
+    if (prefix) {
+        size_t declared = 0;
+        for (size_t k = 0; k < prefix; ++k) declared |= static_cast<size_t>(cur[k]) << (8 * k);
+        if (declared != len) return utf8;
+    }
+    if (TextToUtf8(text, len) == utf8) return std::string(reinterpret_cast<const char*>(text), len);
+    return utf8;
+}
+
 bool FromHex(const std::string& s, std::vector<uint8_t>* out) {
     if (s.size() % 2) return false;
     auto nib = [](char c) {
@@ -1755,7 +1773,7 @@ bool EncodeLeaf(const Pattern& p, const Value& in, const uint8_t* cur, size_t cu
     auto needNumber = [&]() { return ToDouble(in, &d) || Fail(err, "expected a number"); };
     auto putText = [&](bool zero) {
         if (!in.IsString()) return Fail(err, "expected text");
-        std::string t = utf8Text && p.prim == Prim::Lstring ? in.AsString() : TextToFile(in.AsString(), cur, curSize);
+        std::string t = utf8Text ? StoredOrUtf8(in.AsString(), cur, curSize, 0, zero) : TextToFile(in.AsString(), cur, curSize);
         out->insert(out->end(), t.begin(), t.end());
         if (zero) out->push_back(0);
         return true;
@@ -1897,8 +1915,9 @@ bool EncodeLeaf(const Pattern& p, const Value& in, const uint8_t* cur, size_t cu
         case Prim::Str16:
         case Prim::Str32: {
             if (!in.IsString()) return Fail(err, "expected text");
-            std::string t = TextToFile(in.AsString(), cur, curSize);
             int width = p.prim == Prim::Str8 ? 1 : p.prim == Prim::Str16 ? 2 : 4;
+            std::string t = utf8Text ? StoredOrUtf8(in.AsString(), cur, curSize, static_cast<size_t>(width), false)
+                                     : TextToFile(in.AsString(), cur, curSize);
             if (width < 4 && t.size() >= (size_t{1} << (width * 8))) return Fail(err, "text too long for its length prefix");
             PutLE(t.size(), width, out);
             out->insert(out->end(), t.begin(), t.end());

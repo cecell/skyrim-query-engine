@@ -86,6 +86,11 @@ struct CountMismatch {
     std::string field;  // "KSIZ", "DEST.count", "MODT (texture_count / addon_count)"
     std::string key;
     std::string what;   // for a message: "KSIZ is 2, the record holds 3 KWDA entries"
+    // What check says of it (a count that was already wrong in an untouched record):
+    bool walks = false;       // the game reads the count to size the list it walks: an error; else a warning
+    std::string setPath;      // the `set` field path that writes the list's length ("COCT", "COCT[1]", "DEST.count"); empty: no automatic fix
+    uint64_t actual = 0;      // the list's real length (the value setPath writes)
+    uint64_t limit = 0;       // the largest value the count's field holds; 0: not known
 };
 
 // Every structural count of a record (classes A, B and C) that disagrees with its list.

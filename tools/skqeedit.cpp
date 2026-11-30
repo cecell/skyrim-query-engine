@@ -2621,11 +2621,14 @@ was not asked to change as it was.
       The validation rules: how each is checked (an expression, in code, or
       not, and why), and the fields it is placed on. Without --all only the
       rules that are not plain expressions are listed, then the counts.
-  skqeedit check <plugin> --fix [CODE,..] (--out <file> | --dry-run) [--overwrite]
+)" R"(  skqeedit check <plugin> --fix [CODE,..] (--out <file> | --dry-run) [--overwrite]
       Runs the fixes of the findings (the errors, or those codes of any
       severity), each listed with its before and after, saves to --out and
       checks the result. What can't be fixed safely is listed as not fixed:
-      Skyrim.esm is never removed, HEDR 0.94 never gets a 1.71 stamp. A code
+      Skyrim.esm is never removed, HEDR 0.94 never gets a 1.71 stamp, a count
+      whose field is too narrow for its list is left (COUNT_MISMATCH: a
+      one-byte LLCT with over 255 entries); COUNT_MISMATCH sets a count to
+      its list's length. A code
       no check has is refused (exit code 2, nothing done). Exit code 1 when
       errors are left in the saved result.
   skqeedit show <plugin> [--form F]

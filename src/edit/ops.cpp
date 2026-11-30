@@ -1361,6 +1361,7 @@ struct Editor::Impl {
         if (SigIs(changed, "XWCU")) {
             size_t u = FindSub(b, "XWCU");
             if (!put("XWCN", 0, 4, 0xFFFFFFFFull, u == SIZE_MAX ? 0 : b.subs[u].size / 16, "XWCN")) return false;
+            if (!put("XWCS", 0, 4, 0xFFFFFFFFull, u == SIZE_MAX ? 0 : b.subs[u].size / 16, "XWCS")) return false;
         }
         if (rt == "PACK" && (SigIs(changed, "ANAM") || SigIs(changed, "XNAM"))) {
             size_t xnam = FindSub(b, "XNAM"), pkcu = FindSub(b, "PKCU");
@@ -12093,9 +12094,12 @@ const char* OpHelp() {
       for all, and is the inline text's (default 1252). Every
       converted text is listed with its bytes before and after. A byte the
       code page leaves undefined refuses it (bad_text): nothing changes.
-  New text is always written as UTF-8, in tables and inline; text not
-  touched keeps its bytes. A table that holds entries that are not UTF-8
-  gets a warning with their count (convert-text-utf8 converts them).
+  New text is always written as UTF-8, in tables and inline, in every text
+  field (lstring, zstring, strings with a length prefix, file paths, CIS1 /
+  CIS2; a VMAD's names and String values stay Windows-1252); text not
+  touched keeps its bytes: asking for the text a field shows changes nothing,
+  a copy keeps its source's bytes. A table that holds entries that are not
+  UTF-8 gets a warning with their count (convert-text-utf8 converts them).
   A localized plugin with text where an ID belongs (a subrecord not 4 bytes,
   or 4 bytes of text that are no ID of its table: what a Creation Kit save of a
   localized plugin leaves) refuses every op; force lets an op that touches no

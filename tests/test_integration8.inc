@@ -722,7 +722,179 @@ void TestAddSubEmptyText() {
     CHECK(r.ok && BytesOf(out, 0x00000802, "FULL") == Bytes(4, 0));
 }
 
+// ---- New text is UTF-8 in every text field, as the editor writes it ------------------------------------------------------
+
+// The bytes EncodeLeaf (as the ops call it) gives a text leaf of `type` for `utf8`, the leaf holding `cur` now.
+Bytes TextLeafBytes(const char* type, const std::string& utf8, const Bytes& cur = {}) {
+    auto p = PatternOf((std::string("{\"t\":\"") + type + "\"}").c_str());
+    Bytes enc;
+    std::string err;
+    if (!EncodeLeaf(*p, Value::Str(utf8), cur.empty() ? nullptr : cur.data(), cur.size(), false, &enc, &err, true)) return {0xEE, 0xEE, 0xEE};
+    return enc;
+}
+
+// The FULL bytes after the header of the first FULL in a plugin file (the plugins xEdit wrote for the comparison hold one).
+bool FullBytesOf(const std::filesystem::path& file, Bytes* out) {
+    Bytes b = ReadBytes(file);
+    for (size_t i = 0; i + 6 <= b.size(); ++i) {
+        if (std::memcmp(b.data() + i, "FULL", 4) != 0) continue;
+        const size_t n = b[i + 4] | b[i + 5] << 8;
+        if (i + 6 + n > b.size()) return false;
+        out->assign(b.begin() + static_cast<std::ptrdiff_t>(i) + 6, b.begin() + static_cast<std::ptrdiff_t>(i) + 6 + static_cast<std::ptrdiff_t>(n));
+        return true;
+    }
+    return false;
+}
+
+Bytes MiscWithModl(const std::string& modl) {
+    return OneRecord("MISC", Join({Sub("EDID", Str("A")), Sub("FULL", Str("x")), Sub("MODL", Join({Bytes(modl.begin(), modl.end()), Bytes{0}})),
+                                   Sub("DATA", Bytes{1, 0, 0, 0, 0, 0, 0, 0x3F})}));
+}
+
+void TestUtf8EveryTextField() {
+    // Every text type, every sample: UTF-8, whatever the field held (nothing, ASCII, Windows-1252 of another text).
+    struct Sample {
+        const char* name;
+        std::string text;
+        Bytes utf8;
+    };
+    const std::vector<Sample> samples = {
+        {"e-acute", "caf\xC3\xA9", {'c', 'a', 'f', 0xC3, 0xA9}},
+        {"euro", "\xE2\x82\xAC" "5", {0xE2, 0x82, 0xAC, '5'}},  // 0x80 in Windows-1252
+        {"curly quote", "\xE2\x80\x99quote", {0xE2, 0x80, 0x99, 'q', 'u', 'o', 't', 'e'}},  // 0x92 in Windows-1252
+        {"cyrillic", "\xD0\x9F\xD1\x80\xD0\xB8\xD0\xB2\xD0\xB5\xD1\x82", {0xD0, 0x9F, 0xD1, 0x80, 0xD0, 0xB8, 0xD0, 0xB2, 0xD0, 0xB5, 0xD1, 0x82}},
+        {"cjk", "\xE6\x97\xA5\xE6\x9C\xAC", {0xE6, 0x97, 0xA5, 0xE6, 0x9C, 0xAC}},
+        {"ascii", "plain", {'p', 'l', 'a', 'i', 'n'}},
+    };
+    for (const Sample& s : samples) {
+        for (const char* type : {"zstring", "lstring"}) {
+            Bytes want = s.utf8;
+            want.push_back(0);
+            CHECK(TextLeafBytes(type, s.text) == want);
+            CHECK(TextLeafBytes(type, s.text, {'o', 'l', 'd', 0xE9, 0}) == want);  // old text in Windows-1252: still UTF-8
+        }
+        for (const auto& [type, width] : {std::pair<const char*, int>{"str8", 1}, {"str16", 2}, {"str32", 4}}) {
+            if (std::string(type) == "str8" && s.utf8.size() > 255) continue;
+            Bytes want;
+            for (int k = 0; k < width; ++k) want.push_back(static_cast<uint8_t>(s.utf8.size() >> (8 * k)));
+            want.insert(want.end(), s.utf8.begin(), s.utf8.end());
+            CHECK(TextLeafBytes(type, s.text) == want);
+        }
+    }
+    // The rebuild path (EncodeSubrecord's, for a database) is not changed: it keeps the canonical Windows-1252 it verified.
+    {
+        auto p = PatternOf(R"({"t":"zstring"})");
+        Bytes enc;
+        std::string err;
+        CHECK(EncodeLeaf(*p, Value::Str("caf\xC3\xA9"), nullptr, 0, false, &enc, &err) && enc == Bytes({'c', 'a', 'f', 0xE9, 0}));
+    }
+    // Text the field already holds keeps its stored bytes (Windows-1252 here); other text is UTF-8.
+    CHECK(TextLeafBytes("zstring", "caf\xC3\xA9", {'c', 'a', 'f', 0xE9, 0}) == Bytes({'c', 'a', 'f', 0xE9, 0}));
+    CHECK(TextLeafBytes("lstring", "\xE2\x82\xAC" "5", {0x80, '5', 0}) == Bytes({0x80, '5', 0}));
+    CHECK(TextLeafBytes("str16", "caf\xC3\xA9", {4, 0, 'c', 'a', 'f', 0xE9}) == Bytes({4, 0, 'c', 'a', 'f', 0xE9}));
+    CHECK(TextLeafBytes("zstring", "caf\xC3\xA9s", {'c', 'a', 'f', 0xE9, 0}) == Bytes({'c', 'a', 'f', 0xC3, 0xA9, 's', 0}));
+}
+
+// Through the ops: set, add-sub, add-record, add-condition.
+void TestUtf8Ops() {
+    const std::string F = R"("form":"Test.esp:000800")";
+    {  // set of a zstring (MODL) and an lstring (FULL): UTF-8; the same text again changes nothing; old Windows-1252 text kept
+        Fixture f(MiscWithModl("old"));
+        OpResult r = f.ed->Apply(Op(("{\"op\":\"set\"," + F + ",\"field\":\"MODL\",\"value\":\"caf\\u00e9 \\u20ac \\u0416 \\u65e5\"}").c_str()));
+        CHECK(r.ok);
+        CHECK(BytesOf(f.Out(), 0x01000800, "MODL") == Bytes({'c', 'a', 'f', 0xC3, 0xA9, ' ', 0xE2, 0x82, 0xAC, ' ', 0xD0, 0x96, ' ', 0xE6, 0x97, 0xA5, 0}));
+        r = f.ed->Apply(Op(("{\"op\":\"set\"," + F + ",\"field\":\"MODL\",\"value\":\"caf\\u00e9 \\u20ac \\u0416 \\u65e5\"}").c_str()));
+        CHECK(r.ok && r.changes.size() == 1 && r.changes[0].what == "unchanged");
+        r = f.ed->Apply(Op(("{\"op\":\"set\"," + F + ",\"field\":\"FULL\",\"value\":\"\\u2019quote\"}").c_str()));
+        CHECK(r.ok);
+        CHECK(BytesOf(f.Out(), 0x01000800, "FULL") == Bytes({0xE2, 0x80, 0x99, 'q', 'u', 'o', 't', 'e', 0}));
+    }
+    {  // old text in Windows-1252: setting the text it shows keeps its bytes, another text is UTF-8
+        Bytes in = MiscWithModl("caf\xE9");
+        Fixture f(in);
+        OpResult r = f.ed->Apply(Op(("{\"op\":\"set\"," + F + ",\"field\":\"MODL\",\"value\":\"caf\\u00e9\"}").c_str()));
+        CHECK(r.ok && r.changes.size() == 1 && r.changes[0].what == "unchanged");
+        CHECK(Same(f.Out(), in));
+        r = f.ed->Apply(Op(("{\"op\":\"set\"," + F + ",\"field\":\"MODL\",\"value\":\"caf\\u00e9s\"}").c_str()));
+        CHECK(r.ok);
+        CHECK(BytesOf(f.Out(), 0x01000800, "MODL") == Bytes({'c', 'a', 'f', 0xC3, 0xA9, 's', 0}));
+    }
+    {  // add-sub of a text field, and add-record with a text sub
+        Fixture f(OneRecord("MISC", Join({Sub("EDID", Str("A")), Sub("DATA", Bytes{1, 0, 0, 0, 0, 0, 0, 0x3F})})));
+        OpResult r = f.ed->Apply(Op(("{\"op\":\"add-sub\"," + F + ",\"sig\":\"MODL\",\"value\":\"\\u20ac5\"}").c_str()));
+        CHECK(r.ok);
+        CHECK(BytesOf(f.Out(), 0x01000800, "MODL") == Bytes({0xE2, 0x82, 0xAC, '5', 0}));
+        r = f.ed->Apply(Op(R"({"op":"add-record","type":"MISC","edid":"B","subs":[{"sig":"MODL","value":"\u00e9"},{"sig":"DATA","raw":"0100000000000000"}]})"));
+        CHECK(r.ok);
+        bool found = false;
+        for (uint32_t id = 0x01000801; id < 0x01000810 && !found; ++id) {
+            if (BytesOf(f.Out(), id, "MODL") == Bytes({0xC3, 0xA9, 0})) found = true;
+        }
+        CHECK(found);
+    }
+    {  // add-condition: CIS1 text is UTF-8 too
+        Fixture f(ConditionPlugin("INFO", Join({Sub("ENAM", Bytes(4, 0))})));
+        OpResult r = f.ed->Apply(Op(R"({"op":"add-condition","form":"Test.esp:000804","condition":{"type_flags":0,"comp_value":1,"func_idx":256},"cis1":"caf\u00e9"})"));
+        if (!r.ok) printf("  add-condition cis1: %s %s\n", r.code.c_str(), r.message.c_str());
+        CHECK(r.ok);
+        CHECK(BytesOf(f.Out(), 0x01000804, "CIS1") == Bytes({'c', 'a', 'f', 0xC3, 0xA9, 0}));
+    }
+    {  // convert-text-utf8 and the new default agree: the same bytes for the same text
+        Fixture conv(PlainTextPlugin("caf\xE9 \x80 \x92", "x"));
+        CHECK(conv.ed->Apply(Op(R"({"op":"convert-text-utf8"})")).ok);
+        Fixture set(MiscWithModl("old"));
+        CHECK(set.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"MODL","value":"caf\u00e9 \u20ac \u2019"})")).ok);
+        CHECK(BytesOf(conv.Out(), 0x01000800, "FULL") == BytesOf(set.Out(), 0x01000800, "MODL"));
+    }
+}
+
+// xEdit's own bytes (a plain plugin with FULL set to three texts): ours match byte for byte. The literal bytes are always
+// checked; when SKQE_XEDIT_CORPUS names the Data folder that holds the plugins xEdit wrote (cx_503_0009 to 0011), they are read too.
+void TestUtf8MatchesXedit() {
+    const wchar_t* corpus = _wgetenv(L"SKQE_XEDIT_CORPUS");
+    const std::filesystem::path dir = corpus ? corpus : L"";
+    struct Case {
+        const wchar_t* file;
+        const char* json;
+        Bytes want;  // what xEdit's plugin holds
+    };
+    const std::vector<Case> cases = {
+        {L"cx_503_0009.esp", "caf\\u00e9", {'C', 'a', 'f', 0xC3, 0xA9, 0}},
+        {L"cx_503_0010.esp", "\\u2019quote", {0xE2, 0x80, 0x99, 'q', 'u', 'o', 't', 'e', 0}},
+        {L"cx_503_0011.esp", "\\u20ac5", {0xE2, 0x82, 0xAC, '5', 0}},
+    };
+    for (const Case& c : cases) {
+        std::string value = c.json;
+        if (value == "caf\\u00e9") value = "Caf\\u00e9";
+        Fixture f(MiscWithModl("x"));
+        const std::string op = "{\"op\":\"set\",\"form\":\"Test.esp:000800\",\"field\":\"FULL\",\"value\":\"" + value + "\"}";
+        CHECK(f.ed->Apply(Op(op.c_str())).ok);
+        CHECK(BytesOf(f.Out(), 0x01000800, "FULL") == c.want);
+        // The same text through a zstring field gives the same bytes.
+        Fixture g(MiscWithModl("x"));
+        const std::string op2 = "{\"op\":\"set\",\"form\":\"Test.esp:000800\",\"field\":\"MODL\",\"value\":\"" + value + "\"}";
+        CHECK(g.ed->Apply(Op(op2.c_str())).ok);
+        CHECK(BytesOf(g.Out(), 0x01000800, "MODL") == c.want);
+        // And the plugin xEdit wrote (when it is on this machine).
+        Bytes xedit;
+        std::error_code ec;
+        if (corpus && std::filesystem::exists(dir / c.file, ec)) {
+            CHECK(FullBytesOf(dir / c.file, &xedit));
+            CHECK(xedit == c.want);
+            CHECK(BytesOf(f.Out(), 0x01000800, "FULL") == xedit);
+            CHECK(BytesOf(g.Out(), 0x01000800, "MODL") == xedit);
+        }
+    }
+}
+
+void RunUtf8TextTests() {
+    TestUtf8EveryTextField();
+    TestUtf8Ops();
+    TestUtf8MatchesXedit();
+}
+
 void RunIntegration8Tests() {
+    RunUtf8TextTests();
     TestPlacementFollowsCk();
     TestRemoveSubTakesGroup();
     TestAddSubEmptyText();

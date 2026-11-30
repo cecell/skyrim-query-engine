@@ -891,17 +891,21 @@ in `src/edit/ops.h`, with undo, redo and structured results).
   a damaged table, an ID listed twice with different text. `localize` and `delocalize`
   turn a plain plugin's inline text into tables and back, all or nothing.
 - **Text is written as UTF-8.** The game reads string tables and inline text as UTF-8 in every language and converts
-  nothing, so every new text skqeedit writes is UTF-8, in tables and inline. Text an op does not touch keeps its bytes
-  (a table entry, an inline name). A table that holds entries that are not UTF-8 (the Creation Kit's and other
+  nothing, and xEdit writes UTF-8 always, so every new text skqeedit writes is UTF-8, in tables and inline, in every text
+  field: `lstring`, `zstring` and strings with a length prefix (`set`, `add-sub`, `add-record`, `copy-*`, `localize`,
+  `delocalize`), file paths (`MODL`, `ICON`, texture sets) and condition strings (`CIS1`, `CIS2`) included. Text a field
+  already holds keeps its bytes: asking for the text it shows changes nothing (its Windows-1252 or UTF-8 bytes stay), a
+  copy carries its source's bytes, and no op re-encodes a field it does not change. Reading takes both: a text that is not
+  valid UTF-8 is read as Windows-1252. A table that holds entries that are not UTF-8 (the Creation Kit's and other
   editors' saves hold Windows-1252) takes new UTF-8 text with a warning that counts them. `convert-text-utf8`
-  converts what is there: a plain plugin's inline text fields, or a localized plugin's string tables (every language
-  found, or `language`), each language read in its own code page (1252 western, 1250 polish / czech / hungarian, 1251 russian, 1253
-  greek, 1254 turkish, 932 japanese; a language with none known, chinese, refused unless named), inline text as
-  Windows-1252, unless `codepage` (or `codepages` per language, e.g.
+  converts what is there, to the same bytes a new text gets: a plain plugin's inline text fields, or a localized plugin's
+  string tables (every language found, or `language`), each language read in its own code page (1252 western, 1250 polish /
+  czech / hungarian, 1251 russian, 1253 greek, 1254 turkish, 932 japanese; a language with none known, chinese, refused
+  unless named), inline text as Windows-1252, unless `codepage` (or `codepages` per language, e.g.
   `{"polish":1250}`) names another; ASCII and UTF-8 are left alone, IDs stay, each converted text is listed with its
-  bytes before and after, and a byte the code page leaves undefined refuses it. Script names, property names and
-  condition strings (`VMAD`, `CIS1`, `CIS2`) are not display text and stay Windows-1252, and so do file paths
-  (`MODL`, `ICON`, texture sets: the game finds files by them) and other text that is no text field.
+  bytes before and after, and a byte the code page leaves undefined refuses it. Editor IDs are printable ASCII. Script
+  names and property names in a `VMAD`, and the text of its String properties, stay Windows-1252 (Papyrus identifiers; a
+  character with no Windows-1252 code is refused).
 - **Damaged localized plugins:** text written inline under the localized flag (a text
   subrecord that is not a 4-byte ID, or four bytes of text that are no ID of its table)
   is what a Creation Kit save of a localized plugin leaves. `skqeedit selfcheck` reports
@@ -1103,7 +1107,7 @@ Checking never changes the file. Every finding has a stable code, a severity, th
 was found, what the game or the Creation Kit does with it, and its fix if there is one. `--json` gives one object
 per plugin with the same fields. Fixes run only when asked; each is an ordinary op, listed with its before and after.
 `--fix` without codes fixes errors only; warnings and notes are fixed only when their codes are named. What was asked
-for and not done is listed as `not fixed`, with the reason: Skyrim.esm is never removed as an unused master, and a
+for and not done is listed as `not fixed`, with the reason: a count whose field is too narrow for its list (`COUNT_MISMATCH`), Skyrim.esm is never removed as an unused master, and a
 plugin with `HEDR` 0.94 (made for the 2011 game) never gets a 1.71 header stamp, since its records need converting to
 the SE layout first. When nothing can be fixed safely, nothing is saved and the exit code is 1; when the saved result
 still has errors, the exit code is 1 too. A code no check has is refused before anything is read (exit code 2).
@@ -1146,6 +1150,7 @@ than what was written; **note**, harmless (or nothing known to read it).
 | `LOCATION_PARENT_CYCLE` | error | a location whose parent chain (`PNAM`) returns to a member: the game freezes on a location test or a cell's music lookup. Rule `X-LCTN-PNAM-CYCLE` | |
 | `PERK_CHAIN_CYCLE` | error | a perk whose next-perk chain (`NNAM`) returns to a member: the game freezes when the skills menu shows it. Rule `X-PERK-NNAM-CYCLE` | |
 | `CK_CRASH_FIELD` | error | a field signature the Creation Kit crashes on when it loads it there (`XPPA` on cells and placed projectiles, `XAPR` on cells, `PACK` `PKDD`, `PKPT`, `PKE2` with `PKFD`) | |
+| `COUNT_MISMATCH` | error or warning | a structural count that disagrees with its list, in every record, changed or not: one finding per record and count field, naming both numbers (`KSIZ is 2, the record holds 3 KWDA`). An **error** where the game reads the count to size the list it walks or the structure it reads by it: the counts and length prefixes inside a subrecord (`VMAD`, `MODT`, `NVNM`, ...), `KSIZ` (the keyword array), `IDLC`, `LLCT` (a leveled list ends at its count: a one-byte count holds 255 entries), `DEST.count`, `XRMR`, `XWCN`, `PKCU`, the procedure tree's `PRCB` and IMAD's key array counts; a **warning** where the list is separate subrecords the game also finds by their signature (`COCT`, `SPCT`, `PRKZ`, `QNAM`, `CITC`, MGEF's counter effect count). A quest alias that holds `CNTO` with no `COCT` is by design, not a finding. The class of each count is by how the format reads it, not a test of the game for each | `set` of the count to the list's length (`--fix`; errors with no code named, warnings when `COUNT_MISMATCH` is named; no `force` needed). Not fixable, and listed as not fixed: a list longer than its count's field holds (a one-byte `LLCT` with more than 255 entries), a missing count, a count inside a subrecord, the procedure tree |
 | `ITEM_NOT_CLOSED` | warning | an item that runs to an end marker (a quest alias `ALST` / `ALLS` .. `ALED`, a perk entry `PRKE` .. `PRKF`) whose end marker never comes: another such item opens first, or the record ends | |
 | `MEMBER_OUTSIDE_ITEM` | warning | a field written only inside an item that runs to an end marker (a quest alias's `ALRT`, `ALFL`, ...; a perk entry point's `EPFT`, `PRKC`, ...) standing outside every such item | |
 | `PERSISTENT_GROUP_NOT_FLAGGED` | warning | a reference in a cell's persistent group without the Persistent flag | |
