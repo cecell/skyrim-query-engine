@@ -915,6 +915,17 @@ void TestCheckUndecodable() {
     Bytes ok = OneRecord("ACTI", Join({Sub("EDID", Str("A")), Sub("MODL", Str("a.nif")), Sub("MODT", Join({U32Bytes(2), U32Bytes(0), U32Bytes(0)}))}));
     CHECK(FirstOf(CheckOf(TrueCount(ok)), "SUBRECORD_UNDECODABLE") == nullptr);
     CHECK(FixOps(CheckOf(TrueCount(in)), {"SUBRECORD_UNDECODABLE"}, L"").empty());
+    // Bytes the catalogue skips are read, not left over: STAT.DNAM before form version 44 is max_angle, material and the rest
+    // skipped (the Seasonal Landscapes plugins hold 12 bytes); RACE.MTNM is 4 bytes or 4 + 1; SNDR.FNAM is 1 or 4 bytes.
+    {
+        Bytes dnam = Join({F32Bytes(60), U32Bytes(0), U32Bytes(0)});
+        Bytes stat = Join({Tes4WithSkyrim(), Group(Label("STAT"), 0, Rec("STAT", 0, 0x01000800, Join({Sub("EDID", Str("S")), Sub("DNAM", dnam)}), 40))});
+        CHECK(FirstOf(CheckOf(TrueCount(stat)), "SUBRECORD_UNDECODABLE") == nullptr);
+        Bytes race = OneRecord("RACE", Join({Sub("EDID", Str("R")), Sub("MTNM", Bytes{'W', 'A', 'L', 'K', 0}), Sub("MTNM", Bytes{'R', 'U', 'N', '_'})}));
+        CHECK(FirstOf(CheckOf(TrueCount(race)), "SUBRECORD_UNDECODABLE") == nullptr);
+        Bytes sndr = OneRecord("SNDR", Join({Sub("EDID", Str("S")), Sub("FNAM", Bytes{1})}));
+        CHECK(FirstOf(CheckOf(TrueCount(sndr)), "SUBRECORD_UNDECODABLE") == nullptr);
+    }
     // A localized plugin: text where a string ID belongs is LOCALIZED_DAMAGE's, but only that string part is left out: the
     // other arm of a union (GMST.DATA of a float setting) and the rest of a record are still judged.
     Bytes tes4 = Rec("TES4", 0x80, 0, Join({Sub("HEDR", Hedr(1.71f, 9, 0x805)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0))}));

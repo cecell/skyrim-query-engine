@@ -790,12 +790,17 @@ void TestUtf8EveryTextField() {
             CHECK(z == w);
             CHECK(TextLeafBytes("zstring", s.text, {'o', 'l', 'd', 0xC3, 0xA9, 0}) == w);  // old UTF-8 bytes: the new text is still Windows-1252
         }
-        // A counted string (a VMAD String value): UTF-8.
+        // A counted string is Windows-1252 like a zstring (only a VMAD String value is UTF-8: TestCountedStrings).
         for (const auto& [type, width] : {std::pair<const char*, int>{"str8", 1}, {"str16", 2}, {"str32", 4}}) {
+            Bytes got = TextLeafBytes(type, s.text);
+            if (s.cp1252.empty()) {
+                CHECK(got == Bytes({0xEE, 0xEE, 0xEE}));
+                continue;
+            }
             Bytes want;
-            for (int k = 0; k < width; ++k) want.push_back(static_cast<uint8_t>(s.utf8.size() >> (8 * k)));
-            want.insert(want.end(), s.utf8.begin(), s.utf8.end());
-            CHECK(TextLeafBytes(type, s.text) == want);
+            for (int k = 0; k < width; ++k) want.push_back(static_cast<uint8_t>(s.cp1252.size() >> (8 * k)));
+            want.insert(want.end(), s.cp1252.begin(), s.cp1252.end());
+            CHECK(got == want);
         }
     }
     // Input that is no UTF-8 (an ops file saved as ANSI) or holds a NUL: refused, never written as it is.
