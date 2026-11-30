@@ -89,6 +89,7 @@ struct Pattern {
     std::shared_ptr<const Pattern> rest;  // the leaf of its _unnamed_bits, when some bits are unnamed
 
     bool usesRemaining = false;  // this node or one below it reads $_remaining
+    bool vmadString = false;     // a VMAD String property value (or an element of a String array): the one counted string that is UTF-8
 };
 
 namespace {
@@ -388,6 +389,17 @@ std::shared_ptr<const Pattern> CompileNode(const Value& j) {
             }
         }
         if (const Value* d = j.Find("default")) p->deflt = Compile(*d);
+        // The property value of a VMAD script: its String arm (and the String[] arm's elements) is UTF-8 text; every other
+        // counted string (names, file names, 3D names) is not.
+        if (p->on == "$ptype" || p->on == "$alias_ptype") {
+            for (const char* key : {"2", "12"}) {
+                auto it = p->cases.find(key);
+                if (it == p->cases.end()) continue;
+                std::shared_ptr<const Pattern> node = it->second;
+                while (node && node->type == PType::Repeat) node = node->body;
+                if (node && node->type == PType::Prim && node->prim == Prim::Str16) const_cast<Pattern*>(node.get())->vmadString = true;
+            }
+        }
     } else if (t == "opt") {
         p->type = PType::Opt;
         p->body = Compile(Required(j, "do", "opt"));
@@ -1684,8 +1696,14 @@ bool TextTo1252(const std::string& utf8, std::string* out, std::string* why) {
     return true;
 }
 
+bool TranslatableZstring(const std::string& rt, const std::string& sig) {
+    // The zstring fields xEdit marks translatable (its definitions: TES4 Author and Description, QUST's object window
+    // filter); the other zstrings are paths and identifiers. (PERK's EPFD case 6 is an animation variable name: not.)
+    return (rt == "TES4" && (sig == "CNAM" || sig == "SNAM")) || (rt == "QUST" && sig == "FLTR");
+}
+
 bool EncodeLeaf(const Pattern& p, const Value& in, const uint8_t* cur, size_t curSize, bool localized,
-                std::vector<uint8_t>* out, std::string* err, bool utf8Text) {
+                std::vector<uint8_t>* out, std::string* err, bool utf8Text, bool translatable) {
     out->clear();
     if (in.IsString() && in.AsString().rfind("raw:", 0) == 0) {
         if (!FromHex(in.AsString().substr(4), out)) return Fail(err, "raw: needs hex digits");
@@ -1814,7 +1832,7 @@ bool EncodeLeaf(const Pattern& p, const Value& in, const uint8_t* cur, size_t cu
             return false;
         } else if (StoredReads(in.AsString(), cur, curSize, 0, zero, &t)) {
             // the text it already shows: its bytes stay
-        } else if (p.prim == Prim::Lstring) {
+        } else if (p.prim == Prim::Lstring || translatable) {
             t = in.AsString();  // translatable text: UTF-8
         } else if (!TextTo1252(in.AsString(), &t, err)) {
             return false;  // a path, an identifier or another zstring: Windows-1252, as xEdit writes it
@@ -1966,8 +1984,12 @@ bool EncodeLeaf(const Pattern& p, const Value& in, const uint8_t* cur, size_t cu
                 t = TextToFile(in.AsString(), cur, curSize);
             } else if (!CheckInputText(in.AsString(), err)) {
                 return false;
-            } else if (!StoredReads(in.AsString(), cur, curSize, static_cast<size_t>(width), false, &t)) {
-                t = in.AsString();  // a counted string is a VMAD String value: UTF-8
+            } else if (StoredReads(in.AsString(), cur, curSize, static_cast<size_t>(width), false, &t)) {
+                // the text it already shows: its bytes stay
+            } else if (p.vmadString) {
+                t = in.AsString();  // a VMAD String property value: UTF-8
+            } else if (!TextTo1252(in.AsString(), &t, err)) {
+                return false;  // a name, a file name, a 3D name: Windows-1252
             }
             if (width < 4 && t.size() >= (size_t{1} << (width * 8))) return Fail(err, "text too long for its length prefix");
             PutLE(t.size(), width, out);

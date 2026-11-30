@@ -162,13 +162,24 @@ XRMR and XWCN, IMAD's key array counts, the counts and length prefixes inside a 
 - `save` refuses, writing nothing, while a changed record (or HEDR / INCC after a structure change) has a count that disagrees with its list. Records
   the session did not change are not judged, and neither is a count that was already wrong in the input.
 - `check` judges every record, changed or not: `COUNT_MISMATCH`, one finding per record and count field, naming both numbers. A count is reported
-  once: the validation rules that only say the same (S-SHARED-040 / 100 / 103 / 104 / 110 / 111 / 121, C-LVLI-003, A-CELL-021, E-SMQN-001 / 002, G-MGEF-004,
-  B-IMAD-002..056) are left out where COUNT_MISMATCH reports the record, and their rows carry the same severity. One rule decides it: an error where
-  the count is the only way to find the list's end, a warning where the entries can be found another way.
-  - error, LLCT: the entries are read by the count, which is why a leveled list stops at 255 (C-LVLI-004 reports a list over 255 on its own).
-  - warning, COCT, SPCT, PRKZ, QNAM, CITC, DEST.count, XRMR, PKCU, PRCB, MGEF's counter effect count: the entries are separate subrecords the game also
-    finds by their signature (a quest alias's items run with no COCT).
-  - warning, KSIZ, IDLC, XWCN / XWCS, IMAD's key array counts: the list is one array whose own length gives the count.
+  once: the validation rules that only say the same (S-SHARED-040 / 100 / 103 / 104 / 110 / 111 / 121, C-LVLI-003, A-CELL-021, E-SMQN-001 / 002,
+  G-MGEF-004, B-IMAD-002..056) are left out where COUNT_MISMATCH reports the record. Its severity is the matching rule's (the rows are not changed);
+  for a count no rule covers, an error where the game reads the list through the count or crashes on a wrong one, a warning where it repairs or ignores
+  it or no game read was found. What is known, from the game's loader code (read, not run) and the Creation Kit's saves:
+  - error, KSIZ (S-SHARED-100): the game reads KSIZ x 4 bytes from whatever field follows the count.
+  - error, COCT above its entries (S-SHARED-103): the game allocates a slot per counted item and uses every slot with no test, so it crashes; COCT below
+    its entries is a warning (S-SHARED-104): the items past the count are not read and the Creation Kit rewrites the count.
+  - error, PRKZ (S-SHARED-110): the game reads PRKZ entries from the next subrecords without checking their type.
+  - error, CITC (S-SHARED-040, E-SMQN-002; a package's CITC has no rule): the game loops CITC times over the next subrecords, so a wrong count swallows
+    subrecords or leaves conditions.
+  - error, QNAM of a story manager quest node (E-SMQN-001), XWCN / XWCS (A-CELL-021; Creation Kit evidence, no game read traced).
+  - error, XRMR (no rule): the game trusts the room count and flag bits and reads the next fields without looking at their tags.
+  - error, IMAD's key array counts (B-IMAD-002..056): the loader allocates the counted keys and reads at most count x 8 bytes; fewer keys drop the rest, more
+    add zero keys.
+  - warning, LLCT (C-LVLI-003): the game keeps its own byte counter when it adds entries and repairs a wrong LLCT; the Creation Kit rebuilds it (the 255
+    limit is that counter, reported by C-LVLI-004 on its own).
+  - warning, SPCT (S-SHARED-111), DEST.count (S-SHARED-121), MGEF's counter effect count (G-MGEF-004), PKCU, PRCB, IDLC: no game read of the count was found;
+    the Creation Kit rewrites it from the list on a save.
   - not reported here: the counts inside a subrecord (VMAD, MODT, NVNM, ...): a subrecord too short for its own counts, or with bytes left past them, is
     `SUBRECORD_UNDECODABLE` (a warning naming the subrecord and the bytes left over or why it does not read; NVNM is `C-NAVM-017`).
   - a quest's counts are exempt as a whole when a count is missing (its aliases keep their items without COCT, KSIZ ...).

@@ -181,13 +181,16 @@ bool EncodeSubrecord(const Pattern& pattern, const Value& value, const DecodeCon
 // for exact bytes. False with *err when the value does not fit. A FormID is the
 // stored number: resolving Owner.esm:XXXXXX is the caller's.
 // Text keeps the encoding the old text shows (Windows-1252 where every
-// character has a place there, else UTF-8). With utf8Text (the editing ops), as the Creation Kit's editors split it:
-// translatable text (an lstring leaf) and counted strings (a VMAD String value) are UTF-8; every other text (a zstring:
-// file paths, identifiers, condition strings, the header's author) is Windows-1252, refused when a character has no code
-// there; input that is no UTF-8, or holds a NUL, is refused. Text the field already holds and that reads as the input
+// character has a place there, else UTF-8). With utf8Text (the editing ops), as xEdit splits it: translatable text (an
+// lstring leaf, or a zstring `translatable` marks) and a VMAD String property value are UTF-8; every other text (a zstring
+// or counted string: file paths, identifiers, VMAD names, 3D names, condition strings) is Windows-1252, refused when a
+// character has no code there; input that is no UTF-8, or holds a NUL, is refused. Text the field already holds and that
+// reads as the input
 // keeps its stored bytes.
 bool EncodeLeaf(const Pattern& leaf, const Value& input, const uint8_t* cur, size_t curSize, bool localized,
-                std::vector<uint8_t>* out, std::string* err, bool utf8Text = false);
+                std::vector<uint8_t>* out, std::string* err, bool utf8Text = false, bool translatable = false);
+// The zstring fields xEdit treats as translatable text (UTF-8 with the editing ops): TES4 CNAM / SNAM, QUST FLTR.
+bool TranslatableZstring(const std::string& rt, const std::string& sig);
 // UTF-8 text as Windows-1252 (every character must have a code there: no best fit, no '?'); false with *why otherwise.
 bool TextTo1252(const std::string& utf8, std::string* out, std::string* why);
 bool LeafIsFormId(const Pattern& leaf);

@@ -492,9 +492,9 @@ void TestNewPlugin() {
                 CHECK(sc.refused.empty() && sc.traceDiffers == 0 && sc.tableProblem.empty());
                 RoundTripResult rt = RoundTrip((temp / name).wstring(), RoundTripOptions{});
                 CHECK(rt.opened && rt.l0 && rt.l1 && rt.l2 && rt.hedrCountMatches);
-                // The Creation Kit's header: TES4 form version 44, HEDR first, INTV 1, the author in Windows-1252 (not translatable text).
+                // The Creation Kit's header: TES4 form version 44, HEDR first, INTV 1, the author as UTF-8 (translatable in xEdit's definitions).
                 CHECK(out.size() > 24 && out[20] == 44 && std::string(out.begin() + 24, out.begin() + 28) == "HEDR");
-                CHECK(Tes4Sub(out, "INTV") == U32Bytes(1) && Tes4Sub(out, "CNAM") == Bytes({'C', 'a', 'f', 0xE9, 0}));
+                CHECK(Tes4Sub(out, "INTV") == U32Bytes(1) && Tes4Sub(out, "CNAM") == Bytes({'C', 'a', 'f', 0xC3, 0xA9, 0}));
                 std::string err;
                 auto p = Plugin::FromMemory(out.data(), out.size(), nm, g_catalog, &err);
                 CHECK(p && p->info().nextObjectId == (esl && !version && masters ? 0x001u : 0x800u));
@@ -892,15 +892,16 @@ void TestUtf8Ops() {
         CHECK(set.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"FULL","value":"caf\u00e9 \u20ac \u2019"})")).ok);
         CHECK(BytesOf(conv.Out(), 0x01000800, "FULL") == BytesOf(set.Out(), 0x01000800, "FULL"));
     }
-    {  // set-header: the author is a zstring (Windows-1252), the same text again keeps its bytes, Cyrillic is refused
+    {  // set-header: the author is translatable (UTF-8), the same text again keeps its bytes (also a stored Windows-1252 one)
         Fixture f(Tes4WithSkyrim());
         OpResult r = f.ed->Apply(Op(R"({"op":"set-header","author":"Ren\u00e9"})"));
         CHECK(r.ok);
-        CHECK(Tes4Sub(f.Out(), "CNAM") == Bytes({'R', 'e', 'n', 0xE9, 0}));
+        CHECK(Tes4Sub(f.Out(), "CNAM") == Bytes({'R', 'e', 'n', 0xC3, 0xA9, 0}));
         r = f.ed->Apply(Op(R"({"op":"set-header","author":"Ren\u00e9"})"));
         CHECK(r.ok && r.changes.size() == 1 && r.changes[0].what == "unchanged");
-        r = f.ed->Apply(Op(R"({"op":"set-header","author":"\u0416"})"));
-        CHECK(!r.ok && r.code == "bad_value");
+        r = f.ed->Apply(Op(R"({"op":"set-header","author":"\u0416\u65e5"})"));
+        CHECK(r.ok);
+        CHECK(Tes4Sub(f.Out(), "CNAM") == Bytes({0xD0, 0x96, 0xE6, 0x97, 0xA5, 0}));
         r = f.ed->Apply(Op("{\"op\":\"set-header\",\"description\":\"caf\xE9\"}"));
         CHECK(!r.ok && r.code == "bad_value");
     }
@@ -1000,7 +1001,54 @@ void TestUtf8Vmad() {
     }
 }
 
+// A counted string is Windows-1252 unless it is a VMAD String property value: a script or property name, a fragment file
+// name and a MODS / DMDS 3D name are identifiers, a String value is text. Decided by the leaf, through the generic set path.
+void TestCountedStrings() {
+    auto leafBytes = [](const char* rt, const char* sig, const Bytes& data, const std::string& find, const std::string& text, std::string* why) {
+        const Pattern* pat = g_data.catalog->Find(rt, sig);
+        RecordContext rc(rt, 44, false);
+        const DecodeContext& ctx = rc.Next(sig, data.data(), data.size());
+        std::vector<TraceLeaf> leaves;
+        TraceSubrecord(*pat, data.data(), data.size(), ctx, &leaves);
+        for (const TraceLeaf& l : leaves) {
+            if (!l.pattern || !l.value.IsString() || l.value.AsString() != find) continue;
+            Bytes cur(data.begin() + static_cast<std::ptrdiff_t>(l.offset), data.begin() + static_cast<std::ptrdiff_t>(l.offset + l.size));
+            Bytes enc;
+            std::string err;
+            if (!EncodeLeaf(*l.pattern, Value::Str(text), cur.data(), cur.size(), false, &enc, &err, true)) {
+                if (why) *why = err;
+                return Bytes({0xEE, 0xEE, 0xEE});
+            }
+            return enc;
+        }
+        return Bytes({0xDD, 0xDD, 0xDD});
+    };
+    Bytes vm = Join({VmadHead(1), ScriptBytes("Scr", 0, 1, PropBytes("Prop", 2, Join({Bytes{3, 0}, Bytes{'v', 'a', 'l'}})))});
+    std::string why;
+    const std::string cafe = "Caf\xC3\xA9", cyr = "\xD0\x96", cjk = "\xE6\x97\xA5";
+    // the script name and the property name: Windows-1252, refused without a code
+    CHECK(leafBytes("ACTI", "VMAD", vm, "Scr", cafe, &why) == Bytes({4, 0, 'C', 'a', 'f', 0xE9}));
+    CHECK(leafBytes("ACTI", "VMAD", vm, "Prop", cafe, &why) == Bytes({4, 0, 'C', 'a', 'f', 0xE9}));
+    CHECK(leafBytes("ACTI", "VMAD", vm, "Scr", cjk, &why) == Bytes({0xEE, 0xEE, 0xEE}) && why.find("Windows-1252") != std::string::npos);
+    CHECK(leafBytes("ACTI", "VMAD", vm, "Prop", cyr, &why) == Bytes({0xEE, 0xEE, 0xEE}));
+    // the String value: UTF-8
+    CHECK(leafBytes("ACTI", "VMAD", vm, "val", cafe, &why) == Bytes({5, 0, 'C', 'a', 'f', 0xC3, 0xA9}));
+    CHECK(leafBytes("ACTI", "VMAD", vm, "val", cjk, &why) == Bytes({3, 0, 0xE6, 0x97, 0xA5}));
+    // a MODS 3D name (a counted string of 4 bytes' length): Windows-1252
+    Bytes mods = Join({U32Bytes(1), U32Bytes(3), Bytes{'N', 'o', 'd'}, U32Bytes(0x00012345), U32Bytes(0)});
+    CHECK(leafBytes("ACTI", "MODS", mods, "Nod", "Nod\xC3\xA9", &why) == Bytes({4, 0, 0, 0, 'N', 'o', 'd', 0xE9}));
+    CHECK(leafBytes("ACTI", "MODS", mods, "Nod", cjk, &why) == Bytes({0xEE, 0xEE, 0xEE}));
+    // QUST FLTR is translatable in xEdit's definitions: UTF-8; a MODL is not
+    {
+        Fixture f(OneRecord("QUST", Join({Sub("EDID", Str("Q")), Sub("FLTR", Str("old")), Sub("DNAM", Bytes(12, 0))})));
+        OpResult r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"FLTR","value":"\u65e5\u672c"})"));
+        CHECK(r.ok);
+        CHECK(BytesOf(f.Out(), 0x01000800, "FLTR") == Bytes({0xE6, 0x97, 0xA5, 0xE6, 0x9C, 0xAC, 0}));
+    }
+}
+
 void RunUtf8TextTests() {
+    TestCountedStrings();
     TestUtf8Vmad();
     TestUtf8EveryTextField();
     TestUtf8Ops();

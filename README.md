@@ -890,25 +890,28 @@ in `src/edit/ops.h`, with undo, redo and structured results).
   Refused rather than guessed: empty text, no tables while the plugin holds string IDs,
   a damaged table, an ID listed twice with different text. `localize` and `delocalize`
   turn a plain plugin's inline text into tables and back, all or nothing.
-- **Text is written the way xEdit writes it.** Translatable text (the catalog's `lstring` fields: `FULL`, `DESC`, ... left
-  inline in a plain plugin, and the string tables of a localized one) and the String values of a `VMAD` are UTF-8: the game
-  reads string tables and those values as UTF-8 in every language. Every other text is Windows-1252, as in xEdit (a string
-  that is not translatable is written in the general code page, 1252 by default): file paths (`MODL`, `MOD2`..`MOD5`,
-  `ICON`, `MICO`, `TX00`..`TX07`, `DMDL`, ...), editor IDs, a `VMAD`'s script, fragment file and property names, condition
-  strings (`CIS1`, `CIS2`), the header's author and description. A character with no Windows-1252 code is refused there
-  (`bad_value`), never written as UTF-8 or `?`. Text that is not UTF-8 (an ops file saved in an ANSI code page) or holds a
-  NUL is refused everywhere (`bad_value`; `raw` writes exact bytes). Text a field already holds keeps its bytes: asking for
-  the text it shows changes nothing (its Windows-1252 or UTF-8 bytes stay), a copy carries its source's bytes, and no op
-  re-encodes a field it does not change. Reading takes both: a text that is not valid UTF-8 is read as Windows-1252. A table
-  that holds entries that are not UTF-8 (the Creation Kit's and other editors' saves hold Windows-1252) takes new UTF-8
-  text with a warning that counts them. `convert-text-utf8` converts what is there, to the same bytes a new text gets: a
-  plain plugin's inline translatable text, or a localized plugin's string tables (every language found, or `language`),
-  each language read in its own code page (1252 western, 1250 polish / czech / hungarian, 1251 russian, 1253 greek, 1254
-  turkish, 932 japanese; a language with none known, chinese, refused unless named), inline text as Windows-1252, unless
-  `codepage` (or `codepages` per language, e.g. `{"polish":1250}`) names another; ASCII and UTF-8 are left alone, IDs stay,
-  each converted text is listed with its bytes before and after, and a byte the code page leaves undefined refuses it.
-  Editor IDs are printable ASCII. The split is the catalog's own: its `lstring` leaves are translatable, its `zstring`
-  leaves are not.
+- **Text is written the way xEdit writes it.** Translatable text and the String values of a `VMAD` are UTF-8: the catalog's
+  `lstring` fields (`FULL`, `DESC`, ... left inline in a plain plugin, and the string tables of a localized one), the
+  zstring fields xEdit marks translatable (the header's author and description, QUST's `FLTR`) and a VMAD String property
+  value (and the elements of a String array). Every other text is Windows-1252 (xEdit writes a string that is not
+  translatable in the general code page, 1252 by default): file paths (`MODL`, `MOD2`..`MOD5`, `ICON`, `MICO`,
+  `TX00`..`TX07`, `DMDL`, ...), editor IDs, a `VMAD`'s script, fragment file and property names, the 3D names of `MODS` /
+  `DMDS` and their kin, condition strings (`CIS1`, `CIS2`), and PERK's `EPFD` of case 6 (an animation variable name, an
+  identifier). A character with no Windows-1252 code is refused there (`bad_value`), never written as UTF-8 or `?`. Text
+  that is not UTF-8 (an ops file saved in an ANSI code page) or holds a NUL is refused everywhere (`bad_value`; `raw`
+  writes exact bytes). Text a field already holds keeps its bytes: asking for the text it shows changes nothing (its
+  Windows-1252 or UTF-8 bytes stay), a copy carries its source's bytes, and no op re-encodes a field it does not change. A
+  `set` to a new text writes it by the rule of its kind, so a path that held UTF-8 bytes becomes Windows-1252 (it may then
+  name another file than the mod shipped; `raw` keeps such bytes). Reading takes both: a text that is not valid UTF-8 is
+  read as Windows-1252. A table that holds entries that are not UTF-8 (the Creation Kit's and other editors' saves hold
+  Windows-1252) takes new UTF-8 text with a warning that counts them. `convert-text-utf8` converts what is there, to the
+  same bytes a new text gets: a plain plugin's inline translatable text, or a localized plugin's string tables (every
+  language found, or `language`), each language read in its own code page (1252 western, 1250 polish / czech / hungarian,
+  1251 russian, 1253 greek, 1254 turkish, 932 japanese; a language with none known, chinese, refused unless named), inline
+  text as Windows-1252, unless `codepage` (or `codepages` per language, e.g. `{"polish":1250}`) names another; ASCII and
+  UTF-8 are left alone, IDs stay, each converted text is listed with its bytes before and after, and a byte the code page
+  leaves undefined refuses it. Editor IDs are printable ASCII. The split is the catalog's string kinds (`lstring` leaves
+  are translatable, `zstring` and counted-string leaves are not) with the three zstring fields above as the exceptions.
 - **Damaged localized plugins:** text written inline under the localized flag (a text
   subrecord that is not a 4-byte ID, or four bytes of text that are no ID of its table)
   is what a Creation Kit save of a localized plugin leaves. `skqeedit selfcheck` reports
@@ -1153,7 +1156,7 @@ than what was written; **note**, harmless (or nothing known to read it).
 | `LOCATION_PARENT_CYCLE` | error | a location whose parent chain (`PNAM`) returns to a member: the game freezes on a location test or a cell's music lookup. Rule `X-LCTN-PNAM-CYCLE` | |
 | `PERK_CHAIN_CYCLE` | error | a perk whose next-perk chain (`NNAM`) returns to a member: the game freezes when the skills menu shows it. Rule `X-PERK-NNAM-CYCLE` | |
 | `CK_CRASH_FIELD` | error | a field signature the Creation Kit crashes on when it loads it there (`XPPA` on cells and placed projectiles, `XAPR` on cells, `PACK` `PKDD`, `PKPT`, `PKE2` with `PKFD`) | |
-| `COUNT_MISMATCH` | warning, error for LLCT | a structural count that disagrees with its list, in every record, changed or not: one finding per record and count field, naming both numbers (`KSIZ is 2, the record holds 3 KWDA`). An **error** only for a leveled list's `LLCT`: the game reads its entries by the count (which is why a list stops at 255). A **warning** for every other count, where the entries are separate subrecords the game also finds by their signature (`COCT`, `SPCT`, `PRKZ`, `QNAM`, `CITC`, `DEST.count`, `XRMR`, `PKCU`, `PRCB`, MGEF's counter effects) or the list is one array whose own length gives the count (`KSIZ` / `KWDA`, `IDLC` / `IDLA`, `XWCN` / `XWCS` / `XWCU`, IMAD's key arrays). A quest alias that holds `CNTO` with no `COCT` is by design, not a finding. The validation rules that say the same of the same count are left out, so a count is reported once. | `set` of the count to the list's length (`--fix`: the error with no code named, the warnings when `COUNT_MISMATCH` is; no `force` needed), each as its own fix: one that is refused is listed as not fixed and the others are saved. Listed as not fixed, with the reason: a list longer than its count's field holds (a one-byte `LLCT` with more than 255 entries), a missing count (add it), a count the catalog has no field for, the procedure tree |
+| `COUNT_MISMATCH` | error or warning | a structural count that disagrees with its list, in every record, changed or not: one finding per record and count field, naming both numbers (`KSIZ is 2, the record holds 3 KWDA`). The severity is the matching validation rule's (so editing its row changes it), or for a count no rule covers, an **error** where the game reads the list through the count or crashes on a wrong one, a **warning** where the game repairs or ignores it or no game read was found (the reference lists each family and its evidence): errors are `KSIZ`, `COCT` above its entries (the game uses every counted slot: a crash), `PRKZ`, `CITC`, `XRMR`, `XWCN` / `XWCS`, `QNAM` and IMAD's key array counts; warnings are `LLCT` (the game keeps its own counter and repairs it), `COCT` below its entries, `SPCT`, `DEST.count`, `PKCU`, `PRCB`, `IDLC` and MGEF's counter effects. A quest alias that holds `CNTO` with no `COCT` is by design, not a finding. The validation rules that say the same of the same count are left out, so a count is reported once. | `set` of the count to the list's length (`--fix`: the errors with no code named, the warnings when `COUNT_MISMATCH` is; no `force` needed), each as its own fix: one that is refused is listed as not fixed and the others are saved. Listed as not fixed, with the reason: a list longer than its count's field holds (a one-byte `LLCT` with more than 255 entries), a missing count (add it), a count the catalog has no field for, the procedure tree |
 | `SUBRECORD_UNDECODABLE` | warning | a subrecord that does not decode with the catalog, or has bytes left past its layout; names the subrecord and how many bytes are left over (or the reason it does not read). Navmeshes (`NVNM`) are judged by `C-NAVM-017`, and text stored where a localized plugin keeps a string ID by `LOCALIZED_DAMAGE`. It can mean damage or a layout the catalog does not know | |
 | `ITEM_NOT_CLOSED` | warning | an item that runs to an end marker (a quest alias `ALST` / `ALLS` .. `ALED`, a perk entry `PRKE` .. `PRKF`) whose end marker never comes: another such item opens first, or the record ends | |
 | `MEMBER_OUTSIDE_ITEM` | warning | a field written only inside an item that runs to an end marker (a quest alias's `ALRT`, `ALFL`, ...; a perk entry point's `EPFT`, `PRKC`, ...) standing outside every such item | |

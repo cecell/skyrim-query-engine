@@ -400,10 +400,12 @@ struct Checker {
                         // against a list: it may be damage or a layout the catalogue does not know, and no check code
                         // is for it (the ops still refuse to make one).
                         if (m.decode) continue;
-                        Finding f = Make(m.walks ? "error" : "warning", "COUNT_MISMATCH", form, type, m.field, m.what,
-                                         m.walks ? "the game reads this list through its count: entries past it are lost"
-                                                 : "the count and the list disagree: the Creation Kit rewrites the count from the list on a save; the game finds the entries by their signature or the array's length",
-                                         "");
+                        // The severity of the validation rule that judges the same count when the rules are loaded, else the
+                        // count's own class (counts.cpp: error where the game reads the list through the count or crashes).
+                        std::string sev = m.severity;
+                        if (opt.validation.rules && !m.rule.empty())
+                            if (const ValidationRule* vr = opt.validation.rules->Find(m.rule)) sev = vr->severity == "info" ? "note" : vr->severity;
+                        Finding f = Make(sev.c_str(), "COUNT_MISMATCH", form, type, m.field, m.what, m.game, "");
                         if (!m.setPath.empty()) {
                             if (m.limit && m.actual > m.limit) {
                                 f.noFix = m.field + " holds at most " + std::to_string(m.limit) + " and the list has " + std::to_string(m.actual) +
@@ -425,16 +427,24 @@ struct Checker {
                             const DecodeContext& dctx = rc.Next(fs, sv.data, sv.size);
                             const Pattern* pat = catalog->Find(type, fs);
                             if (!pat || fs == "NVNM") continue;
-                            // Text stored where a string ID belongs, in a localized plugin: LOCALIZED_DAMAGE says so.
-                            if (localizedPlugin && !catalog->LstringClass(type, fs).empty()) continue;
+                            // Text stored where a localized plugin keeps a string ID is LOCALIZED_DAMAGE's: only that string
+                            // part is left out (GMST.DATA and PERK.EPFD hold an lstring in one arm of a union).
+                            const bool hasLstring = localizedPlugin && !catalog->LstringClass(type, fs).empty();
                             std::string problem;
                             try {
                                 FieldCapture cap;
                                 CaptureSubrecord(*pat, sv.data, sv.size, dctx, [](uint32_t) { return true; }, &cap);
-                                if (!cap.tail.empty()) problem = fs + " has " + std::to_string(cap.tail.size()) + " byte(s) left over past its layout (" + std::to_string(sv.size) + " bytes, " +
+                                bool stringPart = false;
+                                if (hasLstring && !cap.tail.empty()) {
+                                    std::vector<TraceLeaf> leaves;
+                                    TraceSubrecord(*pat, sv.data, sv.size, dctx, &leaves);
+                                    for (const TraceLeaf& l : leaves) stringPart = stringPart || (l.pattern && LeafTypeName(*l.pattern) == "lstring");
+                                }
+                                if (!cap.tail.empty() && !stringPart) problem = fs + " has " + std::to_string(cap.tail.size()) + " byte(s) left over past its layout (" + std::to_string(sv.size) + " bytes, " +
                                                                  std::to_string(sv.size - cap.tail.size()) + " read)";
                             } catch (const std::exception& ex) {
-                                problem = fs + " (" + std::to_string(sv.size) + " bytes) does not decode: " + ex.what();
+                                if (!(hasLstring && LeafTypeName(*pat) == "lstring"))
+                                    problem = fs + " (" + std::to_string(sv.size) + " bytes) does not decode: " + ex.what();
                             }
                             if (!problem.empty())
                                 out.push_back(Make("warning", "SUBRECORD_UNDECODABLE", form, type, fs, problem,

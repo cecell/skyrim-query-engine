@@ -1,6 +1,7 @@
 #include "edit/counts.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <map>
@@ -20,12 +21,11 @@ bool Is(const Sig& s, const char* t) { return std::memcmp(s.data(), t, 4) == 0; 
 // A disagreement. `walks`: the game reads the count to size the list it walks (an error in check, else a warning);
 // `setPath` / `actualN` / `limit`: the automatic fix (set the count to the list's length; the field's largest value).
 CountMismatch& Add(std::vector<CountMismatch>* out, const std::string& field, const std::string& stored, const std::string& actual,
-                   const std::string& what, bool walks = false, const std::string& setPath = "", uint64_t actualN = 0, uint64_t limit = 0) {
+                   const std::string& what, bool /*unused: the severity is Classify's*/ = false, const std::string& setPath = "", uint64_t actualN = 0, uint64_t limit = 0) {
     CountMismatch m;
     m.field = field;
     m.key = field + "|" + stored + "|" + actual;
     m.what = what;
-    m.walks = walks;
     m.setPath = setPath;
     m.actual = actualN;
     m.limit = limit;
@@ -35,10 +35,34 @@ CountMismatch& Add(std::vector<CountMismatch>* out, const std::string& field, co
 
 uint64_t WidthMax(int width) { return width >= 8 ? ~uint64_t{0} : (uint64_t{1} << (8 * width)) - 1; }
 
-// The one count the game cannot do without: a leveled list's entries are read by LLCT (which is why a list stops at 255).
-// Every other count here counts entries that are separate subrecords the game also finds by their signature, or an array
-// whose own length gives the count (KWDA, IDLA, XWCU, the IMAD key arrays): a warning.
-bool CountWalks(const std::string& field) { return field == "LLCT"; }
+// What is known of each count, from the game's loader code (read, not run) and the Creation Kit's saves: the severity
+// check gives a disagreement and the validation rule that judges the same count. An error where the game reads the list
+// through the count or crashes on a wrong one; a warning where the game repairs or ignores it, or no game read was found.
+void Classify(CountMismatch* m, const std::string& rt) {
+    const std::string& f = m->field;
+    const uint64_t stored = std::strtoull(m->key.c_str() + f.size() + 1, nullptr, 10);
+    const std::string none = "no game read of this count was found; the Creation Kit rewrites it from the list on a save";
+    auto set = [&](const char* sev, const char* rule, const std::string& game) {
+        m->severity = sev;
+        m->rule = rule;
+        m->game = game;
+    };
+    if (f == "KSIZ") set("error", "S-SHARED-100", "the game reads KSIZ x 4 bytes from whatever field follows the count");
+    else if (f == "COCT" && stored > m->actual) set("error", "S-SHARED-103", "the game allocates one slot per counted item and uses every slot with no test: a count above the items crashes");
+    else if (f == "COCT") set("warning", "S-SHARED-104", "the items past the count are not read; the Creation Kit rewrites the count from the list on a save");
+    else if (f == "SPCT") set("warning", "S-SHARED-111", none);
+    else if (f == "PRKZ") set("error", "S-SHARED-110", "the game reads PRKZ entries from the next subrecords without checking their type");
+    else if (f == "CITC")
+        set("error", rt == "SMQN" ? "E-SMQN-002" : rt == "PACK" ? "" : "S-SHARED-040", "the game loops CITC times over the next subrecords: a wrong count swallows subrecords or leaves conditions");
+    else if (f == "QNAM") set("error", "E-SMQN-001", "the story manager node's quest count is read through the count");
+    else if (f == "LLCT") set("warning", "C-LVLI-003", "the game keeps its own byte counter when it adds entries and repairs a wrong LLCT; the Creation Kit rebuilds it (a list over 255 entries is C-LVLI-004)");
+    else if (f == "XWCN" || f == "XWCS") set("error", "A-CELL-021", "the Creation Kit reads the velocities through the count (no game read was traced)");
+    else if (f == "XRMR.linked_rooms_count") set("error", "", "the game trusts the room count and flag bits and reads the next fields without looking at their tags");
+    else if (f.rfind("DNAM.", 0) == 0 && rt == "IMAD") set("error", "", "the loader allocates the counted keys and reads at most count x 8 bytes: fewer keys drop the rest, more add zero keys");
+    else if (f == "DEST.count") set("warning", "S-SHARED-121", none);
+    else if (f == "DATA.counter_effect_count") set("warning", "G-MGEF-004", none);
+    else set("warning", "", none);  // IDLC, PKCU, PRCB: no game read found
+}
 
 std::string Num(uint64_t v) { return std::to_string(v); }
 
@@ -72,7 +96,7 @@ void ListCounts(const std::string& rt, const std::vector<SubView>& subs, std::ve
         const std::string field = c.count;
         if (counts.empty()) {
             const uint64_t n = ListLength(subs, 0, subs.size(), c);
-            if (n && c.required && rt != "QUST") Add(out, field, "none", Num(n), field + " is missing, the record holds " + Num(n) + " " + c.list, CountWalks(field));
+            if (n && c.required && rt != "QUST") Add(out, field, "none", Num(n), field + " is missing, the record holds " + Num(n) + " " + c.list, false);
             continue;
         }
         // One count: the whole record's list. Several (a quest's aliases each count their own items): the run of the list
@@ -89,11 +113,11 @@ void ListCounts(const std::string& rt, const std::vector<SubView>& subs, std::ve
                 n = ListLength(subs, counts[k] + 1, end, c);
             }
             if (cs.size < static_cast<size_t>(c.width)) {
-                Add(out, field, "short", Num(n), field + " is " + Num(cs.size) + " bytes, " + Num(static_cast<uint64_t>(c.width)) + " needed", CountWalks(field));
+                Add(out, field, "short", Num(n), field + " is " + Num(cs.size) + " bytes, " + Num(static_cast<uint64_t>(c.width)) + " needed", false);
                 continue;
             }
             const uint64_t v = LE(cs.data, static_cast<size_t>(c.width));
-            if (v != n) Add(out, field, Num(v), Num(n), field + " is " + Num(v) + ", the record holds " + Num(n) + " " + c.list, CountWalks(field),
+            if (v != n) Add(out, field, Num(v), Num(n), field + " is " + Num(v) + ", the record holds " + Num(n) + " " + c.list, false,
                             counts.size() > 1 ? field + "[" + Num(k) + "]" : field, n, WidthMax(c.width));
         }
     }
@@ -398,6 +422,8 @@ std::vector<CountMismatch> CountMismatches(const std::string& rt, uint16_t formV
     ConditionCounts(rt, subs, &out);
     DerivedCounts(rt, formVersion, localized, subs, cat, &out);
     InSubrecordCounts(rt, formVersion, localized, subs, cat, &out);
+    for (CountMismatch& m : out)
+        if (!m.decode) Classify(&m, rt);
     return out;
 }
 

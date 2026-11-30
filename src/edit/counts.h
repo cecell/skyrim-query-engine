@@ -87,7 +87,9 @@ struct CountMismatch {
     std::string key;
     std::string what;   // for a message: "KSIZ is 2, the record holds 3 KWDA entries"
     // What check says of it (a count that was already wrong in an untouched record):
-    bool walks = false;       // the game reads the count to size the list it walks: an error; else a warning
+    std::string severity = "warning";  // check's severity: error where the game reads the list through the count or crashes on it
+    std::string rule;         // the validation rule that judges the same count (its severity wins in check when the rules are loaded); empty: none
+    std::string game;         // what is known of the game's use of the count (for the finding)
     std::string setPath;      // the `set` field path that writes the list's length ("COCT", "COCT[1]", "DEST.count"); empty: no automatic fix
     uint64_t actual = 0;      // the list's real length (the value setPath writes)
     uint64_t limit = 0;       // the largest value the count's field holds; 0: not known

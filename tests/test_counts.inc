@@ -704,10 +704,10 @@ void TestCheckCountMismatch() {
         CheckReport r = CheckOf(TrueCount(bad));
         std::vector<Finding> cf = CountFindings(r);
         CHECK(cf.size() == 2);
-        for (const Finding& f : cf) CHECK(f.severity == "warning");
+        for (const Finding& f : cf) CHECK(f.severity == "error");  // COCT above its entries crashes, KSIZ is read through
         size_t n = 0;
         std::vector<std::string> notFixed;
-        Bytes fixed = FixedBytes(TrueCount(bad), r, kNamed, &notFixed, &n);
+        Bytes fixed = FixedBytes(TrueCount(bad), r, {}, &notFixed, &n);  // errors: no code needed
         CHECK(n == 2 && !fixed.empty() && NumOf(fixed, 0x01000800, "KSIZ") == 1 && NumOf(fixed, 0x01000800, "COCT") == 1);
         CHECK(CountFindings(CheckOf(fixed)).empty());
     }
@@ -727,7 +727,7 @@ void TestCheckCountMismatch() {
         CHECK(n == 1 && !fixed.empty() && NumOf(fixed, 0x01000800, "COCT", 0) == 1 && NumOf(fixed, 0x01000800, "COCT", 1) == 1);
         CHECK(CountFindings(CheckOf(fixed)).empty());
     }
-    {  // a one-byte LLCT with more than 255 entries: an error (the game reads the list by its count), not fixable
+    {  // a one-byte LLCT with more than 255 entries: a warning (the game repairs the count; C-LVLI-004 says the list is too long), not fixable
         std::vector<Bytes> parts = {Sub("EDID", Str("L")), Sub("LVLD", Bytes{0}), Sub("LVLF", Bytes{1}), Sub("LLCT", Bytes{0})};
         for (uint32_t i = 0; i < 256; ++i) parts.push_back(LvloEntry(0x00012345 + i));
         Bytes big = OneRecord("LVLI", JoinAll(parts));
@@ -735,20 +735,20 @@ void TestCheckCountMismatch() {
         std::vector<Finding> cf = CountFindings(r);
         CHECK(cf.size() == 1);
         if (!cf.empty()) {
-            CHECK(cf[0].severity == "error" && cf[0].field == "LLCT" && cf[0].fix.empty());
+            CHECK(cf[0].severity == "warning" && cf[0].field == "LLCT" && cf[0].fix.empty());
             CHECK(cf[0].what.find("is 0") != std::string::npos && cf[0].what.find("holds 256") != std::string::npos);
             CHECK(cf[0].noFix.find("255") != std::string::npos);
         }
         std::vector<std::string> notFixed;
-        std::vector<Value> ops = FixOps(r, {}, L"", &notFixed);
+        std::vector<Value> ops = FixOps(r, kNamed, L"", &notFixed);
         CHECK(ops.empty() && notFixed.size() == 1 && notFixed[0].find("LLCT") != std::string::npos && notFixed[0].find("not fixable") != std::string::npos);
-        // 255 entries with the count 254: an error, fixed with no code named
+        // 255 entries with the count 254: fixed (the code named: it is a warning)
         std::vector<Bytes> p2 = {Sub("EDID", Str("L")), Sub("LVLD", Bytes{0}), Sub("LVLF", Bytes{1}), Sub("LLCT", Bytes{254})};
         for (uint32_t i = 0; i < 255; ++i) p2.push_back(LvloEntry(0x00012345 + i));
         Bytes ok = OneRecord("LVLI", JoinAll(p2));
         CheckReport r2 = CheckOf(TrueCount(ok));
         size_t n = 0;
-        Bytes fixed = FixedBytes(TrueCount(ok), r2, {}, &notFixed, &n);
+        Bytes fixed = FixedBytes(TrueCount(ok), r2, kNamed, &notFixed, &n);
         CHECK(n == 1 && !fixed.empty() && NumOf(fixed, 0x01000800, "LLCT") == 255);
         CHECK(CountFindings(CheckOf(fixed)).empty());
     }
@@ -780,27 +780,27 @@ void TestCheckCountMismatch() {
 void TestCheckCountFixFamilies() {
     const Bytes kwda = Sub("KWDA", U32Bytes(0x00012345));
     const uint32_t id = 0x01000800;
-    FixFamily("KSIZ", "MISC", Join({Sub("EDID", Str("M")), Sub("KSIZ", U32Bytes(3)), kwda, Sub("DATA", Bytes(8, 0))}), "KSIZ", "warning",
+    FixFamily("KSIZ", "MISC", Join({Sub("EDID", Str("M")), Sub("KSIZ", U32Bytes(3)), kwda, Sub("DATA", Bytes(8, 0))}), "KSIZ", "error",
               [&](const Bytes& b) { return NumOf(b, id, "KSIZ") == 1; });
-    FixFamily("COCT", "CONT", Join({Sub("EDID", Str("C")), Sub("COCT", U32Bytes(4)), Sub("CNTO", Join({U32Bytes(0x00012345), U32Bytes(1)}))}), "COCT", "warning",
+    FixFamily("COCT", "CONT", Join({Sub("EDID", Str("C")), Sub("COCT", U32Bytes(4)), Sub("CNTO", Join({U32Bytes(0x00012345), U32Bytes(1)}))}), "COCT", "error",
               [&](const Bytes& b) { return NumOf(b, id, "COCT") == 1; });
     FixFamily("SPCT", "NPC_", Join({Sub("EDID", Str("N")), Sub("SPCT", U32Bytes(3)), Sub("SPLO", U32Bytes(0x00012345))}), "SPCT", "warning",
               [&](const Bytes& b) { return NumOf(b, id, "SPCT") == 1; });
     FixFamily("LLCT", "LVLI", Join({Sub("EDID", Str("L")), Sub("LVLD", Bytes{0}), Sub("LVLF", Bytes{1}), Sub("LLCT", Bytes{3}), LvloEntry(0x00012345), LvloEntry(0x00012346)}),
-              "LLCT", "error", [&](const Bytes& b) { return NumOf(b, id, "LLCT") == 2; });
+              "LLCT", "warning", [&](const Bytes& b) { return NumOf(b, id, "LLCT") == 2; });
     FixFamily("CITC[1]", "FACT",
-              Join({Sub("EDID", Str("F")), Sub("CITC", U32Bytes(1)), Sub("CTDA", Bytes(32, 0)), Sub("CITC", U32Bytes(5)), Sub("CTDA", Bytes(32, 0))}), "CITC", "warning",
+              Join({Sub("EDID", Str("F")), Sub("CITC", U32Bytes(1)), Sub("CTDA", Bytes(32, 0)), Sub("CITC", U32Bytes(5)), Sub("CTDA", Bytes(32, 0))}), "CITC", "error",
               [&](const Bytes& b) { return NumOf(b, id, "CITC", 1) == 1 && NumOf(b, id, "CITC", 0) == 1; });
     FixFamily("DEST", "MISC",
               Join({Sub("EDID", Str("D")), Sub("DEST", Bytes{0, 0, 0, 0, 3, 0, 0, 0}), Sub("DSTD", Bytes(20, 0)), Sub("DSTD", Bytes(20, 0)), Sub("DATA", Bytes(8, 0))}),
               "DEST.count", "warning", [&](const Bytes& b) { return BytesOf(b, id, "DEST")[4] == 2; });
-    FixFamily("XWCN", "CELL", Join({Sub("EDID", Str("C")), Sub("DATA", Bytes{1, 0}), Sub("XWCN", U32Bytes(5)), Sub("XWCU", Bytes(32, 0))}), "XWCN", "warning",
+    FixFamily("XWCN", "CELL", Join({Sub("EDID", Str("C")), Sub("DATA", Bytes{1, 0}), Sub("XWCN", U32Bytes(5)), Sub("XWCU", Bytes(32, 0))}), "XWCN", "error",
               [&](const Bytes& b) { return NumOf(b, id, "XWCN") == 2; });
-    FixFamily("XWCN on a reference", "REFR", Join({Sub("NAME", U32Bytes(0x00012345)), Sub("XWCN", U32Bytes(1)), Sub("XWCU", Bytes(32, 0))}), "XWCN", "warning",
+    FixFamily("XWCN on a reference", "REFR", Join({Sub("NAME", U32Bytes(0x00012345)), Sub("XWCN", U32Bytes(1)), Sub("XWCU", Bytes(32, 0))}), "XWCN", "error",
               [&](const Bytes& b) { return NumOf(b, id, "XWCN") == 2; });
-    FixFamily("XWCS", "CELL", Join({Sub("EDID", Str("C")), Sub("DATA", Bytes{2, 0}), Sub("XWCS", U32Bytes(2)), Sub("XWCU", Bytes(48, 0))}), "XWCS", "warning",
+    FixFamily("XWCS", "CELL", Join({Sub("EDID", Str("C")), Sub("DATA", Bytes{2, 0}), Sub("XWCS", U32Bytes(2)), Sub("XWCU", Bytes(48, 0))}), "XWCS", "error",
               [&](const Bytes& b) { return NumOf(b, id, "XWCS") == 3; });
-    FixFamily("XRMR", "REFR", Join({Sub("NAME", U32Bytes(0x00012345)), Sub("XRMR", Bytes{3, 0xC0, 0, 0}), Sub("XLRM", U32Bytes(0x00012345))}), "XRMR.linked_rooms_count", "warning",
+    FixFamily("XRMR", "REFR", Join({Sub("NAME", U32Bytes(0x00012345)), Sub("XRMR", Bytes{3, 0xC0, 0, 0}), Sub("XLRM", U32Bytes(0x00012345))}), "XRMR.linked_rooms_count", "error",
               [&](const Bytes& b) { return BytesOf(b, id, "XRMR")[0] == 1 && BytesOf(b, id, "XRMR")[1] == 0xC0; });
     {  // PKCU: the package's data inputs
         Bytes body = PackBody();
@@ -813,7 +813,7 @@ void TestCheckCountFixFamilies() {
         Bytes dnam(244, 0);
         dnam[180] = 5;  // blur_radius: BNAM holds 2
         Bytes bnam2 = Join({F32Bytes(0), F32Bytes(1), F32Bytes(1), F32Bytes(0)});
-        FixFamily("IMAD", "IMAD", Join({Sub("EDID", Str("I")), Sub("DNAM", dnam), Sub("BNAM", bnam2)}), "DNAM.blur_radius", "warning",
+        FixFamily("IMAD", "IMAD", Join({Sub("EDID", Str("I")), Sub("DNAM", dnam), Sub("BNAM", bnam2)}), "DNAM.blur_radius", "error",
                   [&](const Bytes& b) { return BytesOf(b, id, "DNAM")[180] == 2; });
     }
     {  // MGEF: the counter effects counted in DATA (a 16-bit count)
@@ -872,15 +872,26 @@ void TestCheckCountOnce() {
     CHECK(rule == 0);
     Bytes lvli = TrueCount(OneRecord("LVLI", Join({Sub("EDID", Str("L")), Sub("LVLD", Bytes{0}), Sub("LVLF", Bytes{1}), Sub("LLCT", Bytes{3}), LvloEntry(0x00012345)})));
     r = CheckBytes(lvli.data(), lvli.size(), "Test.esp", g_data, o);
-    CHECK(CountFindings(r).size() == 1 && CountFindings(r)[0].severity == "error");
+    CHECK(CountFindings(r).size() == 1 && CountFindings(r)[0].severity == "warning");  // C-LVLI-003's severity
     rule = 0;
     for (const Finding& f : r.findings) rule += f.code == "C-LVLI-003";
     CHECK(rule == 0);
     // The rules' own severities say what COUNT_MISMATCH does.
     const ValidationRule* v = validation_tests::ShippedRules().Find("S-SHARED-040");
-    CHECK(v && v->severity == "warning");
+    CHECK(v && v->severity == "error" && CountFindings(CheckBytes(fact.data(), fact.size(), "Test.esp", g_data, o))[0].severity == "error");
     v = validation_tests::ShippedRules().Find("C-LVLI-003");
-    CHECK(v && v->severity == "error");
+    CHECK(v && v->severity == "warning");
+    // COCT above its entries crashes the game (S-SHARED-103: an error), below them it is a warning (S-SHARED-104): plain
+    // --fix repairs the crash class.
+    Bytes coct = TrueCount(OneRecord("CONT", Join({Sub("EDID", Str("C")), Sub("COCT", U32Bytes(4)), Sub("CNTO", Join({U32Bytes(0x00012345), U32Bytes(1)}))})));
+    r = CheckBytes(coct.data(), coct.size(), "Test.esp", g_data, o);
+    CHECK(CountFindings(r).size() == 1 && CountFindings(r)[0].severity == "error");
+    size_t n = 0;
+    std::vector<std::string> notFixed;
+    Bytes fixed = FixedBytes(coct, r, {}, &notFixed, &n);
+    CHECK(n == 1 && !fixed.empty() && NumOf(fixed, 0x01000800, "COCT") == 1);
+    // Without the rules loaded the count's own class says the same.
+    CHECK(CountFindings(CheckOf(coct))[0].severity == "error");
 }
 
 // SUBRECORD_UNDECODABLE: a subrecord that does not decode, or has bytes left past its layout.
@@ -904,6 +915,20 @@ void TestCheckUndecodable() {
     Bytes ok = OneRecord("ACTI", Join({Sub("EDID", Str("A")), Sub("MODL", Str("a.nif")), Sub("MODT", Join({U32Bytes(2), U32Bytes(0), U32Bytes(0)}))}));
     CHECK(FirstOf(CheckOf(TrueCount(ok)), "SUBRECORD_UNDECODABLE") == nullptr);
     CHECK(FixOps(CheckOf(TrueCount(in)), {"SUBRECORD_UNDECODABLE"}, L"").empty());
+    // A localized plugin: text where a string ID belongs is LOCALIZED_DAMAGE's, but only that string part is left out: the
+    // other arm of a union (GMST.DATA of a float setting) and the rest of a record are still judged.
+    Bytes tes4 = Rec("TES4", 0x80, 0, Join({Sub("HEDR", Hedr(1.71f, 9, 0x805)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0))}));
+    auto loc = [&](const char* rt, const Bytes& body) { return Join({tes4, Group(Label(rt), 0, Rec(rt, 0, 0x01000800, body))}); };
+    Bytes text = loc("GMST", Join({Sub("EDID", Str("sTest")), Sub("DATA", Str("Hello"))}));
+    CHECK(FirstOf(CheckOf(TrueCount(text)), "SUBRECORD_UNDECODABLE") == nullptr);
+    Bytes flt = loc("GMST", Join({Sub("EDID", Str("fTest")), Sub("DATA", Bytes(8, 0))}));
+    CheckReport rflt = CheckOf(TrueCount(flt));
+    f = FirstOf(rflt, "SUBRECORD_UNDECODABLE");
+    CHECK(f != nullptr && f->field == "DATA" && f->what.find("4 byte(s) left over") != std::string::npos);
+    Bytes full = loc("ACTI", Join({Sub("EDID", Str("A")), Sub("FULL", Str("Hello")), Sub("MODL", Str("a.nif")), Sub("MODT", modt)}));
+    CheckReport rfull = CheckOf(TrueCount(full));
+    f = FirstOf(rfull, "SUBRECORD_UNDECODABLE");
+    CHECK(f != nullptr && f->field == "MODT");  // FULL is skipped, MODT is not
 }
 
 void RunCheckCountTests() {

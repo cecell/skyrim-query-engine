@@ -2500,7 +2500,7 @@ struct Editor::Impl {
         if (!CheckFormTarget(rt, sig, "", *pat, input, *val, BoolOr(op, "force", false))) return false;
         std::string err;
         if (!PatternIsLeaf(*pat)) return Fail("not_a_leaf", rt + "." + SigText(sig) + " has a structure: give raw bytes");
-        if (!EncodeLeaf(*pat, input, nullptr, 0, e.localized_, out, &err, true)) return Fail("bad_value", err);
+        if (!EncodeLeaf(*pat, input, nullptr, 0, e.localized_, out, &err, true, TranslatableZstring(rt, SigText(sig)))) return Fail("bad_value", err);
         return true;
     }
 
@@ -3898,7 +3898,7 @@ struct Editor::Impl {
         }
         Bytes encoded;
         std::string err;
-        if (!EncodeLeaf(*leaf->pattern, input, curBytes, leaf->size, e.localized_, &encoded, &err, true)) {
+        if (!EncodeLeaf(*leaf->pattern, input, curBytes, leaf->size, e.localized_, &encoded, &err, true, TranslatableZstring(rt, sigText))) {
             return Fail("bad_value", fieldText + ": " + err);
         }
         if (encoded.size() == leaf->size && (encoded.empty() || std::memcmp(encoded.data(), curBytes, encoded.size()) == 0)) {
@@ -8799,16 +8799,16 @@ struct Editor::Impl {
             std::string t = v->AsString();
             return EditTes4([&](OwnedBody& b) {
                 size_t i = FindSub(b, sig);
-                // The author and description are zstrings, not translatable text: Windows-1252, a character with no code
-                // there refused; the text the header already shows keeps its stored bytes.
+                // The author and description are translatable text in xEdit's definitions: UTF-8; the text the header
+                // already shows keeps its stored bytes (Windows-1252 or UTF-8), input that is no UTF-8 is refused.
                 std::string enc;
                 if (i != SIZE_MAX) {
                     const std::string stored(reinterpret_cast<const char*>(b.subs[i].data), strnlen(reinterpret_cast<const char*>(b.subs[i].data), b.subs[i].size));
                     if (!stored.empty() && TextToUtf8(reinterpret_cast<const uint8_t*>(stored.data()), stored.size()) == t) enc = stored;
                 }
                 if (enc.empty() && !t.empty()) {
-                    std::string why;
-                    if (!TextTo1252(t, &enc, &why)) return Fail("bad_value", std::string(key) + ": " + why);
+                    if (!IsValidUtf8(reinterpret_cast<const uint8_t*>(t.data()), t.size())) return Fail("bad_value", std::string(key) + ": not UTF-8 text (save the ops file as UTF-8)");
+                    enc = t;
                 }
                 Bytes raw(enc.begin(), enc.end());
                 raw.push_back(0);
@@ -12121,8 +12121,9 @@ const char* OpHelp() {
   field as xEdit splits it: translatable text (the catalog's lstring fields:
   FULL, DESC, ...) and VMAD String values are UTF-8; every other text is
   Windows-1252 (file paths MODL / ICON / TX0n, VMAD script, fragment file and
-  property names, CIS1 / CIS2, the header's author and description), and a
-  character with no Windows-1252 code is refused. Text that is not UTF-8
+  property names, MODS / DMDS 3D names, CIS1 / CIS2), and a character with no
+  Windows-1252 code is refused; the header's author and description and QUST
+  FLTR are translatable in xEdit's definitions and UTF-8. Text that is not UTF-8
   (an ops file saved as ANSI) or holds a NUL is refused (bad_value); text not
   touched keeps its bytes: asking for the text a field shows changes nothing,
   a copy keeps its source's bytes. A table that holds entries that are not
