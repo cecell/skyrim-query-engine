@@ -425,6 +425,8 @@ struct Checker {
                             const DecodeContext& dctx = rc.Next(fs, sv.data, sv.size);
                             const Pattern* pat = catalog->Find(type, fs);
                             if (!pat || fs == "NVNM") continue;
+                            // Text stored where a string ID belongs, in a localized plugin: LOCALIZED_DAMAGE says so.
+                            if (localizedPlugin && !catalog->LstringClass(type, fs).empty()) continue;
                             std::string problem;
                             try {
                                 FieldCapture cap;
