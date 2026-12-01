@@ -80,6 +80,7 @@ struct Pattern {
     // Case keys "lo..hi" (inclusive integer ranges), tried after the exact keys
     std::vector<std::tuple<int64_t, int64_t, std::shared_ptr<const Pattern>>> ranges;
     std::shared_ptr<const Pattern> deflt;
+    bool rawFallback = false;  // the default is the catalogue's raw bytes under the reserved id "unexpected_size", after explicit cases: a layout it does not know
 
     // Bitfield, Packed (and a packed member: its integer's width)
     int size = 4;
@@ -389,6 +390,12 @@ std::shared_ptr<const Pattern> CompileNode(const Value& j) {
             }
         }
         if (const Value* d = j.Find("default")) p->deflt = Compile(*d);
+        if (const Value* d = j.Find("default")) {
+            const Value* dt = d->Find("t");
+            const Value* did = d->Find("id");
+            p->rawFallback = (!p->cases.empty() || !p->ranges.empty()) && dt && dt->IsString() && dt->AsString() == "bytes" && did &&
+                             did->IsString() && did->AsString() == "unexpected_size";
+        }
         // The property value of a VMAD script: its String arm (and the String[] arm's elements) is UTF-8 text; every other
         // counted string (names, file names, 3D names) is not.
         if (p->on == "$ptype" || p->on == "$alias_ptype") {
@@ -894,6 +901,8 @@ RecMark RecordMark(Scope& scope);
 void RecordRollback(Scope& scope, RecMark m);
 void RecordPeekFloat(uint32_t site, Scope& scope);
 
+thread_local std::vector<UnknownLayout>* g_unknownLayouts = nullptr;
+
 // The arm a union takes for a selector value: an exact key, else a "lo..hi" range, else the default.
 const Pattern* PickCase(const Pattern& p, const Value& on) {
     auto it = p.cases.find(on.LookupKey());
@@ -1137,6 +1146,16 @@ std::optional<Value> ExecNode(const Pattern& p, Cursor& cur, Scope& scope) {
             }
             const Pattern* c = PickCase(p, on);
             if (!c) BadShape("union: no case for key " + on.LookupKey());
+            if (c == p.deflt.get() && p.rawFallback && g_unknownLayouts) {
+                UnknownLayout u;
+                u.pattern = &p;
+                u.selector = p.on;
+                for (const auto& kv : p.cases) u.cases.push_back(kv.first);
+                for (const auto& r : p.ranges) u.cases.push_back(std::to_string(std::get<0>(r)) + ".." + std::to_string(std::get<1>(r)));
+                bool seen = false;
+                for (const UnknownLayout& o : *g_unknownLayouts) seen = seen || o.pattern == &p;
+                if (!seen) g_unknownLayouts->push_back(std::move(u));
+            }
             if (scope.rec && peekUnion && c->type == PType::Prim && c->prim == Prim::F32 &&
                 cur.Remaining() >= 4) {
                 // A whole number read as a float: in a column it's the same as
@@ -1527,6 +1546,9 @@ Value TraceSubrecord(const Pattern& pattern, const uint8_t* data, size_t size, c
     return v ? std::move(*v) : Value();
 }
 
+UnknownLayoutScope::UnknownLayoutScope(std::vector<UnknownLayout>* sink) : previous_(g_unknownLayouts) { g_unknownLayouts = sink; }
+UnknownLayoutScope::~UnknownLayoutScope() { g_unknownLayouts = previous_; }
+
 // ---- encoding one leaf -------------------------------------------------------
 
 namespace {
@@ -1841,7 +1863,8 @@ bool EncodeLeaf(const Pattern& p, const Value& in, const uint8_t* cur, size_t cu
         if (zero) out->push_back(0);
         return true;
     };
-    const float kRadToDeg = 180.0f / 3.14159265358979323846f;
+    // Degrees to radians: exact in double, rounded once to float32.
+    const auto radians = [](double deg) { return deg * 3.14159265358979323846 / 180.0; };
     switch (p.prim) {
         case Prim::U8: return PutInt(in, 1, false, out, err);
         case Prim::U16: return PutInt(in, 2, false, out, err);
@@ -1855,7 +1878,7 @@ bool EncodeLeaf(const Pattern& p, const Value& in, const uint8_t* cur, size_t cu
             return true;
         case Prim::FloatRad2Deg:
             if (!needNumber()) return false;
-            PutFloat(static_cast<float>(d) / kRadToDeg, out);
+            PutFloat(radians(d), out);
             return true;
         case Prim::FloatDefault:
         case Prim::FloatDefaultRad2Deg:
@@ -1864,7 +1887,7 @@ bool EncodeLeaf(const Pattern& p, const Value& in, const uint8_t* cur, size_t cu
                 return true;
             }
             if (!needNumber()) return false;
-            PutFloat(p.prim == Prim::FloatDefault ? d : static_cast<float>(d) / kRadToDeg, out);
+            PutFloat(p.prim == Prim::FloatDefault ? d : radians(d), out);
             return true;
         case Prim::FloatColor255:
             if (!needNumber()) return false;
@@ -2598,8 +2621,9 @@ LeafFacts FactsOfLeaf(const Pattern& p) {
         case Prim::EnumU16: ints(2, false); break;
         case Prim::EnumU32: ints(4, false); break;
         case Prim::F32: case Prim::FloatDefault: reals(4, -fmax, fmax); break;
-        case Prim::FloatRad2Deg: case Prim::FloatDefaultRad2Deg: f.width = 4; break;
-        case Prim::FloatColor255: f.width = 4; break;
+        // Degrees as given, -360 to 360 (not normalised: stored as the radians of those degrees); a colour channel 0 to 255.
+        case Prim::FloatRad2Deg: case Prim::FloatDefaultRad2Deg: reals(4, -360.0, 360.0); break;
+        case Prim::FloatColor255: reals(4, 0.0, 255.0); break;
         case Prim::F32Div100: reals(4, -fmax / 100, fmax / 100); break;
         case Prim::I32Div100: reals(4, -2147483648.0 / 100, 2147483647.0 / 100); break;
         case Prim::I16Div100: reals(2, -32768.0 / 100, 32767.0 / 100); break;

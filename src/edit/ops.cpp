@@ -3952,7 +3952,24 @@ struct Editor::Impl {
                                    EncodeLeaf(*l.pattern, l.value, b.subs[target].data + l.offset, l.size, e.localized_,
                                               &again, &ignored) &&
                                    again == encoded;
-            if (!sameBytes && !ReadsBackAs(l.value, input, *asked)) {
+            // Radians shown as degrees read back as 0..360: a negative degree comes back 360 more.
+            Value inputRead = input, askedRead = *asked;
+            if (l.pattern && l.pattern == leaf->pattern) {
+                const std::string lt = LeafTypeName(*l.pattern);
+                if (lt == "float_rad2deg" || lt == "float_default_rad2deg") {
+                    double d = 0;
+                    bool have = IsNum(input);
+                    if (have) {
+                        d = Num(input);
+                    } else if (input.IsString()) {
+                        char* end = nullptr;
+                        d = std::strtod(input.AsString().c_str(), &end);
+                        have = end != input.AsString().c_str() && !*end;
+                    }
+                    if (have && d < 0) inputRead = askedRead = Value::Float(d + 360.0);
+                }
+            }
+            if (!sameBytes && !ReadsBackAs(l.value, inputRead, askedRead)) {
                 return Fail("readback", fieldText + ": wrote " + JsonOf(*asked) + " but it reads back as " + afterJson);
             }
         }
@@ -3989,7 +4006,11 @@ struct Editor::Impl {
     static double Num(const Value& v) { return v.kind() == Value::Kind::Int ? static_cast<double>(v.AsInt()) : v.AsFloat(); }
 
     static bool ValuesEqual(const Value& shown, const Value& in) {
-        if (IsNum(shown) && IsNum(in)) return Num(shown) == Num(in);
+        if (IsNum(shown) && IsNum(in)) {
+            // -0.0 and +0.0 are different stored bits: not the same value to leave alone.
+            if (Num(shown) == 0 && Num(in) == 0) return std::signbit(Num(shown)) == std::signbit(Num(in));
+            return Num(shown) == Num(in);
+        }
         return shown.kind() == in.kind() && JsonOf(shown) == JsonOf(in);
     }
 

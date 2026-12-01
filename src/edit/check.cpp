@@ -78,7 +78,7 @@ const char* const kCodes[] = {"NOT_A_PLUGIN", "DAMAGED_STRUCTURE", "DAMAGED_RECO
                               "MASTER_ORDER", "MASTER_GROUP_ORDER", "ONAM_MISSING", "ONAM_EXTRA", "TOP_GROUP_LABEL", "INVALID_REF",
                               "WRONG_TYPE", "LEVELED_CYCLE", "TEMPLATE_CYCLE", "WORLD_PARENT_CYCLE", "LOCATION_PARENT_CYCLE",
                               "PERK_CHAIN_CYCLE", "HEADER_DAMAGED", "LOCALIZED_DAMAGE", "MEMBER_OUTSIDE_ITEM",
-                              "ITEM_NOT_CLOSED", "COUNT_MISMATCH", "SUBRECORD_UNDECODABLE"};
+                              "ITEM_NOT_CLOSED", "COUNT_MISMATCH", "SUBRECORD_UNDECODABLE", "SUBRECORD_UNKNOWN_LAYOUT"};
 
 // The validation rules that only say a count equals (or does not exceed) its list: COUNT_MISMATCH is their one judge.
 bool IsCountRule(const std::string& id) {
@@ -431,7 +431,9 @@ struct Checker {
                             // part is left out (GMST.DATA and PERK.EPFD hold an lstring in one arm of a union).
                             const bool hasLstring = localizedPlugin && !catalog->LstringClass(type, fs).empty();
                             std::string problem;
+                            std::vector<UnknownLayout> unknown;
                             try {
+                                UnknownLayoutScope watch(&unknown);
                                 FieldCapture cap;
                                 CaptureSubrecord(*pat, sv.data, sv.size, dctx, [](uint32_t) { return true; }, &cap);
                                 bool stringPart = false;
@@ -445,6 +447,18 @@ struct Checker {
                             } catch (const std::exception& ex) {
                                 if (!(hasLstring && LeafTypeName(*pat) == "lstring"))
                                     problem = fs + " (" + std::to_string(sv.size) + " bytes) does not decode: " + ex.what();
+                            }
+                            // A size or value the catalogue's cases do not cover, read as raw bytes ("unknown"): the field
+                            // decodes, but only as bytes, so no value of it is known or editable.
+                            for (const UnknownLayout& u : unknown) {
+                                std::string known;
+                                for (const std::string& c : u.cases) known += (known.empty() ? "" : ", ") + c;
+                                const bool bySize = u.selector == "$_remaining";
+                                out.push_back(Make("warning", "SUBRECORD_UNKNOWN_LAYOUT", form, type, fs,
+                                                   fs + " (" + std::to_string(sv.size) + " bytes) only decodes as raw bytes: the catalogue knows " +
+                                                       (bySize ? "the sizes " : "the values ") + known + (bySize ? " (bytes)" : " of " + u.selector),
+                                                   "the layout is not one the catalogue knows: the field's values are not decoded and cannot be edited by name",
+                                                   ""));
                             }
                             if (!problem.empty())
                                 out.push_back(Make("warning", "SUBRECORD_UNDECODABLE", form, type, fs, problem,

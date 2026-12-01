@@ -165,6 +165,27 @@ using FormIdCanon = std::function<bool(uint32_t stored)>;
 Value CaptureSubrecord(const Pattern& pattern, const uint8_t* data, size_t size, const DecodeContext& ctx,
                        const FormIdCanon& canon, FieldCapture* capture);
 
+// A union with explicit cases whose default is the catalogue's raw bytes under the reserved id "unexpected_size": a layout the catalogue does not
+// know. `selector` is what picks the arm ("$_remaining": the field's size in bytes), `cases` the keys it knows.
+struct UnknownLayout {
+    const Pattern* pattern = nullptr;
+    std::string selector;
+    std::vector<std::string> cases;
+};
+
+// While one of these lives, every decode on this thread that takes such a default adds one entry (per union) to
+// *sink. Wrap a CaptureSubrecord / TraceSubrecord / DecodeSubrecord call in it.
+class UnknownLayoutScope {
+public:
+    explicit UnknownLayoutScope(std::vector<UnknownLayout>* sink);
+    ~UnknownLayoutScope();
+    UnknownLayoutScope(const UnknownLayoutScope&) = delete;
+    UnknownLayoutScope& operator=(const UnknownLayoutScope&) = delete;
+
+private:
+    std::vector<UnknownLayout>* previous_;
+};
+
 // The bytes of a whole field from its value and its events: the inverse of
 // CaptureSubrecord. `value` is as build-db stores it (FormIDs as form keys,
 // localized strings as text). `formKey` turns a key back into the stored

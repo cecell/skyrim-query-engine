@@ -689,7 +689,7 @@ void TestCheckCountMismatch() {
             CHECK(f.what.find("is 1") != std::string::npos && f.what.find("holds 3") != std::string::npos);
             CHECK(f.fix == "set-count" && f.fixField == "COCT" && f.fixValue == "3");
         }
-        CHECK(UnknownCheckCodes({"COUNT_MISMATCH", "SUBRECORD_UNDECODABLE"}).empty());
+        CHECK(UnknownCheckCodes({"COUNT_MISMATCH", "SUBRECORD_UNDECODABLE", "SUBRECORD_UNKNOWN_LAYOUT"}).empty());
         std::vector<std::string> notFixed;
         size_t n = 0;
         FixedBytes(TrueCount(bad), r, {}, &notFixed, &n);
@@ -925,6 +925,27 @@ void TestCheckUndecodable() {
         CHECK(FirstOf(CheckOf(TrueCount(race)), "SUBRECORD_UNDECODABLE") == nullptr);
         Bytes sndr = OneRecord("SNDR", Join({Sub("EDID", Str("S")), Sub("FNAM", Bytes{1})}));
         CHECK(FirstOf(CheckOf(TrueCount(sndr)), "SUBRECORD_UNDECODABLE") == nullptr);
+        CHECK(FirstOf(CheckOf(TrueCount(sndr)), "SUBRECORD_UNKNOWN_LAYOUT") == nullptr);
+        Bytes sndr4 = OneRecord("SNDR", Join({Sub("EDID", Str("S")), Sub("FNAM", Bytes(4, 0))}));
+        CHECK(FirstOf(CheckOf(TrueCount(sndr4)), "SUBRECORD_UNKNOWN_LAYOUT") == nullptr);
+    }
+    // SUBRECORD_UNKNOWN_LAYOUT: a size the union's cases do not cover decodes only as raw bytes (SNDR.FNAM knows 1 and 4).
+    {
+        Bytes text18 = Bytes{'A', 'u', 'd', 'i', 'o', ' ', 'O', 'v', 'e', 'r', 'h', 'a', 'u', 'l', ' ', 'x', 'y', 0};
+        Bytes sndr = OneRecord("SNDR", Join({Sub("EDID", Str("S")), Sub("FNAM", text18)}));
+        CheckReport rr = CheckOf(TrueCount(sndr));
+        const Finding* u = FirstOf(rr, "SUBRECORD_UNKNOWN_LAYOUT");
+        CHECK(u != nullptr);
+        if (u) {
+            CHECK(u->severity == "warning" && u->type == "SNDR" && u->field == "FNAM" && u->form == "Test.esp:000800");
+            CHECK(u->what.find("FNAM") != std::string::npos && u->what.find("18 bytes") != std::string::npos);
+            CHECK(u->what.find("1, 4") != std::string::npos);
+        }
+        CHECK(FirstOf(rr, "SUBRECORD_UNDECODABLE") == nullptr);
+        CHECK(FixOps(rr, {"SUBRECORD_UNKNOWN_LAYOUT"}, L"").empty());
+        // Fields that are only named "unknown" (not a union's default) are not reported.
+        Bytes cont = OneRecord("ACTI", Join({Sub("EDID", Str("A")), Sub("MODL", Str("a.nif"))}));
+        CHECK(FirstOf(CheckOf(TrueCount(cont)), "SUBRECORD_UNKNOWN_LAYOUT") == nullptr);
     }
     // A localized plugin: text where a string ID belongs is LOCALIZED_DAMAGE's, but only that string part is left out: the
     // other arm of a union (GMST.DATA of a float setting) and the rest of a record are still judged.

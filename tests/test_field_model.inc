@@ -431,6 +431,78 @@ void TestFloatEdges() {
         CHECK(!r.ok && r.code == "bad_value" && r.message.find("not a finite number") != std::string::npos);
     }
     CHECK(Same(n.Out(), npc));
+    // float_color255 takes 0 to 255 (a float channel stores value / 255): past it is refused, the range stated.
+    for (const char* v : {"256", "-1", "1000", "\"255.5\""}) {
+        r = n.ed->Apply(Op(SetOp("Test.esp:000800", "QNAM.Red", v).c_str()));
+        CHECK(!r.ok && r.code == "bad_value" && r.message.find("0 to 255") != std::string::npos);
+    }
+    CHECK(Same(n.Out(), npc));
+    CHECK(n.ed->Apply(Op(SetOp("Test.esp:000800", "QNAM.Red", "255").c_str())).ok);
+    CHECK(U32At(BytesOf(n.Out(), 0x01000800, "QNAM"), 0) == 0x3F800000u);
+    CHECK(n.ed->Apply(Op(SetOp("Test.esp:000800", "QNAM.Red", "0").c_str())).ok);
+    CHECK(U32At(BytesOf(n.Out(), 0x01000800, "QNAM"), 0) == 0u);
+}
+
+void TestFloatZeroSign() {
+    // -0.0 and +0.0 are different bit patterns: set of one over the other is a write, not "unchanged".
+    const Bytes spel = OneRecord("SPEL", Join({Sub("EDID", Str("Spell")), Sub("SPIT", SpitBytes(0))}));
+    Fixture s(spel);
+    CHECK(U32At(BytesOf(s.Out(), 0x01000800, "SPIT"), 24) == 0u);
+    OpResult r = s.ed->Apply(Op(SetOp("Test.esp:000800", "SPIT.cast_duration", "-0.0").c_str()));
+    CHECK(r.ok && !r.changes.empty() && r.changes[0].what == "set");
+    CHECK(U32At(BytesOf(s.Out(), 0x01000800, "SPIT"), 24) == 0x80000000u);
+    r = s.ed->Apply(Op(SetOp("Test.esp:000800", "SPIT.cast_duration", "-0.0").c_str()));
+    CHECK(r.ok && !r.changes.empty() && r.changes[0].what == "unchanged");
+    r = s.ed->Apply(Op(SetOp("Test.esp:000800", "SPIT.cast_duration", "0.0").c_str()));
+    CHECK(r.ok && !r.changes.empty() && r.changes[0].what == "set");
+    CHECK(U32At(BytesOf(s.Out(), 0x01000800, "SPIT"), 24) == 0u);
+    r = s.ed->Apply(Op(SetOp("Test.esp:000800", "SPIT.cast_duration", "\"-0.0\"").c_str()));
+    CHECK(r.ok && !r.changes.empty() && r.changes[0].what == "set");
+    CHECK(U32At(BytesOf(s.Out(), 0x01000800, "SPIT"), 24) == 0x80000000u);
+}
+
+void TestFormIdClearAndNull() {
+    // A FormID is cleared by "" or 0; JSON null is refused (no value).
+    const Bytes npc = OneOf("NPC_", {{"EDID", Str("N")}, {"SNAM", Join({U32Bytes(0x01000900), Bytes{1, 0, 0, 0}})}});
+    Fixture n(npc);
+    OpResult r = n.ed->Apply(Op(SetOp("Test.esp:000800", "SNAM.Faction", "null").c_str()));
+    CHECK(!r.ok && r.code == "bad_value");
+    CHECK(Same(n.Out(), npc));
+    for (const char* v : {"\"\"", "0"}) {
+        Fixture c(npc);
+        CHECK(c.ed->Apply(Op(SetOp("Test.esp:000800", "SNAM.Faction", v).c_str())).ok);
+        CHECK(U32At(BytesOf(c.Out(), 0x01000800, "SNAM"), 0) == 0u);
+    }
+}
+
+void TestRadiansShownAsDegrees() {
+    // float_rad2deg (MOVT SPED): -360..360 as given, stored as the radians of those degrees (not normalised), each
+    // rounded once from the exact double value; past it is refused.
+    Bytes sped;
+    for (int i = 0; i < 11; ++i) {
+        const Bytes f = F32Bytes(1.0f);
+        sped.insert(sped.end(), f.begin(), f.end());
+    }
+    const Bytes movt = OneOf("MOVT", {{"EDID", Str("M")}, {"SPED", sped}});
+    Fixture m(movt);
+    const auto at = [&](int i) { return U32At(BytesOf(m.Out(), 0x01000800, "SPED"), i * 4); };
+    const auto rad = [](double deg) {
+        const float f = static_cast<float>(deg * 3.14159265358979323846 / 180.0);
+        uint32_t u;
+        std::memcpy(&u, &f, 4);
+        return u;
+    };
+    for (const char* v : {"-45", "-360", "360", "12.5", "-12.5", "0.1", "359.99", "180"}) {
+        OpResult r = m.ed->Apply(Op(SetOp("Test.esp:000800", "SPED.default_data.rotate_in_place_walk", v).c_str()));
+        CHECK(r.ok);
+        CHECK(at(8) == rad(std::strtod(v, nullptr)));
+    }
+    const Bytes keep = m.Out();
+    for (const char* v : {"361", "-360.5", "720"}) {
+        OpResult r = m.ed->Apply(Op(SetOp("Test.esp:000800", "SPED.default_data.rotate_in_place_walk", v).c_str()));
+        CHECK(!r.ok && r.code == "bad_value" && r.message.find("-360.0 to 360.0") != std::string::npos);
+    }
+    CHECK(Same(m.Out(), keep));
 }
 
 void TestSharedFlagName() {
@@ -504,6 +576,9 @@ void RunFieldModelTests() {
     TestDescribeCellRule();
     TestAmbiguousEnumLabel();
     TestFloatEdges();
+    TestFloatZeroSign();
+    TestRadiansShownAsDegrees();
+    TestFormIdClearAndNull();
     TestSharedFlagName();
     TestDecimalText();
     TestBulkTypeChecks();
