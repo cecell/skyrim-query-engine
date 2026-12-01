@@ -1039,6 +1039,19 @@ void TestCountedStrings() {
     // the String value: UTF-8
     CHECK(leafBytes("ACTI", "VMAD", vm, "val", cafe, &why) == Bytes({5, 0, 'C', 'a', 'f', 0xC3, 0xA9}));
     CHECK(leafBytes("ACTI", "VMAD", vm, "val", cjk, &why) == Bytes({3, 0, 0xE6, 0x97, 0xA5}));
+    // an element of a String array: UTF-8 like the scalar String value
+    Bytes vma = Join({VmadHead(1), ScriptBytes("Scr", 0, 1, PropBytes("Arr", 12, Join({U32Bytes(2), Bytes{3, 0}, Bytes{'a', 'b', 'c'}, Bytes{1, 0}, Bytes{'z'}})))});
+    CHECK(leafBytes("ACTI", "VMAD", vma, "abc", cafe, &why) == Bytes({5, 0, 'C', 'a', 'f', 0xC3, 0xA9}));
+    CHECK(leafBytes("ACTI", "VMAD", vma, "abc", cyr, &why) == Bytes({2, 0, 0xD0, 0x96}));
+    CHECK(leafBytes("ACTI", "VMAD", vma, "z", cjk, &why) == Bytes({3, 0, 0xE6, 0x97, 0xA5}));
+    CHECK(leafBytes("ACTI", "VMAD", vma, "Arr", cjk, &why) == Bytes({0xEE, 0xEE, 0xEE}));  // the property name stays Windows-1252
+    // a fourcc takes no NUL among its four characters (every text type refuses it)
+    {
+        Bytes pdto = Join({Bytes{1, 0, 0, 0}, Bytes{'A', 'B', 'C', 'D'}});
+        std::string nulWhy;
+        CHECK(leafBytes("ACHR", "PDTO", pdto, "ABCD", std::string("AB D", 4), &nulWhy) == Bytes({0xEE, 0xEE, 0xEE}) && nulWhy.find("NUL") != std::string::npos);
+        CHECK(leafBytes("ACHR", "PDTO", pdto, "ABCD", "WXYZ", &nulWhy) == Bytes({'W', 'X', 'Y', 'Z'}));
+    }
     // a MODS 3D name (a counted string of 4 bytes' length): Windows-1252
     Bytes mods = Join({U32Bytes(1), U32Bytes(3), Bytes{'N', 'o', 'd'}, U32Bytes(0x00012345), U32Bytes(0)});
     CHECK(leafBytes("ACTI", "MODS", mods, "Nod", "Nod\xC3\xA9", &why) == Bytes({4, 0, 0, 0, 'N', 'o', 'd', 0xE9}));

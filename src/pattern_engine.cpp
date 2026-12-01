@@ -402,9 +402,20 @@ std::shared_ptr<const Pattern> CompileNode(const Value& j) {
             for (const char* key : {"2", "12"}) {
                 auto it = p->cases.find(key);
                 if (it == p->cases.end()) continue;
-                std::shared_ptr<const Pattern> node = it->second;
-                while (node && node->type == PType::Repeat) node = node->body;
-                if (node && node->type == PType::Prim && node->prim == Prim::Str16) const_cast<Pattern*>(node.get())->vmadString = true;
+                // The String[] arm is a union on the script version over a repeat of the string: look through both.
+                std::function<void(const std::shared_ptr<const Pattern>&)> mark = [&](const std::shared_ptr<const Pattern>& node) {
+                    if (!node) return;
+                    if (node->type == PType::Repeat) {
+                        mark(node->body);
+                    } else if (node->type == PType::Union) {
+                        for (const auto& kv : node->cases) mark(kv.second);
+                        for (const auto& r : node->ranges) mark(std::get<2>(r));
+                        mark(node->deflt);
+                    } else if (node->type == PType::Prim && node->prim == Prim::Str16) {
+                        const_cast<Pattern*>(node.get())->vmadString = true;
+                    }
+                };
+                mark(it->second);
             }
         }
     } else if (t == "opt") {
@@ -1973,6 +1984,7 @@ bool EncodeLeaf(const Pattern& p, const Value& in, const uint8_t* cur, size_t cu
             if (!in.IsString()) return Fail(err, "expected four characters");
             std::string c = in.AsString();
             if (!c.empty() && c.size() != 4) return Fail(err, "expected four characters");
+            if (c.find('\0') != std::string::npos) return Fail(err, "text holds a NUL character, which would end it there");
             c.resize(4, '\0');
             out->insert(out->end(), c.begin(), c.end());
             return true;
