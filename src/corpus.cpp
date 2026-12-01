@@ -162,11 +162,7 @@ struct PPos {
     double x, y;
 };
 
-struct Job {
-    std::wstring path;
-    std::string relPath, modId;
-    bool reference = false;
-};
+using Job = CorpusFile;
 
 struct Batch {
     int64_t id = 0;
@@ -191,7 +187,7 @@ bool IsPlaced(const std::string& t) {
 
 double Num(const Value* v, bool* ok) {
     if (!v) return *ok = false, 0;
-    if (v->kind() == Value::Kind::Int) return v->AsInt();
+    if (v->kind() == Value::Kind::Int) return static_cast<double>(v->AsInt());
     if (v->kind() == Value::Kind::Float) return v->AsFloat();
     *ok = false;
     return 0;
@@ -367,14 +363,13 @@ int64_t FileBytes(const std::wstring& p) {
 
 }  // namespace
 
-CorpusBuildResult CorpusBuild(const CorpusBuildOptions& opt, const PatternCatalog& catalog) {
-    CorpusBuildResult res;
-    auto t0 = std::chrono::steady_clock::now();
-
-    // The files: reference plugins first, then the corpus by path.
-    std::vector<Job> jobs;
-    if (!opt.reference.empty()) {
-        fs::path data(opt.reference);
+bool CorpusListFiles(const std::wstring& in, const std::wstring& reference, bool quiet, std::vector<CorpusFile>* out,
+                     std::string* error) {
+    out->clear();
+    if (!reference.empty()) {
+        std::wstring dataDir = reference;
+        while (!dataDir.empty() && (dataDir.back() == L'\\' || dataDir.back() == L'/')) dataDir.pop_back();
+        fs::path data(dataDir);
         std::vector<std::wstring> names = {L"Skyrim.esm", L"Update.esm", L"Dawnguard.esm", L"HearthFires.esm",
                                            L"Dragonborn.esm"};
         std::ifstream ccc(data.parent_path() / "Skyrim.ccc");
@@ -386,24 +381,24 @@ CorpusBuildResult CorpusBuild(const CorpusBuildOptions& opt, const PatternCatalo
             fs::path p = data / n;
             std::error_code ec;
             if (!fs::exists(p, ec)) {
-                if (!opt.quiet) fprintf(stderr, "reference: %s not found, skipped\n", ToUtf8(p.wstring()).c_str());
+                if (!quiet) fprintf(stderr, "reference: %s not found, skipped\n", ToUtf8(p.wstring()).c_str());
                 continue;
             }
-            jobs.push_back({p.wstring(), ToUtf8(n), "", true});
+            out->push_back({p.wstring(), ToUtf8(n), "", true});
         }
     }
-    if (opt.in.empty()) {
-        res.error = "--in is needed";
-        return res;
+    if (in.empty()) {
+        *error = "--in is needed";
+        return false;
     }
     {
         std::error_code ec;
-        fs::path root = fs::absolute(fs::path(opt.in), ec);
+        fs::path root = fs::absolute(fs::path(in), ec);
         std::wstring rootStr = LongPath(root.wstring());
         while (!rootStr.empty() && (rootStr.back() == L'\\' || rootStr.back() == L'/')) rootStr.pop_back();
         if (!fs::is_directory(rootStr, ec)) {
-            res.error = "not a folder: " + ToUtf8(opt.in);
-            return res;
+            *error = "not a folder: " + ToUtf8(in);
+            return false;
         }
         std::vector<Job> corpus;
         for (auto it = fs::recursive_directory_iterator(rootStr, fs::directory_options::skip_permission_denied, ec);
@@ -422,10 +417,20 @@ CorpusBuildResult CorpusBuild(const CorpusBuildOptions& opt, const PatternCatalo
             if (slash != std::wstring::npos) j.modId = ToUtf8(rel.substr(0, slash));
             corpus.push_back(std::move(j));
         }
-        if (ec && !opt.quiet) fprintf(stderr, "warning: listing %s: %s\n", ToUtf8(opt.in).c_str(), ec.message().c_str());
+        if (ec && !quiet) fprintf(stderr, "warning: listing %s: %s\n", ToUtf8(in).c_str(), ec.message().c_str());
         std::sort(corpus.begin(), corpus.end(), [](const Job& a, const Job& b) { return a.relPath < b.relPath; });
-        for (auto& j : corpus) jobs.push_back(std::move(j));
+        for (auto& j : corpus) out->push_back(std::move(j));
     }
+    return true;
+}
+
+CorpusBuildResult CorpusBuild(const CorpusBuildOptions& opt, const PatternCatalog& catalog) {
+    CorpusBuildResult res;
+    auto t0 = std::chrono::steady_clock::now();
+
+    // The files: reference plugins first, then the corpus by path.
+    std::vector<Job> jobs;
+    if (!CorpusListFiles(opt.in, opt.reference, opt.quiet, &jobs, &res.error)) return res;
     if (!opt.quiet) fprintf(stderr, "%zu plugin files to index\n", jobs.size());
 
     // The database: built beside the target, renamed over it at the end.
@@ -614,9 +619,17 @@ struct QueryDb {
         bool ok = sqlite3_prepare_v2(db, "SELECT value FROM meta WHERE key='schema'", -1, &st, nullptr) == SQLITE_OK &&
                   sqlite3_step(st) == SQLITE_ROW;
         sqlite3_finalize(st);
+        if (!ok) {  // the full dump (skqe corpus build --full)
+            st = nullptr;
+            full = sqlite3_prepare_v2(db, "SELECT value FROM skqe_meta WHERE key='corpus_root'", -1, &st, nullptr) == SQLITE_OK &&
+                   sqlite3_step(st) == SQLITE_ROW;
+            sqlite3_finalize(st);
+            ok = full;
+        }
         if (!ok) *error = u + " is not a skqe corpus database (skqe corpus build makes one)";
         return ok;
     }
+    bool full = false;  // a full dump (build-db's tables), not the header index
 };
 
 struct Q {
@@ -768,6 +781,189 @@ bool ResolveTarget(sqlite3* db, const std::string& target, bool edidLookup, int6
     return true;
 }
 
+// ---- The full dump (skqe corpus build --full): build-db's forms table, owners by owner_names ----
+
+// EXPLAIN QUERY PLAN of a prepared statement, one line per step, indented by depth.
+std::string Plan(sqlite3* db, const std::string& sql, const std::function<void(Q&)>& bind) {
+    Q q(db, "EXPLAIN QUERY PLAN " + sql);
+    if (!q.st) return std::string("cannot explain: ") + sqlite3_errmsg(db) + "\n";
+    bind(q);
+    std::map<int64_t, int> depth;
+    std::string out;
+    while (q.Step()) {
+        const int d = depth.count(q.I(1)) ? depth[q.I(1)] + 1 : 0;
+        depth[q.I(0)] = d;
+        out += std::string(2 * d, ' ') + q.S(3) + "\n";
+    }
+    return out;
+}
+
+// A type table's physical table and the column at an export path ("XCLC.x"), from the data dictionary.
+bool DictColumn(sqlite3* db, const char* table, const char* path, std::string* phys, std::string* column) {
+    Q q(db, "SELECT t.data_table, c.column_name FROM st_columns c JOIN st_tables t USING (table_name)"
+            " WHERE c.table_name = ?1 AND c.path = ?2");
+    q.Text(1, table).Text(2, path);
+    if (!q.Step()) return false;
+    *phys = q.S(0);
+    *column = q.S(1);
+    return true;
+}
+
+// The target as a form key: a form spec (owner by owner_names), else a CELL EditorID when `edidLookup`.
+bool ResolveFull(sqlite3* db, const std::string& target, bool edidLookup, int64_t* key, std::string* error) {
+    std::string name;
+    uint32_t obj = 0;
+    int k = ParseFormArg(target, &name, &obj, error);
+    if (k < 0) return false;
+    if (k > 0) {
+        Q q(db, "SELECT name_no FROM owner_names WHERE name = ?1");
+        q.Text(1, name);
+        if (!q.Step()) {
+            *error = "no plugin in the corpus has forms of " + name;
+            return false;
+        }
+        *key = (q.I(0) << 24) | obj;
+        return true;
+    }
+    if (!edidLookup) {
+        *error = "not a form: " + target + " (Plugin.esm:XXXXXX or an 8-digit FormID)";
+        return false;
+    }
+    Q q(db,
+        "SELECT f.form_key, o.name, max(p.is_reference), count(*) FROM forms f JOIN plugins p ON p.plugin_no = f.plugin_no"
+        " JOIN owner_names o ON o.name_no = f.form_key >> 24 WHERE f.edid = ?1 AND f.type = 'CELL'"
+        " GROUP BY f.form_key ORDER BY max(p.is_reference) DESC, count(*) DESC");
+    q.Text(1, target);
+    std::vector<std::tuple<int64_t, std::string, int64_t, int64_t>> found;
+    while (q.Step()) found.emplace_back(q.I(0), q.S(1), q.I(2), q.I(3));
+    if (found.empty()) {
+        *error = "no cell with EditorID " + target + " in the corpus (give it as Plugin.esm:XXXXXX)";
+        return false;
+    }
+    if (found.size() > 1) {
+        *error = "EditorID " + target + " names " + std::to_string(found.size()) + " cells; pick one:";
+        for (const auto& [fk, o, ref, n] : found)
+            *error += "\n  " + Key(o, fk & 0xFFFFFF) + (ref ? "  (reference)" : "") + "  in " + std::to_string(n) + " plugin copies";
+        return false;
+    }
+    *key = std::get<0>(found[0]);
+    return true;
+}
+
+std::string KeyName(sqlite3* db, int64_t key) {
+    Q q(db, "SELECT name FROM owner_names WHERE name_no = ?1");
+    q.Int(1, key >> 24);
+    return Key(q.Step() ? q.S(0) : "?", key & 0xFFFFFF);
+}
+
+void DescribeCellFull(sqlite3* db, int64_t key, CorpusCellInfo* info) {
+    info->key = KeyName(db, key);
+    std::string phys, gx, gy;
+    const bool grid = DictColumn(db, "cell", "XCLC.x", &phys, &gx) && DictColumn(db, "cell", "XCLC.y", &phys, &gy);
+    Q q(db, "SELECT f.edid, f.parent_key" + std::string(grid ? ", c.\"" + gx + "\", c.\"" + gy + "\"" : ", NULL, NULL") +
+                " FROM forms f JOIN plugins p ON p.plugin_no = f.plugin_no" +
+                (grid ? " LEFT JOIN \"" + phys + "\" c ON c.id = f.id" : std::string()) +
+                " WHERE f.form_key = ?1 AND f.type = 'CELL'"
+                " ORDER BY p.is_reference DESC, p.owner_no = f.form_key >> 24 DESC, f.edid IS NULL, f.plugin_no LIMIT 1");
+    q.Int(1, key);
+    if (!q.Step()) return;
+    info->edid = q.S(0);
+    if (!q.Null(1)) {
+        const int64_t world = q.I(1);
+        info->world = KeyName(db, world);
+        Q w(db, "SELECT f.edid FROM forms f JOIN plugins p ON p.plugin_no = f.plugin_no WHERE f.form_key = ?1"
+                " AND f.type = 'WRLD' AND f.edid IS NOT NULL ORDER BY p.is_reference DESC, f.plugin_no LIMIT 1");
+        w.Int(1, world);
+        if (w.Step()) info->worldEdid = w.S(0);
+    }
+    if (!q.Null(2) && !q.Null(3)) info->hasGrid = true, info->gridX = static_cast<int>(q.I(2)), info->gridY = static_cast<int>(q.I(3));
+    info->interior = q.Null(1);
+}
+
+std::string FullCellSql(const std::string& in) {
+    return "WITH hits AS ("
+           "  SELECT f.form_key, f.plugin_no, f.type, f.flags, 0 AS by_pos FROM forms f"
+           "   WHERE f.parent_key = ?1 AND f.type IN (" + in + ")"
+           "  UNION ALL"
+           "  SELECT f.form_key, f.plugin_no, f.type, f.flags, 1 FROM ref_cells rc JOIN forms f ON f.id = rc.form_id"
+           "   WHERE rc.cell_key = ?1 AND f.type IN (" + in + "))"
+           " SELECT p.plugin_no, p.mod_id, p.name, p.rel_path, p.is_reference, o.name, h.form_key & 16777215, h.type,"
+           " (h.form_key >> 24) = p.owner_no, h.flags, h.by_pos"
+           " FROM hits h JOIN plugins p ON p.plugin_no = h.plugin_no JOIN owner_names o ON o.name_no = h.form_key >> 24"
+           " WHERE ?2 OR p.is_reference = 0"
+           " ORDER BY p.is_reference DESC, p.mod_id IS NULL, CAST(p.mod_id AS INTEGER), p.mod_id, p.rel_path, h.type, o.name, h.form_key";
+}
+
+CorpusResult CellFull(sqlite3* db, const CorpusQuery& query, const std::vector<std::string>& types) {
+    CorpusResult r;
+    int64_t key;
+    if (!ResolveFull(db, query.target, true, &key, &r.error)) return r;
+    DescribeCellFull(db, key, &r.cell);
+    const std::string sql = FullCellSql(TypeList(types));
+    auto bind = [&](Q& q) { q.Int(1, key).Int(2, query.withReference ? 1 : 0); };
+    if (query.explain) r.plan = Plan(db, sql, bind);
+    Q q(db, sql);
+    if (!q.st) {
+        r.error = sqlite3_errmsg(db);
+        return r;
+    }
+    bind(q);
+    while (q.Step()) {
+        CorpusRow row;
+        row.pluginId = q.I(0);
+        row.modId = q.S(1);
+        row.plugin = q.S(2);
+        row.relPath = q.S(3);
+        row.reference = q.I(4) != 0;
+        row.form = Key(q.S(5), q.I(6));
+        row.type = q.S(7);
+        row.isNew = q.I(8) != 0;
+        row.flags = static_cast<uint32_t>(q.I(9));
+        row.byPosition = q.I(10) != 0;
+        r.rows.push_back(std::move(row));
+    }
+    return r;
+}
+
+CorpusResult WhoFull(sqlite3* db, const CorpusQuery& query) {
+    CorpusResult r;
+    int64_t key;
+    if (!ResolveFull(db, query.target, false, &key, &r.error)) return r;
+    r.cell.key = KeyName(db, key);
+    std::string sql =
+        "SELECT p.plugin_no, p.mod_id, p.name, p.rel_path, p.is_reference, f.type, (f.form_key >> 24) = p.owner_no, f.flags,"
+        " po.name, f.parent_key & 16777215,"
+        " (SELECT g.edid FROM forms g WHERE g.form_key = f.parent_key AND g.edid IS NOT NULL LIMIT 1)"
+        " FROM forms f JOIN plugins p ON p.plugin_no = f.plugin_no LEFT JOIN owner_names po ON po.name_no = f.parent_key >> 24"
+        " WHERE f.form_key = ?1 AND (?2 OR p.is_reference = 0)";
+    if (!query.types.empty()) sql += " AND f.type IN (" + TypeList(query.types) + ")";
+    sql += " ORDER BY p.is_reference DESC, p.mod_id IS NULL, CAST(p.mod_id AS INTEGER), p.mod_id, p.rel_path";
+    auto bind = [&](Q& q) { q.Int(1, key).Int(2, query.withReference ? 1 : 0); };
+    if (query.explain) r.plan = Plan(db, sql, bind);
+    Q q(db, sql);
+    if (!q.st) {
+        r.error = sqlite3_errmsg(db);
+        return r;
+    }
+    bind(q);
+    while (q.Step()) {
+        CorpusRow row;
+        row.pluginId = q.I(0);
+        row.modId = q.S(1);
+        row.plugin = q.S(2);
+        row.relPath = q.S(3);
+        row.reference = q.I(4) != 0;
+        row.form = r.cell.key;
+        row.type = q.S(5);
+        row.isNew = q.I(6) != 0;
+        row.flags = static_cast<uint32_t>(q.I(7));
+        if (!q.Null(9)) row.parent = Key(q.S(8), q.I(9));
+        row.parentEdid = q.S(10);
+        r.rows.push_back(std::move(row));
+    }
+    return r;
+}
+
 }  // namespace
 
 CorpusResult CorpusCell(const CorpusQuery& query) {
@@ -781,6 +977,7 @@ CorpusResult CorpusCell(const CorpusQuery& query) {
             r.error = "not a record type: " + t;
             return r;
         }
+    if (qdb.full) return CellFull(qdb.db, query, types);
     int64_t owner;
     uint32_t obj;
     std::string ownerName;
@@ -829,6 +1026,7 @@ CorpusResult CorpusWho(const CorpusQuery& query) {
             r.error = "not a record type: " + t;
             return r;
         }
+    if (qdb.full) return WhoFull(qdb.db, query);
     int64_t owner;
     uint32_t obj;
     std::string ownerName;

@@ -68,6 +68,7 @@ int CorpusUsage() {
     fprintf(stderr,
             "usage:\n"
             "  skqe corpus build --in <folder> --out <db> [--threads N] [--reference <Data folder>] [--quiet]\n"
+            "  skqe corpus build --full --in <folder> --out <db> [--reference <Data folder>] [--threads N] [--sample N] [--quiet]\n"
             "  skqe corpus cell <cell> --db <db> [--type REFR,NAVM,..|placed] [--with-reference] [--summary] [--json|--csv] [--out file]\n"
             "  skqe corpus who <Owner:ID> --db <db> [--type T,..] [--with-reference] [--json|--csv] [--out file]\n"
             "  skqe help corpus      (full explanation)\n");
@@ -81,8 +82,8 @@ int CorpusCommand(int argc, wchar_t** argv) {
     const std::string sub = U8(argv[2]);
     std::wstring in, out, db, reference, outPath, patterns;
     std::string target, types, format = "text";
-    int threads = 0;
-    bool quiet = false, summary = false, withReference = false;
+    int threads = 0, sample = 0;
+    bool quiet = false, summary = false, withReference = false, full = false, explain = false;
     for (int i = 3; i < argc; ++i) {
         const std::string a = U8(argv[i]);
         auto wnext = [&](std::wstring* dst) {
@@ -98,6 +99,9 @@ int CorpusCommand(int argc, wchar_t** argv) {
         else if (a == "--patterns") { if (!wnext(&patterns)) return CorpusUsage(); }
         else if (a == "--threads") { if (!wnext(&tmp)) return CorpusUsage(); threads = _wtoi(tmp.c_str()); }
         else if (a == "--type") { if (!wnext(&tmp)) return CorpusUsage(); types = U8(tmp); }
+        else if (a == "--sample") { if (!wnext(&tmp)) return CorpusUsage(); sample = _wtoi(tmp.c_str()); }
+        else if (a == "--full") full = true;
+        else if (a == "--explain") explain = true;
         else if (a == "--json") format = "json";
         else if (a == "--csv") format = "csv";
         else if (a == "--summary") summary = true;
@@ -110,6 +114,31 @@ int CorpusCommand(int argc, wchar_t** argv) {
         else return CorpusUsage();
     }
 
+    if (sub == "build" && full) {
+        if (in.empty() || out.empty()) return CorpusUsage();
+        CorpusDbOptions o;
+        o.in = in;
+        o.out = out;
+        o.reference = reference;
+        o.patterns = patterns;
+        o.threads = threads;
+        o.sample = sample;
+        o.quiet = quiet;
+        CorpusDbResult r = BuildCorpusDb(o);
+        if (!r.error.empty()) {
+            fprintf(stderr, "corpus build --full: %s\n", r.error.c_str());
+            return 1;
+        }
+        printf("%s: %lld plugin copies + %lld reference plugins (%.2f GB read), %zu failed; %lld forms, %lld field rows,"
+               " %lld references, %lld strings; %lld persistent refs by position (%lld mapped to a grid cell); %.2f GB,"
+               " %.0f s\n",
+               U8(out).c_str(), static_cast<long long>(r.plugins), static_cast<long long>(r.referencePlugins),
+               r.inputBytes / 1e9, r.failed.size(), static_cast<long long>(r.forms), static_cast<long long>(r.fieldRows),
+               static_cast<long long>(r.refs), static_cast<long long>(r.strings), static_cast<long long>(r.refCells),
+               static_cast<long long>(r.refCellsMapped), r.dbBytes / 1e9, r.seconds);
+        for (const auto& [path, why] : r.failed) printf("  failed: %s: %s\n", path.c_str(), why.c_str());
+        return 0;
+    }
     if (sub == "build") {
         if (in.empty() || out.empty()) return CorpusUsage();
         std::string text;
@@ -153,11 +182,13 @@ int CorpusCommand(int argc, wchar_t** argv) {
         q.target = target;
         q.types = SplitTypes(types);
         q.withReference = withReference;
+        q.explain = explain;
         CorpusResult r = sub == "cell" ? CorpusCell(q) : CorpusWho(q);
         if (!r.error.empty()) {
             fprintf(stderr, "corpus %s: %s\n", sub.c_str(), r.error.c_str());
             return 1;
         }
+        if (explain) fprintf(stderr, "query plan:\n%s\n", r.plan.empty() ? "(a full dump only)\n" : r.plan.c_str());
         return Write(sub == "cell" ? CorpusFormatCell(r, format, summary) : CorpusFormatWho(r, target, format), outPath);
     }
     return CorpusUsage();
@@ -201,7 +232,26 @@ skqe corpus build --in <folder> --out <db> [--threads N] [--reference <Data>] [-
   kept with its position and mapped to grid (floor(x/4096), floor(y/4096))
   of its world, then to that grid's CELL by XCLC (a reference copy first).
 
-skqe corpus cell <cell> --db <db> [--type T,..|placed] [--summary] [--json|--csv]
+skqe corpus build --full --in <folder> --out <db> [--reference <Data>] [--threads N] [--sample N]
+  The complete dump: every field of every record of every copy, decoded by
+  build-db's engine into build-db's tables (forms, the per-type and child
+  tables with every optional module, form_refs, strings, subrecord_raw /
+  _overflow, form_names and its full-text indexes, asset_refs, st_tables /
+  st_columns), with what a corpus needs instead of a load order:
+    plugins: every copy its own row (mod_id, rel_path, is_reference,
+      owner_no); names repeat; load_order NULL
+    owner_names(name_no, name): form owners by name. form_key = name_no *
+      16777216 + object ID (24 bits: whether an owner is light depends on a
+      load order), so every copy that edits Skyrim.esm:0165A8 shares one key
+    plugin_master_names(plugin_no, idx, name_no): each copy's masters
+    persistent_cells, grid_cells, ref_cells: persistent refs mapped to their
+      grid cell by position, as above
+  No winners (is_winner 0) and none of the load-order extras (eslable,
+  missing_masters, invalid_refs, itm, deleted); db sync refuses it.
+  --sample N: only N copies, spread evenly over the corpus (to estimate the
+  size and time of a full run). cell and who below read either database.
+
+skqe corpus cell <cell> --db <db> [--type T,..|placed] [--summary] [--json|--csv] [--explain]
   Every plugin copy that adds or edits records of those types in that cell,
   including the world's persistent refs that stand in it ("by position").
   <cell>: Skyrim.esm:01A26F, an 8-digit FormID read by the vanilla order
@@ -218,5 +268,6 @@ skqe corpus who <Owner:ID> --db <db> [--type T,..] [--json|--csv]
   Every plugin copy that adds or edits that form, with the cell or world it
   sits in.
 
-  --json, --csv, --out <file> as the other commands.
+  --json, --csv, --out <file> as the other commands. --explain (a full dump)
+  also prints the main query's EXPLAIN QUERY PLAN.
 )HELP";

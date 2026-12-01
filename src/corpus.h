@@ -36,6 +36,44 @@ struct CorpusBuildResult {
 
 CorpusBuildResult CorpusBuild(const CorpusBuildOptions& opt, const PatternCatalog& catalog);
 
+// The plugin files of a corpus: the reference plugins first (the five Bethesda masters, then Skyrim.ccc's, from a game
+// Data folder; `reference` empty = none), then every .esp/.esm/.esl under `in` by relative path. mod_id = the first
+// folder under `in`.
+struct CorpusFile {
+    std::wstring path;
+    std::string relPath, modId;  // UTF-8, forward slashes; a reference plugin: its name, no mod_id
+    bool reference = false;
+};
+bool CorpusListFiles(const std::wstring& in, const std::wstring& reference, bool quiet, std::vector<CorpusFile>* out,
+                     std::string* error);
+
+// The full dump (skqe corpus build --full): every field of every record of every copy, decoded by build-db's engine
+// (src/db_build.cpp, db_build_corpus.inc) into its tables: forms, the per-type and child tables, form_refs, strings,
+// subrecord_raw / _overflow, form_names and its full-text indexes, asset_refs, the data dictionary. Differences from a
+// load-order database: every copy is its own plugins row (mod_id, rel_path, is_reference; names repeat), form owners
+// are by name (owner_names; form_key = name_no * 2^24 + object ID, always 24 bits), no winners, and none of the
+// load-order extras (eslable, missing_masters, invalid_refs, itm, deleted). Persistent refs of a world's persistent
+// cell are mapped to the grid cell they stand in (ref_cells, grid_cells).
+struct CorpusDbOptions {
+    std::wstring in, out, reference;
+    std::wstring patterns;  // empty = src/data_files.h's places
+    int threads = 0;        // decode threads; 0 = all cores less one, at most 16
+    int sample = 0;         // > 0: only this many corpus copies, spread evenly over it (to estimate a full run)
+    bool quiet = false;
+    std::string language = "english";
+};
+
+struct CorpusDbResult {
+    std::string error;
+    int64_t plugins = 0, referencePlugins = 0, inputBytes = 0;
+    int64_t forms = 0, fieldRows = 0, refs = 0, strings = 0, refCells = 0, refCellsMapped = 0;
+    std::vector<std::pair<std::string, std::string>> failed;  // rel_path, why
+    double seconds = 0;
+    int64_t dbBytes = 0;
+};
+
+CorpusDbResult BuildCorpusDb(const CorpusDbOptions& opt);
+
 // Placed reference types ("--type placed").
 extern const char* const kCorpusPlacedTypes[10];
 
@@ -67,12 +105,14 @@ struct CorpusQuery {
     std::string target;              // cell: Owner:ID, 8-digit FormID or EditorID; who: Owner:ID or 8-digit FormID
     std::vector<std::string> types;  // empty = REFR (cell) / every type (who)
     bool withReference = false;      // include the reference plugins' rows
+    bool explain = false;            // a full dump: also give the main query's EXPLAIN QUERY PLAN (CorpusResult::plan)
 };
 
 struct CorpusResult {
     std::string error;
     CorpusCellInfo cell;
     std::vector<CorpusRow> rows;
+    std::string plan;  // explain
 };
 
 CorpusResult CorpusCell(const CorpusQuery& q);

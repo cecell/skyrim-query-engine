@@ -281,6 +281,10 @@ int SyncDb(const SyncOptions& opt, std::string* error, SyncResult* result) {
             if (!q.st) return 1;
             while (sqlite3_step(q.st) == SQLITE_ROW) built.insert(reinterpret_cast<const char*>(sqlite3_column_text(q.st, 0)));
         }
+        if (!MetaValue(db, "corpus_root").empty()) {  // skqe corpus build --full: no load order to sync to
+            *error = Utf8(opt.db) + " is a corpus database (skqe corpus build --full): build it again instead";
+            return 1;
+        }
         language = MetaValue(db, "language");
         if (language.empty()) language = "english";
         dataDir = MetaValue(db, "data_dir");

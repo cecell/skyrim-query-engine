@@ -204,6 +204,80 @@ inline void Run(const std::wstring& patterns) {
     r = skqe::CorpusCell(q);
     CHECK(!r.error.empty());
 
+    // ---- The full dump: build-db's engine over the same corpus ----
+    const fs::path full = dir / "full.db";
+    skqe::CorpusDbOptions fo;
+    fo.in = corpus.wstring();
+    fo.out = full.wstring();
+    fo.reference = data.wstring();
+    fo.patterns = patterns;
+    fo.threads = 4;
+    fo.quiet = true;
+    skqe::CorpusDbResult fb = skqe::BuildCorpusDb(fo);
+    if (!fb.error.empty()) fprintf(stderr, "corpus build --full: %s\n", fb.error.c_str());
+    CHECK(fb.error.empty());
+    CHECK(fb.plugins == 4 && fb.referencePlugins == 1);
+    CHECK(fb.failed.size() == 1 && fb.failed[0].first == "400/Bad.esp");
+    CHECK(fb.refCells == 3 && fb.refCellsMapped == 2);
+    {
+        sqlite3* h = nullptr;
+        sqlite3_open16(full.c_str(), &h);
+        // Every copy its own plugins row; owners by name; the same form shares one key across copies.
+        CHECK(Query(h, "SELECT count(*) FROM plugins WHERE name = 'A.esp'") == "2");
+        CHECK(Query(h, "SELECT group_concat(x, ';') FROM (SELECT mod_id || '|' || rel_path AS x FROM plugins WHERE name = 'A.esp' ORDER BY rel_path)") ==
+              "100|100/A.esp;200|200/Data/A.esp");
+        CHECK(Query(h, "SELECT is_reference || (load_order IS NULL) FROM plugins WHERE name = 'Skyrim.esm'") == "11");
+        CHECK(Query(h, "SELECT name FROM owner_names WHERE name_no = 1") == "Skyrim.esm");
+        CHECK(Query(h, "SELECT count(DISTINCT plugin_no) || ',' || count(DISTINCT form_key) FROM forms_v WHERE form = 'Skyrim.esm:000F00'") ==
+              "3,1");  // Skyrim.esm and both A.esp copies
+        CHECK(Query(h, "SELECT count(*) FROM forms_v WHERE form = 'A.esp:000800'") == "1");
+        CHECK(Query(h, "SELECT count(*) FROM forms WHERE is_winner") == "0");
+        CHECK(Query(h, "SELECT load_error IS NOT NULL FROM plugins WHERE rel_path = '400/Bad.esp'") == "1");
+        // Every field decoded: the REFR position, the CELL grid, the xref (NAME -> its base).
+        CHECK(Query(h, "SELECT count(*) FROM form_refs_v WHERE path = 'NAME' AND ref = 'Skyrim.esm:000007'") == "7");
+        CHECK(Query(h, "SELECT count(*) FROM persistent_cells") == "1");
+        CHECK(Query(h, "SELECT group_concat(x, ';') FROM (SELECT grid_x || ',' || grid_y || ',' || (cell_key IS NULL) AS x FROM ref_cells rc"
+                       " JOIN forms f ON f.id = rc.form_id JOIN plugins p ON p.plugin_no = f.plugin_no WHERE p.mod_id = '300'"
+                       " ORDER BY f.form_key)") == "1,2,0;-1,-1,1");
+        CHECK(!Query(h, "SELECT value FROM skqe_meta WHERE key = 'corpus_root'").empty());
+        sqlite3_close(h);
+    }
+    // The same answers as the header index.
+    skqe::CorpusQuery fq;
+    fq.db = full.wstring();
+    fq.target = "Skyrim.esm:000F00";
+    fq.explain = true;
+    r = skqe::CorpusCell(fq);
+    CHECK(r.error.empty() && r.rows.size() == 4);
+    CHECK(r.cell.edid == "TestCell" && r.cell.worldEdid == "Tamriel" && r.cell.hasGrid && r.cell.gridX == 1 && r.cell.gridY == 2);
+    CHECK(r.plan.find("forms_parent_type") != std::string::npos && r.plan.find("ref_cells_cell") != std::string::npos);
+    byPos = FindRow(r, "300", "B.esp:000800");
+    edited = FindRow(r, "100", "Skyrim.esm:001001");
+    CHECK(byPos && byPos->byPosition && byPos->isNew);
+    CHECK(edited && !edited->isNew && (edited->flags & 0x20));
+    fq.withReference = true;
+    r = skqe::CorpusCell(fq);
+    CHECK(r.rows.size() == 6);
+    fq.withReference = false;
+    fq.types = {"NAVM"};
+    fq.target = "testcell";
+    r = skqe::CorpusCell(fq);
+    CHECK(r.error.empty() && r.rows.size() == 1 && r.rows[0].form == "A.esp:000801");
+    fq.types = {};
+    fq.target = "Skyrim.esm:001001";
+    r = skqe::CorpusWho(fq);
+    CHECK(r.rows.size() == 1 && r.rows[0].modId == "100" && r.rows[0].parentEdid == "TestCell" &&
+          r.rows[0].parent == "Skyrim.esm:000F00");
+    CHECK(r.plan.find("forms_key") != std::string::npos);
+    // db sync refuses a corpus database.
+    {
+        skqe::SyncOptions so;
+        so.db = full.wstring();
+        so.quiet = true;
+        std::string serr;
+        CHECK(skqe::SyncDb(so, &serr) != 0 && serr.find("corpus database") != std::string::npos);
+    }
+
     fs::remove_all(dir, ec);
 }
 

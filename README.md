@@ -454,6 +454,15 @@ skqe corpus who Skyrim.esm:01A26F --db corpus.db
   `records_named` / `cells_named` views) are plain SQLite with integer keys, so they load into another
   database as they are. `skqe help corpus` lists their columns.
 
+`skqe corpus build --full` is the complete dump: every field of every record of every copy, decoded by
+build-db's own engine into build-db's tables (forms, the per-type and child tables with every optional module,
+form_refs, strings, subrecord_raw, form_names and full-text search, asset_refs, the data dictionary). What a
+corpus changes: every copy is its own `plugins` row (`mod_id`, `rel_path`, `is_reference`); form owners are
+names (`owner_names`; form_key = name_no * 2^24 + object ID, always 24 bits), so every copy that edits a form
+shares its key; no winners and none of the load-order extras; persistent refs go through `ref_cells`. `cell` and
+`who` read either kind of database (`--explain` shows the query plan); `--sample N` builds N copies spread over
+the corpus, to estimate a full run.
+
 ## `skqe staging`: where the mods are
 
 Finds the folder Vortex or Mod Organizer 2 keeps this game's mods in, and only reads. For Vortex it uses

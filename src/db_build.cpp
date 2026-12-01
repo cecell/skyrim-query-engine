@@ -27,6 +27,7 @@
 #include "db_schema.h"
 #include "asset_build.h"
 #include "asset_readers.h"
+#include "corpus.h"
 #include "db_util.h"
 #include "itm.h"
 #include "plugin.h"
@@ -168,6 +169,10 @@ struct PluginInfo {
     int64_t size = 0, mtime = 0;
     int64_t fileTime = 0;      // last write time as a FILETIME (100 ns), for db sync
     std::string stringsStamp;  // localized: what its strings files are (StringsStamp), for db sync
+    // Corpus mode (db_build_corpus.inc): form owners by name, not by plugin_no. ownerNo = owner_names.name_no of this
+    // plugin's own name, masterOwnerNos = of its masters (header order); -1 = a load-order build.
+    int ownerNo = -1;
+    std::vector<int> masterOwnerNos;
 };
 
 bool ReadHeader(PluginInfo* p) {
@@ -535,7 +540,22 @@ void DecodePlugin(const PluginInfo& info, const std::vector<PluginInfo>& all,
     // Stored FormID -> key: the high byte picks a master (or this plugin).
     std::vector<int64_t> ownerBase;
     std::vector<uint32_t> objMask;
+    if (info.ownerNo >= 0) {  // corpus mode: owners by name; no load order, so every object ID keeps 24 bits
+        if (plugin->masters().size() != info.masterOwnerNos.size()) {
+            batch.last = true;
+            batch.error = "its master list does not read the same twice";
+            queue->Push(std::move(batch));
+            return;
+        }
+        for (int n : info.masterOwnerNos) {
+            ownerBase.push_back(n * kKeyShift);
+            objMask.push_back(0xFFFFFF);
+        }
+        ownerBase.push_back(info.ownerNo * kKeyShift);
+        objMask.push_back(0xFFFFFF);
+    }
     for (const auto& m : plugin->masters()) {
+        if (info.ownerNo >= 0) break;
         auto found = noByName.find(Lower(m));
         if (found == noByName.end()) {  // this plugin's load error; an exception here would end the whole build
             batch.last = true;
@@ -547,8 +567,10 @@ void DecodePlugin(const PluginInfo& info, const std::vector<PluginInfo>& all,
         ownerBase.push_back(no * kKeyShift);
         objMask.push_back(all[no].light ? 0xFFF : 0xFFFFFF);
     }
-    ownerBase.push_back(info.no * kKeyShift);
-    objMask.push_back(info.light ? 0xFFF : 0xFFFFFF);
+    if (info.ownerNo < 0) {
+        ownerBase.push_back(info.no * kKeyShift);
+        objMask.push_back(info.light ? 0xFFF : 0xFFFFFF);
+    }
     const size_t self = ownerBase.size() - 1;
     auto keyOf = [&](uint32_t stored) {
         size_t i = std::min<size_t>(stored >> 24, self);
@@ -2809,6 +2831,104 @@ bool BuildEarly(const BuildOptions& opt, const std::wstring& data, const std::ve
 
 }  // namespace
 
+// Views (the core views, the compatibility views over the t_<name> tables, winning_<table>, conditions_v), the data
+// dictionary (st_tables, st_columns) and its reference bindings, once the rows are in. `coreViews`: kViews for a load
+// order (build-db), the corpus views for a corpus; `winningViews`: whether to make the winning_<table> views.
+static bool WriteViewsAndDictionary(Db& db, const Schema& schema, const PatternCatalog& catalog, bool tes4FormVersion,
+                                    const std::string& coreViews, bool winningViews, std::string* error) {
+    std::string sql = coreViews + CompatViews(schema, tes4FormVersion);
+    for (const auto& t : schema.tables()) {
+        if (!winningViews || !t.fs.empty()) continue;
+        sql += "CREATE VIEW " + Quote("winning_" + t.name) + " AS SELECT " + ViewColumns(t, tes4FormVersion) + " FROM " +
+               Quote(t.PhysicalName()) + " t JOIN forms f ON f.id = t." + std::string(t.KeyColumn()) + " WHERE f.is_winner;\n";
+    }
+    // Every condition of every record type in one view, with the
+    // function's name (ut_ctda_functions).
+    std::string conditions;
+    for (const auto& t : schema.tables()) {
+        if (t.fs != "CTDA") continue;
+        std::set<std::string> have;
+        for (const auto& c : t.columns) have.insert(c.name);
+        auto col = [&](const char* name) { return have.count(name) ? Quote(name) : std::string("NULL"); };
+        conditions += std::string(conditions.empty() ? "" : "UNION ALL ") + "SELECT f.form_key, f.plugin_no, '" +
+                      t.rt + "' AS type, c.idx, " + col("type_flags") + " AS type_flags, " + col("func_idx") +
+                      " AS func_idx, " + col("comp_value") + " AS comp_value, " + col("param1") + " AS param1, " +
+                      col("param2") + " AS param2, " + col("run_on") + " AS run_on, " + col("reference") +
+                      " AS reference, c.form_id FROM " + Quote(t.PhysicalName()) + " c JOIN forms f ON f.id = c.form_id\n";
+    }
+    if (!conditions.empty())
+        sql += "CREATE VIEW conditions_v AS SELECT x.form_key, x.plugin_no, x.type, x.idx, x.type_flags, x.func_idx, "
+               "x.comp_value, x.param1, x.param2, x.run_on, x.reference, u.name AS function, u.param1_fmt, u.param2_fmt, "
+               "x.form_id FROM (\n" +
+               conditions + ") x LEFT JOIN ut_ctda_functions u ON u.func_index = x.func_idx;\n";
+    if (!db.Exec(sql, error)) return false;
+
+    // The data dictionary.
+    Stmt insT{db.Prepare("INSERT INTO st_tables VALUES(?,?,?,?,?,?,?)", error)};
+    Stmt insC{db.Prepare("INSERT INTO st_columns VALUES(?,?,?,?,?,?,?,?,?,?,NULL,NULL,?)", error)};
+    if (!insT.st || !insC.st) return false;
+    for (const auto& ct : kCoreTables)
+        insT.Text(1, ct[0]).Text(2, "core").Null(3).Null(4).Null(5).Text(6, ct[1]).Text(7, std::string(ct[0]) == "form_refs" ? "t_form_refs" : ct[0]).Run();
+    for (const auto& et : kExtraTables)
+        insT.Text(1, et[0]).Text(2, "extra").Null(3).Null(4).Text(5, et[1]).Text(6, et[2]).Text(7, et[0]).Run();
+    for (const auto& rt : kReferenceTables)
+        insT.Text(1, rt[0]).Text(2, "reference").Null(3).Null(4).Null(5).Text(6, rt[1]).Text(7, rt[0]).Run();
+    if (!db.Exec("INSERT INTO st_columns SELECT m.table_name, p.name, p.cid, p.type, NULL, NULL, NULL, NULL, NULL, NULL, "
+                 "NULL, NULL, NULL "
+                 "FROM st_tables m, pragma_table_info(m.table_name) p;"
+                 "UPDATE st_columns SET notes = '" + std::string(kBlobNote) + "' "
+                 "WHERE table_name = 'subrecord_raw' AND column_name = 'bytes'",
+                 error))
+        return false;
+    for (const auto& t : schema.tables()) {
+        insT.Text(1, t.name).Text(2, t.fs.empty() ? "type" : "child").Text(3, t.rt);
+        if (t.fs.empty()) insT.Null(4);
+        else insT.Text(4, t.fs);
+        if (t.module.empty()) insT.Null(5);
+        else insT.Text(5, t.module);
+        insT.Text(6, t.description).Text(7, t.PhysicalName()).Run();
+        int pos = 0;
+        auto key = [&](const char* name, const char* refers, const char* desc) {
+            insC.Text(1, t.name).Text(2, name).Int(3, pos++).Text(4, "INTEGER").Text(5, "key").Null(6).Null(7);
+            if (refers) insC.Text(8, refers);
+            else insC.Null(8);
+            insC.Text(9, desc).Null(10).Null(11).Run();
+        };
+        key("form_key", "forms.form_key", "the form (owner plugin_no * 16777216 + object ID)");
+        key("plugin_no", "plugins.plugin_no", "the plugin this occurrence is recorded in");
+        if (!t.fs.empty()) key("idx", nullptr, "position within the record");
+        for (const auto& c : t.columns) {
+            std::string fs = c.path.substr(0, c.path.find_first_of(".["));
+            std::string display = catalog.Display(t.rt, fs);
+            insC.Text(1, t.name).Text(2, c.name).Int(3, pos++);
+            if (c.sqlType.empty()) insC.Null(4);
+            else insC.Text(4, c.sqlType);
+            insC.Text(5, c.kind).Text(6, fs).Text(7, c.path);
+            if (c.kind == "formid") insC.Text(8, "forms.form_key");
+            else insC.Null(8);
+            if (display.empty()) insC.Null(9);
+            else insC.Text(9, display);
+            if (c.kind == "bytes") insC.Text(10, kBlobNote);
+            else if (c.kind == "uint64") insC.Text(10, kUint64Note);
+            else insC.Null(10);
+            if (c.disp.empty()) insC.Null(11);
+            else insC.Text(11, c.disp);
+            insC.Run();
+        }
+        if (tes4FormVersion && t.name == "tes4") {
+            insC.Text(1, t.name).Text(2, "form_version").Int(3, pos++).Text(4, "INTEGER").Text(5, "int").Text(6, "Record Header")
+                .Text(7, "Record Header.form_version").Null(8)
+                .Text(9, "the plugin's form version, from its TES4 record header: 44 = saved by an SE tool, 43 = LE")
+                .Null(10)
+                .Null(11)
+                .Run();
+        }
+    }
+
+    if (!db.Exec(kBindReference, error)) return false;
+    return true;
+}
+
 int BuildDb(const BuildOptions& opt, std::string* error) {
     const Logger say(opt.quiet, opt.phaseLog);
     const std::wstring data = WithSlash(opt.data);
@@ -3005,96 +3125,7 @@ int BuildDb(const BuildOptions& opt, std::string* error) {
             for (const auto& p : all)
                 if (p.hasFormVersion) up.Int(1, p.formVersion).Int(2, p.no).Run();
         }
-        std::string sql = kViews + CompatViews(schema, tes4FormVersion);
-        for (const auto& t : schema.tables()) {
-            if (!t.fs.empty()) continue;
-            sql += "CREATE VIEW " + Quote("winning_" + t.name) + " AS SELECT " + ViewColumns(t, tes4FormVersion) + " FROM " +
-                   Quote(t.PhysicalName()) + " t JOIN forms f ON f.id = t." + std::string(t.KeyColumn()) + " WHERE f.is_winner;\n";
-        }
-        // Every condition of every record type in one view, with the
-        // function's name (ut_ctda_functions).
-        std::string conditions;
-        for (const auto& t : schema.tables()) {
-            if (t.fs != "CTDA") continue;
-            std::set<std::string> have;
-            for (const auto& c : t.columns) have.insert(c.name);
-            auto col = [&](const char* name) { return have.count(name) ? Quote(name) : std::string("NULL"); };
-            conditions += std::string(conditions.empty() ? "" : "UNION ALL ") + "SELECT f.form_key, f.plugin_no, '" +
-                          t.rt + "' AS type, c.idx, " + col("type_flags") + " AS type_flags, " + col("func_idx") +
-                          " AS func_idx, " + col("comp_value") + " AS comp_value, " + col("param1") + " AS param1, " +
-                          col("param2") + " AS param2, " + col("run_on") + " AS run_on, " + col("reference") +
-                          " AS reference, c.form_id FROM " + Quote(t.PhysicalName()) + " c JOIN forms f ON f.id = c.form_id\n";
-        }
-        if (!conditions.empty())
-            sql += "CREATE VIEW conditions_v AS SELECT x.form_key, x.plugin_no, x.type, x.idx, x.type_flags, x.func_idx, "
-                   "x.comp_value, x.param1, x.param2, x.run_on, x.reference, u.name AS function, u.param1_fmt, u.param2_fmt, "
-                   "x.form_id FROM (\n" +
-                   conditions + ") x LEFT JOIN ut_ctda_functions u ON u.func_index = x.func_idx;\n";
-        if (!db.Exec(sql, error)) return 1;
-
-        // The data dictionary.
-        Stmt insT{db.Prepare("INSERT INTO st_tables VALUES(?,?,?,?,?,?,?)", error)};
-        Stmt insC{db.Prepare("INSERT INTO st_columns VALUES(?,?,?,?,?,?,?,?,?,?,NULL,NULL,?)", error)};
-        if (!insT.st || !insC.st) return 1;
-        for (const auto& ct : kCoreTables)
-            insT.Text(1, ct[0]).Text(2, "core").Null(3).Null(4).Null(5).Text(6, ct[1]).Text(7, std::string(ct[0]) == "form_refs" ? "t_form_refs" : ct[0]).Run();
-        for (const auto& et : kExtraTables)
-            insT.Text(1, et[0]).Text(2, "extra").Null(3).Null(4).Text(5, et[1]).Text(6, et[2]).Text(7, et[0]).Run();
-        for (const auto& rt : kReferenceTables)
-            insT.Text(1, rt[0]).Text(2, "reference").Null(3).Null(4).Null(5).Text(6, rt[1]).Text(7, rt[0]).Run();
-        if (!db.Exec("INSERT INTO st_columns SELECT m.table_name, p.name, p.cid, p.type, NULL, NULL, NULL, NULL, NULL, NULL, "
-                     "NULL, NULL, NULL "
-                     "FROM st_tables m, pragma_table_info(m.table_name) p;"
-                     "UPDATE st_columns SET notes = '" + std::string(kBlobNote) + "' "
-                     "WHERE table_name = 'subrecord_raw' AND column_name = 'bytes'",
-                     error))
-            return 1;
-        for (const auto& t : schema.tables()) {
-            insT.Text(1, t.name).Text(2, t.fs.empty() ? "type" : "child").Text(3, t.rt);
-            if (t.fs.empty()) insT.Null(4);
-            else insT.Text(4, t.fs);
-            if (t.module.empty()) insT.Null(5);
-            else insT.Text(5, t.module);
-            insT.Text(6, t.description).Text(7, t.PhysicalName()).Run();
-            int pos = 0;
-            auto key = [&](const char* name, const char* refers, const char* desc) {
-                insC.Text(1, t.name).Text(2, name).Int(3, pos++).Text(4, "INTEGER").Text(5, "key").Null(6).Null(7);
-                if (refers) insC.Text(8, refers);
-                else insC.Null(8);
-                insC.Text(9, desc).Null(10).Null(11).Run();
-            };
-            key("form_key", "forms.form_key", "the form (owner plugin_no * 16777216 + object ID)");
-            key("plugin_no", "plugins.plugin_no", "the plugin this occurrence is recorded in");
-            if (!t.fs.empty()) key("idx", nullptr, "position within the record");
-            for (const auto& c : t.columns) {
-                std::string fs = c.path.substr(0, c.path.find_first_of(".["));
-                std::string display = catalog.Display(t.rt, fs);
-                insC.Text(1, t.name).Text(2, c.name).Int(3, pos++);
-                if (c.sqlType.empty()) insC.Null(4);
-                else insC.Text(4, c.sqlType);
-                insC.Text(5, c.kind).Text(6, fs).Text(7, c.path);
-                if (c.kind == "formid") insC.Text(8, "forms.form_key");
-                else insC.Null(8);
-                if (display.empty()) insC.Null(9);
-                else insC.Text(9, display);
-                if (c.kind == "bytes") insC.Text(10, kBlobNote);
-                else if (c.kind == "uint64") insC.Text(10, kUint64Note);
-                else insC.Null(10);
-                if (c.disp.empty()) insC.Null(11);
-                else insC.Text(11, c.disp);
-                insC.Run();
-            }
-            if (tes4FormVersion && t.name == "tes4") {
-                insC.Text(1, t.name).Text(2, "form_version").Int(3, pos++).Text(4, "INTEGER").Text(5, "int").Text(6, "Record Header")
-                    .Text(7, "Record Header.form_version").Null(8)
-                    .Text(9, "the plugin's form version, from its TES4 record header: 44 = saved by an SE tool, 43 = LE")
-                    .Null(10)
-                    .Null(11)
-                    .Run();
-            }
-        }
-
-        if (!db.Exec(kBindReference, error)) return 1;
+        if (!WriteViewsAndDictionary(db, schema, catalog, tes4FormVersion, kViews, true, error)) return 1;
 
         Stmt meta{db.Prepare("INSERT INTO skqe_meta VALUES(?,?)", error)};
         auto putMeta = [&](const char* k, const std::string& v) { meta.Text(1, k).Text(2, v).Run(); };
@@ -3525,5 +3556,8 @@ int AddModules(const AddOptions& opt, std::string* error) {
 
 // skqe db sync (its own file; it uses the build steps above).
 #include "db_sync.inc"
+
+// skqe corpus build --full (its own file; build-db's steps over a mod collection).
+#include "db_build_corpus.inc"
 
 }  // namespace skqe
