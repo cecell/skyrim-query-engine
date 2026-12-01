@@ -1065,8 +1065,30 @@ void TestCountedStrings() {
     }
 }
 
+// A fixed-size value keeps its size: raw bytes of another length are refused, even as the subrecord's last value
+// (where they would otherwise grow or shrink it), unless forced.
+void TestRawKeepsFixedSize() {
+    const Bytes in = SamplePlugin();
+    Fixture f(in);
+    OpResult r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"DATA.damage","value":"raw:070000"})"));
+    CHECK(!r.ok && r.code == "bad_value" && r.message.find("2 bytes") != std::string::npos);
+    r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"DATA.damage","value":"raw:07"})"));
+    CHECK(!r.ok && r.code == "bad_value");
+    r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"DATA.value","value":"raw:1A000000FF"})"));
+    CHECK(!r.ok && r.code == "bad_value");
+    CHECK(Same(f.Out(), in));
+    // the right length is written exactly
+    CHECK(f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"DATA.damage","value":"raw:0900"})")).ok);
+    CHECK(BytesOf(f.Out(), 0x01000800, "DATA") == Bytes({25, 0, 0, 0, 0, 0, 0x40, 0x40, 9, 0}));
+    // forced: written, with a warning
+    r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"DATA.damage","value":"raw:070000","force":true})"));
+    CHECK(r.ok && !r.warnings.empty());
+    CHECK(BytesOf(f.Out(), 0x01000800, "DATA").size() == 11);
+}
+
 void RunUtf8TextTests() {
     TestCountedStrings();
+    TestRawKeepsFixedSize();
     TestUtf8Vmad();
     TestUtf8EveryTextField();
     TestUtf8Ops();

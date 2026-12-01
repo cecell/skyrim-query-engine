@@ -216,6 +216,9 @@ bool TranslatableZstring(const std::string& rt, const std::string& sig);
 bool TextTo1252(const std::string& utf8, std::string* out, std::string* why);
 bool LeafIsFormId(const Pattern& leaf);
 bool LeafIsByteRun(const Pattern& leaf);
+// The leaf always takes the same number of bytes (a number, flags, a byte run of a set length): a write of
+// another length is not a value of it.
+bool LeafHasFixedSize(const Pattern& leaf);
 // The input names one of an enum leaf's "aliases" (an earlier name it still takes), not one of its names.
 bool IsEnumAlias(const Pattern& leaf, const Value& input);
 // The leaf's type, as the catalog names it: "uint32", "formid", "flags", "bytes"...

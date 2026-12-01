@@ -101,7 +101,8 @@ enumeration or a flag list take exactly the same inputs; only the names and the 
 | `formid` | `Owner.esm:XXXXXX`; `""` or `0` clears it (none); JSON `null` is refused | a form of the wrong record type (`wrong_type`), an owner that is no master |
 | `string` / `lstring` | text (UTF-8); a localized plugin's text field takes text (a string table entry) or a string ID | |
 | packed member | as its kind (`int` within its bits, e.g. bits 0-29: `0 to 1073741823`; `bool`; `enum` / `flags` when linked); the integer's other bits stay | |
-| any | `"raw:<hex>"` for the exact bytes of one value; `"raw":"<hex>"` (in the op) for a whole subrecord | |
+| `bytes` | hex digits (`"0A1B"`, any case), with or without `raw:`; a byte run of a set length takes that many bytes, one that runs to the end of the subrecord takes any number | odd digit counts, spaces, `0x`; a length other than a set-length run's |
+| any | `"raw:<hex>"` for the exact bytes of one value; `"raw":"<hex>"` (in the op) for a whole subrecord. A value of a set size (a number, flags, a set-length byte run) takes exactly that many bytes | another length for a value of a set size (`bad_value`, or `force`) |
 
 Several values of one subrecord at once: `"field":"DATA","value":{"pos_x":10.0,"pos_z":3.0}` (each member is an
 ordinary set with every check).

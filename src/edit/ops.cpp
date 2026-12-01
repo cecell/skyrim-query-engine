@@ -3901,6 +3901,13 @@ struct Editor::Impl {
         if (!EncodeLeaf(*leaf->pattern, input, curBytes, leaf->size, e.localized_, &encoded, &err, true, TranslatableZstring(rt, sigText))) {
             return Fail("bad_value", fieldText + ": " + err);
         }
+        // A fixed-size leaf keeps its size: raw bytes (or hex) of another length would move or grow what follows it.
+        if (LeafHasFixedSize(*leaf->pattern) && encoded.size() != leaf->size) {
+            const std::string why = fieldText + " is " + std::to_string(leaf->size) + " bytes; the value gives " +
+                                    std::to_string(encoded.size());
+            if (!force) return Fail("bad_value", why + "; use raw on the whole subrecord, or force");
+            Warn(why + " (force)");
+        }
         if (encoded.size() == leaf->size && (encoded.empty() || std::memcmp(encoded.data(), curBytes, encoded.size()) == 0)) {
             Changed(formText, "unchanged", fieldText, JsonOf(leaf->value), JsonOf(leaf->value));
             return true;

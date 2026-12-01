@@ -2564,6 +2564,23 @@ bool EncodeSubrecord(const Pattern& pattern, const Value& value, const DecodeCon
 
 bool LeafIsFormId(const Pattern& p) { return p.type == PType::Prim && p.prim == Prim::Formid; }
 bool LeafIsByteRun(const Pattern& p) { return p.type == PType::Bytes; }
+bool LeafHasFixedSize(const Pattern& p) {
+    if (p.type == PType::Bytes) return p.n && p.n->kind() == Value::Kind::Int;
+    if (p.type == PType::Bitfield || p.type == PType::Packed) return true;
+    if (p.type != PType::Prim) return false;
+    switch (p.prim) {
+        case Prim::EmptyMarker:
+        case Prim::Lstring:
+        case Prim::ValueRef:
+        case Prim::Zstring:
+        case Prim::Str8:
+        case Prim::Str16:
+        case Prim::Str32:
+            return false;
+        default:
+            return true;
+    }
+}
 bool IsEnumAlias(const Pattern& p, const Value& in) {
     if (p.type != PType::Prim || p.enumAliases.empty() || !in.IsString()) return false;
     if (p.enumMap)
