@@ -422,6 +422,38 @@ with a count each, `refs`); `--csv` one row per reference; `--summary` only the 
 `plugin_facts.invalid_refs` keeps; the rest are leftovers nothing uses). References to Skyrim.esm object
 IDs below `000800`, the engine's own forms, are left out unless `--include-engine-ids`. It only reads.
 
+## `skqe corpus`: which mods touch a cell or a form
+
+A mod collection (one subfolder per mod, the same plugin name in many copies, no load order) can't go into
+`build-db`, which models one load order and holds one plugin per name. `skqe corpus build` indexes every
+.esp/.esm/.esl under a folder, every copy keyed by its path, and only what the "who touches X" questions need:
+every record's header (type, FormID as owner + object ID, flags, the WRLD / CELL / DIAL it sits in, new or
+override), each CELL's EditorID, world and grid, each WRLD's EditorID, and the position of placed refs in a
+world's persistent cell. It reads only, uses all cores (at most 16) with one writer, and a plugin it can't read
+gets a row with its error.
+
+```
+skqe corpus build --in D:\mods\plugins --out corpus.db --reference "C:\...\Skyrim Special Edition\Data"
+skqe corpus cell WhiterunExterior01 --db corpus.db                 # REFRs, by default
+skqe corpus cell Skyrim.esm:00961B --db corpus.db --type NAVM --summary
+skqe corpus cell 0000961B --db corpus.db --type placed --csv
+skqe corpus who Skyrim.esm:01A26F --db corpus.db
+```
+
+- `mod_id` is the first folder under `--in`. Owners are resolved per plugin by its own master list, so the same
+  form has the same key in every copy.
+- Persistent refs in an exterior world sit in the world's persistent CELL, not the grid cell they stand in.
+  Each one is mapped by its position to grid (floor(x/4096), floor(y/4096)) of its world, then to that grid's
+  CELL (by XCLC), and a cell query includes it, marked "by position".
+- `--reference <Data>` also indexes the five Bethesda masters and the Creation Club plugins `Skyrim.ccc` lists,
+  as reference rows: they place the vanilla grid cells. Queries leave them out unless `--with-reference`.
+- `--type`: REFR by default; `placed` is REFR, ACHR, PGRE, PHZD, PMIS, PARW, PBAR, PBEA, PCON, PFLA; any type
+  works. A cell is `Plugin.esm:XXXXXX`, an 8-digit FormID read by the vanilla order (00 Skyrim to 04
+  Dragonborn), or an EditorID. Text, `--json` and `--csv`; `--summary` gives one row per plugin copy.
+- The tables (`plugins`, `owners`, `records`, `cells`, `worlds`, `ref_pos`, `grid_cells`, and the
+  `records_named` / `cells_named` views) are plain SQLite with integer keys, so they load into another
+  database as they are. `skqe help corpus` lists their columns.
+
 ## `skqe staging`: where the mods are
 
 Finds the folder Vortex or Mod Organizer 2 keeps this game's mods in, and only reads. For Vortex it uses
@@ -1393,6 +1425,7 @@ workflow builds without it.
 - `src/inflate.*`: zlib for compressed records, altered from Mark Adler's puff
 - `src/strings.*`: localized strings, from loose files or BSAs
 - `src/db_build.*`: `skqe build-db`
+- `src/corpus.*`, `tools/corpus_cli.cpp`: `skqe corpus` (a mod collection's record headers, cell / form queries)
 - `src/snapshot.*`: standard names, stamps, the stats file and the output folder limit; `src/settings.*`: the settings file
 - `src/db_schema.*`: build-db's per-record-type tables, generated from the catalog
 - `src/db_util.h`: SQLite / queue helpers shared by the builders

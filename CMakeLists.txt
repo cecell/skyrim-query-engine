@@ -152,7 +152,8 @@ add_library(skqe STATIC
     src/plugin_skip.cpp
     src/master_cache.cpp
     src/bashed_patch.cpp
-    src/dbq.cpp)
+    src/dbq.cpp
+    src/corpus.cpp)
 target_include_directories(skqe PUBLIC src)
 
 # The data files (patterns.json, ut_reference.sql, search_filters.txt) built
@@ -188,7 +189,7 @@ target_compile_definitions(skqe PRIVATE SKQE_VERSION="${PROJECT_VERSION}")
 add_library(skqe_console STATIC src/console.cpp)
 target_include_directories(skqe_console PUBLIC src)
 
-add_executable(skqe_cli tools/skqe.cpp tools/dbq_cli.cpp)
+add_executable(skqe_cli tools/skqe.cpp tools/dbq_cli.cpp tools/corpus_cli.cpp)
 if(WIN32)
     target_sources(skqe_cli PRIVATE res/skqe.rc)  # the icon
 endif()

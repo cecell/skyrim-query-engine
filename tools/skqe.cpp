@@ -72,6 +72,9 @@ int DbUseCommand(int argc, wchar_t** argv);
 int DbBuildCommand(int argc, wchar_t** argv);
 int DbqCommand(int argc, wchar_t** argv);
 extern const char kHelpDbq[];
+// tools/corpus_cli.cpp
+int CorpusCommand(int argc, wchar_t** argv);
+extern const char kHelpCorpus[];
 
 namespace {
 
@@ -211,6 +214,8 @@ COMMANDS
                                   size limit, diagnostic mode, default build flags);
                                   --settings <file> on any command: another settings file
   skqe build-db [options]          a SQLite database of a whole load order
+  skqe corpus build|cell|who       index a mod collection (many copies, no load order) and
+                                  ask which mods touch a cell or a form
   skqe db add <module> --db x.db   add an optional module (navmesh, landscape...) later
   skqe db sync --db x.db           bring a database up to date in place (only what
                                   changed is read again; seconds instead of a rebuild)
@@ -1476,7 +1481,7 @@ int Help(const std::string& topic) {
                      : topic == "export" ? kHelpExport : topic == "diff" ? kHelpDiff : topic == "build-db" ? kHelpBuildDb
                      : topic == "db" ? kHelpDb : topic == "build-assets" ? kHelpBuildAssets
                      : topic == "assets" ? kHelpAssetsSync
-                     : topic == "dbq" ? kHelpDbq : kHelp;
+                     : topic == "dbq" ? kHelpDbq : topic == "corpus" ? kHelpCorpus : kHelp;
     _setmode(_fileno(stdout), _O_BINARY);
     fwrite(text, 1, strlen(text), stdout);
     return 0;
@@ -4006,6 +4011,7 @@ int wmain(int argc, wchar_t** argv) {
     if (arg1 == "db" && argc > 2 && Utf8(argv[2]) == "build") return DbBuildCommand(argc, argv);
     if (arg1 == "db") return DbCommand(argc, argv);
     if (arg1 == "dbq") return DbqCommand(argc, argv);
+    if (arg1 == "corpus") return CorpusCommand(argc, argv);
     if (arg1 == "build-assets") return BuildAssetsCommand(argc, argv);
     if (arg1 == "assets") return AssetsSyncCommand(argc, argv);
     if (arg1 == "staging") return StagingCommand(argc, argv);
