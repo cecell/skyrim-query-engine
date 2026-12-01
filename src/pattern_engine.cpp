@@ -1216,6 +1216,7 @@ std::optional<Value> ExecNode(const Pattern& p, Cursor& cur, Scope& scope) {
             size_t savedEnd = cur.end;
             cur.end = subEnd;
             std::optional<Value> r;
+            const size_t winStart = cur.pos, traced = scope.trace ? scope.trace->size() : 0;
             try {
                 r = Exec(*p.body, cur, scope);  // parent scope, no push
             } catch (...) {
@@ -1226,6 +1227,11 @@ std::optional<Value> ExecNode(const Pattern& p, Cursor& cur, Scope& scope) {
             if (scope.rec) {
                 const uint32_t site = RecSite(scope);  // after the body: events stay in ordinal order
                 if (cur.pos < subEnd) RecordPad(site, cur.data + cur.pos, subEnd - cur.pos, scope);
+            }
+            // A window holding one value (a path in a fixed-length slot): the value owns the whole window.
+            if (scope.trace && scope.trace->size() == traced + 1 && (*scope.trace)[traced].offset == winStart &&
+                (*scope.trace)[traced].pattern == p.body.get()) {
+                (*scope.trace)[traced].slot = subEnd - winStart;
             }
             cur.end = savedEnd;
             cur.pos = subEnd;  // always skip the whole window

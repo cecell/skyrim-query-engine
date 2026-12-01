@@ -89,6 +89,7 @@ struct TraceLeaf {
     const Pattern* pattern = nullptr;  // null for a list's count prefix ("#count")
     Value value;
     bool bound = false;  // kept under a name later nodes can read: changing it can change their layout
+    size_t slot = 0;     // a value that is the whole body of a fixed-length window: the window's length (else 0)
 };
 
 // DecodeSubrecord, also reporting every value's byte range. The same code does

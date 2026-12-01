@@ -3912,9 +3912,19 @@ struct Editor::Impl {
             Changed(formText, "unchanged", fieldText, JsonOf(leaf->value), JsonOf(leaf->value));
             return true;
         }
+        // A value that fills a fixed-length window (STAT MNAM: four paths of 260 bytes) keeps the window: the text,
+        // then zeros to its end.
+        const bool inSlot = leaf->slot && leaf->slot >= leaf->size && !LeafHasFixedSize(*leaf->pattern);
+        if (inSlot) {
+            if (encoded.size() > leaf->slot) {
+                return Fail("bad_value", fieldText + " takes at most " + std::to_string(leaf->slot) + " bytes; the value gives " +
+                                             std::to_string(encoded.size()));
+            }
+            encoded.resize(leaf->slot, 0);
+        }
         std::string beforeJson = JsonOf(leaf->value);
         std::string leafPath = leaf->path;
-        size_t leafOffset = leaf->offset, leafSize = leaf->size;
+        size_t leafOffset = leaf->offset, leafSize = inSlot ? leaf->slot : leaf->size;
 
         Bytes newSub;
         const SubView oldSub = b.subs[target];

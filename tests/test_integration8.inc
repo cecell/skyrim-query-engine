@@ -1086,7 +1086,29 @@ void TestRawKeepsFixedSize() {
     CHECK(BytesOf(f.Out(), 0x01000800, "DATA").size() == 11);
 }
 
+// A path in a fixed-length slot (STAT MNAM: four windows of 260 bytes) is written into its slot, zeros to its end;
+// longer than the slot is refused.
+void TestTextInFixedWindow() {
+    auto slot = [](const std::string& s) {
+        Bytes b(260, 0);
+        std::copy(s.begin(), s.end(), b.begin());
+        return b;
+    };
+    const Bytes mnam = Join({slot("LOD\\A.nif"), slot("LOD\\B.nif"), slot(""), slot("")});
+    Fixture f(OneRecord("STAT", Join({Sub("EDID", Str("S")), Sub("MNAM", mnam)})));
+    OpResult r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"MNAM[0]","value":"LOD\\Longer\\Name.nif"})"));
+    CHECK(r.ok);
+    CHECK(BytesOf(f.Out(), 0x01000800, "MNAM") == Join({slot("LOD\\Longer\\Name.nif"), slot("LOD\\B.nif"), slot(""), slot("")}));
+    CHECK(f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"MNAM[1]","value":"x.nif"})")).ok);
+    CHECK(BytesOf(f.Out(), 0x01000800, "MNAM") == Join({slot("LOD\\Longer\\Name.nif"), slot("x.nif"), slot(""), slot("")}));
+    const std::string tooLong(260, 'a');
+    r = f.ed->Apply(Op((R"({"op":"set","form":"Test.esp:000800","field":"MNAM[2]","value":")" + tooLong + R"("})").c_str()));
+    CHECK(!r.ok && r.code == "bad_value" && r.message.find("at most 260") != std::string::npos);
+    CHECK(BytesOf(f.Out(), 0x01000800, "MNAM").size() == 1040);
+}
+
 void RunUtf8TextTests() {
+    TestTextInFixedWindow();
     TestCountedStrings();
     TestRawKeepsFixedSize();
     TestUtf8Vmad();
