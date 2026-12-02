@@ -260,8 +260,9 @@ struct LeafFacts {
 };
 LeafFacts FactsOfLeaf(const Pattern& leaf);
 // Every leaf a pattern can give, with the path a trace would give it ("[n]" for any item of a list), every union
-// arm's (the first one for a path two arms share). In pattern order.
-void StaticLeaves(const Pattern& pattern, std::vector<std::pair<std::string, const Pattern*>>* out);
+// arm's (one per path and value type: arms that hold different kinds of value at one path list each). In pattern
+// order. With rt, a union on the record type ($@RT) gives only that type's own arm (or its default).
+void StaticLeaves(const Pattern& pattern, std::vector<std::pair<std::string, const Pattern*>>* out, const std::string& rt = "");
 
 // The counts a subrecord keeps for its own lists: the leaves whose value says how many elements a repeat of the same
 // pattern reads ("n":"$var"; `names` the leaf's id), and whether a repeat carries a count prefix of its own. A subrecord

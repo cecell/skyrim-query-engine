@@ -2717,7 +2717,7 @@ LeafFacts FactsOfLeaf(const Pattern& p) {
 namespace {
 
 // false: the pattern is a skip (an enclosing seq drops it, as Exec does).
-bool StaticWalk(const Pattern& p, std::vector<std::pair<std::string, const Pattern*>>* out) {
+bool StaticWalk(const Pattern& p, std::vector<std::pair<std::string, const Pattern*>>* out, const std::string& rt) {
     auto prefix = [](std::vector<std::pair<std::string, const Pattern*>>* v, size_t from, const std::string& seg) {
         for (size_t i = from; i < v->size(); ++i) {
             std::string& path = (*v)[i].first;
@@ -2739,11 +2739,11 @@ bool StaticWalk(const Pattern& p, std::vector<std::pair<std::string, const Patte
         case PType::Skip: return false;
         case PType::Opt:
         case PType::Window:
-            if (!p.body || !StaticWalk(*p.body, out)) return p.type == PType::Window;
+            if (!p.body || !StaticWalk(*p.body, out, rt)) return p.type == PType::Window;
             return true;
         case PType::Repeat: {
             size_t mark = out->size();
-            if (p.body) StaticWalk(*p.body, out);
+            if (p.body) StaticWalk(*p.body, out, rt);
             prefix(out, mark, "[n]");
             return true;
         }
@@ -2752,11 +2752,23 @@ bool StaticWalk(const Pattern& p, std::vector<std::pair<std::string, const Patte
             bool any = false;
             auto add = [&](const Pattern& c) {
                 std::vector<std::pair<std::string, const Pattern*>> arm;
-                if (!StaticWalk(c, &arm)) return;
+                if (!StaticWalk(c, &arm, rt)) return;
                 any = true;
+                // One entry per path and type: arms that hold another kind of value at the same path list it too.
                 for (auto& l : arm)
-                    if (std::none_of(all.begin(), all.end(), [&](const auto& x) { return x.first == l.first; })) all.push_back(l);
+                    if (std::none_of(all.begin(), all.end(), [&](const auto& x) {
+                            return x.first == l.first && LeafTypeName(*x.second) == LeafTypeName(*l.second);
+                        }))
+                        all.push_back(l);
             };
+            if (!rt.empty() && p.on == "$@RT") {
+                // Only the record type's own arm (or the default) can be taken.
+                const Pattern* own = ArmOfKey(p, rt);
+                if (!own) own = p.deflt.get();
+                if (own) add(*own);
+                out->insert(out->end(), all.begin(), all.end());
+                return any;
+            }
             for (const auto& c : p.cases) add(*c.second);
             for (const auto& r : p.ranges) add(*std::get<2>(r));
             if (p.deflt) add(*p.deflt);
@@ -2775,13 +2787,13 @@ bool StaticWalk(const Pattern& p, std::vector<std::pair<std::string, const Patte
             for (const auto& item : p.items) {
                 Part part;
                 if (Spliced(item)) {
-                    StaticWalk(*item.first, &part.leaves);
+                    StaticWalk(*item.first, &part.leaves, rt);
                     part.spliced = labeled = true;
                     next += item.first->items.size();
                     parts.push_back(std::move(part));
                     continue;
                 }
-                if (!StaticWalk(*item.first, &part.leaves)) continue;
+                if (!StaticWalk(*item.first, &part.leaves, rt)) continue;
                 if (item.second) labeled = true;
                 part.seg = item.second ? *item.second : "_" + std::to_string(next);
                 ++next;
@@ -2801,9 +2813,9 @@ bool StaticWalk(const Pattern& p, std::vector<std::pair<std::string, const Patte
 
 }  // namespace
 
-void StaticLeaves(const Pattern& pattern, std::vector<std::pair<std::string, const Pattern*>>* out) {
+void StaticLeaves(const Pattern& pattern, std::vector<std::pair<std::string, const Pattern*>>* out, const std::string& rt) {
     out->clear();
-    StaticWalk(pattern, out);
+    StaticWalk(pattern, out, rt);
 }
 
 namespace {

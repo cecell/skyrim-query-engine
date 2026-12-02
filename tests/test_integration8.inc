@@ -1107,7 +1107,33 @@ void TestTextInFixedWindow() {
     CHECK(BytesOf(f.Out(), 0x01000800, "MNAM").size() == 1040);
 }
 
+// describe --type lists the record type's own fields: a union on the record type gives only that type's arm, and arms
+// that hold another kind of value at one path are each listed.
+void TestDescribeTypeArms() {
+    auto leaves = [](const char* type, const char* field) {
+        Value out;
+        std::string text, err;
+        std::set<std::string> got;
+        if (!Editor::DescribeTypeField(*g_data.catalog, type, field, true, &out, &text, &err)) return got;
+        for (const Value& l : out.Find("leaves")->Items()) got.insert(l.Find("field")->AsString() + " " + l.Find("type")->AsString());
+        return got;
+    };
+    const auto scen = leaves("SCEN", "VMAD"), qust = leaves("QUST", "VMAD"), perk = leaves("PERK", "VMAD");
+    // SCEN: a phase fragment is [phase, uint32, bool, script, function]
+    CHECK(scen.count("VMAD[4][5][n][0] enum_uint8") && scen.count("VMAD[4][5][n][1] uint32") && scen.count("VMAD[4][5][n][2] bool") &&
+          scen.count("VMAD[4][5][n][3] str16") && scen.count("VMAD[4][5][n][4] str16"));
+    // QUST: [4][5] is the alias list, never SCEN's phases; a fragment is [stage, index, bool, script, function]
+    CHECK(!qust.count("VMAD[4][5][n][0] enum_uint8") && !qust.count("VMAD[4][5][n][4] str16"));
+    CHECK(qust.count("VMAD[4][1] uint16") && !qust.count("VMAD[4][1] flags") && qust.count("VMAD[4][3][n][0] uint32"));
+    // PERK: [4][3][n] is [index, bool, script, function]
+    CHECK(perk.count("VMAD[4][3][n][0] uint32") && perk.count("VMAD[4][3][n][1] bool") && !perk.count("VMAD[4][5][n][0] enum_uint8"));
+    // a property value: every kind at its one path
+    CHECK(qust.count("VMAD[3][n][3][n][3] str16") && qust.count("VMAD[3][n][3][n][3] int32") && qust.count("VMAD[3][n][3][n][3] float32") &&
+          qust.count("VMAD[3][n][3][n][3] bool"));
+}
+
 void RunUtf8TextTests() {
+    TestDescribeTypeArms();
     TestTextInFixedWindow();
     TestCountedStrings();
     TestRawKeepsFixedSize();

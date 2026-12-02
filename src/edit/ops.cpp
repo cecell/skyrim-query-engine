@@ -11098,7 +11098,7 @@ bool Editor::DescribeTypeField(const PatternCatalog& catalog, const std::string&
     if (!inner.empty() && inner[0] == '.') inner = inner.substr(1);
     const std::string want = AnyIndex(inner);
     std::vector<std::pair<std::string, const Pattern*>> all;
-    StaticLeaves(*pat, &all);
+    StaticLeaves(*pat, &all, type);
     Value leaves = Value::List();
     std::string lines, names;
     Sig s;
