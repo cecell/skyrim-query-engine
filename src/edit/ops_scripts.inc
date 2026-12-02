@@ -578,6 +578,58 @@
             }
             return SaveVmad(x, name.c_str(), "VMAD fragment " + field, force);
         }
+        if (name == "vmad-set-object-format") {
+            // The byte order of every Object value (1: FormID first, 2: FormID last): the VMAD's own (its scripts'
+            // values and its alias entries' objects), or with alias, that alias entry's own (its scripts' values).
+            int64_t want;
+            const Value* fv = op.Find("format");
+            if (!fv || !fv->ToInt(&want) || (want != 1 && want != 2)) return Fail("bad_op", "format: 1 (FormID first) or 2 (FormID last)");
+            const uint16_t to = static_cast<uint16_t>(want);
+            auto convert = [&](std::vector<vmad::Script>& list, uint16_t from) {
+                for (auto& s : list)
+                    for (auto& p : s.props) {
+                        if (!p.hasValue || vmad::ElementType(p.type) != vmad::kObject) continue;
+                        for (Bytes& item : p.items) {
+                            uint32_t f;
+                            uint16_t al, un;
+                            if (!vmad::ObjectOf(item, from, &f, &al, &un)) {
+                                return Fail("bad_value", s.name + "." + p.name + ": an Object value that is not 8 bytes");
+                            }
+                            item = vmad::ObjectBytes(f, al, un, to);
+                        }
+                    }
+                return true;
+            };
+            if (const Value* a = op.Find("alias")) {
+                if (x.rt != "QUST") return Fail("bad_op", "alias: only a QUST's VMAD has alias entries");
+                vmad::Alias* hit;
+                if (!AliasEntry(x, *a, &hit)) return false;
+                if (hit->version < 2) return Fail("vmad_version", "alias entry version " + std::to_string(hit->version) + " holds no object format");
+                if (hit->format != 1 && hit->format != 2) return Fail("vmad_format", "alias entry object format " + std::to_string(hit->format) + ": only 1 and 2");
+                field = "alias " + JsonOf(*a) + " object format";
+                if (hit->format == to) {
+                    Changed(x.formText, "unchanged", "VMAD " + field);
+                    return true;
+                }
+                if (!convert(hit->scripts, hit->format)) return false;
+                hit->format = to;
+                return SaveVmad(x, "vmad-set-object-format", "VMAD " + field, force);
+            }
+            if (x.v.format != 1 && x.v.format != 2) return Fail("vmad_format", "VMAD object format " + std::to_string(x.v.format) + ": only 1 and 2");
+            if (x.v.format == to) {
+                Changed(x.formText, "unchanged", "VMAD object format");
+                return true;
+            }
+            if (!convert(x.v.scripts, x.v.format)) return false;
+            for (auto& al : x.v.frag.aliases) {
+                uint32_t f;
+                uint16_t ai, un;
+                if (!vmad::ObjectOf(al.object, x.v.format, &f, &ai, &un)) return Fail("bad_value", "an alias entry's object is not 8 bytes");
+                al.object = vmad::ObjectBytes(f, ai, un, to);
+            }
+            x.v.format = to;
+            return SaveVmad(x, "vmad-set-object-format", "VMAD object format", force);
+        }
         if (name == "vmad-set-fragment-file") {
             // The section's file name only: the entries keep the script names they hold.
             if (!x.v.frag.present) return Fail("not_found", x.formText + " VMAD has no fragment section");

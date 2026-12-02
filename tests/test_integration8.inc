@@ -1150,7 +1150,44 @@ void TestReadbackSameKind() {
     CHECK(r.ok && !r.warnings.empty());
 }
 
+// The three small gaps: a warning given once, add-record's list order for a subrecord a type holds at several
+// places, and vmad-set-object-format.
+void TestSmallGaps() {
+    // a warning is given once in a result, however many catalog rows say it
+    {
+        Fixture f(OneRecord("PERK", Join({Sub("EDID", Str("P")), Sub("PRKE", Bytes{2, 0, 0}), Sub("DATA", Bytes{0x1D, 3, 3}),
+                                         Sub("EPFT", Bytes{1}), Sub("EPFD", U32Bytes(0x3F800000)), Sub("PRKF", Bytes{})})));
+        OpResult r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"EPFT.type","value":5,"force":true})"));
+        std::set<std::string> uniq(r.warnings.begin(), r.warnings.end());
+        CHECK(uniq.size() == r.warnings.size());
+    }
+    // add-record: ANAM twice in a PACK goes in the order given
+    {
+        Fixture f(SamplePlugin());
+        OpResult r = f.ed->Apply(Op(R"({"op":"add-record","type":"PACK","edid":"PNew","subs":[{"sig":"ANAM","raw":"426F6F6C00"},{"sig":"CNAM","raw":"01"},{"sig":"ANAM","raw":"496E7400"}]})"));
+        CHECK(r.ok);
+        if (r.ok) CHECK(SigsOf(f.Out(), 0x01000803) == "EDID ANAM CNAM ANAM");
+    }
+    // vmad-set-object-format: every Object value and Object[] element takes the other byte order, both ways
+    {
+        const Bytes obj2 = {0, 0, 0xFF, 0xFF, 0x45, 0x23, 0x01, 0x00}, obj1 = {0x45, 0x23, 0x01, 0x00, 0xFF, 0xFF, 0, 0};
+        auto vm = [&](uint16_t fmt, const Bytes& o) {
+            return Join({VmadHead(1, 5, fmt), ScriptBytes("Scr", 0, 2, Join({PropBytes("O", 1, o), PropBytes("A", 11, Join({U32Bytes(1), o}))}))});
+        };
+        const Bytes in = OneRecord("ACTI", Join({Sub("EDID", Str("A")), Sub("VMAD", vm(2, obj2))}));
+        Fixture f(in);
+        OpResult r = f.ed->Apply(Op(R"({"op":"vmad-set-object-format","form":"Test.esp:000800","format":1})"));
+        CHECK(r.ok);
+        CHECK(BytesOf(f.Out(), 0x01000800, "VMAD") == vm(1, obj1));
+        CHECK(f.ed->Apply(Op(R"({"op":"vmad-set-object-format","form":"Test.esp:000800","format":2})")).ok);
+        CHECK(Same(f.Out(), in));
+        r = f.ed->Apply(Op(R"({"op":"vmad-set-object-format","form":"Test.esp:000800","format":3})"));
+        CHECK(!r.ok && r.code == "bad_op");
+    }
+}
+
 void RunUtf8TextTests() {
+    TestSmallGaps();
     TestReadbackSameKind();
     TestDescribeTypeArms();
     TestTextInFixedWindow();

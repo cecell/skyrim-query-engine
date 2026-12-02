@@ -611,7 +611,7 @@ const std::vector<std::string>& EditOpNames() {
         "add-navmesh", "trim-navi", "remove-navi", "move-record", "vmad-add-alias", "vmad-add-fragment",
         "vmad-add-property", "vmad-add-script", "vmad-array-add", "vmad-array-move", "vmad-array-remove",
         "vmad-array-set", "vmad-move-property", "vmad-move-script", "vmad-remove-alias",
-        "vmad-remove-fragment", "vmad-remove-property", "vmad-remove-script", "vmad-set-fragment-file",
+        "vmad-remove-fragment", "vmad-remove-property", "vmad-remove-script", "vmad-set-fragment-file", "vmad-set-object-format",
         "vmad-set-property", "vmad-set-script", "restore",
     };
     return names;
@@ -631,7 +631,10 @@ struct Editor::Impl {
         res.message = std::move(message);
         return false;
     }
-    void Warn(std::string w) { res.warnings.push_back(std::move(w)); }
+    // The same warning twice in one result says nothing more (several open catalog rows over one field): kept once.
+    void Warn(std::string w) {
+        if (std::find(res.warnings.begin(), res.warnings.end(), w) == res.warnings.end()) res.warnings.push_back(std::move(w));
+    }
 
     // The kinds the op's "confirm" list names (ConfirmKinds).
     std::set<std::string> confirmed_;
@@ -5622,7 +5625,14 @@ struct Editor::Impl {
             Bytes bytes;
             if (!NewSubBytes(t, sig, spec, newText, &bytes)) return false;
             size_t at = b.subs.size();
-            if (e.data_->order.Of(t) && !PlaceNew(t, b, sig, spec, &at)) return false;
+            const OpResult before = res;
+            if (e.data_->order.Of(t) && !PlaceNew(t, b, sig, spec, &at)) {
+                // A subrecord the type holds at several places (PACK ANAM): the list is the record's order, so it goes
+                // after the subs given before it, unless after / before says otherwise.
+                if (res.code != "ambiguous_position" || spec.Find("after") || spec.Find("before")) return false;
+                res = before;
+                at = b.subs.size();
+            }
             b.Insert(at, sig, std::move(bytes));
             if (std::find(placedSigs.begin(), placedSigs.end(), sig) == placedSigs.end()) placedSigs.push_back(sig);
             return true;
@@ -12444,6 +12454,10 @@ const char* OpHelp() {
       names that file unless "script" says otherwise. The section emptied by
       a remove stays unless "dropEmpty":true.
   {"op":"vmad-set-fragment-file","form":F,"file":"TIF__..."}
+  {"op":"vmad-set-object-format","form":F,"format":1}
+      The byte order of every Object value: 1 (FormID, alias, unused) or 2 (unused, alias, FormID). Rewrites the
+      VMAD's scripts' Object values (and Object[] elements) and its alias entries' objects; with "alias":ID, that
+      QUST alias entry's own format and its scripts' values. Every value keeps its FormID and alias.
       The fragment section's file name; the entries keep the script names
       they hold.
   {"op":"vmad-add-alias"|"vmad-remove-alias","form":QUST,"alias":id}
