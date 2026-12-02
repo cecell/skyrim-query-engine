@@ -153,7 +153,8 @@ add_library(skqe STATIC
     src/master_cache.cpp
     src/bashed_patch.cpp
     src/dbq.cpp
-    src/corpus.cpp)
+    src/corpus.cpp
+    src/dump_strings.cpp)
 target_include_directories(skqe PUBLIC src)
 
 # The data files (patterns.json, ut_reference.sql, search_filters.txt) built

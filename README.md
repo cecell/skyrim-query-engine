@@ -58,6 +58,7 @@ skqe export <plugin> [options]             chosen fields of chosen forms, as JSO
                                           several plugins, or every copy across a load order with the winner and
                                           what conflicts: `skqe help export`
 skqe diff   <copy> <copy>...               what differs between copies of a plugin, as JSON
+skqe dump-strings <plugin>.. [options]     the text of every localized field, as JSON by form and by distinct text
 skqe bash-tags <input> [--out tags.csv]    Wrye Bash tags of plugins as a BashTags.csv
 skqe invalid-refs [plugin..] [--json]      every reference to a form that doesn't exist, whole load order or
                                           some plugins (from a plugin database)
@@ -398,6 +399,34 @@ path; a name that the same input also lists by path as another file is refused a
 folders are never written (`--out` is refused in a game folder). `--tags-compat analyzer` uses the rules
 of the earlier analyzer (`data/bash_tags_analyzer.csv`) instead. `skqe bash-tags --help` has the details;
 `skqe --bash-tags ...` is the same command.
+
+## `skqe dump-strings`: the text of a plugin, to translate or normalize
+
+```
+skqe dump-strings <plugin> [<plugin>...] [--out-dir <folder>] [--similarity 0.95] [--language english]
+                  [--no-by-form] [--no-by-string] [--no-forms] [--no-similar] [--name <base>] [--threads N]
+```
+
+Writes the text of every localized field (names, descriptions, dialogue lines, messages, quest log entries...) of
+the plugins you name. The fields are `data/localized_fields.csv`: 83 `RECORD.SIGNATURE` paths on 53 record types,
+each with the string table it reads (`data/localized_fields.md` shows how the list was made and proves that every
+string of the 80 Bethesda plugins' tables is reached by one of them). A localized plugin's text is read from its
+`.STRINGS` / `.DLSTRINGS` / `.ILSTRINGS` tables (loose or in its archive); a plugin with the text written into it is
+read as it is. Two files go to `--out-dir` (default: next to the first plugin), named after the first plugin:
+
+- `<name>.strings_by_form.json`: `{"Skyrim.esm:0136C0": {"type": "INFO", "edid": "", "fields": {"INFO.NAM1[0]": "..."}}}`,
+  one entry per form that has a text, one key per field (`[N]` when the record has the field more than once);
+  empty texts are left out.
+- `<name>.strings.json`: each distinct text once, `{"1": {"text": "...", "forms": [{"form": "...", "field": "..."}],
+  "similar": [7, 40]}}`. Numbers run 1, 2, 3... in first-seen order (plugins in the order given, records in file order);
+  0 is never used. `similar` lists the other texts that are at least `--similarity` like it (1 - Levenshtein distance /
+  the longer length, in characters, capitals count; default 0.95). The search only compares texts whose lengths allow
+  the ratio and passes them through a cheap character-count filter first, on up to 16 threads: Skyrim.esm's 56,000
+  distinct texts take a fraction of a second.
+
+`--no-by-form` leaves out the first file, `--no-by-string` the second, `--no-forms` and `--no-similar` their parts of it.
+Leaving out both files is refused; with both parts left out the second file is the plain numbered list of texts.
+`skqe dump-strings --help` has the details.
 
 ## `skqe invalid-refs`: references to forms that don't exist
 
@@ -1434,6 +1463,7 @@ workflow builds without it.
 - `src/inflate.*`: zlib for compressed records, altered from Mark Adler's puff
 - `src/strings.*`: localized strings, from loose files or BSAs
 - `src/db_build.*`: `skqe build-db`
+- `src/dump_strings.*`: `skqe dump-strings`; `tools/lstring_audit.cpp`: checks the localized-field list against the string tables
 - `src/corpus.*`, `tools/corpus_cli.cpp`: `skqe corpus` (a mod collection's record headers, cell / form queries)
 - `src/snapshot.*`: standard names, stamps, the stats file and the output folder limit; `src/settings.*`: the settings file
 - `src/db_schema.*`: build-db's per-record-type tables, generated from the catalog

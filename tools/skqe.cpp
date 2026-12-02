@@ -60,6 +60,7 @@
 #include "../src/snapshot.h"
 #include "../src/export_request.h"
 #include "../src/data_files.h"
+#include "../src/dump_strings.h"
 #include "../src/plugin.h"
 #include "sqlite3.h"
 #include "../src/staging_find.h"
@@ -207,6 +208,9 @@ COMMANDS
                                   Only the plugins named are opened, never their masters.
   skqe diff   <copy> <copy>...     what differs between copies of a plugin (or
                                   --name X.esp --in <folder>: every copy of a name)
+  skqe dump-strings <plugin>..     the text of every localized field (names, descriptions,
+                                  dialogue) as JSON, by form and by distinct text, with the
+                                  texts that are 95% alike (skqe help dump-strings)
   skqe bash-tags <input> [options] Wrye Bash tags of plugins, as a BashTags.csv
   skqe invalid-refs [plugin..]     every reference to a form that doesn't exist, in the
                                   whole load order or some plugins (--json, --csv)
@@ -1462,6 +1466,7 @@ int Usage() {
             "  skqe export <plugin> [--form ID,..] [<plugin> [--form ID,..]].. [--type T,..] [--limit N [--random [--seed S]]] [--fields F,..] [--csv|--json] [--out file]\n"
             "  skqe export --request <file|-> [--data <folder>] [--type T,..] [--fields F,..] [--csv|--json] [--out file]\n"
             "  skqe export --load-order <plugins.txt> --data <folder> [--form ID,..] [--form-file <file|->] [--type T,..] [--fields F,..] [--csv|--json] [--out file]\n"
+            "  skqe dump-strings <plugin>.. [--out-dir <folder>] [--similarity 0.95] [--no-by-form] [--no-by-string] [--no-forms] [--no-similar] [--language L] [--threads N]\n"
             "  skqe diff <copy> <copy>.. | --name X.esp --in <folder>.. [--type T,..] [--form ID,..] [--fields F,..] [--summary] [--include-unknown] [--raw] [--out file]\n"
             "  skqe bash-tags <plugin | list.txt | a.esp;b.esp> [--data <Data>] [--load-order plugins.txt] [--out f.csv] [--tags-compat analyzer] [--all-plugins] [--threads N]\n"
             "  skqe invalid-refs [plugin..] [--plugin a;b] [--db <db>] [--json|--csv] [--summary] [--used-only] [--include-engine-ids] [--out file]\n"
@@ -1474,11 +1479,59 @@ int Usage() {
     return 2;
 }
 
+const char kHelpDumpStrings[] = R"HELP(skqe dump-strings <plugin> [<plugin>...] [options]
+
+The text of every localized field of one or more plugins (the fields listed in
+data/localized_fields.csv: names, descriptions, dialogue lines, ...), as two JSON
+files you can translate or normalize. A localized plugin's text is read from its
+.STRINGS / .DLSTRINGS / .ILSTRINGS tables (loose or in its .bsa); a plugin with the
+text written into it (not localized) is read as it is. Masters are never opened and
+nothing is written but the two files.
+
+  --out-dir <folder>    where to write (default: next to the first plugin).
+  --name <base>         the files' base name (default: the first plugin's name without
+                        its extension; "_and_N_more" is added when several are given).
+  --language <name>     the string tables of localized plugins (default english).
+  --similarity <r>      two texts are similar when 1 - distance / the longer length is at
+                        least r (Levenshtein distance in characters, capitals count);
+                        default 0.95.
+  --threads <n>         threads for the similarity search (default: one per core, at
+                        most 16).
+  --no-by-form          do not write <base>.strings_by_form.json.
+  --no-by-string        do not write <base>.strings.json at all.
+  --no-forms            in it: leave out each text's "forms".
+  --no-similar          in it: leave out each text's "similar" (this is the slow part).
+  --quiet               no summary.
+
+Giving --no-by-form and --no-by-string leaves nothing to write: skqe says so and writes
+nothing. With --no-forms and --no-similar the by-string file is the plain numbered list
+of texts (--no-by-string drops it).
+
+<base>.strings_by_form.json: one entry per form that has a text, in file order
+  {"Skyrim.esm:0136C0":{"type":"INFO","edid":"","fields":{"INFO.NAM1[0]":"Hello.","INFO.RNAM":"Greet"}}, ...}
+  A field path is RECORD.SIGNATURE; [N] follows it when the record has the field more than
+  once (N counts from 0). Texts that are empty are left out. When the same form comes from
+  several plugins, the later plugin's texts replace the earlier ones (the form key's owner
+  is the plugin that made the form).
+
+<base>.strings.json: each distinct text once, keyed by its number
+  {"1":{"text":"Hello.","forms":[{"form":"Skyrim.esm:0136C0","field":"INFO.NAM1[0]"}],"similar":[7,40]}, ...}
+  Numbers run 1, 2, 3, ... in the order the texts are first met (plugins in the order
+  given, records in file order, fields in record order); 0 is never used. "forms" is every
+  form and field the text is in (with "plugin" when several plugins are dumped). "similar"
+  is the numbers of the other texts that are at least --similarity like it.
+
+Examples
+  skqe dump-strings "D:\Game\Data\Skyrim.esm" --out-dir D:\strings
+  skqe dump-strings MyMod.esp --no-similar
+  skqe dump-strings Skyrim.esm Update.esm --similarity 0.9 --no-by-form
+)HELP";
+
 int Help(const std::string& topic) {
     const char* text = topic == "settings" ? kHelpSettings : topic == "info" ? kHelpInfo : topic == "fields" ? kHelpFields : topic == "staging" ? kHelpStaging : topic == "search" ? kHelpSearch
                      : topic == "bash-tags" || topic == "--bash-tags" ? kHelpBashTags
                      : topic == "invalid-refs" ? kHelpInvalidRefs
-                     : topic == "export" ? kHelpExport : topic == "diff" ? kHelpDiff : topic == "build-db" ? kHelpBuildDb
+                     : topic == "export" ? kHelpExport : topic == "diff" ? kHelpDiff : topic == "dump-strings" ? kHelpDumpStrings : topic == "build-db" ? kHelpBuildDb
                      : topic == "db" ? kHelpDb : topic == "build-assets" ? kHelpBuildAssets
                      : topic == "assets" ? kHelpAssetsSync
                      : topic == "dbq" ? kHelpDbq : topic == "corpus" ? kHelpCorpus : kHelp;
@@ -3286,6 +3339,65 @@ int ExportCommand(int argc, wchar_t** argv) {
     return status;
 }
 
+int DumpStringsCommand(int argc, wchar_t** argv) {
+    DumpStringsOptions opt;
+    std::wstring patternsPath;
+    std::string flagsUsed;
+    bool quiet = false;
+    auto note = [&](const char* f) { flagsUsed += (flagsUsed.empty() ? "" : " ") + std::string(f); };
+    for (int i = 2; i < argc; ++i) {
+        std::string a = Utf8(argv[i]);
+        if (a == "--out-dir" && i + 1 < argc) opt.outDir = argv[++i];
+        else if (a == "--name" && i + 1 < argc) opt.name = Utf8(argv[++i]);
+        else if (a == "--language" && i + 1 < argc) opt.language = Utf8(argv[++i]);
+        else if (a == "--similarity" && i + 1 < argc) {
+            char* end = nullptr;
+            const std::string v = Utf8(argv[++i]);
+            opt.similarity = strtod(v.c_str(), &end);
+            if (v.empty() || *end || !(opt.similarity > 0.0 && opt.similarity <= 1.0)) {
+                fprintf(stderr, "--similarity needs a number above 0 and at most 1, not %s\n", v.c_str());
+                return 2;
+            }
+        }
+        else if (a == "--threads" && i + 1 < argc) opt.threads = atoi(Utf8(argv[++i]).c_str());
+        else if (a == "--patterns" && i + 1 < argc) patternsPath = argv[++i];
+        else if (a == "--no-by-form") { opt.byForm = false; note("--no-by-form"); }
+        else if (a == "--no-by-string") { opt.byString = false; note("--no-by-string"); }
+        else if (a == "--no-forms") { opt.forms = false; note("--no-forms"); }
+        else if (a == "--no-similar") { opt.similar = false; note("--no-similar"); }
+        else if (a == "--quiet") quiet = true;
+        else if (a.rfind("--", 0) == 0) return Usage();
+        else opt.plugins.push_back(argv[i]);
+    }
+    if (opt.plugins.empty()) return Usage();
+    std::string refusal, tell;
+    if (!CheckDumpStringsFlags(opt, flagsUsed, &refusal, &tell)) {
+        fprintf(stderr, "skqe dump-strings: %s\n", refusal.c_str());
+        return 2;
+    }
+    PatternCatalog cat;
+    if (!LoadCatalog(patternsPath, &cat)) return 2;
+    DumpStringsResult r = DumpStrings(opt, cat);
+    if (!r.error.empty()) {
+        fprintf(stderr, "skqe dump-strings: %s\n", r.error.c_str());
+        return 1;
+    }
+    for (const auto& n : r.notes) fprintf(stderr, "%s\n", n.c_str());
+    if (!tell.empty()) fprintf(stderr, "%s\n", tell.c_str());
+    if (!quiet) {
+        printf("%lld plugin(s): %lld texts in %lld forms, %lld distinct (read %.1f s", static_cast<long long>(r.plugins),
+               static_cast<long long>(r.fields), static_cast<long long>(r.forms), static_cast<long long>(r.distinct), r.readSeconds);
+        if (opt.byString && opt.similar)
+            printf(", similar %.1f s: %lld pairs", r.similarSeconds, static_cast<long long>(r.similarPairs));
+        printf(", write %.1f s)\n", r.writeSeconds);
+        for (const auto& w : r.written) {
+            std::error_code ec;
+            printf("wrote %s (%.1f MB)\n", Utf8(w).c_str(), static_cast<double>(std::filesystem::file_size(w, ec)) / 1e6);
+        }
+    }
+    return 0;
+}
+
 // skqe diff: what differs between copies of a plugin.
 int DiffCommand(int argc, wchar_t** argv) {
     std::vector<std::wstring> paths, roots;
@@ -4018,6 +4130,7 @@ int wmain(int argc, wchar_t** argv) {
     if (arg1 == "search") return SearchCommand(argc, argv);
     if (arg1 == "export") return ExportCommand(argc, argv);
     if (arg1 == "diff") return DiffCommand(argc, argv);
+    if (arg1 == "dump-strings") return DumpStringsCommand(argc, argv);
     if (argc < 3) return argc == 1 ? Help("") : Usage();
     std::string cmd = Utf8(argv[1]);
     std::wstring pluginPath = argv[2];

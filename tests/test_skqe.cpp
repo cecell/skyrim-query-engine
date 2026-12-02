@@ -7,12 +7,14 @@
 //   skqe_tests [patterns.json]   (default: patterns.json next to the exe)
 #include <windows.h>
 
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <random>
+#include <set>
 #include <sstream>
 #include <thread>
 #include <atomic>
@@ -1288,6 +1290,7 @@ void TestSyncMo2(const std::wstring& patterns) {
 #include "invalid_refs.h"
 #include "test_invalid_refs.inc"
 #include "test_corpus.inc"
+#include "test_dump_strings.inc"
 
 // skqe_tests --make-tiny <dir> [patterns.json]: a tiny, made-up but self-consistent
 // load order (two plugins, loose files and a BSA) and the two databases built from it,
@@ -2182,6 +2185,11 @@ int wmain(int argc, wchar_t** argv) {
         printf("%d passed, %d failed\n", g_passed, g_failed);
         return g_failed ? 1 : 0;
     }
+    if (const char* only = getenv("SKQE_TEST_ONLY"); only && std::string(only) == "dumpstrings") {
+        dumpstringstest::Run(patterns);
+        printf("%d passed, %d failed\n", g_passed, g_failed);
+        return g_failed ? 1 : 0;
+    }
     if (const char* only = getenv("SKQE_TEST_ONLY"); only && std::string(only) == "corpus") {
         corpustest::Run(patterns);
         printf("%d passed, %d failed\n", g_passed, g_failed);
@@ -2246,6 +2254,8 @@ int wmain(int argc, wchar_t** argv) {
     invalidrefs::Run(patterns);
     if (trace) fprintf(stderr, "test: %s\n", "corpustest::Run");
     corpustest::Run(patterns);
+    if (trace) fprintf(stderr, "test: %s\n", "dumpstringstest::Run");
+    dumpstringstest::Run(patterns);
     // db sync: every step equal to a fresh build, with the default extras, and with every module and extra.
     if (trace) fprintf(stderr, "test: %s\n", "synctest::RunSequence");
     synctest::RunSequence(patterns, {}, "default");
