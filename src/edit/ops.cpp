@@ -3989,6 +3989,15 @@ struct Editor::Impl {
             if (!sameBytes && !ReadsBackAs(l.value, inputRead, askedRead)) {
                 return Fail("readback", fieldText + ": wrote " + JsonOf(*asked) + " but it reads back as " + afterJson);
             }
+            // The bytes read back through another kind of value (a union that picks its arm from the bytes: a number
+            // whose bytes are printable read as text) are not the value that was written.
+            const bool rawIn = input.IsString() && input.AsString().rfind("raw:", 0) == 0;
+            if (!rawIn && l.pattern && leaf->pattern && LeafTypeName(*l.pattern) != LeafTypeName(*leaf->pattern)) {
+                const std::string why = fieldText + ": written as " + LeafTypeName(*leaf->pattern) + " " + JsonOf(*asked) +
+                                        ", but the bytes now read as " + LeafTypeName(*l.pattern) + " " + afterJson;
+                if (!force) return Fail("readback", why + "; use raw for exact bytes, or force");
+                Warn(why + " (force)");
+            }
         }
         if (!KeepsCountInField(rt, oldSubs, b, target, force)) return false;
         if (!KeepsCellPlace(path, oldSubs, b.subs, force, formText)) return false;

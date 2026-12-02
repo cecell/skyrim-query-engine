@@ -1132,7 +1132,26 @@ void TestDescribeTypeArms() {
           qust.count("VMAD[3][n][3][n][3] bool"));
 }
 
+// A value whose bytes read back through another arm of the union (PACK PNAM: four bytes are a number when they hold 0
+// or 1, else text) is refused: a number written that reads back as text is not what was asked.
+void TestReadbackSameKind() {
+    const Bytes in = OneRecord("PACK", Join({Sub("EDID", Str("P")), Sub("ANAM", Str("x")), Sub("PNAM", U32Bytes(1))}));
+    Fixture f(in);
+    OpResult r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"PNAM","value":1431655765})"));
+    CHECK(!r.ok && r.code == "readback" && r.message.find("zstring") != std::string::npos);
+    CHECK(Same(f.Out(), in));
+    // a value that stays a number is written
+    CHECK(f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"PNAM","value":0})")).ok);
+    CHECK(BytesOf(f.Out(), 0x01000800, "PNAM") == U32Bytes(0));
+    // exact bytes and force still write it
+    CHECK(f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"PNAM","value":"raw:55555555"})")).ok);
+    CHECK(f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"PNAM","value":"raw:00000000"})")).ok);
+    r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"PNAM","value":1431655765,"force":true})"));
+    CHECK(r.ok && !r.warnings.empty());
+}
+
 void RunUtf8TextTests() {
+    TestReadbackSameKind();
     TestDescribeTypeArms();
     TestTextInFixedWindow();
     TestCountedStrings();
