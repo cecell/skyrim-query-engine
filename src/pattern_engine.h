@@ -50,6 +50,9 @@ struct DecodeContext {
     bool display = false;
 };
 
+// The newest record form version (Skyrim SE). A record whose header says 0 is read with these layouts.
+constexpr int64_t kNewestFormVersion = 44;
+
 // Keeps a DecodeContext while a record's subrecords are walked in file order, so
 // every reader picks union arms the same way. Next() before decoding a subrecord
 // (its bytes known); an encoder, which knows the bytes only afterwards, calls
