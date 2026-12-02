@@ -454,6 +454,10 @@ void TestCrossVolumeMove() {
 // M1: a face copied from another NPC (00002001.nif names NPC 00002000's tint) is renumbered with the tint of the NPC it names; the
 // mesh is not required to name its own NPC's new tint, and the re-read still fails on any old tint of a moved NPC.
 void TestSharedFace() {
+    if (!skqe::nif::Built()) {  // the run patches FaceGen meshes
+        printf("  (TestSharedFace skipped: NIF support not built)\n");
+        return;
+    }
     auto temp = TestTemp() / L"skqeedit_eslify10_shared";
     std::error_code ec;
     std::filesystem::remove_all(temp, ec);

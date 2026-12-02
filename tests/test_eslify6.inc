@@ -77,6 +77,10 @@ std::map<std::string, std::string> TreeWithoutProjects(const std::filesystem::pa
 }
 
 void TestRunOutsideFiles() {
+    if (!skqe::nif::Built()) {  // the run patches FaceGen meshes
+        printf("  (TestRunOutsideFiles skipped: NIF support not built)\n");
+        return;
+    }
     auto temp = TestTemp() / L"skqeedit_eslify6_run";
     std::error_code ec;
     std::filesystem::remove_all(temp, ec);
@@ -183,6 +187,10 @@ void TestRunOutsideFiles() {
 
 // A run whose outside pass fails leaves the out folder as it was; --no-scripts lets the same run through.
 void TestRunOutsideFails() {
+    if (!skqe::nif::Built()) {  // the run patches FaceGen meshes
+        printf("  (TestRunOutsideFails skipped: NIF support not built)\n");
+        return;
+    }
     auto temp = TestTemp() / L"skqeedit_eslify6_fail";
     std::error_code ec;
     std::filesystem::remove_all(temp, ec);

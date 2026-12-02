@@ -38,6 +38,10 @@ void TestRunReports() {
 // A FaceGeom mesh that names no tint of its own plugin (a copied vanilla face) is renamed and written; the re-read only refuses a mesh that
 // still names an old tint of this plugin (a bug found by real runs).
 void TestFaceGenForeignTint() {
+    if (!skqe::nif::Built()) {  // the run patches FaceGen meshes
+        printf("  (TestFaceGenForeignTint skipped: NIF support not built)\n");
+        return;
+    }
     auto temp = TestTemp() / L"skqeedit_eslify8_facetint";
     std::error_code ec;
     std::filesystem::remove_all(temp, ec);
@@ -56,6 +60,10 @@ void TestFaceGenForeignTint() {
 
 // Every file operation works past MAX_PATH: an out folder nested so that a staged FaceGen path is over 300 characters.
 void TestLongPaths() {
+    if (!skqe::nif::Built()) {  // the run patches FaceGen meshes
+        printf("  (TestLongPaths skipped: NIF support not built)\n");
+        return;
+    }
     auto temp = TestTemp() / L"skqeedit_eslify8_long";
     std::error_code ec;
     std::filesystem::remove_all(temp, ec);

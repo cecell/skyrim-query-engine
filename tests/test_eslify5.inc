@@ -588,6 +588,10 @@ void TestFaceGeom() {
 }
 
 void TestFaceGenAndVoicePass() {
+    if (!skqe::nif::Built()) {  // the run patches FaceGen meshes
+        printf("  (TestFaceGenAndVoicePass skipped: NIF support not built)\n");
+        return;
+    }
     auto temp = TestTemp() / L"skqeedit_files_facegen";
     std::error_code ec;
     std::filesystem::remove_all(temp, ec);
