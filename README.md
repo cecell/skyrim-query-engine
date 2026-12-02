@@ -409,8 +409,8 @@ skqe dump-strings <plugin> [<plugin>...] [--out-dir <folder>] [--similarity 0.95
 
 Writes the text of every localized field (names, descriptions, dialogue lines, messages, quest log entries...) of
 the plugins you name. The fields are `data/localized_fields.csv`: 83 `RECORD.SIGNATURE` paths on 53 record types,
-each with the string table it reads (`data/localized_fields.md` shows how the list was made and proves that every
-string of the 80 Bethesda plugins' tables is reached by one of them). A localized plugin's text is read from its
+each with the string table it reads. Every string of the 80 Bethesda plugins' tables (all 9 languages) is reached
+by one of them, except a few orphans the Creation Kit left in the tables (`lstring_audit` checks this). A localized plugin's text is read from its
 `.STRINGS` / `.DLSTRINGS` / `.ILSTRINGS` tables (loose or in its archive); a plugin with the text written into it is
 read as it is. Two files go to `--out-dir` (default: next to the first plugin), named after the first plugin:
 
