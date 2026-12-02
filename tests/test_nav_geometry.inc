@@ -198,7 +198,13 @@ void TestNavDecodeShape() {
 }
 
 // A vanilla navmesh against the Bethesda masters' values (ground_truth.db, read only): Skyrim.esm NAVM 000E15.
-const wchar_t* const kBethDir = L"C:\\projects\\creation-kit\\plugins\\";
+// SKQE_BETH_PLUGINS: a folder holding the Bethesda masters (Skyrim.esm, Update.esm, ...); unset, these tests are skipped.
+std::wstring BethDirOf() {
+    const wchar_t* v = _wgetenv(L"SKQE_BETH_PLUGINS");
+    return v && *v ? std::wstring(v) + L"\\" : std::wstring();
+}
+const std::wstring kBethDirText = BethDirOf();
+const wchar_t* const kBethDir = kBethDirText.c_str();
 const char* const kGroundTruth = "file:C:/skqe/data/test_assets/ground_truth/ground_truth.db?mode=ro";
 
 std::string GtValue(sqlite3* db, const char* form, const char* path) {
