@@ -5,7 +5,7 @@
 
 The first upload creates the file on the page; later ones add a version of it, and the old version
 moves to Old files. The page's version number follows the file. The per-file note is the release's
-first line and the zip's SHA-256 (VirusTotal links are long and stay in the GitHub release notes).
+first line (shortened to fit 255 characters) and the zip's SHA-256 (VirusTotal links are long and stay in the GitHub release notes).
 The changelog comes from the
 release notes: the first line, then each section heading and bullet, with Markdown stripped, except
 the "Upgrading..." and "Verification" sections. The page's own text is never touched. Re-running is
@@ -28,6 +28,7 @@ import urllib.request
 from pathlib import Path
 
 V3 = "https://api.nexusmods.com/v3"
+NOTE_MAX = 255  # the longest file description Nexus takes (a longer one is refused with HTTP 422)
 V1 = "https://api.nexusmods.com/v1"
 GAME = "skyrimspecialedition"
 MOD = "198184"
@@ -115,6 +116,12 @@ def main() -> int:
     sha = hashlib.sha256(data).hexdigest()
     summary, changelog = parse_notes(a.notes.read_text(encoding="utf-8"))
     note = f"{summary} SHA-256 of this zip: {sha}."
+    if len(note) > NOTE_MAX:
+        # Nexus refuses a longer file description: shorten the summary at a word, keep the SHA-256 whole.
+        tail = f" SHA-256 of this zip: {sha}."
+        room = NOTE_MAX - len(tail) - 3
+        short = summary[:room].rsplit(" ", 1)[0].rstrip(" ,;:")
+        note = f"{short}...{tail}"
 
     mod_id = call("GET", f"{V3}/games/{GAME}/mods/{MOD}")["data"]["id"]
     groups = call("GET", f"{V3}/mods/{mod_id}/files")["data"]["mod_files"]
