@@ -8171,7 +8171,7 @@ struct Editor::Impl {
         }
         // An override: it stays as a deleted record. What the Creation Kit
         // writes: placed references keep EDID, VMAD, NAME; CELL, WRLD and DIAL
-        // keep their bodies; anything else is a header (doc 30).
+        // keep their bodies; anything else is a header.
         OwnedBody b;
         if (!LoadBody(node, &b)) return false;
         auto c = std::make_shared<Node>(node);

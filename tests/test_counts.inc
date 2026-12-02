@@ -581,13 +581,16 @@ void TestDryRunCounts() {
 
 // upgrade-le is judged by its result: a real Oldrim plugin goes through with its counts as the input had them.
 void TestUpgradeLeCounts() {
-    const std::filesystem::path src = L"D:\\SkyrimCorpus\\le_mods_form43\\plugins\\10026\\lokirs tomb.esp";
-    if (!std::filesystem::exists(src)) {
-        printf("  (the LE corpus plugin is not there: the upgrade-le count test is skipped)\n");
+    // SKQE_LE_PLUGIN: a real Oldrim (form 43) plugin, e.g. Lokir's Tomb; unset, the test is skipped.
+    const char* given = std::getenv("SKQE_LE_PLUGIN");
+    const std::filesystem::path src = given ? std::filesystem::path(given) : std::filesystem::path();
+    if (src.empty() || !std::filesystem::exists(src)) {
+        printf("  (SKQE_LE_PLUGIN is not set to an Oldrim plugin: the upgrade-le count test is skipped)\n");
         return;
     }
     Bytes in = ReadBytes(src);  // read into memory; the source is never written
-    Fixture f(in, "lokirs tomb.esp");
+    const std::string name = src.filename().string();
+    Fixture f(in, name.c_str());
     if (!f.doc) return;
     OpResult r = f.ed->Apply(Op(R"({"op":"upgrade-le"})"));
     if (!r.ok) printf("  upgrade-le: %s %s\n", r.code.c_str(), r.message.c_str());
