@@ -2,7 +2,7 @@ Draft for the next release (version number not set yet). Field types corrected a
 
 ## Upgrading
 
-**Rebuild your databases (schema 17, dml 9)** with build-db. Many decoded values change (see below), tables and columns were added, split or retyped, and `skqeedit rebuild` refuses a database built by another version, naming both versions. `db add` refuses an older database until it is rebuilt. Queries that name changed columns (listed below) need the new names.
+**Rebuild your databases (plugin schema 19, dml 10; asset schema 6)** with build-db and build-assets. The plugin database has a new layout (schema 19): `forms.id` is an integer key and every record type has its own table `t_<type>`, with child tables for repeating fields; the old table names stay as views, so most queries keep working. Many decoded values change (see below), tables and columns were added, split or retyped, and `skqeedit rebuild` refuses a database built by another version, naming both versions. `db add` refuses an older database until it is rebuilt. Queries that name changed columns (listed below) need the new names.
 
 ## New
 
@@ -11,6 +11,13 @@ Draft for the next release (version number not set yet). Field types corrected a
 - **New value types:** 4-byte booleans (MATO.DATA) and 64-bit numbers (TES4.DATA, a master's file size). A 64-bit number is written as decimal text, in the database as 20 digits with leading zeros, so it sorts and compares as a number: compare with `printf('%020d', n)`.
 - **Display form:** `skqe export --display` shows some values the way the Creation Kit shows them, scaled or inverted (fields of IMGS, LIGH, REVB, SMQN, RGDL, WEAP, WTHR, REFR.XPRM, WRLD.MHDT heights). Stored values are unchanged without it. In a database, `st_columns.disp_transform` says how a column's value is shown.
 - **Texture hashes by form version:** MODT and the other model texture lists are read the way their form version stores them, so older plugins no longer show a misread count.
+- **skqe corpus:** index a whole mod collection, where the same plugin name comes in many copies and there is no load order (one folder per mod, say by Nexus mod ID). `skqe corpus build --in <folder> --out corpus.db` indexes every record header of every copy in about two minutes for 50,000 plugins; `--full` writes every field of every record through build-db's own decoder. `skqe corpus cell <cell>` lists every mod that adds or edits records in a cell (`--type REFR`, `--type NAVM`, `--summary`), with persistent references placed in their cell by position; `skqe corpus who <form>` lists every copy of a form. `--reference <Data>` adds the Bethesda masters and Creation Club plugins for cell names and grids.
+- **skqe invalid-refs:** every reference to a form that doesn't exist, from a plugin database: the whole load order or the plugins you name (`--plugin`), as text, `--json` or `--csv`, with `--summary`.
+- **skqe db sync / db watch / assets sync:** bring a plugin or asset database up to date in place: only plugins and files that changed are read again (seconds instead of a rebuild). `db watch` watches Data and plugins.txt and syncs (or asks) after a change.
+- **skqe settings:** default build options (`build.data`, `build.load_order`, `build.threads`, `build.staging`, `build.mo2`, ...), an output folder for builds with a size limit (`output.dir`, `output.max_gb`: the oldest database sets go to the Recycle Bin), and a diagnostic mode that writes build stats. Builds without `--out` are named by date and time.
+- **build-db --early:** a first database with plugins, forms and names in seconds, replaced by the full build when it is done.
+- **skqe bash-tags:** Wrye Bash tags of plugins, as a BashTags.csv, from a comparison of each plugin with the masters it overrides.
+- **dbq:** world and city names: `"cells in Solitude"` lists every cell of the city's worldspace, `"how many REFR in the city of Whiterun"` counts within it, one row per record for "how many / which <records> have X in their <field>", and a question for a database that isn't loaded says which database it needs.
 
 ## Changed
 
@@ -21,6 +28,10 @@ Draft for the next release (version number not set yet). Field types corrected a
 - **COED in leveled lists, containers and NPCs:** the value after the owner is a Global's FormID when the owner is an NPC, else a faction rank. build-db adds a reference row for a Global (none for 0 or -1), and skqeedit rewrites it as a FormID when it renumbers, copies or changes masters.
 - **Text from another string table:** a field whose text is only in another of the plugin's string tables reads again.
 - **build-db:** no longer crashes when an inactive master has masters of its own.
+- **build-db speed:** a whole load order builds faster (mimalloc, fewer allocations, winners written with the forms, SQLite sorter threads).
+- **Catalog:** NAVM.ONAM is read as FormIDs only at 4 or 8 bytes; QUST.VMAD fragment version 0 reads the alias block when bytes remain; RACE.MTNM with a trailing NUL, SNDR.FNAM by its size and STAT.DNAM's extra bytes before form version 44 decode. A size a field's layout doesn't have is kept as raw bytes under the reserved name `unexpected_size`.
+- **build-db:** a TES4 header with an XXXX-sized ONAM (more than 65,535 bytes, as in large patches) is read right.
+- **Help and errors:** commands and their help texts agree again (options that were listed but not taken, and the other way round).
 
 ## skqeedit
 
