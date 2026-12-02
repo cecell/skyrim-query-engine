@@ -398,6 +398,7 @@ if(SKQE_EDIT)
         src/edit/field_model.cpp
         src/edit/vmad.cpp
         src/edit/seq.cpp
+        src/edit/strings_json.cpp
         src/edit/upgrade_le.cpp
         src/edit/nav_geometry.cpp
         src/edit/nav_finalize.cpp

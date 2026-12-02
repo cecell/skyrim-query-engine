@@ -1445,6 +1445,29 @@ the masters is refused (it cannot be renumbered for both in one pass). Without i
 the new tint only when its source named the old one. Every file operation of run, patch and the editor's save uses the `\\?\` long path
 form, so staged paths past 260 characters work.
 
+## String tables: `strings decompile` / `strings compile`
+
+`skqeedit strings decompile <input> --out <file.json> [--language english] [--overwrite]` writes the string tables of a
+plugin (.esm / .esp / .esl) or one table file (.STRINGS / .DLSTRINGS / .ILSTRINGS) as JSON. A plugin's tables are found as
+the game finds them: loose `Strings\<name>_<language>.<EXT>` beside the plugin, then `<name>.bsa`, then
+`Skyrim - Interface.bsa`; the first place that has a table wins, whole. The document is
+`{"plugin":"Name.esp" or null,"language":"english","tables":{"strings":{"<id>":"text",...},"dlstrings":{...},"ilstrings":{...}},"sources":{...},"notes":{...}}`:
+IDs are decimal strings in numeric order, text that is valid UTF-8 is a JSON string, anything else is `{"hex":"<bytes>"}`
+(so is text with a NUL, which `compile` then refuses). A table that is not found is absent; `sources` names where each
+came from (`file`, or `archive|member`); `notes` holds, per table, `damage` (entries pointing outside the file),
+`duplicates` (directory entries that repeat an ID) and `conflicts` (IDs whose entries differ; the first entry is written).
+A table file's language is taken from its name (`<base>_<language>.<EXT>`) unless `--language` is given; its `plugin` is
+null.
+
+`skqeedit strings compile <file.json> --out-dir <folder> [--name <base>] [--overwrite]` writes
+`<folder>\Strings\<base>_<language>.<EXT>` for each table present, through the same writer the localize ops use (directory
+sorted by ID, one copy of each text), so files written by that writer round-trip byte-identical; a file written by another
+tool reads back to the same texts but may differ in entry order or shared texts. `<base>` is `plugin` without its
+extension, or `--name`; a document with `plugin` null needs `--name`. Refused, with the reason and nothing written: not
+JSON, a table that is not an object, an ID that is not a decimal number, ID 0, an ID over 32 bits, an ID written twice,
+text that is neither a string nor `{"hex":..}`, bad hex, text with a NUL, and any existing file unless `--overwrite`.
+Never into the game's folder or a game Data folder. Library: `src/edit/strings_json.h`.
+
 ## Meshes: `nif inspect`
 
 `skqeedit nif inspect <mesh> [--what header,bounds,textures,strings,skin,extra,collision|all] [--data <Data>]`

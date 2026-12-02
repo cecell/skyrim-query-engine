@@ -1364,6 +1364,21 @@ uses it yet.
 The library is a Rust static library (`nif-ffi`) built from a pinned source checkout; a build without it
 still works and says "NIF support not built". See Building.
 
+### `skqeedit strings`: string tables as editable JSON
+
+```
+skqeedit strings decompile <plugin | table file> --out <file.json> [--language english] [--overwrite]
+skqeedit strings compile <file.json> --out-dir <folder> [--name <base>] [--overwrite]
+```
+
+`decompile` finds a localized plugin's `.STRINGS`, `.DLSTRINGS` and `.ILSTRINGS` the way the game does (loose
+`Strings\<name>_<language>.<EXT>` beside the plugin, then `<name>.bsa`, then `Skyrim - Interface.bsa`), or reads one
+table file, and writes a JSON file: `plugin`, `language`, `tables` (each table maps the decimal ID, in numeric order,
+to its text), `sources` and `notes` (damage, repeated IDs, IDs whose entries disagree). Text that is valid UTF-8 is a
+JSON string; any other bytes are `{"hex":"..."}`. `compile` writes `<folder>\Strings\<name>_<language>.<EXT>` for each
+table present, so tables written by skqe come back byte for byte. It refuses a non-numeric ID, ID 0 and text with a NUL,
+keeps existing files unless `--overwrite`, and never writes into a game Data folder.
+
 ## Releases
 
 A version tag runs `.github/workflows/release.yml`, which builds, tests, packages, hashes and scans on

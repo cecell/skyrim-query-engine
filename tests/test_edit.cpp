@@ -53,6 +53,7 @@
 #include "db_build.h"
 #include "edit/roundtrip.h"
 #include "edit/seq.h"
+#include "edit/strings_json.h"
 #include "edit/vmad.h"
 #include "edit/rebuild.h"
 #include "asset_readers.h"
@@ -7155,6 +7156,7 @@ void TestSyncThenRebuild(const std::wstring& patterns) {
 #include "test_nav_nvpp.inc"
 #include "test_nav_doormarker.inc"
 #include "test_nif.inc"
+#include "test_strings_cli.inc"
 #include "test_eslify5.inc"
 #include "test_eslify6.inc"
 #include "test_eslify8.inc"
@@ -7977,6 +7979,7 @@ int wmain(int argc, wchar_t** argv) {
     TestCompressedEdit();
     TestLocalized();
     TestStringFiles();
+    TestStringsCli();
     TestLocalizedEdit();
     TestLocalizedDamage();
     TestCopyIntoLocalized();

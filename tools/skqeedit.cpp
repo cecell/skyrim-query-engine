@@ -36,6 +36,7 @@
 #include "edit/rebuild.h"
 #include "edit/roundtrip.h"
 #include "edit/seq.h"
+#include "edit/strings_json.h"
 #include "edit_menu.h"
 #include "nif/nif_lib.h"
 #include "nif/nif_source.h"
@@ -2471,6 +2472,16 @@ was not asked to change as it was.
       no header) of its own new quests with Start Game Enabled (DNAM bit 0x1), not deleted, in the order the plugin
       holds them; overrides of a master's quests are never listed; no such quest: a 0-byte file. --out-dir writes
       <folder>\seq\<plugin without extension>.seq (Ambriel.esp -> seq\Ambriel.seq). Never into a game Data folder; an existing file is kept unless --overwrite.
+  skqeedit strings decompile <plugin | table file> --out <file.json> [--language english] [--overwrite]
+  skqeedit strings compile <file.json> --out-dir <folder> [--name <base>] [--overwrite]
+      Localized string tables as an editable file and back. decompile finds a plugin's .STRINGS / .DLSTRINGS /
+      .ILSTRINGS the way the game does (loose Strings\<name>_<language>.<EXT> beside the plugin, then <name>.bsa,
+      then "Skyrim - Interface.bsa"), or reads one table file, and writes JSON: "plugin", "language", "tables"
+      (strings / dlstrings / ilstrings, each the decimal ID in numeric order and its text), "sources" and "notes"
+      (damage, repeated IDs, IDs whose entries disagree). Text that is valid UTF-8 is a JSON string; any other
+      bytes are {"hex":"..."}, so compile gives the same bytes back. compile writes <folder>\Strings\<name>_<language>.<EXT>
+      for each table present (name from "plugin" without its extension, or --name). It refuses a non-numeric ID,
+      ID 0, text with a NUL, and an existing file unless --overwrite; never into a game Data folder.
   skqeedit apply <plugin> --ops ops.json [--data <folder>] [--load-order <plugins.txt>] (--out <file> | --dry-run) [--overwrite]
       Run a list of ops. The first failure stops it and nothing is saved.
   skqeedit log [--last N] [--since T] [--until T] [--op NAME] [--op-id ID] [--batch ID] [--plugin P] [--form F] [--edid E]
@@ -2969,6 +2980,7 @@ void FlushDeferredJournal(std::vector<skqe::edit::JournalGroup>* groups, const f
 #include "skqeedit_eslify_scan.inc"
 #include "skqeedit_eslify_patch.inc"
 #include "skqeedit_nif.inc"
+#include "skqeedit_strings.inc"
 
 }  // namespace
 
@@ -3060,6 +3072,7 @@ int wmain(int argc, wchar_t** argv) {
     if (cmd == L"generate-seq") return CmdGenerateSeq(args);
     if (cmd == L"placement-proof") return CmdPlacementProof(args);
     if (cmd == L"nif") return CmdNif(args);
+    if (cmd == L"strings") return CmdStrings(args);
     if (cmd == L"ops") {
         puts(OpHelp());
         return 0;
