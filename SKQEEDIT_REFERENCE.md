@@ -37,7 +37,7 @@ skqeedit ops                                                       every op with
 |---|---|---|
 | `set` | `form` or `type`, `field`, `value` or `raw` | one value (`DATA.damage`), several (`"value":{...}`), or a whole subrecord's bytes; `type` in place of `form`: every record of that type (an unknown type such as `npc_` is `bad_type`; none in the plugin is a warning) |
 | `add-sub` | `form`, `sig`, `value` or `raw` | a new subrecord, placed where the Creation Kit writes it |
-| `remove-sub` | `form`, `sig` | a subrecord (`occurrence` for one of several); list counts follow |
+| `remove-sub` | `form`, `sig` | a subrecord (`occurrence` for one of several); list counts follow; its followers go with it (section "Enumerations and record shapes the game breaks on") |
 | `move-sub` | `form`, `sig`, `occurrence`, `to` | reorder subrecords of one signature |
 | `add-item` / `remove-item` | `form`, `sig`, `item` | a FormID list's item (KWDA, CNTO, LVLO, ...); counts follow |
 | `add-record` | `type` | a new record (`edid`, `subs`, `parent` for cell children) |
@@ -139,6 +139,41 @@ references are exempt.
   for temporary and persistent references alike: no cell there, or one without LAND
   (here or in any master). A world whose PNAM has Use Land Data (the city worlds) shows its parent's land: the
   parent world's cell at the same grid counts. Asked after `cell_crossing`.
+
+## Enumerations and record shapes the game breaks on
+
+**Enumerations.** `set`, and `add-sub` with a value, take an enumeration's listed values only. A number outside the list
+is refused (`bad_value`, the allowed values named); `force` writes it with a warning. Asking for the value the field
+already holds stays `unchanged`. Where the game takes a range the catalog does not list, the range decides: MGEF DATA
+`archetype` 0 to 46, WEAP DNAM `animation_type` 0 to 9, WEAP and PROJ `VNAM` 0 to 4 (the game indexes with these without
+a check, or resets them). Two enumerations are incomplete in the catalog and only warn: a scroll's SPIT `cast_type`
+(Bethesda's scrolls hold 3) and AVIF `CNAM` (text in 90 of 152 records). Everything else, among them HDPT `NAM0`
+(0 to 2), SCEN `ANAM` type (0 to 2), LAND ATXT / BTXT `quadrant` (0 to 3) and BPTD `part_type` (0 to 5), refuses.
+
+**Shapes read by position.** The game reads some subrecords by what stands next to them, not by their signature.
+`check` reports a record that breaks one (the `R-` rules, in `validation_rules.csv`), and `set`, `add-sub` and
+`remove-sub` refuse a change that makes a record break one it did not break before; `force` writes it with a warning.
+A refusal is `linked_subrecord` for a leader and its follower and `bad_value` for a value. A leader added alone, with
+its follower to come, is a warning, not a refusal.
+
+| rule | severity | shape | the ops |
+|---|---|---|---|
+| `R-REFR-001` | error | XRGD is 1 to 255 bones of 28 bytes | `add-sub XRGD` with no value adds one zeroed bone; a size that breaks it is refused; the last bone gone (`set` raw to nothing) removes the subrecord |
+| `R-QUST-001` | error | ALRT after ALFA, ALFD after ALFE, ALEA after ALEQ, ALCA / ALCL after ALCO, ALNT after ALNA, in the alias | removing the leader takes its followers; the follower with no leader is refused |
+| `R-REFR-002` | warning | XCZC / XCZR followed by XCZA; XCZA after one | XCZA alone cannot be removed; XCZC / XCZR takes it along; XCZA with no leader is refused |
+| `R-REFR-003` | warning | XWCN followed by XWCU; XWCU after an XWCN (a reference) | removing XWCU removes XWCN; XWCN takes XWCU; XWCU with no XWCN is refused |
+| `R-REFR-004` | warning | XRMR bit 15 set when an LNAM follows, bit 14 when an INAM does | adding or removing LNAM / INAM sets or clears the bit; a set that leaves them out of step is refused |
+| `R-REFR-005` | error | XPPA after an XPRD, with a topic (PDTO) or TNAM after it | the last PDTO of a patrol cannot be removed (remove XPRD for the whole group); XPPA with no XPRD is refused |
+| `R-SHARED-001` | warning | a CTDA on a function with a text parameter is followed by its CIS1 / CIS2 | the CIS1 / CIS2 cannot be removed alone (the CTDA takes it along); a function change that leaves it out is refused |
+| `R-CELL-001` | error | MHDT only on an exterior cell | refused on a cell whose DATA has bit 0x01 |
+| `R-WTHR-001` | error | at most four WTHR DALC | a fifth is refused |
+| `R-PERK-001` | error | a PERK entry's PRKC below the tab count (third byte) of its DATA | a set of either is checked against the other |
+| `R-PACK-001` | error | a procedure's PKC2 names one of the first PKCU data inputs (255: none) | a set of PKC2, or of PKCU by raw bytes, is checked against the other |
+
+The text-parameter functions are the ones in `src/edit/ctda_param_types.inc` (425, 447, 629, 630, 675 and the others
+there), except 53 and 79: Bethesda's plugins hold 79 in 31 conditions with no CIS2. The values and sizes in these rules are
+behaviours of the game's loader as measured, not the Creation Kit's own checks, so a plugin the Creation Kit saved may
+still break one (`check` says which).
 
 ## Conditions: `set` of `CTDA[n].type_flags` and `CTDA[n].run_on`
 

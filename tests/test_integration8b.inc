@@ -305,7 +305,10 @@ void TestReview311cLows() {
     Fixture k(OneRecord("QUST", q));
     r = k.ed->Apply(Op(R"({"op":"add-sub","form":"Test.esp:000800","sig":"ALST","raw":"01000000"})"));
     CHECK(r.ok && HasWarning(r, "ALST opens an item that ends with ALED"));
-    Fixture m(OneRecord("QUST", q));
+    // (an ALRT belongs to the alias's ALFA fill type: with none the add is refused, see test_crash_rules.inc)
+    Bytes q2 = Join({Sub("EDID", Str("Q")), Sub("DNAM", Bytes(12, 0)), sub4("ANAM", 1), sub4("ALST", 0), Sub("ALID", Str("R")), sub4("FNAM", 0),
+                     sub4("ALFA", 0), Sub("ALED", Bytes{})});
+    Fixture m(OneRecord("QUST", q2));
     r = m.ed->Apply(Op(R"({"op":"add-sub","form":"Test.esp:000800","sig":"ALRT","raw":"8D320100"})"));
     CHECK(r.ok && !HasWarning(r, "ends with ALED"));
 }

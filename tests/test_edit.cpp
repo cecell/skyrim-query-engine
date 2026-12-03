@@ -3837,8 +3837,13 @@ void TestEnumNames() {
     CHECK(!r.ok && r.code == "bad_value");
     CHECK(r.message.find("Grandmaster") != std::string::npos && r.message.find("Journeyman") != std::string::npos);
     CHECK(r.message.find("expected an integer") == std::string::npos);
-    // Numbers still work, named or not.
-    CHECK(f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"QUAL","value":7})")).ok);
+    // Numbers still work, named ones only: another number is refused (bad_value, the values named), and force writes it.
+    CHECK(f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"QUAL","value":2})")).ok);
+    CHECK(BytesOf(f.Out(), id, "QUAL") == U32Bytes(2));
+    r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"QUAL","value":7})"));
+    CHECK(!r.ok && r.code == "bad_value" && r.message.find("Journeyman") != std::string::npos);
+    CHECK(BytesOf(f.Out(), id, "QUAL") == U32Bytes(2));
+    CHECK(f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"QUAL","value":7,"force":true})")).ok);
     CHECK(BytesOf(f.Out(), id, "QUAL") == U32Bytes(7));
     Bytes glob = OneRecord("GLOB", Join({Sub("EDID", Str("G")), Sub("FNAM", Bytes{'f'}), Sub("FLTV", U32Bytes(0))}));
     Fixture g(glob);
@@ -7215,6 +7220,7 @@ void TestSyncThenRebuild(const std::wstring& patterns) {
 #include "test_ckregen.inc"
 #include "test_ckregen_regen.inc"
 #include "test_counts.inc"
+#include "test_crash_rules.inc"
 
 // --- regenerate-locations -------------------------------------------------------------------------------------------
 
@@ -7936,6 +7942,13 @@ int wmain(int argc, wchar_t** argv) {
         printf("%d passed, %d failed\n", g_passed, g_failed);
         return g_failed ? 1 : 0;
     }
+    if (_wgetenv(L"SKQE_ONLY_CRASH")) {
+        // Just the crash-rule tests (a quick loop while working on them).
+        RunCrashRuleTests();
+        RemoveTestTemp();
+        printf("%d passed, %d failed\n", g_passed, g_failed);
+        return g_failed ? 1 : 0;
+    }
     if (_wgetenv(L"SKQE_ONLY_COUNTS")) {
         // Run just the count and condition tests (a quick loop while working on them).
         RunVmadCtdaTests();
@@ -8162,6 +8175,7 @@ int wmain(int argc, wchar_t** argv) {
     nif_tests::RunNifTests();
     RunCkRegenTests();
     RunCountTests();
+    RunCrashRuleTests();
     RunJournalTests();
     RemoveTestTemp();
     printf("%d passed, %d failed\n", g_passed, g_failed);
