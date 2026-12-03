@@ -375,6 +375,12 @@ inline void Run() {
     CHECK(a.countValue == 6);
     CHECK(a.resolved.find("6 of 10 ") != std::string::npos);
     CHECK(a.resolved.find("1 directly, 5 only through leveled lists") != std::string::npos);
+    CHECK(a.resolved.find(" have a weapon in their inventory") != std::string::npos);
+    {
+        // the item as the question spells it, with "an" before a vowel
+        Answer b = ask("how many female npcs from Mod.esp have an Axe in their inventory");
+        CHECK(b.resolved.find(" have an Axe in their inventory") != std::string::npos);
+    }
     CHECK(a.resolved.find("player level") == std::string::npos);  // no player level unless the question says so
     // many records: one row per record that qualifies (record, items, how, example), not every leveled-list path
     CHECK(a.unit == "records" && a.total == 6 && a.table.columns.size() == 4 && a.table.columns[2] == "how");

@@ -1375,6 +1375,12 @@ struct Engine::Impl {
     }
 
     // ------------------------------------------------------------ tokenize
+    // `lowered` (words of the lowered question) in the question's own spelling when it appears there, else as it is.
+    static std::string AsAsked(const std::string& question, const std::string& lowered) {
+        const size_t p = Lower(question).find(lowered);
+        return p == std::string::npos ? lowered : question.substr(p, lowered.size());
+    }
+
     std::vector<Tok> Tokenize(const std::string& question) {
         std::vector<Tok> toks;
         std::string q = question;
@@ -3864,11 +3870,14 @@ struct Engine::Impl {
             } else {
                 a->countValue = static_cast<int64_t>(a->table.rows.size());
                 a->resolved = "In the " + field + " of " + who + ": " + std::to_string(a->table.rows.size()) + " " +
-                              (filter.any ? "entries" : itemLabel + " entries") + (sumExpected > 0 ? levelText : "");
+                              (filter.any ? "entries" : AsAsked(question, itemLabel) + " entries") + (sumExpected > 0 ? levelText : "");
             }
         } else {
             a->countValue = qualify;
-            std::string what = filter.any ? "something" : "a " + itemLabel;
+            // The item as the question spelled it ("IronSword", not the lowered "ironsword"), with "a" or "an".
+            const std::string label = AsAsked(question, itemLabel);
+            const bool vowel = !label.empty() && std::strchr("aeiouAEIOU", label[0]) != nullptr;
+            std::string what = filter.any ? "something" : (vowel ? "an " : "a ") + label;
             a->resolved = std::to_string(qualify) + " of " + std::to_string(subjects.size()) + " " + headSubject + scopeText + " have " + what + (code == "CNTO" ? " in their " : " ") +
                           field + (level >= 0 ? levelText : std::string()) + ": " + std::to_string(direct) + " directly, " + std::to_string(viaOnly) + " only through leveled lists";
         }
