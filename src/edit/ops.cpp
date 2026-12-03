@@ -2978,6 +2978,73 @@ struct Editor::Impl {
         return true;
     }
 
+    // How many findings of each crash rule (crash_rules.h) a record holds.
+    static std::map<std::string, size_t> CrashCountsOf(const Node& rec, std::vector<CrashIssue>* all = nullptr) {
+        std::map<std::string, size_t> out;
+        Bytes scratch;
+        const uint8_t* body;
+        size_t size;
+        if (!Document::PlainBody(rec, &scratch, &body, &size)) return out;
+        ParsedBody pb = ParseBody(body, size);
+        if (pb.issue != BodyIssue::None && pb.issue != BodyIssue::TrailingBytes) return out;
+        for (CrashIssue& i : CrashIssues(SigText(rec.sig()), pb.subs)) {
+            ++out[i.rule];
+            if (all) all->push_back(std::move(i));
+        }
+        return out;
+    }
+
+    // Every record this op changed holds no crash-rule finding it did not hold before (crash_rules.h): refused (the op is
+    // undone) with the first new one, whatever op made it (add-record, add-condition, move-sub, ...); force passes it and
+    // the save accepts what force wrote. An add-sub of a group's leader may leave the group unfinished (CrashGuard judged
+    // it), and the save refuses it then. A copy, or a record whose FormID changed, keeps the findings its source had.
+    bool CheckCrashShapes(const NodePtr& before, const Value& op, bool force) {
+        const std::string opName = StrOr(op, "op", "");
+        if (!before || before.get() == &doc.root()) return true;
+        std::vector<const Node*> now, was;
+        EditedRecords(doc.root(), &now);
+        EditedRecords(*before, &was);
+        if (now.empty()) return true;
+        std::set<const Node*> wasSet(was.begin(), was.end());
+        NodesById oldById;
+        IndexById(*before, &oldById);
+        const bool carries = opName == "copy-as-new" || opName == "copy-as-override" || opName == "duplicate" || opName == "renumber" ||
+                             opName == "compact-light" || opName == "change-formid" || opName == "apply-map" || opName == "add-master" ||
+                             opName == "remove-master" || opName == "sort-masters" || opName == "clean-masters";
+        for (const Node* rec : now) {
+            if (wasSet.count(rec)) continue;
+            std::vector<CrashIssue> issues;
+            std::map<std::string, size_t> held = CrashCountsOf(*rec, &issues);
+            if (held.empty()) continue;
+            const uint32_t id = rec->formId();
+            if (carries) {
+                for (const auto& [rule, n] : held) e.crashAllowed_[id][rule] = std::max(e.crashAllowed_[id][rule], n);
+                continue;
+            }
+            std::map<std::string, size_t> base;
+            if (auto it = oldById.find(id); it != oldById.end())
+                for (const Node* o : it->second)
+                    if (o->sig() == rec->sig())
+                        for (const auto& [rule, n] : CrashCountsOf(*o)) base[rule] += n;
+            if (auto al = e.crashAllowed_.find(id); al != e.crashAllowed_.end())
+                for (const auto& [rule, n] : al->second) base[rule] += n;
+            std::map<std::string, size_t> seen;
+            for (const CrashIssue& i : issues) {
+                if (++seen[i.rule] <= base[i.rule]) continue;
+                const std::string text = FormKey(id) + " " + SigText(rec->sig()) + ": " + i.what + " (" + i.rule + ")";
+                if (force) {
+                    e.crashAllowed_[id][i.rule] = held[i.rule];
+                    if (opName != "set" && opName != "add-sub" && opName != "remove-sub") Warn(text + " (written: force)");
+                } else if (opName == "add-sub" && i.incomplete) {
+                    // judged by CrashGuard (the leader added alone); the save refuses the record until it is whole
+                } else {
+                    return Fail(i.code, "the " + opName + " would leave the record in a shape the game breaks on: " + text + "; force writes it anyway");
+                }
+            }
+        }
+        return true;
+    }
+
     bool CheckPlacedRefs(const NodePtr& before, const std::string& opName, bool force) {
         const Node* oldRoot = before.get();
         if (!oldRoot || oldRoot == &doc.root()) return true;
@@ -3837,7 +3904,7 @@ struct Editor::Impl {
             if (!LvloStaysSorted(rt, fp.sig, oldSubs, b.subs, force)) return false;
             // A list that changed its length: the count that holds it follows (not when the subrecord is a count itself).
             if (linkedList.empty() && !SyncCounts(rt, b, fp.sig)) return false;
-            if (!CrashGuard(rt, oldSubs, b.subs, force, formText, false)) return false;
+            if (!CrashGuard(rt, oldSubs, b.subs, force, formText, SIZE_MAX)) return false;
             PutRecord(path, WithBody(node, b));
             Changed(formText, "set", fieldText, before, after);
             return true;
@@ -4096,7 +4163,7 @@ struct Editor::Impl {
             }
         }
         if (!LvloStaysSorted(rt, fp.sig, oldSubs, b.subs, force)) return false;
-        if (!CrashGuard(rt, oldSubs, b.subs, force, formText, false)) return false;
+        if (!CrashGuard(rt, oldSubs, b.subs, force, formText, SIZE_MAX)) return false;
         PutRecord(path, WithBody(node, b));
         Changed(formText, "set", fieldText, beforeJson, afterJson);
         return true;
@@ -4257,7 +4324,7 @@ struct Editor::Impl {
         b.Insert(at, sig, std::move(bytes));
         if (!CheckNeighbours(rt, node, oldSubs, b, BoolOr(op, "force", false))) return false;
         if (!SyncCounts(rt, b, sig)) return false;
-        if (!CrashGuard(rt, oldSubs, b.subs, BoolOr(op, "force", false), formText, true)) return false;
+        if (!CrashGuard(rt, oldSubs, b.subs, BoolOr(op, "force", false), formText, at)) return false;
         if (!KeepsCellPlace(path, oldSubs, b.subs, BoolOr(op, "force", false), formText)) return false;
         if (rt == "WRLD" && SigIs(sig, "WNAM") && b.subs[at].size >= 4 && U32(b.subs[at].data) && !CheckWorldParent(stored, U32(b.subs[at].data))) {
             return false;
@@ -4481,7 +4548,7 @@ struct Editor::Impl {
         for (size_t k = gone.size(); k-- > 0;) b.subs.erase(b.subs.begin() + static_cast<std::ptrdiff_t>(gone[k]));
         for (const Sig& s : removedSigs)
             if (!SyncCounts(rt, b, s)) return false;
-        if (!CrashGuard(rt, oldSubs, b.subs, force, formText, false)) return false;
+        if (!CrashGuard(rt, oldSubs, b.subs, force, formText, SIZE_MAX)) return false;
         if (!KeepsCellPlace(path, oldSubs, b.subs, force, formText)) return false;
         PutRecord(path, WithBody(node, b));
         Changed(formText, "remove-sub", removed, before, "");
@@ -10842,6 +10909,7 @@ OpResult Editor::Apply(const Value& op) {
     SessionFacts factsBefore = facts_;
     const auto inheritedBefore = countsInherited_;
     const auto forcedBefore = countsForced_;
+    const auto crashAllowedBefore = crashAllowed_;
     Impl impl(*this);
     bool ok = false;
     try {
@@ -10851,6 +10919,7 @@ OpResult Editor::Apply(const Value& op) {
         ok = impl.Dispatch(op) &&
              (isRestore || (impl.CheckCycles(before, StrOr(op, "op", ""), BoolOr(op, "force", false)) &&
                             impl.CheckCounts(before, op, BoolOr(op, "force", false)) &&
+                            impl.CheckCrashShapes(before, op, BoolOr(op, "force", false)) &&
                             impl.CheckPlacedRefs(before, StrOr(op, "op", ""), BoolOr(op, "force", false)) &&
                             impl.CheckPersistenceRules(before, StrOr(op, "op", ""), BoolOr(op, "force", false))));
     } catch (const std::exception& ex) {
@@ -10863,6 +10932,7 @@ OpResult Editor::Apply(const Value& op) {
         facts_ = factsBefore;
         countsInherited_ = inheritedBefore;
         countsForced_ = forcedBefore;
+        crashAllowed_ = crashAllowedBefore;
         LoadHeaderFacts();
         impl.res.changes.clear();
         impl.res.ripples.clear();
@@ -11506,12 +11576,55 @@ std::vector<std::string> Editor::CountProblems() const {
     return out;
 }
 
+std::vector<std::string> Editor::CrashProblems() const {
+    std::vector<std::string> out;
+    if (doc_->rootPtr() == original_) return out;
+    if (restoreWhole_ && !otherOps_) return out;
+    std::vector<const Node*> now;
+    Impl::EditedRecords(doc_->root(), &now);
+    Impl::NodesById oldById;
+    bool indexed = false;
+    for (const Node* rec : now) {
+        std::vector<CrashIssue> issues;
+        std::map<std::string, size_t> held = Impl::CrashCountsOf(*rec, &issues);
+        if (held.empty()) continue;
+        if (!indexed) {
+            indexed = true;
+            Impl::IndexById(*original_, &oldById);
+        }
+        std::map<std::string, size_t> base;
+        if (auto it = oldById.find(rec->formId()); it != oldById.end())
+            for (const Node* o : it->second)
+                if (o->sig() == rec->sig())
+                    for (const auto& [rule, n] : Impl::CrashCountsOf(*o)) base[rule] += n;
+        if (auto al = crashAllowed_.find(rec->formId()); al != crashAllowed_.end())
+            for (const auto& [rule, n] : al->second) base[rule] += n;
+        std::map<std::string, size_t> seen;
+        for (const CrashIssue& i : issues) {
+            if (++seen[i.rule] <= base[i.rule]) continue;
+            char id[16];
+            snprintf(id, sizeof(id), "%08X", rec->formId());
+            out.push_back(doc_->name() + ":" + std::string(id).substr(2) + " " + SigText(rec->sig()) + ": " + i.what + " (" + i.rule + ")");
+        }
+    }
+    return out;
+}
+
 std::string Editor::CountRefusal() const {
     std::vector<std::string> bad = CountProblems();
-    if (bad.empty()) return "";
     std::string all;
     for (size_t i = 0; i < bad.size() && i < 5; ++i) all += (all.empty() ? "" : "; ") + bad[i];
-    return "refused: " + std::to_string(bad.size()) + " count(s) do not match their lists, nothing was written: " + all + (bad.size() > 5 ? "; ..." : "");
+    std::string text;
+    if (!bad.empty()) text = "refused: " + std::to_string(bad.size()) + " count(s) do not match their lists, nothing was written: " + all + (bad.size() > 5 ? "; ..." : "");
+    std::vector<std::string> shapes = CrashProblems();
+    if (!shapes.empty()) {
+        std::string list;
+        for (size_t i = 0; i < shapes.size() && i < 5; ++i) list += (list.empty() ? "" : "; ") + shapes[i];
+        text += std::string(text.empty() ? "" : " ") + "refused: " + std::to_string(shapes.size()) +
+                " record(s) are left in a shape the game breaks on (finish the group, or force the op that made it), nothing was written: " + list +
+                (shapes.size() > 5 ? "; ..." : "");
+    }
+    return text;
 }
 
 bool Editor::Save(const std::wstring& path, const SaveOptions& opt, std::string* error) {

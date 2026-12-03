@@ -233,6 +233,9 @@ public:
     // file's HEDR and INCC counts when the structure changed: empty when they hold, else what is wrong (a count the
     // input already had wrong is not listed). Save refuses on any.
     std::vector<std::string> CountProblems() const;
+    // The record shapes the game breaks on (crash_rules.h) that the session's edits left in a record, beyond what the record
+    // held when it came in and what force wrote: a group an add-sub left unfinished, for one. The save refuses them.
+    std::vector<std::string> CrashProblems() const;
     // The refusal Save gives for them ("" when none), for a dry run to say the same.
     std::string CountRefusal() const;
     // The record types read from masters for COED owners are kept for the run (every editor); a caller that
@@ -425,6 +428,9 @@ private:
     std::map<uint32_t, std::set<std::string>> countsInherited_;
     // What `force` wrote (by FormID): never handed on as inherited.
     std::map<uint32_t, std::set<std::string>> countsForced_;
+    // Crash-rule findings (crash_rules.h) a record may carry without the save refusing it, by FormID and rule id: what force
+    // wrote, and what a copy or a renumbered record brought from its source.
+    std::map<uint32_t, std::map<std::string, size_t>> crashAllowed_;
     NodePtr indexedRoot_;  // the tree index_ was made from
     LstringIndex index_;
     bool languagesScanned_ = false;

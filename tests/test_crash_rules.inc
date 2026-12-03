@@ -574,6 +574,228 @@ void TestCheckRules() {
     }
 }
 
+
+// ---- the paths review 1 found open -----------------------------------------------------------------------------------
+
+// add-record runs the same rules on the subrecords it is given.
+void TestAddRecordShapes() {
+    Bytes base = OneRecord("KYWD", Sub("EDID", Str("K")));
+    struct Case {
+        const char* json;
+        const char* rule;
+    };
+    const Case bad[] = {
+        {R"({"op":"add-record","type":"WTHR","edid":"W5","subs":[{"sig":"DALC","raw":"00000000000000000000000000000000000000000000000000000000000000000000000000000000"},{"sig":"DALC","raw":"00000000000000000000000000000000000000000000000000000000000000000000000000000000"},{"sig":"DALC","raw":"00000000000000000000000000000000000000000000000000000000000000000000000000000000"},{"sig":"DALC","raw":"00000000000000000000000000000000000000000000000000000000000000000000000000000000"},{"sig":"DALC","raw":"00000000000000000000000000000000000000000000000000000000000000000000000000000000"}]})", "R-WTHR-001"},
+        {R"({"op":"add-record","type":"SCEN","edid":"S7","subs":[{"sig":"ANAM","raw":"0700"}]})", "R-SCEN-001"},
+        {R"({"op":"add-record","type":"QUST","edid":"QA","subs":[{"sig":"ANAM","raw":"01000000"},{"sig":"ALST","raw":"00000000"},{"sig":"ALID","raw":"4100"},{"sig":"FNAM","raw":"00000000"},{"sig":"ALRT","raw":"01000000"},{"sig":"ALED","raw":""}]})", "R-QUST-001"},
+        {R"({"op":"add-record","type":"HDPT","edid":"H7","subs":[{"sig":"NAM0","raw":"07000000"},{"sig":"NAM1","raw":"6100"}]})", "R-HDPT-001"},
+    };
+    for (const Case& c : bad) {
+        Fixture f(base);
+        OpResult r = Run(f, c.json);
+        if (r.ok || r.message.find(c.rule) == std::string::npos) printf("  add-record %s: ok=%d %s %s\n", c.rule, r.ok ? 1 : 0, r.code.c_str(), r.message.c_str());
+        CHECK(!r.ok && r.message.find(c.rule) != std::string::npos);
+        CHECK(Same(f.Out(), base));
+    }
+    {  // force writes it, with a warning, and the save then accepts it
+        Fixture f(base);
+        std::string json = bad[1].json;
+        json.insert(json.size() - 1, ",\"force\":true");
+        OpResult r = Run(f, json);
+        CHECK(r.ok && HasWarning(r, "R-SCEN-001"));
+        CHECK(f.ed->CrashProblems().empty());
+    }
+    {  // a whole group is fine
+        Fixture f(base);
+        OpResult r = Run(f, R"({"op":"add-record","type":"QUST","edid":"QB","subs":[{"sig":"ANAM","raw":"01000000"},{"sig":"ALST","raw":"00000000"},{"sig":"ALID","raw":"4100"},{"sig":"FNAM","raw":"00000000"},{"sig":"ALFA","raw":"01000000"},{"sig":"ALRT","raw":"01000000"},{"sig":"ALED","raw":""}]})");
+        if (!r.ok) printf("  add-record whole alias: %s %s\n", r.code.c_str(), r.message.c_str());
+        CHECK(r.ok);
+    }
+}
+
+// Bytes are judged as values are: set raw: / raw and add-sub raw.
+void TestRawEnums() {
+    Bytes hd = OneRecord("HDPT", Join({Sub("EDID", Str("H")), Sub("NAM0", U32Bytes(0)), Sub("NAM1", Str("a.tri"))}));
+    Bytes sc = OneRecord("SCEN", Join({Sub("EDID", Str("S")), Sub("ANAM", Bytes{0, 0})}));
+    const std::vector<std::pair<Bytes, std::string>> cases = {
+        {hd, Op1("set", kForm, R"("field":"NAM0[0]","value":"raw:07000000")")},
+        {hd, Op1("set", kForm, R"("field":"NAM0","raw":"07000000")")},
+        {sc, Op1("set", kForm, R"("field":"ANAM[0]","raw":"0700")")},
+        {sc, Op1("add-sub", kForm, R"("sig":"ANAM","raw":"0700","after":"ANAM")")},
+    };
+    for (const auto& c : cases) {
+        Fixture f(c.first);
+        OpResult r = Run(f, c.second);
+        if (r.ok) printf("  raw accepted: %s\n", c.second.c_str());
+        CHECK(!r.ok && r.code == "bad_value" && Same(f.Out(), c.first));
+        std::string forced = c.second;
+        forced.insert(forced.size() - 1, ",\"force\":true");
+        Fixture g(c.first);
+        OpResult rf = Run(g, forced);
+        CHECK(rf.ok && HasWarning(rf, "(R-"));
+    }
+}
+
+void TestAddConditionText() {
+    Bytes in = OneRecord("INFO", Join({Sub("EDID", Str("I"))}));
+    const std::string raw = Hex(Ctda(629));
+    Fixture f(in);
+    OpResult r = Run(f, Op1("add-condition", kForm, "\"raw\":\"" + raw + "\""));
+    CHECK(!r.ok && Same(f.Out(), in));
+    Fixture g(in);
+    OpResult ok = Run(g, Op1("add-condition", kForm, "\"raw\":\"" + raw + "\",\"cis2\":\"Var\""));
+    if (!ok.ok) printf("  add-condition with text: %s %s\n", ok.code.c_str(), ok.message.c_str());
+    CHECK(ok.ok && SigsOf(g.Out(), 0x01000800) == "EDID CTDA CIS2");
+    Fixture h(in);
+    CHECK(Run(h, Op1("add-condition", kForm, "\"raw\":\"" + raw + "\",\"force\":true")).ok);
+}
+
+// A group left unfinished by an add-sub of its leader is not saved; one force wrote is.
+void TestSaveGate() {
+    Bytes bare = PlacedPlugin(Join({Sub("NAME", U32Bytes(0x20)), Sub("DATA", Bytes(24, 0))}));
+    SaveOptions so;
+    so.overwrite = true;
+    const std::filesystem::path out = TestTemp() / L"crash_gate.esp";
+    std::filesystem::remove(out);
+    std::string why;
+    {
+        Fixture f(bare);
+        OpResult r = Run(f, Op1("add-sub", kRefForm, R"("sig":"XCZC","raw":"01000000")"));
+        CHECK(r.ok && HasWarning(r, "saving is refused"));
+        CHECK(!f.ed->CrashProblems().empty());
+        CHECK(!f.ed->Save(out.wstring(), so, &why) && why.find("R-REFR-002") != std::string::npos && !std::filesystem::exists(out));
+        CHECK(!f.ed->CountRefusal().empty());
+        // the group finished: it saves
+        CHECK(Run(f, Op1("add-sub", kRefForm, R"("sig":"XCZA","raw":"03000000")")).ok);
+        CHECK(f.ed->CrashProblems().empty());
+        CHECK(f.ed->Save(out.wstring(), so, &why) && std::filesystem::exists(out));
+        std::filesystem::remove(out);
+    }
+    {  // a leader added with force is written, and saved
+        Fixture f(bare);
+        CHECK(Run(f, Op1("add-sub", kRefForm, R"("sig":"XWCN","raw":"00000000","force":true)")).ok);
+        CHECK(f.ed->CrashProblems().empty());
+        CHECK(f.ed->Save(out.wstring(), so, &why));
+        std::filesystem::remove(out);
+    }
+    {  // the patrol built step by step: XPRD, XPPA (the leader of the gap), PDTO
+        Fixture f(bare);
+        CHECK(Run(f, Op1("add-sub", kRefForm, R"("sig":"XPRD","raw":"000000000000000000000000")")).ok);
+        OpResult r = Run(f, Op1("add-sub", kRefForm, R"("sig":"XPPA","raw":"")"));
+        CHECK(r.ok && !f.ed->CrashProblems().empty());
+        CHECK(!f.ed->Save(out.wstring(), so, &why));
+        CHECK(Run(f, Op1("add-sub", kRefForm, R"("sig":"PDTO","raw":"0000000000000000")")).ok);
+        CHECK(f.ed->CrashProblems().empty());
+    }
+}
+
+// An add that splits a complete pair is refused: only the leader itself may be added bare.
+void TestAddSplitsPair() {
+    Bytes in = CellZoneRef(true);
+    Fixture f(in);
+    OpResult r = Run(f, Op1("add-sub", kRefForm, R"("sig":"XSCL","raw":"00000040","before":"XCZA")"));
+    CHECK(Refused(in, f.Out(), r, "linked_subrecord", "R-REFR-002"));
+    Bytes info = ConditionInfo(true);
+    Fixture g(info);
+    OpResult r2 = Run(g, Op1("add-sub", kForm, "\"sig\":\"CTDA\",\"raw\":\"" + Hex(Ctda(70)) + "\",\"before\":\"CIS2\""));
+    CHECK(Refused(info, g.Out(), r2, "linked_subrecord", "R-SHARED-001"));
+}
+
+void TestReviewShapes() {
+    // R-QUST-001: the alias type in force counts, not a leader seen earlier
+    CHECK(RuleCount(AliasQuest("ALFA", {"ALRT"}), "R-QUST-001") == 0);
+    {
+        Bytes alias = Join({Sub("ALST", U32Bytes(0)), Sub("ALID", Str("A")), Sub("FNAM", U32Bytes(0)), Sub("ALFA", U32Bytes(1)), Sub("ALUA", U32Bytes(1)), Sub("ALRT", U32Bytes(2))});
+        Bytes q = OneRecord("QUST", Join({Sub("EDID", Str("Q")), Sub("ANAM", U32Bytes(1)), alias, Sub("ALED", Bytes{})}));
+        CHECK(RuleCount(q, "R-QUST-001") == 1);
+        Fixture f(AliasQuest("ALFA", {"ALRT"}));
+        OpResult r = Run(f, Op1("add-sub", kForm, R"("sig":"ALUA","raw":"01000000","before":"ALRT")"));
+        CHECK(!r.ok && r.message.find("R-QUST-001") != std::string::npos);
+    }
+    // R-REFR-004: the order after the marker
+    {
+        Bytes x = U16Bytes(0x8001);
+        x.push_back(0);
+        x.push_back(0);
+        Bytes inOrder = PlacedPlugin(Join({Sub("NAME", U32Bytes(0x20)), Sub("XRMR", x), Sub("LNAM", U32Bytes(1)), Sub("XLRM", U32Bytes(2)), Sub("DATA", Bytes(24, 0))}));
+        Bytes late = PlacedPlugin(Join({Sub("NAME", U32Bytes(0x20)), Sub("XRMR", x), Sub("XLRM", U32Bytes(2)), Sub("LNAM", U32Bytes(1)), Sub("DATA", Bytes(24, 0))}));
+        CHECK(RuleCount(inOrder, "R-REFR-004") == 0);
+        CHECK(RuleCount(late, "R-REFR-004") == 1);
+        Bytes room = PlacedPlugin(Join({Sub("NAME", U32Bytes(0x20)), Sub("XRMR", Bytes{1, 0, 0, 0}), Sub("XLRM", U32Bytes(2)), Sub("DATA", Bytes(24, 0))}));
+        Fixture f(room);
+        OpResult r = Run(f, Op1("add-sub", kRefForm, R"("sig":"LNAM","raw":"01000000","after":"XLRM")"));
+        CHECK(!r.ok && r.message.find("R-REFR-004") != std::string::npos);
+    }
+    // R-PACK-001: an ID no input has; the name entries are not inputs
+    {
+        Bytes pkcu = Join({U32Bytes(2), U32Bytes(0), U32Bytes(0)});
+        auto pack = [&](uint8_t input) {
+            return OneRecord("PACK", Join({Sub("EDID", Str("K")), Sub("PKCU", pkcu), Sub("UNAM", Bytes{0}), Sub("UNAM", Bytes{2}), Sub("XNAM", Bytes{3}),
+                                           Sub("PKC2", Bytes{input}), Sub("UNAM", Bytes{9}), Sub("BNAM", Str("n"))}));
+        };
+        CHECK(RuleCount(pack(2), "R-PACK-001") == 0);
+        CHECK(RuleCount(pack(77), "R-PACK-001") == 1);
+        CHECK(RuleCount(pack(9), "R-PACK-001") == 1);
+        Fixture f(pack(2));
+        OpResult r = Run(f, Op1("set", kForm, R"("field":"PKC2[0]","value":77)"));
+        CHECK(!r.ok && r.message.find("R-PACK-001") != std::string::npos);
+    }
+    // R-CELL-001: MHDT with no DATA before it; R-PERK-001: a condition with no PRKC and no tabs
+    CHECK(RuleCount(OneRecord("CELL", Join({Sub("EDID", Str("C")), Sub("MHDT", Bytes(1028, 0)), Sub("DATA", Bytes{0, 0})})), "R-CELL-001") == 1);
+    CHECK(RuleCount(OneRecord("PERK", Join({Sub("EDID", Str("P")), Sub("DATA", Bytes{0, 0, 1, 0, 0}), Sub("PRKE", Bytes{2, 0, 0}), Sub("DATA", Bytes{0, 0, 0}),
+                                            Sub("CTDA", Bytes(32, 0)), Sub("PRKF", Bytes{})})), "R-PERK-001") == 1);
+    CHECK(RuleCount(PerkEntry(2, 1), "R-PERK-001") == 0);
+    // the value rules: bytes
+    CHECK(RuleCount(OneRecord("HDPT", Join({Sub("EDID", Str("H")), Sub("NAM0", U32Bytes(3))})), "R-HDPT-001") == 1);
+    CHECK(RuleCount(OneRecord("HDPT", Join({Sub("EDID", Str("H")), Sub("NAM0", U32Bytes(2))})), "R-HDPT-001") == 0);
+    CHECK(RuleCount(OneRecord("SCEN", Join({Sub("EDID", Str("S")), Sub("ANAM", Bytes{3, 0})})), "R-SCEN-001") == 1);
+    CHECK(RuleCount(OneRecord("SCEN", Join({Sub("EDID", Str("S")), Sub("ANAM", Bytes{})})), "R-SCEN-001") == 0);
+    CHECK(RuleCount(OneRecord("LAND", Join({Sub("EDID", Str("L")), Sub("ATXT", Bytes{0, 0, 0, 0, 4, 0, 0, 0})})), "R-LAND-001") == 1);
+    CHECK(RuleCount(OneRecord("LAND", Join({Sub("EDID", Str("L")), Sub("BTXT", Bytes{0, 0, 0, 0, 3, 0, 0, 0})})), "R-LAND-001") == 0);
+    Bytes mg(152, 0);
+    mg[64] = 47;
+    CHECK(RuleCount(OneRecord("MGEF", Join({Sub("EDID", Str("M")), Sub("DATA", mg)})), "R-MGEF-001") == 1);
+    mg[64] = 46;
+    CHECK(RuleCount(OneRecord("MGEF", Join({Sub("EDID", Str("M")), Sub("DATA", mg)})), "R-MGEF-001") == 0);
+    Bytes bp(84, 0);
+    bp[5] = 6;
+    CHECK(RuleCount(OneRecord("BPTD", Join({Sub("EDID", Str("B")), Sub("BPND", bp)})), "R-BPTD-001") == 1);
+    Bytes dn(100, 0);
+    dn[0] = 10;
+    CHECK(RuleCount(OneRecord("WEAP", Join({Sub("EDID", Str("W")), Sub("DNAM", dn)})), "R-WEAP-001") == 1);
+    CHECK(RuleCount(OneRecord("WEAP", Join({Sub("EDID", Str("W")), Sub("VNAM", U32Bytes(5))})), "R-WEAP-001") == 1);
+    CHECK(RuleCount(OneRecord("WEAP", Join({Sub("EDID", Str("W")), Sub("VNAM", U32Bytes(4))})), "R-WEAP-001") == 0);
+    CHECK(RuleCount(OneRecord("PROJ", Join({Sub("EDID", Str("P")), Sub("VNAM", U32Bytes(5))})), "R-PROJ-001") == 1);
+}
+
+// The 80 Bethesda plugins hold no finding of any R- rule (when SKQE_BETH_PLUGINS names them).
+void TestBethesdaPluginsHoldNone() {
+    const wchar_t* dir = _wgetenv(L"SKQE_BETH_PLUGINS");
+    if (!dir) {
+        printf("  (crash rules over the Bethesda plugins skipped: SKQE_BETH_PLUGINS not set)\n");
+        return;
+    }
+    size_t plugins = 0, found = 0;
+    for (const auto& e : std::filesystem::directory_iterator(dir)) {
+        const std::wstring ext = e.path().extension().wstring();
+        if (ext != L".esm" && ext != L".esp" && ext != L".esl") continue;
+        CheckOptions o;
+        o.data = std::wstring(dir) + L"\\";
+        o.validation.rules = &validation_tests::ShippedRules();
+        o.validation.lowest = 2;
+        o.validation.only = {"R-*"};
+        CheckReport r = CheckFile(e.path().wstring(), g_data, o);
+        ++plugins;
+        for (const Finding& f : r.findings)
+            if (f.code.rfind("R-", 0) == 0) {
+                ++found;
+                printf("  %s %s %s %s\n", r.plugin.c_str(), f.code.c_str(), f.form.c_str(), f.what.c_str());
+            }
+    }
+    CHECK(plugins >= 80);
+    CHECK(found == 0);
+}
+
 }  // namespace crash_tests
 
 void RunCrashRuleTests() {
@@ -592,4 +814,11 @@ void RunCrashRuleTests() {
     crash_tests::TestPerkTabs();
     crash_tests::TestPackageInputs();
     crash_tests::TestCheckRules();
+    crash_tests::TestAddRecordShapes();
+    crash_tests::TestRawEnums();
+    crash_tests::TestAddConditionText();
+    crash_tests::TestSaveGate();
+    crash_tests::TestAddSplitsPair();
+    crash_tests::TestReviewShapes();
+    crash_tests::TestBethesdaPluginsHoldNone();
 }

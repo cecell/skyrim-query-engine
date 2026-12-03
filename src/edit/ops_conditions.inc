@@ -463,7 +463,12 @@
             const Value* t = op.Find(key);
             bool text = row && (k ? row->text2 : row->text1);
             if (!t) {
-                if (text) Warn(std::string("condition: function ") + std::to_string(func) + " takes parameter " + std::to_string(k + 1) + " as text, and no " + key + " was given");
+                if (text) {
+                    // the text comes in the same call: the game takes the next subrecord for it when there is none
+                    const std::string why = std::string("condition: function ") + std::to_string(func) + " takes parameter " + std::to_string(k + 1) + " as text, and no " + key + " was given";
+                    if (!force) return Fail("bad_op", why + "; give " + key + ", or force");
+                    Warn(why + " (force)");
+                }
                 continue;
             }
             if (!t->IsString()) return Fail("bad_value", std::string(key) + ": text");

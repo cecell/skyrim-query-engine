@@ -3,10 +3,12 @@
 
     // The rules the change makes the record break that it did not break before: refused (the rule's code, linked_subrecord
     // or bad_value), unless force, which writes it with a warning. A record that broke a rule already is not blamed for it
-    // again: only a rule that now holds more often than before counts. `adding`: an add-sub, which may leave an item of
-    // several subrecords unfinished (its other subrecords come next): such a gap is a warning, never a refusal.
+    // again: only a rule that now holds more often than before counts. `addedAt`: the index of the subrecord an add-sub
+    // put in (SIZE_MAX: not an add). A leader added alone, its followers to come, is a warning, not a refusal: only the
+    // leader itself may leave its group unfinished (an add that splits a pair, or leaves another leader bare, is
+    // refused), and the save refuses the record while the group stays unfinished (CrashProblems).
     bool CrashGuard(const std::string& rt, const std::vector<SubView>& before, const std::vector<SubView>& after, bool force,
-                    const std::string& formText, bool adding) {
+                    const std::string& formText, size_t addedAt) {
         const std::vector<CrashIssue> now = CrashIssues(rt, after);
         if (now.empty()) return true;
         std::map<std::string, size_t> had, seen;
@@ -14,8 +16,8 @@
         for (const CrashIssue& i : now) {
             if (++seen[i.rule] <= had[i.rule]) continue;
             const std::string text = formText + ": " + i.what + " (" + i.rule + ")";
-            if (adding && i.incomplete) {
-                Warn(text + "; add the rest of the item next");
+            if (addedAt != SIZE_MAX && i.incomplete && i.at == addedAt) {
+                Warn(text + "; add the rest of the item next (saving is refused until it is whole)");
             } else if (force) {
                 Warn(text + " (written: force)");
             } else {

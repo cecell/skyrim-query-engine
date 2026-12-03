@@ -23,6 +23,7 @@ struct CrashIssue {
     // A leader that is still waiting for its follower, or a group that is not finished: an add-sub of one subrecord of
     // an item made of several is allowed to leave it so (with a warning), since the others cannot all be added at once.
     bool incomplete = false;
+    size_t at = static_cast<size_t>(-1);  // the index of the subrecord the finding is about (the leader, for an incomplete group)
 };
 
 // Every rule the record breaks (empty: none). `rt` is the record type. Pure: the same subrecords give the same issues.

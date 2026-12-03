@@ -29,8 +29,9 @@ const ParamRow kParamRows[] = {
 };
 
 void Add(std::vector<CrashIssue>* out, const char* rule, const std::string& field, std::string value, std::string what, const char* code,
-         bool incomplete = false) {
+         bool incomplete = false, size_t at = static_cast<size_t>(-1)) {
     CrashIssue i;
+    i.at = at;
     i.rule = rule;
     i.field = field;
     i.value = std::move(value);
@@ -66,12 +67,12 @@ void PositionalFollowers(const std::string& rt, const std::vector<SubView>& subs
         if (placed && IsAny(subs[k], {"XCZC", "XCZR"}) && !(k + 1 < subs.size() && Is(subs[k + 1], "XCZA"))) {
             Add(out, "R-REFR-002", std::string(subs[k].sig.data(), 4), "no XCZA after it",
                 std::string(subs[k].sig.data(), 4) + " is not followed by XCZA: the game steps over the next subrecord as if it were the XCZA, and that subrecord is lost",
-                "linked_subrecord", true);
+                "linked_subrecord", true, k);
         }
         if ((placed || rt == "CELL") && Is(subs[k], "XWCN") && !(k + 1 < subs.size() && Is(subs[k + 1], "XWCU"))) {
             Add(out, "R-REFR-003", "XWCN", "no XWCU after it",
                 "XWCN is not followed by XWCU: the game steps over the next subrecord as if it were the water velocities, and that subrecord is lost",
-                "linked_subrecord", true);
+                "linked_subrecord", true, k);
         }
         // (a cell holds XWCU on its own: Skyrim.esm has 49 such cells; only a reference's velocities need their count)
         if (placed && Is(subs[k], "XWCU") && !(k > 0 && Is(subs[k - 1], "XWCN"))) {
@@ -105,6 +106,23 @@ void RoomMarkerBits(const std::string& rt, const std::vector<SubView>& subs, std
                       : "an INAM follows XRMR and its bit 14 is clear: the game never reads it",
                 "linked_subrecord");
         }
+        if (wantL == hasL && wantI == hasI) {
+            // The game reads the lighting template (bit 15) right after the marker, then the image space (bit 14), then the
+            // rooms, by position.
+            size_t j = k + 1;
+            bool inOrder = true;
+            if (wantL) inOrder = j < subs.size() && Is(subs[j], "LNAM") ? (++j, true) : false;
+            if (inOrder && wantI) inOrder = j < subs.size() && Is(subs[j], "INAM") ? (++j, true) : false;
+            if (inOrder) {
+                for (; j < subs.size() && IsAny(subs[j], {"LNAM", "INAM", "XLRM"}); ++j)
+                    if (IsAny(subs[j], {"LNAM", "INAM"})) inOrder = false;
+            }
+            if (!inOrder) {
+                Add(out, "R-REFR-004", "XRMR", "LNAM / INAM out of place",
+                    "the room marker's LNAM and INAM are not right after XRMR in that order (LNAM first): the game reads the next subrecords by position, so a linked room is taken for the lighting template",
+                    "linked_subrecord");
+            }
+        }
     }
 }
 
@@ -123,7 +141,7 @@ void PatrolData(const std::string& rt, const std::vector<SubView>& subs, std::ve
         for (size_t j = k + 1; j < subs.size() && !ends; ++j) ends = IsAny(subs[j], {"PDTO", "TNAM"});
         if (!ends) {
             Add(out, "R-REFR-005", "XPPA", "no PDTO after it",
-                "the patrol data has no topic (PDTO) after XPPA: the game steps on past the end of the record looking for one", "linked_subrecord", true);
+                "the patrol data has no topic (PDTO) after XPPA: the game steps on past the end of the record looking for one", "linked_subrecord", true, k);
         }
     }
 }
@@ -141,26 +159,32 @@ void ConditionText(const std::vector<SubView>& subs, std::vector<CrashIssue>* ou
             if (next < subs.size() && Is(subs[next], "CIS1")) ++next;
             else Add(out, "R-SHARED-001", "CTDA", "function " + std::to_string(fn) + ", no CIS1",
                      "condition function " + std::to_string(fn) + " has a text first parameter and no CIS1 follows: the game takes the next subrecord for it and that one is lost",
-                     "linked_subrecord", true);
+                     "linked_subrecord", true, k);
         }
         if (t2) {
             if (!(next < subs.size() && Is(subs[next], "CIS2")))
                 Add(out, "R-SHARED-001", "CTDA", "function " + std::to_string(fn) + ", no CIS2",
                     "condition function " + std::to_string(fn) + " has a text second parameter and no CIS2 follows: the game takes the next subrecord for it and that one is lost",
-                    "linked_subrecord", true);
+                    "linked_subrecord", true, k);
         }
     }
 }
 
-// R-CELL-001: the exterior height data (MHDT) is stored through the cell's exterior part, which an interior cell has not.
+// R-CELL-001: the exterior height data (MHDT) is stored through the cell's exterior part, which the game makes when it
+// reads DATA: on an interior cell, before DATA, or with no DATA, the write goes through a null pointer.
 void CellHeights(const std::vector<SubView>& subs, std::vector<CrashIssue>* out) {
-    bool interior = false, hasMhdt = false;
+    bool seenData = false, interior = false;
     for (const SubView& s : subs) {
-        if (Is(s, "DATA") && s.size >= 1 && s.size <= 2) interior = (s.data[0] & 1) != 0;
-        if (Is(s, "MHDT")) hasMhdt = true;
+        if (Is(s, "DATA")) {
+            seenData = true;
+            if (s.size >= 1 && s.size <= 2) interior = (s.data[0] & 1) != 0;
+        }
+        if (!Is(s, "MHDT")) continue;
+        if (interior)
+            Add(out, "R-CELL-001", "MHDT", "interior cell", "MHDT is on an interior cell: the game writes it through the exterior data the cell does not have", "bad_value");
+        else if (!seenData)
+            Add(out, "R-CELL-001", "MHDT", "no DATA before it", "MHDT has no DATA before it: the game makes the cell's exterior data when it reads DATA, and writes MHDT through a null pointer without it", "bad_value");
     }
-    if (interior && hasMhdt)
-        Add(out, "R-CELL-001", "MHDT", "interior cell", "MHDT is on an interior cell: the game writes it through the exterior data the cell does not have", "bad_value");
 }
 
 // R-WTHR-001: four directional ambient colour sets; the game stores them in four slots and a fifth lands on the weather's model.
@@ -172,77 +196,137 @@ void WeatherAmbient(const std::vector<SubView>& subs, std::vector<CrashIssue>* o
 }
 
 // R-PERK-001: an entry's DATA ends with the number of condition tabs; each PRKC names the tab the conditions after it
-// belong to, and the game stores them in an array of that many.
+// belong to, and the game stores each condition in the list of the last PRKC (tab 0 before any) of an array of that many.
 void PerkTabs(const std::vector<SubView>& subs, std::vector<CrashIssue>* out) {
     int tabs = -1;
-    bool inEntry = false;
+    int current = 0;
+    bool inEntry = false, haveEntryData = false;
     for (const SubView& s : subs) {
         if (Is(s, "PRKE")) {
             inEntry = true;
+            haveEntryData = false;
             tabs = -1;
+            current = 0;
         } else if (Is(s, "PRKF")) {
             inEntry = false;
         } else if (inEntry && Is(s, "DATA") && s.size == 3) {
             tabs = s.data[2];
+            haveEntryData = true;
         } else if (inEntry && Is(s, "PRKC") && s.size >= 1) {
-            if (tabs < 0 || s.data[0] >= tabs) {
-                Add(out, "R-PERK-001", "PRKC", "tab " + std::to_string(s.data[0]) + (tabs < 0 ? ", no entry DATA" : ", " + std::to_string(tabs) + " tabs"),
-                    tabs < 0 ? "PRKC comes before the perk entry's DATA: the game has no condition tabs to put its conditions in"
-                             : "PRKC names tab " + std::to_string(s.data[0]) + " and the entry's DATA gives " + std::to_string(tabs) +
-                                   " tabs: the game writes the condition past the end of its array",
+            current = s.data[0];
+            if (!haveEntryData) {
+                Add(out, "R-PERK-001", "PRKC", "tab " + std::to_string(s.data[0]) + ", no entry DATA",
+                    "PRKC comes before the perk entry's DATA: the entry does not load (it has no condition tabs yet)", "bad_value");
+            } else if (s.data[0] >= tabs) {
+                Add(out, "R-PERK-001", "PRKC", "tab " + std::to_string(s.data[0]) + ", " + std::to_string(tabs) + " tabs",
+                    "PRKC names tab " + std::to_string(s.data[0]) + " and the entry's DATA gives " + std::to_string(tabs) +
+                        " tabs: the game writes the condition past the end of its array",
                     "bad_value");
             }
+        } else if (inEntry && Is(s, "CTDA") && haveEntryData && current >= tabs) {
+            Add(out, "R-PERK-001", "CTDA", "tab " + std::to_string(current) + ", " + std::to_string(tabs) + " tabs",
+                "a condition goes to tab " + std::to_string(current) + " (the last PRKC, or 0) and the entry's DATA gives " + std::to_string(tabs) +
+                    " tabs: the game writes it past the end of its array",
+                "bad_value");
         }
     }
 }
 
-// R-PACK-001: a procedure names the data input it uses by the input's ID (PKC2; 255 is none), and the package's inputs
-// are the UNAM IDs in order; PKCU holds how many inputs the game loads. An input past that number is not loaded, and the
-// procedure that names it reads a null one.
+// R-PACK-001: a procedure names the data input it uses by the input's ID (PKC2; 255 is none), the byte of a UNAM before
+// XNAM (without one, by the input's number). PKCU holds how many inputs the game loads. An ID no input has, or an input
+// past that number, is not there for the procedure that names it.
 void PackageInputs(const std::vector<SubView>& subs, std::vector<CrashIssue>* out) {
     int64_t count = -1;
     std::vector<uint8_t> ids;
-    for (const SubView& s : subs) {
+    bool pastXnam = false;
+    for (size_t k = 0; k < subs.size(); ++k) {
+        const SubView& s = subs[k];
         if (Is(s, "PKCU") && s.size >= 12 && count < 0) count = U32(s.data);
-        if (Is(s, "UNAM") && s.size >= 1) ids.push_back(s.data[0]);
+        if (Is(s, "XNAM")) pastXnam = true;
+        // the name entries (UNAM with its BNAM / PNAM) come after the inputs' IDs and are not inputs
+        const bool named = k + 1 < subs.size() && Is(subs[k + 1], "BNAM");
+        if (Is(s, "UNAM") && s.size >= 1 && !pastXnam && !named) ids.push_back(s.data[0]);
     }
     if (count < 0) return;
     for (const SubView& s : subs) {
         if (!Is(s, "PKC2") || s.size < 1 || s.data[0] == 0xFF) continue;
-        for (size_t p = 0; p < ids.size(); ++p) {
-            if (ids[p] != s.data[0]) continue;
-            if (static_cast<int64_t>(p) >= count) {
-                Add(out, "R-PACK-001", "PKC2", "input " + std::to_string(s.data[0]) + " is number " + std::to_string(p) + ", " + std::to_string(count) + " loaded",
-                    "a procedure names data input " + std::to_string(s.data[0]) + ", the package's input number " + std::to_string(p) + ", and PKCU says " +
-                        std::to_string(count) + " are loaded: the game reads an input that is not there",
-                    "bad_value");
+        const unsigned v = s.data[0];
+        int64_t place = -1;
+        if (ids.empty()) {
+            place = v;
+        } else {
+            for (size_t p = 0; p < ids.size() && place < 0; ++p)
+                if (ids[p] == v) place = static_cast<int64_t>(p);
+            if (place < 0) {
+                Add(out, "R-PACK-001", "PKC2", "input " + std::to_string(v) + ", no such input",
+                    "a procedure names data input " + std::to_string(v) + " and the package has no input with that ID: the game reads a null input", "bad_value");
+                continue;
             }
-            break;
+        }
+        if (place >= count) {
+            Add(out, "R-PACK-001", "PKC2", "input " + std::to_string(v) + " is number " + std::to_string(place) + ", " + std::to_string(count) + " loaded",
+                "a procedure names data input " + std::to_string(v) + ", the package's input number " + std::to_string(place) + ", and PKCU says " +
+                    std::to_string(count) + " are loaded: the game reads an input that is not there",
+                "bad_value");
         }
     }
 }
 
-// R-QUST-001: an alias's fill type (ALFA, ALFE, ALEQ, ALCO, ALNA) sets which kind of alias it is; the subrecords that
-// belong to one kind (ALRT, ALFD, ALEA, ALCA / ALCL, ALNT) are stored through what the fill type made, and without it
-// the game writes to an invalid address.
+// R-QUST-001: an alias's fill type (the last of ALFR, ALFA, ALFE, ALCO, ALEQ, ALUA, ALNA) sets which kind of alias it is;
+// the subrecords that belong to one kind (ALRT, ALFD, ALEA, ALCA / ALCL, ALNT) are stored through what that kind made, and
+// of another kind (or none) the game writes to an invalid address.
 void AliasFill(const std::vector<SubView>& subs, std::vector<CrashIssue>* out) {
     static const struct {
         const char* dep;
         const char* leader;
     } kPairs[] = {{"ALRT", "ALFA"}, {"ALFD", "ALFE"}, {"ALEA", "ALEQ"}, {"ALCA", "ALCO"}, {"ALCL", "ALCO"}, {"ALNT", "ALNA"}};
-    std::set<std::string> seen;
-    for (const SubView& s : subs) {
+    std::string current;  // the alias type in force
+    for (size_t k = 0; k < subs.size(); ++k) {
+        const SubView& s = subs[k];
         if (IsAny(s, {"ALST", "ALLS"})) {
-            seen.clear();
+            current.clear();
+            continue;
+        }
+        if (IsAny(s, {"ALFR", "ALFA", "ALFE", "ALCO", "ALEQ", "ALUA", "ALNA"})) {
+            current.assign(s.sig.data(), 4);
             continue;
         }
         const std::string sig(s.sig.data(), 4);
-        seen.insert(sig);
         for (const auto& p : kPairs) {
-            if (sig != p.dep || seen.count(p.leader)) continue;
-            Add(out, "R-QUST-001", sig, "no " + std::string(p.leader) + " before it",
-                sig + " has no " + p.leader + " before it in its alias: the game writes it through an alias type that was never set, to an invalid address", "linked_subrecord");
+            if (sig != p.dep || current == p.leader) continue;
+            Add(out, "R-QUST-001", sig, current.empty() ? "no fill type before it" : "after " + current,
+                sig + " belongs to an alias made by " + p.leader + " and its alias is " + (current.empty() ? std::string("of no type yet") : "of the type " + current + " made") +
+                    ": the game writes it through the wrong alias type, to an invalid address",
+                "linked_subrecord", false, k);
         }
+    }
+}
+
+// R-HDPT-001 and the like: a value the game indexes or switches on, written as bytes (so also by raw): HDPT NAM0 (part
+// type 0 to 2, a slot of the head part), SCEN ANAM (action type 0 to 2, the action is made by it), LAND ATXT / BTXT
+// (quadrant 0 to 3, a place in the land), MGEF DATA (archetype 0 to 46), BPTD BPND (part type 0 to 5, higher is dropped),
+// WEAP DNAM (animation type 0 to 9, else reset to 0), WEAP / PROJ VNAM (0 to 4, else reset to 1).
+void ValueEnums(const std::string& rt, const std::vector<SubView>& subs, std::vector<CrashIssue>* out) {
+    auto bad = [&](const char* rule, const char* sig, const std::string& what, const std::string& value, const char* allowed) {
+        Add(out, rule, sig, value, std::string(sig) + " " + what + " is " + value + "; the game takes " + allowed, "bad_value");
+    };
+    for (const SubView& s : subs) {
+        if (rt == "HDPT" && Is(s, "NAM0") && s.size >= 4 && U32(s.data) > 2)
+            bad("R-HDPT-001", "NAM0", "part type", std::to_string(U32(s.data)), "0 to 2 (it picks the model slot the next subrecord is read through, unchecked)");
+        if (rt == "SCEN" && Is(s, "ANAM") && s.size == 2 && U16(s.data) > 2)
+            bad("R-SCEN-001", "ANAM", "action type", std::to_string(U16(s.data)), "0 to 2 (an action of another type is a null pointer the loader calls)");
+        if (rt == "LAND" && IsAny(s, {"ATXT", "BTXT"}) && s.size >= 5 && s.data[4] > 3)
+            bad("R-LAND-001", std::string(s.sig.data(), 4).c_str(), "quadrant", std::to_string(s.data[4]), "0 to 3 (it indexes the land's texture layers, unchecked)");
+        if (rt == "MGEF" && Is(s, "DATA") && s.size >= 68 && U32(s.data + 64) > 46)
+            bad("R-MGEF-001", "DATA", "archetype", std::to_string(U32(s.data + 64)), "0 to 46 (a larger one indexes past the archetype table)");
+        if (rt == "BPTD" && Is(s, "BPND") && s.size >= 6 && s.data[5] > 5)
+            bad("R-BPTD-001", "BPND", "part type", std::to_string(s.data[5]), "0 to 5 (a higher part is dropped)");
+        if (rt == "WEAP" && Is(s, "DNAM") && s.size >= 1 && s.data[0] > 9 && s.data[0] < 0x80)
+            bad("R-WEAP-001", "DNAM", "animation type", std::to_string(s.data[0]), "0 to 9 (another is reset to 0)");
+        if (rt == "WEAP" && Is(s, "DNAM") && s.size >= 1 && s.data[0] >= 0x80)
+            bad("R-WEAP-001", "DNAM", "animation type", std::to_string(static_cast<int>(s.data[0]) - 256), "0 to 9 (another is reset to 0)");
+        if ((rt == "WEAP" || rt == "PROJ") && Is(s, "VNAM") && s.size >= 4 && U32(s.data) > 4)
+            bad(rt == "WEAP" ? "R-WEAP-001" : "R-PROJ-001", "VNAM", "sound level", std::to_string(U32(s.data)), "0 to 4 (another is reset to 1)");
     }
 }
 
@@ -268,7 +352,8 @@ void ConditionTextParams(unsigned function, bool* text1, bool* text2) {
 
 const std::vector<const char*>& CrashRuleIds() {
     static const std::vector<const char*> k = {"R-REFR-001", "R-REFR-002", "R-REFR-003", "R-REFR-004", "R-REFR-005", "R-SHARED-001",
-                                               "R-CELL-001", "R-WTHR-001", "R-PERK-001", "R-PACK-001", "R-QUST-001"};
+                                               "R-CELL-001", "R-WTHR-001", "R-PERK-001", "R-PACK-001", "R-QUST-001", "R-HDPT-001", "R-SCEN-001",
+                                               "R-LAND-001", "R-MGEF-001", "R-BPTD-001", "R-WEAP-001", "R-PROJ-001"};
     return k;
 }
 
@@ -284,6 +369,7 @@ std::vector<CrashIssue> CrashIssues(const std::string& rt, const std::vector<Sub
     if (rt == "PERK") PerkTabs(subs, &out);
     if (rt == "PACK") PackageInputs(subs, &out);
     if (rt == "QUST") AliasFill(subs, &out);
+    ValueEnums(rt, subs, &out);
     return out;
 }
 
