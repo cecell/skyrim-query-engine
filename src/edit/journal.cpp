@@ -1214,6 +1214,7 @@ std::vector<JournalGroup> BuildJournalGroups(const Editor& ed, const JournalSave
         Value h = Value::Map();
         h.Set("line", Value::Str("op"));
         h.Set("op_id", Value::Str(g.opId));
+        h.Set("status", Value::Str("saved"));
         h.Set("batch", Value::Str(JournalBatchId()));
         h.Set("seq", Value::Int(static_cast<int64_t>(++seq)));
         h.Set("time", Value::Str(IsoUtcNow(false)));
@@ -1386,6 +1387,66 @@ std::string WriteJournalGroups(const std::vector<JournalGroup>& groups) {
     }
     CloseHandle(lock);
     return problem.empty() ? std::string() : notWritten(done, problem);
+}
+
+std::string JournalRefused(const JournalRefusal& r) {
+    if (!JournalConfig().enabled) return {};
+    try {
+        const JournalSettings& cfg = JournalConfig();
+        JournalGroup g;
+        g.opId = JournalNewId();
+        Value h = Value::Map();
+        h.Set("line", Value::Str("op"));
+        h.Set("op_id", Value::Str(g.opId));
+        h.Set("status", Value::Str(r.status));
+        h.Set("batch", Value::Str(JournalBatchId()));
+        h.Set("seq", Value::Int(static_cast<int64_t>(r.seq ? r.seq : 1)));
+        if (r.batchSize) h.Set("batch_size", Value::Int(static_cast<int64_t>(r.batchSize)));
+        h.Set("time", Value::Str(IsoUtcNow(false)));
+        h.Set("skqeedit", Value::Str(cfg.version));
+        h.Set("commit", Value::Str(cfg.commit));
+        h.Set("how", Value::Str(r.how));
+        if (r.dryRun) h.Set("dry_run", Value::Bool(true));
+        Value op = r.op;
+        if (r.status == "save_refused") {
+            op = Value::Map();
+            op.Set("op", Value::Str("save"));
+            if (!r.intendedOutput.empty()) op.Set("output", Value::Str(AbsolutePath(r.intendedOutput)));
+        }
+        const Value* name = op.Find("op");
+        const std::string opName = name && name->IsString() ? name->AsString() : std::string();
+        h.Set("op_name", Value::Str(opName));
+        if (opName == "restore") ElideHex(&op);
+        h.Set("op", op);
+        h.Set("code", Value::Str(r.code));
+        h.Set("message", Value::Str(r.message));
+        std::string plugin, sha;
+        if (r.editor) {
+            plugin = r.editor->document().name();
+            sha = JournalSha256(r.editor->document().input(), r.editor->document().inputSize());
+        }
+        if (plugin.empty()) plugin = FileNameOf(r.input);
+        if (sha.empty()) FileSha256(r.input, &sha);
+        h.Set("plugin", Value::Str(plugin));
+        h.Set("input", Value::Str(AbsolutePath(r.input)));
+        h.Set("input_sha256", Value::Str(sha));
+        Value ns = Value::List();
+        for (const Value& o : r.notSaved) {
+            Value copy = o;
+            const Value* n = copy.Find("op");
+            if (n && n->IsString() && n->AsString() == "restore") ElideHex(&copy);
+            ns.Items().push_back(std::move(copy));
+        }
+        h.Set("not_saved", ns);
+        h.Set("entries", Value::Int(0));
+        h.Set("asked", Value::Int(0));
+        h.Set("ripple", Value::Int(0));
+        h.Set("warnings", Value::List());
+        g.header = std::move(h);
+        return WriteJournalGroups({std::move(g)});
+    } catch (const std::exception& ex) {
+        return std::string("the journal was not written: ") + ex.what();
+    }
 }
 
 std::string JournalSaved(Editor& ed, const JournalSaveInfo& infoIn, std::vector<JournalGroup>* defer, std::vector<std::string>* opIds) {

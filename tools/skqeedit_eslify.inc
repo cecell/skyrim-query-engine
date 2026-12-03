@@ -286,6 +286,7 @@ int EslifyPlanCore(const PlanRequest& rq) {
     bool haveMap = false;
     OutputArgs dry;
     dry.dryRun = true;
+    dry.journalRefusals = false;  // probes of the eslify command, not ops the user asked for
     dry.data = data;
     if (!badMasterIndex) {
         skqe::Value op = Value::Map();

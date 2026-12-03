@@ -1,7 +1,7 @@
 // The operation journal: what every op that changed a saved plugin did, kept so it can be read back and rolled back by hand.
 //
-// An op is journaled once the save that holds it has succeeded (a dry run, a refused op and a refused save write nothing). One
-// op is one group, with an op_id every line of it carries. The entries are not what the op says it did: they are computed by
+// An op is journaled once the save that holds it has succeeded (a successful dry run writes nothing). A refused op and a refused
+// save are journaled too, as groups of their own with no entries (see "Refusals" below). One op is one group, with an op_id every line of it carries. The entries are not what the op says it did: they are computed by
 // comparing every record the op touched, byte for byte, before and after it (the two trees an Editor keeps for undo), and
 // decoding each changed subrecord with the catalog. So a change an op made without saying so (a count kept in sync, a
 // reference cleared, an ONAM entry, a header count, a FormID renumbered) is in the journal too, tagged `ripple`; what the
@@ -21,6 +21,15 @@
 //       string   one string table entry of a localized plugin (not restorable)
 //   {"line":"end", "op_id":..,"entries":N}   the commit line: a group without it, or with fewer entries than it says, was cut
 //                          short (a crash) and is torn: `log` lists it as such and never plans it
+// Refusals: a refused op is one group with "status":"refused", a refused save one with "status":"save_refused" (a group that was
+// saved has "status":"saved"; a group written before the field existed reads as saved). Its header has the same fields as any
+// group (op_id, batch, time, version, commit, how, op_name, op as given, plugin, input, input_sha256) and, besides: code and
+// message (the refusal), seq and batch_size (the op's place in its call), dry_run:true (only when the call was a dry run: a
+// refusal in a dry run is a rejection all the same; a successful dry run writes nothing), and not_saved: the ops of the call
+// that were applied in memory before the refusal and not saved, as given (a call stops at its first refusal and saves nothing).
+// A refused save has op_name "save", "op":{"op":"save","output":<the file>} and not_saved: every op of the save. There is no
+// output, no output_sha256 and no entry: entries 0, and the commit line says 0. An op refused inside the edit menu stops nothing
+// (the earlier ops stay in the session), so it has no not_saved.
 // An op that changes more records than JournalSettings::recordLevelAbove is journaled record by record (mode "records": form,
 // type, editor ID, the signatures that changed, asked or ripple; no decoded values, no bytes), with a compressed snapshot of the
 // file as it was before the op in <journal>\blobs\<op_id>.zlib: the rollback plan of such an op restores the snapshot.
@@ -106,6 +115,24 @@ std::string WriteJournalGroups(const std::vector<JournalGroup>& groups);
 // With `defer`, the groups are handed back instead of written (a save into a staging folder: the caller writes them once the
 // files are in place, with SetJournalOutput).
 std::string JournalSaved(Editor& ed, const JournalSaveInfo& info, std::vector<JournalGroup>* defer = nullptr, std::vector<std::string>* opIds = nullptr);
+
+// A refused op or a refused save (see "Refusals" above).
+struct JournalRefusal {
+    std::string status = "refused";  // "refused" or "save_refused"
+    std::string code, message;
+    Value op;                        // the refused op as given; unset for a refused save
+    std::vector<Value> notSaved;     // the ops of the call applied before it and not saved, as given
+    size_t seq = 0;                  // the refused op's place in its call (1 is the first); 0 unknown
+    size_t batchSize = 0;            // the ops in the call; 0 unknown
+    bool dryRun = false;
+    std::string how;
+    std::wstring input;              // the plugin the ops were applied to
+    std::wstring intendedOutput;     // a refused save: the file it was to write
+    const Editor* editor = nullptr;  // when given: the input's SHA-256 and name come from it (the input file may be gone or changed)
+};
+// Writes the refusal as a group of its own (nothing when the journal is off). Returns "" or why the journal could not be written (a
+// warning: the refusal stands all the same).
+std::string JournalRefused(const JournalRefusal& r);
 
 // A group's header names another output (the file the staged one was moved to).
 void SetJournalOutput(JournalGroup* g, const std::wstring& output);

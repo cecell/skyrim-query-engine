@@ -475,6 +475,7 @@ struct OutputArgs {
     std::wstring targetFile;    // apply-map on a dependent: the user's copy of the map's plugin, checked against the map
     std::wstring outDir;        // drop-navmesh, undelete-navmesh with a patch: the folder the new plugin goes to, under the name the op gives it
     std::string how = "apply";  // for the journal: how this run was started (apply, flag, new-plugin, eslify run, ...)
+    bool journalRefusals = true;  // a refused op or save goes into the journal (off for the probes a command makes for itself)
     std::vector<skqe::edit::JournalGroup>* journalDefer = nullptr;  // a save into a staging folder: the journal groups wait here until the files are in place
 };
 
@@ -729,6 +730,26 @@ bool RunOne(const std::wstring& plugin, const std::vector<skqe::Value>& ops, con
         }
     }
     json += "]";
+    // A refused op goes into the journal: the op, the refusal, and the earlier ops of the call that were not saved with it.
+    if (!ok && o.journalRefusals && !r->results.empty()) {
+        skqe::edit::JournalRefusal jr;
+        jr.status = "refused";
+        jr.code = r->results.back().code;
+        jr.message = r->results.back().message;
+        jr.op = ops[r->results.size() - 1];
+        jr.seq = r->results.size();
+        jr.batchSize = ops.size();
+        for (size_t k = 0; k + 1 < r->results.size(); ++k) jr.notSaved.push_back(ops[k]);
+        jr.dryRun = o.dryRun;
+        jr.how = o.how;
+        jr.input = plugin;
+        jr.editor = s.editor.get();
+        const std::string jw = skqe::edit::JournalRefused(jr);
+        if (!jw.empty()) {
+            fprintf(stderr, "warning: %s\n", jw.c_str());
+            r->results.back().warnings.push_back(jw);
+        }
+    }
     // A new plugin an op names (a patch): it is saved in --out-dir under that name.
     if (ok && o.out.empty() && !o.outDir.empty()) {
         for (const auto& res : r->results)
@@ -813,6 +834,25 @@ bool RunOne(const std::wstring& plugin, const std::vector<skqe::Value>& ops, con
         skqe::WriteJson(skqe::Value::Str(v), &q);
         return q;
     };
+    // The ops were fine and the save (or, in a dry run, its count check) was refused: that is journaled too.
+    if (!ok && !saveError.empty() && o.journalRefusals && r->results.size() == ops.size() && (r->results.empty() || r->results.back().ok)) {
+        skqe::edit::JournalRefusal jr;
+        jr.status = "save_refused";
+        jr.code = "save_refused";
+        jr.message = saveError;
+        jr.batchSize = ops.size();
+        for (const auto& op : ops) jr.notSaved.push_back(op);
+        jr.dryRun = o.dryRun;
+        jr.how = o.how;
+        jr.input = plugin;
+        jr.intendedOutput = o.out;
+        jr.editor = s.editor.get();
+        const std::string jw = skqe::edit::JournalRefused(jr);
+        if (!jw.empty()) {
+            fprintf(stderr, "warning: %s\n", jw.c_str());
+            if (!r->results.empty()) r->results.back().warnings.push_back(jw);
+        }
+    }
     // The saved plugin goes into the journal (a journal that cannot be written is a warning: the plugin is saved all the same).
     if (ok && !o.dryRun) {
         skqe::edit::JournalSaveInfo ji;
@@ -1035,6 +1075,7 @@ bool CompactLightMap(const std::wstring& plugin, const skqe::Value& op, const Ou
                      std::string* error) {
     OutputArgs dry = o;
     dry.dryRun = true;
+    dry.journalRefusals = false;  // the command's own probe: the run that follows is the one the user asked for
     RunResult r;
     RunOne(plugin, {op}, dry, &r);
     if (!r.ok || r.results.empty() || !r.results.back().mapApplied) {
@@ -1326,7 +1367,9 @@ int RunOps(const std::wstring& plugin, const std::vector<skqe::Value>& ops, cons
         all.insert(all.end(), deps.begin(), deps.end());
         for (size_t i = 0; i < all.size(); ++i) {
             RunResult r;
-            RunOne(all[i], i == 0 ? targetOps : runOps, dry, &r);
+            OutputArgs one = dry;
+            one.journalRefusals = i == 0;  // the target's refusal is the user's; a dependent's probe says what that run would skip
+            RunOne(all[i], i == 0 ? targetOps : runOps, one, &r);
             if (i == 0) targetCheck = r.results;
             if (r.ok && i > 0 && r.hedrVersion < skqe::edit::kHedr171 && !r.results.empty() && r.results.back().mapApplied) {
                 OldHeaderDependent od;
@@ -2485,9 +2528,9 @@ was not asked to change as it was.
   skqeedit apply <plugin> --ops ops.json [--data <folder>] [--load-order <plugins.txt>] (--out <file> | --dry-run) [--overwrite]
       Run a list of ops. The first failure stops it and nothing is saved.
   skqeedit log [--last N] [--since T] [--until T] [--op NAME] [--op-id ID] [--batch ID] [--plugin P] [--form F] [--edid E]
-               [--type T] [--field F] [--cause asked|ripple] [--json | --csv] [--entries] [--raw] [--rollback-plan [--out <file>]]
-      The operation journal. Every op that changed a plugin is written down once its save has succeeded (not a dry run,
-      not a refused op or save): one group per op, with the op as given, the files with their SHA-256, and an entry per
+               [--type T] [--field F] [--cause asked|ripple] [--status refused|saved] [--code C] [--json | --csv] [--entries] [--raw] [--rollback-plan [--out <file>]]
+      The operation journal. Every op that changed a plugin is written down once its save has succeeded (not a successful
+      dry run): one group per op, with the op as given, the files with their SHA-256, and an entry per
       changed value (form, type, editor ID, field as set takes it, before and after, and the raw bytes of every changed
       subrecord and record). Entries are found by comparing the bytes before and after the op, so a change the op made
       without saying so is there too, tagged ripple (a count kept in sync, a reference cleared, ONAM, header counts,
@@ -2498,6 +2541,9 @@ was not asked to change as it was.
       name another; --no-journal (on any command that saves) writes nothing for that call. A journal that cannot be
       written is a warning in the result, never a failed save. An op that changes more than 2000 records
       (--journal-records N, SKQEEDIT_JOURNAL_RECORDS) is kept record by record with a snapshot of the file before it.
+      A refused op and a refused save are journaled as groups of their own (status refused / save_refused, the refusal
+      code and message, the ops of the call that were not saved; "dry_run": true for a dry run), with no entries; filter
+      them with --status and --code; --rollback-plan ignores them.
       A group without its commit line (a crash) is listed as torn and never planned; a plan is made only for the latest
       ops of a file, on the file as they left it (SHA-256), unless --force. rebuild, generate-seq and bashed-patch write
       no edited plugin and are not journaled.

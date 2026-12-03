@@ -545,5 +545,6 @@ void RunJournalTests() {
     TestJournalPluginByPath();
     TestJournalLows();
     TestJournalStrings();
+    TestJournalRefusals();
     if (!_wgetenv(L"SKQE_ONLY_JOURNAL")) TestJournalLeftByOtherTests();
 }

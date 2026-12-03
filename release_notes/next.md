@@ -11,4 +11,5 @@ Draft for the next release (version number not set yet).
 
 ## skqeedit
 
+- **journal: refused ops and saves:** a refused op, and a save that fails or is refused, are now written to the journal as groups of their own (`status` `refused` / `save_refused`, the refusal code and message, the op as given, and the ops of the call that were not saved; `dry_run: true` for a dry run; no entries). `skqeedit log` shows them, has `--status refused|saved` and `--code`, and `--rollback-plan` ignores them. Older journal files read as saved. `--no-journal` still writes nothing.
 - **localize "ids":** `{"op":"localize","ids":"<plugin>.strings.json"}` takes each text's string ID from a `skqe dump-strings` strings file (its number there), so fields with the same text share one ID, as in Bethesda's tables; a field whose text the file lacks refuses the op (`not_in_ids`). Without `ids`, IDs are given in file order as before.

@@ -7808,6 +7808,7 @@ void TestRegenerateLocations() {
 }
 #include "test_decisions.inc"
 #include "test_journal.inc"
+#include "test_journal3.inc"
 #include "test_journal2.inc"
 
 }  // namespace

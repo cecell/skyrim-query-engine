@@ -70,7 +70,7 @@ struct Group {
 };
 
 struct Filters {
-    std::vector<std::string> forms, edids, plugins, types, ops, fields, causes, opIds, batches;
+    std::vector<std::string> forms, edids, plugins, types, ops, fields, causes, opIds, batches, statuses, codes;
     size_t last = 0;
     bool planMode = false;
     std::string since, until;  // UTC, as the journal writes times: compared as text
@@ -83,6 +83,13 @@ bool AnyEq(const std::vector<std::string>& want, const std::string& have) {
         if (Lower(w) == Lower(have)) return true;
     return false;
 }
+
+// A group's status: saved (also a group from before the field existed), refused or save_refused.
+std::string StatusOf(const Value& h) {
+    const std::string s = StrOf(h, "status");
+    return s.empty() ? "saved" : s;
+}
+bool IsRefused(const Value& h) { return StatusOf(h) != "saved"; }
 
 bool HasSeparator(const std::string& s) { return s.find_first_of("\\/") != std::string::npos; }
 
@@ -111,6 +118,14 @@ bool HeaderMatches(const Value& h, const Filters& f) {
     if (!f.opIds.empty() && !AnyEq(f.opIds, StrOf(h, "op_id"))) return false;
     if (!f.batches.empty() && !AnyEq(f.batches, StrOf(h, "batch"))) return false;
     if (!f.ops.empty() && !AnyEq(f.ops, StrOf(h, "op_name"))) return false;
+    if (!f.codes.empty() && !AnyEq(f.codes, StrOf(h, "code"))) return false;
+    if (!f.statuses.empty()) {
+        // "refused" is both kinds of refusal; "save_refused" only the refused saves
+        const std::string have = StatusOf(h);
+        bool any = false;
+        for (const std::string& w : f.statuses) any = any || Lower(w) == have || (Lower(w) == "refused" && have == "save_refused");
+        if (!any) return false;
+    }
     if (!f.plugins.empty()) {
         bool any = false;
         for (const std::string& p : f.plugins) {
@@ -525,13 +540,17 @@ bool PlanOpOf(const Group& g, const std::wstring& snapshotFolder, bool force, Va
 const char* JournalLogHelp() {
     return R"(skqeedit log [filters] [output]      what the ops saved so far changed, from the journal
 
-The journal: every op that changed a plugin is written once its save succeeded (not a dry run, not a refused op or save), one
-group per op: the op as given, the files with SHA-256, and one entry per changed value: form, type, editor ID, field (as set
+The journal: every op that changed a plugin is written once its save succeeded (not a successful dry run), one group per op: the op as given, the files with SHA-256, and one entry per changed value: form, type, editor ID, field (as set
 takes it), the value before and after, "cause" asked (the field the op named) or ripple (anything else it changed: a count
 kept in sync, a reference cleared, ONAM, header counts, FormIDs renumbered...) and the raw bytes of every changed subrecord and
 record. Entries are computed by comparing the bytes before and after the op, so a ripple an op never reported is still there.
 An op that changes more than 2000 records (--journal-records N) is kept record by record (which subrecords changed, asked or
 ripple) with a compressed snapshot of the file before it, in <journal>\blobs.
+A refused op is journaled too, as a group of its own: status "refused", its code and message, the op as given, the input with
+SHA-256, "dry_run":true when the call was a dry run, and "not_saved": the ops of the call applied before it (a call stops at
+its first refusal and saves nothing). A refused save is one with status "save_refused" and every op of the call in not_saved.
+They have no entries (nothing changed) and no output; log shows them with REFUSED, JSON and CSV have status and code, and
+--rollback-plan ignores them (nothing to undo). A group from before the status field was added reads as saved.
 Files: JSON Lines, one per month, in %LOCALAPPDATA%\skqeedit\journal (or SKQEEDIT_JOURNAL, or --journal <folder>). Every
 skqeedit command that saves takes --journal <folder> and --no-journal. Every group ends with a commit line: one without it
 (a crash in the middle of the write) is listed as TORN, and never planned.
@@ -546,6 +565,9 @@ Filters (combinable: all of them must hold; a filter given twice takes either va
   --form Owner.esm:XXXXXX   --edid X   --type NPC_   --field DATA.value (DATA matches DATA.value too; a record that came or
                         went with its group has the signatures it holds)
   --cause asked|ripple
+  --status refused|saved   a refused op or save, or one that was saved (refused also takes save_refused; save_refused alone
+                        takes the refused saves)
+  --code bad_value      the refusal code of a refused op (linked_subrecord, readback, ...); a refused save has save_refused
 An op is listed when it passes the op filters and has an entry passing the entry filters (form, edid, type, field, cause); with
 entry filters only the entries that pass are shown.
 
@@ -608,7 +630,7 @@ int JournalLogCommand(const std::vector<std::wstring>& args, std::string* out, s
             std::string t;
             if (!ParseTime(v, a == L"--until", &t)) return bad(Utf8Of(a) + ": not a time: " + v + " (2026-11-27, \"2026-11-27 15:30\", 2026-11-27T15:30:00Z)");
             (a == L"--since" ? f.since : f.until) = t;
-        } else if (a == L"--form" || a == L"--edid" || a == L"--plugin" || a == L"--type" || a == L"--op" || a == L"--field" || a == L"--cause" || a == L"--op-id" || a == L"--batch") {
+        } else if (a == L"--form" || a == L"--edid" || a == L"--plugin" || a == L"--type" || a == L"--op" || a == L"--field" || a == L"--cause" || a == L"--op-id" || a == L"--batch" || a == L"--status" || a == L"--code") {
             if (!val(&v)) return bad(Utf8Of(a) + " needs a value");
             if (a == L"--form") f.forms.push_back(v);
             else if (a == L"--edid") f.edids.push_back(v);
@@ -618,6 +640,11 @@ int JournalLogCommand(const std::vector<std::wstring>& args, std::string* out, s
             else if (a == L"--field") f.fields.push_back(v);
             else if (a == L"--op-id") f.opIds.push_back(v);
             else if (a == L"--batch") f.batches.push_back(v);
+            else if (a == L"--code") f.codes.push_back(v);
+            else if (a == L"--status") {
+                if (Lower(v) != "refused" && Lower(v) != "saved" && Lower(v) != "save_refused") return bad("--status is refused, saved or save_refused");
+                f.statuses.push_back(v);
+            }
             else {
                 if (Lower(v) != "asked" && Lower(v) != "ripple") return bad("--cause is asked or ripple");
                 f.causes.push_back(v);
@@ -662,6 +689,21 @@ int JournalLogCommand(const std::vector<std::wstring>& args, std::string* out, s
         pick.push_back(i);
     }
     if (f.last && pick.size() > f.last) pick.erase(pick.begin(), pick.end() - static_cast<std::ptrdiff_t>(f.last));
+    // A rollback plan has nothing to undo for a refused op or save: they are left out (after --last, so it counts what was asked for).
+    size_t refusedSelected = 0;
+    if (plan) {
+        std::vector<size_t> kept;
+        for (size_t i : pick) {
+            if (IsRefused(all[i].header)) ++refusedSelected;
+            else kept.push_back(i);
+        }
+        if (refusedSelected && kept.empty()) {
+            *err += "log: only refused groups were selected (" + std::to_string(refusedSelected) + "): a refused op or save changed nothing, so there is nothing to roll back\n";
+            return 1;
+        }
+        if (refusedSelected) *err += "log: " + std::to_string(refusedSelected) + " refused group(s) left out of the plan (they changed nothing)\n";
+        pick = std::move(kept);
+    }
     size_t tornSelected = 0;
     for (size_t i : pick) tornSelected += all[i].torn;
     if (tornSelected) {
@@ -684,6 +726,7 @@ int JournalLogCommand(const std::vector<std::wstring>& args, std::string* out, s
     auto headerOf = [&](const Group& g) {
         Value h = g.header;
         if (g.torn) h.Set("torn", Value::Bool(true));
+        if (!h.Find("status")) h.Set("status", Value::Str("saved"));
         return h;
     };
 
@@ -824,13 +867,14 @@ int JournalLogCommand(const std::vector<std::wstring>& args, std::string* out, s
                 }
             }
         } else {
-            *out += "op_id,time,op,plugin,how,batch,seq,entries,asked,ripple,input,output,input_sha256,output_sha256,torn\n";
+            *out += "op_id,time,op,plugin,how,batch,seq,entries,asked,ripple,input,output,input_sha256,output_sha256,torn,status,code,dry_run,message\n";
             for (size_t i : pick) {
                 const Value& h = all[i].header;
                 *out += CsvField(StrOf(h, "op_id")) + "," + CsvField(StrOf(h, "time")) + "," + CsvField(StrOf(h, "op_name")) + "," + CsvField(StrOf(h, "plugin")) + "," +
                         CsvField(StrOf(h, "how")) + "," + CsvField(StrOf(h, "batch")) + "," + CsvField(StrOf(h, "seq")) + "," + CsvField(StrOf(h, "entries")) + "," +
                         CsvField(StrOf(h, "asked")) + "," + CsvField(StrOf(h, "ripple")) + "," + CsvField(StrOf(h, "input")) + "," + CsvField(StrOf(h, "output")) + "," +
-                        CsvField(StrOf(h, "input_sha256")) + "," + CsvField(StrOf(h, "output_sha256")) + "," + (all[i].torn ? "torn" : "") + "\n";
+                        CsvField(StrOf(h, "input_sha256")) + "," + CsvField(StrOf(h, "output_sha256")) + "," + (all[i].torn ? "torn" : "") + "," + CsvField(StatusOf(h)) + "," + CsvField(StrOf(h, "code")) + "," +
+                        (BoolOf(h, "dry_run") ? "dry_run" : "") + "," + CsvField(StrOf(h, "message")) + "\n";
             }
         }
         return 0;
@@ -846,6 +890,20 @@ int JournalLogCommand(const std::vector<std::wstring>& args, std::string* out, s
         }
         *out += "op " + StrOf(h, "op_id") + "  " + LocalText(StrOf(h, "time")) + "  " + StrOf(h, "op_name") + "  [" + StrOf(h, "how") + "]  batch " + StrOf(h, "batch") + " #" +
                 StrOf(h, "seq") + (g.torn ? "  [TORN]" : "") + "\n";
+        if (IsRefused(h)) {
+            *out = out->substr(0, out->size() - 1) + "  [" + (StatusOf(h) == "save_refused" ? "SAVE REFUSED" : "REFUSED") + " " + StrOf(h, "code") + "]" +
+                   (BoolOf(h, "dry_run") ? "  (dry run)" : "") + "\n";
+            *out += "  plugin " + StrOf(h, "plugin") + ": " + StrOf(h, "input") + "\n";
+            *out += "  op " + Short(JsonOf(*h.Find("op")), 300) + "\n";
+            *out += "  refused (" + StrOf(h, "code") + "): " + StrOf(h, "message") + "\n";
+            if (const Value* ns = h.Find("not_saved"); ns && !ns->Items().empty()) {
+                std::string names;
+                for (const Value& x : ns->Items()) names += (names.empty() ? "" : ", ") + StrOf(x, "op");
+                *out += "  not saved: " + std::to_string(ns->Items().size()) + " other op(s) of the call (" + Short(names, 200) + ")\n";
+            }
+            *out += "\n";
+            continue;
+        }
         *out += "  plugin " + StrOf(h, "plugin") + ": " + StrOf(h, "input") + "  ->  " + StrOf(h, "output") + "\n";
         *out += "  op " + Short(JsonOf(*h.Find("op")), 300) + "\n";
         *out += "  " + StrOf(h, "entries") + " entr" + (StrOf(h, "entries") == "1" ? "y" : "ies") + ": " + StrOf(h, "asked") + " asked, " + StrOf(h, "ripple") + " ripple";

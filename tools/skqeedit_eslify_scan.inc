@@ -195,6 +195,7 @@ int CmdEslifyScan(const std::vector<std::wstring>& args) {
         std::string docWriteErr;
         OutputArgs dry;
         dry.dryRun = true;
+        dry.journalRefusals = false;  // probes of the eslify command, not ops the user asked for
         dry.data = data;
         // plugins
         for (const PluginRef& p : plugins) {

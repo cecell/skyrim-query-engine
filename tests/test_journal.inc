@@ -349,7 +349,7 @@ void TestJournalBatch() {
     CHECK(Count(dir, {L"--op-id", W(StrAt(*g[1].Find("op"), "op_id"))}) == 1);
 }
 
-// Dry runs, refused ops and refused saves write nothing (CLI); a journal that cannot be written is a warning.
+// A dry run that goes through writes nothing, a refused op and a refused save only their own groups (CLI); a journal that cannot be written is a warning.
 void TestJournalNothingWritten() {
     using namespace jn;
     auto dir = Folder("nothing");
@@ -363,15 +363,19 @@ void TestJournalNothingWritten() {
     Value r = RunJson(base + L"--ops " + Q(dir / L"ops.json") + L" --dry-run " + j);
     CHECK(OkOf(r));
     CHECK(Lines(dir).empty());
-    // a refused op
+    // a refused op, and a refused save, are journaled (their own groups, no entries); nothing is written
     r = RunJson(base + L"--ops " + Q(dir / L"bad.json") + L" --out " + Q(dir / L"x.esp") + L" " + j);
     CHECK(!OkOf(r));
-    CHECK(Lines(dir).empty() && !std::filesystem::exists(dir / L"x.esp"));
-    // a refused save: the output exists, no --overwrite
+    CHECK(!std::filesystem::exists(dir / L"x.esp"));
     WriteBytes(dir / L"taken.esp", in);
     r = RunJson(base + L"--ops " + Q(dir / L"ops.json") + L" --out " + Q(dir / L"taken.esp") + L" " + j);
     CHECK(!OkOf(r) && !StrAt(r, "save_error").empty());
-    CHECK(Lines(dir).empty() && ReadBytes(dir / L"taken.esp") == in);
+    CHECK(ReadBytes(dir / L"taken.esp") == in);
+    {
+        auto refusals = Groups(dir);
+        CHECK(refusals.size() == 2 && StrAt(*refusals[0].Find("op"), "status") == "refused" && StrAt(*refusals[1].Find("op"), "status") == "save_refused");
+    }
+    std::filesystem::remove_all(dir / L"journal");
     // --no-journal
     r = RunJson(base + L"--ops " + Q(dir / L"ops.json") + L" --out " + Q(dir / L"nj.esp") + L" --no-journal " + j);
     CHECK(OkOf(r) && Lines(dir).empty() && std::filesystem::exists(dir / L"nj.esp"));

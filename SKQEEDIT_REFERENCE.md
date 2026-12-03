@@ -924,8 +924,8 @@ skqeedit log [filters] [--json | --csv | --entries | --raw | --rollback-plan [--
 skqeedit <any command that saves> ... [--journal <folder>] [--no-journal] [--journal-records N]
 ```
 
-Every op that changed a saved plugin is journaled, once the save that holds it has succeeded. A dry run, a refused op and a
-refused save write nothing. One op is one group with a unique `op_id`; an `apply --ops` file of several ops gives each its own
+Every op that changed a saved plugin is journaled, once the save that holds it has succeeded. A successful dry run writes
+nothing; a refused op and a refused save are journaled too (below, "Refusals"). One op is one group with a unique `op_id`; an `apply --ops` file of several ops gives each its own
 group, in order, all with the same `batch` id (every group written by one process carries that process's batch id, so a
 command that writes several plugins, `--dependents` or `eslify run`, links its groups by it). A group is written under a lock
 file, in one buffer when it is small (past a few MB its entries wait in a temp file and are copied in chunks, still under the
@@ -950,7 +950,8 @@ folder, then are written naming the file written there). Not journaled: commands
 A group's header line (`"line":"op"`): `op_id`, `batch`, `seq` (the op's place in its call), `time` (UTC, ms), `skqeedit`
 and `commit`, `how` (`apply`, `flag`, `new-plugin`, `check --fix`, `edit menu`, `eslify run`, `eslify patch`), `op_name`, `op`
 (exactly as given; a restore op's bytes are in the entries), `plugin`, `input` and `input_sha256` (the plugin the call started from),
-`output`, `output_name` and `output_sha256` (the file written; in a batch every op carries the batch's input and output), `entries`,
+`output`, `output_name` and `output_sha256` (the file written; in a batch every op carries the batch's input and output), `status`
+(`saved`; a group written before the field existed reads as saved), `entries`,
 `asked`, `ripple`, `warnings`, and for an op that changed many records `mode`, `snapshot`, `snapshot_sha256` (below).
 
 An entry line (`"line":"entry"`) carries the `op_id` and `n`, and a `kind`:
@@ -985,6 +986,29 @@ values and no bytes; and the journal keeps a compressed snapshot of the file as 
 snapshot. (A renumbering of every record of an 84 MB plugin takes about as long with the journal as without it.) Group lines
 and the snapshots are written to disk as they are made, not held in memory.
 
+**Refusals.** An op that is refused, and a save that fails or is refused, are written as a group of their own, with a commit line
+like any group and no entries (nothing changed). The header has the fields above, minus `output`, `output_name` and `output_sha256`
+(nothing was written), and: `status` `refused` (an op) or `save_refused` (the save), `code` and `message` (the refusal as the
+result gave it: `bad_value`, `linked_subrecord`, `readback`, ...; a refused save has code `save_refused` and the save's message),
+`seq` (the refused op's place in its call, 1 for the first) and `batch_size` (the ops in the call), `dry_run: true` when the call was
+a dry run (a refusal in a dry run is a rejection all the same; a successful dry run writes nothing), and `not_saved`: the other ops
+of the call that were applied in memory and not saved, as given, each with no entries. A call stops at its first refusal and saves
+nothing, so an `apply` of five ops whose third is refused is one group: the third op as `op`, `seq` 3, `batch_size` 5, and `not_saved`
+holding the first two (the ops after the third never ran and are not listed). A refused save has `op_name` `save`, `op`
+`{"op":"save","output":<the file it was to write>}` and every op of the call in `not_saved`. In the edit menu a refused op stops
+nothing (the earlier ops stay in the session), so its group has an empty `not_saved`; a refused `/save` lists the session's unsaved
+ops. `--no-journal` writes nothing, refusals included, and a journal that cannot be written is a warning (the refusal stands all the
+same). The probes a command makes for itself (`eslify plan` / `scan`, the dependents' probes of a `--dependents` run) are not journaled
+when refused; the target's own refusal is.
+
+```
+{"line":"op","op_id":"o20261204T101500-4120-1-a3f9","status":"refused","batch":"b20261204T101500-4120-77c1","seq":3,"batch_size":5,
+ "time":"2026-12-04T10:15:00.412Z","skqeedit":"0.97","commit":"72cae4e","how":"apply","dry_run":true,"op_name":"set","op":{"op":"set",...},
+ "code":"bad_value","message":"...","plugin":"X.esp","input":"C:\mods\X.esp","input_sha256":"...",
+ "not_saved":[{"op":"set",...},{"op":"set",...}],"entries":0,"asked":0,"ripple":0,"warnings":[]}
+{"line":"end","op_id":"o20261204T101500-4120-1-a3f9","entries":0}
+```
+
 Filters, all combinable (a group is listed when it passes every filter given; a filter given twice takes either value):
 
 | filter | selects |
@@ -996,15 +1020,20 @@ Filters, all combinable (a group is listed when it passes every filter given; a 
 | `--form Owner.esm:XXXXXX`, `--edid X`, `--type NPC_` | an entry of that record (a record inside a removed or added group counts; the owner may be the output's own file name) |
 | `--field DATA.value` | an entry of that field (`DATA` selects `DATA.value` too; `CTDA[0].run_on` is `CTDA.run_on`); `--field NAME` also finds a record that went with its group and holds a NAME |
 | `--cause asked` / `ripple` | entries of that cause |
+| `--status refused` / `saved` | groups that were refused (an op or a save; `save_refused` alone takes the refused saves) or saved |
+| `--code C` | groups with that refusal code (`bad_value`, `save_refused`, ...) |
 
 The op filters (`--op`, `--op-id`, `--batch`, `--plugin`, time) select groups; the entry filters (`--form`, `--edid`,
 `--type`, `--field`, `--cause`) must all hold for one entry, and a group is listed when it has such an entry (only those
 entries are shown). Output: text grouped by op (header, then its entries; `--raw` adds bytes), `--json` (a list of
 `{"op":header,"entries":[..]}`), `--csv` (one row per op), `--entries` (one row per entry; with `--json` a list of entries
 carrying their op's id, time and name). String table entries are marked `(not restorable)`. Exit code 0 when something was
-found, 1 when nothing was, 2 for a usage problem.
+found, 1 when nothing was, 2 for a usage problem. Refused groups show in the text (`[REFUSED code]`, `(dry run)`, the message, what
+was not saved), in `--json` (their header, `status` on every group, `saved` for old ones), and in `--csv` (columns `status`,
+`code`, `dry_run`, `message` after `torn`). An entry filter selects no refused group (they have no entries).
 
-`--rollback-plan` writes an `apply` ops file that restores the before state of the selected ops (whole groups, last first):
+`--rollback-plan` ignores refused groups (they changed nothing; a note on stderr counts them, and when only refused groups were
+selected it says so and writes no plan, exit 1). `--last N` counts them before they are left out. It writes an `apply` ops file that restores the before state of the selected ops (whole groups, last first):
 one `restore` op per journaled op, with a `note` that names the op and the SHA-256 the file held after it. It is never
 applied automatically; read it, then `skqeedit apply <the output> --ops plan.json --out <restored>`. It is made only when:
 the output file on disk has the SHA-256 the last selected op left; the selected ops are the latest ops of that file in the

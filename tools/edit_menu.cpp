@@ -408,6 +408,10 @@ private:
     void Error(const std::string& s) { con::Out("  " + std::string(con::Red()) + s + con::Reset() + "\n"); }
     void Good(const std::string& s) { con::Out("  " + std::string(con::Green()) + s + con::Reset() + "\n"); }
 
+    // A refused op, or a refused save (with the session's unsaved ops), goes into the journal; a failure to write it is a note.
+    void JournalRefusedOp(const Value& op, const OpResult& res);
+    void JournalRefusedSave(const std::string& why, const fs::path& out);
+
     enum class Outcome { Done, Refused, Kept };
     Outcome Apply(Value op, OpResult* res, bool* eof);
     bool Question(const std::string& kind, const std::string& message, bool* yes, bool* eof);
@@ -678,7 +682,10 @@ Menu::Outcome Menu::Apply(Value op, OpResult* res, bool* eof) {
             }
             return Outcome::Done;
         }
-        if (res->confirm.empty()) return Outcome::Refused;
+        if (res->confirm.empty()) {
+            JournalRefusedOp(op, *res);
+            return Outcome::Refused;
+        }
         bool yes = false;
         if (!Question(res->confirm, res->message, &yes, eof)) return Outcome::Kept;
         if (!yes) return Outcome::Kept;
@@ -687,7 +694,33 @@ Menu::Outcome Menu::Apply(Value op, OpResult* res, bool* eof) {
         list.Items().push_back(Value::Str(res->confirm));
         op.Set("confirm", std::move(list));
     }
+    JournalRefusedOp(op, *res);
     return Outcome::Refused;
+}
+
+void Menu::JournalRefusedOp(const Value& op, const OpResult& res) {
+    skqe::edit::JournalRefusal jr;
+    jr.status = "refused";
+    jr.code = res.code;
+    jr.message = res.message;
+    jr.op = op;
+    jr.how = "edit menu";
+    jr.input = o_.plugin;
+    jr.editor = editor_.get();
+    if (const std::string jw = skqe::edit::JournalRefused(jr); !jw.empty()) Note("warning: " + jw);
+}
+
+void Menu::JournalRefusedSave(const std::string& why, const fs::path& out) {
+    skqe::edit::JournalRefusal jr;
+    jr.status = "save_refused";
+    jr.code = "save_refused";
+    jr.message = why;
+    for (const Logged& l : log_) jr.notSaved.push_back(l.op);
+    jr.how = "edit menu";
+    jr.input = o_.plugin;
+    jr.intendedOutput = out.wstring();
+    jr.editor = editor_.get();
+    if (const std::string jw = skqe::edit::JournalRefused(jr); !jw.empty()) Note("warning: " + jw);
 }
 
 void Menu::Edit(size_t i, bool* eof) {
@@ -934,6 +967,7 @@ void Menu::Save(const std::string& arg, bool* eof) {
     }
     std::string why;
     if (!GuardOutput(Wd(arg), o_.data, &why)) {
+        JournalRefusedSave(why, Wd(arg));
         Refuse(why, eof);
         return;
     }
@@ -943,6 +977,7 @@ void Menu::Save(const std::string& arg, bool* eof) {
     // The input by file identity (a hard link is the input too).
     const bool sameFile = fs::exists(out, ec) && fs::equivalent(out, input, ec);
     if (sameFile && !o_.overwrite) {
+        JournalRefusedSave("refused: that is the input plugin; save to another file, or start the menu with --overwrite to write onto it", out);
         Refuse("refused: that is the input plugin; save to another file, or start the menu with --overwrite to write onto it", eof);
         return;
     }
@@ -956,6 +991,7 @@ void Menu::Save(const std::string& arg, bool* eof) {
         SaveOptions so;
         so.overwrite = o_.overwrite;
         if (!editor_->Save(out.wstring(), so, &why)) {
+            JournalRefusedSave(why, out);
             Refuse("not saved: " + why, eof);
             return;
         }
@@ -982,6 +1018,7 @@ void Menu::Save(const std::string& arg, bool* eof) {
     SaveOptions so;
     so.overwrite = true;
     if (!editor_->Save(temp, so, &why)) {
+        JournalRefusedSave(why, out);
         Refuse("not saved: " + why, eof);
         return;
     }
