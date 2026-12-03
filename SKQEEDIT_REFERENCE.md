@@ -170,6 +170,17 @@ its follower to come, is a warning, not a refusal.
 | `R-PERK-001` | error | a PERK entry's PRKC below the tab count (third byte) of its DATA | a set of either is checked against the other |
 | `R-PACK-001` | error | a procedure's PKC2 names one of the first PKCU data inputs (255: none) | a set of PKC2, or of PKCU by raw bytes, is checked against the other |
 
+Every op that changes a record is judged, not only these three (`add-record`, `add-condition`, `move-sub`, ...): a new
+finding is refused (`force` passes it), and a copy keeps what its source held. Bytes are judged like values: `set` with
+`raw` or `raw:`, and `add-sub` with `raw`, are refused for a value the game breaks on, so these rules also exist for
+values: `R-HDPT-001` (NAM0), `R-SCEN-001` (ANAM type), `R-LAND-001` (quadrant), `R-MGEF-001` (archetype) as errors,
+`R-BPTD-001`, `R-WEAP-001` and `R-PROJ-001` as warnings. Only the leader itself may be added bare; an add that splits a
+pair is refused, and the save refuses a record that is still unfinished (a bare leader): finish the group, or add the
+leader with `force`. `R-QUST-001` follows the alias type in force (the last of ALFR, ALFA, ALFE, ALCO, ALEQ, ALUA, ALNA);
+`R-REFR-004` also checks that LNAM and INAM stand right after XRMR in that order; `R-PACK-001` also refuses a PKC2 that
+no input has; `R-CELL-001` also covers MHDT before DATA; `R-PERK-001` also covers a condition that goes to a tab the entry
+does not have. `add-condition` on a function with a text parameter needs `cis1` / `cis2` (`force` passes).
+
 The text-parameter functions are the ones in `src/edit/ctda_param_types.inc` (425, 447, 629, 630, 675 and the others
 there), except 53 and 79: Bethesda's plugins hold 79 in 31 conditions with no CIS2. The values and sizes in these rules are
 behaviours of the game's loader as measured, not the Creation Kit's own checks, so a plugin the Creation Kit saved may

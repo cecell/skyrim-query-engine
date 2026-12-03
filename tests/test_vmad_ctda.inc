@@ -279,7 +279,7 @@ void TestAddConditionNested() {
     CHECK(!r.ok && r.code == "not_found");
 
     // PERK: an entry point's conditions follow its PRKC (tab).
-    Bytes perk = Join({Sub("EDID", Str("P")), Sub("DATA", Bytes(5, 0)), Sub("PRKE", Bytes{2, 0, 0}), Sub("DATA", Bytes{0, 0, 0}),
+    Bytes perk = Join({Sub("EDID", Str("P")), Sub("DATA", Bytes(5, 0)), Sub("PRKE", Bytes{2, 0, 0}), Sub("DATA", Bytes{0, 0, 2}),  // two tabs, as its PRKCs use
                        Sub("PRKC", Bytes{0}), Sub("CTDA", Ctda(0, kOne, 72, 7)), Sub("PRKC", Bytes{1}), Sub("EPFT", Bytes{1}), Sub("PRKF", Bytes{})});
     Fixture p(ConditionPlugin("PERK", perk));
     r = p.ed->Apply(Op((std::string(R"({"op":"add-condition","form":"Test.esp:000804","list":{"after":"PRKC","occurrence":1},)") + cond + "}").c_str()));

@@ -12155,8 +12155,14 @@ const char* OpHelp() {
       refused: a quest alias's ALRT, ALFD, ALEA, ALCA / ALCL, ALNT without its ALFA, ALFE,
       ALEQ, ALCO, ALNA (R-QUST-001; removing the leader takes them along); XPPA with no XPRD
       (R-REFR-005); XWCU with no XWCN (R-REFR-003); XCZA with no XCZC / XCZR (R-REFR-002). A
-      leader added alone (XCZC / XCZR, XWCN, a patrol without its topic, a CTDA on a function
-      with a text parameter) is a warning to add the rest, not a refusal. Taking a follower
+      leader added alone (XCZC / XCZR, XWCN, the XPPA of a patrol before its topic, a CTDA on a
+      function with a text parameter) is a warning to add the rest, not a refusal, but only the
+      leader itself may be left bare (an add that splits a pair is refused), and the save refuses
+      the record until the group is whole (force on the add lets it through). Every op that changes
+      a record is judged the same way (add-record, add-condition, move-sub, ...); bytes are judged
+      like values (set raw, add-sub raw), so HDPT NAM0, SCEN ANAM, LAND quadrant, MGEF archetype
+      (R-HDPT-001, R-SCEN-001, R-LAND-001, R-MGEF-001) and the lower WEAP / PROJ / BPTD ones hold
+      for them too. add-condition on a function with a text parameter needs cis1 / cis2 (force). Taking a follower
       away from its leader is refused: XCZA from XCZC / XCZR, the last topic (PDTO) of a
       patrol, a CTDA's CIS1 / CIS2 (R-SHARED-001: functions 425, 447, 629, 630, 675 and the
       other text ones in ctda_param_types.inc); removing the leader takes the follower. XWCU
