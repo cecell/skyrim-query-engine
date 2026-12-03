@@ -1,6 +1,7 @@
 #include "edit/ops.h"
 #include "edit/check.h"
 #include "edit/counts.h"
+#include "edit/crash_rules.h"
 #include "edit/cycles.h"
 #include "edit/field_model.h"
 #include "edit/journal.h"
@@ -168,6 +169,10 @@ const Follower kFollowers[] = {
     // layer (index, colour, value, preset), an NPC's sound type (type, then sound / chance pairs), a weapon's
     // enchantment and its amount.
     {"QUST", "ALCO", "ALCA"}, {"QUST", "ALCO", "ALCL"},
+    // An alias's fill type and the subrecords that belong to it (stored through what the fill type made: without it the
+    // game writes to an invalid address): a reference's alias data, the find-matching-reference data, an event's data,
+    // a name's text.
+    {"QUST", "ALFA", "ALRT"}, {"QUST", "ALFE", "ALFD"}, {"QUST", "ALEQ", "ALEA"}, {"QUST", "ALNA", "ALNT"},
     {"PERK", "EPFT", "EPF2"}, {"PERK", "EPFT", "EPF3"}, {"PERK", "EPFT", "EPFD"},
     {"NPC_", "TINI", "TINC"}, {"NPC_", "TINI", "TINV"}, {"NPC_", "TINI", "TIAS"},
     {"NPC_", "CSDT", "CSDI"}, {"NPC_", "CSDT", "CSDC"}, {"NPC_", "CSDI", "CSDC"},
@@ -1363,8 +1368,29 @@ struct Editor::Impl {
         if (SigIs(changed, "XLRM") && !put("XRMR", 0, 2, 0x3FFF, occurrences("XLRM"), "XRMR.linked_rooms_count")) return false;
         if (SigIs(changed, "XWCU")) {
             size_t u = FindSub(b, "XWCU");
-            if (!put("XWCN", 0, 4, 0xFFFFFFFFull, u == SIZE_MAX ? 0 : b.subs[u].size / 16, "XWCN")) return false;
+            if (u == SIZE_MAX) {
+                // The velocities are gone: the count that is read with them goes too (an XWCN with no XWCU after it makes the
+                // game take the next subrecord for them).
+                for (size_t i = b.subs.size(); i-- > 0;)
+                    if (SigIs(b.subs[i].sig, "XWCN")) b.subs.erase(b.subs.begin() + static_cast<std::ptrdiff_t>(i));
+            } else if (!put("XWCN", 0, 4, 0xFFFFFFFFull, b.subs[u].size / 16, "XWCN")) {
+                return false;
+            }
             if (!put("XWCS", 0, 4, 0xFFFFFFFFull, u == SIZE_MAX ? 0 : b.subs[u].size / 16, "XWCS")) return false;
+        }
+        if ((SigIs(changed, "LNAM") || SigIs(changed, "INAM")) && (IsPlacedReferenceType(rt) || rt == "CELL")) {
+            // A room marker's bit 15 says an LNAM follows it and bit 14 an INAM: they follow the subrecords.
+            size_t x = FindSub(b, "XRMR");
+            int holders = 0;
+            for (const SubView& s : b.subs) holders += SigIs(s.sig, "XRMR");
+            if (x != SIZE_MAX && holders == 1 && b.subs[x].size >= 2) {
+                bool hasL = false, hasI = false;
+                for (size_t j = x + 1; j < b.subs.size() && (SigIs(b.subs[j].sig, "LNAM") || SigIs(b.subs[j].sig, "INAM") || SigIs(b.subs[j].sig, "XLRM")); ++j) {
+                    hasL = hasL || SigIs(b.subs[j].sig, "LNAM");
+                    hasI = hasI || SigIs(b.subs[j].sig, "INAM");
+                }
+                if (!put("XRMR", 0, 2, 0xC000, (hasL ? 0x8000u : 0u) | (hasI ? 0x4000u : 0u), "XRMR bits 15 / 14")) return false;
+            }
         }
         if (rt == "PACK" && (SigIs(changed, "ANAM") || SigIs(changed, "XNAM"))) {
             size_t xnam = FindSub(b, "XNAM"), pkcu = FindSub(b, "PKCU");
@@ -2537,6 +2563,7 @@ struct Editor::Impl {
             const LeafSpec spec = SpecOfPattern(rt, SigText(sig), "", pat);
             std::string why;
             if (!ParseLeafInput(spec, *val, nullptr, 0, &input, &why)) return Fail("bad_value", SigText(sig) + ": " + why);
+            if (!CheckEnumValue(spec, rt, SigText(sig), "", input, SigText(sig), BoolOr(op, "force", false))) return false;
         }
         if (!ResolveInput(*pat, &input)) return false;
         if (!CheckFormTarget(rt, sig, "", *pat, input, *val, BoolOr(op, "force", false))) return false;
@@ -3770,6 +3797,16 @@ struct Editor::Impl {
                 }
                 if (!CountSetFixes(rt, node, b.subs, target, bytes) && !linkedCount()) return false;
             }
+            if (bytes.empty() && IsPlacedReferenceType(rt) && SigIs(fp.sig, "XRGD") && !force) {
+                // The last bone gone: an XRGD with no bones is never written (the game divides by the bone count).
+                Warn(formText + ": XRGD has no bone left: the subrecord is removed");
+                Value rm = Value::Map();
+                for (const auto& m : op.Members())
+                    if (m.first != "op" && m.first != "field" && m.first != "raw" && m.first != "value") rm.Set(m.first, m.second);
+                rm.Set("sig", Value::Str("XRGD"));
+                if (fp.occurrence >= 0) rm.Set("occurrence", Value::Int(fp.occurrence));
+                return OpRemoveSub(rm);
+            }
             std::vector<SubView> oldSubs = b.subs;
             b.Replace(target, std::move(bytes));
             auto beforeTrace = TraceSubs(rt, node.formVersion(), e.localized_, oldSubs, cat);
@@ -3800,6 +3837,7 @@ struct Editor::Impl {
             if (!LvloStaysSorted(rt, fp.sig, oldSubs, b.subs, force)) return false;
             // A list that changed its length: the count that holds it follows (not when the subrecord is a count itself).
             if (linkedList.empty() && !SyncCounts(rt, b, fp.sig)) return false;
+            if (!CrashGuard(rt, oldSubs, b.subs, force, formText, false)) return false;
             PutRecord(path, WithBody(node, b));
             Changed(formText, "set", fieldText, before, after);
             return true;
@@ -3954,6 +3992,9 @@ struct Editor::Impl {
             Changed(formText, "unchanged", fieldText, JsonOf(leaf->value), JsonOf(leaf->value));
             return true;
         }
+        // A number outside the enumeration (decided here, once the bytes are known to differ: the value a field holds is
+        // never refused).
+        if (!CheckEnumValue(spec, rt, sigText, leaf->path, input, fieldText, force)) return false;
         // A value that fills a fixed-length window (STAT MNAM: four paths of 260 bytes) keeps the window: the text,
         // then zeros to its end.
         const bool inSlot = leaf->slot && leaf->slot >= leaf->size && !LeafHasFixedSize(*leaf->pattern);
@@ -4055,6 +4096,7 @@ struct Editor::Impl {
             }
         }
         if (!LvloStaysSorted(rt, fp.sig, oldSubs, b.subs, force)) return false;
+        if (!CrashGuard(rt, oldSubs, b.subs, force, formText, false)) return false;
         PutRecord(path, WithBody(node, b));
         Changed(formText, "set", fieldText, beforeJson, afterJson);
         return true;
@@ -4159,6 +4201,14 @@ struct Editor::Impl {
             empty.Set("raw", Value::Str("050002000000"));
             return OpAddSub(empty);
         }
+        if (IsPlacedReferenceType(rt) && SigIs(sig, "XRGD") && !op.Find("value") && !op.Find("raw")) {
+            // No bones given: one bone, zeroed (28 bytes). An XRGD with none is never written (the game divides by the count).
+            Value one = op;
+            one.Set("raw", Value::Str(std::string(56, '0')));
+            InnerStep checked(loadOnlyChecked_);
+            Warn(formText + ": XRGD added with one bone, all zero (28 bytes); set its bone values");
+            return OpAddSub(one);
+        }
         if (!op.Find("value") && !op.Find("raw") && cat.Find(rt, SigText(sig))) {
             // No value for a text field: the empty text, one NUL, as the Creation Kit writes it (in a localized plugin
             // a text field holds a string ID instead: left to the layout below).
@@ -4207,6 +4257,7 @@ struct Editor::Impl {
         b.Insert(at, sig, std::move(bytes));
         if (!CheckNeighbours(rt, node, oldSubs, b, BoolOr(op, "force", false))) return false;
         if (!SyncCounts(rt, b, sig)) return false;
+        if (!CrashGuard(rt, oldSubs, b.subs, BoolOr(op, "force", false), formText, true)) return false;
         if (!KeepsCellPlace(path, oldSubs, b.subs, BoolOr(op, "force", false), formText)) return false;
         if (rt == "WRLD" && SigIs(sig, "WNAM") && b.subs[at].size >= 4 && U32(b.subs[at].data) && !CheckWorldParent(stored, U32(b.subs[at].data))) {
             return false;
@@ -4430,6 +4481,7 @@ struct Editor::Impl {
         for (size_t k = gone.size(); k-- > 0;) b.subs.erase(b.subs.begin() + static_cast<std::ptrdiff_t>(gone[k]));
         for (const Sig& s : removedSigs)
             if (!SyncCounts(rt, b, s)) return false;
+        if (!CrashGuard(rt, oldSubs, b.subs, force, formText, false)) return false;
         if (!KeepsCellPlace(path, oldSubs, b.subs, force, formText)) return false;
         PutRecord(path, WithBody(node, b));
         Changed(formText, "remove-sub", removed, before, "");
@@ -10319,6 +10371,7 @@ struct Editor::Impl {
     }
 
 #include "edit/ops_conditions.inc"
+#include "edit/ops_crash.inc"
 #include "edit/ops_scripts.inc"
 #include "edit/ops_clean.inc"
 #include "edit/ops_items.inc"
@@ -11919,7 +11972,12 @@ const char* OpHelp() {
       checked in its file in data (--data), else written with a warning. Enum
       names in any case. Flags: a list of names, or {"add":[..],"remove":[..]}.
       Any value: "raw:<hex>" for exact bytes. Asking for the value it already
-      shows changes nothing. Refused: a change of a value later data depends on
+      shows changes nothing. An enumeration takes the values it lists: another number
+      is refused (bad_value, the allowed values named; force writes it with a warning),
+      here and in add-sub with a value. The values the game itself takes decide where the
+      catalog has none or a shorter list: MGEF archetype 0 to 46, WEAP animation type 0 to 9,
+      WEAP / PROJ VNAM 0 to 4. Two leaves whose catalog list Bethesda's plugins go beyond
+      (a scroll's SPIT cast type, an AVIF CNAM) take other numbers with a warning. Refused: a change of a value later data depends on
       that gives that data another layout (a union's key, a size; a change that
       keeps the layout is made), a catalog row whose layout is in question, a
       list's count (KSIZ ...) while the list is there; force accepts these.
@@ -11972,6 +12030,29 @@ const char* OpHelp() {
       text in the field's own table (force to write it anyway); 0 is empty.
       A plugin that isn't localized holds text: a string ID there is refused.
   {"op":"add-sub","form":F,"sig":"FULL","value":"Name"}   or "raw":"hex"
+  {"op":"add-sub","form":F,"sig":"XRGD"}
+      A placed reference's ragdoll: one zeroed 28-byte bone. An XRGD is never empty nor a size
+      that is not a multiple of 28 (the game divides by the bone count): set / add-sub of one
+      are refused (bad_value, R-REFR-001; force writes it with a warning), and a set of the
+      raw bytes to nothing (the last bone gone) removes the subrecord.
+      Record shapes the game reads by position are guarded in set, add-sub and remove-sub: a
+      change that makes a record break one of the R- rules of check that it did not break
+      before is refused (linked_subrecord for a leader and its follower, bad_value for a
+      value), and force writes it with a warning. Adding a follower with no leader is
+      refused: a quest alias's ALRT, ALFD, ALEA, ALCA / ALCL, ALNT without its ALFA, ALFE,
+      ALEQ, ALCO, ALNA (R-QUST-001; removing the leader takes them along); XPPA with no XPRD
+      (R-REFR-005); XWCU with no XWCN (R-REFR-003); XCZA with no XCZC / XCZR (R-REFR-002). A
+      leader added alone (XCZC / XCZR, XWCN, a patrol without its topic, a CTDA on a function
+      with a text parameter) is a warning to add the rest, not a refusal. Taking a follower
+      away from its leader is refused: XCZA from XCZC / XCZR, the last topic (PDTO) of a
+      patrol, a CTDA's CIS1 / CIS2 (R-SHARED-001: functions 425, 447, 629, 630, 675 and the
+      other text ones in ctda_param_types.inc); removing the leader takes the follower. XWCU
+      and XWCN go together (removing the velocities removes the count). A room marker's
+      XRMR bit 15 / 14 follows LNAM / INAM (added or removed: the bit is set or cleared);
+      a set of the bit that leaves it out of step with them is refused (R-REFR-004). Also:
+      MHDT only on an exterior cell (R-CELL-001), WTHR DALC at most four (R-WTHR-001), a
+      PERK entry's PRKC below its DATA tab_count, whichever of the two is set (R-PERK-001),
+      a PACK procedure's input (PKC2) among the first PKCU data inputs (R-PACK-001).
   {"op":"add-sub","form":F,"sig":"QNAM","value":{"Red":198,"Green":176,"Blue":168}}
       A structure from named values: the smallest layout that has them all,
       values not given left at zero (listed in a warning). With no value nor
