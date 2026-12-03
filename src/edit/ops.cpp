@@ -2164,6 +2164,39 @@ struct Editor::Impl {
                 return Fail("strings_exist", t.found[c].Where() + " exists: localizing would mix its entries into new tables; move it away first");
             }
         }
+        // "ids": a skqe dump-strings strings.json ({"<number>":{"text":..},...}): each text takes its number as its ID, so
+        // fields holding the same text share it. A field whose text is not in the file refuses the op.
+        std::map<std::string, uint32_t> idOfText;
+        const bool byIds = op.Find("ids") != nullptr;
+        if (byIds) {
+            const Value* iv = op.Find("ids");
+            if (!iv->IsString() || iv->AsString().empty()) return Fail("bad_op", "ids: the path of a dump-strings .strings.json file");
+            std::string text, err;
+            Value doc2;
+            std::wstring wpath(static_cast<size_t>(std::max(0, MultiByteToWideChar(CP_UTF8, 0, iv->AsString().c_str(), -1, nullptr, 0))), wchar_t(0));
+            if (!wpath.empty()) {
+                MultiByteToWideChar(CP_UTF8, 0, iv->AsString().c_str(), -1, wpath.data(), static_cast<int>(wpath.size()));
+                wpath.pop_back();
+            }
+            if (!ReadWhole(wpath, &text)) return Fail("not_found", "ids: cannot read " + iv->AsString());
+            if (text.size() >= 3 && static_cast<unsigned char>(text[0]) == 0xEF && static_cast<unsigned char>(text[1]) == 0xBB &&
+                static_cast<unsigned char>(text[2]) == 0xBF) {
+                text.erase(0, 3);
+            }
+            if (!ParseJson(text, &doc2, &err) || doc2.kind() != Value::Kind::Map) return Fail("bad_op", "ids: " + iv->AsString() + " is not a dump-strings strings.json (" + err + ")");
+            for (const auto& kv : doc2.Members()) {
+                const std::string& key = kv.first;
+                char* end = nullptr;
+                const unsigned long long n = std::strtoull(key.c_str(), &end, 10);
+                const Value* tx = kv.second.Find("text");
+                if (key.empty() || *end || n == 0 || n > 0xFFFFFFFFull || !tx || !tx->IsString()) {
+                    return Fail("bad_op", "ids: entry \"" + key + "\" is not a number from 1 with a text");
+                }
+                if (!idOfText.emplace(tx->AsString(), static_cast<uint32_t>(n)).second) {
+                    return Fail("bad_op", "ids: the text of " + key + " is listed under another number too");
+                }
+            }
+        }
         std::string others = OtherLanguages(lang);
         bool fromBsa = t.found[0].inBsa || t.found[1].inBsa || t.found[2].inBsa;
         // Start from empty tables: a BSA's old entries are not mixed in.
@@ -2194,7 +2227,13 @@ struct Editor::Impl {
             std::string text;
             if (!InlineToTable(p, n, where, &text)) return false;
             uint32_t id;
-            if (!NewStringId(lang, &id)) return false;
+            if (byIds) {
+                auto it = idOfText.find(text);
+                if (it == idOfText.end()) return Fail("not_in_ids", where + ": its text is not in the ids file: \"" + text.substr(0, 60) + "\"");
+                id = it->second;
+            } else if (!NewStringId(lang, &id)) {
+                return false;
+            }
             PutEntry(lang, c, id, text);
             PutU32(out->data(), id);
             return true;
@@ -12146,7 +12185,7 @@ const char* OpHelp() {
       it keeps Skyrim.esm as well. Values that look
       like FormIDs of this plugin the catalog doesn't mark refuse it unless force.
 )"
-           R"(  {"op":"localize"[,"language":"english"][,"force":true]}
+           R"(  {"op":"localize"[,"language":"english"][,"ids":"x.strings.json"][,"force":true]}
       Sets the localized flag: every text field the catalog marks gets its own
       new ID (from 1, file order; empty text is ID 0) and its text goes into
       the table the catalog names, UTF-8 (Windows-1252 text converted). EDID,
@@ -12155,6 +12194,10 @@ const char* OpHelp() {
       localized, loose tables of this plugin already there, text starting with
       an <ID=..> tag, bytes that are neither UTF-8 nor Windows-1252, fields
       whose table no Bethesda plugin confirms (force). INTV is not changed.
+      ids: the IDs come from a skqe dump-strings .strings.json instead: each
+      text takes its number there, so fields with the same text share an ID
+      (as Bethesda's tables do); a field whose text the file lacks refuses the
+      op (not_in_ids), and so does a text listed under two numbers.
   {"op":"delocalize"[,"language":"english"][,"force":true]}
       Clears the flag: every text field's ID becomes its text inline, the
       table's bytes as they are; ID 0 becomes empty text (one 00 byte). All or

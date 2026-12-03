@@ -6504,6 +6504,51 @@ void TestCopyIntoLocalized() {
     }
 }
 
+// localize "ids": each text takes the number a dump-strings strings.json gives it; fields with the same text share it.
+void TestLocalizeIds() {
+    LocDir d(L"skqeedit_tests_localize_ids");
+    Bytes book = Join({Sub("EDID", Str("B")), Sub("FULL", Str("Same")), Sub("CNAM", Str("Read me"))});
+    Bytes ring = Join({Sub("EDID", Str("Ring")), Sub("FULL", Str("Same")), Sub("DATA", Bytes{1, 0, 0, 0, 0, 0, 0, 0x3F})});
+    Bytes tes4 = Join({Sub("HEDR", Hedr(1.71f, 2, 0x802)), Sub("CNAM", Str("me"))});
+    Bytes plain = Join({Rec("TES4", 0, 0, tes4), Group(Label("BOOK"), 0, Rec("BOOK", 0, 0x00000801, book)),
+                        Group(Label("MISC"), 0, Rec("MISC", 0, 0x00000800, ring))});
+    WriteBytes(d.in / L"P.esp", plain);
+    auto idsFile = [&](const char* name, const std::string& json) {
+        std::filesystem::path p = d.root / name;
+        std::ofstream(p, std::ios::binary) << json;
+        return p.generic_string();
+    };
+    const std::string good = idsFile("good.json", R"({"5":{"text":"Same","forms":[]},"9":{"text":"Read me","forms":[]}})");
+    {
+        FileFixture f(d.in / L"P.esp");
+        OpResult r = f.ed->Apply(Op((R"({"op":"localize","ids":")" + good + R"("})").c_str()));
+        CHECK(r.ok);
+        SaveOptions so;
+        std::string why;
+        CHECK(f.ed->Save((d.out / L"P.esp").wstring(), so, &why));
+        Bytes out = ReadBytes(d.out / L"P.esp");
+        CHECK(SubId(out, 0x801, "FULL") == 5 && SubId(out, 0x800, "FULL") == 5 && SubId(out, 0x801, "CNAM") == 9);
+        CHECK(d.OutTable("P_english.STRINGS") == Table(0, {{5, "Same"}}));
+        CHECK(d.OutTable("P_english.DLSTRINGS") == Table(1, {{9, "Read me"}}));
+    }
+    {
+        // a text the file does not have
+        FileFixture f(d.in / L"P.esp");
+        const std::string missing = idsFile("missing.json", R"({"5":{"text":"Same"}})");
+        OpResult r = f.ed->Apply(Op((R"({"op":"localize","ids":")" + missing + R"("})").c_str()));
+        CHECK(!r.ok && r.code == "not_in_ids" && r.message.find("Read me") != std::string::npos);
+        CHECK(!f.ed->localized());
+        // not a strings.json; a text under two numbers; a number that is not one
+        for (const char* bad : {R"([1,2])", R"({"1":{"text":"Same"},"2":{"text":"Same"}})", R"({"x":{"text":"Same"}})", R"({"0":{"text":"Same"}})"}) {
+            const std::string pth = idsFile("bad.json", bad);
+            r = f.ed->Apply(Op((R"({"op":"localize","ids":")" + pth + R"("})").c_str()));
+            CHECK(!r.ok && r.code == "bad_op");
+        }
+        r = f.ed->Apply(Op(R"({"op":"localize","ids":"C:/no/such/file.json"})"));
+        CHECK(!r.ok && r.code == "not_found");
+    }
+}
+
 void TestLocalizeDelocalize() {
     LocDir d(L"skqeedit_tests_localize");
     // A plain plugin: BOOK (FULL, empty DESC as one 00 byte), MISC with cp1252 text, GMST s and i, a MISC with no FULL.
@@ -7984,6 +8029,7 @@ int wmain(int argc, wchar_t** argv) {
     TestLocalizedDamage();
     TestCopyIntoLocalized();
     TestLocalizeDelocalize();
+    TestLocalizeIds();
     TestCopiesIntoLocalizedOneWay();
     TestMapAndTablesStaged();
     TestDependency();
