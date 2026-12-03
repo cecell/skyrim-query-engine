@@ -2882,10 +2882,7 @@ bool ApplyDisplay(const std::string& disp, const Value& raw, const std::function
 
 RecordContext::RecordContext(const std::string& rt, int64_t formVersion, bool localized) {
     ctx_.rt = rt;
-    // Form version 0 is no version: no Bethesda record has it (their lowest is 14), and the mod records that do were
-    // written by tools with the SE layouts (a corpus survey of 53,158 plugins: 14 records, all SE). So it reads as the
-    // newest layouts, not the oldest.
-    ctx_.formVersion = formVersion == 0 ? kNewestFormVersion : formVersion;
+    ctx_.formVersion = formVersion;
     ctx_.localized = localized;
 }
 

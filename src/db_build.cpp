@@ -51,7 +51,7 @@ constexpr int kSchemaVersion = 19;  // 19: forms.id (kFormIdBase + plugin_no * 2
                                     // 12: tables / columns of the catalogue's new FormID fields (scol_onam, scpt_scro, flor.knam ...)
                                     // 11: NPC_ tables keep the 4th character (npc_, npc__snam); skqe_version; st_record_types
                                     // (the rb_* tables of --with rebuild are optional and need no new number)
-constexpr int kDmlVersion = 11;  // 11: form version 0 reads as the newest layouts; PERK.EPFD with EPFT absent or 0 is raw bytes. 10: NAVM.NVNM vertices as {x, y, z} floats, cover triangles and grid cell entries as numbers (navmesh module)
+constexpr int kDmlVersion = 11;  // 11: PERK.EPFD with EPFT absent or 0 is raw bytes. 10: NAVM.NVNM vertices as {x, y, z} floats, cover triangles and grid cell entries as numbers (navmesh module)
                                 // 9: COED +4 of an NPC_ owner is an xref (form_refs, COED.global_variable_or_rank);
                                 // -1 and 0 are none (no row)
                                 // 8: 8: audit 314: signed enums, ALCA none, value lists

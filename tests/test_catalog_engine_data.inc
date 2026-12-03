@@ -292,8 +292,6 @@ void TestAudit314Fields() {
     Bytes stat = Join({F32Bytes(30), U32Bytes(0), Bytes{1, 0, 0, 0}});
     CHECK(FieldJson(OneOf("STAT", {{"EDID", Str("S")}, {"DNAM", stat}}, 43), "DNAM") == R"({"max_angle":30.0,"material":null})");
     CHECK(FieldJson(OneOf("STAT", {{"EDID", Str("S")}, {"DNAM", stat}}, 44), "DNAM").find(R"("considered_snow":1)") != std::string::npos);
-    // Form version 0 (no version, written by a tool) reads as the newest layouts: the 12-byte DNAM keeps its snow flag.
-    CHECK(FieldJson(OneOf("STAT", {{"EDID", Str("S")}, {"DNAM", stat}}, 0), "DNAM").find(R"("considered_snow":1)") != std::string::npos);
     {
         Fixture f(OneOf("STAT", {{"EDID", Str("S")}, {"DNAM", stat}}, 43));
         CHECK(Same(f.Out(), OneOf("STAT", {{"EDID", Str("S")}, {"DNAM", stat}}, 43)));  // the unread bytes stay
