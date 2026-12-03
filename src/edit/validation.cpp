@@ -1,5 +1,6 @@
 // The validation layer of `skqeedit check`. See validation.h.
 #include "edit/nav_scan.h"
+#include "edit/crash_rules.h"
 #include "edit/persistence.h"
 #include "edit/validation.h"
 #include "edit/nav_geometry.h"
@@ -2075,6 +2076,16 @@ void ScenStartPhase(CodeCtx& c) {  // E-SCEN-009: an action's start phase (SNAM 
     }
 }
 
+// The R- rules: record shapes the game reads by position (crash_rules.h). One function serves them all; it reports the
+// issues of the rule id it was asked for.
+void CrashShape(CodeCtx& c) {
+    std::vector<SubView> subs;
+    for (size_t k = 0; k < c.rr.subs.size(); ++k)
+        if (c.rr.sigs[k] != "Record Header") subs.push_back(c.rr.subs[k]);
+    for (const CrashIssue& i : CrashIssues(c.rr.rt, subs))
+        if (c.rule->id == i.rule) c.Report(i.field, i.value, i.what);
+}
+
 struct CodeRule {
     const char* id;
     CodeFn fn;
@@ -2088,6 +2099,9 @@ const CodeRule kCodeRules[] = {
     {"D-QUST-008", QustLogEntries}, {"S-SHARED-105", QustCoct},    {"E-WTHR-005", WthrSize},      {"G-SHARED-002", ChanceSum},
     {"S-SHARED-051", VmadSize},    {"S-SHARED-013", CisOrder},    {"S-SHARED-151", CoedOwner},   {"E-SCEN-001", ScenAlias},
     {"E-SCEN-002", ScenAlias},     {"E-SCEN-009", ScenStartPhase},
+    {"R-REFR-001", CrashShape},    {"R-REFR-002", CrashShape},    {"R-REFR-003", CrashShape},    {"R-REFR-004", CrashShape},
+    {"R-REFR-005", CrashShape},    {"R-SHARED-001", CrashShape},  {"R-CELL-001", CrashShape},    {"R-WTHR-001", CrashShape},
+    {"R-PERK-001", CrashShape},    {"R-PACK-001", CrashShape},    {"R-QUST-001", CrashShape},
 };
 // Whole-file rules: A-ADDN-001, S-SHARED-011, S-TES4-002, S-TES4-006 (run in ValidateRecords).
 const char* const kFileRules[] = {"A-ADDN-001", "S-SHARED-011", "S-TES4-002", "S-TES4-006"};
