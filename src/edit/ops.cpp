@@ -11769,6 +11769,7 @@ std::vector<std::string> Editor::CountProblems() const {
         }
         std::vector<CountMismatch> old = Impl::BaselineOf(localized_, *data_->catalog, oldById, *rec, countsInherited_);
         for (const CountMismatch& x : NewCountMismatches(m, &old)) {
+            if (IsOverKey(x)) continue;  // a list longer than its count can say is R-SHARED-002's (as in the check after each op)
             char id[16];
             snprintf(id, sizeof(id), "%08X", rec->formId());
             out.push_back(doc_->name() + ":" + std::string(id).substr(2) + " " + SigText(rec->sig()) + ": " + x.what);
