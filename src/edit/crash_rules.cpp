@@ -177,7 +177,7 @@ void CellHeights(const std::vector<SubView>& subs, std::vector<CrashIssue>* out)
     for (const SubView& s : subs) {
         if (Is(s, "DATA")) {
             seenData = true;
-            if (s.size >= 1 && s.size <= 2) interior = (s.data[0] & 1) != 0;
+            if (s.size >= 1) interior = (s.data[0] & 1) != 0;  // the game reads the flags from the first byte at any size
         }
         if (!Is(s, "MHDT")) continue;
         if (interior)
@@ -241,13 +241,13 @@ void PackageInputs(const std::vector<SubView>& subs, std::vector<CrashIssue>* ou
     bool pastXnam = false;
     for (size_t k = 0; k < subs.size(); ++k) {
         const SubView& s = subs[k];
-        if (Is(s, "PKCU") && s.size >= 12 && count < 0) count = U32(s.data);
+        if (Is(s, "PKCU") && count < 0) count = s.size >= 4 ? static_cast<int64_t>(U32(s.data)) : 0;
         if (Is(s, "XNAM")) pastXnam = true;
         // the name entries (UNAM with its BNAM / PNAM) come after the inputs' IDs and are not inputs
         const bool named = k + 1 < subs.size() && Is(subs[k + 1], "BNAM");
         if (Is(s, "UNAM") && s.size >= 1 && !pastXnam && !named) ids.push_back(s.data[0]);
     }
-    if (count < 0) return;
+    if (count < 0) count = 0;  // no PKCU: no input is loaded
     for (const SubView& s : subs) {
         if (!Is(s, "PKC2") || s.size < 1 || s.data[0] == 0xFF) continue;
         const unsigned v = s.data[0];
@@ -281,12 +281,15 @@ void AliasFill(const std::vector<SubView>& subs, std::vector<CrashIssue>* out) {
         const char* leader;
     } kPairs[] = {{"ALRT", "ALFA"}, {"ALFD", "ALFE"}, {"ALEA", "ALEQ"}, {"ALCA", "ALCO"}, {"ALCL", "ALCO"}, {"ALNT", "ALNA"}};
     std::string current;  // the alias type in force
+    bool location = false;
     for (size_t k = 0; k < subs.size(); ++k) {
         const SubView& s = subs[k];
         if (IsAny(s, {"ALST", "ALLS"})) {
             current.clear();
+            location = Is(s, "ALLS");
             continue;
         }
+        if (location) continue;  // a location alias stores these without a type test
         if (IsAny(s, {"ALFR", "ALFA", "ALFE", "ALCO", "ALEQ", "ALUA", "ALNA"})) {
             current.assign(s.sig.data(), 4);
             continue;
@@ -313,8 +316,13 @@ void ValueEnums(const std::string& rt, const std::vector<SubView>& subs, std::ve
     for (const SubView& s : subs) {
         if (rt == "HDPT" && Is(s, "NAM0") && s.size >= 4 && U32(s.data) > 2)
             bad("R-HDPT-001", "NAM0", "part type", std::to_string(U32(s.data)), "0 to 2 (it picks the model slot the next subrecord is read through, unchecked)");
-        if (rt == "SCEN" && Is(s, "ANAM") && s.size == 2 && U16(s.data) > 2)
-            bad("R-SCEN-001", "ANAM", "action type", std::to_string(U16(s.data)), "0 to 2 (an action of another type is a null pointer the loader calls)");
+        if (rt == "HDPT" && Is(s, "NAM0") && s.size >= 1 && s.size < 4)
+            bad("R-HDPT-001", "NAM0", "part type", "a " + std::to_string(s.size) + "-byte number", "4 bytes (the game reads the number into a variable it does not clear, so the rest is garbage)");
+        // (the game reads two bytes: a subrecord of another size gives its first byte, a size of 0 is the closing marker)
+        if (rt == "SCEN" && Is(s, "ANAM") && s.size >= 1) {
+            const unsigned type = s.size == 2 ? U16(s.data) : s.data[0];
+            if (type > 2) bad("R-SCEN-001", "ANAM", "action type", std::to_string(type), "0 to 2 (an action of another type is a null pointer the loader calls)");
+        }
         if (rt == "LAND" && IsAny(s, {"ATXT", "BTXT"}) && s.size >= 5 && s.data[4] > 3)
             bad("R-LAND-001", std::string(s.sig.data(), 4).c_str(), "quadrant", std::to_string(s.data[4]), "0 to 3 (it indexes the land's texture layers, unchecked)");
         if (rt == "MGEF" && Is(s, "DATA") && s.size >= 68 && U32(s.data + 64) > 46)

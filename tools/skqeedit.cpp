@@ -2332,7 +2332,15 @@ int CmdCheck(const std::vector<std::wstring>& args) {
             puts("fix: refused, nothing saved");
             return 1;
         }
-        if (dryRun) return 0;
+        if (dryRun) {
+            // The save's own refusal (a count that does not match, a group left unfinished) answers a dry run too.
+            const std::string refusal = ed.CountRefusal();
+            if (!refusal.empty()) {
+                fprintf(stderr, "save: %s\n", refusal.c_str());
+                return 1;
+            }
+            return 0;
+        }
         SaveOptions so;
         so.overwrite = overwrite;
         if (!ed.Save(out, so, &why)) {

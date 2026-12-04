@@ -564,11 +564,11 @@ void TestCheckRules() {
     CHECK(RuleCount(AliasQuest("ALCO", {"ALCA", "ALCL"}), "R-QUST-001") == 0);
     // the rules are in the rule file as checked in code, with the severities the game's behaviour gives
     const RuleSet& rules = validation_tests::ShippedRules();
-    for (const char* id : {"R-REFR-001", "R-REFR-005", "R-CELL-001", "R-WTHR-001", "R-PERK-001", "R-PACK-001", "R-QUST-001"}) {
+    for (const char* id : {"R-REFR-001", "R-REFR-005", "R-CELL-001", "R-WTHR-001", "R-PERK-001", "R-QUST-001"}) {
         const ValidationRule* r = rules.Find(id);
         CHECK(r && r->status == "code" && r->severity == "error");
     }
-    for (const char* id : {"R-REFR-002", "R-REFR-003", "R-REFR-004", "R-SHARED-001"}) {
+    for (const char* id : {"R-REFR-002", "R-REFR-003", "R-REFR-004", "R-SHARED-001", "R-PACK-001"}) {
         const ValidationRule* r = rules.Find(id);
         CHECK(r && r->status == "code" && r->severity == "warning");
     }
@@ -778,7 +778,7 @@ void TestReviewShapes() {
     CHECK(RuleCount(OneRecord("PROJ", Join({Sub("EDID", Str("P")), Sub("VNAM", U32Bytes(5))})), "R-PROJ-001") == 1);
 }
 
-// The 80 Bethesda plugins hold no finding of any R- rule (when SKQE_BETH_PLUGINS names them).
+// The 80 Bethesda plugins (the others a folder holds are not scanned) hold no finding of any R- rule (when SKQE_BETH_PLUGINS names them).
 void TestBethesdaPluginsHoldNone() {
     const wchar_t* dir = _wgetenv(L"SKQE_BETH_PLUGINS");
     if (!dir) {
@@ -789,6 +789,7 @@ void TestBethesdaPluginsHoldNone() {
     for (const auto& e : std::filesystem::directory_iterator(dir)) {
         const std::wstring ext = e.path().extension().wstring();
         if (ext != L".esm" && ext != L".esp" && ext != L".esl") continue;
+        if (!skqe::profile::IsBethesdaPlugin(e.path().filename().string())) continue;  // the 80 only (a folder may hold others)
         CheckOptions o;
         o.data = std::wstring(dir) + L"\\";
         o.validation.rules = &validation_tests::ShippedRules();
@@ -804,6 +805,130 @@ void TestBethesdaPluginsHoldNone() {
     }
     CHECK(plugins >= 80);
     CHECK(found == 0);
+}
+
+
+// ---- review 2 ---------------------------------------------------------------------------------------------------------------
+
+// A carry op does not launder a group an earlier add-sub left unfinished; one the plugin came with is carried.
+void TestCarryAfterUnfinishedGroup() {
+    Bytes bare = PlacedPlugin(Join({Sub("NAME", U32Bytes(0x20)), Sub("DATA", Bytes(24, 0))}));
+    const char* ops[] = {R"({"op":"renumber","start":"000900"})", R"({"op":"change-formid","form":"Test.esp:000802","objectId":"000F95"})",
+                         R"({"op":"duplicate","form":"Test.esp:000802"})", R"({"op":"compact-light"})"};
+    for (const char* carry : ops) {
+        Fixture f(bare);
+        OpResult r = Run(f, Op1("add-sub", kRefForm, R"("sig":"XCZC","raw":"01000000")"));
+        CHECK(r.ok);
+        OpResult c = Run(f, carry);
+        if (!c.ok) printf("  carry op refused: %s %s %s\n", carry, c.code.c_str(), c.message.c_str());
+        if (c.ok && f.ed->CrashProblems().empty()) printf("  carry laundered the group: %s\n", carry);
+        CHECK(!c.ok || !f.ed->CrashProblems().empty());
+        CHECK(!c.ok || !f.ed->CountRefusal().empty());
+    }
+    {  // a plugin that comes in with a bare leader keeps saving after the same ops
+        Bytes broken = PlacedPlugin(Join({Sub("NAME", U32Bytes(0x20)), Sub("XCZC", U32Bytes(1)), Sub("DATA", Bytes(24, 0))}));
+        for (const char* carry : {ops[0], ops[1]}) {
+            Fixture f(broken);
+            OpResult c = Run(f, carry);
+            CHECK(c.ok);
+            if (!f.ed->CrashProblems().empty()) printf("  carry of an original finding refused: %s\n", carry);
+            CHECK(f.ed->CrashProblems().empty());
+        }
+        Fixture g(broken);
+        OpResult d = Run(g, ops[2]);
+        CHECK(d.ok && HasWarning(d, "carries findings"));
+    }
+}
+
+// What force wrote is one finding, not a count other adds reuse; Undo does not leave it behind.
+void TestForceAllowance() {
+    Bytes with1 = PlacedPlugin(Join({Sub("NAME", U32Bytes(0x20)), Sub("XRGD", Bytes(28, 0)), Sub("DATA", Bytes(24, 0))}));
+    Fixture f(with1);
+    CHECK(Run(f, Op1("set", kRefForm, "\"field\":\"XRGD\",\"raw\":\"" + Hex(Bytes(30, 0)) + "\",\"force\":true")).ok);
+    CHECK(f.ed->CrashProblems().empty());
+    // a second bad XRGD, unforced, is refused: the first one's allowance is not a licence
+    OpResult r = Run(f, Op1("add-sub", kRefForm, R"("sig":"XRGD","raw":"0000000000","after":"XRGD")"));
+    CHECK(!r.ok);
+    // undone, nothing is left over
+    CHECK(f.ed->Undo());
+    CHECK(f.ed->CrashProblems().empty());
+    OpResult again = Run(f, Op1("add-sub", kRefForm, R"("sig":"XRGD","raw":"0000000000","after":"XRGD")"));
+    CHECK(!again.ok);
+    // a forced half-built group is refused at the save whatever else happened
+    Bytes bare = PlacedPlugin(Join({Sub("NAME", U32Bytes(0x20)), Sub("DATA", Bytes(24, 0))}));
+    Fixture g(bare);
+    CHECK(Run(g, Op1("add-sub", kRefForm, R"("sig":"XCZC","raw":"01000000","force":true)")).ok);
+    CHECK(Run(g, Op1("add-sub", kRefForm, R"("sig":"XCZA","raw":"00000000")")).ok);
+    CHECK(Run(g, Op1("add-sub", kRefForm, R"("sig":"XCZR","raw":"01000000")")).ok);
+    CHECK(!g.ed->CrashProblems().empty());
+}
+
+// The game reads these values at any size: so do the rules.
+void TestRawOtherSizes() {
+    Bytes sc = OneRecord("SCEN", Join({Sub("EDID", Str("S")), Sub("ANAM", Bytes{0, 0})}));
+    for (const char* raw : {"07000000", "07", "070000"}) {
+        Fixture f(sc);
+        OpResult r = Run(f, Op1("set", kForm, std::string("\"field\":\"ANAM[0]\",\"raw\":\"") + raw + "\""));
+        if (r.ok) printf("  SCEN ANAM raw %s accepted\n", raw);
+        CHECK(!r.ok && r.message.find("R-SCEN-001") != std::string::npos);
+    }
+    {
+        Fixture f(sc);
+        CHECK(!Run(f, Op1("add-sub", kForm, R"("sig":"ANAM","raw":"07000000","after":"ANAM")")).ok);
+    }
+    Bytes hd = OneRecord("HDPT", Join({Sub("EDID", Str("H")), Sub("NAM0", U32Bytes(0)), Sub("NAM1", Str("a.tri"))}));
+    {
+        Fixture f(hd);
+        OpResult r = Run(f, Op1("set", kForm, R"("field":"NAM0","raw":"07")"));
+        CHECK(!r.ok && r.message.find("R-HDPT-001") != std::string::npos);
+    }
+    {  // an interior cell made so by a short DATA, then MHDT
+        Bytes cell = OneRecord("CELL", Join({Sub("EDID", Str("C")), Sub("DATA", Bytes{0, 0})}));
+        Fixture f(cell);
+        OpResult r = Run(f, Op1("set", kForm, R"("field":"DATA","raw":"010000")"));
+        (void)r;
+        OpResult m = Run(f, Op1("add-sub", kForm, "\"sig\":\"MHDT\",\"raw\":\"" + Hex(Bytes(1028, 0)) + "\""));
+        CHECK(!m.ok && m.message.find("R-CELL-001") != std::string::npos);
+    }
+    {  // PKCU shorter than 12 bytes, or gone: the procedure's input is judged all the same
+        Bytes pack = PackageWithInputs(2, 5);
+        Fixture f(pack);
+        OpResult r = Run(f, Op1("set", kForm, R"("field":"PKCU","raw":"01000000")"));
+        CHECK(!r.ok && r.message.find("R-PACK-001") != std::string::npos);
+        Fixture g(pack);
+        OpResult rm = Run(g, Op1("remove-sub", kForm, R"("sig":"PKCU")"));
+        CHECK(!rm.ok && rm.message.find("R-PACK-001") != std::string::npos);
+    }
+    // a location alias stores ALFD / ALEA with no type test
+    {
+        Bytes alias = Join({Sub("ALLS", U32Bytes(0)), Sub("ALID", Str("L")), Sub("FNAM", U32Bytes(0)), Sub("ALFD", U32Bytes(1)), Sub("ALEA", U32Bytes(1))});
+        Bytes q = OneRecord("QUST", Join({Sub("EDID", Str("Q")), Sub("ANAM", U32Bytes(1)), alias, Sub("ALED", Bytes{})}));
+        CHECK(RuleCount(q, "R-QUST-001") == 0);
+    }
+}
+
+// The dry run of the command line says what the save would say, for a forced half-built group as for a count.
+void TestDryRunCrashGate() {
+    const auto temp = TestTemp() / L"skqeedit_crash_dry";
+    std::filesystem::create_directories(temp);
+    const Bytes in = PlacedPlugin(Join({Sub("NAME", U32Bytes(0x20)), Sub("DATA", Bytes(24, 0))}));
+    {
+        std::ofstream o(temp / L"Test.esp", std::ios::binary);
+        o.write(reinterpret_cast<const char*>(in.data()), static_cast<std::streamsize>(in.size()));
+        std::ofstream lone(temp / L"lone.json");
+        lone << R"([{"op":"add-sub","form":"Test.esp:000802","sig":"XCZC","raw":"01000000","force":true}])";
+        std::ofstream follower(temp / L"follower.json");
+        follower << R"([{"op":"add-sub","form":"Test.esp:000802","sig":"XCZA","raw":"01000000","force":true}])";
+        std::ofstream good(temp / L"good.json");
+        good << R"([{"op":"add-sub","form":"Test.esp:000802","sig":"XCZC","raw":"01000000"},{"op":"add-sub","form":"Test.esp:000802","sig":"XCZA","raw":"01000000"}])";
+    }
+    for (const wchar_t* name : {L"lone.json", L"follower.json"}) {
+        Value v = RunJson(L"apply " + Q(temp / L"Test.esp") + L" --ops " + Q(temp / name) + L" --dry-run");
+        CHECK(!OkOf(v) && StrAt(v, "save_error").find("R-REFR-002") != std::string::npos);
+    }
+    Value v = RunJson(L"apply " + Q(temp / L"Test.esp") + L" --ops " + Q(temp / L"good.json") + L" --dry-run");
+    CHECK(OkOf(v));
+    std::filesystem::remove_all(temp);
 }
 
 }  // namespace crash_tests
@@ -830,5 +955,9 @@ void RunCrashRuleTests() {
     crash_tests::TestSaveGate();
     crash_tests::TestAddSplitsPair();
     crash_tests::TestReviewShapes();
+    crash_tests::TestCarryAfterUnfinishedGroup();
+    crash_tests::TestForceAllowance();
+    crash_tests::TestRawOtherSizes();
+    crash_tests::TestDryRunCrashGate();
     crash_tests::TestBethesdaPluginsHoldNone();
 }
