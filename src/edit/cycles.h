@@ -58,7 +58,7 @@ const CycleKind* CycleKindOf(const std::string& recordType);
 // The kinds that name a graph (the first of each family), in the order of the table.
 std::vector<const CycleKind*> CycleFamilies();
 // The first kind of the kind's family: the one whose graph, starts and groups are used.
-const CycleKind& FamilyOf(const CycleKind& kind);
+CycleKind FamilyOf(const CycleKind& kind);  // (by value: a row of the table, or the kind itself)
 // The rule ids of the kinds, in the order of the table.
 std::vector<std::string> CycleRuleIds();
 

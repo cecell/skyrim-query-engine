@@ -195,7 +195,7 @@ std::vector<const CycleKind*> CycleFamilies() {
     return out;
 }
 
-const CycleKind& FamilyOf(const CycleKind& kind) {
+CycleKind FamilyOf(const CycleKind& kind) {
     for (const CycleKind& k : CycleKinds())
         if (std::strcmp(k.type, kind.family) == 0) return k;
     return kind;
@@ -526,7 +526,13 @@ std::unique_ptr<LoadOrderGraph> LoadOrderGraph::Build(const std::vector<std::str
             for (int i = 0; i < 4; ++i) label[i] = static_cast<char>(l >> (8 * i));
             const CycleKind* kind = CycleKindOf(label);
             if (!kind) continue;
-            const size_t ki = static_cast<size_t>(&FamilyOf(*kind) - &kinds[0]);
+            const CycleKind family = FamilyOf(*kind);
+            size_t ki = 0;  // the family's row of the table
+            for (size_t q = 0; q < kinds.size(); ++q)
+                if (std::strcmp(kinds[q].type, family.type) == 0) {
+                    ki = q;
+                    break;
+                }
             for (const auto& rec : top->children) {
                 if (rec->isGroup) continue;
                 CycleFields cf;

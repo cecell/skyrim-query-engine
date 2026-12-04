@@ -1366,10 +1366,14 @@ void TestUpgradeLeIndexFix() {
         {  // a group made in the session on a clean record is still refused
             Fixture f(le(clean, index));
             f.ed->SetDataFolder(dir.wstring());
-            OpResult a = Run(f, Op1("add-sub", "Test.esp:000802", R"("sig":"XPRD","raw":"000000000000000000000000")"));
-            OpResult b = Run(f, Op1("add-sub", "Test.esp:000802", R"("sig":"XPPA","raw":"")"));
+            // (before the upgrade the record is 01000802 or, past the master list, 02000802: named by its stored number)
+            const std::string form = index == 1 ? "01000802" : "02000802";
+            OpResult a = Run(f, Op1("add-sub", form, R"("sig":"XPRD","raw":"000000000000000000000000")"));
+            OpResult b = Run(f, Op1("add-sub", form, R"("sig":"XPPA","raw":"")"));
+            if (!a.ok || !b.ok) printf("  session group on %s: %s %s\n", form.c_str(), a.ok ? b.code.c_str() : a.code.c_str(), a.ok ? b.message.c_str() : a.message.c_str());
+            CHECK(a.ok && b.ok);  // the group is made: it is the upgrade and the save that must refuse it
             OpResult r = Run(f, R"({"op":"upgrade-le"})");
-            CHECK(!a.ok || !b.ok || !r.ok || !f.ed->CrashProblems().empty());
+            CHECK(!r.ok || !f.ed->CrashProblems().empty());
         }
     }
     std::error_code ec;
