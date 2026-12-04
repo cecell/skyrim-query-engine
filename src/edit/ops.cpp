@@ -633,6 +633,8 @@ struct Editor::Impl {
     // Which record of the tree before the op each record that a FormID remap made was (RemapTree): the identity the crash
     // check follows, whatever order the remap leaves the records in.
     std::map<const Node*, const Node*> remapPairs_;
+    // The nodes the pairs name stay alive for the op: a node freed between two remaps could give its address to another one.
+    std::vector<NodePtr> remapKeep_;
 
     bool Fail(const char* code, std::string message) {
         res.ok = false;
@@ -6648,8 +6650,12 @@ struct Editor::Impl {
         std::vector<const Node*> records;
         std::function<void(const Node&)> walk = [&](const Node& n) {
             for (const auto& c : n.children) {
-                if (c->isGroup) walk(*c);
-                else records.push_back(c.get());
+                if (c->isGroup) {
+                    walk(*c);
+                } else {
+                    records.push_back(c.get());
+                    remapKeep_.push_back(c);  // (the pairs name it after the remap has replaced it)
+                }
             }
         };
         walk(doc.root());
@@ -6688,6 +6694,7 @@ struct Editor::Impl {
         for (size_t i = 0; i < records.size(); ++i)
             if (results[i]) {
                 replaced[records[i]] = results[i];
+                remapKeep_.push_back(results[i]);
                 auto from = remapPairs_.find(records[i]);  // remapped before in this op: the first one it was
                 remapPairs_[results[i].get()] = from == remapPairs_.end() ? records[i] : from->second;
             }
