@@ -185,22 +185,31 @@ add_library(skqe STATIC
     src/dump_strings.cpp)
 target_include_directories(skqe PUBLIC src)
 
-# The data files (patterns.json, ut_reference.sql, search_filters.txt) built
-# into the exe, so a release works on its own. Off for local builds: skqe then
-# reads them from SKQE_DATA or next to the exe, and editing one needs no build.
-# A file found on disk always wins over the built-in copy (see src/data_files.h).
+# The data files built into the exe, so a release works on its own. Off for local
+# builds: skqe then reads them from SKQE_DATA or next to the exe, and editing one
+# needs no build. A file found on disk always wins over the built-in copy (see
+# src/data_files.h); a file not built in is read from disk only.
 option(SKQE_EMBED_DATA "Build skqe's data files into the library" OFF)
+# Which files under data/ to build in (names, ';'-separated). The default is every file skqe reads;
+# a project that links the library and needs fewer can set a shorter list before adding skqe, e.g.
+# set(SKQE_EMBED_DATA_FILES patterns.json CACHE STRING "" FORCE).
+set(SKQE_EMBED_DATA_FILES_DEFAULT
+    patterns.json ut_reference.sql search_filters.txt dbq_families.json bash_tags.csv
+    bash_tags_analyzer.csv bash_tags_wb315.csv bethesda_plugins.txt wrye_bash_sse_tags.txt)
+set(SKQE_EMBED_DATA_FILES "${SKQE_EMBED_DATA_FILES_DEFAULT}" CACHE STRING
+    "With SKQE_EMBED_DATA=ON: the data/ files built in (names, ';'-separated)")
 if(SKQE_EMBED_DATA)
-    set(SKQE_DATA_FILES
-        ${CMAKE_CURRENT_SOURCE_DIR}/data/patterns.json
-        ${CMAKE_CURRENT_SOURCE_DIR}/data/ut_reference.sql
-        ${CMAKE_CURRENT_SOURCE_DIR}/data/search_filters.txt
-        ${CMAKE_CURRENT_SOURCE_DIR}/data/dbq_families.json
-        ${CMAKE_CURRENT_SOURCE_DIR}/data/bash_tags.csv
-        ${CMAKE_CURRENT_SOURCE_DIR}/data/bash_tags_analyzer.csv
-        ${CMAKE_CURRENT_SOURCE_DIR}/data/bash_tags_wb315.csv
-        ${CMAKE_CURRENT_SOURCE_DIR}/data/bethesda_plugins.txt
-        ${CMAKE_CURRENT_SOURCE_DIR}/data/wrye_bash_sse_tags.txt)
+    set(SKQE_DATA_FILES "")
+    foreach(name IN LISTS SKQE_EMBED_DATA_FILES)
+        if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/data/${name}" OR IS_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/data/${name}")
+            message(FATAL_ERROR "SKQE_EMBED_DATA_FILES: no file data/${name}")
+        endif()
+        list(APPEND SKQE_DATA_FILES "${CMAKE_CURRENT_SOURCE_DIR}/data/${name}")
+    endforeach()
+    if(NOT SKQE_DATA_FILES)
+        message(FATAL_ERROR "SKQE_EMBED_DATA=ON with an empty SKQE_EMBED_DATA_FILES")
+    endif()
+    message(STATUS "skqe: building in ${SKQE_EMBED_DATA_FILES}")
     # The list goes to the script joined with '|': a ';' on a POSIX shell's command line would end the command.
     string(REPLACE ";" "|" skqe_data_files_joined "${SKQE_DATA_FILES}")
     add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/embedded_data.cpp
