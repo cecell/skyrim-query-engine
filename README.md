@@ -17,6 +17,12 @@ anywhere: its data files are built in. It needs 64-bit Windows and nothing else.
 `skqe.exe` runs in a terminal. Double-clicking it only flashes a window, so open Command Prompt or
 PowerShell in its folder.
 
+**Linux:** build `skqe` from source ([BUILDING-LINUX.md](BUILDING-LINUX.md)). The commands are the
+same; paths in this README written `%LOCALAPPDATA%\skqe\...` are `~/.config/skqe` (settings) and
+`~/.local/share/skqe/...` (the dbq state, local databases, your own `search_filters.txt`) there, and
+the game's `plugins.txt` is found in its Proton prefix. Plugin, master, strings and asset names are
+matched ignoring case, as the game does. skqeedit is Windows-only for now.
+
 ## Quick start
 
 Run `skqe help` for an overview and `skqe help <command>` for any command. Then:

@@ -1,0 +1,76 @@
+# Building skqe on Linux
+
+skqe (the library and the `skqe` command) builds on Linux with GCC 13+ or Clang. The
+plugin writer (skqeedit), its tests, the query panel and the GUI are Windows-only for now.
+
+Tested on Ubuntu 24.04 (also under WSL 2): GCC 13.3, CMake 3.28, Ninja 1.11.
+
+## Packages
+
+```sh
+sudo apt install build-essential cmake ninja-build git
+```
+
+`git` is needed at configure time: CMake fetches bsa-reader, beth-asset-metadata and
+mimalloc from GitHub. Clang works too (`-DCMAKE_CXX_COMPILER=clang++ -DCMAKE_C_COMPILER=clang`).
+
+## Build and test
+
+```sh
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+ninja -C build
+./build/skqe_tests                       # patterns.json next to the exe
+./build/skqe_tests data/patterns.json    # or the repo's
+```
+
+Under WSL, build in the Linux filesystem (`~/src/...`), not on `/mnt/c`: it is many times
+faster. Game files on `/mnt/c` or `/mnt/d` read fine.
+
+Tests that need something only Windows has (sharing modes that show a file is held open,
+the Recycle Bin's size limits) print `skipped: <test>: <reason>` and do not count as failures.
+
+## CMake options that differ from Windows
+
+| Option | Linux default | Notes |
+|---|---|---|
+| `SKQE_EDIT` | `OFF` | skqeedit and its tests: not ported yet. |
+| `SKQE_MIMALLOC` | `AUTO` | As on Windows. |
+| `SKQE_FUZZ` | — | MSVC only (refused elsewhere). |
+
+The compiler flags are `-Wall -Wextra`; MSVC's (`/utf-8 /W4 /permissive- /EHsc`) apply only
+under MSVC, and the Windows system libraries (bcrypt, shell32, ole32, advapi32) only on Windows.
+
+## What is different on Linux
+
+All operating-system calls are in `src/platform/` (`platform.h`, with `platform_win.cpp`
+and `platform_posix.cpp`). Paths stay `std::wstring` inside skqe (UTF-32 on Linux); they are
+converted to UTF-8 at that boundary.
+
+**Paths are case-insensitive, as in the game.** Skyrim's paths ignore case and use `\`. On
+Linux every file skqe opens, lists or checks goes through `platform::ResolveCase`: `\` becomes
+`/`, and a part of the path that does not exist as spelled is matched, ignoring case, against
+its folder's entries (a per-folder index of lower-cased names, cached and rebuilt when the
+folder changes). So `--data`, plugin and master names, `Strings\`, BSAs and loose assets are
+found whatever their case on disk. When two entries differ only in case, the first in byte
+order wins.
+
+**Where things are:**
+
+| | Windows | Linux |
+|---|---|---|
+| settings.json | `%LOCALAPPDATA%\skqe` | `$XDG_CONFIG_HOME/skqe` (`~/.config/skqe`) |
+| dbq state (history, taught, build.log) | `%LOCALAPPDATA%\skqe\dbq` | `$XDG_DATA_HOME/skqe/dbq` (`~/.local/share/skqe/dbq`) |
+| local databases (`skqe db build --in local`) | `%LOCALAPPDATA%\skqe\db` | `$XDG_DATA_HOME/skqe/db` |
+| your own search_filters.txt | `%LOCALAPPDATA%\skqe` | `$XDG_DATA_HOME/skqe` |
+| Recycle Bin (snapshot pruning) | the shell's Recycle Bin | the freedesktop.org trash (`~/.local/share/Trash`, or `.Trash-$UID` on another mount) |
+| the game | the registry | `steamapps/common/Skyrim Special Edition` in a Steam library (`~/.steam/steam`, `~/.local/share/Steam`, the Flatpak Steam; libraries from `libraryfolders.vdf`) |
+| plugins.txt | `%LOCALAPPDATA%\Skyrim Special Edition` | the Proton prefix: `steamapps/compatdata/489830/pfx/drive_c/users/steamuser/AppData/Local/Skyrim Special Edition` |
+| My Games (Skyrim.ini) | Documents | the Proton prefix's `users/steamuser/Documents` |
+
+`SKQE_SETTINGS_DIR`, `SKQE_DBQ_STATE` and `SKQE_DATA` work as on Windows. Explicit `--data`
+and `--load-order` always work. `Skyrim.ccc` is read next to the game's exe, as on Windows.
+
+**Not available on Linux:** the "file still being written" check of `skqe db watch` (Linux has
+no sharing modes, so a deploy in progress is not seen until its files stop changing), and
+the same check when pruning an interrupted build's leftovers. Folder watching uses inotify
+(one watch per folder; a very large tree may need a higher `fs.inotify.max_user_watches`).
