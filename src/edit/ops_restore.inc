@@ -272,6 +272,7 @@
                         at.push_back(i);
                         doc.SetRoot(doc.Replaced(at, copy));
                         found = true;
+                        break;  // (the tree p and g belong to is gone: the loop condition would read it)
                     }
                     if (!found) return Fail("not_found", where + "no " + key + " there");
                 } else {
