@@ -7221,6 +7221,7 @@ void TestSyncThenRebuild(const std::wstring& patterns) {
 #include "test_ckregen_regen.inc"
 #include "test_counts.inc"
 #include "test_crash_rules.inc"
+#include "test_eczn_version.inc"
 
 // --- regenerate-locations -------------------------------------------------------------------------------------------
 
@@ -7953,6 +7954,7 @@ int wmain(int argc, wchar_t** argv) {
     if (_wgetenv(L"SKQE_ONLY_CRASH")) {
         // Just the crash-rule tests (a quick loop while working on them).
         RunCrashRuleTests();
+        RunEcznTests();
         RemoveTestTemp();
         printf("%d passed, %d failed\n", g_passed, g_failed);
         return g_failed ? 1 : 0;
@@ -8184,6 +8186,7 @@ int wmain(int argc, wchar_t** argv) {
     RunCkRegenTests();
     RunCountTests();
     RunCrashRuleTests();
+    RunEcznTests();
     RunJournalTests();
     RunCountWidthTests();
     RemoveTestTemp();

@@ -195,6 +195,14 @@ there), except 53 and 79: Bethesda's plugins hold 79 in 31 conditions with no CI
 behaviours of the game's loader as measured, not the Creation Kit's own checks, so a plugin the Creation Kit saved may
 still break one (`check` says which).
 
+## An encounter zone's max level below form version 39
+
+The game and the Creation Kit read an ECZN's DATA `max_level` as 0 on a record below form version 39. An op that leaves such a
+record with a max level it did not have before (`set` of the value, a raw `set` of DATA, any op that writes it) raises the
+record's form version to 44, what the Creation Kit writes every record at: nothing else of the header or the record changes. The
+result says so in a warning ("raised from form version N to 44"), the op's ripples list it (`form_version`), and the journal has the
+header change. A max level of 0, another field, another record type, and a record at form version 39 or above change nothing.
+
 ## Conditions: `set` of `CTDA[n].type_flags` and `CTDA[n].run_on`
 
 Both read their input as their kind does (see Value kinds): `run_on` takes its labels in any case (`"Subject"`, `"quest alias"`), its number as a

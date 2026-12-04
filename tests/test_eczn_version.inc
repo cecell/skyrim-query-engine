@@ -1,0 +1,107 @@
+// An encounter zone's max level below form version 39: the game and the Creation Kit read it as 0, so an op that leaves one
+// there raises the record to form version 44. Included by test_edit.cpp inside its namespace.
+
+namespace eczn_tests {
+
+// ECZN 000800 (own) of a given form version; DATA: owner, location, rank, min level, flags, max level (the tail only when asked).
+Bytes EcznPlugin(uint16_t version, int maxLevel, bool tail = true, int minLevel = 1) {
+    Bytes data = Join({U32Bytes(0), U32Bytes(0)});
+    if (tail) data = Join({data, Bytes{0, static_cast<uint8_t>(minLevel), 0, static_cast<uint8_t>(maxLevel)}});
+    return Join({Tes4WithSkyrim(), Group(Label("ECZN"), 0, Rec("ECZN", 0, 0x01000800, Join({Sub("EDID", Str("Z")), Sub("DATA", data)}), version))});
+}
+
+uint16_t VersionOf(const Bytes& file, uint32_t id) {
+    std::string err;
+    auto d = Document::FromMemory(file.data(), file.size(), "Test.esp", &err);
+    if (!d) return 0xFFFF;
+    const auto* found = d->Find(id);
+    return !found || found->empty() ? 0xFFFF : d->At((*found)[0])->formVersion();
+}
+
+const char* const kF = "Test.esp:000800";
+
+void TestEcznRaise() {
+    // below 39, a non-zero max level written: raised to 44, with a warning and a ripple
+    for (uint16_t old : {0, 38}) {
+        Fixture f(EcznPlugin(old, 0));
+        OpResult r = f.ed->Apply(Op((std::string(R"({"op":"set","form":")") + kF + R"(","field":"DATA[2].max_level","value":9})").c_str()));
+        if (!r.ok) printf("  set max_level: %s %s\n", r.code.c_str(), r.message.c_str());
+        CHECK(r.ok);
+        CHECK(VersionOf(f.Out(), 0x01000800) == 44);
+        CHECK(HasWarning(r, ("raised from form version " + std::to_string(old) + " to 44").c_str()));
+        bool ripple = false;
+        for (const auto& rp : r.ripples) ripple = ripple || (rp.form == kF && rp.field == "form_version");
+        CHECK(ripple);
+        CHECK(BytesOf(f.Out(), 0x01000800, "DATA").size() == 12 && BytesOf(f.Out(), 0x01000800, "DATA")[11] == 9);
+    }
+    // the same by raw bytes of the whole DATA, and with the tail absent (8 bytes) and added by the raw set
+    {
+        Fixture f(EcznPlugin(38, 0, false));
+        OpResult r = f.ed->Apply(Op((std::string(R"({"op":"set","form":")") + kF + R"(","field":"DATA","raw":"000000000000000000010007"})").c_str()));
+        CHECK(r.ok);
+        CHECK(VersionOf(f.Out(), 0x01000800) == 44);
+        CHECK(HasWarning(r, "raised from form version 38 to 44"));
+    }
+    // a max level of 0 stays as it is
+    {
+        Fixture f(EcznPlugin(38, 5));
+        OpResult r = f.ed->Apply(Op((std::string(R"({"op":"set","form":")") + kF + R"(","field":"DATA[2].max_level","value":0})").c_str()));
+        CHECK(r.ok);
+        CHECK(VersionOf(f.Out(), 0x01000800) == 38);
+        CHECK(!HasWarning(r, "raised from"));
+    }
+    // 39 and above keep their version
+    for (uint16_t v : {39, 44}) {
+        Fixture f(EcznPlugin(v, 0));
+        OpResult r = f.ed->Apply(Op((std::string(R"({"op":"set","form":")") + kF + R"(","field":"DATA[2].max_level","value":9})").c_str()));
+        CHECK(r.ok);
+        CHECK(VersionOf(f.Out(), 0x01000800) == v);
+        CHECK(!HasWarning(r, "raised from"));
+    }
+    // another field of an old record (one that already holds a max level the game ignores) is not the max level: untouched
+    {
+        Fixture f(EcznPlugin(38, 7));
+        OpResult r = f.ed->Apply(Op((std::string(R"({"op":"set","form":")") + kF + R"(","field":"DATA[2].min_level","value":3})").c_str()));
+        CHECK(r.ok);
+        CHECK(VersionOf(f.Out(), 0x01000800) == 38);
+        CHECK(!HasWarning(r, "raised from"));
+        Fixture g(EcznPlugin(38, 0));
+        CHECK(g.ed->Apply(Op((std::string(R"({"op":"set","form":")") + kF + R"(","field":"EDID","value":"Z2"})").c_str())).ok);
+        CHECK(VersionOf(g.Out(), 0x01000800) == 38);
+    }
+    // another record type of an old version: not touched
+    {
+        Bytes in = Join({Tes4WithSkyrim(), Group(Label("ACTI"), 0, Rec("ACTI", 0, 0x01000800, Sub("EDID", Str("A")), 38))});
+        Fixture f(in);
+        CHECK(f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"EDID","value":"B"})")).ok);
+        CHECK(VersionOf(f.Out(), 0x01000800) == 38);
+    }
+    // nothing else of the header moves: the version control fields and the flags stay
+    {
+        Fixture f(EcznPlugin(38, 0));
+        const Bytes before = f.Out();
+        CHECK(f.ed->Apply(Op((std::string(R"({"op":"set","form":")") + kF + R"(","field":"DATA[2].max_level","value":9})").c_str())).ok);
+        Bytes after = f.Out();
+        std::string e1, e2;
+        auto d1 = Document::FromMemory(before.data(), before.size(), "Test.esp", &e1);
+        auto d2 = Document::FromMemory(after.data(), after.size(), "Test.esp", &e2);
+        const Node* a = d1->At((*d1->Find(0x01000800))[0]);
+        const Node* b = d2->At((*d2->Find(0x01000800))[0]);
+        bool same = true;
+        for (size_t i = 0; i < kHeaderSize; ++i)
+            if (i != 20 && i != 21 && a->header[i] != b->header[i]) same = false;  // the version is the only header byte that moves
+        CHECK(same);
+        CHECK(a->header[20] == 38 && b->header[20] == 44 && b->header[21] == 0);
+    }
+    // an undo gives the old version back
+    {
+        Fixture f(EcznPlugin(38, 0));
+        CHECK(f.ed->Apply(Op((std::string(R"({"op":"set","form":")") + kF + R"(","field":"DATA[2].max_level","value":9})").c_str())).ok);
+        CHECK(f.ed->Undo());
+        CHECK(VersionOf(f.Out(), 0x01000800) == 38);
+    }
+}
+
+}  // namespace eczn_tests
+
+void RunEcznTests() { eczn_tests::TestEcznRaise(); }

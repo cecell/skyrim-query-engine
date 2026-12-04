@@ -430,6 +430,39 @@ void TestJournalRestoreCrashFinding() {
     CHECK(RolledBack(dir, {}, s.out, &ok) == in && ok);
 }
 
+// An ECZN raised from form version 38 to 44 by a max level written: the journal has the header change, tagged as the op's ripple, with
+// the bytes of the record before and after.
+void TestJournalEcznRaise() {
+    using namespace jn;
+    Bytes in = eczn_tests::EcznPlugin(38, 0);
+    auto dir = Folder("eczn_raise");
+    Saved s = Apply(in, {R"({"op":"set","form":"Test.esp:000800","field":"DATA[2].max_level","value":9})"}, dir);
+    CHECK(s.ok);
+    CHECK(eczn_tests::VersionOf(s.out, 0x01000800) == 44);
+    auto g = Groups(dir, {L"--form", L"Test.esp:000800"});
+    CHECK(g.size() == 1);
+    bool header = false, rippled = false, bytes = false;
+    if (g.size() == 1)
+        for (const Value& e : g[0].Find("entries")->Items()) {
+            const std::string field = StrAt(e, "field");
+            if (field.find("form_version") != std::string::npos || field.find("Record Header") != std::string::npos) {
+                header = true;
+                rippled = rippled || StrAt(e, "cause") == "ripple";
+            }
+            if (e.Find("before_hex") || e.Find("after_hex") || e.Find("before") || e.Find("after")) bytes = true;
+        }
+    if (!header) {
+        for (const Value& e : g[0].Find("entries")->Items()) {
+            std::string t;
+            WriteJson(e, &t);
+            printf("  entry: %s\n", t.substr(0, 240).c_str());
+        }
+    }
+    CHECK(header);
+    CHECK(rippled);
+    CHECK(bytes);
+}
+
 // M4: records in a group that came or went have entries of their own, found by form, type and field.
 void TestJournalRecordsInGroups() {
     using namespace jn;
@@ -559,6 +592,7 @@ void RunJournalTests() {
     TestJournalActionChecks();
     TestJournalRestoreChecks();
     TestJournalRestoreCrashFinding();
+    TestJournalEcznRaise();
     TestJournalRecordsInGroups();
     TestJournalPluginByPath();
     TestJournalLows();

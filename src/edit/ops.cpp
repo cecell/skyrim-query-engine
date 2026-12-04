@@ -3067,6 +3067,69 @@ struct Editor::Impl {
                                                             : "no force writes a list its count cannot hold (shorten the list)");
     }
 
+    // An encounter zone's max level (the last byte of DATA's optional tail) is zero for the game and the Creation Kit on a
+    // record below form version 39: they read it as 0 whatever it holds. An op that leaves a record of that age with a max level
+    // it did not have before raises the record's form version to 44, what the Creation Kit writes every record at, so the
+    // value is read as written. Only that: the other header fields, the body and every other record keep what they have; a
+    // max level of 0, or an op that did not change it, changes nothing. (Told in a warning and as a ripple of the op.)
+    bool RaiseEcznVersions(const NodePtr& before) {
+        if (!before || before.get() == &doc.root()) return true;
+        std::vector<const Node*> now, was;
+        EditedRecords(doc.root(), &now);
+        std::vector<const Node*> candidates;
+        for (const Node* rec : now)
+            if (SigText(rec->sig()) == "ECZN" && rec->formVersion() < 39) candidates.push_back(rec);
+        if (candidates.empty()) return true;
+        EditedRecords(*before, &was);
+        std::set<const Node*> wasSet(was.begin(), was.end());
+        NodesById oldById;
+        IndexById(*before, &oldById);
+        auto maxLevelOf = [](const Node& rec, bool* has) {
+            *has = false;
+            Bytes scratch;
+            const uint8_t* body;
+            size_t size;
+            if (!Document::PlainBody(rec, &scratch, &body, &size)) return 0;
+            ParsedBody pb = ParseBody(body, size);
+            for (const SubView& s : pb.subs)
+                if (SigIs(s.sig, "DATA") && s.size >= 12) {
+                    *has = true;
+                    return static_cast<int>(s.data[11]);
+                }
+            return 0;
+        };
+        for (const Node* rec : candidates) {
+            if (wasSet.count(rec)) continue;
+            bool hasNow = false;
+            const int levelNow = maxLevelOf(*rec, &hasNow);
+            if (!hasNow || levelNow == 0) continue;
+            const Node* old = nullptr;
+            if (auto it = oldById.find(OriginOf(rec->formId())); it != oldById.end())
+                for (const Node* o : it->second)
+                    if (o->sig() == rec->sig()) old = o;
+            if (!old) continue;  // a record the op made or copied in: it is not a value the op wrote into an old record
+            bool hadOld = false;
+            if (maxLevelOf(*old, &hadOld) == levelNow) continue;
+            const uint32_t id = rec->formId();
+            const auto* found = doc.Find(id);
+            if (!found) continue;
+            for (const Path& p : *found) {
+                if (doc.At(p) != rec) continue;
+                auto c = std::make_shared<Node>(*rec);
+                c->span = nullptr;
+                c->spanSize = 0;
+                const uint16_t was16 = rec->formVersion();
+                c->header[20] = 44;
+                c->header[21] = 0;
+                PutRecord(p, c);
+                Warn(FormKey(id) + " ECZN: raised from form version " + std::to_string(was16) + " to 44, because the game ignores a max level below form version 39");
+                Rippled(FormKey(id), "form_version", "ECZN max level set on a record of form version " + std::to_string(was16) + ": raised to 44 (the game ignores max level below 39)");
+                break;
+            }
+        }
+        return true;
+    }
+
     // How many findings of each kind (CrashIssue::key: rule, subrecord and what was found) a record holds.
     static std::map<std::string, size_t> CrashCountsOf(const Node& rec, std::vector<CrashIssue>* all = nullptr) {
         std::map<std::string, size_t> out;
@@ -11229,7 +11292,7 @@ OpResult Editor::Apply(const Value& op) {
         // record types and what it restores to).
         const bool isRestore = StrOr(op, "op", "") == "restore";
         ok = impl.Dispatch(op) &&
-             (isRestore || (impl.CheckCycles(before, StrOr(op, "op", ""), BoolOr(op, "force", false)) &&
+             (isRestore || (impl.RaiseEcznVersions(before) && impl.CheckCycles(before, StrOr(op, "op", ""), BoolOr(op, "force", false)) &&
                             impl.CheckCounts(before, op, BoolOr(op, "force", false)) &&
                             impl.CheckCrashShapes(before, op, BoolOr(op, "force", false)) &&
                             impl.CheckPlacedRefs(before, StrOr(op, "op", ""), BoolOr(op, "force", false)) &&
