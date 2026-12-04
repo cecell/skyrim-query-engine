@@ -12,12 +12,15 @@ localized strings (loose or in BSAs) and fields whose layout depends on context.
 
 Get `skqe-<version>.zip` from [Nexus Mods](https://www.nexusmods.com/skyrimspecialedition/mods/198184)
 or the [releases page](https://github.com/cecell/skyrim-query-engine/releases), and unzip it
-anywhere: its data files are built in. It needs 64-bit Windows and nothing else.
+anywhere: its data files are built in. It needs 64-bit Windows 10 or 11 and nothing else.
 
 `skqe.exe` runs in a terminal. Double-clicking it only flashes a window, so open Command Prompt or
 PowerShell in its folder.
 
-**Linux:** build `skqe` from source ([BUILDING-LINUX.md](BUILDING-LINUX.md)). The commands are the
+**Linux:** get `skqe-<version>-linux-x86_64.tar.gz` from the same places, unpack it
+(`tar xzf skqe-<version>-linux-x86_64.tar.gz`) and run `./skqe` from its folder (or put the folder on
+your PATH). It needs 64-bit Linux with glibc 2.38 or newer (Ubuntu 24.04 and later, current SteamOS and
+Arch) and nothing else; to build it yourself, see [BUILDING-LINUX.md](BUILDING-LINUX.md). The commands are the
 same; paths in this README written `%LOCALAPPDATA%\skqe\...` are `~/.config/skqe` (settings) and
 `~/.local/share/skqe/...` (the dbq state, local databases, your own `search_filters.txt`) there, and
 the game's `plugins.txt` is found in its Proton prefix. Plugin, master, strings and asset names are
