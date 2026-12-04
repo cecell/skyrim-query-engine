@@ -3327,6 +3327,31 @@ void TestFinCollidingDoorId() {
     }
 }
 
+// The parent that comes with a door's copy (the world's persistent cell) is the mod's copy: a finding in it is the mod's, not the op's.
+void TestFinParentOfCopiedDoor() {
+    Sky sky(L"skqeedit_fincrash6");
+    Mesh c = CMesh(), e = EMesh();
+    Portal(&c, &e);
+    const Bytes d = Rec("REFR", 0x400, 0x00000A00, DoorBody(0x00000A01, 50000, 50000, 0, false));
+    const Bytes p = Door(0x00000A01, 0x00000A00, 3900, 1200, 5);
+    sky.Master({{0x100, 0, 0, {{0x800, c}}, {}, {}}, {0x101, 1, 0, {{0x801, e}}, p, {}}}, {Nvmi({0x800, 0, {0x801}, {}, {}}, c), Nvmi({0x801, 0, {0x800}}, e)}, {}, d);
+    // Mod.esp: its copy of the persistent cell has the height data before DATA (R-CELL-001); it overrides the door, clean
+    Bytes tes4 = Join({Sub("HEDR", Hedr(1.71f, 0, 0x801)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0)), Sub("INTV", Bytes{1, 0, 0, 0})});
+    Bytes pcell = Rec("CELL", 0x400, 0x000200, Join({Sub("EDID", Str("Persistent")), Sub("MHDT", Bytes(1028, 0)), Sub("DATA", Bytes{0, 0}), Sub("XCLC", Xclc(0, 0))}));
+    Bytes modDoor = Rec("REFR", 0x400, 0x00000A00, DoorBody(0x00000A01, 50000, 50000, 0, false));
+    Bytes modWrld = Group(Label("WRLD"), 0, Join({Rec("WRLD", 0, kWorldId, Sub("EDID", Str("Tamriel"))), Group(kWorldId, 1, Join({pcell, Group(0x000200, 6, Group(0x000200, 8, modDoor))}))}));
+    WriteBytes(sky.dir / L"Mod.esp", Join({Rec("TES4", 0, 0, tes4), modWrld}));
+    WriteText(sky.dir / L"plugins.txt", "*Mod.esp\r\n");
+    Fixture f(PluginWith(0, 0x900, Bytes{}), "Out.esp");
+    f.ed->SetDataFolder(sky.dir.wstring());
+    f.ed->SetLoadOrderPath((sky.dir / L"plugins.txt").wstring());
+    OpResult r = f.ed->Apply(Op(kRunC));
+    if (!r.ok) printf("  finalize with a mod's persistent cell: %s %s\n", r.code.c_str(), r.message.c_str());
+    CHECK(r.ok);
+    if (!f.ed->CrashProblems().empty()) printf("  refused: %s\n", f.ed->CrashProblems()[0].c_str());
+    CHECK(f.ed->CrashProblems().empty());
+}
+
 void RunNavFinalizeTests() {
     TestFinPortals();
     TestFinTolerances();
@@ -3346,6 +3371,7 @@ void RunNavFinalizeTests() {
     TestFinDoorsCrashFindings();
     TestFinDoorsOverrideSources();
     TestFinCollidingDoorId();
+    TestFinParentOfCopiedDoor();
     TestFinNaviMasters();
     TestFinRefusals();
     TestFinListed();

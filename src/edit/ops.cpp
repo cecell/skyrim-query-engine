@@ -7869,6 +7869,7 @@ struct Editor::Impl {
             NodePtr copy = BuildCopy(src, *rec, rt, srcMasters, mapped, localizedSrc);
             if (!copy) return false;
             PutRecord((*there)[0], copy);
+            copiedFrom_[targetId] = rec;
             Changed(asked, "replace-record", rt);
             return true;
         }
@@ -7923,6 +7924,7 @@ struct Editor::Impl {
         if (rt == "CELL" && chain.size() >= 2 && chain[chain.size() - 2]->isGroup && chain[chain.size() - 2]->groupType() == 3) BumpIncc(+1);
         if (!RefreshHedr()) return false;
         if (!SyncOnam(rt, rec->flags(), targetId, true)) return false;
+        copiedFrom_[targetId] = rec;  // (every record a copy writes, the parents that come with it too)
         Changed(asked, "copy-as-override", rt);
         return true;
     }
@@ -8242,13 +8244,9 @@ struct Editor::Impl {
     bool OpCopy(const Value& op) {
         CopySource cs;
         if (!PrepareSource(op, "copy-as-override", &cs)) return false;
-        if (!CopyOne(*cs.doc, cs.path, cs.masters, cs.localized, StrOr(op, "form", ""), BoolOr(op, "replace", false),
-                     BoolOr(op, "force", false), false)) {
-            return false;
-        }
-        uint32_t stored = 0;
-        if (ResolveForm(StrOr(op, "form", ""), &stored, true)) copiedFrom_[stored] = cs.doc->At(cs.path);
-        return true;
+        // (CopyOne notes each record it writes in copiedFrom_)
+        return CopyOne(*cs.doc, cs.path, cs.masters, cs.localized, StrOr(op, "form", ""), BoolOr(op, "replace", false),
+                       BoolOr(op, "force", false), false);
     }
 
     // --- copy-as-new, duplicate ---------------------------------------------
