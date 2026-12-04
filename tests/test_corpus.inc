@@ -46,7 +46,7 @@ inline Bytes World(uint32_t cellId, const char* cellEdid, const Bytes& persisten
 }
 
 inline void Save(const fs::path& p, const Bytes& b) {
-    fs::create_directories(p.parent_path());
+    tfs::create_directories(p.parent_path());
     std::ofstream f(p, std::ios::binary);
     f.write(reinterpret_cast<const char*>(b.b.data()), static_cast<std::streamsize>(b.b.size()));
 }
@@ -58,16 +58,16 @@ inline const skqe::CorpusRow* FindRow(const skqe::CorpusResult& r, const std::st
 }
 
 inline void Run(const std::wstring& patterns) {
-    std::ifstream pf(patterns, std::ios::binary);
+    std::ifstream pf(skqe::platform::ResolveCase(patterns), std::ios::binary);
     std::stringstream ss;
     ss << pf.rdbuf();
     skqe::PatternCatalog cat;
     std::string err;
     CHECK(cat.Load(ss.str(), &err));
 
-    const fs::path dir = fs::temp_directory_path() / ("skqe_tests_corpus_" + std::to_string(GetCurrentProcessId()));
+    const fs::path dir = tfs::temp_directory_path() / ("skqe_tests_corpus_" + std::to_string(skqe::platform::ProcessId()));
     std::error_code ec;
-    fs::remove_all(dir, ec);
+    tfs::remove_all(dir, ec);
     const fs::path corpus = dir / "plugins", data = dir / "game" / "Data", db = dir / "corpus.db";
 
     // Reference: Skyrim.esm defines Tamriel, its persistent cell (with one persistent ref at 1,2) and TestCell at 1,2.
@@ -111,7 +111,7 @@ inline void Run(const std::wstring& patterns) {
     // The damaged plugin has a row with its error; the same-name copies are both there, keyed by path.
     {
         sqlite3* h = nullptr;
-        sqlite3_open16(db.c_str(), &h);
+        skqe::SqliteOpen16(db, &h);
         CHECK(Query(h, "SELECT mod_id || '|' || rel_path FROM plugins WHERE error IS NOT NULL") == "400|400/Bad.esp");
         CHECK(Query(h, "SELECT COUNT(*) FROM plugins WHERE name = 'A.esp'") == "2");
         CHECK(Query(h, "SELECT rel_path FROM plugins WHERE mod_id = '200'") == "200/Data/A.esp");
@@ -221,7 +221,7 @@ inline void Run(const std::wstring& patterns) {
     CHECK(fb.refCells == 3 && fb.refCellsMapped == 2);
     {
         sqlite3* h = nullptr;
-        sqlite3_open16(full.c_str(), &h);
+        skqe::SqliteOpen16(full, &h);
         // Every copy its own plugins row; owners by name; the same form shares one key across copies.
         CHECK(Query(h, "SELECT count(*) FROM plugins WHERE name = 'A.esp'") == "2");
         CHECK(Query(h, "SELECT group_concat(x, ';') FROM (SELECT mod_id || '|' || rel_path AS x FROM plugins WHERE name = 'A.esp' ORDER BY rel_path)") ==
@@ -278,7 +278,7 @@ inline void Run(const std::wstring& patterns) {
         CHECK(skqe::SyncDb(so, &serr) != 0 && serr.find("corpus database") != std::string::npos);
     }
 
-    fs::remove_all(dir, ec);
+    tfs::remove_all(dir, ec);
 }
 
 }  // namespace corpustest

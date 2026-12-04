@@ -3,6 +3,10 @@
 //   skqeedit_tests <data folder>   (holds patterns.json, field_order.csv, catalog_open.csv)
 #include <windows.h>
 
+#include "platform/platform.h"
+#include "test_fs.h"
+#include "platform/sqlite_open.h"
+
 #include <algorithm>
 #include <atomic>
 #include <cmath>

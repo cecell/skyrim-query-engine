@@ -184,7 +184,7 @@ inline std::string Cell1(const Answer& a, const char* otherPart, size_t col) {
 inline int DropCompatViews(const std::wstring& path) {
     sqlite3* h = nullptr;
     int dropped = 0;
-    CHECK(sqlite3_open16(path.c_str(), &h) == SQLITE_OK);
+    CHECK(skqe::SqliteOpen16(path, &h) == SQLITE_OK);
     std::vector<std::string> names = {"form_refs"};
     sqlite3_stmt* st = nullptr;
     sqlite3_prepare_v2(h, "SELECT table_name FROM st_tables WHERE kind IN ('type','child') AND data_table <> table_name", -1, &st, nullptr);
@@ -204,11 +204,11 @@ inline int DropCompatViews(const std::wstring& path) {
 }
 
 inline void Run() {
-    auto dir = std::filesystem::temp_directory_path() / ("skqe_tests_dbqf_" + std::to_string(GetCurrentProcessId()));
+    auto dir = tfs::temp_directory_path() / ("skqe_tests_dbqf_" + std::to_string(skqe::platform::ProcessId()));
     std::error_code ec;
-    std::filesystem::remove_all(dir, ec);
-    std::filesystem::create_directories(dir / "Data");
-    std::filesystem::create_directories(dir / "state");
+    tfs::remove_all(dir, ec);
+    tfs::create_directories(dir / "Data");
+    tfs::create_directories(dir / "state");
     auto write = [&](const char* name, const Bytes& b) {
         std::ofstream f(dir / "Data" / name, std::ios::binary);
         f.write(reinterpret_cast<const char*>(b.b.data()), static_cast<std::streamsize>(b.size()));
@@ -333,15 +333,15 @@ inline void Run() {
     std::string err;
     CHECK(BuildDb(o, &err) == 0);
     // dbq's own state (taught words, history) goes to the temp folder, never the user's
-    SetEnvironmentVariableW(L"SKQE_DBQ_STATE", (dir / "state").c_str());
-    SetEnvironmentVariableW(L"LOCALAPPDATA", (dir / "state").c_str());
+    skqe::platform::SetEnv("SKQE_DBQ_STATE", (dir / "state").wstring());
+    skqe::platform::SetEnv("LOCALAPPDATA", (dir / "state").wstring());
 
     // A plugin database of another schema is refused with a pointer to build-db.
     {
         const std::wstring old = (dir / "old.db").wstring();
-        std::filesystem::copy_file(o.out, old, std::filesystem::copy_options::overwrite_existing, ec);
+        tfs::copy_file(o.out, old, std::filesystem::copy_options::overwrite_existing, ec);
         sqlite3* h = nullptr;
-        CHECK(sqlite3_open16(old.c_str(), &h) == SQLITE_OK);
+        CHECK(skqe::SqliteOpen16(old, &h) == SQLITE_OK);
         CHECK(sqlite3_exec(h, "UPDATE skqe_meta SET value = '18' WHERE key = 'schema_version'", nullptr, nullptr, nullptr) == SQLITE_OK);
         sqlite3_close(h);
         dbq::Engine oe;
@@ -353,7 +353,7 @@ inline void Run() {
     // Every question below reads the physical tables: the compatibility views are gone from this copy.
     {
         const std::wstring noViews = (dir / "noviews.db").wstring();
-        std::filesystem::copy_file(o.out, noViews, std::filesystem::copy_options::overwrite_existing, ec);
+        tfs::copy_file(o.out, noViews, std::filesystem::copy_options::overwrite_existing, ec);
         CHECK(DropCompatViews(noViews) > 600);
         o.out = noViews;
     }
@@ -832,11 +832,11 @@ inline void Run() {
     {
         const std::string t = dbq::LocalTimeText("2026-07-01T12:00:00Z");
         CHECK(t.size() >= 20 && t.find(" UTC") == 16);
-        SYSTEMTIME u{}, l{};
-        u.wYear = 2026, u.wMonth = 7, u.wDay = 1, u.wHour = 12;
-        CHECK(SystemTimeToTzSpecificLocalTime(nullptr, &u, &l));
+        std::tm u{}, l{};
+        u.tm_year = 2026 - 1900, u.tm_mon = 6, u.tm_mday = 1, u.tm_hour = 12;
+        CHECK(skqe::platform::LocalTime(skqe::platform::TimeFromUtc(&u), &l));
         char want[8];
-        snprintf(want, sizeof(want), "%02u:%02u", l.wHour, l.wMinute);
+        snprintf(want, sizeof(want), "%02d:%02d", l.tm_hour, l.tm_min);
         CHECK(t.substr(11, 5) == want);
     }
 
@@ -876,7 +876,7 @@ inline void Run() {
     Answer p2 = e.Run(a.interp, 1, 2);
     CHECK(p2.kind == Answer::Kind::Rows && p2.table.rows.size() == 2 && p2.total == a.total);
 
-    if (!GetEnvironmentVariableW(L"SKQE_TEST_KEEP", nullptr, 0)) std::filesystem::remove_all(dir, ec);
+    if (!skqe::platform::GetEnv("SKQE_TEST_KEEP")) tfs::remove_all(dir, ec);
 }
 
 }  // namespace dbqfields

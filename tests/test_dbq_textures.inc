@@ -16,11 +16,11 @@ inline void Sql(sqlite3* h, const char* sql) {
 inline void Run() {
     using skqe::dbq::Answer;
     namespace dbq = skqe::dbq;
-    auto dir = std::filesystem::temp_directory_path() / ("skqe_tests_dbqtex_" + std::to_string(GetCurrentProcessId()));
+    auto dir = tfs::temp_directory_path() / ("skqe_tests_dbqtex_" + std::to_string(skqe::platform::ProcessId()));
     std::error_code ec;
-    std::filesystem::remove_all(dir, ec);
-    std::filesystem::create_directories(dir / "Data");
-    std::filesystem::create_directories(dir / "state");
+    tfs::remove_all(dir, ec);
+    tfs::create_directories(dir / "Data");
+    tfs::create_directories(dir / "state");
     const std::wstring root = dir.wstring() + L"\\";
     const std::wstring data = root + L"Data\\";
     auto save = [&](const wchar_t* name, const Bytes& b) { WriteFile(data + name, std::string(b.b.begin(), b.b.end())); };
@@ -48,7 +48,7 @@ inline void Run() {
     CHECK(BuildAssets(a, &err) == 0);
     {
         sqlite3* h = nullptr;
-        CHECK(sqlite3_open16((root + L"a.db").c_str(), &h) == SQLITE_OK);
+        CHECK(skqe::SqliteOpen16((root + L"a.db"), &h) == SQLITE_OK);
         Sql(h, "INSERT INTO paths(path_id,path,dir,name,ext,kind) VALUES(100,'meshes\\tiny\\sword.nif','meshes\\tiny','sword.nif','nif','mesh')");
         Sql(h, "INSERT INTO files(file_id,path_id,root_id,archive_id,size,mtime,in_data,is_winner) VALUES(100,100,1,NULL,900,1,1,1)");
         Sql(h, "INSERT INTO nif_textures(file_id,idx,block,slot,texture,path_id) VALUES(100,0,'BSShaderTextureSet',0,'textures\\tiny\\a.dds',"
@@ -59,7 +59,7 @@ inline void Run() {
         Sql(h, "INSERT INTO files(file_id,path_id,root_id,archive_id,size,mtime,in_data,is_winner) VALUES(101,"
                "(SELECT path_id FROM paths WHERE path='textures\\tiny\\a.dds'),2,NULL,136,1,0,1)");
         sqlite3_close(h);
-        CHECK(sqlite3_open16((root + L"p.db").c_str(), &h) == SQLITE_OK);
+        CHECK(skqe::SqliteOpen16((root + L"p.db"), &h) == SQLITE_OK);
         // 0x801 names the texture itself (direct); 0x802 names the mesh (through it)
         Sql(h, "INSERT INTO asset_refs(form_key,plugin_no,path,path_id) VALUES(2049,0,'textures\\tiny\\a.dds',"
                "(SELECT path_id FROM ref_paths WHERE type='WEAP' AND path='ICON'))");
@@ -68,8 +68,8 @@ inline void Run() {
         sqlite3_close(h);
     }
     // dbq's own state goes to the temp folder, never the user's
-    SetEnvironmentVariableW(L"SKQE_DBQ_STATE", (dir / "state").c_str());
-    SetEnvironmentVariableW(L"LOCALAPPDATA", (dir / "state").c_str());
+    skqe::platform::SetEnv("SKQE_DBQ_STATE", (dir / "state").wstring());
+    skqe::platform::SetEnv("LOCALAPPDATA", (dir / "state").wstring());
 
     dbq::Engine e;
     CHECK(e.LoadFamilies(&err));
@@ -105,17 +105,17 @@ inline void Run() {
             return fe.Ask(q, nullptr, 0, 0);
         };
         sqlite3* h = nullptr;
-        CHECK(sqlite3_open16((root + L"a.db").c_str(), &h) == SQLITE_OK);
+        CHECK(skqe::SqliteOpen16((root + L"a.db"), &h) == SQLITE_OK);
         Sql(h, "UPDATE archives SET loaded_by='ini', plugin=NULL");
         sqlite3_close(h);
         Answer mi = askFresh("mods with file textures\\tiny\\b.dds");
         CHECK(mi.total == 2 && mi.table.rows[1][1] == "Skyrim.ini");
-        CHECK(sqlite3_open16((root + L"a.db").c_str(), &h) == SQLITE_OK);
+        CHECK(skqe::SqliteOpen16((root + L"a.db"), &h) == SQLITE_OK);
         Sql(h, "UPDATE archives SET loaded_by=NULL, plugin=NULL; UPDATE files SET is_winner=1 WHERE archive_id IS NOT NULL");
         sqlite3_close(h);
         mi = askFresh("mods with file textures\\tiny\\b.dds");
         CHECK(mi.total == 2 && mi.table.rows[1][1] == "not loaded" && mi.table.rows[1][2] == "No");
-        CHECK(sqlite3_open16((root + L"a.db").c_str(), &h) == SQLITE_OK);
+        CHECK(skqe::SqliteOpen16((root + L"a.db"), &h) == SQLITE_OK);
         Sql(h, "UPDATE archives SET loaded_by='plugin', plugin='Tiny.esm'; UPDATE files SET is_winner=0 WHERE archive_id IS NOT NULL");   // as built
         sqlite3_close(h);
     }
@@ -167,7 +167,7 @@ inline void Run() {
         Answer f = ae.Ask("which meshes use b.dds", nullptr, 0, 0);  // an asset question still answers
         CHECK(f.message.find("plugin database") == std::string::npos);
     }
-    std::filesystem::remove_all(dir, ec);
+    tfs::remove_all(dir, ec);
 }
 
 }  // namespace dbqtex

@@ -15,7 +15,7 @@
 
 #include "db_build.h"
 #include "sqlite3.h"
-#include "strings.h"
+#include "string_tables.h"
 
 namespace synctest {
 
@@ -142,28 +142,20 @@ inline std::vector<uint8_t> Plugin(const Spec& s) {
 // can be renamed but not rewritten.
 inline void WriteBytes(const fs::path& p, const std::vector<uint8_t>& bytes) {
     static int aside = 0;
-    fs::create_directories(p.parent_path());
+    tfs::create_directories(p.parent_path());
     std::error_code ec;
-    if (fs::exists(p)) fs::rename(p, fs::path(p.wstring() + L".old" + std::to_wstring(++aside)), ec);
+    if (tfs::exists(p)) tfs::rename(p, fs::path(p.wstring() + L".old" + std::to_wstring(++aside)), ec);
     std::ofstream f(p, std::ios::binary | std::ios::trunc);
     f.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
     f.close();
-    SYNC_CHECK(f.good() && fs::file_size(p, ec) == bytes.size(), "fixture file written");
+    SYNC_CHECK(f.good() && tfs::file_size(p, ec) == bytes.size(), "fixture file written");
 }
 
 // A plugin's file time moved by `seconds` (a tool touching it).
 inline void Touch(const fs::path& p, int seconds) {
-    HANDLE h = CreateFileW(p.wstring().c_str(), FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
-    FILETIME ft;
-    GetFileTime(h, nullptr, nullptr, &ft);
-    ULARGE_INTEGER u;
-    u.LowPart = ft.dwLowDateTime;
-    u.HighPart = ft.dwHighDateTime;
-    u.QuadPart += static_cast<uint64_t>(seconds) * 10000000ULL;
-    ft.dwLowDateTime = u.LowPart;
-    ft.dwHighDateTime = u.HighPart;
-    SetFileTime(h, nullptr, nullptr, &ft);
-    CloseHandle(h);
+    skqe::platform::FileInfo fi;
+    skqe::platform::Stat(p, &fi);
+    skqe::platform::SetWriteTime(p, fi.writeTime + static_cast<int64_t>(seconds) * 10000000LL);
 }
 
 struct Fixture {
@@ -277,9 +269,9 @@ inline std::wstring CopyCatalogChanged(const Fixture& fx) {
     // The catalog with one more space: the same decode, another fingerprint.
     const fs::path src = fs::path(fx.patterns).parent_path();
     const fs::path dst = fx.dir / "catalog2";
-    fs::create_directories(dst);
-    fs::copy_file(src / "patterns.json", dst / "patterns.json", fs::copy_options::overwrite_existing);
-    fs::copy_file(src / "ut_reference.sql", dst / "ut_reference.sql", fs::copy_options::overwrite_existing);
+    tfs::create_directories(dst);
+    tfs::copy_file(src / "patterns.json", dst / "patterns.json", fs::copy_options::overwrite_existing);
+    tfs::copy_file(src / "ut_reference.sql", dst / "ut_reference.sql", fs::copy_options::overwrite_existing);
     std::ofstream(dst / "patterns.json", std::ios::binary | std::ios::app) << " ";
     return (dst / "patterns.json").wstring();
 }
@@ -344,16 +336,15 @@ inline void Seed(Fixture& fx) {
 inline void RunSequence(const std::wstring& patterns, const std::vector<std::string>& modules, const char* tag,
                         const std::function<void(Fixture&, const fs::path&)>& afterRenumber = nullptr) {
     Fixture fx;
-    wchar_t tmp[MAX_PATH];
-    GetTempPathW(MAX_PATH, tmp);
-    fx.dir = fs::path(tmp) / (L"skqe_tests_sync_" + std::to_wstring(GetCurrentProcessId()) + L"_" + std::wstring(tag, tag + strlen(tag)));
+    const std::wstring tmp = skqe::platform::TempDir();
+    fx.dir = fs::path(tmp) / (L"skqe_tests_sync_" + std::to_wstring(skqe::platform::ProcessId()) + L"_" + std::wstring(tag, tag + strlen(tag)));
     std::error_code ec;
-    fs::remove_all(fx.dir, ec);
+    tfs::remove_all(fx.dir, ec);
     fx.data = fx.dir / "Data";
     fx.lo = fx.dir / "plugins.txt";
     fx.patterns = patterns;
     fx.modules = modules;
-    fs::create_directories(fx.data);
+    tfs::create_directories(fx.data);
     Seed(fx);
     const fs::path synced = fx.dir / "synced.db";
     SYNC_CHECK(fx.Build(synced) == 0, "seed build");
@@ -426,7 +417,7 @@ inline void RunSequence(const std::wstring& patterns, const std::vector<std::str
     fx.WriteLoadOrder();
     Step(fx, synced, "broken plugin", "synced");
 
-    fs::remove(fx.data / "D.esp", ec);  // listed, not on disk
+    tfs::remove(fx.data / "D.esp", ec);  // listed, not on disk
     Step(fx, synced, "listed but gone", "synced");
 
     // An owner of a COED changes type (NPC_ -> KYWD) in a new plugin: unchanged plugins' COED references depend on
@@ -448,7 +439,7 @@ inline void RunSequence(const std::wstring& patterns, const std::vector<std::str
     fx.WriteLoadOrder();
     Step(fx, synced, "mode switch", "rebuilt", -1);
 
-    fs::remove_all(fx.dir, ec);
+    tfs::remove_all(fx.dir, ec);
 }
 
 
@@ -456,15 +447,14 @@ inline void RunSequence(const std::wstring& patterns, const std::vector<std::str
 // forms.id is the file-order id a database built with the module has.
 inline void RunAddModule(const std::wstring& patterns) {
     Fixture fx;
-    wchar_t tmp[MAX_PATH];
-    GetTempPathW(MAX_PATH, tmp);
-    fx.dir = fs::path(tmp) / (L"skqe_tests_sync_" + std::to_wstring(GetCurrentProcessId()) + L"_add");
+    const std::wstring tmp = skqe::platform::TempDir();
+    fx.dir = fs::path(tmp) / (L"skqe_tests_sync_" + std::to_wstring(skqe::platform::ProcessId()) + L"_add");
     std::error_code ec;
-    fs::remove_all(fx.dir, ec);
+    tfs::remove_all(fx.dir, ec);
     fx.data = fx.dir / "Data";
     fx.lo = fx.dir / "plugins.txt";
     fx.patterns = patterns;
-    fs::create_directories(fx.data);
+    tfs::create_directories(fx.data);
     Seed(fx);
     const fs::path added = fx.dir / "added.db";
     SYNC_CHECK(fx.Build(added) == 0, "add: base build");

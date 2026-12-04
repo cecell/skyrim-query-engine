@@ -63,21 +63,20 @@ inline void SameAsFresh(synctest::Fixture& fx, const fs::path& db, const char* w
 
 inline void Run(const std::wstring& patterns) {
     synctest::Fixture fx;
-    wchar_t tmp[MAX_PATH];
-    GetTempPathW(MAX_PATH, tmp);
-    fx.dir = fs::path(tmp) / (L"skqe_tests_watch_" + std::to_wstring(GetCurrentProcessId()));
+    const std::wstring tmp = skqe::platform::TempDir();
+    fx.dir = fs::path(tmp) / (L"skqe_tests_watch_" + std::to_wstring(skqe::platform::ProcessId()));
     std::error_code ec;
-    fs::remove_all(fx.dir, ec);
+    tfs::remove_all(fx.dir, ec);
     fx.data = fx.dir / "Data";
     fx.lo = fx.dir / "plugins.txt";
     fx.patterns = patterns;
-    fs::create_directories(fx.data);
+    tfs::create_directories(fx.data);
     synctest::Seed(fx);
     const fs::path db = fx.dir / "watch.db";
     SYNC_CHECK(fx.Build(db) == 0, "watch: build");
 
     // Settings: in a folder of the test's own.
-    SetEnvironmentVariableW(L"SKQE_SETTINGS_DIR", (fx.dir / "settings").wstring().c_str());
+    skqe::platform::SetEnv("SKQE_SETTINGS_DIR", (fx.dir / "settings").wstring().c_str());
     std::string err;
     SYNC_CHECK(skqe::GetSetting("watch.mode").empty(), "watch: no setting yet");
     SYNC_CHECK(skqe::SetSetting("watch.mode", "auto", &err), "watch: set");
@@ -94,7 +93,7 @@ inline void Run(const std::wstring& patterns) {
     Inbox inbox;
     skqe::DbWatcher w;
     SYNC_CHECK(w.Start(wo, [&](const skqe::WatchChange& c) { inbox.Push(c); }, &err), "watch: start");
-    Sleep(300);
+    skqe::platform::SleepMs(300);
 
     Trace("edit");
     // An edited plugin: one report after the quiet period; syncing it gives a fresh build's rows.
@@ -141,6 +140,7 @@ inline void Run(const std::wstring& patterns) {
 
     Trace("open file");
     // A file still open for writing (a deploy in progress) holds the report back until it is closed.
+#ifdef _WIN32
     {
         const fs::path z = fx.data / "Z.esp";
         HANDLE h = CreateFileW(z.wstring().c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
@@ -149,9 +149,12 @@ inline void Run(const std::wstring& patterns) {
         SYNC_CHECK(inbox.Wait(3, 1500) == 2, "watch: nothing while a file is being written");
         CloseHandle(h);
         SYNC_CHECK(inbox.Wait(3, 10000) == 3, "watch: reported once it is closed");
-        fs::remove(z, ec);
+        tfs::remove(z, ec);
         inbox.Wait(4, 3000);  // its removal: another report
     }
+#else
+    fprintf(stderr, "skipped: watch: a file held open for writing (Linux has no sharing modes to see it by)\n");
+#endif
     w.Stop();
 
     Trace("burst");
@@ -163,16 +166,23 @@ inline void Run(const std::wstring& patterns) {
         Inbox burst;
         skqe::DbWatcher w2;
         SYNC_CHECK(w2.Start(small, [&](const skqe::WatchChange& c) { burst.Push(c); }, &err), "watch: start small");
-        Sleep(300);
+        skqe::platform::SleepMs(300);
         const auto t0 = std::chrono::steady_clock::now();
         for (int i = 0; i < 3000; ++i) {
-            std::ofstream(fx.data / ("Strings\\burst" + std::to_string(i) + ".txt"), std::ios::binary) << i;
+            std::ofstream(tfs::P(fx.data / ("Strings\\burst" + std::to_string(i) + ".txt")), std::ios::binary) << i;
         }
         const double wrote = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         SYNC_CHECK(burst.Wait(1, 15000) == 1, "watch: burst reported");
         SYNC_CHECK(burst.Wait(2, 1500) == 1, "watch: burst reported once");
         if (burst.Count() >= 1) {
+#ifdef _WIN32
             SYNC_CHECK(burst.got[0].dbs.size() == 1 && burst.got[0].dbs[0].rescan, "watch: overflow means look again");
+#else
+            // inotify queues 16384 events by default: this burst fits, so it comes as a list of changes, not "look again".
+            SYNC_CHECK(burst.got[0].dbs.size() == 1, "watch: one report for the burst");
+            if (!burst.got[0].dbs.empty() && !burst.got[0].dbs[0].rescan)
+                fprintf(stderr, "skipped: watch: overflow means look again (the burst fit in inotify's queue)\n");
+#endif
             printf("watch: 3000 files written in %.2f s, one report %.2f s after the last\n", wrote,
                    std::chrono::duration<double>(burst.when[0] - t0).count() - wrote);
             std::string report;
@@ -199,7 +209,7 @@ inline void Run(const std::wstring& patterns) {
         Inbox in3;
         skqe::DbWatcher w3;
         SYNC_CHECK(w3.Start(both, [&](const skqe::WatchChange& c) { in3.Push(c); }, &err), "watch: start both");
-        Sleep(300);
+        skqe::platform::SleepMs(300);
         synctest::WriteBytes(fx.data / "textures" / "new.dds", std::vector<uint8_t>(128, 0));
         SYNC_CHECK(in3.Wait(1, 10000) == 1, "watch: texture reported");
         if (in3.Count() >= 1) {
@@ -210,8 +220,8 @@ inline void Run(const std::wstring& patterns) {
         }
         w3.Stop();
     }
-    SetEnvironmentVariableW(L"SKQE_SETTINGS_DIR", nullptr);
-    fs::remove_all(fx.dir, ec);
+    skqe::platform::SetEnv("SKQE_SETTINGS_DIR", L"");
+    tfs::remove_all(fx.dir, ec);
 }
 
 }  // namespace watchtest

@@ -14,7 +14,7 @@ inline Bytes LocHeader() {  // a localized plugin: TES4 flag 0x80
 }
 
 inline void Put(const fs::path& p, const std::vector<uint8_t>& b) {
-    fs::create_directories(p.parent_path());
+    tfs::create_directories(p.parent_path());
     std::ofstream f(p, std::ios::binary);
     f.write(reinterpret_cast<const char*>(b.data()), static_cast<std::streamsize>(b.size()));
 }
@@ -36,7 +36,7 @@ inline Value Parse(const fs::path& p) {
 inline std::string Str(const Value* v) { return v && v->IsString() ? v->AsString() : std::string("<none>"); }
 
 inline void Run(const std::wstring& patterns) {
-    std::ifstream pf(patterns, std::ios::binary);
+    std::ifstream pf(skqe::platform::ResolveCase(patterns), std::ios::binary);
     std::stringstream ss;
     ss << pf.rdbuf();
     PatternCatalog cat;
@@ -66,9 +66,9 @@ inline void Run(const std::wstring& patterns) {
         CHECK(listed == have);
     }
 
-    const fs::path dir = fs::temp_directory_path() / ("skqe_tests_dumpstrings_" + std::to_string(GetCurrentProcessId()));
+    const fs::path dir = tfs::temp_directory_path() / ("skqe_tests_dumpstrings_" + std::to_string(skqe::platform::ProcessId()));
     std::error_code ec;
-    fs::remove_all(dir, ec);
+    tfs::remove_all(dir, ec);
     // Loc.esm: localized. Its tables: STRINGS 1, 5 / DLSTRINGS 2 / ILSTRINGS 3, 4.
     {
         Bytes weap = Rec("WEAP", 0x800, Sub("EDID", Zstring("LocSword")).add(Sub("FULL", Bytes().u32(1))).add(Sub("DESC", Bytes().u32(2))));
@@ -166,7 +166,7 @@ inline void Run(const std::wstring& patterns) {
         CHECK(DumpStrings(o, cat).error.empty());
         Value s = Parse(dir / "out2" / "Loc.strings.json");
         CHECK(s.Find("3") && s.Find("3")->Find("similar") && s.Find("3")->Find("similar")->Items().empty());
-        CHECK(fs::exists(dir / "out2" / "Loc.strings_by_form.json"));
+        CHECK(tfs::exists(dir / "out2" / "Loc.strings_by_form.json"));
         o.similarity = 0.9;
         CHECK(DumpStrings(o, cat).error.empty());
         Value s2 = Parse(dir / "out2" / "Loc.strings.json");
@@ -177,7 +177,7 @@ inline void Run(const std::wstring& patterns) {
         DumpStringsOptions o;
         o.plugins = {inl};
         CHECK(DumpStrings(o, cat).error.empty());
-        CHECK(fs::exists(dir / "Inline.strings.json") && fs::exists(dir / "Inline.strings_by_form.json"));
+        CHECK(tfs::exists(dir / "Inline.strings.json") && tfs::exists(dir / "Inline.strings_by_form.json"));
     }
     // Every combination of the four flags.
     for (int mask = 0; mask < 16; ++mask) {
@@ -201,14 +201,14 @@ inline void Run(const std::wstring& patterns) {
         if (nothing) {
             CHECK(refusal.find("--no-by-form") != std::string::npos && refusal.find("--no-by-string") != std::string::npos);
             CHECK(refusal.find("nothing to write") != std::string::npos);
-            CHECK(!fs::exists(out));  // nothing was asked of DumpStrings, nothing written
+            CHECK(!tfs::exists(out));  // nothing was asked of DumpStrings, nothing written
             continue;
         }
         CHECK(note.empty() == !(o.byString && !o.forms && !o.similar));
         if (!note.empty()) CHECK(note.find("only the numbered texts") != std::string::npos && note.find("--no-by-string") != std::string::npos);
         CHECK(DumpStrings(o, cat).error.empty());
-        CHECK(fs::exists(out / "Loc.strings_by_form.json") == o.byForm);
-        CHECK(fs::exists(out / "Loc.strings.json") == o.byString);
+        CHECK(tfs::exists(out / "Loc.strings_by_form.json") == o.byForm);
+        CHECK(tfs::exists(out / "Loc.strings.json") == o.byString);
         if (o.byString) {
             Value s = Parse(out / "Loc.strings.json");
             CHECK(s.Members().size() == 4);
@@ -233,7 +233,7 @@ inline void Run(const std::wstring& patterns) {
         miss.plugins = {(dir / "Nope.esp").wstring()};
         CHECK(!DumpStrings(miss, cat).error.empty());
     }
-    fs::remove_all(dir, ec);
+    tfs::remove_all(dir, ec);
 
     // The ratio and the search.
     CHECK(TextSimilarity("abc", "abc") == 1.0);

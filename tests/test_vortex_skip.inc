@@ -25,7 +25,7 @@ inline void Names() {
 inline int64_t Count(const std::wstring& db, const char* sql) {
     sqlite3* h = nullptr;
     int64_t n = -1;
-    if (sqlite3_open16(db.c_str(), &h) == SQLITE_OK) {
+    if (skqe::SqliteOpen16(db, &h) == SQLITE_OK) {
         sqlite3_stmt* st = nullptr;
         if (sqlite3_prepare_v2(h, sql, -1, &st, nullptr) == SQLITE_OK && sqlite3_step(st) == SQLITE_ROW) n = sqlite3_column_int64(st, 0);
         sqlite3_finalize(st);
@@ -36,9 +36,9 @@ inline int64_t Count(const std::wstring& db, const char* sql) {
 
 inline void Run() {
     Names();
-    auto dir = std::filesystem::temp_directory_path() / ("skqe_tests_vortexskip_" + std::to_string(GetCurrentProcessId()));
+    auto dir = tfs::temp_directory_path() / ("skqe_tests_vortexskip_" + std::to_string(skqe::platform::ProcessId()));
     std::error_code ec;
-    std::filesystem::remove_all(dir, ec);
+    tfs::remove_all(dir, ec);
     const std::wstring root = dir.wstring() + L"\\";
     const std::wstring data = root + L"Data\\";
     const std::wstring mod = root + L"stage\\ModA\\";
@@ -93,7 +93,7 @@ inline void Run() {
     CHECK(Count(a.out, kVortex) == 0);
     CHECK(Count(a.out, "SELECT count(*) FROM paths WHERE name = 'new.dds'") == 1);
     CHECK(Count(a.out, "SELECT count(*) FROM files") == 5);
-    std::filesystem::remove_all(dir, ec);
+    tfs::remove_all(dir, ec);
 }
 
 }  // namespace vortexskip

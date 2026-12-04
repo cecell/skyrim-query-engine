@@ -811,11 +811,7 @@ void TestSeqHook() {
 // ---- review round -----------------------------------------------------------------------------------------------------
 
 std::wstring Wide8(const std::string& s) {
-    if (s.empty()) return std::wstring();
-    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
-    std::wstring w(static_cast<size_t>(n), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), w.data(), n);
-    return w;
+    return platform::FromUtf8(s);
 }
 
 // A TES4 record header alone: enough for the flag the archive order reads.

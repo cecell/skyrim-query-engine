@@ -8,13 +8,13 @@ namespace fs = std::filesystem;
 
 inline void Run(const std::wstring& patterns) {
     synctest::Fixture fx;
-    fx.dir = fs::temp_directory_path() / ("skqe_tests_invalidrefs_" + std::to_string(GetCurrentProcessId()));
+    fx.dir = tfs::temp_directory_path() / ("skqe_tests_invalidrefs_" + std::to_string(skqe::platform::ProcessId()));
     std::error_code ec;
-    fs::remove_all(fx.dir, ec);
+    tfs::remove_all(fx.dir, ec);
     fx.data = fx.dir / "Data";
     fx.lo = fx.dir / "plugins.txt";
     fx.patterns = patterns;
-    fs::create_directories(fx.data);
+    tfs::create_directories(fx.data);
     synctest::Seed(fx);
     const fs::path db = fx.dir / "lo.db";
     CHECK(fx.Build(db) == 0);
@@ -112,10 +112,10 @@ inline void Run(const std::wstring& patterns) {
     o.db = (fx.dir / "missing.db").wstring();
     CHECK(!skqe::FindInvalidRefs(o).error.empty());
     const fs::path noMod = fx.dir / "nomod.db";
-    fs::copy_file(db, noMod, fs::copy_options::overwrite_existing, ec);
+    tfs::copy_file(db, noMod, fs::copy_options::overwrite_existing, ec);
     {
         sqlite3* h = nullptr;
-        sqlite3_open16(noMod.wstring().c_str(), &h);
+        skqe::SqliteOpen16(noMod.wstring(), &h);
         sqlite3_exec(h, "DELETE FROM invalid_refs; UPDATE plugin_facts SET invalid_refs = NULL, invalid_refs_all = NULL;",
                      nullptr, nullptr, nullptr);
         sqlite3_close(h);
@@ -124,7 +124,7 @@ inline void Run(const std::wstring& patterns) {
     r = skqe::FindInvalidRefs(o);
     CHECK(r.error.find("skqe db add invalid_refs") != std::string::npos);
 
-    fs::remove_all(fx.dir, ec);
+    tfs::remove_all(fx.dir, ec);
 }
 
 }  // namespace invalidrefs

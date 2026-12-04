@@ -5,7 +5,12 @@
 // hardlinks, staging folders, BSAs, an MO2 instance) in %TEMP%.
 //
 //   skqe_tests [patterns.json]   (default: patterns.json next to the exe)
-#include <windows.h>
+#ifdef _WIN32
+#include <windows.h>  // a few checks only Windows can make (sharing modes)
+#endif
+#include "platform/platform.h"
+#include "test_fs.h"
+#include "platform/sqlite_open.h"
 
 #include <cmath>
 #include <cstdio>
@@ -34,7 +39,7 @@
 #include "sqlite3.h"
 #include "staging_find.h"
 #include "settings.h"
-#include "strings.h"
+#include "string_tables.h"
 #include "test_db_sync.inc"
 #include "test_db_watch.inc"
 
@@ -424,10 +429,10 @@ void TestStrings() {
 // missing masters rule), never a crash (it ended the run with no message when an inactive master's own master was not
 // in the load order either).
 void TestBuildDbInactiveMasters() {
-    auto dir = std::filesystem::temp_directory_path() / ("skqe_tests_bdb_" + std::to_string(GetCurrentProcessId()));
+    auto dir = tfs::temp_directory_path() / ("skqe_tests_bdb_" + std::to_string(skqe::platform::ProcessId()));
     std::error_code ec;
-    std::filesystem::remove_all(dir, ec);
-    std::filesystem::create_directories(dir / "Data");
+    tfs::remove_all(dir, ec);
+    tfs::create_directories(dir / "Data");
     auto write = [&](const char* name, const Bytes& b) {
         std::ofstream f(dir / "Data" / name, std::ios::binary);
         f.write(reinterpret_cast<const char*>(b.b.data()), static_cast<std::streamsize>(b.size()));
@@ -479,7 +484,7 @@ void TestBuildDbInactiveMasters() {
     CHECK(zRows == 1);
     CHECK(zLinks == 8);
     CHECK(zTargets == 1);
-    std::filesystem::remove_all(dir, ec);
+    tfs::remove_all(dir, ec);
 }
 
 // ---- build-assets: readers, path rules, winners ----
@@ -678,11 +683,7 @@ void TestTri() {
 // ---- End to end: a Data folder, staging folders, an MO2 instance ----
 
 std::string Utf8(const std::wstring& w) {
-    if (w.empty()) return {};
-    int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
-    std::string s(n, ' ');
-    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), s.data(), n, nullptr, nullptr);
-    return s;
+    return skqe::platform::ToUtf8(w);
 }
 
 std::string LowerPathForTest(std::string s) {
@@ -690,21 +691,24 @@ std::string LowerPathForTest(std::string s) {
     return s;
 }
 
+// The same path as skqe writes it: on Windows the text itself; on Linux after ResolveCase ('\\' -> '/'), as skqe's paths
+// there are built with '/'.
+bool SamePath(const std::wstring& a, const std::wstring& b) { return tfs::P(a).wstring() == tfs::P(b).wstring(); }
+
 std::wstring FullPathForTest(const std::wstring& p) {
-    wchar_t buf[MAX_PATH * 2];
-    DWORD n = GetFullPathNameW(p.c_str(), MAX_PATH * 2, buf, nullptr);
-    return std::wstring(buf, n);
+    return skqe::platform::FullPath(p);
 }
 
 // Removes a fixture folder and everything in it.
 void RemoveFixture(const std::wstring& dir) {
     std::error_code ec;
-    std::filesystem::remove_all(dir, ec);
+    tfs::remove_all(dir, ec);
 }
 
 void WriteFile(const std::wstring& path, const std::string& bytes) {
-    std::filesystem::create_directories(std::filesystem::path(path).parent_path());
-    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    const std::filesystem::path p = tfs::P(path);  // Linux: '\' -> '/' first, so the folder part is found
+    tfs::create_directories(p.parent_path());
+    std::ofstream out(p, std::ios::binary | std::ios::trunc);
     out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
 }
 
@@ -764,14 +768,13 @@ std::wstring g_fixtureDir;
 
 std::wstring FixtureDir() {
     if (g_fixtureDir.empty()) {
-        wchar_t tmp[MAX_PATH];
-        GetTempPathW(MAX_PATH, tmp);
+        const std::wstring tmp = skqe::platform::TempDir();
         std::random_device rd;
         for (int attempt = 0; attempt < 100 && g_fixtureDir.empty(); ++attempt) {
             wchar_t name[64];
-            swprintf(name, 64, L"skqe_tests_%lu_%08x", GetCurrentProcessId(), rd());
+            swprintf(name, 64, L"skqe_tests_%lu_%08x", skqe::platform::ProcessId(), rd());
             std::wstring dir = std::wstring(tmp) + name;
-            if (CreateDirectoryW(dir.c_str(), nullptr)) g_fixtureDir = dir + L"\\";
+            if (skqe::platform::MakeDir(dir)) g_fixtureDir = dir + L"\\";
         }
     }
     return g_fixtureDir;
@@ -786,7 +789,7 @@ sqlite3* BuildFixture(AssetOptions opt, const std::wstring& out) {
     if (rc) fprintf(stderr, "build-assets: %s\n", err.c_str());
     CHECK(rc == 0);
     sqlite3* db = nullptr;
-    sqlite3_open16(out.c_str(), &db);
+    skqe::SqliteOpen16(out, &db);
     char* msg = nullptr;
     sqlite3_exec(db,
                  "CREATE TEMP VIEW conflicts_all AS SELECT p.path, coalesce(ap.name, r.name) AS src, f.in_data, "
@@ -806,9 +809,9 @@ void TestBuildAssetsStaging() {
     WriteFile(staging + L"ModA\\textures\\a.dds", ddsA);
     WriteFile(staging + L"ModB\\textures\\a.dds", ddsB);
     WriteFile(staging + L"ModB\\textures\\b.dds", ddsB);
-    std::filesystem::create_directories(data + L"textures");
+    tfs::create_directories(data + L"textures");
     // The fixture folder is new on every run, so the link is always made here.
-    CHECK(CreateHardLinkW((data + L"textures\\a.dds").c_str(), (staging + L"ModA\\textures\\a.dds").c_str(), nullptr));
+    CHECK(skqe::platform::HardLink((data + L"textures\\a.dds"), (staging + L"ModA\\textures\\a.dds")));
     WriteFile(data + L"meshes\\only.nif", "not a mesh");
     WriteFile(data + L"textures\\d.dds", ddsA);  // loose, also in Test.bsa: loose wins
     WriteFile(data + L"abc.txt", "abc");
@@ -927,16 +930,9 @@ AssetSyncResult SyncAndCompare(const char* step, const std::wstring& db, const A
 // Rewrites a file in place (same file ID), with new bytes and a later write time.
 void Rewrite(const std::wstring& path, const std::string& bytes) {
     WriteFile(path, bytes);
-    HANDLE h = CreateFileW(path.c_str(), FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
-    FILETIME ft;
-    GetSystemTimeAsFileTime(&ft);
-    ULARGE_INTEGER u{{ft.dwLowDateTime, ft.dwHighDateTime}};
     static int bump = 0;
-    u.QuadPart += 10000000ULL * static_cast<ULONGLONG>(++bump);  // a second later each time
-    ft.dwLowDateTime = u.LowPart;
-    ft.dwHighDateTime = u.HighPart;
-    SetFileTime(h, nullptr, nullptr, &ft);
-    CloseHandle(h);
+    // a second later each time
+    skqe::platform::SetWriteTime(path, skqe::platform::NowFileTime() + 10000000LL * ++bump);
 }
 
 void TestAssetSyncVortex() {
@@ -948,9 +944,9 @@ void TestAssetSyncVortex() {
     WriteFile(staging + L"ModA\\textures\\keep.dds", dds4);
     WriteFile(staging + L"ModB\\textures\\a.dds", dds8);
     WriteFile(staging + L"ModB\\meshes\\m.nif", "not a mesh");
-    std::filesystem::create_directories(data + L"textures");
-    CHECK(CreateHardLinkW((data + L"textures\\a.dds").c_str(), (staging + L"ModA\\textures\\a.dds").c_str(), nullptr));
-    CHECK(CreateHardLinkW((data + L"textures\\keep.dds").c_str(), (staging + L"ModA\\textures\\keep.dds").c_str(), nullptr));
+    tfs::create_directories(data + L"textures");
+    CHECK(skqe::platform::HardLink((data + L"textures\\a.dds"), (staging + L"ModA\\textures\\a.dds")));
+    CHECK(skqe::platform::HardLink((data + L"textures\\keep.dds"), (staging + L"ModA\\textures\\keep.dds")));
     WriteFile(data + L"textures\\d.dds", dds4);
     WriteFile(data + L"textures\\gone.dds", dds4);
     WriteFile(data + L"textures\\old name.dds", dds8);
@@ -987,7 +983,7 @@ void TestAssetSyncVortex() {
     WriteFile(staging + L"ModC\\C.esp", "TES4");
     WriteFile(staging + L"ModC\\C.bsa", Bsa("textures", {{"shared.dds", dds16}, {"c_only.dds", dds4}}));
     for (const wchar_t* f : {L"textures\\c1.dds", L"C.esp", L"C.bsa"})
-        CHECK(CreateHardLinkW((data + f).c_str(), (staging + L"ModC\\" + f).c_str(), nullptr));
+        CHECK(skqe::platform::HardLink((data + f), (staging + L"ModC\\" + f)));
     WriteFile(root + L"plugins.txt", "*Test.esp\r\n*A.esp\r\n*B.esp\r\n*C.esp\r\n");
     r = SyncAndCompare("new mod", db, in);
     CHECK(!r.rebuilt && r.rootsAdded == 1 && r.added == 4 && r.inDataChanged == 0 && r.packedReread == 2);
@@ -999,8 +995,8 @@ void TestAssetSyncVortex() {
     CHECK(r.changed == 2 && r.added == 0 && r.removed == 0);
 
     // A file deleted; a file renamed.
-    DeleteFileW((data + L"textures\\gone.dds").c_str());
-    MoveFileW((data + L"textures\\old name.dds").c_str(), (data + L"textures\\new name.dds").c_str());
+    skqe::platform::RemoveFile((data + L"textures\\gone.dds"));
+    skqe::platform::MovePath((data + L"textures\\old name.dds"), (data + L"textures\\new name.dds"));
     r = SyncAndCompare("delete and rename", db, in);
     CHECK(r.removed == 2 && r.added == 1);
 
@@ -1021,15 +1017,15 @@ void TestAssetSyncVortex() {
     // A purge: the hardlinks in Data are gone; then a deploy by copy (a
     // different file with the same size and mtime), then by hardlink again.
     for (const wchar_t* f : {L"textures\\a.dds", L"textures\\keep.dds", L"textures\\c1.dds", L"C.esp", L"C.bsa"})
-        DeleteFileW((data + f).c_str());
+        skqe::platform::RemoveFile((data + f));
     r = SyncAndCompare("purge", db, in);
     CHECK(r.inDataChanged == 5 && r.removed == 0);
-    CHECK(CopyFileW((staging + L"ModA\\textures\\a.dds").c_str(), (data + L"textures\\a.dds").c_str(), FALSE));
+    CHECK(tfs::copy_file((staging + L"ModA\\textures\\a.dds"), (data + L"textures\\a.dds"), tfs::copy_options::overwrite_existing));
     r = SyncAndCompare("deploy by copy", db, in);
     CHECK(r.added == 1 && r.inDataChanged == 0);
-    DeleteFileW((data + L"textures\\a.dds").c_str());
+    skqe::platform::RemoveFile((data + L"textures\\a.dds"));
     for (const wchar_t* f : {L"textures\\a.dds", L"textures\\keep.dds"})
-        CHECK(CreateHardLinkW((data + f).c_str(), (staging + L"ModA\\" + f).c_str(), nullptr));
+        CHECK(skqe::platform::HardLink((data + f), (staging + L"ModA\\" + f)));
     r = SyncAndCompare("deploy by hardlink", db, in);
     CHECK(r.removed == 1 && r.inDataChanged == 2);
 
@@ -1041,7 +1037,7 @@ void TestAssetSyncVortex() {
     // A dry run changes nothing.
     sqlite3* h = nullptr;
     auto countFiles = [&] {
-        sqlite3_open16(db.c_str(), &h);
+        skqe::SqliteOpen16(db, &h);
         std::string n = Query(h, "SELECT count(*) FROM files");
         sqlite3_close(h);
         return n;
@@ -1069,7 +1065,7 @@ void TestAssetSyncVortex() {
     CHECK(r.rebuilt && r.reason.find("fresh build") != std::string::npos);
 
     // Built by an older version: --no-rebuild refuses, otherwise rebuilt.
-    sqlite3_open16(db.c_str(), &h);
+    skqe::SqliteOpen16(db, &h);
     sqlite3_exec(h, "UPDATE skqe_meta SET value = '5' WHERE key = 'schema_version'", nullptr, nullptr, nullptr);
     sqlite3_close(h);
     {
@@ -1084,7 +1080,7 @@ void TestAssetSyncVortex() {
     CHECK(r.rebuilt);
 
     // The comparison itself sees a difference.
-    sqlite3_open16(db.c_str(), &h);
+    skqe::SqliteOpen16(db, &h);
     sqlite3_exec(h, "UPDATE files SET is_winner = 1 - is_winner WHERE file_id = (SELECT min(file_id) FROM files)", nullptr,
                  nullptr, nullptr);
     sqlite3_close(h);
@@ -1170,14 +1166,14 @@ void TestBuildDbMo2(const std::wstring& patterns) {
     std::wstring pluginsTxt;
     std::string err;
     CHECK(Mo2VirtualPlugins(data, inst, L"Default", &opt.present, &pluginsTxt, &err));
-    CHECK(pluginsTxt == inst + L"profiles\\Default\\plugins.txt");
+    CHECK(SamePath(pluginsTxt, inst + L"profiles\\Default\\plugins.txt"));
     opt.loadOrderFile = pluginsTxt;
     opt.dataSource = "MO2 test";
     int rc = BuildDb(opt, &err);
     if (rc) fprintf(stderr, "build-db: %s\n", err.c_str());
     CHECK(rc == 0);
     sqlite3* db = nullptr;
-    sqlite3_open16(opt.out.c_str(), &db);
+    skqe::SqliteOpen16(opt.out, &db);
     auto edid = [&](const char* name) {
         return Query(db, std::string("SELECT f.edid FROM forms f JOIN plugins p USING(plugin_no) WHERE p.name = '") + name + "'");
     };
@@ -1234,7 +1230,7 @@ void TestSyncMo2(const std::wstring& patterns) {
 
     auto value = [&](const std::wstring& dbPath, const char* sql) {
         sqlite3* d = nullptr;
-        sqlite3_open16(dbPath.c_str(), &d);
+        skqe::SqliteOpen16(dbPath, &d);
         const std::string v = Query(d, sql);
         sqlite3_close(d);
         return v;
@@ -1272,12 +1268,12 @@ void TestSyncMo2(const std::wstring& patterns) {
     CHECK(same);
 
     // The instance is gone: an error, never a quiet fall back to the Data folder.
-    MoveFileW((root + L"instance").c_str(), (root + L"instance_away").c_str());
+    skqe::platform::MovePath((root + L"instance"), (root + L"instance_away"));
     err.clear();
     CHECK(SyncDb(so, &err, &r) != 0);
     CHECK(err.find("MO2") != std::string::npos);
     CHECK(value(b.out, kLoaded) == "4");
-    MoveFileW((root + L"instance_away").c_str(), (root + L"instance").c_str());
+    skqe::platform::MovePath((root + L"instance_away"), (root + L"instance"));
 }
 
 }  // namespace
@@ -1347,7 +1343,7 @@ int MakeTiny(const std::wstring& dir, const std::wstring& patterns) {
     for (const auto& [db, sql] : {std::pair<std::wstring, std::wstring>{L"tiny_plugins.db", L"tiny_plugins.ddl.sql"},
                                   std::pair<std::wstring, std::wstring>{L"tiny_assets.db", L"tiny_assets.ddl.sql"}}) {
         sqlite3* h = nullptr;
-        if (sqlite3_open16((root + db).c_str(), &h) != SQLITE_OK) return 1;
+        if (skqe::SqliteOpen16((root + db), &h) != SQLITE_OK) return 1;
         std::string ddl = "-- " + Utf8(db) + ": schema as built by skqe (sqlite_master)\n";
         sqlite3_stmt* st = nullptr;
         sqlite3_prepare_v2(h,
@@ -1365,7 +1361,7 @@ int MakeTiny(const std::wstring& dir, const std::wstring& patterns) {
 
 int WriteSeeds(const std::wstring& dir) {
     std::error_code ec;
-    std::filesystem::create_directories(dir, ec);  // parents too
+    tfs::create_directories(dir, ec);  // parents too
     Bytes plain = Header({"Skyrim.esm"});
     plain.add(Group("WEAP", 0, Weapon(0x01000800, "TestSword", 7).add(Weapon(0x00012EB7, "IronSword", 9))));
     Bytes inner = Sub("EDID", Zstring("Packed")).add(Sub("DATA", Bytes().u32(25).f32(9.0f).u16(7)));
@@ -1385,10 +1381,10 @@ int WriteSeeds(const std::wstring& dir) {
         {L"armo.esp", &armo},   {L"strings.bin", &strings},       {L"zlib.bin", &zlib},
     };
     for (const auto& s : seeds) {
-        std::ofstream out(dir + L"\\" + s.first, std::ios::binary);
+        std::ofstream out(skqe::platform::ResolveCase(dir + L"\\" + s.first), std::ios::binary);
         out.write(reinterpret_cast<const char*>(s.second->b.data()), static_cast<std::streamsize>(s.second->size()));
         if (!out) {
-            fprintf(stderr, "cannot write seed %ls\n", (dir + L"\\" + s.first).c_str());
+            fprintf(stderr, "cannot write seed %s\n", skqe::platform::ToUtf8(dir + L"\\" + s.first).c_str());
             return 1;
         }
     }
@@ -1443,7 +1439,7 @@ void TestHeaderXxxx(const std::wstring& patterns) {
     if (rc) fprintf(stderr, "build-db (XXXX header): %s\n", err.c_str());
     CHECK(rc == 0);
     sqlite3* db = nullptr;
-    sqlite3_open16(opt.out.c_str(), &db);
+    skqe::SqliteOpen16(opt.out, &db);
     CHECK(Query(db, "SELECT author FROM plugins WHERE name = 'X.esp'") == "RealAuthor");
     CHECK(Query(db, "SELECT description FROM plugins WHERE name = 'X.esp'") == "Real description");
     CHECK(Query(db, "SELECT num_records FROM plugins WHERE name = 'X.esp'") == "123");
@@ -1518,9 +1514,9 @@ void TestEarlyDb(const std::wstring& patterns) {
         "SELECT plugin_no || ',' || name || ',' || coalesce(load_order, '-') || ',' || is_light || ',' || is_master AS r "
         "FROM plugins ORDER BY plugin_no";
     sqlite3 *e = nullptr, *f = nullptr, *both = nullptr;
-    sqlite3_open16((root + L"early.db").c_str(), &e);
-    sqlite3_open16((root + L"full.db").c_str(), &f);
-    sqlite3_open16((root + L"both.db").c_str(), &both);
+    skqe::SqliteOpen16((root + L"early.db"), &e);
+    skqe::SqliteOpen16((root + L"full.db"), &f);
+    skqe::SqliteOpen16((root + L"both.db"), &both);
     CHECK(!all(f, forms).empty());
     CHECK(all(e, forms) == all(f, forms));
     CHECK(all(e, names) == all(f, names));
@@ -1579,7 +1575,7 @@ void TestEarlyDb(const std::wstring& patterns) {
     CHECK(all(both, forms) == all(f, forms));
     CHECK(Query(both, "SELECT count(*) FROM skqe_meta WHERE key = 'build_state'") == "0");
     CHECK(Query(both, "SELECT count(*) FROM weap") == Query(f, "SELECT count(*) FROM weap"));
-    CHECK(GetFileAttributesW((root + L"both.db.early").c_str()) == INVALID_FILE_ATTRIBUTES);
+    CHECK(!skqe::platform::Exists((root + L"both.db.early")));
     sqlite3_close(e);
     sqlite3_close(f);
     sqlite3_close(both);
@@ -1594,7 +1590,7 @@ void TestEarlyDb(const std::wstring& patterns) {
         std::thread reader;
         BuildOptions opt;
         opt.afterEarlyForTest = [&](const std::wstring& early) {
-            if (sqlite3_open16(early.c_str(), &r) != SQLITE_OK) return;
+            if (skqe::SqliteOpen16(early, &r) != SQLITE_OK) return;
             sqlite3_busy_timeout(r, 0);
             if (sqlite3_exec(r, "BEGIN", nullptr, nullptr, nullptr) == SQLITE_OK &&
                 Query(r, "SELECT count(*) FROM skqe_meta WHERE key = 'build_state' AND value = 'early'") == "1" &&
@@ -1616,7 +1612,7 @@ void TestEarlyDb(const std::wstring& patterns) {
                     }
                     sqlite3_close(t);
                     if (done) break;
-                    Sleep(1);
+                    skqe::platform::SleepMs(1);
                 }
                 if (Query(r, "SELECT count(*) FROM sqlite_master WHERE name = 'sqlite_stat1'") == "0") got = 2;
                 sqlite3_exec(r, "ROLLBACK", nullptr, nullptr, nullptr);
@@ -1640,7 +1636,7 @@ void TestEarlyDb(const std::wstring& patterns) {
         CHECK(got == 2);  // the reader did hold an early database, and the early file got no sqlite_stat1
         CHECK(rc == 0);
         sqlite3* h = nullptr;
-        sqlite3_open16(out.c_str(), &h);
+        skqe::SqliteOpen16(out, &h);
         CHECK(Query(h, "SELECT count(*) FROM skqe_meta WHERE key = 'build_state'") == "0");
         sqlite3_close(h);
     }
@@ -1653,7 +1649,7 @@ void TestEarlyDb(const std::wstring& patterns) {
         BuildOptions opt;
         opt.afterEarlyForTest = [&](const std::wstring& early) {
             sqlite3* r = nullptr;
-            if (sqlite3_open16(early.c_str(), &r) == SQLITE_OK &&
+            if (skqe::SqliteOpen16(early, &r) == SQLITE_OK &&
                 Query(r, "SELECT count(*) FROM skqe_meta WHERE key = 'build_state' AND value = 'early'") == "1" &&
                 sqlite3_exec(r,
                              "DELETE FROM forms WHERE plugin_no = (SELECT plugin_no FROM plugins WHERE name = 'B.esp');"
@@ -1675,8 +1671,8 @@ void TestEarlyDb(const std::wstring& patterns) {
         CHECK(rc == 0);
         CHECK(cut);  // the early file really lacked B.esp when the full build looked at it
         sqlite3 *c = nullptr, *g = nullptr;
-        sqlite3_open16(out.c_str(), &c);
-        sqlite3_open16((root + L"full.db").c_str(), &g);
+        skqe::SqliteOpen16(out, &c);
+        skqe::SqliteOpen16((root + L"full.db"), &g);
         CHECK(all(c, names) == all(g, names));
         CHECK(Query(c, "SELECT count(*) FROM form_names n JOIN plugins p USING(plugin_no) WHERE p.name = 'B.esp'") != "0");
         CHECK(Query(c, "SELECT count(*) FROM form_names WHERE rowid IN (SELECT rowid FROM fts_names_tri WHERE fts_names_tri MATCH 'Dagger')") == "1");
@@ -1686,11 +1682,11 @@ void TestEarlyDb(const std::wstring& patterns) {
     // db add / db drop / db sync on databases they must not touch.
     {
         auto copyTo = [&](const wchar_t* from, const wchar_t* to) {
-            CHECK(CopyFileW((root + from).c_str(), (root + to).c_str(), FALSE));
+            CHECK(tfs::copy_file((root + from), (root + to), tfs::copy_options::overwrite_existing));
         };
         auto setMeta = [&](const wchar_t* db, const char* key, const char* value) {
             sqlite3* h = nullptr;
-            sqlite3_open16((root + db).c_str(), &h);
+            skqe::SqliteOpen16((root + db), &h);
             const std::string sql = std::string("DELETE FROM skqe_meta WHERE key = '") + key + "'; INSERT INTO skqe_meta VALUES('" + key +
                                     "', '" + value + "')";
             CHECK(sqlite3_exec(h, sql.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK);
@@ -1784,7 +1780,7 @@ void TestFindStaging() {
     WriteFile(env.appData + L"\\Vortex\\skyrimse\\mods\\__vortex_staging_folder", "");
     WriteFile(env.appData + L"\\Vortex\\skyrimse\\mods\\Old\\o.esp", "x");
     manifest("[{\"relPath\":\"a.esp\"}]");
-    CHECK(find("", &r, &err) && r.chosen.manager == "vortex" && r.chosen.staging == custom && r.chosen.deployed);
+    CHECK(find("", &r, &err) && r.chosen.manager == "vortex" && SamePath(r.chosen.staging, custom) && r.chosen.deployed);
     CHECK(r.all.size() == 1);
 
     // A manifest for another game, or pointing nowhere, isn't used; the default is.
@@ -1794,8 +1790,8 @@ void TestFindStaging() {
     CHECK(find("", &r, &err) && !r.chosen.deployed && r.chosen.staging != custom);
 
     // The marker with no mods doesn't count.
-    DeleteFileW((env.appData + L"\\Vortex\\skyrimse\\mods\\Old\\o.esp").c_str());
-    RemoveDirectoryW((env.appData + L"\\Vortex\\skyrimse\\mods\\Old").c_str());
+    skqe::platform::RemoveFile((env.appData + L"\\Vortex\\skyrimse\\mods\\Old\\o.esp"));
+    skqe::platform::RemoveDir((env.appData + L"\\Vortex\\skyrimse\\mods\\Old"));
     CHECK(!find("vortex", &r, &err));
 
     // MO2: a global instance, stored the way Qt writes it, with a custom mods folder.
@@ -1808,7 +1804,7 @@ void TestFindStaging() {
     };
     ini(inst, game.substr(0, game.size() - 1), "mod_directory=%BASE_DIR%/elsewhere\r\n");
     WriteFile(inst + L"elsewhere\\A\\a.esp", "x");
-    CHECK(find("", &r, &err) && r.chosen.manager == "mo2" && r.chosen.profile == "Mine" && r.chosen.staging == inst + L"elsewhere\\");
+    CHECK(find("", &r, &err) && r.chosen.manager == "mo2" && r.chosen.profile == "Mine" && SamePath(r.chosen.staging, inst + L"elsewhere\\"));
 
     // Vortex with files deployed beats MO2, unless MO2 is asked for; a purged Vortex doesn't.
     manifest("[{\"relPath\":\"a.esp\"}]");
@@ -1817,7 +1813,7 @@ void TestFindStaging() {
     manifest("[ ]");
     CHECK(find("", &r, &err) && r.chosen.manager == "mo2");
     CHECK(find("vortex", &r, &err) && r.chosen.manager == "vortex" && !r.chosen.deployed);
-    DeleteFileW((data + L"vortex.deployment.json").c_str());
+    skqe::platform::RemoveFile((data + L"vortex.deployment.json"));
 
     // Another instance of the same game: can't tell, until MO2's current one says.
     const std::wstring second = env.localAppData + L"\\ModOrganizer\\Second\\";
@@ -1836,7 +1832,7 @@ void TestFindStaging() {
     WriteFile(portable + L"mods\\A\\a.esp", "x");
     WriteFile(env.localAppData + L"\\ModOrganizer\\nxmhandler.ini",
               "[handlers]\r\nsize=2\r\n1\\executable=" + esc(Utf8(portable)) + "ModOrganizer.exe\r\n2\\executable=C:\\\\Vortex\\\\Vortex.exe\r\n");
-    CHECK(find("", &r, &err) && r.chosen.manager == "mo2" && r.chosen.instanceName.empty() && r.chosen.staging == portable + L"mods\\");
+    CHECK(find("", &r, &err) && r.chosen.manager == "mo2" && r.chosen.instanceName.empty() && SamePath(r.chosen.staging, portable + L"mods\\"));
 
     // An instance of this game in another folder isn't chosen, but is reported.
     ini(portable, root.substr(0, root.size() - 1) + L"\\OtherGame");
@@ -1863,12 +1859,12 @@ void TestSearch() {
     WriteFile(staging + L"ModA\\Textures\\keep.dds", Dds(4, 4));
     WriteFile(staging + L"ModB\\textures\\iron.dds", Dds(4, 4));  // the same bytes, a separate file
     WriteFile(staging + L"__vortex_staging_folder", "");
-    CreateDirectoryW((staging + L"ModA\\Textures").c_str(), nullptr);
-    CHECK(CreateHardLinkW((staging + L"ModA\\Textures\\Iron.dds").c_str(), (data + L"Textures\\Iron.dds").c_str(), nullptr));
+    skqe::platform::MakeDir((staging + L"ModA\\Textures"));
+    CHECK(skqe::platform::HardLink((staging + L"ModA\\Textures\\Iron.dds"), (data + L"Textures\\Iron.dds")));
     WriteFile(data + L"Pack.bsa", Bsa("textures", {{"iron.dds", Dds(4, 4)}, {"other.dds", Dds(4, 4)}}));
     WriteFile(staging + L"ModC\\Other.bsa", Bsa("textures", {{"iron.dds", Dds(4, 4)}}));
-    CreateDirectoryW((staging + L"ModA").c_str(), nullptr);
-    CHECK(CreateHardLinkW((staging + L"ModA\\Pack.bsa").c_str(), (data + L"Pack.bsa").c_str(), nullptr));
+    skqe::platform::MakeDir((staging + L"ModA"));
+    CHECK(skqe::platform::HardLink((staging + L"ModA\\Pack.bsa"), (data + L"Pack.bsa")));
 
     AssetSearchOptions opt;
     opt.threads = 3;
@@ -1937,7 +1933,7 @@ void TestSearch() {
     env.localAppData = root + L"L";
     env.programData = root + L"P";
     env.settingsFile = root + L"L\\skqe\\settings.json";
-    CreateDirectoryW((root + L"L").c_str(), nullptr);
+    skqe::platform::MakeDir((root + L"L"));
     CHECK(LoadStagingSettings(env).data.empty());
     StagingSettings saved;
     saved.data = data;
@@ -1946,19 +1942,19 @@ void TestSearch() {
     CHECK(LoadStagingSettings(env).staging == staging);
     {
         // Saving the folders keeps every other setting in the file (it once rewrote the file with only these two).
-        std::ofstream o(env.settingsFile, std::ios::binary);
+        std::ofstream o(skqe::platform::ResolveCase(env.settingsFile), std::ios::binary);
         o << "{\"output.dir\": \"D:/out\", \"diagnostic\": true, \"data\": \"x\"}\n";
     }
     CHECK(SaveStagingSettings(env, saved, &err));
     {
-        std::ifstream i(env.settingsFile, std::ios::binary);
+        std::ifstream i(skqe::platform::ResolveCase(env.settingsFile), std::ios::binary);
         const std::string text((std::istreambuf_iterator<char>(i)), std::istreambuf_iterator<char>());
         CHECK(text.find("output.dir") != std::string::npos && text.find("diagnostic") != std::string::npos);
     }
     CHECK(LoadStagingSettings(env).data == data && LoadStagingSettings(env).staging == staging);
     CHECK(SaveStagingSettings(env, StagingSettings(), &err));  // --clear: only data and staging go
     {
-        std::ifstream i(env.settingsFile, std::ios::binary);
+        std::ifstream i(skqe::platform::ResolveCase(env.settingsFile), std::ios::binary);
         const std::string text((std::istreambuf_iterator<char>(i)), std::istreambuf_iterator<char>());
         CHECK(text.find("output.dir") != std::string::npos && text.find("\"data\"") == std::string::npos &&
               text.find("\"staging\"") == std::string::npos);
@@ -1968,7 +1964,7 @@ void TestSearch() {
     for (const auto& k : KnownSettings()) knowsBoth += std::string(k.key) == "data" || std::string(k.key) == "staging";
     CHECK(knowsBoth == 2);
     StagingResult found;
-    CHECK(FindStaging(L"", "", env, &found, &err) && found.chosen.manager == "manual" && found.chosen.staging == staging && found.data == data);
+    CHECK(FindStaging(L"", "", env, &found, &err) && found.chosen.manager == "manual" && SamePath(found.chosen.staging, staging) && SamePath(found.data, data));
     CHECK(!FindStaging(L"", "vortex", env, &found, &err));  // asking for a manager skips the saved folder
     saved.staging = root + L"Gone";
     CHECK(SaveStagingSettings(env, saved, &err));
@@ -2059,8 +2055,7 @@ void TestSearchFilters() {
     CHECK(!bad.Parse("pex, a;;b\n", &err));
 
     // The file that ships: any case fits the last rule, while seasons' lines win over it.
-    wchar_t exe[MAX_PATH];
-    GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    const std::wstring exe = skqe::platform::ExePath();
     std::wstring shipped = exe;
     shipped = shipped.substr(0, shipped.find_last_of(L"\\") + 1) + L"search_filters.txt";
     SearchFilters ship;
@@ -2144,13 +2139,12 @@ void TestSchema(const PatternCatalog& cat) {
 
 #include "test_snapshots.inc"
 
-int wmain(int argc, wchar_t** argv) {
+int TestsMain(int argc, wchar_t** argv) {
     if (argc > 2 && std::wstring(argv[1]) == L"--seeds") return WriteSeeds(argv[2]);
     if (argc > 2 && std::wstring(argv[1]) == L"--make-tiny") {
         std::wstring patterns = argc > 3 ? argv[3] : L"";
         if (patterns.empty()) {
-            wchar_t exe[MAX_PATH];
-            GetModuleFileNameW(nullptr, exe, MAX_PATH);
+            const std::wstring exe = skqe::platform::ExePath();
             patterns = exe;
             patterns = patterns.substr(0, patterns.find_last_of(L"\\/") + 1) + L"patterns.json";
         }
@@ -2160,12 +2154,11 @@ int wmain(int argc, wchar_t** argv) {
     if (argc > 1) {
         patterns = argv[1];
     } else {
-        wchar_t exe[MAX_PATH];
-        GetModuleFileNameW(nullptr, exe, MAX_PATH);
+        const std::wstring exe = skqe::platform::ExePath();
         patterns = exe;
         patterns = patterns.substr(0, patterns.find_last_of(L"\\/") + 1) + L"patterns.json";
     }
-    std::ifstream f(patterns, std::ios::binary);
+    std::ifstream f(skqe::platform::ResolveCase(patterns), std::ios::binary);
     std::stringstream ss;
     ss << f.rdbuf();
     PatternCatalog cat;
@@ -2303,3 +2296,15 @@ int wmain(int argc, wchar_t** argv) {
     printf("%d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;
 }
+
+#ifdef _WIN32
+int wmain(int argc, wchar_t** argv) { return TestsMain(argc, argv); }
+#else
+int main(int argc, char** argv) {
+    std::vector<std::wstring> args = skqe::platform::Arguments(argc, argv);
+    std::vector<wchar_t*> wargv;
+    for (auto& a : args) wargv.push_back(a.data());
+    wargv.push_back(nullptr);
+    return TestsMain(argc, wargv.data());
+}
+#endif
