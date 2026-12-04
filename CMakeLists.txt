@@ -199,11 +199,14 @@ if(SKQE_EMBED_DATA)
         ${CMAKE_CURRENT_SOURCE_DIR}/data/bash_tags_wb315.csv
         ${CMAKE_CURRENT_SOURCE_DIR}/data/bethesda_plugins.txt
         ${CMAKE_CURRENT_SOURCE_DIR}/data/wrye_bash_sse_tags.txt)
+    # The list goes to the script joined with '|': a ';' on a POSIX shell's command line would end the command.
+    string(REPLACE ";" "|" skqe_data_files_joined "${SKQE_DATA_FILES}")
     add_custom_command(OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/embedded_data.cpp
         COMMAND ${CMAKE_COMMAND} -DOUT=${CMAKE_CURRENT_BINARY_DIR}/embedded_data.cpp
-                "-DFILES=${SKQE_DATA_FILES}" -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_data.cmake
+                "-DFILES=${skqe_data_files_joined}" -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_data.cmake
         DEPENDS ${SKQE_DATA_FILES} ${CMAKE_CURRENT_SOURCE_DIR}/cmake/embed_data.cmake
-        COMMENT "Building the data files into skqe")
+        COMMENT "Building the data files into skqe"
+        VERBATIM)
     target_sources(skqe PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/embedded_data.cpp)
 else()
     target_sources(skqe PRIVATE src/embedded_data_stub.cpp)
