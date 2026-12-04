@@ -717,7 +717,11 @@
         const Side sides[4] = {{"east", 1, 0}, {"west", -1, 0}, {"north", 0, 1}, {"south", 0, -1}};
         bool hit[4] = {false, false, false, false};
         for (uint32_t i : moved) {
-            for (const NavVertex* p : {&m.vertices[i], &after.vertices[i]}) {
+            // Each mesh is indexed by its own vertices: a raw set can give the new one more (or fewer) than the old one had, and
+            // a vertex that exists in one only is a place in that mesh only.
+            for (const NavMesh* mesh : {&m, &after}) {
+                if (i >= mesh->vertices.size()) continue;
+                const NavVertex* p = &mesh->vertices[i];
                 hit[0] = hit[0] || std::fabs(p->x - xh) < 8.0;
                 hit[1] = hit[1] || std::fabs(p->x - xl) < 8.0;
                 hit[2] = hit[2] || std::fabs(p->y - yh) < 8.0;

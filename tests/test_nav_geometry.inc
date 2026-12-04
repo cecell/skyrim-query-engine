@@ -1037,6 +1037,8 @@ void TestNavRawSet() {
     bad.tris[1].v[2] = 9;
     CHECK(Refused(in, raw(bad).c_str(), "bad_geometry"));
     // More vertices and triangles: judged where they are new.
+    // (the vertex that only the new mesh has is indexed in the new mesh alone: the neighbour-cell search read the old mesh at that
+    // index, four bytes past its vertices, which AddressSanitizer reports here)
     Mesh grown = m;
     grown.verts.push_back({3000, 500, 0});
     grown.tris.push_back({{2, 6, 5}, {kNone, kNone, kNone}, 0});
