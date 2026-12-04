@@ -125,6 +125,12 @@ else()
     # GCC 13+ and Clang (Linux). Sources are UTF-8.
     add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra>")
 endif()
+# Linux release builds: libstdc++ and libgcc linked in, so the binary needs only the system's glibc (and runs on
+# systems with an older libstdc++).
+option(SKQE_STATIC_LIBSTDCXX "Link libstdc++ and libgcc statically (GCC / Clang)" OFF)
+if(SKQE_STATIC_LIBSTDCXX AND NOT MSVC)
+    add_link_options(-static-libstdc++ -static-libgcc)
+endif()
 # Threads for every target (std::thread); on Windows this adds nothing.
 set(THREADS_PREFER_PTHREAD_FLAG ON)
 find_package(Threads REQUIRED)
