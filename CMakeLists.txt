@@ -25,19 +25,15 @@ FetchContent_MakeAvailable(bsa_reader)
 # TGA, NIF (header and texture paths), WAV / XWM / FUZ header facts for
 # build-assets. Pinned to the commit of tag v0.4.0; changes go to that repo,
 # then bump this pin.
-# FOR NOW: the local beth-asset-metadata repository's linux branch, whose one commit on top of
-# v0.4.0 makes its POSIX read_prefix allocate as on Windows. Once that commit is pushed and tagged, set these back to
-# https://github.com/cecell/beth-asset-metadata.git and the tag's commit.
-if(WIN32)
-    set(skqe_asset_repo_default "C:/projects/beth-asset-metadata")
-else()
-    set(skqe_asset_repo_default "/mnt/c/projects/beth-asset-metadata")  # WSL's view of the same repository
-endif()
-set(SKQE_ASSET_METADATA_REPO "${skqe_asset_repo_default}" CACHE STRING "beth-asset-metadata: the git repository to fetch")
-set(SKQE_ASSET_METADATA_TAG 94684924fb4099b1bcd384a1e5eb2ccef49b0325 CACHE STRING "beth-asset-metadata: the commit")
+# The repository and commit are cache variables, so a local branch can be tried without editing this file, e.g. the
+# linux branch (one commit on v0.4.0, not pushed yet: its POSIX read_prefix allocates as on Windows; skqe itself
+# doesn't call read_prefix): -DSKQE_ASSET_METADATA_REPO=C:/projects/beth-asset-metadata
+# -DSKQE_ASSET_METADATA_TAG=94684924fb4099b1bcd384a1e5eb2ccef49b0325
+set(SKQE_ASSET_METADATA_REPO "https://github.com/cecell/beth-asset-metadata.git" CACHE STRING "beth-asset-metadata: the git repository to fetch")
+set(SKQE_ASSET_METADATA_TAG 1a9a77786d94aa5188ec28bdbd6da011053d348f CACHE STRING "beth-asset-metadata: the commit")  # v0.4.0
 FetchContent_Declare(asset_metadata
     GIT_REPOSITORY ${SKQE_ASSET_METADATA_REPO}
-    GIT_TAG ${SKQE_ASSET_METADATA_TAG})  # v0.4.0 + its linux branch (was 1a9a77786d94aa5188ec28bdbd6da011053d348f, v0.4.0)
+    GIT_TAG ${SKQE_ASSET_METADATA_TAG})
 FetchContent_MakeAvailable(asset_metadata)
 
 # mimalloc (MIT, github.com/microsoft/mimalloc): the executables' operator new / delete, so the worker threads of a scan (skqeedit profile,

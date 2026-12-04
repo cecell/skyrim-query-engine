@@ -42,6 +42,36 @@ jobs:
             build/search_filters.txt
             build/ut_reference.sql
 
+  # Linux (DRAFT, linux-port): the library and skqe with GCC 13 on Ubuntu 24.04, and the unit tests. Every
+  # dependency is vendored or fetched by CMake (no system libraries); skqeedit is Windows-only for now.
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q ninja-build
+          gcc --version | head -1
+          cmake --version | head -1
+
+      - name: Build and test
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build
+          build/skqe_tests "$GITHUB_WORKSPACE/data/patterns.json"
+          build/skqe --help > /dev/null
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: skqe-linux
+          path: |
+            build/skqe
+            build/patterns.json
+            build/search_filters.txt
+            build/ut_reference.sql
+
   # libFuzzer + AddressSanitizer for 5 minutes on GitHub's runner (local
   # antivirus holds instrumented executables). Seeds are the unit tests'
   # hand-built inputs; a crash or out-of-bounds access fails the job and

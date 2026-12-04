@@ -166,8 +166,52 @@ jobs:
             dist/
             dist-notes.md
 
-  publish:
+  # Linux (DRAFT, linux-port): the data files built in, libstdc++ and libgcc linked in, so the binary needs only
+  # glibc 2.38 or newer (Ubuntu 24.04, current SteamOS and Arch; not Ubuntu 22.04). A tar.gz and its SHA-256.
+  build-linux:
     needs: build
+    runs-on: ubuntu-24.04
+    env:
+      VERSION: ${{ needs.build.outputs.version }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q ninja-build
+          gcc --version | head -1
+
+      - name: Build and test
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DSKQE_EMBED_DATA=ON -DSKQE_STATIC_LIBSTDCXX=ON
+          cmake --build build
+          build/skqe_tests "$GITHUB_WORKSPACE/data/patterns.json"
+          # The exe alone in a folder must find every data file built in.
+          mkdir alone && cp build/skqe alone/
+          alone/skqe --version | tee alone/version.txt
+          if grep -q "NOT FOUND" alone/version.txt; then exit 1; fi
+          # What the binary needs from the system: glibc only.
+          objdump -T build/skqe | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -1 | tee -a "$GITHUB_STEP_SUMMARY"
+          if objdump -T build/skqe | grep -q GLIBCXX; then echo "libstdc++ is not linked in" && exit 1; fi
+
+      - name: Package and hash
+        run: |
+          stage="stage/skqe-$VERSION-linux-x86_64"
+          mkdir -p "$stage" dist-linux
+          cp build/skqe README.md BUILDING-LINUX.md LICENSE THIRD_PARTY_NOTICES.md "$stage/"
+          cp -r LICENSES "$stage/"
+          tar -C stage -czf "dist-linux/skqe-$VERSION-linux-x86_64.tar.gz" "skqe-$VERSION-linux-x86_64"
+          (cd dist-linux && sha256sum *.tar.gz > SHA256SUMS-linux.txt && cat SHA256SUMS-linux.txt) | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: release-linux
+          if-no-files-found: error
+          path: dist-linux/
+
+  publish:
+    needs: [build, build-linux]
     runs-on: ubuntu-latest
     env:
       VERSION: ${{ needs.build.outputs.version }}
@@ -182,8 +226,15 @@ jobs:
         with:
           name: release
 
+      - uses: actions/download-artifact@v5
+        with:
+          name: release-linux
+          path: dist-linux
+
       - name: Check the hashes
-        run: cd dist && sha256sum -c SHA256SUMS.txt
+        run: |
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+          (cd dist-linux && sha256sum -c SHA256SUMS-linux.txt)
 
       - name: Publish the GitHub release
         if: ${{ github.ref_type == 'tag' }}
@@ -191,7 +242,7 @@ jobs:
           if gh release view "v$VERSION" >/dev/null 2>&1; then
             echo "Release v$VERSION already exists; left as it is." | tee -a "$GITHUB_STEP_SUMMARY"
           else
-            gh release create "v$VERSION" --verify-tag --title "Skyrim Query Engine $VERSION" --notes-file dist-notes.md --latest dist/*
+            gh release create "v$VERSION" --verify-tag --title "Skyrim Query Engine $VERSION" --notes-file dist-notes.md --latest dist/* dist-linux/*
           fi
 
       - name: Upload to Nexus Mods
