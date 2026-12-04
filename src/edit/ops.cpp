@@ -3087,6 +3087,13 @@ struct Editor::Impl {
                 if (i.amount) out[i.key] = std::max(out[i.key], i.amount);
             return out;
         };
+        // A record this op leaves holding a list longer than its count can say is warned about, once per record and op, whatever
+        // the op changed in it (R-SHARED-002: the game and the Creation Kit lose entries).
+        auto warnWide = [&](uint32_t id, const Node& rec, const std::vector<CrashIssue>& found) {
+            std::set<std::string> told;
+            for (const CrashIssue& i : found)
+                if (i.hard && told.insert(i.key).second) Warn(FormKey(id) + " " + SigText(rec.sig()) + ": " + i.what + " (R-SHARED-002)");
+        };
         std::set<uint32_t> removeIds;
         std::map<uint32_t, Counts> assign;
         for (const Node* rec : now) {
@@ -3140,10 +3147,12 @@ struct Editor::Impl {
                 if (!idsOnly && !remapped && !carried.empty()) {
                     std::string named;
                     for (const CrashIssue& i : issues)
-                        if (carried.count(i.key) && named.find(i.rule) == std::string::npos) named += (named.empty() ? "" : ", ") + std::string(i.rule);
-                    Warn(FormKey(id) + " " + SigText(rec->sig()) + ": the " + opName + " carries findings its source record holds (" + named +
-                         "; run check): the game breaks on them");
+                        if (!i.hard && carried.count(i.key) && named.find(i.rule) == std::string::npos) named += (named.empty() ? "" : ", ") + std::string(i.rule);
+                    if (!named.empty())
+                        Warn(FormKey(id) + " " + SigText(rec->sig()) + ": the " + opName + " carries findings its source record holds (" + named +
+                             "; run check): the game breaks on them");
                 }
+                if (!idsOnly) warnWide(id, *rec, issues);
                 continue;
             }
             // The record as it was before the op (by the FormID it had then). An override the op makes of a master's record is the
@@ -3191,14 +3200,20 @@ struct Editor::Impl {
                     return Fail(i.code, "the " + opName + " would leave the record in a shape the game breaks on: " + text + "; force writes it anyway");
                 }
             }
+            warnWide(id, *rec, issues);
             Counts now2;
             for (const auto& [key, n] : held) {
                 size_t ok = std::min(n, accepted.count(key) ? accepted.at(key) : size_t{0});
                 ok = std::min(n, ok + (forced.count(key) ? forced.at(key) : size_t{0}));
                 if (ok) now2[key] = ok;
             }
+            // A list over its count's limit (a hard finding) may only shrink: what it may be after this op is what it is now, not
+            // what the record came in with. The other counted findings keep the most they were accepted at.
+            std::map<std::string, size_t> shrinkTo;
+            for (const CrashIssue& i : issues)
+                if (i.hard && i.amount) shrinkTo[i.key] = std::max(shrinkTo[i.key], i.amount);
             for (const auto& [key, amount] : accAmount)
-                if (now2.count(key)) now2[amtKey + key] = amount;
+                if (now2.count(key)) now2[amtKey + key] = shrinkTo.count(key) ? shrinkTo[key] : amount;
             assign[id] = now2;
         }
         for (uint32_t id : removeIds) e.crashAllowed_.erase(id);
@@ -11776,6 +11791,33 @@ std::vector<std::string> Editor::CountProblems() const {
         }
     }
     for (const CountMismatch& x : FileCountMismatches(FileCountsOf(doc_->root()), FileCountsOf(*original_))) out.push_back("TES4: " + x.what);
+    return out;
+}
+
+// The records no op of this session changed that hold a list longer than its count can say (R-SHARED-002), as warnings: a
+// plugin with one is opened or saved as it is.
+std::vector<std::string> Editor::WideListWarnings() const {
+    std::vector<std::string> out;
+    std::vector<const Node*> edited, all;
+    Impl::EditedRecords(doc_->root(), &edited);
+    Impl::AllRecords(doc_->root(), &all);
+    const std::set<const Node*> skip(edited.begin(), edited.end());
+    for (const Node* rec : all) {
+        if (skip.count(rec)) continue;
+        Bytes scratch;
+        const uint8_t* body;
+        size_t size;
+        if (!Document::PlainBody(*rec, &scratch, &body, &size) || size < 2560) continue;  // 256 entries need that much
+        ParsedBody pb = ParseBody(body, size);
+        if (pb.issue != BodyIssue::None && pb.issue != BodyIssue::TrailingBytes) continue;
+        for (const CountOverflow& o : CountOverflows(SigText(rec->sig()), pb.subs)) {
+            char id[16];
+            snprintf(id, sizeof(id), "%06X", rec->formId() & 0xFFFFFF);
+            const uint32_t h = rec->formId() >> 24;
+            const std::string& owner = h < masters_.size() ? masters_[h] : doc_->name();
+            out.push_back(owner + ":" + id + " " + SigText(rec->sig()) + ": " + o.what + " (R-SHARED-002; the plugin holds it as it came)");
+        }
+    }
     return out;
 }
 

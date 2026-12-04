@@ -471,7 +471,7 @@ std::vector<CountOverflow> CountOverflows(const std::string& rt, const std::vect
         o.what = rt + " " + list + " holds " + Num(length) + " entries and " + count + " (" + unit + ") can say at most " + Num(max) +
                  ": the count cannot hold the length of the list";
         // Where the limit comes from (the Creation Kit's own behaviour, array_index_ck.csv count_width rows).
-        if (list == "LVLO") o.what += "; the 256th entry makes the count 0 and the 257th drops the earlier entries (Creation Kit and game)";
+        if (list == "LVLO") o.what += "; the count byte wraps and entries are lost: the Creation Kit keeps only the last ones (300 are saved as the last 44), and in the game the 257th entry frees the earlier ones";
         if (list == "IDLA") o.what += "; the game reads IDLA only when its size is IDLC x 4, and IDLC is one byte";
         if (list == "ESCE") o.what += "; the Creation Kit asserts above 32767 (0x7FFF) and stores the count in 16 bits, and the game's reading of the sign is not known";
         out.push_back(std::move(o));

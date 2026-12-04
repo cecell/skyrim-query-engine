@@ -236,6 +236,8 @@ public:
     // The record shapes the game breaks on (crash_rules.h) that the session's edits left in a record, beyond what the record
     // held when it came in and what force wrote: a group an add-sub left unfinished, for one. The save refuses them.
     std::vector<std::string> CrashProblems() const;
+    // Records no op changed that hold a list longer than its count can say (R-SHARED-002), as warning texts.
+    std::vector<std::string> WideListWarnings() const;
     // The refusal Save gives for them ("" when none), for a dry run to say the same.
     std::string CountRefusal() const;
     // The record types read from masters for COED owners are kept for the run (every editor); a caller that

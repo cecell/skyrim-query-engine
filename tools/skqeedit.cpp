@@ -756,6 +756,12 @@ bool RunOne(const std::wstring& plugin, const std::vector<skqe::Value>& ops, con
             if (!res.outputName.empty()) o.out = (std::filesystem::path(o.outDir) / std::filesystem::u8path(res.outputName)).wstring();
         if (o.out.empty()) o.dryRun = true;  // an answer or an explanation: nothing was made
     }
+    // Records that hold a list longer than its count can say, which no op here changed: said once, for the plugin as it is.
+    if (ok)
+        for (const std::string& w : s.editor->WideListWarnings()) {
+            fprintf(stderr, "warning: %s\n", w.c_str());
+            if (!r->results.empty()) r->results.back().warnings.push_back(w);
+        }
     std::string saveError;
     std::vector<std::wstring> tablesWritten;  // the string tables the save writes
     // A dry run answers whether the real run would go through: the save's count refusal too.

@@ -113,9 +113,8 @@ void TestInputOverLong() {
         CHECK(r.ok && LvloCount(f.Out()) == 256);
         CHECK(Findings(f.Out()) == 1);
         CHECK(SavesFine(f, "cw_shorter.esp"));
-        // back to what the input held is not worse; past it is refused
-        CHECK(f.ed->Apply(Op(kAddLvlo)).ok);
-        CHECK(Refused(f, f.Out(), kAddLvlo, {"LVLO", "258"}));
+        // another one added back is refused again: while a list is over the limit it may only shrink
+        CHECK(Refused(f, f.Out(), kAddLvlo, {"LVLO", "257"}));
     }
 }
 
@@ -263,6 +262,119 @@ void TestKeywordCount() {
         CHECK(d != nullptr);
         CHECK(!MismatchesOfFile(odd, "MISC").empty());
     }
+}
+
+// A list over its count's limit may only shrink: what it may be is what it is now, not what the record came in with.
+void TestOnlyShrinks() {
+    const char* removeOne = R"({"op":"remove-sub","form":"Test.esp:000800","sig":"LVLO","occurrence":0})";
+    Bytes in = OneRecord("LVLI", LeveledBody(300, 0));
+    {  // 300 -> 256 -> add: refused, forced too
+        Fixture f(in);
+        for (int i = 0; i < 44; ++i) CHECK(f.ed->Apply(Op(removeOne)).ok);
+        CHECK(LvloCount(f.Out()) == 256);
+        Bytes at256 = f.Out();
+        CHECK(Refused(f, at256, kAddLvlo, {"Test.esp:000800", "LVLO", "257"}));
+        CHECK(Refused(f, at256, kAddLvloForce, {"LVLO", "257"}));
+        // one more removal takes it to the limit: the finding is gone, the normal rule applies
+        CHECK(f.ed->Apply(Op(removeOne)).ok && LvloCount(f.Out()) == 255);
+        CHECK(Findings(f.Out()) == 0);
+        CHECK(Refused(f, f.Out(), kAddLvlo, {"LVLO", "256"}));
+    }
+    {  // shrink under the limit, then add up to it: fine; one past: refused
+        Fixture f(in);
+        for (int i = 0; i < 46; ++i) CHECK(f.ed->Apply(Op(removeOne)).ok);
+        CHECK(LvloCount(f.Out()) == 254);
+        CHECK(f.ed->Apply(Op(kAddLvlo)).ok);
+        CHECK(LvloCount(f.Out()) == 255 && NumOf(f.Out(), 0x01000800, "LLCT") == 255);
+        CHECK(Refused(f, f.Out(), kAddLvlo, {"LVLO", "256"}));
+    }
+    {  // a copy of an over-long record cannot grow either (duplicate; after the original was shrunk, the copy is as long as the original is now)
+        Fixture f(in);
+        for (int i = 0; i < 44; ++i) CHECK(f.ed->Apply(Op(removeOne)).ok);
+        OpResult d = f.ed->Apply(Op(R"({"op":"duplicate","form":"Test.esp:000800"})"));
+        CHECK(d.ok);
+        const std::string add = "{\"op\":\"add-sub\",\"form\":\"" + d.newForm + "\",\"sig\":\"LVLO\",\"raw\":\"010000000030010001000000\"}";
+        OpResult a = f.ed->Apply(Op(add.c_str()));
+        if (a.ok || a.code != "count_overflow") printf("  add to the copy: ok=%d %s %s\n", a.ok ? 1 : 0, a.code.c_str(), a.message.c_str());
+        CHECK(!a.ok && a.code == "count_overflow");
+        // and the original, at 256, takes none either
+        OpResult b = f.ed->Apply(Op(kAddLvlo));
+        CHECK(!b.ok && b.code == "count_overflow");
+    }
+    {  // a duplicate of 300 that is shortened by 5 cannot grow back
+        Fixture f(in);
+        OpResult d = f.ed->Apply(Op(R"({"op":"duplicate","form":"Test.esp:000800"})"));
+        CHECK(d.ok);
+        const std::string rem = "{\"op\":\"remove-sub\",\"form\":\"" + d.newForm + "\",\"sig\":\"LVLO\",\"occurrence\":0}";
+        const std::string add = "{\"op\":\"add-sub\",\"form\":\"" + d.newForm + "\",\"sig\":\"LVLO\",\"raw\":\"010000000030010001000000\"}";
+        for (int i = 0; i < 5; ++i) CHECK(f.ed->Apply(Op(rem.c_str())).ok);
+        OpResult a = f.ed->Apply(Op(add.c_str()));
+        CHECK(!a.ok && a.code == "count_overflow");
+    }
+}
+
+size_t WarningsAbout(const OpResult& r, const char* text) {
+    size_t n = 0;
+    for (const auto& w : r.warnings) n += w.find(text) != std::string::npos;
+    return n;
+}
+
+// Every op that leaves a list over its count's limit warns, once per record: the form, the list, its length, the limit and what the
+// game and the Creation Kit do. At the limit it does not.
+void TestWarnsWhileOver() {
+    Bytes in = OneRecord("LVLI", LeveledBody(300, 0));
+    {  // an op on another field of the record
+        Fixture f(in);
+        OpResult r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"LVLD","value":7})"));
+        CHECK(r.ok && WarningsAbout(r, "R-SHARED-002") == 1);
+        bool named = false;
+        for (const auto& w : r.warnings)
+            if (w.find("R-SHARED-002") != std::string::npos)
+                named = Has(w, {"Test.esp:000800", "LVLI", "LVLO", "300", "255", "entries are lost", "keeps only the last"});
+        CHECK(named);
+    }
+    {  // a shrink that is still over, down to 256 (warns each time), then to 255 (does not)
+        Fixture f(OneRecord("LVLI", LeveledBody(258, 1)));
+        const char* removeOne = R"({"op":"remove-sub","form":"Test.esp:000800","sig":"LVLO","occurrence":0})";
+        OpResult r = f.ed->Apply(Op(removeOne));
+        CHECK(r.ok && WarningsAbout(r, "R-SHARED-002") == 1 && LvloCount(f.Out()) == 257);
+        r = f.ed->Apply(Op(removeOne));
+        CHECK(r.ok && WarningsAbout(r, "R-SHARED-002") == 1 && LvloCount(f.Out()) == 256);
+        r = f.ed->Apply(Op(removeOne));
+        CHECK(r.ok && WarningsAbout(r, "R-SHARED-002") == 0 && LvloCount(f.Out()) == 255);
+    }
+    {  // a record at the limit warns of nothing
+        Fixture f(OneRecord("LVLI", LeveledBody(255, 255)));
+        OpResult r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"LVLD","value":7})"));
+        CHECK(r.ok && WarningsAbout(r, "R-SHARED-002") == 0);
+    }
+    {  // a copy of it warns (once)
+        Fixture f(in);
+        OpResult r = f.ed->Apply(Op(R"({"op":"duplicate","form":"Test.esp:000800"})"));
+        CHECK(r.ok && WarningsAbout(r, "R-SHARED-002") == 1);
+    }
+}
+
+// A plugin opened or saved with an over-long list says so, for the records no op changed.
+void TestWarnsOnOpen() {
+    const Bytes lvl = Rec("LVLI", 0, 0x01000800, LeveledBody(300, 0));
+    const Bytes small = Rec("LVLI", 0, 0x01000801, LeveledBody(3, 3));
+    Bytes in = Join({Tes4WithSkyrim(), Group(Label("LVLI"), 0, Join({lvl, small}))});
+    Fixture f(in);
+    std::vector<std::string> w = f.ed->WideListWarnings();
+    CHECK(w.size() == 1 && Has(w[0], {"Test.esp:000800", "LVLI", "LVLO", "300", "255", "entries are lost"}));
+    // an op on the other record: the over-long one is still said
+    OpResult r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000801","field":"LVLD","value":7})"));
+    CHECK(r.ok && WarningsAbout(r, "R-SHARED-002") == 0);
+    w = f.ed->WideListWarnings();
+    CHECK(w.size() == 1);
+    // an op on the over-long record itself said it in the op: not said again
+    r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"LVLD","value":7})"));
+    CHECK(r.ok && WarningsAbout(r, "R-SHARED-002") == 1);
+    CHECK(f.ed->WideListWarnings().empty());
+    // no over-long list: nothing
+    Fixture g(OneRecord("LVLI", LeveledBody(255, 255)));
+    CHECK(g.ed->WideListWarnings().empty());
 }
 
 void TestRuleShipped() {
@@ -503,5 +615,8 @@ void RunCountWidthTests() {
     cw_tests::TestDerivedWidths();
     cw_tests::TestLongEsceRemoval();
     cw_tests::TestFindingWording();
+    cw_tests::TestOnlyShrinks();
+    cw_tests::TestWarnsWhileOver();
+    cw_tests::TestWarnsOnOpen();
     cw_tests::TestRuleShipped();
 }
