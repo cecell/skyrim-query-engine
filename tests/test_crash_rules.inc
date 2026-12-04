@@ -1169,6 +1169,7 @@ void TestRestoreVouchNotSticky() {
     const std::string sha = JournalSha256(bare.data(), bare.size());
     OpResult first = Run(f, std::string(R"({"op":"restore","result_sha256":")") + sha + R"(","actions":[]})");
     if (!first.ok) printf("  no-op restore: %s %s\n", first.code.c_str(), first.message.c_str());
+    CHECK(first.ok);
     const std::string hand = std::string(R"({"op":"restore","actions":[{"do":"replace-record","id":"01000802","hex":")") + Hex(broken) + "\"}]}";
     OpResult second = Run(f, hand);
     CHECK(!second.ok || !f.ed->CrashProblems().empty());
@@ -1196,6 +1197,96 @@ void TestXrgdRefusalWording() {
     CHECK(Run(f, Op1("add-sub", kRefForm, R"("sig":"XRGD","raw":"","force":true)")).ok);
     const std::string text = f.ed->CountRefusal();
     CHECK(text.find("empty XRGD") != std::string::npos);
+}
+
+
+// ---- review 6 ---------------------------------------------------------------------------------------------------------------
+
+// upgrade-le rewrites the records, then adds the master of a master: a finding the LE plugin came with is still its own.
+void TestUpgradeLeKeepsInputFinding() {
+    namespace fs = std::filesystem;
+    fs::path dir = TestTemp() / ("skqeedit_crash_le_" + std::to_string(GetCurrentProcessId()));
+    fs::create_directories(dir);
+    auto masterFile = [](const std::vector<std::string>& masters) {
+        Bytes tes4 = Sub("HEDR", Hedr(1.71f, 1, 0x800));
+        for (const auto& m : masters) tes4 = Join({tes4, Sub("MAST", Str(m.c_str())), Sub("DATA", Bytes(8, 0))});
+        return Join({Rec("TES4", 1, 0, tes4), Bytes{}});
+    };
+    WriteFile(dir / "Skyrim.esm", masterFile({}));
+    WriteFile(dir / "Update.esm", masterFile({"Skyrim.esm"}));
+    WriteFile(dir / "HearthFires.esm", masterFile({"Skyrim.esm", "Update.esm"}));
+    Bytes broken = Join({Sub("NAME", U32Bytes(0x00000007)), Sub("XPRD", Bytes(12, 0)), Sub("XPPA", Bytes{}), Sub("DATA", Bytes(24, 0))});
+    Bytes clean = Join({Sub("NAME", U32Bytes(0x00000007)), Sub("DATA", Bytes(24, 0))});
+    auto le = [&](const Bytes& ref) {
+        Bytes cell = Join({Sub("EDID", Str("C")), Sub("DATA", Bytes{1, 0})});
+        const uint32_t cellId = 0x02000801;
+        Bytes kids = Group(cellId, 6, Group(cellId, 9, Rec("REFR", 0, 0x02000802, ref, 43)));
+        Bytes groups = Group(Label("CELL"), 0, Group(1, 2, Group(0, 3, Join({Rec("CELL", 0, cellId, cell, 43), kids}))));
+        return LePlugin({"skyrim.esm", "HearthFires.esm"}, groups);
+    };
+    std::string op = R"({"op":"upgrade-le","data":")";
+    for (char ch : dir.string()) op += ch == '\\' ? std::string("\\\\") : std::string(1, ch);
+    op += R"("})";
+    {  // the input's own finding: the upgrade (which adds Update.esm) goes through, the save accepts it
+        Fixture f(le(broken));
+        f.ed->SetDataFolder(dir.wstring());
+        OpResult r = Run(f, op);
+        if (!r.ok) printf("  upgrade-le: %s %s\n", r.code.c_str(), r.message.c_str());
+        CHECK(r.ok);
+        if (!f.ed->CrashProblems().empty()) printf("  upgrade-le refused the input's finding: %s\n", f.ed->CrashProblems()[0].c_str());
+        CHECK(f.ed->CrashProblems().empty());
+    }
+    {  // a group made in the session is not carried by it
+        Fixture f(le(clean));
+        f.ed->SetDataFolder(dir.wstring());
+        CHECK(Run(f, Op1("add-sub", "Test.esp:000802", R"("sig":"XPRD","raw":"000000000000000000000000")")).ok);
+        CHECK(Run(f, Op1("add-sub", "Test.esp:000802", R"("sig":"XPPA","raw":"")")).ok);
+        OpResult r = Run(f, op);
+        CHECK(!r.ok || !f.ed->CrashProblems().empty());
+    }
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+}
+
+// Amounts, not just findings: a weather that came with six DALC may lose one and get it back, never go past six; a restore
+// written by hand cannot add to what force accepted.
+void TestAmountsAccepted() {
+    Bytes dalc(32, 0);
+    auto weather = [&](int n) {
+        Bytes body = Sub("EDID", Str("W"));
+        for (int i = 0; i < n; ++i) body = Join({body, Sub("DALC", dalc)});
+        return body;
+    };
+    {
+        Fixture f(OneRecord("WTHR", weather(6)));
+        CHECK(Run(f, Op1("remove-sub", kForm, R"("sig":"DALC","occurrence":5)")).ok);
+        CHECK(Run(f, Op1("add-sub", kForm, "\"sig\":\"DALC\",\"raw\":\"" + Hex(dalc) + "\"")).ok);
+        CHECK(f.ed->CrashProblems().empty());
+        CHECK(!Run(f, Op1("add-sub", kForm, "\"sig\":\"DALC\",\"raw\":\"" + Hex(dalc) + "\"")).ok);  // a seventh
+    }
+    {
+        Fixture f(OneRecord("WTHR", weather(4)));
+        CHECK(Run(f, Op1("add-sub", kForm, "\"sig\":\"DALC\",\"raw\":\"" + Hex(dalc) + "\",\"force\":true")).ok);  // the fifth, forced
+        CHECK(f.ed->CrashProblems().empty());
+        Bytes six = Rec("WTHR", 0, 0x01000800, weather(6));
+        OpResult r = Run(f, std::string(R"({"op":"restore","force":true,"actions":[{"do":"replace-record","id":"01000800","hex":")") + Hex(six) + "\"}]}");
+        CHECK(r.ok);
+        CHECK(!f.ed->CrashProblems().empty());  // six where five were accepted
+    }
+}
+
+// What a restore vouched for ends with an Undo or a Redo.
+void TestUndoEndsVouch() {
+    Bytes bare = PlacedPlugin(Join({Sub("NAME", U32Bytes(0x20)), Sub("DATA", Bytes(24, 0))}));
+    Bytes broken = Rec("REFR", 0, 0x01000802, Join({Sub("NAME", U32Bytes(0x20)), Sub("XPRD", Bytes(12, 0)), Sub("XPPA", Bytes{}), Sub("DATA", Bytes(24, 0))}));
+    Fixture f(bare);
+    const std::string sha = JournalSha256(bare.data(), bare.size());
+    CHECK(Run(f, std::string(R"({"op":"restore","result_sha256":")") + sha + R"(","actions":[]})").ok);
+    const std::string hand = std::string(R"({"op":"restore","actions":[{"do":"replace-record","id":"01000802","hex":")") + Hex(broken) + "\"}]}";
+    Run(f, hand);
+    f.ed->Undo();
+    f.ed->Redo();
+    CHECK(!f.ed->CrashProblems().empty());  // the redone broken state is judged: the vouch did not survive
 }
 
 }  // namespace crash_tests
@@ -1238,5 +1329,8 @@ void RunCrashRuleTests() {
     crash_tests::TestRestoreVouchNotSticky();
     crash_tests::TestDalcBeyondAccepted();
     crash_tests::TestXrgdRefusalWording();
+    crash_tests::TestUpgradeLeKeepsInputFinding();
+    crash_tests::TestAmountsAccepted();
+    crash_tests::TestUndoEndsVouch();
     crash_tests::TestBethesdaPluginsHoldNone();
 }

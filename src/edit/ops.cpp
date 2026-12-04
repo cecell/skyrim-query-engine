@@ -3062,6 +3062,25 @@ struct Editor::Impl {
                     if (o->sig() == sig) return o;
             return nullptr;
         };
+        // The most each counted finding (DALC beyond four) was accepted at before this op: an edited record's stored entry, an
+        // unedited one's own.
+        const std::string amtKey = kCrashAmountKey;
+        auto amountsOf = [&](const Node* old) {
+            std::map<std::string, size_t> out;
+            if (!old) return out;
+            if (!old->span) {
+                auto it = allowedBefore.find(old->formId());
+                if (it != allowedBefore.end())
+                    for (const auto& [k, v] : it->second)
+                        if (k.rfind(amtKey, 0) == 0) out[k.substr(amtKey.size())] = v;
+                return out;
+            }
+            std::vector<CrashIssue> is;
+            CrashCountsOf(*old, &is);
+            for (const CrashIssue& i : is)
+                if (i.amount) out[i.key] = std::max(out[i.key], i.amount);
+            return out;
+        };
         std::set<uint32_t> removeIds;
         std::map<uint32_t, Counts> assign;
         for (const Node* rec : now) {
@@ -3074,7 +3093,13 @@ struct Editor::Impl {
             if (auto rp = remapPairs_.find(rec); rp != remapPairs_.end()) {
                 source = rp->second;
                 remapped = true;
-                if (source->formId() != id) removeIds.insert(source->formId());
+                // (an op that rewrites records before it adds a master, upgrade-le, pairs with a node of its own: the record of
+                // the tree before the op with that FormID and type is the one it was)
+                bool pre = false;
+                if (auto it = oldById.find(source->formId()); it != oldById.end())
+                    for (const Node* o : it->second) pre = pre || o == source;
+                if (!pre) source = oldNodeOf(source->formId(), source->sig());
+                if (source && source->formId() != id) removeIds.insert(source->formId());
             } else if (idsOnly) {
                 if (auto cp = counterpart.find(rec); cp != counterpart.end()) {
                     source = cp->second;
@@ -3096,6 +3121,9 @@ struct Editor::Impl {
                     const size_t keep = (copiesOut && !remapped) ? n : std::min(n, accepted.count(key) ? accepted.at(key) : size_t{0});
                     if (keep) carried[key] = keep;
                 }
+                if (source)
+                    for (const auto& [key, amount] : amountsOf(source))
+                        if (carried.count(key)) carried[amtKey + key] = amount;
                 assign[id] = carried;
                 if (!idsOnly && !remapped && !carried.empty()) {
                     std::string named;
@@ -3109,19 +3137,21 @@ struct Editor::Impl {
             const Node* old = oldNodeOf(id, rec->sig());
             std::vector<CrashIssue> baseIssues;
             const Counts base = old ? CrashCountsOf(*old, &baseIssues) : Counts();
-            std::map<std::string, size_t> baseAmount;  // the most a counted finding was before
-            for (const CrashIssue& bi : baseIssues) baseAmount[bi.key] = std::max(baseAmount[bi.key], bi.amount);
+            std::map<std::string, size_t> accAmount = amountsOf(old);  // the most a counted finding was accepted at
             const Counts accepted = old ? acceptedOf(old) : Counts();
             Counts forced;
             std::map<std::string, size_t> seen;
             for (const CrashIssue& i : issues) {
-                const bool more = i.amount && i.amount > baseAmount[i.key];  // one more DALC beyond the four, say
+                const bool more = i.amount && i.amount > accAmount[i.key];  // one more DALC beyond the four, say
                 if (++seen[i.key] <= (base.count(i.key) ? base.at(i.key) : size_t{0}) && !more) continue;
                 const std::string text = FormKey(id) + " " + SigText(rec->sig()) + ": " + i.what + " (" + i.rule + ")";
                 if (force) {
                     // A value force wrote is accepted at the save (this finding only); a leader and follower that do not go
                     // together are not: no file is written while a group is unfinished (as with a count that does not match).
-                    if (std::strcmp(i.code, "linked_subrecord") != 0 && !i.never) ++forced[i.key];
+                    if (std::strcmp(i.code, "linked_subrecord") != 0 && !i.never) {
+                        ++forced[i.key];
+                        if (more) accAmount[i.key] = i.amount;
+                    }
                     if (opName != "set" && opName != "add-sub" && opName != "remove-sub") Warn(text + " (written: force)");
                 } else if (opName == "add-sub" && i.incomplete) {
                     // judged by CrashGuard (the leader added alone); the save refuses the record until it is whole
@@ -3135,6 +3165,8 @@ struct Editor::Impl {
                 ok = std::min(n, ok + (forced.count(key) ? forced.at(key) : size_t{0}));
                 if (ok) now2[key] = ok;
             }
+            for (const auto& [key, amount] : accAmount)
+                if (now2.count(key)) now2[amtKey + key] = amount;
             assign[id] = now2;
         }
         for (uint32_t id : removeIds) e.crashAllowed_.erase(id);
@@ -11142,6 +11174,8 @@ bool Editor::Undo() {
     strings_ = undo_.back().strings;
     facts_ = undo_.back().facts;
     crashAllowed_ = undo_.back().crashAllowed;
+    restoreVouched_ = false;  // what a restore vouched for was the state it made, not this one
+    restoreWhole_ = false;
     undo_.pop_back();
     LoadHeaderFacts();
     if (cap) {
@@ -11166,6 +11200,8 @@ bool Editor::Redo() {
     strings_ = redo_.back().strings;
     facts_ = redo_.back().facts;
     crashAllowed_ = redo_.back().crashAllowed;
+    restoreVouched_ = false;
+    restoreWhole_ = false;
     redo_.pop_back();
     LoadHeaderFacts();
     if (cap) {
@@ -11698,7 +11734,9 @@ std::vector<std::string> Editor::CrashProblems() const {
         if (auto al = crashAllowed_.find(rec->formId()); al != crashAllowed_.end()) accepted = al->second;
         std::map<std::string, size_t> seen;
         for (const CrashIssue& i : issues) {
-            if (++seen[i.key] <= (accepted.count(i.key) ? accepted.at(i.key) : size_t{0})) continue;
+            const auto amt = accepted.find(std::string(kCrashAmountKey) + i.key);
+            const bool more = i.amount && (amt == accepted.end() || i.amount > amt->second);  // more than was accepted
+            if (++seen[i.key] <= (accepted.count(i.key) ? accepted.at(i.key) : size_t{0}) && !more) continue;
             char id[16];
             snprintf(id, sizeof(id), "%06X", rec->formId() & 0xFFFFFF);
             const uint32_t h = rec->formId() >> 24;

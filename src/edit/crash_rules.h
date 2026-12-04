@@ -14,6 +14,9 @@
 
 namespace skqe::edit {
 
+// The prefix of the entry the editor keeps beside a finding key: the most a counted finding (CrashIssue::amount) was accepted at.
+inline const char* const kCrashAmountKey = "~amount~";
+
 struct CrashIssue {
     const char* rule;   // the rule id in validation_rules.csv (R-REFR-001, ...)
     std::string field;  // the subrecord the finding is about
