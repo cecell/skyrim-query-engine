@@ -11807,7 +11807,7 @@ std::vector<std::string> Editor::WideListWarnings() const {
         Bytes scratch;
         const uint8_t* body;
         size_t size;
-        if (!Document::PlainBody(*rec, &scratch, &body, &size) || size < 2560) continue;  // 256 entries need that much
+        if (!Document::PlainBody(*rec, &scratch, &body, &size) || size < 1024) continue;  // the smallest record over a limit: 256 IDLA entries are 1024 bytes (an LVLO, a DSTD, an XLRM or an ESCE with its 6-byte header is more, for more entries)
         ParsedBody pb = ParseBody(body, size);
         if (pb.issue != BodyIssue::None && pb.issue != BodyIssue::TrailingBytes) continue;
         for (const CountOverflow& o : CountOverflows(SigText(rec->sig()), pb.subs)) {

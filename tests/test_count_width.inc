@@ -372,6 +372,12 @@ void TestWarnsOnOpen() {
     r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"LVLD","value":7})"));
     CHECK(r.ok && WarningsAbout(r, "R-SHARED-002") == 1);
     CHECK(f.ed->WideListWarnings().empty());
+    // a small IDLM with 256 IDLA entries (1,030 bytes): said too
+    Bytes ids;
+    for (uint32_t i = 0; i < 256; ++i) U32(&ids, 0x00012000 + i);
+    Fixture h(OneRecord("IDLM", Join({Sub("IDLF", Bytes{0}), Sub("IDLC", Bytes{0}), Sub("IDLT", Bytes(4, 0)), Sub("IDLA", ids)})));
+    std::vector<std::string> hw = h.ed->WideListWarnings();
+    CHECK(hw.size() == 1 && Has(hw[0], {"IDLM", "IDLA", "256", "IDLC"}));
     // no over-long list: nothing
     Fixture g(OneRecord("LVLI", LeveledBody(255, 255)));
     CHECK(g.ed->WideListWarnings().empty());
