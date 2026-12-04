@@ -441,13 +441,14 @@ void TestJournalEcznRaise() {
     CHECK(eczn_tests::VersionOf(s.out, 0x01000800) == 44);
     auto g = Groups(dir, {L"--form", L"Test.esp:000800"});
     CHECK(g.size() == 1);
-    bool header = false, rippled = false, bytes = false;
+    bool header = false, rippled = false, bytes = false, reason = false;
     if (g.size() == 1)
         for (const Value& e : g[0].Find("entries")->Items()) {
             const std::string field = StrAt(e, "field");
             if (field.find("form_version") != std::string::npos || field.find("Record Header") != std::string::npos) {
                 header = true;
                 rippled = rippled || StrAt(e, "cause") == "ripple";
+                if (StrAt(e, "why").find("the game ignores max level below 39") != std::string::npos) reason = true;
             }
             if (e.Find("before_hex") || e.Find("after_hex") || e.Find("before") || e.Find("after")) bytes = true;
         }
@@ -461,6 +462,7 @@ void TestJournalEcznRaise() {
     CHECK(header);
     CHECK(rippled);
     CHECK(bytes);
+    CHECK(reason);  // the op's reason reaches the journal (not "side effect of set")
 }
 
 // M4: records in a group that came or went have entries of their own, found by form, type and field.

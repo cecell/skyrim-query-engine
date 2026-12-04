@@ -3127,7 +3127,7 @@ struct Editor::Impl {
                 c->header[21] = 0;
                 PutRecord(p, c);
                 Warn(FormKey(id) + " ECZN: raised from form version " + std::to_string(was16) + " to 44, because the game ignores a max level below form version 39");
-                Rippled(FormKey(id), "form_version", "ECZN max level set on a record of form version " + std::to_string(was16) + ": raised to 44 (the game ignores max level below 39)");
+                Rippled(FormKey(id), "record.form_version", "ECZN max level set on a record of form version " + std::to_string(was16) + ": raised to 44 (the game ignores max level below 39)");
                 break;
             }
         }

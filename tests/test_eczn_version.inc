@@ -30,7 +30,7 @@ void TestEcznRaise() {
         CHECK(VersionOf(f.Out(), 0x01000800) == 44);
         CHECK(HasWarning(r, ("raised from form version " + std::to_string(old) + " to 44").c_str()));
         bool ripple = false;
-        for (const auto& rp : r.ripples) ripple = ripple || (rp.form == kF && rp.field == "form_version");
+        for (const auto& rp : r.ripples) ripple = ripple || (rp.form == kF && rp.field == "record.form_version");
         CHECK(ripple);
         CHECK(BytesOf(f.Out(), 0x01000800, "DATA").size() == 12 && BytesOf(f.Out(), 0x01000800, "DATA")[11] == 9);
     }
@@ -139,9 +139,30 @@ void TestEcznCopyNotRaised() {
     }
 }
 
+// check: an input ECZN below form version 39 with a max level (the game reads it as 0).
+void TestEcznCheckRule() {
+    auto count = [](const Bytes& file) {
+        CheckOptions o;
+        o.validation.rules = &validation_tests::ShippedRules();
+        o.validation.lowest = 2;
+        o.validation.only = {"B-ECZN-004"};
+        CheckReport r = CheckBytes(file.data(), file.size(), "Test.esp", g_data, o);
+        return validation_tests::Rule(r, "B-ECZN-004");
+    };
+    CHECK(count(EcznPlugin(38, 5)) == 1);
+    CHECK(count(EcznPlugin(38, 0)) == 0);
+    CHECK(count(EcznPlugin(39, 5)) == 0);
+    CHECK(count(EcznPlugin(44, 5)) == 0);
+    CHECK(count(EcznPlugin(38, 0, false)) == 0);
+    const RuleSet& rules = validation_tests::ShippedRules();
+    const ValidationRule* rule = rules.Find("B-ECZN-004");
+    CHECK(rule && rule->severity == "warning" && rule->status == "expr");
+}
+
 }  // namespace eczn_tests
 
 void RunEcznTests() {
     eczn_tests::TestEcznRaise();
     eczn_tests::TestEcznCopyNotRaised();
+    eczn_tests::TestEcznCheckRule();
 }

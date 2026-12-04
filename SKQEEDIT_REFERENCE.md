@@ -200,8 +200,9 @@ still break one (`check` says which).
 The game and the Creation Kit read an ECZN's DATA `max_level` as 0 on a record below form version 39. An op that leaves such a
 record with a max level it did not have before (`set` of the value, a raw `set` of DATA, any op that writes it) raises the
 record's form version to 44, what the Creation Kit writes every record at: nothing else of the header or the record changes. The
-result says so in a warning ("raised from form version N to 44"), the op's ripples list it (`form_version`), and the journal has the
-header change. A max level of 0, another field, another record type, and a record at form version 39 or above change nothing.
+result says so in a warning ("raised from form version N to 44") (the result's JSON carries warnings and notes, not ripples), and
+the journal has the header change as a ripple of the op, with its reason. `check` reports an input ECZN below form version 39 that
+holds a max level (`B-ECZN-004`, a warning: the game reads it as 0). A max level of 0, another field, another record type, and a record at form version 39 or above change nothing. A raise is not undone by a later op (a `set` of the max level to 0 afterwards leaves the record at 44): only Undo gives the old version back.
 
 ## Conditions: `set` of `CTDA[n].type_flags` and `CTDA[n].run_on`
 
