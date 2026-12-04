@@ -226,9 +226,10 @@ XRMR and XWCN, IMAD's key array counts, the counts and length prefixes inside a 
   - error, IMAD's key array counts (B-IMAD-002..056): the loader allocates the counted keys and reads at most count x 8 bytes; fewer keys drop the rest, more
     add zero keys.
   - warning, LLCT (C-LVLI-003): the game keeps its own byte counter when it adds entries and repairs a wrong LLCT; the Creation Kit rebuilds it (the 255
-    limit is that counter, reported by C-LVLI-004 on its own).
-  - warning, SPCT (S-SHARED-111), DEST.count (S-SHARED-121), MGEF's counter effect count (G-MGEF-004), PKCU, PRCB, IDLC: no game read of the count was found;
+    limit is that counter, reported by R-SHARED-002 on its own (C-LVLI-004 is merged into it)).
+  - warning, SPCT (S-SHARED-111), DEST.count (S-SHARED-121), MGEF's counter effect count (G-MGEF-004), PKCU, PRCB: no game read of the count was found;
     the Creation Kit rewrites it from the list on a save.
+  - warning, IDLC: the game reads IDLA only when its size is exactly IDLC x 4 and drops the whole list otherwise; the Creation Kit rewrites IDLC on a save.
   - not reported here: the counts inside a subrecord (VMAD, MODT, NVNM, ...): a subrecord too short for its own counts, or with bytes left past them, is
     `SUBRECORD_UNDECODABLE` (a warning naming the subrecord and the bytes left over or why it does not read; NVNM is `C-NAVM-017`).
   - `SUBRECORD_UNKNOWN_LAYOUT` (a warning): the subrecord decodes only through a raw fallback of the catalog: a size or value union with explicit

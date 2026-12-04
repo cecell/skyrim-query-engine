@@ -11811,13 +11811,20 @@ std::string Editor::CountRefusal() const {
     for (size_t i = 0; i < bad.size() && i < 5; ++i) all += (all.empty() ? "" : "; ") + bad[i];
     std::string text;
     if (!bad.empty()) text = "refused: " + std::to_string(bad.size()) + " count(s) do not match their lists, nothing was written: " + all + (bad.size() > 5 ? "; ..." : "");
-    std::vector<std::string> shapes = CrashProblems();
-    if (!shapes.empty()) {
+    std::vector<std::string> found = CrashProblems(), shapes, wide;
+    for (std::string& x : found) (x.find("(R-SHARED-002)") != std::string::npos ? wide : shapes).push_back(std::move(x));
+    auto join = [](const std::vector<std::string>& v) {
         std::string list;
-        for (size_t i = 0; i < shapes.size() && i < 5; ++i) list += (list.empty() ? "" : "; ") + shapes[i];
+        for (size_t i = 0; i < v.size() && i < 5; ++i) list += (list.empty() ? "" : "; ") + v[i];
+        return list + (v.size() > 5 ? "; ..." : "");
+    };
+    if (!shapes.empty()) {
         text += std::string(text.empty() ? "" : " ") + "refused: " + std::to_string(shapes.size()) +
-                " record(s) are left in a shape the game breaks on (finish the group, or take out an empty XRGD: force does not pass the save for these), nothing was written: " + list +
-                (shapes.size() > 5 ? "; ..." : "");
+                " record(s) are left in a shape the game breaks on (finish the group, or take out an empty XRGD: force does not pass the save for these), nothing was written: " + join(shapes);
+    }
+    if (!wide.empty()) {
+        text += std::string(text.empty() ? "" : " ") + "refused: " + std::to_string(wide.size()) +
+                " record(s) hold a list longer than its count can say (shorten the list: force does not pass the save for these), nothing was written: " + join(wide);
     }
     return text;
 }

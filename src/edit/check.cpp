@@ -416,7 +416,7 @@ struct Checker {
                                 f.fixValue = std::to_string(m.actual);
                             }
                         }
-                        if (m.setPath.empty()) f.noFix = m.field + ": no automatic fix (add or remove the count by hand: add-sub / remove-sub)";
+                        if (m.setPath.empty()) f.noFix = !m.noFix.empty() ? m.noFix : m.field + ": no automatic fix (add or remove the count by hand: add-sub / remove-sub)";
                         out.push_back(std::move(f));
                     }
                     // A subrecord that does not decode with the catalogue, or has bytes left past its layout.

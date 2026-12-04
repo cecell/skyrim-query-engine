@@ -55,13 +55,15 @@ void Classify(CountMismatch* m, const std::string& rt) {
     else if (f == "CITC")
         set("error", rt == "SMQN" ? "E-SMQN-002" : rt == "PACK" ? "" : "S-SHARED-040", "the game loops CITC times over the next subrecords: a wrong count swallows subrecords or leaves conditions");
     else if (f == "QNAM") set("error", "E-SMQN-001", "the story manager node's quest count is read through the count");
-    else if (f == "LLCT") set("warning", "C-LVLI-003", "the game keeps its own byte counter when it adds entries and repairs a wrong LLCT; the Creation Kit rebuilds it (a list over 255 entries is C-LVLI-004)");
+    else if (f == "LLCT") set("warning", "C-LVLI-003", "the game keeps its own byte counter when it adds entries and repairs a wrong LLCT; the Creation Kit rebuilds it (a list over 255 entries is R-SHARED-002)");
     else if (f == "XWCN" || f == "XWCS") set("error", "A-CELL-021", "the Creation Kit reads the velocities through the count (no game read was traced)");
     else if (f == "XRMR.linked_rooms_count") set("error", "", "the game trusts the room count and flag bits and reads the next fields without looking at their tags");
     else if (f.rfind("DNAM.", 0) == 0 && rt == "IMAD") set("error", "", "the loader allocates the counted keys and reads at most count x 8 bytes: fewer keys drop the rest, more add zero keys");
     else if (f == "DEST.count") set("warning", "S-SHARED-121", none);
     else if (f == "DATA.counter_effect_count") set("warning", "G-MGEF-004", none);
-    else set("warning", "", none);  // IDLC, PKCU, PRCB: no game read found
+    else if (f == "IDLC") set("warning", "", "the game reads IDLA only when its size is exactly IDLC x 4 and drops the whole list otherwise; the Creation Kit rewrites IDLC from the list on a save");
+    else if (f == "KWDA" || f == "IDLA") set("warning", "", "the list is read in 4-byte entries (the Creation Kit cuts it at count x 4 - 1 bytes, so the last ID loses its top byte); a remainder is half an entry");
+    else set("warning", "", none);  // PKCU, PRCB: no game read found
 }
 
 std::string Num(uint64_t v) { return std::to_string(v); }
@@ -97,7 +99,8 @@ void ListCounts(const std::string& rt, const std::vector<SubView>& subs, std::ve
         if (c.bytes4)  // a list of 4-byte entries: a remainder is half an entry (array_index_ck.csv: size(KWDA) % 4 == 0)
             for (const SubView& sv : subs)
                 if (Is(sv.sig, c.list) && sv.size % 4)
-                    Add(out, std::string(c.list), "size", Num(sv.size), std::string(c.list) + " is " + Num(sv.size) + " bytes, not a whole number of 4-byte entries", false);
+                    Add(out, std::string(c.list), "size", Num(sv.size), std::string(c.list) + " is " + Num(sv.size) + " bytes, not a whole number of 4-byte entries", false)
+                        .noFix = std::string(c.list) + " is " + Num(sv.size) + " bytes: set it by raw to a whole number of 4-byte entries (the count then follows)";
         if (counts.empty()) {
             const uint64_t n = ListLength(subs, 0, subs.size(), c);
             if (n && c.required && rt != "QUST") {
@@ -468,8 +471,9 @@ std::vector<CountOverflow> CountOverflows(const std::string& rt, const std::vect
         o.what = rt + " " + list + " holds " + Num(length) + " entries and " + count + " (" + unit + ") can say at most " + Num(max) +
                  ": the count cannot hold the length of the list";
         // Where the limit comes from (the Creation Kit's own behaviour, array_index_ck.csv count_width rows).
-        if (list == "LVLO") o.what += "; the 256th entry makes the count 0 and the 257th drops the earlier entries (Creation Kit)";
-        if (list == "ESCE") o.what += "; the Creation Kit asserts above 32767 (0x7FFF), and the game's reading of the sign is not known";
+        if (list == "LVLO") o.what += "; the 256th entry makes the count 0 and the 257th drops the earlier entries (Creation Kit and game)";
+        if (list == "IDLA") o.what += "; the game reads IDLA only when its size is IDLC x 4, and IDLC is one byte";
+        if (list == "ESCE") o.what += "; the Creation Kit asserts above 32767 (0x7FFF) and stores the count in 16 bits, and the game's reading of the sign is not known";
         out.push_back(std::move(o));
     };
     auto bytes = [](int w) { return std::to_string(w) + " byte" + (w > 1 ? "s" : ""); };
