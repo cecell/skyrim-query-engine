@@ -19,7 +19,7 @@
             if (addedAt != SIZE_MAX && i.incomplete && i.at == addedAt) {
                 Warn(text + "; add the rest of the item next (saving is refused until it is whole)");
             } else if (force) {
-                Warn(text + " (written: force)");
+                Warn(text + " (written: force" + (std::strcmp(i.code, "linked_subrecord") == 0 ? "; saving is still refused until the group is whole" : "") + ")");
             } else {
                 const bool follower = std::strcmp(i.code, "linked_subrecord") == 0;
                 return Fail(i.code, text + (follower ? "; a leader and its followers go and come together (remove-sub of the leader takes its followers along; add the leader before its follower), or force" : "; force writes it anyway"));

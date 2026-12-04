@@ -671,11 +671,21 @@ void TestSaveGate() {
         CHECK(f.ed->Save(out.wstring(), so, &why) && std::filesystem::exists(out));
         std::filesystem::remove(out);
     }
-    {  // a leader added with force is written, and saved
+    {  // a leader added with force is written in memory, and still not saved; a lone follower the same; a whole group is
         Fixture f(bare);
         CHECK(Run(f, Op1("add-sub", kRefForm, R"("sig":"XWCN","raw":"00000000","force":true)")).ok);
-        CHECK(f.ed->CrashProblems().empty());
-        CHECK(f.ed->Save(out.wstring(), so, &why));
+        CHECK(!f.ed->CrashProblems().empty());
+        CHECK(!f.ed->Save(out.wstring(), so, &why) && why.find("R-REFR-003") != std::string::npos && !std::filesystem::exists(out));
+        CHECK(!f.ed->CountRefusal().empty());
+        Fixture g(bare);
+        OpResult r = Run(g, Op1("add-sub", kRefForm, "\"sig\":\"XWCU\",\"raw\":\"" + Hex(Bytes(16, 0)) + "\",\"force\":true"));
+        CHECK(r.ok && HasWarning(r, "saving is still refused"));
+        CHECK(!g.ed->Save(out.wstring(), so, &why) && why.find("R-REFR-003") != std::string::npos && !std::filesystem::exists(out));
+        // a value force wrote (not a group) is saved
+        Bytes sc = OneRecord("SCEN", Join({Sub("EDID", Str("S")), Sub("ANAM", Bytes{0, 0})}));
+        Fixture h(sc);
+        CHECK(Run(h, Op1("set", kForm, R"("field":"ANAM[0].type","value":7,"force":true)")).ok);
+        CHECK(h.ed->Save(out.wstring(), so, &why));
         std::filesystem::remove(out);
     }
     {  // the patrol built step by step: XPRD, XPPA (the leader of the gap), PDTO

@@ -3033,7 +3033,9 @@ struct Editor::Impl {
                 if (++seen[i.rule] <= base[i.rule]) continue;
                 const std::string text = FormKey(id) + " " + SigText(rec->sig()) + ": " + i.what + " (" + i.rule + ")";
                 if (force) {
-                    e.crashAllowed_[id][i.rule] = held[i.rule];
+                    // A value force wrote is accepted at the save; a leader and follower that do not go together are not: no
+                    // file is written while a group is unfinished (as with a count that does not match its list).
+                    if (std::strcmp(i.code, "linked_subrecord") != 0) e.crashAllowed_[id][i.rule] = held[i.rule];
                     if (opName != "set" && opName != "add-sub" && opName != "remove-sub") Warn(text + " (written: force)");
                 } else if (opName == "add-sub" && i.incomplete) {
                     // judged by CrashGuard (the leader added alone); the save refuses the record until it is whole
@@ -12158,7 +12160,8 @@ const char* OpHelp() {
       leader added alone (XCZC / XCZR, XWCN, the XPPA of a patrol before its topic, a CTDA on a
       function with a text parameter) is a warning to add the rest, not a refusal, but only the
       leader itself may be left bare (an add that splits a pair is refused), and the save refuses
-      the record until the group is whole (force on the add lets it through). Every op that changes
+      the record until the group is whole, even when the add was forced (force lets the op through in
+      memory, never the save; a value force wrote, not a group, is saved). Every op that changes
       a record is judged the same way (add-record, add-condition, move-sub, ...); bytes are judged
       like values (set raw, add-sub raw), so HDPT NAM0, SCEN ANAM, LAND quadrant, MGEF archetype
       (R-HDPT-001, R-SCEN-001, R-LAND-001, R-MGEF-001) and the lower WEAP / PROJ / BPTD ones hold

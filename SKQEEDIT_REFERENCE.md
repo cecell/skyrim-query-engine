@@ -175,8 +175,9 @@ finding is refused (`force` passes it), and a copy keeps what its source held. B
 `raw` or `raw:`, and `add-sub` with `raw`, are refused for a value the game breaks on, so these rules also exist for
 values: `R-HDPT-001` (NAM0), `R-SCEN-001` (ANAM type), `R-LAND-001` (quadrant), `R-MGEF-001` (archetype) as errors,
 `R-BPTD-001`, `R-WEAP-001` and `R-PROJ-001` as warnings. Only the leader itself may be added bare; an add that splits a
-pair is refused, and the save refuses a record that is still unfinished (a bare leader): finish the group, or add the
-leader with `force`. `R-QUST-001` follows the alias type in force (the last of ALFR, ALFA, ALFE, ALCO, ALEQ, ALUA, ALNA);
+pair is refused, and the save refuses a record that is still unfinished (a bare leader): finish the group. `force` lets
+the op through in memory but never the save: no file is written (nor does `apply --dry-run` pass) while a group is
+unfinished, forced or not, as with a count that does not match its list; a value `force` wrote (not a group) is saved. `R-QUST-001` follows the alias type in force (the last of ALFR, ALFA, ALFE, ALCO, ALEQ, ALUA, ALNA);
 `R-REFR-004` also checks that LNAM and INAM stand right after XRMR in that order; `R-PACK-001` also refuses a PKC2 that
 no input has; `R-CELL-001` also covers MHDT before DATA; `R-PERK-001` also covers a condition that goes to a tab the entry
 does not have. `add-condition` on a function with a text parameter needs `cis1` / `cis2` (`force` passes).
