@@ -642,6 +642,7 @@ struct Editor::Impl {
     // The FormID a record had in the tree before the op, by the FormID it holds now, for the records the op gave another one
     // (a remap, upgrade-le's index fix): the record is looked up where it was.
     std::map<uint32_t, uint32_t> idOrigin_;
+    std::set<uint32_t> idLeft_;  // FormIDs a record left in this op: a record there now, with no origin, is a new one
     uint32_t OriginOf(uint32_t id) const {
         auto it = idOrigin_.find(id);
         return it == idOrigin_.end() ? id : it->second;
@@ -3238,8 +3239,9 @@ struct Editor::Impl {
             }
             // The record as it was before the op (by the FormID it had then). An override the op makes of a master's record is the
             // master's record to begin with: what that holds is the input's.
+            // (an ID a record left in this op, that no record came to from another, was taken by a new one: no old record has it)
             const uint32_t origin = OriginOf(id);
-            const Node* old = oldNodeOf(origin, rec->sig());
+            const Node* old = idOrigin_.count(id) || !idLeft_.count(id) ? oldNodeOf(origin, rec->sig()) : nullptr;
             if (old && origin != id) removeIds.insert(origin);
             Counts base, accepted;
             std::map<std::string, size_t> accAmount;  // the most a counted finding was accepted at
@@ -6843,6 +6845,7 @@ struct Editor::Impl {
                     left.insert(records[i]->formId());
                 }
             for (uint32_t id : left) idOrigin_.erase(id);
+            idLeft_.insert(left.begin(), left.end());
             for (const auto& [now, was] : moved) idOrigin_[now] = was;
         }
         std::unordered_map<const Node*, NodePtr> replaced;

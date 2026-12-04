@@ -3294,6 +3294,39 @@ void TestFinDoorsOverrideSources() {
     }
 }
 
+// The added master's door has the object ID of one of the plugin's own records: it is not that record, and its finding is the
+// master's.
+void TestFinCollidingDoorId() {
+    {
+        Sky sky(L"skqeedit_fincrash5");
+        Mesh c = CMesh(), e = EMesh();
+        sky.Master({{0x100, 0, 0, {}, {}, {}}, {0x101, 1, 0, {{0x801, e}}, {}, {}}}, {Nvmi({0x801}, e)});
+        Bytes cell = Join({Sub("EDID", Str("Cell")), Sub("DATA", Bytes{0, 0}), Sub("XCLC", Xclc(0, 0))});
+        Bytes tes4 = Join({Sub("HEDR", Hedr(1.71f, 0, 0x801)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0)), Sub("INTV", Bytes{1, 0, 0, 0})});
+        Bytes modDoor = Rec("REFR", 0, 0x01000802, DoorBody(0x01000803, 50000, 50000, 0, true));
+        Bytes modPartner = Rec("REFR", 0, 0x01000803, DoorBody(0x01000802, 3900, 1200, 5, false));
+        Bytes modGroups = Group(Label("WRLD"), 0, Join({Rec("WRLD", 0, 0x0000003C, Sub("EDID", Str("Tamriel"))), Group(0x0000003C, 1, Group(0, 4, Group(0, 5, Join({Rec("CELL", 0, 0x00000100, cell), Group(0x00000100, 6, Group(0x00000100, 9, Join({Navm(0x01000800, c), modDoor, modPartner})))}))))}));
+        WriteBytes(sky.dir / L"Mod.esp", Join({Rec("TES4", 0, 0, tes4), modGroups}));
+        WriteText(sky.dir / L"plugins.txt", "*Mod.esp\r\n");
+        // Out.esp: its own clean reference with the same object ID (000802) in a cell of its own
+        Bytes own = Rec("REFR", 0, 0x01000802, Join({Sub("NAME", Bytes{0x00, 0x09, 0x00, 0x00}), Sub("DATA", Bytes(24, 0))}));
+        Bytes icell = Join({Sub("EDID", Str("OwnCell")), Sub("DATA", Bytes{1, 0})});
+        const uint32_t cellId = 0x01000801;
+        Bytes interior = Group(Label("CELL"), 0, Group(1, 2, Group(0, 3, Join({Rec("CELL", 0, cellId, icell), Group(cellId, 6, Group(cellId, 9, own))}))));
+        Bytes otes4 = Join({Sub("HEDR", Hedr(1.71f, 10, 0x804)), Sub("CNAM", Str("me")), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0))});
+        Fixture f(Join({Rec("TES4", 0, 0, otes4), interior}), "Out.esp");
+        f.ed->SetDataFolder(sky.dir.wstring());
+        f.ed->SetLoadOrderPath((sky.dir / L"plugins.txt").wstring());
+        OpResult r = f.ed->Apply(Op(kRunC));
+        if (!r.ok) printf("  finalize with a colliding door ID: %s %s\n", r.code.c_str(), r.message.c_str());
+        CHECK(r.ok);
+        CHECK(f.ed->masters() == (std::vector<std::string>{"Skyrim.esm", "Mod.esp"}));
+        CHECK(XndpOf(f.Out(), 0x01000802).has);  // the door of Mod.esp, written into the override of it
+        if (!f.ed->CrashProblems().empty()) printf("  refused: %s\n", f.ed->CrashProblems()[0].c_str());
+        CHECK(f.ed->CrashProblems().empty());
+    }
+}
+
 void RunNavFinalizeTests() {
     TestFinPortals();
     TestFinTolerances();
@@ -3312,6 +3345,7 @@ void RunNavFinalizeTests() {
     TestFinMods();
     TestFinDoorsCrashFindings();
     TestFinDoorsOverrideSources();
+    TestFinCollidingDoorId();
     TestFinNaviMasters();
     TestFinRefusals();
     TestFinListed();
