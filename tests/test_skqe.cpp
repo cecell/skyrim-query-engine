@@ -2087,7 +2087,7 @@ void TestSearchFilters() {
     // The file that ships: any case fits the last rule, while seasons' lines win over it.
     const std::wstring exe = skqe::platform::ExePath();
     std::wstring shipped = exe;
-    shipped = shipped.substr(0, shipped.find_last_of(L"\\") + 1) + L"search_filters.txt";
+    shipped = shipped.substr(0, shipped.find_last_of(L"\\/") + 1) + L"search_filters.txt";
     SearchFilters ship;
     CHECK(ship.LoadFile(shipped, &err));
     CHECK(ship.Allows("Foo_DISTR.ini") && ship.Allows("foo_distr.ini"));
