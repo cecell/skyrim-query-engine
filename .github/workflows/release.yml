@@ -1,7 +1,8 @@
 # Build to Nexus in one run.
 #
 #   git tag v0.91 && git push origin v0.91   build, test, package, hash, scan, publish the GitHub
-#                                            release, upload to Nexus Mods (mod 198184)
+#                                            release, upload to Nexus Mods (mod 198184): the Windows
+#                                            zip and the Linux tar.gz, each a main file of its own
 #   Actions > Release > Run workflow         the same, stopping before anything is published
 #
 # The tag must match the version in CMakeLists.txt, and release_notes/<version>.md must exist. Its
@@ -166,8 +167,9 @@ jobs:
             dist/
             dist-notes.md
 
-  # Linux (DRAFT, linux-port): the data files built in, libstdc++ and libgcc linked in, so the binary needs only
-  # glibc 2.38 or newer (Ubuntu 24.04, current SteamOS and Arch; not Ubuntu 22.04). A tar.gz and its SHA-256.
+  # Linux: the data files built in, libstdc++ and libgcc linked in, so the binary needs only glibc 2.38 or newer
+  # (Ubuntu 24.04, current SteamOS and Arch; not Ubuntu 22.04). A tar.gz and its SHA-256, released on GitHub and
+  # uploaded to Nexus Mods as "Skyrim Query Engine (Linux)".
   build-linux:
     needs: build
     runs-on: ubuntu-24.04
@@ -247,6 +249,6 @@ jobs:
 
       - name: Upload to Nexus Mods
         run: |
-          args=(--tag "v$VERSION" --zip "dist/skqe-$VERSION.zip" --notes dist-notes.md)
+          args=(--tag "v$VERSION" --zip "dist/skqe-$VERSION.zip" --linux "dist-linux/skqe-$VERSION-linux-x86_64.tar.gz" --notes dist-notes.md)
           if [ "$PUBLISH" != "true" ]; then args+=(--dry-run); fi
           python3 tools/nexus_release.py "${args[@]}"
