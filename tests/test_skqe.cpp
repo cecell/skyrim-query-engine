@@ -780,6 +780,36 @@ std::wstring FixtureDir() {
     return g_fixtureDir;
 }
 
+// Names that differ in case from the files on disk, Windows-style paths and CRLF lists, as in a real setup (and as on
+// Linux under Proton): the load order, Skyrim.ccc, plugins.txt and Plugin::Open find the files whatever the case.
+void TestCaseInsensitiveLookups(const PatternCatalog& cat) {
+    const std::wstring root = FixtureDir() + L"case\\";
+    const std::wstring data = root + L"Data\\";
+    WriteFile(data + L"Skyrim.esm", std::string(reinterpret_cast<const char*>(Header({}).b.data()), Header({}).size()));
+    const Bytes mod = Header({"Skyrim.esm"});
+    WriteFile(data + L"MyMod.ESP", std::string(reinterpret_cast<const char*>(mod.b.data()), mod.size()));
+    WriteFile(data + L"ccqdrsse001-survivalmode.esl", std::string(reinterpret_cast<const char*>(mod.b.data()), mod.size()));
+    WriteFile(root + L"skyrim.CCC", "ccQDRSSE001-SurvivalMode.esl\r\n");
+    WriteFile(root + L"Plugins.txt", "# This file is used by Skyrim to keep track of your downloaded content.\r\n*mymod.esp\r\n");
+    BuildOptions o;
+    o.data = root + L"DATA";                  // the folder's case differs too
+    o.loadOrderFile = root + L"plugins.TXT";  // as is "plugins.txt" against "Plugins.txt"
+    std::string err;
+    const std::vector<std::string> order = LoadOrder(o, nullptr, &err);
+    CHECK(err.empty());
+    CHECK(order.size() == 3 && order[0] == "Skyrim.esm" && order[1] == "ccqdrsse001-survivalmode.esl" && order[2] == "MyMod.ESP");
+    std::unique_ptr<Plugin> p = Plugin::Open(root + L"data\\mymod.esp", cat, &err);
+    CHECK(p != nullptr);
+    if (p) CHECK(p->masters().size() == 1 && p->masters()[0] == "Skyrim.esm");
+    // The archives: ini names in any case match the files listed (PlanArchives compares names ignoring case).
+    auto plan = assets::PlanArchives({"MyMod.BSA", "Skyrim - Misc.bsa"}, {"SKYRIM - MISC.BSA"}, order);
+    CHECK(plan.size() == 2);
+    for (const auto& a : plan) {
+        if (a.name == "Skyrim - Misc.bsa") CHECK(a.loadedBy == "ini" && a.rank == 0);
+        else CHECK(a.name == "MyMod.BSA" && a.loadedBy == "plugin" && a.plugin == "MyMod.ESP" && a.rank == 1);
+    }
+}
+
 sqlite3* BuildFixture(AssetOptions opt, const std::wstring& out) {
     opt.out = out;
     opt.quiet = true;
@@ -2270,6 +2300,7 @@ int TestsMain(int argc, wchar_t** argv) {
     TestTri();
     if (trace) fprintf(stderr, "test: %s\n", "TestBuildAssetsStaging");
     TestBuildAssetsStaging();
+    TestCaseInsensitiveLookups(cat);
     if (trace) fprintf(stderr, "test: %s\n", "TestBuildAssetsMo2");
     TestBuildAssetsMo2();
     if (trace) fprintf(stderr, "test: %s\n", "TestAssetSyncVortex");
