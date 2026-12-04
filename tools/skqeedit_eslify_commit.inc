@@ -357,7 +357,8 @@ int CommitStaged(CommitJob& job) {
                         const std::string tail = x.substr(at + tintDir.size());
                         if (tail.size() >= 12 && tail.compare(8, 4, ".dds") == 0) {
                             char* end = nullptr;
-                            const uint32_t tid = static_cast<uint32_t>(strtoul(tail.substr(0, 8).c_str(), &end, 16)) & 0xFFFFFF;
+                            const std::string idText = tail.substr(0, 8);  // (named: end points into it, and is read below)
+                            const uint32_t tid = static_cast<uint32_t>(strtoul(idText.c_str(), &end, 16)) & 0xFFFFFF;
                             if (end && *end == 0 && pm->oldIds.count(tid) && !pm->newIds.count(tid) && stillOld.empty()) stillOld = tail.substr(0, 12);
                         }
                     }
