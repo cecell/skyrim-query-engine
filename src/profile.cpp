@@ -151,7 +151,7 @@ struct Profiler::Impl {
         auto tryDir = [&](const std::wstring& dir) {
             if (dir.empty()) return;
             std::wstring p = dir;
-            if (p.back() != L'\\' && p.back() != L'/') p += L'\\';
+            if (p.back() != L'\\' && p.back() != L'/') p += platform::kSep;
             p += w;
             if (FileExists(p) && seen.insert(LowerW(fs::path(p).lexically_normal().wstring())).second) cands.push_back(p);
         };

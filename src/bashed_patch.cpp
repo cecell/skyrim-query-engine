@@ -475,7 +475,7 @@ struct Predictor::Impl {
         }
         std::string err;
         std::wstring path = cfg.data;
-        if (!path.empty() && path.back() != L'\\' && path.back() != L'/') path += L'\\';
+        if (!path.empty() && path.back() != L'\\' && path.back() != L'/') path += platform::kSep;
         path += Widen(lowerName);
         std::shared_ptr<Plugin> p = Plugin::Open(path, cat, &err);
         std::lock_guard<std::mutex> g(mu);
@@ -842,7 +842,7 @@ void Predictor::Impl::FindWinners(const std::set<std::string>& extra) {
             }
             if (!p) {
                 std::wstring path = cfg.data;
-                if (!path.empty() && path.back() != L'\\' && path.back() != L'/') path += L'\\';
+                if (!path.empty() && path.back() != L'\\' && path.back() != L'/') path += platform::kSep;
                 std::string err;
                 p = Plugin::Open(path + Widen(name), cat, &err);
                 if (!p) {
@@ -1049,7 +1049,7 @@ bool ValidateOrder(const Config& cfg, std::string* error) {
     if (!lo.empty() && !cfg.data.empty() && lo[0] != "skyrim.esm") {
         std::error_code ec;
         std::wstring p = cfg.data;
-        if (!p.empty() && p.back() != L'\\' && p.back() != L'/') p += L'\\';
+        if (!p.empty() && p.back() != L'\\' && p.back() != L'/') p += platform::kSep;
         if (skqe::pfs::exists(p + L"Skyrim.esm", ec)) {
             *error = "the load order does not start with Skyrim.esm although the Data folder has it: not a game order (use LoadOrderFromFiles)";
             return false;

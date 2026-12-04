@@ -271,7 +271,7 @@ DumpStringsResult DumpStrings(const DumpStringsOptions& opt, const PatternCatalo
         if (plug->localized()) {
             std::filesystem::path abs = skqe::pfs::absolute(path);
             std::wstring dir = abs.parent_path().wstring();
-            if (!dir.empty() && dir.back() != L'\\') dir += L'\\';
+            if (!dir.empty() && dir.back() != L'\\') dir += platform::kSep;
             st.Load(dir, plug->name().substr(0, plug->name().find_last_of('.')), opt.language);
             if (!st.anyFound())
                 res.notes.push_back("note: " + plug->name() + " is localized but has no " + opt.language +

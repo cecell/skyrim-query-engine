@@ -2825,7 +2825,7 @@ int ExportLoadOrder(const LoadOrderExport& req, const PatternCatalog& cat, std::
     auto work = [&] {
         for (size_t i; (i = next++) < names.size();) {
             std::wstring path = req.order.data;
-            if (!path.empty() && path.back() != L'\\' && path.back() != L'/') path += L'\\';
+            if (!path.empty() && path.back() != L'\\' && path.back() != L'/') path += platform::kSep;
             path += WidenUtf8(names[i]);
             std::string openErr;
             auto plugin = Plugin::Open(path, cat, &openErr);
@@ -3161,7 +3161,7 @@ int ExportCommand(int argc, wchar_t** argv) {
             // Base masters, Skyrim.ccc, then every line of plugins.txt with a file in Data.
             req.allPlugins = true;
             std::wstring dir = dataDir;
-            if (dir.back() != L'\\' && dir.back() != L'/') dir += L'\\';
+            if (dir.back() != L'\\' && dir.back() != L'/') dir += platform::kSep;
             std::vector<std::string> list;
             auto present = [&](const std::string& n) {
                 return platform::Exists((dir + WidenUtf8(n)));
@@ -3259,7 +3259,7 @@ int ExportCommand(int argc, wchar_t** argv) {
     for (const auto& t : SplitList(types)) typeSet.insert(Upper(t));
     PatternCatalog cat;
     if (!LoadCatalog(patternsPath, &cat)) return 2;
-    if (!dataDir.empty() && dataDir.back() != L'\\' && dataDir.back() != L'/') dataDir += L'\\';
+    if (!dataDir.empty() && dataDir.back() != L'\\' && dataDir.back() != L'/') dataDir += platform::kSep;
 
     std::string out;
     if (csv) {

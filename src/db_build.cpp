@@ -104,7 +104,7 @@ std::string JoinList(const std::vector<std::string>& v) {
 }
 
 std::wstring WithSlash(std::wstring d) {
-    if (!d.empty() && d.back() != L'\\' && d.back() != L'/') d += L'\\';
+    if (!d.empty() && d.back() != L'\\' && d.back() != L'/') d += platform::kSep;
     return d;
 }
 

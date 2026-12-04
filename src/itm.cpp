@@ -821,7 +821,7 @@ bool FindItmsSeh(const std::wstring* pluginPath, const PatternCatalog* catalog, 
 void SetItmMastersFolder(const std::wstring& folder) {
     g_mastersFolder = folder;
     if (!g_mastersFolder.empty() && g_mastersFolder.back() != L'\\' && g_mastersFolder.back() != L'/')
-        g_mastersFolder += L'\\';
+        g_mastersFolder += platform::kSep;
 }
 
 ItmResult FindItms(const std::wstring& pluginPath, const PatternCatalog& catalog) {
