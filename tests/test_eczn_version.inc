@@ -102,6 +102,46 @@ void TestEcznRaise() {
     }
 }
 
+// A record a copy writes is the source's: it is not raised, whatever FormID it lands on.
+void TestEcznCopyNotRaised() {
+    auto temp = TestTemp() / L"skqeedit_eczn_copy";
+    std::filesystem::create_directories(temp / L"data");
+    auto zone = [](uint32_t id, int maxLevel, uint16_t version) {
+        Bytes data = Join({U32Bytes(0), U32Bytes(0), Bytes{0, 1, 0, static_cast<uint8_t>(maxLevel)}});
+        return Rec("ECZN", 0, id, Join({Sub("EDID", Str("Z")), Sub("DATA", data)}), version);
+    };
+    auto plugin = [&](const std::vector<std::string>& masters, const Bytes& records, uint32_t next) {
+        Bytes tes4 = Sub("HEDR", Hedr(1.71f, 1, next));
+        for (const auto& m : masters) tes4 = Join({tes4, Sub("MAST", Str(m.c_str())), Sub("DATA", Bytes(8, 0))});
+        return Join({Rec("TES4", 0, 0, tes4), Group(Label("ECZN"), 0, records)});
+    };
+    WriteBytes(temp / L"data" / L"Skyrim.esm", plugin({}, zone(0x00000700, 0, 38), 0x801));
+    WriteBytes(temp / L"data" / L"Mod.esp", plugin({"Skyrim.esm"}, Join({zone(0x00000700, 9, 38), zone(0x01000800, 9, 38)}), 0x801));
+    const std::string from = JsonPath(temp / L"data" / L"Mod.esp");
+    {   // (a) the override lands on the FormID the plugin's own record had before the master was added
+        Fixture f(EcznPlugin(38, 0));
+        f.ed->SetDataFolder((temp / L"data").wstring());
+        OpResult r = f.ed->Apply(Op((R"({"op":"copy-as-override","from":")" + from + R"(","form":"Mod.esp:000800"})").c_str()));
+        if (!r.ok) printf("  copy-as-override: %s %s\n", r.code.c_str(), r.message.c_str());
+        CHECK(r.ok);
+        CHECK(VersionOf(f.Out(), 0x01000800) == 38);  // the copy, as its source has it
+        CHECK(!HasWarning(r, "raised from"));
+    }
+    {   // (b) replace: the override that was there is not the record before
+        Bytes in = Join({Tes4WithSkyrim(), Group(Label("ECZN"), 0, zone(0x00000700, 0, 38))});
+        Fixture f(in);
+        f.ed->SetDataFolder((temp / L"data").wstring());
+        OpResult r = f.ed->Apply(Op((R"({"op":"copy-as-override","replace":true,"from":")" + from + R"(","form":"Skyrim.esm:000700"})").c_str()));
+        if (!r.ok) printf("  copy-as-override replace: %s %s\n", r.code.c_str(), r.message.c_str());
+        CHECK(r.ok);
+        CHECK(VersionOf(f.Out(), 0x00000700) == 38);
+        CHECK(!HasWarning(r, "raised from"));
+    }
+}
+
 }  // namespace eczn_tests
 
-void RunEcznTests() { eczn_tests::TestEcznRaise(); }
+void RunEcznTests() {
+    eczn_tests::TestEcznRaise();
+    eczn_tests::TestEcznCopyNotRaised();
+}

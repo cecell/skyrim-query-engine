@@ -3104,9 +3104,13 @@ struct Editor::Impl {
             const int levelNow = maxLevelOf(*rec, &hasNow);
             if (!hasNow || levelNow == 0) continue;
             const Node* old = nullptr;
-            if (auto it = oldById.find(OriginOf(rec->formId())); it != oldById.end())
-                for (const Node* o : it->second)
-                    if (o->sig() == rec->sig()) old = o;
+            // (the record before is the record that had this FormID, or came from the FormID it had: an ID a record left that no
+            // record came to, and one the op copied a record into, hold a new record)
+            const uint32_t idNow = rec->formId();
+            if ((idOrigin_.count(idNow) || !idLeft_.count(idNow)) && !copiedFrom_.count(idNow))
+                if (auto it = oldById.find(OriginOf(idNow)); it != oldById.end())
+                    for (const Node* o : it->second)
+                        if (o->sig() == rec->sig()) old = o;
             if (!old) continue;  // a record the op made or copied in: it is not a value the op wrote into an old record
             bool hadOld = false;
             if (maxLevelOf(*old, &hadOld) == levelNow) continue;
