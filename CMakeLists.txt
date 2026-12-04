@@ -25,7 +25,7 @@ FetchContent_MakeAvailable(bsa_reader)
 # TGA, NIF (header and texture paths), WAV / XWM / FUZ header facts for
 # build-assets. Pinned to the commit of tag v0.4.0; changes go to that repo,
 # then bump this pin.
-# FOR NOW (linux-port branch): the local beth-asset-metadata repository's linux-port branch, whose one commit on top of
+# FOR NOW: the local beth-asset-metadata repository's linux branch, whose one commit on top of
 # v0.4.0 makes its POSIX read_prefix allocate as on Windows. Once that commit is pushed and tagged, set these back to
 # https://github.com/cecell/beth-asset-metadata.git and the tag's commit.
 if(WIN32)
@@ -37,7 +37,7 @@ set(SKQE_ASSET_METADATA_REPO "${skqe_asset_repo_default}" CACHE STRING "beth-ass
 set(SKQE_ASSET_METADATA_TAG 94684924fb4099b1bcd384a1e5eb2ccef49b0325 CACHE STRING "beth-asset-metadata: the commit")
 FetchContent_Declare(asset_metadata
     GIT_REPOSITORY ${SKQE_ASSET_METADATA_REPO}
-    GIT_TAG ${SKQE_ASSET_METADATA_TAG})  # v0.4.0 + linux-port (was 1a9a77786d94aa5188ec28bdbd6da011053d348f, v0.4.0)
+    GIT_TAG ${SKQE_ASSET_METADATA_TAG})  # v0.4.0 + its linux branch (was 1a9a77786d94aa5188ec28bdbd6da011053d348f, v0.4.0)
 FetchContent_MakeAvailable(asset_metadata)
 
 # mimalloc (MIT, github.com/microsoft/mimalloc): the executables' operator new / delete, so the worker threads of a scan (skqeedit profile,
