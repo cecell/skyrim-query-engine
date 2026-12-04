@@ -194,6 +194,7 @@ void WeatherAmbient(const std::vector<SubView>& subs, std::vector<CrashIssue>* o
     for (const SubView& s : subs) n += Is(s, "DALC");
     if (n > 4)
         Add(out, "R-WTHR-001", "DALC", "more than four", "a weather has " + std::to_string(n) + " DALC subrecords; the game has room for 4, and the next one is written over the weather's model data", "bad_value");
+    if (n > 4) out->back().amount = n;
 }
 
 // R-PERK-001: an entry point entry's DATA ends with the number of condition tabs; each PRKC names the tab the conditions after it

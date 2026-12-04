@@ -23,6 +23,7 @@ struct CrashIssue {
     // A leader that is still waiting for its follower, or a group that is not finished: an add-sub of one subrecord of
     // an item made of several is allowed to leave it so (with a warning), since the others cannot all be added at once.
     bool incomplete = false;
+    size_t amount = 0;   // a count the finding is about (DALC kept): a finding is also new when it is more than before
     bool never = false;  // not saved even when force wrote it (an empty XRGD: the game divides by zero)
     std::string key;  // what makes this finding this one: rule, subrecord and what was found there
     size_t at = static_cast<size_t>(-1);  // the index of the subrecord the finding is about (the leader, for an incomplete group)

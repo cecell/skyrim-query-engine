@@ -3068,7 +3068,14 @@ struct Editor::Impl {
             if (wasSet.count(rec)) continue;
             const uint32_t id = rec->formId();
             const Node* source = nullptr;  // the record this one is, or was copied from, in the tree before
-            if (idsOnly) {
+            // A record a FormID remap rewrote (an op that adds a master does, whatever else it does: a copy, a navmesh op) is
+            // the record it was: it keeps what that one was accepted for, and nothing a copy brought in is its business.
+            bool remapped = false;
+            if (auto rp = remapPairs_.find(rec); rp != remapPairs_.end()) {
+                source = rp->second;
+                remapped = true;
+                if (source->formId() != id) removeIds.insert(source->formId());
+            } else if (idsOnly) {
                 if (auto cp = counterpart.find(rec); cp != counterpart.end()) {
                     source = cp->second;
                     removeIds.insert(source->formId());
@@ -3082,15 +3089,15 @@ struct Editor::Impl {
                 if (e.crashAllowed_.count(id)) assign[id] = {};
                 continue;
             }
-            if (copiesOut || idsOnly || haveDupSource) {
+            if (remapped || copiesOut || idsOnly || haveDupSource) {
                 Counts carried;
                 const Counts accepted = source ? acceptedOf(source) : Counts();
                 for (const auto& [key, n] : held) {
-                    const size_t keep = copiesOut ? n : std::min(n, accepted.count(key) ? accepted.at(key) : size_t{0});
+                    const size_t keep = (copiesOut && !remapped) ? n : std::min(n, accepted.count(key) ? accepted.at(key) : size_t{0});
                     if (keep) carried[key] = keep;
                 }
                 assign[id] = carried;
-                if (!idsOnly && !carried.empty()) {
+                if (!idsOnly && !remapped && !carried.empty()) {
                     std::string named;
                     for (const CrashIssue& i : issues)
                         if (carried.count(i.key) && named.find(i.rule) == std::string::npos) named += (named.empty() ? "" : ", ") + std::string(i.rule);
@@ -3100,12 +3107,16 @@ struct Editor::Impl {
                 continue;
             }
             const Node* old = oldNodeOf(id, rec->sig());
-            const Counts base = old ? CrashCountsOf(*old) : Counts();
+            std::vector<CrashIssue> baseIssues;
+            const Counts base = old ? CrashCountsOf(*old, &baseIssues) : Counts();
+            std::map<std::string, size_t> baseAmount;  // the most a counted finding was before
+            for (const CrashIssue& bi : baseIssues) baseAmount[bi.key] = std::max(baseAmount[bi.key], bi.amount);
             const Counts accepted = old ? acceptedOf(old) : Counts();
             Counts forced;
             std::map<std::string, size_t> seen;
             for (const CrashIssue& i : issues) {
-                if (++seen[i.key] <= (base.count(i.key) ? base.at(i.key) : size_t{0})) continue;
+                const bool more = i.amount && i.amount > baseAmount[i.key];  // one more DALC beyond the four, say
+                if (++seen[i.key] <= (base.count(i.key) ? base.at(i.key) : size_t{0}) && !more) continue;
                 const std::string text = FormKey(id) + " " + SigText(rec->sig()) + ": " + i.what + " (" + i.rule + ")";
                 if (force) {
                     // A value force wrote is accepted at the save (this finding only); a leader and follower that do not go
@@ -11003,6 +11014,9 @@ OpResult Editor::Apply(const Value& op) {
     const auto inheritedBefore = countsInherited_;
     const auto forcedBefore = countsForced_;
     const auto crashAllowedBefore = crashAllowed_;
+    // What a restore vouched for covers the result of that op alone: any later op starts again.
+    restoreVouched_ = false;
+    restoreWhole_ = false;
     Impl impl(*this);
     bool ok = false;
     try {
@@ -11706,7 +11720,7 @@ std::string Editor::CountRefusal() const {
         std::string list;
         for (size_t i = 0; i < shapes.size() && i < 5; ++i) list += (list.empty() ? "" : "; ") + shapes[i];
         text += std::string(text.empty() ? "" : " ") + "refused: " + std::to_string(shapes.size()) +
-                " record(s) are left in a shape the game breaks on (finish the group: force does not pass the save), nothing was written: " + list +
+                " record(s) are left in a shape the game breaks on (finish the group, or take out an empty XRGD: force does not pass the save for these), nothing was written: " + list +
                 (shapes.size() > 5 ? "; ..." : "");
     }
     return text;

@@ -1115,6 +1115,89 @@ void TestOwnerNamed() {
     CHECK(problems.size() == 1 && problems[0].rfind("Skyrim.esm:000802", 0) == 0);
 }
 
+
+// ---- review 5 ---------------------------------------------------------------------------------------------------------------
+
+// A copy that adds a master rewrites every FormID of the plugin: that does not make a group left half-built an accepted one.
+void TestCopyThatAddsMaster() {
+    auto temp = TestTemp() / L"skqeedit_crash_copy";
+    std::filesystem::create_directories(temp / L"data");
+    auto edid = [](const char* s) { return Join({Sub("EDID", Str(s))}); };
+    WriteBytes(temp / L"data" / L"Skyrim.esm", PluginWith({}, {{"KYWD", 0x800, edid("S")}}, 0x801));  // the plugin's own master, for the load order
+    WriteBytes(temp / L"data" / L"Base.esm", PluginWith({}, {{"MISC", 0x800, edid("M")}, {"KYWD", 0x801, edid("K")}}, 0x802));
+    Bytes clean = Join({Sub("NAME", U32Bytes(0x20)), Sub("DATA", Bytes(24, 0))});
+    Bytes broken = Join({Sub("NAME", U32Bytes(0x20)), Sub("XPRD", Bytes(12, 0)), Sub("XPPA", Bytes{}), Sub("DATA", Bytes(24, 0))});
+    const std::string from = JsonPath(temp / L"data" / L"Base.esm");
+    const std::string copyOver = R"({"op":"copy-as-override","from":")" + from + R"(","form":"Base.esm:000800"})";
+    const std::string copyNew = R"({"op":"copy-as-new","from":")" + from + R"(","form":"Base.esm:000801"})";
+    struct Prep {
+        const char* name;
+        std::vector<std::string> ops;
+    };
+    const std::vector<Prep> preps = {
+        {"a patrol half built", {Op1("add-sub", "Test.esp:000803", R"("sig":"XPRD","raw":"000000000000000000000000")"), Op1("add-sub", "Test.esp:000803", R"("sig":"XPPA","raw":"")")}},
+        {"a forced empty XRGD", {Op1("add-sub", "Test.esp:000803", R"("sig":"XRGD","raw":"","force":true)")}},
+        {"a forced lone XPPA", {Op1("add-sub", "Test.esp:000803", R"("sig":"XPPA","raw":"","force":true)")}},
+    };
+    for (const std::string& copy : {copyOver, copyNew}) {
+        for (const Prep& p : preps) {
+            Fixture f(TwoCells(broken, clean));
+            f.ed->SetDataFolder((temp / L"data").wstring());
+            for (const std::string& op : p.ops) CHECK(Run(f, op).ok);
+            const size_t before = f.ed->CrashProblems().size();
+            OpResult r = Run(f, copy);
+            if (!r.ok) printf("  copy after %s: %s %s\n", p.name, r.code.c_str(), r.message.c_str());
+            CHECK(r.ok);
+            if (f.ed->CrashProblems().empty()) printf("  the copy accepted %s\n", p.name);
+            CHECK(!f.ed->CrashProblems().empty() && f.ed->CrashProblems().size() >= before);
+            // the finding the copy brought in with it is the copy's own
+        }
+        // a plugin that came in with a finding keeps it through the copy (no false refusal)
+        Fixture g(TwoCells(broken, clean));
+        g.ed->SetDataFolder((temp / L"data").wstring());
+        OpResult r = Run(g, copy);
+        CHECK(r.ok && g.ed->CrashProblems().empty());
+        CHECK(!HasWarning(r, "carries findings"));
+    }
+}
+
+// What a restore vouched for is that restore's result only.
+void TestRestoreVouchNotSticky() {
+    Bytes bare = PlacedPlugin(Join({Sub("NAME", U32Bytes(0x20)), Sub("DATA", Bytes(24, 0))}));
+    Bytes broken = Rec("REFR", 0, 0x01000802, Join({Sub("NAME", U32Bytes(0x20)), Sub("XPRD", Bytes(12, 0)), Sub("XPPA", Bytes{}), Sub("DATA", Bytes(24, 0))}));
+    Fixture f(bare);
+    const std::string sha = JournalSha256(bare.data(), bare.size());
+    OpResult first = Run(f, std::string(R"({"op":"restore","result_sha256":")") + sha + R"(","actions":[]})");
+    if (!first.ok) printf("  no-op restore: %s %s\n", first.code.c_str(), first.message.c_str());
+    const std::string hand = std::string(R"({"op":"restore","actions":[{"do":"replace-record","id":"01000802","hex":")") + Hex(broken) + "\"}]}";
+    OpResult second = Run(f, hand);
+    CHECK(!second.ok || !f.ed->CrashProblems().empty());
+}
+
+// A further DALC beyond an accepted one is a new finding; taking one away is not.
+void TestDalcBeyondAccepted() {
+    Bytes dalc(32, 0);
+    Bytes body = Sub("EDID", Str("W"));
+    for (int i = 0; i < 4; ++i) body = Join({body, Sub("DALC", dalc)});
+    Fixture f(OneRecord("WTHR", body));
+    const std::string add = Op1("add-sub", kForm, "\"sig\":\"DALC\",\"raw\":\"" + Hex(dalc) + "\"");
+    CHECK(!Run(f, add).ok);
+    CHECK(Run(f, Op1("add-sub", kForm, "\"sig\":\"DALC\",\"raw\":\"" + Hex(dalc) + "\",\"force\":true")).ok);
+    CHECK(f.ed->CrashProblems().empty());
+    OpResult sixth = Run(f, add);
+    if (sixth.ok) printf("  a sixth DALC was accepted unforced\n");
+    CHECK(!sixth.ok);
+    CHECK(Run(f, Op1("remove-sub", kForm, R"("sig":"DALC","occurrence":4)")).ok);
+}
+
+void TestXrgdRefusalWording() {
+    Bytes bare = PlacedPlugin(Join({Sub("NAME", U32Bytes(0x20)), Sub("DATA", Bytes(24, 0))}));
+    Fixture f(bare);
+    CHECK(Run(f, Op1("add-sub", kRefForm, R"("sig":"XRGD","raw":"","force":true)")).ok);
+    const std::string text = f.ed->CountRefusal();
+    CHECK(text.find("empty XRGD") != std::string::npos);
+}
+
 }  // namespace crash_tests
 
 void RunCrashRuleTests() {
@@ -1151,5 +1234,9 @@ void RunCrashRuleTests() {
     crash_tests::TestRepairWithCount();
     crash_tests::TestNeverSaved();
     crash_tests::TestOwnerNamed();
+    crash_tests::TestCopyThatAddsMaster();
+    crash_tests::TestRestoreVouchNotSticky();
+    crash_tests::TestDalcBeyondAccepted();
+    crash_tests::TestXrgdRefusalWording();
     crash_tests::TestBethesdaPluginsHoldNone();
 }
