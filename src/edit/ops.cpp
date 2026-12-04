@@ -85,7 +85,7 @@ bool SigFrom(const Value* v, Sig* out) {
     return true;
 }
 
-const std::string& StrOr(const Value& op, const char* key, const std::string& dflt) {
+std::string StrOr(const Value& op, const char* key, const std::string& dflt) {
     const Value* v = op.Find(key);
     return v && v->IsString() ? v->AsString() : dflt;
 }
