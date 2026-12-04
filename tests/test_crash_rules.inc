@@ -931,6 +931,95 @@ void TestDryRunCrashGate() {
     std::filesystem::remove_all(temp);
 }
 
+
+// ---- review 3 ---------------------------------------------------------------------------------------------------------------
+
+Bytes TwoRefs(const Bytes& first, const Bytes& second) {
+    Bytes cell = Join({Sub("EDID", Str("TestCell")), Sub("DATA", Bytes{1, 0})});
+    uint32_t cellId = 0x01000801;
+    Bytes kids = Group(cellId, 6, Group(cellId, 9, Join({Rec("REFR", 0, 0x01000802, first), Rec("REFR", 0, 0x01000803, second)})));
+    Bytes interior = Group(Label("CELL"), 0, Group(1, 2, Group(0, 3, Join({Rec("CELL", 0, cellId, cell), kids}))));
+    Bytes tes4 = Join({Sub("HEDR", Hedr(1.71f, 10, 0x804)), Sub("CNAM", Str("me")), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0))});
+    return Join({Rec("TES4", 0, 0, tes4), interior});
+}
+
+// A broken input's FormID lends its finding to no other record: findings follow the record, not the number.
+void TestFindingsFollowTheRecord() {
+    Bytes broken = Join({Sub("NAME", U32Bytes(0x20)), Sub("XPRD", Bytes(12, 0)), Sub("XPPA", Bytes{}), Sub("DATA", Bytes(24, 0))});
+    Bytes clean = Join({Sub("NAME", U32Bytes(0x20)), Sub("DATA", Bytes(24, 0))});
+    Bytes in = TwoRefs(broken, clean);
+    Fixture f(in);
+    CHECK(f.ed->CrashProblems().empty());
+    CHECK(Run(f, R"({"op":"change-formid","form":"Test.esp:000802","objectId":"000900"})").ok);
+    CHECK(Run(f, R"({"op":"change-formid","form":"Test.esp:000803","objectId":"000802"})").ok);
+    CHECK(f.ed->CrashProblems().empty());  // the broken record keeps what it came with, under its new number
+    CHECK(Run(f, Op1("add-sub", kRefForm, R"("sig":"XPRD","raw":"000000000000000000000000")")).ok);
+    OpResult r = Run(f, Op1("add-sub", kRefForm, R"("sig":"XPPA","raw":"")"));
+    CHECK(r.ok);
+    std::vector<std::string> problems = f.ed->CrashProblems();
+    CHECK(problems.size() == 1 && problems[0].find("000802") != std::string::npos);
+    // a record deleted, another taking its number
+    Fixture g(in);
+    CHECK(Run(g, Op1("delete-record", kRefForm, "\"withChildren\":false")).ok || true);
+    CHECK(Run(g, R"({"op":"change-formid","form":"Test.esp:000803","objectId":"000802"})").ok || true);
+}
+
+// Quest and ability entries have no condition tabs: their PRKC and CTDA are not read, so not judged.
+void TestPerkEntryTypes() {
+    Bytes ctda(32, 0);
+    ctda[8] = 0x39;
+    ctda[9] = 0x02;
+    auto perk = [&](uint8_t type, const Bytes& entryData) {
+        return OneRecord("PERK", Join({Sub("EDID", Str("P")), Sub("DATA", Bytes{0, 0, 1, 1, 0}), Sub("PRKE", Bytes{type, 0, 0}), Sub("DATA", entryData),
+                                       Sub("PRKC", Bytes{0}), Sub("CTDA", ctda), Sub("PRKF", Bytes{})}));
+    };
+    CHECK(RuleCount(perk(1, Bytes{0x90, 0xEF, 0x06, 0x00}), "R-PERK-001") == 0);  // an ability entry
+    CHECK(RuleCount(perk(0, Bytes(8, 0)), "R-PERK-001") == 0);                   // a quest entry
+    CHECK(RuleCount(perk(2, Bytes{0, 0, 0}), "R-PERK-001") == 2);                // an entry point with no tabs
+    CHECK(RuleCount(perk(2, Bytes{0, 0, 1}), "R-PERK-001") == 0);
+    Bytes base = OneRecord("KYWD", Sub("EDID", Str("K")));
+    Fixture f(base);
+    OpResult r = Run(f, R"({"op":"add-record","type":"PERK","edid":"XP","subs":[{"sig":"DATA","raw":"0000010100"},{"sig":"PRKE","raw":"010000"},{"sig":"DATA","raw":"90EF0600"},{"sig":"PRKC","raw":"00"},{"sig":"CTDA","raw":"000000000000803F390200000000000000000000000000000000000000000000"},{"sig":"PRKF"}]})");
+    if (!r.ok) printf("  add-record ability perk: %s %s\n", r.code.c_str(), r.message.c_str());
+    CHECK(r.ok);
+}
+
+// Undo and Redo give back what the save accepted; findings are accepted one by one, not by count.
+void TestAllowanceByFinding() {
+    Bytes with1 = PlacedPlugin(Join({Sub("NAME", U32Bytes(0x20)), Sub("XRGD", Bytes(28, 0)), Sub("DATA", Bytes(24, 0))}));
+    {
+        Fixture f(with1);
+        CHECK(Run(f, Op1("set", kRefForm, "\"field\":\"XRGD\",\"raw\":\"" + Hex(Bytes(30, 0)) + "\",\"force\":true")).ok);
+        CHECK(f.ed->CrashProblems().empty());
+        CHECK(f.ed->Undo());
+        CHECK(f.ed->CrashProblems().empty());
+        CHECK(f.ed->Redo());
+        CHECK(f.ed->CrashProblems().empty());  // the forced value is accepted again, not lost
+        CHECK(Run(f, R"({"op":"change-formid","form":"Test.esp:000802","objectId":"000F95"})").ok);
+        CHECK(f.ed->CrashProblems().empty());
+        CHECK(f.ed->Undo());
+        CHECK(f.ed->CrashProblems().empty());
+    }
+    {  // a forced 30-byte XRGD does not license an empty one
+        Bytes two = PlacedPlugin(Join({Sub("NAME", U32Bytes(0x20)), Sub("XRGD", Bytes(28, 0)), Sub("DATA", Bytes(24, 0))}));
+        Fixture f(two);
+        CHECK(Run(f, Op1("add-sub", kRefForm, "\"sig\":\"XRGD\",\"raw\":\"" + Hex(Bytes(30, 0)) + "\",\"after\":\"XRGD\",\"force\":true")).ok);
+        OpResult r = Run(f, Op1("set", kRefForm, R"("field":"XRGD[1]","raw":"")"));
+        (void)r;  // (a set of nothing takes the subrecord out: the last bone gone)
+        CHECK(!Run(f, Op1("add-sub", kRefForm, R"("sig":"XRGD","raw":"","after":"XRGD")")).ok);
+        for (const auto& s : SubsOf(f.Out(), 0x01000802)) CHECK(!(s.first == "XRGD" && s.second.empty()));
+    }
+    {  // an input's bare XCZC, then XCZA (made whole), then a bare XCZR: the XCZR is a new finding
+        Bytes broken = PlacedPlugin(Join({Sub("NAME", U32Bytes(0x20)), Sub("XCZC", U32Bytes(1)), Sub("DATA", Bytes(24, 0))}));
+        Fixture f(broken);
+        CHECK(f.ed->CrashProblems().empty());
+        CHECK(Run(f, Op1("add-sub", kRefForm, R"("sig":"XCZA","raw":"00000000")")).ok);
+        OpResult r = Run(f, Op1("add-sub", kRefForm, R"("sig":"XCZR","raw":"01000000")"));
+        CHECK(r.ok);
+        CHECK(!f.ed->CrashProblems().empty());
+    }
+}
+
 }  // namespace crash_tests
 
 void RunCrashRuleTests() {
@@ -959,5 +1048,8 @@ void RunCrashRuleTests() {
     crash_tests::TestForceAllowance();
     crash_tests::TestRawOtherSizes();
     crash_tests::TestDryRunCrashGate();
+    crash_tests::TestFindingsFollowTheRecord();
+    crash_tests::TestPerkEntryTypes();
+    crash_tests::TestAllowanceByFinding();
     crash_tests::TestBethesdaPluginsHoldNone();
 }

@@ -236,7 +236,6 @@ public:
     // The record shapes the game breaks on (crash_rules.h) that the session's edits left in a record, beyond what the record
     // held when it came in and what force wrote: a group an add-sub left unfinished, for one. The save refuses them.
     std::vector<std::string> CrashProblems() const;
-    void ClampCrashAllowed();
     // The refusal Save gives for them ("" when none), for a dry run to say the same.
     std::string CountRefusal() const;
     // The record types read from masters for COED owners are kept for the run (every editor); a caller that
@@ -408,6 +407,7 @@ private:
         StringsState strings;
         SessionFacts facts;
         std::shared_ptr<JournalCapture> cap;  // the op this step undoes (the journal record of it)
+        std::map<uint32_t, std::map<std::string, size_t>> crashAllowed;  // what the save accepted of crash-rule findings (crashAllowed_)
     };
     SessionFacts facts_;
     void RecordRenumbering(const MapApplied& m);
@@ -429,8 +429,8 @@ private:
     std::map<uint32_t, std::set<std::string>> countsInherited_;
     // What `force` wrote (by FormID): never handed on as inherited.
     std::map<uint32_t, std::set<std::string>> countsForced_;
-    // Crash-rule findings (crash_rules.h) a record may carry without the save refusing it, by FormID and rule id: what force
-    // wrote, and what a copy or a renumbered record brought from its source.
+    // Crash-rule findings (crash_rules.h) the save accepts, by the FormID a record holds and the finding's key: what the record
+    // came in with and the values force wrote for it; moved with the record by the ops that change FormIDs.
     std::map<uint32_t, std::map<std::string, size_t>> crashAllowed_;
     NodePtr indexedRoot_;  // the tree index_ was made from
     LstringIndex index_;

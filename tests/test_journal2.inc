@@ -413,6 +413,23 @@ void TestJournalRestoreChecks() {
     CHECK(RolledBack(dir, {}, s.out, &ok) == wrong && ok);
 }
 
+// A rollback plan restores a state that held a crash-rule finding (the input's own): the save lets it through.
+void TestJournalRestoreCrashFinding() {
+    using namespace jn;
+    Bytes cell = Join({Sub("EDID", Str("TestCell")), Sub("DATA", Bytes{1, 0})});
+    Bytes refr = Join({Sub("NAME", Bytes{0x00, 0x08, 0x00, 0x01}), Sub("XCZC", U32Bytes(1)), Sub("DATA", Bytes(24, 0))});
+    const uint32_t cellId = 0x01000801;
+    Bytes kids = Group(cellId, 6, Group(cellId, 9, Rec("REFR", 0, 0x01000802, refr)));
+    Bytes interior = Group(Label("CELL"), 0, Group(1, 2, Group(0, 3, Join({Rec("CELL", 0, cellId, cell), kids}))));
+    Bytes tes4 = Join({Sub("HEDR", Hedr(1.71f, 10, 0x803)), Sub("CNAM", Str("me")), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0))});
+    Bytes in = Join({Rec("TES4", 0, 0, tes4), interior});
+    auto dir = Folder("crashrestore");
+    Saved s = Apply(in, {R"({"op":"remove-sub","form":"Test.esp:000802","sig":"XCZC"})"}, dir);
+    CHECK(s.ok && s.out != in);
+    bool ok = false;
+    CHECK(RolledBack(dir, {}, s.out, &ok) == in && ok);
+}
+
 // M4: records in a group that came or went have entries of their own, found by form, type and field.
 void TestJournalRecordsInGroups() {
     using namespace jn;
@@ -541,6 +558,7 @@ void RunJournalTests() {
     TestJournalGroupHeader();
     TestJournalActionChecks();
     TestJournalRestoreChecks();
+    TestJournalRestoreCrashFinding();
     TestJournalRecordsInGroups();
     TestJournalPluginByPath();
     TestJournalLows();

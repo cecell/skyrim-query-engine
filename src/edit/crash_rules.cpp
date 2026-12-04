@@ -195,7 +195,7 @@ void WeatherAmbient(const std::vector<SubView>& subs, std::vector<CrashIssue>* o
         Add(out, "R-WTHR-001", "DALC", std::to_string(n) + " DALC", "a weather has " + std::to_string(n) + " DALC subrecords; the game has room for 4, and the next one is written over the weather's model data", "bad_value");
 }
 
-// R-PERK-001: an entry's DATA ends with the number of condition tabs; each PRKC names the tab the conditions after it
+// R-PERK-001: an entry point entry's DATA ends with the number of condition tabs; each PRKC names the tab the conditions after it
 // belong to, and the game stores each condition in the list of the last PRKC (tab 0 before any) of an array of that many.
 void PerkTabs(const std::vector<SubView>& subs, std::vector<CrashIssue>* out) {
     int tabs = -1;
@@ -203,7 +203,9 @@ void PerkTabs(const std::vector<SubView>& subs, std::vector<CrashIssue>* out) {
     bool inEntry = false, haveEntryData = false;
     for (const SubView& s : subs) {
         if (Is(s, "PRKE")) {
-            inEntry = true;
+            // Only an entry point entry (type 2) has condition tabs: the loader of a quest or ability entry reads its DATA and
+            // PRKF and skips whatever else stands between.
+            inEntry = s.size >= 1 && s.data[0] == 2;
             haveEntryData = false;
             tabs = -1;
             current = 0;
@@ -378,6 +380,7 @@ std::vector<CrashIssue> CrashIssues(const std::string& rt, const std::vector<Sub
     if (rt == "PACK") PackageInputs(subs, &out);
     if (rt == "QUST") AliasFill(subs, &out);
     ValueEnums(rt, subs, &out);
+    for (CrashIssue& i : out) i.key = std::string(i.rule) + "|" + i.field + "|" + i.value;
     return out;
 }
 

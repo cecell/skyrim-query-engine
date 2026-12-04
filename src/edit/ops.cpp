@@ -2978,7 +2978,7 @@ struct Editor::Impl {
         return true;
     }
 
-    // How many findings of each crash rule (crash_rules.h) a record holds.
+    // How many findings of each kind (CrashIssue::key: rule, subrecord and what was found) a record holds.
     static std::map<std::string, size_t> CrashCountsOf(const Node& rec, std::vector<CrashIssue>* all = nullptr) {
         std::map<std::string, size_t> out;
         Bytes scratch;
@@ -2988,7 +2988,7 @@ struct Editor::Impl {
         ParsedBody pb = ParseBody(body, size);
         if (pb.issue != BodyIssue::None && pb.issue != BodyIssue::TrailingBytes) return out;
         for (CrashIssue& i : CrashIssues(SigText(rec.sig()), pb.subs)) {
-            ++out[i.rule];
+            ++out[i.key];
             if (all) all->push_back(std::move(i));
         }
         return out;
@@ -2996,12 +2996,15 @@ struct Editor::Impl {
 
     // Every record this op changed holds no crash-rule finding it did not hold before (crash_rules.h): refused (the op is
     // undone) with the first new one, whatever op made it (add-record, add-condition, move-sub, ...). force passes a value
-    // the game breaks on (and the save accepts it: crashAllowed_, one entry per finding, clamped to what the record holds);
-    // a leader and follower that do not go together are never accepted at the save. An add-sub of a group's leader may leave
-    // the group unfinished (CrashGuard judged it), and the save refuses it then.
-    // A carry (a copy, a record whose FormID changed) passes on only what its source record was itself allowed: its findings
-    // when it came into the session, and what force wrote: never a group an earlier op left unfinished. A copy of a record
-    // from outside this session carries all it holds, and warns.
+    // the game breaks on; a leader and follower that do not go together are never accepted at the save.
+    //
+    // crashAllowed_ is what the save accepts, by the FormID the record holds now: per finding (its key), the findings the
+    // record came into the session with and the values force wrote for it. It is made when a record is first edited and
+    // moved with the record by the ops that change FormIDs, so a FormID that another record takes over carries nothing.
+    // An add-sub of a group's leader may leave the group unfinished (CrashGuard judged it): it is not accepted, and the
+    // save refuses the record until the group is whole.
+    // A carry (a copy, a record whose FormID changed) passes on only what its source was accepted for; a copy of a record from
+    // outside this session carries all it holds, and warns; an ids-only op with no counterpart for a record accepts nothing.
     bool CheckCrashShapes(const NodePtr& before, const Value& op, bool force) {
         const std::string opName = StrOr(op, "op", "");
         if (!before || before.get() == &doc.root()) return true;
@@ -3010,9 +3013,8 @@ struct Editor::Impl {
         EditedRecords(*before, &was);
         if (now.empty()) return true;
         std::set<const Node*> wasSet(was.begin(), was.end());
-        NodesById oldById, origById;
+        NodesById oldById;
         IndexById(*before, &oldById);
-        IndexById(*e.original_, &origById);
         const bool copiesOut = opName == "copy-as-new" || opName == "copy-as-override";
         const bool idsOnly = opName == "renumber" || opName == "compact-light" || opName == "change-formid" || opName == "apply-map" ||
                              opName == "add-master" || opName == "remove-master" || opName == "sort-masters" || opName == "clean-masters";
@@ -3036,58 +3038,71 @@ struct Editor::Impl {
                 res.message.clear();
             }
         }
-        auto origOf = [&](uint32_t id, const Sig& sig) {
-            std::map<std::string, size_t> out;
-            if (auto it = origById.find(id); it != origById.end())
-                for (const Node* o : it->second)
-                    if (o->sig() == sig)
-                        for (const auto& [rule, n] : CrashCountsOf(*o)) out[rule] += n;
-            if (auto al = e.crashAllowed_.find(id); al != e.crashAllowed_.end())
-                for (const auto& [rule, n] : al->second) out[rule] += n;
-            return out;
-        };
-        for (const Node* rec : now) {
-            if (wasSet.count(rec)) continue;
-            std::vector<CrashIssue> issues;
-            std::map<std::string, size_t> held = CrashCountsOf(*rec, &issues);
-            if (held.empty()) continue;
-            const uint32_t id = rec->formId();
-            if (copiesOut || idsOnly || haveDupSource) {
-                std::map<std::string, size_t> carried;
-                bool sourced = false;
-                if (idsOnly) {
-                    if (auto cp = counterpart.find(rec); cp != counterpart.end()) {
-                        carried = origOf(cp->second->formId(), rec->sig());
-                        sourced = true;
-                    }
-                } else if (haveDupSource) {
-                    carried = origOf(dupSource, rec->sig());
-                    sourced = true;
-                }
-                std::string named;
-                for (const auto& [rule, n] : held) {
-                    const size_t keep = sourced ? std::min(n, carried[rule]) : n;
-                    if (keep) e.crashAllowed_[id][rule] = keep;
-                    if (!idsOnly && keep) named += (named.empty() ? "" : ", ") + rule;
-                }
-                if (!named.empty())
-                    Warn(FormKey(id) + " " + SigText(rec->sig()) + ": the " + opName + " carries findings its source record holds (" + named +
-                         "; run check): the game breaks on them");
-                continue;
+        const auto allowedBefore = e.crashAllowed_;  // read for every record: nothing written until the loop is done
+        using Counts = std::map<std::string, size_t>;
+        // What the save accepted of a record before this op: an edited record's entry, an unedited one's own findings.
+        auto acceptedOf = [&](const Node* old) {
+            if (!old->span) {
+                auto it = allowedBefore.find(old->formId());
+                return it == allowedBefore.end() ? Counts() : it->second;
             }
-            std::map<std::string, size_t> base;
+            return CrashCountsOf(*old);
+        };
+        auto oldNodeOf = [&](uint32_t id, const Sig& sig) -> const Node* {
             if (auto it = oldById.find(id); it != oldById.end())
                 for (const Node* o : it->second)
-                    if (o->sig() == rec->sig())
-                        for (const auto& [rule, n] : CrashCountsOf(*o)) base[rule] += n;
+                    if (o->sig() == sig) return o;
+            return nullptr;
+        };
+        std::set<uint32_t> removeIds;
+        std::map<uint32_t, Counts> assign;
+        for (const Node* rec : now) {
+            if (wasSet.count(rec)) continue;
+            const uint32_t id = rec->formId();
+            const Node* source = nullptr;  // the record this one is, or was copied from, in the tree before
+            if (idsOnly) {
+                if (auto cp = counterpart.find(rec); cp != counterpart.end()) {
+                    source = cp->second;
+                    removeIds.insert(source->formId());
+                }
+            } else if (haveDupSource) {
+                source = oldNodeOf(dupSource, rec->sig());
+            }
+            std::vector<CrashIssue> issues;
+            Counts held = CrashCountsOf(*rec, &issues);
+            if (held.empty()) {
+                if (e.crashAllowed_.count(id)) assign[id] = {};
+                continue;
+            }
+            if (copiesOut || idsOnly || haveDupSource) {
+                Counts carried;
+                const Counts accepted = source ? acceptedOf(source) : Counts();
+                for (const auto& [key, n] : held) {
+                    const size_t keep = copiesOut ? n : std::min(n, accepted.count(key) ? accepted.at(key) : size_t{0});
+                    if (keep) carried[key] = keep;
+                }
+                assign[id] = carried;
+                if (!idsOnly && !carried.empty()) {
+                    std::string named;
+                    for (const CrashIssue& i : issues)
+                        if (carried.count(i.key) && named.find(i.rule) == std::string::npos) named += (named.empty() ? "" : ", ") + std::string(i.rule);
+                    Warn(FormKey(id) + " " + SigText(rec->sig()) + ": the " + opName + " carries findings its source record holds (" + named +
+                         "; run check): the game breaks on them");
+                }
+                continue;
+            }
+            const Node* old = oldNodeOf(id, rec->sig());
+            const Counts base = old ? CrashCountsOf(*old) : Counts();
+            const Counts accepted = old ? acceptedOf(old) : Counts();
+            Counts forced;
             std::map<std::string, size_t> seen;
             for (const CrashIssue& i : issues) {
-                if (++seen[i.rule] <= base[i.rule]) continue;
+                if (++seen[i.key] <= (base.count(i.key) ? base.at(i.key) : size_t{0})) continue;
                 const std::string text = FormKey(id) + " " + SigText(rec->sig()) + ": " + i.what + " (" + i.rule + ")";
                 if (force) {
                     // A value force wrote is accepted at the save (this finding only); a leader and follower that do not go
                     // together are not: no file is written while a group is unfinished (as with a count that does not match).
-                    if (std::strcmp(i.code, "linked_subrecord") != 0) ++e.crashAllowed_[id][i.rule];
+                    if (std::strcmp(i.code, "linked_subrecord") != 0) ++forced[i.key];
                     if (opName != "set" && opName != "add-sub" && opName != "remove-sub") Warn(text + " (written: force)");
                 } else if (opName == "add-sub" && i.incomplete) {
                     // judged by CrashGuard (the leader added alone); the save refuses the record until it is whole
@@ -3095,6 +3110,18 @@ struct Editor::Impl {
                     return Fail(i.code, "the " + opName + " would leave the record in a shape the game breaks on: " + text + "; force writes it anyway");
                 }
             }
+            Counts now2;
+            for (const auto& [key, n] : held) {
+                size_t ok = std::min(n, accepted.count(key) ? accepted.at(key) : size_t{0});
+                ok = std::min(n, ok + (forced.count(key) ? forced.at(key) : size_t{0}));
+                if (ok) now2[key] = ok;
+            }
+            assign[id] = now2;
+        }
+        for (uint32_t id : removeIds) e.crashAllowed_.erase(id);
+        for (auto& [id, c] : assign) {
+            if (c.empty()) e.crashAllowed_.erase(id);
+            else e.crashAllowed_[id] = std::move(c);
         }
         return true;
     }
@@ -10992,7 +11019,6 @@ OpResult Editor::Apply(const Value& op) {
         impl.res.ripples.clear();
         return impl.res;
     }
-    ClampCrashAllowed();
     if (impl.res.mapApplied) RecordRenumbering(*impl.res.mapApplied);
     if (StrOr(op, "op", "") != "restore") otherOps_ = true;
     if (doc_->rootPtr() != before || !impl.writable_.empty()) {
@@ -11012,7 +11038,7 @@ OpResult Editor::Apply(const Value& op) {
         jc->newForm = impl.res.newForm;
         jc->warnings = impl.res.warnings;
         jc->opId = JournalNewId();
-        undo_.push_back({before, stringsBefore, factsBefore, jc});
+        undo_.push_back({before, stringsBefore, factsBefore, jc, crashAllowedBefore});
         redo_.clear();
         pending_.push_back(std::move(jc));
     }
@@ -11085,13 +11111,13 @@ bool Editor::Undo() {
     const StringsState stringsBefore = strings_;
     const bool locBefore = localized_;
     const std::shared_ptr<JournalCapture> cap = undo_.back().cap;
-    redo_.push_back({doc_->rootPtr(), strings_, facts_, cap});
+    redo_.push_back({doc_->rootPtr(), strings_, facts_, cap, crashAllowed_});
     doc_->SetRoot(undo_.back().root);
     strings_ = undo_.back().strings;
     facts_ = undo_.back().facts;
+    crashAllowed_ = undo_.back().crashAllowed;
     undo_.pop_back();
     LoadHeaderFacts();
-    ClampCrashAllowed();
     if (cap) {
         if (!cap->journaled && !pending_.empty() && pending_.back() == cap) {
             pending_.pop_back();  // never written: as if it had not happened
@@ -11109,13 +11135,13 @@ bool Editor::Redo() {
     const StringsState stringsBefore = strings_;
     const bool locBefore = localized_;
     const std::shared_ptr<JournalCapture> cap = redo_.back().cap;
-    undo_.push_back({doc_->rootPtr(), strings_, facts_, cap});
+    undo_.push_back({doc_->rootPtr(), strings_, facts_, cap, crashAllowed_});
     doc_->SetRoot(redo_.back().root);
     strings_ = redo_.back().strings;
     facts_ = redo_.back().facts;
+    crashAllowed_ = redo_.back().crashAllowed;
     redo_.pop_back();
     LoadHeaderFacts();
-    ClampCrashAllowed();
     if (cap) {
         if (!pending_.empty() && pending_.back()->undoOf == cap.get()) {
             pending_.pop_back();  // the undo had not been written: both go
@@ -11633,59 +11659,20 @@ std::vector<std::string> Editor::CountProblems() const {
     return out;
 }
 
-// What force was allowed to write is never more than the findings a record holds beyond its original ones (an op undone, a
-// finding taken out again, leaves no slack for the next one).
-void Editor::ClampCrashAllowed() {
-    if (crashAllowed_.empty()) return;
-    Impl::NodesById now, orig;
-    {
-        std::vector<const Node*> recs;
-        Impl::AllRecords(doc_->root(), &recs);
-        for (const Node* r : recs) now[r->formId()].push_back(r);
-    }
-    Impl::IndexById(*original_, &orig);
-    for (auto it = crashAllowed_.begin(); it != crashAllowed_.end();) {
-        std::map<std::string, size_t> held, base;
-        if (auto n = now.find(it->first); n != now.end())
-            for (const Node* r : n->second)
-                for (const auto& [rule, c] : Impl::CrashCountsOf(*r)) held[rule] += c;
-        if (auto o = orig.find(it->first); o != orig.end())
-            for (const Node* r : o->second)
-                for (const auto& [rule, c] : Impl::CrashCountsOf(*r)) base[rule] += c;
-        for (auto r = it->second.begin(); r != it->second.end();) {
-            const size_t spare = held[r->first] > base[r->first] ? held[r->first] - base[r->first] : 0;
-            if (r->second > spare) r->second = spare;
-            r = r->second ? std::next(r) : it->second.erase(r);
-        }
-        it = it->second.empty() ? crashAllowed_.erase(it) : std::next(it);
-    }
-}
-
 std::vector<std::string> Editor::CrashProblems() const {
     std::vector<std::string> out;
     if (doc_->rootPtr() == original_) return out;
+    if (restoreWhole_ && !otherOps_) return out;  // a rollback to a state it vouched for (its SHA-256): judged as a whole
     std::vector<const Node*> now;
     Impl::EditedRecords(doc_->root(), &now);
-    Impl::NodesById oldById;
-    bool indexed = false;
     for (const Node* rec : now) {
         std::vector<CrashIssue> issues;
-        std::map<std::string, size_t> held = Impl::CrashCountsOf(*rec, &issues);
-        if (held.empty()) continue;
-        if (!indexed) {
-            indexed = true;
-            Impl::IndexById(*original_, &oldById);
-        }
-        std::map<std::string, size_t> base;
-        if (auto it = oldById.find(rec->formId()); it != oldById.end())
-            for (const Node* o : it->second)
-                if (o->sig() == rec->sig())
-                    for (const auto& [rule, n] : Impl::CrashCountsOf(*o)) base[rule] += n;
-        if (auto al = crashAllowed_.find(rec->formId()); al != crashAllowed_.end())
-            for (const auto& [rule, n] : al->second) base[rule] += n;
+        if (Impl::CrashCountsOf(*rec, &issues).empty()) continue;
+        std::map<std::string, size_t> accepted;
+        if (auto al = crashAllowed_.find(rec->formId()); al != crashAllowed_.end()) accepted = al->second;
         std::map<std::string, size_t> seen;
         for (const CrashIssue& i : issues) {
-            if (++seen[i.rule] <= base[i.rule]) continue;
+            if (++seen[i.key] <= (accepted.count(i.key) ? accepted.at(i.key) : size_t{0})) continue;
             char id[16];
             snprintf(id, sizeof(id), "%08X", rec->formId());
             out.push_back(doc_->name() + ":" + std::string(id).substr(2) + " " + SigText(rec->sig()) + ": " + i.what + " (" + i.rule + ")");
@@ -11705,7 +11692,7 @@ std::string Editor::CountRefusal() const {
         std::string list;
         for (size_t i = 0; i < shapes.size() && i < 5; ++i) list += (list.empty() ? "" : "; ") + shapes[i];
         text += std::string(text.empty() ? "" : " ") + "refused: " + std::to_string(shapes.size()) +
-                " record(s) are left in a shape the game breaks on (finish the group, or force the op that made it), nothing was written: " + list +
+                " record(s) are left in a shape the game breaks on (finish the group: force does not pass the save), nothing was written: " + list +
                 (shapes.size() > 5 ? "; ..." : "");
     }
     return text;
