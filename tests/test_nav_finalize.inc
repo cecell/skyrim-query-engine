@@ -3256,6 +3256,44 @@ void TestFinDoorsCrashFindings() {
     }
 }
 
+// A door the op writes from a mod that is not a master of the output: the mod's copy is the record before.
+void TestFinDoorsOverrideSources() {
+    // (1) Mod.esp overrides the master's door D with a patrol that has no topic; Mod.esp is not added as a master
+    for (int session = 0; session < 2; ++session) {
+        Sky sky(L"skqeedit_fincrash4");
+        Mesh c = CMesh(), e = EMesh();
+        Portal(&c, &e);
+        const Bytes d = Rec("REFR", 0, 0x00000A00, DoorBody(0x00000A01, 50000, 50000, 0, false));
+        const Bytes p = Door(0x00000A01, 0x00000A00, 3900, 1200, 5);
+        sky.Master({{0x100, 0, 0, {{0x800, c}}, d, {}}, {0x101, 1, 0, {{0x801, e}}, p, {}}}, {Nvmi({0x800, 0, {0x801}, {}, {}}, c), Nvmi({0x801, 0, {0x800}}, e)});
+        Bytes tes4 = Join({Sub("HEDR", Hedr(1.71f, 0, 0x801)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0)), Sub("INTV", Bytes{1, 0, 0, 0})});
+        const Bytes modDoor = Rec("REFR", 0, 0x00000A00, DoorBody(0x00000A01, 50000, 50000, 0, true));
+        WriteBytes(sky.dir / L"Mod.esp", Join({Rec("TES4", 0, 0, tes4), Wrld({{0x100, 0, 0, {}, modDoor, {}}})}));
+        WriteText(sky.dir / L"plugins.txt", "*Mod.esp\r\n");
+        Bytes in = PluginWith(0, 0x900, Bytes{});
+        Fixture f(in, "Out.esp");
+        f.ed->SetDataFolder(sky.dir.wstring());
+        f.ed->SetLoadOrderPath((sky.dir / L"plugins.txt").wstring());
+        if (session == 1) {  // a bare XCZC made in the session on the override is still refused
+            const std::string from = std::string(R"("from":")") + JsonPath(sky.dir / L"Mod.esp") + R"(")";
+            CHECK(f.ed->Apply(Op((std::string(R"({"op":"copy-as-override",)") + from + R"(,"form":"Skyrim.esm:000A00"})").c_str())).ok);
+            CHECK(f.ed->Apply(Op(R"({"op":"add-sub","form":"Skyrim.esm:000A00","sig":"XCZC","raw":"01000000"})")).ok);
+        }
+        OpResult r = f.ed->Apply(Op(kRunC));
+        if (!r.ok) printf("  finalize with a mod's door (%d): %s %s\n", session, r.code.c_str(), r.message.c_str());
+        if (session == 0) {
+            CHECK(r.ok);
+            CHECK(f.ed->masters() == (std::vector<std::string>{"Skyrim.esm"}));
+            CHECK(XndpOf(f.Out(), 0x00000A00).has);
+            if (!f.ed->CrashProblems().empty()) printf("  refused the mod door's finding: %s\n", f.ed->CrashProblems()[0].c_str());
+            CHECK(f.ed->CrashProblems().empty());
+            CHECK(WarnsAbout(r, "carries findings", "R-REFR-005"));
+        } else {
+            CHECK(!r.ok || !f.ed->CrashProblems().empty());
+        }
+    }
+}
+
 void RunNavFinalizeTests() {
     TestFinPortals();
     TestFinTolerances();
@@ -3273,6 +3311,7 @@ void RunNavFinalizeTests() {
     TestFinParts();
     TestFinMods();
     TestFinDoorsCrashFindings();
+    TestFinDoorsOverrideSources();
     TestFinNaviMasters();
     TestFinRefusals();
     TestFinListed();

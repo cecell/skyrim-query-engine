@@ -635,6 +635,9 @@ struct Editor::Impl {
     std::map<const Node*, const Node*> remapPairs_;
     // The nodes the pairs name stay alive for the op: a node freed between two remaps could give its address to another one.
     std::vector<NodePtr> remapKeep_;
+    // The record a copy-as-override of this op copied each override from, by the FormID the override has: the record the crash
+    // check takes as "before" for an override the op makes (the source's file is kept by the editor for the session).
+    std::map<uint32_t, const Node*> copiedFrom_;
     std::map<const Node*, uint32_t> remapOriginId_;  // the FormID a node a remap made had in the tree before the op
     // The FormID a record had in the tree before the op, by the FormID it holds now, for the records the op gave another one
     // (a remap, upgrade-le's index fix): the record is looked up where it was.
@@ -3245,16 +3248,27 @@ struct Editor::Impl {
                 accAmount = amountsOf(old);
                 accepted = acceptedOf(old);
             } else if ((id >> 24) < SelfIndex()) {
-                MasterHit hit;
-                if (FindInMasters(id, &hit) == 1) {
-                    const Node* mn = hit.d->At(hit.path);
-                    if (mn && mn->sig() == rec->sig()) {
-                        std::vector<CrashIssue> masterIssues;
-                        base = CrashCountsOf(*mn, &masterIssues);
-                        accepted = base;
-                        for (const CrashIssue& mi : masterIssues)
-                            if (mi.amount) accAmount[mi.key] = std::max(accAmount[mi.key], mi.amount);
-                    }
+                // The record the op wrote the override from (the winning copy, from a plugin that need not be a master of the
+                // output), else the master's own.
+                const Node* mn = nullptr;
+                if (auto cf = copiedFrom_.find(id); cf != copiedFrom_.end()) {
+                    mn = cf->second;
+                } else {
+                    MasterHit hit;
+                    if (FindInMasters(id, &hit) == 1) mn = hit.d->At(hit.path);
+                }
+                if (mn && mn->sig() == rec->sig()) {
+                    std::vector<CrashIssue> masterIssues;
+                    base = CrashCountsOf(*mn, &masterIssues);
+                    accepted = base;
+                    for (const CrashIssue& mi : masterIssues)
+                        if (mi.amount) accAmount[mi.key] = std::max(accAmount[mi.key], mi.amount);
+                    std::string named;  // what it carries in: said, as the copy ops say it
+                    for (const CrashIssue& mi : masterIssues)
+                        if (named.find(mi.rule) == std::string::npos) named += (named.empty() ? "" : ", ") + std::string(mi.rule);
+                    if (!named.empty() && opName != "copy-as-override")
+                        Warn(FormKey(id) + " " + SigText(rec->sig()) + ": the " + opName + " carries findings its source record holds (" + named +
+                             "; run check): the game breaks on them");
                 }
             }
             Counts forced;
@@ -8158,8 +8172,13 @@ struct Editor::Impl {
     bool OpCopy(const Value& op) {
         CopySource cs;
         if (!PrepareSource(op, "copy-as-override", &cs)) return false;
-        return CopyOne(*cs.doc, cs.path, cs.masters, cs.localized, StrOr(op, "form", ""), BoolOr(op, "replace", false),
-                       BoolOr(op, "force", false), false);
+        if (!CopyOne(*cs.doc, cs.path, cs.masters, cs.localized, StrOr(op, "form", ""), BoolOr(op, "replace", false),
+                     BoolOr(op, "force", false), false)) {
+            return false;
+        }
+        uint32_t stored = 0;
+        if (ResolveForm(StrOr(op, "form", ""), &stored, true)) copiedFrom_[stored] = cs.doc->At(cs.path);
+        return true;
     }
 
     // --- copy-as-new, duplicate ---------------------------------------------
