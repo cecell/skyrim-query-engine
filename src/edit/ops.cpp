@@ -635,6 +635,14 @@ struct Editor::Impl {
     std::map<const Node*, const Node*> remapPairs_;
     // The nodes the pairs name stay alive for the op: a node freed between two remaps could give its address to another one.
     std::vector<NodePtr> remapKeep_;
+    std::map<const Node*, uint32_t> remapOriginId_;  // the FormID a node a remap made had in the tree before the op
+    // The FormID a record had in the tree before the op, by the FormID it holds now, for the records the op gave another one
+    // (a remap, upgrade-le's index fix): the record is looked up where it was.
+    std::map<uint32_t, uint32_t> idOrigin_;
+    uint32_t OriginOf(uint32_t id) const {
+        auto it = idOrigin_.find(id);
+        return it == idOrigin_.end() ? id : it->second;
+    }
 
     bool Fail(const char* code, std::string message) {
         res.ok = false;
@@ -3100,7 +3108,10 @@ struct Editor::Impl {
                 bool pre = false;
                 if (auto it = oldById.find(source->formId()); it != oldById.end())
                     for (const Node* o : it->second) pre = pre || o == source;
-                if (!pre) source = oldNodeOf(source->formId(), source->sig());
+                if (!pre) {
+                    auto oid = remapOriginId_.find(rec);
+                    source = oldNodeOf(oid != remapOriginId_.end() ? oid->second : OriginOf(source->formId()), source->sig());
+                }
                 if (source && source->formId() != id) removeIds.insert(source->formId());
             } else if (idsOnly) {
                 if (auto cp = counterpart.find(rec); cp != counterpart.end()) {
@@ -3126,6 +3137,9 @@ struct Editor::Impl {
                 if (source)
                     for (const auto& [key, amount] : amountsOf(source))
                         if (carried.count(key)) carried[amtKey + key] = amount;
+                if (copiesOut && !remapped)  // a copy brought its findings in whole, counted ones at the amount they hold
+                    for (const CrashIssue& i : issues)
+                        if (i.amount && carried.count(i.key)) carried[amtKey + i.key] = std::max(carried[amtKey + i.key], i.amount);
                 assign[id] = carried;
                 if (!idsOnly && !remapped && !carried.empty()) {
                     std::string named;
@@ -3136,11 +3150,30 @@ struct Editor::Impl {
                 }
                 continue;
             }
-            const Node* old = oldNodeOf(id, rec->sig());
-            std::vector<CrashIssue> baseIssues;
-            const Counts base = old ? CrashCountsOf(*old, &baseIssues) : Counts();
-            std::map<std::string, size_t> accAmount = amountsOf(old);  // the most a counted finding was accepted at
-            const Counts accepted = old ? acceptedOf(old) : Counts();
+            // The record as it was before the op (by the FormID it had then). An override the op makes of a master's record is the
+            // master's record to begin with: what that holds is the input's.
+            const uint32_t origin = OriginOf(id);
+            const Node* old = oldNodeOf(origin, rec->sig());
+            if (old && origin != id) removeIds.insert(origin);
+            Counts base, accepted;
+            std::map<std::string, size_t> accAmount;  // the most a counted finding was accepted at
+            if (old) {
+                base = CrashCountsOf(*old);
+                accAmount = amountsOf(old);
+                accepted = acceptedOf(old);
+            } else if ((id >> 24) < SelfIndex()) {
+                MasterHit hit;
+                if (FindInMasters(id, &hit) == 1) {
+                    const Node* mn = hit.d->At(hit.path);
+                    if (mn && mn->sig() == rec->sig()) {
+                        std::vector<CrashIssue> masterIssues;
+                        base = CrashCountsOf(*mn, &masterIssues);
+                        accepted = base;
+                        for (const CrashIssue& mi : masterIssues)
+                            if (mi.amount) accAmount[mi.key] = std::max(accAmount[mi.key], mi.amount);
+                    }
+                }
+            }
             Counts forced;
             std::map<std::string, size_t> seen;
             for (const CrashIssue& i : issues) {
@@ -6690,11 +6723,31 @@ struct Editor::Impl {
                 stats->possible.push_back(std::move(line));
             }
         }
+        // The FormID each node had before the op, read before the moves below are written (a record an earlier remap of this op made
+        // goes on with its origin).
+        for (size_t i = 0; i < records.size(); ++i)
+            if (results[i]) {
+                auto was = remapOriginId_.find(records[i]);
+                remapOriginId_[results[i].get()] = was != remapOriginId_.end() ? was->second : OriginOf(records[i]->formId());
+            }
+        if (nameIf) {  // (a real remap, not a probe whose result is thrown away)
+            // Who is who after the remap: read from the origins before it, written at once (a swap of two FormIDs).
+            std::map<uint32_t, uint32_t> moved;
+            std::set<uint32_t> left;
+            for (size_t i = 0; i < records.size(); ++i)
+                if (results[i] && results[i]->formId() != records[i]->formId()) {
+                    moved[results[i]->formId()] = OriginOf(records[i]->formId());
+                    left.insert(records[i]->formId());
+                }
+            for (uint32_t id : left) idOrigin_.erase(id);
+            for (const auto& [now, was] : moved) idOrigin_[now] = was;
+        }
         std::unordered_map<const Node*, NodePtr> replaced;
         for (size_t i = 0; i < records.size(); ++i)
             if (results[i]) {
                 replaced[records[i]] = results[i];
                 remapKeep_.push_back(results[i]);
+
                 auto from = remapPairs_.find(records[i]);  // remapped before in this op: the first one it was
                 remapPairs_[results[i].get()] = from == remapPairs_.end() ? records[i] : from->second;
             }
@@ -10557,6 +10610,7 @@ struct Editor::Impl {
         LeUpgradeResult r;
         std::string err;
         if (!UpgradeLe(doc, cat, e.data_->order, o, &r, &err)) return Fail(r.errorCode.empty() ? "upgrade_refused" : r.errorCode.c_str(), err);
+        for (const auto& [now, was] : r.idMoves) idOrigin_[now] = was;  // the index fix gave these records other FormIDs
         e.LoadHeaderFacts();
         // Masters of masters, placed by the load order rules as the Creation Kit inserts them.
         for (const auto& m : r.addMasters) {

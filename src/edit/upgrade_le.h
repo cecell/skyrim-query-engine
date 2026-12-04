@@ -58,6 +58,8 @@ struct LeUpgradeResult {
     // Masters of masters to insert (the caller places them by the load order rules).
     std::vector<std::string> addMasters;
     bool mastersLoaded = false;
+    // The records the index fix gave another FormID: the new FormID -> the one they had.
+    std::map<uint32_t, uint32_t> idMoves;
     // Why it was refused, as a code: not_le (HEDR is not 0.94, or no record is below form 44), duplicate_form (the
     // index fix would give two records one FormID). Empty for other failures.
     std::string errorCode;

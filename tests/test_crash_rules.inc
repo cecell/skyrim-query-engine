@@ -1275,18 +1275,105 @@ void TestAmountsAccepted() {
     }
 }
 
-// What a restore vouched for ends with an Undo or a Redo.
+// What a restore vouched for ends with an Undo (the REVIEW-6 repro): a hand-written restore makes a half-built group, a restore
+// whose result matches its plan puts the clean record back, and Undo gives the half-built group back: the vouch did not come
+// with it, so it is judged. (Without the clear in Undo this leaves no problem.)
 void TestUndoEndsVouch() {
     Bytes bare = PlacedPlugin(Join({Sub("NAME", U32Bytes(0x20)), Sub("DATA", Bytes(24, 0))}));
+    Bytes clean = Rec("REFR", 0, 0x01000802, Join({Sub("NAME", U32Bytes(0x20)), Sub("DATA", Bytes(24, 0))}));
     Bytes broken = Rec("REFR", 0, 0x01000802, Join({Sub("NAME", U32Bytes(0x20)), Sub("XPRD", Bytes(12, 0)), Sub("XPPA", Bytes{}), Sub("DATA", Bytes(24, 0))}));
     Fixture f(bare);
-    const std::string sha = JournalSha256(bare.data(), bare.size());
-    CHECK(Run(f, std::string(R"({"op":"restore","result_sha256":")") + sha + R"(","actions":[]})").ok);
     const std::string hand = std::string(R"({"op":"restore","actions":[{"do":"replace-record","id":"01000802","hex":")") + Hex(broken) + "\"}]}";
-    Run(f, hand);
-    f.ed->Undo();
-    f.ed->Redo();
-    CHECK(!f.ed->CrashProblems().empty());  // the redone broken state is judged: the vouch did not survive
+    CHECK(Run(f, hand).ok);
+    CHECK(f.ed->CrashProblems().size() == 1);
+    const std::string sha = JournalSha256(bare.data(), bare.size());
+    const std::string back = std::string(R"({"op":"restore","result_sha256":")") + sha + R"(","actions":[{"do":"replace-record","id":"01000802","hex":")" + Hex(clean) + "\"}]}";
+    OpResult r = Run(f, back);
+    if (!r.ok) printf("  vouched restore: %s %s\n", r.code.c_str(), r.message.c_str());
+    CHECK(r.ok);
+    CHECK(f.ed->CrashProblems().empty());  // the plan's own result is judged as a whole
+    CHECK(f.ed->Undo());
+    CHECK(f.ed->CrashProblems().size() == 1);  // the half-built group is back, and judged
+}
+
+// A copy brings a weather's six DALC in with it: the findings and their amount are its own to carry.
+void TestCopyOfCountedFinding() {
+    auto temp = TestTemp() / L"skqeedit_crash_copy_dalc";
+    std::filesystem::create_directories(temp / L"data");
+    Bytes dalc(32, 0);
+    Bytes wthr = Sub("EDID", Str("W"));
+    for (int i = 0; i < 6; ++i) wthr = Join({wthr, Sub("DALC", dalc)});
+    auto edid = [](const char* s) { return Join({Sub("EDID", Str(s))}); };
+    WriteBytes(temp / L"data" / L"Skyrim.esm", PluginWith({}, {{"KYWD", 0x800, edid("S")}}, 0x801));
+    WriteBytes(temp / L"data" / L"Base.esm", PluginWith({}, {{"WTHR", 0x800, wthr}}, 0x801));
+    const std::string from = JsonPath(temp / L"data" / L"Base.esm");
+    for (const char* copy : {"copy-as-new", "copy-as-override"}) {
+        Fixture f(OneRecord("KYWD", edid("K")));
+        f.ed->SetDataFolder((temp / L"data").wstring());
+        OpResult r = Run(f, std::string("{\"op\":\"") + copy + R"(","from":")" + from + R"(","form":"Base.esm:000800"})");
+        if (!r.ok) printf("  %s of a six-DALC weather: %s %s\n", copy, r.code.c_str(), r.message.c_str());
+        CHECK(r.ok);
+        if (!f.ed->CrashProblems().empty()) printf("  %s: %s\n", copy, f.ed->CrashProblems()[0].c_str());
+        CHECK(f.ed->CrashProblems().empty());
+        CHECK(!f.ed->CountRefusal().empty() == false);
+    }
+}
+
+// An LE plugin written with its own FormIDs past its master count, and with a finding: upgrade-le's index fix gives the records
+// other FormIDs, then adds the masters of its master. The finding is the input's; a group made in the session is not.
+void TestUpgradeLeIndexFix() {
+    namespace fs = std::filesystem;
+    fs::path dir = TestTemp() / ("skqeedit_crash_le2_" + std::to_string(GetCurrentProcessId()));
+    fs::create_directories(dir);
+    auto masterFile = [](const std::vector<std::string>& masters) {
+        Bytes tes4 = Sub("HEDR", Hedr(1.71f, 1, 0x800));
+        for (const auto& m : masters) tes4 = Join({tes4, Sub("MAST", Str(m.c_str())), Sub("DATA", Bytes(8, 0))});
+        return Join({Rec("TES4", 1, 0, tes4), Bytes{}});
+    };
+    WriteFile(dir / "Skyrim.esm", masterFile({}));
+    WriteFile(dir / "Update.esm", masterFile({"Skyrim.esm"}));
+    WriteFile(dir / "Dawnguard.esm", masterFile({"Skyrim.esm", "Update.esm"}));
+    Bytes broken = Join({Sub("NAME", U32Bytes(0x00000007)), Sub("XPRD", Bytes(12, 0)), Sub("XPPA", Bytes{}), Sub("DATA", Bytes(24, 0))});
+    Bytes clean = Join({Sub("NAME", U32Bytes(0x00000007)), Sub("DATA", Bytes(24, 0))});
+    // The own index: 01 (one master: the ordinary case, the two masters of the master are added before it) or 02 (past the list)
+    auto le = [&](const Bytes& ref, uint32_t index) {
+        Bytes cell = Join({Sub("EDID", Str("C")), Sub("DATA", Bytes{1, 0})});
+        const uint32_t cellId = index << 24 | 0x801;
+        Bytes kids = Group(cellId, 6, Group(cellId, 9, Rec("REFR", 0, index << 24 | 0x802, ref, 43)));
+        Bytes groups = Group(Label("CELL"), 0, Group(1, 2, Group(0, 3, Join({Rec("CELL", 0, cellId, cell, 43), kids}))));
+        return LePlugin({"Dawnguard.esm"}, groups);
+    };
+    for (uint32_t index : {1u, 2u}) {
+        // The input's finding: the upgrade goes through. (With the index 01 it adds two masters: the run that showed the
+        // freed-node read of the crash check under AddressSanitizer; here it shows in the result, a finding carried.)
+        {
+            Fixture f(le(broken, index));
+            f.ed->SetDataFolder(dir.wstring());
+            OpResult r = Run(f, R"({"op":"upgrade-le"})");
+            if (!r.ok) printf("  upgrade-le (index %u): %s %s\n", index, r.code.c_str(), r.message.c_str());
+            CHECK(r.ok);
+            CHECK(f.ed->masters().size() == 3);
+            if (!f.ed->CrashProblems().empty()) printf("  upgrade-le (index %u) refused the input's finding: %s\n", index, f.ed->CrashProblems()[0].c_str());
+            CHECK(f.ed->CrashProblems().empty());
+            CHECK(f.ed->CountRefusal().empty());
+        }
+        {  // without the data folder too
+            Fixture f(le(broken, index));
+            OpResult r = Run(f, R"({"op":"upgrade-le"})");
+            CHECK(r.ok);
+            CHECK(f.ed->CrashProblems().empty());
+        }
+        {  // a group made in the session on a clean record is still refused
+            Fixture f(le(clean, index));
+            f.ed->SetDataFolder(dir.wstring());
+            OpResult a = Run(f, Op1("add-sub", "Test.esp:000802", R"("sig":"XPRD","raw":"000000000000000000000000")"));
+            OpResult b = Run(f, Op1("add-sub", "Test.esp:000802", R"("sig":"XPPA","raw":"")"));
+            OpResult r = Run(f, R"({"op":"upgrade-le"})");
+            CHECK(!a.ok || !b.ok || !r.ok || !f.ed->CrashProblems().empty());
+        }
+    }
+    std::error_code ec;
+    fs::remove_all(dir, ec);
 }
 
 }  // namespace crash_tests
@@ -1332,5 +1419,7 @@ void RunCrashRuleTests() {
     crash_tests::TestUpgradeLeKeepsInputFinding();
     crash_tests::TestAmountsAccepted();
     crash_tests::TestUndoEndsVouch();
+    crash_tests::TestCopyOfCountedFinding();
+    crash_tests::TestUpgradeLeIndexFix();
     crash_tests::TestBethesdaPluginsHoldNone();
 }

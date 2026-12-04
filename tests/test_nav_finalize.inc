@@ -3166,6 +3166,96 @@ void TestFinSplitOnce() {
     CHECK(!pe.found || (pe.v.size() == 6 && pe.t.size() == 2));
 }
 
+// ---- crash rules: the doors finalize-navmesh writes (XNDP) --------------------------------------------------------------------
+
+// A door body with the patrol data of a finding (XPRD and XPPA, no topic) when `finding` is set.
+Bytes DoorBody(uint32_t partner, float px, float py, float pz, bool finding) {
+    Bytes x;
+    U32(&x, partner);
+    F32(&x, px), F32(&x, py), F32(&x, pz);
+    for (int i = 0; i < 3; ++i) F32(&x, 0.0f);
+    x.push_back(0), x.push_back(0), x.push_back(0), x.push_back(0);
+    Bytes body = Join({Sub("NAME", Bytes{0x00, 0x09, 0x00, 0x00}), Sub("XTEL", x)});
+    if (finding) body = Join({body, Sub("XPRD", Bytes(12, 0)), Sub("XPPA", Bytes{})});
+    return Join({body, Sub("DATA", Bytes(24, 0))});
+}
+
+// The door finalize writes an XNDP into holds a finding of the input (R-REFR-005): it is the input's, not the op's. A half-built
+// group made on the door in the session is still refused.
+void TestFinDoorsCrashFindings() {
+    // (b) a master's door with a finding, no master added: the override is new to the plugin, its finding is the master's
+    {
+        Sky sky(L"skqeedit_fincrash1");
+        Mesh c = CMesh(), e = EMesh();
+        Portal(&c, &e);
+        const Bytes d = Rec("REFR", 0, 0x00000A00, DoorBody(0x00000A01, 50000, 50000, 0, true));
+        const Bytes p = Door(0x00000A01, 0x00000A00, 3900, 1200, 5);
+        sky.Master({{0x100, 0, 0, {{0x800, c}}, d, {}}, {0x101, 1, 0, {{0x801, e}}, p, {}}}, {Nvmi({0x800, 0, {0x801}, {}, {}}, c), Nvmi({0x801, 0, {0x800}}, e)});
+        Run run(sky, kRunC);
+        CHECK(run.r.ok);
+        if (!run.r.ok) printf("  %s: %s\n", run.r.code.c_str(), run.r.message.c_str());
+        CHECK(XndpOf(run.Out(), 0x00000A00).has);
+        if (!run.f->ed->CrashProblems().empty()) printf("  finalize refused the master door's finding: %s\n", run.f->ed->CrashProblems()[0].c_str());
+        CHECK(run.f->ed->CrashProblems().empty());
+    }
+    // ... and a group made on a clean master door in the session is still refused
+    {
+        Sky sky(L"skqeedit_fincrash2");
+        Mesh c = CMesh(), e = EMesh();
+        Portal(&c, &e);
+        const Bytes d = Rec("REFR", 0, 0x00000A00, DoorBody(0x00000A01, 50000, 50000, 0, false));
+        const Bytes p = Door(0x00000A01, 0x00000A00, 3900, 1200, 5);
+        sky.Master({{0x100, 0, 0, {{0x800, c}}, d, {}}, {0x101, 1, 0, {{0x801, e}}, p, {}}}, {Nvmi({0x800, 0, {0x801}, {}, {}}, c), Nvmi({0x801, 0, {0x800}}, e)});
+        Bytes in = PluginWith(0, 0x900, Bytes{}, {"Skyrim.esm"});
+        Fixture f(in, "Out.esp");
+        f.ed->SetDataFolder(sky.dir.wstring());
+        const std::string from = std::string(R"("from":")") + JsonPath(sky.dir / L"Skyrim.esm") + R"(")";
+        OpResult co = f.ed->Apply(Op((std::string(R"({"op":"copy-as-override",)") + from + R"(,"form":"Skyrim.esm:000A00"})").c_str()));
+        if (!co.ok) printf("  copy-as-override of the door: %s %s\n", co.code.c_str(), co.message.c_str());
+        CHECK(co.ok);
+        CHECK(f.ed->Apply(Op(R"({"op":"add-sub","form":"Skyrim.esm:000A00","sig":"XPRD","raw":"000000000000000000000000"})")).ok);
+        CHECK(f.ed->Apply(Op(R"({"op":"add-sub","form":"Skyrim.esm:000A00","sig":"XPPA","raw":""})")).ok);
+        OpResult r = f.ed->Apply(Op(kRunC));
+        CHECK(!r.ok || !f.ed->CrashProblems().empty());
+    }
+    // (a) the plugin's own door with a finding, a master added by the op (Mod.esp holds the cell's navmesh)
+    for (int session = 0; session < 2; ++session) {
+        Sky sky(L"skqeedit_fincrash3");
+        Mesh c = CMesh(), e = EMesh();
+        sky.Master({{0x100, 0, 0, {}, {}, {}}, {0x101, 1, 0, {{0x801, e}}, {}, {}}}, {Nvmi({0x801}, e)});
+        Bytes cell = Join({Sub("EDID", Str("Cell")), Sub("DATA", Bytes{0, 0}), Sub("XCLC", Xclc(0, 0))});
+        Bytes tes4 = Join({Sub("HEDR", Hedr(1.71f, 0, 0x801)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0)), Sub("INTV", Bytes{1, 0, 0, 0})});
+        Bytes modGroups = Group(Label("WRLD"), 0, Join({Rec("WRLD", 0, 0x0000003C, Sub("EDID", Str("Tamriel"))), Group(0x0000003C, 1, Group(0, 4, Group(0, 5, Join({Rec("CELL", 0, 0x00000100, cell), Group(0x00000100, 6, Group(0x00000100, 9, Navm(0x01000800, c)))}))))}));
+        WriteBytes(sky.dir / L"Mod.esp", Join({Rec("TES4", 0, 0, tes4), modGroups}));
+        WriteText(sky.dir / L"plugins.txt", "*Mod.esp\r\n");
+        // Out.esp: its own interior cell with the door (000802) and its partner (000803); the partner's XTEL marks a spot of the cell
+        const bool finding = session == 0;
+        Bytes door = Rec("REFR", 0, 0x01000802, DoorBody(0x01000803, 50000, 50000, 0, finding));
+        Bytes partner = Rec("REFR", 0, 0x01000803, DoorBody(0x01000802, 3900, 1200, 5, false));
+        // (its doors sit in the cell of the master's world that Mod.esp's navmesh is in: an override of it, holding the new references)
+        Bytes otes4 = Join({Sub("HEDR", Hedr(1.71f, 10, 0x804)), Sub("CNAM", Str("me")), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0))});
+        Bytes in = Join({Rec("TES4", 0, 0, otes4), Wrld({{0x100, 0, 0, {}, Join({door, partner}), {}}})});
+        Fixture f(in, "Out.esp");
+        f.ed->SetDataFolder(sky.dir.wstring());
+        f.ed->SetLoadOrderPath((sky.dir / L"plugins.txt").wstring());
+        if (!finding) {  // a group made in the session on the clean door
+            CHECK(f.ed->Apply(Op(R"({"op":"add-sub","form":"Out.esp:000802","sig":"XPRD","raw":"000000000000000000000000"})")).ok);
+            CHECK(f.ed->Apply(Op(R"({"op":"add-sub","form":"Out.esp:000802","sig":"XPPA","raw":""})")).ok);
+        }
+        OpResult r = f.ed->Apply(Op(kRunC));
+        if (!r.ok) printf("  finalize with an own door (%s): %s %s\n", finding ? "input finding" : "session group", r.code.c_str(), r.message.c_str());
+        if (finding) {
+            CHECK(r.ok);
+            CHECK(f.ed->masters() == (std::vector<std::string>{"Skyrim.esm", "Mod.esp"}));
+            CHECK(XndpOf(f.Out(), 0x02000802).has);  // the door was written: it is the case
+            if (!f.ed->CrashProblems().empty()) printf("  finalize refused the own door's finding: %s\n", f.ed->CrashProblems()[0].c_str());
+            CHECK(f.ed->CrashProblems().empty());
+        } else {
+            CHECK(!r.ok || !f.ed->CrashProblems().empty());
+        }
+    }
+}
+
 void RunNavFinalizeTests() {
     TestFinPortals();
     TestFinTolerances();
@@ -3182,6 +3272,7 @@ void RunNavFinalizeTests() {
     TestFinInfoStale();
     TestFinParts();
     TestFinMods();
+    TestFinDoorsCrashFindings();
     TestFinNaviMasters();
     TestFinRefusals();
     TestFinListed();

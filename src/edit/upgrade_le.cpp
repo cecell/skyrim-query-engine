@@ -903,6 +903,7 @@ struct Upgrader {
         c->spanSize = 0;
         if (id != oldId) {
             SetU32(c.get(), 12, id);
+            res.idMoves[id] = oldId;
             Did("formid_index_past_masters", form + " record");
         }
         Body b;
