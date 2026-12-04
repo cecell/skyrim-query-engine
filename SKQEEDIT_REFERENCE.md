@@ -1,6 +1,6 @@
 # skqeedit reference (compact)
 
-A short reference for scripts and assistants. The README's `skqeedit` section is the long version for people.
+A short reference for scripts and assistants. The long version for people is on the wiki: https://github.com/cecell/skyrim-query-engine/wiki/skqeedit-Overview
 This page has no per-field lists on purpose: **ask the tool** (`skqeedit describe`, below) what a field is,
 holds and takes.
 

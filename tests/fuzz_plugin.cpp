@@ -1,7 +1,7 @@
 // libFuzzer target: every input is tried as a plugin (index + decode every
 // field of every record, and the validation rules on every record), a rule
 // expression, a strings file, and a zlib stream. Built only with
-// -DSKQE_FUZZ=ON (MSVC /fsanitize=fuzzer,address); see README.
+// -DSKQE_FUZZ=ON (MSVC /fsanitize=fuzzer,address); see the wiki page Building-from-Source (Fuzzing).
 //
 //   skqe_fuzz corpus_dir [-max_total_time=600]
 // patterns.json, validation_rules.csv, field_order.csv and persistence_reasons.csv are read from next to the exe.
