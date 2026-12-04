@@ -7820,6 +7820,7 @@ void TestRegenerateLocations() {
 #include "test_journal.inc"
 #include "test_journal3.inc"
 #include "test_journal2.inc"
+#include "test_count_width.inc"
 
 }  // namespace
 
@@ -8177,6 +8178,7 @@ int wmain(int argc, wchar_t** argv) {
     RunCountTests();
     RunCrashRuleTests();
     RunJournalTests();
+    RunCountWidthTests();
     RemoveTestTemp();
     printf("%d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;
