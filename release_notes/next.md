@@ -12,4 +12,6 @@ Draft for the next release (version number not set yet).
 - **Over-long lists, later fixes:** an over-long MGEF ESCE list with a true count can be shortened after a FormID change or as a copy; a forced count passes the save only when the record held it before the op (not after a FormID swap or `copy-as-override --replace`); `apply` keeps the last warning of a record and none when it ends at or under the limit; `plugin_warnings` is described in SKQEEDIT_REFERENCE.md.
 
 - **ECZN max level:** a `set` (or any op) that writes a max level on an ECZN below form version 39, where the game reads it as 0, raises that record to form version 44 (warning, ripple, journaled); nothing else changes.
+
+- **ECZN max level:** a `set` (or any op) that writes a max level on an ECZN below form version 39, where the game reads it as 0, raises that record to form version 44, or 43 in an older-format (HEDR 0.94) plugin (warning, ripple, journaled); nothing else changes.
 - **finalize-navmesh and crash findings:** a door the op writes from a mod that is not a master of the output, and a door of an added master that has the object ID of one of the plugin's own records, are no longer refused for the mod's own finding; the op says it carries the finding.

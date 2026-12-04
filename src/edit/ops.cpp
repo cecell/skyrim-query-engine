@@ -3069,8 +3069,8 @@ struct Editor::Impl {
 
     // An encounter zone's max level (the last byte of DATA's optional tail) is zero for the game and the Creation Kit on a
     // record below form version 39: they read it as 0 whatever it holds. An op that leaves a record of that age with a max level
-    // it did not have before raises the record's form version to 44, what the Creation Kit writes every record at, so the
-    // value is read as written. Only that: the other header fields, the body and every other record keep what they have; a
+    // it did not have before raises the record's form version to 44, what the Creation Kit writes every record at (43 in an older
+    // format, HEDR 0.94, whose records upgrade-le brings to 44 later), so the value is read as written. Only that: the other header fields, the body and every other record keep what they have; a
     // max level of 0, or an op that did not change it, changes nothing. (Told in a warning and as a ripple of the op.)
     bool RaiseEcznVersions(const NodePtr& before) {
         if (!before || before.get() == &doc.root()) return true;
@@ -3098,6 +3098,7 @@ struct Editor::Impl {
                 }
             return 0;
         };
+        const uint8_t target = IsLeFormat() ? 43 : 44;
         for (const Node* rec : candidates) {
             if (wasSet.count(rec)) continue;
             bool hasNow = false;
@@ -3123,11 +3124,11 @@ struct Editor::Impl {
                 c->span = nullptr;
                 c->spanSize = 0;
                 const uint16_t was16 = rec->formVersion();
-                c->header[20] = 44;
+                c->header[20] = target;
                 c->header[21] = 0;
                 PutRecord(p, c);
-                Warn(FormKey(id) + " ECZN: raised from form version " + std::to_string(was16) + " to 44, because the game ignores a max level below form version 39");
-                Rippled(FormKey(id), "record.form_version", "ECZN max level set on a record of form version " + std::to_string(was16) + ": raised to 44 (the game ignores max level below 39)");
+                Warn(FormKey(id) + " ECZN: raised from form version " + std::to_string(was16) + " to " + std::to_string(target) + ", because the game ignores a max level below form version 39");
+                Rippled(FormKey(id), "record.form_version", "ECZN max level set on a record of form version " + std::to_string(was16) + ": raised to " + std::to_string(target) + " (the game ignores max level below 39)");
                 break;
             }
         }

@@ -102,6 +102,49 @@ void TestEcznRaise() {
     }
 }
 
+// An older-format (HEDR 0.94) plugin: the raise goes to 43, which the game reads, and upgrade-le later brings to 44 like any
+// record of 40 or above; a Special Edition plugin still goes to 44.
+void TestEcznRaiseLe() {
+    namespace fs = std::filesystem;
+    fs::path dir = TestTemp() / ("skqeedit_eczn_le_" + std::to_string(GetCurrentProcessId()));
+    fs::create_directories(dir);
+    WriteFile(dir / "Skyrim.esm", Join({Rec("TES4", 1, 0, Sub("HEDR", Hedr(1.71f, 1, 0x800))), Bytes{}}));
+    std::string op = R"({"op":"upgrade-le","data":")";
+    for (char ch : dir.string()) op += ch == '\\' ? std::string("\\\\") : std::string(1, ch);
+    op += R"("})";
+    auto le = [](uint16_t version) {
+        Bytes data = Join({U32Bytes(0), U32Bytes(0), Bytes{0, 1, 0, 0}});
+        return LePlugin({"Skyrim.esm"}, Group(Label("ECZN"), 0, Rec("ECZN", 0, 0x01000800, Join({Sub("EDID", Str("Z")), Sub("DATA", data)}), version)));
+    };
+    for (uint16_t old : {31, 38}) {
+        Fixture f(le(old));
+        OpResult r = f.ed->Apply(Op((std::string(R"({"op":"set","form":")") + kF + R"(","field":"DATA[2].max_level","value":9})").c_str()));
+        if (!r.ok) printf("  set max_level (LE): %s %s\n", r.code.c_str(), r.message.c_str());
+        CHECK(r.ok);
+        CHECK(VersionOf(f.Out(), 0x01000800) == 43);
+        CHECK(HasWarning(r, ("raised from form version " + std::to_string(old) + " to 43").c_str()));
+        CHECK(!HasWarning(r, "to 44"));
+        bool ripple = false;
+        for (const auto& rp : r.ripples) ripple = ripple || (rp.form == kF && rp.field == "record.form_version" && rp.why.find("raised to 43") != std::string::npos);
+        CHECK(ripple);
+        f.ed->SetDataFolder(dir.wstring());
+        OpResult u = f.ed->Apply(Op(op.c_str()));
+        if (!u.ok) printf("  upgrade-le after the raise: %s %s\n", u.code.c_str(), u.message.c_str());
+        CHECK(u.ok);
+        CHECK(VersionOf(f.Out(), 0x01000800) == 44);  // upgrade-le's rule: a record of 40 or above is written at 44
+        CHECK(BytesOf(f.Out(), 0x01000800, "DATA").size() == 12 && BytesOf(f.Out(), 0x01000800, "DATA")[11] == 9);
+    }
+    {   // the Special Edition case is still 44
+        Fixture f(EcznPlugin(38, 0));
+        OpResult r = f.ed->Apply(Op((std::string(R"({"op":"set","form":")") + kF + R"(","field":"DATA[2].max_level","value":9})").c_str()));
+        CHECK(r.ok);
+        CHECK(VersionOf(f.Out(), 0x01000800) == 44);
+        CHECK(HasWarning(r, "raised from form version 38 to 44"));
+    }
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+}
+
 // A record a copy writes is the source's: it is not raised, whatever FormID it lands on.
 void TestEcznCopyNotRaised() {
     auto temp = TestTemp() / L"skqeedit_eczn_copy";
@@ -163,6 +206,7 @@ void TestEcznCheckRule() {
 
 void RunEcznTests() {
     eczn_tests::TestEcznRaise();
+    eczn_tests::TestEcznRaiseLe();
     eczn_tests::TestEcznCopyNotRaised();
     eczn_tests::TestEcznCheckRule();
 }
