@@ -111,8 +111,12 @@ struct CountMismatch {
     std::string setPath;      // the `set` field path that writes the list's length ("COCT", "COCT[1]", "DEST.count"); empty: no automatic fix
     uint64_t actual = 0;      // the list's real length (the value setPath writes)
     uint64_t limit = 0;       // the largest value the count's field holds; 0: not known
+    std::string noFix;                // what check says where no automatic fix exists (empty: the usual wording)
     bool decode = false;      // the subrecord does not read to its end under its own counts (too short, bytes left): a decode finding, not a count against a list
 };
+
+// A count of a list longer than the count can say (the key says "over": it does not change as the list does).
+inline bool IsOverKey(const CountMismatch& m) { return m.key.size() > 5 && m.key.compare(m.key.size() - 5, 5, "|over") == 0; }
 
 // Every structural count of a record (classes A, B and C) that disagrees with its list.
 std::vector<CountMismatch> CountMismatches(const std::string& rt, uint16_t formVersion, bool localized, const std::vector<SubView>& subs,

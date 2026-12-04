@@ -2973,7 +2973,7 @@ struct Editor::Impl {
             std::vector<CountMismatch> old = BaselineOf(e.localized_, cat, oldById, *rec, e.countsInherited_);
             std::vector<CountMismatch> fresh = NewCountMismatches(m, &old);
             // A list longer than its count can say is R-SHARED-002's (refused as count_overflow when it grew, carried when not).
-            fresh.erase(std::remove_if(fresh.begin(), fresh.end(), [](const CountMismatch& x) { return x.key.size() > 5 && x.key.compare(x.key.size() - 5, 5, "|over") == 0; }), fresh.end());
+            fresh.erase(std::remove_if(fresh.begin(), fresh.end(), [](const CountMismatch& x) { return IsOverKey(x); }), fresh.end());
             if (fresh.empty()) continue;
             if (force) {
                 for (const CountMismatch& x : fresh) e.countsForced_[id].insert(x.key);

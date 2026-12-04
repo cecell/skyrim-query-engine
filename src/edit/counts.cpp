@@ -295,21 +295,31 @@ void DerivedCounts(const std::string& rt, uint16_t formVersion, bool localized, 
     // DEST: its stage count, one DSTD per stage.
     if (size_t d = First(subs, "DEST"); d != SIZE_MAX && Occurrences(subs, "DEST") == 1 && subs[d].size >= 5) {
         const uint64_t v = subs[d].data[4], n = Occurrences(subs, "DSTD");
-        if (v != n) Add(out, "DEST.count", Num(v), Num(n), "DEST.count is " + Num(v) + ", the record holds " + Num(n) + " DSTD", false, "DEST.count", n, 0xFF);
+        if (v != n) {
+            CountMismatch& m = Add(out, "DEST.count", Num(v), Num(n), "DEST.count is " + Num(v) + ", the record holds " + Num(n) + " DSTD", false, "DEST.count", n, 0xFF);
+            if (n > 0xFF) m.key = "DEST.count|" + Num(v) + "|over";
+        }
     }
     // A list without its holder: the game reads the list through the holder's count.
-    if (First(subs, "DEST") == SIZE_MAX && Occurrences(subs, "DSTD"))
-        Add(out, "DEST.count", "none", Num(Occurrences(subs, "DSTD")), "DEST is missing, the record holds " + Num(Occurrences(subs, "DSTD")) + " DSTD", false);
-    if (First(subs, "XRMR") == SIZE_MAX && Occurrences(subs, "XLRM"))
-        Add(out, "XRMR.linked_rooms_count", "none", Num(Occurrences(subs, "XLRM")), "XRMR is missing, the record holds " + Num(Occurrences(subs, "XLRM")) + " XLRM", false);
+    if (First(subs, "DEST") == SIZE_MAX && Occurrences(subs, "DSTD")) {
+        CountMismatch& m = Add(out, "DEST.count", "none", Num(Occurrences(subs, "DSTD")), "DEST is missing, the record holds " + Num(Occurrences(subs, "DSTD")) + " DSTD", false);
+        if (Occurrences(subs, "DSTD") > 0xFF) m.key = "DEST.count|none|over";
+    }
+    if (First(subs, "XRMR") == SIZE_MAX && Occurrences(subs, "XLRM")) {
+        CountMismatch& m = Add(out, "XRMR.linked_rooms_count", "none", Num(Occurrences(subs, "XLRM")), "XRMR is missing, the record holds " + Num(Occurrences(subs, "XLRM")) + " XLRM", false);
+        if (Occurrences(subs, "XLRM") > 0x3FFF) m.key = "XRMR.linked_rooms_count|none|over";
+    }
     // The velocity count is XWCN, or XWCS in the older cells and references (Skyrim.esm's cells at form version 34).
     if (First(subs, "XWCN") == SIZE_MAX && First(subs, "XWCS") == SIZE_MAX && First(subs, "XWCU") != SIZE_MAX)
         Add(out, "XWCN", "none", "list", "XWCN is missing, XWCU holds velocities", false);
     // XRMR: the rooms linked, one XLRM each (bits 0-13 of its first 16 bits).
     if (size_t r = First(subs, "XRMR"); r != SIZE_MAX && Occurrences(subs, "XRMR") == 1 && subs[r].size >= 2) {
         const uint64_t v = LE(subs[r].data, 2) & 0x3FFF, n = Occurrences(subs, "XLRM");
-        if (v != n) Add(out, "XRMR.linked_rooms_count", Num(v), Num(n), "XRMR.linked_rooms_count is " + Num(v) + ", the record holds " + Num(n) + " XLRM", false,
-                                              cat.Find(rt, "XRMR") ? "XRMR.linked_rooms_count" : "", n, 0x3FFF);
+        if (v != n) {
+            CountMismatch& m = Add(out, "XRMR.linked_rooms_count", Num(v), Num(n), "XRMR.linked_rooms_count is " + Num(v) + ", the record holds " + Num(n) + " XLRM", false,
+                                   cat.Find(rt, "XRMR") ? "XRMR.linked_rooms_count" : "", n, 0x3FFF);
+            if (n > 0x3FFF) m.key = "XRMR.linked_rooms_count|" + Num(v) + "|over";
+        }
     }
     // XWCN / XWCS: the water current's velocities, 16 bytes each in XWCU.
     for (const char* holder : {"XWCN", "XWCS"}) {
