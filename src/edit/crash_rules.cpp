@@ -204,7 +204,7 @@ void WeatherAmbient(const std::vector<SubView>& subs, std::vector<CrashIssue>* o
 // already is judged by what it grows to.
 void CountWidth(const std::string& rt, const std::vector<SubView>& subs, std::vector<CrashIssue>* out) {
     for (const CountOverflow& o : CountOverflows(rt, subs)) {
-        Add(out, "R-SHARED-002", o.list, o.key, o.what, "count_overflow");
+        Add(out, "R-SHARED-002", o.second ? o.count : o.list, o.key, o.what, "count_overflow");
         out->back().amount = o.length;
         out->back().hard = true;
     }

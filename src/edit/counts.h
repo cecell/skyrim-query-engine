@@ -94,6 +94,7 @@ struct CountOverflow {
     uint64_t length = 0;  // the entries the list holds
     uint64_t max = 0;     // the most the count says
     std::string what;     // one sentence
+    bool second = false;  // not a long list: a second count of a list that has one count (LLCT, IDLC)
 };
 std::vector<CountOverflow> CountOverflows(const std::string& rt, const std::vector<SubView>& subs);
 

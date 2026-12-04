@@ -108,7 +108,8 @@ void ListCounts(const std::string& rt, const std::vector<SubView>& subs, std::ve
         }
         // One count: the whole record's list. Several (a quest's aliases each count their own items): the run of the list
         // (and its COED followers) right after each.
-        const bool perRun = counts.size() > 1 || rt == "QUST";
+        // (counts of under 4 bytes (LLCT, IDLC) are one count of the whole list: a second one is no run's own)
+        const bool perRun = c.width >= 4 && (counts.size() > 1 || rt == "QUST");
         for (size_t k = 0; k < counts.size(); ++k) {
             const SubView& cs = subs[counts[k]];
             uint64_t n;
@@ -467,16 +468,18 @@ std::vector<CountOverflow> CountOverflows(const std::string& rt, const std::vect
         const uint64_t max = WidthMax(c.width);
         size_t counts = 0;
         for (const SubView& s : subs) counts += Is(s.sig, c.count);
-        if (counts > 1 || (rt == "QUST" && counts == 1)) {
-            // each count holds the run of the list (and its COED) right after it
-            for (size_t i = 0; i < subs.size(); ++i) {
-                if (!Is(subs[i].sig, c.count)) continue;
-                size_t end = i + 1;
-                while (end < subs.size() && (Is(subs[end].sig, c.list) || Is(subs[end].sig, "COED"))) ++end;
-                const uint64_t n = ListLength(subs, i + 1, end, c);
-                if (n > max) add(c.list, c.count, c.width, n, max, bytes(c.width));
-            }
-            continue;
+        // a count of under 4 bytes counts the whole list; a second one is no run's own count
+        if (counts > 1) {
+            CountOverflow o;
+            o.list = c.list;
+            o.count = c.count;
+            o.key = std::string(c.count) + " twice";
+            o.width = c.width;
+            o.length = counts;
+            o.max = 1;
+            o.second = true;
+            o.what = rt + " holds " + Num(counts) + " " + c.count + ": the list has one count (" + c.count + ", " + bytes(c.width) + ") and its length is judged as a whole (what the game does with a second one is not known)";
+            out.push_back(std::move(o));
         }
         const uint64_t n = ListLength(subs, 0, subs.size(), c);
         if (n > max) add(c.list, c.count, c.width, n, max, bytes(c.width));

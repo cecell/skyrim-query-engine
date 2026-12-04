@@ -1466,7 +1466,7 @@ struct Editor::Impl {
             size_t countAt = FindSub(b, c.count);
             int countSubs = 0;
             for (const SubView& s : b.subs) countSubs += SigIs(s.sig, c.count);
-            if (countSubs > 1 || (rt == "QUST" && countSubs == 1)) {
+            if (c.width >= 4 && (countSubs > 1 || (rt == "QUST" && countSubs == 1))) {
                 // Several counts (a quest's aliases each count their own items): each count follows the run of the list (and its
                 // COED) right after it. No count is made or needed where an alias holds none (Bethesda's quests have items
                 // without one).
@@ -5550,7 +5550,7 @@ struct Editor::Impl {
             }
             if (!n->ToInt(&i) || i < 0 || static_cast<size_t>(i) >= occ.size()) return Fail("not_found", "no such occurrence of " + SigText(sig));
             at = occ[static_cast<size_t>(i)];
-            if (counted && !(at > 0 && SigIs(b.subs[at - 1].sig, counted->count))) {
+            if (counted && counted->width >= 4 && !(at > 0 && SigIs(b.subs[at - 1].sig, counted->count))) {
                 return Fail("linked_subrecord", "that " + SigText(sig) + " has no " + counted->count + " right before it to keep its length");
             }
         }
@@ -5588,7 +5588,7 @@ struct Editor::Impl {
             if (gone) b.subs.erase(b.subs.begin() + at);
             else b.Replace(at, std::move(list));
         }
-        if (scoped && counted) {
+        if (scoped && counted && counted->width >= 4) {
             // The count right before this list.
             size_t c = at - 1;
             uint64_t n = gone ? 0 : b.subs[at].size / 4;
