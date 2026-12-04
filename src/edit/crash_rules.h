@@ -28,6 +28,7 @@ struct CrashIssue {
     bool incomplete = false;
     size_t amount = 0;   // a count the finding is about (DALC kept): a finding is also new when it is more than before
     bool never = false;  // not saved even when force wrote it (an empty XRGD: the game divides by zero)
+    bool hard = false;   // refused even with force: the op is undone (a list longer than its count can say: the stored count would be false)
     std::string key;  // what makes this finding this one: rule, subrecord and what was found there
     size_t at = static_cast<size_t>(-1);  // the index of the subrecord the finding is about (the leader, for an incomplete group)
 };

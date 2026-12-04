@@ -94,9 +94,16 @@ void ListCounts(const std::string& rt, const std::vector<SubView>& subs, std::ve
         for (size_t i = 0; i < subs.size(); ++i)
             if (Is(subs[i].sig, c.count)) counts.push_back(i);
         const std::string field = c.count;
+        if (c.bytes4)  // a list of 4-byte entries: a remainder is half an entry (array_index_ck.csv: size(KWDA) % 4 == 0)
+            for (const SubView& sv : subs)
+                if (Is(sv.sig, c.list) && sv.size % 4)
+                    Add(out, std::string(c.list), "size", Num(sv.size), std::string(c.list) + " is " + Num(sv.size) + " bytes, not a whole number of 4-byte entries", false);
         if (counts.empty()) {
             const uint64_t n = ListLength(subs, 0, subs.size(), c);
-            if (n && c.required && rt != "QUST") Add(out, field, "none", Num(n), field + " is missing, the record holds " + Num(n) + " " + c.list, false);
+            if (n && c.required && rt != "QUST") {
+                CountMismatch& m = Add(out, field, "none", Num(n), field + " is missing, the record holds " + Num(n) + " " + c.list, false);
+                if (c.width < 8 && n > WidthMax(c.width)) m.key = field + "|none|over";
+            }
             continue;
         }
         // One count: the whole record's list. Several (a quest's aliases each count their own items): the run of the list
@@ -117,8 +124,13 @@ void ListCounts(const std::string& rt, const std::vector<SubView>& subs, std::ve
                 continue;
             }
             const uint64_t v = LE(cs.data, static_cast<size_t>(c.width));
-            if (v != n) Add(out, field, Num(v), Num(n), field + " is " + Num(v) + ", the record holds " + Num(n) + " " + c.list, false,
-                            counts.size() > 1 ? field + "[" + Num(k) + "]" : field, n, WidthMax(c.width));
+            if (v != n) {
+                CountMismatch& m = Add(out, field, Num(v), Num(n), field + " is " + Num(v) + ", the record holds " + Num(n) + " " + c.list, false,
+                                       counts.size() > 1 ? field + "[" + Num(k) + "]" : field, n, WidthMax(c.width));
+                // A list longer than its count can say is one finding whatever its length (R-SHARED-002 judges how long): a removal
+                // that leaves it over-long does not make a count wrong that was not.
+                if (c.width < 8 && n > WidthMax(c.width)) m.key = field + "|" + Num(v) + "|over";
+            }
         }
     }
     for (const CountInField& c : kCountedInField) {
@@ -128,7 +140,10 @@ void ListCounts(const std::string& rt, const std::vector<SubView>& subs, std::ve
         const uint64_t v = LE(subs[h].data + c.offset, static_cast<size_t>(c.width));
         const uint64_t n = Occurrences(subs, c.list);
         const std::string field = std::string(c.holder) + "." + c.field;
-        if (v != n) Add(out, field, Num(v), Num(n), field + " is " + Num(v) + ", the record holds " + Num(n) + " " + c.list, false, field, n, c.width == 2 ? 0x7FFF : WidthMax(c.width));  // MGEF's count is a signed 16-bit number
+        if (v != n) {
+            CountMismatch& m = Add(out, field, Num(v), Num(n), field + " is " + Num(v) + ", the record holds " + Num(n) + " " + c.list, false, field, n, CountInFieldMax(c));
+            if (n > CountInFieldMax(c)) m.key = field + "|" + Num(v) + "|over";
+        }
     }
 }
 
@@ -424,6 +439,59 @@ std::vector<CountMismatch> CountMismatches(const std::string& rt, uint16_t formV
     InSubrecordCounts(rt, formVersion, localized, subs, cat, &out);
     for (CountMismatch& m : out)
         if (!m.decode) Classify(&m, rt);
+    return out;
+}
+
+uint64_t CountInFieldMax(const CountInField& c) { return c.width == 2 ? 0x7FFF : WidthMax(c.width); }  // MGEF's count is a signed 16-bit number
+
+std::vector<CountOverflow> CountOverflows(const std::string& rt, const std::vector<SubView>& subs) {
+    std::vector<CountOverflow> out;
+    auto add = [&](const std::string& list, const std::string& count, int width, uint64_t length, uint64_t max, const std::string& unit) {
+        CountOverflow o;
+        o.list = list;
+        o.count = count;
+        o.width = width;
+        o.length = length;
+        o.max = max;
+        o.key = count + " (" + unit + ")";
+        o.what = rt + " " + list + " holds " + Num(length) + " entries and " + count + " (" + unit + ") can say at most " + Num(max) +
+                 ": the count cannot hold the length of the list";
+        // Where the limit comes from (the Creation Kit's own behaviour, array_index_ck.csv count_width rows).
+        if (list == "LVLO") o.what += "; the 256th entry makes the count 0 and the 257th drops the earlier entries (Creation Kit)";
+        if (list == "ESCE") o.what += "; the Creation Kit asserts above 32767 (0x7FFF), and the game's reading of the sign is not known";
+        out.push_back(std::move(o));
+    };
+    auto bytes = [](int w) { return std::to_string(w) + " byte" + (w > 1 ? "s" : ""); };
+    for (const CountedList& c : kCounted) {
+        if (!CountAppliesTo(c.rt, rt) || c.width >= 4) continue;
+        const uint64_t max = WidthMax(c.width);
+        size_t counts = 0;
+        for (const SubView& s : subs) counts += Is(s.sig, c.count);
+        if (counts > 1 || (rt == "QUST" && counts == 1)) {
+            // each count holds the run of the list (and its COED) right after it
+            for (size_t i = 0; i < subs.size(); ++i) {
+                if (!Is(subs[i].sig, c.count)) continue;
+                size_t end = i + 1;
+                while (end < subs.size() && (Is(subs[end].sig, c.list) || Is(subs[end].sig, "COED"))) ++end;
+                const uint64_t n = ListLength(subs, i + 1, end, c);
+                if (n > max) add(c.list, c.count, c.width, n, max, bytes(c.width));
+            }
+            continue;
+        }
+        const uint64_t n = ListLength(subs, 0, subs.size(), c);
+        if (n > max) add(c.list, c.count, c.width, n, max, bytes(c.width));
+    }
+    for (const CountInField& c : kCountedInField) {
+        if (!CountAppliesTo(c.rt, rt)) continue;
+        const uint64_t n = Occurrences(subs, c.list), max = CountInFieldMax(c);
+        if (n > max) add(c.list, std::string(c.holder) + "." + c.field, c.width, n, max, bytes(c.width) + (c.width == 2 ? ", signed" : ""));
+    }
+    // class C counts that sit in a field narrower than their list can grow: DEST.count (one byte) of the DSTD stages, and
+    // the 14 bits of XRMR's linked rooms.
+    if (First(subs, "DEST") != SIZE_MAX)
+        if (const uint64_t n = Occurrences(subs, "DSTD"); n > 0xFF) add("DSTD", "DEST.count", 1, n, 0xFF, "1 byte");
+    if (First(subs, "XRMR") != SIZE_MAX)
+        if (const uint64_t n = Occurrences(subs, "XLRM"); n > 0x3FFF) add("XLRM", "XRMR.linked_rooms_count", 2, n, 0x3FFF, "14 bits");
     return out;
 }
 

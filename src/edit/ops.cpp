@@ -1364,7 +1364,9 @@ struct Editor::Impl {
             int holders = 0;
             for (const SubView& s : b.subs) holders += SigIs(s.sig, holder);
             if (at == SIZE_MAX || holders != 1 || b.subs[at].size < offset + static_cast<size_t>(width)) return true;
-            if (n & ~mask) return Fail("count_overflow", rt + " " + name + ": " + std::to_string(n) + " does not fit");
+            // A count that cannot say n is left as it is (never wrapped); a list that grew past it is refused by CrashGuard and
+            // the check of the op's result (R-SHARED-002), one that did not grow is carried.
+            if (n & ~mask) return true;
             Bytes raw(b.subs[at].data, b.subs[at].data + b.subs[at].size);
             uint64_t v = 0;
             for (int i = 0; i < width; ++i) v |= static_cast<uint64_t>(raw[offset + static_cast<size_t>(i)]) << (8 * i);
@@ -1445,9 +1447,7 @@ struct Editor::Impl {
                 Warn(rt + " " + name + " has no place to hold the length of " + c.list + " here: not updated");
                 continue;
             }
-            if (n >> (8 * c.width)) {
-                return Fail("count_overflow", rt + " " + c.list + ": " + std::to_string(n) + " items do not fit " + name);
-            }
+            if (n > CountInFieldMax(c)) continue;  // not said, never wrapped (R-SHARED-002 judges the list)
             Bytes raw(b.subs[at].data, b.subs[at].data + b.subs[at].size);
             for (int i = 0; i < c.width; ++i) raw[c.offset + static_cast<size_t>(i)] = static_cast<uint8_t>(n >> (8 * i));
             if (std::memcmp(raw.data(), b.subs[at].data, raw.size()) != 0) b.Replace(at, std::move(raw));
@@ -1477,9 +1477,7 @@ struct Editor::Impl {
                     uint64_t run = 0;
                     for (size_t k = i + 1; k < end; ++k)
                         if (SigIs(b.subs[k].sig, c.list)) run += c.bytes4 ? b.subs[k].size / 4 : 1;
-                    if (c.width < 8 && run >> (8 * c.width)) {
-                        return Fail("count_overflow", rt + " " + c.list + ": " + std::to_string(run) + " items do not fit " + c.count);
-                    }
+                    if (c.width < 8 && run >> (8 * c.width)) continue;  // not said, never wrapped (R-SHARED-002 judges the list)
                     if (run == 0 && !c.keepZero) {
                         b.subs.erase(b.subs.begin() + static_cast<std::ptrdiff_t>(i));
                         continue;
@@ -1491,11 +1489,7 @@ struct Editor::Impl {
                 }
                 continue;
             }
-            if (c.width < 8 && n >> (8 * c.width)) {
-                return Fail("count_overflow", rt + " " + c.list + ": " + std::to_string(n) + " items do not fit " + c.count + " (" +
-                                                  std::to_string(c.width) + " byte" + (c.width > 1 ? "s" : "") + ", at most " +
-                                                  std::to_string((uint64_t{1} << (8 * c.width)) - 1) + ")");
-            }
+            if (c.width < 8 && n >> (8 * c.width)) continue;  // not said, never wrapped (R-SHARED-002 judges the list)
             if (n == 0 && !c.keepZero) {
                 if (countAt != SIZE_MAX) b.subs.erase(b.subs.begin() + countAt);
                 return true;
@@ -2978,6 +2972,8 @@ struct Editor::Impl {
             }
             std::vector<CountMismatch> old = BaselineOf(e.localized_, cat, oldById, *rec, e.countsInherited_);
             std::vector<CountMismatch> fresh = NewCountMismatches(m, &old);
+            // A list longer than its count can say is R-SHARED-002's (refused as count_overflow when it grew, carried when not).
+            fresh.erase(std::remove_if(fresh.begin(), fresh.end(), [](const CountMismatch& x) { return x.key.size() > 5 && x.key.compare(x.key.size() - 5, 5, "|over") == 0; }), fresh.end());
             if (fresh.empty()) continue;
             if (force) {
                 for (const CountMismatch& x : fresh) e.countsForced_[id].insert(x.key);
@@ -3180,7 +3176,7 @@ struct Editor::Impl {
                 const bool more = i.amount && i.amount > accAmount[i.key];  // one more DALC beyond the four, say
                 if (++seen[i.key] <= (base.count(i.key) ? base.at(i.key) : size_t{0}) && !more) continue;
                 const std::string text = FormKey(id) + " " + SigText(rec->sig()) + ": " + i.what + " (" + i.rule + ")";
-                if (force) {
+                if (force && !i.hard) {
                     // A value force wrote is accepted at the save (this finding only); a leader and follower that do not go
                     // together are not: no file is written while a group is unfinished (as with a count that does not match).
                     if (std::strcmp(i.code, "linked_subrecord") != 0 && !i.never) {
@@ -3191,6 +3187,7 @@ struct Editor::Impl {
                 } else if (opName == "add-sub" && i.incomplete) {
                     // judged by CrashGuard (the leader added alone); the save refuses the record until it is whole
                 } else {
+                    if (i.hard) return Fail(i.code, "the " + opName + " would leave a list longer than its count can say: " + text + "; no force writes it (shorten the list)");
                     return Fail(i.code, "the " + opName + " would leave the record in a shape the game breaks on: " + text + "; force writes it anyway");
                 }
             }
@@ -5596,9 +5593,8 @@ struct Editor::Impl {
             size_t c = at - 1;
             uint64_t n = gone ? 0 : b.subs[at].size / 4;
             if (counted->width < 8 && n >> (8 * counted->width)) {
-                return Fail("count_overflow", std::string(counted->count) + " cannot hold " + std::to_string(n));
-            }
-            if (gone && !counted->keepZero) {
+                // not said, never wrapped; the list's length is judged by R-SHARED-002 (the op is refused if it grew)
+            } else if (gone && !counted->keepZero) {
                 b.subs.erase(b.subs.begin() + c);
             } else {
                 Bytes raw(b.subs[c].data, b.subs[c].data + b.subs[c].size);
@@ -12384,7 +12380,7 @@ const char* OpHelp() {
       (occurrence without after / before: bad_op). Nothing else moves. A list's count follows
       (KSIZ, COCT, SPCT, LLCT, CITC, PRKZ, IDLC, SMQN QNAM, MGEF ESCE in
       DATA.counter_effect_count); one that would not
-      fit (LLCT, IDLC: 255) is refused (count_overflow). Leveled lists
+      fit (LLCT, IDLC: 255) is refused (count_overflow, forced or not: R-SHARED-002). Leveled lists
       (LVLI, LVLN, LVSP) stay sorted by level: a new LVLO goes after the
       entries of its level; an "after"/"before" that would unsort the list is
       refused (order_semantic; force: a warning), as is a set of an LVLO's

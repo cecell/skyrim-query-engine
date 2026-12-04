@@ -80,6 +80,23 @@ const char* DerivedLeafOf(const std::string& rt, const std::string& sig, const s
 bool ImadSyncedDnam(const std::string& rt, uint16_t formVersion, bool localized, const std::vector<SubView>& subs, const PatternCatalog& cat,
                     const std::string& changedSig, Bytes* out);
 
+// The largest number a counted list's count field can say (the field's width, less the sign bit of a signed count).
+uint64_t CountInFieldMax(const CountInField& c);
+
+// A counted list that holds more entries than its count can say (the count would wrap, or be negative): a record the
+// game reads short, and one no op may make longer. Only counts of 1 and 2 bytes (and XRMR's 14 bits) can be outgrown:
+// a 4-byte count would need over four billion entries.
+struct CountOverflow {
+    std::string list;    // "LVLO"
+    std::string count;   // "LLCT", "DATA.counter_effect_count"
+    std::string key;     // what the finding is about, without the length: "LLCT (1 byte)"
+    int width = 0;       // the count's bytes
+    uint64_t length = 0;  // the entries the list holds
+    uint64_t max = 0;     // the most the count says
+    std::string what;     // one sentence
+};
+std::vector<CountOverflow> CountOverflows(const std::string& rt, const std::vector<SubView>& subs);
+
 // One count that disagrees with its list. `key` names the disagreement (field, stored, actual), so a later check can
 // tell a count that was already wrong from one an edit made wrong.
 struct CountMismatch {

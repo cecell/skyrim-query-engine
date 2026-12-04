@@ -18,9 +18,10 @@
             const std::string text = formText + ": " + i.what + " (" + i.rule + ")";
             if (addedAt != SIZE_MAX && i.incomplete && i.at == addedAt) {
                 Warn(text + "; add the rest of the item next (saving is refused until it is whole)");
-            } else if (force) {
+            } else if (force && !i.hard) {
                 Warn(text + " (written: force" + (std::strcmp(i.code, "linked_subrecord") == 0 ? "; saving is still refused until the group is whole" : i.never ? "; saving is still refused" : "") + ")");
             } else {
+                if (i.hard) return Fail(i.code, text + "; no force writes a list its count cannot hold (shorten the list)");
                 const bool follower = std::strcmp(i.code, "linked_subrecord") == 0;
                 return Fail(i.code, text + (follower ? "; a leader and its followers go and come together (remove-sub of the leader takes its followers along; add the leader before its follower), or force" : "; force writes it anyway"));
             }

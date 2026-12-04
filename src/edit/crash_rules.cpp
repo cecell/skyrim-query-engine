@@ -1,5 +1,6 @@
 #include "edit/crash_rules.h"
 
+#include "edit/counts.h"       // CountOverflows
 #include "edit/persistence.h"  // IsPlacedReferenceType
 
 #include <cstring>
@@ -197,6 +198,18 @@ void WeatherAmbient(const std::vector<SubView>& subs, std::vector<CrashIssue>* o
     if (n > 4) out->back().amount = n;
 }
 
+// R-SHARED-002: a list whose length sits in a count of 1 or 2 bytes holds more entries than the count can say (LVLO under
+// the 1-byte LLCT, ESCE under the signed 16-bit counter_effect_count, ...): the count wraps, and the game reads the list
+// short. No op makes such a list longer, forced or not (`hard`); `amount` is the length, so a list that was this long
+// already is judged by what it grows to.
+void CountWidth(const std::string& rt, const std::vector<SubView>& subs, std::vector<CrashIssue>* out) {
+    for (const CountOverflow& o : CountOverflows(rt, subs)) {
+        Add(out, "R-SHARED-002", o.list, o.key, o.what, "count_overflow");
+        out->back().amount = o.length;
+        out->back().hard = true;
+    }
+}
+
 // R-PERK-001: an entry point entry's DATA ends with the number of condition tabs; each PRKC names the tab the conditions after it
 // belong to, and the game stores each condition in the list of the last PRKC (tab 0 before any) of an array of that many.
 void PerkTabs(const std::vector<SubView>& subs, std::vector<CrashIssue>* out) {
@@ -365,7 +378,7 @@ void ConditionTextParams(unsigned function, bool* text1, bool* text2) {
 const std::vector<const char*>& CrashRuleIds() {
     static const std::vector<const char*> k = {"R-REFR-001", "R-REFR-002", "R-REFR-003", "R-REFR-004", "R-REFR-005", "R-SHARED-001",
                                                "R-CELL-001", "R-WTHR-001", "R-PERK-001", "R-PACK-001", "R-QUST-001", "R-HDPT-001", "R-SCEN-001",
-                                               "R-LAND-001", "R-MGEF-001", "R-BPTD-001", "R-WEAP-001", "R-PROJ-001"};
+                                               "R-LAND-001", "R-MGEF-001", "R-BPTD-001", "R-WEAP-001", "R-PROJ-001", "R-SHARED-002"};
     return k;
 }
 
@@ -382,6 +395,7 @@ std::vector<CrashIssue> CrashIssues(const std::string& rt, const std::vector<Sub
     if (rt == "PACK") PackageInputs(subs, &out);
     if (rt == "QUST") AliasFill(subs, &out);
     ValueEnums(rt, subs, &out);
+    CountWidth(rt, subs, &out);
     for (CrashIssue& i : out) i.key = std::string(i.rule) + "|" + i.field + "|" + i.value;
     return out;
 }

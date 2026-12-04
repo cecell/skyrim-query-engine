@@ -110,8 +110,9 @@ void TestInputOverLong() {
         CHECK(r.ok && LvloCount(f.Out()) == 256);
         CHECK(Findings(f.Out()) == 1);
         CHECK(SavesFine(f, "cw_shorter.esp"));
-        // and another one added back is refused again
-        CHECK(Refused(f, f.Out(), kAddLvlo, {"LVLO", "257"}));
+        // back to what the input held is not worse; past it is refused
+        CHECK(f.ed->Apply(Op(kAddLvlo)).ok);
+        CHECK(Refused(f, f.Out(), kAddLvlo, {"LVLO", "258"}));
     }
 }
 
@@ -127,7 +128,7 @@ void TestTwoByteCount() {
     {  // 65,535 entries under the full 16 bits: refused, forced too
         Bytes in = OneRecord("MGEF", MgefBody(65535, 0xFFFF));
         Fixture f(in);
-        CHECK(Refused(f, in, addEsce, {"Test.esp:000800", "MGEF", "ESCE", "counter_effect_count", "2 bytes", "65536"}));
+        CHECK(Refused(f, in, addEsce, {"Test.esp:000800", "MGEF", "ESCE", "counter_effect_count", "2 bytes", "65536", "Creation Kit asserts"}));
         Fixture g(in);
         CHECK(Refused(g, in, R"({"op":"add-sub","form":"Test.esp:000800","sig":"ESCE","raw":"47230100","force":true})", {"ESCE", "counter_effect_count"}));
     }
@@ -227,6 +228,37 @@ void TestRefusalJournaled() {
     }
 }
 
+// KWDA / KSIZ (array_index_ck.csv: KSIZ == size(KWDA) / 4): the ops keep them in step; a forced or raw set that breaks it is
+// never saved; check reports an input that does (a KSIZ of 0 over a non-empty KWDA overflows the heap in the Creation Kit).
+void TestKeywordCount() {
+    const Bytes kw = Join({U32Bytes(0x00012345), U32Bytes(0x00012346)});
+    auto misc = [&](uint32_t ksiz, const Bytes& list) { return OneRecord("MISC", Join({Sub("EDID", Str("M")), Sub("KSIZ", U32Bytes(ksiz)), Sub("KWDA", list), Sub("DATA", Bytes(8, 0))})); };
+    CHECK(CountFindings(CheckOf(misc(2, kw))).empty());
+    Bytes zero = misc(0, kw);
+    CHECK(CountFindings(CheckOf(zero)).size() == 1);
+    {  // raw set of KSIZ without force: refused; with force: in memory only, the save refuses it
+        Bytes in = misc(2, kw);
+        Fixture f(in);
+        OpResult r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"KSIZ","raw":"00000000"})"));
+        CHECK(!r.ok && r.code == "linked_subrecord" && Same(f.Out(), in));
+        r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"KSIZ","raw":"00000000","force":true})"));
+        CHECK(r.ok);
+        CHECK(SaveRefused(f, "cw_ksiz.esp", "KSIZ"));
+    }
+    {  // a raw set of KWDA to another length: the count follows
+        Fixture f(misc(2, kw));
+        OpResult r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"KWDA","raw":"45230100"})"));
+        CHECK(r.ok && NumOf(f.Out(), 0x01000800, "KSIZ") == 1);
+    }
+    {  // half an entry in the list is reported
+        Bytes odd = misc(2, Join({kw, Bytes{1, 2}}));
+        std::string err;
+        auto d = Document::FromMemory(odd.data(), odd.size(), "Test.esp", &err);
+        CHECK(d != nullptr);
+        CHECK(!MismatchesOfFile(odd, "MISC").empty());
+    }
+}
+
 void TestRuleShipped() {
     const RuleSet& rules = validation_tests::ShippedRules();
     const ValidationRule* r = rules.Find("R-SHARED-002");
@@ -242,5 +274,6 @@ void RunCountWidthTests() {
     cw_tests::TestOtherPaths();
     cw_tests::TestCopies();
     cw_tests::TestRefusalJournaled();
+    cw_tests::TestKeywordCount();
     cw_tests::TestRuleShipped();
 }

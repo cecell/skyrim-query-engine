@@ -2103,7 +2103,7 @@ const CodeRule kCodeRules[] = {
     {"R-REFR-005", CrashShape},    {"R-SHARED-001", CrashShape},  {"R-CELL-001", CrashShape},    {"R-WTHR-001", CrashShape},
     {"R-PERK-001", CrashShape},    {"R-PACK-001", CrashShape},    {"R-QUST-001", CrashShape},
     {"R-HDPT-001", CrashShape},    {"R-SCEN-001", CrashShape},    {"R-LAND-001", CrashShape},    {"R-MGEF-001", CrashShape},
-    {"R-BPTD-001", CrashShape},    {"R-WEAP-001", CrashShape},    {"R-PROJ-001", CrashShape},
+    {"R-BPTD-001", CrashShape},    {"R-WEAP-001", CrashShape},    {"R-PROJ-001", CrashShape},    {"R-SHARED-002", CrashShape},
 };
 // Whole-file rules: A-ADDN-001, S-SHARED-011, S-TES4-002, S-TES4-006 (run in ValidateRecords).
 const char* const kFileRules[] = {"A-ADDN-001", "S-SHARED-011", "S-TES4-002", "S-TES4-006"};
