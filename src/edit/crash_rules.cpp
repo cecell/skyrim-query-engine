@@ -49,6 +49,7 @@ void RagdollBones(const std::vector<SubView>& subs, std::vector<CrashIssue>* out
             Add(out, "R-REFR-001", "XRGD", std::to_string(s.size) + " bytes",
                 "XRGD holds " + std::to_string(s.size) + " byte(s); it must be 1 to 255 bones of 28 bytes (the game divides by the bone count, and copies more bytes than it made room for)",
                 "bad_value");
+            if (s.size == 0) out->back().never = true;
         }
     }
 }
@@ -192,7 +193,7 @@ void WeatherAmbient(const std::vector<SubView>& subs, std::vector<CrashIssue>* o
     size_t n = 0;
     for (const SubView& s : subs) n += Is(s, "DALC");
     if (n > 4)
-        Add(out, "R-WTHR-001", "DALC", std::to_string(n) + " DALC", "a weather has " + std::to_string(n) + " DALC subrecords; the game has room for 4, and the next one is written over the weather's model data", "bad_value");
+        Add(out, "R-WTHR-001", "DALC", "more than four", "a weather has " + std::to_string(n) + " DALC subrecords; the game has room for 4, and the next one is written over the weather's model data", "bad_value");
 }
 
 // R-PERK-001: an entry point entry's DATA ends with the number of condition tabs; each PRKC names the tab the conditions after it

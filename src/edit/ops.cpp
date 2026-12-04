@@ -630,6 +630,10 @@ struct Editor::Impl {
 
     explicit Impl(Editor& ed) : e(ed), doc(*ed.doc_), cat(*ed.data_->catalog) {}
 
+    // Which record of the tree before the op each record that a FormID remap made was (RemapTree): the identity the crash
+    // check follows, whatever order the remap leaves the records in.
+    std::map<const Node*, const Node*> remapPairs_;
+
     bool Fail(const char* code, std::string message) {
         res.ok = false;
         res.code = code;
@@ -3019,8 +3023,12 @@ struct Editor::Impl {
         const bool idsOnly = opName == "renumber" || opName == "compact-light" || opName == "change-formid" || opName == "apply-map" ||
                              opName == "add-master" || opName == "remove-master" || opName == "sort-masters" || opName == "clean-masters";
         // The record at a place before an ids-only op is the same record after it.
+        // (by the remap's own record pairs; an op that changes FormIDs without one, add-master and the like, keeps the
+        // records' order: by place)
         std::map<const Node*, const Node*> counterpart;
-        if (idsOnly) {
+        if (idsOnly && !remapPairs_.empty()) {
+            counterpart = remapPairs_;
+        } else if (idsOnly) {
             std::vector<const Node*> oldAll, newAll;
             AllRecords(*before, &oldAll);
             AllRecords(doc.root(), &newAll);
@@ -3102,7 +3110,7 @@ struct Editor::Impl {
                 if (force) {
                     // A value force wrote is accepted at the save (this finding only); a leader and follower that do not go
                     // together are not: no file is written while a group is unfinished (as with a count that does not match).
-                    if (std::strcmp(i.code, "linked_subrecord") != 0) ++forced[i.key];
+                    if (std::strcmp(i.code, "linked_subrecord") != 0 && !i.never) ++forced[i.key];
                     if (opName != "set" && opName != "add-sub" && opName != "remove-sub") Warn(text + " (written: force)");
                 } else if (opName == "add-sub" && i.incomplete) {
                     // judged by CrashGuard (the leader added alone); the save refuses the record until it is whole
@@ -6635,7 +6643,11 @@ struct Editor::Impl {
         }
         std::unordered_map<const Node*, NodePtr> replaced;
         for (size_t i = 0; i < records.size(); ++i)
-            if (results[i]) replaced[records[i]] = results[i];
+            if (results[i]) {
+                replaced[records[i]] = results[i];
+                auto from = remapPairs_.find(records[i]);  // remapped before in this op: the first one it was
+                remapPairs_[results[i].get()] = from == remapPairs_.end() ? records[i] : from->second;
+            }
         std::function<NodePtr(const NodePtr&)> rebuild = [&](const NodePtr& n) -> NodePtr {
             if (!n->isGroup) {
                 auto it = replaced.find(n.get());
@@ -11662,7 +11674,7 @@ std::vector<std::string> Editor::CountProblems() const {
 std::vector<std::string> Editor::CrashProblems() const {
     std::vector<std::string> out;
     if (doc_->rootPtr() == original_) return out;
-    if (restoreWhole_ && !otherOps_) return out;  // a rollback to a state it vouched for (its SHA-256): judged as a whole
+    if (restoreVouched_ && !otherOps_) return out;  // a rollback whose result matched the plan's SHA-256: judged as a whole
     std::vector<const Node*> now;
     Impl::EditedRecords(doc_->root(), &now);
     for (const Node* rec : now) {
@@ -11674,8 +11686,10 @@ std::vector<std::string> Editor::CrashProblems() const {
         for (const CrashIssue& i : issues) {
             if (++seen[i.key] <= (accepted.count(i.key) ? accepted.at(i.key) : size_t{0})) continue;
             char id[16];
-            snprintf(id, sizeof(id), "%08X", rec->formId());
-            out.push_back(doc_->name() + ":" + std::string(id).substr(2) + " " + SigText(rec->sig()) + ": " + i.what + " (" + i.rule + ")");
+            snprintf(id, sizeof(id), "%06X", rec->formId() & 0xFFFFFF);
+            const uint32_t h = rec->formId() >> 24;
+            const std::string& owner = h < masters_.size() ? masters_[h] : doc_->name();  // as set names it
+            out.push_back(owner + ":" + id + " " + SigText(rec->sig()) + ": " + i.what + " (" + i.rule + ")");
         }
     }
     return out;
@@ -12230,7 +12244,7 @@ const char* OpHelp() {
       function with a text parameter) is a warning to add the rest, not a refusal, but only the
       leader itself may be left bare (an add that splits a pair is refused), and the save refuses
       the record until the group is whole, even when the add was forced (force lets the op through in
-      memory, never the save; a value force wrote, not a group, is saved). Every op that changes
+      memory, never the save; a value force wrote, not a group, is saved, except an empty XRGD). Every op that changes
       a record is judged the same way (add-record, add-condition, move-sub, ...); bytes are judged
       like values (set raw, add-sub raw), so HDPT NAM0, SCEN ANAM, LAND quadrant, MGEF archetype
       (R-HDPT-001, R-SCEN-001, R-LAND-001, R-MGEF-001) and the lower WEAP / PROJ / BPTD ones hold

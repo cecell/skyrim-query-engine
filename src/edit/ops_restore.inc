@@ -285,6 +285,7 @@
             const bool same = RestoreLower(RestoreFileSha()) == RestoreLower(want);
             if (!RestoreCheck(same, force, "the file this restore makes is not the one the journal started from (SHA-256 " + want + ")")) return false;
             e.restoreWhole_ = true;
+            if (same) e.restoreVouched_ = true;
         } else if (force) {
             e.restoreWhole_ = true;
         }

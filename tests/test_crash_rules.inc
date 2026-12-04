@@ -1020,6 +1020,101 @@ void TestAllowanceByFinding() {
     }
 }
 
+
+// ---- review 4 ---------------------------------------------------------------------------------------------------------------
+
+// Two interior cells, each with a reference: CellA 000800 holding 000802 and CellB 000801 holding 000803, in blocks of their own.
+Bytes TwoCells(const Bytes& refA, const Bytes& refB) {
+    auto cell = [](uint32_t id, const char* name, uint32_t refId, const Bytes& ref) {
+        Bytes body = Join({Sub("EDID", Str(name)), Sub("DATA", Bytes{1, 0})});
+        return Join({Rec("CELL", 0, id, body), Group(id, 6, Group(id, 9, Rec("REFR", 0, refId, ref)))});
+    };
+    Bytes a = Group(0, 2, Group(0, 3, cell(0x01000800, "CellA", 0x01000802, refA)));
+    Bytes b = Group(1, 2, Group(0, 3, cell(0x01000801, "CellB", 0x01000803, refB)));
+    Bytes top = Group(Label("CELL"), 0, Join({a, b}));
+    Bytes tes4 = Join({Sub("HEDR", Hedr(1.71f, 10, 0x804)), Sub("CNAM", Str("me")), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0))});
+    return Join({Rec("TES4", 0, 0, tes4), top});
+}
+
+// A renumber that moves cells between blocks pairs each record with its own old self.
+void TestRenumberKeepsIdentity() {
+    Bytes broken = Join({Sub("NAME", U32Bytes(0x20)), Sub("XPRD", Bytes(12, 0)), Sub("XPPA", Bytes{}), Sub("DATA", Bytes(24, 0))});
+    Bytes clean = Join({Sub("NAME", U32Bytes(0x20)), Sub("DATA", Bytes(24, 0))});
+    Bytes in = TwoCells(broken, clean);
+    for (const char* start : {"000900", "00090E", "00090F", "000911"}) {
+        Fixture f(in);
+        OpResult r = Run(f, std::string(R"({"op":"renumber","start":")") + start + "\"}");
+        CHECK(r.ok);
+        if (!f.ed->CrashProblems().empty()) printf("  plain renumber %s refused: %s\n", start, f.ed->CrashProblems()[0].c_str());
+        CHECK(f.ed->CrashProblems().empty());  // the original finding goes with its record
+    }
+    // the review's batch: a group made on the clean record is still refused after the renumber
+    Fixture g(in);
+    CHECK(Run(g, Op1("add-sub", "Test.esp:000803", R"("sig":"XPRD","raw":"000000000000000000000000")")).ok);
+    CHECK(Run(g, Op1("add-sub", "Test.esp:000803", R"("sig":"XPPA","raw":"")")).ok);
+    CHECK(Run(g, R"({"op":"renumber","start":"00090F"})").ok);
+    CHECK(Run(g, Op1("remove-sub", "Test.esp:000911", R"("sig":"XPRD")")).ok);
+    std::vector<std::string> problems = g.ed->CrashProblems();
+    if (problems.size() != 1 || problems[0].find("000912") == std::string::npos) printf("  after the batch: %zu problem(s) %s\n", problems.size(), problems.empty() ? "" : problems[0].c_str());
+    CHECK(problems.size() == 1 && problems[0].find("000912") != std::string::npos);
+}
+
+// A restore written by hand, with force, vouches for nothing: the save still refuses a half-built group it writes.
+void TestForcedRestoreNotVouched() {
+    Bytes bare = PlacedPlugin(Join({Sub("NAME", U32Bytes(0x20)), Sub("DATA", Bytes(24, 0))}));
+    Bytes broken = Rec("REFR", 0, 0x01000802, Join({Sub("NAME", U32Bytes(0x20)), Sub("XPRD", Bytes(12, 0)), Sub("XPPA", Bytes{}), Sub("DATA", Bytes(24, 0))}));
+    const std::string op = std::string(R"({"op":"restore","force":true,"actions":[{"do":"replace-record","id":"01000802","hex":")") + Hex(broken) + "\"}]}";
+    Fixture f(bare);
+    OpResult r = Run(f, op);
+    if (!r.ok) printf("  forced restore: %s %s\n", r.code.c_str(), r.message.c_str());
+    CHECK(r.ok);
+    CHECK(!f.ed->CrashProblems().empty());
+    SaveOptions so;
+    so.overwrite = true;
+    std::string why;
+    const std::filesystem::path out = TestTemp() / L"crash_restore.esp";
+    CHECK(!f.ed->Save(out.wstring(), so, &why) && !std::filesystem::exists(out));
+}
+
+// Taking the sixth DALC away from a weather with six is a repair, not a new finding.
+void TestRepairWithCount() {
+    Bytes body = Sub("EDID", Str("W"));
+    for (int i = 0; i < 6; ++i) body = Join({body, Sub("DALC", Bytes(32, 0))});
+    Bytes in = OneRecord("WTHR", body);
+    Fixture f(in);
+    OpResult r = Run(f, Op1("remove-sub", kForm, R"("sig":"DALC","occurrence":5)"));
+    if (!r.ok) printf("  remove the sixth DALC: %s %s\n", r.code.c_str(), r.message.c_str());
+    CHECK(r.ok);
+    CHECK(f.ed->CrashProblems().empty());  // still five, as it came in
+}
+
+// An empty XRGD is not saved even when force wrote it; the refusal names the owner as set does.
+void TestNeverSaved() {
+    Bytes bare = PlacedPlugin(Join({Sub("NAME", U32Bytes(0x20)), Sub("DATA", Bytes(24, 0))}));
+    Fixture f(bare);
+    OpResult r = Run(f, Op1("add-sub", kRefForm, R"("sig":"XRGD","raw":"","force":true)"));
+    CHECK(r.ok && HasWarning(r, "saving is still refused"));
+    CHECK(!f.ed->CrashProblems().empty());
+    CHECK(f.ed->CountRefusal().find("R-REFR-001") != std::string::npos);
+    // a forced value that is not an empty XRGD is saved
+    Fixture g(bare);
+    CHECK(Run(g, Op1("add-sub", kRefForm, "\"sig\":\"XRGD\",\"raw\":\"" + Hex(Bytes(30, 0)) + "\",\"force\":true")).ok);
+    CHECK(g.ed->CrashProblems().empty());
+}
+
+void TestOwnerNamed() {
+    Bytes body = Join({Sub("NAME", U32Bytes(0x20)), Sub("DATA", Bytes(24, 0))});
+    Bytes cell = Join({Sub("EDID", Str("TestCell")), Sub("DATA", Bytes{1, 0})});
+    const uint32_t cellId = 0x01000801;
+    Bytes kids = Group(cellId, 6, Group(cellId, 9, Rec("REFR", 0, 0x00000802, body)));  // an override of the master's reference
+    Bytes interior = Group(Label("CELL"), 0, Group(1, 2, Group(0, 3, Join({Rec("CELL", 0, cellId, cell), kids}))));
+    Bytes tes4 = Join({Sub("HEDR", Hedr(1.71f, 10, 0x803)), Sub("CNAM", Str("me")), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0))});
+    Fixture f(Join({Rec("TES4", 0, 0, tes4), interior}));
+    CHECK(Run(f, Op1("add-sub", "Skyrim.esm:000802", R"("sig":"XCZC","raw":"01000000")")).ok);
+    std::vector<std::string> problems = f.ed->CrashProblems();
+    CHECK(problems.size() == 1 && problems[0].rfind("Skyrim.esm:000802", 0) == 0);
+}
+
 }  // namespace crash_tests
 
 void RunCrashRuleTests() {
@@ -1051,5 +1146,10 @@ void RunCrashRuleTests() {
     crash_tests::TestFindingsFollowTheRecord();
     crash_tests::TestPerkEntryTypes();
     crash_tests::TestAllowanceByFinding();
+    crash_tests::TestRenumberKeepsIdentity();
+    crash_tests::TestForcedRestoreNotVouched();
+    crash_tests::TestRepairWithCount();
+    crash_tests::TestNeverSaved();
+    crash_tests::TestOwnerNamed();
     crash_tests::TestBethesdaPluginsHoldNone();
 }

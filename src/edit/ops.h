@@ -418,6 +418,7 @@ private:
     // What the journal has not written yet, in the order it happened: the ops applied, and the undos and redos of ops that
     // were journaled already (an op undone before any save never reaches the journal).
     std::vector<std::shared_ptr<JournalCapture>> pending_;
+    bool restoreVouched_ = false;  // a restore whose result matched its plan's SHA-256 (never by force alone): the crash check stands aside
     bool restoreWhole_ = false;  // a restore op put back a state it vouched for (its result SHA-256): the count guard stands aside
     bool otherOps_ = false;      // an op other than restore was applied
     StringsState strings_, savedStrings_;  // the edited plugin's tables, by language (loaded when an op needs them)
