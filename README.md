@@ -100,3 +100,56 @@ project isn't affiliated with or endorsed by Bethesda Softworks or ZeniMax Media
 
 GNU General Public License v3.0: see [`LICENSE`](LICENSE). Parts that came from other projects keep
 their own terms, listed in [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
+
+---
+
+<div align="center">
+
+### xQE & WHAM project family
+
+Tools for reading, editing and managing Skyrim mods. They share their readers and work well together.
+
+</div>
+
+<table align="center">
+<tr>
+<th>🧰 Apps</th>
+<th>📦 Packages</th>
+<th>🎮 Mods</th>
+</tr>
+<tr valign="top">
+<td>
+
+**[skyrim-query-engine](https://github.com/cecell/skyrim-query-engine)** (skqe)<br>
+<sub>Read any field of any plugin; load orders and assets as SQLite</sub>
+
+**[xqe-fomod-tool](https://github.com/cecell/xqe-fomod-tool)**<br>
+<sub>FOMOD installer management</sub>
+
+**[skqe-papyrus-decompiler](https://github.com/cecell/skqe-papyrus-decompiler)**<br>
+<sub>Papyrus script decompiler</sub>
+
+**[wham-nexus-api-tool](https://github.com/cecell/wham-nexus-api-tool)**<br>
+<sub>Nexus Mods from the command line</sub>
+
+**[wham-asset-manager](https://github.com/cecell/wham-asset-manager)**<br>
+<sub>Game assets in Windows Explorer</sub>
+
+</td>
+<td>
+
+**[beth-asset-metadata](https://github.com/cecell/beth-asset-metadata)**<br>
+<sub>Header facts from DDS, TGA, NIF and audio files</sub>
+
+**[bsa-reader](https://github.com/cecell/bsa-reader)**<br>
+<sub>Reads v103/104/105 BSA archives</sub>
+
+</td>
+<td>
+
+**[skyrim-which-plugin](https://github.com/cecell/skyrim-which-plugin)**<br>
+<sub>The <code>wp</code> console command: which plugin a form comes from</sub>
+
+</td>
+</tr>
+</table>
