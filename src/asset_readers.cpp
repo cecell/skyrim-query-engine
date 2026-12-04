@@ -1,6 +1,6 @@
 #include "asset_readers.h"
 
-#include <windows.h>
+#include "platform/platform.h"
 
 #include <cstring>
 
@@ -86,16 +86,10 @@ std::string NormalizePath(const std::string& utf8) {
         for (char c : utf8) s.push_back(c == '/' ? '\\' : static_cast<char>(tolower(static_cast<unsigned char>(c))));
     } else {
         // Invariant lower case through the wide form, as NTFS folds names.
-        int n = MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), nullptr, 0);
-        std::wstring w(n, L'\0');
-        MultiByteToWideChar(CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), w.data(), n);
-        if (n > 0)
-            LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_LOWERCASE, w.data(), n, w.data(), n, nullptr, nullptr, 0);
+        std::wstring w = platform::LowerInvariant(platform::FromUtf8(utf8));
         for (auto& c : w)
             if (c == L'/') c = L'\\';
-        int m = WideCharToMultiByte(CP_UTF8, 0, w.data(), n, nullptr, 0, nullptr, nullptr);
-        s.assign(m, '\0');
-        WideCharToMultiByte(CP_UTF8, 0, w.data(), n, s.data(), m, nullptr, nullptr);
+        s = platform::ToUtf8(w);
     }
     size_t lead = 0;
     while (lead < s.size() && s[lead] == '\\') ++lead;

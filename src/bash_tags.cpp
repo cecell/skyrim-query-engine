@@ -1,3 +1,4 @@
+#include "platform/platform.h"
 #include "bash_tags.h"
 
 #include "data_files.h"
@@ -257,7 +258,7 @@ std::vector<Value> SlotValues(const Table& table, const Rule& r, const SigMap& m
 }
 
 bool Table::LoadFile(const std::wstring& path, std::string* error) {
-    std::ifstream f(path, std::ios::binary);
+    std::ifstream f(skqe::platform::ResolveCase(path), std::ios::binary);
     if (!f) {
         *error = "cannot read bash_tags.csv";
         return false;

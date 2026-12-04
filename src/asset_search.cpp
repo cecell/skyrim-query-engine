@@ -1,6 +1,6 @@
 #include "asset_search.h"
 
-#include <windows.h>
+#include "platform/platform.h"
 
 #include <algorithm>
 #include <atomic>
@@ -19,13 +19,7 @@
 namespace skqe {
 namespace {
 
-std::string Utf8(const wchar_t* w, size_t len) {
-    if (!len) return {};
-    int n = WideCharToMultiByte(CP_UTF8, 0, w, static_cast<int>(len), nullptr, 0, nullptr, nullptr);
-    std::string s(n, ' ');
-    WideCharToMultiByte(CP_UTF8, 0, w, static_cast<int>(len), s.data(), n, nullptr, nullptr);
-    return s;
-}
+std::string Utf8(const wchar_t* w, size_t len) { return platform::ToUtf8(std::wstring_view(w, len)); }
 
 std::string Utf8(const std::wstring& w) { return Utf8(w.data(), w.size()); }
 
@@ -34,23 +28,9 @@ std::string LowerPath(std::string s) {
     return s;
 }
 
-std::wstring FullDir(const std::wstring& d) {
-    std::wstring in = d;
-    std::replace(in.begin(), in.end(), L'/', L'\\');
-    DWORD n = GetFullPathNameW(in.c_str(), 0, nullptr, nullptr);
-    if (!n) return in;
-    std::wstring out(n, L' ');
-    n = GetFullPathNameW(in.c_str(), n, out.data(), nullptr);
-    out.resize(n);
-    if (out.empty() || out.back() != L'\\') out.push_back(L'\\');
-    return out;
-}
+std::wstring FullDir(const std::wstring& d) { return platform::FullDir(d); }
 
-std::wstring LongPath(const std::wstring& p) {
-    if (p.compare(0, 4, L"\\\\?\\") == 0) return p;
-    if (p.compare(0, 2, L"\\\\") == 0) return L"\\\\?\\UNC\\" + p.substr(2);
-    return L"\\\\?\\" + p;
-}
+std::wstring LongPath(const std::wstring& p) { return platform::ExtendedPath(p); }
 
 bool Wildcard(const char* s, const char* p) {
     const char* star = nullptr;
@@ -181,7 +161,7 @@ bool AssetPathMatches(const std::string& path, const std::string& pattern) {
 }
 
 bool SearchFilters::LoadFile(const std::wstring& path, std::string* error) {
-    std::ifstream f(path, std::ios::binary);
+    std::ifstream f(skqe::platform::ResolveCase(path), std::ios::binary);
     if (!f) {
         *error = "cannot read " + Utf8(path);
         return false;
@@ -321,17 +301,12 @@ bool SearchFilters::Narrow(const std::string& pattern, std::vector<std::string>*
 std::vector<AssetSearchRoot> StagingRoots(const std::wstring& staging) {
     const std::wstring dir = FullDir(staging);
     std::vector<AssetSearchRoot> out;
-    WIN32_FIND_DATAW fd;
-    HANDLE f = FindFirstFileExW((dir + L"*").c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr,
-                                FIND_FIRST_EX_LARGE_FETCH);
-    if (f == INVALID_HANDLE_VALUE) return out;
-    do {
-        const std::wstring n = fd.cFileName;
-        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && n != L"." && n != L"..") out.push_back({dir + n, Utf8(n)});
-    } while (FindNextFileW(f, &fd));
-    FindClose(f);
+    std::vector<platform::DirEntry> all;
+    if (!platform::ListMatching(dir + L"*", &all)) return out;
+    for (const auto& e : all)
+        if (e.isDir) out.push_back({dir + e.name, Utf8(e.name)});
     std::sort(out.begin(), out.end(), [](const AssetSearchRoot& a, const AssetSearchRoot& b) {
-        return _stricmp(a.name.c_str(), b.name.c_str()) < 0;
+        return platform::CompareIgnoreCase(a.name.c_str(), b.name.c_str()) < 0;
     });
     return out;
 }
@@ -362,7 +337,7 @@ bool SearchAssets(const AssetSearchOptions& opt, AssetSearchResult* result, std:
     std::vector<std::wstring> bases;
     for (const auto& r : opt.roots) {
         bases.push_back(LongPath(FullDir(r.path)));
-        if (GetFileAttributesW(bases.back().c_str()) == INVALID_FILE_ATTRIBUTES) {
+        if (!platform::Exists(bases.back())) {
             *error = "no folder at " + Utf8(r.path);
             return false;
         }
@@ -394,66 +369,51 @@ bool SearchAssets(const AssetSearchOptions& opt, AssetSearchResult* result, std:
     JobQueue queue;
     for (int i = 0; i < static_cast<int>(opt.roots.size()); ++i) queue.Push({i, L""});
     auto lister = [&] {
-        std::vector<uint64_t> buf(64 * 1024 / 8);
+        std::vector<platform::DirEntry> entries;
         std::vector<Hit> mine;
         std::vector<std::pair<Id, Archive>> found;
         Job job;
         while (queue.Pop(&job)) {
             const std::wstring dir = bases[job.root] + job.rel;
-            HANDLE h = CreateFileW(dir.c_str(), FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                                   nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
-            if (h == INVALID_HANDLE_VALUE) {
-                warn("cannot open folder " + Utf8(dir.substr(4)));
+            uint32_t vol = 0;
+            if (!platform::ListDir(dir, &entries, &vol)) {
+                warn("cannot open folder " + Utf8(platform::ShownPath(dir)));
                 queue.Done();
                 continue;
             }
-            if (job.rel.empty()) {
-                BY_HANDLE_FILE_INFORMATION fi{};
-                if (GetFileInformationByHandle(h, &fi)) volumes[job.root] = fi.dwVolumeSerialNumber;
-            }
+            if (job.rel.empty()) volumes[job.root] = vol;
             const uint32_t volume = volumes[job.root];
-            FILE_INFO_BY_HANDLE_CLASS cls = FileIdBothDirectoryRestartInfo;
-            while (GetFileInformationByHandleEx(h, cls, buf.data(), static_cast<DWORD>(buf.size() * 8))) {
-                cls = FileIdBothDirectoryInfo;
-                auto* p = reinterpret_cast<const uint8_t*>(buf.data());
-                for (;;) {
-                    auto* e = reinterpret_cast<const FILE_ID_BOTH_DIR_INFO*>(p);
-                    const std::wstring name(e->FileName, e->FileNameLength / sizeof(wchar_t));
-                    if (name != L"." && name != L"..") {
-                        if (e->FileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-                            if (!(e->FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) && !opt.bsaOnly && !rootOnly &&
-                                (!job.rel.empty() || topFolders.empty() ||
-                                 std::binary_search(topFolders.begin(), topFolders.end(), LowerPath(Utf8(name)))))
-                                queue.Push({job.root, job.rel + name + L"\\"});
-                        } else {
-                            ++loose;
-                            const Id id{volume, static_cast<uint64_t>(e->FileId.QuadPart)};
-                            std::string shown = Utf8(job.rel + name);
-                            std::string key = LowerPath(shown);
-                            if (job.rel.empty() && key.size() > 4 && !key.compare(key.size() - 4, 4, ".bsa") &&
-                                (!opt.winnerRanks || opt.winnerRanks->count(key))) {
-                                Archive a;
-                                a.path = dir + name;
-                                a.name = shown;
-                                a.roots.push_back(job.root);
-                                found.push_back({id, std::move(a)});
-                            }
-                            if (!opt.bsaOnly && matches(key) && (!opt.filters || opt.filters->Allows(shown))) {
-                                Hit hit;
-                                hit.key = std::move(key);
-                                hit.shown = std::move(shown);
-                                hit.id = id;
-                                hit.root = job.root;
-                                hit.size = e->EndOfFile.QuadPart;
-                                mine.push_back(std::move(hit));
-                            }
-                        }
+            for (const auto& e : entries) {
+                const std::wstring& name = e.name;
+                if (e.isDir) {
+                    if (!e.isLink && !opt.bsaOnly && !rootOnly &&
+                        (!job.rel.empty() || topFolders.empty() ||
+                         std::binary_search(topFolders.begin(), topFolders.end(), LowerPath(Utf8(name)))))
+                        queue.Push({job.root, job.rel + name + L"\\"});
+                } else {
+                    ++loose;
+                    const Id id{volume, e.fileId};
+                    std::string shown = Utf8(job.rel + name);
+                    std::string key = LowerPath(shown);
+                    if (job.rel.empty() && key.size() > 4 && !key.compare(key.size() - 4, 4, ".bsa") &&
+                        (!opt.winnerRanks || opt.winnerRanks->count(key))) {
+                        Archive a;
+                        a.path = dir + name;
+                        a.name = shown;
+                        a.roots.push_back(job.root);
+                        found.push_back({id, std::move(a)});
                     }
-                    if (!e->NextEntryOffset) break;
-                    p += e->NextEntryOffset;
+                    if (!opt.bsaOnly && matches(key) && (!opt.filters || opt.filters->Allows(shown))) {
+                        Hit hit;
+                        hit.key = std::move(key);
+                        hit.shown = std::move(shown);
+                        hit.id = id;
+                        hit.root = job.root;
+                        hit.size = static_cast<int64_t>(e.size);
+                        mine.push_back(std::move(hit));
+                    }
                 }
             }
-            CloseHandle(h);
             queue.Done();
         }
         std::lock_guard<std::mutex> l(shared);
@@ -478,7 +438,7 @@ bool SearchAssets(const AssetSearchOptions& opt, AssetSearchResult* result, std:
         for (size_t i; (i = next.fetch_add(1)) < work.size();) {
             const Archive& a = *work[i].second;
             bsa::Reader r;
-            bsa::Status s = r.open(a.path);
+            bsa::Status s = r.open(platform::ResolveCase(a.path));
             if (s != bsa::Status::Ok) {
                 warn(a.name + " in " + opt.roots[a.roots[0]].name + ": " + bsa::to_string(s));
                 continue;
@@ -577,7 +537,7 @@ bool SearchAssets(const AssetSearchOptions& opt, AssetSearchResult* result, std:
         }
         std::stable_sort(ordered.begin(), ordered.end(), [](const auto& a, const auto& b) {
             if (a.second.archive.empty() != b.second.archive.empty()) return a.second.archive.empty();
-            return a.first != b.first ? a.first < b.first : _stricmp(a.second.archive.c_str(), b.second.archive.c_str()) < 0;
+            return a.first != b.first ? a.first < b.first : platform::CompareIgnoreCase(a.second.archive.c_str(), b.second.archive.c_str()) < 0;
         });
         for (auto& c : ordered) f.copies.push_back(std::move(c.second));
         result->files.push_back(std::move(f));

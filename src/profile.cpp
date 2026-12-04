@@ -1,6 +1,9 @@
 #include "profile.h"
 
-#include <windows.h>
+#include "platform/platform.h"
+#include "platform/fs.h"
+
+#include <cstring>
 
 #include <algorithm>
 #include <cctype>
@@ -37,19 +40,11 @@ std::string Lower(std::string s) {
 }
 
 std::wstring Widen1252(const std::string& s) {
-    if (s.empty()) return {};
-    int n = MultiByteToWideChar(1252, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
-    std::wstring w(static_cast<size_t>(n), L'\0');
-    MultiByteToWideChar(1252, 0, s.data(), static_cast<int>(s.size()), w.data(), n);
-    return w;
+    return platform::From1252(s);
 }
 
 std::string Narrow(const std::wstring& w) {
-    if (w.empty()) return {};
-    int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
-    std::string s(static_cast<size_t>(n), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), s.data(), n, nullptr, nullptr);
-    return s;
+    return platform::ToUtf8(w);
 }
 
 std::wstring LowerW(std::wstring s) {
@@ -59,13 +54,10 @@ std::wstring LowerW(std::wstring s) {
 
 bool IEquals(const std::string& a, const std::string& b) { return Lower(a) == Lower(b); }
 
-bool FileExists(const std::wstring& p) {
-    DWORD a = GetFileAttributesW(p.c_str());
-    return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
-}
+bool FileExists(const std::wstring& p) { return platform::IsFile(p); }
 
 bool ReadAll(const std::wstring& p, std::vector<uint8_t>* out) {
-    std::ifstream f(p, std::ios::binary);
+    std::ifstream f(skqe::platform::ResolveCase(p), std::ios::binary);
     if (!f) return false;
     out->assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
     return true;
@@ -73,11 +65,11 @@ bool ReadAll(const std::wstring& p, std::vector<uint8_t>* out) {
 
 bool SameBytes(const std::wstring& a, const std::wstring& b) {
     std::error_code ec;
-    const auto sa = fs::file_size(a, ec);
+    const auto sa = skqe::pfs::file_size(a, ec);
     if (ec) return false;
-    const auto sb = fs::file_size(b, ec);
+    const auto sb = skqe::pfs::file_size(b, ec);
     if (ec || sa != sb) return false;
-    std::ifstream fa(a, std::ios::binary), fb(b, std::ios::binary);
+    std::ifstream fa(skqe::platform::ResolveCase(a), std::ios::binary), fb(skqe::platform::ResolveCase(b), std::ios::binary);
     if (!fa || !fb) return false;
     std::vector<char> x(1 << 20), y(1 << 20);
     while (fa && fb) {
@@ -127,7 +119,7 @@ struct Profiler::Impl {
     Impl(const PatternCatalog& c, Options o) : cat(c), opt(std::move(o)) {
         masters = opt.masterCache ? opt.masterCache : std::make_shared<MasterCache>(cat, opt.masterCacheBytes);
         if (!opt.cccPath.empty()) {
-            std::ifstream f(opt.cccPath);
+            std::ifstream f(skqe::platform::ResolveCase(opt.cccPath));
             std::string line;
             while (std::getline(f, line)) {
                 while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
@@ -169,9 +161,9 @@ struct Profiler::Impl {
         *path = cands[0];
         for (size_t i = 1; i < cands.size(); ++i) {
             std::error_code ec;
-            const std::wstring key = LowerW(cands[0]) + L"|" + LowerW(cands[i]) + L"|" + std::to_wstring(fs::file_size(cands[0], ec)) + L"|" +
-                                     std::to_wstring(fs::file_size(cands[i], ec)) + L"|" + std::to_wstring(fs::last_write_time(cands[0], ec).time_since_epoch().count()) + L"|" +
-                                     std::to_wstring(fs::last_write_time(cands[i], ec).time_since_epoch().count());
+            const std::wstring key = LowerW(cands[0]) + L"|" + LowerW(cands[i]) + L"|" + std::to_wstring(skqe::pfs::file_size(cands[0], ec)) + L"|" +
+                                     std::to_wstring(skqe::pfs::file_size(cands[i], ec)) + L"|" + std::to_wstring(skqe::pfs::last_write_time(cands[0], ec).time_since_epoch().count()) + L"|" +
+                                     std::to_wstring(skqe::pfs::last_write_time(cands[i], ec).time_since_epoch().count());
             auto it = sameCache.find(key);
             if (it == sameCache.end()) it = sameCache.emplace(key, SameBytes(cands[0], cands[i])).first;
             if (!it->second) {
@@ -1028,7 +1020,8 @@ std::string Num(double d) {
 struct Table {
     FILE* f = nullptr;
     bool Open(const fs::path& p, const char* header) {
-        if (_wfopen_s(&f, p.c_str(), L"wb") != 0 || !f) return false;
+        f = platform::OpenFile(p, "wb");
+        if (!f) return false;
         fputs(header, f);
         fputc('\n', f);
         return true;
@@ -1056,7 +1049,7 @@ struct TableWriter::Impl {
 
 TableWriter::TableWriter(const std::wstring& dir, const std::string& suffix) : impl_(new Impl) {
     std::error_code ec;
-    fs::create_directories(dir, ec);
+    skqe::pfs::create_directories(dir, ec);
     const std::wstring sfx = suffix.empty() ? L"" : L"." + std::wstring(suffix.begin(), suffix.end());
     auto open = [&](Table& t, const wchar_t* name, const char* header) {
         if (impl_->error.empty() && !t.Open(fs::path(dir) / (std::wstring(name) + sfx + L".csv"), header))

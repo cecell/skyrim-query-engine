@@ -5,7 +5,8 @@
 // by its path; a root_id by its root path), hashed to 64 bits per row.
 #include "asset_build.h"
 
-#include <windows.h>
+#include "platform/platform.h"
+#include "platform/sqlite_open.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -121,7 +122,7 @@ struct Side {
     }
 
     bool Read() {
-        if (sqlite3_open16(file.c_str(), &db) != SQLITE_OK) {
+        if (skqe::SqliteOpen16(file, &db) != SQLITE_OK) {
             error = "cannot open";
             return false;
         }

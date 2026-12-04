@@ -1,7 +1,7 @@
 // skqe invalid-refs: see invalid_refs.h.
 #include "invalid_refs.h"
 
-#include <windows.h>
+#include "platform/platform.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -19,19 +19,11 @@ namespace skqe {
 namespace {
 
 std::string ToUtf8(const std::wstring& w) {
-    if (w.empty()) return {};
-    int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
-    std::string s(static_cast<size_t>(n), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), s.data(), n, nullptr, nullptr);
-    return s;
+    return platform::ToUtf8(w);
 }
 
 std::wstring ToWide(const std::string& s) {
-    if (s.empty()) return {};
-    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
-    std::wstring w(static_cast<size_t>(n), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), w.data(), n);
-    return w;
+    return platform::FromUtf8(s);
 }
 
 std::string Lower(std::string s) {
@@ -52,7 +44,7 @@ struct RoDb {
         if (h) sqlite3_close(h);
     }
     bool Open(const std::wstring& path, std::string* error) {
-        if (GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        if (!platform::Exists(path)) {
             *error = "no such file: " + ToUtf8(path);
             return false;
         }
@@ -112,7 +104,7 @@ std::wstring NewestPluginSnapshot() {
     if (dir.empty()) return {};
     std::error_code ec;
     std::wstring best, bestName;
-    for (const auto& e : std::filesystem::directory_iterator(std::filesystem::path(ToWide(dir)), ec)) {
+    for (const auto& e : std::filesystem::directory_iterator(platform::ResolveCase(ToWide(dir)), ec)) {
         if (!e.is_regular_file(ec)) continue;
         const std::wstring name = e.path().filename().wstring();
         ParsedName p;
@@ -125,28 +117,30 @@ std::wstring NewestPluginSnapshot() {
     return best;
 }
 
-// "2026-11-24T19:16:45Z" -> FILETIME (UTC). False when it doesn't parse.
-bool ParseUtc(const std::string& s, FILETIME* ft) {
-    SYSTEMTIME t{};
+// "2026-11-24T19:16:45Z" -> FILETIME units (UTC). False when it doesn't parse.
+bool ParseUtc(const std::string& s, int64_t* ft) {
+    std::tm t{};
     int y, mo, d, h, mi, se;
-    if (sscanf_s(s.c_str(), "%d-%d-%dT%d:%d:%d", &y, &mo, &d, &h, &mi, &se) != 6) return false;
-    t.wYear = static_cast<WORD>(y);
-    t.wMonth = static_cast<WORD>(mo);
-    t.wDay = static_cast<WORD>(d);
-    t.wHour = static_cast<WORD>(h);
-    t.wMinute = static_cast<WORD>(mi);
-    t.wSecond = static_cast<WORD>(se);
-    return SystemTimeToFileTime(&t, ft) != 0;
+    if (sscanf(s.c_str(), "%d-%d-%dT%d:%d:%d", &y, &mo, &d, &h, &mi, &se) != 6) return false;
+    if (mo < 1 || mo > 12 || d < 1 || d > 31 || h > 23 || mi > 59 || se > 59) return false;  // SystemTimeToFileTime's checks
+    t.tm_year = y - 1900;
+    t.tm_mon = mo - 1;
+    t.tm_mday = d;
+    t.tm_hour = h;
+    t.tm_min = mi;
+    t.tm_sec = se;
+    const time_t u = platform::TimeFromUtc(&t);
+    if (u == static_cast<time_t>(-1)) return false;
+    *ft = platform::FileTimeFromUnix(u);
+    return true;
 }
 
 // The load order file was written after the build.
 bool LoadOrderNewer(const std::string& file, const std::string& builtAt) {
-    FILETIME built;
-    WIN32_FILE_ATTRIBUTE_DATA fa;
-    if (file.empty() || !ParseUtc(builtAt, &built) ||
-        !GetFileAttributesExW(ToWide(file).c_str(), GetFileExInfoStandard, &fa))
-        return false;
-    return CompareFileTime(&fa.ftLastWriteTime, &built) > 0;
+    int64_t built = 0;
+    platform::FileInfo fa;
+    if (file.empty() || !ParseUtc(builtAt, &built) || !platform::Stat(ToWide(file), &fa)) return false;
+    return fa.writeTime > built;
 }
 
 std::string CsvField(const std::string& s) {

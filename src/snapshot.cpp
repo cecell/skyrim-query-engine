@@ -1,7 +1,7 @@
 #include "snapshot.h"
 
-#include <windows.h>
-#include <shellapi.h>
+#include "platform/platform.h"
+#include "platform/fs.h"
 
 #include <algorithm>
 #include <cctype>
@@ -22,19 +22,11 @@ namespace {
 namespace fs = std::filesystem;
 
 std::string Utf8(const std::wstring& w) {
-    if (w.empty()) return {};
-    int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
-    std::string s(static_cast<size_t>(n), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), s.data(), n, nullptr, nullptr);
-    return s;
+    return platform::ToUtf8(w);
 }
 
 std::wstring Widen(const std::string& s) {
-    if (s.empty()) return {};
-    int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0);
-    std::wstring w(static_cast<size_t>(n), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), w.data(), n);
-    return w;
+    return platform::FromUtf8(s);
 }
 
 bool Digits(const std::string& s, size_t from, size_t n) {
@@ -65,10 +57,11 @@ bool IsValidStamp(const std::string& s) {
 }
 
 std::string NowStamp() {
-    SYSTEMTIME t;
-    GetLocalTime(&t);
+    std::tm t{};
+    platform::LocalTime(std::time(nullptr), &t);
     char b[32];
-    snprintf(b, sizeof(b), "%04d-%02d-%02d_%02d%02d%02d", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
+    snprintf(b, sizeof(b), "%04d-%02d-%02d_%02d%02d%02d", t.tm_year + 1900, t.tm_mon + 1, t.tm_mday, t.tm_hour, t.tm_min,
+             t.tm_sec);
     return b;
 }
 
@@ -76,12 +69,12 @@ bool ResolveStamp(const std::string& flag, std::string* stamp, std::string* erro
     std::string s = flag;
     const char* what = "--stamp";
     if (s.empty()) {
-        char env[64];
-        DWORD n = GetEnvironmentVariableA("SKQE_BUILD_STAMP", env, sizeof(env));
-        if (n > 0 && n < sizeof(env)) {
+        std::string env;
+        const bool set = platform::GetEnvUtf8("SKQE_BUILD_STAMP", &env) && !env.empty();
+        if (set && env.size() < 64) {
             s = env;
             what = "SKQE_BUILD_STAMP";
-        } else if (n >= sizeof(env)) {
+        } else if (set) {
             *error = "SKQE_BUILD_STAMP is not a stamp (YYYY-MM-DD_HHMMSS)";
             return false;
         }
@@ -149,16 +142,15 @@ bool ResolveOutPath(const std::wstring& out, const std::wstring& outputDir, cons
         if (outputDir.empty()) return true;  // the caller decides
         folder = outputDir;
     } else {
-        const DWORD a = GetFileAttributesW(out.c_str());
-        if (a == INVALID_FILE_ATTRIBUTES || !(a & FILE_ATTRIBUTE_DIRECTORY)) {
+        if (!platform::IsDir(out)) {
             *path = out;  // a file path: as before
             return true;
         }
         folder = out;
     }
     std::error_code ec;
-    fs::create_directories(folder, ec);
-    if (ec && !fs::is_directory(folder)) {
+    skqe::pfs::create_directories(folder, ec);
+    if (ec && !skqe::pfs::is_directory(folder)) {
         *error = "cannot create the folder " + Utf8(folder) + ": " + ec.message();
         return false;
     }
@@ -172,9 +164,9 @@ namespace {
 // Whether two paths name the same file as far as text goes: full paths, compared without regard to case.
 bool SamePathText(const std::wstring& a, const std::wstring& b) {
     std::error_code ec;
-    const std::wstring fa = fs::absolute(fs::path(a), ec).lexically_normal().wstring();
-    const std::wstring fb = fs::absolute(fs::path(b), ec).lexically_normal().wstring();
-    return CompareStringOrdinal(fa.c_str(), static_cast<int>(fa.size()), fb.c_str(), static_cast<int>(fb.size()), TRUE) == CSTR_EQUAL;
+    const std::wstring fa = skqe::pfs::absolute(fs::path(a), ec).lexically_normal().wstring();
+    const std::wstring fb = skqe::pfs::absolute(fs::path(b), ec).lexically_normal().wstring();
+    return platform::EqualsIgnoreCase(fa, fb);
 }
 
 }  // namespace
@@ -192,20 +184,6 @@ std::wstring StatsPath(const std::wstring& db) {
 
 // ---------------------------------------------------------------- recycling
 
-namespace {
-
-bool ReadDword(HKEY root, const std::wstring& key, const wchar_t* name, DWORD* v) {
-    HKEY h = nullptr;
-    if (RegOpenKeyExW(root, key.c_str(), 0, KEY_READ, &h) != ERROR_SUCCESS) return false;
-    DWORD type = 0, size = sizeof(DWORD), val = 0;
-    const bool ok = RegQueryValueExW(h, name, nullptr, &type, reinterpret_cast<BYTE*>(&val), &size) == ERROR_SUCCESS && type == REG_DWORD;
-    RegCloseKey(h);
-    if (ok) *v = val;
-    return ok;
-}
-
-}  // namespace
-
 uint64_t DefaultRecycleCapacity(uint64_t volumeBytes) {
     // Windows' default bin size when the volume has no MaxCapacity value: 10% of the first 40 GB of the volume plus 5% of
     // the rest. Decimal GB here, which is a little smaller than 40 GiB: wrong on the small side is the safe side.
@@ -222,88 +200,27 @@ bool RecycleBlockedByPolicy(int64_t userValue, int64_t machineValue) {
 bool PathTooLongForBin(const std::wstring& fullPath) {
     // The shell's delete (and the bin) work with paths shorter than MAX_PATH; a longer one is deleted for good or
     // refused, depending on the Windows version, so it is never offered. A little margin for the bin's own names.
-    return fullPath.size() >= MAX_PATH - 12;
+    const size_t max = platform::RecycleMaxPath();
+    return max != 0 && fullPath.size() >= max;
 }
 
 bool RecycleToBin(const std::wstring& path, std::string* why) {
     std::error_code ec;
-    const fs::path full = fs::absolute(path, ec);
+    const fs::path full = skqe::pfs::absolute(path, ec);
     if (PathTooLongForBin(full.wstring())) {
-        *why = "its path is longer than the " + std::to_string(MAX_PATH - 12) +
+        *why = "its path is longer than the " + std::to_string(platform::RecycleMaxPath()) +
                " characters the shell's Recycle Bin delete handles (Windows would delete it for good); move it by hand";
         return false;
     }
-    const int64_t size = static_cast<int64_t>(fs::file_size(full, ec));
+    const int64_t size = static_cast<int64_t>(skqe::pfs::file_size(platform::ResolveCase(full), ec));
     if (ec) {
         *why = "cannot read the size of " + Utf8(path);
         return false;
     }
-    {
-        const wchar_t* pol = L"Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\Explorer";
-        DWORD u = 0, m = 0;
-        const int64_t uv = ReadDword(HKEY_CURRENT_USER, pol, L"NoRecycleFiles", &u) ? static_cast<int64_t>(u) : -1;
-        const int64_t mv = ReadDword(HKEY_LOCAL_MACHINE, pol, L"NoRecycleFiles", &m) ? static_cast<int64_t>(m) : -1;
-        if (RecycleBlockedByPolicy(uv, mv)) {
-            *why = "the NoRecycleFiles policy is set: Windows deletes files at once instead of using the Recycle Bin";
-            return false;
-        }
-    }
-    wchar_t root[MAX_PATH] = {};
-    if (!GetVolumePathNameW(full.c_str(), root, MAX_PATH)) {
-        *why = "cannot find the volume of " + Utf8(path);
-        return false;
-    }
-    if (GetDriveTypeW(root) != DRIVE_FIXED) {
-        *why = "its drive has no Recycle Bin";
-        return false;
-    }
-    // The bin's limit on this volume (Explorer's Recycle Bin properties; Windows' default when the volume has none).
-    wchar_t guid[MAX_PATH] = {};
-    std::wstring key = L"Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\BitBucket";
-    DWORD nuke = 0, maxMb = 0;
-    bool haveMax = false;
-    if (GetVolumeNameForVolumeMountPointW(root, guid, MAX_PATH)) {
-        const std::wstring g = guid;
-        const size_t a = g.find(L'{'), b = g.find(L'}');
-        if (a != std::wstring::npos && b != std::wstring::npos) {
-            const std::wstring vkey = key + L"\\Volume\\" + g.substr(a, b - a + 1);
-            ReadDword(HKEY_CURRENT_USER, vkey, L"NukeOnDelete", &nuke);
-            haveMax = ReadDword(HKEY_CURRENT_USER, vkey, L"MaxCapacity", &maxMb);
-        }
-    }
-    DWORD globalNuke = 0;
-    if (ReadDword(HKEY_CURRENT_USER, key, L"NukeOnDelete", &globalNuke) && globalNuke) nuke = 1;
-    if (nuke) {
-        *why = "the Recycle Bin of its drive is set to delete files at once";
-        return false;
-    }
-    ULARGE_INTEGER total = {};
-    if (!GetDiskFreeSpaceExW(root, nullptr, &total, nullptr)) {
-        *why = "cannot read the size of its drive";
-        return false;
-    }
-    const uint64_t limit = haveMax ? static_cast<uint64_t>(maxMb) * 1024 * 1024 : DefaultRecycleCapacity(total.QuadPart);
-    if (static_cast<uint64_t>(size) > limit) {
-        *why = "it is bigger than the Recycle Bin allows (" + Human(size) + " > " + Human(static_cast<int64_t>(limit)) + ")";
-        return false;
-    }
-    // The shell's undoable delete; the path ends in two NULs.
-    std::wstring from = full.wstring();
-    from.push_back(L'\0');
-    from.push_back(L'\0');
-    SHFILEOPSTRUCTW op = {};
-    op.wFunc = FO_DELETE;
-    op.pFrom = from.c_str();
-    op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT | FOF_NOCONFIRMMKDIR;
-    const int rc = SHFileOperationW(&op);
-    if (rc != 0 || op.fAnyOperationsAborted) {
-        char b[64];
-        snprintf(b, sizeof(b), "the shell refused (code 0x%X)", rc);
-        *why = b;
-        return false;
-    }
-    if (GetFileAttributesW(full.c_str()) != INVALID_FILE_ATTRIBUTES) {
-        *why = "the file is still there after the shell's delete";
+    uint64_t limit = 0;
+    if (!platform::RecycleFile(full, static_cast<uint64_t>(size), why, &limit)) {
+        if (limit)
+            *why = "it is bigger than the Recycle Bin allows (" + Human(size) + " > " + Human(static_cast<int64_t>(limit)) + ")";
         return false;
     }
     return true;
@@ -336,14 +253,11 @@ bool ParseOrphanName(const std::wstring& fileName, ParsedName* out) {
 // Old enough (mtime) and not held open by a running build (an exclusive write open succeeds).
 bool OrphanIsStale(const fs::path& p, int64_t minAgeSeconds) {
     std::error_code ec;
-    const auto mt = fs::last_write_time(p, ec);
+    const auto mt = skqe::pfs::last_write_time(p, ec);
     if (ec) return false;
     const auto age = std::chrono::duration_cast<std::chrono::seconds>(fs::file_time_type::clock::now() - mt).count();
     if (age < minAgeSeconds) return false;
-    HANDLE h = CreateFileW(p.c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return false;  // in use (or not ours to touch): leave it
-    CloseHandle(h);
-    return true;
+    return platform::NotInUse(p);  // in use (or not ours to touch): leave it
 }
 
 bool SamePath(const std::wstring& a, const std::wstring& b) { return !a.empty() && !b.empty() && SamePathText(a, b); }
@@ -363,7 +277,7 @@ PruneResult PruneSnapshots(const std::wstring& dir, int64_t limitBytes, const st
     };
     std::map<std::string, std::vector<Item>> sets;  // stamp -> files (a std::map sorts the stamps: oldest first)
     std::string newest;                              // the newest stamp with a real snapshot file (an orphan alone does not count)
-    for (fs::recursive_directory_iterator it(dir, fs::directory_options::skip_permission_denied, ec), end; !ec && it != end; it.increment(ec)) {
+    for (fs::recursive_directory_iterator it(skqe::platform::ResolveCase(dir), fs::directory_options::skip_permission_denied, ec), end; !ec && it != end; it.increment(ec)) {
         std::error_code e2;
         if (!it->is_regular_file(e2)) continue;
         const int64_t size = static_cast<int64_t>(it->file_size(e2));
@@ -389,7 +303,7 @@ PruneResult PruneSnapshots(const std::wstring& dir, int64_t limitBytes, const st
     // Never touched: this run's set, the set of the file just written, and the newest set in the folder.
     std::set<std::string> keep = {keepStamp, newest};
     ParsedName kp;
-    if (!opt.keepFile.empty() && ParseSnapshotName(fs::path(opt.keepFile).filename().wstring(), &kp)) keep.insert(kp.stamp);
+    if (!opt.keepFile.empty() && ParseSnapshotName(platform::FileNameOf(opt.keepFile), &kp)) keep.insert(kp.stamp);
     for (auto& [stamp, files] : sets) {
         if (r.folderBytesAfter <= limitBytes) break;
         if (keep.count(stamp)) continue;
@@ -399,7 +313,7 @@ PruneResult PruneSnapshots(const std::wstring& dir, int64_t limitBytes, const st
             if (SamePath(f.path, opt.keepFile)) continue;
             std::string why;
             if (!recycle(f.path, &why)) {
-                r.warning = "cannot move " + Utf8(fs::path(f.path).filename().wstring()) + " to the Recycle Bin: " + why +
+                r.warning = "cannot move " + Utf8(platform::FileNameOf(f.path)) + " to the Recycle Bin: " + why +
                             "; pruning stopped, nothing was deleted for good";
                 return r;
             }
@@ -475,9 +389,9 @@ bool BuildStatsText(const StatsInput& in, std::string* text, std::string* error)
     std::string t;
     auto line = [&](const std::string& s) { t += s + "\n"; };
     std::error_code ec;
-    const int64_t fileSize = static_cast<int64_t>(fs::file_size(in.db, ec));
+    const int64_t fileSize = static_cast<int64_t>(skqe::pfs::file_size(in.db, ec));
 
-    line("file: " + Utf8(fs::path(in.db).filename().wstring()));
+    line("file: " + Utf8(platform::FileNameOf(in.db)));
     line("kind: " + in.kind);
     line("stamp: " + in.stamp);
     line("skqe: " + in.version + (in.commit.empty() ? "" : " (commit " + in.commit + ")"));
@@ -544,9 +458,9 @@ bool BuildStatsText(const StatsInput& in, std::string* text, std::string* error)
              Human(in.pruned->folderBytesAfter));
         line("not prunable: " + Human(in.pruned->notPrunableBytes) +
              " (files and folders skqe never removes: other names, subfolders, temp files of a build in progress or under an hour old)");
-        for (const auto& o : in.pruned->orphans) line("orphan temp file of an interrupted build: " + Utf8(fs::path(o).filename().wstring()));
+        for (const auto& o : in.pruned->orphans) line("orphan temp file of an interrupted build: " + Utf8(platform::FileNameOf(o)));
         if (in.pruned->moved.empty()) line("moved to the Recycle Bin: none");
-        for (const auto& m : in.pruned->moved) line("moved to the Recycle Bin: " + Utf8(fs::path(m).filename().wstring()));
+        for (const auto& m : in.pruned->moved) line("moved to the Recycle Bin: " + Utf8(platform::FileNameOf(m)));
         if (!in.pruned->warning.empty()) line("warning: " + in.pruned->warning);
     }
 
@@ -565,8 +479,8 @@ bool WriteStatsFile(const StatsInput& in, std::wstring* written, std::string* er
         *error = "the stats file would be the database itself: " + Utf8(path);
         return false;
     }
-    FILE* f = nullptr;
-    if (_wfopen_s(&f, path.c_str(), L"wb") != 0 || !f) {
+    FILE* f = platform::OpenFile(path, "wb");
+    if (!f) {
         *error = "cannot write " + Utf8(path);
         return false;
     }

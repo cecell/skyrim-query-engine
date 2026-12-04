@@ -1,6 +1,4 @@
-#include "strings.h"
-
-#include <windows.h>
+#include "string_tables.h"
 
 #include <bsa/reader.hpp>
 
@@ -8,6 +6,7 @@
 #include <vector>
 
 #include "pattern_value.h"
+#include "platform/platform.h"
 
 namespace skqe {
 
@@ -44,26 +43,14 @@ void PutU32(std::vector<uint8_t>* out, uint32_t v) {
 }
 
 bool ReadWholeFile(const std::wstring& path, std::vector<uint8_t>* out) {
-    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-                           OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return false;
-    LARGE_INTEGER size{};
-    bool ok = GetFileSizeEx(h, &size) && size.QuadPart >= 0 && static_cast<uint64_t>(size.QuadPart) <= kMaxStringsFile;
-    if (ok) {
-        out->resize(static_cast<size_t>(size.QuadPart));
-        DWORD got = 0;
-        ok = out->empty() ||
-             (ReadFile(h, out->data(), static_cast<DWORD>(out->size()), &got, nullptr) && got == out->size());
-    }
-    CloseHandle(h);
-    return ok;
+    return platform::ReadWholeFile(path, out, kMaxStringsFile);
 }
 
 // One file from a BSA, through bsa-reader: open, read, close (a mapping held
 // open would stop other tools rewriting the archive). Any failure is a miss.
 bool ReadFromBsa(const std::wstring& bsaPath, const std::string& path, std::vector<uint8_t>* out) {
     bsa::Reader r;
-    if (r.open(bsaPath) != bsa::Status::Ok) return false;
+    if (r.open(platform::ResolveCase(bsaPath)) != bsa::Status::Ok) return false;
     bsa::Entry e;
     return r.find(path, e) == bsa::Status::Ok && r.read(e, *out, kMaxStringsFile) == bsa::Status::Ok;
 }
@@ -76,9 +63,7 @@ void AddDamage(StringFile* out, const std::string& why) {
 }  // namespace
 
 std::string StringFile::Where() const {
-    int n = WideCharToMultiByte(CP_UTF8, 0, path.c_str(), -1, nullptr, 0, nullptr, nullptr);
-    std::string s(static_cast<size_t>(n > 0 ? n - 1 : 0), '\0');
-    if (n > 1) WideCharToMultiByte(CP_UTF8, 0, path.c_str(), -1, s.data(), n, nullptr, nullptr);
+    const std::string s = platform::ToUtf8(path);
     return inBsa ? s + "|" + member : s;
 }
 
@@ -159,30 +144,26 @@ void FindStringFile(const std::wstring& dir, const std::string& pluginBaseName, 
     std::string ext;
     for (const char* p = StringsExt(c); *p; ++p) ext += static_cast<char>(tolower(static_cast<unsigned char>(*p)));
     std::string fn = base + "_" + lang + "." + ext;
-    int n = MultiByteToWideChar(CP_UTF8, 0, fn.c_str(), -1, nullptr, 0);
-    std::wstring wfn(static_cast<size_t>(n > 0 ? n - 1 : 0), L'\0');
-    if (n > 1) MultiByteToWideChar(CP_UTF8, 0, fn.c_str(), -1, wfn.data(), n);
-    n = MultiByteToWideChar(CP_UTF8, 0, base.c_str(), -1, nullptr, 0);
-    std::wstring wbase(static_cast<size_t>(n > 0 ? n - 1 : 0), L'\0');
-    if (n > 1) MultiByteToWideChar(CP_UTF8, 0, base.c_str(), -1, wbase.data(), n);
-    std::wstring loose = dir + L"Strings\\" + wfn;
+    const std::wstring wfn = platform::FromUtf8(fn);
+    const std::wstring wbase = platform::FromUtf8(base);
+    const std::wstring strings = dir + L"Strings" + platform::kSep;
+    std::wstring loose = strings + wfn;
     if (ReadWholeFile(loose, &out->bytes)) {
         out->found = true;
         out->path = loose;
         // The name as it is on disk, for messages.
-        WIN32_FIND_DATAW fd;
-        HANDLE h = FindFirstFileW(loose.c_str(), &fd);
-        if (h != INVALID_HANDLE_VALUE) {
-            out->path = dir + L"Strings\\" + fd.cFileName;
-            FindClose(h);
-        }
+        // (Linux: the whole path as on disk, as the case-insensitive lookup found it.)
+        const std::wstring real = platform::ResolveCase(loose).wstring();
+        const std::wstring onDisk = platform::NameOnDisk(loose);
+        if (real != loose) out->path = real;
+        else if (!onDisk.empty()) out->path = strings + onDisk;
     } else {
         for (const std::wstring& bsa : {dir + wbase + L".bsa", dir + L"Skyrim - Interface.bsa"}) {
             out->bytes.clear();
             if (ReadFromBsa(bsa, "strings\\" + fn, &out->bytes)) {
                 out->found = true;
                 out->inBsa = true;
-                out->path = bsa;
+                out->path = platform::ResolveCase(bsa).wstring();
                 out->member = "strings\\" + fn;
                 break;
             }

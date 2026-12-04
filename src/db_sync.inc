@@ -63,24 +63,9 @@ int64_t QueryInt(Db& db, const std::string& sql, int64_t fallback = -1) {
 
 // The CRC-32 of a whole file (as DecodePlugin computes it), or -1.
 int64_t FileCrc(const std::wstring& path) {
-    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-                           OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return -1;
-    LARGE_INTEGER size{};
-    GetFileSizeEx(h, &size);
-    int64_t result = -1;
-    HANDLE m = size.QuadPart > 0 ? CreateFileMappingW(h, nullptr, PAGE_READONLY, 0, 0, nullptr) : nullptr;
-    if (m) {
-        if (const void* v = MapViewOfFile(m, FILE_MAP_READ, 0, 0, 0)) {
-            result = Crc32(static_cast<const uint8_t*>(v), static_cast<size_t>(size.QuadPart));
-            UnmapViewOfFile(v);
-        }
-        CloseHandle(m);
-    } else if (size.QuadPart == 0) {
-        result = Crc32(nullptr, 0);
-    }
-    CloseHandle(h);
-    return result;
+    platform::MappedFile m;
+    if (!m.Open(path)) return -1;
+    return Crc32(m.data(), m.size());
 }
 
 // Positions (into `seq`) of one longest strictly increasing subsequence.
@@ -257,7 +242,7 @@ int SyncDb(const SyncOptions& opt, std::string* error, SyncResult* result) {
     SyncResult localResult;
     SyncResult& res = result ? *result : localResult;
     res = SyncResult();
-    if (GetFileAttributesW(opt.db.c_str()) == INVALID_FILE_ATTRIBUTES) {
+    if (!platform::Exists(opt.db)) {
         *error = "no database at " + Utf8(opt.db);
         return 1;
     }
@@ -348,8 +333,7 @@ int SyncDb(const SyncOptions& opt, std::string* error, SyncResult* result) {
     // A database built from an MO2 setup (build-db --mo2): its plugins are the profile's virtual Data, not the Data folder's
     // alone. The load order stays what was recorded (the profile's plugins.txt) unless --load-order or --plugins gave another.
     if (!mo2Instance.empty()) {
-        const DWORD attr = GetFileAttributesW(Widen(mo2Instance).c_str());
-        if (attr == INVALID_FILE_ATTRIBUTES || !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
+        if (!platform::IsDir(Widen(mo2Instance))) {
             *error = "the database was built from the MO2 instance " + mo2Instance + " (profile " + mo2Profile +
                      "), which no longer exists; restore it or rebuild the database";
             return 2;

@@ -1,6 +1,6 @@
 #include "plugin.h"
 
-#include <windows.h>
+#include "platform/platform.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -17,23 +17,8 @@ uint16_t U16(const uint8_t* p) { return static_cast<uint16_t>(p[0] | (p[1] << 8)
 // Header text and file names: UTF-8 when the bytes already are, otherwise
 // Windows-1252 (what the CK writes) converted to UTF-8.
 std::string ToUtf8(const std::string& bytes) {
-    if (bytes.empty()) return bytes;
-    int n = static_cast<int>(bytes.size());
-    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, bytes.data(), n, nullptr, 0) > 0) return bytes;
-    int wn = MultiByteToWideChar(1252, 0, bytes.data(), n, nullptr, 0);
-    std::wstring w(wn, L'\0');
-    MultiByteToWideChar(1252, 0, bytes.data(), n, w.data(), wn);
-    int un = WideCharToMultiByte(CP_UTF8, 0, w.data(), wn, nullptr, 0, nullptr, nullptr);
-    std::string out(un, '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w.data(), wn, out.data(), un, nullptr, nullptr);
-    return out;
-}
-
-std::string Narrow1252(const std::wstring& w) {
-    int n = WideCharToMultiByte(1252, 0, w.c_str(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
-    std::string s(n, '\0');
-    WideCharToMultiByte(1252, 0, w.c_str(), static_cast<int>(w.size()), s.data(), n, nullptr, nullptr);
-    return s;
+    if (bytes.empty() || platform::IsUtf8(bytes)) return bytes;
+    return platform::ToUtf8(platform::From1252(bytes));
 }
 
 bool ParseHex8(const std::string& s, size_t start, uint32_t* out) {
@@ -51,11 +36,7 @@ bool ParseHex8(const std::string& s, size_t start, uint32_t* out) {
 
 }  // namespace
 
-Plugin::~Plugin() {
-    if (mapped_) UnmapViewOfFile(data_);
-    if (mapping_) CloseHandle(mapping_);
-    if (file_ && file_ != INVALID_HANDLE_VALUE) CloseHandle(file_);
-}
+Plugin::~Plugin() = default;
 
 std::unique_ptr<Plugin> Plugin::Open(const std::wstring& path, const PatternCatalog& catalog, std::string* error,
                                      const std::string& language) {
@@ -63,46 +44,26 @@ std::unique_ptr<Plugin> Plugin::Open(const std::wstring& path, const PatternCata
     p->catalog_ = &catalog;
     size_t slash = path.find_last_of(L"\\/");
     p->dir_ = path.substr(0, slash + 1);
-    p->name_ = Narrow1252(path.substr(slash + 1));
+    p->name_ = platform::To1252(path.substr(slash + 1));
 
     // An absolute drive path of MAX_PATH characters or more needs the \\?\ form to open at all (no other path is changed).
-    std::wstring openPath = path;
-    if (path.size() >= MAX_PATH && path.size() > 2 && path[1] == L':' && (path[2] == L'\\' || path[2] == L'/') && path.compare(0, 4, L"\\\\?\\") != 0) {
-        for (auto& c : openPath)
-            if (c == L'/') c = L'\\';
-        openPath = L"\\\\?\\" + openPath;
-    }
-    p->file_ = CreateFileW(openPath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-                           OPEN_EXISTING, 0, nullptr);
-    if (p->file_ == INVALID_HANDLE_VALUE) {
-        *error = "cannot open the file";
+    p->map_ = std::make_unique<platform::MappedFile>();
+    bool cannotOpen = false;
+    if (!p->map_->Open(platform::LongPath(path, platform::kMaxPath), &cannotOpen)) {
+        *error = cannotOpen ? "cannot open the file" : "cannot read the file";
         return nullptr;
     }
-    LARGE_INTEGER size{};
-    GetFileSizeEx(p->file_, &size);
-    p->size_ = static_cast<size_t>(size.QuadPart);
+    p->size_ = p->map_->size();
     if (p->size_ < 24) {
         *error = "not a plugin";
         return nullptr;
     }
-    p->mapping_ = CreateFileMappingW(p->file_, nullptr, PAGE_READONLY, 0, 0, nullptr);
-    if (p->mapping_) p->data_ = static_cast<const uint8_t*>(MapViewOfFile(p->mapping_, FILE_MAP_READ, 0, 0, 0));
-    if (!p->data_) {
-        *error = "cannot read the file";
-        return nullptr;
-    }
-    p->mapped_ = true;
+    p->data_ = p->map_->data();
     if (!p->Parse(error)) return nullptr;
     if (p->localized_) {
         std::string base = p->name_.substr(0, p->name_.find_last_of('.'));
         // The string tables sit beside the plugin: a long folder name (MAX_PATH less room for the file name) needs the \?\ form as the plugin's own open does.
-        std::wstring dir = p->dir_;
-        if (dir.size() >= MAX_PATH - 40 && dir.size() > 2 && dir[1] == L':' && (dir[2] == L'\\' || dir[2] == L'/') && dir.compare(0, 4, L"\\\\?\\") != 0) {
-            for (auto& c : dir)
-                if (c == L'/') c = L'\\';
-            dir = L"\\\\?\\" + dir;
-        }
-        p->strings_.Load(dir, base, language);
+        p->strings_.Load(platform::LongPath(p->dir_, platform::kMaxPath - 40), base, language);
     }
     return p;
 }
@@ -445,7 +406,7 @@ std::vector<Value> Select(const Value& v, const std::string& path) {
                     const Value* m = c->Find(name);
                     if (!m)  // no exact match: the same name in another case (SNAM.faction finds SNAM.Faction)
                         for (const auto& kv : c->Members())
-                            if (_stricmp(kv.first.c_str(), name.c_str()) == 0) {
+                            if (platform::CompareIgnoreCase(kv.first.c_str(), name.c_str()) == 0) {
                                 m = &kv.second;
                                 break;
                             }
@@ -472,7 +433,7 @@ Value GatherField(const std::vector<Field>& fields, const std::string& sig, cons
     std::vector<Value> found;
     std::vector<const Field*> occurrences;
     for (const auto& f : fields)
-        if (_stricmp(f.sig.c_str(), sig.c_str()) == 0) occurrences.push_back(&f);
+        if (platform::CompareIgnoreCase(f.sig.c_str(), sig.c_str()) == 0) occurrences.push_back(&f);
     bool anyList = false;
     for (const Field* f : occurrences) anyList = anyList || f->value.kind() == Value::Kind::List;
     if (!path.empty() && path[0] == '[' && !anyList) {

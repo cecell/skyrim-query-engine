@@ -1,6 +1,5 @@
 #include "itm.h"
 
-#include <windows.h>
 
 #include <algorithm>
 #include <cctype>
@@ -17,6 +16,7 @@
 #include <bsa/reader.hpp>
 
 #include "inflate.h"
+#include "platform/platform.h"
 
 namespace skqe {
 namespace {
@@ -124,21 +124,7 @@ std::string Lower(std::string s) {
 }
 
 bool ReadWholeFile(const std::wstring& path, std::vector<uint8_t>* out) {
-    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-                           OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return false;
-    LARGE_INTEGER size{};
-    GetFileSizeEx(h, &size);
-    out->resize(static_cast<size_t>(size.QuadPart));
-    size_t got = 0;
-    while (got < out->size()) {
-        DWORD n = 0;
-        DWORD want = static_cast<DWORD>(std::min<size_t>(out->size() - got, 1u << 30));
-        if (!ReadFile(h, out->data() + got, want, &n, nullptr) || n == 0) break;
-        got += n;
-    }
-    CloseHandle(h);
-    return got == out->size();
+    return platform::ReadWholeFile(path, out);
 }
 
 // One file from a BSA ("strings\<name>"), compressed or not, through
@@ -148,39 +134,17 @@ bool ReadWholeFile(const std::wstring& path, std::vector<uint8_t>* out) {
 bool ReadFromBsa(const std::wstring& bsaPath, const std::string& path, std::vector<uint8_t>* out) {
     constexpr size_t kMaxStringsFile = size_t{64} << 20;
     bsa::Reader r;
-    if (r.open(bsaPath) != bsa::Status::Ok) return false;
+    if (r.open(platform::ResolveCase(bsaPath)) != bsa::Status::Ok) return false;
     bsa::Entry e;
     return r.find(path, e) == bsa::Status::Ok && r.read(e, *out, kMaxStringsFile) == bsa::Status::Ok;
 }
 
-// A read-only memory mapping of a whole file.
+// A read-only memory mapping of a whole file (an empty file does not open).
 struct MappedView {
-    HANDLE file = INVALID_HANDLE_VALUE, mapping = nullptr;
-    const uint8_t* p = nullptr;
-    size_t n = 0;
-
-    MappedView() = default;
-    MappedView(const MappedView&) = delete;
-    MappedView& operator=(const MappedView&) = delete;
-    ~MappedView() {
-        if (p) UnmapViewOfFile(p);
-        if (mapping) CloseHandle(mapping);
-        if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
-    }
-    bool Open(const std::wstring& path) {
-        file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (file == INVALID_HANDLE_VALUE) return false;
-        LARGE_INTEGER size{};
-        if (!GetFileSizeEx(file, &size) || size.QuadPart == 0) return false;
-        mapping = CreateFileMappingW(file, nullptr, PAGE_READONLY, 0, 0, nullptr);
-        if (!mapping) return false;
-        p = static_cast<const uint8_t*>(MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0));
-        n = static_cast<size_t>(size.QuadPart);
-        return p != nullptr;
-    }
-    const uint8_t* data() const { return p; }
-    size_t size() const { return n; }
+    platform::MappedFile m;
+    bool Open(const std::wstring& path) { return m.Open(path) && m.size() > 0; }
+    const uint8_t* data() const { return m.data(); }
+    size_t size() const { return m.size(); }
 };
 
 struct PluginFile {
@@ -609,11 +573,9 @@ bool ReadVersion(const PluginFile& f, size_t offset, const PatternCatalog& cat, 
 // Masters stay loaded between checks (Explorer checks every plugin in a
 // folder against the same few masters). Keyed by path, size and write time.
 std::shared_ptr<const PluginFile> LoadMaster(const std::wstring& path, const std::string& name) {
-    WIN32_FILE_ATTRIBUTE_DATA fa{};
-    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fa)) return nullptr;
-    std::wstring key = path + L"|" + std::to_wstring(fa.nFileSizeLow) + L"|" + std::to_wstring(fa.nFileSizeHigh) +
-                       L"|" + std::to_wstring(fa.ftLastWriteTime.dwLowDateTime) + L"|" +
-                       std::to_wstring(fa.ftLastWriteTime.dwHighDateTime);
+    platform::FileInfo fa;
+    if (!platform::Stat(path, &fa)) return nullptr;
+    std::wstring key = path + L"|" + std::to_wstring(fa.size) + L"|" + std::to_wstring(fa.writeTime);
     for (auto& c : key) c = static_cast<wchar_t>(towlower(c));
     static std::mutex lock;
     static std::vector<std::pair<std::wstring, std::shared_ptr<const PluginFile>>> cache;  // most recent last
@@ -667,18 +629,8 @@ struct Session {
         std::wstring dir = path.substr(0, path.find_last_of(L"\\/") + 1);
         std::wstring masterDir = g_mastersFolder.empty() ? dir : g_mastersFolder;
         // Master names in a plugin are Windows-1252 text.
-        auto narrow = [](const std::wstring& w) {
-            int n = WideCharToMultiByte(1252, 0, w.c_str(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
-            std::string s(n, '\0');
-            WideCharToMultiByte(1252, 0, w.c_str(), static_cast<int>(w.size()), s.data(), n, nullptr, nullptr);
-            return s;
-        };
-        auto widen = [](const std::string& s) {
-            int n = MultiByteToWideChar(1252, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0);
-            std::wstring w(n, L'\0');
-            MultiByteToWideChar(1252, 0, s.c_str(), static_cast<int>(s.size()), w.data(), n);
-            return w;
-        };
+        auto narrow = [](const std::wstring& w) { return platform::To1252(w); };
+        auto widen = [](const std::string& s) { return platform::From1252(s); };
         plugin.name = Lower(narrow(path.substr(dir.size())));
         if (!plugin.Load(path, true, error)) return false;
         for (const auto& m : plugin.masters) {
@@ -853,12 +805,15 @@ void FindItmsGuarded(const std::wstring& pluginPath, const PatternCatalog& catal
 
 // Files are memory-mapped: a file shrinking under us faults on access.
 bool FindItmsSeh(const std::wstring* pluginPath, const PatternCatalog* catalog, ItmResult* out) {
-    __try {
-        FindItmsGuarded(*pluginPath, *catalog, out);
-        return true;
-    } __except (GetExceptionCode() == EXCEPTION_IN_PAGE_ERROR ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
-        return false;
-    }
+    struct Ctx {
+        const std::wstring* path;
+        const PatternCatalog* catalog;
+        ItmResult* out;
+    } ctx{pluginPath, catalog, out};
+    return platform::RunGuardingMappedReads([](void* c) {
+        auto* x = static_cast<Ctx*>(c);
+        FindItmsGuarded(*x->path, *x->catalog, x->out);
+    }, &ctx);
 }
 
 }  // namespace

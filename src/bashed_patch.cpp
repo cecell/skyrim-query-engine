@@ -1,3 +1,5 @@
+#include "platform/platform.h"
+#include "platform/fs.h"
 #include "bashed_patch.h"
 
 #include <algorithm>
@@ -1048,7 +1050,7 @@ bool ValidateOrder(const Config& cfg, std::string* error) {
         std::error_code ec;
         std::wstring p = cfg.data;
         if (!p.empty() && p.back() != L'\\' && p.back() != L'/') p += L'\\';
-        if (fs::exists(p + L"Skyrim.esm", ec)) {
+        if (skqe::pfs::exists(p + L"Skyrim.esm", ec)) {
             *error = "the load order does not start with Skyrim.esm although the Data folder has it: not a game order (use LoadOrderFromFiles)";
             return false;
         }
@@ -1066,7 +1068,7 @@ bool LoadOrderFromFiles(const std::wstring& pluginsTxt, Config* cfg, std::string
         *error = err;
         return false;
     }
-    std::ifstream f(pluginsTxt, std::ios::binary);
+    std::ifstream f(skqe::platform::ResolveCase(pluginsTxt), std::ios::binary);
     if (!f) {
         *error = "cannot read plugins.txt";
         return false;
@@ -1351,7 +1353,7 @@ bool ComparePatch(const PatternCatalog& catalog, const bashtags::Table& table, c
     res->predictedRecords = pred.records().size();
 
     std::error_code ec;
-    fs::create_directories(outDir, ec);
+    skqe::pfs::create_directories(outDir, ec);
     std::ofstream slots(fs::path(outDir) / L"slots.csv", std::ios::binary), recs(fs::path(outDir) / L"records.csv", std::ios::binary);
     if (!slots || !recs) {
         res->error = "cannot write into the output folder";

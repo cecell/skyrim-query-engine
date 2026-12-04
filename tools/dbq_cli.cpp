@@ -1,8 +1,7 @@
 // skqe dbq / skqe db use: the command line and the interactive console over
 // skqe::dbq::Engine (src/dbq.h).
-#include <windows.h>
-#include <fcntl.h>
-#include <io.h>
+#include "platform/platform.h"
+#include "platform/fs.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -63,15 +62,7 @@ std::string Join(const std::vector<std::string>& v, const char* sep) {
     for (size_t i = 0; i < v.size(); ++i) out += (i ? sep : "") + v[i];
     return out;
 }
-std::wstring PathName(const std::wstring& p) {
-    const size_t slash = p.find_last_of(L"\\/");
-    return slash == std::wstring::npos ? p : p.substr(slash + 1);
-}
-std::wstring FullPath(const std::wstring& p) {
-    wchar_t buf[MAX_PATH * 4];
-    DWORD n = GetFullPathNameW(p.c_str(), static_cast<DWORD>(std::size(buf)), buf, nullptr);
-    return n ? std::wstring(buf, n) : p;
-}
+std::wstring FullPath(const std::wstring& p) { return skqe::platform::FullPath(p); }
 
 // ---------------------------------------------------------------- output
 
@@ -95,7 +86,7 @@ std::string Cell(const std::string& col, const std::string& v, bool numeric) {
     if (IsSizeColumn(col)) return Bytes(v);
     if (numeric && !v.empty() && v.find_first_not_of("-0123456789") == std::string::npos && v.size() > 4 &&
         col.find("order") == std::string::npos && col.find("rank") == std::string::npos && col.find("id") == std::string::npos)
-        return Grouped(_atoi64(v.c_str()));
+        return Grouped(std::atoll(v.c_str()));
     return v;
 }
 
@@ -240,9 +231,7 @@ void PrintJson(const Answer& a) {
 }
 
 std::string ConsoleKey() {
-    char b[32];
-    snprintf(b, sizeof b, "%p", static_cast<void*>(GetConsoleWindow()));
-    return b;
+    return skqe::platform::TerminalId();
 }
 int64_t NowSec() { return static_cast<int64_t>(time(nullptr)); }
 
@@ -321,7 +310,7 @@ const char kConsoleHelp[] = R"(  Ask in plain English, for example:
 // Earlier questions, oldest first, for Up / Down.
 std::vector<std::wstring> LoadInputHistory() {
     std::vector<std::wstring> h;
-    std::ifstream f(skqe::dbq::StateDir() + L"\\history.jsonl", std::ios::binary);
+    std::ifstream f(skqe::platform::ResolveCase(skqe::dbq::StateDir() + L"\\history.jsonl"), std::ios::binary);
     std::string l;
     while (std::getline(f, l)) {
         skqe::Value v;
@@ -396,17 +385,19 @@ bool FindInputs(BuildInputs* in, std::string* err) {
         }
     }
     if (!in->mo2.empty()) return skqe::Mo2VirtualPlugins(in->data, in->mo2, in->profile, &in->present, &in->loadOrder, err);
-    wchar_t local[MAX_PATH] = {};
-    GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH);
-    const std::wstring txt = std::wstring(local) + L"\\Skyrim Special Edition\\plugins.txt";
-    if (GetFileAttributesW(txt.c_str()) != INVALID_FILE_ATTRIBUTES) in->loadOrder = txt;
+    const std::wstring local = skqe::platform::GameWindowsFolder("LOCALAPPDATA");  // Linux: the game's Proton prefix
+    const std::wstring txt = local + L"\\Skyrim Special Edition\\plugins.txt";
+    if (skqe::platform::Exists(txt)) in->loadOrder = txt;
     return true;
 }
 
+// %LOCALAPPDATA%\skqe\db; on Linux $XDG_DATA_HOME/skqe/db (~/.local/share/skqe/db). A LOCALAPPDATA
+// variable wins on both (the tests point it at a folder of their own).
 std::wstring LocalDbFolder() {
-    wchar_t local[MAX_PATH] = {};
-    GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH);
-    return std::wstring(local) + L"\\skqe\\db";
+    const wchar_t sep = skqe::platform::kSep;
+    std::wstring local;
+    if (!skqe::platform::GetEnv("LOCALAPPDATA", &local)) local = skqe::platform::LocalAppDataDir();
+    return local + sep + L"skqe" + sep + L"db";
 }
 
 std::wstring Slash(std::wstring p) {
@@ -440,22 +431,6 @@ std::vector<std::wstring> MergeByKind(const std::vector<std::wstring>& fresh, co
     return out;
 }
 
-bool PidIsSkqe(DWORD pid, HANDLE* out) {
-    HANDLE h = OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
-    if (!h) return false;
-    wchar_t name[MAX_PATH * 2] = {};
-    DWORD n = static_cast<DWORD>(std::size(name));
-    DWORD code = 0;
-    const bool ok = QueryFullProcessImageNameW(h, 0, name, &n) && GetExitCodeProcess(h, &code) && code == STILL_ACTIVE &&
-                    _wcsicmp(PathName(name).c_str(), L"skqe.exe") == 0;
-    if (!ok) {
-        CloseHandle(h);
-        return false;
-    }
-    *out = h;
-    return true;
-}
-
 struct NoDb {
     bool active = false;  // no database open: answers come from throwaway builds
     bool slow = false;    // the user chose "speed is irrelevant"
@@ -463,12 +438,11 @@ struct NoDb {
     bool found = false;
     std::string findError;
     std::wstring tmpPlugins, tmpAssets;  // this session's throwaway databases
-    HANDLE build = nullptr;              // the background skqe db build
+    std::unique_ptr<skqe::platform::Process> build;  // the background skqe db build
     std::wstring buildLog;
     ~NoDb() {
-        if (build) CloseHandle(build);
         for (const auto& t : {tmpPlugins, tmpAssets})
-            if (!t.empty()) DeleteFileW(t.c_str());  // our own temp files
+            if (!t.empty()) skqe::platform::RemoveFile(t);  // our own temp files
     }
     bool Find() {
         if (!found && findError.empty()) found = FindInputs(&in, &findError);
@@ -480,7 +454,7 @@ std::wstring BuildLogPath() { return skqe::dbq::StateDir() + L"\\build.log"; }
 
 // The last line the background build printed.
 std::string LastLogLine(const std::wstring& path) {
-    std::ifstream f(path, std::ios::binary);
+    std::ifstream f(skqe::platform::ResolveCase(path), std::ios::binary);
     std::string l, last;
     while (std::getline(f, l)) {
         while (!l.empty() && (l.back() == '\r' || l.back() == ' ')) l.pop_back();
@@ -493,36 +467,16 @@ std::string LastLogLine(const std::wstring& path) {
 // priority, no window, output to build.log). It remembers the databases itself
 // when it finishes, so closing the console doesn't stop it.
 bool StartBuild(NoDb& nd, const std::string& where, std::string* err) {
-    wchar_t exe[MAX_PATH * 2] = {};
-    GetModuleFileNameW(nullptr, exe, static_cast<DWORD>(std::size(exe)));
     nd.buildLog = BuildLogPath();
-    SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
-    HANDLE log = CreateFileW(nd.buildLog.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, CREATE_ALWAYS,
-                             FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (log == INVALID_HANDLE_VALUE) {
-        *err = "cannot write " + U8(nd.buildLog);
+    auto p = std::make_unique<skqe::platform::Process>();
+    if (!p->Start({skqe::platform::ExePath(), L"db", L"build", L"--in", W(where)}, nd.buildLog, true, err)) {
+        if (err->rfind("cannot write", 0) != 0) *err = "cannot start skqe db build";
         return false;
     }
-    STARTUPINFOW si{sizeof(si)};
-    si.dwFlags = STARTF_USESTDHANDLES;
-    si.hStdOutput = log;
-    si.hStdError = log;
-    si.hStdInput = nullptr;
-    PROCESS_INFORMATION pi{};
-    std::wstring cmd = L"\"" + std::wstring(exe) + L"\" db build --in \"" + W(where) + L"\"";
-    const BOOL ok = CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS, nullptr,
-                                   nullptr, &si, &pi);
-    CloseHandle(log);
-    if (!ok) {
-        *err = "cannot start skqe db build";
-        return false;
-    }
-    CloseHandle(pi.hThread);
-    if (nd.build) CloseHandle(nd.build);
-    nd.build = pi.hProcess;
+    nd.build = std::move(p);
     CliState s;
     skqe::dbq::LoadState(&s);
-    s.buildPid = static_cast<int64_t>(pi.dwProcessId);
+    s.buildPid = static_cast<int64_t>(nd.build->Pid());
     s.noDb.clear();
     skqe::dbq::SaveState(s);
     return true;
@@ -531,11 +485,9 @@ bool StartBuild(NoDb& nd, const std::string& where, std::string* err) {
 // "" = no build; "running" / "done" / "failed".
 std::string BuildState(NoDb& nd) {
     if (!nd.build) return "";
-    if (WaitForSingleObject(nd.build, 0) == WAIT_TIMEOUT) return "running";
-    DWORD code = 1;
-    GetExitCodeProcess(nd.build, &code);
-    CloseHandle(nd.build);
-    nd.build = nullptr;
+    int code = 1;
+    if (nd.build->Running(&code)) return "running";
+    nd.build.reset();
     CliState s;
     skqe::dbq::LoadState(&s);
     s.buildPid = 0;
@@ -545,9 +497,9 @@ std::string BuildState(NoDb& nd) {
 
 // A build started earlier (from another window, or before the console closed) that is still running.
 void AttachBuild(NoDb& nd, const CliState& s) {
-    HANDLE h = nullptr;
-    if (s.buildPid && PidIsSkqe(static_cast<DWORD>(s.buildPid), &h)) {
-        nd.build = h;
+    auto p = std::make_unique<skqe::platform::Process>();
+    if (s.buildPid && p->Attach(static_cast<unsigned>(s.buildPid), L"skqe.exe")) {
+        nd.build = std::move(p);
         nd.buildLog = BuildLogPath();
     }
 }
@@ -610,9 +562,7 @@ void ApplyNoDbChoice(NoDb& nd, const std::string& c) {
 }
 
 std::wstring TempDb(const wchar_t* kind) {
-    wchar_t tmp[MAX_PATH] = {};
-    GetTempPathW(MAX_PATH, tmp);
-    return std::wstring(tmp) + L"skqe_dbq_" + std::to_wstring(GetCurrentProcessId()) + L"_" + kind + L".db";
+    return skqe::platform::TempDir() + L"skqe_dbq_" + std::to_wstring(skqe::platform::ProcessId()) + L"_" + kind + L".db";
 }
 
 // Answers without a database: builds a throwaway one of the whole load order
@@ -635,7 +585,7 @@ Answer SlowAsk(Engine& e, NoDb& nd, const std::string& q, const Interpretation* 
     // Always the whole load order: load order, active masters, dependents and invalid
     // references are only right when every plugin is read. Read once per console
     // session, then reused for its later questions.
-    const ULONGLONG t0 = GetTickCount64();
+    const uint64_t t0 = skqe::platform::TickMs();
     if (nd.tmpPlugins.empty()) {
         skqe::BuildOptions o;
         o.out = TempDb(L"plugins");
@@ -646,7 +596,7 @@ Answer SlowAsk(Engine& e, NoDb& nd, const std::string& q, const Interpretation* 
         progress("No database: reading every plugin of the load order (a minute or two)...");
         std::string err;
         if (skqe::BuildDb(o, &err) != 0) {
-            DeleteFileW(o.out.c_str());
+            skqe::platform::RemoveFile(o.out);
             a.message = "Couldn't read the plugins: " + err;
             return a;
         }
@@ -684,7 +634,7 @@ Answer SlowAsk(Engine& e, NoDb& nd, const std::string& q, const Interpretation* 
         }
         a = e.Ask(q, last, 0, pageSize);
     }
-    const double s = static_cast<double>(GetTickCount64() - t0) / 1000.0;
+    const double s = static_cast<double>(skqe::platform::TickMs() - t0) / 1000.0;
     char took[96];
     snprintf(took, sizeof took, "Answered without a database in %.1f s. /build makes one, and then it takes milliseconds.", s);
     a.note += (a.note.empty() ? "" : "\n") + std::string(took);
@@ -759,7 +709,7 @@ int RunConsole(Engine& e, std::vector<std::wstring> dbs, int64_t pageSize, NoDb&
             a = e.Run(last, offset, pageSize);
         } else if (cmd.rfind("/page ", 0) == 0) {
             if (!hasLast) continue;
-            offset = std::max<int64_t>(0, (_atoi64(cmd.c_str() + 6) - 1) * pageSize);
+            offset = std::max<int64_t>(0, (std::atoll(cmd.c_str() + 6) - 1) * pageSize);
             a = e.Run(last, offset, pageSize);
         } else if (cmd == "/all") {
             if (!hasLast) continue;
@@ -811,7 +761,7 @@ int RunConsole(Engine& e, std::vector<std::wstring> dbs, int64_t pageSize, NoDb&
             Out(std::string("  ") + GREEN + "Saved." + RESET + DIM + " (it goes with your questions in " + U8(skqe::dbq::StateDir()) + "\\history.jsonl)" + RESET + "\n\n");
             continue;
         } else if (cmd == "/history") {
-            std::ifstream f(skqe::dbq::StateDir() + L"\\history.jsonl", std::ios::binary);
+            std::ifstream f(skqe::platform::ResolveCase(skqe::dbq::StateDir() + L"\\history.jsonl"), std::ios::binary);
             std::vector<std::string> qs;
             std::string l;
             while (std::getline(f, l)) {
@@ -860,8 +810,7 @@ int RunConsole(Engine& e, std::vector<std::wstring> dbs, int64_t pageSize, NoDb&
             if (!hasLast) continue;
             Answer all = e.Run(last, 0, 0);
             if (cmd.size() > 5) {
-                FILE* f = nullptr;
-                if (_wfopen_s(&f, W(cmd.substr(5)).c_str(), L"wb") == 0 && f) {
+                if (FILE* f = skqe::platform::OpenFile(W(cmd.substr(5)), "wb")) {
                     const std::string csv = CsvText(all);
                     fwrite(csv.data(), 1, csv.size(), f);
                     fclose(f);
@@ -1025,7 +974,7 @@ int DbBuildCommand(int argc, wchar_t** argv) {
     for (int i = 3; i < argc; ++i) {
         std::wstring a = argv[i];
         if (a == L"--in" && i + 1 < argc) where = U8(argv[++i]);
-        else if (a == L"--threads" && i + 1 < argc) threads = _wtoi(argv[++i]);
+        else if (a == L"--threads" && i + 1 < argc) threads = skqe::platform::WToI(argv[++i]);
         else if (a == L"--plugins-only") assets = false;
         else if (a == L"--assets-only") plugins = false;
         else if (a == L"--no-use") use = false;
@@ -1050,7 +999,7 @@ int DbBuildCommand(int argc, wchar_t** argv) {
     }
     const std::wstring folder = DbFolderFor(where, in);
     std::error_code ec;
-    std::filesystem::create_directories(folder, ec);
+    skqe::pfs::create_directories(folder, ec);
     fprintf(stderr, "Data:        %s\nload order:  %s\nmods:        %s\ndatabases:   %s (%d threads)\n", U8(in.data).c_str(),
             in.loadOrder.empty() ? "every plugin in Data" : U8(in.loadOrder).c_str(),
             in.manager.empty() ? "no mod manager found" : (in.manager + " " + U8(in.mo2.empty() ? in.staging : in.mo2 + L", profile " + in.profile)).c_str(),
@@ -1096,7 +1045,7 @@ int DbBuildCommand(int argc, wchar_t** argv) {
         s.hasLast = false;
         s.choices.clear();
         s.noDb.clear();
-        if (s.buildPid == static_cast<int64_t>(GetCurrentProcessId())) s.buildPid = 0;
+        if (s.buildPid == static_cast<int64_t>(skqe::platform::ProcessId())) s.buildPid = 0;
         skqe::dbq::SaveState(s);
     }
     for (const auto& b : built) fprintf(stderr, "built: %s\n", U8(b).c_str());
@@ -1114,14 +1063,14 @@ int DbqCommand(int argc, wchar_t** argv) {
         if (a == L"--db" && i + 1 < argc) dbs.push_back(FullPath(argv[++i]));
         else if (a == L"--next") next = true;
         else if (a == L"--prev") prev = true;
-        else if (a == L"--page" && i + 1 < argc) page = _wtoi64(argv[++i]);
+        else if (a == L"--page" && i + 1 < argc) page = skqe::platform::WToI64(argv[++i]);
         else if (a == L"--all") all = true;
         else if (a == L"--json") json = true;
         else if (a == L"--csv") csv = true;
         else if (a == L"--sql") sql = true;
         else if (a == L"--new") fresh = true;
         else if (a == L"--ascii") g.unicode = false;
-        else if (a == L"--limit" && i + 1 < argc) limit = std::max<int64_t>(1, _wtoi64(argv[++i]));
+        else if (a == L"--limit" && i + 1 < argc) limit = std::max<int64_t>(1, skqe::platform::WToI64(argv[++i]));
         else if (a == L"--list") {
             list = true;
             if (i + 1 < argc && argv[i + 1][0] != L'-') listFilter = U8(argv[++i]);
@@ -1183,8 +1132,7 @@ int DbqCommand(int argc, wchar_t** argv) {
             printf("%s\n", taughtMsg.c_str());
             return 0;
         }
-        DWORD inMode = 0;
-        const bool consoleIn = GetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), &inMode) != 0;
+        const bool consoleIn = skqe::platform::IsTerminal(stdin);
         if (!nd.slow && BuildState(nd) != "running") {
             if (consoleIn && !json && !csv)
                 ApplyNoDbChoice(nd, AskNoDbChoice(nd, [](bool* eof) {

@@ -1,6 +1,8 @@
 #include "patch_decisions.h"
 
-#include <windows.h>
+#include "platform/platform.h"
+#include "platform/sqlite_open.h"
+#include "platform/fs.h"
 
 #include <algorithm>
 #include <atomic>
@@ -51,32 +53,21 @@ std::wstring LowerW(std::wstring s) {
 bool IEquals(const std::string& a, const std::string& b) { return Lower(a) == Lower(b); }
 
 std::wstring Widen1252(const std::string& s) {
-    if (s.empty()) return {};
-    int n = MultiByteToWideChar(1252, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
-    std::wstring w(static_cast<size_t>(n), L'\0');
-    MultiByteToWideChar(1252, 0, s.data(), static_cast<int>(s.size()), w.data(), n);
-    return w;
+    return platform::From1252(s);
 }
 std::string Narrow(const std::wstring& w) {
-    if (w.empty()) return {};
-    int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
-    std::string s(static_cast<size_t>(n), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), s.data(), n, nullptr, nullptr);
-    return s;
+    return platform::ToUtf8(w);
 }
 
-bool FileExists(const std::wstring& p) {
-    DWORD a = GetFileAttributesW(p.c_str());
-    return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
-}
+bool FileExists(const std::wstring& p) { return platform::IsFile(p); }
 
 bool SameBytes(const std::wstring& a, const std::wstring& b) {
     std::error_code ec;
-    const auto sa = fs::file_size(a, ec);
+    const auto sa = skqe::pfs::file_size(a, ec);
     if (ec) return false;
-    const auto sb = fs::file_size(b, ec);
+    const auto sb = skqe::pfs::file_size(b, ec);
     if (ec || sa != sb) return false;
-    std::ifstream fa(a, std::ios::binary), fb(b, std::ios::binary);
+    std::ifstream fa(skqe::platform::ResolveCase(a), std::ios::binary), fb(skqe::platform::ResolveCase(b), std::ios::binary);
     if (!fa || !fb) return false;
     std::vector<char> x(1 << 20), y(1 << 20);
     while (fa && fb) {
@@ -779,7 +770,7 @@ struct Scanner::Impl {
     Impl(const PatternCatalog& c, Options o) : cat(c), opt(std::move(o)) {
         masters = opt.masterCache ? opt.masterCache : std::make_shared<profile::MasterCache>(cat, opt.masterCacheBytes);
         if (!opt.cccPath.empty()) {
-            std::ifstream f(opt.cccPath);
+            std::ifstream f(skqe::platform::ResolveCase(opt.cccPath));
             std::string line;
             while (std::getline(f, line)) {
                 while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
@@ -814,10 +805,10 @@ struct Scanner::Impl {
         *path = cands[0];
         for (size_t i = 1; i < cands.size(); ++i) {
             std::error_code ec;
-            const std::wstring key = LowerW(cands[0]) + L"|" + LowerW(cands[i]) + L"|" + std::to_wstring(fs::file_size(cands[0], ec)) + L"|" +
-                                     std::to_wstring(fs::file_size(cands[i], ec)) + L"|" +
-                                     std::to_wstring(fs::last_write_time(cands[0], ec).time_since_epoch().count()) + L"|" +
-                                     std::to_wstring(fs::last_write_time(cands[i], ec).time_since_epoch().count());
+            const std::wstring key = LowerW(cands[0]) + L"|" + LowerW(cands[i]) + L"|" + std::to_wstring(skqe::pfs::file_size(cands[0], ec)) + L"|" +
+                                     std::to_wstring(skqe::pfs::file_size(cands[i], ec)) + L"|" +
+                                     std::to_wstring(skqe::pfs::last_write_time(cands[0], ec).time_since_epoch().count()) + L"|" +
+                                     std::to_wstring(skqe::pfs::last_write_time(cands[i], ec).time_since_epoch().count());
             auto it = sameCache.find(key);
             if (it == sameCache.end()) it = sameCache.emplace(key, SameBytes(cands[0], cands[i])).first;
             if (!it->second) {
@@ -1275,11 +1266,11 @@ public:
     ~Db() { Close(); }
     bool Open(const std::wstring& path, bool append, std::string* error) {
         std::error_code ec;
-        if (fs::exists(path, ec) && !append) {
+        if (skqe::pfs::exists(path, ec) && !append) {
             *error = Narrow(path) + " exists (use --append to add to it)";
             return false;
         }
-        if (sqlite3_open16(path.c_str(), &db_) != SQLITE_OK) {
+        if (skqe::SqliteOpen16(path, &db_) != SQLITE_OK) {
             *error = "cannot open " + Narrow(path) + ": " + (db_ ? sqlite3_errmsg(db_) : "out of memory");
             return false;
         }
@@ -1453,7 +1444,7 @@ bool RunScan(const PatternCatalog& catalog, const RunOptions& opt, const std::ve
         std::set<std::wstring> seen;
         for (const auto& f : filesIn) {
             std::error_code ec;
-            std::wstring key = LowerW(fs::absolute(f, ec).lexically_normal().wstring());
+            std::wstring key = LowerW(skqe::pfs::absolute(f, ec).lexically_normal().wstring());
             if (seen.insert(key).second) files.push_back(f);
         }
     }
@@ -1467,7 +1458,7 @@ bool RunScan(const PatternCatalog& catalog, const RunOptions& opt, const std::ve
         char tb[40];
         time_t now = time(nullptr);
         struct tm tmv;
-        gmtime_s(&tmv, &now);
+        platform::UtcTime(now, &tmv);
         strftime(tb, sizeof(tb), "%Y-%m-%d %H:%M:%SZ", &tmv);
         db.Meta("date", tb);
         db.Meta("load_order_hash", opt.scan.loadOrder.empty() ? "none" : Hex16(Fnv1a(lo)));
@@ -1486,7 +1477,7 @@ bool RunScan(const PatternCatalog& catalog, const RunOptions& opt, const std::ve
         std::vector<uint64_t> sizes(files.size(), 0);
         for (size_t i = 0; i < files.size(); ++i) {
             std::error_code ec;
-            const auto sz = fs::file_size(files[i], ec);
+            const auto sz = skqe::pfs::file_size(files[i], ec);
             if (!ec) sizes[i] = static_cast<uint64_t>(sz);
             schedule[i] = i;
         }
@@ -1691,9 +1682,9 @@ void RuleColumns(const Row& r, size_t at, double n, Row* o) {
 
 bool WriteSummaries(const std::wstring& dbPath, const std::wstring& dir, std::string* error) {
     std::error_code ec;
-    fs::create_directories(dir, ec);
+    skqe::pfs::create_directories(dir, ec);
     sqlite3* db = nullptr;
-    if (sqlite3_open16(dbPath.c_str(), &db) != SQLITE_OK) {
+    if (skqe::SqliteOpen16(dbPath, &db) != SQLITE_OK) {
         *error = "cannot open " + Narrow(dbPath);
         if (db) sqlite3_close(db);
         return false;

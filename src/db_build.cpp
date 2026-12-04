@@ -1,7 +1,8 @@
 #include "db_build.h"
 #include "data_files.h"
 
-#include <windows.h>
+#include "platform/platform.h"
+#include "platform/sqlite_open.h"
 
 #include <algorithm>
 #include <atomic>
@@ -84,24 +85,16 @@ std::string Lower(std::string s) {
 }
 
 std::wstring Widen(const std::string& s) {
-    int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0);
-    std::wstring w(n, L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), w.data(), n);
-    return w;
+    return platform::FromUtf8(s);
 }
 
 std::string Utf8(const std::wstring& w) {
-    int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
-    std::string s(n, '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), s.data(), n, nullptr, nullptr);
-    return s;
+    return platform::ToUtf8(w);
 }
 
 // An absolute form of a folder given on the command line (a relative MO2 instance stays valid for a later sync).
 std::wstring FullPathOf(const std::wstring& p) {
-    wchar_t buf[MAX_PATH * 4];
-    const DWORD n = GetFullPathNameW(p.c_str(), static_cast<DWORD>(sizeof(buf) / sizeof(buf[0])), buf, nullptr);
-    return n > 0 && n < sizeof(buf) / sizeof(buf[0]) ? std::wstring(buf, n) : p;
+    return platform::FullPath(p);
 }
 
 std::string JoinList(const std::vector<std::string>& v) {
@@ -176,19 +169,23 @@ struct PluginInfo {
 };
 
 bool ReadHeader(PluginInfo* p) {
-    HANDLE h = CreateFileW(p->path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                           nullptr, OPEN_EXISTING, 0, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return false;
+    platform::InputFile in;
+    if (!in.Open(p->path, nullptr)) return false;
     p->exists = true;  // on disk; whether its header reads is the return value
-    BY_HANDLE_FILE_INFORMATION fi{};
-    GetFileInformationByHandle(h, &fi);
-    p->size = (static_cast<int64_t>(fi.nFileSizeHigh) << 32) | fi.nFileSizeLow;
-    int64_t ft = (static_cast<int64_t>(fi.ftLastWriteTime.dwHighDateTime) << 32) | fi.ftLastWriteTime.dwLowDateTime;
+    platform::FileInfo fi;
+    platform::Stat(p->path, &fi);
+    p->size = static_cast<int64_t>(fi.size);
+    int64_t ft = fi.writeTime;
     p->mtime = ft / 10000000 - 11644473600LL;  // unix seconds
     p->fileTime = ft;
+    // Whole reads: a read may return less than asked (it never does for a local file on Windows).
+    auto readAll = [&](uint8_t* dst, size_t n) {
+        size_t done = 0, got = 0;
+        while (done < n && in.Read(dst + done, n - done, &got) && got > 0) done += got;
+        return done == n;
+    };
     uint8_t hdr[24];
-    DWORD got = 0;
-    bool ok = ReadFile(h, hdr, 24, &got, nullptr) && got == 24 && memcmp(hdr, "TES4", 4) == 0;
+    bool ok = readAll(hdr, 24) && memcmp(hdr, "TES4", 4) == 0;
     if (ok) {
         p->formVersion = U16(hdr + 20);
         p->hasFormVersion = true;
@@ -199,9 +196,9 @@ bool ReadHeader(PluginInfo* p) {
     ok = ok && U32(hdr + 4) <= std::min<int64_t>(p->size - 24, int64_t{64} << 20);
     if (ok) {
         body.resize(U32(hdr + 4));
-        ok = body.empty() || (ReadFile(h, body.data(), static_cast<DWORD>(body.size()), &got, nullptr) && got == body.size());
+        ok = body.empty() || readAll(body.data(), body.size());
     }
-    CloseHandle(h);
+    in.Close();
     if (!ok) return false;
     p->flags = U32(hdr + 8);
     p->master = (p->flags & 1) || HasExt(p->name, ".esm") || HasExt(p->name, ".esl");
@@ -247,14 +244,14 @@ std::string StringsStamp(const PluginInfo& p, const std::string& language) {
     places.push_back(dir + L"Skyrim - Interface.bsa");
     std::string stamp;
     for (const auto& place : places) {
-        WIN32_FILE_ATTRIBUTE_DATA fa{};
+        platform::FileInfo fa;
         if (!stamp.empty()) stamp += ' ';
-        if (!GetFileAttributesExW(place.c_str(), GetFileExInfoStandard, &fa) || (fa.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+        if (!platform::Stat(place, &fa) || fa.isDir) {
             stamp += '-';
             continue;
         }
-        const int64_t size = (static_cast<int64_t>(fa.nFileSizeHigh) << 32) | fa.nFileSizeLow;
-        const int64_t ft = (static_cast<int64_t>(fa.ftLastWriteTime.dwHighDateTime) << 32) | fa.ftLastWriteTime.dwLowDateTime;
+        const int64_t size = static_cast<int64_t>(fa.size);
+        const int64_t ft = fa.writeTime;
         stamp += std::to_string(size) + ':' + std::to_string(ft);
     }
     return stamp;
@@ -296,8 +293,8 @@ private:
 
 // The lines of a text file (a trailing space, CR and LF dropped; a UTF-8 BOM skipped). False when it can't be opened.
 bool ReadLines(const std::wstring& path, std::vector<std::string>* lines) {
-    FILE* fp = nullptr;
-    if (_wfopen_s(&fp, path.c_str(), L"rb") != 0 || !fp) return false;
+    FILE* fp = platform::OpenFile(path, "rb");
+    if (!fp) return false;
     char buf[1024];
     while (fgets(buf, sizeof(buf), fp)) {
         std::string s(buf);
@@ -321,17 +318,13 @@ std::vector<std::string> ResolveLoadOrder(const BuildOptions& opt, const std::ws
         for (const auto& n : *present)
             if (IsPluginName(n)) inData.push_back(n);
     } else {
-        WIN32_FIND_DATAW fd;
-        HANDLE f = FindFirstFileW((data + L"*").c_str(), &fd);
-        if (f == INVALID_HANDLE_VALUE) {
+        std::vector<platform::DirEntry> entries;
+        if (!platform::ListMatching(data + L"*", &entries)) {
             *error = "cannot list the Data folder";
             return {};
         }
-        do {
-            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && IsPluginName(Utf8(fd.cFileName)))
-                inData.push_back(Utf8(fd.cFileName));
-        } while (FindNextFileW(f, &fd));
-        FindClose(f);
+        for (const auto& fd : entries)
+            if (!fd.isDir && IsPluginName(Utf8(fd.name))) inData.push_back(Utf8(fd.name));
     }
     std::unordered_map<std::string, std::string> byLower;  // lower -> name as on disk
     for (const auto& n : inData) byLower[Lower(n)] = n;
@@ -1477,7 +1470,7 @@ bool BuildItm(ExtraContext& c, std::string* error) {
     std::vector<std::thread> pool;
     for (int t = 0; t < threads; ++t) {
         pool.emplace_back([&] {
-            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            platform::LowerThreadPriority();
             for (size_t i; (i = next++) < jobs.size();) jobs[i].result = FindItms(jobs[i].info.path, c.catalog);
         });
     }
@@ -2046,7 +2039,7 @@ struct RowSink {
             key += ' ';
             key += reinterpret_cast<const char*>(sqlite3_column_text(q.st, 2));
             pathIds[key] = sqlite3_column_int64(q.st, 0);
-            nextPathId = std::max(nextPathId, sqlite3_column_int64(q.st, 0) + 1);
+            nextPathId = std::max<int64_t>(nextPathId, sqlite3_column_int64(q.st, 0) + 1);
         }
         return true;
     }
@@ -2060,7 +2053,7 @@ struct RowSink {
             key += '|';
             key += reinterpret_cast<const char*>(sqlite3_column_text(q.st, 2));
             rbLayoutIds[key] = sqlite3_column_int64(q.st, 0);
-            nextLayoutId = std::max(nextLayoutId, sqlite3_column_int64(q.st, 0) + 1);
+            nextLayoutId = std::max<int64_t>(nextLayoutId, sqlite3_column_int64(q.st, 0) + 1);
         }
         return true;
     }
@@ -2192,8 +2185,7 @@ bool ReadReference(const std::wstring& patterns, std::string* text, std::string*
     // looked for (src/data_files.h).
     if (!patterns.empty()) {
         const std::wstring path = patterns.substr(0, patterns.find_last_of(L"\\/") + 1) + L"ut_reference.sql";
-        FILE* fp = nullptr;
-        if (_wfopen_s(&fp, path.c_str(), L"rb") == 0 && fp) {
+        if (FILE* fp = platform::OpenFile(path, "rb")) {
             char buf[65536];
             for (size_t n; (n = fread(buf, 1, sizeof(buf), fp)) > 0;) text->append(buf, n);
             fclose(fp);
@@ -2267,8 +2259,7 @@ bool LoadCatalog(const std::wstring& path, PatternCatalog* catalog, std::string*
             return false;
         }
     } else {
-        FILE* fp = nullptr;
-        if (_wfopen_s(&fp, path.c_str(), L"rb") == 0 && fp) {
+        if (FILE* fp = platform::OpenFile(path, "rb")) {
             char buf[65536];
             for (size_t n; (n = fread(buf, 1, sizeof(buf), fp)) > 0;) text.append(buf, n);
             fclose(fp);
@@ -2469,7 +2460,7 @@ bool DecodeAndWrite(Db& db, RowSink& sink, const std::vector<PluginInfo>& byNo,
     std::vector<std::thread> pool;
     for (int t = 0; t < threads; ++t) {
         pool.emplace_back([&] {
-            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            platform::LowerThreadPriority();
             for (size_t w; (w = nextWork++) < work.size();) {
                 // A plugin that cannot be read is reported and skipped;
                 // it never takes the build (or the process) down.
@@ -2544,7 +2535,7 @@ struct EarlyBatch {
 
 void SetBuildState(const std::wstring& db, const char* state) {
     sqlite3* h = nullptr;
-    if (sqlite3_open16(db.c_str(), &h) == SQLITE_OK) {
+    if (skqe::SqliteOpen16(db, &h) == SQLITE_OK) {
         sqlite3_busy_timeout(h, 10000);
         const std::string sql = std::string("UPDATE skqe_meta SET value='") + state + "' WHERE key='build_state'";
         sqlite3_exec(h, sql.c_str(), nullptr, nullptr, nullptr);
@@ -2645,7 +2636,7 @@ bool BuildEarly(const BuildOptions& opt, const std::wstring& data, const std::ve
                 const PatternCatalog& catalog, const Schema& schema, const WinnerSet& winners, const Logger& say,
                 std::string* error) {
     const std::wstring tmp = opt.out + L".early";
-    if (!DeleteFileW(tmp.c_str()) && GetLastError() == ERROR_SHARING_VIOLATION) {
+    if (bool shared = false; !platform::RemoveFile(tmp, &shared) && shared) {
         *error = Utf8(tmp) + " is in use";
         return false;
     }
@@ -2706,7 +2697,7 @@ bool BuildEarly(const BuildOptions& opt, const std::wstring& data, const std::ve
         std::vector<std::thread> pool;
         for (int t = 0; t < threads; ++t) {
             pool.emplace_back([&] {
-                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                platform::LowerThreadPriority();
                 std::vector<uint8_t> scratch;
                 const Plugin::SigFilter onlyFull = [](const std::string& fs) { return fs == "FULL"; };
                 for (size_t i; (i = next++) < loaded;) {
@@ -2821,7 +2812,7 @@ bool BuildEarly(const BuildOptions& opt, const std::wstring& data, const std::ve
     }
     if (!db.Exec("COMMIT", error)) return false;
     db.Close();
-    if (!MoveFileExW(tmp.c_str(), opt.out.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+    if (!platform::MoveReplacing(tmp, opt.out)) {
         *error = "cannot write " + Utf8(opt.out) + " (open in another program?)";
         return false;
     }
@@ -2995,7 +2986,7 @@ int BuildDb(const BuildOptions& opt, std::string* error) {
 
     // The database, written beside the target and moved over it at the end.
     std::wstring tmp = opt.out + L".building";
-    if (!DeleteFileW(tmp.c_str()) && GetLastError() == ERROR_SHARING_VIOLATION) {
+    if (bool shared = false; !platform::RemoveFile(tmp, &shared) && shared) {
         *error = Utf8(tmp) + " is in use: another build-db is writing this database";
         return 1;
     }
@@ -3179,14 +3170,14 @@ int BuildDb(const BuildOptions& opt, std::string* error) {
         // Readers of the early database see 'superseded', close it and reopen: wait for them.
         SetBuildState(opt.out, "superseded");
         bool moved = false;
-        for (int i = 0; i < 600 && !(moved = MoveFileExW(tmp.c_str(), opt.out.c_str(), MOVEFILE_REPLACE_EXISTING)); ++i) Sleep(200);
+        for (int i = 0; i < 600 && !(moved = platform::MoveReplacing(tmp, opt.out)); ++i) platform::SleepMs(200);
         if (!moved) {
             *error = "cannot replace the early database " + Utf8(opt.out) + " (still open in another program after 2 minutes); " +
                      "the full database is " + Utf8(tmp);
             return 1;
         }
         earlyGuard.out = nullptr;
-    } else if (!MoveFileExW(tmp.c_str(), opt.out.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+    } else if (!platform::MoveReplacing(tmp, opt.out)) {
         *error = "cannot replace " + Utf8(opt.out) + " (open in another program?)";
         return 1;
     }
@@ -3274,7 +3265,7 @@ bool CheckEditable(Db& db, const std::wstring& path, std::string* error) {
 
 int DropExtras(const AddOptions& opt, std::string* error) {
     Db db;
-    if (GetFileAttributesW(opt.db.c_str()) == INVALID_FILE_ATTRIBUTES) {
+    if (!platform::Exists(opt.db)) {
         *error = "no database at " + Utf8(opt.db);
         return 1;
     }
@@ -3365,7 +3356,7 @@ int AddModules(const AddOptions& opt, std::string* error) {
         fputc('\n', stderr);
     };
 
-    if (GetFileAttributesW(opt.db.c_str()) == INVALID_FILE_ATTRIBUTES) {
+    if (!platform::Exists(opt.db)) {
         *error = "no database at " + Utf8(opt.db);
         return 1;
     }
@@ -3479,7 +3470,7 @@ int AddModules(const AddOptions& opt, std::string* error) {
         std::vector<std::thread> pool;
         for (int t = 0; t < threads; ++t) {
             pool.emplace_back([&] {
-                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                platform::LowerThreadPriority();
                 for (size_t w; (w = nextWork++) < work.size();) {
                     std::string failure;
                     try {

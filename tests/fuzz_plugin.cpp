@@ -21,7 +21,7 @@
 #include "edit/persistence.h"
 #include "edit/validation.h"
 #include "plugin.h"
-#include "strings.h"
+#include "string_tables.h"
 
 using namespace skqe;
 

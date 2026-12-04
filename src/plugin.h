@@ -17,7 +17,11 @@
 #include <vector>
 
 #include "pattern_engine.h"
-#include "strings.h"
+#include "string_tables.h"
+
+namespace skqe::platform {
+class MappedFile;
+}
 
 namespace skqe {
 
@@ -159,11 +163,9 @@ private:
     std::vector<std::pair<uint32_t, size_t>> byFormId_;  // sorted, into records_
     StringTables strings_;
     // The mapped file.
-    void* file_ = nullptr;
-    void* mapping_ = nullptr;
+    std::unique_ptr<platform::MappedFile> map_;  // Open: the file's view (data_ points into it)
     const uint8_t* data_ = nullptr;
     size_t size_ = 0;
-    bool mapped_ = false;          // data_ is a view of file_
     std::vector<uint8_t> owned_;   // FromMemory: the bytes
 };
 

@@ -6,7 +6,7 @@
 // The plugins are a game Data folder's five Bethesda masters and the Skyrim.ccc plugins (what skqe corpus build
 // --reference indexes). Each is opened with no language, so every localized field keeps its string ID, and the
 // IDs are then checked off against the tables of every game language that exists.
-#include <windows.h>
+#include "platform/platform.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -21,22 +21,16 @@
 
 #include "corpus.h"
 #include "plugin.h"
-#include "strings.h"
+#include "string_tables.h"
 
 using namespace skqe;
 
 static std::string U8(const std::wstring& w) {
-    int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, nullptr, 0, nullptr, nullptr);
-    std::string s(static_cast<size_t>(n > 0 ? n - 1 : 0), '\0');
-    if (n > 1) WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, s.data(), n, nullptr, nullptr);
-    return s;
+    return platform::ToUtf8(w);
 }
 
 static std::wstring W(const std::string& s) {
-    int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, nullptr, 0);
-    std::wstring w(static_cast<size_t>(n > 0 ? n - 1 : 0), L'\0');
-    if (n > 1) MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, w.data(), n);
-    return w;
+    return platform::FromUtf8(s);
 }
 
 struct PathStat {

@@ -1,6 +1,6 @@
 #include "data_files.h"
 
-#include <windows.h>
+#include "platform/platform.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -14,8 +14,8 @@ bool EmbeddedDataFile(const std::wstring& name, const unsigned char** data, size
 namespace {
 
 bool ReadWhole(const std::wstring& path, std::string* text) {
-    FILE* fp = nullptr;
-    if (_wfopen_s(&fp, path.c_str(), L"rb") != 0 || !fp) return false;
+    FILE* fp = platform::OpenFile(path, "rb");
+    if (!fp) return false;
     text->clear();
     char buf[65536];
     for (size_t n; (n = fread(buf, 1, sizeof(buf), fp)) > 0;) text->append(buf, n);
@@ -23,26 +23,17 @@ bool ReadWhole(const std::wstring& path, std::string* text) {
     return true;
 }
 
-bool IsFile(const std::wstring& path) {
-    const DWORD a = GetFileAttributesW(path.c_str());
-    return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
-}
-
 // The places on disk, in order: SKQE_DATA, then next to the exe.
 std::wstring FindOnDisk(const std::wstring& name) {
-    wchar_t env[MAX_PATH * 2];
-    const DWORD n = GetEnvironmentVariableW(L"SKQE_DATA", env, MAX_PATH * 2);
-    if (n > 0 && n < MAX_PATH * 2) {
-        std::wstring dir = env;
-        if (dir.back() != L'\\' && dir.back() != L'/') dir += L'\\';
-        if (IsFile(dir + name)) return dir + name;
+    std::wstring dir;
+    if (platform::GetEnv("SKQE_DATA", &dir) && !dir.empty()) {
+        if (dir.back() != L'\\' && dir.back() != L'/') dir += platform::kSep;
+        if (platform::IsFile(dir + name)) return dir + name;
     }
-    wchar_t exe[MAX_PATH * 2];
-    const DWORD e = GetModuleFileNameW(nullptr, exe, MAX_PATH * 2);
-    if (e > 0 && e < MAX_PATH * 2) {
-        std::wstring p = exe;
+    std::wstring p = platform::ExePath();
+    if (!p.empty()) {
         p = p.substr(0, p.find_last_of(L"\\/") + 1) + name;
-        if (IsFile(p)) return p;
+        if (platform::IsFile(p)) return p;
     }
     return {};
 }

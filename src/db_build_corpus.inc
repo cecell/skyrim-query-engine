@@ -212,7 +212,7 @@ CorpusDbResult BuildCorpusDb(const CorpusDbOptions& opt) {
         static_cast<long long>(res.referencePlugins), res.inputBytes / 1e9, names.size());
 
     std::wstring tmp = opt.out + L".building";
-    DeleteFileW(tmp.c_str());
+    platform::RemoveFile(tmp);
     std::vector<int> failed;
     {
         Db db;
@@ -275,11 +275,10 @@ CorpusDbResult BuildCorpusDb(const CorpusDbOptions& opt) {
         std::thread progress([&] {
             int ticks = 0;
             while (decoding) {
-                Sleep(250);
+                platform::SleepMs(250);
                 if (++ticks % 240 || opt.quiet) continue;  // every minute
-                WIN32_FILE_ATTRIBUTE_DATA a{};
-                const int64_t bytes = GetFileAttributesExW(tmp.c_str(), GetFileExInfoStandard, &a)
-                                          ? (static_cast<int64_t>(a.nFileSizeHigh) << 32 | a.nFileSizeLow) : 0;
+                platform::FileInfo a;
+                const int64_t bytes = platform::Stat(tmp, &a) ? static_cast<int64_t>(a.size) : 0;
                 say("decoding: %zu of %zu plugins written, database %.1f GB", run.done, all.size(), bytes / 1e9);
             }
         });
@@ -385,13 +384,12 @@ CorpusDbResult BuildCorpusDb(const CorpusDbOptions& opt) {
         if (!db.Exec("COMMIT; PRAGMA analysis_limit=1000; ANALYZE main;", error)) return res;
         say("committed");
     }
-    if (!MoveFileExW(tmp.c_str(), opt.out.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+    if (!platform::MoveReplacing(tmp, opt.out)) {
         *error = "cannot replace " + Utf8(opt.out) + " (open in another program?)";
         return res;
     }
-    WIN32_FILE_ATTRIBUTE_DATA a{};
-    if (GetFileAttributesExW(opt.out.c_str(), GetFileExInfoStandard, &a))
-        res.dbBytes = static_cast<int64_t>(a.nFileSizeHigh) << 32 | a.nFileSizeLow;
+    platform::FileInfo a;
+    if (platform::Stat(opt.out, &a)) res.dbBytes = static_cast<int64_t>(a.size);
     res.seconds = say.Seconds();
     say("done: %s", Utf8(opt.out).c_str());
     return res;

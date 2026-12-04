@@ -1,0 +1,373 @@
+// The operating system, behind one interface: every Win32 / POSIX call skqe makes goes through here
+// (platform_win.cpp, platform_posix.cpp; what both share is in platform_common.cpp).
+//
+// Paths: the rest of skqe keeps its paths as std::wstring (UTF-16 on Windows, UTF-32 on Linux) and
+// std::filesystem::path. Every function here takes a path; on Linux it is converted to UTF-8 at this
+// boundary, '\' becomes '/', and a name that does not exist as spelled is looked up case-insensitively
+// (see ResolveCase), because Skyrim's paths are case-insensitive and use '\'.
+#pragma once
+
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cwchar>
+#include <ctime>
+#include <filesystem>
+#include <functional>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace skqe::platform {
+
+// ---------------------------------------------------------------- text
+
+// UTF-16 / UTF-32 <-> UTF-8. Invalid input becomes U+FFFD (as Windows' converters do).
+std::string ToUtf8(std::wstring_view w);
+std::wstring FromUtf8(std::string_view s);
+// True when the bytes are valid UTF-8 (MB_ERR_INVALID_CHARS).
+bool IsUtf8(std::string_view s);
+// UTF-8 when the bytes are valid UTF-8, else the system's ANSI code page (Windows) / Windows-1252 (elsewhere).
+std::wstring FromUtf8OrAnsi(std::string_view s);
+// Windows-1252 <-> wide. To1252: a character 1252 lacks becomes Windows' best-fit choice where it has one, else '?'.
+std::wstring From1252(std::string_view s);
+std::string To1252(std::wstring_view w);
+// Lower case by the invariant locale (LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_LOWERCASE)).
+std::wstring LowerInvariant(std::wstring_view w);
+// Ordinal comparison, ignoring case (CompareStringOrdinal(.., TRUE)).
+bool EqualsIgnoreCase(std::wstring_view a, std::wstring_view b);
+int CompareIgnoreCase(std::wstring_view a, std::wstring_view b);  // _wcsicmp: < 0, 0, > 0
+int CompareIgnoreCase(const char* a, const char* b);              // _stricmp
+
+// _wtoi / _wtoi64 / _wtof: leading white space, an optional sign, digits; 0 when there are none.
+inline int WToI(const wchar_t* s) {
+    const long long v = std::wcstoll(s, nullptr, 10);
+    return v > INT32_MAX ? INT32_MAX : v < INT32_MIN ? INT32_MIN : static_cast<int>(v);
+}
+inline long long WToI64(const wchar_t* s) { return std::wcstoll(s, nullptr, 10); }
+inline double WToF(const wchar_t* s) { return std::wcstod(s, nullptr); }
+
+// ---------------------------------------------------------------- paths
+
+// The path as the system names it: on Linux '\' becomes '/', and each part that does not exist as spelled is
+// replaced by the one existing entry with the same name ignoring case (a per-folder index, cached). Parts that
+// match nothing stay as given (so a path to a file about to be written resolves its folder only). On Windows the
+// path is returned as is.
+std::filesystem::path ResolveCase(const std::filesystem::path& p);
+// The path's last component as it is on disk (FindFirstFileW's cFileName); empty when it does not exist.
+std::wstring NameOnDisk(const std::filesystem::path& p);
+// The last part of a path, after its last '\' or '/' (both are separators in Skyrim's paths, on every system).
+inline std::wstring FileNameOf(const std::wstring& p) {
+    const size_t k = p.find_last_of(L"\\/");
+    return k == std::wstring::npos ? p : p.substr(k + 1);
+}
+// Absolute (GetFullPathNameW / the current folder joined and normalised). Separators: '\' on Windows, '/' elsewhere.
+std::wstring FullPath(const std::wstring& p);
+// A folder's absolute path with exactly one trailing separator (Windows: '/' becomes '\' first). Empty stays empty.
+std::wstring FullDir(const std::wstring& d);
+// Windows: an absolute drive path of `limit` characters or more in its \\?\ form (backslashes), so it opens at all;
+// any other path (and every path elsewhere) as given.
+std::wstring LongPath(const std::wstring& p, size_t limit);
+// Windows: any absolute path in its \\?\ form (\\server\share becomes \\?\UNC\server\share), so long paths open; one
+// already in that form as is. Elsewhere the path as given.
+std::wstring ExtendedPath(const std::wstring& p);
+// The path without a \\?\ (or \\?\UNC\) prefix, for messages.
+std::wstring ShownPath(const std::wstring& p);
+// MAX_PATH on Windows; a large value elsewhere (no such limit).
+constexpr size_t kMaxPath =
+#ifdef _WIN32
+    260;
+#else
+    4096;
+#endif
+// The executables' file name suffix: ".exe" on Windows, none elsewhere.
+constexpr const wchar_t* kExeSuffix =
+#ifdef _WIN32
+    L".exe";
+#else
+    L"";
+#endif
+// The separator this system writes in paths it makes ('\\' or '/').
+constexpr wchar_t kSep =
+#ifdef _WIN32
+    L'\\';
+#else
+    L'/';
+#endif
+// The executable's own path.
+std::wstring ExePath();
+// The folder for temporary files, with a trailing separator.
+std::wstring TempDir();
+// Per-user folders. LocalAppData: %LOCALAPPDATA% (Linux: $XDG_DATA_HOME or ~/.local/share). Config: %LOCALAPPDATA%
+// (Linux: $XDG_CONFIG_HOME or ~/.config). Documents: the Documents folder (Linux: $XDG_DOCUMENTS_DIR or ~/Documents).
+// Empty when unknown.
+std::wstring LocalAppDataDir();
+std::wstring ConfigDir();
+std::wstring DocumentsDir();
+std::wstring HomeDir();
+
+// ---------------------------------------------------------------- environment
+
+// The variable's value; false when it is not set.
+bool GetEnv(const char* name, std::wstring* value = nullptr);
+bool GetEnvUtf8(const char* name, std::string* value = nullptr);
+void SetEnv(const char* name, const std::wstring& value);  // an empty value removes it
+
+// ---------------------------------------------------------------- files
+
+// fopen with a UTF-8 mode ("rb", "wb", ...). nullptr on failure.
+FILE* OpenFile(const std::filesystem::path& p, const char* mode);
+// The 100 ns ticks since 1601-01-01 UTC (FILETIME) of a Unix time and back.
+int64_t FileTimeFromUnix(int64_t seconds, int64_t nanoseconds = 0);
+int64_t UnixFromFileTime(int64_t fileTime);
+
+struct FileInfo {
+    bool isDir = false;
+    bool readOnly = false;
+    uint64_t size = 0;
+    int64_t writeTime = 0;  // FILETIME units, UTC
+};
+// False when the path does not exist (or cannot be read).
+bool Stat(const std::filesystem::path& p, FileInfo* out = nullptr);
+bool Exists(const std::filesystem::path& p);
+bool IsFile(const std::filesystem::path& p);
+bool IsDir(const std::filesystem::path& p);
+// The whole file (at most maxBytes: a bigger file fails). writeTime is optional.
+bool ReadWholeFile(const std::filesystem::path& p, std::vector<uint8_t>* out, uint64_t maxBytes = UINT64_MAX,
+                   int64_t* writeTime = nullptr);
+// Up to maxBytes from the start.
+bool ReadPrefix(const std::filesystem::path& p, uint64_t maxBytes, std::vector<uint8_t>* out, uint64_t* fileSize = nullptr);
+// Replace `to` with `from` in one step (MoveFileExW(MOVEFILE_REPLACE_EXISTING) / rename).
+bool MoveReplacing(const std::filesystem::path& from, const std::filesystem::path& to);
+// Move or rename a file or folder; false when `to` exists (MoveFileW / rename after a check).
+bool MovePath(const std::filesystem::path& from, const std::filesystem::path& to);
+// A hard link `link` to the existing file `target` (CreateHardLinkW / link).
+bool HardLink(const std::filesystem::path& link, const std::filesystem::path& target);
+// Delete a file. sharingViolation: set when another program holds it open (Windows only).
+bool RemoveFile(const std::filesystem::path& p, bool* sharingViolation = nullptr);
+// Whether another program has the file open for writing (Windows: opening it while denying writers fails with a
+// sharing violation). Linux has no such check: always false there.
+bool OpenForWriting(const std::filesystem::path& p);
+// Whether nobody else has the file open (Windows: an exclusive write open succeeds). Linux cannot tell: true when
+// the file can be opened for writing.
+bool NotInUse(const std::filesystem::path& p);
+// Create one folder; false when it was not created (it exists, or the parent is missing).
+bool MakeDir(const std::filesystem::path& p);
+bool RemoveDir(const std::filesystem::path& p);
+// Set a file's last-write time (FILETIME units).
+bool SetWriteTime(const std::filesystem::path& p, int64_t writeTime);
+
+// A read-only view of a whole file, shared with writers (FILE_SHARE_*; on Linux, mmap MAP_PRIVATE).
+class MappedFile {
+public:
+    MappedFile() = default;
+    ~MappedFile();
+    MappedFile(const MappedFile&) = delete;
+    MappedFile& operator=(const MappedFile&) = delete;
+    // False when the file cannot be opened (*cannotOpen) or mapped. An empty file opens with size 0 and no data.
+    bool Open(const std::filesystem::path& p, bool* cannotOpen = nullptr);
+    void Close();
+    const uint8_t* data() const { return data_; }
+    size_t size() const { return size_; }
+
+private:
+    const uint8_t* data_ = nullptr;
+    size_t size_ = 0;
+    void* handle_ = nullptr;  // Windows: the mapping
+};
+
+// A file read from start to end (sequential, shared with writers).
+class InputFile {
+public:
+    InputFile() = default;
+    ~InputFile();
+    InputFile(const InputFile&) = delete;
+    InputFile& operator=(const InputFile&) = delete;
+    // False with why = "error N" (the system's error number) when it cannot be opened.
+    bool Open(const std::filesystem::path& p, std::string* why);
+    // Up to n bytes; *got 0 at the end. False on a read error.
+    bool Read(uint8_t* dst, size_t n, size_t* got);
+    void Close();
+
+private:
+    intptr_t h_ = -1;
+};
+
+// One entry of a folder listing.
+struct DirEntry {
+    std::wstring name;
+    bool isDir = false;
+    bool isLink = false;  // a reparse point / symbolic link (a linked folder is not walked into)
+    uint64_t size = 0;
+    int64_t writeTime = 0;  // FILETIME units
+    uint64_t fileId = 0;    // NTFS file ID / inode
+};
+// Every entry of a folder but . and .., in the system's order. False when the folder cannot be read.
+// volume (optional): the volume serial number / device id.
+bool ListDir(const std::filesystem::path& dir, std::vector<DirEntry>* out, uint32_t* volume = nullptr);
+// The entries matching a pattern with * and ? (FindFirstFileExW): only the last component may hold wildcards.
+// Matching ignores case.
+bool ListMatching(const std::filesystem::path& pattern, std::vector<DirEntry>* out);
+
+// Total bytes of the volume holding the path.
+bool VolumeSize(const std::filesystem::path& p, uint64_t* total, uint64_t* freeBytes = nullptr);
+
+// Move a file to the Recycle Bin (Linux: the freedesktop.org trash, ~/.local/share/Trash). False with a reason
+// when it cannot be done undoably; the file is then untouched. When the file is bigger than the bin allows,
+// *overLimit is set to that limit (else 0).
+bool RecycleFile(const std::filesystem::path& full, uint64_t size, std::string* why, uint64_t* overLimit);
+// The longest path RecycleFile accepts (characters), or 0 for no limit.
+size_t RecycleMaxPath();
+
+// An exclusive lock on a file that is held until Unlock or destruction (LockFileEx / flock). The file is
+// created when missing.
+class FileLock {
+public:
+    FileLock() = default;
+    ~FileLock();
+    FileLock(const FileLock&) = delete;
+    FileLock& operator=(const FileLock&) = delete;
+    // wait: block until the lock is free; otherwise false at once when someone else holds it.
+    bool Lock(const std::filesystem::path& p, bool wait);
+    void Unlock();
+
+private:
+    intptr_t h_ = -1;
+};
+
+// ---------------------------------------------------------------- time, threads
+
+// Milliseconds since an arbitrary start (GetTickCount64).
+uint64_t TickMs();
+void SleepMs(unsigned ms);
+// The current time as FILETIME units (UTC).
+int64_t NowFileTime();
+// Broken-down time, without the CRT's static buffer.
+bool LocalTime(time_t t, std::tm* out);
+bool UtcTime(time_t t, std::tm* out);
+// Seconds since 1970 of a UTC broken-down time (_mkgmtime / timegm).
+time_t TimeFromUtc(std::tm* t);
+// Lower the calling thread's priority (background work: walks, scans).
+void LowerThreadPriority();
+// The current process id.
+unsigned ProcessId();
+
+// ---------------------------------------------------------------- processes
+
+// A started child process (or one found by id).
+class Process {
+public:
+    Process() = default;
+    ~Process();  // forgets the process; it keeps running
+    Process(const Process&) = delete;
+    Process& operator=(const Process&) = delete;
+    // Start a program without a window. args[0] is the program. Output (stdout and stderr) goes to outputFile,
+    // created or emptied; with background, it runs at below-normal priority. False when it cannot be started.
+    bool Start(const std::vector<std::wstring>& args, const std::wstring& outputFile, bool background, std::string* error);
+    // Take hold of a running process by id, when its executable's file name is exeName (ignoring case; on Linux
+    // without the .exe). False when no such process runs.
+    bool Attach(unsigned pid, const std::wstring& exeName);
+    bool Valid() const { return h_ != 0; }
+    unsigned Pid() const { return pid_; }
+    // True while it runs. When it has ended: false, and *exitCode (when known; -1 for a process not ours).
+    bool Running(int* exitCode = nullptr);
+    // Wait for it to end; its exit code (-1 unknown).
+    int Wait();
+    void Forget();
+
+private:
+    intptr_t h_ = 0;  // Windows: the process handle; Linux: 1 for a child, 2 for an attached process
+    unsigned pid_ = 0;
+};
+
+// Run a command line (Windows: CreateProcessW's rules; elsewhere through /bin/sh -c) and wait up to timeoutMs for it.
+// stdout and stderr go to outputFile (created or emptied); stdin is inherited. Its exit code, or -1.
+int RunCommandLine(const std::wstring& commandLine, const std::filesystem::path& outputFile, unsigned timeoutMs);
+// Run a program and wait for it; its exit code (or -1 when it cannot be started). stdout / stderr are inherited.
+int RunProcess(const std::vector<std::wstring>& args);
+// Run a command line through the shell and read its standard output (_wpopen / popen); the exit code.
+int RunCapture(const std::wstring& commandLine, std::string* output);
+
+// ---------------------------------------------------------------- console
+
+// stdout / stdin as binary streams (no \n -> \r\n translation): Windows only, a no-op elsewhere.
+void SetBinaryStdout();
+void SetBinaryStdin();
+// Whether stdout / stderr / stdin is a terminal.
+bool IsTerminal(FILE* f);
+// Call fn (from another thread or a signal handler: it should only set a flag) on Ctrl+C / Ctrl+Break / a console close
+// (Windows) or SIGINT / SIGTERM / SIGHUP (POSIX), instead of ending the process.
+void OnInterrupt(void (*fn)());
+// Text naming the terminal this process runs in (the console window on Windows; the tty, else the session, on Linux):
+// state kept per terminal is keyed by it.
+std::string TerminalId();
+// The command line as UTF-8 arguments (Windows: from the wide command line; Linux: argv as given).
+std::vector<std::wstring> Arguments(int argc, char** argv);
+
+// ---------------------------------------------------------------- folder watching
+
+// Changes under one folder: ReadDirectoryChangesW / inotify. Names are relative to the folder, with kSep between
+// parts.
+class DirWatcher {
+public:
+    DirWatcher();
+    ~DirWatcher();
+    DirWatcher(const DirWatcher&) = delete;
+    DirWatcher& operator=(const DirWatcher&) = delete;
+    // False when the folder cannot be watched (it is gone).
+    bool Open(const std::filesystem::path& dir, bool recursive, size_t bufferBytes);
+    enum class Result { Changes, Overflow, Woken, Error };
+    // Wait for changes: Changes with the names, Overflow (too many to list: look again), Woken (Wake was called),
+    // Error (the folder is gone or the watch broke: open it again).
+    Result Wait(std::vector<std::wstring>* names);
+    // Make a Wait in another thread return Woken (now, or at once when it starts later).
+    void Wake();
+    void Close();
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+// ---------------------------------------------------------------- registry, Steam, the game
+
+// A string value from the registry (an HKEY_CURRENT_USER or HKEY_LOCAL_MACHINE key path). Always empty on Linux.
+std::wstring RegistryString(bool currentUser, const wchar_t* key, const wchar_t* value);
+// A Windows per-user folder the game and the mod managers use: "LOCALAPPDATA", "APPDATA", "PROGRAMDATA" or "DOCUMENTS"
+// (the Documents known folder, where My Games is). On Windows
+// the environment variable. On Linux the same folder inside the game's Proton prefix
+// (steamapps/compatdata/489830/pfx/drive_c/...) of the first Steam library that has one, else empty. No trailing
+// separator.
+std::wstring GameWindowsFolder(const char* var);
+// The Steam library folders (each holds steamapps/), from Steam's libraryfolders.vdf: on Linux ~/.steam/steam,
+// ~/.local/share/Steam and the Flatpak install. Empty on Windows (the registry names the game there).
+std::vector<std::wstring> SteamLibraries();
+// The game's install folder: the registry on Windows; on Linux steamapps/common/Skyrim Special Edition in a Steam
+// library. Empty when not found.
+std::wstring GameFolder();
+
+// ---------------------------------------------------------------- mapped-file faults
+
+// Run fn(ctx); false when it touched a mapped file whose bytes went away (Windows: EXCEPTION_IN_PAGE_ERROR, caught
+// with SEH under MSVC). Elsewhere it just runs fn and returns true.
+bool RunGuardingMappedReads(void (*fn)(void*), void* ctx);
+
+// ---------------------------------------------------------------- hashing
+
+// SHA-256 (Windows CNG / a portable implementation).
+class Sha256 {
+public:
+    Sha256();
+    ~Sha256();
+    Sha256(const Sha256&) = delete;
+    Sha256& operator=(const Sha256&) = delete;
+    void Add(const uint8_t* p, size_t n);
+    std::string Finish();  // 32 raw bytes, or empty on failure
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+}  // namespace skqe::platform

@@ -1,6 +1,6 @@
 #include "plugin_skip.h"
 
-#include <windows.h>
+#include "platform/platform.h"
 
 #include <cctype>
 #include <cstdint>
@@ -29,11 +29,7 @@ std::string Strip(const std::string& s) {
 }
 
 std::string NarrowName(const std::wstring& w) {
-    if (w.empty()) return {};
-    const int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
-    std::string s(static_cast<size_t>(n), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), s.data(), n, nullptr, nullptr);
-    return s;
+    return platform::ToUtf8(w);
 }
 
 }  // namespace

@@ -1,6 +1,7 @@
 #include "dump_strings.h"
 
-#include <windows.h>
+#include "platform/platform.h"
+#include "platform/fs.h"
 
 #include <algorithm>
 #include <atomic>
@@ -16,17 +17,14 @@
 
 #include "pattern_value.h"
 #include "plugin.h"
-#include "strings.h"
+#include "string_tables.h"
 
 namespace skqe {
 
 namespace {
 
 std::string Utf8Of(const std::wstring& w) {
-    int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, nullptr, 0, nullptr, nullptr);
-    std::string s(static_cast<size_t>(n > 0 ? n - 1 : 0), '\0');
-    if (n > 1) WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, s.data(), n, nullptr, nullptr);
-    return s;
+    return platform::ToUtf8(w);
 }
 
 // UTF-8 -> code points; a byte that is not part of a valid sequence counts as one character.
@@ -271,7 +269,7 @@ DumpStringsResult DumpStrings(const DumpStringsOptions& opt, const PatternCatalo
         ++res.plugins;
         StringTables st;
         if (plug->localized()) {
-            std::filesystem::path abs = std::filesystem::absolute(path);
+            std::filesystem::path abs = skqe::pfs::absolute(path);
             std::wstring dir = abs.parent_path().wstring();
             if (!dir.empty() && dir.back() != L'\\') dir += L'\\';
             st.Load(dir, plug->name().substr(0, plug->name().find_last_of('.')), opt.language);
@@ -381,20 +379,15 @@ DumpStringsResult DumpStrings(const DumpStringsOptions& opt, const PatternCatalo
 
     // Output.
     const auto t2 = Clock::now();
-    std::filesystem::path dir = opt.outDir.empty() ? std::filesystem::absolute(opt.plugins[0]).parent_path() : std::filesystem::path(opt.outDir);
+    std::filesystem::path dir = opt.outDir.empty() ? skqe::pfs::absolute(opt.plugins[0]).parent_path() : std::filesystem::path(opt.outDir);
     std::error_code ec;
-    std::filesystem::create_directories(dir, ec);
+    skqe::pfs::create_directories(dir, ec);
     std::string base = opt.name;
     if (base.empty()) {
         base = Utf8Of(std::filesystem::path(opt.plugins[0]).stem().wstring());
         if (several) base += "_and_" + std::to_string(opt.plugins.size() - 1) + "_more";
     }
-    const std::wstring wbase = [&] {
-        int n = MultiByteToWideChar(CP_UTF8, 0, base.c_str(), -1, nullptr, 0);
-        std::wstring w(static_cast<size_t>(n > 0 ? n - 1 : 0), L'\0');
-        if (n > 1) MultiByteToWideChar(CP_UTF8, 0, base.c_str(), -1, w.data(), n);
-        return w;
-    }();
+    const std::wstring wbase = platform::FromUtf8(base.c_str());
     if (opt.byForm) {
         std::string out = "{\n";
         bool first = true;

@@ -1,6 +1,6 @@
 #include "db_watch.h"
 
-#include <windows.h>
+#include "platform/platform.h"
 
 #include <algorithm>
 #include <chrono>
@@ -21,17 +21,11 @@ namespace {
 using Clock = std::chrono::steady_clock;
 
 std::string Utf8(const std::wstring& w) {
-    int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
-    std::string s(static_cast<size_t>(n), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), s.data(), n, nullptr, nullptr);
-    return s;
+    return platform::ToUtf8(w);
 }
 
 std::wstring Widen(const std::string& s) {
-    int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0);
-    std::wstring w(static_cast<size_t>(n), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), w.data(), n);
-    return w;
+    return platform::FromUtf8(s);
 }
 
 std::wstring LowerW(std::wstring s) {
@@ -39,10 +33,12 @@ std::wstring LowerW(std::wstring s) {
     return s;
 }
 
+// No trailing separator (but a root keeps its own), and the system's separators.
 std::wstring NoSlash(std::wstring d) {
-    while (d.size() > 3 && (d.back() == L'\\' || d.back() == L'/')) d.pop_back();
+    const size_t keep = platform::kSep == L'\\' ? 3 : 1;
+    while (d.size() > keep && (d.back() == L'\\' || d.back() == L'/')) d.pop_back();
     for (auto& c : d)
-        if (c == L'/') c = L'\\';
+        if (c == L'/' || c == L'\\') c = platform::kSep;
     return d;
 }
 
@@ -56,15 +52,12 @@ std::wstring FileName(const std::wstring& p) {
     return k == std::wstring::npos ? p : p.substr(k + 1);
 }
 
-bool IsDir(const std::wstring& p) {
-    const DWORD a = GetFileAttributesW(p.c_str());
-    return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY);
-}
+bool IsDir(const std::wstring& p) { return platform::IsDir(p); }
 
 // A file's bytes as a fingerprint (load-order files are small), "" when absent.
 std::string FileFingerprint(const std::wstring& path) {
-    FILE* f = nullptr;
-    if (_wfopen_s(&f, path.c_str(), L"rb") != 0 || !f) return std::string();
+    FILE* f = platform::OpenFile(path, "rb");
+    if (!f) return std::string();
     uint64_t h = 1469598103934665603ULL, n = 0;
     char buf[8192];
     for (size_t got; (got = fread(buf, 1, sizeof(buf), f)) > 0;) {
@@ -80,14 +73,7 @@ std::string FileFingerprint(const std::wstring& path) {
 
 // Still open for writing by someone (a deploy in progress): opening it while
 // denying writers fails with a sharing violation.
-bool BeingWritten(const std::wstring& path) {
-    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h != INVALID_HANDLE_VALUE) {
-        CloseHandle(h);
-        return false;
-    }
-    return GetLastError() == ERROR_SHARING_VIOLATION;
-}
+bool BeingWritten(const std::wstring& path) { return platform::OpenForWriting(path); }
 
 bool HasExt(const std::wstring& lowerName, const wchar_t* ext) {
     const size_t n = wcslen(ext);
@@ -201,7 +187,7 @@ bool WatchedDbFor(const std::wstring& db, WatchedDb* out, std::string* error) {
         for (const auto& r : rootPaths) {
             std::wstring p = NoSlash(Widen(r));
             if (LowerW(p) == dataLower) continue;
-            if (!staging.empty() && LowerW(p).rfind(LowerW(NoSlash(Widen(staging))) + L"\\", 0) == 0) continue;
+            if (!staging.empty() && LowerW(p).rfind(LowerW(NoSlash(Widen(staging))) + platform::kSep, 0) == 0) continue;
             WatchFolder s;
             s.dir = mo2 ? Parent(p) : p;  // MO2: the mods folder, so new mods count
             add(s);
@@ -215,8 +201,22 @@ bool WatchedDbFor(const std::wstring& db, WatchedDb* out, std::string* error) {
 struct DbWatcher::Impl {
     WatchOptions opt;
     std::function<void(const WatchChange&)> onPending;
-    HANDLE stop = nullptr;
+    // Stop: a flag the loops wait on, and the folder watchers to wake.
+    std::mutex stopLock;
+    std::condition_variable stopCv;
+    bool stopped = false;
+    std::set<platform::DirWatcher*> watchers;
     std::vector<std::thread> threads;
+
+    // Wait up to ms for Stop; true when stopped.
+    bool WaitStop(unsigned ms) {
+        std::unique_lock<std::mutex> g(stopLock);
+        return stopCv.wait_for(g, std::chrono::milliseconds(ms), [&] { return stopped; });
+    }
+    bool Stopped() {
+        std::lock_guard<std::mutex> g(stopLock);
+        return stopped;
+    }
     std::atomic<bool> running{false};
 
     struct State {
@@ -244,19 +244,19 @@ struct DbWatcher::Impl {
             cv.notify_all();
             return;
         }
-        const std::wstring full = f.dir + L"\\" + rel;
+        const std::wstring full = f.dir + platform::kSep + rel;
         const std::wstring lower = LowerW(full);
         for (const auto& ig : ignore)
             if (lower.rfind(ig, 0) == 0) return;  // the database itself, its journal, a .building copy
         const std::wstring relLower = LowerW(rel);
-        const bool top = rel.find(L'\\') == std::wstring::npos;
+        const bool top = rel.find(platform::kSep) == std::wstring::npos;
         if (!f.onlyFiles.empty()) {
             if (!top || std::find(f.onlyFiles.begin(), f.onlyFiles.end(), relLower) == f.onlyFiles.end()) return;
             s.watched.insert(full);
         } else if (f.pluginInputsOnly) {
             const bool plugin = top && (HasExt(relLower, L".esm") || HasExt(relLower, L".esp") || HasExt(relLower, L".esl") ||
                                         HasExt(relLower, L".bsa"));
-            if (!plugin && relLower.rfind(L"strings\\", 0) != 0) return;
+            if (!plugin && relLower.rfind(std::wstring(L"strings") + platform::kSep, 0) != 0) return;
             ++s.others;
         } else {
             ++s.others;
@@ -269,65 +269,46 @@ struct DbWatcher::Impl {
     }
 
     void WatchFolderLoop(size_t db, WatchFolder f) {
-        std::vector<uint8_t> buf(static_cast<size_t>(std::max(4096, opt.bufferBytes)));
-        while (WaitForSingleObject(stop, 0) == WAIT_TIMEOUT) {
-            HANDLE dir = CreateFileW(f.dir.c_str(), FILE_LIST_DIRECTORY, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                                     nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, nullptr);
-            if (dir == INVALID_HANDLE_VALUE) {  // gone (a mode switch renames Data): look again shortly
-                if (WaitForSingleObject(stop, 1000) == WAIT_OBJECT_0) return;
+        platform::DirWatcher w;
+        {
+            std::lock_guard<std::mutex> g(stopLock);
+            if (stopped) return;
+            watchers.insert(&w);
+        }
+        struct Leave {
+            Impl* m;
+            platform::DirWatcher* w;
+            ~Leave() {
+                std::lock_guard<std::mutex> g(m->stopLock);
+                m->watchers.erase(w);
+            }
+        } leave{this, &w};
+        std::vector<std::wstring> names;
+        while (!Stopped()) {
+            if (!w.Open(f.dir, f.recursive, static_cast<size_t>(std::max(4096, opt.bufferBytes)))) {
+                // gone (a mode switch renames Data): look again shortly
+                if (WaitStop(1000)) return;
                 continue;
             }
-            OVERLAPPED ov{};
-            ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
             bool reopen = false;
             while (!reopen) {
-                ResetEvent(ov.hEvent);
-                DWORD got = 0;
-                const DWORD what = FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME | FILE_NOTIFY_CHANGE_SIZE |
-                                   FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_CREATION;
-                if (!ReadDirectoryChangesW(dir, buf.data(), static_cast<DWORD>(buf.size()), f.recursive, what, nullptr, &ov, nullptr)) {
-                    if (GetLastError() == ERROR_NOTIFY_ENUM_DIR) Notice(db, f, L"", true);
-                    reopen = true;
-                    break;
+                switch (w.Wait(&names)) {
+                    case platform::DirWatcher::Result::Woken: return;
+                    case platform::DirWatcher::Result::Error: reopen = true; continue;
+                    case platform::DirWatcher::Result::Overflow: Notice(db, f, L"", true); continue;  // anything may have changed
+                    case platform::DirWatcher::Result::Changes: break;
                 }
-                HANDLE wait[2] = {ov.hEvent, stop};
-                if (WaitForMultipleObjects(2, wait, FALSE, INFINITE) != WAIT_OBJECT_0) {
-                    CancelIoEx(dir, &ov);
-                    GetOverlappedResult(dir, &ov, &got, TRUE);
-                    CloseHandle(ov.hEvent);
-                    CloseHandle(dir);
-                    return;
-                }
-                if (!GetOverlappedResult(dir, &ov, &got, FALSE)) {
-                    if (GetLastError() == ERROR_NOTIFY_ENUM_DIR) Notice(db, f, L"", true);
-                    else reopen = true;
-                    continue;
-                }
-                if (opt.slowReaderMs > 0 && WaitForSingleObject(stop, static_cast<DWORD>(opt.slowReaderMs)) == WAIT_OBJECT_0) {
-                    CloseHandle(ov.hEvent);
-                    CloseHandle(dir);
-                    return;
-                }
-                if (got == 0) {  // the notices didn't fit: anything may have changed
-                    Notice(db, f, L"", true);
-                    continue;
-                }
-                for (size_t off = 0;;) {
-                    const auto* fi = reinterpret_cast<const FILE_NOTIFY_INFORMATION*>(buf.data() + off);
-                    Notice(db, f, std::wstring(fi->FileName, fi->FileNameLength / sizeof(wchar_t)), false);
-                    if (!fi->NextEntryOffset) break;
-                    off += fi->NextEntryOffset;
-                }
+                if (opt.slowReaderMs > 0 && WaitStop(static_cast<unsigned>(opt.slowReaderMs))) return;
+                for (const auto& n : names) Notice(db, f, n, false);
             }
-            CloseHandle(ov.hEvent);
-            CloseHandle(dir);
-            if (WaitForSingleObject(stop, 200) == WAIT_OBJECT_0) return;
+            w.Close();
+            if (WaitStop(200)) return;
         }
     }
 
     void SettleLoop() {
         for (;;) {
-            if (WaitForSingleObject(stop, 0) == WAIT_OBJECT_0) return;
+            if (Stopped()) return;
             std::vector<std::wstring> check;
             {
                 std::unique_lock<std::mutex> g(m);
@@ -410,10 +391,13 @@ bool DbWatcher::Start(const WatchOptions& opt, std::function<void(const WatchCha
     for (size_t i = 0; i < opt.dbs.size(); ++i) {
         m.ignore.push_back(LowerW(opt.dbs[i].path));
         for (auto& f : m.opt.dbs[i].folders)
-            for (const auto& name : f.onlyFiles) m.fingerprints[i][LowerW(NoSlash(f.dir) + L"\\" + name)] = FileFingerprint(NoSlash(f.dir) + L"\\" + name);
+            for (const auto& name : f.onlyFiles) m.fingerprints[i][LowerW(NoSlash(f.dir) + platform::kSep + name)] = FileFingerprint(NoSlash(f.dir) + platform::kSep + name);
         for (const auto& x : opt.extraFolders) m.opt.dbs[i].folders.push_back(x);
     }
-    m.stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    {
+        std::lock_guard<std::mutex> g(m.stopLock);
+        m.stopped = false;
+    }
     m.running = true;
     for (size_t i = 0; i < m.opt.dbs.size(); ++i)
         for (auto& f : m.opt.dbs[i].folders) {
@@ -427,7 +411,12 @@ bool DbWatcher::Start(const WatchOptions& opt, std::function<void(const WatchCha
 void DbWatcher::Stop() {
     Impl& m = *impl_;
     if (!m.running) return;
-    SetEvent(m.stop);
+    {
+        std::lock_guard<std::mutex> g(m.stopLock);
+        m.stopped = true;
+        for (auto* w : m.watchers) w->Wake();
+    }
+    m.stopCv.notify_all();
     m.cv.notify_all();
     for (auto& t : m.threads)
         if (t.joinable()) {
@@ -435,8 +424,6 @@ void DbWatcher::Stop() {
             else t.join();
         }
     m.threads.clear();
-    CloseHandle(m.stop);
-    m.stop = nullptr;
     m.running = false;
 }
 

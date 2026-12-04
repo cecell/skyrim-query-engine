@@ -1,7 +1,10 @@
 // skqe corpus: see corpus.h.
 #include "corpus.h"
 
-#include <windows.h>
+#include "platform/platform.h"
+#include "platform/fs.h"
+
+#include <cstring>
 
 #include <algorithm>
 #include <atomic>
@@ -38,28 +41,16 @@ constexpr uint32_t kDeleted = 0x20;
 constexpr uint32_t kPersistent = 0x400;
 
 std::string ToUtf8(const std::wstring& w) {
-    if (w.empty()) return {};
-    int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
-    std::string s(n, '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), s.data(), n, nullptr, nullptr);
-    return s;
+    return platform::ToUtf8(w);
 }
 
 std::wstring FromUtf8(const std::string& s) {
-    if (s.empty()) return {};
-    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
-    std::wstring w(n, L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), w.data(), n);
-    return w;
+    return platform::FromUtf8(s);
 }
 
 // A file name as a plugin's master list stores it (Plugin::Open names a plugin so).
 std::string To1252(const std::wstring& w) {
-    if (w.empty()) return {};
-    int n = WideCharToMultiByte(1252, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
-    std::string s(n, '\0');
-    WideCharToMultiByte(1252, 0, w.data(), static_cast<int>(w.size()), s.data(), n, nullptr, nullptr);
-    return s;
+    return platform::To1252(w);
 }
 
 std::string LowerAscii(std::string s) {
@@ -108,33 +99,25 @@ uint32_t Crc32(const uint8_t* p, size_t n) {
 
 // The whole file; false when it cannot be read.
 bool ReadAll(const std::wstring& path, std::vector<uint8_t>* out, int64_t* mtime, std::string* error) {
-    HANDLE h = CreateFileW(LongPath(path).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                           nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
-    if (h == INVALID_HANDLE_VALUE) {
+    platform::InputFile in;
+    if (!in.Open(LongPath(path), nullptr)) {
         *error = "cannot open the file";
         return false;
     }
-    LARGE_INTEGER size{};
-    FILETIME ft{};
-    GetFileSizeEx(h, &size);
-    GetFileTime(h, nullptr, nullptr, &ft);
-    ULARGE_INTEGER t;
-    t.LowPart = ft.dwLowDateTime;
-    t.HighPart = ft.dwHighDateTime;
-    *mtime = static_cast<int64_t>(t.QuadPart / 10000000ULL) - 11644473600LL;
-    out->resize(static_cast<size_t>(size.QuadPart));
+    platform::FileInfo fi;
+    platform::Stat(LongPath(path), &fi);
+    *mtime = static_cast<int64_t>(static_cast<uint64_t>(fi.writeTime) / 10000000ULL) - 11644473600LL;
+    out->resize(static_cast<size_t>(fi.size));
     size_t done = 0;
     while (done < out->size()) {
-        DWORD chunk = static_cast<DWORD>(std::min<size_t>(out->size() - done, 64u << 20));
-        DWORD got = 0;
-        if (!ReadFile(h, out->data() + done, chunk, &got, nullptr) || got == 0) {
-            CloseHandle(h);
+        const size_t chunk = std::min<size_t>(out->size() - done, 64u << 20);
+        size_t got = 0;
+        if (!in.Read(out->data() + done, chunk, &got) || got == 0) {
             *error = "cannot read the file";
             return false;
         }
         done += got;
     }
-    CloseHandle(h);
     return true;
 }
 
@@ -356,9 +339,9 @@ ANALYZE;
 )SQL";
 
 int64_t FileBytes(const std::wstring& p) {
-    WIN32_FILE_ATTRIBUTE_DATA a;
-    if (!GetFileAttributesExW(LongPath(p).c_str(), GetFileExInfoStandard, &a)) return 0;
-    return (static_cast<int64_t>(a.nFileSizeHigh) << 32) | a.nFileSizeLow;
+    platform::FileInfo a;
+    if (!platform::Stat(LongPath(p), &a)) return 0;
+    return static_cast<int64_t>(a.size);
 }
 
 }  // namespace
@@ -380,7 +363,7 @@ bool CorpusListFiles(const std::wstring& in, const std::wstring& reference, bool
         for (const auto& n : names) {
             fs::path p = data / n;
             std::error_code ec;
-            if (!fs::exists(p, ec)) {
+            if (!skqe::pfs::exists(p, ec)) {
                 if (!quiet) fprintf(stderr, "reference: %s not found, skipped\n", ToUtf8(p.wstring()).c_str());
                 continue;
             }
@@ -393,15 +376,15 @@ bool CorpusListFiles(const std::wstring& in, const std::wstring& reference, bool
     }
     {
         std::error_code ec;
-        fs::path root = fs::absolute(fs::path(in), ec);
+        fs::path root = skqe::pfs::absolute(fs::path(in), ec);
         std::wstring rootStr = LongPath(root.wstring());
         while (!rootStr.empty() && (rootStr.back() == L'\\' || rootStr.back() == L'/')) rootStr.pop_back();
-        if (!fs::is_directory(rootStr, ec)) {
+        if (!skqe::pfs::is_directory(rootStr, ec)) {
             *error = "not a folder: " + ToUtf8(in);
             return false;
         }
         std::vector<Job> corpus;
-        for (auto it = fs::recursive_directory_iterator(rootStr, fs::directory_options::skip_permission_denied, ec);
+        for (auto it = fs::recursive_directory_iterator(skqe::platform::ResolveCase(rootStr), fs::directory_options::skip_permission_denied, ec);
              !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
             if (!it->is_regular_file(ec)) continue;
             std::wstring full = it->path().wstring();
@@ -435,7 +418,7 @@ CorpusBuildResult CorpusBuild(const CorpusBuildOptions& opt, const PatternCatalo
 
     // The database: built beside the target, renamed over it at the end.
     std::wstring partial = opt.out + L".partial";
-    DeleteFileW(LongPath(partial).c_str());
+    platform::RemoveFile(LongPath(partial));
     Db db;
     std::string err;
     if (!db.Open(partial, &err) ||
@@ -591,7 +574,7 @@ CorpusBuildResult CorpusBuild(const CorpusBuildOptions& opt, const PatternCatalo
         res.error = writeError;
         return res;
     }
-    if (!MoveFileExW(LongPath(partial).c_str(), LongPath(opt.out).c_str(), MOVEFILE_REPLACE_EXISTING)) {
+    if (!platform::MoveReplacing(LongPath(partial), LongPath(opt.out))) {
         res.error = "cannot replace " + ToUtf8(opt.out);
         return res;
     }

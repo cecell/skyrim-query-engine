@@ -1,6 +1,6 @@
 #include "staging_find.h"
 
-#include <windows.h>
+#include "platform/platform.h"
 
 #include <algorithm>
 #include <cctype>
@@ -19,19 +19,11 @@ namespace {
 constexpr size_t kManifestHead = 64 * 1024;
 
 std::string Utf8(const std::wstring& w) {
-    if (w.empty()) return {};
-    int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
-    std::string s(n, '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), s.data(), n, nullptr, nullptr);
-    return s;
+    return platform::ToUtf8(w);
 }
 
 std::wstring Wide(const std::string& s) {
-    if (s.empty()) return {};
-    int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0);
-    std::wstring w(n, L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), w.data(), n);
-    return w;
+    return platform::FromUtf8(s);
 }
 
 std::string Lower(std::string s) {
@@ -40,43 +32,19 @@ std::string Lower(std::string s) {
 }
 
 // Absolute, with one trailing backslash.
-std::wstring FullDir(const std::wstring& d) {
-    if (d.empty()) return {};
-    std::wstring in = d;
-    std::replace(in.begin(), in.end(), L'/', L'\\');
-    DWORD n = GetFullPathNameW(in.c_str(), 0, nullptr, nullptr);
-    if (!n) return in;
-    std::wstring out(n, L'\0');
-    n = GetFullPathNameW(in.c_str(), n, out.data(), nullptr);
-    out.resize(n);
-    if (out.empty() || out.back() != L'\\') out.push_back(L'\\');
-    return out;
-}
+std::wstring FullDir(const std::wstring& d) { return platform::FullDir(d); }
 
-bool IsDir(const std::wstring& p) {
-    DWORD a = GetFileAttributesW(p.c_str());
-    return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY);
-}
+bool IsDir(const std::wstring& p) { return platform::IsDir(p); }
 
-bool IsFile(const std::wstring& p) {
-    DWORD a = GetFileAttributesW(p.c_str());
-    return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
-}
+bool IsFile(const std::wstring& p) { return platform::IsFile(p); }
 
-bool SameDir(const std::wstring& a, const std::wstring& b) {
-    return CompareStringOrdinal(FullDir(a).c_str(), -1, FullDir(b).c_str(), -1, TRUE) == CSTR_EQUAL;
-}
+bool SameDir(const std::wstring& a, const std::wstring& b) { return platform::EqualsIgnoreCase(FullDir(a), FullDir(b)); }
 
 bool ReadHead(const std::wstring& path, size_t limit, std::string* out) {
-    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-                           OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (f == INVALID_HANDLE_VALUE) return false;
-    out->resize(limit);
-    DWORD got = 0;
-    BOOL ok = ReadFile(f, out->data(), static_cast<DWORD>(limit), &got, nullptr);
-    CloseHandle(f);
-    out->resize(got);
-    return ok != FALSE;
+    std::vector<uint8_t> bytes;
+    if (!platform::ReadPrefix(path, limit, &bytes)) return false;
+    out->assign(bytes.begin(), bytes.end());
+    return true;
 }
 
 using Ini = std::map<std::string, std::map<std::string, std::string>>;
@@ -109,14 +77,10 @@ std::string IniGet(const Ini& ini, const char* section, const char* key) {
 
 std::vector<std::wstring> SubDirs(const std::wstring& dir) {
     std::vector<std::wstring> out;
-    WIN32_FIND_DATAW fd;
-    HANDLE f = FindFirstFileExW((FullDir(dir) + L"*").c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr, 0);
-    if (f == INVALID_HANDLE_VALUE) return out;
-    do {
-        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && wcscmp(fd.cFileName, L".") && wcscmp(fd.cFileName, L".."))
-            out.push_back(fd.cFileName);
-    } while (FindNextFileW(f, &fd));
-    FindClose(f);
+    std::vector<platform::DirEntry> all;
+    platform::ListMatching(FullDir(dir) + L"*", &all);
+    for (const auto& e : all)
+        if (e.isDir) out.push_back(e.name);
     return out;
 }
 
@@ -233,18 +197,8 @@ void AddMo2(const std::wstring& data, const StagingEnv& env, std::vector<Staging
     }
 }
 
-std::wstring RegString(HKEY root, const wchar_t* key, const wchar_t* value) {
-    wchar_t buf[1024];
-    DWORD size = sizeof(buf);
-    if (RegGetValueW(root, key, value, RRF_RT_REG_SZ, nullptr, buf, &size) != ERROR_SUCCESS) return {};
-    return buf;
-}
-
-std::wstring EnvVar(const wchar_t* name) {
-    wchar_t buf[MAX_PATH * 2];
-    DWORD n = GetEnvironmentVariableW(name, buf, MAX_PATH * 2);
-    return n && n < MAX_PATH * 2 ? std::wstring(buf, n) : std::wstring();
-}
+// The Windows folders the mod managers use (on Linux, inside the game's Proton prefix).
+std::wstring EnvVar(const char* name) { return platform::GameWindowsFolder(name); }
 
 std::string Describe(const StagingCandidate& c) {
     if (c.manager == "vortex") return "vortex  " + Utf8(c.staging);
@@ -298,11 +252,12 @@ Mo2Folders ResolveMo2Folders(const std::wstring& instance) {
 
 StagingEnv CurrentStagingEnv() {
     StagingEnv e;
-    e.appData = EnvVar(L"APPDATA");
-    e.localAppData = EnvVar(L"LOCALAPPDATA");
-    e.programData = EnvVar(L"PROGRAMDATA");
+    e.appData = EnvVar("APPDATA");
+    e.localAppData = EnvVar("LOCALAPPDATA");
+    e.programData = EnvVar("PROGRAMDATA");
     e.settingsFile = SettingsFile();  // the settings module's file: follows --settings and SKQE_SETTINGS_DIR
-    e.mo2CurrentInstance = Utf8(RegString(HKEY_CURRENT_USER, L"Software\\Mod Organizer Team\\Mod Organizer", L"CurrentInstance"));
+    e.mo2CurrentInstance =
+        Utf8(platform::RegistryString(true, L"Software\\Mod Organizer Team\\Mod Organizer", L"CurrentInstance"));
     return e;
 }
 
@@ -330,10 +285,13 @@ bool ResolveDataFolder(const std::wstring& dataIn, const StagingEnv& env, std::w
     std::wstring data = dataIn;
     if (data.empty()) data = LoadStagingSettings(env).data;
     if (data.empty()) {
-        const std::wstring game = RegString(HKEY_LOCAL_MACHINE, L"SOFTWARE\\WOW6432Node\\Bethesda Softworks\\Skyrim Special Edition",
-                                            L"installed path");
+        const std::wstring game = platform::GameFolder();  // the registry; on Linux the Steam libraries
         if (game.empty()) {
+#ifdef _WIN32
             *error = "the game isn't in the registry: give its folder with --data, or save it with skqe staging --set-data <folder>";
+#else
+            *error = "the game isn't in a Steam library: give its folder with --data, or save it with skqe staging --set-data <folder>";
+#endif
             return false;
         }
         data = FullDir(game) + L"Data";

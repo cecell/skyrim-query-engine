@@ -1,6 +1,7 @@
 #include "bash_tags_run.h"
 
-#include <windows.h>
+#include "platform/platform.h"
+#include "platform/fs.h"
 
 #include <algorithm>
 #include <atomic>
@@ -28,24 +29,12 @@ namespace fs = std::filesystem;
 namespace {
 
 std::wstring Widen(const std::string& s) {
-    if (s.empty()) return {};
-    for (UINT cp : {static_cast<UINT>(CP_UTF8), static_cast<UINT>(CP_ACP)}) {
-        const DWORD flags = cp == CP_UTF8 ? MB_ERR_INVALID_CHARS : 0;
-        const int n = MultiByteToWideChar(cp, flags, s.data(), static_cast<int>(s.size()), nullptr, 0);
-        if (n <= 0) continue;
-        std::wstring w(static_cast<size_t>(n), L'\0');
-        MultiByteToWideChar(cp, flags, s.data(), static_cast<int>(s.size()), w.data(), n);
-        return w;
-    }
-    return {};
+    // UTF-8, else the system code page (Windows) / Windows-1252 (Linux)
+    return platform::FromUtf8OrAnsi(s);
 }
 
 std::string Narrow(const std::wstring& w) {
-    if (w.empty()) return {};
-    const int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
-    std::string s(static_cast<size_t>(n), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), s.data(), n, nullptr, nullptr);
-    return s;
+    return platform::ToUtf8(w);
 }
 
 std::wstring LowerW(std::wstring s) {
@@ -64,7 +53,7 @@ bool IsPathItem(const std::wstring& s) { return s.find_first_of(L"\\/:") != std:
 
 bool ExistsFile(const std::wstring& p) {
     std::error_code ec;
-    return fs::is_regular_file(p, ec);
+    return skqe::pfs::is_regular_file(p, ec);
 }
 
 // The lines of a text file: a UTF-8 BOM skipped, CR LF dropped. False when it cannot be read.
@@ -116,7 +105,7 @@ bool ReadTxtItems(const std::wstring& path, std::vector<Item>* items, std::strin
 bool SameContent(const std::wstring& a, const std::wstring& b) {
     std::error_code ec;
     if (fs::equivalent(a, b, ec)) return true;
-    if (fs::file_size(a, ec) != fs::file_size(b, ec)) return false;
+    if (skqe::pfs::file_size(a, ec) != skqe::pfs::file_size(b, ec)) return false;
     std::ifstream fa(fs::path(a), std::ios::binary), fb(fs::path(b), std::ios::binary);
     static thread_local char x[65536], y[65536];
     while (fa && fb) {
@@ -140,7 +129,7 @@ void FillSkipped(const std::wstring& path, const SkipInfo& si, const Options& op
     p->path = path;
     p->name = Narrow(fs::path(path).filename().wstring());
     std::error_code ec;
-    const auto size = fs::file_size(path, ec);
+    const auto size = skqe::pfs::file_size(path, ec);
     p->size = ec ? 0 : static_cast<uint64_t>(size);
     p->skipReason = si.reason;
     p->note = si.note;
@@ -320,7 +309,7 @@ bool ResolveBashTagsInput(const BashTagsRun& run, const std::wstring& data, std:
     std::vector<std::wstring> unique;
     for (const auto& f : *files) {
         std::error_code ec;
-        std::wstring key = LowerW(fs::weakly_canonical(f, ec).wstring());
+        std::wstring key = LowerW(skqe::pfs::weakly_canonical(f, ec).wstring());
         if (ec) key = LowerW(f);
         if (seen.insert(key).second) unique.push_back(f);
     }
@@ -358,7 +347,7 @@ std::vector<std::string> RunProfiles(const PatternCatalog& catalog, const Option
         std::vector<uint64_t> sizes(n, 0);
         for (size_t i = 0; i < n; ++i) {
             std::error_code ec;
-            const auto sz = fs::file_size(files[i], ec);
+            const auto sz = skqe::pfs::file_size(files[i], ec);
             if (!ec) sizes[i] = static_cast<uint64_t>(sz);
             schedule[i] = i;
         }
@@ -555,7 +544,7 @@ bool RunBashTags(const PatternCatalog& catalog, const BashTagsRun& run, BashTags
         const StagingEnv env = CurrentStagingEnv();
         const std::wstring own = env.localAppData + L"\\Skyrim Special Edition\\plugins.txt";
         std::error_code ec;
-        if (!env.localAppData.empty() && fs::is_regular_file(own, ec)) orderFile = own;
+        if (!env.localAppData.empty() && skqe::pfs::is_regular_file(own, ec)) orderFile = own;
     }
     if (!orderFile.empty()) {
         BuildOptions bo;
@@ -588,7 +577,7 @@ bool RunBashTags(const PatternCatalog& catalog, const BashTagsRun& run, BashTags
     if (dataKnown) {
         const fs::path guess = fs::path(data).parent_path() / L"Skyrim.ccc";
         std::error_code ec;
-        if (fs::exists(guess, ec)) opt.cccPath = guess.wstring();
+        if (skqe::pfs::exists(guess, ec)) opt.cccPath = guess.wstring();
     }
 
     std::vector<std::string> rows(files.size()), problems(files.size());

@@ -1,7 +1,7 @@
 #include "settings.h"
 
-#include <windows.h>
-#include <shlobj.h>
+#include "platform/platform.h"
+#include "platform/fs.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -17,26 +17,23 @@ std::mutex g_lock;
 std::wstring g_override;  // --settings <file>
 
 std::string Utf8(const std::wstring& w) {
-    int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
-    std::string s(static_cast<size_t>(n), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), s.data(), n, nullptr, nullptr);
-    return s;
+    return platform::ToUtf8(w);
 }
 
-// The folder of the default settings file (SKQE_SETTINGS_DIR, else %LOCALAPPDATA%\skqe), created when missing.
+// The folder of the default settings file (SKQE_SETTINGS_DIR, else %LOCALAPPDATA%\skqe; on Linux
+// $XDG_CONFIG_HOME/skqe, normally ~/.config/skqe), created when missing.
 std::wstring DefaultDir() {
-    wchar_t env[MAX_PATH];
-    DWORD n = GetEnvironmentVariableW(L"SKQE_SETTINGS_DIR", env, MAX_PATH);
-    if (n > 0 && n < MAX_PATH) {
-        CreateDirectoryW(env, nullptr);
+    std::wstring env;
+    if (platform::GetEnv("SKQE_SETTINGS_DIR", &env) && !env.empty()) {
+        platform::MakeDir(env);
         return env;
     }
-    wchar_t* p = nullptr;
-    std::wstring dir;
-    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &p))) dir = p;
-    CoTaskMemFree(p);
-    dir += L"\\skqe";
-    CreateDirectoryW(dir.c_str(), nullptr);
+    std::wstring dir = platform::ConfigDir() + platform::kSep + L"skqe";
+#ifndef _WIN32
+    std::error_code ec;
+    skqe::pfs::create_directories(platform::ResolveCase(dir), ec);  // ~/.config may not exist yet
+#endif
+    platform::MakeDir(dir);
     return dir;
 }
 
@@ -54,12 +51,12 @@ bool ScalarText(const Value& v, std::string* out) {
 }
 
 // The settings file; the caller holds g_lock.
-std::wstring FilePath() { return g_override.empty() ? DefaultDir() + L"\\settings.json" : g_override; }
+std::wstring FilePath() { return g_override.empty() ? DefaultDir() + platform::kSep + L"settings.json" : g_override; }
 
 Value Load(const std::wstring& path) {
     Value v = Value::Map();
-    FILE* f = nullptr;
-    if (_wfopen_s(&f, path.c_str(), L"rb") != 0 || !f) return v;
+    FILE* f = platform::OpenFile(path, "rb");
+    if (!f) return v;
     std::string text;
     char buf[4096];
     for (size_t n; (n = fread(buf, 1, sizeof(buf), f)) > 0;) text.append(buf, n);
@@ -89,15 +86,15 @@ bool Update(const std::wstring& path, const std::vector<std::pair<std::string, s
     // Written beside, then moved over: a crash never leaves half a file.
     const std::wstring tmp = path + L".tmp";
     std::error_code ec;
-    std::filesystem::create_directories(std::filesystem::path(path).parent_path(), ec);
-    FILE* f = nullptr;
-    if (_wfopen_s(&f, tmp.c_str(), L"wb") != 0 || !f) {
+    skqe::pfs::create_directories(platform::ResolveCase(path).parent_path(), ec);
+    FILE* f = platform::OpenFile(tmp, "wb");
+    if (!f) {
         *error = "cannot write " + Utf8(tmp);
         return false;
     }
     const bool ok = fwrite(text.data(), 1, text.size(), f) == text.size();
     fclose(f);
-    if (!ok || !MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+    if (!ok || !platform::MoveReplacing(tmp, path)) {
         *error = "cannot write " + Utf8(path);
         return false;
     }
@@ -108,7 +105,7 @@ bool Update(const std::wstring& path, const std::vector<std::pair<std::string, s
 
 std::wstring SettingsDir() {
     std::lock_guard<std::mutex> g(g_lock);
-    return g_override.empty() ? DefaultDir() : std::filesystem::path(g_override).parent_path().wstring();
+    return g_override.empty() ? DefaultDir() : platform::ResolveCase(g_override).parent_path().wstring();
 }
 
 std::wstring SettingsFile() {
@@ -127,9 +124,7 @@ void SetSettingsFileOverride(const std::wstring& path) {
         g_override.clear();
         return;
     }
-    wchar_t buf[MAX_PATH * 2];
-    DWORD n = GetFullPathNameW(path.c_str(), MAX_PATH * 2, buf, nullptr);
-    g_override = n > 0 && n < MAX_PATH * 2 ? std::wstring(buf, n) : path;
+    g_override = platform::FullPath(path);
 }
 
 std::string GetSetting(const std::string& key) {

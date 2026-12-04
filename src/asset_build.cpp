@@ -1,9 +1,7 @@
 #include "asset_build.h"
 #include "staging_find.h"
 
-#include <windows.h>
-#include <bcrypt.h>
-#include <shlobj.h>
+#include "platform/platform.h"
 
 #include <algorithm>
 #include <atomic>
@@ -78,48 +76,26 @@ std::string Lower(std::string s) {
 }
 
 std::string Utf8(const std::wstring& w) {
-    int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
-    std::string s(n, '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), s.data(), n, nullptr, nullptr);
-    return s;
+    return platform::ToUtf8(w);
 }
 
 std::wstring Widen(const std::string& s) {
-    int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0);
-    std::wstring w(n, L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), w.data(), n);
-    return w;
+    return platform::FromUtf8(s);
 }
 
-// Absolute, backslashes, trailing backslash.
-std::wstring FullDir(const std::wstring& d) {
-    std::wstring in = d;
-    for (auto& c : in)
-        if (c == L'/') c = L'\\';
-    wchar_t buf[4096];
-    DWORD n = GetFullPathNameW(in.c_str(), 4096, buf, nullptr);
-    std::wstring out = n > 0 && n < 4096 ? std::wstring(buf, n) : in;
-    if (!out.empty() && out.back() != L'\\') out += L'\\';
-    return out;
-}
+// Absolute, backslashes, trailing backslash (Linux: slashes).
+std::wstring FullDir(const std::wstring& d) { return platform::FullDir(d); }
 
 // \\?\ form for long paths.
-std::wstring LongPath(const std::wstring& p) {
-    if (p.compare(0, 4, L"\\\\?\\") == 0) return p;
-    if (p.compare(0, 2, L"\\\\") == 0) return L"\\\\?\\UNC\\" + p.substr(2);
-    return L"\\\\?\\" + p;
-}
+std::wstring LongPath(const std::wstring& p) { return platform::ExtendedPath(p); }
 
 int64_t UnixTime(int64_t fileTime) { return fileTime / 10000000 - 11644473600LL; }
 
-bool IsDir(const std::wstring& p) {
-    DWORD a = GetFileAttributesW(p.c_str());
-    return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY);
-}
+bool IsDir(const std::wstring& p) { return platform::IsDir(p); }
 
 bool ReadTextFile(const std::wstring& path, std::vector<std::string>* lines) {
-    FILE* fp = nullptr;
-    if (_wfopen_s(&fp, path.c_str(), L"rb") != 0 || !fp) return false;
+    FILE* fp = platform::OpenFile(path, "rb");
+    if (!fp) return false;
     char buf[4096];
     while (fgets(buf, sizeof(buf), fp)) {
         std::string s(buf);
@@ -158,42 +134,9 @@ bool IniValue(const std::wstring& file, const char* section, const char* key, st
     return found;
 }
 
-// ---- SHA-256 (Windows CNG) ----
+// ---- SHA-256 (Windows CNG; a portable one elsewhere) ----
 
-BCRYPT_ALG_HANDLE Sha256Alg() {
-    static BCRYPT_ALG_HANDLE alg = [] {
-        BCRYPT_ALG_HANDLE a = nullptr;
-        if (BCryptOpenAlgorithmProvider(&a, BCRYPT_SHA256_ALGORITHM, nullptr, 0) != 0) a = nullptr;
-        return a;
-    }();
-    return alg;
-}
-
-class Sha256 {
-public:
-    Sha256() {
-        if (Sha256Alg()) BCryptCreateHash(Sha256Alg(), &h_, nullptr, 0, nullptr, 0, 0);
-    }
-    ~Sha256() {
-        if (h_) BCryptDestroyHash(h_);
-    }
-    void Add(const uint8_t* p, size_t n) {
-        while (h_ && n) {
-            ULONG k = static_cast<ULONG>(std::min<size_t>(n, 1u << 30));
-            BCryptHashData(h_, const_cast<PUCHAR>(p), k, 0);
-            p += k;
-            n -= k;
-        }
-    }
-    std::string Finish() {
-        std::string out(32, '\0');
-        if (!h_ || BCryptFinishHash(h_, reinterpret_cast<PUCHAR>(out.data()), 32, 0) != 0) return {};
-        return out;
-    }
-
-private:
-    BCRYPT_HASH_HANDLE h_ = nullptr;
-};
+using Sha256 = platform::Sha256;
 
 // ---- Roots and the folder walk ----
 
@@ -232,50 +175,34 @@ struct RootTally {
 // no file is opened. Files go to `out`, subfolders to `dirs`. Directory
 // reparse points (junctions, links) are not followed. False when the folder
 // cannot be opened.
-bool WalkDir(Root* root, int rootIndex, const std::wstring& rel, std::vector<uint64_t>* buf, std::vector<Loose>* out,
+bool WalkDir(Root* root, int rootIndex, const std::wstring& rel, std::vector<platform::DirEntry>* buf, std::vector<Loose>* out,
              std::vector<std::wstring>* dirs, RootTally* tally, std::atomic<int64_t>* reparse) {
-    HANDLE h = CreateFileW((LongPath(root->path) + rel).c_str(), FILE_LIST_DIRECTORY,
-                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
-                           FILE_FLAG_BACKUP_SEMANTICS, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return false;
-    if (rel.empty()) {
-        BY_HANDLE_FILE_INFORMATION fi{};
-        if (GetFileInformationByHandle(h, &fi)) root->volume = fi.dwVolumeSerialNumber;
-    }
-    FILE_INFO_BY_HANDLE_CLASS cls = FileIdBothDirectoryRestartInfo;
-    while (GetFileInformationByHandleEx(h, cls, buf->data(), static_cast<DWORD>(buf->size() * 8))) {
-        cls = FileIdBothDirectoryInfo;
-        auto* p = reinterpret_cast<const uint8_t*>(buf->data());
-        for (;;) {
-            auto* e = reinterpret_cast<const FILE_ID_BOTH_DIR_INFO*>(p);
-            std::wstring name(e->FileName, e->FileNameLength / sizeof(wchar_t));
-            if (name != L"." && name != L"..") {
-                if (e->FileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
-                    if (e->FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) ++*reparse;
-                    else dirs->push_back(rel + name + L"\\");
-                } else if (IsVortexBookkeeping(name)) {
-                    ++tally->skippedFiles;
-                    tally->skippedSize += e->EndOfFile.QuadPart;
-                } else {
-                    Loose f;
-                    f.path = assets::NormalizePath(Utf8(rel + name));
-                    if (rel.empty()) f.topName = Utf8(name);
-                    f.size = e->EndOfFile.QuadPart;
-                    f.mtime = UnixTime(e->LastWriteTime.QuadPart);
-                    f.writeTime = e->LastWriteTime.QuadPart;
-                    f.fileId = static_cast<uint64_t>(e->FileId.QuadPart);
-                    f.root = rootIndex;
-                    ++tally->files;
-                    tally->size += f.size;
-                    tally->maxMtime = std::max(tally->maxMtime, f.mtime);
-                    out->push_back(std::move(f));
-                }
-            }
-            if (!e->NextEntryOffset) break;
-            p += e->NextEntryOffset;
+    uint32_t volume = 0;
+    if (!platform::ListDir(LongPath(root->path) + rel, buf, &volume)) return false;
+    if (rel.empty()) root->volume = volume;
+    for (const auto& e : *buf) {
+        const std::wstring& name = e.name;
+        if (e.isDir) {
+            if (e.isLink) ++*reparse;
+            else dirs->push_back(rel + name + L"\\");
+        } else if (IsVortexBookkeeping(name)) {
+            ++tally->skippedFiles;
+            tally->skippedSize += static_cast<int64_t>(e.size);
+        } else {
+            Loose f;
+            f.path = assets::NormalizePath(Utf8(rel + name));
+            if (rel.empty()) f.topName = Utf8(name);
+            f.size = static_cast<int64_t>(e.size);
+            f.mtime = UnixTime(e.writeTime);
+            f.writeTime = e.writeTime;
+            f.fileId = e.fileId;
+            f.root = rootIndex;
+            ++tally->files;
+            tally->size += f.size;
+            tally->maxMtime = std::max(tally->maxMtime, f.mtime);
+            out->push_back(std::move(f));
         }
     }
-    CloseHandle(h);
     return true;
 }
 
@@ -299,8 +226,8 @@ void WalkRoots(std::vector<Root>* roots, int threads, std::vector<std::vector<Lo
     std::vector<std::thread> pool;
     for (int t = 0; t < threads; ++t) {
         pool.emplace_back([&, t] {
-            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-            std::vector<uint64_t> buf(64 * 1024 / 8);
+            platform::LowerThreadPriority();
+            std::vector<platform::DirEntry> buf;
             std::vector<std::wstring> dirs;
             for (;;) {
                 Job job;
@@ -603,10 +530,10 @@ std::string ReadFacts(int64_t id, const std::string& ext, const uint8_t* d, size
 // keeping only `want` of it). False with `error` when it cannot be read.
 bool ReadLoose(const std::wstring& path, size_t want, int64_t size, Sha256* hash, std::vector<uint8_t>* out,
                std::string* error) {
-    HANDLE h = CreateFileW(LongPath(path).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                           nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
-    if (h == INVALID_HANDLE_VALUE) {
-        *error = "cannot open (error " + std::to_string(GetLastError()) + ")";
+    platform::InputFile in;
+    std::string why;
+    if (!in.Open(LongPath(path), &why)) {
+        *error = "cannot open (" + why + ")";
         return false;
     }
     want = static_cast<size_t>(std::min<int64_t>(static_cast<int64_t>(want), size));
@@ -617,19 +544,19 @@ bool ReadLoose(const std::wstring& path, size_t want, int64_t size, Sha256* hash
     for (;;) {
         // Into `out` until it holds `want`; past that (hashing) through a chunk.
         uint8_t* dst;
-        DWORD ask;
+        size_t ask;
         if (have < want) {
             dst = out->data() + have;
-            ask = static_cast<DWORD>(std::min<size_t>(want - have, kHashChunk));
+            ask = std::min<size_t>(want - have, kHashChunk);
         } else if (hash) {
             chunk.resize(kHashChunk);
             dst = chunk.data();
-            ask = static_cast<DWORD>(kHashChunk);
+            ask = kHashChunk;
         } else {
             break;
         }
-        DWORD got = 0;
-        if (!ReadFile(h, dst, ask, &got, nullptr)) {
+        size_t got = 0;
+        if (!in.Read(dst, ask, &got)) {
             ok = false;
             break;
         }
@@ -637,7 +564,7 @@ bool ReadLoose(const std::wstring& path, size_t want, int64_t size, Sha256* hash
         if (hash) hash->Add(dst, got);
         if (have < want) have += got;
     }
-    CloseHandle(h);
+    in.Close();
     out->resize(have);
     if (!ok) *error = "read failed";
     return ok;
@@ -730,7 +657,7 @@ void ProcessArchive(const Shared& sh, size_t index, AssetBatch* batch, AssetQueu
         if (ReadLoose(full, 0, f.size, &h, &none, &err)) row.hash = h.Finish();
     }
     bsa::Reader reader;
-    bsa::Status s = reader.open(LongPath(full));
+    bsa::Status s = reader.open(platform::ResolveCase(LongPath(full)));
     if (s != bsa::Status::Ok) {
         row.error = std::string("bsa: ") + bsa::to_string(s);
         batch->files.push_back(std::move(row));
@@ -1118,13 +1045,8 @@ const char* kDefaultArchives2 =
     "Textures3.bsa, Skyrim - Textures4.bsa, Skyrim - Textures5.bsa, Skyrim - Textures6.bsa, Skyrim - Textures7.bsa, "
     "Skyrim - Textures8.bsa, Skyrim - Patch.bsa";
 
-std::wstring DocumentsDir() {
-    PWSTR p = nullptr;
-    std::wstring out;
-    if (SHGetKnownFolderPath(FOLDERID_Documents, 0, nullptr, &p) == S_OK) out = p;
-    CoTaskMemFree(p);
-    return out;
-}
+// The Documents folder (on Linux the one in the game's Proton prefix): My Games\\Skyrim Special Edition is in it.
+std::wstring DocumentsDir() { return platform::GameWindowsFolder("DOCUMENTS"); }
 
 // The ini archive lists: Skyrim.ini, then SkyrimCustom.ini overriding it
 // (MO2 profile-local inis first when they exist); the vanilla list when
@@ -1136,7 +1058,7 @@ std::vector<std::string> IniArchives(const std::vector<std::wstring>& iniDirs, s
         bool any = false;
         for (const wchar_t* name : {L"Skyrim.ini", L"SkyrimCustom.ini"}) {
             std::wstring file = dir + name;
-            if (GetFileAttributesW(file.c_str()) == INVALID_FILE_ATTRIBUTES) continue;
+            if (!platform::Exists(file)) continue;
             any = true;
             std::string v;
             bool used = false;
@@ -1190,18 +1112,16 @@ bool Mo2VirtualPlugins(const std::wstring& dataIn, const std::wstring& instance,
     // name (lower) -> priority, name, file; a higher priority replaces.
     std::unordered_map<std::string, std::tuple<int64_t, std::string, std::wstring>> top;
     auto scan = [&](const std::wstring& dir, int64_t priority) {
-        WIN32_FIND_DATAW fd;
-        HANDLE f = FindFirstFileExW((dir + L"*").c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
-        if (f == INVALID_HANDLE_VALUE) return;
-        do {
-            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-            const std::string name = Utf8(fd.cFileName);
+        std::vector<platform::DirEntry> entries;
+        if (!platform::ListMatching(dir + L"*", &entries)) return;
+        for (const auto& fd : entries) {
+            if (fd.isDir) continue;
+            const std::string name = Utf8(fd.name);
             const std::string ext = assets::SplitPath(Lower(name)).ext;
             if (ext != "esm" && ext != "esp" && ext != "esl") continue;
             auto& slot = top[Lower(name)];
-            if (std::get<2>(slot).empty() || priority > std::get<0>(slot)) slot = {priority, name, dir + fd.cFileName};
-        } while (FindNextFileW(f, &fd));
-        FindClose(f);
+            if (std::get<2>(slot).empty() || priority > std::get<0>(slot)) slot = {priority, name, dir + fd.name};
+        }
     };
     scan(FullDir(dataIn), 0);
     const int64_t n = static_cast<int64_t>(mo2.modlist.size());
@@ -1212,7 +1132,7 @@ bool Mo2VirtualPlugins(const std::wstring& dataIn, const std::wstring& instance,
     for (const auto& kv : top) plugins->push_back({std::get<1>(kv.second), std::get<2>(kv.second)});
     std::sort(plugins->begin(), plugins->end(), [](const auto& a, const auto& b) { return Lower(a.first) < Lower(b.first); });
     const std::wstring txt = mo2.profileDir + L"plugins.txt";
-    *pluginsTxt = GetFileAttributesW(txt.c_str()) != INVALID_FILE_ATTRIBUTES ? txt : std::wstring();
+    *pluginsTxt = platform::Exists(txt) ? txt : std::wstring();
     return true;
 }
 
@@ -1229,15 +1149,10 @@ bool LoadedArchiveRanks(const std::wstring& dataIn, const std::wstring& loadOrde
         return false;
     }
     std::vector<std::string> names;
-    WIN32_FIND_DATAW fd;
-    HANDLE f = FindFirstFileExW((data + L"*.bsa").c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr,
-                                FIND_FIRST_EX_LARGE_FETCH);
-    if (f != INVALID_HANDLE_VALUE) {
-        do {
-            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) names.push_back(Utf8(fd.cFileName));
-        } while (FindNextFileW(f, &fd));
-        FindClose(f);
-    }
+    std::vector<platform::DirEntry> bsas;
+    platform::ListMatching(data + L"*.bsa", &bsas);
+    for (const auto& fd : bsas)
+        if (!fd.isDir) names.push_back(Utf8(fd.name));
     std::vector<std::wstring> iniDirs;
     const std::wstring docs = DocumentsDir();
     if (!docs.empty()) iniDirs.push_back(docs + L"\\My Games\\Skyrim Special Edition\\");
@@ -1375,24 +1290,18 @@ int ScanInputs(const AssetOptions& opt, const Log& say, Scan* s, std::string* er
             *error = "no staging folder at " + Utf8(stagingRoot);
             return 1;
         }
-        if (GetFileAttributesW((stagingRoot + L"__vortex_staging_folder").c_str()) != INVALID_FILE_ATTRIBUTES)
+        if (platform::Exists(stagingRoot + L"__vortex_staging_folder"))
             manager = "vortex";
     }
     s->stagingRoot = stagingRoot;
     if (!stagingRoot.empty()) {
         std::vector<std::wstring> names;
-        WIN32_FIND_DATAW fd;
-        HANDLE f = FindFirstFileExW((stagingRoot + L"*").c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr,
-                                    FIND_FIRST_EX_LARGE_FETCH);
-        if (f != INVALID_HANDLE_VALUE) {
-            do {
-                std::wstring n = fd.cFileName;
-                if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && n != L"." && n != L"..") names.push_back(n);
-            } while (FindNextFileW(f, &fd));
-            FindClose(f);
-        }
+        std::vector<platform::DirEntry> entries;
+        platform::ListMatching(stagingRoot + L"*", &entries);
+        for (const auto& fd : entries)
+            if (fd.isDir) names.push_back(fd.name);
         std::sort(names.begin(), names.end(), [](const std::wstring& a, const std::wstring& b) {
-            return _wcsicmp(a.c_str(), b.c_str()) < 0;
+            return platform::CompareIgnoreCase(a, b) < 0;
         });
         std::unordered_map<std::string, std::pair<int, int64_t>> order;  // lower name -> enabled, priority
         for (size_t i = 0; i < mo2.modlist.size(); ++i)
@@ -1520,7 +1429,7 @@ int ScanInputs(const AssetOptions& opt, const Log& say, Scan* s, std::string* er
     lo.data = data;
     lo.loadOrderFile = opt.loadOrderFile;
     if (lo.loadOrderFile.empty() && isMo2 &&
-        GetFileAttributesW((mo2.profileDir + L"plugins.txt").c_str()) != INVALID_FILE_ATTRIBUTES)
+        platform::Exists(mo2.profileDir + L"plugins.txt"))
         lo.loadOrderFile = mo2.profileDir + L"plugins.txt";
     s->loadOrderFile = lo.loadOrderFile;
     std::vector<std::pair<std::string, std::wstring>> present;
@@ -1681,7 +1590,7 @@ bool ReadAndWrite(const Scan& s, const std::vector<size_t>& which, bool hash, in
     std::vector<std::thread> pool;
     for (int t = 0; t < workers; ++t) {
         pool.emplace_back([&] {
-            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            platform::LowerThreadPriority();
             AssetBatch batch;
             for (size_t k; (k = nextWork++) < work.size();) {
                 const size_t i = work[k];
@@ -1795,7 +1704,7 @@ int BuildAssets(const AssetOptions& opt, std::string* error) {
 
     // The database, written beside the target and moved over it at the end.
     std::wstring tmp = opt.out + L".building";
-    if (!DeleteFileW(tmp.c_str()) && GetLastError() == ERROR_SHARING_VIOLATION) {
+    if (bool shared = false; !platform::RemoveFile(tmp, &shared) && shared) {
         *error = Utf8(tmp) + " is in use: another build is writing this database";
         return 1;
     }
@@ -1891,7 +1800,7 @@ int BuildAssets(const AssetOptions& opt, std::string* error) {
         if (!db.Exec("COMMIT; ANALYZE;", error)) return 1;
         say("committed");
     }
-    if (!MoveFileExW(tmp.c_str(), opt.out.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+    if (!platform::MoveReplacing(tmp, opt.out)) {
         *error = "cannot replace " + Utf8(opt.out) + " (open in another program?)";
         return 1;
     }
@@ -1984,7 +1893,7 @@ bool LoadDbState(Db& db, DbState* st) {
     }
     while (sqlite3_step(c.st) == SQLITE_ROW) {
         const std::string k = ColText(c.st, 0);
-        const int64_t v = _atoi64(ColText(c.st, 1).c_str());
+        const int64_t v = std::atoll(ColText(c.st, 1).c_str());
         (k == "count_files" ? st->countFiles : k == "count_paths" ? st->countPaths : st->countErrors) = v;
     }
     // Rows first, then the text of the paths they use (one pass over paths
@@ -2057,7 +1966,7 @@ int SyncAssets(const AssetSyncOptions& so, std::string* error) {
     AssetSyncResult local;
     AssetSyncResult& res = so.result ? *so.result : local;
     res = AssetSyncResult();
-    if (GetFileAttributesW(so.db.c_str()) == INVALID_FILE_ATTRIBUTES) {
+    if (!platform::Exists(so.db)) {
         *error = "no database at " + Utf8(so.db) + " (skqe build-assets makes one)";
         return 1;
     }
@@ -2239,7 +2148,7 @@ int SyncAssets(const AssetSyncOptions& so, std::string* error) {
         if (isBsa) {
             if (!packedCount) {  // a new archive: its header says how many files it packs
                 bsa::Reader reader;
-                if (reader.open(LongPath(s.roots[f.root].path + Widen(f.path))) == bsa::Status::Ok)
+                if (reader.open(platform::ResolveCase(LongPath(s.roots[f.root].path + Widen(f.path)))) == bsa::Status::Ok)
                     packedCount = reader.header().fileCount;
             }
         }

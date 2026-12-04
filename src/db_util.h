@@ -4,7 +4,8 @@
 // to the one writer thread.
 #pragma once
 
-#include <windows.h>
+#include "platform/platform.h"
+#include "platform/sqlite_open.h"
 
 #include <condition_variable>
 #include <cstdint>
@@ -24,7 +25,7 @@ public:
         if (db_) sqlite3_close(db_);
     }
     bool Open(const std::wstring& path, std::string* error) {
-        if (sqlite3_open16(path.c_str(), &db_) != SQLITE_OK) {
+        if (skqe::SqliteOpen16(path, &db_) != SQLITE_OK) {
             *error = db_ ? sqlite3_errmsg(db_) : "cannot create the database";
             return false;
         }
@@ -181,11 +182,11 @@ private:
 };
 
 inline std::string NowIso() {
-    SYSTEMTIME t;
-    GetSystemTime(&t);
+    std::tm t{};
+    platform::UtcTime(std::time(nullptr), &t);
     char buf[32];
-    snprintf(buf, sizeof(buf), "%04u-%02u-%02uT%02u:%02u:%02uZ", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute,
-             t.wSecond);
+    snprintf(buf, sizeof(buf), "%04d-%02d-%02dT%02d:%02d:%02dZ", t.tm_year + 1900, t.tm_mon + 1, t.tm_mday, t.tm_hour, t.tm_min,
+             t.tm_sec);
     return buf;
 }
 

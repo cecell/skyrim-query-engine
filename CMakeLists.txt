@@ -25,9 +25,19 @@ FetchContent_MakeAvailable(bsa_reader)
 # TGA, NIF (header and texture paths), WAV / XWM / FUZ header facts for
 # build-assets. Pinned to the commit of tag v0.4.0; changes go to that repo,
 # then bump this pin.
+# FOR NOW (linux-port branch): the local beth-asset-metadata repository's linux-port branch, whose one commit on top of
+# v0.4.0 makes its POSIX read_prefix allocate as on Windows. Once that commit is pushed and tagged, set these back to
+# https://github.com/cecell/beth-asset-metadata.git and the tag's commit.
+if(WIN32)
+    set(skqe_asset_repo_default "C:/projects/beth-asset-metadata")
+else()
+    set(skqe_asset_repo_default "/mnt/c/projects/beth-asset-metadata")  # WSL's view of the same repository
+endif()
+set(SKQE_ASSET_METADATA_REPO "${skqe_asset_repo_default}" CACHE STRING "beth-asset-metadata: the git repository to fetch")
+set(SKQE_ASSET_METADATA_TAG 94684924fb4099b1bcd384a1e5eb2ccef49b0325 CACHE STRING "beth-asset-metadata: the commit")
 FetchContent_Declare(asset_metadata
-    GIT_REPOSITORY https://github.com/cecell/beth-asset-metadata.git
-    GIT_TAG 1a9a77786d94aa5188ec28bdbd6da011053d348f)  # v0.4.0
+    GIT_REPOSITORY ${SKQE_ASSET_METADATA_REPO}
+    GIT_TAG ${SKQE_ASSET_METADATA_TAG})  # v0.4.0 + linux-port (was 1a9a77786d94aa5188ec28bdbd6da011053d348f, v0.4.0)
 FetchContent_MakeAvailable(asset_metadata)
 
 # mimalloc (MIT, github.com/microsoft/mimalloc): the executables' operator new / delete, so the worker threads of a scan (skqeedit profile,
@@ -108,8 +118,17 @@ function(skqe_use_allocator target)
     endif()
 endfunction()
 
-add_compile_definitions(UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00)
-add_compile_options(/utf-8 "$<$<COMPILE_LANGUAGE:CXX>:/W4;/permissive-;/EHsc>")
+if(MSVC)
+    add_compile_definitions(UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX _WIN32_WINNT=0x0A00)
+    add_compile_options(/utf-8 "$<$<COMPILE_LANGUAGE:CXX>:/W4;/permissive-;/EHsc>")
+else()
+    # GCC 13+ and Clang (Linux). Sources are UTF-8.
+    add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:-Wall;-Wextra>")
+endif()
+# Threads for every target (std::thread); on Windows this adds nothing.
+set(THREADS_PREFER_PTHREAD_FLAG ON)
+find_package(Threads REQUIRED)
+link_libraries(Threads::Threads)
 
 # SQLite (public domain amalgamation, third_party/sqlite, 3.54.1). THREADSAFE=2
 # (multi-thread): a connection is used by one thread at a time, and threads
@@ -119,12 +138,19 @@ add_library(sqlite3 STATIC third_party/sqlite/sqlite3.c)
 target_include_directories(sqlite3 PUBLIC third_party/sqlite)
 target_compile_definitions(sqlite3 PRIVATE SQLITE_THREADSAFE=2 SQLITE_DQS=0 SQLITE_DEFAULT_MEMSTATUS=0
     SQLITE_OMIT_LOAD_EXTENSION SQLITE_ENABLE_FTS5 SQLITE_ENABLE_MATH_FUNCTIONS SQLITE_OMIT_DEPRECATED)
-target_compile_options(sqlite3 PRIVATE /W0)
+if(MSVC)
+    target_compile_options(sqlite3 PRIVATE /W0)
+else()
+    target_compile_options(sqlite3 PRIVATE -w)
+endif()
 
 # The library: pattern engine (decodes subrecords from data/patterns.json),
 # zlib inflate, localized strings, the plugin / record / field objects, and
 # the database builders (build-db, build-assets).
 add_library(skqe STATIC
+    src/platform/platform_common.cpp
+    src/platform/platform_win.cpp
+    src/platform/platform_posix.cpp
     src/pattern_value.cpp
     src/pattern_engine.cpp
     src/inflate.cpp
@@ -182,7 +208,11 @@ if(SKQE_EMBED_DATA)
 else()
     target_sources(skqe PRIVATE src/embedded_data_stub.cpp)
 endif()
-target_link_libraries(skqe PUBLIC sqlite3 PRIVATE bsa::reader asset::metadata bcrypt shell32 ole32 advapi32)
+target_link_libraries(skqe PUBLIC sqlite3 PRIVATE bsa::reader asset::metadata)
+if(WIN32)
+    # The Windows side of src/platform: CNG (SHA-256), the shell (known folders, the Recycle Bin), COM, the registry.
+    target_link_libraries(skqe PRIVATE bcrypt shell32 ole32 advapi32)
+endif()
 target_compile_definitions(skqe PRIVATE SKQE_VERSION="${PROJECT_VERSION}")
 
 # The terminal look shared by skqe dbq and skqeedit's edit menu (src/console.h):
@@ -281,7 +311,13 @@ add_test(NAME unit COMMAND skqe_tests ${CMAKE_CURRENT_SOURCE_DIR}/data/patterns.
 # skqeedit.exe. A separate library and exe, so skqe.exe stays read-only and
 # whoever links `skqe` gets neither it nor zlib. Built when this is the top-level
 # project, or on request (-DSKQE_EDIT=ON).
-option(SKQE_EDIT "Build the plugin writer" ${PROJECT_IS_TOP_LEVEL})
+# Not ported beyond Windows yet: on other systems it is off unless asked for.
+if(WIN32)
+    set(skqe_edit_default ${PROJECT_IS_TOP_LEVEL})
+else()
+    set(skqe_edit_default OFF)
+endif()
+option(SKQE_EDIT "Build the plugin writer" ${skqe_edit_default})
 if(SKQE_EDIT)
     # zlib for deflate (skqe's own inflate covers reading). Only the sources
     # deflate needs, pinned to v1.3.1.
@@ -295,7 +331,11 @@ if(SKQE_EDIT)
         ${zlib_src_SOURCE_DIR}/deflate.c ${zlib_src_SOURCE_DIR}/trees.c ${zlib_src_SOURCE_DIR}/zutil.c)
     target_include_directories(skqe_zlib PUBLIC ${zlib_src_SOURCE_DIR})
     target_compile_definitions(skqe_zlib PRIVATE _CRT_SECURE_NO_WARNINGS _CRT_NONSTDC_NO_WARNINGS)
-    target_compile_options(skqe_zlib PRIVATE /W0)
+    if(MSVC)
+        target_compile_options(skqe_zlib PRIVATE /W0)
+    else()
+        target_compile_options(skqe_zlib PRIVATE -w)
+    endif()
 
 
     # The NIF library (nif-ffi, a Rust static library with a C ABI): facts from
@@ -421,7 +461,9 @@ if(SKQE_EDIT)
         src/nif/nif_lib.cpp
         src/nif/nif_source.cpp)
     target_link_libraries(skqe_edit PUBLIC skqe PRIVATE skqe_zlib bsa::reader)
-    target_compile_options(skqe_edit PRIVATE /bigobj)  # ops.cpp is one translation unit with every op
+    if(MSVC)
+        target_compile_options(skqe_edit PRIVATE /bigobj)
+    endif()  # ops.cpp is one translation unit with every op
     if(SKQE_NIF_ON)
         # nif_ffi.lib and the system libraries a Rust static library needs.
         target_include_directories(skqe_edit PRIVATE ${SKQE_NIF_FFI_CRATE}/include)
@@ -444,7 +486,9 @@ if(SKQE_EDIT)
     add_custom_target(skqe_edit_data ALL DEPENDS ${SKQE_EDIT_DATA})
 
     add_executable(skqeedit_tests tests/test_edit.cpp)
-    target_compile_options(skqeedit_tests PRIVATE /bigobj)  # one translation unit holds every test
+    if(MSVC)
+        target_compile_options(skqeedit_tests PRIVATE /bigobj)
+    endif()  # one translation unit holds every test
     target_link_libraries(skqeedit_tests PRIVATE skqe_edit asset::metadata bsa::reader)
     skqe_use_allocator(skqeedit_tests)
     if(SKQE_NIF_ON)
@@ -461,6 +505,9 @@ endif()
 # The library gets coverage + AddressSanitizer instrumentation; skqe_fuzz links
 # libFuzzer's main. Needs MSVC's clang_rt.asan_dynamic DLL on PATH (vcvars).
 option(SKQE_FUZZ "Build the libFuzzer target skqe_fuzz" OFF)
+if(SKQE_FUZZ AND NOT MSVC)
+    message(FATAL_ERROR "SKQE_FUZZ: the fuzz build uses MSVC's AddressSanitizer and libFuzzer flags (Windows only for now)")
+endif()
 if(SKQE_FUZZ)
     # Everything linked into skqe_fuzz must agree on ASan (container
     # annotations). Coverage-instrumented code needs libFuzzer's runtime, so

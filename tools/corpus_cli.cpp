@@ -1,7 +1,5 @@
 // skqe corpus build | cell | who: the command line over src/corpus.h.
-#include <windows.h>
-#include <fcntl.h>
-#include <io.h>
+#include "platform/platform.h"
 
 #include <cstdio>
 #include <fstream>
@@ -20,11 +18,7 @@ extern const char kHelpCorpus[];
 namespace {
 
 std::string U8(const std::wstring& w) {
-    if (w.empty()) return {};
-    int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
-    std::string s(n, '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), s.data(), n, nullptr, nullptr);
-    return s;
+    return platform::ToUtf8(w);
 }
 
 std::vector<std::string> SplitTypes(const std::string& s) {
@@ -55,11 +49,11 @@ std::vector<std::string> SplitTypes(const std::string& s) {
 
 int Write(const std::string& text, const std::wstring& outPath) {
     if (!outPath.empty()) {
-        std::ofstream f(outPath, std::ios::binary);
+        std::ofstream f(skqe::platform::ResolveCase(outPath), std::ios::binary);
         f << text;
         return f ? 0 : 1;
     }
-    _setmode(_fileno(stdout), _O_BINARY);
+    platform::SetBinaryStdout();
     fwrite(text.data(), 1, text.size(), stdout);
     return 0;
 }
@@ -97,9 +91,9 @@ int CorpusCommand(int argc, wchar_t** argv) {
         else if (a == "--db") { if (!wnext(&db)) return CorpusUsage(); }
         else if (a == "--reference") { if (!wnext(&reference)) return CorpusUsage(); }
         else if (a == "--patterns") { if (!wnext(&patterns)) return CorpusUsage(); }
-        else if (a == "--threads") { if (!wnext(&tmp)) return CorpusUsage(); threads = _wtoi(tmp.c_str()); }
+        else if (a == "--threads") { if (!wnext(&tmp)) return CorpusUsage(); threads = skqe::platform::WToI(tmp.c_str()); }
         else if (a == "--type") { if (!wnext(&tmp)) return CorpusUsage(); types = U8(tmp); }
-        else if (a == "--sample") { if (!wnext(&tmp)) return CorpusUsage(); sample = _wtoi(tmp.c_str()); }
+        else if (a == "--sample") { if (!wnext(&tmp)) return CorpusUsage(); sample = skqe::platform::WToI(tmp.c_str()); }
         else if (a == "--full") full = true;
         else if (a == "--explain") explain = true;
         else if (a == "--json") format = "json";
@@ -145,7 +139,7 @@ int CorpusCommand(int argc, wchar_t** argv) {
         if (patterns.empty()) {
             ReadDataFile(L"patterns.json", &text);
         } else {
-            std::ifstream pf(patterns, std::ios::binary);
+            std::ifstream pf(skqe::platform::ResolveCase(patterns), std::ios::binary);
             std::stringstream ss;
             ss << pf.rdbuf();
             text = ss.str();

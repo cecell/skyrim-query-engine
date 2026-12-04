@@ -25,7 +25,8 @@
 //
 // A field that occurs once is a value; one that repeats (SNAM, LVLO, CTDA...)
 // is a list of its occurrences.
-#include <windows.h>
+#include "platform/platform.h"
+#include "platform/fs.h"
 
 #include <algorithm>
 #include <atomic>
@@ -35,11 +36,9 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
-#include <fcntl.h>
 #include <filesystem>
 #include <fstream>
 #include <functional>
-#include <io.h>
 #include <map>
 #include <mutex>
 #include <random>
@@ -80,10 +79,7 @@ extern const char kHelpCorpus[];
 namespace {
 
 std::string Utf8(const std::wstring& w) {
-    int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
-    std::string s(n, '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), s.data(), n, nullptr, nullptr);
-    return s;
+    return platform::ToUtf8(w);
 }
 
 std::vector<std::string> SplitList(const std::string& s) {
@@ -109,7 +105,7 @@ bool ParseFormSpec(const Plugin& p, const std::string& spec, uint32_t* out) {
     }
     std::string owner = spec.substr(0, colon);
     uint32_t local = static_cast<uint32_t>(strtoul(spec.c_str() + colon + 1, nullptr, 16)) & 0xFFFFFF;
-    auto same = [](const std::string& a, const std::string& b) { return _stricmp(a.c_str(), b.c_str()) == 0; };
+    auto same = [](const std::string& a, const std::string& b) { return platform::CompareIgnoreCase(a.c_str(), b.c_str()) == 0; };
     if (same(owner, p.nameUtf8())) {
         *out = (static_cast<uint32_t>(p.masters().size()) << 24) | local;
         return true;
@@ -1535,7 +1531,7 @@ int Help(const std::string& topic) {
                      : topic == "db" ? kHelpDb : topic == "build-assets" ? kHelpBuildAssets
                      : topic == "assets" ? kHelpAssetsSync
                      : topic == "dbq" ? kHelpDbq : topic == "corpus" ? kHelpCorpus : kHelp;
-    _setmode(_fileno(stdout), _O_BINARY);
+    platform::SetBinaryStdout();
     fwrite(text, 1, strlen(text), stdout);
     return 0;
 }
@@ -1556,10 +1552,7 @@ int AssetsSyncCommand(int argc, wchar_t** argv);
 
 // skqe db watch: keeps databases current while it runs (src/db_watch.h).
 std::atomic<bool> g_watchStop{false};
-BOOL WINAPI WatchCtrl(DWORD) {
-    g_watchStop = true;
-    return TRUE;
-}
+void WatchCtrl() { g_watchStop = true; }
 
 int DbWatchCommand(int argc, wchar_t** argv) {
     std::vector<std::wstring> dbs;
@@ -1573,9 +1566,9 @@ int DbWatchCommand(int argc, wchar_t** argv) {
         else if (a == "--auto") mode = "auto";
         else if (a == "--ask") mode = "ask";
         else if (a == "--set-mode" && hasNext) setMode = Utf8(argv[++i]);
-        else if (a == "--quiet-ms" && hasNext) quietMs = _wtoi(argv[++i]);
-        else if (a == "--threads" && hasNext) threads = _wtoi(argv[++i]);
-        else if (a == "--for" && hasNext) forSeconds = _wtoi(argv[++i]);
+        else if (a == "--quiet-ms" && hasNext) quietMs = skqe::platform::WToI(argv[++i]);
+        else if (a == "--threads" && hasNext) threads = skqe::platform::WToI(argv[++i]);
+        else if (a == "--for" && hasNext) forSeconds = skqe::platform::WToI(argv[++i]);
         else if (a == "--once") once = true;
         else {
             fprintf(stderr, "db watch: unknown option %s (skqe db --help)\n", a.c_str());
@@ -1635,7 +1628,7 @@ int DbWatchCommand(int argc, wchar_t** argv) {
         fprintf(stderr, "db watch: %s\n", err.c_str());
         return 1;
     }
-    SetConsoleCtrlHandler(WatchCtrl, TRUE);
+    platform::OnInterrupt(WatchCtrl);
     printf("watching (%s; %d ms quiet before a change counts; Ctrl+C stops):\n", mode == "auto" ? "syncs automatically" : "asks first", quietMs);
     for (const auto& f : watcher.Folders()) printf("  %s\n", Utf8(f).c_str());
     fflush(stdout);
@@ -1711,9 +1704,9 @@ int DbSyncCommand(int argc, wchar_t** argv) {
         else if (a == "--load-order" && hasNext) opt.loadOrderFile = argv[++i];
         else if (a == "--plugins" && hasNext) {
             for (const auto& p : SplitList(Utf8(argv[++i]))) opt.plugins.push_back(p);
-        } else if (a == "--threads" && hasNext) opt.threads = _wtoi(argv[++i]);
+        } else if (a == "--threads" && hasNext) opt.threads = skqe::platform::WToI(argv[++i]);
         else if (a == "--patterns" && hasNext) opt.patterns = argv[++i];
-        else if (a == "--max-share" && hasNext) opt.maxShare = _wtof(argv[++i]) / 100.0;
+        else if (a == "--max-share" && hasNext) opt.maxShare = skqe::platform::WToF(argv[++i]) / 100.0;
         else if (a == "--dry-run") opt.dryRun = true;
         else if (a == "--no-rebuild") opt.noRebuild = true;
         else if (a == "--analyze") opt.analyze = true;
@@ -1760,7 +1753,7 @@ int DbCompareCommand(int argc, wchar_t** argv) {
     int threads = 0;
     for (int i = 3; i < argc; ++i) {
         std::string a = Utf8(argv[i]);
-        if (a == "--threads" && i + 1 < argc) threads = _wtoi(argv[++i]);
+        if (a == "--threads" && i + 1 < argc) threads = skqe::platform::WToI(argv[++i]);
         else if (!a.empty() && a[0] != '-') dbs.push_back(argv[i]);
         else {
             fprintf(stderr, "db compare: unknown option %s (skqe db --help)\n", a.c_str());
@@ -1796,7 +1789,7 @@ int DbCommand(int argc, wchar_t** argv) {
         std::string a = Utf8(argv[i]);
         bool hasNext = i + 1 < argc;
         if (a == "--db" && hasNext) opt.db = argv[++i];
-        else if (a == "--threads" && hasNext) opt.threads = _wtoi(argv[++i]);
+        else if (a == "--threads" && hasNext) opt.threads = skqe::platform::WToI(argv[++i]);
         else if (a == "--quiet") opt.quiet = true;
         else if (a == "--patterns" && hasNext) opt.patterns = argv[++i];
         else if (!a.empty() && a[0] != '-') {
@@ -1948,7 +1941,7 @@ int BuildDbCommand(int argc, wchar_t** argv) {
             }
         } else if (a == "--language" && hasNext) opt.language = Utf8(argv[++i]);
         else if (a == "--threads" && hasNext) {
-            opt.threads = _wtoi(argv[++i]);
+            opt.threads = skqe::platform::WToI(argv[++i]);
             threadsGiven = true;
         } else if (a == "--quiet") opt.quiet = true;
         else if (SnapshotFlag(a, argc, argv, &i, &snap)) {}
@@ -1986,7 +1979,7 @@ int BuildDbCommand(int argc, wchar_t** argv) {
     if (int rc = BeginSnapshot("build-db", "plugin", snap, opt.quiet, &opt.out, &run)) return rc;
     if (run.diagnostic) opt.phaseLog = &run.phases;
     // A first build (no --out yet) gets the early database unless --no-early.
-    opt.early = early == 1 || (early == -1 && GetFileAttributesW(opt.out.c_str()) == INVALID_FILE_ATTRIBUTES);
+    opt.early = early == 1 || (early == -1 && !platform::Exists(opt.out));
     std::string err;
     const auto t0 = std::chrono::steady_clock::now();
     if (!mo2.empty() || !profile.empty()) {
@@ -2030,8 +2023,8 @@ int SearchCommand(int argc, wchar_t** argv) {
         if (a == "--data" && hasNext) data = argv[++i];
         else if (a == "--staging" && hasNext) { staging = argv[++i]; all = true; }
         else if (a == "--manager" && hasNext) manager = Utf8(argv[++i]);
-        else if (a == "--limit" && hasNext) limit = static_cast<size_t>(_wtoi64(argv[++i]));
-        else if (a == "--threads" && hasNext) threads = _wtoi(argv[++i]);
+        else if (a == "--limit" && hasNext) limit = static_cast<size_t>(skqe::platform::WToI64(argv[++i]));
+        else if (a == "--threads" && hasNext) threads = skqe::platform::WToI(argv[++i]);
         else if (a == "--load-order" && hasNext) loadOrder = argv[++i];
         else if (a == "--all") all = true;
         else if (a == "--regex") regex = true;
@@ -2067,11 +2060,16 @@ int SearchCommand(int argc, wchar_t** argv) {
 
     // A user's own copy, so an update can't replace it, else the one that ships
     // (SKQE_DATA, next to the exe, or built in: src/data_files.h).
+    // (%LOCALAPPDATA%\skqe; on Linux skqe's own data folder, ~/.local/share/skqe, not the game's Proton prefix.)
+#ifdef _WIN32
     std::wstring filtersFile = env.localAppData + L"\\skqe\\search_filters.txt";
+#else
+    std::wstring filtersFile = platform::LocalAppDataDir() + L"/skqe/search_filters.txt";
+#endif
     std::string filtersText;
     bool haveFilters = false;
-    if (GetFileAttributesW(filtersFile.c_str()) != INVALID_FILE_ATTRIBUTES) {
-        std::ifstream ff(filtersFile, std::ios::binary);
+    if (platform::Exists(filtersFile)) {
+        std::ifstream ff(skqe::platform::ResolveCase(filtersFile), std::ios::binary);
         std::stringstream ss;
         ss << ff.rdbuf();
         filtersText = ss.str();
@@ -2108,7 +2106,7 @@ int SearchCommand(int argc, wchar_t** argv) {
     if (winner) {
         if (loadOrder.empty()) {
             const std::wstring own = env.localAppData + L"\\Skyrim Special Edition\\plugins.txt";
-            if (GetFileAttributesW(own.c_str()) != INVALID_FILE_ATTRIBUTES) loadOrder = own;
+            if (platform::Exists(own)) loadOrder = own;
         }
         if (!LoadedArchiveRanks(dataDir, loadOrder, &ranks, &err)) {
             fprintf(stderr, "search: %s\n", err.c_str());
@@ -2133,9 +2131,9 @@ int SearchCommand(int argc, wchar_t** argv) {
             return 1;
         }
         opt.roots.insert(opt.roots.end(), mods.begin(), mods.end());
-        if (!overwrite.empty() && GetFileAttributesW(overwrite.c_str()) != INVALID_FILE_ATTRIBUTES) opt.roots.push_back({overwrite, "overwrite"});
+        if (!overwrite.empty() && platform::Exists(overwrite)) opt.roots.push_back({overwrite, "overwrite"});
     }
-    const ULONGLONG start = GetTickCount64();
+    const uint64_t start = platform::TickMs();
     AssetSearchResult r;
     if (!SearchAssets(opt, &r, &err)) {
         fprintf(stderr, "search: %s\n", err.c_str());
@@ -2175,7 +2173,7 @@ int SearchCommand(int argc, wchar_t** argv) {
         }
     }
     if (json) out += "]\n";
-    _setmode(_fileno(stdout), _O_BINARY);
+    platform::SetBinaryStdout();
     fwrite(out.data(), 1, out.size(), stdout);
     fflush(stdout);
     for (const auto& w : r.warnings) fprintf(stderr, "warning: %s\n", w.c_str());
@@ -2187,7 +2185,7 @@ int SearchCommand(int argc, wchar_t** argv) {
     fprintf(stderr, "%zu paths, %zu distinct copies%s; %lld hardlinks merged; searched %lld loose files and %lld packed in %lld BSAs in %.2f s\n",
             total, copies, shown < total ? " (output limited)" : "", static_cast<long long>(r.hardlinksMerged),
             static_cast<long long>(r.looseScanned), static_cast<long long>(r.packedScanned),
-            static_cast<long long>(r.archivesRead), (GetTickCount64() - start) / 1000.0);
+            static_cast<long long>(r.archivesRead), (platform::TickMs() - start) / 1000.0);
     return 0;
 }
 
@@ -2214,11 +2212,8 @@ int StagingCommand(int argc, wchar_t** argv) {
         const StagingEnv env = CurrentStagingEnv();
         StagingSettings s = clear ? StagingSettings() : LoadStagingSettings(env);
         auto setFolder = [](const std::wstring& in, std::wstring* out) {
-            wchar_t buf[MAX_PATH * 2];
-            DWORD n = GetFullPathNameW(in.c_str(), MAX_PATH * 2, buf, nullptr);
-            const std::wstring full(buf, n);
-            DWORD at = GetFileAttributesW(full.c_str());
-            if (at == INVALID_FILE_ATTRIBUTES || !(at & FILE_ATTRIBUTE_DIRECTORY)) {
+            const std::wstring full = platform::FullPath(in);
+            if (!platform::IsDir(full)) {
                 fprintf(stderr, "staging: no folder at %s\n", Utf8(full).c_str());
                 return false;
             }
@@ -2288,7 +2283,7 @@ int StagingCommand(int argc, wchar_t** argv) {
             out += "\n";
         }
     }
-    _setmode(_fileno(stdout), _O_BINARY);
+    platform::SetBinaryStdout();
     fwrite(out.data(), 1, out.size(), stdout);
     return 0;
 }
@@ -2310,7 +2305,7 @@ int BuildAssetsCommand(int argc, wchar_t** argv) {
         else if (a == "--load-order" && hasNext) opt.loadOrderFile = argv[++i];
         else if (a == "--hash") opt.hash = true;
         else if (a == "--threads" && hasNext) {
-            opt.threads = _wtoi(argv[++i]);
+            opt.threads = skqe::platform::WToI(argv[++i]);
             threadsGiven = true;
         } else if (a == "--quiet") opt.quiet = true;
         else if (SnapshotFlag(a, argc, argv, &i, &snap)) {}
@@ -2393,7 +2388,7 @@ int AssetsSyncCommand(int argc, wchar_t** argv) {
         else if (a == "--mo2" && hasNext) opt.mo2 = argv[++i];
         else if (a == "--profile" && hasNext) opt.profile = argv[++i];
         else if (a == "--load-order" && hasNext) opt.loadOrderFile = argv[++i];
-        else if (a == "--threads" && hasNext) opt.threads = _wtoi(argv[++i]);
+        else if (a == "--threads" && hasNext) opt.threads = skqe::platform::WToI(argv[++i]);
         else if (a == "--dry-run") opt.dryRun = true;
         else if (a == "--no-rebuild") opt.noRebuild = true;
         else if (a == "--quiet") opt.quiet = true;
@@ -2479,7 +2474,7 @@ bool LoadCatalog(std::wstring patternsPath, PatternCatalog* cat) {
     if (patternsPath.empty()) {
         ReadDataFile(L"patterns.json", &text);
     } else {
-        std::ifstream pf(patternsPath, std::ios::binary);
+        std::ifstream pf(skqe::platform::ResolveCase(patternsPath), std::ios::binary);
         std::stringstream ss;
         ss << pf.rdbuf();
         text = ss.str();
@@ -2493,10 +2488,7 @@ bool LoadCatalog(std::wstring patternsPath, PatternCatalog* cat) {
 }
 
 std::wstring WidenUtf8(const std::string& s) {
-    int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0);
-    std::wstring w(n, L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), w.data(), n);
-    return w;
+    return platform::FromUtf8(s);
 }
 
 // --labels: names for coded values, from ut_reference.sql next to the exe (the
@@ -3068,7 +3060,7 @@ int ExportCommand(int argc, wchar_t** argv) {
         // Next to an explicit --patterns first, else where data files are looked for.
         std::string sql, error;
         if (!patternsPath.empty()) {
-            std::ifstream f(patternsPath.substr(0, patternsPath.find_last_of(L"\\/") + 1) + L"ut_reference.sql",
+            std::ifstream f(platform::ResolveCase(patternsPath.substr(0, patternsPath.find_last_of(L"\\/") + 1) + L"ut_reference.sql"),
                             std::ios::binary);
             std::stringstream ss;
             ss << f.rdbuf();
@@ -3117,13 +3109,13 @@ int ExportCommand(int argc, wchar_t** argv) {
     }
     auto readAll = [](const std::string& path, std::string* text) {
         if (path == "-") {
-            _setmode(_fileno(stdin), _O_BINARY);
+            platform::SetBinaryStdin();
             char buf[65536];
             size_t n;
             while ((n = fread(buf, 1, sizeof(buf), stdin)) > 0) text->append(buf, n);
             return true;
         }
-        std::ifstream rf(WidenUtf8(path), std::ios::binary);
+        std::ifstream rf(skqe::platform::ResolveCase(WidenUtf8(path)), std::ios::binary);
         if (!rf) {
             fprintf(stderr, "cannot read %s\n", path.c_str());
             return false;
@@ -3171,11 +3163,11 @@ int ExportCommand(int argc, wchar_t** argv) {
             if (dir.back() != L'\\' && dir.back() != L'/') dir += L'\\';
             std::vector<std::string> list;
             auto present = [&](const std::string& n) {
-                return GetFileAttributesW((dir + WidenUtf8(n)).c_str()) != INVALID_FILE_ATTRIBUTES;
+                return platform::Exists((dir + WidenUtf8(n)));
             };
             auto readLines = [](const std::wstring& path) {
                 std::vector<std::string> lines;
-                std::ifstream in(path, std::ios::binary);
+                std::ifstream in(skqe::platform::ResolveCase(path), std::ios::binary);
                 std::string line;
                 while (std::getline(in, line)) {
                     while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
@@ -3189,7 +3181,7 @@ int ExportCommand(int argc, wchar_t** argv) {
             };
             for (const char* n : {"Skyrim.esm", "Update.esm", "Dawnguard.esm", "HearthFires.esm", "Dragonborn.esm"}) addActive(n);
             for (const auto& n : readLines(dir + L"..\\Skyrim.ccc")) addActive(n);
-            std::ifstream check(loadOrderFile, std::ios::binary);
+            std::ifstream check(skqe::platform::ResolveCase(loadOrderFile), std::ios::binary);
             if (!check) {
                 fprintf(stderr, "cannot read %s\n", Utf8(loadOrderFile).c_str());
                 return 2;
@@ -3232,10 +3224,10 @@ int ExportCommand(int argc, wchar_t** argv) {
         std::string out;
         int rc = ExportLoadOrder(req, cat, &out);
         if (!outPath.empty()) {
-            std::ofstream o(WidenUtf8(outPath), std::ios::binary);
+            std::ofstream o(skqe::platform::ResolveCase(WidenUtf8(outPath)), std::ios::binary);
             o << out;
         } else {
-            _setmode(_fileno(stdout), _O_BINARY);
+            platform::SetBinaryStdout();
             fwrite(out.data(), 1, out.size(), stdout);
         }
         return rc;
@@ -3330,10 +3322,10 @@ int ExportCommand(int argc, wchar_t** argv) {
     }
     if (!csv) out += "\n]\n";
     if (!outPath.empty()) {
-        std::ofstream o(WidenUtf8(outPath), std::ios::binary);
+        std::ofstream o(skqe::platform::ResolveCase(WidenUtf8(outPath)), std::ios::binary);
         o << out;
     } else {
-        _setmode(_fileno(stdout), _O_BINARY);
+        platform::SetBinaryStdout();
         fwrite(out.data(), 1, out.size(), stdout);
     }
     return status;
@@ -3392,7 +3384,7 @@ int DumpStringsCommand(int argc, wchar_t** argv) {
         printf(", write %.1f s)\n", r.writeSeconds);
         for (const auto& w : r.written) {
             std::error_code ec;
-            printf("wrote %s (%.1f MB)\n", Utf8(w).c_str(), static_cast<double>(std::filesystem::file_size(w, ec)) / 1e6);
+            printf("wrote %s (%.1f MB)\n", Utf8(w).c_str(), static_cast<double>(skqe::pfs::file_size(w, ec)) / 1e6);
         }
     }
     return 0;
@@ -3437,7 +3429,7 @@ int DiffCommand(int argc, wchar_t** argv) {
         std::vector<std::wstring> found;
         for (const auto& r : roots) {
             std::error_code ec;
-            for (std::filesystem::recursive_directory_iterator it(r, std::filesystem::directory_options::skip_permission_denied, ec), end;
+            for (std::filesystem::recursive_directory_iterator it(skqe::platform::ResolveCase(r), std::filesystem::directory_options::skip_permission_denied, ec), end;
                  !ec && it != end; it.increment(ec)) {
                 if (it->is_regular_file(ec) && LowerAscii(Utf8(it->path().filename().wstring())) == lower)
                     found.push_back(it->path().wstring());
@@ -3483,7 +3475,7 @@ int DiffCommand(int argc, wchar_t** argv) {
     std::vector<std::string> bytes(n);
     std::vector<size_t> sameAs(n);
     for (size_t i = 0; i < n; ++i) {
-        std::ifstream in(opened[i], std::ios::binary);
+        std::ifstream in(skqe::platform::ResolveCase(opened[i]), std::ios::binary);
         std::stringstream ss;
         ss << in.rdbuf();
         bytes[i] = ss.str();
@@ -3632,12 +3624,12 @@ int DiffCommand(int argc, wchar_t** argv) {
     if (!formFile.empty()) {
         std::string text;
         if (formFile == "-") {
-            _setmode(_fileno(stdin), _O_BINARY);
+            platform::SetBinaryStdin();
             char buf[65536];
             size_t got;
             while ((got = fread(buf, 1, sizeof(buf), stdin)) > 0) text.append(buf, got);
         } else {
-            std::ifstream in(WidenUtf8(formFile), std::ios::binary);
+            std::ifstream in(skqe::platform::ResolveCase(WidenUtf8(formFile)), std::ios::binary);
             if (!in) {
                 fprintf(stderr, "cannot read %s\n", formFile.c_str());
                 return 2;
@@ -3925,10 +3917,10 @@ int DiffCommand(int argc, wchar_t** argv) {
     }
     out += "\n]}\n";
     if (!outPath.empty()) {
-        std::ofstream o(WidenUtf8(outPath), std::ios::binary);
+        std::ofstream o(skqe::platform::ResolveCase(WidenUtf8(outPath)), std::ios::binary);
         o << out;
     } else {
-        _setmode(_fileno(stdout), _O_BINARY);
+        platform::SetBinaryStdout();
         fwrite(out.data(), 1, out.size(), stdout);
     }
     return status;
@@ -3937,9 +3929,9 @@ int DiffCommand(int argc, wchar_t** argv) {
 // True when the folder of a path is the game's folder (SkyrimSE.exe in it or above it), or a Data folder in one: skqe writes nothing there.
 bool InGameFolderPath(const std::wstring& path) {
     std::error_code ec;
-    std::filesystem::path p = std::filesystem::absolute(path, ec).lexically_normal();
+    std::filesystem::path p = skqe::pfs::absolute(path, ec).lexically_normal();
     for (p = p.parent_path(); !p.empty() && p != p.root_path(); p = p.parent_path())
-        if (std::filesystem::exists(p / L"SkyrimSE.exe", ec) || std::filesystem::exists(p / L"SkyrimSELauncher.exe", ec)) return true;
+        if (skqe::pfs::exists(p / L"SkyrimSE.exe", ec) || skqe::pfs::exists(p / L"SkyrimSELauncher.exe", ec)) return true;
     return false;
 }
 
@@ -3999,7 +3991,7 @@ int InvalidRefsCommand(int argc, wchar_t** argv) {
         }
         fprintf(stderr, "invalid-refs: %zu reference(s) in %zu plugin(s) -> %s\n", r.refs.size(), r.perPlugin.size(), Utf8(out).c_str());
     } else {
-        _setmode(_fileno(stdout), _O_BINARY);
+        platform::SetBinaryStdout();
         fwrite(text.data(), 1, text.size(), stdout);
     }
     if ((json || csv) && r.stale)
@@ -4019,10 +4011,10 @@ int BashTagsCommand(int argc, wchar_t** argv) {
         else if (a == L"--load-order" && more) run.loadOrderFile = argv[++i];
         else if (a == L"--out" && more) out = argv[++i];
         else if (a == L"--patterns" && more) patterns = argv[++i];
-        else if (a == L"--threads" && more) run.threads = static_cast<unsigned>(std::max(0, _wtoi(argv[++i])));
+        else if (a == L"--threads" && more) run.threads = static_cast<unsigned>(std::max(0, skqe::platform::WToI(argv[++i])));
         else if (a == L"--all-plugins") run.allPlugins = true;
         else if (a == L"--include-bethesda") run.includeBethesda = true;
-        else if (a == L"--pending-mb" && more) run.pendingMb = static_cast<unsigned>(std::max(0, _wtoi(argv[++i])));
+        else if (a == L"--pending-mb" && more) run.pendingMb = static_cast<unsigned>(std::max(0, skqe::platform::WToI(argv[++i])));
         else if (a == L"--tags-compat" && more) {
             const std::wstring v = argv[++i];
             if (v != L"analyzer") {
@@ -4065,7 +4057,7 @@ int BashTagsCommand(int argc, wchar_t** argv) {
             return 2;
         }
     } else {
-        _setmode(_fileno(stdout), _O_BINARY);
+        platform::SetBinaryStdout();
         fwrite(res.csv.data(), 1, res.csv.size(), stdout);
     }
     std::string skippedText;
@@ -4076,7 +4068,7 @@ int BashTagsCommand(int argc, wchar_t** argv) {
     return res.failed && !res.read ? 1 : 0;
 }
 
-int wmain(int argc, wchar_t** argv) {
+int SkqeMain(int argc, wchar_t** argv) {
     // The command line as typed, for the stats file.
     for (int i = 1; i < argc; ++i) {
         const std::string a = Utf8(argv[i]);
@@ -4195,8 +4187,21 @@ int wmain(int argc, wchar_t** argv) {
         std::ofstream f(outPath, std::ios::binary);
         f << out;
     } else {
-        _setmode(_fileno(stdout), _O_BINARY);
+        platform::SetBinaryStdout();
         fwrite(out.data(), 1, out.size(), stdout);
     }
     return 0;
 }
+
+#ifdef _WIN32
+int wmain(int argc, wchar_t** argv) { return SkqeMain(argc, argv); }
+#else
+// Linux: the arguments are UTF-8; the commands take them wide, as on Windows.
+int main(int argc, char** argv) {
+    std::vector<std::wstring> args = skqe::platform::Arguments(argc, argv);
+    std::vector<wchar_t*> wargv;
+    for (auto& a : args) wargv.push_back(a.data());
+    wargv.push_back(nullptr);
+    return SkqeMain(argc, wargv.data());
+}
+#endif

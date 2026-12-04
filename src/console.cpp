@@ -1,9 +1,15 @@
 // See console.h.
 #include "console.h"
 
+#include "platform/platform.h"
+// The terminal: the Windows console API (colour, width, key-by-key input) or a POSIX terminal (isatty, TIOCGWINSZ,
+// line input). This file is the one place outside src/platform with system calls: they are the terminal UI itself.
+#ifdef _WIN32
 #include <windows.h>
-#include <fcntl.h>
-#include <io.h>
+#else
+#include <sys/ioctl.h>
+#include <unistd.h>
+#endif
 
 #include <algorithm>
 #include <cstdio>
@@ -19,8 +25,13 @@ Style& style() {
 namespace {
 const char* C(const char* code) { return style().color ? code : ""; }
 int ConsoleWidth() {
+#ifdef _WIN32
     CONSOLE_SCREEN_BUFFER_INFO info;
     if (GetConsoleScreenBufferInfo(GetStdHandle(STD_OUTPUT_HANDLE), &info)) return info.srWindow.Right - info.srWindow.Left + 1;
+#else
+    winsize ws{};
+    if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0) return ws.ws_col;
+#endif
     return style().width;
 }
 }  // namespace
@@ -38,6 +49,7 @@ void Out(const std::string& s) { fwrite(s.data(), 1, s.size(), stdout); }
 
 void Setup() {
     Style& g = style();
+#ifdef _WIN32
     HANDLE h = GetStdHandle(STD_OUTPUT_HANDLE);
     DWORD mode = 0;
     if (GetConsoleMode(h, &mode)) {
@@ -47,24 +59,26 @@ void Setup() {
         CONSOLE_SCREEN_BUFFER_INFO info;
         if (GetConsoleScreenBufferInfo(h, &info)) g.width = std::max(60, info.srWindow.Right - info.srWindow.Left + 1);
     } else {
-        _setmode(_fileno(stdout), _O_BINARY);
+        platform::SetBinaryStdout();
         g.width = 200;
     }
+#else
+    const char* term = getenv("TERM");
+    if (isatty(STDOUT_FILENO) && term && std::string(term) != "dumb") {
+        g.color = true;
+        winsize ws{};
+        if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 && ws.ws_col > 0) g.width = std::max(60, static_cast<int>(ws.ws_col));
+    } else {
+        g.width = 200;
+    }
+#endif
 }
 
 std::string U8(const std::wstring& w) {
-    if (w.empty()) return {};
-    int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
-    std::string s(n, '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), s.data(), n, nullptr, nullptr);
-    return s;
+    return platform::ToUtf8(w);
 }
 std::wstring W(const std::string& s) {
-    if (s.empty()) return {};
-    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
-    std::wstring w(n, L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), w.data(), n);
-    return w;
+    return platform::FromUtf8(s);
 }
 
 size_t Cols(const std::string& s) {
@@ -193,9 +207,13 @@ void PrintPane(const std::vector<std::pair<std::string, std::string>>& rows, con
 }
 
 std::string ReadLine(bool* eof) {
+#ifdef _WIN32
     HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
     DWORD mode = 0;
     if (!GetConsoleMode(in, &mode)) {
+#else
+    {
+#endif
         std::string line;
         int c;
         while ((c = getchar()) != EOF && c != '\n') line += static_cast<char>(c);
@@ -203,6 +221,7 @@ std::string ReadLine(bool* eof) {
         if (!line.empty() && line.back() == '\r') line.pop_back();
         return line;
     }
+#ifdef _WIN32
     std::wstring buf(4096, L'\0');
     DWORD n = 0;
     if (!ReadConsoleW(in, buf.data(), static_cast<DWORD>(buf.size()), &n, nullptr) || n == 0) {
@@ -213,10 +232,12 @@ std::string ReadLine(bool* eof) {
     while (!buf.empty() && (buf.back() == L'\n' || buf.back() == L'\r')) buf.pop_back();
     if (buf.size() == 1 && buf[0] == 26) *eof = true;  // Ctrl+Z
     return U8(buf);
+#endif
 }
 
 // ---------------------------------------------------------------- InputBox
 
+#ifdef _WIN32
 std::string InputBox::Read(bool* eof) {
     HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
     DWORD oldMode = 0;
@@ -315,6 +336,17 @@ std::string InputBox::Read(bool* eof) {
     if (!line.empty() && (hist_->empty() || hist_->back() != buf_)) hist_->push_back(buf_);
     return line;
 }
+#else
+// Elsewhere: the terminal's own line editing (no history keys).
+std::string InputBox::Read(bool* eof) {
+    Out("> ");
+    fflush(stdout);
+    std::string line = ReadLine(eof);
+    const std::wstring w = W(line);
+    if (!line.empty() && (hist_->empty() || hist_->back() != w)) hist_->push_back(w);
+    return line;
+}
+#endif
 
 void InputBox::Insert(wchar_t c) {
     buf_.insert(buf_.begin() + static_cast<std::ptrdiff_t>(cur_), c);

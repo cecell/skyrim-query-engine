@@ -9,7 +9,7 @@
 
 #include "edit/eslify.h"
 #include "edit/ops.h"
-#include "strings.h"
+#include "string_tables.h"
 
 namespace skqe::edit {
 

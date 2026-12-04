@@ -19,7 +19,7 @@
 #include "edit/field_model.h"
 #include "edit/record_body.h"
 #include "pattern_engine.h"
-#include "strings.h"
+#include "string_tables.h"
 
 namespace skqe::edit {
 

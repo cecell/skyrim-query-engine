@@ -12,7 +12,7 @@
 // checked with FTS5's integrity-check against form_names, which is compared.
 #include "db_build.h"
 
-#include <windows.h>
+#include "platform/platform.h"
 
 #include <algorithm>
 #include <atomic>
@@ -35,10 +35,7 @@ namespace skqe {
 namespace {
 
 std::string Utf8Path(const std::wstring& w) {
-    int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
-    std::string s(static_cast<size_t>(n), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), s.data(), n, nullptr, nullptr);
-    return s;
+    return platform::ToUtf8(w);
 }
 
 uint64_t Mix(uint64_t x) {  // splitmix64 finalizer
@@ -163,7 +160,7 @@ std::string MapJson(const std::string& j, const Side& s, const std::unordered_se
             while (e < j.size() && j[e] >= '0' && j[e] <= '9') ++e;
             const bool plain = e >= j.size() || (j[e] != '.' && j[e] != 'e' && j[e] != 'E');
             if (plain && e - i <= 18) {
-                const int64_t v = _strtoi64(j.substr(i, e - i).c_str(), nullptr, 10);
+                const int64_t v = std::strtoll(j.substr(i, e - i).c_str(), nullptr, 10);
                 if (v >= (int64_t{1} << 24) && refs.count(v)) {
                     out += "\"key " + s.Key(v) + "\"";
                     i = e;

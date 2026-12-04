@@ -1,13 +1,13 @@
 // skqe dbq: see dbq.h.
 #include "dbq.h"
 
-#include <windows.h>
-#include <shlobj.h>
+#include "platform/platform.h"
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <ctime>
 #include <fstream>
 #include <functional>
@@ -27,18 +27,10 @@ namespace {
 // ---------------------------------------------------------------- strings
 
 std::string ToUtf8(const std::wstring& w) {
-    if (w.empty()) return {};
-    int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
-    std::string s(n, '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), s.data(), n, nullptr, nullptr);
-    return s;
+    return platform::ToUtf8(w);
 }
 std::wstring ToWide(const std::string& s) {
-    if (s.empty()) return {};
-    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
-    std::wstring w(n, L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), w.data(), n);
-    return w;
+    return platform::FromUtf8(s);
 }
 std::string Lower(std::string s) {
     for (char& c : s)
@@ -494,7 +486,7 @@ struct Engine::Impl {
     Value taught = Value::Map();
 
     void LoadTaught() {
-        std::ifstream f(StateDir() + L"\\taught.json", std::ios::binary);
+        std::ifstream f(skqe::platform::ResolveCase(StateDir() + L"\\taught.json"), std::ios::binary);
         if (!f) return;
         std::stringstream ss;
         ss << f.rdbuf();
@@ -529,7 +521,7 @@ struct Engine::Impl {
     void SaveTaught() {
         std::string text;
         WriteJson(taught, &text);
-        std::ofstream f(StateDir() + L"\\taught.json", std::ios::binary | std::ios::trunc);
+        std::ofstream f(skqe::platform::ResolveCase(StateDir() + L"\\taught.json"), std::ios::binary | std::ios::trunc);
         f << text;
     }
 
@@ -622,7 +614,7 @@ struct Engine::Impl {
         if (!hasPlugins) return;
         for (const auto& r : Rows("SELECT f.form_key, coalesce(f.edid, ''), coalesce(r.full, '') FROM forms f JOIN t_race r ON "
                                   "r.id = f.id WHERE f.type = 'RACE' AND f.is_winner", {}))
-            races.push_back({_atoi64(r[0].c_str()), r[1], r[2], Lower(r[1]), Squash(r[2])});
+            races.push_back({std::atoll(r[0].c_str()), r[1], r[2], Lower(r[1]), Squash(r[2])});
         // materials: the user's rule (2026-11-13): every KYWD with WeapMaterial / ArmorMaterial
         // (DLC1/DLC2 and mod prefixes too), the rest of the name split at its capitals
         static const std::regex matRe("^(?:[A-Za-z0-9]+_)?(?:DLC[0-9]+)?(?:Weap|Weapon|Armor)Material([A-Za-z0-9]+)$");
@@ -1554,7 +1546,7 @@ struct Engine::Impl {
         std::vector<std::vector<std::string>> out;
         sqlite3_stmt* st = nullptr;
         if (sqlite3_prepare_v2(db, FixNames(sql).c_str(), -1, &st, nullptr) != SQLITE_OK) {
-            if (GetEnvironmentVariableW(L"SKQE_DBQ_DEBUG", nullptr, 0))
+            if (platform::GetEnv("SKQE_DBQ_DEBUG"))
                 fprintf(stderr, "dbq: cannot prepare (%s): %.300s\n", sqlite3_errmsg(db), sql.c_str());
             return out;
         }
@@ -1581,7 +1573,7 @@ struct Engine::Impl {
         auto* self = static_cast<Impl*>(p);
         if (!self->authorizing) return SQLITE_OK;
         int rc = AuthorizeAction(action, a, b);
-        if (rc != SQLITE_OK && GetEnvironmentVariableW(L"SKQE_DBQ_DEBUG", nullptr, 0))
+        if (rc != SQLITE_OK && platform::GetEnv("SKQE_DBQ_DEBUG"))
             fprintf(stderr, "denied action %d (%s, %s)\n", action, a ? a : "", b ? b : "");
         return rc;
     }
@@ -1616,7 +1608,7 @@ struct Engine::Impl {
             DbInfo info;
             info.path = p;
             sqlite3* d = nullptr;
-            if (GetFileAttributesW(p.c_str()) == INVALID_FILE_ATTRIBUTES) {
+            if (!platform::Exists(p)) {
                 *error = "no such database: " + ToUtf8(p);
                 return false;
             }
@@ -2141,7 +2133,7 @@ struct Engine::Impl {
         auto take = [&](const std::string& sql, const std::vector<std::string>& args, int cap) {
             auto rows = Rows(sql, args, cap + 1);
             r.rows.clear();
-            for (const auto& row : rows) r.rows.push_back({_atoi64(row[0].c_str()), row[1]});
+            for (const auto& row : rows) r.rows.push_back({std::atoll(row[0].c_str()), row[1]});
             return rows.size();
         };
         const std::string sel = "SELECT p.path_id, p.path FROM paths p WHERE ";
@@ -2259,7 +2251,7 @@ struct Engine::Impl {
         auto q = [&](const std::string& where, const std::vector<std::string>& args) {
             auto rows = Rows("SELECT plugin_no, name FROM plugins WHERE " + where + " ORDER BY load_order IS NULL, load_order LIMIT 51", args);
             r.rows.clear();
-            for (const auto& row : rows) r.rows.push_back({_atoi64(row[0].c_str()), row[1]});
+            for (const auto& row : rows) r.rows.push_back({std::atoll(row[0].c_str()), row[1]});
             return rows.size();
         };
         size_t n = q("name = ?1 COLLATE NOCASE", {t});
@@ -2306,10 +2298,10 @@ struct Engine::Impl {
             typesOf.clear();
             ownerOrder.clear();
             for (const auto& row : rows) {
-                r.rows.push_back({_atoi64(row[0].c_str()), row[1]});
+                r.rows.push_back({std::atoll(row[0].c_str()), row[1]});
                 r.labels.push_back(row[1]);
                 typesOf.push_back(row[2]);
-                ownerOrder.push_back(row[3].empty() ? 1 << 30 : _atoi64(row[3].c_str()));
+                ownerOrder.push_back(row[3].empty() ? 1 << 30 : std::atoll(row[3].c_str()));
             }
             return rows.size();
         };
@@ -2870,7 +2862,7 @@ struct Engine::Impl {
                 Answer tmp;
                 if (!RunPaged("SELECT count(*) FROM (" + sql + ")", res, 0, 1, &tmp)) return tmp;
                 a.kind = Answer::Kind::Info;
-                a.countValue = tmp.table.rows.empty() ? 0 : _atoi64(tmp.table.rows[0][0].c_str());
+                a.countValue = tmp.table.rows.empty() ? 0 : std::atoll(tmp.table.rows[0][0].c_str());
                 a.message = Grouped(a.countValue) + " records";
                 return a;
             }
@@ -2896,7 +2888,7 @@ struct Engine::Impl {
                 return a;
             }
             a.kind = Answer::Kind::Info;
-            a.countValue = tmp.table.rows.empty() ? 0 : _atoi64(tmp.table.rows[0][0].c_str());
+            a.countValue = tmp.table.rows.empty() ? 0 : std::atoll(tmp.table.rows[0][0].c_str());
             a.message = Grouped(a.countValue) + " " + (f->unit.empty() ? "rows" : f->unit);
             a.sql = csql;
             a.ms = static_cast<double>(NowMs() - t0);
@@ -3104,10 +3096,10 @@ struct Engine::Impl {
             return;
         }
         if (f.handler == "record_detail") {
-            int64_t winner = _atoi64(copies.back()[3].c_str());
+            int64_t winner = std::atoll(copies.back()[3].c_str());
             std::string winnerName = copies.back()[1];
             for (const auto& c : copies)
-                if (c[2] == "1") winner = _atoi64(c[3].c_str()), winnerName = c[1];
+                if (c[2] == "1") winner = std::atoll(c[3].c_str()), winnerName = c[1];
             a->kind = Answer::Kind::Detail;
             a->table.columns = {"Field", "Value"};
             a->table.rows.push_back({"Form", FormName(key)});
@@ -3130,7 +3122,7 @@ struct Engine::Impl {
             std::set<std::string> seen;
             for (const auto& c : copies) {
                 std::map<std::string, std::string> m;
-                for (auto& [k, v] : CopyFields(type, _atoi64(c[3].c_str()), true)) {
+                for (auto& [k, v] : CopyFields(type, std::atoll(c[3].c_str()), true)) {
                     m[k] = v;
                     if (seen.insert(k).second) props.push_back(k);
                 }
@@ -3198,7 +3190,7 @@ struct Engine::Impl {
             if (best.size() > 4) best.resize(4);
             a->table.columns = {"plugin", "wins", "field", "value"};
             for (const auto& c : copies) {
-                int64_t fid = _atoi64(c[3].c_str());
+                int64_t fid = std::atoll(c[3].c_str());
                 for (const auto& col : best) {
                     std::string sql = "SELECT \"" + col.name + "\" FROM \"" + col.phys + "\" WHERE " + (col.child ? "form_id" : "id") + " = ?1";
                     sqlite3_stmt* st = nullptr;
@@ -3340,7 +3332,7 @@ struct Engine::Impl {
         if (it != itemCache.end()) return it->second;
         ItemInfo ii;
         auto r = Rows("SELECT type, plugin_no, id FROM forms WHERE form_key = ?1 AND is_winner", {std::to_string(key)});
-        if (!r.empty()) ii.type = r[0][0], ii.plugin = _atoi64(r[0][1].c_str()), ii.id = _atoi64(r[0][2].c_str());
+        if (!r.empty()) ii.type = r[0][0], ii.plugin = std::atoll(r[0][1].c_str()), ii.id = std::atoll(r[0][2].c_str());
         return itemCache.insert({key, ii}).first->second;
     }
 
@@ -3367,7 +3359,7 @@ struct Engine::Impl {
             if (!h.empty()) {
                 L.ok = true;
                 L.none = std::min(100.0, std::max(0.0, atof(h[0][0].c_str())));
-                L.flags = _atoi64(h[0][1].c_str());
+                L.flags = std::atoll(h[0][1].c_str());
                 if (!h[0][2].empty() && h[0][2] != "0") {
                     auto g = Rows("SELECT g.fltv FROM t_glob g JOIN forms f ON f.id = g.id AND f.is_winner "
                                   "WHERE f.form_key = ?1",
@@ -3376,7 +3368,7 @@ struct Engine::Impl {
                 }
                 for (const auto& e : Rows("SELECT level, reference, count FROM t_" + lt + "_lvlo WHERE form_id = ?1 ORDER BY idx", {k}))
                     if (!e[1].empty() && e[1] != "0")
-                        L.entries.push_back({_atoi64(e[0].c_str()), _atoi64(e[1].c_str()), std::max<int64_t>(1, _atoi64(e[2].c_str()))});
+                        L.entries.push_back({std::atoll(e[0].c_str()), std::atoll(e[1].c_str()), std::max<int64_t>(1, std::atoll(e[2].c_str()))});
             }
         }
         return lvCache.insert({key, L}).first->second;
@@ -3544,8 +3536,8 @@ struct Engine::Impl {
         }
         for (const auto& e : Rows(sql, {std::to_string(id)})) {
             if (e[0].empty() || e[0] == "0") continue;
-            const int64_t item = _atoi64(e[0].c_str());
-            const int64_t cnt = e[1].empty() ? 1 : _atoi64(e[1].c_str());
+            const int64_t item = std::atoll(e[0].c_str());
+            const int64_t cnt = e[1].empty() ? 1 : std::atoll(e[1].c_str());
             if (IsLeveledType(Item(item).type)) {
                 const auto ck = std::make_tuple(item, std::max<int64_t>(1, cnt), level);
                 const std::vector<Reach>& rel = LvRel(item, std::max<int64_t>(1, cnt), level, 0, 0);
@@ -3786,7 +3778,7 @@ struct Engine::Impl {
                 scopeText = std::string(from ? " added by " : " in ") + pluginName;
             }
             sql += " ORDER BY f.form_key";
-            for (const auto& r : Rows(sql, {})) subjects.push_back({_atoi64(r[0].c_str()), _atoi64(r[1].c_str()), r[2]});
+            for (const auto& r : Rows(sql, {})) subjects.push_back({std::atoll(r[0].c_str()), std::atoll(r[1].c_str()), r[2]});
             headSubject = Join(noun.labels, ", ");
             headSubject = (headSubject.empty() ? "" : headSubject + " ") + noun.type;
             for (const auto& t : tempTables) Exec("DELETE FROM " + t);
@@ -3853,7 +3845,7 @@ struct Engine::Impl {
                     a->table.rows.push_back({rec, itm, "~" + Num(ia.direct + expected), "", Pct(Total(ia)), "total of " + std::to_string(sources) + " sources"});
             }
         }
-        if (GetEnvironmentVariableW(L"SKQE_DBQ_DEBUG", nullptr, 0))
+        if (platform::GetEnv("SKQE_DBQ_DEBUG"))
             fprintf(stderr, "field question: %zu subjects, loop %lld ms, items %zu, lists cached %zu, rows %zu\n", subjects.size(), static_cast<long long>(NowMs() - dbgT0), itemCache.size(), lvMemo.size(), a->table.rows.size());
         const std::string levelText = level >= 0 ? " (chances at player level " + std::to_string(level) + ")" : " (every level; each line says from which level)";
         a->kind = Answer::Kind::Rows;
@@ -4013,7 +4005,7 @@ struct Engine::Impl {
         if (it != flagValuesCache.end()) return it->second;
         std::vector<std::pair<int64_t, std::string>> v;
         for (const auto& r : Rows("SELECT v.bit, v.label FROM ut_flag_kinds k JOIN ut_flag_values v ON v.fk_kind = k.id WHERE k.kind_name = ?1 ORDER BY v.bit", {kind}))
-            v.push_back({_atoi64(r[0].c_str()), r[1]});
+            v.push_back({std::atoll(r[0].c_str()), r[1]});
         return flagValuesCache[kind] = v;
     }
     const std::vector<std::pair<int64_t, std::string>>& EnumValues(const std::string& kind) {
@@ -4021,7 +4013,7 @@ struct Engine::Impl {
         if (it != enumValuesCache.end()) return it->second;
         std::vector<std::pair<int64_t, std::string>> v;
         for (const auto& r : Rows("SELECT v.position, v.label FROM ut_enum_kinds k JOIN ut_enum_values v ON v.fk_kind = k.id WHERE k.kind_name = ?1 ORDER BY v.position", {kind}))
-            v.push_back({_atoi64(r[0].c_str()), r[1]});
+            v.push_back({std::atoll(r[0].c_str()), r[1]});
         return enumValuesCache[kind] = v;
     }
     static std::string Squash2(const std::string& s) {
@@ -4034,12 +4026,12 @@ struct Engine::Impl {
     std::string ShowValue(const ColSpec& sp, const std::string& v) {
         if (v.empty()) return "";
         if (sp.kind == "formid") {
-            int64_t k = _atoi64(v.c_str());
+            int64_t k = std::atoll(v.c_str());
             return k ? Label(k) : "none";
         }
         if (!sp.bitName.empty()) return v == "1" ? "yes" : "no";
         if (!sp.flagKind.empty()) {
-            const int64_t bits = _atoi64(v.c_str());
+            const int64_t bits = std::atoll(v.c_str());
             std::vector<std::string> names;
             for (const auto& [bit, label] : FlagValues(sp.flagKind))
                 if ((bits >> bit) & 1) names.push_back(label);
@@ -4066,7 +4058,7 @@ struct Engine::Impl {
         const std::string tf = type.empty() ? "" : " AND type = '" + type + "'";
         const std::string tk = type.empty() ? "" : " AND form_key IN (SELECT form_key FROM forms WHERE type = '" + type + "')";
         auto run = [&](const std::string& sql, const std::string& arg) {
-            for (const auto& r : Rows(sql, {arg})) keys.push_back(_atoi64(r[0].c_str()));
+            for (const auto& r : Rows(sql, {arg})) keys.push_back(std::atoll(r[0].c_str()));
             return !keys.empty();
         };
         if (run("SELECT DISTINCT form_key FROM forms WHERE edid = ?1 COLLATE NOCASE" + tf + " LIMIT 50", p)) return keys;
@@ -4087,7 +4079,7 @@ struct Engine::Impl {
         return out;
     }
     static std::string StatsCaveat(const std::string& flags, const std::string& tflags, const std::string& tplt) {
-        const int64_t f = _atoi64(flags.c_str()), t = _atoi64(tflags.c_str());
+        const int64_t f = std::atoll(flags.c_str()), t = std::atoll(tflags.c_str());
         std::vector<std::string> v;
         if (f & 0x10) v.push_back("auto-calc stats");
         if ((t & 0x2) && !tplt.empty() && tplt != "0") v.push_back("stats from a template");
@@ -4104,7 +4096,7 @@ struct Engine::Impl {
     std::string RowNote(const ColSpec& sp, const std::vector<std::string>& cav) {
         if (cav.size() < 3) return "";
         if (IsDnamStat(sp)) return StatsCaveat(cav[0], cav[1], cav[2]);
-        if (sp.col == "acbs_level" && (_atoi64(cav[0].c_str()) & 0x80)) return "PC Level Mult: a multiplier (level / 1000 x player level)";
+        if (sp.col == "acbs_level" && (std::atoll(cav[0].c_str()) & 0x80)) return "PC Level Mult: a multiplier (level / 1000 x player level)";
         return "";
     }
 
@@ -4394,7 +4386,7 @@ struct Engine::Impl {
                     const std::string note = RowNote(sp, cav);
                     dnamStats = dnamStats || IsDnamStat(sp);
                     if (!note.empty()) ++caveats;
-                    collected.push_back({atof(r[1].c_str()), {Label(_atoi64(r[0].c_str())), fieldTitle(sp, static_cast<size_t>(std::max(0, sp.idx))), ShowValue(sp, r[1]), note}});
+                    collected.push_back({atof(r[1].c_str()), {Label(std::atoll(r[0].c_str())), fieldTitle(sp, static_cast<size_t>(std::max(0, sp.idx))), ShowValue(sp, r[1]), note}});
                 }
             }
             for (const auto& t : tempTables) Exec("DELETE FROM " + t);
@@ -4518,7 +4510,7 @@ struct Engine::Impl {
             std::vector<std::string> det;
             for (size_t i = 0; i < ft.extra.size() && i + 2 < r.size(); ++i)
                 if (!r[i + 2].empty()) det.push_back(ft.extra[i] + " " + r[i + 2]);
-            a->table.rows.push_back({Label(_atoi64(r[0].c_str())), Label(_atoi64(r[1].c_str())), Join(det, ", ")});
+            a->table.rows.push_back({Label(std::atoll(r[0].c_str())), Label(std::atoll(r[1].c_str())), Join(det, ", ")});
         }
         for (const auto& t : tempTables) Exec("DELETE FROM " + t);
         std::string who = Join(noun.labels, ", ");
@@ -4597,9 +4589,9 @@ struct Engine::Impl {
         const ItemInfo ii = Item(spell);
         auto e = Rows("SELECT efid FROM t_spel_efid WHERE form_id = ?1 ORDER BY idx LIMIT 1", {std::to_string(ii.id)});
         if (e.empty() || e[0][0].empty()) return "";
-        const int64_t mg = _atoi64(e[0][0].c_str());
+        const int64_t mg = std::atoll(e[0][0].c_str());
         auto m = Rows("SELECT data_magic_skill FROM t_mgef WHERE id = ?1", {std::to_string(Item(mg).id)});
-        return m.empty() || m[0][0].empty() ? "" : SkillNameOfAv(_atoi64(m[0][0].c_str()));
+        return m.empty() || m[0][0].empty() ? "" : SkillNameOfAv(std::atoll(m[0][0].c_str()));
     }
     void FinishRows(Answer* a, const std::string& q, int64_t offset, int64_t page, const std::string& headline) {
         a->kind = Answer::Kind::Rows;
@@ -4699,7 +4691,7 @@ struct Engine::Impl {
         if (perSkill && !spellTome) {
             std::map<int64_t, int64_t> perAv;
             for (const auto& r : rows)
-                if (_atoi64(r[1].c_str()) & 1) ++perAv[_atoi64(r[2].c_str())];
+                if (std::atoll(r[1].c_str()) & 1) ++perAv[std::atoll(r[2].c_str())];
             a->table.columns = {"skill", "books"};
             a->table.numeric = {false, true};
             for (const auto& [av, n] : perAv) a->table.rows.push_back({SkillNameOfAv(av).empty() ? "actor value " + std::to_string(av) : SkillNameOfAv(av), std::to_string(n)});
@@ -4710,7 +4702,7 @@ struct Engine::Impl {
         a->table.numeric = {false, false, false, false};
         int64_t nSkill = 0, nSpell = 0;
         for (const auto& r : rows) {
-            const int64_t key = _atoi64(r[0].c_str()), fl = _atoi64(r[1].c_str()), tv = _atoi64(r[2].c_str());
+            const int64_t key = std::atoll(r[0].c_str()), fl = std::atoll(r[1].c_str()), tv = std::atoll(r[2].c_str());
             if (fl & 1) {
                 ++nSkill;
                 a->table.rows.push_back({Label(key), SkillNameOfAv(tv).empty() ? "actor value " + std::to_string(tv) : SkillNameOfAv(tv), "skill", ""});
@@ -4788,8 +4780,8 @@ struct Engine::Impl {
             auto rows = Rows("SELECT f.form_key, json_extract(j.value, '$.skill'), json_extract(j.value, '$.boost') FROM forms f JOIN t_race r ON r.id = f.id, json_each(r.data_skill_boosts) j WHERE f.is_winner AND f.type = 'RACE' AND json_extract(j.value, '$.boost') <> 0" + cond +
                              " ORDER BY json_extract(j.value, '$.boost') DESC, f.form_key", {});
             for (const auto& r : rows) {
-                const int64_t bo = _atoi64(r[2].c_str());
-                a->table.rows.push_back({Label(_atoi64(r[0].c_str())), skillOf(_atoi64(r[1].c_str())), (bo > 0 ? "+" : "") + std::to_string(bo)});
+                const int64_t bo = std::atoll(r[2].c_str());
+                a->table.rows.push_back({Label(std::atoll(r[0].c_str())), skillOf(std::atoll(r[1].c_str())), (bo > 0 ? "+" : "") + std::to_string(bo)});
             }
             head = std::to_string(rows.size()) + " race skill bonuses" + (hasSkill ? " to " + skillOf(sIdx + 6) : "");
         }
@@ -4866,7 +4858,7 @@ struct Engine::Impl {
             spellTiers.push_back(st);
         };
         for (const auto& r : rows) {
-            const int64_t key = _atoi64(r[0].c_str());
+            const int64_t key = std::atoll(r[0].c_str());
             if (key != cur) {
                 flush();
                 cur = key;
@@ -4876,18 +4868,18 @@ struct Engine::Impl {
                 firstIdx = INT64_MAX;
                 st.spellType = r[2].empty() ? -1 : atoi(r[2].c_str());
                 if (!r[1].empty() && r[1] != "0") {
-                    const int64_t pk = _atoi64(r[1].c_str());
+                    const int64_t pk = std::atoll(r[1].c_str());
                     st.perkTier = perkTierOf(pk);
                     st.perk = perkEdid[pk];
                 }
             }
             if (r[3].empty() || r[7].empty()) continue;
-            const int64_t idx = _atoi64(r[3].c_str());
+            const int64_t idx = std::atoll(r[3].c_str());
             const double cost = atof(r[6].c_str()) * std::max(1.0, atof(r[4].c_str())) * std::max(1.0, atof(r[5].c_str()));
-            if (idx < firstIdx && !r[8].empty()) firstIdx = idx, st.school = _atoi64(r[8].c_str());
+            if (idx < firstIdx && !r[8].empty()) firstIdx = idx, st.school = std::atoll(r[8].c_str());
             if (cost > bestCost) {
                 bestCost = cost;
-                st.level = _atoi64(r[7].c_str());
+                st.level = std::atoll(r[7].c_str());
                 st.mgefTier = TierOfLevel(st.level);
             }
         }
@@ -5004,9 +4996,9 @@ struct Engine::Impl {
             a->table.numeric = {false, false, false, false};
             for (const auto& r : Rows("SELECT f.form_key, b.data_teaches FROM forms f JOIN t_book b ON b.id = f.id "
                                       "WHERE f.is_winner AND f.type = 'BOOK' AND (b.data_flags & 4) <> 0 ORDER BY f.form_key", {})) {
-                auto it = bySpell.find(_atoi64(r[1].c_str()));
+                auto it = bySpell.find(std::atoll(r[1].c_str()));
                 if (it == bySpell.end() || it->second->tier != tierWord || !schoolOk(*it->second)) continue;
-                a->table.rows.push_back({Label(_atoi64(r[0].c_str())), Label(it->second->key), TierName(tierWord), schoolName(*it->second)});
+                a->table.rows.push_back({Label(std::atoll(r[0].c_str())), Label(it->second->key), TierName(tierWord), schoolName(*it->second)});
             }
             head = std::to_string(a->table.rows.size()) + " spell tomes teach a " + TierName(tierWord) + " spell" + (hasSchool ? " of " + SkillNameOfAv(sIdx + 6) : "");
         } else if (tierWord >= 0) {
@@ -5044,7 +5036,7 @@ struct Engine::Impl {
         placesBuilt = true;
         for (const auto& r : Rows("SELECT f.form_key, coalesce(f.edid, ''), coalesce(l.pnam, 0) FROM forms f JOIN t_lctn l ON l.id = f.id "
                                   "WHERE f.is_winner AND f.type = 'LCTN'", {}))
-            placeMap[_atoi64(r[0].c_str())] = {r[1], _atoi64(r[2].c_str())};
+            placeMap[std::atoll(r[0].c_str())] = {r[1], std::atoll(r[2].c_str())};
     }
     bool IsUnder(int64_t loc, const std::set<int64_t>& roots) {
         for (int guard = 0; loc && guard < 40; ++guard) {
@@ -5100,7 +5092,7 @@ struct Engine::Impl {
         std::set<int64_t> seen;
         for (const auto& r : Rows("SELECT f.form_key, c.data_flags, c.xlcn FROM forms f JOIN t_cell c ON c.id = f.id "
                                   "WHERE f.is_winner AND f.type = 'CELL' AND c.xlcn IN (" + list + ") ORDER BY f.form_key", {})) {
-            cells.push_back({_atoi64(r[0].c_str()), (_atoi64(r[1].c_str()) & 1) != 0, _atoi64(r[2].c_str()), 0});
+            cells.push_back({std::atoll(r[0].c_str()), (std::atoll(r[1].c_str()) & 1) != 0, std::atoll(r[2].c_str()), 0});
             seen.insert(cells.back().key);
         }
         const size_t byXlcn = cells.size();
@@ -5113,12 +5105,12 @@ struct Engine::Impl {
                                       "JOIN forms b ON b.form_key = r.name AND b.is_winner AND b.type = 'DOOR' JOIN forms dd ON dd.form_key = r.xtel_door AND dd.is_winner "
                                       "WHERE f.parent_key = ?1 AND f.is_winner AND f.type = 'REFR' AND r.xtel_door IS NOT NULL", {std::to_string(from)})) {
                 if (d[0].empty()) continue;
-                const int64_t to = _atoi64(d[0].c_str());
+                const int64_t to = std::atoll(d[0].c_str());
                 if (seen.count(to)) continue;
                 auto cr = Rows("SELECT data_flags, xlcn FROM t_cell WHERE id = ?1", {std::to_string(Item(to).id)});
                 if (cr.empty()) continue;
-                const bool inter = (_atoi64(cr[0][0].c_str()) & 1) != 0;
-                const int64_t xl = cr[0][1].empty() ? 0 : _atoi64(cr[0][1].c_str());
+                const bool inter = (std::atoll(cr[0][0].c_str()) & 1) != 0;
+                const int64_t xl = cr[0][1].empty() ? 0 : std::atoll(cr[0][1].c_str());
                 if (!inter || xl) continue;  // only an interior with no location of its own is placed by a door
                 seen.insert(to);
                 cells.push_back({to, true, 0, from});
@@ -5171,7 +5163,7 @@ struct Engine::Impl {
         if (hasPlugins && std::regex_match(wn.form, m, formRe)) {
             auto pl = Rows("SELECT plugin_no, is_light FROM plugins WHERE name = ?1 COLLATE NOCASE", {m[1].str()});
             if (!pl.empty()) {
-                const int64_t no = _atoi64(pl[0][0].c_str());
+                const int64_t no = std::atoll(pl[0][0].c_str());
                 const int64_t id = std::stoll(m[2].str(), nullptr, 16) & (pl[0][1] == "1" ? 0xFFF : 0xFFFFFF);
                 const int64_t k = (no << 24) + id;
                 if (!Scalar("SELECT 1 FROM forms WHERE form_key = ?1 AND is_winner AND type = 'WRLD'", {std::to_string(k)}).empty()) key = k;
@@ -5226,11 +5218,11 @@ struct Engine::Impl {
         std::string sql = "SELECT f.form_key FROM forms f WHERE f.is_winner AND f.type = 'CELL' AND f.parent_key = ?1";
         if (occupied) sql += " AND EXISTS(SELECT 1 FROM forms r WHERE r.parent_key = f.form_key AND r.is_winner AND r.type IN ('REFR', 'NAVM'))";
         std::vector<int64_t> out;
-        for (const auto& r : Rows(sql + " ORDER BY f.form_key", {std::to_string(wrld)})) out.push_back(_atoi64(r[0].c_str()));
+        for (const auto& r : Rows(sql + " ORDER BY f.form_key", {std::to_string(wrld)})) out.push_back(std::atoll(r[0].c_str()));
         return out;
     }
     int64_t WorldCellCount(int64_t wrld) {
-        return _atoi64(Scalar("SELECT count(*) FROM forms f WHERE f.is_winner AND f.type = 'CELL' AND f.parent_key = ?1", {std::to_string(wrld)}).c_str());
+        return std::atoll(Scalar("SELECT count(*) FROM forms f WHERE f.is_winner AND f.type = 'CELL' AND f.parent_key = ?1", {std::to_string(wrld)}).c_str());
     }
     static std::string WorldThingsNote(size_t used, int64_t all) {
         return "Things in a worldspace are searched in its cells that hold at least one placed REFR or a NAVM: " + std::to_string(used) + " of its " + std::to_string(all) +
@@ -5280,7 +5272,7 @@ struct Engine::Impl {
                                       "LEFT JOIN t_refr r ON r.id = f.id AND f.type = 'REFR' LEFT JOIN t_achr x ON x.id = f.id AND f.type = 'ACHR' "
                                       "LEFT JOIN forms b ON b.form_key = coalesce(r.name, x.name) AND b.is_winner "
                                       "WHERE f.is_winner AND f.parent_key IN (" + cl + ") GROUP BY f.type, bt ORDER BY n DESC, f.type, bt", {})) {
-                total += _atoi64(r[2].c_str());
+                total += std::atoll(r[2].c_str());
                 const bool ref = r[0] == "REFR" || r[0] == "ACHR";
                 a->table.rows.push_back({r[0], ref ? r[1] : "", r[2], ref ? r[3] : ""});
             }
@@ -5291,13 +5283,13 @@ struct Engine::Impl {
             a->table.numeric = {false, false, false};
             for (const auto& r : Rows("SELECT x.name, f.form_key, f.parent_key FROM forms f JOIN t_achr x ON x.id = f.id WHERE f.is_winner AND f.type = 'ACHR' AND f.parent_key IN (" + cl +
                                       ") ORDER BY x.name, f.form_key", {}))
-                a->table.rows.push_back({r[0].empty() ? "" : Label(_atoi64(r[0].c_str())), ShortForm(_atoi64(r[1].c_str())), Label(_atoi64(r[2].c_str()))});
+                a->table.rows.push_back({r[0].empty() ? "" : Label(std::atoll(r[0].c_str())), ShortForm(std::atoll(r[1].c_str())), Label(std::atoll(r[2].c_str()))});
             FinishRows(a, question, offset, page, std::to_string(a->table.rows.size()) + " NPCs placed in " + where);
         } else if (type == "NAVM") {
             a->table.columns = {"navmesh", "cell"};
             a->table.numeric = {false, false};
             for (const auto& r : Rows("SELECT f.form_key, f.parent_key FROM forms f WHERE f.is_winner AND f.type = 'NAVM' AND f.parent_key IN (" + cl + ") ORDER BY f.parent_key, f.form_key", {}))
-                a->table.rows.push_back({ShortForm(_atoi64(r[0].c_str())), Label(_atoi64(r[1].c_str()))});
+                a->table.rows.push_back({ShortForm(std::atoll(r[0].c_str())), Label(std::atoll(r[1].c_str()))});
             FinishRows(a, question, offset, page, std::to_string(a->table.rows.size()) + " navmeshes in " + where);
         } else {
             const bool anyRef = type == "REFR";
@@ -5308,7 +5300,7 @@ struct Engine::Impl {
                               "WHERE f.is_winner AND f.type = 'REFR' AND f.parent_key IN (" + cl + ")";
             if (!anyRef) sql += " AND b.type = ?1";
             for (const auto& r : Rows(sql + " ORDER BY r.name, f.form_key", anyRef ? std::vector<std::string>{} : std::vector<std::string>{type})) {
-                std::vector<std::string> row = {r[0].empty() ? "" : Label(_atoi64(r[0].c_str())), ShortForm(_atoi64(r[1].c_str())), Label(_atoi64(r[2].c_str()))};
+                std::vector<std::string> row = {r[0].empty() ? "" : Label(std::atoll(r[0].c_str())), ShortForm(std::atoll(r[1].c_str())), Label(std::atoll(r[2].c_str()))};
                 if (anyRef) row.push_back(r[3]);
                 a->table.rows.push_back(row);
             }
@@ -5354,15 +5346,15 @@ struct Engine::Impl {
             for (int64_t k : keys) {
                 if (a->table.rows.size() >= 20) break;
                 auto r = Rows("SELECT xlcn FROM t_cell WHERE id = ?1", {std::to_string(Item(k).id)});
-                int64_t loc = r.empty() || r[0][0].empty() ? 0 : _atoi64(r[0][0].c_str());
+                int64_t loc = r.empty() || r[0][0].empty() ? 0 : std::atoll(r[0][0].c_str());
                 std::string via;
                 if (!loc) {  // a load door back to a cell that has one: the partner door's cell
                     for (const auto& d : Rows("SELECT sp.parent_key FROM forms d JOIN t_refr r ON r.id = d.id JOIN forms sp ON sp.form_key = r.xtel_door AND sp.is_winner "
                                               "WHERE d.parent_key = ?1 AND d.is_winner AND d.type = 'REFR' AND r.xtel_door IS NOT NULL LIMIT 20", {std::to_string(k)})) {
-                        const int64_t src = _atoi64(d[0].c_str());
+                        const int64_t src = std::atoll(d[0].c_str());
                         auto sr = Rows("SELECT xlcn FROM t_cell WHERE id = ?1", {std::to_string(Item(src).id)});
-                        if (!sr.empty() && !sr[0][0].empty() && _atoi64(sr[0][0].c_str())) {
-                            loc = _atoi64(sr[0][0].c_str());
+                        if (!sr.empty() && !sr[0][0].empty() && std::atoll(sr[0][0].c_str())) {
+                            loc = std::atoll(sr[0][0].c_str());
                             via = "load door from " + Label(src);
                             break;
                         }
@@ -5399,9 +5391,9 @@ struct Engine::Impl {
             for (const auto& r : Rows("SELECT f.form_key, c.xclc_x, c.xclc_y, coalesce(c.xlcn, 0), "
                                       "(SELECT count(*) FROM forms x WHERE x.parent_key = f.form_key AND x.is_winner AND x.type IN ('REFR', 'NAVM')) "
                                       "FROM forms f JOIN t_cell c ON c.id = f.id WHERE f.is_winner AND f.type = 'CELL' AND f.parent_key = ?1 ORDER BY f.form_key", {std::to_string(wh.key)})) {
-                const int64_t loc = _atoi64(r[3].c_str());
+                const int64_t loc = std::atoll(r[3].c_str());
                 if (r[4] == "0") ++empty;
-                a->table.rows.push_back({Label(_atoi64(r[0].c_str())), r[1].empty() ? "(no grid)" : r[1] + ", " + r[2], loc ? Label(loc) : "", r[4]});
+                a->table.rows.push_back({Label(std::atoll(r[0].c_str())), r[1].empty() ? "(no grid)" : r[1] + ", " + r[2], loc ? Label(loc) : "", r[4]});
             }
             FinishRows(a, question, offset, page, std::to_string(a->table.rows.size()) + " cells of " + WorldLabel(wh) + ": every cell of the worldspace; " + std::to_string(empty) + " of them hold no placed REFR or NAVM");
             a->interpreted = WorldInterp(wh, "cells of");
@@ -5417,7 +5409,7 @@ struct Engine::Impl {
         const std::string name = world ? wh.core : Join(nm, " ");
         if (name.find(".es") != std::string::npos) return false;
         std::vector<int64_t> places = FindPlaces(name);
-        if (GetEnvironmentVariableW(L"SKQE_DBQ_DEBUG", nullptr, 0)) fprintf(stderr, "place %s: %zu candidates, %zu locations known\n", name.c_str(), places.size(), placeMap.size());
+        if (platform::GetEnv("SKQE_DBQ_DEBUG")) fprintf(stderr, "place %s: %zu candidates, %zu locations known\n", name.c_str(), places.size(), placeMap.size());
         if (places.empty()) return false;
         if (places.size() > 1) {
             int pick = forcedPick;
@@ -5481,14 +5473,14 @@ struct Engine::Impl {
         astpBuilt = true;
         for (const auto& r : Rows("SELECT f.form_key, coalesce(a.edid, ''), coalesce(a.mprt, ''), coalesce(a.fprt, ''), coalesce(a.mcht, ''), coalesce(a.fcht, ''), coalesce(a.data_flags, 0) "
                                   "FROM forms f JOIN t_astp a ON a.id = f.id WHERE f.is_winner AND f.type = 'ASTP'", {}))
-            astpMap[_atoi64(r[0].c_str())] = {r[1], r[2], r[3], r[4], r[5], (_atoi64(r[6].c_str()) & 1) != 0};
+            astpMap[std::atoll(r[0].c_str())] = {r[1], r[2], r[3], r[4], r[5], (std::atoll(r[6].c_str()) & 1) != 0};
     }
     std::map<int64_t, int> femaleCache;
     bool IsFemale(int64_t npc) {
         auto it = femaleCache.find(npc);
         if (it != femaleCache.end()) return it->second != 0;
         auto r = Rows("SELECT acbs_flags FROM \"" + npcTable + "\" WHERE id = ?1", {std::to_string(Item(npc).id)});
-        const bool f = !r.empty() && (_atoi64(r[0][0].c_str()) & 1);
+        const bool f = !r.empty() && (std::atoll(r[0][0].c_str()) & 1);
         femaleCache[npc] = f ? 1 : 0;
         return f;
     }
@@ -5578,7 +5570,7 @@ struct Engine::Impl {
         std::string sql = "SELECT r.data_parent, r.data_child, coalesce(r.data_association_type, 0), coalesce(r.data_rank, -1), coalesce(r.data_secret, 0) FROM forms f JOIN t_rela r ON r.id = f.id "
                           "WHERE f.is_winner AND f.type = 'RELA'";
         if (rel.kind == "secret") sql += " AND r.data_secret = 1";
-        for (const auto& r : Rows(sql, {})) rows.push_back({_atoi64(r[0].c_str()), _atoi64(r[1].c_str()), _atoi64(r[2].c_str()), atoi(r[3].c_str()), r[4] == "1"});
+        for (const auto& r : Rows(sql, {})) rows.push_back({std::atoll(r[0].c_str()), std::atoll(r[1].c_str()), std::atoll(r[2].c_str()), atoi(r[3].c_str()), r[4] == "1"});
         a->table = Table{};
         a->table.columns = {"owner", "other", "other is the owner's", "owner is the other's", "rank", "secret"};
         a->table.numeric = {false, false, false, false, false, false};
@@ -5750,24 +5742,24 @@ struct Engine::Impl {
             for (int64_t c : placeCellSet) cl += (cl.empty() ? "" : ",") + std::to_string(c);
             if (!cl.empty())
                 for (const auto& r : Rows("SELECT DISTINCT r.name FROM forms f JOIN t_achr r ON r.id = f.id WHERE f.is_winner AND f.type = 'ACHR' AND f.parent_key IN (" + cl + ")", {}))
-                    placed.insert(_atoi64(r[0].c_str()));
+                    placed.insert(std::atoll(r[0].c_str()));
         }
         a->table = Table{};
         a->table.columns = {"npc", "sex", "template"};
         a->table.numeric = {false, false, false};
         int64_t withTpl = 0, lvlnTpl = 0;
         for (const auto& r : Rows(sql, {})) {
-            const int64_t k = _atoi64(r[0].c_str());
+            const int64_t k = std::atoll(r[0].c_str());
             if (!placeName.empty() && !placed.count(k)) continue;
             std::string tpl;
             if (!r[1].empty() && r[1] != "0") {
-                const int64_t t = _atoi64(r[1].c_str());
+                const int64_t t = std::atoll(r[1].c_str());
                 ++withTpl;
                 const bool lv = Item(t).type == "LVLN";
                 if (lv) ++lvlnTpl;
                 tpl = (lv ? "leveled NPC " : "template ") + ShortForm(t);
             }
-            a->table.rows.push_back({Label(k), (_atoi64(r[2].c_str()) & 1) ? "female" : "male", tpl});
+            a->table.rows.push_back({Label(k), (std::atoll(r[2].c_str()) & 1) ? "female" : "male", tpl});
         }
         std::string head = std::to_string(a->table.rows.size()) + (sex.empty() ? "" : (atoi(sex.c_str()) ? " female" : " male")) + " " + label + scopeText +
                            (placeName.empty() ? "" : " placed in " + placeLabel);
@@ -5803,15 +5795,15 @@ struct Engine::Impl {
                                   "JOIN t_cell c ON c.id = cf.id "
                                   "WHERE f.parent_key IN (" + cl + ") AND f.is_winner AND f.type = 'REFR' ORDER BY f.parent_key, f.form_key", {})) {
             Bed b;
-            b.ref = _atoi64(r[0].c_str());
-            b.cell = _atoi64(r[1].c_str());
-            b.base = _atoi64(r[2].c_str());
+            b.ref = std::atoll(r[0].c_str());
+            b.cell = std::atoll(r[1].c_str());
+            b.base = std::atoll(r[2].c_str());
             b.baseEdid = r[3];
-            const int64_t ro = _atoi64(r[4].c_str()), co = _atoi64(r[6].c_str());
+            const int64_t ro = std::atoll(r[4].c_str()), co = std::atoll(r[6].c_str());
             b.owner = ro ? ro : co;
             const std::string& rk = ro ? r[5] : r[7];
             b.hasRank = !rk.empty();
-            b.rank = rk.empty() ? 0 : _atoi64(rk.c_str());
+            b.rank = rk.empty() ? 0 : std::atoll(rk.c_str());
             out.push_back(b);
         }
         return out;
@@ -5825,7 +5817,7 @@ struct Engine::Impl {
         std::string sql = "SELECT DISTINCT f.form_key FROM forms f JOIN t_npc__snam s ON s.form_id = f.id "
                           "WHERE f.is_winner AND f.type = 'NPC_' AND s.faction = ?1";
         if (hasRank) sql += " AND s.rank >= " + std::to_string(minRank);
-        for (const auto& r : Rows(sql + " ORDER BY f.form_key", {std::to_string(faction)})) v.push_back(_atoi64(r[0].c_str()));
+        for (const auto& r : Rows(sql + " ORDER BY f.form_key", {std::to_string(faction)})) v.push_back(std::atoll(r[0].c_str()));
         return factionMemberCache[key] = v;
     }
     // rows for beds: one per bed and person; a faction owner lists the faction, then every member
@@ -5867,7 +5859,7 @@ struct Engine::Impl {
         std::string cl;
         for (int64_t c : cells) cl += (cl.empty() ? "" : ",") + std::to_string(c);
         for (const auto& r : Rows("SELECT DISTINCT r.name FROM forms f JOIN t_achr r ON r.id = f.id WHERE f.is_winner AND f.type = 'ACHR' AND f.parent_key IN (" + cl + ")", {}))
-            if (!r[0].empty()) out.insert(_atoi64(r[0].c_str()));
+            if (!r[0].empty()) out.insert(std::atoll(r[0].c_str()));
         return out;
     }
     bool LivesQuestion(const std::string& question, int64_t offset, int64_t page, Answer* a) {
@@ -5903,7 +5895,7 @@ struct Engine::Impl {
             // her beds: owned by her, or by a faction she belongs to (rank high enough); beds of a cell she owns
             std::vector<std::pair<int64_t, int64_t>> factions;  // faction, rank
             for (const auto& f : Rows("SELECT faction, rank FROM t_npc__snam WHERE form_id = ?1", {std::to_string(Item(npc).id)}))
-                factions.push_back({_atoi64(f[0].c_str()), f[1].empty() ? 0 : _atoi64(f[1].c_str())});
+                factions.push_back({std::atoll(f[0].c_str()), f[1].empty() ? 0 : std::atoll(f[1].c_str())});
             std::string owners = std::to_string(npc);
             for (const auto& [f, rk] : factions) owners += "," + std::to_string(f);
             std::set<int64_t> cells;
@@ -5911,18 +5903,18 @@ struct Engine::Impl {
                                       "JOIN forms b ON b.form_key = r.name AND b.is_winner AND b.type = 'FURN' "
                                       "JOIN t_furn u ON u.id = b.id AND (u.mnam_active_markers & 2147483648) <> 0 "
                                       "WHERE f.is_winner AND f.type = 'REFR' AND r.xown IN (" + owners + ")", {})) {
-                const int64_t own = _atoi64(c[1].c_str());
+                const int64_t own = std::atoll(c[1].c_str());
                 bool mine = own == npc;
                 for (const auto& [f, rk] : factions)
-                    if (own == f && (c[2].empty() || rk >= _atoi64(c[2].c_str()))) mine = true;
-                if (mine) cells.insert(_atoi64(c[0].c_str()));
+                    if (own == f && (c[2].empty() || rk >= std::atoll(c[2].c_str()))) mine = true;
+                if (mine) cells.insert(std::atoll(c[0].c_str()));
             }
             for (const auto& c : Rows("SELECT f.form_key FROM forms f JOIN t_cell c ON c.id = f.id WHERE f.is_winner AND f.type = 'CELL' AND c.xown IN (" + owners + ")", {}))
-                cells.insert(_atoi64(c[0].c_str()));
+                cells.insert(std::atoll(c[0].c_str()));
             // a faction's beds are many (every inn of the innkeepers): keep the cells where this NPC is placed, when there are any
             std::set<int64_t> placedCells;
             for (const auto& c : Rows("SELECT DISTINCT f.parent_key FROM forms f JOIN t_achr r ON r.id = f.id WHERE f.is_winner AND f.type = 'ACHR' AND r.name = ?1", {std::to_string(npc)}))
-                if (!c[0].empty()) placedCells.insert(_atoi64(c[0].c_str()));
+                if (!c[0].empty()) placedCells.insert(std::atoll(c[0].c_str()));
             std::set<int64_t> both;
             for (int64_t c : cells)
                 if (placedCells.count(c)) both.insert(c);
@@ -6041,7 +6033,7 @@ struct Engine::Impl {
         int64_t nForms = 0, nNested = 0, idx = 0;
         for (const auto& r : Rows("SELECT lnam FROM t_flst_lnam WHERE form_id = ?1 ORDER BY idx", {std::to_string(Item(list).id)})) {
             if (r[0].empty() || r[0] == "0") continue;
-            const int64_t e = _atoi64(r[0].c_str());
+            const int64_t e = std::atoll(r[0].c_str());
             const std::string t = Item(e).type;
             if (t == "FLST") ++nNested;
             else ++nForms;
@@ -6079,9 +6071,9 @@ struct Engine::Impl {
         if (nm.empty()) return false;
         const std::string name = Join(nm, " ");
         std::vector<int64_t> keys;
-        for (const auto& r : Rows("SELECT DISTINCT form_key FROM forms WHERE is_winner AND type IN ('LVLI', 'LVLN', 'LVSP') AND edid = ?1 COLLATE NOCASE", {name})) keys.push_back(_atoi64(r[0].c_str()));
+        for (const auto& r : Rows("SELECT DISTINCT form_key FROM forms WHERE is_winner AND type IN ('LVLI', 'LVLN', 'LVSP') AND edid = ?1 COLLATE NOCASE", {name})) keys.push_back(std::atoll(r[0].c_str()));
         if (keys.empty())
-            for (const auto& r : Rows("SELECT DISTINCT form_key FROM forms WHERE is_winner AND type IN ('LVLI', 'LVLN', 'LVSP') AND edid LIKE '%' || ?1 || '%' ORDER BY edid LIMIT 50", {name})) keys.push_back(_atoi64(r[0].c_str()));
+            for (const auto& r : Rows("SELECT DISTINCT form_key FROM forms WHERE is_winner AND type IN ('LVLI', 'LVLN', 'LVSP') AND edid LIKE '%' || ?1 || '%' ORDER BY edid LIMIT 50", {name})) keys.push_back(std::atoll(r[0].c_str()));
         if (keys.empty()) return false;
         if (!PickOne(&keys, question, name, a)) return true;
         const int64_t list = keys[0];
@@ -6518,21 +6510,20 @@ std::vector<std::string> Engine::SelfTest(int* failures, int* run) {
 // ================================================================== state & log
 
 std::string LocalTimeText(const std::string& isoUtc) {
-    SYSTEMTIME utc{}, local{};
     unsigned y, mo, d, h, mi, s = 0;
-    if (sscanf_s(isoUtc.c_str(), "%4u-%2u-%2uT%2u:%2u:%2u", &y, &mo, &d, &h, &mi, &s) < 5) return isoUtc;
-    utc.wYear = static_cast<WORD>(y);
-    utc.wMonth = static_cast<WORD>(mo);
-    utc.wDay = static_cast<WORD>(d);
-    utc.wHour = static_cast<WORD>(h);
-    utc.wMinute = static_cast<WORD>(mi);
-    utc.wSecond = static_cast<WORD>(s);
-    FILETIME fu, fl;
-    if (!SystemTimeToFileTime(&utc, &fu) || !SystemTimeToTzSpecificLocalTime(nullptr, &utc, &local) ||
-        !SystemTimeToFileTime(&local, &fl))
-        return isoUtc;
-    auto ticks = [](const FILETIME& f) { return (static_cast<long long>(f.dwHighDateTime) << 32) | f.dwLowDateTime; };
-    const long long minutes = (ticks(fl) - ticks(fu)) / 600000000LL;  // the offset that applied then (summer time included)
+    if (sscanf(isoUtc.c_str(), "%4u-%2u-%2uT%2u:%2u:%2u", &y, &mo, &d, &h, &mi, &s) < 5) return isoUtc;
+    std::tm utc{};
+    utc.tm_year = static_cast<int>(y) - 1900;
+    utc.tm_mon = static_cast<int>(mo) - 1;
+    utc.tm_mday = static_cast<int>(d);
+    utc.tm_hour = static_cast<int>(h);
+    utc.tm_min = static_cast<int>(mi);
+    utc.tm_sec = static_cast<int>(s);
+    const time_t t = platform::TimeFromUtc(&utc);
+    std::tm local{};
+    if (t == static_cast<time_t>(-1) || !platform::LocalTime(t, &local)) return isoUtc;
+    std::tm asUtc = local;  // the local wall time read as UTC: its difference is the offset that applied then
+    const long long minutes = (static_cast<long long>(platform::TimeFromUtc(&asUtc)) - static_cast<long long>(t)) / 60;
     char zone[24] = "UTC";
     if (minutes != 0) {
         const long long a = minutes < 0 ? -minutes : minutes;
@@ -6540,27 +6531,30 @@ std::string LocalTimeText(const std::string& isoUtc) {
         else snprintf(zone, sizeof(zone), "UTC%c%lld", minutes < 0 ? '-' : '+', a / 60);
     }
     char buf[64];
-    snprintf(buf, sizeof(buf), "%04u-%02u-%02u %02u:%02u %s", local.wYear, local.wMonth, local.wDay, local.wHour, local.wMinute,
-             zone);
+    snprintf(buf, sizeof(buf), "%04d-%02d-%02d %02d:%02d %s", local.tm_year + 1900, local.tm_mon + 1, local.tm_mday, local.tm_hour,
+             local.tm_min, zone);
     return buf;
 }
 
 std::wstring StateDir() {
     // SKQE_DBQ_STATE: another folder, so tests don't write into the real history
-    wchar_t env[MAX_PATH];
-    DWORD n = GetEnvironmentVariableW(L"SKQE_DBQ_STATE", env, MAX_PATH);
-    if (n > 0 && n < MAX_PATH) {
-        CreateDirectoryW(env, nullptr);
+    std::wstring env;
+    if (platform::GetEnv("SKQE_DBQ_STATE", &env) && !env.empty()) {
+        platform::MakeDir(env);
         return env;
     }
-    wchar_t* p = nullptr;
-    std::wstring dir;
-    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &p))) dir = p;
-    CoTaskMemFree(p);
-    dir += L"\\skqe";
-    CreateDirectoryW(dir.c_str(), nullptr);
-    dir += L"\\dbq";
-    CreateDirectoryW(dir.c_str(), nullptr);
+    // %LOCALAPPDATA%\\skqe\\dbq; on Linux $XDG_DATA_HOME/skqe/dbq (~/.local/share/skqe/dbq)
+    std::wstring dir = platform::LocalAppDataDir();
+#ifndef _WIN32
+    std::error_code ec;
+    std::filesystem::create_directories(platform::ResolveCase(dir), ec);
+#endif
+    dir += platform::kSep;
+    dir += L"skqe";
+    platform::MakeDir(dir);
+    dir += platform::kSep;
+    dir += L"dbq";
+    platform::MakeDir(dir);
     return dir;
 }
 
@@ -6568,13 +6562,13 @@ namespace {
 std::string IsoNow() {
     std::time_t t = std::time(nullptr);
     std::tm tm{};
-    localtime_s(&tm, &t);
+    platform::LocalTime(t, &tm);
     char b[32];
     std::strftime(b, sizeof b, "%Y-%m-%dT%H:%M:%S", &tm);
     return b;
 }
 void AppendLine(const std::wstring& file, const std::string& line) {
-    std::ofstream f(file, std::ios::binary | std::ios::app);
+    std::ofstream f(skqe::platform::ResolveCase(file), std::ios::binary | std::ios::app);
     f << line << "\n";
 }
 Value SlotsToValue(const std::vector<SlotValue>& slots) {
@@ -6678,7 +6672,7 @@ void LogFeedback(const std::string& kind, const std::string& text) {
 }
 
 bool LoadState(CliState* s) {
-    std::ifstream f(StateDir() + L"\\state.json", std::ios::binary);
+    std::ifstream f(skqe::platform::ResolveCase(StateDir() + L"\\state.json"), std::ios::binary);
     if (!f) return false;
     std::stringstream ss;
     ss << f.rdbuf();
@@ -6723,7 +6717,7 @@ bool SaveState(const CliState& s) {
     if (s.buildPid) m.Set("build_pid", Value::Int(s.buildPid));
     std::string text;
     WriteJson(m, &text);
-    std::ofstream f(StateDir() + L"\\state.json", std::ios::binary | std::ios::trunc);
+    std::ofstream f(skqe::platform::ResolveCase(StateDir() + L"\\state.json"), std::ios::binary | std::ios::trunc);
     f << text;
     return static_cast<bool>(f);
 }
