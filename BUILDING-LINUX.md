@@ -36,9 +36,21 @@ the Recycle Bin's size limits) print `skipped: <test>: <reason>` and do not coun
 | `SKQE_EDIT` | `OFF` | skqeedit and its tests: not ported yet. |
 | `SKQE_MIMALLOC` | `AUTO` | As on Windows. |
 | `SKQE_FUZZ` | — | MSVC only (refused elsewhere). |
+| `SKQE_STATIC_LIBSTDCXX` | `OFF` | Links libstdc++ and libgcc in (release builds): the binary then needs only glibc. |
+| `SKQE_EMBED_DATA` | `OFF` | As on Windows: the data files built in (release builds). |
 
 The compiler flags are `-Wall -Wextra`; MSVC's (`/utf-8 /W4 /permissive- /EHsc`) apply only
 under MSVC, and the Windows system libraries (bcrypt, shell32, ole32, advapi32) only on Windows.
+
+## Which systems the binary runs on
+
+A build on Ubuntu 24.04 (GCC 13, glibc 2.39) needs **glibc 2.38 or newer**: glibc 2.38 redirects `strtol`,
+`sscanf` and friends to their C23 versions (`__isoc23_*`). With `SKQE_STATIC_LIBSTDCXX=ON` that is all it needs;
+without it, also libstdc++ with `GLIBCXX_3.4.30` (GCC 12 or newer). So it runs on Ubuntu 24.04+, current Arch and
+SteamOS (stable ships glibc 2.39), but not on Ubuntu 22.04 (glibc 2.35); for that, build on 22.04.
+
+Tested: the Ubuntu 24.04 build (both ways) passes skqe_tests on Arch (glibc 2.44), and skqe builds from source
+there with GCC 16 and CMake 4.5.
 
 ## What is different on Linux
 
