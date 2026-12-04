@@ -730,7 +730,7 @@ void TestCheckCountMismatch() {
         CHECK(n == 1 && !fixed.empty() && NumOf(fixed, 0x01000800, "COCT", 0) == 1 && NumOf(fixed, 0x01000800, "COCT", 1) == 1);
         CHECK(CountFindings(CheckOf(fixed)).empty());
     }
-    {  // a one-byte LLCT with more than 255 entries: a warning (the game repairs the count; C-LVLI-004 says the list is too long), not fixable
+    {  // a one-byte LLCT with more than 255 entries: a warning (the game repairs the count; R-SHARED-002 says the list is too long), not fixable
         std::vector<Bytes> parts = {Sub("EDID", Str("L")), Sub("LVLD", Bytes{0}), Sub("LVLF", Bytes{1}), Sub("LLCT", Bytes{0})};
         for (uint32_t i = 0; i < 256; ++i) parts.push_back(LvloEntry(0x00012345 + i));
         Bytes big = OneRecord("LVLI", JoinAll(parts));

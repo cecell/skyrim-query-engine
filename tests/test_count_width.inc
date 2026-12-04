@@ -10,7 +10,10 @@ Bytes Entry(uint32_t id) { return Sub("LVLO", Join({Bytes{1, 0, 0, 0}, U32Bytes(
 // A leveled list of `n` entries whose LLCT says `llct`.
 Bytes LeveledBody(size_t n, uint8_t llct) {
     Bytes b = Join({Sub("EDID", Str("List")), Sub("LVLD", Bytes{0}), Sub("LVLF", Bytes{1}), Sub("LLCT", Bytes{llct})});
-    for (uint32_t i = 0; i < n; ++i) b = Join({b, Entry(0x00012000 + i)});
+    for (uint32_t i = 0; i < n; ++i) {
+        const Bytes e = Entry(0x00012000 + i);
+        b.insert(b.end(), e.begin(), e.end());
+    }
     return b;
 }
 
@@ -119,7 +122,10 @@ void TestInputOverLong() {
 // A 2-byte count: MGEF's counter_effect_count (a signed 16-bit number: 32,767 at most, 65,535 for no reading of it).
 Bytes MgefBody(size_t escs, uint16_t count) {
     Bytes b = Join({Sub("EDID", Str("Effect")), Sub("DATA", MgefData(count))});
-    for (size_t i = 0; i < escs; ++i) b = Join({b, Sub("ESCE", U32Bytes(0x00012000 + static_cast<uint32_t>(i)))});
+    for (size_t i = 0; i < escs; ++i) {
+        const Bytes e = Sub("ESCE", U32Bytes(0x00012000 + static_cast<uint32_t>(i)));
+        b.insert(b.end(), e.begin(), e.end());
+    }
     return Join({b, Sub("SNDD", Bytes{}), Sub("DNAM", Str(""))});
 }
 
@@ -265,6 +271,222 @@ void TestRuleShipped() {
     CHECK(r && r->status == "code" && r->severity == "error");
 }
 
+// ---- review 1 ------------------------------------------------------------------------------------------------------------
+
+// A second LLCT / IDLC does not turn the limit off: the list is judged as a whole, and a second count is refused even forced.
+void TestSecondCount() {
+    // LLCT
+    Bytes in = OneRecord("LVLI", LeveledBody(255, 255));
+    {
+        Fixture f(in);
+        CHECK(Refused(f, in, R"({"op":"add-sub","form":"Test.esp:000800","sig":"LLCT","raw":"00","force":true,"after":"LVLO","occurrence":100})", {"Test.esp:000800", "LLCT"}));
+        Fixture g(in);
+        CHECK(Refused(g, in, R"({"op":"add-sub","form":"Test.esp:000800","sig":"LLCT","raw":"00","after":"LVLO","occurrence":100})", {"LLCT"}));
+    }
+    {  // an input with two (100 + 155 entries): reported, and the whole list is judged: the 256th is refused unforced
+        Bytes body = Join({Sub("EDID", Str("List")), Sub("LVLD", Bytes{0}), Sub("LVLF", Bytes{1}), Sub("LLCT", Bytes{100})});
+        for (uint32_t i = 0; i < 100; ++i) body = Join({body, Entry(0x00012000 + i)});
+        body = Join({body, Sub("LLCT", Bytes{155})});
+        for (uint32_t i = 0; i < 155; ++i) body = Join({body, Entry(0x00013000 + i)});
+        Bytes two = OneRecord("LVLI", body);
+        CHECK(Findings(two) == 1);
+        Fixture f(two);
+        CHECK(Refused(f, two, kAddLvlo, {"Test.esp:000800", "LVLO", "256"}));
+        Fixture g(two);
+        CHECK(Refused(g, two, kAddLvloForce, {"LVLO", "256"}));
+        // and a third count is refused
+        Fixture h(two);
+        CHECK(Refused(h, two, R"({"op":"add-sub","form":"Test.esp:000800","sig":"LLCT","raw":"00","force":true})", {"LLCT"}));
+    }
+    // IDLC: IDLM and PACK
+    Bytes ids;
+    for (uint32_t i = 0; i < 255; ++i) U32(&ids, 0x00012000 + i);
+    const Bytes idles = Join({Sub("EDID", Str("X")), Sub("IDLF", Bytes{0}), Sub("IDLC", Bytes{255}), Sub("IDLT", Bytes(4, 0)), Sub("IDLA", ids)});
+    for (const char* type : {"IDLM", "PACK"}) {
+        Bytes rec = OneRecord(type, idles);
+        Fixture f(rec);
+        CHECK(Refused(f, rec, R"({"op":"add-sub","form":"Test.esp:000800","sig":"IDLC","raw":"00","force":true})", {"IDLC"}));
+        Fixture g(rec);
+        CHECK(Refused(g, rec, R"({"op":"add-item","form":"Test.esp:000800","sig":"IDLA","item":"Skyrim.esm:013000"})", {type, "IDLA", "IDLC", "256"}));
+        Fixture h(rec);
+        CHECK(Refused(h, rec, R"({"op":"add-item","form":"Test.esp:000800","sig":"IDLA","item":"Skyrim.esm:013000","force":true})", {"IDLA", "IDLC"}));
+    }
+    {  // an input with two IDLC / two IDLA (100 + 155): the whole list is 255, one more is refused
+        Bytes a, b;
+        for (uint32_t i = 0; i < 100; ++i) U32(&a, 0x00012000 + i);
+        for (uint32_t i = 0; i < 155; ++i) U32(&b, 0x00013000 + i);
+        Bytes two = OneRecord("IDLM", Join({Sub("EDID", Str("X")), Sub("IDLF", Bytes{0}), Sub("IDLC", Bytes{100}), Sub("IDLT", Bytes(4, 0)), Sub("IDLA", a),
+                                            Sub("IDLC", Bytes{155}), Sub("IDLA", b)}));
+        CHECK(Findings(two) == 1);
+        Fixture f(two);
+        CHECK(Refused(f, two, R"({"op":"add-item","form":"Test.esp:000800","sig":"IDLA","item":"Skyrim.esm:013000","occurrence":0})", {"IDLA", "256"}));
+    }
+}
+
+// LVSP; per-run counts of 4 bytes still follow their runs; copies.
+void TestMoreKinds() {
+    Bytes lvsp = OneRecord("LVSP", LeveledBody(255, 255));
+    Fixture f(lvsp);
+    CHECK(Refused(f, lvsp, kAddLvlo, {"LVSP", "LLCT", "256"}));
+    Fixture g(lvsp);
+    CHECK(Refused(g, lvsp, kAddLvloForce, {"LVSP", "LLCT"}));
+    {  // a quest's per-alias COCT (4 bytes): each follows its own run, no limit applies
+        auto alias = [](const char* name, uint32_t item) {
+            return Join({Sub("ALST", U32Bytes(0)), Sub("ALID", Str(name)), Sub("COCT", U32Bytes(1)), Sub("CNTO", Join({U32Bytes(item), U32Bytes(1)})), Sub("ALED", Bytes{})});
+        };
+        Fixture q(OneRecord("QUST", Join({Sub("EDID", Str("Q")), alias("A", 0x00012345), alias("B", 0x00012346)})));
+        OpResult r = q.ed->Apply(Op(R"({"op":"add-sub","form":"Test.esp:000800","sig":"CNTO","raw":"4723010002000000","after":"CNTO","occurrence":1})"));
+        CHECK(r.ok && NumOf(q.Out(), 0x01000800, "COCT", 0) == 1 && NumOf(q.Out(), 0x01000800, "COCT", 1) == 2);
+    }
+}
+
+void TestCopiedLists() {
+    const auto temp = TestTemp() / L"skqeedit_cw_copy";
+    std::filesystem::create_directories(temp);
+    auto put = [&](const wchar_t* name, const Bytes& b) {
+        std::ofstream o(temp / name, std::ios::binary);
+        o.write(reinterpret_cast<const char*>(b.data()), static_cast<std::streamsize>(b.size()));
+    };
+    auto pathOf = [&](const wchar_t* name) {
+        std::string t;
+        for (char c : (temp / name).u8string()) t += c == '\\' ? '/' : c;
+        return t;
+    };
+    // copy-as-new from a plugin that is no master: the copy carries the finding, and cannot grow
+    {
+        put(L"Src.esp", OneRecord("LVLI", LeveledBody(300, 0)));
+        Fixture f(OneRecord("KYWD", Sub("EDID", Str("K"))), "Target.esp");
+        OpResult r = f.ed->Apply(Op(("{\"op\":\"copy-as-new\",\"from\":\"" + pathOf(L"Src.esp") + "\",\"form\":\"Src.esp:000800\"}").c_str()));
+        if (!r.ok) printf("  copy-as-new: %s %s\n", r.code.c_str(), r.message.c_str());
+        CHECK(r.ok && HasWarning(r, "R-SHARED-002"));
+        const std::string add = "{\"op\":\"add-sub\",\"form\":\"" + r.newForm + "\",\"sig\":\"LVLO\",\"raw\":\"010000000030010001000000\"}";
+        OpResult a = f.ed->Apply(Op(add.c_str()));
+        CHECK(!a.ok && a.code == "count_overflow");
+        const std::string addf = "{\"op\":\"add-sub\",\"form\":\"" + r.newForm + "\",\"sig\":\"LVLO\",\"raw\":\"010000000030010001000000\",\"force\":true}";
+        a = f.ed->Apply(Op(addf.c_str()));
+        CHECK(!a.ok && a.code == "count_overflow");
+    }
+    // copy-as-override of a master's over-long list: carried, and the override cannot grow past what the master holds
+    {
+        Bytes src = Join({Rec("TES4", 1, 0, Join({Sub("HEDR", Hedr(0.94f, 7, 0x3000))})), Group(Label("LVLI"), 0, Rec("LVLI", 0, 0x00002002, LeveledBody(256, 0)))});
+        put(L"Skyrim.esm", src);
+        WriteStub(temp / L"Update.esm", 1, {"Skyrim.esm"});
+        Bytes targetTes4 = Join({Sub("HEDR", Hedr(1.71f, 0, 0x800)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0))});
+        Fixture f(Rec("TES4", 0, 0, targetTes4));
+        OpResult r = f.ed->Apply(Op(("{\"op\":\"copy-as-override\",\"from\":\"" + pathOf(L"Skyrim.esm") + "\",\"form\":\"Skyrim.esm:002002\"}").c_str()));
+        if (!r.ok) printf("  copy-as-override: %s %s\n", r.code.c_str(), r.message.c_str());
+        CHECK(r.ok);
+        OpResult a = f.ed->Apply(Op(R"({"op":"add-sub","form":"Skyrim.esm:002002","sig":"LVLO","raw":"010000000030010001000000"})"));
+        if (a.ok || a.code != "count_overflow") printf("  add to the override: ok=%d %s %s\n", a.ok ? 1 : 0, a.code.c_str(), a.message.c_str());
+        CHECK(!a.ok && a.code == "count_overflow");
+    }
+    std::error_code ec;
+    std::filesystem::remove_all(temp, ec);
+}
+
+// DEST.count (DSTD) and XRMR (XLRM): the narrow counts of class C.
+void TestDerivedWidths() {
+    const Bytes dstd(20, 0);
+    auto acti = [&](size_t stages, uint8_t count) {
+        Bytes b = Join({Sub("EDID", Str("A")), Sub("DEST", Bytes{0, 0, 0, 0, count, 0, 0, 0})});
+        for (size_t i = 0; i < stages; ++i) b = Join({b, Sub("DSTD", dstd)});
+        return OneRecord("ACTI", b);
+    };
+    const char* addDstd = R"({"op":"add-sub","form":"Test.esp:000800","sig":"DSTD","raw":"0000000000000000000000000000000000000000"})";
+    const char* addDstdForce = R"({"op":"add-sub","form":"Test.esp:000800","sig":"DSTD","raw":"0000000000000000000000000000000000000000","force":true})";
+    {  // 255 stages: one more is count_overflow, not count_mismatch, forced or not
+        Bytes in = acti(255, 255);
+        Fixture f(in);
+        CHECK(Refused(f, in, addDstd, {"Test.esp:000800", "DSTD", "DEST.count", "256"}));
+        Fixture g(in);
+        CHECK(Refused(g, in, addDstdForce, {"DSTD", "DEST.count"}));
+    }
+    {  // an input with 258 (count 2): reported, shortened one at a time, never longer
+        Bytes in = acti(258, 2);
+        CHECK(Findings(in) == 1);
+        Fixture f(in);
+        OpResult r = f.ed->Apply(Op(R"({"op":"remove-sub","form":"Test.esp:000800","sig":"DSTD","occurrence":0})"));
+        if (!r.ok) printf("  remove DSTD: %s %s\n", r.code.c_str(), r.message.c_str());
+        CHECK(r.ok);
+        CHECK(SavesFine(f, "cw_dstd.esp"));
+    }
+    // XLRM under XRMR's 14 bits (a reference)
+    auto refr = [&](size_t rooms, uint16_t count) {
+        Bytes b = Join({Sub("NAME", U32Bytes(0x20)), Sub("XRMR", Bytes{static_cast<uint8_t>(count), static_cast<uint8_t>(count >> 8)})});
+        for (size_t i = 0; i < rooms; ++i) {
+            const Bytes e = Sub("XLRM", U32Bytes(0x00012000 + static_cast<uint32_t>(i)));
+            b.insert(b.end(), e.begin(), e.end());
+        }
+        return Join({b, Sub("DATA", Bytes(24, 0))});
+    };
+    const char* addXlrm = R"({"op":"add-sub","form":"Test.esp:000802","sig":"XLRM","raw":"47230100"})";
+    const char* addXlrmForce = R"({"op":"add-sub","form":"Test.esp:000802","sig":"XLRM","raw":"47230100","force":true})";
+    {
+        Bytes in = crash_tests::PlacedPlugin(refr(16383, 0x3FFF));
+        Fixture f(in);
+        CHECK(Refused(f, in, addXlrm, {"Test.esp:000802", "XLRM", "XRMR", "16384"}));
+        Fixture g(in);
+        CHECK(Refused(g, in, addXlrmForce, {"XLRM", "XRMR"}));
+    }
+    {
+        Bytes in = crash_tests::PlacedPlugin(refr(16385, 2));
+        CHECK(Findings(in) == 1);
+        Fixture f(in);
+        OpResult r = f.ed->Apply(Op(R"({"op":"remove-sub","form":"Test.esp:000802","sig":"XLRM","occurrence":0})"));
+        if (!r.ok) printf("  remove XLRM: %s %s\n", r.code.c_str(), r.message.c_str());
+        CHECK(r.ok);
+        CHECK(SavesFine(f, "cw_xlrm.esp"));
+    }
+}
+
+// Removing one ESCE of a list of 32,768 to 65,535 whose count was true: the save takes it (the count cannot say the new length either).
+void TestLongEsceRemoval() {
+    Bytes in = OneRecord("MGEF", MgefBody(40000, 40000));
+    Fixture f(in);
+    OpResult r = f.ed->Apply(Op(R"({"op":"remove-sub","form":"Test.esp:000800","sig":"ESCE","occurrence":0})"));
+    CHECK(r.ok);
+    CHECK(f.ed->CountProblems().empty());
+    CHECK(SavesFine(f, "cw_esce_long.esp"));
+}
+
+// One cause, one finding of the rule; the count's own finding says what the count holds and how to fix it.
+void TestFindingWording() {
+    Bytes in = OneRecord("LVLI", LeveledBody(256, 0));
+    CheckReport r = CheckOf(in);
+    size_t rule = 0, c004 = 0;
+    for (const Finding& f : r.findings) {
+        rule += f.code == "R-SHARED-002";
+        c004 += f.code == "C-LVLI-004";
+    }
+    CHECK(c004 == 0);
+    for (const Finding& f : CountFindings(r)) CHECK(f.game.find("C-LVLI-004") == std::string::npos);
+    CHECK(Findings(in) == 1);
+    // MGEF's message does not use the 1-byte wording
+    Bytes mgef = OneRecord("MGEF", MgefBody(32768, 0x7FFF));
+    for (const Finding& f : validation_tests::Validate(mgef, {"R-SHARED-002"}).findings) {
+        if (!(f.what.find("say 0") == std::string::npos && (f.what + f.game).find("Creation Kit") != std::string::npos)) printf("  mgef finding: what=%s game=%s\n", f.what.c_str(), f.game.c_str());
+        CHECK(f.what.find("say 0") == std::string::npos && (f.what + f.game).find("Creation Kit") != std::string::npos);
+    }
+    // a KWDA that is not whole entries: a fix text that fits, a game text that is not "no game read"
+    Bytes kw = OneRecord("MISC", Join({Sub("EDID", Str("M")), Sub("KSIZ", U32Bytes(1)), Sub("KWDA", Bytes{1, 2, 3, 4, 5, 6}), Sub("DATA", Bytes(8, 0))}));
+    bool saw = false;
+    for (const Finding& f : CountFindings(CheckOf(kw)))
+        if (f.field == "KWDA") {
+            saw = true;
+            CHECK(f.game.find("no game read") == std::string::npos && f.noFix.find("by hand") == std::string::npos && f.noFix.find("raw") != std::string::npos);
+        }
+    CHECK(saw);
+    // IDLC: the game's read is named
+    Bytes idl = OneRecord("IDLM", Join({Sub("EDID", Str("X")), Sub("IDLF", Bytes{0}), Sub("IDLC", Bytes{3}), Sub("IDLT", Bytes(4, 0)), Sub("IDLA", U32Bytes(0x00012345))}));
+    bool sawIdlc = false;
+    for (const Finding& f : CountFindings(CheckOf(idl)))
+        if (f.field == "IDLC") {
+            sawIdlc = true;
+            CHECK(f.game.find("no game read") == std::string::npos && f.game.find("IDLC x 4") != std::string::npos);
+        }
+    CHECK(sawIdlc);
+}
+
 }  // namespace cw_tests
 
 void RunCountWidthTests() {
@@ -275,5 +497,11 @@ void RunCountWidthTests() {
     cw_tests::TestCopies();
     cw_tests::TestRefusalJournaled();
     cw_tests::TestKeywordCount();
+    cw_tests::TestSecondCount();
+    cw_tests::TestMoreKinds();
+    cw_tests::TestCopiedLists();
+    cw_tests::TestDerivedWidths();
+    cw_tests::TestLongEsceRemoval();
+    cw_tests::TestFindingWording();
     cw_tests::TestRuleShipped();
 }

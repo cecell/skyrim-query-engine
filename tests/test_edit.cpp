@@ -7943,6 +7943,13 @@ int wmain(int argc, wchar_t** argv) {
         printf("%d passed, %d failed\n", g_passed, g_failed);
         return g_failed ? 1 : 0;
     }
+    if (_wgetenv(L"SKQE_ONLY_CW")) {
+        // Just the count-width tests (a quick loop while working on them).
+        RunCountWidthTests();
+        RemoveTestTemp();
+        printf("%d passed, %d failed\n", g_passed, g_failed);
+        return g_failed ? 1 : 0;
+    }
     if (_wgetenv(L"SKQE_ONLY_CRASH")) {
         // Just the crash-rule tests (a quick loop while working on them).
         RunCrashRuleTests();

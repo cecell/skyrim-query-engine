@@ -169,9 +169,9 @@ void TestKinds() {
     // truncation: more than 255 entries in a list whose count is one byte.
     Bytes many = Sub("LLCT", Bytes{0});
     for (int i = 0; i < 256; ++i) many = Join({many, Lvlo(0x01000801)});
-    CHECK(Rule(Validate(PluginWith(0, 0x900, Join({Group(Label("GLOB"), 0, glb), Group(Label("LVLI"), 0, Lvli(0x01000800, many))})), {"C-LVLI-004"}), "C-LVLI-004") == 1);
-    CHECK(Rule(Validate(PluginWith(0, 0x900, Group(Label("LVLI"), 0, Lvli(0x01000800, Join({Sub("LLCT", Bytes{1}), Lvlo(0x01000800)})))), {"C-LVLI-004"}),
-               "C-LVLI-004") == 0);
+    CHECK(Rule(Validate(PluginWith(0, 0x900, Join({Group(Label("GLOB"), 0, glb), Group(Label("LVLI"), 0, Lvli(0x01000800, many))})), {"R-SHARED-002"}), "R-SHARED-002") == 1);
+    CHECK(Rule(Validate(PluginWith(0, 0x900, Group(Label("LVLI"), 0, Lvli(0x01000800, Join({Sub("LLCT", Bytes{1}), Lvlo(0x01000800)})))), {"R-SHARED-002"}),
+               "R-SHARED-002") == 0);
 
     // game_range: a weather chance read as a signed number by the CK, unsigned by the game.
     auto clmt = [](uint32_t chance) {
