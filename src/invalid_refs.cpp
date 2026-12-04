@@ -2,6 +2,7 @@
 #include "invalid_refs.h"
 
 #include "platform/platform.h"
+#include "platform/sqlite_open.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -48,7 +49,7 @@ struct RoDb {
             *error = "no such file: " + ToUtf8(path);
             return false;
         }
-        if (sqlite3_open_v2(ToUtf8(path).c_str(), &h, SQLITE_OPEN_READONLY, nullptr) != SQLITE_OK) {
+        if (sqlite3_open_v2(SqlitePath(path).c_str(), &h, SQLITE_OPEN_READONLY, nullptr) != SQLITE_OK) {
             *error = std::string("cannot open ") + ToUtf8(path) + ": " + (h ? sqlite3_errmsg(h) : "sqlite error");
             return false;
         }

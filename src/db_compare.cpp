@@ -13,6 +13,7 @@
 #include "db_build.h"
 
 #include "platform/platform.h"
+#include "platform/sqlite_open.h"
 
 #include <algorithm>
 #include <atomic>
@@ -77,7 +78,7 @@ struct Side {
 };
 
 bool OpenRead(const std::wstring& path, sqlite3** db, std::string* error) {
-    if (sqlite3_open_v2(Utf8Path(path).c_str(), db, SQLITE_OPEN_READONLY, nullptr) != SQLITE_OK) {
+    if (sqlite3_open_v2(SqlitePath(path).c_str(), db, SQLITE_OPEN_READONLY, nullptr) != SQLITE_OK) {
         *error = "cannot open " + Utf8Path(path);
         return false;
     }
@@ -327,7 +328,7 @@ std::vector<std::string> SchemaObjects(const std::wstring& path, std::string* er
 
 std::string FtsCheck(const std::wstring& path) {
     sqlite3* db = nullptr;
-    if (sqlite3_open_v2(Utf8Path(path).c_str(), &db, SQLITE_OPEN_READWRITE, nullptr) != SQLITE_OK) return "cannot open";
+    if (sqlite3_open_v2(SqlitePath(path).c_str(), &db, SQLITE_OPEN_READWRITE, nullptr) != SQLITE_OK) return "cannot open";
     std::string out;
     for (const char* t : {"fts_names", "fts_names_tri"}) {
         const std::string sql = std::string("INSERT INTO ") + t + "(" + t + ", rank) VALUES('integrity-check', 1)";

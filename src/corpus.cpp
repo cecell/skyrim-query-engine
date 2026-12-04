@@ -2,6 +2,7 @@
 #include "corpus.h"
 
 #include "platform/platform.h"
+#include "platform/sqlite_open.h"
 #include "platform/fs.h"
 
 #include <cstring>
@@ -594,7 +595,7 @@ struct QueryDb {
     }
     bool Open(const std::wstring& path, std::string* error) {
         std::string u = ToUtf8(path);
-        if (sqlite3_open_v2(u.c_str(), &db, SQLITE_OPEN_READONLY, nullptr) != SQLITE_OK) {
+        if (sqlite3_open_v2(SqlitePath(path).c_str(), &db, SQLITE_OPEN_READONLY, nullptr) != SQLITE_OK) {
             *error = "cannot open " + u;
             return false;
         }

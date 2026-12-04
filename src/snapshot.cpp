@@ -1,6 +1,7 @@
 #include "snapshot.h"
 
 #include "platform/platform.h"
+#include "platform/sqlite_open.h"
 #include "platform/fs.h"
 
 #include <algorithm>
@@ -361,7 +362,7 @@ std::string Quoted(const std::string& name) {
 bool BuildStatsText(const StatsInput& in, std::string* text, std::string* error) {
     Conn c;
     const std::string dbUtf8 = Utf8(in.db);
-    if (sqlite3_open_v2(dbUtf8.c_str(), &c.db, SQLITE_OPEN_READONLY, nullptr) != SQLITE_OK) {
+    if (sqlite3_open_v2(SqlitePath(in.db).c_str(), &c.db, SQLITE_OPEN_READONLY, nullptr) != SQLITE_OK) {
         *error = "cannot open " + dbUtf8 + " to count its rows: " + (c.db ? sqlite3_errmsg(c.db) : "out of memory");
         return false;
     }

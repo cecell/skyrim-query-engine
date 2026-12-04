@@ -18,4 +18,7 @@ inline int SqliteOpen16(const std::filesystem::path& path, sqlite3** db) {
 #endif
 }
 
+// A path as sqlite3_open / sqlite3_open_v2 take it: UTF-8, its separators and case resolved on Linux.
+inline std::string SqlitePath(const std::filesystem::path& path) { return platform::ToUtf8(platform::ResolveCase(path).wstring()); }
+
 }  // namespace skqe

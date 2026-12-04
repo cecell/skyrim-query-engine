@@ -1,6 +1,7 @@
 #include "db_watch.h"
 
 #include "platform/platform.h"
+#include "platform/sqlite_open.h"
 
 #include <algorithm>
 #include <chrono>
@@ -86,7 +87,7 @@ bool WatchedDbFor(const std::wstring& db, WatchedDb* out, std::string* error) {
     *out = WatchedDb();
     out->path = db;
     sqlite3* d = nullptr;
-    if (sqlite3_open_v2(Utf8(db).c_str(), &d, SQLITE_OPEN_READONLY, nullptr) != SQLITE_OK) {
+    if (sqlite3_open_v2(SqlitePath(db).c_str(), &d, SQLITE_OPEN_READONLY, nullptr) != SQLITE_OK) {
         sqlite3_close(d);
         *error = "cannot open " + Utf8(db);
         return false;

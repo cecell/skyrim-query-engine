@@ -26,6 +26,7 @@
 // A field that occurs once is a value; one that repeats (SNAM, LVLO, CTDA...)
 // is a list of its occurrences.
 #include "platform/platform.h"
+#include "platform/sqlite_open.h"
 #include "platform/fs.h"
 
 #include <algorithm>
@@ -1670,7 +1671,7 @@ int DbWatchCommand(int argc, wchar_t** argv) {
 bool IsAssetDb(const std::wstring& path) {
     sqlite3* db = nullptr;
     bool asset = false;
-    if (sqlite3_open_v2(Utf8(path).c_str(), &db, SQLITE_OPEN_READONLY, nullptr) == SQLITE_OK) {
+    if (sqlite3_open_v2(SqlitePath(path).c_str(), &db, SQLITE_OPEN_READONLY, nullptr) == SQLITE_OK) {
         sqlite3_stmt* st = nullptr;
         if (sqlite3_prepare_v2(db, "SELECT (SELECT count(*) FROM sqlite_master WHERE name = 'roots') AND "
                                    "NOT (SELECT count(*) FROM sqlite_master WHERE name = 'plugins')",
