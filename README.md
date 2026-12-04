@@ -23,7 +23,7 @@ needs nothing else.
   terminal: double-clicking it only flashes a window, so open PowerShell or Command Prompt in its folder.
   [Installation](https://github.com/cecell/skyrim-query-engine/wiki/Installation)
 - **Linux** (64-bit, glibc 2.38 or newer: Ubuntu 24.04 and later, current SteamOS and Arch): unpack
-  `skqe-<version>-linux-x86_64.tar.gz` and run `./skqe`. Paths, where it finds the game under Proton, and
+  `skqe-<version>-linux-x86_64.zip` (Nexus and GitHub) or `.tar.gz` (GitHub) and run `./skqe`. Paths, where it finds the game under Proton, and
   what's different: [Linux](https://github.com/cecell/skyrim-query-engine/wiki/Linux).
 
 `skqeedit` isn't in the downloads yet. Build it from source (Windows only for now).

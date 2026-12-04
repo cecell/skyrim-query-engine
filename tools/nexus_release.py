@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Uploads a release to the Nexus Mods page, as the last step of .github/workflows/release.yml.
 
-    python tools/nexus_release.py --tag v0.90 --zip dist/skqe-0.90.zip [--linux dist-linux/skqe-0.90-linux-x86_64.tar.gz]
+    python tools/nexus_release.py --tag v0.90 --zip dist/skqe-0.90.zip [--linux dist-linux/skqe-0.90-linux-x86_64.zip]
                                   --notes notes.md [--dry-run]
 
 The first upload creates the file on the page; later ones add a version of it, and the old version
-moves to Old files. The page's version number follows the Windows file. The Linux tarball, when given,
+moves to Old files. The page's version number follows the Windows file. The Linux zip, when given (Nexus takes no .tar.gz),
 is a file of its own ("Skyrim Query Engine (Linux)", main files, manual download only: a mod manager
 has nothing to install from it). Every file's note is FILE_NOTE, one fixed text (user, 2026-12-04); the Linux
 file's adds its glibc requirement (LINUX_NOTE). The SHA-256s are in the GitHub release notes.
@@ -113,7 +113,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--tag", required=True, help="release tag, e.g. v0.90")
     ap.add_argument("--zip", required=True, type=Path, help="the release zip, uploaded unchanged")
-    ap.add_argument("--linux", type=Path, help="the Linux tar.gz, uploaded unchanged as a file of its own")
+    ap.add_argument("--linux", type=Path, help="the Linux zip, uploaded unchanged as a file of its own (Nexus refuses .tar.gz)")
     ap.add_argument("--notes", required=True, type=Path, help="the release notes (Markdown)")
     ap.add_argument("--dry-run", action="store_true", help="read only: show what would be uploaded")
     a = ap.parse_args()

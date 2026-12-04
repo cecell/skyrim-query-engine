@@ -2,7 +2,7 @@
 #
 #   git tag v0.91 && git push origin v0.91   build, test, package, hash, scan, publish the GitHub
 #                                            release, upload to Nexus Mods (mod 198184): the Windows
-#                                            zip and the Linux tar.gz, each a main file of its own
+#                                            zip and the Linux zip, each a main file of its own
 #   Actions > Release > Run workflow         the same, stopping before anything is published
 #
 # The tag must match the version in CMakeLists.txt, and release_notes/<version>.md must exist. Its
@@ -168,8 +168,9 @@ jobs:
             dist-notes.md
 
   # Linux: the data files built in, libstdc++ and libgcc linked in, so the binary needs only glibc 2.38 or newer
-  # (Ubuntu 24.04, current SteamOS and Arch; not Ubuntu 22.04). A tar.gz and its SHA-256, released on GitHub and
-  # uploaded to Nexus Mods as "Skyrim Query Engine (Linux)".
+  # (Ubuntu 24.04, current SteamOS and Arch; not Ubuntu 22.04). A tar.gz and a zip of the same folder, with their
+  # SHA-256, both released on GitHub; the zip goes to Nexus Mods as "Skyrim Query Engine (Linux)", because Nexus
+  # takes no .tar.gz (.zip, .7z, .rar, .exe, .omod only). zip keeps the Unix permissions, so unzip restores +x.
   build-linux:
     needs: build
     runs-on: ubuntu-24.04
@@ -204,7 +205,8 @@ jobs:
           cp build/skqe README.md BUILDING-LINUX.md LICENSE THIRD_PARTY_NOTICES.md "$stage/"
           cp -r LICENSES "$stage/"
           tar -C stage -czf "dist-linux/skqe-$VERSION-linux-x86_64.tar.gz" "skqe-$VERSION-linux-x86_64"
-          (cd dist-linux && sha256sum *.tar.gz > SHA256SUMS-linux.txt && cat SHA256SUMS-linux.txt) | tee -a "$GITHUB_STEP_SUMMARY"
+          (cd stage && zip -qr -X "../dist-linux/skqe-$VERSION-linux-x86_64.zip" "skqe-$VERSION-linux-x86_64")
+          (cd dist-linux && sha256sum *.tar.gz *.zip > SHA256SUMS-linux.txt && cat SHA256SUMS-linux.txt) | tee -a "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@v5
         with:
@@ -249,6 +251,6 @@ jobs:
 
       - name: Upload to Nexus Mods
         run: |
-          args=(--tag "v$VERSION" --zip "dist/skqe-$VERSION.zip" --linux "dist-linux/skqe-$VERSION-linux-x86_64.tar.gz" --notes dist-notes.md)
+          args=(--tag "v$VERSION" --zip "dist/skqe-$VERSION.zip" --linux "dist-linux/skqe-$VERSION-linux-x86_64.zip" --notes dist-notes.md)
           if [ "$PUBLISH" != "true" ]; then args+=(--dry-run); fi
           python3 tools/nexus_release.py "${args[@]}"
