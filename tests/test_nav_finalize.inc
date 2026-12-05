@@ -3327,79 +3327,148 @@ void TestFinCollidingDoorId() {
     }
 }
 
-// The parent a copied door brings (its persistent cell) is taken as the Creation Kit takes it: from the winning copy among the plugins
-// finalize reads (the last of the selection, the whole active load order with --load-order), not from the door's own plugin.
-// Mod.esp holds the door and a copy of the cell (with the height data before DATA, R-CELL-001, when `finding`); Mod2.esp, when
-// `mod2Listed`, holds a later, clean copy of that cell only (its editor ID tells it apart). `listed` is the load order given.
-struct ParentOut {
-    bool ok = false;
-    bool problems = false;
-    bool carriedWarning = false;
-    Bytes edid, mhdt;
+// The parent a copied door brings (its persistent cell, its world) is taken as the Creation Kit takes it: from the winning copy among
+// the plugins finalize reads (the last of the selection, the whole active load order with --load-order), not from the door's own
+// plugin. Mod.esp holds the door and a copy of the world and the cell (with the height data before DATA, R-CELL-001, when `finding`);
+// Mod2.esp holds a later copy of the world and that cell only (its editor IDs tell it apart).
+enum class Mod2Kind { Clean, Localized, Deleted, AddsMaster };
+
+struct ParentCase {
+    bool finding = false;
+    std::string plugins;  // plugins.txt; empty with noLoadOrder
+    Mod2Kind mod2 = Mod2Kind::Clean;
+    bool force = false;
+    bool noLoadOrder = false;
+    std::vector<const char*> outMasters = {"Skyrim.esm"};
 };
 
-ParentOut RunParentOfCopiedDoor(const wchar_t* tag, bool finding, const char* plugins) {
+struct ParentOut {
+    bool ok = false;
+    std::string code, message, warnings;
+    bool problems = false;
+    bool carriedWarning = false;
+    Bytes edid, mhdt, worldEdid;
+    uint32_t cellFlags = 0;
+    std::vector<std::string> masters;
+};
+
+ParentOut RunParentCase(const wchar_t* tag, const ParentCase& pc) {
     Sky sky(tag);
     Mesh c = CMesh(), e = EMesh();
     Portal(&c, &e);
     const Bytes d = Rec("REFR", 0x400, 0x00000A00, DoorBody(0x00000A01, 50000, 50000, 0, false));
     const Bytes p = Door(0x00000A01, 0x00000A00, 3900, 1200, 5);
     sky.Master({{0x100, 0, 0, {{0x800, c}}, {}, {}}, {0x101, 1, 0, {{0x801, e}}, p, {}}}, {Nvmi({0x800, 0, {0x801}, {}, {}}, c), Nvmi({0x801, 0, {0x800}}, e)}, {}, d);
-    auto tes4 = [] { return Join({Sub("HEDR", Hedr(1.71f, 0, 0x801)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0)), Sub("INTV", Bytes{1, 0, 0, 0})}); };
-    Bytes modBody = Join({Sub("EDID", Str("Persistent")), finding ? Sub("MHDT", Bytes(1028, 0)) : Bytes{}, Sub("DATA", Bytes{0, 0}), Sub("XCLC", Xclc(0, 0))});
+    auto tes4 = [](bool aux) {
+        Bytes t = Join({Sub("HEDR", Hedr(1.71f, 0, 0x801)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0))});
+        if (aux) t = Join({t, Sub("MAST", Str("Aux.esp")), Sub("DATA", Bytes(8, 0))});
+        return Join({t, Sub("INTV", Bytes{1, 0, 0, 0})});
+    };
+    Bytes modBody = Join({Sub("EDID", Str("Persistent")), pc.finding ? Sub("MHDT", Bytes(1028, 0)) : Bytes{}, Sub("DATA", Bytes{0, 0}), Sub("XCLC", Xclc(0, 0))});
     Bytes modDoor = Rec("REFR", 0x400, 0x00000A00, DoorBody(0x00000A01, 50000, 50000, 0, false));
     Bytes modWrld = Group(Label("WRLD"), 0, Join({Rec("WRLD", 0, kWorldId, Sub("EDID", Str("Tamriel"))),
                                                    Group(kWorldId, 1, Join({Rec("CELL", 0x400, 0x000200, modBody), Group(0x000200, 6, Group(0x000200, 8, modDoor))}))}));
-    WriteBytes(sky.dir / L"Mod.esp", Join({Rec("TES4", 0, 0, tes4()), modWrld}));
-    Bytes cleanBody = Join({Sub("EDID", Str("Persistent2")), Sub("DATA", Bytes{0, 0}), Sub("XCLC", Xclc(0, 0))});
-    Bytes mod2Wrld = Group(Label("WRLD"), 0, Join({Rec("WRLD", 0, kWorldId, Sub("EDID", Str("Tamriel"))), Group(kWorldId, 1, Rec("CELL", 0x400, 0x000200, cleanBody))}));
-    WriteBytes(sky.dir / L"Mod2.esp", Join({Rec("TES4", 0, 0, tes4()), mod2Wrld}));
-    WriteText(sky.dir / L"plugins.txt", plugins);
-    Fixture f(PluginWith(0, 0x900, Bytes{}), "Out.esp");
+    WriteBytes(sky.dir / L"Mod.esp", Join({Rec("TES4", 0, 0, tes4(false)), modWrld}));
+    WriteBytes(sky.dir / L"Aux.esp", Join({Rec("TES4", 0, 0, tes4(false)), Bytes{}}));
+    const bool aux = pc.mod2 == Mod2Kind::AddsMaster;
+    Bytes cleanBody = Join({Sub("EDID", Str("Persistent2")), aux ? Sub("XOWN", U32Bytes(0x01000900)) : Bytes{}, Sub("DATA", Bytes{0, 0}), Sub("XCLC", Xclc(0, 0))});
+    Bytes cell2 = pc.mod2 == Mod2Kind::Deleted ? Rec("CELL", 0x420, 0x000200, Bytes{}) : Rec("CELL", 0x400, 0x000200, cleanBody);
+    Bytes mod2Wrld = Group(Label("WRLD"), 0, Join({Rec("WRLD", 0, kWorldId, Sub("EDID", Str("Tamriel2"))), Group(kWorldId, 1, cell2)}));
+    WriteBytes(sky.dir / L"Mod2.esp", Join({Rec("TES4", pc.mod2 == Mod2Kind::Localized ? 0x80 : 0, 0, tes4(aux)), mod2Wrld}));
+    Bytes in = PluginWith(0, 0x900, Bytes{}, {});
+    if (pc.noLoadOrder) {
+        Bytes t = Sub("HEDR", Hedr(1.71f, 0, 0x900));
+        for (const char* m : pc.outMasters) t = Join({t, Sub("MAST", Str(m)), Sub("DATA", Bytes(8, 0))});
+        in = Join({Rec("TES4", 0, 0, t), Bytes{}});
+    } else {
+        WriteText(sky.dir / L"plugins.txt", pc.plugins);
+        in = PluginWith(0, 0x900, Bytes{});
+    }
+    Fixture f(in, "Out.esp");
     f.ed->SetDataFolder(sky.dir.wstring());
-    f.ed->SetLoadOrderPath((sky.dir / L"plugins.txt").wstring());
-    OpResult r = f.ed->Apply(Op(kRunC));
-    if (!r.ok) printf("  finalize with a mod's persistent cell: %s %s\n", r.code.c_str(), r.message.c_str());
+    if (!pc.noLoadOrder) f.ed->SetLoadOrderPath((sky.dir / L"plugins.txt").wstring());
+    OpResult r = f.ed->Apply(Op(pc.force ? R"({"op":"finalize-navmesh","cell":"Skyrim.esm:000100","force":true})" : kRunC));
     ParentOut o;
     o.ok = r.ok;
-    if (!f.ed->CrashProblems().empty()) printf("  refused: %s\n", f.ed->CrashProblems()[0].c_str());
+    o.code = r.code;
+    o.message = r.message;
+    for (const std::string& w : r.warnings) o.warnings += w + "\n";
     o.problems = !f.ed->CrashProblems().empty();
     o.carriedWarning = HasWarning(r, "carries findings its source record holds");
-    o.edid = BytesOf(f.Out(), 0x00000200, "EDID");
-    o.mhdt = BytesOf(f.Out(), 0x00000200, "MHDT");
+    if (r.ok) {
+        const Bytes out = f.Out();
+        o.edid = BytesOf(out, 0x00000200, "EDID");
+        o.mhdt = BytesOf(out, 0x00000200, "MHDT");
+        o.worldEdid = BytesOf(out, kWorldId, "EDID");
+        std::string err;
+        if (auto dd = Document::FromMemory(out.data(), out.size(), "Out.esp", &err))
+            if (const auto* fd = dd->Find(0x00000200); fd && !fd->empty()) o.cellFlags = dd->At((*fd)[0])->flags();
+    }
+    o.masters = f.ed->masters();
     return o;
 }
 
 void TestFinParentOfCopiedDoor() {
     // only Mod.esp is selected: its cell is the winner, its finding comes along (accepted, said in a warning)
     {
-        ParentOut o = RunParentOfCopiedDoor(L"skqeedit_fincrash6", true, "*Mod.esp\r\n");
+        ParentCase pc;
+        pc.finding = true;
+        pc.plugins = "*Mod.esp\r\n";
+        ParentOut o = RunParentCase(L"skqeedit_fincrash6", pc);
         CHECK(o.ok && !o.problems);
         CHECK(o.carriedWarning);
         CHECK(o.edid == Str("Persistent"));
         CHECK(o.mhdt.size() == 1028);
+        CHECK(o.worldEdid == Str("Tamriel"));
     }
-    // F7: Mod2.esp is selected after Mod.esp and wins the cell: its clean copy is written, no finding, nothing carried
+    // F7: Mod2.esp is selected after Mod.esp and wins the cell and the world: its copies are written, no finding, nothing carried
     {
-        ParentOut o = RunParentOfCopiedDoor(L"skqeedit_fincrash7", true, "*Mod.esp\r\n*Mod2.esp\r\n");
+        ParentCase pc;
+        pc.finding = true;
+        pc.plugins = "*Mod.esp\r\n*Mod2.esp\r\n";
+        ParentOut o = RunParentCase(L"skqeedit_fincrash7", pc);
         CHECK(o.ok && !o.problems);
         CHECK(!o.carriedWarning);
         CHECK(o.edid == Str("Persistent2"));
         CHECK(o.mhdt.empty());
+        CHECK(o.worldEdid == Str("Tamriel2"));  // a world parent: the winner's too
     }
     // F6: the same with no finding anywhere: still the winner's cell
     {
-        ParentOut o = RunParentOfCopiedDoor(L"skqeedit_fincrash8", false, "*Mod.esp\r\n*Mod2.esp\r\n");
+        ParentCase pc;
+        pc.plugins = "*Mod.esp\r\n*Mod2.esp\r\n";
+        ParentOut o = RunParentCase(L"skqeedit_fincrash8", pc);
         CHECK(o.ok && !o.problems);
         CHECK(!o.carriedWarning);
         CHECK(o.edid == Str("Persistent2"));
     }
     // the load order lists Mod2.esp first: Mod.esp wins, and its finding is carried as in the first case
     {
-        ParentOut o = RunParentOfCopiedDoor(L"skqeedit_fincrash9", true, "*Mod2.esp\r\n*Mod.esp\r\n");
+        ParentCase pc;
+        pc.finding = true;
+        pc.plugins = "*Mod2.esp\r\n*Mod.esp\r\n";
+        ParentOut o = RunParentCase(L"skqeedit_fincrash9", pc);
         CHECK(o.ok && !o.problems);
         CHECK(o.carriedWarning);
         CHECK(o.edid == Str("Persistent"));
+    }
+    // a localized winner whose strings are not found: refused unforced, naming it and the copy that would be written;
+    // forced, the next copy (Mod.esp's, finding included) is written and the same text is a warning
+    {
+        ParentCase pc;
+        pc.finding = true;
+        pc.plugins = "*Mod.esp\r\n*Mod2.esp\r\n";
+        pc.mod2 = Mod2Kind::Localized;
+        ParentOut o = RunParentCase(L"skqeedit_fincrash13", pc);
+        if (o.ok || o.code != "parent_unreadable") printf("  localized winner: ok=%d %s %s\n", o.ok, o.code.c_str(), o.message.c_str());
+        CHECK(!o.ok && o.code == "parent_unreadable");
+        CHECK(o.message.find("Mod2.esp wins Skyrim.esm:00003C but could not be read") != std::string::npos);
+        CHECK(o.message.find("Mod.esp's copy would be written") != std::string::npos);
+        pc.force = true;
+        ParentOut f = RunParentCase(L"skqeedit_fincrash14", pc);
+        CHECK(f.ok);
+        CHECK(f.edid == Str("Persistent") && f.mhdt.size() == 1028);
+        CHECK(f.warnings.find("Mod2.esp wins Skyrim.esm:00003C but could not be read") != std::string::npos);
     }
 }
 

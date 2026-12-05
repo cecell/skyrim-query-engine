@@ -291,6 +291,56 @@
         return m;
     }
 
+    // Where the parent record (a cell, a world) of a copied door or navmesh comes from: the winning copy among `names` (in load order,
+    // the last wins), as the Creation Kit takes it. A winner that cannot be read (a localized plugin whose strings are missing, a file
+    // that will not open) is not passed over silently: unforced the op is refused, naming it and the copy that would be written; forced
+    // the next copy is written and the same text is warned.
+    std::function<bool(const std::string&, CopySource*)> MakeParentSource(std::vector<std::string> names, bool force) {
+        return [this, names, force](const std::string& parentKey, CopySource* out) -> bool {
+            std::string failedName, failedWhy;
+            auto settle = [&](const std::string& written) -> bool {
+                if (failedName.empty()) return true;
+                const std::string msg = failedName + " wins " + parentKey + " but could not be read (" + failedWhy + "); " + written + "'s copy would be written";
+                if (!force) {
+                    parentRefused_ = true;
+                    return Fail("parent_unreadable", msg + " (force writes it)");
+                }
+                Warn(msg);
+                return true;
+            };
+            auto failed = [&](const std::string& name, const OpResult& keep) {
+                if (failedName.empty()) {
+                    failedName = name;
+                    failedWhy = res.message;
+                }
+                res = keep;
+            };
+            for (size_t i = names.size(); i-- > 0;) {
+                NavFile* nf = NavOpenFile(NavIndex(), names[i]);
+                if (!nf || !nf->plugin) continue;
+                uint32_t stored = 0;
+                if (!StoredIn(nf->plugin->nameUtf8(), nf->plugin->mastersUtf8(), parentKey, &stored) || !nf->plugin->Find(stored)) continue;
+                const std::string path = std::filesystem::path(e.dataDir_ + L"\\" + WidenUtf8(names[i])).u8string();
+                const OpResult keep = res;
+                if (!Source(path)) {
+                    failed(names[i], keep);
+                    continue;
+                }
+                Value cop = Value::Map();
+                cop.Set("op", Value::Str("copy-as-override"));
+                cop.Set("from", Value::Str(path));
+                cop.Set("form", Value::Str(parentKey));
+                if (!PrepareSource(cop, "copy-as-override", out)) {
+                    failed(names[i], keep);
+                    continue;
+                }
+                return settle(names[i]);
+            }
+            settle("the copy of the plugin the record comes from");
+            return false;
+        };
+    }
+
     bool OpFinalizeNavmesh(const Value& op) {
         NodePtr keepAlive = doc.rootPtr();
         using namespace navfin;
@@ -342,39 +392,10 @@
         // The parent records a copied door or navmesh brings along (its cell, its world) come from the plugin that wins them among the
         // plugins the finalize reads (the last of the selection, the whole active load order with --load-order), as the Creation Kit
         // takes them, not from the plugin the door came from.
-        struct ParentSourceGuard {
-            std::function<bool(const std::string&, CopySource*)>* hook;
-            ~ParentSourceGuard() { *hook = nullptr; }
-        } parentGuard{&parentSource_};
-        parentSource_ = [&](const std::string& parentKey, CopySource* out) -> bool {
-            for (size_t i = scans.size(); i-- > 0;) {
-                if (scans[i].get() == selfScan.get()) continue;
-                const std::string path = std::filesystem::path(e.dataDir_ + L"\\" + WidenUtf8(scans[i]->name)).u8string();
-                const bool ok0 = res.ok;
-                const std::string code0 = res.code, msg0 = res.message;
-                Document* d = Source(path);
-                if (!d) {
-                    res.ok = ok0;
-                    res.code = code0;
-                    res.message = msg0;
-                    continue;
-                }
-                uint32_t stored = 0;
-                if (!StoredIn(*d, MastersOf(*d), parentKey, &stored) || !d->Find(stored)) continue;
-                Value cop = Value::Map();
-                cop.Set("op", Value::Str("copy-as-override"));
-                cop.Set("from", Value::Str(path));
-                cop.Set("form", Value::Str(parentKey));
-                if (!PrepareSource(cop, "copy-as-override", out)) {
-                    res.ok = ok0;
-                    res.code = code0;
-                    res.message = msg0;
-                    continue;
-                }
-                return true;
-            }
-            return false;
-        };
+        std::vector<std::string> parentCandidates;
+        for (const std::shared_ptr<FileScan>& sc : scans)
+            if (sc != selfScan) parentCandidates.push_back(sc->name);
+        ParentSourceScope parentScope(&parentSource_, MakeParentSource(parentCandidates, BoolOr(op, "force", false)));
         for (const std::string& m : e.masters_) {
             const std::string low = LowerKey(m);
             if (!ids.proper.count(low)) ids.proper[low] = m;

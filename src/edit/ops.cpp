@@ -7902,12 +7902,16 @@ struct Editor::Impl {
                 const std::string parentKey = FormKeyIn(src, srcMasters, g.groupLabel());
                 CopySource alt;
                 const Value mine = preparedOp_;  // (the hook prepares another source: this one's state goes back after it)
-                const bool asked = parentSource_ && parentSource_(parentKey, &alt);
-                const bool other = asked && alt.doc != &src;
+                const bool hooked = parentSource_ && parentSource_(parentKey, &alt);
+                if (parentRefused_) {  // (the hook refused: a winner it could not read)
+                    parentRefused_ = false;
+                    return false;
+                }
+                const bool other = hooked && alt.doc != &src;
                 // the winning copy of the parent, with its own masters and text state
                 const bool ok = other ? CopyOne(*alt.doc, alt.path, alt.masters, alt.localized, parentKey, false, force, true)
                                       : CopyOne(src, ownerPath, srcMasters, localizedSrc, parentKey, false, force, true);
-                if (asked) {
+                if (hooked) {
                     CopySource back;
                     const bool failed = !res.ok;
                     if (!failed && !PrepareSource(mine, "copy-as-override", &back)) return false;
@@ -8183,7 +8187,7 @@ struct Editor::Impl {
     };
 
     // A form named as a source names it (Owner.esm:XXXXXX, or the stored FormID in hex), as that source stores it.
-    static bool StoredIn(const Document& src, const std::vector<std::string>& srcMasters, const std::string& formText, uint32_t* stored) {
+    static bool StoredIn(const std::string& srcName, const std::vector<std::string>& srcMasters, const std::string& formText, uint32_t* stored) {
         size_t colon = formText.rfind(':');
         if (colon == std::string::npos) {
             *stored = static_cast<uint32_t>(strtoul(formText.c_str(), nullptr, 16));
@@ -8197,7 +8201,7 @@ struct Editor::Impl {
                 return true;
             }
         }
-        if (owner == Lower(src.name())) {
+        if (owner == Lower(srcName)) {
             *stored = static_cast<uint32_t>(srcMasters.size()) << 24 | id;
             return true;
         }
@@ -8209,6 +8213,17 @@ struct Editor::Impl {
     // not the plugin the door came from. Empty outside finalize-navmesh: the parent comes from the record's own plugin.
     std::function<bool(const std::string&, CopySource*)> parentSource_;
     Value preparedOp_;
+    bool parentRefused_ = false;  // the hook refused the copy (res says why)
+
+    // Puts a parent-source hook in place for a scope and takes it out again (the one that was there before comes back).
+    struct ParentSourceScope {
+        std::function<bool(const std::string&, CopySource*)>* slot;
+        std::function<bool(const std::string&, CopySource*)> prev;
+        ParentSourceScope(std::function<bool(const std::string&, CopySource*)>* s, std::function<bool(const std::string&, CopySource*)> fn) : slot(s), prev(*s) { *slot = std::move(fn); }
+        ~ParentSourceScope() { *slot = std::move(prev); }
+        ParentSourceScope(const ParentSourceScope&) = delete;
+        ParentSourceScope& operator=(const ParentSourceScope&) = delete;
+    };
 
     bool PrepareSource(const Value& op, const char* opName, CopySource* cs) {
         const std::string& fromPath = StrOr(op, "from", "");
@@ -8253,7 +8268,7 @@ struct Editor::Impl {
         }
         // The form is named as the source names it.
         uint32_t stored = 0;
-        if (!StoredIn(*src, srcMasters, formText, &stored)) return Fail("not_found", formText + ": not in " + src->name() + "'s masters");
+        if (!StoredIn(src->name(), srcMasters, formText, &stored)) return Fail("not_found", formText + ": not in " + src->name() + "'s masters");
         preparedOp_ = op;  // (a copy that takes a parent from another plugin puts this source's state back by it)
         const auto* paths = src->Find(stored);
         if (!paths || paths->empty()) return Fail("not_found", formText + " is not in " + src->name());
