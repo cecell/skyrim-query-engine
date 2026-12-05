@@ -3331,7 +3331,7 @@ void TestFinCollidingDoorId() {
 // the plugins finalize reads (the last of the selection, the whole active load order with --load-order), not from the door's own
 // plugin. Mod.esp holds the door and a copy of the world and the cell (with the height data before DATA, R-CELL-001, when `finding`);
 // Mod2.esp holds a later copy of the world and that cell only (its editor IDs tell it apart).
-enum class Mod2Kind { Clean, Localized, Deleted, AddsMaster };
+enum class Mod2Kind { Clean, Localized, Deleted, AddsMaster, MissingMaster };
 
 struct ParentCase {
     bool finding = false;
@@ -3359,9 +3359,10 @@ ParentOut RunParentCase(const wchar_t* tag, const ParentCase& pc) {
     const Bytes d = Rec("REFR", 0x400, 0x00000A00, DoorBody(0x00000A01, 50000, 50000, 0, false));
     const Bytes p = Door(0x00000A01, 0x00000A00, 3900, 1200, 5);
     sky.Master({{0x100, 0, 0, {{0x800, c}}, {}, {}}, {0x101, 1, 0, {{0x801, e}}, p, {}}}, {Nvmi({0x800, 0, {0x801}, {}, {}}, c), Nvmi({0x801, 0, {0x800}}, e)}, {}, d);
-    auto tes4 = [](bool aux) {
+    const char* const auxName = pc.mod2 == Mod2Kind::MissingMaster ? "Missing.esp" : "Aux.esp";
+    auto tes4 = [&](bool aux) {
         Bytes t = Join({Sub("HEDR", Hedr(1.71f, 0, 0x801)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0))});
-        if (aux) t = Join({t, Sub("MAST", Str("Aux.esp")), Sub("DATA", Bytes(8, 0))});
+        if (aux) t = Join({t, Sub("MAST", Str(auxName)), Sub("DATA", Bytes(8, 0))});
         return Join({t, Sub("INTV", Bytes{1, 0, 0, 0})});
     };
     Bytes modBody = Join({Sub("EDID", Str("Persistent")), pc.finding ? Sub("MHDT", Bytes(1028, 0)) : Bytes{}, Sub("DATA", Bytes{0, 0}), Sub("XCLC", Xclc(0, 0))});
@@ -3370,7 +3371,7 @@ ParentOut RunParentCase(const wchar_t* tag, const ParentCase& pc) {
                                                    Group(kWorldId, 1, Join({Rec("CELL", 0x400, 0x000200, modBody), Group(0x000200, 6, Group(0x000200, 8, modDoor))}))}));
     WriteBytes(sky.dir / L"Mod.esp", Join({Rec("TES4", 0, 0, tes4(false)), modWrld}));
     WriteBytes(sky.dir / L"Aux.esp", Join({Rec("TES4", 0, 0, tes4(false)), Bytes{}}));
-    const bool aux = pc.mod2 == Mod2Kind::AddsMaster;
+    const bool aux = pc.mod2 == Mod2Kind::AddsMaster || pc.mod2 == Mod2Kind::MissingMaster;
     Bytes cleanBody = Join({Sub("EDID", Str("Persistent2")), aux ? Sub("XOWN", U32Bytes(0x01000900)) : Bytes{}, Sub("DATA", Bytes{0, 0}), Sub("XCLC", Xclc(0, 0))});
     Bytes cell2 = pc.mod2 == Mod2Kind::Deleted ? Rec("CELL", 0x420, 0x000200, Bytes{}) : Rec("CELL", 0x400, 0x000200, cleanBody);
     Bytes mod2Wrld = Group(Label("WRLD"), 0, Join({Rec("WRLD", 0, kWorldId, Sub("EDID", Str("Tamriel2"))), Group(kWorldId, 1, cell2)}));
@@ -3474,6 +3475,18 @@ void TestFinParentOfCopiedDoor() {
         if (!o.ok) printf("  winner that adds a master: %s %s\n", o.code.c_str(), o.message.c_str());
         CHECK(o.ok && o.edid == Str("Persistent2"));
         CHECK(std::find(o.masters.begin(), o.masters.end(), "Aux.esp") != o.masters.end());
+    }
+    // a winner whose parent needs a master that is not in the Data folder: master_not_found, naming the winner, the parent and the master
+    {
+        ParentCase pc;
+        pc.plugins = "*Mod.esp\r\n*Mod2.esp\r\n";
+        pc.mod2 = Mod2Kind::MissingMaster;
+        ParentOut o = RunParentCase(L"skqeedit_fincrash17", pc);
+        if (o.ok || o.code != "master_not_found") printf("  winner with a missing master: ok=%d %s %s\n", o.ok, o.code.c_str(), o.message.c_str());
+        CHECK(!o.ok && o.code == "master_not_found");
+        CHECK(o.message.find("Mod2.esp wins Skyrim.esm:000200") != std::string::npos);
+        CHECK(o.message.find("needs a master that is not available") != std::string::npos);
+        CHECK(o.message.find("Missing.esp") != std::string::npos);
     }
     // a localized winner whose strings are not found: refused unforced, naming it and the copy that would be written;
     // forced, the next copy (Mod.esp's, finding included) is written and the same text is a warning

@@ -689,6 +689,23 @@ void TestNavOpsScope() {
         // Confirming the question answers load-order.
         NopRun conf(w, R"({"op":"drop-navmesh","navmesh":"Skyrim.esm:000800","patch":"yes","confirm":["patch_scope"]})");
         CHECK(conf.r.ok && conf.Str("scope") == "load-order");
+        // The world and the cell the dropped navmesh sits in come from their own winners in the load order, not from the file the navmesh
+        // is copied from (Skyrim.esm) nor from the cell's plugin: CellMod.esp overrides the cell (with a world record of its own), WorldMod.esp,
+        // listed after it, overrides the world only.
+        {
+            Bytes tes4 = Join({Sub("HEDR", Hedr(1.71f, 0, 0x801)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0)), Sub("INTV", Bytes{1, 0, 0, 0})});
+            Bytes cell = Join({Sub("EDID", Str("CellModCell")), Sub("DATA", Bytes{0, 0}), Sub("XCLC", navfin_tests::Xclc(0, 0))});
+            Bytes cellWrld = Group(Label("WRLD"), 0, Join({Rec("WRLD", 0, kWorldId, Sub("EDID", Str("CellModWorld"))), Group(kWorldId, 1, Group(0, 4, Group(0, 5, Rec("CELL", 0, 0x100, cell))))}));
+            WriteBytes(w.dir / L"CellMod.esp", Join({Rec("TES4", 0, 0, tes4), cellWrld}));
+            WriteBytes(w.dir / L"WorldMod.esp", Join({Rec("TES4", 0, 0, tes4), Group(Label("WRLD"), 0, Rec("WRLD", 0, kWorldId, Sub("EDID", Str("WorldModWorld"))))}));
+            w.LoadOrder({"Other.esp", "CellMod.esp", "WorldMod.esp"});
+            NopRun win(w, R"({"op":"drop-navmesh","navmesh":"Skyrim.esm:000800","patch":"yes","scope":"load-order"})");
+            if (!win.r.ok) printf("  drop with winners for the parents: %s %s\n", win.r.code.c_str(), win.r.message.c_str());
+            CHECK(win.r.ok);
+            CHECK(BytesOf(win.Out(), 0x00000100, "EDID") == Str("CellModCell"));
+            CHECK(BytesOf(win.Out(), kWorldId, "EDID") == Str("WorldModWorld"));
+            w.LoadOrder({"Other.esp"});
+        }
         NopRun badScope(w, R"({"op":"drop-navmesh","navmesh":"Skyrim.esm:000800","patch":"yes","scope":"galaxy"})");
         CHECK(!badScope.r.ok && badScope.r.code == "bad_op");
     }
