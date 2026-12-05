@@ -2972,8 +2972,36 @@ struct Editor::Impl {
             }
             std::vector<CountMismatch> old = BaselineOf(e.localized_, cat, oldById, *rec, e.countsInherited_);
             std::vector<CountMismatch> fresh = NewCountMismatches(m, &old);
-            // A list longer than its count can say is R-SHARED-002's (refused as count_overflow when it grew, carried when not).
-            fresh.erase(std::remove_if(fresh.begin(), fresh.end(), [](const CountMismatch& x) { return IsOverKey(x); }), fresh.end());
+            // A list longer than its count can say is R-SHARED-002's (refused as count_overflow when it grew, carried when not), as long as
+            // the op left the count's bytes as the record held them before this op: the record then inherits the key, whatever FormID it
+            // has now or had in the session's first tree. A count the op set, forced or removed is an ordinary disagreement.
+            std::vector<const Node*> beforeRecs;  // the record as it was before this op
+            if (auto rp = remapPairs_.find(rec); rp != remapPairs_.end()) beforeRecs.push_back(rp->second);  // an op that remapped it: the record it was
+            else if (auto it = oldById.find(id); it != oldById.end())
+                for (const Node* o : it->second)
+                    if (o->sig() == rec->sig()) beforeRecs.push_back(o);
+            {
+                std::vector<CountMismatch> keep;
+                for (CountMismatch& x : fresh) {
+                    if (!IsOverKey(x)) {
+                        keep.push_back(std::move(x));
+                        continue;
+                    }
+                    bool left = false;
+                    const std::string stored = x.key.substr(x.field.size() + 1, x.key.size() - x.field.size() - 6);
+                    for (const Node* o : beforeRecs) {
+                        Bytes scratch2;
+                        const uint8_t* body2;
+                        size_t size2;
+                        if (!Document::PlainBody(*o, &scratch2, &body2, &size2)) continue;
+                        ParsedBody pb2 = ParseBody(body2, size2);
+                        if (pb2.issue == BodyIssue::None) left = left || StoredCountText(SigText(o->sig()), pb2.subs, x.field) == stored;
+                    }
+                    if (left) e.countsInherited_[id].insert(x.key);
+                    else keep.push_back(std::move(x));
+                }
+                fresh = std::move(keep);
+            }
             if (fresh.empty()) continue;
             // A list longer than its count can say that the op made (or made longer) is count_overflow, whatever else disagrees with
             // it: no force writes it (R-SHARED-002, judged again by CrashGuard and the check after this one).
@@ -11819,24 +11847,12 @@ std::vector<std::string> Editor::CountProblems() const {
             Impl::IndexById(*original_, &oldById);
         }
         std::vector<CountMismatch> old = Impl::BaselineOf(localized_, *data_->catalog, oldById, *rec, countsInherited_);
+        // What force wrote is judged whatever the record held in the first tree (a record that took another record's FormID, or one a
+        // copy replaced, has a baseline that is not its own).
+        if (auto fk = countsForced_.find(rec->formId()); fk != countsForced_.end())
+            old.erase(std::remove_if(old.begin(), old.end(), [&](const CountMismatch& y) { return fk->second.count(y.key) != 0; }), old.end());
         for (const CountMismatch& x : NewCountMismatches(m, &old)) {
-            // A list longer than its count can say is R-SHARED-002's, as long as its count is as the session found it (a count that
-            // was true, left alone while the list shrank): a count that was set, forced or removed is a count that disagrees.
-            if (IsOverKey(x)) {
-                bool left = false;
-                const std::string stored = x.key.substr(x.field.size() + 1, x.key.size() - x.field.size() - 6);
-                if (auto it = oldById.find(rec->formId()); it != oldById.end())
-                    for (const Node* o : it->second) {
-                        if (o->sig() != rec->sig()) continue;
-                        Bytes scratch2;
-                        const uint8_t* body2;
-                        size_t size2;
-                        if (!Document::PlainBody(*o, &scratch2, &body2, &size2)) continue;
-                        ParsedBody pb2 = ParseBody(body2, size2);
-                        if (pb2.issue == BodyIssue::None) left = left || StoredCountText(SigText(o->sig()), pb2.subs, x.field) == stored;
-                    }
-                if (left) continue;
-            }
+            // (a list longer than its count can say, with its count left alone, was inherited when the op was checked)
             char id[16];
             snprintf(id, sizeof(id), "%08X", rec->formId());
             out.push_back(doc_->name() + ":" + std::string(id).substr(2) + " " + SigText(rec->sig()) + ": " + x.what);
