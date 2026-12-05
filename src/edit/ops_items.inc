@@ -571,7 +571,7 @@
         // Leveled lists are sorted by level (every LVLI, LVLN and LVSP of the 80 Bethesda plugins: 0 of 4,169 LVLI and
         // 0 of 735 LVLN unsorted): an entry moves freely among entries of its own level only.
         if (SigIs(sig, "LVLO") && (rt == "LVLI" || rt == "LVLN" || rt == "LVSP")) {
-            auto level = [](const std::vector<SubView>& it) { return it[0].size >= 2 ? static_cast<int16_t>(it[0].data[0] | it[0].data[1] << 8) : 0; };
+            auto level = [](const std::vector<SubView>& it) { return it[0].size >= 2 ? static_cast<uint16_t>(it[0].data[0] | it[0].data[1] << 8) : 0; };
             bool sorted = true;
             for (size_t k = 1; k < items.size(); ++k) sorted = sorted && level(items[k - 1]) <= level(items[k]);
             if (!sorted) {
@@ -593,9 +593,9 @@
     // LVLN, 35 LVSP; 0 unsorted). Within one level there is no order (1,632 runs of one level are not by reference),
     // so a new entry goes after the entries of its level, where appending and sorting by level puts it.
     static bool IsLeveledList(const std::string& rt) { return rt == "LVLI" || rt == "LVLN" || rt == "LVSP"; }
-    static int LvloLevel(const SubView& s) { return s.size >= 2 ? static_cast<int16_t>(s.data[0] | s.data[1] << 8) : 0; }
+    static int LvloLevel(const SubView& s) { return s.size >= 2 ? static_cast<uint16_t>(s.data[0] | s.data[1] << 8) : 0; }  // unsigned, as the Creation Kit compares them
     static bool LvloSorted(const std::vector<SubView>& subs) {
-        int last = -32769;  // below every level
+        int last = -1;  // below every level
         for (const SubView& s : subs) {
             if (!SigIs(s.sig, "LVLO")) continue;
             if (LvloLevel(s) < last) return false;
