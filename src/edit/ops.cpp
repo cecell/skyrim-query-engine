@@ -2975,24 +2975,32 @@ struct Editor::Impl {
         // the one it arrives at holds only the record's own notes (a swap in one op: read first, written after the loop).
         std::set<uint32_t> vacated;
         std::map<uint32_t, std::set<std::string>> arriveInherited, arriveForced;
+        // The record each changed one was before the op, when the op did no more to it than give it another FormID: an ids-only op, or a copy
+        // whose new master remapped the plugin's own records. The FormIDs they left are known before any record is looked at (a copy can land on
+        // one of them).
+        std::map<const Node*, const Node*> movedOf;
+        for (const Node* rec : now) {
+            if (wasSet.count(rec)) continue;
+            const Node* from = nullptr;
+            if (idsOnly) {
+                if (auto cp = counterpart.find(rec); cp != counterpart.end()) from = cp->second;
+            } else if (copiesOut) {
+                if (auto rp = remapPairs_.find(rec); rp != remapPairs_.end()) from = rp->second;
+            }
+            movedOf[rec] = from;
+            if (from && from->formId() != rec->formId()) vacated.insert(from->formId());
+        }
         for (const Node* rec : now) {
             if (wasSet.count(rec)) continue;
             const uint32_t id = rec->formId();
-            // The record this one was before the op, when the op did no more to it than give it another FormID: an ids-only op, or a copy
-            // whose new master remapped the plugin's own records.
-            const Node* movedFrom = nullptr;
-            if (idsOnly) {
-                if (auto cp = counterpart.find(rec); cp != counterpart.end()) movedFrom = cp->second;
-            } else if (copiesOut) {
-                if (auto rp = remapPairs_.find(rec); rp != remapPairs_.end()) movedFrom = rp->second;
-            }
-            // A copy-as-override that took the place of a record the plugin held: no baseline from the first tree for it.
-            if (opName == "copy-as-override" && !movedFrom)
+            const Node* movedFrom = movedOf[rec];
+            // A copy-as-override that took the place of a record the plugin held: no baseline from the first tree for it (a FormID the plugin's
+            // own record just left is not a record the copy replaced).
+            if (opName == "copy-as-override" && !movedFrom && !vacated.count(id))
                 if (auto it = oldById.find(id); it != oldById.end())
                     for (const Node* o : it->second)
                         if (o->sig() == rec->sig()) e.countsForced_[id].insert(kReplacedMark);
             if (movedFrom && movedFrom->formId() != id) {
-                vacated.insert(movedFrom->formId());
                 arriveInherited[id];
                 arriveForced[id];
                 if (auto fo = e.countsForced_.find(movedFrom->formId()); fo != e.countsForced_.end() && fo->second.count(kReplacedMark)) arriveForced[id].insert(kReplacedMark);
@@ -3011,8 +3019,9 @@ struct Editor::Impl {
                 continue;
             }
             if (copiesOut) {
-                // The source's own disagreements: what the copy carries.
-                for (const CountMismatch& x : m) e.countsInherited_[id].insert(x.key);
+                // The source's own disagreements: what the copy carries (written after the FormIDs the op vacated are cleared: the copy
+                // may stand where the plugin's own record was).
+                for (const CountMismatch& x : m) arriveInherited[id].insert(x.key);
                 continue;
             }
             if (opName == "duplicate" && !oldById.count(id)) {
