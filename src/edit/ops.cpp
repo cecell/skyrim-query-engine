@@ -3137,7 +3137,8 @@ struct Editor::Impl {
 
     // The refusal of a list longer than its count can say (R-SHARED-002), in one wording wherever it comes from.
     static std::string OverflowText(const std::string& form, const CrashIssue& i) {
-        return form + ": " + i.what + " (" + i.rule + "); " +
+        // (what says the length the op would give the list, not the one it holds now)
+        return form + ": the change would leave it so: " + i.what + " (" + i.rule + "); " +
                (i.value.find(" twice") != std::string::npos ? "no force writes it (a list has one count: remove the second one first)"
                                                             : "no force writes a list its count cannot hold (shorten the list)");
     }

@@ -174,8 +174,10 @@ its follower to come, is a warning, not a refusal.
 **R-SHARED-002 in `apply`:** an op that leaves a record holding a list longer than its count can say warns (the form, the list, its
 length, the limit, what the game and the Creation Kit lose), once per record and list for the whole `apply`: the last op's warning, and
 none when the list ends at or under the limit. A list that no op in the run warned about (a record the run did not touch, or one
-only a FormID change or a restore touched) is under `plugin_warnings` in the result, a list of texts beside `results` (and on stderr);
-only the record types the rule names are scanned. While a list is over the limit it may only shrink; a forced change or removal of
+only a FormID change or a restore touched) is under `plugin_warnings` in the result, a list of texts beside `results` (and on stderr). The
+list is also given in a dry run and when the save is refused; a run with a failed op has none (and keeps every op's warnings as they were).
+What is said is the state the plugin ends in: the text names the form the record has in the end, and the length it has in the end. Only the
+record types the rule names are scanned. While a list is over the limit it may only shrink; a forced change or removal of
 its count is refused at the save unless the count is what the record held before the op.
 
 Every op that changes a record is judged, not only these three (`add-record`, `add-condition`, `move-sub`, ...): a new

@@ -756,13 +756,35 @@ bool RunOne(const std::wstring& plugin, const std::vector<skqe::Value>& ops, con
             if (!res.outputName.empty()) o.out = (std::filesystem::path(o.outDir) / std::filesystem::u8path(res.outputName)).wstring();
         if (o.out.empty()) o.dryRun = true;  // an answer or an explanation: nothing was made
     }
-    // Records that hold a list longer than its count can say, which no op here changed: said once, for the plugin as it is.
+    // A list left over its count's limit is said once per record and list for the whole run, as the plugin ends: the last op's warning
+    // that says what the list ends as (an earlier one says a length it had, and none is said for a list that ends at or under the limit),
+    // and the records no op's warning covers (one a FormID change or a restore left over-long, a record the run did not touch) under
+    // plugin_warnings. The text is the key (the form, the type, the list and its length): no part of a file name is parsed.
     std::vector<std::string> pluginWarnings;
-    if (ok)
-        for (const std::string& w : s.editor->WideListWarnings()) {
-            fprintf(stderr, "warning: %s\n", w.c_str());
-            pluginWarnings.push_back(w);
+    if (ok) {
+        auto core = [](const std::string& w) {
+            const size_t at = w.rfind(" (R-SHARED-002");
+            return at == std::string::npos ? w : w.substr(0, at);
+        };
+        const std::vector<std::string> finals = s.editor->WideListWarnings(true);
+        std::set<std::string> finalCores, covered;
+        for (const std::string& f : finals) finalCores.insert(core(f));
+        for (size_t k = r->results.size(); k-- > 0;) {
+            std::vector<std::string> kept;
+            for (size_t m = r->results[k].warnings.size(); m-- > 0;) {
+                std::string& w = r->results[k].warnings[m];
+                if (w.size() > 15 && w.compare(w.size() - 15, 15, " (R-SHARED-002)") == 0 && (!finalCores.count(core(w)) || !covered.insert(core(w)).second)) continue;
+                kept.push_back(std::move(w));
+            }
+            std::reverse(kept.begin(), kept.end());
+            r->results[k].warnings = std::move(kept);
         }
+        for (const std::string& f : finals)
+            if (!covered.count(core(f))) {
+                fprintf(stderr, "warning: %s\n", f.c_str());
+                pluginWarnings.push_back(f);
+            }
+    }
     std::string saveError;
     std::vector<std::wstring> tablesWritten;  // the string tables the save writes
     // A dry run answers whether the real run would go through: the save's count refusal too.
@@ -881,29 +903,6 @@ bool RunOne(const std::wstring& plugin, const std::vector<skqe::Value>& ops, con
     {
         // The results, as the ops (and then the journal) left them.
         std::string joined;
-        // A list left over its count's limit by several ops is said once per record and list for the whole run: the last op's warning
-        // (it has the length the list ends with), and none when the list ends at or under the limit.
-        std::set<std::string> stillOver, toldWide;
-        bool known = false;
-        if (ok) {
-            known = true;
-            for (const std::string& w : s.editor->WideListWarnings(true))
-                if (const size_t at = w.find(" holds "); at != std::string::npos) stillOver.insert(w.substr(0, at));
-        }
-        for (size_t k = r->results.size(); k-- > 0;) {
-            std::vector<std::string> kept;
-            for (size_t m = r->results[k].warnings.size(); m-- > 0;) {
-                std::string& w = r->results[k].warnings[m];
-                const size_t at = w.find(" holds ");
-                if (at != std::string::npos && w.size() > 15 && w.compare(w.size() - 15, 15, " (R-SHARED-002)") == 0) {
-                    const std::string key = w.substr(0, at);
-                    if ((known && !stillOver.count(key)) || !toldWide.insert(key).second) continue;
-                }
-                kept.push_back(std::move(w));
-            }
-            std::reverse(kept.begin(), kept.end());
-            r->results[k].warnings = std::move(kept);
-        }
         for (size_t i = 0; i < r->results.size(); ++i) joined += (i ? "," : "") + ResultJson(r->results[i]);
         json.insert(resultsAt, joined);
     }
