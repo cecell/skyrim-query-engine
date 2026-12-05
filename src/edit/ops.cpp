@@ -11857,7 +11857,11 @@ std::vector<std::string> Editor::WideListWarnings() const {
         Bytes scratch;
         const uint8_t* body;
         size_t size;
-        if (!Document::PlainBody(*rec, &scratch, &body, &size) || size < 1024) continue;  // the smallest record over a limit: 256 IDLA entries are 1024 bytes (an LVLO, a DSTD, an XLRM or an ESCE with its 6-byte header is more, for more entries)
+        if (!Document::PlainBody(*rec, &scratch, &body, &size)) continue;
+        // The smallest record over a limit: 256 IDLA entries are 1024 bytes (an LVLO, a DSTD, an XLRM or an ESCE with its 6-byte header is more,
+        // for more entries). A second LLCT / IDLC needs no long list: the records that hold those lists are read whatever their size.
+        const std::string type = SigText(rec->sig());
+        if (size < 1024 && type != "LVLI" && type != "LVLN" && type != "LVSP" && type != "IDLM" && type != "PACK") continue;
         ParsedBody pb = ParseBody(body, size);
         if (pb.issue != BodyIssue::None && pb.issue != BodyIssue::TrailingBytes) continue;
         for (const CountOverflow& o : CountOverflows(SigText(rec->sig()), pb.subs)) {

@@ -520,6 +520,21 @@ void TestWarnsAfterIdOps() {
     CHECK(f.ed->WideListWarnings().empty());
 }
 
+// A small record with two LLCT (the second-count finding needs no long list) is said at the plugin level too; add-record with
+// two LLCT says count_overflow.
+void TestSmallSecondCount() {
+    Bytes body = Join({Sub("EDID", Str("List")), Sub("LVLD", Bytes{0}), Sub("LVLF", Bytes{1}), Sub("LLCT", Bytes{2}), Entry(0x00012000), Entry(0x00012001),
+                       Sub("LLCT", Bytes{1}), Entry(0x00013000)});
+    Fixture f(OneRecord("LVLI", body));
+    std::vector<std::string> w = f.ed->WideListWarnings();
+    CHECK(w.size() == 1 && Has(w[0], {"Test.esp:000800", "LVLI", "LLCT"}));
+    Bytes base = OneRecord("KYWD", Sub("EDID", Str("K")));
+    Fixture g(base);
+    OpResult r = g.ed->Apply(Op(R"({"op":"add-record","type":"LVLI","edid":"Two","subs":[{"sig":"LLCT","raw":"01"},{"sig":"LVLO","raw":"010000000030010001000000"},{"sig":"LLCT","raw":"01"},{"sig":"LVLO","raw":"010000000031010001000000"}]})"));
+    if (r.ok || r.code != "count_overflow") printf("  add-record with two LLCT: ok=%d %s %s\n", r.ok ? 1 : 0, r.code.c_str(), r.message.c_str());
+    CHECK(!r.ok && r.code == "count_overflow" && Has(r.message, {"LLCT"}) && Same(g.Out(), base));
+}
+
 void TestRuleShipped() {
     const RuleSet& rules = validation_tests::ShippedRules();
     const ValidationRule* r = rules.Find("R-SHARED-002");
@@ -766,5 +781,6 @@ void RunCountWidthTests() {
     cw_tests::TestTwoCountsWayOut();
     cw_tests::TestScanTypes();
     cw_tests::TestWarnsAfterIdOps();
+    cw_tests::TestSmallSecondCount();
     cw_tests::TestRuleShipped();
 }
