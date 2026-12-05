@@ -134,6 +134,11 @@ void ListCounts(const std::string& rt, const std::vector<SubView>& subs, std::ve
                 // A list longer than its count can say is one finding whatever its length (R-SHARED-002 judges how long): a removal
                 // that leaves it over-long does not make a count wrong that was not.
                 if (c.width < 8 && n > WidthMax(c.width)) m.key = field + "|" + Num(v) + "|over";
+                // A fix that writes LLCT = the entries makes the loader's array LLCT + the growth: not one the op would write when that passes 255.
+                if (std::strcmp(c.list, "LVLO") == 0 && c.width == 1 && n <= WidthMax(c.width) && !m.setPath.empty())
+                    if (const LvloGrowth g = LvloGrowthOf(subs, static_cast<int64_t>(n)); g.slots > WidthMax(c.width))
+                        m.noFix = field + " would be " + Num(n) + ", and with it the loader's array has " + Num(g.slots) + " slots (the most the count can say is " + Num(WidthMax(c.width)) +
+                                  "): not fixable (put the entries in level order, or shorten the list)";
             }
         }
     }

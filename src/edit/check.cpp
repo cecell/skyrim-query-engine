@@ -407,7 +407,9 @@ struct Checker {
                             if (const ValidationRule* vr = opt.validation.rules->Find(m.rule)) sev = vr->severity == "info" ? "note" : vr->severity;
                         Finding f = Make(sev.c_str(), "COUNT_MISMATCH", form, type, m.field, m.what, m.game, "");
                         if (!m.setPath.empty()) {
-                            if (m.limit && m.actual > m.limit) {
+                            if (!m.noFix.empty()) {
+                                f.noFix = m.noFix;
+                            } else if (m.limit && m.actual > m.limit) {
                                 f.noFix = m.field + " holds at most " + std::to_string(m.limit) + " and the list has " + std::to_string(m.actual) +
                                           " entries: not fixable (the list is too long for its count; shorten the list)";
                             } else {
