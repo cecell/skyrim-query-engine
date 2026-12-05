@@ -478,6 +478,16 @@ std::string StoredCountText(const std::string& rt, const std::vector<SubView>& s
 
 uint64_t CountInFieldMax(const CountInField& c) { return c.width == 2 ? 0x7FFF : WidthMax(c.width); }  // MGEF's count is a signed 16-bit number
 
+bool CountRuleTypeNamed(const std::string& rt) {
+    static const std::set<std::string> kTypes = {"LVLI", "LVLN", "LVSP", "IDLM", "PACK", "MGEF",
+                                                 // DEST holders
+                                                 "ACTI", "ALCH", "AMMO", "APPA", "ARMO", "BOOK", "CONT", "DOOR", "FLOR", "FURN", "INGR", "KEYM", "LIGH", "MISC",
+                                                 "MSTT", "NPC_", "PROJ", "SCRL", "SLGM", "TACT", "WEAP",
+                                                 // XRMR holders
+                                                 "REFR", "ACHR", "PGRE", "PHZD", "PMIS", "PARW", "PBEA", "PFLA", "PCON", "PBAR", "CELL"};
+    return kTypes.count(rt) != 0;
+}
+
 std::vector<CountOverflow> CountOverflows(const std::string& rt, const std::vector<SubView>& subs) {
     std::vector<CountOverflow> out;
     auto add = [&](const std::string& list, const std::string& count, int width, uint64_t length, uint64_t max, const std::string& unit) {

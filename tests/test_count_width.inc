@@ -492,6 +492,20 @@ void TestTwoCountsWayOut() {
     CHECK(SavesFine(f, "cw_two_counts.esp"));
 }
 
+// The scan at save looks only at the record types the rule names (the keys of R-SHARED-002 in the rule file).
+void TestScanTypes() {
+    const ValidationRule* r = validation_tests::ShippedRules().Find("R-SHARED-002");
+    CHECK(r != nullptr);
+    if (r)
+        for (const std::string& k : r->keys) CHECK(CountRuleTypeNamed(k.substr(0, 4)));
+    CHECK(!CountRuleTypeNamed("KYWD") && !CountRuleTypeNamed("LAND") && !CountRuleTypeNamed("NAVM"));
+    // a record of another type is not scanned (it holds LVLO as no game record does); a named one is
+    Fixture f(OneRecord("KYWD", LeveledBody(300, 0)));
+    CHECK(f.ed->WideListWarnings().empty());
+    Fixture g(OneRecord("LVLN", LeveledBody(300, 0)));
+    CHECK(g.ed->WideListWarnings().size() == 1);
+}
+
 void TestRuleShipped() {
     const RuleSet& rules = validation_tests::ShippedRules();
     const ValidationRule* r = rules.Find("R-SHARED-002");
@@ -736,5 +750,6 @@ void RunCountWidthTests() {
     cw_tests::TestHolderMissing();
     cw_tests::TestForcedCountOfOverLong();
     cw_tests::TestTwoCountsWayOut();
+    cw_tests::TestScanTypes();
     cw_tests::TestRuleShipped();
 }

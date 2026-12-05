@@ -11852,7 +11852,7 @@ std::vector<std::string> Editor::WideListWarnings() const {
     Impl::AllRecords(doc_->root(), &all);
     const std::set<const Node*> skip(edited.begin(), edited.end());
     for (const Node* rec : all) {
-        if (skip.count(rec)) continue;
+        if (skip.count(rec) || !CountRuleTypeNamed(SigText(rec->sig()))) continue;
         Bytes scratch;
         const uint8_t* body;
         size_t size;

@@ -96,6 +96,8 @@ struct CountOverflow {
     std::string what;     // one sentence
     bool second = false;  // not a long list: a second count of a list that has one count (LLCT, IDLC)
 };
+// The record types R-SHARED-002 names (LVLI, LVLN, LVSP, IDLM, PACK, MGEF, the holders of DEST and of XRMR): the others are not scanned.
+bool CountRuleTypeNamed(const std::string& rt);
 std::vector<CountOverflow> CountOverflows(const std::string& rt, const std::vector<SubView>& subs);
 
 // One count that disagrees with its list. `key` names the disagreement (field, stored, actual), so a later check can
