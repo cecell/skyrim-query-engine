@@ -171,6 +171,13 @@ its follower to come, is a warning, not a refusal.
 | `R-PACK-001` | error | a procedure's PKC2 names one of the first PKCU data inputs (255: none) | a set of PKC2, or of PKCU by raw bytes, is checked against the other |
 | `R-SHARED-002` | error | a list is no longer than its count can say: LVLO under LLCT, IDLA under IDLC, DSTD under DEST.count (255), XLRM under XRMR (16383), MGEF ESCE under the signed 16-bit counter_effect_count (32767); counts of 4 bytes cannot be outgrown | an op that would leave such a list longer than it is now is refused while it is over the limit (it may only shrink; at or under the limit it may grow up to it) (`count_overflow`, naming the record, list, count, its width and the length), forced or not; an input that already has one is reported, and an edit that does not lengthen it carries it |
 
+**R-SHARED-002 in `apply`:** an op that leaves a record holding a list longer than its count can say warns (the form, the list, its
+length, the limit, what the game and the Creation Kit lose), once per record and list for the whole `apply`: the last op's warning, and
+none when the list ends at or under the limit. A list that no op in the run warned about (a record the run did not touch, or one
+only a FormID change or a restore touched) is under `plugin_warnings` in the result, a list of texts beside `results` (and on stderr);
+only the record types the rule names are scanned. While a list is over the limit it may only shrink; a forced change or removal of
+its count is refused at the save unless the count is what the record held before the op.
+
 Every op that changes a record is judged, not only these three (`add-record`, `add-condition`, `move-sub`, ...): a new
 finding is refused (`force` passes it), and a copy keeps what its source held. Bytes are judged like values: `set` with
 `raw` or `raw:`, and `add-sub` with `raw`, are refused for a value the game breaks on, so these rules also exist for

@@ -237,7 +237,8 @@ public:
     // held when it came in and what force wrote: a group an add-sub left unfinished, for one. The save refuses them.
     std::vector<std::string> CrashProblems() const;
     // Records no op changed that hold a list longer than its count can say (R-SHARED-002), as warning texts.
-    std::vector<std::string> WideListWarnings() const;
+    // includeWarned: also the records an op warned about (the state as it is now, for a caller that keeps the last warning).
+    std::vector<std::string> WideListWarnings(bool includeWarned = false) const;
     // The refusal text for the shapes CrashProblems lists (a group left unfinished, a list over its count, a second count).
     static std::string CrashRefusalText(const std::vector<std::string>& problems);
     // The refusal Save gives for them ("" when none), for a dry run to say the same.

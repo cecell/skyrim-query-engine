@@ -11886,12 +11886,12 @@ std::vector<std::string> Editor::CountProblems() const {
 
 // The records that hold a list longer than its count can say (R-SHARED-002) and that no op warned about, as warnings: a
 // plugin with one is opened or saved as it is.
-std::vector<std::string> Editor::WideListWarnings() const {
+std::vector<std::string> Editor::WideListWarnings(bool includeWarned) const {
     std::vector<std::string> out;
     std::vector<const Node*> all;
     Impl::AllRecords(doc_->root(), &all);
     for (const Node* rec : all) {
-        if (wideWarned_.count(rec->formId()) || !CountRuleTypeNamed(SigText(rec->sig()))) continue;
+        if ((!includeWarned && wideWarned_.count(rec->formId())) || !CountRuleTypeNamed(SigText(rec->sig()))) continue;
         Bytes scratch;
         const uint8_t* body;
         size_t size;

@@ -881,16 +881,28 @@ bool RunOne(const std::wstring& plugin, const std::vector<skqe::Value>& ops, con
     {
         // The results, as the ops (and then the journal) left them.
         std::string joined;
-        // A list left over its count's limit by several ops is said once per record and list for the whole run (the first op that left it).
-        std::set<std::string> toldWide;
-        for (auto& res : r->results) {
+        // A list left over its count's limit by several ops is said once per record and list for the whole run: the last op's warning
+        // (it has the length the list ends with), and none when the list ends at or under the limit.
+        std::set<std::string> stillOver, toldWide;
+        bool known = false;
+        if (ok) {
+            known = true;
+            for (const std::string& w : s.editor->WideListWarnings(true))
+                if (const size_t at = w.find(" holds "); at != std::string::npos) stillOver.insert(w.substr(0, at));
+        }
+        for (size_t k = r->results.size(); k-- > 0;) {
             std::vector<std::string> kept;
-            for (std::string& w : res.warnings) {
+            for (size_t m = r->results[k].warnings.size(); m-- > 0;) {
+                std::string& w = r->results[k].warnings[m];
                 const size_t at = w.find(" holds ");
-                if (at != std::string::npos && w.size() > 15 && w.compare(w.size() - 15, 15, " (R-SHARED-002)") == 0 && !toldWide.insert(w.substr(0, at)).second) continue;
+                if (at != std::string::npos && w.size() > 15 && w.compare(w.size() - 15, 15, " (R-SHARED-002)") == 0) {
+                    const std::string key = w.substr(0, at);
+                    if ((known && !stillOver.count(key)) || !toldWide.insert(key).second) continue;
+                }
                 kept.push_back(std::move(w));
             }
-            res.warnings = std::move(kept);
+            std::reverse(kept.begin(), kept.end());
+            r->results[k].warnings = std::move(kept);
         }
         for (size_t i = 0; i < r->results.size(); ++i) joined += (i ? "," : "") + ResultJson(r->results[i]);
         json.insert(resultsAt, joined);
