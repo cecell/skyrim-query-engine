@@ -83,18 +83,23 @@ bool ImadSyncedDnam(const std::string& rt, uint16_t formVersion, bool localized,
 // The largest number a counted list's count field can say (the field's width, less the sign bit of a signed count).
 uint64_t CountInFieldMax(const CountInField& c);
 
-// How a leveled list (LVLI, LVLN, LVSP) reads into the loader's array (the Creation Kit's and the game's AddEntry): LLCT free slots are made
-// first, then each LVLO is put in level order. An entry takes a free slot unless an entry placed before it has a STRICTLY higher level (it
-// would have to go in front of that one: the array grows by one then), or no slot is free (it grows too). Equal levels do not grow it. The
-// entry count is one byte, so a list that ends over 255 slots wraps and loses entries; a list within 255 has its empty slots taken out
-// again at the link, and is saved sorted with nothing lost.
+// How a leveled list (LVLI, LVLN, LVSP) reads into the loader's array: the Creation Kit's TESLeveledList::AddEntry (1416b3960; the game's is the same,
+// 1401e33a0), entry by entry. LLCT empty slots are made first. An entry is put in the first slot, from the front, whose level is not above its
+// own: an empty slot (FormID 0) is taken as it is, and one that is reached after a slot of a higher level is not reached: the array then grows by one
+// for the entry, put in front of that slot. An array with no empty slot ahead of the entry grows too. Equal levels do not grow it, and levels are
+// unsigned 16-bit numbers. The entry count is one byte: when the array passes 255 slots the byte wraps, the next entry starts a new one-slot array and
+// the earlier entries are freed, and from then on no slot is free, so every entry grows the array. An array within 255 slots has its empty slots taken
+// out again at the link and is saved sorted with nothing lost.
 struct LvloGrowth {
-    uint64_t entries = 0;     // the LVLO subrecords
-    uint64_t llct = 0;        // the first LLCT (0 when the record has none)
-    uint64_t outOfOrder = 0;  // entries below the highest level placed before them
-    uint64_t slots = 0;       // the array's size after the last one: LLCT + the growth
+    uint64_t entries = 0;      // the LVLO subrecords
+    uint64_t llct = 0;         // the first LLCT (0 when the record has none)
+    uint64_t outOfOrder = 0;   // entries that grow the array because an entry placed before them has a higher level
+    uint64_t pastFree = 0;     // entries that grow it because no slot ahead of them is free
+    uint64_t slots = 0;        // the array's size after the last one, the byte not wrapped: LLCT + the growth
+    uint64_t savedKept = 0;    // when slots > 255: the entries the Creation Kit saves (the last ones, after the wrap and the link), which is its LLCT
 };
-LvloGrowth LvloGrowthOf(const std::vector<SubView>& subs);
+// llctOverride >= 0: the count as it would be written (what a fix would set).
+LvloGrowth LvloGrowthOf(const std::vector<SubView>& subs, int64_t llctOverride = -1);
 
 // A counted list that holds more entries than its count can say (the count would wrap, or be negative): a record the
 // game reads short, and one no op may make longer. Only counts of 1 and 2 bytes (and XRMR's 14 bits) can be outgrown:

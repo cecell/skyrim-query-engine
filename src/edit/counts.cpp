@@ -478,29 +478,73 @@ std::string StoredCountText(const std::string& rt, const std::vector<SubView>& s
 
 uint64_t CountInFieldMax(const CountInField& c) { return c.width == 2 ? 0x7FFF : WidthMax(c.width); }  // MGEF's count is a signed 16-bit number
 
-LvloGrowth LvloGrowthOf(const std::vector<SubView>& subs) {
+LvloGrowth LvloGrowthOf(const std::vector<SubView>& subs, int64_t llctOverride) {
+    struct Slot {
+        uint16_t level = 0;
+        uint32_t form = 0;
+    };
     LvloGrowth g;
     const size_t at = First(subs, "LLCT");
     if (at != SIZE_MAX && subs[at].size >= 1) g.llct = subs[at].data[0];
-    uint64_t slots = g.llct, free = g.llct;
-    bool placed = false;
-    int maxLevel = 0;
+    if (llctOverride >= 0) g.llct = static_cast<uint64_t>(llctOverride);
+    std::vector<Slot> entries;
     for (const SubView& s : subs) {
         if (!Is(s.sig, "LVLO")) continue;
-        ++g.entries;
-        const int level = s.size >= 2 ? static_cast<int16_t>(s.data[0] | s.data[1] << 8) : 0;
-        if (placed && maxLevel > level) {
-            ++g.outOfOrder;
-            ++slots;  // goes in front of a higher one: a slot is made for it, the free ones stay
-        } else if (free) {
-            --free;
-        } else {
-            ++slots;  // no slot is free
-        }
-        if (!placed || level > maxLevel) maxLevel = level;
-        placed = true;
+        Slot e;
+        e.level = s.size >= 2 ? static_cast<uint16_t>(s.data[0] | s.data[1] << 8) : 0;
+        e.form = s.size >= 8 ? static_cast<uint32_t>(LE(s.data + 4, 4)) : 0;
+        entries.push_back(e);
     }
-    g.slots = slots;
+    g.entries = entries.size();
+    // The array as it grows, the byte not wrapped.
+    {
+        std::vector<Slot> arr(g.llct);
+        for (const Slot& e : entries) {
+            size_t i = 0;
+            bool empty = false;
+            while (i < arr.size() && arr[i].level <= e.level) {
+                if (arr[i].form == 0) {
+                    empty = true;
+                    break;
+                }
+                ++i;
+            }
+            if (empty) {
+                arr[i] = e;
+                continue;
+            }
+            ++(i < arr.size() ? g.outOfOrder : g.pastFree);
+            arr.insert(arr.begin() + static_cast<std::ptrdiff_t>(i), e);
+        }
+        g.slots = arr.size();
+    }
+    if (g.slots <= 255) return g;
+    // The same with the byte: it wraps at 256 slots and the next entry starts a new array.
+    std::vector<Slot> arr(g.llct);
+    unsigned cnt = static_cast<unsigned>(g.llct & 0xFF);
+    for (const Slot& e : entries) {
+        size_t i = 0;
+        bool empty = false;
+        while (i < cnt && i < arr.size() && arr[i].level <= e.level) {
+            if (arr[i].form == 0) {
+                empty = true;
+                break;
+            }
+            ++i;
+        }
+        if (empty) {
+            arr[i] = e;
+            continue;
+        }
+        std::vector<Slot> grown(static_cast<size_t>(cnt) + 1);
+        for (size_t k = 0; k < i && k < arr.size(); ++k) grown[k] = arr[k];
+        grown[i] = e;
+        for (size_t k = i; k < cnt && k < arr.size(); ++k) grown[k + 1] = arr[k];
+        arr = std::move(grown);
+        cnt = (cnt + 1) & 0xFF;
+    }
+    for (size_t k = 0; k < cnt && k < arr.size(); ++k) g.savedKept += arr[k].form != 0;
+    g.savedKept &= 0xFF;
     return g;
 }
 
@@ -569,10 +613,15 @@ std::vector<CountOverflow> CountOverflows(const std::string& rt, const std::vect
             o.width = c.width;
             o.length = g.slots;
             o.max = max;
-            o.what = rt + " LVLO: " + Num(g.entries) + " entries under LLCT " + Num(g.llct) + " need " + Num(g.slots) + " slots in the array the loader builds (" +
-                     Num(g.slots - g.llct) + " of them grow it: " + Num(g.outOfOrder) + " entries are below the highest level before them, the others are past the free slots) and " +
-                     c.count + " (" + bytes(c.width) + ") can say at most " + Num(max) + "; the count byte wraps (it ends as " + Num(g.slots % 256) + ") and entries are lost: the Creation Kit keeps only the last " +
-                     Num(g.slots % 256) + ", and in the game the entry that passes 256 frees the earlier ones";
+            const uint64_t grows = g.outOfOrder + g.pastFree;
+            std::string why;
+            if (g.outOfOrder) why += g.outOfOrder == 1 ? "1 entry is below the highest level before it" : Num(g.outOfOrder) + " entries are below the highest level before them";
+            if (g.pastFree) why += (why.empty() ? "" : ", ") + (g.pastFree == 1 ? std::string("1 is past the free slots") : Num(g.pastFree) + " are past the free slots");
+            o.what = rt + " LVLO: " + Num(g.entries) + (g.entries == 1 ? " entry" : " entries") + " under LLCT " + Num(g.llct) + " need " + Num(g.slots) +
+                     " slots in the array the loader builds (" + Num(grows) + (grows == 1 ? " of them grows it" : " of them grow it") + (why.empty() ? "" : ": " + why) + ") and " + c.count +
+                     " (" + bytes(c.width) + ") can say at most " + Num(max) + "; the count byte wraps and entries are lost: the Creation Kit saves LLCT " + Num(g.savedKept) +
+                     " with the last " + (g.savedKept == 1 ? std::string("entry") : Num(g.savedKept) + " entries") +
+                     " (when the byte passes 256 the loader starts a new array, and every entry after it grows that one too), and in the game the entry that passes 256 frees the earlier ones";
             out.push_back(std::move(o));
             continue;
         }
