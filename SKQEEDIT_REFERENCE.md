@@ -199,8 +199,8 @@ still break one (`check` says which).
 
 The game and the Creation Kit read an ECZN's DATA `max_level` as 0 on a record below form version 39. An op that leaves such a
 record with a max level it did not have before (`set` of the value, a raw `set` of DATA, any op that writes it) raises the
-record's form version to 44, what the Creation Kit writes every record at (to 43 in an older-format plugin, HEDR 0.94, which upgrade-le then brings to 44 like any record from 40 up): nothing else of the header or the record changes. The
-result says so in a warning ("raised from form version N to 44", or 43 in an older-format plugin) (the result's JSON carries warnings and notes, not ripples), and
+record's form version to 44, what the Creation Kit writes every record at (to 43 in a plugin upgrade-le accepts, HEDR 0.94, which then brings it to 44 like any record from 40 up; any other HEDR gets 44): nothing else of the header or the record changes. The
+result says so in a warning ("raised from form version N to 44", or 43 in an HEDR 0.94 plugin) (the result's JSON carries warnings and notes, not ripples), and
 the journal has the header change as a ripple of the op, with its reason. `check` reports an input ECZN below form version 39 that
 holds a max level (`B-ECZN-004`, a warning: the game reads it as 0). A max level of 0, another field, another record type, and a record at form version 39 or above change nothing. A raise is not undone by a later op (a `set` of the max level to 0 afterwards leaves the record at 44): only Undo gives the old version back.
 

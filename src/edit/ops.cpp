@@ -3069,8 +3069,8 @@ struct Editor::Impl {
 
     // An encounter zone's max level (the last byte of DATA's optional tail) is zero for the game and the Creation Kit on a
     // record below form version 39: they read it as 0 whatever it holds. An op that leaves a record of that age with a max level
-    // it did not have before raises the record's form version to 44, what the Creation Kit writes every record at (43 in an older
-    // format, HEDR 0.94, whose records upgrade-le brings to 44 later), so the value is read as written. Only that: the other header fields, the body and every other record keep what they have; a
+    // it did not have before raises the record's form version to 44, what the Creation Kit writes every record at (43 in a plugin upgrade-le
+    // accepts, HEDR 0.94, whose records it brings to 44 later: at 44 it would find nothing to convert), so the value is read as written. Only that: the other header fields, the body and every other record keep what they have; a
     // max level of 0, or an op that did not change it, changes nothing. (Told in a warning and as a ripple of the op.)
     bool RaiseEcznVersions(const NodePtr& before) {
         if (!before || before.get() == &doc.root()) return true;
@@ -3098,7 +3098,7 @@ struct Editor::Impl {
                 }
             return 0;
         };
-        const uint8_t target = IsLeFormat() ? 43 : 44;
+        const uint8_t target = IsUpgradeLeHedr(e.version_) ? 43 : 44;
         for (const Node* rec : candidates) {
             if (wasSet.count(rec)) continue;
             bool hasNow = false;

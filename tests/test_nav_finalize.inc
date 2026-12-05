@@ -3350,6 +3350,9 @@ void TestFinParentOfCopiedDoor() {
     CHECK(r.ok);
     if (!f.ed->CrashProblems().empty()) printf("  refused: %s\n", f.ed->CrashProblems()[0].c_str());
     CHECK(f.ed->CrashProblems().empty());
+    CHECK(HasWarning(r, "carries findings its source record holds"));
+    // the cell the output holds is the mod's copy (its height data), not the master's
+    CHECK(BytesOf(f.Out(), 0x00000200, "MHDT").size() == 1028);
 }
 
 void RunNavFinalizeTests() {

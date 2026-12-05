@@ -71,6 +71,10 @@ struct LeUpgradeResult {
 bool UpgradeLe(Document& doc, const PatternCatalog& catalog, const FieldOrder& order, const LeUpgradeOptions& opt,
                LeUpgradeResult* out, std::string* error);
 
+// The HEDR version upgrade-le accepts: 0.94 (what a Skyrim LE plugin carries). The one test the upgrade and the ops that
+// must leave it a record to convert share.
+inline bool IsUpgradeLeHedr(float version) { return version >= 0.935f && version < 0.945f; }
+
 // The rule names, for help and tests.
 const char* LeUpgradeRuleHelp();
 

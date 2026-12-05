@@ -174,7 +174,7 @@ B-DUAL-001,warning,flags_known_bits,expr,DUAL.DATA,[5],inherit_scale,v & ~0x7 ==
 B-ECZN-001,warning,sentinel,expr,ECZN.DATA,[2]/opt[0],rank,v >= -1,it must be at least -1,,
 B-ECZN-002,warning,flags_known_bits,expr,ECZN.DATA,[2]/opt[2],flags,v & ~0x7 == 0,it must use no flag bits outside 0x7,,
 B-ECZN-003,info,sentinel,expr,ECZN.DATA,[2]/opt[3],max_level,v == 0 or v >= 1,it must be 0 or at least 1,,
-B-ECZN-004,warning,cross_field,expr,ECZN.DATA,[2]/opt[3],max_level,v == 0 or f('Record Header.form_version') >= 39,it must be 0 on a record below form version 39 (the game reads it as 0 there),The game and the Creation Kit read an encounter zone's max level as 0 on a record below form version 39: the value is ignored. An op that writes it raises the record to form version 44.,
+B-ECZN-004,warning,cross_field,expr,ECZN.DATA,[2]/opt[3],max_level,v == 0 or f('Record Header.form_version') >= 39,it must be 0 on a record below form version 39 (the game reads it as 0 there),The game and the Creation Kit read an encounter zone's max level as 0 on a record below form version 39: the value is ignored. An op that writes it raises the record to form version 44 (43 in a Skyrim LE plugin, HEDR 0.94, which upgrade-le brings to 44 later).,
 B-EFSH-001,warning,enum,expr,EFSH.DATA,[2],membrane_src_blend_mode,"v in {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}","it must be one of 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 or 11",,
 B-EFSH-002,warning,enum,expr,EFSH.DATA,[30],membrane_dest_blend_mode,"v in {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}","it must be one of 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 or 11",,
 B-EFSH-003,warning,enum,expr,EFSH.DATA,[31],particle_src_blend_mode,"v in {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11}","it must be one of 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 or 11",,

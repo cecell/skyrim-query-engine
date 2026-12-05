@@ -134,6 +134,17 @@ void TestEcznRaiseLe() {
         CHECK(VersionOf(f.Out(), 0x01000800) == 44);  // upgrade-le's rule: a record of 40 or above is written at 44
         CHECK(BytesOf(f.Out(), 0x01000800, "DATA").size() == 12 && BytesOf(f.Out(), 0x01000800, "DATA")[11] == 9);
     }
+    {   // an HEDR that is neither 0.94 nor Special Edition (1.0): upgrade-le would refuse it, so no 43: it gets 44
+        Bytes data = Join({U32Bytes(0), U32Bytes(0), Bytes{0, 1, 0, 0}});
+        Bytes odd = Join({Rec("TES4", 0, 0, Join({Sub("HEDR", Hedr(1.0f, 1, 0x900)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0))}), 43),
+                          Group(Label("ECZN"), 0, Rec("ECZN", 0, 0x01000800, Join({Sub("EDID", Str("Z")), Sub("DATA", data)}), 38))});
+        Fixture f(odd);
+        OpResult r = f.ed->Apply(Op((std::string(R"({"op":"set","form":")") + kF + R"(","field":"DATA[2].max_level","value":9})").c_str()));
+        if (!r.ok) printf("  set max_level (HEDR 1.0): %s %s\n", r.code.c_str(), r.message.c_str());
+        CHECK(r.ok);
+        CHECK(VersionOf(f.Out(), 0x01000800) == 44);
+        CHECK(HasWarning(r, "raised from form version 38 to 44"));
+    }
     {   // the Special Edition case is still 44
         Fixture f(EcznPlugin(38, 0));
         OpResult r = f.ed->Apply(Op((std::string(R"({"op":"set","form":")") + kF + R"(","field":"DATA[2].max_level","value":9})").c_str()));

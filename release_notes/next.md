@@ -14,4 +14,9 @@ Draft for the next release (version number not set yet).
 - **ECZN max level:** a `set` (or any op) that writes a max level on an ECZN below form version 39, where the game reads it as 0, raises that record to form version 44 (warning, ripple, journaled); nothing else changes.
 
 - **ECZN max level:** a `set` (or any op) that writes a max level on an ECZN below form version 39, where the game reads it as 0, raises that record to form version 44, or 43 in an older-format (HEDR 0.94) plugin (warning, ripple, journaled); nothing else changes.
+
+- **ECZN max level:** a `set` (or any op) that writes a max level on an ECZN below form version 39, where the game reads it as 0, raises that record to form version 44, or 43 in an HEDR 0.94 plugin (the only format upgrade-le takes; warning, ripple, journaled); nothing else changes.
+- **check B-ECZN-004:** a new warning for an ECZN below form version 39 that holds a max level (the game reads it as 0; an op that writes the level raises the record, see above).
+- **finalize-navmesh and a parent's finding:** a persistent cell (or other parent) a door's copy brings along now counts the finding it holds in the mod's copy as the input's own, like the door's: the save accepts it, with a "carries findings" warning, instead of refusing it.
+- **restore:** a rollback plan that changes a record and removes or re-heads another child of the same group no longer reads freed memory (a read only; the file it wrote was right).
 - **finalize-navmesh and crash findings:** a door the op writes from a mod that is not a master of the output, and a door of an added master that has the object ID of one of the plugin's own records, are no longer refused for the mod's own finding; the op says it carries the finding.

@@ -1159,7 +1159,7 @@ struct Upgrader {
                 }
             }
         }
-        if (!haveHedr || !(version >= 0.935f && version < 0.945f)) {
+        if (!haveHedr || !IsUpgradeLeHedr(version)) {
             char vt[32];
             snprintf(vt, sizeof(vt), "%.2f", version);
             *error = haveHedr ? std::string("HEDR version ") + vt + ": upgrade-le converts Skyrim LE plugins (HEDR 0.94) only"
