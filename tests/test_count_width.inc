@@ -900,6 +900,113 @@ void TestWarningKeys() {
     CHECK(all.find("Test.esp:000900 LVLI: LVLI LVLO holds 299 entries") != std::string::npos);  // A, under the FormID it has
 }
 
+// ---- the LVLO grow rule --------------------------------------------------------------------------------------------------
+
+Bytes LvloAt(int level, uint32_t id) {
+    return Sub("LVLO", Join({Bytes{static_cast<uint8_t>(level), static_cast<uint8_t>(level >> 8), 0, 0}, U32Bytes(id), Bytes{1, 0, 0, 0}}));
+}
+
+// A leveled list with these levels in this order and this LLCT.
+Bytes ListOf(uint8_t llct, const std::vector<int>& levels) {
+    Bytes b = Join({Sub("EDID", Str("List")), Sub("LVLD", Bytes{0}), Sub("LVLF", Bytes{1}), Sub("LLCT", Bytes{llct})});
+    uint32_t id = 0x00012000;
+    for (int level : levels) {
+        const Bytes e = LvloAt(level, id++);
+        b.insert(b.end(), e.begin(), e.end());
+    }
+    return b;
+}
+
+// The findings of R-SHARED-002 of a plugin with one list of this type, as texts.
+std::vector<std::string> GrowthFindings(const char* type, const Bytes& body) {
+    std::vector<std::string> out;
+    for (const Finding& f : validation_tests::Validate(OneRecord(type, body), {"R-SHARED-002"}).findings)
+        if (f.code == "R-SHARED-002") out.push_back(f.what);
+    return out;
+}
+
+const char* const kAddLevel60 = R"({"op":"add-sub","form":"Test.esp:000800","sig":"LVLO","raw":"3C0000000030010001000000"})";
+const char* const kAddLevel60Force = R"({"op":"add-sub","form":"Test.esp:000800","sig":"LVLO","raw":"3C0000000030010001000000","force":true})";
+
+// The Creation Kit's own run: LLCT 200, one entry of level 100, then 199 of level 1: 399 slots, byte 143, the last 143 kept.
+void TestGrowthCkRun() {
+    std::vector<int> levels = {100};
+    for (int i = 0; i < 199; ++i) levels.push_back(1);
+    const Bytes body = ListOf(200, levels);
+    for (const char* type : {"LVLI", "LVLN", "LVSP"}) {
+        const std::vector<std::string> f = GrowthFindings(type, body);
+        CHECK(f.size() == 1);
+        if (!f.empty()) CHECK(Has(f[0], {"200 entries under LLCT 200", "399 slots", "199 of them grow it", "ends as 143", "last 143"}));
+    }
+    // an add is refused, forced or not; a removal that still leaves it over is fine (and warns), and then no add either
+    const Bytes in = OneRecord("LVLI", body);
+    Fixture f(in);
+    CHECK(Refused(f, in, kAddLvlo, {"Test.esp:000800", "LVLO", "slots", "R-SHARED-002"}));
+    Fixture g(in);
+    CHECK(Refused(g, in, kAddLvloForce, {"LVLO", "slots"}));
+    Fixture h(in);
+    OpResult r = h.ed->Apply(Op(R"({"op":"remove-sub","form":"Test.esp:000800","sig":"LVLO","occurrence":5})"));
+    CHECK(r.ok && WarningsAbout(r, "R-SHARED-002") == 1);
+    CHECK(Refused(h, h.Out(), kAddLvlo, {"LVLO", "slots"}));
+}
+
+// A sorted list of 255 is fine; an unsorted list within the limit is fine (a note only).
+void TestGrowthWithinTheLimit() {
+    std::vector<int> sorted;
+    for (int i = 0; i < 255; ++i) sorted.push_back(1 + i / 5);
+    const Bytes ok = OneRecord("LVLI", ListOf(255, sorted));
+    CHECK(Findings(ok) == 0);
+    {
+        Fixture f(ok);
+        CHECK(Refused(f, ok, kAddLvlo, {"LVLO", "256"}));  // sorted: the entries themselves are 256
+    }
+    // the Creation Kit's first case: LLCT 10, 6 of the entries grow it: 16 slots, saved sorted with nothing lost
+    const Bytes unsorted = OneRecord("LVLI", ListOf(10, {20, 5, 5, 30, 1, 2, 3, 40, 10, 50}));
+    CHECK(Findings(unsorted) == 0);
+    CHECK(validation_tests::Rule(validation_tests::Validate(unsorted, {"C-LVLI-006"}), "C-LVLI-006") == 1);
+    CHECK(validation_tests::Rule(validation_tests::Validate(ok, {"C-LVLI-006"}), "C-LVLI-006") == 0);
+    Fixture f(unsorted);
+    CHECK(f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"LVLD","value":7})")).ok);
+    CHECK(SavesFine(f, "cw_unsorted_ok.esp"));
+    // equal levels do not grow it: 12 entries of repeated levels
+    CHECK(GrowthFindings("LVLI", ListOf(12, {1, 1, 1, 5, 5, 5, 5, 10, 10, 20, 20, 20})).empty());
+}
+
+// Synthesis.esp's Skyrim.esm:10DF64 has 171 entries and LLCT 171, unsorted: 311 slots, the Creation Kit keeps 55.
+void TestGrowthSynthesisShape() {
+    std::vector<int> levels = {24, 32, 40};
+    for (int i = 0; i < 140; ++i) levels.push_back(1);
+    for (int i = 0; i < 28; ++i) levels.push_back(40 + i);
+    CHECK(levels.size() == 171);
+    const Bytes body = ListOf(171, levels);
+    for (const char* type : {"LVLI", "LVLN", "LVSP"}) {
+        const std::vector<std::string> f = GrowthFindings(type, body);
+        CHECK(f.size() == 1);
+        if (!f.empty()) CHECK(Has(f[0], {"171 entries under LLCT 171", "311 slots", "ends as 55", "last 55"}));
+    }
+}
+
+// Ops: a list that makes 255 slots takes no entry that makes 256, whatever its level; shortening it frees room.
+void TestGrowthOps() {
+    std::vector<int> levels = {50};
+    for (int i = 0; i < 55; ++i) levels.push_back(1);
+    for (int i = 0; i < 144; ++i) levels.push_back(50 + i);
+    CHECK(levels.size() == 200);
+    for (const char* type : {"LVLI", "LVLN", "LVSP"}) {
+        const Bytes in = OneRecord(type, ListOf(200, levels));
+        CHECK(GrowthFindings(type, ListOf(200, levels)).empty());  // 200 + 55 = 255
+        Fixture f(in);
+        CHECK(Refused(f, in, kAddLevel60, {"Test.esp:000800", type, "256 slots"}));
+        Fixture g(in);
+        CHECK(Refused(g, in, kAddLevel60Force, {type, "256 slots"}));
+    }
+    // a removal of an entry that grew the array frees a slot for another
+    Fixture f(OneRecord("LVLI", ListOf(200, levels)));
+    CHECK(f.ed->Apply(Op(R"({"op":"remove-sub","form":"Test.esp:000800","sig":"LVLO","occurrence":5})")).ok);
+    CHECK(f.ed->Apply(Op(kAddLevel60)).ok);
+    CHECK(SavesFine(f, "cw_grow_ok.esp"));
+}
+
 void TestRuleShipped() {
     const RuleSet& rules = validation_tests::ShippedRules();
     const ValidationRule* r = rules.Find("R-SHARED-002");
@@ -1159,5 +1266,9 @@ void RunCountWidthTests() {
     cw_tests::TestNotesFollowTheRecord();
     cw_tests::TestInheritedUndone();
     cw_tests::TestWarningKeys();
+    cw_tests::TestGrowthCkRun();
+    cw_tests::TestGrowthWithinTheLimit();
+    cw_tests::TestGrowthSynthesisShape();
+    cw_tests::TestGrowthOps();
     cw_tests::TestRuleShipped();
 }
