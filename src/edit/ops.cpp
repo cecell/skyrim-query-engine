@@ -3006,17 +3006,24 @@ struct Editor::Impl {
             // A list longer than its count can say that the op made (or made longer) is count_overflow, whatever else disagrees with
             // it: no force writes it (R-SHARED-002, judged again by CrashGuard and the check after this one).
             {
-                std::map<std::string, size_t> had;
-                if (auto it = oldById.find(id); it != oldById.end())
-                    for (const Node* o : it->second)
-                        if (o->sig() == rec->sig()) had = CrashCountsOf(*o);
+                // (as the check after this one: a list is new when the record held fewer of the finding, or is longer than the most it may be)
+                std::map<std::string, size_t> had, allowed;
+                for (const Node* o : beforeRecs) {
+                    std::vector<CrashIssue> was;
+                    had = CrashCountsOf(*o, &was);
+                    for (const CrashIssue& w : was)
+                        if (w.amount) allowed[w.key] = std::max(allowed[w.key], w.amount);
+                }
+                const std::string amtKey2 = kCrashAmountKey;
+                if (auto ca = e.crashAllowed_.find(id); ca != e.crashAllowed_.end())
+                    for (const auto& [k, v] : ca->second)
+                        if (k.rfind(amtKey2, 0) == 0) allowed[k.substr(amtKey2.size())] = v;
                 std::vector<CrashIssue> now;
                 std::map<std::string, size_t> seen;
                 CrashCountsOf(*rec, &now);
                 for (const CrashIssue& i : now)
-                    if (i.hard && ++seen[i.key] > (had.count(i.key) ? had.at(i.key) : size_t{0}))
-                        return Fail(i.code, FormKey(id) + " " + SigText(rec->sig()) + ": the " + opName + " would leave a list longer than its count can say: " + i.what +
-                                                " (R-SHARED-002); no force writes it (shorten the list)");
+                    if (i.hard && (++seen[i.key] > (had.count(i.key) ? had.at(i.key) : size_t{0}) || (i.amount && i.amount > allowed[i.key])))
+                        return Fail(i.code, OverflowText(FormKey(id), i));
             }
             if (force) {
                 for (const CountMismatch& x : fresh) e.countsForced_[id].insert(x.key);
@@ -3047,6 +3054,13 @@ struct Editor::Impl {
                                               " (force writes it; saving is refused until it holds)");
         }
         return true;
+    }
+
+    // The refusal of a list longer than its count can say (R-SHARED-002), in one wording wherever it comes from.
+    static std::string OverflowText(const std::string& form, const CrashIssue& i) {
+        return form + ": " + i.what + " (" + i.rule + "); " +
+               (i.value.find(" twice") != std::string::npos ? "no force writes it (a list has one count: remove the second one first)"
+                                                            : "no force writes a list its count cannot hold (shorten the list)");
     }
 
     // How many findings of each kind (CrashIssue::key: rule, subrecord and what was found) a record holds.
@@ -3260,7 +3274,7 @@ struct Editor::Impl {
                 } else if (opName == "add-sub" && i.incomplete) {
                     // judged by CrashGuard (the leader added alone); the save refuses the record until it is whole
                 } else {
-                    if (i.hard) return Fail(i.code, "the " + opName + " would leave a list longer than its count can say: " + text + "; no force writes it (shorten the list)");
+                    if (i.hard) return Fail(i.code, OverflowText(FormKey(id), i));
                     return Fail(i.code, "the " + opName + " would leave the record in a shape the game breaks on: " + text + "; force writes it anyway");
                 }
             }

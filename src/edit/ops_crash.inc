@@ -21,7 +21,7 @@
             } else if (force && !i.hard) {
                 Warn(text + " (written: force" + (std::strcmp(i.code, "linked_subrecord") == 0 ? "; saving is still refused until the group is whole" : i.never ? "; saving is still refused" : "") + ")");
             } else {
-                if (i.hard) return Fail(i.code, text + "; no force writes a list its count cannot hold (shorten the list)");
+                if (i.hard) return Fail(i.code, OverflowText(formText, i));
                 const bool follower = std::strcmp(i.code, "linked_subrecord") == 0;
                 return Fail(i.code, text + (follower ? "; a leader and its followers go and come together (remove-sub of the leader takes its followers along; add the leader before its follower), or force" : "; force writes it anyway"));
             }
