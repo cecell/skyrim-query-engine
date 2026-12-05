@@ -936,7 +936,7 @@ void TestGrowthCkRun() {
     for (const char* type : {"LVLI", "LVLN", "LVSP"}) {
         const std::vector<std::string> f = GrowthFindings(type, body);
         CHECK(f.size() == 1);
-        if (!f.empty()) CHECK(Has(f[0], {"200 entries under LLCT 200", "399 slots", "199 of them grow it", "ends as 143", "last 143"}));
+        if (!f.empty()) CHECK(Has(f[0], {"200 entries under LLCT 200", "399 slots", "199 of them grow it", "saves LLCT 143", "last 143 entries"}));
     }
     // an add is refused, forced or not; a removal that still leaves it over is fine (and warns), and then no add either
     const Bytes in = OneRecord("LVLI", body);
@@ -972,20 +972,6 @@ void TestGrowthWithinTheLimit() {
     CHECK(GrowthFindings("LVLI", ListOf(12, {1, 1, 1, 5, 5, 5, 5, 10, 10, 20, 20, 20})).empty());
 }
 
-// Synthesis.esp's Skyrim.esm:10DF64 has 171 entries and LLCT 171, unsorted: 311 slots, the Creation Kit keeps 55.
-void TestGrowthSynthesisShape() {
-    std::vector<int> levels = {24, 32, 40};
-    for (int i = 0; i < 140; ++i) levels.push_back(1);
-    for (int i = 0; i < 28; ++i) levels.push_back(40 + i);
-    CHECK(levels.size() == 171);
-    const Bytes body = ListOf(171, levels);
-    for (const char* type : {"LVLI", "LVLN", "LVSP"}) {
-        const std::vector<std::string> f = GrowthFindings(type, body);
-        CHECK(f.size() == 1);
-        if (!f.empty()) CHECK(Has(f[0], {"171 entries under LLCT 171", "311 slots", "ends as 55", "last 55"}));
-    }
-}
-
 // Ops: a list that makes 255 slots takes no entry that makes 256, whatever its level; shortening it frees room.
 void TestGrowthOps() {
     std::vector<int> levels = {50};
@@ -1005,6 +991,176 @@ void TestGrowthOps() {
     CHECK(f.ed->Apply(Op(R"({"op":"remove-sub","form":"Test.esp:000800","sig":"LVLO","occurrence":5})")).ok);
     CHECK(f.ed->Apply(Op(kAddLevel60)).ok);
     CHECK(SavesFine(f, "cw_grow_ok.esp"));
+}
+
+// ---- review 1 of lvlo-grow ---------------------------------------------------------------------------------------------
+
+std::vector<int> SynthesisLevels() {  // Skyrim.esm:10DF64 as Synthesis.esp holds it (171 entries)
+    std::vector<int> levels = {24, 32, 40};
+    for (int lv : {1, 8, 16, 24, 32, 40})
+        for (int i = 0; i < 28; ++i) levels.push_back(lv);
+    return levels;
+}
+
+std::vector<int> LevelsOf(const Bytes& file) {
+    std::vector<int> out;
+    for (const auto& s : SubsOf(file, 0x01000800))
+        if (s.first == "LVLO" && s.second.size() >= 2) out.push_back(s.second[0] | s.second[1] << 8);
+    return out;
+}
+
+// A sorted list one below the limit takes its 255th entry wherever its level puts it (the entry is judged where it is placed).
+void TestSortedAddAt254() {
+    std::vector<int> sorted;
+    for (int i = 0; i < 254; ++i) sorted.push_back(1 + i / 5);
+    const Bytes in = OneRecord("LVLI", ListOf(254, sorted));
+    CHECK(Findings(in) == 0);
+    for (const char* hex : {"320000000030010001000000", "010000000030010001000000", "330000000030010001000000", "E8030000" "0030010001000000"}) {
+        const std::string op = std::string("{\"op\":\"add-sub\",\"form\":\"Test.esp:000800\",\"sig\":\"LVLO\",\"raw\":\"") + hex + "\"}";
+        Fixture f(in);
+        OpResult r = f.ed->Apply(Op(op.c_str()));
+        if (!r.ok) printf("  add at 254 (%s): %s %s\n", hex, r.code.c_str(), r.message.c_str());
+        CHECK(r.ok);
+        CHECK(LvloCount(f.Out()) == 255 && NumOf(f.Out(), 0x01000800, "LLCT") == 255);
+        CHECK(validation_tests::Rule(validation_tests::Validate(f.Out(), {"C-LVLI-006"}), "C-LVLI-006") == 0);
+        CHECK(Findings(f.Out()) == 0);
+        CHECK(SavesFine(f, "cw_sorted254.esp"));
+    }
+    {  // named values: a zero entry goes in first, its values after; the level puts it in place
+        Fixture f(in);
+        OpResult r = f.ed->Apply(Op(R"({"op":"add-sub","form":"Test.esp:000800","sig":"LVLO","value":{"level":30,"reference":"Skyrim.esm:013000","count":1}})"));
+        if (!r.ok) printf("  named add at 254: %s %s\n", r.code.c_str(), r.message.c_str());
+        CHECK(r.ok && LvloCount(f.Out()) == 255);
+        CHECK(validation_tests::Rule(validation_tests::Validate(f.Out(), {"C-LVLI-006"}), "C-LVLI-006") == 0);
+    }
+    {  // and the 256th is refused
+        Fixture f(in);
+        CHECK(f.ed->Apply(Op(kAddLvlo)).ok);
+        CHECK(Refused(f, f.Out(), kAddLvlo, {"LVLO", "256"}));
+    }
+}
+
+// copy-as-override that adds a master, landing on the FormID the plugin's own record just left: the copy's own notes stand.
+void TestCopyOntoVacatedId() {
+    const auto temp = TestTemp() / L"skqeedit_cw_vacated";
+    std::filesystem::create_directories(temp / L"data");
+    auto edid = [](const char* s) { return Join({Sub("EDID", Str(s))}); };
+    WriteBytes(temp / L"data" / L"Skyrim.esm", PluginWith({}, {{"KYWD", 0x800, edid("S")}}, 0x801));
+    WriteBytes(temp / L"data" / L"Base.esm", PluginWith({}, {{"LVLI", 0x800, LeveledBody(3, 5)}}, 0x801));
+    const std::string from = JsonPath(temp / L"data" / L"Base.esm");
+    Fixture f(OneRecord("LVLI", LeveledBody(3, 3)));
+    f.ed->SetDataFolder((temp / L"data").wstring());
+    OpResult r = f.ed->Apply(Op((R"({"op":"copy-as-override","from":")" + from + R"(","form":"Base.esm:000800"})").c_str()));
+    if (!r.ok) printf("  copy onto a vacated FormID: %s %s\n", r.code.c_str(), r.message.c_str());
+    CHECK(r.ok);
+    CHECK(f.ed->CountProblems().empty());
+    CHECK(SavesFine(f, "cw_vacated.esp"));
+    std::error_code ec;
+    std::filesystem::remove_all(temp, ec);
+}
+
+// A save in the middle of a session makes the saved plugin the one a forced count is judged against.
+void TestForcedCountAfterSave() {
+    Fixture f(TwoRecords("LVLI", LeveledBody(300, 44), 0x01000801, LeveledBody(300, 7), 0x01000802));
+    CHECK(f.ed->Apply(Op(R"({"op":"change-formid","form":"Test.esp:000801","objectId":"000900"})")).ok);
+    CHECK(f.ed->Apply(Op(R"({"op":"change-formid","form":"Test.esp:000802","objectId":"000801"})")).ok);
+    CHECK(SavesFine(f, "cw_mid_save.esp"));
+    CHECK(ForceCount(f, "Test.esp:000900", "LLCT", 7));
+    CHECK(SaveRefused(f, "cw_after_save.esp", "LLCT"));
+    // the count put back to what the saved plugin held is fine
+    CHECK(ForceCount(f, "Test.esp:000900", "LLCT", 44));
+    CHECK(SavesFine(f, "cw_after_save2.esp"));
+}
+
+// The wrap as the loader does it, entry by entry: Synthesis's 10DF64 is saved as LLCT 83 with the last 83 entries (the Creation Kit
+// resaved a list of this shape); the Creation Kit's own example as 143.
+void TestWrapSimulation() {
+    const Bytes body = ListOf(171, SynthesisLevels());
+    for (const char* type : {"LVLI", "LVLN", "LVSP"}) {
+        const std::vector<std::string> f = GrowthFindings(type, body);
+        CHECK(f.size() == 1);
+        if (!f.empty()) CHECK(Has(f[0], {"171 entries under LLCT 171", "311 slots", "saves LLCT 83", "last 83 entries"}));
+    }
+    std::vector<int> ck = {100};
+    for (int i = 0; i < 199; ++i) ck.push_back(1);
+    const std::vector<std::string> g = GrowthFindings("LVLI", ListOf(200, ck));
+    CHECK(g.size() == 1 && Has(g[0], {"399 slots", "saves LLCT 143", "last 143 entries"}));
+    // a sorted list over the limit: LLCT wrapped to 44, 300 entries: the last 44
+    const std::vector<std::string> h = GrowthFindings("LVLI", LeveledBody(300, 44));
+    CHECK(h.size() == 1 && Has(h[0], {"300 entries"}));
+    // LLCT 252: four entries grow the array to 256 (the byte wraps), then two in order: every entry after the wrap grows too, so the
+    // Creation Kit saves LLCT 2 (slots % 256 would say 0)
+    const std::vector<std::string> k = GrowthFindings("LVLI", ListOf(252, {10, 1, 1, 1, 1, 20, 30}));
+    CHECK(k.size() == 1 && Has(k[0], {"256 slots", "saves LLCT 2 "}));
+}
+
+// The levels are unsigned 16-bit numbers, as the Creation Kit compares them.
+void TestUnsignedLevels() {
+    std::vector<int> big = {65535};
+    for (int i = 0; i < 254; ++i) big.push_back(1);
+    const std::vector<std::string> f = GrowthFindings("LVLI", ListOf(255, big));
+    CHECK(f.size() == 1 && Has(f[0], {"509 slots"}));
+    // 1, then 40000: in order, no note
+    const Bytes ordered = OneRecord("LVLI", ListOf(2, {1, 40000}));
+    CHECK(validation_tests::Rule(validation_tests::Validate(ordered, {"C-LVLI-006"}), "C-LVLI-006") == 0);
+    // a sorted list with a level of 40000: an entry of level 20000 goes before it
+    Fixture g(ordered);
+    OpResult r = g.ed->Apply(Op(R"({"op":"add-sub","form":"Test.esp:000800","sig":"LVLO","raw":"204E00000030010001000000"})"));
+    CHECK(r.ok);
+    CHECK(LevelsOf(g.Out()) == (std::vector<int>{1, 20000, 40000}));
+}
+
+// A slot with FormID 0 is empty to the loader: a later entry at or above its level takes it instead of a slot of its own.
+void TestFormIdZeroSlots() {
+    Bytes body = Join({Sub("EDID", Str("List")), Sub("LVLD", Bytes{0}), Sub("LVLF", Bytes{1}), Sub("LLCT", Bytes{254}), LvloAt(32767, 0x00012000), LvloAt(1, 0), LvloAt(1, 0x00012002)});
+    CHECK(GrowthFindings("LVLI", body).empty());  // 255 slots: the third entry overwrites the empty one
+    Bytes body2 = Join({Sub("EDID", Str("List")), Sub("LVLD", Bytes{0}), Sub("LVLF", Bytes{1}), Sub("LLCT", Bytes{254}), LvloAt(32767, 0x00012000), LvloAt(1, 0x00012001), LvloAt(1, 0x00012002)});
+    CHECK(GrowthFindings("LVLI", body2).size() == 1);  // with real entries the same shape needs 256
+}
+
+// Nits: grammar of the finding, forcing LLCT back, a note for an unplaced add, check and --fix agree, a short LVLO.
+void TestGrowthNits() {
+    {  // one entry grows it: singular
+        const std::vector<std::string> f = GrowthFindings("LVLI", ListOf(255, {5, 1}));
+        CHECK(f.size() == 1 && Has(f[0], {"1 of them grows it", "1 entry is below the highest level before it"}));
+        CHECK(f[0].find("1 entries") == std::string::npos && f[0].find("the others") == std::string::npos);
+    }
+    {  // the note says how many are out of order
+        const Bytes in = OneRecord("LVLI", ListOf(13, {5, 1, 1, 1, 1, 1, 1, 9, 2, 2, 2, 2, 20}));
+        bool said = false;
+        for (const Finding& f : validation_tests::Validate(in, {"C-LVLI-006"}).findings)
+            if (f.code == "C-LVLI-006") said = f.what.find("LVLO is") == std::string::npos && (f.what + f.value).find("of the 13 entries are below the highest level before them") != std::string::npos;
+        CHECK(said);
+    }
+    {  // Synthesis's list: LLCT forced to 9 and back to 171
+        Fixture f(OneRecord("LVLI", ListOf(171, SynthesisLevels())));
+        CHECK(ForceCount(f, "Test.esp:000800", "LLCT", 9));
+        OpResult r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"LLCT","value":171,"force":true})"));
+        CHECK(!r.ok && r.code == "count_overflow" && Has(r.message, {"Test.esp:000800", "311 slots", "R-SHARED-002"}));
+    }
+    {  // an add into an unsorted list is not placed: said
+        Fixture f(OneRecord("LVLI", ListOf(2, {20, 5})));
+        OpResult r = f.ed->Apply(Op(kAddLvlo));
+        CHECK(r.ok && HasWarning(r, "not sorted by level") && HasWarning(r, "after / before"));
+        Fixture g(OneRecord("LVLI", ListOf(2, {5, 20})));
+        OpResult s = g.ed->Apply(Op(kAddLvlo));
+        CHECK(s.ok && !HasWarning(s, "not sorted by level"));
+    }
+    {  // check offers set-count only where --fix writes it
+        std::vector<int> levels = {50};
+        for (int i = 0; i < 254; ++i) levels.push_back(1);
+        bool seen = false;
+        for (const Finding& f : CountFindings(CheckOf(OneRecord("LVLI", ListOf(254, levels)))))
+            if (f.field == "LLCT") {
+                seen = true;
+                CHECK(f.fix.empty() && f.noFix.find("slots") != std::string::npos);
+            }
+        CHECK(seen);
+    }
+    {  // an LVLO under 2 bytes: the same level (0) for the note and for the count
+        Bytes body = Join({Sub("EDID", Str("List")), Sub("LVLD", Bytes{0}), Sub("LVLF", Bytes{1}), Sub("LLCT", Bytes{3}), LvloAt(5, 0x00012000), Sub("LVLO", Bytes{1}), LvloAt(8, 0x00012002)});
+        CHECK(validation_tests::Rule(validation_tests::Validate(OneRecord("LVLI", body), {"C-LVLI-006"}), "C-LVLI-006") == 1);
+    }
 }
 
 void TestRuleShipped() {
@@ -1268,7 +1424,13 @@ void RunCountWidthTests() {
     cw_tests::TestWarningKeys();
     cw_tests::TestGrowthCkRun();
     cw_tests::TestGrowthWithinTheLimit();
-    cw_tests::TestGrowthSynthesisShape();
     cw_tests::TestGrowthOps();
+    cw_tests::TestSortedAddAt254();
+    cw_tests::TestCopyOntoVacatedId();
+    cw_tests::TestForcedCountAfterSave();
+    cw_tests::TestWrapSimulation();
+    cw_tests::TestUnsignedLevels();
+    cw_tests::TestFormIdZeroSlots();
+    cw_tests::TestGrowthNits();
     cw_tests::TestRuleShipped();
 }
