@@ -737,6 +737,169 @@ void TestApplyLastWarning() {
     CHECK(to255.empty());
 }
 
+// ---- review 4 ------------------------------------------------------------------------------------------------------------
+
+bool ForceCount(Fixture& f, const char* form, const char* field, int v) {
+    const std::string op = std::string("{\"op\":\"set\",\"form\":\"") + form + "\",\"field\":\"" + field + "\",\"value\":" + std::to_string(v) + ",\"force\":true}";
+    return f.ed->Apply(Op(op.c_str())).ok;
+}
+
+Bytes TwoRecords(const char* type, const Bytes& a, uint32_t ida, const Bytes& c, uint32_t idc) {
+    return Join({Tes4WithSkyrim(), Group(Label(type), 0, Join({Rec(type, 0, ida, a), Rec(type, 0, idc, c)}))});
+}
+
+// A count forced away and forced back to what the input held is the input's count: the save takes it.
+void TestForcedAwayAndBack() {
+    {  // an over-long list whose count was wrong in the input
+        const Bytes in = OneRecord("LVLI", LeveledBody(300, 44));
+        Fixture f(in);
+        CHECK(ForceCount(f, "Test.esp:000800", "LLCT", 9));
+        CHECK(SaveRefused(f, "cw_fb_away.esp", "LLCT"));
+        CHECK(ForceCount(f, "Test.esp:000800", "LLCT", 44));
+        CHECK(f.ed->CountProblems().empty());
+        CHECK(SavesFine(f, "cw_fb_back.esp"));
+        // a duplicate of it carries the input's count, which is not forced
+        OpResult d = f.ed->Apply(Op(R"({"op":"duplicate","form":"Test.esp:000800"})"));
+        CHECK(d.ok);
+        CHECK(f.ed->CountProblems().empty());
+        CHECK(SavesFine(f, "cw_fb_dup.esp"));
+    }
+    {  // a forced removal of the count, then it put back
+        Fixture f(OneRecord("LVLI", LeveledBody(300, 44)));
+        CHECK(f.ed->Apply(Op(R"({"op":"remove-sub","form":"Test.esp:000800","sig":"LLCT","force":true})")).ok);
+        CHECK(f.ed->Apply(Op(R"({"op":"add-sub","form":"Test.esp:000800","sig":"LLCT","raw":"2C","force":true})")).ok);
+        CHECK(SavesFine(f, "cw_fb_rm.esp"));
+    }
+    {  // nothing over-long: 3 entries, LLCT 5 in the input
+        Fixture f(OneRecord("LVLI", LeveledBody(3, 5)));
+        CHECK(ForceCount(f, "Test.esp:000800", "LLCT", 9));
+        CHECK(ForceCount(f, "Test.esp:000800", "LLCT", 5));
+        CHECK(SavesFine(f, "cw_fb_small.esp"));
+    }
+    {  // DEST.count over 258 DSTD, and an ESCE count over 40,000
+        Bytes b = Join({Sub("EDID", Str("A")), Sub("DEST", Bytes{0, 0, 0, 0, 2, 0, 0, 0})});
+        for (int i = 0; i < 258; ++i) b = Join({b, Sub("DSTD", Bytes(20, 0))});
+        Fixture f(OneRecord("ACTI", b));
+        CHECK(ForceCount(f, "Test.esp:000800", "DEST.count", 77));
+        CHECK(ForceCount(f, "Test.esp:000800", "DEST.count", 2));
+        CHECK(SavesFine(f, "cw_fb_dest.esp"));
+        Fixture g(OneRecord("MGEF", MgefBody(40000, 123)));
+        CHECK(ForceCount(g, "Test.esp:000800", "DATA.counter_effect_count", 5));
+        CHECK(ForceCount(g, "Test.esp:000800", "DATA.counter_effect_count", 123));
+        CHECK(SavesFine(g, "cw_fb_esce.esp"));
+    }
+    {  // no force left on the record: A forced to 9 and deleted; B (LLCT 9 in the input) takes its FormID
+        Fixture f(TwoRecords("LVLI", LeveledBody(300, 44), 0x01000800, LeveledBody(300, 9), 0x01000801));
+        CHECK(ForceCount(f, "Test.esp:000800", "LLCT", 9));
+        CHECK(f.ed->Apply(Op(R"({"op":"delete-record","form":"Test.esp:000800"})")).ok);
+        CHECK(f.ed->Apply(Op(R"({"op":"change-formid","form":"Test.esp:000801","objectId":"000800"})")).ok);
+        CHECK(SavesFine(f, "cw_fb_taken.esp"));
+    }
+}
+
+// What an op noted of a record goes with the record, not with the FormID it left.
+void TestNotesFollowTheRecord() {
+    {  // a chain of FormID changes, then B forced to A's count
+        Fixture f(TwoRecords("LVLI", LeveledBody(300, 44), 0x01000801, LeveledBody(300, 7), 0x01000802));
+        CHECK(f.ed->Apply(Op(R"({"op":"change-formid","form":"Test.esp:000801","objectId":"000800"})")).ok);
+        CHECK(f.ed->Apply(Op(R"({"op":"change-formid","form":"Test.esp:000800","objectId":"000900"})")).ok);
+        CHECK(f.ed->Apply(Op(R"({"op":"change-formid","form":"Test.esp:000802","objectId":"000800"})")).ok);
+        CHECK(ForceCount(f, "Test.esp:000800", "LLCT", 44));
+        CHECK(SaveRefused(f, "cw_chain.esp", "LLCT"));
+    }
+    {  // ESCE: A true count over the limit, shortened; B (45,000, count 5) takes A's FormID and is forced to A's count
+        Fixture f(TwoRecords("MGEF", MgefBody(40000, 40000), 0x01000800, MgefBody(45000, 5), 0x01000801));
+        CHECK(f.ed->Apply(Op(R"({"op":"remove-sub","form":"Test.esp:000800","sig":"ESCE","occurrence":0})")).ok);
+        CHECK(f.ed->Apply(Op(R"({"op":"change-formid","form":"Test.esp:000800","objectId":"000900"})")).ok);
+        CHECK(f.ed->Apply(Op(R"({"op":"change-formid","form":"Test.esp:000801","objectId":"000800"})")).ok);
+        {
+            const std::string raw = std::string("{\"op\":\"set\",\"form\":\"Test.esp:000800\",\"field\":\"DATA\",\"raw\":\"") + HexText(MgefData(40000)) + "\",\"force\":true}";
+            CHECK(f.ed->Apply(Op(raw.c_str())).ok);
+        }
+        CHECK(SaveRefused(f, "cw_chain_esce.esp", "counter_effect_count"));
+    }
+    {  // a deleted duplicate: its FormID goes to B, which is forced to A's count
+        Fixture f(TwoRecords("LVLI", LeveledBody(300, 44), 0x01000800, LeveledBody(300, 7), 0x01000801));
+        OpResult d = f.ed->Apply(Op(R"({"op":"duplicate","form":"Test.esp:000800"})"));
+        CHECK(d.ok);
+        const std::string del = "{\"op\":\"delete-record\",\"form\":\"" + d.newForm + "\"}";
+        CHECK(f.ed->Apply(Op(del.c_str())).ok);
+        const std::string take = "{\"op\":\"change-formid\",\"form\":\"Test.esp:000801\",\"objectId\":\"" + d.newForm.substr(d.newForm.size() - 6) + "\"}";
+        CHECK(f.ed->Apply(Op(take.c_str())).ok);
+        CHECK(ForceCount(f, d.newForm.c_str(), "LLCT", 44));
+        CHECK(SaveRefused(f, "cw_deleted_dup.esp", "LLCT"));
+    }
+    {  // a copy that adds a master: the plugin's own records are remapped, and what force wrote in one stays forced
+        const auto temp = TestTemp() / L"skqeedit_cw_notes";
+        std::filesystem::create_directories(temp / L"data");
+        auto edid = [](const char* s) { return Join({Sub("EDID", Str(s))}); };
+        WriteBytes(temp / L"data" / L"Skyrim.esm", PluginWith({}, {{"KYWD", 0x800, edid("S")}}, 0x801));
+        WriteBytes(temp / L"data" / L"Base.esm", PluginWith({}, {{"MISC", 0x800, edid("M")}, {"KYWD", 0x801, edid("K")}}, 0x802));
+        const std::string from = JsonPath(temp / L"data" / L"Base.esm");
+        Bytes b = Join({Sub("EDID", Str("A")), Sub("DEST", Bytes{0, 0, 0, 0, 2, 0, 0, 0})});
+        for (int i = 0; i < 258; ++i) b = Join({b, Sub("DSTD", Bytes(20, 0))});
+        Fixture f(OneRecord("ACTI", b));
+        f.ed->SetDataFolder((temp / L"data").wstring());
+        CHECK(ForceCount(f, "Test.esp:000800", "DEST.count", 77));
+        OpResult r = f.ed->Apply(Op((R"({"op":"copy-as-override","from":")" + from + R"(","form":"Base.esm:000800"})").c_str()));
+        if (!r.ok) printf("  copy that adds a master: %s %s\n", r.code.c_str(), r.message.c_str());
+        CHECK(r.ok);
+        CHECK(SaveRefused(f, "cw_copy_master.esp", "DEST"));
+        std::error_code ec;
+        std::filesystem::remove_all(temp, ec);
+    }
+}
+
+// The notes an op made are taken back by undo: B takes 000800 after A's change-formid was undone.
+void TestInheritedUndone() {
+    Fixture f(TwoRecords("LVLI", LeveledBody(300, 44), 0x01000801, LeveledBody(300, 7), 0x01000802));
+    CHECK(f.ed->Apply(Op(R"({"op":"change-formid","form":"Test.esp:000801","objectId":"000800"})")).ok);
+    CHECK(f.ed->Undo());
+    CHECK(f.ed->Apply(Op(R"({"op":"change-formid","form":"Test.esp:000802","objectId":"000800"})")).ok);
+    CHECK(ForceCount(f, "Test.esp:000800", "LLCT", 44));
+    CHECK(SaveRefused(f, "cw_undo_inherit.esp", "LLCT"));
+}
+
+// A plugin whose name holds " holds " is no trouble to the once-per-record filter; a warning is for the record it was given for.
+void TestWarningKeys() {
+    using namespace jn;
+    auto dir = Folder("cw_keys");
+    const std::wstring name = L"My holds list.esp";
+    const Bytes a = Rec("LVLI", 0, 0x01000800, LeveledBody(300, 0));
+    const Bytes c = Rec("LVLI", 0, 0x01000801, LeveledBody(300, 0));
+    WriteBytes(dir / name, Join({Tes4WithSkyrim(), Group(Label("LVLI"), 0, Join({a, c}))}));
+    const char* ops = R"([{"op":"remove-sub","form":"My holds list.esp:000800","sig":"LVLO","occurrence":0},{"op":"remove-sub","form":"My holds list.esp:000801","sig":"LVLO","occurrence":0}])";
+    WriteText(dir / L"ops.json", ops);
+    Value r = RunJson(L"apply " + Q(dir / name) + L" --ops " + Q(dir / L"ops.json") + L" --out " + Q(dir / L"out.esp") + L" --no-journal");
+    CHECK(OkOf(r));
+    size_t a800 = 0, a801 = 0;
+    if (const Value* results = r.Find("results"))
+        for (const Value& one : results->Items())
+            if (const Value* ws = one.Find("warnings"))
+                for (const Value& w : ws->Items())
+                    if (w.IsString() && w.AsString().find("R-SHARED-002") != std::string::npos) {
+                        a800 += w.AsString().find(":000800") != std::string::npos;
+                        a801 += w.AsString().find(":000801") != std::string::npos;
+                    }
+    CHECK(a800 == 1 && a801 == 1);
+    // the record that changed FormID: the warning kept is the one of the record that holds the FormID in the end
+    auto dir2 = Folder("cw_keys2");
+    WriteBytes(dir2 / L"Test.esp", Join({Tes4WithSkyrim(), Group(Label("LVLI"), 0, Join({Rec("LVLI", 0, 0x01000800, LeveledBody(300, 0)), Rec("LVLI", 0, 0x01000801, LeveledBody(280, 25))}))}));
+    WriteText(dir2 / L"ops.json", R"([{"op":"remove-sub","form":"Test.esp:000800","sig":"LVLO","occurrence":0},{"op":"change-formid","form":"Test.esp:000800","objectId":"000900"},{"op":"change-formid","form":"Test.esp:000801","objectId":"000800"}])");
+    Value r2 = RunJson(L"apply " + Q(dir2 / L"Test.esp") + L" --ops " + Q(dir2 / L"ops.json") + L" --out " + Q(dir2 / L"out.esp") + L" --no-journal");
+    CHECK(OkOf(r2));
+    std::string all;
+    if (const Value* results = r2.Find("results"))
+        for (const Value& one : results->Items())
+            if (const Value* ws = one.Find("warnings"))
+                for (const Value& w : ws->Items()) all += w.IsString() ? w.AsString() + "|" : "";
+    if (const Value* pw = r2.Find("plugin_warnings"))
+        for (const Value& w : pw->Items()) all += w.IsString() ? w.AsString() + "|" : "";
+    CHECK(all.find("Test.esp:000800 LVLI: LVLI LVLO holds 280 entries") != std::string::npos);  // B, where it is now
+    CHECK(all.find("Test.esp:000800 LVLI: LVLI LVLO holds 299 entries") == std::string::npos);  // not A's old text
+    CHECK(all.find("Test.esp:000900 LVLI: LVLI LVLO holds 299 entries") != std::string::npos);  // A, under the FormID it has
+}
+
 void TestRuleShipped() {
     const RuleSet& rules = validation_tests::ShippedRules();
     const ValidationRule* r = rules.Find("R-SHARED-002");
@@ -992,5 +1155,9 @@ void RunCountWidthTests() {
     cw_tests::TestOverflowWording();
     cw_tests::TestUndoTakesNotes();
     cw_tests::TestApplyLastWarning();
+    cw_tests::TestForcedAwayAndBack();
+    cw_tests::TestNotesFollowTheRecord();
+    cw_tests::TestInheritedUndone();
+    cw_tests::TestWarningKeys();
     cw_tests::TestRuleShipped();
 }
