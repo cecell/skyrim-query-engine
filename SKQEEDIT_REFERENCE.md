@@ -323,7 +323,13 @@ anywhere that held a portal into C (found through the info entries), the doors w
 the cells and worlds those records sit in, and the NAVI record. Like the Creation Kit it considers only the plugins it is given (the
 load order above): each cell or world that comes with a door or navmesh it copies is taken from its **winning copy** among them, the
 last plugin of that load order that holds it, not from the plugin the door or navmesh came from. A crash-rule finding on that winning
-copy comes along (the save accepts it, and a warning says the finalize carries it); one only on a losing copy does not.
+copy comes along (the save accepts it, and a warning says the finalize carries it); one only on a losing copy does not. A winner can
+add a master to the output (its cell or world names a form of a master the output lacks; one not in the Data folder is refused
+`master_not_found`, naming the parent and the plugin). A winner that cannot be read (a localized plugin whose strings are not found, a file
+that will not open) refuses the op (`parent_unreadable`: "X wins <form> but could not be read (why); Y's copy would be written"); with
+`force` Y's copy is written and the same text is a warning. A winner that deletes the cell is written as it is (the cell deleted).
+`drop-navmesh`, `undelete-navmesh` and `delete-navmesh` take their parents by the same rule, in the finalize they run inside and in the
+copies of their own patch.
 
 What it does to the cell C, in order: (1) strips C's navmeshes of their own portals (exterior cell), of the portals other
 navmeshes hold into them (every navmesh of C and its four orthogonal neighbours, and any navmesh their info entries

@@ -3452,6 +3452,29 @@ void TestFinParentOfCopiedDoor() {
         CHECK(o.carriedWarning);
         CHECK(o.edid == Str("Persistent"));
     }
+    // a selection of masters only (no load order): the last of the output's masters that holds the parent wins
+    {
+        ParentCase pc;
+        pc.noLoadOrder = true;
+        pc.outMasters = {"Skyrim.esm", "Mod.esp", "Mod2.esp"};
+        ParentOut o = RunParentCase(L"skqeedit_fincrash10", pc);
+        CHECK(o.ok);
+        CHECK(o.edid == Str("Persistent2") && o.worldEdid == Str("Tamriel2"));
+        pc.outMasters = {"Skyrim.esm", "Mod2.esp", "Mod.esp"};
+        ParentOut o2 = RunParentCase(L"skqeedit_fincrash11", pc);
+        CHECK(o2.ok);
+        CHECK(o2.edid == Str("Persistent"));
+    }
+    // a winner whose cell names a form of its own master adds that master to the output
+    {
+        ParentCase pc;
+        pc.plugins = "*Mod.esp\r\n*Mod2.esp\r\n";
+        pc.mod2 = Mod2Kind::AddsMaster;
+        ParentOut o = RunParentCase(L"skqeedit_fincrash12", pc);
+        if (!o.ok) printf("  winner that adds a master: %s %s\n", o.code.c_str(), o.message.c_str());
+        CHECK(o.ok && o.edid == Str("Persistent2"));
+        CHECK(std::find(o.masters.begin(), o.masters.end(), "Aux.esp") != o.masters.end());
+    }
     // a localized winner whose strings are not found: refused unforced, naming it and the copy that would be written;
     // forced, the next copy (Mod.esp's, finding included) is written and the same text is a warning
     {
@@ -3469,6 +3492,44 @@ void TestFinParentOfCopiedDoor() {
         CHECK(f.ok);
         CHECK(f.edid == Str("Persistent") && f.mhdt.size() == 1028);
         CHECK(f.warnings.find("Mod2.esp wins Skyrim.esm:00003C but could not be read") != std::string::npos);
+    }
+    // a winner that deletes the cell: today it is written as it is (the cell deleted, the door beneath it), with no word about it.
+    // (pending user decision: a warning naming the plugin, or a refusal; this asserts what it does now)
+    {
+        ParentCase pc;
+        pc.plugins = "*Mod.esp\r\n*Mod2.esp\r\n";
+        pc.mod2 = Mod2Kind::Deleted;
+        ParentOut o = RunParentCase(L"skqeedit_fincrash15", pc);
+        CHECK(o.ok);
+        CHECK((o.cellFlags & 0x20) != 0);
+    }
+}
+
+// A navmesh's cell (the cell E sits in) comes from its winner too: Nav.esp overrides the navmesh, Cell.esp later overrides the cell.
+void TestFinParentOfNavmeshCell() {
+    for (int cellLast = 0; cellLast < 2; ++cellLast) {
+        Sky sky(L"skqeedit_fincrash16");
+        Mesh c = CMesh(), e = EMesh();
+        sky.Master({{0x100, 0, 0, {{0x800, c}}, {}, {}}, {0x101, 1, 0, {{0x801, e}}, {}, {}}}, {Nvmi({0x800}, c), Nvmi({0x801}, e)});
+        auto mod = [&](const char* edid, const Bytes& nav) {
+            Bytes tes4 = Join({Sub("HEDR", Hedr(1.71f, 0, 0x801)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0)), Sub("INTV", Bytes{1, 0, 0, 0})});
+            Bytes cell = Join({Sub("EDID", Str(edid)), Sub("DATA", Bytes{0, 0}), Sub("XCLC", Xclc(1, 0))});
+            Bytes kids = nav.empty() ? Bytes{} : Group(0x101, 6, Group(0x101, 9, nav));
+            Bytes all = Join({Rec("CELL", 0, 0x101, cell), kids});
+            return Join({Rec("TES4", 0, 0, tes4), Group(Label("WRLD"), 0, Join({Rec("WRLD", 0, 0x0000003C, Sub("EDID", Str("Tamriel"))), Group(0x0000003C, 1, Group(0, 4, Group(0, 5, all)))}))});
+        };
+        WriteBytes(sky.dir / L"Nav.esp", mod("NavCell", Navm(0x801, e)));
+        WriteBytes(sky.dir / L"Cell.esp", mod("LaterCell", Bytes{}));
+        WriteText(sky.dir / L"plugins.txt", cellLast ? "*Nav.esp\r\n*Cell.esp\r\n" : "*Cell.esp\r\n*Nav.esp\r\n");
+        Fixture f(PluginWith(0, 0x900, Bytes{}), "Out.esp");
+        f.ed->SetDataFolder(sky.dir.wstring());
+        f.ed->SetLoadOrderPath((sky.dir / L"plugins.txt").wstring());
+        OpResult r = f.ed->Apply(Op(R"({"op":"finalize-navmesh","cell":"Skyrim.esm:000100"})"));
+        if (!r.ok) printf("  finalize with a navmesh override: %s %s\n", r.code.c_str(), r.message.c_str());
+        CHECK(r.ok);
+        const Bytes edid = BytesOf(f.Out(), 0x00000101, "EDID");
+        CHECK(!edid.empty());
+        CHECK(edid == Str(cellLast ? "LaterCell" : "NavCell"));
     }
 }
 
@@ -3492,6 +3553,7 @@ void RunNavFinalizeTests() {
     TestFinDoorsOverrideSources();
     TestFinCollidingDoorId();
     TestFinParentOfCopiedDoor();
+    TestFinParentOfNavmeshCell();
     TestFinNaviMasters();
     TestFinRefusals();
     TestFinListed();

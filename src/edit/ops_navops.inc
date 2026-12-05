@@ -1137,6 +1137,11 @@
         NopLo lo;
         const bool wantLo = patch == "yes" || undelete;
         if (wantLo && !NopReadLoadOrder(&lo)) return false;
+        // The cells and worlds that come with a navmesh or door it copies come from their winners among the plugins it reads, as in finalize-navmesh.
+        std::vector<std::string> parentNames;
+        for (const NopFile& f : lo.files)
+            if (Lower(f.name) != Lower(doc.name())) parentNames.push_back(f.name);
+        ParentSourceScope parentScope(&parentSource_, wantLo ? MakeParentSource(parentNames, BoolOr(op, "force", false)) : parentSource_);
 
         if (patch == "no") {
             uint32_t stored = 0;

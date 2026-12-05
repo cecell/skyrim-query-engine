@@ -7911,6 +7911,8 @@ struct Editor::Impl {
                 // the winning copy of the parent, with its own masters and text state
                 const bool ok = other ? CopyOne(*alt.doc, alt.path, alt.masters, alt.localized, parentKey, false, force, true)
                                       : CopyOne(src, ownerPath, srcMasters, localizedSrc, parentKey, false, force, true);
+                if (other && !ok && res.code == "master_not_found")
+                    res.message = alt.doc->name() + " wins " + parentKey + " (a parent of " + asked + ") and needs a master that is not available: " + res.message;
                 if (hooked) {
                     CopySource back;
                     const bool failed = !res.ok;
@@ -8195,12 +8197,15 @@ struct Editor::Impl {
         }
         std::string owner = Lower(formText.substr(0, colon));
         uint32_t id = static_cast<uint32_t>(strtoul(formText.c_str() + colon + 1, nullptr, 16));
+        // (a source that lists one master twice: the last of them, as the lookup always took it)
+        bool found = false;
         for (size_t i = 0; i < srcMasters.size(); ++i) {
             if (Lower(srcMasters[i]) == owner) {
                 *stored = static_cast<uint32_t>(i) << 24 | id;
-                return true;
+                found = true;
             }
         }
+        if (found) return true;
         if (owner == Lower(srcName)) {
             *stored = static_cast<uint32_t>(srcMasters.size()) << 24 | id;
             return true;
