@@ -757,10 +757,11 @@ bool RunOne(const std::wstring& plugin, const std::vector<skqe::Value>& ops, con
         if (o.out.empty()) o.dryRun = true;  // an answer or an explanation: nothing was made
     }
     // Records that hold a list longer than its count can say, which no op here changed: said once, for the plugin as it is.
+    std::vector<std::string> pluginWarnings;
     if (ok)
         for (const std::string& w : s.editor->WideListWarnings()) {
             fprintf(stderr, "warning: %s\n", w.c_str());
-            if (!r->results.empty()) r->results.back().warnings.push_back(w);
+            pluginWarnings.push_back(w);
         }
     std::string saveError;
     std::vector<std::wstring> tablesWritten;  // the string tables the save writes
@@ -880,8 +881,24 @@ bool RunOne(const std::wstring& plugin, const std::vector<skqe::Value>& ops, con
     {
         // The results, as the ops (and then the journal) left them.
         std::string joined;
+        // A list left over its count's limit by several ops is said once per record and list for the whole run (the first op that left it).
+        std::set<std::string> toldWide;
+        for (auto& res : r->results) {
+            std::vector<std::string> kept;
+            for (std::string& w : res.warnings) {
+                const size_t at = w.find(" holds ");
+                if (at != std::string::npos && w.size() > 15 && w.compare(w.size() - 15, 15, " (R-SHARED-002)") == 0 && !toldWide.insert(w.substr(0, at)).second) continue;
+                kept.push_back(std::move(w));
+            }
+            res.warnings = std::move(kept);
+        }
         for (size_t i = 0; i < r->results.size(); ++i) joined += (i ? "," : "") + ResultJson(r->results[i]);
         json.insert(resultsAt, joined);
+    }
+    if (!pluginWarnings.empty()) {
+        json += ",\"plugin_warnings\":[";
+        for (size_t i = 0; i < pluginWarnings.size(); ++i) json += (i ? "," : "") + str(pluginWarnings[i]);
+        json += "]";
     }
     json += ",\"ok\":" + std::string(ok ? "true" : "false");
     if (!saveError.empty()) json += ",\"save_error\":" + str(saveError);

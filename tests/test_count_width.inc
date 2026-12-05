@@ -548,6 +548,32 @@ void TestSaveWording() {
     CHECK(Editor::CrashRefusalText({}).empty());
 }
 
+// apply: one warning per record and list for the whole run, and the plugin-level ones apart from the ops'.
+void TestApplyWarningsOnce() {
+    using namespace jn;
+    auto dir = Folder("count_width_once");
+    const Bytes a = Rec("LVLI", 0, 0x01000800, LeveledBody(300, 0));
+    const Bytes c = Rec("LVLI", 0, 0x01000801, LeveledBody(300, 0));
+    WriteBytes(dir / L"Test.esp", Join({Tes4WithSkyrim(), Group(Label("LVLI"), 0, Join({a, c}))}));
+    const std::string rm = R"({"op":"remove-sub","form":"Test.esp:000800","sig":"LVLO","occurrence":0})";
+    WriteText(dir / L"ops.json", std::string("[") + R"({"op":"set","form":"Test.esp:000800","field":"LVLD","value":7},)" + rm + "," + rm + "]");
+    Value r = RunJson(L"apply " + Q(dir / L"Test.esp") + L" --ops " + Q(dir / L"ops.json") + L" --out " + Q(dir / L"out.esp") + L" --no-journal");
+    CHECK(OkOf(r));
+    const Value* results = r.Find("results");
+    size_t inOps = 0, inOpsOther = 0;
+    if (results)
+        for (const Value& one : results->Items())
+            if (const Value* ws = one.Find("warnings"))
+                for (const Value& w : ws->Items()) {
+                    inOps += w.IsString() && w.AsString().find("Test.esp:000800") != std::string::npos && w.AsString().find("R-SHARED-002") != std::string::npos;
+                    inOpsOther += w.IsString() && w.AsString().find("Test.esp:000801") != std::string::npos;
+                }
+    CHECK(inOps == 1);       // three ops left record 800 over the limit: said once
+    CHECK(inOpsOther == 0);  // 801 was not touched: not in any op's warnings
+    const Value* pw = r.Find("plugin_warnings");
+    CHECK(pw && pw->Items().size() == 1 && pw->Items()[0].IsString() && pw->Items()[0].AsString().find("Test.esp:000801") != std::string::npos);
+}
+
 void TestRuleShipped() {
     const RuleSet& rules = validation_tests::ShippedRules();
     const ValidationRule* r = rules.Find("R-SHARED-002");
@@ -796,5 +822,6 @@ void RunCountWidthTests() {
     cw_tests::TestWarnsAfterIdOps();
     cw_tests::TestSmallSecondCount();
     cw_tests::TestSaveWording();
+    cw_tests::TestApplyWarningsOnce();
     cw_tests::TestRuleShipped();
 }
