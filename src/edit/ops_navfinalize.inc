@@ -315,6 +315,22 @@
                 }
                 res = keep;
             };
+            // The output holds the parent already: it is left alone, unless its own copy is deleted (a door under it can't be right: refused, force or not).
+            {
+                uint32_t here = 0;
+                if (ResolveForm(parentKey, &here, true))
+                    if (const auto* found = doc.Find(here); found && !found->empty()) {
+                        const Node* own = doc.At((*found)[0]);
+                        if (own && (own->flags() & 0x20)) {
+                            const char* kind = SigText(own->sig()) == "WRLD" ? "world" : "cell";
+                            const std::string msg = doc.name() + " deletes " + parentKey + ", the " + kind + " this door's navmesh needs; the patch would hold a door in a deleted " + kind;
+                            Warn(msg);
+                            parentRefused_ = true;
+                            return Fail("parent_deleted", msg);
+                        }
+                        return false;
+                    }
+            }
             for (size_t i = names.size(); i-- > 0;) {
                 NavFile* nf = NavOpenFile(NavIndex(), names[i]);
                 if (!nf || !nf->plugin) continue;
@@ -324,9 +340,6 @@
                 if (!held) continue;
                 if (held->flags & 0x20) {
                     // The winner deletes the parent: a door or navmesh under a deleted cell or world can't be right. Hard: force does not write it.
-                    // (not when the output holds the parent already: it is left alone)
-                    uint32_t here = 0;
-                    if (ResolveForm(parentKey, &here, true) && doc.Find(here)) return false;
                     const char* kind = held->type == "WRLD" ? "world" : "cell";
                     const std::string msg = names[i] + " deletes " + parentKey + ", the " + kind + " this door's navmesh needs; the patch would hold a door in a deleted " + kind;
                     Warn(msg);

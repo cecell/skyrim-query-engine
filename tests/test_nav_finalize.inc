@@ -3339,6 +3339,7 @@ struct ParentCase {
     Mod2Kind mod2 = Mod2Kind::Clean;
     bool force = false;
     bool noLoadOrder = false;
+    int outDeleted = 0;  // the output already holds the cell (1) or the world (2) as a deleted record
     std::vector<const char*> outMasters = {"Skyrim.esm"};
 };
 
@@ -3385,6 +3386,12 @@ ParentOut RunParentCase(const wchar_t* tag, const ParentCase& pc) {
     } else {
         WriteText(sky.dir / L"plugins.txt", pc.plugins);
         in = PluginWith(0, 0x900, Bytes{});
+    }
+    if (pc.outDeleted) {
+        Bytes t = Join({Sub("HEDR", Hedr(1.71f, 0, 0x900)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0))});
+        Bytes w = pc.outDeleted == 2 ? Rec("WRLD", 0x20, kWorldId, Bytes{}) : Rec("WRLD", 0, kWorldId, Sub("EDID", Str("Tamriel")));
+        Bytes c = pc.outDeleted == 1 ? Rec("CELL", 0x420, 0x000200, Bytes{}) : Rec("CELL", 0x400, 0x000200, Sub("EDID", Str("Own")));
+        in = Join({Rec("TES4", 0, 0, t), Group(Label("WRLD"), 0, Join({w, Group(kWorldId, 1, c)}))});
     }
     Fixture f(in, "Out.esp");
     f.ed->SetDataFolder(sky.dir.wstring());
@@ -3531,6 +3538,21 @@ void TestFinParentOfCopiedDoor() {
         ParentOut o = RunParentCase(L"skqeedit_fincrash21", pc);
         CHECK(o.ok && !o.problems);
         CHECK(o.edid == Str("Persistent") && (o.cellFlags & 0x20) == 0);
+    }
+    // the output's own copy of the cell or the world is deleted: refused too, naming the output plugin, force or not
+    for (const int what : {1, 2}) {
+        for (const bool force : {false, true}) {
+            ParentCase pc;
+            pc.plugins = "*Mod.esp\r\n";
+            pc.outDeleted = what;
+            pc.force = force;
+            ParentOut o = RunParentCase(what == 1 ? (force ? L"skqeedit_fincrash22" : L"skqeedit_fincrash23") : (force ? L"skqeedit_fincrash24" : L"skqeedit_fincrash25"), pc);
+            if (o.ok || o.code != "parent_deleted") printf("  deleted %s in the output: ok=%d %s %s\n", what == 1 ? "cell" : "world", o.ok, o.code.c_str(), o.message.c_str());
+            CHECK(!o.ok && o.code == "parent_deleted");
+            const std::string text = what == 1 ? "Out.esp deletes Skyrim.esm:000200, the cell this door's navmesh needs" : "Out.esp deletes Skyrim.esm:00003C, the world this door's navmesh needs";
+            CHECK(o.message.find(text) != std::string::npos);
+            CHECK(o.warnings.find(text) != std::string::npos);
+        }
     }
 }
 
