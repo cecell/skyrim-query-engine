@@ -3,6 +3,7 @@
 #include "edit/crash_rules.h"
 #include "edit/persistence.h"
 #include "edit/validation.h"
+#include "edit/counts.h"
 #include "edit/nav_geometry.h"
 #include "edit/cycles.h"
 
@@ -2000,18 +2001,16 @@ void ChanceSum(CodeCtx& c) {  // G-SHARED-002
 void LvloOrder(CodeCtx& c) {  // C-LVLI-006
     // A leveled list is read in level order: the game and the Creation Kit sort what they load. An entry below the highest level before it
     // grows the loader's array (R-SHARED-002 judges when that passes 255); within the limit nothing is lost and the list is saved sorted.
-    int maxLevel = 0;
-    bool placed = false;
-    size_t below = 0, entries = 0;
-    for (size_t k = 0; k < c.rr.sigs.size(); ++k) {
-        if (c.rr.sigs[k] != "LVLO" || c.rr.subs[k].size < 2) continue;
-        const int level = static_cast<int16_t>(CodeCtx::U16(c.rr.subs[k].data));
-        ++entries;
-        if (placed && maxLevel > level) ++below;
-        if (!placed || level > maxLevel) maxLevel = level;
-        placed = true;
-    }
-    if (below) c.Report("LVLO", std::to_string(below) + " of " + std::to_string(entries) + " entries below the highest level before them", "");
+    // The same simulation as R-SHARED-002's: an LVLO is read the same way by both.
+    std::vector<SubView> subs;
+    for (size_t k = 0; k < c.rr.subs.size(); ++k)
+        if (c.rr.sigs[k] != "Record Header") subs.push_back(c.rr.subs[k]);
+    const LvloGrowth g = LvloGrowthOf(subs);
+    if (!g.outOfOrder) return;
+    const std::string n = std::to_string(g.outOfOrder), all = std::to_string(g.entries);
+    c.Report("LVLO", n + " of " + all,
+             g.outOfOrder == 1 ? "1 of the " + all + " entries is below the highest level before it (the loader grows its array for it)"
+                               : n + " of the " + all + " entries are below the highest level before them (the loader grows its array for each)");
 }
 
 void VmadSize(CodeCtx& c) {  // S-SHARED-051
