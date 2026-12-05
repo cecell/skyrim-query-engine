@@ -118,6 +118,10 @@ struct CountMismatch {
 // A count of a list longer than the count can say (the key says "over": it does not change as the list does).
 inline bool IsOverKey(const CountMismatch& m) { return m.key.size() > 5 && m.key.compare(m.key.size() - 5, 5, "|over") == 0; }
 
+// What the count `field` of a mismatch (CountMismatch::field of a list's count: "LLCT", "DEST.count", "XRMR.linked_rooms_count",
+// "DATA.counter_effect_count") holds in a record, as text; "none" when the record has no such count.
+std::string StoredCountText(const std::string& rt, const std::vector<SubView>& subs, const std::string& field);
+
 // Every structural count of a record (classes A, B and C) that disagrees with its list.
 std::vector<CountMismatch> CountMismatches(const std::string& rt, uint16_t formVersion, bool localized, const std::vector<SubView>& subs,
                                            const PatternCatalog& cat);

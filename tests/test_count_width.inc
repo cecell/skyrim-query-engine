@@ -430,6 +430,47 @@ void TestHolderMissing() {
     }
 }
 
+// A forced change or removal of the count of an over-long list is no count that was left alone: the save refuses it.
+void TestForcedCountOfOverLong() {
+    {
+        Bytes in = OneRecord("LVLI", LeveledBody(300, 0));
+        {
+            Fixture f(in);
+            OpResult r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"LLCT","value":9,"force":true})"));
+            CHECK(r.ok);
+            CHECK(SaveRefused(f, "cw_llct_set.esp", "LLCT"));
+        }
+        {
+            Fixture f(in);
+            OpResult r = f.ed->Apply(Op(R"({"op":"remove-sub","form":"Test.esp:000800","sig":"LLCT","force":true})"));
+            CHECK(r.ok);
+            CHECK(SaveRefused(f, "cw_llct_rm.esp", "LLCT"));
+        }
+    }
+    {
+        Bytes b = Join({Sub("EDID", Str("A")), Sub("DEST", Bytes{0, 0, 0, 0, 2, 0, 0, 0})});
+        for (int i = 0; i < 258; ++i) b = Join({b, Sub("DSTD", Bytes(20, 0))});
+        Bytes in = OneRecord("ACTI", b);
+        {
+            Fixture f(in);
+            OpResult r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"DEST.count","value":77,"force":true})"));
+            CHECK(r.ok);
+            CHECK(SaveRefused(f, "cw_dest_set.esp", "DEST"));
+        }
+        {
+            Fixture f(in);
+            OpResult r = f.ed->Apply(Op(R"({"op":"remove-sub","form":"Test.esp:000800","sig":"DEST","force":true})"));
+            CHECK(r.ok);
+            CHECK(SaveRefused(f, "cw_dest_rm.esp", "DEST"));
+        }
+        {  // the count left alone: the save takes it
+            Fixture f(in);
+            CHECK(f.ed->Apply(Op(R"({"op":"remove-sub","form":"Test.esp:000800","sig":"DSTD","occurrence":0})")).ok);
+            CHECK(SavesFine(f, "cw_dest_ok.esp"));
+        }
+    }
+}
+
 void TestRuleShipped() {
     const RuleSet& rules = validation_tests::ShippedRules();
     const ValidationRule* r = rules.Find("R-SHARED-002");
@@ -672,5 +713,6 @@ void RunCountWidthTests() {
     cw_tests::TestWarnsWhileOver();
     cw_tests::TestWarnsOnOpen();
     cw_tests::TestHolderMissing();
+    cw_tests::TestForcedCountOfOverLong();
     cw_tests::TestRuleShipped();
 }

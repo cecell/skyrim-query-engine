@@ -11799,7 +11799,23 @@ std::vector<std::string> Editor::CountProblems() const {
         }
         std::vector<CountMismatch> old = Impl::BaselineOf(localized_, *data_->catalog, oldById, *rec, countsInherited_);
         for (const CountMismatch& x : NewCountMismatches(m, &old)) {
-            if (IsOverKey(x)) continue;  // a list longer than its count can say is R-SHARED-002's (as in the check after each op)
+            // A list longer than its count can say is R-SHARED-002's, as long as its count is as the session found it (a count that
+            // was true, left alone while the list shrank): a count that was set, forced or removed is a count that disagrees.
+            if (IsOverKey(x)) {
+                bool left = false;
+                const std::string stored = x.key.substr(x.field.size() + 1, x.key.size() - x.field.size() - 6);
+                if (auto it = oldById.find(rec->formId()); it != oldById.end())
+                    for (const Node* o : it->second) {
+                        if (o->sig() != rec->sig()) continue;
+                        Bytes scratch2;
+                        const uint8_t* body2;
+                        size_t size2;
+                        if (!Document::PlainBody(*o, &scratch2, &body2, &size2)) continue;
+                        ParsedBody pb2 = ParseBody(body2, size2);
+                        if (pb2.issue == BodyIssue::None) left = left || StoredCountText(SigText(o->sig()), pb2.subs, x.field) == stored;
+                    }
+                if (left) continue;
+            }
             char id[16];
             snprintf(id, sizeof(id), "%08X", rec->formId());
             out.push_back(doc_->name() + ":" + std::string(id).substr(2) + " " + SigText(rec->sig()) + ": " + x.what);

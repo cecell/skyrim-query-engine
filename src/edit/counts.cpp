@@ -454,6 +454,28 @@ std::vector<CountMismatch> CountMismatches(const std::string& rt, uint16_t formV
     return out;
 }
 
+std::string StoredCountText(const std::string& rt, const std::vector<SubView>& subs, const std::string& field) {
+    for (const CountedList& c : kCounted)
+        if (CountAppliesTo(c.rt, rt) && field == c.count) {
+            const size_t at = First(subs, c.count);
+            return at == SIZE_MAX || subs[at].size < static_cast<size_t>(c.width) ? "none" : Num(LE(subs[at].data, static_cast<size_t>(c.width)));
+        }
+    for (const CountInField& c : kCountedInField)
+        if (CountAppliesTo(c.rt, rt) && field == std::string(c.holder) + "." + c.field) {
+            const size_t at = First(subs, c.holder);
+            return at == SIZE_MAX || subs[at].size < c.offset + static_cast<size_t>(c.width) ? "none" : Num(LE(subs[at].data + c.offset, static_cast<size_t>(c.width)));
+        }
+    if (field == "DEST.count") {
+        const size_t at = First(subs, "DEST");
+        return at == SIZE_MAX || subs[at].size < 5 ? "none" : Num(subs[at].data[4]);
+    }
+    if (field == "XRMR.linked_rooms_count") {
+        const size_t at = First(subs, "XRMR");
+        return at == SIZE_MAX || subs[at].size < 2 ? "none" : Num(LE(subs[at].data, 2) & 0x3FFF);
+    }
+    return "";
+}
+
 uint64_t CountInFieldMax(const CountInField& c) { return c.width == 2 ? 0x7FFF : WidthMax(c.width); }  // MGEF's count is a signed 16-bit number
 
 std::vector<CountOverflow> CountOverflows(const std::string& rt, const std::vector<SubView>& subs) {
