@@ -574,6 +574,20 @@ void TestApplyWarningsOnce() {
     CHECK(pw && pw->Items().size() == 1 && pw->Items()[0].IsString() && pw->Items()[0].AsString().find("Test.esp:000801") != std::string::npos);
 }
 
+// Each list's finding says what that list loses, not the leveled list's words.
+void TestListWording() {
+    Bytes body = Join({Sub("EDID", Str("A")), Sub("DEST", Bytes{0, 0, 0, 0, 0, 0, 0, 0})});
+    for (int i = 0; i < 256; ++i) body = Join({body, Sub("DSTD", Bytes(20, 0))});
+    size_t seen = 0;
+    for (const Finding& f : validation_tests::Validate(OneRecord("ACTI", body), {"R-SHARED-002"}).findings) {
+        if (f.code != "R-SHARED-002") continue;
+        ++seen;
+        CHECK(f.what.find("DEST.count") != std::string::npos && f.what.find("destruction stages") != std::string::npos);
+        CHECK(f.what.find("257th") == std::string::npos && f.what.find("IDLA") == std::string::npos && f.what.find("LLCT") == std::string::npos);
+    }
+    CHECK(seen == 1);
+}
+
 void TestRuleShipped() {
     const RuleSet& rules = validation_tests::ShippedRules();
     const ValidationRule* r = rules.Find("R-SHARED-002");
@@ -823,5 +837,6 @@ void RunCountWidthTests() {
     cw_tests::TestSmallSecondCount();
     cw_tests::TestSaveWording();
     cw_tests::TestApplyWarningsOnce();
+    cw_tests::TestListWording();
     cw_tests::TestRuleShipped();
 }
