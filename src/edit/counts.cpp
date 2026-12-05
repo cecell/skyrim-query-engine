@@ -478,6 +478,32 @@ std::string StoredCountText(const std::string& rt, const std::vector<SubView>& s
 
 uint64_t CountInFieldMax(const CountInField& c) { return c.width == 2 ? 0x7FFF : WidthMax(c.width); }  // MGEF's count is a signed 16-bit number
 
+LvloGrowth LvloGrowthOf(const std::vector<SubView>& subs) {
+    LvloGrowth g;
+    const size_t at = First(subs, "LLCT");
+    if (at != SIZE_MAX && subs[at].size >= 1) g.llct = subs[at].data[0];
+    uint64_t slots = g.llct, free = g.llct;
+    bool placed = false;
+    int maxLevel = 0;
+    for (const SubView& s : subs) {
+        if (!Is(s.sig, "LVLO")) continue;
+        ++g.entries;
+        const int level = s.size >= 2 ? static_cast<int16_t>(s.data[0] | s.data[1] << 8) : 0;
+        if (placed && maxLevel > level) {
+            ++g.outOfOrder;
+            ++slots;  // goes in front of a higher one: a slot is made for it, the free ones stay
+        } else if (free) {
+            --free;
+        } else {
+            ++slots;  // no slot is free
+        }
+        if (!placed || level > maxLevel) maxLevel = level;
+        placed = true;
+    }
+    g.slots = slots;
+    return g;
+}
+
 bool CountRuleTypeNamed(const std::string& rt) {
     static const std::set<std::string> kTypes = {"LVLI", "LVLN", "LVSP", "IDLM", "PACK", "MGEF",
                                                  // DEST holders
@@ -528,6 +554,28 @@ std::vector<CountOverflow> CountOverflows(const std::string& rt, const std::vect
             out.push_back(std::move(o));
         }
         const uint64_t n = ListLength(subs, 0, subs.size(), c);
+        if (std::strcmp(c.list, "LVLO") == 0 && c.width == 1) {
+            // A leveled list: the array the loader makes is LLCT + the growth of the entries out of level order, not only the entries.
+            const LvloGrowth g = LvloGrowthOf(subs);
+            if (g.slots <= max) continue;
+            if (g.outOfOrder == 0 && g.slots == g.entries) {
+                add(c.list, c.count, c.width, n, max, bytes(c.width));
+                continue;
+            }
+            CountOverflow o;
+            o.list = c.list;
+            o.count = c.count;
+            o.key = std::string(c.count) + " (" + bytes(c.width) + ")";
+            o.width = c.width;
+            o.length = g.slots;
+            o.max = max;
+            o.what = rt + " LVLO: " + Num(g.entries) + " entries under LLCT " + Num(g.llct) + " need " + Num(g.slots) + " slots in the array the loader builds (" +
+                     Num(g.slots - g.llct) + " of them grow it: " + Num(g.outOfOrder) + " entries are below the highest level before them, the others are past the free slots) and " +
+                     c.count + " (" + bytes(c.width) + ") can say at most " + Num(max) + "; the count byte wraps (it ends as " + Num(g.slots % 256) + ") and entries are lost: the Creation Kit keeps only the last " +
+                     Num(g.slots % 256) + ", and in the game the entry that passes 256 frees the earlier ones";
+            out.push_back(std::move(o));
+            continue;
+        }
         if (n > max) add(c.list, c.count, c.width, n, max, bytes(c.width));
     }
     for (const CountInField& c : kCountedInField) {

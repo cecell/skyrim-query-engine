@@ -996,9 +996,9 @@ void TestGrowthOps() {
         const Bytes in = OneRecord(type, ListOf(200, levels));
         CHECK(GrowthFindings(type, ListOf(200, levels)).empty());  // 200 + 55 = 255
         Fixture f(in);
-        CHECK(Refused(f, in, kAddLevel60, {"Test.esp:000800", type, "256 slots"}));
+        CHECK(Refused(f, in, kAddLevel60, {"Test.esp:000800", type, "257 slots"}));
         Fixture g(in);
-        CHECK(Refused(g, in, kAddLevel60Force, {type, "256 slots"}));
+        CHECK(Refused(g, in, kAddLevel60Force, {type, "257 slots"}));
     }
     // a removal of an entry that grew the array frees a slot for another
     Fixture f(OneRecord("LVLI", ListOf(200, levels)));

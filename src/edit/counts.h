@@ -83,6 +83,19 @@ bool ImadSyncedDnam(const std::string& rt, uint16_t formVersion, bool localized,
 // The largest number a counted list's count field can say (the field's width, less the sign bit of a signed count).
 uint64_t CountInFieldMax(const CountInField& c);
 
+// How a leveled list (LVLI, LVLN, LVSP) reads into the loader's array (the Creation Kit's and the game's AddEntry): LLCT free slots are made
+// first, then each LVLO is put in level order. An entry takes a free slot unless an entry placed before it has a STRICTLY higher level (it
+// would have to go in front of that one: the array grows by one then), or no slot is free (it grows too). Equal levels do not grow it. The
+// entry count is one byte, so a list that ends over 255 slots wraps and loses entries; a list within 255 has its empty slots taken out
+// again at the link, and is saved sorted with nothing lost.
+struct LvloGrowth {
+    uint64_t entries = 0;     // the LVLO subrecords
+    uint64_t llct = 0;        // the first LLCT (0 when the record has none)
+    uint64_t outOfOrder = 0;  // entries below the highest level placed before them
+    uint64_t slots = 0;       // the array's size after the last one: LLCT + the growth
+};
+LvloGrowth LvloGrowthOf(const std::vector<SubView>& subs);
+
 // A counted list that holds more entries than its count can say (the count would wrap, or be negative): a record the
 // game reads short, and one no op may make longer. Only counts of 1 and 2 bytes (and XRMR's 14 bits) can be outgrown:
 // a 4-byte count would need over four billion entries.
