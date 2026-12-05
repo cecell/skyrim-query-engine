@@ -2912,6 +2912,32 @@ struct Editor::Impl {
     // disagreements its source had; an op that only changes FormIDs keeps the ones the record had under its old FormID.
     // What force wrote is never carried over (countsForced_), so no op launders it. (The caller undoes the bookkeeping
     // when the op is refused.)
+    // A record copy-as-override put in the place of one the plugin held carries this in countsForced_: the first tree's record of its
+    // FormID is not this record (CountProblems takes no baseline from it). Kept there so that undo and redo carry it.
+    static constexpr const char* kReplacedMark = "<replaced by a copy>";
+    // The first tree, by FormID (built when an op needs it).
+    NodesById origIndex_;
+    bool origIndexed_ = false;
+    const NodesById& OrigIndex() {
+        if (!origIndexed_) {
+            origIndexed_ = true;
+            IndexById(*e.original_, &origIndex_);
+        }
+        return origIndex_;
+    }
+    // The keys of the disagreements the record held in the input (found by the FormID it had there), none for a record a copy put in
+    // another's place. What a record held in the input is not what force wrote, whatever it was set to in between.
+    std::set<std::string> InputCountKeys(const Node& rec) {
+        std::set<std::string> keys;
+        if (auto fk = e.countsForced_.find(rec.formId()); fk != e.countsForced_.end() && fk->second.count(kReplacedMark)) return keys;
+        const uint32_t in = InputStoredOf(rec.formId());
+        if (in == UINT32_MAX) return keys;
+        if (auto it = OrigIndex().find(in); it != OrigIndex().end())
+            for (const Node* o : it->second)
+                if (o->sig() == rec.sig())
+                    for (const CountMismatch& x : MismatchesOf(e.localized_, cat, *o)) keys.insert(x.key);
+        return keys;
+    }
     bool CheckCounts(const NodePtr& before, const Value& op, bool force) {
         const std::string opName = StrOr(op, "op", "");
         if (!before || before.get() == &doc.root()) return true;
@@ -2945,11 +2971,45 @@ struct Editor::Impl {
                 res.message.clear();
             }
         }
+        // An op that only changes FormIDs moves what was noted of a record to the FormID it holds now: the FormID it left keeps nothing, and
+        // the one it arrives at holds only the record's own notes (a swap in one op: read first, written after the loop).
+        std::set<uint32_t> vacated;
+        std::map<uint32_t, std::set<std::string>> arriveInherited, arriveForced;
         for (const Node* rec : now) {
             if (wasSet.count(rec)) continue;
+            const uint32_t id = rec->formId();
+            // The record this one was before the op, when the op did no more to it than give it another FormID: an ids-only op, or a copy
+            // whose new master remapped the plugin's own records.
+            const Node* movedFrom = nullptr;
+            if (idsOnly) {
+                if (auto cp = counterpart.find(rec); cp != counterpart.end()) movedFrom = cp->second;
+            } else if (copiesOut) {
+                if (auto rp = remapPairs_.find(rec); rp != remapPairs_.end()) movedFrom = rp->second;
+            }
+            // A copy-as-override that took the place of a record the plugin held: no baseline from the first tree for it.
+            if (opName == "copy-as-override" && !movedFrom)
+                if (auto it = oldById.find(id); it != oldById.end())
+                    for (const Node* o : it->second)
+                        if (o->sig() == rec->sig()) e.countsForced_[id].insert(kReplacedMark);
+            if (movedFrom && movedFrom->formId() != id) {
+                vacated.insert(movedFrom->formId());
+                arriveInherited[id];
+                arriveForced[id];
+                if (auto fo = e.countsForced_.find(movedFrom->formId()); fo != e.countsForced_.end() && fo->second.count(kReplacedMark)) arriveForced[id].insert(kReplacedMark);
+            }
             std::vector<CountMismatch> m = MismatchesOf(e.localized_, cat, *rec);
             if (m.empty()) continue;
-            const uint32_t id = rec->formId();
+            if (copiesOut && movedFrom) {
+                // Not the copy: a record of the plugin that the copy's master remapped keeps what it was noted for, and what force wrote
+                // in it stays forced.
+                const uint32_t oid = movedFrom->formId();
+                const std::set<std::string> forcedKeys = e.countsForced_.count(oid) ? e.countsForced_[oid] : std::set<std::string>();
+                for (const CountMismatch& x : m) {
+                    if (forcedKeys.count(x.key)) (oid != id ? arriveForced[id] : e.countsForced_[id]).insert(x.key);
+                    else (oid != id ? arriveInherited[id] : e.countsInherited_[id]).insert(x.key);
+                }
+                continue;
+            }
             if (copiesOut) {
                 // The source's own disagreements: what the copy carries.
                 for (const CountMismatch& x : m) e.countsInherited_[id].insert(x.key);
@@ -2969,8 +3029,8 @@ struct Editor::Impl {
                 const uint32_t oid = cp->second->formId();
                 const std::set<std::string> forcedKeys = e.countsForced_.count(oid) ? e.countsForced_[oid] : std::set<std::string>();
                 for (const CountMismatch& x : m) {
-                    if (forcedKeys.count(x.key)) e.countsForced_[id].insert(x.key);
-                    else e.countsInherited_[id].insert(x.key);
+                    if (forcedKeys.count(x.key)) (oid != id ? arriveForced[id] : e.countsForced_[id]).insert(x.key);
+                    else (oid != id ? arriveInherited[id] : e.countsInherited_[id]).insert(x.key);
                 }
                 continue;
             }
@@ -3030,7 +3090,10 @@ struct Editor::Impl {
                         return Fail(i.code, OverflowText(FormKey(id), i));
             }
             if (force) {
-                for (const CountMismatch& x : fresh) e.countsForced_[id].insert(x.key);
+                // (a count forced back to what the input held is the input's own, not forced)
+                const std::set<std::string> inputKeys = InputCountKeys(*rec);
+                for (const CountMismatch& x : fresh)
+                    if (!inputKeys.count(x.key)) e.countsForced_[id].insert(x.key);
                 continue;
             }
             std::string all;
@@ -3056,6 +3119,18 @@ struct Editor::Impl {
             return Fail("count_mismatch", FormKey(id) + " " + SigText(rec->sig()) + ": the " + opName +
                                               " would leave a count that does not match its list: " + all + second +
                                               " (force writes it; saving is refused until it holds)");
+        }
+        for (uint32_t oid : vacated) {
+            e.countsInherited_.erase(oid);
+            e.countsForced_.erase(oid);
+        }
+        for (auto& [id, keys] : arriveInherited) {
+            if (keys.empty()) e.countsInherited_.erase(id);
+            else e.countsInherited_[id] = std::move(keys);
+        }
+        for (auto& [id, keys] : arriveForced) {
+            if (keys.empty()) e.countsForced_.erase(id);
+            else e.countsForced_[id] = std::move(keys);
         }
         return true;
     }
@@ -11998,11 +12073,29 @@ std::vector<std::string> Editor::CountProblems() const {
             indexed = true;
             Impl::IndexById(*original_, &oldById);
         }
-        std::vector<CountMismatch> old = Impl::BaselineOf(localized_, *data_->catalog, oldById, *rec, countsInherited_);
-        // What force wrote is judged whatever the record held in the first tree (a record that took another record's FormID, or one a
-        // copy replaced, has a baseline that is not its own).
-        if (auto fk = countsForced_.find(rec->formId()); fk != countsForced_.end())
-            old.erase(std::remove_if(old.begin(), old.end(), [&](const CountMismatch& y) { return fk->second.count(y.key) != 0; }), old.end());
+        // What the record itself held in the first tree: found by the FormID it had in the input (through renumberings and master-list
+        // changes), and not at all for a record a copy put in another one's place. What an op noted for it (countsInherited_) is by the
+        // FormID it holds now.
+        std::vector<CountMismatch> old;
+        {
+            const uint32_t nowId = rec->formId();
+            const uint32_t idx = nowId >> 24;
+            Identity k{Lower(idx < masters_.size() ? masters_[idx] : doc_->name()), nowId & 0xFFFFFF};
+            if (auto it = facts_.inputIds.find(k); it != facts_.inputIds.end()) k = it->second;
+            uint32_t inputId = UINT32_MAX;
+            for (size_t i = 0; i < inputMasters_.size() && inputId == UINT32_MAX; ++i)
+                if (Lower(inputMasters_[i]) == k.first) inputId = static_cast<uint32_t>(i) << 24 | k.second;
+            if (inputId == UINT32_MAX && Lower(doc_->name()) == k.first) inputId = static_cast<uint32_t>(inputMasters_.size()) << 24 | k.second;
+            bool replaced = false;
+            if (auto fk = countsForced_.find(nowId); fk != countsForced_.end()) replaced = fk->second.count(Impl::kReplacedMark) != 0;
+            if (!replaced && inputId != UINT32_MAX)
+                if (auto it = oldById.find(inputId); it != oldById.end())
+                    for (const Node* o : it->second)
+                        if (o->sig() == rec->sig())
+                            for (CountMismatch& y : Impl::MismatchesOf(localized_, *data_->catalog, *o)) old.push_back(std::move(y));
+            if (auto inh = countsInherited_.find(nowId); inh != countsInherited_.end())
+                for (const std::string& key : inh->second) old.push_back({"", key, ""});
+        }
         for (const CountMismatch& x : NewCountMismatches(m, &old)) {
             // (a list longer than its count can say, with its count left alone, was inherited when the op was checked)
             char id[16];
