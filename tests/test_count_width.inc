@@ -588,6 +588,155 @@ void TestListWording() {
     CHECK(seen == 1);
 }
 
+// ---- review 3 ------------------------------------------------------------------------------------------------------------
+
+// A true count over the limit (ESCE) can be shortened after the record took another FormID, or as a copy: the count is left alone.
+void TestLongEsceAfterIdOps() {
+    const std::string remove = R"({"op":"remove-sub","form":"Test.esp:000800","sig":"ESCE","occurrence":0})";
+    const Bytes in = OneRecord("MGEF", MgefBody(40000, 40000));
+    {
+        Fixture f(in);
+        CHECK(f.ed->Apply(Op(R"({"op":"change-formid","form":"Test.esp:000800","objectId":"000900"})")).ok);
+        CHECK(f.ed->Apply(Op(R"({"op":"remove-sub","form":"Test.esp:000900","sig":"ESCE","occurrence":0})")).ok);
+        CHECK(f.ed->CountProblems().empty());
+        CHECK(SavesFine(f, "cw_esce_cf.esp"));
+    }
+    {
+        Fixture f(in);
+        CHECK(f.ed->Apply(Op(R"({"op":"renumber","start":"000900"})")).ok);
+        CHECK(f.ed->Apply(Op(R"({"op":"remove-sub","form":"Test.esp:000900","sig":"ESCE","occurrence":0})")).ok);
+        CHECK(SavesFine(f, "cw_esce_rn.esp"));
+    }
+    {
+        Fixture f(in);
+        OpResult d = f.ed->Apply(Op(R"({"op":"duplicate","form":"Test.esp:000800"})"));
+        CHECK(d.ok);
+        const std::string rm = "{\"op\":\"remove-sub\",\"form\":\"" + d.newForm + "\",\"sig\":\"ESCE\",\"occurrence\":0}";
+        CHECK(f.ed->Apply(Op(rm.c_str())).ok);
+        CHECK(SavesFine(f, "cw_esce_dup.esp"));
+    }
+    {
+        const auto temp = TestTemp() / L"skqeedit_cw_esce";
+        std::filesystem::create_directories(temp);
+        {
+            std::ofstream o(temp / L"Src.esp", std::ios::binary);
+            o.write(reinterpret_cast<const char*>(in.data()), static_cast<std::streamsize>(in.size()));
+        }
+        std::string from;
+        for (char c : (temp / L"Src.esp").u8string()) from += c == 92 ? '/' : c;
+        Fixture f(OneRecord("KYWD", Sub("EDID", Str("K"))), "Target.esp");
+        OpResult r = f.ed->Apply(Op(("{\"op\":\"copy-as-new\",\"from\":\"" + from + "\",\"form\":\"Src.esp:000800\"}").c_str()));
+        CHECK(r.ok);
+        const std::string rm = "{\"op\":\"remove-sub\",\"form\":\"" + r.newForm + "\",\"sig\":\"ESCE\",\"occurrence\":0}";
+        OpResult a = f.ed->Apply(Op(rm.c_str()));
+        CHECK(a.ok);
+        CHECK(SavesFine(f, "cw_esce_cn.esp"));
+        std::error_code ec;
+        std::filesystem::remove_all(temp, ec);
+    }
+}
+
+// A forced count passes the save only when the record held it before: not when another record's count was the same (a FormID swap), nor
+// after copy-as-override --replace.
+void TestForcedCountBaseline() {
+    {  // 300 entries at 000800 (LLCT 44) and 9 at 000801 (LLCT 9): swap the FormIDs, then force 9 on the long one
+        const Bytes a = Rec("LVLI", 0, 0x01000800, LeveledBody(300, 44));
+        const Bytes c = Rec("LVLI", 0, 0x01000801, LeveledBody(9, 9));
+        Fixture f(Join({Tes4WithSkyrim(), Group(Label("LVLI"), 0, Join({a, c}))}));
+        CHECK(f.ed->Apply(Op(R"({"op":"change-formid","form":"Test.esp:000801","objectId":"000902"})")).ok);
+        CHECK(f.ed->Apply(Op(R"({"op":"change-formid","form":"Test.esp:000800","objectId":"000801"})")).ok);
+        OpResult r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000801","field":"LLCT","value":9,"force":true})"));
+        CHECK(r.ok);
+        CHECK(SaveRefused(f, "cw_swap.esp", "LLCT"));
+    }
+    {  // copy-as-override --replace of a master's 300 over a 290-entry override (LLCT 34), then a forced 34
+        const auto temp = TestTemp() / L"skqeedit_cw_replace";
+        std::filesystem::create_directories(temp);
+        auto put = [&](const wchar_t* name, const Bytes& b) {
+            std::ofstream o(temp / name, std::ios::binary);
+            o.write(reinterpret_cast<const char*>(b.data()), static_cast<std::streamsize>(b.size()));
+        };
+        put(L"Skyrim.esm", Join({Rec("TES4", 1, 0, Join({Sub("HEDR", Hedr(0.94f, 7, 0x3000))})), Group(Label("LVLI"), 0, Rec("LVLI", 0, 0x00002002, LeveledBody(300, 44)))}));
+        WriteStub(temp / L"Update.esm", 1, {"Skyrim.esm"});
+        std::string from;
+        for (char c : (temp / L"Skyrim.esm").u8string()) from += c == 92 ? '/' : c;
+        Bytes tes4 = Join({Sub("HEDR", Hedr(1.71f, 1, 0x800)), Sub("MAST", Str("Skyrim.esm")), Sub("DATA", Bytes(8, 0))});
+        Fixture f(Join({Rec("TES4", 0, 0, tes4), Group(Label("LVLI"), 0, Rec("LVLI", 0, 0x00002002, LeveledBody(290, 34)))}));
+        OpResult r = f.ed->Apply(Op(("{\"op\":\"copy-as-override\",\"from\":\"" + from + "\",\"form\":\"Skyrim.esm:002002\",\"replace\":true}").c_str()));
+        if (!r.ok) printf("  replace: %s %s\n", r.code.c_str(), r.message.c_str());
+        CHECK(r.ok);
+        r = f.ed->Apply(Op(R"({"op":"set","form":"Skyrim.esm:002002","field":"LLCT","value":34,"force":true})"));
+        CHECK(r.ok);
+        CHECK(SaveRefused(f, "cw_replace.esp", "LLCT"));
+        std::error_code ec;
+        std::filesystem::remove_all(temp, ec);
+    }
+}
+
+// An unforced add that force cannot write says count_overflow (not count_mismatch offering force); one wording for the refusal.
+void TestOverflowWording() {
+    Bytes b = Sub("EDID", Str("A"));
+    for (int i = 0; i < 258; ++i) b = Join({b, Sub("DSTD", Bytes(20, 0))});
+    Bytes in = OneRecord("ACTI", b);
+    const char* add = R"({"op":"add-sub","form":"Test.esp:000800","sig":"DSTD","raw":"0000000000000000000000000000000000000000"})";
+    Fixture f(in);
+    OpResult r = f.ed->Apply(Op(add));
+    CHECK(!r.ok && r.code == "count_overflow");
+    // the same words wherever the refusal comes from: the form, the list, what the count says, and that no force writes it
+    std::vector<std::string> texts;
+    texts.push_back(r.message);
+    Bytes lvl = OneRecord("LVLI", LeveledBody(255, 255));
+    Fixture g(lvl);
+    texts.push_back(g.ed->Apply(Op(kAddLvlo)).message);            // the early check
+    texts.push_back(g.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"LVLD","value":7,"force":true})")).message);  // (ok: no text)
+    Bytes idl;
+    for (uint32_t i = 0; i < 255; ++i) U32(&idl, 0x00012000 + i);
+    Fixture h(OneRecord("IDLM", Join({Sub("EDID", Str("X")), Sub("IDLF", Bytes{0}), Sub("IDLC", Bytes{255}), Sub("IDLT", Bytes(4, 0)), Sub("IDLA", idl)})));
+    texts.push_back(h.ed->Apply(Op(R"({"op":"add-item","form":"Test.esp:000800","sig":"IDLA","item":"Skyrim.esm:013000"})")).message);  // the check after the op
+    for (const std::string& t : texts) {
+        if (t.empty()) continue;
+        CHECK(Has(t, {"Test.esp:000800", "R-SHARED-002", "no force writes a list its count cannot hold (shorten the list)"}));
+        CHECK(t.find("would leave a list longer") == std::string::npos && t.find("force writes it anyway") == std::string::npos);
+    }
+}
+
+// Undo takes back what an op noted about a record: the warning given, the counts inherited or forced.
+void TestUndoTakesNotes() {
+    Fixture f(OneRecord("LVLI", LeveledBody(300, 0)));
+    OpResult r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"LVLD","value":7})"));
+    CHECK(r.ok && WarningsAbout(r, "R-SHARED-002") == 1);
+    CHECK(f.ed->WideListWarnings().empty());
+    CHECK(f.ed->Undo());
+    CHECK(f.ed->WideListWarnings().size() == 1);
+    CHECK(f.ed->Redo());
+    CHECK(f.ed->WideListWarnings().empty());
+}
+
+// apply keeps the last warning of a record, and none when the record ends at or under the limit.
+void TestApplyLastWarning() {
+    using namespace jn;
+    auto run = [&](const char* name, int removals) {
+        auto dir = Folder(name);
+        WriteBytes(dir / L"Test.esp", OneRecord("LVLI", LeveledBody(300, 0)));
+        std::string ops = "[";
+        for (int i = 0; i < removals; ++i) ops += std::string(i ? "," : "") + R"({"op":"remove-sub","form":"Test.esp:000800","sig":"LVLO","occurrence":0})";
+        WriteText(dir / L"ops.json", ops + "]");
+        Value r = RunJson(L"apply " + Q(dir / L"Test.esp") + L" --ops " + Q(dir / L"ops.json") + L" --out " + Q(dir / L"out.esp") + L" --no-journal");
+        std::vector<std::string> said;
+        if (const Value* results = r.Find("results"))
+            for (const Value& one : results->Items())
+                if (const Value* ws = one.Find("warnings"))
+                    for (const Value& w : ws->Items())
+                        if (w.IsString() && w.AsString().find("R-SHARED-002") != std::string::npos) said.push_back(w.AsString());
+        CHECK(OkOf(r));
+        return said;
+    };
+    auto to256 = run("cw_last256", 44);  // 300 -> 256: still over: the last warning, which says 256
+    CHECK(to256.size() == 1 && Has(to256[0], {"holds 256 entries"}));
+    auto to255 = run("cw_last255", 45);  // 300 -> 255: clean: none
+    CHECK(to255.empty());
+}
+
 void TestRuleShipped() {
     const RuleSet& rules = validation_tests::ShippedRules();
     const ValidationRule* r = rules.Find("R-SHARED-002");
@@ -838,5 +987,10 @@ void RunCountWidthTests() {
     cw_tests::TestSaveWording();
     cw_tests::TestApplyWarningsOnce();
     cw_tests::TestListWording();
+    cw_tests::TestLongEsceAfterIdOps();
+    cw_tests::TestForcedCountBaseline();
+    cw_tests::TestOverflowWording();
+    cw_tests::TestUndoTakesNotes();
+    cw_tests::TestApplyLastWarning();
     cw_tests::TestRuleShipped();
 }
