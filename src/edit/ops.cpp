@@ -2975,6 +2975,21 @@ struct Editor::Impl {
             // A list longer than its count can say is R-SHARED-002's (refused as count_overflow when it grew, carried when not).
             fresh.erase(std::remove_if(fresh.begin(), fresh.end(), [](const CountMismatch& x) { return IsOverKey(x); }), fresh.end());
             if (fresh.empty()) continue;
+            // A list longer than its count can say that the op made (or made longer) is count_overflow, whatever else disagrees with
+            // it: no force writes it (R-SHARED-002, judged again by CrashGuard and the check after this one).
+            {
+                std::map<std::string, size_t> had;
+                if (auto it = oldById.find(id); it != oldById.end())
+                    for (const Node* o : it->second)
+                        if (o->sig() == rec->sig()) had = CrashCountsOf(*o);
+                std::vector<CrashIssue> now;
+                std::map<std::string, size_t> seen;
+                CrashCountsOf(*rec, &now);
+                for (const CrashIssue& i : now)
+                    if (i.hard && ++seen[i.key] > (had.count(i.key) ? had.at(i.key) : size_t{0}))
+                        return Fail(i.code, FormKey(id) + " " + SigText(rec->sig()) + ": the " + opName + " would leave a list longer than its count can say: " + i.what +
+                                                " (R-SHARED-002); no force writes it (shorten the list)");
+            }
             if (force) {
                 for (const CountMismatch& x : fresh) e.countsForced_[id].insert(x.key);
                 continue;

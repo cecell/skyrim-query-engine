@@ -305,12 +305,10 @@ void DerivedCounts(const std::string& rt, uint16_t formVersion, bool localized, 
     }
     // A list without its holder: the game reads the list through the holder's count.
     if (First(subs, "DEST") == SIZE_MAX && Occurrences(subs, "DSTD")) {
-        CountMismatch& m = Add(out, "DEST.count", "none", Num(Occurrences(subs, "DSTD")), "DEST is missing, the record holds " + Num(Occurrences(subs, "DSTD")) + " DSTD", false);
-        if (Occurrences(subs, "DSTD") > 0xFF) m.key = "DEST.count|none|over";
+        Add(out, "DEST.count", "none", Num(Occurrences(subs, "DSTD")), "DEST is missing, the record holds " + Num(Occurrences(subs, "DSTD")) + " DSTD", false);
     }
     if (First(subs, "XRMR") == SIZE_MAX && Occurrences(subs, "XLRM")) {
-        CountMismatch& m = Add(out, "XRMR.linked_rooms_count", "none", Num(Occurrences(subs, "XLRM")), "XRMR is missing, the record holds " + Num(Occurrences(subs, "XLRM")) + " XLRM", false);
-        if (Occurrences(subs, "XLRM") > 0x3FFF) m.key = "XRMR.linked_rooms_count|none|over";
+        Add(out, "XRMR.linked_rooms_count", "none", Num(Occurrences(subs, "XLRM")), "XRMR is missing, the record holds " + Num(Occurrences(subs, "XLRM")) + " XLRM", false);
     }
     // The velocity count is XWCN, or XWCS in the older cells and references (Skyrim.esm's cells at form version 34).
     if (First(subs, "XWCN") == SIZE_MAX && First(subs, "XWCS") == SIZE_MAX && First(subs, "XWCU") != SIZE_MAX)
@@ -505,10 +503,9 @@ std::vector<CountOverflow> CountOverflows(const std::string& rt, const std::vect
     }
     // class C counts that sit in a field narrower than their list can grow: DEST.count (one byte) of the DSTD stages, and
     // the 14 bits of XRMR's linked rooms.
-    if (First(subs, "DEST") != SIZE_MAX)
-        if (const uint64_t n = Occurrences(subs, "DSTD"); n > 0xFF) add("DSTD", "DEST.count", 1, n, 0xFF, "1 byte");
-    if (First(subs, "XRMR") != SIZE_MAX)
-        if (const uint64_t n = Occurrences(subs, "XLRM"); n > 0x3FFF) add("XLRM", "XRMR.linked_rooms_count", 2, n, 0x3FFF, "14 bits");
+    // (judged whether the holder is there or not: a list with no DEST / XRMR is no longer than its count could say either)
+    if (const uint64_t n = Occurrences(subs, "DSTD"); n > 0xFF) add("DSTD", "DEST.count", 1, n, 0xFF, "1 byte");
+    if (const uint64_t n = Occurrences(subs, "XLRM"); n > 0x3FFF) add("XLRM", "XRMR.linked_rooms_count", 2, n, 0x3FFF, "14 bits");
     return out;
 }
 

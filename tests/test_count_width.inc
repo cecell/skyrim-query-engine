@@ -383,6 +383,53 @@ void TestWarnsOnOpen() {
     CHECK(g.ed->WideListWarnings().empty());
 }
 
+// The holder of a count missing does not turn the limit off: DSTD with no DEST, XLRM with no XRMR.
+void TestHolderMissing() {
+    const Bytes dstd(20, 0);
+    auto acti = [&](size_t stages, bool dest) {
+        Bytes b = Sub("EDID", Str("A"));
+        if (dest) b = Join({b, Sub("DEST", Bytes{0, 0, 0, 0, static_cast<uint8_t>(stages), 0, 0, 0})});
+        for (size_t i = 0; i < stages; ++i) b = Join({b, Sub("DSTD", dstd)});
+        return OneRecord("ACTI", b);
+    };
+    const char* addDstd = R"({"op":"add-sub","form":"Test.esp:000800","sig":"DSTD","raw":"0000000000000000000000000000000000000000"})";
+    {  // 255 DSTD and no DEST: the 256th is refused, forced or not
+        Bytes in = acti(255, false);
+        Fixture f(in);
+        CHECK(Refused(f, in, addDstd, {"Test.esp:000800", "DSTD", "256"}));
+        Fixture g(in);
+        CHECK(Refused(g, in, R"({"op":"add-sub","form":"Test.esp:000800","sig":"DSTD","raw":"0000000000000000000000000000000000000000","force":true})", {"DSTD"}));
+    }
+    {  // add-record with 256 DSTD and no DEST
+        std::string subs;
+        for (int i = 0; i < 256; ++i) subs += std::string(subs.empty() ? "" : ",") + R"({"sig":"DSTD","raw":"0000000000000000000000000000000000000000"})";
+        Bytes base = OneRecord("KYWD", Sub("EDID", Str("K")));
+        Fixture f(base);
+        OpResult r = f.ed->Apply(Op((R"({"op":"add-record","type":"ACTI","edid":"Big","subs":[)" + subs + "]}").c_str()));
+        if (r.ok || r.code != "count_overflow") printf("  add-record 256 DSTD: ok=%d %s %s\n", r.ok ? 1 : 0, r.code.c_str(), r.message.c_str());
+        CHECK(!r.ok && r.code == "count_overflow" && Same(f.Out(), base));
+    }
+    {  // a forced removal of DEST from a full list, then an unforced add
+        Bytes in = acti(255, true);
+        Fixture f(in);
+        OpResult r = f.ed->Apply(Op(R"({"op":"remove-sub","form":"Test.esp:000800","sig":"DEST","force":true})"));
+        if (!r.ok) printf("  forced remove of DEST: %s %s\n", r.code.c_str(), r.message.c_str());
+        CHECK(r.ok);
+        CHECK(Refused(f, f.Out(), addDstd, {"DSTD", "256"}));
+    }
+    {  // XLRM with no XRMR
+        Bytes body = Sub("NAME", U32Bytes(0x20));
+        for (uint32_t i = 0; i < 16383; ++i) {
+            const Bytes e = Sub("XLRM", U32Bytes(0x00012000 + i));
+            body.insert(body.end(), e.begin(), e.end());
+        }
+        body = Join({body, Sub("DATA", Bytes(24, 0))});
+        Bytes in = crash_tests::PlacedPlugin(body);
+        Fixture f(in);
+        CHECK(Refused(f, in, R"({"op":"add-sub","form":"Test.esp:000802","sig":"XLRM","raw":"47230100"})", {"XLRM", "16384"}));
+    }
+}
+
 void TestRuleShipped() {
     const RuleSet& rules = validation_tests::ShippedRules();
     const ValidationRule* r = rules.Find("R-SHARED-002");
@@ -624,5 +671,6 @@ void RunCountWidthTests() {
     cw_tests::TestOnlyShrinks();
     cw_tests::TestWarnsWhileOver();
     cw_tests::TestWarnsOnOpen();
+    cw_tests::TestHolderMissing();
     cw_tests::TestRuleShipped();
 }
