@@ -418,10 +418,12 @@ private:
     };
     SessionFacts facts_;
     void RecordRenumbering(const MapApplied& m);
-    void BaselineIsSaved();  // after a save: the saved tree is what the counts of a record are compared with
     Document* doc_;
     const EditData* data_;
     NodePtr original_;
+    // The tree the session opened with, never moved: what the counts of a record are compared with. The FormIDs a record had at open
+    // (facts_.inputIds, inputMasters_) are relative to it, and so are the snapshots of undo and redo; original_ moves with a save.
+    NodePtr countBase_;
     std::vector<Snapshot> undo_, redo_;
     // What the journal has not written yet, in the order it happened: the ops applied, and the undos and redos of ops that
     // were journaled already (an op undone before any save never reaches the journal).

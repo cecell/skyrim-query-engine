@@ -2921,7 +2921,7 @@ struct Editor::Impl {
     const NodesById& OrigIndex() {
         if (!origIndexed_) {
             origIndexed_ = true;
-            IndexById(*e.original_, &origIndex_);
+            IndexById(*e.countBase_, &origIndex_);
         }
         return origIndex_;
     }
@@ -11063,7 +11063,7 @@ struct Editor::Impl {
     }
 };
 
-Editor::Editor(Document* doc, const EditData* data) : doc_(doc), data_(data), original_(doc->rootPtr()) {
+Editor::Editor(Document* doc, const EditData* data) : doc_(doc), data_(data), original_(doc->rootPtr()), countBase_(doc->rootPtr()) {
     LoadHeaderFacts();
     inputMasters_ = masters_;
 }
@@ -12081,7 +12081,7 @@ std::vector<std::string> Editor::CountProblems() const {
         if (m.empty()) continue;
         if (!indexed) {
             indexed = true;
-            Impl::IndexById(*original_, &oldById);
+            Impl::IndexById(*countBase_, &oldById);
         }
         // What the record itself held in the first tree: found by the FormID it had in the input (through renumberings and master-list
         // changes), and not at all for a record a copy put in another one's place. What an op noted for it (countsInherited_) is by the
@@ -12113,7 +12113,7 @@ std::vector<std::string> Editor::CountProblems() const {
             out.push_back(doc_->name() + ":" + std::string(id).substr(2) + " " + SigText(rec->sig()) + ": " + x.what);
         }
     }
-    for (const CountMismatch& x : FileCountMismatches(FileCountsOf(doc_->root()), FileCountsOf(*original_))) out.push_back("TES4: " + x.what);
+    for (const CountMismatch& x : FileCountMismatches(FileCountsOf(doc_->root()), FileCountsOf(*countBase_))) out.push_back("TES4: " + x.what);
     return out;
 }
 
@@ -12207,14 +12207,6 @@ std::string Editor::CountRefusal() const {
     text += std::string(text.empty() ? "" : " ") + CrashRefusalText(CrashProblems());
     while (!text.empty() && text.back() == ' ') text.pop_back();
     return text;
-}
-
-// The tree the session compares with is now the saved one: a record is found in it by the FormID it holds, the plugin's masters are its
-// masters, and a record a copy replaced is the record the saved plugin holds.
-void Editor::BaselineIsSaved() {
-    facts_.inputIds.clear();
-    inputMasters_ = masters_;
-    for (auto& [id, keys] : countsForced_) keys.erase(Impl::kReplacedMark);
 }
 
 bool Editor::Save(const std::wstring& path, const SaveOptions& opt, std::string* error) {
@@ -12379,7 +12371,6 @@ bool Editor::Save(const std::wstring& path, const SaveOptions& opt, std::string*
         *opt.staged = temp;
         original_ = doc_->rootPtr();
         savedStrings_ = strings_;
-        BaselineIsSaved();
         return true;
     }
     // Renames, never a write into an old file: a hard link (Vortex) is
@@ -12392,7 +12383,6 @@ bool Editor::Save(const std::wstring& path, const SaveOptions& opt, std::string*
     madeFolder.keep = true;
     original_ = doc_->rootPtr();
     savedStrings_ = strings_;
-    BaselineIsSaved();
     return true;
 }
 
