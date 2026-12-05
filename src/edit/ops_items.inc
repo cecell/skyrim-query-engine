@@ -653,7 +653,15 @@
     // level; a place given ("after" / "before") that leaves a sorted list unsorted is refused (order_semantic)
     // unless force (a warning). `wasSorted`: the list before the add.
     bool LvloPlaceNew(const Path& path, const std::string& rt, size_t k, bool placeGiven, bool wasSorted, bool force, const std::string& formText) {
-        if (lvloInternal_ || !IsLeveledList(rt) || !wasSorted) return true;
+        if (lvloInternal_ || !IsLeveledList(rt)) return true;
+        if (!wasSorted) {
+            // A list that is not in level order takes the entry where it is put (the end of the run): it is below the highest level before
+            // it unless its level is the highest, and grows the loader's array by one then. Said, so that a place is asked for.
+            if (!placeGiven)
+                Warn(rt + " LVLO: " + formText + " is not sorted by level, so the new entry went to the end of the list (entries are placed by level only in a sorted list); "
+                     "unless its level is the highest it grows the loader's array by one (R-SHARED-002 counts that): give after / before with occurrence to place it");
+            return true;
+        }
         const Node& node = *doc.At(path);
         OwnedBody b;
         if (!LoadBody(node, &b)) return false;
