@@ -319,7 +319,20 @@
                 NavFile* nf = NavOpenFile(NavIndex(), names[i]);
                 if (!nf || !nf->plugin) continue;
                 uint32_t stored = 0;
-                if (!StoredIn(nf->plugin->nameUtf8(), nf->plugin->mastersUtf8(), parentKey, &stored) || !nf->plugin->Find(stored)) continue;
+                if (!StoredIn(nf->plugin->nameUtf8(), nf->plugin->mastersUtf8(), parentKey, &stored)) continue;
+                const Record* held = nf->plugin->Find(stored);
+                if (!held) continue;
+                if (held->flags & 0x20) {
+                    // The winner deletes the parent: a door or navmesh under a deleted cell or world can't be right. Hard: force does not write it.
+                    // (not when the output holds the parent already: it is left alone)
+                    uint32_t here = 0;
+                    if (ResolveForm(parentKey, &here, true) && doc.Find(here)) return false;
+                    const char* kind = held->type == "WRLD" ? "world" : "cell";
+                    const std::string msg = names[i] + " deletes " + parentKey + ", the " + kind + " this door's navmesh needs; the patch would hold a door in a deleted " + kind;
+                    Warn(msg);
+                    parentRefused_ = true;
+                    return Fail("parent_deleted", msg);
+                }
                 const std::string path = std::filesystem::path(e.dataDir_ + L"\\" + WidenUtf8(names[i])).u8string();
                 const OpResult keep = res;
                 if (!Source(path)) {

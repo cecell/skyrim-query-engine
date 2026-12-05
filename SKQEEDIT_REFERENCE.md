@@ -327,7 +327,7 @@ copy comes along (the save accepts it, and a warning says the finalize carries i
 add a master to the output (its cell or world names a form of a master the output lacks; one not in the Data folder is refused
 `master_not_found`, naming the parent and the plugin). A winner that cannot be read (a localized plugin whose strings are not found, a file
 that will not open) refuses the op (`parent_unreadable`: "X wins <form> but could not be read (why); Y's copy would be written"); with
-`force` Y's copy is written and the same text is a warning. A winner that deletes the cell is written as it is (the cell deleted). `force` only decides between refusing and writing the next
+`force` Y's copy is written and the same text is a warning. A winner that deletes the cell or the world a door's or navmesh's copy needs is refused, `force` or not (`parent_deleted`: "X deletes <form>, the cell this door's navmesh needs; the patch would hold a door in a deleted cell"; the same text is a warning): a door under a deleted cell can't be right. A selection that leaves the deleting plugin out writes the next winner. `force` only decides between refusing and writing the next
 readable copy with a warning: a forced finalize never writes an unreadable winner (for instance with empty localized text).
 `drop-navmesh`, `undelete-navmesh` and `delete-navmesh` take their parents by the same rule, in the finalize they run inside and in the
 copies of their own patch.

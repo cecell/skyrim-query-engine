@@ -3331,7 +3331,7 @@ void TestFinCollidingDoorId() {
 // the plugins finalize reads (the last of the selection, the whole active load order with --load-order), not from the door's own
 // plugin. Mod.esp holds the door and a copy of the world and the cell (with the height data before DATA, R-CELL-001, when `finding`);
 // Mod2.esp holds a later copy of the world and that cell only (its editor IDs tell it apart).
-enum class Mod2Kind { Clean, Localized, Deleted, AddsMaster, MissingMaster };
+enum class Mod2Kind { Clean, Localized, Deleted, DeletedWorld, AddsMaster, MissingMaster };
 
 struct ParentCase {
     bool finding = false;
@@ -3374,7 +3374,8 @@ ParentOut RunParentCase(const wchar_t* tag, const ParentCase& pc) {
     const bool aux = pc.mod2 == Mod2Kind::AddsMaster || pc.mod2 == Mod2Kind::MissingMaster;
     Bytes cleanBody = Join({Sub("EDID", Str("Persistent2")), aux ? Sub("XOWN", U32Bytes(0x01000900)) : Bytes{}, Sub("DATA", Bytes{0, 0}), Sub("XCLC", Xclc(0, 0))});
     Bytes cell2 = pc.mod2 == Mod2Kind::Deleted ? Rec("CELL", 0x420, 0x000200, Bytes{}) : Rec("CELL", 0x400, 0x000200, cleanBody);
-    Bytes mod2Wrld = Group(Label("WRLD"), 0, Join({Rec("WRLD", 0, kWorldId, Sub("EDID", Str("Tamriel2"))), Group(kWorldId, 1, cell2)}));
+    Bytes mod2WrldRec = pc.mod2 == Mod2Kind::DeletedWorld ? Rec("WRLD", 0x20, kWorldId, Bytes{}) : Rec("WRLD", 0, kWorldId, Sub("EDID", Str("Tamriel2")));
+    Bytes mod2Wrld = Group(Label("WRLD"), 0, Join({mod2WrldRec, Group(kWorldId, 1, cell2)}));
     WriteBytes(sky.dir / L"Mod2.esp", Join({Rec("TES4", pc.mod2 == Mod2Kind::Localized ? 0x80 : 0, 0, tes4(aux)), mod2Wrld}));
     Bytes in = PluginWith(0, 0x900, Bytes{}, {});
     if (pc.noLoadOrder) {
@@ -3506,15 +3507,30 @@ void TestFinParentOfCopiedDoor() {
         CHECK(f.edid == Str("Persistent") && f.mhdt.size() == 1028);
         CHECK(f.warnings.find("Mod2.esp wins Skyrim.esm:00003C but could not be read") != std::string::npos);
     }
-    // a winner that deletes the cell: today it is written as it is (the cell deleted, the door beneath it), with no word about it.
-    // (pending user decision: a warning naming the plugin, or a refusal; this asserts what it does now)
+    // a winner that deletes the cell or the world: refused (parent_deleted), forced too, naming the plugin and the form and warned as well;
+    // when the deleting plugin is not in the selection the next winner is written
+    for (const bool world : {false, true}) {
+        for (const bool force : {false, true}) {
+            ParentCase pc;
+            pc.plugins = "*Mod.esp\r\n*Mod2.esp\r\n";
+            pc.mod2 = world ? Mod2Kind::DeletedWorld : Mod2Kind::Deleted;
+            pc.force = force;
+            ParentOut o = RunParentCase(world ? (force ? L"skqeedit_fincrash18" : L"skqeedit_fincrash19") : (force ? L"skqeedit_fincrash15" : L"skqeedit_fincrash20"), pc);
+            if (o.ok || o.code != "parent_deleted") printf("  deleted %s winner: ok=%d %s %s\n", world ? "world" : "cell", o.ok, o.code.c_str(), o.message.c_str());
+            CHECK(!o.ok && o.code == "parent_deleted");
+            const std::string what = world ? "Mod2.esp deletes Skyrim.esm:00003C, the world this door's navmesh needs" : "Mod2.esp deletes Skyrim.esm:000200, the cell this door's navmesh needs";
+            CHECK(o.message.find(what) != std::string::npos);
+            CHECK(o.message.find(world ? "a door in a deleted world" : "a door in a deleted cell") != std::string::npos);
+            CHECK(o.warnings.find(what) != std::string::npos);
+        }
+    }
     {
         ParentCase pc;
-        pc.plugins = "*Mod.esp\r\n*Mod2.esp\r\n";
+        pc.plugins = "*Mod.esp\r\n";
         pc.mod2 = Mod2Kind::Deleted;
-        ParentOut o = RunParentCase(L"skqeedit_fincrash15", pc);
-        CHECK(o.ok);
-        CHECK((o.cellFlags & 0x20) != 0);
+        ParentOut o = RunParentCase(L"skqeedit_fincrash21", pc);
+        CHECK(o.ok && !o.problems);
+        CHECK(o.edid == Str("Persistent") && (o.cellFlags & 0x20) == 0);
     }
 }
 
