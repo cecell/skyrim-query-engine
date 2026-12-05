@@ -11196,6 +11196,7 @@ OpResult Editor::Apply(const Value& op) {
     const auto inheritedBefore = countsInherited_;
     const auto forcedBefore = countsForced_;
     const auto crashAllowedBefore = crashAllowed_;
+    const auto wideWarnedBefore = wideWarned_;
     // What a restore vouched for covers the result of that op alone: any later op starts again.
     restoreVouched_ = false;
     restoreWhole_ = false;
@@ -11222,6 +11223,7 @@ OpResult Editor::Apply(const Value& op) {
         countsInherited_ = inheritedBefore;
         countsForced_ = forcedBefore;
         crashAllowed_ = crashAllowedBefore;
+        wideWarned_ = wideWarnedBefore;
         LoadHeaderFacts();
         impl.res.changes.clear();
         impl.res.ripples.clear();
@@ -11246,7 +11248,7 @@ OpResult Editor::Apply(const Value& op) {
         jc->newForm = impl.res.newForm;
         jc->warnings = impl.res.warnings;
         jc->opId = JournalNewId();
-        undo_.push_back({before, stringsBefore, factsBefore, jc, crashAllowedBefore});
+        undo_.push_back({before, stringsBefore, factsBefore, jc, crashAllowedBefore, inheritedBefore, forcedBefore, wideWarnedBefore});
         redo_.clear();
         pending_.push_back(std::move(jc));
     }
@@ -11319,11 +11321,14 @@ bool Editor::Undo() {
     const StringsState stringsBefore = strings_;
     const bool locBefore = localized_;
     const std::shared_ptr<JournalCapture> cap = undo_.back().cap;
-    redo_.push_back({doc_->rootPtr(), strings_, facts_, cap, crashAllowed_});
+    redo_.push_back({doc_->rootPtr(), strings_, facts_, cap, crashAllowed_, countsInherited_, countsForced_, wideWarned_});
     doc_->SetRoot(undo_.back().root);
     strings_ = undo_.back().strings;
     facts_ = undo_.back().facts;
     crashAllowed_ = undo_.back().crashAllowed;
+    countsInherited_ = undo_.back().countsInherited;
+    countsForced_ = undo_.back().countsForced;
+    wideWarned_ = undo_.back().wideWarned;
     restoreVouched_ = false;  // what a restore vouched for was the state it made, not this one
     restoreWhole_ = false;
     undo_.pop_back();
@@ -11345,11 +11350,14 @@ bool Editor::Redo() {
     const StringsState stringsBefore = strings_;
     const bool locBefore = localized_;
     const std::shared_ptr<JournalCapture> cap = redo_.back().cap;
-    undo_.push_back({doc_->rootPtr(), strings_, facts_, cap, crashAllowed_});
+    undo_.push_back({doc_->rootPtr(), strings_, facts_, cap, crashAllowed_, countsInherited_, countsForced_, wideWarned_});
     doc_->SetRoot(redo_.back().root);
     strings_ = redo_.back().strings;
     facts_ = redo_.back().facts;
     crashAllowed_ = redo_.back().crashAllowed;
+    countsInherited_ = redo_.back().countsInherited;
+    countsForced_ = redo_.back().countsForced;
+    wideWarned_ = redo_.back().wideWarned;
     restoreVouched_ = false;
     restoreWhole_ = false;
     redo_.pop_back();

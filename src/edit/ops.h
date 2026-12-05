@@ -412,6 +412,8 @@ private:
         SessionFacts facts;
         std::shared_ptr<JournalCapture> cap;  // the op this step undoes (the journal record of it)
         std::map<uint32_t, std::map<std::string, size_t>> crashAllowed;  // what the save accepted of crash-rule findings (crashAllowed_)
+        std::map<uint32_t, std::set<std::string>> countsInherited, countsForced;  // what an op noted of the counts (countsInherited_, countsForced_)
+        std::set<uint32_t> wideWarned;                                           // the records an op warned about (wideWarned_)
     };
     SessionFacts facts_;
     void RecordRenumbering(const MapApplied& m);
