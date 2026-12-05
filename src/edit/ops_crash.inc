@@ -7,13 +7,16 @@
     // put in (SIZE_MAX: not an add). A leader added alone, its followers to come, is a warning, not a refusal: only the
     // leader itself may leave its group unfinished (an add that splits a pair, or leaves another leader bare, is
     // refused), and the save refuses the record while the group stays unfinished (CrashProblems).
+    // `leaveWide`: the list's length against its count (R-SHARED-002) is not judged here: the op puts the entry in its place afterwards (an
+    // LVLO added at the end of a sorted list), and the record as it ends is judged by the checks after the op.
     bool CrashGuard(const std::string& rt, const std::vector<SubView>& before, const std::vector<SubView>& after, bool force,
-                    const std::string& formText, size_t addedAt) {
+                    const std::string& formText, size_t addedAt, bool leaveWide = false) {
         const std::vector<CrashIssue> now = CrashIssues(rt, after);
         if (now.empty()) return true;
         std::map<std::string, size_t> had, seen;
         for (const CrashIssue& i : CrashIssues(rt, before)) ++had[i.rule];
         for (const CrashIssue& i : now) {
+            if (leaveWide && i.hard) continue;
             if (++seen[i.rule] <= had[i.rule]) continue;
             const std::string text = formText + ": " + i.what + " (" + i.rule + ")";
             if (addedAt != SIZE_MAX && i.incomplete && i.at == addedAt) {

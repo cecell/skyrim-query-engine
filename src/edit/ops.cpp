@@ -4321,7 +4321,7 @@ struct Editor::Impl {
             if (!LvloStaysSorted(rt, fp.sig, oldSubs, b.subs, force)) return false;
             // A list that changed its length: the count that holds it follows (not when the subrecord is a count itself).
             if (linkedList.empty() && !SyncCounts(rt, b, fp.sig)) return false;
-            if (!CrashGuard(rt, oldSubs, b.subs, force, formText, SIZE_MAX)) return false;
+            if (!CrashGuard(rt, oldSubs, b.subs, force, formText, SIZE_MAX, lvloInternal_ > 0)) return false;
             PutRecord(path, WithBody(node, b));
             Changed(formText, "set", fieldText, before, after);
             return true;
@@ -4580,7 +4580,7 @@ struct Editor::Impl {
             }
         }
         if (!LvloStaysSorted(rt, fp.sig, oldSubs, b.subs, force)) return false;
-        if (!CrashGuard(rt, oldSubs, b.subs, force, formText, SIZE_MAX)) return false;
+        if (!CrashGuard(rt, oldSubs, b.subs, force, formText, SIZE_MAX, lvloInternal_ > 0)) return false;
         PutRecord(path, WithBody(node, b));
         Changed(formText, "set", fieldText, beforeJson, afterJson);
         return true;
@@ -4741,7 +4741,7 @@ struct Editor::Impl {
         b.Insert(at, sig, std::move(bytes));
         if (!CheckNeighbours(rt, node, oldSubs, b, BoolOr(op, "force", false))) return false;
         if (!SyncCounts(rt, b, sig)) return false;
-        if (!CrashGuard(rt, oldSubs, b.subs, BoolOr(op, "force", false), formText, at)) return false;
+        if (!CrashGuard(rt, oldSubs, b.subs, BoolOr(op, "force", false), formText, at, SigIs(sig, "LVLO"))) return false;
         if (!KeepsCellPlace(path, oldSubs, b.subs, BoolOr(op, "force", false), formText)) return false;
         if (rt == "WRLD" && SigIs(sig, "WNAM") && b.subs[at].size >= 4 && U32(b.subs[at].data) && !CheckWorldParent(stored, U32(b.subs[at].data))) {
             return false;
