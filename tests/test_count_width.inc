@@ -1163,6 +1163,117 @@ void TestGrowthNits() {
     }
 }
 
+// ---- review 2 of lvlo-grow ---------------------------------------------------------------------------------------------
+
+// An undo or redo across a mid-session save leaves the counts judged against the plugin the session opened with.
+void TestUndoAcrossSave() {
+    auto start = [] { return TwoRecords("LVLI", LeveledBody(300, 44), 0x01000801, LeveledBody(300, 7), 0x01000802); };
+    {  // A -> 900, B -> 801, save, undo twice, forced 7 on 801
+        Fixture f(start());
+        CHECK(f.ed->Apply(Op(R"({"op":"change-formid","form":"Test.esp:000801","objectId":"000900"})")).ok);
+        CHECK(f.ed->Apply(Op(R"({"op":"change-formid","form":"Test.esp:000802","objectId":"000801"})")).ok);
+        CHECK(SavesFine(f, "cw_us1.esp"));
+        CHECK(f.ed->Undo() && f.ed->Undo());
+        CHECK(ForceCount(f, "Test.esp:000801", "LLCT", 7));
+        CHECK(SaveRefused(f, "cw_us1b.esp", "LLCT"));
+    }
+    {  // the same with one undo, forced 7 on 900
+        Fixture f(start());
+        CHECK(f.ed->Apply(Op(R"({"op":"change-formid","form":"Test.esp:000801","objectId":"000900"})")).ok);
+        CHECK(f.ed->Apply(Op(R"({"op":"change-formid","form":"Test.esp:000802","objectId":"000801"})")).ok);
+        CHECK(SavesFine(f, "cw_us2.esp"));
+        CHECK(f.ed->Undo());
+        CHECK(ForceCount(f, "Test.esp:000900", "LLCT", 7));
+        CHECK(SaveRefused(f, "cw_us2b.esp", "LLCT"));
+    }
+    {  // redo after the save
+        Fixture f(start());
+        CHECK(f.ed->Apply(Op(R"({"op":"change-formid","form":"Test.esp:000801","objectId":"000900"})")).ok);
+        CHECK(f.ed->Apply(Op(R"({"op":"change-formid","form":"Test.esp:000802","objectId":"000801"})")).ok);
+        CHECK(f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000801","field":"LVLD","value":7})")).ok);
+        CHECK(f.ed->Undo());
+        CHECK(SavesFine(f, "cw_us3.esp"));
+        CHECK(f.ed->Redo());
+        CHECK(ForceCount(f, "Test.esp:000900", "LLCT", 7));
+        CHECK(SaveRefused(f, "cw_us3b.esp", "LLCT"));
+    }
+}
+
+// An unforced session that saves and undoes is not blamed for what the input held: the record's own wrong count, a wrong HEDR count.
+void TestUndoAcrossSaveNoBlame() {
+    {  // 3 LVLO under LLCT 5 in the input
+        Fixture f(OneRecord("LVLI", LeveledBody(3, 5)));
+        CHECK(f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"LVLD","value":7})")).ok);
+        CHECK(f.ed->Apply(Op(kAddLvlo)).ok);
+        CHECK(SavesFine(f, "cw_nb1.esp"));
+        CHECK(f.ed->Undo());
+        CHECK(f.ed->CountProblems().empty());
+        CHECK(SavesFine(f, "cw_nb1b.esp"));
+    }
+    {
+        Fixture f(OneRecord("LVLI", LeveledBody(3, 5)));
+        CHECK(f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"LVLD","value":7})")).ok);
+        CHECK(f.ed->Apply(Op(R"({"op":"change-formid","form":"Test.esp:000800","objectId":"000900"})")).ok);
+        CHECK(SavesFine(f, "cw_nb2.esp"));
+        CHECK(f.ed->Undo());
+        CHECK(SavesFine(f, "cw_nb2b.esp"));
+    }
+    {  // the plugin's HEDR count was wrong in the input
+        Fixture f(OneRecord("KYWD", Sub("EDID", Str("K"))));
+        CHECK(f.ed->Apply(Op(R"({"op":"duplicate","form":"Test.esp:000800"})")).ok);
+        CHECK(SavesFine(f, "cw_nb3.esp"));
+        CHECK(f.ed->Undo());
+        CHECK(f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000800","field":"EDID","value":"Kx"})")).ok);
+        CHECK(f.ed->Apply(Op(R"({"op":"duplicate","form":"Test.esp:000800"})")).ok);
+        CHECK(SavesFine(f, "cw_nb3b.esp"));
+        CHECK(f.ed->Undo());
+        CHECK(SavesFine(f, "cw_nb3c.esp"));
+    }
+}
+
+// An unsorted list of 256 entries can lose an entry: a removal never makes the list longer than it was.
+void TestRemovalFromUnsorted256() {
+    std::vector<int> levels;
+    for (int i = 0; i < 256; ++i) levels.push_back(i % 2 ? 1 : 50 + i % 7);  // out of order in many places
+    const Bytes in = OneRecord("LVLI", ListOf(0, levels));
+    CHECK(Findings(in) == 1);
+    Fixture f(in);
+    OpResult r = f.ed->Apply(Op(R"({"op":"remove-sub","form":"Test.esp:000800","sig":"LVLO","occurrence":0})"));
+    if (!r.ok) printf("  removal from an unsorted 256: %s %s\n", r.code.c_str(), r.message.c_str());
+    CHECK(r.ok && LvloCount(f.Out()) == 255);
+    CHECK(SavesFine(f, "cw_rm256.esp"));
+    // and no add, however: the list may only shrink
+    CHECK(Refused(f, f.Out(), kAddLvlo, {"LVLO", "slots"}));
+    // a sorted 256 and 257 behave as before
+    Fixture g(OneRecord("LVLI", LeveledBody(257, 0)));
+    CHECK(g.ed->Apply(Op(R"({"op":"remove-sub","form":"Test.esp:000800","sig":"LVLO","occurrence":0})")).ok);
+    CHECK(g.ed->Apply(Op(R"({"op":"remove-sub","form":"Test.esp:000800","sig":"LVLO","occurrence":0})")).ok);
+}
+
+// Nits: exactly 256 slots, the unplaced-add warning, "last K" means entries that have a form.
+void TestWrapTextNits() {
+    const std::vector<std::string> f = GrowthFindings("LVLI", ListOf(254, {32767, 1, 1}));
+    CHECK(f.size() == 1);
+    if (!f.empty()) {
+        CHECK(Has(f[0], {"256 slots", "saves LLCT 0"}));
+        CHECK(f[0].find("last 0 entries") == std::string::npos && f[0].find("no entries") != std::string::npos);
+    }
+    const std::vector<std::string> g = GrowthFindings("LVLI", ListOf(200, {100, 1, 1, 1}));
+    CHECK(g.empty());
+    std::vector<int> ck = {100};
+    for (int i = 0; i < 199; ++i) ck.push_back(1);
+    const std::vector<std::string> h = GrowthFindings("LVLI", ListOf(200, ck));
+    CHECK(h.size() == 1 && Has(h[0], {"that have a form"}));
+    {  // the unplaced add: below the highest level grows the array; at the highest does not
+        Fixture a(OneRecord("LVLI", ListOf(2, {20, 5})));
+        OpResult low = a.ed->Apply(Op(kAddLvlo));
+        CHECK(low.ok && HasWarning(low, "grows the loader's array by one"));
+        Fixture b(OneRecord("LVLI", ListOf(2, {20, 5})));
+        OpResult high = b.ed->Apply(Op(kAddLevel60));
+        CHECK(high.ok && HasWarning(high, "not sorted by level") && !HasWarning(high, "grows the loader's array by one") && HasWarning(high, "does not grow"));
+    }
+}
+
 void TestRuleShipped() {
     const RuleSet& rules = validation_tests::ShippedRules();
     const ValidationRule* r = rules.Find("R-SHARED-002");
@@ -1432,5 +1543,9 @@ void RunCountWidthTests() {
     cw_tests::TestUnsignedLevels();
     cw_tests::TestFormIdZeroSlots();
     cw_tests::TestGrowthNits();
+    cw_tests::TestUndoAcrossSave();
+    cw_tests::TestUndoAcrossSaveNoBlame();
+    cw_tests::TestRemovalFromUnsorted256();
+    cw_tests::TestWrapTextNits();
     cw_tests::TestRuleShipped();
 }
