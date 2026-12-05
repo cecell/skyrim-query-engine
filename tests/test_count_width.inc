@@ -535,6 +535,19 @@ void TestSmallSecondCount() {
     CHECK(!r.ok && r.code == "count_overflow" && Has(r.message, {"LLCT"}) && Same(g.Out(), base));
 }
 
+// The save refusal words each kind of finding for what it is.
+void TestSaveWording() {
+    const std::string group = "Test.esp:000800 REFR: XWCN is not followed by XWCU (R-REFR-003)";
+    const std::string wide = "Test.esp:000800 LVLI: LVLI LVLO holds 300 entries and LLCT (1 byte) can say at most 255 (R-SHARED-002)";
+    const std::string second = "Test.esp:000800 LVLI: LVLI holds 2 LLCT: the list has one count (LLCT, 1 byte) (R-SHARED-002)";
+    const std::string t = Editor::CrashRefusalText({group, wide, second});
+    CHECK(Has(t, {"finish the group", group.c_str(), "longer than its count can say", wide.c_str(), "second count", "remove-sub", second.c_str()}));
+    // the second count is not listed as a long list, nor a long list as a group
+    const std::string only = Editor::CrashRefusalText({second});
+    CHECK(only.find("longer than its count can say") == std::string::npos && only.find("finish the group") == std::string::npos);
+    CHECK(Editor::CrashRefusalText({}).empty());
+}
+
 void TestRuleShipped() {
     const RuleSet& rules = validation_tests::ShippedRules();
     const ValidationRule* r = rules.Find("R-SHARED-002");
@@ -782,5 +795,6 @@ void RunCountWidthTests() {
     cw_tests::TestScanTypes();
     cw_tests::TestWarnsAfterIdOps();
     cw_tests::TestSmallSecondCount();
+    cw_tests::TestSaveWording();
     cw_tests::TestRuleShipped();
 }

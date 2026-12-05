@@ -11901,27 +11901,40 @@ std::vector<std::string> Editor::CrashProblems() const {
     return out;
 }
 
+std::string Editor::CrashRefusalText(const std::vector<std::string>& problems) {
+    std::vector<std::string> shapes, wide, second;
+    for (const std::string& x : problems) {
+        if (x.find("(R-SHARED-002)") == std::string::npos) shapes.push_back(x);
+        else if (x.find("the list has one count") != std::string::npos) second.push_back(x);
+        else wide.push_back(x);
+    }
+    auto join = [](const std::vector<std::string>& v) {
+        std::string list;
+        for (size_t i = 0; i < v.size() && i < 5; ++i) list += (list.empty() ? "" : "; ") + v[i];
+        return list + (v.size() > 5 ? "; ..." : "");
+    };
+    std::string text;
+    auto add = [&](const std::string& s) { text += std::string(text.empty() ? "" : " ") + s; };
+    if (!shapes.empty())
+        add("refused: " + std::to_string(shapes.size()) +
+            " record(s) are left in a shape the game breaks on (finish the group, or take out an empty XRGD: force does not pass the save for these), nothing was written: " + join(shapes));
+    if (!wide.empty())
+        add("refused: " + std::to_string(wide.size()) +
+            " record(s) hold a list longer than its count can say (shorten the list: force does not pass the save for these), nothing was written: " + join(wide));
+    if (!second.empty())
+        add("refused: " + std::to_string(second.size()) +
+            " record(s) hold a second count for a list that has one (remove it: remove-sub of the second LLCT / IDLC with force, then edit the list), nothing was written: " + join(second));
+    return text;
+}
+
 std::string Editor::CountRefusal() const {
     std::vector<std::string> bad = CountProblems();
     std::string all;
     for (size_t i = 0; i < bad.size() && i < 5; ++i) all += (all.empty() ? "" : "; ") + bad[i];
     std::string text;
     if (!bad.empty()) text = "refused: " + std::to_string(bad.size()) + " count(s) do not match their lists, nothing was written: " + all + (bad.size() > 5 ? "; ..." : "");
-    std::vector<std::string> found = CrashProblems(), shapes, wide;
-    for (std::string& x : found) (x.find("(R-SHARED-002)") != std::string::npos ? wide : shapes).push_back(std::move(x));
-    auto join = [](const std::vector<std::string>& v) {
-        std::string list;
-        for (size_t i = 0; i < v.size() && i < 5; ++i) list += (list.empty() ? "" : "; ") + v[i];
-        return list + (v.size() > 5 ? "; ..." : "");
-    };
-    if (!shapes.empty()) {
-        text += std::string(text.empty() ? "" : " ") + "refused: " + std::to_string(shapes.size()) +
-                " record(s) are left in a shape the game breaks on (finish the group, or take out an empty XRGD: force does not pass the save for these), nothing was written: " + join(shapes);
-    }
-    if (!wide.empty()) {
-        text += std::string(text.empty() ? "" : " ") + "refused: " + std::to_string(wide.size()) +
-                " record(s) hold a list longer than its count can say (shorten the list: force does not pass the save for these), nothing was written: " + join(wide);
-    }
+    text += std::string(text.empty() ? "" : " ") + CrashRefusalText(CrashProblems());
+    while (!text.empty() && text.back() == ' ') text.pop_back();
     return text;
 }
 
