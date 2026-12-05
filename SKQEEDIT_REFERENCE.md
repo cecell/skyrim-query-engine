@@ -171,14 +171,19 @@ its follower to come, is a warning, not a refusal.
 | `R-PACK-001` | error | a procedure's PKC2 names one of the first PKCU data inputs (255: none) | a set of PKC2, or of PKCU by raw bytes, is checked against the other |
 | `R-SHARED-002` | error | a list is no longer than its count can say: LVLO under LLCT (counted as the array the loader builds: see below), IDLA under IDLC, DSTD under DEST.count (255), XLRM under XRMR (16383), MGEF ESCE under the signed 16-bit counter_effect_count (32767); counts of 4 bytes cannot be outgrown | an op that would leave such a list longer than it is now is refused while it is over the limit (it may only shrink; at or under the limit it may grow up to it) (`count_overflow`, naming the record, list, count, its width and the length), forced or not; an input that already has one is reported, and an edit that does not lengthen it carries it |
 
-**The leveled-list grow rule (R-SHARED-002 for LVLO in LVLI, LVLN, LVSP):** the loader (the game's and the Creation Kit's `AddEntry`) makes LLCT free slots
-and puts each LVLO in level order. An entry takes a free slot unless an entry placed before it has a strictly higher level (the array then grows by
-one for it) or no slot is free. Equal levels do not grow it. So the array has LLCT + the growth slots, where the growth is the entries below the
-highest level before them plus the entries past the free slots (`check` says how many of each). The count is one byte: a list whose array passes 255
-wraps and loses entries (the Creation Kit's run of LLCT 200, one level-100 entry and 199 level-1 entries ends as byte 143 and keeps the last 143), while
-an unsorted list within 255 has its empty slots taken out at the link and is saved sorted with nothing lost. R-SHARED-002 is an error when the array passes
-255; an op that would take it past 255 is refused (`count_overflow`) forced or not, as for any list; a list over it in the input follows the shrink-only
-rule (a removal that leaves it over is fine and warns). `C-LVLI-006` (a note) says that a list is not in level order, whatever its length.
+**The leveled-list grow rule (R-SHARED-002 for LVLO in LVLI, LVLN, LVSP):** the loader (the game's and the Creation Kit's `AddEntry`) makes LLCT empty
+slots and puts each LVLO in the first slot, from the front, whose level is not above its own: an empty slot (FormID 0) is taken as it is, and an entry
+reached after a slot of a strictly higher level makes the array grow by one for it. An array with no empty slot ahead of the entry grows too. Equal
+levels do not grow it, and levels are unsigned 16-bit numbers. So the array has LLCT + the growth slots, where the growth is the entries below the highest
+level before them plus the entries past the free slots (`check` says how many of each). The count is one byte: when the array passes 255 slots the byte wraps,
+the next entry starts a new one-slot array and the earlier entries are freed, and from then on every entry grows it. The text of the finding comes from that
+simulation, entry by entry: the Creation Kit's run of LLCT 200, one level-100 entry and 199 level-1 entries is saved as LLCT 143 with the last 143 entries, and
+Synthesis.esp's Skyrim.esm:10DF64 (171 unsorted entries, 311 slots) as LLCT 83 with the last 83 (both resaved by the Creation Kit). An unsorted list that
+stays within 255 slots has its empty slots taken out at the link and is saved sorted with nothing lost. R-SHARED-002 is an error when the array passes 255; an
+op that would take it past 255 is refused (`count_overflow`) forced or not, as for any list; a list over it in the input follows the shrink-only rule (a removal
+that leaves it over is fine and warns). An LVLO added to a sorted list is put by its level before the list is judged; added to a list that is not sorted it goes
+to the end, and the op says so. `C-LVLI-006` (a note) says that a list is not in level order, whatever its length. `check`'s set-count fix for LLCT is offered
+only where it would be written (not where LLCT = the entries would make the array pass 255).
 
 **R-SHARED-002 in `apply`:** an op that leaves a record holding a list longer than its count can say warns (the form, the list, its
 length, the limit, what the game and the Creation Kit lose), once per record and list for the whole `apply`: the last op's warning, and
