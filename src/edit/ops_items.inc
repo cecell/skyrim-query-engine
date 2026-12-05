@@ -657,9 +657,26 @@
         if (!wasSorted) {
             // A list that is not in level order takes the entry where it is put (the end of the run): it is below the highest level before
             // it unless its level is the highest, and grows the loader's array by one then. Said, so that a place is asked for.
-            if (!placeGiven)
-                Warn(rt + " LVLO: " + formText + " is not sorted by level, so the new entry went to the end of the list (entries are placed by level only in a sorted list); "
-                     "unless its level is the highest it grows the loader's array by one (R-SHARED-002 counts that): give after / before with occurrence to place it");
+            if (!placeGiven) {
+                bool highest = false;
+                {
+                    OwnedBody now;
+                    if (LoadBody(*doc.At(path), &now)) {
+                        int mine = -1, others = -1;
+                        size_t n = 0;
+                        for (const SubView& s : now.subs) {
+                            if (!SigIs(s.sig, "LVLO")) continue;
+                            if (n++ == k) mine = LvloLevel(s);
+                            else others = std::max(others, LvloLevel(s));
+                        }
+                        highest = mine >= others;
+                    }
+                }
+                Warn(rt + " LVLO: " + formText + " is not sorted by level, so the new entry went to the end of the list (entries are placed by level only in a sorted list); " +
+                     (highest ? std::string("its level is not below any before it, so it does not grow the loader's array")
+                              : std::string("its level is below one before it, so it grows the loader's array by one (R-SHARED-002 counts that)")) +
+                     ": give after / before with occurrence to place it");
+            }
             return true;
         }
         const Node& node = *doc.At(path);

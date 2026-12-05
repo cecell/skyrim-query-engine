@@ -625,7 +625,8 @@ std::vector<CountOverflow> CountOverflows(const std::string& rt, const std::vect
             o.what = rt + " LVLO: " + Num(g.entries) + (g.entries == 1 ? " entry" : " entries") + " under LLCT " + Num(g.llct) + " need " + Num(g.slots) +
                      " slots in the array the loader builds (" + Num(grows) + (grows == 1 ? " of them grows it" : " of them grow it") + (why.empty() ? "" : ": " + why) + ") and " + c.count +
                      " (" + bytes(c.width) + ") can say at most " + Num(max) + "; the count byte wraps and entries are lost: the Creation Kit saves LLCT " + Num(g.savedKept) +
-                     " with the last " + (g.savedKept == 1 ? std::string("entry") : Num(g.savedKept) + " entries") +
+                     (g.savedKept == 0 ? std::string(" and no entries (the byte ends as 0)")
+                                       : " with the last " + (g.savedKept == 1 ? std::string("entry") : Num(g.savedKept) + " entries") + " that " + (g.savedKept == 1 ? "has" : "have") + " a form") +
                      " (when the byte passes 256 the loader starts a new array, and every entry after it grows that one too), and in the game the entry that passes 256 frees the earlier ones";
             out.push_back(std::move(o));
             continue;
