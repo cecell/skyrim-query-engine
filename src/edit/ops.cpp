@@ -7899,9 +7899,20 @@ struct Editor::Impl {
                 }
                 Path ownerPath(srcPath.begin(), srcPath.begin() + static_cast<std::ptrdiff_t>(depth - 1));
                 ownerPath.push_back(static_cast<uint32_t>(idx - 1));
-                if (!CopyOne(src, ownerPath, srcMasters, localizedSrc, FormKeyIn(src, srcMasters, g.groupLabel()), false, force, true)) {
-                    return false;
+                const std::string parentKey = FormKeyIn(src, srcMasters, g.groupLabel());
+                CopySource alt;
+                const Value mine = preparedOp_;  // (the hook prepares another source: this one's state goes back after it)
+                const bool asked = parentSource_ && parentSource_(parentKey, &alt);
+                const bool other = asked && alt.doc != &src;
+                // the winning copy of the parent, with its own masters and text state
+                const bool ok = other ? CopyOne(*alt.doc, alt.path, alt.masters, alt.localized, parentKey, false, force, true)
+                                      : CopyOne(src, ownerPath, srcMasters, localizedSrc, parentKey, false, force, true);
+                if (asked) {
+                    CopySource back;
+                    const bool failed = !res.ok;
+                    if (!failed && !PrepareSource(mine, "copy-as-override", &back)) return false;
                 }
+                if (!ok) return false;
                 // Masters may have been added: labels and paths move.
                 if (!mapped(g.groupLabel(), &label)) return Fail("master_missing", "cannot map a group label");
                 const std::vector<Path>* owners = doc.Find(label);
@@ -8171,6 +8182,34 @@ struct Editor::Impl {
         Path path;
     };
 
+    // A form named as a source names it (Owner.esm:XXXXXX, or the stored FormID in hex), as that source stores it.
+    static bool StoredIn(const Document& src, const std::vector<std::string>& srcMasters, const std::string& formText, uint32_t* stored) {
+        size_t colon = formText.rfind(':');
+        if (colon == std::string::npos) {
+            *stored = static_cast<uint32_t>(strtoul(formText.c_str(), nullptr, 16));
+            return true;
+        }
+        std::string owner = Lower(formText.substr(0, colon));
+        uint32_t id = static_cast<uint32_t>(strtoul(formText.c_str() + colon + 1, nullptr, 16));
+        for (size_t i = 0; i < srcMasters.size(); ++i) {
+            if (Lower(srcMasters[i]) == owner) {
+                *stored = static_cast<uint32_t>(i) << 24 | id;
+                return true;
+            }
+        }
+        if (owner == Lower(src.name())) {
+            *stored = static_cast<uint32_t>(srcMasters.size()) << 24 | id;
+            return true;
+        }
+        return false;
+    }
+
+    // finalize-navmesh only: where the parent record (a cell, a world) of a copied door or navmesh comes from. Given the parent's
+    // form (Owner.esm:XXXXXX), it names the plugin that wins it among the plugins the finalize reads, as the Creation Kit takes it,
+    // not the plugin the door came from. Empty outside finalize-navmesh: the parent comes from the record's own plugin.
+    std::function<bool(const std::string&, CopySource*)> parentSource_;
+    Value preparedOp_;
+
     bool PrepareSource(const Value& op, const char* opName, CopySource* cs) {
         const std::string& fromPath = StrOr(op, "from", "");
         const std::string& formText = StrOr(op, "form", "");
@@ -8214,25 +8253,8 @@ struct Editor::Impl {
         }
         // The form is named as the source names it.
         uint32_t stored = 0;
-        size_t colon = formText.rfind(':');
-        if (colon == std::string::npos) {
-            stored = static_cast<uint32_t>(strtoul(formText.c_str(), nullptr, 16));
-        } else {
-            std::string owner = Lower(formText.substr(0, colon));
-            uint32_t id = static_cast<uint32_t>(strtoul(formText.c_str() + colon + 1, nullptr, 16));
-            bool found = false;
-            for (size_t i = 0; i < srcMasters.size(); ++i) {
-                if (Lower(srcMasters[i]) == owner) {
-                    stored = static_cast<uint32_t>(i) << 24 | id;
-                    found = true;
-                }
-            }
-            if (!found && owner == Lower(src->name())) {
-                stored = static_cast<uint32_t>(srcMasters.size()) << 24 | id;
-                found = true;
-            }
-            if (!found) return Fail("not_found", formText + ": not in " + src->name() + "'s masters");
-        }
+        if (!StoredIn(*src, srcMasters, formText, &stored)) return Fail("not_found", formText + ": not in " + src->name() + "'s masters");
+        preparedOp_ = op;  // (a copy that takes a parent from another plugin puts this source's state back by it)
         const auto* paths = src->Find(stored);
         if (!paths || paths->empty()) return Fail("not_found", formText + " is not in " + src->name());
         cs->doc = src;

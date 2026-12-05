@@ -320,7 +320,10 @@ plugin: a file that exists is edited and saved with `--out`; one that does not i
 `--plugin` and `--out` nothing is written (a dry run; the result is the report). `"plan":true` in an op does the same
 inside a script. It never needs the Creation Kit. It can write the navmeshes of C and of its four neighbour cells, navmeshes
 anywhere that held a portal into C (found through the info entries), the doors whose marker lies in C (persistent cell included),
-the cells and worlds those records sit in, and the NAVI record.
+the cells and worlds those records sit in, and the NAVI record. Like the Creation Kit it considers only the plugins it is given (the
+load order above): each cell or world that comes with a door or navmesh it copies is taken from its **winning copy** among them, the
+last plugin of that load order that holds it, not from the plugin the door or navmesh came from. A crash-rule finding on that winning
+copy comes along (the save accepts it, and a warning says the finalize carries it); one only on a losing copy does not.
 
 What it does to the cell C, in order: (1) strips C's navmeshes of their own portals (exterior cell), of the portals other
 navmeshes hold into them (every navmesh of C and its four orthogonal neighbours, and any navmesh their info entries

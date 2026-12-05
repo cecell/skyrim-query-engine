@@ -339,6 +339,42 @@
         if (!self) return Fail("internal", "the plugin does not read back: " + err);
         std::shared_ptr<FileScan> selfScan = ScanFile(*self, doc.name());
         scans.push_back(selfScan);
+        // The parent records a copied door or navmesh brings along (its cell, its world) come from the plugin that wins them among the
+        // plugins the finalize reads (the last of the selection, the whole active load order with --load-order), as the Creation Kit
+        // takes them, not from the plugin the door came from.
+        struct ParentSourceGuard {
+            std::function<bool(const std::string&, CopySource*)>* hook;
+            ~ParentSourceGuard() { *hook = nullptr; }
+        } parentGuard{&parentSource_};
+        parentSource_ = [&](const std::string& parentKey, CopySource* out) -> bool {
+            for (size_t i = scans.size(); i-- > 0;) {
+                if (scans[i].get() == selfScan.get()) continue;
+                const std::string path = std::filesystem::path(e.dataDir_ + L"\\" + WidenUtf8(scans[i]->name)).u8string();
+                const bool ok0 = res.ok;
+                const std::string code0 = res.code, msg0 = res.message;
+                Document* d = Source(path);
+                if (!d) {
+                    res.ok = ok0;
+                    res.code = code0;
+                    res.message = msg0;
+                    continue;
+                }
+                uint32_t stored = 0;
+                if (!StoredIn(*d, MastersOf(*d), parentKey, &stored) || !d->Find(stored)) continue;
+                Value cop = Value::Map();
+                cop.Set("op", Value::Str("copy-as-override"));
+                cop.Set("from", Value::Str(path));
+                cop.Set("form", Value::Str(parentKey));
+                if (!PrepareSource(cop, "copy-as-override", out)) {
+                    res.ok = ok0;
+                    res.code = code0;
+                    res.message = msg0;
+                    continue;
+                }
+                return true;
+            }
+            return false;
+        };
         for (const std::string& m : e.masters_) {
             const std::string low = LowerKey(m);
             if (!ids.proper.count(low)) ids.proper[low] = m;
