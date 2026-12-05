@@ -413,6 +413,28 @@ void TestJournalRestoreChecks() {
     CHECK(RolledBack(dir, {}, s.out, &ok) == wrong && ok);
 }
 
+// A restore with two actions in one parent: the first replaces a child (a new group node), the second removes another child of
+// the same group. (The loops read the group's old tree after the first action: caught under AddressSanitizer.)
+void TestJournalRestoreTwoInOneParent() {
+    using namespace jn;
+    auto zone = [](uint32_t id, const char* name) { return Rec("ECZN", 0, id, Sub("EDID", Str(name))); };
+    Bytes in = Join({Tes4WithSkyrim(), Group(Label("ECZN"), 0, Join({zone(0x01000800, "A"), zone(0x01000801, "B")}))});
+    Fixture f(in);
+    const std::string op = std::string(R"({"op":"restore","actions":[{"do":"replace-record","id":"01000800","hex":")") + Hex(zone(0x01000800, "A2")) +
+                           R"("},{"do":"remove-node","parent":["0:4E5A4345"],"key":"r:01000801"}]})";
+    OpResult r = f.ed->Apply(Op(op.c_str()));
+    if (!r.ok) printf("  restore, two actions in one group: %s %s\n", r.code.c_str(), r.message.c_str());
+    CHECK(r.ok);
+    CHECK(eczn_tests::VersionOf(f.Out(), 0x01000801) == 0xFFFF);  // removed
+    CHECK(eczn_tests::VersionOf(f.Out(), 0x01000800) != 0xFFFF);  // replaced, still there
+    CHECK(BytesOf(f.Out(), 0x01000800, "EDID") == Str("A2"));
+    // the same with the removal first, then the replacement
+    Fixture g(in);
+    const std::string op2 = std::string(R"({"op":"restore","actions":[{"do":"remove-node","parent":["0:4E5A4345"],"key":"r:01000801"},{"do":"replace-record","id":"01000800","hex":")") + Hex(zone(0x01000800, "A3")) + R"("}]})";
+    CHECK(g.ed->Apply(Op(op2.c_str())).ok);
+    CHECK(BytesOf(g.Out(), 0x01000800, "EDID") == Str("A3") && eczn_tests::VersionOf(g.Out(), 0x01000801) == 0xFFFF);
+}
+
 // A rollback plan restores a state that held a crash-rule finding (the input's own): the save lets it through.
 void TestJournalRestoreCrashFinding() {
     using namespace jn;
@@ -593,6 +615,7 @@ void RunJournalTests() {
     TestJournalGroupHeader();
     TestJournalActionChecks();
     TestJournalRestoreChecks();
+    TestJournalRestoreTwoInOneParent();
     TestJournalRestoreCrashFinding();
     TestJournalEcznRaise();
     TestJournalRecordsInGroups();

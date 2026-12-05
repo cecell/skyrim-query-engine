@@ -189,6 +189,7 @@
                             at.push_back(i);
                             doc.SetRoot(doc.Replaced(at, nullptr));
                             found = true;
+                            break;  // (the tree p belongs to is gone: the loop condition would read it)
                         }
                     }
                     if (!found) return Fail("not_found", where + "no " + key + " there");
