@@ -435,6 +435,7 @@ private:
     // Crash-rule findings (crash_rules.h) the save accepts, by the FormID a record holds and the finding's key: what the record
     // came in with and the values force wrote for it; moved with the record by the ops that change FormIDs.
     std::map<uint32_t, std::map<std::string, size_t>> crashAllowed_;
+    std::set<uint32_t> wideWarned_;  // records (by FormID) an op warned about holding a list over its count's limit
     NodePtr indexedRoot_;  // the tree index_ was made from
     LstringIndex index_;
     bool languagesScanned_ = false;

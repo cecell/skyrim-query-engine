@@ -3125,7 +3125,10 @@ struct Editor::Impl {
         auto warnWide = [&](uint32_t id, const Node& rec, const std::vector<CrashIssue>& found) {
             std::set<std::string> told;
             for (const CrashIssue& i : found)
-                if (i.hard && told.insert(i.key).second) Warn(FormKey(id) + " " + SigText(rec.sig()) + ": " + i.what + " (R-SHARED-002)");
+                if (i.hard && told.insert(i.key).second) {
+                    Warn(FormKey(id) + " " + SigText(rec.sig()) + ": " + i.what + " (R-SHARED-002)");
+                    e.wideWarned_.insert(id);
+                }
         };
         std::set<uint32_t> removeIds;
         std::map<uint32_t, Counts> assign;
@@ -11843,16 +11846,14 @@ std::vector<std::string> Editor::CountProblems() const {
     return out;
 }
 
-// The records no op of this session changed that hold a list longer than its count can say (R-SHARED-002), as warnings: a
+// The records that hold a list longer than its count can say (R-SHARED-002) and that no op warned about, as warnings: a
 // plugin with one is opened or saved as it is.
 std::vector<std::string> Editor::WideListWarnings() const {
     std::vector<std::string> out;
-    std::vector<const Node*> edited, all;
-    Impl::EditedRecords(doc_->root(), &edited);
+    std::vector<const Node*> all;
     Impl::AllRecords(doc_->root(), &all);
-    const std::set<const Node*> skip(edited.begin(), edited.end());
     for (const Node* rec : all) {
-        if (skip.count(rec) || !CountRuleTypeNamed(SigText(rec->sig()))) continue;
+        if (wideWarned_.count(rec->formId()) || !CountRuleTypeNamed(SigText(rec->sig()))) continue;
         Bytes scratch;
         const uint8_t* body;
         size_t size;

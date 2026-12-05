@@ -506,6 +506,20 @@ void TestScanTypes() {
     CHECK(g.ed->WideListWarnings().size() == 1);
 }
 
+// Records an op changed without warning (a FormID change) are still said at the plugin level; those an op warned about are not said again.
+void TestWarnsAfterIdOps() {
+    Bytes in = OneRecord("LVLI", LeveledBody(300, 0));
+    Fixture f(in);
+    OpResult r = f.ed->Apply(Op(R"({"op":"change-formid","form":"Test.esp:000800","objectId":"000900"})"));
+    CHECK(r.ok);
+    std::vector<std::string> w = f.ed->WideListWarnings();
+    CHECK(w.size() == 1 && Has(w[0], {"Test.esp:000900", "LVLO", "300"}));
+    // an op that warns about it takes it off the plugin-level list
+    r = f.ed->Apply(Op(R"({"op":"set","form":"Test.esp:000900","field":"LVLD","value":7})"));
+    CHECK(r.ok && WarningsAbout(r, "R-SHARED-002") == 1);
+    CHECK(f.ed->WideListWarnings().empty());
+}
+
 void TestRuleShipped() {
     const RuleSet& rules = validation_tests::ShippedRules();
     const ValidationRule* r = rules.Find("R-SHARED-002");
@@ -751,5 +765,6 @@ void RunCountWidthTests() {
     cw_tests::TestForcedCountOfOverLong();
     cw_tests::TestTwoCountsWayOut();
     cw_tests::TestScanTypes();
+    cw_tests::TestWarnsAfterIdOps();
     cw_tests::TestRuleShipped();
 }
