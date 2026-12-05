@@ -3079,7 +3079,10 @@ struct Editor::Impl {
             // A list longer than its count can say that the op made (or made longer) is count_overflow, whatever else disagrees with
             // it: no force writes it (R-SHARED-002, judged again by CrashGuard and the check after this one).
             {
-                // (as the check after this one: a list is new when the record held fewer of the finding, or is longer than the most it may be)
+                // (as the check after this one: a list is new when the record held fewer of the finding, or is longer than the most it may be; a
+                // removal of an entry from a list that holds the finding keeps the order of the rest and is never a lengthening, though the count it
+                // rewrites may give the array more slots than the wrapped one did)
+                const bool pureRemoval = opName == "remove-sub" && StrOr(op, "sig", "") == "LVLO";
                 std::map<std::string, size_t> had, allowed;
                 for (const Node* o : beforeRecs) {
                     std::vector<CrashIssue> was;
@@ -3095,7 +3098,7 @@ struct Editor::Impl {
                 std::map<std::string, size_t> seen;
                 CrashCountsOf(*rec, &now);
                 for (const CrashIssue& i : now)
-                    if (i.hard && (++seen[i.key] > (had.count(i.key) ? had.at(i.key) : size_t{0}) || (i.amount && i.amount > allowed[i.key])))
+                    if (i.hard && (++seen[i.key] > (had.count(i.key) ? had.at(i.key) : size_t{0}) || (!pureRemoval && i.amount && i.amount > allowed[i.key])))
                         return Fail(i.code, OverflowText(FormKey(id), i));
             }
             if (force) {
@@ -3429,7 +3432,8 @@ struct Editor::Impl {
             Counts forced;
             std::map<std::string, size_t> seen;
             for (const CrashIssue& i : issues) {
-                const bool more = i.amount && i.amount > accAmount[i.key];  // one more DALC beyond the four, say
+                // one more DALC beyond the four, say; not for the removal of an LVLO from a list that holds the finding (see CheckCounts)
+                const bool more = i.amount && i.amount > accAmount[i.key] && !(i.hard && opName == "remove-sub" && StrOr(op, "sig", "") == "LVLO");
                 if (++seen[i.key] <= (base.count(i.key) ? base.at(i.key) : size_t{0}) && !more) continue;
                 const std::string text = FormKey(id) + " " + SigText(rec->sig()) + ": " + i.what + " (" + i.rule + ")";
                 if (force && !i.hard) {
