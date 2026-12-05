@@ -471,6 +471,27 @@ void TestForcedCountOfOverLong() {
     }
 }
 
+// An input with two LLCT: the refusal names the second count and the way to remove it; once it is gone the list can be edited.
+void TestTwoCountsWayOut() {
+    Bytes body = Join({Sub("EDID", Str("List")), Sub("LVLD", Bytes{0}), Sub("LVLF", Bytes{1}), Sub("LLCT", Bytes{10})});
+    for (uint32_t i = 0; i < 10; ++i) body = Join({body, Entry(0x00012000 + i)});
+    body = Join({body, Sub("LLCT", Bytes{10})});
+    for (uint32_t i = 0; i < 10; ++i) body = Join({body, Entry(0x00013000 + i)});
+    Bytes in = OneRecord("LVLI", body);
+    Fixture f(in);
+    OpResult r = f.ed->Apply(Op(kAddLvlo));
+    CHECK(!r.ok && Has(r.message, {"LLCT", "second", "remove-sub", "occurrence 1", "force"}) && Same(f.Out(), in));
+    r = f.ed->Apply(Op(R"({"op":"remove-sub","form":"Test.esp:000800","sig":"LVLO","occurrence":0})"));
+    CHECK(!r.ok && Has(r.message, {"second", "occurrence 1"}));
+    // the way out: a forced removal of the second count, then the list is edited as any other
+    r = f.ed->Apply(Op(R"({"op":"remove-sub","form":"Test.esp:000800","sig":"LLCT","occurrence":1,"force":true})"));
+    CHECK(r.ok);
+    r = f.ed->Apply(Op(kAddLvlo));
+    if (!r.ok) printf("  add after the second count is gone: %s %s\n", r.code.c_str(), r.message.c_str());
+    CHECK(r.ok && LvloCount(f.Out()) == 21 && NumOf(f.Out(), 0x01000800, "LLCT") == 21);
+    CHECK(SavesFine(f, "cw_two_counts.esp"));
+}
+
 void TestRuleShipped() {
     const RuleSet& rules = validation_tests::ShippedRules();
     const ValidationRule* r = rules.Find("R-SHARED-002");
@@ -714,5 +735,6 @@ void RunCountWidthTests() {
     cw_tests::TestWarnsOnOpen();
     cw_tests::TestHolderMissing();
     cw_tests::TestForcedCountOfOverLong();
+    cw_tests::TestTwoCountsWayOut();
     cw_tests::TestRuleShipped();
 }

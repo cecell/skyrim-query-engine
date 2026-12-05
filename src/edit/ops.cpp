@@ -2996,8 +2996,26 @@ struct Editor::Impl {
             }
             std::string all;
             for (const CountMismatch& x : fresh) all += (all.empty() ? "" : "; ") + x.what;
+            // A list with a second count (LLCT, IDLC): the ops keep the first one; the second has to go before the list can be edited.
+            std::string second;
+            {
+                Bytes scratch3;
+                const uint8_t* body3;
+                size_t size3;
+                if (Document::PlainBody(*rec, &scratch3, &body3, &size3)) {
+                    ParsedBody pb3 = ParseBody(body3, size3);
+                    for (const CountedList& c : kCounted) {
+                        if (!AppliesTo(c.rt, SigText(rec->sig())) || c.width >= 4) continue;
+                        size_t n = 0;
+                        for (const SubView& s : pb3.subs) n += SigIs(s.sig, c.count);
+                        if (n > 1)
+                            second += std::string("; the record holds a second ") + c.count + " (a list has one count): remove it first, remove-sub " + c.count +
+                                      " occurrence 1 with force";
+                    }
+                }
+            }
             return Fail("count_mismatch", FormKey(id) + " " + SigText(rec->sig()) + ": the " + opName +
-                                              " would leave a count that does not match its list: " + all +
+                                              " would leave a count that does not match its list: " + all + second +
                                               " (force writes it; saving is refused until it holds)");
         }
         return true;
