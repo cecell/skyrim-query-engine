@@ -418,6 +418,7 @@ private:
     };
     SessionFacts facts_;
     void RecordRenumbering(const MapApplied& m);
+    void BaselineIsSaved();  // after a save: the saved tree is what the counts of a record are compared with
     Document* doc_;
     const EditData* data_;
     NodePtr original_;
