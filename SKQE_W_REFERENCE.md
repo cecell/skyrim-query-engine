@@ -1,6 +1,6 @@
 # skqe-w reference (compact)
 
-A short reference for scripts and assistants. The long version for people is on the wiki: https://github.com/cecell/skyrim-query-engine/wiki/skqeedit-Overview
+A short reference for scripts and assistants. The long version for people is on the wiki: https://github.com/cecell/skyrim-query-engine/wiki/skqe-w-Overview
 skqe-w was called skqeedit before. Its environment variables are `SKQE_W_<NAME>` (`SKQE_W_JOURNAL`, `SKQE_W_JOURNAL_RECORDS`, ...); the old
 names `SKQEEDIT_<NAME>` still work for at least one release, and the new name wins when both are set. The default journal folder is
 `%LOCALAPPDATA%\skqe-w\journal`; a journal kept under the old name (`%LOCALAPPDATA%\skqeedit\journal`) is read and kept in use while there

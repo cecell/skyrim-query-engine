@@ -60,7 +60,7 @@ structure the game uses, so that localized text can be found. More in
 | [`skqe dump-strings`](https://github.com/cecell/skyrim-query-engine/wiki/skqe-dump-strings) | A plugin's text, to translate or normalize. |
 | [`skqe invalid-refs`](https://github.com/cecell/skyrim-query-engine/wiki/skqe-invalid-refs), [`bash-tags`](https://github.com/cecell/skyrim-query-engine/wiki/skqe-bash-tags) | References to forms that don't exist; Wrye Bash tags as a CSV. |
 | [`skqe staging`](https://github.com/cecell/skyrim-query-engine/wiki/skqe-staging), [`settings`](https://github.com/cecell/skyrim-query-engine/wiki/Snapshots-and-Settings) | Where Vortex or MO2 keeps the mods; skqe's own settings. |
-| [`skqe-w`](https://github.com/cecell/skyrim-query-engine/wiki/skqeedit-Overview) | Writes plugins: change values, add or clean masters, copy records, clean ITMs, compact to ESL, check a plugin for errors. Unedited bytes are copied as they are, and it never writes into your Data folder. |
+| [`skqe-w`](https://github.com/cecell/skyrim-query-engine/wiki/skqe-w-Overview) | Writes plugins: change values, add or clean masters, copy records, clean ITMs, compact to ESL, check a plugin for errors. Unedited bytes are copied as they are, and it never writes into your Data folder. |
 
 ## How far to trust it
 
