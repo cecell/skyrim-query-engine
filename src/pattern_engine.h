@@ -335,6 +335,7 @@ public:
 
 private:
     std::unordered_map<std::string, std::shared_ptr<const Pattern>> byKey_;
+    std::unordered_map<std::string, std::shared_ptr<const Pattern>> compiledByText_;  // pattern text -> its compiled pattern, shared by equal texts
     std::unordered_map<std::string, std::string> lstringClass_;
     std::set<std::string> lstringTypes_;
     std::unordered_map<std::string, std::string> display_;

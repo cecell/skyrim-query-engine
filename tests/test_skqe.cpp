@@ -2153,6 +2153,28 @@ void TestSearchFilters() {
     opt.winnerRanks = nullptr;
 }
 
+// Equal pattern texts share one compiled pattern; an override of one key leaves the others that shared it.
+void TestSharedPatterns(const PatternCatalog& cat) {
+    const Pattern* a = cat.Find("ALCH", "CTDA");
+    const Pattern* b = cat.Find("COBJ", "CTDA");
+    CHECK(a && b && a == b);
+    CHECK(cat.Find("ACHR", "NAME") == cat.Find("ACHR", "INAM"));  // both the bare primitive formid
+    PatternCatalog own;
+    std::string err;
+    const std::string three = R"({"AAAA.EDID":"zstring","BBBB.EDID":"zstring","CCCC.DATA":"[{\"t\":\"uint32\",\"id\":\"x\"}]"})";
+    const std::string uint32x = R"([{"t":"uint32","id":"x"}])";
+    CHECK(own.Load(three, &err));
+    CHECK(own.size() == 3 && own.Find("AAAA", "EDID") == own.Find("BBBB", "EDID"));
+    CHECK(own.Override("AAAA.EDID", "formid", &err));
+    CHECK(own.Find("AAAA", "EDID") != own.Find("BBBB", "EDID"));
+    CHECK(own.Find("BBBB", "EDID") != nullptr);
+    CHECK(own.Override("DDDD.DATA", uint32x, &err));
+    CHECK(own.Find("DDDD", "DATA") == own.Find("CCCC", "DATA"));
+    // A catalog loaded again starts with no shared patterns from before.
+    const std::string one = R"({"AAAA.EDID":"zstring"})";
+    CHECK(own.Load(one, &err) && own.size() == 1);
+}
+
 void TestSchema(const PatternCatalog& cat) {
     // Raw byte runs become BLOB columns, and nothing else does.
     Schema schema;
@@ -2290,6 +2312,7 @@ int TestsMain(int argc, wchar_t** argv) {
     g_failed += synctest::failed;
     if (trace) fprintf(stderr, "test: %s\n", "TestSchema");
     TestSchema(cat);
+    TestSharedPatterns(cat);
     if (trace) fprintf(stderr, "test: %s\n", "TestAssetPaths");
     TestAssetPaths();
     if (trace) fprintf(stderr, "test: %s\n", "TestPlanArchives");

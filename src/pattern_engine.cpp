@@ -2917,6 +2917,7 @@ bool PatternCatalog::Load(const std::string& jsonText, std::string* error) {
         return false;
     }
     byKey_.clear();
+    compiledByText_.clear();
     lstringClass_.clear();
     lstringTypes_.clear();
     display_.clear();
@@ -2960,12 +2961,19 @@ bool PatternCatalog::Load(const std::string& jsonText, std::string* error) {
 }
 
 bool PatternCatalog::Override(const std::string& key, const std::string& json, std::string* error) {
+    // Equal pattern texts share one compiled pattern (a compiled pattern is not
+    // changed after CompilePattern): patterns.json repeats 338 distinct texts over
+    // 2,036 keys, and compiling every key was most of the load time.
+    if (auto it = compiledByText_.find(json); it != compiledByText_.end()) {
+        byKey_[key] = it->second;
+        return true;
+    }
     // The value is itself JSON; when it does not parse it is a bare
     // primitive name such as formid.
     Value tree;
     if (!ParseJson(json, &tree, nullptr)) tree = Value::Str(json);
     try {
-        byKey_[key] = CompilePattern(tree);
+        byKey_[key] = compiledByText_[json] = CompilePattern(tree);
     } catch (const PatternError& e) {
         if (error) *error = key + ": " + e.what();
         return false;
