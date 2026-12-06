@@ -656,10 +656,8 @@ void TestVmadFragments() {
 // Every VMAD of the plugins in SKQE_VMAD_PLUGINS (separated by ;, or @file with one per line) reads into the structure and writes back to its
 // bytes. Off unless the variable is set.
 void TestVmadCorpus() {
-    char buf[4096];
-    DWORD n = GetEnvironmentVariableA("SKQE_VMAD_PLUGINS", buf, sizeof(buf));
-    if (!n || n >= sizeof(buf)) return;
-    std::string list(buf, n);
+    std::string list;
+    if (!skqe::platform::GetEnvUtf8("SKQE_VMAD_PLUGINS", &list) || list.empty()) return;
     if (!list.empty() && list[0] == '@') {  // @file: one plugin path per line
         std::ifstream in(list.substr(1));
         list.clear();
@@ -783,28 +781,11 @@ void TestConditionKeyKinds() {
 
 // skqe-w.exe (next to this test exe) with `args`: its exit code and what it printed (stdout and stderr), -1 if it did not start.
 int RunToolCapture(const std::wstring& args, std::string* text) {
-    wchar_t self[MAX_PATH];
-    GetModuleFileNameW(nullptr, self, MAX_PATH);
+    const std::wstring self = skqe::platform::ExePath();
     const std::filesystem::path capture = TestTemp() / L"flagform_out.txt";
-    std::wstring cmd = L"\"" + (std::filesystem::path(self).parent_path() / L"skqe-w.exe").wstring() + L"\" " + args;
-    SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
-    HANDLE out = CreateFileW(capture.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, CREATE_ALWAYS, 0, nullptr);
-    STARTUPINFOW si{};
-    si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESTDHANDLES;
-    si.hStdOutput = si.hStdError = out;
-    PROCESS_INFORMATION pi{};
-    DWORD code = static_cast<DWORD>(-1);
-    if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &si, &pi)) {
-        WaitForSingleObject(pi.hProcess, INFINITE);
-        GetExitCodeProcess(pi.hProcess, &code);
-        CloseHandle(pi.hThread);
-        CloseHandle(pi.hProcess);
-    }
-    CloseHandle(out);
-    std::ifstream in(capture, std::ios::binary);
-    text->assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
-    return static_cast<int>(code);
+    std::wstring cmd = L"\"" + (std::filesystem::path(self).parent_path() / kSkqeWExe).wstring() + L"\" " + args;
+    const int code = RunCaptured(cmd, text, nullptr, true);
+    return code;
 }
 
 Bytes ReadAll(const std::filesystem::path& p) {

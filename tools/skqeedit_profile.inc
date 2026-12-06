@@ -102,8 +102,8 @@ int CmdProfile(const std::vector<std::wstring>& args) {
         else if (a == L"--tags" && more) tagsFile = args[++i];
         else if (a == L"--itm-masters" && more) itmMasters = args[++i];
         else if (a == L"--ccc" && more) ccc = args[++i];
-        else if (a == L"--evidence" && more) opt.evidencePerTag = static_cast<size_t>(_wtoi(args[++i].c_str()));
-        else if (a == L"--threads" && more) threads = static_cast<unsigned>(_wtoi(args[++i].c_str()));
+        else if (a == L"--evidence" && more) opt.evidencePerTag = static_cast<size_t>(skqe::platform::WToI(args[++i].c_str()));
+        else if (a == L"--threads" && more) threads = static_cast<unsigned>(skqe::platform::WToI(args[++i].c_str()));
         else if (a == L"--list" && more) {
             std::string lerr;
             if (!skqe::profile::ReadPluginList(args[++i], &files, &lerr)) {
@@ -114,7 +114,7 @@ int CmdProfile(const std::vector<std::wstring>& args) {
             const std::wstring v = args[++i];
             const size_t s = v.find(L'/');
             if (s == std::wstring::npos) return 2;
-            shard = _wtoi(v.substr(0, s).c_str()), shards = _wtoi(v.substr(s + 1).c_str());
+            shard = skqe::platform::WToI(v.substr(0, s).c_str()), shards = skqe::platform::WToI(v.substr(s + 1).c_str());
             shardText = std::to_wstring(shard);
         } else if (a == L"--json") json = true;
         else if (a == L"--csv") csv = true;
@@ -124,9 +124,9 @@ int CmdProfile(const std::vector<std::wstring>& args) {
         else if (a == L"--base-copy" && more) opt.baseDefining = args[++i] == L"defining";
         else if (a == L"--no-tags") noTags = true;
         else if (a == L"--include-bethesda") opt.includeBethesda = true;
-        else if (a == L"--pending-mb" && more) opt.maxPendingBytes = static_cast<uint64_t>(std::max(1, _wtoi(args[++i].c_str()))) << 20;
+        else if (a == L"--pending-mb" && more) opt.maxPendingBytes = static_cast<uint64_t>(std::max(1, skqe::platform::WToI(args[++i].c_str()))) << 20;
         else if (a.rfind(L"--", 0) == 0) {
-            fprintf(stderr, "profile: unknown option %ls\n", a.c_str());
+            fprintf(stderr, "profile: unknown option %ls\n", PW(a));
             return 2;
         } else Collect(a, &files);
     }
@@ -161,8 +161,8 @@ int CmdProfile(const std::vector<std::wstring>& args) {
     if (!GuardedOutput("profile --out", out) || !GuardedOutput("profile --bash-tags-csv", tagsCsv)) return 2;
     FILE* tagsOut = nullptr;
     if (!tagsCsv.empty()) {
-        if (_wfopen_s(&tagsOut, tagsCsv.c_str(), L"wb") != 0 || !tagsOut) {
-            fprintf(stderr, "profile: cannot write %ls\n", tagsCsv.c_str());
+        if (!(tagsOut = skqe::platform::OpenFile(std::filesystem::path(tagsCsv), "wb"))) {
+            fprintf(stderr, "profile: cannot write %ls\n", PW(tagsCsv));
             return 2;
         }
         const std::string h = skqe::profile::BashTagsCsvHeader();
@@ -209,7 +209,7 @@ int CmdProfile(const std::vector<std::wstring>& args) {
         if (ok) descStats.Add(p);
         if (ok && !p.skipReason.empty()) ++skippedBy[p.skipReason];
         else ok ? ++done : ++failed;
-        if (!ok) fprintf(stderr, "%ls: %s\n", mineFiles[i].c_str(), err.c_str());
+        if (!ok) fprintf(stderr, "%ls: %s\n", PW(mineFiles[i]), PW(err));
         if (!p.note.empty() && ok) fprintf(stderr, "%s: %s\n", p.name.c_str(), p.note.c_str());
         if (writer) writer->Add(p, opt);
         if (tagsOut) {
@@ -241,7 +241,7 @@ int CmdProfile(const std::vector<std::wstring>& args) {
         skippedText += (skippedText.empty() ? " (" : ", ") + r.first + " " + std::to_string(r.second);
     }
     if (!skippedText.empty()) skippedText += ")";
-    if (writer) printf("profile: %zu plugin(s) read, %zu not, %zu skipped%s, tables in %ls\n", done, failed, skipped, skippedText.c_str(), out.c_str());
+    if (writer) printf("profile: %zu plugin(s) read, %zu not, %zu skipped%s, tables in %ls\n", done, failed, skipped, PW(skippedText), PW(out));
     else if (skipped) fprintf(stderr, "profile: %zu plugin(s) read, %zu not, %zu skipped%s\n", done, failed, skipped, skippedText.c_str());
     for (const auto& l : descStats.Lines()) {
         if (writer) printf("profile: %s\n", l.c_str());

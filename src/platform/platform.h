@@ -30,9 +30,14 @@ std::wstring FromUtf8(std::string_view s);
 bool IsUtf8(std::string_view s);
 // UTF-8 when the bytes are valid UTF-8, else the system's ANSI code page (Windows) / Windows-1252 (elsewhere).
 std::wstring FromUtf8OrAnsi(std::string_view s);
+// Bytes in the system's ANSI code page (Windows: CP_ACP) to wide text; Linux: Windows-1252. Empty on failure.
+std::wstring FromAnsi(std::string_view s);
 // Windows-1252 <-> wide. To1252: a character 1252 lacks becomes Windows' best-fit choice where it has one, else '?'.
 std::wstring From1252(std::string_view s);
 std::string To1252(std::wstring_view w);
+// Bytes in a code page (1252, 1250, 932, ...) to UTF-8, strictly: false when a byte is no character of that code page (or the code
+// page is unknown here). Windows: MultiByteToWideChar(MB_ERR_INVALID_CHARS); Linux: iconv.
+bool CodePageToUtf8(uint32_t codePage, const uint8_t* bytes, size_t n, std::string* out);
 // Lower case by the invariant locale (LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_LOWERCASE)).
 std::wstring LowerInvariant(std::wstring_view w);
 // Ordinal comparison, ignoring case (CompareStringOrdinal(.., TRUE)).
@@ -55,6 +60,8 @@ inline double WToF(const wchar_t* s) { return std::wcstod(s, nullptr); }
 // match nothing stay as given (so a path to a file about to be written resolves its folder only). On Windows the
 // path is returned as is.
 std::filesystem::path ResolveCase(const std::filesystem::path& p);
+// ResolveCase of a path held as a wide string: for opening it with the standard streams (std::ifstream(FsPath(w))).
+inline std::filesystem::path FsPath(const std::wstring& w) { return ResolveCase(std::filesystem::path(w)); }
 // The path's last component as it is on disk (FindFirstFileW's cFileName); empty when it does not exist.
 std::wstring NameOnDisk(const std::filesystem::path& p);
 // The last part of a path, after its last '\' or '/' (both are separators in Skyrim's paths, on every system).
@@ -72,6 +79,17 @@ std::wstring LongPath(const std::wstring& p, size_t limit);
 // Windows: any absolute path in its \\?\ form (\\server\share becomes \\?\UNC\server\share), so long paths open; one
 // already in that form as is. Elsewhere the path as given.
 std::wstring ExtendedPath(const std::wstring& p);
+// Where a path really is, past junctions and symbolic links (GetFinalPathNameByHandleW / realpath); the path as given when that
+// cannot be found.
+std::wstring FinalPath(const std::wstring& p);
+// The smallest index of a separator in an absolute path that still leaves a folder name before it (3 on Windows, so a drive's root
+// is not walked past; 1 elsewhere).
+constexpr size_t kMinFolderUp =
+#ifdef _WIN32
+    3;
+#else
+    1;
+#endif
 // The path without a \\?\ (or \\?\UNC\) prefix, for messages.
 std::wstring ShownPath(const std::wstring& p);
 // MAX_PATH on Windows; a large value elsewhere (no such limit).
@@ -95,6 +113,11 @@ constexpr wchar_t kSep =
 #else
     L'/';
 #endif
+// The first executable called `name` (with the system's executable suffix added when it has none) on PATH; empty when there is none.
+std::wstring FindOnPath(const std::wstring& name);
+// A path for std::filesystem calls that works for any length: Windows, the absolute path in its \\?\form; Linux, the path resolved as ResolveCase does,
+// made absolute. The path as given when it cannot be made absolute.
+std::filesystem::path LongFsPath(const std::filesystem::path& p);
 // The executable's own path.
 std::wstring ExePath();
 // The folder for temporary files, with a trailing separator.
@@ -152,9 +175,43 @@ bool OpenForWriting(const std::filesystem::path& p);
 // Whether nobody else has the file open (Windows: an exclusive write open succeeds). Linux cannot tell: true when
 // the file can be opened for writing.
 bool NotInUse(const std::filesystem::path& p);
+// A file's identity (BY_HANDLE_FILE_INFORMATION / st_dev and st_ino): two paths name one file (or hard links of it) when volume and
+// index are equal. False when the path does not exist.
+struct FileIdentity {
+    uint64_t volume = 0;
+    uint64_t index = 0;
+    bool isDir = false;
+};
+bool IdentityOf(const std::filesystem::path& p, FileIdentity* out);
+// The system's error number of the last failed call of this thread (GetLastError / errno), for messages ("error N").
+uint32_t LastError();
+// Whether an error number from LastError / the functions below says the file or folder is not there.
+bool ErrorIsNotFound(uint32_t err);
+// Move a file; with replace, an existing `to` is replaced. A file another program holds for a moment (a sharing or lock violation,
+// access denied: Windows) is retried for up to ten seconds. False with *err set (LastError's numbering).
+bool MoveFileRetrying(const std::filesystem::path& from, const std::filesystem::path& to, bool replace, uint32_t* err);
+// 0 when the existing file can be opened for writing (a sharing violation is retried for up to ten seconds), else the error number.
+uint32_t ProbeWritable(const std::filesystem::path& p);
+// Write what the file holds out to the disk (FlushFileBuffers / fsync); false when it cannot be opened.
+bool FlushFile(const std::filesystem::path& p);
+// The system's text for an error number (FormatMessage / strerror), without a trailing full stop or line end.
+std::string ErrorText(uint32_t err);
+// Whether a failed move said the two paths are on different volumes (ERROR_NOT_SAME_DEVICE / EXDEV).
+bool ErrorIsCrossDevice(uint32_t err);
+// Whether the file can be renamed or deleted right now: nobody holds it open without delete sharing (Windows), the folder lets it
+// (Linux). The link itself, not what it points to, when it is a link.
+bool CanReplaceFile(const std::filesystem::path& p);
 // Create one folder; false when it was not created (it exists, or the parent is missing).
 bool MakeDir(const std::filesystem::path& p);
 bool RemoveDir(const std::filesystem::path& p);
+// Set or clear a file's read-only attribute (Linux: the owner's write bit).
+bool SetReadOnly(const std::filesystem::path& p, bool readOnly);
+// The null device's name for a shell command line: "nul" on Windows, "/dev/null" elsewhere (a string literal: it joins others).
+#ifdef _WIN32
+#define SKQE_NULL_DEVICE_W L"nul"
+#else
+#define SKQE_NULL_DEVICE_W L"/dev/null"
+#endif
 // Set a file's last-write time (FILETIME units).
 bool SetWriteTime(const std::filesystem::path& p, int64_t writeTime);
 
@@ -284,8 +341,21 @@ private:
 // Run a command line (Windows: CreateProcessW's rules; elsewhere through /bin/sh -c) and wait up to timeoutMs for it.
 // stdout and stderr go to outputFile (created or emptied); stdin is inherited. Its exit code, or -1.
 int RunCommandLine(const std::wstring& commandLine, const std::filesystem::path& outputFile, unsigned timeoutMs);
+// RunCommandLine with the standard streams all redirected: stdin from stdinFile (empty: the null device), stdout to stdoutFile, stderr to
+// stderrFile (empty: into stdout's file); the output files are created or emptied. Waits up to timeoutMs; the exit code, or -1.
+int RunCommandLineIO(const std::wstring& commandLine, const std::filesystem::path& stdinFile, const std::filesystem::path& stdoutFile,
+                     const std::filesystem::path& stderrFile, unsigned timeoutMs);
+// Run a program with stdout and stderr in outputFile (created or emptied) and wait up to timeoutMs. The program and what it starts
+// run in a group of their own that is killed when it times out (*timedOut set) and when this returns: nothing it left running outlives
+// the call. False with *error when it cannot be started; else *exitCode.
+bool RunWithTimeout(const std::vector<std::wstring>& args, const std::wstring& outputFile, uint32_t timeoutMs, int* exitCode, bool* timedOut,
+                    std::string* error);
 // Run a program and wait for it; its exit code (or -1 when it cannot be started). stdout / stderr are inherited.
 int RunProcess(const std::vector<std::wstring>& args);
+// Run a program (args[0] found on PATH) with its standard output read into *output; stdin and stderr are inherited. Its exit code, or -1.
+int RunCaptureArgs(const std::vector<std::wstring>& args, std::string* output);
+// Whether input comes from a person: a terminal (Windows: also a mintty / msys pty pipe). Anything else is a script.
+bool StdinIsPerson();
 // Run a command line through the shell and read its standard output (_wpopen / popen); the exit code.
 int RunCapture(const std::wstring& commandLine, std::string* output);
 

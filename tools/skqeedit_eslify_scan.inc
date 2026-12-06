@@ -87,10 +87,10 @@ int CmdEslifyScan(const std::vector<std::wstring>& args) {
         else if (a == L"--all-plugins") allPlugins = true;
         else if (a == L"--no-scripts") noScripts = true;
         else if (OneOf(a, {L"--data", L"--plugin", L"--load-order", L"--out", L"--report", L"--pex"})) {
-            fprintf(stderr, "eslify scan: %ls needs a value\n", a.c_str());
+            fprintf(stderr, "eslify scan: %ls needs a value\n", PW(a));
             return 2;
         } else {
-            fprintf(stderr, "eslify scan: unknown option %ls\n", a.c_str());
+            fprintf(stderr, "eslify scan: unknown option %ls\n", PW(a));
             return 2;
         }
     }
@@ -100,7 +100,7 @@ int CmdEslifyScan(const std::vector<std::wstring>& args) {
     }
     std::error_code ec;
     if (!fs::is_directory(fs::path(data), ec)) {
-        fprintf(stderr, "eslify scan: --data %ls is not a folder\n", data.c_str());
+        fprintf(stderr, "eslify scan: --data %ls is not a folder\n", PW(data));
         return 2;
     }
     const std::wstring outDir = out.empty() ? std::wstring() : fs::absolute(fs::path(out), ec).wstring();
@@ -134,7 +134,7 @@ int CmdEslifyScan(const std::vector<std::wstring>& args) {
     const std::string onlyPlugin = plugin.empty() ? std::string() : Narrow(fs::path(plugin).filename().wstring());
     std::vector<CatalogMap> maps = ListCatalogMaps(data, outDir, onlyPlugin, &problems);
     if (!onlyPlugin.empty() && maps.empty()) {
-        fprintf(stderr, "eslify scan: no compaction map for %s in %ls\\ESLification%s\n", onlyPlugin.c_str(), data.c_str(), outDir.empty() ? "" : " or the out folder's");
+        fprintf(stderr, "eslify scan: no compaction map for %s in %ls\\ESLification%s\n", PW(onlyPlugin), PW(data), outDir.empty() ? "" : " or the out folder's");
         return 2;
     }
     const std::vector<PluginRef> plugins = ListPluginRefs(data, outDir, active, haveOrder);
@@ -234,7 +234,7 @@ int CmdEslifyScan(const std::vector<std::wstring>& args) {
                     if (!docWritten) {
                         if (scratch.empty()) {
                             std::error_code e3;
-                            scratch = fs::temp_directory_path(e3) / (L"skqeedit_scan_" + std::to_wstring(GetCurrentProcessId()));
+                            scratch = fs::temp_directory_path(e3) / (L"skqeedit_scan_" + std::to_wstring(skqe::platform::ProcessId()));
                             fs::create_directories(skqe::edit::LongPathOf(scratch), e3);
                         }
                         const std::wstring base = (scratch / (L"map" + std::to_wstring(mi))).wstring();
@@ -467,7 +467,7 @@ int CmdEslifyScan(const std::vector<std::wstring>& args) {
         std::ofstream f(skqe::edit::LongPathOf(fs::path(report)), std::ios::binary | std::ios::trunc);
         f.write(rep.data(), static_cast<std::streamsize>(rep.size()));
         if (!f) {
-            fprintf(stderr, "eslify scan: cannot write %ls\n", report.c_str());
+            fprintf(stderr, "eslify scan: cannot write %ls\n", PW(report));
             return 2;
         }
     }

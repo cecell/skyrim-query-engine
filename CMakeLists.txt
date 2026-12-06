@@ -325,13 +325,11 @@ add_test(NAME unit COMMAND skqe_tests ${CMAKE_CURRENT_SOURCE_DIR}/data/patterns.
 # skqe-w.exe. A separate library and exe, so skqe.exe stays read-only and
 # whoever links `skqe` gets neither it nor zlib. Built when this is the top-level
 # project, or on request (-DSKQE_EDIT=ON).
-# Not ported beyond Windows yet: on other systems it is off unless asked for.
-if(WIN32)
-    set(skqe_edit_default ${PROJECT_IS_TOP_LEVEL})
-else()
-    set(skqe_edit_default OFF)
+# Format strings are checked (a %ls given a narrow path is silent output loss on Linux): a warning, as every build shows it.
+if(NOT MSVC)
+    add_compile_options(-Wformat)
 endif()
-option(SKQE_EDIT "Build the plugin writer" ${skqe_edit_default})
+option(SKQE_EDIT "Build the plugin writer" ${PROJECT_IS_TOP_LEVEL})
 if(SKQE_EDIT)
     # zlib for deflate (skqe's own inflate covers reading). Only the sources
     # deflate needs, pinned to v1.3.1.

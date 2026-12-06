@@ -248,14 +248,13 @@ void TestEslifyReview() {
     {
         // patterns.json and the exe: the library check, with another patterns file.
         Value pv = ReadJsonFile(temp / L"plan" / L"plan.json");
-        wchar_t exe[MAX_PATH];
-        GetModuleFileNameW(nullptr, exe, MAX_PATH);
+        const std::wstring exe = skqe::platform::ExePath();
         std::filesystem::path folder = std::filesystem::path(exe).parent_path();
         std::vector<std::string> problems;
-        CHECK(PlanCheck(pv, (temp / L"plan").wstring(), (folder / L"skqe-w.exe").wstring(), (folder / L"patterns.json").wstring(), &problems));
+        CHECK(PlanCheck(pv, (temp / L"plan").wstring(), (folder / kSkqeWExe).wstring(), (folder / L"patterns.json").wstring(), &problems));
         WriteText(temp / L"patterns_other.json", "{}");
         problems.clear();
-        CHECK(!PlanCheck(pv, (temp / L"plan").wstring(), (folder / L"skqe-w.exe").wstring(), (temp / L"patterns_other.json").wstring(), &problems) && problems.size() == 1 &&
+        CHECK(!PlanCheck(pv, (temp / L"plan").wstring(), (folder / kSkqeWExe).wstring(), (temp / L"patterns_other.json").wstring(), &problems) && problems.size() == 1 &&
               problems[0].find("patterns.json changed") != std::string::npos);
         problems.clear();
         CHECK(!PlanCheck(pv, (temp / L"plan").wstring(), (temp / L"patterns_other.json").wstring(), (folder / L"patterns.json").wstring(), &problems) && problems.size() == 1 &&
@@ -321,8 +320,7 @@ void TestEslifyReviewPlan() {
         auto game = temp / L"fakegame";
         std::filesystem::create_directories(game / L"Data");
         WriteText(game / L"SkyrimSE.exe", "x");
-        std::wstring cmd = L"mklink /J \"" + (temp / L"jx").wstring() + L"\" \"" + (game / L"Data").wstring() + L"\" >nul";
-        _wsystem((L"cmd /c \"" + cmd + L"\"").c_str());
+        MakeDirLink(temp / L"jx", game / L"Data");
         if (std::filesystem::exists(temp / L"jx")) {
             out = RunSkqeeditRc(L"eslify plan --data " + Q(data) + L" --plugin Nope.esp --out-plan " + Q(temp / L"jx"), &rc);
             CHECK(rc == 2 && !std::filesystem::exists(game / L"Data" / L"plan.json"));

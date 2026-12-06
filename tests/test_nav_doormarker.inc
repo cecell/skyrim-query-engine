@@ -1050,7 +1050,7 @@ double g_dmBig = 700;
 void TestRealDoors() {
     const std::wstring dir = MarkMasters();
     if (!FinExists(dir + L"Skyrim.esm")) {
-        printf("  (door marker real data skipped: %ls not found)\n", dir.c_str());
+        printf("  (door marker real data skipped: %ls not found)\n", PW(dir));
         return;
     }
     std::vector<std::unique_ptr<Plugin>> owned;
@@ -1059,7 +1059,7 @@ void TestRealDoors() {
         std::string err;
         auto p = Plugin::Open(dir + name, g_catalog, &err);
         if (!p) {
-            printf("  (door marker real data skipped: %ls: %s)\n", name, err.c_str());
+            printf("  (door marker real data skipped: %ls: %s)\n", name, PW(err));
             return;
         }
         order.push_back(p.get());
@@ -1111,7 +1111,7 @@ void TestRealInteriorDoors() {
         std::string err;
         auto p = Plugin::Open(kFinGameData + L"\\" + name, g_catalog, &err);
         if (!p) {
-            printf("  (door marker interiors skipped: %ls: %s)\n", name, err.c_str());
+            printf("  (door marker interiors skipped: %ls: %s)\n", name, PW(err));
             return;
         }
         order.push_back(p.get());
@@ -1120,7 +1120,7 @@ void TestRealInteriorDoors() {
     // Further plugins after the masters, for the real-data check of one door against a bigger load order: SKQE_DM_EXTRA is either file names of the Data folder
     // separated by ';', or '@' and the path of a list file with one plugin path per line (the five masters in it are skipped). Update.esm:002FC9 leads to a
     // Creation Club test cell (ccEEJSSE003-Hollow.esl).
-    if (const wchar_t* ex = _wgetenv(L"SKQE_DM_EXTRA")) {
+    if (const wchar_t* ex = GetEnvW(L"SKQE_DM_EXTRA")) {
         std::wstring all = ex;
         std::vector<std::wstring> paths;
         if (!all.empty() && all[0] == L'@') {
@@ -1141,12 +1141,12 @@ void TestRealInteriorDoors() {
         for (const std::wstring& path : paths) {
             const std::wstring base = std::filesystem::path(path).filename().wstring();
             bool isMaster = false;
-            for (const wchar_t* name : {L"Skyrim.esm", L"Update.esm", L"Dawnguard.esm", L"HearthFires.esm", L"Dragonborn.esm"}) isMaster = isMaster || _wcsicmp(base.c_str(), name) == 0;
+            for (const wchar_t* name : {L"Skyrim.esm", L"Update.esm", L"Dawnguard.esm", L"HearthFires.esm", L"Dragonborn.esm"}) isMaster = isMaster || skqe::platform::EqualsIgnoreCase(base, name);
             if (isMaster) continue;
             std::string err;
             auto p = Plugin::Open(path, g_catalog, &err);
             if (!p) {
-                printf("  (extra plugin %ls: %s)\n", path.c_str(), err.c_str());
+                printf("  (extra plugin %ls: %s)\n", PW(path), PW(err));
                 continue;
             }
             order.push_back(p.get());
@@ -1231,7 +1231,7 @@ void TestRealInteriorDoors() {
         CHECK(pl.result.frame.nx < -0.9 && std::fabs(pl.result.frame.ny) < 0.3);
         for (const nm::StepTrace& st : pl.result.trace) CHECK((st.x - pl.doorPos.x) * pl.result.frame.nx + (st.y - pl.doorPos.y) * pl.result.frame.ny > 0);
         // (with the Creation Club plugin in the order the marker is not the master's: see below)
-        if (!_wgetenv(L"SKQE_DM_EXTRA")) CHECK(pl.result.placed && std::sqrt(std::pow(pl.result.pos.x - pl.marker.x, 2) + std::pow(pl.result.pos.y - pl.marker.y, 2)) <= 30);
+        if (!GetEnvW(L"SKQE_DM_EXTRA")) CHECK(pl.result.placed && std::sqrt(std::pow(pl.result.pos.x - pl.marker.x, 2) + std::pow(pl.result.pos.y - pl.marker.y, 2)) <= 30);
     }
     // The same door with the cell's one navmesh dropped (Skyrim.esm:0A3DBF, so no live navmesh to stand on): the mine's pieces are one collision object each, floor and walls
     // together, so there IS a floor in front of the door, and the refusal says what is missing: no_live_navmesh_in_range (not no_floor_in_range), the range named. (The volume
@@ -1251,7 +1251,7 @@ void TestRealInteriorDoors() {
     // With ccEEJSSE003-Hollow.esl in the order (SKQE_DM_EXTRA) the test cell Update.esm:002F98 is the one Update.esm:002FC9 leads to, and that plugin's override of the partner
     // door Update.esm:002FCC moves its marker to the far side of the passage's blocker (Update.esm:002FCE, 294.7 units out). The procedure for 002FC9 follows that marker: its
     // frame is the heading and the marker is placed on the door's side of the blocker; for 002FCC itself the result is printed and a placement or a refusal reason is required.
-    if (_wgetenv(L"SKQE_DM_EXTRA")) {
+    if (GetEnvW(L"SKQE_DM_EXTRA")) {
         nm::Params prm;
         prm.stopIfFine = false;
         const nm::DoorPlacement d9 = nm::PlaceForDoor(order, "Update.esm:002FC9", {}, prm, g_dmBig, {}, provider);
@@ -1335,7 +1335,7 @@ void TestPortalDoorBase() {
 void TestRealPortalDoors() {
     const std::wstring dir = MarkMasters();
     if (!FinExists(dir + L"Skyrim.esm")) {
-        printf("  (portal door real data skipped: %ls not found)\n", dir.c_str());
+        printf("  (portal door real data skipped: %ls not found)\n", PW(dir));
         return;
     }
     std::vector<std::unique_ptr<Plugin>> owned;
@@ -1344,7 +1344,7 @@ void TestRealPortalDoors() {
         std::string err;
         auto p = Plugin::Open(dir + name, g_catalog, &err);
         if (!p) {
-            printf("  (portal door real data skipped: %ls: %s)\n", name, err.c_str());
+            printf("  (portal door real data skipped: %ls: %s)\n", name, PW(err));
             return;
         }
         order.push_back(p.get());
@@ -1364,7 +1364,7 @@ void TestRealPortalDoors() {
 }
 
 void RunDoorMarkerTests() {
-    if (_wgetenv(L"SKQE_DM_BIG")) g_dmBig = _wtof(_wgetenv(L"SKQE_DM_BIG"));
+    if (GetEnvW(L"SKQE_DM_BIG")) g_dmBig = skqe::platform::WToF(GetEnvW(L"SKQE_DM_BIG"));
     printf("door marker tests\n");
     TestVhgtAndHeights();
     TestBoxes();

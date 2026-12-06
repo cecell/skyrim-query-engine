@@ -11,7 +11,6 @@
 #include <atomic>
 #include <cerrno>
 #include <cmath>
-#include <intrin.h>
 #include <cstdio>
 #include <cstring>
 #include <set>
@@ -93,10 +92,17 @@ bool SubOverflows(int64_t a, int64_t b, int64_t* r) {
     return false;
 }
 bool MulOverflows(int64_t a, int64_t b, int64_t* r) {
-    int64_t hi;
-    const int64_t lo = _mul128(a, b, &hi);
-    if (hi != (lo < 0 ? -1 : 0)) return true;
-    *r = lo;
+    if (a == 0 || b == 0) {
+        *r = 0;
+        return false;
+    }
+    if ((a == -1 && b == INT64_MIN) || (b == -1 && a == INT64_MIN)) return true;
+    if (a > 0) {
+        if (b > 0 ? a > INT64_MAX / b : b < INT64_MIN / a) return true;
+    } else {
+        if (b > 0 ? a < INT64_MIN / b : b < INT64_MAX / a) return true;
+    }
+    *r = a * b;
     return false;
 }
 

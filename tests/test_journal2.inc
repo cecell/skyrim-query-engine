@@ -528,11 +528,11 @@ void TestJournalPluginByPath() {
     Log l = Query(dir, {L"--plugin", L"Test.esp.out"});
     CHECK(l.rc == 2 && l.err.find("more than one") != std::string::npos && l.err.find("one") != std::string::npos);
     CHECK(Count(dir, {L"--plugin", (dir / L"one" / L"Test.esp.out").wstring()}) == 1);
-    wchar_t cwd[MAX_PATH];
-    GetCurrentDirectoryW(MAX_PATH, cwd);
-    SetCurrentDirectoryW((dir / L"two").c_str());
+    std::error_code cec;
+    const std::filesystem::path cwd = std::filesystem::current_path(cec);
+    std::filesystem::current_path(dir / L"two", cec);
     CHECK(Count(dir, {L"--plugin", L".\\Test.esp.out"}) == 1);
-    SetCurrentDirectoryW(cwd);
+    std::filesystem::current_path(cwd, cec);
 }
 
 // Lows: the time parse (fractions, trailing text), --journal in a game folder, a value that looks like a journal option.
@@ -595,7 +595,7 @@ void TestJournalStrings() {
 
 void RunJournalTests() {
     // No test writes into a user's journal: the environment names no folder.
-    SetEnvironmentVariableW(L"SKQE_W_JOURNAL", nullptr);
+    PutEnvW(L"SKQE_W_JOURNAL", nullptr);
     TestJournalRipple();
     TestJournalCountSync();
     TestJournalAddDelete();
@@ -623,5 +623,5 @@ void RunJournalTests() {
     TestJournalLows();
     TestJournalStrings();
     TestJournalRefusals();
-    if (!_wgetenv(L"SKQE_ONLY_JOURNAL")) TestJournalLeftByOtherTests();
+    if (!GetEnvW(L"SKQE_ONLY_JOURNAL")) TestJournalLeftByOtherTests();
 }

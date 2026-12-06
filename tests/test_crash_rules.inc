@@ -780,7 +780,7 @@ void TestReviewShapes() {
 
 // The 80 Bethesda plugins (the others a folder holds are not scanned) hold no finding of any R- rule (when SKQE_BETH_PLUGINS names them).
 void TestBethesdaPluginsHoldNone() {
-    const wchar_t* dir = _wgetenv(L"SKQE_BETH_PLUGINS");
+    const wchar_t* dir = GetEnvW(L"SKQE_BETH_PLUGINS");
     if (!dir) {
         printf("  (crash rules over the Bethesda plugins skipped: SKQE_BETH_PLUGINS not set)\n");
         return;
@@ -1205,7 +1205,7 @@ void TestXrgdRefusalWording() {
 // upgrade-le rewrites the records, then adds the master of a master: a finding the LE plugin came with is still its own.
 void TestUpgradeLeKeepsInputFinding() {
     namespace fs = std::filesystem;
-    fs::path dir = TestTemp() / ("skqeedit_crash_le_" + std::to_string(GetCurrentProcessId()));
+    fs::path dir = TestTemp() / ("skqeedit_crash_le_" + std::to_string(CurrentProcessId()));
     fs::create_directories(dir);
     auto masterFile = [](const std::vector<std::string>& masters) {
         Bytes tes4 = Sub("HEDR", Hedr(1.71f, 1, 0x800));
@@ -1323,7 +1323,7 @@ void TestCopyOfCountedFinding() {
 // other FormIDs, then adds the masters of its master. The finding is the input's; a group made in the session is not.
 void TestUpgradeLeIndexFix() {
     namespace fs = std::filesystem;
-    fs::path dir = TestTemp() / ("skqeedit_crash_le2_" + std::to_string(GetCurrentProcessId()));
+    fs::path dir = TestTemp() / ("skqeedit_crash_le2_" + std::to_string(CurrentProcessId()));
     fs::create_directories(dir);
     auto masterFile = [](const std::vector<std::string>& masters) {
         Bytes tes4 = Sub("HEDR", Hedr(1.71f, 1, 0x800));

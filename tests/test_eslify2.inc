@@ -3,19 +3,12 @@
 
 // skqe-w with its exit code (RunSkqeedit gives the output only).
 std::string RunSkqeeditRc(const std::wstring& args, int* rc) {
-    wchar_t exe[MAX_PATH];
-    GetModuleFileNameW(nullptr, exe, MAX_PATH);
-    std::filesystem::path p = std::filesystem::path(exe).parent_path() / L"skqe-w.exe";
+    const std::wstring exe = skqe::platform::ExePath();
+    std::filesystem::path p = std::filesystem::path(exe).parent_path() / kSkqeWExe;
     *rc = -1;
     if (!std::filesystem::exists(p)) return {};
-    std::wstring cmd = L"\"\"" + p.wstring() + L"\" " + args + L" 2>nul\"";
-    FILE* f = _wpopen(cmd.c_str(), L"rb");
-    if (!f) return {};
     std::string out;
-    char buf[4096];
-    size_t n;
-    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) out.append(buf, n);
-    *rc = _pclose(f);
+    *rc = RunCaptured(L"\"" + p.wstring() + L"\" " + args, &out);
     return out;
 }
 
@@ -37,7 +30,7 @@ Value ReadJsonFile(const std::filesystem::path& p) {
     std::string err;
     Bytes b = ReadBytes(p);
     if (!ParseJson(std::string(b.begin(), b.end()), &v, &err)) {
-        printf("  %ls: not JSON: %s\n", p.c_str(), err.c_str());
+        printf("  %ls: not JSON: %s\n", PW(p), PW(err));
         return Value::Map();
     }
     return v;

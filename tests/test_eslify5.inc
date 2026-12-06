@@ -724,7 +724,7 @@ void TestPexPass() {
     PutBytes(data / L"Target.esp", Bytes{0});  // pex wants the plugins of the load order to exist
     MapDocument map = Map();
     std::string err;
-    CHECK(WriteEslMap(temp / L"Target.esp_FormIDMap.txt", map, 0x01, &err));
+    CHECK(WriteEslMap((temp / L"Target.esp_FormIDMap.txt").wstring(), map, 0x01, &err));
     OutsideContext c;
     c.dataDir = data.wstring(), c.outDir = out.wstring(), c.stagingDir = stage.wstring(), c.projectDir = project.wstring();
     c.loadOrder = (temp / L"plugins.txt").wstring();
@@ -966,7 +966,7 @@ void TestArchiveOrder() {
     DataFiles h4;
     CHECK(!h4.Open(o, &err));
     // L8: names in an archive are in the system code page; callers ask in UTF-8
-    if (GetACP() == 1252) {
+    if (skqe::platform::FromAnsi("\xE9") == std::wstring(1, static_cast<wchar_t>(0xE9))) {
         PutBytes(data / L"PlugF.bsa", MakeBsa({{"a\\caf\xE9.txt", B("cafe")}}));
         PutBytes(data / L"PlugF.esp", Tes4Header(0));
         PutText(temp / L"plugins3.txt", "*PlugF.esp\n");
@@ -1177,6 +1177,7 @@ void TestLongAndProcess() {
     PutText(t / L"out" / L"Scripts" / L"Locked.pex", "locked");
     PutText(t / L"map.txt", "!PLUGIN=Target.esp\n");
     std::filesystem::create_directories(t / L"Data", e2);
+#ifdef _WIN32
     HANDLE h = CreateFileW((t / L"out" / L"Scripts" / L"Locked.pex").c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     PexOptions po;
     po.pexExe = kPex.wstring();
@@ -1186,6 +1187,9 @@ void TestLongAndProcess() {
     PexResult pr;
     CHECK(!RunPexPatch(po, &pr) && !pr.errors.empty() && !pr.ran);
     if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+#else
+    printf("  (skipped: a script held open without delete sharing is a Windows case)\n");
+#endif
 }
 
 // M2 (scripts): a second run over its own output must not renumber a literal again
@@ -1210,7 +1214,7 @@ void TestPexTwice() {
     extra.type = "WEAP";
     chain.rows.push_back(extra);
     std::string err;
-    CHECK(WriteEslMap(temp / L"Target.esp_FormIDMap.txt", chain, 0x01, &err));
+    CHECK(WriteEslMap((temp / L"Target.esp_FormIDMap.txt").wstring(), chain, 0x01, &err));
     OutsideContext c = CtxFor(temp, &chain);
     c.noScripts = false;
     c.pexExe = pexExe;
@@ -1496,13 +1500,10 @@ void TestEslifyFiles() {
 // SKQE_ESLIFY5_PLUGIN (plan_<name without extension>\<plugin>.json and the catalog text map); the pass runs dry and
 // for real into <scratch>\stage_<name>, and every staged file is read back. Prints what it found.
 void TestEslifyFilesReal() {
-    wchar_t sb[512], pb[256];
-    if (!GetEnvironmentVariableW(L"SKQE_ESLIFY5_REAL", sb, 512) || !GetEnvironmentVariableW(L"SKQE_ESLIFY5_PLUGIN", pb, 256)) return;
-    const std::filesystem::path scratch = sb;
-    const std::wstring plugW = pb;
-    int pn = WideCharToMultiByte(CP_UTF8, 0, plugW.data(), static_cast<int>(plugW.size()), nullptr, 0, nullptr, nullptr);
-    std::string plugin(static_cast<size_t>(pn), 0);
-    WideCharToMultiByte(CP_UTF8, 0, plugW.data(), static_cast<int>(plugW.size()), plugin.data(), pn, nullptr, nullptr);
+    if (!GetEnvW(L"SKQE_ESLIFY5_REAL") || !GetEnvW(L"SKQE_ESLIFY5_PLUGIN")) return;
+    const std::filesystem::path scratch = GetEnvW(L"SKQE_ESLIFY5_REAL");
+    const std::wstring plugW = GetEnvW(L"SKQE_ESLIFY5_PLUGIN");
+    const std::string plugin = skqe::platform::ToUtf8(plugW);
     const std::wstring stem = plugW.substr(0, plugW.find_last_of(L'.'));
     const std::filesystem::path plan = scratch / (L"plan_" + stem);
     MapDocument map;

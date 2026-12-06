@@ -20,12 +20,12 @@ int RecoverProject(bool rollback, const fs::path& project) {
     std::string text, err;
     skqe::Value mv;
     if (!ReadFileText(manifest.wstring(), &text) || !skqe::ParseJson(text, &mv, &err) || StrOf(mv, "format") != "skqeedit-eslify-manifest") {
-        fprintf(stderr, "%s: cannot read %ls as an eslify manifest%s%s\n", who, manifest.c_str(), err.empty() ? "" : ": ", err.c_str());
+        fprintf(stderr, "%s: cannot read %ls as an eslify manifest%s%s\n", who, PW(manifest), err.empty() ? "" : ": ", PW(err));
         return 2;
     }
     const std::string state = StrOf(mv, "state");
     if (state != "committing") {
-        fprintf(stderr, "%s: %ls is in state \"%s\", not \"committing\": nothing to do\n", who, manifest.c_str(), state.c_str());
+        fprintf(stderr, "%s: %ls is in state \"%s\", not \"committing\": nothing to do\n", who, PW(manifest), PW(state));
         return 2;
     }
     const fs::path outDir = Widen(StrOf(mv, "out"));
@@ -39,11 +39,11 @@ int RecoverProject(bool rollback, const fs::path& project) {
     {
         const fs::path projects = outDir / L"ESLification" / L"projects";
         if (!InsideOrSame(project, projects) || SameFolder(project, projects)) {
-            fprintf(stderr, "%s: %ls is not a project folder under %ls: refused\n", who, project.c_str(), projects.c_str());
+            fprintf(stderr, "%s: %ls is not a project folder under %ls: refused\n", who, PW(project), PW(projects));
             return 2;
         }
         if (!SameFolder(project, Widen(StrOf(mv, "project")))) {
-            fprintf(stderr, "%s: the manifest names the project %s, not %ls: refused\n", who, StrOf(mv, "project").c_str(), project.c_str());
+            fprintf(stderr, "%s: the manifest names the project %s, not %ls: refused\n", who, StrOf(mv, "project").c_str(), PW(project));
             return 2;
         }
     }
@@ -51,7 +51,7 @@ int RecoverProject(bool rollback, const fs::path& project) {
     std::error_code ec;
     fs::create_directories(LP(outDir / L"ESLification"), ec);
     if (!lock.Take(outDir / L"ESLification" / L"run.lock")) {
-        fprintf(stderr, "%s: cannot take the lock of %ls: %s\n", who, outDir.c_str(), lock.error == ERROR_SHARING_VIOLATION ? "another eslify run is using it" : WinErrorText(lock.error).c_str());
+        fprintf(stderr, "%s: cannot take the lock of %ls: %s\n", who, PW(outDir), lock.error == RunLock::kHeld ? "another eslify run is using it" : WinErrorText(lock.error).c_str());
         return 2;
     }
     std::vector<ManifestEntry> entries;
@@ -78,7 +78,7 @@ int RecoverProject(bool rollback, const fs::path& project) {
             std::wstring o = outDir.wstring();
             while (!o.empty() && (o.back() == L'\\' || o.back() == L'/')) o.pop_back();
             if (!SameFolder(e.dest, fs::path(o + L".pexpatch.state"))) {
-                fprintf(stderr, "%s: the manifest's pex_state path %s is not %ls.pexpatch.state: refused\n", who, StrOf(*ps, "path").c_str(), o.c_str());
+                fprintf(stderr, "%s: the manifest's pex_state path %s is not %ls.pexpatch.state: refused\n", who, StrOf(*ps, "path").c_str(), PW(o));
                 return 2;
             }
         }
@@ -103,7 +103,7 @@ int RecoverProject(bool rollback, const fs::path& project) {
             continue;
         }
         if (e.unchanged) continue;
-        DeleteFileW(LP(fs::path(e.dest.wstring() + L".skqe-part")).c_str());
+        skqe::platform::RemoveFile(LP(fs::path(e.dest.wstring() + L".skqe-part")));
         if (!e.replacedSha.empty()) {
             if (Exists(e.backup)) {
                 if (there) {
@@ -139,7 +139,7 @@ int RecoverProject(bool rollback, const fs::path& project) {
     }
     mv.Set("state", S(rollback ? "rolled_back" : "done"));
     if (!WriteTextFile(manifest, PrettyJson(mv))) {
-        fprintf(stderr, "%s: cannot write %ls\n", who, manifest.c_str());
+        fprintf(stderr, "%s: cannot write %ls\n", who, PW(manifest));
         return 2;
     }
     // A plan folder this run was given is marked as used, as the run itself would have done.
@@ -148,6 +148,6 @@ int RecoverProject(bool rollback, const fs::path& project) {
         if (!plan.empty() && !SameFolder(Widen(plan), project) && fs::is_directory(LP(Widen(plan)), ec))
             WriteTextFile(fs::path(Widen(plan)) / L"committed.txt", "run into " + Narrow(outDir.wstring()) + ", project " + Narrow(project.wstring()) + ", " + IsoUtcNow() + "\r\n");
     }
-    printf("%s: %ls is marked \"%s\"; the next run into %ls is not blocked by it\n", who, manifest.c_str(), rollback ? "rolled_back" : "done", outDir.c_str());
+    printf("%s: %ls is marked \"%s\"; the next run into %ls is not blocked by it\n", who, PW(manifest), rollback ? "rolled_back" : "done", PW(outDir));
     return 0;
 }

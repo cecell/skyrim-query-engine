@@ -200,7 +200,7 @@ void TestNavDecodeShape() {
 // A vanilla navmesh against the Bethesda masters' values (ground_truth.db, read only): Skyrim.esm NAVM 000E15.
 // SKQE_BETH_PLUGINS: a folder holding the Bethesda masters (Skyrim.esm, Update.esm, ...); unset, these tests are skipped.
 std::wstring BethDirOf() {
-    const wchar_t* v = _wgetenv(L"SKQE_BETH_PLUGINS");
+    const wchar_t* v = GetEnvW(L"SKQE_BETH_PLUGINS");
     return v && *v ? std::wstring(v) + L"\\" : std::wstring();
 }
 const std::wstring kBethDirText = BethDirOf();

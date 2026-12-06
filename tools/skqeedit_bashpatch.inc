@@ -17,12 +17,12 @@ int CmdBashedPatch(const std::vector<std::wstring>& args) {
         else if (a == L"--patch" && more) patch = args[++i];
         else if (a == L"--data" && more) data = args[++i];
         else if (a == L"--out" && more) out = args[++i];
-        else if (a == L"--threads" && more) threads = static_cast<unsigned>(_wtoi(args[++i].c_str()));
+        else if (a == L"--threads" && more) threads = static_cast<unsigned>(skqe::platform::WToI(args[++i].c_str()));
         else if (a == L"--winner-only") winnerOnly = true;
         else if (a == L"--no-carry-compression") noCarry = true;
         else if (a == L"--mergers" && more) mergersDev = args[++i] == L"dev";
         else {
-            fprintf(stderr, "bashed-patch: unknown option %ls\n", a.c_str());
+            fprintf(stderr, "bashed-patch: unknown option %ls\n", PW(a));
             return 2;
         }
     }
@@ -31,9 +31,9 @@ int CmdBashedPatch(const std::vector<std::wstring>& args) {
         return 2;
     }
     if (!GuardedOutput("bashed-patch --out", out)) return 2;
-    std::ifstream f(input, std::ios::binary);
+    std::ifstream f(skqe::platform::FsPath(input), std::ios::binary);
     if (!f) {
-        fprintf(stderr, "bashed-patch: cannot read %ls\n", input.c_str());
+        fprintf(stderr, "bashed-patch: cannot read %ls\n", PW(input));
         return 2;
     }
     const std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());

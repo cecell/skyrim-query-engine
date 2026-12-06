@@ -232,13 +232,13 @@ void TestCommitRollbackReported() {
     std::filesystem::remove_all(temp, ec);
     std::filesystem::create_directories(temp);
     WriteText(temp / L"a.tmp", "new A");
-    SetFileAttributesW((temp / L"a.tmp").c_str(), FILE_ATTRIBUTE_READONLY);  // placed, it can't be deleted again
+    skqe::platform::SetReadOnly((temp / L"a.tmp"), true);  // placed, it can't be deleted again
     std::vector<std::pair<std::wstring, std::wstring>> moves = {{(temp / L"a.tmp").wstring(), (temp / L"A.esp").wstring()},
                                                                 {(temp / L"missing.tmp").wstring(), (temp / L"B.esp").wstring()}};
     std::string err;
     CHECK(!CommitFiles(moves, &err));
     CHECK(err.find("NOT put back") != std::string::npos && err.find("A.esp") != std::string::npos && err.find("every file was put back") == std::string::npos);
-    SetFileAttributesW((temp / L"A.esp").c_str(), FILE_ATTRIBUTE_NORMAL);
+    skqe::platform::SetReadOnly((temp / L"A.esp"), false);
     // Nothing in the way: everything is put back, and said so.
     WriteText(temp / L"c.tmp", "new C");
     WriteText(temp / L"C.esp", "old C");
@@ -917,7 +917,7 @@ void TestUtf8Ops() {
 // bytes xEdit wrote in a plain plugin (cx_503_0009 to 0011, a setting in which translatable text is UTF-8); a MODL is the
 // Windows-1252 text. When SKQE_XEDIT_CORPUS names the Data folder that holds those plugins, they are read too.
 void TestUtf8MatchesXedit() {
-    const wchar_t* corpus = _wgetenv(L"SKQE_XEDIT_CORPUS");
+    const wchar_t* corpus = GetEnvW(L"SKQE_XEDIT_CORPUS");
     const std::filesystem::path dir = corpus ? corpus : L"";
     struct Case {
         const wchar_t* file;

@@ -2,20 +2,27 @@
 // least one release; the new name wins when both are set (a value that is empty counts as not set).
 #pragma once
 
-#include <windows.h>
-
 #include <string>
+
+#include "platform/platform.h"
 
 namespace skqe::edit {
 
-// GetEnvironmentVariableW for a SKQE_W_ name, falling back to the old SKQEEDIT_ spelling of it. Same return value and buffer rules.
-inline DWORD SkqeWEnv(const wchar_t* name, wchar_t* buf, DWORD size) {
-    DWORD n = GetEnvironmentVariableW(name, buf, size);
-    if (n != 0) return n;
-    const std::wstring w = name;
-    if (w.rfind(L"SKQE_W_", 0) != 0) return n;
-    const std::wstring old = L"SKQEEDIT_" + w.substr(7);
-    return GetEnvironmentVariableW(old.c_str(), buf, size);
+// The variable's value (SKQE_W_<NAME>, else the old SKQEEDIT_<NAME>); false when neither holds a value.
+inline bool SkqeWEnv(const char* name, std::wstring* value) {
+    std::wstring v;
+    if (skqe::platform::GetEnv(name, &v) && !v.empty()) {
+        if (value) *value = std::move(v);
+        return true;
+    }
+    const std::string n = name;
+    if (n.rfind("SKQE_W_", 0) != 0) return false;
+    const std::string old = "SKQEEDIT_" + n.substr(7);
+    if (skqe::platform::GetEnv(old.c_str(), &v) && !v.empty()) {
+        if (value) *value = std::move(v);
+        return true;
+    }
+    return false;
 }
 
 }  // namespace skqe::edit

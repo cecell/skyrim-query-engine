@@ -237,7 +237,7 @@ int CommitStaged(CommitJob& job) {
     };
     // A test-only fault: SKQE_W_TEST_HOOKS=1 and SKQE_W_ESLIFY_FAIL_MOVE=<n> make the n-th move (0-based) of a staged file fail.
     long failMove = -1;
-    TestHookNumber(L"SKQE_W_ESLIFY_FAIL_MOVE", &failMove);  // inert unless SKQE_W_TEST_HOOKS=1
+    TestHookNumber("SKQE_W_ESLIFY_FAIL_MOVE", &failMove);  // inert unless SKQE_W_TEST_HOOKS=1
     long moveNo = 0;
     for (auto& f : files) {
         const fs::path dest = outDir / Widen(f.rel), src = staging / Widen(f.rel);

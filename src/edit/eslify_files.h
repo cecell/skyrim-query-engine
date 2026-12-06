@@ -188,6 +188,10 @@ bool RewriteFaceGeomAll(const std::vector<uint8_t>& mesh, const std::string& plu
 
 // ---- Scripts (pex) ------------------------------------------------------------------------------------------------
 
+// The program names as this system writes them: "pex.exe" / "pex", "skqe-w.exe" / "skqe-w" (used in messages).
+std::string PexName();
+std::string ProgramName();
+
 // pex.exe: `explicitPath` when it exists, else pex.exe in exeDir, else on PATH. Empty when not found.
 std::wstring FindPexExe(const std::wstring& explicitPath, const std::wstring& exeDir);
 

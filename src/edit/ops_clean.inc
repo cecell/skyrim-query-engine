@@ -308,17 +308,16 @@
         Bytes bytes;
         std::string err;
         if (!doc.Serialize(&bytes, {}, &err)) return Fail("internal", "cannot write the plugin for the ITM detection: " + err);
-        wchar_t tmp[MAX_PATH + 1];
-        DWORD n = GetTempPathW(MAX_PATH, tmp);
-        if (!n || n > MAX_PATH) return Fail("internal", "no temporary folder");
+        const std::wstring tmp = skqe::platform::TempDir();
+        if (tmp.empty()) return Fail("internal", "no temporary folder");
         static std::atomic<unsigned> counter{0};
-        std::wstring dir = std::wstring(tmp) + L"skqeedit_itm_" + std::to_wstring(GetCurrentProcessId()) + L"_" + std::to_wstring(GetTickCount64()) +
+        std::wstring dir = tmp + L"skqeedit_itm_" + std::to_wstring(skqe::platform::ProcessId()) + L"_" + std::to_wstring(skqe::platform::TickMs()) +
                            L"_" + std::to_wstring(counter++);
-        if (!CreateDirectoryW(dir.c_str(), nullptr)) return Fail("internal", "cannot make a temporary folder for the ITM detection");
+        if (!skqe::platform::MakeDir(std::filesystem::path(dir))) return Fail("internal", "cannot make a temporary folder for the ITM detection");
         std::wstring file = dir + L"\\" + WidenUtf8(doc.name());
         bool written = false;
         {
-            std::ofstream o(file, std::ios::binary);
+            std::ofstream o(skqe::platform::FsPath(file), std::ios::binary);
             o.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
             written = static_cast<bool>(o);
         }
@@ -327,8 +326,8 @@
             *out = FindItms(file, cat);
             SetItmMastersFolder(L"");
         }
-        DeleteFileW(file.c_str());
-        RemoveDirectoryW(dir.c_str());
+        skqe::platform::RemoveFile(std::filesystem::path(file));
+        skqe::platform::RemoveDir(std::filesystem::path(dir));
         if (!written) return Fail("internal", "cannot write the plugin for the ITM detection");
         if (!out->ok) return Fail("itm_failed", "the ITM detection failed: " + out->error);
         if (!out->missingMasters.empty()) {

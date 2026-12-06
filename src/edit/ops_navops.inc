@@ -1365,8 +1365,8 @@
             }
             const std::wstring outDir = WidenUtf8(StrOr(op, "out-dir", ""));
             auto taken = [&](const std::string& n) {
-                if (GetFileAttributesW((e.dataDir_ + L"\\" + WidenUtf8(n)).c_str()) != INVALID_FILE_ATTRIBUTES) return true;
-                return !outDir.empty() && GetFileAttributesW((outDir + L"\\" + WidenUtf8(n)).c_str()) != INVALID_FILE_ATTRIBUTES;
+                if (skqe::platform::Exists(std::filesystem::path((e.dataDir_ + L"\\" + WidenUtf8(n))))) return true;
+                return !outDir.empty() && skqe::platform::Exists(std::filesystem::path((outDir + L"\\" + WidenUtf8(n))));
             };
             if (taken(patchName)) {
                 if (!given.empty()) return Fail("patch_name_exists", patchName + " exists already (in the data folder or the output folder): give another name");

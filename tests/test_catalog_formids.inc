@@ -670,18 +670,14 @@ void TestCoedCacheAndTargetFile() {
     }
     {
         // Base.esm saved again with 000802 a FACT (same size), its write time put back
-        HANDLE h = CreateFileW(basePath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
-        FILETIME before{};
-        GetFileTime(h, nullptr, nullptr, &before);
-        CloseHandle(h);
+        skqe::platform::FileInfo before;
+        skqe::platform::Stat(basePath, &before);
         Fixture b(PluginWith({}, {{"GLOB", 0x801, edid("G")}, {"FACT", 0x802, edid("N")}}, 0x803), "Base.esm");
         SaveOptions so;
         so.overwrite = true;
         std::string err;
         CHECK(b.ed->Save(basePath.wstring(), so, &err));
-        h = CreateFileW(basePath.c_str(), FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
-        SetFileTime(h, nullptr, nullptr, &before);
-        CloseHandle(h);
+        skqe::platform::SetWriteTime(basePath, before.writeTime);
     }
     {
         Fixture f(dep, "Dep.esp");

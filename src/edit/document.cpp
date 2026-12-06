@@ -1,6 +1,6 @@
 #include "edit/document.h"
 
-#include <windows.h>
+#include "platform/platform.h"
 
 #include <algorithm>
 #include <atomic>
@@ -18,11 +18,7 @@ uint32_t U32(const uint8_t* p) {
 }
 
 std::string Utf8(const std::wstring& w) {
-    if (w.empty()) return {};
-    int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
-    std::string s(static_cast<size_t>(n), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), s.data(), n, nullptr, nullptr);
-    return s;
+    return skqe::platform::ToUtf8(w);
 }
 
 }  // namespace
@@ -36,31 +32,18 @@ std::unique_ptr<Document> Document::Open(const std::wstring& path, std::string* 
     size_t slash = path.find_last_of(L"\\/");
     d->name_ = Utf8(slash == std::wstring::npos ? path : path.substr(slash + 1));
     d->path_ = path;
-    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
-                           OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
-    if (f == INVALID_HANDLE_VALUE) {
-        *error = "cannot open file (error " + std::to_string(GetLastError()) + ")";
+    d->map_ = std::make_unique<skqe::platform::MappedFile>();
+    bool cannotOpen = false;
+    if (!d->map_->Open(std::filesystem::path(path), &cannotOpen)) {
+        *error = cannotOpen ? "cannot open file" : "cannot map file";
         return nullptr;
     }
-    d->file_ = f;
-    LARGE_INTEGER sz{};
-    GetFileSizeEx(f, &sz);
-    d->size_ = static_cast<size_t>(sz.QuadPart);
+    d->size_ = d->map_->size();
     if (d->size_ == 0) {
         *error = "empty file";
         return nullptr;
     }
-    d->mapping_ = CreateFileMappingW(f, nullptr, PAGE_READONLY, 0, 0, nullptr);
-    if (!d->mapping_) {
-        *error = "cannot map file (error " + std::to_string(GetLastError()) + ")";
-        return nullptr;
-    }
-    d->data_ = static_cast<const uint8_t*>(MapViewOfFile(d->mapping_, FILE_MAP_READ, 0, 0, 0));
-    if (!d->data_) {
-        *error = "cannot map file (error " + std::to_string(GetLastError()) + ")";
-        return nullptr;
-    }
-    d->mapped_ = true;
+    d->data_ = d->map_->data();
     if (!d->Build(error)) return nullptr;
     return d;
 }
@@ -79,9 +62,7 @@ std::unique_ptr<Document> Document::FromMemory(const uint8_t* bytes, size_t size
 Document::~Document() {
     // Nodes can outlive nothing here: everything viewing the map is ours.
     root_.reset();
-    if (mapped_) UnmapViewOfFile(data_);
-    if (mapping_) CloseHandle(mapping_);
-    if (file_) CloseHandle(file_);
+    map_.reset();
 }
 
 // The same structural checks as skqe's Plugin::Parse: a group's size counts its

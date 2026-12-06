@@ -24,7 +24,7 @@ int CmdNavReport(const std::vector<std::wstring>& args) {
         if (a == L"--out" && i + 1 < args.size()) out = args[++i];
         else if (a == L"--data" && i + 1 < args.size()) dirs.push_back(args[++i]);
         else if (a == L"--list" && i + 1 < args.size()) {
-            std::ifstream f(args[++i]);
+            std::ifstream f(skqe::platform::FsPath(args[++i]));
             std::string line;
             while (std::getline(f, line)) {
                 while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
@@ -62,21 +62,21 @@ int CmdNavReport(const std::vector<std::wstring>& args) {
     for (size_t i = 0; i < files.size(); ++i) {
         if (static_cast<int>(i % shards) != shard) continue;
         ++mine;
-        if (verbose) fprintf(stderr, "[%zu] %ls\n", i, files[i].c_str()), fflush(stderr);
+        if (verbose) fprintf(stderr, "[%zu] %ls\n", i, PW(files[i])), fflush(stderr);
         std::string why;
         const auto t1 = std::chrono::steady_clock::now();
         if (!report.AddPlugin(files[i], &why)) {
             ++failed;
-            fprintf(stderr, "%ls: %s\n", files[i].c_str(), why.c_str());
+            fprintf(stderr, "%ls: %s\n", PW(files[i]), PW(why));
         } else {
             ++done;
         }
         const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t1).count();
-        if (s > 5.0) fprintf(stderr, "%ls took %.1f s\n", fs::path(files[i]).filename().c_str(), s);
+        if (s > 5.0) fprintf(stderr, "%ls took %.1f s\n", PW(fs::path(files[i]).filename()), s);
         if (mine % 100 == 0) fprintf(stderr, "%zu plugins done (%.0f s)\n", mine, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     }
     report.Finish();
-    printf("navmesh-report: %zu plugin(s) read, %zu not, tables in %ls\n", done, failed, out.c_str());
+    printf("navmesh-report: %zu plugin(s) read, %zu not, tables in %ls\n", done, failed, PW(out));
     return failed && !done ? 1 : 0;
 }
 
@@ -117,7 +117,7 @@ int CmdNavWorld(const std::vector<std::wstring>& args) {
     if (!LoadCatalogOnly(&cat)) return 2;
     std::vector<std::wstring> paths, dirs;
     {
-        std::ifstream f(list);
+        std::ifstream f(skqe::platform::FsPath(list));
         std::string line;
         while (std::getline(f, line)) {
             while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) line.pop_back();
@@ -134,7 +134,7 @@ int CmdNavWorld(const std::vector<std::wstring>& args) {
         std::string why;
         auto* l = cache.Open(p, &why);
         if (!l) {
-            fprintf(stderr, "%ls: %s\n", p.c_str(), why.c_str());
+            fprintf(stderr, "%ls: %s\n", PW(p), PW(why));
             return 1;
         }
         members.push_back(l);
@@ -150,8 +150,8 @@ int CmdNavWorld(const std::vector<std::wstring>& args) {
     opt.simulateSaveFlip = flip;
     opt.enabled = [&](const std::string& id) { return only.empty() || only.count(id) != 0; };
     FILE* csv = nullptr;
-    if (_wfopen_s(&csv, csvPath.c_str(), L"wb") != 0 || !csv) {
-        fprintf(stderr, "cannot write %ls\n", csvPath.c_str());
+    if (!(csv = skqe::platform::OpenFile(std::filesystem::path(csvPath), "wb"))) {
+        fprintf(stderr, "cannot write %ls\n", PW(csvPath));
         return 2;
     }
     fputs("plugin,rule,navmesh,cell,triangle,edge,triangle2,edge2,other,mirror,what\n", csv);
@@ -170,6 +170,6 @@ int CmdNavWorld(const std::vector<std::wstring>& args) {
         }
     }
     fclose(csv);
-    printf("navmesh-world: %zu plugin(s), %zu finding(s) written to %ls\n", members.size(), rows, csvPath.c_str());
+    printf("navmesh-world: %zu plugin(s), %zu finding(s) written to %ls\n", members.size(), rows, PW(csvPath));
     return 0;
 }

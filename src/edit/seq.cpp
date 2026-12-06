@@ -1,7 +1,7 @@
 #include "edit/eslify.h"
 #include "edit/seq.h"
 
-#include <windows.h>
+#include "platform/platform.h"
 
 #include <filesystem>
 #include <fstream>
@@ -14,10 +14,7 @@ namespace skqe::edit {
 namespace {
 
 std::string Narrow(const std::wstring& w) {
-    int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
-    std::string s(static_cast<size_t>(n > 0 ? n : 0), '\0');
-    if (n > 0) WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), s.data(), n, nullptr, nullptr);
-    return s;
+    return skqe::platform::ToUtf8(w);
 }
 
 }  // namespace
@@ -85,14 +82,14 @@ bool WriteSeqFile(const std::wstring& path, const std::vector<uint32_t>& entries
         if (error) *error = Narrow(path) + ": " + why;
         return false;
     }
-    std::filesystem::path p(path);
+    std::filesystem::path p = skqe::platform::ResolveCase(std::filesystem::path(path));
     std::error_code ec;
     if (p.has_parent_path()) std::filesystem::create_directories(LongPathOf(p.parent_path()), ec);  // past MAX_PATH too
     if (ec) {
         if (error) *error = "cannot make the folder of " + Narrow(path);
         return false;
     }
-    const std::wstring temp = path + L".tmp" + std::to_wstring(GetCurrentProcessId());
+    const std::wstring temp = path + L".tmp" + std::to_wstring(skqe::platform::ProcessId());
     const Bytes bytes = SeqBytes(entries);
     {
         std::ofstream o{LongPathOf(std::filesystem::path(temp)), std::ios::binary | std::ios::trunc};
@@ -103,14 +100,14 @@ bool WriteSeqFile(const std::wstring& path, const std::vector<uint32_t>& entries
         o.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
         o.close();
         if (!o) {
-            DeleteFileW(LongPathOf(std::filesystem::path(temp)).c_str());
+            skqe::platform::RemoveFile(LongPathOf(std::filesystem::path(temp)));
             if (error) *error = "cannot write " + Narrow(temp);
             return false;
         }
     }
     std::string commitError;
     if (!CommitFiles({{temp, path}}, &commitError)) {
-        DeleteFileW(LongPathOf(std::filesystem::path(temp)).c_str());
+        skqe::platform::RemoveFile(LongPathOf(std::filesystem::path(temp)));
         if (error) *error = commitError;
         return false;
     }

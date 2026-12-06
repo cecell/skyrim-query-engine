@@ -1432,7 +1432,7 @@ void TestFinCli() {
 // SKQE_FIN_MASTERS (a folder with the five Bethesda masters), SKQE_GAME_DATA (the Data folder of the load order the Creation Kit
 // runs used), SKQE_FIN_CK_DIR (plugins\ and out\ of the Creation Kit runs), SKQE_FIN_BLACKBOX (the split runs).
 std::wstring FinEnv(const wchar_t* name) {
-    const wchar_t* v = _wgetenv(name);
+    const wchar_t* v = GetEnvW(name);
     return v ? std::wstring(v) : std::wstring();
 }
 const std::wstring kFinMasters = FinEnv(L"SKQE_FIN_MASTERS");
@@ -1459,7 +1459,7 @@ unsigned long long U64c(uint64_t v) { return static_cast<unsigned long long>(v);
 // Every NVNM and every NVMI of the Bethesda masters is read into the plain structures and written back to the same bytes.
 void TestFinRoundTrip() {
     if (!FinExists(kFinMasters)) {
-        printf("  (finalize round trip skipped: %ls not found)\n", kFinMasters.c_str());
+        printf("  (finalize round trip skipped: %ls not found)\n", PW(kFinMasters));
         return;
     }
     uint64_t navs = 0, navBad = 0, infos = 0, infoBad = 0, cwTris = 0, allTris = 0;
@@ -2664,9 +2664,9 @@ void TestFinCorpus() {
         cells.push_back({owner + ":" + text.substr(colon + 1), !sc.worldKey.empty()});
     }
     std::sort(cells.begin(), cells.end());
-    const wchar_t* full = _wgetenv(L"SKQE_NAV_FINALIZE_CORPUS");
+    const wchar_t* full = GetEnvW(L"SKQE_NAV_FINALIZE_CORPUS");
     std::vector<std::pair<std::string, bool>> run;
-    const wchar_t* only = _wgetenv(L"SKQE_NAV_FINALIZE_CELLS");  // a file of cells (Owner.esm:XXXXXX, one a line) to run, with the corpus folder
+    const wchar_t* only = GetEnvW(L"SKQE_NAV_FINALIZE_CELLS");  // a file of cells (Owner.esm:XXXXXX, one a line) to run, with the corpus folder
     if (full && only) {
         std::ifstream in{std::filesystem::path(only)};
         std::string line;

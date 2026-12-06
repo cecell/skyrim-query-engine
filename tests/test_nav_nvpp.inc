@@ -1508,7 +1508,7 @@ CkMatch CompareWithCk(const std::wstring& data, const std::wstring& ckOutput, co
     const std::set<std::string> only = {assumeKey};
     ro.only = &only;
     ro.removeMarkers = removeMarkers;
-    ro.windowLast = _wgetenv(L"SKQE_NVPP_WINDOW_LAST") != nullptr;  // the experiment: the smallest window after road and length
+    ro.windowLast = GetEnvW(L"SKQE_NVPP_WINDOW_LAST") != nullptr;  // the experiment: the smallest window after road and length
     const nn::RepairResult rr = nn::Repair(&ours, g, ro);
     const auto b = ByEnds(before), k = ByEnds(ck), o = ByEnds(ours);
     r.ran = true;
@@ -1525,7 +1525,7 @@ CkMatch CompareWithCk(const std::wstring& data, const std::wstring& ckOutput, co
         r.ckChanged += ckDiff;
         r.oursChanged += ourDiff;
         if (ckDiff && oi != o.end() && oi->second == ki->second) ++r.exact;
-        if (ckDiff && oi != o.end() && oi->second != ki->second && _wgetenv(L"SKQE_NVPP_VERBOSE")) {
+        if (ckDiff && oi != o.end() && oi->second != ki->second && GetEnvW(L"SKQE_NVPP_VERBOSE")) {
             auto seg = [&](const std::vector<std::string>& x) {
                 size_t p = 0, q = 0;
                 while (p < x.size() && p < steps.size() && x[p] == steps[p]) ++p;

@@ -1,7 +1,7 @@
 #include "edit/journal.h"
 
-#include <windows.h>
-#include <bcrypt.h>
+#include "platform/platform.h"
+#include <chrono>
 
 #include <algorithm>
 #include <atomic>
@@ -48,19 +48,11 @@ std::string Lower(std::string s) {
 }
 
 std::string Utf8Of(const std::wstring& w) {
-    if (w.empty()) return {};
-    int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
-    std::string s(static_cast<size_t>(n), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), s.data(), n, nullptr, nullptr);
-    return s;
+    return skqe::platform::ToUtf8(w);
 }
 
 std::wstring WideOf(const std::string& s) {
-    if (s.empty()) return {};
-    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
-    std::wstring w(static_cast<size_t>(n), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), w.data(), n);
-    return w;
+    return skqe::platform::FromUtf8(s);
 }
 
 std::string AbsolutePath(const std::wstring& p) {
@@ -114,11 +106,15 @@ std::string JsonOf(const Value& v) {
 // ---- ids and time ---------------------------------------------------------------------------------------------------
 
 std::string IsoUtcNow(bool compact) {
-    SYSTEMTIME t;
-    GetSystemTime(&t);
+    const auto now = std::chrono::system_clock::now();
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
+    const time_t secs = static_cast<time_t>(ms / 1000);
+    const int millis = static_cast<int>(ms % 1000);
+    std::tm t{};
+    skqe::platform::UtcTime(secs, &t);
     char b[48];
-    if (compact) snprintf(b, sizeof(b), "%04d%02d%02dT%02d%02d%02d%03dZ", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds);
-    else snprintf(b, sizeof(b), "%04d-%02d-%02dT%02d:%02d:%02d.%03dZ", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds);
+    if (compact) snprintf(b, sizeof(b), "%04d%02d%02dT%02d%02d%02d%03dZ", t.tm_year + 1900, t.tm_mon + 1, t.tm_mday, t.tm_hour, t.tm_min, t.tm_sec, millis);
+    else snprintf(b, sizeof(b), "%04d-%02d-%02dT%02d:%02d:%02d.%03dZ", t.tm_year + 1900, t.tm_mon + 1, t.tm_mday, t.tm_hour, t.tm_min, t.tm_sec, millis);
     return b;
 }
 
@@ -126,7 +122,7 @@ std::string NewId(const char* prefix) {
     static std::atomic<unsigned> counter{0};
     std::random_device rd;
     char b[96];
-    snprintf(b, sizeof(b), "%s%s-%lu-%u-%04x", prefix, IsoUtcNow(true).c_str(), GetCurrentProcessId(), ++counter, rd() & 0xFFFF);
+    snprintf(b, sizeof(b), "%s%s-%u-%u-%04x", prefix, IsoUtcNow(true).c_str(), skqe::platform::ProcessId(), ++counter, rd() & 0xFFFF);
     return b;
 }
 
@@ -143,8 +139,8 @@ std::string JournalNewId() { return NewId("o"); }
 
 JournalSpool::~JournalSpool() {
     Close();
-    if (!file.empty()) DeleteFileW(file.c_str());
-    if (!blob.empty() && !keep) DeleteFileW(blob.c_str());
+    if (!file.empty()) skqe::platform::RemoveFile(std::filesystem::path(file));
+    if (!blob.empty() && !keep) skqe::platform::RemoveFile(std::filesystem::path(blob));
 }
 
 // Past a few MB the lines go to a temp file: a whole-plugin op makes millions of them.
@@ -154,36 +150,25 @@ void JournalSpool::Append(const std::string& line) {
     mem += line;
     if (mem.size() < (4u << 20)) return;
     if (!handle) {
-        wchar_t dir[MAX_PATH + 2], name[MAX_PATH + 2];
-        if (!GetTempPathW(MAX_PATH, dir) || !GetTempFileNameW(dir, L"skj", 0, name)) return;
-        HANDLE h = CreateFileW(name, GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_TEMPORARY, nullptr);
-        if (h == INVALID_HANDLE_VALUE) {
-            DeleteFileW(name);
-            return;  // stays in memory
-        }
+        static std::atomic<unsigned> counter{0};
+        const std::wstring name = skqe::platform::TempDir() + L"skj" + std::to_wstring(skqe::platform::ProcessId()) + L"_" + std::to_wstring(++counter) + L".tmp";
+        FILE* f = skqe::platform::OpenFile(std::filesystem::path(name), "wb");
+        if (!f) return;  // stays in memory
         file = name;
-        handle = h;
+        handle = f;
     }
-    DWORD wrote = 0;
-    size_t at = 0;
-    while (at < mem.size()) {
-        if (!WriteFile(handle, mem.data() + at, static_cast<DWORD>(std::min<size_t>(mem.size() - at, 1u << 24)), &wrote, nullptr) || !wrote) return;  // stays in memory
-        at += wrote;
-    }
+    FILE* f = static_cast<FILE*>(handle);
+    if (fwrite(mem.data(), 1, mem.size(), f) != mem.size()) return;  // stays in memory
     mem.clear();
 }
 
 // The rest of the lines go to the file too (when one was made): it holds them all, and is closed.
 void JournalSpool::Close() {
     if (!handle) return;
-    DWORD wrote = 0;
-    size_t at = 0;
-    while (at < mem.size()) {
-        if (!WriteFile(handle, mem.data() + at, static_cast<DWORD>(std::min<size_t>(mem.size() - at, 1u << 24)), &wrote, nullptr) || !wrote) break;
-        at += wrote;
-    }
+    FILE* f = static_cast<FILE*>(handle);
+    if (!mem.empty()) fwrite(mem.data(), 1, mem.size(), f);
     mem.clear();
-    CloseHandle(handle);
+    fclose(f);
     handle = nullptr;
 }
 
@@ -200,37 +185,25 @@ void JournalGroupAdd(JournalGroup* g, const Value& entry) {
 }
 
 std::string JournalSha256(const uint8_t* p, size_t n) {
-    BCRYPT_ALG_HANDLE alg = nullptr;
-    BCRYPT_HASH_HANDLE h = nullptr;
-    std::string out;
-    if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) == 0 && BCryptCreateHash(alg, &h, nullptr, 0, nullptr, 0, 0) == 0) {
-        bool ok = true;
-        for (size_t at = 0; at < n && ok; at += (1u << 28)) {
-            const ULONG part = static_cast<ULONG>(std::min<size_t>(n - at, 1u << 28));
-            ok = BCryptHashData(h, const_cast<PUCHAR>(p + at), part, 0) == 0;
-        }
-        uint8_t d[32];
-        if (ok && BCryptFinishHash(h, d, 32, 0) == 0) out = HexOf(d, 32);
-    }
-    if (h) BCryptDestroyHash(h);
-    if (alg) BCryptCloseAlgorithmProvider(alg, 0);
-    return out;
+    skqe::platform::Sha256 h;
+    h.Add(p, n);
+    const std::string d = h.Finish();
+    return d.size() == 32 ? HexOf(reinterpret_cast<const uint8_t*>(d.data()), 32) : std::string();
 }
 
 std::wstring JournalFolder() {
     const JournalSettings& s = JournalConfig();
     if (!s.folder.empty()) return s.folder;
-    wchar_t buf[2048];
-    DWORD n = SkqeWEnv(L"SKQE_W_JOURNAL", buf, 2048);
-    if (n && n < 2048) return buf;
-    n = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, 2048);
-    if (n && n < 2048) {
-        // %LOCALAPPDATA%\skqe-w\journal; a journal kept under the old name (skqeedit\journal) is used as it is while there is no new folder:
-        // the user's data is never moved.
-        const std::filesystem::path base(buf);
+    std::wstring env;
+    if (SkqeWEnv("SKQE_W_JOURNAL", &env)) return env;
+    const std::wstring local = skqe::platform::LocalAppDataDir();
+    if (!local.empty()) {
+        // %LOCALAPPDATA%\skqe-w\journal (Linux: $XDG_DATA_HOME or ~/.local/share, then skqe-w/journal); a journal kept under the old name
+        // (skqeedit/journal) is used as it is while there is no new folder: the user's data is never moved.
+        const std::filesystem::path base(local);
         std::error_code ec;
         const std::filesystem::path fresh = base / L"skqe-w" / L"journal", old = base / L"skqeedit" / L"journal";
-        if (!std::filesystem::exists(fresh, ec) && std::filesystem::exists(old, ec)) return old.wstring();
+        if (!skqe::platform::Exists(fresh) && skqe::platform::Exists(old)) return old.wstring();
         return fresh.wstring();
     }
     return {};
@@ -1155,22 +1128,16 @@ bool MakeSnapshot(const Editor& ed, const JournalCapture& cap, const std::string
     const uint64_t n = size;
     for (int i = 0; i < 8; ++i) out.push_back(static_cast<uint8_t>(n >> (8 * i)));
     out.insert(out.end(), z.begin(), z.end());
-    HANDLE h = CreateFileW(file.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) {
+    FILE* h = skqe::platform::OpenFile(file, "wb");
+    if (!h) {
         *why = "cannot write " + Utf8Of(file.wstring());
         return false;
     }
-    size_t at = 0;
-    bool ok = true;
-    while (at < out.size() && ok) {
-        DWORD wrote = 0;
-        ok = WriteFile(h, out.data() + at, static_cast<DWORD>(std::min<size_t>(out.size() - at, 1u << 24)), &wrote, nullptr) && wrote;
-        at += wrote;
-    }
-    ok = ok && FlushFileBuffers(h);
-    CloseHandle(h);
+    bool ok = fwrite(out.data(), 1, out.size(), h) == out.size() && fflush(h) == 0;
+    ok = fclose(h) == 0 && ok;
+    ok = ok && skqe::platform::FlushFile(file);
     if (!ok) {
-        DeleteFileW(file.c_str());
+        skqe::platform::RemoveFile(file);
         *why = "cannot write " + Utf8Of(file.wstring());
         return false;
     }
@@ -1283,17 +1250,9 @@ std::wstring MonthFile(const std::wstring& folder, const std::string& time) {
     return (std::filesystem::path(folder) / WideOf("journal-" + month + ".jsonl")).wstring();
 }
 
-std::string LastError(const char* what) { return std::string(what) + " (error " + std::to_string(GetLastError()) + ")"; }
+std::string LastError(const char* what) { return std::string(what) + " (error " + std::to_string(skqe::platform::LastError()) + ")"; }
 
-bool WriteAll(HANDLE f, const char* p, size_t n) {
-    size_t at = 0;
-    while (at < n) {
-        DWORD wrote = 0;
-        if (!WriteFile(f, p + at, static_cast<DWORD>(std::min<size_t>(n - at, 1u << 24)), &wrote, nullptr) || !wrote) return false;
-        at += wrote;
-    }
-    return true;
-}
+bool WriteAll(FILE* f, const char* p, size_t n) { return fwrite(p, 1, n, f) == n; }
 
 }  // namespace
 
@@ -1309,9 +1268,16 @@ std::string WriteJournalGroups(const std::vector<JournalGroup>& groups) {
     if (InGameFolder(folder)) return notWritten(0, std::string("the journal was not written: ") + kGameFolderRefusal);
     if (!MakeFolder(folder)) return notWritten(0, "the journal was not written: cannot make the folder " + Utf8Of(folder));
     // One lock for the folder: a group is appended whole, never between the lines of another's.
-    HANDLE lock = CreateFileW((std::filesystem::path(folder) / L"journal.lock").c_str(), GENERIC_READ | GENERIC_WRITE,
-                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (lock == INVALID_HANDLE_VALUE) return notWritten(0, "the journal was not written: " + LastError("cannot open its lock file"));
+    skqe::platform::FileLock lock;
+    const std::filesystem::path lockPath = std::filesystem::path(folder) / L"journal.lock";
+    {
+        // (the lock is taken per group below: here only that the lock file can be made at all)
+        if (!lock.Lock(lockPath, false)) {
+            if (!skqe::platform::Exists(lockPath)) return notWritten(0, "the journal was not written: " + LastError("cannot open its lock file"));
+        } else {
+            lock.Unlock();
+        }
+    }
     std::string problem;
     size_t done = 0;
     for (; done < groups.size(); ++done) {
@@ -1329,11 +1295,10 @@ std::string WriteJournalGroups(const std::vector<JournalGroup>& groups) {
         std::string tail;
         WriteJson(endLine, &tail);
         tail.push_back('\n');
-        OVERLAPPED ov{};
         bool locked = false;
         for (int tries = 0; tries < 3000 && !locked; ++tries) {
-            locked = LockFileEx(lock, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &ov) != 0;
-            if (!locked) Sleep(10);
+            locked = lock.Lock(lockPath, false);
+            if (!locked) skqe::platform::SleepMs(10);
         }
         if (!locked) {
             problem = "the journal was not written: the journal is locked by another process";
@@ -1341,21 +1306,20 @@ std::string WriteJournalGroups(const std::vector<JournalGroup>& groups) {
         }
         const Value* t = g.header.Find("time");
         const std::wstring file = MonthFile(folder, t ? t->AsString() : std::string());
-        HANDLE f = CreateFileW(file.c_str(), FILE_APPEND_DATA | GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_ALWAYS,
-                               FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (f == INVALID_HANDLE_VALUE) {
+        FILE* f = skqe::platform::OpenFile(std::filesystem::path(file), "ab+");
+        if (!f) {
             problem = "the journal was not written: " + LastError(("cannot open " + Utf8Of(file)).c_str());
         } else {
             // A file that does not end with a newline (a write that was cut short) gets one first: the torn line stays one bad
             // line and does not take this group's header with it.
-            LARGE_INTEGER size{};
             std::string prefix;
-            if (GetFileSizeEx(f, &size) && size.QuadPart > 0) {
-                LARGE_INTEGER at;
-                at.QuadPart = size.QuadPart - 1;
-                char last = '\n';
-                DWORD got = 0;
-                if (SetFilePointerEx(f, at, nullptr, FILE_BEGIN) && ReadFile(f, &last, 1, &got, nullptr) && got == 1 && last != '\n') prefix = "\n";
+            if (fseek(f, 0, SEEK_END) == 0) {
+                const long size = ftell(f);
+                if (size > 0 && fseek(f, size - 1, SEEK_SET) == 0) {
+                    const int last = fgetc(f);
+                    if (last != EOF && last != '\n') prefix = "\n";
+                }
+                fseek(f, 0, SEEK_END);  // (appends go to the end whatever the position)
             }
             bool ok = true;
             if (body.file.empty()) {
@@ -1365,36 +1329,36 @@ std::string WriteJournalGroups(const std::vector<JournalGroup>& groups) {
             } else {
                 const std::string first = prefix + head;
                 ok = WriteAll(f, first.data(), first.size());
-                HANDLE in = CreateFileW(body.file.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
-                if (in == INVALID_HANDLE_VALUE) {
+                FILE* in = skqe::platform::OpenFile(std::filesystem::path(body.file), "rb");
+                if (!in) {
                     ok = false;
                 } else {
                     std::vector<char> buf(1 << 22);
                     for (;;) {
-                        DWORD got = 0;
-                        if (!ReadFile(in, buf.data(), static_cast<DWORD>(buf.size()), &got, nullptr)) {
-                            ok = false;
+                        const size_t got = fread(buf.data(), 1, buf.size(), in);
+                        if (!got) {
+                            if (ferror(in)) ok = false;
                             break;
                         }
-                        if (!got) break;
                         if (!WriteAll(f, buf.data(), got)) {
                             ok = false;
                             break;
                         }
                     }
-                    CloseHandle(in);
+                    fclose(in);
                 }
                 ok = ok && WriteAll(f, tail.data(), tail.size());
             }
             if (!ok) problem = "the journal was not written completely: " + LastError(("cannot write " + Utf8Of(file)).c_str());
-            else if (!FlushFileBuffers(f)) problem = "the journal was written but not flushed: " + LastError(("cannot flush " + Utf8Of(file)).c_str());
-            CloseHandle(f);
+            else if (fflush(f) != 0) problem = "the journal was written but not flushed: " + LastError(("cannot flush " + Utf8Of(file)).c_str());
+            fclose(f);
+            if (problem.empty() && !skqe::platform::FlushFile(std::filesystem::path(file)))
+                problem = "the journal was written but not flushed: " + LastError(("cannot flush " + Utf8Of(file)).c_str());
         }
-        UnlockFileEx(lock, 0, 1, 0, &ov);
+        lock.Unlock();
         if (!problem.empty()) break;
         body.keep = true;  // written: the snapshot stays
     }
-    CloseHandle(lock);
     return problem.empty() ? std::string() : notWritten(done, problem);
 }
 

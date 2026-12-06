@@ -44,15 +44,9 @@
     // A file name as the file system spells it (the load order may have it in lower case).
     static std::string FinProperName(const std::wstring& dir, const std::string& name) {
         const std::wstring p = dir + L"\\" + WidenUtf8(name);
-        WIN32_FIND_DATAW fd;
-        HANDLE h = FindFirstFileW(p.c_str(), &fd);
-        if (h == INVALID_HANDLE_VALUE) return name;
-        FindClose(h);
-        const std::wstring w = fd.cFileName;
-        int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, nullptr, 0, nullptr, nullptr);
-        std::string s(static_cast<size_t>(std::max(n - 1, 0)), '\0');
-        WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, s.data(), n, nullptr, nullptr);
-        return s;
+        const std::wstring w = skqe::platform::NameOnDisk(std::filesystem::path(p));
+        if (w.empty()) return name;
+        return skqe::platform::ToUtf8(w);
     }
 
     // A plugin's name as it is written into a master list or a report: as the load order's own files spell it (Skyrim.ccc beside the Data folder's parent,
@@ -65,7 +59,7 @@
         if (finSpellingRead_) return;
         finSpellingRead_ = true;
         auto readFile = [&](const std::wstring& path) {
-            std::ifstream in(path.c_str(), std::ios::binary);
+            std::ifstream in(skqe::platform::FsPath(path), std::ios::binary);
             std::string line;
             while (in && std::getline(in, line)) {
                 while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t')) line.pop_back();
@@ -93,7 +87,7 @@
     // The names plugins.txt lists after this plugin's own line (starred or not), lower case; empty when it does not list it.
     std::set<std::string> FinListedAfterDoc() const {
         std::set<std::string> after;
-        std::ifstream in(e.loadOrderPath_.c_str(), std::ios::binary);
+        std::ifstream in(skqe::platform::FsPath(e.loadOrderPath_), std::ios::binary);
         if (!in) return after;
         std::string line;
         bool seen = false;
@@ -144,7 +138,7 @@
         static const char* const kBase[] = {"Skyrim.esm", "Update.esm", "Dawnguard.esm", "HearthFires.esm", "Dragonborn.esm"};
         for (const char* b : kBase) {
             if (LowerKey(b) == LowerKey(doc.name())) break;  // a base master is read after the ones before it only
-            if (GetFileAttributesW((e.dataDir_ + L"\\" + WidenUtf8(b)).c_str()) != INVALID_FILE_ATTRIBUTES) add(b);
+            if (skqe::platform::Exists(std::filesystem::path((e.dataDir_ + L"\\" + WidenUtf8(b))))) add(b);
         }
         std::vector<std::string> masters;
         {

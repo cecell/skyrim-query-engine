@@ -11,7 +11,7 @@ int CmdStringsDecompile(const std::vector<std::wstring>& args) {
         else if (args[i] == L"--language" && i + 1 < args.size()) language = Narrow(args[++i]);
         else if (args[i] == L"--overwrite") overwrite = true;
         else if (args[i].rfind(L"--", 0) == 0) {
-            fprintf(stderr, "strings decompile: unknown option %ls\n", args[i].c_str());
+            fprintf(stderr, "strings decompile: unknown option %ls\n", PW(args[i]));
             return 2;
         } else if (input.empty()) input = args[i];
         else {
@@ -27,14 +27,14 @@ int CmdStringsDecompile(const std::vector<std::wstring>& args) {
     skqe::edit::StringsDecompiled d;
     std::string err;
     if (!skqe::edit::DecompileStrings(input, language, &d, &err)) {
-        fprintf(stderr, "strings decompile %ls: %s\n", input.c_str(), err.c_str());
+        fprintf(stderr, "strings decompile %ls: %s\n", PW(input), PW(err));
         return 1;
     }
     if (!skqe::edit::WriteWholeFile(out, d.json, overwrite, input, &err)) {
         fprintf(stderr, "strings decompile: %s\n", err.c_str());
         return 2;
     }
-    printf("written to %ls\n", out.c_str());
+    printf("written to %ls\n", PW(out));
     return 0;
 }
 
@@ -48,7 +48,7 @@ int CmdStringsCompile(const std::vector<std::wstring>& args) {
         else if (args[i] == L"--name" && i + 1 < args.size()) name = Narrow(args[++i]);
         else if (args[i] == L"--overwrite") overwrite = true;
         else if (args[i].rfind(L"--", 0) == 0) {
-            fprintf(stderr, "strings compile: unknown option %ls\n", args[i].c_str());
+            fprintf(stderr, "strings compile: unknown option %ls\n", PW(args[i]));
             return 2;
         } else if (input.empty()) input = args[i];
         else {
@@ -64,7 +64,7 @@ int CmdStringsCompile(const std::vector<std::wstring>& args) {
     {
         std::ifstream f{skqe::edit::LongPathOf(fs::path(input)), std::ios::binary};
         if (!f) {
-            fprintf(stderr, "strings compile: cannot read %ls\n", input.c_str());
+            fprintf(stderr, "strings compile: cannot read %ls\n", PW(input));
             return 2;
         }
         text.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
@@ -72,7 +72,7 @@ int CmdStringsCompile(const std::vector<std::wstring>& args) {
     std::vector<std::pair<std::string, std::vector<uint8_t>>> files;
     std::string err;
     if (!skqe::edit::CompileStrings(text, name, &files, &err)) {
-        fprintf(stderr, "strings compile %ls: %s\n", input.c_str(), err.c_str());
+        fprintf(stderr, "strings compile %ls: %s\n", PW(input), PW(err));
         return 2;
     }
     std::vector<std::wstring> written;
@@ -80,7 +80,7 @@ int CmdStringsCompile(const std::vector<std::wstring>& args) {
         fprintf(stderr, "strings compile: %s\n", err.c_str());
         return 2;
     }
-    for (const std::wstring& w : written) printf("written %ls\n", w.c_str());
+    for (const std::wstring& w : written) printf("written %ls\n", PW(w));
     return 0;
 }
 

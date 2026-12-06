@@ -384,7 +384,7 @@ struct MeshRef {
 };
 
 std::wstring EnvW(const wchar_t* name) {
-    const wchar_t* v = _wgetenv(name);
+    const wchar_t* v = GetEnvW(name);
     return v ? std::wstring(v) : std::wstring();
 }
 
@@ -1020,7 +1020,7 @@ void RunNifVanillaTests() {
         auto a = std::make_unique<MeshArchive>();
         std::string err;
         if (a->Open(data + L"\\" + name, &err)) run.archives.push_back(std::move(a));
-        else printf("  (%ls: %s)\n", name, err.c_str());
+        else printf("  (%ls: %s)\n", name, PW(err));
     }
     if (run.archives.empty()) {
         printf("  (vanilla NIF tests skipped: no Skyrim - Meshes archive in the Data folder)\n");
@@ -1045,28 +1045,13 @@ void RunNifVanillaTests() {
 
 // Runs skqe-w.exe: stdout returned, stderr in *err, the exit code in *rc (-1 when it could not be run).
 std::string RunSkqeeditRc(const std::wstring& args, int* rc, std::string* err) {
-    wchar_t exe[MAX_PATH];
-    GetModuleFileNameW(nullptr, exe, MAX_PATH);
-    std::filesystem::path p = std::filesystem::path(exe).parent_path() / L"skqe-w.exe";
+    const std::wstring exe = skqe::platform::ExePath();
+    std::filesystem::path p = std::filesystem::path(exe).parent_path() / kSkqeWExe;
     *rc = -1;
     if (err) err->clear();
     if (!std::filesystem::exists(p)) return {};
-    static std::atomic<int> counter{0};
-    std::filesystem::path errFile = TestTemp() / (L"nif_stderr_" + std::to_wstring(counter++) + L".txt");
-    std::wstring cmd = L"\"\"" + p.wstring() + L"\" " + args + L" 2>\"" + errFile.wstring() + L"\"\"";
-    FILE* f = _wpopen(cmd.c_str(), L"rb");
-    if (!f) return {};
     std::string out;
-    char buf[4096];
-    size_t n;
-    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) out.append(buf, n);
-    *rc = _pclose(f);
-    if (err) {
-        std::ifstream e(errFile, std::ios::binary);
-        err->assign(std::istreambuf_iterator<char>(e), std::istreambuf_iterator<char>());
-    }
-    std::error_code ec;
-    std::filesystem::remove(errFile, ec);
+    *rc = RunCaptured(L"\"" + p.wstring() + L"\" " + args, &out, err);
     return out;
 }
 
@@ -1082,9 +1067,8 @@ bool NifRequired() {
 
 // The exe's own folder holds skqe-w.exe (the same project builds both): a missing one is a failure.
 std::filesystem::path SkqeeditExe() {
-    wchar_t exe[MAX_PATH];
-    GetModuleFileNameW(nullptr, exe, MAX_PATH);
-    return std::filesystem::path(exe).parent_path() / L"skqe-w.exe";
+    const std::wstring exe = skqe::platform::ExePath();
+    return std::filesystem::path(exe).parent_path() / kSkqeWExe;
 }
 
 // The DLLs a PE file imports (names as stored, lower case). *ok is false when the file is not readable PE32+.
@@ -1133,10 +1117,9 @@ std::vector<std::string> PeImports(const std::filesystem::path& file, bool* ok) 
 // The project links the static CRT: no CRT DLL may be imported by the exes, with or without the Rust library (a library
 // built for the dynamic CRT would pull one in).
 void TestNoCrtDll() {
-    wchar_t self[MAX_PATH];
-    GetModuleFileNameW(nullptr, self, MAX_PATH);
+    const std::wstring self = skqe::platform::ExePath();
     // skqe-w.exe, this test exe and skqe.exe (all three link the static CRT and the allocator)
-    for (const std::filesystem::path& exe : {SkqeeditExe(), std::filesystem::path(self), SkqeeditExe().parent_path() / L"skqe.exe"}) {
+    for (const std::filesystem::path& exe : {SkqeeditExe(), std::filesystem::path(self), SkqeeditExe().parent_path() / kSkqeExe}) {
         bool ok = false;
         CHECK(std::filesystem::exists(exe));
         std::vector<std::string> dlls = PeImports(exe, &ok);
@@ -1146,7 +1129,7 @@ void TestNoCrtDll() {
             if (n.find("kernel32") == 0) kernel = true;
             const bool crt = n.rfind("vcruntime", 0) == 0 || n.rfind("ucrtbase", 0) == 0 || n.rfind("api-ms-win-crt-", 0) == 0 ||
                              n.rfind("msvcp", 0) == 0 || n.rfind("msvcr", 0) == 0 || n.rfind("concrt", 0) == 0;
-            if (crt) printf("  %ls imports a CRT DLL: %s\n", exe.filename().c_str(), n.c_str());
+            if (crt) printf("  %ls imports a CRT DLL: %s\n", PW(exe.filename()), PW(n));
             CHECK(!crt);
         }
         CHECK(kernel);  // the reader found the real table
@@ -1193,12 +1176,16 @@ bool Contains(const std::string& s, const char* what) { return s.find(what) != s
 
 // Changes the current folder for its lifetime.
 struct CwdGuard {
-    wchar_t old[MAX_PATH] = {};
+    std::filesystem::path old;
     explicit CwdGuard(const std::filesystem::path& to) {
-        GetCurrentDirectoryW(MAX_PATH, old);
-        SetCurrentDirectoryW(to.c_str());
+        std::error_code ec;
+        old = std::filesystem::current_path(ec);
+        std::filesystem::current_path(to, ec);
     }
-    ~CwdGuard() { SetCurrentDirectoryW(old); }
+    ~CwdGuard() {
+        std::error_code ec;
+        std::filesystem::current_path(old, ec);
+    }
     CwdGuard(const CwdGuard&) = delete;
     CwdGuard& operator=(const CwdGuard&) = delete;
 };

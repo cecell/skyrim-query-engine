@@ -5,17 +5,16 @@
 namespace rename_tests {
 
 std::wstring EnvOf(const wchar_t* name) {
-    wchar_t buf[2048];
-    const DWORD n = GetEnvironmentVariableW(name, buf, 2048);
-    return n && n < 2048 ? std::wstring(buf) : std::wstring();
+    const wchar_t* v = GetEnvW(name);
+    return v ? std::wstring(v) : std::wstring();
 }
 
 // Sets (or, with an empty value, removes) an environment variable and puts the old value back when it goes out of scope.
 struct EnvGuard {
     std::wstring name, old;
     bool had;
-    EnvGuard(const wchar_t* n, const wchar_t* v) : name(n), old(EnvOf(n)), had(!old.empty()) { SetEnvironmentVariableW(n, v && *v ? v : nullptr); }
-    ~EnvGuard() { SetEnvironmentVariableW(name.c_str(), had ? old.c_str() : nullptr); }
+    EnvGuard(const wchar_t* n, const wchar_t* v) : name(n), old(EnvOf(n)), had(!old.empty()) { PutEnvW(n, v && *v ? v : nullptr); }
+    ~EnvGuard() { PutEnvW(name.c_str(), had ? old.c_str() : nullptr); }
 };
 
 void TestEnvAlias() {
@@ -23,23 +22,23 @@ void TestEnvAlias() {
     const std::wstring savedFolder = cfg.folder;
     cfg.folder.clear();
     {   // the old name still works
-        EnvGuard a(L"SKQE_W_JOURNAL", L""), b(L"SKQEEDIT_JOURNAL", L"C:\old_journal");
-        CHECK(JournalFolder() == L"C:\old_journal");
+        EnvGuard a(L"SKQE_W_JOURNAL", L""), b(L"SKQEEDIT_JOURNAL", L"/old_journal");
+        CHECK(JournalFolder() == L"/old_journal");
     }
     {   // the new name works
-        EnvGuard a(L"SKQE_W_JOURNAL", L"C:\new_journal"), b(L"SKQEEDIT_JOURNAL", L"");
-        CHECK(JournalFolder() == L"C:\new_journal");
+        EnvGuard a(L"SKQE_W_JOURNAL", L"/new_journal"), b(L"SKQEEDIT_JOURNAL", L"");
+        CHECK(JournalFolder() == L"/new_journal");
     }
     {   // both set: the new name wins
-        EnvGuard a(L"SKQE_W_JOURNAL", L"C:\new_journal"), b(L"SKQEEDIT_JOURNAL", L"C:\old_journal");
-        CHECK(JournalFolder() == L"C:\new_journal");
+        EnvGuard a(L"SKQE_W_JOURNAL", L"/new_journal"), b(L"SKQEEDIT_JOURNAL", L"/old_journal");
+        CHECK(JournalFolder() == L"/new_journal");
     }
     {   // the helper itself, for another variable
         EnvGuard a(L"SKQE_W_JOURNAL_RECORDS", L""), b(L"SKQEEDIT_JOURNAL_RECORDS", L"7");
-        wchar_t buf[32];
-        CHECK(SkqeWEnv(L"SKQE_W_JOURNAL_RECORDS", buf, 32) == 1 && buf[0] == L'7');
+        std::wstring v;
+        CHECK(skqe::edit::SkqeWEnv("SKQE_W_JOURNAL_RECORDS", &v) && v == L"7");
         EnvGuard c(L"SKQE_W_JOURNAL_RECORDS", L"9");
-        CHECK(SkqeWEnv(L"SKQE_W_JOURNAL_RECORDS", buf, 32) == 1 && buf[0] == L'9');
+        CHECK(skqe::edit::SkqeWEnv("SKQE_W_JOURNAL_RECORDS", &v) && v == L"9");
     }
     cfg.folder = savedFolder;
 }
@@ -53,7 +52,8 @@ void TestJournalFolderFallback() {
     std::error_code ec;
     fs::remove_all(root, ec);
     fs::create_directories(root);
-    EnvGuard a(L"SKQE_W_JOURNAL", L""), b(L"SKQEEDIT_JOURNAL", L""), c(L"LOCALAPPDATA", root.wstring().c_str());
+    // (LOCALAPPDATA on Windows, XDG_DATA_HOME on Linux: where the per-user data lives)
+    EnvGuard a(L"SKQE_W_JOURNAL", L""), b(L"SKQEEDIT_JOURNAL", L""), c(L"LOCALAPPDATA", root.wstring().c_str()), d(L"XDG_DATA_HOME", root.wstring().c_str());
     // neither folder: the new name
     CHECK(fs::path(JournalFolder()) == root / L"skqe-w" / L"journal");
     // only the old folder: it is used as it is (nothing is moved)
@@ -97,7 +97,7 @@ void TestOldJournalReads() {
 void TestProgramName() {
     const std::string ver = RunSkqeedit(L"--version");
     if (ver.empty()) {
-        printf("FAILED: skqe-w.exe not found next to the tests\n");
+        printf("FAILED: skqe-w not found next to the tests\n");
         ++g_failed;
         return;
     }

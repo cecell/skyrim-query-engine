@@ -138,6 +138,17 @@ std::wstring ShownPath(const std::wstring& p) {
     return p;
 }
 
+std::wstring FinalPath(const std::wstring& p) {
+    HANDLE h = CreateFileW(p.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                           FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return p;
+    wchar_t buf[4096];
+    const DWORD n = GetFinalPathNameByHandleW(h, buf, 4096, FILE_NAME_NORMALIZED);
+    CloseHandle(h);
+    if (n == 0 || n >= 4096) return p;
+    return std::wstring(buf, n);
+}
+
 std::wstring ExePath() {
     std::wstring buf(MAX_PATH, L'\0');
     for (;;) {
@@ -303,6 +314,226 @@ bool NotInUse(const std::filesystem::path& p) {
     if (h == INVALID_HANDLE_VALUE) return false;
     CloseHandle(h);
     return true;
+}
+
+bool SetReadOnly(const std::filesystem::path& p, bool readOnly) {
+    return SetFileAttributesW(p.c_str(), readOnly ? FILE_ATTRIBUTE_READONLY : FILE_ATTRIBUTE_NORMAL) != 0;
+}
+
+bool IdentityOf(const std::filesystem::path& p, FileIdentity* out) {
+    HANDLE h = CreateFileW(p.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                           FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    BY_HANDLE_FILE_INFORMATION i{};
+    const bool ok = GetFileInformationByHandle(h, &i) != 0;
+    CloseHandle(h);
+    if (ok && out) {
+        out->volume = i.dwVolumeSerialNumber;
+        out->index = static_cast<uint64_t>(i.nFileIndexHigh) << 32 | i.nFileIndexLow;
+        out->isDir = (i.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+    }
+    return ok;
+}
+
+uint32_t LastError() { return GetLastError(); }
+bool ErrorIsNotFound(uint32_t err) { return err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND; }
+
+bool MoveFileRetrying(const std::filesystem::path& from, const std::filesystem::path& to, bool replace, uint32_t* err) {
+    const DWORD flags = MOVEFILE_WRITE_THROUGH | (replace ? MOVEFILE_REPLACE_EXISTING : 0);
+    for (int i = 0;; ++i) {
+        if (MoveFileExW(from.c_str(), to.c_str(), flags)) return true;
+        const DWORD e = GetLastError();
+        const bool transient = e == ERROR_SHARING_VIOLATION || e == ERROR_LOCK_VIOLATION || e == ERROR_ACCESS_DENIED;
+        if (i >= 200 || !transient) {
+            if (err) *err = e;
+            SetLastError(e);
+            return false;
+        }
+        Sleep(50);
+    }
+}
+
+uint32_t ProbeWritable(const std::filesystem::path& p) {
+    HANDLE h = INVALID_HANDLE_VALUE;
+    for (int i = 0; i <= 200; ++i) {
+        h = CreateFileW(p.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                        FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h != INVALID_HANDLE_VALUE || GetLastError() != ERROR_SHARING_VIOLATION) break;
+        Sleep(50);
+    }
+    if (h == INVALID_HANDLE_VALUE) return GetLastError();
+    CloseHandle(h);
+    return 0;
+}
+
+bool FlushFile(const std::filesystem::path& p) {
+    HANDLE h = CreateFileW(p.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    FlushFileBuffers(h);
+    CloseHandle(h);
+    return true;
+}
+
+bool CodePageToUtf8(uint32_t codePage, const uint8_t* bytes, size_t n, std::string* out) {
+    const char* s = reinterpret_cast<const char*>(bytes);
+    const int wn = MultiByteToWideChar(codePage, MB_ERR_INVALID_CHARS, s, static_cast<int>(n), nullptr, 0);
+    if (wn <= 0) return false;
+    std::wstring w(static_cast<size_t>(wn), L'\0');
+    MultiByteToWideChar(codePage, MB_ERR_INVALID_CHARS, s, static_cast<int>(n), w.data(), wn);
+    const int un = WideCharToMultiByte(CP_UTF8, 0, w.data(), wn, nullptr, 0, nullptr, nullptr);
+    out->assign(static_cast<size_t>(std::max(un, 0)), '\0');
+    if (un > 0) WideCharToMultiByte(CP_UTF8, 0, w.data(), wn, out->data(), un, nullptr, nullptr);
+    return true;
+}
+
+std::string ErrorText(uint32_t err) {
+    wchar_t buf[512];
+    const DWORD n = FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, nullptr, err, 0, buf, static_cast<DWORD>(std::size(buf)), nullptr);
+    std::wstring w(buf, n);
+    while (!w.empty() && (w.back() == L'\r' || w.back() == L'\n' || w.back() == L' ' || w.back() == L'.')) w.pop_back();
+    return ToUtf8(w);
+}
+
+bool ErrorIsCrossDevice(uint32_t err) { return err == ERROR_NOT_SAME_DEVICE; }
+
+bool CanReplaceFile(const std::filesystem::path& p) {
+    HANDLE h = CreateFileW(p.c_str(), DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    CloseHandle(h);
+    return true;
+}
+
+namespace {
+
+// One argument of a command line for CreateProcessW, quoted so that CommandLineToArgvW reads it back.
+std::wstring QuoteWinArg(const std::wstring& a) {
+    if (!a.empty() && a.find_first_of(L" \t\n\v\"") == std::wstring::npos) return a;
+    std::wstring r = L"\"";
+    size_t bs = 0;
+    for (wchar_t c : a) {
+        if (c == L'\\') {
+            ++bs;
+        } else if (c == L'"') {
+            r.append(bs * 2 + 1, L'\\');
+            r += c;
+            bs = 0;
+        } else {
+            r.append(bs, L'\\');
+            bs = 0;
+            r += c;
+        }
+    }
+    r.append(bs * 2, L'\\');
+    return r + L"\"";
+}
+
+}  // namespace
+
+bool RunWithTimeout(const std::vector<std::wstring>& args, const std::wstring& outFile, uint32_t timeoutMs, int* code, bool* timedOut,
+                    std::string* error) {
+    if (timedOut) *timedOut = false;
+    if (args.empty()) {
+        if (error) *error = "no program to run";
+        return false;
+    }
+    const std::wstring& exe = args[0];
+    SECURITY_ATTRIBUTES sa{sizeof sa, nullptr, TRUE};
+    HANDLE h = CreateFileW(outFile.c_str(), GENERIC_WRITE, FILE_SHARE_READ, &sa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        if (error) *error = "cannot create " + ToUtf8(outFile);
+        return false;
+    }
+    std::wstring cmd;
+    for (size_t i = 0; i < args.size(); ++i) cmd += (i ? L" " : L"") + QuoteWinArg(args[i]);
+    STARTUPINFOW si{};
+    si.cb = sizeof si;
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdOutput = h;
+    si.hStdError = h;
+    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    PROCESS_INFORMATION pi{};
+    std::vector<wchar_t> buf(cmd.begin(), cmd.end());
+    buf.push_back(0);
+    // A job object of our own, set to kill what is in it when closed: the program and whatever it starts end with this call, and
+    // nothing else is touched. Started suspended so it is in the job before it runs.
+    HANDLE job = CreateJobObjectW(nullptr, nullptr);
+    if (job) {
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION li{};
+        li.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, &li, sizeof li)) {
+            CloseHandle(job);
+            job = nullptr;
+        }
+    }
+    BOOL ok = CreateProcessW(exe.c_str(), buf.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW | CREATE_SUSPENDED, nullptr, nullptr, &si, &pi);
+    if (!ok) {
+        const DWORD le = GetLastError();
+        CloseHandle(h);
+        if (job) CloseHandle(job);
+        if (error) *error = "cannot start " + ToUtf8(exe) + " (error " + std::to_string(le) + ")";
+        return false;
+    }
+    if (job && !AssignProcessToJobObject(job, pi.hProcess)) {
+        CloseHandle(job);
+        job = nullptr;
+    }
+    ResumeThread(pi.hThread);
+    auto stop = [&] {
+        if (job) TerminateJobObject(job, 1);
+        else TerminateProcess(pi.hProcess, 1);  // the process this call started, by its handle
+        WaitForSingleObject(pi.hProcess, 10000);
+    };
+    const DWORD waited = WaitForSingleObject(pi.hProcess, timeoutMs);
+    if (waited == WAIT_FAILED) {
+        const DWORD le = GetLastError();
+        stop();
+        CloseHandle(pi.hProcess);
+        CloseHandle(pi.hThread);
+        CloseHandle(h);
+        if (job) CloseHandle(job);
+        if (error) *error = "waiting for " + ToUtf8(exe) + " failed (error " + std::to_string(le) + "); it was stopped";
+        return false;
+    }
+    if (waited == WAIT_TIMEOUT) {
+        stop();
+        if (timedOut) *timedOut = true;
+    }
+    DWORD ec = 0;
+    GetExitCodeProcess(pi.hProcess, &ec);
+    CloseHandle(pi.hProcess);
+    CloseHandle(pi.hThread);
+    CloseHandle(h);
+    if (job) CloseHandle(job);  // kill-on-close: nothing the program left running outlives this call
+    *code = static_cast<int>(ec);
+    return true;
+}
+
+std::wstring FindOnPath(const std::wstring& name) {
+    wchar_t buf[MAX_PATH * 2];
+    const DWORD n = SearchPathW(nullptr, name.c_str(), L".exe", static_cast<DWORD>(std::size(buf)), buf, nullptr);
+    return n > 0 && n < std::size(buf) ? std::wstring(buf, n) : std::wstring();
+}
+
+std::filesystem::path LongFsPath(const std::filesystem::path& p) {
+    std::error_code ec;
+    std::filesystem::path a = std::filesystem::absolute(p, ec);
+    if (ec) return p;
+    a = a.lexically_normal();
+    a.make_preferred();
+    const std::wstring w = a.wstring();
+    if (w.rfind(L"\\\\?\\", 0) == 0) return a;
+    if (w.rfind(L"\\\\", 0) == 0) return std::filesystem::path(L"\\\\?\\UNC\\" + w.substr(2));
+    return std::filesystem::path(L"\\\\?\\" + w);
+}
+
+std::wstring FromAnsi(std::string_view s) {
+    if (s.empty()) return {};
+    const int n = MultiByteToWideChar(CP_ACP, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    if (n <= 0) return {};
+    std::wstring w(static_cast<size_t>(n), L'\0');
+    MultiByteToWideChar(CP_ACP, 0, s.data(), static_cast<int>(s.size()), w.data(), n);
+    return w;
 }
 
 bool MakeDir(const std::filesystem::path& p) { return CreateDirectoryW(p.c_str(), nullptr) != 0; }
@@ -733,6 +964,35 @@ int RunCommandLine(const std::wstring& commandLine, const std::filesystem::path&
     return code;
 }
 
+int RunCommandLineIO(const std::wstring& commandLine, const std::filesystem::path& stdinFile, const std::filesystem::path& stdoutFile,
+                     const std::filesystem::path& stderrFile, unsigned timeoutMs) {
+    SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
+    HANDLE in = CreateFileW(stdinFile.empty() ? L"NUL" : stdinFile.c_str(), GENERIC_READ, FILE_SHARE_READ, &sa, OPEN_EXISTING, 0, nullptr);
+    HANDLE out = CreateFileW(stdoutFile.c_str(), GENERIC_WRITE, FILE_SHARE_READ, &sa, CREATE_ALWAYS, 0, nullptr);
+    HANDLE err = stderrFile.empty() ? out : CreateFileW(stderrFile.c_str(), GENERIC_WRITE, FILE_SHARE_READ, &sa, CREATE_ALWAYS, 0, nullptr);
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = in;
+    si.hStdOutput = out;
+    si.hStdError = err;
+    PROCESS_INFORMATION pi{};
+    std::wstring cmd = commandLine;
+    int code = -1;
+    if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+        WaitForSingleObject(pi.hProcess, timeoutMs);
+        DWORD c = 9999;
+        GetExitCodeProcess(pi.hProcess, &c);
+        code = static_cast<int>(c);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+    }
+    if (in != INVALID_HANDLE_VALUE) CloseHandle(in);
+    if (out != INVALID_HANDLE_VALUE) CloseHandle(out);
+    if (err != out && err != INVALID_HANDLE_VALUE) CloseHandle(err);
+    return code;
+}
+
 int RunProcess(const std::vector<std::wstring>& args) {
     STARTUPINFOW si{sizeof(si)};
     PROCESS_INFORMATION pi{};
@@ -744,6 +1004,52 @@ int RunProcess(const std::vector<std::wstring>& args) {
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
     return static_cast<int>(code);
+}
+
+int RunCaptureArgs(const std::vector<std::wstring>& args, std::string* output) {
+    output->clear();
+    if (args.empty()) return -1;
+    SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
+    HANDLE rd = nullptr, wr = nullptr;
+    if (!CreatePipe(&rd, &wr, &sa, 0)) return -1;
+    SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    si.hStdOutput = wr;
+    si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+    PROCESS_INFORMATION pi{};
+    std::wstring cmd = CommandLine(args);
+    fflush(stdout);
+    if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &si, &pi)) {
+        CloseHandle(rd);
+        CloseHandle(wr);
+        return -1;
+    }
+    CloseHandle(wr);
+    char buf[65536];
+    DWORD n = 0;
+    while (ReadFile(rd, buf, sizeof buf, &n, nullptr) && n > 0) output->append(buf, n);
+    CloseHandle(rd);
+    WaitForSingleObject(pi.hProcess, INFINITE);
+    DWORD code = 1;
+    GetExitCodeProcess(pi.hProcess, &code);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return static_cast<int>(code);
+}
+
+bool StdinIsPerson() {
+    HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
+    DWORD mode = 0;
+    if (GetConsoleMode(in, &mode)) return true;
+    if (GetFileType(in) != FILE_TYPE_PIPE) return false;
+    alignas(FILE_NAME_INFO) char buf[sizeof(FILE_NAME_INFO) + 1024 * sizeof(wchar_t)] = {};
+    if (!GetFileInformationByHandleEx(in, FileNameInfo, buf, sizeof(buf) - sizeof(wchar_t))) return false;
+    const auto* info = reinterpret_cast<const FILE_NAME_INFO*>(buf);
+    const std::wstring name(info->FileName, info->FileNameLength / sizeof(wchar_t));
+    return name.find(L"msys-") != std::wstring::npos && name.find(L"-pty") != std::wstring::npos;
 }
 
 int RunCapture(const std::wstring& commandLine, std::string* output) {

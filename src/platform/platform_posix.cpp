@@ -23,6 +23,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <iconv.h>
 #include <cstring>
 #include <cwctype>
 #include <map>
@@ -338,6 +339,12 @@ std::wstring FullDir(const std::wstring& d) {
 std::wstring ExtendedPath(const std::wstring& p) { return p; }
 std::wstring ShownPath(const std::wstring& p) { return p; }
 
+std::wstring FinalPath(const std::wstring& p) {
+    char buf[PATH_MAX + 1];
+    if (!realpath(Native(std::filesystem::path(p)).c_str(), buf)) return p;
+    return FromUtf8(buf);
+}
+
 std::wstring ExePath() {
     char buf[PATH_MAX + 1];
     const ssize_t n = readlink("/proc/self/exe", buf, PATH_MAX);
@@ -486,6 +493,179 @@ bool NotInUse(const fs::path& p) {
     close(fd);
     return true;
 }
+
+bool SetReadOnly(const fs::path& p, bool readOnly) {
+    const std::string n = Native(p);
+    struct stat st {};
+    if (stat(n.c_str(), &st) != 0) return false;
+    const mode_t m = readOnly ? (st.st_mode & ~(S_IWUSR | S_IWGRP | S_IWOTH)) : (st.st_mode | S_IWUSR);
+    return chmod(n.c_str(), m) == 0;
+}
+
+bool IdentityOf(const fs::path& p, FileIdentity* out) {
+    struct stat st {};
+    if (stat(Native(p).c_str(), &st) != 0) return false;
+    if (out) {
+        out->volume = static_cast<uint64_t>(st.st_dev);
+        out->index = static_cast<uint64_t>(st.st_ino);
+        out->isDir = S_ISDIR(st.st_mode);
+    }
+    return true;
+}
+
+uint32_t LastError() { return static_cast<uint32_t>(errno); }
+bool ErrorIsNotFound(uint32_t err) { return err == ENOENT || err == ENOTDIR; }
+
+bool MoveFileRetrying(const fs::path& from, const fs::path& to, bool replace, uint32_t* err) {
+    const std::string t = Native(to);
+    if (!replace) {
+        struct stat st {};
+        if (lstat(t.c_str(), &st) == 0) {
+            errno = EEXIST;
+            if (err) *err = EEXIST;
+            return false;
+        }
+    }
+    if (rename(Native(from).c_str(), t.c_str()) == 0) return true;
+    if (err) *err = static_cast<uint32_t>(errno);
+    return false;
+}
+
+uint32_t ProbeWritable(const fs::path& p) {
+    const int fd = open(Native(p).c_str(), O_WRONLY | O_CLOEXEC);
+    if (fd < 0) return static_cast<uint32_t>(errno);
+    close(fd);
+    return 0;
+}
+
+bool FlushFile(const fs::path& p) {
+    const int fd = open(Native(p).c_str(), O_WRONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    fsync(fd);
+    close(fd);
+    return true;
+}
+
+bool CodePageToUtf8(uint32_t codePage, const uint8_t* bytes, size_t n, std::string* out) {
+    if (n == 0) {
+        out->clear();
+        return false;  // (MultiByteToWideChar of nothing fails the same way)
+    }
+    const iconv_t cd = iconv_open("UTF-8", ("CP" + std::to_string(codePage)).c_str());
+    if (cd == reinterpret_cast<iconv_t>(-1)) return false;
+    std::string res(n * 4 + 8, '\0');
+    char* in = const_cast<char*>(reinterpret_cast<const char*>(bytes));
+    size_t inLeft = n;
+    char* o = res.data();
+    size_t outLeft = res.size();
+    const size_t r = iconv(cd, &in, &inLeft, &o, &outLeft);
+    iconv_close(cd);
+    if (r == static_cast<size_t>(-1) || inLeft != 0) return false;
+    res.resize(res.size() - outLeft);
+    *out = std::move(res);
+    return true;
+}
+
+namespace {
+std::vector<std::string> Utf8Args(const std::vector<std::wstring>& args);
+std::vector<char*> Argv(std::vector<std::string>& a);
+}  // namespace
+
+std::string ErrorText(uint32_t err) { return strerror(static_cast<int>(err)); }
+
+bool ErrorIsCrossDevice(uint32_t err) { return err == EXDEV; }
+
+bool CanReplaceFile(const fs::path& p) {
+    const std::string n = Native(p);
+    struct stat st {};
+    if (lstat(n.c_str(), &st) != 0) return false;
+    std::string dir = n;
+    const size_t slash = dir.find_last_of('/');
+    dir = slash == std::string::npos ? "." : slash == 0 ? "/" : dir.substr(0, slash);
+    return access(dir.c_str(), W_OK | X_OK) == 0;
+}
+
+bool RunWithTimeout(const std::vector<std::wstring>& args, const std::wstring& outFile, uint32_t timeoutMs, int* code, bool* timedOut,
+                    std::string* error) {
+    if (timedOut) *timedOut = false;
+    if (args.empty()) {
+        if (error) *error = "no program to run";
+        return false;
+    }
+    const std::string out = Native(fs::path(outFile));
+    std::vector<std::string> a = Utf8Args(args);
+    a[0] = Native(fs::path(args[0]));
+    std::vector<char*> argv = Argv(a);
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_addopen(&fa, 1, out.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    posix_spawn_file_actions_adddup2(&fa, 1, 2);
+    posix_spawnattr_t attr;
+    posix_spawnattr_init(&attr);
+    posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSID);  // a session (and process group) of its own: killed as a whole
+    pid_t pid = 0;
+    const int rc = posix_spawn(&pid, a[0].c_str(), &fa, &attr, argv.data(), environ);
+    posix_spawn_file_actions_destroy(&fa);
+    posix_spawnattr_destroy(&attr);
+    if (rc != 0) {
+        if (error) *error = "cannot start " + ToUtf8(args[0]) + " (error " + std::to_string(rc) + ")";
+        return false;
+    }
+    auto stop = [&] {
+        kill(-pid, SIGKILL);
+        kill(pid, SIGKILL);
+        int st = 0;
+        waitpid(pid, &st, 0);
+    };
+    const uint64_t end = TickMs() + timeoutMs;
+    int status = 0;
+    for (;;) {
+        const pid_t r = waitpid(pid, &status, WNOHANG);
+        if (r == pid) break;
+        if (r < 0 && errno != EINTR) {
+            if (error) *error = "waiting for " + ToUtf8(args[0]) + " failed (error " + std::to_string(errno) + "); it was stopped";
+            stop();
+            return false;
+        }
+        if (TickMs() >= end) {
+            stop();
+            if (timedOut) *timedOut = true;
+            *code = -1;
+            return true;
+        }
+        SleepMs(10);
+    }
+    kill(-pid, SIGKILL);  // nothing it left running outlives this call
+    *code = WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+    return true;
+}
+
+std::wstring FindOnPath(const std::wstring& name) {
+    const char* path = getenv("PATH");
+    if (!path || name.empty()) return {};
+    const std::string n = ToUtf8(name);
+    if (n.find('/') != std::string::npos) return access(n.c_str(), X_OK) == 0 ? name : std::wstring();
+    std::string dirs = path;
+    size_t at = 0;
+    while (at <= dirs.size()) {
+        size_t end = dirs.find(':', at);
+        if (end == std::string::npos) end = dirs.size();
+        const std::string d = end > at ? dirs.substr(at, end - at) : ".";
+        const std::string full = d + "/" + n;
+        struct stat st {};
+        if (stat(full.c_str(), &st) == 0 && S_ISREG(st.st_mode) && access(full.c_str(), X_OK) == 0) return FromUtf8(full);
+        at = end + 1;
+    }
+    return {};
+}
+
+std::filesystem::path LongFsPath(const std::filesystem::path& p) {
+    std::error_code ec;
+    const std::filesystem::path a = std::filesystem::absolute(ResolveCase(p), ec);
+    return ec ? p : a;
+}
+
+std::wstring FromAnsi(std::string_view s) { return From1252(s); }
 
 bool MakeDir(const fs::path& p) { return mkdir(Native(p).c_str(), 0777) == 0; }
 bool RemoveDir(const fs::path& p) { return rmdir(Native(p).c_str()) == 0; }
@@ -916,6 +1096,34 @@ int RunCommandLine(const std::wstring& commandLine, const fs::path& outputFile, 
     }
 }
 
+int RunCommandLineIO(const std::wstring& commandLine, const fs::path& stdinFile, const fs::path& stdoutFile, const fs::path& stderrFile,
+                     unsigned timeoutMs) {
+    std::string cmd = ToUtf8(commandLine);
+    const std::string in = stdinFile.empty() ? std::string("/dev/null") : Native(stdinFile);
+    const std::string out = Native(stdoutFile);
+    const std::string err = stderrFile.empty() ? std::string() : Native(stderrFile);
+    const char* argv[] = {"/bin/sh", "-c", cmd.c_str(), nullptr};
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_addopen(&fa, 0, in.c_str(), O_RDONLY, 0);
+    posix_spawn_file_actions_addopen(&fa, 1, out.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    if (err.empty()) posix_spawn_file_actions_adddup2(&fa, 1, 2);
+    else posix_spawn_file_actions_addopen(&fa, 2, err.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0666);
+    pid_t pid = 0;
+    const int rc = posix_spawn(&pid, "/bin/sh", &fa, nullptr, const_cast<char* const*>(argv), environ);
+    posix_spawn_file_actions_destroy(&fa);
+    if (rc != 0) return -1;
+    const uint64_t end = TickMs() + timeoutMs;
+    for (;;) {
+        int status = 0;
+        const pid_t r = waitpid(pid, &status, WNOHANG);
+        if (r == pid) return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+        if (r < 0 && errno != EINTR) return -1;
+        if (TickMs() >= end) return -1;
+        SleepMs(10);
+    }
+}
+
 int RunProcess(const std::vector<std::wstring>& args) {
     if (args.empty()) return -1;
     std::vector<std::string> a = Utf8Args(args);
@@ -928,6 +1136,42 @@ int RunProcess(const std::vector<std::wstring>& args) {
     while (r < 0 && errno == EINTR);
     return r > 0 && WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 }
+
+int RunCaptureArgs(const std::vector<std::wstring>& args, std::string* output) {
+    output->clear();
+    if (args.empty()) return -1;
+    int pipefd[2];
+    if (pipe2(pipefd, O_CLOEXEC) != 0) return -1;
+    std::vector<std::string> a = Utf8Args(args);
+    std::vector<char*> argv = Argv(a);
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_adddup2(&fa, pipefd[1], 1);
+    pid_t pid = 0;
+    fflush(stdout);
+    const int rc = posix_spawnp(&pid, a[0].c_str(), &fa, nullptr, argv.data(), environ);
+    posix_spawn_file_actions_destroy(&fa);
+    close(pipefd[1]);
+    if (rc != 0) {
+        close(pipefd[0]);
+        return -1;
+    }
+    char buf[65536];
+    for (;;) {
+        const ssize_t n = read(pipefd[0], buf, sizeof buf);
+        if (n > 0) output->append(buf, static_cast<size_t>(n));
+        else if (n < 0 && errno == EINTR) continue;
+        else break;
+    }
+    close(pipefd[0]);
+    int status = 0;
+    pid_t r;
+    do r = waitpid(pid, &status, 0);
+    while (r < 0 && errno == EINTR);
+    return r > 0 && WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+bool StdinIsPerson() { return isatty(0) != 0; }
 
 int RunCapture(const std::wstring& commandLine, std::string* output) {
     output->clear();

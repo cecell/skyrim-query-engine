@@ -26,10 +26,10 @@ int CmdEslifyPatch(const std::vector<std::wstring>& args) {
             fprintf(stderr, "eslify patch: --out is required: %s\n", kOutSentence);
             return 2;
         } else if (OneOf(a, {L"--data", L"--plugin", L"--load-order", L"--pex", L"--mod", L"--master"})) {
-            fprintf(stderr, "eslify patch: %ls needs a value\n", a.c_str());
+            fprintf(stderr, "eslify patch: %ls needs a value\n", PW(a));
             return 2;
         } else {
-            fprintf(stderr, "eslify patch: unknown option %ls\n", a.c_str());
+            fprintf(stderr, "eslify patch: unknown option %ls\n", PW(a));
             return 2;
         }
     }
@@ -43,11 +43,11 @@ int CmdEslifyPatch(const std::vector<std::wstring>& args) {
     }
     std::error_code ec;
     if (!fs::is_directory(fs::path(data), ec)) {
-        fprintf(stderr, "eslify patch: --data %ls is not a folder\n", data.c_str());
+        fprintf(stderr, "eslify patch: --data %ls is not a folder\n", PW(data));
         return 2;
     }
     if (!mod.empty() && !fs::is_directory(fs::path(mod), ec)) {
-        fprintf(stderr, "eslify patch: --mod %ls is not a folder\n", mod.c_str());
+        fprintf(stderr, "eslify patch: --mod %ls is not a folder\n", PW(mod));
         return 2;
     }
     const fs::path outDir = fs::absolute(fs::path(out), ec);
@@ -79,14 +79,14 @@ int CmdEslifyPatch(const std::vector<std::wstring>& args) {
             std::string a, b;
             if (!FileSha256(srcPath.wstring(), &a) || !FileSha256(inOut.wstring(), &b) || a != b) {
                 fprintf(stderr, "eslify patch: %ls is given as a path, but the out folder already holds another copy of %s (%ls): that one is newer; give --plugin %s (the name only) to patch it, or remove it\n",
-                        srcPath.c_str(), patchName.c_str(), inOut.c_str(), patchName.c_str());
+                        PW(srcPath), patchName.c_str(), PW(inOut), patchName.c_str());
                 return 2;
             }
         }
     }
     else srcPath = PluginPathIn(data, outDir.wstring(), patchName);
     if (!fs::is_regular_file(LP(srcPath), ec)) {
-        fprintf(stderr, "eslify patch: %s is not in %ls or the out folder\n", patchName.c_str(), data.c_str());
+        fprintf(stderr, "eslify patch: %s is not in %ls or the out folder\n", PW(patchName), PW(data));
         return 2;
     }
     std::vector<std::string> masters;
@@ -102,7 +102,7 @@ int CmdEslifyPatch(const std::vector<std::wstring>& args) {
     const std::string patchSource = InsideOrSame(srcPath, outDir) ? "out" : "loose";
     std::string patchReadSha;  // the patch as it was read: compared again right before the commit
     if (!FileSha256(srcPath.wstring(), &patchReadSha)) {
-        fprintf(stderr, "eslify patch: cannot read %ls\n", srcPath.c_str());
+        fprintf(stderr, "eslify patch: cannot read %ls\n", PW(srcPath));
         return 2;
     }
 
@@ -205,7 +205,7 @@ int CmdEslifyPatch(const std::vector<std::wstring>& args) {
         bool named = false;
         for (const auto& m : masters) named = named || Lower(m) == want;
         if (!named) {
-            fprintf(stderr, "eslify patch: --master %ls: %s does not name that master\n", onlyMaster.c_str(), patchName.c_str());
+            fprintf(stderr, "eslify patch: --master %ls: %s does not name that master\n", PW(onlyMaster), PW(patchName));
             return 2;
         }
     }
@@ -235,7 +235,7 @@ int CmdEslifyPatch(const std::vector<std::wstring>& args) {
     if (!RunPathOk(project / L"run.txt")) return 2;
     fs::create_directories(LP(project), ec);
     if (ec || !fs::is_directory(LP(project), ec)) {
-        fprintf(stderr, "eslify patch: cannot make %ls\n", project.c_str());
+        fprintf(stderr, "eslify patch: cannot make %ls\n", PW(project));
         return 2;
     }
     std::string runText;
@@ -285,7 +285,7 @@ int CmdEslifyPatch(const std::vector<std::wstring>& args) {
     bool corrupt = false;
     {
         long cv = 0;
-        corrupt = TestHookNumber(L"SKQE_W_ESLIFY_PATCH_CORRUPT", &cv) && cv != 0;  // test-only fault: inert unless SKQE_W_TEST_HOOKS=1
+        corrupt = TestHookNumber("SKQE_W_ESLIFY_PATCH_CORRUPT", &cv) && cv != 0;  // test-only fault: inert unless SKQE_W_TEST_HOOKS=1
     }
     fs::path current = srcPath;
     std::string verifyBody;
@@ -496,7 +496,7 @@ int CmdEslifyPatch(const std::vector<std::wstring>& args) {
     // ---- commit -----------------------------------------------------------------------------------------------------------------
     {
         long touch = 0;
-        if (TestHookNumber(L"SKQE_W_ESLIFY_PATCH_TOUCH", &touch) && touch && InsideOrSame(srcPath, outDir) && RunPathOk(srcPath)) {  // test-only fault: the patch (an out copy only, never Data's) changes under the run
+        if (TestHookNumber("SKQE_W_ESLIFY_PATCH_TOUCH", &touch) && touch && InsideOrSame(srcPath, outDir) && RunPathOk(srcPath)) {  // test-only fault: the patch (an out copy only, never Data's) changes under the run
             std::ofstream t(LP(srcPath), std::ios::binary | std::ios::app);
             t.put('\0');
         }

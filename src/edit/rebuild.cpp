@@ -1,6 +1,6 @@
 #include "edit/rebuild.h"
 
-#include <windows.h>
+#include "platform/platform.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -27,18 +27,11 @@ void PutLE(uint64_t v, int width, Bytes* out) {
 }
 
 std::string Narrow(const std::wstring& w) {
-    if (w.empty()) return {};
-    int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
-    std::string s(static_cast<size_t>(n), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), s.data(), n, nullptr, nullptr);
-    return s;
+    return skqe::platform::ToUtf8(w);
 }
 
 std::wstring Widen(const std::string& s) {
-    int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0);
-    std::wstring w(n, L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), w.data(), n);
-    return w;
+    return skqe::platform::FromUtf8(s);
 }
 
 // One read of a table's columns.
@@ -229,9 +222,9 @@ struct Rebuilder::Impl {
 
     bool Open(const std::wstring& path, const std::wstring& patterns, std::string* error) {
         std::wstring p = patterns;
-        FILE* fp = nullptr;
+        FILE* fp = skqe::platform::OpenFile(std::filesystem::path(p), "rb");
         std::string text;
-        if (_wfopen_s(&fp, p.c_str(), L"rb") == 0 && fp) {
+        if (fp) {
             char buf[65536];
             for (size_t n; (n = fread(buf, 1, sizeof(buf), fp)) > 0;) text.append(buf, n);
             fclose(fp);
@@ -243,7 +236,7 @@ struct Rebuilder::Impl {
         }
         BuildSchemaForRebuild(catalog, &schema);
         std::wstring uri = path;
-        if (GetFileAttributesW(uri.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        if (!skqe::platform::Exists(std::filesystem::path(uri))) {
             *error = "no database at " + Narrow(path);
             return false;
         }
@@ -686,10 +679,10 @@ bool Rebuilder::Build(const PluginRow& plugin, Bytes* out, std::string* error) {
 namespace {
 
 bool ReadWhole(const std::wstring& path, Bytes* out) {
-    FILE* fp = nullptr;
-    if (_wfopen_s(&fp, path.c_str(), L"rb") != 0 || !fp) return false;
+    FILE* fp = skqe::platform::OpenFile(std::filesystem::path(path), "rb");
+    if (!fp) return false;
     fseek(fp, 0, SEEK_END);
-    long long n = _ftelli64(fp);
+    long long n = ftell(fp) < 0 ? 0 : static_cast<long long>(ftell(fp));  // (the file is read whole: a plugin fits a long)
     fseek(fp, 0, SEEK_SET);
     out->resize(static_cast<size_t>(n));
     size_t got = n ? fread(out->data(), 1, out->size(), fp) : 0;

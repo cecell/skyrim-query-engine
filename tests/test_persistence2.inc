@@ -53,7 +53,7 @@ void TestPersistLoadOrderWinner() {
     CHECK(scope && HasText(scope->Find("not_searched"), "Skyrim.esm: listed in the load order, not installed"));
     // The database agrees.
     const auto db = dir / L"lo.db";
-    MenuRun b = RunMenuWith(EditExe().parent_path() / L"skqe.exe",
+    MenuRun b = RunMenuWith(EditExe().parent_path() / kSkqeExe,
                             L"build-db --out " + Q(db) + L" --data " + Q(data) + L" --load-order " + Q(dir / L"plugins.txt"), "");
     CHECK(b.code == 0);
     v = RunJson(base + L" --db " + Q(db));
@@ -86,7 +86,7 @@ void TestPersistNameCase() {
         CHECK(rf && StrAt(*rf, "plugin") == "LB.esp" && StrAt(*rf, "form") == "LB.esp:000800");
     }
     const auto db = dir / L"case.db";
-    MenuRun b = RunMenuWith(EditExe().parent_path() / L"skqe.exe",
+    MenuRun b = RunMenuWith(EditExe().parent_path() / kSkqeExe,
                             L"build-db --out " + Q(db) + L" --data " + Q(data) + L" --load-order " + Q(dir / L"plugins.txt"), "");
     CHECK(b.code == 0);
     v = RunJson(base + L" --db " + Q(db));
@@ -203,7 +203,7 @@ void TestNoInternalDocNumbers() {
         for (size_t at = s.find(word); at != std::string::npos; at = s.find(word, at + 1)) {
             const bool numbered = at + 6 < s.size() && isdigit(static_cast<unsigned char>(s[at + 4])) && isdigit(static_cast<unsigned char>(s[at + 5])) &&
                                   isdigit(static_cast<unsigned char>(s[at + 6]));
-            if (numbered) printf("  internal document number in %ls\n", p.c_str());
+            if (numbered) printf("  internal document number in %ls\n", PW(p));
             CHECK(!numbered);
         }
     }

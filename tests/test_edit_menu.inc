@@ -14,28 +14,8 @@ MenuRun RunMenuWith(const std::filesystem::path& exe, const std::wstring& args, 
     const std::filesystem::path base = TestTemp() / (L"menu_run_" + std::to_wstring(++n));
     WriteBytes(base.wstring() + L".in", Bytes(input.begin(), input.end()));
     MenuRun r;
-    SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
-    HANDLE in = CreateFileW((base.wstring() + L".in").c_str(), GENERIC_READ, FILE_SHARE_READ, &sa, OPEN_EXISTING, 0, nullptr);
-    HANDLE out = CreateFileW((base.wstring() + L".out").c_str(), GENERIC_WRITE, FILE_SHARE_READ, &sa, CREATE_ALWAYS, 0, nullptr);
-    HANDLE err = CreateFileW((base.wstring() + L".err").c_str(), GENERIC_WRITE, FILE_SHARE_READ, &sa, CREATE_ALWAYS, 0, nullptr);
-    std::wstring cmd = L"\"" + exe.wstring() + L"\" " + args;
-    STARTUPINFOW si{};
-    si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESTDHANDLES;
-    si.hStdInput = in;
-    si.hStdOutput = out;
-    si.hStdError = err;
-    PROCESS_INFORMATION pi{};
-    DWORD code = static_cast<DWORD>(-1);
-    if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
-        WaitForSingleObject(pi.hProcess, 60000);
-        GetExitCodeProcess(pi.hProcess, &code);
-        CloseHandle(pi.hThread);
-        CloseHandle(pi.hProcess);
-    }
-    CloseHandle(in);
-    CloseHandle(out);
-    CloseHandle(err);
+    const std::wstring cmd = L"\"" + exe.wstring() + L"\" " + args;
+    const int code = skqe::platform::RunCommandLineIO(cmd, base.wstring() + L".in", base.wstring() + L".out", base.wstring() + L".err", 60000);
     r.code = static_cast<int>(code);
     Bytes o = ReadBytes(base.wstring() + L".out"), e = ReadBytes(base.wstring() + L".err");
     r.out.assign(o.begin(), o.end());
@@ -44,9 +24,7 @@ MenuRun RunMenuWith(const std::filesystem::path& exe, const std::wstring& args, 
 }
 
 std::filesystem::path EditExe() {
-    wchar_t self[MAX_PATH];
-    GetModuleFileNameW(nullptr, self, MAX_PATH);
-    return std::filesystem::path(self).parent_path() / L"skqe-w.exe";
+    return ToolPath(L"skqe-w");
 }
 
 MenuRun RunMenu(const std::wstring& args, const std::string& input) { return RunMenuWith(EditExe(), args, input); }
@@ -464,12 +442,12 @@ void TestMenuFindWithoutSkqe() {
     const auto dir = temp / L"alone";
     std::filesystem::create_directories(dir);
     std::error_code ec;
-    std::filesystem::copy_file(EditExe(), dir / L"skqe-w.exe", ec);
+    std::filesystem::copy_file(EditExe(), dir / kSkqeWExe, ec);
     for (const wchar_t* f : {L"patterns.json", L"field_order.csv", L"catalog_open.csv", L"ut_reference.sql"})
         std::filesystem::copy_file(std::filesystem::path(g_testDataDir) / f, dir / f, ec);
     const auto in = temp / L"Test.esp";
     WriteBytes(in, FlagPlugin());
-    MenuRun r = RunMenuWith(dir / L"skqe-w.exe", L"edit " + Q(in) + L" --form Test.esp:000800 --keep-going", "/find npcs in Test.esp\n/help\n/exit\n");
+    MenuRun r = RunMenuWith(dir / kSkqeWExe, L"edit " + Q(in) + L" --form Test.esp:000800 --keep-going", "/find npcs in Test.esp\n/help\n/exit\n");
     CHECK(r.code == 0);
     CHECK(Has(r.out, "skqe.exe") && Has(r.out, "not found"));
     CHECK(Has(r.out, "/find"));  // the help after it: the menu went on
@@ -509,7 +487,7 @@ void TestMenuState() {
 void RunEditMenuTests() {
     const auto state = TestTemp() / L"dbq_state";
     std::filesystem::create_directories(state);
-    SetEnvironmentVariableW(L"SKQE_DBQ_STATE", state.wstring().c_str());
+    PutEnvW(L"SKQE_DBQ_STATE", state.wstring().c_str());
     TestMenuEnumPick();
     TestMenuAmbiguousLabel();
     TestMenuFlagToggle();

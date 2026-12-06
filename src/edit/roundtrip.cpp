@@ -1,6 +1,8 @@
 #include "edit/roundtrip.h"
 
-#include <windows.h>
+#include "platform/platform.h"
+
+#include <chrono>
 
 #include <cstring>
 
@@ -66,15 +68,13 @@ void Scan(const Node& n, bool isTes4, const RoundTripOptions& opt, RoundTripResu
 RoundTripResult RoundTrip(const std::wstring& path, const RoundTripOptions& opt) {
     RoundTripResult r;
     r.path = path;
-    LARGE_INTEGER start, stop, freq;
-    QueryPerformanceFrequency(&freq);
-    QueryPerformanceCounter(&start);
+    const auto start = std::chrono::steady_clock::now();
+    auto msSince = [&] { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count(); };
     std::string err;
     std::unique_ptr<Document> d = Document::Open(path, &err);
     if (!d) {
         r.refused = err;
-        QueryPerformanceCounter(&stop);
-        r.ms = 1000.0 * (stop.QuadPart - start.QuadPart) / freq.QuadPart;
+        r.ms = msSince();
         return r;
     }
     r.opened = true;
@@ -111,8 +111,7 @@ RoundTripResult RoundTrip(const std::wstring& path, const RoundTripOptions& opt)
     }
     for (const auto& e : d->Index())
         if (e.second.size() > 1) r.duplicateFormIds += e.second.size() - 1;
-    QueryPerformanceCounter(&stop);
-    r.ms = 1000.0 * (stop.QuadPart - start.QuadPart) / freq.QuadPart;
+    r.ms = msSince();
     return r;
 }
 

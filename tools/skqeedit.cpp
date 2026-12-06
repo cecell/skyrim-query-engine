@@ -1,7 +1,8 @@
 // skqe-w: writes and edits Skyrim SE plugins. `skqe-w help` lists the commands.
-#include <windows.h>
+#include "platform/platform.h"
 
 #include <algorithm>
+#include <cstring>
 #include <atomic>
 #include <cstdarg>
 #include <chrono>
@@ -22,6 +23,7 @@
 #include "edit/check.h"
 #include "edit/cycles.h"
 #include "edit/env_names.h"
+#include "edit/pw.h"
 #include "edit/eslify.h"
 #include "edit/eslify_files.h"
 #include "edit/eslmap.h"
@@ -49,11 +51,7 @@ namespace fs = std::filesystem;
 namespace {
 
 std::string Narrow(const std::wstring& w) {
-    if (w.empty()) return {};
-    int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
-    std::string s(static_cast<size_t>(n), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), s.data(), n, nullptr, nullptr);
-    return s;
+    return skqe::platform::ToUtf8(w);
 }
 
 std::string CsvField(const std::string& s) {
@@ -89,7 +87,7 @@ void Collect(const std::wstring& arg, std::vector<std::wstring>* files) {
 // or a game Data folder.
 bool GuardedOutput(const char* what, const std::wstring& path) {
     if (path.empty() || !InGameFolder(path)) return true;
-    fprintf(stderr, "%s %ls: refused: %s\n", what, path.c_str(), kGameFolderRefusal);
+    fprintf(stderr, "%s %ls: refused: %s\n", what, PW(path), kGameFolderRefusal);
     return false;
 }
 
@@ -100,7 +98,7 @@ int CmdRoundTrip(const std::vector<std::wstring>& args) {
     unsigned threads = std::thread::hardware_concurrency();
     for (size_t i = 0; i < args.size(); ++i) {
         if (args[i] == L"--csv" && i + 1 < args.size()) csvPath = args[++i];
-        else if (args[i] == L"--threads" && i + 1 < args.size()) threads = static_cast<unsigned>(_wtoi(args[++i].c_str()));
+        else if (args[i] == L"--threads" && i + 1 < args.size()) threads = static_cast<unsigned>(skqe::platform::WToI(args[++i].c_str()));
         else if (args[i] == L"--recompress") opt.recompress = true;
         else Collect(args[i], &files);
     }
@@ -109,9 +107,8 @@ int CmdRoundTrip(const std::vector<std::wstring>& args) {
         return 2;
     }
     if (!GuardedOutput("roundtrip --csv", csvPath)) return 2;
-    LARGE_INTEGER start, stop, freq;
-    QueryPerformanceFrequency(&freq);
-    QueryPerformanceCounter(&start);
+    uint64_t start, stop;  // milliseconds
+    start = skqe::platform::TickMs();
     std::vector<RoundTripResult> results(files.size());
     std::atomic<size_t> next{0};
     auto work = [&]() {
@@ -121,8 +118,8 @@ int CmdRoundTrip(const std::vector<std::wstring>& args) {
     for (unsigned t = 1; t < threads; ++t) pool.emplace_back(work);
     work();
     for (auto& t : pool) t.join();
-    QueryPerformanceCounter(&stop);
-    double seconds = double(stop.QuadPart - start.QuadPart) / freq.QuadPart;
+    stop = skqe::platform::TickMs();
+    double seconds = double(stop - start) / 1000.0;
 
     if (!csvPath.empty()) {
         std::ofstream csv(fs::path(csvPath), std::ios::binary);
@@ -195,7 +192,7 @@ int CmdSelfCheck(const std::vector<std::wstring>& args) {
     std::vector<std::wstring> files;
     unsigned threads = std::thread::hardware_concurrency();
     for (size_t i = 0; i < args.size(); ++i) {
-        if (args[i] == L"--threads" && i + 1 < args.size()) threads = static_cast<unsigned>(_wtoi(args[++i].c_str()));
+        if (args[i] == L"--threads" && i + 1 < args.size()) threads = static_cast<unsigned>(skqe::platform::WToI(args[++i].c_str()));
         else Collect(args[i], &files);
     }
     skqe::PatternCatalog cat;
@@ -204,9 +201,8 @@ int CmdSelfCheck(const std::vector<std::wstring>& args) {
         fprintf(stderr, "patterns.json: %s\n", err.c_str());
         return 2;
     }
-    LARGE_INTEGER start, stop, freq;
-    QueryPerformanceFrequency(&freq);
-    QueryPerformanceCounter(&start);
+    uint64_t start, stop;  // milliseconds
+    start = skqe::platform::TickMs();
     std::vector<SelfCheck> results(files.size());
     std::atomic<size_t> next{0};
     auto work = [&]() {
@@ -216,7 +212,7 @@ int CmdSelfCheck(const std::vector<std::wstring>& args) {
     for (unsigned t = 1; t < threads; ++t) pool.emplace_back(work);
     work();
     for (auto& t : pool) t.join();
-    QueryPerformanceCounter(&stop);
+    stop = skqe::platform::TickMs();
     SelfCheck sum;
     uint64_t refused = 0, localizedPlugins = 0;
     std::vector<std::string> tableProblems;
@@ -280,7 +276,7 @@ int CmdSelfCheck(const std::vector<std::wstring>& args) {
         printf("%-22s %12llu %12llu %10llu %10llu %8llu  %s\n", e.first.c_str(), e.second.total, e.second.identical, e.second.sameDisplay,
                e.second.differs, e.second.refused, e.second.differs || e.second.refused ? e.second.example.c_str() : "");
     }
-    printf("%.2f s on %u threads\n", double(stop.QuadPart - start.QuadPart) / freq.QuadPart, threads);
+    printf("%.2f s on %u threads\n", double(stop - start) / 1000.0, threads);
     return sum.traceDiffers || sum.leafOutOfRange || sum.leafPathWrong || sum.lstringWrongSize || sum.lstringLooksText ? 1 : 0;
 }
 
@@ -383,14 +379,13 @@ int CmdMasterCheck(const std::vector<std::wstring>& args) {
             ++finished;
         }
     };
-    LARGE_INTEGER start, stop, freq;
-    QueryPerformanceFrequency(&freq);
-    QueryPerformanceCounter(&start);
+    uint64_t start, stop;  // milliseconds
+    start = skqe::platform::TickMs();
     std::vector<std::thread> pool;
     for (unsigned t = 1; t < std::thread::hardware_concurrency(); ++t) pool.emplace_back(work);
     work();
     for (auto& t : pool) t.join();
-    QueryPerformanceCounter(&stop);
+    stop = skqe::platform::TickMs();
     uint64_t refused = 0, records = 0, differs = 0, withDiffs = 0, misses = 0, withMisses = 0;
     std::ofstream csv;
     if (!csvPath.empty()) {
@@ -411,22 +406,17 @@ int CmdMasterCheck(const std::vector<std::wstring>& args) {
     }
     printf("plugins %zu, refused %llu, records compared %llu, records that read differently %llu in %llu plugins\n", files.size(), refused, records, differs, withDiffs);
     printf("possible FormIDs flagged %llu in %llu plugins\n", misses, withMisses);
-    printf("%.2f s\n", double(stop.QuadPart - start.QuadPart) / freq.QuadPart);
+    printf("%.2f s\n", double(stop - start) / 1000.0);
     return differs ? 1 : 0;
 }
 
 std::wstring ExeFolder() {
-    wchar_t buf[4096];
-    GetModuleFileNameW(nullptr, buf, 4096);
-    std::wstring p(buf);
+    std::wstring p = skqe::platform::ExePath();
     return p.substr(0, p.find_last_of(L"\\/") + 1);
 }
 
 std::wstring Widen(const std::string& s) {
-    int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, nullptr, 0);
-    std::wstring w(static_cast<size_t>(n > 0 ? n - 1 : 0), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, w.data(), n);
-    return w;
+    return skqe::platform::FromUtf8(s);
 }
 
 bool ReadFileText(const std::wstring& path, std::string* out) {
@@ -483,9 +473,7 @@ struct OutputArgs {
 // Where the map document goes by default: skqe-ESLification beside the output plugin, named after the map's plugin.
 std::wstring DefaultMapDoc(const std::wstring& out, const std::string& target) {
     std::filesystem::path dir = std::filesystem::path(out).parent_path() / L"skqe-ESLification";
-    int n = MultiByteToWideChar(CP_UTF8, 0, target.c_str(), -1, nullptr, 0);
-    std::wstring w(static_cast<size_t>(n > 0 ? n - 1 : 0), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, target.c_str(), -1, w.data(), n);
+    std::wstring w = skqe::platform::FromUtf8(target);
     return (dir / w).wstring();
 }
 
@@ -560,7 +548,7 @@ void MakeFolders(const std::filesystem::path& dir, std::vector<std::filesystem::
 
 // A failed save leaves no folder it made: each goes again, innermost first, while it is empty.
 void RemoveMadeFolders(const std::vector<std::filesystem::path>& made) {
-    for (auto it = made.rbegin(); it != made.rend(); ++it) RemoveDirectoryW(it->c_str());
+    for (auto it = made.rbegin(); it != made.rend(); ++it) skqe::platform::RemoveDir(*it);
 }
 
 // How many map documents a run writes: one per renumbered plugin (its renumberings in one run are joined), one per
@@ -653,7 +641,7 @@ bool WriteMapDocs(const std::vector<OpResult>& results, const std::wstring& inpu
             for (auto& c : bext) c = static_cast<wchar_t>(towlower(c));
             if (bext == L".json" || bext == L".csv") base.replace_extension();
             std::filesystem::path temp = base;
-            temp += L".skqeedit-tmp" + std::to_wstring(GetCurrentProcessId());  // per process: runs may share a map document
+            temp += L".skqeedit-tmp" + std::to_wstring(skqe::platform::ProcessId());  // per process: runs may share a map document
             if (!WriteMapDocument(temp.wstring(), docOut, error)) return false;
             for (const wchar_t* e : {L".json", L".csv"}) {
                 std::filesystem::path t = temp, f = base;
@@ -704,7 +692,7 @@ bool RunOne(const std::wstring& plugin, const std::vector<skqe::Value>& ops, con
         std::vector<std::string> names;
         std::string why;
         if (!skqe::edit::ReadLoadOrder(o.loadOrder, &names, &why)) {
-            fprintf(stderr, "%ls: %s\n", o.loadOrder.c_str(), why.c_str());
+            fprintf(stderr, "%ls: %s\n", PW(o.loadOrder), PW(why));
             r->status = 2;
             return false;
         }
@@ -812,10 +800,10 @@ bool RunOne(const std::wstring& plugin, const std::vector<skqe::Value>& ops, con
         std::vector<std::pair<std::wstring, std::wstring>> docMoves;
         std::vector<std::filesystem::path> madeFolders;  // folders this save made (the output's, the map document's)
         auto dropStaged = [&] {
-            for (const auto& t : stagedTables) DeleteFileW(t.first.c_str());
-            for (const auto& t : docMoves) DeleteFileW(t.first.c_str());
-            DeleteFileW(staged.c_str());
-            if (!stagedFolder.empty()) RemoveDirectoryW(stagedFolder.c_str());  // only while empty
+            for (const auto& t : stagedTables) skqe::platform::RemoveFile(std::filesystem::path(t.first));
+            for (const auto& t : docMoves) skqe::platform::RemoveFile(std::filesystem::path(t.first));
+            skqe::platform::RemoveFile(std::filesystem::path(staged));
+            if (!stagedFolder.empty()) skqe::platform::RemoveDir(std::filesystem::path(stagedFolder));  // only while empty
         };
         if (maps && !o.mapDoc.empty() && MapDocCount(r->results) > 1) {
             // --map-doc names one document; two maps would both be written there.
@@ -978,9 +966,7 @@ bool FindDependents(const OutputArgs& o, const std::string& target, std::vector<
     const std::string low = lowerOf(target);
     for (const auto& n : ordered) {
         if (lowerOf(n) == low) continue;
-        int k = MultiByteToWideChar(CP_UTF8, 0, n.c_str(), -1, nullptr, 0);
-        std::wstring w(static_cast<size_t>(k > 0 ? k - 1 : 0), L'\0');
-        MultiByteToWideChar(CP_UTF8, 0, n.c_str(), -1, w.data(), k);
+        std::wstring w = skqe::platform::FromUtf8(n);
         std::filesystem::path path = std::filesystem::path(o.data) / w;
         std::string err;
         auto doc = Document::Open(path.wstring(), &err);
@@ -1075,7 +1061,7 @@ int CmdListDependents(const std::vector<std::wstring>& args) {
         if (args[i] == L"--load-order" && i + 1 < args.size()) o.loadOrder = args[++i];
         else if (args[i] == L"--data" && i + 1 < args.size()) o.data = args[++i];
         else if (args[i].rfind(L"--", 0) == 0) {
-            fprintf(stderr, "unknown option %ls\n", args[i].c_str());
+            fprintf(stderr, "unknown option %ls\n", PW(args[i]));
             return 2;
         } else plugin = args[i];
     }
@@ -1124,7 +1110,7 @@ bool CompactLightMap(const std::wstring& plugin, const skqe::Value& op, const Ou
     m.original = {};  // the file the map was made from: this one
     IdentityOf(plugin, &m.original);
     m.compacted = {};
-    std::filesystem::path tmp = std::filesystem::temp_directory_path() / (L"skqeedit_compact_" + std::to_wstring(GetCurrentProcessId()) + L".json");
+    std::filesystem::path tmp = std::filesystem::temp_directory_path() / (L"skqeedit_compact_" + std::to_wstring(skqe::platform::ProcessId()) + L".json");
     if (!WriteMapDocument(tmp.wstring(), m, error)) return false;
     *mapPath = tmp.wstring();
     return true;
@@ -1135,14 +1121,13 @@ int RunOps(const std::wstring& plugin, const std::vector<skqe::Value>& ops, cons
         fprintf(stderr, "give --out <file>, or --dry-run\n");
         return 2;
     }
-    LARGE_INTEGER start, stop, freq;
-    QueryPerformanceFrequency(&freq);
-    QueryPerformanceCounter(&start);
+    uint64_t start, stop;  // milliseconds
+    start = skqe::platform::TickMs();
     auto finish = [&](const std::string& body, bool ok) {
-        QueryPerformanceCounter(&stop);
+        stop = skqe::platform::TickMs();
         std::string json = body;
         json.pop_back();  // the closing brace
-        json += ",\"ms\":" + std::to_string(static_cast<long long>(1000.0 * (stop.QuadPart - start.QuadPart) / freq.QuadPart)) + "}";
+        json += ",\"ms\":" + std::to_string(static_cast<long long>(stop - start)) + "}";
         puts(json.c_str());
         return ok ? 0 : 1;
     };
@@ -1183,8 +1168,8 @@ int RunOps(const std::wstring& plugin, const std::vector<skqe::Value>& ops, cons
         std::wstring path;
         ~TempFile() {
             if (path.empty()) return;
-            DeleteFileW(path.c_str());
-            DeleteFileW(std::filesystem::path(path).replace_extension(L".csv").c_str());
+            skqe::platform::RemoveFile(std::filesystem::path(path));
+            skqe::platform::RemoveFile(std::filesystem::path(path).replace_extension(L".csv"));
         }
     } tempCompact;
     if (makesMap) {
@@ -1356,7 +1341,7 @@ int RunOps(const std::wstring& plugin, const std::vector<skqe::Value>& ops, cons
         std::sort(m.rows.begin(), m.rows.end(), [](const MapRow& a, const MapRow& b) { return a.oldId < b.oldId; });
         skqe::WriteJson(list, &accepted);
         // The map with those rows, for this run.
-        std::filesystem::path tmp = std::filesystem::temp_directory_path() / (L"skqeedit_map_" + std::to_wstring(GetCurrentProcessId()) + L".json");
+        std::filesystem::path tmp = std::filesystem::temp_directory_path() / (L"skqeedit_map_" + std::to_wstring(skqe::platform::ProcessId()) + L".json");
         if (!WriteMapDocument(tmp.wstring(), m, &err)) {
             fprintf(stderr, "%s\n", err.c_str());
             return 2;
@@ -1365,7 +1350,7 @@ int RunOps(const std::wstring& plugin, const std::vector<skqe::Value>& ops, cons
         tempMap.path = mapPath;
         std::filesystem::path tmpCsv = tmp;
         tmpCsv.replace_extension(L".csv");
-        DeleteFileW(tmpCsv.c_str());
+        skqe::platform::RemoveFile(tmpCsv);
         runOps[0].Set("map", skqe::Value::Str(Narrow(mapPath)));
     }
 
@@ -1604,7 +1589,7 @@ int CmdApply(const std::vector<std::wstring>& args) {
     }
     skqe::Value list;
     if (!skqe::ParseJson(text, &list, &err) || list.kind() != skqe::Value::Kind::List) {
-        fprintf(stderr, "%ls: %s\n", opsPath.c_str(), err.empty() ? "expected a JSON list of ops" : err.c_str());
+        fprintf(stderr, "%ls: %s\n", PW(opsPath), err.empty() ? "expected a JSON list of ops" : PW(err));
         return 2;
     }
     return RunOps(plugin, list.Items(), o);
@@ -1720,7 +1705,7 @@ int CmdOneOp(const std::wstring& opName, const std::vector<std::wstring>& args) 
             plugin = pluginOpt;
         } else {
             std::filesystem::path outFile = pluginOpt.empty() ? std::filesystem::path(L"Finalize.esp") : std::filesystem::absolute(std::filesystem::path(pluginOpt), ec);
-            std::filesystem::path tempDir = std::filesystem::temp_directory_path(ec) / (L"skqeedit-fin" + std::to_wstring(GetCurrentProcessId()));
+            std::filesystem::path tempDir = std::filesystem::temp_directory_path(ec) / (L"skqeedit-fin" + std::to_wstring(skqe::platform::ProcessId()));
             std::filesystem::create_directories(tempDir, ec);
             std::filesystem::path temp = tempDir / outFile.filename();
             const std::vector<uint8_t> file = EmptyPluginBytes();
@@ -1728,7 +1713,7 @@ int CmdOneOp(const std::wstring& opName, const std::vector<std::wstring>& args) 
                 std::ofstream f(temp, std::ios::binary);
                 f.write(reinterpret_cast<const char*>(file.data()), static_cast<std::streamsize>(file.size()));
                 if (!f) {
-                    fprintf(stderr, "cannot write %ls\n", temp.c_str());
+                    fprintf(stderr, "cannot write %ls\n", PW(temp));
                     return 2;
                 }
             }
@@ -1753,17 +1738,17 @@ int CmdOneOp(const std::wstring& opName, const std::vector<std::wstring>& args) 
             const std::string nav = StrOf(op, "navmesh");
             if (from.empty() && opName == L"drop-navmesh" && nav.rfind(':') != std::string::npos) from = nav.substr(0, nav.rfind(':'));
             if (from.empty() || o.data.empty()) {
-                fprintf(stderr, "%ls: patch no changes the plugin that holds the navmesh: give it (positionally, or --from <plugin> with --data)\n", opName.c_str());
+                fprintf(stderr, "%ls: patch no changes the plugin that holds the navmesh: give it (positionally, or --from <plugin> with --data)\n", PW(opName));
                 return 2;
             }
             if (o.out.empty() && !o.outDir.empty()) {
-                fprintf(stderr, "%ls: patch no saves the changed plugin under its own name with --out <file>; --out-dir is for a patch\n", opName.c_str());
+                fprintf(stderr, "%ls: patch no saves the changed plugin under its own name with --out <file>; --out-dir is for a patch\n", PW(opName));
                 return 2;
             }
             plugin = (std::filesystem::path(o.data) / std::filesystem::u8path(from)).wstring();
         } else {
             std::error_code ec;
-            std::filesystem::path tempDir = std::filesystem::temp_directory_path(ec) / (L"skqeedit-patch" + std::to_wstring(GetCurrentProcessId()));
+            std::filesystem::path tempDir = std::filesystem::temp_directory_path(ec) / (L"skqeedit-patch" + std::to_wstring(skqe::platform::ProcessId()));
             std::filesystem::create_directories(tempDir, ec);
             std::filesystem::path temp = tempDir / L"skqeedit-patch.esp";
             const std::vector<uint8_t> file = EmptyPluginBytes();
@@ -1771,7 +1756,7 @@ int CmdOneOp(const std::wstring& opName, const std::vector<std::wstring>& args) 
                 std::ofstream f(temp, std::ios::binary);
                 f.write(reinterpret_cast<const char*>(file.data()), static_cast<std::streamsize>(file.size()));
                 if (!f) {
-                    fprintf(stderr, "cannot write %ls\n", temp.c_str());
+                    fprintf(stderr, "cannot write %ls\n", PW(temp));
                     return 2;
                 }
             }
@@ -1802,7 +1787,7 @@ int CmdGenerateSeq(const std::vector<std::wstring>& args) {
         else if (args[i] == L"--out-dir" && i + 1 < args.size()) outDir = args[++i];
         else if (args[i] == L"--overwrite") overwrite = true;
         else if (args[i].rfind(L"--", 0) == 0) {
-            fprintf(stderr, "generate-seq: unknown option %ls\n", args[i].c_str());
+            fprintf(stderr, "generate-seq: unknown option %ls\n", PW(args[i]));
             return 2;
         } else plugin = args[i];
     }
@@ -1813,12 +1798,12 @@ int CmdGenerateSeq(const std::vector<std::wstring>& args) {
     std::string err;
     auto doc = Document::Open(plugin, &err);
     if (!doc) {
-        fprintf(stderr, "generate-seq %ls: %s\n", plugin.c_str(), err.c_str());
+        fprintf(stderr, "generate-seq %ls: %s\n", PW(plugin), PW(err));
         return 2;
     }
     std::vector<uint32_t> entries;
     if (!SeqEntriesOf(*doc, &entries, &err)) {
-        fprintf(stderr, "generate-seq %ls: %s\n", plugin.c_str(), err.c_str());
+        fprintf(stderr, "generate-seq %ls: %s\n", PW(plugin), PW(err));
         return 2;
     }
     if (out.empty()) out = outDir + L"\\seq\\" + skqe::edit::SeqFileNameOf(Widen(doc->name()));
@@ -1826,7 +1811,7 @@ int CmdGenerateSeq(const std::vector<std::wstring>& args) {
         fprintf(stderr, "generate-seq: %s\n", err.c_str());
         return 2;
     }
-    printf("%zu entr%s written to %ls\n", entries.size(), entries.size() == 1 ? "y" : "ies", out.c_str());
+    printf("%zu entr%s written to %ls\n", entries.size(), entries.size() == 1 ? "y" : "ies", PW(out));
     return 0;
 }
 
@@ -1862,7 +1847,7 @@ int CmdNewPlugin(const std::vector<std::wstring>& args) {
         else if (a == L"--load-order" && i + 1 < args.size()) o.loadOrder = args[++i];
         else if (a == L"--overwrite" || a == L"--force") o.overwrite = true;
         else if (a.rfind(L"--", 0) == 0) {
-            fprintf(stderr, "new-plugin: unknown option %ls\n", a.c_str());
+            fprintf(stderr, "new-plugin: unknown option %ls\n", PW(a));
             return 2;
         } else if (o.out.empty()) o.out = a;
         else {
@@ -1902,14 +1887,14 @@ int CmdNewPlugin(const std::vector<std::wstring>& args) {
     // Written under the output's own name in a folder of its own, then edited and saved to --out like any plugin.
     std::error_code ec;
     std::filesystem::path out = std::filesystem::absolute(o.out, ec);
-    std::filesystem::path tempDir = std::filesystem::temp_directory_path(ec) / (L"skqeedit-new" + std::to_wstring(GetCurrentProcessId()));
+    std::filesystem::path tempDir = std::filesystem::temp_directory_path(ec) / (L"skqeedit-new" + std::to_wstring(skqe::platform::ProcessId()));
     std::filesystem::create_directories(tempDir, ec);
     std::filesystem::path temp = tempDir / out.filename();
     {
         std::ofstream f(temp, std::ios::binary);
         f.write(reinterpret_cast<const char*>(file.data()), static_cast<std::streamsize>(file.size()));
         if (!f) {
-            fprintf(stderr, "cannot write %ls\n", temp.c_str());
+            fprintf(stderr, "cannot write %ls\n", PW(temp));
             return 2;
         }
     }
@@ -2281,7 +2266,7 @@ int CmdCheck(const std::vector<std::wstring>& args) {
         }
         std::vector<std::string> names;
         if (!skqe::edit::LoadOrderGraph::ReadOrder(loadOrderPath, copt.data, &names, &err)) {
-            fprintf(stderr, "%ls: %s\n", loadOrderPath.c_str(), err.c_str());
+            fprintf(stderr, "%ls: %s\n", PW(loadOrderPath), PW(err));
             return 2;
         }
         std::vector<std::string> notes;
@@ -2299,8 +2284,8 @@ int CmdCheck(const std::vector<std::wstring>& args) {
     }
     FILE* csv = nullptr;
     if (!csvPath.empty()) {
-        if (_wfopen_s(&csv, csvPath.c_str(), L"wb") != 0 || !csv) {
-            fprintf(stderr, "cannot write %ls\n", csvPath.c_str());
+        if (!(csv = skqe::platform::OpenFile(std::filesystem::path(csvPath), "wb"))) {
+            fprintf(stderr, "cannot write %ls\n", PW(csvPath));
             return 2;
         }
         fputs("plugin,severity,code,form,type,field,what,game,fix,value\n", csv);
@@ -2454,7 +2439,7 @@ int CmdWhy(const std::vector<std::wstring>& args) {
                  "  Exit 0 (reasons or none), 1 (not a placed reference, not found), 2 (usage).");
             return 0;
         } else if (args[i].rfind(L"--", 0) == 0) {
-            fprintf(stderr, "unknown option %ls\n", args[i].c_str());
+            fprintf(stderr, "unknown option %ls\n", PW(args[i]));
             return 2;
         } else plugin = args[i];
     }
@@ -2925,9 +2910,7 @@ Exit codes: 0 done, 1 an op or check failed, 2 bad usage or unreadable input.)")
 }
 
 std::wstring ExeDir() {
-    wchar_t buf[MAX_PATH * 4];
-    GetModuleFileNameW(nullptr, buf, static_cast<DWORD>(std::size(buf)));
-    return fs::path(buf).parent_path().wstring();
+    return fs::path(skqe::platform::ExePath()).parent_path().wstring();
 }
 
 // skqe-w rebuild: plugins from a database, smallest first, each compared with its original.
@@ -2944,12 +2927,12 @@ int CmdRebuild(const std::vector<std::wstring>& args) {
         else if (a == L"--out-dir") outDir = next();
         else if (a == L"--csv") csvPath = next();
         else if (a == L"--name") only = Narrow(next());
-        else if (a == L"--smallest") limit = _wtoi(next().c_str());
-        else if (a == L"--offset") offset = _wtoi(next().c_str());
+        else if (a == L"--smallest") limit = skqe::platform::WToI(next().c_str());
+        else if (a == L"--offset") offset = skqe::platform::WToI(next().c_str());
         else if (a == L"--keep-all") keepAll = true;
         else if (a == L"--no-compare") noCompare = true;
         else {
-            fprintf(stderr, "rebuild: unknown option %ls\n", a.c_str());
+            fprintf(stderr, "rebuild: unknown option %ls\n", PW(a));
             return 2;
         }
     }
@@ -2974,7 +2957,7 @@ int CmdRebuild(const std::vector<std::wstring>& args) {
     }
     FILE* csv = nullptr;
     if (!csvPath.empty()) {
-        _wfopen_s(&csv, csvPath.c_str(), L"wb");
+        csv = skqe::platform::OpenFile(std::filesystem::path(csvPath), "wb");
         if (csv) fputs("plugin,size,rebuilt_size,step,cause,detail\n", csv);
     }
     const char* kSteps[] = {"none", "a_decoded", "b_field_order", "c_bytes"};
@@ -2995,7 +2978,7 @@ int CmdRebuild(const std::vector<std::wstring>& args) {
         } else {
             rebuiltSize = static_cast<int64_t>(out.size());
             FILE* f = nullptr;
-            if (_wfopen_s(&f, target.c_str(), L"wb") == 0 && f) {
+            if ((f = skqe::platform::OpenFile(std::filesystem::path(target), "wb"))) {
                 if (!out.empty()) fwrite(out.data(), 1, out.size(), f);
                 fclose(f);
             } else {
@@ -3039,7 +3022,7 @@ bool NormalisePathArgs(std::vector<std::wstring>* args) {
             ++i;
         } else if (kFiles.count(opt)) {
             if (!v.empty() && isSep(v.back())) {
-                fprintf(stderr, "%ls %ls: names a folder (it ends in a separator); give a file\n", opt.c_str(), v.c_str());
+                fprintf(stderr, "%ls %ls: names a folder (it ends in a separator); give a file\n", PW(opt), PW(v));
                 return false;
             }
             ++i;
@@ -3073,7 +3056,7 @@ void FlushDeferredJournal(std::vector<skqe::edit::JournalGroup>* groups, const f
 
 }  // namespace
 
-int wmain(int argc, wchar_t** argv) {
+int SkqeWMain(int argc, wchar_t** argv) {
     if (argc < 2 || std::wstring(argv[1]) == L"help" || std::wstring(argv[1]) == L"--help") {
         Help();
         return argc < 2 ? 2 : 0;
@@ -3089,8 +3072,8 @@ int wmain(int argc, wchar_t** argv) {
         auto& jc = skqe::edit::JournalConfig();
         jc.version = SKQE_VERSION;
         jc.commit = SKQE_GIT_COMMIT;
-        wchar_t envRecords[32];
-        if (skqe::edit::SkqeWEnv(L"SKQE_W_JOURNAL_RECORDS", envRecords, 32) && envRecords[0]) jc.recordLevelAbove = static_cast<size_t>(_wtoi64(envRecords));
+        std::wstring envRecords;
+        if (skqe::edit::SkqeWEnv("SKQE_W_JOURNAL_RECORDS", &envRecords)) jc.recordLevelAbove = static_cast<size_t>(skqe::platform::WToI64(envRecords.c_str()));
         // A journal option is an option, not the value of a flag that takes any text (--author --no-journal).
         static const std::set<std::wstring> kTextFlags = {L"--value", L"--text", L"--author", L"--description", L"--name", L"--edid", L"--item", L"--raw", L"--condition", L"--master"};
         std::vector<std::wstring> rest;
@@ -3111,7 +3094,7 @@ int wmain(int argc, wchar_t** argv) {
                     fprintf(stderr, "--journal-records needs a number of records\n");
                     return 2;
                 }
-                jc.recordLevelAbove = static_cast<size_t>(_wtoi64(args[++i].c_str()));
+                jc.recordLevelAbove = static_cast<size_t>(skqe::platform::WToI64(args[++i].c_str()));
             } else {
                 rest.push_back(args[i]);
             }
@@ -3170,6 +3153,19 @@ int wmain(int argc, wchar_t** argv) {
     for (const std::string& op : skqe::edit::EditOpNames()) {
         if (cmd == Widen(op)) return CmdOneOp(cmd, args);
     }
-    fprintf(stderr, "unknown command: %ls (try: skqe-w help)\n", cmd.c_str());
+    fprintf(stderr, "unknown command: %ls (try: skqe-w help)\n", PW(cmd));
     return 2;
 }
+
+#ifdef _WIN32
+int wmain(int argc, wchar_t** argv) { return SkqeWMain(argc, argv); }
+#else
+// Linux: the arguments are UTF-8; the commands take them wide, as on Windows.
+int main(int argc, char** argv) {
+    std::vector<std::wstring> args = skqe::platform::Arguments(argc, argv);
+    std::vector<wchar_t*> wargv;
+    for (auto& a : args) wargv.push_back(a.data());
+    wargv.push_back(nullptr);
+    return SkqeWMain(argc, wargv.data());
+}
+#endif

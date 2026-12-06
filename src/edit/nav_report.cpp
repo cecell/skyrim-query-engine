@@ -1,6 +1,6 @@
 #include "edit/nav_report.h"
 
-#include <windows.h>
+#include "platform/platform.h"
 
 #include <algorithm>
 #include <cmath>
@@ -39,7 +39,8 @@ std::string Num(double d) {
 struct Table {
     FILE* f = nullptr;
     bool Open(const std::filesystem::path& p, const char* header) {
-        if (_wfopen_s(&f, p.c_str(), L"wb") != 0 || !f) return false;
+        f = skqe::platform::OpenFile(p, "wb");
+        if (!f) return false;
         std::fputs(header, f);
         std::fputc('\n', f);
         return true;
@@ -486,7 +487,8 @@ const std::map<std::string, uint64_t>& Report::totals() const { return impl_->to
 void Report::Finish() {
     FILE* f = nullptr;
     const std::filesystem::path p = std::filesystem::path(impl_->cfg.outDir) / L"totals.csv";
-    if (_wfopen_s(&f, p.c_str(), L"wb") != 0 || !f) return;
+    f = skqe::platform::OpenFile(p, "wb");
+    if (!f) return;
     std::fputs("counter,value\n", f);
     for (const auto& [k, v] : impl_->totals) std::fprintf(f, "%s,%llu\n", k.c_str(), static_cast<unsigned long long>(v));
     std::fclose(f);

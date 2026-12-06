@@ -10,7 +10,7 @@ RuleSet& ShippedRules() {
     static RuleSet rules;
     static bool loaded = false;
     if (!loaded) {
-        std::ifstream f(g_testDataDir + L"validation_rules.csv", std::ios::binary);
+        std::ifstream f(skqe::platform::FsPath(g_testDataDir + L"validation_rules.csv"), std::ios::binary);
         std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
         std::string err;
         CHECK(rules.Load(text, &err));

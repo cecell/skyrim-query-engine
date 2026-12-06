@@ -11,19 +11,12 @@ std::wstring E4Widen(const std::string& s) {
 
 // skqe-w with its exit code and stdout + stderr together.
 std::string E4RunBoth(const std::wstring& args, int* rc) {
-    wchar_t exe[MAX_PATH];
-    GetModuleFileNameW(nullptr, exe, MAX_PATH);
-    std::filesystem::path p = std::filesystem::path(exe).parent_path() / L"skqe-w.exe";
+    const std::wstring exe = skqe::platform::ExePath();
+    std::filesystem::path p = std::filesystem::path(exe).parent_path() / kSkqeWExe;
     *rc = -1;
     if (!std::filesystem::exists(p)) return {};
-    std::wstring cmd = L"\"\"" + p.wstring() + L"\" " + args + L" 2>&1\"";
-    FILE* f = _wpopen(cmd.c_str(), L"rb");
-    if (!f) return {};
     std::string out;
-    char buf[4096];
-    size_t n;
-    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) out.append(buf, n);
-    *rc = _pclose(f);
+    *rc = RunCaptured(L"\"" + p.wstring() + L"\" " + args, &out, nullptr, true);
     return out;
 }
 
@@ -474,11 +467,7 @@ std::map<std::string, std::string> E4OutsideProjects(const std::filesystem::path
     return t;
 }
 
-bool E4Junction(const std::filesystem::path& link, const std::filesystem::path& target) {
-    std::wstring cmd = L"mklink /J \"" + link.wstring() + L"\" \"" + target.wstring() + L"\" >nul";
-    _wsystem((L"cmd /c \"" + cmd + L"\"").c_str());
-    std::error_code ec;
-    return std::filesystem::exists(link, ec);
+bool E4Junction(const std::filesystem::path& link, const std::filesystem::path& target) { return MakeDirLink(link, target);
 }
 
 size_t E4ProjectCount(const std::filesystem::path& out) {
@@ -536,6 +525,7 @@ void TestEslifyRunStalePlanAndReuse() {
 
 // H2: an out file that is a hard link of a Data file (a mod manager's deploy) is never written into: moved away, not
 // overwritten; and when it cannot be moved (open in another program) the run stops before touching anything.
+#ifdef _WIN32
 void TestEslifyRunHardlinkedDestination() {
     auto temp = TestTemp() / L"skqeedit_eslify4_hardlink";
     std::error_code ec;
@@ -544,7 +534,7 @@ void TestEslifyRunHardlinkedDestination() {
     auto data = temp / L"Data";
     auto o = temp / L"out";
     std::filesystem::create_directories(o / L"ESLification");
-    const bool linked = CreateHardLinkW((o / L"Act.esp").c_str(), (data / L"Act.esp").c_str(), nullptr) != 0;
+    const bool linked = skqe::platform::HardLink((o / L"Act.esp"), (data / L"Act.esp"));
     if (!linked) {
         printf("  (no hard link could be made: H2 not run)\n");
         std::filesystem::remove_all(temp, ec);
@@ -569,6 +559,9 @@ void TestEslifyRunHardlinkedDestination() {
     CHECK(ReadBytes(E4Project(o, false) / L"backup" / L"Act.esp") == oldAct);
     std::filesystem::remove_all(temp, ec);
 }
+#else
+void TestEslifyRunHardlinkedDestination() { printf("  (skipped: needs a file held open without delete sharing (Windows))\n"); }
+#endif
 
 // H3: a junction under the out folder that leads into --data: nothing is written there.
 void TestEslifyRunJunctionIntoData() {
@@ -645,11 +638,11 @@ void TestEslifyRunJournalAndRollback() {
     const auto before = E4OutsideProjects(o);
     int rc = 0;
     // A failure on the second move: the first replaced file is restored, nothing new is left behind.
-    _wputenv_s(L"SKQE_W_TEST_HOOKS", L"1");
-    _wputenv_s(L"SKQE_W_ESLIFY_FAIL_MOVE", L"1");
+    PutEnvW(L"SKQE_W_TEST_HOOKS", L"1");
+    PutEnvW(L"SKQE_W_ESLIFY_FAIL_MOVE", L"1");
     std::string out = E4RunBoth(E4Run(temp, o), &rc);
-    _wputenv_s(L"SKQE_W_ESLIFY_FAIL_MOVE", L"");
-    _wputenv_s(L"SKQE_W_TEST_HOOKS", L"");
+    PutEnvW(L"SKQE_W_ESLIFY_FAIL_MOVE", L"");
+    PutEnvW(L"SKQE_W_TEST_HOOKS", L"");
     CHECK(rc == 2 && out.find("rolled back") != std::string::npos && out.find("nothing was written") == std::string::npos);
     CHECK(E4OutsideProjects(o) == before);
     {
@@ -677,6 +670,7 @@ void TestEslifyRunJournalAndRollback() {
     std::filesystem::create_directories(o3 / L"ESLification");
     for (const wchar_t* n : {L"Act.esp", L"Miss.esp"}) std::filesystem::copy_file(data / n, o3 / n, ec);
     const auto before3 = E4OutsideProjects(o3);
+#ifdef _WIN32
     HANDLE h = CreateFileW((o3 / L"Miss.esp").c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
     CHECK(h != INVALID_HANDLE_VALUE);
     out = E4RunBoth(E4Run(temp, o3), &rc);
@@ -688,6 +682,9 @@ void TestEslifyRunJournalAndRollback() {
         CHECK(!std::filesystem::exists(proj / L"out_manifest.json"));  // refused before anything was journalled
     }
     if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+#else
+    printf("  (skipped: a destination open without delete sharing is a Windows case)\n");
+#endif
     std::filesystem::remove_all(temp, ec);
 }
 
@@ -700,12 +697,12 @@ void TestEslifyRunLock() {
     auto o = temp / L"out";
     std::filesystem::create_directories(o / L"ESLification");
     int rc = 0;
-    HANDLE h = CreateFileW((o / L"ESLification" / L"run.lock").c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    CHECK(h != INVALID_HANDLE_VALUE);
+    skqe::platform::FileLock held;
+    CHECK(held.Lock(o / L"ESLification" / L"run.lock", false));  // another run holds the lock
     std::string out = E4RunBoth(E4Run(temp, o), &rc);
     CHECK(rc == 2 && out.find("another eslify run") != std::string::npos);
     CHECK(E4Tree(o).size() == 1 && E4Tree(o).count("eslification\\run.lock"));
-    if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+    held.Unlock();
     // The leftover file (its process is gone) is no lock; the run removes it when it ends.
     WriteText(o / L"ESLification" / L"run.lock", "left behind");
     out = E4RunBoth(E4Run(temp, o), &rc);

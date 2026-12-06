@@ -76,10 +76,9 @@ Value RecordsValue(const DependentAnalysis& a) {
 }
 
 std::wstring DefaultPluginsTxt() {
-    wchar_t buf[MAX_PATH * 2];
-    DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, static_cast<DWORD>(std::size(buf)));
-    if (!n || n >= std::size(buf)) return {};
-    fs::path p = fs::path(buf) / L"Skyrim Special Edition" / L"Plugins.txt";
+    const std::wstring local = skqe::platform::GameWindowsFolder("LOCALAPPDATA");  // (Linux: inside the game's Proton prefix)
+    if (local.empty()) return {};
+    fs::path p = fs::path(local) / L"Skyrim Special Edition" / L"Plugins.txt";
     std::error_code ec;
     return fs::exists(p, ec) ? p.wstring() : std::wstring();
 }
@@ -100,7 +99,7 @@ bool WritePlanStamp(const fs::path& planJson) {
 void VerifyTexts(const VerifyReport& rep, const fs::path& planDir, const std::wstring& compacted, std::string* body, std::string* shown) {
     time_t now = time(nullptr);
     tm utc;
-    gmtime_s(&utc, &now);
+    skqe::platform::UtcTime(now, &utc);
     char when[32];
     strftime(when, sizeof when, "%Y-%m-%dT%H:%M:%SZ", &utc);
     *body = std::string("skqe-w eslify verify  ") + when + "\r\nplan: " + Narrow(planDir.wstring()) + "\r\ncompacted: " + Narrow(compacted) + "\r\n";
@@ -154,7 +153,7 @@ int CmdEslifyPlan(const std::vector<std::wstring>& args) {
         } else if (a == L"--overwrite") rq.overwrite = true;
         else if (a == L"--replace-catalog-map") rq.replaceCatalogMap = true;
         else {
-            fprintf(stderr, "eslify plan: unknown option %ls\n", a.c_str());
+            fprintf(stderr, "eslify plan: unknown option %ls\n", PW(a));
             return 2;
         }
     }
@@ -198,12 +197,12 @@ int EslifyPlanCore(const PlanRequest& rq) {
     const fs::path targetPath = PluginPathIn(data, overlay, targetName);
     const fs::path planJson = fs::path(outPlan) / L"plan.json";
     if (fs::exists(planJson, ec) && !overwrite) {
-        fprintf(stderr, "eslify plan: %ls exists (give --overwrite, or another --out-plan)\n", planJson.c_str());
+        fprintf(stderr, "eslify plan: %ls exists (give --overwrite, or another --out-plan)\n", PW(planJson));
         return 2;
     }
     fs::create_directories(skqe::edit::LongPathOf(outPlan), ec);
     if (ec || !fs::is_directory(skqe::edit::LongPathOf(outPlan), ec)) {
-        fprintf(stderr, "eslify plan: cannot make %ls\n", outPlan.c_str());
+        fprintf(stderr, "eslify plan: cannot make %ls\n", PW(outPlan));
         return 2;
     }
 
@@ -223,7 +222,7 @@ int EslifyPlanCore(const PlanRequest& rq) {
     {
         time_t now = time(nullptr);
         tm utc;
-        gmtime_s(&utc, &now);
+        skqe::platform::UtcTime(now, &utc);
         char when[32];
         strftime(when, sizeof when, "%Y-%m-%dT%H:%M:%SZ", &utc);
         out.Set("created", S(when));
@@ -249,7 +248,7 @@ int EslifyPlanCore(const PlanRequest& rq) {
         f.write(text.data(), static_cast<std::streamsize>(text.size()));
         f.close();
         WritePlanStamp(planJson);
-        Say("eslify plan: %s\n  NOT ELIGIBLE (nothing planned; %ls records the reasons)\n", summaryHead.c_str(), planJson.c_str());
+        Say("eslify plan: %s\n  NOT ELIGIBLE (nothing planned; %ls records the reasons)\n", PW(summaryHead), PW(planJson));
         for (const auto& s : stops) Say("  STOP %s%s%s: %s\n", s.code.c_str(), s.plugin.empty() ? "" : " ", s.plugin.c_str(), s.message.c_str());
         return 2;
     };
@@ -697,7 +696,7 @@ int EslifyPlanCore(const PlanRequest& rq) {
         // What the plan stands on: phase 3 and verify refuse when any of it changed (PlanCheck).
         std::string listing, listingSha, err;
         if (!DataListing(data, overlay, &listing, &listingSha)) {
-            fprintf(stderr, "eslify plan: cannot list the plugins of %ls\n", data.c_str());
+            fprintf(stderr, "eslify plan: cannot list the plugins of %ls\n", PW(data));
             return 2;
         }
         const fs::path listingFile = fs::path(outPlan) / L"data_listing.txt";
@@ -708,8 +707,7 @@ int EslifyPlanCore(const PlanRequest& rq) {
         }
         Value in = Value::Map();
         std::string sha;
-        wchar_t exe[MAX_PATH * 4];
-        GetModuleFileNameW(nullptr, exe, static_cast<DWORD>(std::size(exe)));
+        const std::wstring exe = skqe::platform::ExePath();
         if (FileSha256(exe, &sha)) in.Set("exe_sha256", S(sha));
         if (FileSha256(ExeFolder() + L"patterns.json", &sha)) in.Set("patterns_sha256", S(sha));
         std::error_code e2;
@@ -751,7 +749,7 @@ int EslifyPlanCore(const PlanRequest& rq) {
         f.write(text.data(), static_cast<std::streamsize>(text.size()));
         f.close();
         if (!f || !WritePlanStamp(planJson)) {
-            fprintf(stderr, "eslify plan: cannot write %ls\n", planJson.c_str());
+            fprintf(stderr, "eslify plan: cannot write %ls\n", PW(planJson));
             return 2;
         }
     }
@@ -794,8 +792,8 @@ int EslifyPlanCore(const PlanRequest& rq) {
         Say("\n  %zu plugin(s) of Data do not read (not checked for %s):\n", unreadable.size(), targetName.c_str());
         for (size_t i = 0; i < unreadable.size() && i < 10; ++i) Say("    %s\n", unreadable[i].c_str());
     }
-    Say("\n  plan: %ls\n", planJson.c_str());
-    Say("  map: %ls (+ .csv, %s_FormIDMap.txt)\n", mapJson.c_str(), targetName.c_str());
+    Say("\n  plan: %ls\n", PW(planJson));
+    Say("  map: %ls (+ .csv, %s_FormIDMap.txt)\n", PW(mapJson), PW(targetName));
     if (!stops.empty()) {
         Say("\n  NOT ELIGIBLE:\n");
         for (const auto& s : stops) Say("  STOP %s%s%s: %s\n", s.code.c_str(), s.plugin.empty() ? "" : " ", s.plugin.c_str(), s.message.c_str());
@@ -812,7 +810,7 @@ int CmdEslifyVerify(const std::vector<std::wstring>& args) {
     for (size_t i = 0; i < args.size(); ++i) {
         if (args[i] == L"--compacted" && HasValue(args, i)) compacted = args[++i];
         else if (args[i].rfind(L"--", 0) == 0) {
-            fprintf(stderr, "eslify verify: unknown option %ls\n", args[i].c_str());
+            fprintf(stderr, "eslify verify: unknown option %ls\n", PW(args[i]));
             return 2;
         } else planArg = args[i];
     }
@@ -830,11 +828,11 @@ int CmdEslifyVerify(const std::vector<std::wstring>& args) {
     std::string text, err;
     skqe::Value plan;
     if (!ReadFileText(planFile.wstring(), &text) || !skqe::ParseJson(text, &plan, &err)) {
-        fprintf(stderr, "eslify verify: cannot read %ls%s%s\n", planFile.c_str(), err.empty() ? "" : ": ", err.c_str());
+        fprintf(stderr, "eslify verify: cannot read %ls%s%s\n", PW(planFile), err.empty() ? "" : ": ", PW(err));
         return 2;
     }
     if (StrOf(plan, "format") != "skqeedit-eslify-plan") {
-        fprintf(stderr, "eslify verify: %ls is not an eslify plan\n", planFile.c_str());
+        fprintf(stderr, "eslify verify: %ls is not an eslify plan\n", PW(planFile));
         return 2;
     }
     // The project of a run that wrote into an out folder cannot be verified again: the plan no longer describes what the run
@@ -849,7 +847,7 @@ int CmdEslifyVerify(const std::vector<std::wstring>& args) {
                         "eslify verify: %ls is the project of a run that already wrote into its out folder (out_manifest.json, state %s), so its plan no longer describes what the run read: it cannot "
                         "be verified again. The run verified the staged plugins before it wrote anything and re-read every written file against the SHA-256 in out_manifest.json; "
                         "verify a plan made before a run (eslify plan, or the dry-run's project) instead\n",
-                        planDir.c_str(), st.c_str());
+                        PW(planDir), st.c_str());
                 return 2;
             }
         }
@@ -876,8 +874,7 @@ int CmdEslifyVerify(const std::vector<std::wstring>& args) {
         // The plan must still describe Data (the originals, the plugin listing, plugins.txt, the plan's own files, this
         // exe): else nothing is compared.
         std::vector<std::string> problems;
-        wchar_t exe[MAX_PATH * 4];
-        GetModuleFileNameW(nullptr, exe, static_cast<DWORD>(std::size(exe)));
+        const std::wstring exe = skqe::platform::ExePath();
         std::vector<std::string> notes;
         const bool fresh = PlanCheck(plan, planDir.wstring(), exe, ExeFolder() + L"patterns.json", &problems, &notes);
         for (const auto& n : notes) rep.lines.push_back("note  " + n);
@@ -921,21 +918,20 @@ int CmdEslifyPlanCheck(const std::vector<std::wstring>& args) {
     std::string text, err;
     skqe::Value plan;
     if (!ReadFileText(planFile.wstring(), &text) || !skqe::ParseJson(text, &plan, &err)) {
-        fprintf(stderr, "eslify plan-check: cannot read %ls%s%s\n", planFile.c_str(), err.empty() ? "" : ": ", err.c_str());
+        fprintf(stderr, "eslify plan-check: cannot read %ls%s%s\n", PW(planFile), err.empty() ? "" : ": ", PW(err));
         return 2;
     }
     std::vector<std::string> problems;
-    wchar_t exe[MAX_PATH * 4];
-    GetModuleFileNameW(nullptr, exe, static_cast<DWORD>(std::size(exe)));
+    const std::wstring exe = skqe::platform::ExePath();
     if (!BoolOfPlan(plan, "eligible")) problems.push_back("the plan says the plugin is not eligible");
     std::vector<std::string> notes;
     PlanCheck(plan, planDir.wstring(), exe, ExeFolder() + L"patterns.json", &problems, &notes);
     if (problems.empty()) {
-        printf("plan-check: %ls still describes Data\n", planFile.c_str());
+        printf("plan-check: %ls still describes Data\n", PW(planFile));
         for (const auto& n : notes) printf("  note: %s\n", n.c_str());
         return 0;
     }
-    printf("plan-check: %ls is stale or refused:\n", planFile.c_str());
+    printf("plan-check: %ls is stale or refused:\n", PW(planFile));
     for (const auto& p : problems) printf("  %s\n", p.c_str());
     return 2;
 }
@@ -961,6 +957,6 @@ int CmdEslify(const std::vector<std::wstring>& args) {
     if (args[0] == L"scan") return CmdEslifyScan(rest);
     if (args[0] == L"patch") return CmdEslifyPatch(rest);
     if (args[0] == L"check-headers") return CmdEslifyCheckHeaders(rest);
-    fprintf(stderr, "eslify: unknown subcommand %ls (plan, verify, plan-check, run, scan, patch, check-headers)\n", args[0].c_str());
+    fprintf(stderr, "eslify: unknown subcommand %ls (plan, verify, plan-check, run, scan, patch, check-headers)\n", PW(args[0]));
     return 2;
 }

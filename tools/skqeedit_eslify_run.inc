@@ -14,7 +14,7 @@ fs::path LP(const fs::path& p) { return skqe::edit::LongPathOf(p); }
 std::string TimeStampLocal() {
     time_t now = time(nullptr);
     tm lt;
-    localtime_s(&lt, &now);
+    skqe::platform::LocalTime(now, &lt);
     char b[32];
     strftime(b, sizeof b, "%Y%m%d_%H%M%S", &lt);
     return b;
@@ -23,7 +23,7 @@ std::string TimeStampLocal() {
 std::string IsoUtcNow() {
     time_t now = time(nullptr);
     tm utc;
-    gmtime_s(&utc, &now);
+    skqe::platform::UtcTime(now, &utc);
     char b[32];
     strftime(b, sizeof b, "%Y-%m-%dT%H:%M:%SZ", &utc);
     return b;
@@ -73,7 +73,7 @@ bool RunPathOk(const fs::path& p, const char* what = nullptr) {
     if (!what) what = g_who;
     if (!GuardedOutput(what, p.wstring())) return false;
     if (!g_runData.empty() && InsideOrSame(p, fs::path(g_runData))) {
-        fprintf(stderr, "%s %ls: refused: it is inside Data (%ls) once junctions and links are resolved: Data is never written\n", what, p.c_str(), g_runData.c_str());
+        fprintf(stderr, "%s %ls: refused: it is inside Data (%ls) once junctions and links are resolved: Data is never written\n", what, PW(p), PW(g_runData));
         return false;
     }
     return true;
@@ -101,75 +101,65 @@ bool MoveFileTo(const fs::path& from0, const fs::path& to0) {
     std::error_code ec;
     fs::create_directories(to.parent_path(), ec);
     if (Exists(to)) return false;
-    if (MoveFileExW(from.c_str(), to.c_str(), 0)) return true;
-    if (GetLastError() != ERROR_NOT_SAME_DEVICE) return false;
+    namespace pl = skqe::platform;
+    if (pl::MovePath(from, to)) return true;
+    if (!pl::ErrorIsCrossDevice(pl::LastError())) return false;
     const fs::path part = to.wstring() + L".skqe-part";
-    DeleteFileW(part.c_str());
-    if (!CopyFileW(from.c_str(), part.c_str(), TRUE)) return false;
-    if (!MoveFileExW(part.c_str(), to.c_str(), 0)) {
-        DeleteFileW(part.c_str());
+    pl::RemoveFile(part);
+    if (!fs::copy_file(pl::ResolveCase(from), pl::ResolveCase(part), fs::copy_options::none, ec)) return false;
+    if (!pl::MovePath(part, to)) {
+        pl::RemoveFile(part);
         return false;
     }
-    if (!DeleteFileW(from.c_str())) {
-        DeleteFileW(to.c_str());
+    if (!pl::RemoveFile(from)) {
+        pl::RemoveFile(to);
         return false;
     }
     return true;
 }
 
 // Can the file be renamed or deleted right now (nobody holds it open without delete sharing, it is not read-only)?
-bool CanReplace(const fs::path& p0) {
-    const fs::path p = LP(p0);
-    HANDLE h = CreateFileW(p.c_str(), DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return false;
-    CloseHandle(h);
-    return true;
-}
+bool CanReplace(const fs::path& p0) { return skqe::platform::CanReplaceFile(LP(p0)); }
 
-// The text of a Windows error code.
-std::string WinErrorText(DWORD code) {
-    wchar_t buf[512];
-    const DWORD n = FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, nullptr, code, 0, buf, static_cast<DWORD>(std::size(buf)), nullptr);
-    std::wstring w(buf, n);
-    while (!w.empty() && (w.back() == L'\r' || w.back() == L'\n' || w.back() == L' ' || w.back() == L'.')) w.pop_back();
-    return Narrow(w) + " (error " + std::to_string(code) + ")";
-}
+// The text of a system error code.
+std::string WinErrorText(uint32_t code) { return skqe::platform::ErrorText(code) + " (error " + std::to_string(code) + ")"; }
 
 // Test-only fault hooks (SKQE_W_ESLIFY_FAIL_MOVE, SKQE_W_ESLIFY_PATCH_CORRUPT, SKQE_W_ESLIFY_PATCH_TOUCH). They are compiled into every build (the tests run
 // the release skqe-w.exe), so they are inert unless SKQE_W_TEST_HOOKS is exactly "1", and a hook's own value is read strictly: 1 to 9
 // digits and nothing else, with the return value of GetEnvironmentVariableW checked against the buffer.
-bool TestHookNumber(const wchar_t* name, long* out) {
-    wchar_t on[4];
-    const DWORD n1 = skqe::edit::SkqeWEnv(L"SKQE_W_TEST_HOOKS", on, static_cast<DWORD>(std::size(on)));
-    if (n1 != 1 || on[0] != L'1') return false;
-    wchar_t v[16];
-    const DWORD n = skqe::edit::SkqeWEnv(name, v, static_cast<DWORD>(std::size(v)));
-    if (n == 0 || n >= std::size(v) || n > 9) return false;  // unset, empty, or longer than the buffer
-    for (DWORD i = 0; i < n; ++i)
-        if (v[i] < L'0' || v[i] > L'9') return false;
-    *out = wcstol(v, nullptr, 10);
+bool TestHookNumber(const char* name, long* out) {
+    std::wstring on, v;
+    if (!skqe::edit::SkqeWEnv("SKQE_W_TEST_HOOKS", &on) || on != L"1") return false;
+    if (!skqe::edit::SkqeWEnv(name, &v) || v.size() > 9) return false;  // unset, empty, or longer than 9 digits
+    for (wchar_t c : v)
+        if (c < L'0' || c > L'9') return false;
+    *out = wcstol(v.c_str(), nullptr, 10);
     return true;
 }
 
 // One run at a time per out folder: the lock file is held open with no sharing, and is deleted when the handle closes, so a run
 // that dies releases it (a file left behind by a dead process is no lock).
 struct RunLock {
-    HANDLE h = INVALID_HANDLE_VALUE;
-    DWORD error = 0;  // GetLastError() of a failed Take
+    skqe::platform::FileLock lock;
+    fs::path path;
+    uint32_t error = 0;  // the system's error number of a failed Take; kHeld when another run holds the lock
+    static constexpr uint32_t kHeld = 0xFFFFFFFFu;
     bool Take(const fs::path& p0) {
-        const fs::path p = LP(p0);
-        h = CreateFileW(p.c_str(), GENERIC_WRITE | DELETE, 0, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
-        if (h == INVALID_HANDLE_VALUE) {
-            error = GetLastError();
+        path = LP(p0);
+        if (!lock.Lock(path, false)) {
+            error = skqe::platform::Exists(path) ? kHeld : skqe::platform::LastError();
             return false;
         }
-        const std::string who = "eslify run, process " + std::to_string(GetCurrentProcessId()) + "\r\n";
-        DWORD n = 0;
-        WriteFile(h, who.data(), static_cast<DWORD>(who.size()), &n, nullptr);
+        const std::string who = "eslify run, process " + std::to_string(skqe::platform::ProcessId()) + "\r\n";
+        if (FILE* f = skqe::platform::OpenFile(path, "wb")) {
+            fwrite(who.data(), 1, who.size(), f);
+            fclose(f);
+        }
         return true;
     }
     ~RunLock() {
-        if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+        lock.Unlock();
+        if (!path.empty()) skqe::platform::RemoveFile(path);  // (a lock file left behind by a dead process is no lock)
     }
 };
 
@@ -214,7 +204,7 @@ struct RunFile {
 int CheckOutFolder(const char* who, const fs::path& outDir, const std::wstring& data) {
     std::error_code ec;
     if (InsideOrSame(outDir, fs::path(data))) {
-        fprintf(stderr, "%s: --out %ls is inside Data (%ls): the out folder must be a folder of its own; Data is never written\n", who, outDir.c_str(), data.c_str());
+        fprintf(stderr, "%s: --out %ls is inside Data (%ls): the out folder must be a folder of its own; Data is never written\n", who, PW(outDir), PW(data));
         return 2;
     }
     g_runData = data;
@@ -226,7 +216,7 @@ int CheckOutFolder(const char* who, const fs::path& outDir, const std::wstring& 
     const bool outExists = fs::exists(LP(outDir), ec);
     if (ec) {
         // An error is not "missing": the folder cannot be looked at, so nothing is written there.
-        fprintf(stderr, "%s: --out %ls cannot be examined: %s\n", who, outDir.c_str(), ec.message().c_str());
+        fprintf(stderr, "%s: --out %ls cannot be examined: %s\n", who, PW(outDir), PW(ec.message()));
         return 2;
     }
     if (!outExists) {
@@ -235,7 +225,7 @@ int CheckOutFolder(const char* who, const fs::path& outDir, const std::wstring& 
         fine = fs::is_directory(LP(outDir / L"ESLification"), ec) || fs::is_empty(LP(outDir), ec);
     }
     if (!fine) {
-        fprintf(stderr, "%s: --out %ls is refused (it exists, is not empty and has no ESLification\\ folder): --out is required: %s\n", who, outDir.c_str(), kOutSentence);
+        fprintf(stderr, "%s: --out %ls is refused (it exists, is not empty and has no ESLification\\ folder): --out is required: %s\n", who, PW(outDir), kOutSentence);
         return 2;
     }
     return 0;
@@ -248,10 +238,10 @@ int LockOutFolder(const char* who, const fs::path& outDir, RunLock* lock) {
     fs::create_directories(LP(outDir / L"ESLification"), ec);
     if (!lock->Take(outDir / L"ESLification" / L"run.lock")) {
         const fs::path lockPath = outDir / L"ESLification" / L"run.lock";
-        if (lock->error == ERROR_SHARING_VIOLATION)
-            fprintf(stderr, "%s: another eslify run is using %ls (%ls is held open by it): wait for it, or if no run is going on, close whatever holds that file\n", who, outDir.c_str(), lockPath.c_str());
+        if (lock->error == RunLock::kHeld)
+            fprintf(stderr, "%s: another eslify run is using %ls (%ls is held open by it): wait for it, or if no run is going on, close whatever holds that file\n", who, PW(outDir), PW(lockPath));
         else
-            fprintf(stderr, "%s: cannot take the lock file %ls: %s\n", who, lockPath.c_str(), WinErrorText(lock->error).c_str());
+            fprintf(stderr, "%s: cannot take the lock file %ls: %s\n", who, PW(lockPath), WinErrorText(lock->error).c_str());
         return 2;
     }
     for (auto it = fs::directory_iterator(LP(outDir / L"ESLification" / L"projects"), ec); !ec && it != fs::directory_iterator(); it.increment(ec)) {
@@ -268,7 +258,7 @@ int LockOutFolder(const char* who, const fs::path& outDir, RunLock* lock) {
                 "    - with no replaced_sha256: it is a new file; delete it from the out folder if it is there\n"
                 "    - delete any leftover <file>.skqe-part beside a destination (a copy across volumes that was cut short)\n"
                 "  then set \"state\" in that manifest to \"rolled_back\" (or delete the manifest) and run again\n",
-                who, it->path().c_str(), outDir.c_str(), it->path().c_str(), it->path().c_str());
+                who, PW(it->path()), PW(outDir), PW(it->path()), PW(it->path()));
         return 2;
     }
     return 0;
@@ -298,10 +288,10 @@ int CmdEslifyRun(const std::vector<std::wstring>& args) {
             fprintf(stderr, "eslify run: --out is required: %s\n", kOutSentence);
             return 2;
         } else if (a == L"--data" || a == L"--plugin" || a == L"--load-order" || a == L"--pex") {
-            fprintf(stderr, "eslify run: %ls needs a value\n", a.c_str());
+            fprintf(stderr, "eslify run: %ls needs a value\n", PW(a));
             return 2;
         } else if (a.rfind(L"--", 0) == 0) {
-            fprintf(stderr, "eslify run: unknown option %ls\n", a.c_str());
+            fprintf(stderr, "eslify run: unknown option %ls\n", PW(a));
             return 2;
         } else if (planArg.empty()) planArg = a;
         else {
@@ -345,11 +335,11 @@ int CmdEslifyRun(const std::vector<std::wstring>& args) {
         }
         std::string text, err;
         if (!ReadFileText(planFile.wstring(), &text) || !skqe::ParseJson(text, &plan, &err)) {
-            fprintf(stderr, "eslify run: cannot read %ls%s%s\n", planFile.c_str(), err.empty() ? "" : ": ", err.c_str());
+            fprintf(stderr, "eslify run: cannot read %ls%s%s\n", PW(planFile), err.empty() ? "" : ": ", PW(err));
             return 2;
         }
         if (StrOf(plan, "format") != "skqeedit-eslify-plan") {
-            fprintf(stderr, "eslify run: %ls is not an eslify plan\n", planFile.c_str());
+            fprintf(stderr, "eslify run: %ls is not an eslify plan\n", PW(planFile));
             return 2;
         }
         givenPlanDir = planDir;
@@ -393,20 +383,19 @@ int CmdEslifyRun(const std::vector<std::wstring>& args) {
         const std::string ov = StrOf(plan, "overlay");
         if (ov.empty()) {
             fprintf(stderr, "eslify run: %ls was made without --overlay, so it did not read %ls: make the plan with `eslify plan --overlay <out>` or `eslify run --dry-run --out <out>`\n",
-                    planFile.c_str(), outDir.c_str());
+                    PW(planFile), PW(outDir));
             return 2;
         }
         if (!SameFolder(fs::path(Widen(ov)), outDir)) {
-            fprintf(stderr, "eslify run: %ls was made for another out folder (%s), not %ls: plan again for this one\n", planFile.c_str(), ov.c_str(), outDir.c_str());
+            fprintf(stderr, "eslify run: %ls was made for another out folder (%s), not %ls: plan again for this one\n", PW(planFile), PW(ov), PW(outDir));
             return 2;
         }
         if (!usedWhy.empty()) {
-            fprintf(stderr, "eslify run: %ls was already run (%s): the out folder is no longer what it read: plan again (eslify run --dry-run --out <out>)\n", planFile.c_str(), usedWhy.c_str());
+            fprintf(stderr, "eslify run: %ls was already run (%s): the out folder is no longer what it read: plan again (eslify run --dry-run --out <out>)\n", PW(planFile), PW(usedWhy));
             return 2;
         }
         std::vector<std::string> problems, notes;
-        wchar_t exe[MAX_PATH * 4];
-        GetModuleFileNameW(nullptr, exe, static_cast<DWORD>(std::size(exe)));
+        const std::wstring exe = skqe::platform::ExePath();
         if (!BoolOfPlan(plan, "eligible")) {
             problems.push_back("the plan says the plugin is not eligible");
             if (const skqe::Value* sr = plan.Find("stop_reasons"))
@@ -416,12 +405,12 @@ int CmdEslifyRun(const std::vector<std::wstring>& args) {
         }
         PlanCheck(plan, planDir.wstring(), exe, ExeFolder() + L"patterns.json", &problems, &notes);
         if (!problems.empty()) {
-            fprintf(stderr, "eslify run: %ls is stale or refused:\n", planFile.c_str());
+            fprintf(stderr, "eslify run: %ls is stale or refused:\n", PW(planFile));
             for (const auto& p : problems) fprintf(stderr, "  %s\n", p.c_str());
             return 2;
         }
     } else if (!fs::is_directory(fs::path(data), ec)) {
-        fprintf(stderr, "eslify run: --data %ls is not a folder\n", data.c_str());
+        fprintf(stderr, "eslify run: --data %ls is not a folder\n", PW(data));
         return 2;
     }
 
@@ -439,7 +428,7 @@ int CmdEslifyRun(const std::vector<std::wstring>& args) {
     if (!RunPathOk(project / L"run.txt")) return 2;
     fs::create_directories(LP(project), ec);
     if (ec || !fs::is_directory(LP(project), ec)) {
-        fprintf(stderr, "eslify run: cannot make %ls\n", project.c_str());
+        fprintf(stderr, "eslify run: cannot make %ls\n", PW(project));
         return 2;
     }
 
@@ -495,7 +484,7 @@ int CmdEslifyRun(const std::vector<std::wstring>& args) {
         for (const auto& n : names) {
             fs::copy_file(LP(planDir / n), LP(project / n), fs::copy_options::overwrite_existing, ec);
             if (ec) {
-                Say("eslify run: cannot copy %ls into the project folder: %s\n", n.c_str(), ec.message().c_str());
+                Say("eslify run: cannot copy %ls into the project folder: %s\n", PW(n), PW(ec.message()));
                 return finish(2);
             }
         }

@@ -94,7 +94,7 @@ void TestMenuOverwriteFailureKeepsSession() {
     const auto in = temp / L"Test.esp", other = temp / L"Other.esp";
     WriteBytes(in, FlagPlugin());
     const Bytes original = ReadBytes(in);
-    SetFileAttributesW(in.c_str(), FILE_ATTRIBUTE_READONLY);
+    skqe::platform::SetReadOnly(in, true);
     const int n = MenuNumber(in, "Test.esp:000800", "ACBS.Level");
     // A person (--keep-going: the script goes on as a person would): the edit stays, /diff and /ops show it, a save
     // elsewhere has it.
@@ -109,7 +109,7 @@ void TestMenuOverwriteFailureKeepsSession() {
     // A script stops there (exit code 1, the reason on stderr).
     r = RunMenu(L"edit " + Q(in) + L" --form Test.esp:000800 --overwrite", Line(n) + "5\n/save " + Line(in) + "/exit\n");
     CHECK(r.code == 1 && Has(r.err, "not saved"));
-    SetFileAttributesW(in.c_str(), FILE_ATTRIBUTE_NORMAL);
+    skqe::platform::SetReadOnly(in, false);
 }
 
 void TestMenuScriptStops() {
@@ -162,16 +162,15 @@ void TestMenuGuardsAndState() {
     CHECK(Has(r.out, "game's folder"));
     // A hard link of the input is the input (with --overwrite: refused, it would part the two names).
     const auto link = temp / L"Link.esp";
-    CHECK(CreateHardLinkW(link.c_str(), in.c_str(), nullptr) != 0);
+    CHECK(skqe::platform::HardLink(link, in));
     const Bytes original = ReadBytes(in);
     r = RunMenu(L"edit " + Q(in) + L" --form Test.esp:000800 --overwrite --keep-going", Line(n) + "5\n/save " + Line(link) + "/exit\n/exit\n");
     CHECK(r.code == 0 && Has(r.out, "hard link") && ReadBytes(in) == original);
     // The state folder is made when missing; edit_settings.json keeps keys it does not know; a reset that can't be
     // written says so.
-    wchar_t old[MAX_PATH] = {};
-    GetEnvironmentVariableW(L"SKQE_DBQ_STATE", old, MAX_PATH);
+    const std::wstring old = GetEnvW(L"SKQE_DBQ_STATE") ? GetEnvW(L"SKQE_DBQ_STATE") : L"";
     const auto state = temp / L"new" / L"state";
-    SetEnvironmentVariableW(L"SKQE_DBQ_STATE", state.wstring().c_str());
+    PutEnvW(L"SKQE_DBQ_STATE", state.wstring().c_str());
     const auto world = temp / L"World.esp";
     WriteBytes(world, CrossingPlugin());
     const int x = MenuNumber(world, "World.esp:000812", "DATA.pos_x");
@@ -184,16 +183,16 @@ void TestMenuGuardsAndState() {
     // A kept yes (a person; a script ignores kept answers) does not say "written" before the next question is answered.
     r = RunPerson(L"edit " + Q(world) + L" --form World.esp:000812", Line(x) + "-5000\n3\n\n/diff\n/exit\n");
     CHECK(r.code == 0 && !Has(r.out, "written (your saved answer") && Has(r.out, "cell_crossing: yes (your saved answer") && Has(r.out, "no changes"));
-    SetFileAttributesW((state / L"edit_settings.json").c_str(), FILE_ATTRIBUTE_READONLY);
+    skqe::platform::SetReadOnly((state / L"edit_settings.json"), true);
     r = RunMenu(L"edit " + Q(world) + L" --form World.esp:000812", "/prompts reset\n/prompts\n/exit\n");
     CHECK(Has(r.out, "not reset") && Has(r.out, "always yes"));
-    SetFileAttributesW((state / L"edit_settings.json").c_str(), FILE_ATTRIBUTE_NORMAL);
-    SetEnvironmentVariableW(L"SKQE_DBQ_STATE", old);
+    skqe::platform::SetReadOnly((state / L"edit_settings.json"), false);
+    PutEnvW(L"SKQE_DBQ_STATE", old.c_str());
 }
 
 // Two plugins overriding the same NPC_ (Skyrim.esm:000900) in a database: /find opens the row's own plugin's copy.
 void TestMenuFindRowPlugin() {
-    std::filesystem::path skqe = EditExe().parent_path() / L"skqe.exe";
+    std::filesystem::path skqe = EditExe().parent_path() / kSkqeExe;
     if (!std::filesystem::exists(skqe)) {
         printf("  (skqe.exe not built beside the tests: /find row test skipped)\n");
         return;
@@ -210,13 +209,12 @@ void TestMenuFindRowPlugin() {
     WriteBytes(temp / L"plugins.txt", Bytes{'*', 'C', '.', 'e', 's', 'p', '\n', '*', 'T', '.', 'e', 's', 'p', '\n'});
     const auto db = temp / L"x.db";
     {
-        std::wstring cmd = L"\"\"" + skqe.wstring() + L"\" build-db --out " + Q(db) + L" --data " + Q(dir) + L" --load-order " + Q(temp / L"plugins.txt") + L" >nul 2>nul\"";
-        _wsystem(cmd.c_str());
+        std::string ignored;
+        RunCaptured(L"\"" + skqe.wstring() + L"\" build-db --out " + Q(db) + L" --data " + Q(dir) + L" --load-order " + Q(temp / L"plugins.txt"), &ignored, nullptr, true);
     }
     CHECK(std::filesystem::exists(db));
-    wchar_t old[MAX_PATH] = {};
-    GetEnvironmentVariableW(L"SKQE_DBQ_STATE", old, MAX_PATH);
-    SetEnvironmentVariableW(L"SKQE_DBQ_STATE", (temp / L"state").wstring().c_str());  // dbq logs its questions there
+    const std::wstring old = GetEnvW(L"SKQE_DBQ_STATE") ? GetEnvW(L"SKQE_DBQ_STATE") : L"";
+    PutEnvW(L"SKQE_DBQ_STATE", (temp / L"state").wstring().c_str());  // dbq logs its questions there
     // "records in T.esp" (no plugin column: the question's plugin) opens T.esp's copy in a new menu, which reads the
     // next script line (/exit) and comes back.
     MenuRun r = RunMenu(L"edit " + Q(dir / L"C.esp") + L" --form Skyrim.esm:000900 --db " + Q(db), "/find records in T.esp\n1\n/exit\n/exit\n");
@@ -227,7 +225,7 @@ void TestMenuFindRowPlugin() {
     // "records in C.esp": this session.
     r = RunMenu(L"edit " + Q(dir / L"C.esp") + L" --form Skyrim.esm:000900 --db " + Q(db), "/find records in C.esp\n1\n/exit\n");
     CHECK(r.code == 0 && !Has(r.out, "opening") && Has(r.out, "NPC_ FromC"));
-    SetEnvironmentVariableW(L"SKQE_DBQ_STATE", old);
+    PutEnvW(L"SKQE_DBQ_STATE", old.c_str());
 }
 
 void RunEditMenu2Tests() {

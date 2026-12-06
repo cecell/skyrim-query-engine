@@ -1,7 +1,7 @@
 #include "edit/persistence.h"
 #include "db_build.h"
 
-#include <windows.h>
+#include "platform/platform.h"
 
 #include <algorithm>
 #include <atomic>
@@ -41,17 +41,11 @@ std::string HexId(uint32_t v) {
 uint32_t Le32(const uint8_t* p) { return uint32_t(p[0]) | uint32_t(p[1]) << 8 | uint32_t(p[2]) << 16 | uint32_t(p[3]) << 24; }
 
 std::string Utf8(const std::wstring& w) {
-    int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, nullptr, 0, nullptr, nullptr);
-    std::string s(static_cast<size_t>(std::max(n - 1, 0)), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, s.data(), n, nullptr, nullptr);
-    return s;
+    return skqe::platform::ToUtf8(w);
 }
 
 std::wstring Wide(const std::string& s) {
-    int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, nullptr, 0);
-    std::wstring w(static_cast<size_t>(std::max(n - 1, 0)), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, w.data(), n);
-    return w;
+    return skqe::platform::FromUtf8(s);
 }
 
 // A record's subrecords (plain body kept in *scratch). False when it will not inflate or split.
@@ -361,7 +355,7 @@ uint32_t LocalInNames(const std::string& name, const std::vector<std::string>& d
 
 // A plugin's master names from its header alone (the file is not opened as a document). False with *why.
 bool HeaderMasters(const std::wstring& path, std::vector<std::string>* out, std::string* why) {
-    std::ifstream f(path, std::ios::binary);
+    std::ifstream f(skqe::platform::FsPath(path), std::ios::binary);
     uint8_t head[24] = {};
     if (!f.read(reinterpret_cast<char*>(head), 24) || std::memcmp(head, "TES4", 4) != 0) {
         *why = "not a plugin (no TES4 header)";

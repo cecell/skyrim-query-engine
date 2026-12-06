@@ -1,6 +1,6 @@
 #include "edit/nav_scan.h"
 
-#include <windows.h>
+#include "platform/platform.h"
 
 #include <algorithm>
 #include <cctype>
@@ -15,19 +15,11 @@ using navfin::LowerKey;
 namespace {
 
 std::wstring Widen(const std::string& s) {
-    if (s.empty()) return std::wstring();
-    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
-    std::wstring w(static_cast<size_t>(n), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), w.data(), n);
-    return w;
+    return skqe::platform::FromUtf8(s);
 }
 
 std::string Narrow(const std::wstring& w) {
-    if (w.empty()) return std::string();
-    int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
-    std::string s(static_cast<size_t>(n), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), s.data(), n, nullptr, nullptr);
-    return s;
+    return skqe::platform::ToUtf8(w);
 }
 
 uint32_t U32(const uint8_t* p) { return p[0] | p[1] << 8 | p[2] << 16 | static_cast<uint32_t>(p[3]) << 24; }
@@ -81,9 +73,8 @@ void Remember(std::map<std::string, std::string>* proper, const std::string& nam
 namespace {
 // A file identity: its full path, lower case, one kind of separator. A plugin read from bytes is "mem:" and its name.
 std::string PathKey(const std::wstring& path) {
-    wchar_t full[MAX_PATH * 4];
-    const DWORD n = GetFullPathNameW(path.c_str(), static_cast<DWORD>(sizeof(full) / sizeof(full[0])), full, nullptr);
-    std::wstring w = n > 0 && n < sizeof(full) / sizeof(full[0]) ? std::wstring(full, n) : path;
+    std::wstring w = skqe::platform::FullPath(path);
+    if (w.empty()) w = path;
     for (wchar_t& c : w) c = c == L'/' ? L'\\' : static_cast<wchar_t>(std::towlower(c));
     return Narrow(w);
 }
@@ -96,7 +87,7 @@ NavCache::Loaded* NavCache::Get(const std::string& name, std::string* why) {
     std::wstring fixed;
     for (const std::wstring& d : dirs_) {
         const std::wstring p = d + L"\\" + wn;
-        if (GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        if (skqe::platform::Exists(std::filesystem::path(p))) {
             fixed = p;
             break;
         }
@@ -104,7 +95,7 @@ NavCache::Loaded* NavCache::Get(const std::string& name, std::string* why) {
     std::wstring local;
     if (!local_.empty()) {
         const std::wstring p = local_ + L"\\" + wn;
-        if (GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES) local = p;
+        if (skqe::platform::Exists(std::filesystem::path(p))) local = p;
     }
     if (!fixed.empty() && !local.empty() && PathKey(fixed) != PathKey(local)) {
         // Two files of one name: ambiguous only when their bytes differ (a copy of the same file is the same plugin).

@@ -489,7 +489,7 @@ void TestPersistenceScopes() {
               StrAt(*x.Find("referrer"), "form") == "Dep.esp:000801");
     }
     // The database: built by skqe build-db (skqe.exe next to this test exe).
-    const auto skqe = EditExe().parent_path() / L"skqe.exe";
+    const auto skqe = EditExe().parent_path() / kSkqeExe;
     const auto db = dir / L"x.db";
     MenuRun b = RunMenuWith(skqe, L"build-db --out " + Q(db) + L" --data " + Q(data) + L" --load-order " + Q(dir / L"plugins.txt"), "");
     CHECK(b.code == 0 && std::filesystem::exists(db));

@@ -1,7 +1,7 @@
 // check: scan and advise. See check.h.
 #include "edit/check.h"
 
-#include <windows.h>
+#include "platform/platform.h"
 
 #include <algorithm>
 #include <atomic>
@@ -43,18 +43,11 @@ bool EndsWith(const std::string& low, const char* ext) {
 }
 
 std::string Narrow(const std::wstring& w) {
-    if (w.empty()) return {};
-    int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
-    std::string s(static_cast<size_t>(n), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), s.data(), n, nullptr, nullptr);
-    return s;
+    return skqe::platform::ToUtf8(w);
 }
 
 std::wstring Widen(const std::string& s) {
-    int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, nullptr, 0);
-    std::wstring w(static_cast<size_t>(std::max(n - 1, 0)), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, w.data(), n);
-    return w;
+    return skqe::platform::FromUtf8(s);
 }
 
 // The record types whose header flag 0x4000 is Partial Form (the reference flag tables name it on these three only;
@@ -1149,7 +1142,7 @@ CheckReport CheckFile(const std::wstring& path, const EditData& data, const Chec
             rep.skipped.push_back("file: " + why);
             return rep;
         }
-        std::ifstream f(path, std::ios::binary);
+        std::ifstream f(skqe::platform::FsPath(path), std::ios::binary);
         std::vector<uint8_t> head(1 << 20);
         f.read(reinterpret_cast<char*>(head.data()), static_cast<std::streamsize>(head.size()));
         size_t n = static_cast<size_t>(f.gcount());

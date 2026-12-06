@@ -1,9 +1,8 @@
 // Unit tests for the plugin writer, on hand-built plugins.
 //
 //   skqeedit_tests <data folder>   (holds patterns.json, field_order.csv, catalog_open.csv)
-#include <windows.h>
-
 #include "platform/platform.h"
+#include "test_compat.h"
 #include "test_fs.h"
 #include "platform/sqlite_open.h"
 
@@ -39,6 +38,7 @@
 #include "edit/check.h"
 #include "edit/cycles.h"
 #include "edit/env_names.h"
+#include "edit/pw.h"
 #include "edit/eslify.h"
 #include "edit/journal.h"
 #include "edit/eslify_files.h"
@@ -94,14 +94,15 @@ bool MakeTestTemp() {
     std::filesystem::path base = std::filesystem::temp_directory_path();
     for (int attempt = 0; attempt < 100; ++attempt) {
         wchar_t name[64];
-        swprintf(name, 64, L"skqeedit_tests_%lu_%08x", GetCurrentProcessId(), rd());
+        swprintf(name, 64, L"skqeedit_tests_%u_%08x", CurrentProcessId(), rd());
         std::filesystem::path p = base / name;
         std::error_code ec;
         if (std::filesystem::create_directory(p, ec) && !ec) {
             g_testTemp = p;
             std::wstring env = p.wstring();
-            SetEnvironmentVariableW(L"TMP", env.c_str());
-            SetEnvironmentVariableW(L"TEMP", env.c_str());
+            PutEnvW(L"TMP", env.c_str());
+            PutEnvW(L"TEMP", env.c_str());
+            PutEnvW(L"TMPDIR", env.c_str());
             return true;
         }
     }
@@ -1389,19 +1390,17 @@ void TestApplyMapRules() {
 
 // The skqe-w command: --dependents and the map document, on scratch files.
 std::string RunSkqeedit(const std::wstring& args) {
-    wchar_t exe[MAX_PATH];
-    GetModuleFileNameW(nullptr, exe, MAX_PATH);
-    std::filesystem::path p = std::filesystem::path(exe).parent_path() / L"skqe-w.exe";
-    if (!std::filesystem::exists(p)) return {};
-    std::wstring cmd = L"\"\"" + p.wstring() + L"\" " + args + L" 2>nul\"";
-    FILE* f = _wpopen(cmd.c_str(), L"rb");
-    if (!f) return {};
-    std::string out;
-    char buf[4096];
-    size_t n;
-    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) out.append(buf, n);
-    _pclose(f);
-    return out;
+    const std::filesystem::path p = ToolPath(L"skqe-w");
+    if (!skqe::platform::Exists(p)) return {};
+    static std::atomic<unsigned> counter{0};
+    const std::filesystem::path outFile = TestTemp() / (L"run_" + std::to_wstring(++counter) + L".out");
+    const std::filesystem::path errFile = TestTemp() / (L"run_" + std::to_wstring(counter) + L".err");  // (stderr is not returned)
+    skqe::platform::RunCommandLineIO(L"\"" + p.wstring() + L"\" " + args, {}, outFile, errFile, 600000);
+    Bytes o = ReadBytes(outFile.wstring());
+    std::error_code ec;
+    std::filesystem::remove(outFile, ec);
+    std::filesystem::remove(errFile, ec);
+    return std::string(o.begin(), o.end());
 }
 
 Value RunJson(const std::wstring& args) {
@@ -1409,7 +1408,7 @@ Value RunJson(const std::wstring& args) {
     std::string err;
     std::string out = RunSkqeedit(args);
     if (!ParseJson(out, &v, &err)) {
-        printf("  skqe-w %ls: not JSON: %s\n", args.c_str(), out.substr(0, 300).c_str());
+        printf("  skqe-w %ls: not JSON: %s\n", PW(args), PW(out.substr(0, 300)));
         return Value::Map();
     }
     return v;
@@ -2667,25 +2666,13 @@ void TestComposedMap() {
 
 // Runs skqe-w.exe (next to this test exe) with `args`; its exit code (-1 if it could not start).
 int RunTool(const std::wstring& args) {
-    wchar_t self[MAX_PATH];
-    GetModuleFileNameW(nullptr, self, MAX_PATH);
-    std::wstring cmd = L"\"" + (std::filesystem::path(self).parent_path() / L"skqe-w.exe").wstring() + L"\" " + args;
-    SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
-    HANDLE nul = CreateFileW(L"NUL", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_EXISTING, 0, nullptr);
-    STARTUPINFOW si{};
-    si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESTDHANDLES;
-    si.hStdOutput = si.hStdError = nul;
-    PROCESS_INFORMATION pi{};
-    DWORD code = static_cast<DWORD>(-1);
-    if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &si, &pi)) {
-        WaitForSingleObject(pi.hProcess, INFINITE);
-        GetExitCodeProcess(pi.hProcess, &code);
-        CloseHandle(pi.hThread);
-        CloseHandle(pi.hProcess);
-    }
-    CloseHandle(nul);
-    return static_cast<int>(code);
+    const std::wstring cmd = L"\"" + ToolPath(L"skqe-w").wstring() + L"\" " + args;
+    static std::atomic<unsigned> counter{0};
+    const std::filesystem::path outFile = TestTemp() / (L"tool_" + std::to_wstring(++counter) + L".out");
+    const int code = skqe::platform::RunCommandLineIO(cmd, {}, outFile, {}, 600000);
+    std::error_code ec;
+    std::filesystem::remove(outFile, ec);
+    return code;
 }
 
 // change-formid through the CLI: the map document is written before the plugin. When the map can't be written,
@@ -2844,7 +2831,7 @@ void TestSaveGuards() {
         CHECK(why.find("input") != std::string::npos);
         // A hard link of the input is the input.
         auto link = temp / L"Link.esp";
-        CHECK(CreateHardLinkW(link.c_str(), input.c_str(), nullptr));
+        CHECK(skqe::platform::HardLink(link, input));
         CHECK(!ed.Save(link.wstring(), so, &why));
         CHECK(why.find("input") != std::string::npos);
         auto data = temp / L"Skyrim Special Edition" / L"Data";
@@ -3649,9 +3636,7 @@ void TestDeletedCellIsPlain() {
 
 void TestDiffShowsVcBytes() {
     // skqe diff --raw names a record whose header's version-control bytes alone differ (skqe.exe beside this test).
-    wchar_t self[MAX_PATH];
-    GetModuleFileNameW(nullptr, self, MAX_PATH);
-    auto exe = std::filesystem::path(self).parent_path() / L"skqe.exe";
+    auto exe = ToolPath(L"skqe");
     if (!std::filesystem::exists(exe)) {
         printf("skipped: no skqe.exe beside the test\n");
         return;
@@ -3675,9 +3660,9 @@ void TestDiffShowsVcBytes() {
     write(temp / L"a" / L"Test.esp", a);
     write(temp / L"b" / L"Test.esp", b);
     auto out = temp / L"diff.json";
-    std::wstring cmd = L"\"\"" + exe.wstring() + L"\" diff \"" + (temp / L"a" / L"Test.esp").wstring() + L"\" \"" +
-                       (temp / L"b" / L"Test.esp").wstring() + L"\" --raw --out \"" + out.wstring() + L"\"\"";
-    _wsystem(cmd.c_str());
+    std::wstring cmd = L"\"" + exe.wstring() + L"\" diff \"" + (temp / L"a" / L"Test.esp").wstring() + L"\" \"" +
+                       (temp / L"b" / L"Test.esp").wstring() + L"\" --raw --out \"" + out.wstring() + L"\"";
+    skqe::platform::RunCommandLineIO(cmd, {}, temp / L"diff.stdout", {}, 600000);
     std::ifstream in(out, std::ios::binary);
     std::string json((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
     in.close();
@@ -5218,7 +5203,7 @@ void WriteFile(const std::filesystem::path& p, const Bytes& b) {
 
 void TestUpgradeWithMasters() {
     namespace fs = std::filesystem;
-    fs::path dir = TestTemp() / ("skqeedit_upgrade_test_" + std::to_string(GetCurrentProcessId()));
+    fs::path dir = TestTemp() / ("skqeedit_upgrade_test_" + std::to_string(CurrentProcessId()));
     fs::create_directories(dir);
     auto masterFile = [](const std::vector<std::string>& masters, const Bytes& groups) {
         Bytes tes4 = Sub("HEDR", Hedr(1.71f, 1, 0x800));
@@ -7827,9 +7812,9 @@ void TestRegenerateLocations() {
 
 }  // namespace
 
-int wmain(int argc, wchar_t** argv) {
+int TestsMain(int argc, wchar_t** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);  // a crash in a test must not lose the lines before it
-    std::wstring folder = argc > 1 ? std::wstring(argv[1]) + L"\\" : L".\\";
+    std::wstring folder = (argc > 1 ? std::wstring(argv[1]) : std::wstring(L".")) + skqe::platform::kSep;
     g_testDataDir = folder;
     if (!MakeTestTemp()) {
         printf("cannot make a temporary folder for the tests\n");
@@ -7838,20 +7823,19 @@ int wmain(int argc, wchar_t** argv) {
     // The tests never see the user's own %LOCALAPPDATA% (the game's plugins.txt that eslify falls back to, skqe's settings
     // and history): an empty folder of the temp folder stands in for it, for this process and every tool it starts.
     {
-        wchar_t buf[1024];
-        const DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, 1024);
-        if (n && n < 1024) g_realLocalAppData = buf;
+        g_realLocalAppData = skqe::platform::LocalAppDataDir();
         const auto local = TestTemp() / L"localappdata";
         std::error_code lec;
         std::filesystem::create_directories(local, lec);
-        SetEnvironmentVariableW(L"LOCALAPPDATA", local.c_str());
+        PutEnvW(L"LOCALAPPDATA", local.wstring().c_str());
+        PutEnvW(L"XDG_DATA_HOME", local.wstring().c_str());  // (Linux: where the per-user data lives)
         // ... nor a journal the user's shell names: no test writes into a real journal
-        SetEnvironmentVariableW(L"SKQE_W_JOURNAL", nullptr);
-        SetEnvironmentVariableW(L"SKQE_W_JOURNAL_RECORDS", nullptr);
+        PutEnvW(L"SKQE_W_JOURNAL", nullptr);
+        PutEnvW(L"SKQE_W_JOURNAL_RECORDS", nullptr);
     }
     std::string text, err;
     {
-        std::ifstream f(folder + L"patterns.json", std::ios::binary);
+        std::ifstream f(skqe::platform::FsPath(folder + L"patterns.json"), std::ios::binary);
         text.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
     }
     if (!g_catalog.Load(text, &err)) {
@@ -7862,14 +7846,14 @@ int wmain(int argc, wchar_t** argv) {
         printf("%s\n", err.c_str());
         return 2;
     }
-    if (_wgetenv(L"SKQE_ONLY_ESLIFY4")) {
+    if (GetEnvW(L"SKQE_ONLY_ESLIFY4")) {
         // Run just the eslify run tests (a quick loop while working on them).
         RunEslify4Tests();
         RemoveTestTemp();
         printf("%d passed, %d failed\n", g_passed, g_failed);
         return g_failed ? 1 : 0;
     }
-    if (_wgetenv(L"SKQE_ONLY_JOURNAL")) {
+    if (GetEnvW(L"SKQE_ONLY_JOURNAL")) {
         // Run just the journal tests (a quick loop while working on them).
         RunJournalTests();
         RunRenameTests();
@@ -7877,27 +7861,27 @@ int wmain(int argc, wchar_t** argv) {
         printf("%d passed, %d failed\n", g_passed, g_failed);
         return g_failed ? 1 : 0;
     }
-    if (_wgetenv(L"SKQE_ONLY_NIF")) {
+    if (GetEnvW(L"SKQE_ONLY_NIF")) {
         // Run just the NIF library tests (a quick loop while working on them).
         nif_tests::RunNifTests();
         RemoveTestTemp();
         printf("%d passed, %d failed\n", g_passed, g_failed);
         return g_failed ? 1 : 0;
     }
-    if (_wgetenv(L"SKQE_ONLY_ESLIFY5")) {
+    if (GetEnvW(L"SKQE_ONLY_ESLIFY5")) {
         // Run just the files-outside-the-plugins tests (a quick loop while working on them).
         TestEslifyFiles();
         RemoveTestTemp();
         printf("%d passed, %d failed\n", g_passed, g_failed);
         return g_failed ? 1 : 0;
     }
-    if (_wgetenv(L"SKQE_ONLY_ESLIFY6")) {
+    if (GetEnvW(L"SKQE_ONLY_ESLIFY6")) {
         TestEslifyRunOutside();
         RemoveTestTemp();
         printf("%d passed, %d failed\n", g_passed, g_failed);
         return g_failed ? 1 : 0;
     }
-    if (_wgetenv(L"SKQE_ONLY_ESLIFY8")) {
+    if (GetEnvW(L"SKQE_ONLY_ESLIFY8")) {
         TestEslifyFixes();
         TestEslifySeq();
         TestEslifyScanPatch();
@@ -7905,13 +7889,13 @@ int wmain(int argc, wchar_t** argv) {
         printf("%d passed, %d failed\n", g_passed, g_failed);
         return g_failed ? 1 : 0;
     }
-    if (_wgetenv(L"SKQE_ONLY_NAVNVPP")) {
+    if (GetEnvW(L"SKQE_ONLY_NAVNVPP")) {
         navnvpp_tests::RunNavNvppTests();
         RemoveTestTemp();
         printf("%d passed, %d failed\n", g_passed, g_failed);
         return g_failed ? 1 : 0;
     }
-    if (_wgetenv(L"SKQE_ONLY_NAVINT")) {
+    if (GetEnvW(L"SKQE_ONLY_NAVINT")) {
         // Run just the navmesh integrity tests (a quick loop while working on them).
         navint_tests::RunNavIntegrityTests();
         navscan_tests::RunNavScanTests();
@@ -7919,42 +7903,42 @@ int wmain(int argc, wchar_t** argv) {
         printf("%d passed, %d failed\n", g_passed, g_failed);
         return g_failed ? 1 : 0;
     }
-    if (_wgetenv(L"SKQE_ONLY_PROFILE")) {
+    if (GetEnvW(L"SKQE_ONLY_PROFILE")) {
         // Run just the mod profile tests (a quick loop while working on them).
         profile_tests::RunProfileTests();
         RemoveTestTemp();
         printf("%d passed, %d failed\n", g_passed, g_failed);
         return g_failed ? 1 : 0;
     }
-    if (_wgetenv(L"SKQE_ONLY_CKREGEN")) {
+    if (GetEnvW(L"SKQE_ONLY_CKREGEN")) {
         // Run just the regenerated-data tests (seq, regenerate): a quick loop while working on them.
         RunCkRegenTests();
         RemoveTestTemp();
         printf("%d passed, %d failed\n", g_passed, g_failed);
         return g_failed ? 1 : 0;
     }
-    if (_wgetenv(L"SKQE_ONLY_DECISIONS")) {
+    if (GetEnvW(L"SKQE_ONLY_DECISIONS")) {
         // Run just the patch decision tests (a quick loop while working on them).
         decisions_tests::RunDecisionTests();
         RemoveTestTemp();
         printf("%d passed, %d failed\n", g_passed, g_failed);
         return g_failed ? 1 : 0;
     }
-    if (_wgetenv(L"SKQE_ONLY_DOORMARK")) {
+    if (GetEnvW(L"SKQE_ONLY_DOORMARK")) {
         // Run just the door marker tests (a quick loop while working on them).
         navmark_tests::RunDoorMarkerTests();
         RemoveTestTemp();
         printf("%d passed, %d failed\n", g_passed, g_failed);
         return g_failed ? 1 : 0;
     }
-    if (_wgetenv(L"SKQE_ONLY_CW")) {
+    if (GetEnvW(L"SKQE_ONLY_CW")) {
         // Just the count-width tests (a quick loop while working on them).
         RunCountWidthTests();
         RemoveTestTemp();
         printf("%d passed, %d failed\n", g_passed, g_failed);
         return g_failed ? 1 : 0;
     }
-    if (_wgetenv(L"SKQE_ONLY_CRASH")) {
+    if (GetEnvW(L"SKQE_ONLY_CRASH")) {
         // Just the crash-rule tests (a quick loop while working on them).
         RunCrashRuleTests();
         RunEcznTests();
@@ -7962,7 +7946,7 @@ int wmain(int argc, wchar_t** argv) {
         printf("%d passed, %d failed\n", g_passed, g_failed);
         return g_failed ? 1 : 0;
     }
-    if (_wgetenv(L"SKQE_ONLY_COUNTS")) {
+    if (GetEnvW(L"SKQE_ONLY_COUNTS")) {
         // Run just the count and condition tests (a quick loop while working on them).
         RunVmadCtdaTests();
         RunCountTests();
@@ -7971,13 +7955,13 @@ int wmain(int argc, wchar_t** argv) {
         printf("%d passed, %d failed\n", g_passed, g_failed);
         return g_failed ? 1 : 0;
     }
-    if (_wgetenv(L"SKQE_ONLY_NAVPRIMS")) {
+    if (GetEnvW(L"SKQE_ONLY_NAVPRIMS")) {
         navprims_tests::RunNavPrimsTests();
         RemoveTestTemp();
         printf("%d passed, %d failed\n", g_passed, g_failed);
         return g_failed ? 1 : 0;
     }
-    if (_wgetenv(L"SKQE_ONLY_NAVFINALIZE")) {
+    if (GetEnvW(L"SKQE_ONLY_NAVFINALIZE")) {
         // Run just the finalize-navmesh tests (a quick loop while working on them).
         navfin_tests::RunNavFinalizeTests();
         navops_tests::RunNavOpsTests();
@@ -8017,7 +8001,7 @@ int wmain(int argc, wchar_t** argv) {
     TestEslifyRound3();
     TestEslifyFallbackDependents();
     TestEslifyForceScope();
-    if (_wgetenv(L"SKQE_ONLY_ESLIFY3")) {
+    if (GetEnvW(L"SKQE_ONLY_ESLIFY3")) {
         // Run just the review-round tests (a quick loop while fixing them).
         TestEslifyMapRows();
         TestEslifyReviewPlan();
@@ -8197,3 +8181,16 @@ int wmain(int argc, wchar_t** argv) {
     printf("%d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? 1 : 0;
 }
+
+#ifdef _WIN32
+int wmain(int argc, wchar_t** argv) { return TestsMain(argc, argv); }
+#else
+// Linux: the arguments are UTF-8; the tests take them wide, as on Windows.
+int main(int argc, char** argv) {
+    std::vector<std::wstring> args = skqe::platform::Arguments(argc, argv);
+    std::vector<wchar_t*> wargv;
+    for (auto& a : args) wargv.push_back(a.data());
+    wargv.push_back(nullptr);
+    return TestsMain(argc, wargv.data());
+}
+#endif

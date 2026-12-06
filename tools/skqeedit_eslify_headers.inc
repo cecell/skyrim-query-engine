@@ -40,7 +40,7 @@ int CmdEslifyCheckHeaders(const std::vector<std::wstring>& args) {
         else if (a == L"--csv" && HasValue(args, i)) csvPath = args[++i];
         else if (a == L"--all-plugins") allPlugins = true;
         else {
-            fprintf(stderr, "eslify check-headers: unknown option %ls\n", a.c_str());
+            fprintf(stderr, "eslify check-headers: unknown option %ls\n", PW(a));
             return 2;
         }
     }
@@ -121,10 +121,10 @@ int CmdEslifyCheckHeaders(const std::vector<std::wstring>& args) {
         std::ofstream f{fs::path(csvPath), std::ios::binary | std::ios::trunc};
         f.write(csv.data(), static_cast<std::streamsize>(csv.size()));
         if (!f) {
-            fprintf(stderr, "eslify check-headers: cannot write %ls\n", csvPath.c_str());
+            fprintf(stderr, "eslify check-headers: cannot write %ls\n", PW(csvPath));
             return 2;
         }
-        printf("CSV: %ls\n", csvPath.c_str());
+        printf("CSV: %ls\n", PW(csvPath));
     }
     return 0;
 }

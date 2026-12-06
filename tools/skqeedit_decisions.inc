@@ -21,8 +21,8 @@ int CmdPatchDecisions(const std::vector<std::wstring>& args) {
         else if (a == L"--load-order" && more) loadOrder = args[++i];
         else if (a == L"--ccc" && more) ccc = args[++i];
         else if (a == L"--slice" && more) slice = Narrow(args[++i]);
-        else if (a == L"--threads" && more) threads = static_cast<unsigned>(_wtoi(args[++i].c_str()));
-        else if (a == L"--max-value-bytes" && more) ro.scan.maxValueBytes = static_cast<size_t>(std::max(16, _wtoi(args[++i].c_str())));
+        else if (a == L"--threads" && more) threads = static_cast<unsigned>(skqe::platform::WToI(args[++i].c_str()));
+        else if (a == L"--max-value-bytes" && more) ro.scan.maxValueBytes = static_cast<size_t>(std::max(16, skqe::platform::WToI(args[++i].c_str())));
         else if (a == L"--all") all = true;
         else if (a == L"--append") append = true;
         else if (a == L"--list" && more) {
@@ -38,9 +38,9 @@ int CmdPatchDecisions(const std::vector<std::wstring>& args) {
                 fprintf(stderr, "patch-decisions: --shard i/n with 0 <= i < n\n");
                 return 2;
             }
-            shard = _wtoi(v.substr(0, s).c_str()), shards = _wtoi(v.substr(s + 1).c_str());
+            shard = skqe::platform::WToI(v.substr(0, s).c_str()), shards = skqe::platform::WToI(v.substr(s + 1).c_str());
         } else if (a.rfind(L"--", 0) == 0) {
-            fprintf(stderr, "patch-decisions: unknown option %ls\n", a.c_str());
+            fprintf(stderr, "patch-decisions: unknown option %ls\n", PW(a));
             return 2;
         } else Collect(a, &files);
     }
@@ -101,14 +101,14 @@ int CmdPatchDecisions(const std::vector<std::wstring>& args) {
     }
     printf("patch-decisions: %zu plugin(s) scanned (%llu override records, %llu field rows), %zu skipped, %zu not subjects, %zu not read, %.0f s, database %ls\n",
            rr.scanned, static_cast<unsigned long long>(rr.records), static_cast<unsigned long long>(rr.fields), rr.skipped, rr.notSubject, rr.failed,
-           std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), dbPath.c_str());
+           std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), PW(dbPath));
     if (!csvDir.empty()) {
         std::string err;
         if (!skqe::decisions::WriteSummaries(dbPath, csvDir, &err)) {
             fprintf(stderr, "patch-decisions: %s\n", err.c_str());
             return 2;
         }
-        printf("patch-decisions: summaries in %ls\n", csvDir.c_str());
+        printf("patch-decisions: summaries in %ls\n", PW(csvDir));
     }
     return rr.failed && !rr.scanned ? 1 : 0;
 }

@@ -1,7 +1,5 @@
 // ESLification, the files outside the plugins. Included at the end of eslify.cpp (see eslify_files.h).
 
-#include <shlobj.h>
-
 #include <regex>
 #include <sstream>
 #include <set>
@@ -25,19 +23,11 @@ std::string ToLower(std::string s) {
 }
 
 std::wstring WideOf(const std::string& s) {
-    if (s.empty()) return std::wstring();
-    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
-    std::wstring w(static_cast<size_t>(n), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), w.data(), n);
-    return w;
+    return skqe::platform::FromUtf8(s);
 }
 
 std::string NarrowOf(const std::wstring& w) {
-    if (w.empty()) return std::string();
-    int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
-    std::string s(static_cast<size_t>(n), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), s.data(), n, nullptr, nullptr);
-    return s;
+    return skqe::platform::ToUtf8(w);
 }
 
 std::string Backslashes(std::string s) {
@@ -47,15 +37,13 @@ std::string Backslashes(std::string s) {
 }
 
 std::string Sha256Of(const uint8_t* d, size_t n) {
-    BCRYPT_ALG_HANDLE alg = nullptr;
-    if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) != 0) return std::string();
-    uint8_t h[32];
-    const bool ok = BCryptHash(alg, nullptr, 0, const_cast<PUCHAR>(d), static_cast<ULONG>(n), h, 32) == 0;
-    BCryptCloseAlgorithmProvider(alg, 0);
-    if (!ok) return std::string();
+    skqe::platform::Sha256 hash;
+    hash.Add(d, n);
+    const std::string raw = hash.Finish();
+    if (raw.size() != 32) return std::string();
     std::string out;
     char b[4];
-    for (uint8_t x : h) {
+    for (unsigned char x : raw) {
         snprintf(b, sizeof b, "%02X", x);
         out += b;
     }
@@ -66,27 +54,10 @@ std::string Sha256Of(const std::vector<uint8_t>& v) { return Sha256Of(v.data(), 
 std::string Sha256Of(const std::string& v) { return Sha256Of(reinterpret_cast<const uint8_t*>(v.data()), v.size()); }
 
 // A path in the \\?\ form, so that names past 260 characters read and write. A path that cannot be made absolute stays as it is.
-fs::path LongPath(const fs::path& p) {
-    std::error_code ec;
-    fs::path a = fs::absolute(p, ec);
-    if (ec) return p;
-    a = a.lexically_normal();
-    a.make_preferred();
-    const std::wstring w = a.wstring();
-    if (w.rfind(L"\\\\?\\", 0) == 0) return a;
-    if (w.rfind(L"\\\\", 0) == 0) return fs::path(L"\\\\?\\UNC\\" + w.substr(2));
-    return fs::path(L"\\\\?\\" + w);
-}
+fs::path LongPath(const fs::path& p) { return skqe::platform::LongFsPath(p); }
 
 // Names inside archives and plugins.txt are in the system code page; everything here is UTF-8.
-std::wstring AcpToWide(const std::string& s) {
-    if (s.empty()) return std::wstring();
-    int n = MultiByteToWideChar(CP_ACP, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
-    if (n <= 0) return std::wstring();
-    std::wstring w(static_cast<size_t>(n), L'\0');
-    MultiByteToWideChar(CP_ACP, 0, s.data(), static_cast<int>(s.size()), w.data(), n);
-    return w;
-}
+std::wstring AcpToWide(const std::string& s) { return skqe::platform::FromAnsi(s); }
 
 bool ReadAll(const fs::path& p, std::vector<uint8_t>* out, std::string* error) {
     out->clear();
@@ -287,11 +258,8 @@ std::vector<std::wstring> IniArchiveLists(const std::wstring& iniDir) {
     if (!iniDir.empty()) {
         dirs.push_back(fs::path(iniDir));
     } else {
-        PWSTR docs = nullptr;
-        if (SHGetKnownFolderPath(FOLDERID_Documents, 0, nullptr, &docs) == S_OK && docs) {
-            dirs.push_back(fs::path(docs) / L"My Games" / L"Skyrim Special Edition");
-            CoTaskMemFree(docs);
-        }
+        const std::wstring docs = skqe::platform::GameWindowsFolder("DOCUMENTS");
+        if (!docs.empty()) dirs.push_back(fs::path(docs) / L"My Games" / L"Skyrim Special Edition");
     }
     std::string list1, list2;
     bool set1 = false, set2 = false;
@@ -1442,17 +1410,17 @@ std::string RenamedVoiceFile(const std::string& fileName, const std::map<uint32_
 
 // ---- Scripts (pex) ----------------------------------------------------------------------------------------------------
 
+std::string PexName() { return "pex" + skqe::platform::ToUtf8(skqe::platform::kExeSuffix); }
+std::string ProgramName() { return "skqe-w" + skqe::platform::ToUtf8(skqe::platform::kExeSuffix); }
+
 std::wstring FindPexExe(const std::wstring& explicitPath, const std::wstring& exeDir) {
     std::error_code ec;
     if (!explicitPath.empty()) return std::filesystem::is_regular_file(explicitPath, ec) ? explicitPath : std::wstring();
     if (!exeDir.empty()) {
-        std::filesystem::path p = std::filesystem::path(exeDir) / L"pex.exe";
+        std::filesystem::path p = std::filesystem::path(exeDir) / (std::wstring(L"pex") + skqe::platform::kExeSuffix);
         if (std::filesystem::is_regular_file(p, ec)) return p.wstring();
     }
-    wchar_t buf[MAX_PATH * 2];
-    DWORD n = SearchPathW(nullptr, L"pex.exe", nullptr, static_cast<DWORD>(sizeof(buf) / sizeof(buf[0])), buf, nullptr);
-    if (n > 0 && n < sizeof(buf) / sizeof(buf[0])) return std::wstring(buf, n);
-    return std::wstring();
+    return skqe::platform::FindOnPath(L"pex");  // (pex.exe on Windows, pex on Linux)
 }
 
 bool ParsePexLog(const std::string& text, PexLog* out) {
@@ -1555,77 +1523,9 @@ std::string SourceLabel(const std::string& origin, const std::string& source) {
 
 bool RunProgram(const std::wstring& exe, const std::vector<std::wstring>& args, const std::wstring& outFile, uint32_t timeoutMs, int* code,
                 bool* timedOut, std::string* error) {
-    using namespace eslfiles;
-    if (timedOut) *timedOut = false;
-    SECURITY_ATTRIBUTES sa{sizeof sa, nullptr, TRUE};
-    HANDLE h = CreateFileW(outFile.c_str(), GENERIC_WRITE, FILE_SHARE_READ, &sa, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (h == INVALID_HANDLE_VALUE) {
-        if (error) *error = "cannot create " + NarrowOf(outFile);
-        return false;
-    }
-    std::wstring cmd = QuoteArg(exe);
-    for (const auto& a : args) cmd += L" " + QuoteArg(a);
-    STARTUPINFOW si{};
-    si.cb = sizeof si;
-    si.dwFlags = STARTF_USESTDHANDLES;
-    si.hStdOutput = h;
-    si.hStdError = h;
-    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
-    PROCESS_INFORMATION pi{};
-    std::vector<wchar_t> buf(cmd.begin(), cmd.end());
-    buf.push_back(0);
-    // A job object of our own, set to kill what is in it when closed: the program and whatever it starts end with this call, and
-    // nothing else is touched. Started suspended so it is in the job before it runs.
-    HANDLE job = CreateJobObjectW(nullptr, nullptr);
-    if (job) {
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION li{};
-        li.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        if (!SetInformationJobObject(job, JobObjectExtendedLimitInformation, &li, sizeof li)) {
-            CloseHandle(job);
-            job = nullptr;
-        }
-    }
-    BOOL ok = CreateProcessW(exe.c_str(), buf.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW | CREATE_SUSPENDED, nullptr, nullptr, &si, &pi);
-    if (!ok) {
-        const DWORD le = GetLastError();
-        CloseHandle(h);
-        if (job) CloseHandle(job);
-        if (error) *error = "cannot start " + NarrowOf(exe) + " (error " + std::to_string(le) + ")";
-        return false;
-    }
-    if (job && !AssignProcessToJobObject(job, pi.hProcess)) {
-        CloseHandle(job);
-        job = nullptr;
-    }
-    ResumeThread(pi.hThread);
-    auto stop = [&] {
-        if (job) TerminateJobObject(job, 1);
-        else TerminateProcess(pi.hProcess, 1);  // the process this call started, by its handle
-        WaitForSingleObject(pi.hProcess, 10000);
-    };
-    const DWORD waited = WaitForSingleObject(pi.hProcess, timeoutMs);
-    if (waited == WAIT_FAILED) {
-        const DWORD le = GetLastError();
-        stop();
-        CloseHandle(pi.hProcess);
-        CloseHandle(pi.hThread);
-        CloseHandle(h);
-        if (job) CloseHandle(job);
-        if (error) *error = "waiting for " + NarrowOf(exe) + " failed (error " + std::to_string(le) + "); it was stopped";
-        return false;
-    }
-    if (waited == WAIT_TIMEOUT) {
-        stop();
-        if (timedOut) *timedOut = true;
-    }
-    DWORD ec = 0;
-    GetExitCodeProcess(pi.hProcess, &ec);
-    CloseHandle(pi.hProcess);
-    CloseHandle(pi.hThread);
-    CloseHandle(h);
-    if (job) CloseHandle(job);  // kill-on-close: nothing the program left running outlives this call
-    *code = static_cast<int>(ec);
-    return true;
+    std::vector<std::wstring> all{exe};
+    all.insert(all.end(), args.begin(), args.end());
+    return skqe::platform::RunWithTimeout(all, outFile, timeoutMs, code, timedOut, error);
 }
 
 void CheckPexOutputs(const PexLog& log, const std::vector<std::string>& producedLower, std::vector<std::string>* keepLower,
@@ -1651,12 +1551,12 @@ bool RunPexPatch(const PexOptions& opt, PexResult* out) {
     *out = PexResult();
     std::error_code ec;
     if (opt.pexExe.empty() || !fs::is_regular_file(opt.pexExe, ec)) {
-        out->errors.push_back("pex.exe not found");
+        out->errors.push_back(PexName() + " not found");
         return false;
     }
     fs::path parent = opt.tempParent.empty() ? fs::temp_directory_path(ec) : fs::path(opt.tempParent);
     static unsigned counter = 0;
-    const std::wstring stem = L"skqe_pex_" + std::to_wstring(GetCurrentProcessId()) + L"_" + std::to_wstring(GetTickCount64()) + L"_" + std::to_wstring(++counter);
+    const std::wstring stem = L"skqe_pex_" + std::to_wstring(skqe::platform::ProcessId()) + L"_" + std::to_wstring(skqe::platform::TickMs()) + L"_" + std::to_wstring(++counter);
     fs::path scratch = parent / stem;
     fs::path scripts = scratch / L"scripts";
     const fs::path scratchState = parent / (stem + L".pexpatch.state"), stdoutPath = parent / (stem + L".stdout.txt"), tmpLog = parent / (stem + L".log");
@@ -2098,8 +1998,8 @@ bool RunOutsideFiles(const OutsideContext& ctx, OutsideResult* out) {
         pex = FindPexExe(ctx.pexExe, ctx.exeDir);
         std::error_code e2;
         if (pex.empty()) {
-            if (!ctx.scanMode) return fail("pex.exe not found (give --pex, put it next to skqe-w.exe or on PATH), or run with --no-scripts");
-            out->notes.push_back("scripts: not checked (pex.exe not found: give --pex, or --no-scripts)");
+            if (!ctx.scanMode) return fail(PexName() + " not found (give --pex, put it next to " + ProgramName() + " or on PATH), or run with --no-scripts");
+            out->notes.push_back("scripts: not checked (" + PexName() + " not found: give --pex, or --no-scripts)");
             scriptsOn = false;
         } else if (ctx.catalogMapPath.empty() || !fs::is_regular_file(LongPathOf(fs::path(ctx.catalogMapPath)), e2)) {
             if (!ctx.scanMode) return fail("the catalog map for pex is missing: " + NarrowOf(ctx.catalogMapPath));

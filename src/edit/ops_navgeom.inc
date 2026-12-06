@@ -287,7 +287,7 @@
         auto f = std::make_shared<NavFile>();
         f->name = name;
         const std::wstring p = e.dataDir_ + L"\\" + WidenUtf8(name);
-        if (GetFileAttributesW(p.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        if (!skqe::platform::Exists(std::filesystem::path(p))) {
             f->error = "was not found in the data folder";
         } else {
             std::string err;

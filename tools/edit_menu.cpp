@@ -11,7 +11,7 @@
 // State: edit_history.jsonl (inputs) and edit_settings.json (answers kept for questions) in the dbq state folder.
 #include "edit_menu.h"
 
-#include <windows.h>
+#include "platform/platform.h"
 
 #include <algorithm>
 #include <cmath>
@@ -31,6 +31,7 @@
 #include "edit/document.h"
 #include "edit/journal.h"
 #include "edit/ops.h"
+#include "edit/pw.h"
 #include "pattern_engine.h"
 #include "pattern_value.h"
 
@@ -66,9 +67,7 @@ std::string Str(const Value& v, const char* key) {
 bool AllDigits(const std::string& s) { return !s.empty() && s.find_first_not_of("0123456789") == std::string::npos; }
 
 std::wstring ExeFolder() {
-    wchar_t buf[4096];
-    GetModuleFileNameW(nullptr, buf, 4096);
-    return fs::path(buf).parent_path().wstring();
+    return fs::path(skqe::platform::ExePath()).parent_path().wstring();
 }
 
 bool ReadText(const fs::path& p, std::string* out) {
@@ -80,17 +79,7 @@ bool ReadText(const fs::path& p, std::string* out) {
 
 // Whether input comes from a person: a console, or a mintty / msys terminal (Git Bash without winpty: a named pipe
 // called \msys-...-ptyN-from-master). Anything else is a script. Not in the console module (noted for it).
-bool InputIsPerson() {
-    HANDLE in = GetStdHandle(STD_INPUT_HANDLE);
-    DWORD mode = 0;
-    if (GetConsoleMode(in, &mode)) return true;
-    if (GetFileType(in) != FILE_TYPE_PIPE) return false;
-    alignas(FILE_NAME_INFO) char buf[sizeof(FILE_NAME_INFO) + 1024 * sizeof(wchar_t)] = {};
-    if (!GetFileInformationByHandleEx(in, FileNameInfo, buf, sizeof(buf) - sizeof(wchar_t))) return false;
-    const auto* info = reinterpret_cast<const FILE_NAME_INFO*>(buf);
-    const std::wstring name(info->FileName, info->FileNameLength / sizeof(wchar_t));
-    return name.find(L"msys-") != std::wstring::npos && name.find(L"-pty") != std::wstring::npos;
-}
+bool InputIsPerson() { return skqe::platform::StdinIsPerson(); }
 
 // ---------------------------------------------------------------- the record's values
 
@@ -253,7 +242,7 @@ void AppendHistory(const std::wstring& plugin, const std::string& form, const st
     char t[32];
     std::time_t now = std::time(nullptr);
     std::tm tm{};
-    localtime_s(&tm, &now);
+    skqe::platform::LocalTime(now, &tm);
     strftime(t, sizeof t, "%Y-%m-%dT%H:%M:%S", &tm);
     v.Set("time", Value::Str(t));
     v.Set("plugin", Value::Str(N(plugin)));
@@ -294,51 +283,11 @@ bool SaveAnswers(const std::map<std::string, std::string>& a) {
 
 // ---------------------------------------------------------------- processes
 
-std::wstring Quote(const std::wstring& s) {
-    std::wstring q = L"\"";
-    for (wchar_t c : s) {
-        if (c == L'"') q += L'\\';
-        q += c;
-    }
-    return q + L"\"";
-}
-
-// Runs a command line; stdout captured into *out when given (else inherited, as is stdin: the same console).
+// Runs a program; stdout captured into *out when given (else inherited, as is stdin: the same console).
 // Its exit code, or -1 when it did not start.
-int RunProcess(const std::wstring& cmdLine, std::string* out) {
-    SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
-    HANDLE rd = nullptr, wr = nullptr;
-    STARTUPINFOW si{};
-    si.cb = sizeof(si);
-    if (out) {
-        if (!CreatePipe(&rd, &wr, &sa, 0)) return -1;
-        SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
-        si.dwFlags = STARTF_USESTDHANDLES;
-        si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
-        si.hStdOutput = wr;
-        si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
-    }
-    std::wstring cmd = cmdLine;
-    PROCESS_INFORMATION pi{};
+int RunProcess(const std::vector<std::wstring>& args, std::string* out) {
     fflush(stdout);
-    if (!CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE, 0, nullptr, nullptr, &si, &pi)) {
-        if (rd) CloseHandle(rd);
-        if (wr) CloseHandle(wr);
-        return -1;
-    }
-    if (out) {
-        CloseHandle(wr);
-        char buf[65536];
-        DWORD n = 0;
-        while (ReadFile(rd, buf, sizeof buf, &n, nullptr) && n > 0) out->append(buf, n);
-        CloseHandle(rd);
-    }
-    WaitForSingleObject(pi.hProcess, INFINITE);
-    DWORD code = 1;
-    GetExitCodeProcess(pi.hProcess, &code);
-    CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
-    return static_cast<int>(code);
+    return out ? skqe::platform::RunCaptureArgs(args, out) : skqe::platform::RunProcess(args);
 }
 
 // ---------------------------------------------------------------- the menu
@@ -1010,7 +959,7 @@ void Menu::Save(const std::string& arg, bool* eof) {
     }
     // Onto the input: written beside it, the input released (it is mapped), then replaced. Either way the session
     // goes on with its edits: from the saved file, or (the input could not be replaced) replayed onto the input.
-    const std::wstring temp = out.wstring() + L".skqeedit-" + std::to_wstring(GetCurrentProcessId());
+    const std::wstring temp = out.wstring() + L".skqeedit-" + std::to_wstring(skqe::platform::ProcessId());
     if (!editor_->TableOutputs(temp).empty()) {
         Refuse("refused: this save writes string tables, which go beside the output by its name: save to another file", eof);
         return;
@@ -1036,10 +985,10 @@ void Menu::Save(const std::string& arg, bool* eof) {
     doc_.reset();
     Editor::ForgetFileTypes();
     std::string err;
-    if (!MoveFileExW(temp.c_str(), out.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        const DWORD e = GetLastError();
+    uint32_t e = 0;
+    if (!skqe::platform::MoveFileRetrying(fs::path(temp), out, true, &e)) {
         if (Reopen(&err)) {
-            DeleteFileW(temp.c_str());
+            skqe::platform::RemoveFile(fs::path(temp));
             Refuse("not saved: the input could not be replaced (error " + std::to_string(e) + ", read-only or in use); the session keeps its " +
                        std::to_string(log_.size()) + " change(s): save to another file",
                    eof);
@@ -1189,14 +1138,15 @@ void Menu::Find(const std::string& question, bool* eof) {
         Refuse("/find <question>, e.g. /find npcs in Skyrim.esm", eof);
         return;
     }
-    const fs::path skqe = fs::path(ExeFolder()) / L"skqe.exe";
+    const std::wstring skqeName = std::wstring(L"skqe") + skqe::platform::kExeSuffix;
+    const fs::path skqe = fs::path(ExeFolder()) / skqeName;
     std::error_code ec;
     if (!fs::exists(skqe, ec)) {
-        Refuse("/find: skqe.exe not found next to skqe-w.exe (" + N(ExeFolder()) + "); /find runs skqe dbq", eof);
+        Refuse("/find: " + N(skqeName) + " not found next to " + N(std::wstring(L"skqe-w") + skqe::platform::kExeSuffix) + " (" + N(ExeFolder()) + "); /find runs skqe dbq", eof);
         return;
     }
-    std::wstring cmd = Quote(skqe.wstring()) + L" dbq " + Quote(Wd(question)) + L" --json";
-    for (const auto& db : o_.dbs) cmd += L" --db " + Quote(db);
+    std::vector<std::wstring> cmd{skqe.wstring(), L"dbq", Wd(question), L"--json"};
+    for (const auto& db : o_.dbs) cmd.insert(cmd.end(), {L"--db", db});
     std::string out;
     int code = RunProcess(cmd, &out);
     Value a;
@@ -1254,7 +1204,7 @@ void Menu::Find(const std::string& question, bool* eof) {
         for (size_t r = first; r < end; ++r) {
             std::vector<std::string> row = {std::to_string(r + 1)};
             for (const Value& v : rows->Items()[r].Items())
-                row.push_back(AllDigits(v.AsString()) && v.AsString().size() > 4 ? con::Grouped(_atoi64(v.AsString().c_str())) : v.AsString());
+                row.push_back(AllDigits(v.AsString()) && v.AsString().size() > 4 ? con::Grouped(std::strtoll(v.AsString().c_str(), nullptr, 10)) : v.AsString());
             g.rows.push_back(row);
         }
         con::PrintGrid(g);
@@ -1329,18 +1279,18 @@ bool Menu::OpenRow(const std::string& form, const std::string& plugin, bool* eof
         Refuse(plugin + " was not found in --data or beside " + mine + ": nothing opened", eof);
         return false;
     }
-    std::wstring cmd = Quote(fs::path(ExeFolder()) / L"skqe-w.exe") + L" edit " + Quote(file.wstring()) + L" --form " + Wd(form);
-    if (!o_.data.empty()) cmd += L" --data " + Quote(o_.data);
-    if (!o_.loadOrder.empty()) cmd += L" --load-order " + Quote(o_.loadOrder);
-    for (const auto& db : o_.dbs) cmd += L" --db " + Quote(db);
-    if (o_.ascii) cmd += L" --ascii";
-    if (o_.noColor) cmd += L" --no-color";
-    if (o_.keepGoing) cmd += L" --keep-going";
-    if (o_.script) cmd += L" --script";
+    std::vector<std::wstring> cmd{(fs::path(ExeFolder()) / (std::wstring(L"skqe-w") + skqe::platform::kExeSuffix)).wstring(), L"edit", file.wstring(), L"--form", Wd(form)};
+    if (!o_.data.empty()) cmd.insert(cmd.end(), {L"--data", o_.data});
+    if (!o_.loadOrder.empty()) cmd.insert(cmd.end(), {L"--load-order", o_.loadOrder});
+    for (const auto& db : o_.dbs) cmd.insert(cmd.end(), {L"--db", db});
+    if (o_.ascii) cmd.push_back(L"--ascii");
+    if (o_.noColor) cmd.push_back(L"--no-color");
+    if (o_.keepGoing) cmd.push_back(L"--keep-going");
+    if (o_.script) cmd.push_back(L"--script");
     if (!o_.confirm.empty()) {
         std::string list;
         for (const auto& k : o_.confirm) list += (list.empty() ? "" : ",") + k;
-        cmd += L" --confirm " + Wd(list);
+        cmd.insert(cmd.end(), {L"--confirm", Wd(list)});
     }
     Note("opening " + form + " in " + plugin + " (a new menu; /exit comes back here)");
     int code = RunProcess(cmd, nullptr);
@@ -1496,7 +1446,7 @@ int CmdEdit(const std::vector<std::wstring>& args) {
         else if (a == L"--ascii") o.ascii = true;
         else if (a == L"--no-color") o.noColor = true;
         else if (a.rfind(L"--", 0) == 0) {
-            fprintf(stderr, "edit: unknown option %ls\n", a.c_str());
+            fprintf(stderr, "edit: unknown option %ls\n", PW(a));
             return 2;
         } else o.plugin = a;
     }

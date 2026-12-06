@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "edit/record_body.h"
+#include "platform/platform.h"
 
 namespace skqe::edit {
 
@@ -172,11 +173,9 @@ private:
 
     std::string name_;
     std::wstring path_;
-    void* file_ = nullptr;
-    void* mapping_ = nullptr;
+    std::unique_ptr<skqe::platform::MappedFile> map_;  // the file, mapped read-only, shared with writers
     const uint8_t* data_ = nullptr;
     size_t size_ = 0;
-    bool mapped_ = false;
     Bytes owned_;
     const uint8_t* trailing_ = nullptr;
     size_t trailingSize_ = 0;

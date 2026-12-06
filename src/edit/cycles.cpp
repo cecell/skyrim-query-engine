@@ -1,7 +1,7 @@
 // Cycles: see cycles.h.
 #include "edit/cycles.h"
 
-#include <windows.h>
+#include "platform/platform.h"
 
 #include <algorithm>
 #include <cstring>
@@ -472,10 +472,7 @@ bool LoadOrderGraph::ReadOrder(const std::wstring& pluginsTxt, const std::wstrin
 
 namespace {
 std::wstring WidenUtf8(const std::string& s) {
-    const int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, nullptr, 0);
-    std::wstring w(static_cast<size_t>(n > 0 ? n - 1 : 0), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, w.data(), n);
-    return w;
+    return skqe::platform::FromUtf8(s);
 }
 }  // namespace
 

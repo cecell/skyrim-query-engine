@@ -646,15 +646,15 @@ void TestJournalRollbackRoundTrip() {
 }
 
 // Two processes (and two threads) appending at once: no group is cut by another's lines.
+#ifdef _WIN32
 void TestJournalConcurrentAppends() {
     using namespace jn;
     auto dir = Folder("concurrent");
     Bytes in = SamplePlugin();
     WriteBytes(dir / L"Test.esp", in);
     WriteText(dir / L"ops.json", R"([{"op":"set","form":"Test.esp:000800","field":"FULL","value":"Zed"},{"op":"add-sub","form":"Test.esp:000800","sig":"KWDA","raw":"01090001"},{"op":"add-record","type":"KYWD","edid":"Conc"}])");
-    wchar_t exe[MAX_PATH];
-    GetModuleFileNameW(nullptr, exe, MAX_PATH);
-    const auto skqeW = std::filesystem::path(exe).parent_path() / L"skqe-w.exe";
+    const std::wstring exe = skqe::platform::ExePath();
+    const auto skqeW = std::filesystem::path(exe).parent_path() / kSkqeWExe;
     if (!std::filesystem::exists(skqeW)) {
         printf("FAILED: skqe-w.exe not found next to the tests\n");
         ++g_failed;
@@ -665,7 +665,7 @@ void TestJournalConcurrentAppends() {
     for (const wchar_t* tag : {L"A", L"B"}) {
         std::wstring bat = L"@echo off\r\nfor /L %%i in (1,1," + std::to_wstring(kRuns) + L") do \"" + skqeW.wstring() + L"\" apply " + Q(dir / L"Test.esp") + L" --ops " +
                            Q(dir / L"ops.json") + L" --out \"" + (dir / (std::wstring(L"out_") + tag + L"_%%i.esp")).wstring() + L"\" --journal " + Q(dir / L"journal") +
-                           L" >nul 2>nul\r\n";
+                           L" >nul 2>" SKQE_NULL_DEVICE_W L"\r\n";
         std::ofstream b(dir / (std::wstring(L"run_") + tag + L".bat"), std::ios::binary);
         std::string narrow(bat.begin(), bat.end());
         b.write(narrow.data(), static_cast<std::streamsize>(narrow.size()));
@@ -725,6 +725,9 @@ void TestJournalConcurrentAppends() {
     CHECK(n == 2 * kRuns * 3 + 12);
     if (n != 2 * kRuns * 3 + 12) printf("  journal test: %zu groups, expected %d\n", n, 2 * kRuns * 3 + 12);
 }
+#else
+void TestJournalConcurrentAppends() { printf("  (skipped: the concurrent-appends test starts Windows batch files)\n"); }
+#endif
 
 // Every way of saving: the flag form, apply, a navmesh-free upgrade-le, check --fix; and the others through the journal they left.
 void TestJournalEntryPoints() {
@@ -783,17 +786,17 @@ void TestJournalEntryPoints() {
     // the environment names the folder when --journal does not
     {
         auto envDir = Folder("entrypoints_env");
-        SetEnvironmentVariableW(L"SKQE_W_JOURNAL", (envDir / L"viaenv").c_str());
+        PutEnvW(L"SKQE_W_JOURNAL", (envDir / L"viaenv").wstring().c_str());
         r = RunJson(L"set " + Q(dir / L"Test.esp") + L" --form Test.esp:000800 --field FULL --value Env --out " + Q(envDir / L"o.esp"));
-        SetEnvironmentVariableW(L"SKQE_W_JOURNAL", nullptr);
+        PutEnvW(L"SKQE_W_JOURNAL", nullptr);
         CHECK(OkOf(r));
         std::error_code ec;
         CHECK(std::filesystem::exists(envDir / L"viaenv", ec));
         Log l;
         std::vector<std::wstring> args = {L"--json"};
-        SetEnvironmentVariableW(L"SKQE_W_JOURNAL", (envDir / L"viaenv").c_str());
+        PutEnvW(L"SKQE_W_JOURNAL", (envDir / L"viaenv").wstring().c_str());
         l.rc = JournalLogCommand(args, &l.out, &l.err);
-        SetEnvironmentVariableW(L"SKQE_W_JOURNAL", nullptr);
+        PutEnvW(L"SKQE_W_JOURNAL", nullptr);
         CHECK(l.rc == 0 && Json(l.out).Items().size() == 1);
     }
     // `skqe-w log` itself
@@ -810,7 +813,7 @@ void TestJournalEntryPoints() {
 void TestJournalLeftByOtherTests() {
     using namespace jn;
     JournalConfig().folder.clear();
-    SetEnvironmentVariableW(L"SKQE_W_JOURNAL", nullptr);
+    PutEnvW(L"SKQE_W_JOURNAL", nullptr);
     std::string out, err;
     if (JournalLogCommand({L"--csv"}, &out, &err) != 0) {
         printf("  (no journal left by the other tests: a partial run)\n");

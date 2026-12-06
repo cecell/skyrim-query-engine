@@ -106,7 +106,7 @@ void TestEcznRaise() {
 // record of 40 or above; a Special Edition plugin still goes to 44.
 void TestEcznRaiseLe() {
     namespace fs = std::filesystem;
-    fs::path dir = TestTemp() / ("skqeedit_eczn_le_" + std::to_string(GetCurrentProcessId()));
+    fs::path dir = TestTemp() / ("skqeedit_eczn_le_" + std::to_string(CurrentProcessId()));
     fs::create_directories(dir);
     WriteFile(dir / "Skyrim.esm", Join({Rec("TES4", 1, 0, Sub("HEDR", Hedr(1.71f, 1, 0x800))), Bytes{}}));
     std::string op = R"({"op":"upgrade-le","data":")";

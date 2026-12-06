@@ -217,19 +217,19 @@ void TestHooksInert() {
     auto o = temp / L"out";
     std::filesystem::create_directories(o / L"ESLification");
     std::filesystem::copy_file(data / L"Act.esp", o / L"Act.esp", ec);
-    _wputenv_s(L"SKQE_W_ESLIFY_FAIL_MOVE", L"1");  // no SKQE_W_TEST_HOOKS: ignored
+    PutEnvW(L"SKQE_W_ESLIFY_FAIL_MOVE", L"1");  // no SKQE_W_TEST_HOOKS: ignored
     std::string out = E4RunBoth(E4Run(temp, o), &rc);
-    _wputenv_s(L"SKQE_W_ESLIFY_FAIL_MOVE", L"");
+    PutEnvW(L"SKQE_W_ESLIFY_FAIL_MOVE", L"");
     CHECK(rc == 0 && out.find("rolled back") == std::string::npos);
     for (const wchar_t* bad : {L"1x", L"0x1", L" 1", L"-1", L"12345678901234567890"}) {
         std::filesystem::remove_all(temp / L"out2", ec);
         std::filesystem::create_directories(temp / L"out2" / L"ESLification");
         std::filesystem::copy_file(data / L"Act.esp", temp / L"out2" / L"Act.esp", ec);
-        _wputenv_s(L"SKQE_W_TEST_HOOKS", L"1");
-        _wputenv_s(L"SKQE_W_ESLIFY_FAIL_MOVE", bad);
+        PutEnvW(L"SKQE_W_TEST_HOOKS", L"1");
+        PutEnvW(L"SKQE_W_ESLIFY_FAIL_MOVE", bad);
         out = E4RunBoth(E4Run(temp, temp / L"out2"), &rc);
-        _wputenv_s(L"SKQE_W_ESLIFY_FAIL_MOVE", L"");
-        _wputenv_s(L"SKQE_W_TEST_HOOKS", L"");
+        PutEnvW(L"SKQE_W_ESLIFY_FAIL_MOVE", L"");
+        PutEnvW(L"SKQE_W_TEST_HOOKS", L"");
         CHECK(rc == 0);
     }
     std::filesystem::remove_all(temp, ec);
@@ -403,6 +403,7 @@ void TestOptionValues() {
 // The cross-volume branch of the move: an out folder whose seq\ is a junction onto another volume. The staged file (on the out
 // folder's volume) moves into it by copy + rename, a replaced file goes to the backup the same way. Skipped (said) when there is no
 // second writable fixed volume.
+#ifdef _WIN32
 void TestCrossVolumeMove() {
     wchar_t vol[MAX_PATH];
     GetVolumePathNameW(TestTemp().wstring().c_str(), vol, MAX_PATH);
@@ -417,7 +418,7 @@ void TestCrossVolumeMove() {
         DWORD s2 = 0;
         if (!GetVolumeInformationW(root.c_str(), nullptr, 0, &s2, nullptr, nullptr, nullptr, 0) || s2 == serial) continue;
         std::error_code ec;
-        std::filesystem::path cand = std::filesystem::path(root) / (L"skqe_xvol_test_" + std::to_wstring(GetCurrentProcessId()));
+        std::filesystem::path cand = std::filesystem::path(root) / (L"skqe_xvol_test_" + std::to_wstring(CurrentProcessId()));
         if (std::filesystem::create_directories(cand, ec)) foreign = cand;
     }
     if (foreign.empty()) {
@@ -450,6 +451,9 @@ void TestCrossVolumeMove() {
     std::filesystem::remove_all(foreign, ec);
     std::filesystem::remove_all(temp, ec);
 }
+#else
+void TestCrossVolumeMove() { printf("  (skipped: the cross-volume move test looks for a second Windows drive)\n"); }
+#endif
 
 // M1: a face copied from another NPC (00002001.nif names NPC 00002000's tint) is renumbered with the tint of the NPC it names; the
 // mesh is not required to name its own NPC's new tint, and the re-read still fails on any old tint of a moved NPC.
@@ -655,21 +659,21 @@ void TestPatchCommit() {
     std::filesystem::create_directories(o / L"ESLification");
     std::filesystem::copy_file(data / L"Both.esp", o / L"Both.esp", std::filesystem::copy_options::overwrite_existing, ec);
     const auto dataTree = E4Tree(data);
-    _wputenv_s(L"SKQE_W_TEST_HOOKS", L"1");
-    _wputenv_s(L"SKQE_W_ESLIFY_PATCH_TOUCH", L"1");
+    PutEnvW(L"SKQE_W_TEST_HOOKS", L"1");
+    PutEnvW(L"SKQE_W_ESLIFY_PATCH_TOUCH", L"1");
     std::string out = E4RunBoth(eslify8::PatchArgs(temp, o, L"Both.esp"), &rc);
-    _wputenv_s(L"SKQE_W_ESLIFY_PATCH_TOUCH", L"");
-    _wputenv_s(L"SKQE_W_TEST_HOOKS", L"");
+    PutEnvW(L"SKQE_W_ESLIFY_PATCH_TOUCH", L"");
+    PutEnvW(L"SKQE_W_TEST_HOOKS", L"");
     CHECK(rc == 2 && out.find("changed while it was being renumbered") != std::string::npos);
     CHECK(E4Tree(data) == dataTree);
     std::filesystem::remove(o / L"Both.esp", ec);
     std::filesystem::remove_all(o, ec);
     // the same hook with Data's copy as the patch: inert, Data untouched
-    _wputenv_s(L"SKQE_W_TEST_HOOKS", L"1");
-    _wputenv_s(L"SKQE_W_ESLIFY_PATCH_TOUCH", L"1");
+    PutEnvW(L"SKQE_W_TEST_HOOKS", L"1");
+    PutEnvW(L"SKQE_W_ESLIFY_PATCH_TOUCH", L"1");
     out = E4RunBoth(eslify8::PatchArgs(temp, o, L"Both.esp", L"--dry-run"), &rc);
-    _wputenv_s(L"SKQE_W_ESLIFY_PATCH_TOUCH", L"");
-    _wputenv_s(L"SKQE_W_TEST_HOOKS", L"");
+    PutEnvW(L"SKQE_W_ESLIFY_PATCH_TOUCH", L"");
+    PutEnvW(L"SKQE_W_TEST_HOOKS", L"");
     CHECK(out.find("changed while it was being renumbered") == std::string::npos && E4Tree(data) == dataTree);
     std::filesystem::remove_all(o, ec);
     // M6: one master at a time
@@ -695,11 +699,11 @@ void TestPatchCommit() {
     std::filesystem::create_directories(o / L"ESLification");
     std::filesystem::copy_file(data / L"Both.esp", o / L"Both.esp", ec);
     const std::string before = ShaOf(o / L"Both.esp");
-    _wputenv_s(L"SKQE_W_TEST_HOOKS", L"1");
-    _wputenv_s(L"SKQE_W_ESLIFY_FAIL_MOVE", L"0");
+    PutEnvW(L"SKQE_W_TEST_HOOKS", L"1");
+    PutEnvW(L"SKQE_W_ESLIFY_FAIL_MOVE", L"0");
     out = E4RunBoth(eslify8::PatchArgs(temp, o, L"Both.esp"), &rc);
-    _wputenv_s(L"SKQE_W_ESLIFY_FAIL_MOVE", L"");
-    _wputenv_s(L"SKQE_W_TEST_HOOKS", L"");
+    PutEnvW(L"SKQE_W_ESLIFY_FAIL_MOVE", L"");
+    PutEnvW(L"SKQE_W_TEST_HOOKS", L"");
     CHECK(rc == 2 && out.find("rolled back") != std::string::npos);
     CHECK(ShaOf(o / L"Both.esp") == before);
     CHECK(StrAt(ReadJsonFile(E4Project(o, false, L"Both.esp") / L"out_manifest.json"), "state") == "rolled_back");

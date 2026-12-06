@@ -1,6 +1,6 @@
 #include "edit/strings_json.h"
 
-#include <windows.h>
+#include "platform/platform.h"
 
 #include <algorithm>
 #include <filesystem>
@@ -16,17 +16,11 @@ namespace skqe::edit {
 namespace {
 
 std::string Narrow(const std::wstring& w) {
-    int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
-    std::string s(static_cast<size_t>(n > 0 ? n : 0), '\0');
-    if (n > 0) WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), s.data(), n, nullptr, nullptr);
-    return s;
+    return skqe::platform::ToUtf8(w);
 }
 
 std::wstring Widen(const std::string& s) {
-    int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), nullptr, 0);
-    std::wstring w(static_cast<size_t>(n > 0 ? n : 0), L'\0');
-    if (n > 0) MultiByteToWideChar(CP_UTF8, 0, s.c_str(), static_cast<int>(s.size()), w.data(), n);
-    return w;
+    return skqe::platform::FromUtf8(s);
 }
 
 std::string Lower(std::string s) {
@@ -319,10 +313,10 @@ bool WriteSet(const std::vector<std::pair<std::wstring, const std::string*>>& it
     }
     std::vector<std::pair<std::wstring, std::wstring>> moves;
     auto cleanup = [&]() {
-        for (const auto& m : moves) DeleteFileW(LongPathOf(std::filesystem::path(m.first)).c_str());
+        for (const auto& m : moves) skqe::platform::RemoveFile(LongPathOf(std::filesystem::path(m.first)));
     };
     for (const auto& it : items) {
-        std::filesystem::path p(it.first);
+        std::filesystem::path p = skqe::platform::ResolveCase(std::filesystem::path(it.first));  // (a Skyrim-style path: its folders by this system's separator)
         std::error_code ec;
         if (p.has_parent_path()) std::filesystem::create_directories(LongPathOf(p.parent_path()), ec);
         if (ec) {
@@ -330,14 +324,14 @@ bool WriteSet(const std::vector<std::pair<std::wstring, const std::string*>>& it
             cleanup();
             return false;
         }
-        const std::wstring temp = it.first + L".tmp" + std::to_wstring(GetCurrentProcessId());
+        const std::wstring temp = it.first + L".tmp" + std::to_wstring(skqe::platform::ProcessId());
         std::ofstream o{LongPathOf(std::filesystem::path(temp)), std::ios::binary | std::ios::trunc};
         if (o) {
             o.write(it.second->data(), static_cast<std::streamsize>(it.second->size()));
             o.close();
         }
         if (!o) {
-            DeleteFileW(LongPathOf(std::filesystem::path(temp)).c_str());
+            skqe::platform::RemoveFile(LongPathOf(std::filesystem::path(temp)));
             *error = "cannot write " + Narrow(temp);
             cleanup();
             return false;

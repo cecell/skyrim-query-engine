@@ -1078,18 +1078,11 @@ void TestLastRound() {
 // ---- skqe bash-tags (src/bash_tags_run.h): the three input forms, the ambiguity refusal, and the CLI ----
 
 std::string RunSkqe(const std::wstring& args) {
-    wchar_t exe[MAX_PATH];
-    GetModuleFileNameW(nullptr, exe, MAX_PATH);
-    std::filesystem::path p = std::filesystem::path(exe).parent_path() / L"skqe.exe";
+    const std::wstring exe = skqe::platform::ExePath();
+    std::filesystem::path p = std::filesystem::path(exe).parent_path() / kSkqeExe;
     if (!std::filesystem::exists(p)) return "<no skqe.exe>";
-    std::wstring cmd = L"\"\"" + p.wstring() + L"\" " + args + L" 2>nul\"";
-    FILE* f = _wpopen(cmd.c_str(), L"rb");
-    if (!f) return {};
     std::string out;
-    char buf[4096];
-    size_t n;
-    while ((n = fread(buf, 1, sizeof(buf), f)) > 0) out.append(buf, n);
-    _pclose(f);
+    RunCaptured(L"\"" + p.wstring() + L"\" " + args, &out);
     return out;
 }
 
@@ -2290,21 +2283,21 @@ void TestRunProfilesSchedule() {
 void RunProfileTests() {
     TestBashTagsInputs();
     TestBashTagsCli();
-    if (_wgetenv(L"SKQE_TRACE")) printf("%s\n", "TestBashTagTable");
+    if (GetEnvW(L"SKQE_TRACE")) printf("%s\n", "TestBashTagTable");
     TestBashTagTable();
-    if (_wgetenv(L"SKQE_TRACE")) printf("%s\n", "TestBashTagModes");
+    if (GetEnvW(L"SKQE_TRACE")) printf("%s\n", "TestBashTagModes");
     TestBashTagModes();
-    if (_wgetenv(L"SKQE_TRACE")) printf("%s\n", "TestChangedFields");
+    if (GetEnvW(L"SKQE_TRACE")) printf("%s\n", "TestChangedFields");
     TestChangedFields();
-    if (_wgetenv(L"SKQE_TRACE")) printf("%s\n", "TestProfilePlugin");
+    if (GetEnvW(L"SKQE_TRACE")) printf("%s\n", "TestProfilePlugin");
     TestProfilePlugin();
-    if (_wgetenv(L"SKQE_TRACE")) printf("%s\n", "TestProfileMasters");
+    if (GetEnvW(L"SKQE_TRACE")) printf("%s\n", "TestProfileMasters");
     TestProfileMasters();
-    if (_wgetenv(L"SKQE_TRACE")) printf("%s\n", "TestProfileFocus");
+    if (GetEnvW(L"SKQE_TRACE")) printf("%s\n", "TestProfileFocus");
     TestProfileFocus();
-    if (_wgetenv(L"SKQE_TRACE")) printf("%s\n", "TestCategories");
+    if (GetEnvW(L"SKQE_TRACE")) printf("%s\n", "TestCategories");
     TestCategories();
-    if (_wgetenv(L"SKQE_TRACE")) printf("%s\n", "TestProfileCli");
+    if (GetEnvW(L"SKQE_TRACE")) printf("%s\n", "TestProfileCli");
     TestProfileCli();
     TestProfileListModesAndHeaderFlags();
     TestProfileLoadOrder();

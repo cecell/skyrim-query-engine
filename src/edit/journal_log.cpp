@@ -1,5 +1,5 @@
 // skqe-w log: reads the journal (journal.h) back: filters, text / JSON / CSV, and the rollback plan.
-#include <windows.h>
+#include "platform/platform.h"
 
 #include <algorithm>
 #include <cstring>
@@ -19,19 +19,11 @@ namespace {
 namespace fs = std::filesystem;
 
 std::string Utf8Of(const std::wstring& w) {
-    if (w.empty()) return {};
-    int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
-    std::string s(static_cast<size_t>(n), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), s.data(), n, nullptr, nullptr);
-    return s;
+    return skqe::platform::ToUtf8(w);
 }
 
 std::wstring WideOf(const std::string& s) {
-    if (s.empty()) return {};
-    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
-    std::wstring w(static_cast<size_t>(n), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), w.data(), n);
-    return w;
+    return skqe::platform::FromUtf8(s);
 }
 
 std::string Lower(std::string s) {
@@ -194,7 +186,7 @@ bool ParseTime(const std::string& textIn, bool until, std::string* out) {
         t.pop_back();
     }
     int Y = 0, M = 0, D = 0, h = 0, m = 0, s = 0, ms = 0, n = 0;
-    if (sscanf_s(t.c_str(), "%d-%d-%d%n", &Y, &M, &D, &n) < 3) return false;
+    if (sscanf(t.c_str(), "%d-%d-%d%n", &Y, &M, &D, &n) < 3) return false;
     bool dateOnly = true;
     size_t at = static_cast<size_t>(n);
     if (at < t.size()) {
@@ -202,10 +194,10 @@ bool ParseTime(const std::string& textIn, bool until, std::string* out) {
         ++at;
         dateOnly = false;
         int nn = 0;
-        if (sscanf_s(t.c_str() + at, "%d:%d%n", &h, &m, &nn) < 2) return false;
+        if (sscanf(t.c_str() + at, "%d:%d%n", &h, &m, &nn) < 2) return false;
         at += static_cast<size_t>(nn);
         if (at < t.size() && t[at] == ':') {
-            if (sscanf_s(t.c_str() + at, ":%d%n", &s, &nn) < 1) return false;
+            if (sscanf(t.c_str() + at, ":%d%n", &s, &nn) < 1) return false;
             at += static_cast<size_t>(nn);
             if (at < t.size() && t[at] == '.') {
                 size_t k = at + 1;
@@ -223,35 +215,36 @@ bool ParseTime(const std::string& textIn, bool until, std::string* out) {
         if (at != t.size()) return false;  // trailing text
     }
     if (M < 1 || M > 12 || D < 1 || D > 31 || h > 23 || m > 59 || s > 59) return false;
-    SYSTEMTIME st{};
-    st.wYear = static_cast<WORD>(Y), st.wMonth = static_cast<WORD>(M), st.wDay = static_cast<WORD>(D);
-    st.wHour = static_cast<WORD>(h), st.wMinute = static_cast<WORD>(m), st.wSecond = static_cast<WORD>(s), st.wMilliseconds = static_cast<WORD>(ms);
-    if (dateOnly && until) {
-        // the next calendar day, in the zone the date is in
-        FILETIME ft;
-        if (!SystemTimeToFileTime(&st, &ft)) return false;
-        ULARGE_INTEGER u;
-        u.LowPart = ft.dwLowDateTime, u.HighPart = ft.dwHighDateTime;
-        u.QuadPart += 24ull * 3600 * 10000000ull;
-        ft.dwLowDateTime = u.LowPart, ft.dwHighDateTime = u.HighPart;
-        if (!FileTimeToSystemTime(&ft, &st)) return false;
+    std::tm tmv{};
+    tmv.tm_year = Y - 1900, tmv.tm_mon = M - 1, tmv.tm_mday = D, tmv.tm_hour = h, tmv.tm_min = m, tmv.tm_sec = s;
+    tmv.tm_isdst = -1;
+    if (dateOnly && until) ++tmv.tm_mday;  // the next calendar day, in the zone the date is in (the day is normalised below)
+    time_t at2;
+    if (utc) {
+        at2 = skqe::platform::TimeFromUtc(&tmv);
+    } else {
+        at2 = mktime(&tmv);
     }
-    SYSTEMTIME u = st;
-    if (!utc && !TzSpecificLocalTimeToSystemTime(nullptr, &st, &u)) return false;
+    if (at2 == static_cast<time_t>(-1)) return false;
+    std::tm u{};
+    if (!skqe::platform::UtcTime(at2, &u)) return false;
     char b[48];
-    snprintf(b, sizeof(b), "%04d-%02d-%02dT%02d:%02d:%02d.%03dZ", u.wYear, u.wMonth, u.wDay, u.wHour, u.wMinute, u.wSecond, u.wMilliseconds);
+    snprintf(b, sizeof(b), "%04d-%02d-%02dT%02d:%02d:%02d.%03dZ", u.tm_year + 1900, u.tm_mon + 1, u.tm_mday, u.tm_hour, u.tm_min, u.tm_sec, ms);
     *out = b;
     return true;
 }
 
 // A journal time as local time, for the text view.
 std::string LocalText(const std::string& utcIso) {
-    SYSTEMTIME u{}, l{};
-    int ms = 0;
-    if (sscanf_s(utcIso.c_str(), "%hd-%hd-%hdT%hd:%hd:%hd.%d", &u.wYear, &u.wMonth, &u.wDay, &u.wHour, &u.wMinute, &u.wSecond, &ms) < 6) return utcIso;
-    if (!SystemTimeToTzSpecificLocalTime(nullptr, &u, &l)) return utcIso;
+    int Y = 0, M = 0, D = 0, h = 0, m = 0, s = 0, ms = 0;
+    if (sscanf(utcIso.c_str(), "%d-%d-%dT%d:%d:%d.%d", &Y, &M, &D, &h, &m, &s, &ms) < 6) return utcIso;
+    std::tm u{};
+    u.tm_year = Y - 1900, u.tm_mon = M - 1, u.tm_mday = D, u.tm_hour = h, u.tm_min = m, u.tm_sec = s;
+    const time_t t = skqe::platform::TimeFromUtc(&u);
+    std::tm l{};
+    if (t == static_cast<time_t>(-1) || !skqe::platform::LocalTime(t, &l)) return utcIso;
     char b[64];
-    snprintf(b, sizeof(b), "%04d-%02d-%02d %02d:%02d:%02d.%03d", l.wYear, l.wMonth, l.wDay, l.wHour, l.wMinute, l.wSecond, ms);
+    snprintf(b, sizeof(b), "%04d-%02d-%02d %02d:%02d:%02d.%03d", l.tm_year + 1900, l.tm_mon + 1, l.tm_mday, l.tm_hour, l.tm_min, l.tm_sec, ms);
     return std::string(b) + " (local)";
 }
 

@@ -195,7 +195,7 @@
             std::wstring p = dir;
             if (!p.empty() && p.back() != L'\\' && p.back() != L'/') p += L'\\';
             p += WidenUtf8(name);
-            std::unique_ptr<Plugin> pl = GetFileAttributesW(p.c_str()) == INVALID_FILE_ATTRIBUTES ? nullptr : Plugin::Open(p, cat, &oerr);
+            std::unique_ptr<Plugin> pl = !skqe::platform::Exists(std::filesystem::path(p)) ? nullptr : Plugin::Open(p, cat, &oerr);
             return (local[low] = std::move(pl)).get();
         };
         auto infoOf = [&](const Plugin* p) -> const Opened& {
@@ -461,7 +461,7 @@
             std::wstring p = dir;
             if (!p.empty() && p.back() != L'\\' && p.back() != L'/') p += L'\\';
             p += WidenUtf8(name);
-            std::unique_ptr<Plugin> pl = GetFileAttributesW(p.c_str()) == INVALID_FILE_ATTRIBUTES ? nullptr : Plugin::Open(p, cat, &oerr);
+            std::unique_ptr<Plugin> pl = !skqe::platform::Exists(std::filesystem::path(p)) ? nullptr : Plugin::Open(p, cat, &oerr);
             return (local[low] = std::move(pl)).get();
         };
         auto scanOf = [&](const std::string& name) -> std::shared_ptr<FileScan> {

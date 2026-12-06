@@ -8,7 +8,7 @@
 #include "inflate.h"
 #include "edit/persistence.h"
 
-#include <windows.h>
+#include "platform/platform.h"
 
 #include "edit/upgrade_le.h"
 #include "edit/vmad.h"
@@ -61,7 +61,7 @@ std::string Lower(std::string s) {
     return s;
 }
 
-bool FileIdOf(const std::wstring& p, BY_HANDLE_FILE_INFORMATION* info);  // below
+bool FileIdOf(const std::wstring& p, skqe::platform::FileIdentity* info);  // below
 
 std::string Hex6(uint32_t v) {
     char b[16];
@@ -447,7 +447,7 @@ std::vector<std::vector<std::string>> ParseCsv(const std::string& text) {
 }
 
 bool ReadWhole(const std::wstring& path, std::string* out) {
-    std::ifstream f(path.c_str(), std::ios::binary);
+    std::ifstream f(skqe::platform::FsPath(path), std::ios::binary);
     if (!f) return false;
     std::stringstream ss;
     ss << f.rdbuf();
@@ -469,9 +469,8 @@ std::mutex g_fileTypesMu;
 std::map<std::wstring, std::shared_ptr<const FileTypes>> g_fileTypes;
 
 std::wstring FileTypesKey(const std::wstring& path) {
-    wchar_t buf[MAX_PATH * 4];
-    DWORD n = GetFullPathNameW(path.c_str(), static_cast<DWORD>(std::size(buf)), buf, nullptr);
-    std::wstring key = n && n < std::size(buf) ? std::wstring(buf, n) : path;
+    std::wstring key = skqe::platform::FullPath(path);
+    if (key.empty()) key = path;
     for (auto& ch : key) ch = ch == L'/' ? L'\\' : static_cast<wchar_t>(towlower(ch));
     return key;
 }
@@ -2211,11 +2210,7 @@ struct Editor::Impl {
             if (!iv->IsString() || iv->AsString().empty()) return Fail("bad_op", "ids: the path of a dump-strings .strings.json file");
             std::string text, err;
             Value doc2;
-            std::wstring wpath(static_cast<size_t>(std::max(0, MultiByteToWideChar(CP_UTF8, 0, iv->AsString().c_str(), -1, nullptr, 0))), wchar_t(0));
-            if (!wpath.empty()) {
-                MultiByteToWideChar(CP_UTF8, 0, iv->AsString().c_str(), -1, wpath.data(), static_cast<int>(wpath.size()));
-                wpath.pop_back();
-            }
+            std::wstring wpath = skqe::platform::FromUtf8(iv->AsString());
             if (!ReadWhole(wpath, &text)) return Fail("not_found", "ids: cannot read " + iv->AsString());
             if (text.size() >= 3 && static_cast<unsigned char>(text[0]) == 0xEF && static_cast<unsigned char>(text[1]) == 0xBB &&
                 static_cast<unsigned char>(text[2]) == 0xBF) {
@@ -2354,14 +2349,8 @@ struct Editor::Impl {
                     }
                 }
             }
-            const char* s = reinterpret_cast<const char*>(p);
-            int wn = MultiByteToWideChar(static_cast<UINT>(cp), MB_ERR_INVALID_CHARS, s, static_cast<int>(n), nullptr, 0);
-            if (wn <= 0) return Fail("bad_text", where + ": not text in code page " + std::to_string(cp) + "; nothing was changed");
-            std::wstring w(static_cast<size_t>(wn), L'\0');
-            MultiByteToWideChar(static_cast<UINT>(cp), MB_ERR_INVALID_CHARS, s, static_cast<int>(n), w.data(), wn);
-            int un = WideCharToMultiByte(CP_UTF8, 0, w.data(), wn, nullptr, 0, nullptr, nullptr);
-            out->assign(static_cast<size_t>(std::max(un, 0)), '\0');
-            if (un > 0) WideCharToMultiByte(CP_UTF8, 0, w.data(), wn, out->data(), un, nullptr, nullptr);
+            if (!skqe::platform::CodePageToUtf8(static_cast<uint32_t>(cp), p, n, out))
+                return Fail("bad_text", where + ": not text in code page " + std::to_string(cp) + "; nothing was changed");
             *changed = true;
             return true;
         };
@@ -5099,9 +5088,7 @@ struct Editor::Impl {
         if (e.dataDir_.empty()) return {};
         std::wstring path = e.dataDir_;
         if (path.back() != L'\\' && path.back() != L'/') path += L'\\';
-        int n = MultiByteToWideChar(CP_UTF8, 0, name.c_str(), -1, nullptr, 0);
-        std::wstring w(static_cast<size_t>(std::max(n - 1, 0)), L'\0');
-        MultiByteToWideChar(CP_UTF8, 0, name.c_str(), -1, w.data(), n);
+        std::wstring w = skqe::platform::FromUtf8(name);
         return path + w;
     }
 
@@ -5236,10 +5223,7 @@ struct Editor::Impl {
     }
 
     static std::string Utf8Of(const std::wstring& w) {
-        int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, nullptr, 0, nullptr, nullptr);
-        std::string s(static_cast<size_t>(std::max(n - 1, 0)), '\0');
-        WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, s.data(), n, nullptr, nullptr);
-        return s;
+        return skqe::platform::ToUtf8(w);
     }
 
     // A subrecord's bytes (the first of its signature).
@@ -6423,10 +6407,10 @@ struct Editor::Impl {
     // A plugin file's record types (FileTypes), read once per run. A file this editor already holds open is used as it
     // is; one opened here is let go once its types are read.
     std::shared_ptr<const FileTypes> TypesOfFile(const std::wstring& path) {
-        WIN32_FILE_ATTRIBUTE_DATA fa;
-        if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fa)) return nullptr;
-        const uint64_t size = static_cast<uint64_t>(fa.nFileSizeHigh) << 32 | fa.nFileSizeLow;
-        const int64_t time = static_cast<int64_t>(static_cast<uint64_t>(fa.ftLastWriteTime.dwHighDateTime) << 32 | fa.ftLastWriteTime.dwLowDateTime);
+        skqe::platform::FileInfo fa;
+        if (!skqe::platform::Stat(std::filesystem::path(path), &fa)) return nullptr;
+        const uint64_t size = fa.size;
+        const int64_t time = fa.writeTime;
         const std::wstring key = FileTypesKey(path);
         {
             std::lock_guard<std::mutex> lock(g_fileTypesMu);
@@ -6505,16 +6489,16 @@ struct Editor::Impl {
         };
         static std::mutex mu;
         static std::map<std::wstring, std::unique_ptr<Entry>> cache;
-        WIN32_FILE_ATTRIBUTE_DATA fa;
-        if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fa)) return nullptr;
-        const uint64_t size = static_cast<uint64_t>(fa.nFileSizeHigh) << 32 | fa.nFileSizeLow;
-        const int64_t time = static_cast<int64_t>(static_cast<uint64_t>(fa.ftLastWriteTime.dwHighDateTime) << 32 | fa.ftLastWriteTime.dwLowDateTime);
+        skqe::platform::FileInfo fa;
+        if (!skqe::platform::Stat(std::filesystem::path(path), &fa)) return nullptr;
+        const uint64_t size = fa.size;
+        const int64_t time = fa.writeTime;
         const std::wstring key = FileTypesKey(path);
         std::lock_guard<std::mutex> lock(mu);
         auto& slot = cache[key];
         if (slot && slot->size == size && slot->time == time) return &slot->masters;
         // The header record: its 24-byte record header, then its data size of bytes.
-        std::ifstream in(path.c_str(), std::ios::binary);
+        std::ifstream in(skqe::platform::FsPath(path), std::ios::binary);
         Bytes head(24);
         if (!in.read(reinterpret_cast<char*>(head.data()), 24)) return nullptr;
         const uint32_t dataSize = U32(head.data() + 4);
@@ -7066,9 +7050,7 @@ struct Editor::Impl {
     bool FactsOf(const std::string& name, const std::wstring& dir, MasterFacts* out, std::string* why) {
         std::wstring path = dir;
         if (!path.empty() && path.back() != L'\\' && path.back() != L'/') path += L'\\';
-        int n = MultiByteToWideChar(CP_UTF8, 0, name.c_str(), -1, nullptr, 0);
-        std::wstring w(static_cast<size_t>(std::max(n - 1, 0)), L'\0');
-        MultiByteToWideChar(CP_UTF8, 0, name.c_str(), -1, w.data(), n);
+        std::wstring w = skqe::platform::FromUtf8(name);
         path += w;
         auto it = e.sources_.find(path);
         Document* d = nullptr;
@@ -7266,15 +7248,13 @@ struct Editor::Impl {
                 // 0: what shipped files hold; with fileSize, the master's file size (as an older Creation Kit wrote it).
                 Bytes size(8, 0);
                 if (fileSize && !dir.empty()) {
-                    int n = MultiByteToWideChar(CP_UTF8, 0, name.c_str(), -1, nullptr, 0);
-                    std::wstring w(static_cast<size_t>(std::max(n - 1, 0)), L'\0');
-                    MultiByteToWideChar(CP_UTF8, 0, name.c_str(), -1, w.data(), n);
+                    std::wstring w = skqe::platform::FromUtf8(name);
                     std::wstring file = dir;
                     if (!file.empty() && file.back() != L'\\' && file.back() != L'/') file += L'\\';
                     file += w;
-                    WIN32_FILE_ATTRIBUTE_DATA fa{};
-                    if (GetFileAttributesExW(file.c_str(), GetFileExInfoStandard, &fa)) {
-                        uint64_t s = (static_cast<uint64_t>(fa.nFileSizeHigh) << 32) | fa.nFileSizeLow;
+                    skqe::platform::FileInfo fa;
+                    if (skqe::platform::Stat(std::filesystem::path(file), &fa)) {
+                        uint64_t s = fa.size;
                         for (int k = 0; k < 8; ++k) size[k] = static_cast<uint8_t>(s >> (8 * k));
                     }
                 }
@@ -7291,9 +7271,7 @@ struct Editor::Impl {
     std::wstring DataDir(const Value& op) {
         const std::string& d = StrOr(op, "data", "");
         if (d.empty()) return e.dataDir_;
-        int n = MultiByteToWideChar(CP_UTF8, 0, d.c_str(), -1, nullptr, 0);
-        std::wstring w(static_cast<size_t>(std::max(n - 1, 0)), L'\0');
-        MultiByteToWideChar(CP_UTF8, 0, d.c_str(), -1, w.data(), n);
+        std::wstring w = skqe::platform::FromUtf8(d);
         return w;
     }
 
@@ -7707,9 +7685,7 @@ struct Editor::Impl {
     Document* OpenIn(const std::wstring& dir, const std::string& name) {
         std::wstring path = dir;
         if (!path.empty() && path.back() != L'\\' && path.back() != L'/') path += L'\\';
-        int n = MultiByteToWideChar(CP_UTF8, 0, name.c_str(), -1, nullptr, 0);
-        std::wstring w(static_cast<size_t>(std::max(n - 1, 0)), L'\0');
-        MultiByteToWideChar(CP_UTF8, 0, name.c_str(), -1, w.data(), n);
+        std::wstring w = skqe::platform::FromUtf8(name);
         path += w;
         if (auto it = e.sources_.find(path); it != e.sources_.end()) return it->second.get();
         std::string why;
@@ -7828,9 +7804,7 @@ struct Editor::Impl {
     // --- copy-as-override --------------------------------------------------
 
     Document* Source(const std::string& utf8Path) {
-        int n = MultiByteToWideChar(CP_UTF8, 0, utf8Path.c_str(), -1, nullptr, 0);
-        std::wstring w(static_cast<size_t>(std::max(n - 1, 0)), L'\0');
-        MultiByteToWideChar(CP_UTF8, 0, utf8Path.c_str(), -1, w.data(), n);
+        std::wstring w = skqe::platform::FromUtf8(utf8Path);
         auto it = e.sources_.find(w);
         if (it != e.sources_.end()) return it->second.get();
         std::string err;
@@ -8459,10 +8433,8 @@ struct Editor::Impl {
             // The source is this plugin's own file (by file ID, so a hard link counts): a duplicate, from the record
             // as it is now. Another file of the same name is refused: its own forms and this plugin's carry one name,
             // so "Name.esp:XXXXXX" can't say which plugin's record is meant, and the remapping can't tell them apart.
-            BY_HANDLE_FILE_INFORMATION a{}, b{};
-            const bool same = !doc.path().empty() && FileIdOf(doc.path(), &a) && FileIdOf(cs.doc->path(), &b) &&
-                              a.dwVolumeSerialNumber == b.dwVolumeSerialNumber && a.nFileIndexHigh == b.nFileIndexHigh &&
-                              a.nFileIndexLow == b.nFileIndexLow;
+            skqe::platform::FileIdentity a{}, b{};
+            const bool same = !doc.path().empty() && FileIdOf(doc.path(), &a) && FileIdOf(cs.doc->path(), &b) && a.volume == b.volume && a.index == b.index;
             if (!same) {
                 return Fail("same_name_source", StrOr(op, "from", "") + " is another file named " + doc.name() +
                                                     ", like the plugin being edited: its records and this plugin's can't be told apart; rename one, "
@@ -9763,9 +9735,7 @@ struct Editor::Impl {
     }
 
     static std::wstring WidenUtf8(const std::string& s) {
-        int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, nullptr, 0);
-        std::wstring w(static_cast<size_t>(std::max(n - 1, 0)), L'\0');
-        MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, w.data(), n);
+        std::wstring w = skqe::platform::FromUtf8(s);
         return w;
     }
 
@@ -11086,7 +11056,7 @@ void Editor::SetLoadOrder(const std::vector<std::string>& names) {
 }
 
 bool ReadLoadOrder(const std::wstring& path, std::vector<std::string>* names, std::string* error) {
-    std::ifstream in(path, std::ios::binary);
+    std::ifstream in(skqe::platform::FsPath(path), std::ios::binary);
     if (!in) {
         if (error) *error = "cannot read the load order file";
         return false;
@@ -11830,41 +11800,15 @@ bool Editor::DescribeTypeField(const PatternCatalog& catalog, const std::string&
 
 namespace {
 
-std::wstring FullPath(const std::wstring& p) {
-    DWORD n = GetFullPathNameW(p.c_str(), 0, nullptr, nullptr);
-    std::wstring out(n, L'\0');
-    n = GetFullPathNameW(p.c_str(), n, out.data(), nullptr);
-    out.resize(n);
-    return out;
-}
+std::wstring FullPath(const std::wstring& p) { return skqe::platform::FullPath(p); }
 
-// A full path in the \?\ form when it is long (names past MAX_PATH only work so); shorter ones stay as they are.
-std::wstring LongForm(const std::wstring& full) {
-    if (full.size() < 240 || full.rfind(L"\\\\?\\", 0) == 0) return full;
-    if (full.rfind(L"\\\\", 0) == 0) return L"\\\\?\\UNC\\" + full.substr(2);
-    return L"\\\\?\\" + full;
-}
+// A full path in the extended form when it is long (names past MAX_PATH only work so, on Windows); shorter ones stay as they are.
+std::wstring LongForm(const std::wstring& full) { return full.size() < 240 ? full : skqe::platform::ExtendedPath(full); }
 
 // Where a folder really is, past junctions and symlinks.
-std::wstring FinalPath(const std::wstring& p) {
-    HANDLE h = CreateFileW(p.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
-                           FILE_FLAG_BACKUP_SEMANTICS, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return p;
-    wchar_t buf[4096];
-    DWORD n = GetFinalPathNameByHandleW(h, buf, 4096, FILE_NAME_NORMALIZED);
-    CloseHandle(h);
-    if (n == 0 || n >= 4096) return p;
-    return std::wstring(buf, n);
-}
+std::wstring FinalPath(const std::wstring& p) { return skqe::platform::FinalPath(p); }
 
-bool FileIdOf(const std::wstring& p, BY_HANDLE_FILE_INFORMATION* info) {
-    HANDLE h = CreateFileW(p.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
-                           FILE_FLAG_BACKUP_SEMANTICS, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return false;
-    BOOL ok = GetFileInformationByHandle(h, info);
-    CloseHandle(h);
-    return ok != 0;
-}
+bool FileIdOf(const std::wstring& p, skqe::platform::FileIdentity* info) { return skqe::platform::IdentityOf(std::filesystem::path(p), info); }
 
 // A folder the game's files live in, where nothing is written: any Skyrim Special Edition\Data folder (by name); the
 // game's folder itself (the one holding SkyrimSE.exe; not its other subfolders, such as an MO2 instance kept there);
@@ -11879,7 +11823,7 @@ bool InGameData(std::wstring folder) {
     for (auto& c : lower) c = towlower(c);
     if ((lower + L"\\").find(L"\\skyrim special edition\\data\\") != std::wstring::npos) return true;
     while (!folder.empty() && folder.back() == L'\\' && folder.size() > 3) folder.pop_back();
-    auto hasExe = [](const std::wstring& dir) { return GetFileAttributesW((dir + L"\\SkyrimSE.exe").c_str()) != INVALID_FILE_ATTRIBUTES; };
+    auto hasExe = [](const std::wstring& dir) { return skqe::platform::Exists(std::filesystem::path(dir + L"\\SkyrimSE.exe")); };
     if (hasExe(folder)) return true;  // the game's folder itself
     std::wstring at = folder;
     while (true) {
@@ -11903,9 +11847,9 @@ bool InGameFolder(const std::wstring& path) {
     size_t slash = full.find_last_of(L"\\/");
     std::wstring folder = slash == std::wstring::npos ? L"." : full.substr(0, slash);
     std::wstring existing = folder;
-    while (GetFileAttributesW(existing.c_str()) == INVALID_FILE_ATTRIBUTES) {
+    while (!skqe::platform::Exists(std::filesystem::path(existing))) {
         size_t up = existing.find_last_of(L"\\/");
-        if (up == std::wstring::npos || up < 3) break;
+        if (up == std::wstring::npos || up < skqe::platform::kMinFolderUp) break;
         existing.resize(up);
     }
     return InGameData(folder) || InGameData(FinalPath(existing));
@@ -11917,30 +11861,28 @@ bool CanWriteOutput(const std::wstring& path, bool overwrite, const std::vector<
     std::wstring folder = slash == std::wstring::npos ? L"." : full.substr(0, slash);
     // The nearest folder that exists: the output's own, or the one its missing folders would be made in.
     std::wstring existing = folder;
-    while (GetFileAttributesW(existing.c_str()) == INVALID_FILE_ATTRIBUTES) {
+    while (!skqe::platform::Exists(std::filesystem::path(existing))) {
         size_t up = existing.find_last_of(L"\\/");
-        if (up == std::wstring::npos || up < 3) break;
+        if (up == std::wstring::npos || up < skqe::platform::kMinFolderUp) break;
         existing.resize(up);
     }
     if (InGameData(folder) || InGameData(FinalPath(existing))) {
         *why = "never writes into the game's folder (beside SkyrimSE.exe) or a game Data folder";
         return false;
     }
-    DWORD attr = GetFileAttributesW(existing.c_str());
-    if (attr == INVALID_FILE_ATTRIBUTES || !(attr & FILE_ATTRIBUTE_DIRECTORY)) {
+    if (!skqe::platform::IsDir(std::filesystem::path(existing))) {
         *why = "the output folder can't be made (no existing folder above it)";
         return false;
     }
-    BY_HANDLE_FILE_INFORMATION out{};
+    skqe::platform::FileIdentity out{};
     if (FileIdOf(full, &out)) {
-        if (out.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+        if (out.isDir) {
             *why = "the output is a folder";
             return false;
         }
         for (const auto& src : inputs) {
-            BY_HANDLE_FILE_INFORMATION in{};
-            if (!src.empty() && FileIdOf(src, &in) && in.dwVolumeSerialNumber == out.dwVolumeSerialNumber && in.nFileIndexHigh == out.nFileIndexHigh &&
-                in.nFileIndexLow == out.nFileIndexLow) {
+            skqe::platform::FileIdentity in{};
+            if (!src.empty() && FileIdOf(src, &in) && in.volume == out.volume && in.index == out.index) {
                 *why = "the output is an input file (or a hard link of it)";
                 return false;
             }
@@ -11953,58 +11895,31 @@ bool CanWriteOutput(const std::wstring& path, bool overwrite, const std::vector<
     return true;
 }
 
-// A file another process holds open for a moment (another run reading a shared map document) is retried for up to
-// ten seconds before a sharing violation counts as a failure.
-static bool Transient(DWORD e) { return e == ERROR_SHARING_VIOLATION || e == ERROR_LOCK_VIOLATION || e == ERROR_ACCESS_DENIED; }
-static bool MoveRetrying(const std::wstring& from, const std::wstring& to, DWORD flags) {
-    for (int i = 0;; ++i) {
-        if (MoveFileExW(from.c_str(), to.c_str(), flags)) return true;
-        DWORD e = GetLastError();
-        if (i >= 200 || !Transient(e)) {
-            SetLastError(e);
-            return false;
-        }
-        Sleep(50);
-    }
-}
-
 std::filesystem::path LongPathOf(const std::filesystem::path& p);  // eslify.cpp
 
 bool CommitFiles(const std::vector<std::pair<std::wstring, std::wstring>>& movesIn, std::string* error, bool* intact) {
+    namespace pl = skqe::platform;
     if (intact) *intact = true;
-    // A path near or past MAX_PATH is used in the \\?\ form for every call below (a long out folder); the others are left as given.
+    // A path near or past MAX_PATH is used in the extended form for every call below (a long out folder); the others are left as given.
     auto longForm = [](const std::wstring& w) { return w.size() >= 240 ? LongPathOf(std::filesystem::path(w)).wstring() : w; };
     std::vector<std::pair<std::wstring, std::wstring>> moves;
     for (const auto& m : movesIn) moves.emplace_back(longForm(m.first), longForm(m.second));
-    auto narrow = [](const std::wstring& w0) {
-        const std::wstring w = w0.compare(0, 4, L"\\\\?\\") == 0 ? w0.substr(4) : w0;  // messages name the path without the prefix
-        int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), nullptr, 0, nullptr, nullptr);
-        std::string s(static_cast<size_t>(std::max(n, 0)), '\0');
-        if (n > 0) WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), s.data(), n, nullptr, nullptr);
-        return s;
-    };
+    auto narrow = [](const std::wstring& w0) { return pl::ToUtf8(pl::ShownPath(w0)); };  // messages name the path without a prefix
+    auto P = [](const std::wstring& w) { return std::filesystem::path(w); };
     auto dropTemps = [&] {
-        for (const auto& m : moves) DeleteFileW(m.first.c_str());
+        for (const auto& m : moves) pl::RemoveFile(P(m.first));
     };
     // Every existing final must be replaceable before anything moves.
     for (const auto& [temp, final_] : moves) {
-        DWORD attr = GetFileAttributesW(final_.c_str());
-        if (attr == INVALID_FILE_ATTRIBUTES) continue;
+        pl::FileInfo fi;
+        if (!pl::Stat(P(final_), &fi)) continue;
         std::string why;
-        if (attr & FILE_ATTRIBUTE_DIRECTORY) why = "is a folder";
-        else if (attr & FILE_ATTRIBUTE_READONLY) why = "is read-only";
+        if (fi.isDir) why = "is a folder";
+        else if (fi.readOnly) why = "is read-only";
         else {
-            HANDLE h = INVALID_HANDLE_VALUE;
-            for (int i = 0; i <= 200; ++i) {
-                h = CreateFileW(final_.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
-                                FILE_ATTRIBUTE_NORMAL, nullptr);
-                if (h != INVALID_HANDLE_VALUE || GetLastError() != ERROR_SHARING_VIOLATION) break;
-                Sleep(50);
-            }
-            DWORD err = h == INVALID_HANDLE_VALUE ? GetLastError() : 0;
-            if (err == ERROR_FILE_NOT_FOUND) continue;  // moved away since by another run saving beside this one
-            if (h == INVALID_HANDLE_VALUE) why = "can't be written (error " + std::to_string(err) + ")";
-            else CloseHandle(h);
+            const uint32_t err = pl::ProbeWritable(P(final_));
+            if (err != 0 && pl::ErrorIsNotFound(err)) continue;  // moved away since by another run saving beside this one
+            if (err != 0) why = "can't be written (error " + std::to_string(err) + ")";
         }
         if (!why.empty()) {
             *error = narrow(final_) + " " + why + ": nothing was replaced";
@@ -12013,13 +11928,7 @@ bool CommitFiles(const std::vector<std::pair<std::wstring, std::wstring>>& moves
         }
     }
     // The temps reach the disk before any rename: after a power loss a final is the old file or the whole new one.
-    for (const auto& m : moves) {
-        HANDLE h = CreateFileW(m.first.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
-                               FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (h == INVALID_HANDLE_VALUE) continue;  // checked by the rename below
-        FlushFileBuffers(h);
-        CloseHandle(h);
-    }
+    for (const auto& m : moves) pl::FlushFile(P(m.first));  // (a temp that cannot be opened is checked by the rename below)
     std::vector<std::pair<std::wstring, std::wstring>> backups;  // final, its backup
     std::vector<std::wstring> placed;
     // Puts every file back; what it could not is listed (an empty text: everything is as it was).
@@ -12031,12 +11940,13 @@ bool CommitFiles(const std::vector<std::pair<std::wstring, std::wstring>>& moves
         for (const auto& p : placed) {
             // A placed final with a backup is replaced by the backup below; a new one is deleted.
             if (backedUp.count(p)) continue;
-            if (!DeleteFileW(p.c_str()) && GetLastError() != ERROR_FILE_NOT_FOUND)
-                note(narrow(p) + " (new) could not be deleted (error " + std::to_string(GetLastError()) + ")");
+            if (!pl::RemoveFile(P(p)) && !pl::ErrorIsNotFound(pl::LastError()))
+                note(narrow(p) + " (new) could not be deleted (error " + std::to_string(pl::LastError()) + ")");
         }
         for (const auto& [final_, bak] : backups) {
-            if (!MoveRetrying(bak, final_, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
-                note(narrow(final_) + " could not be put back (error " + std::to_string(GetLastError()) + "): the old file is " + narrow(bak));
+            uint32_t err = 0;
+            if (!pl::MoveFileRetrying(P(bak), P(final_), true, &err))
+                note(narrow(final_) + " could not be put back (error " + std::to_string(err) + "): the old file is " + narrow(bak));
         }
         dropTemps();
         if (!left.empty() && intact) *intact = false;
@@ -12047,13 +11957,14 @@ bool CommitFiles(const std::vector<std::pair<std::wstring, std::wstring>>& moves
         return left.empty() ? what + ": every file was put back as it was" : what + "; NOT put back: " + left;
     };
     for (const auto& [temp, final_] : moves) {
-        if (GetFileAttributesW(final_.c_str()) == INVALID_FILE_ATTRIBUTES) continue;
+        if (!pl::Exists(P(final_))) continue;
         // Per process: two runs saving beside one another (a shared map document) never take the same backup name.
-        std::wstring bak = final_ + L".skqe-w.bak" + std::to_wstring(GetCurrentProcessId());
-        DeleteFileW(bak.c_str());
-        if (!MoveRetrying(final_, bak, MOVEFILE_WRITE_THROUGH)) {
-            if (GetLastError() == ERROR_FILE_NOT_FOUND) continue;  // gone since (another run moved it): nothing to keep
-            std::string what = narrow(final_) + " could not be moved aside (error " + std::to_string(GetLastError()) + ")";
+        std::wstring bak = final_ + L".skqe-w.bak" + std::to_wstring(pl::ProcessId());
+        pl::RemoveFile(P(bak));
+        uint32_t err = 0;
+        if (!pl::MoveFileRetrying(P(final_), P(bak), false, &err)) {
+            if (pl::ErrorIsNotFound(err)) continue;  // gone since (another run moved it): nothing to keep
+            std::string what = narrow(final_) + " could not be moved aside (error " + std::to_string(err) + ")";
             std::string left = rollback();
             *error = left.empty() ? what + ": nothing was replaced" : what + "; NOT put back: " + left;
             return false;
@@ -12061,14 +11972,15 @@ bool CommitFiles(const std::vector<std::pair<std::wstring, std::wstring>>& moves
         backups.emplace_back(final_, bak);
     }
     for (const auto& [temp, final_] : moves) {
-        // REPLACE_EXISTING: another run may have put a file there since (last writer wins, as before).
-        if (!MoveRetrying(temp, final_, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-            *error = rolledBack("cannot rename " + narrow(final_) + " into place (error " + std::to_string(GetLastError()) + ")");
+        // replace: another run may have put a file there since (last writer wins, as before).
+        uint32_t err = 0;
+        if (!pl::MoveFileRetrying(P(temp), P(final_), true, &err)) {
+            *error = rolledBack("cannot rename " + narrow(final_) + " into place (error " + std::to_string(err) + ")");
             return false;
         }
         placed.push_back(final_);
     }
-    for (const auto& b : backups) DeleteFileW(b.second.c_str());
+    for (const auto& b : backups) pl::RemoveFile(P(b.second));
     return true;
 }
 
@@ -12224,7 +12136,7 @@ bool Editor::Save(const std::wstring& path, const SaveOptions& opt, std::string*
         std::wstring path;
         bool keep = false;
         ~MadeFolder() {
-            if (!path.empty() && !keep) RemoveDirectoryW(path.c_str());
+            if (!path.empty() && !keep) skqe::platform::RemoveDir(std::filesystem::path(path));
         }
     } madeFolder;
     // A count that does not match its list is never written.
@@ -12239,8 +12151,9 @@ bool Editor::Save(const std::wstring& path, const SaveOptions& opt, std::string*
         *error = "refused: never writes into the game's folder (beside SkyrimSE.exe) or a game Data folder";
         return false;
     }
-    BY_HANDLE_FILE_INFORMATION out{};
-    if (FileIdOf(LongForm(full), &out)) {
+    skqe::platform::FileIdentity out{};
+    const bool outExists = FileIdOf(LongForm(full), &out);
+    if (outExists) {
         if (!opt.overwrite) {
             *error = "refused: the output exists (overwrite to replace it)";
             return false;
@@ -12250,11 +12163,10 @@ bool Editor::Save(const std::wstring& path, const SaveOptions& opt, std::string*
     // whatever overwrite says. Also a source copied from.
     std::vector<std::wstring> inputs{doc_->path()};
     for (const auto& s : sources_) inputs.push_back(s.first);
-    if (out.nNumberOfLinks) {
+    if (outExists) {
         for (const auto& src : inputs) {
-            BY_HANDLE_FILE_INFORMATION in{};
-            if (!src.empty() && FileIdOf(src, &in) && in.dwVolumeSerialNumber == out.dwVolumeSerialNumber &&
-                in.nFileIndexHigh == out.nFileIndexHigh && in.nFileIndexLow == out.nFileIndexLow) {
+            skqe::platform::FileIdentity in{};
+            if (!src.empty() && FileIdOf(src, &in) && in.volume == out.volume && in.index == out.index) {
                 *error = "refused: the output is an input file (or a hard link of it)";
                 return false;
             }
@@ -12277,7 +12189,7 @@ bool Editor::Save(const std::wstring& path, const SaveOptions& opt, std::string*
             std::wstring a = sibling, b = full;
             for (auto& ch : a) ch = towlower(ch);
             for (auto& ch : b) ch = towlower(ch);
-            if (a != b && GetFileAttributesW(sibling.c_str()) != INVALID_FILE_ATTRIBUTES) {
+            if (a != b && skqe::platform::Exists(std::filesystem::path(sibling))) {
                 *error = "refused: another plugin of the same name (" + doc_->name().substr(0, doc_->name().find_last_of('.')) +
                          " with another extension) is in the output folder and would read these string tables";
                 return false;
@@ -12291,7 +12203,7 @@ bool Editor::Save(const std::wstring& path, const SaveOptions& opt, std::string*
                 // A table no op changed is copied as it was read; a changed one is written whole.
                 if (t->found[c].found && t->found[c].damage.empty() && t->raw[c] == t->found[c].raw) o.bytes = t->found[c].bytes;
                 else o.bytes = WriteStringFile(c, t->raw[c]);
-                BY_HANDLE_FILE_INFORMATION ti{};
+                skqe::platform::FileIdentity ti{};
                 if (FileIdOf(o.path, &ti)) {
                     if (!opt.overwrite) {
                         *error = "refused: a string table exists at the output (overwrite to replace it)";
@@ -12300,10 +12212,9 @@ bool Editor::Save(const std::wstring& path, const SaveOptions& opt, std::string*
                     // Never the tables read, or a hard link of them.
                     for (const auto& [lang2, t2] : strings_) {
                         for (int c2 = 0; c2 < 3; ++c2) {
-                            BY_HANDLE_FILE_INFORMATION in{};
+                            skqe::platform::FileIdentity in{};
                             if (t2->found[c2].found && !t2->found[c2].inBsa && FileIdOf(t2->found[c2].path, &in) &&
-                                in.dwVolumeSerialNumber == ti.dwVolumeSerialNumber && in.nFileIndexHigh == ti.nFileIndexHigh &&
-                                in.nFileIndexLow == ti.nFileIndexLow) {
+                                in.volume == ti.volume && in.index == ti.index) {
                                 *error = "refused: a string table at the output is one the plugin was read with (or a hard link of it)";
                                 return false;
                             }
@@ -12316,7 +12227,7 @@ bool Editor::Save(const std::wstring& path, const SaveOptions& opt, std::string*
             *error = "refused: never writes into the game's folder (beside SkyrimSE.exe) or a game Data folder";
             return false;
         }
-        if (CreateDirectoryW(stringsDir.c_str(), nullptr)) madeFolder.path = stringsDir;
+        if (skqe::platform::MakeDir(std::filesystem::path(stringsDir))) madeFolder.path = stringsDir;
     }
     Bytes bytes;
     if (!doc_->Serialize(&bytes, {}, error)) return false;
@@ -12327,7 +12238,7 @@ bool Editor::Save(const std::wstring& path, const SaveOptions& opt, std::string*
         return false;
     }
     auto writeTemp = [&](const std::wstring& temp, const Bytes& b) {
-        std::ofstream f(temp.c_str(), std::ios::binary | std::ios::trunc);
+        std::ofstream f(skqe::platform::ResolveCase(std::filesystem::path(temp)), std::ios::binary | std::ios::trunc);
         if (!f) {
             *error = "cannot create the output file";
             return false;
@@ -12341,11 +12252,11 @@ bool Editor::Save(const std::wstring& path, const SaveOptions& opt, std::string*
         return true;
     };
     // Per process: two runs never share a temp name.
-    const std::wstring tmpTag = L".skqe-w.tmp" + std::to_wstring(GetCurrentProcessId());
+    const std::wstring tmpTag = L".skqe-w.tmp" + std::to_wstring(skqe::platform::ProcessId());
     std::wstring temp = LongForm(full) + tmpTag;
     std::vector<std::wstring> temps;
     auto dropTemps = [&] {
-        for (const auto& t : temps) DeleteFileW(t.c_str());
+        for (const auto& t : temps) skqe::platform::RemoveFile(std::filesystem::path(t));
     };
     for (const TableOut& t : tables) {
         temps.push_back(LongForm(t.path) + tmpTag);

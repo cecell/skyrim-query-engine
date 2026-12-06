@@ -12,7 +12,7 @@ int CmdNifInspect(const std::vector<std::wstring>& args) {
         const bool more = i + 1 < args.size();
         if (args[i] == L"--what" || args[i] == L"--data" || args[i] == L"--load-order") {
             if (!more) {
-                fprintf(stderr, "%ls needs a value\n", args[i].c_str());
+                fprintf(stderr, "%ls needs a value\n", PW(args[i]));
                 return 2;
             }
             if (args[i] == L"--what") what = Narrow(args[++i]);
@@ -21,12 +21,12 @@ int CmdNifInspect(const std::vector<std::wstring>& args) {
         } else if (args[i] == L"--game-winner") {
             ro.gameWinner = true;
         } else if (args[i].rfind(L"--", 0) == 0) {
-            fprintf(stderr, "unknown option %ls\n", args[i].c_str());
+            fprintf(stderr, "unknown option %ls\n", PW(args[i]));
             return 2;
         } else if (mesh.empty()) {
             mesh = args[i];
         } else {
-            fprintf(stderr, "nif inspect takes one mesh (got %ls and %ls)\n", mesh.c_str(), args[i].c_str());
+            fprintf(stderr, "nif inspect takes one mesh (got %ls and %ls)\n", PW(mesh), PW(args[i]));
             return 2;
         }
     }

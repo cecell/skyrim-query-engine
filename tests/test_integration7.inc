@@ -474,19 +474,23 @@ void TestSaveIsAtomic() {
         return true;
     };
     // Read-only plugin: exit 1, every file as it was, no new or leftover file.
-    SetFileAttributesW((d.out / L"L.esp").c_str(), FILE_ATTRIBUTE_READONLY);
+    skqe::platform::SetReadOnly((d.out / L"L.esp"), true);
     CHECK(run("ops2.json") == 1);
     CHECK(unchanged());
     CHECK(SaveLeftovers(d.out) == 0);
-    SetFileAttributesW((d.out / L"L.esp").c_str(), FILE_ATTRIBUTE_NORMAL);
+    skqe::platform::SetReadOnly((d.out / L"L.esp"), false);
     // The plugin held open (no delete sharing): the map document and tables are moved aside first, then the plugin
     // can't be: all put back.
     {
+#ifdef _WIN32
         HANDLE h = CreateFileW((d.out / L"L.esp").c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
         CHECK(h != INVALID_HANDLE_VALUE);
         CHECK(run("ops2.json") == 1);
         CHECK(run("ops3.json") == 1);  // the plain save (no map document) too
         if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+#else
+        printf("  (skipped: the plugin held open without delete sharing is a Windows case)\n");
+#endif
     }
     CHECK(unchanged());
     CHECK(SaveLeftovers(d.out) == 0);

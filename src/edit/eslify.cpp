@@ -1,8 +1,7 @@
 #include "edit/eslify.h"
 #include "edit/eslify_outside.h"
 
-#include <windows.h>
-#include <bcrypt.h>
+#include "platform/platform.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -35,17 +34,11 @@ std::string Hex6(uint32_t v) {
 }
 
 std::wstring Wide(const std::string& s) {
-    int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, nullptr, 0);
-    std::wstring w(static_cast<size_t>(n > 0 ? n - 1 : 0), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), -1, w.data(), n);
-    return w;
+    return skqe::platform::FromUtf8(s);
 }
 
 std::string Narrow(const std::wstring& w) {
-    int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, nullptr, 0, nullptr, nullptr);
-    std::string s(static_cast<size_t>(n > 0 ? n - 1 : 0), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, s.data(), n, nullptr, nullptr);
-    return s;
+    return skqe::platform::ToUtf8(w);
 }
 
 uint32_t Crc32Update(uint32_t c, const uint8_t* p, size_t n) {
@@ -121,10 +114,7 @@ bool FileSha256(const std::wstring& path, std::string* out) {
 bool StampFile(const std::wstring& path, FileStamp* out) {
     std::ifstream in(LongPathOf(std::filesystem::path(path)), std::ios::binary);
     if (!in) return false;
-    BCRYPT_ALG_HANDLE alg = nullptr;
-    BCRYPT_HASH_HANDLE h = nullptr;
-    bool haveHash = BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) == 0 &&
-                    BCryptCreateHash(alg, &h, nullptr, 0, nullptr, 0, 0) == 0;
+    skqe::platform::Sha256 hash;
     uint32_t crc = 0;
     uint64_t size = 0;
     std::vector<char> buf(1 << 20);
@@ -133,22 +123,19 @@ bool StampFile(const std::wstring& path, FileStamp* out) {
         const std::streamsize got = in.gcount();
         if (got <= 0) break;
         crc = Crc32Update(crc, reinterpret_cast<const uint8_t*>(buf.data()), static_cast<size_t>(got));
-        if (haveHash) BCryptHashData(h, reinterpret_cast<PUCHAR>(buf.data()), static_cast<ULONG>(got), 0);
+        hash.Add(reinterpret_cast<const uint8_t*>(buf.data()), static_cast<size_t>(got));
         size += static_cast<uint64_t>(got);
     }
     std::string sha;
-    if (haveHash) {
-        uint8_t d[32];
-        if (BCryptFinishHash(h, d, 32, 0) == 0) {
-            char two[4];
-            for (uint8_t b : d) {
+    {
+        const std::string d = hash.Finish();
+        char two[4];
+        if (d.size() == 32)
+            for (unsigned char b : d) {
                 snprintf(two, sizeof two, "%02X", b);
                 sha += two;
             }
-        }
     }
-    if (h) BCryptDestroyHash(h);
-    if (alg) BCryptCloseAlgorithmProvider(alg, 0);
     if (sha.empty()) return false;
     out->size = size;
     out->crc32 = Hex8(crc);
@@ -366,18 +353,13 @@ bool DataListing(const std::wstring& data, const std::wstring& overlay, std::str
     text->clear();
     for (const auto& l : lines) *text += l.second + "\n";
     // SHA-256 of the text through a scratch stamp: hash it in memory.
-    BCRYPT_ALG_HANDLE alg = nullptr;
-    BCRYPT_HASH_HANDLE h = nullptr;
-    if (BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) != 0) return false;
-    uint8_t d[32];
-    bool ok = BCryptCreateHash(alg, &h, nullptr, 0, nullptr, 0, 0) == 0 &&
-              BCryptHashData(h, reinterpret_cast<PUCHAR>(text->data()), static_cast<ULONG>(text->size()), 0) == 0 && BCryptFinishHash(h, d, 32, 0) == 0;
-    if (h) BCryptDestroyHash(h);
-    BCryptCloseAlgorithmProvider(alg, 0);
-    if (!ok) return false;
+    skqe::platform::Sha256 hash;
+    hash.Add(reinterpret_cast<const uint8_t*>(text->data()), text->size());
+    const std::string d = hash.Finish();
+    if (d.size() != 32) return false;
     sha256->clear();
     char two[4];
-    for (uint8_t b : d) {
+    for (unsigned char b : d) {
         snprintf(two, sizeof two, "%02X", b);
         *sha256 += two;
     }
@@ -832,7 +814,7 @@ VerifyReport VerifyCompacted(const Value& plan, const MapDocument& map, const st
             std::error_code e2;
             if (!it->is_regular_file(e2)) continue;
             const std::filesystem::path rel = std::filesystem::relative(it->path(), compacted, e2);
-            const std::string top = Lower(Narrow(*rel.begin()));
+            const std::string top = Lower(Narrow(rel.begin()->wstring()));
             if (top == "strings" || top == "skqe-eslification") continue;
             const std::string ext = Lower(Narrow(it->path().extension().wstring()));
             if (rel.has_parent_path() == false && (ext == ".esp" || ext == ".esm" || ext == ".esl")) continue;  // plugins: above

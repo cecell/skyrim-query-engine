@@ -268,11 +268,11 @@ void TestPatch() {
 
     // verify fails (a test-only fault restores the unpatched bytes into the staged patch): nothing is written
     {
-        _wputenv_s(L"SKQE_W_TEST_HOOKS", L"1");
-        _wputenv_s(L"SKQE_W_ESLIFY_PATCH_CORRUPT", L"1");
+        PutEnvW(L"SKQE_W_TEST_HOOKS", L"1");
+        PutEnvW(L"SKQE_W_ESLIFY_PATCH_CORRUPT", L"1");
         out = E4RunBoth(PatchArgs(temp, o, L"Both.esp"), &rc);
-        _wputenv_s(L"SKQE_W_ESLIFY_PATCH_CORRUPT", L"");
-    _wputenv_s(L"SKQE_W_TEST_HOOKS", L"");
+        PutEnvW(L"SKQE_W_ESLIFY_PATCH_CORRUPT", L"");
+    PutEnvW(L"SKQE_W_TEST_HOOKS", L"");
         CHECK(rc == 2 && Has(out, "FAIL") && Has(out, "FAILED: nothing was written"));
         CHECK(!std::filesystem::exists(o / L"Both.esp"));
         for (const auto& [rel, sha] : E4Tree(o)) CHECK(rel.rfind("eslification\\projects\\", 0) == 0 || rel == "eslification\\run.lock");

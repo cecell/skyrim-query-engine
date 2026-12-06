@@ -3,7 +3,9 @@
 #include "edit/eslmap.h"
 #include "edit/ops.h"
 
-#include <windows.h>
+#include "platform/platform.h"
+
+#include <cstring>
 
 #include <algorithm>
 #include <cstdio>
@@ -36,10 +38,7 @@ uint32_t Crc32Update(uint32_t c, const uint8_t* p, size_t n) {
 }
 
 std::string Narrow(const std::wstring& w) {
-    int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, nullptr, 0, nullptr, nullptr);
-    std::string s(static_cast<size_t>(n > 0 ? n - 1 : 0), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, s.data(), n, nullptr, nullptr);
-    return s;
+    return skqe::platform::ToUtf8(w);
 }
 
 Value IdentityValue(const FileIdentity& id) {
@@ -74,8 +73,7 @@ std::string Str(const Value& v, const char* key) {
 void ParseIdentityLine(const std::string& rest, FileIdentity* out) {
     unsigned long long size = 0;
     char mtime[64] = {0}, crc[16] = {0};
-    if (sscanf_s(rest.c_str(), " size %llu, mtime %63[^,], crc32 %15s", &size, mtime, static_cast<unsigned>(sizeof(mtime)), crc,
-                 static_cast<unsigned>(sizeof(crc))) == 3) {
+    if (sscanf(rest.c_str(), " size %llu, mtime %63[^,], crc32 %15s", &size, mtime, crc) == 3) {
         out->known = true;
         out->size = size;
         out->mtime = mtime;
@@ -355,15 +353,12 @@ bool IdentityOf(const std::wstring& path, FileIdentity* out) {
         crc = Crc32Update(crc, reinterpret_cast<const uint8_t*>(buf.data()), static_cast<size_t>(got));
         size += static_cast<uint64_t>(got);
     }
-    WIN32_FILE_ATTRIBUTE_DATA fa;
-    if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fa)) return false;
-    ULARGE_INTEGER t;
-    t.LowPart = fa.ftLastWriteTime.dwLowDateTime;
-    t.HighPart = fa.ftLastWriteTime.dwHighDateTime;
-    int64_t epoch = static_cast<int64_t>(t.QuadPart / 10000000ULL) - 11644473600LL;
+    skqe::platform::FileInfo fi;
+    if (!skqe::platform::Stat(std::filesystem::path(path), &fi)) return false;
+    const int64_t epoch = skqe::platform::UnixFromFileTime(fi.writeTime);
     time_t tt = static_cast<time_t>(epoch);
-    tm utc;
-    gmtime_s(&utc, &tt);
+    tm utc{};
+    skqe::platform::UtcTime(tt, &utc);
     char when[32];
     strftime(when, sizeof(when), "%Y-%m-%dT%H:%M:%SZ", &utc);
     char crcText[16];
